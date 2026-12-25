@@ -94,7 +94,7 @@
                 ((r/Err e) (chk (equal e "pem: Base64 payload exceeds max-block-bytes") "pem: lf padded b64 cap err" f9))))
          (f10b (match (pem/pem-decode-one-opts lf-pad17 "TEST" lim16)
                  ((r/Ok _) (cons "pem: lf padded 17b over cap16 accepted" f10))
-                 ((r/Err e) (chk (equal e "pem: decoded block exceeds max-block-bytes") "pem: lf padded dec cap err" f10))))
+                 ((r/Err e) (chk (equal e "pem: Base64 payload exceeds max-block-bytes") "pem: lf padded dec cap err" f10))))
          (f11 (match (pem/pem-decode-one-opts lf-pad-hdrs "RSA PRIVATE KEY" lim16)
                 ((r/Err e) (cons (cat "pem: lf padded legacy headers failed: " e) f10b))
                 ((r/Ok blk)

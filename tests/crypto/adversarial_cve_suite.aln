@@ -1,8 +1,9 @@
 ;;; tests/crypto/adversarial_cve_suite.aln
 ;;; Hostile-Input & CVE-Class Red-Team Suite + Deterministic Mutation Fuzzer.
-;;; Attacks every Alien crypto parser & verifier (ASN.1/DER, X.509, RSA, Ed25519,
-;;; X25519, P-256, ML-KEM, ML-DSA, HPKE/X-Wing, WebAuth/JWT/JWKS,
-;;; Noise, age) with named real-world CVE classes and 3,200+ deterministic mutations.
+;;; Attacks every Alien crypto parser & verifier (ASN.1/DER, X.509/CRL, PEM,
+;;; Bech32/Bech32m, RSA, Ed25519, X25519, P-256, ML-KEM, ML-DSA, HPKE/X-Wing,
+;;; WebAuth/JWT/JWKS, COSE/CBOR/Passkey, SSHv2, Noise, age) with named real-world
+;;; CVE classes and 3,600+ deterministic mutations.
 
 (import result :as r)
 (import crypto :as c)
@@ -11,12 +12,22 @@
 (import crypto_mldsa :as dsa)
 (import crypto_hpke :as hpke)
 (import asn1 :as asn1)
+(import pem :as pem)
+(import pem_checked :as pemc)
+(import bech32 :as b32)
+(import jwt_checked :as jwtc)
+(import cbor_checked :as cborc)
+(import cose_checked :as cosec)
+(import ssh_checked :as sshc)
 (import x509 :as x509)
 (import x509_ext :as xext)
 (import x509_verify :as xver)
 (import x509_crypto :as xc)
+(import x509_crl :as crl)
 (import webauth :as wa)
 (import webauth_jwks :as jwks)
+(import web.auth :as wauth)
+(import mvc.auth_cbor :as acbor)
 (import noise :as noise)
 (import age :as age)
 (import acr_tls_asn1 :as tlsa)
@@ -847,7 +858,629 @@
       (fuzz-age-noise id-str age-ct ts-r n-ct (car mp2) (fx- rem 1)
         (chk n "fuzz-age-noise no forgery" (and ok-age ok-noise))))))
 
-;; Run all 8 deterministic mutation fuzzers; returns (asserted-checks . crash-only-iters).
+;; Copy byte string s into an immutable u8-vec for checked wire validators.
+(def- u8s ((s str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+;; ---------------------------------------------------------------------------
+;; 8. PEM Armor Hardening (pem & pem_checked)
+;; ---------------------------------------------------------------------------
+
+;; Verify PEM mixed-option strict EOL, exact 16 KiB wire-byte header caps, smuggling & HTAB controls.
+(def- test-pem-wire-and-header-caps ((n i64)) -> i64
+  (let* ((row64 (rep-byte 65 64 (strbuf-new 64)))
+         (lim-mix (pem/pemlimits-with-strict-line-len (pem/pem-default-limits) t))
+         (mix-lf (cat "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\n" row64 "\n-----END RSA PRIVATE KEY-----\n"))
+         (mix-crlf (cat "-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\n\r\n" row64 "\r\n-----END RSA PRIVATE KEY-----\r\n"))
+         (mix-cr-hdr (cat "-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\rDEK-Info: AES-128-CBC,00\r\n\r\n"
+                          row64 "\r\n-----END RSA PRIVATE KEY-----\r\n"))
+         (mix-cr-sep (cat "-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\n\r"
+                          row64 "\r\n-----END RSA PRIVATE KEY-----\r\n"))
+         ;; Exact 16,384-byte wire cap (LF: 3*4096 + 4095 + 1 = 16384; over: 4*4096 + 1 = 16385)
+         (h-lf-4096 (cat "X-H1: " (rep-byte 65 4089 (strbuf-new 4089)) "\n"))
+         (h-lf-4095 (cat "X-H4: " (rep-byte 65 4088 (strbuf-new 4088)) "\n"))
+         (hdr-lf-ok (cat "-----BEGIN RSA PRIVATE KEY-----\n" h-lf-4096 h-lf-4096 h-lf-4096 h-lf-4095
+                         "\nAAAA\n-----END RSA PRIVATE KEY-----\n"))
+         (hdr-lf-over (cat "-----BEGIN RSA PRIVATE KEY-----\n" h-lf-4096 h-lf-4096 h-lf-4096 h-lf-4096
+                           "\nAAAA\n-----END RSA PRIVATE KEY-----\n"))
+         ;; Exact 16,384-byte wire cap (CRLF: 3*4096 + 4094 + 2 = 16384; over: 16385)
+         (h-cr-4096 (cat "X-H1: " (rep-byte 65 4088 (strbuf-new 4088)) "\r\n"))
+         (h-cr-4094 (cat "X-H4: " (rep-byte 65 4086 (strbuf-new 4086)) "\r\n"))
+         (h-cr-4095 (cat "X-H4: " (rep-byte 65 4087 (strbuf-new 4087)) "\r\n"))
+         (hdr-cr-ok (cat "-----BEGIN RSA PRIVATE KEY-----\r\n" h-cr-4096 h-cr-4096 h-cr-4096 h-cr-4094
+                         "\r\nAAAA\r\n-----END RSA PRIVATE KEY-----\r\n"))
+         (hdr-cr-over (cat "-----BEGIN RSA PRIVATE KEY-----\r\n" h-cr-4096 h-cr-4096 h-cr-4096 h-cr-4095
+                           "\r\nAAAA\r\n-----END RSA PRIVATE KEY-----\r\n"))
+         (hdr-sep-over (cat "-----BEGIN RSA PRIVATE KEY-----\r\n" h-cr-4096 h-cr-4096 h-cr-4096 h-cr-4094
+                            " \r\nAAAA\r\n-----END RSA PRIVATE KEY-----\r\n"))
+         (lead-dash-hdr "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n  -----BEGIN EVIL: 1-----\n\nAAAA\n-----END RSA PRIVATE KEY-----\n")
+         (dash-name-hdr "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n-Evil: 1\n\nAAAA\n-----END RSA PRIVATE KEY-----\n")
+         (space-name-hdr "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n X-Smuggle: 1\n\nAAAA\n-----END RSA PRIVATE KEY-----\n")
+         (htab-hdr (cat "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4," (bytes-byte 9) "ENCRYPTED\n\nAAAA\n-----END RSA PRIVATE KEY-----\n"))
+         (n (chk n "PEM mixed-option (allow-prose+strict-ll) LF positive control"
+              (not (is-err (pem/pem-decode-one-opts mix-lf "RSA PRIVATE KEY" lim-mix)))))
+         (n (chk n "PEM mixed-option (allow-prose+strict-ll) CRLF positive control"
+              (not (is-err (pem/pem-decode-one-opts mix-crlf "RSA PRIVATE KEY" lim-mix)))))
+         (n (chk n "PEM mixed-option rejects bare CR on legacy header line"
+              (is-err-has (pem/pem-decode-one-opts mix-cr-hdr "RSA PRIVATE KEY" lim-mix) "bare CR")))
+         (n (chk n "PEM mixed-option rejects bare CR on blank separator line"
+              (is-err-has (pem/pem-decode-one-opts mix-cr-sep "RSA PRIVATE KEY" lim-mix) "bare CR")))
+         (n (chk n "PEM accepts exact 16 KiB legacy header wire bytes (LF)"
+              (not (is-err (pem/pem-decode-one hdr-lf-ok "RSA PRIVATE KEY")))))
+         (n (chk n "PEM rejects 16 KiB + 1 legacy header wire bytes (LF)"
+              (is-err-has (pem/pem-decode-one hdr-lf-over "RSA PRIVATE KEY") "exceeds byte limit")))
+         (n (chk n "PEM accepts exact 16 KiB legacy header wire bytes (CRLF)"
+              (not (is-err (pem/pem-decode-one hdr-cr-ok "RSA PRIVATE KEY")))))
+         (n (chk n "PEM rejects 16 KiB + 1 legacy header wire bytes (CRLF)"
+              (is-err-has (pem/pem-decode-one hdr-cr-over "RSA PRIVATE KEY") "exceeds byte limit")))
+         (n (chk n "PEM rejects oversized whitespace-only separator line over 16 KiB cap"
+              (is-err-has (pem/pem-decode-one hdr-sep-over "RSA PRIVATE KEY") "exceeds byte limit")))
+         (n (chk n "PEM rejects leading-space nested ----- boundary in legacy header"
+              (is-err-has (pem/pem-decode-one lead-dash-hdr "RSA PRIVATE KEY") "nested boundary")))
+         (n (chk n "PEM rejects leading-dash legacy header name"
+              (is-err-has (pem/pem-decode-one dash-name-hdr "RSA PRIVATE KEY") "invalid legacy header name")))
+         (n (chk n "PEM rejects leading-space legacy header name smuggling"
+              (is-err-has (pem/pem-decode-one space-name-hdr "RSA PRIVATE KEY") "invalid legacy header name")))
+         (n (chk n "PEM accepts valid HTAB inside legacy header value"
+              (not (is-err (pem/pem-decode-one htab-hdr "RSA PRIVATE KEY"))))))
+    (test-pem-preflight-and-names n)))
+
+;; Verify legacy PEM field-name whitespace rejection, 4,096-byte separator cap, CRLF/strict preflight & llen=1 carry-over.
+(def- test-pem-preflight-and-names ((n i64)) -> i64
+  (let* ((int-sp-hdr "-----BEGIN RSA PRIVATE KEY-----\nX Foo: 1\n\nAAAA\n-----END RSA PRIVATE KEY-----\n")
+         (int-tab-hdr (cat "-----BEGIN RSA PRIVATE KEY-----\nX" (bytes-byte 9) "Foo: 1\n\nAAAA\n-----END RSA PRIVATE KEY-----\n"))
+         (pre-sp-hdr "-----BEGIN RSA PRIVATE KEY-----\nX-Foo : 1\n\nAAAA\n-----END RSA PRIVATE KEY-----\n")
+         (pre-tab-hdr (cat "-----BEGIN RSA PRIVATE KEY-----\nX-Foo" (bytes-byte 9) ": 1\n\nAAAA\n-----END RSA PRIVATE KEY-----\n"))
+         ;; 4,097-space separator line staying well under 16 KiB total wire cap (~4.1 KiB)
+         (sep-4097 (cat "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n"
+                        (rep-byte 32 4097 (strbuf-new 4097)) "\nAAAA\n-----END RSA PRIVATE KEY-----\n"))
+         ;; 17-byte payload (24-char Base64 ending '=') exercises read-body exact-decoded-len preflight (cap=17 vs cap=16)
+         (raw17 "0123456789abcdefg")
+         (b64-17 (c/base64-encode raw17))
+         (pem-crlf17 (cat "-----BEGIN TEST-----\r\n" b64-17 "\r\n-----END TEST-----\r\n"))
+         (pem-strict17 (cat "-----BEGIN TEST-----\n" b64-17 "\n-----END TEST-----\n"))
+         (lim17 (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 17))
+         (lim16 (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 16))
+         (slim17 (pem/pemlimits-with-max-block-bytes (pem/pem-strict-limits) 17))
+         (slim16 (pem/pemlimits-with-max-block-bytes (pem/pem-strict-limits) 16))
+         ;; Split-line llen=1 Base64 ("YQ==" -> "a") splits "==" across two 1-byte lines to verify b-prev carry-over
+         (split-lf "-----BEGIN TEST-----\nY\nQ\n=\n=\n-----END TEST-----\n")
+         (split-crlf "-----BEGIN TEST-----\r\nY\r\nQ\r\n=\r\n=\r\n-----END TEST-----\r\n")
+         (lim1 (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 1))
+         (lim0 (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 0))
+         (n (chk n "PEM rejects interior space in legacy header name"
+              (is-err-has (pem/pem-decode-one int-sp-hdr "RSA PRIVATE KEY") "invalid legacy header name")))
+         (n (chk n "PEM rejects interior HTAB in legacy header name"
+              (is-err-has (pem/pem-decode-one int-tab-hdr "RSA PRIVATE KEY") "invalid legacy header name")))
+         (n (chk n "PEM rejects pre-colon space in legacy header name"
+              (is-err-has (pem/pem-decode-one pre-sp-hdr "RSA PRIVATE KEY") "invalid legacy header name")))
+         (n (chk n "PEM rejects pre-colon HTAB in legacy header name"
+              (is-err-has (pem/pem-decode-one pre-tab-hdr "RSA PRIVATE KEY") "invalid legacy header name")))
+         (n (chk n "PEM rejects 4,097-space separator line under 16 KiB total cap"
+              (is-err-has (pem/pem-decode-one sep-4097 "RSA PRIVATE KEY") "exceeds byte limit")))
+         (n (chk n "PEM CRLF read-body accepts exact 17-byte cap"
+              (equal (pem/pemblock-bytes (need (pem/pem-decode-one-opts pem-crlf17 "TEST" lim17) "crlf17")) raw17)))
+         (n (chk n "PEM CRLF read-body preflight rejects 16-byte cap-1"
+              (is-err-has (pem/pem-decode-one-opts pem-crlf17 "TEST" lim16) "Base64 payload exceeds")))
+         (n (chk n "PEM strict read-body accepts exact 17-byte cap"
+              (equal (pem/pemblock-bytes (need (pem/pem-decode-one-opts pem-strict17 "TEST" slim17) "strict17")) raw17)))
+         (n (chk n "PEM strict read-body preflight rejects 16-byte cap-1"
+              (is-err-has (pem/pem-decode-one-opts pem-strict17 "TEST" slim16) "Base64 payload exceeds")))
+         (n (chk n "PEM LF split llen=1 '==' carry-over accepts exact 1-byte cap"
+              (equal (pem/pemblock-bytes (need (pem/pem-decode-one-opts split-lf "TEST" lim1) "split-lf1")) "a")))
+         (n (chk n "PEM LF split llen=1 '==' carry-over rejects 0-byte cap-1"
+              (is-err-has (pem/pem-decode-one-opts split-lf "TEST" lim0) "Base64 payload exceeds")))
+         (n (chk n "PEM CRLF split llen=1 '==' carry-over accepts exact 1-byte cap"
+              (equal (pem/pemblock-bytes (need (pem/pem-decode-one-opts split-crlf "TEST" lim1) "split-crlf1")) "a")))
+         (n (chk n "PEM CRLF split llen=1 '==' carry-over rejects 0-byte cap-1"
+              (is-err-has (pem/pem-decode-one-opts split-crlf "TEST" lim0) "Base64 payload exceeds"))))
+    n))
+
+;; Verify PEM truncation, nested boundaries, bare CR smuggling, legacy header DoS, padding & caps.
+(def- test-pem-hardening ((n i64)) -> i64
+  (let* ((row64 (rep-byte 65 64 (strbuf-new 64)))
+         (good-pem (need (pem/pem-encode "CERTIFICATE" "hello-pem-world") "pem-enc"))
+         (trunc-pem "-----BEGIN CERTIFICATE-----\nAAAA\n")
+         (nested-pem "-----BEGIN CERTIFICATE-----\nAAAA\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END CERTIFICATE-----\n")
+         (mismatch-pem "-----BEGIN CERTIFICATE-----\nAAAA\n-----END PRIVATE KEY-----\n")
+         (bare-cr-pem "-----BEGIN CERTIFICATE-----\rAAAA\r-----END CERTIFICATE-----\r")
+         (begin-cr-pem (cat "-----BEGIN CERTIFICATE-----\r" row64 "\r\n-----END CERTIFICATE-----\r\n"))
+         (body-cr-pem (cat "-----BEGIN CERTIFICATE-----\r\n" row64 "\r" row64 "\r\n-----END CERTIFICATE-----\r\n"))
+         (empty-pem "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n")
+         (end-trail-pem "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----garbage\n")
+         (post-prose-pem (cat good-pem "trailing prose\n"))
+         (noncanon-p2 "-----BEGIN CERTIFICATE-----\nZh==\n-----END CERTIFICATE-----\n")
+         (noncanon-p1 "-----BEGIN CERTIFICATE-----\nZm9=\n-----END CERTIFICATE-----\n")
+         (big-hdr (cat "-----BEGIN RSA PRIVATE KEY-----\nX-Evil: " (rep-byte 65 5000 (strbuf-new 5000))
+                       "\n\nAAAA\n-----END RSA PRIVATE KEY-----\n"))
+         (ctl-hdr (cat "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4," (bytes-byte 0) "ENCRYPTED\n\nAAAA\n-----END RSA PRIVATE KEY-----\n"))
+         (nest-hdr "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n-----BEGIN EVIL: 1-----\n\nAAAA\n-----END RSA PRIVATE KEY-----\n")
+         (lim-in (pem/pemlimits-with-max-input (pem/pem-default-limits) 64))
+         (lim-blk (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 4))
+         (n (chk n "PEM strict positive control" (not (is-err (pem/pem-decode-strict good-pem "CERTIFICATE")))))
+         (n (chk n "PEM rejects truncated/missing END" (is-err (pem/pem-decode-one trunc-pem "CERTIFICATE"))))
+         (n (chk n "PEM rejects nested BEGIN inside body" (is-err (pem/pem-decode-one nested-pem "CERTIFICATE"))))
+         (n (chk n "PEM rejects BEGIN/END label mismatch" (is-err (pem/pem-decode-one mismatch-pem ""))))
+         (n (chk n "PEM strict rejects bare CR smuggling" (is-err-has (pem/pem-decode-strict bare-cr-pem "CERTIFICATE") "bare CR")))
+         (n (chk n "PEM strict rejects bare CR on BEGIN line (scan-blocks)" (is-err-has (pem/pem-decode-strict begin-cr-pem "CERTIFICATE") "bare CR")))
+         (n (chk n "PEM strict rejects bare CR between 64-char body rows" (is-err-has (pem/pem-decode-strict body-cr-pem "CERTIFICATE") "bare CR")))
+         (n (chk n "PEM strict rejects empty body" (is-err (pem/pem-decode-strict empty-pem "CERTIFICATE"))))
+         (n (chk n "PEM rejects trailing garbage on END line" (is-err (pem/pem-decode-one end-trail-pem "CERTIFICATE"))))
+         (n (chk n "PEM strict rejects trailing prose after END" (is-err (pem/pem-decode-strict post-prose-pem "CERTIFICATE"))))
+         (n (chk n "PEM rejects non-canonical Base64 2-pad bits (Zh==)" (is-err (pem/pem-decode-one noncanon-p2 "CERTIFICATE"))))
+         (n (chk n "PEM rejects non-canonical Base64 1-pad bits (Zm9=)" (is-err (pem/pem-decode-one noncanon-p1 "CERTIFICATE"))))
+         (n (chk n "PEM rejects oversized legacy header line DoS" (is-err (pem/pem-decode-one big-hdr "RSA PRIVATE KEY"))))
+         (n (chk n "PEM rejects NUL/CTL byte in legacy header" (is-err (pem/pem-decode-one ctl-hdr "RSA PRIVATE KEY"))))
+         (n (chk n "PEM rejects nested boundary in legacy header" (is-err (pem/pem-decode-one nest-hdr "RSA PRIVATE KEY"))))
+         (n (chk n "PEM rejects oversized armor exceeding max-input-bytes" (is-err (pem/pem-decode-one-opts good-pem "CERTIFICATE" lim-in))))
+         (n (chk n "PEM rejects decoded block exceeding max-block-bytes" (is-err (pem/pem-decode-one-opts good-pem "CERTIFICATE" lim-blk))))
+         ;; pem_checked parity checks
+         (u-good (u8s good-pem))
+         (u-p2 (u8s noncanon-p2))
+         (u-cr (u8s bare-cr-pem))
+         (u-post (u8s post-prose-pem))
+         (u-mis (u8s mismatch-pem))
+         (n (chk n "pem_checked positive control" (fx> (pemc/pem-validate u-good 0 (u8-vec-len u-good) 12 1 4096 4096) 0)))
+         (n (chk n "pem_checked rejects non-zero pad bits (-10)" (fx= (pemc/pem-validate u-p2 0 (u8-vec-len u-p2) 0 1 4096 4096) -10)))
+         (n (chk n "pem_checked rejects bare CR (-4)" (fx= (pemc/pem-validate u-cr 0 (u8-vec-len u-cr) 0 1 4096 4096) -4)))
+         (n (chk n "pem_checked rejects post-text without flag (-12)" (fx= (pemc/pem-validate u-post 0 (u8-vec-len u-post) 0 1 4096 4096) -12)))
+         (n (chk n "pem_checked rejects label mismatch (-7)" (fx= (pemc/pem-validate u-mis 0 (u8-vec-len u-mis) 0 511 4096 4096) -7)))
+         (n (chk n "pem_checked rejects disallowed label mask (-8)" (fx= (pemc/pem-validate u-good 0 (u8-vec-len u-good) 0 2 4096 4096) -8))))
+    (test-pem-wire-and-header-caps n)))
+
+;; ---------------------------------------------------------------------------
+;; 9. Bech32 / Bech32m Hardening (bech32)
+;; ---------------------------------------------------------------------------
+
+;; Flip the first lowercase ASCII letter [a-z] in s starting at i to uppercase [A-Z].
+(def- upper-first-letter ((s str) (i i64)) -> str
+  (if (fx>= i (len s))
+    s
+    (let ((b (byte s i)))
+      (if (and (fx>= b 97) (fx<= b 122))
+        (set-byte s i (fx- b 32))
+        (upper-first-letter s (fx+ i 1))))))
+
+;; Verify Bech32 mixed-case smuggling, HRP bounds, Bech32 vs Bech32m confusion, padding & DoS caps.
+(def- test-bech32-hardening ((n i64)) -> i64
+  (let* ((raw32 (seed32 "cve-bech32-key"))
+         (b32-ok (need (b32/bech32-encode-bytes "age" raw32) "b32-enc"))
+         (b32m-ok (need (b32/bech32m-encode-bytes "bc" (sub raw32 0 20)) "b32m-enc"))
+         ;; Mixed-case smuggling variants (uppercase HRP char / uppercase data char / UPPER HRP + lower data)
+         (mix-hrp (cat "Age" (sub b32-ok 3 (len b32-ok))))
+         (mix-hrp-data (cat "AGE" (sub b32-ok 3 (len b32-ok))))
+         (mix-data (upper-first-letter b32-ok 4))
+         (hrp-84 (cat (rep-byte 97 84 (strbuf-new 84)) "1qqqqqq"))
+         (over-90 (cat "a1" (rep-byte 113 89 (strbuf-new 89))))
+         (ctl-hrp (cat "a" (bytes-byte 32) "1qqqqqq"))
+         (del-hrp (cat "a" (bytes-byte 127) "1qqqqqq"))
+         ;; Non-zero trailing padding bits in 5->8 convert-bits: two 5-bit values [0, 1] -> 10 bits, 2 leftover = 01 != 0
+         (bad-pad5 (cat (bytes-byte 0) (bytes-byte 1)))
+         (bad-pad-b32 (need (b32/bech32-encode "t" bad-pad5) "b32-bad-pad"))
+         ;; Excess zero padding: 3 x 5-bit = 15 bits -> 7 leftover bits >= frombits(5)
+         (excess-pad5 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (excess-pad-b32 (need (b32/bech32-encode "t" excess-pad5) "b32-excess-pad"))
+         (n (chk n "Bech32 positive control" (equal (b32/bech32decoded-data (need (b32/bech32-decode-bytes b32-ok) "b32-dec")) raw32)))
+         (n (chk n "Bech32m positive control" (equal (b32/bech32decoded-data (need (b32/bech32m-decode-bytes b32m-ok) "b32m-dec")) (sub raw32 0 20))))
+         (n (chk n "Bech32 rejects mixed-case HRP smuggling" (is-err (b32/bech32-decode mix-hrp))))
+         (n (chk n "Bech32 rejects UPPER HRP + lower data smuggling" (is-err (b32/bech32-decode mix-hrp-data))))
+         (n (chk n "Bech32 rejects mixed-case data smuggling" (is-err (b32/bech32-decode mix-data))))
+         (n (chk n "Bech32 rejects empty HRP" (is-err (b32/bech32-decode "1qqqqqq"))))
+         (n (chk n "Bech32 rejects HRP > 83 chars" (is-err (b32/bech32-decode-limit hrp-84 128))))
+         (n (chk n "Bech32 rejects space/CTL byte in HRP" (is-err (b32/bech32-decode ctl-hrp))))
+         (n (chk n "Bech32 rejects DEL (0x7f) byte in HRP" (is-err (b32/bech32-decode del-hrp))))
+         (n (chk n "Bech32m rejects Bech32 checksum constant (BIP-350 confusion)" (is-err (b32/bech32m-decode b32-ok))))
+         (n (chk n "Bech32 rejects Bech32m checksum constant (BIP-173 confusion)" (is-err (b32/bech32-decode b32m-ok))))
+         (n (chk n "Bech32 rejects oversized > 90 char input DoS" (is-err (b32/bech32-decode over-90))))
+         (n (chk n "Bech32 rejects short checksum (< 6 chars)" (is-err (b32/bech32-decode "a1qqqqq"))))
+         (n (chk n "Bech32 rejects corrupted checksum" (is-err (b32/bech32-decode (flip-byte b32-ok (fx- (len b32-ok) 1) 1)))))
+         (n (chk n "Bech32 rejects non-zero padding bits in convert-bits" (is-err (b32/bech32-decode-bytes bad-pad-b32))))
+         (n (chk n "Bech32 rejects excess zero padding in convert-bits" (is-err (b32/bech32-decode-bytes excess-pad-b32)))))
+    n))
+
+;; ---------------------------------------------------------------------------
+;; 10. Extended JWT / JWS Hardening (jwt_checked, webauth, web.auth)
+;; ---------------------------------------------------------------------------
+
+;; Build a valid HS256 compact JWT with arbitrary raw header JSON and payload JSON.
+(def- forge-hs256-tok ((secret str) (hdr-json str) (pay-json str)) -> str
+  (let ((inp (cat (c/base64url-nopad-encode hdr-json) "." (c/base64url-nopad-encode pay-json))))
+    (cat inp "." (c/base64url-nopad-encode (c/hmac-sha256 secret inp)))))
+
+;; Verify jwt_checked + webauth + web.auth against alg confusion, dup keys, non-canonical b64url, DoS & bad exp/nbf.
+(def- test-jwt-extended-hardening ((n i64)) -> i64
+  (let* ((now 1750000000)
+         (sec (seed32 "cve-jwt-ext-sec"))
+         (ed-seed (seed32 "cve-jwt-ext-ed"))
+         (ed-pub (need (c/ed25519-public-key ed-seed) "jwt-ext-ed-pub"))
+         (ed-tok (need (wa/jwt-sign-ed25519 ed-seed "{\"sub\":\"alice\",\"exp\":1750003600}") "jwt-ext-ed"))
+         (u-ed (u8s ed-tok))
+         (mk-jc (lambda ((h str) (p str) (s str)) -> u8-vec
+                  (u8s (cat (c/base64url-nopad-encode h) "." (c/base64url-nopad-encode p) "." s))))
+         (sig-ok (c/base64url-nopad-encode (seed64 "sig")))
+         (u-none1 (funcall mk-jc "{\"alg\":\"none\"}" "{}" sig-ok))
+         (u-none2 (funcall mk-jc "{\"alg\":\"NoNe\"}" "{}" sig-ok))
+         (u-none3 (funcall mk-jc "{\"alg\":\"\\u006eone\"}" "{}" sig-ok))
+         (u-dupalg (funcall mk-jc "{\"alg\":\"EdDSA\",\"alg\":\"HS256\"}" "{}" sig-ok))
+         (u-dupalg-u (funcall mk-jc "{\"alg\":\"EdDSA\",\"\\u0061lg\":\"HS256\"}" "{}" sig-ok))
+         (u-nonstr (funcall mk-jc "{\"alg\":123}" "{}" sig-ok))
+         (u-miss (funcall mk-jc "{\"typ\":\"JWT\"}" "{}" sig-ok))
+         (u-hs256 (funcall mk-jc "{\"alg\":\"HS256\"}" "{}" sig-ok))
+         (u-crit (funcall mk-jc "{\"alg\":\"EdDSA\",\"crit\":[\"exp\"]}" "{}" sig-ok))
+         (u-surr (funcall mk-jc "{\"alg\":\"EdDSA\"}" "{\"x\":\"\\uD800\"}" sig-ok))
+         ;; Deep JSON nesting bomb (depth 65 > max-depth 60)
+         (deep-pay (cat "{\"a\":" (rep-byte 91 65 (strbuf-new 65)) "1" (rep-byte 93 65 (strbuf-new 65)) "}"))
+         (u-deep (funcall mk-jc "{\"alg\":\"EdDSA\"}" deep-pay sig-ok))
+         ;; Non-canonical Base64URL trailing bits ("AB" has low 4 bits of 'B'=1 != 0)
+         (u-nc-b64 (u8s (cat (c/base64url-nopad-encode "{\"alg\":\"EdDSA\"}") "." (c/base64url-nopad-encode "{}") ".AB")))
+         (u-pad-b64 (u8s (cat (c/base64url-nopad-encode "{\"alg\":\"EdDSA\"}") "." (c/base64url-nopad-encode "{}") ".AAA=")))
+         (u-len1-b64 (u8s (cat (c/base64url-nopad-encode "{\"alg\":\"EdDSA\"}") "." (c/base64url-nopad-encode "{}") ".AAAAA")))
+         ;; RFC 8725 untrusted header injection (jku/jwk/x5u/x5c/non-string typ) + dup keys + overflow/neg exp/nbf
+         (ok-pay "{\"sub\":\"alice\",\"exp\":1750003600}")
+         (t-jku (forge-hs256-tok sec "{\"alg\":\"HS256\",\"jku\":\"https://evil.test/jwks\"}" ok-pay))
+         (t-jwk (forge-hs256-tok sec "{\"alg\":\"HS256\",\"jwk\":{\"kty\":\"oct\"}}" ok-pay))
+         (t-x5u (forge-hs256-tok sec "{\"alg\":\"HS256\",\"x5u\":\"https://evil.test/cert\"}" ok-pay))
+         (t-x5c (forge-hs256-tok sec "{\"alg\":\"HS256\",\"x5c\":[\"AAAA\"]}" ok-pay))
+         (t-badkid (forge-hs256-tok sec "{\"alg\":\"HS256\",\"kid\":123}" ok-pay))
+         (t-badtyp (forge-hs256-tok sec "{\"alg\":\"HS256\",\"typ\":123}" ok-pay))
+         (t-u-jku (forge-hs256-tok sec "{\"alg\":\"HS256\",\"\\u006aku\":\"https://evil.test/jwks\"}" ok-pay))
+         (t-dup-kid (forge-hs256-tok sec "{\"alg\":\"HS256\",\"kid\":\"a\",\"\\u006bid\":\"b\"}" ok-pay))
+         (t-nested-jku (forge-hs256-tok sec "{\"alg\":\"HS256\",\"x-meta\":{\"jku\":\"harmless\"}}" ok-pay))
+         (t-dup-pay (forge-hs256-tok sec "{\"alg\":\"HS256\"}" "{\"sub\":\"guest\",\"sub\":\"admin\",\"exp\":1750003600}"))
+         (t-neg-exp (forge-hs256-tok sec "{\"alg\":\"HS256\"}" "{\"sub\":\"alice\",\"exp\":-1}"))
+         (t-ovf-exp (forge-hs256-tok sec "{\"alg\":\"HS256\"}" "{\"sub\":\"alice\",\"exp\":9007199254740992}"))
+         (t-ovf-nbf (forge-hs256-tok sec "{\"alg\":\"HS256\"}" "{\"sub\":\"alice\",\"exp\":1750003600,\"nbf\":9007199254740992}"))
+         (t-inf-exp (forge-hs256-tok sec "{\"alg\":\"HS256\"}" "{\"sub\":\"alice\",\"exp\":1e309}"))
+         (ed-jwk-in (cat (c/base64url-nopad-encode "{\"alg\":\"EdDSA\",\"jwk\":{\"kty\":\"OKP\"}}") "."
+                         (c/base64url-nopad-encode ok-pay)))
+         (ed-jwk-tok (cat ed-jwk-in "." (c/base64url-nopad-encode (need (c/ed25519-sign ed-seed ed-jwk-in) "ed-jwk-sig"))))
+         ;; jwt_checked checks
+         (n (chk n "jwt_checked EdDSA positive control" (fx= (jwtc/jwt-validate-compact u-ed 0 (u8-vec-len u-ed) 12 4096 4096 1024 4096 60) 13)))
+         (n (chk n "jwt_checked rejects alg=none (-13)" (fx= (jwtc/jwt-validate-compact u-none1 0 (u8-vec-len u-none1) 12 8191 4096 1024 4096 60) -13)))
+         (n (chk n "jwt_checked rejects alg=NoNe (-13)" (fx= (jwtc/jwt-validate-compact u-none2 0 (u8-vec-len u-none2) 12 8191 4096 1024 4096 60) -13)))
+         (n (chk n "jwt_checked rejects Unicode-escaped alg=none (-13)" (fx= (jwtc/jwt-validate-compact u-none3 0 (u8-vec-len u-none3) 12 8191 4096 1024 4096 60) -13)))
+         (n (chk n "jwt_checked rejects duplicate alg (-16)" (fx= (jwtc/jwt-validate-compact u-dupalg 0 (u8-vec-len u-dupalg) 12 8191 4096 1024 4096 60) -16)))
+         (n (chk n "jwt_checked rejects Unicode-escaped dup alg (-16)" (fx= (jwtc/jwt-validate-compact u-dupalg-u 0 (u8-vec-len u-dupalg-u) 12 8191 4096 1024 4096 60) -16)))
+         (n (chk n "jwt_checked rejects non-string alg (-15)" (fx= (jwtc/jwt-validate-compact u-nonstr 0 (u8-vec-len u-nonstr) 12 8191 4096 1024 4096 60) -15)))
+         (n (chk n "jwt_checked rejects missing alg (-14)" (fx= (jwtc/jwt-validate-compact u-miss 0 (u8-vec-len u-miss) 12 8191 4096 1024 4096 60) -14)))
+         (n (chk n "jwt_checked rejects HS256 under EdDSA-only mask (-17)" (fx= (jwtc/jwt-validate-compact u-hs256 0 (u8-vec-len u-hs256) 12 4096 4096 1024 4096 60) -17)))
+         (n (chk n "jwt_checked rejects crit header under FLAG-REJECT-CRIT (-12)" (fx= (jwtc/jwt-validate-compact u-crit 0 (u8-vec-len u-crit) 12 4096 4096 1024 4096 60) -12)))
+         (n (chk n "jwt_checked rejects lone surrogate in payload (-12)" (fx= (jwtc/jwt-validate-compact u-surr 0 (u8-vec-len u-surr) 12 4096 4096 1024 4096 60) -12)))
+         (n (chk n "jwt_checked rejects depth-65 JSON nesting bomb (-12)" (fx= (jwtc/jwt-validate-compact u-deep 0 (u8-vec-len u-deep) 12 4096 4096 1024 4096 60) -12)))
+         (n (chk n "jwt_checked rejects non-canonical b64url trailing bits (-4)" (fx= (jwtc/jwt-validate-compact u-nc-b64 0 (u8-vec-len u-nc-b64) 12 4096 4096 1024 4096 60) -4)))
+         (n (chk n "jwt_checked rejects padded '=' b64url (-2)" (fx= (jwtc/jwt-validate-compact u-pad-b64 0 (u8-vec-len u-pad-b64) 12 4096 4096 1024 4096 60) -2)))
+         (n (chk n "jwt_checked rejects mod-4==1 b64url length (-3)" (fx= (jwtc/jwt-validate-compact u-len1-b64 0 (u8-vec-len u-len1-b64) 12 4096 4096 1024 4096 60) -3)))
+         (n (chk n "jwt_checked rejects oversized header cap DoS (-11)" (fx= (jwtc/jwt-validate-compact u-ed 0 (u8-vec-len u-ed) 12 4096 4096 8 4096 60) -11)))
+         (n (chk n "jwt_checked rejects oversized payload cap DoS (-11)" (fx= (jwtc/jwt-validate-compact u-ed 0 (u8-vec-len u-ed) 12 4096 4096 1024 8 60) -11)))
+         ;; webauth & web.auth RFC 8725 / NumericDate / dup-key checks
+         (n (chk n "webauth HS256 rejects untrusted jku header" (is-err (wa/jwt-verify-hs256 sec t-jku now))))
+         (n (chk n "webauth HS256 rejects untrusted jwk header" (is-err (wa/jwt-verify-hs256 sec t-jwk now))))
+         (n (chk n "webauth HS256 rejects untrusted x5u header" (is-err (wa/jwt-verify-hs256 sec t-x5u now))))
+         (n (chk n "webauth HS256 rejects untrusted x5c header" (is-err (wa/jwt-verify-hs256 sec t-x5c now))))
+         (n (chk n "webauth HS256 rejects non-string kid header" (is-err (wa/jwt-verify-hs256 sec t-badkid now))))
+         (n (chk n "webauth HS256 rejects non-string typ header" (is-err (wa/jwt-verify-hs256 sec t-badtyp now))))
+         (n (chk n "webauth HS256 rejects Unicode-escaped \\u006aku header" (is-err (wa/jwt-verify-hs256 sec t-u-jku now))))
+         (n (chk n "webauth HS256 rejects duplicate decoded header key kid + \\u006bid" (is-err (wa/jwt-verify-hs256 sec t-dup-kid now))))
+         (n (chk n "webauth HS256 accepts unrelated nested jku object" (not (is-err (wa/jwt-verify-hs256 sec t-nested-jku now)))))
+         (n (chk n "webauth EdDSA rejects untrusted jwk header" (is-err (wa/jwt-verify-ed25519 ed-pub ed-jwk-tok now))))
+         (n (chk n "web.auth HS256 rejects untrusted jku header" (is-err (wauth/jwt-verify-hs256 sec t-jku now nil nil))))
+         (n (chk n "web.auth HS256 rejects untrusted jwk header" (is-err (wauth/jwt-verify-hs256 sec t-jwk now nil nil))))
+         (n (chk n "web.auth HS256 rejects untrusted x5u header" (is-err (wauth/jwt-verify-hs256 sec t-x5u now nil nil))))
+         (n (chk n "web.auth HS256 rejects untrusted x5c header" (is-err (wauth/jwt-verify-hs256 sec t-x5c now nil nil))))
+         (n (chk n "web.auth HS256 rejects non-string kid header" (is-err (wauth/jwt-verify-hs256 sec t-badkid now nil nil))))
+         (n (chk n "web.auth HS256 rejects non-string typ header" (is-err (wauth/jwt-verify-hs256 sec t-badtyp now nil nil))))
+         (n (chk n "webauth HS256 rejects duplicate payload key" (is-err (wa/jwt-verify-hs256 sec t-dup-pay now))))
+         (n (chk n "webauth HS256 rejects negative exp (-1)" (is-err (wa/jwt-verify-hs256 sec t-neg-exp now))))
+         (n (chk n "webauth HS256 rejects overflow exp (2^53)" (is-err (wa/jwt-verify-hs256 sec t-ovf-exp now))))
+         (n (chk n "webauth HS256 rejects overflow nbf (2^53)" (is-err (wa/jwt-verify-hs256 sec t-ovf-nbf now))))
+         (n (chk n "webauth HS256 rejects +Inf exp (1e309)" (is-err (wa/jwt-verify-hs256 sec t-inf-exp now)))))
+    n))
+
+;; ---------------------------------------------------------------------------
+;; 11. COSE / CBOR / Passkey CBOR Hardening (cose_checked, cbor_checked, mvc.auth_cbor)
+;; ---------------------------------------------------------------------------
+
+;; Build a CBOR Sign1 byte string [bstr(prot), unprot-raw, bstr(pay), bstr(sig)] with optional tag 18.
+(def- mk-cose-sign1 ((prot-raw str) (unprot-raw str) (pay str) (sig str)) -> u8-vec
+  (let* ((bstr (lambda ((b str)) -> str
+                 (let ((l (len b)))
+                   (cond ((fx< l 24) (cat (bytes-byte (fx+ 64 l)) b))
+                         ((fx< l 256) (cat (bytes-byte 88) (bytes-byte l) b))
+                         (t (cat (bytes-byte 89) (bytes-byte (fxshr l 8)) (bytes-byte (fxand l 255)) b)))))))
+    (u8s (cat (hx "d284") (funcall bstr prot-raw) unprot-raw (funcall bstr pay) (funcall bstr sig)))))
+
+;; Verify COSE_Sign1/Mac0 & CBOR duplicate keys, non-canonical ints, alg confusion, header shadowing & depth bombs.
+(def- test-cose-cbor-hardening ((n i64)) -> i64
+  (let* ((sig64 (seed64 "cose-ed-sig"))
+         (sig63 (sub sig64 0 63))
+         (mac32 (seed32 "cose-mac-tag"))
+         ;; Canonical COSE_Sign1 (alg = -8 EdDSA: {1: -8} = a1 01 27)
+         (c-good (mk-cose-sign1 (hx "a10127") (hx "a0") "payload" sig64))
+         ;; Duplicate CBOR map key in protected header: {1: -8, 1: -8} = a2 01 27 01 27
+         (c-dup-prot (mk-cose-sign1 (hx "a201270127") (hx "a0") "payload" sig64))
+         ;; Unsorted CBOR map keys in protected header: {4: h'01', 1: -8} = a2 04 41 01 01 27
+         (c-unsort-prot (mk-cose-sign1 (hx "a20441010127") (hx "a0") "payload" sig64))
+         ;; Non-canonical integer encoding in protected header: {1 (2-byte 18 01): -8} = a1 18 01 27
+         (c-noncanon-int (mk-cose-sign1 (hx "a1180127") (hx "a0") "payload" sig64))
+         ;; Duplicate key in unprotected header: {4: h'01', 4: h'02'} = a2 04 41 01 04 41 02
+         (c-dup-unprot (mk-cose-sign1 (hx "a10127") (hx "a2044101044102") "payload" sig64))
+         ;; Header shadowing CVE: alg (label 1) placed in unprotected header
+         (c-alg-unprot (mk-cose-sign1 (hx "a10127") (hx "a10126") "payload" sig64))
+         ;; Header collision CVE: kid (label 4) in BOTH protected and unprotected headers
+         (c-kid-shadow (mk-cose-sign1 (hx "a20127044101") (hx "a1044102") "payload" sig64))
+         ;; Algorithm confusion: HMAC-256 (alg=5) inside COSE_Sign1
+         (c-mac-in-sign1 (mk-cose-sign1 (hx "a10105") (hx "a0") "payload" mac32))
+         ;; Algorithm confusion: ES256 (alg=-7) when caller allows only EdDSA (mask=8)
+         (c-es256 (mk-cose-sign1 (hx "a10126") (hx "a0") "payload" sig64))
+         ;; Signature length mismatch (63B for EdDSA)
+         (c-bad-siglen (mk-cose-sign1 (hx "a10127") (hx "a0") "payload" sig63))
+         ;; Unknown crit (label 2) in protected header: {1: -8, 2: [99]} = a2 01 27 02 81 18 63
+         (c-unk-crit (mk-cose-sign1 (hx "a2012702811863") (hx "a0") "payload" sig64))
+         ;; Trailing garbage byte after COSE_Sign1
+         (c-trail (u8s (cat (hx "d28443a10127a047") "payload" (hx "5840") sig64 (hx "00"))))
+         ;; Indefinite-length outer array (9f ... ff)
+         (c-indef (u8s (cat (hx "d29f43a10127a047") "payload" (hx "5840") sig64 (hx "ff"))))
+         ;; Deep CBOR nesting bomb inside protected header custom claim (depth 8 > COSE depth cap 5)
+         (c-deep (mk-cose-sign1 (cat (hx "a2012709") (rep-byte 129 8 (strbuf-new 8)) (hx "00")) (hx "a0") "payload" sig64))
+         ;; Huge CBOR nesting bombs for cbor_checked (depth 66 > cap 64) and Passkey auth_cbor (depth 8 > cap 4)
+         (cbor-bomb66 (u8s (cat (rep-byte 129 66 (strbuf-new 66)) (hx "00"))))
+         (cbor-bomb8 (cat (rep-byte 129 8 (strbuf-new 8)) (hx "00")))
+         (cbor-dup (hx "a201010102"))
+         (cbor-nonshort (hx "1805"))
+         (cbor-indef (hx "9fff"))
+         (n (chk n "COSE_Sign1 EdDSA positive control" (fx> (cosec/cose-validate-sign1 c-good 0 (u8-vec-len c-good) 1 8 4096) 0)))
+         (n (chk n "COSE rejects duplicate protected map keys (-5)" (fx= (cosec/cose-validate-sign1 c-dup-prot 0 (u8-vec-len c-dup-prot) 1 8 4096) -5)))
+         (n (chk n "COSE rejects unsorted protected map keys (-5)" (fx= (cosec/cose-validate-sign1 c-unsort-prot 0 (u8-vec-len c-unsort-prot) 1 8 4096) -5)))
+         (n (chk n "COSE rejects non-canonical CBOR int in protected header (-5)" (fx= (cosec/cose-validate-sign1 c-noncanon-int 0 (u8-vec-len c-noncanon-int) 1 8 4096) -5)))
+         (n (chk n "COSE rejects duplicate unprotected map keys (-6)" (fx= (cosec/cose-validate-sign1 c-dup-unprot 0 (u8-vec-len c-dup-unprot) 1 8 4096) -6)))
+         (n (chk n "COSE rejects alg in unprotected header (-7)" (fx= (cosec/cose-validate-sign1 c-alg-unprot 0 (u8-vec-len c-alg-unprot) 1 8 4096) -7)))
+         (n (chk n "COSE rejects header shadowing kid in both buckets (-7)" (fx= (cosec/cose-validate-sign1 c-kid-shadow 0 (u8-vec-len c-kid-shadow) 1 8 4096) -7)))
+         (n (chk n "COSE_Sign1 rejects MAC alg=5 confusion (-9)" (fx= (cosec/cose-validate-sign1 c-mac-in-sign1 0 (u8-vec-len c-mac-in-sign1) 1 1023 4096) -9)))
+         (n (chk n "COSE_Sign1 rejects ES256 under EdDSA-only mask (-9)" (fx= (cosec/cose-validate-sign1 c-es256 0 (u8-vec-len c-es256) 1 8 4096) -9)))
+         (n (chk n "COSE_Sign1 rejects truncated 63B EdDSA signature (-12)" (fx= (cosec/cose-validate-sign1 c-bad-siglen 0 (u8-vec-len c-bad-siglen) 1 8 4096) -12)))
+         (n (chk n "COSE rejects unknown crit header (-11)" (fx= (cosec/cose-validate-sign1 c-unk-crit 0 (u8-vec-len c-unk-crit) 9 8 4096) -11)))
+         (n (chk n "COSE rejects trailing bytes (-4)" (fx= (cosec/cose-validate-sign1 c-trail 0 (u8-vec-len c-trail) 1 8 4096) -4)))
+         (n (chk n "COSE rejects indefinite-length CBOR (-2)" (fx= (cosec/cose-validate-sign1 c-indef 0 (u8-vec-len c-indef) 1 8 4096) -2)))
+         (n (chk n "COSE rejects depth-8 CBOR nesting bomb (-5)" (fx= (cosec/cose-validate-sign1 c-deep 0 (u8-vec-len c-deep) 1 8 4096) -5)))
+         ;; cbor_checked & Passkey auth_cbor checks
+         (n (chk n "cbor_checked rejects depth-66 CBOR bomb" (fx< (cborc/cbor-validate cbor-bomb66 0 (u8-vec-len cbor-bomb66) 64 4096 t t) 0)))
+         (n (chk n "cbor_checked rejects duplicate CBOR map keys" (fx< (cborc/cbor-validate (u8s cbor-dup) 0 (len cbor-dup) 64 4096 t t) 0)))
+         (n (chk n "cbor_checked rejects non-minimal CBOR int 18 05" (fx< (cborc/cbor-validate (u8s cbor-nonshort) 0 (len cbor-nonshort) 64 4096 t t) 0)))
+         (n (chk n "Passkey auth_cbor rejects depth-8 CBOR bomb" (is-err (acbor/cbor-sub-decode cbor-bomb8 4096))))
+         (n (chk n "Passkey auth_cbor rejects duplicate CBOR map keys" (is-err (acbor/cbor-sub-decode cbor-dup 4096))))
+         (n (chk n "Passkey auth_cbor rejects non-minimal int 18 05" (is-err (acbor/cbor-sub-decode cbor-nonshort 4096))))
+         (n (chk n "Passkey auth_cbor rejects indefinite-length CBOR" (is-err (acbor/cbor-sub-decode cbor-indef 4096)))))
+    n))
+
+;; ---------------------------------------------------------------------------
+;; 12. SSHv2 & Extended X.509 / CRL Hardening (ssh_checked, x509, x509_ext, x509_crl)
+;; ---------------------------------------------------------------------------
+
+;; Build a minimal SSH binary packet [u32 pkt_len][u8 pad_len][payload][pad] with total (4+pkt_len)%8==0.
+(def- mk-ssh-pkt ((msg-type i64)) -> u8-vec
+  (u8s (cat (hx "0000000c0a") (bytes-byte msg-type) (rep-byte 0 10 (strbuf-new 10)))))
+
+;; Build a DER NameConstraints Extension (OID 2.5.29.30, critical) with one permitted GeneralSubtree [tag] val.
+(def- mk-nc-der-ext ((tag i64) (val str)) -> str
+  (let* ((base (cat (bytes-byte tag) (bytes-byte (len val)) val))
+         (nc-val (tlsc/der-seq (cat (bytes-byte 160) (bytes-byte (len (tlsc/der-seq base))) (tlsc/der-seq base)))))
+    (tlsc/der-seq (cat (hx "0603551d1e") (hx "0101ff") (bytes-byte 4) (bytes-byte (len nc-val)) nc-val))))
+
+;; Verify malformed DNS/URI/email NameConstraints (caller & DER) plus exact mod-3 CRL PEM preflight caps.
+(def- test-nc-and-crl-preflight ((root-k x509/X509PrivateKey) (root-c xext/X509Cert) (leaf-pub-raw str)
+                                 (root-dn (list (pair str str))) (dns-c xext/X509Cert) (n i64)) -> i64
+  (let* ((uri-spec (x509/make-certbuildspec 22 (list (cons "CN" "uri")) root-dn 1700000000 1850000000 nil nil 0
+                     (xext/ku-digital-signature) nil nil nil nil (list "https://a.example.com/path") nil nil nil nil))
+         (uri-c (need (x509/x509-parse-der (need (x509/x509-build-cert uri-spec (xext/PkEd25519 leaf-pub-raw) root-k) "uri-b")) "uri-p"))
+         (em-spec (x509/make-certbuildspec 23 (list (cons "CN" "em")) root-dn 1700000000 1850000000 nil nil 0
+                    (xext/ku-digital-signature) nil nil nil (list "alice@a.example.com") nil nil nil nil nil))
+         (em-c (need (x509/x509-parse-der (need (x509/x509-build-cert em-spec (xext/PkEd25519 leaf-pub-raw) root-k) "em-b")) "em-p"))
+         (nc-dot2-excl (xext/make-nameconstraints t t nil (list "..") nil nil nil nil nil nil nil))
+         (nc-uri-dot-excl (xext/make-nameconstraints t t nil nil nil nil nil nil nil (list ".") nil))
+         (nc-uri-dot2-excl (xext/make-nameconstraints t t nil nil nil nil nil nil nil (list "..") nil))
+         (nc-em-dot-excl (xext/make-nameconstraints t t nil nil nil nil nil (list ".") nil nil nil))
+         (nc-em-dot2-excl (xext/make-nameconstraints t t nil nil nil nil nil (list "..") nil nil nil))
+         (nc-dns-sib (xext/make-nameconstraints t t (list "." "example.com") nil nil nil nil nil nil nil nil))
+         (nc-uri-sib (xext/make-nameconstraints t t nil nil nil nil nil nil (list "." "a.example.com") nil nil))
+         ;; CRLs covering all 3 DER length residues mod 3 (crl-num 1, 256, 65536 -> L, L+1, L+2)
+         (root-seed (match root-k ((x509/PrivEd25519 s _) s) (_ "")))
+         (d0 (need (crl/x509-crl-build-ed25519 root-c root-seed 1 1740000000 1760000000 nil) "crl-d0"))
+         (d1 (need (crl/x509-crl-build-ed25519 root-c root-seed 256 1740000000 1760000000 nil) "crl-d1"))
+         (d2 (need (crl/x509-crl-build-ed25519 root-c root-seed 65536 1740000000 1760000000 nil) "crl-d2"))
+         (p0 (need (crl/x509-crl-to-pem d0) "crl-p0"))
+         (p1 (need (crl/x509-crl-to-pem d1) "crl-p1"))
+         (p2 (need (crl/x509-crl-to-pem d2) "crl-p2"))
+         (l0 (len d0)) (l1 (len d1)) (l2 (len d2))
+         (n (chk n "X509 NameConstraints fails closed on '..' excluded DNS"
+              (is-err (xext/x509-check-name-constraints nc-dot2-excl dns-c))))
+         (n (chk n "X509 NameConstraints fails closed on '.' excluded URI"
+              (is-err (xext/x509-check-name-constraints nc-uri-dot-excl uri-c))))
+         (n (chk n "X509 NameConstraints fails closed on '..' excluded URI"
+              (is-err (xext/x509-check-name-constraints nc-uri-dot2-excl uri-c))))
+         (n (chk n "X509 NameConstraints fails closed on '.' excluded email"
+              (is-err (xext/x509-check-name-constraints nc-em-dot-excl em-c))))
+         (n (chk n "X509 NameConstraints fails closed on '..' excluded email"
+              (is-err (xext/x509-check-name-constraints nc-em-dot2-excl em-c))))
+         (n (chk n "X509 NameConstraints rejects '.' alongside valid sibling in permitted DNS"
+              (is-err-has (xext/x509-check-name-constraints nc-dns-sib dns-c) "malformed DNS, URI, or email subtree")))
+         (n (chk n "X509 NameConstraints rejects '.' alongside valid sibling in permitted URI"
+              (is-err-has (xext/x509-check-name-constraints nc-uri-sib uri-c) "malformed DNS, URI, or email subtree")))
+         (n (chk n "X509 DER parse rejects malformed '.' DNS NameConstraint"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 130 "."))))))
+         (n (chk n "X509 DER parse rejects malformed '..' DNS NameConstraint"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 130 ".."))))))
+         (n (chk n "X509 DER parse rejects wildcard DNS NameConstraint"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 130 "*.example.com"))))))
+         (n (chk n "X509 DER parse rejects malformed '.' URI NameConstraint"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 134 "."))))))
+         (n (chk n "X509 DER parse accepts valid '.example.com' DNS NameConstraint"
+              (not (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 130 ".example.com")))))))
+         (n (chk n "X509 CRL mod-3 fixture spans all 3 residues"
+              (and (fx= l1 (fx+ l0 1)) (fx= l2 (fx+ l0 2)))))
+         (n (chk n "X509 CRL PEM accepts exact cap (residue 0/3)"
+              (not (is-err (crl/x509-crl-parse-pem-opts p0 (crl/make-crllimits l0 8192 64 16 16 2048))))))
+         (n (chk n "X509 CRL PEM preflight rejects cap-1 (residue 0/3)"
+              (is-err-has (crl/x509-crl-parse-pem-opts p0 (crl/make-crllimits (fx- l0 1) 8192 64 16 16 2048)) "Base64 payload exceeds max-block-bytes")))
+         (n (chk n "X509 CRL PEM accepts exact cap (residue 1/3)"
+              (not (is-err (crl/x509-crl-parse-pem-opts p1 (crl/make-crllimits l1 8192 64 16 16 2048))))))
+         (n (chk n "X509 CRL PEM preflight rejects cap-1 (residue 1/3)"
+              (is-err-has (crl/x509-crl-parse-pem-opts p1 (crl/make-crllimits (fx- l1 1) 8192 64 16 16 2048)) "Base64 payload exceeds max-block-bytes")))
+         (n (chk n "X509 CRL PEM accepts exact cap (residue 2/3)"
+              (not (is-err (crl/x509-crl-parse-pem-opts p2 (crl/make-crllimits l2 8192 64 16 16 2048))))))
+         (n (chk n "X509 CRL PEM preflight rejects cap-1 (residue 2/3)"
+              (is-err-has (crl/x509-crl-parse-pem-opts p2 (crl/make-crllimits (fx- l2 1) 8192 64 16 16 2048)) "Base64 payload exceeds max-block-bytes"))))
+    (test-nc-empty-and-subtrees root-k leaf-pub-raw dns-c uri-c em-c n)))
+
+;; Verify RFC 5280 s4.2.1.10 empty dNSName constraint, DER email subtree checks & caller-built wildcard/malformed subtrees.
+(def- test-nc-empty-and-subtrees ((root-k x509/X509PrivateKey) (leaf-pub-raw str)
+                                  (dns-c xext/X509Cert) (uri-c xext/X509Cert) (em-c xext/X509Cert) (n i64)) -> i64
+  (let* ((nc-dns-empty-excl (xext/make-nameconstraints t t nil (list "") nil nil nil nil nil nil nil))
+         (nc-dns-wc-excl (xext/make-nameconstraints t t nil (list "*.example.com") nil nil nil nil nil nil nil))
+         (nc-uri-wc-excl (xext/make-nameconstraints t t nil nil nil nil nil nil nil (list "*.example.com") nil))
+         (nc-em-wc-excl (xext/make-nameconstraints t t nil nil nil nil nil (list "*.example.com") nil nil nil))
+         (nc-em-mal-perm (xext/make-nameconstraints t t nil nil nil nil (list "a@@example.com") nil nil nil nil))
+         (nc-em-ctl-perm (xext/make-nameconstraints t t nil nil nil nil
+                           (list (cat "a" (bytes-byte 1) "@example.com")) nil nil nil nil))
+         (n (chk n "X509 DER parse accepts RFC 5280 s4.2.1.10 zero-length dNSName NameConstraint"
+              (not (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 130 "")))))))
+         (n (chk n "X509 DER parse rejects empty URI NameConstraint"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 134 ""))))))
+         (n (chk n "X509 DER parse rejects empty email NameConstraint"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 129 ""))))))
+         (n (chk n "X509 excluded empty dNSName rejects DNS leaf"
+              (is-err-has (xext/x509-check-name-constraints nc-dns-empty-excl dns-c) "excluded by NameConstraints")))
+         (n (chk n "X509 excluded empty dNSName accepts email-only leaf"
+              (not (is-err (xext/x509-check-name-constraints nc-dns-empty-excl em-c)))))
+         (n (chk n "X509 DER parse rejects '.' email NameConstraint (tag 129)"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 129 "."))))))
+         (n (chk n "X509 DER parse rejects 'a@@example.com' email NameConstraint (tag 129)"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 129 "a@@example.com"))))))
+         (n (chk n "X509 DER parse rejects 'a@.example.com' email NameConstraint (tag 129)"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw (mk-nc-der-ext 129 "a@.example.com"))))))
+         (n (chk n "X509 DER parse rejects control byte in email NameConstraint local-part"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw
+                                             (mk-nc-der-ext 129 (cat "a" (bytes-byte 1) "@example.com")))))))
+         (n (chk n "X509 DER parse rejects DEL (0x7F) in email NameConstraint local-part"
+              (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw
+                                             (mk-nc-der-ext 129 (cat "a" (bytes-byte 127) "@example.com")))))))
+         (n (chk n "X509 NameConstraints rejects caller-built excluded wildcard DNS"
+              (is-err-has (xext/x509-check-name-constraints nc-dns-wc-excl dns-c) "malformed DNS, URI, or email subtree")))
+         (n (chk n "X509 NameConstraints rejects caller-built excluded wildcard URI"
+              (is-err-has (xext/x509-check-name-constraints nc-uri-wc-excl uri-c) "malformed DNS, URI, or email subtree")))
+         (n (chk n "X509 NameConstraints rejects caller-built excluded wildcard email"
+              (is-err-has (xext/x509-check-name-constraints nc-em-wc-excl em-c) "malformed DNS, URI, or email subtree")))
+         (n (chk n "X509 NameConstraints rejects caller-built malformed permitted email"
+              (is-err-has (xext/x509-check-name-constraints nc-em-mal-perm em-c) "malformed DNS, URI, or email subtree")))
+         (n (chk n "X509 NameConstraints rejects caller-built control-byte permitted email"
+              (is-err-has (xext/x509-check-name-constraints nc-em-ctl-perm em-c) "malformed DNS, URI, or email subtree"))))
+    n))
+
+;; Verify SSHv2 Terrapin strict-KEX, MPINT, SHA-1 RSA, plus X.509 trailing bytes, pathLen, multi-@ NC & CRL clock.
+(def- test-ssh-and-x509-extended-hardening ((n i64)) -> i64
+  (let* (;; SSHv2 vectors
+         (u-ban (u8s "SSH-2.0-AlienSSH_1.0\r\n"))
+         (u-ban-lf (u8s "SSH-2.0-AlienSSH_1.0\n"))
+         (u-ign (mk-ssh-pkt 2))
+         (u-unimp (mk-ssh-pkt 3))
+         (u-dbg (mk-ssh-pkt 4))
+         (u-kex (mk-ssh-pkt 20))
+         (u-bad-mpint (u8s (hx "000000020001")))
+         (u-sha1-rsa-sig (u8s (cat (hx "00000007") "ssh-rsa" (hx "00000100") (rep-byte 65 256 (strbuf-new 256)))))
+         ;; X.509 & CRL fixtures
+         (root-k (make-ed-priv (seed32 "cve-ext-root")))
+         (leaf-k (make-ed-priv (seed32 "cve-ext-leaf")))
+         (leaf-pub-raw (match leaf-k ((x509/PrivEd25519 _ p) p) (_ "")))
+         (root-dn (list (cons "CN" "Ext Root CA")))
+         (root-spec (x509/make-certbuildspec 1 root-dn root-dn 1700000000 1900000000 t nil 0
+                      (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign)) nil nil nil nil nil nil nil nil nil))
+         (root-der (need (x509/x509-build-self-signed root-spec root-k) "ext-root-build"))
+         (root-c (need (x509/x509-parse-der root-der) "ext-root-parse"))
+         ;; Trailing byte after DER certificate
+         (cert-trail (cat root-der (hx "00")))
+         ;; Negative pathLenConstraint (-1 = 02 01 ff), overflow pathLen (2^31), and pathLen with cA=FALSE
+         (bc-neg (tlsc/der-seq (cat (hx "0603551d13") (hx "0101ff") (hx "040830060101ff0201ff"))))
+         (bc-ovf (tlsc/der-seq (cat (hx "0603551d13") (hx "0101ff") (hx "040c300a0101ff02050080000000"))))
+         (bc-noca (tlsc/der-seq (cat (hx "0603551d13") (hx "0101ff") (hx "04053003020100"))))
+         ;; Multi-@ email NameConstraints bypass attempt: victim@evil.com@good.com under permitted=["good.com"]
+         (em-multi-spec (x509/make-certbuildspec 20 (list (cons "CN" "em-multi")) root-dn 1700000000 1850000000 nil nil 0
+                          (xext/ku-digital-signature) nil nil nil (list "victim@evil.com@good.com") nil nil nil nil nil))
+         (em-multi-c (need (x509/x509-parse-der (need (x509/x509-build-cert em-multi-spec (xext/PkEd25519 leaf-pub-raw) root-k) "em-multi-b")) "em-multi-p"))
+         (nc-em-good (xext/make-nameconstraints t t nil nil nil nil (list "good.com") nil nil nil nil))
+         ;; Single-dot "." malformed DNS NameConstraint must fail closed for both permitted and excluded
+         (dns-spec (x509/make-certbuildspec 21 (list (cons "CN" "a.example.com")) root-dn 1700000000 1850000000 nil nil 0
+                     (xext/ku-digital-signature) nil (list "a.example.com") nil nil nil nil nil nil nil))
+         (dns-c (need (x509/x509-parse-der (need (x509/x509-build-cert dns-spec (xext/PkEd25519 leaf-pub-raw) root-k) "dns-b")) "dns-p"))
+         (nc-dot-perm (xext/make-nameconstraints t t (list ".") nil nil nil nil nil nil nil nil))
+         (nc-dot-excl (xext/make-nameconstraints t t nil (list ".") nil nil nil nil nil nil nil))
+         ;; CRL with negative clock failure + PEM max-der-bytes enforcement
+         (root-seed (match root-k ((x509/PrivEd25519 s _) s) (_ "")))
+         (crl-der (need (crl/x509-crl-build-ed25519 root-c root-seed 1 1740000000 1760000000 nil) "crl-build"))
+         (crl-obj (need (crl/x509-crl-parse-der crl-der) "crl-parse"))
+         (crl-pem (need (crl/x509-crl-to-pem crl-der) "crl-pem"))
+         (crl-small-lim (crl/make-crllimits 64 8192 64 16 16 2048))
+         ;; SSH checks
+         (n (chk n "SSHv2 banner positive control" (fx> (sshc/ssh-validate-banner u-ban 0 (u8-vec-len u-ban) 0) 0)))
+         (n (chk n "SSHv2 rejects LF-only banner (-5)" (fx= (sshc/ssh-validate-banner u-ban-lf 0 (u8-vec-len u-ban-lf) 0) -5)))
+         (n (chk n "SSHv2 Terrapin strict-KEX allows KEXINIT (20)" (fx> (sshc/ssh-validate-packet u-kex 0 (u8-vec-len u-kex) 8 0 65536 1) 0)))
+         (n (chk n "SSHv2 Terrapin CVE-2023-48795 rejects IGNORE (2) (-7)" (fx= (sshc/ssh-validate-packet u-ign 0 (u8-vec-len u-ign) 8 0 65536 1) -7)))
+         (n (chk n "SSHv2 Terrapin CVE-2023-48795 rejects UNIMPLEMENTED (3) (-7)" (fx= (sshc/ssh-validate-packet u-unimp 0 (u8-vec-len u-unimp) 8 0 65536 1) -7)))
+         (n (chk n "SSHv2 Terrapin CVE-2023-48795 rejects DEBUG (4) (-7)" (fx= (sshc/ssh-validate-packet u-dbg 0 (u8-vec-len u-dbg) 8 0 65536 1) -7)))
+         (n (chk n "SSHv2 rejects non-minimal MPINT (-11)" (fx= (sshc/ssh-validate-mpint u-bad-mpint 0 (u8-vec-len u-bad-mpint) 2) -11)))
+         (n (chk n "SSHv2 rejects SHA-1 ssh-rsa sig by default (-12)" (fx= (sshc/ssh-validate-sig u-sha1-rsa-sig 0 (u8-vec-len u-sha1-rsa-sig) 0) -12)))
+         ;; Extended X.509 & CRL checks
+         (n (chk n "X509 rejects trailing byte after DER certificate" (is-err (x509/x509-parse-der cert-trail))))
+         (n (chk n "X509 strict rejects trailing byte after DER certificate" (is-err (x509/x509-parse-strict cert-trail))))
+         (n (chk n "X509 rejects negative pathLenConstraint (-1)" (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw bc-neg)))))
+         (n (chk n "X509 rejects overflow pathLenConstraint (2^31)" (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw bc-ovf)))))
+         (n (chk n "X509 rejects pathLenConstraint when cA omitted/FALSE" (is-err (x509/x509-parse-der (build-cert-with-ext root-k leaf-pub-raw bc-noca)))))
+         (n (chk n "X509 NameConstraints rejects multi-@ email bypass victim@evil.com@good.com"
+              (is-err (xext/x509-check-name-constraints nc-em-good em-multi-c))))
+         (n (chk n "X509 NameConstraints fails closed on single-dot '.' permitted DNS"
+              (is-err (xext/x509-check-name-constraints nc-dot-perm dns-c))))
+         (n (chk n "X509 NameConstraints fails closed on single-dot '.' excluded DNS"
+              (is-err (xext/x509-check-name-constraints nc-dot-excl dns-c))))
+         (n (chk n "X509 CRL positive control" (not (is-err (crl/x509-crl-verify crl-obj root-c (crl/x509-crl-verify-opts 1750000000))))))
+         (n (chk n "X509 CRL fails closed on negative clock now=-1"
+              (is-err-has (crl/x509-crl-verify crl-obj root-c (crl/x509-crl-verify-opts -1)) "negative verification timestamp")))
+         (n (chk n "X509 CRL PEM enforces max-der-bytes pre-allocation cap"
+              (is-err-has (crl/x509-crl-parse-pem-opts crl-pem crl-small-lim) "exceeds max-block-bytes"))))
+    (test-nc-and-crl-preflight root-k root-c leaf-pub-raw root-dn dns-c n)))
+
+;; Fuzz loop for PEM strict & lax decoders (200 mutations): must never crash or panic.
+(def- fuzz-pem ((seed str) (s i64) (rem i64) (n i64)) -> (pair i64 i64)
+  (if (fx<= rem 0) (cons s n)
+    (let* ((mp (mutate-bytes seed s))
+           (m (cdr mp))
+           (_ (pem/pem-decode-all m))
+           (_ (pem/pem-decode-strict m "CERTIFICATE")))
+      (fuzz-pem seed (car mp) (fx- rem 1) (fx+ n 1)))))
+
+;; Fuzz loop for Bech32 / Bech32m decoders (200 mutations): must never crash or panic.
+(def- fuzz-bech32 ((seed str) (s i64) (rem i64) (n i64)) -> (pair i64 i64)
+  (if (fx<= rem 0) (cons s n)
+    (let* ((mp (mutate-bytes seed s))
+           (m (cdr mp))
+           (_ (b32/bech32-decode m))
+           (_ (b32/bech32m-decode m)))
+      (fuzz-bech32 seed (car mp) (fx- rem 1) (fx+ n 1)))))
+
+;; Fuzz loop for COSE_Sign1 checked validator (200 mutations): must never crash or panic.
+(def- fuzz-cose ((seed str) (s i64) (rem i64) (n i64)) -> (pair i64 i64)
+  (if (fx<= rem 0) (cons s n)
+    (let* ((mp (mutate-bytes seed s))
+           (u (u8s (cdr mp)))
+           (_ (cosec/cose-validate-sign1 u 0 (u8-vec-len u) 1 8 4096)))
+      (fuzz-cose seed (car mp) (fx- rem 1) (fx+ n 1)))))
+
+;; Fuzz loop for jwt_checked compact validator (200 mutations): must never crash or panic.
+(def- fuzz-jwt-checked ((seed str) (s i64) (rem i64) (n i64)) -> (pair i64 i64)
+  (if (fx<= rem 0) (cons s n)
+    (let* ((mp (mutate-bytes seed s))
+           (u (u8s (cdr mp)))
+           (_ (jwtc/jwt-validate-compact u 0 (u8-vec-len u) 12 4096 4096 1024 4096 60)))
+      (fuzz-jwt-checked seed (car mp) (fx- rem 1) (fx+ n 1)))))
+
+;; Run all deterministic mutation fuzzers; returns (asserted-checks . crash-only-iters).
 (def- run-mutation-fuzzer () -> (pair i64 i64)
   (let* ((now 1750000000)
          ;; Valid seeds for each corpus
@@ -856,6 +1489,9 @@
          (rspec (x509/make-certbuildspec 9 (list (cons "CN" "fuzz.local")) (list (cons "CN" "fuzz.local"))
                   1700000000 1850000000 t nil 0 (xext/ku-key-cert-sign) nil nil nil nil nil nil nil nil nil))
          (x509-seed (need (x509/x509-build-self-signed rspec rk) "fuzz-x509-seed"))
+         (pem-seed (need (pem/pem-encode "CERTIFICATE" x509-seed) "fuzz-pem-seed"))
+         (b32-seed (need (b32/bech32-encode-bytes "age" (seed32 "fuzz-b32")) "fuzz-b32-seed"))
+         (cose-seed (cat (hx "d28443a10127a047") "payload" (hx "5840") (seed64 "fuzz-cose-sig")))
          (ed-seed (seed32 "fuzz-jwt"))
          (ed-pub (need (c/ed25519-public-key ed-seed) "fuzz-ed-pub"))
          (jwt-seed (need (wa/jwt-sign-ed25519 ed-seed "{\"sub\":\"fuzz\",\"exp\":1750003600}") "fuzz-jwt-seed"))
@@ -881,18 +1517,22 @@
          (r3 (need (noise/noise-read-message (noise/handshakewriteresult-state w2) (noise/handshakewriteresult-message w3)) "f-r3"))
          (n-ct (noise/transportstepresult-data (need (noise/noise-encrypt-transport (need-ts (noise/handshakewriteresult-transport w3)) "fuzz-noise") "f-ne")))
          (ts-r (need-ts (noise/handshakereadresult-transport r3)))
-         ;; Crash-only fuzzers (3 x 400 = 1,200): ASN.1, X.509, JWKS
+         ;; Crash-only fuzzers (3 x 400 + 4 x 200 = 2,000): ASN.1, X.509, JWKS, PEM, Bech32, COSE, jwt_checked
          (c1 (fuzz-asn1 der-seed 1337001 400 0))
          (c2 (fuzz-x509 x509-seed (car c1) 400 (cdr c1)))
          (c3 (fuzz-jwks jwks-seed (car c2) 400 (cdr c2)))
+         (c4 (fuzz-pem pem-seed (car c3) 200 (cdr c3)))
+         (c5 (fuzz-bech32 b32-seed (car c4) 200 (cdr c4)))
+         (c6 (fuzz-cose cose-seed (car c5) 200 (cdr c5)))
+         (c7 (fuzz-jwt-checked jwt-seed (car c6) 200 (cdr c6)))
          ;; Asserted no-forgery fuzzers (4 x 400 = 1,600): JWT, ML-KEM, ML-DSA, age/Noise
-         (a1 (fuzz-jwt jwt-seed ed-pub ks now (car c3) 400 0))
+         (a1 (fuzz-jwt jwt-seed ed-pub ks now (car c7) 400 0))
          (a2 (fuzz-mlkem (kem/kemkeys-ek kk) (kem/kemkeys-dk kk) (kem/kemenc-ct kenc) (kem/kemenc-ss kenc) (car a1) 400 (cdr a1)))
          (a3 (fuzz-mldsa (dsa/keypair-pk dkp) dsig (car a2) 400 (cdr a2)))
          (a4 (fuzz-age-noise (age/ageidentity-identity-str aid) age-ct ts-r n-ct (car a3) 400 (cdr a3))))
-    (cons (cdr a4) (cdr c3))))
+    (cons (cdr a4) (cdr c7))))
 
-;; Entry point: run all named CVE-class suites + 2,800 deterministic mutations and report exact check count.
+;; Entry point: run all named CVE-class suites + 3,600 deterministic mutations and report exact check count.
 (def main () -> str
   (let* ((n0 0)
          (n1 (test-asn1-hardening n0))
@@ -902,8 +1542,13 @@
          (n5 (test-pqc-hardening n4))
          (n6 (test-webauth-hardening n5))
          (n7 (test-noise-and-age-hardening n6))
+         (n8 (test-pem-hardening n7))
+         (n9 (test-bech32-hardening n8))
+         (n10 (test-jwt-extended-hardening n9))
+         (n11 (test-cose-cbor-hardening n10))
+         (n12 (test-ssh-and-x509-extended-hardening n11))
          (fz (run-mutation-fuzzer)))
-    (cat "ADVERSARIAL_CVE_SUITE_OK cve_checks=" (str n7) " asserted=" (str (car fz))
+    (cat "ADVERSARIAL_CVE_SUITE_OK cve_checks=" (str n12) " asserted=" (str (car fz))
          " crash_only=" (str (cdr fz)))))
 
 (print (main))

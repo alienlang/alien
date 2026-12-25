@@ -945,13 +945,16 @@
   (def x509-crl-parse-der ((der str)) -> (r/Result X509Crl str)
     (x509-crl-parse-der-opts der (x509-crl-default-limits)))
 
-  ;; Parse a PEM-encoded ("X509 CRL") RFC 5280 CRL with explicit resource limits.
+  ;; Parse a PEM-encoded ("X509 CRL") RFC 5280 CRL with explicit resource limits enforced before decoding.
   (def x509-crl-parse-pem-opts ((pem-text str) (lim CrlLimits)) -> (r/Result X509Crl str)
     (if (fx> (len pem-text) (crllimits-max-pem-bytes lim))
       (r/Err "x509_crl: PEM CRL exceeds max-pem-bytes")
-      (match (pem/pem-decode-one pem-text "X509 CRL")
-        ((r/Err e) (r/Err (cat "x509_crl: PEM decode failed: " e)))
-        ((r/Ok blk) (x509-crl-parse-der-opts (pem/pemblock-bytes blk) lim)))))
+      (let ((plim (pem/pemlimits-with-max-block-bytes
+                    (pem/pemlimits-with-max-input (pem/pem-default-limits) (crllimits-max-pem-bytes lim))
+                    (crllimits-max-der-bytes lim))))
+        (match (pem/pem-decode-one-opts pem-text "X509 CRL" plim)
+          ((r/Err e) (r/Err (cat "x509_crl: PEM decode failed: " e)))
+          ((r/Ok blk) (x509-crl-parse-der-opts (pem/pemblock-bytes blk) lim))))))
 
   ;; Parse a PEM-encoded ("X509 CRL") RFC 5280 CRL using default resource limits.
   (def x509-crl-parse-pem ((pem-text str)) -> (r/Result X509Crl str)
@@ -984,6 +987,8 @@
               (or (crlidp-indirect? idp) (crlidp-only-attr? idp)
                   (crlidp-has-dp? idp) (crlidp-has-only-some-reasons? idp)))
          (r/Err "x509_crl: partitioned, partial-reason, indirect, or attribute-only IDP CRL rejected"))
+        ((fx< now 0)
+         (r/Err "x509_crl: negative verification timestamp (clock failure)"))
         ((fx< now (x509crl-this-update-unix crl))
          (r/Err "x509_crl: CRL is not yet valid (now < thisUpdate)"))
         ((and (not (x509crl-has-next-update? crl)) (crlverifyopts-require-next-update opts))

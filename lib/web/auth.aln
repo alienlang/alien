@@ -99,7 +99,7 @@
       (fx>= (jwtc/jwt-validate-json-object (u8-vec-copy-str (u8-vec-make n 0) 0 s) 0 n 60 check-alg reject-crit alg-mask) 0)))
 
   ;; Verify JOSE header via Lean-verified jwt_checked (alg==HS256, no alg:none/dup/non-str, no crit, depth<=60)
-  ;; plus unique keys and no b64 extension.
+  ;; plus unique keys, no b64 extension, no untrusted RFC 8725 key headers (jku/jwk/x5u/x5c), and typed kid/typ.
   (def- jwt-hs256-header-ok-p ((token str) (d1 i64)) -> bool
     (let ((expected (jwt-hs256-hdr-b64)))
       (or (and (fx= d1 (len expected)) (auth-ct-eq (sub token 0 d1) expected))
@@ -109,7 +109,11 @@
              (and (jwt-checked-json-p htxt t t 1)
                   (let* ((hp (json/parse-unique htxt)) (hdr (cdr hp)))
                     (and (car hp) (mapp hdr) (equal (get hdr "alg") "HS256")
-                         (not (has hdr "crit")) (not (has hdr "b64"))))))))))
+                         (not (has hdr "crit")) (not (has hdr "b64"))
+                         (not (has hdr "jku")) (not (has hdr "jwk"))
+                         (not (has hdr "x5u")) (not (has hdr "x5c"))
+                         (let ((rk (get hdr "kid"))) (or (null rk) (stringp rk)))
+                         (let ((rt (get hdr "typ"))) (or (null rt) (stringp rt)))))))))))
 
   ;; Sign a JSON claims object as a compact HS256 JWT, enforcing secret 32..65536 bytes and JSON depth <= 60.
   (def jwt-sign-hs256 ((secret str) (payload-json str)) -> (res/Result str str)
