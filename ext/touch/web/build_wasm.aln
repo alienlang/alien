@@ -493,7 +493,7 @@
   (list (tuple "am_layout.c" "dd1352dfdd883eccd3b54dd0e6695627d9a298fd7ec20f41c1cee2153bea06a5")
         (tuple "am_reconcile.c" "96d0e74ee775075c5114467a252bc2d2f170d9509239d09eea131dae17aa1fd1")
         (tuple "am_vm.c" "93ca037c55b53e2acf678071a24a731d8a53651a8a84b9e545e372f51fea6568")
-        (tuple "am_codec.c" "b7cd4e71c670c6b0dcfded35d19913419bf640f686f25658935e4c36f8a497d3")
+        (tuple "am_codec.c" "c9f12d5f9199082b3835c3c239c34497629a631f2ab5714e76bef04cdb506992")
         (tuple "am_reload.c" "54345c1ca672f543ede63373148aa1258fcbc2644c348521b2b94b82056d05f0")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
@@ -696,8 +696,10 @@
 
 ;; Keep the VM and AOT core lists identical.
 (def- core-leaves ((alien str) (core str) (tmp str)) -> (list str) !exec
-  (list (core-leaf alien core tmp "am_layout_leaf_s") (core-leaf alien core tmp "am_reconcile_leaf_s")
-        (core-leaf alien core tmp "am_codec_leaf_s")))
+  (let ((repo (sh/dirname (sh/dirname (sh/dirname core)))))
+    (list (core-leaf alien core tmp "am_layout_leaf_s") (core-leaf alien core tmp "am_reconcile_leaf_s")
+          (core-leaf alien core tmp "am_codec_leaf_s")
+          (core-leaf alien (cat repo "/lib/touch") tmp "am_core_leaf_s"))))
 
 ;; Dev-only patch validation must not enter the release or AOT-core links.
 (def- reload-leaf ((alien str) (core str) (tmp str)) -> (list str) !exec

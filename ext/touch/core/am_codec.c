@@ -488,75 +488,65 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
 #define SD_ADT    7U
 #define SD_REF    8U
 
-static int sd_name_impl(const uint8_t *d, uint32_t len, uint32_t *pos, bool strict) {
-    if (len - *pos < 2U) return AM_ERR_VERIFY;
-    uint16_t nl = wire_rd_u16(d + *pos);
-    if (strict && (nl == 0U || nl > 255U)) return AM_ERR_VERIFY;
-    if (len - *pos - 2U < nl) return AM_ERR_VERIFY;
-    if (strict && !am_utf8_valid(d + *pos + 2U, nl)) return AM_ERR_VERIFY;
-    *pos += 2U + nl;
-    return AM_OK;
-}
-
-/* Iterative texpr skip/validate: LIST/VEC prefixes chain to one leaf. */
-static int sd_texpr(const uint8_t *d, uint32_t len, uint32_t *pos, uint32_t type_count,
-                    uint32_t depth) {
-    for (;;) {
-        if (depth > AM_AMST_MAX_DEPTH || *pos >= len) return AM_ERR_VERIFY;
-        uint8_t t = d[(*pos)++];
-        if (t <= SD_UTF8) return AM_OK;
-        if (t == SD_LIST || t == SD_VEC) { depth += 1U; continue; }
-        if (t == SD_REF) {
-            if (len - *pos < 2U) return AM_ERR_VERIFY;
-            uint16_t idx = wire_rd_u16(d + *pos);
-            *pos += 2U;
-            return idx < type_count ? AM_OK : AM_ERR_VERIFY;
-        }
+static int sd_name_end(const uint8_t *d, uint32_t len, uint32_t pos, bool strict) {
+    if (len - pos < 2U) return AM_ERR_VERIFY;
+    uint16_t nl = wire_rd_u16(d + pos);
+    pos += 2U;
+    if (nl > len - pos || (strict && (nl == 0U || nl > 255U || !am_utf8_valid(d + pos, nl))))
         return AM_ERR_VERIFY;
-    }
+    return (int)(pos + nl);
 }
 
-static int sd_named_impl(const uint8_t *d, uint32_t len, uint32_t *pos, uint32_t type_count, bool strict) {
-    if (*pos >= len) return AM_ERR_VERIFY;
-    uint8_t k = d[(*pos)++];
-    int rc = sd_name_impl(d, len, pos, strict);
-    if (rc != AM_OK || len - *pos < 2U) return AM_ERR_VERIFY;
-    uint16_t cnt = wire_rd_u16(d + *pos);
-    *pos += 2U;
-    if (strict && cnt > 255U) return AM_ERR_VERIFY;
-    if (k == SD_STRUCT) {
-        for (uint32_t i = 0; i < cnt; ++i) {
-            if ((rc = sd_name_impl(d, len, pos, strict)) != AM_OK) return rc;
-            if ((rc = sd_texpr(d, len, pos, type_count, 1U)) != AM_OK) return rc;
+#pragma GCC visibility push(hidden)
+ptrdiff_t am_core_s_sd_expr(const uint8_t *d, size_t n, size_t start, size_t tc);
+#pragma GCC visibility pop
+_Static_assert(SD_NIL == 0U && SD_BOOL == 1U && SD_I59 == 2U && SD_UTF8 == 3U &&
+               SD_LIST == 4U && SD_VEC == 5U && SD_REF == 8U &&
+               AM_AMST_MAX_DEPTH == 64U && AM_SCHEMA_MAX_BYTES == 65536U && AM_ERR_VERIFY == -22,
+               "AMSD expression leaf constants drift");
+_Static_assert(_Generic(&am_core_s_sd_expr, ptrdiff_t (*)(const uint8_t *, size_t, size_t, size_t): 1, default: 0),
+               "am_core_s_sd_expr abi");
+
+/* Validation and indexing share the same named-type prefix walk. */
+__attribute__((noinline)) static int sd_named_prefix(const uint8_t *d, uint32_t len,
+                                                      uint16_t tc, uint32_t *types, bool strict) {
+    uint32_t pos = 2U;
+    for (uint32_t i = 0; i < tc; ++i) {
+        if (pos >= len) return AM_ERR_VERIFY;
+        if (types != NULL) types[i] = pos;
+        uint8_t k = d[pos++];
+        int next = sd_name_end(d, len, pos, strict);
+        if (next < 0 || len - (uint32_t)next < 2U || (k != SD_STRUCT && k != SD_ADT)) return AM_ERR_VERIFY;
+        uint16_t cnt = wire_rd_u16(d + next);
+        pos = (uint32_t)next + 2U;
+        if (strict && (cnt > 255U || (k == SD_ADT && cnt == 0U))) return AM_ERR_VERIFY;
+        for (uint32_t j = 0; j < cnt; ++j) {
+            next = sd_name_end(d, len, pos, strict);
+            if (next < 0) return AM_ERR_VERIFY;
+            pos = (uint32_t)next;
+            uint16_t fields = 1U; /* A struct field has one expression; an ADT constructor has a group. */
+            if (k == SD_ADT) {
+                if (len - pos < 2U) return AM_ERR_VERIFY;
+                fields = wire_rd_u16(d + pos);
+                pos += 2U;
+                if (strict && fields > 255U) return AM_ERR_VERIFY;
+            }
+            for (uint32_t f = 0; f < fields; ++f) {
+                ptrdiff_t end = am_core_s_sd_expr(d, len, pos, tc);
+                if (end < 0) return (int)end;
+                pos = (uint32_t)end;
+            }
         }
-        return AM_OK;
     }
-    if (k == SD_ADT) {
-        if (strict && cnt == 0U) return AM_ERR_VERIFY;
-        for (uint32_t i = 0; i < cnt; ++i) {
-            if ((rc = sd_name_impl(d, len, pos, strict)) != AM_OK || len - *pos < 2U) return AM_ERR_VERIFY;
-            uint16_t fc = wire_rd_u16(d + *pos);
-            *pos += 2U;
-            if (strict && fc > 255U) return AM_ERR_VERIFY;
-            for (uint32_t j = 0; j < fc; ++j)
-                if ((rc = sd_texpr(d, len, pos, type_count, 1U)) != AM_OK) return rc;
-        }
-        return AM_OK;
-    }
-    return AM_ERR_VERIFY;
+    return (int)pos;
 }
 
 int am_schema_check(const uint8_t *desc, uint32_t len) {
     if (desc == NULL || len < 3U || len > AM_SCHEMA_MAX_BYTES) return AM_ERR_VERIFY;
-    uint32_t pos = 2U;
     uint16_t tc = wire_rd_u16(desc);
     if (tc > AM_USER_TYPE_ID_MAX) return AM_ERR_VERIFY;
-    for (uint32_t i = 0; i < tc; ++i) {
-        int rc = sd_named_impl(desc, len, &pos, tc, true);
-        if (rc != AM_OK) return rc;
-    }
-    int rc = sd_texpr(desc, len, &pos, tc, 1U);
-    return (rc == AM_OK && pos == len) ? AM_OK : AM_ERR_VERIFY;
+    int pos = sd_named_prefix(desc, len, tc, NULL, true);
+    return pos >= 0 && am_core_s_sd_expr(desc, len, (size_t)pos, tc) == (ptrdiff_t)len ? AM_OK : AM_ERR_VERIFY;
 }
 
 uint64_t am_schema_hash(const uint8_t *desc, uint32_t len) {
@@ -582,19 +572,10 @@ typedef struct {
 } SdWalk;
 
 static int sd_index(SdWalk *w) {
-    uint32_t pos = 2U;
     w->type_count = am_rd_u16(w->d);
-    w->types = NULL;
-    if (w->type_count != 0U) {
-        w->types = (uint32_t *)am_arena_alloc_raw(w->ctx->arena, 4U * (size_t)w->type_count);
-        if (w->types == NULL) return AM_ERR_OOM;
-    }
-    for (uint32_t i = 0; i < w->type_count; ++i) {
-        w->types[i] = pos;
-        int rc = sd_named_impl(w->d, w->len, &pos, w->type_count, true);
-        if (rc != AM_OK) return rc;
-    }
-    return (int)pos;
+    w->types = w->type_count ? am_arena_alloc_raw(w->ctx->arena, sizeof(*w->types) * w->type_count) : NULL;
+    if (w->type_count != 0U && w->types == NULL) return AM_ERR_OOM;
+    return sd_named_prefix(w->d, w->len, (uint16_t)w->type_count, w->types, true);
 }
 
 static uint32_t sd_skip_name(const uint8_t *d, uint32_t pos) {
@@ -602,9 +583,7 @@ static uint32_t sd_skip_name(const uint8_t *d, uint32_t pos) {
 }
 
 static uint32_t sd_skip_texpr(const SdWalk *w, uint32_t pos) {
-    uint32_t p = pos;
-    (void)sd_texpr(w->d, w->len, &p, w->type_count, 1U);
-    return p;
+    return (uint32_t)am_core_s_sd_expr(w->d, w->len, pos, w->type_count);
 }
 
 static int sd_count_node(SdWalk *w, uint32_t depth) {
@@ -728,19 +707,15 @@ int am_sd_index(AmExecCtx *ctx, const uint8_t *desc, uint32_t desc_len,
     if (ctx == NULL || ctx->arena == NULL || desc == NULL ||
         out_types == NULL || out_type_count == NULL) return AM_ERR_INVALID;
     if (desc_len < 3U || desc_len > AM_SCHEMA_MAX_BYTES) return AM_ERR_VERIFY;
-    uint32_t pos = 2U;
     uint16_t tc = am_rd_u16(desc);
     if (tc > AM_USER_TYPE_ID_MAX) return AM_ERR_VERIFY;
-    uint32_t *types = tc != 0U ? (uint32_t *)am_arena_alloc_raw(ctx->arena, 4U * (size_t)tc) : NULL;
+    uint32_t *types = tc ? am_arena_alloc_raw(ctx->arena, sizeof(*types) * tc) : NULL;
     if (tc != 0U && types == NULL) return AM_ERR_OOM;
-    for (uint32_t i = 0; i < tc; ++i) {
-        types[i] = pos;
-        if (sd_named_impl(desc, desc_len, &pos, tc, false) != AM_OK) return AM_ERR_VERIFY;
-    }
-    if (pos >= desc_len) return AM_ERR_VERIFY;
+    int pos = sd_named_prefix(desc, desc_len, tc, types, false);
+    if ((uint32_t)pos >= desc_len) return AM_ERR_VERIFY;
     *out_types = types;
     *out_type_count = tc;
-    return (int)pos;
+    return pos;
 }
 #endif
 

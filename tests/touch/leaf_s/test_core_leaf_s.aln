@@ -1,10 +1,9 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_core_leaf_s.aln -- 5-target ELF64 + Mach-O64 binary audit, AArch64 x18/x28
-;;; disassembly check, C99/C11 --emit-header parity, 3-mode shared-library 0 JUMP_SLOT + hidden-
-;;; visibility check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_core_leaf_s.aln` (Wave 7C).
+;;; Audit the core Typed Alien-S objects and C ABI. Exercise native, sanitizer and Valgrind parity.
 
 (import sh :as sh)
 (import str :as s)
+(import leaf_obj_audit :as oa)
 
 ;; Walk upward from `dir` looking for `lib/touch/am_core_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
@@ -12,13 +11,6 @@
     ((or (null dir) (equal dir "")) ".")
     ((sh/file-p (sh/path-join dir "lib/touch/am_core_leaf_s.aln")) dir)
     (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
-
-;; Probe a host binary on PATH.
-(def- find-tool ((name str)) -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
-    (if (fx= (at r 0) 0)
-      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
-      nil)))
 
 ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
 (def- rd-u16 ((bs str) (off i64)) -> i64
@@ -41,19 +33,18 @@
 (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-;; Return expected `am_core_s_*` leaf names for module kind (`0`=core 10 leaves, `1`=aot 1 leaf).
-;; Return expected `am_core_s_*` leaf names for module kind (`0`=core 9, `1`=aot 1, `2`=reload 1).
+;; Expected `am_core_s_*` leaf names for core (0), AOT (1) or reload (2).
 (def- expected-leaf-names ((kind i64)) -> (list str)
   (cond
     ((fx= kind 1) (list "am_core_s_i59_op"))
     ((fx= kind 2) (list "am_core_s_reload_auth_op"))
     (t (list "am_core_s_rd_le" "am_core_s_wr_le" "am_core_s_utf8_at" "am_core_s_prop_i32_valid"
              "am_core_s_ambp_present" "am_core_s_ambp_list_win" "am_core_s_ambp_next_op"
-             "am_core_s_wire_op" "am_core_s_prim_sticky"))))
+             "am_core_s_wire_op" "am_core_s_sd_expr" "am_core_s_prim_sticky"))))
 
-;; Expected bitmask for module kind (`0`=511 for 9 leaves, `1`/`2`=1 for 1 leaf).
+;; Each expected symbol must set its own bit exactly once.
 (def- expected-leaf-mask ((kind i64)) -> i64
-  (if (fx= kind 0) 511 1))
+  (fx- (fxshl 1 (len (expected-leaf-names kind))) 1))
 
 ;; Map `nm` to its index in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
@@ -215,8 +206,8 @@
         (if (and l-ok r-ok) t (has-reg-token txt tok (fx+ i 1)))))))
 
 ;; Verify AArch64 disassembly contains 0 references to Apple/Android reserved registers x18/w18/x28/w28.
-(def- check-a64-disasm ((wd str)) -> i64 (!io !exec)
-  (if-some (aod (or (find-tool "aarch64-linux-gnu-objdump") (find-tool "llvm-objdump")))
+(def- check-a64-disasm ((wd str)) -> i64 (!io !exec !fs-ro)
+  (if-some (aod (or (oa/find-tool "aarch64-linux-gnu-objdump") (oa/find-tool "llvm-objdump")))
     (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "am_core_leaf_s_aarch64-linux.o")
                                   (sh/path-join wd "am_core_aot_leaf_s_aarch64-linux.o")
                                   (sh/path-join wd "am_core_reload_leaf_s_aarch64-linux.o")) ""))
@@ -318,8 +309,8 @@
 
 ;; Verify 0 JUMP_SLOT & 0 exported hidden leaves across DEV (reload), RELEASE, and AOT_ONLY (no reload) .so links.
 (def- check-shared-visibility ((cc str) (root str) (wd str) (leaves (list str)) (rl-obj str) (delta-obj str))
-  -> i64 (!io !exec)
-  (if-some (re (find-tool "readelf"))
+  -> i64 (!io !exec !fs-ro)
+  (if-some (re (oa/find-tool "readelf"))
     (let* ((r0 (check-one-so cc re root wd (cons rl-obj (cons delta-obj leaves)) "dev" t nil))
            (r1 (if (fx= r0 0) (check-one-so cc re root wd leaves "rel" nil (list "-DALIEN_TOUCH_RELEASE")) -1))
            (r2 (if (fx= r1 0) (check-one-so cc re root wd leaves "aot" nil
@@ -363,10 +354,11 @@
       (t (progn (print "[OK] test_core_leaf_s (PulseFeed AOT-only release oracle ELF: 0 am_core_s_reload_auth_op / reload symbols)") 0)))))
 
 ;; Verify AOT-only release ELF dead-code isolation (both minimal i59-only and real PulseFeed oracle ELF).
-(def- check-aot-only-isolation ((cc str) (root str) (wd str) (leaves (list str)) (rl-obj str)) -> i64 (!io !fs !exec)
+(def- check-aot-only-isolation ((cc str) (root str) (wd str) (leaves (list str)) (rl-obj str))
+  -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc-core (sh/path-join root "ext/touch/core"))
-         (ar (find-tool "ar"))
-         (nm (find-tool "nm")))
+         (ar (oa/find-tool "ar"))
+         (nm (oa/find-tool "nm")))
     (if (or (null ar) (null nm))
       (progn (print "[SKIP] test_core_leaf_s (AOT-only ELF dead-code isolation): ar/nm not found") 1)
       (let* ((lib-a (sh/path-join wd "libcore_leaves.a"))
@@ -430,7 +422,7 @@
 ;; Unit test C source part 1: rd/wr LE, UTF-8, prop_i32_valid, AMBP present/list_win/next_op, wire/cap/AMEF parity.
 (def- unit-c-part1 ((emit-hdr str) (aot-hdr str) (rl-hdr str)) -> str
   (cat
-    "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
     "#include \"am_runtime.h\"\n#include \"am_primitives.h\"\n#include \"" emit-hdr "\"\n#include \"" aot-hdr "\"\n#include \"" rl-hdr "\"\n\n"
     "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"CORE LEAF FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
     "static int test_le_utf8_prop(void) {\n"
@@ -482,6 +474,180 @@
     "  CHK(am_core_s_wire_op(buf, 26, 2, m, NULL, 0) == 0 && m[0] == 9 && m[1] == 1, 33);\n"
     "  CHK(am_core_s_wire_op(buf, 27, 2, m, NULL, 0) == -1, 34);\n"
     "  return 0;\n}\n"))
+
+;; Embedded AMSD expression oracle, independent of the leaf and shallow-clone safe.
+(def- schema-oracle () -> str
+  (cat
+    "static ptrdiff_t ref_expr(const uint8_t *d, size_t n, size_t p, size_t tc) {\n"
+    "  if (!d || n > AM_SCHEMA_MAX_BYTES) return AM_ERR_VERIFY;\n"
+    "  for (unsigned depth = 1; depth <= AM_AMST_MAX_DEPTH && p < n; ++depth) {\n"
+    "    unsigned tag = d[p++];\n"
+    "    if (tag <= 3) return (ptrdiff_t)p;\n"
+    "    if (tag == 4 || tag == 5) continue;\n"
+    "    if (tag != 8 || n - p < 2 || am_rd_u16(d + p) >= tc) return AM_ERR_VERIFY;\n"
+    "    return (ptrdiff_t)(p + 2);\n"
+    "  }\n"
+    "  return AM_ERR_VERIFY;\n"
+    "}\n"
+    "static int ref_name(const uint8_t *d, uint32_t n, uint32_t *p) {\n"
+    "  if (n - *p < 2) return 0;\n"
+    "  uint16_t bytes = am_rd_u16(d + *p); *p += 2;\n"
+    "  if (bytes == 0 || bytes > 255 || n - *p < bytes || !am_utf8_valid(d + *p, bytes)) return 0;\n"
+    "  *p += bytes; return 1;\n"
+    "}\n"
+    "static int ref_schema(const uint8_t *d, uint32_t n) {\n"
+    "  if (!d || n < 3 || n > AM_SCHEMA_MAX_BYTES) return AM_ERR_VERIFY;\n"
+    "  uint32_t p = 2; uint16_t tc = am_rd_u16(d);\n"
+    "  if (tc > AM_USER_TYPE_ID_MAX) return AM_ERR_VERIFY;\n"
+    "  for (unsigned i = 0; i < tc; ++i) {\n"
+    "    if (p == n) return AM_ERR_VERIFY;\n"
+    "    unsigned kind = d[p++];\n"
+    "    if (!ref_name(d, n, &p) || n - p < 2) return AM_ERR_VERIFY;\n"
+    "    unsigned count = am_rd_u16(d + p); p += 2;\n"
+    "    if (count > 255 || (kind != 6 && (kind != 7 || count == 0))) return AM_ERR_VERIFY;\n"
+    "    for (unsigned j = 0; j < count; ++j) {\n"
+    "      if (!ref_name(d, n, &p)) return AM_ERR_VERIFY;\n"
+    "      unsigned fields = 1;\n"
+    "      if (kind == 7) {\n"
+    "        if (n - p < 2) return AM_ERR_VERIFY;\n"
+    "        fields = am_rd_u16(d + p); p += 2;\n"
+    "        if (fields > 255) return AM_ERR_VERIFY;\n"
+    "      }\n"
+    "      for (unsigned f = 0; f < fields; ++f) {\n"
+    "        ptrdiff_t next = ref_expr(d, n, p, tc);\n"
+    "        if (next < 0) return AM_ERR_VERIFY;\n"
+    "        p = (uint32_t)next;\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  return ref_expr(d, n, p, tc) == (ptrdiff_t)n ? AM_OK : AM_ERR_VERIFY;\n"
+    "}\n"))
+
+;; Boundary checks for direct leaf ABI, high-byte SD_REF, 64 KiB cap, C guards and lenient am_sd_index.
+(def- schema-guards-unit () -> str
+  (cat
+    "static uint32_t put_name(uint8_t *b, uint32_t p, uint16_t nl, uint8_t ch) {\n"
+    "  am_wr_u16(b + p, nl); memset(b + p + 2, ch, nl); return p + 2U + nl;\n"
+    "}\n"
+    "static int test_schema_guards(void) {\n"
+    "  static uint8_t big[65537];\n"
+    "  const uint8_t r0[] = {8, 0, 0}, rmax[] = {8, 0xFF, 0xFF};\n"
+    "  const uint8_t hi[] = {8, 0x2B, 0x01}, b6f[] = {8, 0xFF, 0x6F}, b70[] = {8, 0x00, 0x70};\n"
+    "  CHK(am_core_s_sd_expr(NULL, 0, 0, 0) == AM_ERR_VERIFY, 75);\n"
+    "  CHK(am_core_s_sd_expr(NULL, 1, 0, 0) == AM_ERR_VERIFY, 750);\n"
+    "  CHK(am_core_s_sd_expr(big, 0, 0, 0) == AM_ERR_VERIFY && am_core_s_sd_expr(big, 4, 4, 0) == AM_ERR_VERIFY, 76);\n"
+    "  CHK(am_core_s_sd_expr(big, 4, 5, 0) == AM_ERR_VERIFY, 77);\n"
+    "  CHK(am_core_s_sd_expr(big, 4, SIZE_MAX, 0) == AM_ERR_VERIFY, 770);\n"
+    "  CHK(am_core_s_sd_expr(big, 65537, 0, 0) == AM_ERR_VERIFY, 78);\n"
+    "  CHK(am_core_s_sd_expr(big, SIZE_MAX, 0, 0) == AM_ERR_VERIFY, 780);\n"
+    "  CHK(am_core_s_sd_expr(r0, 3, 0, SIZE_MAX) == 3 && am_core_s_sd_expr(rmax, 3, 0, SIZE_MAX) == 3, 79);\n"
+    "  CHK(am_core_s_sd_expr(hi, 3, 0, 0x012C) == 3 && am_core_s_sd_expr(hi, 3, 0, 0x012B) == AM_ERR_VERIFY, 80);\n"
+    "  CHK(am_core_s_sd_expr(b6f, 3, 0, 0x7000) == 3 && am_core_s_sd_expr(b6f, 3, 0, 0x6FFF) == AM_ERR_VERIFY, 81);\n"
+    "  CHK(am_core_s_sd_expr(b70, 3, 0, 0x7000) == AM_ERR_VERIFY && am_core_s_sd_expr(b70, 3, 0, 0x7001) == 3, 82);\n"
+    "  /* High-byte SD_REF descriptor (tc = 0x012C = 300, idx = 0x012B valid vs 0x012C rejected). */\n"
+    "  uint32_t p = 2; am_wr_u16(big, 0x012C);\n"
+    "  for (unsigned i = 0; i < 0x012C; ++i) {\n"
+    "    big[p++] = 6; p = put_name(big, p, 1, 'a'); am_wr_u16(big + p, 0); p += 2;\n"
+    "  }\n"
+    "  big[p++] = 8; big[p++] = 0x2B; big[p++] = 0x01;\n"
+    "  CHK(ref_schema(big, p) == AM_OK && am_schema_check(big, p) == AM_OK, 83);\n"
+    "  big[p - 2] = 0x2C;\n"
+    "  CHK(ref_schema(big, p) == AM_ERR_VERIFY && am_schema_check(big, p) == AM_ERR_VERIFY, 84);\n"
+    "  /* Valid 65,536-byte descriptor and 65,537-byte rejection. */\n"
+    "  p = 2; am_wr_u16(big, 1); big[p++] = 6; p = put_name(big, p, 1, 'S'); am_wr_u16(big + p, 255); p += 2;\n"
+    "  for (unsigned i = 0; i < 254; ++i) { p = put_name(big, p, 254, 'a'); big[p++] = 0; }\n"
+    "  uint32_t last_f = p; p = put_name(big, p, 246, 'a'); big[p++] = 0; big[p++] = 0;\n"
+    "  CHK(p == 65536 && ref_schema(big, p) == AM_OK && am_schema_check(big, p) == AM_OK, 85);\n"
+    "  CHK(am_core_s_sd_expr(big, 65536, 65535, 1) == 65536, 86);\n"
+    "  p = put_name(big, last_f, 247, 'a'); big[p++] = 0; big[p++] = 0;\n"
+    "  CHK(p == 65537 && ref_schema(big, p) == AM_ERR_VERIFY && am_schema_check(big, p) == AM_ERR_VERIFY, 87);\n"
+    "  return 0;\n}\n"))
+
+;; Directed C-guard boundary mutants and lenient (non-strict) am_sd_index checks.
+(def- schema-cguards-unit () -> str
+  (cat
+    "static int test_schema_cguards(void) {\n"
+    "  static uint8_t big[4096]; uint8_t abuf[4096]; AmArena ar; AmExecCtx ctx;\n"
+    "  uint32_t *types = NULL, tc_out = 0;\n"
+    "  /* Name length boundaries: 0, 255, 256 (struct name and field name). */\n"
+    "  static const uint16_t nlens[3] = {0, 255, 256};\n"
+    "  for (unsigned k = 0; k < 3; ++k) {\n"
+    "    uint32_t p = 2; am_wr_u16(big, 1); big[p++] = 6; p = put_name(big, p, nlens[k], 'n');\n"
+    "    am_wr_u16(big + p, 0); p += 2; big[p++] = 0;\n"
+    "    int want = nlens[k] == 255 ? AM_OK : AM_ERR_VERIFY;\n"
+    "    CHK(ref_schema(big, p) == want && am_schema_check(big, p) == want, 88);\n"
+    "    p = 2; am_wr_u16(big, 1); big[p++] = 6; p = put_name(big, p, 1, 'S'); am_wr_u16(big + p, 1); p += 2;\n"
+    "    p = put_name(big, p, nlens[k], 'f'); big[p++] = 0; big[p++] = 0;\n"
+    "    CHK(ref_schema(big, p) == want && am_schema_check(big, p) == want, 89);\n"
+    "  }\n"
+    "  /* Count/field caps (255 vs 256) and ADT 0-ctor rejection. */\n"
+    "  for (uint16_t cnt = 255; cnt <= 256; ++cnt) {\n"
+    "    uint32_t p = 2; am_wr_u16(big, 1); big[p++] = 6; p = put_name(big, p, 1, 'S');\n"
+    "    am_wr_u16(big + p, cnt); p += 2;\n"
+    "    for (unsigned j = 0; j < cnt; ++j) { p = put_name(big, p, 1, 'f'); big[p++] = 0; }\n"
+    "    big[p++] = 0;\n"
+    "    int want = cnt == 255 ? AM_OK : AM_ERR_VERIFY;\n"
+    "    CHK(ref_schema(big, p) == want && am_schema_check(big, p) == want, 90);\n"
+    "    p = 2; am_wr_u16(big, 1); big[p++] = 7; p = put_name(big, p, 1, 'A'); am_wr_u16(big + p, 1); p += 2;\n"
+    "    p = put_name(big, p, 1, 'C'); am_wr_u16(big + p, cnt); p += 2;\n"
+    "    memset(big + p, 0, cnt); p += cnt; big[p++] = 0;\n"
+    "    CHK(ref_schema(big, p) == want && am_schema_check(big, p) == want, 91);\n"
+    "  }\n"
+    "  const uint8_t adt0[] = {1,0, 7,1,0,'A',0,0, 0};\n"
+    "  CHK(ref_schema(adt0, sizeof adt0) == AM_ERR_VERIFY, 92);\n"
+    "  CHK(am_schema_check(adt0, sizeof adt0) == AM_ERR_VERIFY, 920);\n"
+    "  /* Lenient (non-strict) am_sd_index + 0x7000 vs 0x7001 tc admission boundary. */\n"
+    "  memset(&ctx, 0, sizeof ctx); am_arena_init(&ar, abuf, sizeof abuf, 1); ctx.arena = &ar;\n"
+    "  const uint8_t d7000[] = {0x00, 0x70, 0}, d7001[] = {0x01, 0x70, 0};\n"
+    "  CHK(am_schema_check(d7000, 3) == AM_ERR_VERIFY && am_schema_check(d7001, 3) == AM_ERR_VERIFY, 93);\n"
+    "  CHK(am_sd_index(&ctx, d7000, 3, &types, &tc_out) == AM_ERR_OOM, 94);\n"
+    "  CHK(am_sd_index(&ctx, d7001, 3, &types, &tc_out) == AM_ERR_VERIFY, 95);\n"
+    "  const uint8_t len_empty[] = {1,0, 6,0,0, 0,0, 0}, len_utf8[] = {1,0, 6,1,0,0xFF, 0,0, 0};\n"
+    "  CHK(am_schema_check(len_empty, sizeof len_empty) == AM_ERR_VERIFY, 96);\n"
+    "  CHK(am_sd_index(&ctx, len_empty, sizeof len_empty, &types, &tc_out) == 7 && tc_out == 1 && types[0] == 2, 97);\n"
+    "  CHK(am_schema_check(len_utf8, sizeof len_utf8) == AM_ERR_VERIFY, 98);\n"
+    "  CHK(am_sd_index(&ctx, len_utf8, sizeof len_utf8, &types, &tc_out) == 8 && tc_out == 1 && types[0] == 2, 99);\n"
+    "  CHK(am_sd_index(&ctx, adt0, sizeof adt0, &types, &tc_out) == 8 && tc_out == 1 && types[0] == 2, 100);\n"
+    "  CHK(am_sd_index(&ctx, len_empty, 7, &types, &tc_out) == AM_ERR_VERIFY, 101);\n"
+    "  const uint8_t len_badref[] = {1,0, 6,0,0, 1,0, 0,0, 8,1,0, 0};\n"
+    "  CHK(am_sd_index(&ctx, len_badref, sizeof len_badref, &types, &tc_out) == AM_ERR_VERIFY, 102);\n"
+    "  return 0;\n}\n"))
+
+;; Probe every depth boundary, all first-byte tags, truncated inputs, and seeded descriptor mutations.
+(def- schema-unit () -> str
+  (cat
+    "static int test_schema(void) {\n"
+    "  uint8_t b[80]; uint32_t rng = 1;\n"
+    "  for (size_t depth = 0; depth <= 65; ++depth) {\n"
+    "    for (size_t i = 0; i < depth; ++i) b[1 + i] = (uint8_t)(4 + (i & 1));\n"
+    "    for (unsigned tag = 0; tag <= 255; ++tag) {\n"
+    "      b[1 + depth] = (uint8_t)tag; b[2 + depth] = 1; b[3 + depth] = 0;\n"
+    "      for (size_t n = 1 + depth; n <= 4 + depth; ++n)\n"
+    "        for (size_t tc = 0; tc <= 2; ++tc)\n"
+    "          CHK(am_core_s_sd_expr(b, n, 1, tc) == ref_expr(b, n, 1, tc), 71);\n"
+    "    }\n"
+    "  }\n"
+    "  const uint8_t desc[] = {2,0, 6,1,0,'S',1,0,1,0,'f',4,8,1,0,\n"
+    "                          7,1,0,'A',2,0,1,0,'x',0,0,1,0,'y',2,0,3,5,2, 8,0,0};\n"
+    "  CHK(ref_schema(desc, sizeof desc) == AM_OK && am_schema_check(desc, sizeof desc) == AM_OK, 72);\n"
+    "  CHK(am_schema_check(NULL, 0) == AM_ERR_VERIFY && am_schema_check(b, 65537) == AM_ERR_VERIFY, 73);\n"
+    "  for (unsigned i = 0; i < 10000; ++i) {\n"
+    "    memcpy(b, desc, sizeof desc);\n"
+    "    rng = rng * UINT32_C(1664525) + UINT32_C(1013904223);\n"
+    "    b[(rng >> 16) % sizeof desc] ^= (uint8_t)(rng >> 8);\n"
+    "    uint32_t n = (i & 1) ? (uint32_t)sizeof desc : (rng >> 24) % (sizeof desc + 1);\n"
+    "    uint8_t *mb = (uint8_t *)malloc(n ? n : 1);\n"
+    "    CHK(mb != NULL, 740);\n"
+    "    if (n) memcpy(mb, b, n);\n"
+    "    int got = am_schema_check(mb, n);\n"
+    "    free(mb);\n"
+    "    CHK(got == ref_schema(b, n), 74);\n"
+    "  }\n"
+    "  int rc = test_schema_guards(); if (rc) return rc;\n"
+    "  rc = test_schema_cguards(); if (rc) return rc;\n"
+    "  puts(\"[OK] AMSD C11 oracle: exact offsets, depth, tags, ABI guards, C guards and mutations\");\n"
+    "  return 0;\n"
+    "}\n"))
 
 ;; Unit test C source part 2: reload auth, u64_divmod, i59_op, prim_sticky, lazy_win.
 (def- unit-c-part2 () -> str
@@ -537,7 +703,20 @@
     "int main(void) {\n"
     "  int r = test_le_utf8_prop(); if (r) return r;\n"
     "  r = test_ambp_wire(); if (r) return r;\n"
+    "  r = test_schema(); if (r) return r;\n"
     "  return test_reload_i59_sticky_lazy();\n}\n"))
+
+;; Select the sanitizer compiler: keep explicit ALIEN_ML_SAN_CC authoritative, else probe clang then gcc.
+(def- pick-san-cc ((wd str) (flags (list str))) -> (? str) (!fs !fs-ro !exec)
+  (let ((env (sh/getenv "ALIEN_ML_SAN_CC")))
+    (if (and env (not (equal env "")))
+      (if (probe-san env wd flags) env nil)
+      (let ((cl (oa/find-tool "clang"))
+            (gc (oa/find-tool "gcc")))
+        (cond
+          ((and cl (probe-san cl wd flags)) cl)
+          ((and gc (probe-san gc wd flags)) gc)
+          (t nil))))))
 
 ;; Run C99/C11 header checks, standalone XCFramework header check, 3-mode shared .so 0 JUMP_SLOT check,
 ;; AOT-only ELF dead-code isolation check, and O2 + ASan/UBSan + Valgrind unit tests.
@@ -545,7 +724,7 @@
   (let ((htgt (host-target)))
     (if (equal htgt "")
       (progn (print "[SKIP] test_core_leaf_s (host C11 checks): unsupported host target") 1)
-      (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
+      (if-some (cc (or (oa/find-tool "gcc") (oa/find-tool "clang")))
         (let* ((inc-core (sh/path-join root "ext/touch/core"))
                (obj (sh/path-join wd (cat "am_core_leaf_s_" htgt ".o")))
                (aot-obj (sh/path-join wd (cat "am_core_aot_leaf_s_" htgt ".o")))
@@ -581,7 +760,9 @@
                        (progn (print-err (at delta-build 2)) -1)))
                (r-iso (if (fx>= r-so 0) (check-aot-only-isolation cc root wd leaves rl-obj) -1))
                (src (sh/path-join wd "am_core_leaf_unit.c"))
-               (_ (write-file src (cat (unit-c-part1 hdr aot-hdr rl-hdr) (unit-c-part2))))
+               (_ (write-file src (cat (unit-c-part1 hdr aot-hdr rl-hdr) (schema-oracle)
+                                        (schema-guards-unit) (schema-cguards-unit) (schema-unit)
+                                        (unit-c-part2))))
                (b-o2 (sh/path-join wd "am_core_leaf_unit_o2"))
                (c-o2 (if (and (fx>= r-iso 0) (fx= (at r-vm 0) 0))
                        (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
@@ -591,9 +772,9 @@
                (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
                (r-san (if (fx= (at e-o2 0) 0)
-                        (if (probe-san cc wd san-fl)
+                        (if-some (san-cc (pick-san-cc wd san-fl))
                           (let* ((b-s (sh/path-join wd "am_core_leaf_unit_asan"))
-                                 (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                 (cs (sh/exec-cmd (append (list san-cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                                                 (cat "-I" inc-core))
                                                           san-fl (list src) core-cs leaves
                                                           (list rl-obj vm-obj "-o" b-s)) ""))
@@ -604,7 +785,7 @@
                           (progn (print "[SKIP] test_core_leaf_s (ASan+UBSan): sanitizer runtime unavailable") 1))
                         -1))
                (r-vg (if (fx>= r-san 0)
-                       (if-some (vg (find-tool "valgrind"))
+                       (if-some (vg (oa/find-tool "valgrind"))
                          (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
                            (if (fx= (at ev 0) 0)
                              (progn (print "[OK] test_core_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
@@ -631,7 +812,165 @@
            (check-gcc-overread gcc root wd (cdr opts))
            (progn (print-err (cat "[FAIL] GCC HMAC bounds " (car opts) ":\n" (at r 2))) -1))))))
 
-;; Entry point: verify 5 ELF64+Mach-O64 targets for core, AOT, & reload leaf modules, disasm, headers, isolation, sanitizers.
+;; C sees the exact emitted declaration beside the C adapter on each target.
+(def- check-core-headers ((cc str) (root str) (wd str) (triples (list (pair str str)))) -> i64 (!io !exec)
+  (if (null triples) 0
+    (let* ((triple (car triples)) (hdr (cat wd "/am_core_leaf_s_" (car triple) ".h"))
+           (codec-c (sh/path-join root "ext/touch/core/am_codec.c"))
+           (r (sh/exec-cmd (list cc (cat "--target=" (cdr triple)) "-ffreestanding" "-std=c11"
+                                "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-include" hdr codec-c) "")))
+      (if (= (at r 0) 0) (check-core-headers cc root wd (cdr triples))
+        (progn (print-err (cat "[FAIL] C11 emitted header " (car triple) ":\n" (at r 2))) 1)))))
+
+;; Check the exact hidden symbols, C declarations, and zero-stack freestanding policy.
+(def- check-core-profile ((root str) (alien str) (source str) (wd str) (opt str)) -> i64 (!io !exec !fs-ro)
+  (let* ((stem "am_core_leaf_s")
+         (job (vec source stem (vec "am_core_s_" (expected-leaf-names 0)) (list opt)))
+         (triples (list (cons "x86-64-linux" "x86_64-linux-gnu")
+                        (cons "aarch64-linux" "aarch64-linux-gnu")
+                        (cons "aarch64-linux-android" "aarch64-linux-android28")
+                        (cons "x86-64-linux-android" "x86_64-linux-android28")
+                        (cons "aarch64-apple-ios" "arm64-apple-ios17.0")
+                        (cons "aarch64-apple-ios-sim" "arm64-apple-ios17.0-simulator")
+                        (cons "aarch64-apple-darwin" "arm64-apple-macos14.0")
+                        (cons "wasm32-none" "wasm32-unknown-unknown")))
+         (clang (oa/find-tool "clang"))
+         (irv (sh/path-join root "build/alien-ir-verify")))
+    (if (> (oa/run-targets alien job wd (oa/target-specs) 0) 0) -1
+      (let* ((r (sh/exec-cmd (list irv "--target" "wasm32-none" "--strict-unpriv"
+                                  "--max-stack-bytes" "0" "--verify-wasm-fs"
+                                  (cat wd "/" stem "_wasm32-none.o")) ""))
+             (regs (oa/check-a64-regs wd stem)))
+        (cond
+          ((or (not (= (at r 0) 0)) (not (s/contains (at r 1) "shadow-stack<=0B")))
+           (print-err (cat "[FAIL] wasm-fs " opt ":\n" (at r 1) (at r 2))) -1)
+          ((< regs 0) -1)
+          ((null clang) (print "[SKIP] core leaf C11 cross-target headers: clang not found") (+ regs 1))
+          ((not (= (check-core-headers clang root wd triples) 0)) -1)
+          (t (print (cat "[OK] core leaf " opt ": 8 hidden ABI targets, zero foreign symbols, 0B Wasm32 shadow stack"))
+             regs))))))
+
+;; Resolve an optional executable from an environment variable if non-empty and executable.
+(def- find-env-exe ((var str)) -> (? str) (!fs-ro !exec)
+  (let ((v (sh/getenv var)))
+    (if (and v (not (equal v "")) (sh/exec-p v)) v nil)))
+
+;; Prefer a linker bundled beside `cc`, then fall back to PATH / /opt/llvm/bin.
+(def- find-sibling-tool ((cc str) (name str)) -> (? str) (!exec !fs-ro)
+  (let ((cand (sh/path-join (sh/dirname cc) name)))
+    (if (sh/exec-p cand) cand (oa/find-tool name))))
+
+;; Freestanding Wasm32 and AArch64 fixture exercising am_core_s_sd_expr ABI and depth boundaries.
+(def- schema-cross-c () -> str
+  (cat
+    "#include <stddef.h>\n#include <stdint.h>\n"
+    "ptrdiff_t am_core_s_sd_expr(const uint8_t *d, size_t n, size_t start, size_t tc);\n"
+    "static uint8_t big[65537];\n"
+    "static ptrdiff_t ref_expr(const uint8_t *d, size_t n, size_t p, size_t tc) {\n"
+    "  if (!d || n > 65536U) return -22;\n"
+    "  for (unsigned depth = 1; depth <= 64U && p < n; ++depth) {\n"
+    "    unsigned tag = d[p++];\n"
+    "    if (tag <= 3U) return (ptrdiff_t)p;\n"
+    "    if (tag == 4U || tag == 5U) continue;\n"
+    "    if (tag != 8U || n - p < 2U) return -22;\n"
+    "    size_t idx = (size_t)d[p] | ((size_t)d[p + 1] << 8);\n"
+    "    return idx < tc ? (ptrdiff_t)(p + 2U) : -22;\n"
+    "  }\n"
+    "  return -22;\n"
+    "}\n"
+    "static int check_sd_expr(void) {\n"
+    "  uint8_t b[80];\n"
+    "  const uint8_t r0[] = {8, 0, 0}, rmax[] = {8, 0xFF, 0xFF};\n"
+    "  const uint8_t hi[] = {8, 0x2B, 0x01}, b6f[] = {8, 0xFF, 0x6F}, b70[] = {8, 0x00, 0x70};\n"
+    "  if (am_core_s_sd_expr(NULL, 0, 0, 0) != -22 || am_core_s_sd_expr(NULL, 1, 0, 0) != -22) return 1;\n"
+    "  if (am_core_s_sd_expr(b, 0, 0, 0) != -22 || am_core_s_sd_expr(b, 4, 4, 0) != -22) return 2;\n"
+    "  if (am_core_s_sd_expr(b, 4, 5, 0) != -22 || am_core_s_sd_expr(b, 4, SIZE_MAX, 0) != -22) return 3;\n"
+    "  if (am_core_s_sd_expr(b, 65537U, 0, 0) != -22 || am_core_s_sd_expr(b, SIZE_MAX, 0, 0) != -22) return 4;\n"
+    "  if (am_core_s_sd_expr(r0, 3, 0, SIZE_MAX) != 3 || am_core_s_sd_expr(rmax, 3, 0, SIZE_MAX) != 3) return 5;\n"
+    "  if (am_core_s_sd_expr(hi, 3, 0, 0x012CU) != 3 || am_core_s_sd_expr(hi, 3, 0, 0x012BU) != -22) return 6;\n"
+    "  if (am_core_s_sd_expr(b6f, 3, 0, 0x7000U) != 3 || am_core_s_sd_expr(b6f, 3, 0, 0x6FFFU) != -22) return 7;\n"
+    "  if (am_core_s_sd_expr(b70, 3, 0, 0x7000U) != -22 || am_core_s_sd_expr(b70, 3, 0, 0x7001U) != 3) return 8;\n"
+    "  big[65535] = 0; big[65536] = 0;\n"
+    "  if (am_core_s_sd_expr(big, 65536U, 65535U, 0) != 65536) return 9;\n"
+    "  if (am_core_s_sd_expr(big, 65537U, 65536U, 0) != -22) return 10;\n"
+    "  for (size_t depth = 0; depth <= 65; ++depth) {\n"
+    "    for (size_t i = 0; i < depth; ++i) b[1 + i] = (uint8_t)(4 + (i & 1));\n"
+    "    for (unsigned tag = 0; tag <= 255; ++tag) {\n"
+    "      b[1 + depth] = (uint8_t)tag; b[2 + depth] = 1; b[3 + depth] = 0;\n"
+    "      for (size_t n = 1 + depth; n <= 4 + depth; ++n)\n"
+    "        for (size_t tc = 0; tc <= 2; ++tc)\n"
+    "          if (am_core_s_sd_expr(b, n, 1, tc) != ref_expr(b, n, 1, tc)) return 11;\n"
+    "    }\n"
+    "  }\n"
+    "  return 0;\n}\n"
+    "#ifdef SD_WASM\n"
+    "__attribute__((export_name(\"run\"))) int run(void) { return check_sd_expr(); }\n"
+    "#endif\n"
+    "#ifdef SD_QEMU\n"
+    "_Noreturn void _start(void) {\n"
+    "  register long status __asm__(\"x0\") = check_sd_expr();\n"
+    "  register long nr __asm__(\"x8\") = 93;\n"
+    "  __asm__ volatile(\"svc #0\" : : \"r\"(status), \"r\"(nr) : \"memory\");\n"
+    "  __builtin_unreachable();\n}\n"
+    "#endif\n"))
+
+;; Link and run the Wasm32 am_core_s_sd_expr boundary fixture in Node for both -O2 and -Os leaves.
+(def- check-schema-wasm ((wd str) (small str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cc (or (find-env-exe "ALIEN_WASM_CLANG") (find-env-exe "ALIEN_ML_SAN_CC") (oa/find-tool "clang")))
+         (wld (or (find-env-exe "ALIEN_WASM_LD") (if cc (find-sibling-tool cc "wasm-ld") nil)))
+         (node (or (find-env-exe "NODE_BIN") (oa/find-tool "node"))))
+    (if (or (null cc) (null wld) (null node))
+      (progn (print "[SKIP] test_core_leaf_s (Wasm32 sd_expr parity): clang, wasm-ld or node not found") 1)
+      (let* ((src (sh/path-join wd "sd_expr_cross.c"))
+             (_ (write-file src (schema-cross-c)))
+             (co (sh/path-join wd "sd_expr_wasm.o"))
+             (r-cc (sh/exec-cmd (list cc "--target=wasm32" "-ffreestanding" "-fno-builtin" "-DSD_WASM"
+                                      "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-c" src "-o" co) ""))
+             (m0 (sh/path-join wd "sd_expr_o2.wasm"))
+             (m1 (sh/path-join wd "sd_expr_os.wasm"))
+             (l0 (if (= (at r-cc 0) 0)
+                   (sh/exec-cmd (list wld "--no-entry" "--gc-sections" co
+                                      (sh/path-join wd "am_core_leaf_s_wasm32-none.o") "-o" m0) "") r-cc))
+             (l1 (if (= (at l0 0) 0)
+                   (sh/exec-cmd (list wld "--no-entry" "--gc-sections" co
+                                      (sh/path-join small "am_core_leaf_s_wasm32-none.o") "-o" m1) "") l0))
+             (js (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
+                      "process.exit(new WebAssembly.Instance(m, {}).exports.run());\n"))
+             (e0 (if (= (at l1 0) 0) (sh/exec-cmd (list node "-e" js m0) "") l1))
+             (e1 (if (= (at e0 0) 0) (sh/exec-cmd (list node "-e" js m1) "") e0)))
+        (if (= (at e1 0) 0)
+          (progn (print "[OK] test_core_leaf_s (Wasm32 Node am_core_s_sd_expr -O2/-Os ABI + boundary parity)") 0)
+          (progn (print-err (cat "[FAIL] Wasm32 sd_expr parity:\n" (at e1 1) (at e1 2))) -1))))))
+
+;; Link and run the AArch64 am_core_s_sd_expr boundary fixture under QEMU for both -O2 and -Os leaves.
+(def- check-schema-qemu ((wd str) (small str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((qemu (sh/find-qemu-aarch64))
+         (cc (or (find-env-exe "ALIEN_WASM_CLANG") (find-env-exe "ALIEN_ML_SAN_CC") (oa/find-tool "clang")))
+         (ld (if cc (find-sibling-tool cc "ld.lld") (oa/find-tool "ld.lld"))))
+    (if (or (null qemu) (null cc) (null ld))
+      (progn (print (cat "[SKIP] test_core_leaf_s (AArch64 QEMU sd_expr parity): "
+                         (if (null qemu) "qemu-aarch64" "clang/ld.lld") " not found")) 1)
+      (let* ((src (sh/path-join wd "sd_expr_cross.c"))
+             (_ (if (sh/file-p src) nil (write-file src (schema-cross-c))))
+             (co (sh/path-join wd "sd_expr_a64.o"))
+             (r-cc (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin"
+                                      "-DSD_QEMU" "-std=c11" "-Os" "-fPIC" "-Wall" "-Wextra" "-Werror"
+                                      "-c" src "-o" co) ""))
+             (b0 (sh/path-join wd "sd_expr_a64_o2"))
+             (b1 (sh/path-join wd "sd_expr_a64_os"))
+             (l0 (if (= (at r-cc 0) 0)
+                   (sh/exec-cmd (list ld "-static" "--gc-sections" co
+                                      (sh/path-join wd "am_core_leaf_s_aarch64-linux.o") "-o" b0) "") r-cc))
+             (l1 (if (= (at l0 0) 0)
+                   (sh/exec-cmd (list ld "-static" "--gc-sections" co
+                                      (sh/path-join small "am_core_leaf_s_aarch64-linux.o") "-o" b1) "") l0))
+             (e0 (if (= (at l1 0) 0) (sh/exec-cmd (list qemu b0) "") l1))
+             (e1 (if (= (at e0 0) 0) (sh/exec-cmd (list qemu b1) "") e0)))
+        (if (= (at e1 0) 0)
+          (progn (print "[OK] test_core_leaf_s (AArch64 QEMU am_core_s_sd_expr -O2/-Os ABI + boundary parity)") 0)
+          (progn (print-err (cat "[FAIL] AArch64 QEMU sd_expr parity:\n" (at e1 1) (at e1 2))) -1))))))
+
+;; Entry point: audit core at both optimization levels and run the native integration checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root-up (or (sh/realpath ".") ".")))
          (alien (sh/path-join root "build/alien"))
@@ -647,23 +986,27 @@
       (progn (print-err (cat "[FAIL] compiler not found: " alien)) 1)
       (sh/with-temp-dir "am-core-leaf-s"
         (lambda ((wd str)) -> i64
-          (let* ((hdr (sh/path-join wd "am_core_leaf_s_emit.h"))
+          (let* ((hdr (sh/path-join wd (cat "am_core_leaf_s_" (host-target) ".h")))
                  (aot-hdr (sh/path-join wd "am_core_aot_leaf_s_emit.h"))
                  (rl-hdr (sh/path-join wd "am_core_reload_leaf_s_emit.h"))
-                 (rc-t (run-target-specs alien src "am_core_leaf_s" 0 wd hdr specs t))
-                 (rc-a (if (fx= rc-t 0) (run-target-specs alien aot-src "am_core_aot_leaf_s" 1 wd aot-hdr specs t) -1))
+                 (small (sh/path-join wd "size"))
+                 (rc-t (check-core-profile root alien src wd "-O2"))
+                 (rc-s (if (and (fx>= rc-t 0) (sh/mkdir-p small)) (check-core-profile root alien src small "-Os") -1))
+                 (rc-a (if (fx>= rc-s 0) (run-target-specs alien aot-src "am_core_aot_leaf_s" 1 wd aot-hdr specs t) -1))
                  (rc-r (if (fx= rc-a 0) (run-target-specs alien rl-src "am_core_reload_leaf_s" 2 wd rl-hdr specs t) -1)))
-            (if (or (fx< rc-t 0) (fx< rc-a 0) (fx< rc-r 0))
+            (if (or (fx< rc-t 0) (fx< rc-s 0) (fx< rc-a 0) (fx< rc-r 0))
               1
               (progn
-                (print "[OK] test_core_leaf_s (5 ELF64+Mach-O64 targets: 9 core + 1 AOT + 1 reload hidden leaves, 0 UND)")
+                (print "[OK] test_core_leaf_s (5 ELF64+Mach-O64 targets: AOT and reload hidden leaves, 0 UND)")
                 (let* ((r-dis (check-a64-disasm wd))
-                       (r-gcc (check-gcc-overread (find-tool "gcc") root wd (list "-O1" "-O2" "-Os" "-O3")))
-                       (r-host (if (fx>= r-dis 0) (run-host-checks root wd hdr aot-hdr rl-hdr) -1)))
-                  (if (or (fx< r-dis 0) (fx< r-gcc 0) (fx< r-host 0))
+                       (r-gcc (check-gcc-overread (oa/find-tool "gcc") root wd (list "-O1" "-O2" "-Os" "-O3")))
+                       (r-host (if (fx>= r-dis 0) (run-host-checks root wd hdr aot-hdr rl-hdr) -1))
+                       (r-wasm (if (fx>= r-host 0) (check-schema-wasm wd small) -1))
+                       (r-qemu (if (fx>= r-wasm 0) (check-schema-qemu wd small) -1)))
+                  (if (or (fx< r-dis 0) (fx< r-gcc 0) (fx< r-host 0) (fx< r-wasm 0) (fx< r-qemu 0))
                     1
                     (progn
-                      (print (if (fx> (fx+ r-dis (fx+ r-gcc r-host)) 0)
+                      (print (if (> (+ rc-t rc-s r-dis r-gcc r-host r-wasm r-qemu) 0)
                                "[PASSED-WITH-SKIPS] test_core_leaf_s"
                                "[PASS] test_core_leaf_s"))
                       0)))))))))))
