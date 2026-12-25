@@ -68,10 +68,11 @@
                   ((nb !u8-vec) (u8-vec-make (fx+ nc 16576) 0)))
              (u8-vec-copy nb 0 buf 0 op))))))
 
-  ;; Writes an LZ4 length extension (n >= 0 after subtracting 15) into buf at op.
+  ;; Writes an LZ4 length extension (n >= 0 after subtracting 15) into buf at op using AVX2 u8-vec-fill for 255-runs.
   (def- write-ext! ((buf !u8-vec) (op i64) (n i64)) -> !u8-vec
     (if (fx>= n 255)
-      (write-ext! (u8-vec-set buf op 255) (fx+ op 1) (fx- n 255))
+      (let ((q (fx/ n 255)))
+        (u8-vec-set (u8-vec-fill buf op q 255) (fx+ op q) (fx- n (fx* q 255))))
       (u8-vec-set buf op n)))
 
   ;; Copies exact slice s[p..end) into buf[op..) using bulk u8-vec-copy-str for >= 256 B and u64/u8 below.
@@ -84,12 +85,13 @@
        (copy-lits! (u8-vec-set buf op (byte s p)) (fx+ op 1) s (fx+ p 1) end))
       (t buf)))
 
-  ;; Emits the mandatory final literal-only sequence; zero-match incompressible blocks use single-alloc cat!
+  ;; Emits the mandatory final literal-only sequence; overflow tails allocate exact tot bytes at offset 0 (0 sub, 0 memmove!).
   (def- emit-final ((s str) (anchor i64) (op i64) (buf !u8-vec)) -> (res/Result str str)
     (let* ((n (fx- (len s) anchor))
            (ex (ext-size n))
            (out-op (fx- op 16448))
-           (tot (fx+ out-op (fx+ 1 (fx+ ex n)))))
+           (tot (fx+ out-op (fx+ 1 (fx+ ex n))))
+           (cur (fx- (u8-vec-len buf) 16576)))
       (cond
         ((fx> tot 67108864) (res/Err (b/limit-message 67108864)))
         ((and (fx= out-op 0) (fx= anchor 0) (fx>= n 256))
@@ -98,13 +100,13 @@
                 ((h1 !u8-vec) (if (fx< n 15) h0 (write-ext! h0 1 (fx- n 15)))))
            (res/Ok (cat (freeze-u8! h1 hlen) s))))
         (t
-         (let (((b0 !u8-vec) (ensure-buf! buf op tot)))
-           (if (fx= (u8-vec-len b0) 0)
-             (res/Err (b/limit-message 67108864))
-             (let* (((b1 !u8-vec) (u8-vec-set b0 op (fxshl (b/min-size n 15) 4)))
-                    ((b2 !u8-vec) (if (fx< n 15) b1 (write-ext! b1 (fx+ op 1) (fx- n 15))))
-                    ((b3 !u8-vec) (copy-lits! b2 (fx+ op (fx+ 1 ex)) s anchor (len s))))
-               (res/Ok (freeze-u8! (u8-vec-copy b3 0 b3 16448 tot) tot)))))))))
+         (let* ((over (fx> tot cur))
+                (wp (if over out-op op))
+                ((b0 !u8-vec) (if over (if (fx= out-op 0) (u8-vec-make tot 0) (u8-vec-copy (u8-vec-make tot 0) 0 buf 16448 out-op)) buf))
+                ((b1 !u8-vec) (u8-vec-set b0 wp (fxshl (b/min-size n 15) 4)))
+                ((b2 !u8-vec) (if (fx< n 15) b1 (write-ext! b1 (fx+ wp 1) (fx- n 15))))
+                ((b3 !u8-vec) (copy-lits! b2 (fx+ wp (fx+ 1 ex)) s anchor (len s))))
+           (res/Ok (freeze-u8! (if over b3 (u8-vec-copy b3 0 b3 16448 tot)) tot)))))))
 
   ;; Stores (ip, anchor, op, d) in the fixed 16-byte trailer buf[16384..16400) on exit from leaf scan-fast!.
   (def- exit-enc! ((buf !u8-vec) (ip i64) (anchor i64) (op i64) (d i64)) -> !u8-vec
@@ -159,7 +161,7 @@
                                    (if (not (u64= x7# 0)) (fx+ 56 (ctz-byte x7#)) -1)))))))))))))))))
 
   ;; Compact leaf call-free PWF+uiv2 greedy LZ4 encoder over single !u8-vec buf (100% spliced into enter-scan-fast! -> 0-BCE!).
-  ;; Pre-shifted hash5, u32 miss compare, +4-offset ext-in68-ml (4..11B in 1 XOR!), inline 0..46B literals, 0-BCE ip<0 64B/iter!
+  ;; Pre-shifted hash5, u32 miss compare, +4-offset ext-in68-ml (4..11B in 1 XOR!), bounded snb (0 miss tag shifts!), inline 0..46B lits, 64B/iter!
   (def- scan-fast! ((s str) (ip i64) (anchor i64) (snb i64) (flim i64) (olim i64) (op i64) (buf !u8-vec)) -> !u8-vec
     (if (or (fx< ip 0) (fx> ip flim))
       (if (fx>= ip 0)
@@ -188,7 +190,8 @@
              (d (fxand (fx- ip lo16) 65535))
              (ref (fx- ip d)))
         (if (or (fx= d 0) (fx< ref 0) (fx> ref flim) (not (fx= (bytes-u32-at s ref) (u64-lo32 w64))))
-          (scan-fast! s (fx+ ip (fxshr snb 6)) anchor (fx+ snb 1) flim olim op b1)
+          (let ((s0 (fxand snb 262143)))
+            (scan-fast! s (fx+ ip (fxshr s0 6)) anchor (fx+ s0 1) flim olim op b1))
           (let ((ml (ext-in68-ml s ref ip)))
             (if (fx= ip anchor)
               (cond
@@ -207,7 +210,7 @@
               (let* ((lits0 (fx- ip anchor))
                      (bk (if (and (fx>= ref 4) (fx>= ip 4))
                            (let* ((bx (fxxor (bytes-u32-at s (fx- ip 4)) (bytes-u32-at s (fx- ref 4))))
-                                  (rbk (fxshr (fx- (i64-clz bx) 32) 3)))
+                                  (rbk (fxand (fxshr (fx- (i64-clz bx) 32) 3) 7)))
                              (if (fx< rbk lits0) rbk lits0))
                            0))
                      (ip1 (fx- ip bk))

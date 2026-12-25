@@ -495,10 +495,10 @@
             ((__w2 !i32-vec) (i32-vec-set __w1 __lp (fx+ (i32-vec-ref __w1 __lp) 1))))
        (i32-vec-set __w2 __dp (fx+ (i32-vec-ref __w2 __dp) 1))))
 
-  ;; Emits a literal byte b into w[4608+ns] and increments its frequency slot w[16+b] inline.
+  ;; Emits a literal byte b into w[4608+(ns&65535)] and increments its frequency slot w[16+(b&255)] inline (0-BCE with len>=102912!).
   (defmacro emit-lit-tally! (w ns b)
-    `(let* ((__b ,b) (__p (fx+ 16 __b))
-            ((__w1 !i32-vec) (i32-vec-set ,w (fx+ 4608 ,ns) __b)))
+    `(let* ((__b (fxand ,b 255)) (__p (fx+ 16 __b))
+            ((__w1 !i32-vec) (i32-vec-set ,w (fx+ 4608 (fxand ,ns 65535)) __b)))
        (i32-vec-set __w1 __p (fx+ (i32-vec-ref __w1 __p) 1))))
 
   ;; Emits trailing literals over the final < 13 bytes of a block while tallying literal frequencies inline.
@@ -507,7 +507,7 @@
       (i32-vec-set (i32-vec-set w 0 i) 1 ns)
       (scan-tail-tallied s n (emit-lit-tally! w ns (byte s i)) (fx+ i 1) (fx+ ns 1) mlim)))
 
-  ;; Pure 5-param NOGC-leaf single-table 32K 3-byte hash matcher with inline frequency tallying (1 probe/byte!).
+  ;; Pure 5-param NOGC-leaf 0-BCE single-table 32K 3-byte hash matcher with inline frequency tallying (1 probe/byte!).
   ;; Workspace: w[70144..102911] = 32K h3 (catches both >=4B matches up to 32K dist and 3B matches up to 4K dist in 1 probe).
   (def- scan-2way ((s str) (w !i32-vec) (i i64) (ns i64) (n i64)) -> !i32-vec
     (if (or (fx>= ns 65534) (fx< (fx- n i) 13))
@@ -527,7 +527,7 @@
                    (i32-vec-set (i32-vec-set (i32-vec-set w1 0 i) 1 ns) 2 d)
                    (let ((bl (fx+ 4 (fxshr (i64-ctz x) 3))))
                      (if (fx> bl 5)
-                       (scan-2way s (emit-m11-tally! w1 ns bl d) (fx+ i bl) (fx+ ns 1) n)
+                       (scan-2way s (emit-m11-tally! w1 (fxand ns 65535) bl d) (fx+ i bl) (fx+ ns 1) n)
                        (let* ((i1 (fx+ i 1)) (k1 (bytes-u32-at s i1)) (k13 (fxand k1 16777215)) (m1 (fx* k13 2654435761))
                               (h1 (fx+ 70144 (fxand (fxshr m1 17) 32767)))
                               (t1 (fxor (fxand (fxshr m1 16) 1073676288) 1073741824))
@@ -540,14 +540,14 @@
                                (i32-vec-set (i32-vec-set (i32-vec-set w2 0 i) 1 ns) 2 (fxor 1048576 d1))
                                (let ((bl1 (fx+ 4 (fxshr (i64-ctz x1) 3))))
                                  (if (fx> bl1 bl)
-                                   (let (((w3 !i32-vec) (emit-lit-tally! w2 ns (fxand k0 255))))
-                                     (scan-2way s (emit-m11-tally! w3 (fx+ ns 1) bl1 d1) (fx+ i1 bl1) (fx+ ns 2) n))
-                                   (scan-2way s (emit-m11-tally! w2 ns bl d) (fx+ i bl) (fx+ ns 1) n)))))
-                           (scan-2way s (emit-m11-tally! w2 ns bl d) (fx+ i bl) (fx+ ns 1) n))))))))
+                                   (let (((w3 !i32-vec) (emit-lit-tally! w2 ns k0)))
+                                     (scan-2way s (emit-m11-tally! w3 (fxand (fx+ ns 1) 65535) bl1 d1) (fx+ i1 bl1) (fx+ ns 2) n))
+                                   (scan-2way s (emit-m11-tally! w2 (fxand ns 65535) bl d) (fx+ i bl) (fx+ ns 1) n)))))
+                           (scan-2way s (emit-m11-tally! w2 (fxand ns 65535) bl d) (fx+ i bl) (fx+ ns 1) n))))))))
               ((and (fx<= d 4096) (fx= (fxand kp 16777215) k3))
-               (scan-2way s (emit-m11-tally! w1 ns 3 d) (fx+ i 3) (fx+ ns 1) n))
-              (t (scan-2way s (emit-lit-tally! w1 ns (fxand k0 255)) (fx+ i 1) (fx+ ns 1) n))))
-          (scan-2way s (emit-lit-tally! w1 ns (fxand k0 255)) (fx+ i 1) (fx+ ns 1) n)))))
+               (scan-2way s (emit-m11-tally! w1 (fxand ns 65535) 3 d) (fx+ i 3) (fx+ ns 1) n))
+              (t (scan-2way s (emit-lit-tally! w1 ns k0) (fx+ i 1) (fx+ ns 1) n))))
+          (scan-2way s (emit-lit-tally! w1 ns k0) (fx+ i 1) (fx+ ns 1) n)))))
 
   ;; Emits a long match (>= 12B) token into w[4608+ns] and tallies its length and distance frequencies into w[16..331].
   (def- emit-long-tally! ((w !i32-vec) (ns i64) (bl i64) (dist i64)) -> !i32-vec
@@ -558,20 +558,22 @@
            ((w2 !i32-vec) (i32-vec-set w1 lp (fx+ (i32-vec-ref w1 lp) 1))))
       (i32-vec-set w2 dp (fx+ (i32-vec-ref w2 dp) 1))))
 
-  ;; Drives scan-2way across one block with inline tallying, extending >= 12-byte matches out of line so scan-2way stays NOGC-leaf.
+  ;; Drives scan-2way across one block with ipa-ub len-ge guard (0-BCE on w!), extending >= 12-byte matches out of line.
   (def- scan-2way-run ((s str) (w !i32-vec) (i i64) (ns i64) (n i64)) -> !i32-vec
-    (let* (((w1 !i32-vec) (scan-2way s w i ns n))
-           (i1 (i32-vec-ref w1 0)) (ns1 (i32-vec-ref w1 1)) (lm (i32-vec-ref w1 2)))
-      (cond
-        ((fx= lm 0) (if (and (fx< ns1 65534) (fx< i1 n)) (scan-tail-tallied s n w1 i1 ns1 65534) w1))
-        ((fx>= lm 1048576)
-         (let* ((d4b (fxand lm 1048575)) (i2 (fx+ i1 1))
-                (bl1 (h/match-len s (fx- i2 d4b) i2 12 (h/imin (fx- n i2) 258)))
-                ((w2 !i32-vec) (emit-lit-tally! w1 ns1 (byte s i1))))
-           (scan-2way-run s (emit-long-tally! w2 (fx+ ns1 1) bl1 d4b) (fx+ i2 bl1) (fx+ ns1 2) n)))
-        (t
-         (let ((bl (h/match-len s (fx- i1 lm) i1 12 (h/imin (fx- n i1) 258))))
-           (scan-2way-run s (emit-long-tally! w1 ns1 bl lm) (fx+ i1 bl) (fx+ ns1 1) n))))))
+    (if (fx< (i32-vec-len w) 102912)
+      (error "deflate_enc_ext: undersized 2way workspace")
+      (let* (((w1 !i32-vec) (scan-2way s w i ns n))
+             (i1 (i32-vec-ref w1 0)) (ns1 (i32-vec-ref w1 1)) (lm (i32-vec-ref w1 2)))
+        (cond
+          ((fx= lm 0) (if (and (fx< ns1 65534) (fx< i1 n)) (scan-tail-tallied s n w1 i1 ns1 65534) w1))
+          ((fx>= lm 1048576)
+           (let* ((d4b (fxand lm 1048575)) (i2 (fx+ i1 1))
+                  (bl1 (h/match-len s (fx- i2 d4b) i2 12 (h/imin (fx- n i2) 258)))
+                  ((w2 !i32-vec) (emit-lit-tally! w1 ns1 (byte s i1))))
+             (scan-2way-run s (emit-long-tally! w2 (fx+ ns1 1) bl1 d4b) (fx+ i2 bl1) (fx+ ns1 2) n)))
+          (t
+           (let ((bl (h/match-len s (fx- i1 lm) i1 12 (h/imin (fx- n i1) 258))))
+             (scan-2way-run s (emit-long-tally! w1 ns1 bl lm) (fx+ i1 bl) (fx+ ns1 1) n)))))))
 
   ;; Outer block loop for sparse 2-way encoding; escalates to multi-blocks on compressible blocks when escalate is true.
   (def- blocks-2way ((s str) (n i64) (w !i32-vec) (i i64) (bs i64) (cfg i64)
