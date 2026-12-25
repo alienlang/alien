@@ -4867,9 +4867,9 @@ verify-crypto-mutants: build/alien-compiler build/alien build/alien-lean build/a
 #   2. `tests/run_pkg_test.aln crypto` (14 zero-cap compiles + crypto, scalar25519, ML-KEM, ML-DSA,
 #      HPKE/X-Wing, JWKS, P-256 fast path, crypto_safe, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
 #      SHA-512 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
-#   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, HW AEAD v2 via its driver with
-#      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 with live OpenSSL,
-#      crypto_safe compile-time misuse rejection + GCM-SIV CT-taint audit).
+#   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, live /proc/self/mem SecretSlot
+#      zero-residue `secret_slot_residue_test.aln`, HW AEAD v2 via its driver with ALIEN_NO_HW_AEAD=1 and
+#      qemu-aarch64, ML-DSA X.509 with live OpenSSL, crypto_safe compile-time misuse rejection + GCM-SIV CT-taint audit).
 #   4. dudect positive control (`ct_dudect_harness.aln`).
 #   5. All 11 Pure-Alien OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.aln` via `--link-exe --link-lib crypto`).
 #   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`) and the

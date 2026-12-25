@@ -4,6 +4,8 @@
   (import sh :as sh)
   (import str :as s)
   (export chk must-run make-CommandRow command-rows find-a64-objdump find-a64-objcopy a64-has-reg
+          a64-has-exact-dmb-ish a64-has-stlr a64-has-stlrb a64-has-stlr-xzr
+          x64-has-fence-or-lock x64-has-mfence x64-has-wipe-loop x64-has-post-call-wipe16
           find-lld has-sub fn-dis has-openssl-dev)
 
   ;; A subprocess row keeps its exact output label with the variable arguments.
@@ -83,6 +85,349 @@
            (_w (write-file pf probe-src))
            (r (sh/exec-cmd (list gcc "-std=c11" pf "-lcrypto" "-o" pe) "")))
       (fx= (at r 0) 0)))
+
+  ;; True when ASCII byte `c` can continue an AArch64 barrier operand mnemonic (alphanumeric or underscore).
+  (def- ident-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 48) (fx<= c 57))
+        (fx= c 95)))
+
+  ;; Return the instruction prefix of `ln` before any `#` or `//` disassembly comment (preserving leading `\t`).
+  (def- code-before-comment ((ln str)) -> str
+    (let* ((h (string-find ln "#" 0))
+           (s1 (if (fx>= h 0) (sub ln 0 h) ln))
+           (c (string-find s1 "//" 0)))
+      (if (fx>= c 0) (sub s1 0 c) s1)))
+
+  ;; True when one disassembly line contains exact `dmb ish` (ignoring comments, never `dmb ishld` / `dmb ishst`).
+  (def- line-has-dmb-ish ((ln str)) -> bool
+    (let* ((code (code-before-comment ln))
+           (i1 (string-find code "\tdmb\tish" 0))
+           (idx (if (fx>= i1 0) i1 (string-find code "\tdmb ish" 0))))
+      (if (fx< idx 0)
+        nil
+        (let ((end (fx+ idx 8)))
+          (or (fx>= end (len code)) (not (ident-byte-p (char-code-at code end))))))))
+
+  ;; True when one disassembly line contains a weaker AArch64 `dmb ishld` or `dmb ishst` barrier (ignoring comments).
+  (def- line-has-weak-dmb ((ln str)) -> bool
+    (let ((code (code-before-comment ln)))
+      (or (has-sub code "\tdmb\tishld") (has-sub code "\tdmb ishld")
+          (has-sub code "\tdmb\tishst") (has-sub code "\tdmb ishst"))))
+
+  ;; Tail-recursive line scan for an exact `dmb ish` barrier and zero weaker `ishld`/`ishst` barriers.
+  (def- scan-a64-dmb ((lines (list str)) (saw-ish bool)) -> bool
+    (cond
+      ((null lines) saw-ish)
+      ((line-has-weak-dmb (car lines)) nil)
+      (t (scan-a64-dmb (cdr lines) (or saw-ish (line-has-dmb-ish (car lines)))))))
+
+  ;; True when AArch64 disassembly `d` emits exact `dmb ish` and zero weaker `ishld`/`ishst` barriers.
+  (def a64-has-exact-dmb-ish ((d str)) -> bool
+    (scan-a64-dmb (s/split-char d 10) nil))
+
+  ;; Find AArch64 mnemonic `mn` preceded by `\t` and followed by whitespace in comment-stripped `code`; returns operand idx or -1.
+  (def- find-a64-mn-ops ((code str) (mn str)) -> i64
+    (let ((i (string-find code (cat "\t" mn) 0)))
+      (if (fx< i 0)
+        -1
+        (let ((p (fx+ i (fx+ 1 (len mn)))))
+          (if (and (fx< p (len code)) (or (fx= (char-code-at code p) 32) (fx= (char-code-at code p) 9))) p -1)))))
+
+  ;; Tail-recursive check for executable AArch64 `stlr` (or `stlr xzr,...` when `xzr-only` is true) ignoring comments.
+  (def- lines-have-a64-store ((lines (list str)) (mn str) (xzr-only bool)) -> bool
+    (if (null lines)
+      nil
+      (let* ((code (code-before-comment (car lines)))
+             (op (find-a64-mn-ops code mn)))
+        (if (and (fx>= op 0)
+                 (or (not xzr-only) (s/starts-with (s/trim (sub code op (len code))) "xzr,")))
+          t
+          (lines-have-a64-store (cdr lines) mn xzr-only)))))
+
+  ;; True when AArch64 disassembly `d` emits an executable `stlr` instruction (ignoring comments).
+  (def a64-has-stlr ((d str)) -> bool
+    (lines-have-a64-store (s/split-char d 10) "stlr" nil))
+
+  ;; True when AArch64 disassembly `d` emits an executable `stlrb` instruction (ignoring comments).
+  (def a64-has-stlrb ((d str)) -> bool
+    (lines-have-a64-store (s/split-char d 10) "stlrb" nil))
+
+  ;; True when AArch64 disassembly `d` emits an executable `stlr xzr, ...` zero-wipe store (ignoring comments).
+  (def a64-has-stlr-xzr ((d str)) -> bool
+    (lines-have-a64-store (s/split-char d 10) "stlr" t))
+
+  ;; True when `tok` is one of the 16 architectural x86-64 64-bit GP registers.
+  (def- x64-reg-tok-p ((tok str)) -> bool
+    (not (null (member tok
+                 (list "%rax" "%rbx" "%rcx" "%rdx" "%rsi" "%rdi" "%rbp" "%rsp"
+                       "%r8" "%r9" "%r10" "%r11" "%r12" "%r13" "%r14" "%r15")))))
+
+  ;; True when ASCII byte `c` separates an x86-64 mnemonic from its operands or line end.
+  (def- ws-byte-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 13)))
+
+  ;; Find mnemonic `mn` (or `mn + "q"`) preceded by `\t` and followed by whitespace in comment-stripped `code`.
+  ;; Returns operand start index in `code`, or -1.
+  (def- find-x64-mn-ops ((code str) (mn str)) -> i64
+    (let ((i (string-find code (cat "\t" mn) 0)))
+      (if (fx< i 0)
+        -1
+        (let* ((p (fx+ i (fx+ 1 (len mn))))
+               (n (len code)))
+          (cond
+            ((fx>= p n) -1)
+            ((ws-byte-p (char-code-at code p)) p)
+            ((and (fx= (char-code-at code p) 113) (fx< (fx+ p 1) n) (ws-byte-p (char-code-at code (fx+ p 1))))
+             (fx+ p 1))
+            (t -1))))))
+
+  ;; True when comment-stripped `code` contains mnemonic `mn` (or `mn + "q"`) at a word boundary (with or without ops).
+  (def- has-x64-mn-exact ((code str) (mn str)) -> bool
+    (let ((i (string-find code (cat "\t" mn) 0)))
+      (if (fx< i 0)
+        nil
+        (let* ((p (fx+ i (fx+ 1 (len mn))))
+               (n (len code)))
+          (cond
+            ((fx>= p n) t)
+            ((ws-byte-p (char-code-at code p)) t)
+            ((and (fx= (char-code-at code p) 113)
+                  (or (fx>= (fx+ p 1) n) (ws-byte-p (char-code-at code (fx+ p 1))))) t)
+            (t nil))))))
+
+  ;; True when ASCII byte `c` is a lowercase hexadecimal digit `[0-9a-f]`.
+  (def- hex-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+
+  ;; True when every non-empty token in `toks` is a 2-char lowercase hex byte (GNU objdump continuation line).
+  (def- all-hex-byte-toks-p ((toks (list str)) (saw bool)) -> bool
+    (if (null toks)
+      saw
+      (let ((t0 (car toks)))
+        (cond
+          ((fx= (len t0) 0) (all-hex-byte-toks-p (cdr toks) saw))
+          ((and (fx= (len t0) 2) (hex-byte-p (char-code-at t0 0)) (hex-byte-p (char-code-at t0 1)))
+           (all-hex-byte-toks-p (cdr toks) t))
+          (t nil)))))
+
+  ;; True when comment-stripped `code` is a decoded instruction line (not blank, label, or hex-byte continuation).
+  (def- x64-decoded-code-p ((code str)) -> bool
+    (let ((t1 (string-find code "\t" 0)))
+      (if (fx< t1 0)
+        nil
+        (let ((t2 (string-find code "\t" (fx+ t1 1))))
+          (if (fx>= t2 0)
+            t
+            (let ((rest (s/trim (sub code (fx+ t1 1) (len code)))))
+              (and (fx> (len rest) 0) (not (all-hex-byte-toks-p (s/split-char rest 32) nil)))))))))
+
+  ;; Filter disassembly lines to comment-stripped decoded instruction lines in one O(N) pass.
+  (def- collect-decoded-lines ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((code (code-before-comment (car lines))))
+        (collect-decoded-lines (cdr lines) (if (x64-decoded-code-p code) (cons code acc) acc)))))
+
+  ;; Extract the trimmed instruction column from comment-stripped decoded line `code` (GNU, LLVM, or `--no-show-raw-insn`).
+  (def- x64-insn-col ((code str)) -> str
+    (let ((t1 (string-find code "\t" 0)))
+      (if (fx< t1 0)
+        ""
+        (let ((t2 (string-find code "\t" (fx+ t1 1))))
+          (if (and (fx>= t2 0)
+                   (all-hex-byte-toks-p (s/split-char (s/trim (sub code (fx+ t1 1) t2)) 32) nil))
+            (s/trim (sub code (fx+ t2 1) (len code)))
+            (s/trim (sub code (fx+ t1 1) (len code))))))))
+
+  ;; Index of first whitespace byte (`' '`, `'\t'`, `'\r'`) in `s` starting at `i`, or `(len s)`.
+  (def- first-ws-idx ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((ws-byte-p (char-code-at s i)) i)
+      (t (first-ws-idx s (fx+ i 1) n))))
+
+  ;; True when `tok` is a pure AT&T register operand (starts with `%`, no segment `:` or memory `(` / `)`).
+  (def- x64-any-reg-p ((tok str)) -> bool
+    (and (fx>= (len tok) 2) (fx= (char-code-at tok 0) 37)
+         (not (has-sub tok ":")) (not (has-sub tok "(")) (not (has-sub tok ")"))
+         (not (has-sub tok " ")) (not (has-sub tok "\t"))))
+
+  ;; True when `w` is a non-lock x86-64 instruction prefix that objdump may print ahead of the mnemonic.
+  (def- x64-skip-prefix-p ((w str)) -> bool
+    (or (s/starts-with w "rex")
+        (not (null (member w
+                     (list "data16" "data32" "addr16" "addr32" "bnd" "notrack"
+                           "rep" "repz" "repe" "repnz" "repne"
+                           "cs" "ds" "es" "fs" "gs" "ss"))))))
+
+  ;; Scan leading prefix/mnemonic tokens of trimmed instruction `insn` for `mfence`, `lock`, HLE
+  ;; `xacquire`/`xrelease` prefixes, or any non-reg/reg `xchg{,b,w,l,q}` (catching parenthesized,
+  ;; segment-relative `%gs:0x40`, absolute `0x400080`, and prefixed forms while allowing `xchg %ax,%ax`).
+  (def- insn-has-fence-or-lock ((insn str)) -> bool
+    (let ((n (len insn)))
+      (if (fx= n 0)
+        nil
+        (let* ((sp (first-ws-idx insn 0 n))
+               (w (sub insn 0 sp))
+               (rest (if (fx< sp n) (s/trim (sub insn sp n)) "")))
+          (cond
+            ((or (equal w "mfence") (equal w "lock") (equal w "xacquire") (equal w "xrelease")) t)
+            ((not (null (member w (list "xchg" "xchgb" "xchgw" "xchgl" "xchgq"))))
+             (let* ((parts (s/split-char rest 44))
+                    (reg-only (and (fx= (len parts) 2)
+                                   (x64-any-reg-p (s/trim (car parts)))
+                                   (x64-any-reg-p (s/trim (car (cdr parts)))))))
+               (not reg-only)))
+            ((x64-skip-prefix-p w) (insn-has-fence-or-lock rest))
+            (t nil))))))
+
+  ;; True when `code` emits `mfence`, `lock`, HLE `xacquire`/`xrelease`, or memory-operand `xchg` (GNU or LLVM).
+  (def- line-has-fence-or-lock ((code str)) -> bool
+    (insn-has-fence-or-lock (x64-insn-col code)))
+
+  ;; Tail-recursive check for any fence or lock instruction across decoded lines.
+  (def- lines-have-fence-or-lock ((codes (list str))) -> bool
+    (cond
+      ((null codes) nil)
+      ((line-has-fence-or-lock (car codes)) t)
+      (t (lines-have-fence-or-lock (cdr codes)))))
+
+  ;; True when x86-64 disassembly `d` emits `mfence`, `lock` (GNU or LLVM split-line), or memory-operand `xchg`.
+  (def x64-has-fence-or-lock ((d str)) -> bool
+    (lines-have-fence-or-lock (collect-decoded-lines (s/split-char d 10) nil)))
+
+  ;; Tail-recursive check for `mfence` across decoded lines.
+  (def- lines-have-mfence ((codes (list str))) -> bool
+    (cond
+      ((null codes) nil)
+      ((has-x64-mn-exact (car codes) "mfence") t)
+      (t (lines-have-mfence (cdr codes)))))
+
+  ;; True when x86-64 disassembly `d` emits an executable `mfence` instruction (ignoring comments).
+  (def x64-has-mfence ((d str)) -> bool
+    (lines-have-mfence (collect-decoded-lines (s/split-char d 10) nil)))
+
+  ;; Parse indexed unit-scale `lea`/`leaq (%base,%idx[,1]),%dst` (GNU or LLVM syntax); returns `(base idx dst)` or nil.
+  (def- parse-x64-lea ((code str)) -> (list str)
+    (let ((op (find-x64-mn-ops code "lea")))
+      (if (fx< op 0)
+        nil
+        (let* ((rest (s/trim (sub code op (len code))))
+               (lp (string-find rest "(" 0))
+               (rp (if (fx>= lp 0) (string-find rest ")" (fx+ lp 1)) -1)))
+          (if (or (not (fx= lp 0)) (fx<= rp 1) (fx>= (fx+ rp 1) (len rest))
+                  (not (fx= (char-code-at rest (fx+ rp 1)) 44)))
+            nil
+            (let* ((parts (s/split-char (sub rest 1 rp) 44))
+                   (dst (s/trim (sub rest (fx+ rp 2) (len rest))))
+                   (np (len parts)))
+              (cond
+                ((and (fx= np 2) (x64-reg-tok-p dst))
+                 (let ((b (s/trim (car parts)))
+                       (x (s/trim (car (cdr parts)))))
+                   (if (and (x64-reg-tok-p b) (x64-reg-tok-p x)) (list b x dst) nil)))
+                ((and (fx= np 3) (x64-reg-tok-p dst))
+                 (let ((b (s/trim (car parts)))
+                       (x (s/trim (car (cdr parts))))
+                       (sc (s/trim (car (cdr (cdr parts))))))
+                   (if (and (x64-reg-tok-p b) (x64-reg-tok-p x) (equal sc "1")) (list b x dst) nil)))
+                (t nil))))))))
+
+  ;; Parse non-TLS `movq $0x0,(%reg)` (GNU or LLVM); returns `"%reg"` or `""`.
+  (def- parse-x64-zero-ptr ((code str)) -> str
+    (let ((op (find-x64-mn-ops code "movq")))
+      (if (or (fx< op 0) (has-sub code "%gs:"))
+        ""
+        (let* ((rest (s/trim (sub code op (len code))))
+               (rhs (cond
+                      ((s/starts-with rest "$0x0,") (s/trim (sub rest 5 (len rest))))
+                      ((s/starts-with rest "$0,") (s/trim (sub rest 3 (len rest))))
+                      (t ""))))
+          (if (and (s/starts-with rhs "(") (s/ends-with rhs ")"))
+            (let ((reg (s/trim (sub rhs 1 (fx- (len rhs) 1)))))
+              (if (x64-reg-tok-p reg) reg ""))
+            "")))))
+
+  ;; Parse non-TLS `movq $0x0,0x8(%reg)` or `movq $0x0, 8(%reg)` (GNU or LLVM); returns `"%reg"` or `""`.
+  (def- parse-x64-zero-off8 ((code str)) -> str
+    (let ((op (find-x64-mn-ops code "movq")))
+      (if (or (fx< op 0) (has-sub code "%gs:"))
+        ""
+        (let* ((rest (s/trim (sub code op (len code))))
+               (rhs (cond
+                      ((s/starts-with rest "$0x0,") (s/trim (sub rest 5 (len rest))))
+                      ((s/starts-with rest "$0,") (s/trim (sub rest 3 (len rest))))
+                      (t "")))
+               (inner (cond
+                        ((and (s/starts-with rhs "0x8(") (s/ends-with rhs ")"))
+                         (s/trim (sub rhs 4 (fx- (len rhs) 1))))
+                        ((and (s/starts-with rhs "8(") (s/ends-with rhs ")"))
+                         (s/trim (sub rhs 2 (fx- (len rhs) 1))))
+                        (t ""))))
+          (if (x64-reg-tok-p inner) inner "")))))
+
+  ;; Parse `add`/`addq $0x8,%reg` or `$8,%reg` (GNU or LLVM); returns `"%reg"` or `""`.
+  (def- parse-x64-add8 ((code str)) -> str
+    (let ((op (find-x64-mn-ops code "add")))
+      (if (fx< op 0)
+        ""
+        (let* ((rest (s/trim (sub code op (len code))))
+               (rhs (cond
+                      ((s/starts-with rest "$0x8,") (s/trim (sub rest 5 (len rest))))
+                      ((s/starts-with rest "$8,") (s/trim (sub rest 3 (len rest))))
+                      (t ""))))
+          (if (x64-reg-tok-p rhs) rhs "")))))
+
+  ;; True when comment-stripped `code` is an actual `call`/`callq` instruction targeting `<callee>`.
+  (def- x64-call-to-p ((code str) (callee str)) -> bool
+    (let ((op (find-x64-mn-ops code "call")))
+      (and (fx>= op 0) (has-sub (sub code op (len code)) (cat "<" callee ">")))))
+
+  ;; Tail-recursive 3-instruction window check verifying register linkage across:
+  ;;   `lea/leaq (%base,%idx[,1]),%ptr` -> `movq $0x0,(%ptr)` -> `add/addq $0x8,%idx|%base`.
+  (def- wipe-loop-scan ((codes (list str))) -> bool
+    (if (or (null codes) (null (cdr codes)) (null (cdr (cdr codes))))
+      nil
+      (let ((lea (parse-x64-lea (car codes))))
+        (if (null lea)
+          (wipe-loop-scan (cdr codes))
+          (let ((base (car lea))
+                (idx (car (cdr lea)))
+                (ptr (car (cdr (cdr lea))))
+                (st-reg (parse-x64-zero-ptr (car (cdr codes))))
+                (inc-reg (parse-x64-add8 (car (cdr (cdr codes))))))
+            (if (and (equal st-reg ptr) (or (equal inc-reg idx) (equal inc-reg base)))
+              t
+              (wipe-loop-scan (cdr codes))))))))
+
+  ;; True when x86-64 disassembly `d` retains an 8-byte indexed stack/buffer zero-wipe loop (GNU or LLVM syntax).
+  (def x64-has-wipe-loop ((d str)) -> bool
+    (wipe-loop-scan (collect-decoded-lines (s/split-char d 10) nil)))
+
+  ;; Scan decoded instructions after `call/callq <callee>` until the first `ret/retq` for two adjacent
+  ;; 8-byte zero stores wiping `(%r)` and `0x8(%r)` (or `8(%r)`) on the same architectural GP register `%r`.
+  ;; Strictly O(N) time and O(1) auxiliary state; any intervening instruction resets `prev-lo`/`prev-hi`.
+  (def- post-call-wipe16-scan ((codes (list str)) (after-call bool) (callee str) (prev-lo str) (prev-hi str)) -> bool
+    (cond
+      ((null codes) nil)
+      ((not after-call)
+       (post-call-wipe16-scan (cdr codes) (x64-call-to-p (car codes) callee) callee "" ""))
+      ((has-x64-mn-exact (car codes) "ret") nil)
+      (t
+       (let* ((code (car codes))
+              (lo (parse-x64-zero-ptr code))
+              (hi (parse-x64-zero-off8 code)))
+         (if (or (and (fx> (len hi) 0) (equal hi prev-lo))
+                 (and (fx> (len lo) 0) (equal lo prev-hi)))
+           t
+           (post-call-wipe16-scan (cdr codes) t callee lo hi))))))
+
+  ;; True when x86-64 disassembly `d` retains adjacent 8-byte zero stores wiping both halves of the same
+  ;; 16-byte stack base register between `call/callq <callee>` and the first `ret/retq`.
+  (def x64-has-post-call-wipe16 ((d str) (callee str)) -> bool
+    (post-call-wipe16-scan (collect-decoded-lines (s/split-char d 10) nil) nil callee "" ""))
 
   ;; Find an objdump supporting AArch64 objects.
   (def find-a64-objdump () -> (? str) (!fs-ro !exec)

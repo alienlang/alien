@@ -7,7 +7,8 @@
 (import sh :as sh)
 (import str :as s)
 (import zero_copy_common :only (chk must-run command-rows make-CommandRow find-a64-objdump find-a64-objcopy
-                                a64-has-reg find-lld has-sub fn-dis has-openssl-dev))
+                                a64-has-reg a64-has-exact-dmb-ish a64-has-stlr-xzr x64-has-fence-or-lock
+                                x64-has-wipe-loop x64-has-post-call-wipe16 find-lld has-sub fn-dis has-openssl-dev))
 
 ;; Find an objdump supporting x86-64 objects.
 (def- find-x64-objdump () -> (? str) (!fs-ro !exec)
@@ -1679,7 +1680,8 @@
                (t (cat acc "," nm)))))
       (wipe-bad-syms dis (cdr syms) ok-fn acc1))))
 
-;; Check every changed wipe routine for 0 lock-xchg/dmb barriers AND surviving zero-store instructions on x86-64 & AArch64.
+;; Check every changed stack-wipe routine for TSO fence-free x86-64 release wipes (0 lock-xchg/mfence),
+;; C11 release-fence dmb ish on AArch64, and surviving zero-store instructions on both ISAs.
 (def- check-wipe-fences ((wd str) (odx (? str)) (oda (? str)) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((fsrc (sh/path-join wd "fence_chk.aln"))
          (fbin (sh/path-join wd "fence_chk"))
@@ -1701,20 +1703,23 @@
                      "rt_w1d_sha256_from_mid_raw" "rt_w1d_sha256_blocks_scalar" "rt_sha256_raw" "rt_hmac_sha256_raw"))
          (x-ok (lambda ((dis str) (nm str)) -> bool
                  (let ((d (fn-dis dis nm)))
-                   (and (fx> (len d) 0) (not (has-sub d "lock xchg")) (has-sub d "movq   $0x0,")))))
+                   (and (fx> (len d) 0) (not (x64-has-fence-or-lock d))
+                        (if (equal nm "rt_w1d_sslot_ecb_word")
+                          (x64-has-post-call-wipe16 d "rt_w1d_sslot_ecb_exec")
+                          (x64-has-wipe-loop d))))))
          (s1 (if (null odx) st
                (let* ((dis (must-run (list odx "-d" fbin) "od fence_chk"))
                       (bad (wipe-bad-syms dis syms x-ok "")))
                  (chk st (fx= (len bad) 0)
-                   "x86-64 all 7 stack-wipe routines emit 0 lock xchg and retain surviving movq $0x0 stores" bad))))
+                   "x86-64 all 7 stack-wipe routines emit 0 lock xchg / mfence and retain pinned zero-wipe stores" bad))))
          (a-ok (lambda ((dis str) (nm str)) -> bool
                  (let ((d (fn-dis dis nm)))
-                   (and (fx> (len d) 0) (not (has-sub d "\tdmb\t")) (has-sub d "stlr\txzr")))))
+                   (and (fx> (len d) 0) (a64-has-exact-dmb-ish d) (a64-has-stlr-xzr d)))))
          (s2 (if (null oda) s1
                (let* ((dis (must-run (list oda "-d" fa64) "od fence_chk a64"))
                       (bad (wipe-bad-syms dis syms a-ok "")))
                  (chk s1 (fx= (len bad) 0)
-                   "AArch64 all 7 stack-wipe routines emit 0 dmb and retain surviving stlr xzr wipes" bad)))))
+                   "AArch64 all 7 stack-wipe routines emit exact C11 release fence dmb ish and retain surviving stlr xzr wipes" bad)))))
     s2))
 
 ;; Regression checks for guarded/reordered zero-copy C-ABI promotion (incl. >=2^57, 2^32, -2^60 err, shared-OR DAG,

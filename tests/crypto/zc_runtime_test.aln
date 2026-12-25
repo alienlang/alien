@@ -6,7 +6,8 @@
 (import sh :as sh)
 (import str :as s)
 (import zero_copy_common :only (chk must-run command-rows make-CommandRow find-a64-objdump find-a64-objcopy
-                                a64-has-reg find-lld has-sub fn-dis has-openssl-dev))
+                                a64-has-reg a64-has-exact-dmb-ish a64-has-stlr a64-has-stlrb x64-has-mfence
+                                x64-has-wipe-loop find-lld has-sub fn-dis has-openssl-dev))
 
 ;; True when `trace` contains QEMU block label `IN: <sym>\n`.
 (def- trace-has ((trace str) (sym str)) -> bool
@@ -145,8 +146,9 @@
          (s3 (chk s2 (and (has-sub tx2 "sete") (not (has-sub tx2 "\tj"))
                           (has-sub ta2 "cset") (not (has-sub ta2 "\tb.")))
                "rt_w1d_aead_tag_eq is branchless on both x86-64 (sete) and AArch64 (cset)" (cat tx2 "\n" ta2)))
-         (s4 (chk s3 (and (has-sub zx2 "lock xchg") (has-sub za2 "stlrb") (has-sub za2 "stlr\t") (has-sub za2 "dmb\tish"))
-               "rt_zc_zero_bytes retains release stores + fence at -O2 (x64 & ARMv8 aligned stlr)" (cat zx2 "\n" za2))))
+         (s4 (chk s3 (and (x64-has-wipe-loop zx2) (x64-has-mfence zx2)
+                          (a64-has-stlrb za2) (a64-has-stlr za2) (a64-has-exact-dmb-ish za2))
+               "rt_zc_zero_bytes retains release stores + fence at -O2 (x64 wipe loop/mfence & ARMv8 stlr/exact dmb ish)" (cat zx2 "\n" za2))))
     (chk s4 (and (has-sub dmac "aese") (has-sub dmac "pmull") (has-sub dmac "sha256h")
                  (has-sub dios "aese") (has-sub dios "pmull") (has-sub dios "sha256h"))
       "Apple Darwin & iOS Mach-O emit real ARMv8.0-Crypto aese/pmull/sha256h leaves" "missing HW crypto insns")))

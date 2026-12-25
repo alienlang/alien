@@ -14,6 +14,7 @@
 ;;;      the P-256 fast path, SHA-256 and SHA-512/384 HW parity and linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining tests/crypto/*_test.aln suites (`adversarial_cve_suite.aln` across -O1/-O2/GC64K,
 ;;;      `aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln` with automatic `--qemu` discovery,
+;;;      `secret_slot_residue_test.aln` (live `/proc/self/mem` SecretSlot zero-residue scans),
 ;;;      `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch, `ALIEN_NO_HW_AEAD=1`,
 ;;;      -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at -O1/-O2 with live
 ;;;      OpenSSL interop, `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit),
@@ -100,7 +101,7 @@
   (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "noise_pq_test.aln" "crypto_stream_test.aln"
         "crypto_xeddsa_test.aln" "crypto_blake3_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
         "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
-        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "modexp_ct_test.aln" "crypto_builtin_guard_test.aln" "secret_slot_residue_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
+        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "modexp_ct_test.aln" "crypto_builtin_guard_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
         "ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln" "crypto_stack_guard_test.aln"))
 
 ;; Adds a skip line to the gate unless already recorded.
@@ -432,6 +433,8 @@
        (step g (cat f " (live OpenSSL 3.5+ libssl interop)") (list runner "--lib-dir" "lib" f) "TLS_SANSIO_OPENSSL_INTEROP_PASSED"))
       ((equal name "secret_slot_mt_lib_test.aln")
        (step g (cat f " (MT SecretSlot + --lib AEAD parity)") (list runner "--lib-dir" "lib" f) "SECRET_SLOT_MT_LIB_PASSED"))
+      ((equal name "secret_slot_residue_test.aln")
+       (step g (cat f " (live /proc/self/mem SecretSlot zero-residue)") (list runner "--lib-dir" "lib" f) "/proc/self/mem verified (3/3 live scans)"))
       ((equal name "quic_1rtt_zc_test.aln")
        (step g (cat f " (zero-alloc QUIC 1-RTT vectors, GC stats, AArch64 & OpenSSL parity)")
              (list runner "--lib-dir" "lib" f) "PASS quic_1rtt_zc_test"))
