@@ -1,0 +1,445 @@
+;;; bench/playground/pg_bench_selftest.aln -- Controls for the pure parts of run_bench.aln.
+;;; Pure (--caps none). Each control feeds a small input with a known answer or one planted fault, and compares the
+;;; whole result or error text.
+
+(module pg_bench_selftest
+  (export self-test-error)
+  (import result)
+  (import pg_bench_input :as in)
+  (import pg_bench_json :as pj)
+  (import pg_bench_plan :as plan)
+  (import pg_bench_report :as rep)
+  (import pg_bench_wasm :as pw)
+
+  ;; Error text of a control whose result is not the wanted one, or nil.
+  (def- expect ((label str) (got str) (want str)) -> (? str)
+    (if (equal got want) nil (cat "self-test " label ": got '" got "', want '" want "'")))
+
+  ;; First error in a list, or nil.
+  (def- first-error ((es (list (? str)))) -> (? str)
+    (cond ((null es) nil) ((null (car es)) (first-error (cdr es))) (t (car es))))
+
+  ;; Text of a result, or its error.
+  (def- either ((r (Result str str))) -> str (match r ((Ok s) s) ((Err e) e)))
+
+  ;; Replace the first occurrence of old in s.
+  (def- swap ((s str) (old str) (new str)) -> str
+    (let ((at (string-find s old 0)))
+      (if (fx< at 0) (cat "fixture lacks " old) (cat (sub s 0 at) new (sub s (fx+ at (len old)) (len s))))))
+
+  ;; ---- Command line ----
+
+  ;; Text of an optional value.
+  (def- shown ((s (? str))) -> str (or s "-"))
+
+  ;; What a command line asks for, in one line.
+  (def- parsed ((args (list str))) -> str
+    (match (in/parse-args args)
+      ((Err e) e)
+      ((Ok mode)
+       (match mode
+         ((in/Help) "help")
+         ((in/SelfTest) "self-test")
+         ((in/Bench r)
+          (string-join (list (in/run-engine r) (in/run-dist r) (shown (in/run-out r)) (shown (in/run-merge r))
+                             (shown (in/run-browser r))) " "))))))
+
+  ;; Command lines and what they mean.
+  (def- args-errors () -> (? str)
+    (first-error
+      (list
+        (expect "defaults" (parsed nil) "node dist/alienpic-playground - - -")
+        (expect "all options"
+          (parsed (list "--out" "o" "d" "--engine" "bun" "--merge" "m" "--browser-report" "b")) "bun d o m b")
+        (expect "help" (parsed (list "d" "-h")) "help")
+        (expect "help before a directory" (parsed (list "--help" "d" "--out" "o")) "help")
+        (expect "help before an unknown option" (parsed (list "--help" "--bogus")) "unknown option: --bogus")
+        (expect "help as a value" (parsed (list "--out" "--help")) "--out needs a value, not --help")
+        (expect "self-test" (parsed (list "--self-test")) "self-test")
+        (expect "self-test with more" (parsed (list "--self-test" "d")) "unknown option: --self-test")
+        (expect "unknown" (parsed (list "--merge=m")) "unknown option: --merge=m")
+        (expect "no value" (parsed (list "d" "--out")) "--out needs a value")
+        (expect "option after --out" (parsed (list "--out" "--bogus" "d")) "--out needs a value, not --bogus")
+        (expect "option after --merge" (parsed (list "--merge" "--out" "o")) "--merge needs a value, not --out")
+        (expect "option after --browser-report" (parsed (list "--browser-report" "--merge" "m"))
+          "--browser-report needs a value, not --merge")
+        (expect "option after --engine" (parsed (list "--engine" "-x" "d")) "--engine needs a value, not -x")
+        (expect "-- after --out" (parsed (list "--out" "--" "d")) "--out needs a value, not --")
+        (expect "dash as a path" (parsed (list "--out" "./--bogus")) "node dist/alienpic-playground ./--bogus - -")
+        (expect "end of options" (parsed (list "--engine" "bun" "--" "--out")) "bun --out - - -")
+        (expect "nothing after --" (parsed (list "--")) "node dist/alienpic-playground - - -")
+        (expect "two directories after --" (parsed (list "a" "--" "-b")) "<dist-dir> given twice")
+        (expect "empty value" (parsed (list "--out" "")) "--out must not be empty")
+        (expect "twice" (parsed (list "--out" "a" "--out" "a")) "--out given twice")
+        (expect "two directories" (parsed (list "a" "b")) "<dist-dir> given twice")
+        (expect "empty directory" (parsed (list "")) "<dist-dir> must not be empty"))))
+
+  ;; ---- JSON and numbers ----
+
+  ;; Text after a round trip, on one line or indented.
+  (def- round-trip ((text str) (lines bool)) -> str
+    (match (pj/parse-json text "json") ((Err e) e) ((Ok v) (if lines (pj/pretty v) (pj/compact v)))))
+
+  ;; Digits of 10^n.
+  (def- power-of-ten ((n i64)) -> str (cat "1" (string-join (copies "0" n) "")))
+
+  ;; JSON prints like JavaScript, also in the order of its fields.
+  (def- json-errors () -> (? str)
+    (first-error
+      (list
+        (expect "field order" (round-trip " { \"b\" : [ ] , \"a\":{\"z\":{},\"y\":null} } " nil)
+          "{\"b\":[],\"a\":{\"z\":{},\"y\":null}}")
+        (expect "indentation" (round-trip "{\"b\":[1,{\"c\":true}],\"a\":{},\"d\":[]}" t)
+          "{\n  \"b\": [\n    1,\n    {\n      \"c\": true\n    }\n  ],\n  \"a\": {},\n  \"d\": []\n}")
+        (expect "numbers" (round-trip "[1.0,-0,1e2,0.10,1E21,1e-7,-2.50,12345678901234567890]" nil)
+          "[1,0,100,0.1,1e+21,1e-7,-2.5,12345678901234567000]")
+        (expect "integer over the range" (round-trip (cat "[" (power-of-ten 350) "]") nil)
+          "json: whole number overflows f64 range")
+        (expect "integer under the range" (round-trip (cat "{\"a\":{\"b\":-" (power-of-ten 350) "}}") nil)
+          "json: whole number overflows f64 range")
+        (expect "largest power of ten" (round-trip (power-of-ten 308) nil) "1e+308")
+        (expect "index keys" (round-trip "{\"z\":1,\"2\":2,\"1\":3,\"01\":4}" nil)
+          "{\"1\":3,\"2\":2,\"z\":1,\"01\":4}")
+        (expect "nested index keys" (round-trip "[{\"b\":{\"10\":1,\"9\":2,\"a\":3},\"0\":4}]" nil)
+          "[{\"0\":4,\"b\":{\"9\":2,\"10\":1,\"a\":3}}]")
+        (expect "limit of index keys"
+          (round-trip (cat "{\"4294967295\":1,\"-1\":2,\"4294967294\":3,\"99999999999\":4,\"1.5\":5,\"\":6,\"00\":7,"
+                           "\"0\":8}") nil)
+          (cat "{\"0\":8,\"4294967294\":3,\"4294967295\":1,\"-1\":2,\"99999999999\":4,\"1.5\":5,\"\":6,"
+               "\"00\":7}"))
+        (expect "strings" (round-trip "[\"\\/\\u0041\\n\\u001F\",\"a\\\"]\"]" nil) "[\"/A\\n\\u001f\",\"a\\\"]\"]")
+        (expect "duplicate key" (round-trip "{\"a\":1,\"a\":1}" nil) "json: sjson: duplicate object key at offset 7")
+        (expect "large number" (round-trip "[1e999]" nil) "json: sjson: number overflows f64 range at offset 1")
+        (expect "trailing text" (round-trip "{} x" nil) "json: sjson: unexpected trailing content at offset 3")
+        (expect "empty text" (round-trip "" nil) "json: sjson: empty input")
+        (expect "tie" (pj/compact (pj/fixed 0.125 2)) "0.13")
+        (expect "below a tie" (pj/compact (pj/fixed 1.005 2)) "1")
+        (expect "carry" (pj/compact (pj/fixed 9.996 2)) "10")
+        (expect "one digit" (pj/compact (pj/fixed 606.06 1)) "606.1")
+        (expect "tiny" (pj/compact (pj/fixed 5.0e-324 2)) "0")
+        (expect "huge" (pj/compact (pj/fixed 1.0e22 2)) "1e+22"))))
+
+  ;; ---- Modules ----
+
+  ;; Bytes given as a list.
+  (def- bytes ((ns (list i64))) -> str (if (null ns) "" (cat (sub (bytes-u32 (car ns)) 0 1) (bytes (cdr ns)))))
+
+  ;; Module with the given sections.
+  (def- wasm ((sections (list i64))) -> str (cat (bytes (list 0 97 115 109 1 0 0 0)) (bytes sections)))
+
+  ;; Memory section of n pages.
+  (def- memory ((n i64)) -> (list i64) (list 5 3 1 0 n))
+
+  ;; Export section with one export called "memory" of the given kind and index.
+  (def- exported ((kind i64) (index i64)) -> (list i64) (list 7 10 1 6 109 101 109 111 114 121 kind index))
+
+  ;; Pages of a module, or its error.
+  (def- pages ((sections (list i64))) -> str
+    (match (pw/initial-pages "m" (wasm sections)) ((Ok n) (str n)) ((Err e) e)))
+
+  ;; Imports and memory come from the sections.
+  (def- wasm-errors () -> (? str)
+    (first-error
+      (list
+        (expect "pages" (pages (append (memory 16) (exported 2 0))) "16")
+        (expect "empty import section" (pages (append (list 2 1 0) (append (memory 0) (exported 2 0)))) "0")
+        (expect "maximum" (pages (append (list 5 4 1 1 5 9) (exported 2 0))) "5")
+        (expect "import" (pages (append (list 2 7 1 1 97 1 98 0 0) (append (memory 1) (exported 2 0))))
+          "m has 1 unexpected Wasm imports")
+        (expect "no memory" (pages (exported 2 0)) "m exports no memory of its own")
+        (expect "hidden memory" (pages (memory 1)) "m exports no memory of its own")
+        (expect "function called memory" (pages (append (memory 1) (exported 0 0))) "m exports no memory of its own")
+        (expect "two memories" (pages (append (list 5 5 2 0 1 0 1) (exported 2 0))) "m has 2 memories, expected 1")
+        (expect "shared memory" (pages (append (list 5 4 1 3 1 1) (exported 2 0)))
+          "m wasm: unsupported: reference or GC value type (memory limits at offset 11)")
+        (expect "bytes after memory" (pages (append (list 5 4 1 0 1 0) (exported 2 0))) "m has bytes after its memory")
+        (expect "maximum of all memory" (pages (append (list 5 6 1 1 5 128 128 4) (exported 2 0))) "5")
+        (expect "maximum below the initial size" (pages (append (list 5 4 1 1 5 4) (exported 2 0)))
+          "m has a memory of 5 pages with a maximum of 4")
+        (expect "maximum over 4 GiB" (pages (append (list 5 6 1 1 5 129 128 4) (exported 2 0)))
+          "m has a memory of 5 pages with a maximum of 65537")
+        (expect "bytes after imports" (pages (append (list 2 2 0 0) (append (memory 1) (exported 2 0))))
+          "m has bytes after its imports")
+        (expect "bytes after exports" (pages (append (memory 1) (list 7 11 1 6 109 101 109 111 114 121 2 0 0)))
+          "m has bytes after its exports")
+        (expect "unknown export kind" (pages (append (memory 1) (exported 4 0))) "m has an export of unknown kind 4")
+        (expect "global export" (pages (append (memory 1) (list 7 14 2 1 103 3 0 6 109 101 109 111 114 121 2 0))) "1")
+        (expect "cut export" (pages (append (memory 1) (list 7 3 1 6 109)))
+          "m wasm: malformed: unexpected end (export at offset 16)")
+        (expect "cut section" (pages (list 5 9 1 0 1)) "m: wasm-strict: malformed section envelope"))))
+
+  ;; ---- Manifest ----
+
+  ;; Manifest with one entry per needed pack.
+  (def- manifest ((names (list str))) -> str
+    (if (null names)
+      ""
+      (cat "\"" (car names) "\":{\"file\":\"" (car names) ".bin\",\"bytes\":7}" (if (null (cdr names)) "" ",")
+           (manifest (cdr names)))))
+
+  ;; Total size and one path of a manifest, or its error.
+  (def- packs-text ((text str)) -> str
+    (match (in/parse-manifest text)
+      ((Err e) e)
+      ((Ok packs) (cat (str (in/packs-total packs)) " " (either (in/pack-file-of packs "a"))))))
+
+  ;; Packs have a plain file name and a size.
+  (def- manifest-errors () -> (? str)
+    (let ((one "{\"packs\":{\"a\":{\"file\":\"a.1-b_C\",\"bytes\":5}}}") (what "packs/manifest.json: "))
+      (first-error
+        (list
+          (expect "pack" (packs-text one) "5 a.1-b_C")
+          (expect "missing pack" (packs-text (swap one "\"a\"" "\"b\"")) (cat "5 " what "missing pack a"))
+          (expect "path" (packs-text (swap one "a.1" "../a")) (cat what "a: file must be a plain file name"))
+          (expect "hidden file" (packs-text (swap one "a.1" ".")) (cat what "a: file must be a plain file name"))
+          (expect "no file" (packs-text (swap one "file" "f")) (cat what "a: file must be a plain file name"))
+          (expect "size" (packs-text (swap one "5" "5.5")) (cat what "a: bytes must be a non-negative integer"))
+          (expect "size text" (packs-text (swap one "5" "\"5\"")) (cat what "a: bytes must be a non-negative integer"))
+          (expect "negative size" (packs-text (swap one "5" "-5")) (cat what "a: bytes must be a non-negative integer"))
+          (expect "no packs" (packs-text "{\"packs\":{}}") (cat what "packs must be a non-empty object"))))))
+
+  ;; ---- Results ----
+
+  ;; Good output of the arm that gives metric.
+  (def- answer ((metric str)) -> str
+    (cond
+      ((equal metric "") (cat "{\"ok\":true,\"train\":[" (string-join (copies "1" 48) ",") "]}"))
+      ((equal metric "compiler_ambc_ms") "{\"ok\":true,\"rc\":1234,\"length\":1234}")
+      ((equal metric "backend_aql_ms") "{\"status\":200,\"body\":\"{\\\"ok\\\":true,\\\"rows\\\":[{}]}\"}")
+      ((equal metric "backend_ssr_ms") "{\"status\":200,\"body\":\"<article>\"}")
+      ((equal metric "ml_dcnv2_step48_ms") "{\"ok\":true,\"eng_loss\":0.0625}")
+      ((equal metric "os_snapshot_10dom_ms") "{\"domains\":[1,2,3,4,5,6,7,8,9,10]}")
+      ((string-eq-at metric 0 "llm") "{\"ok\":true,\"text\":\"T\",\"gen_tokens\":4}")
+      (t "{\"ok\":true,\"rows\":[1]}")))
+
+  ;; n copies of text.
+  (def- copies ((text str) (n i64)) -> (list str) (if (fx<= n 0) nil (cons text (copies text (fx- n 1)))))
+
+  ;; First n of 9 times whose median is 6.5996 for 5, 7 and 9 of them. A single time is 9.
+  (def- times ((n i64) (all (list str))) -> (list str)
+    (if (or (fx= n 0) (null all)) nil (cons (car all) (times (fx- n 1) (cdr all)))))
+
+  ;; The 9 times of a good result.
+  (def- good-times () -> (list str) (list "9" "1e1" "0.5" "6.5996" "2" "3" "7" "8" "1"))
+
+  ;; Results of the arms as, which take their times from all.
+  (def- arm-texts ((as (list plan/Arm)) (all (list str))) -> (list str)
+    (if (null as)
+      nil
+      (let* ((a (car as)) (runs (plan/arm-runs a)))
+        (cons (cat "{\"elapsed\":["
+                   (string-join (times runs all) ",") "],\"outputs\":["
+                   (string-join (copies (answer (plan/arm-metric a)) (fx+ runs (plan/arm-warmup a))) ",") "]}")
+              (arm-texts (cdr as) all)))))
+
+  ;; Result of a run without faults.
+  (def- good-result () -> str (result-with (good-times)))
+
+  ;; Result of a run with the given times: 7 modules of one page each, and 8 zlib sizes.
+  (def- result-with ((all (list str))) -> str
+    (cat "{\"versions\":{\"node\":\"1.2.3\"},\"wasm\":["
+         (string-join (copies "{\"imports\":0,\"memory_bytes\":65536}" 7) ",") "],\"gzip\":[1,2,3,4,5,6,7,8],\"arms\":["
+         (string-join (arm-texts (plan/arms) all) ",") "]}"))
+
+  ;; Metrics of a report for one result, an earlier report and a browser report ("" for none), or the first error.
+  (def- report-of ((result str) (merge str) (browser str)) -> str
+    (match (pj/parse-json result "result")
+      ((Err e) e)
+      ((Ok r)
+       (or (plan/check-modules r (list 1 1 1 1 1 1 1))
+           (match (plan/read-gzip r 8) ((Err e) e) ((Ok _) nil))
+           (match (plan/engine-label r)
+             ((Err e) e)
+             ((Ok label)
+              (match (plan/read-timings r)
+                ((Err e) e)
+                ((Ok ts)
+                 (either (rep/report label (rep/make-bundle (list (rep/make-binary "m" 3 2 87)) 5 4 6) ts
+                                     (optional merge) (optional browser)))))))))))
+
+  ;; Parsed text, or nil for "".
+  (def- optional ((text str)) -> (? pj/Json)
+    (if (equal text "") nil (match (pj/parse-json text "input") ((Ok v) v) ((Err _) nil))))
+
+  ;; Fields of a report that this file knows, on one line.
+  (def- digest ((text str)) -> str
+    (match (pj/parse-json text "report")
+      ((Err _) text)
+      ((Ok r)
+       (pj/compact (pj/obj (list (cons "s" (pj/field (pj/field r "bundle_sizes") "wasm_modules"))
+                                 (cons "r" (pj/field r "runtimes"))
+                                 (cons "b" (pj/field r "browser_validation"))))))))
+
+  ;; Metrics that the good result gives.
+  (def- good-metrics () -> str
+    (cat "{\"runtime\":\"node-v1.2.3\",\"compiler_ambc_ms\":6.6,\"compiler_ambc_bytes\":1234,\"backend_aql_ms\":6.6,"
+         "\"backend_ssr_ms\":6.6,\"warehouse_40k_funnel_ms\":6.6,\"warehouse_40k_join_ms\":6.6,"
+         "\"warehouse_40k_cte_window_ms\":6.6,\"warehouse_40k_funnel_cold_ms\":9,\"warehouse_40k_join_cold_ms\":9,"
+         "\"warehouse_40k_cte_window_cold_ms\":9,\"ml_dcnv2_step48_ms\":6.6,\"llm_minigpt_gen_ms\":6.6,"
+         "\"llm_minigpt_gen_cold_ms\":9,\"llm_minigpt_tokens\":4,\"llm_minigpt_tok_per_sec\":606.1,"
+         "\"os_snapshot_10dom_ms\":6.6}"))
+
+  ;; Digest of a report with the given runtimes and browser part.
+  (def- want-digest ((runtimes str) (browser str)) -> str
+    (cat "{\"s\":{\"m\":{\"raw_bytes\":3,\"gz9_bytes\":2,\"init_ram_mib\":5.44,\"imports\":0}},\"r\":{" runtimes
+         "},\"b\":" browser "}"))
+
+  ;; v with the number from replaced by to everywhere.
+  (def- replace-number ((v pj/Json) (from f64) (to f64)) -> pj/Json
+    (match v
+      ((pj/JNum x) (if (f64= x from) (pj/JNum to) v))
+      ((pj/JArr items) (pj/JArr (replace-in-items items from to)))
+      ((pj/JObj fields) (pj/JObj (replace-in-fields fields from to)))
+      (_ v)))
+
+  ;; replace-number in every item.
+  (def- replace-in-items ((items (list pj/Json)) (from f64) (to f64)) -> (list pj/Json)
+    (if (null items) nil (cons (replace-number (car items) from to) (replace-in-items (cdr items) from to))))
+
+  ;; replace-number in every field.
+  (def- replace-in-fields ((fields pj/Fields) (from f64) (to f64)) -> pj/Fields
+    (if (null fields)
+      nil
+      (cons (cons (car (car fields)) (replace-number (cdr (car fields)) from to))
+            (replace-in-fields (cdr fields) from to))))
+
+  ;; Error of the good result with the number from replaced by an infinite one, which no JSON text can hold.
+  (def- infinite ((label str) (from f64) (sign f64) (want str)) -> (? str)
+    (expect label
+      (match (pj/parse-json (good-result) "result")
+        ((Err e) e)
+        ((Ok r) (match (plan/read-timings (replace-number r from (f64/ sign 0.0))) ((Err e) e) ((Ok _) "accepted"))))
+      want))
+
+  ;; Error of the good result with old replaced by new.
+  (def- fault ((label str) (old str) (new str) (want str)) -> (? str)
+    (expect label (report-of (swap (good-result) old new) "" "") want))
+
+  ;; Reports, with and without an earlier one.
+  (def- report-errors () -> (? str)
+    (let* ((good (good-result)) (own (cat "\"node-v1.2.3\":" (good-metrics))) (alone (want-digest own "null")))
+      (first-error
+        (list
+          (expect "report" (digest (report-of good "" "")) alone)
+          (expect "browser" (digest (report-of good "" "{\"b\":1,\"a\":2}")) (want-digest own "{\"b\":1,\"a\":2}"))
+          (expect "merge"
+            (digest (report-of good "{\"runtimes\":{\"z\":{\"q\":1.50},\"node-v1.2.3\":{\"q\":2},\"a\":{\"q\":3}}}" ""))
+            (want-digest (cat "\"z\":{\"q\":1.5}," own ",\"a\":{\"q\":3}") "null"))
+          (expect "merge without runtimes" (digest (report-of good "{\"browser_validation\":1}" "")) alone)
+          (expect "merge of a list" (report-of good "[]" "") "--merge: not a report")
+          (expect "merge of runtimes in a list" (report-of good "{\"runtimes\":[]}" "")
+            "--merge: runtimes is not an object")
+          (expect "merge of a number" (report-of good "{\"runtimes\":{\"z\":1}}" "")
+            "--merge: runtime z is not an object with metrics")
+          (expect "bun label" (digest (report-of (swap good "{\"node\"" "{\"bun\":\"9\",\"node\"") "" ""))
+            (swap (swap alone "node-v1.2.3" "bun-9") "node-v1.2.3" "bun-9"))
+          (expect "metrics of other runtimes"
+            (digest (report-of good "{\"runtimes\":{\"z\":{\"backend_ssr_ms\":0,\"note\":null,\"old_ms\":-7}}}" ""))
+            (want-digest (cat "\"z\":{\"backend_ssr_ms\":0,\"note\":null,\"old_ms\":-7}," own) "null"))
+          (expect "bad metric that this run replaces"
+            (digest (report-of good "{\"runtimes\":{\"node-v1.2.3\":{\"os_snapshot_10dom_ms\":-7}}}" "")) alone)
+          (bad-merge "negative metric" "compiler_ambc_ms" "-7")
+          (bad-merge "metric in a string" "llm_minigpt_tok_per_sec" "\"NaN\"")
+          (bad-merge "null metric" "compiler_ambc_bytes" "null")
+          (expect "rate at 0.04 ms" (rate-at "0.04") "0.04 40000")
+          (expect "rate at 0 ms" (rate-at "0") "0 40000")
+          (expect "rate at 0.1 ms" (rate-at "0.1") "0.1 40000")
+          (expect "rate at 0.2 ms" (rate-at "0.2") "0.2 20000")))))
+
+  ;; Require that an earlier report whose runtime z has this value of a metric is refused.
+  (def- bad-merge ((label str) (metric str) (value str)) -> (? str)
+    (expect label
+      (report-of (good-result) (cat "{\"runtimes\":{\"y\":{\"q\":1},\"z\":{\"q\":1,\"" metric "\":" value "}}}") "")
+      (cat "--merge: runtime z: " metric " is not a non-negative number: " value)))
+
+  ;; Time and tokens per second of the language model when every call takes ms.
+  (def- rate-at ((ms str)) -> str
+    (match (pj/parse-json (report-of (result-with (copies ms 9)) "" "") "report")
+      ((Err e) e)
+      ((Ok r)
+       (let ((metrics (pj/field (pj/field r "runtimes") "node-v1.2.3")))
+         (cat (pj/compact (pj/field metrics "llm_minigpt_gen_ms")) " "
+              (pj/compact (pj/field metrics "llm_minigpt_tok_per_sec")))))))
+
+  ;; One planted fault per check.
+  (def- fault-errors () -> (? str)
+    (let ((time "engine reported a negative or non-finite time"))
+      (first-error
+        (list
+          (fault "imports" "\"imports\":0" "\"imports\":2" "alien_os.wasm has 2 unexpected Wasm imports")
+          (fault "memory" "65536" "131072" "alien_os.wasm starts with 131072 bytes of memory, but its file says 65536")
+          (fault "modules" "{\"imports\":0,\"memory_bytes\":65536}," "" "engine returned too few modules")
+          (fault "gzip" "[1,2," "[0,2," "engine returned bad gzip sizes")
+          (fault "gzip count" "[1,2," "[1," "engine returned bad gzip sizes")
+          (fault "versions" "\"node\"" "\"deno\"" "engine reported neither a Bun nor a Node version")
+          (fault "negative time" "6.5996" "-1" (cat "compiler_ambc_ms: " time))
+          (fault "NaN" "6.5996" "null" (cat "compiler_ambc_ms: " time))
+          (fault "missing time" "6.5996," "" "compiler_ambc_ms: engine made the wrong number of calls")
+          (fault "integer over the range" "6.5996" (power-of-ten 350) "result: whole number overflows f64 range")
+          (fault "integer under the range" "6.5996" (cat "-" (power-of-ten 350))
+            "result: whole number overflows f64 range")
+          (infinite "infinite time" 6.5996 1.0 (cat "compiler_ambc_ms: " time))
+          (infinite "negative infinite time" 6.5996 -1.0 (cat "compiler_ambc_ms: " time))
+          (infinite "infinite loss" 0.0625 1.0 "ml_dcnv2_step48_ms: ml_train_step failed")
+          (fault "no times of an untimed arm" "\"elapsed\":[],\"outputs\"" "\"outputs\""
+            "engine reported no list of times")
+          (fault "null times of an untimed arm" "\"elapsed\":[]" "\"elapsed\":null" "engine reported no list of times")
+          (fault "times of an untimed arm" "\"elapsed\":[]" "\"elapsed\":[1]" "engine made the wrong number of calls")
+          (fault "missing arm" "\"arms\":[" "\"arms\":[],\"x\":[" "engine returned the wrong number of arms")
+          (fault "program" "{\"ok\":true,\"rc\":1234" "{\"ok\":false,\"rc\":-3"
+            "compiler_ambc_ms: ambc_compile failed rc=-3 with 1234 bytes")
+          (fault "failed program that says false in a string" "{\"ok\":true,\"rc\":1234" "{\"ok\":\"false\",\"rc\":-3"
+            "compiler_ambc_ms: ambc_compile failed rc=-3 with 1234 bytes")
+          (fault "program with ok in a string" "{\"ok\":true,\"rc\"" "{\"ok\":\"true\",\"rc\""
+            "compiler_ambc_ms: ambc_compile failed rc=1234 with 1234 bytes")
+          (fault "program with an error code" "\"rc\":1234" "\"rc\":-3"
+            "compiler_ambc_ms: ambc_compile failed rc=-3 with 1234 bytes")
+          (fault "program with another length" "\"rc\":1234" "\"rc\":1235"
+            "compiler_ambc_ms: ambc_compile failed rc=1235 with 1234 bytes")
+          (fault "short program" "\"rc\":1234,\"length\":1234" "\"rc\":999,\"length\":999"
+            "compiler_ambc_ms: ambc_compile failed rc=999 with 999 bytes")
+          (fault "backend status" "\"status\":200" "\"status\":500"
+            "backend_aql_ms: backend aql failed: 500 status: {\"ok\":true,\"rows\":[{}]}")
+          (fault "backend rows" "[{}]" "[]" "backend_aql_ms: backend aql failed: {\"ok\":true,\"rows\":[]}")
+          (fault "page" "<article" "<div" "backend_ssr_ms: backend ssr failed: 200")
+          (fault "query" "{\"ok\":true,\"rows\"" "{\"ok\":false,\"error\":\"E\",\"rows\""
+            "warehouse_40k_funnel_cold_ms: wh_query_aql failed: E")
+          (fault "no rows" "\"rows\":[1]" "\"rows\":[]" "warehouse_40k_funnel_cold_ms: wh_query_aql failed")
+          (fault "query with ok in a number" "{\"ok\":true,\"rows\"" "{\"ok\":1,\"rows\""
+            "warehouse_40k_funnel_cold_ms: wh_query_aql failed")
+          (fault "split" "\"train\":[" "\"train\":null,\"x\":[" "wh_extract_ml_split failed")
+          (fault "split of one row" "\"train\":[" "\"train\":[1],\"x\":["
+            "wh_extract_ml_split gave 1 training rows, fewer than 48")
+          (fault "split of 47 rows" "\"train\":[1," "\"train\":["
+            "wh_extract_ml_split gave 47 training rows, fewer than 48")
+          (fault "loss" "\"eng_loss\":0.0625" "\"eng_loss\":null" "ml_dcnv2_step48_ms: ml_train_step failed")
+          (fault "reply" "\"text\":\"T\"" "\"text\":\"\"" "llm_minigpt_gen_cold_ms: llm_generate failed")
+          (fault "tokens" "\"gen_tokens\":4" "\"gen_tokens\":4.5"
+            "llm_minigpt_gen_cold_ms: llm_generate returned gen_tokens 4.5")
+          (fault "too many tokens" "\"gen_tokens\":4" "\"gen_tokens\":1234"
+            "llm_minigpt_gen_cold_ms: llm_generate returned gen_tokens 1234")
+          (fault "33 tokens" "\"gen_tokens\":4" "\"gen_tokens\":33"
+            "llm_minigpt_gen_cold_ms: llm_generate returned gen_tokens 33")
+          (fault "no tokens" "\"gen_tokens\":4" "\"gen_tokens\":0"
+            "llm_minigpt_gen_cold_ms: llm_generate returned gen_tokens 0")
+          (fault "absent token count" ",\"gen_tokens\":4" ""
+            "llm_minigpt_gen_cold_ms: llm_generate returned gen_tokens null")
+          (fault "domains" ",9,10]" ",9]" "os_snapshot_10dom_ms: expected 10 OS domains, got 9")))))
+
+  ;; The job names every pack that the arms use.
+  (def- job-errors () -> (? str)
+    (let ((packs (cat "{\"packs\":{" (manifest (plan/needed-packs)) "}}")))
+      (first-error
+        (list
+          (expect "job" (sub (job packs) 0 27) "{\"dist\":\"d\",\"wasm\":[\"alien_")
+          (expect "missing pack in job" (job (swap packs "users_dim_200" "u"))
+            "packs/manifest.json: missing pack users_dim_200")))))
+
+  ;; Job for a manifest, or its error.
+  (def- job ((text str)) -> str
+    (match (in/parse-manifest text) ((Err e) e) ((Ok packs) (either (plan/job-text "d" (list "x.css") packs)))))
+
+  ;; First failed control, or nil.
+  (def self-test-error () -> (? str)
+    (first-error (list (args-errors) (json-errors) (wasm-errors) (manifest-errors) (job-errors) (report-errors)
+                       (fault-errors)))))

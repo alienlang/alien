@@ -20,6 +20,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   stopped with `changed linked recursion witness: conf_val` because it knew only the Clang 21 and 23 code shapes. The
   depth guards and measured stack are the same on all four compilers, and a mix of shapes still fails.
 
+- Moved the [AlienPic playground benchmark](../bench/playground/run_bench.aln) from JavaScript to Alien. A bridge
+  of 80 lines remains for V8 and JavaScriptCore.
+
 - Moved the [audio_rt Wasm benchmark](../bench/audio_rt/README.md#wasm-benchmark) from JavaScript to Alien. A bridge
   of 80 lines remains for V8 and JavaScriptCore.
 

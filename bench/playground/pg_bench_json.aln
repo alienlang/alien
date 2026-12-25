@@ -1,0 +1,240 @@
+;;; bench/playground/pg_bench_json.aln -- JSON values with the field order of JavaScript, for run_bench.aln.
+;;; Pure (--caps none). Text comes out as JavaScript's JSON.stringify(value, null, 2) writes it, so that reports and
+;;; the runtimes merged from older ones keep their bytes. lib/sjson.aln checks the syntax but sorts fields.
+
+(module pg_bench_json
+  (export Json JNum JStr JAtom JArr JObj Fields
+          parse-json compact pretty field fields-of items-of array-p text-of number-of integer-of true-p finite-p
+          obj arr strings int-json bool-json fixed)
+  (import macros)
+  (import result)
+  (import binfmt_wire :as w)
+  (import browser.js_builtins :as js)
+  (import sjson :as j)
+
+  ;; Fields of an object in the order of the text.
+  (type Fields (list (pair str Json)))
+
+  ;; A JSON value. The atom is true, false or null.
+  (data Json (JNum (x f64)) (JStr (s str)) (JAtom (name str)) (JArr (items (list Json))) (JObj (fields Fields)))
+
+  ;; ---- Building ----
+
+  ;; Object with the given fields.
+  (def obj ((fields Fields)) -> Json (JObj fields))
+
+  ;; Array of the given items.
+  (def arr ((items (list Json))) -> Json (JArr items))
+
+  ;; Array of strings.
+  (def strings ((texts (list str))) -> Json (JArr (strings-of texts)))
+
+  ;; Each text as a JSON string.
+  (def- strings-of ((texts (list str))) -> (list Json)
+    (if (null texts) nil (cons (JStr (car texts)) (strings-of (cdr texts)))))
+
+  ;; Integer below 2^53.
+  (def int-json ((n i64)) -> Json (JNum (f64 n)))
+
+  ;; true or false.
+  (def bool-json ((b bool)) -> Json (JAtom (if b "true" "false")))
+
+  ;; base^e as an exact integer.
+  (def- power ((base int) (e int) (acc int)) -> int (if (<= e 0) acc (power base (- e 1) (* acc base))))
+
+  ;; Finite x >= 0 times 10^digits, rounded to the nearest integer from its exact binary value with ties up.
+  (def- scaled ((x f64) (digits i64)) -> int
+    (let* ((bits (f64->bits x))
+           (biased (/ bits 4503599627370496))
+           (frac (mod bits 4503599627370496))
+           (mant (if (= biased 0) frac (+ frac 4503599627370496)))
+           (shift (- (if (= biased 0) 1 biased) 1075))
+           (num (* mant (power 10 digits 1))))
+      (if (>= shift 0)
+        (* num (power 2 shift 1))
+        (let ((den (power 2 (- 0 shift) 1))) (/ (+ (* 2 num) den) (* 2 den))))))
+
+  ;; Number(x.toFixed(digits)) for a finite x >= 0 and up to 20 digits. From 2^53 on, x is its own rounding.
+  (def fixed ((x f64) (digits i64)) -> Json
+    (JNum (cond ((not (f64> x 0.0)) 0.0)
+                ((f64< x 9007199254740992.0) (f64 (cat (str (scaled x digits)) "e-" (str digits))))
+                (t x))))
+
+  ;; ---- Reading ----
+
+  ;; Parse one JSON text. Duplicate keys, invalid UTF-8, numbers beyond the f64 range and nesting over 128 levels are
+  ;; errors.
+  (def parse-json ((text str) (what str)) -> (Result Json str)
+    (let ((checked (j/decode text)))
+      (if (eq (car checked) 'ok)
+        (bind ((v Json) (_ i64)) (value-at text (bytes-skip-ws text 0))
+          (if (in-range-p v) (Ok v) (Err (cat what ": whole number overflows f64 range"))))
+        (Err (cat what ": " (str (cdr checked)))))))
+
+  ;; True for a number that is neither infinite nor NaN.
+  (def finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; True when every number in v is finite. sjson keeps whole numbers exact, so 10^350 passes its own range check.
+  (def- in-range-p ((v Json)) -> bool
+    (match v
+      ((JNum x) (finite-p x))
+      ((JArr items) (items-in-range-p items))
+      ((JObj fields) (fields-in-range-p fields))
+      (_ t)))
+
+  ;; in-range-p of every item.
+  (def- items-in-range-p ((items (list Json))) -> bool
+    (or (null items) (and (in-range-p (car items)) (items-in-range-p (cdr items)))))
+
+  ;; in-range-p of every field.
+  (def- fields-in-range-p ((fields Fields)) -> bool
+    (or (null fields) (and (in-range-p (cdr (car fields))) (fields-in-range-p (cdr fields)))))
+
+  ;; Value that starts at i in checked text, and the position after it.
+  (def- value-at ((s str) (i i64)) -> (values Json i64)
+    (case (byte s i)
+      (123 (fields-at s (bytes-skip-ws s (fx+ i 1)) nil))
+      (91 (items-at s (bytes-skip-ws s (fx+ i 1)) nil))
+      (34 (let ((end (string-end s (fx+ i 1)))) (values (JStr (string-at s i end)) end)))
+      (116 (values (JAtom "true") (fx+ i 4)))
+      (102 (values (JAtom "false") (fx+ i 5)))
+      (110 (values (JAtom "null") (fx+ i 4)))
+      (else (let ((end (number-end s i))) (values (JNum (f64 (sub s i end))) end)))))
+
+  ;; Position after the quote that ends the string whose text continues at i.
+  (def- string-end ((s str) (i i64)) -> i64
+    (case (byte s i) (34 (fx+ i 1)) (92 (string-end s (fx+ i 2))) (else (string-end s (fx+ i 1)))))
+
+  ;; Text of the string token in [i, end).
+  (def- string-at ((s str) (i i64) (end i64)) -> str
+    (let ((token (sub s i end)))
+      (if (fx< (bytes-find-byte token 0 92) 0)
+        (sub s (fx+ i 1) (fx- end 1))
+        (j/jget-str (cdr (j/decode (cat "{\"s\":" token "}"))) "s" ""))))
+
+  ;; Position after the number that continues at i.
+  (def- number-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (bytes-find-byte "+-.0123456789Ee" 0 (byte s i)) 0)) (number-end s (fx+ i 1)) i))
+
+  ;; Position of the next token after a value that ends at i, past a comma.
+  (def- after-comma ((s str) (i i64)) -> i64
+    (let ((next (bytes-skip-ws s i))) (if (fx= (byte s next) 44) (bytes-skip-ws s (fx+ next 1)) next)))
+
+  ;; Rest of an array from i, after the items in acc.
+  (def- items-at ((s str) (i i64) (acc (list Json))) -> (values Json i64)
+    (if (fx= (byte s i) 93)
+      (values (JArr (reverse acc)) (fx+ i 1))
+      (bind ((v Json) (end i64)) (value-at s i) (items-at s (after-comma s end) (cons v acc)))))
+
+  ;; Rest of an object from i, after the fields in acc.
+  (def- fields-at ((s str) (i i64) (acc Fields)) -> (values Json i64)
+    (if (fx= (byte s i) 125)
+      (values (JObj (reverse acc)) (fx+ i 1))
+      (let* ((key-end (string-end s (fx+ i 1)))
+             (from (bytes-skip-ws s (fx+ (bytes-skip-ws s key-end) 1))))
+        (bind ((v Json) (end i64)) (value-at s from)
+          (fields-at s (after-comma s end) (cons (cons (string-at s i key-end) v) acc))))))
+
+  ;; ---- Access ----
+
+  ;; Fields of an object, or nil for any other value.
+  (def fields-of ((v Json)) -> Fields (match v ((JObj fields) fields) (_ nil)))
+
+  ;; Value of a field, or null when v is not an object or lacks it.
+  (def field ((v Json) (key str)) -> Json (field-in (fields-of v) key))
+
+  ;; Value of the field key among fields, or null.
+  (def- field-in ((fields Fields) (key str)) -> Json
+    (cond ((null fields) (JAtom "null"))
+          ((equal (car (car fields)) key) (cdr (car fields)))
+          (t (field-in (cdr fields) key))))
+
+  ;; Items of an array, or nil for any other value.
+  (def items-of ((v Json)) -> (list Json) (match v ((JArr items) items) (_ nil)))
+
+  ;; True for an array, also an empty one.
+  (def array-p ((v Json)) -> bool (match v ((JArr _) t) (_ nil)))
+
+  ;; Text of a string, or "" for any other value.
+  (def text-of ((v Json)) -> str (match v ((JStr s) s) (_ "")))
+
+  ;; Number, or nil for any other value.
+  (def number-of ((v Json)) -> (? f64) (match v ((JNum x) x) (_ nil)))
+
+  ;; Integer from 0 to 2^53 - 1, or -1 for any other value.
+  (def integer-of ((v Json)) -> i64
+    (match v
+      ((JNum x) (if (and (js/js-small? x) (not (f64< x 0.0)) (f64= x (f64 (f64->int x)))) (f64->int x) -1))
+      (_ -1)))
+
+  ;; True for the boolean true only.
+  (def true-p ((v Json)) -> bool (match v ((JAtom name) (equal name "true")) (_ nil)))
+
+  ;; ---- Field order ----
+
+  ;; Value of the decimal digits of key from i, after those that gave value, or -1 when it is no array index.
+  (def- index-from ((key str) (i i64) (value i64)) -> i64
+    (if (fx>= i (len key))
+      (if (fx<= value 4294967294) value -1)
+      (let ((digit (fx- (byte key i) 48)))
+        (if (or (fx< digit 0) (fx> digit 9)) -1 (index-from key (fx+ i 1) (fx+ (fx* 10 value) digit))))))
+
+  ;; Array index that key spells: "0" to "4294967294" without leading zeros. -1 for any other key.
+  (def- array-index ((key str)) -> i64
+    (let ((n (len key)))
+      (if (or (fx= n 0) (fx> n 10) (and (fx> n 1) (fx= (byte key 0) 48))) -1 (index-from key 0 0))))
+
+  ;; Fields in the order in which JavaScript lists them: array indices ascending, then all others as they came.
+  (def- js-order ((fields Fields) (indexed (list (pair i64 (pair str Json)))) (named Fields)) -> Fields
+    (if (null fields)
+      (append (without-index (w/sort-list indexed index-le)) (reverse named))
+      (let ((index (array-index (car (car fields)))))
+        (if (fx< index 0)
+          (js-order (cdr fields) indexed (cons (car fields) named))
+          (js-order (cdr fields) (cons (cons index (car fields)) indexed) named)))))
+
+  ;; Order of two fields by their array index.
+  (def- index-le ((a (pair i64 (pair str Json))) (b (pair i64 (pair str Json)))) -> bool (fx<= (car a) (car b)))
+
+  ;; Fields without the array index in front of each.
+  (def- without-index ((indexed (list (pair i64 (pair str Json))))) -> Fields
+    (if (null indexed) nil (cons (cdr (car indexed)) (without-index (cdr indexed)))))
+
+  ;; ---- Writing ----
+
+  ;; Text on one line.
+  (def compact ((v Json)) -> str (strbuf-to-str (write v "" (strbuf-new 1024))))
+
+  ;; Text with two spaces per level.
+  (def pretty ((v Json)) -> str (strbuf-to-str (write v "\n" (strbuf-new 4096))))
+
+  ;; Append v. pad is a line break with the indentation of v, or empty for text on one line.
+  (def- write ((v Json) (pad str) (out !strbuf)) -> !strbuf
+    (match v
+      ((JNum x) (strbuf-push-str! out (js/js-num-to-str x)))
+      ((JStr s) (strbuf-push-str! out (j/encode s)))
+      ((JAtom name) (strbuf-push-str! out name))
+      ((JArr items)
+       (if (null items)
+         (strbuf-push-str! out "[]")
+         (strbuf-push-str! (write-items items "[" (deeper pad) out) (cat pad "]"))))
+      ((JObj fields)
+       (if (null fields)
+         (strbuf-push-str! out "{}")
+         (strbuf-push-str! (write-fields (js-order fields nil nil) "{" (deeper pad) out) (cat pad "}"))))))
+
+  ;; Indentation one level deeper.
+  (def- deeper ((pad str)) -> str (if (equal pad "") "" (cat pad "  ")))
+
+  ;; Append items, each after the opening bracket or a comma and pad.
+  (def- write-items ((items (list Json)) (before str) (pad str) (out !strbuf)) -> !strbuf
+    (if (null items)
+      out
+      (write-items (cdr items) "," pad (write (car items) pad (strbuf-push-str! out (cat before pad))))))
+
+  ;; Append fields, each after the opening brace or a comma and pad.
+  (def- write-fields ((fields Fields) (before str) (pad str) (out !strbuf)) -> !strbuf
+    (if (null fields)
+      out
+      (let ((head (cat before pad (j/encode (car (car fields))) (if (equal pad "") ":" ": "))))
+        (write-fields (cdr fields) "," pad (write (cdr (car fields)) pad (strbuf-push-str! out head)))))))

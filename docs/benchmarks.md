@@ -2925,6 +2925,9 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
 - **[`bench/audio_rt/run_bench.aln`](../bench/audio_rt/run_bench.aln)**:
   - *Measures*: Real-time audio DSP kernels (biquad, SVF, 64-voice synth, compressor/limiter) vs matched C++17 scalar/SIMD and pinned JUCE 8.0.6 across Linux x86-64, V8/JSC Wasm32 SIMD128, and Apple Silicon M4 Pro with 0-ULP parity ([`bench/audio_rt/README.md`](../bench/audio_rt/README.md)).
   - *Usage*: `bench/audio_rt/run_bench.aln --iters 15000 --warmup 2000 --rounds 3`
+- **[`bench/playground/run_bench.aln`](../bench/playground/run_bench.aln)**:
+  - *Measures*: Sizes, initial memory and cold and warm latency of the AlienPic playground's compiler, backend, warehouse, ML, language model and kernel modules on Node or Bun ([playground guide](../examples/alienpic/playground/README.md)).
+  - *Usage*: `bench/playground/run_bench.aln [--engine node|bun] [--merge FILE] [--out FILE] <dist-dir>`
 - **[`bench/f64_bench_run.aln`](../bench/f64_bench_run.aln)**:
   - *Measures*: Ryu `f64` printing, Eisel-Lemire parsing, and shortest round-trips ([`bench/f64_bench.aln`](../bench/f64_bench.aln)).
   - *Usage*: `bench/f64_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]`

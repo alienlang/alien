@@ -105,6 +105,10 @@
         (vec (vec "run_web_bench_runners_test.aln" "PASS run_web_bench_runners_test")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/run_web_bench_runners_test.aln")
              nil root 600)
+        ;; Benchmark runner of the AlienPic playground; prints [SKIP] for checks that need a missing engine.
+        (vec (vec "bench_playground_runner_test.aln" "PASS bench_playground_runner_test")
+             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/bench_playground_runner_test.aln")
+             nil root 600)
         (aln-job root "w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 600)
         (aln-job-opt root "w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 300)
         (aln-job root "w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)

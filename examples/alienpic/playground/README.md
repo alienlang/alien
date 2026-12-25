@@ -55,6 +55,11 @@ NODE_BIN=$(which bun) ./build/alien-run --lib-dir lib tests/web/alienpic_playgro
 # 34 Init-only Lean 4.36.0 safety proofs (zero sorry, zero custom axioms)
 lean bench/verify/playground/PlaygroundGuardProofs.lean
 
-# Reproducible size, memory, and latency benchmark suite
-node bench/playground/run_bench.mjs dist/alienpic-playground --out bench/playground/results.json
+# Reproducible size, memory, and latency benchmark suite on Node, then on Bun with the Node results kept
+./build/alien-run --lib-dir lib bench/playground/run_bench.aln dist/alienpic-playground \
+  --out bench/playground/results.json
+./build/alien-run --lib-dir lib bench/playground/run_bench.aln --engine bun dist/alienpic-playground \
+  --merge bench/playground/results.json --out bench/playground/results.json
 ```
+
+[`run_bench.aln`](../../../bench/playground/run_bench.aln) checks the files, runs every arm on a private copy of them and requires the right answer from every call. A file that is missing, not a regular file or malformed fails the run, also when `--merge` or `--browser-report` names it. The report has `browser_validation` only when `--browser-report FILE` gives it. [`run_bench.mjs`](../../../bench/playground/run_bench.mjs) is its only JavaScript: it times the calls and reports `zlib` sizes, because other DEFLATE encoders give other sizes. [`bench_playground_runner_test.aln`](../../../tests/web/bench_playground_runner_test.aln) covers both and also takes a `<dist-dir>`.

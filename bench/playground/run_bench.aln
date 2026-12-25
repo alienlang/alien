@@ -1,0 +1,237 @@
+#!/usr/bin/env alien-run
+;;; bench/playground/run_bench.aln -- Size, memory and latency benchmark of the AlienPic playground on V8 or
+;;; JavaScriptCore.
+;;;
+;;; Usage: build/alien-run --lib-dir lib bench/playground/run_bench.aln [--engine node|bun|PATH] [--out FILE]
+;;;          [--merge FILE] [--browser-report FILE] [--] [<dist-dir>] | --self-test | --help
+;;;
+;;; Reads the output of examples/alienpic/playground/build_playground.aln: size, imports and initial memory of the 7
+;;; modules, size of the web shell and the packs. Then an engine runs the compiler, backend, warehouse, ML, language
+;;; model and kernel arms on a private copy of those files, and a JSON report goes to stdout. Every call's output is
+;;; checked, and one wrong answer fails the run.
+;;;
+;;; A compiled copy finds the checkout from the working directory or from its own location. Only run_bench.mjs is
+;;; JavaScript. It times the calls and returns raw facts. It also gives the zlib sizes, because other DEFLATE encoders
+;;; give other sizes than the published ones.
+
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import pg_bench_input :as in)
+(import pg_bench_json :as pj)
+(import pg_bench_plan :as plan)
+(import pg_bench_report :as rep)
+(import pg_bench_selftest :as st)
+(import pg_bench_wasm :as pw)
+
+;; Environment changes for a child: a value, or nil to unset.
+(type EnvPairs (list (pair str (? str))))
+
+;; Unwrap a checked value or raise its error.
+(def- (need a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; ---- Checkout ----
+
+;; Bridge in the checkout.
+(def- bridge-file () -> str "bench/playground/run_bench.mjs")
+
+;; This program in the checkout.
+(def- program-file () -> str "bench/playground/run_bench.aln")
+
+;; Nearest directory at or above dir that holds this benchmark, or nil.
+(def- climb ((dir str)) -> (? str) !fs-ro
+  (cond
+    ((and (sh/file-p (sh/path-join dir (program-file))) (sh/file-p (sh/path-join dir (bridge-file)))) dir)
+    ((equal (sh/dirname dir) dir) nil)
+    (t (climb (sh/dirname dir)))))
+
+;; Checkout that holds file, with symbolic links resolved, or nil.
+(def- checkout-of ((file str)) -> (? str) (!fs-ro !exec)
+  (let ((real (sh/realpath-existing file))) (if (null real) nil (climb (sh/dirname real)))))
+
+;; Checkout that holds this program's file, or nil.
+(def- checkout-of-self () -> (? str) !fs-ro
+  (let ((exe (sys-readlink "/proc/self/exe"))) (if (null exe) nil (climb (sh/dirname exe)))))
+
+;; True when path names this program. Other benchmarks are called run_bench.aln too.
+(def- program-p ((path str)) -> bool
+  (let ((at (fx- (len path) (len (program-file))))) (and (fx>= at 0) (string-eq-at path at (program-file)))))
+
+;; Checkout of the script that alien-run started, else the one around the working directory, else the one around this
+;; program. A script path left in the environment by another program is ignored.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let* ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") "")) (dir (sh/cwd)))
+    (or (if (program-p script) (checkout-of script) nil)
+        (if (null dir) nil (climb dir))
+        (checkout-of-self)
+        (error "no Alien checkout around the working directory or this program"))))
+
+;; ---- Files ----
+
+;; Read a regular file of at most 64 MiB. Links, devices and FIFOs are refused before any read, which might never end.
+;; The open flags are NOFOLLOW, NONBLOCK and REGONLY, so a file swapped in between is refused too.
+(def- read-regular ((path str)) -> str (!fs !fs-ro)
+  (let ((st (sys-lstat path)))
+    (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
+      (error (cat "missing or not a regular file: " path))
+      (let ((fd (fd-open path 448 0)))
+        (if (fx< fd 0)
+          (error (cat "cannot open " path ": errno " (str (fx- 0 fd))))
+          (let* ((size (fd-size fd))
+                 (text (if (or (fx< size 0) (fx> size 67108864)) "" (fd-pread fd size 0))))
+            (fd-close fd)
+            (cond ((fx> size 67108864) (error (cat "larger than 64 MiB: " path)))
+                  ((fx= (len text) size) text)
+                  (t (error (cat "cannot read " path))))))))))
+
+;; Copy the file name from one directory to another and return its bytes.
+(def- copy ((from str) (to str) (name str)) -> str (!fs !fs-ro)
+  (let ((bytes (read-regular (sh/path-join from name)))) (write-file (sh/path-join to name) bytes) bytes))
+
+;; Copy every file and return the sum of their sizes.
+(def- copy-all ((from str) (to str) (names (list str)) (total i64)) -> i64 (!fs !fs-ro)
+  (if (null names) total (copy-all from to (cdr names) (fx+ total (len (copy from to (car names)))))))
+
+;; Copy every pack, whose size must be the one in the manifest.
+(def- copy-packs ((from str) (to str) (packs (list in/Pack))) -> bool (!fs !fs-ro)
+  (or (null packs)
+      (let* ((p (car packs)) (size (len (copy from to (in/pack-file p)))))
+        (if (fx= size (in/pack-bytes p))
+          (copy-packs from to (cdr packs))
+          (error (cat "packs/manifest.json: " (in/pack-name p) " has " (str size) " bytes, not "
+                      (str (in/pack-bytes p))))))))
+
+;; Copy the measured modules and return the size and the initial memory in pages of each.
+(def- copy-modules ((from str) (to str) (names (list str))) -> (list (pair i64 i64)) (!fs !fs-ro)
+  (if (null names)
+    nil
+    (let* ((bytes (copy from to (car names))) (pages (need (pw/initial-pages (car names) bytes))))
+      (cons (cons (len bytes) pages) (copy-modules from to (cdr names))))))
+
+;; Read a JSON file that an option names.
+(def- read-json ((path (? str)) (what str)) -> (? pj/Json) (!fs !fs-ro)
+  (if (null path) nil (need (pj/parse-json (read-regular path) (cat what " " path)))))
+
+;; Refuse an output path, if any, that names something else than a regular file.
+(def- check-out ((path (? str))) -> bool !fs-ro
+  (let ((st (if (null path) nil (sys-lstat path))))
+    (or (null st) (fx= (fxand (nth 2 st) 61440) 32768) (error (cat "--out is not a regular file: " (or path ""))))))
+
+;; Replace the file at path, creating its directory.
+(def- write-out ((path str) (text str)) -> bool (!fs !try)
+  (or (and (sh/mkdir-p (sh/dirname path)) (sh/write-atomic path text 420)) (error (cat "cannot write " path))))
+
+;; ---- Engine ----
+
+;; Absolute path of an engine given as a path or as a name on PATH.
+(def- find-engine ((name str)) -> str (!fs-ro !exec)
+  (let ((path (if (fx< (string-find name "/" 0) 0) (sh/which name) (sh/abs-path name))))
+    (if (or (null path) (not (sh/file-p path)) (not (sh/exec-p path))) (error (cat "engine not found: " name)) path)))
+
+;; Text without trailing spaces and line breaks.
+(def- trimmed ((s str) (n i64)) -> str
+  (if (and (fx> n 0) (fx<= (byte s (fx- n 1)) 32)) (trimmed s (fx- n 1)) (sub s 0 n)))
+
+;; Seconds that the engine may take.
+(def- time-limit () -> str "600")
+
+;; Run a job in dir within the time limit and return the bridge's result. timeout leads a process group of its own and
+;; signals all of it, so an engine that is a shell script cannot leave its child running. Ctrl-C does not reach that
+;; group: an interrupted benchmark leaves the engine to finish or to run into the limit.
+(def- run-job ((engine str) (bridge str) (dir str) (job str)) -> pj/Json (!io !fs !fs-ro !exec)
+  (let* ((_w (write-file (sh/path-join dir "job.json") job))
+         ((env EnvPairs) (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil)))
+         (r (sh/exec-in-dir dir env
+              (list "timeout" "-k" "5" "--" (time-limit) engine bridge "job.json" "result.json") ""))
+         (said (cat (at r 1) (at r 2)))
+         (notes (trimmed said (len said))))
+    (cond
+      ((fx= (at r 0) 124) (error (cat "timed out after " (time-limit) " s: " engine)))
+      ((not (fx= (at r 0) 0)) (error (cat "exit " (str (at r 0)) " from " engine "\n" notes)))
+      (t (progn
+           (if (not (equal notes "")) (print-err notes))
+           (need (pj/parse-json (read-regular (sh/path-join dir "result.json")) "engine result")))))))
+
+;; ---- Benchmark ----
+
+;; Second numbers of pairs.
+(def- seconds ((ps (list (pair i64 i64)))) -> (list i64) (if (null ps) nil (cons (cdr (car ps)) (seconds (cdr ps)))))
+
+;; Sum of numbers.
+(def- sum ((ns (list i64)) (total i64)) -> i64 (if (null ns) total (sum (cdr ns) (fx+ total (car ns)))))
+
+;; Join names, sizes and zlib sizes of the measured modules. gzip continues with the web shell.
+(def- bundle ((names (list str)) (found (list (pair i64 i64))) (gzip (list i64)) (done (list rep/Binary)) (shell i64)
+              (packs i64)) -> rep/Bundle
+  (if (or (null names) (null found) (null gzip))
+    (rep/make-bundle (reverse done) shell (sum gzip 0) packs)
+    (let ((made (rep/make-binary (car names) (car (car found)) (car gzip) (cdr (car found)))))
+      (bundle (cdr names) (cdr found) (cdr gzip) (cons made done) shell packs))))
+
+;; Names that pass keep.
+(def- select ((names (list str)) (keep (fn (str) bool ()))) -> (list str)
+  (cond ((null names) nil)
+        ((keep (car names)) (cons (car names) (select (cdr names) keep)))
+        (t (select (cdr names) keep))))
+
+;; Names of the files in dir that the benchmark needs.
+(def- needed-files ((dir str)) -> (list str) !fs-ro
+  (let* ((names (select (if (sh/dir-p dir) (sys-readdir dir) (error (cat "not a directory: " dir))) in/needed-file-p))
+         (missing (in/missing-file names)))
+    (if (null missing) names (error (cat "missing or not a regular file: " (sh/path-join dir missing))))))
+
+;; True for a needed file that is neither measured as a module nor part of the web shell.
+(def- other-file-p ((name str)) -> bool (not (or (in/shell-file-p name) (member name (in/wasm-files)))))
+
+;; Copy the playground into dir, run all arms there and return the report.
+(def- bench-in ((dir str) (engine str) (bridge str) (run in/Run)) -> str (!io !fs !fs-ro !exec)
+  (let* ((merge (read-json (in/run-merge run) "--merge"))
+         (browser (read-json (in/run-browser run) "--browser-report"))
+         (from (in/run-dist run))
+         (to (sh/path-join dir "dist"))
+         (names (needed-files from))
+         (packs (need (in/parse-manifest (read-regular (sh/path-join from "packs/manifest.json")))))
+         (_d (or (sh/mkdir-p (sh/path-join to "packs")) (error "cannot create a private directory")))
+         (_p (copy-packs (sh/path-join from "packs") (sh/path-join to "packs") packs))
+         (found (copy-modules from to (in/wasm-files)))
+         (shell (select names in/shell-file-p))
+         (shell-bytes (copy-all from to shell 0))
+         (_o (copy-all from to (select names other-file-p) 0))
+         (result (run-job engine bridge dir (need (plan/job-text to shell packs))))
+         (wrong (plan/check-modules result (seconds found)))
+         (_c (if (null wrong) t (error wrong)))
+         (gzip (need (plan/read-gzip result (fx+ (len found) (len shell))))))
+    (need (rep/report (need (plan/engine-label result))
+                      (bundle (in/wasm-files) found gzip nil shell-bytes (in/packs-total packs))
+                      (need (plan/read-timings result)) merge browser))))
+
+;; Run the benchmark in a private directory.
+(def- bench ((run in/Run)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((engine (find-engine (in/run-engine run))) (bridge (sh/path-join (repo-root) (bridge-file))))
+    (read-regular bridge)
+    (check-out (in/run-out run))
+    (sh/with-temp-dir "playground_bench"
+      (lambda ((dir str)) -> str
+        (bench-in (or (sh/abs-path dir) (error "cannot resolve the temporary directory")) engine bridge run)))))
+
+;; Run the requested mode after the controls of the pure modules. The report on stdout ends with an empty line.
+(def- dispatch ((mode in/Mode)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((failed (st/self-test-error)))
+    (if (not (null failed)) (error failed))
+    (match mode
+      ((in/Help) (print (in/usage)))
+      ((in/SelfTest) (print "[PASS] run_bench self-test"))
+      ((in/Bench run)
+       (let ((text (bench run)) (out (in/run-out run)))
+         (if (null out) t (write-out out text))
+         (print text))))
+    0))
+
+;; Exit status 0 on success, 1 on any failed check and 2 on a bad command line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (in/parse-args (cdr (sys-argv)))
+    ((res/Err e) (progn (print-err (cat "run_bench: " e "\n" (in/usage))) 2))
+    ((res/Ok mode)
+     (match (rio/try-result (lambda () -> i64 (dispatch mode)))
+       ((res/Ok status) status)
+       ((res/Err e) (progn (print-err (cat "[FAIL] run_bench: " e)) 1))))))
