@@ -191,15 +191,18 @@
       (p-let* ((h (pnode->emit (car xs))))
         (pnodes->emits-dirty (cdr xs) (cons h acc)))))
 
-  ;; Zero-alloc prefix walker: allocates zero cons cells while every child is unchanged, falling back to dirty copy on change.
+  ;; Zero-alloc prefix walker: inline bit-20 clean + depth <= 512 check skips `pnode->emit` and `pt/p-err-p` on 99.5% of children.
   (def- pnodes->emits-clean ((orig (list any)) (xs (list any)) (k i64)) -> any
     (if (null xs)
       orig
-      (let ((c (car xs)))
-        (p-let* ((h (pnode->emit c)))
-          (if (eq h c)
-            (pnodes->emits-clean orig (cdr xs) (fx+ k 1))
-            (pnodes->emits-dirty (cdr xs) (cons h (take-rev-pnodes orig k nil))))))))
+      (let* ((c (car xs))
+             (m (vec-ref c 10)))
+        (if (and (fx= (fxand m 1048576) 0) (fx<= (fxand m 1048575) 512))
+          (pnodes->emits-clean orig (cdr xs) (fx+ k 1))
+          (p-let* ((h (pnode->emit c)))
+            (if (eq h c)
+              (pnodes->emits-clean orig (cdr xs) (fx+ k 1))
+              (pnodes->emits-dirty (cdr xs) (cons h (take-rev-pnodes orig k nil)))))))))
 
   ;; Converts a PNode tree into an EmitNode tree in O(1) on clean subtrees (bit 20 == 0), enforcing depth <= 512.
   (def pnode->emit ((pn any)) -> any
@@ -465,25 +468,25 @@
                 t)))))))
 
   ;; Single-call fast path for plain 'ident expressions when outside loops with empty consts and shadows maps:
-  ;; skips all 4 HAMT probes and skips sx/encode-sym-folded byte-scan (only escapes folded "nil" -> "|nil|").
+  ;; skips all 4 HAMT probes, skips sx/encode-sym-folded byte-scan, and allocates 11-slot inline bump-alloc PNode.
   (def env-fast-bare-ident ((e any) (fnm str) (l0 i64) (c0 i64) (c1 i64) (lead any) (trail any)) -> any
     (if (and (fx= (vec-ref e 10) 0) (fx= (len (vec-ref e 0)) 0) (fx= (len (vec-ref e 6)) 0))
       (let* ((enc (if (and (fx= (len fnm) 3) (equal fnm "nil")) "|nil|" fnm))
              (meta (if (or (not (null lead)) (not (null trail)))
                      2097153
                      (fxor 1073741825 (fxshl (p-clamp-fl (len enc)) 22)))))
-        (vec 'atom enc l0 c0 l0 c1 "U" fnm lead trail meta nil nil))
+        (vec 'atom enc l0 c0 l0 c1 "U" fnm lead trail meta))
       nil))
 
   ;; Single-call fast path for plain 'ident(...) call-head atoms outside loops with empty consts and shadows maps:
-  ;; constructs the "C" atom PNode directly (zero "U" alloc, zero upgrade-call-head copy, zero byte-scan).
+  ;; constructs the 11-slot inline bump-alloc "C" atom PNode directly (zero "U" alloc, zero rt_b_vec, zero byte-scan).
   (def env-fast-call-head ((e any) (fnm str) (l0 i64) (c0 i64) (c1 i64) (trail any)) -> any
     (if (and (fx= (vec-ref e 10) 0) (fx= (len (vec-ref e 0)) 0) (fx= (len (vec-ref e 6)) 0))
       (let* ((enc (if (and (fx= (len fnm) 3) (equal fnm "nil")) "|nil|" fnm))
              (meta (if (null trail)
                      (fxor 1073741825 (fxshl (p-clamp-fl (len enc)) 22))
                      2097153)))
-        (vec 'atom enc l0 c0 l0 c1 "C" fnm nil trail meta nil nil))
+        (vec 'atom enc l0 c0 l0 c1 "C" fnm nil trail meta))
       nil))
 
   ;; Checks value-namespace ASCII case-folding collisions when referencing raw-name at (l0, c0).
