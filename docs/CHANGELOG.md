@@ -35,6 +35,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   need no Python or NumPy. They check the cache after every operation instead of every 100th.
 
 - Fixed GCC -O3 warnings in the [AlienTouch](touch.md) iOS reconciler and split its leaf tests from UIKit parity checks.
+
+- The [proof provenance gate](agents/proof-authoring.md) now lets a grandfathered Lean proof move to a new path when its
+  bytes and its lock entry stay the same. Copies, edited moves and swapped proofs are still rejected.
 - Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.
 
 - Fixed [AudioWorklet](audio-dsp.md) hot swaps allocating boxed timestamps when the sample counter crosses 2^31 or wraps.
