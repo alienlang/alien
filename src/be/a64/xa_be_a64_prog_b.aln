@@ -336,10 +336,8 @@
            (qlbl (xa-obj-sym "xq_" qid cm1)))
       (->> (xa-cl4 'adr-str-x 0 16 qlbl (nth 2 r0)) (xa-be-a64-init-quotes-loop (cdr quos) m1 cm1)))))
 
-;; Synthesize module init IR under `initlbl` over emission-ordered eager quotes `rquos` (counted GC frame,
-;; symbol/bigint/quote init, optional sandbox guard, XAO top-split, or JIT/AOT constant freeze); callers pass
-;; all quotes via `xa-be-a64-init-program-ir-as` or eager-only quotes via `xa-be-a64-init-program-qs` (`qs-reset-p`
-;; clears `xa_qs_state` on entry so failed top-level init retries unpack static quotes cleanly).
+;; Synthesize module init IR under `initlbl` over `rquos` (GC frame, symbol/bigint/quote init, XAO top-split, SP-rel fold);
+;; `qs-reset-p` clears `xa_qs_state` on entry so failed top-level init retries unpack static quotes cleanly.
 (def xa-be-a64-init-program-core (initlbl allowskip cmod rquos top-fn fn-lbl-map qs-reset-p)
   (let* ((qr (xa-be-a64-init-quotes-loop rquos 0 cmod nil))
          (nq0 (nth 0 qr))
@@ -388,44 +386,48 @@
          (skip-lbl (if (equal (len (xa-cmod-xcmobjpfx cmod1)) 0)
                      ".La_skip_top"
                      (cat ".La_skip_top_" (xa-cmod-xcmobjpfx cmod1))))
-         (st4 (if split-xao
-                (let ((st-end (->> st2
-                                (xa-be-a64-restore-raw-pairs 'x raw-sv)
-                                (xa-be-a64-emit '(mov-rr 31 29)) (xa-be-a64-emit '(ldp-post 29 30 31 2))
-                                (xa-be-a64-emit '(ret)))))
-                  (if has-top
-                    (->> st-end
-                      (xa-be-a64-emit (list 'lbl (cat "xa_top_" (xa-cmod-xcmobjpfx cmod1))))
-                      (xa-be-a64-emit '(stp-pre 29 30 31 -2)) (xa-be-a64-emit '(mov-rr 29 31))
-                      (xa-be-a64-emit '(sub-i 31 31 16)) (xa-be-a64-emit '(movz 16 0 0))
-                      (xa-be-a64-emit '(stur-x 16 29 -8)) (xa-be-a64-emit '(adr-lbl 16 "rt_opt_sbworker"))
-                      (xa-be-a64-emit '(ldr-x 16 16 0)) (xa-be-a64-emit '(cmp-i 16 0))
-                      (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
-                      (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)))
-                      (xa-be-a64-emit (list 'lbl skip-lbl)) (xa-be-a64-emit '(mov-rr 31 29))
-                      (xa-be-a64-emit '(ldp-post 29 30 31 2))
-                      (xa-be-a64-emit '(ret)))
-                    st-end))
-                (let* ((st2b (cond
-                               ((and allowskip (null sb-p) (equal initlbl "xa_init_program"))
-                                (xa-be-a64-emit '(bl "rt_freeze_const_globals") st2))
-                               ((and (null allowskip) (null sb-p))
-                                (xa-be-a64-emit '(bl "rt_w2s_jit_init_freeze") st2))
-                               (t st2)))
-                       (st3 (if has-top
-                              (if (and allowskip (null sb-p))
-                                (->> st2b
-                                  (xa-be-a64-emit '(adr-lbl 16 "rt_opt_sbworker")) (xa-be-a64-emit '(ldr-x 16 16 0))
-                                  (xa-be-a64-emit '(cmp-i 16 0)) (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
-                                  (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)))
-                                  (xa-be-a64-emit (list 'lbl skip-lbl)))
-                                (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)) st2b))
-                              st2b)))
-                  (->> st3
-                    (xa-be-a64-restore-raw-pairs 'x raw-sv)
-                    (xa-be-a64-emit '(mov-rr 31 29)) (xa-be-a64-emit '(ldp-post 29 30 31 2))
-                    (xa-be-a64-emit '(ret)))))))
-    (cons (nth 2 st4) (reverse (nth 0 st4)))))
+         (ir-out
+           (if split-xao
+             (let* ((st-end (->> st2
+                              (xa-be-a64-restore-raw-pairs 'x raw-sv)
+                              (xa-be-a64-emit '(mov-rr 31 29)) (xa-be-a64-emit '(ldp-post 29 30 31 2))
+                              (xa-be-a64-emit '(ret))))
+                    (init-ir (xa-be-a64-sp-rel-deep-slots-max (reverse (nth 0 st-end)) tot-below)))
+               (if has-top
+                 (let ((st-top (->> (list nil nil (nth 2 st-end))
+                                 (xa-be-a64-emit (list 'lbl (cat "xa_top_" (xa-cmod-xcmobjpfx cmod1))))
+                                 (xa-be-a64-emit '(stp-pre 29 30 31 -2)) (xa-be-a64-emit '(mov-rr 29 31))
+                                 (xa-be-a64-emit '(sub-i 31 31 16)) (xa-be-a64-emit '(movz 16 0 0))
+                                 (xa-be-a64-emit '(stur-x 16 29 -8)) (xa-be-a64-emit '(adr-lbl 16 "rt_opt_sbworker"))
+                                 (xa-be-a64-emit '(ldr-x 16 16 0)) (xa-be-a64-emit '(cmp-i 16 0))
+                                 (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
+                                 (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)))
+                                 (xa-be-a64-emit (list 'lbl skip-lbl)) (xa-be-a64-emit '(mov-rr 31 29))
+                                 (xa-be-a64-emit '(ldp-post 29 30 31 2))
+                                 (xa-be-a64-emit '(ret)))))
+                   (cons (nth 2 st-top) (xa-append-fast init-ir (reverse (nth 0 st-top)))))
+                 (cons (nth 2 st-end) init-ir)))
+             (let* ((st2b (cond
+                            ((and allowskip (null sb-p) (equal initlbl "xa_init_program"))
+                             (xa-be-a64-emit '(bl "rt_freeze_const_globals") st2))
+                            ((and (null allowskip) (null sb-p))
+                             (xa-be-a64-emit '(bl "rt_w2s_jit_init_freeze") st2))
+                            (t st2)))
+                    (st3 (if has-top
+                           (if (and allowskip (null sb-p))
+                             (->> st2b
+                               (xa-be-a64-emit '(adr-lbl 16 "rt_opt_sbworker")) (xa-be-a64-emit '(ldr-x 16 16 0))
+                               (xa-be-a64-emit '(cmp-i 16 0)) (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
+                               (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)))
+                               (xa-be-a64-emit (list 'lbl skip-lbl)))
+                             (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)) st2b))
+                           st2b))
+                    (st4 (->> st3
+                           (xa-be-a64-restore-raw-pairs 'x raw-sv)
+                           (xa-be-a64-emit '(mov-rr 31 29)) (xa-be-a64-emit '(ldp-post 29 30 31 2))
+                           (xa-be-a64-emit '(ret)))))
+               (cons (nth 2 st4) (xa-be-a64-sp-rel-deep-slots-max (reverse (nth 0 st4)) tot-below))))))
+    ir-out))
 
 ;; Synthesize the standard `xa_init_program` initializer (offloading static pair quotes into the lazy global DAG).
 (def xa-be-a64-init-program-ir (cmod top-fn fn-lbl-map)
