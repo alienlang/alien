@@ -470,6 +470,7 @@
     "size_t pthread_get_stacksize_np(unsigned long t) { (void)t; return 4UL << 20; }\n"
     "int pthread_mutex_init(void *m, const void *a) { (void)m; (void)a; return 0; } int pthread_mutex_destroy(void *m) { (void)m; return 0; }\n"
     "int pthread_cond_init(void *c, const void *a) { (void)c; (void)a; return 0; } int pthread_cond_destroy(void *c) { (void)c; return 0; }\n"
+    "void *dlsym(void *h, const char *s) { (void)h; (void)s; return (void *)0; }\n"
     "int64_t host_reent_cb(int64_t m) { return m; }\n"
     "void _start(void) {\n"
     "  /* Allocate 2x10 MiB (<12 MiB direct-LOS cutoff) so both vectors land in the nursery and exercise MADV_FREE_REUSABLE/REUSE. */\n"
