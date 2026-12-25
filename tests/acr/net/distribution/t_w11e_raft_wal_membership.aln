@@ -423,6 +423,22 @@
     (check (cat "full disk: rc=" (str (car r)) " " (cdr r))
       (and (fx= (car r) 0) (fx>= (string-find (cdr r) "FULL-DISK-OK" 0) 0)))))
 
+;; A leader that removed itself stays quiet after a restart too, although a restart forgets the commit index. Otherwise it
+;; would raise its term alone, and adding it back would first cost the cluster its leader.
+(def- test-removed-leader-restart ((who str) (c raft/RaftCluster)) -> bool !actors
+  (let ((l (raft/raft-await-leader c 5000)))
+    (check (cat "removed " who ": write") (raft/raft-kv-put c "a" "1" 5000))
+    (check (cat "removed " who ": the leader removes itself") (raft/raft-remove-voter-on c l l 5000))
+    (check (cat "removed " who ": the others carry on") (raft/raft-kv-put c "b" "2" 5000))
+    (let ((term (term-of c l)))
+      (check (cat "removed " who ": restart") (and (raft/raft-kill-node c l) (raft/raft-restart-node c l)))
+      (check (cat "removed " who ": still outside") (not (rs/voters-has (raft/raft-node-voters c l) l)))
+      (sleep-ms 800)
+      (check (cat "removed " who ": quiet after the restart") (fx= (term-of c l) term)))
+    (check (cat "removed " who ": added back at once") (raft/raft-add-voter c l 5000))
+    (check (cat "removed " who ": it follows again") (await-node-kv c l "b" "2" 5000))
+    (check (cat "removed " who ": stop") (raft/raft-cluster-stop c))))
+
 ;; Term of replica id, or -1.
 (def- term-of ((c raft/RaftCluster) (id i64)) -> i64 !actors
   (let ((st (raft/raft-node-state c id))) (if (null st) -1 (raft/raftnodestate-term st))))
@@ -932,6 +948,8 @@
     (test-vote-on-disk-before-reply base)
     (test-vote-in-known-term base 10)
     (test-full-disk base)
+    (test-removed-leader-restart "in memory" (raft/raft-cluster-start 3))
+    (test-removed-leader-restart "on disk" (raft/raft-start-persistent 3 (fresh-dir base "/removed3")))
     (test-h3-rollback-across-restart base)
     (test-m4-removed-server-no-disruption)
     (test-targeted-write-after-failover base)

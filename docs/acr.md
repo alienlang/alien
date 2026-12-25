@@ -33,6 +33,11 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
   - **Distributed clustering, consensus, CRDTs, sessions, wire drivers & observability (11):**
     - [`lib/acr_cluster.aln`](../lib/acr_cluster.aln) (Distributed ACR v2, remote `monitor`/`demonitor`, cluster registry, TLS 1.3 node bridge).
     - `acr_raft` + `acr_raft_store` + `acr_raft_wire` (Raft consensus KV with durable WAL and dynamic membership), `acr_swim` (SWIM gossip), `acr_crdt` (state/delta CRDTs), `acr_session` (typed session protocols), `acr_pg` and `acr_redis` (PostgreSQL and Redis wire drivers), and `acr_observer` + `acr_observer_http` (live introspection and HTTP dashboard).
+      - A Raft leader that removed itself stands for election until it knows that the removal is committed. It then takes a
+        snapshot and stays quiet, also after a restart. If it dies before that snapshot is written, it stands again after
+        the restart, even when the next leader has committed the removal since. The other servers ignore it while their
+        leader is alive, but its own term keeps rising. Adding it back may then cost one election, and the first
+        `raft-add-voter` may return nil although the change went through.
 - **Tests & benchmarks:**
   - [`tests/acr/`](../tests/acr/) (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`): the runners, shared helpers and [fixture registry](../tests/acr/acr_fixture_registry.aln), with fixtures grouped by subject.
     - Runtime: basics, rejected programs and a few fixtures that other gates name by path stay in `tests/acr/`; the rest is in `codegen/`, `dirty_io/`, `ets/`, `io_uring/`, `lifecycle/`, `memory/`, `observer/`, `scheduler/` and `timers_mailboxes/`. `win64/` holds the Windows live suite, which only [`windows-acr.yml`](../.github/workflows/windows-acr.yml) builds and runs.
