@@ -204,14 +204,14 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **271-module** compiler (**251** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,053 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,056 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
-    - **2.143x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
+    - **2.144x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
     - **2.196x** vs C and native command-line tools
-    - **2.322x** vs Rust `-O`
-    - **4.064x** vs Go
+    - **2.340x** vs Rust `-O`
+    - **4.100x** vs Go
     - **12.446x** vs Node V8
-    - **20.828x** vs Python and its libraries
+    - **20.891x** vs Python and its libraries
   - **Cryptography ([Guide](docs/cryptography.md) | [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs (*not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/designs/crypto/crypto-audit-scope.md)):
     - **1.56x** geomean faster than OpenSSL `3.5.9`
     - **2.00x** geomean faster than Go `1.27`
@@ -225,15 +225,15 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **2.2x-5.0x** faster than `libopus`
     - **8.6x** faster than `WebRTC` AEC3
   - **Text, Codecs, Search & Wasm ([`bench/xlang/`](bench/xlang/README.md) | [`bench/search/`](bench/search/README.md) | [`bench/wasm/`](bench/wasm/README.md)):**
-    - [Unicode](bench/xlang/results_unicode.json): **2.55x** faster than ICU 67.1
+    - [Unicode](bench/xlang/results_unicode.json): **2.76x** faster than ICU 67.1
     - [Bzip2 and XZ](bench/bzip2_xz/README.md): **1.95x** the speed of the system command-line tools across four file-to-file tests. Go covers Bzip2 decoding only.
     - [Parquet](bench/parquet/README.md): **2.29x** the speed of PyArrow on eight logical CPUs (geometric mean of median times; single-core Zstd remains Active WIP)
-    - [Network and archive round trips](bench/netarch/README.md): Alien leads `libarchive` on TAR and both ZIP workloads. DNS has a lower median than C but wins only three of nine paired rounds (Active WIP).
+    - [Network and archive round trips](bench/netarch/README.md): Alien leads `libarchive` on TAR and both ZIP workloads. DNS beat C in eight of nine rounds, but the timing ranges overlap (Active WIP).
     - BM25 search: **2.18x** the query throughput of Rust with identical top-10 checksums
     - HNSW search: **1.36x** the single-core query throughput of Rust at the same recall
     - [Wasm interpreter](bench/wasm/README.md) vs Node V8 on seven workloads (geometric means):
-      - **4.093x** in process, with lower medians on all seven workloads including `float`.
-      - **34.100x** by wall time, including startup. The Node aggregate uses this measure.
+      - **3.848x** in process, with lower medians on all seven workloads including `float`.
+      - **35.285x** by wall time, including startup. The Node aggregate uses this measure.
   - **OpenTelemetry & Compiler Diagnostics ([OTel Guide](docs/otel.md) | [`--opt-notes`](docs/designs/compiler/alien-opt-notes-design.md)):**
     - Compile-time erasable `!trace` OTLP v1.3.2 SDK: **0 B** disabled overhead, **214** public Lean 4 proofs
     - [W3C context round trip](bench/otel/README.md): **1.76x** faster than Go but 1.3% slower than C++ (Active WIP). Alien revalidates headers before sending them.
@@ -262,31 +262,31 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
 - **Methodology ([`stdlib_summary.json`](bench/stdlib_summary.json)):** Each suite has equal weight in the geometric mean of speed ratios (`1.00x` = parity; higher = Alien faster). The generator includes **38** of 45 non-pillar core suites and lists the seven skipped schemas. The [TSDB query](bench/tsdb/README.md) compares eight Alien cores with single-core rivals, not equal core counts. The `112` specialized scientific and engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) are separate.
   - The C baseline includes system tools such as `xz` and GNU diff. The [query suite](bench/query/README.md) also reports results for valid patches excluded by the aggregate's exact-hash filter.
 - **Language baselines:** Each speedup is the geometric mean across suites. The middle 50% range describes individual workloads.
-  - **Fastest eligible native rival per workload: 2.143x**
-    - Alien leads on `34/34` suite averages and `158/161` workload medians.
-    - Median suite speedup: `1.941x`.
-    - Middle 50% of workload ratios: `1.295x` to `3.289x`.
-    - [CSV, WebSocket wall time and eight-core sparse matrix multiplication trail native rivals. DNS is inconclusive.](docs/why-alien-is-fast.md#core-benchmark-gaps) (Active WIP)
+  - **Fastest eligible native rival per workload: 2.144x**
+    - Alien leads on `34/34` suite averages and `159/161` workload medians.
+    - Median suite speedup: `1.925x`.
+    - Middle 50% of workload ratios: `1.296x` to `3.379x`.
+    - [Eight-worker sparse matrix-vector multiplication and 64 KiB Zstandard pages trail C. DNS and WebSocket wall times overlap their rivals.](docs/why-alien-is-fast.md#core-benchmark-gaps) (Active WIP)
   - **C and native command-line tools: 2.196x**
     - Alien leads on `34/34` suite averages and `147/149` workload medians.
     - Median suite speedup: `1.967x`.
-    - Middle 50% of workload ratios: `1.309x` to `3.335x`.
-  - **Rust (`-O`): 2.322x**
-    - Alien leads on `20/20` suite averages and `86/87` workload medians.
-    - Median suite speedup: `2.106x`.
+    - Middle 50% of workload ratios: `1.302x` to `3.335x`.
+  - **Rust (`-O`): 2.340x**
+    - Alien leads on `20/20` suite averages and `87/87` workload medians.
+    - Median suite speedup: `2.165x`.
     - Middle 50% of workload ratios: `1.472x` to `3.772x`.
-  - **Go: 4.064x**
+  - **Go: 4.100x**
     - Alien leads on `32/32` suite averages and `140/140` workload medians.
-    - Median suite speedup: `3.998x`.
-    - Middle 50% of workload ratios: `2.394x` to `6.487x`.
+    - Median suite speedup: `4.057x`.
+    - Middle 50% of workload ratios: `2.307x` to `6.506x`.
   - **Node.js (V8): 12.446x**
     - Alien leads on `30/30` suite averages and `126/126` workload medians.
     - Median suite speedup: `10.833x`.
-    - Middle 50% of workload ratios: `6.147x` to `21.898x`.
-  - **Python and its libraries: 20.828x**
+    - Middle 50% of workload ratios: `6.147x` to `20.224x`.
+  - **Python and its libraries: 20.891x**
     - Alien leads on `35/35` suite averages and `156/159` workload medians.
     - Median suite speedup: `20.127x`.
-    - Middle 50% of workload ratios: `3.756x` to `64.892x`.
+    - Middle 50% of workload ratios: `3.756x` to `64.164x`.
     - [Matrix multiplication](bench/linalg_fft/README.md) remains Active WIP against NumPy: three slower medians and one narrow lead counted as parity.
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.56x** geomean
@@ -301,15 +301,15 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **`WebRTC 1.3` AEC3:** **8.58x** faster
     - **`libopus 1.5.2`:** **2.18x-5.00x** faster
     - **`xiph/rnnoise`:** **1.05x-3.75x** faster
-  - **C `libicu` 67.1** ([six workloads](bench/xlang/README.md#unicode-rows)): **2.55x** geomean
+  - **C `libicu` 67.1** ([six workloads](bench/xlang/README.md#unicode-rows)): **2.76x** geomean
   - **[PyArrow 27.0.0](bench/parquet/results.json)** (Parquet, equal weight per projection):
     - Eight logical CPUs: **2.29x** by median time (`11/11` wins in this run; `zstd:i` variability and `dict:all` scaling remain Active WIP).
     - One core: **1.49x** by median time (`9/11` wins; `zstd:i` and `zstd:all` remain Active WIP).
   - **[SQLite3 FTS5](bench/search/README.md)** (BM25): **154.97x** by median query time. Both return 10,000 hits, but the top-10 checksums differ. This is not an identical-ranking comparison.
   - **[`libarchive`](bench/netarch/results.json)** (median wall time):
-    - ZIP store: **1.60x** faster.
-    - ZIP DEFLATE: **4.79x** faster.
-    - TAR: **1.32x** faster.
+    - ZIP store: **1.44x** faster.
+    - ZIP DEFLATE: **4.81x** faster.
+    - TAR: **1.30x** faster.
 
 </details>
 
@@ -382,14 +382,20 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
   (Some (val a)))
 
 ;; Extracts a positive payload, falling back to a non-negative default.
-(def unwrap-positive ((opt (Option i64)) (fallback i64 (>= fallback 0))) -> (i64 (>= result 0))
+(def unwrap-positive
+    ((opt (Option i64))
+     (fallback i64 (>= fallback 0)))
+    -> (i64 (>= result 0))
   (match opt
     (None fallback)
     ((Some v) :when (> v 0) v)
     ((Some _) fallback)))
 
-;; Debits an account without ever going negative or exceeding the starting balance.
-(def debit-safe ((balance i64 (>= balance 0)) (spend i64 (>= spend 0)))
+;; Debits an account without ever going negative or exceeding the starting
+;; balance.
+(def debit-safe
+    ((balance i64 (>= balance 0))
+     (spend i64 (>= spend 0)))
     -> (i64 (and (>= result 0) (<= result balance)))
   (if (> spend balance) 0 (- balance spend)))
 ```
@@ -401,7 +407,10 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
 enum option<a> { none(), some(val: a) }
 
 /// Extracts a positive payload, falling back to a non-negative default.
-pub fn `unwrap-positive`(opt: option<i64>, fallback: i64 where fallback >= 0) -> (i64 where result >= 0) {
+pub fn `unwrap-positive`(
+  opt: option<i64>,
+  fallback: i64 where fallback >= 0
+) -> (i64 where result >= 0) {
   match opt {
     none => fallback,
     some(v) if v > 0 => v,
@@ -409,18 +418,30 @@ pub fn `unwrap-positive`(opt: option<i64>, fallback: i64 where fallback >= 0) ->
   }
 }
 
-/// Debits an account without ever going negative or exceeding the starting balance.
-pub fn `debit-safe`(balance: i64 where balance >= 0, spend: i64 where spend >= 0) -> (i64 where result >= 0 && result <= balance) { if spend > balance { 0 } else { balance - spend } }
+/// Debits an account without ever going negative or exceeding the starting
+/// balance.
+pub fn `debit-safe`(
+  balance: i64 where balance >= 0,
+  spend: i64 where spend >= 0
+) -> (i64 where result >= 0 && result <= balance) {
+  if spend > balance {
+    0
+  } else {
+    balance - spend
+  }
+}
 ```
 
 </details>
 
-**Rendered TypeScript** (live output of `build/alien-render --lang ts`):
+**Rendered TypeScript** (reformatted output of `build/alien-render --lang ts`):
 
 ```ts
 // [Alien pure view (ts) | 2 fns, 1 structs | 0 effectful]
-// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
-// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary
+// precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer
+// without the n suffix.
 
 export type Option<A> = { tag: "None" } | { tag: "Some"; val: A };
 export function None<A>(): Option<A> { return { tag: "None" }; }
@@ -428,25 +449,46 @@ export function Some<A>(val: A): Option<A> { return { tag: "Some", val }; }
 
 /** Extracts a positive payload, falling back to a non-negative default. */
 /** @requires (fallback >= 0n) @ensures (result >= 0n) */
-export function unwrapPositive(opt: Option<bigint>, fallback: bigint): bigint {
+export function unwrapPositive(
+  opt: Option<bigint>,
+  fallback: bigint
+): bigint {
   const __xar_m = opt;
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
+  if ((
+    __xar_m !== null &&
+    typeof __xar_m === "object" &&
+    __xar_m.tag === "None"
+  )) {
     return fallback;
   }
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+  if ((
+    __xar_m !== null &&
+    typeof __xar_m === "object" &&
+    __xar_m.tag === "Some"
+  )) {
     const v = __xar_m.val;
     if ((v > 0n)) {
       return v;
     }
   }
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+  if ((
+    __xar_m !== null &&
+    typeof __xar_m === "object" &&
+    __xar_m.tag === "Some"
+  )) {
     return fallback;
   }
   return null;
 }
 
-/** Debits an account without ever going negative or exceeding the starting balance. */
-/** @requires (balance >= 0n) @requires (spend >= 0n) @ensures ((result >= 0n) && (result <= balance)) */
+/**
+ * Debits an account without ever going negative or exceeding the starting
+ * balance.
+ */
+/**
+ * @requires (balance >= 0n) @requires (spend >= 0n)
+ * @ensures ((result >= 0n) && (result <= balance))
+ */
 export function debitSafe(balance: bigint, spend: bigint): bigint {
   if ((spend > balance)) {
     return 0n;
@@ -545,11 +587,18 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 (import ml.nn :as nn)
 (import ml.autograd :as ag)
 
-;; Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
+;; Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss
+;; (immutable PyTrees).
 (def block-loss (params x target)
   (let* ((mlp (get params "mlp"))
          (h (nn/rmsnorm-fwd (get params "norm") 1e-5 x))
-         (out (F/t-add x (nn/swiglu-fwd (get mlp "w_gate") (get mlp "w_up") (get mlp "w_down") h)))
+         (out
+           (F/t-add x
+             (nn/swiglu-fwd
+               (get mlp "w_gate")
+               (get mlp "w_up")
+               (get mlp "w_down")
+               h)))
          (diff (F/t-sub out target)))
     (F/t-mean (F/t-mul diff diff) nil nil)))
 
@@ -568,22 +617,36 @@ import ml.nn as nn;
 
 import ml.autograd as ag;
 
-/// Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
+/// Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss
+/// (immutable PyTrees).
 pub fn `block-loss`(params, x, target) {
   let mlp = get(params, "mlp");
   let h = `nn/rmsnorm-fwd`(get(params, "norm"), 1e-5, x);
-  let out = `f/t-add`(x, `nn/swiglu-fwd`(get(mlp, "w_gate"), get(mlp, "w_up"), get(mlp, "w_down"), h));
+  let out = `f/t-add`(
+    x,
+    `nn/swiglu-fwd`(
+      get(mlp, "w_gate"),
+      get(mlp, "w_up"),
+      get(mlp, "w_down"),
+      h
+    )
+  );
   let diff = `f/t-sub`(out, target);
   `f/t-mean`(`f/t-mul`(diff, diff), nil, nil)
 }
 
 /// Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
-pub fn `loss-and-grads`(params, x, target) { `ag/value-and-grad`(|p| `block-loss`(p, x, target), params) }
+pub fn `loss-and-grads`(params, x, target) {
+  `ag/value-and-grad`(
+    |p| `block-loss`(p, x, target),
+    params
+  )
+}
 ```
 
 </details>
 
-**Rendered Python** (live output of `build/alien-render --lang py`):
+**Rendered Python** (reformatted output of `build/alien-render --lang py`):
 
 ```python
 # [Alien pure view (python) | 2 fns, 0 structs | 0 effectful]
@@ -594,11 +657,20 @@ import ml.nn as nn
 
 import ml.autograd as ag
 
-# Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
+# Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss
+# (immutable PyTrees).
 def block_loss(params, x, target):
     mlp = params.get("mlp")
     h = nn.rmsnorm_fwd(params.get("norm"), 1.0e-5, x)
-    out = f.t_add(x, nn.swiglu_fwd(mlp.get("w_gate"), mlp.get("w_up"), mlp.get("w_down"), h))
+    out = f.t_add(
+        x,
+        nn.swiglu_fwd(
+            mlp.get("w_gate"),
+            mlp.get("w_up"),
+            mlp.get("w_down"),
+            h
+        )
+    )
     diff = f.t_sub(out, target)
     return f.t_mean(f.t_mul(diff, diff), None, None)
 
@@ -682,7 +754,7 @@ def loss_and_grads(params, x, target):
 
 **Start here:** **[AlienTouch Mobile FAQ](docs/touch-faq.md)** · **[AlienTouch Guide & Architecture](docs/touch.md)** · **[Mobile Media Guide](docs/media.md)** · **[AlienPic Live Demo](https://alienlang.github.io/alien/alienpic/)** · **[Wasm Showcase](https://alienlang.github.io/alien/touch/)** · **[Examples & CLI](examples/touch/README.md)**
 
-**Alien** ([`examples/touch/counter.aln`](examples/touch/counter.aln), verbatim):
+**Alien** ([`examples/touch/counter.aln`](examples/touch/counter.aln), rewrapped for readability):
 
 ```lisp
 ;;; Run through touch's checked frontend, not the general Alien CLI.
@@ -698,12 +770,20 @@ def loss_and_grads(params, x, target):
           s)
         nil))
 
-;; Keep widget identities stable so a tap updates the label without remounting.
+;; Keep widget identities stable so a tap updates the label without
+;; remounting.
 (def view ((s State))
-  (let ((st (make-style -1 -1 0 536870911 0 536870911 16 16 16 16 16 0 1 -1 3 0 255))
-        (button-style (make-style 1536 704 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)))
+  (let ((st
+          (make-style
+            -1 -1 0 536870911 0 536870911 16 16 16 16 16 0 1
+            -1 3 0 255))
+        (button-style
+          (make-style
+            1536 704 0 536870911 0 536870911 0 0 0 0 0 0 0
+            -1 0 0 255)))
     (v-vstack 1 st
-      (vec (v-text 2 (default-style) (str-cat "Count: " (int->str (State-count s))))
+      (vec (v-text 2 (default-style)
+             (str-cat "Count: " (int->str (State-count s))))
            (v-button 3 button-style "Increment" 1)))))
 ```
 
@@ -719,20 +799,48 @@ pub fn init() -> state { `make-state`(0) }
 
 /// Increment only on the counter button's committed tap binding.
 pub fn update(s: state, ev: event) {
-  cons(if `=`(`ev-handler-id`(ev), 1) { `make-state`(`state-count`(s) + 1) } else { s }, nil)
+  cons(
+    if `=`(`ev-handler-id`(ev), 1) {
+      `make-state`(`state-count`(s) + 1)
+    } else {
+      s
+    },
+    nil
+  )
 }
 
-/// Keep widget identities stable so a tap updates the label without remounting.
+/// Keep widget identities stable so a tap updates the label without
+/// remounting.
 pub fn view(s: state) {
-  let_par { st = `make-style`(-1, -1, 0, 536870911, 0, 536870911, 16, 16, 16, 16, 16, 0, 1, -1, 3, 0, 255), `button-style` = `make-style`(1536, 704, 0, 536870911, 0, 536870911, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 255) } {
-    `v-vstack`(1, st, [`v-text`(2, `default-style`(), `str-cat`("Count: ", `int->str`(`state-count`(s)))), `v-button`(3, `button-style`, "Increment", 1)])
+  let_par {
+    st = `make-style`(
+      -1, -1, 0, 536870911, 0, 536870911, 16, 16, 16, 16, 16, 0, 1,
+      -1, 3, 0, 255
+    ),
+    `button-style` = `make-style`(
+      1536, 704, 0, 536870911, 0, 536870911, 0, 0, 0, 0, 0, 0, 0,
+      -1, 0, 0, 255
+    )
+  } {
+    `v-vstack`(
+      1,
+      st,
+      [
+        `v-text`(
+          2,
+          `default-style`(),
+          `str-cat`("Count: ", `int->str`(`state-count`(s)))
+        ),
+        `v-button`(3, `button-style`, "Increment", 1)
+      ]
+    )
   }
 }
 ```
 
 </details>
 
-**Rendered Swift** (live output of `build/alien-render --lang swift examples/touch/counter.aln`):
+**Rendered Swift** (reformatted output of `build/alien-render --lang swift examples/touch/counter.aln`):
 
 ```swift
 // Generated by alien-render --lang swift
@@ -753,19 +861,29 @@ func update(_ s: State, _ ev: Event) -> Any? {
     return ((evHandlerId(ev) == 1 ? State(count: s.count + 1) : s), nil)
 }
 
-/// Keep widget identities stable so a tap updates the label without remounting.
+/// Keep widget identities stable so a tap updates the label without
+/// remounting.
 func view(_ s: State) -> Any? {
-    let st = makeStyle(-1, -1, 0, 536870911, 0, 536870911, 16, 16, 16, 16, 16, 0, 1, -1, 3, 0, 255)
-    let buttonStyle = makeStyle(1536, 704, 0, 536870911, 0, 536870911, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 255)
+    let st = makeStyle(
+        -1, -1, 0, 536870911, 0, 536870911, 16, 16, 16, 16, 16, 0, 1,
+        -1, 3, 0, 255
+    )
+    let buttonStyle = makeStyle(
+        1536, 704, 0, 536870911, 0, 536870911, 0, 0, 0, 0, 0, 0, 0,
+        -1, 0, 0, 255
+    )
     return vVstack(
         1,
         st,
-        [vText(2, defaultStyle(), "Count: " + String(s.count)), vButton(3, buttonStyle, "Increment", 1)]
+        [
+            vText(2, defaultStyle(), "Count: " + String(s.count)),
+            vButton(3, buttonStyle, "Increment", 1)
+        ]
     )
 }
 ```
 
-**Rendered Kotlin** (live output of `build/alien-render --lang kotlin examples/touch/counter.aln`):
+**Rendered Kotlin** (reformatted output of `build/alien-render --lang kotlin examples/touch/counter.aln`):
 
 ```kotlin
 // Generated by alien-render --lang kotlin
@@ -784,14 +902,17 @@ fun update(s: State, ev: Event): Any? {
     return Pair(if (evHandlerId(ev) == 1L) State(s.count + 1L) else s, null)
 }
 
-// Keep widget identities stable so a tap updates the label without remounting.
+// Keep widget identities stable so a tap updates the label without
+// remounting.
 fun view(s: State): Any? {
     val st = makeStyle(
-        -1L, -1L, 0L, 536870911L, 0L, 536870911L, 16L, 16L, 16L, 16L, 16L, 0L, 1L,
+        -1L, -1L, 0L, 536870911L, 0L, 536870911L,
+        16L, 16L, 16L, 16L, 16L, 0L, 1L,
         -1L, 3L, 0L, 255L
     )
     val buttonStyle = makeStyle(
-        1536L, 704L, 0L, 536870911L, 0L, 536870911L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
+        1536L, 704L, 0L, 536870911L, 0L, 536870911L,
+        0L, 0L, 0L, 0L, 0L, 0L, 0L,
         -1L, 0L, 0L, 255L
     )
     return vVstack(
@@ -849,13 +970,23 @@ It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zer
 **Alien** (pure fixed-timestep accumulator from [`lib/game/core_step.aln`](lib/game/core_step.aln), extracted into Lean 4):
 
 ```lisp
-(def ag-step-count ((accum i64) (dt-us i64) (fixed-dt i64) (max-sub i64)) -> i64
+(def ag-step-count
+    ((accum i64)
+     (dt-us i64)
+     (fixed-dt i64)
+     (max-sub i64))
+    -> i64
   (if (or (fx< accum 0) (fx< dt-us 0) (fx<= fixed-dt 0) (fx<= max-sub 0))
     0
     (let ((raw (fx/ (fx+ accum dt-us) fixed-dt)))
       (if (fx> raw max-sub) max-sub raw))))
 
-(def ag-next-accum ((accum i64) (dt-us i64) (fixed-dt i64) (max-sub i64)) -> i64
+(def ag-next-accum
+    ((accum i64)
+     (dt-us i64)
+     (fixed-dt i64)
+     (max-sub i64))
+    -> i64
   (if (or (fx< accum 0) (fx< dt-us 0) (fx<= fixed-dt 0) (fx<= max-sub 0))
     0
     (let* ((total (fx+ accum dt-us))
@@ -868,28 +999,69 @@ It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zer
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `ag-step-count`(accum: i64, `dt-us`: i64, `fixed-dt`: i64, `max-sub`: i64) -> i64 {
-  if or(`fx<`(accum, 0), `fx<`(`dt-us`, 0), `fx<=`(`fixed-dt`, 0), `fx<=`(`max-sub`, 0)) { 0 } else {
-    let_par { raw = `fx/`(`fx+`(accum, `dt-us`), `fixed-dt`) } { if `fx>`(raw, `max-sub`) { `max-sub` } else { raw } }
+pub fn `ag-step-count`(
+  accum: i64,
+  `dt-us`: i64,
+  `fixed-dt`: i64,
+  `max-sub`: i64
+) -> i64 {
+  if or(
+    `fx<`(accum, 0),
+    `fx<`(`dt-us`, 0),
+    `fx<=`(`fixed-dt`, 0),
+    `fx<=`(`max-sub`, 0)
+  ) {
+    0
+  } else {
+    let_par {
+      raw = `fx/`(`fx+`(accum, `dt-us`), `fixed-dt`)
+    } {
+      if `fx>`(raw, `max-sub`) {
+        `max-sub`
+      } else {
+        raw
+      }
+    }
   }
 }
 
-pub fn `ag-next-accum`(accum: i64, `dt-us`: i64, `fixed-dt`: i64, `max-sub`: i64) -> i64 {
-  if or(`fx<`(accum, 0), `fx<`(`dt-us`, 0), `fx<=`(`fixed-dt`, 0), `fx<=`(`max-sub`, 0)) { 0 } else {
+pub fn `ag-next-accum`(
+  accum: i64,
+  `dt-us`: i64,
+  `fixed-dt`: i64,
+  `max-sub`: i64
+) -> i64 {
+  if or(
+    `fx<`(accum, 0),
+    `fx<`(`dt-us`, 0),
+    `fx<=`(`fixed-dt`, 0),
+    `fx<=`(`max-sub`, 0)
+  ) {
+    0
+  } else {
     let total = `fx+`(accum, `dt-us`);
     let steps = `ag-step-count`(accum, `dt-us`, `fixed-dt`, `max-sub`);
     let rem = `fx-`(total, `fx*`(steps, `fixed-dt`));
-    if `fx>=`(rem, `fixed-dt`) { `fx-`(`fixed-dt`, 1) } else { rem }
+    if `fx>=`(rem, `fixed-dt`) {
+      `fx-`(`fixed-dt`, 1)
+    } else {
+      rem
+    }
   }
 }
 ```
 
 </details>
 
-**Rendered TypeScript** (live output of `build/alien-render --lang typescript`, semantics helpers elided):
+**Rendered TypeScript** (reformatted output of `build/alien-render --lang typescript`, semantics helpers elided):
 
 ```ts
-export function agStepCount(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub: bigint): bigint {
+export function agStepCount(
+  accum: bigint,
+  dtUs: bigint,
+  fixedDt: bigint,
+  maxSub: bigint
+): bigint {
   if (((accum < 0n) || (dtUs < 0n) || (fixedDt <= 0n) || (maxSub <= 0n))) {
     return 0n;
   } else {
@@ -902,7 +1074,12 @@ export function agStepCount(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
   }
 }
 
-export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub: bigint): bigint {
+export function agNextAccum(
+  accum: bigint,
+  dtUs: bigint,
+  fixedDt: bigint,
+  maxSub: bigint
+): bigint {
   if (((accum < 0n) || (dtUs < 0n) || (fixedDt <= 0n) || (maxSub <= 0n))) {
     return 0n;
   } else {
@@ -998,7 +1175,8 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
 (import web.router :as route)
 (import web.html :as html)
 
-;; Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
+;; Renders an XSS-safe HTML greeting (all dynamic text is escaped by
+;; construction).
 (def greet-page ((name str)) -> web/WebResp
   (web/resp-html-safe 200 nil
     (html/html-render-safe
@@ -1008,7 +1186,10 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
 (def handle-hit ((m route/RouteMatch)) -> web/WebResp
   (if (fx= (route/routematch-id m) 1)
     (greet-page "<AlienWeb>")
-    (web/resp-json 200 (cat "{\"id\":\"" (cdr (at (route/routematch-params m) 0)) "\"}"))))
+    (web/resp-json 200
+      (cat "{\"id\":\""
+           (cdr (at (route/routematch-params m) 0))
+           "\"}"))))
 
 ;; Compiles static and typed-parameter routes once at startup.
 (def app-routes () -> (res/Result route/Router web/WebErr)
@@ -1029,27 +1210,48 @@ import web.router as route;
 
 import web.html as html;
 
-/// Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
+/// Renders an XSS-safe HTML greeting (all dynamic text is escaped by
+/// construction).
 pub fn `greet-page`(name: str) -> web::webresp {
-  `web/resp-html-safe`(200, nil, `html/html-render-safe`(`html/h-el`('h1, nil, list(`html/h-text`(cat("Hello, ", name))))))
+  `web/resp-html-safe`(
+    200,
+    nil,
+    `html/html-render-safe`(
+      `html/h-el`('h1, nil, list(`html/h-text`(cat("Hello, ", name))))
+    )
+  )
 }
 
 /// Dispatches matched routes to escaped HTML or a digit-checked JSON API.
 pub fn `handle-hit`(m: route::routematch) -> web::webresp {
-  if `fx=`(`route/routematch-id`(m), 1) { `greet-page`("<AlienWeb>") } else {
-    `web/resp-json`(200, cat("{\"id\":\"", cdr(`route/routematch-params`(m)[0]), "\"}"))
+  if `fx=`(`route/routematch-id`(m), 1) {
+    `greet-page`("<AlienWeb>")
+  } else {
+    `web/resp-json`(
+      200,
+      cat(
+        "{\"id\":\"",
+        cdr(`route/routematch-params`(m)[0]),
+        "\"}"
+      )
+    )
   }
 }
 
 /// Compiles static and typed-parameter routes once at startup.
 pub fn `app-routes`() -> res::result<route::router, web::weberr> {
-  `route/router-build`(list(`route/make-routespec`("GET", "/", 1), `route/make-routespec`("GET", "/api/items/:id<i64>", 2)))
+  `route/router-build`(
+    list(
+      `route/make-routespec`("GET", "/", 1),
+      `route/make-routespec`("GET", "/api/items/:id<i64>", 2)
+    )
+  )
 }
 ```
 
 </details>
 
-**Rendered Python** (live output of `build/alien-render --lang py`, semantics helpers elided):
+**Rendered Python** (reformatted output of `build/alien-render --lang py`, semantics helpers elided):
 
 ```python
 # [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
@@ -1058,12 +1260,15 @@ import web.types as web
 import web.router as route
 import web.html as html
 
-# Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
+# Renders an XSS-safe HTML greeting (all dynamic text is escaped by
+# construction).
 def greet_page(name: str) -> web.Webresp:
     return web.resp_html_safe(
         200,
         None,
-        html.html_render_safe(html.h_el(sym("h1"), None, [html.h_text(("Hello, " + name))]))
+        html.html_render_safe(
+            html.h_el(sym("h1"), None, [html.h_text(("Hello, " + name))])
+        )
     )
 
 # Dispatches matched routes to escaped HTML or a digit-checked JSON API.
@@ -1071,11 +1276,23 @@ def handle_hit(m: route.Routematch) -> web.Webresp:
     if al_num_eq(route.routematch_id(m), 1):
         return greet_page("<AlienWeb>")
     else:
-        return web.resp_json(200, ("{\"id\":\"" + tail(al_at(route.routematch_params(m), 0)) + "\"}"))
+        return web.resp_json(
+            200,
+            (
+                "{\"id\":\"" +
+                tail(al_at(route.routematch_params(m), 0)) +
+                "\"}"
+            )
+        )
 
 # Compiles static and typed-parameter routes once at startup.
 def app_routes() -> res.Result[route.Router, web.Weberr]:
-    return route.router_build([route.make_routespec("GET", "/", 1), route.make_routespec("GET", "/api/items/:id<i64>", 2)])
+    return route.router_build(
+        [
+            route.make_routespec("GET", "/", 1),
+            route.make_routespec("GET", "/api/items/:id<i64>", 2)
+        ]
+    )
 ```
 
 **Deep links:** [Quickstart](docs/web.md#quick-start-http11-json-and-html) · [Typed Routing](docs/web.md#typed-routing-and-canonical-paths) · [Safe HTML](docs/web.md#safe-server-rendered-html) ·
@@ -1106,6 +1323,9 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
     - Load: **1.62x** faster (**2,792** vs `4,526 ms`)
     - 1M gets: **1.24x** faster (`1,379.6` vs `1,714.3 ms`)
     - Peak memory (`VmHWM`): `574` vs `646 MiB`
+    - Active WIP losses:
+      - Index equality: `178.8` vs `172.8 ms`
+      - Scan: `34.2` vs `33.5 ms`
   - **2.9x-9.1x** faster embedded PK lookups than LMDB/SQLite 3.54.1/LevelDB/RocksDB (**55.01 ms** vs `161.59`-`501.83 ms`)
   - **5.8x** faster 1M columnar aggregation than DuckDB (**1.38** vs `7.96 ms`, `6.9x` faster than LMDB)
   - **55x** faster BM25 full-text search than FTS5
@@ -1219,7 +1439,27 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **`ALNR` RPC TPCB (16 clients, `fdatasync`):** AlienDB **14,323 TPS** vs PostgreSQL 17.2 `8,992` (PL/pgSQL) / `8,358` (SQL)
   - **`wasm32` 10k packed load (16 MiB nursery):** AlienDB lite **9.40 ms** (Node) / **8.54 ms** (Bun), `32.6 KiB` gzipped (`10.08x` smaller than `sql.js`)
 
-*Identical datasets, 3- to 9-run medians. Documented losses & verified ceilings: unbuffered single-row 1M load is a documented loss (`1,712.4` vs RocksDB `1,334.8 ms`; `wb_single`, `mmap`, `batch`, and `wb_batch` all win `#1` at `1,052-1,307 ms`), single-txn relational `t2_sync` on shared btrfs is dominated by 2,000 individual `fdatasync` calls (`5,847.2` vs RocksDB `4,830.1` / LevelDB `5,126.2 ms`; 50-txn group commit `gc50` takes `101.7 ms`, while dedicated [`db.wal_fast`](lib/db/wal_fast.aln) `FastSync` beats LevelDB `5,242.6` vs `5,729.8 ms`), 10M pool VmHWM reflects Alien's 2-space copying GC (`158` vs RocksDB `47 MiB` for `27.9 MB` live state), Wasm `single_row` runs 10k separate persistent immutable MVCC transactions vs 1 mutable SQLite transaction, and Wasm WAL reload validates full CRC32C eagerly vs SQLite deferred page open (see the User Guide).*
+**Methodology:** identical datasets, 3- to 9-run medians.
+
+**Documented losses and verified ceilings:**
+
+- **Unbuffered single-row 1M load (documented loss):**
+  - Unbuffered: `1,712.4` vs RocksDB `1,334.8 ms`
+  - `wb_single`, `mmap`, `batch`, and `wb_batch`: all win `#1` at `1,052-1,307 ms`
+- **200k random updates vs RocksDB (`309.3 ms`):**
+  - Single-row write buffer: `308.0 ms`, the only mode that wins
+  - Other modes: `340.1-408.4 ms`
+- **Single-txn relational `t2_sync` on shared btrfs:**
+  - Dominated by 2,000 individual `fdatasync` calls
+  - vs RocksDB: `5,847.2` vs `4,830.1 ms`
+  - vs LevelDB: `5,847.2` vs `5,126.2 ms`
+  - 50-txn group commit (`gc50`): `101.7 ms`
+  - Dedicated [`db.wal_fast`](lib/db/wal_fast.aln) `FastSync` beats LevelDB: `5,242.6` vs `5,729.8 ms`
+- **10M pool peak memory (`VmHWM`):**
+  - `158` vs RocksDB `47 MiB`
+  - Reflects Alien's 2-space copying GC for `27.9 MB` live state
+- **Wasm `single_row`:** runs 10k separate persistent immutable MVCC transactions vs 1 mutable SQLite transaction
+- **Wasm WAL reload:** validates full CRC32C eagerly vs SQLite deferred page open (see the User Guide)
 
 </details>
 
@@ -1242,7 +1482,8 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
 ;; Compiles a 4x-unrolled SIMD filtered-SUM scan + parameterized SQL AST.
 (dsl/defquery-sum-ge q-sum-rich Account "balance")
 
-;; Pure transaction with machine-checked conservation (zero overdrafts or overflow).
+;; Pure transaction with machine-checked conservation (zero overdrafts or
+;; overflow).
 (dsl/deftxn transfer-balance
     ((src i64 (and (>= src 0) (<= src 500000000000000000)))
      (dst i64 (and (>= dst 0) (<= dst 500000000000000000)))
@@ -1360,7 +1601,8 @@ It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2
 (import dw.schema :as s)
 (import dw.query_dsl :as dsl)
 
-;; Compile-time typed columnar table + staged grouped aggregation (-O2 packed loops, 0 SQL parse).
+;; Compile-time typed columnar table + staged grouped aggregation
+;; (-O2 packed loops, 0 SQL parse).
 (dsl/deftable sales-schema "sales"
   (("id" (s/DwI64) nil)
    ("region" (s/DwI32) nil)
@@ -1511,13 +1753,31 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 ```rust
 import os as os;
 
-/// Pure capability-injected AlienOS app (--caps none, zero ambient authority).
+/// Pure capability-injected AlienOS app
+/// (--caps none, zero ambient authority).
 pub fn `read-motd`(ctx: os::appctx) -> os::osprog {
-  let_par { root = `os/os-bag-dir`(ctx, "root"), con = `os/os-bag-console`(ctx, "console") } {
+  let_par {
+    root = `os/os-bag-dir`(ctx, "root"),
+    con = `os/os-bag-console`(ctx, "console")
+  } {
     cond {
       null(root) => `os/os-exit`(1, "missing root DirCap"),
       null(con) => `os/os-exit`(1, "missing ConsoleCap"),
-      t => `os/os-let`(ro(`os/os-attenuate-ro`(root))(f(`os/os-open-at`(ro, "etc/motd", 1)), txt(`os/os-read`(f)), _p(`os/os-println`(con, txt))), `os/os-try`(w(`os/os-write`(f, "tamper")), if `os/osres-ok`(w) { `os/os-exit`(2, "unexpected write on RO handle") } else { `os/os-exit`(0, cat("RO write denied: ", `os/osres-err`(w))) })),
+      t => `os/os-let`(
+        ro(`os/os-attenuate-ro`(root))(
+          f(`os/os-open-at`(ro, "etc/motd", 1)),
+          txt(`os/os-read`(f)),
+          _p(`os/os-println`(con, txt))
+        ),
+        `os/os-try`(
+          w(`os/os-write`(f, "tamper")),
+          if `os/osres-ok`(w) {
+            `os/os-exit`(2, "unexpected write on RO handle")
+          } else {
+            `os/os-exit`(0, cat("RO write denied: ", `os/osres-err`(w)))
+          }
+        )
+      ),
     }
   }
 }
@@ -1525,12 +1785,13 @@ pub fn `read-motd`(ctx: os::appctx) -> os::osprog {
 
 </details>
 
-**Rendered Rust** (`build/alien-render --lang rust`, semantics helper prelude elided):
+**Rendered Rust** (reformatted output of `build/alien-render --lang rust`, semantics helper prelude elided):
 
 ```rust
 use os as os;
 
-/// Pure capability-injected AlienOS app (--caps none, zero ambient authority).
+/// Pure capability-injected AlienOS app
+/// (--caps none, zero ambient authority).
 pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
     let root = os::os_bag_dir(ctx, "root");
     let con = os::os_bag_console(ctx, "console");
@@ -1646,7 +1907,8 @@ Dual-serve `.amlb` / `.aml` / safe HTML5 from one **AlienWeb** or **AlienMVC** h
 On a machine with a prebuilt `build/alien-compiler` (or run `make bootstrap` once on a fresh Linux x86-64 or macOS Apple Silicon host):
 
 ```bash
-make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3 fixed point) + all 17 native tools
+make all          # Build self-hosted alien-compiler
+                  # (Stage-2 == Stage-3 fixed point) + all 17 native tools
 make examples     # Compile & run the 6 core examples
 make test         # Run all 24 test phases + tool self-tests (zero Python)
 make check        # Full gate: test + examples + formal proof verification

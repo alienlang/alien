@@ -8,7 +8,7 @@ This technical appendix holds the complete 64-module inventory, formal Lean 4 & 
 
 ## 2. Module Map
 
-All AlienDB library code lives under `lib/db/` as **64 modules** (`42,248 LOC`; the largest files are `pager.aln` at `1,996 LOC` and `wal.aln` at `1,993 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+All AlienDB library code lives under `lib/db/` as **64 modules** (`41,736 LOC`; the largest files are `acr_dist_alnr_node.aln` at `1,982 LOC` and `pager.aln` at `1,981 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
 - **Strict build & format gate (`64/64 PASS`):** every module builds under `--strict-types -O2` and passes `alien-fmt --check`:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
@@ -19,7 +19,7 @@ All AlienDB library code lives under `lib/db/` as **64 modules** (`42,248 LOC`; 
 
 AlienDB splits its 64 modules into two strict profiles so nothing outside the core is linked unless your program imports it:
 
-- **Core / lite** (27 modules, 18,536 LOC)
+- **Core / lite** (27 modules, 17,814 LOC)
   - **Engine & AQL:** `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`
   - **Storage & pager:** `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
   - **Embedding & network:** `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv`
@@ -254,7 +254,9 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 
 - **Durable OLTP:** `14,323 TPS` durable TPCB with `fsync` (`1.6x-1.7x` PostgreSQL 17.2 across all `8` configs)
 - **Distributed `ALNR`:** `262.9k` 8-shard async ops/s and `6,330` `fsync` 2PC transfers/s (`4,604` on 2x3 quorum, quiet-window baseline)
-- **10M bulk ingest:** `1.62x` faster than LMDB (no-WAL `mmap`, `7/7` sweep) and `2.80x` faster than RocksDB (WAL-logged pool)
+- **10M bulk ingest:**
+  - `1.62x` faster than LMDB (no-WAL `mmap`; that mode trails LMDB on index equality and scan)
+  - `2.80x` faster than RocksDB (WAL-logged pool)
 - **Live Zero-ETL HTAP:** `202.8x` faster incremental delta apply vs stock rebuild (`331 us` apply, `1.46 ms` E2E; `1.10 ms` 4-shard 50k)
 
 </blockquote>
@@ -511,22 +513,92 @@ AlienGraph rows use the native `db.graph` API (`db.graph_sql` renders AlienGraph
 
 ### Larger-than-RAM Pager & Online Vacuum vs RocksDB, LMDB & SQLite3
 
-Measured with `bench/db/bench_10m_pager.aln` vs `bench/db/bench_10m_oss.cpp` and `bench/db/bench_pager_alndb.aln` vs `bench/db/bench_pager_oss.cpp` ([`results_pager_w11.json`](../bench/db/results/results_pager_w11.json), ms) on a shared 192-vCPU x86-64 VM (load average `39.9` to `71.2`).
+All timings are in ms, on a shared x86-64 VM, from [`results_pager_w11.json`](../bench/db/results/results_pager_w11.json):
 
-Every 10M Alien run verifies all four read checksums against closed forms and re-checks 1,000 reopened rows, and OSS checksums match identically. RocksDB runs with `sync=false` WAL writes, LMDB runs with `MDB_NOSYNC | MDB_NOMETASYNC`, and checkpoints (`Flush` / `mdb_env_sync(force)`) are timed separately:
+- **Harnesses:**
+  - 10M rows: `bench/db/bench_10m_pager.aln` vs `bench/db/bench_10m_oss.cpp`
+  - 1M rows: `bench/db/bench_pager_alndb.aln` vs `bench/db/bench_pager_oss.cpp`
+- **Sampling:** medians of 5 runs per engine, with AlienDB and OSS processes interleaved.
+- **Host load:**
+  - The timings below have no load reading of their own. The file reports a load of about 45 under an earlier campaign label.
+  - Its `39.9` to `71.2` load range belongs to separate, earlier campaigns.
+- **Checks:**
+  - Every 10M Alien run verifies all four read checksums against closed forms and re-checks 1,000 reopened rows.
+  - OSS checksums match identically.
+- **Durability settings:**
+  - RocksDB runs with `sync=false` WAL writes.
+  - LMDB runs with `MDB_NOSYNC | MDB_NOMETASYNC`.
+  - Checkpoints (`Flush` / `mdb_env_sync(force)`) are timed separately.
 
-- **10M rows, no-WAL inline `mmap` vs LMDB 0.9.33 (median of 5 interleaved runs):**
-  - **Load 10M:** **2,791.6 ms** vs LMDB `4,526.1 ms` (**1.62x**, `7/7` sweep).
-  - **Load + `fdatasync` checkpoint:** **2,943.9 ms** vs `4,560.1 ms` (**1.55x**).
-  - **Reads & memory:** Get 1M **1,379.6 ms** (vs `1,714.3`), Index Eq **178.8 ms** (`156.6 ms` WAL-logged inline `mmap`, vs `172.8`), Index Range **21.9 ms** (vs `28.9`), Scan **34.2 ms** (`31.6 ms` WAL-logged inline `mmap`, vs `33.5`), VmHWM **574 MiB** (vs `646 MiB`).
-- **10M rows, WAL-logged 16 MiB pool vs RocksDB 9.7.3 (median of 5 interleaved runs):**
-  - **Load 10M:** **5,196.8 ms** vs RocksDB `14,568.8 ms` (**2.80x**; WAL-logged inline `mmap` **4,530.1 ms** = **3.22x**).
-  - **Reads:** Get 1M **12,815.3 ms** (vs `15,455.2`; inline `mmap` **1,390.2 ms**), Index Eq **1,360.7 ms** (vs `6,674.7`), Index Range **60.6 ms** (vs `201.0`), Scan **56.7 ms** (vs `226.0`); RocksDB keeps a smaller VmHWM (`47` vs `158 MiB` pool / `594 MiB` mmap).
-- **10M instruction profile:** `26.82 G` user instructions for no-WAL load and `30.23 G` with WAL.
-- **1M scattered keys, 16 MiB pool:** write-buffered single-row load hits **1,062.4 ms** and `mmap` hits **1,052.0 ms** (vs RocksDB `1,334.8 ms`, SQLite3 `2,917.6 ms`, LMDB `3,328.8 ms`), with `mmap` 1M gets **542.0 ms** (vs LMDB `1,098.4 ms`) and `wb-single` 200k random updates **308.0 ms** (vs RocksDB `309.3 ms`).
-- **Clustered single puts (`pager_gap`) & larger-than-pool scaling (`--run scale`, 16 MiB pool):**
-  - `pager_gap` cuts 1M clustered single puts across 64 interleaved ascending streams from `7.39 G` to `6.68 G` user instructions (**9.6%**).
-  - 2M rows (`2.2x` pool): load `5.63 s` (`355k puts/s`), get `1.87 s` (`535k gets/s`), scan `32.1 ms`, update `947 ms`. 5M rows (`5.5x` pool): `22,606` pages, `2.58 s` 1M gets, `44.8 ms` scan (`fd 3->3, err=0`).
+**10M rows, no-WAL inline `mmap` vs LMDB 0.9.33**
+
+- **Leads on 5 of 7 medians:**
+  - Load 10M: **2,791.6 ms** vs `4,526.1 ms` (**1.62x**)
+  - Load + `fdatasync` checkpoint: **2,943.9 ms** vs `4,560.1 ms` (**1.55x**)
+  - Get 1M: **1,379.6 ms** vs `1,714.3 ms`
+  - Index Range: **21.9 ms** vs `28.9 ms`
+  - VmHWM: **574 MiB** vs `646 MiB`
+- **Active WIP losses:**
+  - Index Eq: `178.8` vs `172.8 ms` (`3.4%` slower)
+  - Scan: `34.2` vs `33.5 ms` (`2.1%` slower)
+  - Checkpoint alone (outside the 7 medians): `156.5` vs `89.3 ms`
+
+**10M rows, WAL-logged inline `mmap` vs LMDB 0.9.33**
+
+- **Leads on all four reads and VmHWM:**
+  - Get 1M: **1,390.2 ms** vs `1,714.3 ms`
+  - Index Eq: **156.6 ms** vs `172.8 ms`
+  - Index Range: **21.9 ms** vs `28.9 ms`
+  - Scan: **31.6 ms** vs `33.5 ms`
+  - VmHWM: **594 MiB** vs `646 MiB`
+- **Active WIP losses:**
+  - Load: `4,530.1` vs `4,526.1 ms`
+  - Load + ckpt: `4,629.5` vs `4,560.1 ms`
+- **No single mode sweeps LMDB:** the results file's all-win LMDB verdict holds only when the better mode is taken per metric.
+
+**10M rows, WAL-logged 16 MiB pool vs RocksDB 9.7.3**
+
+- **Load 10M:**
+  - Pool: **5,196.8 ms** vs `14,568.8 ms` (**2.80x**)
+  - WAL-logged inline `mmap`: **4,530.1 ms** vs `14,568.8 ms` (**3.22x**)
+- **Get 1M:**
+  - Pool: **12,815.3 ms** vs `15,455.2 ms`
+  - WAL-logged inline `mmap`: **1,390.2 ms** vs `15,455.2 ms`
+- **Index Eq (pool):** **1,360.7 ms** vs `6,674.7 ms`
+- **Index Range (pool):** **60.6 ms** vs `201.0 ms`
+- **Scan (pool):** **56.7 ms** vs `226.0 ms`
+- **VmHWM (loss):**
+  - Pool: `158` vs `47 MiB`
+  - WAL-logged inline `mmap`: `594` vs `47 MiB`
+
+**1M scattered keys, 16 MiB pool**
+
+- **Single-row load:**
+  - AlienDB write-buffered: **1,062.4 ms**
+  - AlienDB `mmap`: **1,052.0 ms**
+  - RocksDB: `1,334.8 ms`
+  - SQLite3: `2,917.6 ms`
+  - LMDB: `3,328.8 ms`
+- **1M gets:** `mmap` **542.0 ms** vs LMDB `1,098.4 ms`
+- **200k random updates vs RocksDB (`309.3 ms`):**
+  - `wb-single`: **308.0 ms**, a `0.4%` gap with overlapping runs
+  - The other four Alien modes (Active WIP losses): `340.1-408.4 ms`
+
+**Instruction counts, scaling and vacuum**
+
+- **10M instruction profile** (from a separate, earlier load-only profile, not remeasured with the timings above):
+  - No-WAL load: `26.82 G` user instructions
+  - WAL-logged load: `30.23 G` user instructions
+- **Clustered single puts (`pager_gap`):** 1M puts across 64 interleaved ascending streams drop from `7.39 G` to `6.68 G` user instructions (**9.6%**).
+- **Larger-than-pool scaling (`--run scale`, 16 MiB pool; these figures are not in the results file):**
+  - **2M rows (`2.2x` pool):**
+    - Load: `5.63 s` (`355k puts/s`)
+    - Get: `1.87 s` (`535k gets/s`)
+    - Scan: `32.1 ms`
+    - Update: `947 ms`
+  - **5M rows (`5.5x` pool, `22,606` pages, `fd 3->3, err=0`):**
+    - 1M gets: `2.58 s`
+    - Scan: `44.8 ms`
 - **Online vacuum (`db.pager_vacuum`):** a 50,000-row inline table with 80% of its rows deleted compacts from `2,478,080 B` to **`528,384 B`** (**78.7%** smaller, **4.69x**) with full row, index, and scan parity (`tests/db/storage/w14_pager_vacuum_test.aln`).
 
 <details>
@@ -1242,16 +1314,27 @@ Measured with `bench/db/bench_htap_dw_delta_w13.aln` ([`results_htap_dw_delta_w1
 
 ### Current Ceilings & Known Limits
 
-- **No-WAL durability:** 10M no-WAL `mmap` bulk ingest sweeps LMDB 7/7 (`2,792` vs `4,526 ms`, `574` vs `646 MiB` VmHWM) but is durable only at checkpoints (matching LMDB `MDB_NOSYNC`); acknowledged transactions require WAL-logged modes.
-- **Pager reads, unbuffered load & copying-GC memory:**
-  - Unbuffered `single_load1M` (`1,712.4` vs RocksDB `1,334.8 ms`) is a documented loss (not a verified
-    ceiling): process-wide `strace -c` totals on the isolated `single_load1M` run measure `17` `fdatasync`
-    (`17.8 ms`), `4,632` `pwrite64` (`30.95 ms`), `108` `io_uring_enter` (`33.1 ms`), and `5` `fsync`
-    (`231.3 ms`, of which `4` `fsync` calls occur outside the timed load; total syscalls `336.6 ms`),
-    leaving the residual gap unattributed. Within the same 16 MiB pool budget, `wb_single` (`1,062.4 ms`),
-    `batch` (`1,223.7 ms`), `wb_batch`, and `mmap` all win `#1` over RocksDB (`1,052-1,307 ms` load, `308.0`
-    vs `309.3 ms` `update200k`).
-  - 10M pool VmHWM (`158 MiB` vs RocksDB `47 MiB`) reflects Alien's 2-space copying GC reserving `2 x 64 MiB` (`128 MiB` `RssAnon`) once `27.9 MB` of live state crosses 50% of the 32 MiB semispace (`--gc-stats`).
+- **10M no-WAL `mmap` bulk ingest vs LMDB:**
+  - Load (win): `2,792` vs `4,526 ms`
+  - VmHWM (win): `574` vs `646 MiB`
+  - Index equality (Active WIP loss): `178.8` vs `172.8 ms`
+  - Scan (Active WIP loss): `34.2` vs `33.5 ms`
+  - Durability: durable only at checkpoints (matching LMDB `MDB_NOSYNC`); acknowledged transactions require WAL-logged modes.
+- **Unbuffered single-row 1M load (`single_load1M`):**
+  - `1,712.4` vs RocksDB `1,334.8 ms`: a documented loss, not a verified ceiling.
+  - Process-wide `strace -c` totals on the isolated run (`336.6 ms` across all syscalls):
+    - `fdatasync`: `17` calls, `17.8 ms`
+    - `pwrite64`: `4,632` calls, `30.95 ms`
+    - `io_uring_enter`: `108` calls, `33.1 ms`
+    - `fsync`: `5` calls, `231.3 ms` (`4` of the calls occur outside the timed load)
+  - The residual gap is unattributed.
+- **Other 1M write modes vs RocksDB (same 16 MiB pool budget):**
+  - Load (`1,334.8 ms`): `wb_single` (`1,062.4 ms`), `batch` (`1,223.7 ms`), `wb_batch`, and `mmap` all win, at `1,052-1,307 ms`.
+  - `update200k` (`309.3 ms`): only `wb_single` edges it, at `308.0 ms`.
+  - `update200k`, all other modes: trail at `340.1-408.4 ms`.
+- **10M pool VmHWM and copying GC:**
+  - `158 MiB` vs RocksDB `47 MiB`.
+  - Reflects Alien's 2-space copying GC reserving `2 x 64 MiB` (`128 MiB` `RssAnon`) once `27.9 MB` of live state crosses 50% of the 32 MiB semispace (`--gc-stats`).
 - **Relational `SIGKILL`-safe WAL commits:** LevelDB 1.23 `sync=false` (`2.612 ms`) leads relational `WalSyncUnbuffered` (`4.771 ms`); for dense fixed-width integer KV tables, `wal_fast` achieves **2/2 matched-durability `#1` wins** (`FastUnbuffered` `1.847` vs `2.612 ms` = `1.41x` `SIGKILL`-safe; `FastSync` `5,242.6` vs `5,729.8 ms` = `1.09x` power-loss durable), while opt-in `FastBuffered` (`0.295 ms` = `8.85x`, 32 KiB userspace buffer, NOT `SIGKILL`-safe) is reported separately.
 - **Edge WebAssembly (`wasm32`):**
   - `build_10k_single_row_ms` runs 10,000 separate persistent immutable MVCC transactions (passing only the latest root forward, incurring per-commit persistent HAMT + AVL path-copy allocations) vs `sql.js` mutating 1 B-tree in place inside 1 single `BEGIN...COMMIT` transaction (mismatched transaction granularity, not an unavoidable MVCC ceiling).

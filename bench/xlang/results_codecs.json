@@ -1,31 +1,31 @@
 {
   "cpu": "AMD EPYC-Genoa Processor",
-  "cpu_affinity": "78",
+  "cpu_affinity": "22",
   "reps": 9,
   "schema": 1,
   "timing_method": "wait4",
-  "uptime_end": "22:14:06 up 20 days,  4:18,  6 users,  load average: 10.83, 12.24, 12.04",
-  "uptime_start": "22:13:54 up 20 days,  4:18,  6 users,  load average: 10.88, 12.29, 12.05",
+  "uptime_end": "10:12:56 up 20 days, 16:17,  6 users,  load average: 9.05, 11.24, 12.76",
+  "uptime_start": "10:12:44 up 20 days, 16:17,  6 users,  load average: 9.70, 11.43, 12.84",
   "workloads": [
     {
       "arms": [
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 2468,
+          "cpu_us": 2461,
           "max_rss_kib": 2656,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 2610142
+          "wall_ns": 2645914
         },
         {
           "arm": "libzstd",
           "compressed_bytes": 0,
-          "cpu_us": 2736,
-          "max_rss_kib": 3996,
+          "cpu_us": 2777,
+          "max_rss_kib": 4000,
           "runs": 9,
           "version": "1.5.5",
-          "wall_ns": 2983126
+          "wall_ns": 2964947
         }
       ],
       "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
@@ -55,20 +55,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 10752,
-          "max_rss_kib": 22576,
+          "cpu_us": 6533,
+          "max_rss_kib": 10624,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 11174096
+          "wall_ns": 6762864
         },
         {
           "arm": "libzstd",
           "compressed_bytes": 0,
-          "cpu_us": 6634,
-          "max_rss_kib": 11964,
+          "cpu_us": 6767,
+          "max_rss_kib": 11968,
           "runs": 9,
           "version": "1.5.5",
-          "wall_ns": 6906115
+          "wall_ns": 7024431
         }
       ],
       "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
@@ -98,20 +98,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 4205,
+          "cpu_us": 3993,
           "max_rss_kib": 3984,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 4392039
+          "wall_ns": 4147796
         },
         {
           "arm": "libzstd",
           "compressed_bytes": 0,
-          "cpu_us": 4025,
-          "max_rss_kib": 5324,
+          "cpu_us": 4242,
+          "max_rss_kib": 5328,
           "runs": 9,
           "version": "1.5.5",
-          "wall_ns": 4288052
+          "wall_ns": 4537687
         }
       ],
       "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
@@ -141,20 +141,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 2239,
+          "cpu_us": 2318,
           "max_rss_kib": 2656,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 2426424
+          "wall_ns": 2442926
         },
         {
           "arm": "libzstd",
           "compressed_bytes": 0,
-          "cpu_us": 2610,
-          "max_rss_kib": 3996,
+          "cpu_us": 2697,
+          "max_rss_kib": 4000,
           "runs": 9,
           "version": "1.5.5",
-          "wall_ns": 2823024
+          "wall_ns": 2902722
         }
       ],
       "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
@@ -184,20 +184,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 10286,
-          "max_rss_kib": 22576,
+          "cpu_us": 6266,
+          "max_rss_kib": 10624,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 10601800
+          "wall_ns": 6694421
         },
         {
           "arm": "libzstd",
           "compressed_bytes": 0,
-          "cpu_us": 6541,
-          "max_rss_kib": 11964,
+          "cpu_us": 6383,
+          "max_rss_kib": 11968,
           "runs": 9,
           "version": "1.5.5",
-          "wall_ns": 6791923
+          "wall_ns": 6633559
         }
       ],
       "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
@@ -227,20 +227,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 4321,
+          "cpu_us": 3785,
           "max_rss_kib": 3984,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 4647145
+          "wall_ns": 4022968
         },
         {
           "arm": "libzstd",
           "compressed_bytes": 0,
-          "cpu_us": 4158,
-          "max_rss_kib": 5324,
+          "cpu_us": 4117,
+          "max_rss_kib": 5328,
           "runs": 9,
           "version": "1.5.5",
-          "wall_ns": 4366660
+          "wall_ns": 4299527
         }
       ],
       "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
@@ -270,20 +270,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 2440,
+          "cpu_us": 2259,
           "max_rss_kib": 2656,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 2588568
+          "wall_ns": 2437838
         },
         {
           "arm": "libzstd",
           "compressed_bytes": 0,
-          "cpu_us": 2750,
-          "max_rss_kib": 3996,
+          "cpu_us": 2605,
+          "max_rss_kib": 4000,
           "runs": 9,
           "version": "1.5.5",
-          "wall_ns": 3072902
+          "wall_ns": 2741800
         }
       ],
       "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
@@ -313,20 +313,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 10329,
-          "max_rss_kib": 22576,
+          "cpu_us": 6478,
+          "max_rss_kib": 10624,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 11044880
+          "wall_ns": 6775513
         },
         {
           "arm": "libzstd",
           "compressed_bytes": 0,
-          "cpu_us": 6686,
-          "max_rss_kib": 11964,
+          "cpu_us": 6288,
+          "max_rss_kib": 11968,
           "runs": 9,
           "version": "1.5.5",
-          "wall_ns": 6977604
+          "wall_ns": 6532435
         }
       ],
       "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
@@ -356,20 +356,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 4654,
+          "cpu_us": 4174,
           "max_rss_kib": 2656,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 4981170
+          "wall_ns": 4379979
         },
         {
           "arm": "libzstd",
           "compressed_bytes": 0,
-          "cpu_us": 5142,
-          "max_rss_kib": 3996,
+          "cpu_us": 5047,
+          "max_rss_kib": 4000,
           "runs": 9,
           "version": "1.5.5",
-          "wall_ns": 5421237
+          "wall_ns": 5286820
         }
       ],
       "encoder": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
@@ -399,20 +399,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 2190,
+          "cpu_us": 2432,
           "max_rss_kib": 2656,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 2334113
+          "wall_ns": 2611031
         },
         {
           "arm": "liblz4",
           "compressed_bytes": 0,
-          "cpu_us": 2451,
-          "max_rss_kib": 3984,
+          "cpu_us": 2481,
+          "max_rss_kib": 3992,
           "runs": 9,
           "version": "1.9.3",
-          "wall_ns": 2697903
+          "wall_ns": 2656079
         }
       ],
       "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
@@ -442,20 +442,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 7186,
+          "cpu_us": 7171,
           "max_rss_kib": 10624,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 7499723
+          "wall_ns": 7906625
         },
         {
           "arm": "liblz4",
           "compressed_bytes": 0,
-          "cpu_us": 7101,
-          "max_rss_kib": 11952,
+          "cpu_us": 7102,
+          "max_rss_kib": 11960,
           "runs": 9,
           "version": "1.9.3",
-          "wall_ns": 7423267
+          "wall_ns": 7439398
         }
       ],
       "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
@@ -485,20 +485,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 2608,
+          "cpu_us": 2439,
           "max_rss_kib": 3984,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 2920262
+          "wall_ns": 2594497
         },
         {
           "arm": "liblz4",
           "compressed_bytes": 0,
-          "cpu_us": 2866,
-          "max_rss_kib": 5312,
+          "cpu_us": 2938,
+          "max_rss_kib": 5320,
           "runs": 9,
           "version": "1.9.3",
-          "wall_ns": 3028604
+          "wall_ns": 3190938
         }
       ],
       "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
@@ -528,20 +528,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 2354,
+          "cpu_us": 2719,
           "max_rss_kib": 2656,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 2505513
+          "wall_ns": 2971215
         },
         {
           "arm": "liblz4",
           "compressed_bytes": 0,
-          "cpu_us": 2625,
-          "max_rss_kib": 3984,
+          "cpu_us": 3016,
+          "max_rss_kib": 3992,
           "runs": 9,
           "version": "1.9.3",
-          "wall_ns": 2768651
+          "wall_ns": 3225050
         }
       ],
       "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
@@ -571,20 +571,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 7088,
+          "cpu_us": 7215,
           "max_rss_kib": 10624,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 7438220
+          "wall_ns": 7633591
         },
         {
           "arm": "liblz4",
           "compressed_bytes": 0,
-          "cpu_us": 7191,
-          "max_rss_kib": 11952,
+          "cpu_us": 7260,
+          "max_rss_kib": 11960,
           "runs": 9,
           "version": "1.9.3",
-          "wall_ns": 7439522
+          "wall_ns": 7722267
         }
       ],
       "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",
@@ -614,20 +614,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 3331,
+          "cpu_us": 3242,
           "max_rss_kib": 3984,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 3569204
+          "wall_ns": 3426195
         },
         {
           "arm": "liblz4",
           "compressed_bytes": 0,
-          "cpu_us": 3539,
-          "max_rss_kib": 5312,
+          "cpu_us": 3556,
+          "max_rss_kib": 5320,
           "runs": 9,
           "version": "1.9.3",
-          "wall_ns": 3878582
+          "wall_ns": 3731427
         }
       ],
       "encoder": "*** LZ4 command line interface 64-bits v1.9.3, by Yann Collet ***",

@@ -106,7 +106,13 @@ bench/media/run.aln --self-test                           # offline parser check
   - The one exception is the throwaway sanitizer probe that checks whether a compiler links AddressSanitizer.
   - `source` names the trees of the timed rows, and of every oracle group without a `lib_tree` of its own.
 - **Refreshed groups:** a presubmit mutant group may be rerun apart from the timed rows, today `png-mutants`.
-  - Only that group's records and tallies are replaced; the quiet-host timed rows and their `source` stay as measured.
+  - Only that group's records and tallies are replaced; the timed rows and their `source` stay as measured.
+  - The `png-mutants` refresh replaced 15 of 2,000 inputs. Alien and libpng gave each replacement the same outcome as its predecessor.
+  - Wuffs rejects 10 replacements whose predecessors it accepted. These are different streams, not a change in behavior on the same inputs.
+    - Compared: 81, down from 86.
+    - Split: 174, up from 164.
+    - Excluded by layout: 189, down from 190.
+    - Excluded by tRNS: 28, down from 32.
   - The group names the library tree it ran as its own `lib_tree`.
   - `gen_charts.aln` pins that tree beside the group's set and outcome digests; re-pin all three together.
   - The recorded binary digests, stamps, and telemetry describe the original job, not the refresh run.
@@ -153,7 +159,7 @@ bench/media/run.aln --self-test                           # offline parser check
 
 ## Oracle job
 
-- **Inputs:** the 34 divergence fixtures, the 11 scored decode fixtures, the acceptance and report-only sets, and the presubmit mutants.
+- **Inputs:** the 35 divergence fixtures (26 PNG, 9 WebP), the 11 scored decode fixtures, the acceptance and report-only sets, and the presubmit mutants.
   - One divergence fixture is a verbatim presubmit mutant, listed as a `verbatim` line in the manifest.
   - The manifest must list exactly the files of `divergences/`, once each, and every declared class needs a fixture of its codec.
   - The Section 9.2 acceptance set: one stored block per row, a sync flush per row, empty stored blocks, a 1x1 image with 1 MiB of IDAT.

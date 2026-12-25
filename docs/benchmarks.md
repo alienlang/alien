@@ -2320,29 +2320,42 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest eligible native rival per workload: **2.143x** suite geomean (**2.179x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workload medians. See [the three median losses, DNS uncertainty and mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
-    - [CSV](../bench/xlang/README.md#core-workloads): `0.991x` vs C, including startup (Active WIP).
-    - [WebSocket](../bench/h2_ws/README.md): `0.990x` vs Rust by wall time, with overlapping ranges (Active WIP).
+  - Fastest eligible native rival per workload: **2.144x** across suites.
+    - Alien leads on `34/34` suite averages and `159/161` workload medians.
+    - Equal-weight geometric mean across workloads: `2.178x`.
+    - [Zstandard, 64 KiB pages](../bench/zstd/README.md): `0.9945x` vs C with a reused buffer (Active WIP).
+    - [Comparison limits](why-alien-is-fast.md#core-benchmark-gaps) include TSDB runs with different core counts.
+    - [CSV](../bench/xlang/README.md#core-workloads): `1.236x` vs C including startup, up from `0.991x`.
+    - [WebSocket](../bench/h2_ws/README.md): `1.049x` vs Rust by wall time. The timing ranges overlap (Active WIP).
     - [Eight-core sparse matrix-vector multiplication](../bench/scicomp/README.md): `0.820x` vs C with OpenMP (Active WIP).
-    - [Network and archive round trips](../bench/netarch/README.md): Alien leads on all six medians, but DNS beats C in only three of nine paired rounds (Active WIP).
-  - C and native command-line tools: **2.196x** (`34/34` suites, `147/149` workload medians, `2.237x` workload geomean).
+    - [Network and archive round trips](../bench/netarch/README.md): Alien leads on all six medians, but DNS ranges overlap despite eight wins in nine paired rounds against C (Active WIP).
+  - C and native command-line tools: **2.196x** across suites.
+    - Alien leads on `34/34` suite averages and `147/149` workload medians.
+    - Equal-weight geometric mean across workloads: `2.231x`.
     - The C group includes the [Bzip2 and XZ command-line tools](../bench/bzip2_xz/README.md). The [query suite](../bench/query/README.md) scores `2.105x` with exact hashes and `2.058x` when the faster valid GNU diff patch on `diff-20pct` is included.
-  - Rust `-O`: **2.322x** (`20/20` suites, `86/87` workloads, `2.486x` workload geomean).
-  - Go: **4.064x** (`32/32` suites, `140/140` workloads, `4.284x` workload geomean).
-  - Node V8: **12.446x** (`30/30` suites, `126/126` workloads, `13.066x` workload geomean).
+  - Rust `-O`: **2.340x** across suites.
+    - Alien leads on `20/20` suite averages and `87/87` workload medians.
+    - Equal-weight geometric mean across workloads: `2.508x`.
+  - Go: **4.100x** across suites.
+    - Alien leads on `32/32` suite averages and `140/140` workload medians.
+    - Equal-weight geometric mean across workloads: `4.311x`.
+  - Node V8: **12.446x** across suites.
+    - Alien leads on `30/30` suite averages and `126/126` workload medians.
+    - Equal-weight geometric mean across workloads: `13.068x`.
     - The Wasm component uses wall time, including Node startup. It does not measure steady-state execution alone.
-  - Python and its libraries: **20.828x** across suites.
-    - Alien leads on `35/35` suite averages and `156/159` raw workload medians. The workload geometric mean is `15.550x`.
+  - Python and its libraries: **20.891x** across suites.
+    - Alien leads on `35/35` suite averages and `156/159` workload medians.
+    - Equal-weight geometric mean across workloads: `15.572x`.
     - In [FFT and linear algebra](../bench/linalg_fft/README.md), Alien leads NumPy cleanly on `7/11` workloads. All four dense GEMMs remain Active WIP against OpenBLAS, including `gemm_256_8c`, a narrow lead treated as parity.
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
   - Image codecs: **1.43x** in the [stdlib summary](../bench/stdlib_summary.json) across 23 [exploratory rows](../bench/media/results.json). The [media guide](../bench/media/README.md) reports its matched-arm comparison separately.
   - `libyuv`: **1.24x** across five 1080p camera stages.
   - `JUCE 8.0.6`: **1.73x** across four M4 Pro audio graphs.
-  - [ICU 67.1](../bench/xlang/README.md#unicode-rows): **2.55x** across six Unicode workloads.
+  - [ICU 67.1](../bench/xlang/README.md#unicode-rows): **2.76x** across six Unicode workloads.
   - [Frame decoding](../bench/xlang/README.md#frame-decode-results) includes process startup and is separate from the standard library aggregate:
-    - LZ4: **1.061x** vs `liblz4`, with JSON near parity (Active WIP).
-    - Zstandard: **0.902x** vs `libzstd`, trailing on all three JSON inputs and two binary inputs (Active WIP).
+    - LZ4: **1.059x** vs `liblz4`. Level 1 JSON trailed and level 12 JSON was near parity (Active WIP).
+    - Zstandard: **1.086x** vs `libzstd`. JSON trailed at levels 3 and 19 (Active WIP).
 
 - **Certified CDCL SAT
   ([`bench/sat/`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md),
@@ -2351,26 +2364,30 @@ the 112 scientific and engineering suites live in
   1.99.1, Go 1.27.3, Node.js v24.19.0, Python 3.14.10; pinned CPU 59, 9 interleaved rounds, every model and
   UNSAT DRAT proof certified): **93.47 ms** total (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** Rust
   `113.64 ms`, **1.48x** Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`).
-- **[Pure-Alien WebAssembly interpreter](../bench/wasm/README.md):** These [seven workloads](../bench/wasm/results.json) exercise specialized loop and recursion paths on CPU 104 over 11 rotated rounds.
-  - Node V8: Alien leads on all seven medians, including `float` (`1.803x` in process).
-    - In process: **4.093x** geometric mean.
-    - Wall time including startup: **34.100x** geometric mean.
-  - wazero v1.10.1: Alien leads on all six supported workloads (`2.900x` in process, `3.535x` wall). The engine does not support `return_call`.
+- **[Pure-Alien WebAssembly interpreter](../bench/wasm/README.md):** These [seven workloads](../bench/wasm/results.json) exercise specialized loop and recursion paths on CPU 112 over 11 rotated rounds.
+  - Node V8: Alien leads on all seven medians, including `float` (`1.809x` in process).
+    - In process: **3.848x** geometric mean.
+    - Wall time including startup: **35.285x** geometric mean.
+  - wazero v1.10.1: Alien leads on all six supported workloads. The engine does not support `return_call`.
+    - In process: **2.985x** geometric mean.
+    - Wall time including startup: **3.672x** geometric mean.
   - Native C runs six kernels faster in process without a Wasm engine.
-- **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** Alien has the faster in-process median on all nine workloads against `libzstd` 1.5.5 at [`35e30cb8c5`](https://github.com/alienlang/alien/commit/35e30cb8c5c250ab4c3e6a8e7ab20df3b97c93e8). The `pages_64k_l3_nocheck` ranges overlap, so that row remains Active WIP. This is one pinned capture on a shared host.
-  - Faster C arm per workload: **1.123x** geometric mean.
-  - Reused output buffer (`dctx`): **1.124x** geometric mean.
-  - Fresh output buffer per chunk (`alloc`): **1.126x** geometric mean.
-  - Throughput and speed relative to the faster C arm on each workload:
-    - `source_l3_nocheck`: **4,063.3 MB/s** (`1.0927x`).
-    - `source_l3_check`: **3,195.3 MB/s** (`1.1393x`).
-    - `source_l9_nocheck`: **4,943.6 MB/s** (`1.1106x`).
-    - `json_l3_nocheck`: **2,572.1 MB/s** (`1.0422x`).
-    - `int64_col_l3_nocheck`: **911.2 MB/s** (`1.3687x`).
-    - `huff_heavy_l1_nocheck`: **1,421.5 MB/s** (`1.1366x`).
-    - `match_heavy_l3_nocheck`: **12,685.8 MB/s** (`1.1664x`).
-    - `pages_64k_l3_nocheck`: **2,308.1 MB/s** (`1.0121x`, near parity, Active WIP).
-    - `dict_4k_l3_nocheck`: **1,437.0 MB/s** (`1.0693x`).
+- **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** Alien has the faster in-process median on eight of nine workloads against `libzstd` 1.5.5 at [`b64d66d192`](https://github.com/alienlang/alien/commit/b64d66d19270f259223b36dd0ad72f732b60d1e6). It trails on `pages_64k_l3_nocheck` (Active WIP). This is one pinned capture on a shared host.
+  - Faster C arm per workload: **1.103x** geometric mean.
+  - Reused output buffer (`dctx`): **1.104x** geometric mean.
+  - Fresh output buffer per chunk (`alloc`): **1.106x** geometric mean.
+  - Six leads have no sample overlap with either C arm. The `source_l3_nocheck` and `json_l3_nocheck` ranges overlap, so those leads remain Active WIP.
+  - In `source_l3_nocheck`, all three arms ran about 1.5x slower in the first three of seven rounds. Every sample is retained.
+  - Speed relative to the faster C arm on each workload, with Alien throughput:
+    - `source_l3_nocheck`: **1.0772x** (`4,001.3 MB/s`, overlapping ranges, Active WIP).
+    - `source_l3_check`: **1.1226x** (`3,152.5 MB/s`).
+    - `source_l9_nocheck`: **1.0508x** (`4,727.7 MB/s`).
+    - `json_l3_nocheck`: **1.0388x** (`2,524.4 MB/s`, overlapping ranges, Active WIP).
+    - `int64_col_l3_nocheck`: **1.3476x** (`900.8 MB/s`).
+    - `huff_heavy_l1_nocheck`: **1.1316x** (`1,413.9 MB/s`).
+    - `match_heavy_l3_nocheck`: **1.1299x** (`12,371.3 MB/s`).
+    - `pages_64k_l3_nocheck`: **0.9945x** (`2,265.8 MB/s`, trailing, Active WIP).
+    - `dict_4k_l3_nocheck`: **1.0687x** (`1,436.4 MB/s`).
 
 #### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
 
