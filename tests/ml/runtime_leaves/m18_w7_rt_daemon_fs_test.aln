@@ -5,12 +5,13 @@
 ;;; Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W7_RT_LEAVES -> #error on ext/ml/alien_ml_rt.c.
 ;;; Gate 2: Fail-closed Pure-Alien dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) binary parsers
 ;;;         running on BOTH Linux and Darwin (0 UND, 0 relocs, STV_HIDDEN/N_PEXT, single symtab, bounded
-;;;         strtab, deterministic SHA-256 rebuild, exact 67/67 w7rt_* exports), negative mutated-object
+;;;         strtab, deterministic SHA-256 rebuild, exact 68/68 w7rt_* exports), negative mutated-object
 ;;;         self-tests, and 0 leaked dynamic symbols in a freshly built scratch libalien_ml_rt_test.{so,dylib}.
 ;;; Gate 3: Direct C-ABI parity + explicit H1-H5, M1-M4, & R3 hostile overflow/wrap regressions + 512-round
-;;;         seeded adversarial fuzz across ALL 67 exports (Clang -O2 trapping UBSan + Valgrind Memcheck;
+;;;         seeded adversarial fuzz across ALL 68 exports (Clang -O2 trapping UBSan + Valgrind Memcheck;
 ;;;         prints explicit [SKIP] if Clang or Valgrind is unavailable).
 ;;; Gate 4: Freshly built scratch alien-ml-rt --backend cpu Unix-socket protocol + live H1/H2/H6/M1/M2/M4 suite.
+;;; Gate 5: Multi-table plan ops whose inputs live outside the slot table (white-box and raw-pointer API).
 
 (import str :as s)
 (import sh :as sh)
@@ -29,9 +30,9 @@
 
 (def- leaf-specs () -> (list (list str))
   (list
-    (list "wire" "ext/ml/kernels/rt_daemon_leaves_wire.aln" "22")
+    (list "wire" "ext/ml/kernels/rt_daemon_leaves_wire.aln" "27")
     (list "compute" "ext/ml/kernels/rt_daemon_leaves_compute.aln" "9")
-    (list "batch" "ext/ml/kernels/rt_daemon_leaves_batch.aln" "21")
+    (list "batch" "ext/ml/kernels/rt_daemon_leaves_batch.aln" "17")
     (list "rpc" "ext/ml/kernels/rt_daemon_leaves_rpc.aln" "15")))
 
 ;; Reads little-endian u32 from byte string b at offset off.
@@ -404,7 +405,8 @@
     (chk! (cat "Gate 2: leaked w7rt_ dynamic symbol in " so-path)
           (no-w7-leak-p (s/split-lines (at r 1))))))
 
-;; Builds fresh dependency leaves, verifies 66/67 direct w7rt_* callers in ext/ml/alien_ml_rt.c (w7rt_hex_nibble is called internally by w7rt_hex_decode),
+;; Builds fresh dependency leaves, verifies 64/68 direct w7rt_* callers in ext/ml/alien_ml_rt.c (the other 4 are called by sibling leaves:
+;; hex_nibble, fmt_plan_profile, plan_prof_fnv1a, plan_prof_label_id),
 ;; fresh scratch libalien_ml_rt_test.{so,dylib} (auditing 0 leaks), and fresh scratch alien_ml_rt_test daemon.
 (def- build-fresh-rt-artifacts! ((tmp str) (ar str) (al str) (cc str) (darwin bool) (host-objs (list str))) -> str (!io !fs !fs-ro !exec)
   (let* ((deps (sh/path-join tmp "deps"))
@@ -423,8 +425,8 @@
          (r-nu (sh/exec-cmd (list "nm" "-u" rt-o) ""))
          (_nu (chk! (cat "Gate 2: nm -u alien_ml_rt_callers.o failed: " (at r-nu 2)) (fx= (at r-nu 0) 0)))
          (live-w7rt (collect-und-w7rt (s/split-lines (at r-nu 1)) nil))
-         (_lc (chk! (cat "Gate 2: expected 66 direct w7rt_* production callers in alien_ml_rt.c, got " (str (length live-w7rt)))
-                    (fx= (length live-w7rt) 66)))
+         (_lc (chk! (cat "Gate 2: expected 64 direct w7rt_* production callers in alien_ml_rt.c, got " (str (length live-w7rt)))
+                    (fx= (length live-w7rt) 64)))
          (dl-o (sh/path-join deps "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join deps "rt_dw_stream_leaves.o"))
          (so-objs (append (list dl-o dw-o) (append dep-objs host-objs)))
@@ -480,13 +482,13 @@
          (first-mac (str (nth 2 res)))
          (first-want (int (nth 3 res)))
          (total-exp (int (nth 4 res)))
-         (_ce (chk! (cat "Gate 2: expected exact 67 w7rt_* exports, got " (str total-exp)) (fx= total-exp 67)))
+         (_ce (chk! (cat "Gate 2: expected exact 68 w7rt_* exports, got " (str total-exp)) (fx= total-exp 68)))
          (_nm (audit-negative-mutations! first-elf first-mac first-want))
          (daemon (build-fresh-rt-artifacts! tmp ar al cc darwin host-objs)))
-    (print "[PASS] Gate 2: Pure-Alien dual-target (ELF64 + Mach-O 64, 0 UND, 0 relocs, STV_HIDDEN/N_PEXT, deterministic, 7 negative mutated-object rejections, exact 67/67 exports + 66 direct production callers, 0 leaks in fresh scratch .so)")
+    (print "[PASS] Gate 2: Pure-Alien dual-target (ELF64 + Mach-O 64, 0 UND, 0 relocs, STV_HIDDEN/N_PEXT, deterministic, 7 negative mutated-object rejections, exact 68/68 exports + 64 direct production callers, 0 leaks in fresh scratch .so)")
     (cons host-objs daemon)))
 
-;; Gate 3 C11 harness part 1: headers, ABI structs, and extern declarations for all 67 leaves.
+;; Gate 3 C11 harness part 1: headers, ABI structs, and extern declarations for all 68 leaves.
 (def- gate3-c-part1 () -> str
   (string-join
     (list
@@ -495,7 +497,10 @@
       "#include <stdint.h>"
       "#include <stdio.h>"
       "#include <stdlib.h>"
+      "#include <stddef.h>"
       "#include <string.h>"
+      "static uint64_t rng_s = 0x9e3779b97f4a7c15ULL;"
+      "static uint64_t rng_next(void) { uint64_t z = (rng_s += 0x9e3779b97f4a7c15ULL); z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; return z ^ (z >> 31); }"
       "typedef struct { int64_t t0_off, t1_off, t2_off, t2_len, rest_off; uint64_t req_id; int64_t flags; } W7Header3;"
       "typedef struct { int64_t nl_pos, status; } W7ScanLineOut;"
       "typedef struct { int64_t op, dtype, n_refs, flags, str_tok, f_tok0, f_tok1, f_tok2, err_code, err_sub;"
@@ -503,9 +508,6 @@
       "typedef struct { int64_t kind, dtype, val_off, val_len; } W7KernArgHdr;"
       "typedef struct { uint64_t nblk, chunk, words, boff, poff; int64_t dummy; } W7GnormPlan;"
       "typedef struct { uint64_t base, end; uint8_t is_write; uint8_t pad[7]; } W7Span;"
-      "typedef struct { int64_t is_bwd, v, d, l_in, b, md, s0_dt, sv_dt, so_dt, su_dt, sw_dt, s0_n, sv_n, so_n, su_n; } W7Emb1;"
-      "typedef struct { int64_t sw_n, has_sw, su_ro, dev_ok; } W7Emb2;"
-      "typedef struct { int64_t v, d, f16, sw_dt, sg_dt, sa_dt, sw_n, sg_n, sa_n, ro_bad, cur_op, ti; } W7RwadIn;"
       "typedef struct { int64_t kind, n_slots, f_tok; uint64_t sch0, sch1; uint64_t h[5]; int64_t off[5], iargs[6], tmp[3], hm, ek; } W7Fp8Req;"
       "typedef struct { int64_t cu, dt, n; uint64_t dp; int64_t id; } W7Fp8Slot;"
       "typedef struct { int64_t is_ptx; uint64_t bx, by, bz, smem, dsmem; int64_t na; uint64_t bid; } W7KLoad;"
@@ -549,21 +551,22 @@
       "extern int64_t w7rt_batch_scan_op_refs(const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w7rt_batch_topk_wrote_ext(const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t);"
       "extern int64_t w7rt_gnorm_multi_plan(int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7rt_multi_spans_ok(uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7rt_multi_spans_ok(const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
       "extern int64_t w7rt_view_validate(int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7rt_emb_multi_validate_table(const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7rt_rwad_multi_validate_table(const uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w7rt_plan_mmap_record_ref(uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t);"
       "extern int64_t w7rt_plan_prof_fnv1a(const uint8_t*,int64_t);"
+      "extern int64_t w7rt_plan_prof_group(uint8_t*,int64_t,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7rt_plan_prof_rank(uint8_t*,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7rt_plan_prof_reply(uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7rt_multi_table(int64_t,int64_t,int64_t,int64_t,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w7rt_plan_prof_label_id(int64_t,int64_t,const uint8_t*,int64_t);"
       "extern int64_t w7rt_batch_parse_hdr_line(const uint8_t*,int64_t,int64_t,uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7rt_plan_prof_top_insert(uint8_t*,int64_t,uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t);"
       "extern int64_t w7rt_plan_parse_multi_tables(int64_t,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w7rt_grow_cap(int64_t,int64_t,int64_t,int64_t);"
       "extern int64_t w7rt_batch_init_out_regs(int64_t,const uint8_t*,int64_t,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w7rt_gnorm_validate_grads(int64_t,int64_t,int64_t,int64_t,const uint8_t*,int64_t);"
       "extern int64_t w7rt_plan_mmap_extract_in(const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7rt_epoch_pop_has_cuda(int64_t,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7rt_epoch_pop_has_cuda(int64_t,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
       "extern int64_t w7rt_ext_multi_gate(const uint8_t*,int64_t,int64_t,int64_t,int64_t);"
       "extern int64_t w7rt_is_big_ext_verb(const uint8_t*,int64_t);"
       "extern int64_t w7rt_ext_verb_mmap_handles(const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
@@ -641,8 +644,6 @@
       "  assert(w7rt_plan_prof_label_id(51, 0, (const uint8_t *)\"\", 0) == 25 && w7rt_plan_prof_label_id(52, 0, (const uint8_t *)\"\", 0) == 18);"
       "  assert(w7rt_plan_prof_label_id(53, 0, (const uint8_t *)\"\", 0) == 5 && w7rt_plan_prof_label_id(56, 0, (const uint8_t *)\"\", 0) == 14);"
       "  assert(w7rt_plan_prof_label_id(57, 0, (const uint8_t *)\"\", 0) == 26);"
-      "  W7Emb1 e1 = {0, 4, 2, 2, 1, 0, 8, 2, 2, 7, 0, 8, 2, 2, 2}; W7Emb2 e2 = {0, 0, 0, 1}; uint64_t eo[2] = {0, 0};"
-      "  assert(w7rt_emb_multi_validate_table((const uint8_t *)&e1, sizeof(e1), (const uint8_t *)&e2, sizeof(e2), (uint8_t *)eo, 16) == 1 && eo[0] == 2 && eo[1] == ((2ULL << 4) | (1ULL << 6)));"
       "  uint64_t gbf[4] = {1, 8, 16, 0x1008}; assert(w7rt_gnorm_validate_grads(1, 1, 0x2000, 0x2010, (const uint8_t *)gbf, 32) == 8);"
       "  uint64_t gf32[4] = {1, 0, 16, 0x1008}; assert(w7rt_gnorm_validate_grads(1, 1, 0x2000, 0x2010, (const uint8_t *)gf32, 32) == -4);"
       "  assert(w7rt_ext_multi_gate((const uint8_t *)\"SHUTDOWN\", 8, 0, 0, 0) == 4);"
@@ -795,13 +796,11 @@
       "}")
     "\n"))
 
-;; Gate 3 C11 harness part 4: NULL/neg-len guards + 512-round seeded adversarial fuzz across ALL 67 exports.
+;; Gate 3 C11 harness part 4: NULL/neg-len guards + 512-round seeded adversarial fuzz across ALL 68 exports.
 (def- gate3-c-part4 () -> str
   (string-join
     (list
-      "static uint64_t rng_s = 0x9e3779b97f4a7c15ULL;"
-      "static uint64_t rng_next(void) { uint64_t z = (rng_s += 0x9e3779b97f4a7c15ULL); z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; return z ^ (z >> 31); }"
-      "static void test_null_guards_all67(void) {"
+      "static void test_null_guards(void) {"
       "  uint8_t small[64]; uint8_t mutb[64]; memset(small, 0x41, sizeof(small));"
       "  assert(w7rt_wire_clean(NULL, -1, NULL, -1) == -1 && w7rt_fmt_ok_u64(NULL, 64, 1, 2) == -1);"
       "  assert(w7rt_fmt_ok_hdr(NULL, -5, 1, NULL, 10, 1) == -1 && w7rt_fmt_err(NULL, 100, 1, 0, NULL, 5, NULL, 5, 1) == -1);"
@@ -824,13 +823,14 @@
       "  assert(w7rt_batch_build_expiry(-1, NULL, 1, NULL, 4, NULL, 4, NULL, 4) == -1 && w7rt_batch_scan_op_refs(NULL, 10, NULL, 8, 1, -1, 1, NULL, 4, NULL, 512, NULL, 8) == -1);"
       "  assert(w7rt_batch_topk_wrote_ext(NULL, 1, NULL, 1, NULL, 2, 6) == 0 && w7rt_gnorm_multi_plan(-1, NULL, 8, NULL, 8, NULL, 48, NULL, 0) == -1);"
       "  assert(w7rt_multi_spans_ok(NULL, 24, -1, NULL, 1024) == -1 && w7rt_view_validate(0, 0, 10, -1, 1, NULL, 16) == 0);"
-      "  assert(w7rt_emb_multi_validate_table(NULL, 120, NULL, 32, NULL, 16) == 0 && w7rt_rwad_multi_validate_table(NULL, 96, NULL, 8) == 0);"
       "  assert(w7rt_plan_mmap_record_ref(NULL, 592, 2, 0, 0, 1) == -1 && w7rt_plan_prof_fnv1a(NULL, 5) == 0 && w7rt_plan_prof_label_id(36, 1, NULL, 3) == 23);"
-      "  assert(w7rt_batch_parse_hdr_line(NULL, 4, 0, NULL, 8, -1, NULL, 8) == -1 && w7rt_plan_prof_top_insert(NULL, 8, NULL, 4, 0, -1, 0, 0) == -1);"
+      "  assert(w7rt_batch_parse_hdr_line(NULL, 4, 0, NULL, 8, -1, NULL, 8) == -1);"
       "  assert(w7rt_plan_parse_multi_tables(1, -1, NULL, 0, NULL, 0, 0, 0, 0, NULL, 0, NULL, 0, NULL, 0) == -1);"
       "  assert(w7rt_grow_cap(-1, 10, 8, 100) == -1 && w7rt_batch_init_out_regs(-1, NULL, 0, 0, NULL, 0, NULL, 0) == -1);"
       "  assert(w7rt_gnorm_validate_grads(-1, 0, 0, 0, NULL, 0) == -1 && w7rt_plan_mmap_extract_in(NULL, 0, NULL, 0, 0, -1, NULL, 512, NULL, 0) == -1);"
-      "  assert(w7rt_epoch_pop_has_cuda(-1, 1, NULL, 0, NULL, 0, NULL, 0, 0, NULL, 0) == -1);"
+      "  assert(w7rt_epoch_pop_has_cuda(-1, 1, NULL, 0, NULL, 0, 0, NULL, 4096) == -1 && w7rt_multi_table(0, 0, 0, 0, 0, NULL, 160, NULL, 40, NULL, 128, NULL, 120) == -1);"
+      "  assert(w7rt_plan_prof_group(NULL, 48, 1, NULL, 0, NULL, 8, NULL, 8, NULL, 864) == -1 && w7rt_plan_prof_rank(NULL, 48, 1, 10, 0, NULL, 192) == -1);"
+      "  assert(w7rt_plan_prof_reply(NULL, 512, NULL, 56, NULL, 48, NULL, 0, NULL, 8, NULL, 208, NULL, 864, NULL, 3952) == -1);"
       "  assert(w7rt_ext_multi_gate(NULL, 4, 0, 0, 0) == -1 && w7rt_is_big_ext_verb(NULL, 4) == -1 && w7rt_ext_verb_mmap_handles(NULL, 4, NULL, 0, NULL, 0, -1, NULL, 256) == -1);"
       "  assert(w7rt_fp8_parse_rpc(NULL, 4, NULL, 0, NULL, 0, 3, NULL, 208) == -1 && w7rt_fp8_validate_slots(2, NULL, 280, NULL, 208, NULL, 56) == -1);"
       "  assert(w7rt_parse_kernel_load(NULL, 0, NULL, 0, -1, NULL, 64, NULL, 0) == -1 && w7rt_parse_kernel_launch(NULL, 0, NULL, 0, -1, 3, 64, NULL, 80) == -1);"
@@ -839,8 +839,8 @@
       "  assert(w7rt_parse_dist_a2av(0, NULL, 0, NULL, 0, -1, NULL, 48, NULL, 0, NULL, 0) == -1 && w7rt_parse_epoch_pop(NULL, 4, 10, NULL, 0, NULL, 8) == -1);"
       "  assert(w7rt_slot_alloc_plan(0, 1, 10, 0, 0, 0, 0, 0, 0, NULL, 24) == -1 && w7rt_parse_ctrl_verb(3, NULL, 0, NULL, 0, -1, NULL, 80) == -1);"
       "}"
-      "static void test_fuzz_all67(void) {"
-      "  uint8_t mutb[128], outb[2048], sc[2048], mc[592], iv[768], sm[160], mask[512];"
+      "static void test_fuzz(void) {"
+      "  static uint8_t wk[4096]; uint8_t mutb[128], outb[2048], sc[2048], mc[592], iv[768], sm[160], mask[512];"
       "  uint64_t meta[32], vals[16], regs[16], ext_h[64], ofl = 0; int32_t lu[16], eh[16], en[16];"
       "  W7Header3 h3; W7ScanLineOut sline; W7CompReq creq; W7KernArgHdr kh; W7GnormPlan gp;"
       "  W7Fp8Req freq; W7Fp8Slot fsl[7]; W7KLoad kl; W7KLaunch klc; W7DistReq dreq; W7TbeReq treq;"
@@ -849,7 +849,7 @@
       "    for (int64_t j = 0; j < l; ++j) mutb[j] = (uint8_t)(rng_next() & 0xffu);"
       "    for (int j = 0; j < 16; ++j) { meta[j] = rng_next(); vals[j] = rng_next(); regs[j] = rng_next(); lu[j] = (int32_t)(rng_next() & 7u); }"
       "    int64_t nt = (int64_t)(rng_next() % 16u); uint32_t offs[16]; uint64_t csz = 0;"
-      "    /* Wire (22) */"
+      "    /* Wire (27) */"
       "    (void)w7rt_wire_clean(outb, 128, mutb, l); (void)w7rt_fmt_ok_u64(outb, 128, (int64_t)rng_next(), (int64_t)rng_next());"
       "    (void)w7rt_fmt_ok_hdr(outb, 128, (int64_t)rng_next(), mutb, l, it & 1);"
       "    (void)w7rt_fmt_err(outb, 128, (int64_t)rng_next(), (int64_t)rng_next(), mutb, l, mutb, l, it & 1);"
@@ -878,7 +878,7 @@
       "    (void)w7rt_fill_rand_u32_buf(outb, 64, (int64_t)(rng_next() % 32u) - 4, (int64_t)rng_next());"
       "    (void)w7rt_cuda_fill_pack_chunk(it & 15, mutb, l, outb, 8, outb + 8, 64, it & 15);"
       "    (void)w7rt_vk_gemm_eligible(0, 1, 0, 0, 0, (int64_t)rng_next(), (int64_t)rng_next(), (int64_t)rng_next(), INT64_MAX, 1, (int64_t)rng_next(), (int64_t)rng_next());"
-      "    /* Batch (21) */"
+      "    /* Batch (17) */"
       "    (void)w7rt_batch_split_lines(mutb, l, it & 1, (uint8_t *)offs, sizeof(offs), 16);"
       "    (void)w7rt_batch_check_dups_u64((const uint8_t *)vals, sizeof(vals), it & 15, sc, sizeof(sc));"
       "    (void)w7rt_batch_build_expiry(it & 7, mutb, 16, (const uint8_t *)lu, sizeof(lu), (uint8_t *)eh, sizeof(eh), (uint8_t *)en, sizeof(en));"
@@ -888,19 +888,20 @@
       "    W7Span fsp[4]; for (int j = 0; j < 4; ++j) { fsp[j].base = rng_next(); fsp[j].end = rng_next(); fsp[j].is_write = (uint8_t)(rng_next() & 1u); }"
       "    (void)w7rt_multi_spans_ok((uint8_t *)fsp, sizeof(fsp), 4, sc, sizeof(sc));"
       "    (void)w7rt_view_validate(it & 15, it & 15, (int64_t)rng_next(), (int64_t)rng_next(), (int64_t)rng_next(), outb, 16);"
-      "    (void)w7rt_emb_multi_validate_table((const uint8_t *)vals, 120, (const uint8_t *)regs, 32, outb, 16);"
-      "    (void)w7rt_rwad_multi_validate_table((const uint8_t *)vals, 96, outb, 8);"
       "    memset(mc, 0, sizeof(mc)); (void)w7rt_plan_mmap_record_ref(mc, sizeof(mc), 1 + (it & 3), (int64_t)(rng_next() & 8191u), (int64_t)rng_next(), 4096);"
       "    (void)w7rt_plan_prof_fnv1a(mutb, l); (void)w7rt_plan_prof_label_id(it & 63, it & 1, mutb, l);"
       "    (void)w7rt_batch_parse_hdr_line(mutb, l, it % 3, (uint8_t *)vals, sizeof(vals), 16, (uint8_t *)&csz, 8);"
-      "    (void)w7rt_plan_prof_top_insert((uint8_t *)vals, sizeof(vals), (uint8_t *)lu, sizeof(lu), it & 7, 8, (int64_t)rng_next(), it);"
+      "    memset(outb, 0, 64); (void)w7rt_plan_prof_group((uint8_t *)vals, sizeof(vals), it & 3, mutb, l, (const uint8_t *)meta, sizeof(meta), outb, 32, outb + 64, 864);"
+      "    (void)w7rt_plan_prof_rank((uint8_t *)vals, sizeof(vals), it & 3, 1 + (it & 15), it & 1, outb, 192);"
+      "    (void)w7rt_plan_prof_reply(sc, 512, (const uint8_t *)ph, sizeof(ph), (const uint8_t *)vals, sizeof(vals), mutb, l, (const uint8_t *)meta, sizeof(meta), (const uint8_t *)iv, 208, outb, 864, wk, sizeof(wk));"
+      "    (void)w7rt_multi_table(it & 7, (it & 3) - 1, it & 1, it & 3, it, sc, 160, (const uint8_t *)vals, 128, outb, 512, outb + 512, 144);"
       "    (void)w7rt_plan_parse_multi_tables(1 + (it & 3), 1 + (it & 3), mutb, l, (const uint8_t *)meta, sizeof(meta), nt, it & 7, it & 7, (uint8_t *)lu, sizeof(lu), outb, 512, outb + 512, 512);"
       "    (void)w7rt_grow_cap((int64_t)rng_next(), (int64_t)rng_next(), 8, 65536);"
       "    (void)w7rt_batch_init_out_regs(it & 7, (const uint8_t *)vals, sizeof(vals), it & 3, mutb, 16, (uint8_t *)lu, sizeof(lu));"
       "    (void)w7rt_gnorm_validate_grads(1 + (it & 3), it & 1, (int64_t)rng_next(), (int64_t)rng_next(), (const uint8_t *)vals, sizeof(vals));"
       "    memset(mask, (int)(rng_next() & 255u), sizeof(mask));"
       "    (void)w7rt_plan_mmap_extract_in(mutb, l, (const uint8_t *)meta, sizeof(meta), nt, it & 3, mask, sizeof(mask), (uint8_t *)ext_h, sizeof(ext_h));"
-      "    (void)w7rt_epoch_pop_has_cuda(it & 7, 1, mutb, 16, (const uint8_t *)lu, sizeof(lu), (const uint8_t *)eh, sizeof(eh), it & 3, outb, 16);"
+      "    (void)w7rt_epoch_pop_has_cuda(it & 7, 1, sc, sizeof(sc), (const uint8_t *)regs, sizeof(regs), it & 15, wk, sizeof(wk));"
       "    /* RPC (15) */"
       "    (void)w7rt_ext_multi_gate(mutb, l, (int64_t)(rng_next() % 5000u), it & 1, (it >> 1) & 1);"
       "    (void)w7rt_is_big_ext_verb(mutb, l);"
@@ -919,14 +920,209 @@
       "    (void)w7rt_parse_ctrl_verb(1 + (it % 45), mutb, l, (const uint8_t *)meta, sizeof(meta), nt, outb, 80);"
       "  }"
       "}"
-      "int main(void) { test_wire_compute(); test_batch_rpc(); test_r2_regressions(); test_r3_hostile_overflow_probes(); test_null_guards_all67(); test_fuzz_all67(); puts(\"W7_RT_GATE3_OK\"); return 0; }")
+      "int main(void) { test_wire_compute(); test_batch_rpc(); test_r2_regressions(); test_r3_hostile_overflow_probes(); test_null_guards(); test_profile_parity(); test_multi_build_parity(); test_fuzz(); puts(\"W7_RT_GATE3_OK\"); return 0; }")
     "\n"))
 
-;; Gate 3: compiles + executes C-ABI parity, R2/R3 regressions, & 67-leaf fuzz under Clang -O2 trapping UBSan + Valgrind Memcheck.
+;; Gate 3 C11 harness, PLAN_PROFILE oracle: the C aggregation that the daemon ran before the leaves.
+(def- gate3-c-prof-oracle () -> str
+  (string-join
+    (list
+      "typedef struct { double ms, cms; int64_t kind, cnt; uint32_t rep, gid, ord, xord; } W7ProfRec;"
+      "typedef struct { uint8_t in_use; int32_t nf; uint64_t gen; int32_t epoch, dtype; int64_t numel; uint64_t nbytes, ab; uint8_t cuda, kv, voc, ao, mm, mw, ro, vw, opt; uint64_t k[4], host, dev; uint8_t rest[112]; } TSlot;"
+      "_Static_assert(sizeof(W7ProfRec) == 48 && sizeof(TSlot) == 224 && offsetof(TSlot, dev) == 104, \"ABI\");"
+      "static const char *const LBL[27] = {\"\", \"k:fused\", \"k:unknown\", \"ALLOC\", \"FILL\", \"VIEW\", \"GEMM\", \"LT_GEMM\", \"BMM\", \"BMM_EX\", \"EMBEDDING_BAG\", \"EMBEDDING_BAG_BWD\","
+      "  \"EMB_BAG_MULTI\", \"EMB_BAG_BWD_MULTI\", \"ROWWISE_ADAGRAD_MULTI\", \"ROWWISE_ADAGRAD_STATE\", \"ROWWISE_ADAGRAD_PARAM\", \"ADAMW_MULTI_STEP\", \"GRAD_NORM_MULTI\","
+      "  \"CAST\", \"COPY_STRIDED\", \"REDUCE_AXIS\", \"TBE_FWD\", \"OTHER\", \"TBE_BWD_ADAGRAD\", \"ADAMW_AMP_MULTI_STEP\", \"MUON_GNS_MULTI_STEP\"};"
+      "static int64_t us_of(double ms) { double x = ms > 0.0 ? ms * 1000.0 : 0.0; int64_t t = (int64_t)x; return x - (double)t >= 0.5 ? t + 1 : t; }"
+      "static int top_ins(uint64_t *keys, uint32_t *idx, int n, int k, uint64_t key, uint32_t id) {"
+      "  if (n == k && key <= keys[k - 1]) return n;"
+      "  int pos = n < k ? n : k - 1, nn = n < k ? n + 1 : k;"
+      "  while (pos > 0 && key > keys[pos - 1]) { keys[pos] = keys[pos - 1]; idx[pos] = idx[pos - 1]; pos--; }"
+      "  keys[pos] = key; idx[pos] = id; return nn; }"
+      "static uint64_t fbits(double d) { uint64_t b; double p = d > 0.0 ? d : 0.0; memcpy(&b, &p, 8); return b; }"
+      "/* Oracle: the C aggregation that handle_plan_profile ran before the leaves took it over. */"
+      "static int64_t prof_ref(char *out, int64_t cap, const int64_t *kinds, char *const *names, const double *ms, int nops) {"
+      "  typedef struct { const char *name; double ms; uint32_t cnt; } Cat;"
+      "  uint32_t pc = 16u; while (pc < (uint32_t)(nops > 0 ? nops : 1) * 2u) pc <<= 1;"
+      "  Cat *cats = calloc(pc, sizeof(Cat)); assert(cats);"
+      "  uint64_t tk[10] = {0}, ck[16] = {0}; uint32_t ti[10] = {0}, ci[16] = {0}; int nt = 0, nc = 0, nx = 0; double tot = 0.0, om = 0.0; uint32_t oc = 0;"
+      "  for (int i = 0; i < nops; ++i) {"
+      "    int64_t id = w7rt_plan_prof_label_id(kinds[i], names[i] != NULL, (const uint8_t *)(names[i] ? names[i] : \"\"), names[i] ? (int64_t)strlen(names[i]) : 0);"
+      "    const char *lb = id == 0 ? names[i] : LBL[id]; double m = ms[i]; tot += m;"
+      "    nt = top_ins(tk, ti, nt, 10, fbits(m), (uint32_t)i);"
+      "    uint32_t h = (uint32_t)w7rt_plan_prof_fnv1a((const uint8_t *)lb, (int64_t)strlen(lb));"
+      "    for (uint32_t s = 0; s < pc; ++s) { uint32_t x = (h + s) & (pc - 1u);"
+      "      if (!cats[x].name) { cats[x] = (Cat){lb, m, 1u}; break; }"
+      "      if (strcmp(cats[x].name, lb) == 0) { cats[x].ms += m; cats[x].cnt++; break; } } }"
+      "  for (uint32_t i = 0; i < pc; ++i) { if (!cats[i].name) continue; uint64_t b = fbits(cats[i].ms);"
+      "    if (nc == 16 && b <= ck[15]) { oc += cats[i].cnt; om += cats[i].ms; nx++; continue; }"
+      "    if (nc == 16) { oc += cats[ci[15]].cnt; om += cats[ci[15]].ms; nx++; }"
+      "    nc = top_ins(ck, ci, nc, 16, b, i); }"
+      "  const char *cn[16], *on[10]; int64_t cs[32] = {0}, os[20] = {0}; uint8_t cf[4096], of[4096]; uint64_t cm[16] = {0}, omt[10] = {0}; size_t cl = 0, ol = 0;"
+      "  for (int i = 0; i < nc; ++i) { cn[i] = cats[ci[i]].name; cs[i * 2] = cats[ci[i]].cnt; cs[i * 2 + 1] = us_of(cats[ci[i]].ms); }"
+      "  for (int i = 0; i < nt; ++i) { int o = (int)ti[i]; on[i] = names[o] ? names[o] : LBL[w7rt_plan_prof_label_id(kinds[o], 0, cf, 0)]; os[i * 2] = o; os[i * 2 + 1] = us_of(ms[o]); }"
+      "  pack_toks(cn, nc, cf, cm, &cl); pack_toks(on, nt, of, omt, &ol);"
+      "  int64_t hdr[7] = {us_of(tot), nops, nc, nt, nx, oc, us_of(om)};"
+      "  int64_t r = w7rt_fmt_plan_profile((uint8_t *)out, cap, (uint8_t *)hdr, 56, cf, (int64_t)cl, (uint8_t *)cm, nc * 8, (uint8_t *)cs, nc * 16, of, (int64_t)ol, (uint8_t *)omt, nt * 8, (uint8_t *)os, nt * 16);"
+      "  free(cats); return r; }")
+    "\n"))
+
+;; Gate 3 C11 harness, PLAN_PROFILE leaves against the oracle over 1,500 seeded plans, plus hostile inputs.
+(def- gate3-c-prof-parity () -> str
+  (string-join
+    (list
+      "/* Production sequence of handle_plan_profile over the three leaves. */"
+      "static int64_t prof_new(char *out, int64_t cap, const int64_t *kinds, char *const *names, const double *ms, int nops) {"
+      "  uint32_t pc = 16u; while (pc < (uint32_t)(nops > 0 ? nops : 1) * 2u) pc <<= 1;"
+      "  W7ProfRec *r = calloc((size_t)nops + 1u, sizeof(*r)); uint32_t *tab = calloc(pc, 4); uint8_t *sf = malloc((size_t)nops * 128u + 1u); uint64_t *sm = calloc((size_t)nops + 1u, 8);"
+      "  uint8_t labs[864], work[3952]; assert(r && tab && sf && sm); size_t fl = 0; double tot = 0.0, om = 0.0; const char *nm[2048]; assert(nops <= 2048);"
+      "  for (int i = 0; i < nops; ++i) { r[i].ms = ms[i]; r[i].kind = kinds[i] | (names[i] ? 1LL << 32 : 0); nm[i] = names[i] ? names[i] : \"\"; tot += ms[i]; }"
+      "  pack_toks(nm, nops, sf, sm, &fl);"
+      "  int64_t rb = (int64_t)nops * 48, nc = w7rt_plan_prof_group((uint8_t *)r, rb, nops, sf, (int64_t)fl, (uint8_t *)sm, (int64_t)nops * 8, (uint8_t *)tab, (int64_t)pc * 4, labs, 864);"
+      "  assert(nc >= 0 && nc <= nops); for (int i = 0; i < nops; ++i) r[r[i].gid].cms += r[i].ms;"
+      "  int64_t nt = w7rt_plan_prof_rank((uint8_t *)r, rb, nc, 16, 1, work, 3952), no = w7rt_plan_prof_rank((uint8_t *)r, rb, nops, 10, 0, work, 3952), us[26] = {0}, hdr[7] = {0};"
+      "  for (int i = 0; i < nt; ++i) us[i] = us_of(r[r[i].ord].cms);"
+      "  for (int i = 0; i < no; ++i) us[16 + i] = us_of(r[r[i].xord].ms);"
+      "  for (int64_t i = nt; i < nc; ++i) { hdr[5] += r[r[i].ord].cnt; om += r[r[i].ord].cms; }"
+      "  hdr[0] = us_of(tot); hdr[1] = nops; hdr[2] = nt; hdr[3] = no; hdr[4] = nc - nt; hdr[6] = us_of(om);"
+      "  int64_t n = w7rt_plan_prof_reply((uint8_t *)out, cap, (uint8_t *)hdr, 56, (uint8_t *)r, rb, sf, (int64_t)fl, (uint8_t *)sm, (int64_t)nops * 8, (uint8_t *)us, 208, labs, 864, work, 3952);"
+      "  free(r); free(tab); free(sf); free(sm); return n; }"
+      "static void test_profile_parity(void) {"
+      "  static const int64_t KS[] = {1, 2, 6, 7, 9, 10, 11, 12, 15, 16, 17, 18, 26, 27, 36, 36, 36, 40, 43, 50, 51, 52, 53, 54, 55, 56, 57, 99};"
+      "  static const double MS[] = {0.0, 0.0005, 0.0015, 0.25, 0.25, 1.0, 1e-9, 1234.5678, 0.1, 0.2, 0.30000000000000004, 7e8, -0.5};"
+      "  static char nb[64][128]; char *names[2048]; int64_t kinds[2048]; double ms[2048]; static char a[4096], b[4096]; int spill = 0, over = 0;"
+      "  for (int i = 0; i < 64; ++i) switch (i % 5) { case 0: snprintf(nb[i], 128, \"fz_%d\", i); break; case 1: strcpy(nb[i], \"GEMM\"); break; case 2: snprintf(nb[i], 128, \"kern_%d\", i); break;"
+      "    case 3: memset(nb[i], 'k', (size_t)(1 + i / 5)); nb[i][1 + i / 5] = 0; break; default: strcpy(nb[i], \"OTHER\"); }"
+      "  memset(nb[63], 'z', 127); nb[62][0] = 0; strcpy(nb[61], \"k:fused\");"
+      "  for (int it = 0; it < 1500; ++it) {"
+      "    int nops = it < 40 ? it : it % 50 == 0 ? 2048 : (int)(rng_next() % 90u); int64_t cap = it % 9 == 0 ? 128 + (int64_t)(rng_next() % 700u) : 4096;"
+      "    for (int i = 0; i < nops; ++i) { kinds[i] = KS[rng_next() % (sizeof(KS) / 8u)]; names[i] = kinds[i] == 36 && rng_next() % 8u ? nb[rng_next() % 64u] : NULL;"
+      "      ms[i] = rng_next() % 3u ? MS[rng_next() % (sizeof(MS) / 8u)] : (double)(rng_next() >> 40) * 1e-4; }"
+      "    memset(a, 1, sizeof(a)); memset(b, 2, sizeof(b)); int64_t ra = prof_ref(a, cap, kinds, names, ms, nops), rb = prof_new(b, cap, kinds, names, ms, nops);"
+      "    assert(ra == rb && (ra < 0 || strcmp(a, b) == 0)); spill += ra > 0 && strstr(a, \"other_kinds=\") != NULL; over += ra < 0; }"
+      "  assert(spill > 100); (void)over;"
+      "  W7ProfRec r[2]; uint8_t t8[64] = {0}, lb[864], wk[3952]; uint64_t sm[2] = {0, 5}; int64_t h[7] = {0}, us[26] = {0}; memset(r, 0, sizeof(r));"
+      "  assert(w7rt_plan_prof_group((uint8_t *)r, 96, 2, t8, 0, (uint8_t *)sm, 16, t8, 64, lb, 864) == -1 && w7rt_plan_prof_group((uint8_t *)r, 96, 2, t8, 0, (uint8_t *)sm, 16, t8, 8, lb, 864) == -1);"
+      "  assert(w7rt_plan_prof_group((uint8_t *)r, 96, 2, t8, 64, (uint8_t *)sm, 16, t8, 48, lb, 864) == -1 && w7rt_plan_prof_group(NULL, 96, 2, t8, 0, (uint8_t *)sm, 16, t8, 64, lb, 864) == -1);"
+      "  assert(w7rt_plan_prof_rank((uint8_t *)r, 96, 3, 10, 0, wk, 192) == -1 && w7rt_plan_prof_rank((uint8_t *)r, 96, 2, 17, 0, wk, 192) == -1 && w7rt_plan_prof_rank((uint8_t *)r, 96, 2, 10, 0, wk, 191) == -1);"
+      "  /* A corrupt label length is refused. A dirty hash table (callers must zero it) gives -1 or an in-range count, never a trap or endless probe. */"
+      "  memset(lb, 0, sizeof(lb)); lb[26 * 32 + 31] = 1; h[1] = h[2] = 1; memset(r, 0, sizeof(r)); r[0].kind = 57;"
+      "  assert(w7rt_plan_prof_reply((uint8_t *)a, 4096, (uint8_t *)h, 56, (uint8_t *)r, 96, t8, 0, (uint8_t *)sm, 16, (uint8_t *)us, 208, lb, 864, wk, 3952) > 0); lb[26 * 32 + 31] = 255;"
+      "  assert(w7rt_plan_prof_reply((uint8_t *)a, 4096, (uint8_t *)h, 56, (uint8_t *)r, 96, t8, 0, (uint8_t *)sm, 16, (uint8_t *)us, 208, lb, 864, wk, 3952) == -1);"
+      "  for (int z = 0; z < 6561; ++z) { uint32_t dt[8]; for (int i = 0, q = z; i < 8; ++i, q /= 3) dt[i] = (uint32_t)(q % 3); uint64_t m0[2] = {0, 0}; W7ProfRec q[2] = {{.kind = 9}, {.kind = 10}};"
+      "    int64_t g = w7rt_plan_prof_group((uint8_t *)q, 96, 2, t8, 0, (uint8_t *)m0, 16, (uint8_t *)dt, 32, lb, 864); assert(g >= -1 && g <= 2 && (z || g == 2)); }"
+      "  h[1] = 2; h[2] = 1; r[0].ord = 7; assert(w7rt_plan_prof_reply((uint8_t *)a, 4096, (uint8_t *)h, 56, (uint8_t *)r, 96, t8, 0, (uint8_t *)sm, 16, (uint8_t *)us, 208, lb, 864, wk, 3952) == -1);"
+      "}")
+    "\n"))
+
+;; Gate 3 C11 harness, multi-table oracle: the C table checks, descriptor fill, and pairwise overlap test.
+(def- gate3-c-multi-oracle () -> str
+  (string-join
+    (list
+      "/* Oracle: the per-table C checks, descriptor fill and span push that the multi-table executors ran before w7rt_multi_table. */"
+      "static int64_t pushs(const TSlot *s, int cu, int wr, W7Span *sp, int64_t *n) { if (s->nbytes == 0) return 1; uint64_t b = cu ? s->dev : s->host;"
+      "  if (!b || UINT64_MAX - b < s->nbytes) return 0;"
+      "  sp[(*n)++] = (W7Span){b, b + s->nbytes, (uint8_t)wr, {0}}; return 1; }"
+      "static int sro(const TSlot *s) { return (s->mm && !s->mw) || s->ro || s->opt; }"
+      "static int fpc(int32_t d) { return d == 0 ? 0 : d == 7 ? 1 : d == 8 ? 2 : -1; }"
+      "static int64_t build_ref(int kind, int64_t k, int cu, int64_t fl, int64_t cop, const TSlot *S, const int64_t *ix, const int64_t *dm, uint64_t *hd) {"
+      "  static W7Span sp[2600]; int64_t n = 0; uint64_t (*H)[16] = (uint64_t (*)[16])hd; uint64_t (*R)[8] = (uint64_t (*)[8])hd;"
+      "#define P(s) (cu ? (s)->dev : (s)->host)"
+      "  if (kind == 2 && ix[0] && !pushs(&S[ix[0]], cu, 0, sp, &n)) return -1;"
+      "  for (int64_t t = 0; t < k; ++t) { __int128 vd, bd;"
+      "    if (kind < 2) { const int64_t *q = ix + t * 5, *d = dm + t * 5; const TSlot *p0 = &S[q[0]], *v = &S[q[1]], *o = &S[q[2]], *w = q[3] ? &S[q[3]] : NULL, *u = &S[q[4]];"
+      "      int64_t L = d[2] < 0 ? v->numel : d[2]; vd = (__int128)d[0] * d[1]; bd = (__int128)d[3] * d[1]; int c0 = fpc(p0->dtype), c1 = fpc(u->dtype), c2 = w ? fpc(w->dtype) : 0;"
+      "      if (d[0] < 0 || d[1] < 0 || d[3] < 0 || L < 0 || vd > INT64_MAX || bd > INT64_MAX || p0->cuda != cu || v->cuda != cu || o->cuda != cu || u->cuda != cu || (w && w->cuda != cu) || sro(u) ||"
+      "          c0 < 0 || c1 < 0 || c2 < 0 || (kind && c1) || (v->dtype != 2 && v->dtype != 4) || (o->dtype != 2 && o->dtype != 4) || (d[4] && w) ||"
+      "          p0->numel != (int64_t)(kind ? bd : vd) || u->numel != (int64_t)(kind ? vd : bd) || v->numel < L || o->numel <= d[3] || (w && w->numel < L)) return -t - 2;"
+      "      if (!pushs(u, cu, 1, sp, &n) || !pushs(p0, cu, 0, sp, &n) || !pushs(v, cu, 0, sp, &n) || !pushs(o, cu, 0, sp, &n) || (w && !pushs(w, cu, 0, sp, &n))) return -t - 2;"
+      "      uint64_t f = (d[4] ? 1u : 0u) | (w ? 2u : 0u) | (v->dtype == 4 ? 4u : 0u) | (o->dtype == 4 ? 8u : 0u) | (uint64_t)c0 << 4 | (uint64_t)c1 << 6 | (uint64_t)c2 << 8;"
+      "      uint64_t e[16] = {P(p0), P(v), P(o), w ? P(w) : 0, P(u), (uint64_t)d[0], (uint64_t)d[1], (uint64_t)L, (uint64_t)d[3], f, p0->nbytes, v->nbytes, o->nbytes, w ? w->nbytes : 0, u->nbytes, 0}; memcpy(H[t], e, 128);"
+      "    } else { const int64_t *q = ix + 1 + t * 3, *d = dm + t * 2; const TSlot *w = &S[q[0]], *g = &S[q[1]], *a = &S[q[2]]; vd = (__int128)d[0] * d[1];"
+      "      if (d[0] < 0 || d[1] < 0 || vd > INT64_MAX || w->cuda != cu || g->cuda != cu || a->cuda != cu || sro(w) || sro(a) || w->dtype != ((fl & 2) ? 7 : 0) || g->dtype || a->dtype ||"
+      "          w->numel != (int64_t)vd || g->numel != (int64_t)vd || a->numel != d[0]) return -t - 2;"
+      "      if (!pushs(w, cu, 1, sp, &n) || !pushs(a, cu, 1, sp, &n) || !pushs(g, cu, 0, sp, &n)) return -t - 2;"
+      "      uint64_t z = ((uint64_t)cop << 32) ^ ((uint64_t)t * 0xbf58476d1ce4e5b9ULL) ^ ((uint64_t)d[0] << 21) ^ (uint64_t)d[1];"
+      "      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; z = (z ^ (z >> 31)) ^ 0x9e3779b97f4a7c15ULL ^ 0;"
+      "      uint64_t e[8] = {P(w), P(g), P(a), (uint64_t)d[0], (uint64_t)d[1], (uint64_t)fl, z, 0}; memcpy(R[t], e, 64); } }"
+      "#undef P"
+      "  for (int64_t i = 0; i < n; ++i) for (int64_t j = i + 1; j < n; ++j) if ((sp[i].is_write || sp[j].is_write) && sp[i].base < sp[j].end && sp[j].base < sp[i].end) return 0;"
+      "  return 1; }")
+    "\n"))
+
+;; Gate 3 C11 harness, w7rt_multi_table against the oracle over 6,000 seeded ops, and EPOCH_POP over 4,000 slot tables.
+(def- gate3-c-multi-parity () -> str
+  (string-join
+    (list
+      "typedef struct { uint64_t base, nbytes; int64_t numel, meta; } SRef;"
+      "static SRef mkref(const TSlot *s, int cu) { return (SRef){cu ? s->dev : s->host, s->nbytes, s->numel, s->dtype | (s->cuda ? 256 : 0) | (sro(s) ? 512 : 0) | 1024}; }"
+      "/* Production sequence of rt_plan_multi_build: one leaf call per table, then the overlap check. Same codes as build_ref. */"
+      "static int64_t build_new(int kind, int64_t k, int cu, int64_t fl, int64_t cop, const TSlot *S, const int64_t *ix, const int64_t *dm, uint64_t *hd) {"
+      "  static uint8_t spb[2561 * 24], sc[1024 + 2561 * 8]; SRef r[5] = {{0}}; int64_t ns = 0, per = kind == 2 ? 3 : 5, lead = kind == 2, cap = k * 5 + 1;"
+      "#define TB(t) w7rt_multi_table(kind | cu << 2, (t), ns, fl, cop, (uint8_t *)r, 160, (const uint8_t *)dm, k * (kind == 2 ? 16 : 40), (uint8_t *)hd, k * (kind == 2 ? 64 : 128), spb, cap * 24)"
+      "  if (lead && ix[0]) { r[0] = mkref(&S[ix[0]], cu); if ((ns = TB(-1)) < 0) return -1; }"
+      "  for (int64_t t = 0; t < k; ++t) { for (int64_t j = 0; j < per; ++j) { int64_t q = ix[lead + t * per + j]; r[j] = q ? mkref(&S[q], cu) : (SRef){0}; } if ((ns = TB(t)) < 0) return -t - 2; }"
+      "#undef TB"
+      "  return w7rt_multi_spans_ok(spb, ns * 24, ns, sc, 1024 + cap * 8) == 1; }"
+      "static void test_multi_build_parity(void) {"
+      "  static TSlot S[64]; static uint8_t sc[1024 + 2561 * 8]; static uint64_t ha[8192], hb[8192]; static int64_t ix[2561], dm[2560]; int hist[4] = {0}; int64_t bad_t = 0;"
+      "  for (int it = 0; it < 6000; ++it) {"
+      "    int kind = it % 3, cu = (it / 3) & 1; int64_t k = 1 + (int64_t)(rng_next() % 4u), fl = (int64_t)(rng_next() % 4u), cop = (int64_t)(rng_next() % 999u), at = 0x10000; int s = 1;"
+      "    if (it % 500 == 0) k = 12;"
+      "    memset(S, 0, sizeof(S)); memset(ix, 0, sizeof(ix)); memset(ha, 0, sizeof(ha)); memset(hb, 0, sizeof(hb));"
+      "#define MK(dt_, n_) (S[s].in_use = 1, S[s].cuda = (uint8_t)cu, S[s].dtype = (dt_), S[s].numel = (n_), S[s].nbytes = (uint64_t)(n_) * 4u, S[s].host = cu ? 0x77 : (uint64_t)at, S[s].dev = cu ? (uint64_t)at : 0x99, at += (n_) * 4 + (int64_t)(rng_next() % 2u) * 64, (int64_t)s++)"
+      "    if (kind == 2 && rng_next() % 2u) ix[0] = MK(0, 64);"
+      "    for (int64_t t = 0; t < k; ++t) { int64_t V = (int64_t)(rng_next() % 9u), D = 1 + (int64_t)(rng_next() % 8u), B = (int64_t)(rng_next() % 5u), L = (int64_t)(rng_next() % 7u);"
+      "      if (kind == 2) { ix[1 + t * 3] = MK((fl & 2) ? 7 : 0, V * D); ix[2 + t * 3] = MK(0, V * D); ix[3 + t * 3] = MK(0, V); dm[t * 2] = V; dm[t * 2 + 1] = D; continue; }"
+      "      int md = (int)(rng_next() % 2u); static const int FD[] = {0, 7, 8}; int64_t *q = ix + t * 5, *d = dm + t * 5;"
+      "      q[0] = MK(FD[rng_next() % 3u], kind ? B * D : V * D); q[1] = MK(rng_next() % 2u ? 2 : 4, L + (int64_t)(rng_next() % 2u)); q[2] = MK(rng_next() % 2u ? 2 : 4, B + 1); q[3] = !md && rng_next() % 2u ? MK(FD[rng_next() % 3u], L + 1) : 0;"
+      "      q[4] = MK(kind ? 0 : FD[rng_next() % 3u], kind ? V * D : B * D); d[0] = V; d[1] = D; d[2] = rng_next() % 3u ? L : -1; d[3] = B; d[4] = md; }"
+      "    if (rng_next() % 3u == 0) { TSlot *x = &S[1 + rng_next() % (uint64_t)(s - 1)], *y = &S[1 + rng_next() % (uint64_t)(s - 1)]; int64_t *d = dm + rng_next() % (uint64_t)(k * (kind == 2 ? 2 : 5));"
+      "      switch (rng_next() % 14u) { case 0: x->cuda ^= 1; break; case 1: x->dtype = (int32_t)(rng_next() % 10u); break; case 2: x->numel += rng_next() % 2u ? 1 : -1; break; case 3: x->ro = 1; break; case 4: x->mm = 1; break; case 5: x->mm = x->mw = 1; break;"
+      "        case 6: x->opt = 1; break; case 7: x->dev = y->dev; x->host = y->host; break; case 8: x->dev = x->host = 0; break; case 9: x->dev = x->host = UINT64_MAX - 3; break; case 10: *d = -1; break; case 11: *d = 1LL << 40; break; case 12: *d = INT64_MAX; break; default: x->nbytes = 0; } }"
+      "#undef MK"
+      "    int64_t ref = build_ref(kind, k, cu, fl, cop, S, ix, dm, ha), hsz = k * (kind == 2 ? 64 : 128);"
+      "    int64_t got = build_new(kind, k, cu, fl, cop, S, ix, dm, hb);"
+      "    assert(got == ref); if (ref >= 0) assert(memcmp(ha, hb, (size_t)hsz) == 0);"
+      "    hist[ref == 1 ? 1 : ref == 0 ? 0 : ref == -1 ? 2 : 3]++; if (ref < -2) bad_t++; }"
+      "  assert(hist[0] > 50 && hist[1] > 2000 && hist[2] > 0 && hist[3] > 200 && bad_t > 50);"
+      "  /* Hostile direct calls: NULL or short slices, bad kind, table and span counts, and arbitrary ref bits never trap. */"
+      "  uint64_t rr[20] = {0}; uint8_t sb[144]; int64_t dd[5] = {0};"
+      "#define HT(m, t, n, r, rl, d, dl, h, hl, p, pl) w7rt_multi_table((m), (t), (n), 0, 0, (uint8_t *)(r), (rl), (uint8_t *)(d), (dl), (uint8_t *)(h), (hl), (p), (pl))"
+      "  assert(HT(0, 0, 0, NULL, 160, dd, 40, hb, 128, sb, 120) == -1 && HT(0, 0, 0, rr, 159, dd, 40, hb, 128, sb, 120) == -1 && HT(0, 0, 0, rr, 160, dd, 39, hb, 128, sb, 120) == -1);"
+      "  assert(HT(0, 0, 0, rr, 160, dd, 40, hb, 127, sb, 120) == -1 && HT(0, 0, 0, rr, 160, dd, 40, hb, 128, sb, 119) == -1 && HT(0, 0, 1, rr, 160, dd, 40, hb, 128, sb, 120) == -1);"
+      "  assert(HT(3, 0, 0, rr, 160, dd, 40, hb, 128, sb, 120) == -1 && HT(7, 0, 0, rr, 160, dd, 40, hb, 128, sb, 120) == -1 && HT(0, 1, 0, rr, 160, dd, 40, hb, 128, sb, 120) == -1);"
+      "  assert(HT(0, -2, 0, rr, 160, dd, 40, hb, 128, sb, 120) == -1 && HT(0, 512, 0, rr, 160, dd, 40, hb, 128, sb, 120) == -1 && HT(2, 0, -1, rr, 160, dd, 16, hb, 64, sb, 120) == -1);"
+      "  /* A valid table with room for five spans is accepted, and one byte or one table less is refused rather than trapped. */"
+      "  for (int i = 0; i < 5; ++i) { static const int64_t N5[5] = {32, 3, 3, 3, 16}, T5[5] = {0, 4, 4, 0, 0}; rr[i * 4] = 0x10000u * (uint64_t)(i + 1); rr[i * 4 + 1] = 256; rr[i * 4 + 2] = (uint64_t)N5[i]; rr[i * 4 + 3] = 1024u | (uint64_t)T5[i]; }"
+      "  dd[0] = 4; dd[1] = 8; dd[2] = 3; dd[3] = 2; assert(HT(0, 0, 0, rr, 160, dd, 40, hb, 128, sb, 120) == 5 && HT(0, 0, 0, rr, 160, dd, 40, hb, 128, sb, 119) == -1);"
+      "  assert(HT(0, 0, 1, rr, 160, dd, 40, hb, 128, sb, 143) == -1 && HT(0, 0, 0, rr, 159, dd, 40, hb, 128, sb, 120) == -1 && HT(0, 0, 0, rr, 160, dd, 39, hb, 128, sb, 120) == -1 && HT(0, 0, 0, rr, 160, dd, 40, hb, 127, sb, 120) == -1);"
+      "  for (int it = 0; it < 20000; ++it) { for (int i = 0; i < 20; ++i) rr[i] = rng_next() >> (rng_next() % 64u); for (int i = 0; i < 5; ++i) { dd[i] = (int64_t)(rng_next() >> (rng_next() % 64u)); if (it & 1) rr[i * 4 + 3] = 1024u | (it & 2 ? 256u : 0u) | rng_next() % 10u; }"
+      "    int64_t q = HT((it % 3) | (it & 2 ? 4 : 0), it % 7 == 0 ? -1 : 0, 0, rr, 160, dd, 40, hb, 128, sb, 120); assert(q >= -1 && q <= 5); }"
+      "#undef HT"
+      "  /* Span checker: ties on base need no further keys unless a span is empty. A far empty span forces the full sort. */"
+      "  int ov = 0; for (int it = 0; it < 20000; ++it) { W7Span q[13]; int n = 2 + (int)(rng_next() % 11u), bad = 0; memset(q, 0, sizeof(q));"
+      "    for (int i = 0; i < n; ++i) { q[i].base = 0x1000 + (rng_next() % 40u) * (it % 2 ? 1u : 0x10001u); q[i].end = q[i].base + 1 + rng_next() % 3u; q[i].is_write = rng_next() % 4u == 0; }"
+      "    for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) bad |= (q[i].is_write || q[j].is_write) && q[i].base < q[j].end && q[j].base < q[i].end;"
+      "    q[n] = (W7Span){1ULL << 50, 1ULL << 50, 0, {0}}; ov += bad;"
+      "    assert(w7rt_multi_spans_ok((uint8_t *)q, n * 24, n, sc, sizeof(sc)) == !bad && w7rt_multi_spans_ok((uint8_t *)q, (n + 1) * 24, n + 1, sc, sizeof(sc)) == !bad); }"
+      "  assert(ov > 2000 && ov < 19000);"
+      "  uint8_t kept[4096]; memset(S, 0, sizeof(S));"
+      "  for (int it = 0; it < 4000; ++it) { uint64_t keep[6]; int nk = (int)(rng_next() % 7u), want = 0; int64_t last = (int64_t)(rng_next() % 64u), ep = (int64_t)(rng_next() % 4u);"
+      "    for (int i = 1; i < 64; ++i) { S[i].in_use = rng_next() % 4u == 0; S[i].cuda = rng_next() % 3u == 0; S[i].gen = 1 + rng_next() % 3u; S[i].epoch = (int32_t)(rng_next() % 4u); }"
+      "    for (int i = 0; i < nk; ++i) keep[i] = (1 + rng_next() % 3u) << 15 | rng_next() % 64u;"
+      "    for (int64_t i = 1; i <= last; ++i) if (S[i].in_use && S[i].cuda && S[i].epoch >= ep) { int hit = 0; for (int j = 0; j < nk; ++j) hit |= (int64_t)(keep[j] & 32767u) == i && keep[j] >> 15 == S[i].gen; want |= !hit; }"
+      "    memset(kept, 0xff, sizeof(kept)); assert(w7rt_epoch_pop_has_cuda(last, ep, (uint8_t *)S, sizeof(S), (uint8_t *)keep, nk * 8, nk, kept, 4096) == want); }"
+      "  assert(w7rt_epoch_pop_has_cuda(64, 1, (uint8_t *)S, sizeof(S), kept, 0, 0, kept, 4096) == -1 && w7rt_epoch_pop_has_cuda(3, 1, (uint8_t *)S, sizeof(S), kept, 0, 0, kept, 4095) == -1); "
+      "}")
+    "\n"))
+
+;; Gate 3: compiles + executes C-ABI parity, R2/R3 regressions, & 68-leaf fuzz under Clang -O2 trapping UBSan + Valgrind Memcheck.
 (def- gate3-parity-fuzz! ((tmp str) (cc str) (host-objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((csrc (sh/path-join tmp "w7_gate3.c"))
          (exe (sh/path-join tmp "w7_gate3"))
-         (_w (write-file csrc (cat (gate3-c-part1) "\n" (gate3-c-part2) "\n" (gate3-c-part3) "\n" (gate3-c-part4) "\n")))
+         (_w (write-file csrc (cat (gate3-c-part1) "\n" (gate3-c-part2) "\n" (gate3-c-part3) "\n" (gate3-c-prof-oracle) "\n" (gate3-c-prof-parity) "\n"
+                                  (gate3-c-multi-oracle) "\n" (gate3-c-multi-parity) "\n" (gate3-c-part4) "\n")))
          (clang (sh/which "clang"))
          (use-ubsan (stringp clang))
          (cbin (if use-ubsan (str clang) cc))
@@ -947,9 +1143,9 @@
       (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "-q" exe) "")))
         (chk! (cat "Gate 3 Valgrind Memcheck failed: " (at vr 1) (at vr 2))
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_RT_GATE3_OK")))
-        (print (cat "[PASS] Gate 3: 67/67 C-ABI parity + H1-H5/M1-M4/R3 hostile probes + 512-round 67-leaf fuzz" ubsan-tag " + Valgrind Memcheck (0 errors, 0 leaks)")))
+        (print (cat "[PASS] Gate 3: 68/68 C-ABI parity + PLAN_PROFILE & multi-table oracle parity + H1-H5/M1-M4/R3 hostile probes + 512-round 68-leaf fuzz" ubsan-tag " + Valgrind Memcheck (0 errors, 0 leaks)")))
       (progn
-        (print (cat "[PASS] Gate 3: 67/67 C-ABI parity + H1-H5/M1-M4/R3 hostile probes + 512-round 67-leaf fuzz" ubsan-tag))
+        (print (cat "[PASS] Gate 3: 68/68 C-ABI parity + PLAN_PROFILE & multi-table oracle parity + H1-H5/M1-M4/R3 hostile probes + 512-round 68-leaf fuzz" ubsan-tag))
         (print "[SKIP] Gate 3 Valgrind Memcheck (valgrind not installed)")))
     t))
 
@@ -1095,6 +1291,75 @@
     (print "[PASS] Gate 4: freshly built scratch alien-ml-rt --backend cpu daemon suite (smoke + H1/H2/H6/M1/M2/M4 live regressions)")
     t))
 
+;; Gate 5 C source: rt_plan_multi_build with plan inputs outside the slot table, and the same ops through the raw-pointer API.
+(def- gate5-c () -> str
+  (string-join
+    (list
+      "#define ALIEN_ML_RT_LIBRARY 1"
+      "#include \"ext/ml/alien_ml_rt_lib.c\""
+      "#include <assert.h>"
+      "#undef NDEBUG"
+      "#define OK(x) do { if (!(x)) { fprintf(stderr, \"GATE5 FAIL line %d: %s | %s | %s\\n\", __LINE__, #x, ec, eb); exit(1); } } while (0)"
+      "static char ec[64], eb[256];"
+      "static void *build(RtState *st, int kind, struct RtPlanAdamwMulti *am, RtSlot *const *in, size_t sz) {"
+      "  RtPlanOp op; memset(&op, 0, sizeof(op)); op.kind = kind; op.adamw_multi = am; ec[0] = eb[0] = 0;"
+      "  return rt_plan_multi_build(st, &op, NULL, NULL, in, sz, \"OP\", ec, eb, sizeof(eb)); }"
+      "/* Plan inputs may be synthetic slots outside st->slots, and a lookup stamps the slot's CUDA use epoch. */"
+      "static void whitebox(void) {"
+      "  RtState *st = calloc(1, sizeof(*st)); RtSlot *far = calloc(4, sizeof(*far)), *in[4]; OK(st && far); RtPlanRef rf[10]; int64_t dm[10] = {4, 8, 3, 2, 0, 4, 8, 3, 2, 0};"
+      "  struct RtPlanAdamwMulti am; memset(&am, 0, sizeof(am)); memset(rf, 0, sizeof(rf)); am.k = 1; am.refs = rf; am.dims = dm;"
+      "  static const int64_t N[4] = {32, 3, 3, 16}; static const RtDtype T[4] = {DT_F32, DT_I64, DT_I64, DT_F32}; static const int J[4] = {0, 1, 2, 4};"
+      "  for (int cu = 0; cu < 2; ++cu) {"
+      "    st->is_cuda = cu != 0; st->comp_epoch = 9;"
+      "    for (int i = 0; i < 4; ++i) { uint64_t p = 0x100000u * (uint64_t)(i + 1); far[i] = (RtSlot){.in_use = true, .dtype = T[i], .numel = N[i], .nbytes = 256, .is_cuda = cu != 0, .host_ptr = (void *)(uintptr_t)p, .dev_ptr = (CUdeviceptr)p}; in[i] = &far[i];"
+      "      rf[J[i]] = (RtPlanRef){.kind = REF_INPUT, .idx = i}; }"
+      "    RtPlanEmbMultiDesc *d = build(st, POP_EMB_BAG_MULTI, &am, in, sizeof(*d)); OK(d && d->p0 == 0x100000u && d->p_out == 0x400000u && d->V == 4 && d->L == 3 && d->rsv[0] == 256); free(d);"
+      "    /* Table 0 is invalid: the baseline stopped there, so table 1's live handle keeps its epoch. */"
+      "    st->slots[5] = far[0]; st->slots[5].gen = 3; st->slots[5].last_use_epoch = 1; am.k = 2;"
+      "    for (int j = 0; j < 5; ++j) rf[5 + j] = (RtPlanRef){.kind = j == 3 ? REF_NONE : REF_HANDLE, .handle = rt_make_handle(5, 3)};"
+      "    far[1].dtype = DT_F32; OK(!build(st, POP_EMB_BAG_MULTI, &am, in, 128) && strcmp(ec, \"ERR_INVALID_ARG\") == 0 && strcmp(eb, \"invalid OP table 0\") == 0 && st->slots[5].last_use_epoch == 1);"
+      "    far[1].dtype = DT_I64; OK(!build(st, POP_EMB_BAG_MULTI, &am, in, 128) && strcmp(eb, \"invalid OP table 1\") == 0 && st->slots[5].last_use_epoch == (cu ? 9u : 1u));"
+      "    rf[6].handle++; rf[5].handle += 1u << 15; OK(!build(st, POP_EMB_BAG_MULTI, &am, in, 128) && strcmp(ec, \"ERR_STALE_HANDLE\") == 0 && strcmp(eb, \"stale OP handle\") == 0); am.k = 1; }"
+      "  free(far); free(st); }"
+      "/* The same ops through the public raw-pointer API. */"
+      "static int64_t mk(RtFfiState *st, const char *b) { char l[512], r[512]; uint64_t n = 0; long long id = -1; int c = snprintf(l, sizeof(l), \"V1 1 PLAN_CREATE_INLINE %s\", b);"
+      "  OK(alien_ml_ffi_rpc(st, l, (uint64_t)c, r, sizeof(r) - 1, &n) == 0); r[n] = 0; if (sscanf(r, \"OK 1 %lld\", &id) != 1) { fprintf(stderr, \"%s\", r); exit(1); } return id; }"
+      "static void public_api(void) {"
+      "  RtFfiState *st = alien_ml_ffi_create(\"cpu\", 2); OK(st); float w[32], g[32], a[4], o16[16], o32[32], x[32]; int64_t v[3] = {0, 1, 2}, of[3] = {0, 2, 3};"
+      "  for (int i = 0; i < 32; ++i) { w[i] = (float)i; g[i] = 0.5f; }"
+      "#define AR(p, n, t) {(uint64_t)(uintptr_t)(p), (n), (t), 0}"
+      "  RtDlPtrArg i1[] = {AR(w, 32, 0), AR(v, 3, 4), AR(of, 3, 4)}, r1[] = {AR(o16, 16, 0)}, r2[] = {AR(o32, 32, 0)};"
+      "  int64_t p = mk(st, \"INPUTS 3;OUTPUTS 1 0;NOPS 2;ALLOC f32 16 UNINIT;EMB_BAG_MULTI 1 sum p:0 p:1 p:2 none r:0 4 8 3 2\");"
+      "  OK(alien_ml_dlpack_plan_run_ptrs(st, p, 0, 3, i1, 1, r1, 0) == 0); for (int i = 0; i < 8; ++i) OK(o16[i] == (float)(8 + 2 * i) && o16[8 + i] == (float)(16 + i));"
+      "  p = mk(st, \"INPUTS 3;OUTPUTS 1 0;NOPS 2;ALLOC f32 32 UNINIT;EMB_BAG_BWD_MULTI 1 sum p:0 p:1 p:2 none r:0 4 8 3 2\"); i1[0].numel = 16;"
+      "  OK(alien_ml_dlpack_plan_run_ptrs(st, p, 0, 3, i1, 1, r2, 0) == 0); for (int i = 0; i < 8; ++i) OK(o32[i] == w[i] && o32[8 + i] == w[i] && o32[16 + i] == w[8 + i] && o32[24 + i] == 0.0f);"
+      "  char b[256], l[64], r[256]; uint64_t n = 0; unsigned long long hw = 0, ha = 0; OK(alien_ml_ffi_rpc(st, \"V1 1 FILL f32 32 1.0\", 20, r, 255, &n) == 0); r[n] = 0; OK(sscanf(r, \"OK 1 %llu\", &hw) == 1);"
+      "  OK(alien_ml_ffi_rpc(st, \"V1 1 FILL f32 4 0.0\", 19, r, 255, &n) == 0); r[n] = 0; OK(sscanf(r, \"OK 1 %llu\", &ha) == 1); (void)l; (void)a; (void)x;"
+      "  snprintf(b, sizeof(b), \"INPUTS 1;OUTPUTS 1 0;NOPS 2;FILL f32 16 3.0;ROWWISE_ADAGRAD_MULTI none 0.1 1e-8 0.0 0 1 h:%llu p:0 h:%llu 4 8\", hw, ha); p = mk(st, b);"
+      "  RtDlPtrArg i3[] = {AR(g, 32, 0)}; OK(alien_ml_dlpack_plan_run_ptrs(st, p, 0, 1, i3, 1, r1, 0) == 0);"
+      "  int c = snprintf(b, sizeof(b), \"V1 1 DOWNLOAD_INLINE %llu\", ha); OK(alien_ml_ffi_rpc(st, b, (uint64_t)c, r, 255, &n) == 0); r[n] = 0; OK(strncmp(r, \"OK 1 INLINE 16 0000803e\", 23) == 0);"
+      "  alien_ml_ffi_destroy(st); }"
+      "int main(void) { whitebox(); public_api(); puts(\"W7_RT_GATE5_OK\"); return 0; }")
+    "\n"))
+
+;; Gate 5: plan inputs that are not members of st->slots work on CPU and CUDA-tagged states, and failures stamp no later handle.
+(def- gate5-plan-inputs! ((tmp str) (cc str) (host-objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((deps (sh/path-join tmp "deps"))
+         (w2r (rb/emit-ptx-overlays-into "." deps "w2+w4"))
+         (_cw (chk! (cat "Gate 5: dep leaves failed: " (str (cdr w2r))) (eq (car w2r) 'ok)))
+         (src (sh/path-join tmp "w7_gate5.c"))
+         (exe (sh/path-join tmp "w7_gate5"))
+         (_w (write-file src (gate5-c)))
+         (cr (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." "-Iext/ml")
+                                  (split-dep-flags (cdr w2r) t nil)
+                                  (list src (sh/path-join deps "rt_dlpack_leaves.o") (sh/path-join deps "rt_dw_stream_leaves.o"))
+                                  (split-dep-flags (cdr w2r) nil nil) host-objs (list "-o" exe "-pthread" "-ldl" "-lm")) ""))
+         (_c (chk! (cat "Gate 5 build failed: " (at cr 2)) (fx= (at cr 0) 0)))
+         (rr (sh/exec-cmd (list exe) "")))
+    (chk! (cat "Gate 5 failed: " (at rr 1) (at rr 2)) (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7_RT_GATE5_OK")))
+    (print "[PASS] Gate 5: multi-table plan inputs outside the slot table (white-box CPU + CUDA-tagged, raw-pointer API) and epoch stamping")
+    t))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "m18_w7_rt_fs_"))
          (ar (find-tool "alien-run"))
@@ -1108,7 +1373,8 @@
                               (host-objs (car g2))
                               (daemon (cdr g2)))
                          (gate3-parity-fuzz! tmp cc host-objs)
-                         (gate4-daemon-smoke! tmp cc daemon))
+                         (gate4-daemon-smoke! tmp cc daemon)
+                         (if darwin (print "[SKIP] Gate 5: Linux-only link line") (gate5-plan-inputs! tmp cc host-objs)))
                        (print "M18_W7_RT_DAEMON_FS_OK")
                        0))))
     (sh/rm-rf tmp)

@@ -1,7 +1,7 @@
 ;;; ext/ml/kernels/rt_daemon_leaves_batch.aln -- Freestanding Typed Alien-S leaves for ext/ml/alien_ml_rt.c:
 ;;;   BATCH_RUN line splitting, O(n) LSB radix duplicate handle/reg checking, op prevalidation & ref scanning,
 ;;;   O(k) expiry bucketing & peak-live accounting, multi-tensor GRAD_NORM/EMB_BAG/RWAD descriptor & validation,
-;;;   O(n) LSB radix overlap/alias span verifier, VIEW bounds, Plan mmap cache, and PLAN_PROFILE helpers.
+;;;   O(n) LSB radix overlap/alias span verifier, VIEW bounds, and the Plan mmap cache.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
 
 ;; Shared fixed-width flat struct layouts (pinned with _Static_assert in ext/ml/alien_ml_rt.c).
@@ -16,45 +16,24 @@
       (poff  u64)
       (dummy i64))
 
-    ;; Input for w7rt_emb_multi_validate_table (120 bytes, 15 x i64).
-    (struct-layout W7EmbTblIn
-      (is_bwd i64)
-      (v_dim  i64)
-      (d_dim  i64)
-      (l_in   i64)
-      (b_dim  i64)
-      (mode   i64)
-      (s0_dt  i64)
-      (sv_dt  i64)
-      (so_dt  i64)
-      (su_dt  i64)
-      (sw_dt  i64)
-      (s0_n   i64)
-      (sv_n   i64)
-      (so_n   i64)
-      (su_n   i64))
+    ;; Leading fields of a live RtSlot (224-byte stride) read by the EPOCH_POP check.
+    (struct-layout W7Slot
+      (in_use      u8)
+      (next_free   i32)
+      (gen         u64)
+      (epoch       i32)
+      (dtype       i32)
+      (numel       i64)
+      (nbytes      u64)
+      (alloc_bytes u64)
+      (is_cuda     u8))
 
-    ;; Tail fields for w7rt_emb_multi_validate_table (32 bytes, 4 x i64).
-    (struct-layout W7EmbTblIn2
-      (sw_n   i64)
-      (has_sw i64)
-      (su_ro  i64)
-      (dev_ok i64))
-
-    ;; Input for w7rt_rwad_multi_validate_table (96 bytes, 12 x i64).
-    (struct-layout W7RwadTblIn
-      (v_dim  i64)
-      (d_dim  i64)
-      (is_f16 i64)
-      (sw_dt  i64)
-      (sg_dt  i64)
-      (sa_dt  i64)
-      (sw_n   i64)
-      (sg_n   i64)
-      (sa_n   i64)
-      (ro_bad i64)
-      (cur_op i64)
-      (t_idx  i64))))
+    ;; One resolved slot of a multi-table op (32 bytes). meta: dtype, cuda << 8, read-only << 9, present << 10.
+    (struct-layout W7SlotRef
+      (base   u64)
+      (nbytes u64)
+      (numel  i64)
+      (meta   i64))))
 
 ;; Shared internal (def-) slice guards, u64/i64 parsers, and O(n) LSB radix-pass helpers.
 (def xa-w7b-util-src ()
@@ -426,8 +405,10 @@
 
     ;; Deterministic O(n) LSB radix sort + sweep-line overlap verifier on count 24-byte RtAdamwSpan entries.
     ;; Uses scratch[0..1024+count*8) (256 u32 counts + two u32[count] index arrays) for (base asc, end asc, is_write desc).
+    ;; Only empty spans need the end and is_write keys: two non-empty spans with one base overlap in either order,
+    ;; so the sweep's answer does not depend on how such ties are sorted.
     ;; Returns 1=disjoint/safe, 0=illegal write/read overlap, -1=hostile slice.
-    (def w7rt_multi_spans_ok ((spans (slice u8 mut)) (count i64) (scratch (slice u8 mut))) -> i64
+    (def w7rt_multi_spans_ok ((spans (slice u8)) (count i64) (scratch (slice u8 mut))) -> i64
       (if (or (!= (call-leaf w7b_bad_sl spans) 0) (!= (call-leaf w7b_bad_sl scratch) 0)
               (< count 0) (> count 65536) (< (len spans) (* count 24))
               (< (len scratch) (+ 1024 (shl count 3))))
@@ -435,7 +416,7 @@
       (if (< count 2) (return 1))
       (let ((b0 i64 (load-u64 spans 0)) (e0 i64 (load-u64 spans 8))
             (w0 i64 (if (!= (at spans 16) 0) 1 0))
-            (bdiff i64 0) (ediff i64 0) (wdiff i64 0) (wc i64 0) (i i64 0))
+            (bdiff i64 0) (ediff i64 0) (wdiff i64 0) (wc i64 0) (empty i64 0) (i i64 0))
         (while (< i count)
           (let* ((o i64 (* i 24))
                  (b i64 (load-u64 spans o))
@@ -444,9 +425,11 @@
             (put-u32! scratch (+ 1024 (shl i 2)) i)
             (set! bdiff (bit-or bdiff (bit-xor b b0)))
             (set! ediff (bit-or ediff (bit-xor e e0)))
+            (if (u<= e b) (set! empty 1))
             (if (!= w w0) (set! wdiff 1))
             (set! wc (+ wc w)))
           (set! i (+ i 1)))
+        (if (= empty 0) (progn (set! ediff 0) (set! wdiff 0)))
         (let ((src_off i64 1024) (dst_off i64 (+ 1024 (shl count 2))))
           ;; Tertiary key: is_write descending (writes before reads).
           (if (!= wdiff 0)
@@ -501,7 +484,7 @@
         (set! k (* (bit-xor k (shr k 27)) m2))
         (return (bit-xor -7046029254386353131 (bit-xor k (shr k 31))))))))
 
-;; VIEW validation, EMB_BAG_MULTI / RWAD_MULTI table validators, Plan mmap cache, and PLAN_PROFILE helpers.
+;; VIEW validation and the EMB_BAG_MULTI / ROWWISE_ADAGRAD_MULTI descriptor builder over resolved slot refs.
 (def xa-w7b-plan-src ()
   '(
     ;; Validates VIEW op bounds and computes byte offset & byte size into out_bytes[0..16). Returns 1 ok / 0 bad.
@@ -519,82 +502,114 @@
         (put-u64! out_bytes 8 (* numel es))
         (return 1)))
 
-    ;; Validates one EMB_BAG_MULTI / EMB_BAG_BWD_MULTI table; writes (L_eff, flags) into out[0..16). Returns 1 ok / 0 bad.
-    (def w7rt_emb_multi_validate_table ((in1 (slice u8)) (in2 (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (!= (call-leaf w7b_bad_sl in1) 0) (!= (call-leaf w7b_bad_sl in2) 0)
-              (!= (call-leaf w7b_bad_sl out) 0) (< (len in1) (sizeof W7EmbTblIn))
-              (< (len in2) (sizeof W7EmbTblIn2)) (< (len out) 16))
-        (return 0))
-      (let* ((is_bwd i64 (field-get W7EmbTblIn is_bwd in1 0))
-             (v i64 (field-get W7EmbTblIn v_dim in1 0))
-             (d i64 (field-get W7EmbTblIn d_dim in1 0))
-             (l_in i64 (field-get W7EmbTblIn l_in in1 0))
-             (b i64 (field-get W7EmbTblIn b_dim in1 0))
-             (md i64 (field-get W7EmbTblIn mode in1 0))
-             (s0_dt i64 (field-get W7EmbTblIn s0_dt in1 0))
-             (sv_dt i64 (field-get W7EmbTblIn sv_dt in1 0))
-             (so_dt i64 (field-get W7EmbTblIn so_dt in1 0))
-             (su_dt i64 (field-get W7EmbTblIn su_dt in1 0))
-             (sw_dt i64 (field-get W7EmbTblIn sw_dt in1 0))
-             (s0_n i64 (field-get W7EmbTblIn s0_n in1 0))
-             (sv_n i64 (field-get W7EmbTblIn sv_n in1 0))
-             (so_n i64 (field-get W7EmbTblIn so_n in1 0))
-             (su_n i64 (field-get W7EmbTblIn su_n in1 0))
-             (sw_n i64 (field-get W7EmbTblIn2 sw_n in2 0))
-             (has_sw i64 (field-get W7EmbTblIn2 has_sw in2 0))
-             (su_ro i64 (field-get W7EmbTblIn2 su_ro in2 0))
-             (dev_ok i64 (field-get W7EmbTblIn2 dev_ok in2 0))
-             (l_eff i64 (if (< l_in 0) sv_n l_in)))
-        (if (or (< v 0) (< d 0) (< b 0) (< l_eff 0) (= dev_ok 0) (!= su_ro 0)) (return 0))
-        (if (or (!= (umulh v d) 0) (!= (umulh b d) 0)) (return 0))
-        (let ((vd i64 (* v d)) (bd i64 (* b d))
-              (c0 i64 (if (= s0_dt 0) 0 (if (= s0_dt 7) 1 (if (= s0_dt 8) 2 -1))))
-              (cu i64 (if (= su_dt 0) 0 (if (= su_dt 7) 1 (if (= su_dt 8) 2 -1))))
-              (cw i64 (if (= has_sw 0) 0 (if (= sw_dt 0) 0 (if (= sw_dt 7) 1 (if (= sw_dt 8) 2 -1))))))
-          (if (or (< vd 0) (< bd 0)) (return 0))
-          (if (or (< c0 0) (< cu 0) (< cw 0) (and (!= is_bwd 0) (!= cu 0))
-                  (and (!= sv_dt 2) (!= sv_dt 4)) (and (!= so_dt 2) (!= so_dt 4))
-                  (and (!= md 0) (!= has_sw 0)))
-            (return 0))
-          (if (or (!= s0_n (if (!= is_bwd 0) bd vd)) (!= su_n (if (!= is_bwd 0) vd bd))
-                  (< sv_n l_eff) (<= so_n b) (and (!= has_sw 0) (< sw_n l_eff)))
-            (return 0))
-          (let ((fl i64 (bit-or (if (!= md 0) 1 0)
-                         (bit-or (if (!= has_sw 0) 2 0)
-                          (bit-or (if (= sv_dt 4) 4 0)
-                           (bit-or (if (= so_dt 4) 8 0)
-                            (bit-or (shl c0 4)
-                             (bit-or (shl cu 6) (shl cw 8)))))))))
-            (put-u64! out 0 l_eff)
-            (put-u64! out 8 fl)
-            (return 1)))))
+    ;; Appends the nb-byte range at b to spans[ns] (24-byte RtAdamwSpan). An empty range adds nothing.
+    ;; Returns the new span count, or -1 for a null or wrapping range or an earlier failure.
+    (def- w7b_push_span ((spans (slice u8 mut)) (ns i64) (b i64) (nb i64) (is_write i64)) -> i64
+      (if (or (= nb 0) (< ns 0)) (return ns))
+      (if (or (= b 0) (u> nb (- -1 b))) (return -1))
+      (let ((o i64 (* ns 24)))
+        (put-u64! spans o b)
+        (put-u64! spans (+ o 8) (+ b nb))
+        (put-u64! spans (+ o 16) is_write)
+        (return (+ ns 1))))
 
-    ;; Validates one ROWWISE_ADAGRAD_MULTI table and writes SplitMix64 sr_seed into out_seed[0..8). Returns 1 ok / 0 bad.
-    (def w7rt_rwad_multi_validate_table ((in (slice u8)) (out_seed (slice u8 mut))) -> i64
-      (if (or (!= (call-leaf w7b_bad_sl in) 0) (!= (call-leaf w7b_bad_sl out_seed) 0)
-              (< (len in) (sizeof W7RwadTblIn)) (< (len out_seed) 8))
-        (return 0))
-      (let* ((v i64 (field-get W7RwadTblIn v_dim in 0))
-             (d i64 (field-get W7RwadTblIn d_dim in 0))
-             (is_f16 i64 (field-get W7RwadTblIn is_f16 in 0))
-             (sw_dt i64 (field-get W7RwadTblIn sw_dt in 0))
-             (sg_dt i64 (field-get W7RwadTblIn sg_dt in 0))
-             (sa_dt i64 (field-get W7RwadTblIn sa_dt in 0))
-             (sw_n i64 (field-get W7RwadTblIn sw_n in 0))
-             (sg_n i64 (field-get W7RwadTblIn sg_n in 0))
-             (sa_n i64 (field-get W7RwadTblIn sa_n in 0))
-             (ro_bad i64 (field-get W7RwadTblIn ro_bad in 0))
-             (cur_op i64 (field-get W7RwadTblIn cur_op in 0))
-             (t_idx i64 (field-get W7RwadTblIn t_idx in 0)))
-        (if (or (< v 0) (< d 0) (!= ro_bad 0) (!= (umulh v d) 0)) (return 0))
-        (let ((vd i64 (* v d)) (want_w i64 (if (!= is_f16 0) 7 0)))
-          (if (or (< vd 0) (!= sw_dt want_w) (!= sg_dt 0) (!= sa_dt 0)
-                  (!= sw_n vd) (!= sg_n vd) (!= sa_n v))
-            (return 0))
-          (put-u64! out_seed 0 (call-leaf w7rt_rwad_sr_seed cur_op t_idx v d))
-          (return 1))))))
+    ;; Validates EMB_BAG[_BWD]_MULTI table ti from its five slot refs (p0, values, offsets, weights or absent, out) and
+    ;; dims (V, D, L or -1, B, mode), fills its 128-byte RtPlanEmbMultiDesc, and appends its spans. New ns or -1.
+    (def- w7b_emb_table ((is_bwd i64) (is_cuda i64) (ti i64) (ns i64) (refs (slice u8)) (dims (slice u8))
+                         (hd (slice u8 mut)) (spans (slice u8 mut))) -> i64
+      (let* ((s0 i64 0) (sv i64 32) (so i64 64) (sw i64 96) (su i64 128)
+             (do i64 (* ti 40)) (ho i64 (shl ti 7))
+             (v i64 (load-u64 dims do)) (d i64 (load-u64 dims (+ do 8))) (l_in i64 (load-u64 dims (+ do 16)))
+             (b i64 (load-u64 dims (+ do 24))) (md i64 (load-u64 dims (+ do 32)))
+             (m0 i64 (field-get W7SlotRef meta refs s0)) (mv i64 (field-get W7SlotRef meta refs sv))
+             (mf i64 (field-get W7SlotRef meta refs so)) (mw i64 (field-get W7SlotRef meta refs sw))
+             (mu i64 (field-get W7SlotRef meta refs su))
+             (want i64 (if (!= is_cuda 0) 1280 1024))
+             (sv_n i64 (field-get W7SlotRef numel refs sv)) (l i64 (if (< l_in 0) sv_n l_in))
+             (sv_dt i64 (bit-and mv 255)) (so_dt i64 (bit-and mf 255))
+             (d0 i64 (bit-and m0 255)) (du i64 (bit-and mu 255)) (dw i64 (bit-and mw 255))
+             ;; Element codes: 0 f32, 1 f16, 2 bf16, -1 unsupported.
+             (c0 i64 (if (= d0 0) 0 (if (= d0 7) 1 (if (= d0 8) 2 -1))))
+             (cu i64 (if (= du 0) 0 (if (= du 7) 1 (if (= du 8) 2 -1))))
+             (cw i64 (if (= dw 0) 0 (if (= dw 7) 1 (if (= dw 8) 2 -1))))
+             (vd i64 (* v d)) (bd i64 (* b d)))
+        ;; Every required ref is present on the plan's backend, and the output is writable.
+        (if (or (!= (bit-and m0 1280) want) (!= (bit-and mv 1280) want) (!= (bit-and mf 1280) want) (!= (bit-and mu 1792) want))
+          (return -1))
+        (if (or (< v 0) (< d 0) (< b 0) (< l 0) (!= (umulh v d) 0) (!= (umulh b d) 0) (< vd 0) (< bd 0)) (return -1))
+        (if (or (< c0 0) (< cu 0) (< cw 0) (and (!= is_bwd 0) (!= cu 0))
+                (and (!= sv_dt 2) (!= sv_dt 4)) (and (!= so_dt 2) (!= so_dt 4)) (and (!= md 0) (!= mw 0)))
+          (return -1))
+        (if (or (!= (field-get W7SlotRef numel refs s0) (if (!= is_bwd 0) bd vd))
+                (!= (field-get W7SlotRef numel refs su) (if (!= is_bwd 0) vd bd))
+                (< sv_n l) (<= (field-get W7SlotRef numel refs so) b))
+          (return -1))
+        (if (!= mw 0)
+          (if (or (!= (bit-and mw 1280) want) (< (field-get W7SlotRef numel refs sw) l)) (return -1)))
+        (let ((p0 i64 (field-get W7SlotRef base refs s0)) (pv i64 (field-get W7SlotRef base refs sv))
+              (pf i64 (field-get W7SlotRef base refs so)) (pw i64 (if (= mw 0) 0 (field-get W7SlotRef base refs sw)))
+              (pu i64 (field-get W7SlotRef base refs su))
+              (n0 i64 (field-get W7SlotRef nbytes refs s0)) (nv i64 (field-get W7SlotRef nbytes refs sv))
+              (nf i64 (field-get W7SlotRef nbytes refs so)) (nw i64 (if (= mw 0) 0 (field-get W7SlotRef nbytes refs sw)))
+              (nu i64 (field-get W7SlotRef nbytes refs su))
+              (fl i64 (bit-or (if (!= md 0) 1 0) (bit-or (if (!= mw 0) 2 0) (bit-or (if (= sv_dt 4) 4 0)
+                       (bit-or (if (= so_dt 4) 8 0) (bit-or (shl c0 4) (bit-or (shl cu 6) (shl cw 8)))))))))
+          (put-u64! hd ho p0) (put-u64! hd (+ ho 8) pv) (put-u64! hd (+ ho 16) pf) (put-u64! hd (+ ho 24) pw)
+          (put-u64! hd (+ ho 32) pu) (put-u64! hd (+ ho 40) v) (put-u64! hd (+ ho 48) d) (put-u64! hd (+ ho 56) l)
+          (put-u64! hd (+ ho 64) b) (put-u64! hd (+ ho 72) fl) (put-u64! hd (+ ho 80) n0) (put-u64! hd (+ ho 88) nv)
+          (put-u64! hd (+ ho 96) nf) (put-u64! hd (+ ho 104) nw) (put-u64! hd (+ ho 112) nu)
+          (set! ns (call-leaf w7b_push_span spans ns pu nu 1))
+          (set! ns (call-leaf w7b_push_span spans ns p0 n0 0))
+          (set! ns (call-leaf w7b_push_span spans ns pv nv 0))
+          (set! ns (call-leaf w7b_push_span spans ns pf nf 0))
+          (return (call-leaf w7b_push_span spans ns pw nw 0)))))
 
-;; Plan mmap cache and PLAN_PROFILE helpers.
+    ;; Validates ROWWISE_ADAGRAD_MULTI table ti (weight, grad, accumulator refs; dims V, D), fills its 64-byte
+    ;; RtPlanRwadMultiDesc including the stochastic-rounding seed, and appends its spans. Returns new ns or -1.
+    (def- w7b_rwad_table ((flags i64) (cur_op i64) (is_cuda i64) (ti i64) (ns i64) (refs (slice u8)) (dims (slice u8))
+                          (hd (slice u8 mut)) (spans (slice u8 mut))) -> i64
+      (let* ((sw i64 0) (sg i64 32) (sa i64 64) (ho i64 (shl ti 6))
+             (want i64 (if (!= is_cuda 0) 1280 1024))
+             (v i64 (load-u64 dims (shl ti 4))) (d i64 (load-u64 dims (+ (shl ti 4) 8))) (vd i64 (* v d)))
+        (if (or (< v 0) (< d 0) (!= (umulh v d) 0) (< vd 0)) (return -1))
+        ;; The low byte is the dtype: weights are f32, or f16 with stochastic rounding. Weight and accumulator are writable.
+        (if (or (!= (field-get W7SlotRef meta refs sw) (+ want (if (!= (bit-and flags 2) 0) 7 0)))
+                (!= (bit-and (field-get W7SlotRef meta refs sg) -513) want) (!= (field-get W7SlotRef meta refs sa) want)
+                (!= (field-get W7SlotRef numel refs sw) vd) (!= (field-get W7SlotRef numel refs sg) vd)
+                (!= (field-get W7SlotRef numel refs sa) v))
+          (return -1))
+        (let ((pw i64 (field-get W7SlotRef base refs sw)) (pg i64 (field-get W7SlotRef base refs sg)) (pa i64 (field-get W7SlotRef base refs sa)))
+          (put-u64! hd ho pw) (put-u64! hd (+ ho 8) pg) (put-u64! hd (+ ho 16) pa)
+          (put-u64! hd (+ ho 24) v) (put-u64! hd (+ ho 32) d) (put-u64! hd (+ ho 40) flags)
+          (put-u64! hd (+ ho 48) (call-leaf w7rt_rwad_sr_seed cur_op ti v d))
+          (set! ns (call-leaf w7b_push_span spans ns pw (field-get W7SlotRef nbytes refs sw) 1))
+          (set! ns (call-leaf w7b_push_span spans ns pa (field-get W7SlotRef nbytes refs sa) 1))
+          (return (call-leaf w7b_push_span spans ns pg (field-get W7SlotRef nbytes refs sg) 0)))))))
+
+;; Multi-table op entry point.
+(def xa-w7b-build-src ()
+  '(
+    ;; Validates table ti of a multi-table op from its resolved slot refs, writes its descriptor into hd, and appends its
+    ;; byte ranges to spans[ns..]. kind 0/1: EMB_BAG[_BWD]_MULTI (5 refs, 5 dims); kind 2: ROWWISE_ADAGRAD_MULTI (3 refs, 2 dims).
+    ;; mode is kind + 4 for CUDA. ti = -1 appends refs[0] alone as a read (the optimizer state).
+    ;; Returns the new span count, or -1 for an invalid table or hostile input.
+    (def w7rt_multi_table ((mode i64) (ti i64) (ns i64) (flags i64) (cur_op i64) (refs (slice u8)) (dims (slice u8))
+                           (hd (slice u8 mut)) (spans (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7b_bad_sl refs) 0) (!= (call-leaf w7b_bad_sl dims) 0)
+              (!= (call-leaf w7b_bad_sl hd) 0) (!= (call-leaf w7b_bad_sl spans) 0)
+              (< mode 0) (> mode 6) (= (bit-and mode 3) 3) (< ti -1) (> ti 511) (< ns 0) (> ns 2556)
+              (< (len refs) 160) (< (len spans) (* (+ ns (if (< ti 0) 1 5)) 24)))
+        (return -1))
+      (if (< ti 0)
+        (return (call-leaf w7b_push_span spans ns (field-get W7SlotRef base refs 0) (field-get W7SlotRef nbytes refs 0) 0)))
+      (if (= (bit-and mode 3) 2)
+        (progn
+          (if (or (< (len dims) (shl (+ ti 1) 4)) (< (len hd) (shl (+ ti 1) 6))) (return -1))
+          (return (call-leaf w7b_rwad_table flags cur_op (shr mode 2) ti ns refs dims hd spans))))
+      (if (or (< (len dims) (* (+ ti 1) 40)) (< (len hd) (shl (+ ti 1) 7))) (return -1))
+      (return (call-leaf w7b_emb_table (bit-and mode 3) (shr mode 2) ti ns refs dims hd spans)))))
+
+;; Plan mmap cache reference recorder.
 (def xa-w7b-prof-src ()
   '(
     ;; Updates RtPlanMmapCache (592 B) for one RtPlanRef (kind: 2=REF_INPUT, 3=REF_HANDLE).
@@ -624,49 +639,7 @@
               (put-u32! mc 4 (bit-and (+ ne 1) 4294967295)))
             (put-u32! mc 4 4294967295))
           (return 0)))
-      (return 0))
-
-    ;; FNV-1a 32-bit hash for PLAN_PROFILE category aggregation.
-    (def w7rt_plan_prof_fnv1a ((s (slice u8))) -> i64
-      (if (!= (call-leaf w7b_bad_sl s) 0) (return 0))
-      (let ((h i64 2166136261) (i i64 0) (n i64 (len s)))
-        (while (< i n)
-          (set! h (bit-and (* (bit-xor h (at s i)) 16777619) 4294967295))
-          (set! i (+ i 1)))
-        (return h)))
-
-    ;; Maps (op_kind, has_live_kernel, kname) to PLAN_PROFILE label ID (0=verbatim kname, 1=k:fused, 2=k:unknown, 3..25=op/OTHER).
-    (def w7rt_plan_prof_label_id ((op_kind i64) (has_k i64) (kname (slice u8))) -> i64
-      (if (!= (call-leaf w7b_bad_sl kname) 0) (return 23))
-      (if (= op_kind 36)
-        (progn
-          (if (= has_k 0) (return 2))
-          (if (and (>= (len kname) 3) (= (load-u16 kname 0) 31334) (= (at kname 2) 95)) (return 1))
-          (return 0)))
-      (if (= op_kind 40) (return 3))
-      (if (= op_kind 1) (return 4))
-      (if (= op_kind 53) (return 5))
-      (if (= op_kind 9) (return 6))
-      (if (= op_kind 43) (return 7))
-      (if (= op_kind 10) (return 8))
-      (if (= op_kind 11) (return 9))
-      (if (= op_kind 15) (return 10))
-      (if (= op_kind 16) (return 11))
-      (if (= op_kind 54) (return 12))
-      (if (= op_kind 55) (return 13))
-      (if (= op_kind 56) (return 14))
-      (if (= op_kind 17) (return 15))
-      (if (= op_kind 18) (return 16))
-      (if (= op_kind 50) (return 17))
-      (if (= op_kind 51) (return 25))
-      (if (= op_kind 52) (return 18))
-      (if (= op_kind 6) (return 19))
-      (if (= op_kind 7) (return 20))
-      (if (= op_kind 12) (return 21))
-      (if (= op_kind 26) (return 22))
-      (if (= op_kind 27) (return 24))
-      (if (= op_kind 57) (return 26))
-      (return 23))))
+      (return 0))))
 
 ;; BATCH_RUN header parser (DONATE/OUTPUTS/NOPS) and Plan multi-tensor ref/dim parsers.
 (def xa-w7b-hdr-src ()
@@ -721,27 +694,7 @@
                 (if (= (call-leaf w7b_parse_u64 line vs (- p vs) out_vals (shl idx 3)) 0)
                   (progn (put-u64! out_cnt 0 idx) (return -3))))
               (set! idx (+ idx 1)))
-            (return 1)))))
-
-    ;; Inserts (new_key, new_idx) into descending top-K arrays top_keys[0..max_k*8) and top_idx[0..max_k*4).
-    ;; Returns new_n (<= max_k), or -1 on hostile slice.
-    (def w7rt_plan_prof_top_insert ((top_keys (slice u8 mut)) (top_idx (slice u8 mut))
-                                    (cur_n i64) (max_k i64) (new_key i64) (new_idx i64)) -> i64
-      (if (or (!= (call-leaf w7b_bad_sl top_keys) 0) (!= (call-leaf w7b_bad_sl top_idx) 0)
-              (<= max_k 0) (> max_k 64) (< cur_n 0) (> cur_n max_k)
-              (< (len top_keys) (shl max_k 3)) (< (len top_idx) (shl max_k 2)))
-        (return -1))
-      (if (and (= cur_n max_k) (u<= new_key (load-u64 top_keys (shl (- max_k 1) 3))))
-        (return cur_n))
-      (let ((nn i64 (if (< cur_n max_k) (+ cur_n 1) max_k))
-            (pos i64 (if (< cur_n max_k) cur_n (- max_k 1))))
-        (while (and (> pos 0) (u> new_key (load-u64 top_keys (shl (- pos 1) 3))))
-          (put-u64! top_keys (shl pos 3) (load-u64 top_keys (shl (- pos 1) 3)))
-          (put-u32! top_idx (shl pos 2) (load-u32 top_idx (shl (- pos 1) 2)))
-          (set! pos (- pos 1)))
-        (put-u64! top_keys (shl pos 3) new_key)
-        (put-u32! top_idx (shl pos 2) (bit-and new_idx 4294967295))
-        (return nn)))))
+            (return 1)))))))
 
 ;; Multi-tensor plan op parsers (GRAD_NORM_MULTI, EMB_BAG[_BWD]_MULTI, ROWWISE_ADAGRAD_MULTI).
 (def xa-w7b-mp-src ()
@@ -949,30 +902,31 @@
           (set! i (+ i 1)))
         (return nh)))
 
-    ;; Checks whether any active CUDA slot (flags[i]: bit0=in_use, bit1=is_cuda, epochs[i] >= cur_epoch)
-    ;; is NOT present in keep_slots[0..nkeep) (i32 slot indices). Uses scratch kept_bits[0..last_slot+1).
-    ;; Returns 1 if at least one CUDA slot would be freed, 0 otherwise, -1 hostile slice.
-    (def w7rt_epoch_pop_has_cuda ((last_slot i64) (cur_epoch i64) (slot_fl (slice u8)) (slot_ep (slice u8))
-                                  (keep_slots (slice u8)) (nkeep i64) (kept_bits (slice u8 mut))) -> i64
-      (if (or (!= (call-leaf w7b_bad_sl slot_fl) 0) (!= (call-leaf w7b_bad_sl slot_ep) 0)
-              (!= (call-leaf w7b_bad_sl keep_slots) 0) (!= (call-leaf w7b_bad_sl kept_bits) 0)
-              (< last_slot 0) (> last_slot 32768) (< nkeep 0) (> nkeep 32768)
-              (< (len slot_fl) (+ last_slot 1)) (< (len slot_ep) (shl (+ last_slot 1) 2))
-              (< (len keep_slots) (shl nkeep 2)) (< (len kept_bits) (+ last_slot 1)))
+    ;; Returns 1 if EPOCH_POP would free a live CUDA slot: in 1..last_slot, epoch >= cur_epoch, and not named by a
+    ;; live handle in keep_h (u64[nkeep]). kept is a 4096-byte scratch bitmap. Returns 0 otherwise, -1 on hostile input.
+    (def w7rt_epoch_pop_has_cuda ((last_slot i64) (cur_epoch i64) (slots (slice u8)) (keep_h (slice u8)) (nkeep i64)
+                                  (kept (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7b_bad_sl slots) 0) (!= (call-leaf w7b_bad_sl keep_h) 0)
+              (!= (call-leaf w7b_bad_sl kept) 0) (< (len kept) 4096)
+              (< last_slot 0) (>= last_slot 32768) (< nkeep 0) (> nkeep 32768)
+              (< (len slots) (* (+ last_slot 1) 224)) (< (len keep_h) (shl nkeep 3)))
         (return -1))
-      (let ((i i64 0))
-        (while (<= i last_slot)
-          (put! kept_bits i 0)
-          (set! i (+ i 1))))
-      (let ((k i64 0))
+      (let ((k i64 0) (i i64 0))
+        (while (< i 4096)
+          (put-u64! kept i 0)
+          (set! i (+ i 8)))
+        (set! i 1)
         (while (< k nkeep)
-          (let ((idx i64 (sar (shl (load-u32 keep_slots (shl k 2)) 32) 32)))
-            (if (and (> idx 0) (<= idx last_slot)) (put! kept_bits idx 1)))
-          (set! k (+ k 1))))
-      (let ((i i64 1))
+          (let* ((h i64 (load-u64 keep_h (shl k 3))) (s i64 (bit-and h 32767)))
+            (if (<= s last_slot)
+              (if (= (field-get W7Slot gen slots (* s 224)) (shr h 15))
+                (put! kept (shr s 3) (bit-or (at kept (shr s 3)) (shl 1 (bit-and s 7)))))))
+          (set! k (+ k 1)))
         (while (<= i last_slot)
-          (let ((fl i64 (at slot_fl i))
-                (ep i64 (sar (shl (load-u32 slot_ep (shl i 2)) 32) 32)))
-            (if (and (= (bit-and fl 3) 3) (>= ep cur_epoch) (= (at kept_bits i) 0)) (return 1)))
+          (let ((o i64 (* i 224)))
+            (if (and (!= (field-get W7Slot in_use slots o) 0) (!= (field-get W7Slot is_cuda slots o) 0)
+                     (>= (field-get W7Slot epoch slots o) cur_epoch)
+                     (= (bit-and (shr (at kept (shr i 3)) (bit-and i 7)) 1) 0))
+              (return 1)))
           (set! i (+ i 1)))
         (return 0)))))

@@ -21,7 +21,18 @@
     ;; status: 0=need_more, 1=clean, 2=has_nul, 3=has_cr.
     (struct-layout W7ScanLineOut
       (nl_pos i64)
-      (status i64))))
+      (status i64))
+
+    ;; One PLAN_PROFILE record (48 bytes): op fields and category fields share an index but not a meaning.
+    (struct-layout W7ProfRec
+      (ms   u64)
+      (cms  u64)
+      (kind i64)
+      (cnt  i64)
+      (rep  u32)
+      (gid  u32)
+      (ord  u32)
+      (xord u32))))
 
 ;; Shared internal (def-) slice guards, integer formatters, and ASCII helpers.
 (def xa-w7w-util-src ()
@@ -898,6 +909,267 @@
           (if (or (< p 0) (>= p cap)) (return -1))
           (put! dst p 0)
           (return p))))))
+
+;; PLAN_PROFILE op labels and category hashing.
+(def xa-w7w-prof-key-src ()
+  '(
+    ;; FNV-1a 32-bit hash for PLAN_PROFILE category aggregation.
+    (def w7rt_plan_prof_fnv1a ((s (slice u8))) -> i64
+      (if (!= (call-leaf w7w_bad_sl s) 0) (return 0))
+      (let ((h i64 2166136261) (i i64 0) (n i64 (len s)))
+        (while (< i n)
+          (set! h (bit-and (* (bit-xor h (at s i)) 16777619) 4294967295))
+          (set! i (+ i 1)))
+        (return h)))
+
+    ;; Maps (op_kind, has_live_kernel, kname) to PLAN_PROFILE label ID (0=verbatim kname, 1=k:fused, 2=k:unknown, 3..25=op/OTHER).
+    (def w7rt_plan_prof_label_id ((op_kind i64) (has_k i64) (kname (slice u8))) -> i64
+      (if (!= (call-leaf w7w_bad_sl kname) 0) (return 23))
+      (if (= op_kind 36)
+        (progn
+          (if (= has_k 0) (return 2))
+          (if (and (>= (len kname) 3) (= (load-u16 kname 0) 31334) (= (at kname 2) 95)) (return 1))
+          (return 0)))
+      (if (= op_kind 40) (return 3))
+      (if (= op_kind 1) (return 4))
+      (if (= op_kind 53) (return 5))
+      (if (= op_kind 9) (return 6))
+      (if (= op_kind 43) (return 7))
+      (if (= op_kind 10) (return 8))
+      (if (= op_kind 11) (return 9))
+      (if (= op_kind 15) (return 10))
+      (if (= op_kind 16) (return 11))
+      (if (= op_kind 54) (return 12))
+      (if (= op_kind 55) (return 13))
+      (if (= op_kind 56) (return 14))
+      (if (= op_kind 17) (return 15))
+      (if (= op_kind 18) (return 16))
+      (if (= op_kind 50) (return 17))
+      (if (= op_kind 51) (return 25))
+      (if (= op_kind 52) (return 18))
+      (if (= op_kind 6) (return 19))
+      (if (= op_kind 7) (return 20))
+      (if (= op_kind 12) (return 21))
+      (if (= op_kind 26) (return 22))
+      (if (= op_kind 27) (return 24))
+      (if (= op_kind 57) (return 26))
+      (return 23))
+
+    ;; Stores one label (bytes packed little-endian in a/b/c, length n) as the 32-byte row id of labs.
+    (def- w7w_lab_put ((labs (slice u8 mut)) (id i64) (a i64) (b i64) (c i64) (n i64)) -> i64
+      (let ((o i64 (shl id 5)))
+        (put-u64! labs o a)
+        (put-u64! labs (+ o 8) b)
+        (put-u64! labs (+ o 16) c)
+        (put-u64! labs (+ o 24) (shl n 56))
+        (return n)))
+
+    ;; Fills the 27-row label table indexed by w7rt_plan_prof_label_id (row 0 stays empty: verbatim kernel name).
+    (def- w7w_prof_labels ((labs (slice u8 mut))) -> i64
+      (put-u64! labs 24 0)
+      (call-leaf w7w_lab_put labs 1 28259044236343915 0 0 7) ;; k:fused
+      (call-leaf w7w_lab_put labs 2 8606218820622039659 110 0 9) ;; k:unknown
+      (call-leaf w7w_lab_put labs 3 289093209153 0 0 5) ;; ALLOC
+      (call-leaf w7w_lab_put labs 4 1280067910 0 0 4) ;; FILL
+      (call-leaf w7w_lab_put labs 5 1464158550 0 0 4) ;; VIEW
+      (call-leaf w7w_lab_put labs 6 1296909639 0 0 4) ;; GEMM
+      (call-leaf w7w_lab_put labs 7 21758533152232524 0 0 7) ;; LT_GEMM
+      (call-leaf w7w_lab_put labs 8 5066050 0 0 3) ;; BMM
+      (call-leaf w7w_lab_put labs 9 97054974889282 0 0 6) ;; BMM_EX
+      (call-leaf w7w_lab_put labs 10 5641115068268694853 306037546823 0 13) ;; EMBEDDING_BAG
+      (call-leaf w7w_lab_put labs 11 5641115068268694853 6287692789404819271 68 17) ;; EMBEDDING_BAG_BWD
+      (call-leaf w7w_lab_put labs 12 6865527910271438149 314946901325 0 13) ;; EMB_BAG_MULTI
+      (call-leaf w7w_lab_put labs 13 6865527910271438149 6074323788215113538 73 17) ;; EMB_BAG_BWD_MULTI
+      (call-leaf w7w_lab_put labs 14 6864984781459246930 6864683553658061889 314946901325 21) ;; ROWWISE_ADAGRAD_MULTI
+      (call-leaf w7w_lab_put labs 15 6864984781459246930 6864683553658061889 297766310995 21) ;; ROWWISE_ADAGRAD_STATE
+      (call-leaf w7w_lab_put labs 16 6864984781459246930 6864683553658061889 331808391504 21) ;; ROWWISE_ADAGRAD_PARAM
+      (call-leaf w7w_lab_put labs 17 6146673894993511489 5784122013484930124 0 16) ;; ADAMW_MULTI_STEP
+      (call-leaf w7w_lab_put labs 18 5931045405344223815 20640360125259597 0 15) ;; GRAD_NORM_MULTI
+      (call-leaf w7w_lab_put labs 19 1414742339 0 0 4) ;; CAST
+      (call-leaf w7w_lab_put labs 20 5932458278139219779 1145390153 0 12) ;; COPY_STRIDED
+      (call-leaf w7w_lab_put labs 21 4710559890748491090 5458264 0 11) ;; REDUCE_AXIS
+      (call-leaf w7w_lab_put labs 22 19236258174026324 0 0 7) ;; TBE_FWD
+      (call-leaf w7w_lab_put labs 23 353349686351 0 0 5) ;; OTHER
+      (call-leaf w7w_lab_put labs 24 6864707674597311060 19212120054907969 0 15) ;; TBE_BWD_ADAGRAD
+      (call-leaf w7w_lab_put labs 25 5566835442969560129 6866111793728413520 1346720851 20) ;; ADAMW_AMP_MULTI_STEP
+      (call-leaf w7w_lab_put labs 26 6002813827992737101 6007601054342270303 5260628 19) ;; MUON_GNS_MULTI_STEP
+      (return 27))))
+
+;; PLAN_PROFILE aggregation over 48-byte W7ProfRec records (index i holds op i and, separately, category i).
+(def xa-w7w-prof-agg-src ()
+  '(
+    ;; Label id of op i: kind bit 32 marks a live kernel whose name is names token i. Returns 0..26, or -1 on a bad span.
+    (def- w7w_prof_op_label ((recs (slice u8)) (sf (slice u8)) (sm (slice u8)) (i i64)) -> i64
+      (let* ((kd i64 (field-get W7ProfRec kind recs (* i 48)))
+             (mw i64 (load-u64 sm (shl i 3)))
+             (so i64 (shr mw 32))
+             (sn i64 (bit-and mw 4294967295)))
+        (if (> (+ so sn) (len sf)) (return -1))
+        (let ((nm (slice u8) (slice-sub sf so sn)))
+          (return (call-leaf w7rt_plan_prof_label_id (bit-and kd 4294967295) (shr kd 32) nm)))))
+
+    ;; Appends the label text of op i (row id of labs, or its kernel name when id is 0) at dst[pos..); new pos or -1.
+    (def- w7w_prof_put_label ((dst (slice u8 mut)) (pos i64) (labs (slice u8)) (sf (slice u8)) (sm (slice u8)) (id i64) (i i64)) -> i64
+      (if (= id 0) (return (call-leaf w7w_put_str_meta dst pos sf sm i)))
+      (let ((n i64 (at labs (+ (shl id 5) 31))))
+        (if (> n 24) (return -1))
+        (let ((row (slice u8) (slice-sub labs (shl id 5) n)))
+          (return (call-leaf w7w_copy_sl dst pos row)))))
+
+    ;; Label length of op i under label id.
+    (def- w7w_prof_label_len ((labs (slice u8)) (sm (slice u8)) (id i64) (i i64)) -> i64
+      (return (if (> id 0) (at labs (+ (shl id 5) 31)) (bit-and (load-u64 sm (shl i 3)) 4294967295))))
+
+    ;; FNV-1a hash of the label text of op i under label id.
+    (def- w7w_prof_label_hash ((labs (slice u8)) (sf (slice u8)) (sm (slice u8)) (id i64) (i i64)) -> i64
+      (if (> id 0)
+        (let ((row (slice u8) (slice-sub labs (shl id 5) (at labs (+ (shl id 5) 31)))))
+          (return (call-leaf w7rt_plan_prof_fnv1a row))))
+      (let ((nm (slice u8) (slice-sub sf (shr (load-u64 sm (shl i 3)) 32) (bit-and (load-u64 sm (shl i 3)) 4294967295))))
+        (return (call-leaf w7rt_plan_prof_fnv1a nm))))
+
+    ;; Returns 1 iff ops a and b (label ids ia and ib) have the same label text. A kernel may be named like an op.
+    (def- w7w_prof_same_label ((labs (slice u8)) (sf (slice u8)) (sm (slice u8)) (ia i64) (a i64) (ib i64) (b i64)) -> i64
+      (if (and (> ia 0) (> ib 0)) (return (if (= ia ib) 1 0)))
+      (let ((n i64 (call-leaf w7w_prof_label_len labs sm ia a))
+            (ao i64 (if (> ia 0) (shl ia 5) (shr (load-u64 sm (shl a 3)) 32)))
+            (bo i64 (if (> ib 0) (shl ib 5) (shr (load-u64 sm (shl b 3)) 32)))
+            (j i64 0))
+        (if (!= n (call-leaf w7w_prof_label_len labs sm ib b)) (return 0))
+        (while (< j n)
+          (if (!= (if (> ia 0) (at labs (+ ao j)) (at sf (+ ao j))) (if (> ib 0) (at labs (+ bo j)) (at sf (+ bo j)))) (return 0))
+          (set! j (+ j 1)))
+        (return 1)))))
+
+;; PLAN_PROFILE category grouping and top-K ranking.
+(def xa-w7w-prof-rank-src ()
+  '(
+    ;; Groups n ops by label text through an FNV-1a open-addressed table (tab: zeroed u32[power of two >= 2n]).
+    ;; Categories are numbered in table order, which fixes how equal times rank. Writes gid per op, rep (first op)
+    ;; and cnt per category, and the 864-byte label table labs (ord holds label ids until ranking). Returns the category count or -1 on hostile input.
+    (def w7rt_plan_prof_group ((recs (slice u8 mut)) (n i64) (sf (slice u8)) (sm (slice u8)) (tab (slice u8 mut)) (labs (slice u8 mut))) -> i64
+      (let ((cap i64 (shr (len tab) 2)) (i i64 0) (nc i64 0) (s i64 0))
+        (if (or (!= (call-leaf w7w_bad_sl recs) 0) (!= (call-leaf w7w_bad_sl sf) 0) (!= (call-leaf w7w_bad_sl sm) 0)
+                (!= (call-leaf w7w_bad_sl tab) 0) (!= (call-leaf w7w_bad_sl labs) 0) (< (len labs) 864)
+                (< n 0) (> n 65536) (< (len recs) (* n 48)) (< (len sm) (shl n 3))
+                (<= cap 0) (< cap (shl n 1)) (!= (bit-and cap (- cap 1)) 0))
+          (return -1))
+        (call-leaf w7w_prof_labels labs)
+        (while (< i n)
+          (let ((id i64 (call-leaf w7w_prof_op_label recs sf sm i)))
+            (if (< id 0) (return -1))
+            (field-put! W7ProfRec ord recs (* i 48) id)
+            ;; A fixed label always lands in one table slot, so its row remembers slot + 1 at byte 24.
+            (set! s (- (load-u32 labs (+ (shl id 5) 24)) 1))
+            (if (< s 0)
+              (let ((left i64 cap))
+                (set! s (bit-and (call-leaf w7w_prof_label_hash labs sf sm id i) (- cap 1)))
+                (while (= 1 1)
+                  (let ((r i64 (load-u32 tab (shl s 2))))
+                    (if (= r 0) (progn (put-u32! tab (shl s 2) (+ i 1)) (break)))
+                    (if (> r i) (return -1))
+                    (let ((rid i64 (field-get W7ProfRec ord recs (* (- r 1) 48))))
+                      (if (= (call-leaf w7w_prof_same_label labs sf sm id i rid (- r 1)) 1) (break))))
+                  (set! s (bit-and (+ s 1) (- cap 1)))
+                  (set! left (- left 1))
+                  (if (= left 0) (return -1)))
+                (if (> id 0) (put-u32! labs (+ (shl id 5) 24) (+ s 1)))))
+            (field-put! W7ProfRec gid recs (* i 48) s))
+          (set! i (+ i 1)))
+        (set! s 0)
+        (while (and (< s cap) (< nc n))
+          (let ((r i64 (load-u32 tab (shl s 2))))
+            (if (!= r 0)
+              (progn
+                (field-put! W7ProfRec rep recs (* nc 48) (- r 1))
+                (field-put! W7ProfRec cnt recs (* nc 48) 0)
+                (put-u32! tab (shl s 2) nc)
+                (set! nc (+ nc 1)))))
+          (set! s (+ s 1)))
+        (set! i 0)
+        (while (< i n)
+          (let ((g i64 (load-u32 tab (shl (field-get W7ProfRec gid recs (* i 48)) 2))))
+            (if (>= g nc) (return -1))
+            (field-put! W7ProfRec gid recs (* i 48) g)
+            (field-put! W7ProfRec cnt recs (* g 48) (+ (field-get W7ProfRec cnt recs (* g 48)) 1)))
+          (set! i (+ i 1)))
+        (return nc)))
+
+    ;; Ranks records 0..n-1 by time (by_cat=0: op ms into xord, 1: category cms into ord), largest first, ties by index.
+    ;; Slots [0..top) hold the best k. Slots [k..n) hold the rest in the order they were dropped, so the caller
+    ;; can sum their f64 times in one fixed order. work is 192 bytes of scratch. Returns top = min(n, k) or -1.
+    (def w7rt_plan_prof_rank ((recs (slice u8 mut)) (n i64) (k i64) (by_cat i64) (work (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl recs) 0) (!= (call-leaf w7w_bad_sl work) 0) (< (len work) 192)
+              (< n 0) (> n 65536) (< (len recs) (* n 48)) (<= k 0) (> k 16))
+        (return -1))
+      (slice-sub keys work 0 128)
+      (slice-sub idx work 128 64)
+      (let ((kf i64 (if (!= by_cat 0) 8 0)) (of i64 (if (!= by_cat 0) 40 44)) (nt i64 0) (i i64 0))
+        (while (< i n)
+          (let* ((raw i64 (load-u64 recs (+ (* i 48) kf)))
+                 (key i64 (if (and (> raw 0) (<= raw 9218868437227405312)) raw 0))
+                 (keep i64 1) (pos i64 nt))
+            (if (< nt k)
+              (set! nt (+ nt 1))
+              (let ((last i64 (- k 1)))
+                (if (u<= key (load-u64 keys (shl last 3))) (set! keep 0))
+                (put-u32! recs (+ (* i 48) of) (if (= keep 0) i (load-u32 idx (shl last 2))))
+                (set! pos last)))
+            (if (= keep 1)
+              (progn
+                (while (and (> pos 0) (u> key (load-u64 keys (shl (- pos 1) 3))))
+                  (put-u64! keys (shl pos 3) (load-u64 keys (shl (- pos 1) 3)))
+                  (put-u32! idx (shl pos 2) (load-u32 idx (shl (- pos 1) 2)))
+                  (set! pos (- pos 1)))
+                (put-u64! keys (shl pos 3) key)
+                (put-u32! idx (shl pos 2) i))))
+          (set! i (+ i 1)))
+        (set! i 0)
+        (while (< i nt)
+          (put-u32! recs (+ (* i 48) of) (load-u32 idx (shl i 2)))
+          (set! i (+ i 1)))
+        (return nt)))
+
+    ;; Formats the PLAN_PROFILE reply from ranked records. hdr is the w7rt_fmt_plan_profile header; us holds rounded
+    ;; microseconds for up to 16 categories, then up to 10 ops. labs comes from w7rt_plan_prof_group; work is
+    ;; 3952 bytes of scratch. Returns the reply length or -1.
+    (def w7rt_plan_prof_reply ((dst (slice u8 mut)) (hdr (slice u8)) (recs (slice u8)) (sf (slice u8)) (sm (slice u8)) (us (slice u8))
+                               (labs (slice u8)) (work (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl hdr) 0) (!= (call-leaf w7w_bad_sl recs) 0)
+              (!= (call-leaf w7w_bad_sl sf) 0) (!= (call-leaf w7w_bad_sl sm) 0) (!= (call-leaf w7w_bad_sl us) 0)
+              (!= (call-leaf w7w_bad_sl labs) 0) (!= (call-leaf w7w_bad_sl work) 0)
+              (< (len hdr) 56) (< (len us) 208) (< (len labs) 864) (< (len work) 3952))
+        (return -1))
+      (let ((nops i64 (load-u64 hdr 8)) (nc i64 (load-u64 hdr 16)) (nt i64 (load-u64 hdr 24)))
+        (if (or (< nops 0) (> nops 65536) (< nc 0) (> nc 16) (< nt 0) (> nt 10) (> nc nops) (> nt nops)
+                (< (len recs) (* nops 48)) (< (len sm) (shl nops 3)))
+          (return -1))
+        (slice-sub txt work 0 3328)
+        (slice-sub meta work 3328 208)
+        (slice-sub stat work 3536 416)
+        (let ((i i64 0) (p i64 0))
+          (while (< i 26)
+            (if (or (< i nc) (and (>= i 16) (< (- i 16) nt)))
+              (let* ((cat i64 (if (< i 16) 1 0))
+                     (r i64 (if (= cat 1) (field-get W7ProfRec ord recs (* i 48)) (field-get W7ProfRec xord recs (* (- i 16) 48)))))
+                (if (>= r nops) (return -1))
+                (let ((op i64 (if (= cat 1) (field-get W7ProfRec rep recs (* r 48)) r)))
+                  (if (>= op nops) (return -1))
+                  (let ((id i64 (if (and (= cat 0) (!= (shr (field-get W7ProfRec kind recs (* op 48)) 32) 0)) 0
+                                  (call-leaf w7w_prof_op_label recs sf sm op))))
+                    (if (or (< id 0) (> (bit-and (load-u64 sm (shl op 3)) 4294967295) 127)) (return -1))
+                    (let ((q i64 (call-leaf w7w_prof_put_label txt p labs sf sm id op)))
+                      (if (< q 0) (return -1))
+                      (put-u64! meta (shl i 3) (bit-or (shl p 32) (- q p)))
+                      (put-u64! stat (shl i 4) (if (= cat 1) (field-get W7ProfRec cnt recs (* r 48)) op))
+                      (put-u64! stat (+ (shl i 4) 8) (load-u64 us (shl i 3)))
+                      (set! p q))))))
+            (set! i (+ i 1)))
+          (slice-sub cm meta 0 128)
+          (slice-sub cs stat 0 256)
+          (slice-sub om meta 128 80)
+          (slice-sub os stat 256 160)
+          (return (call-leaf w7rt_fmt_plan_profile dst hdr txt cm cs txt om os)))))))
 
 ;; Blob and session directory path formatters.
 (def xa-w7w-path-src ()

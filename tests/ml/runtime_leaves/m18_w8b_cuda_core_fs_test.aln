@@ -1106,10 +1106,31 @@
     "  (void)s; (void)r; (void)c; (void)dt; (void)op; (void)cm; (void)st; ++g_nccl_calls; return ncclSuccess;\n"
     "}\n"))
 
+;; Reference packers for the launch-prep and PTX-pack differential checks.
+(def- c-launch-ref-src () -> str
+  (cat
+    "/* Reference packers for gate 8: snapshot the slots and run w8b_ck_launch_prep, as the header's former cold path did. */\n"
+    "typedef struct { int64_t flags, nbytes, addr, slot_ptr; } SlotSnap;\n"
+    "static const SlotSnap *snap_slots(int n, RtSlot *const *sp, bool pack) {\n"
+    "  static SlotSnap sn[RT_MAX_KERNEL_ARGS];\n"
+    "  for (int i = 0; i < n; ++i) sn[i] = !sp || !sp[i] ? (SlotSnap){0} : (SlotSnap){8 | sp[i]->in_use | (sp[i]->is_cuda << 1) | (rt_slot_is_readonly(sp[i]) << 2), (int64_t)sp[i]->nbytes,\n"
+    "      pack || sp[i]->is_cuda ? (int64_t)sp[i]->dev_ptr : (int64_t)(uintptr_t)sp[i]->host_ptr, (int64_t)(uintptr_t)sp[i]};\n"
+    "  return sn;\n"
+    "}\n"
+    "static int64_t ref_launch_prep(RtState *st, RtKernel *k, const int64_t g[6], uint32_t dsm, bool chk, bool plan, int n, const AlienArg *a, RtSlot *const *sp, CkLaunchPlan *lp, CkLaunchArg *la) {\n"
+    "  int64_t io[15] = {0, 1, st->is_cuda && st->cu.loaded, st->cu.is_capturing, chk, plan, rt_pool_cpu_budget(&st->pool), g[0], g[1], g[2], g[3], g[4], g[5], n, dsm | ((int64_t)!!sp << 32)};\n"
+    "  return w8b_ck_launch_prep((const uint8_t *)a, n * 32, (const uint8_t *)snap_slots(n, sp, false), sp ? n * 32 : 0, (uint8_t *)k, sizeof(*k), (uint8_t *)lp, sizeof(*lp), (uint8_t *)la, RT_MAX_KERNEL_ARGS * 40, (const uint8_t *)io, sizeof(io));\n"
+    "}\n"
+    "static int64_t ref_ptx_pack(int n, const AlienArg *a, RtSlot *const *sp, void **p, CUdeviceptr *d, int64_t *l) {\n"
+    "  int64_t io[15] = {1, n, (int64_t)(uintptr_t)d, (int64_t)(uintptr_t)l, (int64_t)(uintptr_t)&a[0].val};\n"
+    "  return w8b_ck_launch_prep((const uint8_t *)a, n * 32, (const uint8_t *)snap_slots(n, sp, true), sp ? n * 32 : 0, (uint8_t *)p, (RT_MAX_KERNEL_ARGS * 2 + 1) * 8, (uint8_t *)d, RT_MAX_KERNEL_ARGS * 8, (uint8_t *)l, RT_MAX_KERNEL_ARGS * 8, (const uint8_t *)io, sizeof(io));\n"
+    "}\n"))
+
 ;; Run header parity and fault-injection checks against the mock driver.
 (def- c-header-diff-src () -> str
   (cat
     (c-header-diff-mocks)
+    (c-launch-ref-src)
     "int main(void) {\n"
     "  HCHK(RT_CU_CARVEOUT_MIN_SMEM_BYTES == 48640u);\n"
     "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); HCHK(st != NULL);\n"
@@ -1209,7 +1230,7 @@
     "          memset(&lp_in, 0xaa, sizeof(lp_in)); memset(&lp_lf, 0x55, sizeof(lp_lf));\n"
     "          memset(la_in, 0xaa, sizeof(la_in)); memset(la_lf, 0x55, sizeof(la_lf));\n"
     "          int64_t r_in = rt_ck_launch_prep_inline(st, &kd, 4, 2, 1, 128, 2, 1, 1024u, ptx != 0, with_sp != 0, n, aa, spp, &lp_in, la_in);\n"
-    "          int64_t r_lf = rt_ck_launch_prep_cold(st, true, &kd, 4, 2, 1, 128, 2, 1, 1024u, ptx != 0, with_sp != 0, n, aa, spp, &lp_lf, la_lf);\n"
+    "          int64_t r_lf = ref_launch_prep(st, &kd, (const int64_t[6]){4, 2, 1, 128, 2, 1}, 1024u, ptx != 0, with_sp != 0, n, aa, spp, &lp_lf, la_lf);\n"
     "          HCHK(r_in == r_lf && r_in == (int64_t)n * (int64_t)sizeof(CkLaunchArg));\n"
     "          HCHK(memcmp(&lp_in, &lp_lf, sizeof(CkLaunchPlan)) == 0);\n"
     "          if (r_in > 0) HCHK(memcmp(la_in, la_lf, (size_t)r_in) == 0);\n"
@@ -1220,7 +1241,7 @@
     "          memset(d_in, 0, sizeof(d_in)); memset(d_lf, 0, sizeof(d_lf));\n"
     "          memset(l_in, 0, sizeof(l_in)); memset(l_lf, 0, sizeof(l_lf));\n"
     "          int64_t pi_in = rt_ck_ptx_pack_inline(n, aa, spp, p_in, d_in, l_in);\n"
-    "          int64_t pi_lf = rt_ck_ptx_pack_cold(n, aa, spp, p_lf, sizeof(p_lf), d_lf, sizeof(d_lf), l_lf, sizeof(l_lf));\n"
+    "          int64_t pi_lf = ref_ptx_pack(n, aa, spp, p_lf, d_lf, l_lf);\n"
     "          HCHK(pi_in == pi_lf);\n"
     "          for (int i = 0; i < n; ++i) HCHK(d_in[i] == d_lf[i] && l_in[i] == l_lf[i]);\n"
     "          for (int64_t j = 0; j < pi_in; ++j) {\n"
@@ -1235,6 +1256,17 @@
     "        }\n"
     "      }\n"
     "    }\n"
+    "  }\n"
+    "  /* 9. Unknown kernels and bad argument tables fail in validation with the documented rc, before any launch. */\n"
+    "  {\n"
+    "    AlienArg a1[1]; memset(a1, 0, sizeof(a1)); bool sub = true; uint32_t ef = 7; st->kernels[1].in_use = true; st->kernels[1].bx = st->kernels[1].by = st->kernels[1].bz = 1; st->kernels[1].cpu_nargs = -1;\n"
+    "    HCHK(!rt_kernel_launch(st, 0, 1, 1, 1, 1, 1, 1, 0, false, false, false, 0, NULL, NULL, &ef, &sub, ec, eb, sizeof(eb)) && !sub && ef == 0);\n"
+    "    HCHK(strcmp(ec, \"ERR_INVALID\") == 0 && strcmp(eb, \"kernel_launch validation failed (rc=1, i=0, j=0)\") == 0);\n"
+    "    HCHK(!rt_kernel_launch(st, 1, 1, 1, 1, 1, 1, 1, 0, false, false, false, -1, a1, NULL, &ef, &sub, ec, eb, sizeof(eb)) && strstr(eb, \"rc=3\"));\n"
+    "    HCHK(!rt_kernel_launch(st, 1, 1, 1, 1, 1, 1, 1, 0, false, false, false, RT_MAX_KERNEL_ARGS + 1, a1, NULL, &ef, &sub, ec, eb, sizeof(eb)) && strstr(eb, \"rc=3\"));\n"
+    "    HCHK(!rt_kernel_launch(st, 1, 1, 1, 1, 1, 1, 1, 0, false, false, false, 1, NULL, NULL, &ef, &sub, ec, eb, sizeof(eb)) && strstr(eb, \"rc=3\"));\n"
+    "    HCHK(!rt_kernel_launch(st, 1, 0, 1, 1, 1, 1, 1, 0, false, false, false, -1, a1, NULL, &ef, &sub, ec, eb, sizeof(eb)) && strstr(eb, \"rc=2\"));\n"
+    "    st->kernels[1].in_use = false;\n"
     "  }\n"
     "  free(ss); st->streams_state = NULL; free(st);\n"
     "  printf(\"W8B_HDR_DIFF_OK\\n\"); return 0;\n"
