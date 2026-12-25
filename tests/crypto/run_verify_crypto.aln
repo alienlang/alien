@@ -76,6 +76,8 @@
         "bench/verify/crypto/QuicTlsStateProofs.lean"
         "bench/verify/crypto/Scalar25519Extracted.lean"
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
+        "bench/verify/crypto/SlhDsaExtracted.lean"
+        "bench/verify/crypto/SlhDsaExtractedProof.lean"
         "bench/verify/crypto/SlhDsaProofs.lean"
         "bench/verify/crypto/TlsAndAsn1Proofs.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
@@ -334,8 +336,9 @@
               (g5 (step-provenance-neg g4 runner "ChaChaGhashExtracted.lean" "1227133513" "1227133512"))
               (g6 (step-provenance-neg g5 runner "TlsQuicKeyScheduleExtracted.lean" "68719476704" "68719476705"))
               (g7 (step-provenance-neg g6 runner "TlsSansIoExtracted.lean" "8388608" "8388609"))
-              (g8 (step-provenance-neg g7 runner "NoiseExtracted.lean" "65535" "65534")))
-         (->> g8
+              (g8 (step-provenance-neg g7 runner "NoiseExtracted.lean" "65535" "65534"))
+              (g9 (step-provenance-neg g8 runner "SlhDsaExtracted.lean" "49856" "49855")))
+         (->> g9
            (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-mldsa-extraction.aln" "--check")
              "[PASS] MlDsaNttExtracted is byte-identical to a fresh alien-lean extraction")
@@ -360,9 +363,12 @@
            (step-into "Noise rev 34 extraction provenance (check-noise-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-noise-extraction.aln" "--check")
              "[PASS] NoiseExtracted matches a fresh alien-lean extraction")
+           (step-into "SLH-DSA FIPS 205 extraction provenance (check-slhdsa-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-slhdsa-extraction.aln" "--check")
+             "[PASS] SlhDsaExtracted matches a fresh alien-lean extraction")
            (step-into "Live source mutations across all crypto extractions"
              (list runner "--lib-dir" "lib" "--lib-dir" "bench/verify" "bench/verify/crypto/test-crypto-mutants.aln")
-             "[PASS] crypto mutants: 15/15 killed across 11 outputs, 0 survived, 0 invalid")))))))
+             "[PASS] crypto mutants: 26/26 killed across 12 outputs, 0 survived, 0 invalid")))))))
 
 ;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)

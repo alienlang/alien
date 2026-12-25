@@ -69,18 +69,20 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 
 ## 3. Zero-Drift Lean 4.36.0 Extraction Proofs
 
-Across [`bench/verify/crypto/`](../bench/verify/crypto/), `AlienPrelude.lean` + `AlienTypedPrelude.lean` + **31** crypto Lean 4.36.0 files (**33** files / **1,803** public theorems total, including **1,409** crypto public theorems) prove **0 sorry**, **0 axiom**, **0 opaque**, **0 native_decide**, **0 macro**, `-DwarningAsError=true`, and 100% `#print axioms` auditing (`Init`/`Std` only, zero Mathlib):
+Across [`bench/verify/crypto/`](../bench/verify/crypto/), `AlienPrelude.lean` + `AlienTypedPrelude.lean` + **33** crypto Lean 4.36.0 files (**35** files / **1,830** public theorems total, including **1,434** crypto public theorems) prove **0 sorry**, **0 axiom**, **0 opaque**, **0 native_decide**, **0 macro**, `-DwarningAsError=true`, and 100% `#print axioms` auditing (`Init`/`Std` only, zero Mathlib):
 
-- **11 paired extraction proof modules (544 public theorems + 70 generated `AlienNative` typed-to-`AVal` bridge theorems across 9 `--typed` extracted modules):** `Field25519` (72 theorems), `Scalar25519` (23), `MlKemNtt` (57), `MlDsaNtt` (87),
+- **12 paired extraction proof modules (555 public theorems + 84 generated `AlienNative` typed-to-`AVal` bridge theorems across 9 of the 10 `--typed` extracted modules):** `Field25519` (72 theorems), `Scalar25519` (23), `MlKemNtt` (57), `MlDsaNtt` (87),
   `P256` (53 incl. SafeGCD `divsteps_26_invariants`), `AesCt` (67), `Poly1305` (37), `ChaChaGhash` (55),
   `TlsQuicKeySchedule` (33), `TlsSansIo` (32: RFC 8446 HRR/mTLS/record/suite guards + QUIC RFC 9001
-  `bswap32` involution/injectivity), and `Noise` (28: Noise rev 34 64-bit `inc_nonce_pair`
+  `bswap32` involution/injectivity), `Noise` (28: Noise rev 34 64-bit `inc_nonce_pair`
   monotonicity/exhaustion, `bswap32` involution and 64-bit AESGCM word-pair injectivity, XX/IK/NK wire
-  overheads).
-- **Zero silent drift:** `make verify-crypto-lean` runs all 33 proof files in parallel (`sh/run-parallel`), runs **8/8** live extraction drift checks (`check-*-extraction.aln --check`), and runs **7/7** negative tamper checks confirming that hand-editing a single literal in an extracted Lean bridge fails the gate.
+  overheads), and `SlhDsa` (11: FIPS 205 exact Table 2 parameter sets, ADRS tags, Section 10.2.2
+  pre-hash guards, split-64 `TreeIdx` div/mod + `AlienNative` bridges, `bswap32_fx`, message ceilings,
+  and CT 4-lane bit-packers; 11/11 live-mutant-bound).
+- **Zero silent drift:** `make verify-crypto-lean` runs all 35 proof files (33 crypto files + 2 shared preludes) in parallel (`sh/run-parallel`), runs **9/9** live extraction drift checks (`check-*-extraction.aln --check`), runs **8/8** negative tamper checks confirming that hand-editing a single literal in an extracted Lean bridge fails the gate, and kills **26/26** live semantic mutants across all 12 outputs.
 
 ```bash
-# Run all 33 crypto Lean 4.36.0 proof files in parallel + drift checks + tamper rejections:
+# Run all 35 Lean 4.36.0 proof files (33 crypto + 2 preludes) in parallel + drift checks + tamper rejections + 26/26 live mutants:
 VERIFY_JOBS=16 make verify-crypto-lean
 ```
 
@@ -141,7 +143,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```bash
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
-# Verifies 33 Lean 4.36.0 files / 1,803 public theorems (1,409 crypto public), 11 OpenSSL/reference diff drivers, 3,926 CT-taint + 864 CT-leaf checks,
+# Verifies 35 Lean 4.36.0 files / 1,830 public theorems (1,434 crypto public), 11 OpenSSL/reference diff drivers, 3,926 CT-taint + 864 CT-leaf checks,
 # 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity (23 pins), and 39 pure --caps none modules (0 skips).
 ```
 
