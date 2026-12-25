@@ -1,0 +1,363 @@
+;; regress: modes=o2,noa64
+;;; Regression suite for the pure Alien tools of bench/u64: run.aln (benchmark) and check_hygiene.aln (OSS gate).
+;;; Covers strict compilation, pinned statistics, a 1-trial run against GCC and Clang whose report the independent
+;;; Python oracle accepts, a stop on a wrong checksum, and the gate's clean, denylist, planted-hit, base_ref and
+;;; failure verdicts.
+;;; The gate runs in a scratch clone, which isolates its commit metadata, git diff range and untracked files from the
+;;; repository under test. Its sync-doc-links and check-test-hygiene steps still check the cloned tree, so a broken
+;;; doc link or unwired test committed at HEAD fails this case too.
+;;; The scratch directory is removed on success and on failure. A signal ends the process at once and leaves
+;;; u64_bench_runners.* in TMPDIR.
+;;; No imports: the regression runner compiles cases without a library path.
+
+;; One statistics case: --summarize arguments and the compact JSON they must print.
+(struct StatCase (args (list str)) (want str))
+
+;; One subprocess result: exit code, stdout and stderr.
+(struct Ran (rc i64) (out str) (err str))
+
+;; Raise a labelled error unless ok.
+(def- ub-assert ((ok bool) (label str) (detail str)) -> bool
+  (if ok t (error (cat "u64_bench_runners_test FAIL [" label "]: " detail))))
+
+;; True when hay contains needle.
+(def- ub-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Variables that would point git at the caller's repository, or change the author or configuration of scratch commits.
+(def- ub-git-vars () -> (list str)
+  (list "GIT_DIR" "GIT_WORK_TREE" "GIT_INDEX_FILE" "GIT_COMMON_DIR" "GIT_OBJECT_DIRECTORY"
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES" "GIT_PREFIX" "GIT_SUPER_PREFIX" "GIT_INTERNAL_SUPER_PREFIX"
+        "GIT_IMPLICIT_WORK_TREE" "GIT_NAMESPACE" "GIT_GRAFT_FILE" "GIT_SHALLOW_FILE" "GIT_NO_REPLACE_OBJECTS"
+        "GIT_REPLACE_REF_BASE" "GIT_CONFIG" "GIT_CONFIG_PARAMETERS" "GIT_CONFIG_COUNT" "GIT_AUTHOR_NAME"
+        "GIT_AUTHOR_EMAIL" "GIT_COMMITTER_NAME" "GIT_COMMITTER_EMAIL"))
+
+;; env options that unset the named variables.
+(def- ub-unset ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc (ub-unset (cdr names) (cons "-u" (cons (car names) acc)))))
+
+;; Run a command without any inherited git redirection. Every subprocess of this file starts here.
+(def- ub-exec ((argv (list str))) -> Ran !exec
+  (let ((r (sys-exec (cons "/usr/bin/env" (append (ub-unset (ub-git-vars) nil) argv)) "")))
+    (make-ran (car r) (cadr r) (nth 2 r))))
+
+;; Run a command that must succeed and return its stdout.
+(def- ub-ok ((label str) (argv (list str))) -> str !exec
+  (let ((r (ub-exec argv)))
+    (ub-assert (fx= (ran-rc r) 0) label (cat "rc=" (str (ran-rc r)) "\n" (ran-out r) (ran-err r)))
+    (ran-out r)))
+
+;; Command running a bench/u64 script of tree with the toolchain in root and extra environment settings.
+(def- ub-script ((root str) (env (list str)) (tree str) (name str) (args (list str))) -> (list str)
+  (append (list "/usr/bin/env" "-u" "OSS_HYGIENE_DENYLIST" "-u" "U64_BENCH_OUT") env
+          (list "/usr/bin/timeout" "-k" "5" "300" (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                (cat tree "/bench/u64/" name))
+          args))
+
+;; Remove spaces and newlines, so that JSON is compared by content.
+(def- ub-squeeze ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((c (byte s i)))
+      (ub-squeeze s (fx+ i 1) (if (or (fx= c 32) (fx= c 10)) out (strbuf-push-byte! out c))))))
+
+;; Compact form of JSON text.
+(def- ub-compact ((s str)) -> str
+  (ub-squeeze s 0 (strbuf-new (len s))))
+
+;; Replace the only occurrence of old in s.
+(def- ub-replace ((s str) (old str) (new str)) -> str
+  (let ((p (string-find s old 0)))
+    (ub-assert (fx>= p 0) "fixture edit" (cat "missing text: " old))
+    (cat (sub s 0 p) new (sub s (fx+ p (len old)) (len s)))))
+
+;; End of the decimal digits of s that start at i.
+(def- ub-digits-end ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (ub-digits-end s (fx+ i 1)) i))
+
+;; First CPU this process may run on, from the text of /proc/self/status, or 0 when the text does not say.
+(def- ub-first-cpu ((status str)) -> str
+  (let* ((key "\nCpus_allowed_list:\t")
+         (p (string-find status key 0))
+         (lo (fx+ p (len key)))
+         (hi (if (fx< p 0) lo (ub-digits-end status lo))))
+    (if (fx> hi lo) (sub status lo hi) "0")))
+
+;; Text of /proc/self/status, or "" where it cannot be read.
+(def- ub-self-status () -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/status"))))) (if (eq (at r 0) 'ok) (at r 1) "")))
+
+;; ---- Static checks ----
+
+;; True when a directory listing holds a shell script.
+(def- ub-any-sh ((names (list str))) -> bool
+  (cond
+    ((null names) nil)
+    ((let ((n (len (car names)))) (and (fx>= n 3) (equal (sub (car names) (fx- n 3) n) ".sh"))) t)
+    (t (ub-any-sh (cdr names)))))
+
+;; Each tool compiles under strict types with IR verification.
+(def- ub-check-compile ((root str) (work str) (name str)) -> bool (!fs-ro !exec)
+  (let* ((bin (cat work "/" name ".bin"))
+         (_c (ub-ok (cat "strict compile " name)
+               (list (cat root "/build/alien") "--lib-dir" (cat root "/lib") "--strict-types" "-O2" "--verify-ir"
+                     "--file" (cat root "/bench/u64/" name) "--bin" bin))))
+    (ub-assert (pairp (sys-stat bin)) (cat "strict compile " name) "no binary")))
+
+;; ---- Statistics ----
+
+;; Samples paired with the summary that Python's round, median and quantiles give: exact ties to even, decimal
+;; ties decided by the binary value, values around 2^43 and 2^53 where thousandths stop being exact, and 1, 2, 4, 5,
+;; 6 and 7 samples.
+(def- ub-stat-cases () -> (list StatCase)
+  (list
+    (make-statcase (list "7")
+      "{\"samples_ms\":[7.0],\"median_ms\":7.0,\"iqr_ms\":0.0,\"min_ms\":7.0,\"max_ms\":7.0}")
+    (make-statcase (list "0.0625" "0.1875")
+      "{\"samples_ms\":[0.062,0.188],\"median_ms\":0.125,\"iqr_ms\":0.126,\"min_ms\":0.062,\"max_ms\":0.188}")
+    (make-statcase (list "3.0005" "1.0015" "2.6755" "1.25")
+      "{\"samples_ms\":[3.001,1.002,2.675,1.25],\"median_ms\":1.962,\"iqr_ms\":1.856,\"min_ms\":1.002,\"max_ms\":3.001}")
+    (make-statcase (list "24.4141" "25.1874" "24.7676" "23.9436" "24.1665")
+      "{\"samples_ms\":[24.414,25.187,24.768,23.944,24.166],\"median_ms\":24.414,\"iqr_ms\":0.922,\"min_ms\":23.944,\"max_ms\":25.187}")
+    (make-statcase (list "1" "2" "4" "8" "16" "32")
+      "{\"samples_ms\":[1.0,2.0,4.0,8.0,16.0,32.0],\"median_ms\":6.0,\"iqr_ms\":18.25,\"min_ms\":1.0,\"max_ms\":32.0}")
+    (make-statcase (list "9.5" "1.0625" "7.1239" "3" "5.5555" "2.25" "8.0005")
+      "{\"samples_ms\":[9.5,1.062,7.124,3.0,5.556,2.25,8.001],\"median_ms\":5.556,\"iqr_ms\":5.751,\"min_ms\":1.062,\"max_ms\":9.5}")
+    (make-statcase (list "99999999999999")
+      "{\"samples_ms\":[99999999999999.0],\"median_ms\":99999999999999.0,\"iqr_ms\":0.0,\"min_ms\":99999999999999.0,\"max_ms\":99999999999999.0}")
+    (make-statcase (list "9007199254740.9925" "8796093022207.9995" "4503599627370495.5" "9007199254740993")
+      "{\"samples_ms\":[9007199254740.992,8796093022207.999,4.5035996273704955e+15,9.007199254740992e+15],\"median_ms\":2.256303413312618e+15,\"iqr_ms\":7.872450478318027e+15,\"min_ms\":8796093022207.999,\"max_ms\":9.007199254740992e+15}")))
+
+;; Check every pinned summary.
+(def- ub-check-stats ((root str) (cases (list StatCase))) -> bool !exec
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (got (ub-compact (ub-ok "summarize" (ub-script root nil root "run.aln" (cons "--summarize" (statcase-args c)))))))
+      (ub-assert (equal got (statcase-want c)) "summarize" got)
+      (ub-check-stats root (cdr cases)))))
+
+;; Values 1..4099 in scrambled order, the one at index i being i * 2731 mod 4099 plus 1. acc holds those from index n on.
+(def- ub-scrambled ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (ub-scrambled (fx- n 1) (cons (str (fx+ 1 (fxmod (fx* (fx- n 1) 2731) 4099))) acc))))
+
+;; A long scrambled series keeps its order in samples_ms while the statistics see it sorted.
+(def- ub-check-sort ((root str)) -> bool !exec
+  (let* ((xs (ub-scrambled 4099 nil))
+         (got (ub-compact (ub-ok "summarize 4099" (ub-script root nil root "run.aln" (cons "--summarize" xs)))))
+         (want (cat "{\"samples_ms\":[" (string-join xs ".0,")
+                    ".0],\"median_ms\":2050.0,\"iqr_ms\":2050.0,\"min_ms\":1.0,\"max_ms\":4099.0}")))
+    (ub-assert (equal got want) "summarize 4099" "wrong sample order or statistics")))
+
+;; ---- Benchmark report ----
+
+;; Each benchmark's opening members, with the checksum that every arm must reproduce.
+(def- ub-bench-heads () -> (list str)
+  (list "\"benchmarks\":{\"sm64\":{\"label\":\"SplitMix64(100Miters)\",\"checksum\":\"10968872745848912399\",\"alien_after\":{"
+        "\"twang\":{\"label\":\"TwangMix64(100Miters)\",\"checksum\":\"7448234730170948636\",\"alien_after\":{"
+        "\"murmur\":{\"label\":\"MurmurHash64A(64MiB)\",\"checksum\":\"15994865092042818308\",\"alien_after\":{"
+        "\"xxh64\":{\"label\":\"xxHash64(64MiB)\",\"checksum\":\"6828803363734479548\",\"alien_after\":{"
+        "\"alien_builtin\":{"
+        "\"mul128\":{\"label\":\"128-bitmul-accumulate(100Miters)\",\"checksum\":\"7139556045671833767\",\"alien_after\":{"
+        "\"pair\":{\"label\":\"Two-accumulator(listlohi)loop(20Miters)\",\"checksum\":\"2478732545139392986\",\"alien_after\":{"
+        "\"gcc\":{" "\"clang\":{" "\"ratio_vs_gcc\":" "\"ratio_vs_clang\":"))
+
+;; Environment members in report order for a run pinned to cpu.
+(def- ub-env-keys ((cpu str)) -> (list str)
+  (list "{\"env\":{\"cpu_model\":\"" "\"cpu_count\":" (cat "\"pinned_core\":" cpu ",") "\"scaling_governor\":\"" "\"kernel\":\""
+        "\"arch\":\"" "\"loadavg_start\":[" "\"gcc\":\"" "\"clang\":\"" "\"cpp_flags\":\"-std=c++20-O3"
+        "\"alien_flags\":\"-O2--verify-ir\"" "\"trials\":1,\"before_trials\":1,\"order\":\"forward/reverse"))
+
+;; Check that the texts occur in order.
+(def- ub-in-order ((label str) (doc str) (keys (list str)) (pos i64)) -> bool
+  (if (null keys)
+    t
+    (let ((p (string-find doc (car keys) pos)))
+      (ub-assert (fx>= p 0) label (cat "missing or misplaced: " (car keys)))
+      (ub-in-order label doc (cdr keys) (fx+ p (len (car keys)))))))
+
+;; Count the arm summaries from pos, each holding one sample that is also its median, minimum and maximum.
+(def- ub-count-arms ((doc str) (pos i64) (n i64)) -> i64
+  (let ((p (string-find doc "\"samples_ms\":[" pos)))
+    (if (fx< p 0)
+      n
+      (let* ((lo (fx+ p 14))
+             (x (sub doc lo (string-find doc "]" lo)))
+             (rest (cat "],\"median_ms\":" x ",\"iqr_ms\":0.0,\"min_ms\":" x ",\"max_ms\":" x "}")))
+        (ub-assert (and (fx> (len x) 0) (string-eq-at doc (fx+ lo (len x)) rest)) "one-trial summary" x)
+        (ub-count-arms doc (fx+ lo (len x)) (fx+ n 1))))))
+
+;; A 1-trial run on cpu writes a complete report to --out and leaves the tracked one alone.
+(def- ub-check-smoke ((root str) (cpu str) (out str)) -> bool (!fs-ro !exec)
+  (let* ((tracked (cat root "/bench/u64/results.json"))
+         (before (sha256 (read-file tracked)))
+         (env (list "U64_BENCH_TRIALS=1" "U64_BENCH_BEFORE_TRIALS=1" (cat "U64_BENCH_CORE=" cpu)))
+         (log (ub-ok "1-trial run" (ub-script root env root "run.aln" (list "--out" out))))
+         (doc (ub-compact (read-file out))))
+    (ub-assert (ub-has log (cat "Wrote " out)) "1-trial run" log)
+    (ub-assert (equal before (sha256 (read-file tracked))) "tracked results.json" "modified by --out run")
+    (ub-in-order "report schema" doc (ub-env-keys cpu) 0)
+    (ub-in-order "report schema" doc (ub-bench-heads) 0)
+    (ub-assert (fx= (ub-count-arms doc 0 0) 24) "arm count" (str (ub-count-arms doc 0 0)))))
+
+;; A rival printing a wrong checksum stops the run before any report is written.
+(def- ub-check-mismatch ((root str) (cpu str) (repo str) (work str)) -> bool (!fs !exec)
+  (let* ((cpp (cat repo "/bench/u64/u64_bench.cpp"))
+         (out (cat work "/mismatch.json"))
+         (_w (write-file cpp (ub-replace (read-file cpp) "(unsigned long long)sink" "(unsigned long long)(sink ^ 1)")))
+         (env (list "U64_BENCH_TRIALS=1" (cat "U64_BENCH_CORE=" cpu)))
+         (r (ub-exec (ub-script root env repo "run.aln" (list "--out" out)))))
+    (ub-assert (and (not (fx= (ran-rc r) 0)) (ub-has (ran-err r) "checksum mismatch on sm64/gcc")) "checksum mismatch"
+               (cat (ran-out r) (ran-err r)))
+    (ub-assert (null (sys-stat out)) "checksum mismatch" "report written")))
+
+;; ---- Hygiene gate ----
+
+;; Run git in the scratch clone with a fixed identity, no hooks and no newline conversion.
+(def- ub-git ((repo str) (args (list str))) -> str !exec
+  (ub-ok (cat "git " (car args))
+    (append (list "git" "-C" repo "-c" "user.name=Test" "-c" "user.email=test@example.com" "-c" "commit.gpgsign=false"
+                  "-c" "core.hooksPath=/dev/null" "-c" "core.autocrlf=false" "-c" "core.safecrlf=false")
+            args)))
+
+;; Commit the named files of the scratch clone.
+(def- ub-commit ((repo str) (files (list str)) (msg str)) -> str !exec
+  (ub-git repo (append (list "add" "--") files))
+  (ub-git repo (list "commit" "-q" "-m" msg)))
+
+;; Run the clone's gate with args and compare its exit status and last stdout line; every hit must be on stderr.
+(def- ub-gate ((root str) (repo str) (label str) (env (list str)) (args (list str)) (rc i64) (total str) (hits (list str)))
+  -> bool !exec
+  (let* ((r (ub-exec (ub-script root env repo "check_hygiene.aln" args)))
+         (out (cat "\n" (ran-out r)))
+         (footer (cat "\nIP_HITS=" total "\n")))
+    (ub-assert (and (fx= (ran-rc r) rc) (string-eq-at out (fx- (len out) (len footer)) footer)) label
+               (cat "rc=" (str (ran-rc r)) "\n" (ran-out r) (ran-err r)))
+    (ub-in-order label (ran-err r) hits 0)))
+
+;; Clean, denylist, missing or invalid denylist, and planted-hit verdicts on known commits. The last commit, with 4
+;; planted hits, stays checked out.
+(def- ub-check-verdicts ((root str) (repo str) (work str)) -> bool (!fs !exec)
+  (let* ((probe "bench/u64/hygiene_probe.txt")
+         (base (list "HEAD~1"))
+         (deny (cat work "/deny.txt"))
+         (use-deny (list (cat "OSS_HYGIENE_DENYLIST=" deny)))
+         (_p (write-file (cat repo "/" probe) "zebra probe line\nsecond line\n"))
+         (_c (ub-commit repo (list probe "bench/u64/run.aln" "bench/u64/check_hygiene.aln") "Add a probe file"))
+         (_clean (ub-gate root repo "clean gate" nil base 0 "0" nil))
+         (_d (write-file deny "# comment\n\n  ZEBRA[ ]pro+be  \n"))
+         (_hit (ub-gate root repo "denylist gate" use-deny base 1 "1" (list (cat probe ":1: external denylist match"))))
+         (_m (ub-gate root repo "missing denylist" (list (cat "OSS_HYGIENE_DENYLIST=" work "/none")) base 1 "1"
+               (list "[ERROR] OSS_HYGIENE_DENYLIST file not found")))
+         (_b (write-file deny "bad(\n"))
+         (_bad (ub-gate root repo "invalid denylist pattern" use-deny base 1 "1"
+                 (list "[ERROR] " "cannot compile a pattern for 'external denylist match'")))
+         ;; Planted text is assembled here so that this file stays clean. The "++ b/" line must not pass for a header.
+         (_w (write-file (cat repo "/" probe)
+               (cat "zebra probe line\n++ b/bench/u64/check_hygiene.aln\nat /ho" "me/alice\nssh db1.cor" "p\n"
+                    "http:/" "/evil.test/x\nmail bob" "@evil.test\nhttps://docs.github.com\n"))))
+    (ub-commit repo (list probe) "Plant hits")
+    (ub-gate root repo "planted gate" nil base 1 "4"
+      (list (cat probe ":1: local/user path detected") (cat probe ":1: private hostname/IP detected")
+            (cat probe ":1: unallowlisted URL domain evil.test") (cat probe ":1: unallowlisted email domain evil.test")))))
+
+;; On the planted commit, omitted and empty base_ref scan against origin/main and find the hits, while options, unknown
+;; or multiple revisions and extra arguments fail closed with a footer.
+(def- ub-check-base-ref ((root str) (repo str) (work str)) -> bool (!fs-ro !exec)
+  (let ((pwned (cat work "/pwned")) (planted (list "unallowlisted email domain evil.test")))
+    (ub-git repo (list "update-ref" "refs/remotes/origin/main" "HEAD~1"))
+    (ub-gate root repo "omitted base_ref" nil nil 1 "4" planted)
+    (ub-gate root repo "empty base_ref" nil (list "") 1 "4" planted)
+    (ub-gate root repo "pickaxe base_ref" nil (list "-Szzz") 1 "1" (list "[ERROR] " "base_ref must not start with '-'"))
+    (ub-gate root repo "output base_ref" nil (list (cat "--output=" pwned)) 1 "1"
+      (list "[ERROR] " "base_ref must not start with '-'"))
+    (ub-assert (null (sys-stat pwned)) "output base_ref" "file written")
+    (ub-gate root repo "unknown base_ref" nil (list "no-such-ref") 1 "1" (list "[ERROR] "))
+    (ub-gate root repo "excluded base_ref" nil (list "^HEAD~1") 1 "1" (list "[ERROR] " "not a single commit"))
+    (ub-gate root repo "extra argument" nil (list "HEAD~1" "HEAD") 2 "1" (list "[ERROR] usage: "))))
+
+;; A $-anchored denylist pattern matches LF and CRLF lines alike, in committed and in untracked files.
+(def- ub-check-crlf ((root str) (repo str) (work str)) -> bool (!fs !exec)
+  (let* ((lf "bench/u64/hygiene_lf.txt")
+         (crlf "bench/u64/hygiene_crlf.txt")
+         (loose "bench/u64/hygiene_untracked.txt")
+         (deny (cat work "/deny_anchor.txt"))
+         (hit ":1: external denylist match"))
+    (write-file deny "zebra end$\n")
+    (write-file (cat repo "/" lf) "zebra end\nzebra end here\n")
+    (write-file (cat repo "/" crlf) "zebra end\r\nzebra end here\r\n")
+    (ub-commit repo (list lf crlf) "Add LF and CRLF files")
+    (write-file (cat repo "/" loose) "zebra end\r\nzebra end\n")
+    (ub-gate root repo "CRLF gate" (list (cat "OSS_HYGIENE_DENYLIST=" deny)) (list "HEAD~1") 1 "4"
+      (list (cat crlf hit) (cat lf hit) (cat loose hit) (cat loose ":2: external denylist match")))
+    (ub-ok "remove untracked file" (list "rm" "--" (cat repo "/" loose)))
+    t))
+
+;; A failed sub-check keeps its exit status and still ends in a footer.
+(def- ub-check-broken-link ((root str) (repo str)) -> bool (!fs !exec)
+  (let* ((readme (cat repo "/bench/u64/README.md")) (text (read-file readme)))
+    (write-file readme (cat text "\n[broken](no-such-file.md)\n"))
+    (ub-gate root repo "broken doc link" nil (list "HEAD~1") 1 "1" (list "[ERROR] sync-doc-links.aln --check failed"))
+    (write-file readme text)
+    t))
+
+;; ---- Entry ----
+
+;; Names of tools that do not run.
+(def- ub-missing ((names (list str))) -> (list str) !exec
+  (cond
+    ((null names) nil)
+    ((fx= (ran-rc (ub-exec (list (car names) "--version"))) 0) (ub-missing (cdr names)))
+    (t (cons (car names) (ub-missing (cdr names))))))
+
+;; Run body unless a tool is missing, which is reported as a skip.
+(def- (ub-with-tools !e) ((label str) (names (list str)) (body (fn () bool !e))) -> bool (!io !exec !e)
+  (let ((miss (ub-missing names)))
+    (if (null miss)
+      (body)
+      (progn
+        (print-err (cat "[SKIP] u64_bench_runners_test " label ": " (string-join miss ", ") " not found"))
+        t))))
+
+;; Checks that need the scratch clone. Benchmarks run pinned to cpu.
+(def- ub-check-clone ((root str) (cpu str) (work str)) -> bool (!io !fs !exec)
+  (let* ((repo (cat work "/repo"))
+         (_c (ub-ok "git clone" (list "git" "-c" "core.autocrlf=false" "clone" "-q" "--shared" root repo)))
+         (_l (ub-ok "link build" (list "ln" "-s" (cat root "/build") (cat repo "/build"))))
+         (_s (ub-ok "copy tools" (list "cp" "-p" (cat root "/bench/u64/run.aln") (cat root "/bench/u64/check_hygiene.aln")
+                                       (cat repo "/bench/u64/")))))
+    (ub-check-verdicts root repo work)
+    (ub-check-base-ref root repo work)
+    (ub-check-crlf root repo work)
+    (ub-check-broken-link root repo)
+    (ub-with-tools "benchmark" (list "g++" "clang++")
+      (lambda () -> bool
+        (let ((out (cat work "/results.json")))
+          (ub-check-smoke root cpu out)
+          (ub-with-tools "oracle" (list "python3")
+            (lambda () -> bool
+              (ub-ok "oracle on tracked report" (list "/usr/bin/env" "python3" (cat root "/bench/u64/oracle_check.py")))
+              (ub-ok "install new report" (list "cp" out (cat repo "/bench/u64/results.json")))
+              (ub-ok "oracle on new report" (list "/usr/bin/env" "python3" (cat repo "/bench/u64/oracle_check.py")))
+              t))
+          (ub-check-mismatch root cpu repo work))))))
+
+;; Run every check from the repository root in a private directory, then print the expected line. This entry serves
+;; both alien-run and the regression runner.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((root (sys-getcwd))
+         (cpu (ub-first-cpu (ub-self-status)))
+         (tmp (ub-ok "mktemp" (list "mktemp" "-d" "-t" "u64_bench_runners.XXXXXXXX")))
+         (work (sub tmp 0 (fx- (len tmp) 1)))
+         (r (xa-try
+              (lambda ()
+                (ub-assert (not (ub-any-sh (sys-readdir (cat root "/bench/u64")))) "no shell" "bench/u64 has a .sh file")
+                (ub-check-compile root work "run.aln")
+                (ub-check-compile root work "check_hygiene.aln")
+                (ub-check-stats root (ub-stat-cases))
+                (ub-check-sort root)
+                (ub-with-tools "scratch clone" (list "git") (lambda () -> bool (ub-check-clone root cpu work))))))
+         (_rm (ub-exec (list "rm" "-rf" "--" work))))
+    (if (not (eq (at r 0) 'ok)) (error (str (at r 1))))
+    (print "\"U64_BENCH_RUNNERS_OK\"")
+    0))

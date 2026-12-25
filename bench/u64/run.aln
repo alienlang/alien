@@ -1,0 +1,395 @@
+#!/usr/bin/env alien-run
+;;; Reproducible u64 ALU benchmark: Alien BEFORE/AFTER against GCC and Clang C++20 -O3.
+;;; Usage: ./build/alien-run --lib-dir lib bench/u64/run.aln [--out FILE]
+;;;        ./build/alien-run --lib-dir lib bench/u64/run.aln --summarize MS...
+;;; Runs forward/reverse interleaved trials (A,B,C / C,B,A) after 1 warmup, pinned with taskset when it is
+;;; available, stops on any checksum difference between arms, and atomically writes 0.001 ms samples, medians,
+;;; IQRs and host/toolchain metadata to FILE (default bench/u64/results.json, or $U64_BENCH_OUT).
+;;; U64_BENCH_TRIALS (7), U64_BENCH_BEFORE_TRIALS (3), U64_BENCH_CORE (0) and TMPDIR tune a run.
+;;; --summarize prints the summary object of the given samples, for checking the statistics on their own.
+;;; Built programs go to a temporary directory that is removed on success and on error. A signal such as Ctrl-C
+;;; ends the process at once and leaves alien_u64_bench.* in TMPDIR.
+
+(import regex :as re)
+(import result :as r)
+(import sh :as sh)
+(import sjson :as json)
+
+;; One benchmark: its driver name, its label, and whether a split-limb BEFORE variant exists.
+(struct Case (key str) (label str) (before bool))
+
+;; One measured program: its results.json key and its command.
+(struct Arm (name str) (argv (list str)))
+
+;; One process result: the printed checksum and kernel milliseconds.
+(struct Sample (checksum str) (ms f64))
+
+;; Run settings after environment and command-line parsing.
+(struct Opt (trials i64) (before-trials i64) (core i64) (out str))
+
+;; Built programs plus the CPU-pinning command prefix.
+(struct Bins (pin (list str)) (alien str) (gcc str) (clang str))
+
+;; Statistics of one arm. Samples keep run order and every value is rounded to 0.001 ms.
+(struct Summary (samples (list f64)) (median f64) (iqr f64) (lo f64) (hi f64))
+
+;; Benchmarks in execution and report order.
+(def- cases () -> (list Case)
+  (list (make-case "sm64" "SplitMix64 (100M iters)" t)
+        (make-case "twang" "TwangMix64 (100M iters)" t)
+        (make-case "murmur" "MurmurHash64A (64 MiB)" t)
+        (make-case "xxh64" "xxHash64 (64 MiB)" t)
+        (make-case "mul128" "128-bit mul-accumulate (100M iters)" t)
+        (make-case "pair" "Two-accumulator (list lo hi) loop (20M iters)" nil)))
+
+;; ---- Statistics (bit-exact with Python round, statistics.median and statistics.quantiles) ----
+
+;; 2^e as an exact integer.
+(def- pow2 ((e int) (acc int)) -> int
+  (if (= e 0) acc (pow2 (- e 1) (* acc 2))))
+
+;; Round finite x >= 0 to 1/scale units (scale <= 1000) from its exact binary value, ties to even, as Python round
+;; does. A count of units above 2^53 is not always an exact f64, but x is then the closest f64 to the rounded value:
+;; neighbors of x are more than 1/scale apart, and rounding moves x by at most half of that.
+(def- round-to ((x f64) (scale i64)) -> f64
+  (let* ((bits (f64->bits x)) (expo (/ bits 4503599627370496)))
+    (cond
+      ((>= expo 2047) (error "timing statistic is negative or not finite"))
+      ((>= expo 1075) x)
+      ((< expo 1000) 0.0)
+      (t
+       (let* ((num (* scale (+ 4503599627370496 (mod bits 4503599627370496))))
+              (den (pow2 (- 1075 expo) 1))
+              (q (/ num den))
+              (rem2 (* 2 (mod num den)))
+              (up (or (> rem2 den) (and (= rem2 den) (= (mod q 2) 1))))
+              (units (if up (+ q 1) q)))
+         (if (> units 9007199254740992) x (f64/ (f64 units) (f64 scale))))))))
+
+;; Merge the ascending lists xs and ys after the reversed prefix acc.
+(def- merge-ms ((xs (list f64)) (ys (list f64)) (acc (list f64))) -> (list f64)
+  (cond
+    ((null xs) (append (reverse acc) ys))
+    ((null ys) (append (reverse acc) xs))
+    ((f64< (car ys) (car xs)) (merge-ms xs (cdr ys) (cons (car ys) acc)))
+    (t (merge-ms (cdr xs) ys (cons (car xs) acc)))))
+
+;; Merge neighboring runs in pairs, halving their number.
+(def- merge-pairs ((runs (list (list f64))) (acc (list (list f64)))) -> (list (list f64))
+  (if (or (null runs) (null (cdr runs)))
+    (append runs acc)
+    (merge-pairs (cdr (cdr runs)) (cons (merge-ms (car runs) (car (cdr runs)) nil) acc))))
+
+;; Merge ascending runs until one is left: O(n log n) comparisons and no deep recursion.
+(def- merge-runs ((runs (list (list f64)))) -> (list f64)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (merge-runs (merge-pairs runs nil)))))
+
+;; Split xs into runs of one value.
+(def- unit-runs ((xs (list f64)) (acc (list (list f64)))) -> (list (list f64))
+  (if (null xs) acc (unit-runs (cdr xs) (cons (list (car xs)) acc))))
+
+;; Ascending copy of xs by bottom-up merge sort.
+(def- sort-ms ((xs (list f64))) -> (list f64)
+  (merge-runs (unit-runs xs nil)))
+
+;; Median of the n ascending values xs.
+(def- median ((xs (list f64)) (n i64)) -> f64
+  (let ((mid (fx/ n 2)))
+    (if (fx= (fxmod n 2) 1)
+      (nth mid xs)
+      (f64/ (f64+ (nth (fx- mid 1) xs) (nth mid xs)) 2.0))))
+
+;; Quartile i (1 or 3) of n >= 2 ascending values by the exclusive method, on ranks i*(n+1)/4.
+(def- quartile ((xs (list f64)) (n i64) (i i64)) -> f64
+  (let* ((rank (fx* i (fx+ n 1)))
+         (j0 (fx/ rank 4))
+         (j (cond ((fx< j0 1) 1) ((fx> j0 (fx- n 1)) (fx- n 1)) (t j0)))
+         (delta (fx- rank (fx* j 4))))
+    (f64/ (f64+ (f64* (nth (fx- j 1) xs) (f64 (fx- 4 delta))) (f64* (nth j xs) (f64 delta))) 4.0)))
+
+;; Round every sample to 0.001 ms.
+(def- round-all ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (round-all (cdr xs) (cons (round-to (car xs) 1000) acc))))
+
+;; Summarize samples, kept in run order; order statistics use a merge-sorted copy. Below 4 samples the IQR is the
+;; full range.
+(def- summarize ((raw (list f64))) -> Summary
+  (let* ((samples (round-all raw nil)) (xs (sort-ms samples)) (n (len xs)))
+    (if (fx= n 0) (error "no samples to summarize"))
+    (let* ((lo (nth 0 xs))
+           (hi (nth (fx- n 1) xs))
+           (iqr (if (fx>= n 4) (f64- (quartile xs n 3) (quartile xs n 1)) (f64- hi lo))))
+      (make-summary samples (round-to (median xs n) 1000) (round-to iqr 1000) lo hi))))
+
+;; Quotient of two medians rounded to 1/scale; a zero denominator is an error, never infinity.
+(def- ratio ((num f64) (den f64) (scale i64)) -> f64
+  (if (f64> den 0.0) (round-to (f64/ num den) scale) (error "zero median in ratio")))
+
+;; ---- JSON text with members in insertion order and 2-space indentation ----
+
+;; Join rendered items between brackets, one per line, closing at indentation ind.
+(def- block ((open str) (items (list str)) (close str) (ind str)) -> str
+  (if (null items)
+    (cat open close)
+    (cat open "\n" ind "  " (string-join items (cat ",\n" ind "  ")) "\n" ind close)))
+
+;; One object member whose value is already rendered.
+(def- member ((key str) (value str)) -> str
+  (cat (json/encode key) ": " value))
+
+;; Render f64 values as JSON numbers.
+(def- ms-items ((xs (list f64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (ms-items (cdr xs) (cons (f64->str (car xs)) acc))))
+
+;; Render one arm summary at indentation ind.
+(def- summary-json ((x Summary) (ind str)) -> str
+  (block "{"
+         (list (member "samples_ms" (block "[" (ms-items (summary-samples x) nil) "]" (cat ind "  ")))
+               (member "median_ms" (f64->str (summary-median x)))
+               (member "iqr_ms" (f64->str (summary-iqr x)))
+               (member "min_ms" (f64->str (summary-lo x)))
+               (member "max_ms" (f64->str (summary-hi x))))
+         "}" ind))
+
+;; ---- Processes ----
+
+;; Compile a pattern written in this file.
+(def- pattern ((p str)) -> re/Regex
+  (match (re/regex-compile p) ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Capture group i of a match, or the empty string.
+(def- group ((m re/RegexMatch) (i i64)) -> str
+  (let ((g (re/regex-group m i))) (if (null g) "" g)))
+
+;; Run a command and return its stdout, or stop with its diagnostics.
+(def- checked ((argv (list str))) -> str !exec
+  (let ((res (sh/exec-cmd argv "")))
+    (if (fx= (at res 0) 0)
+      (at res 1)
+      (error (cat "exit " (str (at res 0)) " from " (string-join argv " ") "\n" (at res 1) (at res 2))))))
+
+;; Run one arm on the pinned core and parse its ("name" checksum ms) line.
+(def- run-arm ((pin (list str)) (arm Arm)) -> Sample !exec
+  (let* ((out (checked (append pin (arm-argv arm))))
+         (m (re/regex-find (pattern "\\(\"[^\"]+\"\\s+(\\d+)\\s+(\\d+(?:\\.\\d+)?)\\)") out)))
+    (if (null m)
+      (error (cat "unexpected output from " (arm-name arm) ": " (json/encode out)))
+      (make-sample (group m 1) (f64 (group m 2))))))
+
+;; Run one arm and return its time, stopping unless its checksum is want.
+(def- timed ((pin (list str)) (key str) (arm Arm) (want str)) -> f64 !exec
+  (let ((s (run-arm pin arm)))
+    (if (equal (sample-checksum s) want)
+      (sample-ms s)
+      (error (cat "checksum mismatch on " key "/" (arm-name arm) ": " (sample-checksum s) " != " want)))))
+
+;; Warm every arm once, checking each against the reference checksum.
+(def- warm ((pin (list str)) (key str) (arms (list Arm)) (want str)) -> str !exec
+  (if (null arms)
+    want
+    (let ((_ms (timed pin key (car arms) want))) (warm pin key (cdr arms) want))))
+
+;; Time each arm once in the given order, pushing onto its reversed samples.
+(def- trial ((pin (list str)) (key str) (arms (list Arm)) (want str) (rows (map str (list f64))))
+  -> (map str (list f64)) !exec
+  (if (null arms)
+    rows
+    (let* ((name (arm-name (car arms))) (ms (timed pin key (car arms) want)))
+      (trial pin key (cdr arms) want (put rows name (cons ms (map-get-or rows name nil)))))))
+
+;; Run n trials, reversing the arm order each time so that drift cancels.
+(def- trials ((pin (list str)) (key str) (arms (list Arm)) (want str) (n i64) (rows (map str (list f64))))
+  -> (map str (list f64)) !exec
+  (if (fx= n 0)
+    rows
+    (trials pin key (reverse arms) want (fx- n 1) (trial pin key arms want rows))))
+
+;; Summary of one arm's reversed samples.
+(def- arm-summary ((rows (map str (list f64))) (name str)) -> Summary
+  (summarize (reverse (map-get-or rows name nil))))
+
+;; ---- Benchmarks ----
+
+;; Alien arm calling run-case with the given variant name.
+(def- alien-arm ((b Bins) (name str) (variant str)) -> Arm
+  (make-arm name (list (bins-alien b) "--call" "run-case" "--args" (cat "(\"" variant "\")"))))
+
+;; Interleaved arms of a case; xxh64 also measures the built-in.
+(def- case-arms ((b Bins) (key str)) -> (list Arm)
+  (append (list (alien-arm b "alien_after" (cat key "-after"))
+                (make-arm "gcc" (list (bins-gcc b) key))
+                (make-arm "clang" (list (bins-clang b) key)))
+          (if (equal key "xxh64") (list (alien-arm b "alien_builtin" "xxh64-builtin")) nil)))
+
+;; Rendered summary members of the interleaved arms.
+(def- arm-members ((arms (list Arm)) (rows (map str (list f64))) (acc (list str))) -> (list str)
+  (if (null arms)
+    (reverse acc)
+    (let ((name (arm-name (car arms))))
+      (arm-members (cdr arms) rows (cons (member name (summary-json (arm-summary rows name) "      ")) acc)))))
+
+;; Measure one case, print its summary line and return its results.json member.
+(def- run-case ((b Bins) (o Opt) (c Case)) -> str (!io !exec)
+  (let* ((pin (bins-pin b))
+         (key (case-key c))
+         (arms (case-arms b key))
+         (want (sample-checksum (run-arm pin (car arms))))
+         (_warm (warm pin key (cdr arms) want))
+         (rows (trials pin key arms want (opt-trials o) (map)))
+         (after (arm-summary rows "alien_after"))
+         (gcc (arm-summary rows "gcc"))
+         (clang (arm-summary rows "clang"))
+         (med (summary-median after))
+         (vs-gcc (f64->str (ratio med (summary-median gcc) 1000)))
+         (vs-clang (f64->str (ratio med (summary-median clang) 1000)))
+         (head (append (list (member "label" (json/encode (case-label c))) (member "checksum" (json/encode want)))
+                       (arm-members arms rows nil)))
+         (tail (list (member "ratio_vs_gcc" vs-gcc) (member "ratio_vs_clang" vs-clang)))
+         (line (cat key ": alien=" (f64->str med) "ms (IQR " (f64->str (summary-iqr after))
+                    ") gcc=" (f64->str (summary-median gcc)) "ms clang=" (f64->str (summary-median clang))
+                    "ms ratio_gcc=" vs-gcc "x ratio_clang=" vs-clang "x ")))
+    (if (case-before c)
+      (let* ((arm (alien-arm b "alien_before" (cat key "-before")))
+             (before (arm-summary (trials pin key (list arm) want (opt-before-trials o) (map)) "alien_before"))
+             (speedup (f64->str (ratio (summary-median before) med 100))))
+        (print (cat line "before=" (f64->str (summary-median before)) "ms speedup=" speedup "x"))
+        (member key (block "{"
+                           (append head (list (member "alien_before" (summary-json before "      "))
+                                              (member "speedup_vs_before" speedup))
+                                   tail)
+                           "}" "    ")))
+      (progn
+        (print line)
+        (member key (block "{" (append head tail) "}" "    "))))))
+
+;; Measure every case in order.
+(def- run-cases ((b Bins) (o Opt) (cs (list Case)) (acc (list str))) -> (list str) (!io !exec)
+  (if (null cs) (reverse acc) (run-cases b o (cdr cs) (cons (run-case b o (car cs)) acc))))
+
+;; ---- Host metadata ----
+
+;; First capture group of a pattern in text, or a fallback.
+(def- capture ((p str) (text str) (fallback str)) -> str
+  (let ((m (re/regex-find (pattern p) text))) (if (null m) fallback (group m 1))))
+
+;; First non-blank text on the first line of a probe's output, or "unknown" when the probe fails.
+(def- probe ((argv (list str))) -> str !exec
+  (let ((res (sh/exec-cmd argv "")))
+    (if (fx= (at res 0) 0) (capture "\\A[ \\t]*(\\S(?:[^\\r\\n]*\\S)?)" (at res 1) "unknown") "unknown")))
+
+;; The three load averages, from procfs or sysctl.
+(def- load-items () -> (list str) (!fs-ro !exec !try)
+  (let* ((text (sh/read-file-or "/proc/loadavg" ""))
+         (src (if (equal text "") (probe (list "sysctl" "-n" "vm.loadavg")) text))
+         (m (re/regex-find (pattern "(\\d+\\.\\d+)\\s+(\\d+\\.\\d+)\\s+(\\d+\\.\\d+)") src)))
+    (if (null m)
+      nil
+      (ms-items (list (round-to (f64 (group m 1)) 100) (round-to (f64 (group m 2)) 100)
+                      (round-to (f64 (group m 3)) 100))
+                nil))))
+
+;; C++ flags for this architecture; x86-64 gets AVX2 to match Alien's runtime dispatch.
+(def- cpp-flags ((arch str)) -> (list str)
+  (append (list "-std=c++20" "-O3") (if (equal arch "x86_64") (list "-march=x86-64-v3") nil)))
+
+;; Rendered env object, captured before the first measurement.
+(def- env-json ((o Opt) (arch str) (gxx (list str)) (clangxx (list str))) -> str (!fs-ro !exec !try)
+  (let* ((core (str (opt-core o)))
+         (gov (sh/read-file-or (cat "/sys/devices/system/cpu/cpu" core "/cpufreq/scaling_governor") "")))
+    (block "{"
+      (list
+        (member "cpu_model" (json/encode (capture "(?m)^model name[^:\\n]*:[ \\t]*([^\\n]*\\S)"
+                                                  (sh/read-file-or "/proc/cpuinfo" "") "unknown")))
+        (member "cpu_count" (capture "\\A(\\d+)\\z" (probe (list "getconf" "_NPROCESSORS_ONLN")) "null"))
+        (member "pinned_core" core)
+        (member "scaling_governor" (json/encode (capture "(\\S+)" gov "unknown")))
+        (member "kernel" (json/encode (capture "\\A([^-]+)" (probe (list "uname" "-r")) "unknown")))
+        (member "arch" (json/encode arch))
+        (member "loadavg_start" (block "[" (load-items) "]" "    "))
+        (member "gcc" (json/encode (probe (append gxx (list "--version")))))
+        (member "clang" (json/encode (probe (append clangxx (list "--version")))))
+        (member "cpp_flags" (json/encode (string-join (cpp-flags arch) " ")))
+        (member "alien_flags" (json/encode "-O2 --verify-ir"))
+        (member "trials" (str (opt-trials o)))
+        (member "before_trials" (str (opt-before-trials o)))
+        (member "order" (json/encode (cat "forward/reverse interleaved (A,B,C / C,B,A; A,B,C,D / D,C,B,A for xxh64)"
+                                          " after 1 warmup; BEFORE runs separately (default 3 trials; "
+                                          "set U64_BENCH_BEFORE_TRIALS=7 for matched-N)"))))
+      "}" "  ")))
+
+;; ---- Command line ----
+
+;; Command running a C++ compiler by PATH order, so that an activated toolset wins over /usr/bin.
+(def- on-path ((name str)) -> (list str)
+  (list "/usr/bin/env" name))
+
+;; Environment variable value; unset and empty both give the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name))) (if (or (null v) (equal v "")) fallback v)))
+
+;; Integer environment setting of at least lo.
+(def- env-int ((name str) (fallback str) (lo i64)) -> i64 !exec
+  (let ((v (env-or name fallback)))
+    (if (re/regex-full-match-p (pattern "[0-9]{1,6}") v)
+      (let ((n (int v))) (if (fx>= n lo) n (error (cat name " must be at least " (str lo)))))
+      (error (cat name " must be a decimal integer")))))
+
+;; Repository root: two levels above this script, or the working directory for a directly run binary.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let* ((script (env-or "ALIEN_SCRIPT_PATH" ""))
+         (root (if (equal script "") (sys-getcwd) (sh/dirname (sh/dirname (sh/dirname script))))))
+    (if (sh/file-p (cat root "/bench/u64/u64_bench.aln"))
+      root
+      (error "bench/u64/u64_bench.aln not found; run from the repository root"))))
+
+;; Build all three programs in tmp, measure them and write the report.
+(def- bench ((root str) (tmp str) (o Opt)) -> i64 (!io !fs !exec !try)
+  (let* ((src (cat root "/bench/u64/u64_bench"))
+         (arch (probe (list "uname" "-m")))
+         (flags (cpp-flags arch))
+         (gxx (on-path "g++"))
+         (clangxx (on-path "clang++"))
+         (taskset (sh/which "taskset"))
+         (pin (if (null taskset) nil (list taskset "-c" (str (opt-core o)))))
+         (b (make-bins pin (cat tmp "/alien_bench") (cat tmp "/gcc_bench") (cat tmp "/clang_bench")))
+         (_alien (checked (list (cat root "/build/alien") "--file" (cat src ".aln") "-O2" "--verify-ir"
+                                "--bin" (bins-alien b))))
+         (_gcc (checked (append gxx flags (list (cat src ".cpp") "-o" (bins-gcc b)))))
+         (_clang (checked (append clangxx flags (list (cat src ".cpp") "-o" (bins-clang b)))))
+         (env (env-json o arch gxx clangxx))
+         (rows (run-cases b o (cases) nil))
+         (doc (block "{" (list (member "env" env) (member "benchmarks" (block "{" rows "}" "  "))) "}" "")))
+    (if (not (sh/write-atomic (opt-out o) (cat doc "\n") nil)) (error (cat "cannot write " (opt-out o))))
+    (print (cat "Wrote " (opt-out o)))
+    0))
+
+;; Parse --summarize arguments, each matching the decimal pattern num, as milliseconds.
+(def- parse-samples ((num re/Regex) (args (list str)) (acc (list f64))) -> (list f64)
+  (cond
+    ((null args) (reverse acc))
+    ((re/regex-full-match-p num (car args))
+     (parse-samples num (cdr args) (cons (f64 (car args)) acc)))
+    (t (error (cat "not a sample in ms: " (car args))))))
+
+;; Run the benchmark into out, or into the default report when out is empty.
+(def- run-to ((out str)) -> i64 (!io !fs !exec !try)
+  (let* ((root (repo-root))
+         (o (make-opt (env-int "U64_BENCH_TRIALS" "7" 1) (env-int "U64_BENCH_BEFORE_TRIALS" "3" 1)
+                      (env-int "U64_BENCH_CORE" "0" 0)
+                      (if (equal out "") (env-or "U64_BENCH_OUT" (cat root "/bench/u64/results.json")) out))))
+    (if (not (sh/dir-p (sh/dirname (opt-out o)))) (error (cat "no such directory for " (opt-out o))))
+    (sh/with-temp-dir "alien_u64_bench" (lambda ((tmp str)) -> i64 (bench root tmp o)))))
+
+;; Dispatch the command line.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv))) (n (len args)))
+    (cond
+      ((fx= n 0) (run-to ""))
+      ((and (fx= n 2) (equal (car args) "--out") (not (equal (nth 1 args) ""))) (run-to (nth 1 args)))
+      ((and (fx> n 1) (equal (car args) "--summarize"))
+       (print (summary-json (summarize (parse-samples (pattern "\\d+(?:\\.\\d+)?") (cdr args) nil)) ""))
+       0)
+      (t (print-err "usage: run.aln [--out FILE | --summarize MS...]") 2))))

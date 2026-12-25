@@ -122,7 +122,7 @@ Mirrors `xa-air-h2l-fp-select` over cold H2L state slots `12: u64-unbox-map` and
 
 ### 6.1 Benchmark Harness, Environment, and Comparative Results (x86-64 Only)
 
-- [`bench/u64/`](../../../bench/u64/README.md) (`u64_bench.aln`, `u64_bench.cpp`, `run.sh`, `results.json`): every run validates bit-identical checksums. `AMD EPYC-Genoa Processor` (`166` CPUs), Linux `6.16.1`, `taskset -c 0` on a loaded shared host; Alien `-O2 --verify-ir` vs `g++ (GCC) 11.5.0 20240719` / `clang version 22.1.3` (`-std=c++20 -O3`).
+- [`bench/u64/`](../../../bench/u64/README.md) (`u64_bench.aln`, `u64_bench.cpp`, `run.aln`, `results.json`): every run validates bit-identical checksums. `AMD EPYC-Genoa Processor` (`166` CPUs), Linux `6.16.1`, `taskset -c 0` on a loaded shared host; Alien `-O2 --verify-ir` vs `g++ (GCC) 11.5.0 20240719` / `clang version 22.1.3` (`-std=c++20 -O3`).
 - 1 warmup + `7` interleaved forward/reverse trials (BEFORE: `3`, `~2.8 s/trial`, `U64_BENCH_BEFORE_TRIALS=7` for matched-N); summaries from `0.001 ms` `samples_ms`.
 - Medians, AFTER (`u64`) vs BEFORE (`fx` split-limb), and Alien/GCC, Alien/Clang ratios:
   - SplitMix64 (100M, checksum `10968872745848912399`): `150.6 ms`, `18.5x`, `1.033x`, `1.029x`. TwangMix64 (100M, `7448234730170948636`): `516.4 ms`, `3.67x`, `0.935x`, `0.855x`.
@@ -151,7 +151,7 @@ Per [`docs/design-review.md`](../../design-review.md#2-the-panel-and-the-gate), 
   - `node bench/u64/wasm32_parity.mjs`; `python3 bench/u64/oracle_check.py`.
   - `./build/alien-ir-verify --self-test` AND `./build/alien-ir-verify --file tests/regress/codegen/u64_alu_test.aln` on x86-64 and `--target aarch64-linux` (`--strict-unpriv` on `bench/u64/u64_wasm_values.aln`) AND `./build/alien-run tests/multi_target/irv_regress_test.aln`.
   - `./build/alien-lean --self-test` and live Lean 4 `bench/u64/U64AluProofs.lean` (`0 sorry`, `0 sorryAx`); `./build/alien --file <f> --fmt-check` on new/modified `.aln`.
-  - **Fail-closed OSS hygiene (`IP_HITS=0`)**: `./bench/u64/check_hygiene.sh origin/main` runs `./tools/scripts/sync-doc-links.aln --check`, `./tools/scripts/check-test-hygiene.aln`, and a scanner that prints `IP_HITS=<N>` and exits nonzero whenever `N != 0`.
+  - **Fail-closed OSS hygiene (`IP_HITS=0`)**: `./build/alien-run --lib-dir lib bench/u64/check_hygiene.aln origin/main` runs `./tools/scripts/sync-doc-links.aln --check`, `./tools/scripts/check-test-hygiene.aln`, and a scanner that prints `IP_HITS=<N>` and exits nonzero whenever `N != 0`.
   - Scanner scope: `HEAD` author/committer/message, `git diff origin/main..HEAD` (incl. generated templates), untracked `bench/u64/` and `tests/regress/` files, `bench/u64/results.json` kernel format `^[0-9]+\.[0-9]+\.[0-9]+$`, `bench/u64/README.md` provenance, local/absolute user paths, private hostnames/TLDs/RFC-1918 IPs, public URL/email domain allowlist, `OSS_HYGIENE_DENYLIST`.
 - **Wave 2 (Closing the Remaining `1.09x`-`2.32x` Gaps and Loop-Invariant Seeds)**:
   - `adc` fusion (Section 3.1) for C++20 `-O3` parity on 100M `mul128`; do not re-unbox loop-invariant `val` parameters (`z`) consumed only by mod-`2^64` ops; skip redundant self-passed guards on public `def` self-tail back-edges.
