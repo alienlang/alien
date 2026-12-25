@@ -1,10 +1,10 @@
 # Library Directory Split: 50 Files per Directory
 
-Status: draft v5, awaiting confirmation of the round 3 fixes. All three round 3 reviews keep this design. v5 adds the one-file-per-module check (6.3), separates what W0 changes on purpose from what a move changes (Section 5), hands the `bench/verify` moves to the bench lane, and adds a planted violation for every check (6.1).
+Status: draft v6. All three round 4 reviews approve this design, and the five owners approved it on condition of three approvals. v6 records the round 4 fixes to W0 (Section 10) and the density gate, which has landed.
 
 Every directory should hold at most 50 direct tracked files. This design covers `lib/`, `ext/`, `bench/` and `docs/assets/bench/`. No file moves until it is approved.
 
-Evidence marked *v5* comes from the final W0 code, branch `reorg/dirsplit-w0-v2` on `3c18e8f03e`. *v3* and *v4* mark earlier W0 code. Other evidence is from the v2 prototype at `55d933038a`. Moved trees were scratch checkouts and are not committed.
+Evidence marked *v6* comes from the final W0 code, branch `reorg/dirsplit-w0-v3` on `b19e353886`. *v3* to *v5* mark earlier W0 code. Other evidence is from the v2 prototype at `55d933038a`. Moved trees were scratch checkouts and are not committed.
 
 ## 1. Decisions
 
@@ -34,7 +34,7 @@ Keeping names removes the cause of all three, instead of adding a proof step for
 - **Marker.** A root opts in with a regular file `TOPIC-FOLDERS` whose first line is `alien-topic-folders 1`. A linked, unreadable or unknown marker stops the search. A marker is one small file; a generated inventory would conflict on every move.
 - **Entry directory first, by exact path only.** It never has topic folders, even with a marker.
 - **Then every library root, in order.** In each root the exact path wins. If it is absent and the root opted in, the tool looks for the same file name in the topic folders of that package. Folders do not nest.
-- **Topic names are portable.** A topic is a lowercase letter followed by lowercase letters, digits or `_`, then `_mods`. Any other name ending in `_mods` is refused in an opted-in root, so a shell glob and the lookup always see the same folders.
+- **Names are lowercase and portable.** A topic is a lowercase letter followed by lowercase letters, digits or `_`, then `_mods`. Any other name ending in `_mods` is refused in an opted-in root, so a shell glob and the lookup always see the same folders. In this repository, module files and all folders below `lib/` must also have lowercase names: on macOS and Windows, `M.aln` answers for module `m`, while Linux ignores it. The trusted check refuses an uppercase letter there. Other files, such as `README.md`, are free, and hidden files are ignored.
 - **The first hit wins, but any stop in any root ends the search.** Stops are:
   - *ambiguous:* two topic folders of a package hold the same file name;
   - *refused:* a link, or something that is not a regular file or a real directory, on the way to the module; or a topic folder that is not a real directory;
@@ -94,7 +94,7 @@ A search lists each package once, on the first module it does not find at the ex
 - **F. Topic folders (recommended)**
   - Correctness and proofs: names do not change, so compiled output does not change. Section 5 has the evidence.
   - Outside code: source keeps working, and other library roots keep their meaning. `alien-sci` and private users must rebuild the tools when they update.
-  - Work: one 246-line helper, 201 fewer lines in the tools that use it, and the Section 6 fixes. No import line changes.
+  - Work: one 320-line helper, 198 fewer lines in the tools that use it, and the Section 6 fixes. No import line changes.
   - Folders can follow the subject and not the spelling, and one rule covers every package.
   - Clarity: a path no longer spells the whole module name. The file name still does, so searching for `png_decode.aln` finds it. This is the main price.
 
@@ -104,14 +104,14 @@ A search lists each package once, on the first module it does not find at the ex
 
 ## 5. Evidence
 
-### W0 code (*v5*)
+### W0 code (*v6*)
 
 All 1,170 library files were moved in a scratch tree built from the W0 branch, as 100% renames.
 
 - **Shared lookup cases:** 40 cases against 8 tool modes and 14 audit cases, 0 failures. They cover links, pipes, unreadable files and folders, ambiguity in either root, bad and Windows-style markers, misnamed folders, headers, and two open documents that each have their own module `m`.
-- **Attacks on the trusted gate:** 33 real commits judged by the full push gate, with every attack from the three reviews. 23 are rejected. The 10 accepted ones are exact moves, exact moves back, edits beside a move, old branches, a Windows-style marker, and one in-place edit of a macro source that main also defers to CI.
-- **Planted violations:** 24 checks, each with a violation at the path where the module is stored. All 24 are caught on the flat tree and on the moved tree.
-- **Gates, main against W0 against all files moved:** about 100 gates and tests, output compared line by line. New failures from main to W0: only the audits that count edited files (6.2). From W0 to the moved tree: only the pins that every wave refreshes by hand (6.5). This run also found seven more places that broke, all fixed in W0: the push gate self-test, `alien-mcp`, the `ml_mobile` Makefile rules, the AlienNet Lean header, the shared Lean mutant gate, `run_os_boot_access`, and the browser proof tools.
+- **Attacks on the trusted gate:** 43 real commits judged by the full push gate, with every attack from the reviews. All weakening attacks are rejected. The accepted ones are exact moves, exact moves back with the density trailer, harmless edits, and one control that weakens a macro-generated file in place, which main accepts too. When another gate rejected a commit first, the library check was run alone and rejected it as well. Measured on the same code before its last rebase.
+- **Planted violations:** 24 checks, each with a violation at the path where the module is stored. All 24 are caught on the flat tree and on the moved tree. Measured on the same code before its last rebase.
+- **Gates, main against W0 against all files moved:** 249 gates and tests, output compared line by line. This run is in progress on the final commit, and its result will be added here. Partial runs on earlier code found new failures from main to W0 only in audits that flag files W0 edits (6.2), and from W0 to the moved tree only in checks with hash pins that the wave must refresh (6.4) and in one ML test with a time limit.
 - **Byte-identical binaries at `-O2` (*v3*, one marker and lookup revision earlier):** of 200 of the 815 programs that import a moved module directly, 164 are identical, 0 differ, and 36 fail in both trees with the same message.
 - **Hand steps in the moved tree**, which every wave needs: Markdown links, and the pins listed in 6.5.
 
@@ -147,13 +147,13 @@ Three separate claims:
 
 ## 6. What W0 Changes
 
-Everything in 6.1 to 6.3 is implemented on `reorg/dirsplit-w0-v2`, unless a line says otherwise.
+Everything in 6.1 to 6.3 is implemented on `reorg/dirsplit-w0-v3`, unless a line says otherwise.
 
 ### 6.1 Checks that would pass while checking less
 
 - **Import audits that skip a missing file:** `test_desktop_apps`, `run_os_desktop_hw`, `run_os_desktop_svc`, `run_os_desktop`, `run_os_keystore`, `run_os_keystore_tpm`, `run_os_stage1_commit`, `run_aliennet_mock` and `test_browser_modcap_data_regress`. They now follow moved modules and stop on a refused path.
 - **Flat scans:**
-  - PTX budget (`check-ml-rt-size`), Pure-Alien PTX cap (`check-pure-aln-gpu`, which now prints its count of 16 warehouse emitters and also runs when one of them changes), ML hygiene (`m10_ptx_hygiene`);
+  - PTX budget (`check-ml-rt-size`), Pure-Alien PTX cap (`check-pure-aln-gpu`, which now prints its count of 16 warehouse emitters and also runs, on a snapshot that includes `lib/`, when one of them changes), ML hygiene (`m10_ptx_hygiene`);
   - the source renderer (`render-src`), which would have lost 40 `acr_*` files;
   - browser line cap (`run_browser_tests`), touch companion imports (`test_touch_size_budgets`), web and MVC source gates (`w8_static_gates`), database import gate (`w12_lite_import_gate`);
   - the formatter list (`xa_run_tests`), the touch core filter, and two Makefile wildcards.
@@ -177,7 +177,13 @@ Everything in 6.1 to 6.3 is implemented on `reorg/dirsplit-w0-v2`, unless a line
 ### 6.3 Trusted checks and installed hooks
 
 - **Both layouts.** The hook runs the Lean extraction scripts of `origin/main` against a disposable snapshot of the candidate. Before a trusted run, [`check-lean-extraction.aln`](../../../bench/verify/check-lean-extraction.aln) now renames moved files in that snapshot to the place the trusted ref expects. All extraction scripts then see one layout, in both directions: a wave against older main, and an old branch against newer main. Changed paths are matched under both names, and a moved input is not a new registration.
-- **First, one file per module.** Before anything is aligned, and also in the full run, the check reads the candidate's library as a compiler would. It fails when a module exists at its exact path and in a topic folder, or in two topic folders; when topic folders exist without a valid marker; when anything on the way is a link or a special file; when a folder is misnamed; or when a file declares the bare name of another library module and would hide it from its neighbours. The full run also requires every registered path to be where the file is. A push that touches a topic folder, the marker or the old path of a moved module always gets this check.
+- **First, one file per module.** This holds once W0 has landed. Before anything is aligned, and also in the full run, the check reads the candidate's library as a compiler would. It fails when:
+  - a module exists at its exact path and in a topic folder, or in two topic folders;
+  - the marker of `lib/` itself is unsupported, or topic folders exist and `lib/` has none. A marker in a parent or in a package does not count;
+  - anything on the way is a link or a special file, a topic folder is misnamed, or a module file or folder has an uppercase letter;
+  - a file declares the bare name of another library module, or a watched file would import a neighbour instead of the library module. The real lookup decides this.
+
+  The full run also requires every registered path to be where the file is. A push gets this check when it touches a topic folder, the marker, the old path of a moved module, or a package file named like a module of the library root.
 - **An exact move or nothing.** A push may move a library file or change it, never both. The next part explains why.
 - **Older branches.** A branch from before W0 has no marker, so the check lends it the trusted one, unless the branch itself changed the marker.
 - **Simulated with exact moves (*v4*):**
@@ -202,15 +208,16 @@ I tested W0 for the same hole with real commits against the full push gate. Each
 - **Rejected by v4:** move and weaken, move and swap two modules, a second copy (weakened or identical), deleting the good copy afterwards, moving files and deleting the marker, a neighbour that declares another module's name, a linked or misnamed folder, moving back later with a change, moving to another folder later with a change, and tampering with a moved file behind a clean copy at its old path. A comment edit together with a move is rejected too.
 - **Accepted by v4:** an exact move, an exact move back, an exact move to another topic folder, an exact move together with edits to files that did not move, and an old branch that edits or ignores a file that main has moved. An edit is then judged as an edit in place.
 - **What decides "moved":** the push itself touched the path where the trusted ref keeps the file. An old branch is therefore not blamed for a move on main.
-- **Limit:** a push that only *adds* a file at an exact path triggers the library check when that module is stored in a topic folder. Any other new duplicate is found by the full run in CI.
-- **Tests:** eight cases with real commits in group `g8` of `test_lean_extraction_gate.aln`. Each safeguard was removed in turn, and a test failed every time.
+- **Limit:** a push that only *adds* another kind of duplicate is not checked by the hook, only by the full run in CI.
+- **Moving back:** once W0 has landed, a file that returns to a full directory needs the density gate's `Dir-Density-Revert` trailer, in a commit of its own.
+- **Tests:** eleven cases with real commits in group `g8` of `test_lean_extraction_gate.aln`. They pass on the flat tree and on the fully moved tree. Each safeguard was removed in turn, and a test failed every time.
 
 **The proof ratchet has the same hole on main today.** Deleting a theorem from `AlienOsWlCert.lean` is rejected in place and accepted when the file moves in the same push, or moves back later. This plan's library waves move no proof file. The proof files under `bench/verify` move with the bench lane, which is adding an exact-move rule to the ratchet (branch `reorg/dirsplit-bench-verify-prep-v2` and its successors). They are no longer in this plan.
 
 ### 6.4 Reviews and budgets
 
-- **Three reviews:** no moved file loses the rule. W0 adds the helper, the marker and the 12 crypto files that lack it today: `age`, `argon2`, `asn1`, `asn1_checked`, `bech32`, `cose_checked`, `ct`, `jwt_checked`, `noise`, `noise_pq`, `pem`, `pem_checked`. The crypto owner asked for this.
-- **`size.lib.loc`:** the limit is 1,490,035. The count is 1,486,481 on the W0 branch, of which W0 adds 344. Every other wave adds 0.
+- **Three reviews:** no moved file loses the rule. W0 adds the helper, the marker and the 12 crypto files that lack it today: `age`, `argon2`, `asn1`, `asn1_checked`, `bech32`, `cose_checked`, `ct`, `jwt_checked`, `noise`, `noise_pq`, `pem`, `pem_checked`. The crypto owner asked for this. A path is also classified without its topic folder, so a later move cannot lift the rule.
+- **`size.lib.loc`:** the limit is 1,490,035. The count is 1,486,773 on the W0 branch, of which W0 adds 332. Every other wave adds 0.
 - **Subsystem budgets:** no change. `bloat.aln` already searches `lib/` recursively, so nested files keep counting.
 - **`tools/size_ratchet.sexp`:** no effect. It has no entries.
 - **Workload pins:** files under `bench/perf_guard` that name a moved path change their SHA-256 pin. Refresh it with a `Perf-Workload-Update:` trailer.
@@ -221,7 +228,7 @@ I tested W0 for the same hole with real commits against the full push gate. Each
 `dirsplit.py` moves files and rewrites path references. `mdlinks.py` then fixes Markdown links. The rules:
 
 - **Moved library files are never rewritten.** `waveplan.py` marks each one `# keep:`, and also every Lean file and everything in `src/`. On the full move, 889 files would have been edited, all of them only in comments or in quoted comment text, so nothing needs the edit to work.
-- **Leave other bytes alone where the path is only a comment or a label.** The move list starts with 190 `# keep:` lines for this: files pinned by hash, frozen non-Alien files, crypto-owned files, files that print or hash a logical path, and two browser proof tools that use library paths as keys.
+- **Leave other bytes alone where the path is only a comment or a label.** The move list starts with 188 `# keep:` lines for this: files pinned by hash, frozen non-Alien files, crypto-owned files, files that print or hash a logical path, and two browser proof tools that use library paths as keys.
 - **Refresh 10 pins by hand:** `perf_guard/catalog.aln`, `flash_journal_d2_manifest.json`, two OS design docs that it pins, `check-ml-mobile-vectors.aln`, `verify_touch_theorems.pins`, `m42_pr1_cuda_ops_test.aln` and three Python benchmark references. Until then `audit_proof_value`, `lean_provenance_test` and `warm_cache_test` fail.
 - **One hand edit in M10:** `bench/db/bench_wasm_vs_sqljs.mjs` builds `lib/db/<profile>.aln` from a name.
 - **Trim 28 bytes.** The push gate forbids growth of non-Alien code in `bench/`, and three Python references and one `.mjs` file hold longer paths in code. The wave that touches them shortens a comment in the same files.
@@ -235,7 +242,7 @@ If it is committed, it must be pure Alien and live in `tools/reorg/`.
 
 ## 7. Waves
 
-Names do not change, so one topic folder is a complete unit. A wave may land in several pushes, and a failed one is reverted alone. No library topic folder exceeds 40 files, and the chart folder in B4 has 44.
+Names do not change, so one topic folder is a complete unit. A wave may land in several pushes, and a failed one is reverted alone, with the trailer that the density gate asks for (Section 8). No library topic folder exceeds 40 files, and the chart folder in B4 has 44.
 
 **Common gates:** Section 5 proofs, `check_ci_coverage.aln`, `check-test-hygiene.aln`, the doc link check, `alien-fmt --check`, affected `make test-*` and `verify-*` targets, `make check-perf-guard`, `check_pre_push.aln --require-ff`, and three-family review. For each check in 6.1 that a wave touches, plant one violation at the new path and show that it fails.
 
@@ -245,7 +252,7 @@ Names do not change, so one topic folder is a complete unit. A wave may land in 
 
 ### 7.1 Library waves, in order
 
-- **W0. Lookup and checks (0 moves).** Section 6, on branch `reorg/dirsplit-w0-v2`. It lands after the density gate (Section 8). Everyone rebuilds tools and reinstalls hooks after it.
+- **W0. Lookup and checks (0 moves).** Section 6, on branch `reorg/dirsplit-w0-v3`. It lands after the density gate (Section 8). Everyone rebuilds tools and reinstalls hooks after it.
 - **M1. Audio runtime (pilot):** 77 files, 0 branches. `emit` (23), `nodes` (22), `opus` (12), `x64` (11), `a64` (9).
 - **M2. Touch and web:** 42 files, 0 branches. `touch/aot` (30), `web/compress` (5), `web/cache` (3), and the plain folder `web/assets` (4).
 - **M3. Images:** 60 files, 1 branch. `image` (30), `webp` (23), `graphics` (7).
@@ -282,7 +289,7 @@ Except `web/assets`, every folder name above ends in `_mods` on disk. After M18 
 
 These are plain folders, not modules. Files that import a sibling stay with it. Three drivers that move to `bench/ml/frontier` find the repository root by climbing a fixed number of folders from `__file__`. Fix that first and check that each opens its inputs. These moves are planned but not tried: run `pincheck.py` on each, because the keep list covers only the library waves.
 
-- **B1. `bench/ml`:** 155 to 35. `scorecards` (39 JSON), `gpu` (38), `frontier` (34), `p1b` (9). `results.json` stays, as ML asked, and so does `_bench_common.py`.
+- **B1. `bench/ml`:** another lane is preparing this split, and its list replaces these rows. 155 to 35. `scorecards` (39 JSON), `gpu` (38), `frontier` (34), `p1b` (9). `results.json` stays, as ML asked, and so does `_bench_common.py`.
 - **`bench/verify`, `bench/verify/os`, `bench/alien_os` and `bench/db`:** done or planned by the bench lane, with its own move list. This plan no longer lists them. Proof files move only after that lane's change to the ratchet has landed.
 - **B4. Charts:** `docs/assets/bench/ml` 100 to 36, `recsys` (44), `tabular` (20); `docs/assets/bench` 56 to 40, `data` (16). The documentation maintainer must agree, because the README links some of them.
 
@@ -308,9 +315,10 @@ v1 suggested `lib/crypto/` for everything. That was wrong: it would move 35,506 
 
 ## 8. The Density Gate
 
-The gate is separate work with its own design, and it **lands before W0**. Its first version only warns for `lib` and ten `lib/*` folders, because the library split had not started. **W0's own commit removes those 11 lines.** From then on, no directory under `lib/` may gain files beyond the larger of 50 and its count at that point, and a new library file goes into a topic folder or a package.
+The gate is separate work with its own design. It landed first, in `6bf6e60c60`, and only warned for `lib` and ten `lib/*` folders. **W0 removes those 11 lines.** From then on, no directory under `lib/` may gain files beyond the larger of 50 and its count at that point, and a new library file goes into a topic folder or a package. Every other entry on the gate's list is still over 50.
 
-The gate was not on main when this branch was last rebased, so the W0 branch does not contain that edit yet. The one-file-per-module check in 6.3 does not depend on the gate.
+- **Undoing a wave:** the revert is one commit pushed alone to `main`, with three reviews and `Dir-Density-Revert: <id of the wave's move commit>`.
+- **Independent check:** the one-file-per-module check in 6.3 does not depend on the gate.
 
 ## 9. Decisions That Need an Owner
 
@@ -325,33 +333,19 @@ Owners approved parts of v1. The recommendation changed, so these need a new ans
 7. **Documentation:** approve one README sentence on topic folders, and the chart paths in B4.
 8. **`alien-sci` and private users:** no import changes. Rebuild the tools when updating past M1, and never mix old tools with a moved library.
 
-## 10. Response to the Round 3 Reviews
+## 10. Response to the Round 4 Reviews
 
-Earlier findings are closed, except where a point below repeats them. All fixes are in W0 unless a line says otherwise.
+All three seats approved the design. Earlier findings are closed. The fixes below are in W0.
 
-**One file per module, checked before alignment**
+- **Names that differ only in case (neon H1, opus M1):** module files and folders must be lowercase, and an uppercase letter always triggers the library check.
+- **Marker of the wrong place or version (neon M1, opus M2, gpt M1):** only the marker of `lib/` itself counts, and it is checked even while no file has moved. Neither a parent nor a package can opt in.
+- **Imports before alignment (gpt M1):** the real lookup resolves the imports of every watched file, with and without its neighbours.
+- **Language server (gpt M2):** the path decides which module is meant. An open buffer is used only when it is that file. This also separates two modules of one name in "find references".
+- **GPU gate for flat files (opus M3):** its snapshot now includes `lib/`.
+- **README audit (gpt L1):** it uses the shared marker check, so an unsupported version does not count.
+- **Test that failed after the first wave (opus L1):** fixed, and run on the fully moved tree.
+- **False duplicates (opus L2):** only module files are compared, and hidden files are ignored.
+- **Three-review rule after a move (opus L3):** a path is classified with and without its topic folder.
+- **Text (gpt design L1, opus design L1 and L2):** Section 6.3 says that the check holds once W0 has landed, Section 3 states the lowercase rule, and Section 4 has the current sizes.
 
-- **neon C1, opus H1, astra H1:** fixed (6.3). The three attack forms are committed tests.
-- **neon H2, branches from before W0:** fixed. The trusted marker is lent.
-- **opus M1, no committed test:** fixed with real commits.
-- **opus L2, missing marker:** fixed.
-
-**Checks and helpers**
-
-- **neon H1, opus H2, astra H2, the GPU gate read no moved file:** fixed. It lists topic folders, prints the count, and also runs when a warehouse emitter changes.
-- **neon M1, `locate` followed links and ignored the marker:** fixed. The audit helpers use the code of `find-module`.
-- **astra M4, language server cache:** fixed, with a test of two open documents.
-- **astra M5, hidden folder names and swallowed errors:** fixed. One name rule, and the browser and database gates fail on a listing error.
-- **astra M6, README audit:** fixed. **astra M7, `render-src`:** fixed.
-- **neon M2, opus L1, Windows line endings:** fixed in `.gitattributes` and in the marker reader.
-- **neon L1, `alien-opt`:** fixed. A repeated root counts once, and a stop is one clean error line.
-- **opus L3, L4, root users and the weaker vault case:** fixed. **opus L5, scan after the rebase:** done. It found the DLRM, MQTT, PDF and Arrow IPC harnesses and the browser proof tools.
-- **astra L1, repeated listing:** fixed for the daemon key and `alien-tv`.
-
-**Design**
-
-- **astra M1, unreadable file in a later root:** the contract is narrowed (Section 3). The code did this already.
-- **astra M2, zero-change claim:** split into three claims (Section 5).
-- **astra M3, opus M1, density gate:** it lands before W0, and W0 removes the 11 lines (Section 8).
-- **neon D-M1, astra H3, proof moves:** they belong to the bench lane and wait for its ratchet change (7.3). **neon D-L1:** the counts went with them.
-- **opus L1, two missed tests:** named in 6.2. **opus L2, new modules:** four codecs and `sync_http` have rows. **opus L3, planting violations:** `plant.py` (Section 5, step 6).
+**Conditions of the owners:** `check-perf-guard-quick` passes on main and on W0 with no budget raised: 0 failures on both, with 19 and 24 warnings, measured before the last rebase. The `runtime_build` tests are part of the comparison that is still running. The crypto condition (`crypto_footgun_audit.aln` scans the same files) is checked in wave M9.

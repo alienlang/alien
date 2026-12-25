@@ -20,7 +20,6 @@
 # keep: bench/ml/ops/bench_a100_fp8_quant_fused_pt.py
 # keep: bench/ml/recsys/bench_a100_recsys_fused_ln_pt.py
 # keep: bench/ml/recsys/bench_a100_recsys_hstu_pt.py
-# keep: bench/ml/serve/verify_invariants.py
 # keep: bench/ml/w4t_parity_pt.py
 # keep: bench/ml/xform/parity_xform_pt.py
 # keep: bench/verify/acr/AdaptiveNurseryEpollH3Safety.lean
@@ -158,7 +157,6 @@
 # keep: lib/audio_gpu_ptx_flash_decode.aln
 # keep: lib/audio_gpu_ptx_logits_beam.aln
 # keep: lib/audio_gpu_ptx_mel_conv.aln
-# keep: lib/browser/verify_sec_theorems.lean
 # keep: lib/browser/webauthn_v18.aln
 # keep: lib/browser/webauthn_v18_autofill.aln
 # keep: lib/codec_emit.aln
