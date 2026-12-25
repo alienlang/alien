@@ -95,10 +95,6 @@ _Static_assert(sizeof(CudaPoolEntry) == 24 &&
                "CudaPoolEntry layout mismatch");
 #undef CK_O
 
-typedef struct {
-    int64_t flags, nbytes, addr, slot_ptr;
-} W8bLaunchSlotSnap;
-
 typedef enum {
     RT_CUDA_INIT_OK = 0,
     RT_CUDA_INIT_FAIL = -1,
@@ -142,9 +138,7 @@ _Static_assert(sizeof(RtCgAllocLog) == 32 && W8_O(RtCgAllocLog, ptrs, 0) && W8_O
                W8_O(RtCgAllocLog, n, 16) && W8_O(RtCgAllocLog, cap, 20) &&
                W8_O(RtCgAllocLog, active, 24) && W8_O(RtCgAllocLog, overflow, 25) && sizeof(AlienArg) == 32 &&
                W8_O(AlienArg, kind, 0) && W8_O(AlienArg, ptr, 8) && W8_O(AlienArg, len, 16) &&
-               W8_O(AlienArg, val, 24) && sizeof(W8bLaunchSlotSnap) == 32 &&
-               W8_O(W8bLaunchSlotSnap, flags, 0) && W8_O(W8bLaunchSlotSnap, nbytes, 8) &&
-               W8_O(W8bLaunchSlotSnap, addr, 16) && W8_O(W8bLaunchSlotSnap, slot_ptr, 24) &&
+               W8_O(AlienArg, val, 24) &&
                sizeof(RtCtxPoolStats) == 56 && W8_O(RtCtxPoolStats, pool_bytes, 0) &&
                W8_O(RtCtxPoolStats, cap_bytes, 8) && W8_O(RtCtxPoolStats, entries, 16) &&
                W8_O(RtCtxPoolStats, trims, 24) && W8_O(RtCtxPoolStats, trimmed_bytes, 32) &&
@@ -224,6 +218,12 @@ extern W8bI w8b_ck_kslot_free_cleanup(W8bW, W8bI, W8bW, W8bI, W8bW, W8bI, W8bW, 
 extern W8bI w8b_ck_launch_prep(W8bR, W8bI, W8bR, W8bI, W8bW, W8bI, W8bW, W8bI, W8bW, W8bI, W8bR, W8bI);
 extern W8bI w8b_ck_grid3d_decode(W8bI, W8bI, W8bI, W8bW, W8bI);
 extern W8bI w8b_ck_strided_vec_prep(W8bI, W8bR, W8bI, W8bR, W8bI, W8bR, W8bI, W8bW, W8bI, W8bR, W8bI);
+
+/* Error code of a failed slot allocation. Shared by the daemon, so it precedes the W2D-only code. */
+static bool rt_ck_oom(const RtState *st, char *ec) {
+    if (ec) strcpy(ec, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+    return false;
+}
 
 static bool rt_setup_cache_dir(RtState *st, char *errbuf, size_t errsz) {
     char path[PATH_MAX];
@@ -1931,49 +1931,6 @@ static inline int64_t rt_ck_ptx_pack_inline(int nargs, const AlienArg *args, RtS
     return p_idx;
 }
 
-RT_NOINLINE static int64_t rt_ck_ptx_pack_cold(int nargs, const AlienArg *args, RtSlot *const *arg_slot_ptrs,
-                                               void **params, size_t params_sz,
-                                               CUdeviceptr *dev_ptrs, size_t dev_ptrs_sz,
-                                               int64_t *lens, size_t lens_sz) {
-    W8bLaunchSlotSnap snaps[RT_MAX_KERNEL_ARGS];
-    int n = args && nargs > 0 && nargs <= RT_MAX_KERNEL_ARGS ? nargs : 0;
-    if (arg_slot_ptrs) for (int i = 0; i < n; ++i) {
-        const RtSlot *sp = arg_slot_ptrs[i];
-        snaps[i] = (W8bLaunchSlotSnap){sp ? 8 : 0, 0, sp ? (int64_t)sp->dev_ptr : 0, 0};
-    }
-    int64_t io[15] = {1, nargs, CK_ADDR(dev_ptrs), CK_ADDR(lens), args ? CK_ADDR(&args[0].val) : 0};
-    return w8b_ck_launch_prep((W8bR)args, n * 32, (W8bR)snaps, arg_slot_ptrs ? n * 32 : 0,
-                              (W8bW)params, (W8bI)params_sz, (W8bW)dev_ptrs, (W8bI)dev_ptrs_sz,
-                              (W8bW)lens, (W8bI)lens_sz, CK_RO(io));
-}
-
-RT_NOINLINE static int64_t rt_ck_launch_prep_cold(RtState *st, bool kvalid, const RtKernel *k,
-                                                  uint32_t gx, uint32_t gy, uint32_t gz,
-                                                  uint32_t bx, uint32_t by, uint32_t bz,
-                                                  uint32_t dyn_smem_bytes, bool checked, bool plan_launch,
-                                                  int nargs, const AlienArg *args, RtSlot *const *arg_slot_ptrs,
-                                                  CkLaunchPlan *lp, CkLaunchArg *largs) {
-    W8bLaunchSlotSnap snaps[RT_MAX_KERNEL_ARGS];
-    int n = args && nargs > 0 && nargs <= RT_MAX_KERNEL_ARGS ? nargs : 0;
-    if (arg_slot_ptrs) for (int i = 0; i < n; ++i) {
-        const RtSlot *sp = arg_slot_ptrs[i];
-        snaps[i] = sp ? (W8bLaunchSlotSnap){8 | sp->in_use | (sp->is_cuda << 1) | (rt_slot_is_readonly(sp) << 2),
-            (int64_t)sp->nbytes, sp->is_cuda ? (int64_t)sp->dev_ptr : CK_ADDR(sp->host_ptr), CK_ADDR(sp)} : (W8bLaunchSlotSnap){0};
-    }
-    int64_t io[] = {0, kvalid, st->is_cuda && st->cu.loaded, st->cu.is_capturing, checked, plan_launch,
-                    rt_pool_cpu_budget(&st->pool), gx, gy, gz, bx, by, bz, nargs,
-                    dyn_smem_bytes | ((int64_t)!!arg_slot_ptrs << 32)};
-    return w8b_ck_launch_prep((W8bR)args, n * 32, (W8bR)snaps, arg_slot_ptrs ? n * 32 : 0,
-                              (W8bW)(uintptr_t)k, k ? (W8bI)sizeof(*k) : 0, CK_RW(*lp),
-                              (W8bW)largs, RT_MAX_KERNEL_ARGS * (W8bI)sizeof(*largs), CK_RO(io));
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-#define RT_CK_LIKELY(x) __builtin_expect(!!(x), 1)
-#else
-#define RT_CK_LIKELY(x) (x)
-#endif
-
 static bool rt_kernel_launch_ptx(RtState *st, RtKernel *k,
                                  uint32_t gx, uint32_t gy, uint32_t gz,
                                  uint32_t bx, uint32_t by, uint32_t bz,
@@ -1986,12 +1943,8 @@ static bool rt_kernel_launch_ptx(RtState *st, RtKernel *k,
     void *params[RT_MAX_KERNEL_ARGS * 2 + 1];
     CUdeviceptr dev_ptrs[RT_MAX_KERNEL_ARGS];
     int64_t lens[RT_MAX_KERNEL_ARGS];
-    int64_t p_idx_i = RT_CK_LIKELY(nargs >= 0 && nargs <= RT_MAX_KERNEL_ARGS && (nargs == 0 || args != NULL))
-                          ? rt_ck_ptx_pack_inline(nargs, args, arg_slot_ptrs, params, dev_ptrs, lens)
-                          : rt_ck_ptx_pack_cold(nargs, args, arg_slot_ptrs, params, sizeof(params),
-                                                dev_ptrs, sizeof(dev_ptrs), lens, sizeof(lens));
-    if (p_idx_i < 0) return CK_ERR("ERR_INTERNAL", "PTX launch param pack failed");
-    size_t p_idx = (size_t)p_idx_i;
+    /* rt_kernel_launch validated nargs and that args covers it. */
+    size_t p_idx = (size_t)rt_ck_ptx_pack_inline(nargs, args, arg_slot_ptrs, params, dev_ptrs, lens);
     CUdeviceptr err_dev = 0;
     size_t err_alloc = 0;
     /* CR5-W1: a generated axis sum whose launch is proven equivalent runs block-tiled. */
@@ -2040,15 +1993,15 @@ static bool rt_kernel_launch(RtState *st, int kid,
     CkLaunchArg largs[RT_MAX_KERNEL_ARGS];
     CkLaunchPlan lp;
     int64_t larg_bytes = 0;
-    if (RT_CK_LIKELY(kvalid && nargs >= 0 && nargs <= RT_MAX_KERNEL_ARGS)) {
+    if (kvalid && nargs >= 0 && nargs <= RT_MAX_KERNEL_ARGS) {
         larg_bytes = rt_ck_launch_prep_inline(st, k, gx, gy, gz, bx, by, bz, dyn_smem_bytes,
                                               checked, plan_launch, nargs, args, arg_slot_ptrs, &lp, largs);
-    } else {
-        larg_bytes = rt_ck_launch_prep_cold(st, kvalid, k, gx, gy, gz, bx, by, bz, dyn_smem_bytes,
-                                            checked, plan_launch, nargs, args, arg_slot_ptrs, &lp, largs);
-        if (larg_bytes < 0) {
+    } else { /* Validation rejects this launch before it reads an argument, so pack the header alone. */
+        int64_t io[] = {0, kvalid, st->is_cuda && st->cu.loaded, st->cu.is_capturing, checked, plan_launch,
+                        rt_pool_cpu_budget(&st->pool), gx, gy, gz, bx, by, bz, nargs,
+                        dyn_smem_bytes | ((int64_t)!!arg_slot_ptrs << 32)};
+        if (w8b_ck_launch_prep(NULL, 0, NULL, 0, (W8bW)k, k ? (W8bI)sizeof(*k) : 0, CK_RW(lp), CK_RW(largs), CK_RO(io)) != 0)
             return CK_ERR("ERR_INTERNAL", "kernel launch prep failed");
-        }
     }
     int64_t lrc = ck_as_launch_validate(CK_RW(lp), (const uint8_t *)largs, larg_bytes,
                                         k ? (const uint8_t *)k->aliases : (const uint8_t *)&lp,
@@ -2172,11 +2125,6 @@ static inline bool rt_ck_submit(RtState *st, const RtCuFnBind *bind, CkDispatch 
     if (r != CUDA_SUCCESS) return CK_ERR("ERR_CUDA", "%s launch failed: %d", tag, r);
     ++st->cuda_launches;
     return true;
-}
-
-static bool rt_ck_oom(const RtState *st, char *ec) {
-    if (ec) strcpy(ec, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-    return false;
 }
 
 /* Newly allocated results belong to the caller only on success. */
