@@ -99,7 +99,7 @@
          (work (if (pairp args) (car args) "build/r16_f64vec_raw_entries_airl_test"))
          (alien (env-or "ALIEN" "build/alien"))
          (irv (env-or "IRV" "build/alien-ir-verify"))
-         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "codegen"))
+         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "codegen/float_lowering_and_reductions"))
          (_m (sh/mkdir-p work))
          (f1 (check-ir-all alien rdir work (corpus) 0))
          (f2 (if (sh/exec-p irv)

@@ -320,7 +320,7 @@
 
 ;; Exercise cold and warm explicit XAO, auto XAO, and a standalone manifest for one literal-identity regression.
 (def- qd-xao-fixture ((st (pair i64 i64)) (tmp str) (fixture str)) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((orig (cat "tests/regress/neon1-4/" fixture))
+  (let* ((orig (cat "tests/regress/neon1-4/quasiquote_and_deep_data/" fixture))
          (src (cat tmp "/" fixture ".aln"))
          (want (s/trim (read-file (cat orig ".expected"))))
          (_w (write-file src (read-file (cat orig ".aln"))))

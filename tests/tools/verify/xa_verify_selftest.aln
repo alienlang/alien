@@ -1660,7 +1660,7 @@
       (t nil))))
 
 ;; Test 23 (rev-1 R34): three more contract-mode and trap-model gaps, each verified OK before although it is unsound at
-;; runtime (live-verified at -O1/-O2/GC64K/alien-eval/a64, see tests/regress/sol/sol4_r22_*.aln). A self-recursive, 5-deep or
+;; runtime (live-verified at -O1/-O2/GC64K/alien-eval/a64, see tests/regress/sol/verify_contracts/sol4_r22_*.aln). A self-recursive, 5-deep or
 ;; otherwise opaque call inside a contract kept a validated result kind, so a (? i64) narrowing assumed fix61, a tuple
 ;; vec-len assumed the length and a guarded callee skipped the contract guard check (CRIT-1); a polymorphic parameter with
 ;; a concrete outer type, guarded at runtime, skipped that check (HIGH-1); a constructor call on a validated x made every

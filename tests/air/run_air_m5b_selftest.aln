@@ -453,16 +453,16 @@
 (def regress-program-names ()
   (list
     "conc/act2_actor_xa_try_error"
-    "conc/act2_catch_depth_ok"
+    "conc/catch_and_errors/act2_catch_depth_ok"
     "conc/act2_pfold_fold_vs_combine"
-    "conc/act2_try_catch_return"
-    "conc/act3_errscratch_actor"
-    "conc/act3_pmap_cr_loop"
-    "conc/act3_pmap_cr_nested"
-    "conc/act3_try_barrier_parity"
+    "conc/catch_and_errors/act2_try_catch_return"
+    "conc/catch_and_errors/act3_errscratch_actor"
+    "conc/catch_and_errors/act3_pmap_cr_loop"
+    "conc/catch_and_errors/act3_pmap_cr_nested"
+    "conc/catch_and_errors/act3_try_barrier_parity"
     "conc/act_pfold_tree"
     "f/f64_edge_parse"
-    "fe/fe_quote_dotted_vec"
+    "fe/quoting_and_literal_checks/fe_quote_dotted_vec"
     "f/fxs_lit_bigint_shl"))
 
 ;; Return expected output string for Section 3b and Section 7 Audit 2 JIT checks.
