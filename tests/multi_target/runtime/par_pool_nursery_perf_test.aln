@@ -140,7 +140,7 @@
 ;; reads it back. The kernel, or qemu for a guest, translates the pointer, so this also works under emulation, where
 ;; /proc/self/mem shows host memory. HOT_OK means the block is 128 B aligned, line 0 holds only the four words main
 ;; writes together (lock, miss count, generation, job), every other 128 B line only its own word, locks and jobs are
-;; clear, and the generation and done counts are in place.
+;; clear, and the generation and L0 done count are in place (L1 done/helpers live per-slot, so +768/+896 stay 0).
 (def- src-hot-probe () -> str
   (cat "(def- le64 ((v u8-vec) (o i64) (k i64) (acc i64)) -> i64\n"
        "  (if (fx< k 0) acc (le64 v o (fx- k 1) (fxor (fxshl acc 8) (u8-vec-ref v (fx+ o k))))))\n"
@@ -163,7 +163,7 @@
        "         (base (le64 (dump fd 0 (int (car (cli-args))) 8) 0 7 0)) (v (dump fd 8 base 1024)))\n"
        "    (print (if (and (fx> base 0) (fx= (fxand base 127) 0) (fx= (strays v 0 0) 0) (fx= (le64 v 0 7 0) 0)\n"
        "                    (fx>= (le64 v 16 7 0) 64) (fx= (le64 v 24 7 0) 0) (fx> (le64 v 384 7 0) 0)\n"
-       "                    (fx= (le64 v 640 7 0) 0) (fx> (le64 v 768 7 0) 0) (fx= (le64 v 896 7 0) 0))\n"
+       "                    (fx= (le64 v 640 7 0) 0) (fx= (le64 v 768 7 0) 0) (fx= (le64 v 896 7 0) 0))\n"
        "             (cat \"HOT_OK \" (str sum))\n"
        "             (cat \"HOT_BAD base=\" (str base) \" strays=\" (str (strays v 0 0)) \" gen=\" (str (le64 v 16 7 0)))))\n"
        "    0))\n"))

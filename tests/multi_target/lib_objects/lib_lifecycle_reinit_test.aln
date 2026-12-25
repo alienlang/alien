@@ -257,6 +257,58 @@
        "  }\n"
        "  return 0;\n}\n"))
 
+;; Alien fixture for delayed-future shutdown-vs-growth race (`rt_lib_stop_pool` vs `rt_w2p_pool_grow`).
+(def- src-fut-delay () -> str
+  (cat "(def- spin-work ((k i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc (spin-work (fx- k 1) (fx+ acc (fxand k 7)))))\n"
+       "(def- wide8 ((k i64)) -> i64\n"
+       "  (par-let ((a (spin-work k 1)) (b (spin-work k 2)) (c (spin-work k 3)) (d (spin-work k 4))\n"
+       "            (e (spin-work k 5)) (f (spin-work k 6)) (g (spin-work k 7)) (h (spin-work k 8)))\n"
+       "    (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h)))))\n"
+       "(def start-delay ((k i64)) -> i64\n"
+       "  (let ((_f (future (wide8 k)))) 1))\n"
+       "(def run-delay-force ((k i64)) -> i64\n"
+       "  (force (future (wide8 k))))\n"
+       "(export-c \"bd_start_delay\" start-delay ((k i64)) -> i64 :on-error -99)\n"
+       "(export-c \"bd_run_delay_force\" run-delay-force ((k i64)) -> i64 :on-error -99)\n"))
+
+;; C host verifying delayed-future shutdown leaves baseline thread count and clean re-init.
+(def- host-fut-delay-c () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <unistd.h>\n"
+       "extern int64_t bd_alien_lib_init(void);\n"
+       "extern int64_t bd_alien_lib_thread_detach(void);\n"
+       "extern int64_t bd_alien_lib_shutdown(void);\n"
+       "extern int64_t bd_start_delay(int64_t k);\n"
+       "extern int64_t bd_run_delay_force(int64_t k);\n"
+       "static int read_threads(void) {\n"
+       "  FILE *f = fopen(\"/proc/self/status\", \"r\");\n"
+       "  if (!f) return -1;\n"
+       "  char line[256]; int thr = -1;\n"
+       "  while (fgets(line, sizeof(line), f)) {\n"
+       "    if (strncmp(line, \"Threads:\", 8) == 0) { (void)sscanf(line + 8, \"%d\", &thr); break; }\n"
+       "  }\n"
+       "  fclose(f); return thr;\n"
+       "}\n"
+       "int main(void) {\n"
+       "  setvbuf(stdout, NULL, _IONBF, 0);\n"
+       "  int t0 = read_threads();\n"
+       "  for (int c = 0; c < 12; c++) {\n"
+       "    if (bd_alien_lib_init() != 0) { printf(\"init fail c=%d\\n\", c); return 1; }\n"
+       "    if (bd_start_delay(40000) != 1) { printf(\"start fail c=%d\\n\", c); return 2; }\n"
+       "    if ((c & 1) == 0) usleep((unsigned)((c % 5) * 100));\n"
+       "    if (bd_alien_lib_thread_detach() != 0) { printf(\"detach fail c=%d\\n\", c); return 3; }\n"
+       "    if (bd_alien_lib_shutdown() != 0) { printf(\"shut fail c=%d\\n\", c); return 4; }\n"
+       "    usleep(5000);\n"
+       "    int t1 = read_threads();\n"
+       "    if (t0 > 0 && t1 > t0) { printf(\"thread leak c=%d t0=%d t1=%d\\n\", c, t0, t1); return 5; }\n"
+       "  }\n"
+       "  if (bd_alien_lib_init() != 0) return 6;\n"
+       "  int64_t r = bd_run_delay_force(100);\n"
+       "  if (r <= 0) { printf(\"post-race force fail r=%lld\\n\", (long long)r); return 7; }\n"
+       "  if (bd_alien_lib_thread_detach() != 0) return 8;\n"
+       "  if (bd_alien_lib_shutdown() != 0) return 9;\n"
+       "  return 0;\n}\n"))
+
 ;; C host for `rt_pool_fut_ring`/`head`/`tail` multi-cycle shutdown/re-init + `PROT_NONE` perturbation.
 (def- host-fut-c () -> str
   (cat "#include <stdio.h>\n#include <stdint.h>\n#include <sys/mman.h>\n"
@@ -519,6 +571,27 @@
           (cat td "/host_qs_retry.c"))
         (run-arch-matrix td arch tgt cc qemu (cdr opts) (cdr lbls))))))
 
+;; Build + link + execute one delayed-future shutdown-vs-growth case for the requested `--lib-tc=` ABI.
+(def- run-fut-delay-one ((td str) (arch str) (tgt str) (cc str) (qemu str) (tc-mode str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((base (cat td "/" arch "_fut_delay_" tc-mode))
+         (mo (cat base ".o"))
+         (rto (cat base "_rt.o"))
+         (exe (cat base "_exe"))
+         (lbl (cat arch " O2 --lib-shared-rt --lib-tc=" tc-mode " delayed-future shutdown"))
+         (c1 (sh/exec-cmd (list "build/alien" "--lib" "--lib-shared-rt" (cat "--lib-tc=" tc-mode) "--target" tgt
+                            "-O2" "--lib-prefix" "bd_" "--out-obj" mo "--file" (cat td "/fut_delay.aln")) "")))
+    (if (not (fx= (at c1 0) 0))
+      (chk nil (cat lbl " (module compile)") (at c1 2) fail)
+      (let ((c2 (sh/exec-cmd (list "build/alien" "--lib" "--emit-lib-rt" (cat "--lib-tc=" tc-mode) "--target" tgt
+                               "--rt-from" mo "--out-obj" rto) "")))
+        (if (not (fx= (at c2 0) 0))
+          (chk nil (cat lbl " (--emit-lib-rt)") (at c2 2) fail)
+          (let ((lk (sh/exec-cmd (list cc "-O2" (cat td "/host_fut_delay.c") mo rto "-pthread" "-lm" "-o" exe) "")))
+            (if (not (fx= (at lk 0) 0))
+              (chk nil (cat lbl " (C link)") (at lk 2) fail)
+              (let ((run (run-live-exe qemu exe)))
+                (chk (fx= (at run 0) 0) lbl (cat "rc=" (str (at run 0)) " out=" (at run 1) " err=" (at run 2)) fail)))))))))
+
 ;; Run the 3 shared-rt live hosts against `x86-64-linux-android` objects at `-O2` (executes natively on glibc host).
 (def- run-android-x64-shared ((td str) (cc str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (->> fail
@@ -541,13 +614,19 @@
          (_w5 (write-file (cat td "/host_mon.c") (host-mon-c)))
          (_w6 (write-file (cat td "/host_fut.c") (host-fut-c)))
          (_w7 (write-file (cat td "/host_qs_retry.c") (host-qs-retry-c)))
+         (_w8 (write-file (cat td "/fut_delay.aln") (src-fut-delay)))
+         (_w9 (write-file (cat td "/host_fut_delay.c") (host-fut-delay-c)))
          (f0 (run-pal-ir-pin 0))
          (f1 (run-static-pins td f0))
          (opts (list (list "-O0") (list "-O2") (list "-O2" "-g")))
          (lbls (list "O0" "O2" "O2g"))
          (cc (sh/which "cc"))
          (f2 (if (stringp cc)
-               (run-android-x64-shared td cc (run-arch-matrix td "x86-64" "x86-64-linux" cc "" opts lbls f1))
+               (->> f1
+                 (run-arch-matrix td "x86-64" "x86-64-linux" cc "" opts lbls)
+                 (run-fut-delay-one td "x86-64" "x86-64-linux" cc "" "gs")
+                 (run-fut-delay-one td "x86-64" "x86-64-linux" cc "" "r15")
+                 (run-android-x64-shared td cc))
                (skip-or-fail "x86-64 live lifecycle/re-init matrix" "cc not found" no-skip f1)))
          (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
          (qemu (find-qemu-a64))
