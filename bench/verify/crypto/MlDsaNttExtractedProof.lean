@@ -1514,42 +1514,65 @@ private abbrev Cong (a b : Int) : Prop := a % Q = b % Q
 private abbrev R : Int := 4294967296
 private abbrev Rinv : Int := 8265825
 
--- The signed i32 table in the portable runtime (index zero is unused).
-private def nttZetas : Array Int := #[
+-- The signed i32 table in the portable runtime (index zero is unused), stored in 16-entry rows
+-- so kernel/elaborator lookup stays O(1) depth without raising maxRecDepth.
+private def nttZetasRow0 : Array Int := #[
   -4186625, 25847, -2608894, -518909, 237124, -777960, -876248, 466468,
-  1826347, 2353451, -359251, -2091905, 3119733, -2884855, 3111497, 2680103,
+  1826347, 2353451, -359251, -2091905, 3119733, -2884855, 3111497, 2680103]
+private def nttZetasRow1 : Array Int := #[
   2725464, 1024112, -1079900, 3585928, -549488, -1119584, 2619752, -2108549,
-  -2118186, -3859737, -1399561, -3277672, 1757237, -19422, 4010497, 280005,
+  -2118186, -3859737, -1399561, -3277672, 1757237, -19422, 4010497, 280005]
+private def nttZetasRow2 : Array Int := #[
   2706023, 95776, 3077325, 3530437, -1661693, -3592148, -2537516, 3915439,
-  -3861115, -3043716, 3574422, -2867647, 3539968, -300467, 2348700, -539299,
+  -3861115, -3043716, 3574422, -2867647, 3539968, -300467, 2348700, -539299]
+private def nttZetasRow3 : Array Int := #[
   -1699267, -1643818, 3505694, -3821735, 3507263, -2140649, -1600420, 3699596,
-  811944, 531354, 954230, 3881043, 3900724, -2556880, 2071892, -2797779,
+  811944, 531354, 954230, 3881043, 3900724, -2556880, 2071892, -2797779]
+private def nttZetasRow4 : Array Int := #[
   -3930395, -1528703, -3677745, -3041255, -1452451, 3475950, 2176455, -1585221,
-  -1257611, 1939314, -4083598, -1000202, -3190144, -3157330, -3632928, 126922,
+  -1257611, 1939314, -4083598, -1000202, -3190144, -3157330, -3632928, 126922]
+private def nttZetasRow5 : Array Int := #[
   3412210, -983419, 2147896, 2715295, -2967645, -3693493, -411027, -2477047,
-  -671102, -1228525, -22981, -1308169, -381987, 1349076, 1852771, -1430430,
+  -671102, -1228525, -22981, -1308169, -381987, 1349076, 1852771, -1430430]
+private def nttZetasRow6 : Array Int := #[
   -3343383, 264944, 508951, 3097992, 44288, -1100098, 904516, 3958618,
-  -3724342, -8578, 1653064, -3249728, 2389356, -210977, 759969, -1316856,
+  -3724342, -8578, 1653064, -3249728, 2389356, -210977, 759969, -1316856]
+private def nttZetasRow7 : Array Int := #[
   189548, -3553272, 3159746, -1851402, -2409325, -177440, 1315589, 1341330,
-  1285669, -1584928, -812732, -1439742, -3019102, -3881060, -3628969, 3839961,
+  1285669, -1584928, -812732, -1439742, -3019102, -3881060, -3628969, 3839961]
+private def nttZetasRow8 : Array Int := #[
   2091667, 3407706, 2316500, 3817976, -3342478, 2244091, -2446433, -3562462,
-  266997, 2434439, -1235728, 3513181, -3520352, -3759364, -1197226, -3193378,
+  266997, 2434439, -1235728, 3513181, -3520352, -3759364, -1197226, -3193378]
+private def nttZetasRow9 : Array Int := #[
   900702, 1859098, 909542, 819034, 495491, -1613174, -43260, -522500,
-  -655327, -3122442, 2031748, 3207046, -3556995, -525098, -768622, -3595838,
+  -655327, -3122442, 2031748, 3207046, -3556995, -525098, -768622, -3595838]
+private def nttZetasRow10 : Array Int := #[
   342297, 286988, -2437823, 4108315, 3437287, -3342277, 1735879, 203044,
-  2842341, 2691481, -2590150, 1265009, 4055324, 1247620, 2486353, 1595974,
+  2842341, 2691481, -2590150, 1265009, 4055324, 1247620, 2486353, 1595974]
+private def nttZetasRow11 : Array Int := #[
   -3767016, 1250494, 2635921, -3548272, -2994039, 1869119, 1903435, -1050970,
-  -1333058, 1237275, -3318210, -1430225, -451100, 1312455, 3306115, -1962642,
+  -1333058, 1237275, -3318210, -1430225, -451100, 1312455, 3306115, -1962642]
+private def nttZetasRow12 : Array Int := #[
   -1279661, 1917081, -2546312, -1374803, 1500165, 777191, 2235880, 3406031,
-  -542412, -2831860, -1671176, -1846953, -2584293, -3724270, 594136, -3776993,
+  -542412, -2831860, -1671176, -1846953, -2584293, -3724270, 594136, -3776993]
+private def nttZetasRow13 : Array Int := #[
   -2013608, 2432395, 2454455, -164721, 1957272, 3369112, 185531, -1207385,
-  -3183426, 162844, 1616392, 3014001, 810149, 1652634, -3694233, -1799107,
+  -3183426, 162844, 1616392, 3014001, 810149, 1652634, -3694233, -1799107]
+private def nttZetasRow14 : Array Int := #[
   -3038916, 3523897, 3866901, 269760, 2213111, -975884, 1717735, 472078,
-  -426683, 1723600, -1803090, 1910376, -1667432, -1104333, -260646, -3833893,
+  -426683, 1723600, -1803090, 1910376, -1667432, -1104333, -260646, -3833893]
+private def nttZetasRow15 : Array Int := #[
   -2939036, -2235985, -420899, -2286327, 183443, -976891, 1612842, -3545687,
   -554416, 3919660, -48306, -1362209, 3937738, 1400424, -846154, 1976782]
 
-private def zeta (k : Nat) : Int := nttZetas[k]?.getD 0
+private def nttZetasRow : Nat -> Array Int
+  | 0 => nttZetasRow0 | 1 => nttZetasRow1 | 2 => nttZetasRow2 | 3 => nttZetasRow3
+  | 4 => nttZetasRow4 | 5 => nttZetasRow5 | 6 => nttZetasRow6 | 7 => nttZetasRow7
+  | 8 => nttZetasRow8 | 9 => nttZetasRow9 | 10 => nttZetasRow10 | 11 => nttZetasRow11
+  | 12 => nttZetasRow12 | 13 => nttZetasRow13 | 14 => nttZetasRow14 | 15 => nttZetasRow15
+  | _ => #[]
+
+private def zeta (k : Nat) : Int := (nttZetasRow (k / 16))[k % 16]?.getD 0
 
 private def forwardZeta (blocks block : Nat) : Int := zeta (blocks + block)
 private def inverseZeta (blocks block : Nat) : Int := -zeta (2 * blocks - 1 - block)
@@ -1690,46 +1713,58 @@ private theorem gsPair_spec (a b z : Int) (ha : Near a) (hb : Near b) (hz : Near
   simp only [gsPair, addNear_exact a b ha hb, subNear_exact a b ha hb]
   exact ⟨by rw [hs.1, hd.1]; rfl, hs.2.1, hd.2.1, hs.2.2, by rw [Int.mul_assoc]; exact hd.2.2⟩
 
-private def twiddlePairs (blocks : Nat) : List (Int × Int) :=
-  let row := (nttZetas.toList.drop blocks).take blocks
-  row.zip row.reverse
+private def twiddleOk (n i : Nat) : Bool :=
+  let f := forwardZeta n i
+  let g := inverseZeta n i
+  decide (Near f /\ Near g /\ Cong ((Rinv * g) * (Rinv * f)) 1)
 
-private def twiddleCheck (pair : Int × Int) : Bool :=
-  decide (Near pair.1 ∧ Near (-pair.2) ∧ Cong ((Rinv * -pair.2) * (Rinv * pair.1)) 1)
+private def checkRange (n lo : Nat) : Nat -> Bool
+  | 0 => true
+  | count + 1 => twiddleOk n lo && checkRange n (lo + 1) count
 
--- Check adjacent slices of the table directly, avoiding a fresh array lookup for every cell
--- of the kernel's finite certificate.
-set_option maxRecDepth 4096 in
-private theorem twiddle_checks :
-    (stageLengths.all fun len => (twiddlePairs (128 / len)).all twiddleCheck) = true := by decide
+private theorem checkRange_sound (n lo count i : Nat)
+    (h : checkRange n lo count = true) (hlo : lo <= i) (hhi : i < lo + count) :
+    twiddleOk n i = true := by
+  induction count generalizing lo with
+  | zero => omega
+  | succ k ih =>
+    simp only [checkRange, Bool.and_eq_true] at h
+    by_cases he : i = lo
+    . subst he; exact h.1
+    . exact ih (lo + 1) h.2 (by omega) (by omega)
 
-set_option maxRecDepth 4096 in
-private theorem twiddlePair_mem (n i : Nat) (hn : n ≤ 128) (hi : i < n) :
-    (zeta (n + i), zeta (2 * n - 1 - i)) ∈ twiddlePairs n := by
-  let row := (nttZetas.toList.drop n).take n
-  have hs : nttZetas.size = 256 := by decide
-  have hr : row.length = n := by
-    simp only [row, List.length_take, List.length_drop, Array.length_toList, hs]
-    omega
-  have cell (j : Nat) (hj : j < n) : row[j]? = some (zeta (n + j)) := by
-    rw [show row[j]? = nttZetas[n + j]? by
-      simp only [row, List.getElem?_take_of_lt hj, List.getElem?_drop, Array.getElem?_toList]]
-    have hk : n + j < nttZetas.size := by omega
-    simp only [zeta, Array.getElem?_eq_getElem hk, Option.getD_some]
-  apply List.mem_iff_getElem?.mpr
-  refine ⟨i, List.getElem?_zip_eq_some.mpr ⟨cell i hi, ?_⟩⟩
-  have hrev : i < row.length := by rw [hr]; exact hi
-  rw [List.getElem?_reverse hrev, hr, cell _ (by omega)]
-  congr 2
-  omega
-
-set_option maxRecDepth 4096 in
+-- Check 16-entry slices directly inside `twiddles` so every finite certificate stays within Lean's default maxRecDepth.
 private theorem twiddles (len block : Nat) (h : len ∈ stageLengths) (hb : block < 128 / len) :
     Near (forwardZeta (128 / len) block) ∧ Near (inverseZeta (128 / len) block) ∧
     Cong ((Rinv * inverseZeta (128 / len) block) * (Rinv * forwardZeta (128 / len) block)) 1 := by
-  have hc := List.all_eq_true.mp twiddle_checks len h
-  have hm := twiddlePair_mem (128 / len) block (Nat.div_le_self ..) hb
-  exact of_decide_eq_true (List.all_eq_true.mp hc _ hm)
+  have hok : twiddleOk (128 / len) block = true := by
+    simp only [stageLengths, List.mem_cons, List.not_mem_nil, or_false] at h
+    rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    . match hqv : block / 16 with
+      | 0 => exact checkRange_sound 128 0 16 block (by decide) (by omega) (by omega)
+      | 1 => exact checkRange_sound 128 16 16 block (by decide) (by omega) (by omega)
+      | 2 => exact checkRange_sound 128 32 16 block (by decide) (by omega) (by omega)
+      | 3 => exact checkRange_sound 128 48 16 block (by decide) (by omega) (by omega)
+      | 4 => exact checkRange_sound 128 64 16 block (by decide) (by omega) (by omega)
+      | 5 => exact checkRange_sound 128 80 16 block (by decide) (by omega) (by omega)
+      | 6 => exact checkRange_sound 128 96 16 block (by decide) (by omega) (by omega)
+      | 7 => exact checkRange_sound 128 112 16 block (by decide) (by omega) (by omega)
+      | _ + 8 => omega
+    . match hqv : block / 16 with
+      | 0 => exact checkRange_sound 64 0 16 block (by decide) (by omega) (by omega)
+      | 1 => exact checkRange_sound 64 16 16 block (by decide) (by omega) (by omega)
+      | 2 => exact checkRange_sound 64 32 16 block (by decide) (by omega) (by omega)
+      | 3 => exact checkRange_sound 64 48 16 block (by decide) (by omega) (by omega)
+      | _ + 4 => omega
+    . by_cases h16 : block < 16
+      . exact checkRange_sound 32 0 16 block (by decide) (by omega) (by omega)
+      . exact checkRange_sound 32 16 16 block (by decide) (by omega) (by omega)
+    . exact checkRange_sound 16 0 16 block (by decide) (by omega) (by omega)
+    . exact checkRange_sound 8 0 8 block (by decide) (by omega) (by omega)
+    . exact checkRange_sound 4 0 4 block (by decide) (by omega) (by omega)
+    . exact checkRange_sound 2 0 2 block (by decide) (by omega) (by omega)
+    . exact checkRange_sound 1 0 1 block (by decide) (by omega) (by omega)
+  exact of_decide_eq_true hok
 
 
 private theorem geometry (len i : Nat) (hlen : len ∈ stageLengths) (hi : i < 256) :
