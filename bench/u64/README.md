@@ -9,10 +9,14 @@ Reproducible benchmark, cross-target parity (x86-64, AArch64, Wasm32, `alien-eva
 - `bench/u64/run.aln`: Forward/reverse interleaved benchmark runner (`A,B,C` / `C,B,A`; `A,B,C,D` / `D,C,B,A` for `xxh64`) with CPU pinning (`taskset`), 1 warmup, `0.001 ms`-precision sample recording, median/IQR statistics computed directly from the stored samples, host/toolchain metadata capture, and bit-exact checksum checks. `BEFORE` runs separately (default `3` trials because split-limb takes `~2.8 s/trial`; set `U64_BENCH_BEFORE_TRIALS=7` for matched-N). `--out FILE` (or `U64_BENCH_OUT`) writes the report elsewhere, and `--summarize MS...` prints the statistics of the given samples.
 - `bench/u64/results.json`: Captured output from `bench/u64/run.aln` with all summaries reproducible to `0.000 ms` from `samples_ms`.
 - `bench/u64/u64_wasm_values.aln`: Pure (`--caps none`, zero `!try`) Wasm32-safe value parity corpus covering all 25 `u64` builtins, interop, loops, `eq` identity, GC raw pointer-pattern stress, and `apply`.
-- `bench/u64/wasm32_parity.mjs`: Node ESM runner checking exact value parity across x86-64 (`-O1`, `-O2`), AArch64 (`-O2`, when `qemu-aarch64` is installed), `alien-eval`, and Wasm32 (`-O1`, `-O2`), native Wasm32 `i64.rotl` (`0x42 0x1f 0x89`) emission, standalone `alien-ir-verify --strict-unpriv` on x86-64 and AArch64, and 7 trap fixtures with exact normalized diagnostic parity.
+- `bench/u64/wasm32_parity.aln`: Parity check. Requires the same corpus output from x86-64 (`-O1`, `-O2`), AArch64 (`-O2`, when `qemu-aarch64` is installed), `alien-eval` and Wasm32 (`-O1`, `-O2`), native `i64.rotl` by 31 in the Wasm32 `-O2` module, a passing `alien-ir-verify --strict-unpriv` on x86-64 and AArch64, and the same diagnostic line from 7 trap fixtures in 4 modes: x86-64 (`-O2`), `alien-eval` and Wasm32 (`-O1`, `-O2`). Refuses Wasm32 modules whose WASI imports or `_start` have a wrong type. Needs Node (`NODE_BIN` names another executable). Exits 1 on the first failure.
+- `bench/u64/u64_parity_checks.aln` and `bench/u64/u64_wasm_scan.aln`: Its pure (`--caps none`) parts: fixtures, verdicts, bridge replies, the instruction walk that counts rotates, and the check of the WASI function types.
+- `bench/u64/wasm32_parity.mjs`: Bridge that runs one Wasm32 module on V8 and prints its exit status or trap and its output as JSON. It knows nothing about the corpus or the verdicts.
 - `bench/u64/oracle_check.py`: Independent Python 3 arbitrary-precision exact-integer oracle checking `tests/regress/codegen/u64_alu_test.expected`, live `bench/u64/u64_wasm_values.aln` execution, and all stored summaries in `bench/u64/results.json`.
 - `bench/u64/u64_alu_proofs.aln` & `bench/u64/U64AluProofs.lean`: Extracted `u64` functions and 16 kernel-checked Lean 4 theorems (`0 sorry`, `0 sorryAx`).
 - `bench/u64/check_hygiene.aln`: Fail-closed OSS provenance and hygiene gate running `sync-doc-links.aln --check`, `check-test-hygiene.aln`, commit metadata/diff/template/fixture structural scans, and optional `OSS_HYGIENE_DENYLIST` pattern file checks; prints `IP_HITS=<N>` and exits nonzero when `N != 0`.
+
+[`tests/regress/codegen/u64_wasm32_parity_test.aln`](../../tests/regress/codegen/u64_wasm32_parity_test.aln) plants a fault in every part of the parity check.
 
 ## Algorithm Provenance
 
@@ -25,7 +29,7 @@ Reproducible benchmark, cross-target parity (x86-64, AArch64, Wasm32, `alien-eva
 ## How to Run
 
 ```bash
-node bench/u64/wasm32_parity.mjs
+./build/alien-run --lib-dir lib --lib-dir bench/u64 bench/u64/wasm32_parity.aln
 python3 bench/u64/oracle_check.py
 ./build/alien-run --lib-dir lib bench/u64/check_hygiene.aln origin/main
 U64_BENCH_TRIALS=7 U64_BENCH_BEFORE_TRIALS=3 U64_BENCH_CORE=0 \
