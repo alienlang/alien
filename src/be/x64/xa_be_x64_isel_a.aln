@@ -2229,6 +2229,15 @@
                    (rw (xa-be-x64-sct-rw ir nil addr-m l2c tm (car cr) (map) (map) cmod nil)))
               (cons (if (fx= (map-len (nth 1 rw)) 0) (nth 0 rw) (xa-be-x64-se-redir (nth 0 rw) (nth 1 rw) nil)) (nth 2 rw)))))))))
 
+;; True for cold runtime routines (parallel transfer and pool, GC driver, arenas, freezing, errors, formatting, bignums,
+;; hash-node equality, `_slow` paths): sharing their return tails costs one jump per exit and shrinks every binary.
+(def xa-be-x64-rt-cold-p ((nm str))
+  (let ((n (len nm)))
+    (or (string-eq-at nm 0 "rt_w2p_") (string-eq-at nm 0 "rt_pool_") (string-eq-at nm 0 "rt_gc_") (string-eq-at nm 0 "rt_err_")
+      (string-eq-at nm 0 "rt_big_") (string-eq-at nm 0 "rt_w1d_fmt_") (string-eq-at nm 0 "rt_w1d_hnode_eq") (string-eq-at nm 0 "rt_w1n_u64_")
+      (string-eq-at nm 0 "rt_w1s_arena_") (string-eq-at nm 0 "rt_w1s_old_") (string-eq-at nm 0 "rt_w1s_freeze_") (and (fx> n 8) (string-eq-at nm (fx- n 5) "_slow"))
+      (xa-set-has nm " rt_b_mmap_file rt_b_pmap rt_b_string_to_number rt_divmod_big rt_find_export rt_intern_buf_miss rt_perm_alloc_try rt_type_name rt_variadic_append rt_variadic_string_append rt_w1d_eq_rec_pack rt_w1d_key_rank rt_w1d_map_find_slow_eq rt_w1d_map_id_coll rt_w1d_map_str_coll rt_w1n_fmt_big_digits rt_w1n_kara_raw rt_w1n_s2n_big rt_w1s_read_stream rt_w1s_rem_compact rt_w1s_str_alloc_large rt_w1s_thp_hint "))))
+
 ;; Share duplicate framed return/tail-call epilogues (and `-O1`/`-Os` tails when `allow-jmp-p`), returning `(cons new-ir new-cmod)`.
 (def xa-be-x64-share-epilogues (ir cmod allow-jmp-p)
   (if (null ir) (cons ir cmod)
