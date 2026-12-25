@@ -436,6 +436,11 @@
     (packed-p bool)
     (real-p bool))
 
+  ;; Returns min(rem, 256), the L1d chunk that fits the 264-lane scratch stride. The subtractive form keeps the 2-store
+  ;; flat-cmul2/flat-r4-* loops vectorized (NEON/AVX2/AVX-512): a direct min bound on w makes loop-vec leave them scalar.
+  (def- flat-chunk-len ((rem i64)) -> i64
+    (fx- rem (if (fx< rem 256) 0 (fx- rem 256))))
+
   ;; Fused 2-store AVX-512/AVX2 complex multiply into packed scratch b[boff-re+j], b[boff-im+j] (dst FIRST -> __pwf!).
   (def- flat-cmul2 ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (soff i64)
                     (boff-re i64) (boff-im i64) (wr f64) (wi f64) (j i64) (w i64)) -> !f64-vec
@@ -697,7 +702,7 @@
               (s0 (fx+ (fx* (fx* j q) w) koff)) (s1 (fx+ s0 q4w)) (s2 (fx+ s1 q4w)) (s3 (fx+ s2 q4w))
               (q4sw (fx* q4w s)) (o0 (fx+ (fx* j q4w) koff))
               (o1 (fx+ o0 q4sw)) (o2 (fx+ o1 q4sw)) (o3 (fx+ o2 q4sw))
-              (rem (fx- q4w koff)) (len (if (fx< rem 256) rem 256)))
+              (len (flat-chunk-len (fx- q4w koff))))
          (if (fx< mode 2)
            (let* (((dr4 !f64-vec) (flat-r4-spec-re mode sre sim dre s0 s1 s2 s3 o0 o1 o2 o3 len))
                   ((di4 !f64-vec) (flat-r4-spec-im mode sre sim dim s0 s1 s2 s3 o0 o1 o2 o3 len)))
@@ -1027,27 +1032,32 @@
       (col-scatter-br-plane (copy-f64-borrow-off dst (fx+ (fx* r nc) c0) ws (fx+ soff (i64-vec-ref brw r)) 0 w)
         ws brw soff (fx+ r 1) nr nc c0 w)))
 
-  ;; 4x4 register-blocked sequential-store transpose: reads ws[soff + brw[r..r+3] + 0..3] and writes contiguous 4-wide rows into dst!
+  ;; 4x4 register-blocked transpose of ws[soff + brw[r..r+3] + 0..3] into 4 dst rows, two source rows per store group. Loading
+  ;; each row highest lane first leaves one bounds check per row; the identity mask (offsets < 2^28) proves offsets nonnegative.
   (def- col-tr-out-br4 ((dst !f64-vec) (ws &f64-vec) (brw &i64-vec) (soff i64)
                         (d0 i64) (dst-stride i64) (r i64) (nr i64)) -> !f64-vec
     (if (fx>= r nr) dst
-      (let* ((s0 (fx+ soff (i64-vec-ref brw r)))
-             (s1 (fx+ soff (i64-vec-ref brw (fx+ r 1))))
-             (s2 (fx+ soff (i64-vec-ref brw (fx+ r 2))))
-             (s3 (fx+ soff (i64-vec-ref brw (fx+ r 3))))
+      (let* ((s0 (fxand (fx+ soff (i64-vec-ref brw r)) 268435455))
+             (s1 (fxand (fx+ soff (i64-vec-ref brw (fx+ r 1))) 268435455))
+             (s2 (fxand (fx+ soff (i64-vec-ref brw (fx+ r 2))) 268435455))
+             (s3 (fxand (fx+ soff (i64-vec-ref brw (fx+ r 3))) 268435455))
              (p0 (fx+ d0 r)) (p1 (fx+ p0 dst-stride)) (p2 (fx+ p1 dst-stride)) (p3 (fx+ p2 dst-stride))
+             (x03 (f64-vec-ref ws (fx+ s0 3))) (x00 (f64-vec-ref ws s0))
+             (x01 (f64-vec-ref ws (fx+ s0 1))) (x02 (f64-vec-ref ws (fx+ s0 2)))
+             (x13 (f64-vec-ref ws (fx+ s1 3))) (x10 (f64-vec-ref ws s1))
+             (x11 (f64-vec-ref ws (fx+ s1 1))) (x12 (f64-vec-ref ws (fx+ s1 2)))
              ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-               p0 (f64-vec-ref ws s0)) (fx+ p0 1) (f64-vec-ref ws s1))
-               (fx+ p0 2) (f64-vec-ref ws s2)) (fx+ p0 3) (f64-vec-ref ws s3)))
+               p0 x00) (fx+ p0 1) x10) p1 x01) (fx+ p1 1) x11))
              ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m1
-               p1 (f64-vec-ref ws (fx+ s0 1))) (fx+ p1 1) (f64-vec-ref ws (fx+ s1 1)))
-               (fx+ p1 2) (f64-vec-ref ws (fx+ s2 1))) (fx+ p1 3) (f64-vec-ref ws (fx+ s3 1))))
+               p2 x02) (fx+ p2 1) x12) p3 x03) (fx+ p3 1) x13))
+             (x23 (f64-vec-ref ws (fx+ s2 3))) (x20 (f64-vec-ref ws s2))
+             (x21 (f64-vec-ref ws (fx+ s2 1))) (x22 (f64-vec-ref ws (fx+ s2 2)))
+             (x33 (f64-vec-ref ws (fx+ s3 3))) (x30 (f64-vec-ref ws s3))
+             (x31 (f64-vec-ref ws (fx+ s3 1))) (x32 (f64-vec-ref ws (fx+ s3 2)))
              ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2
-               p2 (f64-vec-ref ws (fx+ s0 2))) (fx+ p2 1) (f64-vec-ref ws (fx+ s1 2)))
-               (fx+ p2 2) (f64-vec-ref ws (fx+ s2 2))) (fx+ p2 3) (f64-vec-ref ws (fx+ s3 2))))
+               (fx+ p0 2) x20) (fx+ p0 3) x30) (fx+ p1 2) x21) (fx+ p1 3) x31))
              ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3
-               p3 (f64-vec-ref ws (fx+ s0 3))) (fx+ p3 1) (f64-vec-ref ws (fx+ s1 3)))
-               (fx+ p3 2) (f64-vec-ref ws (fx+ s2 3))) (fx+ p3 3) (f64-vec-ref ws (fx+ s3 3)))))
+               (fx+ p2 2) x22) (fx+ p2 3) x32) (fx+ p3 2) x23) (fx+ p3 3) x33)))
         (col-tr-out-br4 m4 ws brw soff d0 dst-stride (fx+ r 4) nr))))
 
   ;; Transposes bit-reversed L2-hot nr x w slab ws[soff..] sequentially into w x nr rows of dst starting at row r0.
@@ -1057,39 +1067,40 @@
       (col-tr-out-br-plane (col-tr-out-br4 dst ws brw (fx+ soff j) (fx* (fx+ r0 j) dst-stride) dst-stride 0 nr)
         ws brw soff nr w r0 dst-stride (fx+ j 4))))
 
-  ;; 4x4 register-blocked sequential-load pre-transpose of 4 rows from src into L2-hot ws (0 inner mul!).
+  ;; 4x4 register-blocked sequential-load pre-transpose of 4 rows s0..s3 of src into L2-hot ws (one IV j hoists every bounds check).
   (def- col-tr-in-nat4 ((ws !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
-                        (di i64) (s0end i64) (w i64)) -> !f64-vec
-    (if (fx>= s0 s0end) ws
-      (let* ((d1 (fx+ di w)) (d2 (fx+ d1 w)) (d3 (fx+ d2 w))
+                        (di i64) (j i64) (cols i64) (w i64)) -> !f64-vec
+    (if (fx>= j cols) ws
+      (let* ((a0 (fx+ s0 j)) (a1 (fx+ s1 j)) (a2 (fx+ s2 j)) (a3 (fx+ s3 j))
+             (d0 (fx+ di (fx* j w))) (d1 (fx+ d0 w)) (d2 (fx+ d1 w)) (d3 (fx+ d2 w))
              ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
-               di (f64-vec-ref src s0)) (fx+ di 1) (f64-vec-ref src s1))
-               (fx+ di 2) (f64-vec-ref src s2)) (fx+ di 3) (f64-vec-ref src s3)))
+               d0 (f64-vec-ref src a0)) (fx+ d0 1) (f64-vec-ref src a1))
+               (fx+ d0 2) (f64-vec-ref src a2)) (fx+ d0 3) (f64-vec-ref src a3)))
              ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m1
-               d1 (f64-vec-ref src (fx+ s0 1))) (fx+ d1 1) (f64-vec-ref src (fx+ s1 1)))
-               (fx+ d1 2) (f64-vec-ref src (fx+ s2 1))) (fx+ d1 3) (f64-vec-ref src (fx+ s3 1))))
+               d1 (f64-vec-ref src (fx+ a0 1))) (fx+ d1 1) (f64-vec-ref src (fx+ a1 1)))
+               (fx+ d1 2) (f64-vec-ref src (fx+ a2 1))) (fx+ d1 3) (f64-vec-ref src (fx+ a3 1))))
              ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2
-               d2 (f64-vec-ref src (fx+ s0 2))) (fx+ d2 1) (f64-vec-ref src (fx+ s1 2)))
-               (fx+ d2 2) (f64-vec-ref src (fx+ s2 2))) (fx+ d2 3) (f64-vec-ref src (fx+ s3 2))))
+               d2 (f64-vec-ref src (fx+ a0 2))) (fx+ d2 1) (f64-vec-ref src (fx+ a1 2)))
+               (fx+ d2 2) (f64-vec-ref src (fx+ a2 2))) (fx+ d2 3) (f64-vec-ref src (fx+ a3 2))))
              ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3
-               d3 (f64-vec-ref src (fx+ s0 3))) (fx+ d3 1) (f64-vec-ref src (fx+ s1 3)))
-               (fx+ d3 2) (f64-vec-ref src (fx+ s2 3))) (fx+ d3 3) (f64-vec-ref src (fx+ s3 3)))))
-        (col-tr-in-nat4 m4 src (fx+ s0 4) (fx+ s1 4) (fx+ s2 4) (fx+ s3 4) (fx+ d3 w) s0end w))))
+               d3 (f64-vec-ref src (fx+ a0 3))) (fx+ d3 1) (f64-vec-ref src (fx+ a1 3)))
+               (fx+ d3 2) (f64-vec-ref src (fx+ a2 3))) (fx+ d3 3) (f64-vec-ref src (fx+ a3 3)))))
+        (col-tr-in-nat4 m4 src s0 s1 s2 s3 di (fx+ j 4) cols w))))
 
   ;; Transposes w rows [r0..r0+w) of src (row stride cols) into cols x w slab ws[soff..] in natural order.
   (def- col-tr-in-nat-plane ((ws !f64-vec) (src &f64-vec) (soff i64) (r0 i64) (cols i64) (w i64) (dr i64)) -> !f64-vec
     (if (fx>= dr w) ws
       (let* ((s0 (fx* (fx+ r0 dr) cols)) (s1 (fx+ s0 cols)) (s2 (fx+ s1 cols)) (s3 (fx+ s2 cols)))
-        (col-tr-in-nat-plane (col-tr-in-nat4 ws src s0 s1 s2 s3 (fx+ soff dr) (fx+ s0 cols) w)
+        (col-tr-in-nat-plane (col-tr-in-nat4 ws src s0 s1 s2 s3 (fx+ soff dr) 0 cols w)
           src soff r0 cols w (fx+ dr 4)))))
 
   ;; Transposes w rows [r0..r0+w) from one parallel 64-col band into natural cols x w slab ws.
   (def- col-tr-in-nat-par-band ((ws !f64-vec) (sa &f64-vec) (sb &f64-vec) (imst i64)
                                 (r0 i64) (doff i64) (w i64) (dr i64)) -> !f64-vec
     (if (fx>= dr w) ws
-      (let* ((s0 (fx* (fx+ r0 dr) 64)) (s1 (fx+ s0 64)) (s2 (fx+ s1 64)) (s3 (fx+ s2 64)) (s0e (fx+ s0 64))
-             ((w1 !f64-vec) (col-tr-in-nat4 ws sa s0 s1 s2 s3 (fx+ doff dr) s0e w)))
-        (col-tr-in-nat-par-band (col-tr-in-nat4 w1 sb s0 s1 s2 s3 (fx+ (fx+ imst doff) dr) s0e w)
+      (let* ((s0 (fx* (fx+ r0 dr) 64)) (s1 (fx+ s0 64)) (s2 (fx+ s1 64)) (s3 (fx+ s2 64))
+             ((w1 !f64-vec) (col-tr-in-nat4 ws sa s0 s1 s2 s3 (fx+ doff dr) 0 64 w)))
+        (col-tr-in-nat-par-band (col-tr-in-nat4 w1 sb s0 s1 s2 s3 (fx+ (fx+ imst doff) dr) 0 64 w)
           sa sb imst r0 doff w (fx+ dr 4)))))
 
   ;; Sweeps all parallel Pass-0 column bands c=0..nb-1 loading w rows [r0..r0+w) into natural cols x w slab ws.

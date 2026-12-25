@@ -575,12 +575,42 @@
         (f64-vec-set dst (fx+ (fx* c m) r) (f64-vec-ref src (fx+ roff c)))
         m roff r (fx+ c 1) c1)))
 
-  ;; Copies one tile [r0..r1) x [c0..c1) transposed from src (m x n) into dst (n x m).
+  ;; Copies 4 rows (first at flat offset s0) x columns [c..c1) of src transposed into 4 adjacent dst lanes from row r (dst
+  ;; row stride m). One 4x4 block per step on a single induction variable keeps the loop free of bounds checks.
+  (def- transpose-rows4 ((dst !f64-vec) (src &f64-vec) (s0 i64) (n i64) (r i64) (c i64) (c1 i64) (m i64)) -> !f64-vec
+    (if (fx>= c c1)
+      dst
+      (let* ((a0 (fx+ s0 c)) (a1 (fx+ a0 n)) (a2 (fx+ a1 n)) (a3 (fx+ a2 n))
+             (d0 (fx+ (fx* c m) r)) (d1 (fx+ d0 m)) (d2 (fx+ d1 m)) (d3 (fx+ d2 m))
+             ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+               d0 (f64-vec-ref src a0)) (fx+ d0 1) (f64-vec-ref src a1))
+               (fx+ d0 2) (f64-vec-ref src a2)) (fx+ d0 3) (f64-vec-ref src a3)))
+             ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m1
+               d1 (f64-vec-ref src (fx+ a0 1))) (fx+ d1 1) (f64-vec-ref src (fx+ a1 1)))
+               (fx+ d1 2) (f64-vec-ref src (fx+ a2 1))) (fx+ d1 3) (f64-vec-ref src (fx+ a3 1))))
+             ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2
+               d2 (f64-vec-ref src (fx+ a0 2))) (fx+ d2 1) (f64-vec-ref src (fx+ a1 2)))
+               (fx+ d2 2) (f64-vec-ref src (fx+ a2 2))) (fx+ d2 3) (f64-vec-ref src (fx+ a3 2))))
+             ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3
+               d3 (f64-vec-ref src (fx+ a0 3))) (fx+ d3 1) (f64-vec-ref src (fx+ a1 3)))
+               (fx+ d3 2) (f64-vec-ref src (fx+ a2 3))) (fx+ d3 3) (f64-vec-ref src (fx+ a3 3)))))
+        (transpose-rows4 m4 src s0 n r (fx+ c 4) c1 m))))
+
+  ;; Copies one tile [r..r1) x [c0..c1) transposed from src (m x n) into dst (n x m): 4x4 blocks, then edge rows/columns.
   (def- transpose-tile ((src f64-vec) (dst !f64-vec) (m i64) (n i64)
                         (r i64) (r1 i64) (c0 i64) (c1 i64)) -> !f64-vec
-    (if (fx>= r r1)
-      dst
-      (transpose-tile src (transpose-tile-row src dst m (fx* r n) r c0 c1) m n (fx+ r 1) r1 c0 c1)))
+    (cond
+      ((fx>= r r1) dst)
+      ((fx> (fx+ r 4) r1)
+       (transpose-tile src (transpose-tile-row src dst m (fx* r n) r c0 c1) m n (fx+ r 1) r1 c0 c1))
+      (t
+       (let* ((c4 (fx+ c0 (fxand (fx- c1 c0) -4))) (s0 (fx* r n)) (s1 (fx+ s0 n)) (s2 (fx+ s1 n)) (s3 (fx+ s2 n))
+              ((d0 !f64-vec) (transpose-rows4 dst src s0 n r c0 c4 m))
+              ((d1 !f64-vec) (if (fx>= c4 c1) d0
+                               (transpose-tile-row src (transpose-tile-row src (transpose-tile-row src
+                                 (transpose-tile-row src d0 m s0 r c4 c1) m s1 (fx+ r 1) c4 c1)
+                                 m s2 (fx+ r 2) c4 c1) m s3 (fx+ r 3) c4 c1))))
+         (transpose-tile src d1 m n (fx+ r 4) r1 c0 c1)))))
 
   ;; Iterates 32 x 32 tiles across m x n to build the transposed flat buffer.
   (def- transpose-blocked ((src f64-vec) (dst !f64-vec) (m i64) (n i64) (r0 i64) (c0 i64)) -> f64-vec
@@ -808,20 +838,75 @@
                 (flat (transpose-blocked flat-tr (f64-vec-make tot 0.0) n m 0 0)))
            (make-matrix m n flat))))))
 
-  ;; Single-IV #505-BCE auto-vectorized row dot product directly over flat row-major A[off..off+n) and x[0..n).
+  ;; Ordered scalar row dot product acc + sum A[off+j] * x[j] over [j..n): tail of mv-row-dot8, and whole rows when overflow is possible.
   (def- mv-row-dot ((ad f64-vec) (x f64-vec) (off i64) (j i64) (n i64) (acc f64)) -> f64
     (if (fx>= j n)
       acc
       (mv-row-dot ad x off (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref ad (fx+ off j)) (f64-vec-ref x j))))))
 
-  ;; Computes matrix-vector product y = A * x directly over flat A data without copying rows.
+  ;; 8-accumulator row dot product over [j..n8) plus ordered tail [n8..n). The independent lanes vectorize (NEON/AVX2/AVX-512)
+  ;; where the ordered chain above cannot.
+  (def- mv-row-dot8 ((ad f64-vec) (x f64-vec) (off i64) (j i64) (n8 i64) (n i64)
+                     (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= j n8)
+      (mv-row-dot ad x off j n (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7))))
+      (let ((p (fx+ off j)))
+        (mv-row-dot8 ad x off (fx+ j 8) n8 n
+          (f64+ s0 (f64* (f64-vec-ref ad p) (f64-vec-ref x j)))
+          (f64+ s1 (f64* (f64-vec-ref ad (fx+ p 1)) (f64-vec-ref x (fx+ j 1))))
+          (f64+ s2 (f64* (f64-vec-ref ad (fx+ p 2)) (f64-vec-ref x (fx+ j 2))))
+          (f64+ s3 (f64* (f64-vec-ref ad (fx+ p 3)) (f64-vec-ref x (fx+ j 3))))
+          (f64+ s4 (f64* (f64-vec-ref ad (fx+ p 4)) (f64-vec-ref x (fx+ j 4))))
+          (f64+ s5 (f64* (f64-vec-ref ad (fx+ p 5)) (f64-vec-ref x (fx+ j 5))))
+          (f64+ s6 (f64* (f64-vec-ref ad (fx+ p 6)) (f64-vec-ref x (fx+ j 6))))
+          (f64+ s7 (f64* (f64-vec-ref ad (fx+ p 7)) (f64-vec-ref x (fx+ j 7))))))))
+
+  ;; Ordered tail of the row sum of squares: acc + sum A[p]^2 over flat positions [p..end).
+  (def- mv-row-ss-tail ((ad f64-vec) (p i64) (end i64) (acc f64)) -> f64
+    (if (fx>= p end)
+      acc
+      (let ((v (f64-vec-ref ad p))) (mv-row-ss-tail ad (fx+ p 1) end (f64+ acc (f64* v v))))))
+
+  ;; 8-accumulator row sum of squares sum A[off+j]^2 over [j..n8) plus tail [n8..n), loading each element once per lane.
+  (def- mv-row-ss8 ((ad f64-vec) (off i64) (j i64) (n8 i64) (n i64)
+                    (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= j n8)
+      (mv-row-ss-tail ad (fx+ off j) (fx+ off n)
+        (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7))))
+      (let* ((p (fx+ off j))
+             (v0 (f64-vec-ref ad p)) (v1 (f64-vec-ref ad (fx+ p 1)))
+             (v2 (f64-vec-ref ad (fx+ p 2))) (v3 (f64-vec-ref ad (fx+ p 3)))
+             (v4 (f64-vec-ref ad (fx+ p 4))) (v5 (f64-vec-ref ad (fx+ p 5)))
+             (v6 (f64-vec-ref ad (fx+ p 6))) (v7 (f64-vec-ref ad (fx+ p 7))))
+        (mv-row-ss8 ad off (fx+ j 8) n8 n
+          (f64+ s0 (f64* v0 v0)) (f64+ s1 (f64* v1 v1)) (f64+ s2 (f64* v2 v2)) (f64+ s3 (f64* v3 v3))
+          (f64+ s4 (f64* v4 v4)) (f64+ s5 (f64* v5 v5)) (f64+ s6 (f64* v6 v6)) (f64+ s7 (f64* v7 v7))))))
+
+  ;; Largest row sum of squares for which ||row|| * ||x|| < 1e300. By Cauchy-Schwarz no partial sum of that row product, in any
+  ;; order, can then overflow. Squares that underflow hide at most about 1 per term, since the other factor stays below 1.4e154.
+  ;; Returns 0 or NaN, which certify nothing, when ssx = ||x||^2 is Inf or NaN.
+  (def- mv-ss-limit ((ssx f64)) -> f64
+    (let ((r (f64/ 1.0e300 (f64sqrt ssx)))) (f64* r r)))
+
+  ;; Computes y = A * x with 8-lane rows. A row whose sum of squares is below lim is finite and cannot overflow in any order; the
+  ;; first row that fails returns an empty vector so the caller reruns the whole product in order.
+  (def- mv-wide-loop ((ad f64-vec) (x f64-vec) (dst !f64-vec) (i i64) (m i64) (n i64) (lim f64)) -> f64-vec
+    (if (fx>= i m)
+      dst
+      (let* ((off (fx* i n)) (n8 (fxand n -8)))
+        (if (f64< (mv-row-ss8 ad off 0 n8 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) lim)
+          (mv-wide-loop ad x
+            (f64-vec-set dst i (mv-row-dot8 ad x off 0 n8 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)) (fx+ i 1) m n lim)
+          (f64-vec-make 0 0.0)))))
+
+  ;; Computes matrix-vector product y = A * x in order directly over flat A data without copying rows.
   (def- mv-flat-loop ((ad f64-vec) (x f64-vec) (dst !f64-vec) (i i64) (m i64) (n i64)) -> f64-vec
     (if (fx>= i m)
       dst
       (mv-flat-loop ad x (f64-vec-set dst i (mv-row-dot ad x (fx* i n) 0 n 0.0)) (fx+ i 1) m n)))
 
-  ;; Computes matrix-vector product A * x returning length-m f64-vec.
-  (def mat-vec-mul ((a Matrix) (x f64-vec)) -> (res/Result f64-vec str)
+  ;; Validates A and x, then computes A * x in order: small widths, bad input, and any product that might overflow.
+  (def- mat-vec-ordered ((a Matrix) (x f64-vec)) -> (res/Result f64-vec str)
     (match (mat-validate a)
       ((res/Err msg) (res/Err msg))
       ((res/Ok _ta)
@@ -835,6 +920,18 @@
             (if (f64-vec-all-finite-p out)
               (res/Ok out)
               (res/Err "linalg: overflow in mat-vec-mul"))))))))
+
+  ;; Computes matrix-vector product A * x returning length-m f64-vec. Ok or Err always matches the ordered row sums; widths of 16
+  ;; and up are regrouped into SIMD lanes when every row is certified free of overflow.
+  (def mat-vec-mul ((a Matrix) (x f64-vec)) -> (res/Result f64-vec str)
+    (match (mat-validate-dims a)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok _ta)
+       (let ((m (matrix-rows a)) (n (matrix-cols a)))
+         (if (and (fx>= n 16) (fx> m 0) (fx= n (f64-vec-len x)))
+           (let ((out (mv-wide-loop (matrix-data a) x (f64-vec-make m 0.0) 0 m n (mv-ss-limit (f64-vec-dot x x)))))
+             (if (fx= (f64-vec-len out) m) (res/Ok out) (mat-vec-ordered a x)))
+           (mat-vec-ordered a x))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Blocked Register-Tiled 512-bit AVX-512 / 256-bit AVX2 GEMM (mat-mul & mat-mul-par)

@@ -199,7 +199,9 @@
     (funcall test-one 12 9 50 nil)
     (funcall test-one 8 16 60 nil)
     (funcall test-one 64 64 70 t)
-    (funcall test-one 128 64 80 t)))
+    (funcall test-one 128 64 80 t)
+    (funcall test-one 32 256 90 t)
+    (funcall test-one 128 256 100 t)))
 
 ;; Direct O(na*nb) linear convolution element k.
 (def- direct-conv-k ((a f64-vec) (b f64-vec) (na i64) (nb i64) (k i64) (i i64) (acc f64)) -> f64
@@ -1421,6 +1423,26 @@
          (test-twiddle-sincos-bit-exact nil (cdr direct-ms)))))
     (t t)))
 
+;; Copies column c of row-major src (row stride w) into dst[r..nr).
+(def- column-of ((src f64-vec) (dst !f64-vec) (c i64) (r i64) (nr i64) (w i64)) -> f64-vec
+  (if (fx>= r nr) dst (column-of src (f64-vec-set dst r (f64-vec-ref src (fx+ (fx* r w) c))) c (fx+ r 1) nr w)))
+
+;; Checks each column of batched stockham-flat-fwd (nr x w) against an independent 1D fft of that column.
+(def- check-flat-columns ((re f64-vec) (im f64-vec) (ore f64-vec) (oim f64-vec) (c i64) (nr i64) (w i64)) -> bool
+  (if (fx>= c w)
+    t
+    (let* ((col (lambda ((v f64-vec)) -> f64-vec (column-of v (f64-vec-make nr 0.0) c 0 nr w)))
+           (f (ok-cv (fft/fft (ok-cv (fft/complex-vec-new (funcall col re) (funcall col im)) "col")) "col fft")))
+      (assert-true (f64< (max-diff-loop (fft/complexvec-re f) (funcall col ore) 0 nr 0.0) 1.0e-12) (cat "flat re col " (str c)))
+      (assert-true (f64< (max-diff-loop (fft/complexvec-im f) (funcall col oim) 0 nr 0.0) 1.0e-12) (cat "flat im col " (str c)))
+      (check-flat-columns re im ore oim (fx+ c 1) nr w))))
+
+;; Tests the flat Stockham kernels on even and odd log2 sizes; w = 37 makes stages span several 256-lane chunks plus a tail.
+(def- test-flat-stockham ((nr i64) (w i64)) -> bool
+  (let* ((tot (fx* nr w)) (re (gen-sig tot 91)) (im (gen-sig tot 92)) (tw (fp/build-twiddles nr))
+         (p (fc/stockham-flat-fwd re im (car tw) (cdr tw) nr w 1)))
+    (check-flat-columns re im (car p) (cdr p) 0 nr w)))
+
 ;; Runs all num.fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -1440,4 +1462,6 @@
     (test-numerical-and-plan-guards)
     (test-bt2d-and-64k)
     (test-pow2-cobra-and-checked-exec)
+    (test-flat-stockham 64 37)
+    (test-flat-stockham 128 37)
     "ALL_TESTS_PASSED"))
