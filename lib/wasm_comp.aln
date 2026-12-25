@@ -961,12 +961,16 @@
                         (cs4 (if (fx= sub 0) (pushv (popv cs3 127) 123) (popv (popv cs3 123) 127))))
                    (emit-live lv cs4 (list (if (fx= sub 0) 223 224) off))))))))))
 
-  ;; 0xFD prefix: the v128.load, v128.store and v128.const subset (other SIMD instructions are unsupported).
+  ;; The SIMD subset uses single-word internal opcodes 256..258 for i64x2.splat and f64x2.add/sub.
+  ;; The binary sub-opcodes are unsigned LEB128, not single bytes.
   (def- c-fd ((fx Fx) (cs Cs)) -> Cs
     (bind ((sub i64) (cs1 Cs)) (imm-u32 fx cs "0xfd sub-opcode")
       (cond
         ((cerr-p cs1) cs1)
         ((or (fx= sub 0) (fx= sub 11)) (c-vmem fx cs1 sub))
+        ((fx= sub 18) (emit-live (live cs1) (pushv (popv cs1 126) 123) (list 256)))
+        ((or (fx= sub 240) (fx= sub 241))
+         (emit-live (live cs1) (pushv (popv (popv cs1 123) 123) 123) (list (if (fx= sub 240) 257 258))))
         ((fx= sub 12)
          (bind ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (q i64)) (rd-v128 (fx-s fx) (cs-p cs1) (fx-end fx))
            (if (fx< q 0)
@@ -974,9 +978,7 @@
              (c-const-emit (cs-with-p cs1 q) 123 (list 225 w0 w1 w2 w3) (live cs1)))))
         (t (cfail cs1 (cat "wasm: unsupported: SIMD instruction 0xfd " (str sub)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Module compilation driver
-  ;; ---------------------------------------------------------------------------
 
   ;; Slot offsets of values of the given types.
   (def- slot-offsets ((ts (list i64)) (off i64) (acc (list i64))) -> (list i64)
