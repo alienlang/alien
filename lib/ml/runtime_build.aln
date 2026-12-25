@@ -820,7 +820,7 @@
 
   ;; Atomically compiles and publishes out-path + sidecar-path via unique sibling temp paths so parallel
   ;; rt-build-daemon callers never observe a truncated binary or race on ETXTBSY. Sidecar binds both
-  ;; src-hash and binary SHA-256 so an externally overwritten binary (e.g. make ML_GEN_PTX=0) never hits cache.
+  ;; src-hash and binary SHA-256 so an externally overwritten binary never hits cache.
   (def- build-and-publish ((ccs (list str)) (repo-root str) (src-dir str) (src-path str) (out-path str)
                             (sidecar-path str) (src-hash str) (asan-p bool) (gen-ptx-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (let ((ov (prepare-ptx-overlays repo-root src-dir gen-ptx-p)))
@@ -845,8 +845,8 @@
                    (cons 'ok out-path))
                  (progn (sys-unlink tmp-out) (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))))))))))
 
-  ;; Compiles ext/ml/alien_ml_rt.c, reusing a binary only when both source-hash and binary SHA-256 match
-  ;; the sidecar. Returns `(ok . path)`, `(no-cc . msg)`, `(no-sanitizer . reason)`, or `(err . msg)`.
+  ;; Compiles ext/ml/alien_ml_rt.c (a repo build to alien-ml-rt-native, never over make's packed alien-ml-rt), reusing a binary
+  ;; whose source hash and SHA-256 match the sidecar. Returns `(ok . path)`, `(no-cc|no-sanitizer . reason)`, or `(err . msg)`.
   (def build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((is-repo (and (sh/dir-p out-or-repo) (rt-repo-root-p out-or-repo)))
            (repo-root (if is-repo out-or-repo "."))
@@ -854,7 +854,7 @@
            (src-path (sh/path-join src-dir "alien_ml_rt.c"))
            (bdir (if is-repo (sh/path-join out-or-repo "ext/ml/build") ""))
            (out-path (if is-repo
-                       (sh/path-join bdir (if asan-p "alien-ml-rt-asan" "alien-ml-rt"))
+                       (sh/path-join bdir (if asan-p "alien-ml-rt-asan" "alien-ml-rt-native"))
                        out-or-repo))
            (sidecar-path (if is-repo
                            (sh/path-join bdir (if asan-p ".rt_src_asan.sha256" ".rt_src.sha256"))

@@ -2298,7 +2298,6 @@ $(ML_HSTU_CPU_LEAVES_O): $(ML_RT_DIR)/kernels/rt_hstu_ops.aln $(ML_FS_LEAF_DEPS)
 
 $(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_COMMON_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS) $(ML_W8E_IO_CKPT_LEAVES_OBJS) $(ML_W10_HOPPER_FLASH_LEAVES_OBJS) $(ML_C7B_LEAVES_OBJS) $(ML_W8D_NCCL_TP_EP_LEAVES_OBJS) $(ML_W11_CUDA_DIST_GRAPH_LEAVES_OBJS) $(ML_W10A_PLAN_P2_LEAVES_OBJS) $(ML_W10B_PATH_CLUSTER_LEAVES_OBJS) $(ML_W10C_CUDA_ATTN_OPT_LEAVES_OBJS) $(ML_W10D_SH_CG_LEAVES_OBJS) $(ML_C8B_LEAVES_OBJS) $(ML_C1_METAL_OBJS) $(ML_C7A_RT_LIB_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
-	rm -f $(ML_RT_BUILD)/.rt_src.sha256
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
 	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_RT_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_COMMON_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_RT_OBJS) $(ML_W8E_IO_CKPT_LEAVES_OBJS) $(ML_W10_HOPPER_FLASH_LEAVES_OBJS) $(ML_C7B_LEAVES_OBJS) $(ML_W8D_NCCL_TP_EP_LEAVES_OBJS) $(ML_W11_CUDA_DIST_GRAPH_LEAVES_OBJS) $(ML_W10A_PLAN_P2_LEAVES_OBJS) $(ML_W10B_PATH_CLUSTER_LEAVES_OBJS) $(ML_W10C_CUDA_ATTN_OPT_LEAVES_OBJS) $(ML_W10D_SH_CG_LEAVES_OBJS) $(ML_C8B_LEAVES_OBJS) $(ML_C1_METAL_OBJS) -o $@ $(ML_RT_LIBS)
 
@@ -2453,13 +2452,16 @@ check-oss-playground-drift: build/alien-compiler build/alien-run
 games-site: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/build-games-site.aln
 
-# Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train,pure_gpu; pass ML_TEST_ARGS=--full for m2a+m8),
+# Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train,pure_gpu; pass ML_TEST_ARGS=--full for m2a+m8;
+# ML_TEST_SUITE=cpu_a .. cpu_e runs one balanced fifth of the workers (the default cpu runs them all in the one existing job; use ML_TEST_JOBS=2 for a part on 4 vCPUs,
+# since each suite already compiles up to five files at once; several leaf suites need the ml-runtime outputs),
 # then the m15 model auto-detector + alien-ml-rt size ratchet suite and the ratchet itself (`--check`).
 ML_TEST_JOBS ?= 8
+ML_TEST_SUITE ?= cpu
 PURE_ALN_GPU_RUN_SH = _pg_flags="$(PURE_ALN_GPU_FLAGS)"; if [ -n "$(PURE_ALN_GPU_BASE_REF)" ]; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --base-ref "$(PURE_ALN_GPU_BASE_REF)" $$_pg_flags; elif git cat-file -e origin/main:tools/scripts/ptx_retirement_manifest.sexp 2>/dev/null; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check $$_pg_flags; else echo "[SKIP] base freeze: origin/main lacks tools/scripts/ptx_retirement_manifest.sexp (using --allow-missing-base-manifest)"; build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --allow-missing-base-manifest $$_pg_flags; fi
 
-test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
+test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),ml-runtime)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) $(ML_TEST_SUITE)
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	out=$$(build/alien --lib-dir lib -O1 --file tests/ml/llm/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
 	printf '%s\n' "$$out" | grep -v '^\[PASS\]' || true; \

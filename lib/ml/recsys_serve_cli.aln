@@ -1204,7 +1204,7 @@
         ((fx< (strx/index-of p "/") 0) (cat "./" p))
         (t p))))
 
-  ;; Resolves the alien-ml-rt daemon binary path, building ext/ml/build/alien-ml-rt when needed.
+  ;; Resolves the alien-ml-rt daemon binary path: rt-bin-opt, else the make ml-runtime binary, else a build-daemon build.
   (def resolve-rt-bin! ((rt-bin-opt str)) -> (pair sym any) (!io !fs !fs-ro !exec !try)
     (if (fx> (len rt-bin-opt) 0)
       (if (and (sh/file-p rt-bin-opt) (sh/exec-p rt-bin-opt))

@@ -977,7 +977,7 @@
      (print (cat "[FAIL] m12 table needs audit: " (s/join-nonempty gaps "; ")))
      (tally-fail tally))))
 
-;; Source of a probe that builds, or reuses by its source-hash sidecar, ext/ml/build/alien-ml-rt and prints its path.
+;; Source of a probe that builds, or reuses by its source-hash sidecar, ext/ml/build/alien-ml-rt-native and prints its path.
 (def- m12-rt-bin-src () -> str
   (cat "(import ml.runtime :as rt)\n"
        "(def main () -> i64 (!io !fs !fs-ro !exec)\n"
@@ -997,8 +997,8 @@
     ((not (null (missing-tool (list (list "gcc" "cc" "clang"))))) nil)
     (t (m12-rt-bin-build repo-dir alien tmp-dir))))
 
-;; Builds (or reuses by its source-hash sidecar) ext/ml/build/alien-ml-rt through a probe program and returns its
-;; absolute path, or nil when the build fails.
+;; Builds (or reuses by its source-hash sidecar) ext/ml/build/alien-ml-rt-native through a probe program and returns
+;; its absolute path, or nil when the build fails.
 (def- m12-rt-bin-build ((repo-dir str) (alien str) (tmp-dir str)) -> (? str) (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmp-dir "m12_rt_bin.aln"))
          (_w (sh/write-atomic src (m12-rt-bin-src) 384))
