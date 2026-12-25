@@ -14,6 +14,8 @@
   (export RES-SCRIPT RES-IMG RES-STYLE RES-CONNECT RES-FRAME CspSource CspNone CspSelf CspOrigin CspScheme CspNonce CspSha256 CspPolicy csppolicy-nosniff csppolicy-referrer-policy csp-all-none csp-default-strict csp-parse-header csp-from-headers csp-intersect csp-allows-resource? csp-allows-framing? csp-nosniff-mime-ok? csp-referrer-for csp-summary-json DownloadGrant DownloadLedger DownloadArtifact downloadartifact-safe-name downloadartifact-sha256 downloadartifact-exec-allowed DownloadOutcome downloadoutcome-artifact downloadoutcome-grant DownloadLedgerOutcome downloadledgeroutcome-artifact downloadledgeroutcome-ledger download-grant-new download-ledger-new download-ledger-mint download-ledger-stage download-sanitize-filename download-stage-quarantined)
 
   (import result :as res)
+  (import common_util :as cu)
+  (import browser.cors :as cors)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -42,13 +44,6 @@
     (connect-src (list CspSource))
     (frame-src (list CspSource))
     (frame-ancestors (list CspSource))
-    (has-default bool)
-    (has-script bool)
-    (has-img bool)
-    (has-style bool)
-    (has-connect bool)
-    (has-frame-src bool)
-    (has-frame-anc bool)
     (nosniff bool)
     (referrer-policy str)
     (perm-camera bool)
@@ -59,33 +54,30 @@
   ;; Fail-closed all-`'none'` policy returned on bounds overflow or malformed multi-policy headers.
   (def csp-all-none () -> CspPolicy
     (make-csppolicy (list (CspNone)) (list (CspNone)) (list (CspNone)) (list (CspNone))
-      (list (CspNone)) (list (CspNone)) (list (CspNone)) t t t t t t t t "no-referrer" nil nil nil nil))
+      (list (CspNone)) (list (CspNone)) (list (CspNone)) t "no-referrer" nil nil nil nil))
 
   ;; Default strict AlienBrowser CSP: self for default/img/style/connect, none for script/frame-src/frame-ancestors.
   (def csp-default-strict () -> CspPolicy
     (make-csppolicy (list (CspSelf)) (list (CspNone)) (list (CspSelf)) (list (CspSelf))
-      (list (CspSelf)) (list (CspNone)) (list (CspNone)) t t t t t t t t "no-referrer" nil nil nil nil))
+      (list (CspSelf)) (list (CspNone)) (list (CspNone)) t "no-referrer" nil nil nil nil))
 
-  (def- ascii-lower-str ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((c (lim/lim-b-at s i)))
-        (ascii-lower-str s (fx+ i 1) n
-          (strbuf-push-byte! sb (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))))))
+  (def- lower ((s str)) -> str (bytes-ascii-downcase s))
 
-  (def- lower ((s str)) -> str (ascii-lower-str s 0 (len s) (strbuf-new (len s))))
+  ;; Only CSP tokenization uses ASCII whitespace, including FF. HTTP fields use SP and HTAB.
+  (def- skip-csp-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (cu/ws?-2 (byte s i))) (skip-csp-ws s (fx+ i 1) n) i))
 
   (def- trim-ws-lo ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
       (let ((c (lim/lim-b-at s i)))
-        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (trim-ws-lo s (fx+ i 1) n) i))))
+        (if (cu/ws-byte-p c) (trim-ws-lo s (fx+ i 1) n) i))))
 
   (def- trim-ws-hi ((s str) (i i64) (lo i64)) -> i64
     (if (fx<= i lo)
       lo
       (let ((c (lim/lim-b-at s (fx- i 1))))
-        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (trim-ws-hi s (fx- i 1) lo) i))))
+        (if (cu/ws-byte-p c) (trim-ws-hi s (fx- i 1) lo) i))))
 
   (def- trim ((s str)) -> str
     (let* ((n (len s)) (lo (trim-ws-lo s 0 n)) (hi (trim-ws-hi s n lo)))
@@ -105,11 +97,11 @@
     (if (fx>= i n)
       n
       (let ((c (lim/lim-b-at s i)))
-        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) i (scan-non-ws s (fx+ i 1) n)))))
+        (if (cu/ws?-2 c) i (scan-non-ws s (fx+ i 1) n)))))
 
   ;; Bounded whitespace split returning nil on token overflow (> rem) so directives fail closed instead of truncating.
   (def- split-ws-strict ((s str) (i i64) (n i64) (rem i64) (acc (list str))) -> (? (list str))
-    (let ((lo (trim-ws-lo s i n)))
+    (let ((lo (skip-csp-ws s i n)))
       (cond
         ((fx>= lo n) (reverse acc))
         ((fx<= rem 0) nil)
@@ -123,6 +115,21 @@
       ((let ((c (lim/lim-b-at s i))) (or (fx< c 32) (fx= c 127) (fx= c 44))) t)
       (t (has-ctl-or-comma? s (fx+ i 1) n))))
 
+  ;; CSP base64-value: one or more data bytes followed by at most two padding bytes.
+  (def- nonce-ok? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) (fx> i 7)
+      (let ((b (byte s i)))
+        (if (fx= b 61)
+          (and (fx> i 7) (or (fx= (fx- end i) 1) (and (fx= (fx- end i) 2) (fx= (byte s (fx+ i 1)) 61))))
+          (and (or (and (fx>= b 97) (fx<= b 122)) (cu/digit? b) (fx= b 43) (fx= b 47) (fx= b 45) (fx= b 95))
+               (nonce-ok? s (fx+ i 1) end))))))
+
+  ;; Check the original bytes before URL normalization can turn a path such as /private/.. into /.
+  (def- origin-only? ((s str) (n i64)) -> bool
+    (let ((slash (bytes-find-byte s (if (fx= (byte s 5) 58) 8 7) 47)))
+      (and (or (fx< slash 0) (fx= slash (fx- n 1)))
+           (fx< (bytes-find-byte s 0 63) 0) (fx< (bytes-find-byte s 0 35) 0) (fx< (bytes-find-byte s 0 42) 0))))
+
   ;; Parse one CSP source token fail-closed (rejects unsafe-inline/eval, '*', commas, path-bearing origins,
   ;; and cleartext `http://` when `allow-http?` is nil!).
   (def- parse-csp-source ((tok str) (allow-scheme? bool) (allow-http? bool)) -> (? CspSource)
@@ -131,24 +138,19 @@
         ((or (fx= n 0) (has-ctl-or-comma? tok 0 n)) nil)
         ((equal lo "'none'") (CspNone))
         ((equal lo "'self'") (CspSelf))
-        ((or (equal lo "'unsafe-inline'") (equal lo "'unsafe-eval'") (equal lo "*")) nil)
-        ((and (fx> n 8) (equal (sub lo 0 7) "'nonce-") (fx= (lim/lim-b-at tok (fx- n 1)) 39))
+        ((and (fx> n 8) (string-eq-at lo 0 "'nonce-") (fx= (byte tok (fx- n 1)) 39)
+              (nonce-ok? lo 7 (fx- n 1)))
          (CspNonce (sub tok 7 (fx- n 1))))
-        ((and (fx> n 9) (equal (sub lo 0 8) "'sha256-") (fx= (lim/lim-b-at tok (fx- n 1)) 39))
-         (CspSha256 (sub tok 8 (fx- n 1))))
+        ((and (fx> n 9) (string-eq-at lo 0 "'sha256-") (fx= (byte tok (fx- n 1)) 39))
+         (let ((hash (sub tok 8 (fx- n 1))))
+           (if (cors/sri-token-valid? (cat "sha256-" hash)) (CspSha256 hash) nil)))
         ((and allow-scheme? (or (equal lo "https:") (equal lo "data:")))
          (CspScheme lo))
-        ((or (and (fx> n 8) (equal (sub lo 0 8) "https://"))
-             (and allow-http? (fx> n 7) (equal (sub lo 0 7) "http://")))
+        ((and (or (and (fx> n 8) (string-eq-at lo 0 "https://"))
+                  (and allow-http? (fx> n 7) (string-eq-at lo 0 "http://")))
+              (origin-only? tok n))
          (match (u/sec-url-parse tok (u/url-default-policy))
-           ((res/Ok su)
-            ;; Fail closed on path/query/fragment-bearing host sources so policies are never silently widened!
-            (let ((p (u/safeurl-path su)))
-              (if (and (or (fx= (len p) 0) (equal p "/"))
-                       (fx= (len (u/safeurl-query su)) 0)
-                       (fx= (len (u/safeurl-fragment su)) 0))
-                (CspOrigin (u/origin-to-str (u/safeurl-origin su)))
-                nil)))
+           ((res/Ok su) (CspOrigin (u/origin-to-str (u/safeurl-origin su))))
            ((res/Err _) nil)))
         (t nil))))
 
@@ -172,52 +174,28 @@
           ((CspScheme _) (strip-scheme-sources (cdr xs) acc))
           (_ (strip-scheme-sources (cdr xs) (cons s acc)))))))
 
-  ;; Single shared CspPolicy directive-slot updater (slot 0..6 = default/script/img/style/connect/frame-src/frame-anc).
-  (def- csp-set-src ((pol CspPolicy) (slot i64) (srcs (list CspSource))) -> CspPolicy
-    (make-csppolicy
-      (if (fx= slot 0) srcs (csppolicy-default-src pol))
-      (if (fx= slot 1) srcs (csppolicy-script-src pol))
-      (if (fx= slot 2) srcs (csppolicy-img-src pol))
-      (if (fx= slot 3) srcs (csppolicy-style-src pol))
-      (if (fx= slot 4) srcs (csppolicy-connect-src pol))
-      (if (fx= slot 5) srcs (csppolicy-frame-src pol))
-      (if (fx= slot 6) srcs (csppolicy-frame-ancestors pol))
-      (or (fx= slot 0) (csppolicy-has-default pol))
-      (or (fx= slot 1) (csppolicy-has-script pol))
-      (or (fx= slot 2) (csppolicy-has-img pol))
-      (or (fx= slot 3) (csppolicy-has-style pol))
-      (or (fx= slot 4) (csppolicy-has-connect pol))
-      (or (fx= slot 5) (csppolicy-has-frame-src pol))
-      (or (fx= slot 6) (csppolicy-has-frame-anc pol))
-      (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
-      (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
-      (csppolicy-perm-clipboard pol)))
-
-  (def- apply-directive ((pol CspPolicy) (seg str)) -> (? CspPolicy)
-    (let* ((tr (trim seg))
-           (tn (len tr)))
-      (if (fx= tn 0)
+  ;; Keep only the first occurrence of each recognized directive. Presence is parser state,
+  ;; not part of the effective policy. An explicit empty directive stores a real deny list.
+  (def- apply-directive ((pol (map i64 (list CspSource))) (seg str)) -> (? (map i64 (list CspSource)))
+    (let* ((tn (len seg)) (start (skip-csp-ws seg 0 tn)))
+      (if (fx= start tn)
         pol
-        (let ((toks (split-ws-strict tr 0 tn 64 nil)))
+        (let ((toks (split-ws-strict seg start tn 64 nil)))
           (if (null toks)
             nil
             (let* ((name (lower (car toks)))
                    (vals (cdr toks))
                    (slot (lim/tbl-u8
                            ";default-src=00;script-src=01;img-src=02;style-src=03;connect-src=04;frame-src=05;frame-ancestors=06;"
-                           name))
-                   (seen (cond ((fx= slot 0) (csppolicy-has-default pol)) ((fx= slot 1) (csppolicy-has-script pol))
-                               ((fx= slot 2) (csppolicy-has-img pol)) ((fx= slot 3) (csppolicy-has-style pol))
-                               ((fx= slot 4) (csppolicy-has-connect pol)) ((fx= slot 5) (csppolicy-has-frame-src pol))
-                               ((fx= slot 6) (csppolicy-has-frame-anc pol)) (t t))))
-              (if (or (fx< slot 0) seen)
+                           name)))
+              (if (or (fx< slot 0) (has pol slot))
                 pol
-                (csp-set-src pol slot
+                (put pol slot
                   (parse-sources-loop vals (or (fx= slot 0) (fx= slot 2))
                     (or (fx= slot 0) (fx= slot 2) (fx= slot 3) (fx= slot 4)) nil)))))))))
 
   ;; Apply every directive segment in order; returns nil on token-cap overflow so caller fails closed.
-  (def- apply-dirs-loop ((pol CspPolicy) (segs (list str))) -> (? CspPolicy)
+  (def- apply-dirs-loop ((pol (map i64 (list CspSource))) (segs (list str))) -> (? (map i64 (list CspSource)))
     (if (null segs)
       pol
       (let ((p1 (apply-directive pol (car segs))))
@@ -228,22 +206,14 @@
     (let ((segs (split-byte-strict hdr 0 0 (len hdr) 59 32 nil)))
       (if (null segs)
         (csp-all-none)
-        (let* ((empty (make-csppolicy (list (CspNone)) (list (CspNone)) (list (CspNone)) (list (CspNone))
-                        (list (CspNone)) (list (CspNone)) (list (CspNone))
-                        nil nil nil nil nil nil nil t "no-referrer" nil nil nil nil))
-               (p (apply-dirs-loop empty segs)))
+        (let ((p (apply-dirs-loop (map) segs)))
           (if (null p)
             (csp-all-none)
-            (let* ((def-s (if (csppolicy-has-default p) (csppolicy-default-src p) (list (CspSelf))))
+            (let* ((def-s (get-or p 0 (list (CspSelf)))) (deny (list (CspNone)))
                    (def-no-scheme (strip-scheme-sources def-s nil)))
-              (make-csppolicy def-s
-                (if (csppolicy-has-script p) (csppolicy-script-src p) (list (CspNone)))
-                (if (csppolicy-has-img p) (csppolicy-img-src p) def-s)
-                (if (csppolicy-has-style p) (csppolicy-style-src p) def-no-scheme)
-                (if (csppolicy-has-connect p) (csppolicy-connect-src p) def-no-scheme)
-                (if (csppolicy-has-frame-src p) (csppolicy-frame-src p) def-no-scheme)
-                (if (csppolicy-has-frame-anc p) (csppolicy-frame-ancestors p) (list (CspNone)))
-                t t t t t t t t "no-referrer" nil nil nil nil)))))))
+              (make-csppolicy def-s (get-or p 1 deny) (get-or p 2 def-s)
+                (get-or p 3 def-no-scheme) (get-or p 4 def-no-scheme) (get-or p 5 def-no-scheme)
+                (get-or p 6 deny) t "no-referrer" nil nil nil nil)))))))
 
   (def- fold-policies-intersect ((ps (list str)) (acc CspPolicy)) -> CspPolicy
     (if (null ps) acc (fold-policies-intersect (cdr ps) (csp-intersect acc (parse-single-policy (car ps))))))
@@ -292,7 +262,7 @@
       fa
       (let ((xfo (lower (trim (car vs)))))
         (cond
-          ((equal xfo "deny") (list (CspNone)))
+          ((or (equal xfo "deny") (cu/has-ctrl-byte? xfo 0 (len xfo))) (list (CspNone)))
           ((equal xfo "sameorigin") (fold-xfo-vals (cdr vs) (intersect-sources fa (list (CspSelf)))))
           (t (fold-xfo-vals (cdr vs) fa))))))
 
@@ -305,7 +275,7 @@
            (fa (fold-xfo-vals (hdrs-vals-ci hdrs ks "x-frame-options" nil) (csppolicy-frame-ancestors base))))
       (make-csppolicy (csppolicy-default-src base) (csppolicy-script-src base)
         (csppolicy-img-src base) (csppolicy-style-src base) (csppolicy-connect-src base)
-        (csppolicy-frame-src base) fa t t t t t t t t rp nil nil nil nil)))
+        (csppolicy-frame-src base) fa t rp nil nil nil nil)))
 
   ;; Structural keys include the variant tag as well as the source value. Index the
   ;; right side once instead of scanning its entire list for each left-hand source.
@@ -354,7 +324,6 @@
       (intersect-sources (csppolicy-connect-src a) (csppolicy-connect-src b))
       (intersect-sources (csppolicy-frame-src a) (csppolicy-frame-src b))
       (intersect-sources (csppolicy-frame-ancestors a) (csppolicy-frame-ancestors b))
-      t t t t t t t
       (or (csppolicy-nosniff a) (csppolicy-nosniff b))
       (stricter-referrer (csppolicy-referrer-policy a) (csppolicy-referrer-policy b))
       (and (csppolicy-perm-camera a) (csppolicy-perm-camera b))
@@ -402,18 +371,15 @@
         (match (u/sec-url-parse target-url (u/url-default-policy))
           ((res/Err _) nil)
           ((res/Ok su)
-           (let ((sc (cond
-                       ((fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS)) "https")
-                       ((fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTP)) "http")
-                       ((fx= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG)) "data")
-                       (t ""))))
+           (let ((element? (and (fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS))
+                                (or (fx= kind (RES-SCRIPT)) (fx= kind (RES-STYLE))))))
              ;; Never allow HTTPS document to load cleartext HTTP active/fetch resources (script/frame/style/connect)!
-             (if (and (fx= (u/origin-scheme-id doc-origin) (vs/SCHEME-HTTPS))
-                      (fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTP))
-                      (or (fx= kind (RES-SCRIPT)) (fx= kind (RES-FRAME))
-                          (fx= kind (RES-STYLE)) (fx= kind (RES-CONNECT))))
+             (if (or (and (fx= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG)) (not (fx= kind (RES-IMG))))
+                     (and (fx= (u/origin-scheme-id doc-origin) (vs/SCHEME-HTTPS))
+                          (fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTP)) (not (fx= kind (RES-IMG)))))
                nil
-               (any-source-matches? srcs doc-origin (u/safeurl-origin su) sc nonce body-sha256))))))))
+               (any-source-matches? srcs doc-origin (u/safeurl-origin su) (u/safeurl-scheme su)
+                 (if element? nonce "") (if element? body-sha256 "")))))))))
 
   ;; Evaluate `frame-ancestors`: `'none'` strictly returns nil (clickjacking impossibility).
   (def csp-allows-framing? ((pol CspPolicy) (doc-origin u/Origin) (ancestor-origin u/Origin)) -> bool

@@ -20,6 +20,7 @@
   (import acr_net :as anet)
   (import acr_tls :as tls)
   (import acr_ws_wire :as wsw)
+  (import unicode_utf8 :as utf)
   (import browser.sec_url :as u)
   (import browser.verify_sec_v18 :as vs18) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
@@ -224,9 +225,10 @@
   ;; Encode an RFC 6455 masked client frame (valid opcodes, non-zero mask, Close/UTF-8 checks, control <= 125 B,
   ;; data <= 65536 B; uses exact 64-bit extended length when `n == 65536` so 16-bit field never wraps to 0).
   (def v18-ws-encode-client-frame ((opcode i64) (payload str) (m0 i64) (m1 i64) (m2 i64) (m3 i64)) -> (res/Result str str)
-    (let ((n (len payload))
-          (b0 (fxand m0 255)) (b1 (fxand m1 255)) (b2 (fxand m2 255)) (b3 (fxand m3 255))
-          (perr (ws-payload-err t opcode payload)))
+    (let* ((n (len payload))
+           (b0 (fxand m0 255)) (b1 (fxand m1 255)) (b2 (fxand m2 255)) (b3 (fxand m3 255))
+           (perr (if (or (fx> n (V18-WS-MAX-FRAME-BYTES)) (and (fx>= opcode 8) (fx> n 125)))
+                   nil (ws-payload-err t opcode payload))))
       (cond
         ((not (wsw/ws-valid-opcode-p opcode)) (res/Err "ERR_INVAL: reserved or invalid WS opcode"))
         ((fx= opcode 0) (res/Err "ERR_INVAL: standalone continuation opcode 0 rejected"))
@@ -308,8 +310,9 @@
   ;; reassembled cap, and validates complete UTF-8 on final text fragment.
   ;; Returns `(tuple frame-or-nil next-frag-op next-frag-buf trailing-wire)`.
   (def v18-ws-reassemble-frame ((frag-op i64) (frag-buf str) (wire str)) -> (res/Result (tuple (? WsFrameV18) i64 str str) str)
-    (if (not (or (fx= frag-op 0) (fx= frag-op 1) (fx= frag-op 2)))
-      (res/Err "ERR_PROTO: invalid WS fragment state opcode")
+    (if (or (fx< frag-op 0) (fx> frag-op 2) (and (fx= frag-op 0) (fx> (len frag-buf) 0))
+            (fx> (len frag-buf) (V18-WS-MAX-FRAME-BYTES)))
+      (res/Err "ERR_PROTO: invalid WS fragment state")
       (match (ws-decode-raw-frame-ex wire t)
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
@@ -460,7 +463,9 @@
                   (res/Err "ERR_PROTO: invalid or unterminated chunked trailer section")))
                ((fx> (fx+ (strbuf-len sb) csz) 524288) (res/Err "ERR_QUOTA: dechunked body exceeds 512 KiB"))
                ((fx> (fx+ dat-st (fx+ csz 2)) n)
-                (if (and allow-partial (fx> (strbuf-len sb) 0))
+                ;; A partial terminator can only be CR, not an arbitrary byte after the payload.
+                (if (and allow-partial (fx> (strbuf-len sb) 0)
+                         (or (fx<= n (fx+ dat-st csz)) (fx= (byte s (fx+ dat-st csz)) 13)))
                   (res/Ok (strbuf-to-str sb))
                   (res/Err "ERR_PROTO: truncated chunk payload")))
                ((not (and (fx= (byte s (fx+ dat-st csz)) 13) (fx= (byte s (fx+ dat-st (fx+ csz 1))) 10)))
@@ -472,12 +477,10 @@
   (def v18-http-dechunk ((raw-body str)) -> (res/Result str str)
     (dechunk-go raw-body 0 (len raw-body) t (strbuf-new 256)))
 
-  ;; Exact MIME type match for `text/event-stream` (exact or followed by `;` / OWS; rejects `text/event-stream-foo`).
+  ;; OWS may precede a parameter delimiter, never a second MIME token.
   (def- ct-is-sse? ((ct str)) -> bool
-    (let ((n (len ct)))
-      (and (fx>= n 17)
-           (string-eq-at ct 0 "text/event-stream")
-           (or (fx= n 17) (fx= (byte ct 17) 59) (fx= (byte ct 17) 32) (fx= (byte ct 17) 9)))))
+    (let ((semi (bytes-find-byte ct 0 59)))
+      (se? (if (fx< semi 0) ct (trim-ws (sub ct 0 semi))) "text/event-stream")))
 
   ;; Strictly parse an ASCII decimal Content-Length capped at max-v (returns -1 on empty, non-digit, or overflow).
   (def- parse-cl-strict ((s str) (i i64) (n i64) (acc i64) (max-v i64)) -> i64
@@ -532,7 +535,7 @@
                         (res/Err "ERR_PROTO: invalid or oversized Content-Length header on SSE response"))
                        ((and has-cl (not (fx= (len raw-body) cl-val)))
                         (res/Err "ERR_PROTO: SSE body length does not match Content-Length"))
-                       ((and has-te (not (se? te "chunked")))
+                       ((and has-te (or (string-eq-at st-line 0 "HTTP/1.0") (not (se? te "chunked"))))
                         (res/Err "ERR_PROTO: unsupported or compound Transfer-Encoding on SSE response"))
                        ((not ct-ok) (res/Err "ERR_PROTO: SSE Content-Type is not text/event-stream"))
                        ((not cors-ok) (res/Err "ERR_CORS: cross-origin SSE denied without unique matching Access-Control-Allow-Origin"))
@@ -572,9 +575,9 @@
            (let ((dlen (strbuf-len dsb)))
              (if (and (not ovf) has-data
                       (fx<= (fx+ (len eid) (fx+ (len ev) dlen)) (V18-SSE-MAX-EVENT-BYTES)))
-               (sse-lines-go s ni n eid "" (strbuf-new 64) nil -1 nil (fx- left 1)
+               (sse-lines-go s ni n eid "" (strbuf-new 64) nil ret nil (fx- left 1)
                  (cons (make-sseeventv18 eid (if (fx= (len ev) 0) "message" ev) (strbuf-to-str dsb) ret) acc))
-               (sse-lines-go s ni n eid "" (strbuf-new 64) nil -1 nil left acc))))
+               (sse-lines-go s ni n eid "" (if has-data (strbuf-new 64) dsb) nil ret nil left acc))))
           ((or ovf (fx= (byte s i) 58)) (sse-lines-go s ni n eid ev dsb has-data ret ovf left acc))
           (t
            (let* ((col (bytes-find-byte-in s i e 58))
@@ -603,10 +606,14 @@
                   (sse-lines-go s ni n eid ev dsb has-data (if (fx>= rv 0) rv ret) nil left acc)))
                (t (sse-lines-go s ni n eid ev dsb has-data ret nil left acc)))))))))
 
+  ;; Decode after HTTP dechunking so a split scalar remains intact. Charge repaired bytes to each event.
   (def v18-sse-parse-chunk ((body str)) -> (list SseEventV18)
-    (let* ((n (len body))
-           (st (if (and (fx>= n 3) (fx= (byte body 0) 239) (fx= (byte body 1) 187) (fx= (byte body 2) 191)) 3 0)))
-      (sse-lines-go body st n "" "" (strbuf-new 64) nil -1 nil (V18-SSE-MAX-EVENTS) nil)))
+    (match (utf/sanitize body)
+      ((res/Err _) nil)
+      ((res/Ok s)
+       (let* ((n (len s))
+              (st (if (and (fx>= n 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)) 3 0)))
+         (sse-lines-go s st n "" "" (strbuf-new 64) nil -1 nil (V18-SSE-MAX-EVENTS) nil)))))
 
   ;; --- DNS-Rebind IP Pinning & Absolute-Deadline `'eof`-Safe `acr_tls` Transport ---
 
