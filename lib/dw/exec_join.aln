@@ -305,19 +305,37 @@
          (q4-build-u8-row b (fx+ i 1) n (u8-vec-set lut (- (i64-vec-ref (q4buildcols-uk b) i) (q4buildcols-base b)) sv))))
       (t (q4-build-u8-row b (fx+ i 1) n lut))))
 
-  ;; Build compact u8-vec LUT across all users chunks [ci..nc) when seg-cap <= 255.
-  (def- q4-build-u8-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                            (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (base i64) (seg-cap i64)
-                            (lut !u8-vec)) -> u8-vec
+  ;; Null-free fast leaf for u8-vec LUT build (7 params, last-write-wins, nonzero base).
+  (def- q4-build-u8-fast ((uk i64-vec) (us i32-vec) (ut i32-vec) (mt-sc i64)
+                          (base i64) (i i64) (lut !u8-vec)) -> !u8-vec
+    (cond ((fx>= i (i32-vec-len ut)) lut)
+          ((fx>= (i32-vec-ref ut i) (fx- (fxshr mt-sc 8) 2147483648))
+           (let* ((seg (i32-vec-ref us i)) (sc (fxand mt-sc 255))
+                  (sv (if (and (fx>= seg 0) (fx< seg sc)) seg sc))
+                  (u0 (u64-and (u64- (i64-vec-ref uk i) base) 1152921504606846975)))
+             (q4-build-u8-fast uk us ut mt-sc base (fx+ i 1)
+                               (u8-vec-set lut (if (fixnump u0) u0 0) sv))))
+          (t (q4-build-u8-fast uk us ut mt-sc base (fx+ i 1) lut))))
+
+  ;; Build compact u8-vec LUT across users chunks [ci..nc) when seg-cap <= 255.
+  (def- q4-build-u8-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (u-k i64) (u-s i64) (u-t i64)
+                            (min-tier i64) (base i64) (seg-cap i64) (lut !u8-vec)) -> !u8-vec
     (if (fx>= ci nc) lut
-      (let* ((ch (pvec-ref chs ci)) (b (q4-load-bcols ch u-k u-s u-t min-tier base seg-cap)))
-        (q4-build-u8-chunks chs (fx+ ci 1) nc u-k u-s u-t min-tier base seg-cap
-                            (q4-build-u8-row b 0 (c/dwchunk-rows ch) lut)))))
+      (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch))
+             (b (q4-load-bcols ch u-k u-s u-t min-tier base seg-cap))
+             (uk (q4buildcols-uk b)) (us (q4buildcols-us b)) (ut (q4buildcols-ut b))
+             ((l1 !u8-vec)
+              (if (and (null (q4buildcols-uk-bm b)) (null (q4buildcols-us-bm b)) (null (q4buildcols-ut-bm b))
+                       (fx>= seg-cap 0) (fx<= seg-cap 255) (fx>= min-tier -2147483648) (fx<= min-tier 2147483647)
+                       (fx= (i64-vec-len uk) nr) (fx= (i32-vec-len us) nr) (fx= (i32-vec-len ut) nr))
+                (q4-build-u8-fast uk us ut (fx+ (fxshl (fx+ min-tier 2147483648) 8) seg-cap) base 0 lut)
+                (q4-build-u8-row b 0 nr lut))))
+        (q4-build-u8-chunks chs (fx+ ci 1) nc u-k u-s u-t min-tier base seg-cap l1))))
 
   ;; Exported compact u8-vec LUT builder across users chunks (shared by exec_par when seg-cap <= 255).
   (def dw-q4-dense-build-u8-all ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
                                  (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (base i64) (seg-cap i64)
-                                 (lut !u8-vec)) -> u8-vec
+                                 (lut !u8-vec)) -> !u8-vec
     (q4-build-u8-chunks chs ci nc u-k u-s u-t min-tier base seg-cap lut))
 
   ;; True when an integer zone map proves all rows lie in [lo, hi] with 0 NULLs.
