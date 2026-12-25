@@ -8,9 +8,10 @@
 ;;;   - build/alien --target aarch64-apple-darwin --out-obj Mach-O 64 .o
 ;;;   - build/alien --target x86-64-pc-windows-msvc --out-obj PE/COFF .obj
 ;;;   - gcc -gdwarf-4 and gcc -g (DWARF 5) C executables
-;;;   - /usr/bin/env and /bin/sh
+;;;   - gcc -g -gz=zlib and -gz=zstd executables whose .debug_line is really SHF_COMPRESSED
+;;;   - /usr/bin/env, /bin/sh, and /usr/bin/gofmt (whose DWARF is checked only when present: upstream Go strips it)
 ;;; Compares every ELF header field, program header, section header (name, type, addr, off, size), symbol
-;;; (name, value, size, bind, type), relocation (section, offset, sym, type), DT_NEEDED, GNU build-id, Mach-O/COFF
+;;; (num, name, value, size, bind, type, ndx), relocation (section, offset, sym, type), DT_NEEDED, GNU build-id, Mach-O/COFF
 ;;; sections & symbols, and addr2line (file, line) bit-for-bit.
 ;;;
 ;;; Usage: build/alien -O2 --lib-dir lib --file tests/stdlib/codec/binfmt_oracle_test.aln --run main
@@ -190,31 +191,59 @@
         (parse-readelf-shdrs (cdr lines) acc)))))
 
 ;; Compare EVERY section header (name, type, addr, off, size) against `readelf -W -S`.
-(def- check-readelf-S ((label str) (ef elf/ElfFile) (out str) (fails (list str))) -> (list str)
+;; Symbols are case-insensitive, so this must not be named check-readelf-S: check-readelf-s below would replace it.
+(def- check-readelf-shdrs ((label str) (ef elf/ElfFile) (out str) (fails (list str))) -> (list str)
   (let* ((rows (parse-readelf-shdrs (s/split-lines out) nil))
          (shdrs (elf/elffile-shdrs ef))
          (f1 (chk (fx= (length rows) (len shdrs))
                (cat label ": shdr count " (str (len shdrs)) " vs readelf " (str (length rows))) fails)))
     (if (not (fx= (length rows) (len shdrs)))
       f1
-      (check-shdr-rows label shdrs rows 0 f1))))
+      (check-shdr-rows label (elf/elfehdr-machine (elf/elffile-ehdr ef)) shdrs rows 0 f1))))
+
+;; Section type name as readelf prints it on machine mach: elf-shtype-name has no machine argument (so SHT_X86_64_UNWIND,
+;; 0x70000001 on e_machine 62, stays numeric) and does not yet name SHT_RELR (19).
+(def- readelf-shtype-name ((mach i64) (st i64)) -> str
+  (cond
+    ((fx= st 19) "RELR")
+    ((and (fx= mach 62) (fx= st 1879048193)) "X86_64_UNWIND")
+    (t (elf/elf-shtype-name st))))
 
 ;; Compare section header i against readelf row.
-(def- check-shdr-rows ((label str) (shdrs (vec elf/ElfShdr)) (rows (list (list str))) (i i64) (fails (list str)))
-  -> (list str)
+(def- check-shdr-rows ((label str) (mach i64) (shdrs (vec elf/ElfShdr)) (rows (list (list str))) (i i64)
+                       (fails (list str))) -> (list str)
   (if (null rows)
     fails
     (let* ((r (car rows))
            (sh (at shdrs i))
            (ok (and (equal (elf/elfshdr-name sh) (nth 1 r))
-                    (equal (elf/elf-shtype-name (elf/elfshdr-type sh)) (nth 2 r))
+                    (equal (readelf-shtype-name mach (elf/elfshdr-type sh)) (nth 2 r))
                     (= (elf/elfshdr-addr sh) (parse-hex (nth 3 r)))
                     (= (elf/elfshdr-offset sh) (parse-hex (nth 4 r)))
                     (= (elf/elfshdr-size sh) (parse-hex (nth 5 r))))))
-      (check-shdr-rows label shdrs (cdr rows) (fx+ i 1)
+      (check-shdr-rows label mach shdrs (cdr rows) (fx+ i 1)
         (chk ok (cat label ": shdr[" (str i) "] mismatch (" (nth 1 r) ")") fails)))))
 
-;; Parse `readelf -W -s` into (symtab-rows . dynsym-rows), each row = (val size type bind name).
+;; Drop zero or more optional st_other annotations ("[VARIANT_PCS]", "[<other>: 88]") before the Ndx column.
+;; Returns None when an annotation is unterminated, contains a nested "[", or no Ndx token follows.
+(def- drop-other-toks ((toks (list str))) -> (r/Option (list str))
+  (cond
+    ((null toks) (r/None))
+    ((not (s/starts-with (car toks) "[")) (r/Some toks))
+    ((fx>= (string-find (car toks) "[" 1) 0) (r/None))
+    ((s/ends-with (car toks) "]") (drop-other-toks (cdr toks)))
+    (t (drop-through-bracket (cdr toks)))))
+
+;; Drop tokens up to and including the first one ending in "]", then continue dropping any further bracketed groups.
+;; Returns None on an unterminated bracketed annotation or a nested "[" inside an open annotation.
+(def- drop-through-bracket ((toks (list str))) -> (r/Option (list str))
+  (cond
+    ((null toks) (r/None))
+    ((fx>= (string-find (car toks) "[" 0) 0) (r/None))
+    ((s/ends-with (car toks) "]") (drop-other-toks (cdr toks)))
+    (t (drop-through-bracket (cdr toks)))))
+
+;; Parse `readelf -W -s` into (symtab-rows . dynsym-rows), each row = (num val size type bind ndx name).
 (def- parse-readelf-syms ((lines (list str)) (cur sym) (st (list (list str))) (ds (list (list str))))
   -> (pair (list (list str)) (list (list str)))
   (if (null lines)
@@ -227,29 +256,88 @@
          (parse-readelf-syms (cdr lines) cur st ds))
         (t
          (let ((toks (split-ws ln)))
-           (if (and (fx>= (length toks) 7) (s/ends-with (nth 0 toks) ":"))
-             (let* ((raw-nm (if (fx>= (length toks) 8) (nth 7 toks) ""))
-                    (nm (if (eq cur 'dynsym) (strip-sym-ver raw-nm) raw-nm))
-                    (row (list (nth 1 toks) (nth 2 toks) (nth 3 toks) (nth 4 toks) nm)))
+           (if (and (fx>= (length toks) 1) (s/ends-with (nth 0 toks) ":"))
+             (let* ((tok0 (nth 0 toks))
+                    (num-s (sub tok0 0 (fx- (len tok0) 1)))
+                    (row (if (fx< (length toks) 7)
+                           (list num-s "" "" "" "" "" "")
+                           (match (drop-other-toks (cddr (cddr (cddr toks))))
+                             ((r/None)
+                              (list num-s (nth 1 toks) (nth 2 toks) (nth 3 toks) (nth 4 toks) "" ""))
+                             ((r/Some ndx-nm)
+                              (let* ((os-split (and (equal (car ndx-nm) "OS")
+                                                    (fx>= (length ndx-nm) 2)
+                                                    (s/starts-with (nth 1 ndx-nm) "[")
+                                                    (s/ends-with (nth 1 ndx-nm) "]")))
+                                     (ndx (if os-split (cat "OS " (nth 1 ndx-nm)) (car ndx-nm)))
+                                     (nm-rest (if os-split (cddr ndx-nm) (cdr ndx-nm)))
+                                     (raw-nm (if (null nm-rest) "" (car nm-rest)))
+                                     (nm (if (eq cur 'dynsym) (strip-sym-ver raw-nm) raw-nm)))
+                                (list num-s (nth 1 toks) (nth 2 toks) (nth 3 toks) (nth 4 toks) ndx nm)))))))
                (if (eq cur 'symtab)
                  (parse-readelf-syms (cdr lines) cur (cons row st) ds)
                  (parse-readelf-syms (cdr lines) cur st (cons row ds))))
              (parse-readelf-syms (cdr lines) cur st ds))))))))
 
-;; Compare every symbol in a symbol table against readelf rows (value, size, type, bind, name).
-(def- check-sym-table ((label str) (syms (vec elf/ElfSym)) (rows (list (list str))) (i i64) (fails (list str)))
-  -> (list str)
+;; Parse the numeric/hex index inside a bracketed readelf Ndx token such as "RSV[0xff40]", "PRC[0xff00]", or "OS [0xff20]".
+(def- parse-ndx-bracket ((ref str) (pfx str)) -> int
+  (if (and (s/starts-with ref pfx) (s/ends-with ref "]"))
+    (parse-num (sub ref (len pfx) (fx- (len ref) 1)))
+    -1))
+
+;; True when readelf's Ndx column matches sym's (shndx, special-shndx) pair, including resolved SHN_XINDEX indices.
+(def- sym-ndx-ok? ((sym elf/ElfSym) (ref str)) -> bool
+  (let ((shx (elf/elfsym-shndx sym))
+        (spec (elf/elfsym-special-shndx sym)))
+    (cond
+      (spec
+       (cond
+         ((fx= shx 0) (equal ref "UND"))
+         ((fx= shx 65521) (equal ref "ABS"))
+         ((fx= shx 65522) (equal ref "COM"))
+         ((and (fx>= shx 65280) (fx<= shx 65311))
+          (or (= shx (parse-ndx-bracket ref "PRC["))
+              (= shx (parse-ndx-bracket ref "RSV["))
+              (and (fx= shx 65282) (equal ref "LARGE_COMMON"))))
+         ((and (fx>= shx 65312) (fx<= shx 65343))
+          (or (= shx (parse-ndx-bracket ref "OS ["))
+              (= shx (parse-ndx-bracket ref "OS["))
+              (= shx (parse-ndx-bracket ref "RSV["))))
+         ((fx>= shx 65280)
+          (= shx (parse-ndx-bracket ref "RSV[")))
+         (t nil)))
+      ((fx= shx 0) (or (equal ref "UND") (equal ref "0")))
+      (t (and (not (s/starts-with ref "0x"))
+              (not (s/starts-with ref "0X"))
+              (= shx (parse-num ref)))))))
+
+;; True when readelf's name column matches sym. An unnamed STT_SECTION symbol prints blank in binutils 2.35 but as the
+;; name of the section it refers to in newer releases (seen in 2.38, 2.40 and 2.42).
+(def- sym-name-ok? ((shdrs (vec elf/ElfShdr)) (sym elf/ElfSym) (ref str)) -> bool
+  (let ((nm (elf/elfsym-name sym)) (shx (elf/elfsym-shndx sym)))
+    (or (equal nm ref)
+        (and (fx= (len nm) 0) (fx= (elf/elfsym-type sym) 3) (not (elf/elfsym-special-shndx sym))
+             (fx>= shx 0) (fx< shx (len shdrs)) (equal (elf/elfshdr-name (at shdrs shx)) ref)))))
+
+;; Compare every symbol in a symbol table against readelf rows (num, value, size, type, bind, ndx, name).
+(def- check-sym-table ((label str) (shdrs (vec elf/ElfShdr)) (syms (vec elf/ElfSym)) (rows (list (list str))) (i i64)
+                       (fails (list str))) -> (list str)
   (if (null rows)
     fails
     (let* ((r (car rows))
            (sym (at syms i))
-           (ok (and (= (elf/elfsym-value sym) (parse-hex (nth 0 r)))
-                    (= (elf/elfsym-size sym) (parse-num (nth 1 r)))
-                    (equal (elf/elf-sym-type-name (elf/elfsym-type sym)) (nth 2 r))
-                    (equal (elf/elf-sym-bind-name (elf/elfsym-bind sym)) (nth 3 r))
-                    (equal (elf/elfsym-name sym) (nth 4 r)))))
-      (check-sym-table label syms (cdr rows) (fx+ i 1)
-        (chk ok (cat label "[" (str i) "] mismatch (" (nth 4 r) " vs " (elf/elfsym-name sym) ")") fails)))))
+           (num (parse-num (nth 0 r)))
+           (ok (and (= num i)
+                    (= num (elf/elfsym-index sym))
+                    (= (elf/elfsym-value sym) (parse-hex (nth 1 r)))
+                    (= (elf/elfsym-size sym) (parse-num (nth 2 r)))
+                    (equal (elf/elf-sym-type-name (elf/elfsym-type sym)) (nth 3 r))
+                    (equal (elf/elf-sym-bind-name (elf/elfsym-bind sym)) (nth 4 r))
+                    (sym-ndx-ok? sym (nth 5 r))
+                    (sym-name-ok? shdrs sym (nth 6 r)))))
+      (check-sym-table label shdrs syms (cdr rows) (fx+ i 1)
+        (chk ok (cat label "[" (str i) "] mismatch (num=" (nth 0 r) " ndx=" (nth 5 r)
+                     " name=" (nth 6 r) " vs " (elf/elfsym-name sym) ")") fails)))))
 
 ;; Compare BOTH .symtab and .dynsym against `readelf -W -s`.
 (def- check-readelf-s ((label str) (ef elf/ElfFile) (out str) (fails (list str))) -> (list str)
@@ -258,14 +346,15 @@
          (ds-rows (cdr pr))
          (st (elf/elffile-symtab ef))
          (ds (elf/elffile-dynsym ef))
+         (shdrs (elf/elffile-shdrs ef))
          (f1 (chk (fx= (length st-rows) (len st))
                (cat label ": symtab len " (str (len st)) " vs " (str (length st-rows))) fails))
          (f2 (if (fx= (length st-rows) (len st))
-               (check-sym-table (cat label " .symtab") st st-rows 0 f1) f1))
+               (check-sym-table (cat label " .symtab") shdrs st st-rows 0 f1) f1))
          (f3 (chk (fx= (length ds-rows) (len ds))
                (cat label ": dynsym len " (str (len ds)) " vs " (str (length ds-rows))) f2)))
     (if (fx= (length ds-rows) (len ds))
-      (check-sym-table (cat label " .dynsym") ds ds-rows 0 f3) f3)))
+      (check-sym-table (cat label " .dynsym") shdrs ds ds-rows 0 f3) f3)))
 
 ;; Parse `readelf -W -r` into a list of (sec-name offset info) rows.
 (def- parse-readelf-relas ((lines (list str)) (sec str) (acc (list (list str)))) -> (list (list str))
@@ -341,16 +430,16 @@
       ((r/Ok ef)
        (let* ((rh (exec-out (list readelf "-W" "-h" path)))
               (rl (exec-out (list readelf "-W" "-l" path)))
-              (rS (exec-out (list readelf "-W" "-S" path)))
+              (rsec (exec-out (list readelf "-W" "-S" path)))
               (rs (exec-out (list readelf "-W" "-s" path)))
               (rr (exec-out (list readelf "-W" "-r" path)))
               (rd (exec-out (list readelf "-W" "-d" path)))
               (rn (exec-out (list readelf "-W" "-n" path)))
-              (f0 (chk (and (car rh) (car rl) (car rS) (car rs) (car rr) (car rd) (car rn))
+              (f0 (chk (and (car rh) (car rl) (car rsec) (car rs) (car rr) (car rd) (car rn))
                     (cat label ": readelf execution failed") fails))
               (f1 (check-readelf-h label (elf/elffile-ehdr ef) (cdr rh) f0))
               (f2 (check-readelf-l label ef (cdr rl) f1))
-              (f3 (check-readelf-S label ef (cdr rS) f2))
+              (f3 (check-readelf-shdrs label ef (cdr rsec) f2))
               (f4 (check-readelf-s label ef (cdr rs) f3))
               (f5 (check-readelf-r label ef (cdr rr) f4))
               (f6 (chk (equal (elf/elf-needed ef) (parse-readelf-needed (s/split-lines (cdr rd)) nil))
@@ -378,33 +467,77 @@
 (def- hex-args ((addrs (list int)) (acc (list str))) -> (list str)
   (if (null addrs) (reverse acc) (hex-args (cdr addrs) (cons (cat "0x" (w/int-to-hex (car addrs) 1)) acc))))
 
-;; Compare each addr2line output line against binfmt-resolve-addr (file, line).
-(def- check-addr2line-lines ((label str) (doc bf/BinfmtDoc) (addrs (list int)) (lines (list str)) (fails (list str)))
-  -> (list str)
-  (if (or (null addrs) (null lines))
-    fails
-    (let* ((addr (car addrs))
-           (ln (s/trim (car lines)))
-           (sp (string-find ln " " 0))
-           (fl (if (fx>= sp 0) (sub ln 0 sp) ln))
-           (col (s/last-index-of fl ":"))
-           (ref-file (if (fx> col 0) (sub fl 0 col) ""))
-           (ref-line (if (fx> col 0) (parse-num (sub fl (fx+ col 1) (len fl))) -1))
-           (res (bf/binfmt-resolve-addr doc addr))
-           (ok (cond
-                 ((or (equal ref-file "??") (< ref-line 0)) t)
-                 (t
-                  (match (bf/binfmtresolution-file res)
-                    ((r/None) nil)
-                    ((r/Some got-file)
-                     (and (= (bf/binfmtresolution-line res) ref-line)
-                          (or (equal got-file ref-file)
-                              (s/ends-with got-file (cat "/" ref-file))
-                              (s/ends-with ref-file (cat "/" got-file))))))))))
-      (check-addr2line-lines label doc (cdr addrs) (cdr lines)
-        (chk ok (cat label ": addr2line mismatch at 0x" (w/int-to-hex addr 1)
-                     " ref=" fl " got=" (r/option-unwrap-or (bf/binfmtresolution-file res) "??")
-                     ":" (str (bf/binfmtresolution-line res))) fails)))))
+;; Match one addr2line output line against binfmt-resolve-addr at addr.
+;; Returns 1 when ref resolved to a non-"??" file with line > 0 and matched doc,
+;; 0 when ref was "??" / "?" (or matched line 0), and -1 on malformed output or mismatch.
+(def- check-one-addr2line ((doc bf/BinfmtDoc) (addr int) (line str)) -> i64
+  (let* ((ln (s/trim line))
+         (sp (string-find ln " " 0))
+         (fl (if (fx>= sp 0) (sub ln 0 sp) ln))
+         (col (s/last-index-of fl ":"))
+         (ref-file (if (fx> col 0) (sub fl 0 col) ""))
+         (ref-line-s (if (fx> col 0) (sub fl (fx+ col 1) (len fl)) ""))
+         (ref-line (parse-num ref-line-s))
+         (res (bf/binfmt-resolve-addr doc addr)))
+    (cond
+      ((fx<= col 0) -1)
+      ((or (equal ref-file "??") (equal ref-line-s "?")) 0)
+      ((< ref-line 0) -1)
+      (t
+       (match (bf/binfmtresolution-file res)
+         ((r/None) -1)
+         ((r/Some got-file)
+          (if (and (= (bf/binfmtresolution-line res) ref-line)
+                   (or (equal got-file ref-file)
+                       (s/ends-with got-file (cat "/" ref-file))
+                       (s/ends-with ref-file (cat "/" got-file))))
+            (if (> ref-line 0) 1 0)
+            -1)))))))
+
+;; Compare each addr2line output line against binfmt-resolve-addr (file, line), requiring at least one resolved line > 0.
+(def- check-addr2line-lines ((label str) (doc bf/BinfmtDoc) (addrs (list int)) (lines (list str)) (resolved i64)
+                             (fails (list str))) -> (list str)
+  (cond
+    ((and (null addrs) (null lines))
+     (chk (fx> resolved 0) (cat label ": addr2line resolved 0 non-??:0 source locations") fails))
+    ((or (null addrs) (null lines))
+     (cons (cat label ": addr2line line count mismatch") fails))
+    (t
+     (let* ((addr (car addrs))
+            (ln (s/trim (car lines)))
+            (st (check-one-addr2line doc addr ln))
+            (res (bf/binfmt-resolve-addr doc addr))
+            (f1 (chk (fx>= st 0)
+                  (cat label ": addr2line mismatch at 0x" (w/int-to-hex addr 1)
+                       " ref=" ln " got=" (r/option-unwrap-or (bf/binfmtresolution-file res) "??")
+                       ":" (str (bf/binfmtresolution-line res))) fails)))
+       (check-addr2line-lines label doc (cdr addrs) (cdr lines) (if (fx> st 0) (fx+ resolved 1) resolved) f1)))))
+
+;; Find the virtual address of defined symbol target in syms, or None.
+(def- find-sym-addr ((syms (vec bf/BinfmtSymbol)) (target str) (i i64)) -> (r/Option int)
+  (if (fx>= i (len syms))
+    (r/None)
+    (let ((sm (at syms i)))
+      (if (and (equal (bf/binfmtsymbol-name sm) target) (> (bf/binfmtsymbol-addr sm) 0))
+        (r/Some (bf/binfmtsymbol-addr sm))
+        (find-sym-addr syms target (fx+ i 1))))))
+
+;; Verify that a known symbol (e.g. "main") resolves via BOTH addr2line (1 line, non-??:0) and binfmt-resolve-addr.
+(def- verify-sym-addr2line ((addr2line str) (label str) (path str) (sym-name str) (fails (list str)))
+  -> (list str) (!fs-ro !exec)
+  (let ((bytes (read-file path)))
+    (match (bf/binfmt-inspect bytes)
+      ((r/Err e) (cons (cat label ": binfmt-inspect failed for " sym-name ": " e) fails))
+      ((r/Ok doc)
+       (match (find-sym-addr (bf/binfmt-symbols doc) sym-name 0)
+         ((r/None) (cons (cat label ": missing symbol " sym-name) fails))
+         ((r/Some addr)
+          (let* ((a2l (exec-out (list addr2line "-e" path (cat "0x" (w/int-to-hex addr 1)))))
+                 (lines (s/split-lines (cdr a2l)))
+                 (ok (and (car a2l) (fx= (length lines) 1)
+                          (fx= (check-one-addr2line doc addr (car lines)) 1))))
+            (chk ok (cat label ": known symbol " sym-name " at 0x" (w/int-to-hex addr 1)
+                         " failed non-??:0 addr2line check (got: " (s/trim (cdr a2l)) ")") fails))))))))
 
 ;; Verify DWARF .debug_line + O(log N) binfmt-resolve-addr against GNU addr2line and nm.
 (def- verify-debug-binary ((addr2line str) (nm-bin str) (label str) (path str) (fails (list str)))
@@ -414,22 +547,68 @@
       ((r/Err e) (cons (cat label ": binfmt-inspect failed: " e) fails))
       ((r/Ok doc)
        (match doc
-         ((bf/BfElf _ lopt _ _)
+         ((bf/BfElf _ lopt _ warns)
           (match lopt
-            ((r/None) (cons (cat label ": missing parsed .debug_line") fails))
+            ((r/None) (cons (cat label ": missing parsed .debug_line (" (string-join warns ", ") ")") fails))
             ((r/Some tbl)
              (let* ((rgs (dw/dwarflinetable-ranges tbl))
                     (n (len rgs))
                     (step (if (fx> n 80) (fx/ n 80) 1))
                     (addrs (sample-dwarf-addrs rgs 0 step nil))
                     (a2l (exec-out (append (list addr2line "-e" path) (hex-args addrs nil))))
-                    (f1 (chk (and (car a2l) (fx> (len rgs) 0)) (cat label ": addr2line exec or empty ranges") fails))
-                    (f2 (check-addr2line-lines label doc addrs (s/split-lines (cdr a2l)) f1))
+                    (a2l-lines (s/split-lines (cdr a2l)))
+                    (f1 (chk (and (car a2l) (fx> (len rgs) 0) (fx= (length a2l-lines) (length addrs)))
+                          (cat label ": addr2line exec/cardinality mismatch (" (str (length a2l-lines))
+                               " vs " (str (length addrs)) ")") fails))
+                    (f2 (if (fx= (length a2l-lines) (length addrs))
+                          (check-addr2line-lines label doc addrs a2l-lines 0 f1) f1))
                     ;; Also cross-check nm defined function addresses via binfmt-resolve-addr!
                     (nmr (exec-out (list nm-bin "-n" path)))
                     (f3 (chk (car nmr) (cat label ": nm exec failed") f2)))
                (check-nm-symbols label doc (s/split-lines (cdr nmr)) 0 f3)))))
          (_ (cons (cat label ": expected ELF BinfmtDoc") fails)))))))
+
+;; ELFCOMPRESS_* algorithm of path's .debug_line (1 = zlib, 2 = zstd), 0 when uncompressed, truncated, or not parseable ELF
+;; (so callers still verify it and report the error), -1 when absent.
+(def- debug-line-ctype ((path str)) -> i64 !fs-ro
+  (let ((bytes (read-file path)))
+    (match (elf/elf-parse bytes)
+      ((r/Err _) 0)
+      ((r/Ok ef)
+       (match (elf/elf-section-by-name ef ".debug_line")
+         ((r/None) -1)
+         ((r/Some sh)
+          (if (elf/elf-section-compressed-p sh)
+            (match (elf/elf-section-bytes bytes ef ".debug_line")
+              ((r/Some raw)
+               (if (fx>= (len raw) 4)
+                 (w/u32-at raw 0 (fx= (elf/elfehdr-data (elf/elffile-ehdr ef)) 2))
+                 0))
+              ((r/None) 0))
+            0)))))))
+
+;; Probe whether gcc + assembler + linker accept `-gz=<alg>` on a minimal 1-line C program.
+(def- gcc-supports-gz? ((gcc str) (alg str) (td str)) -> bool (!fs !exec)
+  (let ((psrc (sh/path-join td (cat "probe_" alg ".c")))
+        (pout (sh/path-join td (cat "probe_" alg))))
+    (progn
+      (write-file psrc "int main(void){return 0;}\n")
+      (car (exec-out (list gcc "-g" "-O0" (cat "-gz=" alg) psrc "-o" pout))))))
+
+;; Verify a `gcc -g -gz=<alg>` executable end to end, first requiring .debug_line to really use ELFCOMPRESS_* type ctype.
+;; Only zstd may be skipped, and ONLY when the minimal 1-line C probe fails; once supported, any fixture build failure fails hard.
+(def- verify-compressed-debug ((tools (list str)) (td str) (alg str) (ctype i64) (src str) (out str) (fails (list str))) -> (list str) (!io !fs !exec)
+  (let ((label (cat "gcc-gz-" alg)))
+    (cond
+      ((and (fx= ctype 2) (not (gcc-supports-gz? (nth 3 tools) alg td)))
+       (progn (print (cat "[SKIP] " label " check: gcc -gz=" alg " not supported")) fails))
+      ((not (car (exec-out (list (nth 3 tools) "-g" "-O0" (cat "-gz=" alg) src "-o" out))))
+       (cons (cat label ": gcc -gz=" alg " failed") fails))
+      (t
+       (verify-sym-addr2line (nth 1 tools) label out "main"
+         (verify-debug-binary (nth 1 tools) (nth 2 tools) label out
+           (verify-elf-binary (nth 0 tools) label out
+             (chk (fx= (debug-line-ctype out) ctype) (cat label ": .debug_line is not " alg "-compressed") fails))))))))
 
 ;; True when name is an ARM/AArch64/RISC-V mapping symbol ($x, $d, $a, $t).
 (def- mapping-name? ((nm str)) -> bool
@@ -628,6 +807,75 @@
         (t (check-nm-present-loop label names (cdr lines) checked fails))))))
 
 ;; ---------------------------------------------------------------------------
+;; readelf text-format fixtures (independent of the installed binutils)
+;; ---------------------------------------------------------------------------
+
+;; `readelf -W -s` text with customizable section-symbol name/other and fib row number/other/Ndx.
+(def- readelf-syms-fixture ((sec-nm str) (sec-other str) (fib-num str) (other str) (fib-ndx str)) -> str
+  (cat "\nSymbol table '.symtab' contains 3 entries:\n   Num:    Value          Size Type    Bind   Vis      Ndx Name\n"
+       "     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND \n"
+       "     1: 0000000000000000     0 SECTION LOCAL  DEFAULT " sec-other "   1 " sec-nm "\n"
+       "     " fib-num ": 0000000000000000    63 FUNC    GLOBAL DEFAULT " other "   " fib-ndx " fib\n"))
+
+;; Number of mismatches when fixture text is compared against the matching parsed symbols and sections.
+(def- fixture-mismatches ((text str)) -> i64
+  (let ((shdrs (vec (elf/make-elfshdr 0 0 "" 0 0 0 0 0 0 0 0 0) (elf/make-elfshdr 1 1 ".text" 1 6 0 64 83 0 0 1 0)))
+        (syms (vec (elf/make-elfsym 0 0 "" 0 0 0 0 0 t 0 0) (elf/make-elfsym 1 0 "" 3 0 3 0 1 nil 0 0)
+                   (elf/make-elfsym 2 1 "fib" 18 1 2 0 1 nil 0 63)))
+        (rows (car (parse-readelf-syms (s/split-lines text) 'none nil nil))))
+    (if (fx= (length rows) 3) (length (check-sym-table "fixture" shdrs syms rows 0 nil)) -1)))
+
+;; Number of mismatches for a fixture exercising special Ndx values (UND/ABS/COM/RSV[...]) and resolved SHN_XINDEX.
+(def- special-ndx-fixture-mismatches ((bad-xindex bool)) -> i64
+  (let* ((shdrs (vec (elf/make-elfshdr 0 0 "" 0 0 0 0 0 0 0 0 0)))
+         (syms (vec (elf/make-elfsym 0 0 "" 0 0 0 0 0 t 0 0)
+                    (elf/make-elfsym 1 1 "abs_s" 17 1 1 0 65521 t 42 4)
+                    (elf/make-elfsym 2 2 "com_s" 17 1 1 0 65522 t 8 16)
+                    (elf/make-elfsym 3 3 "rsv_s" 17 1 1 0 65344 t 0 0)
+                    (elf/make-elfsym 4 4 "xidx_s" 18 1 2 0 70000 nil 0 8)))
+         (xndx (if bad-xindex "70001" "70000"))
+         (text (cat "\nSymbol table '.symtab' contains 5 entries:\n"
+                    "   Num:    Value          Size Type    Bind   Vis      Ndx Name\n"
+                    "     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND \n"
+                    "     1: 000000000000002a     4 OBJECT  GLOBAL DEFAULT  ABS abs_s\n"
+                    "     2: 0000000000000008    16 OBJECT  GLOBAL DEFAULT  COM com_s\n"
+                    "     3: 0000000000000000     0 OBJECT  GLOBAL DEFAULT RSV[0xff40] rsv_s\n"
+                    "     4: 0000000000000000     8 FUNC    GLOBAL DEFAULT " xndx " xidx_s\n"))
+         (rows (car (parse-readelf-syms (s/split-lines text) 'none nil nil))))
+    (if (fx= (length rows) 5) (length (check-sym-table "special-ndx" shdrs syms rows 0 nil)) -1)))
+
+;; Check readelf symbol format handling: section-symbol spellings, single/multiple st_other groups, special/XINDEX Ndx,
+;; and fail-closed rejection of wrong section name, wrong Ndx, wrong row number, and unterminated [<other>.
+(def- check-format-fixtures ((fails (list str))) -> (list str)
+  (->> fails
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture "" "" "2" "" "1")) 0)
+      "fixture: binutils 2.35 blank section symbol")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture ".text" "" "2" "" "1")) 0)
+      "fixture: binutils 2.42 named section symbol")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture ".text" "" "2" "[VARIANT_PCS]  " "1")) 0)
+      "fixture: st_other flag column")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture ".text" "" "2" "[<other>: 88]  " "1")) 0)
+      "fixture: st_other raw column")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture ".text" "" "2" "[VARIANT_PCS] [<other>: 8]  " "1")) 0)
+      "fixture: multiple st_other bracketed groups")
+    (chk (fx= (special-ndx-fixture-mismatches nil) 0)
+      "fixture: UND/ABS/COM/RSV and resolved SHN_XINDEX Ndx")
+    (chk (fx= (special-ndx-fixture-mismatches t) 1)
+      "fixture: wrong resolved SHN_XINDEX Ndx must mismatch")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture ".data" "" "2" "" "1")) 1)
+      "fixture: wrong section name must mismatch")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture ".text" "" "2" "" "2")) 1)
+      "fixture: wrong Ndx must mismatch")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture ".text" "" "9" "" "1")) 1)
+      "fixture: wrong row number must mismatch")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture ".text" "" "2" "[<other>: 88  " "1")) 1)
+      "fixture: unterminated [<other> on named symbol must mismatch")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture ".text" "" "2" "[<other>: 88 [VARIANT_PCS]  " "1")) 1)
+      "fixture: nested [ inside [<other> must mismatch")
+    (chk (fx= (fixture-mismatches (readelf-syms-fixture "" "[<other>: 8  " "2" "" "1")) 1)
+      "fixture: unterminated [<other> on unnamed section symbol must mismatch")))
+
+;; ---------------------------------------------------------------------------
 ;; Main oracle driver
 ;; ---------------------------------------------------------------------------
 
@@ -638,6 +886,13 @@
 ;; Sample C source compiled with gcc -gdwarf-4 and gcc -g (DWARF 5).
 (def- sample-c-src () -> str
   "#include <stdio.h>\nint fib(int n) {\n  if (n <= 1) return n;\n  return fib(n - 1) + fib(n - 2);\n}\nint main(void) {\n  printf(\"%d\\n\", fib(8));\n  return 0;\n}\n")
+
+;; C source with n functions, large enough that every -gz algorithm shrinks (and so really compresses) .debug_line.
+(def- large-c-src ((n i64) (acc (list str))) -> str
+  (if (fx= n 0)
+    (string-join (reverse (cons "int main(void) { return f1(1) & 1; }\n" acc)) "")
+    (large-c-src (fx- n 1)
+      (cons (cat "int f" (str n) "(int x) {\n  int y = x * " (str n) ";\n  if (y > 7)\n    y -= 3;\n\n  return y;\n}\n") acc))))
 
 ;; Run the full differential oracle across all real binaries.
 (def main () -> str (!io !fs !exec)
@@ -667,18 +922,23 @@
                   (a64-elf (sh/path-join td "prog_a64.elf"))
                   (dar-obj (sh/path-join td "prog_darwin.o"))
                   (win-obj (sh/path-join td "prog_win.obj"))
+                  (c-probe (sh/path-join td "prog_c_probe"))
                   (c-g4 (sh/path-join td "prog_c_g4"))
                   (c-g5 (sh/path-join td "prog_c_g5"))
+                  (big-p (sh/path-join td "big.c"))
                   (_w1 (write-file aln-p (sample-aln-src)))
                   (_w2 (write-file c-p (sample-c-src)))
+                  (_w3 (write-file big-p (large-c-src 100 nil)))
                   (b1 (exec-out (list alien "-g" "--file" aln-p "--bin" g-elf)))
                   (b2 (exec-out (list alien "-g" "--file" aln-p "--out-obj" g-obj)))
                   (b3 (exec-out (list alien "-g" "--target" "aarch64-linux" "--file" aln-p "--bin" a64-elf)))
                   (b4 (exec-out (list alien "--target" "aarch64-apple-darwin" "--file" aln-p "--out-obj" dar-obj)))
                   (b5 (exec-out (list alien "--target" "x86-64-pc-windows-msvc" "--file" aln-p "--out-obj" win-obj)))
-                  (bg4 (if (not (null gcc)) (exec-out (list gcc "-gdwarf-4" "-O0" c-p "-o" c-g4)) (cons nil "")))
-                  (bg5 (if (not (null gcc)) (exec-out (list gcc "-g" "-O0" c-p "-o" c-g5)) (cons nil "")))
-                  (f0 (chk (and (car b1) (car b2) (car b3) (car b4) (car b5)) "build sample binaries failed" nil))
+                  (gcc-ok (if (not (null gcc)) (car (exec-out (list gcc "-O0" c-p "-o" c-probe))) nil))
+                  (bg4 (if (and gcc-ok (not (null gcc))) (exec-out (list gcc "-gdwarf-4" "-O0" c-p "-o" c-g4)) (cons nil "")))
+                  (bg5 (if (and gcc-ok (not (null gcc))) (exec-out (list gcc "-g" "-O0" c-p "-o" c-g5)) (cons nil "")))
+                  (f0 (chk (and (car b1) (car b2) (car b3) (car b4) (car b5)) "build sample binaries failed"
+                        (check-format-fixtures nil)))
                   (f1 (verify-elf-binary readelf "alien-compiler" "build/alien-compiler" f0))
                   (f2 (verify-elf-binary readelf "alien" "build/alien" f1))
                   (f3 (verify-elf-binary readelf "alien-g-elf" g-elf f2))
@@ -692,18 +952,29 @@
                         (verify-elf-binary readelf "/usr/bin/env" "/usr/bin/env" f8) f8))
                   (f10 (if (sh/file-p "/bin/sh")
                          (verify-elf-binary readelf "/bin/sh" "/bin/sh" f9) f9))
-                  (f11 (if (car bg4)
-                         (verify-debug-binary addr2line nm-bin "gcc-dwarf4" c-g4
-                           (verify-elf-binary readelf "gcc-dwarf4" c-g4 f10))
-                         (progn (print "[SKIP] gcc -gdwarf-4 check: gcc not available") f10)))
-                  (f12 (if (car bg5)
-                         (verify-debug-binary addr2line nm-bin "gcc-dwarf5" c-g5
-                           (verify-elf-binary readelf "gcc-dwarf5" c-g5 f11))
-                         (progn (print "[SKIP] gcc -g (DWARF5) check: gcc not available") f11)))
-                  (f13 (if (sh/file-p "/usr/bin/gofmt")
-                         (verify-debug-binary addr2line nm-bin "gofmt-compressed-dwarf" "/usr/bin/gofmt" f12)
-                         f12))
+                  (f11 (cond
+                         ((not gcc-ok) (progn (print "[SKIP] gcc -gdwarf-4 check: gcc not available") f10))
+                         ((not (car bg4)) (chk nil "gcc-dwarf4: build failed" f10))
+                         (t (verify-debug-binary addr2line nm-bin "gcc-dwarf4" c-g4
+                              (verify-elf-binary readelf "gcc-dwarf4" c-g4 f10)))))
+                  (f12 (cond
+                         ((not gcc-ok) (progn (print "[SKIP] gcc -g (DWARF5) check: gcc not available") f11))
+                         ((not (car bg5)) (chk nil "gcc-dwarf5: build failed" f11))
+                         (t (verify-debug-binary addr2line nm-bin "gcc-dwarf5" c-g5
+                              (verify-elf-binary readelf "gcc-dwarf5" c-g5 f11)))))
+                  (f13 (if (or (null gcc) (not gcc-ok))
+                         f12
+                         (let ((tools (list readelf addr2line nm-bin gcc)))
+                           (->> f12
+                             (verify-compressed-debug tools td "zlib" 1 big-p (sh/path-join td "big_zlib"))
+                             (verify-compressed-debug tools td "zstd" 2 big-p (sh/path-join td "big_zstd"))))))
+                  ;; Distro Go builds keep compressed DWARF; upstream Go releases ship gofmt with no .debug_line at all.
+                  (f14 (cond
+                         ((not (sh/file-p "/usr/bin/gofmt")) f13)
+                         ((fx< (debug-line-ctype "/usr/bin/gofmt") 0)
+                          (progn (print "[SKIP] gofmt-dwarf check: /usr/bin/gofmt has no .debug_line section") f13))
+                         (t (verify-debug-binary addr2line nm-bin "gofmt-dwarf" "/usr/bin/gofmt" f13))))
                   (_rm (sh/rm-rf td)))
-             (if (null f13)
+             (if (null f14)
                "BINFMT_ORACLE_OK ALL_TESTS_PASSED"
-               (cat "FAIL: " (string-join (reverse f13) "; "))))))))))
+               (cat "FAIL: " (string-join (reverse f14) "; "))))))))))
