@@ -4,7 +4,7 @@
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
   <rect x="2.0" y="2.0" width="382.0" height="336.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">AlienBrowser: Tab Isolation Recycle</text>
-  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Linear scale · Lower is better · os_ref vs OS/VM</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Linear scale | Lower is better | os_ref vs OS/VM</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">AlienOS idle (0q)</text>
   <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">9 us</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
@@ -30,5 +30,5 @@
   <rect x="16.0" y="269.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="269.0" width="354.0" height="11.0" rx="4" fill="#4f46e5"/>
   <rect x="16.0" y="294.0" width="354.0" height="30.0" rx="6" fill="#eaeef2" stroke="#d0d7de" stroke-width="0.9"/>
-  <text x="193.0" y="313.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#57606a">os_ref 20-domain DRAIN_SLOT · idle vs loaded</text>
+  <text x="193.0" y="313.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#57606a">os_ref 20-domain DRAIN_SLOT | idle vs loaded</text>
 </svg>

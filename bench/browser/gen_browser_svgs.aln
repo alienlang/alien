@@ -42,10 +42,6 @@
 (def- keep-some (xs)
   (keep-some-go xs nil))
 
-;; Returns the UTF-8 middle dot character (U+00B7) used as a compact card separator.
-(def- u-mdot ()
-  (bytes-concat (list (bytes-byte 194) (bytes-byte 183))))
-
 ;; Tail-recursively escapes XML special characters across s[i..n).
 (def- xesc-go (s i n acc)
   (if (fx>= i n)
@@ -293,7 +289,7 @@
 
 ;; Builds all 8 equal-height AlienBrowser responsive Light/Dark SVGs from parsed bench/browser/results.json.
 (def- build-all (out-dir data)
-  (let* ((sep (cat " " (u-mdot) " "))
+  (let* ((sep " | ")
          (eng (mget data "engines"))
          (avl (mget data "aml_vs_legacy"))
          (pf (mget eng "paint_full_720p_us"))
