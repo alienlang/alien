@@ -140,9 +140,11 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 
 ### 10.1 Proofs
 
-- **Extracted contracts:** `lib/ml_mobile/verify_{quant,layout,plan}.aln` (pure `requires`/`ensures` over `i64`/`int`, mirroring [`lib/ml/verify_infer.aln`](../../../lib/ml/verify_infer.aln)) extract via `alien-lean` to `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan}Contracts.lean`.
-- **Hand-written Init-only proofs:** `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan}Proofs.lean` prove nonlinear products, block sums, inductions, and layout bijections with zero external imports.
-- **Fail-closed gate (`make verify-ml-mobile`):** Fails without `lean`, checks byte-exact extraction freshness (`check_manifest.aln`), verifies `0 sorry`, audits `#print axioms _root_.<name>` across all 6 files against `bench/verify/ml_mobile/theorems.txt` via `./bench/verify/run_verify.aln --verify-acr-file`. Differential tests bridge the Lean models to the C validator.
+- **Extracted contracts:** `lib/ml_mobile/verify_{quant,layout,plan}.aln` and [`verify_vision.aln`](../../../lib/ml_mobile/verify_vision.aln) extract via `alien-lean --typed --import-prelude` to `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan,Vision}Contracts.lean`.
+- **Hand-written proofs:** `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan}Proofs.lean` cover nonlinear products, block sums and layout bijections.
+  - [`MlMobileVisionProofs.lean`](../../../bench/verify/ml_mobile/MlMobileVisionProofs.lean) imports `MlMobileVisionContracts` and its typed prelude to prove signed resize rounding and tensor bounds.
+  - AArch64 and Wasm SIMD rows of at least 4 bytes use C `vi_vrow4_simd`, outside the `ampk_vis_e10_vrow` ring proof.
+- **Fail-closed gate (`make verify-ml-mobile`):** Requires `lean`, checks byte-exact extraction freshness and verifies `0 sorry` (zero skipped proof steps inside Lean). It audits `#print axioms _root_.<name>` across all 8 files against `bench/verify/ml_mobile/theorems.txt` via `./bench/verify/run_verify.aln --verify-acr-file`. Linux x86-64 requires native vision replay with the [Pure Alien ELF linker](../../../bench/alien_os/uk_web/uk_elf_link.aln).
 - **Tests (`tests/ml_mobile/run_ml_mobile_tests.aln`, `--fast`/`--full`, parallel):**
   - Bit-exact kernels (`qemu-aarch64`), CPU feature dispatch (`cortex-a53`/`a76`), FP env save/restore, signed-zero checks, whole-model `prefill(n) == n x append` parity across `1..8` threads.
   - Plan/dataflow/nonfinite/alignment negatives, positive plans per model kind, Whisper prompt grammar & `P > 1`, state-machine poison/rollback, hostile package fuzzing + mutating files, Wasm memory ceiling/reuse, sampler/tokenizer/Metal oracles.

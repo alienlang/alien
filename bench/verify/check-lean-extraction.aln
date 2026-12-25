@@ -452,6 +452,13 @@
       (list "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
       "./build/alien-lean --file lib/ml_mobile/verify_plan.aln --module MlMobilePlanContracts --typed --import-prelude --out bench/verify/ml_mobile/MlMobilePlanContracts.lean"
       "typed")
+    (direct-entry "ml-mobile-vision" "lib/ml_mobile/verify_vision.aln" "MlMobileVisionContracts"
+      "bench/verify/ml_mobile/MlMobileVisionContracts.lean" t
+      (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln"
+            "bench/verify/ml_mobile/check_manifest.aln")
+      (list "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
+      "./build/alien-lean --file lib/ml_mobile/verify_vision.aln --module MlMobileVisionContracts --typed --import-prelude --out bench/verify/ml_mobile/MlMobileVisionContracts.lean"
+      "typed")
     (script-entry "recsys-serving" "bench/verify/ml/check-recsys-serving-extraction.aln" (list "--check")
       (list "bench/verify/ml/RecSysServingKernelExtracted.lean")
       (list "lib/ml/recsys_serving_contracts.aln")
@@ -2424,6 +2431,10 @@
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
                    (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
                    (cons "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "MlMobileLayoutContracts"))))
+    ((equal p "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
+     (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
+                   (cons "bench/verify/ml_mobile/MlMobileVisionContracts.lean" "MlMobileVisionContracts"))))
     ((equal p "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
                    (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")

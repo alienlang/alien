@@ -1,0 +1,76 @@
+;;; Integer contracts for vision leaves. The proofs cover shapes and strides, not floating-point accuracy.
+(module ml_mobile.verify_vision
+  (export axis-start axis-count tap-byte kernel-byte weight normalize clip8 segment-one ring-slot ring-byte
+          patch-src patch-dst simd-end pool-offset rgb-index chw-index norm-index)
+
+  ;; Clamp the lower support edge before unsigned division.
+  (def axis-start ((n i64) (bn i64) (o i64)) -> i64
+    (let* ((sn (if (> n bn) n bn)) (lo (+ (- (* (+ (* 2 o) 1) n) (* 4 sn)) bn)) (bn2 (* 2 bn)))
+      (if (> bn2 0) (if (<= lo 0) 0 (/ lo bn2)) 0)))
+  ;; Return the span from the clamped start, or zero if it cannot fit.
+  (def axis-count ((n i64) (bn i64) (o i64) (km i64) (xmin i64)) -> i64
+    (requires (> n 0)) (requires (< n 4097)) (requires (> bn 0)) (requires (< bn 16777217))
+    (requires (> o -1)) (requires (< o bn)) (requires (> km 0)) (requires (< km 16386)) (requires (> xmin -1))
+    (ensures (if (= result 0) t (if (< result 0) nil (if (> result km) nil (< (+ xmin result) (+ n 1))))))
+    (let* ((sn (if (> n bn) n bn)) (hi (+ (+ (* (+ (* 2 o) 1) n) (* 4 sn)) bn)) (bn2 (* 2 bn))
+           (end0 (if (> bn2 0) (if (<= hi 0) 0 (/ hi bn2)) 0)) (end (if (> end0 n) n end0)))
+      (if (or (<= end xmin) (> (- end xmin) km)) 0 (- end xmin))))
+  ;; RGB load for paired and scalar taps.
+  (def tap-byte ((n i64) (xmin i64) (cnt i64) (k i64) (c i64)) -> i64
+    (requires (> xmin -1)) (requires (< (+ xmin cnt) (+ n 1)))
+    (requires (> k -1)) (requires (< k cnt)) (requires (> c -1)) (requires (< c 3))
+    (ensures (if (< result 0) nil (< result (* 3 n))))
+    (+ (* 3 (+ xmin k)) c))
+  ;; Byte cursor into signed 32-bit coefficients.
+  (def kernel-byte ((j i64) (km i64) (k i64)) -> i64 (* 4 (+ (* j km) k)))
+
+  ;; Round the signed cubic numerator before accumulating ww.
+  (def weight ((num i64)) -> i64
+    (if (>= num 0) (/ (+ num 4294967296) 8589934592) (- 0 (/ (+ (- 0 num) 4294967296) 8589934592))))
+  ;; Signed nearest Q22 before storage. Nonpositive totals select zero.
+  (def normalize ((w i64) (ww i64)) -> i64
+    (let* ((aw (if (< w 0) (- 0 w) w)) (ww2 (* ww 2)) (q (if (> ww2 0) (/ (+ (* aw 8388608) ww) ww2) 0)))
+      (if (< w 0) (- 0 q) q)))
+  ;; Both passes include the half-unit bias in the accumulator.
+  (def clip8 ((v i64)) -> i64
+    (ensures (if (< result 0) nil (< result 256)))
+    (if (<= v 0) 0 (let ((q (/ v 4194304))) (if (> q 255) 255 q))))
+
+  ;; Count slots before wrapping, including the empty scan.
+  (def segment-one ((km i64) (sl i64) (yl i64)) -> i64
+    (requires (> sl -1)) (requires (< sl km)) (requires (> yl -1)) (requires (< yl (+ km 1)))
+    (ensures (if (< result 0) nil (if (> result yl) nil
+               (if (> (+ sl result) km) nil (< (- yl result) (+ sl 1))))))
+    (if (< yl (- km sl)) yl (- km sl)))
+  ;; Reset the row pointer, not the coefficient cursor.
+  (def ring-slot ((sl i64) (n1 i64) (k i64)) -> i64 (if (< k n1) (+ sl k) (- k n1)))
+  ;; Address a scalar or four-byte load within a ring row.
+  (def ring-byte ((slot i64) (rb i64) (b i64)) -> i64 (+ (* slot rb) b))
+
+  ;; CHW source of a complete patch, even with a discarded fringe.
+  (def patch-src ((s i64) (ps i64) (p i64) (c i64) (y i64) (x i64)) -> i64
+    (requires (> ps 0)) (requires (< ps (+ s 1))) (requires (< s 4097)) (requires (> p -1))
+    (let* ((side (/ s ps)) (py (if (> side 0) (/ p side) 0)) (px (- p (* py side))))
+      (+ (+ (+ (* c (* s s)) (* (+ (* py ps) y) s)) (* px ps)) x)))
+  ;; Dense patch output without channel padding.
+  (def patch-dst ((ps i64) (c i64) (y i64) (x i64)) -> i64 (+ (+ (* c (* ps ps)) (* y ps)) x))
+  ;; Exclusive vector end for patch columns and mean-pool channels.
+  (def simd-end ((emb i64)) -> i64
+    (requires (> emb -1)) (requires (< emb 268435457))
+    (ensures (if (< result 0) nil (if (> result emb) nil (< (- emb result) 4))))
+    (* (/ emb 4) 4))
+  ;; Byte offset for vector and scalar pool loads.
+  (def pool-offset ((j i64) (stride i64) (d i64)) -> i64 (+ (* j stride) (* 4 d)))
+
+  ;; Interleaved byte read in image_norm.
+  (def rgb-index ((plane i64) (c i64) (i i64)) -> i64
+    (requires (> i -1)) (requires (< i plane)) (requires (> c -1)) (requires (< c 3))
+    (ensures (if (< result 0) nil (< result (* 3 plane))))
+    (+ (* 3 i) c))
+  ;; Planar float write in image_norm.
+  (def chw-index ((plane i64) (c i64) (i i64)) -> i64 (+ (* c plane) i))
+  ;; Low 28 bits used by pool_mean and l2_norm prescaling.
+  (def norm-index ((k i64)) -> i64
+    (requires (> k -1)) (requires (< k 268435456))
+    (ensures (= result k))
+    (mod k 268435456)))

@@ -1,0 +1,19 @@
+;;; LF-normalized whole proof and both sides of the E10 vision replay.
+;;; piece-sha256 = SHA256(hex(SHA256(native)) + ":" + hex(SHA256(contract))).
+(ml-mobile-pin
+  (lean-version "4.36.0")
+  (prefix-sha256 "56b80b6b4966f74be34fda186fbda4bf3ef788f903544b0fedcb2ba46772618d")
+  (piece-sha256 "5fae6e1665bd2f13438297c428087c7694653d9503bb85bc8a1b8de8a14eda0f")
+  (lean-file "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
+  (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
+  (pinned-constants
+    (q22-one 4194304)
+    (q22-half 2097152)
+    (unit-kmax 16385)
+    (max-row-bytes 12288)
+    (last-float 268435455))
+  (model-constants
+    (axis-limit 4096 "n <= 4096")
+    (target-limit 16777216 "bn <= 16777216")
+    (tap-limit 16385 "km <= 16385")
+    (float-limit 268435456 "out <= 268435456")))

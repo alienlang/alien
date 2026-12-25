@@ -125,13 +125,15 @@
 ;; Run positive, tamper, and Round-2..7 C/Lean adversarial CLI tests on check-lean-pins.aln.
 (def- test-check-lean-pins ((root str)) -> i64 (!io !fs !exec)
   (let* ((has-lean (not (null (sh/find-lean))))
-         (f0 (check-cmd "check-lean-pins --self-test passes (140/140)"
-               (run-aln root root "bench/verify/check-lean-pins.aln" (list "--self-test")) 0 "140/140"))
-         (f1 (fx+ f0 (if has-lean
-                       (check-cmd "check-lean-pins --all --require-lean passes on all 8 repo .pins (db_mobile + ml_mobile + os + touch + Wave 7/8)"
-                         (run-aln root root "bench/verify/check-lean-pins.aln" (list "--all" "--require-lean")) 0 "AlienOSModel.pins")
-                       (check-cmd "check-lean-pins --all passes with [SKIP] on Lean-free host (8/8 .pins)"
-                         (run-aln root root "bench/verify/check-lean-pins.aln" (list "--all")) 0 "[SKIP]"))))
+         (self (run-aln root root "bench/verify/check-lean-pins.aln" (list "--self-test")))
+         (passed (- (len (s/split-str (at self 1) "  [OK] ")) 1))
+         (f0 (+ (check-cmd "check-lean-pins --self-test passes" self 0 "142/142 checks passed")
+                (check "pin self-test assertion count matches summary" (= passed 142) (str passed))))
+         (args (if has-lean (list "--all" "--require-lean") (list "--all")))
+         (all-pins (run-aln root root "bench/verify/check-lean-pins.aln" args))
+         (verified (- (len (s/split-str (at all-pins 1) "[PASS] check-lean-pins: ")) 1))
+         (f1 (+ f0 (check-cmd "check-lean-pins --all" all-pins 0 (if has-lean "AlienOSModel.pins" "[SKIP]"))
+                (check "all 10 repository pin manifests verified" (= verified 10) (str verified))))
          (tmp (sh/mktemp-dir "lean_pins_r5")))
     (if (null tmp)
       (fx+ f1 1)
@@ -529,6 +531,6 @@
              (f3 (fx+ f2 (test-provenance-cli root))))
         (if (fx= f3 0)
           (if (null (sh/find-lean))
-            (progn (print "[PASSED-WITH-SKIPS] lean_provenance_test: 51 passed, 1 skipped (52 total; live lean --version skipped; lean binary not found)") 0)
-            (progn (print "[PASS] lean_provenance_test: 52/52 regression and Round-25 adversarial counterexample checks passed") 0))
+            (progn (print "[PASSED-WITH-SKIPS] lean_provenance_test: 54 passed, 1 skipped (55 total; live lean --version skipped; lean binary not found)") 0)
+            (progn (print "[PASS] lean_provenance_test: 55/55 regression and adversarial counterexample checks passed") 0))
           (progn (print-err (cat "[FAIL] lean_provenance_test: " (str f3) " failure(s)")) 1))))))

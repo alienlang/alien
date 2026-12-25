@@ -19,7 +19,11 @@
 (def- suite-markers ((id str)) -> (list (list str))
   (cond
     ((equal id "manifest") (list (list "ml_mobile manifest")))
-    ((equal id "pure") (list (list "strict build")))
+    ((equal id "pure")
+     (list (list "strict build (none) lib/ml_mobile/verify_quant.aln")
+           (list "strict build (none) lib/ml_mobile/verify_layout.aln")
+           (list "strict build (none) lib/ml_mobile/verify_plan.aln")
+           (list "strict build (none) lib/ml_mobile/verify_vision.aln")))
     ((equal id "fmt") (list (list "alien-fmt --check")))
     ((equal id "size") (list (list "size canaries") (list "size:")))
     ((equal id "kernels")

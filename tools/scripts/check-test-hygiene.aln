@@ -1258,7 +1258,7 @@
          (print-err "[FAIL] Makefile verify-audio-rt: the recipe must be exactly the pinned fail-closed runner recipe")
          1)))))
 
-;; Verify that `make verify-ml-mobile` really runs the ml_mobile Lean manifest gate fail-closed over all 6 files:
+;; Verify that `make verify-ml-mobile` really runs the ml_mobile Lean manifest gate fail-closed over all 8 files:
 ;; no `.RECIPEPREFIX`, no indirect variable/eval rule naming the target, single definitions of `SCRIPT_CACHE_SH`
 ;; and `TOOL_PATH`, exactly one rule naming the target, and its recipe matches the pinned fail-closed recipe.
 (def- check-ml-mobile-recipe ((lines (list str))) -> i64 !io
@@ -1266,13 +1266,16 @@
                    (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-extraction.aln --self-test; \\"
                         (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-vectors.aln --self-test; \\"
                              (cat " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
-                                  (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln \\"
-                                       (cat " \t  bench/verify/ml_mobile/MlMobileQuantContracts.lean \\"
-                                            (cat " \t  bench/verify/ml_mobile/MlMobileLayoutContracts.lean \\"
-                                                 (cat " \t  bench/verify/ml_mobile/MlMobilePlanContracts.lean \\"
-                                                      (cat " \t  bench/verify/ml_mobile/MlMobileQuantProofs.lean \\"
-                                                           (cat " \t  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \\"
-                                                                " \t  bench/verify/ml_mobile/MlMobilePlanProofs.lean"))))))))))))
+                                  (cat " \thost=$$(uname -sm); replay=\"\"; if [ \"$$host\" = \"Linux x86_64\" ]; then replay=--require-replay; fi; \\"
+                                       " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln $$replay \\"
+                                       " \t  bench/verify/ml_mobile/MlMobileQuantContracts.lean \\"
+                                       " \t  bench/verify/ml_mobile/MlMobileLayoutContracts.lean \\"
+                                       " \t  bench/verify/ml_mobile/MlMobilePlanContracts.lean \\"
+                                       " \t  bench/verify/ml_mobile/MlMobileVisionContracts.lean \\"
+                                       " \t  bench/verify/ml_mobile/MlMobileQuantProofs.lean \\"
+                                       " \t  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \\"
+                                       " \t  bench/verify/ml_mobile/MlMobilePlanProofs.lean \\"
+                                       " \t  bench/verify/ml_mobile/MlMobileVisionProofs.lean")))))))
     (cond
       ((mk-has-recipeprefix-p lines)
        (progn (print-err "[FAIL] Makefile verify-ml-mobile: .RECIPEPREFIX is forbidden (could hide overriding rules)") 1))

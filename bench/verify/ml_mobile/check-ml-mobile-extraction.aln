@@ -1,15 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/ml_mobile/check-ml-mobile-extraction.aln -- Zero-lean byte-exact extraction freshness gate
-;;; for the three mechanically extracted ml_mobile Lean 4 contract files:
+;;; for the four mechanically extracted ml_mobile Lean 4 contract files:
 ;;;   - lib/ml_mobile/verify_quant.aln  -> bench/verify/ml_mobile/MlMobileQuantContracts.lean
 ;;;   - lib/ml_mobile/verify_layout.aln -> bench/verify/ml_mobile/MlMobileLayoutContracts.lean
 ;;;   - lib/ml_mobile/verify_plan.aln   -> bench/verify/ml_mobile/MlMobilePlanContracts.lean
+;;;   - lib/ml_mobile/verify_vision.aln -> bench/verify/ml_mobile/MlMobileVisionContracts.lean
 ;;;
 ;;; Requires only build/alien-lean (zero `lean` binary) so standalone extraction checks
 ;;; (`./bench/verify/ml_mobile/check-ml-mobile-extraction.aln --check`) and `make verify-ml-mobile`
 ;;; can verify byte-exact freshness without invoking the Lean 4 toolchain.
 ;;;
-;;; Usage: check-ml-mobile-extraction.aln [--check | --self-test]
+;;; Usage: check-ml-mobile-extraction.aln [--self-test] [--check]
 
 (import sh :as sh)
 (import str :as s)
@@ -29,7 +30,10 @@
           "MlMobileLayoutContracts")
     (list "lib/ml_mobile/verify_plan.aln"
           "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
-          "MlMobilePlanContracts")))
+          "MlMobilePlanContracts")
+    (list "lib/ml_mobile/verify_vision.aln"
+          "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
+          "MlMobileVisionContracts")))
 
 ;; Check whether a single committed Lean file matches a fresh alien-lean run on src byte for byte.
 (def- verify-one-pair ((alien-lean str) (src str) (committed str) (mod str) (dir str) (tag str))
@@ -122,21 +126,21 @@
                  "differs from fresh alien-lean extraction")))
          (bad (fx+ ok-all (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
     (if (fx= bad 0)
-      (print "[PASS] check-ml-mobile-extraction self-test: 3 live pairs + 5 negative fixtures passed (zero lean)")
+      (print "[PASS] check-ml-mobile-extraction self-test: 4 live pairs + 5 negative fixtures passed (zero lean)")
       nil)
     bad))
 
-;; Standalone CLI entry point (`--check` or `--self-test`).
+;; The self-test already checks every live pair before the negative fixtures.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (self-t (equal args (list "--self-test")))
+         (self-t (or (equal args (list "--self-test")) (equal args (list "--self-test" "--check"))))
          (check-p (or (null args) (equal args (list "--check"))))
          (alien-lean (sh/abs-path "build/alien-lean")))
     (cond
       ((equal args (list "--help"))
-       (progn (print "usage: check-ml-mobile-extraction.aln [--check | --self-test]") 0))
+       (progn (print "usage: check-ml-mobile-extraction.aln [--self-test] [--check]") 0))
       ((not (or check-p self-t))
-       (progn (print-err "usage: check-ml-mobile-extraction.aln [--check | --self-test]") 2))
+       (progn (print-err "usage: check-ml-mobile-extraction.aln [--self-test] [--check]") 2))
       ((not (sh/exec-p alien-lean))
        (progn (print-err "[FAIL] ml_mobile extraction: build/alien-lean not found") 1))
       (t
@@ -148,7 +152,7 @@
          (if (fx= bad 0)
            (progn
              (if (not self-t)
-               (print "[PASS] ml_mobile extraction: all 3 contract files byte-identical to fresh alien-lean (zero lean)")
+               (print "[PASS] ml_mobile extraction: all 4 contract files byte-identical to fresh alien-lean (zero lean)")
                nil)
              0)
            1))))))
