@@ -12,7 +12,7 @@ Canonical live doc: [`../audio-dsp.md`](../audio-dsp.md)
 - [`alien-audio-dsp-phase2-design.md`](audio/alien-audio-dsp-phase2-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md`)
 - [`alien-audio-dsp-phase3-design.md`](audio/alien-audio-dsp-phase3-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md`)
 
-## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 31 docs)
+## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 32 docs)
 
 Canonical live doc: [`../internals.md`](../internals.md)
 
@@ -22,6 +22,7 @@ Canonical live doc: [`../internals.md`](../internals.md)
 - [`compiler/multicore-testing-design.md`](compiler/multicore-testing-design.md) -- Canonical multi-core correctness, weak-memory litmus, overload resilience, and dual-arch scaling testing architecture (4-tier execution matrix, Waves W1-W5).
 - [`alien-ext-bytes-r2-design.md`](compiler/alien-ext-bytes-r2-design.md) (formerly `docs/ALIEN-EXT-BYTES-R2-DESIGN.md`)
 - [`alien-ext-bytes-r2-p2-addendum.md`](compiler/alien-ext-bytes-r2-p2-addendum.md) (formerly `docs/ALIEN-EXT-BYTES-R2-P2-ADDENDUM.md`)
+- [`alien-freestanding-word-bytes-design.md`](compiler/alien-freestanding-word-bytes-design.md) (Raw word types, checked byte views and contification for freestanding regular `.aln`; Approved)
 - [`alien-large-compile-speed-design.md`](compiler/alien-large-compile-speed-design.md) (formerly `docs/ALIEN-LARGE-COMPILE-SPEED-DESIGN.md`)
 - [`alien-large-compile-speed-p2-design.md`](compiler/alien-large-compile-speed-p2-design.md) (Phase 2, approved)
 - [`alien-leaf-cabi-design.md`](compiler/alien-leaf-cabi-design.md) (formerly `docs/ALIEN-LEAF-CABI-DESIGN.md`)
