@@ -1,0 +1,236 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve
+;;; tests/ml/serve/verify_invariants_test.aln -- Regression suite of bench/ml/serve/verify_invariants.aln:
+;;;   - the pure checks of verify_invariants_core_checks.aln, which also compile with --caps none
+;;;   - the full default run through alien-run and as a compiled program, with the same exact output from both
+;;;   - bad command lines, help, and standard output on a full device and on a closed pipe, also through alien-run
+;;;   - defects planted into copies of the core. The compiled program must exit with 1 and name the violated invariant.
+;;;   - checkers weakened in copies of the core, of which the pure checks must find each one
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve \
+;;;     tests/ml/serve/verify_invariants_test.aln
+(import verify_invariants_core :as core)
+(import verify_invariants_core_checks :as checks)
+(import sh :as sh)
+
+(type StrList (list str))
+(type Result (tuple i64 str str))
+
+;; Defect: the text of the core to replace, its replacement, and the start of the expected error after the suite name.
+(struct Defect (suite i64) (old str) (new str) (err str))
+
+;; Raise with a label at the first failed check.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "verify_invariants: " label))))
+
+;; Run a program with a time limit. Its directory and locale must not matter.
+(def- invoke ((cwd str) (argv StrList)) -> Result !exec
+  (sh/exec-in-dir cwd nil (append '("timeout" "-k" "2" "60" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=en_DK.utf8") argv) ""))
+
+;; Run a program and compare its exit status and both outputs exactly.
+(def- expect ((cwd str) (argv StrList) (rc i64) (out str) (err str)) -> bool !exec
+  (let ((r (invoke cwd argv)))
+    (require (and (fx= (at r 0) rc) (equal (at r 1) out) (equal (at r 2) err))
+             (cat (string-join argv " ") ": status " (str (at r 0)) "\nstdout: " (at r 1) "\nstderr: " (at r 2)
+                  "\nexpected " (str rc) ": " out err))))
+
+;; Compile a program with strict types.
+(def- build ((flags StrList) (file str) (exe str)) -> bool !exec
+  (let ((r (sh/exec-cmd (append '("timeout" "-k" "2" "120" "build/alien" "--lib-dir" "lib" "--strict-types")
+                                (append flags (list "--file" file "--bin" exe))) "")))
+    (require (fx= (at r 0) 0) (cat "cannot build " file ": " (at r 1) (at r 2)))))
+
+;; ---- Command line ----
+
+;; Bad command lines exit with 2, print nothing to stdout, and name the problem.
+(def- check-usage ((cwd str) (cmd StrList) (cases (list (pair str StrList)))) -> bool !exec
+  (or (null cases)
+      (let ((c (car cases)))
+        (expect cwd (append cmd (cdr c)) 2 ""
+          (cat (core/usage-text) "\nverify_invariants.aln: error: " (car c) "\n"))
+        (check-usage cwd cmd (cdr cases)))))
+
+;; The same command line gives the same output, and both programs agree. Another seed gives another output.
+(def- check-seeds ((repo str) (elf StrList) (runner StrList)) -> bool !exec
+  (let* ((args (lambda ((seed str)) -> StrList (list "--steps=3000" "--blocks" "31" "--trials" "20" "--draws" "2000" "--seed" seed)))
+         (a (invoke "/" (append elf (args "7")))) (b (invoke "/" (append elf (args "7"))))
+         (c (invoke repo (append runner (args "7")))) (d (invoke "/" (append elf (args "8")))))
+    (require (and (fx= (at a 0) 0) (equal (at a 2) "")) (cat "seed 7 fails: " (at a 2)))
+    (require (and (equal a b) (equal a c)) "output is not reproducible")
+    (require (and (fx= (at d 0) 0) (not (equal (at a 1) (at d 1)))) "the seed has no effect")))
+
+;; A write to a full device or to a pipe without a reader fails with 1, also for the help text. The reader exits first.
+;; alien-run captures the output of the program and writes it itself, so there the error is its own.
+(def- check-stdout ((cwd str) (cmd StrList) (err str)) -> bool !exec
+  (let ((full (append '("sh" "-c" "set -eu; exec \"$@\" >/dev/full" "sh") cmd))
+        (closed (append '("bash" "-c" "set -eu; exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash") cmd)))
+    (expect cwd full 1 "" err)
+    (expect cwd closed 1 "" err)
+    (expect cwd (append full '("--help")) 1 "" err)
+    (expect cwd (append closed '("--help")) 1 "" err)))
+
+;; ---- Planted defects ----
+
+;; One defect per rule of the cache and of the sampler. The steps are those of seed 1. They have no common divisor, and
+;; most are primes such as 29, 61 and 149, so a run that checks the state only at every 2nd, 3rd, 5th or 10th step fails.
+(def- defects () -> (list Defect)
+  (let ((tv "point-mass draft: total variation distance is ") (limit "distribution 0: "))
+    (list
+      (make-defect 1 "(kv-give (kv-pop-free s) slot b)" "(kv-give s slot b)" "step 3: block 47 is both free and private")
+      (make-defect 1 "(then (push-free s b) (add (at-releases) 1)" "(then s (add (at-releases) 1)" "step 61: block 36 leaked: it is in no state")
+      (make-defect 1 "(if (fx= new 0) 1 0)" "0" "step 149: evictable count drifts: 0 instead of 1")
+      (make-defect 1 "(and (cached-p s b) (fx= (at s (cell s (col-pin) b)) 0)" "(and (cached-p s b)" "step 193: a pinned or inner node was evicted")
+      (make-defect 1 "(fx= (at s (cell s (col-pin) b)) 0) (fx= (at s (cell s (col-kids) b)) 0)))\n\n  ;; Number"
+        "(fx= (at s (cell s (col-pin) b)) 0)))\n\n  ;; Number" "step 283: a pinned or inner node was evicted")
+      (make-defect 1 "(set left-i -1) (set back back-to)" "(set left-i -1)" "step 49: parent and child links of node 48 disagree")
+      (make-defect 1 "(set parent-i up)" "(set parent-i 0)" "step 29: parent and child links of node 48 disagree")
+      (make-defect 1 "(set first b) (add kids 1)" "(set first b)" "step 29: parent and child links of node 48 disagree")
+      (make-defect 1 "(set kids-i 0) (set pin-i 1)" "(set kids-i 0) (set pin-i 2)" "step 29: node 42 has a wrong pin count")
+      (make-defect 1 "(kv-release s step)" "(kv-release s (fx+ step 1))" "step 504: a block was released before its fence step")
+      (make-defect 1 "(evict-all s 0 0)" "s" "drain: not all blocks are free")
+      (make-defect 2 "(f64/ (excess draft target x) mass) 0.0)" "(excess draft target x) 0.0)" (cat limit "residual is not normalized"))
+      (make-defect 2 "(if (f64< p d) (f64/ p d) 1.0)" "(f64/ p d)" (cat limit "acceptance probability is not in [0, 1]"))
+      (make-defect 2 "(if (f64> mass 0.0) (f64/ (excess" "(if t (f64/ (excess" "p_d = 1: residual entry is not a probability")
+      (make-defect 2 "(excess-from draft target 0 0.0)" "(f64- 1.0 (f32-round (overlap draft target 0 0.0)))" (cat limit "residual mass is inexact"))
+      (make-defect 2 "(if (f64> d 0.0) d 0.0)" "(if (f64> d 0.0) (at target x) 0.0)" (cat limit "output differs from the target: L1 = "))
+      (make-defect 2 "((fx= x d) (direct-from w d (fx+ x 1) sum))\n" "" "binary32 residual mass cancels: ")
+      (make-defect 2 "(f64< (uniform seed (fx+ base 1)) (at" "(f64> (uniform seed (fx+ base 1)) (at" tv)
+      (make-defect 2 "(pick (kernel-residual k)" "(pick (kernel-accept k)" tv)
+      (make-defect 2 "((f64< u next) x)" "((f64< u sum) x)" tv)
+      (make-defect 2 "(check-one (point-mass 16 (below seed (fx+ base 64) 16)) target r)" "r" "0 point-mass trials ran instead of 50")
+      (make-defect 2 "(check-one draft target point) point)" "point point)" "0 general trials ran instead of 50")
+      (make-defect 2 "(if (fx= i n) r\n" "(if (fx= i (fx- n 1)) r\n" "49 point-mass trials ran instead of 50")
+      ;; Only one kind of draft has a wrong kernel, so only its own trials can find these.
+      (make-defect 2 "(if (f64< p d) (f64/ p d) 1.0)" "(if (and (f64< p d) (f64< d 1.0)) (f64/ p d) 1.0)" (cat limit "output differs from the target: L1 = "))
+      (make-defect 2 "(if (f64< p d) (f64/ p d) 1.0)" "(if (f64= d 1.0) p 1.0)" (cat limit "output differs from the target: L1 = "))
+      (make-defect 2 "(draw-from seed draft k 0 draws" "(draw-from seed draft k 0 (fx- draws 1)" "point-mass draft: sample count does not match draws")
+      (make-defect 2 "(run-edges (edge-cases) 0)" "(run-edges (cdr (edge-cases)) 0)" "10 edge cases ran instead of 11")
+      (make-defect 2 "(if (null cases) (make-edgerun" "(if (or (null cases) (fx= checked 3)) (make-edgerun" "3 edge cases ran instead of 11")
+      ;; Only one of the two samples is wrong, so only its own check can find these.
+      (make-defect 2 "(make-sampler point target)" "(make-sampler point flat)" tv)
+      (make-defect 2 "(make-sampler flat target)" "(make-sampler flat flat)" "uniform draft: total variation distance is "))))
+
+;; One weaker checker per limit and per rule that a correct core never needs. Suite 0 stands for the pure checks, and the
+;; error is the label of the first one that fails.
+(def- weakened () -> (list Defect)
+  (let ((norm "(residual-l1 draft target residual exact 0 0.0)") (next "(residual-l1 draft target residual mass (fx+ x 1)")
+        (used "((not (f64< (sum-from (kernel-residual k) 0 0.0) 1.5))") (unused "(f64= (sum-from residual 0 0.0) 0.0)")
+        (l1 "(l1-from draft target k rejected (fx+ x 1)"))
+    (list
+      (make-defect 0 "(then (put s (at-retired) kept) (set (at-last-release) step))" "(put s (at-retired) kept)" "fence at the last release: ")
+      (make-defect 0 "(defmacro max-l1 () 1.0e-12)" "(defmacro max-l1 () 1.0e-9)" "residual beyond the limit: ")
+      (make-defect 0 "(f64- (f64/ mass exact) 1.0)) 1.0e-6)" "(f64- (f64/ mass exact) 1.0)) 1.0e-2)" "mass above the limit: ")
+      (make-defect 0 "(f64* 0.015 " "(f64* 0.03 " "distance 0.016: ")
+      (make-defect 0 "(f64* 0.015 " "(f64* 0.15 " "distance 0.016: ")
+      (make-defect 0 "(peak 8 3 0.999999)" "(peak 8 3 0.9999)" "p_d = 1 - 1e-6: target probability is 0.9999")
+      (make-defect 0 "(peak 8 3 0.999999)" "(peak 8 3 0.9)" "p_d = 1 - 1e-6: target probability is 0.9")
+      (make-defect 0 "(peak 8 3 0.0)" "(peak 8 3 0.5)" "p_d = 0: target probability is 0.5")
+      (make-defect 0 "8.881784197001252e-16" "1.0e-6" "p_d = 1 - 2^-50: target probability is 0.999999")
+      (make-defect 0 norm "(residual-l1 draft target residual exact 1 0.0)" "residual at token 0: ")
+      (make-defect 0 next "(residual-l1 draft target residual mass (fx+ x (if (fx< x 6) 2 1))" "residual at token 1: ")
+      (make-defect 0 used "((not (f64< (sum-from (kernel-residual k) 1 0.0) 1.5))" "residual NaN at token 0: ")
+      (make-defect 0 unused "(f64= (sum-from residual 1 0.0) 0.0)" "residual though draft = target at token 0: ")
+      (make-defect 0 l1 "(l1-from draft target k rejected (fx+ x (if (fx< x 6) 2 1))" "wrong output error at token 0")
+      (make-defect 0 "(rejection draft k 0 0.0) 0 0.0)" "(rejection draft k 0 0.0) 1 0.0)" "wrong output error at token 0")
+      (make-defect 0 "(rejection draft k 0 0.0) 0 0.0)" "(rejection draft k 1 0.0) 0 0.0)" "wrong output error at token 0")
+      (make-defect 0 "((fx< c 0) " "(nil " "negative count: ")
+      (make-defect 0 "(if (fx= total draws) nil " "(if t nil " "49,999 draws: ")
+      (make-defect 0 "((fx> c (fx- draws total)) " "(nil " "sum 2^61 + 50,000: ")
+      (make-defect 0 "((fx> c (fx- draws total)) " "((fx> (fx+ total c) draws) " "sum 2^61 + 2^60 - 1 of 2^60 - 1 draws: ")
+      (make-defect 0 "((fx<= draws 0) " "((fx< draws 0) " "0 draws: ")
+      (make-defect 0 "((fx<= draws 0) " "((fx= draws 0) " "-1 draws: ")
+      (make-defect 0 "(or (fx< accepted 0) (fx> accepted draws))" "(fx> accepted draws)" "accepted count -1: ")
+      (make-defect 0 "(or (fx< accepted 0) (fx> accepted draws))" "(fx< accepted 0)" "accepted count 50,001: ")
+      (make-defect 0 "((not (fx= points n))" "((fx= points 0)" "missing point-mass trial: ")
+      (make-defect 0 "((not (fx= generals n))" "((fx= generals 0)" "missing general trial: "))))
+
+;; Replace the only occurrence of a text.
+(def- replace ((text str) (old str) (new str)) -> str
+  (let* ((i (string-find text old 0)) (end (fx+ i (len old))))
+    (require (and (fx>= i 0) (fx< (string-find text old end) 0)) (cat "the core must contain this text once: " old))
+    (cat (sub text 0 i) new (sub text end (len text)))))
+
+;; Program with a changed core. The command is copied too, because imports are first looked up beside it.
+(def- planted ((dir str) (name str) (text str)) -> StrList (!exec !fs)
+  (let* ((lib (sh/path-join dir name)) (exe (sh/path-join lib "elf")) (cli (sh/path-join lib "verify_invariants.aln")))
+    (sh/mkdir-p lib)
+    (write-file (sh/path-join lib "verify_invariants_core.aln") text)
+    (write-file cli (read-file "bench/ml/serve/verify_invariants.aln"))
+    (build (list "--lib-dir" lib "-O1") cli exe)
+    (list exe "--steps" "5000" "--blocks" "48" "--trials" "50" "--draws" "20000" "--seed" "1")))
+
+;; Each defect must make its suite fail with status 1 and its error. The other suite must still pass.
+(def- check-defects ((dir str) (text str) (ds (list Defect)) (i i64)) -> bool (!exec !fs)
+  (or (null ds)
+      (let* ((d (car ds)) (first (fx= (defect-suite d) 1))
+             (r (invoke "/" (planted dir (str i) (replace text (defect-old d) (defect-new d)))))
+             (label (cat "defect '" (defect-new d) "': status " (str (at r 0)) "\n" (at r 1) (at r 2))))
+        (require (fx= (at r 0) 1) label)
+        (require (string-eq-at (at r 2) 0
+                   (cat (if first "[FAIL] Verification 1 (Radix KV 5-State Model): " "[FAIL] Verification 2 (Point-Mass Leviathan/Chen): ")
+                        (defect-err d))) label)
+        (require (fx>= (string-find (at r 1) (if first "[PASS] Verification 2 " "[PASS] Verification 1 ") 0) 0) label)
+        (require (fx< (string-find (at r 1) "ALL 2 / 2" 0) 0) label)
+        (check-defects dir text (cdr ds) (fx+ i 1)))))
+
+;; Program that runs only the pure checks, with a changed core.
+(def- rechecked ((dir str) (name str) (text str)) -> StrList (!exec !fs)
+  (let* ((lib (sh/path-join dir name)) (exe (sh/path-join lib "elf")) (program (sh/path-join lib "main.aln"))
+         (checks "verify_invariants_core_checks.aln"))
+    (sh/mkdir-p lib)
+    (write-file (sh/path-join lib "verify_invariants_core.aln") text)
+    (write-file (sh/path-join lib checks) (read-file (sh/path-join "tests/ml/serve" checks)))
+    (write-file program "(import verify_invariants_core_checks :as checks)\n(def xa-cli-main () -> i64 (checks/checks) 0)\n")
+    (build (list "--lib-dir" lib "-O1") program exe)
+    (list exe)))
+
+;; The pure checks must fail with status 1 and the expected label for each weaker checker.
+(def- check-weakened ((dir str) (text str) (ds (list Defect)) (i i64)) -> bool (!exec !fs)
+  (or (null ds)
+      (let* ((d (car ds)) (r (invoke "/" (rechecked dir (cat "weak" (str i)) (replace text (defect-old d) (defect-new d))))))
+        (require (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) (cat "verify_invariants: " (defect-err d)) 0) 0))
+                 (cat "weaker checker '" (defect-new d) "': status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+        (check-weakened dir text (cdr ds) (fx+ i 1)))))
+
+;; ---- Entry ----
+
+;; Checks of the command as a compiled program and through alien-run, in a private directory.
+(def- exercise ((repo str) (dir str)) -> bool (!exec !fs)
+  (let* ((exe (sh/path-join dir "verify ' elf")) (elf (list exe)) (cli "bench/ml/serve/verify_invariants.aln")
+         (runner (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve" cli))
+         (release '("--lib-dir" "bench/ml/serve" "-O2" "--verify-ir")) (pure (append release '("--caps" "none")))
+         (text (read-file "bench/ml/serve/verify_invariants_core.aln"))
+         (unknown (cons "unexpected argument: --bogus" '("--help" "--bogus"))))
+    (build pure "bench/ml/serve/verify_invariants_core.aln" (sh/path-join dir "core"))
+    (build pure "tests/ml/serve/verify_invariants_core_checks.aln" (sh/path-join dir "checks"))
+    (build release cli exe)
+    (expect "/" elf 0 (checks/default-text) "")
+    (expect repo runner 0 (checks/default-text) "")
+    (expect "/" (append elf '("--help")) 0 (core/help-text) "")
+    (expect "/" (append elf '("-h")) 0 (core/help-text) "")
+    (expect repo (append runner '("--steps" "1" "--help")) 0 (core/help-text) "")
+    (check-usage "/" elf
+      (list unknown (cons "unexpected argument: 5" '("5"))
+            (cons "option --steps needs an integer from 1 to 1000000, not '0'" '("--steps" "0"))
+            (cons "option --blocks needs an integer from 1 to 4096, not '-1'" '("--blocks" "-1"))
+            (cons "option --trials needs an integer from 1 to 1000000, not '18446744073709551617'" '("--trials=18446744073709551617"))
+            (cons "option --draws needs an integer from 1000 to 10000000, not '5e4'" '("--draws" "5e4"))
+            (cons "option --seed is repeated" '("--seed" "1" "--seed=1"))
+            (cons "option --seed needs a value" '("--seed"))))
+    (check-usage repo runner (list unknown (cons "option --steps is repeated" '("--steps=1" "--steps=1"))))
+    (check-seeds repo elf runner)
+    (check-stdout "/" elf "verify_invariants.aln: error: cannot write to standard output\n")
+    (check-stdout repo runner "alien-run: error: Cannot write to stdout\n")
+    (require (fx= (at (invoke "/" (planted dir "same" text)) 0) 0) "an unchanged copy of the core must pass")
+    (check-defects dir text (defects) 0)
+    (require (fx= (at (invoke "/" (rechecked dir "strong" text)) 0) 0) "the pure checks must pass with an unchanged core")
+    (check-weakened dir text (weakened) 0)))
+
+;; A missing tool is a failure, not a skipped test.
+(def xa-cli-main () -> i64 (!io !exec !fs !try)
+  (let ((repo (sh/cwd)))
+    (checks/checks)
+    (if (null repo) (error "verify_invariants: no working directory")
+      (sh/with-temp-dir "verify-invariants" (lambda ((dir str)) -> bool (exercise repo dir))))
+    (print (cat "ML_SERVE_INVARIANTS_ALL_PASSED (" (str (len (defects))) " planted defects and "
+                (str (len (weakened))) " weaker checkers found)"))
+    0))

@@ -1,0 +1,913 @@
+;;; bench/ml/serve/verify_invariants_core.aln -- Pure host-math model checks of two AlienServe algorithms:
+;;;   1. Radix KV prefix cache: a randomized run in which every block is always in exactly one of five states (free,
+;;;      private, retired, cached and pinned, cached and evictable). The whole state is checked after every operation.
+;;;   2. Leviathan/Chen rejection sampling: the output distribution is exactly the target distribution, analytically and
+;;;      in Monte Carlo draws, without cancellation when the drafted token has nearly all of the probability.
+;;; Nothing here runs the engine, the server or PTX. tests/ml/llm/m40_serve_ptx_setup_test.aln verifies the emitted
+;;; sampler numerically, and tests/ml/llm/alien_serve_host_test.aln runs the engine.
+;;; Compiles with --strict-types --caps none --lib-dir lib.
+(module verify_invariants_core
+  (import f32_math :as fm)
+  (export Config make-config config-steps config-blocks config-trials config-draws config-seed default-config
+          Args Run Help Bad parse-args usage-text help-text
+          Report report-ok report-out report-err verify
+          random60
+          State kv-init kv-step kv-error kv-drain kv-run KvRun kvrun-error
+          kv-arrive kv-give kv-commit kv-complete kv-release kv-evict kv-pop-free kv-cell kv-count
+          Kernel make-kernel kernel-accept kernel-residual kernel-mass
+          make-sampler kernel-error output-error point-mass mc-target
+          EdgeCase edgecase-label edgecase-draft edgecase-target edge-cases
+          Trials make-trials trials-point-count trials-general-count random-trials trial-error
+          peaked-weights direct-mass mass-error simulate counts-error)
+
+  ;; ---- Random numbers ----
+
+  ;; Output i of SplitMix64 for a seed, without its low 4 bits. A pure function of both, so there is no generator state.
+  (def random60 ((seed i64) (i i64)) -> i64
+    (let* ((a (u64+ seed (u64* (fx+ i 1) 11400714819323198485)))
+           (b (u64* (u64-xor a (u64-shr a 30)) 13787848793156543929))
+           (c (u64* (u64-xor b (u64-shr b 27)) 10723151780598845931))
+           (d (u64-shr (u64-xor c (u64-shr c 31)) 4)))
+      (if (fixnump d) d 0)))
+
+  ;; Integer in [0, n). For the n below 2^13 used here, the bias is under 2^-47.
+  (def- below ((seed i64) (i i64) (n i64)) -> i64
+    (fxmod (random60 seed i) n))
+
+  ;; Uniform number strictly between 0 and 1 with 23 random bits, like philox_uniform in the engine.
+  (def- uniform ((seed i64) (i i64)) -> f64
+    (f64/ (f64+ (f64 (fxshr (random60 seed i) 37)) 0.5) 8388608.0))
+
+  ;; Seed of an independent stream.
+  (def- stream ((seed i64) (k i64)) -> i64
+    (random60 (random60 seed k) k))
+
+  ;; ---- Radix KV state ----
+
+  ;; One flat vector, updated in place: counters, a request table, and columns with one cell per block and one for the
+  ;; root of the tree. A cached block is its own tree node, so nodes need no other identity.
+  (type State (vec i64))
+
+  ;; Counters at the start of the state.
+  (defmacro at-blocks () 0)
+  (defmacro at-step () 1)
+  (defmacro at-free () 2)
+  (defmacro at-private () 3)
+  (defmacro at-retired () 4)
+  (defmacro at-cached () 5)
+  (defmacro at-evictable () 6)
+  (defmacro at-requests () 7)
+  ;; Evictions of a pinned or inner node, releases before the fence step, and the last step that released blocks.
+  (defmacro at-bad-evictions () 8)
+  (defmacro at-early-releases () 9)
+  (defmacro at-last-release () 10)
+  ;; How often each transition ran, so that a test can prove that a run was not vacuous. Evictions at the end of a run,
+  ;; when no request needs the block, do not count.
+  (defmacro at-arrivals () 11)
+  (defmacro at-shares () 12)
+  (defmacro at-allocations () 13)
+  (defmacro at-evictions () 14)
+  (defmacro at-commits () 15)
+  (defmacro at-completions () 16)
+  (defmacro at-releases () 17)
+
+  ;; Request table: the deepest pinned node of each request (the root if it has none, -1 if the slot is unused), and the
+  ;; first block of its private list.
+  (defmacro max-requests () 32)
+  (defmacro tip-base () 32)
+  (defmacro private-base () 64)
+
+  ;; Column c, row b. Lists end with -1.
+  (defmacro cell (s c b) `(fx+ 96 (fx+ (fx* ,c (fx+ (at ,s 0) 1)) ,b)))
+  ;; Stack of free blocks, array of retired blocks, fence step of a block, and next block in a private list.
+  (defmacro col-free () 0)
+  (defmacro col-retired () 1)
+  (defmacro col-fence () 2)
+  (defmacro col-next () 3)
+  ;; Tree node: parent (-1 if the block is not cached), first child, siblings, number of children, pins and depth.
+  (defmacro col-parent () 4)
+  (defmacro col-first () 5)
+  (defmacro col-right () 6)
+  (defmacro col-left () 7)
+  (defmacro col-kids () 8)
+  (defmacro col-pin () 9)
+  (defmacro col-depth () 10)
+
+  ;; Pass a state through several updates, each of which takes it last. Unlike ->>, nested calls keep it unique.
+  (defmacro then (s &rest updates)
+    (if (null updates) s `(then ,(append (car updates) (list s)) ,@(cdr updates))))
+
+  ;; Write one cell. The state comes last for use in then.
+  (def- set ((i i64) (v i64) (s (!vec i64))) -> (!vec i64)
+    (put s i v))
+
+  ;; Add to one cell.
+  (def- add ((i i64) (d i64) (s (!vec i64))) -> (!vec i64)
+    (let ((v (fx+ (at s i) d))) (put s i v)))
+
+  ;; Index of a named column and row, for tests that damage a state.
+  (def kv-cell ((s (&vec i64)) (column sym) (b i64)) -> i64
+    (case column
+      (free (cell s (col-free) b))
+      (retired (cell s (col-retired) b))
+      (fence (cell s (col-fence) b))
+      (next (cell s (col-next) b))
+      (parent (cell s (col-parent) b))
+      (first (cell s (col-first) b))
+      (right (cell s (col-right) b))
+      (left (cell s (col-left) b))
+      (kids (cell s (col-kids) b))
+      (pin (cell s (col-pin) b))
+      (depth (cell s (col-depth) b))
+      (tip (fx+ (tip-base) b))
+      (private (fx+ (private-base) b))
+      (else (error "unknown column"))))
+
+  ;; Index of a named counter.
+  (def kv-count ((counter sym)) -> i64
+    (case counter
+      (blocks (at-blocks)) (step (at-step)) (free (at-free)) (private (at-private)) (retired (at-retired))
+      (cached (at-cached)) (evictable (at-evictable)) (requests (at-requests))
+      (bad-evictions (at-bad-evictions)) (early-releases (at-early-releases)) (last-release (at-last-release))
+      (arrivals (at-arrivals)) (shares (at-shares)) (allocations (at-allocations)) (evictions (at-evictions))
+      (commits (at-commits)) (completions (at-completions)) (releases (at-releases))
+      (else (error "unknown counter"))))
+
+  ;; Put every block on the free stack.
+  (def- fill-free ((s (!vec i64)) (b i64) (n i64)) -> (!vec i64)
+    (if (fx= b n) s
+      (let ((i (cell s (col-free) b))) (fill-free (put s i b) (fx+ b 1) n))))
+
+  ;; State with n free blocks, an empty tree and no requests.
+  (def kv-init ((n i64)) -> (!vec i64)
+    (let* (((s (!vec i64)) (vec-make (fx+ 96 (fx* 11 (fx+ n 1))) -1))
+           ((s (!vec i64)) (put (clear-counters s 0) (at-blocks) n))
+           (kids (cell s (col-kids) n)) (depth (cell s (col-depth) n)))
+      (fill-free (then s (set (at-free) n) (set kids 0) (set depth 0)) 0 n)))
+
+  ;; All counters start at 0.
+  (def- clear-counters ((s (!vec i64)) (i i64)) -> (!vec i64)
+    (if (fx= i 32) s (clear-counters (put s i 0) (fx+ i 1))))
+
+  ;; ---- Radix KV transitions ----
+
+  ;; A cached block has a parent. The root is its own case.
+  (defmacro cached-p (s b) `(fx>= (at ,s (cell ,s (col-parent) ,b)) 0))
+
+  ;; Change the pins of node b and of all its ancestors by d. Only a node without pins is evictable.
+  (def- pin-path ((s (!vec i64)) (b i64) (d i64)) -> (!vec i64)
+    (if (fx= b (at s 0)) s
+      (let* ((up (at s (cell s (col-parent) b))) (i (cell s (col-pin) b)) (old (at s i)) (new (fx+ old d))
+             (evictable (fx- (if (fx= new 0) 1 0) (if (fx= old 0) 1 0))))
+        (pin-path (then (put s i new) (add (at-evictable) evictable)) up d))))
+
+  ;; A request arrives in an unused slot and pins the path from the root to node b, or nothing if b is the root.
+  (def kv-arrive ((s (!vec i64)) (slot i64) (b i64)) -> (!vec i64)
+    (let ((shared (if (fx= b (at s 0)) 0 1)))
+      (pin-path (then (put s (fx+ (tip-base) slot) b)
+                     (add (at-requests) 1)
+                     (add (at-arrivals) 1)
+                     (add (at-shares) shared))
+                b 1)))
+
+  ;; Remove the top of the free stack, which the caller has read.
+  (def kv-pop-free ((s (!vec i64))) -> (!vec i64)
+    (add (at-free) -1 s))
+
+  ;; Block b, which is in no state now, becomes a private block of a request.
+  (def kv-give ((s (!vec i64)) (slot i64) (b i64)) -> (!vec i64)
+    (let* ((head (fx+ (private-base) slot)) (old (at s head)) (link (cell s (col-next) b)))
+      (then (put s link old) (set head b) (add (at-private) 1) (add (at-allocations) 1))))
+
+  ;; The newest private block of a request becomes a node below the deepest node that the request pins, and is pinned.
+  (def kv-commit ((s (!vec i64)) (slot i64)) -> (!vec i64)
+    (let* ((head (fx+ (private-base) slot)) (tip (fx+ (tip-base) slot)) (b (at s head)) (up (at s tip))
+           (rest (at s (cell s (col-next) b))) (first (cell s (col-first) up)) (right (at s first))
+           (kids (cell s (col-kids) up)) (depth (fx+ (at s (cell s (col-depth) up)) 1))
+           (parent-i (cell s (col-parent) b)) (first-i (cell s (col-first) b)) (right-i (cell s (col-right) b))
+           (left-i (cell s (col-left) b)) (kids-i (cell s (col-kids) b)) (pin-i (cell s (col-pin) b))
+           (depth-i (cell s (col-depth) b))
+           (back (if (fx< right 0) left-i (cell s (col-left) right))) (back-to (if (fx< right 0) -1 b)))
+      (then (put s head rest) (add (at-private) -1)
+           (set parent-i up) (set first-i -1) (set right-i right) (set left-i -1) (set back back-to)
+           (set kids-i 0) (set pin-i 1) (set depth-i depth)
+           (set first b) (add kids 1) (set tip b)
+           (add (at-cached) 1) (add (at-commits) 1))))
+
+  ;; Remove node b from the tree. Its block is then in no state. The choice of b is not checked but recorded: a pinned
+  ;; node or one with children counts as a bad eviction, which kv-error rejects. Without a right sibling, the write for
+  ;; it goes to the parent cell of b, which becomes -1 anyway.
+  (def kv-evict ((s (!vec i64)) (b i64)) -> (!vec i64)
+    (let* ((parent-i (cell s (col-parent) b)) (up (at s parent-i))
+           (left (at s (cell s (col-left) b))) (right (at s (cell s (col-right) b)))
+           (from-left (if (fx< left 0) (cell s (col-first) up) (cell s (col-right) left)))
+           (from-right (if (fx< right 0) parent-i (cell s (col-left) right))) (left-of-right (if (fx< right 0) -1 left))
+           (kids (cell s (col-kids) up))
+           (bad (if (and (fx= (at s (cell s (col-pin) b)) 0) (fx= (at s (cell s (col-kids) b)) 0)) 0 1)))
+      (then (put s from-left right) (set from-right left-of-right) (set parent-i -1) (add kids -1)
+           (add (at-cached) -1) (add (at-evictable) -1) (add (at-bad-evictions) bad))))
+
+  ;; Retire the private list from block b on. The GPU may still use these blocks until their fence steps, up to 2 later.
+  (def- retire-list ((s (!vec i64)) (b i64) (seed i64) (i i64)) -> (!vec i64)
+    (if (fx< b 0) s
+      (let* ((n (at s (at-retired))) (rest (at s (cell s (col-next) b))) (slot (cell s (col-retired) n))
+             (fence-i (cell s (col-fence) b)) (fence (fx+ (at s (at-step)) (below seed i 3))))
+        (retire-list (then (put s slot b) (set fence-i fence) (add (at-retired) 1) (add (at-private) -1))
+                     rest seed (fx+ i 1)))))
+
+  ;; A request ends: its private blocks retire, and it no longer pins its path. Random numbers start at index i.
+  (def kv-complete ((s (!vec i64)) (slot i64) (seed i64) (i i64)) -> (!vec i64)
+    (let* ((tip (fx+ (tip-base) slot)) (head (fx+ (private-base) slot)) (b (at s tip)) (first (at s head))
+           ((s (!vec i64)) (retire-list s first seed i))
+           ((s (!vec i64)) (pin-path s b -1)))
+      (then (put s tip -1) (set head -1) (add (at-requests) -1) (add (at-completions) 1))))
+
+  ;; Block b, which is in no state now, becomes free.
+  (def- push-free ((s (!vec i64)) (b i64)) -> (!vec i64)
+    (let ((i (cell s (col-free) (at s (at-free)))))
+      (then (put s i b) (add (at-free) 1))))
+
+  ;; Free the retired blocks from index i on whose fence is at most step, and move the others down to index kept.
+  (def- release-from ((s (!vec i64)) (step i64) (i i64) (kept i64)) -> (!vec i64)
+    (if (fx= i (at s (at-retired)))
+      (then (put s (at-retired) kept) (set (at-last-release) step))
+      (let* ((b (at s (cell s (col-retired) i))) (fence (at s (cell s (col-fence) b)))
+             (slot (cell s (col-retired) kept)))
+        (if (fx> fence step)
+          (release-from (put s slot b) step (fx+ i 1) (fx+ kept 1))
+          (let ((early (if (fx> fence (at s (at-step))) 1 0)))
+            (release-from (then (push-free s b) (add (at-releases) 1) (add (at-early-releases) early))
+                          step (fx+ i 1) kept))))))
+
+  ;; Free all retired blocks that the GPU no longer uses at a step.
+  (def kv-release ((s (!vec i64)) (step i64)) -> (!vec i64)
+    (release-from s step 0 0))
+
+  ;; Only a cached block without pins and children can be evicted.
+  (def- leaf-p ((s (&vec i64)) (b i64)) -> bool
+    (and (cached-p s b) (fx= (at s (cell s (col-pin) b)) 0) (fx= (at s (cell s (col-kids) b)) 0)))
+
+  ;; Number of evictable leaves from block b on.
+  (def- count-leaves ((s (&vec i64)) (b i64) (acc i64)) -> i64
+    (if (fx= b (at s 0)) acc
+      (count-leaves s (fx+ b 1) (if (leaf-p s b) (fx+ acc 1) acc))))
+
+  ;; Block of evictable leaf number k, or -1 if there are fewer.
+  (def- nth-leaf ((s (&vec i64)) (b i64) (k i64)) -> i64
+    (cond ((fx= b (at s 0)) -1)
+          ((not (leaf-p s b)) (nth-leaf s (fx+ b 1) k))
+          ((fx= k 0) b)
+          (t (nth-leaf s (fx+ b 1) (fx- k 1)))))
+
+  ;; Block of cached node number k.
+  (def- nth-node ((s (&vec i64)) (b i64) (k i64)) -> i64
+    (cond ((not (cached-p s b)) (nth-node s (fx+ b 1) k))
+          ((fx= k 0) b)
+          (t (nth-node s (fx+ b 1) (fx- k 1)))))
+
+  ;; Request slot number k among those in use, or among those not in use.
+  (def- nth-slot ((s (&vec i64)) (slot i64) (used bool) (k i64)) -> i64
+    (cond ((not (eq (fx>= (at s (fx+ (tip-base) slot)) 0) used)) (nth-slot s (fx+ slot 1) used k))
+          ((fx= k 0) slot)
+          (t (nth-slot s (fx+ slot 1) used (fx- k 1)))))
+
+  ;; A request needs one more block: a free one, else that of a random evictable leaf, else none.
+  (def- decode ((s (!vec i64)) (slot i64) (seed i64) (i i64)) -> (!vec i64)
+    (let ((n (at s (at-free))))
+      (if (fx> n 0)
+        (let ((b (at s (cell s (col-free) (fx- n 1))))) (kv-give (kv-pop-free s) slot b))
+        (let ((leaves (count-leaves s 0 0)))
+          (if (fx= leaves 0) s
+            (let ((b (nth-leaf s 0 (below seed i leaves))))
+                (kv-give (then (kv-evict s b) (add (at-evictions) 1)) slot b)))))))
+
+  ;; One random operation: 28% arrival, 34% decode, 16% commit, 14% completion, 8% release. Without a request or without
+  ;; an unused slot, the next possible one runs. Step t uses random numbers 8192 t to 8192 t + 8191.
+  (def kv-step ((seed i64) (s (!vec i64))) -> (!vec i64)
+    (let* ((step (fx+ (at s (at-step)) 1)) ((s (!vec i64)) (put s (at-step) step))
+           (i (fx* step 8192)) (act (below seed i 100)) (live (at s (at-requests)))
+           (slot (if (fx> live 0) (nth-slot s 0 t (below seed (fx+ i 1) live)) 0)))
+      (cond ((and (fx< act 28) (fx< live (max-requests)))
+             (let* ((n (at s (at-cached))) (new (nth-slot s 0 nil 0))
+                    (b (if (and (fx> n 0) (fx< (below seed (fx+ i 2) 100) 65))
+                         (nth-node s 0 (below seed (fx+ i 3) n)) (at s 0))))
+               (kv-arrive s new b)))
+            ((or (fx= live 0) (fx>= act 92)) (kv-release s step))
+            ((fx< act 62) (decode s slot seed (fx+ i 4)))
+            ((fx>= act 78) (kv-complete s slot seed (fx+ i 5)))
+            ((fx< (at s (fx+ (private-base) slot)) 0) s)
+            (t (kv-commit s slot)))))
+
+  ;; ---- Radix KV invariants ----
+
+  ;; Name of the state that a mark stands for.
+  (def- state-name ((mark i64)) -> str
+    (case mark (1 "free") (2 "private") (3 "retired") (else "cached")))
+
+  ;; Record that block b is in a state. seen has a cell per block and a last one for the first conflict.
+  (def- note ((seen (!vec i64)) (b i64) (mark i64)) -> (!vec i64)
+    (let ((n (fx- (len seen) 1)))
+      (cond ((or (fx< b 0) (fx>= b n)) (put seen n -1))
+            ((fx= (at seen b) 0) (put seen b mark))
+            (t (let ((conflict (fx+ (fx* b 64) (fx+ (fx* (at seen b) 8) mark))))
+                 (put seen n conflict))))))
+
+  ;; Record the first n blocks of a column.
+  (def- note-column ((seen (!vec i64)) (s (&vec i64)) (first i64) (i i64) (n i64) (mark i64)) -> (!vec i64)
+    (if (or (fx= i n) (not (fx= (at seen (at s 0)) 0))) seen
+      (note-column (note seen (at s (fx+ first i)) mark) s first (fx+ i 1) n mark)))
+
+  ;; Record the private blocks of a request. A list with a cycle ends at the first repeated block.
+  (def- note-private ((seen (!vec i64)) (s (&vec i64)) (b i64)) -> (!vec i64)
+    (if (or (fx= b -1) (not (fx= (at seen (at s 0)) 0))) seen
+      (let* (((seen (!vec i64)) (note seen b 2)))
+        (if (fx= (at seen (at s 0)) 0) (note-private seen s (at s (cell s (col-next) b))) seen))))
+
+  ;; Record the private blocks of all requests from a slot on.
+  (def- note-requests ((seen (!vec i64)) (s (&vec i64)) (slot i64)) -> (!vec i64)
+    (if (fx= slot (max-requests)) seen
+      (note-requests (note-private seen s (at s (fx+ (private-base) slot))) s (fx+ slot 1))))
+
+  ;; Record the cached blocks from b on.
+  (def- note-cached ((seen (!vec i64)) (s (&vec i64)) (b i64)) -> (!vec i64)
+    (cond ((fx= b (at s 0)) seen)
+          ((cached-p s b) (note-cached (note seen b 4) s (fx+ b 1)))
+          (t (note-cached seen s (fx+ b 1)))))
+
+  ;; Compare the recorded states with the counters. A block without a mark is in no state.
+  (def- census-error ((s (&vec i64)) (seen (&vec i64)) (b i64) (private i64) (cached i64)) -> (? str)
+    (let ((n (at s 0)))
+      (if (fx= b n)
+        (cond ((not (fx= private (at s (at-private)))) "private block count drifts")
+              ((not (fx= cached (at s (at-cached)))) "cached block count drifts")
+              (t nil))
+        (let ((mark (at seen b)))
+          (if (fx= mark 0) (cat "block " (str b) " leaked: it is in no state")
+            (census-error s seen (fx+ b 1)
+                          (if (fx= mark 2) (fx+ private 1) private) (if (fx= mark 4) (fx+ cached 1) cached)))))))
+
+  ;; Every block is in exactly one state.
+  (def- partition-error ((s (&vec i64))) -> (? str)
+    (let* ((n (at s 0)) (free (at s (at-free))) (retired (at s (at-retired))))
+      (if (or (fx< free 0) (fx> free n) (fx< retired 0) (fx> retired n)) "free or retired count is out of range"
+        (let* (((seen (!vec i64)) (vec-make (fx+ n 1) 0))
+               ((seen (!vec i64)) (note-column seen s (cell s (col-free) 0) 0 free 1))
+               ((seen (!vec i64)) (note-requests seen s 0))
+               ((seen (!vec i64)) (note-column seen s (cell s (col-retired) 0) 0 retired 3))
+               ((seen (!vec i64)) (note-cached seen s 0))
+               (conflict (at seen n)))
+          (cond ((fx= conflict 0) (census-error s seen 0 0 0))
+                ((fx< conflict 0) "a list holds an invalid block")
+                (t (cat "block " (str (fx/ conflict 64)) " is both " (state-name (fxand (fxshr conflict 3) 7))
+                        " and " (state-name (fxand conflict 7)))))))))
+
+  ;; Every retired block waits for a step after the last release and at most 2 after the current one.
+  (def- fence-error ((s (&vec i64)) (i i64)) -> (? str)
+    (if (fx= i (at s (at-retired))) nil
+      (let ((fence (at s (cell s (col-fence) (at s (cell s (col-retired) i))))))
+        (if (and (fx> fence (at s (at-last-release))) (fx<= fence (fx+ (at s (at-step)) 2))) (fence-error s (fx+ i 1))
+          "a retired block has a wrong fence step"))))
+
+  ;; Count at each node the requests whose path ends there. The last cell is not 0 if a request has an invalid node.
+  (def- count-tips ((tips (!vec i64)) (s (&vec i64)) (slot i64) (live i64)) -> (!vec i64)
+    (if (fx= slot (max-requests))
+      (if (fx= live (at s (at-requests))) tips (put tips (fx+ (at s 0) 1) 2))
+      (let ((b (at s (fx+ (tip-base) slot))))
+        (cond ((and (fx= b -1) (fx= (at s (fx+ (private-base) slot)) -1)) (count-tips tips s (fx+ slot 1) live))
+              ((or (fx< b 0) (fx> b (at s 0)) (not (or (fx= b (at s 0)) (cached-p s b))))
+               (put tips (fx+ (at s 0) 1) 1))
+              (t (let ((v (fx+ (at tips b) 1))) (count-tips (put tips b v) s (fx+ slot 1) (fx+ live 1))))))))
+
+  ;; Sum of the pins of the children of p, or -1 unless both directions of every link agree. b is the next child, left
+  ;; the one before it, and i their number. A cyclic list fails because it exceeds the number of children.
+  (def- kid-pins ((s (&vec i64)) (p i64) (b i64) (left i64) (i i64) (sum i64)) -> i64
+    (let ((kids (at s (cell s (col-kids) p))))
+      (cond ((fx= b -1) (if (fx= i kids) sum -1))
+            ((or (fx< b 0) (fx>= b (at s 0)) (fx>= i kids)) -1)
+            ((not (and (fx= (at s (cell s (col-parent) b)) p) (fx= (at s (cell s (col-left) b)) left)
+                       (fx= (at s (cell s (col-depth) b)) (fx+ (at s (cell s (col-depth) p)) 1)))) -1)
+            (t (kid-pins s p (at s (cell s (col-right) b)) b (fx+ i 1) (fx+ sum (at s (cell s (col-pin) b))))))))
+
+  ;; Check node p and those after it. Every node must be a child of its parent, so the lists of all nodes and of the
+  ;; root hold all nodes. Depths exclude cycles. The pins of a node are the requests on paths through it.
+  (def- tree-error ((s (&vec i64)) (tips (&vec i64)) (p i64) (kids i64) (evictable i64)) -> (? str)
+    (let ((n (at s 0)))
+      (cond ((fx> p n)
+             (cond ((not (fx= kids (at s (at-cached)))) "a node is missing among the children of its parent")
+                   ((not (fx= evictable (at s (at-evictable))))
+                    (cat "evictable count drifts: " (str (at s (at-evictable))) " instead of " (str evictable)))
+                   (t nil)))
+            ((and (fx< p n) (not (cached-p s p))) (tree-error s tips (fx+ p 1) kids evictable))
+            (t (let ((sum (kid-pins s p (at s (cell s (col-first) p)) -1 0 0))
+                     (pin (if (fx= p n) 1 (at s (cell s (col-pin) p)))))
+                 (cond ((fx< sum 0) (cat "parent and child links of node " (str p) " disagree"))
+                       ((and (fx< p n) (not (fx= pin (fx+ sum (at tips p)))))
+                        (cat "node " (str p) " has a wrong pin count"))
+                       (t (tree-error s tips (fx+ p 1) (fx+ kids (at s (cell s (col-kids) p)))
+                                      (if (fx= pin 0) (fx+ evictable 1) evictable)))))))))
+
+  ;; First violated invariant of a state, or nil. Takes time proportional to the number of blocks.
+  (def kv-error ((s (&vec i64))) -> (? str)
+    (or (partition-error s)
+        (fence-error s 0)
+        (if (fx= (at s (at-early-releases)) 0) nil "a block was released before its fence step")
+        (if (fx= (at s (at-bad-evictions)) 0) nil "a pinned or inner node was evicted")
+        (let* (((tips (!vec i64)) (count-tips (vec-make (fx+ (at s 0) 2) 0) s 0 0))
+               (bad (at tips (fx+ (at s 0) 1))))
+          (case bad
+            (0 (tree-error s tips 0 0 0))
+            (1 "a request pins a block that is not cached")
+            (else "request count drifts")))))
+
+  ;; ---- Radix KV run ----
+
+  ;; First error of a run, and its last state.
+  (struct KvRun (error (? str)) (state (vec i64)))
+
+  ;; End all requests from a slot on.
+  (def- complete-all ((s (!vec i64)) (slot i64) (seed i64) (i i64)) -> (!vec i64)
+    (cond ((fx= slot (max-requests)) s)
+          ((fx< (at s (fx+ (tip-base) slot)) 0) (complete-all s (fx+ slot 1) seed i))
+          (t (let ((next (fx+ i (at s 0)))) (complete-all (kv-complete s slot seed i) (fx+ slot 1) seed next)))))
+
+  ;; Evict node b if it is a leaf, then its parent if that is now one, and so on. Then go on with block next.
+  (def- evict-all ((s (!vec i64)) (b i64) (next i64)) -> (!vec i64)
+    (cond
+      ((and (fx< b (at s 0)) (leaf-p s b))
+       (let ((up (at s (cell s (col-parent) b)))) (evict-all (push-free (kv-evict s b) b) up next)))
+      ((fx>= next (at s 0)) s)
+      (t (evict-all s next (fx+ next 1)))))
+
+  ;; End all requests, wait for all fences and evict the whole tree. Takes linear time.
+  (def kv-drain ((seed i64) (s (!vec i64))) -> (!vec i64)
+    (let* ((step (fx+ (at s (at-step)) 1)) ((s (!vec i64)) (put s (at-step) step))
+           ((s (!vec i64)) (complete-all s 0 seed (fx* step 8192)))
+           ((s (!vec i64)) (put s (at-step) (fx+ step 2)))
+           ((s (!vec i64)) (kv-release s (fx+ step 2))))
+      (evict-all s 0 0)))
+
+  ;; Run the remaining steps and stop at the first error. Then drain, after which every block must be free.
+  (def- kv-loop ((seed i64) (s (!vec i64)) (left i64)) -> KvRun
+    (let ((e (kv-error s)))
+      (cond ((not (null e)) (make-kvrun (cat "step " (str (at s (at-step))) ": " e) s))
+            ((fx> left 0) (kv-loop seed (kv-step seed s) (fx- left 1)))
+            (t (let* (((s (!vec i64)) (kv-drain seed s)) (e (kv-error s)))
+                 (make-kvrun (cond ((not (null e)) (cat "drain: " e))
+                                   ((fx= (at s (at-free)) (at s 0)) nil)
+                                   (t "drain: not all blocks are free"))
+                             s))))))
+
+  ;; Run a number of random steps with n blocks, checking the state after each.
+  (def kv-run ((seed i64) (n i64) (steps i64)) -> KvRun
+    (kv-loop (stream seed 0) (kv-init n) steps))
+
+  ;; ---- Rejection sampling ----
+
+  ;; Speculative sampling of a token: accept drafted token x with probability accept[x], else draw from residual. mass
+  ;; is the probability that the target has in excess of the draft, by which residual was divided.
+  (struct Kernel (accept f64-vec) (residual f64-vec) (mass f64))
+
+  ;; Largest accepted L1 error of an analytic distribution.
+  (defmacro max-l1 () 1.0e-12)
+
+  ;; Absolute value.
+  (def- magnitude ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; True for a number from 0 to hi. Not true for NaN.
+  (def- within ((x f64) (hi f64)) -> bool
+    (and (or (f64> x 0.0) (f64= x 0.0)) (or (f64< x hi) (f64= x hi))))
+
+  ;; Probability of token x under the target in excess of that under the draft.
+  (def- excess ((draft f64-vec) (target f64-vec) (x i64)) -> f64
+    (let ((d (f64- (at target x) (at draft x)))) (if (f64> d 0.0) d 0.0)))
+
+  ;; Sum of the excess of token x and those after it. No term is subtracted from the sum, so nothing cancels.
+  (def- excess-from ((draft f64-vec) (target f64-vec) (x i64) (sum f64)) -> f64
+    (if (fx= x (len target)) sum (excess-from draft target (fx+ x 1) (f64+ sum (excess draft target x)))))
+
+  ;; The same sum in the opposite order, for the checker.
+  (def- excess-down ((draft f64-vec) (target f64-vec) (x i64) (sum f64)) -> f64
+    (if (fx< x 0) sum (excess-down draft target (fx- x 1) (f64+ sum (excess draft target x)))))
+
+  ;; Fill the two vectors of a kernel. min(1, target/draft) needs no division if the target is at least the draft.
+  (def- fill-kernel ((draft f64-vec) (target f64-vec) (mass f64) (x i64)
+                     (accept !f64-vec) (residual !f64-vec)) -> Kernel
+    (if (fx= x (len target)) (make-kernel accept residual mass)
+      (let* ((d (at draft x)) (p (at target x)) (a (if (f64< p d) (f64/ p d) 1.0))
+             (r (if (f64> mass 0.0) (f64/ (excess draft target x) mass) 0.0)))
+        (fill-kernel draft target mass (fx+ x 1) (put accept x a) (put residual x r)))))
+
+  ;; Kernel of Leviathan et al. and Chen et al. for a draft and a target distribution.
+  (def make-sampler ((draft f64-vec) (target f64-vec)) -> Kernel
+    (let ((n (len target)))
+      (fill-kernel draft target (excess-from draft target 0 0.0) 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+
+  ;; Probability that a drafted token is rejected.
+  (def- rejection ((draft f64-vec) (k Kernel) (x i64) (sum f64)) -> f64
+    (if (fx= x (len draft)) sum
+      (rejection draft k (fx+ x 1) (f64+ sum (f64* (at draft x) (f64- 1.0 (at (kernel-accept k) x)))))))
+
+  ;; L1 distance between the output distribution of a kernel and the target.
+  (def- l1-from ((draft f64-vec) (target f64-vec) (k Kernel) (rejected f64) (x i64) (sum f64)) -> f64
+    (if (fx= x (len target)) sum
+      (let ((out (f64+ (f64* (at draft x) (at (kernel-accept k) x))
+                       (f64* rejected (at (kernel-residual k) x)))))
+        (l1-from draft target k rejected (fx+ x 1) (f64+ sum (magnitude (f64- out (at target x))))))))
+
+  ;; The same for all tokens.
+  (def output-error ((draft f64-vec) (target f64-vec) (k Kernel)) -> f64
+    (l1-from draft target k (rejection draft k 0 0.0) 0 0.0))
+
+  ;; Sum of the entries from x on, or NaN if one is not in [0, 1].
+  (def- sum-from ((v f64-vec) (x i64) (sum f64)) -> f64
+    (cond ((fx= x (len v)) sum)
+          ((within (at v x) 1.0) (sum-from v (fx+ x 1) (f64+ sum (at v x))))
+          (t (f64/ 0.0 0.0))))
+
+  ;; Error unless v is a probability distribution.
+  (def- distribution-error ((v f64-vec)) -> (? str)
+    (if (f64< (magnitude (f64- (sum-from v 0 0.0) 1.0)) (max-l1)) nil "not a probability distribution"))
+
+  ;; L1 distance between the residual and the excess divided by its sum.
+  (def- residual-l1 ((draft f64-vec) (target f64-vec) (residual f64-vec) (mass f64) (x i64) (sum f64)) -> f64
+    (if (fx= x (len target)) sum
+      (residual-l1 draft target residual mass (fx+ x 1)
+                   (f64+ sum (magnitude (f64- (at residual x) (f64/ (excess draft target x) mass)))))))
+
+  ;; First violated property of a kernel, or nil.
+  (def kernel-error ((draft f64-vec) (target f64-vec) (k Kernel)) -> (? str)
+    (let ((n (len target)))
+      (cond ((not (and (fx= (len draft) n) (fx= (len (kernel-accept k)) n) (fx= (len (kernel-residual k)) n)))
+             "vectors differ in length")
+            ((or (distribution-error draft) (distribution-error target))
+             "draft or target is not a probability distribution")
+            ((not (f64< (sum-from (kernel-accept k) 0 0.0) (f64 (fx+ n 1)))) "acceptance probability is not in [0, 1]")
+            ((not (f64< (sum-from (kernel-residual k) 0 0.0) 1.5)) "residual entry is not a probability")
+            (t (or (residual-error draft target k (excess-down draft target (fx- n 1) 0.0))
+                   (l1-error draft target k))))))
+
+  ;; Error if the residual or its mass is wrong. All comparisons fail for NaN. Both are compared relative to the exact
+  ;; mass, because the output error alone hides a wrong residual that is rarely used.
+  (def- residual-error ((draft f64-vec) (target f64-vec) (k Kernel) (exact f64)) -> (? str)
+    (let ((residual (kernel-residual k)) (mass (kernel-mass k)))
+      (cond ((f64= exact 0.0)
+             (if (and (f64= mass 0.0) (f64= (sum-from residual 0 0.0) 0.0)) nil
+               "residual is not empty though the draft equals the target"))
+            ((not (f64< (magnitude (f64- (f64/ mass exact) 1.0)) (max-l1))) "residual mass is inexact")
+            ((not (f64< (residual-l1 draft target residual exact 0 0.0) (max-l1))) "residual is not normalized")
+            (t nil))))
+
+  ;; Error if the output distribution is not the target.
+  (def- l1-error ((draft f64-vec) (target f64-vec) (k Kernel)) -> (? str)
+    (let ((l1 (output-error draft target k)))
+      (if (f64< l1 (max-l1)) nil (cat "output differs from the target: L1 = " (str l1)))))
+
+  ;; ---- Rejection sampling: distributions ----
+
+  ;; Distribution that always gives token d, which is the draft of a deterministic proposer.
+  (def point-mass ((n i64) (d i64)) -> f64-vec
+    (let (((v !f64-vec) (f64-vec-make n 0.0))) (put v d 1.0)))
+
+  ;; Distribution with probability p for token d and the rest spread evenly.
+  (def- peak ((n i64) (d i64) (p f64)) -> f64-vec
+    (let (((v !f64-vec) (f64-vec-make n (f64/ (f64- 1.0 p) (f64 (fx- n 1)))))) (put v d p)))
+
+  ;; Draft and target of an extreme case.
+  (struct EdgeCase (label str) (draft f64-vec) (target f64-vec))
+
+  ;; Extreme cases: nearly all, all and none of the probability on the drafted token, equal and disjoint distributions,
+  ;; a residual of a few units in the last place, and one of subnormal numbers.
+  (def edge-cases () -> (list EdgeCase)
+    (let* ((point (point-mass 8 3)) (sharp (peak 8 3 0.999999)) (flat (f64-vec-make 8 0.125))
+           (low (f64-vec-from-list '(0.25 0.25 0.25 0.25 0.0 0.0 0.0 0.0)))
+           (high (f64-vec-from-list '(0.0 0.0 0.0 0.0 0.25 0.25 0.25 0.25))))
+      (list (make-edgecase "p_d = 1 - 1e-6" point sharp)
+            (make-edgecase "p_d = 1" point point)
+            (make-edgecase "p_d = 0" point (peak 8 3 0.0))
+            (make-edgecase "p_d = 1 - 2^-50" point (peak 8 3 (f64- 1.0 8.881784197001252e-16)))
+            (make-edgecase "p_d = 1 and subnormal residual" point (put (f64-vec-make 8 5.0e-324) 3 1.0))
+            (make-edgecase "peaked draft = target" sharp sharp)
+            (make-edgecase "uniform draft = target" flat flat)
+            (make-edgecase "disjoint" low high)
+            (make-edgecase "uniform target, point draft" point flat)
+            (make-edgecase "uniform target, peaked draft" sharp flat)
+            (make-edgecase "peaked target, uniform draft" flat sharp))))
+
+  ;; Put a label before an error.
+  (def- labeled ((label str) (e (? str))) -> (? str)
+    (if (null e) nil (cat label ": " e)))
+
+  ;; First error of the extreme cases, and the number of cases whose check is complete.
+  (struct EdgeRun (error (? str)) (checked i64))
+
+  ;; Check the kernels of extreme cases up to the first wrong one. Only a case that ran here is counted.
+  (def- run-edges ((cases (list EdgeCase)) (checked i64)) -> EdgeRun
+    (if (null cases) (make-edgerun nil checked)
+      (let* ((c (car cases)) (draft (edgecase-draft c)) (target (edgecase-target c))
+             (e (kernel-error draft target (make-sampler draft target))) (done (fx+ checked 1)))
+        (if (null e) (run-edges (cdr cases) done) (make-edgerun (labeled (edgecase-label c) e) done)))))
+
+  ;; First error of n extreme cases. Cases that did not run are an error too.
+  (def- edges-error ((r EdgeRun) (n i64)) -> (? str)
+    (let ((checked (edgerun-checked r)))
+      (cond ((not (null (edgerun-error r))) (edgerun-error r))
+            ((not (fx= checked n)) (cat (str checked) " edge cases ran instead of " (str n)))
+            (t nil))))
+
+  ;; Normal random number with mean 0, from random numbers i and i + 1. The binary32 functions are correctly rounded, so
+  ;; all machines get the same bits.
+  (def- normal ((seed i64) (i i64) (deviation f64)) -> f64
+    (f64* deviation (f64* (f64sqrt (f64* -2.0 (fm/logf (uniform seed i))))
+                          (fm/cosf (f64* 6.283185307179586 (uniform seed (fx+ i 1)))))))
+
+  ;; Random logits from index x on.
+  (def- fill-logits ((v !f64-vec) (seed i64) (i i64) (x i64)) -> !f64-vec
+    (if (fx= x (len v)) v
+      (fill-logits (put v x (normal seed (fx+ i (fx* 2 x)) 2.0)) seed i (fx+ x 1))))
+
+  ;; Largest entry from x on.
+  (def- largest ((v f64-vec) (x i64) (best f64)) -> f64
+    (if (fx= x (len v)) best (largest v (fx+ x 1) (if (f64> (at v x) best) (at v x) best))))
+
+  ;; exp(logit - top) for each logit from x on.
+  (def- fill-weights ((w !f64-vec) (logits f64-vec) (top f64) (x i64)) -> !f64-vec
+    (if (fx= x (len logits)) w
+      (fill-weights (put w x (fm/expf (f64- (at logits x) top))) logits top (fx+ x 1))))
+
+  ;; Weights of logits. The largest weight is 1.
+  (def- weights ((logits f64-vec)) -> f64-vec
+    (fill-weights (f64-vec-make (len logits) 0.0) logits (largest logits 0 (at logits 0)) 0))
+
+  ;; Probability distribution of logits.
+  (def- softmax ((logits f64-vec)) -> f64-vec
+    (let ((w (weights logits))) (f64-vec-scale w (f64/ 1.0 (sum-from w 0 0.0)))))
+
+  ;; First error of the random distributions, largest output error, and the number of trials for each kind of draft.
+  (struct Trials (error (? str)) (worst f64) (point-count i64) (general-count i64))
+
+  ;; Check one kernel and add it to the result so far. The draft itself selects the count, and only a trial that ran
+  ;; here is counted.
+  (def- check-one ((draft f64-vec) (target f64-vec) (r Trials)) -> Trials
+    (let* ((k (make-sampler draft target)) (e (kernel-error draft target k)) (l1 (output-error draft target k))
+           (worst (trials-worst r)) (point (if (f64= (largest draft 0 0.0) 1.0) 1 0)))
+      (make-trials e (if (f64> l1 worst) l1 worst)
+                   (fx+ (trials-point-count r) point) (fx+ (trials-general-count r) (fx- 1 point)))))
+
+  ;; Check trials i to n - 1.
+  (def- trials-from ((seed i64) (i i64) (n i64) (r Trials)) -> Trials
+    (if (fx= i n) r
+      (let* ((base (fx* i 128)) (target (softmax (fill-logits (f64-vec-make 16 0.0) seed base 0)))
+             (draft (softmax (fill-logits (f64-vec-make 16 0.0) seed (fx+ base 32) 0)))
+             (point (check-one (point-mass 16 (below seed (fx+ base 64) 16)) target r))
+             (both (if (null (trials-error point)) (check-one draft target point) point))
+             (e (trials-error both)))
+        (if (null e) (trials-from seed (fx+ i 1) n both)
+          (make-trials (cat "distribution " (str i) ": " e) (trials-worst both)
+                       (trials-point-count both) (trials-general-count both))))))
+
+  ;; Check random targets of 16 tokens, each with a random point mass and with a random distribution as draft.
+  (def random-trials ((seed i64) (n i64)) -> Trials
+    (trials-from (stream seed 1) 0 n (make-trials nil 0.0 0 0)))
+
+  ;; First error of n random trials. Trials that did not run are an error too.
+  (def trial-error ((r Trials) (n i64)) -> (? str)
+    (let ((points (trials-point-count r)) (generals (trials-general-count r)))
+      (cond ((not (null (trials-error r))) (trials-error r))
+            ((not (fx= points n)) (cat (str points) " point-mass trials ran instead of " (str n)))
+            ((not (fx= generals n)) (cat (str generals) " general trials ran instead of " (str n)))
+            (t nil))))
+
+  ;; ---- Rejection sampling: binary32 mass ----
+
+  ;; Weights of a peaked distribution, of which token 0 has all but 7e-7.
+  (def peaked-weights () -> f64-vec
+    (weights (f64-vec-from-list '(20.0 5.5 4.0 3.0 2.0 1.0 0.0 -2.0))))
+
+  ;; Weight of all tokens but d, summed in binary32 like k_spec_verify_accept does.
+  (def direct-mass ((w f64-vec) (d i64)) -> f64
+    (direct-from w d 0 0.0))
+
+  ;; The same for tokens from x on.
+  (def- direct-from ((w f64-vec) (d i64) (x i64) (sum f64)) -> f64
+    (cond ((fx= x (len w)) sum)
+          ((fx= x d) (direct-from w d (fx+ x 1) sum))
+          (t (direct-from w d (fx+ x 1) (f32-round (f64+ sum (f32-round (at w x))))))))
+
+  ;; Exact weight of all tokens but d, up to binary64 rounding.
+  (def- exact-mass ((w f64-vec) (d i64) (x i64) (sum f64)) -> f64
+    (if (fx< x 0) sum (exact-mass w d (fx- x 1) (if (fx= x d) sum (f64+ sum (at w x))))))
+
+  ;; Error if a binary32 mass has a relative error above 1e-6, about 8 roundings. The sum of all weights minus that of d
+  ;; does not pass, because it cancels.
+  (def mass-error ((w f64-vec) (d i64) (mass f64)) -> (? str)
+    (let ((exact (exact-mass w d (fx- (len w) 1) 0.0)))
+      (if (and (f64> exact 0.0) (f64< (magnitude (f64- (f64/ mass exact) 1.0)) 1.0e-6)) nil
+        (cat "binary32 residual mass cancels: " (str mass) " instead of " (str exact)))))
+
+  ;; ---- Rejection sampling: Monte Carlo ----
+
+  ;; Target distribution of the Monte Carlo check.
+  (def mc-target () -> f64-vec
+    (f64-vec-from-list '(0.05 0.10 0.15 0.25 0.30 0.10 0.03 0.02)))
+
+  ;; Token at quantile u of a distribution, never one of probability 0. -1 if all entries are 0.
+  (def- pick ((v f64-vec) (u f64) (x i64) (sum f64) (last i64)) -> i64
+    (if (fx= x (len v)) last
+      (let* ((p (at v x)) (next (f64+ sum p)))
+        (cond ((not (f64> p 0.0)) (pick v u (fx+ x 1) sum last))
+              ((f64< u next) x)
+              (t (pick v u (fx+ x 1) next x))))))
+
+  ;; Count draws i to n - 1. After a cell per token come the accepted draws and those without a token.
+  (def- draw-from ((seed i64) (draft f64-vec) (k Kernel) (i i64) (n i64) (counts (!vec i64))) -> (vec i64)
+    (if (fx= i n) counts
+      (let* ((base (fx* i 4)) (tokens (len draft)) (x (pick draft (uniform seed base) 0 0.0 -1))
+             (accepted (and (fx>= x 0) (f64< (uniform seed (fx+ base 1)) (at (kernel-accept k) x))))
+             (y (if accepted x (pick (kernel-residual k) (uniform seed (fx+ base 2)) 0 0.0 -1))))
+        (draw-from seed draft k (fx+ i 1) n
+                   (then (add (if (fx< y 0) (fx+ tokens 1) y) 1 counts) (add tokens (if accepted 1 0)))))))
+
+  ;; Sample from a kernel with random draws and count the results.
+  (def simulate ((seed i64) (draft f64-vec) (k Kernel) (draws i64)) -> (vec i64)
+    (draw-from seed draft k 0 draws (vec-make (fx+ (len draft) 2) 0)))
+
+  ;; Half the L1 distance between the counts and the target, or NaN if a token of probability 0 was drawn.
+  (def- distance ((target f64-vec) (counts (vec i64)) (draws f64) (x i64) (sum f64)) -> f64
+    (cond ((fx= x (len target)) (f64* 0.5 sum))
+          ((and (fx> (at counts x) 0) (not (f64> (at target x) 0.0))) (f64/ 0.0 0.0))
+          (t (distance target counts draws (fx+ x 1)
+                       (f64+ sum (magnitude (f64- (f64/ (f64 (at counts x)) draws) (at target x))))))))
+
+  ;; Total variation distance of counts from the target.
+  (def- total-variation ((target f64-vec) (counts (vec i64)) (draws i64)) -> f64
+    (distance target counts (f64 draws) 0 0.0))
+
+  ;; Statistical tolerance: 0.015 for 50,000 draws, else in proportion to 1 / sqrt(draws). A correct sampler of
+  ;; mc-target exceeds it with a probability below 1e-4 (McDiarmid).
+  (def- tolerance ((draws i64)) -> f64
+    (f64* 0.015 (f64sqrt (f64/ 50000.0 (f64 draws)))))
+
+  ;; Sum of min(draft, target), the probability that a correct sampler accepts.
+  (def- overlap ((draft f64-vec) (target f64-vec) (x i64) (sum f64)) -> f64
+    (if (fx= x (len target)) sum
+      (overlap draft target (fx+ x 1) (f64+ sum (if (f64< (at draft x) (at target x)) (at draft x) (at target x))))))
+
+  ;; Error unless the counts of the tokens from x to n - 1 are nonnegative and bring total to draws. total stays between
+  ;; 0 and draws, and a count is added only if it fits into the rest, so no sum overflows.
+  (def- conservation-error ((counts (vec i64)) (x i64) (n i64) (total i64) (draws i64)) -> (? str)
+    (if (fx= x n) (if (fx= total draws) nil "sample count does not match draws")
+      (let ((c (at counts x)))
+        (cond ((fx< c 0) "a token count is negative")
+              ((fx> c (fx- draws total)) "sample count does not match draws")
+              (t (conservation-error counts (fx+ x 1) n (fx+ total c) draws))))))
+
+  ;; Error if valid counts do not fit a correct sampler for a draft and a target.
+  (def- statistics-error ((draft f64-vec) (target f64-vec) (counts (vec i64)) (draws i64)) -> (? str)
+    (let ((tol (tolerance draws)) (tv (total-variation target counts draws))
+          (rate (f64/ (f64 (at counts (len target))) (f64 draws))) (expected (overlap draft target 0 0.0)))
+      (cond ((not (f64< tv tol)) (cat "total variation distance is " (str tv)))
+            ((not (f64< (magnitude (f64- rate expected)) tol))
+             (cat "acceptance rate is " (str rate) " instead of " (str expected)))
+            (t nil))))
+
+  ;; First error of the counts of a number of draws. The counts must be valid and add up before any statistics, because
+  ;; one missing or extra draw does not change these, and no draws would make them NaN.
+  (def counts-error ((draft f64-vec) (target f64-vec) (counts (vec i64)) (draws i64)) -> (? str)
+    (let* ((n (len target)) (accepted (at counts n)))
+      (cond ((fx<= draws 0) (cat "number of draws " (str draws) " is not positive"))
+            ((or (fx< accepted 0) (fx> accepted draws))
+             (cat "accepted count " (str accepted) " is not in [0, " (str draws) "]"))
+            ((not (fx= (at counts (fx+ n 1)) 0)) "the sampler drew no token")
+            (t (or (conservation-error counts 0 n 0 draws) (statistics-error draft target counts draws))))))
+
+  ;; ---- Report ----
+
+  ;; Sizes of the checks.
+  (struct Config (steps i64) (blocks i64) (trials i64) (draws i64) (seed i64))
+
+  ;; Outcome with the text for standard output and that for standard error.
+  (struct Report (ok bool) (out str) (err str))
+
+  ;; Sizes that a run without options uses.
+  (def default-config () -> Config
+    (make-config 50000 256 1000 50000 20261218))
+
+  ;; Decimal digits of a nonnegative integer in groups of three.
+  (def- grouped ((n i64)) -> str
+    (if (fx< n 1000) (str n) (cat (grouped (fx/ n 1000)) "," (sub (str (fx+ 1000 (fxmod n 1000))) 1 4))))
+
+  ;; Number of times that each kind of transition ran.
+  (def- coverage ((s (vec i64))) -> str
+    (cat "       " (grouped (at s (at-arrivals))) " arrivals (" (grouped (at s (at-shares))) " shared a prefix), "
+         (grouped (at s (at-allocations))) " allocations, " (grouped (at s (at-commits))) " commits, "
+         (grouped (at s (at-evictions))) " evictions, " (grouped (at s (at-completions))) " completions, "
+         (grouped (at s (at-releases))) " fence releases\n"))
+
+  ;; First part of the report.
+  (def- kv-report ((c Config)) -> Report
+    (let* ((n (config-blocks c)) (r (kv-run (config-seed c) n (config-steps c)))
+           (e (kvrun-error r)) (s (kvrun-state r)))
+      (if (null e)
+        (make-report t (cat "[PASS] Verification 1 (Radix KV 5-State Model): " (grouped (config-steps c))
+                            " randomized ops, 0 conservation violations, 100% block recovery ("
+                            (str (at s (at-free))) "/" (str n) ")\n"
+                            (coverage s)) "")
+        (make-report nil "" (cat "[FAIL] Verification 1 (Radix KV 5-State Model): " e)))))
+
+  ;; Number with 4 decimals or fewer.
+  (def- decimals4 ((x f64)) -> str
+    (str (f64/ (f64-floor (f64+ (f64* x 10000.0) 0.5)) 10000.0)))
+
+  ;; Second part of the report. The Monte Carlo check uses the draft of the engine, a point mass, and a uniform draft.
+  (def- sampling-report ((c Config)) -> Report
+    (let* ((seed (config-seed c)) (draws (config-draws c)) (r (random-trials seed (config-trials c)))
+           (edges (run-edges (edge-cases) 0)) (w (peaked-weights)) (mass (direct-mass w 0)) (target (mc-target))
+           (point (point-mass 8 3)) (flat (f64-vec-make 8 0.125))
+           (counts-point (simulate (stream seed 2) point (make-sampler point target) draws))
+           (counts-flat (simulate (stream seed 3) flat (make-sampler flat target) draws))
+           (e (or (trial-error r (config-trials c)) (edges-error edges (len (edge-cases))) (mass-error w 0 mass)
+                  (labeled "point-mass draft" (counts-error point target counts-point draws))
+                  (labeled "uniform draft" (counts-error flat target counts-flat draws)))))
+      (if (null e)
+        (make-report t (cat "[PASS] Verification 2 (Point-Mass Leviathan/Chen): " (grouped (trials-point-count r))
+                            " point-mass and " (grouped (trials-general-count r)) " general trials, analytic L1_max=" (str (trials-worst r)) ", " (grouped draws) " MC TVD="
+                            (decimals4 (total-variation target counts-point draws)) " (uniform draft "
+                            (decimals4 (total-variation target counts-flat draws)) "), "
+                            (str (edgerun-checked edges)) " edge cases, peaked FP32 direct rem_sum=" (str mass) "\n") "")
+        (make-report nil "" (cat "[FAIL] Verification 2 (Point-Mass Leviathan/Chen): " e)))))
+
+  ;; Run both checks. The second also runs if the first fails.
+  (def verify ((c Config)) -> Report
+    (let* ((a (kv-report c)) (b (sampling-report c)) (ok (and (report-ok a) (report-ok b)))
+           (gap (if (or (report-ok a) (report-ok b)) "" "\n")))
+      (make-report ok
+        (cat "=== AlienServe Host-Math Invariant Checks ===\n" (report-out a) (report-out b)
+             (if ok "=== ALL 2 / 2 VERIFICATION SUITES PASSED ===\n" ""))
+        (cat (report-err a) gap (report-err b)))))
+
+  ;; ---- Command line ----
+
+  ;; Parsed command line.
+  (data Args (Run (config Config)) (Help) (Bad (message str)))
+
+  ;; One-line usage.
+  (def usage-text () -> str
+    "usage: verify_invariants.aln [-h] [--steps N] [--blocks N] [--trials N] [--draws N] [--seed N]")
+
+  ;; Full help.
+  (def help-text () -> str
+    (cat (usage-text) "\n\n"
+         "Check the mathematics of the AlienServe radix KV cache and of its speculative sampling.\n\n"
+         "  -h, --help  show this help and exit\n"
+         "  --steps N   random radix KV operations, 1 to 1000000 (default 50000)\n"
+         "  --blocks N  physical KV blocks, 1 to 4096 (default 256)\n"
+         "  --trials N  random distributions, 1 to 1000000 (default 1000)\n"
+         "  --draws N   Monte Carlo draws, 1000 to 10000000 (default 50000)\n"
+         "  --seed N    random seed, 1 to 1000000000000000000 (default 20261218)\n\n"
+         "Exit status: 0 if all checks pass, 1 if one fails or output cannot be written, 2 for a bad command line.\n"))
+
+  ;; Smallest and largest value of an option, or nil for an unknown one.
+  (def- bounds ((key str)) -> (? (pair i64 i64))
+    (cond ((equal key "--steps") (cons 1 1000000))
+          ((equal key "--blocks") (cons 1 4096))
+          ((equal key "--trials") (cons 1 1000000))
+          ((equal key "--draws") (cons 1000 10000000))
+          ((equal key "--seed") (cons 1 1000000000000000000))
+          (t nil)))
+
+  ;; Value of decimal digits from i on, or -1 if there is another byte or the value exceeds hi. It never overflows.
+  (def- digits ((text str) (i i64) (hi i64) (acc i64)) -> i64
+    (if (fx= i (len text)) acc
+      (let ((d (fx- (byte text i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (fx> acc (fx/ (fx- hi d) 10))) -1
+          (digits text (fx+ i 1) hi (fx+ (fx* acc 10) d))))))
+
+  ;; Value of a key, or its default.
+  (def- setting ((seen (map str i64)) (key str) (default i64)) -> i64
+    (map-get-or seen key default))
+
+  ;; Collect options. A repeated one is an error, and so is any error after --help.
+  (def- options ((args (list str)) (seen (map str i64))) -> Args
+    (if (null args)
+      (let ((c (default-config)))
+        (if (has seen "--help") (Help)
+          (Run (make-config (setting seen "--steps" (config-steps c)) (setting seen "--blocks" (config-blocks c))
+                            (setting seen "--trials" (config-trials c)) (setting seen "--draws" (config-draws c))
+                            (setting seen "--seed" (config-seed c))))))
+      (let* ((arg (car args)) (split (string-find arg "=" 0)) (joined (fx>= split 0))
+             (name (if joined (sub arg 0 split) arg)) (key (if (equal name "-h") "--help" name)) (range (bounds key)))
+        (cond ((has seen key) (Bad (cat "option " key " is repeated")))
+              ((and (equal key "--help") (not joined)) (options (cdr args) (put seen key 1)))
+              ((null range) (Bad (cat "unexpected argument: " arg)))
+              ((and (not joined) (null (cdr args))) (Bad (cat "option " key " needs a value")))
+              (t (let* ((text (if joined (sub arg (fx+ split 1) (len arg)) (car (cdr args))))
+                        (value (if (equal text "") -1 (digits text 0 (cdr range) 0))))
+                   (if (fx< value (car range))
+                     (Bad (cat "option " key " needs an integer from " (str (car range)) " to " (str (cdr range))
+                               ", not '" text "'"))
+                     (options (if joined (cdr args) (cdr (cdr args))) (put seen key value)))))))))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args (list str))) -> Args
+    (options args (map))))
