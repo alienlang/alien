@@ -623,14 +623,10 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     (`12.28 ms`, **1.12x** C11 / **1.88x** OCaml), `Queens` (`6.08 ms`, **1.09x** C11 / **1.37x** Rust /
     **2.57x** OCaml), `DeltaBlue` (`6.12 ms`, **1.04x** C11 / **1.22x** C++ / **1.64x** Rust / **3.18x**
     OCaml), and `Richards` (`3.58 ms`, **1.02x** C11 / **1.04x** C++ / **2.09x** OCaml).
+- **[Cross-language benchmarks](../bench/xlang/README.md):** These historical measurements include process startup and input reads. Both runs predate later library changes and do not measure the current source.
+  - [Core workloads](../bench/xlang/results.json): Alien had the lowest median on all eight. The seven-round run used CPU 36 under high host load.
+  - [Unicode](../bench/xlang/results_unicode.json): Alien led ICU 67.1 on six workloads with a **2.353x** geometric mean. The 11-round run allowed CPUs 0-165 rather than pinning to one CPU.
 - **Irregular pointer-chasing and data-dependent indirect indices:**
-  - **Core & Unicode codecs ([`bench/xlang`](../bench/xlang/README.md), 11 interleaved pinned reps, system
-    `cc` GCC 11.5.0):** **14/14 (100%) #1 clean sweep** across all 8 core codecs (`json` **95.68 ms** =
-    **1.96x** vs Node / **2.12x** vs C, `regex` **3.16 ms** = **3.11x** vs Go, `sha256` **3.79 ms** =
-    **1.31x** vs Go, `hmac` **3.79 ms** = **1.24x** vs Go, `base64` **4.75 ms** = **1.41x** vs C, `deflate`
-    **34.48 ms** = **2.43x** vs Go, `csv` **3.06 ms** = **1.04x** vs C, `url` **6.95 ms** = **1.49x** vs C)
-    and **6/6 (100%) #1** across Unicode vs C `libicu` (`nfc` **1.93x**, `nfc-from-nfd` **1.68x**, `nfd`
-    **1.50x**, `casefold` **1.46x**, `upper` **1.75x**, `graphemes` **6.81x**).
   - **Certified CDCL SAT
     ([`bench/sat`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md)) &
     [`bench/u64`](../bench/u64/README.md):** Identical-search 41-instance CDCL SAT (GCC 15.2.1 refresh on
