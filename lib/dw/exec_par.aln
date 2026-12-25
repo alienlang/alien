@@ -2,11 +2,23 @@
 ;;; Effects: !actors (stock pmap zero-copy read-only borrow for W <= 64 workers).
 ;;; Implements Section 5.4 of docs/ALIEN-DW-DESIGN.md:
 ;;;   - Zone-map pruned & full-inclusion specialized chunks distributed across W workers
-;;;   - Bit-identical T=1 == T=W ascending linear fold for Q1, Q2, Q4 (honoring NULL bitmaps,
-;;;     NaN/total-order semantics, and key/segment bounds identically to serial T=1!)
-;;;   - Exact 2-phase parallel high-cardinality GROUP BY + Top-K (Q3/Q8):
-;;;       Tier 1: L2-resident PerfectHashAggregate when stripe zone maps prove span <= 131072 & 0 NULLs
-;;;       Tier 2: Bounded-load / bounded-probe 2-phase flat HT (graceful fallback to serial RadixHash on overflow!)
+;;; Floating-point contract:
+;;;   - Q1 folds one SafeNeumaier partial per chunk in ascending chunk order at every width.
+;;;   - Q2, Q3 and Q4 reduce over a fixed tree. Chunks split into contiguous logical lanes whose
+;;;     count depends only on the input (chunks, rows, group capacity), never on threads. Each
+;;;     lane is a serial left fold and lane sums are then left-folded in ascending lane order.
+;;;     With strict-float-det, T=1 == T=2 == ... == T=64 bit for bit for every f64 input: NaN,
+;;;     signed zero, infinities and catastrophic cancellation included. Q2 takes no config and
+;;;     always reduces this way.
+;;;   - The tree is not the serial linear fold. When rounding crosses a lane boundary, a strict
+;;;     result may differ from dw-exec-* over the same rows.
+;;;   - Without strict-float-det, Q3 and Q4 at T=1 use the single-table dw-exec-* fast path, and
+;;;     T>1 keeps the lane tree.
+;;;   - Q3 budgets below 1 MiB nursery or 16 MiB query memory use the serial path at every T.
+;;; High-cardinality GROUP BY + Top-K (Q3/Q8):
+;;;   - Tier 1: L2-resident PerfectHashAggregate when zone maps prove span <= 131072, 0 NULLs.
+;;;   - Tier 2: bounded-load flat HTs per lane, merged by home-slot range. Overflow falls back to
+;;;     serial RadixHash, a decision that is also independent of the thread count.
 
 (module dw.exec_par
   (export
@@ -22,39 +34,44 @@
   (import dw.exec_agg :as ea)
   (import dw.exec_join :as ej)
 
-  ;; Non-acyclic, ret-sroa-opaque pair builder guarded by (fx< (len s) 0).
-  (def- (ep-pair a b) ((x a) (y b) (s str)) -> (pair a b)
-    (cond ((fx< (len s) 0) (at (vec (cons x y)) 0)) ((fx< (len s) -1) (ep-pair x y s)) (t (cons x y))))
-
   ;; ---------------------------------------------------------------------------
   ;; 1. Canonical Chunk Slicing & Balanced Worker Ranges (W <= 64)
   ;; ---------------------------------------------------------------------------
 
   ;; Collect chunks of one stripe into acc.
-  (def- collect-chunks-inner ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= ci nc) acc (collect-chunks-inner chs (fx+ ci 1) nc (pvec-push acc (pvec-ref chs ci)))))
+  (def- collect-chunks-inner ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (acc (pvec c/DwChunk)))
+      -> (pvec c/DwChunk)
+    (if (fx>= ci nc) acc (collect-chunks-inner chs (fx+ ci 1) nc
+        (pvec-push acc (pvec-ref chs ci)))))
 
   ;; Collect tagged (chunk . flag) pairs of one stripe into acc.
   (def- collect-tagged-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (flag i64)
-                               (acc (pvec (pair c/DwChunk i64)))) -> (pvec (pair c/DwChunk i64))
+                               (acc (pvec (pair c/DwChunk i64))))
+                                   -> (pvec (pair c/DwChunk i64))
     (if (fx>= ci nc)
       acc
-      (collect-tagged-chunks chs (fx+ ci 1) nc flag (pvec-push acc (cons (pvec-ref chs ci) flag)))))
+      (collect-tagged-chunks chs (fx+ ci 1) nc flag
+                             (pvec-push acc (cons (pvec-ref chs ci) flag)))))
 
   ;; Collect all chunks across all stripes of tbl.
-  (def- all-table-chunks ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (def- all-table-chunks ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (acc (pvec c/DwChunk)))
+      -> (pvec c/DwChunk)
     (if (fx>= si ns)
       acc
       (let ((chs (c/dwstripe-chunks (pvec-ref stripes si))))
-        (all-table-chunks stripes (fx+ si 1) ns (collect-chunks-inner chs 0 (pvec-len chs) acc)))))
+        (all-table-chunks stripes (fx+ si 1) ns (collect-chunks-inner chs 0 (pvec-len chs)
+            acc)))))
 
   ;; True when integer/timestamp zone map proves all rows lie in [lo, hi] with 0 NULLs.
   (def- par-zone-all-in ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
-    (match zm ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn lo) (<= mx hi))) (_ nil)))
+    (match zm ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn lo) (<= mx hi)))
+           (_ nil)))
 
-  ;; Collect Q1 surviving (chunk . flags) pairs across stripes: bit 0 = interior ts, bit 1 = no-nan amt.
+  ;; Collect Q1 surviving (chunk . flags) pairs across stripes: bit 0 = interior ts, bit 1 =
+  ;; no-nan amt.
   (def- q1-surviving-chunks ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                             (ts-c i64) (reg-c i64) (amt-c i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
+                             (ts-c i64) (reg-c i64) (amt-c i64) (t0 i64) (t1 i64) (reg-v i64)
+                             (min-amt f64)
                              (acc (pvec (pair c/DwChunk i64)))) -> (pvec (pair c/DwChunk i64))
     (if (fx>= si ns)
       acc
@@ -63,18 +80,23 @@
              (zt (pvec-ref zms ts-c))
              (za (pvec-ref zms amt-c))
              (keep (and (c/dw-zone-may-match zt (c/ZmBetween) (s/DwValI64 t0) (s/DwValI64 t1))
-                        (c/dw-zone-may-match (pvec-ref zms reg-c) (c/ZmEq) (s/DwValI32 reg-v) (s/DwValNull))
+                        (c/dw-zone-may-match (pvec-ref zms reg-c) (c/ZmEq) (s/DwValI32 reg-v)
+                                             (s/DwValNull))
                         (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 min-amt) (s/DwValNull)))))
         (if keep
           (let* ((chs (c/dwstripe-chunks st))
-                 (fl (fxor (match zt ((c/IntZone mn mx nn nl _) (if (and (fx> nn 0) (fx= nl 0) (>= mn t0) (<= mx t1)) 1 0)) (_ 0))
-                           (match za ((c/FltZone _ _ _ nl nan-c _) (if (and (fx= nl 0) (fx= nan-c 0)) 2 0)) (_ 0)))))
+                 (fl (fxor (match zt ((c/IntZone mn mx nn nl _)
+                   (if (and (fx> nn 0) (fx= nl 0) (>= mn t0) (<= mx t1)) 1 0)) (_ 0))
+                           (match za ((c/FltZone _ _ _ nl nan-c _)
+                                      (if (and (fx= nl 0) (fx= nan-c 0)) 2 0)) (_ 0)))))
             (q1-surviving-chunks stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt
                                  (collect-tagged-chunks chs 0 (pvec-len chs) fl acc)))
-          (q1-surviving-chunks stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt acc)))))
+          (q1-surviving-chunks stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt
+                               acc)))))
 
   ;; Build W balanced [start . end) chunk ranges covering [0..total) in ascending order.
-  (def- make-worker-ranges ((total i64) (w i64) (i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (def- make-worker-ranges ((total i64) (w i64) (i i64) (acc (list (pair i64 i64))))
+      -> (list (pair i64 i64))
     (if (fx>= i w)
       (reverse acc)
       (let* ((lo (fx/ (fx* i total) w))
@@ -83,34 +105,69 @@
           (make-worker-ranges total w (fx+ i 1) (cons (cons lo hi) acc))
           (make-worker-ranges total w (fx+ i 1) acc)))))
 
-  ;; Build W balanced [start . end) chunk ranges into a flat (vec (pair i64 i64)) (zero apply vec!).
-  (def- fill-worker-ranges-vec ((total i64) (w i64) (i i64) (k i64) (dst (!vec (pair i64 i64)))) -> (vec (pair i64 i64))
-    (if (fx>= i w) (if (fx= k w) dst (vec-sub dst 0 k))
-      (let ((lo (fx/ (fx* i total) w)) (hi (fx/ (fx* (fx+ i 1) total) w)))
-        (if (fx< lo hi) (fill-worker-ranges-vec total w (fx+ i 1) (fx+ k 1) (vec-set dst k (cons lo hi)))
-          (fill-worker-ranges-vec total w (fx+ i 1) k dst)))))
-
   ;; Clamp worker thread count to 1..64.
   (def- clamp-workers ((w i64)) -> i64
     (cond ((fx< w 1) 1) ((fx> w 64) 64) (t w)))
+
+  ;; Q2/Q4 lane count, a property of the input and never of the thread budget. Every lane
+  ;; costs one cap-sized partial. Keep that below 1/8 of the surviving rows and 16 MiB total,
+  ;; so high-capacity groupings over few rows stay on one lane.
+  (def- lanes ((nc i64) (rows i64) (cap i64)) -> i64
+    (let* ((n (cond ((fx< nc 32) 8) ((fx< nc 2048) 16) ((fx< nc 4096) 32) (t 64)))
+           (live (fxshl nc 11))
+           (m (fx/ (fx/ (if (fx< rows live) rows live) cap) 8))
+           (mem (fx/ 1048576 cap)) (lim (if (fx< mem m) mem m)))
+      (cond ((fx< lim 1) 1) ((fx< lim n) lim) (t n))))
+
+  ;; Contiguous Q2/Q4 lanes over nc surviving chunks of tbl.
+  (def- lane-ranges ((nc i64) (tbl c/DwTable) (cap i64)) -> (list (pair i64 i64))
+    (make-worker-ranges nc (lanes nc (c/dwtable-total-rows tbl) cap) 0 nil))
+
+  ;; The ok predicate of jobs that cannot fail.
+  (def- (any-ok b) ((_ b)) -> bool t)
+
+  ;; Run n jobs of xs after skipping a prefix, in ascending order. Stop after the first
+  ;; result that fails ok, since the caller then discards the whole phase.
+  (def- (job-run a b) ((f (fn (a) b)) (ok (fn (b) bool)) (xs (list a)) (skip i64) (n i64)
+                       (acc (list b))) -> (list b)
+    (cond ((fx> skip 0) (job-run f ok (cdr xs) (fx- skip 1) n acc))
+          ((fx= n 0) (reverse acc))
+          (t (let ((r (funcall f (car xs))))
+               (job-run f ok (cdr xs) 0 (if (funcall ok r) (fx- n 1) 0) (cons r acc))))))
+
+  ;; Run logical jobs on at most w threads and return results in job order. Each worker
+  ;; takes one contiguous run of jobs, so any lane count needs a single fork-join.
+  (def- (map-jobs a b) ((w i64) (f (fn (a) b)) (ok (fn (b) bool)) (xs (list a)))
+                       -> (list b) (!actors)
+    (let ((n (len xs)))
+      (cond ((or (fx= w 1) (fx<= n 1)) (job-run f ok xs 0 n nil))
+            ((fx<= n w) (pmap f xs))
+            (t (apply append
+                 (pmap (lambda ((g (pair i64 i64))) -> (list b)
+                         (job-run f ok xs (fx+ (car g) 0) (fx- (cdr g) (car g)) nil))
+                       (make-worker-ranges n w 0 nil)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Parallel Q1 (Shares exec_agg Interior/Boundary TwoSum & SafeNeumaier Loops!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Compute per-chunk SafeNeumaier partials for chunks [lo..hi) via shared ea/dw-q1-eval-chunk!
+  ;; Compute per-chunk SafeNeumaier partials for chunks [lo..hi) via shared
+  ;; ea/dw-q1-eval-chunk!
   (def- par-q1-worker-range ((chs (pvec (pair c/DwChunk i64))) (ci i64) (hi i64) (cfg ea/Q1Cfg)
                              (acc (list (tuple i64 s/SafeNeumaier i64))))
                              -> (list (tuple i64 s/SafeNeumaier i64))
     (if (fx>= ci hi)
       (reverse acc)
       (let* ((pr (pvec-ref chs ci)) (fl (cdr pr))
-             (r (ea/dw-q1-eval-chunk (car pr) (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 2) 0)) cfg)))
+             (r (ea/dw-q1-eval-chunk (car pr) (not (fx= (fxand fl 1) 0))
+                                     (not (fx= (fxand fl 2) 0)) cfg)))
         (par-q1-worker-range chs (fx+ ci 1) hi cfg (cons r acc)))))
 
-  ;; Fold per-chunk partials in exact ascending order 0..M-1 (guarantees T=1 == T=W bit-identical!).
+  ;; Fold per-chunk partials in exact ascending order 0..M-1 (guarantees T=1 == T=W
+  ;; bit-identical!).
   (def- fold-q1-partials ((ps (list (tuple i64 s/SafeNeumaier i64)))
-                          (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str)) -> (tuple i64 s/SafeNeumaier i64)
+                          (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str))
+                              -> (tuple i64 s/SafeNeumaier i64)
     (if (null ps)
       (vec cnt sn sq)
       (let* ((p0 (car ps))
@@ -121,14 +178,17 @@
 
   ;; Fold all worker partial lists in ascending worker order 0..W-1.
   (def- fold-q1-workers ((ws (list (list (tuple i64 s/SafeNeumaier i64))))
-                         (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str)) -> (tuple i64 f64 i64)
+                         (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str))
+                             -> (tuple i64 f64 i64)
     (if (null ws)
       (let ((fv (s/dw-sn-finalize sn)))
         (vec cnt (if (null fv) 0.0 fv) sq))
       (let ((r (fold-q1-partials (car ws) cnt sn sq tnm)))
-        (fold-q1-workers (cdr ws) (fx+ (vec-ref r 0) 0) (vec-ref r 1) (fx+ (vec-ref r 2) 0) tnm))))
+        (fold-q1-workers (cdr ws) (fx+ (vec-ref r 0) 0) (vec-ref r 1) (fx+ (vec-ref r 2) 0)
+                         tnm))))
 
-  ;; Execute Q1 across W worker threads via pmap with exact T=1 == T=W ascending fold (delegates w==1 to ea/dw-exec-q1-vectorized).
+  ;; Execute Q1 across W worker threads via pmap with exact T=1 == T=W ascending fold
+  ;; (delegates w==1 to ea/dw-exec-q1-vectorized).
   (def dw-par-q1 ((tbl c/DwTable) (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
                   (t0 i64) (t1 i64) (reg-v i64) (min-amt f64) (threads i64))
                   -> (tuple i64 f64 i64) (!actors)
@@ -136,15 +196,18 @@
       (if (fx= w 1)
         (ea/dw-exec-q1-vectorized tbl ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt)
         (let* ((tnm (s/dwschema-name (c/dwtable-schema tbl)))
-               (chs (q1-surviving-chunks (c/dwtable-stripes tbl) 0 (pvec-len (c/dwtable-stripes tbl))
+               (chs (q1-surviving-chunks (c/dwtable-stripes tbl) 0
+                                         (pvec-len (c/dwtable-stripes tbl))
                                          ts-c reg-c amt-c t0 t1 reg-v min-amt (pvec-empty)))
                (nc (pvec-len chs))
                (fast-min (and (f64= (f64- min-amt min-amt) 0.0) (not (f64= min-amt 0.0))))
                (cfg (ea/make-q1cfg ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min tnm)))
           (if (fx= nc 0)
             (vec 0 0.0 0)
-            (let ((res-lists (pmap (lambda ((rg (pair i64 i64))) -> (list (tuple i64 s/SafeNeumaier i64))
-                                     (par-q1-worker-range chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) cfg nil))
+            (let ((res-lists (pmap (lambda ((rg (pair i64 i64)))
+                -> (list (tuple i64 s/SafeNeumaier i64))
+                                     (par-q1-worker-range chs (fx+ (car rg) 0) (fx+ (cdr rg) 0)
+                                                          cfg nil))
                                    (make-worker-ranges nc w 0 nil))))
               (fold-q1-workers res-lists 0 (s/dw-sn-zero) 0 tnm)))))))
 
@@ -152,7 +215,8 @@
   ;; 3. Parallel Q2 Low-Card DirectArray Group-By (Bounds & NULL-Bitmap Safe!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Merge i64-vec accumulators into affine target vector (PTW-safe, 0 rt_b_i64_vec_ref, 0 bare u64).
+  ;; Merge i64-vec accumulators into affine target vector (PTW-safe, 0 rt_b_i64_vec_ref, 0 bare
+  ;; u64).
   (def- par-merge-i64 ((a !i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) a
       (let ((nv (u64-and (u64+ (i64-vec-ref a i) (i64-vec-ref b i)) 1152921504606846975)))
@@ -160,40 +224,59 @@
 
   ;; Merge f64-vec accumulators into affine target vector.
   (def- par-merge-f64 ((a !f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) a (par-merge-f64 (f64-vec-set a i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) b (fx+ i 1) n)))
+    (if (fx>= i n) a (par-merge-f64
+        (f64-vec-set a i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) b (fx+ i 1) n)))
 
-  ;; Unpack interleaved [cnt0, sum0, ...] f64-vec into i64-vec counts (exact for counts <= 2^52).
-  (def- par-unpack-cnts ((acc f64-vec) (i i64) (cap i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= i cap) out (par-unpack-cnts acc (fx+ i 1) cap (i64-vec-set out i (f64->int (f64-vec-ref acc (fxshl i 1)))))))
+  ;; Unpack interleaved [cnt0, sum0, ...] f64-vec into i64-vec counts (exact for counts <=
+  ;; 2^52).
+  (def- par-unpack-cnts ((acc &f64-vec) (i i64) (cap i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i cap) out (par-unpack-cnts acc (fx+ i 1) cap
+        (i64-vec-set out i (f64->int (f64-vec-ref acc (fxshl i 1)))))))
 
   ;; Unpack interleaved [cnt0, sum0, ...] f64-vec into f64-vec sums.
-  (def- par-unpack-sums ((acc f64-vec) (i i64) (cap i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i cap) out (par-unpack-sums acc (fx+ i 1) cap (f64-vec-set out i (f64-vec-ref acc (fx+ (fxshl i 1) 1))))))
+  (def- par-unpack-sums ((acc &f64-vec) (i i64) (cap i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i cap) out (par-unpack-sums acc (fx+ i 1) cap
+        (f64-vec-set out i (f64-vec-ref acc (fx+ (fxshl i 1) 1))))))
 
-  ;; Fold list of interleaved worker f64-vecs into one affine target f64-vec.
-  (def- fold-inter-workers ((ps (list f64-vec)) (n2 i64) (acc !f64-vec)) -> f64-vec
-    (if (null ps) acc (fold-inter-workers (cdr ps) n2 (par-merge-f64 acc (car ps) 0 n2))))
+  ;; Left-fold lane partials in ascending order.
+  (def- fold-inter ((ps (list f64-vec)) (n i64) (acc !f64-vec)) -> f64-vec
+    (if (null ps) acc (fold-inter (cdr ps) n (par-merge-f64 acc (car ps) 0 n))))
 
-  ;; Collect Q2 chunks tagged with 1 when stripe zone map proves key in [0..cap-1] with 0 NULLs.
+  ;; Q2 and Q4 share the same left fold. Ignore the extra Q4 sink slot. A lone partial already
+  ;; starts from +0.0, so it is its own fold.
+  (def- fold-inter-workers ((ps (list f64-vec)) (cap i64)) -> (pair i64-vec f64-vec)
+    (let* ((n (fxshl cap 1))
+           (acc (if (and ps (null (cdr ps))) (car ps)
+                  (fold-inter ps n (s/dw-make-f64-vec-mut n 0.0)))))
+      (cons (par-unpack-cnts acc 0 cap (i64-vec-make cap 0))
+            (par-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0)))))
+
+  ;; Collect Q2 chunks tagged with 1 when stripe zone map proves key in [0..cap-1] with 0
+  ;; NULLs.
   (def- q2-tagged-chunks ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (cap i64)
                           (acc (pvec (pair c/DwChunk i64)))) -> (pvec (pair c/DwChunk i64))
     (if (fx>= si ns)
       acc
       (let* ((st (pvec-ref stripes si))
              (chs (c/dwstripe-chunks st))
-             (ok (if (par-zone-all-in (pvec-ref (c/dwstripe-zones st) key-c) 0 (fx- cap 1)) 1 0)))
-        (q2-tagged-chunks stripes (fx+ si 1) ns key-c cap (collect-tagged-chunks chs 0 (pvec-len chs) ok acc)))))
+             (ok (if (par-zone-all-in (pvec-ref (c/dwstripe-zones st) key-c) 0 (fx- cap 1)) 1
+                     0)))
+        (q2-tagged-chunks stripes (fx+ si 1) ns key-c cap (collect-tagged-chunks chs 0
+            (pvec-len chs) ok acc)))))
 
-  ;; Pure PTW-eligible single-pass interleaved Q2 worker leaf (5 GPR params, 0 rt_w1d_vec_writable, exact <= 2^52).
+  ;; Pure PTW-eligible single-pass interleaved Q2 worker leaf (5 GPR params, 0
+  ;; rt_w1d_vec_writable, exact <= 2^52).
   (def- pq2-leaf-inter ((kv i32-vec) (av f64-vec) (i i64) (n i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= i n)
       acc
       (let* ((p (fxshl (i32-vec-ref kv i) 1))
              ((a1 !f64-vec) (f64-vec-set acc p (f64+ (f64-vec-ref acc p) 1.0)))
-             ((a2 !f64-vec) (f64-vec-set a1 (fx+ p 1) (f64+ (f64-vec-ref a1 (fx+ p 1)) (f64-vec-ref av i)))))
+             ((a2 !f64-vec) (f64-vec-set a1 (fx+ p 1) (f64+ (f64-vec-ref a1 (fx+ p 1))
+                 (f64-vec-ref av i)))))
         (pq2-leaf-inter kv av (fx+ i 1) n a2))))
 
-  ;; Checked interleaved Q2 worker chunk leaf honoring validity bitmaps AND 0 <= g < cap bounds.
+  ;; Checked interleaved Q2 worker chunk leaf honoring validity bitmaps AND 0 <= g < cap
+  ;; bounds.
   (def- pq2-leaf-chk ((kv i32-vec) (kbm (? i64-vec)) (av f64-vec) (abm (? i64-vec))
                       (i i64) (n i64) (cap i64) (acc !f64-vec)) -> !f64-vec
     (cond
@@ -204,13 +287,16 @@
            (let* ((p (fxshl g 1))
                   (a-add (if (c/dw-valid-get abm i) (f64-vec-ref av i) 0.0))
                   ((a1 !f64-vec) (f64-vec-set acc p (f64+ (f64-vec-ref acc p) 1.0)))
-                  ((a2 !f64-vec) (f64-vec-set a1 (fx+ p 1) (f64+ (f64-vec-ref a1 (fx+ p 1)) a-add))))
+                  ((a2 !f64-vec)
+                   (f64-vec-set a1 (fx+ p 1) (f64+ (f64-vec-ref a1 (fx+ p 1)) a-add))))
              (pq2-leaf-chk kv kbm av abm (fx+ i 1) n cap a2))
            (pq2-leaf-chk kv kbm av abm (fx+ i 1) n cap acc))))
       (t (pq2-leaf-chk kv kbm av abm (fx+ i 1) n cap acc))))
 
-  ;; Worker range driver for Q2 using single interleaved !f64-vec (non-acyclic barrier avoids 2x inlining into pmap!).
-  (def- par-q2-worker-inter ((chs (pvec (pair c/DwChunk i64))) (ci i64) (hi i64) (key-c i64) (amt-c i64) (cap i64)
+  ;; Worker range driver for Q2 using single interleaved !f64-vec (non-acyclic barrier avoids
+  ;; 2x inlining into pmap!).
+  (def- par-q2-worker-inter ((chs (pvec (pair c/DwChunk i64))) (ci i64) (hi i64) (key-c i64)
+                             (amt-c i64) (cap i64)
                              (acc !f64-vec)) -> f64-vec
     (cond
       ((fx< (pvec-len chs) 0) (par-q2-worker-inter chs ci hi key-c amt-c cap acc))
@@ -227,8 +313,9 @@
                                  (pq2-leaf-chk kv kbm av abm 0 nr cap acc))))
          (par-q2-worker-inter chs (fx+ ci 1) hi key-c amt-c cap acc1)))))
 
-  ;; Fold worker DirectArray partials in ascending worker order 0..W-1 into ONE affine pair.
-  (def- fold-q2-workers ((ps (list (pair i64-vec f64-vec))) (cap i64) (tc !i64-vec) (ts !f64-vec))
+  ;; Fold lane DirectArray partials in ascending lane order into ONE affine pair.
+  (def- fold-q2-workers ((ps (list (pair i64-vec f64-vec))) (cap i64) (tc !i64-vec)
+                         (ts !f64-vec))
                         -> (pair i64-vec f64-vec)
     (if (null ps)
       (cons tc ts)
@@ -237,24 +324,31 @@
              ((ts1 !f64-vec) (par-merge-f64 ts (cdr p0) 0 cap)))
         (fold-q2-workers (cdr ps) cap tc1 ts1))))
 
-  ;; Cold single-fn i64 fallback for Q2 when total-rows > 2^52 (merges 4 cold helpers -> -24 B .bss, -2 KB .text!).
-  (def- pq2-i64-run ((chs (pvec (pair c/DwChunk i64))) (ci i64) (nc i64) (key-c i64) (amt-c i64) (cap i64)
-                     (kv i32-vec) (kbm (? i64-vec)) (av f64-vec) (abm (? i64-vec)) (i i64) (n i64)
+  ;; Cold single-fn i64 fallback for Q2 when total-rows > 2^52 (merges 4 cold helpers -> -24 B
+  ;; .bss, -2 KB .text!).
+  (def- pq2-i64-run ((chs (pvec (pair c/DwChunk i64))) (ci i64) (nc i64) (key-c i64)
+                     (amt-c i64) (cap i64)
+                     (kv i32-vec) (kbm (? i64-vec)) (av f64-vec) (abm (? i64-vec)) (i i64)
+                     (n i64)
                      (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx>= i n)
       (if (fx>= ci nc) (cons cnts sums)
-        (let* ((ch (car (pvec-ref chs ci))) (cols (c/dwchunk-cols ch)) (kc (pvec-ref cols key-c)) (ac (pvec-ref cols amt-c))
+        (let* ((ch (car (pvec-ref chs ci))) (cols (c/dwchunk-cols ch))
+               (kc (pvec-ref cols key-c)) (ac (pvec-ref cols amt-c))
                (nkv (match kc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
                (nav (match ac ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
-          (pq2-i64-run chs (fx+ ci 1) nc key-c amt-c cap nkv (c/dw-col-valid kc) nav (c/dw-col-valid ac) 0 (c/dwchunk-rows ch) cnts sums)))
+          (pq2-i64-run chs (fx+ ci 1) nc key-c amt-c cap nkv (c/dw-col-valid kc) nav
+                       (c/dw-col-valid ac) 0 (c/dwchunk-rows ch) cnts sums)))
       (let ((g (if (c/dw-valid-get kbm i) (i32-vec-ref kv i) -1)))
         (if (and (fx>= g 0) (fx< g cap))
           (pq2-i64-run chs ci nc key-c amt-c cap kv kbm av abm (fx+ i 1) n
                        (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1))
-                       (f64-vec-set sums g (f64+ (f64-vec-ref sums g) (if (c/dw-valid-get abm i) (f64-vec-ref av i) 0.0))))
+                       (f64-vec-set sums g (f64+ (f64-vec-ref sums g)
+                         (if (c/dw-valid-get abm i) (f64-vec-ref av i) 0.0))))
           (pq2-i64-run chs ci nc key-c amt-c cap kv kbm av abm (fx+ i 1) n cnts sums)))))
 
-  ;; Private worker for parallel Q2 DirectArray group-by (avoids __fx cloning of public multi-i64 API).
+  ;; Private worker for parallel Q2 DirectArray group-by (avoids __fx cloning of public
+  ;; multi-i64 API).
   (def- par-q2-impl ((tbl c/DwTable) (key-c i64) (amt-c i64) (cap i64) (threads i64))
                    -> (pair i64-vec f64-vec) (!actors)
     (let* ((w (clamp-workers threads))
@@ -263,24 +357,20 @@
            (nc (pvec-len chs))
            (use-f64 (fx<= (c/dwtable-total-rows tbl) 4503599627370496)))
       (cond
-        ((or (fx<= cap 0) (fx= nc 0)) (cons (i64-vec-make (if (fx> cap 0) cap 0) 0) (s/dw-make-f64-vec (if (fx> cap 0) cap 0) 0.0)))
+        ((or (fx<= cap 0) (fx= nc 0)) (cons (i64-vec-make (if (fx> cap 0) cap 0) 0)
+            (s/dw-make-f64-vec (if (fx> cap 0) cap 0) 0.0)))
         ((not use-f64)
-         (pq2-i64-run chs 0 nc key-c amt-c cap (i32-vec-make 0 0) nil (s/dw-make-f64-vec 0 0.0) nil 0 0
+         (pq2-i64-run chs 0 nc key-c amt-c cap (i32-vec-make 0 0) nil (s/dw-make-f64-vec 0 0.0)
+                      nil 0 0
                       (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))
-        ((fx= w 1)
-         (let ((a (par-q2-worker-inter chs 0 nc key-c amt-c cap (s/dw-make-f64-vec-mut (fxshl cap 1) 0.0))))
-           (cons (par-unpack-cnts a 0 cap (i64-vec-make cap 0))
-                 (par-unpack-sums a 0 cap (s/dw-make-f64-vec-mut cap 0.0)))))
         (t
-         (let* ((ranges (make-worker-ranges nc w 0 nil))
-                (n2 (fxshl cap 1))
-                (res-ps (pmap (lambda ((rg (pair i64 i64))) -> f64-vec
-                                (par-q2-worker-inter chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c cap
+         (let* ((n2 (fxshl cap 1))
+                (res-ps (map-jobs w (lambda ((rg (pair i64 i64))) -> f64-vec
+                                (par-q2-worker-inter chs (fx+ (car rg) 0) (fx+ (cdr rg) 0)
+                                                     key-c amt-c cap
                                                      (s/dw-make-f64-vec-mut n2 0.0)))
-                              ranges))
-                (merged (fold-inter-workers res-ps n2 (s/dw-make-f64-vec-mut n2 0.0))))
-           (cons (par-unpack-cnts merged 0 cap (i64-vec-make cap 0))
-                 (par-unpack-sums merged 0 cap (s/dw-make-f64-vec-mut cap 0.0))))))))
+                              any-ok (lane-ranges nc tbl cap))))
+           (fold-inter-workers res-ps cap))))))
 
   ;; Execute Q2 low-card DirectArray group-by across W threads via pmap.
   (def dw-par-q2 ((tbl c/DwTable) (key-c i64) (amt-c i64) (cap i64) (threads i64))
@@ -291,107 +381,89 @@
   ;; 4. Exact 2-Phase Parallel High-Card Group-By + Top-K (Bounded Load & Probes!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Compact non-NULL key rows (0.0 for NULL amt) for nullable Q3 Phase-1 chunks.
-  (def- p3-compact-valid ((ks i64-vec) (kbm (? i64-vec)) (vs f64-vec) (vbm (? i64-vec))
-                          (i i64) (n i64) (ka (list i64)) (va (list f64)) (tnm str)) -> (pair i64-vec f64-vec)
-    (cond
-      ((fx>= i n) (ep-pair (i64-vec-from-list (reverse ka)) (f64-vec-from-list (reverse va)) tnm))
-      ((c/dw-valid-get kbm i)
-       (p3-compact-valid ks kbm vs vbm (fx+ i 1) n (cons (i64-vec-ref ks i) ka)
-                         (cons (if (c/dw-valid-get vbm i) (f64-vec-ref vs i) 0.0) va) tnm))
-      (t (p3-compact-valid ks kbm vs vbm (fx+ i 1) n ka va tnm))))
-
-  ;; Bounded borrowed self-tail linear probe returning empty/matching slot or -1 when probes > mask.
-  (def- p3-probe-slot ((ks &i64-vec) (us &u8-vec) (k i64) (sl i64) (mask i64) (probes i64)) -> i64
+  ;; Bounded borrowed self-tail linear probe returning empty/matching slot or -1 when probes >
+  ;; mask.
+  (def- p3-probe-slot ((ks &i64-vec) (us &u8-vec) (k i64) (sl i64) (mask i64) (probes i64))
+      -> i64
     (cond
       ((fx> probes mask) -1)
       ((fx= (u8-vec-ref us sl) 0) sl)
       ((fx= (i64-vec-ref ks sl) k) sl)
       (t (p3-probe-slot ks us k (fxand (fx+ sl 1) mask) mask (fx+ probes 1)))))
 
-  ;; Phase 1 unified self-tail-recursive chunk+row loop (bounded load/probes -> zero hang hazard!).
-  (def- p3-phase1-row ((seed i64) (chs (pvec c/DwChunk)) (ci i64) (hi i64) (key-c i64) (amt-c i64)
-                       (mask i64) (max-load i64) (tnm str) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
-                       (hkeys !i64-vec) (hsums !f64-vec) (hused !u8-vec) (n-used i64))
-                       -> (tuple i64-vec f64-vec u8-vec bool)
-    (if (fx>= i n)
-      (if (fx>= ci hi) (vec hkeys hsums hused t)
-        (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch))
-               (kc (pvec-ref cols key-c)) (vc (pvec-ref cols amt-c))
-               (kbm (c/dw-col-valid kc)) (vbm (c/dw-col-valid vc))
-               (ok-ty (and (match kc ((c/ChunkI64 _ _) t) (_ nil)) (match vc ((c/ChunkF64 _ _) t) (_ nil))))
-               (ks0 (match kc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-               (vs0 (match vc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-               (nr (if ok-ty (c/dwchunk-rows ch) 0)))
-          (if (and (null kbm) (null vbm))
-            (p3-phase1-row seed chs (fx+ ci 1) hi key-c amt-c mask max-load tnm ks0 vs0 0 nr hkeys hsums hused n-used)
-            (let ((pr (p3-compact-valid ks0 kbm vs0 vbm 0 nr nil nil tnm)))
-              (p3-phase1-row seed chs (fx+ ci 1) hi key-c amt-c mask max-load tnm
-                             (car pr) (cdr pr) 0 (i64-vec-len (car pr)) hkeys hsums hused n-used)))))
-      (let* ((k (i64-vec-ref ks i)) (s0 (fxand (s/dw-fast-hash-i64 seed k) mask)) (u0 (u8-vec-ref hused s0))
-             (sl (if (or (fx= u0 0) (fx= (i64-vec-ref hkeys s0) k)) s0
-                   (p3-probe-slot hkeys hused k (fxand (fx+ s0 1) mask) mask 1))))
-        (cond
-          ((fx< sl 0) (vec hkeys hsums hused nil))
-          ((fx= (u8-vec-ref hused sl) 1)
-           (p3-phase1-row seed chs ci hi key-c amt-c mask max-load tnm ks vs (fx+ i 1) n
-                          hkeys (f64-vec-set hsums sl (f64+ (f64-vec-ref hsums sl) (f64-vec-ref vs i))) hused n-used))
-          ((fx>= n-used max-load) (vec hkeys hsums hused nil))
-          (t (p3-phase1-row seed chs ci hi key-c amt-c mask max-load tnm ks vs (fx+ i 1) n
-                            (i64-vec-set hkeys sl k) (f64-vec-set hsums sl (f64-vec-ref vs i))
-                            (u8-vec-set hused sl 1) (fx+ n-used 1)))))))
-
-  ;; Phase 2 unified self-tail-recursive worker+slot scan merging (hash(k) % W) == part-id into bounded flat HT!
-  (def- p3-p2-scan ((seed i64) (hts (pvec (tuple i64-vec f64-vec u8-vec bool))) (wi i64) (nw i64)
-                    (slots1 i64) (part-id i64) (w-cnt i64) (mask2 i64) (max-load i64)
+  ;; Phase 2 merge of the keys whose Phase-1 home slot is in [lo..hi). Linear probing only
+  ;; moves a key right within its cluster, so each lane needs a scan of [lo..hi) plus the
+  ;; cluster crossing hi. Partitions split the home slots, so each key is merged once per lane.
+  ;; Slots of a cluster that crosses a boundary may be read by both neighbours, and each skips
+  ;; the keys of the other.
+  (def- p3-p2-scan ((seed i64) (hts (pvec (tuple i64-vec f64-vec u8-vec bool))) (wi i64)
+                    (lo i64) (hi i64) (mask1 i64) (mask2 i64) (max-load i64)
                     (sk i64-vec) (ss f64-vec) (su u8-vec) (i i64)
                     (mkeys !i64-vec) (msums !f64-vec) (mused !u8-vec) (n-used i64))
                     -> (tuple i64-vec f64-vec u8-vec bool)
-    (cond
-      ((fx>= i slots1)
-       (if (fx>= wi nw) (vec mkeys msums mused t)
-         (let ((ht (pvec-ref hts wi)))
-           (p3-p2-scan seed hts (fx+ wi 1) nw slots1 part-id w-cnt mask2 max-load
-                       (vec-ref ht 0) (vec-ref ht 1) (vec-ref ht 2) 0 mkeys msums mused n-used))))
-      ((fx= (u8-vec-ref su i) 1)
-       (let* ((k (i64-vec-ref sk i)) (h (s/dw-fast-hash-i64 seed k)))
-         (if (fx= (fxmod h w-cnt) part-id)
-           (let* ((s0 (fxand (fxshr h 20) mask2)) (u0 (u8-vec-ref mused s0)) (v (f64-vec-ref ss i))
-                  (sl (if (or (fx= u0 0) (fx= (i64-vec-ref mkeys s0) k)) s0
-                        (p3-probe-slot mkeys mused k (fxand (fx+ s0 1) mask2) mask2 1))))
-             (cond
-               ((fx< sl 0) (vec mkeys msums mused nil))
-               ((fx= (u8-vec-ref mused sl) 1)
-                (p3-p2-scan seed hts wi nw slots1 part-id w-cnt mask2 max-load sk ss su (fx+ i 1)
-                            mkeys (f64-vec-set msums sl (f64+ (f64-vec-ref msums sl) v)) mused n-used))
-               ((fx>= n-used max-load) (vec mkeys msums mused nil))
-               (t (p3-p2-scan seed hts wi nw slots1 part-id w-cnt mask2 max-load sk ss su (fx+ i 1)
-                              (i64-vec-set mkeys sl k) (f64-vec-set msums sl v) (u8-vec-set mused sl 1) (fx+ n-used 1)))))
-           (p3-p2-scan seed hts wi nw slots1 part-id w-cnt mask2 max-load sk ss su (fx+ i 1) mkeys msums mused n-used))))
-      (t (p3-p2-scan seed hts wi nw slots1 part-id w-cnt mask2 max-load sk ss su (fx+ i 1) mkeys msums mused n-used))))
+    (let ((j (fxand i mask1)))
+      (cond
+        ((or (fx= (u8-vec-ref su j) 0) (fx> i (fx+ lo mask1)))
+         (cond
+           ((fx< i hi)
+            (p3-p2-scan seed hts wi lo hi mask1 mask2 max-load sk ss su (fx+ i 1)
+                        mkeys msums mused n-used))
+           ((fx>= wi (pvec-len hts)) (vec mkeys msums mused t))
+           (t (let ((ht (pvec-ref hts wi)))
+                (p3-p2-scan seed hts (fx+ wi 1) lo hi mask1 mask2 max-load (vec-ref ht 0)
+                            (vec-ref ht 1) (vec-ref ht 2) lo mkeys msums mused n-used)))))
+        (t
+         (let* ((k (i64-vec-ref sk j)) (h (s/dw-fast-hash-i64 seed k)) (home (fxand h mask1)))
+           (if (and (fx>= home lo) (fx< home hi))
+             (let* ((s0 (fxand (fxshr h 20) mask2)) (u0 (u8-vec-ref mused s0))
+                    (v (f64-vec-ref ss j))
+                    (sl (if (or (fx= u0 0) (fx= (i64-vec-ref mkeys s0) k)) s0
+                          (p3-probe-slot mkeys mused k (fxand (fx+ s0 1) mask2) mask2 1))))
+               (cond
+                 ((fx< sl 0) (vec mkeys msums mused nil))
+                 ((fx= (u8-vec-ref mused sl) 1)
+                  (p3-p2-scan seed hts wi lo hi mask1 mask2 max-load sk ss su (fx+ i 1) mkeys
+                              (f64-vec-set msums sl (f64+ (f64-vec-ref msums sl) v)) mused
+                              n-used))
+                 ((fx>= n-used max-load) (vec mkeys msums mused nil))
+                 (t (p3-p2-scan seed hts wi lo hi mask1 mask2 max-load sk ss su (fx+ i 1)
+                                (i64-vec-set mkeys sl k)
+                                ;; -0.0 is the f64+ identity. Adding it quiets a signaling NaN,
+                                ;; matching the one-table form in ea/dw-q3-ht-lanes.
+                                (f64-vec-set msums sl (f64+ (s/dw-f64-neg-zero) v))
+                                (u8-vec-set mused sl 1) (fx+ n-used 1)))))
+             (p3-p2-scan seed hts wi lo hi mask1 mask2 max-load sk ss su (fx+ i 1)
+                         mkeys msums mused n-used)))))))
 
   ;; Collect Phase-1 HT list into pvec, returning nil immediately if any worker overflowed.
-  (def- p3-p1-collect ((xs (list (tuple i64-vec f64-vec u8-vec bool))) (acc (pvec (tuple i64-vec f64-vec u8-vec bool))))
+  (def- p3-p1-collect ((xs (list (tuple i64-vec f64-vec u8-vec bool)))
+                       (acc (pvec (tuple i64-vec f64-vec u8-vec bool))))
                       -> (? (pvec (tuple i64-vec f64-vec u8-vec bool)))
     (cond ((null xs) acc)
           ((not (vec-ref (car xs) 3)) nil)
           (t (p3-p1-collect (cdr xs) (pvec-push acc (car xs))))))
 
-  ;; Flatten Phase-2 (ok . topk-list) pairs, returning (cons nil nil) on any partition overflow.
-  (def- flatten-p2-res ((xs (list (pair bool (list (pair i64 f64))))) (acc (list (pair i64 f64)))) -> (pair bool (list (pair i64 f64)))
+  ;; Flatten Phase-2 (ok . topk-list) pairs, returning (cons nil nil) on any partition
+  ;; overflow.
+  (def- flatten-p2-res ((xs (list (pair bool (list (pair i64 f64)))))
+                        (acc (list (pair i64 f64)))) -> (pair bool (list (pair i64 f64)))
     (cond ((null xs) (cons t acc))
           ((not (car (car xs))) (cons nil nil))
           (t (flatten-p2-res (cdr xs) (append (cdr (car xs)) acc)))))
 
-  ;; Pure PTW-eligible 2x-unrolled Phase-1 positive-only dense leaf for base-k == 0 (0 bare u64, 0 rt_w1d_vec_writable).
-  (def- p3-dense-row0-pos ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
+  ;; Pure PTW-eligible 2x-unrolled Phase-1 positive-only dense leaf for base-k == 0 (0 bare
+  ;; u64, 0 rt_w1d_vec_writable).
+  (def- p3-dense-row0-pos ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec))
+      -> !f64-vec
     (cond
       ((fx<= (fx+ i 2) n)
        (let* ((u0 (u64-and (i64-vec-ref ks i) 1152921504606846975))
               (u1 (u64-and (i64-vec-ref ks (fx+ i 1)) 1152921504606846975))
               (i0 (if (fixnump u0) u0 0)) (i1 (if (fixnump u1) u1 0))
-              ((s1 !f64-vec) (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i))))
-              ((s2 !f64-vec) (f64-vec-set s1 i1 (f64+ (f64-vec-ref s1 i1) (f64-vec-ref vs (fx+ i 1))))))
+              ((s1 !f64-vec)
+               (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i))))
+              ((s2 !f64-vec)
+               (f64-vec-set s1 i1 (f64+ (f64-vec-ref s1 i1) (f64-vec-ref vs (fx+ i 1))))))
          (p3-dense-row0-pos ks vs (fx+ i 2) n s2)))
       ((fx< i n)
        (let* ((u0 (u64-and (i64-vec-ref ks i) 1152921504606846975))
@@ -399,116 +471,113 @@
          (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i)))))
       (t sums)))
 
-  ;; Pure PTW-eligible branchless sink-slot tile & arbitrary base-k leaf (ts=65536, sink at 65536).
-  (def- p3-dense-tile-pos ((tlo i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
+  ;; Pure PTW-eligible branchless leaf for a tile or any other base key. Slot lim is the last
+  ;; slot: the sink when tiled, an ordinary in-range key otherwise.
+  (def- p3-dense-tile-pos ((tlo i64) (lim i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
+                           (sums !f64-vec)) -> !f64-vec
     (if (fx>= i n) sums
       (let* ((u0 (u64-and (u64- (i64-vec-ref ks i) tlo) 1152921504606846975))
-             (d0 (if (fixnump u0) u0 65536)) (i0 (if (fx< d0 65536) d0 65536)))
-        (p3-dense-tile-pos tlo ks vs (fx+ i 1) n (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i)))))))
+             (d0 (if (fixnump u0) u0 lim)) (i0 (if (fx< d0 lim) d0 lim)))
+        (p3-dense-tile-pos tlo lim ks vs (fx+ i 1) n
+          (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i)))))))
 
-  ;; Phase-1 positive-only dense chunk driver calling PTW leaves (tiled via sz==65537 sentinel -> keeps 7 params!).
-  (def- p3-dense-chunks-pos ((chs (pvec c/DwChunk)) (ci i64) (hi i64) (key-c i64) (amt-c i64) (base-k i64)
+  ;; Phase-1 positive-only dense chunk driver calling PTW leaves (tiled via sz==65537 sentinel
+  ;; -> keeps 7 params!).
+  (def- p3-dense-chunks-pos ((chs (vec c/DwChunk)) (ci i64) (hi i64) (key-c i64) (amt-c i64)
+                             (base-k i64)
                              (sums !f64-vec)) -> f64-vec
     (if (fx>= ci hi)
       sums
-      (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch))
+      (let* ((ch (vec-ref chs ci)) (cols (c/dwchunk-cols ch))
              (kc (pvec-ref cols key-c)) (vc (pvec-ref cols amt-c))
-             (ok-ty (and (match kc ((c/ChunkI64 _ _) t) (_ nil)) (match vc ((c/ChunkF64 _ _) t) (_ nil))))
+             (ok-ty (and (match kc ((c/ChunkI64 _ _) t) (_ nil)) (match vc ((c/ChunkF64 _ _) t)
+                 (_ nil))))
              (ks (match kc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
              (vs (match vc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
              (nr (if ok-ty (c/dwchunk-rows ch) 0))
              ((s1 !f64-vec) (if (and (fx= base-k 0) (not (fx= (f64-vec-len sums) 65537)))
                               (p3-dense-row0-pos ks vs 0 nr sums)
-                              (p3-dense-tile-pos base-k ks vs 0 nr sums))))
+                              (p3-dense-tile-pos base-k (fx- (f64-vec-len sums) 1) ks vs 0 nr
+                                                 sums))))
         (p3-dense-chunks-pos chs (fx+ ci 1) hi key-c amt-c base-k s1))))
 
-  ;; Compact 8-worker vector bundle so p3-merge8-pos-scan stays register-friendly.
-  (struct P3Merge8Ctx (s0 f64-vec) (s1 f64-vec) (s2 f64-vec) (s3 f64-vec) (s4 f64-vec) (s5 f64-vec) (s6 f64-vec) (s7 f64-vec))
-
-  ;; Register-resident 8-worker sum skip scan: returns first i in [i..hi) with s0[i]+..+s7[i] > kth, or hi when none.
+  ;; Register-resident 8-worker sum skip scan: returns first i in [i..hi) with s0[i]+..+s7[i] >
+  ;; kth, or hi when none.
   (def- p3-next-gt8 ((s0 f64-vec) (s1 f64-vec) (s2 f64-vec) (s3 f64-vec)
                      (s4 f64-vec) (s5 f64-vec) (s6 f64-vec) (s7 f64-vec)
                      (i i64) (hi i64) (kth f64)) -> i64
     (if (fx>= i hi) hi
-      (let ((sv (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref s0 i) (f64-vec-ref s1 i))
+      (let ((sv
+        (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref s0 i) (f64-vec-ref s1 i))
                                                     (f64-vec-ref s2 i)) (f64-vec-ref s3 i))
                                         (f64-vec-ref s4 i)) (f64-vec-ref s5 i))
                             (f64-vec-ref s6 i)) (f64-vec-ref s7 i))))
         (if (f64> sv kth) i (p3-next-gt8 s0 s1 s2 s3 s4 s5 s6 s7 (fx+ i 1) hi kth)))))
 
-  ;; Fused zero-alloc 8-worker merge + Top-K scan over [i..hi) in exact 0..7 left-to-right f64+ order!
-  (def- p3-merge8-pos-scan ((mctx P3Merge8Ctx) (base-k i64) (i i64) (hi i64) (kl i64) (sz i64) (kth f64)
-                            (tk !i64-vec) (tv !f64-vec)) -> (list (pair i64 f64))
-    (let* ((s0 (p3merge8ctx-s0 mctx)) (s1 (p3merge8ctx-s1 mctx)) (s2 (p3merge8ctx-s2 mctx)) (s3 (p3merge8ctx-s3 mctx))
-           (s4 (p3merge8ctx-s4 mctx)) (s5 (p3merge8ctx-s5 mctx)) (s6 (p3merge8ctx-s6 mctx)) (s7 (p3merge8ctx-s7 mctx))
-           (j (p3-next-gt8 s0 s1 s2 s3 s4 s5 s6 s7 i hi kth)))
-      (if (fx>= j hi) (ea/dw-topk-to-list tk tv 0 sz nil)
-        (let ((sv (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref s0 j) (f64-vec-ref s1 j))
-                                                      (f64-vec-ref s2 j)) (f64-vec-ref s3 j))
-                                          (f64-vec-ref s4 j)) (f64-vec-ref s5 j))
-                              (f64-vec-ref s6 j)) (f64-vec-ref s7 j))))
-          (if (and (fx< sz kl) (not (f64> sv 0.0)))
-            (p3-merge8-pos-scan mctx base-k (fx+ j 1) hi kl sz kth tk tv)
-            (let* ((kv (+ base-k j)) (pos (if (fx< sz kl) sz (fx- kl 1))) (nsz (if (fx< sz kl) (fx+ sz 1) sz))
-                   (dst (ea/dw-topk-pos-find tk tv pos kv sv))
-                   ((tk1 !i64-vec) (ea/dw-topk-shift-i64! tk pos dst kv)) ((tv1 !f64-vec) (ea/dw-topk-shift-f64! tv pos dst sv))
-                   (nkth (if (fx= nsz kl) (f64-vec-ref tv1 (fx- kl 1)) -1.0)))
-              (p3-merge8-pos-scan mctx base-k (fx+ j 1) hi kl nsz nkth tk1 tv1)))))))
+  ;; Sum a candidate's partials in ascending lane order, matching p3-next-gt8.
+  (def- p3-sum-workers-pos ((p1s (vec f64-vec)) (wi i64) (i i64) (acc f64)) -> f64
+    (if (fx> (fx+ wi 4) (vec-len p1s)) acc
+      (p3-sum-workers-pos p1s (fx+ wi 4) i
+        (f64+ (f64+ (f64+ (f64+ acc (f64-vec-ref (vec-ref p1s wi) i))
+                          (f64-vec-ref (vec-ref p1s (fx+ wi 1)) i))
+                    (f64-vec-ref (vec-ref p1s (fx+ wi 2)) i))
+              (f64-vec-ref (vec-ref p1s (fx+ wi 3)) i)))))
 
-  ;; 4x-unrolled flat-vec worker sum at slot i in exact left-to-right order (general nw != 8 fallback).
-  (def- p3-sum-workers-pos ((p1s (vec f64-vec)) (wi i64) (nw i64) (i i64) (acc f64)) -> f64
-    (cond
-      ((fx<= (fx+ wi 4) nw)
-       (p3-sum-workers-pos p1s (fx+ wi 4) nw i
-         (f64+ (f64+ (f64+ (f64+ acc (f64-vec-ref (vec-ref p1s wi) i)) (f64-vec-ref (vec-ref p1s (fx+ wi 1)) i))
-                     (f64-vec-ref (vec-ref p1s (fx+ wi 2)) i)) (f64-vec-ref (vec-ref p1s (fx+ wi 3)) i))))
-      ((fx< wi nw) (p3-sum-workers-pos p1s (fx+ wi 1) nw i (f64+ acc (f64-vec-ref (vec-ref p1s wi) i))))
-      (t acc)))
+  ;; Copy lane partials into a prefilled eight-slot vector.
+  (def- p3-pad-lanes ((ps (vec f64-vec)) (i i64) (dst (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= i (vec-len ps)) dst
+      (p3-pad-lanes ps (fx+ i 1) (vec-set dst i (vec-ref ps i)))))
 
-  ;; Fused zero-alloc general nw-worker merge + Top-K scan over [i..hi).
-  (def- p3-merge-pos-scan-gen ((p1s (vec f64-vec)) (nw i64) (base-k i64) (i i64) (hi i64)
-                               (kl i64) (sz i64) (kth f64) (tk !i64-vec) (tv !f64-vec)) -> (list (pair i64 f64))
-    (if (fx>= i hi) (ea/dw-topk-to-list tk tv 0 sz nil)
-      (let ((sv (p3-sum-workers-pos p1s 0 nw i 0.0)))
-        (if (or (not (f64> sv kth)) (and (fx< sz kl) (not (f64> sv 0.0))))
-          (p3-merge-pos-scan-gen p1s nw base-k (fx+ i 1) hi kl sz kth tk tv)
-          (let* ((kv (+ base-k i)) (pos (if (fx< sz kl) sz (fx- kl 1))) (nsz (if (fx< sz kl) (fx+ sz 1) sz))
-                 (dst (ea/dw-topk-pos-find tk tv pos kv sv))
-                 ((tk1 !i64-vec) (ea/dw-topk-shift-i64! tk pos dst kv)) ((tv1 !f64-vec) (ea/dw-topk-shift-f64! tv pos dst sv))
-                 (nkth (if (fx= nsz kl) (f64-vec-ref tv1 (fx- kl 1)) -1.0)))
-            (p3-merge-pos-scan-gen p1s nw base-k (fx+ i 1) hi kl nsz nkth tk1 tv1))))))
+  ;; Fused merge + Top-K over [lo..hi) of exactly eight partials. The register-resident scan
+  ;; skips noncontenders, so only survivors pay for the ranked insertion.
+  (def- p3-merge-pos-scan ((p1s (vec f64-vec)) (base-k i64) (lo i64) (hi i64)
+                           (kl i64) (sz i64) (kth f64) (tk !i64-vec) (tv !f64-vec))
+                           -> (list (pair i64 f64))
+    (let ((i (p3-next-gt8 (vec-ref p1s 0) (vec-ref p1s 1) (vec-ref p1s 2) (vec-ref p1s 3)
+                          (vec-ref p1s 4) (vec-ref p1s 5) (vec-ref p1s 6) (vec-ref p1s 7)
+                          lo hi kth)))
+      (if (fx>= i hi) (ea/dw-topk-to-list tk tv 0 sz nil)
+        (let* ((sv (p3-sum-workers-pos p1s 0 i 0.0)) (kv (+ base-k i))
+               (pos (if (fx< sz kl) sz (fx- kl 1))) (nsz (if (fx< sz kl) (fx+ sz 1) sz))
+               (dst (ea/dw-topk-pos-find tk tv pos kv sv))
+               ((tk1 !i64-vec) (ea/dw-topk-shift-i64! tk pos dst kv))
+               ((tv1 !f64-vec) (ea/dw-topk-shift-f64! tv pos dst sv))
+               (nkth (if (fx= nsz kl) (f64-vec-ref tv1 (fx- kl 1)) 0.0)))
+          (p3-merge-pos-scan p1s base-k (fx+ i 1) hi kl nsz nkth tk1 tv1)))))
 
   ;; Phase-2 positive-only fused merge + Top-K dispatcher for slice [lo..hi).
-  (def- p3-dense-pos-slice-topn ((p1s (vec f64-vec)) (nw i64) (base-k i64) (lo i64) (hi i64) (k i64))
+  (def- p3-dense-pos-slice-topn ((p1s (vec f64-vec)) (base-k i64) (lo i64) (hi i64) (k i64))
                                 -> (list (pair i64 f64))
-    (let ((n (fx- hi lo)))
-      (if (or (fx<= k 0) (fx<= n 0)) nil
-        (let ((kl (if (fx> k n) n k)))
-          (if (fx= nw 8)
-            (let ((mctx (make-p3merge8ctx (vec-ref p1s 0) (vec-ref p1s 1) (vec-ref p1s 2) (vec-ref p1s 3)
-                                          (vec-ref p1s 4) (vec-ref p1s 5) (vec-ref p1s 6) (vec-ref p1s 7))))
-              (p3-merge8-pos-scan mctx base-k lo hi kl 0 -1.0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))
-            (p3-merge-pos-scan-gen p1s nw base-k lo hi kl 0 -1.0
-                                   (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))))))
+    (let* ((n (fx- hi lo)) (kl (if (fx> k n) n k)))
+      (if (fx<= kl 0) nil
+        (p3-merge-pos-scan p1s base-k lo hi kl 0 0.0 (i64-vec-make kl 0)
+                           (s/dw-make-f64-vec-mut kl 0.0)))))
 
-  ;; Phase-1 dense chunk+row self-tail worker (non-positive fallback; sink at ts when tiled -> zero LOS!).
-  (def- p3-dense-run ((chs (pvec c/DwChunk)) (ci i64) (hi i64) (key-c i64) (amt-c i64) (base-k i64) (ts i64)
-                      (ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
+  ;; Phase-1 dense chunk+row self-tail worker (non-positive fallback; sink at ts when tiled ->
+  ;; zero LOS!).
+  (def- p3-dense-run ((chs (vec c/DwChunk)) (ci i64) (hi i64) (key-c i64) (amt-c i64)
+                      (base-k i64) (ts i64)
+                      (ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec) (seen !u8-vec))
+                          -> (pair f64-vec u8-vec)
     (if (fx>= i n)
       (if (fx>= ci hi) (cons sums seen)
-        (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch))
+        (let* ((ch (vec-ref chs ci)) (cols (c/dwchunk-cols ch))
                (kc (pvec-ref cols key-c)) (vc (pvec-ref cols amt-c))
-               (ok-ty (and (match kc ((c/ChunkI64 _ _) t) (_ nil)) (match vc ((c/ChunkF64 _ _) t) (_ nil))))
+               (ok-ty (and (match kc ((c/ChunkI64 _ _) t) (_ nil))
+                           (match vc ((c/ChunkF64 _ _) t) (_ nil))))
                (nks (match kc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
                (nvs (match vc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
-          (p3-dense-run chs (fx+ ci 1) hi key-c amt-c base-k ts nks nvs 0 (if ok-ty (c/dwchunk-rows ch) 0) sums seen)))
+          (p3-dense-run chs (fx+ ci 1) hi key-c amt-c base-k ts nks nvs 0
+                        (if ok-ty (c/dwchunk-rows ch) 0) sums seen)))
       (let* ((u0 (u64-and (u64- (i64-vec-ref ks i) base-k) 1152921504606846975))
              (d0 (if (fixnump u0) u0 ts)) (idx (if (fx< d0 ts) d0 ts))
-             ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i))))
+             ((s1 !f64-vec)
+              (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i))))
              ((u1 !u8-vec) (u8-vec-set seen idx 1)))
         (p3-dense-run chs ci hi key-c amt-c base-k ts ks vs (fx+ i 1) n s1 u1))))
 
-  ;; Phase-2 dense slice merge over flat (vec (pair f64-vec u8-vec)) (zero intermediate allocs!).
+  ;; Phase-2 dense slice merge over flat (vec (pair f64-vec u8-vec)) (zero intermediate
+  ;; allocs!).
   (def- p3-dense-merge-slice ((p1s (vec (pair f64-vec u8-vec))) (wi i64) (nw i64)
                               (ss f64-vec) (su u8-vec) (lo i64) (i i64) (n i64)
                               (ms !f64-vec) (mu !u8-vec)) -> (pair f64-vec u8-vec)
@@ -519,121 +588,161 @@
       (let ((src-i (fx+ lo i)))
         (if (fx= (u8-vec-ref su src-i) 1)
           (p3-dense-merge-slice p1s wi nw ss su lo (fx+ i 1) n
-                                (f64-vec-set ms i (f64+ (f64-vec-ref ms i) (f64-vec-ref ss src-i)))
+                                (f64-vec-set ms i
+                                             (f64+ (f64-vec-ref ms i) (f64-vec-ref ss src-i)))
                                 (u8-vec-set mu i 1))
           (p3-dense-merge-slice p1s wi nw ss su lo (fx+ i 1) n ms mu)))))
 
   ;; Flatten list of Phase-2 Top-K lists.
-  (def- flatten-kv-lists ((xs (list (list (pair i64 f64)))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (def- flatten-kv-lists ((xs (list (list (pair i64 f64)))) (acc (list (pair i64 f64))))
+      -> (list (pair i64 f64))
     (if (null xs) acc (flatten-kv-lists (cdr xs) (append (car xs) acc))))
 
-  ;; Execute 1..2 <= 65,536-slot positive-only key-range tiles via pmap-vec (8-core rt_w2p_pool_decode_par, zero LOS!).
-  (def- p3-pos-tiles ((chs (pvec c/DwChunk)) (vrgs (vec (pair i64 i64))) (rgs (list (pair i64 i64)))
+  ;; Execute 1..2 <= 65,536-slot positive-only key-range tiles via pmap-vec (8-core
+  ;; rt_w2p_pool_decode_par, zero LOS!). One thread takes a single untiled pass instead.
+  (def- p3-pos-tiles ((chs (vec c/DwChunk)) (vrgs (vec (pair i64 i64)))
+                      (rgs (list (pair i64 i64)))
                       (key-c i64) (amt-c i64) (tlo i64) (rem i64) (tiled bool) (k i64) (w i64)
                       (acc (list (pair i64 f64)))) -> (list (pair i64 f64)) (!actors)
     (if (fx<= rem 0) acc
-      (let* ((ts (if (fx> rem 65536) 65536 rem)) (sz (if tiled 65537 ts))
+      (let* ((ts (if (and tiled (fx> rem 65536)) 65536 rem)) (sz (if tiled 65537 ts))
              (f1 (lambda ((rg (pair i64 i64))) -> f64-vec
-                   (p3-dense-chunks-pos chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c tlo (s/dw-make-f64-vec-mut sz 0.0))))
-             (nw0 (vec-len vrgs))
-             (p1s (if (fx>= nw0 4) (pmap-vec f1 vrgs)
-                    (let ((ls (pmap f1 rgs)))
-                      (cond ((fx= nw0 2) (vec (car ls) (cadr ls)))
-                            ((fx= nw0 3) (vec (car ls) (cadr ls) (car (cddr ls))))
-                            (t (vec (car ls)))))))
+                   (p3-dense-chunks-pos chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c tlo
+                                        (s/dw-make-f64-vec-mut sz 0.0))))
+             (ps (if (null rgs) (pmap-vec f1 vrgs)
+                   (apply vec (map-jobs w f1 any-ok rgs))))
+             ;; Adding +0.0 to a positive sum is exact, so short tables pad with one zero lane.
+             (p1s (if (fx= (vec-len ps) 8) ps
+                    (p3-pad-lanes ps 0 (vec-make 8 (s/dw-make-f64-vec sz 0.0)))))
              (p2 (pmap (lambda ((srg (pair i64 i64))) -> (list (pair i64 f64))
-                         (p3-dense-pos-slice-topn p1s (fx+ (vec-len p1s) 0) tlo (fx+ (car srg) 0) (fx+ (cdr srg) 0) k))
-                       (make-worker-ranges ts w 0 nil))))
-        (p3-pos-tiles chs vrgs rgs key-c amt-c (+ tlo ts) (fx- rem ts) tiled k w (flatten-kv-lists p2 acc)))))
+                         (p3-dense-pos-slice-topn p1s tlo (fx+ (car srg) 0) (fx+ (cdr srg) 0) k))
+                       (make-worker-ranges ts w 0 nil)))
+             (next (flatten-kv-lists p2 acc)))
+        (if (fx= rem ts) next
+          (p3-pos-tiles chs vrgs rgs key-c amt-c (+ tlo ts) (fx- rem ts) tiled k w next)))))
 
   ;; Execute 1..2 <= 65,536-slot general dense key-range tiles via pmap-vec (zero LOS!).
-  (def- p3-gen-tiles ((chs (pvec c/DwChunk)) (vrgs (vec (pair i64 i64))) (rgs (list (pair i64 i64)))
+  (def- p3-gen-tiles ((chs (vec c/DwChunk)) (vrgs (vec (pair i64 i64)))
+                      (rgs (list (pair i64 i64)))
                       (key-c i64) (amt-c i64) (tlo i64) (rem i64) (tiled bool) (k i64) (w i64)
                       (acc (list (pair i64 f64)))) -> (list (pair i64 f64)) (!actors)
     (if (fx<= rem 0) acc
-      (let* ((ts (if (fx> rem 65536) 65536 rem)) (sz (if tiled (fx+ ts 1) ts))
+      (let* ((ts (if (and tiled (fx> rem 65536)) 65536 rem)) (sz (if tiled (fx+ ts 1) ts))
              (f1 (lambda ((rg (pair i64 i64))) -> (pair f64-vec u8-vec)
                    (p3-dense-run chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c tlo ts
                                  (i64-vec-make 0 0) (s/dw-make-f64-vec 0 0.0) 0 0
                                  (s/dw-make-f64-vec-mut sz 0.0) (u8-vec-make sz 0))))
-             (nw0 (vec-len vrgs))
-             (p1s (if (fx>= nw0 4) (pmap-vec f1 vrgs)
-                    (let ((ls (pmap f1 rgs)))
-                      (cond ((fx= nw0 2) (vec (car ls) (cadr ls)))
-                            ((fx= nw0 3) (vec (car ls) (cadr ls) (car (cddr ls))))
-                            (t (vec (car ls)))))))
+             (p1s (if (null rgs) (pmap-vec f1 vrgs)
+                    (apply vec (map-jobs w f1 any-ok rgs))))
              (p2 (pmap (lambda ((srg (pair i64 i64))) -> (list (pair i64 f64))
-                         (let* ((lo (fx+ (car srg) 0)) (hi (fx+ (cdr srg) 0)) (slen (fx- hi lo)) (w0 (vec-ref p1s 0))
-                                (mpr (p3-dense-merge-slice p1s 0 (fx+ (vec-len p1s) 0) (car w0) (cdr w0) lo 0 slen
-                                                           (s/dw-make-f64-vec-mut slen 0.0) (u8-vec-make slen 0))))
+                         (let* ((lo (fx+ (car srg) 0)) (hi (fx+ (cdr srg) 0))
+                                (slen (fx- hi lo)) (w0 (vec-ref p1s 0))
+                                (mpr (p3-dense-merge-slice p1s 0 (fx+ (vec-len p1s) 0) (car w0)
+                                                           (cdr w0) lo 0 slen
+                                                           (s/dw-make-f64-vec-mut slen 0.0)
+                                                           (u8-vec-make slen 0))))
                            (ea/dw-dense-topn-i64-f64 (car mpr) (cdr mpr) (+ tlo lo) 0 slen k)))
-                       (make-worker-ranges ts w 0 nil))))
-        (p3-gen-tiles chs vrgs rgs key-c amt-c (+ tlo ts) (fx- rem ts) tiled k w (flatten-kv-lists p2 acc)))))
+                       (make-worker-ranges ts w 0 nil)))
+             (next (flatten-kv-lists p2 acc)))
+        (if (fx= rem ts) next
+          (p3-gen-tiles chs vrgs rgs key-c amt-c (+ tlo ts) (fx- rem ts) tiled k w next)))))
 
-  ;; Cold Tier-2 flat-HT parallel Q3 runner (kept out of par-q3-impl so pmap lambdas stay compact!).
-  (def- par-q3-tier2 ((sbbf-t i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable) (chs (pvec c/DwChunk))
-                      (nc i64) (key-c i64) (amt-c i64) (k i64) (w i64) (tnm str)) -> (list (pair i64 f64)) (!actors)
+  ;; Q3 lane count, a property of the input and never of the thread budget. Each lane owns a
+  ;; 64K-slot table, so eight lanes bound Phase 1 at 9 MiB and always reach the fused merge.
+  (def- q3-lanes ((rows i64)) -> i64
+    (cond ((fx< rows 32768) 1) ((fx< rows 65536) 2) ((fx< rows 131072) 4) (t 8)))
+
+  ;; Tier-2 on one thread keeps every lane sum in a single table. It stops on exactly the inputs
+  ;; whose lane tables or merge partitions overflow at T > 1, and both then use the serial engine.
+  (def- par-q3-sparse ((sbbf-t i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
+                       (chs (vec c/DwChunk)) (ranges (list (pair i64 i64))) (key-c i64)
+                       (amt-c i64) (k i64) (w i64) (tnm str)) -> (list (pair i64 f64)) (!actors)
+    (if (fx> w 1) (par-q3-tier2 sbbf-t cfg tbl chs ranges key-c amt-c k w tnm)
+      (let ((one (ea/dw-q3-ht-lanes (s/dwexecconfig-hash-seed cfg) chs (len ranges) key-c amt-c
+                                    k)))
+        (if (null one) (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k) one))))
+
+  ;; Cold Tier-2 flat-HT parallel Q3 runner. The local load limit and the repartition
+  ;; overflow decision are independent of w, including the serial radix fallback.
+  (def- par-q3-tier2 ((sbbf-t i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
+                      (chs (vec c/DwChunk))
+                      (ranges (list (pair i64 i64))) (key-c i64) (amt-c i64) (k i64) (w i64)
+                      (tnm str))
+                          -> (list (pair i64 f64)) (!actors)
     (if (fx< (len tnm) 0)
-      (par-q3-tier2 sbbf-t cfg tbl chs nc key-c amt-c k w tnm)
+      (par-q3-tier2 sbbf-t cfg tbl chs ranges key-c amt-c k w tnm)
       (let* ((seed (s/dwexecconfig-hash-seed cfg))
              (slots1 65536)
              (mask1 (fx- slots1 1))
-             (ml1 (fx/ (fx* slots1 7) 10))
              (slots2 32768)
              (mask2 (fx- slots2 1))
              (ml2 (fx/ (fx* slots2 7) 10))
-             (ranges (make-worker-ranges nc w 0 nil))
-             (p1-list (pmap (lambda ((rg (pair i64 i64))) -> (tuple i64-vec f64-vec u8-vec bool)
-                              (p3-phase1-row seed chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c mask1 ml1 tnm
-                                             (i64-vec-make 0 0) (s/dw-make-f64-vec 0 0.0) 0 0
-                                             (i64-vec-make slots1 0) (s/dw-make-f64-vec-mut slots1 0.0)
-                                             (u8-vec-make slots1 0) 0))
+             (p1-list (map-jobs w (lambda ((rg (pair i64 i64)))
+                 -> (tuple i64-vec f64-vec u8-vec bool)
+                              (ea/dw-q3-ht-range seed chs (fx+ (car rg) 0) (fx+ (cdr rg) 0)
+                                                 key-c amt-c slots1 tnm))
+                            (lambda ((r (tuple i64-vec f64-vec u8-vec bool))) -> bool
+                              (vec-ref r 3))
                             ranges))
              (p1-hts (p3-p1-collect p1-list (pvec-empty))))
         (if (null p1-hts)
           (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k)
-          (let* ((nw (pvec-len p1-hts))
-                 (pids (_cu/iota 0 w nil))
-                 (p2-res (pmap (lambda ((pid i64)) -> (pair bool (list (pair i64 f64)))
-                                 (let ((mht (p3-p2-scan seed p1-hts 0 (fx+ nw 0) slots1 (fx+ pid 0) w mask2 ml2
-                                                        (i64-vec-make 0 0) (s/dw-make-f64-vec 0 0.0) (u8-vec-make 0 0) slots1
-                                                        (i64-vec-make slots2 0) (s/dw-make-f64-vec-mut slots2 0.0)
+          (let* ((ht0 (pvec-ref p1-hts 0))
+                 (p2-res (map-jobs w (lambda ((rg (pair i64 i64)))
+                                     -> (pair bool (list (pair i64 f64)))
+                                 (let ((mht (p3-p2-scan seed p1-hts 1 (fx+ (car rg) 0)
+                                                        (fx+ (cdr rg) 0) mask1 mask2 ml2
+                                                        (vec-ref ht0 0) (vec-ref ht0 1)
+                                                        (vec-ref ht0 2) (fx+ (car rg) 0)
+                                                        (i64-vec-make slots2 0)
+                                                        (s/dw-make-f64-vec-mut slots2 0.0)
                                                         (u8-vec-make slots2 0) 0)))
                                    (if (vec-ref mht 3)
-                                     (cons t (ea/dw-ht-topn-i64-f64 (vec-ref mht 0) (vec-ref mht 1) (vec-ref mht 2) slots2 k))
+                                     (cons t (ea/dw-ht-topn-i64-f64 (vec-ref mht 0)
+                                         (vec-ref mht 1) (vec-ref mht 2) slots2 k))
                                      (cons nil nil))))
-                               pids))
+                               (lambda ((r (pair bool (list (pair i64 f64))))) -> bool (car r))
+                               (make-worker-ranges slots1 (len ranges) 0 nil)))
                  (fl (flatten-p2-res p2-res nil)))
             (if (not (car fl))
               (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k)
               (ea/dw-topn-i64-f64 (cdr fl) k)))))))
 
-  ;; Private worker for parallel Q3 high-card GROUP BY + Top-K (avoids __fx cloning of 7-param public def).
+  ;; Assign canonical chunk lanes before dispatching dense or sparse GROUP BY. One lane is the
+  ;; serial left fold. Budgets too small for the lane tables select it at every width too.
   (def- par-q3-impl ((sbbf-t i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
-                     (key-c i64) (amt-c i64) (k i64) (threads i64)) -> (list (pair i64 f64)) (!actors)
-    (let ((w (clamp-workers threads)))
-      (if (fx= w 1)
-        (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k)
-        (let* ((stripes (c/dwtable-stripes tbl)) (ns (pvec-len stripes))
-               (tnm (s/dwschema-name (c/dwtable-schema tbl)))
-               (chs (all-table-chunks stripes 0 ns (pvec-empty))) (nc (pvec-len chs))
-               (bnds (if (fx> ns 0) (ea/dw-q3-dense-bounds stripes 0 ns key-c amt-c nil 0 0 t tnm) (vec 0 0 nil nil))))
-          (cond
-            ((and (fx> nc 0) (vec-ref bnds 2) (vec-ref bnds 3))
+                     (key-c i64) (amt-c i64) (k i64) (threads i64)) -> (list (pair i64 f64))
+                     (!actors)
+    (let* ((w (clamp-workers threads)) (parts (q3-lanes (c/dwtable-total-rows tbl)))
+           (stripes (c/dwtable-stripes tbl)))
+      (cond
+        ((or (fx<= k 0) (fx<= (c/dwtable-total-rows tbl) 0)) nil)
+        ((or (fx= parts 1) (and (fx= w 1) (not (s/dwexecconfig-strict-float-det cfg)))
+             (fx< (s/dwexecconfig-nursery-budget cfg) 1048576)
+             (fx< (s/dwexecconfig-max-mem-bytes cfg) 16777216))
+         (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k))
+        (t
+         (let* ((tnm (s/dwschema-name (c/dwtable-schema tbl)))
+                (chs (ea/dw-q3-chunks stripes)) (nc (vec-len chs))
+                (bnds (ea/dw-q3-dense-bounds stripes 0 (pvec-len stripes) key-c amt-c nil 0 0 t
+                                             tnm))
+                (ranges (make-worker-ranges nc parts 0 nil)))
+           (if (not (vec-ref bnds 2))
+             (par-q3-sparse sbbf-t cfg tbl chs ranges key-c amt-c k w tnm)
              (let* ((mn (vec-ref bnds 0)) (span (fx+ (- (vec-ref bnds 1) mn) 1))
-                    (vrgs (fill-worker-ranges-vec nc w 0 0 (vec-make w (cons 0 0))))
-                    (rgs (if (fx>= (vec-len vrgs) 4) nil (make-worker-ranges nc w 0 nil))))
-               (ea/dw-topn-i64-f64 (p3-pos-tiles chs vrgs rgs key-c amt-c mn span (fx> span 65536) k w nil) k)))
-            ((and (fx> nc 0) (vec-ref bnds 2))
-             (let* ((mn (vec-ref bnds 0)) (span (fx+ (- (vec-ref bnds 1) mn) 1))
-                    (vrgs (fill-worker-ranges-vec nc w 0 0 (vec-make w (cons 0 0))))
-                    (rgs (if (fx>= (vec-len vrgs) 4) nil (make-worker-ranges nc w 0 nil))))
-               (ea/dw-topn-i64-f64 (p3-gen-tiles chs vrgs rgs key-c amt-c mn span (fx> span 65536) k w nil) k)))
-            (t (par-q3-tier2 sbbf-t cfg tbl chs nc key-c amt-c k w tnm)))))))
+                    (tiled (and (fx> span 65536) (fx> w 1)))
+                    (n (len ranges))
+                    (rgs (if (and (fx>= n 4) (fx<= n w)) nil ranges))
+                    (vrgs (if (null rgs) (apply vec ranges) (vec)))
+                    (tops (if (vec-ref bnds 3)
+                            (p3-pos-tiles chs vrgs rgs key-c amt-c mn span tiled k w nil)
+                            (p3-gen-tiles chs vrgs rgs key-c amt-c mn span tiled k w nil))))
+               (ea/dw-topn-i64-f64 tops k))))))))
 
   ;; Execute exact 2-phase parallel Q3 high-card GROUP BY + Top-K across W threads!
   (def dw-par-q3-topn ((sbbf-t i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
-                       (key-c i64) (amt-c i64) (k i64) (threads i64)) -> (list (pair i64 f64)) (!actors)
+                       (key-c i64) (amt-c i64) (k i64) (threads i64)) -> (list (pair i64 f64))
+                       (!actors)
     (par-q3-impl sbbf-t cfg tbl key-c amt-c k threads))
 
   ;; ---------------------------------------------------------------------------
@@ -641,80 +750,97 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Bundled cold parallel Q4 fallback parameters (avoids 16-arg __fx clone of par-q4-slow).
-  (struct ParQ4Args (cfg s/DwExecConfig) (events c/DwTable) (u-chs (pvec c/DwChunk)) (bnds (tuple i64 i64 bool))
-                    (n-qual i64) (e-ts i64) (e-uid i64) (e-amt i64) (u-uid i64) (u-seg i64) (u-tier i64)
+  (struct ParQ4Args (cfg s/DwExecConfig) (events c/DwTable) (u-chs (pvec c/DwChunk))
+          (bnds (tuple i64 i64 bool))
+                    (n-qual i64) (e-ts i64) (e-uid i64) (e-amt i64) (u-uid i64) (u-seg i64)
+                    (u-tier i64)
                     (min-tier i64) (t0 i64) (seg-cap i64) (w i64))
 
-  ;; Cold parallel Q4 fallback for seg-cap > 255 or sparse HT (w >= 2; w == 1 delegates to exec_join).
+  ;; Cold Q4 fallback for seg-cap > 255 or sparse HT. Use the same lanes as u8.
   (def- par-q4-slow ((a ParQ4Args)) -> (pair i64-vec f64-vec) (!actors)
     (let* ((events (parq4args-events a)) (u-chs (parq4args-u-chs a)) (bnds (parq4args-bnds a))
            (e-ts (parq4args-e-ts a)) (e-uid (parq4args-e-uid a)) (e-amt (parq4args-e-amt a))
-           (u-uid (parq4args-u-uid a)) (u-seg (parq4args-u-seg a)) (u-tier (parq4args-u-tier a))
-           (min-tier (parq4args-min-tier a)) (t0 (parq4args-t0 a)) (seg-cap (parq4args-seg-cap a)) (w (parq4args-w a)))
+           (u-uid (parq4args-u-uid a)) (u-seg (parq4args-u-seg a))
+           (u-tier (parq4args-u-tier a))
+           (min-tier (parq4args-min-tier a)) (t0 (parq4args-t0 a))
+           (seg-cap (parq4args-seg-cap a)) (w (parq4args-w a)))
       (if (vec-ref bnds 2)
         (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (- hi base) 1))
-               (lut (ej/dw-q4-dense-build-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier base seg-cap (i32-vec-make span -1)))
+               (lut (ej/dw-q4-dense-build-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier
+                   min-tier base seg-cap (i32-vec-make span -1)))
                (echs (ej/dw-q4-surviving (c/dwtable-stripes events) e-ts e-uid t0 base hi))
-               (nc (pvec-len echs)))
-          (if (fx= nc 0)
-            (cons (i64-vec-make seg-cap 0) (s/dw-make-f64-vec seg-cap 0.0))
-            (let ((res-ps (pmap (lambda ((rg (pair i64 i64))) -> (pair i64-vec f64-vec)
-                                  (ej/dw-q4-i32-range lut base hi echs (fx+ (car rg) 0) (fx+ (cdr rg) 0) e-ts e-uid e-amt t0
-                                                      (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))
-                                (make-worker-ranges nc w 0 nil))))
-              (fold-q2-workers res-ps seg-cap (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))))
-        (let* ((n-qual (parq4args-n-qual a)) (ht-sz (_cu/next-pow2-2 (fx* (if (fx< n-qual 32) 32 n-qual) 2) 64))
+               (nc (pvec-len echs))
+               (probe (lambda ((rg (pair i64 i64))) -> (pair i64-vec f64-vec)
+                        (ej/dw-q4-i32-range lut base hi echs (fx+ (car rg) 0) (fx+ (cdr rg) 0)
+                                            e-ts e-uid e-amt t0 (i64-vec-make seg-cap 0)
+                                            (s/dw-make-f64-vec-mut seg-cap 0.0))))
+               (ps (map-jobs w probe any-ok (lane-ranges nc events seg-cap))))
+          (fold-q2-workers ps seg-cap (i64-vec-make seg-cap 0)
+                           (s/dw-make-f64-vec-mut seg-cap 0.0)))
+        (let* ((n-qual (parq4args-n-qual a))
+               (ht-sz (_cu/next-pow2-2 (fx* (if (fx< n-qual 32) 32 n-qual) 2) 64))
                (mask (fx- ht-sz 1)) (seed (s/dwexecconfig-hash-seed (parq4args-cfg a)))
-               (built (ej/dw-q4-build-all seed u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier mask
-                                          (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0) (u8-vec-make ht-sz 0) 0 0 0))
-               (echs (ej/dw-q4-surviving (c/dwtable-stripes events) e-ts e-uid t0 (vec-ref built 3) (vec-ref built 4)))
-               (nc (pvec-len echs)))
-          (if (fx= nc 0)
-            (cons (i64-vec-make seg-cap 0) (s/dw-make-f64-vec seg-cap 0.0))
-            (let ((res-ps (pmap (lambda ((rg (pair i64 i64))) -> (pair i64-vec f64-vec)
-                                  (ej/dw-q4-ht-range seed (vec-ref built 0) (vec-ref built 1) (vec-ref built 2) mask
-                                                     echs (fx+ (car rg) 0) (fx+ (cdr rg) 0) e-ts e-uid e-amt t0 seg-cap
-                                                     (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))
-                                (make-worker-ranges nc w 0 nil))))
-              (fold-q2-workers res-ps seg-cap (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0))))))))
+               (built (ej/dw-q4-build-all seed u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier
+                                          min-tier mask
+                                          (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0)
+                                          (u8-vec-make ht-sz 0) 0 0 0))
+               (echs (ej/dw-q4-surviving (c/dwtable-stripes events) e-ts e-uid t0
+                                         (vec-ref built 3) (vec-ref built 4)))
+               (nc (pvec-len echs))
+               (probe (lambda ((rg (pair i64 i64))) -> (pair i64-vec f64-vec)
+                        (ej/dw-q4-ht-range seed (vec-ref built 0) (vec-ref built 1)
+                                           (vec-ref built 2) mask echs (fx+ (car rg) 0)
+                                           (fx+ (cdr rg) 0) e-ts e-uid e-amt t0 seg-cap
+                                           (i64-vec-make seg-cap 0)
+                                           (s/dw-make-f64-vec-mut seg-cap 0.0))))
+               (ps (map-jobs w probe any-ok (lane-ranges nc events seg-cap))))
+          (fold-q2-workers ps seg-cap (i64-vec-make seg-cap 0)
+                           (s/dw-make-f64-vec-mut seg-cap 0.0))))))
 
-  ;; Private worker for parallel Q4 star-schema hash join (delegates w==1 and all 3 probe engines to dw.exec_join!).
-  (def- par-q4-impl ((_sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable) (users c/DwTable)
-                     (e-ts i64) (e-uid i64) (e-amt i64)
-                     (u-uid i64) (u-seg i64) (u-tier i64)
-                     (min-tier i64) (t0 i64) (seg-cap i64) (threads i64)) -> (pair i64-vec f64-vec) (!actors)
-    (let ((w (clamp-workers threads)))
-      (if (fx= w 1)
-        (ej/dw-exec-q4-star-join _sbbf-t cfg events users e-ts e-uid e-amt u-uid u-seg u-tier min-tier t0 seg-cap)
-        (let* ((tnm (s/dwschema-name (c/dwtable-schema events)))
-               (ust (c/dwtable-stripes users))
-               (u-chs (all-table-chunks ust 0 (pvec-len ust) (pvec-empty)))
-               (bnds (if (fx<= seg-cap 0) (vec 0 0 nil) (ej/dw-q4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0 tnm)))
-               (n-qual (if (vec-ref bnds 2) 1 (ej/dw-q4-count-qual-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0))))
-          (cond
-            ((or (fx= n-qual 0) (fx<= seg-cap 0))
-             (cons (i64-vec-make (if (fx> seg-cap 0) seg-cap 0) 0) (s/dw-make-f64-vec (if (fx> seg-cap 0) seg-cap 0) 0.0)))
-            ((and (vec-ref bnds 2) (fx<= seg-cap 255) (fx<= (c/dwtable-total-rows events) 4503599627370496))
-             (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (- hi base) 1))
-                    (lut (ej/dw-q4-dense-build-u8-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier base seg-cap
-                                                      (u8-vec-make span seg-cap)))
-                    (echs (ej/dw-q4-surviving (c/dwtable-stripes events) e-ts e-uid t0 base hi))
-                    (nc (pvec-len echs)) (n2 (fxshl (fx+ seg-cap 1) 1)))
-               (if (fx= nc 0)
-                 (cons (i64-vec-make seg-cap 0) (s/dw-make-f64-vec seg-cap 0.0))
-                 (let* ((res-ps (pmap (lambda ((rg (pair i64 i64))) -> f64-vec
-                                        (ej/dw-q4-u8-range lut base hi seg-cap echs (fx+ (car rg) 0) (fx+ (cdr rg) 0)
-                                                           e-ts e-uid e-amt t0 (s/dw-make-f64-vec-mut n2 0.0)))
-                                      (make-worker-ranges nc w 0 nil)))
-                        (merged (fold-inter-workers res-ps (fxshl seg-cap 1) (s/dw-make-f64-vec-mut (fxshl seg-cap 1) 0.0))))
-                   (cons (par-unpack-cnts merged 0 seg-cap (i64-vec-make seg-cap 0))
-                         (par-unpack-sums merged 0 seg-cap (s/dw-make-f64-vec-mut seg-cap 0.0)))))))
-            (t (par-q4-slow (make-parq4args cfg events u-chs bnds n-qual e-ts e-uid e-amt u-uid u-seg u-tier min-tier t0 seg-cap w))))))))
+  ;; All strict Q4 calls share probe boundaries, including single-threaded scans.
+  (def- par-q4-impl ((cfg s/DwExecConfig) (events c/DwTable) (users c/DwTable)
+                     (e-ts i64) (e-uid i64) (e-amt i64) (u-uid i64) (u-seg i64) (u-tier i64)
+                     (min-tier i64) (t0 i64) (seg-cap i64) (threads i64))
+                     -> (pair i64-vec f64-vec) (!actors)
+    (let* ((w (clamp-workers threads))
+           (tnm (s/dwschema-name (c/dwtable-schema events)))
+           (ust (c/dwtable-stripes users))
+           (u-chs (all-table-chunks ust 0 (pvec-len ust) (pvec-empty)))
+           (bnds (if (fx<= seg-cap 0) (vec 0 0 nil)
+                   (ej/dw-q4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0 tnm)))
+           (n-qual (if (vec-ref bnds 2) 1
+                     (ej/dw-q4-count-qual-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier
+                                              min-tier 0))))
+      (cond
+        ((or (fx= n-qual 0) (fx<= seg-cap 0))
+         (let ((cap (if (fx> seg-cap 0) seg-cap 0)))
+           (cons (i64-vec-make cap 0) (s/dw-make-f64-vec cap 0.0))))
+        ((and (vec-ref bnds 2) (fx<= seg-cap 255)
+              (fx<= (c/dwtable-total-rows events) 4503599627370496))
+         (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (- hi base) 1))
+                (lut (ej/dw-q4-dense-build-u8-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier
+                                                  min-tier base seg-cap
+                                                  (u8-vec-make span seg-cap)))
+                (echs (ej/dw-q4-surviving (c/dwtable-stripes events) e-ts e-uid t0 base hi))
+                (nc (pvec-len echs)) (n2 (fxshl (fx+ seg-cap 1) 1))
+                (probe (lambda ((rg (pair i64 i64))) -> f64-vec
+                         (ej/dw-q4-u8-range lut base hi seg-cap echs (fx+ (car rg) 0)
+                                            (fx+ (cdr rg) 0) e-ts e-uid e-amt t0
+                                            (s/dw-make-f64-vec-mut n2 0.0))))
+                (ps (map-jobs w probe any-ok (lane-ranges nc events seg-cap))))
+           (fold-inter-workers ps seg-cap)))
+        (t (par-q4-slow (make-parq4args cfg events u-chs bnds n-qual e-ts e-uid e-amt u-uid
+                                        u-seg u-tier min-tier t0 seg-cap w))))))
 
   ;; Execute Q4 star-schema hash join across W worker threads via pmap!
-  (def dw-par-q4-star-join ((_sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable) (users c/DwTable)
+  (def dw-par-q4-star-join ((_sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable)
+                            (users c/DwTable)
                             (e-ts i64) (e-uid i64) (e-amt i64)
                             (u-uid i64) (u-seg i64) (u-tier i64)
                             (min-tier i64) (t0 i64) (seg-cap i64) (threads i64))
                             -> (pair i64-vec f64-vec) (!actors)
-    (par-q4-impl _sbbf-t cfg events users e-ts e-uid e-amt u-uid u-seg u-tier min-tier t0 seg-cap threads)))
+    (if (and (fx<= threads 1) (not (s/dwexecconfig-strict-float-det cfg)))
+      (ej/dw-exec-q4-star-join _sbbf-t cfg events users e-ts e-uid e-amt u-uid u-seg u-tier
+                               min-tier t0 seg-cap)
+      (par-q4-impl cfg events users e-ts e-uid e-amt u-uid u-seg u-tier min-tier t0
+                   seg-cap threads))))

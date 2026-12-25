@@ -447,14 +447,35 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
 
 - **Deterministic Parity and Width-Independent Float Reduction (`[existing]` `dw_par_q3_test`;
   `[extend]` W1/W3):**
-  - Current gap: `lib/dw/exec_par.aln` partitions Q3 (and Q2/Q4 sums) by requested worker count
-    `w`, so binary64 rounding varies across `T=1/2/4/8/16` (witnesses: `((2^53 + 1) + 1) !=
-    2^53 + (1 + 1)` and `1e16, 1, -1e16, 1`), and Wave-249B tile loops (`p3-pos-tiles` /
-    `p3-gen-tiles`) overflow `i64` at max key `2^60 - 1` when `w > 1`.
-  - Fix scheduled in Wave W1/W3: fix terminal tile overflow and make `strict-float-det` Q2/Q3/Q4
-    reductions width-independent (fixed logical chunk/morsel tree independent of `w`), passing
-    exact bit-for-bit parity across `T=1, 2, 4, 8, 16` via explicit `threads`/`nw` arguments
-    (not `ALIEN_PAR_WORKERS`).
+  - Contract: `dw-par-q2`, `dw-par-q3-topn` and `dw-par-q4-star-join` reduce over a fixed
+    tree. Contiguous chunk ranges form logical lanes, and the lane count depends only on the
+    input (chunks, rows, group capacity), never on `threads`. Each lane is a serial left fold.
+    Lane sums are left-folded in ascending lane order.
+  - With `strict-float-det`, results at `T=1, 2, 3, 4, 8, 16, 64` are bit-for-bit identical for
+    every `f64` input, including `NaN`, signed zero, infinities and catastrophic cancellation.
+    `dw-par-q2` takes no config and always follows the tree.
+  - The tree is not the serial linear fold: `((2^53 + 1) + 1) != 2^53 + (1 + 1)`. When rounding
+    crosses a lane boundary, a strict result may differ from `dw-exec-*` over the same rows.
+    Without `strict-float-det`, Q3 and Q4 at `T=1` take the single-table `dw-exec-*` fast path
+    while `T > 1` keeps the tree.
+  - Overflow fallback, tile layout and memory-budget routing never depend on `threads` in a way
+    that changes values. Q3 uses at most eight lanes, which bounds Phase 1 at 9 MiB of tables.
+    At `T=1`, sparse Q3 counts distinct keys per lane and per merge partition in its one table, so
+    it takes the serial fallback on exactly the inputs that overflow at `T > 1`.
+  - Known costs of the fixed tree in Q3:
+    - Eight lanes do not divide evenly over 5 to 7 threads. Some worker always runs two lanes, so
+      these widths run at about the speed of `T=4`. Use 4, 8 or more threads.
+    - Strict `T=1` folds each key once per lane. Sparse input with few rows per key pays most: 42K
+      keys over 1M rows take about 1.7x the serial fold, and 1.2x over 8.4M rows.
+      Random key order costs more than sequential order, because each lane revisits keys in
+      scattered table slots.
+    - An overflow that only shows in the last chunks costs one wasted scan before the serial
+      fallback, at every width. Set `strict-float-det` off when `T=1` speed matters more than
+      matching other widths.
+  - Fixed: the final `p3-pos-tiles` / `p3-gen-tiles` tile no longer overflows `i64` at max key
+    `2^60 - 1`. `dw_par_q3_test` places cancellation terms in different lanes and checks that
+    neither the linear fold nor the reversed lane order gives the same sums. It passes explicit
+    `threads` arguments (not `ALIEN_PAR_WORKERS`).
   - Test NaN canonicalization, `-0.0` vs `+0.0`, NULL handling, negative/extreme `i64` keys,
     `65,536`-slot and `131,070+` LOS tile boundaries, empty/1-row partitions, and deterministic
     Top-N tie-breaking independently.

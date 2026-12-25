@@ -16,6 +16,9 @@
     Q1Cfg make-q1cfg
     dw-q1-eval-chunk
     dw-q3-dense-bounds
+    dw-q3-chunks
+    dw-q3-ht-range
+    dw-q3-ht-lanes
     dw-exec-q1-vectorized
     dw-exec-q2-direct-i32
     dw-exec-q5-dict-prefix-group
@@ -940,13 +943,13 @@
     (ht-insert-all-lp tbl seed shift pcs ci nc (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
                       mask max-load keys cnts sums used n-used tnm))
 
-  ;; Non-inlined HT drain emitter using (pair i64-vec f64-vec) (0 struct .bss, 0 LICM fallbacks!).
+  ;; Non-inlined HT drain emitter using (pair i64-vec f64-vec) (0 struct .bss, 0 LICM fallbacks!). Any nonzero tag is used.
   (def- ht-drain-emit ((kv (pair i64-vec f64-vec)) (i i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (fx< i 0) (ht-drain-emit kv 0 acc) (cons (cons (i64-vec-ref (car kv) i) (f64-vec-ref (cdr kv) i)) acc)))
   (def- ht-drain-lp ((kv (pair i64-vec f64-vec)) (used u8-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
                     -> (list (pair i64 f64))
-    (cond ((fx>= i n) acc) ((fx= (u8-vec-ref used i) 1) (ht-drain-lp kv used (fx+ i 1) n (ht-drain-emit kv i acc)))
-          (t (ht-drain-lp kv used (fx+ i 1) n acc))))
+    (cond ((fx>= i n) acc) ((fx= (u8-vec-ref used i) 0) (ht-drain-lp kv used (fx+ i 1) n acc))
+          (t (ht-drain-lp kv used (fx+ i 1) n (ht-drain-emit kv i acc)))))
   (def- ht-drain-loop ((keys i64-vec) (sums f64-vec) (used u8-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
                       -> (list (pair i64 f64)) (ht-drain-lp (cons keys sums) used i n acc))
 
@@ -1123,43 +1126,56 @@
       (let ((kk (bounded-len-kv xs k 0)))
         (topn-heap-run 0 xs (i64-vec-make kk 0) (s/dw-make-f64-vec-mut kk 0.0) 0 kk 0 0 0.0 nil))))
 
-  ;; Compact non-NULL key rows (with 0.0 for NULL amt) into a clean PartChunk (never reading uninitialized NULL backing slots!).
-  (def- compact-valid-kv ((ks i64-vec) (k-bm (? i64-vec)) (vs f64-vec) (v-bm (? i64-vec))
-                          (i i64) (n i64) (kacc (list i64)) (vacc (list f64))) -> PartChunk
-    (cond
-      ((fx>= i n) (make-partchunk (i64-vec-from-list (reverse kacc)) (f64-vec-from-list (reverse vacc))))
-      ((c/dw-valid-get k-bm i)
-       (let ((vv (if (c/dw-valid-get v-bm i) (f64-vec-ref vs i) 0.0)))
-         (compact-valid-kv ks k-bm vs v-bm (fx+ i 1) n (cons (i64-vec-ref ks i) kacc) (cons vv vacc))))
-      (t (compact-valid-kv ks k-bm vs v-bm (fx+ i 1) n kacc vacc))))
+  ;; Q3 scan position: row at of chunk ci, up to chunk hi, over the i64 key and f64 amount columns of chs.
+  (struct Q3Cur (chs (vec c/DwChunk)) (key-c i64) (amt-c i64) (ci i64) (at i64) (hi i64))
 
-  ;; Collect table chunks of (key-col: i64, amt-col: f64) into PartChunks honoring validity bitmaps!
-  (def- table-to-partchunks-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                                    (key-c i64) (amt-c i64) (acc (pvec PartChunk))) -> (pvec PartChunk)
-    (if (fx>= ci nc)
-      acc
-      (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch)) (kcol (pvec-ref cols key-c))
-             (vcol (pvec-ref cols amt-c)))
-        (match kcol
-          ((c/ChunkI64 ks kbm)
-           (match vcol
-             ((c/ChunkF64 vs vbm)
-              (let ((pc (if (and (null kbm) (null vbm))
-                          (make-partchunk ks vs)
-                          (compact-valid-kv ks kbm vs vbm 0 (c/dwchunk-rows ch) nil nil))))
-                (table-to-partchunks-chunks chs (fx+ ci 1) nc key-c amt-c
-                                            (if (fx> (i64-vec-len (partchunk-keys pc)) 0) (pvec-push acc pc) acc))))
-             (_ (table-to-partchunks-chunks chs (fx+ ci 1) nc key-c amt-c acc))))
-          (_ (table-to-partchunks-chunks chs (fx+ ci 1) nc key-c amt-c acc))))))
+  ;; Flatten the chunks of every stripe into one vector, so each lane can go straight to its first chunk.
+  (def- q3-chunk-count ((sts (pvec c/DwStripe)) (i i64) (n i64)) -> i64
+    (if (fx>= i (pvec-len sts)) n (q3-chunk-count sts (fx+ i 1) (fx+ n (pvec-len (c/dwstripe-chunks (pvec-ref sts i)))))))
+  (def- q3-chunk-fill ((sts (pvec c/DwStripe)) (si i64) (chs (pvec c/DwChunk)) (ci i64) (i i64)
+                       (dst (!vec c/DwChunk))) -> (vec c/DwChunk)
+    (cond ((fx< ci (pvec-len chs)) (q3-chunk-fill sts si chs (fx+ ci 1) (fx+ i 1) (vec-set dst i (pvec-ref chs ci))))
+          ((fx>= si (pvec-len sts)) dst)
+          (t (q3-chunk-fill sts (fx+ si 1) (c/dwstripe-chunks (pvec-ref sts si)) 0 i dst))))
+  (def dw-q3-chunks ((sts (pvec c/DwStripe))) -> (vec c/DwChunk)
+    (q3-chunk-fill sts 0 (pvec-empty) 0 0 (vec-make (q3-chunk-count sts 0 0) (c/make-dwchunk 0 (pvec-empty)))))
 
-  ;; Collect across all stripes of tbl.
-  (def- table-to-partchunks ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                             (key-c i64) (amt-c i64) (acc (pvec PartChunk))) -> (pvec PartChunk)
-    (if (fx>= si ns)
-      acc
-      (let ((chs (c/dwstripe-chunks (pvec-ref stripes si))))
-        (table-to-partchunks stripes (fx+ si 1) ns key-c amt-c
-                             (table-to-partchunks-chunks chs 0 (pvec-len chs) key-c amt-c acc)))))
+  ;; Count and copy the rows of [i..hi) with a valid key. A NULL amount adds 0.0, and backing slots of NULLs are never read.
+  (def- valid-rows ((bm (? i64-vec)) (i i64) (hi i64) (n i64)) -> i64
+    (if (fx>= i hi) n (valid-rows bm (fx+ i 1) hi (if (c/dw-valid-get bm i) (fx+ n 1) n))))
+  (def- valid-keys ((ks i64-vec) (kbm (? i64-vec)) (i i64) (hi i64) (j i64) (out !i64-vec)) -> !i64-vec
+    (cond ((fx>= i hi) out)
+          ((c/dw-valid-get kbm i) (valid-keys ks kbm (fx+ i 1) hi (fx+ j 1) (i64-vec-set out j (i64-vec-ref ks i))))
+          (t (valid-keys ks kbm (fx+ i 1) hi j out))))
+  (def- valid-amts ((vs f64-vec) (kbm (? i64-vec)) (vbm (? i64-vec)) (i i64) (hi i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (cond ((fx>= i hi) out)
+          ((c/dw-valid-get kbm i)
+           (valid-amts vs kbm vbm (fx+ i 1) hi (fx+ j 1) (f64-vec-set out j (if (c/dw-valid-get vbm i) (f64-vec-ref vs i) 0.0))))
+          (t (valid-amts vs kbm vbm (fx+ i 1) hi j out))))
+
+  ;; Next rows at cur, as (keys amounts cursor), for cur-ci < cur-hi. NULL-free chunks are shared whole. Nullable ones are
+  ;; compacted 2,048 rows at a time, so a scan holds one small window and never a compacted copy of the table.
+  (def- q3-rows ((cur Q3Cur)) -> (tuple i64-vec f64-vec Q3Cur)
+    (let* ((chs (q3cur-chs cur)) (kc (q3cur-key-c cur)) (ac (q3cur-amt-c cur)) (ci (q3cur-ci cur)) (at (q3cur-at cur))
+           (ch (vec-ref chs ci)) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch))
+           (next (make-q3cur chs kc ac (fx+ ci 1) 0 (q3cur-hi cur))))
+      (match (pvec-ref cols kc)
+        ((c/ChunkI64 ks kbm)
+         (match (pvec-ref cols ac)
+           ((c/ChunkF64 vs vbm)
+            (if (and (null kbm) (null vbm))
+              (vec ks vs next)
+              (let* ((hi (if (fx> (fx- nr at) 2048) (fx+ at 2048) nr)) (n (valid-rows kbm at hi 0)))
+                (vec (valid-keys ks kbm at hi 0 (i64-vec-make n 0)) (valid-amts vs kbm vbm at hi 0 (s/dw-make-f64-vec-mut n 0.0))
+                     (if (fx< hi nr) (make-q3cur chs kc ac ci hi (q3cur-hi cur)) next)))))
+           (_ (vec (i64-vec-make 0 0) (f64-vec-make 0 0.0) next))))
+        (_ (vec (i64-vec-make 0 0) (f64-vec-make 0 0.0) next)))))
+
+  ;; Materialize the remaining rows as PartChunks. Only the radix engine, which copies every row anyway, needs this.
+  (def- q3-partchunks ((cur Q3Cur) (acc (pvec PartChunk))) -> (pvec PartChunk)
+    (if (fx>= (q3cur-ci cur) (q3cur-hi cur)) acc
+      (let* ((r (q3-rows cur)) (ks (vec-ref r 0)))
+        (q3-partchunks (vec-ref r 2) (if (fx> (i64-vec-len ks) 0) (pvec-push acc (make-partchunk ks (vec-ref r 1))) acc)))))
 
   ;; @opt-hot Find sorted Top-K insertion index for (k, v) in borrowed (tk, tv) (self-tail, O(1) Wasm32 stack).
   (def- topk-find-pos ((tk &i64-vec) (tv &f64-vec) (pos i64) (k i64) (v f64)) -> i64
@@ -1204,48 +1220,42 @@
                             (dw-topk-shift-i64! tk last dst kv) (dw-topk-shift-f64! tv last dst sv))))
            (t (ht-topn-scan keys sums used (fx+ i 1) n k-lim sz tk tv)))))))
 
-  ;; Public O(N) Top-K extractor directly over flat open-addressed HT arrays (zero full sort!).
+  ;; Top-K directly over flat HT arrays. Sorted insertion shifts O(K) per hit, so K > 64 uses the O(N log K) heap instead.
   (def dw-ht-topn-i64-f64 ((keys i64-vec) (sums f64-vec) (used u8-vec) (slots i64) (k i64)) -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (fx<= slots 0))
-      nil
-      (let ((kl (if (fx> k slots) slots k)))
-        (ht-topn-scan keys sums used 0 slots kl 0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))))
+    (cond ((or (fx<= k 0) (fx<= slots 0)) nil)
+          ((fx> k 64) (dw-topn-i64-f64 (ht-drain-loop keys sums used 0 slots nil) k))
+          (t (let ((kl (if (fx> k slots) slots k)))
+               (ht-topn-scan keys sums used 0 slots kl 0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0))))))
 
-  ;; Compact context for Q3 direct flat HT hot loop (keeps hot loop strictly self-tail-recursive!).
-  (struct Q3Ctx (pcs (pvec PartChunk)) (ci i64) (nc i64) (seed i64) (max-load i64))
-
-  ;; Collision-only tail helper (only entered on ~8% of rows after 2 inline probes miss!).
-  ;; @opt-hot Single-pass direct flat HT self-tail-recursive loop across all PartChunks [ci..nc) (inlines probe 0 & 1; O(1) stack).
-  (def- q3-ht-loop ((seed i64) (pcs (pvec PartChunk)) (ci i64) (nc i64) (max-load i64)
-                    (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64)
-                    (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64) (tnm str))
-                    -> (tuple i64-vec f64-vec u8-vec bool)
+  ;; @opt-hot Single-pass direct flat HT self-tail-recursive loop over the rows at cur (inlines probe 0 & 1; O(1) stack).
+  (def- q3-ht-loop ((seed i64) (cur Q3Cur) (max-load i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64)
+                    (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64) (tnm str)) -> (tuple i64-vec f64-vec u8-vec bool)
     (if (fx>= i n)
-      (if (fx>= ci nc)
+      (if (fx>= (q3cur-ci cur) (q3cur-hi cur))
         (ea-tup4 keys sums used t tnm)
-        (let* ((pc (pvec-ref pcs ci)) (cks (partchunk-keys pc)) (cvs (partchunk-vals pc)))
-          (q3-ht-loop seed pcs (fx+ ci 1) nc max-load cks cvs 0 (i64-vec-len cks) mask keys sums used n-used tnm)))
+        (let* ((r (q3-rows cur)) (nks (vec-ref r 0)))
+          (q3-ht-loop seed (vec-ref r 2) max-load nks (vec-ref r 1) 0 (i64-vec-len nks) mask keys sums used n-used tnm)))
       (let* ((k (i64-vec-ref ks i)) (s0 (fxand (s/dw-fast-hash-i64 seed k) mask)) (u0 (u8-vec-ref used s0)))
         (cond
           ((and (fx= u0 1) (fx= (i64-vec-ref keys s0) k))
-           (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask keys
+           (q3-ht-loop seed cur max-load ks vs (fx+ i 1) n mask keys
                        (f64-vec-set sums s0 (f64+ (f64-vec-ref sums s0) (f64-vec-ref vs i))) used n-used tnm))
           ((fx= u0 0)
            (if (fx>= n-used max-load)
              (ea-tup4 keys sums used nil tnm)
-             (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask
+             (q3-ht-loop seed cur max-load ks vs (fx+ i 1) n mask
                          (i64-vec-set keys s0 k) (f64-vec-set sums s0 (f64-vec-ref vs i))
                          (u8-vec-set used s0 1) (fx+ n-used 1) tnm)))
           (t
            (let* ((sp1 (fxand (fx+ s0 1) mask)) (u1 (u8-vec-ref used sp1)))
              (cond
                ((and (fx= u1 1) (fx= (i64-vec-ref keys sp1) k))
-                (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask keys
+                (q3-ht-loop seed cur max-load ks vs (fx+ i 1) n mask keys
                             (f64-vec-set sums sp1 (f64+ (f64-vec-ref sums sp1) (f64-vec-ref vs i))) used n-used tnm))
                ((fx= u1 0)
                 (if (fx>= n-used max-load)
                   (ea-tup4 keys sums used nil tnm)
-                  (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask
+                  (q3-ht-loop seed cur max-load ks vs (fx+ i 1) n mask
                               (i64-vec-set keys sp1 k) (f64-vec-set sums sp1 (f64-vec-ref vs i))
                               (u8-vec-set used sp1 1) (fx+ n-used 1) tnm)))
                (t
@@ -1255,19 +1265,108 @@
                     ((fx= (u8-vec-ref used sl) 0)
                      (if (fx>= n-used max-load)
                        (ea-tup4 keys sums used nil tnm)
-                       (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask
+                       (q3-ht-loop seed cur max-load ks vs (fx+ i 1) n mask
                                    (i64-vec-set keys sl k) (f64-vec-set sums sl (f64-vec-ref vs i))
                                    (u8-vec-set used sl 1) (fx+ n-used 1) tnm)))
                     (t
-                     (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask keys
+                     (q3-ht-loop seed cur max-load ks vs (fx+ i 1) n mask keys
                                  (f64-vec-set sums sl (f64+ (f64-vec-ref sums sl) (f64-vec-ref vs i)))
                                  used n-used tnm))))))))))))
 
-  ;; Single-pass direct flat HT chunk driver across PartChunks [ci..nc) (strictly self-tail, O(1) Wasm32 stack).
-  (def- q3-ht-chunks ((seed i64) (pcs (pvec PartChunk)) (ci i64) (nc i64) (mask i64) (max-load i64)
-                      (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64) (tnm str))
+  ;; Aggregate chunks [lo..hi) into a fresh flat HT of power-of-2 slots, the exec_par Phase-1 lane kernel.
+  ;; Returns (vec keys sums used ok), with ok = nil past 70% load.
+  (def dw-q3-ht-range ((seed i64) (chs (vec c/DwChunk)) (lo i64) (hi i64) (key-c i64) (amt-c i64) (slots i64) (tnm str))
                       -> (tuple i64-vec f64-vec u8-vec bool)
-    (q3-ht-loop seed pcs ci nc max-load (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0 mask keys sums used n-used tnm))
+    (q3-ht-loop seed (make-q3cur chs key-c amt-c lo 0 hi) (fx/ (fx* slots 7) 10) (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
+                (fx- slots 1) (i64-vec-make slots 0) (s/dw-make-f64-vec-mut slots 0.0) (u8-vec-make slots 0) 0 tnm))
+
+  ;; Index of the range holding i when [0..total) is cut into n ranges at floor(j * total / n), for n <= total.
+  (def- range-of ((i i64) (total i64) (n i64)) -> i64 (fx/ (fx- (fx* (fx+ i 1) n) 1) total))
+
+  ;; New slot of every used slot in a table of mask + 1 slots, or -1. The copies below then move one column each.
+  (def- q3-grow-slots ((seed i64) (keys &i64-vec) (tags &u8-vec) (i i64) (n i64) (mask i64) (occ !u8-vec) (pos !i64-vec)) -> i64-vec
+    (cond ((fx>= i n) pos)
+          ((fx= (u8-vec-ref tags i) 0) (q3-grow-slots seed keys tags (fx+ i 1) n mask occ pos))
+          (t (let ((sl (q3-free-slot occ (fxand (s/dw-fast-hash-i64 seed (i64-vec-ref keys i)) mask) mask)))
+               (q3-grow-slots seed keys tags (fx+ i 1) n mask (u8-vec-set occ sl 1) (i64-vec-set pos i sl))))))
+  (def- q3-free-slot ((occ &u8-vec) (sl i64) (mask i64)) -> i64
+    (if (fx= (u8-vec-ref occ sl) 0) sl (q3-free-slot occ (fxand (fx+ sl 1) mask) mask)))
+  (def- q3-move-i64 ((pos i64-vec) (a &i64-vec) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n) out
+      (let ((sl (i64-vec-ref pos i))) (q3-move-i64 pos a (fx+ i 1) n (if (fx< sl 0) out (i64-vec-set out sl (i64-vec-ref a i)))))))
+  (def- q3-move-f64 ((pos i64-vec) (a &f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((sl (i64-vec-ref pos i))) (q3-move-f64 pos a (fx+ i 1) n (if (fx< sl 0) out (f64-vec-set out sl (f64-vec-ref a i)))))))
+  (def- q3-move-u8 ((pos i64-vec) (a &u8-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i n) out
+      (let ((sl (i64-vec-ref pos i))) (q3-move-u8 pos a (fx+ i 1) n (if (fx< sl 0) out (u8-vec-set out sl (u8-vec-ref a i)))))))
+
+  ;; Fold every open lane sum into its total. Totals start at -0.0, the identity of f64+.
+  (def- q3-tag-close ((open f64-vec) (tot f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (q3-tag-close open tot (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref tot i) (f64-vec-ref open i))))))
+
+  ;; One-table form of the lane tree for a single thread. A slot holds the running total of earlier lanes and the open sum
+  ;; of the lane in its tag, folded into the total when a later lane first touches the key. n-lane counts keys of the open
+  ;; lane and parts keys per home-slot range. They stop the scan (more = -1) on exactly the inputs that overflow a 65,536-slot
+  ;; Phase-1 or 32,768-slot Phase-2 table in exec_par. more = 1 asks for a larger table before row i.
+  (struct Q3Tag (more i64) (keys i64-vec) (open f64-vec) (tot f64-vec) (tags u8-vec) (parts i64-vec) (n-used i64) (n-lane i64)
+    (lane i64) (cur Q3Cur) (ks i64-vec) (vs f64-vec) (i i64))
+  (def- q3-tag-loop ((seed i64) (cur Q3Cur) (nl i64) (lim i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64) (lane i64)
+                     (keys !i64-vec) (open !f64-vec) (tot !f64-vec) (tags !u8-vec) (parts !i64-vec) (n-used i64) (n-lane i64)) -> Q3Tag
+    (if (fx>= i n)
+      (if (fx>= (q3cur-ci cur) (q3cur-hi cur))
+        (make-q3tag 0 keys open tot tags parts n-used n-lane lane cur ks vs i)
+        (let* ((r (q3-rows cur)) (nks (vec-ref r 0)) (ln (fx+ (range-of (q3cur-ci cur) (q3cur-hi cur) nl) 1)))
+          (q3-tag-loop seed (vec-ref r 2) nl lim nks (vec-ref r 1) 0 (i64-vec-len nks) mask ln
+                       keys open tot tags parts n-used (if (fx= ln lane) n-lane 0))))
+      (let* ((k (i64-vec-ref ks i)) (s0 (fxand (s/dw-fast-hash-i64 seed k) mask)) (u0 (u8-vec-ref tags s0)))
+        (if (and (fx= u0 lane) (fx= (i64-vec-ref keys s0) k))
+          (q3-tag-loop seed cur nl lim ks vs (fx+ i 1) n mask lane keys
+                       (f64-vec-set open s0 (f64+ (f64-vec-ref open s0) (f64-vec-ref vs i))) tot tags parts n-used n-lane)
+          (let* ((sl (if (and (fx> u0 0) (fx= (i64-vec-ref keys s0) k)) s0 (ht-find-slot keys tags k (fxor (fxshl mask 32) s0))))
+                 (u (if (fx< sl 0) 0 (u8-vec-ref tags sl))))
+            (cond
+              ((fx= u lane)
+               (q3-tag-loop seed cur nl lim ks vs (fx+ i 1) n mask lane keys
+                            (f64-vec-set open sl (f64+ (f64-vec-ref open sl) (f64-vec-ref vs i))) tot tags parts n-used n-lane))
+              ((or (fx< sl 0) (fx>= n-lane 45875)
+                   (and (fx= u 0) (fx>= (i64-vec-ref parts (range-of (fxand s0 65535) 65536 nl)) 22937)))
+               (make-q3tag -1 keys open tot tags parts n-used n-lane lane cur ks vs i))
+              ((fx> u 0)
+               (let ((done (f64+ (f64-vec-ref tot sl) (f64-vec-ref open sl))))
+                 (q3-tag-loop seed cur nl lim ks vs (fx+ i 1) n mask lane keys (f64-vec-set open sl (f64-vec-ref vs i))
+                              (f64-vec-set tot sl done) (u8-vec-set tags sl lane) parts n-used (fx+ n-lane 1))))
+              ((fx>= n-used lim) (make-q3tag 1 keys open tot tags parts n-used n-lane lane cur ks vs i))
+              (t
+               (let ((p (range-of (fxand s0 65535) 65536 nl)))
+                 (q3-tag-loop seed cur nl lim ks vs (fx+ i 1) n mask lane (i64-vec-set keys sl k)
+                              (f64-vec-set open sl (f64-vec-ref vs i)) tot (u8-vec-set tags sl lane)
+                              (i64-vec-set parts p (fx+ (i64-vec-ref parts p) 1)) (fx+ n-used 1) (fx+ n-lane 1))))))))))
+
+  ;; Finish a scan that stopped at st, doubling the table at half load up to 262,144 slots. Those hold eight full ranges
+  ;; (183,496 keys) at 70% load. Growing outside q3-tag-loop keeps its table fixed, which saves 20% per row.
+  (def- q3-tag-run ((seed i64) (nl i64) (st Q3Tag)) -> Q3Tag
+    (if (not (fx= (q3tag-more st) 1)) st
+      (let* ((ks (q3tag-ks st)) (keys (q3tag-keys st)) (tags (q3tag-tags st)) (ns (i64-vec-len keys)) (n2 (fxshl ns 1))
+             (pos (q3-grow-slots seed keys tags 0 ns (fx- n2 1) (u8-vec-make n2 0) (i64-vec-make ns -1))))
+        (q3-tag-run seed nl
+          (q3-tag-loop seed (q3tag-cur st) nl (if (fx>= n2 262144) n2 ns) ks (q3tag-vs st) (q3tag-i st) (i64-vec-len ks) (fx- n2 1)
+                       (q3tag-lane st) (q3-move-i64 pos keys 0 ns (i64-vec-make n2 0))
+                       (q3-move-f64 pos (q3tag-open st) 0 ns (s/dw-make-f64-vec-mut n2 0.0))
+                       (q3-move-f64 pos (q3tag-tot st) 0 ns (s/dw-make-f64-vec-mut n2 (s/dw-f64-neg-zero)))
+                       (q3-move-u8 pos tags 0 ns (u8-vec-make n2 0)) (valid-keys (q3tag-parts st) nil 0 nl 0 (i64-vec-make nl 0))
+                       (q3tag-n-used st) (q3tag-n-lane st))))))
+
+  ;; Single-threaded Top-K over nl equal chunk lanes, bit-identical to one dw-q3-ht-range table per lane merged in order
+  ;; over nl home-slot ranges. Returns nil when that merge would overflow, so the caller can go straight to the serial engine.
+  (def dw-q3-ht-lanes ((seed i64) (chs (vec c/DwChunk)) (nl i64) (key-c i64) (amt-c i64) (k i64)) -> (? (list (pair i64 f64)))
+    (let* ((st (q3-tag-run seed nl
+                 (q3-tag-loop (fx+ seed 0) (make-q3cur chs key-c amt-c 0 0 (vec-len chs)) (fx+ nl 0) 32768 (i64-vec-make 0 0)
+                              (f64-vec-make 0 0.0) 0 0 65535 0 (i64-vec-make 65536 0) (s/dw-make-f64-vec-mut 65536 0.0)
+                              (s/dw-make-f64-vec-mut 65536 (s/dw-f64-neg-zero)) (u8-vec-make 65536 0) (i64-vec-make nl 0) 0 0)))
+           (tags (q3tag-tags st)) (n (u8-vec-len tags)))
+      (if (fx< (q3tag-more st) 0) nil
+        (dw-ht-topn-i64-f64 (q3tag-keys st) (q3-tag-close (q3tag-open st) (q3tag-tot st) 0 n (s/dw-make-f64-vec-mut n 0.0)) tags n k))))
 
   ;; Choose direct flat HT power-of-2 slot count <= 131072 fitting within budget (24 B/slot), else 0.
   (def- q3-direct-slots ((tot i64) (budget i64) (cur i64)) -> i64
@@ -1478,16 +1577,15 @@
                                       (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0) tnm)))
            (dw-dense-topn-i64-f64 (car pr) (cdr pr) mn 0 span k)))
         (t
-         (let* ((pcs (table-to-partchunks stripes 0 ns key-c amt-c (pvec-empty)))
-                (tot (part-total-rows pcs 0 (pvec-len pcs) 0)))
-           (if (and (fx> tot 0) (fx>= nbudget 1048576) (fx>= mbudget 4194304))
-             (let* ((slots (q3-direct-slots tot mbudget 1024)) (mask (fx- slots 1)) (max-load (fx/ (fx* slots 7) 10))
-                    (r (q3-ht-chunks seed pcs 0 (pvec-len pcs) mask max-load
-                                     (i64-vec-make slots 0) (s/dw-make-f64-vec-mut slots 0.0) (u8-vec-make slots 0) 0 tnm)))
-               (if (vec-ref r 3)
-                 (dw-ht-topn-i64-f64 (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) slots k)
-                 (dw-topn-i64-f64 (agg-radix-part sbbf-tbl seed pcs nbudget 0 0 nil tnm) k)))
-             (dw-topn-i64-f64 (agg-radix-part sbbf-tbl seed pcs nbudget 0 0 nil tnm) k)))))))
+         ;; Stream chunks into one direct table. Materialize them only when it is refused or overflows.
+         (let* ((chs (dw-q3-chunks stripes)) (nc (vec-len chs)) (tot (c/dwtable-total-rows tbl))
+                (slots (if (and (fx> tot 0) (fx>= nbudget 1048576) (fx>= mbudget 4194304)) (q3-direct-slots tot mbudget 1024) 0))
+                (r (if (fx= slots 0) (vec (i64-vec-make 0 0) (f64-vec-make 0 0.0) (u8-vec-make 0 0) nil)
+                     (dw-q3-ht-range seed chs 0 nc key-c amt-c slots tnm))))
+           (if (vec-ref r 3)
+             (dw-ht-topn-i64-f64 (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) slots k)
+             (dw-topn-i64-f64 (agg-radix-part sbbf-tbl seed (q3-partchunks (make-q3cur chs key-c amt-c 0 0 nc) (pvec-empty))
+                                              nbudget 0 0 nil tnm) k)))))))
 
   ;; Execute Q3 high-card GROUP BY i64-key -> SUM(f64) + deterministic Top-K (rev DESC, key ASC).
   (def dw-exec-radix-group-topn ((sbbf-tbl i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
