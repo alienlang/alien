@@ -1088,81 +1088,80 @@
   (def- u8-freeze-id-table ((v !u8-vec) (tot i64)) -> str
     (if (fx< tot 0) (u8-freeze-id-table v 0) (bytes-from-tvec v 0 tot)))
 
-  ;; Compact 4-GPR PWF 4-digit primary row patcher (2 rows/iter, 1 BCE check, zero TLS spill):
-  ;; pph = p(0..7) | pe(8..15) | hi16(16..31); m3 = o1(0..11) | o2(12..23) | lp(24..35).
+  ;; Inline 3-slot descending-offset 4-digit patch macro (keeps per-row BCE while cutting source bloat).
+  (defmacro p32-row! (b r o1 d12 w)
+    `(let ((pr--a (fx+ ,r ,o1))) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 ,b (fx+ pr--a ,d12) ,w) pr--a ,w) ,r ,w)))
+
+  ;; Compact 4-GPR PWF 4-digit primary row patcher (4 rows/iter + fused 2/3-row tail, ascending r0->r1->r2->r3 keeps 1 r live ->
+  ;; zero offset spills, per-row descending r+o1+d12->r+o1->r keeps BCE!): pph = p|pe<<8|hi16<<16; m3 = o1|d12<<12|lp<<24.
   (def- patch-pri4-u8! ((buf !u8-vec) (r i64) (pph i64) (m3 i64)) -> !u8-vec
     (let ((p (fxand pph 255)) (pe (fxand (fxshr pph 8) 255)) (hi16 (fxshr pph 16))
-          (o1 (fxand m3 4095)) (o2 (fxand (fxshr m3 12) 4095)) (lp (fxshr m3 24)) (d2 (DIGITS2)))
+          (o1 (fxand m3 4095)) (d12 (fxand (fxshr m3 12) 4095)) (lp (fxshr m3 24)) (d2 (DIGITS2)))
       (cond
+        ((fx<= (fx+ p 8) pe)
+         (let* ((lo (bytes-u32-at d2 p)) (r1 (fx+ r lp))
+                ((b1 !u8-vec) (p32-row! buf r o1 d12 (fxor hi16 (fxshl (fxand lo 65535) 16))))
+                ((b2 !u8-vec) (p32-row! b1 r1 o1 d12 (fxor hi16 (fxand lo 4294901760))))
+                (hi (bytes-u32-at d2 (fx+ p 4))) (r2 (fx+ r1 lp)) (r3 (fx+ r2 lp))
+                ((b3 !u8-vec) (p32-row! b2 r2 o1 d12 (fxor hi16 (fxshl (fxand hi 65535) 16))))
+                ((b4 !u8-vec) (p32-row! b3 r3 o1 d12 (fxor hi16 (fxand hi 4294901760)))))
+           (if (fx< (fx+ p 8) pe) (patch-pri4-u8! b4 (fx+ r3 lp) (fx+ pph 8) m3) b4)))
         ((fx<= (fx+ p 4) pe)
-         (let* ((u32 (bytes-u32-at d2 p))
-                (w0 (fxor hi16 (fxshl (fxand u32 65535) 16))) (w1 (fxor hi16 (fxand u32 4294901760)))
-                (r1 (fx+ r lp))
-                ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 buf (fx+ r1 o2) w1) (fx+ r1 o1) w1) r1 w1))
-                ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b1 (fx+ r o2) w0) (fx+ r o1) w0) r w0)))
-           (patch-pri4-u8! b2 (fx+ r1 lp) (fx+ pph 4) m3)))
-        ((fx< p pe)
-         (let ((w0 (fxor hi16 (fxshl (bytes-u16-at d2 p) 16))))
-           (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 buf (fx+ r o2) w0) (fx+ r o1) w0) r w0)))
+         (let* ((lo (bytes-u32-at d2 p)) (r1 (fx+ r lp))
+                ((b1 !u8-vec) (p32-row! buf r o1 d12 (fxor hi16 (fxshl (fxand lo 65535) 16))))
+                ((b2 !u8-vec) (p32-row! b1 r1 o1 d12 (fxor hi16 (fxand lo 4294901760)))))
+           (if (fx< (fx+ p 4) pe)
+             (p32-row! b2 (fx+ r1 lp) o1 d12 (fxor hi16 (fxshl (bytes-u16-at d2 (fx+ p 4)) 16))) b2)))
+        ((fx< p pe) (p32-row! buf r o1 d12 (fxor hi16 (fxshl (bytes-u16-at d2 p) 16))))
         (t buf))))
 
-  ;; Compact 4-GPR PWF 3-digit primary row patcher (1 row/iter, 1 BCE check, tiny L1i footprint):
-  ;; pph = p(0..7) | pe(8..15) | hb(16..23); m3 = o1(0..11) | o2(12..23) | lp(24..35).
+  ;; Compact 4-GPR PWF 3-digit primary row patcher (2 rows/iter via 1 bytes-u32-at + u8-vec-set-u32 per slot -> 2x fewer stores!):
+  ;; pph = p|pe<<8|hb<<16|b1<<24; m3 = o1|d12<<12|lp<<24.
   (def- patch-pri3-u8! ((buf !u8-vec) (r i64) (pph i64) (m3 i64)) -> !u8-vec
-    (let ((p (fxand pph 255)) (pe (fxand (fxshr pph 8) 255)))
-      (if (fx>= p pe) buf
-        (let* ((hb (fxshr pph 16)) (o1 (fxand m3 4095)) (o2 (fxand (fxshr m3 12) 4095)) (lp (fxshr m3 24))
-               (d0 (bytes-u16-at (DIGITS2) p))
-               ((b1 !u8-vec) (u8-vec-set (u8-vec-set-u16 (u8-vec-set (u8-vec-set-u16 (u8-vec-set (u8-vec-set-u16 buf (fx+ (fx+ r o2) 1) d0) (fx+ r o2) hb)
-                                                                                    (fx+ (fx+ r o1) 1) d0) (fx+ r o1) hb) (fx+ r 1) d0) r hb)))
-          (patch-pri3-u8! b1 (fx+ r lp) (fx+ pph 2) m3)))))
+    (let ((p (fxand pph 255)) (pe (fxand (fxshr pph 8) 255)) (hb (fxand (fxshr pph 16) 255))
+          (b1s (fxshl (fxshr pph 24) 24)) (o1 (fxand m3 4095)) (d12 (fxand (fxshr m3 12) 4095)) (lp (fxshr m3 24)) (d2 (DIGITS2)))
+      (cond
+        ((fx<= (fx+ p 4) pe)
+         (let* ((u32 (bytes-u32-at d2 p)) (v0 (fxor hb (fxshl (fxand u32 65535) 8))) (v1 (fxor hb (fxshr (fxand u32 4294901760) 8)))
+                (r1 (fx+ r lp)) (r1a (fx+ r1 o1)) (r0a (fx+ r o1))
+                ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 buf (fx+ r1a d12) (fxor v1 570425344)) r1a (fxor v1 b1s)) r1 (fxor v1 1006632960)))
+                ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b1 (fx+ r0a d12) (fxor v0 570425344)) r0a (fxor v0 b1s)) r (fxor v0 1006632960))))
+           (if (fx< (fx+ p 4) pe) (patch-pri3-u8! b2 (fx+ r1 lp) (fx+ pph 4) m3) b2)))
+        ((fx< p pe)
+         (let ((v0 (fxor hb (fxshl (bytes-u16-at d2 p) 8))) (r0a (fx+ r o1)))
+           (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 buf (fx+ r0a d12) (fxor v0 570425344)) r0a (fxor v0 b1s)) r (fxor v0 1006632960))))
+        (t buf))))
 
-  ;; Zero-TLS-spill 5-GPR 4-digit L1d-hot chunk copy + digit patcher (pos = p(0..7) | pe(8..15) | off(16..47)).
-  ;; meta = lalt(0..11) | lpri(12..23) | k2(24..31) | hi16(32..47); m3 = o1(0..11) | o2(12..23) | lpri(24..35).
+  ;; Zero-TLS-spill 5-GPR 4-digit L1d-hot chunk copy + digit patcher (pos = p|pe<<8|off<<16; meta = lalt|lpri<<12|k2<<24|hi16<<32).
   (def- fill-u8-4d! ((buf !u8-vec) (pos i64) (tpl u8-vec) (meta i64) (m3 i64)) -> !u8-vec
     (let* ((p (fxand pos 255)) (pe (fxand (fxshr pos 8) 255)) (rem2 (fx- pe p)))
       (if (fx<= rem2 0) buf
-        (let* ((off (fxshr pos 16))
-               (lalt (fxand meta 4095)) (lpri (fxand (fxshr meta 12) 4095))
-               (k2 (fxand (fxshr meta 24) 255)) (hi16 (fxshr meta 32)) (o1 (fxand m3 4095))
-               (more (fx> rem2 k2))
-               (rc (fxshr (if more k2 rem2) 1))
-               (clen (if more (u8-vec-len tpl)
-                       (fx- (if (fx= lalt 0) (fx* rc lpri) (fx+ lalt (fx* (fx- rc 1) lpri))) 8)))
-               (pe1 (if more (fx+ p k2) pe))
+        (let* ((off (fxshr pos 16)) (lalt (fxand meta 4095)) (lpri (fxand (fxshr meta 12) 4095))
+               (k2 (fxand (fxshr meta 24) 255)) (hi16 (fxshr meta 32)) (o1 (fxand m3 4095)) (more (fx> rem2 k2))
+               (rc (fxshr (if more k2 rem2) 1)) (pe1 (if more (fx+ p k2) pe))
+               (clen (if more (u8-vec-len tpl) (fx- (if (fx= lalt 0) (fx* rc lpri) (fx+ lalt (fx* (fx- rc 1) lpri))) 8)))
                ((b1 !u8-vec) (u8-vec-copy buf off tpl 0 clen))
-               ((b2 !u8-vec)
-                 (if (fx= lalt 0) b1
-                   (let ((w0 (fxor hi16 (fxshl (bytes-u16-at (DIGITS2) p) 16))))
-                     (u8-vec-set-u32 (u8-vec-set-u32 b1 (fx+ off o1) w0) off w0))))
-               ((b3 !u8-vec)
-                 (if (or (fx= lalt 0) (fx> rc 1))
-                   (patch-pri4-u8! b2 (fx+ off lalt) (fxor (if (fx= lalt 0) p (fx+ p 2)) (fxor (fxshl pe1 8) (fxshl hi16 16))) m3)
-                   b2)))
+               ((b2 !u8-vec) (if (fx= lalt 0) b1
+                               (let ((w0 (fxor hi16 (fxshl (bytes-u16-at (DIGITS2) p) 16)))) (u8-vec-set-u32 (u8-vec-set-u32 b1 (fx+ off o1) w0) off w0))))
+               ((b3 !u8-vec) (if (or (fx= lalt 0) (fx> rc 1))
+                               (patch-pri4-u8! b2 (fx+ off lalt) (fxor (if (fx= lalt 0) p (fx+ p 2)) (fxor (fxshl pe1 8) (fxshl hi16 16))) m3) b2)))
           (if more (fill-u8-4d! b3 (fxor pe1 (fxor (fxshl pe 8) (fxshl (fx+ off clen) 16))) tpl meta m3) b3)))))
 
-  ;; Zero-TLS-spill 5-GPR 3-digit L1d-hot chunk copy + digit patcher (pos = p(0..7) | pe(8..15) | off(16..47)).
+  ;; Zero-TLS-spill 5-GPR 3-digit L1d-hot chunk copy + digit patcher (pos = p|pe<<8|off<<16; meta = lalt|lpri<<12|k2<<24|hb<<32|b1<<40).
   (def- fill-u8-3d! ((buf !u8-vec) (pos i64) (tpl u8-vec) (meta i64) (m3 i64)) -> !u8-vec
     (let* ((p (fxand pos 255)) (pe (fxand (fxshr pos 8) 255)) (rem2 (fx- pe p)))
       (if (fx<= rem2 0) buf
-        (let* ((off (fxshr pos 16))
-               (lalt (fxand meta 4095)) (lpri (fxand (fxshr meta 12) 4095))
-               (k2 (fxand (fxshr meta 24) 255)) (hb (fxshr meta 32)) (o1 (fxand m3 4095))
-               (more (fx> rem2 k2))
-               (rc (fxshr (if more k2 rem2) 1))
-               (clen (if more (u8-vec-len tpl)
-                       (fx- (if (fx= lalt 0) (fx* rc lpri) (fx+ lalt (fx* (fx- rc 1) lpri))) 8)))
-               (pe1 (if more (fx+ p k2) pe))
+        (let* ((off (fxshr pos 16)) (lalt (fxand meta 4095)) (lpri (fxand (fxshr meta 12) 4095))
+               (k2 (fxand (fxshr meta 24) 255)) (hb-b1 (fxshr meta 32)) (hb (fxand hb-b1 255))
+               (b1s (fxshl (fxshr hb-b1 8) 24)) (o1 (fxand m3 4095)) (more (fx> rem2 k2))
+               (rc (fxshr (if more k2 rem2) 1)) (pe1 (if more (fx+ p k2) pe))
+               (clen (if more (u8-vec-len tpl) (fx- (if (fx= lalt 0) (fx* rc lpri) (fx+ lalt (fx* (fx- rc 1) lpri))) 8)))
                ((b1 !u8-vec) (u8-vec-copy buf off tpl 0 clen))
-               ((b2 !u8-vec)
-                 (if (fx= lalt 0) b1
-                   (let ((d0 (bytes-u16-at (DIGITS2) p)))
-                     (u8-vec-set (u8-vec-set-u16 (u8-vec-set (u8-vec-set-u16 b1 (fx+ (fx+ off o1) 1) d0) (fx+ off o1) hb)
-                                                 (fx+ off 1) d0) off hb))))
-               ((b3 !u8-vec)
-                 (if (or (fx= lalt 0) (fx> rc 1))
-                   (patch-pri3-u8! b2 (fx+ off lalt) (fxor (if (fx= lalt 0) p (fx+ p 2)) (fxor (fxshl pe1 8) (fxshl hb 16))) m3)
-                   b2)))
+               ((b2 !u8-vec) (if (fx= lalt 0) b1
+                               (let ((v0 (fxor hb (fxshl (bytes-u16-at (DIGITS2) p) 8))))
+                                 (u8-vec-set-u32 (u8-vec-set-u32 b1 (fx+ off o1) (fxor v0 b1s)) off (fxor v0 1006632960)))))
+               ((b3 !u8-vec) (if (or (fx= lalt 0) (fx> rc 1))
+                               (patch-pri3-u8! b2 (fx+ off lalt) (fxor (if (fx= lalt 0) p (fx+ p 2)) (fxor (fxshl pe1 8) (fxshl hb-b1 16))) m3) b2)))
           (if more (fill-u8-3d! b3 (fxor pe1 (fxor (fxshl pe 8) (fxshl (fx+ off clen) 16))) tpl meta m3) b3)))))
 
   ;; Render one single-100-block 4-digit or 3-digit page via L1d-hot u8-vec chunk copy + inline digit patch (zero-copy freeze).
@@ -1172,8 +1171,8 @@
            (o1-4 (fxand (fxshr tm 29) 4095)) (o2-4 (fxshr tm 41))
            (lalt (if (or is-4d (fx= lalt4 0)) lalt4 (fx- lalt4 2)))
            (lpri (if is-4d lpri4 (fx- lpri4 3)))
-           (m3 (if is-4d (fxor (fxshr tm 29) (fxshl lpri 24))
-                 (fxor (fx- o1-4 1) (fxor (fxshl (fx- o2-4 2) 12) (fxshl lpri 24)))))
+           (m3 (if is-4d (fxor o1-4 (fxor (fxshl (fx- o2-4 o1-4) 12) (fxshl lpri 24)))
+                 (fxor (fx- o1-4 1) (fxor (fxshl (fx- (fx- o2-4 o1-4) 1) 12) (fxshl lpri 24)))))
            (rbytes (if (fx= lalt 0) (fx- (fx* rows lpri) 8)
                      (let* ((lchk (u8-vec-len tv))
                             (full (if (fx= k 8) (fxshr rows 3) (fx/ rows k)))
@@ -1193,8 +1192,8 @@
                    (let* ((hi16 (bytes-u16-at (DIGITS2) (fxshl hi 1)))
                           (fmeta (fxor lalt (fxor (fxshl lpri 12) (fxor (fxshl (fxshl k 1) 24) (fxshl hi16 32))))))
                      (fill-u8-4d! b2 pos0 tv fmeta m3))
-                   (let* ((hb (fx+ 48 hi))
-                          (fmeta (fxor lalt (fxor (fxshl lpri 12) (fxor (fxshl (fxshl k 1) 24) (fxshl hb 32))))))
+                   (let* ((hb-b1 (fxor (fx+ 48 hi) (fxshl (u8-vec-ref tv (fx+ o1-4 2)) 8)))
+                          (fmeta (fxor lalt (fxor (fxshl lpri 12) (fxor (fxshl (fxshl k 1) 24) (fxshl hb-b1 32))))))
                      (fill-u8-3d! b2 pos0 tv fmeta m3))))
                ((b4 !u8-vec) (u8-vec-copy-str b3 (fx+ hlen rbytes) "</tbody></table></body></html>")))
           (u8-freeze-id-table b4 tot)))))

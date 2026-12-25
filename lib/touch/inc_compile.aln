@@ -375,16 +375,15 @@
     (if (null ps) dst
       (let ((p (car ps))) (vec-patch-loop (put dst (car p) (cdr p)) (cdr ps)))))
 
-  ;; Apply 1-2 deferred (idx . val) patches via runtime SIMD vec-set (zero vec-clone-loop!).
-  (def- (vec-set-patches a) ((src (vec a)) (ps (list (pair i64 a)))) -> (vec a)
-    (if (null ps) src (let ((p (car ps))) (vec-set-patches (vec-set src (car p) (cdr p)) (cdr ps)))))
-
-  ;; Clone non-empty vector src and apply deferred (idx . val) patches (fast SIMD vec-set for 1-2 patches -> zero loop!).
+  ;; Clone non-empty vector src and apply deferred (idx . val) patches (direct 1/2-patch SIMD vec-set -> zero loop!).
   (def- (vec-clone-patch a) ((src (vec a)) (ps (list (pair i64 a)))) -> (vec a)
     (let ((n (vec-len src)))
       (cond
         ((or (fx= n 0) (null ps)) src)
-        ((or (null (cdr ps)) (null (cdr (cdr ps)))) (vec-set-patches src ps))
+        ((null (cdr ps)) (let ((p0 (car ps))) (vec-set src (car p0) (cdr p0))))
+        ((null (cdr (cdr ps)))
+         (let ((p0 (car ps)) (p1 (car (cdr ps))))
+           (vec-set (vec-set src (car p0) (cdr p0)) (car p1) (cdr p1))))
         (t (vec-patch-loop (vec-clone-loop (vec-make n (vec-ref src 0)) src 0 n) ps)))))
 
   ;; Invalidate any 8-form chunk containing a patched form position (dst FIRST -> PWF!).
@@ -407,21 +406,20 @@
         ((or (null (cdr ps)) (null (cdr (cdr ps)))) (inv-chunks-set old ps nc))
         (t (invalidate-chunks (vec-clone-loop (vec-make nc "") old 0 nc) ps nc)))))
 
-  ;; Single shared path staging one changed function at src[start..n): tries direct cached-header parse first (skipping scan-form-fast),
-  ;; falling back to scan-form-end + fe-lower-single-def on header change, ->>, |, or multi-body forms (compact Wasm32!).
+  ;; Single shared path staging one changed function at src[start..n): tries direct cached-header parse first
+  ;; (parse-body-from-no-pipe rejects `|` and `->>` in one pass, skipping scan-form-fast, string-find, and bytes-find-byte!).
   (def- stage-changed ((sess IncSession) (src str) (start i64) (n i64) (old CachedForm) (pos i64)
                        (edit StagedEdit)) -> (? (pair i64 StagedEdit))
     (let* ((idx (cachedform-fn-idx old)) (nm (cachedform-fn-name old)) (hdr (cachedform-hdr old))
            (hl (len hdr)) (hp (fx+ start hl))
            (po (if (and (fx> hl 0) (fx< hp n) (string-eq-at src start hdr)
                         (let ((c (byte src hp))) (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13))))
-                 (sx/parse-body-from src hp) nil))
+                 (sx/parse-body-from-no-pipe src hp) nil))
            (end1 (if (null po) -1 (sx/parseout-next po)))
-           (raw1 (if (fx> end1 0) (sub src start end1) ""))
-           (fast-ok (and (fx> end1 0) (fx< (string-find raw1 "->>" hl) 0) (fx< (bytes-find-byte raw1 hl 124) 0)))
+           (fast-ok (fx> end1 0))
            (end (if fast-ok end1 (scan-form-end src start n 0 0 0))))
       (if (fx< end 0) nil
-        (let* ((raw (if fast-ok raw1 (sub src start end)))
+        (let* ((raw (sub src start end))
                (fn (if (and fast-ok (not (null po)))
                      (fe/fe-lower-parsed-body (sx/parseout-expr po) nm (incsession-env sess) idx)
                      (match (fe/fe-lower-single-def raw (incsession-env sess) idx) ((res/Ok f) f) ((res/Err _) nil)))))
