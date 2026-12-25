@@ -919,6 +919,485 @@ urem s nw))h(shr(* s 2654435761)16)d(+ 1(urem h(- nw 1)))i2(if p2(and(+ i1 d)(- 
 load-acq i64(i64->ptr(+ warr(* i1 192)))moff)l2(load-acq i64(i64->ptr(+ warr(* i2 192)))moff)pick0(if(<=
 l1 l2)i1 i2)pick(if(and(!= cur_w 0)(== pick0 my_idx))(if p2(and(+ pick0 1)(- nw 1))(urem(+ pick0 1)nw))
 pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
+;; An unpublished descriptor owns the child region, not the argument message. The parent
+;; always frees that message on failure, after removing any links and before raising.
+(def- xa-acr-win-spawn-rollback ()
+  '((routine "rt_acr_win_abort_spawn" ((act i64) (fiber i64) (lnk i64) (n1 i64) (n2 i64)) -> () (attrs noguard)
+      (if (and (!= fiber 0) (!= lnk 0))
+        (call-void "rt_acr_spawn_link_undo" lnk act)
+        (progn
+          (if (!= n1 0) (call-void "rt_w2p_mon_free" n1))
+          (if (!= n2 0) (call-void "rt_w2p_mon_free" n2))))
+      (if (!= act 0)
+        (progn
+          (@sr act 88 0) (@s act 112 0) (store val (i64->ptr act) 104 (nil))
+          (if (!= fiber 0)
+            (call-void "rt_acr_win_rollback_launch" act fiber)
+            (if (!= (@l act 32) 0) (call-void "rt_acr_free_actor_region" act)))
+          (call-void "rt_acr_desc_release" act)))
+      (ret))))
+
+;; No user code, safepoint or raising allocator after taking admission. Keep the descriptor
+;; pinned until either publication transfers ownership or rollback has released the region.
+(def- xa-acr-win-spawn-commit ()
+  '((routine "rt_acr_win_commit_spawn" ((fn val) (pid val) (msg i64) (lnk i64) (cell i64)) -> (i64) (attrs noguard)
+      (let* ((cur i64 (@l (+ (tc-load base) 122896) 0)) (nw i64 (@gla "acr_nworkers"))
+             (workers i64 (@gla "acr_workers_ptr")) (idx i64 0)
+             (act i64 0) (fiber i64 0) (n1 i64 0) (n2 i64 0) (err i64 -1))
+        (if (or (<= nw 0) (== workers 0)) (ret -1))
+        (if (!= cur 0) (set! idx (@l cur 72)))
+        (if (> nw 1)
+          (if (if (== cur 0) (== 1 1) (>= (@la cur 152) 64))
+            (set! idx (call "rt_acr_spawn_pick_w" cur nw workers idx))))
+        (let ((w i64 (+ workers (* idx 192))))
+          (while (== 1 1)
+            (set! act (call "rt_acr_desc_alloc"))
+            (if (== act 0) (break))
+            (@s act 0 (and (@l (- (val->i64 pid) 5) 8) 4294967295)) (@s act 8 idx)
+            (@s act 16 0) (@s act 24 0) (@s act 32 0) (@s act 40 0) (@s act 48 0)
+            (let ((tc i64 (call "rt_acr_alloc_actor_region" act w)))
+              (if (== tc 0) (break))
+              (let-mv ((child val) (rc i64)) (call "rt_acr_win_copy_capture" fn tc)
+                (if (!= rc 0) (progn (set! err (if (== rc -3) -3 -2)) (break)))
+                (store val (i64->ptr act) 104 child)))
+            (@s act 112 msg)
+            (if (!= lnk 0)
+              (progn
+                (set! n1 (call "rt_acr_mon_node_try")) (if (== n1 0) (break))
+                (set! n2 (call "rt_acr_mon_node_try")) (if (== n2 0) (break))))
+            ;; A future worker owes its cell a terminal state from the moment it can be reaped.
+            (if (!= cell 0) (if (== (call "rt_acr_win_fut_bind" act cell) 0) (break)))
+            (set! fiber (call "rt_acr_win_launch" act))
+            (if (== fiber 0) (break))
+            (@sr act 88 1)
+            (if (!= lnk 0) (call-void "rt_acr_spawn_link_install" lnk act n1 n2))
+            (if (== (call "rt_acr_publish_actor" act (- (val->i64 pid) 5)) 0)
+              (progn (set! err -4) (break)))
+            (call-void "rt_acr_spawn_enqueue" w cur act)
+            (ret 0))
+          (if (and (!= cell 0) (!= act 0)) (call-void "rt_acr_win_fut_unbind" act))
+          (call-void "rt_acr_win_abort_spawn" act fiber lnk n1 n2)
+          (ret err))))
+    ;; Admission and the live count bracket every publication. Actors and future workers share it.
+    (routine "rt_acr_win_admit_spawn" ((fn val) (pid val) (msg i64) (lnk i64) (cell i64)) -> (i64) (attrs noguard)
+      (if (== (call "rt_acr_win_admit") 0) (ret -1))
+      (let ((live i64 (sym-addr "acr_live_actors")) (rc i64 -5))
+        (if (< (xadd i64 (i64->ptr live) 0 1) (@gla "acr_max_live"))
+          (set! rc (call "rt_acr_win_commit_spawn" fn pid msg lnk cell)))
+        (if (!= rc 0) (xadd i64 (i64->ptr live) 0 -1))
+        (call-void "rt_acr_win_admit_done")
+        (ret rc)))))
+
+;; Use the full wire encoding for nonempty arguments. No stack snapshots, slab offsets,
+;; parent nursery pointers or Unix thread-start frames cross the Windows spawn boundary.
+(def- xa-acr-win-spawn-routines ()
+  (xa-acr-rt-core-expand
+    (xa-acr-rt-concat
+      (list (xa-acr-win-spawn-rollback) (xa-acr-win-spawn-commit)
+        '((routine "rt_acr_spawn_impl" ((fn val) (args val) (lnk i64)) -> (val)
+            (call-void "rt_w1s_chk_cap" 32)
+            (if (== (tc-load sandbox) 2) (progn (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err")) (ret (nil))))
+            (if (!= (and (val->i64 fn) 7) 4) (progn (call-void "rt_err_notfn") (ret (nil))))
+            (let ((cur i64 (val->i64 args)))
+              (while (== (and cur 7) 1) (set! cur (@l (- cur 1) 16)))
+              (if (!= cur 7) (progn (call-void "rt_err_expects" (data "acr_d_spawn_list") cur) (ret (nil)))))
+            (if (!= (call "rt_acr_win_force_refuse") 0) (ret (nil)))
+            (call-void "rt_ext_bytes_prescan_no_host" (val->i64 fn))
+            (call-void "rt_acr_ensure_sched")
+            (if (!= (@gla "acr_inited") 1) (progn (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err")) (ret (nil))))
+            (let* ((lid i64 (call "rt_acr_lid_next")) (raw i64 (call "rt_alloc" 16)))
+              (if (or (<= lid 0) (u>= lid 4294967295))
+                (progn (call-void "rt_fatal_str" (data "acr_d_msg_id_ovf")) (ret (nil))))
+              (if (== raw 0) (progn (call-void "rt_gc_oom") (ret (nil))))
+              (@s raw 0 4168) (@s raw 8 (or (shl (@gla "rt_node_id") 32) lid))
+              (let* ((pid val (i64->val (or raw 5)))
+                     (msg i64 (if (== (val->i64 args) 7) 0 (call "rt_acr_wire_encode" args 256)))
+                     (act i64 (@l (tc-load base) 122888)))
+                (if (and (!= act 0) (== (@la act 192) 2))
+                  (progn (if (!= msg 0) (call-void "rt_acr_msg_free" msg))
+                    (call "rt_acr_win_force_refuse") (ret (nil))))
+                (let ((rc i64 (call "rt_acr_win_admit_spawn" fn pid msg lnk 0)))
+                  (if (== rc 0) (ret pid))
+                  (if (!= msg 0) (call-void "rt_acr_msg_free" msg))
+                  (if (== rc -5) (call-void "rt_fatal_str" (data "acr_d_msg_max_live"))
+                    (if (== rc -4) (call-void "rt_fatal_str" (data "acr_d_msg_id_ovf"))
+                      (if (== rc -3) (call-void "rt_gc_oom")
+                        (if (== rc -2) (call-void "rt_fatal_str" (data "acr_d_msg_cap_err"))
+                          (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))))))
+                  (ret (nil)))))))))))
+
+;; Explicit ABI for pre-publication rollback, commit and the shared spawn-link entry.
+(def- xa-acr-win-spawn-sigs ()
+  (xa-acr-parse-sigs "rt_acr_win_abort_spawn:iiiii: rt_acr_win_commit_spawn:vviii:i rt_acr_win_admit_spawn:vviii:i rt_acr_spawn_impl:vvi:v"))
+
+;;; Private Windows mailbox. One FIFO under the mailbox lock serves every producer: no delivery slot
+;;; at TC+122960, lock-free lane, run-next word, worker+96 deferred unlock or node backoff. A receiver
+;;; drops every lock and hands back; only the scheduler parks it. The page format is the portable one.
+
+;; Caller holds +64 and saw state 4, so ownership cannot move before the worker lock is taken. Wake
+;; outside both locks with the returned token, worker|claimed.
+(def- xa-acr-win-mail-wake ()
+  '((routine "rt_acr_win_unpark_locked" ((act i64)) -> (i64) (attrs noguard)
+      (let ((w i64 (+ (@gla "acr_workers_ptr") (* (@la act 8) 192))) (claimed i64 0))
+        (@spin w) (call-void "rt_acr_timer_remove_locked" w act) (@s act 128 0)
+        (@sr act 16 0) (call-void "rt_acr_runq_push_locked" w act)
+        (set! claimed (call "rt_acr_claim_worker_wake_ex" w)) (@unspin w)
+        (ret (or w claimed))))
+    (routine "rt_acr_win_unpark_signal" ((token i64)) -> () (attrs noguard)
+      (let ((w i64 (and token -2)))
+        (if (== token w) (call-void "rt_acr_wake_sleeping_peer" w) (call-void "rt_acr_signal_worker" w 1))))))
+
+;; Kinds 0, 1 and 2 are a wire node, one immediate word and a two-word buffer for an immediate pair.
+;; Bit 2 marks a lifecycle signal, exempt from capacity. Return 1 queued, 0 dead, -1 full, -2 no memory.
+(def- xa-acr-win-mail-deliver ()
+  '((routine "rt_acr_win_mail_append_locked" ((act i64) (payload i64) (kind i64)) -> (i64) (attrs noguard)
+      (let* ((tl i64 (@l act 80)) (node i64 payload) (n i64 (if (== kind 2) 3 kind)) (wi i64 256))
+        (if (!= kind 0)
+          (progn
+            (if (and (!= tl 0) (!= (and (@l tl 16) (shl 1 59)) 0)) (progn (set! node tl) (set! wi (@l tl 32))))
+            (if (> (+ wi n) 256)
+              (progn
+                (set! node (call "rt_acr_msg_alloc")) (if (== node 0) (ret 0))
+                (@s node 16 (shl 1 59)) (@s node 24 0) (set! wi 0)))
+            (if (== kind 1) (storex i64 (i64->ptr node) wi 8 40 payload)
+              (progn
+                (storex i64 (i64->ptr node) wi 8 40 4) (storex i64 (i64->ptr node) (+ wi 1) 8 40 (@l payload 0))
+                (storex i64 (i64->ptr node) (+ wi 2) 8 40 (@l payload 8))))
+            (@s node 32 (+ wi n))))
+        (if (== node tl) (ret 1))
+        (@s node 0 0)
+        (if (== tl 0) (@s act 72 node) (@s tl 0 node))
+        (@s act 80 node) (ret 1)))
+    (routine "rt_acr_deliver_msg" ((act i64) (payload i64) (immediate i64)) -> (i64) (attrs noguard)
+      (let ((mlk i64 (+ act 64)) (kind i64 (and immediate 3)) (sig i64 (and immediate 4)) (token i64 0))
+        (@spin mlk)
+        (if (== (@l act 88) 0) (progn (@unspin mlk) (ret 0)))
+        (let ((n i64 (@l act 168)))
+          (if (!= sig 0)
+            (if (or (> kind 1) (and (== kind 1) (!= (and payload 7) 2)) (u>= (shr n 32) 2147483647))
+              (progn (@unspin mlk) (ret -2)))
+            ;; Words already moved to the receiver's private page still occupy the mailbox.
+            (if (>= (+ (and n 4294967295) (@la act 224)) (@gla "acr_max_mbox")) (progn (@unspin mlk) (ret -1))))
+          (if (and (== kind 1) (== n 0)) (@s act 200 (xor payload 3))
+            (progn
+              (if (and (!= sig 0) (== kind 0)) (@s payload 16 (or (@l payload 16) (shl 1 56))))
+              (if (== (call "rt_acr_win_mail_append_locked" act payload kind) 0) (progn (@unspin mlk) (ret -2)))))
+          (@s act 168 (+ n (if (== sig 0) 1 4294967296))))
+        ;; Native main waits on its own sequence word; it has no scheduler state.
+        (if (< (@l act 8) 0)
+          (progn (xadd i64 (i64->ptr act) 152 1) (@unspin mlk)
+            (if (!= (@la act 120) 0) (call "rt_pal_futex_wake" (+ act 152) 2)) (ret 1)))
+        (if (== (@la act 16) 4) (set! token (call "rt_acr_win_unpark_locked" act)))
+        (@unspin mlk)
+        (if (!= token 0) (call-void "rt_acr_win_unpark_signal" token))
+        (ret 1)))))
+
+;; A queued page moves to the receiver whole, so producers never append behind a reader and each later
+;; word costs no lock. Kinds returned under the lock: 0 empty, 1 inline word, 2 private page, 3 wire node.
+(def- xa-acr-win-mail-take ()
+  '((routine "rt_acr_win_page_counts" ((page i64)) -> (i64) (attrs noguard)
+      (let ((i i64 (@l page 24)) (end i64 (@l page 32)) (n i64 0))
+        (while (< i end)
+          (let ((word i64 (loadx i64 (i64->ptr page) i 8 40)))
+            (set! n (+ n (if (== (and word 7) 2) 4294967296 1))) (set! i (+ i (if (== word 4) 3 1)))))
+        (ret n)))
+    (routine "rt_acr_win_mail_take_locked" ((act i64)) -> (i64 i64) (attrs noguard)
+      (let ((word i64 (xor (@l act 200) 3)) (m i64 (@l act 72)) (n i64 (@l act 168)))
+        (if (!= word 3)
+          (progn (@s act 200 0) (@s act 168 (- n (if (== (and word 7) 2) 4294967296 1))) (ret 1 word)))
+        (if (== m 0) (ret 0 0))
+        (@s act 72 (@l m 0)) (if (== (@l m 0) 0) (@s act 80 0))
+        (if (!= (and (@l m 16) (shl 1 59)) 0)
+          (let ((counts i64 (call "rt_acr_win_page_counts" m)))
+            (@s act 168 (- n counts)) (@sr act 224 (and counts 4294967295)) (@s act 232 m) (ret 2 m)))
+        (@s act 168 (- n (if (!= (and (@l m 16) (shl 1 56)) 0) 4294967296 1)))
+        (ret 3 m)))
+    (routine "rt_acr_win_mail_val" ((word i64)) -> (val)
+      (if (== (and word 7) 2) (tailcall "rt_acr_decode_local_down" word))
+      (ret (if (== word 6) (true) (i64->val word))))
+    (routine "rt_acr_win_batch_pop" ((act i64) (page i64)) -> (val)
+      (let* ((i i64 (@l page 24)) (word i64 (loadx i64 (i64->ptr page) i 8 40)) (a i64 6) (d i64 6) (next i64 (+ i 1)))
+        (if (== word 4)
+          (progn (set! a (loadx i64 (i64->ptr page) (+ i 1) 8 40)) (set! d (loadx i64 (i64->ptr page) (+ i 2) 8 40))
+            (set! next (+ i 3))))
+        (if (!= (and word 7) 2) (@sr act 224 (- (@l act 224) 1)))
+        (if (< next (@l page 32)) (@s page 24 next)
+          (progn (@s act 232 0) (call-void "rt_acr_msg_free" page)))
+        (if (!= word 4) (tailcall "rt_acr_win_mail_val" word))
+        (let ((av val (if (== a 6) (true) (i64->val a))) (dv val (if (== d 6) (true) (i64->val d))))
+          (tailcall "rt_b_cons" av dv))))))
+
+;; Resolve a relative deadline once, before the first park. A message always beats an expired timer,
+;; and a killed receiver is refused before it can consume one. A raised refusal returns without mail.
+(def- xa-acr-win-mail-recv ()
+  '((routine "rt_acr_win_mail_wait" ((act i64) (seq i64) (deadline i64)) -> ()
+      (call-void "rt_w2p_fut_drain_dead" (tc-load base))
+      (if (>= (@la act 8) 0) (call-void "rt_acr_win_handback" 6 deadline)
+        (progn
+          (call-void "rt_acr_sim_release") (xchg i64 (i64->ptr act) 120 1)
+          (call "rt_acr_win_wait_until" (+ act 152) seq deadline 8) (@sr act 120 0))))
+    (routine "rt_acr_recv_mbox_impl" ((dl_ns i64)) -> (val i64)
+      (let* ((act i64 (call "rt_acr_current_actor")) (mlk i64 (+ act 64)) (seq i64 0)
+             (dl i64 (if (< dl_ns -1) (call "rt_acr_dl_after" (call "rt_acr_now_ns") (- -2 dl_ns)) dl_ns)))
+        (if (== act 0) (ret (nil) 0))
+        (while (== 1 1)
+          (if (!= (call "rt_acr_win_force_refuse") 0) (ret (nil) 0))
+          (let ((page i64 (@l act 232)))
+            (if (!= page 0) (ret (call "rt_acr_win_batch_pop" act page) 1)))
+          (@spin mlk) (set! seq (@l act 152))
+          (let-mv ((kind i64) (item i64)) (call "rt_acr_win_mail_take_locked" act)
+            (@unspin mlk)
+            (if (== kind 1) (ret (call "rt_acr_win_mail_val" item) 1))
+            (if (== kind 3)
+              (let-mv ((v val) (ok i64)) (call "rt_acr_recv_decode_wire" item) (if (!= ok 0) (ret v 1))))
+            (if (!= kind 0) (continue)))
+          (if (== dl 0) (ret (nil) 0))
+          (if (> dl 0) (if (>= (call "rt_acr_now_ns") dl) (ret (nil) 0)))
+          (call-void "rt_acr_win_mail_wait" act seq dl))
+        (ret (nil) 0)))
+    ;; Object code cannot track whether a selective receive ever stashed, so always look.
+    (routine "rt_acr_recv" () -> (val)
+      (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0)) (tailcall "rt_w2p_sb_cap_err_val"))
+      (let ((st i64 (val->i64 (tc-load root-stash))))
+        (if (== (and st 7) 1)
+          (let ((entry i64 (@l st 7)))
+            (if (!= (and entry 7) 1) (tailcall "rt_w2p_err_type_val"))
+            (tc-store root-stash (load val (i64->ptr st) 15))
+            (ret (load val (i64->ptr entry) 7)))))
+      (let-mv ((v val) (_ok i64)) (call "rt_acr_recv_mbox_impl" -1) (ret v)))))
+
+;; Encode on the sender before looking up the target. Word 2 stands for a value needing the wire form.
+(def- xa-acr-win-mail-send ()
+  '((routine "rt_acr_win_send_word" ((w i64)) -> (i64) (attrs noguard)
+      (if (== w (val->i64 (true))) (ret 6))
+      (ret (if (or (== (and w 7) 0) (== (and w 7) 3) (== w 7)) w 2)))
+    ;; Keep the last target pinned in the sender's TC. The reaper drops that reference.
+    (routine "rt_acr_win_send_local" ((tc i64) (lid i64) (payload i64) (kind i64)) -> (i64) (attrs noguard)
+      (if (== lid 1)
+        (let ((main i64 (@gla "acr_main_act"))) (ret (if (== main 0) 0 (call "rt_acr_deliver_msg" main payload kind)))))
+      (let ((hit i64 (@l tc 122944)))
+        (if (and (!= hit 0) (== (@l tc 122952) lid) (!= (@la hit 88) 0))
+          (ret (call "rt_acr_deliver_msg" hit payload kind)))
+        (let ((act i64 (call "rt_acr_tbl_lookup" lid)) (rc i64 0))
+          (if (== act 0) (ret 0))
+          (set! rc (call "rt_acr_deliver_msg" act payload kind))
+          (if (== (@l tc 122888) 0) (call-void "rt_acr_desc_release" act)
+            (progn (@s tc 122944 act) (@s tc 122952 lid) (if (!= hit 0) (call-void "rt_acr_desc_release" hit))))
+          (ret rc))))
+    (routine "rt_acr_send" ((pid val) (msg val)) -> (val)
+      (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0)) (tailcall "rt_w2p_sb_cap_err_val"))
+      (if (== (@gla "rt_multicore_active") 0) (call-void "rt_w2p_enter_multicore"))
+      (if (or (!= (and (val->i64 pid) 7) 5) (!= (and (@l (- (val->i64 pid) 5) 0) 248) 72))
+        (progn (call-void "rt_fatal_str" (data "acr_d_msg_not_pid")) (ret (nil))))
+      (if (== (call "rt_acr_current_actor") 0) (ret (nil)))
+      (let ((lid i64 (call "rt_acr_pid_lid" (@l (- (val->i64 pid) 5) 8))) (pair ptr (alloca 16)) (kind i64 1)
+            (w i64 (call "rt_acr_win_send_word" (val->i64 msg))))
+        (if (< lid 0) (progn (call-void "rt_fatal_str" (data "acr_d_msg_net_err")) (ret (nil))))
+        (if (== w 2)
+          (progn
+            (set! kind 0)
+            (if (== (and (val->i64 msg) 7) 1)
+              (let ((a i64 (call "rt_acr_win_send_word" (@l (val->i64 msg) 7)))
+                    (d i64 (call "rt_acr_win_send_word" (@l (val->i64 msg) 15))))
+                (if (and (!= a 2) (!= d 2))
+                  (progn (store i64 pair 0 a) (store i64 pair 8 d) (set! w (ptr->i64 pair)) (set! kind 2)))))
+            (if (== kind 0) (progn (set! w (call "rt_acr_wire_encode" msg 256)) (if (== w 0) (ret (nil)))))))
+        (let ((rc i64 (call "rt_acr_win_send_local" (tc-load base) lid w kind)))
+          (if (and (<= rc 0) (== kind 0)) (call-void "rt_acr_msg_free" w))
+          (if (== rc -2) (progn (call-void "rt_gc_oom") (ret (nil))))
+          (if (< rc 0) (progn (call-void "rt_fatal_str" (data "acr_d_msg_mbox_full")) (ret (nil))))
+          (ret msg))))
+    ;; Non-raising reply path for shared servers (lib/acr_ets.aln): nil on full mailbox, remote pid, OOM or
+    ;; unencodable message; t otherwise (a dead local target drops the message, matching rt_acr_send).
+    (routine "rt_acr_try_send" ((pid val) (msg val)) -> (val)
+      (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0)) (tailcall "rt_w2p_sb_cap_err_val"))
+      (if (== (@gla "rt_multicore_active") 0) (call-void "rt_w2p_enter_multicore"))
+      (if (or (!= (and (val->i64 pid) 7) 5) (!= (and (@l (- (val->i64 pid) 5) 0) 248) 72))
+        (progn (call-void "rt_fatal_str" (data "acr_d_msg_not_pid")) (ret (nil))))
+      (if (== (call "rt_acr_current_actor") 0) (ret (nil)))
+      (let ((lid i64 (call "rt_acr_pid_lid" (@l (- (val->i64 pid) 5) 8))) (pair ptr (alloca 16)) (kind i64 1)
+            (w i64 (call "rt_acr_win_send_word" (val->i64 msg))))
+        (if (< lid 0) (ret (nil)))
+        (if (== w 2)
+          (progn
+            (set! kind 0)
+            (if (== (and (val->i64 msg) 7) 1)
+              (let ((a i64 (call "rt_acr_win_send_word" (@l (val->i64 msg) 7)))
+                    (d i64 (call "rt_acr_win_send_word" (@l (val->i64 msg) 15))))
+                (if (and (!= a 2) (!= d 2))
+                  (progn (store i64 pair 0 a) (store i64 pair 8 d) (set! w (ptr->i64 pair)) (set! kind 2)))))
+            (if (== kind 0) (progn (set! w (call "rt_acr_try_wire_encode" msg 256)) (if (== w 0) (ret (nil)))))))
+        (let ((rc i64 (call "rt_acr_win_send_local" (tc-load base) lid w kind)))
+          (if (and (<= rc 0) (== kind 0)) (call-void "rt_acr_msg_free" w))
+          (if (< rc 0) (ret (nil)))
+          (ret (true)))))
+    ;; Windows cannot move pages between heaps. Copy; the consumed vector dies with its sender's reference.
+    (routine "rt_acr_send_move" ((pid val) (msg val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 32) (tailcall "rt_acr_send" pid msg))))
+
+;; VirtualFree releases whole reservations only. Message slabs are therefore kept at their high-water
+;; mark, and descriptor magazines carry no slab or TC-pool accounting.
+(def- xa-acr-win-mail-pools ()
+  '((routine "rt_acr_win_msg_give" ((first i64) (last i64) (n i64)) -> () (attrs noguard)
+      (let ((lk i64 (sym-addr "acr_msg_lock")))
+        (@spin lk)
+        (@s last 0 (@gl "acr_msg_head")) (@gs "acr_msg_head" first) (@gs "acr_msg_cnt" (+ (@gl "acr_msg_cnt") n))
+        (@unspin lk)))
+    (routine "rt_acr_msg_alloc_fresh" ((ms i64) (cap i64) (nsz i64)) -> (i64) (attrs noguard)
+      (let ((bm i64 (call "rt_pal_mmap_anon_raw" 65536)) (k i64 1))
+        (if (<= bm 0) (tailcall "rt_w2p_msg_alloc" 0))
+        (while (< k 15) (@s (+ bm (shl k 12)) 0 (+ bm (shl (+ k 1) 12))) (set! k (+ k 1)))
+        (call-void "rt_acr_win_msg_give" (+ bm 4096) (+ bm 61440) 15)
+        (tailcall "rt_acr_msg_node_init" bm nsz)))
+    (routine "rt_acr_msg_free" ((msg i64)) -> () (attrs noguard)
+      (if (== msg 0) (ret))
+      ;; Larger blocks and payloads that own references have their own release rules.
+      (if (or (!= (@l msg 8) 4096) (!= (and (@l msg 16) 3746994889972252672) 0)) (tailcall "rt_w2p_msg_free" msg))
+      (let ((ms i64 (call "rt_acr_mag_slot" 127600)))
+        (if (== ms 0) (progn (call-void "rt_acr_win_msg_give" msg msg 1) (ret)))
+        (@s msg 0 (@l ms 0)) (@s ms 0 msg) (@s ms 8 (+ (@l ms 8) 1))
+        (if (< (@l ms 8) 64) (ret))
+        (let ((last i64 msg) (i i64 1))
+          (while (< i 32) (set! last (@l last 0)) (set! i (+ i 1)))
+          (@s ms 0 (@l last 0)) (@s ms 8 32)
+          (call-void "rt_acr_win_msg_give" msg last 32))))
+    (routine "rt_acr_pool_lock" ((lk i64)) -> () (attrs noguard) (tailcall "rt_acr_win_reactor_acquire" lk))
+    (routine "rt_acr_sarg_free" ((m i64)) -> () (attrs noguard) (if (u> m 15) (call-void "rt_acr_msg_free" m)))
+    (routine "rt_acr_mag_pop" ((slot i64) (link i64) (blink i64) (glock i64) (gbatch i64)) -> (i64) (attrs noguard)
+      (let ((h i64 (@l slot 0)))
+        (if (!= h 0) (progn (@s slot 0 (@l (+ h link) 0)) (@s slot 8 (- (@l slot 8) 1)) (ret h)))
+        (if (== (@la gbatch 0) 0) (ret 0))
+        (call-void "rt_acr_pool_lock" glock)
+        (set! h (@l gbatch 0)) (if (!= h 0) (@s gbatch 0 (@l (+ h blink) 0)))
+        (@unspin glock)
+        (if (!= h 0) (progn (@s slot 0 (@l (+ h link) 0)) (@s slot 8 31))) (ret h)))
+    (routine "rt_acr_mag_push" ((slot i64) (node i64) (link i64) (blink i64) (glock i64) (gbatch i64)) -> () (attrs noguard)
+      (@s (+ node link) 0 (@l slot 0)) (@s slot 0 node) (@s slot 8 (+ (@l slot 8) 1))
+      (if (< (@l slot 8) 64) (ret))
+      (let ((last i64 node) (i i64 1))
+        (while (< i 32) (set! last (@l (+ last link) 0)) (set! i (+ i 1)))
+        (@s slot 0 (@l (+ last link) 0)) (@s slot 8 32) (@s (+ last link) 0 0)
+        (call-void "rt_acr_pool_lock" glock)
+        (@s (+ node blink) 0 (@l gbatch 0)) (@s gbatch 0 node) (@unspin glock)))))
+
+;; Native main joins lazily, on its own stack. An actor runs its closure by ordinary call and return:
+;; no saved context, catch target or stack jump. Every exit is a terminal handback that never resumes.
+(def- xa-acr-win-actor-routines ()
+  '((routine "rt_acr_ensure_main" () -> (i64) (attrs noguard)
+      (let ((act i64 (@gla "acr_main_act")) (lk i64 (sym-addr "acr_main_lock")))
+        (if (!= act 0) (ret act))
+        (@spin lk) (set! act (@gla "acr_main_act")) (if (!= act 0) (progn (@unspin lk) (ret act)))
+        (call "rt_acr_ensure_max_mbox")
+        (set! act (call "rt_acr_desc_alloc"))
+        (if (== act 0) (progn (@unspin lk) (call-void "rt_gc_oom") (ret 0)))
+        (@s act 0 1) (@s act 8 -1) (@s act 16 7) (store val (i64->ptr act) 104 (nil)) (@sr act 88 1)
+        (if (== (and (tc-load thread-kind) 4294967295) 0) (tc-store thread-kind (or (shl (@gla "rt_node_id") 32) 1)))
+        (call-void "rt_acr_tbl_insert" act) (@gsr "acr_main_act" act) (@unspin lk) (ret act)))
+    ;; Return nonzero for a failed entry. Before the first take, the reaper still owns the argument.
+    (routine "rt_acr_win_actor_run" () -> (i64)
+      (let* ((act i64 (@l (tc-load base) 122888)) (msg i64 (@l act 112)))
+        (if (== (@la act 192) 2) (ret 1))
+        (let ((fn val (load val (i64->ptr act) 104)) (args val (nil)))
+          (store val (i64->ptr act) 104 (nil)) (@sr act 112 0)
+          (if (!= msg 0)
+            (let-mv ((v val) (ok i64)) (call "rt_acr_recv_decode_wire" msg)
+              (if (== ok 0) (ret 1)) (set! args v)))
+          (let ((_result val (call-rt "rt_apply_list" fn args))) (ret 0)))))
+    (routine "rt_acr_actor_entry" () -> () (attrs noguard)
+      (let ((failed i64 (call "rt_acr_win_actor_catch")))
+        (call-void "rt_acr_win_handback_exit" (if (== failed 0) 3 4)) (ret)))))
+
+;; Portable bodies taken by name from the ordinary manifests. Everything absent from this list and
+;; reached from it needs a Windows body above, or the closed manifest does not link.
+(def- xa-acr-win-shared-names ()
+  (xa-obj-x64-str-set
+    '("rt_acr_desc_alloc" "rt_acr_desc_recycle" "rt_acr_glob_pop" "rt_acr_mag_slot"
+      "rt_acr_msg_mag" "rt_acr_msg_node_init" "rt_acr_msg_refill" "rt_acr_msg_alloc" "rt_acr_wire_encode" "rt_acr_try_wire_encode"
+      "rt_acr_recv_decode_wire" "rt_acr_mlane_free_list" "rt_acr_mlane_free_chain" "rt_acr_mv_drop"
+      "rt_acr_tbl_ensure" "rt_acr_tbl_ensure_try" "rt_acr_tbl_insert" "rt_acr_tbl_insert_new" "rt_acr_tbl_lookup"
+      "rt_acr_tbl_alive_lf" "rt_acr_tbl_unlink" "rt_acr_lid_next" "rt_acr_publish_actor" "rt_acr_ensure_max_mbox"
+      "rt_acr_current_actor" "rt_acr_pid_lid" "rt_acr_spawn_pick_w" "rt_acr_spawn" "rt_acr_spawn_link"
+      "rt_acr_spawn_link_install" "rt_acr_spawn_link_undo" "rt_acr_self" "rt_acr_make_ref" "rt_acr_pid_alive"
+      "rt_acr_trap_exit" "rt_acr_exit_signal" "rt_acr_exit_signal_remote" "rt_acr_pid_alive_remote"
+      "rt_acr_link" "rt_acr_unlink" "rt_acr_propagate_links" "rt_acr_otp_deliver_exit_sym"
+      "rt_acr_otp_link_has_locked" "rt_acr_otp_link_remove_locked" "rt_acr_otp_link_remove_lid_locked"
+      "rt_acr_otp_link_mark_locked" "rt_acr_otp_link_unmark_locked" "rt_acr_monitor" "rt_acr_demonitor"
+      "rt_acr_mon_node_try" "rt_acr_mon_local" "rt_acr_mon_imon_locked" "rt_acr_mons_push_locked"
+      "rt_acr_mons_sweep_locked" "rt_acr_mons_drop" "rt_acr_mons_reap" "rt_acr_deliver_down_to"
+      "rt_acr_deliver_rmon_down" "rt_acr_decode_local_down" "rt_acr_ok_cons" "rt_acr_recv_timeout"
+      "rt_acr_recv_deadline" "rt_acr_recv_mbox_raw" "rt_acr_recv_vec_kind" "rt_acr_recv_i64_vec"
+      "rt_acr_recv_f64_vec" "rt_acr_sys_time_ns" "rt_acr_sys_wall_seconds" "rt_acr_old_soft_end") (map)))
+
+;; The one reactor routine that is only a clock.
+(def- xa-acr-win-clock-names () (put (map) "rt_acr_monotonic_ns" t))
+
+;; Match the names in an independent signature list instead of deriving arities from the bodies.
+(def- xa-acr-win-shared-sigs (sigs wanted acc)
+  (if (null sigs) (reverse acc)
+    (xa-acr-win-shared-sigs (cdr sigs) wanted (if (has wanted (caar sigs)) (cons (car sigs) acc) acc))))
+
+;; Shared bodies plus the Windows mailbox, pools and entry. A remote identity is never reachable here.
+(def- xa-acr-win-actor-forms ()
+  (xa-append-fast
+    (xa-acr-win-rewrite (xa-append-fast (xa-acr-win-sched-shared (xa-acr-reactor-forms) (xa-acr-win-clock-names) nil)
+                       (xa-acr-win-sched-shared (xa-acr-rt-forms) (xa-acr-win-shared-names) nil))
+      '(((data "acr_d_node_msg_no_peer") . (data "acr_d_msg_net_err"))
+        ((call-void "rt_fatal_str" (data "acr_d_msg_killed")) . (call-void "rt_acr_win_self_kill"))))
+    (xa-acr-rt-core-expand
+      (xa-acr-rt-concat
+        (list (xa-acr-win-mail-wake) (xa-acr-win-mail-deliver) (xa-acr-win-mail-take) (xa-acr-win-mail-recv)
+          (xa-acr-win-mail-send) (xa-acr-win-mail-pools) (xa-acr-win-actor-routines))))))
+
+;; Portable signatures for the shared bodies and replacements, private ones for the Windows helpers.
+(def- xa-acr-win-actor-sigs ()
+  (xa-append-fast
+    (xa-acr-win-shared-sigs (xa-append-fast (xa-acr-reactor-expected-sigs) (xa-acr-rt-expected-sigs))
+      (xa-obj-x64-str-set
+        '("rt_acr_monotonic_ns" "rt_acr_deliver_msg" "rt_acr_recv_mbox_impl" "rt_acr_recv" "rt_acr_send" "rt_acr_try_send" "rt_acr_send_move"
+          "rt_acr_msg_alloc_fresh" "rt_acr_msg_free" "rt_acr_sarg_free" "rt_acr_pool_lock" "rt_acr_mag_pop" "rt_acr_mag_push"
+          "rt_acr_ensure_main" "rt_acr_actor_entry") (xa-acr-win-shared-names)) nil)
+    (xa-acr-parse-sigs
+      (cat "rt_acr_win_unpark_locked:i:i rt_acr_win_unpark_signal:i: rt_acr_win_mail_append_locked:iii:i "
+        "rt_acr_win_page_counts:i:i rt_acr_win_mail_take_locked:i:ii rt_acr_win_mail_val:i:v rt_acr_win_batch_pop:ii:v "
+        "rt_acr_win_mail_wait:iii: rt_acr_win_send_word:i:i rt_acr_win_send_local:iiii:i rt_acr_win_msg_give:iii: "
+        "rt_acr_win_actor_run::i"))))
+
+;; Reference counting, descriptor clearing and the actor escape boundary. Only rt_acr_win_actor_catch
+;; calls Alien code: it consumes any pending escape so rt_acr_actor_entry never escapes to its fiber.
+(def- xa-acr-win-actor-asm-ir ()
+  (xa-append-fast (xa-acr-x64-desc-release-ir)
+    (reverse (xa-asm nil
+               (label "rt_acr_clear_desc") (pxor-xx 0 0) (xa-acr-x64-zero-qwords 0 32) (ret)
+               (label "rt_acr_win_actor_catch") (push 5) (mov-rr 5 4)
+               (call "rt_acr_win_actor_run") (cmp-mi32 15 123008 0) (jcc "e" ".Lacr_win_ac_ok")
+               (call "rt_win_take") (mov-ri 0 1)
+               (label ".Lacr_win_ac_ok") (pop 5) (ret)))))
+
+;; Signatures of the three leaves.
+(def- xa-acr-win-actor-asm-roots ()
+  (xa-acr-parse-sigs "rt_acr_desc_release:i: rt_acr_clear_desc:i: rt_acr_win_actor_catch::i"))
+
+;; Mailbox, table, descriptor and symbol state, then the first-class actor closures.
+(def- xa-acr-win-actor-data-ir ()
+  (reverse
+    (->> (xa-acr-emit-qspecs
+           '("acr_main_lock" "acr_main_act" ("acr_max_mbox" . 1000000) "acr_max_mbox_inited" "acr_tbl_lock" "acr_tbl_ptr"
+             "acr_desc_lock" "acr_desc_ptr" "acr_desc_end" "acr_desc_free" "acr_desc_batches" "acr_msg_lock" "acr_msg_head"
+             "acr_msg_cnt" "acr_msg_cap" "acr_msg_batches" "acr_msg_gact" "acr_mlane_free" "acr_rr_seed"
+             ("acr_next_ref" . 1) ("acr_rmon_next_ref" . 1) "acr_test_mon_fail"
+             "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error")
+           (xa-asm nil (align8)))
+      (xa-rt-data-bclo "rt_acr_clo_self" "rt_acr_self" 0)
+      (xa-rt-data-bclo "rt_acr_clo_spawn" "rt_acr_spawn" 2)
+      (xa-rt-data-bclo "rt_acr_clo_send" "rt_acr_send" 2)
+      (xa-rt-data-bclo "rt_acr_clo_recv" "rt_acr_recv" 0)
+      (xa-rt-data-bclo "rt_acr_clo_recv_timeout" "rt_acr_recv_timeout" 1)
+      (xa-rt-data-bclo "rt_acr_clo_recv_mbox_raw" "rt_acr_recv_mbox_raw" 1)
+      (xa-rt-data-bclo "rt_acr_clo_monitor" "rt_acr_monitor" 1))))
+
+;; Closure entries are this fragment's only data relocations.
+(def- xa-acr-win-actor-reloc-targets ()
+  '("rt_acr_self" "rt_acr_spawn" "rt_acr_send" "rt_acr_recv" "rt_acr_recv_timeout" "rt_acr_recv_mbox_raw" "rt_acr_monitor"))
 ;; Assemble the actor spawn builtin with unchanged allocation and cleanup scopes.
 (def- xa-acr-rt-abi-spawn ()
   `(

@@ -420,7 +420,7 @@ i64(ret -38))"))
 
 ;; Return the Unix-domain, TCP, UDP and node signature entries, in their xa-acr-reactor-forms order.
 (def- xa-acr-reactor-net-sigs ()
-  (xa-acr-parse-sigs "rt_acr_ux_lstat:ii:i rt_acr_unix_listen:v:v rt_acr_unix_connect:v:v rt_acr_unix_accept:v:v rt_acr_ux_read_line_impl:vii:v rt_acr_unix_read_line:v:v rt_acr_unix_read_line_bounded:vvv:v rt_acr_ux_write_impl:vvi:v rt_acr_unix_write:vv:v rt_acr_unix_write_bounded:vvv:v rt_acr_unix_close:v:v rt_acr_tcp_fd_lock_ptr:i:i rt_acr_tcp_fd_publish:i:v rt_acr_tcp_fd_slot_locked:i:i rt_acr_tcp_fd_live_p:i:i rt_acr_tcp_fd_unpin_cur:: rt_acr_tcp_fd_get:i:i rt_acr_tcp_fd_take:i:i rt_acr_tcp_fd_put_close:i: rt_acr_tcp_fd_put:i: rt_acr_net_wait_dl:ii:ii rt_acr_connect_wait:iii:i rt_acr_monotonic_ns:v:v rt_acr_tcp_listen_publish:ii:v rt_acr_tcp_listen:v:v rt_acr_tcp_listen_reuseport:v:v rt_acr_tcp_accept:vv:v rt_acr_tcp_accept_poll:iiii:i rt_acr_tcp_accept_publish:i:v rt_acr_tcp_connect:vvv:v rt_acr_tcp_read:vvv:v rt_acr_tcp_read_stk:vvv:v rt_acr_tcp_read_pinned:iiii:v rt_acr_upb_read_pinned:iiii:v rt_acr_tcp_read_core:vvvi:v rt_acr_tcp_rbuf::i rt_acr_tcp_peer_format:viii:v rt_acr_tcp_peer_addr:v:v rt_acr_tcp_write_slow:ivii:v rt_acr_tcp_write_pinned:iviii:v rt_acr_tcp_write_err:i:v rt_acr_tcp_write:vvv:v rt_acr_tcp_owner_cas:vvvv:v rt_acr_tcp_sendfile:vvv:v rt_acr_xfer_live:ii:i rt_acr_xfer_deadline:i:i rt_acr_tcp_xfer:vvvi:v rt_acr_tcp_file_open:iii:ii rt_acr_tcp_sendfile_impl:iiiiii:i rt_acr_uring_probe::i rt_acr_tcp_close:v:v rt_acr_parse_ipv6:iii:i rt_acr_fmt_ipv4:i:v rt_acr_fmt_ipv6:i:v rt_acr_tcp6_listen:v:v rt_acr_tcp6_listen_reuseport:v:v rt_acr_tcp6_connect:vvv:v rt_acr_udp_bind:vv:v rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_udp_recv_batch:vvvv:v rt_acr_udp_send_batch:vvvvv:v rt_acr_udp_set_gro:vv:v rt_acr_udp_send_gso:vvvvvv:v rt_acr_udp_gro_split:iiii:v rt_acr_udp_recv_gro:vvv:v rt_acr_udp_close:v:v rt_acr_node_backoff:i: rt_acr_node_lock_peer:ii:i rt_acr_node_wait_dl:iii:i rt_acr_node_xfer:iiiii:ii rt_acr_node_client_hs:i:i rt_acr_node_dial:iii:i rt_acr_node_peer_get:i:i rt_acr_node_drop_fd_locked:ii: rt_acr_node_write_frame:iiii:i rt_acr_node_write_frame_locked:iiii:i rt_acr_node_send_remote:iiv:v rt_acr_node_try_send_remote:iiv:v rt_acr_node_send_mon_req:iiiiii:i rt_acr_node_read_exact_dl:iiii:i rt_acr_ctrl_write_exact:iiii:i rt_acr_ctrl_alloc::i rt_acr_ctrl_free:i: rt_acr_ctrl_worker_entry:i: rt_acr_ctrl_ensure:: rt_acr_ctrl_submit:i:i rt_acr_node_send_down_async:iiiii: rt_acr_node_send_demon_async:iiiiii: rt_acr_peer_watch_read_hdr:iiii:i rt_acr_peer_watch_loop:i: rt_acr_node_read_hdr:ii:i rt_acr_node_conn_loop:i: rt_acr_node_accept_loop:i: rt_acr_node_listen_done:iii:v rt_acr_node_listen:vv:v rt_acr_node_connect:vvv:v rt_acr_node_send_hello:i: rt_acr_peer_take_hello:iiii: rt_acr_node_wait_hello:ii:i rt_acr_node_send_exit:vviiv:v rt_acr_exit_frame_sender_ok:iiiii:i rt_acr_exit_apply_frame:iiiii: rt_acr_node_try_reserve:iii:i rt_acr_node_discard:iii:i rt_acr_node_new_creation:i:i"))
+  (xa-acr-parse-sigs "rt_acr_ux_lstat:ii:i rt_acr_unix_listen:v:v rt_acr_unix_connect:v:v rt_acr_unix_accept:v:v rt_acr_ux_read_line_impl:vii:v rt_acr_unix_read_line:v:v rt_acr_unix_read_line_bounded:vvv:v rt_acr_ux_write_impl:vvi:v rt_acr_unix_write:vv:v rt_acr_unix_write_bounded:vvv:v rt_acr_unix_close:v:v rt_acr_tcp_fd_lock_ptr:i:i rt_acr_tcp_fd_publish:i:v rt_acr_tcp_fd_slot_locked:i:i rt_acr_tcp_fd_live_p:i:i rt_acr_tcp_fd_unpin_cur:: rt_acr_tcp_fd_get:i:i rt_acr_tcp_fd_take:i:i rt_acr_tcp_fd_put_close:i: rt_acr_tcp_fd_put:i: rt_acr_net_wait_dl:ii:ii rt_acr_connect_wait:iii:i rt_acr_dns_local_only::v rt_acr_dns_udp_bind:vv:v rt_acr_dns_udp_close:v:v rt_acr_monotonic_ns:v:v rt_acr_tcp_listen_publish:ii:v rt_acr_tcp_listen:v:v rt_acr_tcp_listen_reuseport:v:v rt_acr_tcp_accept:vv:v rt_acr_tcp_accept_poll:iiii:i rt_acr_tcp_accept_publish:i:v rt_acr_tcp_connect:vvv:v rt_acr_tcp_read:vvv:v rt_acr_tcp_read_stk:vvv:v rt_acr_tcp_read_pinned:iiii:v rt_acr_upb_read_pinned:iiii:v rt_acr_tcp_read_core:vvvi:v rt_acr_tcp_rbuf::i rt_acr_tcp_peer_format:viii:v rt_acr_tcp_peer_addr:v:v rt_acr_tcp_write_slow:ivii:v rt_acr_tcp_write_pinned:iviii:v rt_acr_tcp_write_err:i:v rt_acr_tcp_write:vvv:v rt_acr_tcp_owner_cas:vvvv:v rt_acr_tcp_sendfile:vvv:v rt_acr_xfer_live:ii:i rt_acr_xfer_deadline:i:i rt_acr_tcp_xfer:vvvi:v rt_acr_tcp_file_open:iii:ii rt_acr_tcp_sendfile_impl:iiiiii:i rt_acr_uring_probe::i rt_acr_tcp_close:v:v rt_acr_parse_ipv6:iii:i rt_acr_fmt_ipv4:i:v rt_acr_fmt_ipv6:i:v rt_acr_tcp6_listen:v:v rt_acr_tcp6_listen_reuseport:v:v rt_acr_tcp6_connect:vvv:v rt_acr_udp_bind:vv:v rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_udp_recv_batch:vvvv:v rt_acr_udp_send_batch:vvvvv:v rt_acr_udp_set_gro:vv:v rt_acr_udp_send_gso:vvvvvv:v rt_acr_udp_gro_split:iiii:v rt_acr_udp_recv_gro:vvv:v rt_acr_udp_close:v:v rt_acr_node_backoff:i: rt_acr_node_lock_peer:ii:i rt_acr_node_wait_dl:iii:i rt_acr_node_xfer:iiiii:ii rt_acr_node_client_hs:i:i rt_acr_node_dial:iii:i rt_acr_node_peer_get:i:i rt_acr_node_drop_fd_locked:ii: rt_acr_node_write_frame:iiii:i rt_acr_node_write_frame_locked:iiii:i rt_acr_node_send_remote:iiv:v rt_acr_node_try_send_remote:iiv:v rt_acr_node_send_mon_req:iiiiii:i rt_acr_node_read_exact_dl:iiii:i rt_acr_ctrl_write_exact:iiii:i rt_acr_ctrl_alloc::i rt_acr_ctrl_free:i: rt_acr_ctrl_worker_entry:i: rt_acr_ctrl_ensure:: rt_acr_ctrl_submit:i:i rt_acr_node_send_down_async:iiiii: rt_acr_node_send_demon_async:iiiiii: rt_acr_peer_watch_read_hdr:iiii:i rt_acr_peer_watch_loop:i: rt_acr_node_read_hdr:ii:i rt_acr_node_conn_loop:i: rt_acr_node_accept_loop:i: rt_acr_node_listen_done:iii:v rt_acr_node_listen:vv:v rt_acr_node_connect:vvv:v rt_acr_node_send_hello:i: rt_acr_peer_take_hello:iiii: rt_acr_node_wait_hello:ii:i rt_acr_node_send_exit:vviiv:v rt_acr_exit_frame_sender_ok:iiiii:i rt_acr_exit_apply_frame:iiiii: rt_acr_node_try_reserve:iii:i rt_acr_node_discard:iii:i rt_acr_node_new_creation:i:i"))
 
 ;; Return the Phase 3 helpers' signatures for both native emitters.
 (def- xa-acr-reactor-p3-sigs ()
@@ -470,3 +470,85 @@ i64(ret -38))"))
       (xa-append-fast (xa-acr-reactor-data-ir) (xa-acr-uring-data-ir))
       (xa-append-fast (xa-acr-reactor-data-labels) (xa-acr-uring-data-labels))
       (xa-acr-reactor-reloc-targets))))
+
+;;; Standalone internal Windows fragment. No selection in the public or Unix manifests.
+
+;; The wait callback runs on an arbitrary Windows pool thread, without an Alien TC. Its
+;; only nonvolatile register is saved RBX. Keep home space and alignment for every call.
+(def- xa-acr-win-reactor-asm-ir ()
+  (reverse
+    (xa-asm nil
+      (label "rt_acr_win_reactor_callback") (push 3) (sub-ri 4 32) (mov-rr 3 2)
+      ;; The same exchange word as the Alien side. Yield on contention: its holder may be descheduled.
+      (label ".Lacr_win_callback_lock") (lea-rip 1 "acr_win_queue") (mov-ri 0 1) (lock-xchg-mr 1 0 0)
+      (test-rr 0 0) (jcc "e" ".Lacr_win_callback_locked")
+      (pause) (call "SwitchToThread") (jmp ".Lacr_win_callback_lock")
+      (label ".Lacr_win_callback_locked")
+      ;; Drain may disarm while the callback runs. Once disabled, no future enqueue.
+      (mov-rm 0 3 72) (test-rr 0 0) (jcc "ne" ".Lacr_win_callback_skip")
+      (mov-rm 0 3 64) (test-rr 0 0) (jcc "ne" ".Lacr_win_callback_skip")
+      (mov-mr 3 56 0) (mov-rm 0 3 8) (mov-mr 3 64 0)
+      (lea-rip 1 "acr_win_queue") (mov-rm 0 1 16) (test-rr 0 0) (jcc "e" ".Lacr_win_callback_first")
+      (mov-mr 0 56 3) (jmp ".Lacr_win_callback_tail")
+      (label ".Lacr_win_callback_first") (mov-mr 1 8 3)
+      (label ".Lacr_win_callback_tail") (mov-mr 1 16 3) (mov-mi64 1 0 0)
+      (mov-rm 1 1 24) (call "SetEvent")
+      (shl-ri 0 32) (test-rr 0 0) (jcc "ne" ".Lacr_win_callback_return")
+      (label ".Lacr_win_callback_fatal") (mov-ri 1 0) (mov-ri 2 0) (mov-ri 8 0)
+      (call "RaiseFailFastException") (jmp ".Lacr_win_callback_fatal")
+      (label ".Lacr_win_callback_skip") (lea-rip 1 "acr_win_queue") (mov-mi64 1 0 0)
+      (label ".Lacr_win_callback_return") (add-ri 4 32) (pop 3) (ret))))
+
+;; PTP_WAIT_CALLBACK(instance, context, wait, result) is address-taken only, never an Alien call.
+(def- xa-acr-win-reactor-asm-roots ()
+  (xa-acr-parse-sigs "rt_acr_win_reactor_callback:iiii:"))
+
+;; State and ready FIFO use separate zero-initialized exchange locks.
+(def- xa-acr-win-reactor-data-ir ()
+  (reverse (xa-acr-emit-qspecs '("acr_win_reactor" 15 "acr_win_queue" 3) (xa-asm nil (align8)))))
+
+;; Declare all static storage, including the queue referenced from native IR.
+(def- xa-acr-win-reactor-data-labels ()
+  '("acr_win_reactor" "acr_win_queue"))
+
+;; Exact kernel32 and ws2_32 imports of this fragment, excluding the PAL clock dependency.
+(def- xa-acr-win-reactor-imports ()
+  '("SwitchToThread" "SetEvent" "CreateEventW" "WaitForSingleObject"
+    "CloseHandle" "RaiseFailFastException" "VirtualAlloc" "VirtualFree" "HeapAlloc" "HeapFree" "GetProcessHeap"
+    "CreateThreadpoolWait" "SetThreadpoolWait" "WaitForThreadpoolWaitCallbacks" "CloseThreadpoolWait"
+    "WSAStartup" "WSACleanup" "WSACreateEvent" "WSACloseEvent" "WSAEventSelect" "WSAEnumNetworkEvents"
+    "WSAGetLastError" "ioctlsocket" "setsockopt" "closesocket"))
+
+;; Expand just this target's private Alien-S routines. No socket wrappers or scheduler policy.
+(def- xa-acr-win-reactor-forms ()
+  (xa-air-rt-w1n-expand-list
+    (xa-acr-reactor-concat
+      (list (xa-acr-win-reactor-base) (xa-acr-win-reactor-slots) (xa-acr-win-reactor-queue)
+        (xa-acr-win-reactor-release) (xa-acr-win-reactor-register) (xa-acr-win-reactor-heap)
+        (xa-acr-win-reactor-timers) (xa-acr-win-reactor-wakes) (xa-acr-win-reactor-cancel)
+        (xa-acr-win-reactor-park) (xa-acr-win-reactor-begin) (xa-acr-win-reactor-end)
+        (xa-acr-win-reactor-events) (xa-acr-win-reactor-close) (xa-acr-win-reactor-consume)
+        (xa-acr-win-reactor-shutdown))) nil (xa-air-rt-w1n-stmpl) nil))
+
+;; Keep arities independent of the form builders so the optional manifest checks them.
+(def- xa-acr-win-reactor-expected-sigs ()
+  (xa-acr-parse-sigs
+    (cat "rt_acr_win_reactor_acquire:i: rt_acr_win_reactor_lock:: rt_acr_win_reactor_unlock:: rt_acr_win_reactor_fatal:: "
+      "rt_acr_win_reactor_signal:: rt_acr_win_reactor_free:i: rt_acr_win_reactor_cleanup:: rt_acr_win_reactor_init::i "
+      "rt_acr_win_reactor_slot:i:i rt_acr_win_reactor_publish:i:i rt_acr_win_reactor_recycle:i: rt_acr_win_reactor_get:ii:i "
+      "rt_acr_win_reactor_enqueue:i: rt_acr_win_reactor_drop:i: rt_acr_win_reactor_put:i: "
+      "rt_acr_win_reactor_release:i:i rt_acr_win_reactor_dispose:ii: rt_acr_win_reactor_setup:iii:i rt_acr_win_reactor_register:ii:i "
+      "rt_acr_reactor_heap_place:iiii: rt_acr_reactor_heap_up:iiii: rt_acr_reactor_heap_down:iiiii: rt_acr_reactor_heap_remove:ii: "
+      "rt_acr_win_reactor_now::i rt_acr_win_reactor_arm:i:i rt_acr_win_reactor_disarm:i: "
+      "rt_acr_win_reactor_notify:ii: rt_acr_win_reactor_pop_wake::i rt_acr_win_reactor_unlink:ii: rt_acr_win_reactor_select:i: "
+      "rt_acr_win_reactor_revoke:i: rt_acr_win_reactor_cancel:i: rt_acr_win_reactor_terminal:ii: rt_acr_win_reactor_expire:: "
+      "rt_acr_win_reactor_park:iii:i rt_acr_win_reactor_valid:i:i rt_acr_win_reactor_claim:ii:i rt_acr_win_reactor_begin:ii:i "
+      "rt_acr_win_reactor_end:iiii:i rt_acr_win_reactor_edge:ii: rt_acr_win_reactor_events:ii: rt_acr_win_reactor_connected:i:i rt_acr_win_reactor_enum:i: "
+      "rt_acr_win_reactor_invalidate:i: rt_acr_win_reactor_close_wait:iii:i rt_acr_win_reactor_close:ii:i rt_acr_win_reactor_drain:i: "
+      "rt_acr_win_reactor_consume::i rt_acr_win_reactor_delay:i:i rt_acr_win_reactor_step:i:i rt_acr_win_reactor_stop:: rt_acr_win_reactor_finish::i")))
+
+;; Private test/integration entry, intentionally not a CLI target.
+(def- xa-acr-win-reactor-manifest ()
+  (xa-acr-mk-manifest "xa_acr_win_reactor" (xa-acr-win-reactor-forms) (xa-acr-win-reactor-expected-sigs)
+    nil (xa-acr-win-reactor-asm-ir) (xa-acr-win-reactor-asm-roots)
+    (xa-acr-win-reactor-data-ir) (xa-acr-win-reactor-data-labels) nil))

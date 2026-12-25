@@ -711,13 +711,16 @@ cur cur($x6 cur 56))($x24 pick 1))($x9(nxt($x6 cur 56))(if(== prev 0)(store i64 
     (routine "rt_acr_rn_tag" ((w i64)) -> (i64)
       (attrs noguard)
       (ret (or (shl (+ (shl (load-acq i64 (i64->ptr w) 144) 7) (load-acq i64 (i64->ptr w) 120)) 1) 1)))))
-;; Emit the cross-worker stealing path (lock-free Chase-Lev steal first, then overflow FIFO & runnext rescue).
-(def- xa-acr-rt-core-steal ()
+;; Emit the cross-worker stealing path with parameterized scheduler-TC victim cursor offset.
+(def- xa-acr-rt-core-steal-at (cur)
   (xa-air-rt-tmpl-p
-    "((routine \"rt_acr_try_steal\" ((w i64) (full i64)) -> (i64) (attrs noguard) (if (== (load-acq i64 (i64->ptr (sym-addr \"acr_steal_enabled\")) 0) 0) (ret 0)) (let ((nw_s i64 (load-acq i64 (i64->ptr (sym-addr \"acr_nworkers\")) 0))) (if (<= nw_s 1) (ret 0)) (let* ((wid i64 (load i64 (i64->ptr w) 72)) (warr_s i64 (load-acq i64 (i64->ptr (sym-addr \"acr_workers_ptr\")) 0)) (stc i64 (load i64 (i64->ptr w) 48)) (bounded i64 (if (and (== full 0) (> nw_s 17)) 1 0)) (max_k i64 (if (!= bounded 0) 16 (- nw_s 1))) (cur_c i64 (if (!= bounded 0) (load i64 (i64->ptr (+ stc 123008)) 0) 0)) (vid i64 (if (and (!= bounded 0) (> cur_c 0) (<= cur_c nw_s)) (- cur_c 1) (+ wid 1))) (seen i64 0) (k i64 0)) (if (== warr_s 0) (ret 0)) (if (>= vid nw_s) (set! vid 0)) (if (!= bounded 0) (let ((nc i64 (+ vid 16))) (store i64 (i64->ptr (+ stc 123008)) 0 (+ (if (>= nc nw_s) (- nc nw_s) nc) 1)))) (while (< k max_k) (if (>= vid nw_s) (set! vid 0)) (if (== vid wid) (progn (set! vid (+ vid 1)) (if (>= vid nw_s) (set! vid 0)))) (let* ((victim i64 (+ warr_s (* vid 192))) (v_stc i64 (load-acq i64 (i64->ptr victim) 48)) (v_cl0 i64 (if (!= v_stc 0) (- (load-acq i64 (i64->ptr (+ v_stc 128000)) 0) (load-acq i64 (i64->ptr (+ v_stc 127936)) 0)) 0)) (v_cl i64 (if (> v_cl0 0) v_cl0 0)) (v_inb i64 (if (and (!= v_stc 0) (!= (load-acq i64 (i64->ptr (+ v_stc 130304)) 0) 0)) 1 0)) (vlen i64 (+ (+ v_cl v_inb) (load-acq i64 (i64->ptr victim) 152))) (vrn_h i64 (if (> vlen 0) 0 (load-acq i64 (i64->ptr victim) 80))) (snap i64 (+ (+ stc 114688) (shl (and vid 255) 4))) (go i64 (if (>= vlen 256) 1 0))) (if (> vlen 0) (set! seen (or seen 1))) (if (== (load-acq i64 (i64->ptr victim) 176) 0) (set! seen (or seen 2))) (if (and (or (> vlen 0) (!= vrn_h 0)) (== go 0)) (let ((tag i64 (if (> vlen 0) (shl (load-acq i64 (i64->ptr victim) 160) 1) (call \"rt_acr_rn_tag\" victim)))) (if (!= tag (load i64 (i64->ptr snap) 0)) (progn (store i64 (i64->ptr snap) 0 tag) (store i64 (i64->ptr snap) 8 0) (if (!= vrn_h 0) (set! seen (or seen 2)))) (let ((now i64 (call \"rt_acr_clock_now\" stc)) (t0 i64 (load i64 (i64->ptr snap) 8))) (set! seen (or seen 1)) (if (== t0 0) (store i64 (i64->ptr snap) 8 (if (== now 0) 1 now)) (if (or (< now t0) (>= (- now t0) 200000)) (set! go 1))))))) (if (and (!= go 0) (> v_cl 0) (!= v_stc 0)) $sv) (if (and (!= go 0) (!= v_inb 0) (!= v_stc 0)) (let ((isa i64 (call \"rt_acr_inbox_steal\" w wid victim v_stc snap))) (if (!= isa 0) (ret isa)))) (if (and (!= go 0) (or (!= (load-acq i64 (i64->ptr victim) 8) 0) (!= (load-acq i64 (i64->ptr victim) 80) 0)) (== (load-acq i64 (i64->ptr victim) 0) 0)) (let-mv ((old_lk i64) (got_lk b1)) (cas i64 (i64->ptr victim) 0 0 1) (if got_lk (let* ((cur i64 0) (prev i64 0) (want i64 (shr (load i64 (i64->ptr victim) 152) 1)) (lim i64 (if (< want 1) 1 (if (> want 32) 32 want))) (got i64 0) (scanned i64 0) (first i64 0) (last i64 0)) (set! cur (load i64 (i64->ptr victim) 8)) (while (and (!= cur 0) (< got lim) (< scanned 64)) (let ((vnxt i64 (load i64 (i64->ptr cur) 56))) (set! scanned (+ scanned 1)) (if (and (== (load i64 (i64->ptr cur) 16) 0) (== (load i64 (i64->ptr cur) 144) 0)) (progn (if (== prev 0) (store i64 (i64->ptr victim) 8 vnxt) (store i64 (i64->ptr prev) 56 vnxt)) (if (== vnxt 0) (store i64 (i64->ptr victim) 16 prev)) (store-rel i64 (i64->ptr cur) 8 wid) (if (== first 0) (set! first cur) (store i64 (i64->ptr last) 56 cur)) (set! last cur) (set! got (+ got 1))) (set! prev cur)) (set! cur vnxt))) (if (> got 0) (progn (call-void \"rt_acr_runq_dec_locked\" victim got) (store i64 (i64->ptr victim) 56 (- (load i64 (i64->ptr victim) 56) got)) (store i64 (i64->ptr last) 56 0) (call-void \"rt_spin_unlock\" victim) (store i64 (i64->ptr snap) 8 0) (store i64 (i64->ptr first) 16 1) (let ((rest i64 (load i64 (i64->ptr first) 56)) (ldp i64 (+ (load i64 (i64->ptr w) 48) 127576))) (store i64 (i64->ptr first) 56 0) (store i64 (i64->ptr ldp) 0 (+ (load i64 (i64->ptr ldp) 0) got)) (if (!= rest 0) (progn (while (!= rest 0) (let ((rn i64 (load i64 (i64->ptr rest) 56))) (store i64 (i64->ptr rest) 56 0) $pp (set! rest rn))) (call-void \"rt_acr_wake_sleeping_peer\" w)))) (ret first)) (let ((vrn i64 (load-acq i64 (i64->ptr victim) 80))) (if (and (!= vrn 0) (== (load i64 (i64->ptr vrn) 16) 0) (== (load i64 (i64->ptr vrn) 144) 0) (== (call \"rt_acr_rn_tag\" victim) (load i64 (i64->ptr snap) 0))) (let-mv ((_old_rn i64) (rn_ok b1)) (cas i64 (i64->ptr victim) 80 vrn 0) (if rn_ok (progn (store-rel i64 (i64->ptr vrn) 8 wid) (store i64 (i64->ptr vrn) 56 0) (store i64 (i64->ptr vrn) 16 1) (store i64 (i64->ptr victim) 56 (- (load i64 (i64->ptr victim) 56) 1)) (call-void \"rt_spin_unlock\" victim) (let ((ldp i64 (+ (load i64 (i64->ptr w) 48) 127576))) (store i64 (i64->ptr ldp) 0 (+ (load i64 (i64->ptr ldp) 0) 1))) (store i64 (i64->ptr snap) 8 0) (ret vrn)) (call-void \"rt_spin_unlock\" victim))) (call-void \"rt_spin_unlock\" victim))))))))) (set! vid (+ vid 1)) (set! k (+ k 1))) (store i64 (i64->ptr w) 168 seen) (ret 0)))))"
-    "$sv $pp"
-    (list (xa-acr-cl-steal-victim-form 'w 'wid 'victim 'v_stc 'v_cl 'snap)
+    "((routine \"rt_acr_try_steal\" ((w i64) (full i64)) -> (i64) (attrs noguard) (if (== (load-acq i64 (i64->ptr (sym-addr \"acr_steal_enabled\")) 0) 0) (ret 0)) (let ((nw_s i64 (load-acq i64 (i64->ptr (sym-addr \"acr_nworkers\")) 0))) (if (<= nw_s 1) (ret 0)) (let* ((wid i64 (load i64 (i64->ptr w) 72)) (warr_s i64 (load-acq i64 (i64->ptr (sym-addr \"acr_workers_ptr\")) 0)) (stc i64 (load i64 (i64->ptr w) 48)) (bounded i64 (if (and (== full 0) (> nw_s 17)) 1 0)) (max_k i64 (if (!= bounded 0) 16 (- nw_s 1))) (cur_c i64 (if (!= bounded 0) (load i64 (i64->ptr (+ stc $cur)) 0) 0)) (vid i64 (if (and (!= bounded 0) (> cur_c 0) (<= cur_c nw_s)) (- cur_c 1) (+ wid 1))) (seen i64 0) (k i64 0)) (if (== warr_s 0) (ret 0)) (if (>= vid nw_s) (set! vid 0)) (if (!= bounded 0) (let ((nc i64 (+ vid 16))) (store i64 (i64->ptr (+ stc $cur)) 0 (+ (if (>= nc nw_s) (- nc nw_s) nc) 1)))) (while (< k max_k) (if (>= vid nw_s) (set! vid 0)) (if (== vid wid) (progn (set! vid (+ vid 1)) (if (>= vid nw_s) (set! vid 0)))) (let* ((victim i64 (+ warr_s (* vid 192))) (v_stc i64 (load-acq i64 (i64->ptr victim) 48)) (v_cl0 i64 (if (!= v_stc 0) (- (load-acq i64 (i64->ptr (+ v_stc 128000)) 0) (load-acq i64 (i64->ptr (+ v_stc 127936)) 0)) 0)) (v_cl i64 (if (> v_cl0 0) v_cl0 0)) (v_inb i64 (if (and (!= v_stc 0) (!= (load-acq i64 (i64->ptr (+ v_stc 130304)) 0) 0)) 1 0)) (vlen i64 (+ (+ v_cl v_inb) (load-acq i64 (i64->ptr victim) 152))) (vrn_h i64 (if (> vlen 0) 0 (load-acq i64 (i64->ptr victim) 80))) (snap i64 (+ (+ stc 114688) (shl (and vid 255) 4))) (go i64 (if (>= vlen 256) 1 0))) (if (> vlen 0) (set! seen (or seen 1))) (if (== (load-acq i64 (i64->ptr victim) 176) 0) (set! seen (or seen 2))) (if (and (or (> vlen 0) (!= vrn_h 0)) (== go 0)) (let ((tag i64 (if (> vlen 0) (shl (load-acq i64 (i64->ptr victim) 160) 1) (call \"rt_acr_rn_tag\" victim)))) (if (!= tag (load i64 (i64->ptr snap) 0)) (progn (store i64 (i64->ptr snap) 0 tag) (store i64 (i64->ptr snap) 8 0) (if (!= vrn_h 0) (set! seen (or seen 2)))) (let ((now i64 (call \"rt_acr_clock_now\" stc)) (t0 i64 (load i64 (i64->ptr snap) 8))) (set! seen (or seen 1)) (if (== t0 0) (store i64 (i64->ptr snap) 8 (if (== now 0) 1 now)) (if (or (< now t0) (>= (- now t0) 200000)) (set! go 1))))))) (if (and (!= go 0) (> v_cl 0) (!= v_stc 0)) $sv) (if (and (!= go 0) (!= v_inb 0) (!= v_stc 0)) (let ((isa i64 (call \"rt_acr_inbox_steal\" w wid victim v_stc snap))) (if (!= isa 0) (ret isa)))) (if (and (!= go 0) (or (!= (load-acq i64 (i64->ptr victim) 8) 0) (!= (load-acq i64 (i64->ptr victim) 80) 0)) (== (load-acq i64 (i64->ptr victim) 0) 0)) (let-mv ((old_lk i64) (got_lk b1)) (cas i64 (i64->ptr victim) 0 0 1) (if got_lk (let* ((cur i64 0) (prev i64 0) (want i64 (shr (load i64 (i64->ptr victim) 152) 1)) (lim i64 (if (< want 1) 1 (if (> want 32) 32 want))) (got i64 0) (scanned i64 0) (first i64 0) (last i64 0)) (set! cur (load i64 (i64->ptr victim) 8)) (while (and (!= cur 0) (< got lim) (< scanned 64)) (let ((vnxt i64 (load i64 (i64->ptr cur) 56))) (set! scanned (+ scanned 1)) (if (and (== (load i64 (i64->ptr cur) 16) 0) (== (load i64 (i64->ptr cur) 144) 0)) (progn (if (== prev 0) (store i64 (i64->ptr victim) 8 vnxt) (store i64 (i64->ptr prev) 56 vnxt)) (if (== vnxt 0) (store i64 (i64->ptr victim) 16 prev)) (store-rel i64 (i64->ptr cur) 8 wid) (if (== first 0) (set! first cur) (store i64 (i64->ptr last) 56 cur)) (set! last cur) (set! got (+ got 1))) (set! prev cur)) (set! cur vnxt))) (if (> got 0) (progn (call-void \"rt_acr_runq_dec_locked\" victim got) (store i64 (i64->ptr victim) 56 (- (load i64 (i64->ptr victim) 56) got)) (store i64 (i64->ptr last) 56 0) (call-void \"rt_spin_unlock\" victim) (store i64 (i64->ptr snap) 8 0) (store i64 (i64->ptr first) 16 1) (let ((rest i64 (load i64 (i64->ptr first) 56)) (ldp i64 (+ (load i64 (i64->ptr w) 48) 127576))) (store i64 (i64->ptr first) 56 0) (store i64 (i64->ptr ldp) 0 (+ (load i64 (i64->ptr ldp) 0) got)) (if (!= rest 0) (progn (while (!= rest 0) (let ((rn i64 (load i64 (i64->ptr rest) 56))) (store i64 (i64->ptr rest) 56 0) $pp (set! rest rn))) (call-void \"rt_acr_wake_sleeping_peer\" w)))) (ret first)) (let ((vrn i64 (load-acq i64 (i64->ptr victim) 80))) (if (and (!= vrn 0) (== (load i64 (i64->ptr vrn) 16) 0) (== (load i64 (i64->ptr vrn) 144) 0) (== (call \"rt_acr_rn_tag\" victim) (load i64 (i64->ptr snap) 0))) (let-mv ((_old_rn i64) (rn_ok b1)) (cas i64 (i64->ptr victim) 80 vrn 0) (if rn_ok (progn (store-rel i64 (i64->ptr vrn) 8 wid) (store i64 (i64->ptr vrn) 56 0) (store i64 (i64->ptr vrn) 16 1) (store i64 (i64->ptr victim) 56 (- (load i64 (i64->ptr victim) 56) 1)) (call-void \"rt_spin_unlock\" victim) (let ((ldp i64 (+ (load i64 (i64->ptr w) 48) 127576))) (store i64 (i64->ptr ldp) 0 (+ (load i64 (i64->ptr ldp) 0) 1))) (store i64 (i64->ptr snap) 8 0) (ret vrn)) (call-void \"rt_spin_unlock\" victim))) (call-void \"rt_spin_unlock\" victim))))))))) (set! vid (+ vid 1)) (set! k (+ k 1))) (store i64 (i64->ptr w) 168 seen) (ret 0)))))"
+    "$cur $sv $pp"
+    (list cur
+          (xa-acr-cl-steal-victim-form 'w 'wid 'victim 'v_stc 'v_cl 'snap)
           (xa-acr-cl-push-pub-form 'w 'rest nil))))
+;; Emit the cross-worker stealing path (lock-free Chase-Lev steal first, then overflow FIFO & runnext rescue).
+(def- xa-acr-rt-core-steal () (xa-acr-rt-core-steal-at 123008))
 ;; Emit worker wake claims and local I/O notification.
 (def- xa-acr-rt-core-io-wake ()
   (xa-std-parse-lisp
@@ -1005,25 +1008,423 @@ load-acq i64(i64->ptr(sym-addr\"acr_old_pool_bytes\"))0)(call\"rt_acr_old_warm_c
           (if (not (= (len args) arity))
             (error "xa-acr-rt-core-rewrite: arity mismatch")
             (xa-air-rt-pal-ffi-sub tmpl (xa-acr-rt-core-zip-pairs '(_A_ _B_ _C_) args nil))))))))
-;; Iterative explicit-stack bottom-up tree walker for `xa-acr-rt-core-expand` (proper lists and dotted pairs).
-(def- xa-acr-rt-core-expand-walk (stk)
+;; Iterative explicit-stack bottom-up tree walker (proper lists and dotted pairs). Expand the shorthands
+;; when `subs` is nil, otherwise apply the Windows node substitutions to every atom and proper list.
+(def- xa-acr-rt-core-expand-walk (stk subs)
   (let* ((fr (car stk)) (pending (car fr)) (done (cdr fr)))
     (cond
       ((not (pairp pending))
        (let ((built (if (null pending)
-                      (xa-acr-rt-core-rewrite (reverse done))
+                      (if (null subs) (xa-acr-rt-core-rewrite (reverse done)) (xa-acr-win-rewrite-node (reverse done) subs))
                       (xa-acr-rt-core-rev-tail done pending))))
          (if (null (cdr stk))
            built
            (let ((pfr (car (cdr stk))))
-             (xa-acr-rt-core-expand-walk (cons (cons (car pfr) (cons built (cdr pfr))) (cdr (cdr stk))))))))
+             (xa-acr-rt-core-expand-walk (cons (cons (car pfr) (cons built (cdr pfr))) (cdr (cdr stk))) subs)))))
       ((pairp (car pending))
-       (xa-acr-rt-core-expand-walk (cons (cons (car pending) nil) (cons (cons (cdr pending) done) (cdr stk)))))
+       (xa-acr-rt-core-expand-walk (cons (cons (car pending) nil) (cons (cons (cdr pending) done) (cdr stk))) subs))
       (t
-       (xa-acr-rt-core-expand-walk (cons (cons (cdr pending) (cons (car pending) done)) (cdr stk)))))))
+       (let ((atom (if (null subs) (car pending) (xa-acr-win-rewrite-node (car pending) subs))))
+         (xa-acr-rt-core-expand-walk (cons (cons (cdr pending) (cons atom done)) (cdr stk)) subs))))))
+
 ;; Expand compact ACR pointer/atomic/spinlock shorthands across a routine list.
 (def xa-acr-rt-core-expand (forms)
-  (xa-acr-rt-core-expand-walk (list (cons forms nil))))
+  (xa-acr-rt-core-expand-walk (list (cons forms nil)) nil))
+
+;;; Private Win64 manifest only: retarget already expanded portable forms.
+
+;; Replace a node by its (old . new) entry. A feature the Windows runtime never has selects its arm here,
+;; so no dormant distributed-node call or executable-only stash test survives in the manifest.
+(def- xa-acr-win-rewrite-node (x subs)
+  (let ((hit (assoc x subs)))
+    (cond
+      ((pairp hit) (cdr hit))
+      ((and (pairp x) (eq (car x) 'impl) (pairp (cdr x)) (pairp (cadr x))
+            (or (eq (car (cadr x)) 'acr-no-node) (eq (car (cadr x)) 'acr-open-stash)))
+       (cons 'progn (cdr (cadr x))))
+      (t x))))
+
+;; Apply one nonempty substitution list to every form.
+(def- xa-acr-win-rewrite (forms subs)
+  (xa-acr-rt-core-expand-walk (list (cons forms nil)) subs))
+
+;;; Private Win64 manifest only. No stack, slab or movable TC shares a reservation with a heap.
+;;; TC+130816 is a ledger of (VirtualAlloc base, bytes) pairs: TC, base nursery, base remset,
+;;; grown nursery, grown remset, and three old-space slots (from, alternate, in-flight to).
+;;; +128 holds the fiber's charge. Ordinary TC fields are views, never release authority.
+
+;; The Windows manifest replaces the Unix slab switch rather than initializing it at startup.
+(def- xa-acr-win-heap-data-labels () '("acr_win_stack_reserved" "acr_slab_enabled"))
+
+;; Forward, normalized data IR. The scheduler supplies the existing stack and nursery policy words.
+(def- xa-acr-win-heap-data ()
+  (xa-norm-insts (reverse (xa-acr-emit-qspecs (xa-acr-win-heap-data-labels) (xa-asm nil (align8))))))
+
+;; Use the raw Win64 PAL (VirtualAlloc and VirtualFree with size zero and MEM_RELEASE).
+;; Consume only ledger entries, never the current cursor, logical limit or tagged alternate.
+(def- xa-acr-win-heap-slots ()
+  '((routine "rt_acr_win_reserve" ((slot i64) (bytes i64)) -> (i64) (attrs noguard)
+      (if (or (!= (@l slot 0) 0) (<= bytes 0)) (ret 0))
+      (let ((p i64 (call "rt_pal_mmap_anon_raw" bytes)))
+        (if (<= p 0) (ret 0))
+        (@s slot 0 p) (@s slot 8 bytes) (ret p)))
+    (routine "rt_acr_win_release" ((slot i64)) -> () (attrs noguard)
+      (let ((p i64 (@l slot 0)) (bytes i64 (@l slot 8)))
+        (if (== p 0) (ret))
+        (@s slot 0 0) (@s slot 8 0)
+        (if (!= (call "rt_pal_munmap_raw" p bytes) 0) (call-void "rt_pal_exit" 125))))
+    (routine "rt_acr_win_free_tc" ((tc i64)) -> () (attrs noguard)
+      (let ((own i64 (+ tc 130816)) (off i64 112))
+        (if (or (!= (@l own 0) tc) (!= (@l own 128) 0) (!= (@l (+ tc 122888) 0) 0))
+          (progn (call-void "rt_pal_exit" 125) (ret)))
+        (if (!= (@l own 56) 0) (xadd i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 (- 0 (@l own 56))))
+        (while (> off 0) (call-void "rt_acr_win_release" (+ own off)) (set! off (- off 16)))
+        (call-void "rt_acr_win_release" own)))))
+
+;; Fresh zero-filled TCs support scheduler startup and actors. Failure before attachment is
+;; entirely local. In particular, no partially allocated region is ever visible to spawn rollback.
+(def- xa-acr-win-heap-init ()
+  '((routine "rt_acr_win_alloc_tc" () -> (i64) (attrs noguard)
+      (let ((size i64 (@gla "acr_nursery_bytes")))
+        (if (or (u< size 16384) (u> size 262144) (!= (and size 4095) 0)) (ret 0))
+        (let ((tc i64 (call "rt_pal_mmap_anon_raw" 131072)))
+          (if (<= tc 0) (ret 0))
+          (let ((own i64 (+ tc 130816)))
+            (@s own 0 tc) (@s own 8 131072)
+            (let ((ns i64 (call "rt_acr_win_reserve" (+ own 16) size)))
+              (if (== ns 0) (progn (call-void "rt_acr_win_free_tc" tc) (ret 0)))
+              (let ((rb i64 (call "rt_acr_win_reserve" (+ own 32) 8192)))
+                (if (== rb 0) (progn (call-void "rt_acr_win_free_tc" tc) (ret 0)))
+                (@s tc 0 tc) (@s tc 16 ns) (@s tc 24 (+ ns size)) (@s tc 32 size) (@s tc 80 size)
+                (@s tc 120 rb) (@s tc 136 512) (@s tc 272 1)
+                (let ((tp ptr (i64->ptr tc)))
+                  (store val tp 232 (nil)) (store val tp 240 (nil)) (store val tp 248 (nil)) (store val tp 256 (nil)))
+                (ret tc)))))))
+    (routine "rt_acr_init_tc" ((act i64) (w i64) (tc i64)) -> () (attrs noguard)
+      (let ((ext i64 (+ tc 122880)) (policy i64 (@gla "acr_nursery_max")))
+        (@s tc 8 (or (shl (@gla "rt_node_id") 32) (and (@l act 0) 4294967295)))
+        (@s ext 0 (@gla "acr_slice_budget")) (@s ext 8 act) (@s ext 16 w)
+        (@s ext 112 (if (< policy 0) (- 0 policy) policy))
+        ;; The start callback alone installs a stack limit and validated bounds.
+        (@s act 40 0) (@s act 48 0) (@sr act 32 tc)))
+    (routine "rt_acr_alloc_actor_region" ((act i64) (w i64)) -> (i64) (attrs noguard)
+      (if (or (!= (@l act 24) 0) (!= (@l act 32) 0)) (ret 0))
+      (let ((tc i64 (call "rt_acr_win_alloc_tc")))
+        (if (!= tc 0) (call-void "rt_acr_init_tc" act w tc)) (ret tc)))))
+
+;; A single CAS linearizes admission against the 4 GiB ceiling. Bound operands before adding;
+;; the unsigned result comparison also rejects a refund larger than the outstanding charge.
+(def- xa-acr-win-heap-charge ()
+  '((routine "rt_acr_win_charge" ((delta i64)) -> (i64) (attrs noguard)
+      (if (or (> delta 4294967296) (< delta -4294967296)) (ret 0))
+      (let* ((p ptr (i64->ptr (sym-addr "acr_win_stack_reserved"))) (cur i64 (load-acq i64 p 0)))
+        (while (u<= cur 4294967296)
+          (let ((next i64 (+ cur delta)))
+            (if (u> next 4294967296) (ret 0))
+            (let-mv ((seen i64) (ok b1)) (cas i64 p 0 cur next)
+              (if ok (ret 1)) (set! cur seen)))) (ret 0)))
+    (routine "rt_acr_win_refund" ((own i64)) -> () (attrs noguard)
+      (let ((bytes i64 (@l own 128)))
+        (if (or (<= bytes 0) (== (call "rt_acr_win_charge" (- 0 bytes)) 0))
+          (progn (call-void "rt_pal_exit" 125) (ret)))
+        (@s own 128 0)))
+    (routine "rt_acr_win_launch" ((act i64)) -> (i64) (attrs noguard)
+      (let ((tc i64 (@l act 32)) (u i64 (@gla "acr_stack_bytes")) (frame i64 (@gla "acr_max_frame")))
+        (if (or (== tc 0) (!= (@l act 24) 0) (u< u 65536) (u> u 2097152)
+                (u< frame 4096) (u> frame 4294967295)) (ret 0))
+        ;; Match the bridge: U + 256 KiB + page-rounded frame + 64 KiB, rounded to 64 KiB.
+        (let* ((own i64 (+ tc 130816)) (span i64 (+ (+ u 262144) (and (+ frame 4095) -4096)))
+               (commit i64 (and (+ span 131071) -65536)) (reserve i64 (+ commit 65536)))
+          (if (or (!= (@l (+ tc 122888) 0) act) (!= (@l own 128) 0)) (ret 0))
+          (if (== (call "rt_acr_win_charge" reserve) 0) (ret 0))
+          (@s own 128 reserve)
+          (let ((handle i64 (call "rt_acr_win_create_fiber" act commit reserve)))
+            (if (== handle 0) (call-void "rt_acr_win_refund" own)) (ret handle)))))
+    ;; Only the spawn owner can undo a failed publication. It has undone links and marked the
+    ;; descriptor dead but still holds its pin. This fiber has never entered a ready queue.
+    (routine "rt_acr_win_rollback_launch" ((act i64) (handle i64)) -> () (attrs noguard)
+      (let ((tc i64 (@l act 32)))
+        (if (or (== tc 0) (== handle 0) (!= (@l act 24) handle) (!= (@la act 88) 0)
+                (!= (@la act 16) 0) (!= (@l act 40) 0) (!= (@l act 48) 0))
+          (progn (call-void "rt_pal_exit" 125) (ret)))
+        (let ((own i64 (+ tc 130816)) (w i64 (@l (+ tc 122896) 0)))
+          (if (or (== w 0) (!= (@l (+ tc 122888) 0) act) (!= (@l (+ tc 122928) 0) 0)
+                  (!= (@l tc 504) 0) (== (@l own 128) 0) (== tc (tc-load base)))
+            (progn (call-void "rt_pal_exit" 125) (ret)))
+          (if (or (== (@la w 88) act) (== (@l w 40) handle)) (progn (call-void "rt_pal_exit" 125) (ret)))
+          (@s act 24 0) (call-ext-raw-void "DeleteFiber" 0 handle)
+          (call-void "rt_acr_win_refund" own) (call-void "rt_acr_free_actor_region" act))))
+    ;; A remaining handle means terminal scheduler ownership. Keep the worker and actor links
+    ;; live through the bridge's checks. Pre-launch failures have no handle or charge.
+    (routine "rt_acr_free_actor_region" ((act i64)) -> () (attrs noguard)
+      (let ((tc i64 (@l act 32)))
+        (if (== tc 0) (ret))
+        (let ((own i64 (+ tc 130816)))
+          (if (!= (@l (+ tc 122888) 0) act) (progn (call-void "rt_pal_exit" 125) (ret)))
+          (if (!= (@l act 24) 0)
+            (progn (call-void "rt_acr_win_delete_fiber" act) (call-void "rt_acr_win_refund" own)))
+          ;; Partial capture, failed entry and normal death all have the same registration owner.
+          (if (!= (@l (+ tc 69648) 0) 0) (call-void "rt_w2p_sbin_release_all_tc" tc 1))
+          (if (!= (@l (+ tc 69720) 0) 0)
+            (progn (call-void "rt_w1s_fut_weak_release_all" tc 0) (call-void "rt_w2p_fut_drain_dead" tc)
+              (call-void "rt_w1s_fut_weak_unmap_tab" tc)))
+          (@sr act 32 0) (@s (+ tc 122888) 0 0) (call-void "rt_acr_win_free_tc" tc))))))
+
+;; Reuse the object copier and GC slot windows. Future slot +8 holds the Alien value
+;; (cached result, error string, or inline thunk), which must be copied into the child heap.
+(def- xa-acr-win-heap-capture-scan ()
+  (xa-w1s-evac-scan-step
+    '(while (u< sb se)
+       (let ((v i64 (call "rt_w2p_cap_copy_one" (@l sb 0) ns hp os ob young memo bump dst)))
+         (if (or (== v -1) (== v -3)) (ret v))
+         (@s sb 0 v) (set! sb (+ sb 8))))))
+
+;; A capture's memo table is a separate temporary reservation, never an unmapped suffix.
+;; Slot 80 becomes old space. Even a partially copied graph remains owned until spawn rollback.
+(def- xa-acr-win-heap-capture ()
+  `((routine "rt_acr_win_capture_graph" ((root i64) (dst i64) (young i64) (bump i64)) -> (i64) (attrs noguard)
+      (let* ((ns i64 (tc-load nursery-start)) (hp i64 (hp-get)) (os i64 (tc-load old-start))
+             (ob i64 (tc-load old-bump)) (memo i64 (@l (+ dst 130816) 96)) (scan i64 (@l bump 0))
+             (copy i64 (call "rt_w2p_cap_copy_one" root ns hp os ob young memo bump dst)))
+        (if (or (== copy -1) (== copy -3)) (ret copy))
+        (while (u< scan (@l bump 0)) ,(xa-acr-win-heap-capture-scan)) (ret copy)))
+    (routine "rt_acr_win_decommit" ((p i64) (n i64)) -> (i64) (attrs noguard)
+      (ret (zext i64 (trunc i32 (call-ext-raw "VirtualFree" 0 p n 16384)))))
+    (routine "rt_acr_win_copy_capture" ((fn val) (dst i64)) -> (val i64) (attrs noguard)
+      (let* ((root i64 (val->i64 fn)) (obj i64 (- root 4)) (own i64 (+ dst 130816))
+             (ns i64 (tc-load nursery-start)) (hp i64 (hp-get)) (os i64 (tc-load old-start))
+             (ob i64 (tc-load old-bump)))
+        (if (not (or (and (!= ns 0) (u>= obj ns) (u< obj hp)) (and (!= os 0) (u>= obj os) (u< obj ob))))
+          (ret fn 0))
+        (let* ((young i64 (if (and (!= ns 0) (u> hp ns)) (- hp ns) 0))
+               (old i64 (if (and (!= os 0) (u> ob os)) (- ob os) 0)) (used i64 (+ young old)))
+          (if (or (u< used young) (u> used 9223372036854771712) (!= (and (or young old) 7) 0)) (ret (nil) -3))
+          (let* ((bytes i64 (and (+ used 4095) -4096)) (base i64 (call "rt_acr_win_reserve" (+ own 80) bytes))
+                 (bump i64 (ptr->i64 (alloca 8))))
+            (if (== base 0) (ret (nil) -3))
+            (if (== (call "rt_acr_win_reserve" (+ own 96) bytes) 0) (ret (nil) -3))
+            (@s bump 0 base)
+            (let ((copy i64 (call "rt_acr_win_capture_graph" root dst young bump)))
+              (call-void "rt_acr_win_release" (+ own 96))
+              (if (or (== copy -1) (== copy -3)) (ret (nil) copy))
+              (let* ((end i64 (@l bump 0)) (keep i64 (and (+ (- end base) 4095) -4096)))
+                (if (< keep 4096) (set! keep 4096))
+                (if (and (u< keep bytes)
+                         (== (call "rt_acr_win_decommit" (+ base keep) (- bytes keep)) 0))
+                  (call-void "rt_pal_exit" 125))
+                (@s dst 40 base) (@s dst 48 (+ base keep)) (@s dst 56 end)
+                (ret (i64->val copy) 0)))))))))
+
+;; A GC may temporarily own both generations and a replacement. Slot identity survives swaps
+;; and smaller logical ends; a stale, tagged or interior pointer must not reach VirtualFree.
+(def- xa-acr-win-heap-old ()
+  '((routine "rt_acr_old_alloc" ((sz i64)) -> (i64) (attrs noguard)
+      (let* ((tc i64 (tc-load base)) (own i64 (+ tc 130816)) (off i64 80))
+        (if (or (<= sz 0) (u> sz 9223372036854771712)) (ret 0))
+        (let ((bytes i64 (and (+ sz 4095) -4096)))
+          (if (!= (@l own 0) tc)
+            (let ((p i64 (call "rt_pal_mmap_anon_raw" bytes))) (ret (if (<= p 0) 0 p))))
+          (while (< off 128)
+            (if (== (@l (+ own off) 0) 0) (ret (call "rt_acr_win_reserve" (+ own off) bytes)))
+            (set! off (+ off 16))) (ret 0))))
+    (routine "rt_acr_old_free" ((p i64) (sz i64) (used i64)) -> () (attrs noguard)
+      (let* ((tc i64 (tc-load base)) (own i64 (+ tc 130816)) (off i64 80))
+        (if (== p 0) (ret))
+        (if (!= (@l own 0) tc)
+          (progn (if (!= (call "rt_pal_munmap_raw" p sz) 0) (call-void "rt_pal_exit" 125)) (ret)))
+        (while (< off 128)
+          (let ((slot i64 (+ own off)))
+            (if (== (@l slot 0) p) (progn (call-void "rt_acr_win_release" slot) (ret))))
+          (set! off (+ off 16)))
+        (call-void "rt_pal_exit" 125)))))
+
+;; Match the ACR automatic nursery budget and survival heuristic without borrowing arena slabs.
+;; An explicit cap bypasses both heuristics. The input size and cap are bounded to 256 KiB.
+(def- xa-acr-win-heap-policy ()
+  '((routine "rt_acr_win_nursery_target" ((size i64) (want i64) (surv i64) (held i64)) -> (i64) (attrs noguard)
+      (let* ((policy i64 (@gla "acr_nursery_max")) (cap i64 (if (< policy 0) (- 0 policy) policy))
+             (target i64 (shl size 1)))
+        (if (or (u< size 16384) (u>= size cap) (u> cap 262144) (!= (and cap 4095) 0) (u> want 131072)) (ret 0))
+        (while (and (u< target (shl want 1)) (u< target cap)) (set! target (shl target 1)))
+        (if (u> target cap) (set! target cap))
+        (if (or (>= policy 0) (and (== want 0) (u<= target 65536))) (ret target))
+        (let ((live i64 (@gla "acr_live_actors")) (grown i64 (- (@gla "acr_nur_grown") held))
+              (budget i64 (@gla "acr_nur_budget")))
+          (if (u<= (* live target) 4194304) (ret target))
+          (if (and (== want 0) (u< (* surv 6) size)) (ret 65536))
+          (if (<= (+ grown target) budget) (ret target))
+          (if (and (u> target 65536) (or (== want 0) (u<= (* live 65536) 4194304) (<= (+ grown 65536) budget)))
+            (ret 65536)) (ret 0))))))
+
+;; GC must publish its empty cursor before asking for a swap. Do not invalidate arena bookmarks,
+;; a staged alternate or remembered slots. A failed allocation leaves all views and balances intact.
+(def- xa-acr-win-heap-nursery ()
+  '((routine "rt_acr_win_can_swap" ((ns i64) (need_empty i64)) -> (i64) (attrs noguard)
+      (if (or (== ns 0) (and (!= need_empty 0) (!= ns (hp-get))) (!= ns (tc-load nursery-start))
+              (!= (tc-load remset-count) 0) (!= (tc-load is-major) 0) (!= (tc-load arena-depth) 0)
+              (!= (tc-load old-alt-start) 0) (!= (@l (+ (tc-load base) 122904) 0) 0)
+              (== (@l (+ (tc-load base) 122888) 0) 0)) (ret 0))
+      (ret 1))
+    (routine "rt_acr_win_swap_nursery" ((mem i64) (bytes i64)) -> () (attrs noguard)
+      (let* ((own i64 (+ (tc-load base) 130816)) (held i64 (@l own 56))
+             (grown i64 (if (== mem (@l own 16)) 0 bytes)))
+        (tc-store nursery-start mem) (tc-store nursery-end (+ mem bytes)) (tc-store nursery-size bytes)
+        (hp-set mem) (hl-set (+ mem bytes))
+        (call-void "rt_acr_win_release" (+ own 48))
+        (if (!= grown 0) (progn (@s own 48 mem) (@s own 56 bytes)))
+        (xadd i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 (- grown held))))
+    (routine "rt_acr_nursery_grow" ((ns i64) (size i64) (want i64) (surv i64)) -> (i64) (attrs noguard)
+      (if (or (== (call "rt_acr_win_can_swap" ns 0) 0) (!= size (tc-load nursery-size))
+              (and (== want 0) (u< (tc-load gc-bytes-alloc) (shl size 2)))) (ret 0))
+      (let* ((own i64 (+ (tc-load base) 130816))
+             (target i64 (call "rt_acr_win_nursery_target" size want surv (@l own 56))))
+        (if (u<= target size) (ret 0))
+        (let ((mem i64 (call "rt_pal_mmap_anon_raw" target)))
+          (if (<= mem 0) (ret 0))
+          (call-void "rt_acr_win_swap_nursery" mem target) (ret mem))))
+    (routine "rt_acr_nursery_unspill" () -> () (attrs noguard)
+      (let ((own i64 (+ (tc-load base) 130816)))
+        (if (and (!= (@l own 48) 0) (!= (call "rt_acr_win_can_swap" (@l own 48) 1) 0))
+          (call-void "rt_acr_win_swap_nursery" (@l own 16) (@l own 24)))))))
+
+;; This is a replacement in the private Windows stock snapshot, not an optional duplicate label.
+;; Plain main has no ledger. Actor and scheduler TCs keep the base buffer even on major fallback.
+(def- xa-acr-win-heap-stock-routines ()
+  (xa-acr-rt-core-expand
+    '((routine "rt_w1s_rem_try_grow" ((drop_p i64)) -> (i64) (attrs noguard)
+        (let* ((tc i64 (tc-load base)) (own i64 (+ tc 130816)) (managed i64 (if (== (@l own 0) tc) 1 0))
+               (cnt i64 (tc-load remset-count)) (cap i64 (tc-load remset-cap)) (buf i64 (tc-load remset-buf))
+               (ncap i64 (if (<= cap 0) 512 (shl cap 1))) (mem i64 0))
+          ;; Each capacity slot needs one live word and one compaction scratch word.
+          (if (and (!= drop_p 2) (<= cap 288230376151711743))
+            (set! mem (if (and (!= managed 0) (<= cap 0)) (@l own 32)
+                        (call "rt_pal_mmap_anon_raw" (shl ncap 4)))))
+          (if (<= mem 0)
+            (progn
+              (if (== drop_p 0) (ret 0))
+              ;; Mark every enclosing arena for major collection before dropping its entries.
+              (set! mem 0) (set! ncap -1) (tc-store remset-count 0) (tc-store is-major 1)
+              (let ((d i64 (tc-load arena-depth)) (a i64 (+ tc 63424)))
+                (while (> d 0)
+                  (set! d (- d 1))
+                  (let ((e i64 (+ a (shl d 5)))) (@s e 16 (or (@l e 16) 1))))))
+            (if (> cnt 0) (memcpy (i64->ptr mem) (i64->ptr buf) (shl cnt 3))))
+          (tc-store remset-buf mem) (tc-store remset-cap ncap)
+          (let ((retired i64 buf) (bytes i64 (shl cap 4)))
+            (if (!= managed 0)
+              (progn
+                (set! retired (@l own 64)) (set! bytes (@l own 72))
+                (if (or (== mem 0) (== mem (@l own 32)))
+                  (progn (@s own 64 0) (@s own 72 0))
+                  (progn (@s own 64 mem) (@s own 72 (shl ncap 4))))))
+            (if (!= retired 0)
+              (if (!= (call "rt_pal_munmap_raw" retired bytes) 0) (call-void "rt_pal_exit" 125))))
+          (ret (if (== mem 0) 0 1)))))))
+
+;; An old space must enter the ledger however the stock allocator came to map it: rt_acr_old_free
+;; rejects any other base. Native main has no ledger and keeps the plain reservation.
+(def- xa-acr-win-heap-old-map ()
+  (xa-acr-rt-core-expand
+    '((routine "rt_acr_win_old_map" ((sz i64)) -> (i64) (attrs noguard)
+        (let* ((tc i64 (tc-load base)) (own i64 (+ tc 130816)) (off i64 80) (bytes i64 (and (+ sz 4095) -4096)))
+          (if (!= (@l own 0) tc) (ret (call "rt_pal_mmap_anon_raw" sz)))
+          (if (or (<= sz 0) (<= bytes 0)) (ret 0))
+          (while (< off 128)
+            (if (== (@l (+ own off) 0) 0)
+              (let ((p i64 (call "rt_pal_mmap_anon_raw" bytes)))
+                (if (<= p 0) (ret 0))
+                (@s (+ own off) 0 p) (@s (+ own off) 8 bytes) (ret p)))
+            (set! off (+ off 16)))
+          (ret 0))))))
+
+;; A message page inside a 64 KiB slab must never reach VirtualFree: an interior page leaks and the first
+;; page takes its fifteen neighbours with it. Pages overflowing the stock cache stay on its list; whole
+;; reservations keep the stock size classes and are released as before.
+(def- xa-acr-win-heap-block-release ()
+  (xa-acr-rt-core-expand
+    '((routine "rt_w2p_xf_blk_release" ((m i64) (bytes i64)) -> () (attrs noguard no-tc)
+        (let ((lk i64 (sym-addr "rt_msg_slab_lock")) (hd i64 (sym-addr "rt_msg_slab_head"))
+              (cnt i64 (sym-addr "rt_msg_slab_cnt")) (cap i64 9223372036854775807))
+          (if (!= bytes 4096)
+            (let ((cls i64 (call "rt_w2p_xf_blk_cls" bytes)))
+              (if (< cls 0) (progn (call "rt_pal_munmap_raw" m bytes) (ret)))
+              (set! lk (sym-addr "rt_xf_blk_lock")) (set! hd (+ (sym-addr "rt_xf_blk_head") (shl cls 3)))
+              (set! cnt (+ (sym-addr "rt_xf_blk_cnt") (shl cls 3)))
+              (set! cap (if (== cls 0) 32 (if (== cls 3) (call "rt_w2p_xf_blk_cap4m") (if (== cls 4) 4 16))))))
+          (@spin lk)
+          (if (< (@l cnt 0) cap)
+            (progn (@s m 0 (@l hd 0)) (@s hd 0 m) (@s cnt 0 (+ (@l cnt 0) 1)) (@unspin lk) (ret)))
+          (@unspin lk) (call "rt_pal_munmap_raw" m bytes) (ret))))))
+
+;; Keep all sixteen pages of a fresh slab, even when a racing release has already refilled the list. The
+;; stock body unmaps the tail in that case, which Windows can only leak.
+(def- xa-acr-win-heap-msg-alloc ()
+  (xa-acr-rt-core-expand
+    '((routine "rt_w2p_msg_alloc" ((cap_hint i64)) -> (i64) (attrs noguard)
+        (if (u> cap_hint 67108864) (progn (call-void "rt_prim_oob") (ret 0)))
+        (let ((lk i64 (sym-addr "rt_msg_slab_lock")) (bytes i64 (and (+ cap_hint 4119) -4096)) (m i64 0) (k i64 1))
+          (if (== bytes 4096)
+            (progn
+              (@spin lk) (set! m (@gl "rt_msg_slab_head"))
+              (if (!= m 0)
+                (progn (@gs "rt_msg_slab_head" (@l m 0)) (@gs "rt_msg_slab_cnt" (- (@gl "rt_msg_slab_cnt") 1))))
+              (@unspin lk))
+            (set! m (call "rt_pal_mmap_anon_raw" bytes)))
+          (if (< m 0) (ret 0))
+          (if (== m 0)
+            (progn
+              (set! m (call "rt_pal_mmap_anon_raw" 65536)) (if (<= m 0) (ret 0))
+              (while (< k 15) (@s (+ m (shl k 12)) 0 (+ m (shl (+ k 1) 12))) (set! k (+ k 1)))
+              (@spin lk)
+              (@s m 61440 (@gl "rt_msg_slab_head")) (@gs "rt_msg_slab_head" (+ m 4096))
+              (@gs "rt_msg_slab_cnt" (+ (@gl "rt_msg_slab_cnt") 15)) (@unspin lk)))
+          (@s m 0 0) (@s m 8 bytes) (@s m 16 0) (ret m))))))
+
+;; Stock bodies whose memory ownership differs on Windows. A lazily created old space needs a ledger owner.
+(def- xa-acr-win-heap-stock-overlay (stock)
+  (xa-acr-rt-concat
+    (list (xa-acr-win-heap-old-map) (xa-acr-win-heap-stock-routines) (xa-acr-win-heap-block-release)
+      (xa-acr-win-heap-msg-alloc)
+      (xa-acr-win-rewrite (xa-acr-win-sched-shared stock (put (map) "rt_w1s_old_try_init" t) nil)
+        '(((sys mmap 0 sz 3 34 -1 0) . (call "rt_acr_win_old_map" sz)))))))
+
+;; The collector evacuates before it grows, so publish its empty cursor first. An alternate mapped by
+;; the stock grow path becomes the ledger's grown nursery; the base buffer stays for restoration.
+(def- xa-acr-win-heap-gc ()
+  (xa-append-fast
+    '((routine "rt_acr_win_gc_grow" ((ns i64) (size i64) (want i64) (surv i64)) -> (i64) (attrs noguard)
+        (hp-set ns) (tailcall "rt_acr_nursery_grow" ns size want surv))
+      (routine "rt_acr_win_adopt_nursery" ((mem i64) (bytes i64)) -> () (attrs noguard)
+        (let* ((own i64 (+ (tc-load base) 130816)) (held i64 (@l own 56)))
+          (call-void "rt_acr_win_release" (+ own 48))
+          (@s own 48 mem) (@s own 56 bytes)
+          (xadd i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 (- bytes held))))
+      ;; Native main keeps the stock collector, whose spaces are not in any ledger.
+      (routine "rt_acr_gc_run" () -> () (attrs noguard)
+        (let ((tc i64 (tc-load base)))
+          (if (== (@l (+ tc 130816) 0) tc) (call-void "rt_acr_win_gc_run") (call-void "rt_gc_run")) (ret))))
+    (xa-acr-win-rewrite (list (xa-air-rt-w1s-rt-gc-run-form-for t))
+      '(("rt_acr_gc_run" . "rt_acr_win_gc_run") ("rt_acr_nursery_grow" . "rt_acr_win_gc_grow")
+        ((sys mmap 0 new_sz 3 34 -1 0) . (call "rt_acr_win_old_map" new_sz))
+        ((call-void "rt_w1s_nursery_unmap" ns ne) . (call-void "rt_acr_win_adopt_nursery" alt_s (- alt_e alt_s)))))))
+
+;; Build only on explicit request from a Windows manifest. Never append to xa-acr-rt-core-routines.
+(def- xa-acr-win-heap-routines ()
+  (xa-acr-rt-core-expand
+    (xa-acr-rt-concat (list (xa-acr-win-heap-gc)  (xa-acr-win-heap-slots) (xa-acr-win-heap-init) (xa-acr-win-heap-charge)
+                       (xa-acr-win-heap-capture) (xa-acr-win-heap-old) (xa-acr-win-heap-policy)
+                       (xa-acr-win-heap-nursery)))))
+
+;; Exact optional AIR signatures. The two fiber calls are checked separately as assembly roots.
+(def- xa-acr-win-heap-sigs ()
+  (xa-acr-parse-sigs
+    (cat "rt_acr_win_reserve:ii:i rt_acr_win_release:i: rt_acr_win_free_tc:i: rt_acr_win_alloc_tc::i "
+      "rt_acr_init_tc:iii: rt_acr_alloc_actor_region:ii:i rt_acr_win_charge:i:i rt_acr_win_refund:i: "
+      "rt_acr_win_launch:i:i rt_acr_win_rollback_launch:ii: rt_acr_free_actor_region:i: rt_acr_old_alloc:i:i rt_acr_old_free:iii: "
+      "rt_acr_win_decommit:ii:i rt_acr_win_capture_graph:iiii:i rt_acr_win_copy_capture:vi:vi "
+      "rt_acr_win_nursery_target:iiii:i rt_acr_win_can_swap:ii:i rt_acr_win_swap_nursery:ii: "
+      "rt_acr_nursery_grow:iiii:i rt_acr_nursery_unspill:: "
+      "rt_acr_win_gc_grow:iiii:i rt_acr_win_adopt_nursery:ii: rt_acr_gc_run:: rt_acr_win_gc_run::")))
 ;; Return Alien-S v2 routines for env config parsing, the refcounted descriptor pool,
 ;; 65536-bucket actor hash table, runqueue helpers, and lazy main actor setup.
 (def xa-acr-rt-core-routines ()

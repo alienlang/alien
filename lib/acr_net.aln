@@ -60,6 +60,17 @@
          (,guard ,success)
          (t ,failure))))
 
+  ;; Target-selected DNS discovery hook: returns t on Windows ACR (literals and localhost only, never
+  ;; /etc/hosts or /etc/resolv.conf) and nil elsewhere. Calls (sys-time-ns) to prevent stock leaf inlining.
+  (def- __acr_rt_dns_local_only () -> bool !io
+    (let ((_t (sys-time-ns)))
+      (if (fx= _t 0) t nil)))
+  ;; Private DNS UDP socket hooks: transfer provisional bind ownership into mandatory runtime release.
+  (def- __acr_rt_dns_udp_bind ((host str) (port i64)) -> (? FdPort) !io
+    (acr-net-hook-if (fx< (len host) 0) (cons port 0)))
+  (def- __acr_rt_dns_udp_close ((fd i64)) -> bool !io
+    (acr-net-hook-if (fx< fd 0) t))
+
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp_listen ((port i64)) -> (? FdPort) !io
@@ -1039,18 +1050,16 @@
                      (txid (if (fx= txid0 0) 1 txid0))
                      (pkt (dns-build-query-qname txid qname qtype))
                      (canon-srv (dns-canonical-ip server-ip is-v4 is-v6))
-                     (bind-host (if is-v6 "::" "0.0.0.0"))
-                     (bp (acr-udp-bind-opt bind-host 0)))
-                (if (null bp)
-                  nil
-                  (let* ((fd (car bp))
-                         (sent (acr-udp-send-to-opt fd canon-srv server-port pkt tmo)))
-                    (if (or (null sent) (not (fx= sent (len pkt))))
-                      (progn (acr-udp-close fd) nil)
-                      (let ((res (dns-recv-loop fd txid qname qtype canon-srv server-port
-                                   (fx+ (sys-time-ns) (fx* tmo 1000000)) 256)))
-                        (acr-udp-close fd)
-                        res)))))))))))
+                     (bp (__acr_rt_dns_udp_bind (if is-v6 "::" "0.0.0.0") 0)))
+                (if (null bp) nil
+                  (let ((fd (car bp)))
+                    (unwind-protect ; covers traps; runtime ownership claims close at most once
+                      (let* ((sent (acr-udp-send-to-opt fd canon-srv server-port pkt tmo))
+                             (res (if (or (null sent) (not (fx= sent (len pkt)))) nil
+                                    (dns-recv-loop fd txid qname qtype canon-srv server-port (fx+ (sys-time-ns) (fx* tmo 1000000)) 256))))
+                        (__acr_rt_dns_udp_close fd) ; before any poll: a kill that cancels the wait traps at the next one
+                        res)
+                      (__acr_rt_dns_udp_close fd)))))))))))
 
   ;; Collect elements of ys not present in xs or acc (in reverse order).
   (def- dns-merge-filter ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
@@ -1099,8 +1108,20 @@
               merged
               (dns-try-servers host (cdr servers) deadline-ns)))))))
 
+  ;; POSIX DNS discovery via /etc/hosts and /etc/resolv.conf UDP queries.
+  (def- dns-resolve-posix ((host str) (timeout-ms i64)) -> (list str) (!io !fs-ro !try)
+    (let ((from-hosts (dns-lookup-hosts host)))
+      (if (pairp from-hosts)
+        from-hosts
+        (let ((servers (dns-parse-resolv-conf)))
+          (if (null servers)
+            nil
+            (let ((tmo (dns-clamp-timeout timeout-ms 3000)))
+              (dns-try-servers host servers (fx+ (sys-time-ns) (fx* tmo 1000000)))))))))
+
   ;; Resolve host to a list of IPv4/IPv6 address strings without blocking OS worker threads.
-  ;; Checks: (1) direct IPv4/IPv6 literal, (2) /etc/hosts, (3) RFC-1035 UDP queries to /etc/resolv.conf.
+  ;; Checks: (1) direct IPv4/IPv6 literal, (2) on Windows ACR localhost only (never /etc/*),
+  ;; (3) elsewhere /etc/hosts and RFC-1035 UDP queries to /etc/resolv.conf.
   (def acr-dns-resolve ((host str) (timeout-ms i64)) -> (list str) (!io !fs-ro !try)
     (let ((hlen (len host)))
       (cond
@@ -1108,15 +1129,10 @@
          nil)
         ((or (ipv4-literal-p host) (ipv6-literal-p host))
          (list host))
+        ((__acr_rt_dns_local_only)
+         (if (equal (string-downcase host) "localhost") '("127.0.0.1" "::1") nil))
         (t
-         (let ((from-hosts (dns-lookup-hosts host)))
-           (if (pairp from-hosts)
-             from-hosts
-             (let ((servers (dns-parse-resolv-conf)))
-               (if (null servers)
-                 nil
-                 (let ((tmo (dns-clamp-timeout timeout-ms 3000)))
-                   (dns-try-servers host servers (fx+ (sys-time-ns) (fx* tmo 1000000))))))))))))
+         (dns-resolve-posix host timeout-ms)))))
 
   ;; ============================================================================
   ;; 7. Zero-Copy Transfers (sendfile, splice) and io_uring Probe

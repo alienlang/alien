@@ -703,6 +703,54 @@
 (def xa-be-x64-emit-lib-lifecycle-wrappers-td (lib-pfx td)
   (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx td t))
 
+;; Windows ACR ordinary-return escape mode: only the private standalone builder puts `'xa-win-esc` in its label maps.
+(def- xa-be-x64-esc-p (flm) (and (mapp flm) (has flm 'xa-win-esc)))
+
+;; Runtime producers that always leave an escape pending. The `rt_ret:` spelling of one names the same routine under
+;; the returning ABI, so no noreturn, dead-code or GC-slot predicate can classify its call as terminal.
+(def- xa-be-x64-esc-trap-p (lbl)
+  (or (xa-be-x64-noreturn-rt-p lbl) (equal lbl "rt_sb_cap_err") (equal lbl "rt_win_raise_ret")))
+
+;; Handler labels published into catch records by `ir`, in order.
+(def- xa-be-x64-esc-handlers (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (fx= (car (car xs)) 15) (pairp (cdr xs)) (equal (cadr xs) '(3 11 24 0)))
+     (xa-be-x64-esc-handlers (cdr xs) (cons (nth 2 (car xs)) acc)))
+    (t (xa-be-x64-esc-handlers (cdr xs) acc))))
+
+;; Respell returning producers and give conditional trap jumps a call with an explicit successor (`tail`). The entry
+;; stack guard keeps its shape: nothing of this frame is live there. Returns `(acc-rev . stubs-rev)`.
+(def- xa-be-x64-esc-norm-loop (xs pfx frameless-p tail n acc stubs)
+  (if (null xs)
+    (cons acc stubs)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 9) (xa-be-x64-esc-trap-p (nth 1 ins)))
+         (let ((dead (and (pairp (cdr xs)) (equal (cadr xs) '(75)))) (a1 (cons (list 9 (cat "rt_ret:" (nth 1 ins))) acc)))
+           (xa-be-x64-esc-norm-loop (if dead (cddr xs) (cdr xs)) pfx frameless-p tail n (if dead (cons tail a1) a1) stubs)))
+        ((and (fx= op 5) (not (equal (nth 2 ins) "rt_sb_stack_err")) (xa-be-x64-esc-trap-p (nth 2 ins)))
+         (let* ((lbl (cat pfx (str n))) (s0 (cons (list 0 lbl) stubs))
+                (s1 (if frameless-p (cons '(1 5 4) (cons '(18 5) s0)) s0)))
+           (xa-be-x64-esc-norm-loop (cdr xs) pfx frameless-p tail (fx+ n 1) (cons (list 5 (nth 1 ins) lbl) acc)
+             (cons tail (cons (list 9 (cat "rt_ret:" (nth 2 ins))) s1)))))
+        (t (xa-be-x64-esc-norm-loop (cdr xs) pfx frameless-p tail n (cons ins acc) stubs))))))
+
+;; One conditional edge to each local handler.
+(def- xa-be-x64-esc-edges (hs acc)
+  (if (null hs) acc (xa-be-x64-esc-edges (cdr hs) (cons (list 5 "e" (car hs)) acc))))
+
+;; In escape mode make every returning trap an ordinary call before any machine peephole or liveness pass runs. In a
+;; function with handlers its successor is a `.Lescd_` block with an edge to each of them, so register and GC-slot
+;; liveness keep whatever a catch reads across the call. The final Windows ACR lowering replaces that block.
+(def- xa-be-x64-esc-norm (flm ir fn-lbl fr)
+  (if (not (xa-be-x64-esc-p flm)) ir
+    (let* ((hs (xa-be-x64-esc-handlers ir nil)) (dl (cat ".Lescd_" fn-lbl))
+           (r (xa-be-x64-esc-norm-loop ir (cat ".Lesct_" fn-lbl "_") (xa-be-x64-fr-frameless-p fr)
+                (if (null hs) '(75) (list 7 dl)) 0 nil nil))
+           (tail (if (null hs) nil (cons (list 0 dl) (xa-be-x64-esc-edges (reverse hs) (list '(75)))))))
+      (xa-rev-prepend (car r) (xa-rev-prepend (cdr r) tail)))))
+
 ;; Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
 (def xa-be-x64-emit-x64-c-main-td (entry-fn-lbl td nursery-bytes)
   (let* ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))

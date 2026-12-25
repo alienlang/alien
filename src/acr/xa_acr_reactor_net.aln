@@ -1656,3 +1656,537 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
         (xa-acr-reactor-v6-udp-send-batch-routine) (xa-acr-reactor-v6-udp-gso-routines)
         (xa-acr-reactor-v6-udp-gro-routines)))
     nil (xa-air-rt-w1n-stmpl) nil))
+
+;;; ============================================================================
+;;; 7. Windows x64 Winsock TCP and UDP Primitives
+;;; ============================================================================
+;;; Standalone internal fragment over the readiness reactor (xa-acr-win-reactor-forms). Nothing here is selected by
+;;; the public, Unix or Apple manifests. Hook names, argument order and results match the Unix builders above.
+;;; A handle is the reactor's directory key. Record kinds: 1 listener, 2 accepted, 3 connected, 4 datagram.
+;;;
+;;; Retained operation: the reactor's zeroed 216-byte record, a pin count at +216 and a cleanup token at +224.
+;;; The actor's active-wait slot act+248 holds op + 2 (dirty I/O uses tag 1) from admission until detachment,
+;;; managed by rt_acr_win_active_attach / rt_acr_win_active_detach and rt_acr_win_op_new / rt_acr_win_op_drop.
+;;; The reactor never sees an actor stack address, and no escape can run while the slot is occupied.
+
+;; Admit an operation or refuse it without parking. Only a close (kind 0) is admitted after a forced exit, and then
+;; only up to the cleanup deadline. The last pin, not the actor, frees the record.
+(def- xa-acr-win-net-op ()
+  '((routine "rt_acr_win_net_start" (($x7 act key kind dir deadline)) i64
+      ($x9 (op (call "rt_acr_win_op_new"))
+        ($x14 (== op 0) 0)
+        ($x3 (i64->ptr op) 16 kind 24 dir 32 deadline 40 act 64 key)
+        ($x11 (== (call "rt_acr_win_active_attach" act (+ op 2) (if (== kind 0) 1 0)) 0)
+          (call-void "rt_acr_win_op_drop" op) (ret 0))
+        (ret op)))
+    ;; Revoke a turn retained by the last attempt, then detach. Every park has consumed its done word by now, so no
+    ;; wake is still queued. A newly forced actor escapes at its next poll, after its caller has released everything.
+    (routine "rt_acr_win_net_finish" (($x7 act op)) -> () (attrs noguard)
+      (call-void "rt_acr_win_reactor_cancel" op)
+      (call-void "rt_acr_win_active_detach" act (+ op 2))
+      (call-void "rt_acr_win_op_drop" op) (ret))))
+
+;; Park only on the operation's own done word. An iteration of a retry loop costs one reduction. Reason 5 with done
+;; already set requeues a green actor without running an escape, which reason 1 would do while the slot is occupied.
+(def- xa-acr-win-net-turns ()
+  '((routine "rt_acr_win_net_wait" (($x7 act op)) -> () (attrs noguard)
+      (if (and (== ($x6 op 224) 0) (== (load-acq i64 (i64->ptr act) 192) 2))
+        (call-void "rt_acr_win_reactor_cancel" op))
+      (while (== (load-acq i64 (i64->ptr op) 56) 0) (call-void "rt_acr_park_wait_io" act)) (ret))
+    (routine "rt_acr_win_net_yield" (($x7 act op)) -> () (attrs noguard)
+      (if (< (load-acq i64 (i64->ptr act) 8) 0) (ret))
+      ($x8 (tc (tc-load base) left (- ($x6 tc 122880) 1))
+        ($x45 tc 122880 left)
+        ($x11 (and (<= left 0) (== ($x6 tc 122904) 0))
+          ($x48 op 56 1) (call-void "rt_acr_win_handback" 5 0)) (ret)))
+    ;; Return a pinned record for one native attempt, or -1 on close, timeout, kill or contention that may not wait.
+    (routine "rt_acr_win_net_turn" (($x7 act op mode)) i64
+      (call-void "rt_acr_win_net_yield" act op)
+      (while (== 1 1)
+        (if (== (load-acq i64 (i64->ptr act) 192) 2) (call-void "rt_acr_win_reactor_cancel" op))
+        ($x9 (r (call "rt_acr_win_reactor_begin" op mode)) ($x14 (!= r 0) r))
+        (call-void "rt_acr_win_net_wait" act op))
+      (ret -1))
+    ;; Release the attempt with its Winsock error (0 success, -1 short zero-timeout send). Return 1 to retry.
+    (routine "rt_acr_win_net_done" (($x7 act op r mode outcome)) i64
+      ($x9 (rc (call "rt_acr_win_reactor_end" r op mode outcome))
+        (if (== rc 0) (call-void "rt_acr_win_net_wait" act op))
+        (ret (if (< rc 0) 0 1))))
+    (routine "rt_acr_win_net_deadline" ((tmo i64)) i64
+      ($x14 (<= tmo 0) 0)
+      ($x9 (now (call "rt_acr_win_reactor_now") span (* (if (> tmo 86400000) 86400000 tmo) 1000000))
+        (ret (if (> now (- 9223372036854775807 span)) 9223372036854775807 (+ now span)))))))
+
+;; Serialize the lazy WSAStartup under admission, never after shutdown has closed it. The provisional socket belongs to
+;; this request until commit observes no forced exit under the mailbox lock; otherwise reactor teardown owns it.
+(def- xa-acr-win-net-owner ()
+  '((routine "rt_acr_win_net_ready" () -> (i64)
+      ($x9 (act (call "rt_acr_current_actor"))
+        ($x14 (== (load-acq i64 (i64->ptr act) 192) 2) 0)
+        ($x14 (== (load-acq i64 (i64->ptr (sym-addr "acr_win_reactor")) 40) 1) act)
+        (call-void "rt_acr_ensure_sched")
+        (ret (if (== (call "rt_acr_win_start_reactor") 0) 0 act))))
+    (routine "rt_acr_win_net_discard" ((s i64)) -> () (attrs noguard)
+      (if (!= (trunc i32 (call-ext-raw "closesocket" 0 s)) (trunc i32 0)) (call-void "rt_acr_win_reactor_fatal")) (ret))
+    (routine "rt_acr_win_net_commit" (($x7 act key)) i64
+      ($x9 (ok 1)
+        (call-void "rt_spin_lock" (+ act 64))
+        (if (== (load-acq i64 (i64->ptr act) 192) 2) (set! ok 0))
+        (call-void "rt_spin_unlock" (+ act 64))
+        (if (== ok 0) (call "rt_acr_win_reactor_close" key 0)) (ret ok)))
+    ;; Fill the preallocated (handle . port) pair. No allocation can fail once the socket has a table slot.
+    (routine "rt_acr_win_net_publish" (($x7 act s kind) (cell val)) -> (val) (attrs noguard)
+      (let ((sa i64 (ptr->i64 (alloca 128))) (alen ptr (alloca 8)))
+        (memset (i64->ptr sa) 0 128) (store i64 alen 0 128)
+        ($x11 (!= (trunc i32 (call-ext-raw "getsockname" 0 s sa (ptr->i64 alen))) (trunc i32 0))
+          (call-void "rt_acr_win_net_discard" s) (ret (nil)))
+        ($x9 (port ($x28 ($x5 (i64->ptr sa) 2) 8 ($x5 (i64->ptr sa) 3)) key (call "rt_acr_win_reactor_register" s kind))
+          ($x14 (== key 0) (nil))
+          ($x14 (== (call "rt_acr_win_net_commit" act key) 0) (nil))
+          ($x3 (i64->ptr (- (val->i64 cell) 1)) 8 (shl key 3) 16 (shl port 3)) (ret cell))))
+    ;; Transfer a private DNS UDP socket directly into mandatory actor-reap ownership before return.
+    (routine "rt_acr_win_net_publish_dns" (($x7 act s node) (cell val)) -> (val) (attrs noguard)
+      (let ((sa i64 (ptr->i64 (alloca 128))) (alen ptr (alloca 8)))
+        (memset (i64->ptr sa) 0 128) (store i64 alen 0 128)
+        ($x11 (!= (trunc i32 (call-ext-raw "getsockname" 0 s sa (ptr->i64 alen))) (trunc i32 0))
+          (call-void "rt_acr_win_dns_own_free" node) (call-void "rt_acr_win_net_discard" s) (ret (nil)))
+        ($x9 (port ($x28 ($x5 (i64->ptr sa) 2) 8 ($x5 (i64->ptr sa) 3)) key (call "rt_acr_win_reactor_register" s 4))
+          ($x11 (== key 0) (call-void "rt_acr_win_dns_own_free" node) (ret (nil)))
+          ($x11 (== (call "rt_acr_win_dns_own_attach" act key node) 0)
+            (call "rt_acr_win_reactor_close" key 0) (ret (nil)))
+          ($x3 (i64->ptr (- (val->i64 cell) 1)) 8 (shl key 3) 16 (shl port 3)) (ret cell))))
+    ;; A connected or accepted stream uses the same handle operations. Return its pinned record, or 0.
+    (routine "rt_acr_win_net_stream" ((key i64)) i64
+      ($x9 (r (call "rt_acr_win_reactor_get" key 2)) (ret (if (== r 0) (call "rt_acr_win_reactor_get" key 3) r))))
+    (routine "rt_acr_win_net_stream_kind" ((key i64)) i64
+      ($x9 (r (call "rt_acr_win_net_stream" key) kind 0)
+        ($x11 (!= r 0) (set! kind ($x6 r 16)) (call-void "rt_acr_win_reactor_put" r)) (ret kind)))))
+
+;; Windows constants throughout: AF_INET6 23, SOL_SOCKET 65535, SO_EXCLUSIVEADDRUSE -5, IPPROTO_IPV6 41,
+;; IPV6_V6ONLY 27, SIO_UDP_CONNRESET 0x9800000c. A required option that fails abandons the socket.
+(def- xa-acr-win-net-setup ()
+  '((routine "rt_acr_win_net_option" (($x7 s level opt value)) i64
+      (let ((arg ptr (alloca 8)))
+        (store i64 arg 0 value)
+        (ret (if (== (trunc i32 (call-ext-raw "setsockopt" 0 s level opt (ptr->i64 arg) 4)) (trunc i32 0)) 1 0))))
+    (routine "rt_acr_win_net_configure" (($x7 s af type exclusive)) i64
+      (if (!= exclusive 0) ($x14 (== (call "rt_acr_win_net_option" s 65535 -5 1) 0) 0))
+      (if (== af 23) ($x14 (== (call "rt_acr_win_net_option" s 41 27 0) 0) 0))
+      ($x14 (!= type 2) 1)
+      (let ((arg ptr (alloca 16)))
+        (store i64 arg 0 0) (store i64 arg 8 0)
+        (ret (if (== (trunc i32 (call-ext-raw "WSAIoctl" 0 s 2550136844 (ptr->i64 arg) 4 0 0 (+ (ptr->i64 arg) 8) 0 0))
+                     (trunc i32 0)) 1 0))))
+    (routine "rt_acr_win_net_socket" (($x7 af type exclusive)) i64
+      ($x9 (s (call-ext-raw "socket" 0 af type (if (== type 1) 6 17)))
+        ($x14 (== s -1) -1)
+        ($x11 (== (call "rt_acr_win_net_configure" s af type exclusive) 0)
+          (call-void "rt_acr_win_net_discard" s) (ret -1))
+        (ret s)))
+    ;; Return the bound socket, or -1. An address conflict or access denial is an ordinary bind failure.
+    (routine "rt_acr_win_net_bound" (($x7 sa type)) i64
+      ($x8 (af (zext i64 (load i16 (i64->ptr sa) 0)) s (call "rt_acr_win_net_socket" af type 1))
+        ($x14 (== s -1) -1)
+        ($x9 (rc (trunc i32 (call-ext-raw "bind" 0 s sa (if (== af 23) 28 16))))
+          ($x11 (!= rc (trunc i32 0)) (call-void "rt_acr_win_net_discard" s) (ret -1))
+          (ret s))))))
+
+;; Encode sockaddr_in or sockaddr_in6 at sa: native-order family, big-endian port, network-order address.
+(def- xa-acr-win-net-address ()
+  (xa-air-rt-tmpl-s1 '((routine "rt_acr_win_net_encode" (($x7 sa af port ip)) -> () (attrs noguard)
+      (memset (i64->ptr sa) 0 32) (store i16 (i64->ptr sa) 0 (trunc i16 af)) ($@ $__0)
+      (if (== af 2) ($x51 sa 4 (trunc i32 ip))) (ret))
+    ;; af 2 or 23 selects one family; 0 accepts either and maps an empty host to 0.0.0.0. Return 1 when encoded.
+    (routine "rt_acr_win_net_parse" ((host val) ($x7 af port sa)) i64
+      ($x8 (ho (- (val->i64 host) 2) n ($x6 ho 8) ip -1)
+        (if (!= af 23) (set! ip (if (and (== n 0) (== af 0)) 0 (call "rt_w2p_parse_ipv4" (+ ho 16) n))))
+        ($x11 (>= ip 0) (call-void "rt_acr_win_net_encode" sa 2 port ip) (ret 1))
+        ($x14 (== af 2) 0)
+        (call-void "rt_acr_win_net_encode" sa 23 port 0)
+        (ret (call "rt_acr_parse_ipv6" (+ ho 16) n (+ sa 8)))))
+    ;; Winsock rejects an AF_INET destination on a dual-stack IPv6 socket. Rewrite it as ::ffff:a.b.c.d, once.
+    (routine "rt_acr_win_net_dest" (($x7 s sa)) i64
+      ($x14 (== (zext i64 (load i16 (i64->ptr sa) 0)) 23) 28)
+      (let ((own ptr (alloca 128)) (alen ptr (alloca 8)))
+        (store i64 own 0 0) (store i64 alen 0 128)
+        ($x14 (!= (trunc i32 (call-ext-raw "getsockname" 0 s (ptr->i64 own) (ptr->i64 alen))) (trunc i32 0)) 16)
+        ($x14 (!= (zext i64 (load i16 own 0)) 23) 16)
+        ($x9 (ip ($x29 (i64->ptr sa) 4))
+          (store i16 (i64->ptr sa) 0 (trunc i16 23)) ($x51 sa 4 (trunc i32 0))
+          (store i16 (i64->ptr sa) 18 (trunc i16 65535)) ($x51 sa 20 (trunc i32 ip)) (ret 28))))
+    (routine "rt_acr_win_net_peer_ip" ((sa i64)) -> (val)
+      (if (== (zext i64 (load i16 (i64->ptr sa) 0)) 23) (tailcall "rt_acr_fmt_ipv6" (+ sa 8)))
+      (tailcall "rt_acr_fmt_ipv4" (+ sa 4)))) '$__0 (xa-acr-rn-sa-port 'sa)))
+
+;; Listeners: a negative port binds every interface, otherwise loopback only, as on the other targets.
+(def- xa-acr-win-net-listen ()
+  (xa-air-rt-tmpl-s1 '((routine "rt_acr_win_net_listen" ((port_val val) (af i64)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (pw (val->i64 port_val)) $__0
+        ($x8 (raw (sar pw 3) port (if (< raw 0) (- 0 raw) raw) sa (ptr->i64 (alloca 32)))
+          ($x14 (or (< port 0) (> port 65535)) (nil))
+          ($x9 (act (call "rt_acr_win_net_ready"))
+            ($x14 (== act 0) (nil))
+            (let ((cell val (call "rt_b_cons" (nil) (nil))))
+              (call-void "rt_acr_win_net_encode" sa af port (if (< raw 0) 0 16777343))
+              (if (and (== af 23) (>= raw 0)) ($x4 (i64->ptr sa) 23 1))
+              ($x9 (s (call "rt_acr_win_net_bound" sa 1))
+                ($x14 (== s -1) (nil))
+                ;; SOMAXCONN selects the provider's largest backlog.
+                ($x11 (!= (trunc i32 (call-ext-raw "listen" 0 s 2147483647)) (trunc i32 0))
+                  (call-void "rt_acr_win_net_discard" s) (ret (nil)))
+                (ret (call "rt_acr_win_net_publish" act s 1 cell))))))))
+    (routine "rt_acr_tcp_listen" ((port_val val)) -> (val) (tailcall "rt_acr_win_net_listen" port_val 2))
+    (routine "rt_acr_tcp6_listen" ((port_val val)) -> (val) (tailcall "rt_acr_win_net_listen" port_val 23)))
+    '$__0 (xa-acr-rn-chk-tag '(pw) 0 "rt_err_not_num" '(ret (nil)))))
+
+;; WSAEWOULDBLOCK means pending. Only FD_CONNECT without a latched error, then a clear SO_ERROR (4103) on the same
+;; pin, connects the stream. Read the latch first: SO_ERROR is destructive and must not hide the event's error.
+(def- xa-acr-win-net-connect ()
+  (xa-air-rt-tmpl-s2 '((routine "rt_acr_win_net_attempt" (($x7 r sa started)) i64
+      ($x11 (== started 0)
+        ($x9 (rc (trunc i32 (call-ext-raw "connect" 0 ($x6 r 0) sa (if (== (zext i64 (load i16 (i64->ptr sa) 0)) 23) 28 16))))
+          (ret (if (== rc (trunc i32 0)) 0 (zext i64 (trunc i32 (call-ext-raw "WSAGetLastError" 0)))))))
+      ($x9 (state (call "rt_acr_win_reactor_connected" r))
+        ($x14 (== state 0) 10035) ($x14 (< state 0) -5))
+      (let ((err ptr (alloca 8)) (elen ptr (alloca 8)))
+        (store i64 err 0 0) (store i64 elen 0 4)
+        ($x14 (!= (trunc i32 (call-ext-raw "getsockopt" 0 ($x6 r 0) 65535 4103 (ptr->i64 err) (ptr->i64 elen))) (trunc i32 0)) -5)
+        (ret (if (== (load i32 err 0) (trunc i32 0)) 0 -5))))
+    (routine "rt_acr_win_net_handshake" (($x7 act key sa tmo deadline)) i64
+      ($x9 (op (call "rt_acr_win_net_start" act key 3 1 deadline) started 0 ok 0)
+        ($x14 (== op 0) 0)
+        (while (== 1 1)
+          ($x9 (r (call "rt_acr_win_net_turn" act op 0) err 0)
+            (if (< r 0) (break))
+            (set! err (call "rt_acr_win_net_attempt" r sa started)) (set! started 1)
+            (if (== err 0) (set! ok 1))
+            (if (and (== err 10035) (== tmo 0)) (set! err -5))
+            (if (== (call "rt_acr_win_net_done" act op r 0 (if (== err 10035) err 0)) 0) (break))))
+        (call-void "rt_acr_win_net_finish" act op) (ret ok)))
+    (routine "rt_acr_win_net_connect" ((host_str val) (port_val val) (timeout_ms_val val) (af i64)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (hw (val->i64 host_str) pw (val->i64 port_val) tw (val->i64 timeout_ms_val)) $__0 $__1
+        ($x9 (port (sar pw 3) tmo (sar tw 3) sa (ptr->i64 (alloca 32)))
+          ($x14 (or (< port 1) (> port 65535)) (nil))
+          ($x14 (== (call "rt_acr_win_net_parse" host_str af port sa) 0) (nil))
+          ($x9 (act (call "rt_acr_win_net_ready"))
+            ($x14 (== act 0) (nil))
+            ($x9 (deadline (call "rt_acr_win_net_deadline" tmo) s (call "rt_acr_win_net_socket" af 1 0))
+              ($x14 (== s -1) (nil))
+              (call "rt_acr_win_net_option" s 6 1 1)
+              ($x9 (key (call "rt_acr_win_reactor_register" s 3))
+                ($x14 (== key 0) (nil))
+                ($x11 (== (call "rt_acr_win_net_handshake" act key sa tmo deadline) 0)
+                  (call "rt_acr_win_reactor_close" key 0) (ret (nil)))
+                ($x14 (== (call "rt_acr_win_net_commit" act key) 0) (nil))
+                (ret (fix-word (shl key 3)))))))))
+    (routine "rt_acr_tcp_connect" ((host_str val) (port_val val) (timeout_ms_val val)) -> (val)
+      (tailcall "rt_acr_win_net_connect" host_str port_val timeout_ms_val 2))
+    (routine "rt_acr_tcp6_connect" ((host_str val) (port_val val) (timeout_ms_val val)) -> (val)
+      (tailcall "rt_acr_win_net_connect" host_str port_val timeout_ms_val 23)))
+    '($__0 $__1) (xa-acr-rn-chk-tag '(hw) 2 "rt_err_not_str" '(ret (nil)))
+    (xa-acr-rn-chk-tag '(pw tw) 0 "rt_err_not_num" '(ret (nil)))))
+
+;; An accepted socket stays owned here until its own record commits. WSAECONNRESET (10054) reports a peer that left
+;; the backlog, not a listener failure, so a waiting accept continues under its original deadline.
+(def- xa-acr-win-net-accept ()
+  (xa-air-rt-tmpl-s1 '((routine "rt_acr_win_net_take" (($x7 act op mode)) i64
+      (while (== 1 1)
+        ($x9 (r (call "rt_acr_win_net_turn" act op mode) s -1 err 0)
+          ($x14 (< r 0) -1)
+          (set! s (call-ext-raw "accept" 0 ($x6 r 0) 0 0))
+          (if (== s -1) (set! err (zext i64 (trunc i32 (call-ext-raw "WSAGetLastError" 0)))))
+          ($x9 (again (call "rt_acr_win_net_done" act op r mode err))
+            ($x14 (!= s -1) s)
+            (if (and (== again 0) (or (!= mode 0) (!= err 10054))) (ret -1)))))
+      (ret -1))
+    (routine "rt_acr_tcp_accept" ((lfd_val val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (lw (val->i64 lfd_val) tw (val->i64 timeout_ms_val)) $__0
+        ($x8 (tmo (sar tw 3) act (call "rt_acr_current_actor")
+              op (call "rt_acr_win_net_start" act (sar lw 3) 1 0 (call "rt_acr_win_net_deadline" tmo)))
+          ($x14 (== op 0) (nil))
+          ($x9 (s (call "rt_acr_win_net_take" act op (if (== tmo 0) 1 0)))
+            (call-void "rt_acr_win_net_finish" act op)
+            ($x14 (== s -1) (nil))
+            (call "rt_acr_win_net_option" s 6 1 1)
+            ($x9 (key (call "rt_acr_win_reactor_register" s 2))
+              ($x14 (== key 0) (nil))
+              ($x14 (== (call "rt_acr_win_net_commit" act key) 0) (nil))
+              (ret (fix-word (shl key 3)))))))))
+    '$__0 (xa-acr-rn-chk-tag '(lw tw) 0 "rt_err_not_num" '(ret (nil)))))
+
+;; One receive loop serves streams (sa 0) and datagrams. Buffers are native and never move across a park. The TC
+;; scratch words own a mapped buffer only while boxing, when an allocation failure may escape.
+(def- xa-acr-win-net-read ()
+  (xa-air-rt-tmpl-s1 '((routine "rt_acr_win_net_recv" (($x7 act op mode buf n sa)) i64
+      ($x9 (alen (ptr->i64 (alloca 8)))
+        (while (== 1 1)
+          ($x9 (r (call "rt_acr_win_net_turn" act op mode) rc -1 err 0)
+            ($x14 (< r 0) -1)
+            (if (== sa 0) (set! rc (sext i64 (trunc i32 (call-ext-raw "recv" 0 ($x6 r 0) buf n 0))))
+              (progn ($x45 alen 0 128)
+                (set! rc (sext i64 (trunc i32 (call-ext-raw "recvfrom" 0 ($x6 r 0) buf n 0 sa alen))))))
+            (if (< rc 0) (set! err (zext i64 (trunc i32 (call-ext-raw "WSAGetLastError" 0)))))
+            ($x9 (again (call "rt_acr_win_net_done" act op r mode err))
+              ($x14 (>= rc 0) rc)
+              ;; WSAENETRESET (10052) names a departed peer. Retry within the same absolute deadline.
+              (if (and (== again 0) (or (!= mode 0) (!= err 10052) (== sa 0))) (ret -1))))))
+      (ret -1))
+    ;; No stack guard: it could escape before the scratch words own the buffer.
+    (routine "rt_acr_win_net_box" (($x7 buf n cap)) -> (val) (attrs noguard)
+      ($x14 (== cap 0) (call "rt_w1s_str_from_buf" buf n))
+      ($x9 (tc (tc-load base))
+        ($x3 (i64->ptr tc) 88 buf 312 cap)
+        (let ((out val (call "rt_w1s_str_from_buf" buf n)))
+          ($x3 (i64->ptr tc) 88 0 312 0) (call-void "rt_acr_win_reactor_free" buf) (ret out))))
+    ;; Empty string at EOF, nil on error, timeout or local close.
+    (routine "rt_acr_tcp_read" ((fd_val val) (max_bytes_val val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val) mw (val->i64 max_bytes_val) tw (val->i64 timeout_ms_val)) $__0
+        ($x8 (n (sar mw 3) tmo (sar tw 3) key (sar fw 3) cap (if (> n 4096) n 0) buf (ptr->i64 (alloca 4096)))
+          ($x14 (or (< n 0) (> n 16777216)) (nil))
+          ($x9 (kind (call "rt_acr_win_net_stream_kind" key) act (call "rt_acr_current_actor") rc -1)
+            ($x14 (== kind 0) (nil))
+            ($x14 (== n 0) (data "acr_d_reactor_empty"))
+            ($x11 (!= cap 0) (set! buf (call "rt_pal_mmap_anon_raw" cap)) ($x14 (<= buf 0) (nil)))
+            ($x9 (op (call "rt_acr_win_net_start" act key kind 0 (call "rt_acr_win_net_deadline" tmo)))
+              ($x11 (!= op 0)
+                (set! rc (call "rt_acr_win_net_recv" act op (if (== tmo 0) 1 0) buf n 0))
+                (call-void "rt_acr_win_net_finish" act op)))
+            ($x11 (< rc 0) (if (!= cap 0) (call-void "rt_acr_win_reactor_free" buf)) (ret (nil)))
+            (ret (call "rt_acr_win_net_box" buf rc cap)))))))
+    '$__0 (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil)))))
+
+;; Deliver every byte under one deadline or return nil. Recompute the source address from the rooted string on each
+;; attempt. A partial waiting send requeues for its turn; a zero-timeout one keeps it and never parks.
+(def- xa-acr-win-net-write ()
+  (xa-air-rt-tmpl-s2 '((routine "rt_acr_win_net_send" (($x7 act op mode) (data_str val)) i64
+      ($x9 (n ($x6 (- (val->i64 data_str) 2) 8) off 0)
+        (while (== 1 1)
+          ($x9 (r (call "rt_acr_win_net_turn" act op mode) left (- n off) rc -1 err 0)
+            ($x14 (< r 0) -1)
+            (set! rc (sext i64 (trunc i32 (call-ext-raw "send" 0 ($x6 r 0) (+ (+ (val->i64 data_str) 14) off)
+                                           (if (> left 1048576) 1048576 left) 0))))
+            (if (< rc 0) (set! err (zext i64 (trunc i32 (call-ext-raw "WSAGetLastError" 0)))))
+            (if (> rc 0) ($x23 off rc))
+            (if (and (> rc 0) (< off n) (== mode 2)) (set! err -1))
+            ($x9 (again (call "rt_acr_win_net_done" act op r mode err))
+              ($x14 (== off n) n)
+              (if (and (== again 0) (or (<= rc 0) (!= mode 0))) (ret -1)))))
+        (ret -1)))
+    ;; Transfer tuples (sendfile, splice, half-close) are unsupported and fail as non-strings at this boundary.
+    (routine "rt_acr_tcp_write" ((fd_val val) (data_str val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val) dw (val->i64 data_str) tw (val->i64 timeout_ms_val)) $__0 $__1
+        ($x8 (tmo (sar tw 3) key (sar fw 3) kind (call "rt_acr_win_net_stream_kind" key) rc -1)
+          ($x14 (== kind 0) (nil))
+          ($x14 (== ($x6 (- dw 2) 8) 0) (fix-word 0))
+          ($x8 (act (call "rt_acr_current_actor")
+                op (call "rt_acr_win_net_start" act key kind 1 (call "rt_acr_win_net_deadline" tmo)))
+            ($x14 (== op 0) (nil))
+            (set! rc (call "rt_acr_win_net_send" act op (if (== tmo 0) 2 0) data_str))
+            (call-void "rt_acr_win_net_finish" act op))
+          (ret (if (< rc 0) (nil) (fix-word (shl rc 3))))))))
+    '($__0 $__1) (xa-acr-rn-chk-tag '(fw tw) 0 "rt_err_not_num" '(ret (nil)))
+    (xa-acr-rn-chk-tag '(dw) 2 "rt_err_not_str" '(ret (nil)))))
+
+;; Peer lookup, owner epochs (words +256/+264 of the stream's record) and close. Close always commits, even when its
+;; wait is refused, cancelled or expires. Only an acknowledged native release returns true.
+(def- xa-acr-win-net-control ()
+  (xa-air-rt-tmpl-s1 '((routine "rt_acr_tcp_peer_addr" ((fd_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      (let ((fw i64 (val->i64 fd_val)) (sa i64 (ptr->i64 (alloca 128))) (alen ptr (alloca 8)))
+        ($x14 (!= (and fw 7) 0) (nil))
+        ($x9 (r (call "rt_acr_win_net_stream" (sar fw 3)))
+          ($x14 (== r 0) (nil))
+          (memset (i64->ptr sa) 0 128) (store i64 alen 0 128)
+          ($x9 (rc (trunc i32 (call-ext-raw "getpeername" 0 ($x6 r 0) sa (ptr->i64 alen))))
+            (call-void "rt_acr_win_reactor_put" r) ($x14 (!= rc (trunc i32 0)) (nil))))
+        ($x9 (af (zext i64 (load i16 (i64->ptr sa) 0)) port ($x28 ($x5 (i64->ptr sa) 2) 8 ($x5 (i64->ptr sa) 3)))
+          (if (== af 2) (tailcall "rt_acr_tcp_peer_format" (call "rt_acr_fmt_ipv4" (+ sa 4)) 2 port 0))
+          ($x14 (!= af 23) (nil))
+          ;; The shared formatter brackets portable family 10. Mapped peers keep their ::ffff: prefix.
+          (if (and (== ($x6 sa 8) 0) (== ($x29 (i64->ptr sa) 16) 4294901760))
+            (tailcall "rt_acr_tcp_peer_format" (call "rt_acr_fmt_ipv4" (+ sa 20)) 10 port 1))
+          (tailcall "rt_acr_tcp_peer_format" (call "rt_acr_fmt_ipv6" (+ sa 8)) 10 port 0))))
+    (routine "rt_acr_tcp_owner_cas" ((fd_val val) (lane_val val) (expect_val val) (new_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val) lw (val->i64 lane_val) ew (val->i64 expect_val) nw (val->i64 new_val))
+        ($x14 (!= (and (or (or (or fw lw) ew) nw) 7) 0) (nil))
+        (if (== lw 8)
+          ($x14 (or (> ew -16) (and (!= nw -8) (or (> nw -16) (!= nw (- ew 8))))) (nil))
+          ($x14 (or (and (!= lw 0) (!= lw 16)) (< ew 0)
+                    (and (!= nw -8) (not (and (== lw 0) (== nw -16))) (or (< nw 0) (!= nw (+ ew 8))))) (nil)))
+        ($x9 (r (call "rt_acr_win_net_stream" (sar fw 3)))
+          ($x14 (== r 0) (nil))
+          ($x11 (and (== lw 16) (> (load-acq i64 (i64->ptr r) 256) -16)) (call-void "rt_acr_win_reactor_put" r) (ret (nil)))
+          (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr (+ r (if (== lw 16) 264 256))) 0 ew nw)
+            (call-void "rt_acr_win_reactor_put" r) (ret (if ok (true) (nil)))))))
+    (routine "rt_acr_win_net_close" ((fd_val val) (mask i64)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val)) $__0
+        ($x8 (key (sar fw 3) act (call "rt_acr_current_actor") op (call "rt_acr_win_net_start" act key 0 0 0) ok 0)
+          ($x11 (== op 0) (call "rt_acr_win_reactor_close" key mask) (ret (nil)))
+          ($x11 (!= (call "rt_acr_win_reactor_close_wait" key op mask) 0)
+            (call-void "rt_acr_win_net_wait" act op) (set! ok ($x6 op 48)))
+          (call-void "rt_acr_win_net_finish" act op) (ret (if (== ok 0) (nil) (true))))))
+    (routine "rt_acr_tcp_close" ((fd_val val)) -> (val) (tailcall "rt_acr_win_net_close" fd_val 14))
+    (routine "rt_acr_udp_close" ((fd_val val)) -> (val) (tailcall "rt_acr_win_net_close" fd_val 16))
+    (routine "rt_acr_dns_udp_close" ((fd_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val)) $__0
+        ($x8 (key (sar fw 3) act (call "rt_acr_current_actor"))
+          ($x11 (!= act 0)
+            ($x14 (== (call "rt_acr_win_dns_own_claim" act key) 0) (nil)))
+          (tailcall "rt_acr_win_net_close" fd_val 16))))
+    (routine "rt_acr_dns_local_only" () -> (val) (attrs noguard) (ret (true))))
+    '$__0 (xa-acr-rn-chk-tag '(fw) 0 "rt_err_not_num" '(ret (nil)))))
+
+;; Datagrams. An IPv4 or IPv6 literal picks the family, "" binds 0.0.0.0. A send is all or nothing.
+(def- xa-acr-win-net-udp-send ()
+  (xa-air-rt-tmpl-s4 '((routine "rt_acr_udp_bind" ((host_str val) (port_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (hw (val->i64 host_str) pw (val->i64 port_val)) $__0 $__1
+        ($x9 (port (sar pw 3) sa (ptr->i64 (alloca 32)))
+          ($x14 (or (< port 0) (> port 65535)) (nil))
+          ($x14 (== (call "rt_acr_win_net_parse" host_str 0 port sa) 0) (nil))
+          ($x9 (act (call "rt_acr_win_net_ready"))
+            ($x14 (== act 0) (nil))
+            (let ((cell val (call "rt_b_cons" (nil) (nil))))
+              ($x9 (s (call "rt_acr_win_net_bound" sa 2))
+                ($x14 (== s -1) (nil)) (ret (call "rt_acr_win_net_publish" act s 4 cell))))))))
+    (routine "rt_acr_dns_udp_bind" ((host_str val) (port_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (hw (val->i64 host_str) pw (val->i64 port_val)) $__0 $__1
+        ($x9 (port (sar pw 3) sa (ptr->i64 (alloca 32)))
+          ($x14 (or (< port 0) (> port 65535)) (nil))
+          ($x14 (== (call "rt_acr_win_net_parse" host_str 0 port sa) 0) (nil))
+          ($x9 (act (call "rt_acr_win_net_ready"))
+            ($x14 (== act 0) (nil))
+            (let ((cell val (call "rt_b_cons" (nil) (nil))) (node i64 (call "rt_acr_win_dns_own_new")))
+              ($x14 (== node 0) (nil))
+              ($x9 (s (call "rt_acr_win_net_bound" sa 2))
+                ($x11 (== s -1) (call-void "rt_acr_win_dns_own_free" node) (ret (nil)))
+                (ret (call "rt_acr_win_net_publish_dns" act s node cell))))))))
+    (routine "rt_acr_win_net_sendto" (($x7 act op mode sa) (data_str val)) i64
+      ($x9 (n ($x6 (- (val->i64 data_str) 2) 8))
+        (while (== 1 1)
+          ($x9 (r (call "rt_acr_win_net_turn" act op mode) rc -1 err 0)
+            ($x14 (< r 0) -1)
+            ($x9 (salen (call "rt_acr_win_net_dest" ($x6 r 0) sa))
+              (set! rc (sext i64 (trunc i32 (call-ext-raw "sendto" 0 ($x6 r 0) (+ (val->i64 data_str) 14) n 0 sa salen)))))
+            (if (< rc 0) (set! err (zext i64 (trunc i32 (call-ext-raw "WSAGetLastError" 0)))))
+            ($x9 (again (call "rt_acr_win_net_done" act op r mode err))
+              ($x14 (>= rc 0) rc) ($x14 (== again 0) -1))))
+        (ret -1)))
+    (routine "rt_acr_udp_send_to" ((fd_val val) (host_str val) (port_val val) (data_str val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val) hw (val->i64 host_str) pw (val->i64 port_val) dw (val->i64 data_str)
+            tw (val->i64 timeout_ms_val)) $__2 $__3
+        ($x9 (port (sar pw 3) tmo (sar tw 3) sa (ptr->i64 (alloca 32)) rc -1)
+          ($x14 (or (< port 1) (> port 65535) (> ($x6 (- dw 2) 8) 65535) (== ($x6 (- hw 2) 8) 0)) (nil))
+          ($x14 (== (call "rt_acr_win_net_parse" host_str 0 port sa) 0) (nil))
+          ($x8 (act (call "rt_acr_current_actor")
+                op (call "rt_acr_win_net_start" act (sar fw 3) 4 1 (call "rt_acr_win_net_deadline" tmo)))
+            ($x14 (== op 0) (nil))
+            (set! rc (call "rt_acr_win_net_sendto" act op (if (== tmo 0) 1 0) sa data_str))
+            (call-void "rt_acr_win_net_finish" act op))
+          (ret (if (< rc 0) (nil) (fix-word (shl rc 3))))))))
+    '($__0 $__1 $__2 $__3) (xa-acr-rn-chk-tag '(hw) 2 "rt_err_not_str" '(ret (nil)))
+    (xa-acr-rn-chk-tag '(pw) 0 "rt_err_not_num" '(ret (nil)))
+    (xa-acr-rn-chk-tag '(fw pw tw) 0 "rt_err_not_num" '(ret (nil)))
+    (xa-acr-rn-chk-tag '(hw dw) 2 "rt_err_not_str" '(ret (nil)))))
+
+;; Always receive a whole datagram, so a small or zero bound truncates here rather than raising WSAEMSGSIZE. The
+;; socket pin is gone before boxing. Returns (payload peer-ip peer-port).
+(def- xa-acr-win-net-udp-recv ()
+  (xa-air-rt-tmpl-s1 '((routine "rt_acr_udp_recv_from" ((fd_val val) (max_bytes_val val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val) mw (val->i64 max_bytes_val) tw (val->i64 timeout_ms_val)) $__0
+        ($x9 (bound (sar mw 3) tmo (sar tw 3) sa (ptr->i64 (alloca 128)) rc -1)
+          ($x14 (or (< bound 0) (> bound 16777216)) (nil))
+          (memset (i64->ptr sa) 0 128)
+          ($x9 (act (call "rt_acr_current_actor") buf (call "rt_pal_mmap_anon_raw" 65536))
+            ($x14 (<= buf 0) (nil))
+            ($x9 (op (call "rt_acr_win_net_start" act (sar fw 3) 4 0 (call "rt_acr_win_net_deadline" tmo)))
+              ($x11 (!= op 0)
+                (set! rc (call "rt_acr_win_net_recv" act op (if (== tmo 0) 1 0) buf 65536 sa))
+                (call-void "rt_acr_win_net_finish" act op)))
+            ($x11 (< rc 0) (call-void "rt_acr_win_reactor_free" buf) (ret (nil)))
+            (let* ((payload val (call "rt_acr_win_net_box" buf (if (< bound rc) bound rc) 65536))
+                   (port i64 ($x28 ($x5 (i64->ptr sa) 2) 8 ($x5 (i64->ptr sa) 3)))
+                   (ip val (call "rt_acr_win_net_peer_ip" sa))
+                   (tail val (call "rt_b_cons" (fix-word (shl port 3)) (nil)))
+                   (addr val (call "rt_b_cons" ip tail)))
+              (tailcall "rt_b_cons" payload addr)))))))
+    '$__0 (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil)))))
+
+;; Hooks with fixed arities, in the order of their static closure descriptors.
+(def- xa-acr-win-net-bclo-specs ()
+  '(("dns_local_only" . 0) ("dns_udp_bind" . 2) ("dns_udp_close" . 1)
+    ("tcp_listen" . 1) ("tcp6_listen" . 1) ("tcp_accept" . 2) ("tcp_connect" . 3) ("tcp6_connect" . 3)
+    ("tcp_read" . 3) ("tcp_write" . 3) ("tcp_peer_addr" . 1) ("tcp_owner_cas" . 4) ("tcp_close" . 1)
+    ("udp_bind" . 2) ("udp_send_to" . 5) ("udp_recv_from" . 3) ("udp_close" . 1)))
+
+;; Append one rt_acr_clo_* descriptor per hook onto a reversed static .data accumulator.
+(def- xa-acr-win-net-bclos (specs acc)
+  (if (null specs) acc
+    (xa-acr-win-net-bclos (cdr specs)
+      (xa-rt-data-bclo (cat "rt_acr_clo_" (caar specs)) (cat "rt_acr_" (caar specs)) (cdar specs) acc))))
+
+;; Static closure descriptors for the 17 Winsock and DNS hooks.
+(def- xa-acr-win-net-data-ir ()
+  (reverse (xa-acr-win-net-bclos (xa-acr-win-net-bclo-specs) (xa-asm nil (align8)))))
+
+;; Declare every static closure label.
+(def- xa-acr-win-net-data-labels ()
+  (xa-acr-dio-map-pfx (xa-acr-win-net-bclo-specs) "rt_acr_clo_" nil))
+
+;; Closure entries are this fragment's only data relocations.
+(def- xa-acr-win-net-reloc-targets () (xa-acr-dio-map-pfx (xa-acr-win-net-bclo-specs) "rt_acr_" nil))
+
+;; Exact ws2_32 imports of these forms. Operation storage lives in the scheduler fragment.
+(def- xa-acr-win-net-imports ()
+  '("WSAGetLastError" "WSAIoctl" "accept" "bind" "closesocket" "connect"
+    "getpeername" "getsockname" "getsockopt" "listen" "recv" "recvfrom" "send" "sendto" "setsockopt" "socket"))
+
+;; Select the target-neutral address helpers by name, never the epoll, fd-table or io_uring routines beside them.
+(def- xa-acr-win-net-shared ()
+  (xa-acr-win-sched-shared
+    (xa-acr-reactor-concat
+      (list (xa-acr-reactor-v6-parse-routines) (xa-acr-reactor-v6-fmt-routines) (xa-acr-reactor-tcp-peer-routines)))
+    (xa-obj-x64-str-set '("rt_acr_parse_ipv6" "rt_acr_fmt_ipv4" "rt_acr_fmt_ipv6" "rt_acr_tcp_peer_format") (map)) nil))
+
+;; Expand the private Windows socket routines with the three literals the shared helpers use.
+(def- xa-acr-win-net-forms ()
+  (xa-append-fast
+    '((data "acr_d_reactor_empty" "string" "") (data "acr_d_reactor_localhost" "raw" "localhost")
+      (data "acr_d_tcp_peer_mapped" "raw" "::ffff:"))
+    (xa-air-rt-w1n-expand-list
+      (xa-acr-reactor-concat
+        (list (xa-acr-win-net-op) (xa-acr-win-net-turns) (xa-acr-win-net-owner) (xa-acr-win-net-setup)
+          (xa-acr-win-net-address) (xa-acr-win-net-listen) (xa-acr-win-net-connect) (xa-acr-win-net-accept)
+          (xa-acr-win-net-read) (xa-acr-win-net-write) (xa-acr-win-net-control) (xa-acr-win-net-udp-send)
+          (xa-acr-win-net-udp-recv) (xa-acr-win-net-shared)))
+      nil (xa-air-rt-w1n-stmpl) nil)))
+
+;; Independent signature allowlist for manifest validation, not derived from the forms.
+(def- xa-acr-win-net-sigs ()
+  (xa-acr-parse-sigs
+    (cat "rt_acr_win_net_start:iiiii:i "
+      "rt_acr_win_net_finish:ii: rt_acr_win_net_wait:ii: rt_acr_win_net_yield:ii: rt_acr_win_net_turn:iii:i "
+      "rt_acr_win_net_done:iiiii:i rt_acr_win_net_deadline:i:i rt_acr_win_net_ready::i rt_acr_win_net_discard:i: "
+      "rt_acr_win_net_commit:ii:i rt_acr_win_net_publish:iiiv:v rt_acr_win_net_publish_dns:iiiv:v "
+      "rt_acr_win_net_stream:i:i rt_acr_win_net_stream_kind:i:i "
+      "rt_acr_win_net_option:iiii:i rt_acr_win_net_configure:iiii:i rt_acr_win_net_socket:iii:i rt_acr_win_net_bound:ii:i "
+      "rt_acr_win_net_encode:iiii: rt_acr_win_net_parse:viii:i rt_acr_win_net_dest:ii:i rt_acr_win_net_peer_ip:i:v "
+      "rt_acr_win_net_listen:vi:v rt_acr_win_net_attempt:iii:i rt_acr_win_net_handshake:iiiii:i rt_acr_win_net_connect:vvvi:v "
+      "rt_acr_win_net_take:iii:i rt_acr_win_net_recv:iiiiii:i rt_acr_win_net_box:iii:v rt_acr_win_net_send:iiiv:i "
+      "rt_acr_win_net_sendto:iiiiv:i rt_acr_win_net_close:vi:v rt_acr_tcp_listen:v:v rt_acr_tcp6_listen:v:v rt_acr_tcp_accept:vv:v "
+      "rt_acr_tcp_connect:vvv:v rt_acr_tcp6_connect:vvv:v rt_acr_tcp_read:vvv:v rt_acr_tcp_write:vvv:v "
+      "rt_acr_tcp_peer_addr:v:v rt_acr_tcp_owner_cas:vvvv:v rt_acr_tcp_close:v:v rt_acr_udp_bind:vv:v "
+      "rt_acr_dns_udp_bind:vv:v rt_acr_dns_udp_close:v:v "
+      "rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_udp_close:v:v rt_acr_parse_ipv6:iii:i "
+      "rt_acr_fmt_ipv4:i:v rt_acr_fmt_ipv6:i:v rt_acr_tcp_peer_format:viii:v rt_acr_dns_local_only::v")))

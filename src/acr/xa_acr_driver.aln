@@ -116,17 +116,80 @@
     (cons (xa-acr-validate-manifest-with-stock man stock-raw) stock-raw)))
 
 ;; Verify all overlay bodies against the selected signatures, including dormant routines.
-(def- xa-acr-win-check-overlay (forms sigs)
+(def- xa-acr-win-check-overlay (forms sigs) (xa-acr-win-check-overlay-data forms sigs nil))
+;; Lower and verify private Windows overlay routines against the target ABI and data section.
+(def- xa-acr-win-check-overlay-data (forms sigs data)
   (let* ((all (xa-air-l-fix-effects-opts (xa-air-rt-lower-routines forms (xa-tgt-lookup "win64") sigs) t))
-         (ver (xa-air-verify-mod-opts (xa-air-mk-mod "win64_overlay" nil all '("privileged")) t)))
+         (ver (xa-air-verify-mod-opts (xa-air-mk-mod "win64_overlay" data all '("privileged")) t)))
     (if (car ver) t (error (cat "acr-coff: invalid Windows overlay: " (xa-be-x64-join-errs (cadr ver)))))))
 
 ;; No synchronous stock socket polling is available to an actor. A nonblocking readiness
 ;; probe reports not-ready; explicit poll reports unsupported rather than blocking a worker.
-(def- xa-acr-win-stock-overlay ()
-  (xa-append-fast (xa-acr-win-wait-routines)
+(def- xa-acr-win-stock-overlay (stock)
+  (xa-append-fast (xa-append-fast (xa-acr-win-wait-routines) (xa-acr-win-heap-stock-overlay stock))
     '((routine "rt_pal_poll" ((fds i64) (nfds i64) (timeout_ms i64)) -> (i64) (attrs noguard) (ret -38))
       (routine "rt_win_sock_ready" ((s i64) (want i64)) -> (i64) (attrs noguard) (ret 0)))))
+
+;; Every fatal path returns with an escape pending (record layout: xa_acr_x64_switch.aln). Nothing here can print, exit
+;; or jump to a handler: the consuming frame or the native main bridge decides. rt_win_raise stores last, after any
+;; allocation, so the saved heap registers are current. A no-heap-regs epilogue may still restore older ones on the way.
+(def- xa-acr-win-esc-routines ()
+  '((routine "rt_win_raise" ((tag i64) (msg val)) -> () (attrs noguard)
+      (let ((p ptr (i64->ptr (+ (tc-load base) 123008))))
+        (store i64 p 8 0) (store i64 p 16 1) (store val p 24 msg)
+        (store i64 p 88 (hp-get)) (store i64 p 96 (hl-get)) (store i64 p 0 tag) (ret)))
+    ;; Same cleanup as the stock saved-context path. TC+73984 marks a transient runtime message.
+    (routine "rt_fatal_str" ((msg val)) -> () (attrs noguard)
+      (call-void "rt_restore_heap_regs")
+      (let ((tp ptr (i64->ptr (+ (tc-load base) 73984)))) (if (!= (load i64 tp 0) (val->i64 msg)) (store i64 tp 0 0)))
+      (call-void "rt_w2s_jev_memo_end") (call-void "rt_sb_unlock_locks" msg)
+      (tailcall "rt_win_raise" 1 msg))
+    (routine "rt_fatal_str_ex" ((msg val) (force_nl i64)) -> () (attrs noguard) (tailcall "rt_fatal_str" msg))
+    (routine "rt_err_val" ((msg val)) -> () (attrs noguard)
+      (call-void "rt_restore_heap_regs") (store i64 (i64->ptr (+ (tc-load base) 73984)) 0 0)
+      (if (== (and (val->i64 msg) 7) 2) (tailcall "rt_fatal_str" msg))
+      (tailcall "rt_w2s_error_format" msg))
+    ;; Default diagnostic of the native main bridge, for a standalone image without the linked deadline hooks.
+    (routine "rt_win_diag" ((tag i64) (msg val)) -> () (attrs noguard)
+      (if (!= (and (val->i64 msg) 7) 2) (set! msg (data "rt_d_msg_error")))
+      (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx")) (call-void "rt_write_cstr" 2 msg)
+      (call-void "rt_fatal_nl" msg) (ret))))
+
+;; Replace each element equal to `old` with the elements of `new`, in the usual mutual form.
+(def- xa-acr-win-splice (old new x) (if (pairp x) (xa-acr-win-splice-l old new x nil) x))
+;; List traversal helper for xa-acr-win-splice.
+(def- xa-acr-win-splice-l (old new xs acc)
+  (cond ((null xs) (reverse acc))
+        ((equal (car xs) old) (xa-acr-win-splice-l old new (cdr xs) (xa-rev-prepend new acc)))
+        (t (xa-acr-win-splice-l old new (cdr xs) (cons (xa-acr-win-splice old new (car xs)) acc)))))
+
+;; Splice one stock routine and require a change, so a renamed or restructured body fails instead of losing the edit.
+(def- xa-acr-win-patch (base name old new)
+  (cond
+    ((null base) (error (cat "acr-coff: missing stock routine: " name)))
+    ((and (pairp (car base)) (equal (str (caar base)) "routine") (equal (cadr (car base)) name))
+     (let ((r (xa-acr-win-splice old new (car base))))
+       (if (equal r (car base)) (error (cat "acr-coff: unexpected stock routine: " name)) r)))
+    (t (xa-acr-win-patch (cdr base) name old new))))
+
+;; Add a scan of the pending values right after `anchor` in a stock root scanner.
+(def- xa-acr-win-root-scan (base name anchor scan)
+  (xa-acr-win-patch base name anchor (list anchor (list 'if '(!= (load i64 (i64->ptr (+ tc 123008)) 0) 0) scan))))
+
+;; Scan and update the eight pending values in all three collectors (minor, copying, sliding) while a tag is set. An
+;; uncaught `error` joins its arguments into a pending message instead of printing and exiting.
+(def- xa-acr-win-stock-patches (base)
+  (list
+    (xa-acr-win-patch base "rt_b_error" "rt_w2s_error_uncaught" '("rt_w2s_error_join_fatal"))
+    (xa-acr-win-root-scan base "rt_w1s_gc_scan_all_roots_minor"
+      '(call-void "rt_w1s_gc_scan_range_minor" (+ tc 232) (+ tc 264) ns nsz to_slot)
+      '(call-void "rt_w1s_gc_scan_range_minor" (+ tc 123032) (+ tc 123096) ns nsz to_slot))
+    (xa-acr-win-root-scan base "rt_w1s_gc_scan_all_roots"
+      '(call-void "rt_w1s_gc_scan_jit_2gen" tc ns ne os oe to_slot)
+      '(call-void "rt_w1s_gc_scan_range_2gen" (+ tc 123032) (+ tc 123096) ns ne os oe to_slot 1))
+    (xa-acr-win-root-scan base "rt_w1s_fwd_all_roots"
+      '(call-void "rt_w1s_fwd_range" (+ tc 232) (+ tc 264))
+      '(call-void "rt_w1s_fwd_range" (+ tc 123032) (+ tc 123096)))))
 
 ;; Index each routine entry alias under the canonical parameter and result types.
 (def- xa-acr-put-entry-aliases (aliases sig acc)
@@ -147,7 +210,7 @@
 ;; Populate lowering return signatures for every (entry ...) alias before AIR lowering.
 (def- xa-acr-put-entry-rets (aliases rets acc)
   (if (null aliases) acc (xa-acr-put-entry-rets (cdr aliases) rets (put acc (car aliases) rets))))
-
+;; Fold routine entry-alias return signatures into `sigs`.
 (def- xa-acr-win-alias-rets (forms sigs)
   (if (null forms) sigs
     (let* ((hdr (xa-air-rt-parse-routine-hdr (car forms)))
@@ -158,12 +221,13 @@
 ;; old wait bodies and their imports must not survive as hidden roots after replacement.
 (def- xa-acr-win-prepare-manifest-td (man td)
   (let* ((base (xa-air-rt-full-merged-forms-for td))
-         (overlay (xa-acr-win-stock-overlay))
-         (forms (xa-air-rt-merge-routines base overlay))
+         (overlay (xa-append-fast (xa-acr-win-esc-routines) (xa-acr-win-stock-overlay base)))
+         ;; The collectors rely on whole-module facts, so only their spliced shape is checked, not a body in isolation.
+         (forms (xa-air-rt-merge-routines base (xa-append-fast (xa-acr-win-stock-patches base) overlay)))
          (dr (xa-air-rt-split-mod-items forms nil nil))
          (ix (xa-air-rt-raw-build-maps-and-lbls (cdr dr) (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (ret-sigs (xa-acr-win-alias-rets (cdr dr) (nth 2 ix)))
-         (_checked (xa-acr-win-check-overlay overlay ret-sigs))
+         (_checked (xa-acr-win-check-overlay-data overlay ret-sigs (car dr)))
          (stock (list (car dr) (cdr dr) ret-sigs (xa-air-rt-add-tramp-lbls (nth 4 ix)) ix
                       (xa-acr-win-overlay-abis (cdr dr) (map)))))
     (cons (xa-acr-validate-manifest-with-stock man stock) stock)))
