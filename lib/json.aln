@@ -1030,7 +1030,7 @@
                    (strbuf-push-u32! o1 (if (or (eq mv 'json-true) (eq mv t)) 1702195828 1819047278)) 125))
                 ((eq mv 'json-false) (strbuf-push-u16! (strbuf-push-u32! o1 1936482662) 32101))
                 ((f64p mv) (strbuf-push-byte! (scan/strbuf-push-json-f64! mv o1) 125))
-                (t (let (((o2 !strbuf) (write-val o1 mv depth off))) (after-child o2 (strbuf-push-byte! o2 125)))))))))))
+                (t (let (((o2 !strbuf) (write-val o1 mv depth (inherit-off off)))) (after-child o2 (strbuf-push-byte! o2 125)))))))))))
 
   ;; Expands the step after a child write into builder o: a failed child leaves only its code byte (kept), a builder
   ;; past the 64 MiB size limit fails with code 3 at once (so it never grows toward the runtime's builder cap), and
@@ -1164,7 +1164,7 @@
                 ((fx>= (fx+ i 1) n) (strbuf-push-byte! o2 93))
                 (t (write-vec-loop o2 v (fx+ i 1) n depth eshape)))))
            ((and (mapp el) (fx< depth 12) (fx= (len el) 1))
-            (let (((o2 !strbuf) (write-map-single out el (inherit-off eshape) (fx+ depth 1) (fx> i 0))))
+            (let (((o2 !strbuf) (write-map-single out el eshape (fx+ depth 1) (fx> i 0))))
               (cond ((fx= (strbuf-len o2) 1) o2) ((fx>= (fx+ i 1) n) (strbuf-push-byte! o2 93)) (t (write-vec-loop o2 v (fx+ i 1) n depth eshape)))))
            (t
             (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
@@ -1479,19 +1479,19 @@
         ((vecp val) (let ((vn (len val))) (if (fx= vn 0) 2 (let ((eb (est-bytes (vec-ref val 0) (fx+ depth 1)))) (if (or (fx> eb 65536) (fx> vn 65536)) 65537 (let ((x (fx+ 2 (fx* vn (fx+ eb 1))))) (if (fx> x 65537) 65537 x)))))))
         (t 5))))
 
-  ;; O(1) bounded byte estimate for arrays >= 8 elems: zero-alloc est-bytes for n < 64, shape-of (+37.5%) for n >= 64 (non-acyclic 1 copy).
+  ;; O(1) bounded byte estimate for arrays >= 8 elems: 1-elem est-bytes for n < 64, 3-elem shape-of (+37.5%) for n >= 64 (non-acyclic 1 copy).
   (def- (est-vec-cap a) ((v (JsonArr a)) (d1 i64)) -> i64
-    (if (fx< d1 -1) (est-vec-cap v d1)
-      (let* ((n (vec-len v)) (large (fx>= n 64))
-             (e0 (vec-ref v 0)) (e1 (vec-ref v (fxshr n 1))) (e2 (vec-ref v (fx- n 1)))
+    (if (fx< d1 -1)
+      (est-vec-cap v d1)
+      (let* ((n (vec-len v))
+             (large (fx>= n 64))
+             (e0 (vec-ref v 0))
              (eb (if large
                    (bind (_s0 (b0 i64) (_r0 i64)) (shape-of e0 d1 8 64)
-                     (bind (_s1 (b1 i64) (_r1 i64)) (shape-of e1 d1 8 64)
-                       (bind (_s2 (b2 i64) (_r2 i64)) (shape-of e2 d1 8 64)
+                     (bind (_s1 (b1 i64) (_r1 i64)) (shape-of (vec-ref v (fxshr n 1)) d1 8 64)
+                       (bind (_s2 (b2 i64) (_r2 i64)) (shape-of (vec-ref v (fx- n 1)) d1 8 64)
                          (let ((m1 (if (fx< b1 b0) b1 b0))) (if (fx< b2 m1) b2 m1)))))
-                   (let* ((b0 (est-bytes e0 d1)) (b1 (est-bytes e1 d1)) (b2 (est-bytes e2 d1))
-                          (m1 (if (fx< b1 b0) b1 b0)))
-                     (if (fx< b2 m1) b2 m1)))))
+                   (est-bytes e0 d1))))
         (if (and (fx> eb 0) (fx<= eb 65536))
           (let* ((re (fx* n (fx+ eb 1))) (lo (if large 512 256))
                  (pad (if large (fx+ re (fx+ (fxshr re 2) (fx+ (fxshr re 3) 256))) (fx+ re (fx+ (fxshr re 3) 64)))))

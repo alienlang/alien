@@ -89,47 +89,33 @@
   (def- hard-max-total-states () -> i64 131072)
 
   ;; Default glob options: 4 KiB pattern/path caps, 10k rules, 256 braces, case-sensitive, literal '/'.
-  (def glob-default-opts () -> (GlobOpts i64)
-    (make-globopts 4096 4096 10000 256 nil t))
-
+  (def glob-default-opts () -> (GlobOpts i64) (make-globopts 4096 4096 10000 256 nil t))
   ;; Clamps any exact integer (including BigInts outside 61-bit fixnum range) into [lo, hi].
   (def- (clamp-num a) ((v a) (lo i64) (hi i64)) -> i64
     (if (numberp v) (let ((n (int v))) (cond ((< n lo) lo) ((> n hi) hi) (t n))) lo))
-
   ;; Returns a normalized GlobOpts with all numeric limits safely clamped to hard ceilings.
   (def (glob-clamp-opts n) ((opts (GlobOpts n))) -> (GlobOpts i64)
-    (make-globopts
-      (clamp-num (globopts-max-pattern-bytes opts) 0 65536)
-      (clamp-num (globopts-max-path-bytes opts) 0 65536)
-      (clamp-num (globopts-max-rules opts) 0 100000)
-      (clamp-num (globopts-max-braces opts) 0 256)
-      (globopts-case-insensitive? opts) (globopts-literal-separator? opts)))
-
+    (make-globopts (clamp-num (globopts-max-pattern-bytes opts) 0 65536)
+      (clamp-num (globopts-max-path-bytes opts) 0 65536) (clamp-num (globopts-max-rules opts) 0 100000)
+      (clamp-num (globopts-max-braces opts) 0 256) (globopts-case-insensitive? opts) (globopts-literal-separator? opts)))
   ;; Returns the number of brace-expanded branches stored in a compiled Glob.
   (def glob-branch-count ((g Glob)) -> i64 (vec-len (glob-branches g)))
-
   ;; Returns the total number of active rules parsed into a GitIgnore rule set.
   (def gitignore-rule-count ((gi GitIgnore)) -> i64 (gitignore-total-rules gi))
-
   ;; Returns an Error result prefixed with "glob: ".
   (def- (gerr a) ((msg str)) -> (res/Result a str) (res/Err (cat "glob: " msg)))
-
   ;; Folds an ASCII uppercase byte A..Z to lowercase a..z; leaves all other bytes unchanged.
   (def- ascii-lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-
   ;; Unboxed u64 SWAR zero-byte detector: non-zero iff any of the 8 bytes in w is 0.
   (defmacro u64-has-zero (w)
     `(let ((uz--w ,w)) (u64-and (u64-and (u64- uz--w 72340172838076673) (u64-not uz--w)) 9259542123273814144)))
-
   ;; Returns true when either 8-byte word at s[a..a+8) or s[b..b+8) contains a NUL byte (1-copy compact Wasm32, inline -O2).
   (def- has-nul-2w? ((s str) (a i64) (b i64)) -> bool
     (not (u64= (u64-or (u64-has-zero (bytes-u64-at s a)) (u64-has-zero (bytes-u64-at s b))) 0)))
-
   ;; 16-byte unboxed u64 SWAR loop checking s[i..end) for any NUL byte (caller guarantees end >= 33 -> end - 16 >= 0).
   (def- has-nul-swar8? ((s str) (i i64) (end i64)) -> bool
     (cond
-      ((fx<= (fx+ i 16) end)
-       (if (has-nul-2w? s i (fx+ i 8)) t (has-nul-swar8? s (fx+ i 16) end)))
+      ((fx<= (fx+ i 16) end) (if (has-nul-2w? s i (fx+ i 8)) t (has-nul-swar8? s (fx+ i 16) end)))
       ((fx>= i end) nil)
       (t (has-nul-2w? s (fx- end 16) (fx- end 8)))))
 
@@ -712,10 +698,11 @@
            (last-slash-scalar s k (fx- j 1)))))
       (t (last-slash-scalar s lo (fx- j 1)))))
 
-  ;; Standard ASCII path-byte rarity rank (lower = rarer, e.g. punctuation/digits < rare letters < vowels/common path letters).
+  ;; Standard ASCII path-byte rarity rank (lower = rarer; '/', '_', '-', '.', digits & common path letters ranked high).
   (def- path-byte-rank ((b i64)) -> i64
     (cond
-      ((fx= b 47) 99)
+      ((or (fx= b 47) (fx= b 95) (fx= b 46) (fx= b 45)) 99)
+      ((and (fx>= b 48) (fx<= b 57)) 40)
       ((or (fx= b 101) (fx= b 115) (fx= b 116) (fx= b 114) (fx= b 105) (fx= b 110) (fx= b 97) (fx= b 111)) 8)
       ((or (fx= b 99) (fx= b 100) (fx= b 108) (fx= b 117) (fx= b 112) (fx= b 109) (fx= b 98)) 5)
       ((and (fx>= b 97) (fx<= b 122)) 3)
@@ -1225,24 +1212,39 @@
       (glob-matches-rest g path plen mode)
       (let ((ok-fast
               (case mode
-                (2 (let ((sbr (glob-single g)))
-                     (if (and (not (null sbr)) (fx= (globbranch-head-len sbr) 0) (fx= (globbranch-tail-len sbr) 4)
-                              (fx= (string-length (globbranch-tail-lit sbr)) 4))
-                       (let ((mk (globbranch-mid-kind sbr)) (e4 (fx- plen 4)))
-                         (cond
-                           ((fx= mk 6)
-                            (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (ls (last-slash-in path 0 (fx- e4 1)))
-                                   (seg0 (if (fx< ls 0) 0 (fx+ ls 1))))
-                              (if (and (fx>= (fx- e4 seg0) mln) (if (fx= mln 1) (fx= (byte path seg0) (byte ml 0)) (lit-eq-at? path seg0 ml mln))) 2 0)))
-                           ((fx= mk 7)
-                            (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (ls (last-slash-in path 0 (fx- e4 1))))
-                              (if (fx< ls 0) 0
-                                (let ((pos (fx- (fx+ ls 1) mln)))
-                                  (if (and (fx>= pos 0) (or (fx= pos 0) (fx= (byte path (fx- pos 1)) 47))
-                                           (if (fx= mln 1) (fx= (byte path pos) (byte ml 0)) (lit-eq-at? path pos ml mln))) 2 0)))))
-                           (t 1)))
+                ((2 3)
+                 (let ((sbr (glob-single g)))
+                   (if (and (not (null sbr)) (fx= (globbranch-head-len sbr) 0))
+                     (let* ((tl (globbranch-tail-lit sbr)) (tll (string-length tl)) (tlen (globbranch-tail-len sbr))
+                            (mk (globbranch-mid-kind sbr)) (e (fx- plen tll)))
+                       (cond
+                         ((and (fx= tll tlen) (or (and (fx= mode 2) (fx>= tll 4)) (and (fx= mode 3) (fx= tll 3))))
+                          (cond
+                            ((and (fx= mode 2) (fx> tll 4) (not (lit-eq-at? path e tl tll))) 0)
+                            ((and (fx= mode 3) (not (fx= (byte path e) (byte tl 0)))) 0)
+                            ((fx= mk 6)
+                             (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (ls (last-slash-in path 0 (fx- e 1)))
+                                    (seg0 (if (fx< ls 0) 0 (fx+ ls 1))))
+                               (if (and (fx>= (fx- e seg0) mln) (if (fx= mln 1) (fx= (byte path seg0) (byte ml 0)) (lit-eq-at? path seg0 ml mln))) 2 0)))
+                            ((fx= mk 7)
+                             (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (ls (last-slash-in path 0 (fx- e 1))))
+                               (if (fx< ls 0) 0
+                                 (let ((pos (fx- (fx+ ls 1) mln)))
+                                   (if (and (fx>= pos 0) (or (fx= pos 0) (fx= (byte path (fx- pos 1)) 47))
+                                            (if (fx= mln 1) (fx= (byte path pos) (byte ml 0)) (lit-eq-at? path pos ml mln))) 2 0)))))
+                            (t 1)))
+                         ((and (fx= mode 2) (fx= tll 4) (fx= tlen 5) (fx= mk 3) (fx= (at (globbranch-ops sbr) (fx- (globbranch-nstates sbr) 5)) 1))
+                          (if (and (fx>= plen 5) (not (fx= (byte path (fx- plen 5)) 47))
+                                   (or (fx= plen 5) (fx= (byte path (fx- plen 6)) 47))) 2 0))
+                         (t 1)))
+                     1)))
+                (4 (let ((sbr (glob-single g)))
+                     (if (and (not (null sbr)) (fx= (globbranch-mid-kind sbr) 2) (fx= (globbranch-head-len sbr) 5)
+                              (fx= (string-length (globbranch-head-lit sbr)) 4) (fx= (globbranch-tail-len sbr) 4)
+                              (fx= (string-length (globbranch-tail-lit sbr)) 4) (fx= (at (globbranch-ops sbr) 4) 3))
+                       (if (and (class-table-has (globbranch-classes sbr) (at (globbranch-args sbr) 4) (byte path 4))
+                                (no-slash-range? path 5 (fx- plen 4))) 2 0)
                        1)))
-                (4 1)
                 (14 (let ((sbr (glob-single g)))
                       (if (null sbr) 0
                         (let* ((hl (globbranch-head-lit sbr)) (hll (string-length hl))
@@ -1313,7 +1315,7 @@
                          (fxor (bytes-u16-at path (fx- plen 3)) (fxshl (byte path (fx- plen 1)) 16)))))
                 (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) (no-nul? path) nil)))
              ((fx= m 3)
-              (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) (glob-match-slow g path plen) nil))
+              (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) (glob-matches-rest g path plen 3) nil))
              ((fx= m 13)
               (let ((w (bytes-u32-at path (fx- plen 4))))
                 (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) (no-nul? path) nil)))

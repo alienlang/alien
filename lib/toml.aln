@@ -75,73 +75,43 @@
 
   ;; Unboxed signed 64-bit integer wrapper holding the full TOML 1.0 range [-2^63, 2^63 - 1].
   (struct TomlInt (val i64))
-
   ;; RFC 3339 / TOML 1.0 date-time value: kind is 'offset-datetime, 'local-datetime, 'local-date, or 'local-time;
   ;; tz-kind is 'z, 'pos, 'neg, or 'none, with non-negative tz-min in 0..1439 for 'pos/'neg.
-  (struct TomlDateTime
-    (kind sym) (year i64) (month i64) (day i64)
-    (hour i64) (minute i64) (second i64) (nanos i64)
-    (tz-kind sym) (tz-min i64))
-
+  (struct TomlDateTime (kind sym) (year i64) (month i64) (day i64)
+    (hour i64) (minute i64) (second i64) (nanos i64) (tz-kind sym) (tz-min i64))
   ;; Decoded TOML v1.0.0 value covering strings, exact 64-bit ints, floats, bools, date-times, arrays, and tables.
-  (data TomlVal
-    (TStr (val str))
-    (TInt (val TomlInt))
-    (TFloat (val f64))
-    (TBool (val bool))
-    (TDateTime (val TomlDateTime))
-    (TArray (items (list TomlVal)))
-    (TTable (entries (list (pair str TomlVal)))))
-
+  (data TomlVal (TStr (val str)) (TInt (val TomlInt)) (TFloat (val f64)) (TBool (val bool))
+    (TDateTime (val TomlDateTime)) (TArray (items (list TomlVal))) (TTable (entries (list (pair str TomlVal)))))
   ;; Parser resource caps: maximum container/key nesting depth, total table keys plus array elements, and input bytes.
   (struct TomlOpts (max-depth i64) (max-keys i64) (max-bytes i64))
-
   ;; Default maximum nesting depth for containers beneath the root table (64).
   (def default-max-depth () -> i64 64)
-
   ;; Hard stack-safe ceiling applied to TomlOpts max-depth (1024).
   (def max-parse-depth () -> i64 1024)
-
   ;; Default maximum total table keys, array elements, and array-of-tables entries accepted while parsing (100,000).
   (def default-max-keys () -> i64 100000)
-
   ;; Default maximum TOML input size in bytes accepted by toml-parse (16 MiB).
   (def default-max-bytes () -> i64 16777216)
-
   ;; Hard ceiling applied to TomlOpts max-bytes (64 MiB runtime string limit).
   (def max-parse-bytes () -> i64 67108864)
-
   ;; Hard non-raising output size cap for toml-format (64 MiB runtime string limit).
   (def max-format-bytes () -> i64 67108864)
-
   ;; Default strict parser options: depth 64, 100,000 keys, and 16 MiB input limit.
-  (def default-toml-opts () -> TomlOpts
-    (make-tomlopts (default-max-depth) (default-max-keys) (default-max-bytes)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Public value constructors and integer helpers
-  ;; ---------------------------------------------------------------------------
-
+  (def default-toml-opts () -> TomlOpts (make-tomlopts (default-max-depth) (default-max-keys) (default-max-bytes)))
   ;; Wraps a UTF-8 string into a TStr TomlVal.
   (def toml-str ((s str)) -> TomlVal (TStr s))
-
   ;; Wraps a 61-bit fixnum into a TInt TomlVal.
   (def toml-int ((n i64)) -> TomlVal (TInt (make-tomlint n)))
-
   ;; Builds a TomlInt from unsigned 32-bit two's-complement halves hi (bits 63..32) and lo (bits 31..0).
   (def- tomlint-from-u64 ((hi i64) (lo i64)) -> TomlInt
     (let* ((h (fxand hi 4294967295)) (l (fxand lo 4294967295)) (u (+ (* h 4294967296) l)))
       (if (fx>= h 2147483648) (make-tomlint (+ (* (- h 4294967296) 4294967296) l)) (make-tomlint u))))
-
   ;; Wraps a signed 64-bit integer from unsigned 32-bit two's-complement halves hi and lo into a TInt TomlVal.
   (def toml-int64 ((hi i64) (lo i64)) -> TomlVal (TInt (tomlint-from-u64 hi lo)))
-
   ;; Formats any exact signed 64-bit TomlInt (including INT64_MIN and INT64_MAX) as a decimal string.
   (def toml-int-str ((ti TomlInt)) -> str (str (tomlint-val ti)))
-
   ;; Returns the upper 32 two's-complement bits of ti as an unsigned fixnum in 0..2^32-1.
   (def toml-int-hi ((ti TomlInt)) -> i64 (bytes-u32-at (bytes-u64 (tomlint-val ti)) 4))
-
   ;; Returns the lower 32 two's-complement bits of ti as an unsigned fixnum in 0..2^32-1.
   (def toml-int-lo ((ti TomlInt)) -> i64 (bytes-u32-at (bytes-u64 (tomlint-val ti)) 0))
 
@@ -1179,7 +1149,72 @@
             (if (fx< np 0) (clear-const-slots sv1 idx2 slen)
               (prune-const-slots s np n idx2 slen sv1 tv)))))))
 
-  ;; Forward-building 6-param / 2-return on-shape AOT table parser (zero reverse, 2-hit const-slot cache, inline 8..16B u64 match).
+  ;; Prepends reversed pre-allocated immutable (k . v) pairs onto rest in forward order (zero pair re-allocations!).
+  (def- prepend-rev-pairs ((rp (list (pair str TomlVal))) (rest (list (pair str TomlVal)))) -> (list (pair str TomlVal))
+    (if (null rp) rest (prepend-rev-pairs (cdr rp) (cons (car rp) rest))))
+
+  ;; Pure read-only scan of consecutive surviving const-slots from j, returning (values du-tot j-end rev-pairs).
+  (def- coalesce-scan ((j i64) (slen i64) (sv (&vec str)) (tv (&vec TomlVal))
+                       (du i64) (rp (list (pair str TomlVal)))) -> (values i64 i64 (list (pair str TomlVal)))
+    (if (fx>= j slen) (values du j rp)
+      (let* ((cs (at sv (fx+ 996 j))) (pk (match (at tv (fx+ 1474 j)) ((TInt ti) (tomlint-val ti)) (_ -1)))
+             (d1 (if (fx>= pk 0) (fxand (fxshr pk 8) 255) 0)))
+        (if (or (not (stringp cs)) (fx= (len cs) 0) (fx< pk 0) (not (fx= (fxand pk 65536) 0)) (fx> (fx+ du d1) 255))
+          (values du j rp)
+          (coalesce-scan (fxand pk 255) slen sv tv (fx+ du d1) (cons (cons (at sv (fx+ 672 j)) (at tv (fx+ 1442 j))) rp))))))
+
+  ;; Pass 1 (idempotent): packs consecutive const-slot (k . v) pairs into (TTable rev-pairs) & updates tv[1474+idx].
+  (def- coalesce-tv ((tv (!vec TomlVal)) (sv (&vec str)) (idx i64) (slen i64)) -> (!vec TomlVal)
+    (if (fx>= idx slen) tv
+      (let ((cs (at sv (fx+ 996 idx))) (pk (match (at tv (fx+ 1474 idx)) ((TInt ti) (tomlint-val ti)) (_ -1))))
+        (cond
+          ((or (not (stringp cs)) (fx= (len cs) 0) (fx< pk 0)) (coalesce-tv tv sv (fx+ idx 1) slen))
+          ((not (fx= (fxand pk 65536) 0)) (coalesce-tv tv sv (fxand pk 255) slen))
+          (t (bind (dtot jend rp)
+                   (coalesce-scan (fxand pk 255) slen sv tv (fxand (fxshr pk 8) 255)
+                                  (list (cons (at sv (fx+ 672 idx)) (at tv (fx+ 1442 idx)))))
+               (coalesce-tv (put (put tv (fx+ 1442 idx) (TTable rp)) (fx+ 1474 idx)
+                                 (TInt (make-tomlint (fxor 65536 (fxor (fxshl dtot 8) jend))))) sv jend slen)))))))
+
+  ;; Pass 2 (idempotent): coalesces multi-line csrc into sv[996+idx], clears absorbed slots, & packs (cmask<<24)|(vdot<<56).
+  (def- coalesce-sv ((sv (!vec str)) (tv (&vec TomlVal)) (idx i64) (j i64) (end i64) (slen i64) (acc str)) -> (!vec str)
+    (cond
+      ((fx< j end)
+       (let ((cs (at sv (fx+ 996 j))) (pk (match (at tv (fx+ 1474 j)) ((TInt ti) (tomlint-val ti)) (_ -1))))
+         (if (and (stringp cs) (fx> (len cs) 0) (fx>= pk 0))
+           (coalesce-sv (put sv (fx+ 996 j) "") tv idx (fxand pk 255) end slen (cat acc cs))
+           (coalesce-sv (put sv (fx+ 996 j) "") tv idx (fx+ j 1) end slen acc))))
+      ((fx> end 0) (coalesce-sv (put sv (fx+ 996 idx) acc) tv end end 0 slen ""))
+      ((fx>= idx slen) sv)
+      (t (let ((cs (at sv (fx+ 996 idx))) (pk (match (at tv (fx+ 1474 idx)) ((TInt ti) (tomlint-val ti)) (_ -1))))
+           (if (and (stringp cs) (fx> (len cs) 0) (fx>= pk 0) (not (fx= (fxand pk 65536) 0)))
+             (coalesce-sv sv tv idx (fx+ idx 1) (fxand pk 255) slen cs)
+             (coalesce-sv sv tv (fx+ idx 1) (fx+ idx 1) 0 slen ""))))))
+
+  ;; Computes packed (cmask<<24)|(has-var-dot<<56) flags from coalesced sv/tv for O(1) bit checks in fast-shape-kvs.
+  (def- const-slot-flags ((sv (&vec str)) (tv (&vec TomlVal)) (idx i64) (slen i64) (cmask i64) (vdot bool)) -> i64
+    (if (fx>= idx slen) (fxor (fxshl cmask 24) (if vdot 72057594037927936 0))
+      (let ((cs (at sv (fx+ 996 idx))) (pk (match (at tv (fx+ 1474 idx)) ((TInt ti) (tomlint-val ti)) (_ -1))))
+        (if (and (stringp cs) (fx> (len cs) 0) (fx>= pk 0))
+          (const-slot-flags sv tv (fxand pk 255) slen (fxor cmask (fxshl 1 idx)) vdot)
+          (let ((k2 (at sv (fx+ 704 idx))))
+            (const-slot-flags sv tv (fx+ idx 1) slen cmask (or vdot (and (stringp k2) (fx> (len k2) 0)))))))))
+
+  ;; Shared entry from fast-shape-warm & fast-toml-loop: coalesces const blocks once then drives fast-shape-aot.
+  (def- enter-shape-aot ((s str) (nxt i64) (n i64) (slen i64) (md i64) (max-k i64) (k1 i64)
+                         (hdr str) (hl i64) (aot1 (list TomlVal)) (sec TSecAcc)
+                         (sv (!vec str)) (tv (!vec TomlVal))) -> (res/Option TomlVal)
+    (let* (((tv3 (!vec TomlVal)) (coalesce-tv tv sv 0 slen))
+           ((sv3 (!vec str)) (coalesce-sv sv tv3 0 0 0 slen ""))
+           (cflags (const-slot-flags sv3 tv3 0 slen 0 nil)))
+      (bind (aot2 p2 k2 closed?)
+        (fast-shape-aot s nxt n (fxor (fxshl slen 6) (fxor (fxshl md 12) cflags)) max-k k1 hdr hl aot1 sv3 tv3)
+        (if closed?
+          (finish-aot-close s p2 n md max-k k2 sec aot2 sv3 tv3)
+          (warm-bail s p2 n md max-k k2 slen aot2 sec sv3 tv3)))))
+
+  ;; Forward-building 6-param / 2-return on-shape AOT table parser (zero reverse, coalesced const-blocks, cmask + vdot flags).
+  ;; is-md packs idx:6 | slen:6<<6 | md:12<<12 | cmask:32<<24 | has-var-dot:1<<56.
   (def- fast-shape-kvs ((s str) (p i64) (n i64) (is-md i64) (sv (&vec str)) (tv (&vec TomlVal)))
     -> (values (list (pair str TomlVal)) i64)
     (let ((idx (fxand is-md 63)) (slen (fxand (fxshr is-md 6) 63)))
@@ -1188,54 +1223,60 @@
          (let ((p1 (fast-skip-blanks s p n)))
            (if (or (fx>= p1 n) (fx= (byte s p1) 91)) (values nil p1) (values nil -1))))
         ((not (and (vecp sv) (vecp tv))) (values nil -1))
+        ((not (fx= (fxand (fxshr is-md 24) (fxshl 1 idx)) 0))
+         (let ((csrc (at sv (fx+ 996 idx))))
+           (if (and (stringp csrc) (fx> (len csrc) 0) (string-eq-at s p csrc))
+             (let ((cl (len csrc)))
+               (match (at tv (fx+ 1474 idx))
+                 ((TInt ti)
+                  (let* ((pk (tomlint-val ti)) (du (fxand (fxshr pk 8) 255)) (idx2 (fxand pk 255)))
+                    (bind (rest rpack) (fast-shape-kvs s (fx+ p cl) n (fx+ is-md (fx- idx2 idx)) sv tv)
+                      (if (fx< rpack 0) (values nil -1)
+                        (match (at tv (fx+ 1442 idx))
+                          ((TTable rp) (values (prepend-rev-pairs rp rest) (fx+ rpack (fxshl du 28))))
+                          (_ (values nil -1)))))))
+                 (_ (values nil -1))))
+             (values nil -1))))
         (t
-         (let* ((csrc (at sv (fx+ 996 idx))) (cl (if (stringp csrc) (len csrc) 0)))
-           (if (and (fx> cl 0) (string-eq-at s p csrc))
-             (match (at tv (fx+ 1474 idx))
-               ((TInt ti)
-                (let* ((pk (tomlint-val ti)) (du (fxshr pk 8)) (idx2 (fxand pk 255)))
-                  (bind (rest rpack) (fast-shape-kvs s (fx+ p cl) n (fx+ is-md (fx- idx2 idx)) sv tv)
-                    (if (fx< rpack 0) (values nil -1)
-                      (values (cons (cons (at sv (fx+ 672 idx)) (at tv (fx+ 1442 idx))) rest) (fx+ rpack (fxshl du 28)))))))
-               (_ (values nil -1)))
-             (let ((pp (at sv (fx+ 640 idx))))
-               (if (and (stringp pp) (let ((pl (len pp))) (and (fx> pl 0) (fx< (fx+ p pl) n) (fx> (byte s (fx+ p pl)) 32)
-                        (if (and (fx>= pl 8) (fx<= pl 16))
-                          (and (u64= (bytes-u64-at s p) (bytes-u64-at pp 0))
-                               (u64= (bytes-u64-at s (fx- (fx+ p pl) 8)) (bytes-u64-at pp (fx- pl 8))))
-                          (lx/slice-eq-fast? s p (fx+ p pl) pp pl)))))
-                 (let* ((pl (len pp)) (p3 (fx+ p pl)) (vb (byte s p3)) (md (fxshr is-md 12))
-                        (k1 (at sv (fx+ 672 idx))) (k2 (at sv (fx+ 704 idx)))
-                        (is-dot (if (stringp k2) (fx> (len k2) 0) nil)))
-                   (cond
-                     (is-dot
-                      (if (or (fx= vb 91) (fx= vb 123)) (values nil -1)
-                        (bind (v p4 _ms) (fast-scalar-borrow s p3 n md sv tv)
-                          (if (null v) (values nil -1)
-                            (let ((nxt (if (and (fx< p4 n) (fx= (byte s p4) 10)) (fx+ p4 1) (lx/fast-eol s p4 n))))
-                              (if (fx< nxt 0) (values nil -1)
-                                (bind (sub-rest dpack idx2) (fast-shape-dot s nxt n (fx+ idx 1) slen md k1 sv tv)
-                                  (if (fx< dpack 0) (values nil -1)
-                                    (let ((du (fx+ 2 (fxshr dpack 28))) (nxt2 (fxand dpack 268435455)))
-                                      (bind (rest rpack) (fast-shape-kvs s nxt2 n (fx+ is-md (fx- idx2 idx)) sv tv)
-                                        (if (fx< rpack 0) (values nil -1)
-                                          (values (cons (cons k1 (TTable (cons (cons k2 v) sub-rest))) rest)
-                                                  (fx+ rpack (fxshl du 28))))))))))))))
-                     ((or (fx= vb 91) (fx= vb 123))
-                      (bind (v nxt used _cpk) (fast-comp-val s p3 n vb md 16 sv tv)
-                        (if (null v) (values nil -1)
+         (let ((pp (at sv (fx+ 640 idx))))
+           (if (and (stringp pp) (let ((pl (len pp))) (and (fx> pl 0) (fx< (fx+ p pl) n) (fx> (byte s (fx+ p pl)) 32)
+                    (if (and (fx>= pl 8) (fx<= pl 16))
+                      (and (u64= (bytes-u64-at s p) (bytes-u64-at pp 0))
+                           (u64= (bytes-u64-at s (fx- (fx+ p pl) 8)) (bytes-u64-at pp (fx- pl 8))))
+                      (lx/slice-eq-fast? s p (fx+ p pl) pp pl)))))
+             (let* ((pl (len pp)) (p3 (fx+ p pl)) (vb (byte s p3)) (md (fxand (fxshr is-md 12) 4095))
+                    (k1 (at sv (fx+ 672 idx)))
+                    (is-dot (and (not (fx= (fxand is-md 72057594037927936) 0))
+                                 (let ((k2 (at sv (fx+ 704 idx)))) (and (stringp k2) (fx> (len k2) 0))))))
+               (cond
+                 (is-dot
+                  (if (or (fx= vb 91) (fx= vb 123)) (values nil -1)
+                    (bind (v p4 _ms) (fast-scalar-borrow s p3 n md sv tv)
+                      (if (null v) (values nil -1)
+                        (let ((nxt (if (and (fx< p4 n) (fx= (byte s p4) 10)) (fx+ p4 1) (lx/fast-eol s p4 n))))
+                          (if (fx< nxt 0) (values nil -1)
+                            (bind (sub-rest dpack idx2) (fast-shape-dot s nxt n (fx+ idx 1) slen md k1 sv tv)
+                              (if (fx< dpack 0) (values nil -1)
+                                (let ((du (fx+ 2 (fxshr dpack 28))) (nxt2 (fxand dpack 268435455)))
+                                  (bind (rest rpack) (fast-shape-kvs s nxt2 n (fx+ is-md (fx- idx2 idx)) sv tv)
+                                    (if (fx< rpack 0) (values nil -1)
+                                      (values (cons (cons k1 (TTable (cons (cons (at sv (fx+ 704 idx)) v) sub-rest))) rest)
+                                              (fx+ rpack (fxshl du 28))))))))))))))
+                 ((or (fx= vb 91) (fx= vb 123))
+                  (bind (v nxt used _cpk) (fast-comp-val s p3 n vb md 16 sv tv)
+                    (if (null v) (values nil -1)
+                      (bind (rest rpack) (fast-shape-kvs s nxt n (fx+ is-md 1) sv tv)
+                        (if (fx< rpack 0) (values nil -1)
+                          (values (cons (cons k1 v) rest) (fx+ rpack (fxshl (fx+ used 1) 28))))))))
+                 (t
+                  (bind (v p4 _ms) (fast-scalar-borrow s p3 n md sv tv)
+                    (if (null v) (values nil -1)
+                      (let ((nxt (if (and (fx< p4 n) (fx= (byte s p4) 10)) (fx+ p4 1) (lx/fast-eol s p4 n))))
+                        (if (fx< nxt 0) (values nil -1)
                           (bind (rest rpack) (fast-shape-kvs s nxt n (fx+ is-md 1) sv tv)
                             (if (fx< rpack 0) (values nil -1)
-                              (values (cons (cons k1 v) rest) (fx+ rpack (fxshl (fx+ used 1) 28))))))))
-                     (t
-                      (bind (v p4 _ms) (fast-scalar-borrow s p3 n md sv tv)
-                        (if (null v) (values nil -1)
-                          (let ((nxt (if (and (fx< p4 n) (fx= (byte s p4) 10)) (fx+ p4 1) (lx/fast-eol s p4 n))))
-                            (if (fx< nxt 0) (values nil -1)
-                              (bind (rest rpack) (fast-shape-kvs s nxt n (fx+ is-md 1) sv tv)
-                                (if (fx< rpack 0) (values nil -1)
-                                  (values (cons (cons k1 v) rest) (fx+ rpack 268435456)))))))))))
-                 (values nil -1)))))))))
+                              (values (cons (cons k1 v) rest) (fx+ rpack 268435456)))))))))))
+             (values nil -1)))))))
 
   ;; Tight self-tail-recursive loop parsing consecutive on-shape `[[aot]]` tables with zero reverse & zero TSecAcc allocs.
   (def- fast-shape-aot ((s str) (i i64) (n i64) (is-md0 i64) (max-k i64) (keys i64)
@@ -1296,11 +1337,7 @@
                (if (and (fx<= (fx+ p1 hl) n) (fx< keys max-k) (lx/slice-eq-fast? s p1 (fx+ p1 hl) hdr hl))
                  (let ((nxt (fx+ p1 hl)) (k1 (fx+ keys 1)))
                    (if (fx>= nstk 3)
-                     (bind (aot2 p2 k2 closed?)
-                       (fast-shape-aot s nxt n (fxor (fxshl slen 6) (fxshl md 12)) max-k k1 hdr hl aot1 sv tv)
-                       (if closed?
-                         (finish-aot-close s p2 n md max-k k2 sec aot2 sv tv)
-                         (warm-bail s p2 n md max-k k2 slen aot2 sec sv tv)))
+                     (enter-shape-aot s nxt n slen md max-k k1 hdr hl aot1 sec sv tv)
                      (fast-shape-warm s nxt nxt n (fxor (fxshl slen 6) (fxor (fxshl nstk 12) (fxshl md 17)))
                                       max-k k1 k1 nil hdr aot1 sec sv tv)))
                  (finish-aot-close s p1 n md max-k keys sec aot1 sv tv))))))
@@ -1378,10 +1415,7 @@
                                                 nil hdr0 aot1 sec sv2p tv)))
                             (run-fast?
                              (let (((sv2p (!vec str)) (prune-const-slots s nxt n 0 sh1 sv2 tv)))
-                               (bind (aot2 p2 k2 closed?) (fast-shape-aot s nxt n (fxor (fxshl sh1 6) (fxshl md 12)) max-k (fx+ keys 1) hdr0 hl aot1 sv2p tv)
-                                 (if closed?
-                                   (finish-aot-close s p2 n md max-k k2 sec aot2 sv2p tv)
-                                   (warm-bail s p2 n md max-k k2 sh1 aot2 sec sv2p tv)))))
+                               (enter-shape-aot s nxt n sh1 md max-k (fx+ keys 1) hdr0 hl aot1 sec sv2p tv)))
                             (t (fast-toml-loop s nxt n md max-k (make-tsecacc 2 (tsecacc-root sec) hk aot1 sh1) nil 0 (fx+ keys 1) next-warm sv2 tv))))
                         (bind (sok r1) (flush-sec sec cur)
                           (if (not sok) (res/None)
@@ -1788,55 +1822,39 @@
         (_ (res/Err "toml: root value must be a table")))))
 
   ;; Serializes a root TTable to canonical, round-trippable TOML v1.0.0 under the 64 MiB safety cap.
-  (def toml-format ((val TomlVal)) -> (res/Result str str)
-    (toml-format-opts val (max-format-bytes)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Pure accessors and structural value equality
-  ;; ---------------------------------------------------------------------------
-
+  (def toml-format ((val TomlVal)) -> (res/Result str str) (toml-format-opts val (max-format-bytes)))
   ;; Linearly searches a table entry list for key k.
   (def- lookup-kv ((kvs (list (pair str TomlVal))) (k str)) -> (res/Option TomlVal)
     (if (null kvs) (res/None)
       (let ((kv (car kvs))) (if (equal (car kv) k) (res/Some (cdr kv)) (lookup-kv (cdr kvs) k)))))
-
   ;; Looks up key k in a TTable value, returning None when absent or when val is not a table.
   (def toml-get ((val TomlVal) (key str)) -> (res/Option TomlVal)
     (match val ((TTable kvs) (lookup-kv kvs key)) (_ (res/None))))
-
   ;; Walks a list of nested table keys from val, returning Some final value or None on any missing step.
   (def toml-get-path ((val TomlVal) (keys (list str))) -> (res/Option TomlVal)
     (if (null keys) (res/Some val)
       (match (toml-get val (car keys)) ((res/None) (res/None)) ((res/Some nv) (toml-get-path nv (cdr keys))))))
-
   ;; Looks up key in a TTable and unwraps TStr, returning None if missing or a different TOML type.
   (def toml-get-str ((val TomlVal) (key str)) -> (res/Option str)
     (match (toml-get val key) ((res/Some (TStr s)) (res/Some s)) (_ (res/None))))
-
   ;; Looks up key in a TTable and unwraps TInt (TomlInt), returning None if missing or a different type.
   (def toml-get-int ((val TomlVal) (key str)) -> (res/Option TomlInt)
     (match (toml-get val key) ((res/Some (TInt ti)) (res/Some ti)) (_ (res/None))))
-
   ;; Looks up key in a TTable and unwraps TFloat, returning None if missing or a different type.
   (def toml-get-float ((val TomlVal) (key str)) -> (res/Option f64)
     (match (toml-get val key) ((res/Some (TFloat x)) (res/Some x)) (_ (res/None))))
-
   ;; Looks up key in a TTable and unwraps TBool, returning None if missing or a different type.
   (def toml-get-bool ((val TomlVal) (key str)) -> (res/Option bool)
     (match (toml-get val key) ((res/Some (TBool b)) (res/Some b)) (_ (res/None))))
-
   ;; Looks up key in a TTable and unwraps TDateTime, returning None if missing or a different type.
   (def toml-get-datetime ((val TomlVal) (key str)) -> (res/Option TomlDateTime)
     (match (toml-get val key) ((res/Some (TDateTime dt)) (res/Some dt)) (_ (res/None))))
-
   ;; Looks up key in a TTable and unwraps TArray, returning None if missing or a different type.
   (def toml-get-array ((val TomlVal) (key str)) -> (res/Option (list TomlVal))
     (match (toml-get val key) ((res/Some (TArray xs)) (res/Some xs)) (_ (res/None))))
-
   ;; Looks up key in a TTable and unwraps nested TTable entries, returning None if missing or not a table.
   (def toml-get-table ((val TomlVal) (key str)) -> (res/Option (list (pair str TomlVal)))
     (match (toml-get val key) ((res/Some (TTable kvs)) (res/Some kvs)) (_ (res/None))))
-
   ;; Structural equality for TomlDateTime comparing kind, date/time fields, and timezone offset representation.
   (def- dt-equal? ((a TomlDateTime) (b TomlDateTime)) -> bool
     (and (eq (tomldatetime-kind a) (tomldatetime-kind b)) (fx= (tomldatetime-year a) (tomldatetime-year b))
@@ -1844,17 +1862,14 @@
          (fx= (tomldatetime-hour a) (tomldatetime-hour b)) (fx= (tomldatetime-minute a) (tomldatetime-minute b))
          (fx= (tomldatetime-second a) (tomldatetime-second b)) (fx= (tomldatetime-nanos a) (tomldatetime-nanos b))
          (eq (tomldatetime-tz-kind a) (tomldatetime-tz-kind b)) (fx= (tomldatetime-tz-min a) (tomldatetime-tz-min b))))
-
   ;; Builds a map in-place via affine !map from unique table entries, returning None if duplicate keys exist.
   (def- kvs->unique-map ((kvs (list (pair str TomlVal))) (acc (!map str TomlVal))) -> (res/Option (map str TomlVal))
     (if (null kvs) (res/Some acc)
       (let* ((kv (car kvs)) (k (car kv)))
         (if (has acc k) (res/None) (kvs->unique-map (cdr kvs) (put acc k (cdr kv)))))))
-
   ;; Linearly finds key k in a small table entry list, returning the TomlVal or nil when absent.
   (def- kvs-find ((kvs (list (pair str TomlVal))) (k str)) -> (? TomlVal)
     (if (null kvs) nil (let ((kv (car kvs))) (if (equal (car kv) k) (cdr kv) (kvs-find (cdr kvs) k)))))
-
   ;; Compares two scalar values inline (zero allocation) or pushes container pairs onto work for constant-stack traversal.
   (def- equal-pair-or-push ((va TomlVal) (vb TomlVal) (work (list (pair TomlVal TomlVal))))
     -> (values bool (list (pair TomlVal TomlVal)))
@@ -1866,46 +1881,35 @@
       ((TDateTime da) (match vb ((TDateTime db) (values (dt-equal? da db) work)) (_ (values nil work))))
       ((TArray _) (match vb ((TArray _) (values t (if (eq va vb) work (cons (cons va vb) work)))) (_ (values nil work))))
       ((TTable _) (match vb ((TTable _) (values t (cons (cons va vb) work))) (_ (values nil work))))))
-
   ;; Compares array elements inline for scalars and pushes only nested containers onto work.
   (def- equal-push-items ((xs (list TomlVal)) (ys (list TomlVal)) (work (list (pair TomlVal TomlVal))))
     -> (values bool (list (pair TomlVal TomlVal)))
     (cond
       ((and (null xs) (null ys)) (values t work))
       ((or (null xs) (null ys)) (values nil work))
-      (t
-       (bind (ok work1) (equal-pair-or-push (car xs) (car ys) work)
-         (if ok (equal-push-items (cdr xs) (cdr ys) work1) (values nil work))))))
-
+      (t (bind (ok work1) (equal-pair-or-push (car xs) (car ys) work)
+           (if ok (equal-push-items (cdr xs) (cdr ys) work1) (values nil work))))))
   ;; Compares two small (<= 12 key) equal-length tables with zero allocation (same-order fast path + linear lookup).
   (def- equal-small-table ((ka (list (pair str TomlVal))) (ka-all (list (pair str TomlVal))) (idx i64)
                            (kb-cur (list (pair str TomlVal))) (kb-all (list (pair str TomlVal)))
                            (work (list (pair TomlVal TomlVal)))) -> (values bool (list (pair TomlVal TomlVal)))
-    (if (null ka)
-      (values t work)
-      (let* ((ea (car ka)) (k (car ea)) (va (cdr ea))
-             (same? (and (pairp kb-cur) (equal (car (car kb-cur)) k))))
-        (if (kvs-prefix-has? ka-all idx k)
-          (values nil work)
+    (if (null ka) (values t work)
+      (let* ((ea (car ka)) (k (car ea)) (va (cdr ea)) (same? (and (pairp kb-cur) (equal (car (car kb-cur)) k))))
+        (if (kvs-prefix-has? ka-all idx k) (values nil work)
           (let ((vb (if same? (cdr (car kb-cur)) (kvs-find kb-all k))))
-            (if (null vb)
-              (values nil work)
+            (if (null vb) (values nil work)
               (bind (ok work1) (equal-pair-or-push va vb work)
-                (if ok
-                  (equal-small-table (cdr ka) ka-all (fx+ idx 1) (if same? (cdr kb-cur) nil) kb-all work1)
+                (if ok (equal-small-table (cdr ka) ka-all (fx+ idx 1) (if same? (cdr kb-cur) nil) kb-all work1)
                   (values nil work)))))))))
-
   ;; Matches remaining entries of kvs against unique HAMT mb, comparing scalars inline and pushing containers onto work.
   (def- equal-push-kvs ((kvs (list (pair str TomlVal))) (mb (map str TomlVal))
                         (work (list (pair TomlVal TomlVal)))) -> (values bool (list (pair TomlVal TomlVal)))
-    (if (null kvs)
-      (values t work)
+    (if (null kvs) (values t work)
       (let* ((kv (car kvs)) (k (car kv)))
         (if (has mb k)
           (bind (ok work1) (equal-pair-or-push (cdr kv) (get mb k) work)
             (if ok (equal-push-kvs (cdr kvs) mb work1) (values nil work)))
           (values nil work)))))
-
   ;; Dispatches table equality across empty, 1-key, small (<= 12 keys, zero HAMT), and large (> 12 keys, affine !map) paths.
   (def- equal-push-table ((ka (list (pair str TomlVal))) (kb (list (pair str TomlVal)))
                           (work (list (pair TomlVal TomlVal)))) -> (values bool (list (pair TomlVal TomlVal)))
@@ -1914,27 +1918,19 @@
       ((or (null ka) (null kb)) (values nil work))
       ((and (null (cdr ka)) (null (cdr kb)))
        (let ((ea (car ka)) (eb (car kb)))
-         (if (equal (car ea) (car eb))
-           (equal-pair-or-push (cdr ea) (cdr eb) work)
-           (values nil work))))
-      (t
-       (let ((la (len ka)))
-         (cond
-           ((not (fx= la (len kb))) (values nil work))
-           ((fx<= la 12) (equal-small-table ka ka 0 kb kb work))
-           (t
-            (let (((s0 (!map str bool)) (make-map)))
-              (if (not (check-unique-map ka s0))
-                (values nil work)
-                (let (((m0 (!map str TomlVal)) (make-map)))
-                  (match (kvs->unique-map kb m0)
-                    ((res/None) (values nil work))
-                    ((res/Some mb) (equal-push-kvs ka mb work))))))))))))
-
+         (if (equal (car ea) (car eb)) (equal-pair-or-push (cdr ea) (cdr eb) work) (values nil work))))
+      (t (let ((la (len ka)))
+           (cond
+             ((not (fx= la (len kb))) (values nil work))
+             ((fx<= la 12) (equal-small-table ka ka 0 kb kb work))
+             (t (let (((s0 (!map str bool)) (make-map)))
+                  (if (not (check-unique-map ka s0)) (values nil work)
+                    (let (((m0 (!map str TomlVal)) (make-map)))
+                      (match (kvs->unique-map kb m0) ((res/None) (values nil work))
+                        ((res/Some mb) (equal-push-kvs ka mb work))))))))))))
   ;; Self-tail-recursive structural equality over value pairs on work list (O(1) Wasm32 stack).
   (def- equal-work ((work (list (pair TomlVal TomlVal)))) -> bool
-    (if (null work)
-      t
+    (if (null work) t
       (let* ((pr (car work)) (a (car pr)) (b (cdr pr)) (rest (cdr work)))
         (bind (ok work1)
           (match a
@@ -1942,8 +1938,6 @@
             ((TTable ka) (match b ((TTable kb) (equal-push-table ka kb rest)) (_ (values nil rest))))
             (_ (equal-pair-or-push a b rest)))
           (if ok (equal-work work1) nil)))))
-
   ;; Structural TOML equality (order-independent tables, NaN == NaN, exact 64-bit ints, -0.0 != +0.0).
   (def toml-equal? ((a TomlVal) (b TomlVal)) -> bool
-    (bind (ok work) (equal-pair-or-push a b nil)
-      (if ok (equal-work work) nil))))
+    (bind (ok work) (equal-pair-or-push a b nil) (if ok (equal-work work) nil))))
