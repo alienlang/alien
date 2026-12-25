@@ -1,0 +1,149 @@
+;;; bench/playground/pg_bench_input.aln -- Command line, file selection and pack manifest of run_bench.aln.
+;;; Pure (--caps none). Every malformed input is an error.
+
+(module pg_bench_input
+  (export Run make-run run-engine run-dist run-out run-merge run-browser
+          Mode Help SelfTest Bench Pack pack-name pack-file pack-bytes
+          usage parse-args wasm-files shell-file-p needed-file-p missing-file parse-manifest packs-total pack-file-of)
+  (import macros)
+  (import result)
+  (import pg_bench_json :as pj)
+
+  ;; One benchmark: JavaScript engine (name or path), playground directory, and files to write, merge and embed.
+  (struct Run (engine str) (dist str) (out (? str)) (merge (? str)) (browser (? str)))
+
+  ;; What the command line asks for.
+  (data Mode (Help) (SelfTest) (Bench (run Run)))
+
+  ;; Binary pack: manifest key, file name in packs/ and size in bytes.
+  (struct Pack (name str) (file str) (bytes i64))
+
+  ;; Help text.
+  (def usage () -> str
+    (cat "usage: run_bench.aln [--engine node|bun|PATH] [--out FILE] [--merge FILE] [--browser-report FILE]\n"
+         "                     [--] [<dist-dir>]\n"
+         "       run_bench.aln --self-test | --help\n"
+         "  <dist-dir>             output of build_playground.aln (dist/alienpic-playground)\n"
+         "  --engine NAME          JavaScript engine to measure (node)\n"
+         "  --out FILE             also write the report to FILE\n"
+         "  --merge FILE           keep the runtimes of an earlier report that this run does not replace\n"
+         "  --browser-report FILE  embed this JSON as browser_validation\n"
+         "  --                     end of the options, for a <dist-dir> that starts with a dash\n"
+         "The value of an option must not start with a dash. Write ./-name for a file called -name."))
+
+  ;; ---- Command line ----
+
+  ;; Options read so far, by name. The key "dist" holds the positional argument, and "help" is there after --help.
+  (type Options (map str str))
+
+  ;; Names of the options that take a value.
+  (def- value-options () -> (list str) (list "--engine" "--out" "--merge" "--browser-report"))
+
+  ;; Store a value once.
+  (def- store ((opts Options) (key str) (value str) (what str)) -> (Result Options str)
+    (cond ((equal value "") (Err (cat what " must not be empty")))
+          ((has opts key) (Err (cat what " given twice")))
+          (t (Ok (put opts key value)))))
+
+  ;; What the options ask for once all arguments are read.
+  (def- mode-of ((opts Options)) -> Mode
+    (if (has opts "help")
+      (Help)
+      (Bench (make-run (get-or opts "--engine" "node") (get-or opts "dist" "dist/alienpic-playground")
+                       (get opts "--out") (get opts "--merge") (get opts "--browser-report")))))
+
+  ;; Read arguments left to right. After --, in plain, all are positional.
+  (def- scan ((args (list str)) (plain bool) (opts Options)) -> (Result Mode str)
+    (if (null args)
+      (Ok (mode-of opts))
+      (let ((a (car args)) (more (cdr args)))
+        (cond
+          ((or plain (not (string-eq-at a 0 "-")))
+           (let-result ((next (store opts "dist" a "<dist-dir>"))) (scan more plain next)))
+          ((equal a "--") (scan more t opts))
+          ((or (equal a "--help") (equal a "-h")) (scan more nil (put opts "help" a)))
+          ((not (member a (value-options))) (Err (cat "unknown option: " a)))
+          ((null more) (Err (cat a " needs a value")))
+          ((string-eq-at (car more) 0 "-") (Err (cat a " needs a value, not " (car more))))
+          (t (let-result ((next (store opts a (car more) a))) (scan (cdr more) nil next)))))))
+
+  ;; Parse the arguments after the program name. All of them are checked, also next to --help.
+  (def parse-args ((args (list str))) -> (Result Mode str)
+    (if (equal args (list "--self-test")) (Ok (SelfTest)) (scan args nil (map))))
+
+  ;; ---- Files of the playground ----
+
+  ;; The measured modules, in report order.
+  (def wasm-files () -> (list str)
+    (list "alien_os.wasm" "alien_touch_vm_dev.wasm" "alien_touch_compiler.wasm" "alienpic_backend.wasm"
+          "alienpic_warehouse.wasm" "alienpic_ml.wasm" "alienpic_llm.wasm"))
+
+  ;; True when name ends with one of the suffixes.
+  (def- ends-with-any ((name str) (suffixes (list str))) -> bool
+    (if (null suffixes)
+      nil
+      (let ((at (fx- (len name) (len (car suffixes)))))
+        (or (and (fx>= at 0) (string-eq-at name at (car suffixes))) (ends-with-any name (cdr suffixes))))))
+
+  ;; True for the files that make up the web shell: HTML, CSS and JavaScript modules.
+  (def shell-file-p ((name str)) -> bool (ends-with-any name (list ".html" ".css" ".mjs")))
+
+  ;; True for the top-level files that the runtime may read.
+  (def needed-file-p ((name str)) -> bool (or (shell-file-p name) (ends-with-any name (list ".wasm" ".aln"))))
+
+  ;; First file that every playground has and names lacks, or nil.
+  (def missing-file ((names (list str))) -> (? str)
+    (first-missing (append (wasm-files)
+                           (list "alienpic_live.aln" "backend_default.aln" "model_default.aln" "index.html"
+                                 "playground.css" "playground_wasm_rt.mjs" "playground_engine.mjs"
+                                 "playground_os_host.mjs" "playground_editor.mjs"))
+                   names))
+
+  ;; First of wanted that names lacks, or nil.
+  (def- first-missing ((wanted (list str)) (names (list str))) -> (? str)
+    (cond ((null wanted) nil)
+          ((member (car wanted) names) (first-missing (cdr wanted) names))
+          (t (car wanted))))
+
+  ;; ---- Pack manifest ----
+
+  ;; True when every byte of name from i is a letter, digit, dot, dash or underscore.
+  (def- plain-from ((name str) (i i64)) -> bool
+    (or (fx>= i (len name))
+        (let ((b (byte name i)))
+          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                   (fx= b 45) (fx= b 46) (fx= b 95))
+               (plain-from name (fx+ i 1))))))
+
+  ;; True for a file name that cannot leave its directory.
+  (def- plain-name-p ((name str)) -> bool
+    (and (fx> (len name) 0) (not (fx= (byte name 0) 46)) (plain-from name 0)))
+
+  ;; Packs from manifest fields, in reverse.
+  (def- packs-from ((fields pj/Fields) (acc (list Pack))) -> (Result (list Pack) str)
+    (if (null fields)
+      (Ok (reverse acc))
+      (let* ((name (car (car fields)))
+             (entry (cdr (car fields)))
+             (file (pj/text-of (pj/field entry "file")))
+             (bytes (pj/integer-of (pj/field entry "bytes"))))
+        (cond
+          ((not (plain-name-p file)) (Err (cat "packs/manifest.json: " name ": file must be a plain file name")))
+          ((fx< bytes 0) (Err (cat "packs/manifest.json: " name ": bytes must be a non-negative integer")))
+          (t (packs-from (cdr fields) (cons (make-pack name file bytes) acc)))))))
+
+  ;; Packs of a manifest in its order.
+  (def parse-manifest ((text str)) -> (Result (list Pack) str)
+    (let-result ((root (pj/parse-json text "packs/manifest.json")))
+      (let ((fields (pj/fields-of (pj/field root "packs"))))
+        (if (null fields) (Err "packs/manifest.json: packs must be a non-empty object") (packs-from fields nil)))))
+
+  ;; Size of all packs in bytes.
+  (def packs-total ((packs (list Pack))) -> i64
+    (if (null packs) 0 (fx+ (pack-bytes (car packs)) (packs-total (cdr packs)))))
+
+  ;; File of the pack called name.
+  (def pack-file-of ((packs (list Pack)) (name str)) -> (Result str str)
+    (cond ((null packs) (Err (cat "packs/manifest.json: missing pack " name)))
+          ((equal (pack-name (car packs)) name) (Ok (pack-file (car packs))))
+          (t (pack-file-of (cdr packs) name)))))

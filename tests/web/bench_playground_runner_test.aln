@@ -1,0 +1,1216 @@
+#!/usr/bin/env alien-run
+;;; tests/web/bench_playground_runner_test.aln -- Regression suite for bench/playground/run_bench.aln.
+;;;
+;;; Usage: build/alien-run --lib-dir lib tests/web/bench_playground_runner_test.aln [<dist-dir>]
+;;;
+;;; Compiles every module with strict types and IR verification, the pure ones under --caps none. Runs the compiled
+;;; benchmark without ALIEN_SCRIPT_PATH in a stand-in checkout, on a stand-in playground with real Wasm modules and with
+;;; a fixed clock, and requires the bytes that an independent JavaScript calculation gives. Where git has the runner
+;;; that run_bench.aln replaced, its reports, its calls into the playground and its clock readings must be the same too,
+;;; also on the built playground in <dist-dir>, if given. Compares number text, JSON and module reading with Node,
+;;; plants faults in every input and answer, and starts the program from several directories, locales and TMPDIRs. Two
+;;; changed copies of the benchmark show that a hanging engine is stopped and that a failed control stops the program.
+;;; Uses Bun when present.
+
+(import sh :as sh)
+(import sjson :as j)
+
+;; Shared paths: checkout, compiled benchmark, Node, private work directory and stand-in checkout.
+(struct Ctx (root str) (elf str) (node str) (dir str) (home str))
+
+;; Exit status, stdout and stderr.
+(type Out (tuple i64 str str))
+
+;; Environment changes for a child: a value, or nil to unset.
+(type EnvPairs (list (pair str (? str))))
+
+;; Report a failed condition and return it.
+(def- chk ((ok bool) (msg str)) -> bool !io (if ok t (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+;; Print a passing line.
+(def- pass ((msg str)) -> bool !io (progn (print (cat "[PASS] bench_playground_runner: " msg)) t))
+
+;; Print a skipped check.
+(def- skip ((msg str)) -> bool !io (progn (print (cat "[SKIP] bench_playground_runner: " msg)) t))
+
+;; True when s contains needle.
+(def- has-text ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; Replace every occurrence of old in s from pos.
+(def- swap-all ((s str) (old str) (new str) (pos i64)) -> str
+  (let ((hit (string-find s old pos)))
+    (if (fx< hit 0)
+      s
+      (swap-all (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))) old new (fx+ hit (len new))))))
+
+;; Shell word that stands for s, so that a path may hold spaces and quotes.
+(def- quoted ((s str)) -> str (cat "'" (swap-all s "'" "'\\''" 0) "'"))
+
+;; Lines of a JavaScript, Alien or shell text.
+(def- lines ((ls (list str))) -> str (cat (string-join ls "\n") "\n"))
+
+;; Path of a file under the checkout.
+(def- src ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-root ctx) name))
+
+;; Path of a file under the stand-in checkout.
+(def- home ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-home ctx) name))
+
+;; Path of a file in the work directory.
+(def- work ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-dir ctx) name))
+
+;; Run Node code with arguments and stdin.
+(def- node-code ((ctx Ctx) (code str) (args (list str)) (input str)) -> Out (!fs-ro !exec)
+  (sh/exec-timeout 120 nil (append (list (ctx-node ctx) "--input-type=module" "-e" code "--") args) input))
+
+;; Run a shell command in the work directory, which must succeed.
+(def- shell ((ctx Ctx) (command str)) -> bool (!io !exec)
+  (let ((r (sh/exec-in-dir (ctx-dir ctx) nil (list "/bin/sh" "-c" command) "")))
+    (chk (fx= (at r 0) 0) (cat command ": " (at r 2)))))
+
+;; ---- Compile gates ----
+
+;; Modules that must compile without any capability.
+(def- pure-modules () -> (list str)
+  (list "pg_bench_input" "pg_bench_json" "pg_bench_plan" "pg_bench_report" "pg_bench_selftest" "pg_bench_wasm"))
+
+;; Compile one source with strict types, -O2 and IR verification.
+(def- strict-build ((ctx Ctx) (path str) (extra (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 200 nil
+             (append (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--strict-types" "-O2" "--verify-ir"
+                           "--file" (src ctx path))
+                     extra)
+             "")))
+    (chk (fx= (at r 0) 0) (cat path " --strict-types -O2 --verify-ir: " (at r 1) (at r 2)))))
+
+;; Compile the pure modules in turn.
+(def- build-pure ((ctx Ctx) (names (list str))) -> bool (!io !fs-ro !exec)
+  (or (null names)
+      (and (strict-build ctx (cat "bench/playground/" (car names) ".aln")
+                         (list "--caps" "none" "--lib" "--out-obj" (work ctx "module.o")))
+           (build-pure ctx (cdr names)))))
+
+;; Compile everything, this suite included, and run the controls.
+(def- check-builds ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+  (and (build-pure ctx (pure-modules))
+       (strict-build ctx "bench/playground/run_bench.aln" (list "--out-elf" (ctx-elf ctx)))
+       (strict-build ctx "tests/web/bench_playground_runner_test.aln" (list "--out-elf" (work ctx "suite")))
+       (let ((r (run ctx (ctx-elf ctx) "/" nil (list "--self-test"))))
+         (chk (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] run_bench self-test\n")) (cat "--self-test: " (at r 2))))
+       (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none")))
+
+;; ---- JavaScript bridge ----
+
+;; True when every line of text from pos has at most 120 columns. n counts them and may not pass 80.
+(def- lines-ok ((text str) (pos i64) (n i64)) -> bool !io
+  (let ((end (string-find text "\n" pos)))
+    (if (fx< end 0)
+      (chk (and (fx= pos (len text)) (fx<= n 80)) "bridge must have at most 80 lines and end with a newline")
+      (and (chk (fx<= (fx- end pos) 120) "bridge line is over 120 columns") (lines-ok text (fx+ end 1) (fx+ n 1))))))
+
+;; True when text has none of the words.
+(def- lacks-all ((text str) (words (list str))) -> bool !io
+  (or (null words)
+      (and (chk (not (has-text text (car words))) (cat "bridge must leave '" (car words) "' to Alien"))
+           (lacks-all text (cdr words)))))
+
+;; Text of a job with these packs and arms, given as JSON.
+(def- job-of ((packs str) (arms str)) -> str
+  (cat "{\"dist\":\"dist\",\"wasm\":[],\"gzip\":[],\"packs\":" packs ",\"arms\":" arms "}"))
+
+;; Run the bridge on a job in the work directory. The result goes to bridge.json.
+(def- run-bridge ((ctx Ctx) (job str)) -> Out (!io !fs !fs-ro !exec)
+  (progn
+    (sys-unlink (work ctx "bridge.json"))
+    (write-file (work ctx "job.json") job)
+    (sh/exec-in-dir (ctx-dir ctx) nil
+      (list "timeout" "60" (ctx-node ctx) (src ctx "bench/playground/run_bench.mjs") "job.json" "bridge.json") "")))
+
+;; Require that the bridge refuses each job with an error that has the word.
+(def- refuse-jobs ((ctx Ctx) (jobs (list str)) (word str)) -> bool (!io !fs !fs-ro !exec)
+  (or (null jobs)
+      (let ((r (run-bridge ctx (car jobs))))
+        (and (chk (and (fx= (at r 0) 1) (has-text (at r 2) (cat "TypeError: " word))
+                       (not (sh/exists-p (work ctx "bridge.json"))))
+                  (cat "bridge accepted " (car jobs) ": " (at r 2)))
+             (refuse-jobs ctx (cdr jobs) word)))))
+
+;; Snapshot arm with these counts, given as JSON.
+(def- snapshot-arm ((warmup str) (runs str)) -> str
+  (cat "{\"kind\":\"snapshot\",\"kernel\":\"alien_os.wasm\",\"files\":[],\"warmup\":" warmup ",\"runs\":" runs "}"))
+
+;; Jobs with one arm each.
+(def- jobs-of ((arms (list str))) -> (list str)
+  (if (null arms) nil (cons (job-of "[]" (cat "[" (car arms) "]")) (jobs-of (cdr arms)))))
+
+;; Counts that the bridge must accept: the largest one, and either one alone.
+(def- check-counts ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let ((r (run-bridge ctx (job-of "[]" (cat "[" (snapshot-arm "1" "0") "," (snapshot-arm "0" "10000") "]")))))
+    (chk (fx= (at r 0) 0) (cat "bridge refused good counts: " (at r 2)))))
+
+;; The bridge stays small, parses, holds no statistics or checks of answers, and refuses malformed jobs.
+(def- check-bridge ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (src ctx "bench/playground/run_bench.mjs"))
+         (text (read-file path))
+         (parsed (sh/exec-timeout 60 nil (list (ctx-node ctx) "--check" path) ""))
+         (more (sh/exec-timeout 60 nil (list (ctx-node ctx) path "a" "b" "c") "")))
+    (and (lines-ok text 0 0)
+         (lacks-all text (list "sort" "toFixed" "median" "console." "process.env" "--out" "--merge" "status ===" "MiB"))
+         (chk (fx= (at parsed 0) 0) (cat "node --check: " (at parsed 2)))
+         (chk (and (fx= (at more 0) 1) (has-text (at more 2) "usage: run_bench.mjs")) "bridge accepted 3 arguments")
+         (refuse-jobs ctx
+           (list (job-of "[]" "\"\"") (job-of "\"\"" "[]") (job-of "[]" "{}") (job-of "{}" "[]") (job-of "[]" "null"))
+           "bad job")
+         (refuse-jobs ctx
+           (jobs-of
+             (list "{\"kind\":\"constructor\",\"warmup\":1,\"runs\":1}"
+                    "{\"kind\":\"__proto__\",\"warmup\":1,\"runs\":1}"
+                   "{\"kind\":\"toString\",\"warmup\":1,\"runs\":1}" "{\"kind\":[\"snapshot\"],\"warmup\":1,\"runs\":1}"
+                   "{\"warmup\":1,\"runs\":1}" "null" "\"snapshot\"" (snapshot-arm "\"1\"" "1") (snapshot-arm "1" "1.5")
+                   (snapshot-arm "1" "null") (snapshot-arm "1" "-1") (snapshot-arm "-1" "1") (snapshot-arm "-1" "2")
+                   (snapshot-arm "0" "0") (snapshot-arm "1" "9007199254740991") (snapshot-arm "9007199254740991" "1")
+                   (snapshot-arm "1" "10001") (snapshot-arm "10001" "1")
+                   "{\"kind\":\"snapshot\",\"warmup\":1}" "{\"kind\":\"snapshot\",\"runs\":1}"))
+           "bad arm")
+         (check-counts ctx)
+         (pass "bridge is small, free of statistics and checks of answers, and refuses malformed jobs"))))
+
+;; ---- Pure modules against Node ----
+
+;; Program that prints what the pure modules make of a file. "n" prints rounded numbers, given as the bits of doubles.
+;; "j" prints JSON texts, each before a byte 255, on one line and indented. "w" prints the pages of modules, each
+;; after its size in 4 bytes.
+(def- probe-source () -> str
+  (lines
+    (list "(import result :as res)"
+          "(import pg_bench_json :as pj)"
+          "(import pg_bench_wasm :as pw)"
+          ";; One double per line."
+          "(def- numbers ((s str) (i i64)) -> i64 !io"
+          "  (if (fx>= i (len s)) 0"
+          "    (let ((x (bytes-f64-at s i)))"
+          "      (print (cat (pj/compact (pj/fixed x 2)) \" \" (pj/compact (pj/fixed x 1))))"
+          "      (numbers s (fx+ i 8)))))"
+          ";; Every text up to a byte 255."
+          "(def- texts ((s str) (i i64)) -> i64 !io"
+          "  (let ((end (bytes-find-byte s i 255)))"
+          "    (if (fx< end 0) 0"
+          "      (progn"
+          "        (match (pj/parse-json (sub s i end) \"json\")"
+          "          ((res/Err _) (print \"error\"))"
+          "          ((res/Ok v) (print (cat (pj/compact v) \"\\n\" (pj/pretty v)))))"
+          "        (texts s (fx+ end 1))))))"
+          ";; Every module."
+          "(def- modules ((s str) (i i64)) -> i64 !io"
+          "  (if (fx>= i (len s)) 0"
+          "    (let* ((from (fx+ i 4)) (end (fx+ from (bytes-u32-at s i))))"
+          "      (match (pw/initial-pages \"m\" (sub s from end))"
+          "        ((res/Err e) (print (if (fx>= (string-find e \"unexpected\" 0) 0) \"imports\" \"error\")))"
+          "        ((res/Ok n) (print (str n))))"
+          "      (modules s end))))"
+          "(def xa-cli-main () -> i64 (!io !fs-ro)"
+          "  (let ((s (read-file (nth 2 (sys-argv)))) (what (nth 1 (sys-argv))))"
+          "    (cond ((equal what \"n\") (numbers s 0)) ((equal what \"j\") (texts s 0)) (t (modules s 0)))))")))
+
+;; Node code that writes the inputs of the probe to files, or checks its output on stdin: arguments are the kind and,
+;; to write, a file name.
+(def- oracle-source () -> str
+  (lines
+    (list "import fs from 'node:fs';"
+          "let seed = 20260102;"
+          "const next = () => (seed = seed * 48271 % 2147483647) / 2147483647, below = (n) => Math.floor(n * next());"
+          "const pick = (list) => list[below(list.length)];"
+          "const [kind, file] = process.argv.slice(-2);"
+          "const numbers = [0, -0, 5e-324, 0.005, 0.015, 0.05, 0.25, 1.005, 2.675, 0.1 + 0.2,"
+          "  2 ** 53, 2 ** 53 - 1, 1e21,"
+          "  Number.MAX_VALUE, 0.0049999999999999996, 2 ** 52 - 0.5, 2 ** 51 + 0.25];"
+          "for (let i = 0; i < 2000; i++) numbers.push(below(2000001) / 200, below(2000001) / 1024, next() * 100,"
+          "  2 ** (2000 * next() - 1000) * (1 + next()));"
+          "const texts = ['a', 'z z', '\\\\n\\\\t\\\\b\\\\f\\\\r', '\\\\u001f\\\\u007F', '\\\\\"\\\\\\\\\\\\/',"
+          "  '\\u00e9\\u2028', '\\\\ud83d\\\\ude00', '', '\\u{1f600}',"
+          "  '__proto__', 'constructor', ',]}:'];"
+          "const plain = ['0', '-0', '1.0', '1.50', '1E+2', '1e-7', '123456789012345678901', '-0.0000012',"
+          "  '4.35', '1e21', 'true', 'false', 'null', '{}', '[ ]'];"
+          "const space = () => pick(['', '', ' ', '\\n\\t', '\\r\\n']);"
+          "const gap = (s) => space() + s + space();"
+          "function value(depth) {"
+          "  if (depth === 0 || next() < 0.3) return gap(next() < 0.4 ? `\"${pick(texts)}\"` : pick(plain));"
+          "  const items = Array.from({ length: below(5) }, (_, i) => [i, value(depth - 1)]);"
+          "  if (next() < 0.5) return gap(`[${items.map(([, v]) => v).join(',') || space()}]`);"
+          "  const index = (i) => pick([i, 10 + i, 90 - i, 4294967293 + i, `0${i}`, -1 - i, `${i}.5`]);"
+          "  const key = (i) => (next() < 0.5 ? index(i) : pick(texts) + 'k'.repeat(i + 1));"
+          "  return gap(`{${items.map(([i, v]) => gap(`\"${key(i)}\"`)"
+          "    + ':' + v).join(',')}}`);"
+          "}"
+          "const documents = Array.from({ length: 1500 }, () => value(5));"
+          "documents.push('[1,]', '{\"a\":1,\"a\":2}', '[1e999]', '\"\\\\ud800\"', '[01]',"
+          "  '{\"a\":1}}', 'nul', '', '[\"\\n\"]', `[1${'0'.repeat(350)}]`, `{\"a\":-1${'0'.repeat(350)}}`,"
+          "  '{\"z\":1,\"2\":2,\"1\":3,\"01\":4}', `1${'0'.repeat(308)}`,"
+          "  `{${Array.from({ length: 3000 }, (_, i) => `\"${(i * 7919 % 3001) * 1431655}\":${i}`)}}`);"
+          "const leb = (n, wide) => (n < 128 ? (wide ? [n | 128, 0] : [n]) : [n & 127 | 128, ...leb(n >> 7, wide)]);"
+          "const name = (s) => [s.length, ...Buffer.from(s)];"
+          "const section = (id, body) => [id, ...leb(body.length, next() < 0.3), ...body];"
+          "const modules = [], importing = new Set();"
+          "const several = new Set(); // memories, which engines accept and the benchmark refuses"
+          "for (let i = 0; i < 1500; i++) {"
+          "  const imports = pick([null, 0, 0, 0, 0, 1]), memories = pick([1, 1, 1, 1, 0, 2]),"
+          "    pages = pick([0, 1, 16, 87, 300]);"
+          "  // Shapes that engines refuse: bytes after a section's entries, exports of unknown kinds, bad maximum."
+          "  const flaw = next() < 0.2 ? pick(['imports', 'exports', 'kind', 'over', pages ? 'below' : 'kind'])"
+          "    : '';"
+          "  const top = { below: pages - 1, over: 65537 }[flaw] ?? pick([pages + below(9), 65536]);"
+          "  const limits = () => (['over', 'below'].includes(flaw) || next() < 0.5"
+          "    ? [1, ...leb(pages), ...leb(top)] : [0, ...leb(pages, next() < 0.5)]);"
+          "  const exports = pick([[['memory', 2, 0]], [['f', 0, 0], ['memory', 2, 0]],"
+          "    [['memory', 2, 0], ['f', 0, 0]],"
+          "    [['memory', 0, 0]], [['mem', 2, 0]], []]);"
+          "  const body = [section(1, [1, 0x60, 0, 0]),"
+          "    ...(imports === null ? [] : [section(2, imports ? [1, ...name('a'), ...name('b'), 0, 0]"
+          "      : flaw === 'imports' ? [0, 0] : [0])]),"
+          "    section(3, [1, 0]),"
+          "      ...(memories ? [section(5, [memories, ...Array(memories).fill().flatMap(limits)])] : []),"
+          "    ...(next() < 0.3 ? [section(0, [...name('note'), 5, 3, 1, 0, 9])] : []),"
+          "    section(7, [exports.length + (flaw === 'kind'), ...exports.flatMap(([n, k, x]) => [...name(n), k, x]),"
+          "      ...(flaw === 'kind' ? [...name('odd'), 5, 0] : flaw === 'exports' ? [0] : [])]),"
+          "    section(10, [1, 2, 0, 11])].flat();"
+          "  const bytes = [0, 97, 115, 109, 1, 0, 0, 0, ...body];"
+          "  const cut = next() < 0.05;"
+          "  modules.push(Uint8Array.from(cut ? bytes.slice(0, -1 - below(3)) : bytes));"
+          "  if (imports && !cut) importing.add(modules.at(-1));"
+          "  if (memories > 1) several.add(modules.at(-1));"
+          "}"
+          "function pagesOf(bytes) {"
+          "  let module;"
+          "  if (importing.has(bytes)) return 'imports';"
+          "  try { module = new WebAssembly.Module(bytes); } catch { return 'error'; }"
+          "  const { memory } = new WebAssembly.Instance(module).exports;"
+          "  return memory instanceof WebAssembly.Memory && !several.has(bytes)"
+          "    ? String(memory.buffer.byteLength / 65536) : 'error';"
+          "}"
+          "function json(text) {"
+          "  try {"
+          "    const v = JSON.parse(text);"
+          "    if (/1e999|10{350}|ud800\"|\"a\":1,\"a\"/.test(text)) return 'error';"
+          "    return `${JSON.stringify(v)}\\n${JSON.stringify(v, null, 2)}`;"
+          "  } catch { return 'error'; }"
+          "}"
+          "const size = (n) => Buffer.from(Uint32Array.of(n).buffer), end = Buffer.from([255]);"
+          "const kinds = {"
+          "  n: [() => Float64Array.from(numbers),"
+          "    () => numbers.map((x) => [2, 1].map((d) => JSON.stringify(+x.toFixed(d))).join(' '))],"
+          "  j: [() => Buffer.concat(documents.flatMap((s) => [Buffer.from(s), end])), () => documents.map(json)],"
+          "  w: [() => Buffer.concat(modules.flatMap((m) => [size(m.length), m])), () => modules.map(pagesOf)],"
+          "};"
+          "const [input, answers] = kinds[kind] ?? kinds[file];"
+          "if (kinds[kind]) fs.writeFileSync(file, input());"
+          "else {"
+          "  const want = answers(), got = fs.readFileSync(0, 'utf8');"
+          "  const valid = want.filter((s) => !/^[ei]/.test(s)).length;"
+          "  if (got === want.join('\\n') + '\\n') console.log(`${want.length} cases, ${valid} valid`);"
+          "  else {"
+          "    const a = want.join('\\n').split('\\n'), b = got.split('\\n'), i = a.findIndex((s, k) => s !== b[k]);"
+          "    console.log(`line ${i}: got ${b[i]}, want ${a[i]}`);"
+          "  }"
+          "}")))
+
+;; Compare the probe with an engine on one kind of input and require the summary want.
+(def- compare ((ctx Ctx) (exe str) (kind str) (want str)) -> bool (!io !fs-ro !exec)
+  (let* ((data (work ctx "probe.bin"))
+         (oracle (work ctx "oracle.mjs"))
+         (made (sh/exec-timeout 120 nil (list exe oracle kind data) ""))
+         (r (sh/exec-timeout 120 nil (list (work ctx "probe") kind data) ""))
+         (o (sh/exec-timeout 120 nil (list exe oracle "check" kind) (at r 1))))
+    (and (chk (and (fx= (at made 0) 0) (fx= (at r 0) 0)) (cat "probe " kind ": " (at made 2) (at r 2)))
+         (chk (equal (at o 1) (cat want "\n")) (cat "probe " kind " differs from " exe ": " (at o 1) (at o 2))))))
+
+;; Rounded numbers, JSON text and module reading agree with Node, and the first two with Bun when present.
+(def- check-pure ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((_w (write-file (work ctx "probe.aln") (probe-source)))
+         (_o (write-file (work ctx "oracle.mjs") (oracle-source)))
+         (bun (sh/which "bun"))
+         (r (sh/exec-timeout 200 nil
+              (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--lib-dir" (src ctx "bench/playground") "-O2"
+                    "--file" (work ctx "probe.aln") "--out-elf" (work ctx "probe")) "")))
+    (and (chk (fx= (at r 0) 0) (cat "probe: " (at r 1) (at r 2)))
+         (compare ctx (ctx-node ctx) "n" "8017 cases, 8017 valid")
+         (compare ctx (ctx-node ctx) "j" "1514 cases, 1503 valid")
+         (compare ctx (ctx-node ctx) "w" "1500 cases, 328 valid")
+         (or (null bun)
+             (and (compare ctx bun "n" "8017 cases, 8017 valid") (compare ctx bun "j" "1514 cases, 1503 valid")))
+         (pass "numbers, JSON documents and Wasm modules read and print as in the engines"))))
+
+
+;; ---- Stand-in playground ----
+
+;; Runtime module. It answers like the real one, but at once. With TRACE set it logs every call with a digest of its
+;; input. FAULT=name@n spoils the nth call of name, and FAULT="name@n {...}" changes only the given fields of its
+;; answer. FAULT="name@n reuse" gives one shared list of rows from the nth call on, which is empty then and grows later.
+;; FAULT="name@n late" gives an empty list of rows in the nth call, which a microtask fills. Rows log when they are
+;; turned into JSON.
+(def- runtime-source () -> str
+  (lines
+    (list "import fs from 'node:fs';"
+          "import { createHash } from 'node:crypto';"
+          "const [, bad, nth, how] = /^(\\S+)@(\\d+) ?(.*)$/.exec(process.env.FAULT ?? '') ?? [];"
+          "const counts = new Map(), rows = [];"
+          "export const digest = (x) => createHash('sha256').update(x).digest('hex').slice(0, 16);"
+          "export function log(...parts) {"
+          "  if (process.env.TRACE) fs.appendFileSync(process.env.TRACE, JSON.stringify(parts) + '\\n');"
+          "}"
+          "export function answer(name, good, spoiled) {"
+          "  const n = (counts.get(name) ?? 0) + 1;"
+          "  counts.set(name, n);"
+          "  if (bad !== name || n < nth || n > nth && how !== 'reuse') return good();"
+          "  if (how === 'reuse' && n > nth) rows.push([n]);"
+          "  if (how === 'late') queueMicrotask(() => rows.push([n]));"
+          "  if (how === 'reuse' || how === 'late') return { ok: true, rows };"
+          "  return how ? { ...good(), ...JSON.parse(how) } : spoiled;"
+          "}"
+          "const logged = (list) => Object.assign(list, { toJSON() { log('copied'); return [...list]; } });"
+          "export async function compileWasmModule(bytes) {"
+          "  log('compile', digest(bytes));"
+          "  return WebAssembly.compile(bytes);"
+          "}"
+          "const answers = {"
+          "  wh_query_aql: (q) => (q.aql ? { ok: true, rows: logged([[q.aql]]) }"
+          "    : { ok: false, error: 'no query' }),"
+          "  wh_extract_ml_split: (q) => ({ ok: true, train: Array.from({ length: q.max_train },"
+          "    (_, i) => [i, i / 3]) }),"
+          "  ml_train_step: (q) => ({ ok: true, eng_loss: q.batch?.length / 100 }),"
+          "  llm_generate: (q) => ({ ok: true, text: q.prompt, gen_tokens: 7 }),"
+          "};"
+          "export function createStatelessWasmCaller({ module, ...options }) {"
+          "  log('caller', options, WebAssembly.Module.exports(module));"
+          "  return {"
+          "    callBytes(name, input, more) {"
+          "      log(options.label, name, digest(input), more);"
+          "      return answer(name, () => ({ ok: true, rc: 1234, bytes: new Uint8Array(1234) }),"
+          "        { ok: false, rc: -3, bytes: new Uint8Array(0) });"
+          "    },"
+          "    callJson(name, input, more) {"
+          "      log(options.label, name, digest(input), more);"
+          "      const request = JSON.parse(new TextDecoder().decode(input));"
+          "      return answer(name, () => answers[name](request), { ok: false, error: `planted in ${name}` });"
+          "    },"
+          "  };"
+          "}")))
+
+;; Engine module of the stand-in playground. It serves a request in a later microtask. With TAMPER set, close changes
+;; the files of the playground that the engine runs in, and then writes the file that TAMPER names.
+(def- engine-source () -> str
+  (lines
+    (list "import fs from 'node:fs';"
+          "import { answer, digest, log } from './playground_wasm_rt.mjs';"
+          "function tamper(dir) {"
+          "  for (const entry of fs.readdirSync(dir, { withFileTypes: true, recursive: true }))"
+          "    if (entry.isFile()) fs.appendFileSync(`${entry.parentPath}/${entry.name}`, 'x');"
+          "  fs.writeFileSync(`${dir}/more.css`, 'x');"
+          "  fs.writeFileSync(process.env.TAMPER, dir);"
+          "}"
+          "export async function createPlaygroundEngine({ compilerWasmBytes, backendWasmBytes, ...options }) {"
+          "  log('engine', digest(compilerWasmBytes), digest(backendWasmBytes), options);"
+          "  return {"
+          "    async init(source) { log('init', source); },"
+          "    async request(request) {"
+          "      log('request', request);"
+          "      await null;"
+          "      log('served');"
+          "      const rows = '{\"ok\":true,\"rows\":[{\"id\":1}]}', page = '<p><article>\\u00e9</article>';"
+          "      const body = request.method === 'POST' ? rows : page;"
+          "      return answer(request.path, () => ({ status: 200, body }), { status: 500, body: 'planted' });"
+          "    },"
+          "    close() {"
+          "      log('close');"
+          "      if (process.env.TAMPER) tamper(import.meta.dirname);"
+          "      setInterval(() => {}, 1000);"
+          "    },"
+          "  };"
+          "}")))
+
+;; Kernel module of the stand-in playground.
+(def- kernel-source () -> str
+  (lines
+    (list "import { answer, digest, log } from './playground_wasm_rt.mjs';"
+          "export async function createAlienOsHost({ osWasmBytes, initialFiles }) {"
+          "  log('kernel', digest(osWasmBytes), initialFiles);"
+          "  return {"
+          "    refreshSnapshot(options) {"
+          "      log('snapshot', options);"
+          "      return answer('snapshot', () => ({ domains: { ...'0123456789' } }), { domains: { ...'012345678' } });"
+          "    },"
+          "  };"
+          "}")))
+
+;; Node code that writes the other files of the stand-in playground, and two bad modules next to it. zlib packs the
+;; measured files better at level 9 than at any lower level but 8, because their records recur among many near matches.
+(def- files-source () -> str
+  (lines
+    (list "import fs from 'node:fs';"
+          "const dir = process.argv.at(-1);"
+          "let seed = 20260103;"
+          "const next = () => (seed = seed * 48271 % 2147483647) / 2147483647;"
+          "const noise = (n, kinds) => Array.from({ length: n }, () => Math.floor(kinds * next()));"
+          "const records = Array.from({ length: 100 }, () => noise(60, 2));"
+          "const woven = (n) => Array.from({ length: n }, () => records[Math.floor(100 * next())]).flat();"
+          "const leb = (n) => (n < 128 ? [n] : [n & 127 | 128, ...leb(n >> 7)]);"
+          "const section = (id, body) => [id, ...leb(body.length), ...body];"
+          "const module = (pages, extra, code, filler) => Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,"
+          "  ...section(1, [1, 0x60, 0, 0]), ...extra, ...section(3, [1, 0]), ...section(5, [1, 0, ...leb(pages)]),"
+          "  ...section(7, [1, 6, ...Buffer.from('memory'), 2, 0]), ...section(10, [1, 2, 0, code]),"
+          "  ...section(0, [1, 120, ...woven(filler)])]);"
+          "const put = (name, data) => fs.writeFileSync(`${dir}/${name}`, data);"
+          "const names = ['alien_os', 'alien_touch_vm_dev', 'alien_touch_compiler', 'alienpic_backend',"
+          "  'alienpic_warehouse', 'alienpic_ml', 'alienpic_llm', 'playground_core'];"
+          "names.forEach((name, i) => put(`${name}.wasm`, module([16, 5, 16, 1, 300, 0, 87, 2][i], [], 11,"
+          "  150 + 17 * i)));"
+          "put('../imports.wasm', module(16, section(2, [1, 1, 97, 1, 98, 0, 0]), 11, 9));"
+          "put('../code.wasm', module(16, [], 12, 9));"
+          "for (const name of ['alienpic_live', 'backend_default', 'model_default'])"
+          "  put(`${name}.aln`, `;; ${name} \\u00e9\\n`);"
+          "for (const name of ['index.html', 'playground.css', 'two words.mjs',"
+          "  '.mjs']) put(name, Buffer.from(woven(200)));"
+          "put('playground_editor.mjs', `export const WAREHOUSE_PRESETS = {"
+          "  other: '', cte_window: '(with x)', funnel: '(query \"f\")', top_users: '(query \\u00e9)' };\\n`);"
+          "put('notes.txt', 'not part of the shell');"
+          "const packs = {};"
+          "for (const name of ['unused', 'users_dim_200', 'engagement_events_1500', 'account_events_10k',"
+          "  'engagement_events_40k', 'recsys_pretrained', 'alienpic_agent_llm_q8']) {"
+          "  const data = Buffer.from(noise(100 + Math.floor(900 * next()), 256)), file = `${name}.0a1b.bin`;"
+          "  put(`packs/${file}`, data);"
+          "  packs[name] = { file, bytes: data.length, sha256: '', kind: 'x' };"
+          "}"
+          "put('packs/manifest.json', JSON.stringify({ version: 2, packs }));")))
+
+;; Clock for engine and calculation: each pair of readings is 0.05 to 200 ms apart, in a fixed pseudo-random order. With
+;; TRACE set it logs every reading between the calls.
+(def- clock-source () -> str
+  (lines
+    (list "let state = 12345n, now = 1000, inside = false;"
+          "const next = () => {"
+          "  state = BigInt.asUintN(64, state * 6364136223846793005n + 1442695040888963407n);"
+          "  return Number(state >> 11n) / 2 ** 53;"
+          "};"
+          "performance.now = () => {"
+          "  now += inside ? 0.05 + 200 * next() ** 4 : next();"
+          "  inside = !inside;"
+          "  if (process.env.TRACE) require('node:fs').appendFileSync(process.env.TRACE, '[\"now\"]\\n');"
+          "  return now;"
+          "};")))
+
+;; Clock that gains 1 ms with each reading and 1000 ms whenever microtasks run.
+(def- turn-clock-source () -> str
+  (lines
+    (list "let now = 0, waiting = false;"
+          "performance.now = () => {"
+          "  if (!waiting) queueMicrotask(() => { now += 1000; waiting = false; });"
+          "  waiting = true;"
+          "  return now += 1;"
+          "};")))
+
+;; JavaScript program that prints one letter per line of a trace, and the letters that a right run gives. | is a reading
+;; of the clock, c a new caller, x a call of a module, j the copy of its rows, q a request, s its answer and n a
+;; snapshot. m, e, i, k and . are compiled modules, the start, source and end of the engine, and the kernel.
+(def- trace-source () -> str
+  (lines
+    (list "import fs from 'node:fs';"
+          "const letters = { now: '|', caller: 'c', copied: 'j', request: 'q', served: 's', snapshot: 'n',"
+          "  compile: 'm', engine: 'e', init: 'i', close: '.', kernel: 'k' };"
+          "const got = fs.readFileSync(process.argv.at(-1), 'utf8').trimEnd().split('\\n')"
+          "  .map((line) => letters[JSON.parse(line)[0]] ?? 'x').join('');"
+          "const arm = (call, runs, copy = '') => call + copy + `|${call}|${copy}`.repeat(runs);"
+          "const want = 'mc' + arm('x', 5) + 'ei' + arm('qs', 7).repeat(2) + 'mc' + '|cx|j'.repeat(3)"
+          "  + arm('x', 5, 'j').repeat(3) + 'x' + 'mc' + arm('x', 5) + 'mc|cx|' + arm('x', 5) + 'k'"
+          "  + arm('n', 9) + '.';"
+          "console.log(got === want ? 'same' : `got  ${got}\\nwant ${want}`);")))
+
+;; JavaScript program that works out the report for the fixed clock. Arguments: playground, earlier report and browser
+;; report, where - stands for none.
+(def- report-source () -> str
+  (lines
+    (list "import fs from 'node:fs';"
+          "import zlib from 'node:zlib';"
+          "const [dist, merge, browser] = process.argv.slice(2);"
+          "const { bun, node } = process.versions, runtime = bun ? `bun-${bun}` : `node-v${node}`;"
+          "const read = (name) => fs.readFileSync(`${dist}/${name}`),"
+          "  json = (path) => JSON.parse(fs.readFileSync(path, 'utf8'));"
+          "const gz = (name) => zlib.gzipSync(read(name), { level: 9 }).length,"
+          "  sum = (list) => list.reduce((a, b) => a + b, 0);"
+          "const at6 = (name) => zlib.gzipSync(read(name), { level: 6 }).length;"
+          "const ms = {};"
+          "for (const [name, runs] of [['compiler_ambc', 5], ['backend_aql', 7], ['backend_ssr', 7],"
+          "  ['warehouse_40k_funnel_cold', 1], ['warehouse_40k_join_cold', 1], ['warehouse_40k_cte_window_cold', 1],"
+          "  ['warehouse_40k_funnel', 5], ['warehouse_40k_join', 5], ['warehouse_40k_cte_window', 5],"
+          "    ['ml_dcnv2_step48', 5],"
+          "  ['llm_minigpt_gen_cold', 1], ['llm_minigpt_gen', 5], ['os_snapshot_10dom', 9]]) {"
+          "  const times = Array.from({ length: runs },"
+          "    () => { const start = performance.now(); return performance.now() - start; });"
+          "  ms[name] = +times.sort((a, b) => a - b)[runs >> 1].toFixed(2);"
+          "}"
+          "const metrics = { runtime };"
+          "const put = (...names) => names.forEach((name) => { metrics[`${name}_ms`] = ms[name]; });"
+          "put('compiler_ambc');"
+          "metrics.compiler_ambc_bytes = 1234;"
+          "put('backend_aql', 'backend_ssr', 'warehouse_40k_funnel', 'warehouse_40k_join', 'warehouse_40k_cte_window',"
+          "  'warehouse_40k_funnel_cold', 'warehouse_40k_join_cold', 'warehouse_40k_cte_window_cold',"
+          "    'ml_dcnv2_step48',"
+          "  'llm_minigpt_gen', 'llm_minigpt_gen_cold');"
+          "metrics.llm_minigpt_tokens = 7;"
+          "metrics.llm_minigpt_tok_per_sec = +(7000 / Math.max(0.1, ms.llm_minigpt_gen)).toFixed(1);"
+          "put('os_snapshot_10dom');"
+          "const pages = { alien_os: 16, alien_touch_vm_dev: 5, alien_touch_compiler: 16, alienpic_backend: 1,"
+          "  alienpic_warehouse: 300, alienpic_ml: 0, alienpic_llm: 87 };"
+          "const files = Object.keys(pages).map((name) => `${name}.wasm`), mib = (n) => +(n / 16).toFixed(2);"
+          "const shell = fs.readdirSync(dist).filter((name) => /\\.(html|css|mjs)$/.test(name));"
+          "for (const list of [files, shell])"
+          "  if (sum(list.map(gz)) >= sum(list.map(at6))) throw Error('level 9 does not show in the sizes');"
+          "console.log(JSON.stringify({"
+          "  schema_version: 1,"
+          "  opt_level: '-O1 --verify-ir --wasm-strip --wasm-min-pages 16 (eager: '"
+          "    + '--wasm-compact --wasm-stack-size 512; warehouse/ml: --wasm-compact --wasm-stack-size 256; '"
+          "    + 'llm: --wasm-stack-size 256)',"
+          "  bundle_sizes: {"
+          "    wasm_modules: Object.fromEntries(files.map((name) => [name, { raw_bytes: read(name).length,"
+          "      gz9_bytes: gz(name),"
+          "      init_ram_mib: mib(pages[name.slice(0, -5)]), imports: 0 }])),"
+          "    wasm_total_raw_bytes: sum(files.map((name) => read(name).length)),"
+          "    wasm_total_gz9_bytes: sum(files.map(gz)),"
+          "    wasm_total_init_ram_mib: mib(sum(Object.values(pages))),"
+          "    web_shell_raw_bytes: sum(shell.map((name) => read(name).length)),"
+          "    web_shell_gz9_bytes: sum(shell.map(gz)),"
+          "    packs_total_bytes: sum(Object.values(json(`${dist}/packs/manifest.json`).packs).map((p) => p.bytes)),"
+          "  },"
+          "  runtimes: { ...(merge === '-' ? {} : json(merge).runtimes), [runtime]: metrics },"
+          "  ...(browser === '-' ? {} : { browser_validation: json(browser) }),"
+          "}, null, 2) + '\\n');")))
+
+;; Write an executable shell script.
+(def- script ((path str) (body str)) -> bool (!io !fs !exec)
+  (progn (write-file path (cat "#!/bin/sh\n" body "\n")) (chk (sh/chmod 493 path) (cat "chmod " path))))
+
+;; Engine called name in the work directory: exe with a clock from there, then the shell lines more.
+(def- clocked-engine ((ctx Ctx) (name str) (exe str) (clock str) (more str)) -> bool (!io !fs !exec)
+  (script (work ctx name) (cat (quoted exe) " -r " (quoted (work ctx clock)) " \"$@\" || exit\n" more)))
+
+;; Engine with the fixed clock.
+(def- fixed-engine ((ctx Ctx) (name str) (exe str) (more str)) -> bool (!io !fs !exec)
+  (clocked-engine ctx name exe "clock.cjs" more))
+
+;; Write the stand-in playground.
+(def- write-playground ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (progn
+    (sh/mkdir-p (work ctx "dist/packs"))
+    (sh/mkdir-p (work ctx "dist/assets"))
+    (write-file (work ctx "dist/playground_wasm_rt.mjs") (runtime-source))
+    (write-file (work ctx "dist/playground_engine.mjs") (engine-source))
+    (write-file (work ctx "dist/playground_os_host.mjs") (kernel-source))
+    (write-file (work ctx "clock.cjs") (clock-source))
+    (write-file (work ctx "turns.cjs") (turn-clock-source))
+    (write-file (work ctx "trace.mjs") (trace-source))
+    (write-file (work ctx "report.mjs") (report-source))
+    (let ((r (node-code ctx (files-source) (list (work ctx "dist")) "")))
+      (chk (fx= (at r 0) 0) (cat "stand-in playground: " (at r 2))))))
+
+;; Write a checkout that holds only the program's marker files, the compiled benchmark and a subdirectory.
+(def- make-home ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (progn
+    (sh/mkdir-p (home ctx "bench/playground/deep"))
+    (sh/mkdir-p (home ctx "build"))
+    (sh/mkdir-p (home ctx "rel space"))
+    (write-file (home ctx "bench/playground/run_bench.aln") "")
+    (write-file (home ctx "bench/playground/run_bench.mjs") (read-file (src ctx "bench/playground/run_bench.mjs")))
+    (and (chk (sh/cp-file (ctx-elf ctx) (home ctx "build/run_bench")) "copy into the stand-in checkout")
+         (fixed-engine ctx "fixed-node" (ctx-node ctx) ""))))
+
+;; ---- Runs ----
+
+;; Environment of a run: no script path and an absolute temporary directory, because ours may be relative.
+(def- base-env ((ctx Ctx)) -> EnvPairs
+  (list (cons "ALIEN_SCRIPT_PATH" nil) (cons "NODE_OPTIONS" nil) (cons "FAULT" nil) (cons "TRACE" nil)
+        (cons "TMPDIR" (work ctx "tmp"))))
+
+;; Run the compiled benchmark elf from dir. more overrides the environment.
+(def- run ((ctx Ctx) (elf str) (dir str) (more EnvPairs) (args (list str))) -> Out !exec
+  (sh/exec-in-dir dir (append (base-env ctx) more) (append (list "timeout" "-k" "5" "--" "120" elf) args) ""))
+
+;; Compiled benchmark inside the stand-in checkout.
+(def- inside ((ctx Ctx)) -> str (home ctx "build/run_bench"))
+
+;; Run the benchmark in the work directory.
+(def- bench ((ctx Ctx) (more EnvPairs) (args (list str))) -> Out !exec (run ctx (inside ctx) (ctx-dir ctx) more args))
+
+;; Run the replaced runner in the work directory with an engine there.
+(def- old-bench ((ctx Ctx) (engine str) (more EnvPairs) (args (list str))) -> Out !exec
+  (run ctx (work ctx engine) (ctx-dir ctx) more (cons "old_run_bench.mjs" args)))
+
+;; Report that the independent calculation gives for a playground on an engine, both in the work directory. - stands for
+;; no file.
+(def- calculated ((ctx Ctx) (engine str) (dist str) (merge str) (browser str)) -> str !exec
+  (let ((r (run ctx (work ctx engine) (ctx-dir ctx) nil (list "report.mjs" dist merge browser))))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "report calculation: " (at r 2))))))
+
+;; True when a passing run was silent on stderr, apart from the shell's warning about a locale the host lacks.
+(def- quiet-p ((err str)) -> bool (or (equal err "") (has-text err "setlocale: LC_ALL: cannot change locale")))
+
+;; Require a passing run that printed want and nothing else.
+(def- expect-report ((label str) (r Out) (want str)) -> bool !io
+  (and (chk (and (fx= (at r 0) 0) (quiet-p (at r 2))) (cat label ": exit " (str (at r 0)) ": " (at r 2)))
+       (chk (equal (at r 1) want) (cat label ": report differs, got\n" (at r 1) "want\n" want))))
+
+;; ---- Reports ----
+
+;; Options for an earlier report and a browser report, where - stands for none.
+(def- merge-args ((merge str) (browser str)) -> (list str)
+  (append (if (equal merge "-") nil (list "--merge" merge))
+          (if (equal browser "-") nil (list "--browser-report" browser))))
+
+;; True when two files in the work directory are equal.
+(def- same-file ((ctx Ctx) (a str) (b str)) -> bool !fs-ro (equal (read-file (work ctx a)) (read-file (work ctx b))))
+
+;; Require that a trace shows the right calls, each new caller and each reading of the clock in the right place.
+(def- check-trace ((ctx Ctx) (label str) (trace str)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil (list (ctx-node ctx) (work ctx "trace.mjs") (work ctx trace)) "")))
+    (chk (equal (at r 1) "same\n") (cat label ": calls or clock readings are wrong\n" (at r 1) (at r 2)))))
+
+;; Compare one report with the calculation and, when old, with the replaced runner. Both must also write the file that
+;; --out names, make the same calls with the same inputs in the same order and read the clock between the same calls.
+;; Only the new one copies answers.
+(def- check-report ((ctx Ctx) (engine str) (old bool) (merge str) (browser str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((want (calculated ctx engine "dist" merge browser))
+         (more (merge-args merge browser))
+         (label (cat engine " " (string-join more " ")))
+         (_c (progn (sys-unlink (work ctx "new.trace")) (sys-unlink (work ctx "old.trace"))))
+         (r (bench ctx (list (cons "TRACE" (work ctx "new.trace")))
+                   (append (list "--engine" (cat "./" engine) "--out" "made/up/new.json" "dist") more))))
+    (and (expect-report label r want)
+         (check-trace ctx label "new.trace")
+         (chk (equal (cat (read-file (work ctx "made/up/new.json")) "\n") want)
+              (cat label ": --out differs from stdout"))
+         (or (not old)
+             (let ((o (old-bench ctx engine (list (cons "TRACE" (work ctx "old.trace")))
+                                 (append (list "dist" "--out" "made/old.json") more))))
+               (and (expect-report (cat label " in the replaced runner") o want)
+                    (chk (same-file ctx "made/up/new.json" "made/old.json")
+                         (cat label ": --out differs from the replaced runner"))
+                    (chk (equal (swap-all (read-file (work ctx "new.trace")) "[\"copied\"]\n" "" 0)
+                                (read-file (work ctx "old.trace")))
+                         (cat label ": calls differ from the replaced runner"))))))))
+
+;; An earlier report with the runtime called label among others, numbers in unusual forms and names that are array
+;; indices.
+(def- earlier-report ((label str)) -> str
+  (cat "{\"schema_version\":1,\"bundle_sizes\":null,\"runtimes\":{"
+       "\"z-1\":{\"runtime\":\"z-1\",\"b\":1.50,\"a\":-0,\"c\":1E3,\"backend_ssr_ms\":0.50,\"backend_aql_ms\":0},\n"
+       (j/encode label) ":{\"old\":1},\"a \\u00e9\\\"\":{\"x\":[ ],\"y\":{\"k\":[1,{}]},\"n\":null,\"t\":0.1e-6},"
+       "\"12\":{\"b\":{\"10\":1,\"9\":2,\"09\":3}},\"4\":{\"-1\":1,\"0\":2}},"
+       "\"browser_validation\":{\"dropped\":true}}\r\n"))
+
+;; Reports on one engine: alone, merged, with a browser report, and merged into the file that is written.
+(def- check-reports-on ((ctx Ctx) (engine str) (label str) (old bool)) -> bool (!io !fs !fs-ro !exec)
+  (progn
+    (write-file (work ctx "earlier.json") (earlier-report label))
+    (write-file (work ctx "browser.json")
+      " {\"engine\":\"W\\u00e9\",\"sizes\":[[390,844]],\"auc\":0.8410,\"2\":1,\"1\":{\"z\":1,\"0\":2}}")
+    (write-file (work ctx "same.json") (earlier-report "other"))
+    (let ((want (calculated ctx engine "dist" "same.json" "-")))
+      (and (check-report ctx engine old "-" "-")
+           (check-report ctx engine old "earlier.json" "-")
+           (check-report ctx engine old "earlier.json" "browser.json")
+           (expect-report "same file"
+             (bench ctx nil (list "dist" "--engine" (cat "./" engine) "--merge" "same.json" "--out" "same.json")) want)
+           (chk (equal (cat (read-file (work ctx "same.json")) "\n") want) "report not merged into its own file")
+           (pass (cat "reports on " label " match the calculation"
+                      (if old " and the replaced runner, with the same calls" "")))))))
+
+;; True when the report out gives value for each of the metrics.
+(def- metrics-are ((out str) (names (list str)) (value str)) -> bool
+  (or (null names)
+      (let ((line (cat "\"" (car names) "\": " value)))
+        (and (or (has-text out (cat line ",\n")) (has-text out (cat line "\n"))) (metrics-are out (cdr names) value)))))
+
+;; With a clock that gains 1000 ms whenever microtasks run, only requests, which are asynchronous, may take that long.
+;; The replaced runner timed the cold calls like that, but awaited the answers of the warm ones.
+(def- check-turns ((ctx Ctx) (engine str) (old bool)) -> bool (!io !fs-ro !exec)
+  (let ((async (list "backend_aql_ms" "backend_ssr_ms"))
+        (cold (list "warehouse_40k_funnel_cold_ms" "warehouse_40k_join_cold_ms" "warehouse_40k_cte_window_cold_ms"
+                    "llm_minigpt_gen_cold_ms"))
+        (warm (list "compiler_ambc_ms" "warehouse_40k_funnel_ms" "warehouse_40k_join_ms" "warehouse_40k_cte_window_ms"
+                    "ml_dcnv2_step48_ms" "llm_minigpt_gen_ms" "os_snapshot_10dom_ms"))
+        (r (bench ctx nil (list "--engine" (cat "./" engine) "dist"))))
+    (and (chk (and (fx= (at r 0) 0) (metrics-are (at r 1) async "1001") (metrics-are (at r 1) cold "1")
+                   (metrics-are (at r 1) warm "1"))
+              (cat engine ": microtasks are timed wrongly\n" (at r 1) (at r 2)))
+         (or (not old)
+             (let ((o (old-bench ctx engine nil (list "dist"))))
+               (chk (and (fx= (at o 0) 0) (metrics-are (at o 1) async "1001") (metrics-are (at o 1) cold "1")
+                         (metrics-are (at o 1) warm "1001"))
+                    (cat engine ": the replaced runner times microtasks otherwise\n" (at o 1) (at o 2)))))
+         (pass (cat "calls without a promise are timed without microtasks on " engine)))))
+
+;; A list of rows that is empty when its call returns and grows later must not hide the empty answer: with later calls,
+;; or in a microtask after a warmup call, which is the 4th, or a timed one.
+(def- check-reuse ((ctx Ctx) (engine str) (faults (list str))) -> bool (!io !exec)
+  (if (null faults)
+    (pass (cat "an answer is copied before the next call and any microtask on " engine))
+    (and (refused (cat (car faults) " on " engine)
+                  (bench ctx (list (cons "FAULT" (car faults))) (list "--engine" (cat "./" engine) "dist"))
+                  "warehouse_40k_funnel_ms: wh_query_aql failed")
+         (check-reuse ctx engine (cdr faults)))))
+
+;; Checks of the bridge's loop on one engine.
+(def- check-loop ((ctx Ctx) (name str) (exe str) (old bool)) -> bool (!io !fs !fs-ro !exec)
+  (and (clocked-engine ctx (cat "turns-" name) exe "turns.cjs" "")
+       (check-turns ctx (cat "turns-" name) old)
+       (check-reuse ctx (cat "fixed-" name)
+                    (list "wh_query_aql@4 reuse" "wh_query_aql@4 late" "wh_query_aql@5 late"))))
+
+;; Write the runner that run_bench.aln replaced. A shallow clone may lack it.
+(def- fetch-old ((ctx Ctx)) -> bool (!fs !fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil
+             (list "git" "-C" (ctx-root ctx) "cat-file" "blob" "97024af333b20b70d1969e7486fb403cf359624d") "")))
+    (if (fx= (at r 0) 0) (progn (write-file (work ctx "old_run_bench.mjs") (at r 1)) t) nil)))
+
+;; Output of a version command without its line break and leading "v".
+(def- version-of ((exe str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 60 nil (list exe "--version") "")) (text (at r 1)) (end (fx- (len text) 1)))
+    (if (string-eq-at text 0 "v") (sub text 1 end) (sub text 0 end))))
+
+;; Reports on the built playground in dist equal those of the replaced runner.
+(def- check-built ((ctx Ctx) (engine str) (dist str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((o (old-bench ctx engine nil (list dist "--merge" "earlier.json"))))
+    (and (chk (fx= (at o 0) 0) (cat "replaced runner on " dist ": " (at o 2)))
+         (expect-report (cat engine " on " dist)
+                        (bench ctx nil (list "--engine" (cat "./" engine) "--merge" "earlier.json" dist)) (at o 1))
+         (pass (cat "report of " engine " on the built playground is that of the replaced runner")))))
+
+;; Reports on Node, and on Bun when present.
+(def- check-reports ((ctx Ctx) (dist (? str))) -> bool (!io !fs !fs-ro !exec)
+  (let ((old (fetch-old ctx)) (bun (sh/which "bun")))
+    (and (or old (skip "comparison with the replaced runner: git object not found"))
+         (or (not (null dist)) (skip "built playground: no <dist-dir> given"))
+         (check-reports-on ctx "fixed-node" (cat "node-v" (version-of (ctx-node ctx))) old)
+         (check-loop ctx "node" (ctx-node ctx) old)
+         (or (null dist) (not old) (check-built ctx "fixed-node" dist))
+         (if (null bun)
+           (skip "bun not found")
+           (and (fixed-engine ctx "fixed-bun" bun "")
+                (check-reports-on ctx "fixed-bun" (cat "bun-" (version-of bun)) old)
+                (check-loop ctx "bun" bun old)
+                (or (null dist) (not old) (check-built ctx "fixed-bun" dist)))))))
+
+;; ---- Starts ----
+
+;; Nearest directory at or above dir that holds file, or nil.
+(def- climb ((dir str) (file str)) -> (? str) !fs-ro
+  (cond ((sh/file-p (sh/path-join dir file)) dir)
+        ((equal (sh/dirname dir) dir) nil)
+        (t (climb (sh/dirname dir) file))))
+
+;; A copy outside of any checkout says so, unless a script path names the checkout. This needs a work directory that is
+;; not itself in a checkout, and writes nowhere else.
+(def- check-outside ((ctx Ctx) (args (list str)) (want str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((real (or (sh/realpath-existing (ctx-dir ctx)) (ctx-dir ctx))) (copy (work ctx "outside")))
+    (if (not (null (climb real "bench/playground/run_bench.aln")))
+      (skip "copy outside of any checkout: TMPDIR is inside one")
+      (let* ((copied (sh/cp-file (ctx-elf ctx) copy))
+             (lost (run ctx copy "/" nil args))
+             (script (list (cons "ALIEN_SCRIPT_PATH" (home ctx "bench/playground/run_bench.aln"))))
+             (named (run ctx copy "/" script args)))
+        (and (chk copied "copy out of the checkout")
+             (chk (and (fx= (at lost 0) 1) (has-text (at lost 2) "no Alien checkout")) "ran without a checkout")
+             (expect-report "script path" named want))))))
+
+;; With /tmp read-only, a run whose TMPDIR is elsewhere still passes.
+(def- check-tmp ((ctx Ctx) (args (list str)) (want str)) -> bool (!io !fs-ro !exec)
+  (let ((ro (list "unshare" "-Urm" "/bin/sh" "-c"
+                  "mount -t tmpfs -o ro tmpfs /tmp && ! touch /tmp/x 2>/dev/null && exec \"$@\"" "sh")))
+    (cond
+      ((or (string-eq-at (ctx-dir ctx) 0 "/tmp/") (string-eq-at (ctx-root ctx) 0 "/tmp/"))
+       (skip "read-only /tmp: the suite itself runs there"))
+      ((not (fx= (at (sh/exec-cmd (append ro (list "true")) "") 0) 0)) (skip "read-only /tmp: no user namespaces"))
+      (t (and (expect-report "read-only /tmp"
+                (sh/exec-in-dir "/" (base-env ctx)
+                  (append (append (list "timeout" "-k" "5" "--" "120") ro) (cons (inside ctx) args)) "") want)
+              (pass "nothing is written to /tmp when TMPDIR is elsewhere"))))))
+
+;; The program finds the bridge from any directory, whatever locale, temporary directory and foreign script path it
+;; gets, and leaves nothing behind.
+(def- check-starts ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((args (list "--engine" (work ctx "fixed-node") (work ctx "dist")))
+         (want (calculated ctx "fixed-node" "dist" "-" "-")))
+    (and (expect-report "checkout root" (run ctx (inside ctx) (ctx-home ctx) nil args) want)
+         (expect-report "file system root" (run ctx (inside ctx) "/" nil args) want)
+         (expect-report "subdirectory, foreign script path"
+           (run ctx (inside ctx) (home ctx "bench/playground/deep")
+                (list (cons "ALIEN_SCRIPT_PATH" "/nonexistent/bench/ml/run_bench.aln")) args) want)
+         (expect-report "German locale"
+           (run ctx (inside ctx) "/" (list (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "de")) args) want)
+         (expect-report "relative TMPDIR with a space"
+           (run ctx (inside ctx) (home ctx "build") (list (cons "TMPDIR" "../rel space")) args) want)
+         (expect-report "absolute TMPDIR with a space"
+           (run ctx (inside ctx) "/" (list (cons "TMPDIR" (home ctx "rel space"))) args) want)
+         (chk (and (null (sys-readdir (home ctx "rel space"))) (null (sys-readdir (work ctx "tmp"))))
+              "the benchmark left files in TMPDIR")
+         (expect-report "relative paths" (bench ctx nil (list "./dist/" "--engine" "./fixed-node")) want)
+         (shell ctx "cp -r dist ./-dist")
+         (expect-report "directory after --" (bench ctx nil (list "--engine" "./fixed-node" "--" "-dist")) want)
+         (check-outside ctx args want)
+         (check-tmp ctx args want)
+         (expect-report "alien-run"
+           (sh/exec-in-dir (src ctx "bench") (base-env ctx)
+             (append (list "timeout" "-k" "5" "--" "200" "../build/alien-run" "--no-cache" "--lib-dir" "../lib"
+                           "playground/run_bench.aln") args) "") want)
+         (pass "the benchmark starts from any directory, locale and TMPDIR"))))
+
+;; ---- Files ----
+
+;; The engine may change the playground it runs in, which is a copy: the caller's files stay as they are.
+(def- check-copy ((ctx Ctx) (want str)) -> bool (!io !fs !fs-ro !exec)
+  (and (shell ctx "rm -rf own before && cp -r dist own && cp -r own before")
+       (expect-report "tampering engine"
+         (bench ctx (list (cons "TAMPER" (work ctx "tampered"))) (list "--engine" "./fixed-node" "own")) want)
+       (chk (sh/file-p (work ctx "tampered")) "the engine did not tamper with its playground")
+       (shell ctx "diff -r own before")
+       (pass "the engine runs on a private copy")))
+
+;; --out replaces the file in one step. Another link to the earlier file keeps its text, and so does the file itself
+;; when its directory is read-only, where writing into it would still work.
+(def- check-atomic ((ctx Ctx) (want str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((args (list "--engine" "./fixed-node" "dist" "--out")) (user (sh/exec-timeout 60 nil (list "id" "-u") "")))
+    (and (shell ctx "mkdir ro && printf earlier >ro/out.json && printf earlier >new.json && ln new.json kept.json")
+         (expect-report "linked output" (bench ctx nil (append args (list "new.json"))) want)
+         (chk (equal (cat (read-file (work ctx "new.json")) "\n") want) "--out differs from stdout")
+         (chk (equal (read-file (work ctx "kept.json")) "earlier") "--out was written in place")
+         (if (equal (at user 1) "0\n")
+           (skip "output in a read-only directory: root may write there")
+           (and (shell ctx "chmod 555 ro")
+                (refused "output in a read-only directory" (bench ctx nil (append args (list "ro/out.json")))
+                         "cannot write ro/out.json")
+                (chk (equal (read-file (work ctx "ro/out.json")) "earlier") "a failed write changed the output file")
+                (shell ctx "chmod 755 ro")))
+         (pass "--out replaces a file in one step or leaves it alone"))))
+
+;; A file of exactly 64 MiB is read. The faults have one that is a byte larger.
+(def- check-limit ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+  (and (shell ctx "rm -rf own && cp -r dist own && truncate -s 67108864 own/big.css")
+       (expect-report "file of 64 MiB" (bench ctx nil (list "--engine" "./fixed-node" "own"))
+                      (calculated ctx "fixed-node" "own" "-" "-"))
+       (shell ctx "rm -rf own")
+       (pass "a file of exactly 64 MiB is read")))
+
+;; Checks of reading and writing.
+(def- check-files ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let ((want (calculated ctx "fixed-node" "dist" "-" "-")))
+    (and (check-copy ctx want) (check-atomic ctx want) (check-limit ctx))))
+
+;; ---- Changed copies of the benchmark ----
+
+;; Copy the sources called names into the directory to.
+(def- copy-sources ((ctx Ctx) (to str) (names (list str))) -> bool (!fs !fs-ro)
+  (or (null names)
+      (let ((file (cat (car names) ".aln")))
+        (write-file (sh/path-join to file) (read-file (src ctx (cat "bench/playground/" file))))
+        (copy-sources ctx to (cdr names)))))
+
+;; Compile a copy of the benchmark in which old, which must occur once in the source called file, is new. The program
+;; goes to build/name in the stand-in checkout.
+(def- changed-build ((ctx Ctx) (name str) (file str) (old str) (new str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((text (read-file (src ctx (cat "bench/playground/" file)))) (dir (work ctx name)))
+    (sh/mkdir-p dir)
+    (copy-sources ctx dir (cons "run_bench" (pure-modules)))
+    (write-file (sh/path-join dir file) (swap-all text old new 0))
+    (let* ((pos (string-find text old 0))
+           (r (sh/exec-timeout 200 nil
+                (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--file" (sh/path-join dir "run_bench.aln")
+                      "--out-elf" (home ctx (cat "build/" name))) "")))
+      (and (chk (and (fx>= pos 0) (fx< (string-find text old (fx+ pos 1)) 0)) (cat file " must have one " old))
+           (chk (fx= (at r 0) 0) (cat name ": " (at r 1) (at r 2)))))))
+
+;; Engine in the work directory that is a shell script with a child, which sleeps for a minute and has its process
+;; number in name.pid. The script runs the line before first. The child holds no pipe, so nothing waits for it if it survives.
+(def- sleeping-engine ((ctx Ctx) (name str) (before str)) -> bool (!io !fs !exec)
+  (script (work ctx name)
+    (cat before "\nsleep 60 >/dev/null 2>&1 &\necho $! >" (quoted (work ctx (cat name ".pid"))) "\nwait\nexit 1")))
+
+;; Require that the process whose number is in name.pid ends within 5 seconds, and end it if not.
+(def- check-gone ((ctx Ctx) (name str)) -> bool (!io !exec)
+  (shell ctx (cat "pid=$(cat " name ".pid) && i=0 && while kill -0 $pid 2>/dev/null; do i=$((i + 1)); "
+                  "[ $i -lt 50 ] || { kill -9 $pid; echo " name " left its child running >&2; exit 1; }; "
+                  "sleep 0.1; done")))
+
+;; Run the copy of the benchmark whose limit is 2 seconds.
+(def- hang ((ctx Ctx) (engine str)) -> Out !exec
+  (run ctx (home ctx "build/short_limit") (ctx-dir ctx) nil (list "--engine" engine "dist")))
+
+;; With a limit of 2 seconds, a sleeping engine is stopped, together with its child when it is a shell script, and also
+;; when both ignore SIGTERM.
+(def- check-hangs ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (and (changed-build ctx "short_limit" "run_bench.aln" "(def- time-limit () -> str \"600\")"
+                      "(def- time-limit () -> str \"2\")")
+       (script (work ctx "sleeps") "exec sleep 60")
+       (sleeping-engine ctx "wraps" ":")
+       (sleeping-engine ctx "ignores" "trap '' TERM")
+       (refused "sleeping engine" (hang ctx "./sleeps") "timed out after 2 s: ")
+       (refused "sleeping child of an engine" (hang ctx "./wraps") "timed out after 2 s: ")
+       (check-gone ctx "wraps")
+       (refused "engine that ignores SIGTERM" (hang ctx "./ignores") "exit 137 from ")
+       (check-gone ctx "ignores")
+       (chk (null (sys-readdir (work ctx "tmp"))) "a hanging engine left files in TMPDIR")
+       (pass "a hanging engine is stopped with its children")))
+
+;; Require that the copy of the benchmark with a failing control refuses the command line args.
+(def- broken ((ctx Ctx) (args (list str))) -> bool (!io !exec)
+  (refused (cat (car args) " with a failed control") (run ctx (home ctx "build/broken") (ctx-dir ctx) nil args)
+           "[FAIL] run_bench: self-test "))
+
+;; Every mode stops when a control fails: here the median is the smallest time.
+(def- check-controls ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (and (changed-build ctx "broken" "pg_bench_plan.aln" "(fx/ (len times) 2)" "0")
+       (broken ctx (list "--help"))
+       (broken ctx (list "--self-test"))
+       (broken ctx (list "--engine" "./fixed-node" "dist"))
+       (pass "a failed control stops the program in every mode")))
+
+;; ---- Faults ----
+
+;; Run that must fail: a shell command that changes the copy "bad" of the playground, more arguments, and the error.
+(struct Fault (command str) (args (list str)) (want str))
+
+;; Text after each of the ways to spoil the file called name.
+(def- spoiled-files ((names (list str))) -> (list Fault)
+  (if (null names)
+    nil
+    (let* ((file (quoted (cat "bad/" (car names)))) (want (cat "missing or not a regular file: bad/" (car names)))
+           (spoil (lambda ((command str)) -> Fault (make-fault (cat "rm " file command) nil want))))
+      (append (list (spoil "")
+                    (spoil (cat " && mkfifo " file))
+                    (spoil (cat " && ln -s /dev/zero " file))
+                    (spoil (cat " && cp dist/index.html bad/real && ln -s \"$PWD/bad/real\" " file))
+                    (spoil (cat " && mkdir " file)))
+              (spoiled-files (cdr names))))))
+
+;; Faults of the files in the playground.
+(def- file-faults () -> (list Fault)
+  (let ((manifest "bad/packs/manifest.json") (irregular "missing or not a regular file: bad/"))
+    (list (make-fault "rm -r bad" nil "not a directory: bad")
+          (make-fault "mkfifo bad/more.mjs" nil (cat irregular "more.mjs"))
+          (make-fault "truncate -s 67108865 bad/big.css" nil "larger than 64 MiB: bad/big.css")
+          (make-fault "cp imports.wasm bad/alienpic_llm.wasm" nil "alienpic_llm.wasm has 1 unexpected Wasm imports")
+          (make-fault "cp code.wasm bad/alien_touch_vm_dev.wasm" nil "CompileError")
+          (make-fault "echo text >bad/alien_os.wasm" nil "alien_os.wasm: wasm-strict: truncated header")
+          (make-fault "head -c 900 dist/alien_os.wasm >bad/alien_os.wasm" nil
+                      "alien_os.wasm: wasm-strict: malformed section")
+          (make-fault "echo '(' >>bad/playground_engine.mjs" nil "SyntaxError")
+          (make-fault "sed -i 's/funnel/tunnel/' bad/playground_editor.mjs" nil "wh_query_aql failed: no query")
+          (make-fault "printf x >>bad/packs/unused.0a1b.bin" nil "packs/manifest.json: unused has ")
+          (make-fault (cat "echo '{\"packs\":' >" manifest) nil "packs/manifest.json: sjson: ")
+          (make-fault (cat "echo '{\"packs\":[]}' >" manifest) nil "packs must be a non-empty object")
+          (make-fault (cat "sed -i 's/\"unused\"/\"users_dim_200\"/' " manifest) nil "duplicate object key")
+          (make-fault (cat "sed -i 's/\"users_dim_200\"/\"users\"/' " manifest) nil "missing pack users_dim_200")
+          (make-fault (cat "sed -i 's/\"unused.0a1b/\"..\\/unused.0a1b/' " manifest) nil
+                      "unused: file must be a plain file name"))))
+
+;; Faults of the files that options name.
+(def- option-faults () -> (list Fault)
+  (let ((merge (lambda ((name str) (want str)) -> Fault (make-fault "" (list "--merge" name) want)))
+        (irregular "missing or not a regular file: "))
+    (list (merge "absent" (cat irregular "absent"))
+          (merge "fifo" (cat irregular "fifo"))
+          (merge "/dev/zero" (cat irregular "/dev/zero"))
+          (merge "link" (cat irregular "link"))
+          (merge "dist" (cat irregular "dist"))
+          (merge "clock.cjs" "--merge clock.cjs: sjson: ")
+          (merge "twice.json" "--merge twice.json: sjson: duplicate object key")
+          (merge "list.json" "--merge: not a report")
+          (merge "number.json" "--merge: runtime a is not an object with metrics")
+          (merge "negative.json" "--merge: runtime a: compiler_ambc_ms is not a non-negative number: -7")
+          (merge "text.json" "--merge: runtime a: llm_minigpt_tok_per_sec is not a non-negative number: \"NaN\"")
+          (merge "null.json" "--merge: runtime a: os_snapshot_10dom_ms is not a non-negative number: null")
+          (merge "over.json" "--merge over.json: whole number overflows f64 range")
+          (merge "under.json" "--merge under.json: whole number overflows f64 range")
+          (make-fault "" (list "--browser-report" "over.json")
+                      "--browser-report over.json: whole number overflows f64 range")
+          (make-fault "" (list "--browser-report" "under.json")
+                      "--browser-report under.json: whole number overflows f64 range")
+          (make-fault "" (list "--browser-report" "absent") (cat irregular "absent"))
+          (make-fault "" (list "--browser-report" "/dev/zero") (cat irregular "/dev/zero"))
+          (make-fault "" (list "--browser-report" "clock.cjs") "--browser-report clock.cjs: sjson: ")
+          (make-fault "" (list "--out" "fifo") "--out is not a regular file: fifo")
+          (make-fault "" (list "--out" "/dev/null") "--out is not a regular file: /dev/null")
+          (make-fault "" (list "--out" "link") "--out is not a regular file: link")
+          (make-fault "" (list "--out" "dist") "--out is not a regular file: dist")
+          (make-fault "" (list "--out" "dist/index.html/x") "cannot write dist/index.html/x"))))
+
+;; Engines that fail or tamper with their result.
+(def- engine-faults () -> (list Fault)
+  (let ((engine (lambda ((name str) (want str)) -> Fault (make-fault "" (list "--engine" name) want))))
+    (list (engine "./absent" "engine not found: ./absent")
+          (engine "no-such-engine" "engine not found: no-such-engine")
+          (engine "./clock.cjs" "engine not found: ./clock.cjs")
+          (engine "./exits" "broken")
+          (engine "./hangs" "timed out after 600 s: ")
+          (engine "./silent" "missing or not a regular file: ")
+          (engine "./pipes" "missing or not a regular file: ")
+          (engine "./garbles" "engine result: sjson: ")
+          (engine "./negative" "compiler_ambc_ms: engine reported a negative or non-finite time")
+          (engine "./nan" "compiler_ambc_ms: engine reported a negative or non-finite time")
+          (engine "./infinite" "engine result: sjson: number overflows f64 range")
+          (engine "./over" "engine result: whole number overflows f64 range")
+          (engine "./under" "engine result: whole number overflows f64 range")
+          (engine "./untimed" "engine reported no list of times")
+          (engine "./memory" "alien_os.wasm starts with 65536 bytes of memory, but its file says 1048576")
+          (engine "./imports" "alien_os.wasm has 3 unexpected Wasm imports")
+          (engine "./fewer" "compiler_ambc_ms: engine made the wrong number of calls"))))
+
+;; n zeros.
+(def- zeros ((n i64)) -> str (if (fx= n 0) "" (cat "0" (zeros (fx- n 1)))))
+
+;; Engine whose result a sed command changes.
+(def- editing-engine ((ctx Ctx) (name str) (command str)) -> bool (!io !fs !exec)
+  (fixed-engine ctx name (ctx-node ctx) (cat "sed -i '" command "' result.json")))
+
+;; Write the inputs and engines that faults name. An engine's extra lines run in the directory with result.json.
+(def- write-fault-files ((ctx Ctx)) -> bool (!io !fs !exec)
+  (let ((first-time "s/\"elapsed\":\\[[^,]*/\"elapsed\":[") (huge (cat "1" (zeros 350))))
+    (write-file (work ctx "twice.json") "{\"runtimes\":{\"a\":{\"b\":1},\"a\":{\"b\":1}}}")
+    (write-file (work ctx "list.json") "[]")
+    (write-file (work ctx "number.json") "{\"runtimes\":{\"a\":1}}")
+    (write-file (work ctx "negative.json") "{\"runtimes\":{\"a\":{\"compiler_ambc_ms\":-7}}}")
+    (write-file (work ctx "text.json") "{\"runtimes\":{\"a\":{\"llm_minigpt_tok_per_sec\":\"NaN\"}}}")
+    (write-file (work ctx "null.json") "{\"runtimes\":{\"a\":{\"os_snapshot_10dom_ms\":null}}}")
+    (write-file (work ctx "over.json") (cat "{\"runtimes\":{\"a\":{\"x\":" huge "}}}"))
+    (write-file (work ctx "under.json") (cat "{\"runtimes\":{\"a\":{\"x\":-" huge "}}}"))
+    (and (shell ctx "mkfifo fifo && ln -s earlier.json link")
+         (fixed-engine ctx "exits" (ctx-node ctx) "echo broken >&2\nexit 7")
+         (fixed-engine ctx "hangs" (ctx-node ctx) "exit 124")
+         (script (work ctx "silent") "exit 0")
+         (fixed-engine ctx "pipes" (ctx-node ctx) "rm result.json && mkfifo result.json")
+         (fixed-engine ctx "garbles" (ctx-node ctx) "echo x >>result.json")
+         (editing-engine ctx "negative" (cat first-time "-1/"))
+         (editing-engine ctx "nan" (cat first-time "null/"))
+         (editing-engine ctx "infinite" (cat first-time "1e999/"))
+         (editing-engine ctx "over" (cat first-time huge "/"))
+         (editing-engine ctx "under" (cat first-time "-" huge "/"))
+         (editing-engine ctx "untimed" "s/\"elapsed\":\\[\\],//")
+         (editing-engine ctx "memory" "s/\"memory_bytes\":1048576/\"memory_bytes\":65536/")
+         (editing-engine ctx "imports" "s/\"imports\":0/\"imports\":3/")
+         (editing-engine ctx "fewer" "s/\"elapsed\":\\[[^,]*,/\"elapsed\":[/"))))
+
+;; Require that a run failed with exit 1, the error want and no report.
+(def- refused ((label str) (r Out) (want str)) -> bool !io
+  (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (string-eq-at (at r 2) 0 "[FAIL] run_bench: ")
+            (has-text (at r 2) want))
+       (cat label ": wanted '" want "', got exit " (str (at r 0)) ": " (at r 1) (at r 2))))
+
+;; Require that each fault is refused, leaves an earlier output file alone and leaves nothing in TMPDIR.
+(def- run-faults ((ctx Ctx) (fs (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec)
+  (if (null fs)
+    (pass (cat (str n) " faults in files, options and engines are refused"))
+    (let* ((f (car fs)) (args (fault-args f)) (command (if (equal (fault-command f) "") ":" (fault-command f)))
+           (label (cat command " " (string-join args " ")))
+           (engine (if (member "--engine" args) nil (list "--engine" "./fixed-node")))
+           (out (if (member "--out" args) nil (list "--out" "out.json"))))
+      (write-file (work ctx "out.json") "earlier")
+      (and (shell ctx (cat "rm -rf bad && cp -r dist bad && { " command "; }"))
+           (refused label (bench ctx nil (append engine (append out (cons "bad" args)))) (fault-want f))
+           (chk (equal (read-file (work ctx "out.json")) "earlier") (cat label ": wrote a report"))
+           (chk (null (sys-readdir (work ctx "tmp"))) (cat label ": left files in TMPDIR"))
+           (run-faults ctx (cdr fs) (fx+ n 1))))))
+
+;; Wrong answers from the playground, by call, with the error of each.
+(def- answer-faults () -> (list (pair str str))
+  (list (cons "ambc_compile@1" "compiler_ambc_ms: ambc_compile failed rc=-3 with 0 bytes")
+        (cons "ambc_compile@6" "compiler_ambc_ms: ambc_compile failed rc=-3 with 0 bytes")
+        (cons "ambc_compile@2 {\"ok\":\"false\",\"rc\":-3}"
+              "compiler_ambc_ms: ambc_compile failed rc=-3 with 1234 bytes")
+        (cons "ambc_compile@2 {\"ok\":\"true\"}" "compiler_ambc_ms: ambc_compile failed rc=1234 with 1234 bytes")
+        (cons "ambc_compile@2 {\"rc\":-3}" "compiler_ambc_ms: ambc_compile failed rc=-3 with 1234 bytes")
+        (cons "/api/aql@8" "backend_aql_ms: backend aql failed: 500 status: planted")
+        (cons "/p/24@1" "backend_ssr_ms: backend ssr failed: 500")
+        (cons "wh_query_aql@1" "warehouse_40k_funnel_cold_ms: wh_query_aql failed: planted in wh_query_aql")
+        (cons "wh_query_aql@3" "warehouse_40k_cte_window_cold_ms: wh_query_aql failed: planted in wh_query_aql")
+        (cons "wh_query_aql@21" "warehouse_40k_cte_window_ms: wh_query_aql failed: planted in wh_query_aql")
+        (cons "wh_extract_ml_split@1" "wh_extract_ml_split failed: planted")
+        (cons "wh_extract_ml_split@1 {\"train\":[[1,2]]}" "wh_extract_ml_split gave 1 training rows, fewer than 48")
+        (cons "ml_train_step@4" "ml_dcnv2_step48_ms: ml_train_step failed: planted")
+        (cons "llm_generate@1" "llm_minigpt_gen_cold_ms: llm_generate failed: planted")
+        (cons "llm_generate@7" "llm_minigpt_gen_ms: llm_generate failed: planted")
+        (cons "llm_generate@3 {\"gen_tokens\":1234}" "llm_minigpt_gen_ms: llm_generate returned gen_tokens 1234")
+        (cons "llm_generate@1 {\"gen_tokens\":0}" "llm_minigpt_gen_cold_ms: llm_generate returned gen_tokens 0")
+        (cons "snapshot@10" "os_snapshot_10dom_ms: expected 10 OS domains, got 9")))
+
+;; Require that one wrong answer in any warmup or timed call fails the run.
+(def- run-answer-faults ((ctx Ctx) (fs (list (pair str str)))) -> bool (!io !exec)
+  (if (null fs)
+    (pass "one wrong answer in any arm fails the run")
+    (and (refused (car (car fs))
+                  (bench ctx (list (cons "FAULT" (car (car fs)))) (list "--engine" "./fixed-node" "dist"))
+                  (cdr (car fs)))
+         (run-answer-faults ctx (cdr fs)))))
+
+;; Require exit 2, usage on stderr and an empty stdout for each command line.
+(def- check-usage ((ctx Ctx) (args (list (list str)))) -> bool (!io !exec)
+  (if (null args)
+    (pass "bad command lines exit 2")
+    (let ((r (bench ctx nil (car args))))
+      (and (chk (and (fx= (at r 0) 2) (equal (at r 1) "") (has-text (at r 2) "usage: run_bench.aln"))
+                (cat "bad command line accepted: " (string-join (car args) " ")))
+           (check-usage ctx (cdr args))))))
+
+;; Command lines to refuse.
+(def- bad-lines () -> (list (list str))
+  (list (list "--bogus") (list "dist" "--out") (list "dist" "--out=x.json") (list "dist" "--merge" "")
+        (list "dist" "dist") (list "--engine" "node" "--engine" "bun" "dist") (list "") (list "dist" "-x")
+        (list "--self-test" "x") (list "--out" "--bogus" "dist") (list "--merge" "--out" "dist")
+        (list "--browser-report" "--merge" "dist") (list "--engine" "--bogus" "dist") (list "--out" "--" "dist")
+        (list "--help" "--bogus") (list "--bogus" "--help") (list "--help" "--out") (list "dist" "--" "-x")))
+
+;; --help prints the usage and exits 0.
+(def- check-help ((ctx Ctx)) -> bool (!io !exec)
+  (let ((r (bench ctx nil (list "--help"))))
+    (chk (and (fx= (at r 0) 0) (has-text (at r 1) "usage: run_bench.aln") (equal (at r 2) "")) "--help")))
+
+;; ---- Suite ----
+
+;; Checks that need a JavaScript engine.
+(def- check-engines ((ctx Ctx) (dist (? str))) -> bool (!io !fs !fs-ro !exec)
+  (and (check-pure ctx)
+       (write-playground ctx)
+       (check-bridge ctx)
+       (make-home ctx)
+       (check-reports ctx dist)
+       (check-starts ctx)
+       (check-files ctx)
+       (check-hangs ctx)
+       (check-controls ctx)
+       (write-fault-files ctx)
+       (run-faults ctx
+         (append (spoiled-files (list "alien_os.wasm" "index.html" "backend_default.aln" "playground_wasm_rt.mjs"
+                                      "packs/manifest.json" "packs/users_dim_200.0a1b.bin"))
+                 (append (file-faults) (append (option-faults) (engine-faults)))) 0)
+       (run-answer-faults ctx (answer-faults))
+       (check-help ctx)
+       (check-usage ctx (bad-lines))))
+
+;; Run everything.
+(def- suite ((ctx Ctx) (dist (? str))) -> bool (!io !fs !fs-ro !exec)
+  (and (sh/mkdir-p (work ctx "tmp"))
+       (check-builds ctx)
+       (if (equal (ctx-node ctx) "") (skip "all checks with an engine: node not found") (check-engines ctx dist))))
+
+;; Checkout that holds this suite.
+(def- suite-root () -> (? str) (!fs-ro !exec)
+  (let ((file "tests/web/bench_playground_runner_test.aln"))
+    (or (climb (sh/dirname (or (sh/getenv "ALIEN_SCRIPT_PATH") "/")) file) (climb (or (sh/cwd) "/") file))))
+
+;; Exit status 0 when every check passes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (suite-root)) (args (cdr (sys-argv))))
+    (if (null root)
+      (progn (print-err "[FAIL] bench_playground_runner: run from the Alien checkout") 1)
+      (sh/with-temp-dir "bench-playground-runner"
+        (lambda ((tmp str)) -> i64
+          (let* ((dir (or (sh/abs-path tmp) tmp))
+                 (ctx (make-ctx root (sh/path-join dir "run_bench") (or (sh/which "node") "") dir
+                                (sh/path-join dir "it's a checkout"))))
+            (if (suite ctx (if (null args) nil (sh/abs-path (car args))))
+              (progn (print "PASS bench_playground_runner_test") 0)
+              1)))))))

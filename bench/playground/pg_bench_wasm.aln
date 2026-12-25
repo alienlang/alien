@@ -1,0 +1,74 @@
+;;; bench/playground/pg_bench_wasm.aln -- Reads a playground module's imports and initial memory for run_bench.aln.
+;;; Pure (--caps none).
+
+(module pg_bench_wasm
+  (export initial-pages)
+  (import macros)
+  (import result)
+  (import wasm_bin :as wb)
+
+  ;; What the sections seen so far say: initial pages of the memory (-1 before its section) and whether it is exported
+  ;; as "memory".
+  (struct Seen (pages i64) (exported bool))
+
+  ;; Initial size of the exported memory in 64 KiB pages. Imports and a malformed module are errors.
+  (def initial-pages ((name str) (bytes str)) -> (Result i64 str)
+    (match (wb/wasm-validate-envelope bytes nil)
+      ((Err e) (Err (cat name ": " e)))
+      ((Ok n)
+       (match (sections bytes 8 n (make-seen -1 nil))
+         ((Err e) (Err (cat name " " e)))
+         ((Ok seen)
+          (if (and (fx>= (seen-pages seen) 0) (seen-exported seen))
+            (Ok (seen-pages seen))
+            (Err (cat name " exports no memory of its own"))))))))
+
+  ;; Read the sections of a checked envelope from p.
+  (def- sections ((s str) (p i64) (n i64) (seen Seen)) -> (Result Seen str)
+    (if (fx>= p n)
+      (Ok seen)
+      (bind ((size i64) (body i64)) (wb/rd-u32 s (fx+ p 1) n)
+        (let ((end (fx+ body size)))
+          (let-result ((next (section s (byte s p) body end seen)))
+            (sections s end n next))))))
+
+  ;; Read one section. Only imports, memories and exports matter here.
+  (def- section ((s str) (id i64) (body i64) (end i64) (seen Seen)) -> (Result Seen str)
+    (bind ((count i64) (p i64)) (wb/rd-u32 s body end)
+      (cond
+        ((not (or (fx= id 2) (fx= id 5) (fx= id 7))) (Ok seen))
+        ((fx< p 0) (Err (wb/rd-err p "section" body)))
+        ((fx= id 2)
+         (cond ((fx> count 0) (Err (cat "has " (str count) " unexpected Wasm imports")))
+               ((fx= p end) (Ok seen))
+               (t (Err "has bytes after its imports"))))
+        ((fx= id 5) (memory s count p end seen))
+        (t (exports s count p end seen)))))
+
+  ;; Read the memory section, which must hold one memory that is not shared.
+  (def- memory ((s str) (count i64) (p i64) (end i64) (seen Seen)) -> (Result Seen str)
+    (bind ((pages i64) (max i64) (next i64)) (wb/rd-limits-raw s p end)
+      (cond
+        ((not (fx= count 1)) (Err (cat "has " (str count) " memories, expected 1")))
+        ((fx< next 0) (Err (wb/rd-err next "memory limits" p)))
+        ((not (fx= next end)) (Err "has bytes after its memory"))
+        ((fx> pages 65536) (Err "has a memory over 4 GiB"))
+        ((not (or (fx< max 0) (and (fx<= pages max) (fx<= max 65536))))
+         (Err (cat "has a memory of " (str pages) " pages with a maximum of " (str max))))
+        (t (Ok (make-seen pages (seen-exported seen)))))))
+
+  ;; Look for the export "memory" of memory 0 among the next count exports, which must fill the section.
+  (def- exports ((s str) (count i64) (p i64) (end i64) (seen Seen)) -> (Result Seen str)
+    (if (fx= count 0)
+      (if (fx= p end) (Ok seen) (Err "has bytes after its exports"))
+      (bind ((name str) (kind i64)) (wb/rd-name s p end)
+        (if (or (fx< kind 0) (fx>= kind end))
+          (Err (wb/rd-err (if (fx< kind 0) kind -1) "export" p))
+          (bind ((index i64) (next i64)) (wb/rd-u32 s (fx+ kind 1) end)
+            (cond
+              ((fx< next 0) (Err (wb/rd-err next "export" p)))
+              ((fx> (byte s kind) 3) (Err (cat "has an export of unknown kind " (str (byte s kind)))))
+              (t (exports s (fx- count 1) next end
+                          (if (and (equal name "memory") (fx= (byte s kind) 2) (fx= index 0))
+                            (make-seen (seen-pages seen) t)
+                            seen))))))))))

@@ -1,0 +1,148 @@
+;;; bench/playground/pg_bench_report.aln -- JSON report of run_bench.aln.
+;;; Pure (--caps none).
+
+(module pg_bench_report
+  (export Binary make-binary Bundle make-bundle report)
+  (import macros)
+  (import result)
+  (import pg_bench_json :as pj)
+  (import pg_bench_plan :as plan)
+
+  ;; A measured module: file name, size, zlib size and initial memory in pages.
+  (struct Binary (name str) (bytes i64) (gzip i64) (pages i64))
+
+  ;; Sizes of a playground: its modules, the web shell (raw and zlib) and all packs.
+  (struct Bundle (modules (list Binary)) (shell-bytes i64) (shell-gzip i64) (pack-bytes i64))
+
+  ;; Metrics in report order. Times keep the names of their arms.
+  (def- metric-order () -> (list str)
+    (list "compiler_ambc_ms" "compiler_ambc_bytes" "backend_aql_ms" "backend_ssr_ms" "warehouse_40k_funnel_ms"
+          "warehouse_40k_join_ms" "warehouse_40k_cte_window_ms" "warehouse_40k_funnel_cold_ms"
+          "warehouse_40k_join_cold_ms" "warehouse_40k_cte_window_cold_ms" "ml_dcnv2_step48_ms" "llm_minigpt_gen_ms"
+          "llm_minigpt_gen_cold_ms" "llm_minigpt_tokens" "llm_minigpt_tok_per_sec" "os_snapshot_10dom_ms"))
+
+  ;; Flags of build_playground.aln.
+  (def- opt-level () -> str
+    (cat "-O1 --verify-ir --wasm-strip --wasm-min-pages 16 (eager: --wasm-compact --wasm-stack-size 512; "
+         "warehouse/ml: --wasm-compact --wasm-stack-size 256; llm: --wasm-stack-size 256)"))
+
+  ;; ---- Sizes ----
+
+  ;; Memory pages in MiB with 2 digits.
+  (def- mib ((pages i64)) -> pj/Json (pj/fixed (f64/ (f64 pages) 16.0) 2))
+
+  ;; One field per module.
+  (def- binary-fields ((ms (list Binary))) -> pj/Fields
+    (if (null ms)
+      nil
+      (let ((m (car ms)))
+        (cons (cons (binary-name m)
+                    (pj/obj (list (cons "raw_bytes" (pj/int-json (binary-bytes m)))
+                                  (cons "gz9_bytes" (pj/int-json (binary-gzip m)))
+                                  (cons "init_ram_mib" (mib (binary-pages m)))
+                                  (cons "imports" (pj/int-json 0)))))
+              (binary-fields (cdr ms))))))
+
+  ;; Sum of one number per module.
+  (def- total ((ms (list Binary)) (number (fn (Binary) i64 ()))) -> i64
+    (if (null ms) 0 (fx+ (number (car ms)) (total (cdr ms) number))))
+
+  ;; The bundle_sizes object.
+  (def- sizes ((b Bundle)) -> pj/Json
+    (let ((ms (bundle-modules b)))
+      (pj/obj (list (cons "wasm_modules" (pj/obj (binary-fields ms)))
+                    (cons "wasm_total_raw_bytes" (pj/int-json (total ms binary-bytes)))
+                    (cons "wasm_total_gz9_bytes" (pj/int-json (total ms binary-gzip)))
+                    (cons "wasm_total_init_ram_mib" (mib (total ms binary-pages)))
+                    (cons "web_shell_raw_bytes" (pj/int-json (bundle-shell-bytes b)))
+                    (cons "web_shell_gz9_bytes" (pj/int-json (bundle-shell-gzip b)))
+                    (cons "packs_total_bytes" (pj/int-json (bundle-pack-bytes b)))))))
+
+  ;; ---- Runtimes ----
+
+  ;; Timing of the arm that gives metric.
+  (def- timing-of ((ts (list plan/Timing)) (metric str)) -> (Result plan/Timing str)
+    (cond ((null ts) (Err (cat "no arm measured " metric)))
+          ((equal (plan/timing-metric (car ts)) metric) (Ok (car ts)))
+          (t (timing-of (cdr ts) metric))))
+
+  ;; Tokens per second at ms milliseconds, which count as 0.1 at least.
+  (def- token-rate ((tokens i64) (ms f64)) -> pj/Json
+    (pj/fixed (f64/ (f64* (f64 tokens) 1000.0) (if (f64< ms 0.1) 0.1 ms)) 1))
+
+  ;; Value of one metric.
+  (def- metric-value ((ts (list plan/Timing)) (metric str)) -> (Result pj/Json str)
+    (cond
+      ((equal metric "compiler_ambc_bytes")
+       (let-result ((timing (timing-of ts "compiler_ambc_ms"))) (Ok (pj/int-json (plan/timing-sample timing)))))
+      ((equal metric "llm_minigpt_tokens")
+       (let-result ((timing (timing-of ts "llm_minigpt_gen_ms"))) (Ok (pj/int-json (plan/timing-sample timing)))))
+      ((equal metric "llm_minigpt_tok_per_sec")
+       (let-result ((timing (timing-of ts "llm_minigpt_gen_ms")))
+         (Ok (token-rate (plan/timing-sample timing) (or (pj/number-of (plan/timing-ms timing)) 0.0)))))
+      (t (let-result ((timing (timing-of ts metric))) (Ok (plan/timing-ms timing))))))
+
+  ;; Fields for the metrics names, after those in acc.
+  (def- metric-fields ((ts (list plan/Timing)) (names (list str)) (acc pj/Fields)) -> (Result pj/Fields str)
+    (if (null names)
+      (Ok (reverse acc))
+      (let-result ((value (metric-value ts (car names))))
+        (metric-fields ts (cdr names) (cons (cons (car names) value) acc)))))
+
+  ;; Replace the field key in place, or add it at the end.
+  (def- put-field ((fields pj/Fields) (key str) (value pj/Json)) -> pj/Fields
+    (cond ((null fields) (list (cons key value)))
+          ((equal (car (car fields)) key) (cons (cons key value) (cdr fields)))
+          (t (cons (car fields) (put-field (cdr fields) key value)))))
+
+  ;; First runtime that is not an object, or nil.
+  (def- bad-runtime ((fields pj/Fields)) -> (? str)
+    (cond ((null fields) nil)
+          ((null (pj/fields-of (cdr (car fields)))) (car (car fields)))
+          (t (bad-runtime (cdr fields)))))
+
+  ;; First metric of a runtime that is not a number from 0 on, or nil. Fields that this report does not know may hold
+  ;; anything.
+  (def- bad-metric ((fields pj/Fields)) -> (? str)
+    (if (null fields)
+      nil
+      (let ((x (pj/number-of (cdr (car fields)))) (name (car (car fields))))
+        (if (and (member name (metric-order)) (or (null x) (not (pj/finite-p x)) (f64< x 0.0)))
+          (cat name " is not a non-negative number: " (pj/compact (cdr (car fields))))
+          (bad-metric (cdr fields))))))
+
+  ;; First bad metric of a runtime other than engine, whose metrics this run replaces, or nil.
+  (def- bad-kept ((fields pj/Fields) (engine str)) -> (? str)
+    (if (null fields)
+      nil
+      (let* ((name (car (car fields)))
+             (bad (if (equal name engine) nil (bad-metric (pj/fields-of (cdr (car fields)))))))
+        (if (null bad) (bad-kept (cdr fields) engine) (cat name ": " bad)))))
+
+  ;; Runtimes of an earlier report. It may have none.
+  (def- earlier ((report pj/Json) (engine str)) -> (Result pj/Fields str)
+    (match report
+      ((pj/JObj _)
+       (match (pj/field report "runtimes")
+         ((pj/JAtom "null") (Ok nil))
+         ((pj/JObj fields)
+          (let ((bad (bad-runtime fields)) (metric (bad-kept fields engine)))
+            (cond ((not (null bad)) (Err (cat "--merge: runtime " bad " is not an object with metrics")))
+                  ((not (null metric)) (Err (cat "--merge: runtime " metric)))
+                  (t (Ok fields)))))
+         (_ (Err "--merge: runtimes is not an object"))))
+      (_ (Err "--merge: not a report"))))
+
+  ;; Report text. merge is an earlier report whose other runtimes stay, and browser goes in as browser_validation.
+  (def report ((engine str) (b Bundle) (ts (list plan/Timing)) (merge (? pj/Json)) (browser (? pj/Json)))
+      -> (Result str str)
+    (let-result ((metrics (metric-fields ts (metric-order) nil))
+                 (kept (if (null merge) (Ok nil) (earlier merge engine))))
+      (let ((own (pj/obj (cons (cons "runtime" (pj/JStr engine)) metrics))))
+        (Ok (cat (pj/pretty
+                   (pj/obj
+                     (append
+                       (list (cons "schema_version" (pj/int-json 1)) (cons "opt_level" (pj/JStr (opt-level)))
+                             (cons "bundle_sizes" (sizes b)) (cons "runtimes" (pj/obj (put-field kept engine own))))
+                       (if (null browser) nil (list (cons "browser_validation" browser))))))
+                 "\n"))))))

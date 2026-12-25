@@ -201,7 +201,7 @@ Zero-copy holds only **across the main-thread to Worker hop**; the Worker then c
 - NEW `bench/verify/playground/PlaygroundGuardProofs.lean`: 34 Init-only zero-`sorry` Lean 4.36.0 proofs: `wh_guard` bounds (`<= 512` AST nodes, `<= 4,096` dim rows, `sr.rows * rightRowBytes <= 16 MiB`), trap recovery (`opRevokedObjs` & `opRevokedSlots`) vs operator reboot (incl. post-reboot snapshot fault), Wasm32 bounds/disjointness.
   - Exact-byte cache soundness & non-poisoning, `HashStr2` NULL isolation, `PlanFilter` cardinality, `fe_sexpr` depth caps, Star-Join slot disjointness, `ChunkStrDict` load factor, `f32-vec` AD indexing, custom-section stripping.
 - EDIT `tests/web/alienpic_playground_e2e_test.aln`: Groups 1-16 + **Group 17** (500-case PRNG fuzz over AlienDB/AlienDW/ALNM1, Native-vs-Wasm32 oracle, cache invalidation & non-poisoning, `#pg1=`/`#pg1z=` roundtrip/zip-bomb; Node v24 and Bun 1.3.11).
-- NEW `bench/playground/{run_bench.mjs,results.json}` (size, initial RAM, cold+warm latency; Node v24, Bun 1.3.11). EDIT `README.md`, `examples/alienpic/README.md`, `examples/alienpic/playground/README.md`.
+- NEW `bench/playground/{run_bench.aln,run_bench.mjs,results.json}` (size, initial RAM, cold+warm latency; Node v24, Bun 1.3.11). EDIT `README.md`, `examples/alienpic/README.md`, `examples/alienpic/playground/README.md`.
 
 ### 6.2 Byte Budget
 

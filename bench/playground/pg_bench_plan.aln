@@ -1,0 +1,328 @@
+;;; bench/playground/pg_bench_plan.aln -- What run_bench.aln asks the engine to run, and whether the answers are right.
+;;; Pure (--caps none). The job lists the arms in the order in which they run. Each arm warms up, then is timed, and
+;;; every call it makes is checked here.
+
+(module pg_bench_plan
+  (export Arm arm-metric arm-warmup arm-runs
+          arms job-text Timing timing-metric timing-ms timing-sample read-timings read-gzip check-modules engine-label
+          needed-packs)
+  (import macros)
+  (import result)
+  (import pg_bench_input :as in)
+  (import pg_bench_json :as pj)
+
+  ;; How the output of a call is judged: a compiled program, rows of a backend query, a page, rows of a warehouse
+  ;; query, a training split, a training step, generated text or a kernel snapshot.
+  (data Check (Program) (BackendRows) (Page) (Rows) (Split) (Step) (Reply) (Snapshot))
+
+  ;; One arm: the metric it gives (empty for a preparation step), warmup and timed calls, check, and the fields that
+  ;; tell the bridge what to call.
+  (struct Arm (metric str) (warmup i64) (runs i64) (check Check) (what pj/Fields))
+
+  ;; Median time of an arm in milliseconds, rounded to 2 digits, and the number that its first call gave.
+  (struct Timing (metric str) (ms pj/Json) (sample i64))
+
+  ;; ---- Arms ----
+
+  ;; Training rows that a step takes. The split must give at least as many.
+  (def- step-rows () -> i64 48)
+
+  ;; Most tokens that a reply may have.
+  (def- max-tokens () -> i64 32)
+
+  ;; JSON string field.
+  (def- text ((key str) (value str)) -> (pair str pj/Json) (cons key (pj/JStr value)))
+
+  ;; JSON integer field.
+  (def- int-field ((key str) (value i64)) -> (pair str pj/Json) (cons key (pj/int-json value)))
+
+  ;; Wasm caller for the module in file. A large one may keep up to 64 MiB of memory between calls.
+  (def- caller ((label str) (file str) (large bool)) -> (pair str pj/Json)
+    (cons "caller"
+          (pj/obj (list (text "file" file)
+                        (cons "options"
+                              (pj/obj (append (if large
+                                                (list (int-field "maxLinearBytes" 67108864)
+                                                      (int-field "largePayloadThreshold" 50331648))
+                                                nil)
+                                              (list (text "label" label)))))))))
+
+  ;; Request field whose value is known here.
+  (def- known ((key str) (value pj/Json)) -> pj/Json (pj/arr (list (pj/JStr key) (pj/JAtom "null") value)))
+
+  ;; Request field whose value the bridge holds under source.
+  (def- held ((key str) (source str)) -> pj/Json (pj/arr (list (pj/JStr key) (pj/JStr source))))
+
+  ;; Compile the starter app to bytecode.
+  (def- compile-arm () -> Arm
+    (make-arm "compiler_ambc_ms" 1 5 (Program)
+              (list (text "kind" "bytes") (caller "bench_compiler" "alien_touch_compiler.wasm" nil)
+                    (text "name" "ambc_compile") (text "file" "alienpic_live.aln")
+                    (cons "options" (pj/obj (list (int-field "initCap" 65536)
+                                                  (cons "hasErrSentinel" (pj/bool-json t))))))))
+
+  ;; Request to the backend engine.
+  (def- request-arm ((metric str) (check Check) (request pj/Fields)) -> Arm
+    (make-arm metric 1 7 check
+              (list (text "kind" "request") (text "compiler" "alien_touch_compiler.wasm")
+                    (text "backend" "alienpic_backend.wasm") (text "source" "backend_default.aln")
+                    (cons "request" (pj/obj request)))))
+
+  ;; Body of the backend query.
+  (def- aql-body () -> str
+    (pj/compact
+      (pj/obj
+        (list (text "aql" "(query :from posts :select (id author world likes) :order ((desc likes)) :limit 10)")))))
+
+  ;; Call name on a JSON request. report lists the fields of the answer to look at.
+  (def- json-fields ((call (pair str pj/Json)) (name str) (request (list pj/Json)) (report (list str))) -> pj/Fields
+    (list (text "kind" "json") call (text "name" name) (cons "request" (pj/arr request))
+          (cons "report" (pj/strings (append (list "ok" "error") report)))))
+
+  ;; Warehouse caller, shared by all arms that are not cold.
+  (def- warehouse () -> (pair str pj/Json) (caller "bench_wh" "alienpic_warehouse.wasm" t))
+
+  ;; Preset query over 40,000 engagement events. cold names a caller that is made inside the timed call.
+  (def- query-arm ((metric str) (preset str) (cold str)) -> Arm
+    (let ((fields (json-fields (warehouse) "wh_query_aql"
+                               (list (held "users_dim_b64" "pack:users_dim_200")
+                                     (held "account_events_b64" "pack:account_events_10k")
+                                     (held "engagement_events_b64" "pack:engagement_events_40k")
+                                     (held "aql" (cat "preset:" preset)))
+                               (list "rows"))))
+      (if (equal cold "")
+        (make-arm metric 1 5 (Rows) fields)
+        (make-arm metric 0 1 (Rows) (cons (text "cold" cold) fields)))))
+
+  ;; Extract the training rows for the next arm. This is not timed.
+  (def- split-arm () -> Arm
+    (make-arm "" 1 0 (Split)
+              (cons (cons "keep"
+                          (pj/obj (list (text "as" "batch") (text "field" "train") (int-field "count" (step-rows)))))
+                    (json-fields (warehouse) "wh_extract_ml_split"
+                                 (list (held "engagement_events_b64" "pack:engagement_events_1500")
+                                       (known "max_train" (pj/int-json 200)) (known "max_val" (pj/int-json 120)))
+                                 (list "train")))))
+
+  ;; One training step on the rows of the split.
+  (def- step-arm () -> Arm
+    (make-arm "ml_dcnv2_step48_ms" 1 5 (Step)
+              (json-fields (caller "bench_ml" "alienpic_ml.wasm" nil) "ml_train_step"
+                           (list (held "pack_b64" "pack:recsys_pretrained") (held "batch" "batch")
+                                 (known "lr" (pj/JNum 0.05)) (known "optimizer" (pj/JStr "adamw")))
+                           (list "eng_loss"))))
+
+  ;; Generate a reply with the language model.
+  (def- generate-arm ((metric str) (cold str)) -> Arm
+    (let ((fields (cons (cons "options" (pj/obj (list (int-field "initCap" 131072))))
+                        (json-fields (caller "bench_llm" "alienpic_llm.wasm" t) "llm_generate"
+                                     (list (held "pack_b64" "pack:alienpic_agent_llm_q8")
+                                           (known "prompt" (pj/JStr "U: show europa photos\nA: "))
+                                           (known "max_new_tokens" (pj/int-json (max-tokens)))
+                                           (known "temperature" (pj/int-json 0)) (known "seed" (pj/int-json 7)))
+                                     (list "text" "gen_tokens")))))
+      (if (equal cold "")
+        (make-arm metric 1 5 (Reply) fields)
+        (make-arm metric 0 1 (Reply) (cons (text "cold" cold) fields)))))
+
+  ;; File that the kernel boots with.
+  (def- boot-file ((name str) (file str)) -> pj/Json (pj/strings (list (cat "/apps/alienpic/" name) file)))
+
+  ;; Snapshot all kernel domains.
+  (def- snapshot-arm () -> Arm
+    (make-arm "os_snapshot_10dom_ms" 1 9 (Snapshot)
+              (list (text "kind" "snapshot") (text "kernel" "alien_os.wasm")
+                    (cons "files" (pj/arr (list (boot-file "ui.aln" "alienpic_live.aln")
+                                                (boot-file "backend.aln" "backend_default.aln")
+                                                (boot-file "model.aln" "model_default.aln")))))))
+
+  ;; All arms in the order in which they run.
+  (def arms () -> (list Arm)
+    (list (compile-arm)
+          (request-arm "backend_aql_ms" (BackendRows)
+                       (list (text "method" "POST") (text "path" "/api/aql") (text "body" (aql-body))))
+          (request-arm "backend_ssr_ms" (Page) (list (text "method" "GET") (text "path" "/p/24")))
+          (query-arm "warehouse_40k_funnel_cold_ms" "funnel" "wh_cold_f")
+          (query-arm "warehouse_40k_join_cold_ms" "top_users" "wh_cold_j")
+          (query-arm "warehouse_40k_cte_window_cold_ms" "cte_window" "wh_cold_c")
+          (query-arm "warehouse_40k_funnel_ms" "funnel" "")
+          (query-arm "warehouse_40k_join_ms" "top_users" "")
+          (query-arm "warehouse_40k_cte_window_ms" "cte_window" "")
+          (split-arm)
+          (step-arm)
+          (generate-arm "llm_minigpt_gen_cold_ms" "llm_cold")
+          (generate-arm "llm_minigpt_gen_ms" "")
+          (snapshot-arm)))
+
+  ;; Packs that the arms use.
+  (def needed-packs () -> (list str)
+    (list "users_dim_200" "account_events_10k" "engagement_events_40k" "engagement_events_1500" "recsys_pretrained"
+          "alienpic_agent_llm_q8"))
+
+  ;; ---- Job ----
+
+  ;; Arms as the bridge reads them.
+  (def- arm-objects ((as (list Arm))) -> (list pj/Json)
+    (if (null as)
+      nil
+      (cons (pj/obj (append (list (int-field "warmup" (arm-warmup (car as))) (int-field "runs" (arm-runs (car as))))
+                            (arm-what (car as))))
+            (arm-objects (cdr as)))))
+
+  ;; Name and path of each needed pack.
+  (def- pack-pairs ((names (list str)) (packs (list in/Pack)) (acc (list pj/Json))) -> (Result (list pj/Json) str)
+    (if (null names)
+      (Ok (reverse acc))
+      (let-result ((file (in/pack-file-of packs (car names))))
+        (pack-pairs (cdr names) packs (cons (pj/strings (list (car names) (cat "packs/" file))) acc)))))
+
+  ;; Job for the bridge. dist is the directory with the files, and shell names those of the web shell.
+  (def job-text ((dist str) (shell (list str)) (packs (list in/Pack))) -> (Result str str)
+    (let-result ((pairs (pack-pairs (needed-packs) packs nil)))
+      (Ok (pj/compact (pj/obj (list (text "dist" dist) (cons "wasm" (pj/strings (in/wasm-files)))
+                                    (cons "gzip" (pj/strings (append (in/wasm-files) shell)))
+                                    (cons "packs" (pj/arr pairs)) (cons "arms" (pj/arr (arm-objects (arms))))))))))
+
+  ;; ---- Checks of one call ----
+
+  ;; Error text with what the module said, if anything.
+  (def- failed ((what str) (output pj/Json)) -> (Result i64 str)
+    (let ((said (pj/text-of (pj/field output "error")))) (Err (if (equal said "") what (cat what ": " said)))))
+
+  ;; First bytes of a text for a message.
+  (def- excerpt ((s str)) -> str (if (fx> (len s) 300) (cat (sub s 0 300) "...") s))
+
+  ;; True when output says that it is ok and its field key is a non-empty array.
+  (def- has-items ((output pj/Json) (key str)) -> bool
+    (and (pj/true-p (pj/field output "ok")) (not (null (pj/items-of (pj/field output key))))))
+
+  ;; Tokens in a generated reply: at least 1 and at most as many as were asked for.
+  (def- token-count ((output pj/Json)) -> (Result i64 str)
+    (let* ((count (pj/field output "gen_tokens")) (n (pj/integer-of count)))
+      (if (and (fx>= n 1) (fx<= n (max-tokens)))
+        (Ok n)
+        (Err (cat "llm_generate returned gen_tokens " (pj/compact count))))))
+
+  ;; Check a training split.
+  (def- split-rows ((output pj/Json)) -> (Result i64 str)
+    (let ((n (len (pj/items-of (pj/field output "train")))))
+      (if (fx>= n (step-rows))
+        (Ok n)
+        (Err (cat "wh_extract_ml_split gave " (str n) " training rows, fewer than " (str (step-rows)))))))
+
+  ;; True when the field key of output is a finite number.
+  (def- finite-field-p ((output pj/Json) (key str)) -> bool
+    (let ((x (pj/number-of (pj/field output key)))) (and (not (null x)) (pj/finite-p x))))
+
+  ;; Check one output and return the number it stands for. A compiled program's rc is its length.
+  (def- judge ((check Check) (output pj/Json)) -> (Result i64 str)
+    (let ((fine (pj/true-p (pj/field output "ok"))) (body (pj/text-of (pj/field output "body")))
+          (status (pj/integer-of (pj/field output "status"))) (size (pj/integer-of (pj/field output "length"))))
+      (match check
+        ((Program)
+         (if (and fine (fx>= size 1000) (fx= (pj/integer-of (pj/field output "rc")) size))
+           (Ok size)
+           (Err (cat "ambc_compile failed rc=" (pj/compact (pj/field output "rc")) " with " (str size) " bytes"))))
+        ((BackendRows)
+         (match (if (fx= status 200) (pj/parse-json body "answer") (Err "status"))
+           ((Ok answer) (if (has-items answer "rows") (Ok 0) (Err (cat "backend aql failed: " (excerpt body)))))
+           ((Err e) (Err (cat "backend aql failed: " (str status) " " e ": " (excerpt body))))))
+        ((Page)
+         (if (and (fx= status 200) (fx>= (string-find body "<article" 0) 0))
+           (Ok 0)
+           (Err (cat "backend ssr failed: " (str status)))))
+        ((Rows) (if (has-items output "rows") (Ok 0) (failed "wh_query_aql failed" output)))
+        ((Split) (if (has-items output "train") (split-rows output) (failed "wh_extract_ml_split failed" output)))
+        ((Step)
+         (if (and fine (finite-field-p output "eng_loss")) (Ok 0) (failed "ml_train_step failed" output)))
+        ((Reply)
+         (if (and fine (not (equal (pj/text-of (pj/field output "text")) "")))
+           (token-count output)
+           (failed "llm_generate failed" output)))
+        ((Snapshot)
+         (let ((n (len (pj/items-of (pj/field output "domains")))))
+           (if (fx= n 10) (Ok n) (Err (cat "expected 10 OS domains, got " (str n)))))))))
+
+  ;; ---- Result of a job ----
+
+  ;; Check every output and return the number of the first one.
+  (def- judge-all ((check Check) (outputs (list pj/Json))) -> (Result i64 str)
+    (if (null outputs)
+      (Ok 0)
+      (let-result ((first (judge check (car outputs))) (_rest (judge-all check (cdr outputs)))) (Ok first))))
+
+  ;; Insert x into ascending xs.
+  (def- insert ((x f64) (xs (list f64))) -> (list f64)
+    (if (or (null xs) (not (f64< (car xs) x))) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+
+  ;; Elapsed times in ascending order. Anything but a finite number from 0 on is an error.
+  (def- sorted-times ((items (list pj/Json)) (acc (list f64))) -> (Result (list f64) str)
+    (if (null items)
+      (Ok acc)
+      (let ((x (pj/number-of (car items))))
+        (if (or (null x) (not (pj/finite-p x)) (f64< x 0.0))
+          (Err "engine reported a negative or non-finite time")
+          (sorted-times (cdr items) (insert x acc))))))
+
+  ;; Read the result of one arm.
+  (def- read-timing ((a Arm) (result pj/Json)) -> (Result Timing str)
+    (let ((outputs (pj/items-of (pj/field result "outputs"))) (elapsed (pj/items-of (pj/field result "elapsed"))))
+      (cond
+        ((not (pj/array-p (pj/field result "elapsed"))) (Err "engine reported no list of times"))
+        ((or (not (fx= (len elapsed) (arm-runs a))) (not (fx= (len outputs) (fx+ (arm-warmup a) (arm-runs a)))))
+         (Err "engine made the wrong number of calls"))
+        (t (let-result ((sample (judge-all (arm-check a) outputs)) (times (sorted-times elapsed nil)))
+             (Ok (make-timing (arm-metric a)
+                              (if (null times) (pj/int-json 0) (pj/fixed (nth (fx/ (len times) 2) times) 2))
+                              sample)))))))
+
+  ;; Read the results of the arms as in turn.
+  (def- read-each ((as (list Arm)) (results (list pj/Json)) (acc (list Timing))) -> (Result (list Timing) str)
+    (cond
+      ((and (null as) (null results)) (Ok (reverse acc)))
+      ((or (null as) (null results)) (Err "engine returned the wrong number of arms"))
+      (t (match (read-timing (car as) (car results))
+           ((Err e) (Err (if (equal (arm-metric (car as)) "") e (cat (arm-metric (car as)) ": " e))))
+           ((Ok timing) (read-each (cdr as) (cdr results) (cons timing acc)))))))
+
+  ;; Timings of all arms from the bridge's result.
+  (def read-timings ((result pj/Json)) -> (Result (list Timing) str)
+    (read-each (arms) (pj/items-of (pj/field result "arms")) nil))
+
+  ;; zlib sizes of n files.
+  (def read-gzip ((result pj/Json) (n i64)) -> (Result (list i64) str)
+    (let ((sizes (sizes-of (pj/items-of (pj/field result "gzip")))))
+      (if (and (fx= (len sizes) n) (not (member 0 sizes))) (Ok sizes) (Err "engine returned bad gzip sizes"))))
+
+  ;; Positive integers in items, with 0 for anything else.
+  (def- sizes-of ((items (list pj/Json))) -> (list i64)
+    (if (null items)
+      nil
+      (let ((n (pj/integer-of (car items)))) (cons (if (fx> n 0) n 0) (sizes-of (cdr items))))))
+
+  ;; Require that the engine saw no imports and the memory sizes (in pages) that were read from the files.
+  (def check-modules ((result pj/Json) (pages (list i64))) -> (? str)
+    (let ((facts (pj/items-of (pj/field result "wasm"))))
+      (if (fx= (len facts) (len pages)) (module-error (in/wasm-files) facts pages) "engine returned too few modules")))
+
+  ;; First module on which the engine disagrees, or nil.
+  (def- module-error ((names (list str)) (facts (list pj/Json)) (pages (list i64))) -> (? str)
+    (if (or (null names) (null facts) (null pages))
+      nil
+      (let ((imports (pj/integer-of (pj/field (car facts) "imports")))
+            (bytes (pj/integer-of (pj/field (car facts) "memory_bytes"))))
+        (cond
+          ((not (fx= imports 0)) (cat (car names) " has " (str imports) " unexpected Wasm imports"))
+          ((not (fx= bytes (fx* 65536 (car pages))))
+           (cat (car names) " starts with " (str bytes) " bytes of memory, but its file says "
+                (str (fx* 65536 (car pages)))))
+          (t (module-error (cdr names) (cdr facts) (cdr pages)))))))
+
+  ;; Engine label from the versions that the bridge returns. Bun also reports a Node version.
+  (def engine-label ((result pj/Json)) -> (Result str str)
+    (let* ((versions (pj/field result "versions"))
+           (bun (pj/text-of (pj/field versions "bun")))
+           (node (pj/text-of (pj/field versions "node"))))
+      (cond ((not (equal bun "")) (Ok (cat "bun-" bun)))
+            ((not (equal node "")) (Ok (cat "node-v" node)))
+            (t (Err "engine reported neither a Bun nor a Node version"))))))
