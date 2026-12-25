@@ -3840,6 +3840,9 @@
     (vec "PgwireCheckedExtracted" 'extracted-typed "bench/verify/pgwire_checked/PgwireCheckedExtracted.lean"
          "lib/pgwire_checked.aln"
          "@manifest:bench/verify/pgwire_checked/pgwire_roots.txt")
+    (vec "MqttCheckedExtracted" 'extracted-typed "bench/verify/mqtt_checked/MqttCheckedExtracted.lean"
+         "lib/mqtt_checked.aln"
+         "@manifest:bench/verify/mqtt_checked/mqtt_roots.txt")
     (vec "ParquetCheckedExtracted" 'extracted-typed "bench/verify/parquet_checked/ParquetCheckedExtracted.lean"
          "lib/parquet_checked.aln"
          "@manifest:bench/verify/parquet_checked/parquet_roots.txt")
@@ -12336,6 +12339,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict pgwire_checked Init-only allowlist")))
          ((null (member "PgwireCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import PgwireCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "MqttCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "MqttCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict mqtt_checked Init-only allowlist")))
+         ((null (member "MqttCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import MqttCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "ParquetCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))

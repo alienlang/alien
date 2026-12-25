@@ -38,7 +38,7 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
 
 ## 3. Reusable Checked Wire Codecs & Checked-Emitter Proof-Split Pattern
 
-- **Reuse All 49 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
+- **Reuse All 50 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
   PCAP/PCAPNG, RTP/RTCP, Media, Archive, Compression, Audio, Font, Database & Columnar Codecs First:** Before authoring
   any network, wire, web, binary, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, RTP/RTCP, media,
   archive, compression, audio, font, database, or columnar parser/validator, reuse Alien's Lean-4.36.0-extracted checked
@@ -89,6 +89,7 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   - `lib/rtp_rtcp_checked.aln` (`make verify-rtp-rtcp-checked`, [`bench/verify/rtp_rtcp_checked/`](../../bench/verify/rtp_rtcp_checked/))
   - `lib/brotli_checked.aln` (`make verify-brotli-checked`, [`bench/verify/brotli_checked/`](../../bench/verify/brotli_checked/))
   - `lib/tiff_checked.aln` (`make verify-tiff-checked`, [`bench/verify/tiff_checked/`](../../bench/verify/tiff_checked/))
+  - `lib/mqtt_checked.aln` (`make verify-mqtt-checked`, [`bench/verify/mqtt_checked/`](../../bench/verify/mqtt_checked/))
   - `lib/parquet_checked.aln` (`make verify-parquet-checked`, [`bench/verify/parquet_checked/`](../../bench/verify/parquet_checked/))
   - `lib/ebml_checked.aln` (`make verify-ebml-checked`, [`bench/verify/ebml_checked/`](../../bench/verify/ebml_checked/))
   - `lib/pgwire_checked.aln` (`make verify-pgwire-checked`, [`bench/verify/pgwire_checked/`](../../bench/verify/pgwire_checked/)). Choose the PostgreSQL direction explicitly; only a zero status accepts the complete span.

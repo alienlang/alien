@@ -621,13 +621,13 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**420** Lean 4 proof files prove **16,012 public / 22,749 total deduplicated theorems** with
+**422** Lean 4 proof files prove **16,068 public / 22,809 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 145
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 146
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -640,7 +640,7 @@ promotion into `.github/workflows/multi-target.yml`).
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/PostgreSQL
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/PostgreSQL/MQTT
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -658,7 +658,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-pgwire-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-pgwire-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -3665,6 +3665,38 @@ promotion into `.github/workflows/multi-target.yml`).
     Each of 188 single-site production mutations must fail a named runtime assertion and
     its designated Lean theorem with exit code 1.
     Clean-room checked-codec methodology inspired by [Rattle](https://github.com/anthropics/rattle).
+- **Checked OASIS MQTT 3.1.1 and 5.0 binary streams:**
+  - **Directory / Files:** [`bench/verify/mqtt_checked/`](../bench/verify/mqtt_checked/) (`MqttCheckedExtracted`, `MqttCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 56
+  - **Total Theorems:** 60
+  - **Make Target / Notes:** `make verify-mqtt-checked MQTT_MUTANT_JOBS=2` checks all 76 typed
+    roots of [`lib/mqtt_checked.aln`](../lib/mqtt_checked.aln), 10 generated fuel bounds,
+    11 representation bridges and 35 public companion theorems (39 including private helpers).
+    These include the 65,535-byte scan budget for plain, UTF-8-checked topics, symbolic frame
+    layouts at size boundaries, dirty-vector rollback, exact errors, encoder limits and both versions of
+    PUBACK and PUBREL for every legal packet identifier. A nonempty encoder result represents
+    success; invalid fields produce an empty vector. This is not a proof of broker behavior.
+  - Pass `mqtt-validate-into` a byte vector, start and exclusive end, policy mask, byte, packet,
+    topic-filter and property limits, then an eight-slot `mqtt-meta-new` result. Set bit 0 for v5;
+    bits 1 through 4 forbid Wills, retention, multi-level filters and AUTH respectively. All count
+    caps are stream-wide. Slot 0 is the status. On failure, slots 1 through 7 describe the accepted
+    prefix: packets, bytes, last type, QoS, identifier, properties and filters. A malformed property
+    returns `-8`; a property count limit returns `-10`. The validator rejects C0/C1 controls.
+  - MQTT 3.1.1 requires Clean Session for an empty Client Identifier. MQTT 5 permits an empty
+    identifier with either Clean Start value. A v5 PUBLISH may omit the Topic Name only with
+    a nonzero Topic Alias in that packet (section 3.3.2.3.4). Without it an empty name returns
+    `-7`. Alias mappings and negotiated maxima belong to the session, not this wire check.
+  - The abbreviated v5 AUTH (`f000`) implies success. Every explicit AUTH header requires
+    Authentication Method, as does Authentication Data in CONNECT or CONNACK. DISCONNECT does
+    not accept CONNACK's `0x8C` (Bad authentication method). Payload bytes remain opaque.
+  - The [mutation gate](../bench/verify/mqtt_checked/test-mqtt-mutants.aln) requires both a runtime
+    test failure and a direct Lean error in the pinned theorem for each of 153 production edits.
+    Independent guard proofs use their extracted dependency closure; packet proofs use the full
+    manifest. Resource errors, placeholders, unrelated spans and abnormal exits never count.
+    The [fuzzer](../bench/verify/mqtt_checked/fuzz-mqtt.aln) checks 500,000 generated cases in
+    35 scenarios and 10,000 random byte spans. Clean-room verification methodology inspired by
+    [anthropics/rattle](https://github.com/anthropics/rattle).
 - **Checked Apache Parquet (PAR1) footer, page headers and minimal encoder:**
   - **Directory / Files:** [`bench/verify/parquet_checked/`](../bench/verify/parquet_checked/) (`ParquetCheckedExtracted`, `ParquetCheckedProof`)
   - **Files:** 2
@@ -3877,9 +3909,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **420**
-  - **Public Theorems:** **16,012**
-  - **Total Theorems:** **22,749**
+  - **Files:** **422**
+  - **Public Theorems:** **16,068**
+  - **Total Theorems:** **22,809**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
