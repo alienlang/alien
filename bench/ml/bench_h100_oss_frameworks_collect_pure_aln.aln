@@ -120,7 +120,7 @@
                ((fx< pi 0) (and (dotted-num-loop v 0 (len v) nil nil) (oss-release-ok? v "" lbl)))
                ((not allow-cu) nil)
                (t (let ((b (sub v 0 pi)) (tg (sub v (fx+ pi 1) (len v))))
-                    (and (dotted-num-loop b 0 (len b) nil nil) (oss-release-ok? b tg lbl)))))))
+                    (and (fx> (len tg) 0) (dotted-num-loop b 0 (len b) nil nil) (oss-release-ok? b tg lbl)))))))
     (req! ok (cat "non-OSS or unapproved version string in " lbl ": " v))))
 
 ;; Rejects empty paths or path-traversal characters in manifest basenames.
@@ -406,6 +406,7 @@
                           "bench/ml/cuda_h100_oss_fw_turbo_ptx.aln"
                           "bench/ml/cuda_h100_oss_fw_decode_ptx.aln"
                           "bench/ml/cuda_h100_oss_fw_fa3_v2_ptx.aln"
+                          "bench/ml/cuda_h100_oss_fw_b3_ptx.aln"
                           "bench/ml/cuda_h100_oss_fw_ptx.aln"
                           "bench/ml/bench_h100_oss_frameworks_pure_aln.aln"
                           riv-rel))
@@ -553,7 +554,7 @@
 ;; Returns canonical sm_90a use-lt boolean matching resolve-use-lt in bench_h100_oss_frameworks_pure_aln.aln.
 (def- expected-use-lt-sm90 ((prec str) (m i64) (d i64)) -> bool
   (cond
-    ((equal prec "bf16") (not (and (fx= m 1) (fx>= d 3072))))
+    ((equal prec "bf16") (not (fx= m 1)))
     ((equal prec "w4a16") (not (or (fx<= m 8) (and (fx= m 32) (not (fx= d 3072))) (and (fx= m 128) (fx>= d 4096)))))
     (t (not (or (fx<= m 8) (and (fx= m 32) (fx>= d 4096)) (and (fx= m 128) (fx>= d 4096)))))))
 
@@ -564,10 +565,11 @@
         (t "pure_alien_dequant_cublaslt")))
 
 ;; Returns exact canonical Pure-Alien attention backend for (arch, cell).
-(def- expected-attn-backend ((arch str) (cname str)) -> str
+(def- expected-attn-backend ((arch str) (mname str) (cname str)) -> str
   (cond
-    ((or (equal cname "b1") (equal cname "b8")) "pure_alien_flash_decode_fast")
-    ((equal cname "b32") "pure_alien_flash_decode_gqa_v2")
+    ((equal cname "b1") "pure_alien_flash_decode_fast")
+    ((or (equal cname "b8") (equal cname "b32")) "pure_alien_flash_decode_tc_gqa")
+    ((and (or (equal arch "sm_90") (equal arch "sm_90a")) (or (equal mname "llama3_3b") (equal mname "llama3_8b")) (equal cname "s512")) "pure_alien_flash_prefill_bc128_wgmma")
     ((or (equal arch "sm_90") (equal arch "sm_90a")) "pure_alien_flash_prefill_rope64_wgmma")
     (t "pure_alien_flash_prefill_br32_br64")))
 
@@ -593,7 +595,7 @@
          (got-lt (sj/json-true-p raw-lt))
          (exp-lt (expected-use-lt-sm90 prec toks d))
          (exp-gemm (expected-gemm-backend prec exp-lt))
-         (exp-attn (expected-attn-backend arch cname))
+         (exp-attn (expected-attn-backend arch mname cname))
          (exp-pol (expected-lt-policy exp-lt prec toks))
          (raw-prep (get aj "lt_prep_caches"))
          (_prb (req! (sj/json-bool-p raw-prep) (cat ctx ": lt_prep_caches must be a JSON boolean")))

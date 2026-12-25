@@ -738,23 +738,23 @@
                                 (list (cg/c-stv 'shared 'u32 4 (cg/c-var 'u32 "_vsm") (list z z z z))))))))))
       (if is128 (list (mk 0) (mk 1) (mk 2) (mk 3) (mk 4) (mk 5) (mk 6) (mk 7)) (list (mk 0) (mk 1) (mk 2) (mk 3)))))
 
-  ;; Scales S[0..31] by sc_l2 and updates row max (mt0, mt1).
+  ;; Applies exact power-of-two pre_sc (0.5 if sc_l2 <= 0.5 else 1.0) and causal mask to S[0..31]; updates row max (mt0, mt1).
   (def- fa3-v2-mask-max-loop ((masked-p bool) (nt i64) (acc (list any))) -> (list any)
     (if (fx>= nt 8) (reverse acc)
       (let* ((b (fx* nt 4)) (ninf (cg/c-bitcast 'f32 'u32 (u32l 4286578688)))
              (k0-e (p64add (cg/c-var 'u64 "kb_u") (p64add (u64l (fx* nt 8)) (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'shl (cg/c-var 'u32 "th") (u32l 1))))))
              (k1-e (p64add k0-e (u64l 1)))
              (upd (lambda ((idx i64) (mr str) (ke any) (mt str))
-                    (list
-                      (cg/c-let "_v" 'f32
-                                (if masked-p
-                                  (cg/c-select 'f32
-                                               (cg/c-binop 'bool 'bit-and (cg/c-cmp 'le 'u64 ke (cg/c-var 'u64 mr)) (cg/c-cmp 'lt 'u64 ke (cg/c-var 'u64 "s_u64")))
-                                               (cg/c-binop 'f32 'mul (cg/c-ra-get 'f32 "sa" idx) (cg/c-var 'f32 "sc_l2"))
-                                               ninf)
-                                  (cg/c-binop 'f32 'mul (cg/c-ra-get 'f32 "sa" idx) (cg/c-var 'f32 "sc_l2"))))
-                      (cg/c-ra-set "sa" 'f32 idx (cg/c-var 'f32 "_v"))
-                      (cg/c-set mt 'f32 (cg/c-binop 'f32 'max (cg/c-var 'f32 mt) (cg/c-var 'f32 "_v")))))))
+                    (let ((sv (cg/c-binop 'f32 'mul (cg/c-ra-get 'f32 "sa" idx) (cg/c-var 'f32 "pre_sc"))))
+                      (list
+                        (cg/c-let "_v" 'f32
+                                  (if masked-p
+                                    (cg/c-select 'f32
+                                                 (cg/c-binop 'bool 'bit-and (cg/c-cmp 'le 'u64 ke (cg/c-var 'u64 mr)) (cg/c-cmp 'lt 'u64 ke (cg/c-var 'u64 "s_u64")))
+                                                 sv ninf)
+                                    sv))
+                        (cg/c-ra-set "sa" 'f32 idx (cg/c-var 'f32 "_v"))
+                        (cg/c-set mt 'f32 (cg/c-binop 'f32 'max (cg/c-var 'f32 mt) (cg/c-var 'f32 "_v"))))))))
         (fa3-v2-mask-max-loop masked-p (fx+ nt 1)
                               (cons (cg/c-seq (append (upd b "mr0" k0-e "mt0") (upd (fx+ b 1) "mr0" k1-e "mt0")
                                                       (upd (fx+ b 2) "mr1" k0-e "mt1") (upd (fx+ b 3) "mr1" k1-e "mt1")))
@@ -773,9 +773,9 @@
                                (if masked-p
                                  (cg/c-select 'f32
                                               (cg/c-binop 'bool 'bit-and (cg/c-cmp 'le 'u64 ke (cg/c-var 'u64 mr)) (cg/c-cmp 'lt 'u64 ke (cg/c-var 'u64 "s_u64")))
-                                              (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'sub (cg/c-ra-get 'f32 "sa" idx) (cg/c-var 'f32 mn)))
+                                              (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'sub (cg/c-ra-get 'f32 "sa" idx) (cg/c-var 'f32 mn)) (cg/c-var 'f32 "post_sc")))
                                               (f32l 0.0))
-                                 (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'sub (cg/c-ra-get 'f32 "sa" idx) (cg/c-var 'f32 mn)))))
+                                 (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'sub (cg/c-ra-get 'f32 "sa" idx) (cg/c-var 'f32 mn)) (cg/c-var 'f32 "post_sc")))))
                      (cg/c-set lt 'f32 (cg/c-binop 'f32 'add (cg/c-var 'f32 lt) (cg/c-var 'f32 dst))))))
              (blk (cg/c-seq
                     (append
@@ -829,6 +829,7 @@
             (cg/c-pred-trap (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-smem-base "sm_fa2") (u32l 1023)) (u32l 0)))
             (cg/c-pred-trap (cg/c-cmp 'ne 's32 (cg/c-var 's32 "Dh") (s32l dh)))
             (cg/c-pred-trap (cg/c-cmp 'ne 's32 (cg/c-binop 's32 'rem (cg/c-var 's32 "Hq") (cg/c-var 's32 "Hkv")) (s32l 0)))
+            (cg/c-pred-trap (cg/c-cmp 'ge 'u32 (cg/c-binop 'u32 'sub (cg/c-bitcast 'u32 'f32 (cg/c-var 'f32 "scale")) (u32l 1)) (u32l 2133946903)))
             (cg/c-let "s_u64" 'u64 (cg/c-cast 'u64 's32 (cg/c-var 's32 "S")))
             (cg/c-let "_qdim" 'u64 (cg/c-binop 'u64 'mul (cg/c-cast 'u64 's32 (cg/c-var 's32 "Hq")) (u64l dh)))
             (cg/c-let "_kvdim" 'u64 (cg/c-binop 'u64 'mul (cg/c-cast 'u64 's32 (cg/c-var 's32 "Hkv")) (u64l dh)))
@@ -897,6 +898,9 @@
               (cg/c-let "kh_off" 'u64 (p64add (cg/c-var 'u64 "_qdim") (cg/c-binop 'u64 'mul (cg/c-var 'u64 "hkv_u") (u64l dh))))
               (cg/c-let "vh_off" 'u64 (p64add (cg/c-var 'u64 "kh_off") (cg/c-var 'u64 "_kvdim")))
               (cg/c-let "sc_l2" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "scale") (f32l 1.4426950408889634)))
+              (cg/c-let "sm_sc" 'bool (cg/c-cmp 'le 'f32 (cg/c-var 'f32 "sc_l2") (f32l 0.5)))
+              (cg/c-let "pre_sc" 'f32 (cg/c-select 'f32 (cg/c-var 'bool "sm_sc") (f32l 0.5) (f32l 1.0)))
+              (cg/c-let "post_sc" 'f32 (cg/c-select 'f32 (cg/c-var 'bool "sm_sc") (cg/c-binop 'f32 'mul (f32l 2.0) (cg/c-var 'f32 "sc_l2")) (cg/c-var 'f32 "sc_l2")))
               (cg/c-let "sm_q" 'u32 (cg/c-smem-base "sm_fa2"))
               (cg/c-let "sm_k0" 'u32 (uadd (cg/c-var 'u32 "sm_q") (u32l tsz)))
               (cg/c-let "sm_k1" 'u32 (uadd (cg/c-var 'u32 "sm_k0") (u32l tsz)))
@@ -955,8 +959,8 @@
                     (cg/c-set "mt1" 'f32 (cg/c-binop 'f32 'max (cg/c-var 'f32 "mt1") (cg/c-shfl 'f32 'bfly (cg/c-var 'f32 "mt1") (u32l 1) cl fm)))
                     (cg/c-let "mn0" 'f32 (cg/c-binop 'f32 'max (cg/c-var 'f32 "m0") (cg/c-var 'f32 "mt0")))
                     (cg/c-let "mn1" 'f32 (cg/c-binop 'f32 'max (cg/c-var 'f32 "m1") (cg/c-var 'f32 "mt1")))
-                    (cg/c-let "al0" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (cg/c-var 'f32 "l0") (f32l 0.0)) (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'sub (cg/c-var 'f32 "m0") (cg/c-var 'f32 "mn0"))) (f32l 0.0)))
-                    (cg/c-let "al1" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (cg/c-var 'f32 "l1") (f32l 0.0)) (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'sub (cg/c-var 'f32 "m1") (cg/c-var 'f32 "mn1"))) (f32l 0.0)))
+                    (cg/c-let "al0" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (cg/c-var 'f32 "l0") (f32l 0.0)) (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'sub (cg/c-var 'f32 "m0") (cg/c-var 'f32 "mn0")) (cg/c-var 'f32 "post_sc"))) (f32l 0.0)))
+                    (cg/c-let "al1" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (cg/c-var 'f32 "l1") (f32l 0.0)) (cg/c-math 'ex2-ftz (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'sub (cg/c-var 'f32 "m1") (cg/c-var 'f32 "mn1")) (cg/c-var 'f32 "post_sc"))) (f32l 0.0)))
                     (cg/c-let "lt0" 'f32 (f32l 0.0)) (cg/c-let "lt1" 'f32 (f32l 0.0))
                     (cg/c-if (cg/c-var 'bool "is_full") (fa3-v2-exp-pack-loop nil 0 nil) (fa3-v2-exp-pack-loop t 0 nil))
                     (cg/c-set "lt0" 'f32 (cg/c-binop 'f32 'add (cg/c-var 'f32 "lt0") (cg/c-shfl 'f32 'bfly (cg/c-var 'f32 "lt0") (u32l 2) cl fm)))
@@ -966,7 +970,10 @@
                     (cg/c-set "l0" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "l0") (cg/c-var 'f32 "al0") (cg/c-var 'f32 "lt0")))
                     (cg/c-set "l1" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "l1") (cg/c-var 'f32 "al1") (cg/c-var 'f32 "lt1")))
                     (cg/c-set "m0" 'f32 (cg/c-var 'f32 "mn0")) (cg/c-set "m1" 'f32 (cg/c-var 'f32 "mn1"))
-                    (cg/c-if (cg/c-cmp 'gt 'u64 (cg/c-var 'u64 "kb_u") (u64l 0)) (fa3-v2-rescale-loop 0 n-tiles nil) nil)
+                    (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'gt 'u64 (cg/c-var 'u64 "kb_u") (u64l 0))
+                               (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'f32 (cg/c-var 'f32 "al0") (f32l 1.0))
+                                                         (cg/c-cmp 'lt 'f32 (cg/c-var 'f32 "al1") (f32l 1.0))))
+                      (fa3-v2-rescale-loop 0 n-tiles nil) nil)
                     (cg/c-wgmma-sync 'fence 0)
                     (pv-step 0) (pv-step 1) (pv-step 2) (pv-step 3)
                     (cg/c-wgmma-sync 'commit 0) (cg/c-wgmma-sync 'wait 0)

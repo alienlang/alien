@@ -170,7 +170,7 @@
     ((equal mode "auto")
      (cond
        ((not (s/starts-with arch "sm_9")) nil)
-       ((equal prec "bf16") (not (and (fx= m 1) (fx>= d 3072))))
+       ((equal prec "bf16") (not (fx= m 1)))
        ((equal prec "w4a16") (not (or (fx<= m 8) (and (fx= m 32) (not (fx= d 3072))) (and (fx= m 128) (fx>= d 4096)))))
        (t (not (or (fx<= m 8) (and (fx= m 32) (fx>= d 4096)) (and (fx= m 128) (fx>= d 4096)))))))
     (t (error (cat "unknown --use-lt value (expected auto|0|1): " mode)))))
@@ -465,6 +465,8 @@
   (dec-w8-nr i64) (dec-w8-r i64) (dec-w8-sk i64) (dec-w8-sw i64)
   (dec-w4-nr i64) (dec-w4-r i64) (dec-w4-sk i64) (dec-w4-sw i64)
   (sw-fast i64) (sw-pair-fast i64) (sum4-add-rms i64) (fdec-gqa-v2-d64 i64) (fdec-gqa-v2-d128 i64) (fa3-rope-d64 i64) (fa3-rope-d128 i64)
+  ;; Wave B3 kernels: Tensor-Core GQA FlashDecode d64/d128, sm_90a 4-stage BF16 SwiGLU WGMMA (BN=32/64), sm_90a Bc=128 FA3 d128
+  (fdec-tc-d64 i64) (fdec-tc-d128 i64) (dec-bf64-sw i64) (dec-bf128-sw i64) (fa3-bc128-d128 i64)
   (wa-sha str) (wb-sha str) (is-sm90 bool))
 
 ;; Emits, verifies, and loads all Wave A + Wave B per-entry PTX slices onto sess.
@@ -538,6 +540,11 @@
       (lb0 "k_flash_decode_gqa_v2_d64_bf16" 256) (lb0 "k_flash_decode_gqa_v2_d128_bf16" 256)
       (if is90 (lbs "k_flash_prefill_rope64_wgmma_d64_bf16" 128 40960) 0)
       (if is90 (lbs "k_flash_prefill_rope64_wgmma_d128_bf16" 128 81920) 0)
+      (lb0 "k_flash_decode_tc_gqa_d64_bf16" 128)
+      (lb0 "k_flash_decode_tc_gqa_d128_bf16" 128)
+      (if is90 (lbs "k_dec_bf16_m64n64_swiglu_bf16" 128 65536) 0)
+      (if is90 (lbs "k_dec_bf16_m64n128_swiglu_bf16" 128 98304) 0)
+      (if is90 (lbs "k_flash_prefill_bc128_wgmma_d128_bf16" 128 81920) 0)
       (sha256-str! pa) (sha256-str! pb) is90)))
 
 ;; ---------------------------------------------------------------------------
@@ -647,8 +654,7 @@
                                               (list (list "r" "u8" wq) (list "r" "bf16" sc) (list "w" "bf16" w-deq)
                                                     (list "s" "i32" n) (list "s" "i32" k))))
        (if has-r
-         (progn (m! "w8-lt" (lt/lt-gemm! sess x w-deq proj-tmp m n k nil t))
-                (add-res! sess ks proj-tmp res-h y (fx* m n)))
+         (progn (m! "w8-lt-acc" (lt/lt-gemm-acc! sess x w-deq res-h y m n k nil t)) 0)
          (progn (m! "w8-lt" (lt/lt-gemm! sess x w-deq y m n k nil t)) 0))))))
 
 ;; Launches BF16 linear projection (when use-lt=t uses cuBLASLt; else Pure-Alien GEMV/TC/WGMMA).
@@ -734,8 +740,7 @@
                                               (list (list "r" "u32" wq) (list "r" "bf16" sc) (list "w" "bf16" w-deq)
                                                     (list "s" "i32" n) (list "s" "i32" k))))
        (if has-r
-         (progn (m! "w4-lt" (lt/lt-gemm! sess x w-deq proj-tmp m n k nil t))
-                (add-res! sess ks proj-tmp res-h y (fx* m n)))
+         (progn (m! "w4-lt-acc" (lt/lt-gemm-acc! sess x w-deq res-h y m n k nil t)) 0)
          (progn (m! "w4-lt" (lt/lt-gemm! sess x w-deq y m n k nil t)) 0))))))
 
 ;; ---------------------------------------------------------------------------
@@ -875,6 +880,21 @@
                             (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 64)
                             (list "s" "i32" 128) (list "s" "i32" 37) (list "s" "f32" 0.08838834764831845))))
     (save-bin! sess o128 (cat out-dir "/fdec_gqa_v2_d128.bin"))
+    (let ((otc64 (alloc-z! sess "bf16" (fx* 2 (fx* 8 64))))
+          (otc128 (alloc-z! sess "bf16" (fx* 2 (fx* 6 128)))))
+      (m! "fd-tc-64" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d64 ks) '(4) '(128) 0 nil
+                       (list (list "r" "bf16" qkv64) (list "r" "f32" cs64) (list "r" "f32" sn64)
+                             (list "r" "bf16" kc64) (list "r" "bf16" vc64) (list "w" "bf16" otc64)
+                             (list "s" "i32" 2) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 64)
+                             (list "s" "i32" 64) (list "s" "i32" 37) (list "s" "f32" 0.125))))
+      (save-bin! sess otc64 (cat out-dir "/fdec_tc_gqa_d64.bin"))
+      (m! "fd-tc-128" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d128 ks) '(4) '(128) 0 nil
+                        (list (list "r" "bf16" qkv128) (list "r" "f32" cs128) (list "r" "f32" sn128)
+                              (list "r" "bf16" kc128) (list "r" "bf16" vc128) (list "w" "bf16" otc128)
+                              (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 64)
+                              (list "s" "i32" 128) (list "s" "i32" 37) (list "s" "f32" 0.08838834764831845))))
+      (save-bin! sess otc128 (cat out-dir "/fdec_tc_gqa_d128.bin"))
+      (free-list! sess (list otc64 otc128)))
     (m! "w4-b8sw" (rt/rt-kernel-launch-smem sess (wbkernels-w4-bm8-sw ks) '(16) '(128) 0 nil
                     (list (list "r" "bf16" xwg) (list "r" "u32" wq4) (list "r" "bf16" sc4) (list "w" "bf16" y8s)
                           (list "s" "i32" 8) (list "s" "i32" 128) (list "s" "i32" 512))))
@@ -929,6 +949,30 @@
                           (list (list "r" "bf16" fq64) (list "r" "f32" cs64) (list "r" "f32" sn64) (list "w" "bf16" fo96)
                                 (list "s" "i32" 96) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 64) (list "s" "f32" 0.125))))
           (save-bin! sess fo96 (cat out-dir "/fa3_r64_d64_s96.bin"))
+          (let* ((wbf (load-bin! sess (cat fix-dir "/bf_wg_w.bin") "bf16" (fx* 256 512)))
+                 (bcq (load-bin! sess (cat fix-dir "/fa_q_d128.bin") "bf16" (fx* 128 (fx* 6 128))))
+                 (bck (load-bin! sess (cat fix-dir "/fa_k_d128.bin") "bf16" (fx* 128 (fx* 2 128))))
+                 (bcv (load-bin! sess (cat fix-dir "/fa_v_d128.bin") "bf16" (fx* 128 (fx* 2 128))))
+                 (ybf64 (alloc-z! sess "bf16" (fx* 32 128)))
+                 (ybf128 (alloc-z! sess "bf16" (fx* 32 128)))
+                 (bco (alloc-z! sess "bf16" (fx* 128 (fx* 6 128))))
+                 (bco96 (alloc-z! sess "bf16" (fx* 96 (fx* 6 128)))))
+            (m! "dbf64-sw" (rt/rt-kernel-launch-smem sess (wbkernels-dec-bf64-sw ks) '(4) '(128) 65536 nil
+                           (list (list "r" "bf16" xwg) (list "r" "bf16" wbf) (list "w" "bf16" ybf64) (list "s" "i32" 32) (list "s" "i32" 128) (list "s" "i32" 512))))
+            (save-bin! sess ybf64 (cat out-dir "/dec_bf64_sw.bin"))
+            (m! "dbf128-sw" (rt/rt-kernel-launch-smem sess (wbkernels-dec-bf128-sw ks) '(2) '(128) 98304 nil
+                            (list (list "r" "bf16" xwg) (list "r" "bf16" wbf) (list "w" "bf16" ybf128) (list "s" "i32" 32) (list "s" "i32" 128) (list "s" "i32" 512))))
+            (save-bin! sess ybf128 (cat out-dir "/dec_bf128_sw.bin"))
+            ;; Verify k_flash_prefill_bc128_wgmma_d128_bf16 on S=128 and tail S=96 against float64 reference
+            (m! "fbc128-128" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) '(6 2) '(128) 81920 nil
+                             (list (list "r" "bf16" bcq) (list "r" "bf16" bck) (list "r" "bf16" bcv) (list "w" "bf16" bco)
+                                   (list "s" "i32" 128) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" 0.08838834764831845))))
+            (save-bin! sess bco (cat out-dir "/fa3_bc128_d128.bin"))
+            (m! "fbc128-96" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) '(6 2) '(128) 81920 nil
+                            (list (list "r" "bf16" bcq) (list "r" "bf16" bck) (list "r" "bf16" bcv) (list "w" "bf16" bco96)
+                                  (list "s" "i32" 96) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" 0.08838834764831845))))
+            (save-bin! sess bco96 (cat out-dir "/fa3_bc128_d128_s96.bin"))
+            (free-list! sess (list wbf bcq bck bcv ybf64 ybf128 bco bco96)))
           (free-list! sess (list y20 p20 fo96)))
         (free-list! sess (list y32 ysw p32 fq64 fo64 fq128 fo128)))
       nil)
@@ -990,9 +1034,11 @@
     (m! "sw-e" (rt/rt-kernel-launch-smem sess (wbkernels-sw-fast ks) '(1 4) '(256) 0 nil
                  (list (list "r" "bf16" eg) (list "w" "bf16" eo) (list "s" "i32" 4) (list "s" "i32" 1024))))
     (save-bin! sess eo (cat out-dir "/sw_fast_ext.bin"))
-    (m! "sw-pe" (rt/rt-kernel-launch-smem sess (wbkernels-sw-pair-fast ks) '(2) '(256) 0 nil
-                  (list (list "r" "bf16" epg) (list "r" "bf16" epu) (list "w" "bf16" eo) (list "s" "i32" 4096))))
-    (save-bin! sess eo (cat out-dir "/sw_pair_ext.bin"))
+    (let ((eo2 (alloc-z! sess "bf16" 4096)))
+      (m! "sw-pe" (rt/rt-kernel-launch-smem sess (wbkernels-sw-pair-fast ks) '(2) '(256) 0 nil
+                    (list (list "r" "bf16" epg) (list "r" "bf16" epu) (list "w" "bf16" eo2) (list "s" "i32" 4096))))
+      (save-bin! sess eo2 (cat out-dir "/sw_pair_ext.bin"))
+      (free-list! sess (list eo2)))
     (m! "w4-8e" (rt/rt-kernel-launch-smem sess (wbkernels-w4-bm8-sw ks) '(16) '(128) 0 nil
                   (list (list "r" "bf16" ex) (list "r" "u32" ewq) (list "r" "bf16" esc) (list "w" "bf16" ey8)
                         (list "s" "i32" 8) (list "s" "i32" 128) (list "s" "i32" 512))))
@@ -1021,6 +1067,35 @@
                           (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 64)
                           (list "s" "i32" 128) (list "s" "i32" 37) (list "s" "f32" 0.08838834764831845))))
     (save-bin! sess o128 (cat out-dir "/fdec_gqa_v2_cancel_d128.bin"))
+    (let ((te64 (alloc-z! sess "bf16" (fx* 2 (fx* 8 64))))
+          (tc64 (alloc-z! sess "bf16" (fx* 2 (fx* 8 64))))
+          (te128 (alloc-z! sess "bf16" (fx* 2 (fx* 6 128))))
+          (tc128 (alloc-z! sess "bf16" (fx* 2 (fx* 6 128)))))
+      (m! "tc-e64" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d64 ks) '(4) '(128) 0 nil
+                     (list (list "r" "bf16" q64) (list "r" "f32" cs64) (list "r" "f32" sn64)
+                           (list "r" "bf16" kz64) (list "r" "bf16" vh64) (list "w" "bf16" te64)
+                           (list "s" "i32" 2) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 64)
+                           (list "s" "i32" 64) (list "s" "i32" 37) (list "s" "f32" 0.125))))
+      (save-bin! sess te64 (cat out-dir "/fdec_tc_gqa_ext_d64.bin"))
+      (m! "tc-c64" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d64 ks) '(4) '(128) 0 nil
+                     (list (list "r" "bf16" q64) (list "r" "f32" cs64) (list "r" "f32" sn64)
+                           (list "r" "bf16" kz64) (list "r" "bf16" vc64) (list "w" "bf16" tc64)
+                           (list "s" "i32" 2) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 64)
+                           (list "s" "i32" 64) (list "s" "i32" 37) (list "s" "f32" 0.125))))
+      (save-bin! sess tc64 (cat out-dir "/fdec_tc_gqa_cancel_d64.bin"))
+      (m! "tc-e128" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d128 ks) '(4) '(128) 0 nil
+                      (list (list "r" "bf16" q128) (list "r" "f32" cs128) (list "r" "f32" sn128)
+                            (list "r" "bf16" kz128) (list "r" "bf16" vh128) (list "w" "bf16" te128)
+                            (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 64)
+                            (list "s" "i32" 128) (list "s" "i32" 37) (list "s" "f32" 0.08838834764831845))))
+      (save-bin! sess te128 (cat out-dir "/fdec_tc_gqa_ext_d128.bin"))
+      (m! "tc-c128" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d128 ks) '(4) '(128) 0 nil
+                      (list (list "r" "bf16" q128) (list "r" "f32" cs128) (list "r" "f32" sn128)
+                            (list "r" "bf16" kz128) (list "r" "bf16" vc128) (list "w" "bf16" tc128)
+                            (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 64)
+                            (list "s" "i32" 128) (list "s" "i32" 37) (list "s" "f32" 0.08838834764831845))))
+      (save-bin! sess tc128 (cat out-dir "/fdec_tc_gqa_cancel_d128.bin"))
+      (free-list! sess (list te64 tc64 te128 tc128)))
     (if (wbkernels-is-sm90 ks)
       (let ((ey32 (alloc-z! sess "bf16" (fx* 32 128)))
             (ew8 (load-bin! sess (cat fix-dir "/sw_ext_w8_wq.bin") "u8" (fx* 256 512)))
@@ -1037,7 +1112,215 @@
       nil)
     (free-list! sess (list s64 s80 sz snan sw1 swi ho xn eg epg epu eo ex ewq esc ey8 q64 cs64 sn64 kz64 vh64 vc64 o64 q128 cs128 sn128 kz128 vh128 vc128 o128))
     (op-check-b2-gqa-adv! sess ks fix-dir out-dir)
-    (op-check-b2-gqa-adv2! sess ks fix-dir out-dir)))
+    (op-check-b2-gqa-adv2! sess ks fix-dir out-dir)
+    (op-check-b3-ext! sess ks fix-dir out-dir)))
+
+;; Runs Wave B3 extreme-value & multi-tile tail op-oracles with fresh isolated output buffers:
+;; - fdec_tc_gqa_maxv_d{64,128}: 15+1 nonuniform scores with V=0x7f7f (proves zero +Inf from BF16 P rounding)
+;; - fdec_tc_gqa_s72_tail_d128: S=72 multi-tile with higher-max nonzero tail in tile 2 (t in 64..71)
+;; - fa3_bc128_{ext,maxv}_d128 (sm_90a): S=128 Q=K=0 with V=2^126 and V=0x7f7f (proves zero pre-norm FP32 overflow)
+(def- op-check-b3-ext! ((sess rt/RtSession) (ks WBKernels) (fix-dir str) (out-dir str)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((cs64 (load-bin! sess (cat fix-dir "/fd_cos_d64.bin") "f32" (fx* 128 32)))
+         (sn64 (load-bin! sess (cat fix-dir "/fd_sin_d64.bin") "f32" (fx* 128 32)))
+         (qa64 (load-bin! sess (cat fix-dir "/gqa_adv_qkv_d64.bin") "bf16" (fx* 2 (fx* 12 64))))
+         (km64 (load-bin! sess (cat fix-dir "/tc_maxv_kc_d64.bin") "bf16" (fx* 2 (fx* 2 (fx* 64 64)))))
+         (vm64 (load-bin! sess (cat fix-dir "/tc_maxv_vc_d64.bin") "bf16" (fx* 2 (fx* 2 (fx* 64 64)))))
+         (om64 (alloc-z! sess "bf16" (fx* 2 (fx* 8 64))))
+         (cs128 (load-bin! sess (cat fix-dir "/fd_cos_d128.bin") "f32" (fx* 128 64)))
+         (sn128 (load-bin! sess (cat fix-dir "/fd_sin_d128.bin") "f32" (fx* 128 64)))
+         (qa128 (load-bin! sess (cat fix-dir "/gqa_adv_qkv_d128.bin") "bf16" (fx* 2 (fx* 10 128))))
+         (km128 (load-bin! sess (cat fix-dir "/tc_maxv_kc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 64 128)))))
+         (vm128 (load-bin! sess (cat fix-dir "/tc_maxv_vc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 64 128)))))
+         (om128 (alloc-z! sess "bf16" (fx* 2 (fx* 6 128))))
+         (kt72 (load-bin! sess (cat fix-dir "/tc_s72_tail_kc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 72 128)))))
+         (vt72 (load-bin! sess (cat fix-dir "/tc_s72_tail_vc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 72 128)))))
+         (ot72 (alloc-z! sess "bf16" (fx* 2 (fx* 6 128)))))
+    (m! "tc-mv64" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d64 ks) '(4) '(128) 0 nil
+                    (list (list "r" "bf16" qa64) (list "r" "f32" cs64) (list "r" "f32" sn64)
+                          (list "r" "bf16" km64) (list "r" "bf16" vm64) (list "w" "bf16" om64)
+                          (list "s" "i32" 2) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 64)
+                          (list "s" "i32" 64) (list "s" "i32" 0) (list "s" "f32" 0.125))))
+    (save-bin! sess om64 (cat out-dir "/fdec_tc_gqa_maxv_d64.bin"))
+    (m! "tc-mv128" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d128 ks) '(4) '(128) 0 nil
+                     (list (list "r" "bf16" qa128) (list "r" "f32" cs128) (list "r" "f32" sn128)
+                           (list "r" "bf16" km128) (list "r" "bf16" vm128) (list "w" "bf16" om128)
+                           (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 64)
+                           (list "s" "i32" 128) (list "s" "i32" 0) (list "s" "f32" 0.08838834764831845))))
+    (save-bin! sess om128 (cat out-dir "/fdec_tc_gqa_maxv_d128.bin"))
+    (m! "tc-t72" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d128 ks) '(4) '(128) 0 nil
+                   (list (list "r" "bf16" qa128) (list "r" "f32" cs128) (list "r" "f32" sn128)
+                         (list "r" "bf16" kt72) (list "r" "bf16" vt72) (list "w" "bf16" ot72)
+                         (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 72)
+                         (list "s" "i32" 128) (list "s" "i32" 0) (list "s" "f32" 0.08838834764831845))))
+    (save-bin! sess ot72 (cat out-dir "/fdec_tc_gqa_s72_tail_d128.bin"))
+    (if (wbkernels-is-sm90 ks)
+      (let* ((qz (alloc-z! sess "bf16" (fx* 128 (fx* 6 128))))
+             (kz (alloc-z! sess "bf16" (fx* 128 (fx* 2 128))))
+             (ve (load-bin! sess (cat fix-dir "/bc128_ext_v.bin") "bf16" (fx* 128 (fx* 2 128))))
+             (vm (load-bin! sess (cat fix-dir "/bc128_maxv_v.bin") "bf16" (fx* 128 (fx* 2 128))))
+             (oe (alloc-z! sess "bf16" (fx* 128 (fx* 6 128))))
+             (om (alloc-z! sess "bf16" (fx* 128 (fx* 6 128)))))
+        (m! "bc-ext" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) '(6 2) '(128) 81920 nil
+                       (list (list "r" "bf16" qz) (list "r" "bf16" kz) (list "r" "bf16" ve) (list "w" "bf16" oe)
+                             (list "s" "i32" 128) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" 0.08838834764831845))))
+        (save-bin! sess oe (cat out-dir "/fa3_bc128_ext_d128.bin"))
+        (m! "bc-max" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) '(6 2) '(128) 81920 nil
+                       (list (list "r" "bf16" qz) (list "r" "bf16" kz) (list "r" "bf16" vm) (list "w" "bf16" om)
+                             (list "s" "i32" 128) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" 0.08838834764831845))))
+        (save-bin! sess om (cat out-dir "/fa3_bc128_maxv_d128.bin"))
+        (free-list! sess (list qz kz ve vm oe om)))
+      nil)
+    (free-list! sess (list cs64 sn64 qa64 km64 vm64 om64 cs128 sn128 qa128 km128 vm128 om128 kt72 vt72 ot72))
+    (op-check-b3-r4! sess ks fix-dir out-dir)
+    (op-check-b3-r6! sess ks fix-dir out-dir)))
+
+;; Runs Wave B3 Round 4 regression oracles (subnormal warp mass, huge finite scale, NaN/+Inf propagation, and S=256 multi-tile BC128).
+;; Runs Wave B3 Round 6 exact power-of-two prescale near-tie regression oracles across TC GQA (sm_80/sm_90a), BC128, and RoPE64 (sm_90a).
+(def- op-check-b3-r6! ((sess rt/RtSession) (ks WBKernels) (fix-dir str) (out-dir str)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((cs64 (load-bin! sess (cat fix-dir "/fd_cos_d64.bin") "f32" (fx* 128 32)))
+         (sn64 (load-bin! sess (cat fix-dir "/fd_sin_d64.bin") "f32" (fx* 128 32)))
+         (q64 (load-bin! sess (cat fix-dir "/tc_nt_qkv_d64.bin") "bf16" (fx* 2 (fx* 12 64))))
+         (k64 (load-bin! sess (cat fix-dir "/tc_nt_kc_d64.bin") "bf16" (fx* 2 (fx* 2 (fx* 16 64)))))
+         (v64 (load-bin! sess (cat fix-dir "/tc_nt_vc_d64.bin") "bf16" (fx* 2 (fx* 2 (fx* 16 64)))))
+         (o64 (alloc-z! sess "bf16" (fx* 2 (fx* 8 64))))
+         (cs128 (load-bin! sess (cat fix-dir "/fd_cos_d128.bin") "f32" (fx* 128 64)))
+         (sn128 (load-bin! sess (cat fix-dir "/fd_sin_d128.bin") "f32" (fx* 128 64)))
+         (q128 (load-bin! sess (cat fix-dir "/tc_nt_qkv_d128.bin") "bf16" (fx* 2 (fx* 10 128))))
+         (k128 (load-bin! sess (cat fix-dir "/tc_nt_kc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 16 128)))))
+         (v128 (load-bin! sess (cat fix-dir "/tc_nt_vc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 16 128)))))
+         (o128 (alloc-z! sess "bf16" (fx* 2 (fx* 6 128)))))
+    (m! "tc-nt64" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d64 ks) '(4) '(128) 0 nil
+                    (list (list "r" "bf16" q64) (list "r" "f32" cs64) (list "r" "f32" sn64)
+                          (list "r" "bf16" k64) (list "r" "bf16" v64) (list "w" "bf16" o64)
+                          (list "s" "i32" 2) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 16)
+                          (list "s" "i32" 64) (list "s" "i32" 0) (list "s" "f32" 0.125))))
+    (save-bin! sess o64 (cat out-dir "/fdec_tc_gqa_neartie_d64.bin"))
+    (m! "tc-nt128" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d128 ks) '(4) '(128) 0 nil
+                     (list (list "r" "bf16" q128) (list "r" "f32" cs128) (list "r" "f32" sn128)
+                           (list "r" "bf16" k128) (list "r" "bf16" v128) (list "w" "bf16" o128)
+                           (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 16)
+                           (list "s" "i32" 128) (list "s" "i32" 0) (list "s" "f32" 0.125))))
+    (save-bin! sess o128 (cat out-dir "/fdec_tc_gqa_neartie_d128.bin"))
+    (if (wbkernels-is-sm90 ks)
+      (let* ((qb (load-bin! sess (cat fix-dir "/bc128_nt_q.bin") "bf16" (fx* 128 (fx* 6 128))))
+             (kb (load-bin! sess (cat fix-dir "/bc128_nt_k.bin") "bf16" (fx* 128 (fx* 2 128))))
+             (vb (load-bin! sess (cat fix-dir "/bc128_nt_v.bin") "bf16" (fx* 128 (fx* 2 128))))
+             (ob (alloc-z! sess "bf16" (fx* 128 (fx* 6 128))))
+             (qr (load-bin! sess (cat fix-dir "/r64_nt_qkv.bin") "bf16" (fx* 128 (fx* 10 128))))
+             (cr (load-bin! sess (cat fix-dir "/r64_id_cos.bin") "f32" (fx* 128 64)))
+             (sr (alloc-z! sess "f32" (fx* 128 64)))
+             (or64 (alloc-z! sess "bf16" (fx* 128 (fx* 6 128)))))
+        (m! "bc-nt" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) '(6 2) '(128) 81920 nil
+                      (list (list "r" "bf16" qb) (list "r" "bf16" kb) (list "r" "bf16" vb) (list "w" "bf16" ob)
+                            (list "s" "i32" 128) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" 0.125))))
+        (save-bin! sess ob (cat out-dir "/fa3_bc128_neartie_d128.bin"))
+        (m! "r64-nt" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-rope-d128 ks) '(6 2) '(128) 81920 nil
+                       (list (list "r" "bf16" qr) (list "r" "f32" cr) (list "r" "f32" sr) (list "w" "bf16" or64)
+                             (list "s" "i32" 128) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" 0.125))))
+        (save-bin! sess or64 (cat out-dir "/fa3_r64_neartie_d128.bin"))
+        (free-list! sess (list qb kb vb ob qr cr sr or64)))
+      nil)
+    (free-list! sess (list cs64 sn64 q64 k64 v64 o64 cs128 sn128 q128 k128 v128 o128))
+    0))
+
+(def- op-check-b3-r4! ((sess rt/RtSession) (ks WBKernels) (fix-dir str) (out-dir str)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((cs64 (load-bin! sess (cat fix-dir "/fd_cos_d64.bin") "f32" (fx* 128 32)))
+         (sn64 (load-bin! sess (cat fix-dir "/fd_sin_d64.bin") "f32" (fx* 128 32)))
+         (qa64 (load-bin! sess (cat fix-dir "/gqa_adv_qkv_d64.bin") "bf16" (fx* 2 (fx* 12 64))))
+         (ks64 (load-bin! sess (cat fix-dir "/tc_sub_kc_d64.bin") "bf16" (fx* 2 (fx* 2 (fx* 72 64)))))
+         (vs64 (load-bin! sess (cat fix-dir "/tc_sub_vc_d64.bin") "bf16" (fx* 2 (fx* 2 (fx* 72 64)))))
+         (os64 (alloc-z! sess "bf16" (fx* 2 (fx* 8 64))))
+         (kn64 (alloc-z! sess "bf16" (fx* 2 (fx* 2 (fx* 64 64)))))
+         (vn64 (load-bin! sess (cat fix-dir "/tc_naninf_vc_d64.bin") "bf16" (fx* 2 (fx* 2 (fx* 64 64)))))
+         (on64 (alloc-z! sess "bf16" (fx* 2 (fx* 8 64))))
+         (cs128 (load-bin! sess (cat fix-dir "/fd_cos_d128.bin") "f32" (fx* 128 64)))
+         (sn128 (load-bin! sess (cat fix-dir "/fd_sin_d128.bin") "f32" (fx* 128 64)))
+         (qa128 (load-bin! sess (cat fix-dir "/gqa_adv_qkv_d128.bin") "bf16" (fx* 2 (fx* 10 128))))
+         (ks128 (load-bin! sess (cat fix-dir "/tc_sub_kc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 72 128)))))
+         (vz128 (alloc-z! sess "bf16" (fx* 2 (fx* 2 (fx* 72 128)))))
+         (os128 (alloc-z! sess "bf16" (fx* 2 (fx* 6 128))))
+         (kh128 (load-bin! sess (cat fix-dir "/tc_hscale_kc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 64 128)))))
+         (vh128 (alloc-z! sess "bf16" (fx* 2 (fx* 2 (fx* 64 128)))))
+         (oh128 (alloc-z! sess "bf16" (fx* 2 (fx* 6 128))))
+         (kss64 (load-bin! sess (cat fix-dir "/tc_sscale_kc_d64.bin") "bf16" (fx* 2 (fx* 2 (fx* 64 64)))))
+         (vss64 (load-bin! sess (cat fix-dir "/tc_sscale_vc_d64.bin") "bf16" (fx* 2 (fx* 2 (fx* 64 64)))))
+         (oss64 (alloc-z! sess "bf16" (fx* 2 (fx* 8 64))))
+         (kss128 (load-bin! sess (cat fix-dir "/tc_sscale_kc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 65 128)))))
+         (vss128 (load-bin! sess (cat fix-dir "/tc_sscale_vc_d128.bin") "bf16" (fx* 2 (fx* 2 (fx* 65 128)))))
+         (oss128 (alloc-z! sess "bf16" (fx* 2 (fx* 6 128))))
+         (sc-hi 1.7014117331926443e+38)
+         (sc-lo 1.1754943508222875e-38))
+    (m! "tc-sub64" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d64 ks) '(4) '(128) 0 nil
+                     (list (list "r" "bf16" qa64) (list "r" "f32" cs64) (list "r" "f32" sn64)
+                           (list "r" "bf16" ks64) (list "r" "bf16" vs64) (list "w" "bf16" os64)
+                           (list "s" "i32" 2) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 72)
+                           (list "s" "i32" 64) (list "s" "i32" 0) (list "s" "f32" 0.125))))
+    (save-bin! sess os64 (cat out-dir "/fdec_tc_gqa_subnorm_neg_d64.bin"))
+    (m! "tc-ni64" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d64 ks) '(4) '(128) 0 nil
+                    (list (list "r" "bf16" qa64) (list "r" "f32" cs64) (list "r" "f32" sn64)
+                          (list "r" "bf16" kn64) (list "r" "bf16" vn64) (list "w" "bf16" on64)
+                          (list "s" "i32" 2) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 64)
+                          (list "s" "i32" 64) (list "s" "i32" 0) (list "s" "f32" 0.125))))
+    (save-bin! sess on64 (cat out-dir "/fdec_tc_gqa_nan_inf_d64.bin"))
+    (m! "tc-sub128" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d128 ks) '(4) '(128) 0 nil
+                      (list (list "r" "bf16" qa128) (list "r" "f32" cs128) (list "r" "f32" sn128)
+                            (list "r" "bf16" ks128) (list "r" "bf16" vz128) (list "w" "bf16" os128)
+                            (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 72)
+                            (list "s" "i32" 128) (list "s" "i32" 0) (list "s" "f32" 0.08838834764831845))))
+    (save-bin! sess os128 (cat out-dir "/fdec_tc_gqa_subnorm_zero_d128.bin"))
+    (m! "tc-hs128" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d128 ks) '(4) '(128) 0 nil
+                     (list (list "r" "bf16" qa128) (list "r" "f32" cs128) (list "r" "f32" sn128)
+                           (list "r" "bf16" kh128) (list "r" "bf16" vh128) (list "w" "bf16" oh128)
+                           (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 64)
+                           (list "s" "i32" 128) (list "s" "i32" 0) (list "s" "f32" sc-hi))))
+    (save-bin! sess oh128 (cat out-dir "/fdec_tc_gqa_huge_scale_d128.bin"))
+    (m! "tc-ss64" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d64 ks) '(4) '(128) 0 nil
+                    (list (list "r" "bf16" qa64) (list "r" "f32" cs64) (list "r" "f32" sn64)
+                          (list "r" "bf16" kss64) (list "r" "bf16" vss64) (list "w" "bf16" oss64)
+                          (list "s" "i32" 2) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 64)
+                          (list "s" "i32" 64) (list "s" "i32" 0) (list "s" "f32" sc-lo))))
+    (save-bin! sess oss64 (cat out-dir "/fdec_tc_gqa_small_scale_d64.bin"))
+    (m! "tc-ss128" (rt/rt-kernel-launch-smem sess (wbkernels-fdec-tc-d128 ks) '(4) '(128) 0 nil
+                     (list (list "r" "bf16" qa128) (list "r" "f32" cs128) (list "r" "f32" sn128)
+                           (list "r" "bf16" kss128) (list "r" "bf16" vss128) (list "w" "bf16" oss128)
+                           (list "s" "i32" 2) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 65)
+                           (list "s" "i32" 128) (list "s" "i32" 0) (list "s" "f32" sc-lo))))
+    (save-bin! sess oss128 (cat out-dir "/fdec_tc_gqa_small_scale_d128.bin"))
+    (if (wbkernels-is-sm90 ks)
+      (let* ((q256 (load-bin! sess (cat fix-dir "/bc128_s256_q.bin") "bf16" (fx* 256 (fx* 6 128))))
+             (k256 (load-bin! sess (cat fix-dir "/bc128_s256_k.bin") "bf16" (fx* 256 (fx* 2 128))))
+             (v256 (load-bin! sess (cat fix-dir "/bc128_s256_v.bin") "bf16" (fx* 256 (fx* 2 128))))
+             (o256 (alloc-z! sess "bf16" (fx* 256 (fx* 6 128))))
+             (qhs (load-bin! sess (cat fix-dir "/bc128_hs_q.bin") "bf16" (fx* 128 (fx* 6 128))))
+             (khs (load-bin! sess (cat fix-dir "/bc128_hs_k.bin") "bf16" (fx* 128 (fx* 2 128))))
+             (vhs (alloc-z! sess "bf16" (fx* 128 (fx* 2 128))))
+             (ohs (alloc-z! sess "bf16" (fx* 128 (fx* 6 128))))
+             (kbs (load-bin! sess (cat fix-dir "/bc128_ss_k.bin") "bf16" (fx* 128 (fx* 2 128))))
+             (vbs (load-bin! sess (cat fix-dir "/bc128_ss_v.bin") "bf16" (fx* 128 (fx* 2 128))))
+             (obs (alloc-z! sess "bf16" (fx* 128 (fx* 6 128))))
+             (vbn (load-bin! sess (cat fix-dir "/bc128_ni_v.bin") "bf16" (fx* 128 (fx* 2 128))))
+             (obn (alloc-z! sess "bf16" (fx* 128 (fx* 6 128)))))
+        (m! "bc-s256" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) '(6 4) '(128) 81920 nil
+                        (list (list "r" "bf16" q256) (list "r" "bf16" k256) (list "r" "bf16" v256) (list "w" "bf16" o256)
+                              (list "s" "i32" 256) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" 0.08838834764831845))))
+        (save-bin! sess o256 (cat out-dir "/fa3_bc128_s256_d128.bin"))
+        (m! "bc-hs" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) '(6 2) '(128) 81920 nil
+                      (list (list "r" "bf16" qhs) (list "r" "bf16" khs) (list "r" "bf16" vhs) (list "w" "bf16" ohs)
+                            (list "s" "i32" 128) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" sc-hi))))
+        (save-bin! sess ohs (cat out-dir "/fa3_bc128_huge_scale_d128.bin"))
+        (m! "bc-ss" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) '(6 2) '(128) 81920 nil
+                      (list (list "r" "bf16" qhs) (list "r" "bf16" kbs) (list "r" "bf16" vbs) (list "w" "bf16" obs)
+                            (list "s" "i32" 128) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" sc-lo))))
+        (save-bin! sess obs (cat out-dir "/fa3_bc128_small_scale_d128.bin"))
+        (m! "bc-ni" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) '(6 2) '(128) 81920 nil
+                      (list (list "r" "bf16" qhs) (list "r" "bf16" khs) (list "r" "bf16" vbn) (list "w" "bf16" obn)
+                            (list "s" "i32" 128) (list "s" "i32" 6) (list "s" "i32" 2) (list "s" "i32" 128) (list "s" "f32" 0.08838834764831845))))
+        (save-bin! sess obn (cat out-dir "/fa3_bc128_nan_inf_d128.bin"))
+        (free-list! sess (list q256 k256 v256 o256 qhs khs vhs ohs kbs vbs obs vbn obn)))
+      nil)
+    (free-list! sess (list cs64 sn64 qa64 ks64 vs64 os64 kn64 vn64 on64 cs128 sn128 qa128 ks128 vz128 os128 kh128 vh128 oh128 kss64 vss64 oss64 kss128 vss128 oss128))
+    0))
+
 
 ;; Runs additional GQA v2 adversarial oracles: non-power-of-two +/-V cancellation (cached S=64 & streaming S=72),
 ;; huge exact BF16 dots differing by 1, and direct FP64->BF16 RNE midpoint anti-double-rounding (cached S=64 & streaming S=72).
@@ -1323,6 +1606,75 @@
          (rt/rt-kernel-launch-smem sess k '(1 1) '(128) 32768 nil
                                    (list (list "r" "bf16" qkv) (list "r" "f32" cs) (list "r" "f32" cs) (list "w" "bf16" o)
                                          (list "s" "i32" 64) (list "s" "i32" 1) (list "s" "i32" 1) (list "s" "i32" 128) (list "s" "f32" 0.08838834764831845)))))
+      ((equal tcase "bad_scale_nan_tc")
+       (let ((k (ldk "k_flash_decode_tc_gqa_d64_bf16" 128 0))
+             (qkv (alloc-z! sess "bf16" 384)) (cs (alloc-z! sess "f32" 32)) (kv (alloc-z! sess "bf16" 256)) (o (alloc-z! sess "bf16" 256)))
+         (rt/rt-kernel-launch-smem sess k '(1) '(128) 0 nil
+                                   (list (list "r" "bf16" qkv) (list "r" "f32" cs) (list "r" "f32" cs)
+                                         (list "r" "bf16" kv) (list "r" "bf16" kv) (list "w" "bf16" o)
+                                         (list "s" "i32" 1) (list "s" "i32" 4) (list "s" "i32" 1) (list "s" "i32" 4)
+                                         (list "s" "i32" 64) (list "s" "i32" 0) (list "s" "f32" (f64/ 0.0 0.0))))))
+      ((and is90 (equal tcase "bad_smem_dec_bf64"))
+       (let ((k (ldk "k_dec_bf16_m64n64_swiglu_bf16" 128 65536))
+             (x (alloc-z! sess "bf16" (fx* 32 64))) (w (alloc-z! sess "bf16" (fx* 64 64))) (y (alloc-z! sess "bf16" (fx* 32 32))))
+         (rt/rt-kernel-launch-smem sess k '(1) '(128) 16384 nil
+                                   (list (list "r" "bf16" x) (list "r" "bf16" w) (list "w" "bf16" y)
+                                         (list "s" "i32" 32) (list "s" "i32" 32) (list "s" "i32" 64)))))
+      ((and is90 (equal tcase "bad_smem_dec_bf128"))
+       (let ((k (ldk "k_dec_bf16_m64n128_swiglu_bf16" 128 98304))
+             (x (alloc-z! sess "bf16" (fx* 32 64))) (w (alloc-z! sess "bf16" (fx* 128 64))) (y (alloc-z! sess "bf16" (fx* 32 64))))
+         (rt/rt-kernel-launch-smem sess k '(1) '(128) 16384 nil
+                                   (list (list "r" "bf16" x) (list "r" "bf16" w) (list "w" "bf16" y)
+                                         (list "s" "i32" 32) (list "s" "i32" 64) (list "s" "i32" 64)))))
+      ((equal tcase "bad_grid_fdec_tc")
+       (let ((k (ldk "k_flash_decode_tc_gqa_d64_bf16" 128 0))
+             (qkv (alloc-z! sess "bf16" (fx* 2 (fx* 12 64)))) (cs (alloc-z! sess "f32" 32))
+             (kv (alloc-z! sess "bf16" (fx* 2 (fx* 2 (fx* 4 64))))) (o (alloc-z! sess "bf16" (fx* 2 (fx* 8 64)))))
+         (rt/rt-kernel-launch-smem sess k '(3) '(128) 0 nil
+                                   (list (list "r" "bf16" qkv) (list "r" "f32" cs) (list "r" "f32" cs)
+                                         (list "r" "bf16" kv) (list "r" "bf16" kv) (list "w" "bf16" o)
+                                         (list "s" "i32" 2) (list "s" "i32" 8) (list "s" "i32" 2) (list "s" "i32" 4)
+                                         (list "s" "i32" 64) (list "s" "i32" 0) (list "s" "f32" 0.125)))))
+      ((and is90 (equal tcase "bad_scale_nan_r64"))
+       (let ((k (ldk "k_flash_prefill_rope64_wgmma_d128_bf16" 128 81920))
+             (qkv (alloc-z! sess "bf16" (fx* 64 (fx* 3 128)))) (cs (alloc-z! sess "f32" (fx* 64 64)))
+             (o (alloc-z! sess "bf16" (fx* 64 128))))
+         (rt/rt-kernel-launch-smem sess k '(1 1) '(128) 81920 nil
+                                   (list (list "r" "bf16" qkv) (list "r" "f32" cs) (list "r" "f32" cs) (list "w" "bf16" o)
+                                         (list "s" "i32" 64) (list "s" "i32" 1) (list "s" "i32" 1) (list "s" "i32" 128) (list "s" "f32" (f64/ 0.0 0.0))))))
+      ((and is90 (equal tcase "bad_smem_fa3_bc128"))
+       (let ((k (ldk "k_flash_prefill_bc128_wgmma_d128_bf16" 128 81920))
+             (q (alloc-z! sess "bf16" (fx* 64 128))) (kv (alloc-z! sess "bf16" (fx* 64 128))) (o (alloc-z! sess "bf16" (fx* 64 128))))
+         (rt/rt-kernel-launch-smem sess k '(1 1) '(128) 32768 nil
+                                   (list (list "r" "bf16" q) (list "r" "bf16" kv) (list "r" "bf16" kv) (list "w" "bf16" o)
+                                         (list "s" "i32" 64) (list "s" "i32" 1) (list "s" "i32" 1) (list "s" "i32" 128) (list "s" "f32" 0.08838834764831845)))))
+      ((and is90 (equal tcase "bad_scale_nan_bc128"))
+       (let ((k (ldk "k_flash_prefill_bc128_wgmma_d128_bf16" 128 81920))
+             (q (alloc-z! sess "bf16" (fx* 64 128))) (kv (alloc-z! sess "bf16" (fx* 64 128))) (o (alloc-z! sess "bf16" (fx* 64 128))))
+         (rt/rt-kernel-launch-smem sess k '(1 1) '(128) 81920 nil
+                                   (list (list "r" "bf16" q) (list "r" "bf16" kv) (list "r" "bf16" kv) (list "w" "bf16" o)
+                                         (list "s" "i32" 64) (list "s" "i32" 1) (list "s" "i32" 1) (list "s" "i32" 128) (list "s" "f32" (f64/ 0.0 0.0))))))
+      ((equal tcase "bad_scale_ovf_tc")
+       (let ((k (ldk "k_flash_decode_tc_gqa_d64_bf16" 128 0))
+             (qkv (alloc-z! sess "bf16" 384)) (cs (alloc-z! sess "f32" 32)) (kv (alloc-z! sess "bf16" 256)) (o (alloc-z! sess "bf16" 256)))
+         (rt/rt-kernel-launch-smem sess k '(1) '(128) 0 nil
+                                   (list (list "r" "bf16" qkv) (list "r" "f32" cs) (list "r" "f32" cs)
+                                         (list "r" "bf16" kv) (list "r" "bf16" kv) (list "w" "bf16" o)
+                                         (list "s" "i32" 1) (list "s" "i32" 4) (list "s" "i32" 1) (list "s" "i32" 4)
+                                         (list "s" "i32" 64) (list "s" "i32" 0) (list "s" "f32" 3.0e38)))))
+      ((and is90 (equal tcase "bad_scale_ovf_r64"))
+       (let ((k (ldk "k_flash_prefill_rope64_wgmma_d128_bf16" 128 81920))
+             (qkv (alloc-z! sess "bf16" (fx* 64 (fx* 3 128)))) (cs (alloc-z! sess "f32" (fx* 64 64)))
+             (o (alloc-z! sess "bf16" (fx* 64 128))))
+         (rt/rt-kernel-launch-smem sess k '(1 1) '(128) 81920 nil
+                                   (list (list "r" "bf16" qkv) (list "r" "f32" cs) (list "r" "f32" cs) (list "w" "bf16" o)
+                                         (list "s" "i32" 64) (list "s" "i32" 1) (list "s" "i32" 1) (list "s" "i32" 128) (list "s" "f32" 3.0e38)))))
+      ((and is90 (equal tcase "bad_scale_ovf_bc128"))
+       (let ((k (ldk "k_flash_prefill_bc128_wgmma_d128_bf16" 128 81920))
+             (q (alloc-z! sess "bf16" (fx* 64 128))) (kv (alloc-z! sess "bf16" (fx* 64 128))) (o (alloc-z! sess "bf16" (fx* 64 128))))
+         (rt/rt-kernel-launch-smem sess k '(1 1) '(128) 81920 nil
+                                   (list (list "r" "bf16" q) (list "r" "bf16" kv) (list "r" "bf16" kv) (list "w" "bf16" o)
+                                         (list "s" "i32" 64) (list "s" "i32" 1) (list "s" "i32" 1) (list "s" "i32" 128) (list "s" "f32" 3.0e38)))))
       (t nil))))
 
 ;; Runs one isolated Wave B alignment or guard trap case (verifies anchored host rejection or CUDA 719 device trap).
@@ -1666,7 +2018,7 @@
 ;; Runs one L2-resident FFN chunk c in 0..nch-1 for W4A16 or W8A16 (stays < 50 MiB H100 L2).
 (def- run-ffn-l2-chunk! ((sess rt/RtSession) (ks WBKernels) (prec str) (m i64) (d i64) (ffn i64) (nch i64) (c i64)
                          (xn i64) (wgu i64) (sgu i64) (wdn i64) (sdn i64)
-                         (wdeq i64) (g-sl i64) (u-sl i64) (sw-sl i64) (p-out i64)) -> i64 (!io !net !try)
+                         (wdeq i64) (g-sl i64) (u-sl i64) (sw-sl i64) (res-h i64) (p-out i64)) -> i64 (!io !net !try)
   (let* ((ch (fx/ ffn nch)) (off (fx* c ch)) (gu-o (fx* 2 ffn)) (is-w8 (equal prec "w8a16"))
          (dt-w (if is-w8 "u8" "u32")) (k-nsl (if is-w8 (wbkernels-w8-deq-nsl ks) (wbkernels-w4-deq-nsl ks)))
          (k-ksl (if is-w8 (wbkernels-w8-deq-ksl ks) (wbkernels-w4-deq-ksl ks)))
@@ -1699,7 +2051,7 @@
       (m! "dq-d" (rt/rt-kernel-launch-smem sess k-ksl (list gkx gky) gn-bx 0 nil
                    (list (list "r" dt-w wdn) (list "r" "bf16" sdn) (list "w" "bf16" wdeq)
                          (list "s" "i32" d) (list "s" "i32" ffn) (list "s" "i32" off) (list "s" "i32" ch)))))
-    (m! "lt-d" (lt/lt-gemm! sess sw-sl wdeq p-out m d ch nil t))
+    (if (fx> res-h 0) (m! "lt-da" (lt/lt-gemm-acc! sess sw-sl wdeq res-h p-out m d ch nil t)) (m! "lt-d" (lt/lt-gemm! sess sw-sl wdeq p-out m d ch nil t)))
     0))
 
 ;; Runs L2-chunked W4A16/W8A16 FFN (nch in {1, 2, 4}) with fused residual + optional next-layer RMSNorm.
@@ -1709,22 +2061,17 @@
   (let ((nch (ffn-l2-nchunks d ffn)))
     (cond
       ((fx= nch 1)
-       (run-ffn-l2-chunk! sess ks prec m d ffn 1 0 xn wgu sgu wdn sdn wdeq gu sw ptmp p0)
-       (if fuse-next
-         (run-add-rmsnorm! sess ks h-mid p0 ln1 h-out xn m d)
-         (add-res! sess ks p0 h-mid h-out (fx* m d))))
+       (run-ffn-l2-chunk! sess ks prec m d ffn 1 0 xn wgu sgu wdn sdn wdeq gu sw ptmp h-mid h-out)
+       (if fuse-next (run-rmsnorm! sess ks h-out ln1 xn m d) 0))
       ((fx= nch 2)
-       (run-ffn-l2-chunk! sess ks prec m d ffn 2 0 xn wgu sgu wdn sdn wdeq gu sw ptmp p0)
-       (run-ffn-l2-chunk! sess ks prec m d ffn 2 1 xn wgu sgu wdn sdn wdeq gu sw ptmp p1)
-       (add-res! sess ks p0 p1 p2 (fx* m d))
-       (if fuse-next
-         (run-add-rmsnorm! sess ks h-mid p2 ln1 h-out xn m d)
-         (add-res! sess ks p2 h-mid h-out (fx* m d))))
+       (run-ffn-l2-chunk! sess ks prec m d ffn 2 0 xn wgu sgu wdn sdn wdeq gu sw ptmp h-mid p0)
+       (run-ffn-l2-chunk! sess ks prec m d ffn 2 1 xn wgu sgu wdn sdn wdeq gu sw ptmp p0 h-out)
+       (if fuse-next (run-rmsnorm! sess ks h-out ln1 xn m d) 0))
       (t
-       (run-ffn-l2-chunk! sess ks prec m d ffn 4 0 xn wgu sgu wdn sdn wdeq gu sw ptmp p0)
-       (run-ffn-l2-chunk! sess ks prec m d ffn 4 1 xn wgu sgu wdn sdn wdeq gu sw ptmp p1)
-       (run-ffn-l2-chunk! sess ks prec m d ffn 4 2 xn wgu sgu wdn sdn wdeq gu sw ptmp p2)
-       (run-ffn-l2-chunk! sess ks prec m d ffn 4 3 xn wgu sgu wdn sdn wdeq gu sw ptmp p3)
+       (run-ffn-l2-chunk! sess ks prec m d ffn 4 0 xn wgu sgu wdn sdn wdeq gu sw ptmp 0 p0)
+       (run-ffn-l2-chunk! sess ks prec m d ffn 4 1 xn wgu sgu wdn sdn wdeq gu sw ptmp 0 p1)
+       (run-ffn-l2-chunk! sess ks prec m d ffn 4 2 xn wgu sgu wdn sdn wdeq gu sw ptmp 0 p2)
+       (run-ffn-l2-chunk! sess ks prec m d ffn 4 3 xn wgu sgu wdn sdn wdeq gu sw ptmp 0 p3)
        (if (and fuse-next (fx= d 4096))
          (m! "sum4-rms" (rt/rt-kernel-launch-smem sess (wbkernels-sum4-add-rms ks) (list m) '(512) 0 nil
                           (list (list "r" "bf16" p0) (list "r" "bf16" p1) (list "r" "bf16" p2) (list "r" "bf16" p3)
@@ -1734,6 +2081,49 @@
            (m! "sum4" (rt/rt-kernel-launch-smem sess (wbkernels-sum4-res ks) (list gs4) '(256) 0 nil
                         (list (list "r" "bf16" p0) (list "r" "bf16" p1) (list "r" "bf16" p2) (list "r" "bf16" p3)
                               (list "r" "bf16" h-mid) (list "w" "bf16" h-out) (list "s" "i32" (fx* m d)))))))))))
+
+;; Dispatches Pure-Alien decode or prefill attention for one layer.
+(def- run-layer-attn! ((sess rt/RtSession) (ks WBKernels) (is-dec bool) (b i64) (s-len i64)
+                       (hq i64) (hkv i64) (dh i64) (sc-a f64)
+                       (qkv i64) (cos-h i64) (sin-h i64) (kc i64) (vc i64) (qf i64) (kf i64) (vf i64) (ao i64)) -> i64 (!io !net !try)
+  (cond
+    (is-dec
+     (let ((da (list (list "r" "bf16" qkv) (list "r" "f32" cos-h) (list "r" "f32" sin-h)
+                     (list "r" "bf16" kc) (list "r" "bf16" vc) (list "w" "bf16" ao)
+                     (list "s" "i32" b) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" s-len)
+                     (list "s" "i32" dh) (list "s" "i32" 0) (list "s" "f32" sc-a))))
+       (if (fx>= b 8)
+         (let ((kfd (if (fx= dh 128) (wbkernels-fdec-tc-d128 ks) (wbkernels-fdec-tc-d64 ks))))
+           (m! "fdr-tc" (rt/rt-kernel-launch-smem sess kfd (list (fx* b hkv)) '(128) 0 nil da)))
+         (let ((kfd (if (fx= dh 128) (wbkernels-fdec-fast-d128 ks) (wbkernels-fdec-fast-d64 ks))))
+           (m! "fdr-fast" (rt/rt-kernel-launch-smem sess kfd (list (fx* b hq)) '(512) 0 nil da))))))
+    ((and (wbkernels-is-sm90 ks) (fx= dh 128) (fx>= s-len 512))
+     (let ((grp (cdiv (fx* s-len (fx* (fx+ hq (fx* 2 hkv)) (fx/ dh 8))) 256)))
+       (m! "rp" (rt/rt-kernel-launch-smem sess (wbkernels-rope-pre ks) (list grp) '(256) 0 nil
+                  (list (list "r" "bf16" qkv) (list "r" "f32" cos-h) (list "r" "f32" sin-h)
+                        (list "w" "bf16" qf) (list "w" "bf16" kf) (list "w" "bf16" vf)
+                        (list "s" "i32" s-len) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" dh))))
+       (m! "fa3-bc128" (rt/rt-kernel-launch-smem sess (wbkernels-fa3-bc128-d128 ks) (list hq (cdiv s-len 64)) '(128) 81920 nil
+                         (list (list "r" "bf16" qf) (list "r" "bf16" kf) (list "r" "bf16" vf) (list "w" "bf16" ao)
+                               (list "s" "i32" s-len) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" dh) (list "s" "f32" sc-a))))))
+    ((wbkernels-is-sm90 ks)
+     (let ((kfa (if (fx= dh 128) (wbkernels-fa3-rope-d128 ks) (wbkernels-fa3-rope-d64 ks)))
+           (smfa (if (fx= dh 128) 81920 40960)))
+       (m! "fa3-r64" (rt/rt-kernel-launch-smem sess kfa (list hq (cdiv s-len 64)) '(128) smfa nil
+                       (list (list "r" "bf16" qkv) (list "r" "f32" cos-h) (list "r" "f32" sin-h) (list "w" "bf16" ao)
+                             (list "s" "i32" s-len) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" dh) (list "s" "f32" sc-a))))))
+    (t
+     (let ((grp (cdiv (fx* s-len (fx* (fx+ hq (fx* 2 hkv)) (fx/ dh 8))) 256)))
+       (m! "rp" (rt/rt-kernel-launch-smem sess (wbkernels-rope-pre ks) (list grp) '(256) 0 nil
+                  (list (list "r" "bf16" qkv) (list "r" "f32" cos-h) (list "r" "f32" sin-h)
+                        (list "w" "bf16" qf) (list "w" "bf16" kf) (list "w" "bf16" vf)
+                        (list "s" "i32" s-len) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" dh))))
+       (let ((br (if (fx> s-len 192) 64 32))
+             (kh (if (fx> s-len 192) (wbkernels-fpre64 ks) (wbkernels-fpre32 ks)))
+             (bx (if (fx> s-len 192) 128 64)))
+         (m! "fp" (rt/rt-kernel-launch-smem sess kh (list (cdiv s-len br) hq) (list bx) 57344 nil
+                    (list (list "r" "bf16" qf) (list "r" "bf16" kf) (list "r" "bf16" vf) (list "w" "bf16" ao)
+                          (list "s" "i32" s-len) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" dh) (list "s" "f32" sc-a)))))))))
 
 ;; Dispatches one shared-layer forward pass for prec in {bf16, w8a16, w4a16} using disjoint h-in -> h-mid -> h-out.
 ;; When fused-prev=t, xn already holds rmsnorm(h-in, ln1) from previous layer's fused Add+RMSNorm.
@@ -1781,45 +2171,20 @@
                   (t (w4-linear! sess ks xi w sc rh yo skp wdeq ptmp m no ki use-lt))))))
     (if fused-prev 0 (run-rmsnorm! sess ks h-in ln1 xn m d))
     (lin xn wqkv sqkv 0 qkv qkv-o d)
-    (cond
-      (is-dec
-       (let ((da (list (list "r" "bf16" qkv) (list "r" "f32" cos-h) (list "r" "f32" sin-h)
-                       (list "r" "bf16" kc) (list "r" "bf16" vc) (list "w" "bf16" ao)
-                       (list "s" "i32" b) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" s-len)
-                       (list "s" "i32" dh) (list "s" "i32" 0) (list "s" "f32" sc-a))))
-         (if (fx>= b 16)
-           (let ((kfd (if (fx= dh 128) (wbkernels-fdec-gqa-v2-d128 ks) (wbkernels-fdec-gqa-v2-d64 ks))))
-             (m! "fdr-gqa2" (rt/rt-kernel-launch-smem sess kfd (list (fx* b hkv)) '(256) 0 nil da)))
-           (let ((kfd (if (fx= dh 128) (wbkernels-fdec-fast-d128 ks) (wbkernels-fdec-fast-d64 ks))))
-             (m! "fdr-fast" (rt/rt-kernel-launch-smem sess kfd (list (fx* b hq)) '(512) 0 nil da))))))
-      ((wbkernels-is-sm90 ks)
-       (let ((kfa (if (fx= dh 128) (wbkernels-fa3-rope-d128 ks) (wbkernels-fa3-rope-d64 ks)))
-             (smfa (if (fx= dh 128) 81920 40960)))
-         (m! "fa3-r64" (rt/rt-kernel-launch-smem sess kfa (list hq (cdiv s-len 64)) '(128) smfa nil
-                       (list (list "r" "bf16" qkv) (list "r" "f32" cos-h) (list "r" "f32" sin-h) (list "w" "bf16" ao)
-                             (list "s" "i32" s-len) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" dh) (list "s" "f32" sc-a))))))
-      (t
-       (progn
-         (let ((grp (cdiv (fx* s-len (fx* (fx+ hq (fx* 2 hkv)) (fx/ dh 8))) 256)))
-           (m! "rp" (rt/rt-kernel-launch-smem sess (wbkernels-rope-pre ks) (list grp) '(256) 0 nil
-                      (list (list "r" "bf16" qkv) (list "r" "f32" cos-h) (list "r" "f32" sin-h)
-                            (list "w" "bf16" qf) (list "w" "bf16" kf) (list "w" "bf16" vf)
-                            (list "s" "i32" s-len) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" dh)))))
-         (let ((br (if (fx> s-len 192) 64 32))
-               (kh (if (fx> s-len 192) (wbkernels-fpre64 ks) (wbkernels-fpre32 ks)))
-               (bx (if (fx> s-len 192) 128 64)))
-           (m! "fp" (rt/rt-kernel-launch-smem sess kh (list (cdiv s-len br) hq) (list bx) 57344 nil
-                      (list (list "r" "bf16" qf) (list "r" "bf16" kf) (list "r" "bf16" vf) (list "w" "bf16" ao)
-                            (list "s" "i32" s-len) (list "s" "i32" hq) (list "s" "i32" hkv) (list "s" "i32" dh) (list "s" "f32" sc-a))))))))
+    (run-layer-attn! sess ks is-dec b s-len hq hkv dh sc-a qkv cos-h sin-h kc vc qf kf vf ao)
     (cond
       ((and use-lt (equal prec "bf16"))
-       (progn
-         (m! "wo-lt" (lt/lt-gemm! sess ao wo ptmp m d d nil t))
-         (run-add-rmsnorm! sess ks h-in ptmp ln2 h-mid xn m d)))
+       (if (and (fx>= m 512) (fx>= d 3072))
+         (progn
+           (m! "wo-lt" (lt/lt-gemm! sess ao wo ptmp m d d nil t))
+           (run-add-rmsnorm! sess ks h-in ptmp ln2 h-mid xn m d))
+         (progn
+           (m! "wo-lt-acc" (lt/lt-gemm-acc! sess ao wo h-in h-mid m d d nil t))
+           (run-rmsnorm! sess ks h-mid ln2 xn m d))))
       ((and use-lt (fx>= m 32) (not (equal prec "bf16")))
        (progn
-         (lin ao wo so 0 ptmp d d)
-         (run-add-rmsnorm! sess ks h-in ptmp ln2 h-mid xn m d)))
+         (lin ao wo so h-in h-mid d d)
+         (run-rmsnorm! sess ks h-mid ln2 xn m d)))
       (t
        (progn
          (lin ao wo so h-in h-mid d d)
@@ -1845,13 +2210,28 @@
       ((and use-lt (fx>= m 32) (not (equal prec "bf16")))
        (run-ffn-l2! sess ks prec m d ffn fuse-next h-mid h-out ln1 xn wgu sgu wdn sdn wdeq gu sw ptmp p0 p1 p2 p3))
       ((and use-lt (equal prec "bf16"))
-       (m! "gu-lt" (lt/lt-gemm! sess xn wgu gu m gu-o d nil t))
-       (m! "sw-f" (rt/rt-kernel-launch-smem sess (wbkernels-sw-fast ks) (list (cdiv (fx/ ffn 8) 256) m) '(256) 0 nil
-                  (list (list "r" "bf16" gu) (list "w" "bf16" sw) (list "s" "i32" m) (list "s" "i32" ffn))))
-       (m! "dn-lt" (lt/lt-gemm! sess sw wdn ptmp m d ffn nil t))
-       (if fuse-next
-         (run-add-rmsnorm! sess ks h-mid ptmp ln1 h-out xn m d)
-         (add-res! sess ks ptmp h-mid h-out (fx* m d))))
+       (cond
+         ((and (wbkernels-is-sm90 ks) (fx> m 1) (fx<= m 64) (fx= (fxmod d 64) 0) (fx= (fxmod ffn 64) 0))
+          (if (fx<= ffn 8192)
+            (m! "dec-bf64-sw" (rt/rt-kernel-launch-smem sess (wbkernels-dec-bf64-sw ks) (list (fx/ ffn 32)) '(128) 65536 nil
+                              (list (list "r" "bf16" xn) (list "r" "bf16" wgu) (list "w" "bf16" sw)
+                                    (list "s" "i32" m) (list "s" "i32" ffn) (list "s" "i32" d))))
+            (m! "dec-bf128-sw" (rt/rt-kernel-launch-smem sess (wbkernels-dec-bf128-sw ks) (list (cdiv ffn 64)) '(128) 98304 nil
+                               (list (list "r" "bf16" xn) (list "r" "bf16" wgu) (list "w" "bf16" sw)
+                                     (list "s" "i32" m) (list "s" "i32" ffn) (list "s" "i32" d))))))
+         (t
+          (m! "gu-lt" (lt/lt-gemm! sess xn wgu gu m gu-o d nil t))
+          (m! "sw-f" (rt/rt-kernel-launch-smem sess (wbkernels-sw-fast ks) (list (cdiv (fx/ ffn 8) 256) m) '(256) 0 nil
+                     (list (list "r" "bf16" gu) (list "w" "bf16" sw) (list "s" "i32" m) (list "s" "i32" ffn))))))
+       (if (and (fx>= m 512) (fx>= d 3072))
+         (progn
+           (m! "dn-lt" (lt/lt-gemm! sess sw wdn ptmp m d ffn nil t))
+           (if fuse-next
+             (run-add-rmsnorm! sess ks h-mid ptmp ln1 h-out xn m d)
+             (add-res! sess ks ptmp h-mid h-out (fx* m d))))
+         (progn
+           (m! "dn-lt-acc" (lt/lt-gemm-acc! sess sw wdn h-mid h-out m d ffn nil t))
+           (if fuse-next (run-rmsnorm! sess ks h-out ln1 xn m d) 0))))
       ((and (not use-lt) (wbkernels-is-sm90 ks) (fx> m 8) (fx<= m 64) (not (equal prec "bf16")) (fx= (fxmod d 128) 0))
        (launch-dec-swiglu! sess ks prec xn wgu sgu sw m ffn d)
        (lin sw wdn sdn h-mid h-out d ffn))
@@ -1894,15 +2274,20 @@
     (if (equal prec "bf16")
       (progn
         (m! "p-qkv" (lt/lt-gemm-prepare! sess "none" xn (nth 2 wt) qkv m qkv-o d nil t 0 0))
-        (m! "p-wo" (lt/lt-gemm-prepare! sess "none" ao (nth 4 wt) ptmp m d d nil t 0 0))
+        (if (and (fx>= m 512) (fx>= d 3072))
+          (m! "p-wo" (lt/lt-gemm-prepare! sess "none" ao (nth 4 wt) ptmp m d d nil t 0 0))
+          (m! "p-woa" (lt/lt-gemm-acc-prepare! sess "none" ao (nth 4 wt) xn ptmp m d d nil t 0)))
         (m! "p-gu" (lt/lt-gemm-prepare! sess "none" xn (nth 6 wt) gu m gu-o d nil t 0 0))
-        (m! "p-dn" (lt/lt-gemm-prepare! sess "none" sw (nth 8 wt) ptmp m d ffn nil t 0 0))
+        (if (and (fx>= m 512) (fx>= d 3072))
+          (m! "p-dn" (lt/lt-gemm-prepare! sess "none" sw (nth 8 wt) ptmp m d ffn nil t 0 0))
+          (m! "p-dna" (lt/lt-gemm-acc-prepare! sess "none" sw (nth 8 wt) xn ptmp m d ffn nil t 0)))
         0)
       (progn
         (m! "p-qkv" (lt/lt-gemm-prepare! sess "none" xn wdeq qkv m qkv-o d nil t 0 0))
-        (m! "p-wo" (lt/lt-gemm-prepare! sess "none" ao wdeq ptmp m d d nil t 0 0))
+        (m! "p-woa" (lt/lt-gemm-acc-prepare! sess "none" ao wdeq xn ptmp m d d nil t 0))
         (m! "p-guc" (lt/lt-gemm-prepare! sess "none" xn wdeq gu m ch d nil t 0 0))
         (m! "p-dnc" (lt/lt-gemm-prepare! sess "none" ptmp wdeq p0 m d ch nil t 0 0))
+        (m! "p-dna" (lt/lt-gemm-acc-prepare! sess "none" ptmp wdeq xn p0 m d ch nil t 0))
         0))))
 
 ;; Builds sorted (rel-name . full-path) fixture manifest entries for cryptographic input binding.
@@ -1997,9 +2382,9 @@
          (ha (alloc-z! sess "bf16" (fx* m d))) (hb (alloc-z! sess "bf16" (fx* m d))) (yout (alloc-z! sess "bf16" (fx* m d)))
          (xn (alloc-z! sess "bf16" (fx* m d))) (qkv (alloc-z! sess "bf16" (fx* m qkv-o)))
          (ao (alloc-z! sess "bf16" (fx* m d))) (gu (alloc-z! sess "bf16" (fx* m gu-o))) (sw (alloc-z! sess "bf16" (fx* m ffn)))
-         (qf (if (or is-dec (wbkernels-is-sm90 ks)) 0 (alloc-z! sess "bf16" (fx* s-len (fx* hq dh)))))
-         (kf (if (or is-dec (wbkernels-is-sm90 ks)) 0 (alloc-z! sess "bf16" (fx* s-len (fx* hkv dh)))))
-         (vf (if (or is-dec (wbkernels-is-sm90 ks)) 0 (alloc-z! sess "bf16" (fx* s-len (fx* hkv dh)))))
+         (qf (if is-dec 0 (alloc-z! sess "bf16" (fx* s-len (fx* hq dh)))))
+         (kf (if is-dec 0 (alloc-z! sess "bf16" (fx* s-len (fx* hkv dh)))))
+         (vf (if is-dec 0 (alloc-z! sess "bf16" (fx* s-len (fx* hkv dh)))))
          (skp (alloc-z! sess "f32" (fx* 8 (fx* m gu-o))))
          (nch (ffn-l2-nchunks d ffn))
          (ch-l2 (fx/ ffn nch))
@@ -2038,7 +2423,8 @@
                (reps (sample-cg-loop! sess gid rep 0 8 nil))
                (t1 (sys-time-ns))
                (uuid-sha (gpu-uuid-sha256! sess))
-               (attn-be (cond (is-dec (if (fx>= b 16) "pure_alien_flash_decode_gqa_v2" "pure_alien_flash_decode_fast"))
+               (attn-be (cond (is-dec (if (fx>= b 8) "pure_alien_flash_decode_tc_gqa" "pure_alien_flash_decode_fast"))
+                              ((and (wbkernels-is-sm90 ks) (fx= dh 128) (fx>= s-len 512)) "pure_alien_flash_prefill_bc128_wgmma")
                               ((wbkernels-is-sm90 ks) "pure_alien_flash_prefill_rope64_wgmma")
                               (t "pure_alien_flash_prefill_br32_br64")))
                (gemm-be (cond ((not use-lt) "pure_alien")

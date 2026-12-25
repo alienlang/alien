@@ -1,11 +1,11 @@
 ;;; tests/ml/gpu/hopper/test_h100_oss_frameworks_pure_aln_cert.aln -- Pure-Alien Wave B H100 OSS Frameworks Certifier & Tamper Suite.
 ;;;
-;;; Verifies dual-arch (sm_80: 35 entries / sm_90a: 56 entries) Wave B2 PTX emission, ordered ABI
+;;; Verifies dual-arch (sm_80: 37 entries / sm_90a: 61 entries) Wave B3 PTX emission, ordered ABI
 ;;; schemas, cross-target / duplicate-target / commented-target / same-count ABI mutation rejection,
 ;;; Hopper WGMMA dynamic-SMEM/1024B/fence gating, single-writer cutover in bench_h100_batch2.py,
 ;;; canonical 45-cell H100 results JSON integrity (unique 45-cell grid, all 114 required arms, live
 ;;; emitted PTX + source_tree SHA-256 tie-back, valid pure_alien_* attention labels, Active WIP on
-;;; every non-WIN cell, summary tallies, parity bounds), and 62 exact-error fail-closed tamper tests
+;;; every non-WIN cell, summary tallies, parity bounds), and 72 exact-error fail-closed tamper tests
 ;;; across BOTH -Os and -O2 builds of the Pure-Alien collector.
 
 (import str :as s)
@@ -55,13 +55,14 @@
 
 ;; Returns canonical ordered list of Wave B core execution source paths for live source_tree_sha256 tie-back.
 (def- core-source-paths () -> (list str)
-  (list "bench/ml/cuda_h100_oss_fw_ptx.aln"
-        "bench/ml/cuda_h100_oss_fw_w8_ptx.aln"
+  (list "bench/ml/cuda_h100_oss_fw_w8_ptx.aln"
         "bench/ml/cuda_h100_oss_fw_bf16_ptx.aln"
         "bench/ml/cuda_h100_oss_fw_wgmma_ptx.aln"
         "bench/ml/cuda_h100_oss_fw_turbo_ptx.aln"
         "bench/ml/cuda_h100_oss_fw_decode_ptx.aln"
         "bench/ml/cuda_h100_oss_fw_fa3_v2_ptx.aln"
+        "bench/ml/cuda_h100_oss_fw_b3_ptx.aln"
+        "bench/ml/cuda_h100_oss_fw_ptx.aln"
         "bench/ml/bench_h100_oss_frameworks_pure_aln.aln"
         "bench/ml/bench_h100_oss_frameworks_pt_ref.py"))
 
@@ -107,8 +108,8 @@
            (wa-s (s/bytes-to-hex (sha256 wa90)))
            (s80 (s/bytes-to-hex (sha256 p80)))
            (s90 (s/bytes-to-hex (sha256 p90))))
-      (assert! (fx= n80 35) (cat "expected 35 sm_80 entries, got " (str n80)))
-      (assert! (fx= n90 56) (cat "expected 56 sm_90a entries, got " (str n90)))
+      (assert! (fx= n80 37) (cat "expected 37 sm_80 entries, got " (str n80)))
+      (assert! (fx= n90 61) (cat "expected 61 sm_90a entries, got " (str n90)))
       (assert! (s/contains p80 ".version 7.8") "sm_80 missing .version 7.8")
       (assert! (s/contains p80 ".target sm_80") "sm_80 missing .target sm_80")
       (assert! (not (s/contains p80 "wgmma.mma_async")) "sm_80 must not contain Hopper wgmma")
@@ -116,6 +117,11 @@
       (assert! (s/contains p90 ".target sm_90a") "sm_90a missing .target sm_90a")
       (assert! (s/contains p90 "wgmma.mma_async.sync.aligned") "sm_90a missing Hopper wgmma")
       (assert! (s/contains p90 "k_w4_wg_m128n128_nores_bf16") "sm_90a missing hardened W4 WGMMA kernel")
+      (assert! (s/contains p80 "k_flash_decode_tc_gqa_d64_bf16") "sm_80 missing Wave B3 TC GQA d64 kernel")
+      (assert! (s/contains p80 "k_flash_decode_tc_gqa_d128_bf16") "sm_80 missing Wave B3 TC GQA d128 kernel")
+      (assert! (s/contains p90 "k_dec_bf16_m64n64_swiglu_bf16") "sm_90a missing Wave B3 BF16 m64n64 SwiGLU kernel")
+      (assert! (s/contains p90 "k_dec_bf16_m64n128_swiglu_bf16") "sm_90a missing Wave B3 BF16 m64n128 SwiGLU kernel")
+      (assert! (s/contains p90 "k_flash_prefill_bc128_wgmma_d128_bf16") "sm_90a missing Wave B3 Bc=128 FA3 d128 kernel")
       (assert! (s/contains p90 "fence.proxy.async.shared::cta;") "sm_90a missing proxy-async fence")
       (assert! (s/contains p90 "%dynamic_smem_size") "sm_90a missing dynamic_smem_size guard")
       (assert! (s/contains p90 ".extern .shared .align 1024") "sm_90a missing 1024B SWIZZLE_128B smem alignment")
@@ -198,9 +204,10 @@
         (let ((cm (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
                                      "--ptx-file" bad-f "--target" "sm_90a") nil)))
           (assert! (not (fx= (at cm 0) 0)) "check-ptx failed to reject same-count ABI mutation")))
-      (sh/rm-rf tmp)
-      (print "  [PASS] Part 1: Wave B2 dual-arch PTX (35 sm_80 / 56 sm_90a) + target & ABI mutation rejection\n")
-      (list wa-s s80 s90))))
+      (let ((drv-s (file-sha! drv)))
+        (sh/rm-rf tmp)
+        (print "  [PASS] Part 1: Wave B3 dual-arch PTX (37 sm_80 / 61 sm_90a) + target & ABI mutation rejection\n")
+        (list wa-s s80 s90 drv-s)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Part 2 & 3: Single-Writer Cutover & Canonical 45-Cell Results JSON Integrity
@@ -231,12 +238,197 @@
       (assert! (mapp (get fws (car want))) (cat ctx ": missing required arm " (car want)))
       (check-arms-present! fws (cdr want) ctx))))
 
-;; Returns exact canonical sm_90a attention backend label for cell cn.
-(def- expected-sm90-attn ((cn str)) -> str
+;; Returns exact canonical sm_90a attention backend label for (m, cn).
+(def- expected-sm90-attn ((m str) (cn str)) -> str
   (cond
+    ((and (or (equal m "llama3_3b") (equal m "llama3_8b")) (equal cn "s512")) "pure_alien_flash_prefill_bc128_wgmma")
     ((or (equal cn "s128") (equal cn "s512")) "pure_alien_flash_prefill_rope64_wgmma")
-    ((equal cn "b32") "pure_alien_flash_decode_gqa_v2")
+    ((or (equal cn "b8") (equal cn "b32")) "pure_alien_flash_decode_tc_gqa")
     (t "pure_alien_flash_decode_fast")))
+
+;; Returns exact canonical sm_90a GEMM backend label for (m, p, cn).
+(def- expected-sm90-gemm ((m str) (p str) (cn str)) -> str
+  (let* ((d (cond ((equal m "llama3_1b") 2048) ((equal m "llama3_3b") 3072) (t 4096)))
+         (mv (cond ((equal cn "b1") 1) ((equal cn "b8") 8) ((equal cn "b32") 32) ((equal cn "s128") 128) (t 512)))
+         (use-lt (cond
+                   ((equal p "bf16") (not (fx= mv 1)))
+                   ((equal p "w4a16") (not (or (fx<= mv 8) (and (fx= mv 32) (not (fx= d 3072))) (and (fx= mv 128) (fx>= d 4096)))))
+                   (t (not (or (fx<= mv 8) (and (fx= mv 32) (fx>= d 4096)) (and (fx= mv 128) (fx>= d 4096))))))))
+    (cond
+      ((not use-lt) "pure_alien")
+      ((equal p "bf16") "cublaslt_bf16")
+      (t "pure_alien_dequant_cublaslt"))))
+
+;; Returns true iff s[i..n) is non-empty and consists solely of ASCII decimal digits.
+(def- all-digits-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) (fx> n 0)
+    (let ((c (byte s i)))
+      (and (fx>= c 48) (fx<= c 57) (all-digits-loop s (fx+ i 1) n)))))
+
+;; Validates dotted numeric version core (e.g. 2.11.0, 12.8, 3.6.0, 3.14.11).
+(def- dotted-num-loop ((s str) (i i64) (n i64) (prev-dot bool) (has-dot bool)) -> bool
+  (if (fx>= i n) (and (fx> n 0) (not prev-dot) has-dot)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (dotted-num-loop s (fx+ i 1) n nil has-dot))
+        ((and (fx= c 46) (fx> i 0) (not prev-dot)) (dotted-num-loop s (fx+ i 1) n t t))
+        (t nil)))))
+
+;; Enforces the collector's exact public PyPI OSS version allowlist by provenance field label (rejects empty '+' suffix).
+(def- oss-ver-ok? ((v str) (lbl str) (allow-cu bool)) -> bool
+  (let* ((pi (s/index-of v "+"))
+         (has-plus (fx>= pi 0))
+         (b (if has-plus (sub v 0 pi) v))
+         (tg (if has-plus (sub v (fx+ pi 1) (len v)) "")))
+    (and (or (not has-plus) (and allow-cu (fx> (len tg) 0)))
+         (dotted-num-loop b 0 (len b) nil nil)
+         (cond
+           ((equal lbl "python_version") (and (not has-plus) (s/starts-with b "3.")))
+           ((equal lbl "triton_version") (and (not has-plus) (s/starts-with b "3.")))
+           ((equal lbl "torch_cuda_version") (and (not has-plus) (or (s/starts-with b "12.") (s/starts-with b "13."))))
+           ((equal lbl "torch_version")
+            (and (s/starts-with b "2.")
+                 (or (not has-plus)
+                     (and (fx= (len tg) 5) (or (s/starts-with tg "cu12") (s/starts-with tg "cu13")) (all-digits-loop tg 2 5)))))
+           (t nil)))))
+
+;; Validates canonical provenance block against recorded non-zero driver ELF digest, live build, live PTX, live source_tree, and OSS versions.
+(def- prov-valid? ((prov any) (ptx-shas (list str)) (live-src-sha str)) -> bool
+  (let ((drv (sj/jget-str prov "driver_elf_sha256" ""))
+        (z64 "0000000000000000000000000000000000000000000000000000000000000000"))
+    (and (valid-sha? (sj/jget-str prov "pinned_gpu_uuid_sha256" ""))
+         (valid-sha? drv)
+         (not (equal drv z64))
+         (valid-sha? (nth 3 ptx-shas))
+         (oss-ver-ok? (sj/jget-str prov "torch_version" "") "torch_version" t)
+         (oss-ver-ok? (sj/jget-str prov "torch_cuda_version" "") "torch_cuda_version" nil)
+         (oss-ver-ok? (sj/jget-str prov "triton_version" "") "triton_version" nil)
+         (oss-ver-ok? (sj/jget-str prov "python_version" "") "python_version" nil)
+         (equal (sj/jget-str prov "wa_sm90a_ptx_sha256" "") (nth 0 ptx-shas))
+         (equal (sj/jget-str prov "wb_sm90a_ptx_sha256" "") (nth 2 ptx-shas))
+         (equal (sj/jget-str prov "source_tree_sha256" "") live-src-sha))))
+
+;; Returns true iff needle is a member of xs.
+(def- str-in? ((needle str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal needle (car xs)) t) (t (str-in? needle (cdr xs)))))
+
+;; Returns true iff v is an actual JSON number (int or finite f64, rejecting strings/bools/nulls).
+(def- jnum? ((v any)) -> bool
+  (or (f64p v) (numberp v)))
+
+;; Returns expected token count per cell for throughput consistency checks.
+(def- cell-toks ((cn str)) -> f64
+  (cond ((equal cn "s128") 128.0) ((equal cn "s512") 512.0) ((equal cn "b1") 1.0) ((equal cn "b8") 8.0) ((equal cn "b32") 32.0) (t 0.0)))
+
+;; Returns true iff x >= lo and x <= hi (strict finite bounds, false on NaN).
+(def- f64-in? ((x f64) (lo f64) (hi f64)) -> bool
+  (and (or (f64> x lo) (f64= x lo)) (or (f64< x hi) (f64= x hi))))
+
+;; Returns true iff non-negative finite x equals exact binary64 k / scale for integer k (exact collector decimal display grid).
+(def- on-grid? ((x f64) (scale f64)) -> bool
+  (if (not (and (f64-in? x 0.0 1.0e12) (f64< (f64* x scale) 1.0e15))) nil
+    (let ((k (f64->int (f64+ (f64* x scale) 0.5))))
+      (f64= x (f64/ (f64 k) scale)))))
+
+;; Returns lower bound of true median_ms intersecting 4-decimal median_ms (+/-0.00005) and 1-decimal tok_s (+/-0.05).
+(def- med-lo ((toks f64) (ms f64) (ts f64)) -> f64
+  (let ((a (if (f64> ms 0.00005) (f64- ms 0.00005) 1.0e-9))
+        (b (f64/ (f64* toks 1000.0) (f64+ ts 0.05))))
+    (if (f64> a b) a b)))
+
+;; Returns upper bound of true median_ms intersecting 4-decimal median_ms (+/-0.00005) and 1-decimal tok_s (+/-0.05).
+(def- med-hi ((toks f64) (ms f64) (ts f64)) -> f64
+  (let ((a (f64+ ms 0.00005)))
+    (if (f64> ts 0.05)
+      (let ((b (f64/ (f64* toks 1000.0) (f64- ts 0.05))))
+        (if (f64< a b) a b))
+      a)))
+
+;; Returns true iff displayed (median_ms, tok_s) lie on the exact display grid with a non-empty joint median interval.
+(def- tok-s-ok? ((toks f64) (ms f64) (ts f64)) -> bool
+  (if (not (and (f64> toks 0.0) (f64> ms 0.0) (on-grid? ms 10000.0) (f64> ts 0.0) (on-grid? ts 10.0))) nil
+    (f64< (med-lo toks ms ts) (f64+ (med-hi toks ms ts) 1.0e-12))))
+
+;; Returns true iff parity map has numeric cos, rel_l2, and max_abs on the collector's display grid within physical finite thresholds.
+(def- parity-ok? ((par any)) -> bool
+  (if (not (mapp par)) nil
+    (let ((vcos (get par "cos")) (vrel (get par "rel_l2")) (vmax (get par "max_abs")))
+      (if (not (and (jnum? vcos) (jnum? vrel) (jnum? vmax))) nil
+        (let ((cos (f64 vcos)) (rel (f64 vrel)) (ma (f64 vmax)))
+          (and (on-grid? cos 1000000.0) (f64-in? cos 0.995 1.0000001)
+               (on-grid? rel 1000000.0) (f64-in? rel 0.0 0.06)
+               (on-grid? ma 10000.0) (f64-in? ma 0.0 1.0e11)))))))
+
+;; Checks that an arm's rounded JSON (median_ms, tok_s, alien_speedup, min_pair_speedup, classification) has valid JSON number types, display-grid precision, positive ordered stats, and exact threshold bounds.
+(def- arm-cls-ok? ((a any) (toks f64)) -> bool
+  (let ((vms (get a "median_ms")) (vts (get a "tok_s")) (vsp (get a "alien_speedup")) (vmp (get a "min_pair_speedup")))
+    (if (not (and (jnum? vms) (jnum? vts) (jnum? vsp) (jnum? vmp))) nil
+      (let* ((ms (f64 vms)) (ts (f64 vts)) (sp (f64 vsp)) (mp (f64 vmp))
+             (cls (sj/jget-str a "classification" "")))
+        (and (tok-s-ok? toks ms ts)
+             (f64> sp 0.0) (on-grid? sp 1000.0)
+             (f64> mp 0.0) (on-grid? mp 1000.0)
+             (f64< mp (f64+ sp 1.0e-9))
+             (cond
+               ((equal cls "win") (and (f64> sp 1.019999) (f64> mp 0.999999)))
+               ((equal cls "loss") (f64< sp 0.980001))
+               ((equal cls "inconclusive_fast") (and (f64> sp 1.019999) (f64< mp 1.000001)))
+               ((equal cls "tie") (f64-in? sp 0.979999 1.020001))
+               (t nil)))))))
+
+;; Walks all required rival arms in fws, checking each arm's JSON number types, statistics & classification and finding the fastest rival (min median_ms).
+(def- eval-arms-loop ((fws any) (want (list str)) (toks f64) (min-ms f64) (all-win bool) (best str) (ok bool)) -> (list any)
+  (if (or (null want) (not ok)) (list ok min-ms all-win best)
+    (let* ((nm (car want)) (a (get fws nm)))
+      (if (not (and (mapp a) (arm-cls-ok? a toks))) (list nil min-ms nil best)
+        (let* ((ms (f64 (get a "median_ms"))) (cls (sj/jget-str a "classification" ""))
+               (nmin (if (f64< ms min-ms) ms min-ms))
+               (nbest (if (f64< ms min-ms) nm best)))
+          (eval-arms-loop fws (cdr want) toks nmin (and all-win (equal cls "win")) nbest ok))))))
+
+;; Returns true iff cell c has exact allowed arms, JSON number types, consistent positive Alien/rival timings (median(rival) >= min_pair * median(alien)), fastest strongest_baseline, classification, and status.
+(def- cell-cls-valid? ((c any)) -> bool
+  (let* ((p (sj/jget-str c "precision" "")) (cn (sj/jget-str c "cell" ""))
+         (toks (cell-toks cn))
+         (want (expected-arms p cn))
+         (fws (get c "frameworks"))
+         (aln (get c "alien"))
+         (vsv (get c "speedup_vs_strongest"))
+         (vsmp (get c "min_pair_speedup_vs_strongest"))
+         (aln-ok (and (mapp aln) (jnum? (get aln "median_ms")) (jnum? (get aln "tok_s")) (f64> toks 0.0)))
+         (exact-n (and aln-ok (jnum? vsv) (jnum? vsmp) (mapp fws) (fx= (len fws) (len want))))
+         (ev (if exact-n (eval-arms-loop fws want toks 1.0e18 t "" t) (list nil 0.0 nil "")))
+         (ok (nth 0 ev)) (min-ms (nth 1 ev)) (all-win (nth 2 ev))
+         (sb (sj/jget-str c "strongest_baseline" ""))
+         (sb-in (str-in? sb want))
+         (sba (if sb-in (get fws sb) nil))
+         (scls (sj/jget-str c "classification_vs_strongest" ""))
+         (status (sj/jget-str c "status" "")))
+    (if (not (and exact-n ok sb-in (mapp sba))) nil
+      (let* ((aln-ms (f64 (get aln "median_ms"))) (aln-ts (f64 (get aln "tok_s")))
+             (sv (f64 vsv)) (smp (f64 vsmp))
+             (sb-ms (f64 (get sba "median_ms"))) (sb-ts (f64 (get sba "tok_s")))
+             (s-raw (sj/jget-str sba "classification" ""))
+             (r-lo0 (if (f64> smp 0.0005) (f64- smp 0.0005) 0.0))
+             (r-lo (if (and (equal s-raw "win") (f64< r-lo0 1.0)) 1.0 r-lo0))
+             (a-lo (med-lo toks aln-ms aln-ts))
+             (b-hi (med-hi toks sb-ms sb-ts))
+             (exp-cls (cond ((and (equal s-raw "win") all-win) "win")
+                            ((equal s-raw "win") "inconclusive_fast")
+                            (t s-raw)))
+             (dm (f64- sb-ms min-ms))
+             (ds (f64- (f64 (get sba "alien_speedup")) sv))
+             (dp (f64- (f64 (get sba "min_pair_speedup")) smp)))
+        (and (tok-s-ok? toks aln-ms aln-ts)
+             (on-grid? sv 1000.0) (on-grid? smp 1000.0)
+             (parity-ok? (get c "parity"))
+             (if (equal s-raw "win") (f64> b-hi a-lo) t)
+             (f64> (f64+ b-hi 1.0e-12) (f64* r-lo a-lo))
+             (f64< dm 1.0e-9) (f64> dm -1.0e-9)
+             (f64< ds 1.0e-6) (f64> ds -1.0e-6)
+             (f64< dp 1.0e-6) (f64> dp -1.0e-6)
+             (equal scls exp-cls)
+             (if (equal scls "win") (equal status "WIN") (equal status "Active WIP (optimization in progress)")))))))
 
 ;; Checks all 45 unique cell records in canonical results_h100_oss_frameworks.json and tallies (cnt nw nt nl sw st sl).
 (def- check-cells-loop! ((cs (vec any)) (i i64) (n i64) (seen any)
@@ -246,22 +438,22 @@
            (m (sj/jget-str c "model" "")) (p (sj/jget-str c "precision" "")) (cn (sj/jget-str c "cell" ""))
            (key (cat m "/" p "/" cn))
            (attn (sj/jget-str c "alien_decode_attention" ""))
-           (exp-attn (expected-sm90-attn cn))
-           (status (sj/jget-str c "status" ""))
+           (exp-attn (expected-sm90-attn m cn))
+           (gemm (sj/jget-str c "alien_linear_backend" ""))
+           (exp-gemm (expected-sm90-gemm m p cn))
            (fws (get c "frameworks"))
            (nat (get fws "pytorch_native_cg"))
            (scls (sj/jget-str c "classification_vs_strongest" ""))
            (ncls (sj/jget-str nat "classification" ""))
-           (par (get c "parity"))
-           (cos (f64 (get par "cos"))) (rel (f64 (get par "rel_l2"))))
+           (par (get c "parity")))
       (assert! (null (get seen key)) (cat "duplicate cell in canonical JSON: " key))
       (assert! (equal attn exp-attn)
                (cat "invalid alien_decode_attention label in " key ": got " attn " expected " exp-attn))
+      (assert! (equal gemm exp-gemm)
+               (cat "invalid alien_linear_backend label in " key ": got " gemm " expected " exp-gemm))
       (check-arms-present! fws (expected-arms p cn) key)
-      (assert! (if (equal scls "win") (equal status "WIN") (equal status "Active WIP (optimization in progress)"))
-               (cat "status/classification mismatch in " key ": " scls " vs " status))
-      (assert! (and (or (f64> cos 0.995) (f64= cos 0.995)) (or (f64< rel 0.10) (f64= rel 0.10)))
-               (cat "parity out of bounds in " key))
+      (assert! (cell-cls-valid? c) (cat "strongest/classification/status mismatch vs arms in " key))
+      (assert! (parity-ok? par) (cat "parity field/range fail in " key))
       (check-cells-loop! cs (fx+ i 1) n (put seen key t)
                          (if (equal ncls "win") (fx+ nw 1) nw)
                          (if (or (equal ncls "tie") (equal ncls "inconclusive_fast")) (fx+ nt 1) nt)
@@ -300,24 +492,88 @@
            (str-s (get j "summary_vs_pytorch_strongest_cg"))
            (cv (sj/jget-vec j "cells" (vec)))
            (tals (check-cells-loop! cv 0 (len cv) (map) 0 0 0 0 0 0)))
-      (assert! (valid-sha? (sj/jget-str prov "pinned_gpu_uuid_sha256" "")) "invalid provenance GPU UUID")
-      (assert! (equal (sj/jget-str prov "wa_sm90a_ptx_sha256" "") (nth 0 ptx-shas))
-               "provenance wa_sm90a_ptx_sha256 does not match live emitted Wave A PTX")
-      (assert! (equal (sj/jget-str prov "wb_sm90a_ptx_sha256" "") (nth 2 ptx-shas))
-               "provenance wb_sm90a_ptx_sha256 does not match live emitted Wave B PTX")
-      (assert! (equal (sj/jget-str prov "source_tree_sha256" "") live-src-sha)
-               "provenance source_tree_sha256 does not match live core repo source tree")
+      (assert! (prov-valid? prov ptx-shas live-src-sha)
+               "provenance failed live driver ELF / PTX / source_tree / OSS-version tie-back")
       (assert! (fx= (nth 0 tals) 45) (cat "expected 45 cells, got " (str (nth 0 tals))))
       (check-grid-complete! (nth 7 tals))
       (assert! (and (fx= (nth 1 tals) (sj/jget-int nat-s "win" -1))
                     (fx= (nth 2 tals) (sj/jget-int nat-s "tie" -1))
                     (fx= (nth 3 tals) (sj/jget-int nat-s "loss" -1)))
                "summary_vs_pytorch_native_cg mismatch")
+      (assert! (fx= (fx+ (fx+ (nth 1 tals) (nth 2 tals)) (nth 3 tals)) 45)
+               "native classification tally incomplete (unrecognized label)")
+      (assert! (fx= (fx+ (fx+ (nth 4 tals) (nth 5 tals)) (nth 6 tals)) 45)
+               "strongest classification tally incomplete (unrecognized label)")
       (assert! (and (fx= (nth 4 tals) (sj/jget-int str-s "win" -1))
                     (fx= (nth 5 tals) (sj/jget-int str-s "tie" -1))
                     (fx= (nth 6 tals) (sj/jget-int str-s "loss" -1)))
                "summary_vs_pytorch_strongest_cg mismatch")
-      (print (cat "  [PASS] Part 3: Canonical 45-cell JSON + live PTX & source_tree tie-back verified (native="
+      (let* ((c0 (at cv 0))
+             (z64 "0000000000000000000000000000000000000000000000000000000000000000")
+             (c0-bad (put c0 "alien_linear_backend" "bogus_backend")))
+        (assert! (not (equal (sj/jget-str c0-bad "alien_linear_backend" "")
+                             (expected-sm90-gemm (sj/jget-str c0 "model" "") (sj/jget-str c0 "precision" "") (sj/jget-str c0 "cell" ""))))
+                 "Part 3 failed to reject mutated alien_linear_backend")
+        (assert! (not (prov-valid? (put prov "driver_elf_sha256" z64) ptx-shas live-src-sha)) "prov-valid? accepted zero driver_elf_sha256")
+        (assert! (not (prov-valid? (put prov "torch_version" "2.11.0+custom") ptx-shas live-src-sha)) "prov-valid? accepted +custom torch_version")
+        (assert! (not (prov-valid? (put prov "torch_cuda_version" "99.7") ptx-shas live-src-sha)) "prov-valid? accepted 99.7 torch_cuda_version")
+        (assert! (not (prov-valid? (put prov "triton_version" "bogus") ptx-shas live-src-sha)) "prov-valid? accepted bogus triton_version")
+        (assert! (not (prov-valid? (put prov "python_version" "not-a-version") ptx-shas live-src-sha)) "prov-valid? accepted bogus python_version")
+        (assert! (not (prov-valid? (put prov "torch_version" "2.11.0+") ptx-shas live-src-sha)) "prov-valid? accepted trailing-plus torch_version")
+        (assert! (not (cell-cls-valid? (put (put c0 "classification_vs_strongest" "loss") "status" "Active WIP (optimization in progress)")))
+                 "cell-cls-valid? accepted WIN cell relabeled as LOSS")
+        (assert! (not (cell-cls-valid? (put (put (at cv 16) "classification_vs_strongest" "win") "status" "WIN")))
+                 "cell-cls-valid? accepted LOSS cell relabeled as WIN")
+        (let* ((f0 (get c0 "frameworks")) (n0 (get f0 "pytorch_native_cg"))
+               (sb0 (sj/jget-str c0 "strongest_baseline" "")) (sa0 (get f0 sb0))
+               (slower-ms (f64- (f64 (get sa0 "median_ms")) 0.0005))
+               (f-slow (put f0 "pytorch_native_cg" (put n0 "median_ms" slower-ms)))
+               (f-extra (put f0 "fake_arm" (put sa0 "classification" "impossible")))
+               (f-mp (put f0 sb0 (put sa0 "min_pair_speedup" 9.99)))
+               (c16 (at cv 16)) (f16 (get c16 "frameworks")) (sb16 (sj/jget-str c16 "strongest_baseline" ""))
+               (sa16 (get f16 sb16)) (f-neg (put f16 sb16 (put (put sa16 "alien_speedup" -1.0) "min_pair_speedup" -1.0))))
+          (assert! (not (cell-cls-valid? (put c0 "frameworks" f-slow))) "cell-cls-valid? accepted slower strongest_baseline by 0.0005ms")
+          (assert! (not (cell-cls-valid? (put (put (put c0 "frameworks" f-extra) "strongest_baseline" "fake_arm") "classification_vs_strongest" "impossible")))
+                   "cell-cls-valid? accepted invented extra arm")
+          (assert! (not (cell-cls-valid? (put (put c0 "frameworks" f-mp) "min_pair_speedup_vs_strongest" 9.99)))
+                   "cell-cls-valid? accepted min_pair_speedup > alien_speedup")
+          (assert! (not (cell-cls-valid? (put (put (put c16 "frameworks" f-neg) "speedup_vs_strongest" -1.0) "min_pair_speedup_vs_strongest" -1.0)))
+                   "cell-cls-valid? accepted negative speedup")
+          (assert! (not (cell-cls-valid? (put c0 "alien" (put (put (get c0 "alien") "median_ms" 1000.0) "tok_s" 1.0))))
+                   "cell-cls-valid? accepted 1000ms Alien median violating paired-minimum timing inequality")
+          (assert! (not (cell-cls-valid? (put c0 "frameworks" (put f0 sb0 (put sa0 "median_ms" "1.2888")))))
+                   "cell-cls-valid? accepted JSON string median_ms")
+          (assert! (not (cell-cls-valid? (put c0 "alien" (put (get c0 "alien") "tok_s" (f64+ (f64 (get (get c0 "alien") "tok_s")) 1.6)))))
+                   "cell-cls-valid? accepted Alien tok_s outside exact display-rounding bounds")
+          (assert! (not (cell-cls-valid? (put c0 "frameworks" (put f0 sb0 (put sa0 "tok_s" (f64+ (f64 (get sa0 "tok_s")) 1.5))))))
+                   "cell-cls-valid? accepted rival tok_s outside exact display-rounding bounds")
+          (assert! (not (cell-cls-valid? (put c0 "parity" (put (put (get c0 "parity") "cos" 2.0) "rel_l2" -1.0))))
+                   "cell-cls-valid? accepted out-of-range parity cos=2.0 rel_l2=-1.0")
+          (assert! (not (cell-cls-valid? (put c0 "parity" (put (get c0 "parity") "max_abs" "0.1"))))
+                   "cell-cls-valid? accepted stringified parity.max_abs")
+          (assert! (not (cell-cls-valid? (put c0 "parity" (put (put (make-map) "cos" (get (get c0 "parity") "cos")) "rel_l2" (get (get c0 "parity") "rel_l2")))))
+                   "cell-cls-valid? accepted missing parity.max_abs")
+          (assert! (not (cell-cls-valid? (put c0 "frameworks" (put f0 "pytorch_native_cg" (put (put n0 "alien_speedup" 1.0191) "min_pair_speedup" 0.9991)))))
+                   "cell-cls-valid? accepted off-grid/sub-threshold native WIN")
+          (assert! (not (cell-cls-valid? (put c0 "alien" (put (get c0 "alien") "tok_s" (f64+ (f64 (get (get c0 "alien") "tok_s")) 0.001)))))
+                   "cell-cls-valid? accepted off-grid Alien tok_s")
+          (assert! (not (cell-cls-valid? (put c0 "frameworks" (put f0 sb0 (put sa0 "median_ms" (f64+ (f64 (get sa0 "median_ms")) 0.00001))))))
+                   "cell-cls-valid? accepted off-grid rival median_ms")
+          (let* ((c17 (at cv 17)) (c13 (at cv 13)) (f13 (get c13 "frameworks"))
+                 (sb13 (sj/jget-str c13 "strongest_baseline" "")) (sa13 (get f13 sb13))
+                 (sa-fw (put (put (put (put sa13 "median_ms" 0.8672) "tok_s" 9225.4) "alien_speedup" 1.02) "min_pair_speedup" 1.0))
+                 (c13-fw (put (put (put c13 "frameworks" (put f13 sb13 sa-fw)) "speedup_vs_strongest" 1.02) "min_pair_speedup_vs_strongest" 1.0))
+                 (sa-jb (put (put sa13 "alien_speedup" 1.059) "min_pair_speedup" 1.059))
+                 (c13-jb (put (put (put c13 "frameworks" (put f13 sb13 sa-jb)) "speedup_vs_strongest" 1.059) "min_pair_speedup_vs_strongest" 1.059)))
+            (assert! (not (cell-cls-valid? (put c0 "alien" (put (get c0 "alien") "tok_s" 820.90000001))))
+                     "cell-cls-valid? accepted near-grid Alien tok_s=820.90000001")
+            (assert! (not (cell-cls-valid? (put c17 "alien" (put (get c17 "alien") "tok_s" 324.5))))
+                     "cell-cls-valid? accepted impossible lower-bound Alien tok_s=324.5 at 3.0811ms")
+            (assert! (not (cell-cls-valid? c13-fw))
+                     "cell-cls-valid? accepted impossible joint-interval false WIN")
+            (assert! (not (cell-cls-valid? c13-jb))
+                     "cell-cls-valid? accepted impossible joint-interval min_pair_speedup=1.059"))))
+      (print (cat "  [PASS] Part 3: Canonical 45-cell JSON + live PTX & source_tree + backend/ELF/OSS-ver tie-back verified (native="
                   (str (nth 1 tals)) "W/" (str (nth 2 tals)) "T/" (str (nth 3 tals)) "L strongest="
                   (str (nth 4 tals)) "W/" (str (nth 5 tals)) "T/" (str (nth 6 tals)) "L)\n"))
       t)))
@@ -412,6 +668,7 @@
   (assert-collect-fails! bin (at ds 1) out-ok "directory symlink not permitted" (cat tag ":symlink_raw_dir"))
   (assert-collect-fails! bin (at ds 0) out-sym "output path must not be a symlink" (cat tag ":symlink_out"))
   (assert-collect-fails! bin (at ds 2) out-ok "non-OSS or unapproved version string in manifest.torch_version" (cat tag ":non_oss_local_ver"))
+  (assert-collect-fails! bin (at ds 31) out-ok "non-OSS or unapproved version string in manifest.torch_version" (cat tag ":empty_plus_ver"))
   (assert-collect-fails! bin (at ds 3) out-ok "manifest invalid base_commit" (cat tag ":bad_base_commit_fmt"))
   (assert-collect-fails! bin (at ds 4) out-ok "manifest base_commit is not a valid commit" (cat tag ":bad_base_commit_missing"))
   (assert-collect-fails! bin (at ds 5) out-ok "unsafe or invalid characters in manifest.gpu" (cat tag ":gpu_injection"))
@@ -475,7 +732,9 @@
 
 ;; Populates all 30 negative tamper directories under tmp and returns them as a vector.
 (def- build-tamper-dirs! ((tmp str)) -> (vec str) (!io !fs !fs-ro !exec !try)
-  (let* ((bc-ok "a6fe9ce5737db5687e5e753d287c14c8a9cf8870")
+  (let* ((hr (sh/exec-cmd (list "git" "rev-parse" "HEAD") nil))
+         (_hok (assert! (fx= (at hr 0) 0) "git rev-parse HEAD failed"))
+         (bc-ok (s/trim (at hr 1)))
          (z40 "0000000000000000000000000000000000000000")
          (f1 "1111111111111111111111111111111111111111111111111111111111111111")
          (f2 "2222222222222222222222222222222222222222222222222222222222222222")
@@ -491,7 +750,7 @@
          (d18 (cat tmp "/r_partgpu")) (d19 (cat tmp "/r_infeas"))
          (d20 (cat tmp "/r_dupgpu")) (d21 (cat tmp "/r_alnstr")) (d22 (cat tmp "/r_ptstr")) (d23 (cat tmp "/r_ptinfeas"))
          (d24 (cat tmp "/r_longdev")) (d25 (cat tmp "/r_subaln")) (d26 (cat tmp "/r_subpt"))
-         (d27 (cat tmp "/r_badattn")) (d28 (cat tmp "/r_badsweep")) (d29 (cat tmp "/r_badhits")) (d30 (cat tmp "/r_badprep"))
+         (d27 (cat tmp "/r_badattn")) (d28 (cat tmp "/r_badsweep")) (d29 (cat tmp "/r_badhits")) (d30 (cat tmp "/r_badprep")) (d31 (cat tmp "/r_emptyplus"))
          (long-dev (cat "NVIDIA H100 " (s/repeat "X" 130))))
     (sh/mkdir-p d0) (sh/exec-cmd (list "ln" "-s" d0 d1) nil)
     (write-valid-bound-dir! d2 "2.11.0+local" bc-ok "NVIDIA H100" nil nil) (sh/mkdir-p (cat d2 "/nested"))
@@ -567,9 +826,10 @@
     (write-valid-bound-dir! d30 "2.11.0+cu128" bc-ok "NVIDIA H100" nil nil)
     (write-subpair! d30 0 "pytorch_native_cg" (fx* 1 u) (fx* 2 u) (fx* 3 u) (fx* 4 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
     (patch-p0-json! d30 "aln" "\"lt_prep_caches\":true," "\"lt_prep_caches\":false,")
-    (vec d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 d18 d19 d20 d21 d22 d23 d24 d25 d26 d27 d28 d29 d30)))
+    (write-valid-bound-dir! d31 "2.11.0+" bc-ok "NVIDIA H100" nil nil)
+    (vec d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 d18 d19 d20 d21 d22 d23 d24 d25 d26 d27 d28 d29 d30 d31)))
 
-;; Compiles collector at -Os and -O2 and verifies exact-error fail-closed rejection across all 70 tamper cases.
+;; Compiles collector at -Os and -O2 and verifies exact-error fail-closed rejection across all 72 tamper cases.
 (def- test-collector-fail-closed! () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "wave_b_col"))
          (repo-abs (str (sh/cwd)))
@@ -586,7 +846,7 @@
     (run-tamper-suite! b-os "os" tmp repo-abs ds out-ok out-sym)
     (run-tamper-suite! b-o2 "o2" tmp repo-abs ds out-ok out-sym)
     (sh/rm-rf tmp)
-    (print "  [PASS] Part 4: Collector -Os and -O2 exact-error fail-closed tamper checks (70 cases) passed\n")
+    (print "  [PASS] Part 4: Collector -Os and -O2 exact-error fail-closed tamper checks (72 cases) passed\n")
     t))
 
 ;; Top-level execution (compatible with both build/alien-run and tests/ml/run_ml_tests.aln).
