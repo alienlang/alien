@@ -56,9 +56,7 @@
     (num-steps i64)
     (refine-iters i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal validation, rounding, and scaling helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks exact shape length == rows * cols without fixnum multiplication overflow.
   (def- shape-matches-p ((total i64) (rows i64) (cols i64)) -> bool
@@ -67,8 +65,7 @@
          (fx= (fxmod total cols) 0)
          (fx= (fx/ total cols) rows)))
 
-  ;; Single-pass 4x-unrolled check returning 0 (ok), 1 (non-finite), or 2 (INT8 dequant overflow); preserves non-finite precedence.
-  ;; Fast path avoids per-element division for all finite values with |x| < 1e305 (NaN/Inf/huge fall to exact check).
+  ;; Single-pass 4x-unrolled check returning 0 (ok), 1 (non-finite), or 2 (INT8 dequant overflow); preserves non-finite precedence. Fast path avoids per-element division for all finite values with |x| < 1e305 (NaN/Inf/huge fall to exact check).
   (def- check-quant-safe-f64 ((v f64-vec) (i i64) (n i64) (ovf bool)) -> i64
     (cond
       ((fx<= (fx+ i 4) n)
@@ -211,9 +208,7 @@
              (val (f64* (f64 (i64-vec-ref qdata idx)) scale)))
         (dequant-row-loop qdata base (fx+ j 1) k scale (f64-vec-set out idx val)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Weight quantization: symmetric per-channel INT8 (absmax and MSE clipping)
-  ;; ---------------------------------------------------------------------------
 
   ;; Iterates over output channels to build a QuantWeightPC using per-channel absmax scaling.
   (def- quant-weight-absmax-rows ((w f64-vec) (n i64) (k i64) (c i64)
@@ -414,9 +409,7 @@
         (t
          (dequant-weight-rows qdata scales n k 0 (f64-vec-make total 0.0))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Activation quantization: dynamic per-token and static per-tensor INT8
-  ;; ---------------------------------------------------------------------------
 
   ;; Iterates over token rows to build a dynamic per-row QuantAct.
   (def- quant-act-dyn-rows ((a f64-vec) (m i64) (k i64) (r i64)
@@ -513,9 +506,7 @@
         (t
          (dequant-act-rows qdata scales dyn m k 0 (f64-vec-make total 0.0))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure reference matmuls: f64, W8A16, and W8A8
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates an optional bias argument (nil or finite f64-vec of length n).
   (def- validate-bias ((where str) (bias any) (n i64)) -> (pair sym any)
@@ -1548,9 +1539,7 @@
          (cons 'ok (matmul-w8a8-u8-rows (cdr va) as dyn (cdr vw) ws
                                         bias 0 m n ka (f64-vec-make (fx* m n) 0.0)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Calibration quality metrics (SQNR, cosine similarity, MAE, max abs, RMSE)
-  ;; ---------------------------------------------------------------------------
 
   ;; Finds independent maxima (max|ref|, max|approx|, max|ref-approx|) to avoid overflow/underflow.
   (def- metrics-maxima ((ref f64-vec) (approx f64-vec) (i i64) (n i64)
@@ -1629,9 +1618,7 @@
              (t
               (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Signed int8 <-> two's-complement u8-vec packing for FFI interop
-  ;; ---------------------------------------------------------------------------
 
   ;; Packs signed int8 elements qv[i..n) into two's-complement bytes in out.
   (def- pack-i8-loop ((qv i64-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
