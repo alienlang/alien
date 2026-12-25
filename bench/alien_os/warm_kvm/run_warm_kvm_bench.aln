@@ -1,12 +1,14 @@
 #!/usr/bin/env alien-run
 ;;; bench/alien_os/warm_kvm/run_warm_kvm_bench.aln -- AlienOS sub-300 us warm KVM reset benchmark
 ;;; Builds the unmodified `alienos-x64.elf` kernel and `boot_probe` into a temp directory via
-;;; `examples/alien_os/boot_x64/build_boot.aln`, verifies both freestanding objects, runs 31 pinned rounds
+;;; `examples/alien_os/boot_x64/build_boot.aln`, verifies the freestanding objects, runs 31 pinned rounds
 ;;; on CPUs 32,33 (with fallback when unavailable), verifies the full SHA-256 RAM + vCPU + MSR + disk
 ;;; isolation witness, and writes results to a temp file unless `--write-results` or `--json PATH` is given.
+;;; `--vmm VMM --kernel ELF --disk FILE --baseline PROBE --json OUT [--cpus A,B]` runs a VMM that is already built. The
+;;; builder's launcher WORK/warm_kvm_run takes the same options without --vmm.
 
 (import sh :as sh)
-(import json :as json)
+(import sjson :as j)
 (import str :as s)
 
 ;; Execute a bounded subprocess and return its exit code, stdout, and stderr vector.
@@ -21,123 +23,269 @@
     (write-file path z64k)
     t))
 
-;; Validate every runtime witness counter in `isolation_witness` against strict zero-leak invariants.
-(def- witness-valid-p ((wit map)) -> bool
-  (let ((ver (get wit "sha256_verified_rounds"))
-        (tot (get wit "sha256_total_rounds"))
-        (pre-sec (get wit "pre_restore_secret_seen"))
-        (pre-ram (get wit "pre_restore_ram_dirty_seen"))
-        (pre-can (get wit "pre_restore_canary_seen"))
-        (mm (get wit "byte_mismatches_total"))
-        (leaks (get wit "secret_canary_leaks"))
-        (vcpu-v (get wit "vcpu_state_verified_rounds"))
-        (vcpu-mm (get wit "vcpu_state_mismatches_total"))
-        (dsk-v (get wit "disk_verified_rounds"))
-        (dsk-mm (get wit "disk_mismatches_total"))
-        (dsk-ro (get wit "disk_readonly"))
-        (gclean (get wit "guest_ps_and_mem_clean"))
-        (gver (get wit "guest_ps_and_mem_verified_rounds"))
-        (pvmask (get wit "pv_cpuid_masked"))
-        (nmsrs (get wit "msrs_restored_count"))
-        (vdist (get wit "pre_banner_vs_ready_vcpu_distinct")))
-    (and (numberp tot) (= tot 37)
-         (numberp ver) (= ver tot)
-         (numberp pre-sec) (= pre-sec tot)
-         (numberp pre-ram) (= pre-ram tot)
-         (numberp pre-can) (= pre-can tot)
-         (numberp mm) (= mm 0)
-         (numberp leaks) (= leaks 0)
-         (numberp vcpu-v) (= vcpu-v tot)
-         (numberp vcpu-mm) (= vcpu-mm 0)
-         (numberp dsk-v) (= dsk-v tot)
-         (numberp dsk-mm) (= dsk-mm 0)
-         (json/json-true-p dsk-ro)
-         (json/json-true-p gclean)
-         (numberp gver) (= gver tot)
-         (json/json-true-p pvmask)
-         (numberp nmsrs) (>= nmsrs 13) (equal (get wit "msrs_required_count") 13)
-         (json/json-true-p vdist))))
+;; ---- Raw report of the VMM (write_report in warm_kvm_main.aln) ----
 
-;; Verify the JSON output's full isolation witness and print a concise summary line.
-(def- check-results-json ((json-path str)) -> bool (!fs-ro !io)
-  (let* ((raw (read-file json-path))
-         (pr (json/parse raw)))
-    (if (not (car pr))
-      (progn (print-err (cat "FAIL: invalid JSON in " json-path ": " (str (cdr pr)))) nil)
-      (let* ((doc (cdr pr))
-             (wit (get doc "isolation_witness"))
-             (res (get doc "results")))
-        (if (not (and (equal (get doc "schema") "alien-os-warm-kvm-bench/2")
-                      (equal (get doc "runs") 31) (mapp wit) (witness-valid-p wit)))
-          (progn
-            (print-err (cat "FAIL: isolation witness check failed: " (str wit)))
-            nil)
-          (let ((ver (get wit "sha256_verified_rounds"))
-                (tot (get wit "sha256_total_rounds"))
-                (nmsrs (get wit "msrs_restored_count"))
-                (pre-ban (get (get res "warm_dirty_pre_banner_banner") "median_ns"))
-                (rdy-rst (get (get res "warm_dirty_ready_reset") "median_ns"))
-                (rdy-ps (get (get res "warm_dirty_ready_ps") "median_ns"))
-                (rdy-ps-p95 (get (get res "warm_dirty_ready_ps") "p95_ns")))
-            (print (cat "[PASS] warm_kvm_bench witness ok (" (str ver) "/" (str tot)
-                        " RAM+vCPU+MSR(" (str nmsrs) ")+disk verified, 0 mismatches, 0 leaks; reset="
-                        (str (/ rdy-rst 1000)) " us, ready+ps=" (str (/ rdy-ps 1000))
-                        " us med / " (str (/ rdy-ps-p95 1000)) " us p95, pre_banner="
-                        (str (/ pre-ban 1000)) " us)"))
-            t))))))
+;; u64 word i of raw.
+(def- word ((raw str) (i i64)) -> i64 (le-bytes raw (+ (* 8 i) 7) 8 0))
+(def- le-bytes ((raw str) (i i64) (n i64) (acc i64)) -> i64
+  (if (= n 0) acc (le-bytes raw (- i 1) (- n 1) (+ (* acc 256) (byte raw i)))))
 
-;; Build prerequisites, compile and execute warm_kvm_bench, and validate its freshly generated JSON.
-(def- run-suite ((cpus str) (out-json str)) -> i64 (!fs-ro !fs !exec !io)
-  (let ((cc (sh/which "cc")))
+;; Words i..i+n-1 of raw.
+(def- words ((raw str) (i i64) (n i64)) -> (list i64)
+  (if (= n 0) nil (cons (word raw i) (words raw (+ i 1) (- n 1)))))
+
+;; Lowercase digest k: 0 disk, then the snapshot and the vCPU state of the PVH, pre-banner and ready checkpoints.
+(def- digest ((raw str) (k i64)) -> str (s/bytes-to-hex (sub raw (+ 3440 (* 32 k)) (+ 3472 (* 32 k)))))
+
+;; JSON members "key": value at indentation ind from a flat list. A (text) value is inserted as it stands.
+(def- members ((ind str) (kvs list)) -> str
+  (let ((v (cadr kvs)))
+    (cat ind "\"" (car kvs) "\": " (if (pairp v) (car v) (j/encode v))
+         (if (null (cddr kvs)) "\n" (cat ",\n" (members ind (cddr kvs)))))))
+
+(def- flag ((x bool)) -> any (if x (j/json-true) (j/json-false)))
+
+;; Mean of 31 observations with sum `sum`, rounded to one decimal.
+(def- mean ((sum i64)) -> f64 (/ (f64 (/ (+ (* sum 10) 15) 31)) 10.0))
+
+;; v / d with `places` decimals, rounded half to even.
+(def- fixed ((v i64) (d i64) (places i64)) -> str
+  (let* ((n (* v (if (= places 1) 10 100))) (q (/ n d)) (r (- (* 2 (mod n d)) d))
+         (t0 (s/pad-left (str (if (or (> r 0) (and (= r 0) (= (mod q 2) 1))) (+ q 1) q)) (+ places 1) "0"))
+         (i (- (len t0) places)))
+    (cat (sub t0 0 i) "." (sub t0 i (len t0)))))
+
+(def- sum-of ((xs (list i64))) -> i64 (if (null xs) 0 (+ (car xs) (sum-of (cdr xs)))))
+
+;; First "key : value" value of /proc/cpuinfo text, or "".
+(def- cpu-field ((text str) (key str)) -> str
+  (let* ((i (string-find (cat "\n" text) (cat "\n" key) 0)) (c (if (< i 0) -1 (string-find text ":" i)))
+         (e (if (< c 0) -1 (string-find text "\n" c))))
+    (if (< e 0) "" (s/trim (sub text (+ c 1) e)))))
+
+;; Length of the numeric prefix of kernel release rel from i.
+(def- release-end ((rel str) (i i64)) -> i64
+  (if (and (< i (len rel)) (or (= (byte rel i) 46) (s/digits-p (sub rel i (+ i 1))))) (release-end rel (+ i 1)) i))
+
+;; The host as the report names it: kernel release without its build tag, CPU model, and whether it is a VM itself.
+(def- host-members () -> list !fs-ro
+  (let ((info (read-file "/proc/cpuinfo")) (rel (read-file "/proc/sys/kernel/osrelease")))
+    (list "kernel" (s/trim (cat "Linux " (sub rel 0 (release-end rel 0))))
+          "cpu_model" (if (equal (cpu-field info "model name") "") "unknown" (cpu-field info "model name"))
+          "nested_virtualization" (flag (member "hypervisor" (s/split-ws (cpu-field info "flags")))))))
+
+;; Benchmark settings and guest facts. Word 416 starts the Metrics {pages, peak, banner, ps} of the three dirty modes.
+(def- meta-members ((raw str)) -> list !fs-ro
+  (let* ((lo (word raw 428)) (hi (word raw 429)) (own (flag (= (word raw 464) 0))))
+    (append (host-members)
+      (list "pinned_requested_cpus" own "cpu_set" (list (cat "[" (str (word raw 462)) ", " (str (word raw 463)) "]"))
+            "cpu_set_fallback" (flag (= (word raw 464) 1))
+            "irqchip" "none (no KVM_CREATE_IRQCHIP; no in-kernel LAPIC/PIT)"
+            "guest_ram_bytes" 8388608 "guest_pages_total" 2048 "serial_transport" "pvh-packed-com1"
+            "elf_rw_start" lo "elf_rw_end" hi "elf_rw_bytes" (- hi lo) "dirty_logged_guard_bytes" (- 8388608 (- hi lo))
+            "dirty_pages_pvh_mean" (mean (word raw 416)) "dirty_pages_pvh_max" (word raw 417)
+            "dirty_pages_pre_banner_mean" (mean (word raw 420)) "dirty_pages_pre_banner_max" (word raw 421)
+            "dirty_pages_ready_mean" (mean (word raw 424)) "dirty_pages_ready_max" (word raw 425)
+            "io_exits_pre_banner_to_banner" (word raw 422) "io_exits_pre_banner_to_ps" (word raw 423)
+            "io_exits_ready_to_ps" (word raw 427)))))
+
+;; What the 37 untimed tenant cycles showed.
+(def- witness-members ((raw str)) -> list
+  (let* ((hot (- (word raw 429) (word raw 428))) (guard (- 8388608 hot)) (msrs (word raw 466)))
+    (list "workload" (cat "spawn secret + send 0 0 SECRET_CANARY_LEAK_TEST + blk-write 0 leak + guest guard-page writes"
+                          " + host canary")
+          "restore_mode" (cat "hybrid 3-slot: full copy of ELF RW segment (" (str hot) " B) + KVM_MEM_LOG_DIRTY_PAGES"
+                              " selective restore on remaining " (str guard) " B (" (fixed guard 1048576 2)
+                              " MiB) + host DMA/canary bitmap")
+          "vcpu_restore" (cat "full (sregs, regs, vcpu_events, debugregs, xsave, xcrs, mp_state, TSC offset, " (str msrs)
+                              " msrs via KVM_GET_MSR_INDEX_LIST, virtio, com1; no irqchip)")
+          "pv_cpuid_masked" (flag (= (word raw 467) 1)) "msrs_restored_count" msrs "msrs_required_count" 13
+          "pvh_snapshot_sha256" (digest raw 1) "pre_banner_snapshot_sha256" (digest raw 2)
+          "ready_snapshot_sha256" (digest raw 3) "pvh_vcpu_sha256" (digest raw 4)
+          "pre_banner_vcpu_sha256" (digest raw 5) "ready_vcpu_sha256" (digest raw 6)
+          "pre_banner_vs_ready_vcpu_distinct" (flag (not (equal (digest raw 5) (digest raw 6))))
+          "snapshot_note" (cat "banner emission is register/COM1-I/O driven so pre_banner and ready differ in vCPU state"
+                               " (RIP/regs) while 8 MiB RAM may remain identical")
+          "disk_sha256" (digest raw 0) "disk_readonly" (flag (= (word raw 468) 1))
+          "disk_verified_rounds" (word raw 469) "disk_mismatches_total" (word raw 470)
+          "pre_restore_secret_seen" (word raw 471) "pre_restore_ram_dirty_seen" (word raw 472)
+          "pre_restore_canary_seen" (word raw 473) "sha256_verified_rounds" (word raw 474)
+          "sha256_total_rounds" (word raw 475) "byte_mismatches_total" (word raw 476) "secret_canary_leaks" (word raw 477)
+          "vcpu_state_verified_rounds" (word raw 478) "vcpu_state_mismatches_total" (word raw 479)
+          "guest_ps_and_mem_verified_rounds" (word raw 480)
+          "guest_ps_and_mem_clean" (flag (= (word raw 480) (word raw 475))))))
+
+;; The 13 series in wire order: name, timing scope, and the metric words that the text report adds.
+(def- series () -> list
+  '(("cold_kvm_banner" "host-open-to-banner") ("cold_kvm_ps" "host-open-to-ps")
+    ("warm_full_memset_pvh_banner" "full-8MiB-memset-to-banner") ("warm_full_memset_pvh_ps" "full-8MiB-memset-to-ps")
+    ("warm_dirty_pvh_banner" "hybrid-rw-plus-dirty-pvh-to-banner" 416 nil)
+    ("warm_dirty_pvh_ps" "hybrid-rw-plus-dirty-pvh-to-ps")
+    ("warm_dirty_pre_banner_banner" "hybrid-rw-plus-dirty-snapshot-to-banner" 420 422)
+    ("warm_dirty_pre_banner_ps" "hybrid-rw-plus-dirty-snapshot-to-ps" nil 423)
+    ("warm_dirty_ready_reset" "hybrid-rw-plus-dirty-snapshot-to-ready" 424 nil)
+    ("warm_dirty_ready_ps" "hybrid-rw-plus-dirty-snapshot-ready-to-ps" nil 427)
+    ("linux_posix_spawn" "spawn-to-ready") ("linux_fork_exec" "fork-to-ready")
+    ("linux_unshare_user_mnt_pid" "unshare-launch-to-ready")))
+
+;; 1 when series id has no samples: only the namespace rival can be unavailable.
+(def- skipped-p ((raw str) (id i64)) -> bool (and (= id 12) (= (word raw 465) 0)))
+
+;; Series id onward as JSON members. Nearest rank for 31 samples: median is the 16th, p95 the 30th, p99 the 31st.
+(def- series-json ((raw str) (rows list) (id i64)) -> str
+  (let* ((xs (words raw (* 32 id) 31)) (o (s/sort-i64s xs)) (row (car rows)))
+    (cat "    \"" (car row) "\": {\n"
+         (members "      "
+           (append (list "timing_scope" (cadr row))
+             (if (skipped-p raw id) (list "status" "skipped" "skip_reason" "unshare unavailable")
+               (list "status" "ok" "runs" 31 "min_ns" (nth 0 o) "median_ns" (nth 15 o) "p95_ns" (nth 29 o)
+                     "p99_ns" (nth 30 o) "max_ns" (nth 30 o) "mean_ns" (mean (sum-of xs))
+                     "samples_ns" (list (cat "[" (string-join (map-str xs) ", ") "]"))))))
+         "    }" (if (null (cdr rows)) "\n" (cat ",\n" (series-json raw (cdr rows) (+ id 1)))))))
+
+(def- map-str ((xs list)) -> (list str) (if (null xs) nil (cons (str (car xs)) (map-str (cdr xs)))))
+
+;; The complete report document.
+(def- report-json ((raw str)) -> str !fs-ro
+  (cat "{\n"
+       (members "  "
+         (list "schema" "alien-os-warm-kvm-bench/2" "runs" 31 "warmup" 1 "percentile_method" "nearest-rank" "units" "ns"
+               "clock" "CLOCK_MONOTONIC_RAW" "meta" (list (cat "{\n" (members "    " (meta-members raw)) "  }"))
+               "isolation_witness" (list (cat "{\n" (members "    " (witness-members raw)) "  }"))
+               "results" (list (cat "{\n" (series-json raw (series) 0) "  }"))))
+       "}\n"))
+
+;; The k-th smallest sample of series id, from 0.
+(def- rank ((raw str) (id i64) (k i64)) -> i64 (nth k (s/sort-i64s (words raw (* 32 id) 31))))
+
+;; ns as microseconds with one decimal, right-aligned in 7 columns.
+(def- us ((ns i64)) -> str (s/pad-left (fixed ns 1000 1) 7 " "))
+
+;; Text report, from the same words as the JSON.
+(def- series-text ((raw str) (rows list) (id i64)) -> str
+  (if (or (null rows) (skipped-p raw id)) ""
+    (let* ((row (car rows)) (extra (cddr row))
+           (pgs (if (null extra) nil (car extra))) (io (if (null extra) nil (cadr extra)))
+           (notes (append (if pgs (list (cat "restored=" (str (mean (word raw pgs))) "/2048 pgs")) nil)
+                          (if io (list (cat "io=" (str (word raw io)))) nil))))
+      (cat "  " (s/pad-right (car row) 28 " ") " median=" (us (rank raw id 15)) " us  p95=" (us (rank raw id 29)) " us"
+           (if (null notes) "" (cat "  (" (string-join notes ", ") ")")) "\n" (series-text raw (cdr rows) (+ id 1))))))
+
+(def- report-text ((raw str)) -> str
+  (let ((n (lambda (i) (str (word raw i)))))
+    (cat "AlienOS Warm KVM Reset Benchmark (31 runs, CPUs " (funcall n 462) "," (funcall n 463) " "
+         (if (= (word raw 464) 0) "pinned" "fallback") ", " (funcall n 466) " MSRs, PV-CPUID masked):\n"
+         (series-text raw (series) 0)
+         "  ISOLATION WITNESS: " (funcall n 474) "/" (funcall n 475) " RAM SHA-256 + " (funcall n 478) "/" (funcall n 475)
+         " vCPU/MSR + " (funcall n 469) "/" (funcall n 475) " disk SHA-256 + " (funcall n 471) "/" (funcall n 472) "/"
+         (funcall n 473) " pre-dirty verified (mismatches="
+         (str (+ (word raw 476) (+ (word raw 479) (word raw 470)))) ", leaks=" (funcall n 477) ")")))
+
+;; ---- Running the VMM ----
+
+;; Canonical CPU pair "A,B" of two different CPUs below 1024 as a list, or nil.
+(def- cpu-pair ((v str)) -> (list str)
+  (let* ((p (s/split-char v ",")) (ok (lambda (x) (let ((n (s/parse-uint x))) (and n (< n 1024) (equal (str n) x))))))
+    (if (and (= (length p) 2) (funcall ok (car p)) (funcall ok (cadr p)) (not (equal (car p) (cadr p)))) p nil)))
+
+;; True when the report path names one of the benchmark's inputs, also through links.
+(def- alias-p ((out str) (inputs (list str))) -> bool !exec
+  (and (pairp inputs)
+       (or (equal out (car inputs)) (= (at (sh/exec-cmd (list "test" out "-ef" (car inputs)) "") 0) 0)
+           (alias-p out (cdr inputs)))))
+
+;; Reports a failure like the VMM does.
+(def- failed ((what str)) -> i64 !io (progn (print-err (cat "warm_kvm_bench: " what)) 1))
+
+;; True when words is of raw all equal v.
+(def- words-are ((raw str) (is (list i64)) (v i64)) -> bool
+  (or (null is) (and (= (word raw (car is)) v) (words-are raw (cdr is) v))))
+
+;; True when every sample from series id on is a positive time.
+(def- samples-ok ((raw str) (id i64)) -> bool
+  (or (>= id 13) (and (or (skipped-p raw id) (> (rank raw id 0) 0)) (samples-ok raw (+ id 1)))))
+
+;; Check a raw report before anything is published: its size, every sample, and every runtime witness counter against
+;; strict zero-leak invariants. The VMM applies the same rules before it writes a report.
+(def- report-ok ((raw str)) -> bool
+  (and (= (len raw) 3848) (words-are raw (list 469 471 472 473 474 475 478 480) 37)
+       (words-are raw (list 470 476 477 479) 0) (words-are raw (list 467 468) 1) (>= (word raw 466) 13)
+       (not (equal (digest raw 5) (digest raw 6))) (samples-ok raw 0)))
+
+;; Runs a built VMM, publishes its JSON report atomically, then prints the text report. Returns the raw report and the
+;; VMM's exit code, 1 when the report cannot be published, or 0.
+(def- run-vmm ((vmm str) (inputs (list str)) (cpus (list str)) (more (list str)) (out str)) -> (pair i64 str)
+  (!fs-ro !fs !exec !io !try)
+  (cond
+    ((alias-p out inputs) (cons (failed "report path aliases a benchmark input") ""))
+    ((not (eq (at (xa-try (lambda () (or (sh/symlink-p out) (sh/dir-p out)))) 1) nil))
+     (cons (failed "cannot publish benchmark report to an unreachable path, a link or a directory") ""))
+    (t
+     (let* ((r (run-bounded 180 (append (list vmm) inputs cpus more))) (raw (at r 1)))
+       (if (> (len (at r 2)) 0) (print-err (s/rstrip-nl (at r 2))))
+       (cons (cond
+               ((not (= (at r 0) 0)) (at r 0))
+               ((not (report-ok raw)) (failed "malformed raw report or failed isolation witness"))
+               ((or (alias-p out inputs) (not (sh/write-atomic out (report-json raw) 384)))
+                (failed "cannot publish benchmark report"))
+               (t (print (report-text raw)) 0))
+             raw)))))
+
+;; Option values of the --vmm form by name, or nil for an unknown, repeated or bad one.
+(def- vmm-opts ((xs (list str)) (m map)) -> (? map)
+  (cond
+    ((null xs) m)
+    ((or (null (cdr xs)) (has m (car xs)) (equal (cadr xs) "") (s/starts-with (cadr xs) "--")
+         (not (member (car xs) (list "--kernel" "--disk" "--baseline" "--json" "--cpus")))) nil)
+    (t (vmm-opts (cddr xs) (put m (car xs) (cadr xs))))))
+
+;; The --vmm form. --test-leak in front reaches the VMM, and only a fault-test build accepts it.
+(def- vmm-main ((vmm str) (args (list str))) -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((leak (and (pairp args) (equal (car args) "--test-leak")))
+         (m (or (vmm-opts (if leak (cdr args) args) (map)) (map)))
+         (paths (list (get-or m "--kernel" nil) (get-or m "--disk" nil) (get-or m "--baseline" nil)))
+         (cpus (cpu-pair (get-or m "--cpus" "32,33"))))
+    (if (or (member nil paths) (not (has m "--json")) (null cpus))
+      (progn (print-err (cat "usage: run_warm_kvm_bench.aln --vmm VMM --kernel ELF --disk FILE --baseline PROBE --json OUT"
+                             " [--cpus A,B]")) 2)
+      (car (run-vmm vmm paths cpus (if leak (list "--test-leak") nil) (get m "--json"))))))
+
+;; Check that the published JSON reads back, and print a concise summary line.
+(def- check-report ((raw str) (json-path str)) -> bool (!fs-ro !io)
+  (let ((us (lambda (id k) (str (/ (rank raw id k) 1000)))))
+    (if (not (eq (car (j/decode (read-file json-path))) 'ok))
+      (progn (print-err (cat "FAIL: invalid JSON in " json-path)) nil)
+      (progn
+        (print (cat "[PASS] warm_kvm_bench witness ok (37/37 RAM+vCPU+MSR(" (str (word raw 466))
+                    ")+disk verified, 0 mismatches, 0 leaks; reset=" (funcall us 8 15) " us, ready+ps=" (funcall us 9 15)
+                    " us med / " (funcall us 9 29) " us p95, pre_banner=" (funcall us 6 15) " us)"))
+        t))))
+
+;; Compile the kernel and warm_kvm_bench in work, run it, and validate its report.
+(def- run-in ((work str) (cpus (list str)) (out-json str)) -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((script (lambda (path) (list "./build/alien-run" "--lib-dir" "lib" path work))) (disk (cat work "/disk.img"))
+         (out (if (equal out-json "") (cat work "/results.json") out-json))
+         (b (run-bounded 180 (funcall script "examples/alien_os/boot_x64/build_boot.aln")))
+         (c (if (= (at b 0) 0) (run-bounded 240 (funcall script "bench/alien_os/warm_kvm/build_warm_kvm.aln")) b)))
     (cond
-      ((not cc) (progn (print "[SKIP] warm_kvm_bench: cc not found") 0))
-      ((not (sh/exists-p "/dev/kvm")) (progn (print "[SKIP] warm_kvm_bench: /dev/kvm not found") 0))
-      ((not (sh/exec-p "build/alien-compiler"))
-       (progn (print "[SKIP] warm_kvm_bench: build/alien-compiler not found") 0))
+      ((= (at b 0) 77) (print (s/trim (at b 1))) 0)
+      ((not (= (at c 0) 0)) (print-err (cat "FAIL: build/verify warm KVM:\n" (at c 1) (at c 2))) 1)
       (t
-       (let ((work (sh/mktemp-dir "alien-warm-kvm")))
-         (if (null work)
-           (progn (print-err "FAIL: mktemp-dir failed") 1)
-           (let* ((b (run-bounded 180 (list "./build/alien-run" "--lib-dir" "lib"
-                                            "examples/alien_os/boot_x64/build_boot.aln" work)))
-                  (brc (at b 0)))
-             (cond
-               ((= brc 77) (progn (print (s/trim (at b 1))) (sh/rm-rf work) 0))
-               ((not (= brc 0))
-                (progn (print-err (cat "FAIL: build_boot.aln failed:\n" (at b 1) (at b 2)))
-                       (sh/rm-rf work) 1))
-               (t
-                (let* ((disk (cat work "/disk.img"))
-                       (bin (cat work "/warm_kvm_bench"))
-                       (jpath (if (equal out-json "") (cat work "/results.json") out-json))
-                       (_ (write-disk-image disk))
-                       (cr (run-bounded 240 (list "./build/alien-run" "--lib-dir" "lib"
-                                                  "bench/alien_os/warm_kvm/build_warm_kvm.aln" work))))
-                  (if (not (= (at cr 0) 0))
-                    (progn (print-err (cat "FAIL: build/verify warm KVM:\n" (at cr 1) (at cr 2)))
-                           (sh/rm-rf work) 1)
-                    (let* ((rr (run-bounded 180 (list bin
-                                                      "--kernel" (cat work "/alienos-x64.elf")
-                                                      "--disk" disk
-                                                      "--baseline" (cat work "/boot_probe")
-                                                      "--cpus" cpus
-                                                      "--json" jpath)))
-                           (rrc (at rr 0)))
-                      (if (not (equal (at rr 1) "")) (print (s/rstrip-nl (at rr 1))))
-                      ;; Keep notes from a successful run visible, such as the slower /dev/zero full wipe.
-                      (if (and (= rrc 0) (not (equal (at rr 2) ""))) (print-err (s/rstrip-nl (at rr 2))))
-                      (let ((rc (cond
-                                  ((= rrc 77)
-                                   (let ((msg (s/trim (at rr 2))))
-                                     (print (if (and (>= (len msg) 6) (equal (sub msg 0 6) "[SKIP]")) msg
-                                                (cat "[SKIP] warm_kvm_bench: " msg)))
-                                     0))
-                                  ((not (= rrc 0))
-                                   (progn (print-err (cat "FAIL: warm_kvm_bench exited " (str rrc) ":\n" (at rr 2))) 1))
-                                  ((check-results-json jpath) 0)
-                                  (t 1))))
-                        (sh/rm-rf work)
-                        rc)))))))))))))
+       (write-disk-image disk)
+       (let ((r (run-vmm (cat work "/warm_kvm_bench") (list (cat work "/alienos-x64.elf") disk (cat work "/boot_probe"))
+                         cpus nil out)))
+         (cond
+           ((= (car r) 77) (print "[SKIP] warm_kvm_bench: KVM or a pair of CPUs is unavailable") 0)
+           ((and (= (car r) 0) (check-report (cdr r) out)) 0)
+           (t 1)))))))
+
+;; Check the prerequisites and run everything in a temporary directory.
+(def- run-suite ((cpus (list str)) (out-json str)) -> i64 (!fs-ro !fs !exec !io !try)
+  (cond
+    ((not (sh/which "cc")) (print "[SKIP] warm_kvm_bench: cc not found") 0)
+    ((not (sh/exists-p "/dev/kvm")) (print "[SKIP] warm_kvm_bench: /dev/kvm not found") 0)
+    ((not (sh/exec-p "build/alien-compiler")) (print "[SKIP] warm_kvm_bench: build/alien-compiler not found") 0)
+    (t (sh/with-temp-dir "alien-warm-kvm" (lambda (work) (run-in work cpus out-json))))))
 
 ;; Parse optional `--cpus A,B`, `--write-results`, and `--json PATH` CLI flags.
 ;; Defaults to a temp JSON path so test invocations never dirty tracked `results.json`.
@@ -153,6 +301,8 @@
     (t (error (cat "usage: run_warm_kvm_bench.aln [--cpus A,B] [--write-results | --json PATH] (got " (car args) ")")))))
 
 ;; CLI entrypoint for the warm KVM reset benchmark harness.
-(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
-  (let ((cfg (parse-args (cdr (sys-argv)) "32,33" "")))
-    (run-suite (car cfg) (cdr cfg))))
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (pairp (cdr args)) (equal (car args) "--vmm")) (vmm-main (cadr args) (cddr args))
+      (let* ((cfg (parse-args args "32,33" "")) (cpus (cpu-pair (car cfg))))
+        (if (null cpus) (progn (print-err "usage: --cpus needs two different CPU ids") 2) (run-suite cpus (cdr cfg)))))))

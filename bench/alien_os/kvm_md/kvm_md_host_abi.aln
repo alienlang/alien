@@ -20,15 +20,12 @@
 (const SYS_munmap 11)
 (const SYS_rt_sigprocmask 14)
 (const SYS_ioctl 16)
-(const SYS_writev 20)
 (const SYS_setitimer 38)
 (const SYS_getpid 39)
-(const SYS_uname 63)
 (const SYS_rt_sigtimedwait 128)
 (const SYS_gettid 186)
 (const SYS_futex 202)
 (const SYS_sched_setaffinity 203)
-(const SYS_sched_getaffinity 204)
 (const SYS_clock_gettime 228)
 (const SYS_exit_group 231)
 (const SYS_tgkill 234)
@@ -58,7 +55,6 @@
 (const CLOCK_MONOTONIC_RAW 4)
 (const $futex-wait 128 "FUTEX_WAIT | FUTEX_PRIVATE_FLAG")
 (const $futex-wake 129 "FUTEX_WAKE | FUTEX_PRIVATE_FLAG")
-(const CPU_SETSIZE 1024)
 (const EPERM 1)
 (const ENOENT 2)
 (const EINTR 4)
@@ -323,10 +319,14 @@
 (const KMD_ROUTINES_COUNT 20)
 (const KMD_EXIT_NO_KVM 77)
 
-;; Environment variables by position (env_index); benchmark modes; implementations; handlers; workloads; untimed probe
+;; Switches of a run (bits of K3 env); benchmark modes; implementations; handlers; workloads; untimed probe
 ;; fixtures.
 (const $env-single 0)
+(const $env-no-pcid 1)
+(const $env-no-invpcid 2)
 (const $env-require 3)
+(const $env-no-linux 4)
+(const $no-kvm 5)
 (const $m-bench 0)
 (const $m-probe 1)
 (const $m-witness 2)
@@ -530,13 +530,10 @@
   (deadline u64) (limit i64) (al_now TimeRec) (al_timer Itimer) (timer Itimer)
   ;; Hand-off to vCPU 1: 0 idle, 1 requested, 2 done, 3 quit; 1 once the thread is gone; entry point and argument.
   (hand u32) (gone u32) (peer_on i64) (peer_tid i64) (job_rip u64) (job_rdi u64)
-  ;; Command line. Paths are addresses, 0 when not given. opts has bit n for option n.
-  (mode i64) (opts i64) (pending i64) (npos i64) (prog u64) (prog_n i64) (path0 u64) (path1 u64) (bad_paths i64)
-  (pos_mode i64) (num0 i64) (num1 i64) (num2 i64) (num3 i64) (kernel u64) (offsets u64) (layout u64) (kvm_dev u64)
-  (timeout i64) (io_case i64) (cpu0 i64) (cpu1 i64) (rounds i64) (iters i64)
-  ;; Environment: bit n for the n-th KMD_* name that is present, bit 8 + n when it is "1". only is the KMD_ONLY workload
-  ;; (-1 for all, 8 for an unknown name); watchdog is KMD_WATCHDOG_SECS (0 not set, -1 invalid) and its text.
-  (env i64) (only i64) (watchdog i64) (wd_text u64) (wd_n i64)
+  ;; The 14 arguments in order, and how many were given. Paths are addresses, 0 when not given. env holds the switches,
+  ;; only the one workload to run (9 for all, 8 for none), watchdog KMD_WATCHDOG_SECS (0 when not set).
+  (kvm_dev u64) (kernel u64) (offsets u64) (layout u64) (mode i64) (timeout i64) (io_case i64) (cpu0 i64) (cpu1 i64)
+  (rounds i64) (iters i64) (env i64) (only i64) (watchdog i64) (args i64)
   ;; VM.
   (kvm i64) (vm i64) (vcpu1 i64) (single i64) (kvm_ok i64) (reason i64) (open_errno i64) (tsc_khz i64) (pcid i64)
   (invpcid i64) (smep i64) (smap i64) (umip i64) (xcr0 i64) (stat FileStat) (region KvmRegion) (msrs KvmMsrs)

@@ -93,13 +93,14 @@ TAP MTU below 128 is not supported")
 (def- vmm_err ((id i64) (e i64)) -> i64
   (return (- 0 (bit-or (shl id 12) (bit-and e 4095)))))
 
-;; Copies line id (from 0) of text tbl into out[0..len(out)) and returns its byte count (0 past the last line).
+;; Copies text id (from 0) of tbl, whose texts end at a newline or "|", into out[0..len(out)) and returns its byte
+;; count (0 past the last text).
 (def- vmm_copy_line ((out (slice u8 mut)) (tbl (slice u8)) (id i64)) -> i64
   (if (or (< id 0) (<= (len out) 0)) (return 0))
   (let ((i i64 0) (line i64 0) (w i64 0) (n i64 (len tbl)) (lim i64 (len out)))
     (while (and (< i n) (<= line id))
       (let ((c i64 (at tbl i)))
-        (if (= c 10)
+        (if (or (= c 10) (= c 124))
           (set! line (+ line 1))
           (if (and (= line id) (< w lim))
             (progn (put! out w c) (set! w (+ w 1))))))
@@ -117,32 +118,10 @@ TAP MTU below 128 is not supported")
     (if (< r 0) (return r))
     (return (+ (* (ptr-load-u64 ts 0) 1000000000) (ptr-load-u64 ts 1)))))
 
-;; Measures iters invocations of SYS_getppid (110) on CLOCK_MONOTONIC; returns elapsed ns or -errno.
-(def vmm_sys_cal_getppid ((ts (ptr u64 mut)) (iters i64)) -> i64
-  (if (<= iters 0) (return -22))
-  (let ((t0 i64 (call-leaf vmm_sys_clk_ns 1 ts)))
-    (if (< t0 0) (return t0))
-    (let ((i i64 0))
-      (while (< i iters)
-        (let ((_ i64 (linux-syscall 110)))
-          (set! i (+ i 1)))))
-    (let ((t1 i64 (call-leaf vmm_sys_clk_ns 1 ts)))
-      (if (< t1 0) (return t1))
-      (return (- t1 t0)))))
-
 ;; Generic ioctl wrapper via SYS_ioctl (16); returns raw kernel i64 (>= 0 or -errno).
 (def vmm_sys_ioctl ((fd i64) (req i64) (arg i64)) -> i64
   (if (< fd 0) (return -9))
   (return (linux-syscall 16 fd req arg)))
-
-;; Generic mincore wrapper via SYS_mincore (27); returns 0 or -errno.
-(def vmm_sys_mincore ((mem_addr i64) (mem_size i64) (res_addr i64)) -> i64
-  (if (or (= mem_addr 0) (= res_addr 0) (<= mem_size 0)) (return -22))
-  (return (linux-syscall 27 mem_addr mem_size res_addr)))
-
-;; Generic sched_yield wrapper via SYS_sched_yield (24).
-(def vmm_sys_sched_yield () -> i64
-  (return (linux-syscall 24)))
 
 ;; Fills buf (at host address buf_addr) via SYS_getrandom (318), retrying -EINTR (-4).
 ;; Returns 0 on full fill, -5 (-EIO) on unexpected zero return, or -errno.
@@ -1227,7 +1206,7 @@ TAP MTU below 128 is not supported")
         (put-u64! vstate 32 (+ (load-u64 vstate 32) 1))))
     (return 0)))
 
-;; Inline virtio-net backend (kick mode 3, vmm_plan_vhost). When a vCPU and its only vhost worker would share one core,
+;; Inline virtio-net backend (kick mode 3). When a vCPU and its only vhost worker would share one core,
 ;; every batch would pay an eventfd kick, a worker wakeup, two context switches, reschedule IPIs into the running guest
 ;; and a poll + read before the next KVM_RUN. The vCPU thread is already in the VMM at the HLT exit, so it moves the
 ;; frames itself. The owning driver and this device then run on one thread and never concurrently, so no notification
@@ -1662,7 +1641,7 @@ unexpected exit
 ;;     [280576..313344) 8 x 4096 B per-vCPU v: pscr/scr(2176)@0, reg(144)@2176, msr(24)@2320,
 ;;                      sigmask(8)@2368, ts(16)@2384, rscr(384)@2400, line(1024)@2784
 ;;     [313344..348160) main private: out(32768)@0, ko(32)@32704, sigmask(8)@32736, seeds(256)@32768,
-;;                      td(8)@33024, ts(16)@33032, usage(1024)@33056, cli_tmp(608)@34080
+;;                      td(8)@33024, ts(16)@33032, usage(1024)@33056
 ;;     [452608..454656) 16 x 64-byte cache-line-aligned Linux futex slots:
 ;;                      0:mem_ready 1:tap_lock 2:rtnl_lock 3:link_lock 4..11:dev_lock[0..7]
 ;;                      12:bar_mem 13:bar_pf 14:bar_setup 15:bar_run
@@ -1844,27 +1823,23 @@ unexpected exit
     (put-u64! g_scalars 48 t0)
     (return 0)))
 
-;; Applies one CLI key/value pair into g_cli; records kernel_addr or copies --tap into g_tap_name.
-;; Returns 0 on ok, -1 on invalid option/value.
-(def vmm_g_cli_opt ((k (slice u8)) (v (slice u8)) (v_addr i64)) -> i64
-  (let ((r i64 (call-leaf vmm_cli_opt k v g_cli)))
-    (if (< r 0) (return -1))
-    (if (= r 1)
-      (progn (if (= v_addr 0) (return -1)) (put-u64! g_scalars 136 v_addr)))
-    (if (= r 2)
-      (let ((n i64 (len v)) (i i64 0))
-        (if (or (<= n 0) (>= n 128)) (return -1))
-        (while (and (< i n) (< i 128)) (put! g_tap_name (bit-and i 127) (at v i)) (set! i (+ i 1)))
-        (put-u64! g_scalars 144 n)))
-    (return 0)))
+;; Takes argument `word` (1 kernel path, 2 TAP name, 3 configuration), the string v at v_addr. Returns 0, or -1 for a bad
+;; or surplus one.
+(def vmm_g_arg ((word i64) (v (slice u8)) (v_addr i64)) -> i64
+  (if (or (< word 1) (> word 3) (= (len v) 0) (= v_addr 0)) (return -1))
+  (if (= word 3) (return (call-leaf vmm_config v g_cli)))
+  (if (= word 1) (progn (put-u64! g_scalars 136 v_addr) (return 0)))
+  (if (>= (len v) 128) (return -1))
+  (put-u64! g_scalars 144 (call-leaf vmm_put_raw g_tap_name 0 v))
+  (return 0))
 
-;; Writes CLI usage text to stderr (fd 2).
+;; Writes the usage text to stderr (fd 2).
 (def vmm_g_usage ((io0 (slice u8 mut)) (io0_addr i64)) -> i64
   (if (or (= io0_addr 0) (< (len io0) 454656)) (return -22))
   (slice-sub ubuf io0 346400 1024)
-  (let ((n i64 (call-leaf vmm_cli_usage ubuf)))
-    (if (> n 0) (call-leaf vmm_sys_write_all 2 ubuf (+ io0_addr 346400) n))
-    (return 0)))
+  (let ((n i64 (call-leaf vmm_put_raw ubuf 0
+                 (bytes "Usage: uk_vmm takes the arguments that run_uk_web_bench.aln --vmm-args prints\n"))))
+    (return (call-leaf vmm_sys_write_all 2 ubuf (+ io0_addr 346400) n))))
 
 ;; Formats "UK_HOST syscall_ns=XX.X\n" for elapsed ns across 200000 getppid calls into out; returns length.
 (def vmm_g_fmt_cal ((out (slice u8 mut)) (el_ns i64)) -> i64
@@ -1878,18 +1853,9 @@ unexpected exit
     (put! out (+ p 2) 10)
     (return (+ p 3))))
 
-;; Finalizes CLI config (printing usage on failure, returning -1) and runs --calibrate getppid benchmark if set.
-;; Returns 0 on ok, -1 on usage error, or vmm_err.
-(def vmm_g_cli_finish ((io0 (slice u8 mut)) (io0_addr i64)) -> i64
+;; Runs the --calibrate getppid benchmark if set. Returns 0 or vmm_err.
+(def vmm_g_calibrate ((io0 (slice u8 mut)) (io0_addr i64)) -> i64
   (if (or (= io0_addr 0) (< (len io0) 454656)) (return (call-leaf vmm_err 63 22)))
-  (let ((j i64 0))
-    (while (< j 608) (put-u64! io0 (+ 347424 j) (load-u64 g_cli j)) (set! j (+ j 8))))
-  (slice-sub ctmp io0 347424 608)
-  (let ((fr i64 (call-leaf vmm_cli_finish ctmp)))
-    (let ((j i64 0))
-      (while (< j 608) (put-u64! g_cli j (load-u64 io0 (+ 347424 j))) (set! j (+ j 8))))
-    (if (!= fr 0)
-      (progn (call-leaf vmm_g_usage io0 io0_addr) (return -1))))
   (if (!= (load-u64 g_cli 72) 0)
     (let ((t0 i64 (call-leaf vmm_sys_clk_at 1 io0 io0_addr 168096)))
       (if (< t0 0) (return (call-leaf vmm_err 24 (- 0 t0))))
@@ -2326,20 +2292,11 @@ unexpected exit
 ;; Helper copying static g_cli/g_lay/g_vstate into fb (cli@0[608], lay@608[56], ctrs@664[448]).
 (def- vmm_g_copy_finish_state ((fb (slice u8 mut)) (ncpu i64)) -> i64
   (if (< (len fb) 1152) (return -22))
-  (let ((i i64 0))
-    (while (< i 608) (put-u64! fb i (load-u64 g_cli i)) (set! i (+ i 8))))
-  (let ((i i64 0))
-    (while (< i 56) (put-u64! fb (+ 608 i) (load-u64 g_lay i)) (set! i (+ i 8))))
+  (call-leaf vmm_copy_words fb 0 g_cli 0 76)
+  (call-leaf vmm_copy_words fb 608 g_lay 0 7)
   (let ((i i64 0))
     (while (and (< i ncpu) (< i 8))
-      (let ((src i64 (shl (bit-and i 7) 8)) (dst i64 (+ 664 (* (bit-and i 7) 56))))
-        (put-u64! fb dst (load-u64 g_vstate src))
-        (put-u64! fb (+ dst 8) (load-u64 g_vstate (+ src 8)))
-        (put-u64! fb (+ dst 16) (load-u64 g_vstate (+ src 16)))
-        (put-u64! fb (+ dst 24) (load-u64 g_vstate (+ src 24)))
-        (put-u64! fb (+ dst 32) (load-u64 g_vstate (+ src 32)))
-        (put-u64! fb (+ dst 40) (load-u64 g_vstate (+ src 40)))
-        (put-u64! fb (+ dst 48) (load-u64 g_vstate (+ src 48))))
+      (call-leaf vmm_copy_words fb (+ 664 (* i 56)) g_vstate (shl i 8) 7)
       (set! i (+ i 1))))
   (return 0))
 

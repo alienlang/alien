@@ -1,10 +1,11 @@
-;;; Typed Alien-S host of the K3 benchmark, part 6 of 6: command line, environment, the step machine and the report.
+;;; Typed Alien-S host of the K3 benchmark, part 6 of 6: arguments, the step machine and the samples. The options and
+;;; the environment of a run are parsed by ../kvm/run_kvm_md_bench.aln, which also reports the host.
 ;;;
-;;; kvm_md_bench.c calls k3_init, k3_arm for each Linux arm, k3_arg and k3_env for each string, k3_ready, and then
-;;; k3_step in a loop. Each step returns the one OP_* that only C can do; the next step finds its result in res. The
-;;; process ends inside a step. Each phase leaf below returns such an operation, or 0 to go on with the phase it set.
+;;; kvm_md_bench.c calls k3_init, k3_arm for each Linux arm, k3_arg for each argument, k3_ready, and then k3_step in a
+;;; loop. Each step returns the one OP_* that only C can do; the next step finds its result in res. The process ends
+;;; inside a step. Each phase leaf below returns such an operation, or 0 to go on with the phase it set.
 
-;; ---- Start: arguments and environment ----
+;; ---- Start: arguments ----
 
 ;; Starts from the zeroed arenas io and pio at addresses io_addr and pio_addr.
 (def k3_init ((io (slice u8 mut)) (io_addr i64) (pio (slice u8 mut)) (pio_addr i64)) -> i64
@@ -17,9 +18,6 @@
   (field-put! K3 vcpu1 io 0 -1)
   (field-put! K3 vm io 0 -1)
   (field-put! K3 kvm io 0 -1)
-  (field-put! K3 cpu0 io 0 -1)
-  (field-put! K3 cpu1 io 0 -1)
-  (field-put! K3 only io 0 -1)
   (call-leaf alarm_texts io)
   (return 0))
 
@@ -39,188 +37,55 @@
     (slice-memcpy! io (+ o (offsetof HostArm n0)) name 0 (len name))
     (return 0)))
 
-;; Prints the usage text around the program name in one writev and exits with 2.
 (def- usage ((io (slice u8 mut))) -> i64
-  (let ((v i64 (offsetof K3 cpus)) (line i64 (call-leaf here io $line)) (a i64 0) (b i64 0) (c i64 0)
-        (prog i64 (field-get K3 prog io 0)) (n i64 (field-get K3 prog_n io 0)))
-    (field-put! K3 pos io 0 0)
-    (call-leaf say io (msg "Usage: "))
-    (set! a (field-get K3 pos io 0))
-    (call-leaf say io (msg " AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU0 CPU1 [--no-kvm]\n       "))
-    (set! b (field-get K3 pos io 0))
-    (call-leaf say io (msg " [--kernel ELF --offsets FILE --layout FILE] [--kvm-dev PATH]\n"
-                              "          [--timeout 1..3600] [--io-case 0..3] [--cpu0 N] [--cpu1 N]\n"
-                              "          probe|witness|verify|io_test\n"))
-    (set! c (field-get K3 pos io 0))
-    (if (= prog 0)
-      (progn (call-leaf say io (msg "kvm_md_bench")) (set! prog (+ line c)) (set! n (- (field-get K3 pos io 0) c))))
-    ;; struct iovec: text, program, text, program, text.
-    (put-u64! io v line)
-    (put-u64! io (+ v 8) a)
-    (put-u64! io (+ v 16) prog)
-    (put-u64! io (+ v 24) n)
-    (put-u64! io (+ v 32) (+ line a))
-    (put-u64! io (+ v 40) (- b a))
-    (put-u64! io (+ v 48) prog)
-    (put-u64! io (+ v 56) n)
-    (put-u64! io (+ v 64) (+ line b))
-    (put-u64! io (+ v 72) (- c b))
-    (let ((_w i64 (linux-syscall SYS_writev 2 (call-leaf here io v) 5))) (set! _w 0))
-    (return (call-leaf exit_now 2))))
+  (call-leaf say io (msg "Usage: kvm_md_bench takes the 14 arguments that run_kvm_md_bench.aln --vmm-args prints\n"))
+  (return (call-leaf end io 2)))
 
-;; Number of option s from 1, or 0: --kernel --offsets --layout --kvm-dev take a path, --timeout --io-case --cpu0 --cpu1
-;; a number, --no-kvm (9) nothing.
-(def- option_index ((s (slice u8))) -> i64
-  (return (+ 1 (call-leaf word_index s
-    (msg "--kernel --offsets --layout --kvm-dev --timeout --io-case --cpu0 --cpu1 --no-kvm")))))
+;; Largest values of the numbers from K3 mode on.
+(const-table ARG_MAX (array u32 10) (4 3600 3 1023 1023 99 50000000 63 9 3600))
+(def- arg_max ((k i64)) -> i64 (return (table-ref ARG_MAX k)))
 
-(def- mode_index ((s (slice u8))) -> i64
-  (return (+ 1 (call-leaf word_index s (msg "probe witness verify io_test")))))
-
-;; Stores value s, a string at address addr, of option opt.
-(def- option ((io (slice u8 mut)) (opt i64) (s (slice u8)) (addr i64)) -> i64
-  (let ((n i64 (cond ((<= opt 4) (- (call-leaf k3_path_ok s) 1))
-                     ((= opt 5) (call-leaf k3_parse_dec s 1 3600))
-                     ((= opt 6) (call-leaf k3_parse_dec s 0 3))
-                     (t (call-leaf k3_parse_dec s 0 (- CPU_SETSIZE 1))))))
-    (if (< n 0) (call-leaf usage io))
-    (cond
-      ((= opt 1) (field-put! K3 kernel io 0 addr))
-      ((= opt 2) (field-put! K3 offsets io 0 addr))
-      ((= opt 3) (field-put! K3 layout io 0 addr))
-      ((= opt 4) (field-put! K3 kvm_dev io 0 addr))
-      ((= opt 5) (field-put! K3 timeout io 0 n))
-      ((= opt 6) (field-put! K3 io_case io 0 n))
-      ((= opt 7) (field-put! K3 cpu0 io 0 n))
-      (t (field-put! K3 cpu1 io 0 n)))
-    (return 0)))
-
-;; Takes positional argument j: a mode, or ELF, OFFSETS, ROUNDS, ITERS, CPU0 and CPU1. k3_ready judges them once their
-;; number is known.
-(def- positional ((io (slice u8 mut)) (j i64) (s (slice u8)) (addr i64)) -> i64
-  (cond
-    ((= j 0) (field-put! K3 pos_mode io 0 (call-leaf mode_index s)) (field-put! K3 path0 io 0 addr))
-    ((= j 1) (field-put! K3 path1 io 0 addr))
-    ((= j 2) (field-put! K3 num0 io 0 (call-leaf k3_parse_dec s 1 99)))
-    ((= j 3) (field-put! K3 num1 io 0 (call-leaf k3_parse_dec s 1000 50000000)))
-    ((= j 4) (field-put! K3 num2 io 0 (call-leaf k3_parse_dec s 0 (- CPU_SETSIZE 1))))
-    ((= j 5) (field-put! K3 num3 io 0 (call-leaf k3_parse_dec s 0 (- CPU_SETSIZE 1))))
-    (t (call-leaf usage io)))
-  (if (and (< j 2) (= (call-leaf k3_path_ok s) 0)) (field-put! K3 bad_paths io 0 1))
-  (field-put! K3 npos io 0 (+ j 1))
-  (return 0))
-
-;; Takes argument i, the string s at address addr.
+;; Takes argument i, the string s at address addr, into the i-th field from K3 kvm_dev on: four paths ("-" for none),
+;; then ten numbers.
 (def k3_arg ((io (slice u8 mut)) (i i64) (s (slice u8)) (addr i64)) -> i64
-  (if (= i 0)
-    (progn (field-put! K3 prog io 0 addr) (field-put! K3 prog_n io 0 (len s)) (return 0)))
-  (let ((pending i64 (field-get K3 pending io 0)) (opt i64 (call-leaf option_index s))
-        (seen i64 (field-get K3 opts io 0)))
-    (cond
-      ((!= pending 0)
-       (field-put! K3 pending io 0 0)
-       (call-leaf option io pending s addr))
-      ((!= opt 0)
-       (if (!= (bit-and (shr seen opt) 1) 0) (call-leaf usage io))
-       (field-put! K3 opts io 0 (bit-or seen (shl 1 opt)))
-       (if (< opt 9) (field-put! K3 pending io 0 opt)))
-      ((and (> (len s) 0) (= (at s 0) 45)) (call-leaf usage io))
-      (t (call-leaf positional io (field-get K3 npos io 0) s addr)))
+  (if (= i 0) (return 0))
+  (if (> i 14) (call-leaf usage io))
+  (let ((v i64 (if (> i 4) (call-leaf k3_parse_dec s 0 (call-leaf arg_max (- i 5)))
+                 (if (!= (call-leaf is_text s (msg "-")) 0) 0 addr))))
+    (if (< v 0) (call-leaf usage io))
+    (put-u64! io (+ (offsetof K3 kvm_dev) (* 8 (- i 1))) v)
+    (field-put! K3 args io 0 i)
     (return 0)))
 
-(def- env_index ((s (slice u8))) -> i64
-  (return (call-leaf word_index s
-    (msg "KMD_SINGLE_VCPU KMD_NO_PCID KMD_NO_INVPCID KMD_REQUIRE_KVM KMD_NO_LINUX KMD_ONLY KMD_WATCHDOG_SECS"))))
+;; Bit k of the switches: $env-* or $no-kvm.
+(def- env_one ((io (slice u8)) (k i64)) -> i64 (return (bit-and (shr (field-get K3 env io 0) k) 1)))
 
-;; Takes environment string s at address addr. Like getenv, the first definition of a name counts.
-(def k3_env ((io (slice u8 mut)) (s (slice u8)) (addr i64)) -> i64
-  (let ((eq i64 (call-leaf find_byte s 0 61)) (env i64 (field-get K3 env io 0)))
-    (if (or (>= eq (len s)) (> eq 20)) (return 0))
-    (slice-sub name s 0 eq)
-    (slice-sub value s (+ eq 1) (- (len s) (+ eq 1)))
-    (let ((k i64 (call-leaf env_index name)))
-      (if (or (< k 0) (!= (bit-and (shr env k) 1) 0)) (return 0))
-      (field-put! K3 env io 0 (bit-or env (shl (if (!= (call-leaf is_text value (msg "1")) 0) 257 1) k)))
-      (if (= (len value) 0) (return 0))
-      (if (= k 5)
-        (let ((w i64 (call-leaf workload_index value)))
-          (field-put! K3 only io 0 (if (< w 0) 8 w))))
-      (if (= k 6)
-        (progn
-          (field-put! K3 watchdog io 0 (call-leaf k3_parse_dec value 1 3600))
-          (field-put! K3 wd_text io 0 (+ addr (+ eq 1)))
-          (field-put! K3 wd_n io 0 (len value)))))
-    (return 0)))
+;; 1 when the arguments describe a run, else 0. The benchmark needs an image, a minimum of work, and two CPUs unless it has
+;; a single vCPU. The modes take all three image files or none, so that an external kernel never mixes with linked offsets
+;; or skips the layout check. They need KVM, and only verify may have two vCPUs.
+(def- args_ok ((io (slice u8))) -> i64
+  (let ((k i64 (field-get K3 kernel io 0)) (o i64 (field-get K3 offsets io 0)) (l i64 (field-get K3 layout io 0))
+        (mode i64 (field-get K3 mode io 0)) (single i64 (call-leaf env_one io $env-single))
+        (same i64 (if (= (field-get K3 cpu0 io 0) (field-get K3 cpu1 io 0)) 1 0)))
+    (if (!= (field-get K3 args io 0) 14) (return 0))
+    (if (= mode $m-bench)
+      (return (if (and (!= k 0) (!= o 0) (= single same) (>= (field-get K3 rounds io 0) 1)
+                       (>= (field-get K3 iters io 0) 1000)) 1 0)))
+    (if (or (= (call-leaf env_one io $no-kvm) 1) (and (= single 0) (or (!= mode $m-verify) (= same 1)))) (return 0))
+    (return (if (or (and (!= k 0) (!= o 0) (!= l 0)) (and (= k 0) (= o 0) (= l 0))) 1 0))))
 
-;; 1 when environment variable k (env_index) is "1", else 0.
-(def- env_one ((io (slice u8)) (k i64)) -> i64
-  (return (bit-and (shr (field-get K3 env io 0) (+ k 8)) 1)))
-
-;; The first two CPUs this process may use. With only one, the run has a single vCPU.
-(def- default_cpus ((io (slice u8 mut))) -> i64
-  (let ((o i64 (offsetof K3 cpus)) (c i64 0) (found i64 0))
-    (slice-memset! io o 0 128)
-    (field-put! K3 cpu0 io 0 0)
-    (field-put! K3 cpu1 io 0 1)
-    (if (<= (linux-syscall SYS_sched_getaffinity 0 128 (call-leaf here io o)) 0) (return 0))
-    (while (and (< c CPU_SETSIZE) (< found 2))
-      (if (!= (bit-and (shr (at io (+ o (shr c 3))) (bit-and c 7)) 1) 0)
-        (progn
-          (if (= found 0) (field-put! K3 cpu0 io 0 c))
-          (field-put! K3 cpu1 io 0 c)
-          (set! found (+ found 1))))
-      (set! c (+ c 1)))
-    (if (= found 1) (field-put! K3 single io 0 1))
-    (return 0)))
-
-;; Command line "[options] mode". The three image files are given together or not at all, so that an external kernel
-;; never mixes with linked offsets or skips the layout check.
-(def- mode_command ((io (slice u8 mut)) (opts i64)) -> i64
-  (let ((mode i64 (field-get K3 pos_mode io 0)) (files i64 (bit-and opts 14)) (cpus i64 (bit-and (shr opts 7) 3)))
-    (if (or (= mode 0) (!= (bit-and opts 512) 0) (!= (if (= mode $m-io) 64 0) (bit-and opts 64))
-            (and (!= files 0) (!= files 14)) (= cpus 2))
-      (call-leaf usage io))
-    (field-put! K3 mode io 0 mode)
-    (if (= cpus 0) (call-leaf default_cpus io))
-    (if (= cpus 1)
-      (progn (field-put! K3 cpu1 io 0 (field-get K3 cpu0 io 0)) (field-put! K3 single io 0 1)))
-    (return 0)))
-
-;; Command line "AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU0 CPU1".
-(def- bench_command ((io (slice u8 mut)) (opts i64)) -> i64
-  (if (or (!= (field-get K3 npos io 0) 6) (!= (bit-and opts 0x1c6) 0) (!= (field-get K3 bad_paths io 0) 0)
-          (< (field-get K3 num0 io 0) 0) (< (field-get K3 num1 io 0) 0) (< (field-get K3 num2 io 0) 0)
-          (< (field-get K3 num3 io 0) 0))
-    (call-leaf usage io))
-  (field-put! K3 mode io 0 $m-bench)
-  (field-put! K3 kernel io 0 (field-get K3 path0 io 0))
-  (field-put! K3 offsets io 0 (field-get K3 path1 io 0))
-  (field-put! K3 rounds io 0 (field-get K3 num0 io 0))
-  (field-put! K3 iters io 0 (field-get K3 num1 io 0))
-  (field-put! K3 cpu0 io 0 (field-get K3 num2 io 0))
-  (field-put! K3 cpu1 io 0 (field-get K3 num3 io 0))
-  (return 0))
-
-;; Judges the whole command line, blocks SIGUSR1, opens SIGALRM and starts the --timeout deadline. The caller installed
-;; both signal handlers before.
+;; Requires valid arguments, blocks SIGUSR1, opens SIGALRM and starts the --timeout deadline. The caller installed both
+;; signal handlers before.
 (def k3_ready ((io (slice u8 mut))) -> i64
-  (let ((opts i64 (field-get K3 opts io 0)) (timeout i64 (field-get K3 timeout io 0)) (single i64 0))
-    (if (!= (field-get K3 pending io 0) 0) (call-leaf usage io))
-    (if (= (field-get K3 npos io 0) 1) (call-leaf mode_command io opts) (call-leaf bench_command io opts))
+  (let ((timeout i64 (field-get K3 timeout io 0)))
+    (if (= (call-leaf args_ok io) 0) (call-leaf usage io))
     (call-leaf must io (call-leaf sigmask io SIG_BLOCK $sigusr1-bit) (msg "pthread_sigmask SIGUSR1"))
     (call-leaf must io (call-leaf sigmask io SIG_UNBLOCK $sigalrm-bit) (msg "pthread_sigmask SIGALRM"))
     (if (> timeout 0)
       (progn
         (field-put! K3 limit io 0 (+ (call-leaf monotonic io) (* timeout 1000000000)))
         (call-leaf arm io 0)))
-    (if (= (call-leaf env_one io $env-single) 1) (field-put! K3 single io 0 1))
-    (let ((mode i64 (field-get K3 mode io 0)) (same i64 (if (= (field-get K3 cpu0 io 0) (field-get K3 cpu1 io 0)) 1 0)))
-      (set! single (field-get K3 single io 0))
-      (if (and (= mode $m-bench) (!= single same))
-        (progn
-          (call-leaf say io (msg "Usage: kvm_md_bench: CPU0 and CPU1 must differ unless KMD_SINGLE_VCPU=1\n"))
-          (call-leaf end io 2)))
-      (if (and (!= mode $m-bench) (or (!= mode $m-verify) (= same 1))) (field-put! K3 single io 0 1)))
+    (field-put! K3 single io 0 (call-leaf env_one io $env-single))
     (field-put! K3 img io 0 (call-leaf must io (call-leaf map (- G_AOS_HI G_AOS) $map-anon -1)
                                             (msg "mmap Alien-S image")))
     (field-put! K3 img_n io 0 (- G_AOS_HI G_AOS))
@@ -232,75 +97,11 @@
   (let ((o i64 (+ $arms (* l (sizeof HostArm)))))
     (return (call-leaf k3_ref (+ o (offsetof HostArm n0)) (field-get HostArm name_n io o)))))
 
-;; Reads up to n bytes of the file named by text id into the scratch area. Returns the length, 0 on an error.
-(def- read_text ((io (slice u8 mut)) (path i64) (n i64)) -> i64
-  (let ((fd i64 (linux-syscall SYS_openat AT_FDCWD path $open-file 0)) (got i64 0) (r i64 1))
-    (if (< fd 0) (return 0))
-    (while (and (> r 0) (< got n))
-      (set! r (linux-syscall SYS_read fd (call-leaf here io (+ $scratch got)) (- n got)))
-      (if (= r (- 0 EINTR)) (progn (set! r 1) (continue)))
-      (if (> r 0) (set! got (+ got r))))
-    (call-leaf close_fd fd)
-    (return got)))
-
-;; 1 when text id occurs in s, else 0.
-(def- occurs ((s (slice u8)) (id i64)) -> i64
-  (let ((i i64 0))
-    (while (< i (len s))
-      (slice-sub rest s i (- (len s) i))
-      (if (!= (call-leaf starts rest id) 0) (return 1))
-      (set! i (+ i 1)))
-    (return 0)))
-
-;; Prints the CPU model from the first processor block of /proc/cpuinfo. Returns 1 when the host is itself a VM, else 0.
-(def- put_cpu ((io (slice u8 mut))) -> i64
-  (let ((n i64 (call-leaf read_text io (call-leaf path_of io (msg "/proc/cpuinfo")) 32768)) (pos i64 0) (model i64 0))
-    (while (< pos n)
-      (let ((nl i64 0) (colon i64 0) (hv i64 0) (kind i64 0))
-        (slice-sub text io $scratch n)
-        (set! nl (call-leaf find_byte text pos 10))
-        (slice-sub row text pos (- nl pos))
-        (set! colon (+ pos (call-leaf find_byte row 0 58)))
-        (if (!= (call-leaf starts row (msg "model name")) 0) (set! kind 1))
-        (if (!= (call-leaf starts row (msg "flags")) 0)
-          (progn (set! kind 2) (set! hv (call-leaf occurs row (msg " hypervisor")))))
-        (if (= kind 2) (return hv))
-        (if (and (= kind 1) (= model 0) (< (+ colon 2) nl) (< (- nl colon) 4000))
-          (progn
-            (set! model 1)
-            (call-leaf out io (msg "META cpu_model %s\n") (call-leaf k3_ref (+ $scratch (+ colon 2))
-                                                                            (- nl (+ colon 2))) 0)))
-        (set! pos (+ nl 1))))
-    (return 0)))
-
-;; Prints the first line of the sysfs report path about CPU vulnerability name.
-(def- put_vuln ((io (slice u8 mut)) (name i64) (path i64)) -> i64
-  (let ((n i64 (call-leaf read_text io (call-leaf path_of io path) 4000)))
-    (if (= n 0) (return 0))
-    (slice-sub text io $scratch n)
-    (let ((nl i64 (call-leaf find_byte text 0 10)))
-      (return (call-leaf out io (msg "META vuln_%s %s\n") name (call-leaf k3_ref $scratch nl))))))
-
-;; Prints the machine and guest facts that run_kvm_md_bench.aln stores with the results.
+;; Prints the guest facts that run_kvm_md_bench.aln stores with the results.
 (def- put_meta ((io (slice u8 mut))) -> i64
-  (let ((hv i64 0) (host i64 (field-get K3 host_khz io 0)) (guest i64 (field-get K3 tsc_khz io 0))
+  (let ((host i64 (field-get K3 host_khz io 0)) (guest i64 (field-get K3 tsc_khz io 0))
         (ok i64 (field-get K3 kvm_ok io 0)))
-    ;; struct utsname: six 65-byte strings, sysname first and release third.
-    (if (= (linux-syscall SYS_uname (call-leaf here io $scratch)) 0)
-      (progn
-        (slice-sub sys io $scratch 65)
-        (slice-sub rel io (+ $scratch 130) 65)
-        (let ((a i64 (call-leaf find_byte sys 0 0)) (b i64 (call-leaf find_byte rel 0 0))
-              (dash i64 (call-leaf find_byte rel 0 45)))
-          (call-leaf out io (msg "META kernel %s %s\n") (call-leaf k3_ref $scratch a)
-                     (call-leaf k3_ref (+ $scratch 130) (if (< dash b) dash b))))))
-    (set! hv (call-leaf put_cpu io))
-    (call-leaf put_vuln io (msg "spectre_v2") (msg "/sys/devices/system/cpu/vulnerabilities/spectre_v2"))
-    (call-leaf put_vuln io (msg "meltdown") (msg "/sys/devices/system/cpu/vulnerabilities/meltdown"))
-    (call-leaf put_vuln io (msg "spec_rstack_overflow")
-                        (msg "/sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow"))
-    (call-leaf fmt io (msg "META cpu0 %d\nMETA cpu1 %d\nMETA tsc_khz %u\nMETA kvm %d\nMETA host_is_vm %d\n")
-               (field-get K3 cpu0 io 0) (field-get K3 cpu1 io 0) (if (and (= ok 1) (!= guest 0)) guest host) ok hv 0)
+    (call-leaf out io (msg "META tsc_khz %u\nMETA kvm %d\n") (if (and (= ok 1) (!= guest 0)) guest host) ok)
     (if (= ok 1)
       (call-leaf fmt io (msg "META guest_pcid %d\nMETA guest_invpcid %d\nMETA guest_smep %d\n"
                                "META guest_smap %d\nMETA guest_umip %d\n")
@@ -367,7 +168,7 @@
   (return OP_REMAP))
 
 (def- phase_open ((io (slice u8 mut))) -> i64
-  (if (!= (bit-and (field-get K3 opts io 0) 512) 0)
+  (if (= (call-leaf env_one io $no-kvm) 1)
     (progn (call-leaf no_guest io (msg "--no-kvm") 0) (return (call-leaf go io 3))))
   (if (!= (call-leaf open_vm io) 0) (progn (call-leaf close_vm io) (return (call-leaf go io 3))))
   (call-leaf go io 2)
@@ -727,7 +528,7 @@
 (def- wl_on ((io (slice u8)) (w i64)) -> i64
   (let ((only i64 (field-get K3 only io 0)))
     (if (and (= (field-get K3 single io 0) 1) (= (call-leaf is_smp w) 1)) (return 0))
-    (return (if (or (= (field-get K3 pass io 0) 0) (< only 0) (= only w)) 1 0))))
+    (return (if (or (= (field-get K3 pass io 0) 0) (= only 9) (= only w)) 1 0))))
 
 ;; 1 when arm k can run here, else 0. The verify pass leaves out the floors.
 (def- arm_on ((io (slice u8)) (k i64)) -> i64
@@ -843,9 +644,9 @@
 ;; 1 when Linux arm l takes part, else 0.
 (def- linux_on ((io (slice u8)) (l i64)) -> i64
   (let ((w i64 (field-get HostArm wl io (+ $arms (* l (sizeof HostArm))))) (only i64 (field-get K3 only io 0)))
-    (if (!= (bit-and (field-get K3 env io 0) 16) 0) (return 0))
+    (if (= (call-leaf env_one io $env-no-linux) 1) (return 0))
     (if (and (= (field-get K3 single io 0) 1) (= (call-leaf is_smp w) 1)) (return 0))
-    (return (if (or (< only 0) (= only w)) 1 0))))
+    (return (if (or (= only 9) (= only w)) 1 0))))
 
 ;; Number of Linux arms.
 (def- linux_count ((io (slice u8))) -> i64

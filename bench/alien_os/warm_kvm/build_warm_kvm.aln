@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Compile two closed, independently audited Typed Alien-S objects. Do not link boot-host.o:
+;;; Compile one closed, independently audited Typed Alien-S object. Do not link boot-host.o:
 ;;; its unverified assembly bridges (including the old WarmCpu implementation) aren't needed.
 (import sh :as sh)
 (import str :as s)
@@ -39,29 +39,6 @@
     (if (= (at r 0) 0) (progn (if (> (len (at r 1)) 0) (print (s/rstrip-nl (at r 1)))) t)
       (progn (print-err (cat "FAIL: " (str args) "\n" (at r 1) (at r 2))) nil))))
 
-;; Generate the two sides of the private 4 KiB handoff from the same declarations. All copies are
-;; checked Alien-S operations. No C struct, offsets or aliasing between the two objects' statics.
-(def- transfers ((forms list) (p int) (pack bool)) -> str
-  (cond
-    ((> p 504096) (error "warm KVM report handoff exceeds 4096 bytes"))
-    ((null forms) "")
-    (t
-     (let* ((f (car forms)) (op (car f)) (name (str (cadr f))) (o (str p)))
-       (cond
-         ((eq op 'static-i64)
-          (cat (if pack (cat "(put-u64! io " o " (static-get " name "))\n")
-                      (cat "(static-set! " name " (load-u64 io " o "))\n"))
-               (transfers (cdr forms) (+ p 8) pack)))
-         ((eq op 'static-buf)
-          (cat "(slice-memcpy! " (if pack (cat "io " o " " name " 0") (cat name " 0 io " o)) " " (str (nth 2 f)) ")\n"
-               (transfers (cdr forms) (+ p (nth 2 f)) pack)))
-         (t (transfers (cdr forms) p pack)))))))
-
-;; Each verifier sees the actual boundary code that will run in the benchmark.
-(def- interface-src ((wire str) (pack bool)) -> str
-  (cat wire "\n(def- " (if pack "pack_report" "unpack_report") " ((io (slice u8 mut))) -> i64\n"
-       (transfers (parse-lisp wire) 500000 pack) "(return 0))\n"))
-
 ;; -O1 keeps the shared SHA-256 rotates in the portable strict-unpriv instruction set.
 (def- compile-unit ((base str) (src str)) -> bool (!fs-ro !fs !exec !io)
   (let ((flags (list "--allow-syscall" "--allow-static-mut" "--target" "x86-64-linux"))
@@ -72,26 +49,36 @@
          (checked (append (list "./build/alien-ir-verify" "--strict-unpriv")
                     (append flags (list "--air-file" mir "--obj-file" obj)))))))
 
+;; x as one word of sh.
+(def- quoted-word ((x str)) -> str (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+;; Launcher WORK/warm_kvm_run: becomes the compiled runner in its --vmm form for this VMM. alien-run itself would relay the
+;; output and fail when it cannot, but a full or closed stdout must not turn a published report into a failure.
+(def- launcher ((work str) (root str)) -> str
+  (cat "#!/bin/sh\nR=" (quoted-word root) "\n"
+       "B=$(\"$R/build/alien-run\" --build-only --lib-dir \"$R/lib\" \"$R/bench/alien_os/warm_kvm/run_warm_kvm_bench.aln\")"
+       " || exit $?\nexec \"$B\" --vmm " (quoted-word (cat work "/warm_kvm_bench")) " \"$@\"\n"))
+
 ;; Both variants contain the fault-only CLI, gated at run time by testBuild: a production build rejects
-;; --test-leak and --test-com1-checkpoint with usage and exit 2. Restore and audit code is identical.
+;; both with usage and exit 2. Restore and audit code is identical.
 (def- build ((work str) (tests bool)) -> bool (!fs-ro !fs !exec !io)
   (let* ((dir "bench/alien_os/warm_kvm/") (base (cat work "/warm_kvm"))
-         (wire (read-file (cat dir "warm_kvm_wire.aln")))
          (shim (cat dir "warm_kvm_bench.c")) (cc (sh/which "cc"))
          (lines (s/split-lines (read-file shim))))
     (if (or (not cc) (not (sh/exec-p "build/alien")) (not (sh/exec-p "build/alien-ir-verify"))
-            (> (length lines) 48))
-      (progn (print-err "FAIL: missing warm KVM build tool or entry shim exceeds 48 LOC") nil)
+            (> (length lines) 46))
+      (progn (print-err "FAIL: missing warm KVM build tool or entry shim exceeds 46 LOC") nil)
       (and
         (compile-unit base
-          (cat (shared-src) (interface-src wire t) "\n(static-i64 testBuild " (if tests "1" "0") ")\n"
+          (cat (shared-src) "\n(static-i64 testBuild " (if tests "1" "0") ")\n"
                (read-file (cat dir "warm_kvm_sys.aln")) "\n" (read-file (cat dir "warm_kvm_cpu.aln")) "\n"
                (read-file (cat dir "warm_kvm_vmm.aln")) "\n" (read-file (cat dir "warm_kvm_com1.aln")) "\n"
                (read-file (cat dir "warm_kvm_restore.aln")) "\n" (read-file (cat dir "warm_kvm_linux.aln")) "\n"
                (read-file (cat dir "warm_kvm_main.aln"))))
-        (compile-unit (cat base "_report") (cat (interface-src wire nil) (read-file (cat dir "warm_kvm_report.aln"))))
         (checked (list cc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-iquote" work shim
-                       (cat base ".o") (cat base "_report.o") "-o" (cat base "_bench")))))))
+                       (cat base ".o") "-o" (cat base "_bench")))
+        (progn (write-file (cat work "/warm_kvm_run") (launcher work (or (sh/cwd) ".")))
+               (sh/chmod "755" (cat work "/warm_kvm_run")))))))
 
 ;; The caller supplies a private, existing work directory.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)

@@ -38,6 +38,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - The [proof provenance gate](agents/proof-authoring.md) now lets a grandfathered Lean proof move to a new path when its
   bytes and its lock entry stay the same. Copies, edited moves and swapped proofs are still rejected.
+
+- Moved option parsing, planning and reporting of the KVM [warm-reset](os-boot.md),
+  [multi-domain](../bench/alien_os/kvm_md/README.md) and [web](../bench/alien_os/uk_web/README.md) benchmarks from
+  Typed Alien-S into their regular Alien runners. The timed VMM loops and the JSON schemas are unchanged.
+
 - Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.
 
 - Fixed [AudioWorklet](audio-dsp.md) hot swaps allocating boxed timestamps when the sample counter crosses 2^31 or wraps.

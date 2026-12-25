@@ -2245,42 +2245,64 @@
       (progn (print (cat "[PASS] standalone " (s/trim (at result 1)))) t)
       (progn (print-err (cat "FAIL: standalone MIR/object proof: " (str result))) nil))))
 
-;; Build one standalone variant into its own directory, then prove both of its objects again.
+;; Build one standalone variant into its own directory, then prove its object again.
 (def- standalone-build-p ((dir str) (flags (list str))) -> bool (!fs-ro !fs !io !exec)
   (let ((arun (find-alien-run))
         (loc (length (s/split-lines (read-file "bench/alien_os/warm_kvm/warm_kvm_bench.c")))))
-    (if (or (null arun) (> loc 48) (not (sh/mkdir-p dir)))
-      (progn (print-err "FAIL: missing alien-run, no build directory or warm KVM shim exceeds 48 LOC") nil)
+    (if (or (null arun) (> loc 46) (not (sh/mkdir-p dir)))
+      (progn (print-err "FAIL: missing alien-run, no build directory or warm KVM shim exceeds 46 LOC") nil)
       (let ((build (sh/exec-timeout 240 nil
                      (append (list arun "--lib-dir" "lib" "bench/alien_os/warm_kvm/build_warm_kvm.aln" dir) flags) "")))
         (if (fx= (at build 0) 0)
-          (and (standalone-verified-p (cat dir "/warm_kvm")) (standalone-verified-p (cat dir "/warm_kvm_report")))
+          (standalone-verified-p (cat dir "/warm_kvm"))
           (progn (print-err (cat "FAIL: standalone build/verify: " (at build 2))) nil))))))
 
 ;; The production variant is what users run; the fault variant lives beside the other fault builds.
 (def- standalone-prod-dir ((work str)) -> str (cat work "/warm-kvm-prod"))
 
+;; Launcher of the variant in dir.
+(def- standalone-run ((dir str)) -> (list str) (list (cat dir "/warm_kvm_run")))
+
+;; A VMM that exits 0 with a zeroed or short raw report must not replace an existing report file.
+(def- standalone-raw-p ((work str) (args (list str)) (counts (list str))) -> bool (!fs-ro !fs !io !exec)
+  (or (null counts)
+      (let ((vmm (cat work "/raw-provider")) (report (cat work "/raw-report.json")))
+        (write-file report "keep")
+        (write-file vmm (cat "#!/bin/sh\nexec head -c " (car counts) " /dev/zero\n"))
+        (and (sh/chmod "755" vmm)
+             (reject-command-p (append (list "./build/alien-run" "--lib-dir" "lib"
+                                             "bench/alien_os/warm_kvm/run_warm_kvm_bench.aln" "--vmm" vmm)
+                                       args (list report)) 1 "malformed raw report")
+             (or (equal (read-file report) "keep")
+                 (progn (print-err "FAIL: a malformed raw report was published") nil))
+             (standalone-raw-p work args (cdr counts))))))
+
 ;; Every malformed kernel that kvm_boot rejected must fail here with exit 1 and the same specific reason.
-(def- standalone-elf-p ((work str) (bench str) (tail (list str)) (i i64)) -> bool (!fs-ro !io !exec)
+(def- standalone-elf-p ((work str) (run (list str)) (tail (list str)) (i i64)) -> bool (!fs-ro !io !exec)
   (let ((bad (cat work "/bad-kernel-" (str i) ".elf")))
     (if (not (sh/file-p (cat bad ".reason")))
       (or (fx= i 27) (progn (print-err (cat "FAIL: expected 27 malformed kernels, found " (str i))) nil))
-      (and (reject-command-p (append (list bench "--kernel" bad) tail) 1 (read-file (cat bad ".reason")))
-           (standalone-elf-p work bench tail (fx+ i 1))))))
+      (and (reject-command-p (append run (list "--kernel" bad) tail) 1 (read-file (cat bad ".reason")))
+           (standalone-elf-p work run tail (fx+ i 1))))))
 
 ;; Check standalone loader parity, input protection, fault-flag gating and the packed COM1 checkpoint boundary.
 (def- standalone-guards-p ((work str) (elf-path str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((bench (cat work "/warm_kvm_bench")) (prod (cat (standalone-prod-dir work) "/warm_kvm_bench"))
-         (disk (cat work "/elf-guard.img")) (report (cat work "/warm-kvm-guards.json"))
+         (prod-run (standalone-run (standalone-prod-dir work))) (disk (cat work "/elf-guard.img")) (report (cat work "/warm-kvm-guards.json"))
          (tail (list "--disk" disk "--baseline" (cat work "/boot_probe") "--json"))
-         (good-args (append (list "--kernel" elf-path) tail)) (args (cons bench good-args))
+         (good-args (append (list "--kernel" elf-path) tail)) (args (append (standalone-run work) good-args))
          (before (read-file disk)))
     (and (standalone-build-p work (list "--test")) (standalone-build-p (standalone-prod-dir work) nil)
          (reject-command-p (append args (list disk)) 1 "report path aliases")
-         (standalone-elf-p work prod (append tail (list report)) 0)
+         (standalone-elf-p work prod-run (append tail (list report)) 0)
          (reject-command-p (list bench "--test-com1-checkpoint") 0 "discard packed UART bytes")
          (reject-command-p (list prod "--test-com1-checkpoint") 2 "usage:")
-         (reject-command-p (append (list prod "--test-leak") (append good-args (list report))) 2 "usage:")
+         (reject-command-p (append prod-run (list "--test-leak") good-args (list report)) 2 "usage:")
+         (standalone-raw-p work good-args (list "3848" "3847" "0"))
+         (reject-command-p (list prod "k" "d" "b" "16") 2 "usage:")
+         (reject-command-p (list prod "k" "d" "b" "16" "16") 2 "usage:")
+         (reject-command-p (list prod "k" "d" "b" "16" "1024") 2 "usage:")
+         (reject-command-p (list prod "k" "" "b" "16" "17") 2 "usage:")
          (reject-cli-suffixes-p (append args (list report)) "usage:"
            (list (list "--cpus") (list "--cpus" "16") (list "--cpus" "16,")
                  (list "--cpus" "16,16") (list "--cpus" "01,2") (list "--cpus" "-16,17")
@@ -2345,6 +2367,14 @@
 ;; The one note a successful run may print: the full wipe fell back from a hugetlb memfd to /dev/zero.
 (def- standalone-zero-note () -> str "warm_kvm_bench: note: no hugetlb memfd, full wipe reads /dev/zero\n")
 
+;; Terminating the launcher while the VMM runs must publish nothing, then or later. The benchmark takes over a second.
+(def- standalone-term-p ((work str) (argv (list str))) -> bool (!fs-ro !fs !io !exec)
+  (let* ((report (cat work "/standalone-term.json")) (_ (if (sh/exists-p report) (sys-unlink report) t))
+         (script "\"$@\" >/dev/null 2>&1 & p=$!; sleep 0.5; kill -TERM $p; wait $p; echo rc=$?; sleep 5")
+         (res (sh/exec-timeout 60 nil (append (list "/bin/sh" "-c" script "sh") argv (list report)) "")))
+    (or (and (s/starts-with (at res 1) "rc=143\n") (not (sh/exists-p report)))
+        (progn (print-err (cat "FAIL: standalone launcher termination: " (str res))) nil))))
+
 ;; Run the benchmark under a shell wrapper that sees it as "$@". Require exit 0, the exact stdout (unless nil),
 ;; one of the allowed stderr texts and a valid report.
 (def- standalone-wrapped-p ((work str) (argv (list str)) (name str) (script str) (out any) (errs (list str))) -> bool
@@ -2352,7 +2382,7 @@
   (let* ((report (cat work "/standalone-" name ".json")) (_ (if (sh/exists-p report) (sys-unlink report) t))
          (res (sh/exec-timeout 180 nil (append (list "/bin/sh" "-c" script "sh") (append argv (list report))) "")))
     (if (and (fx= (at res 0) 0) (or (null out) (equal (at res 1) out)) (member (at res 2) errs)
-             (sh/file-p report) (standalone-report-p (read-file report)))
+             (sh/file-p report) (= (fxand (nth 2 (sys-stat report)) 511) 384) (standalone-report-p (read-file report)))
       t
       (progn (print-err (cat "FAIL: standalone publication with " name ": " (str res))) nil))))
 
@@ -2361,7 +2391,8 @@
 ;; must select the announced /dev/zero fallback instead of dying on SIGXFSZ.
 (def- standalone-publish-p ((work str) (argv (list str)) (disk str) (seed str)) -> bool (!fs-ro !fs !io !exec)
   (let ((either (list "" (standalone-zero-note))))
-    (and (standalone-wrapped-p work argv "full-stdout" "exec \"$@\" >/dev/full" "" either)
+    (and (standalone-term-p work argv)
+         (standalone-wrapped-p work argv "full-stdout" "exec \"$@\" >/dev/full" "" either)
          (standalone-wrapped-p work argv "closed-pipe" "{ { \"$@\" 3>&-; echo \"rc=$?\" >&3; } | :; } 3>&1" "rc=0\n" either)
          (standalone-wrapped-p work argv "fsize-limit" "ulimit -f 4096 && exec \"$@\"" nil (list (standalone-zero-note)))
          (reject-command-p (append argv (list (cat work "/no-such-dir/report.json"))) 1 "cannot publish benchmark report")
@@ -2369,15 +2400,15 @@
              (progn (print-err "FAIL: standalone publication changed the disk") nil)))))
 
 ;; Replace the kernel entry with short probes and require the port, transcript byte or KVM exit reason by name.
-(def- standalone-exits-p ((work str) (elf-path str) (bench str) (tail (list str)) (cases (list (pair str str)))) -> bool
+(def- standalone-exits-p ((work str) (elf-path str) (run (list str)) (tail (list str)) (cases (list (pair str str)))) -> bool
   (!fs-ro !fs !io !exec)
   (if (null cases) t
     (let* ((raw (read-file elf-path)) (bad (cat work "/standalone-exit.elf")) (entry (u32-le raw 24))
            (p0 (find-load-phdr-off raw (u32-le raw 32) 0 (u16-le raw 56) 0 0))
            (off (fx+ (u32-le raw (fx+ p0 8)) (fx- entry (u32-le raw (fx+ p0 16)))))
            (_ (write-file bad (patch-bytes raw off (car (car cases))))))
-      (and (reject-command-p (append (list bench "--kernel" bad) tail) 1 (cdr (car cases)))
-           (standalone-exits-p work elf-path bench tail (cdr cases))))))
+      (and (reject-command-p (append run (list "--kernel" bad) tail) 1 (cdr (car cases)))
+           (standalone-exits-p work elf-path run tail (cdr cases))))))
 (def- standalone-exit-cases () -> (list (pair str str))
   (list (cons (port-probe-code 128 238) "unmodeled port I/O or invalid payload at 0x80 (direction 1, size 1, count 1)")
         (cons (cat (bytes-byte 176) (bytes-byte 88) (port-probe-code 1016 238))
@@ -2393,9 +2424,9 @@
          (rejected (cat work "/standalone-leak.json"))
          (_ (if (sh/exists-p rejected) (sys-unlink rejected) t)) (_ (if (sh/exists-p report) (sys-unlink report) t))
          (args (list "--kernel" elf-path "--disk" disk "--baseline" (cat work "/boot_probe") "--json"))
-         (prod (cons (cat (standalone-prod-dir work) "/warm_kvm_bench") args))
+         (run (standalone-run (standalone-prod-dir work))) (prod (append run args))
          (bad (sh/exec-timeout 180 nil
-                (append (list (cat work "/warm_kvm_bench") "--test-leak") (append args (list rejected))) "")))
+                (append (standalone-run work) (list "--test-leak") args (list rejected)) "")))
     (cond
       ((standalone-skip-p bad rejected disk seed) "skip-bench")
       ((not (and (= (at bad 0) 1) (s/contains (at bad 2) "witness FAIL: post-restore SECRET_CANARY leak!")
@@ -2409,7 +2440,7 @@
                       (equal seed (read-file disk)) (sh/file-p report) (standalone-report-p (read-file report))))
             (print-err (cat "FAIL: standalone warm KVM report: " (str good))) "fail")
            ((not (and (standalone-publish-p work prod disk seed)
-                      (standalone-exits-p work elf-path (car prod) (append (cdr (cdr args)) (list rejected))
+                      (standalone-exits-p work elf-path run (append (cdr (cdr args)) (list rejected))
                                           (standalone-exit-cases))
                       (not (sh/exists-p rejected)))) "fail")
            (t (print (cat "[PASS] standalone warm KVM: 37/37 witnesses, zero leaks; injected SECRET_CANARY rejected;"

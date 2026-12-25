@@ -373,24 +373,10 @@
 (def- is_smp ((w i64)) -> i64 (return (if (>= w $w-shoot) 1 0)))
 
 ;; Seconds after which one run of n iterations is stuck, or KMD_WATCHDOG_SECS.
-(def- watchdog_secs ((io (slice u8 mut)) (w i64) (n i64)) -> i64
-  (let ((own i64 (field-get K3 watchdog io 0)) (v i64 (offsetof K3 why)))
-    (if (> own 0) (return own))
-    (if (< own 0)
-      (progn
-        ;; The value can be longer than the text line: struct iovec {text, value, quote}.
-        (call-leaf say io (msg "Usage: kvm_md_bench: bad KMD_WATCHDOG_SECS ''\n"))
-        (let ((line i64 (call-leaf here io $line)) (len0 i64 (- (field-get K3 pos io 0) 2)))
-          (put-u64! io v line)
-          (put-u64! io (+ v 8) len0)
-          (put-u64! io (+ v 16) (field-get K3 wd_text io 0))
-          (put-u64! io (+ v 24) (field-get K3 wd_n io 0))
-          (put-u64! io (+ v 32) (+ line len0))
-          (put-u64! io (+ v 40) 2))
-        (let ((_w i64 (linux-syscall SYS_writev 2 (call-leaf here io v) 3))) (set! _w 0))
-        (call-leaf quit io 2)))
-    (let ((secs i64 (+ 120 (udiv n (if (and (>= w $w-blk-isr) (<= w $w-smp-ipi)) 2000 20000)))))
-      (return (if (> secs 3600) 3600 secs)))))
+(def- watchdog_secs ((io (slice u8)) (w i64) (n i64)) -> i64
+  (let ((own i64 (field-get K3 watchdog io 0))
+        (secs i64 (+ 120 (udiv n (if (and (>= w $w-blk-isr) (<= w $w-smp-ipi)) 2000 20000)))))
+    (return (cond ((> own 0) own) ((> secs 3600) 3600) (t secs)))))
 
 ;; Reports how vCPU 1 stopped, with its interrupt frame when the recorded RSP (guest controlled) is a valid address.
 (def- peer_stopped ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8))) -> i64

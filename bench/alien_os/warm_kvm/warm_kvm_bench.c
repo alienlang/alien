@@ -2,7 +2,6 @@
  * main lends those windows back to the authorizing leaf. No VMM or timing policy here. */
 #include <spawn.h>
 #include "warm_kvm.h"
-#include "warm_kvm_report.h"
 
 extern uint8_t wk_io[11534336];
 static uint8_t device[128], scratch[640];
@@ -37,8 +36,6 @@ int main(int argc, char **argv) {
     while (rc >= 100) {
         if (rc == 101)
             rc = spawn_probe();
-        else if (rc == 109)
-            rc = warm_publish(BUF(wk_io)) ? warm_publish_failed() : 0;
         else if (rc < 100 + (int64_t)(sizeof(steps) / sizeof(*steps)))
             rc = steps[rc - 100](BUF(wk_io), BUF(device), BUF(scratch), WINDOW(0), WINDOW(2), WINDOW(4), WINDOW(6));
         else

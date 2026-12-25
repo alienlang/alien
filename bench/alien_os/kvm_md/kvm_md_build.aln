@@ -12,7 +12,7 @@
   (list "kmd_emit.aln" "kmd_emit" "aos.elf" "aos.elf.x64.mir" "aos.elf.a64.mir"
         "aos.elf.map" "aos.elf.S" "aos_leaves.o" "offsets.txt" "aos_layout.bin" "kvm_md_embedded.S" "kvm_md_host.aln"
         "kvm_md_host.o" "kvm_md_host.mir" "kvm_md_host_abi.h" "kvm_md_host_gen.h" "kvm_md_shim.o" "kvm_md_stubs.o"
-        "kvm_md_layout.ld" "kvm_md_bench"))
+        "kvm_md_layout.ld" "kvm_md_bench" "kvm_md"))
 
 ;; Exact sorted inventory of the 20 Verified-MIR K3 leaves emitted for both x86-64 and AArch64.
 (def- expected-leaves () -> (list str)
@@ -376,7 +376,7 @@
 
 ;; Expand and join the host modules, compile them, and verify the emitted MIR and object once more on their own.
 (def- host-object ((work str) (src str) (verifier str) (embed bool)) -> bool (!fs-ro !fs !exec !io)
-  (let* ((forms (host-forms src (host-modules)))
+  (let* ((forms (append (parse-lisp (read-file (cat src "/../errno_text.aln"))) (host-forms src (host-modules))))
          (texts (host-texts forms))
          (flags (list "--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut")))
     (write-file (cat work "/kvm_md_host.aln")
@@ -396,11 +396,23 @@
        "INSERT AFTER .text;\n"
        "ASSERT(kmd_sc0 == 0x415200, \"K3 guest stubs are not at their fixed address\")\n"))
 
+;; x as one word of sh.
+(def- quoted-word ((x str)) -> str (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+;; Launcher WORK/kvm_md: turns options and KMD_* variables into the VMM's arguments, as words of sh, and becomes the VMM
+;; (or the one that KMD_VMM names).
+(def- launcher ((work str) (root str)) -> str
+  (cat "#!/bin/sh\nR=" (quoted-word root) "\nV=" (quoted-word (cat work "/kvm_md_bench")) "\n"
+       "A=$(\"$R/build/alien-run\" --lib-dir \"$R/lib\" \"$R/bench/alien_os/kvm/run_kvm_md_bench.aln\" "
+       "--vmm-args \"$@\") || exit $?\neval \"exec \\\"\\${KMD_VMM:-\\$V}\\\" $A\"\n"))
+
 ;; Link the VMM: host object, C rival with its process boundary (without vector registers, which the guest traps), Linux
 ;; arms, guest stubs and extra assembly.
 (def- link-vmm ((work str) (src str) (gcc str) (extra (list str))) -> bool (!fs-ro !fs !exec !io)
   (let ((cc (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector" "-pthread")))
     (write-file (cat work "/kvm_md_layout.ld") (layout-script))
+    (write-file (cat work "/kvm_md") (launcher work (or (sh/cwd) ".")))
+    (sh/chmod "755" (cat work "/kvm_md"))
     (and (run-ok work (append cc (list "-mgeneral-regs-only" "-fno-ipa-cp" "-I" "." "-I" src "-c"
                                        (cat src "/kvm_md_bench.c") "-o" "kvm_md_shim.o")))
          (run-ok work (append cc (list "-I" src "-c" (cat src "/kvm_md_stubs.S") "-o" "kvm_md_stubs.o")))
@@ -447,7 +459,7 @@
   (let ((gcc (sh/which "gcc")) (src (sh/realpath-existing "bench/alien_os/kvm_md"))
         (verifier (sh/realpath-existing "./build/alien-ir-verify"))
         (names (list "kvm_md_host.aln" "kvm_md_host.o" "kvm_md_host.mir" "kvm_md_host_abi.h" "kvm_md_host_gen.h"
-                     "kvm_md_shim.o" "kvm_md_stubs.o" "kvm_md_layout.ld" "kvm_md_bench")))
+                     "kvm_md_shim.o" "kvm_md_stubs.o" "kvm_md_layout.ld" "kvm_md_bench" "kvm_md")))
     (cond
       ((not (rm-stale work names t)) 1)
       ((not (and gcc src)) (print-err "[SKIP] K3 VMM build: gcc not found") 2)

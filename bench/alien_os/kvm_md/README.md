@@ -7,10 +7,10 @@ export PATH="$PWD/build:$PATH"
 WORK=$(mktemp -d)
 KMD_REQUIRE_KVM=1 taskset -c 28-29 ./build/alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_md_bench.aln \
   "$WORK" 9 200000 28 29 "$WORK/results.json"
-# Optional: benchmark only single-vCPU workloads (reusing $WORK/kvm_md_bench, $WORK/aos.elf and
+# Optional: benchmark only single-vCPU workloads (reusing $WORK/kvm_md, $WORK/aos.elf and
 # $WORK/offsets.txt built by the first command), with no peer or Linux arms.
 KMD_REQUIRE_KVM=1 KMD_SINGLE_VCPU=1 KMD_NO_LINUX=1 taskset -c 28 timeout 300 \
-  "$WORK/kvm_md_bench" "$WORK/aos.elf" "$WORK/offsets.txt" 9 200000 28 28
+  "$WORK/kvm_md" "$WORK/aos.elf" "$WORK/offsets.txt" 9 200000 28 28
 ```
 
 Requirements: `gcc`, `timeout`, `build/alien-compiler`, `build/alien-ir-verify` and `/dev/kvm` with `KVM_CAP_IRQCHIP`, guest NX/SMEP/SMAP/XSAVE and two vCPUs for the full suite. `build/alien` and `taskset` are needed for the ACR arms. At entry, `kvm_md_build.aln` and `xa-os-kmd-emit` unlink all stale outputs (`aos.elf`, `offsets.txt`, `.x64.mir`, `.a64.mir`, `.map`, `.S`, `aos_layout.bin`, `kvm_md_bench`) including dangling symlinks via `sys-lstat`, assert 1-to-1 instruction identity between the verified x86-64 MIR and the ELF-flattened stream (up to `xfn_` local-label renaming), cross-check exact 20/20 `.globl`/`.type`/`.set` wrapper export parity against `aos.elf.map` (unique, strictly increasing in-blob offsets), and verify all 20 emitted K3 routines with `alien-ir-verify --air-file ... --strict-unpriv` on both x86-64 (20/20, 1,720 insts) and AArch64 (20/20, 1,605 insts) before linking. The builder also verifies the MIR and the object of the VMM, which is Typed Alien-S itself. Verification failure, a missing verifier, or a mismatched routine count stops the build with zero stale outputs left behind. Run the standalone hardening and parity suite with `taskset -c 16-19 ./build/alien-run --lib-dir lib tests/os/run_os_kvm_md_test.aln --require-kvm`. The benchmark guest still runs on x86-64; AArch64 coverage is MIR verification, not an AArch64 KVM run.
@@ -25,17 +25,17 @@ If KVM is unavailable, or with `ALIEN_KVM_MD_NO_KVM=1`, the guest arms print `[S
 - **[`kvm_md_build.aln`](kvm_md_build.aln):** Gated scratch builder (`20/20` x86-64 + `20/20` AArch64 `--strict-unpriv` MIR gate, `.globl`/map parity, `--check-mir`, stale cleanup, embedded AOS build)
 - **VMM in Typed Alien-S** (one freestanding module, joined in this order by the builder):
   - **[`kvm_md_host_abi.aln`](kvm_md_host_abi.aln):** Linux, KVM and guest layout constants, kernel record layouts, host state
-  - **[`kvm_md_host_leaves.aln`](kvm_md_host_leaves.aln):** Text output, command line values, port policy, ELF64, handler offsets and layout validation (no system calls)
+  - **[`kvm_md_host_leaves.aln`](kvm_md_host_leaves.aln):** Text output, argument words, port policy, ELF64, handler offsets and layout validation (no system calls)
   - **[`kvm_md_host_virtio.aln`](kvm_md_host_virtio.aln):** Fail-closed virtio-mmio block device model (status lifecycle, DMA window, bounded avail work) and its self-check
   - **[`kvm_md_host_sys.aln`](kvm_md_host_sys.aln):** Exits, teardown, watchdog, pre-`/dev/kvm` image loader, guest page and descriptor tables, VM and vCPU setup, `KVM_RUN`, vCPU 1's thread
   - **[`kvm_md_host_guest.aln`](kvm_md_host_guest.aln):** Guest state for each run, timed runs, table audits, witnesses, isolation and hardening probes
-  - **[`kvm_md_host_main.aln`](kvm_md_host_main.aln):** Command line, environment, the step machine (modes, direct-call probes, fuzz, arms, Linux arms) and the report
+  - **[`kvm_md_host_main.aln`](kvm_md_host_main.aln):** Arguments, the step machine (modes, direct-call probes, fuzz, arms, Linux arms) and the samples
 - **[`kvm_md_policy.h`](kvm_md_policy.h):** C oracle of the port, payload, layout and command line rules. The suite compares the exported leaves of the VMM with it.
 - **[`kvm_policy_probe.aln`](../../../tests/os/kvm_policy_probe.aln):** Strict Alien tests for `kvm_md_policy.h`, including all 65,536 ports and single-field mutations of all 12 layout words. The header adapter rejects `-DNDEBUG`.
 - **[`kvm_md_c_kernel.h`](kvm_md_c_kernel.h):** Bare-metal C twin of every handler (same checks; a failed check traps with `ud2`)
-- **[`kvm_md_bench.c`](kvm_md_bench.c):** Process boundary in C (159 lines): `main` and its strings, the two state arenas, signal and thread entry points, slices from mapped addresses, `RDTSC`, the vDSO clock, exactly typed calls of the handlers, and the timed direct-call loop
+- **[`kvm_md_bench.c`](kvm_md_bench.c):** Process boundary in C (158 lines): `main` and its strings, the two state arenas, signal and thread entry points, slices from mapped addresses, `RDTSC`, the vDSO clock, exactly typed calls of the handlers, and the timed direct-call loop
 - **[`kvm_md_linux.c`](kvm_md_linux.c):** Host Linux arms, each in a freshly spawned measurement process
-- **[`../kvm/run_kvm_md_bench.aln`](../kvm/run_kvm_md_bench.aln):** Pure-Alien driver: builds, runs, pools processes, checks checksums, prints tables, writes JSON and SVG
+- **[`../kvm/run_kvm_md_bench.aln`](../kvm/run_kvm_md_bench.aln):** Pure-Alien driver: parses options and `KMD_*` variables (`--vmm-args`, used by the launcher `$WORK/kvm_md`), builds, runs, reports the host, pools processes, checks checksums, prints tables, writes JSON and SVG
 - **[`../../../tests/os/run_os_kvm_md_test.aln`](../../../tests/os/run_os_kvm_md_test.aln):** Standalone K3 hardening and functional parity suite (`--require-kvm`)
 - **[`../results/kvm_md_results.json`](../results/kvm_md_results.json):** Committed results (schema `alien-os-kvm-md-bench/1`, raw samples included)
 

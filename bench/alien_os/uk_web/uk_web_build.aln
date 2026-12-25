@@ -209,6 +209,15 @@
                        "--entry" "uk_main" "--out" elf-out os-obj app-obj)
                  300))))
 
+;; x as one word of sh.
+(def- quoted-word ((x str)) -> str (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+;; Launcher `out/uk_vmm_run`: turns options (run_uk_web_bench.aln --vmm-args) into uk_vmm's arguments and becomes uk_vmm.
+(def- launcher ((out str) (root str)) -> str
+  (cat "#!/bin/sh\nR=" (quoted-word root) "\nV=" (quoted-word (cat out "/uk_vmm")) "\n"
+       "A=$(\"$R/build/alien-run\" --lib-dir \"$R/lib\" \"$R/bench/alien_os/uk_web/run_uk_web_bench.aln\" "
+       "--vmm-args \"$@\") || exit $?\neval \"exec \\\"\\$V\\\" $A\"\n"))
+
 ;; Compile `uk_vmm_leaves.aln` + `uk_vmm_sys.aln` + `uk_vmm_main.aln` (`--allow-syscall --allow-static-mut`, strict
 ;; unpriv MIR + ELF object verified) and link the boundary shim `uk_vmm.c` + `uk_vmm_leaves.o` into `out/uk_vmm`.
 (def- build-vmm ((out str) (alien str) (irv str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
@@ -216,7 +225,8 @@
          (leaves-obj (cat out "/uk_vmm_leaves.o"))
          (leaves-mir (cat out "/uk_vmm_leaves.mir"))
          (leaves-hdr (cat out "/uk_vmm_leaves.h"))
-         (_w (write-file leaves-src (cat (read-file "bench/alien_os/uk_web/uk_vmm_leaves.aln") "\n"
+         (_w (write-file leaves-src (cat (read-file "bench/alien_os/errno_text.aln") "\n"
+                                         (read-file "bench/alien_os/uk_web/uk_vmm_leaves.aln") "\n"
                                          (read-file "bench/alien_os/uk_web/uk_vmm_sys.aln") "\n"
                                          (read-file "bench/alien_os/uk_web/uk_vmm_main.aln")))))
     (and (run-ok (list alien "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut"
@@ -228,7 +238,9 @@
                  300)
          (run-ok (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-I" out
                        "bench/alien_os/uk_web/uk_vmm.c" leaves-obj "-o" (cat out "/uk_vmm"))
-                 300))))
+                 300)
+         (progn (write-file (cat out "/uk_vmm_run") (launcher out (or (sh/cwd) ".")))
+                (sh/chmod "755" (cat out "/uk_vmm_run"))))))
 
 ;; Expands, compiles and verifies both Wave 3 `uk_alienweb.elf` and Wave 2 `uk_guest.bin`, plus VMM (and Go loadgen unless `no-go`).
 (def- build ((out str) (gc-size str) (no-go bool)) -> i64 (!fs-ro !fs !exec !io)
