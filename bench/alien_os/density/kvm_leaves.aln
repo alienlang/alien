@@ -41,7 +41,7 @@
 ;; Installs one checked x86-64 PTE/directory entry: requires 4 KiB alignment, non-null address strictly below
 ;; K4_RAM (32 MiB = 33554432), and only P/W/U/NX flags (or an all-zero unmap). Permits P|W[|U] without NX
 ;; because x86-64 non-leaf directory pointers (PML4E/PDPTE/PDE) must clear NX so leaf PT[0] can execute;
-;; leaf-level W^X (PT[0] R+X, PT[1..2] RW+NX) is enforced by build_domain and audited at READY by kvm_host.c.
+;; leaf-level W^X (PT[0] R+X, PT[1..2] RW+NX) is enforced by build_domain and audited at READY by kvm_host_main.aln.
 (def xa-k4-pte-source ()
   '(def k4_write_pte ((table (slice u8 mut)) (index i64) (address i64) (flags i64)) -> i64
      (if (or (< index 0) (>= index 512) (>= index (sar (len table) 3))

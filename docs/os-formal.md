@@ -8,7 +8,7 @@ Machine-checked **Init-only Lean 4.36.0** formal verification suite for the Alie
   - **Hand-written Init-only proof suite** (`bench/verify/os/*.lean`, 6 modules): **215 public theorems** (**389 total** including 174 `private` helpers), covering **38/38 headline invariants**, with `0 sorry`, `0 sorryAx`, and `0` warnings.
   - **Exact declaration enforcement:** the gate enforces exact counts, requires all headline names and the public T23..T26, T27..T30, T31..T34, and T35..T38 witnesses, and matches all **215/215** public declarations to their `#print axioms` reports by name and order.
   - **Drift checks:** the runner verifies 16 inventory claims across this guide, the OS [design](designs/os/alien-os-design.md), [API](os.md), [example README](../examples/alien_os/README.md), and broader proof summaries.
-  - **Implementation anchors:** the runner requires 344 whitespace-normalized source fragments covering T19..T38; the T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions. These pins catch source edits; they do not establish binary refinement.
+  - **Implementation anchors:** the runner requires 373 whitespace-normalized source fragments covering T19..T38; the T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions. These pins catch source edits; they do not establish binary refinement.
   - **Direct Alien-to-Lean extraction** ([`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln)):
     - **22 pure (`--caps none`) contracts** discharged by **22 contract theorems** (`0 sorry`) via `build/alien --verify`.
     - **231 VCs / 169 kernel certificates** via `build/alien --verify-native`.
@@ -234,11 +234,11 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Only the original endpoint can replay its byte-identical latest request; a foreign endpoint or altered bytes for that ID receive `-4`, and valid older requests receive `-2`, never running the handler or mutating state.
   - [`os-service-read`](../lib/os/service.aln#L283) returns exact cached bytes to the original endpoint for any retained ID, and `-2` with no bytes to foreign callers.
 - **T33 ([`elf64_pre_kvm_entry_page_sound`](../bench/verify/os/KernelInvariants.lean#L4822)):**
-  - Density's [`k4_elf_validate_buf`](../bench/alien_os/density/kvm_host.c#L451) and boot's [`elf64_load_image`](../examples/alien_os/boot_x64/kvm_boot_elf.h#L41) require readable, identity-linked loads with file/virtual alignment congruent modulo 4096, forbidding W+X on any physical page even across byte-disjoint loads.
+  - Density's [`k4h_elf_validate`](../bench/alien_os/density/kvm_host_leaves.aln#L595) and boot's [`elf64_load_image`](../examples/alien_os/boot_x64/kvm_boot_elf.h#L41) require readable, identity-linked loads with file/virtual alignment congruent modulo 4096, forbidding W+X on any physical page even across byte-disjoint loads.
   - Inclusive PFNs `[p_paddr / 4096, (p_paddr + p_memsz - 1) / 4096]` exclude page 0 and each loader's reserved regions (density control/sample/stack/heap, or boot PVH/witness pages).
   - The entry point must lie inside file-backed bytes of a readable, executable load, not merely within its memory span.
 - **T34 ([`k4_io_payload_entry_flags_sound`](../bench/verify/os/KernelInvariants.lean#L4889)):**
-  - Density's [`k4_io_allowed`](../bench/alien_os/density/kvm_policy.h#L13) admits only a single-byte write to port `0xe9`; dispatch fails before reading on non-I/O exits or policy failures, and widened arithmetic keeps payloads past the header inside the mmap.
+  - Density's [`k4h_io_policy`](../bench/alien_os/density/kvm_host_leaves.aln#L388) admits only a single-byte write to port `0xe9`; dispatch fails before reading on non-I/O exits or policy failures, and widened arithmetic keeps payloads past the header inside the mmap.
   - On `SYSCALL`, `IA32_FMASK = 0x57700` clears AC and DF; all 32 exception stubs in [`kvm_guest.S`](../bench/alien_os/density/kvm_guest.S) clear both via `cld; clac` before the common supervisor path.
 - **Non-vacuity ([`wave18_nonvacuity_witness`](../bench/verify/os/KernelInvariants.lean#L4939)):** checks path/fold cases, 64 KiB commit/load bounds, rejected hidden paths and listings, owner/foreign retries across eviction, ELF reserved-page/shared-page/unreadable/BSS-entry rejections, I/O admission and rejection, and dirty flags on `SYSCALL` and all 32 exception vectors.
 
