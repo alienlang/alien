@@ -1,0 +1,1105 @@
+#!/usr/bin/env alien-run
+;;; Fixed-seed camera, gesture, motion, visibility and tile lifetime checks.
+
+(import raster_math :as rm)
+(import touch_kit.map_canvas :as mc)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io (if ok 0 (progn (print-err (cat "[FAIL] test_map_canvas: " msg)) 1)))
+;; Report how many of n random cases went wrong.
+(def- verdict ((what str) (bad i64) (n i64)) -> i64 !io
+  (chk (fx= bad 0) (cat what ": " (str bad) " of " (str n) " wrong")))
+
+;; Next state of a 48-bit generator.
+(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* (fxand x 16777215) 25214903917)
+  (fx+ 11 (fxshl (fxand (fx* (fxshr x 24) 1597) 16777215) 24))) 281474976710655))
+;; A state as a number in [0, 1).
+(def- unit ((x i64)) -> f64 (f64/ (f64 (fxshr x 8)) 1099511627776.0))
+;; A state as a number in [a, b).
+(def- span ((x i64) (a f64) (b f64)) -> f64 (f64+ a (f64* (unit x) (f64- b a))))
+;; A state as a whole number below n.
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fxshr x 11) n))
+;; True when two finite numbers differ by less than tol. f64-abs turns NaN into 0, so reject NaN and infinities first.
+(def- near? ((a f64) (b f64) (tol f64)) -> bool
+  (and (finite? a) (finite? b) (f64< (rm/f64-abs (f64- a b)) tol)))
+;; Only a finite number minus itself is zero.
+(def- finite? ((a f64)) -> bool (f64= (f64- a a) 0.0))
+;; The part of a number after the point: a place in an endless world.
+(def- frac ((x f64)) -> f64 (f64- x (f64-floor x)))
+
+;; Limits that allow every zoom and the whole world.
+(def- free ((wrap bool)) -> mc/MapLimits (mc/make-maplimits 0.0 24.0 0.0 0.0 1.0 1.0 wrap))
+;; A random camera over the whole world. turned is nil for an upright one.
+(def- cam-at ((x i64) (zmax f64) (turned bool)) -> mc/MapCam
+  (let* ((a (rnd x)) (b (rnd a)) (c (rnd b)) (d (rnd c)) (e (rnd d)) (f (rnd e)))
+    (mc/make-mapcam (unit a) (unit b) (span c 0.0 zmax) (if turned (span d -180.0 180.0) 0.0) (span e 200.0 1400.0)
+      (span f 200.0 1000.0))))
+
+;; --- Camera ---
+
+;; Screen to world and back.
+(def- trips ((x i64) (n i64) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (b (rnd a)) (c (cam-at b 24.0 t)) (sx (span a 0.0 (mc/mapcam-w c)))
+      (sy (span b 0.0 (mc/mapcam-h c))))
+      (bind ((wx f64) (wy f64)) (mc/screen->cam c sx sy)
+        (bind ((tx f64) (ty f64)) (mc/cam->screen c wx wy)
+          (trips (rnd b) (fx- n 1) (if (and (near? tx sx 1.0e-4) (near? ty sy 1.0e-4)) bad (fx+ bad 1))))))))
+;; Clamped views stay inside the box, or are centred on it, whatever the turn.
+(def- clamps ((x i64) (n i64) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (b (rnd a)) (l (mc/make-maplimits 2.0 9.0 0.2 0.3 0.7 0.6 nil))
+      (c (mc/cam-clamp (cam-at b 12.0 t) l)) (again (mc/cam-clamp c l)))
+      (clamps (rnd b) (fx- n 1)
+        (if (and (inside? c 0 l) (f64< 1.999 (mc/mapcam-zoom c)) (f64< (mc/mapcam-zoom c) 9.001)
+          (near? (mc/mapcam-x c) (mc/mapcam-x again) 1.0e-12)) bad (fx+ bad 1))))))
+;; An endless world wraps the camera into [0, 1) without moving the picture.
+(def- wraps? () -> bool
+  (let ((c (mc/cam-clamp (mc/make-mapcam 3.25 0.5 6.0 0.0 400.0 400.0) (free t))) (d (mc/cam-clamp (mc/make-mapcam -0.25
+    0.5 6.0 0.0 400.0 400.0) (free t)))) (and (f64= (mc/mapcam-x c) 0.25) (f64= (mc/mapcam-x d) 0.75))))
+;; Every corner of the view lies in the box on each axis, unless the view is the larger one there.
+(def- inside? ((c mc/MapCam) (i i64) (l mc/MapLimits)) -> bool
+  (if (fx> i 3) t
+    (let* ((s (mc/map-scale (mc/mapcam-zoom c))) (d
+      (f64sqrt (f64+ (f64* (mc/mapcam-w c) (mc/mapcam-w c)) (f64* (mc/mapcam-h c) (mc/mapcam-h c))))))
+      (bind ((wx f64) (wy f64)) (mc/screen->cam c (if (fx= (fxand i 1) 0) 0.0 (mc/mapcam-w c))
+        (if (fx< i 2) 0.0 (mc/mapcam-h c)))
+        (and (or (and (f64< 0.19999 wx) (f64< wx 0.70001))
+          (and (f64< (f64* 0.5 s) d) (near? (mc/mapcam-x c) 0.45 1.0e-9)))
+             (or (and (f64< 0.29999 wy) (f64< wy 0.60001))
+               (and (f64< (f64* 0.3 s) d) (near? (mc/mapcam-y c) 0.45 1.0e-9)))
+             (inside? c (fx+ i 1) l))))))
+;; A fitted box fills the free area and nothing else.
+(def- fits () -> bool
+  (let ((c (mc/cam-fit (mc/make-mapcam 0.5 0.5 1.0 30.0 400.0 800.0)
+    (free nil) 0.30 0.40 0.31 0.42 100.0 20.0 300.0 20.0)))
+    (bind ((ax f64) (ay f64)) (mc/cam->screen c 0.30 0.40)
+      (bind ((bx f64) (by f64)) (mc/cam->screen c 0.31 0.42)
+        (and (near? ay 100.0 0.01) (near? by 500.0 0.01) (near? (f64* 0.5 (f64+ ax bx)) 200.0 0.01) (f64< 20.0 ax)
+          (f64< bx 380.0))))))
+
+;; --- Fingers ---
+
+;; Count anchor slips during random drags, pinches and twists.
+(def- slips ((x i64) (n i64) (c mc/MapCam) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (b (rnd a)) (d (rnd b)) (e (rnd d)) (f (rnd e)) (x0 (span a 0.0 400.0)) (y0 (span b 0.0 800.0))
+      (x1 (f64+ x0 (span d -30.0 30.0))) (y1 (f64+ y0 (span e -30.0 30.0)))
+           (act (if (fx= (pick f 3) 0) (mc/ActPan x0 y0 x1 y1)
+             (mc/ActPinch x0 y0 x1 y1 (span f -0.4 0.4) (span (rnd f) -20.0 20.0) nil))))
+      (bind ((_m mc/MapMotion) (c1 mc/MapCam)) (mc/motion-apply (mc/motion-new) c
+        (mc/make-maplimits 3.0 20.0 0.0 -9.0 1.0 9.0 t) act)
+        (bind ((wx f64) (wy f64)) (mc/screen->cam c x0 y0)
+          (bind ((sx f64) (sy f64)) (mc/cam->screen c1 (f64+ wx (f64-floor (f64+ 0.5 (f64- (mc/mapcam-x c1) wx)))) wy)
+            (slips (rnd f) (fx- n 1) c1 (if (and (near? sx x1 0.01) (near? sy y1 0.01)) bad (fx+ bad 1)))))))))
+
+;; A touch script: phase, finger, x, y, and time of each event. Acts come back as one line of text.
+(struct Ev (phase i64) (id i64) (x f64) (y f64) (t1 f64))
+;; A position rounded to a whole number, as text.
+(def- r0 ((x f64)) -> str (str (f64->int (f64-floor (f64+ x 0.5)))))
+;; One act as a word, with its position where that matters.
+(def- say ((a mc/GestAct)) -> str
+  (match a
+    ((mc/ActTouch) "touch") ((mc/ActPan _ _ x y) (cat "pan" (r0 x) "," (r0 y))) ((mc/ActPinch _ _ _ _ _ _ _) "pinch")
+      ((mc/ActTap x y) (cat "tap" (r0 x) "," (r0 y)))
+    ((mc/ActDoubleTap x y) (cat "double" (r0 x) "," (r0 y))) ((mc/ActTwoTap x y) (cat "two" (r0 x) "," (r0 y)))
+      ((mc/ActQuickZoom _ _ _ _) "quick") ((mc/ActHold x y) (cat "hold" (r0 x) "," (r0 y)))
+    ((mc/ActHoldMove x y) (cat "hmove" (r0 x) "," (r0 y))) ((mc/ActHoldEnd x y c)
+      (cat (if c "hcancel" "hend") (r0 x) "," (r0 y))) ((mc/ActFling _ _) "fling") ((mc/ActSpin _ _ _ _) "spin")))
+;; Acts appended to a line of text.
+(def- says ((as (list mc/GestAct)) (acc str))
+  -> str (if (null as) acc (says (cdr as) (cat acc (if (equal acc "") "" " ") (say (car as))))))
+;; Ticks come every gap seconds. Events that are due are delivered first, as a host does after a slow frame.
+(def- play ((evs (list Ev)) (g mc/Gest) (now f64) (gap f64) (end f64) (acc str)) -> str
+  (cond
+    ((and (pairp evs) (not (f64> (ev-t1 (car evs)) now)))
+     (bind ((g1 mc/Gest) (as (list mc/GestAct))) (mc/gest-step g (ev-phase (car evs)) (ev-id (car evs)) (ev-x (car evs))
+       (ev-y (car evs)) (ev-t1 (car evs))) (play (cdr evs) g1 now gap end (says as acc))))
+    ((f64> now end) acc)
+    (t (bind ((g1 mc/Gest) (as (list mc/GestAct))) (mc/gest-tick g now)
+      (play evs g1 (f64+ now gap) gap end (says as acc))))))
+;; Seconds between two frames, from fast to very slow.
+(def- gap-of ((i i64)) -> f64 (case i (0 0.008) (1 0.033) (2 0.1) (else 0.7)))
+;; The same script at 125, 30, 10, and 1.4 frames a second gives the same acts.
+(def- script ((name str) (evs (list Ev)) (want str) (i i64)) -> i64 !io
+  (script-go name evs want i 0))
+;; Accumulate failures across frame rates without recursive addition.
+(def- script-go ((name str) (evs (list Ev)) (want str) (i i64) (bad i64)) -> i64 !io
+  (if (fx> i 3) bad
+    (let* ((got (play evs (mc/gest-new) 0.0 (gap-of i) 6.0 ""))
+           (f (chk (equal got want) (cat name " at " (str (gap-of i)) " s per frame: " got ", not " want))))
+      (script-go name evs want (fx+ i 1) (fx+ bad f)))))
+;; Short for one event of a script.
+(def- e ((p i64) (id i64) (x f64) (y f64) (t1 f64)) -> Ev (make-ev p id x y t1))
+;; What people do with one, two, and three fingers, and the acts it must give.
+(def- scripts () -> i64 !io
+  (fx+ (script "quick zoom back to anchor"
+               (list (e 0 1 50.0 60.0 0.10) (e 2 1 50.0 60.0 0.16) (e 0 1 50.0 60.0 0.28)
+                     (e 1 1 50.0 80.0 0.34) (e 1 1 50.0 60.0 0.40) (e 2 1 50.0 60.0 0.41))
+               "touch touch quick quick" 0)
+  (fx+ (script "tap" (list (e 0 1 50.0 60.0 0.10) (e 2 1 52.0 61.0 0.18)) "touch tap50,60" 0)
+  (fx+ (script "double tap" (list (e 0 1 50.0 60.0 0.10) (e 2 1 50.0 60.0 0.16) (e 0 2 55.0 62.0 0.30)
+    (e 2 2 55.0 62.0 0.36)) "touch touch double55,62" 0)
+  (fx+ (script "two taps far apart" (list (e 0 1 50.0 60.0 0.10) (e 2 1 50.0 60.0 0.16) (e 0 1 250.0 60.0 0.30)
+    (e 2 1 250.0 60.0 0.36)) "touch tap50,60 touch tap250,60" 0)
+  (fx+ (script "one-finger zoom" (list (e 0 1 50.0 60.0 0.10) (e 2 1 50.0 60.0 0.16) (e 0 1 50.0 60.0 0.28)
+    (e 1 1 50.0 80.0 0.34) (e 1 1 50.0 99.0 0.40) (e 2 1 50.0 99.0 0.60)) "touch touch quick quick" 0)
+  (fx+ (script "drag that rests" (list (e 0 1 50.0 60.0 0.10) (e 1 1 70.0 60.0 0.15) (e 1 1 90.0 60.0 0.20)
+    (e 2 1 90.0 60.0 0.50)) "touch pan70,60 pan90,60" 0)
+  (fx+ (script "flick" (list (e 0 1 50.0 60.0 0.10) (e 1 1 70.0 60.0 0.12) (e 1 1 90.0 60.0 0.14)
+    (e 2 1 90.0 60.0 0.15)) "touch pan70,60 pan90,60 fling" 0)
+  (fx+ (script "flick in one move" (list (e 0 1 50.0 60.0 0.10) (e 1 1 90.0 60.0 0.12) (e 2 1 90.0 60.0 0.13))
+    "touch pan90,60 fling" 0)
+  (fx+ (script "late move after a slow frame" (list (e 0 1 50.0 60.0 0.10) (e 1 1 80.0 60.0 0.62) (e 1 1 90.0 60.0 0.64)
+    (e 2 1 90.0 60.0 0.90)) "touch pan80,60 pan90,60" 3)
+  (fx+ (script "two-finger tap" (list (e 0 1 50.0 60.0 0.10) (e 0 2 150.0 60.0 0.12) (e 2 1 50.0 60.0 0.20)
+    (e 2 2 150.0 60.0 0.21)) "touch two100,60" 0)
+  (fx+ (script "pinch, then one finger goes on" (list (e 0 1 50.0 60.0 0.10) (e 0 2 150.0 60.0 0.12) (e 1 2 170.0 60.0
+    0.16) (e 1 2 190.0 60.0 0.20) (e 2 1 50.0 60.0 0.40) (e 1 2 200.0 60.0 0.44) (e 2 2 200.0 60.0 0.80))
+      "touch pinch pinch pan200,60" 0)
+       (script "a third finger is ignored" (list (e 0 1 50.0 60.0 0.10) (e 0 2 150.0 60.0 0.12) (e 0 3 99.0 99.0 0.13)
+         (e 2 3 99.0 99.0 0.14) (e 2 1 50.0 60.0 0.60) (e 2 2 150.0 60.0 0.70)) "touch" 0)))))))))))))
+;; Holds depend on two ticks after half a second, so they are played at frame rates people see.
+(def- holds () -> i64 !io
+  (let ((evs (list (e 0 1 50.0 60.0 0.10) (e 1 1 52.0 60.0 0.20) (e 1 1 80.0 90.0 1.20) (e 2 1 81.0 91.0 1.30)))
+    (cut (list (e 0 1 50.0 60.0 0.10) (e 3 1 50.0 60.0 1.20) (e 0 2 9.0 9.0 1.4) (e 2 2 9.0 9.0 1.5))))
+    (fx+ (chk (equal (play evs (mc/gest-new) 0.0 0.016 3.0 "") "touch hold52,60 hmove80,90 hend80,90")
+      (cat "hold and move: " (play evs (mc/gest-new) 0.0 0.016 3.0 "")))
+         (chk (equal (play cut (mc/gest-new) 0.0 0.016 3.0 "") "touch hold50,60 hcancel50,60 touch tap9,9")
+           (cat "cancelled hold: " (play cut (mc/gest-new) 0.0 0.016 3.0 ""))))))
+
+;; After a slow frame the tick may come before the moves that waited behind it. One late tick alone is not a hold.
+(def- late-tick () -> i64 !io
+  (bind ((g1 mc/Gest) (_a1 (list mc/GestAct))) (mc/gest-step (mc/gest-new) 0 1 50.0 60.0 0.10)
+    (bind ((g2 mc/Gest) (a2 (list mc/GestAct))) (mc/gest-tick g1 0.80)
+      (bind ((g3 mc/Gest) (a3 (list mc/GestAct))) (mc/gest-step g2 1 1 80.0 60.0 0.62)
+        (bind ((_g4 mc/Gest) (a4 (list mc/GestAct))) (mc/gest-tick g3 0.82)
+          (chk (equal (says (append a2 (append a3 a4)) "") "pan80,60")
+            (cat "a late tick: " (says (append a2 (append a3 a4)) ""))))))))
+
+;; --- Motion ---
+
+;; Equal to the last bit.
+(def- same-cam? ((a mc/MapCam) (b mc/MapCam)) -> bool
+  (and (f64= (mc/mapcam-x a) (mc/mapcam-x b)) (f64= (mc/mapcam-y a) (mc/mapcam-y b))
+    (f64= (mc/mapcam-zoom a) (mc/mapcam-zoom b)) (f64= (mc/mapcam-turn a) (mc/mapcam-turn b))))
+;; Seconds until a motion rests, 99 when it does not within 6 s or when it moves the camera after its end.
+(def- rests ((m mc/MapMotion) (c mc/MapCam) (l mc/MapLimits) (t0 f64) (t1 f64) (dt f64)) -> (pair f64 mc/MapCam)
+  (cond
+    ((not (mc/motion-moving? m)) (bind ((_m mc/MapMotion) (c1 mc/MapCam)) (mc/motion-tick m c l t1 dt)
+      (cons (if (same-cam? c c1) (f64- t1 t0) 99.0) c)))
+    ((f64> (f64- t1 t0) 6.0) (cons 99.0 c))
+    (t (bind ((m1 mc/MapMotion) (c1 mc/MapCam)) (mc/motion-tick m c l t1 dt) (rests m1 c1 l t0 (f64+ t1 dt) dt)))))
+;; Flicks, spins, zooms, and turns of any strength come to rest within 4 s.
+(def- ends ((x i64) (n i64) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (b (rnd a)) (d (rnd b)) (f (rnd d)) (c (cam-at f 20.0 t)) (l (free (fx= (pick a 2) 0)))
+      (m0 (mc/motion-new)) (dt (span b 0.004 0.12)))
+      (bind ((m1 mc/MapMotion) (_c mc/MapCam))
+            (case (pick d 4)
+              (0 (mc/motion-apply m0 c l (mc/ActFling (span a -9000.0 9000.0) (span b -9000.0 9000.0))))
+              (1 (mc/motion-apply m0 c l (mc/ActSpin 100.0 100.0 (span a -20.0 20.0) (span b -900.0 900.0))))
+              (2 (values (mc/motion-zoom-by (mc/motion-zoom-by m0 c l 1.0 50.0 60.0) c l 1.0 50.0 60.0) c))
+              (else (values (mc/motion-turn-to m0 (span a -400.0 400.0)) c)))
+        (ends (rnd f) (fx- n 1) (if (f64< (car (rests m1 c l 5.0 5.0 dt)) 4.0) bad (fx+ bad 1)))))))
+;; Two zoom steps add up, and the anchor does not move.
+(def- zooms? () -> bool
+  (let* ((l (mc/make-maplimits 0.0 20.0 0.0 0.0 1.0 1.0 nil)) (c (mc/make-mapcam 0.4 0.6 10.0 25.0 400.0 800.0)) (r
+    (rests (mc/motion-zoom-by (mc/motion-zoom-by (mc/motion-new) c l 1.0 90.0 700.0) c l 1.0 90.0 700.0) c l 0.0 0.0
+      0.016)))
+    (bind ((ax f64) (ay f64)) (mc/screen->cam c 90.0 700.0)
+      (bind ((bx f64) (by f64)) (mc/screen->cam (cdr r) 90.0 700.0)
+        (and (f64= (mc/mapcam-zoom (cdr r)) 12.0) (near? ax bx 1.0e-9) (near? ay by 1.0e-9))))))
+;; Flights land exactly, keep inside the limits, and take the short way round an endless world.
+(def- flights ((x i64) (n i64) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (b (rnd a)) (c (cam-at b 16.0 t)) (to (cam-at (rnd b) 16.0 t)) (l (free (fx= (pick a 2) 0)))
+      (goal (mc/cam-clamp (mc/make-mapcam (mc/mapcam-x to) (mc/mapcam-y to) (mc/mapcam-zoom to) (mc/mapcam-turn to)
+        (mc/mapcam-w c) (mc/mapcam-h c)) l))
+           (r (rests (mc/motion-fly c l (mc/mapcam-x to) (mc/mapcam-y to) (mc/mapcam-zoom to) (mc/mapcam-turn to) 3.0) c
+             l 3.0 3.0 0.016)) (e (cdr r)))
+      (flights (rnd (rnd b)) (fx- n 1)
+        (if (and (f64< (car r) 3.0) (near? (frac (f64+ 0.5 (f64- (mc/mapcam-x e) (mc/mapcam-x goal)))) 0.5 1.0e-9)
+          (near? (mc/mapcam-y e) (mc/mapcam-y goal) 1.0e-9) (f64= (mc/mapcam-zoom e) (mc/mapcam-zoom goal))
+                 (near? (rm/f64-cos (f64* 0.017453292519943295 (f64- (mc/mapcam-turn e) (mc/mapcam-turn goal)))) 1.0
+                   1.0e-9))
+          bad (fx+ bad 1))))))
+
+;; Half way from 0.9 to 0.1 an endless world is near its seam, a bounded one in its middle.
+(def- short-way? ((wrap bool) (mid f64)) -> bool
+  (let* ((c (mc/make-mapcam 0.9 0.5 6.0 0.0 400.0 400.0)) (l (free wrap)) (m (mc/motion-fly c l 0.1 0.5 6.0 0.0 0.0)))
+    (bind ((_m mc/MapMotion) (c1 mc/MapCam)) (mc/motion-tick m c l (half-time m c l 0.0) 0.016)
+      (near? (frac (f64+ (mc/mapcam-x c1) (f64- 0.5 mid))) 0.5 0.05))))
+;; Half of the time a flight takes, found by watching it end.
+(def- half-time ((m mc/MapMotion) (c mc/MapCam) (l mc/MapLimits) (t1 f64)) -> f64
+  (bind ((m1 mc/MapMotion) (_c mc/MapCam)) (mc/motion-tick m c l t1 0.001)
+    (if (mc/motion-moving? m1) (half-time m c l (f64+ t1 0.001)) (f64* 0.5 t1))))
+
+;; Everything that fingers change: the recognizer, the motion and the camera.
+(struct Rig (g mc/Gest) (m mc/MapMotion) (c mc/MapCam))
+;; A still camera at zoom 9 in a bounded world, so that 131072 points span the world.
+(def- rig () -> Rig (make-rig (mc/gest-new) (mc/motion-new) (mc/make-mapcam 0.5 0.5 9.0 0.0 400.0 800.0)))
+;; Apply acts in order.
+(def- feed ((as (list mc/GestAct)) (r Rig)) -> Rig
+  (if (null as) r
+    (bind ((m mc/MapMotion) (c mc/MapCam)) (mc/motion-apply (rig-m r) (rig-c r) (free nil) (car as))
+      (feed (cdr as) (make-rig (rig-g r) m c)))))
+;; Send touch events through the recognizer to the camera.
+(def- drive ((evs (list Ev)) (r Rig)) -> Rig
+  (if (null evs) r
+    (let ((v (car evs)))
+      (bind ((g mc/Gest) (as (list mc/GestAct)))
+            (mc/gest-step (rig-g r) (ev-phase v) (ev-id v) (ev-x v) (ev-y v) (ev-t1 v))
+        (drive (cdr evs) (feed as (make-rig g (rig-m r) (rig-c r))))))))
+;; Compare a camera with its offset from the start in points, its zoom and its turn.
+(def- posed? ((r Rig) (dx f64) (dy f64) (zoom f64) (turn f64)) -> bool
+  (let ((c (rig-c r)))
+    (and (near? (f64* 131072.0 (f64- 0.5 (mc/mapcam-x c))) dx 1.0e-6)
+         (near? (f64* 131072.0 (f64- 0.5 (mc/mapcam-y c))) dy 1.0e-6)
+         (near? (mc/mapcam-zoom c) zoom 1.0e-9) (near? (mc/mapcam-turn c) turn 1.0e-6))))
+;; The second finger 100 points from the first at an angle in degrees.
+(def- orbit ((deg f64) (t1 f64)) -> Ev
+  (let ((a (f64* deg 0.017453292519943295)))
+    (e 1 2 (f64+ 200.0 (f64* 100.0 (rm/f64-cos a))) (f64+ 400.0 (f64* 100.0 (rm/f64-sin a))) t1)))
+;; Both fingers down in the middle of the view, 100 points apart.
+(def- pair-down () -> (list Ev) (list (e 0 1 200.0 400.0 0.10) (e 0 2 300.0 400.0 0.12)))
+;; The sample that crosses a threshold must move the camera, however few samples a gesture has.
+(def- crossings () -> i64 !io
+  (let* ((drag (drive (list (e 0 1 30.0 50.0 0.10) (e 1 1 230.0 50.0 0.12)) (rig)))
+         (back (drive (list (e 1 1 90.0 80.0 0.14) (e 1 1 30.0 50.0 0.16)) drag))
+         (wide (drive (append (pair-down) (list (e 1 2 400.0 400.0 0.14))) (rig)))
+         (twist (drive (append (pair-down) (list (orbit 37.0 0.14))) (rig)))
+         (more (drive (list (orbit 53.0 0.16)) twist))
+         (once (drive (append (pair-down) (list (orbit 53.0 0.14))) (rig)))
+         (small (drive (append (pair-down) (list (orbit 6.9 0.14) (orbit -6.9 0.16))) (rig)))
+         (two (drive (append (pair-down) (list (e 1 1 200.0 460.0 0.14) (e 1 2 300.0 460.0 0.15))) (rig))))
+    (bind ((wx f64) (wy f64)) (mc/screen->cam (rig-c wide) 300.0 400.0)
+      (fx+ (fx+ (chk (posed? drag 200.0 0.0 9.0 0.0) "one-move drag")
+                (chk (posed? back 0.0 0.0 9.0 0.0) "a drag back to its start"))
+           (fx+ (fx+ (chk (and (near? (mc/mapcam-zoom (rig-c wide)) 10.0 1.0e-9)
+                               (near? wx (f64+ 0.5 (f64/ 50.0 131072.0)) 1.0e-12) (near? wy 0.5 1.0e-12))
+                       "a pinch in one move")
+                     (chk (and (near? (mc/mapcam-turn (rig-c twist)) 30.0 1.0e-6)
+                               (near? (mc/mapcam-zoom (rig-c twist)) 9.0 1.0e-9)) "a twist in one move"))
+                (fx+ (fx+ (chk (near? (mc/mapcam-turn (rig-c more)) 46.0 1.0e-6) "a twist in two moves")
+                          (chk (near? (mc/mapcam-turn (rig-c once)) 46.0 1.0e-6) "a twist sampled once"))
+                     (fx+ (chk (posed? small 0.0 0.0 9.0 0.0) "an accidental turn")
+                          (chk (posed? two 0.0 60.0 9.0 0.0) "two fingers that report one by one"))))))))
+;; A one-finger zoom that returns to its anchor restores the zoom exactly.
+(def- quick-back () -> i64 !io
+  (let* ((down (drive (list (e 0 1 50.0 10.0 0.10) (e 2 1 50.0 10.0 0.16) (e 0 1 50.0 10.0 0.28)
+                            (e 1 1 50.0 14.0 0.30)) (rig)))
+         (far (drive (list (e 1 1 50.0 55.0 0.34)) down)) (back (drive (list (e 1 1 50.0 10.0 0.40)) far)))
+    (fx+ (chk (and (f64= (mc/mapcam-zoom (rig-c down)) 9.0) (f64= (mc/mapcam-zoom (rig-c far)) 9.5)) "quick zoom")
+         (chk (f64= (mc/mapcam-zoom (rig-c back)) 9.0) "quick zoom does not drift"))))
+;; A still camera at a zoom level, after a tap and a second touch at height y that moved four points.
+(def- quick-at ((zoom f64) (y f64) (step f64)) -> Rig
+  (drive (list (e 0 1 50.0 y 0.10) (e 2 1 50.0 y 0.16) (e 0 1 50.0 y 0.28) (e 1 1 50.0 (f64+ y step) 0.30))
+    (rig-with-c (rig) (mc/make-mapcam 0.5 0.5 zoom 0.0 400.0 800.0))))
+;; Zoom half a level out or in by way of a limit, then back. The start must return to the last bit.
+(def- returns ((zs (list f64)) (y f64) (step f64) (far f64) (want f64) (bad i64)) -> i64
+  (if (null zs) bad
+    (let* ((z (car zs)) (down (quick-at z y step)) (out (drive (list (e 1 1 50.0 far 0.34)) down))
+           (past (f64+ z want)) (cap (cond ((f64> past 24.0) 24.0) ((f64< past 0.0) 0.0) (t past)))
+           (back (drive (list (e 1 1 50.0 y 0.40)) out))
+           (again (drive (list (e 1 1 50.0 far 0.42) (e 1 1 50.0 y 0.44)) back)))
+      (returns (cdr zs) y step far want
+        (if (and (f64= (mc/mapcam-zoom (rig-c down)) z) (near? (mc/mapcam-zoom (rig-c out)) cap 1.0e-12)
+                 (f64= (mc/mapcam-zoom (rig-c back)) z) (f64= (mc/mapcam-zoom (rig-c again)) z)) bad (fx+ bad 1))))))
+;; Travel past a limit counts on the way back, unless something else has moved the zoom in between.
+(def- quick-limits () -> i64 !io
+  (let* ((out (drive (list (e 1 1 50.0 55.0 0.34)) (quick-at 23.75 10.0 4.0)))
+         (part (drive (list (e 1 1 50.0 21.25 0.36)) out))
+         (other (feed (list (mc/ActPinch 50.0 10.0 50.0 10.0 -1.0 0.0 nil)) out))
+         (on (drive (list (e 1 1 50.0 46.0 0.36)) other))
+         (after (drive (list (e 1 1 50.0 46.0 0.36)) (rig-with-c out (mc/make-mapcam 0.5 0.5 22.0 0.0 400.0 800.0)))))
+    (fx+ (fx+ (verdict "zoom back from the upper limit" (returns (list 9.0 23.5 23.75 24.0) 10.0 4.0 55.0 0.5 0) 4)
+              (verdict "zoom back from the lower limit" (returns (list 9.0 0.5 0.25 0.0) 100.0 -4.0 55.0 -0.5 0) 4))
+         (fx+ (chk (and (f64= (mc/mapcam-zoom (rig-c out)) 24.0) (near? (mc/mapcam-zoom (rig-c part)) 23.875 1.0e-12))
+                   "half of the way back from a limit")
+              (chk (and (near? (mc/mapcam-zoom (rig-c on)) 22.9 1.0e-9)
+                        (near? (mc/mapcam-zoom (rig-c after)) 21.9 1.0e-9)) "a quick zoom after another zoom")))))
+;; Both fingers lift, and the motion that follows ends. The answer is the camera at rest.
+(def- let-go ((evs (list Ev)) (t1 f64)) -> Rig
+  (let* ((r (drive (append (pair-down) evs) (rig)))
+         (up (drive (list (e 2 1 0.0 0.0 t1) (e 2 2 0.0 0.0 (f64+ t1 0.01))) r))
+         (end (rests (rig-m up) (rig-c up) (free nil) 0.0 0.0 0.016)))
+    (if (f64< (car end) 4.0) (rig-with-c up (cdr end)) (rig))))
+;; Two fingers that only pan leave zoom and turn alone, whichever finger reports first and however often.
+(def- pan-rests () -> i64 !io
+  (let* ((one (let-go (list (e 1 1 200.0 460.0 0.14) (e 1 2 300.0 460.0 0.15)) 0.16))
+         (tie (let-go (list (e 1 1 200.0 460.0 0.14) (e 1 2 300.0 460.0 0.14)) 0.16))
+         (swap (let-go (list (e 1 2 300.0 460.0 0.14) (e 1 1 200.0 460.0 0.15)) 0.16))
+         (side (let-go (list (e 1 1 260.0 400.0 0.14) (e 1 2 360.0 400.0 0.14)) 0.16))
+         (many (let-go (list (e 1 1 200.0 420.0 0.14) (e 1 2 300.0 420.0 0.145) (e 1 1 200.0 440.0 0.156)
+                             (e 1 2 300.0 440.0 0.161) (e 1 1 200.0 460.0 0.172) (e 1 2 300.0 460.0 0.177)) 0.18))
+         (runs (let-go (list (e 1 1 200.0 430.0 0.14) (e 1 1 200.0 460.0 0.148) (e 1 2 300.0 430.0 0.149)
+                             (e 1 2 300.0 460.0 0.157)) 0.16)))
+    (fx+ (fx+ (chk (flat? one 0.0 60.0) "a pan reported one by one comes to rest")
+              (chk (flat? tie 0.0 60.0) "a pan reported at one time comes to rest"))
+         (fx+ (chk (and (flat? swap 0.0 60.0) (flat? side 60.0 0.0)) "a pan in another order or direction")
+              (chk (and (flat? many 0.0 60.0) (flat? runs 0.0 60.0)) "a pan of many reports")))))
+;; The camera has moved by (dx, dy) and nothing else.
+(def- flat? ((r Rig) (dx f64) (dy f64)) -> bool
+  (and (posed? r dx dy 9.0 0.0) (not (mc/motion-moving? (rig-m r)))
+       (f64= (mc/mapcam-zoom (rig-c r)) 9.0) (f64= (mc/mapcam-turn (rig-c r)) 0.0)))
+;; A pair that is really pinching or twisting when it lifts coasts on, and only in what it was doing.
+(def- pinch-rests () -> i64 !io
+  (let* ((wide (list (e 1 1 190.0 400.0 0.14) (e 1 2 310.0 400.0 0.14) (e 1 1 180.0 400.0 0.156)
+                     (e 1 2 320.0 400.0 0.156) (e 1 1 170.0 400.0 0.172) (e 1 2 330.0 400.0 0.173)))
+         (lone (list (e 1 2 320.0 400.0 0.14) (e 1 2 340.0 400.0 0.156) (e 1 2 360.0 400.0 0.172)
+                     (e 1 2 380.0 400.0 0.188) (e 1 2 400.0 400.0 0.204)))
+         (turn (list (orbit 10.0 0.14) (orbit 20.0 0.156) (orbit 30.0 0.172) (orbit 40.0 0.188) (orbit 50.0 0.204)))
+         (a (rig-c (let-go wide 0.18))) (b (rig-c (let-go lone 0.21))) (c (rig-c (let-go turn 0.21)))
+         (still (rig-c (let-go wide 0.50)))
+         (moved (rig-c (let-go (append turn (shift 20 0.21 nil)) 0.62))))
+    (fx+ (chk (near? (mc/mapcam-turn moved) 43.0 0.01) (cat "a pan after a twist: " (str (mc/mapcam-turn moved))))
+    (fx+ (fx+ (chk (and (f64> (mc/mapcam-zoom a) 10.0) (f64< (mc/mapcam-zoom a) 11.5) (f64= (mc/mapcam-turn a) 0.0))
+                   (cat "a released pinch: " (str (mc/mapcam-zoom a))))
+              (chk (and (f64> (mc/mapcam-zoom b) 10.2) (f64< (mc/mapcam-zoom b) 12.0) (f64= (mc/mapcam-turn b) 0.0))
+                   (cat "a released pinch of one finger: " (str (mc/mapcam-zoom b)))))
+         (fx+ (chk (and (f64> (mc/mapcam-turn c) 63.0) (f64< (mc/mapcam-turn c) 150.0)
+                        (near? (mc/mapcam-zoom c) 9.0 1.0e-9))
+                   (cat "a released twist: " (str (mc/mapcam-turn c))))
+              (chk (near? (mc/mapcam-zoom still) 9.678071905112638 1.0e-9)
+                   "a pinch that rests before it lifts"))))))
+;; Twenty steps of a pan by both fingers from where the twist to 50 degrees ends, before the events in acc.
+(def- shift ((i i64) (t0 f64) (acc (list Ev))) -> (list Ev)
+  (if (fx= i 0) acc
+    (let ((d (f64* 5.0 (f64 i))) (t1 (f64+ t0 (f64* 0.02 (f64 i)))) (b (orbit 50.0 0.0)))
+      (shift (fx- i 1) t0 (cons (e 1 1 200.0 (f64+ 400.0 d) t1)
+                            (cons (e 1 2 (ev-x b) (f64+ (ev-y b) d) (f64+ t1 0.005)) acc))))))
+;; Both fingers land in a row or in a column, 100 points apart, and move together by (dx, dy).
+;; The order is 0 or 1 for the finger that reports first, or 2 for two samples of one and then two of the other, taken
+;; at nearly the same times. gap is the time between reports.
+(def- together ((across bool) (dx f64) (dy f64) (order i64) (gap f64)) -> (list Ev)
+  (let* ((x2 (if across 300.0 200.0)) (y2 (if across 400.0 500.0)) (t2 (f64+ 0.14 gap)) (t3 (f64+ t2 0.001))
+         (a (e 1 1 (f64+ 200.0 dx) (f64+ 400.0 dy) (if (fx= order 1) t2 0.14)))
+         (b (e 1 2 (f64+ x2 dx) (f64+ y2 dy) (if (fx= order 0) t2 0.14)))
+         (half (list (e 1 1 (f64+ 200.0 (f64* 0.5 dx)) (f64+ 400.0 (f64* 0.5 dy)) 0.14)
+                     (e 1 1 (f64+ 200.0 dx) (f64+ 400.0 dy) t2)
+                     (e 1 2 (f64+ x2 (f64* 0.5 dx)) (f64+ y2 (f64* 0.5 dy)) 0.14)
+                     (e 1 2 (f64+ x2 dx) (f64+ y2 dy) t3))))
+    (append (list (e 0 1 200.0 400.0 0.10) (e 0 2 x2 y2 0.12))
+            (case order (0 (list a b)) (1 (list b a)) (else half)))))
+;; A pan by a pair must move the camera just as a pan by one finger does, to the last bit of zoom and turn, and leave
+;; no motion behind. The zoom levels include both limits, where a half reported pan is clamped.
+(def- pair-pan? ((across bool) (dx f64) (dy f64) (order i64) (gap f64) (zoom f64) (at1 f64)) -> bool
+  (let* ((r0 (rig-with-c (rig) (mc/make-mapcam at1 0.5 zoom 0.0 400.0 800.0)))
+         (r (drive (together across dx dy order gap) r0))
+         (up (drive (list (e 2 1 0.0 0.0 0.16) (e 2 2 0.0 0.0 0.17)) r))
+         (one (rig-c (feed (list (mc/ActPan 0.0 0.0 dx dy)) r0))) (c (rig-c up)))
+    (and (f64= (mc/mapcam-zoom c) zoom) (f64= (mc/mapcam-turn c) 0.0) (not (mc/motion-moving? (rig-m up)))
+         (near? (mc/mapcam-x c) (mc/mapcam-x one) 1.0e-12) (near? (mc/mapcam-y c) (mc/mapcam-y one) 1.0e-12))))
+;; Count wrong pans over every order, report gap, zoom level, place and side of a list of distances.
+(def- pair-pans ((ds (list f64)) (i i64) (bad i64)) -> i64
+  (cond
+    ((null ds) bad)
+    ((fx>= i 288) (pair-pans (cdr ds) 0 bad))
+    (t (let* ((d (car ds)) (across (fx= (fxand i 1) 0)) (side (fx= (fxand i 2) 0)) (j (fxshr i 2)) (order (fxmod j 3))
+              (gap (case (fxmod (fx/ j 3) 3) (0 0.0) (1 0.001) (else 0.008))) (z (fxmod (fx/ j 9) 4))
+              (zoom (case z (0 0.0) (1 24.0) (2 9.0) (else 0.5))) (at1 (if (fx< j 36) 0.5 0.002)))
+         (pair-pans ds (fx+ i 1)
+           (if (pair-pan? across (if side d 0.0) (if side 0.0 d) order gap zoom (if (f64< zoom 9.0) 0.5 at1))
+             bad (fx+ bad 1)))))))
+;; Random rounds of a pinch near a zoom limit. When both fingers have reported, their order must not matter at all.
+(def- rounds ((x i64) (n i64) (t1 f64) (a Rig) (b Rig) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((p (rnd x)) (q (rnd p)) (u (rnd q)) (v (rnd u))
+           (one (e 1 1 (span p 0.0 200.0) (span q 0.0 800.0) t1))
+           (two (e 1 2 (span u 200.0 400.0) (span v 0.0 800.0) t1))
+           (a1 (drive (list one two) a)) (b1 (drive (list two one) b)))
+      (rounds v (fx- n 1) (f64+ t1 0.016) a1 b1 (if (same-cam? (rig-c a1) (rig-c b1)) bad (fx+ bad 1))))))
+;; Start random rounds at a zoom level, after a pinch by both fingers.
+(def- order-free ((zoom f64)) -> i64
+  (let ((r (drive (append (pair-down) (list (e 1 1 150.0 400.0 0.14) (e 1 2 350.0 400.0 0.14)))
+             (rig-with-c (rig) (mc/make-mapcam 0.5 0.5 zoom 0.0 400.0 800.0)))))
+    (rounds 31 2000 0.156 r r 0)))
+;; Something else may move the camera, or replace the motion, between the reports of both fingers.
+(def- between () -> i64 !io
+  (let* ((l (free nil)) (at0 (rig-with-c (rig) (mc/make-mapcam 0.5 0.5 24.0 0.0 400.0 800.0)))
+         (half (drive (append (pair-down) (list (e 1 1 260.0 400.0 0.14))) at0)) (c (rig-c half))
+         (last (list (e 1 2 360.0 400.0 0.15)))
+         (z (mc/make-mapcam (mc/mapcam-x c) (mc/mapcam-y c) 20.0 (mc/mapcam-turn c) 400.0 800.0))
+         (moved (drive last (rig-with-c half z))) (new (drive last (make-rig (rig-g half) (mc/motion-new) c)))
+         (more (drive (list (e 1 2 380.0 400.0 0.151)) new))
+         (ease (drive last (make-rig (rig-g half) (mc/motion-zoom-by (rig-m half) c l -1.0 90.0 90.0) c)))
+         (all (cons 0.0 24.0)) (m (mc/motion-new)) (at1 (mc/make-mapcam 0.5 0.5 23.75 0.0 400.0 800.0))
+         (cut (list (cons all (mc/ActPinch 250.0 400.0 200.0 400.0 1.0 0.0 nil))
+                    (cons (cons 0.0 23.8) (mc/ActPinch 250.0 400.0 250.0 400.0 0.0 0.0 t)))))
+    (fx+ (fx+ (chk (near? (mc/mapcam-zoom (rig-c moved)) 21.321928094887362 1.0e-9) "a pinch after another zoom")
+              (chk (and (near? (mc/mapcam-zoom (rig-c new)) (mc/mapcam-zoom c) 1.0e-9)
+                        (near? (mc/mapcam-x (rig-c new)) (mc/mapcam-x c) 1.0e-12)
+                        (near? (mc/mapcam-zoom (rig-c more)) (f64+ (mc/mapcam-zoom c) 0.2630344058337938) 1.0e-9))
+                   "a pinch after a new motion"))
+         (fx+ (chk (and (f64= (mc/mapcam-zoom (rig-c ease)) 24.0) (mc/motion-moving? (rig-m ease)))
+                   "a pinch while a zoom eases")
+              (chk (and (f64= (under cut nil m at1) 23.75) (f64= (under cut t m at1) 23.75)) "a pinch under a cut")))))
+;; Pans by a pair, whatever the order of its reports, and the 40 ms before one finger counts alone.
+(def- pair-reports () -> i64 !io
+  (let* ((lone (list (e 1 2 340.0 400.0 0.14) (e 1 2 380.0 400.0 0.16) (e 1 2 420.0 400.0 0.175)))
+         (long (append lone (list (e 1 2 440.0 400.0 0.185))))
+         (a (rig-c (let-go lone 0.18))) (b (rig-c (let-go long 0.19)))
+         (spun (rig-c (drive (append (pair-down) (list (orbit 100.0 0.13) (orbit 200.0 0.14) (orbit 300.0 0.15)))
+                        (rig)))))
+    (fx+ (fx+ (verdict "pans by a pair" (pair-pans (list 60.0 -60.0 150.0 -150.0 97.25) 0 0) 1440)
+              (verdict "orders of reports" (fx+ (order-free 0.0) (fx+ (order-free 24.0) (order-free 9.0))) 6000))
+         (fx+ (fx+ (chk (near? (mc/mapcam-zoom a) 10.137503523749935 1.0e-9)
+                        (cat "35 ms alone: " (str (mc/mapcam-zoom a))))
+                   (chk (f64> (mc/mapcam-zoom b) 10.8) (cat "45 ms alone: " (str (mc/mapcam-zoom b)))))
+              (chk (near? (mc/mapcam-turn spun) -67.0 1.0e-6) (cat "a fast orbit: " (str (mc/mapcam-turn spun))))))))
+;; Apply acts, each under its own zoom limits. When cut is set the app also clamps the camera as the limits change.
+(def- under ((steps (list (pair (pair f64 f64) mc/GestAct))) (cut bool) (m mc/MapMotion) (c mc/MapCam)) -> f64
+  (if (null steps) (mc/mapcam-zoom c)
+    (let* ((s (car steps)) (l (mc/make-maplimits (car (car s)) (cdr (car s)) 0.0 0.0 1.0 1.0 nil)))
+      (bind ((m1 mc/MapMotion) (c1 mc/MapCam)) (mc/motion-apply m (if cut (mc/cam-clamp c l) c) l (cdr s))
+        (under (cdr steps) cut m1 c1)))))
+;; Limits that close in during a quick zoom must not count as another zoom, and acts for the app alone change nothing.
+(def- tighter () -> i64 !io
+  (let* ((q (lambda ((a f64) (b f64)) -> mc/GestAct (mc/ActQuickZoom 50.0 10.0 a b))) (all (cons 0.0 24.0))
+         (m (mc/motion-new)) (at1 (lambda ((z f64)) -> mc/MapCam (mc/make-mapcam 0.5 0.5 z 0.0 400.0 800.0)))
+         (hi (list (cons all (q 0.0 0.5)) (cons (cons 0.0 23.8) (q 0.5 0.0))))
+         (hi2 (list (cons all (q 0.0 0.5)) (cons (cons 0.0 23.8) (q 0.5 0.4)) (cons (cons 0.0 23.8) (q 0.4 0.0))))
+         (lo (list (cons all (q 0.0 -0.5)) (cons (cons 0.2 24.0) (q -0.5 0.0))))
+         (app (list (cons all (q 0.0 0.5)) (cons all (mc/ActTap 1.0 1.0)) (cons all (mc/ActHoldMove 1.0 1.0))
+                    (cons all (q 0.5 0.0))))
+         (pan (list (cons all (q 0.0 0.5)) (cons all (mc/ActPan 1.0 1.0 2.0 2.0)) (cons all (q 0.5 0.0)))))
+    (fx+ (fx+ (chk (and (f64= (under hi nil m (at1 23.75)) 23.75) (f64= (under hi t m (at1 23.75)) 23.75)
+                        (f64= (under hi2 nil m (at1 23.75)) 23.75) (f64= (under hi2 t m (at1 23.75)) 23.75))
+                   "a quick zoom under a lower upper limit")
+              (chk (and (f64= (under lo nil m (at1 0.25)) 0.25) (f64= (under lo t m (at1 0.25)) 0.25))
+                   "a quick zoom above a higher lower limit"))
+         (fx+ (chk (f64= (under app nil m (at1 23.75)) 23.75) "a quick zoom keeps its start over acts for the app")
+              (chk (f64= (under pan nil m (at1 23.75)) 23.5) "a quick zoom starts afresh after a pan")))))
+
+;; Infinity.
+(def- inf () -> f64 (f64/ 1.0 0.0))
+;; Every field of a camera is finite.
+(def- real-cam? ((c mc/MapCam)) -> bool
+  (and (finite? (mc/mapcam-x c)) (finite? (mc/mapcam-y c)) (finite? (mc/mapcam-zoom c)) (finite? (mc/mapcam-turn c))))
+;; Lift the finger or pair at each of these times. The answers say what came of it.
+(def- lift-at ((r Rig) (ts (list f64)) (acc str)) -> str
+  (if (null ts) acc
+    (bind ((_g mc/Gest) (as (list mc/GestAct))) (mc/gest-step (rig-g r) 2 1 (nan) (inf) (car ts))
+      (lift-at r (cdr ts) (cat acc "/" (says as ""))))))
+;; Acts of a list of events, without a clock.
+(def- acts-of ((evs (list Ev)) (g mc/Gest) (acc str)) -> str
+  (if (null evs) acc
+    (let ((v (car evs)))
+      (bind ((g1 mc/Gest) (as (list mc/GestAct)))
+            (mc/gest-step g (ev-phase v) (ev-id v) (ev-x v) (ev-y v) (ev-t1 v))
+        (acts-of (cdr evs) g1 (says as acc))))))
+;; A throw needs a real time soon after the last move. Neither may a tap or a hold come from a time that is none.
+(def- stray-times () -> i64 !io
+  (let* ((ts (list (nan) (inf) (f64- 0.0 (inf)) 0.10 0.13 0.60 0.14 0.15))
+         (drag (drive (list (e 0 1 50.0 60.0 0.10) (e 1 1 90.0 60.0 0.12) (e 1 1 130.0 60.0 0.14)) (rig)))
+         (wide (drive (append (pair-down) (list (e 1 1 150.0 400.0 0.14) (e 1 2 350.0 400.0 0.14))) (rig)))
+         (press (drive (list (e 0 1 50.0 60.0 0.10)) (rig)))
+         (tap (bind ((g mc/Gest) (_a (list mc/GestAct))) (mc/gest-step (rig-g press) 2 1 50.0 60.0 (nan)) g))
+         (odd (list (e 0 1 50.0 60.0 0.10) (e 1 1 (nan) 60.0 0.11) (e 1 1 90.0 (inf) 0.11) (e 1 1 90.0 60.0 (nan))
+                    (e 1 1 90.0 60.0 (inf)) (e 1 1 90.0 60.0 (f64- 0.0 (inf))) (e 0 2 (nan) 1.0 0.11)
+                    (e 0 2 1.0 1.0 (nan)) (e 1 1 90.0 60.0 0.12) (e 2 1 90.0 60.0 0.13))))
+    (bind ((g1 mc/Gest) (a1 (list mc/GestAct))) (mc/gest-tick (rig-g press) (inf))
+      (bind ((_g2 mc/Gest) (a2 (list mc/GestAct))) (mc/gest-tick g1 (inf))
+        (bind ((_g3 mc/Gest) (a3 (list mc/GestAct))) (mc/gest-tick tap 0.9)
+          (fx+ (fx+ (chk (equal (lift-at drag ts "") "///////fling/fling")
+                         (cat "lifts of a drag: " (lift-at drag ts "")))
+                    (chk (equal (lift-at wide ts "") "///////spin/spin")
+                         (cat "lifts of a pinch: " (lift-at wide ts ""))))
+               (fx+ (chk (and (null a1) (null a2) (null a3)) "a hold or a tap at no time")
+                    (chk (equal (acts-of odd (mc/gest-new) "") "touch pan90,60 fling")
+                         (cat "moves to nowhere: " (acts-of odd (mc/gest-new) ""))))))))))
+;; Moves that arrive out of order must not divide by a negative time.
+(def- back-in-time () -> i64 !io
+  (let* ((evs (list (e 0 1 50.0 60.0 0.10) (e 1 1 70.0 60.0 0.12) (e 1 1 90.0 60.0 0.14) (e 1 1 92.0 60.0 0.13)
+                    (e 2 1 92.0 60.0 0.15)))
+         (r (drive evs (rig))) (end (rests (rig-m r) (rig-c r) (free nil) 0.0 0.0 0.016)))
+    (chk (and (f64< (car end) 4.0) (real-cam? (cdr end)) (f64< (mc/mapcam-x (cdr end)) (mc/mapcam-x (rig-c r)))
+              (f64> (mc/mapcam-x (cdr end)) (f64- (mc/mapcam-x (rig-c r)) (f64/ 500.0 131072.0))))
+         "a move back in time")))
+;; Where a motion that starts with this act comes to rest from a still camera.
+(def- after ((a mc/GestAct)) -> mc/MapCam
+  (let ((r (feed (list a) (rig)))) (cdr (rests (rig-m r) (rig-c r) (free nil) 0.0 0.0 0.016))))
+;; A speed that is none counts as zero, never as the lowest or the highest one.
+(def- stray-speeds () -> i64 !io
+  (let* ((c (rig-c (rig))) (low (f64- 0.0 (inf))) (turn (after (mc/ActSpin 200.0 400.0 (nan) 100.0)))
+         (zoom (after (mc/ActSpin 200.0 400.0 2.0 (inf)))) (slip (after (mc/ActFling (nan) 900.0)))
+         (huge (after (mc/ActFling 1.0e200 0.0))) (top (after (mc/ActFling 5200.0 0.0))))
+    (fx+ (fx+ (chk (and (same-cam? c (after (mc/ActSpin 1.0 1.0 (nan) (nan))))
+                        (same-cam? c (after (mc/ActSpin 1.0 1.0 (inf) low)))
+                        (same-cam? c (after (mc/ActSpin 1.0 1.0 low (inf))))) "a spin at no speed")
+              (chk (and (same-cam? c (after (mc/ActFling (nan) (nan)))) (same-cam? c (after (mc/ActFling (inf) low)))
+                        (same-cam? c (after (mc/ActFling low (inf))))) "a fling at no speed"))
+         (fx+ (chk (and (near? (mc/mapcam-turn turn) 14.0 0.5) (f64= (mc/mapcam-zoom turn) 9.0)
+                        (near? (mc/mapcam-zoom zoom) 9.28 0.02) (f64= (mc/mapcam-turn zoom) 0.0))
+                   "a spin at half a speed")
+              (chk (and (f64= (mc/mapcam-x slip) 0.5) (f64< (mc/mapcam-y slip) 0.499)
+                        (same-cam? huge top)) "a huge fling")))))
+;; Positions far beyond any screen, whose squares overflow, leave a finite camera, and a way back to a normal pinch.
+(def- far-out ((big f64)) -> i64 !io
+  (let* ((neg (f64- 0.0 big))
+         (drag (drive (list (e 0 1 1.0 1.0 0.10) (e 1 1 big neg 0.12) (e 1 1 neg big 0.13) (e 2 1 0.0 0.0 0.14)) (rig)))
+         (wide (drive (append (pair-down) (list (e 1 1 neg big 0.14) (e 1 2 big neg 0.14) (e 2 1 0.0 0.0 0.15))) (rig)))
+         (back (drive (append (pair-down) (list (e 1 1 neg 400.0 0.14) (e 1 1 150.0 400.0 0.14)
+                                                (e 1 2 350.0 400.0 0.14))) (rig)))
+         (end (lambda ((r Rig)) -> mc/MapCam (cdr (rests (rig-m r) (rig-c r) (free nil) 0.0 0.0 0.016))))
+         (acts (list (mc/ActPan (nan) 1.0 2.0 3.0) (mc/ActPinch 1.0 1.0 1.0 1.0 (nan) 1.0 nil)
+                     (mc/ActPinch 1.0 1.0 1.0 1.0 1.0 (inf) nil) (mc/ActQuickZoom 1.0 1.0 0.0 (nan))))
+         (nowhere (rig-c (feed acts (rig)))))
+    (fx+ (chk (and (real-cam? (rig-c drag)) (real-cam? (end drag))) "a drag out of this world")
+         (fx+ (chk (and (real-cam? (rig-c wide)) (real-cam? (end wide))
+                        (near? (mc/mapcam-zoom (rig-c back)) 10.0 1.0e-9)
+                        (near? (mc/mapcam-x (rig-c back)) 0.5001907348632812 1.0e-9))
+                   "a pinch out of this world")
+              (chk (same-cam? nowhere (rig-c (rig))) "acts without a number")))))
+;; A camera with another zoom and turn.
+(def- posed ((c mc/MapCam) (zoom f64) (turn f64)) -> mc/MapCam
+  (mc/make-mapcam (mc/mapcam-x c) (mc/mapcam-y c) zoom turn (mc/mapcam-w c) (mc/mapcam-h c)))
+;; Change the camera between two acts: 1 is a frame of coasting, 2 a quick zoom by half a level, 3 a turn, 4 all three.
+(def- meddle ((kind i64) (l mc/MapLimits) (r Rig)) -> Rig
+  (case kind
+    (0 r)
+    (1 (bind ((m mc/MapMotion) (c mc/MapCam)) (mc/motion-tick (rig-m r) (rig-c r) l 0.0 0.016)
+         (make-rig (rig-g r) m c)))
+    (2 (act-on l (mc/ActQuickZoom 50.0 10.0 0.0 0.5) r))
+    (3 (let* ((c (rig-c r)) (a (mc/mapcam-turn c)))
+         (rig-with-c r (mc/cam-clamp (posed c (mc/mapcam-zoom c) (f64+ a (if (f64> a 140.0) -33.0 33.0))) l))))
+    (else (meddle 3 l (meddle 2 l (meddle 1 l r))))))
+;; Apply one act under given limits.
+(def- act-on ((l mc/MapLimits) (a mc/GestAct) (r Rig)) -> Rig
+  (bind ((m mc/MapMotion) (c mc/MapCam)) (mc/motion-apply (rig-m r) (rig-c r) l a) (make-rig (rig-g r) m c)))
+;; A camera that coasts sideways, for acts of a pair that lands on it.
+(def- flung ((l mc/MapLimits) (c mc/MapCam)) -> Rig
+  (act-on l (mc/ActFling 900.0 0.0) (make-rig (mc/gest-new) (mc/motion-new) c)))
+;; One pinch, a change of the camera, and the same pinch once more. Away from the limits nothing but the change stays,
+;; across the seam of an endless world too.
+(def- repeats ((x i64) (n i64) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (b (rnd a)) (d (rnd b)) (f (rnd d)) (l (free t)) (kind (fxmod n 5)) (dz (span a -2.0 2.0))
+           (c0 (mc/make-mapcam (if (fx= (pick b 2) 0) 0.0001 0.9999) 0.5 (span b 8.0 20.0) (span d -180.0 180.0)
+                 400.0 800.0))
+           (act (lambda ((again bool)) -> mc/GestAct (mc/ActPinch (span a 0.0 400.0) (span b 0.0 800.0)
+                  (span d 0.0 400.0) (span f 0.0 800.0) dz (span f -90.0 90.0) again)))
+           (r (meddle kind l (act-on l (act nil) (flung l c0)))) (c (rig-c r)) (e (rig-c (act-on l (act t) r)))
+           (s (mc/map-scale (mc/mapcam-zoom c))))
+      (repeats f (fx- n 1)
+        (if (and (near? (f64* s (f64- (frac (f64+ 0.5 (f64- (mc/mapcam-x e) (mc/mapcam-x c)))) 0.5)) 0.0 1.0e-3)
+                 (near? (f64* s (f64- (mc/mapcam-y e) (mc/mapcam-y c))) 0.0 1.0e-3)
+                 (near? (mc/mapcam-zoom e) (mc/mapcam-zoom c) 1.0e-9)
+                 (near? (rm/f64-cos (f64* 0.017453292519943295 (f64- (mc/mapcam-turn e) (mc/mapcam-turn c)))) 1.0
+                   1.0e-12))
+          bad (fx+ bad 1))))))
+;; A half reported pan clamps at zoom 0. What the limit refused must not come back when the camera changed in between.
+(def- refused () -> i64 !io
+  (let* ((l (free t)) (c0 (mc/make-mapcam 0.5 0.5 0.0 0.0 400.0 800.0)) (dz -1.3219280948873624)
+         (half (act-on l (mc/ActPinch 250.0 400.0 280.0 400.0 dz 0.0 nil) (flung l c0)))
+         (done (lambda ((kind i64)) -> mc/MapCam
+                 (rig-c (act-on l (mc/ActPinch 250.0 400.0 310.0 400.0 0.0 0.0 t) (meddle kind l half)))))
+         (slid (f64- (mc/mapcam-x (rig-c (meddle 1 l half))) (mc/mapcam-x (rig-c half))))
+         (a (done 0)) (b (done 1))
+         (deep (act-on l (mc/ActPinch 250.0 400.0 280.0 400.0 1.0 0.0 nil) (flung l (posed c0 23.75 0.0))))
+         (up (rig-c (act-on l (mc/ActPinch 250.0 400.0 310.0 400.0 0.0 0.0 t)
+               (rig-with-c deep (posed (rig-c deep) 20.0 0.0)))))
+         (box (mc/make-maplimits 0.0 24.0 0.0 0.0 1.0 1.0 nil)) (edge (mc/make-mapcam 0.1 0.5 2.0 0.0 200.0 200.0))
+         (held (act-on box (mc/ActPinch 0.0 0.0 100.0 0.0 0.0 0.0 nil) (flung box edge)))
+         (low (rig-with-c held (mc/make-mapcam (mc/mapcam-x (rig-c held)) 0.6 2.0 0.0 200.0 200.0)))
+         (off (act-on box (mc/ActPinch 0.0 0.0 -50.0 0.0 0.0 0.0 t) low)))
+    (fx+ (fx+ (chk (and (f64= (mc/mapcam-zoom a) 0.0) (near? (mc/mapcam-x a) 0.265625 1.0e-12)) "a pan at zoom 0")
+              (chk (and (f64< slid -0.01) (f64= (mc/mapcam-zoom b) 0.0)
+                        (near? (mc/mapcam-x b) (f64+ 0.265625 slid) 1.0e-9))
+                   (cat "a coast between reports: " (str (mc/mapcam-zoom b)))))
+         (fx+ (chk (and (f64= (mc/mapcam-zoom (done 2)) 0.5) (f64= (mc/mapcam-zoom (done 4)) 0.5)
+                        (near? (mc/mapcam-turn (done 4)) 33.0 1.0e-9))
+                   (cat "a quick zoom between reports: " (str (mc/mapcam-zoom (done 2)))))
+              (fx+ (chk (near? (mc/mapcam-zoom up) 19.75 1.0e-9) (cat "a cut pinch: " (str (mc/mapcam-zoom up))))
+                   (chk (and (near? (mc/mapcam-x (rig-c off)) 0.148828125 1.0e-12)
+                             (near? (mc/mapcam-y (rig-c off)) 0.6 1.0e-12))
+                        (cat "a cut pan: " (str (mc/mapcam-x (rig-c off))))))))))
+;; One finger of a pair moves alone, n times by step points along the line between them or across it.
+(def- alone ((me i64) (n i64) (along bool) (step f64) (acc (list Ev))) -> (list Ev)
+  (if (fx= n 0) acc
+    (let ((d (f64* step (f64 n))) (x (if (fx= me 1) 100.0 300.0)) (t1 (f64+ 0.124 (f64* 0.016 (f64 n)))))
+      (alone me (fx- n 1) along step
+        (cons (e 1 me (f64+ x (if along d 0.0)) (f64+ 400.0 (if along 0.0 d)) t1) acc)))))
+;; Both fingers go on from there by d points along that line, at one time. One of them reports first.
+(def- jointly ((me i64) (n i64) (along bool) (step f64) (d f64) (first i64)) -> (list Ev)
+  (let* ((s (f64* step (f64 n))) (sx (if along s 0.0)) (sy (if along 0.0 s)) (t1 (f64+ 0.14 (f64* 0.016 (f64 n))))
+         (to (lambda ((id i64)) -> Ev
+               (let ((x (f64+ d (if (fx= id 1) 100.0 300.0))))
+                 (if (fx= id me) (e 1 id (f64+ x sx) (f64+ 400.0 sy) t1) (e 1 id x 400.0 t1))))))
+    (list (to first) (to (fx- 3 first)))))
+;; Lift both fingers after a pan and let the camera come to rest.
+(def- settle ((r Rig) (t1 f64)) -> mc/MapCam
+  (let ((up (drive (list (e 2 1 0.0 0.0 t1) (e 2 2 0.0 0.0 t1)) r)))
+    (cdr (rests (rig-m up) (rig-c up) (free nil) 0.0 0.0 0.016))))
+;; A pan by both must not zoom or turn, however long one finger moved alone before it, and must coast alike in both
+;; orders. Alone counts after 40 ms, so 1 to 8 samples cover each side of it. A pinch that a short solo did not start
+;; yet starts with the pan, by all travel since landing.
+(def- after-solos ((i i64) (bad i64)) -> i64
+  (if (fx= i 1152) bad
+    (let* ((n (fx+ 1 (fxmod i 8))) (j (fx/ i 8)) (me (fx+ 1 (fxmod j 2))) (along (fx= (fxmod (fx/ j 2) 2) 0))
+           (step (case (fxmod (fx/ j 4) 4) (0 7.0) (1 -7.0) (2 20.0) (else -20.0)))
+           (zoom (case (fxmod (fx/ j 16) 3) (0 0.0) (1 9.0) (else 24.0)))
+           (d (case (fx/ j 48) (0 60.0) (1 -60.0) (else -150.0)))
+           (r0 (rig-with-c (rig) (mc/make-mapcam 0.5 0.5 zoom 0.0 400.0 800.0)))
+           (solo (drive (append (list (e 0 1 100.0 400.0 0.10) (e 0 2 300.0 400.0 0.12))
+                          (alone me n along step nil)) r0))
+           (a (drive (jointly me n along step d 1) solo))
+           (b (drive (jointly me n along step d 2) solo))
+           (c (rig-c solo)) (short (f64< (rm/f64-abs (f64* step (f64 n))) 25.0))
+           (want (rig-c (feed (list (mc/ActPan 0.0 0.0 d 0.0)) solo))) (t1 (f64+ 0.15 (f64* 0.016 (f64 n)))))
+      (after-solos (fx+ i 1)
+        (if (and (same-cam? (rig-c a) (rig-c b)) (same-cam? (settle a t1) (settle b t1))
+                 (or (and short (same-cam? c (rig-c r0)))
+                     (and (f64= (mc/mapcam-zoom (rig-c a)) (mc/mapcam-zoom c))
+                          (near? (mc/mapcam-turn (rig-c a)) (mc/mapcam-turn c) 1.0e-9)
+                          (near? (mc/mapcam-x (rig-c a)) (mc/mapcam-x want) 1.0e-12)
+                          (near? (mc/mapcam-y (rig-c a)) (mc/mapcam-y want) 1.0e-12))))
+          bad (fx+ bad 1))))))
+;; A time that runs backwards must not make the first report of a pan look older than it is.
+(def- turned-back () -> i64 !io
+  (let* ((at0 (rig-with-c (rig) (mc/make-mapcam 0.5 0.5 0.0 0.0 400.0 800.0)))
+         (r (drive (append (pair-down) (list (e 1 1 260.0 400.0 0.05) (e 1 1 280.0 400.0 0.13)
+                                             (e 1 2 380.0 400.0 0.14))) at0))
+         (c (settle r 0.15)))
+    (chk (and (f64= (mc/mapcam-zoom c) 0.0) (f64= (mc/mapcam-turn c) 0.0))
+      (cat "a report from the past: " (str (mc/mapcam-zoom c))))))
+;; An act with one number replaced. Fields 0 to 5 belong to a pinch, 6 to 9 to a quick zoom, and 10 to 13 to a pan.
+(def- spoiled ((i i64) (v f64) (again bool)) -> mc/GestAct
+  (let ((f (lambda ((j i64) (x f64)) -> f64 (if (fx= i j) v x))))
+    (cond ((fx< i 6) (mc/ActPinch (f 0 250.0) (f 1 400.0) (f 2 260.0) (f 3 410.0) (f 4 0.25) (f 5 5.0) again))
+          ((fx< i 10) (mc/ActQuickZoom (f 6 50.0) (f 7 10.0) (f 8 0.0) (f 9 0.5)))
+          (t (mc/ActPan (f 10 1.0) (f 11 2.0) (f 12 30.0) (f 13 40.0))))))
+;; Acts with a number that is none change nothing at all, whether a pinch, a quick zoom or nothing came before them, and
+;; whether or not something else moves the camera in between.
+(def- spoils ((vs (list f64)) (i i64) (l mc/MapLimits) (bad i64)) -> i64
+  (cond
+    ((null vs) bad)
+    ((fx= i 14) (spoils (cdr vs) 0 l bad))
+    (t (let* ((c0 (mc/make-mapcam 0.3 0.6 23.75 10.0 400.0 800.0)) (fresh (make-rig (mc/gest-new) (mc/motion-new) c0))
+              (one (act-on l (mc/ActPinch 250.0 400.0 280.0 420.0 1.0 9.0 nil) fresh))
+              (two (mc/ActPinch 250.0 400.0 310.0 400.0 -0.5 4.0 t))
+              (hit (lambda ((r Rig)) -> Rig (act-on l (spoiled i (car vs) t) (act-on l (spoiled i (car vs) nil) r))))
+              (quick (act-on l (mc/ActQuickZoom 50.0 10.0 0.0 0.5) fresh)) (home (mc/ActQuickZoom 50.0 10.0 0.5 0.0))
+              (alike (lambda ((a Rig) (b Rig)) -> bool (and (equal (rig-c a) (rig-c b)) (equal (rig-m a) (rig-m b))))))
+         (spoils vs (fx+ i 1) l
+           (if (and (alike (hit fresh) fresh) (alike (hit one) one) (alike (hit quick) quick)
+                    (alike (act-on l two (hit one)) (act-on l two one))
+                    (alike (act-on l two (hit (meddle 4 l (hit one)))) (act-on l two (meddle 4 l one)))
+                    (f64= (mc/mapcam-zoom (rig-c (act-on l home (hit quick)))) 23.75))
+             bad (fx+ bad 1)))))))
+;; Every field of a camera is inside the limits of the whole world.
+(def- sound-cam? ((c mc/MapCam)) -> bool
+  (and (real-cam? c) (f64< -1.0e-9 (mc/mapcam-x c)) (f64< (mc/mapcam-x c) 1.000001) (f64< -1.0e-9 (mc/mapcam-y c))
+       (f64< (mc/mapcam-y c) 1.000001) (f64< -1.0e-9 (mc/mapcam-zoom c)) (f64< (mc/mapcam-zoom c) 24.000001)
+       (f64< (rm/f64-abs (mc/mapcam-turn c)) 180.000001)))
+;; A place on the screen, or one at the edge of all numbers.
+(def- wild ((x i64)) -> f64
+  (case (pick x 8) (0 9.0e299) (1 -9.0e299) (2 1.0e200) (3 -1.0e200) (4 9.99e299) (else (span (rnd x) 0.0 800.0))))
+;; Random touches and acts at such places, with frames and other changes in between, keep the camera inside the limits.
+(def- wilds ((x i64) (n i64) (t1 f64) (r Rig) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (b (rnd a)) (d (rnd b)) (f (rnd d)) (g (rnd f)) (l (free (fx< n 10000)))
+           (r1 (case (pick g 12)
+                 (0 (meddle (fx+ 1 (pick f 4)) l r))
+                 (1 (act-on l (mc/ActPinch (wild a) (wild b) (wild d) (wild f) (wild g) (wild (rnd g)) t) r))
+                 (2 (act-on l (mc/ActPinch (wild a) (wild b) (wild d) (wild f) 1.0 5.0 (fx= (pick b 2) 0)) r))
+                 (3 (act-on l (mc/ActQuickZoom (wild a) (wild b) (wild d) (wild f)) r))
+                 (4 (act-on l (mc/ActSpin (wild a) (wild b) (wild d) (wild f)) r))
+                 (else (bind ((h mc/Gest) (as (list mc/GestAct)))
+                             (mc/gest-step (rig-g r) (case (pick b 9) (0 0) (1 0) (2 2) (else 1)) (pick d 2) (wild a)
+                               (wild f) t1)
+                         (feed-on l as (make-rig h (rig-m r) (rig-c r))))))))
+      (wilds (rnd g) (fx- n 1) (f64+ t1 0.011) r1 (if (sound-cam? (rig-c r1)) bad (fx+ bad 1))))))
+;; Apply acts in order under given limits.
+(def- feed-on ((l mc/MapLimits) (as (list mc/GestAct)) (r Rig)) -> Rig
+  (if (null as) r (feed-on l (cdr as) (act-on l (car as) r))))
+;; Largest turn that one act by an angle of any size leaves, in degrees either way.
+(def- turned-most ((x i64) (n i64) (worst f64)) -> f64
+  (if (fx= n 0) worst
+    (let* ((size (case (fxmod n 4) (0 9.0e299) (1 1.0e200) (2 1.0e25) (else 1.0e18)))
+           (r (feed (list (mc/ActPinch 1.0 1.0 1.0 1.0 0.0 (f64* size (span x -1.0 1.0)) nil)) (rig))))
+      (turned-most (rnd x) (fx- n 1) (rm/f64-max worst (rm/f64-abs (mc/mapcam-turn (rig-c r))))))))
+;; Compare an extreme pinch without a predecessor to a clean no-op, including the saved replay state.
+(def- orphan-again-on ((wrap bool)) -> bool
+  (let* ((l (free wrap)) (c0 (mc/make-mapcam 0.5 0.5 10.0 0.0 400.0 800.0))
+         (r0 (make-rig (mc/gest-new) (mc/motion-new) c0))
+         (r1 (act-on l (mc/ActPinch 9.99e299 9.99e299 9.99e299 9.99e299 100.0 9.99e299 t) r0))
+         (r2 (act-on l (mc/ActPinch 200.0 200.0 200.0 200.0 0.0 0.0 t) r1))
+         (clean (act-on l (mc/ActPinch 200.0 200.0 200.0 200.0 0.0 0.0 nil) r0)))
+    (and (same-cam? (rig-c r1) c0) (same-cam? (rig-c r2) c0)
+         (equal (rig-m r1) (rig-m clean)) (equal (rig-m r2) (rig-m clean)))))
+;; Repeated reports, changes in between, moves alone before a pan, and numbers that are none or enormous.
+(def- replays () -> i64 !io
+  (fx+ (fx+ (fx+ (refused) (verdict "repeated pinches" (repeats 41 3000 0) 3000))
+            (fx+ (turned-back) (verdict "pans after one finger" (after-solos 0 0) 1152)))
+       (fx+ (verdict "acts without a number" (fx+ (spoils (list (nan) (inf) (f64- 0.0 (inf)) 1.0e301) 0 (free nil) 0)
+                                                  (spoils (list (nan) (inf)) 0 (free t) 0)) 84)
+            (fx+ (verdict "enormous places" (wilds 51 20000 0.0 (rig) 0) 20000)
+                 (fx+ (chk (not (f64> (turned-most 61 2000 0.0) 180.0)) "enormous turns")
+                      (chk (and (orphan-again-on nil) (orphan-again-on t)) "orphan again pinch at extreme coords"))))))
+;; A flight or a step at no time or place stays put or lands, but never sticks.
+(def- stray-flights () -> i64 !io
+  (let* ((c (rig-c (rig))) (l (free nil)) (m (mc/motion-fly c l 0.3 0.4 7.0 0.0 1.0))
+         (lost (mc/motion-fly c l 0.3 0.4 7.0 (nan) (nan))) (r (rests lost c l 5.0 5.0 0.016))
+         (idle (mc/motion-zoom-by (mc/motion-turn-to (mc/motion-new) (nan)) c l (nan) (nan) (inf)))
+         (still (rests idle c l 0.0 0.0 0.016)))
+    (bind ((m1 mc/MapMotion) (c1 mc/MapCam)) (mc/motion-tick m c l (nan) 0.016)
+      (bind ((_m2 mc/MapMotion) (c2 mc/MapCam)) (mc/motion-tick m1 c1 l 9.0 0.016)
+        (fx+ (chk (and (same-cam? c c1) (f64= (mc/mapcam-zoom c2) 7.0)) "a flight at no time")
+             (chk (and (f64< (car r) 3.0) (f64= (mc/mapcam-zoom (cdr r)) 7.0) (f64= (mc/mapcam-turn (cdr r)) 0.0)
+                       (f64< (car still) 4.0) (near? (mc/mapcam-zoom (cdr still)) 9.0 1.0e-9))
+                  "a flight to no turn"))))))
+;; Numbers that are none are never near anything.
+(def- nears () -> i64 !io
+  (let ((inf (f64/ 1.0 0.0)))
+    (chk (and (near? 4.0 4.4 0.5) (not (near? 4.0 4.6 0.5)) (not (near? (nan) 4.0 0.5)) (not (near? 4.0 (nan) 0.5))
+              (not (near? (nan) (nan) 0.5)) (not (near? inf inf 0.5)) (not (near? inf 4.0 0.5))) "near?")))
+;; Largest turn of the camera until a motion rests.
+(def- peak ((m mc/MapMotion) (c mc/MapCam) (top f64)) -> f64
+  (let ((high (if (f64> (mc/mapcam-turn c) top) (mc/mapcam-turn c) top)))
+    (if (not (mc/motion-moving? m)) high
+      (bind ((m1 mc/MapMotion) (c1 mc/MapCam)) (mc/motion-tick m c (free nil) 0.0 0.016) (peak m1 c1 high)))))
+;; A requested zoom and turn outlive a pinch that ends with a spin, and nothing pushes past them.
+(def- lifts () -> i64 !io
+  (let* ((l (free nil)) (evs (list (e 1 2 400.0 400.0 0.14) (orbit 25.0 0.16) (orbit 53.0 0.19)))
+         (r (drive (append (pair-down) evs) (rig)))
+         (c (rig-c r)) (z (mc/mapcam-zoom c)) (up (list (e 2 2 260.0 480.0 0.20)))
+         (zoom (drive up (make-rig (rig-g r) (mc/motion-zoom-by (rig-m r) c l 1.0 90.0 90.0) c)))
+         (turn (drive up (make-rig (rig-g r) (mc/motion-turn-to (rig-m r) 50.0) c)))
+         (late (drive up r)) (spin (mc/motion-turn-to (rig-m late) 50.0))
+         (a (rests (rig-m zoom) (rig-c zoom) l 0.0 0.0 0.016))
+         (b (rests (rig-m turn) (rig-c turn) l 0.0 0.0 0.016))
+         (d (rests spin (rig-c late) l 0.0 0.0 0.016)))
+    (fx+ (chk (and (mc/motion-moving? (rig-m late)) (f64< (car a) 4.0)
+                   (near? (mc/mapcam-zoom (cdr a)) (f64+ z 1.0) 1.0e-12))
+              (cat "zoom after a lift: " (str (mc/mapcam-zoom (cdr a)))))
+         (fx+ (chk (and (f64< (car b) 4.0) (f64= (mc/mapcam-turn (cdr b)) 50.0)
+                        (not (f64> (peak (rig-m turn) (rig-c turn) -180.0) 50.0))) "turn after a lift")
+              (chk (and (f64< (car d) 4.0) (f64= (mc/mapcam-turn (cdr d)) 50.0)
+                        (not (f64> (peak spin (rig-c late) -180.0) 50.0))) "turn during a spin")))))
+;; Easing ends at a limit that moved closer, and time never runs backwards.
+(def- limits () -> i64 !io
+  (let* ((c (rig-c (rig))) (m (mc/motion-zoom-by (mc/motion-new) c (free nil) 6.0 90.0 90.0))
+         (r (rests m c (mc/make-maplimits 0.0 11.0 0.0 0.0 1.0 1.0 nil) 0.0 0.0 0.016)))
+    (bind ((f mc/MapMotion) (_c mc/MapCam)) (mc/motion-apply m c (free nil) (mc/ActFling 900.0 300.0))
+      (bind ((_m1 mc/MapMotion) (c1 mc/MapCam)) (mc/motion-tick f c (free nil) 0.0 -0.5)
+        (bind ((_m2 mc/MapMotion) (c2 mc/MapCam)) (mc/motion-tick f c (free nil) 0.0 (nan))
+          (fx+ (chk (and (f64< (car r) 4.0) (f64= (mc/mapcam-zoom (cdr r)) 11.0)) "a zoom limit that moved closer")
+               (chk (and (same-cam? c c1) (same-cam? c c2)) "a negative frame time")))))))
+
+;; --- Edges ---
+
+;; Not a number.
+(def- nan () -> f64 (f64/ 0.0 0.0))
+;; A bad camera lists no tiles.
+(def- blank? ((x f64) (zoom f64) (turn f64) (w f64) (h f64)) -> bool
+  (null (mc/tiles-visible (mc/make-mapcam x 0.3 zoom turn w h) (free t) 0 24)))
+;; Wrapping lands strictly inside [0, 1) and stays there.
+(def- wrapped? ((x f64) (want f64)) -> bool
+  (let* ((c (mc/cam-clamp (mc/make-mapcam x 0.5 6.0 0.0 400.0 400.0) (free t))) (d (mc/cam-clamp c (free t))))
+    (and (f64= (mc/mapcam-x c) want) (f64= (mc/mapcam-x d) want) (f64< (mc/mapcam-x c) 1.0))))
+;; A flight in a view without an area leaves its start smoothly and ends at its target.
+(def- flat-flight? ((w f64) (h f64)) -> bool
+  (let* ((c (mc/make-mapcam 0.2 0.3 4.0 0.0 w h))
+         (m (mc/motion-fly c (free nil) 0.7 0.6 9.0 20.0 0.0)) (r (rests m c (free nil) 0.0 0.0 0.016)))
+    (bind ((_m mc/MapMotion) (d mc/MapCam)) (mc/motion-tick m c (free nil) 0.1 0.1)
+      (and (near? (mc/mapcam-zoom d) 4.0 0.5) (f64< (car r) 3.0) (near? (mc/mapcam-x (cdr r)) 0.7 1.0e-9)
+           (near? (mc/mapcam-y (cdr r)) 0.6 1.0e-9) (f64= (mc/mapcam-zoom (cdr r)) 9.0)
+           (f64= (mc/mapcam-turn (cdr r)) 20.0)))))
+;; Extreme zooms, tiny negative places, empty views and numbers that are none.
+(def- edges () -> i64 !io
+  (let ((inf (f64/ 1.0 0.0)))
+    (fx+ (fx+ (chk (and (f64= (mc/map-scale 60.0) 147573952589676412928.0)
+                        (f64= (mc/map-scale 59.0) (mc/map-scale 60.0))
+                        (f64= (mc/map-scale -60.0) (f64/ 256.0 576460752303423488.0))
+                        (f64> (mc/map-scale (nan)) 0.0))
+                   "scales past the ends")
+              (chk (and (wrapped? -1.0e-18 0.0) (wrapped? -1.0e-17 0.0) (wrapped? 1.0 0.0) (wrapped? -1.0 0.0)
+                        (wrapped? -0.25 0.75) (wrapped? (nan) 0.0)) "the seam of an endless world"))
+         (fx+ (fx+ (chk (and (blank? 0.3 3.0 0.0 0.0 400.0) (blank? 0.3 3.0 0.0 400.0 0.0)
+                             (blank? 0.3 3.0 0.0 -5.0 400.0) (blank? 0.3 3.0 0.0 (nan) 400.0))
+                        "a view without an area has no tiles")
+                   (chk (and (blank? (nan) 3.0 0.0 400.0 400.0) (blank? inf 3.0 0.0 400.0 400.0)
+                             (blank? 0.5 (nan) 0.0 400.0 400.0) (blank? 0.5 3.0 (nan) 400.0 400.0)
+                             (blank? 0.5 3.0 0.0 inf 400.0) (not (blank? 0.5 3.0 0.0 400.0 400.0)))
+                        "a view in no finite place has no tiles"))
+              (chk (and (flat-flight? 0.0 0.0) (flat-flight? 0.0 400.0)
+                        (f64= (mc/mapcam-zoom (mc/cam-clamp (mc/make-mapcam 0.5 0.5 (nan) 0.0 9.0 9.0) (free nil)))
+                          0.0))
+                   "flights without a view")))))
+
+;; --- Tiles ---
+
+;; How far a point lies inside one side of the view. side 0 to 3: left, right, top, bottom.
+(def- out-by ((p (pair f64 f64)) (side i64) (w f64) (h f64))
+  -> f64 (case side (0 (car p)) (1 (f64- w (car p))) (2 (cdr p)) (else (f64- h (cdr p)))))
+;; Cut a polygon along one side of the view.
+(def- clip-go ((ps (list (pair f64 f64))) (last (pair f64 f64)) (side i64) (w f64) (h f64) (acc (list (pair f64 f64))))
+  -> (list (pair f64 f64))
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (a (out-by last side w h)) (b (out-by p side w h)) (k (if (f64= a b) 0.0 (f64/ a (f64- a b))))
+      (cut (cons (f64+ (car last) (f64* k (f64- (car p) (car last))))
+        (f64+ (cdr last) (f64* k (f64- (cdr p) (cdr last)))))))
+      (clip-go (cdr ps) p side w h
+        (cond ((and (f64> a 0.0) (f64> b 0.0)) (cons p acc)) ((f64> b 0.0) (cons p (cons cut acc)))
+          ((f64> a 0.0) (cons cut acc)) (t acc))))))
+;; Cut a polygon along all four sides.
+(def- clip-all ((ps (list (pair f64 f64))) (side i64) (w f64) (h f64)) -> (list (pair f64 f64))
+  (if (or (fx> side 3) (null ps)) ps (clip-all (clip-go ps (last-of ps) side w h nil) (fx+ side 1) w h)))
+;; The last corner, from which the walk around a polygon comes.
+(def- last-of ((ps (list (pair f64 f64)))) -> (pair f64 f64) (if (null (cdr ps)) (car ps) (last-of (cdr ps))))
+;; Area of a polygon by the shoelace formula. first closes it.
+(def- area ((ps (list (pair f64 f64))) (first (pair f64 f64)) (acc f64)) -> f64
+  (if (null ps) (rm/f64-abs (f64* 0.5 acc))
+    (let ((q (if (null (cdr ps)) first (car (cdr ps)))))
+      (area (cdr ps) first (f64+ acc (f64- (f64* (car (car ps)) (cdr q)) (f64* (car q) (cdr (car ps)))))))))
+;; A world point on the screen, as a pair.
+(def- corner ((c mc/MapCam) (wx f64) (wy f64)) -> (pair f64 f64)
+  (bind ((x f64) (y f64)) (mc/cam->screen c wx wy) (cons x y)))
+;; Points of a tile's square that lie in the view, as an area.
+(def- shown ((c mc/MapCam) (z i64) (x i64) (y i64) (copy i64)) -> f64
+  (let* ((s (f64/ 1.0 (f64 (fxshl 1 z)))) (x0 (f64+ (f64 copy) (f64* s (f64 x)))) (y0 (f64* s (f64 y))) (ps (clip-all
+    (list (corner c x0 y0) (corner c (f64+ x0 s) y0) (corner c (f64+ x0 s) (f64+ y0 s)) (corner c x0 (f64+ y0 s))) 0
+      (mc/mapcam-w c) (mc/mapcam-h c))))
+    (if (null ps) 0.0 (area ps (car ps) 0.0))))
+;; How often each tile is listed, by key and copy of the world.
+(def- names ((vs (list mc/VisTile)) (m (map i64 i64))) -> (map i64 i64) (if (null vs) m (names (cdr vs) (let ((k (fx+
+  (fx* 8 (mc/vistile-key (car vs))) (fx+ 4 (mc/vistile-copy (car vs)))))) (map-put m k (fx+ 1 (map-get-or m k 0)))))))
+;; Tiles of a level whose square shows more than a sliver must be listed, once, and nothing else but slivers may be.
+(def- brute ((c mc/MapCam) (z i64) (i i64) (n i64) (lo i64) (hi i64) (m (map i64 i64)) (bad i64)) -> i64
+  (cond
+    ((fx> lo hi) bad)
+    ((fx>= i n) (brute c z 0 n (fx+ lo 1) hi m bad))
+    (t (let* ((x (fxand i (fx- (fxshl 1 z) 1))) (y (fxshr i z)) (a (shown c z x y lo))
+      (listed (map-get-or m (fx+ (fx* 8 (mc/tile-key z x y)) (fx+ 4 lo)) 0)))
+         (brute c z (fx+ i 1) n lo hi m (if (or (fx> listed 1) (and (f64> a 0.01) (fx= listed 0))
+           (and (f64= a 0.0) (fx= listed 1) (f64= (shown (grown c) z x y lo) 0.0))) (fx+ bad 1) bad))))))
+;; The same view, half a point larger on every side.
+(def- grown ((c mc/MapCam)) -> mc/MapCam (mc/make-mapcam (mc/mapcam-x c) (mc/mapcam-y c) (mc/mapcam-zoom c)
+  (mc/mapcam-turn c) (f64+ 1.0 (mc/mapcam-w c)) (f64+ 1.0 (mc/mapcam-h c))))
+;; True when the tiles come nearest first.
+(def- sorted? ((vs (list mc/VisTile))) -> bool (cond ((null vs) t) ((null (cdr vs)) t)
+  ((f64> (mc/vistile-dist (car vs)) (mc/vistile-dist (car (cdr vs)))) nil) (t (sorted? (cdr vs)))))
+;; Random cameras against a count over every tile of the level.
+(def- covers ((x i64) (n i64) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (z (pick a 8)) (wrap (fx= (pick (rnd a) 2) 0)) (c (cam-at (rnd a) 7.49 t))
+      (vs (mc/tiles-visible c (free wrap) z z)) (m (names vs (map))))
+      (covers (rnd (rnd a)) (fx- n 1) (if (and (sorted? vs)
+        (fx= (brute c z 0 (fxshl 1 (fx* 2 z)) (if wrap -3 0) (if wrap 3 0) m 0) 0)) bad (fx+ bad 1))))))
+;; The walk costs what is visible: far in, a view lists a few tiles near its own.
+(def- deep? () -> bool
+  (let* ((c (mc/make-mapcam 0.123456789 0.987654321 24.0 33.0 1200.0 900.0)) (vs (mc/tiles-visible c (free t) 0 24)))
+    (and (fx> (length vs) 14) (fx< (length vs) 45) (fx= (mc/tile-z (mc/vistile-key (car vs))) 24)
+      (fx= (mc/tile-x (mc/vistile-key (car vs))) (f64->int (f64-floor (f64* 0.123456789 16777216.0)))))))
+
+;; --- Pyramid ---
+
+;; The screen point lies in the square of a draw entry. Its place in the picture must be the place it has in the world.
+(def- shows? ((d mc/DrawTile) (px f64) (py f64) (wx f64) (wy f64)) -> bool
+  (let* ((a (f64* 0.017453292519943295 (mc/drawtile-turn d))) (co (rm/f64-cos a)) (si (rm/f64-sin a))
+    (dx (f64- px (mc/drawtile-x d))) (dy (f64- py (mc/drawtile-y d)))
+         (u (f64/ (f64+ (f64* dx co) (f64* dy si)) (mc/drawtile-size d))) (v (f64/ (f64- (f64* dy co) (f64* dx si))
+           (mc/drawtile-size d))) (z (mc/tile-z (mc/drawtile-key d))) (n (f64 (fxshl 1 z))))
+    (and (f64> u -1.0e-6) (f64< u 1.000001) (f64> v -1.0e-6) (f64< v 1.000001)
+         (near? (f64/ (f64+ (f64 (mc/tile-x (mc/drawtile-key d))) (f64+ (mc/drawtile-sx d) (f64* u (mc/drawtile-ss d))))
+           n) (frac wx) 1.0e-7)
+         (near? (f64/ (f64+ (f64 (mc/tile-y (mc/drawtile-key d))) (f64+ (mc/drawtile-sy d) (f64* v (mc/drawtile-ss d))))
+           n) wy 1.0e-7))))
+;; True when some entry of a draw list covers the point with the right part of its picture.
+(def- any-shows? ((ds (list mc/DrawTile)) (px f64) (py f64) (wx f64) (wy f64))
+  -> bool (cond ((null ds) nil) ((shows? (car ds) px py wx wy) t) (t (any-shows? (cdr ds) px py wx wy))))
+;; Is the tile of level z at a world point ready, or any tile above it?
+(def- held? ((ready (map i64 i64)) (z i64) (wx f64) (wy f64)) -> bool
+  (cond ((fx< z 0) nil) ((map-has ready (mc/tile-key z (f64->int (f64-floor (f64* (frac wx) (f64 (fxshl 1 z)))))
+    (f64->int (f64-floor (f64* wy (f64 (fxshl 1 z))))))) t) (t (held? ready (fx- z 1) wx wy))))
+;; Random tiles of the levels 0 to 6 are ready.
+(def- fill ((x i64) (n i64) (p mc/Pyramid) (ready (map i64 i64))) -> (pair mc/Pyramid (map i64 i64))
+  (if (fx= n 0) (cons p ready)
+    (let* ((a (rnd x)) (b (rnd a)) (z (pick a 7)) (k (mc/tile-key z (pick b (fxshl 1 z)) (pick (rnd b) (fxshl 1 z)))))
+      (bind ((p1 mc/Pyramid) (_f (list i64))) (mc/pyr-ready p k (fx+ 1000 n) 0.0)
+        (fill (rnd (rnd b)) (fx- n 1) p1 (map-put ready k 1))))))
+;; Random screen points. One inside the world with a ready tile at its level or above must be covered.
+(def- probe ((x i64) (n i64) (c mc/MapCam) (z i64) (wrap bool) (ready (map i64 i64)) (ds (list mc/DrawTile)) (bad i64))
+  -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (px (span a 0.0 (mc/mapcam-w c))) (py (span (rnd a) 0.0 (mc/mapcam-h c))))
+      (bind ((wx f64) (wy f64)) (mc/screen->cam c px py)
+        (let ((in-world (and (f64> wy 0.0) (f64< wy 1.0) (or wrap (and (f64> wx 0.0) (f64< wx 1.0))))))
+          (probe (rnd (rnd a)) (fx- n 1) c z wrap ready ds
+            (if (and in-world (held? ready z wx wy) (not (any-shows? ds px py wx wy))) (fx+ bad 1) bad)))))))
+;; Random cameras over pyramids that are only partly filled.
+(def- holes ((x i64) (n i64) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (wrap (fx= (pick a 2) 0)) (c (cam-at (rnd a) 6.4 t)) (r (fill (rnd (rnd a)) 700 (mc/pyr-new)
+      (map))) (vs (mc/tiles-visible c (free wrap) 0 6)) (z (if (null vs) 0 (mc/tile-z (mc/vistile-key (car vs))))))
+      (bind ((_p mc/Pyramid) (ds (list mc/DrawTile))) (mc/pyr-draw (car r) c vs 0.05)
+        (holes (rnd (rnd (rnd a))) (fx- n 1) (fx+ bad (probe a 60 c z wrap (cdr r) ds 0)))))))
+
+;; Track requests and handles over a long pan. Never free a visible handle, never free twice, and never
+;; request one key twice while a request is pending.
+(struct Life (p mc/Pyramid) (c mc/MapCam) (x i64) (next i64) (asked (map i64 bool)) (live (map i64 bool)) (bad i64)
+  (t1 f64))
+;; Answer the open requests by chance: three in ten stay open, the others fail, are empty, or bring a picture.
+(def- answer ((ks (list i64)) (l Life)) -> Life
+  (if (null ks) l
+    (let* ((x (rnd (life-x l))) (r (pick x 10)) (k (car ks))
+      (l1 (life-with-asked (life-with-x l x) (map-del (life-asked l) k))))
+      (answer (cdr ks)
+        (cond
+          ((fx< r 3) l)
+          ((fx= r 3) (life-with-p l1 (mc/pyr-failed (life-p l1) k (life-t1 l1))))
+          ((fx= r 4) (life-with-p l1 (mc/pyr-empty (life-p l1) k)))
+          (t (bind ((p mc/Pyramid) (gone (list i64))) (mc/pyr-ready (life-p l1) k (life-next l1) (life-t1 l1))
+               (let ((l2 (life-with-live (life-with-next (life-with-p l1 p) (fx+ (life-next l1) 1))
+                 (map-put (life-live l1) (life-next l1) t)))) (freed gone l2 (map))))))))))
+;; Take handles back. One that is unknown, already freed, or on screen is a fault.
+(def- freed ((hs (list i64)) (l Life) (drawn (map i64 bool))) -> Life
+  (if (null hs) l (freed (cdr hs) (life-with-live (if (and (map-has (life-live l) (car hs))
+    (not (map-has drawn (car hs)))) l (life-with-bad l (fx+ (life-bad l) 1))) (map-del (life-live l) (car hs))) drawn)))
+;; Remember new requests. Asking for a tile that is on its way is a fault.
+(def- note-asks ((ks (list i64)) (l Life)) -> Life (if (null ks) l (note-asks (cdr ks) (life-with-asked (if
+  (map-has (life-asked l) (car ks)) (life-with-bad l (fx+ (life-bad l) 1)) l) (map-put (life-asked l) (car ks) t)))))
+;; Forget cancelled requests. Cancelling one that was never made is a fault.
+(def- drop-asks ((ks (list i64)) (l Life)) -> Life (if (null ks) l (drop-asks (cdr ks) (life-with-asked
+  (if (map-has (life-asked l) (car ks)) l (life-with-bad l (fx+ (life-bad l) 1))) (map-del (life-asked l) (car ks))))))
+;; Keys of visible tiles as a set.
+(def- keys-in ((vs (list mc/VisTile)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null vs) m (keys-in (cdr vs) (map-put m (mc/vistile-key (car vs)) t))))
+;; Only visible tiles may be on their way, and no visible one may be cancelled.
+(def- asks-ok? ((l Life) (cancel (list i64)) (seen (map i64 bool))) -> bool
+  (cond ((pairp cancel) (and (not (map-has seen (car cancel))) (asks-ok? l (cdr cancel) seen)))
+        (t (map-fold (lambda ((ok bool) (k i64) (_v bool)) -> bool (and ok (map-has seen k))) t (life-asked l)))))
+;; Handles of a draw list as a set.
+(def- drawn-of ((ds (list mc/DrawTile)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null ds) m (drawn-of (cdr ds) (map-put m (mc/drawtile-handle (car ds)) t))))
+;; True when nothing is drawn with a handle that was freed.
+(def- all-live? ((ds (list mc/DrawTile)) (live (map i64 bool)))
+  -> bool (cond ((null ds) t) ((map-has live (mc/drawtile-handle (car ds))) (all-live? (cdr ds) live)) (t nil)))
+;; n steps of that life: move, ask, answer, draw, and sweep down to 60 tiles.
+(def- live-on ((l0 Life) (n i64)) -> Life
+  (if (fx= n 0) l0
+    (let* ((a (rnd (life-x l0))) (b (rnd a)) (d (rnd b)) (c0 (life-c l0)) (tl (f64+ (life-t1 l0) 0.1))
+      (s (mc/map-scale (mc/mapcam-zoom c0)))
+           (c (mc/cam-clamp (mc/make-mapcam (f64+ (mc/mapcam-x c0) (f64/ (span a -200.0 200.0) s)) (f64+ (mc/mapcam-y
+             c0) (f64/ (span b -200.0 200.0) s)) (f64+ (mc/mapcam-zoom c0) (span d -0.5 0.5)) 10.0 700.0 500.0)
+               (mc/make-maplimits 1.0 12.0 0.0 0.0 1.0 1.0 t)))
+           (vs (mc/tiles-visible c (free t) 0 12)))
+      (bind ((p1 mc/Pyramid) (ask (list i64)) (cancel (list i64))) (mc/pyr-want (life-p l0) vs tl)
+        (let* ((l1 (note-asks ask (drop-asks cancel (life-with-t1 (life-with-c (life-with-x (life-with-p l0 p1) (rnd d))
+          c) tl)))) (l2 (answer (map-keys (life-asked l1))
+            (if (asks-ok? l1 cancel (keys-in vs (map))) l1 (life-with-bad l1 (fx+ (life-bad l1) 1))))))
+          (bind ((p3 mc/Pyramid) (ds (list mc/DrawTile))) (mc/pyr-draw (life-p l2) c vs tl)
+            (bind ((p4 mc/Pyramid) (gone (list i64))) (mc/pyr-sweep p3 60)
+              (let ((l3 (freed gone (life-with-p (if (all-live? ds (life-live l2)) l2
+                (life-with-bad l2 (fx+ (life-bad l2) 1))) p4) (drawn-of ds (map)))))
+                (live-on (if (and (fx= (mc/pyr-ready-count p4) (map-len (life-live l3)))
+                  (or (fx<= (mc/pyr-ready-count p4) 60) (fx<= (mc/pyr-ready-count p4) (map-len (drawn-of ds (map))))))
+                           l3 (life-with-bad l3 (fx+ (life-bad l3) 1))) (fx- n 1))))))))))
+;; A second picture for a ready tile is handed back, and a sweep keeps every tile on screen however small the cap is.
+(def- keeps? () -> bool
+  (let* ((c (mc/make-mapcam 0.5 0.5 4.0 0.0 900.0 700.0)) (vs (mc/tiles-visible c (free t) 4 4))
+    (r (fill-all vs (mc/pyr-new) 1)) (k (mc/vistile-key (car vs))))
+    (bind ((p1 mc/Pyramid) (g1 (list i64))) (mc/pyr-ready r k 999 0.0)
+      (bind ((p2 mc/Pyramid) (g2 (list i64))) (mc/pyr-ready p1 (mc/tile-key 9 1 1) 777 0.0)
+        (bind ((p3 mc/Pyramid) (ds (list mc/DrawTile))) (mc/pyr-draw p2 c vs 1.0)
+          (bind ((p4 mc/Pyramid) (g4 (list i64))) (mc/pyr-sweep p3 2)
+            (and (equal g1 (list 999)) (null g2) (fx> (length vs) 8) (fx= (length ds) (length vs)) (equal g4 (list 777))
+              (fx= (mc/pyr-ready-count p4) (length vs)))))))))
+;; Make every visible tile ready, with handles from h on.
+(def- fill-all ((vs (list mc/VisTile)) (p mc/Pyramid) (h i64)) -> mc/Pyramid
+  (if (null vs) p (bind ((p1 mc/Pyramid) (_g (list i64))) (mc/pyr-ready p (mc/vistile-key (car vs)) h 0.0)
+    (fill-all (cdr vs) p1 (fx+ h 1)))))
+;; A failed tile waits 1, 2, 4, 8, 16, 30, and 30 seconds.
+(def- waits ((p mc/Pyramid) (vs (list mc/VisTile)) (t1 f64) (n i64) (acc str)) -> str
+  (if (or (fx= n 0) (f64> t1 100.0)) acc
+    (let ((k (mc/vistile-key (car vs)))) (bind ((p1 mc/Pyramid) (ask (list i64)) (_c (list i64))) (mc/pyr-want p vs t1)
+      (if (null ask) (waits p1 vs (f64+ t1 0.5) n acc)
+        (waits (mc/pyr-failed p1 k t1) (list (car vs)) (f64+ t1 0.5) (fx- n 1) (cat acc " " (r0 t1))))))))
+
+;; Replaying a delivery must never free its live handle. Distinct frames may have the same timestamp.
+(def- same-time? () -> bool
+  (let* ((c (mc/make-mapcam 0.5 0.5 0.0 0.0 100.0 100.0)) (vs (mc/tiles-visible c (free nil) 0 0)))
+    (bind ((a mc/Pyramid) (_f (list i64))) (mc/pyr-ready (mc/pyr-new) 0 42 0.0)
+      (bind ((b mc/Pyramid) (dup (list i64))) (mc/pyr-ready a 0 42 0.0)
+        (bind ((p mc/Pyramid) (ds (list mc/DrawTile))) (mc/pyr-draw b c vs 0.0)
+          (bind ((q mc/Pyramid) (live (list i64))) (mc/pyr-sweep p 0)
+            (bind ((r mc/Pyramid) (_ds (list mc/DrawTile))) (mc/pyr-draw q c nil 0.0)
+              (bind ((_s mc/Pyramid) (gone (list i64))) (mc/pyr-sweep r 0)
+                (and (null dup) (null live) (equal gone (list 42)) (fx= (length ds) 1)
+                     (f64= (mc/drawtile-opacity (car ds)) 1.0) (not (mc/pyr-moving? p 0.0))
+                     (null (mc/tiles-visible c (free nil) 25 25)))))))))))
+
+;; Make n random tiles ready at one of a few times. The handle is the key, so that a sweep shows its order.
+(def- stock ((x i64) (n i64) (times i64) (p mc/Pyramid) (used (map i64 i64))) -> (pair mc/Pyramid (map i64 i64))
+  (if (fx= n 0) (cons p used)
+    (let* ((a (rnd x)) (b (rnd a)) (k (mc/tile-key 9 (pick a 512) (pick b 512))) (at1 (pick (rnd b) times)))
+      (if (map-has used k) (stock (rnd b) n times p used)
+        (bind ((p1 mc/Pyramid) (_f (list i64))) (mc/pyr-ready p k k (f64 at1))
+          (stock (rnd b) (fx- n 1) times p1 (map-put used k at1)))))))
+;; Oldest first, and smaller keys first at the same time.
+(def- by-age? ((ks (list i64)) (used (map i64 i64))) -> bool
+  (if (or (null ks) (null (cdr ks))) t
+    (let ((a (map-get-or used (car ks) -1)) (b (map-get-or used (car (cdr ks)) -1)))
+      (and (or (fx< a b) (and (fx= a b) (fx< (car ks) (car (cdr ks))))) (by-age? (cdr ks) used)))))
+;; The first n of a list.
+(def- upto ((ks (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (null ks) (fx= n 0)) (reverse acc) (upto (cdr ks) (fx- n 1) (cons (car ks) acc))))
+;; A sweep of any size frees the front of one total order.
+(def- prefixes ((p mc/Pyramid) (all (list i64)) (ns (list i64)) (bad i64)) -> i64
+  (if (null ns) bad
+    (bind ((q mc/Pyramid) (gone (list i64))) (mc/pyr-sweep p (fx- (mc/pyr-ready-count p) (car ns)))
+      (prefixes p all (cdr ns) (if (and (equal gone (upto all (car ns) nil))
+        (fx= (fx+ (mc/pyr-ready-count q) (car ns)) (mc/pyr-ready-count p))) bad (fx+ bad 1))))))
+;; Give tiles to a pyramid in list order, all at the same time.
+(def- arrive ((ks (list i64)) (p mc/Pyramid)) -> mc/Pyramid
+  (if (null ks) p (bind ((p1 mc/Pyramid) (_f (list i64))) (mc/pyr-ready p (car ks) (fx+ 7000 (car ks)) 1.0)
+    (arrive (cdr ks) p1))))
+;; Visible tiles with these keys.
+(def- seen-as ((ks (list i64)) (acc (list mc/VisTile))) -> (list mc/VisTile)
+  (if (null ks) (reverse acc) (seen-as (cdr ks) (cons (mc/make-vistile (car ks) 0 0.0) acc))))
+;; Sweeps and cancellations come in an order that no hash seed or arrival order can change.
+(def- orders () -> i64 !io
+  (let* ((a (list 900 5 70001 31 16777217 42)) (r (stock 11 500 7 (mc/pyr-new) (map)))
+         (one (stock 12 300 1 (mc/pyr-new) (map))))
+    (bind ((p mc/Pyramid) (three (list i64))) (mc/pyr-sweep (arrive a (mc/pyr-new)) 3)
+      (bind ((_q mc/Pyramid) (next (list i64))) (mc/pyr-sweep p 2)
+        (bind ((_b mc/Pyramid) (back (list i64))) (mc/pyr-sweep (arrive (reverse a) (mc/pyr-new)) 3)
+          (bind ((_r mc/Pyramid) (all (list i64))) (mc/pyr-sweep (car r) 0)
+            (bind ((_o mc/Pyramid) (tied (list i64))) (mc/pyr-sweep (car one) 0)
+              (bind ((w mc/Pyramid) (ask (list i64)) (_c (list i64))) (mc/pyr-want (mc/pyr-new) (seen-as a nil) 0.0)
+                (bind ((_x mc/Pyramid) (_a (list i64)) (cut (list i64)))
+                      (mc/pyr-want (arrive (list 31) w) (seen-as (list 42) nil) 0.0)
+                  (fx+ (fx+ (chk (and (equal three (list 7005 7031 7042)) (equal back three)) "a tied sweep")
+                            (chk (equal next (list 7900)) "a sweep of one"))
+                       (fx+ (fx+ (chk (and (fx= (length all) 500) (by-age? all (cdr r))) "a full sweep")
+                                 (chk (and (fx= (length tied) 300) (equal tied (map-keys (cdr one)))) "a full tie"))
+                            (fx+ (chk (fx= (prefixes (car r) all (list 1 2 3 50 499) 0) 0) "partial sweeps")
+                                 (chk (and (equal ask a) (equal cut (list 5 900 70001 16777217)))
+                                      "cancelled requests")))))))))))))
+
+;; Run every check and say how it went.
+(def xa-cli-main () -> i64 !io
+  (let* ((l (live-on (make-life (mc/pyr-new) (mc/make-mapcam 0.4 0.5 5.0 0.0 700.0 500.0) 99 1 (map) (map) 0 0.0) 3000))
+         (one (list (mc/make-vistile (mc/tile-key 0 0 0) 0 0.0))) (w (waits (mc/pyr-new) one 0.0 8 ""))
+         (cam (fx+ (fx+ (verdict "screen and world" (trips 1 100000 0) 100000)
+                        (verdict "clamped views" (clamps 2 20000 0) 20000))
+                   (fx+ (chk (fits) "cam-fit") (chk (wraps?) "an endless world"))))
+         (start (mc/make-mapcam 0.5 0.5 9.0 0.0 400.0 800.0))
+         (acts (fx+ (fx+ (scripts) (holds)) (fx+ (late-tick) (verdict "anchor" (slips 3 50000 start 0) 50000))))
+         (motion (fx+ (fx+ (verdict "motions" (ends 4 4000 0) 4000) (chk (zooms?) "zoom steps"))
+                      (fx+ (verdict "flights" (flights 5 1000 0) 1000)
+                           (chk (and (short-way? t 0.0) (short-way? nil 0.5)) "the short way round"))))
+         (tiles (fx+ (fx+ (verdict "visible sets" (covers 6 400 0) 400) (chk (deep?) "tiles at zoom 24"))
+                     (fx+ (verdict "draw lists" (holes 7 400 0) 24000) (verdict "a long pan" (life-bad l) 3000))))
+         (handles (fx+ (chk (keeps?) "a second picture and a small cap") (chk (same-time?) "handle ties")))
+         (stops (fx+ (fx+ (quick-back) (quick-limits)) (fx+ (fx+ (pan-rests) (pinch-rests)) (fx+ (tighter) (between)))))
+         (stray (fx+ (fx+ (stray-times) (stray-speeds)) (fx+ (fx+ (back-in-time) (stray-flights))
+           (fx+ (replays) (fx+ (far-out 1.0e200) (far-out 9.0e299))))))
+         (rules (fx+ (fx+ (fx+ (crossings) (nears)) (fx+ (lifts) (limits)))
+           (fx+ (fx+ stops (fx+ stray (pair-reports))) (fx+ (edges) (orders)))))
+         (retry (chk (equal w " 0 1 3 7 15 31 61 91") (cat "pauses after failures:" w)))
+         (bad (fx+ (fx+ (fx+ cam acts) (fx+ motion tiles)) (fx+ handles (fx+ rules retry)))))
+    (print (if (fx= bad 0) "[PASS] test_map_canvas" "[FAIL] test_map_canvas"))
+    (if (fx= bad 0) 0 1)))

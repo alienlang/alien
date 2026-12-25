@@ -70,7 +70,10 @@ All measurements come from [`bench/touch/results_touch_kit.json`](../bench/touch
 - **Zero Core Bloat (`0 B` Impact on Non-Users; [`test_zero_bloat.aln`](../tests/touch_kit/test_zero_bloat.aln)):**
   - Zero edits to [`src/`](../src/), `lib/touch/`, or `ext/touch/`.
   - Non-importing targets ([`examples/hello_pure.aln`](../examples/hello_pure.aln), [`examples/touch/counter.aln`](../examples/touch/counter.aln), [`examples/touch/pulse_feed.aln`](../examples/touch/pulse_feed.aln) across `AMBC`, `aot_wasm32`, `aot_swift`, `aot_kotlin`, `aot_arm64`, plus all 16 stripped `make tools` binaries) stay byte-exact identical with zero transitive `lib/touch_kit/*` inputs.
-  - All 19 Kit `.aln` modules measure **3,428 LOC** total (**2,506** standard + **922** `MIR-Mob`, within the `<= 3,440` / `<= 950` budgets).
+  - All 19 core Kit `.aln` modules measure **3,428 LOC** total (**2,506** standard + **922** `MIR-Mob`, within the `<= 3,440` / `<= 950` budgets).
+  - The opt-in add-on tier has its own caps: [`map_canvas.aln`](../lib/touch_kit/map_canvas.aln) `<= 600` LOC and
+    [`tile_cache.aln`](../lib/touch_kit/tile_cache.aln) `<= 170` LOC ([guide](designs/touch/map-canvas.md)). Core
+    never imports them, so default and core builds change by `0 B`.
 - **Pay-For-What-You-Import Wasm32 AOT Sizes (App Module Only):**
   - Theme-only app ([`tk_theme.aln`](../lib/touch_kit/mob/tk_theme.aln)): **3,233 B** raw (**1,771 B** gz9; budget `<= 8 KiB` / `<= 4 KiB`)
   - Nav + Forms + List app ([`tk_nav.aln`](../lib/touch_kit/mob/tk_nav.aln), [`tk_forms.aln`](../lib/touch_kit/mob/tk_forms.aln), [`tk_list.aln`](../lib/touch_kit/mob/tk_list.aln)): **8,654 B** raw (**4,015 B** gz9; budget `<= 28 KiB` / `<= 12 KiB`)

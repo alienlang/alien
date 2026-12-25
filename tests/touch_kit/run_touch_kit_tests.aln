@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch_kit/run_touch_kit_tests.aln -- Consolidated parallel verification runner for AlienTouch Kit.
-;;; Runs all 11 Pure-Alien AlienTouch Kit verification suites (Web adapter, UI regression and Lean mutants included)
+;;; Runs all AlienTouch Kit verification suites (Web adapter, UI regression and Lean mutants included)
 ;;; in parallel via sh/run-parallel with isolated per-suite temporary directories, fail-closed missing-file
 ;;; checks, and exact passed / passed_with_skips / skipped / failed accounting.
 
@@ -12,7 +12,7 @@
 (type tk-job (tuple str (list str) (? tk-env) (? str) i64))
 (type tk-result (tuple str i64 str str i64))
 
-;; Return the ordered list of all 11 required AlienTouch Kit Pure-Alien verification suites.
+;; Enumerate every required AlienTouch Kit suite, including opt-in modules.
 (def- aln-suites () -> (list str)
   (list
     "tests/touch_kit/test_constants_assets.aln"
@@ -21,6 +21,8 @@
     "tests/touch_kit/test_bundle_admission.aln"
     "tests/touch_kit/test_device_caps.aln"
     "tests/touch_kit/test_data_outbox.aln"
+    "tests/touch_kit/test_map_canvas.aln"
+    "tests/touch_kit/test_tile_cache.aln"
     "tests/touch_kit/test_parity.aln"
     "tests/touch_kit/test_zero_bloat.aln"
     "tests/touch_kit/test_web_adapter.aln"
@@ -33,8 +35,9 @@
          (r (sh/exec-cmd (list "mktemp" "-d" "--" tpl) "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
-;; Seconds a suite may run: the Lean mutant gate checks proofs, every other suite stays under 300.
-(def- suite-timeout ((path str)) -> i64 (if (s/ends-with path "_lean_mutants_test.aln") 600 300))
+;; Seconds a suite may run: the Lean mutant gate checks proofs, and zero-bloat may build all baseline tools on one core.
+(def- suite-timeout ((path str)) -> i64
+  (cond ((s/ends-with path "_lean_mutants_test.aln") 600) ((s/ends-with path "/test_zero_bloat.aln") 900) (t 300)))
 
 ;; Build parallel job specs for all required .aln suites, failing closed on missing files or temp dirs.
 (def- build-aln-jobs ((suites (list str)) (tmp str) (idx i64) (acc (list tk-job)) (fails i64))
@@ -52,7 +55,10 @@
               (print-err (cat "[FAIL] " path ": mktemp -d failed"))
               (build-aln-jobs (cdr suites) tmp (fx+ idx 1) acc (fx+ fails 1)))
             (let* ((env (list (cons "TMPDIR" sdir)))
-                   (job (vec path (list "build/alien-run" "--lib-dir" "lib" path) env nil (suite-timeout path))))
+                   (opts (if (and (s/ends-with path "_lean_mutants_test.aln") (equal (sh/getenv "JOBS") "1"))
+                           (list "--jobs" "1") nil))
+                   (cmd (append (list "build/alien-run" "--lib-dir" "lib" path) opts))
+                   (job (vec path cmd env nil (suite-timeout path))))
               (build-aln-jobs (cdr suites) tmp (fx+ idx 1) (cons job acc) fails))))))))
 
 ;; Echo every child [SKIP] line with its suite label so optional-tool skips are never hidden.
@@ -101,9 +107,10 @@
              (print (cat "[PASS] " label " (" (str ms) " ms)"))
              (report-results (cdr results) (fx+ passed 1) pws skipped failed))))))))
 
-;; Choose bounded parallel worker count (1..10) from host CPU count.
+;; Respect a smaller job budget while retaining the host and ten-worker bounds.
 (def- worker-count () -> i64 (!fs-ro !exec)
-  (let ((n (sh/nproc)))
+  (let* ((cpus (sh/nproc)) (jobs (s/parse-pos-int (sh/getenv-or "JOBS" "")))
+         (n (if (and (fixnump jobs) (fx< jobs cpus)) jobs cpus)))
     (cond
       ((fx< n 1) 1)
       ((fx> n 10) 10)
