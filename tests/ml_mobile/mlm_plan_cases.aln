@@ -350,7 +350,10 @@
                  (list (af/make-ampkrole 3 0) (af/make-ampkrole 5 1)) (list (af/make-ampkprogram 4 0 1))
                  (list (af/make-ampkview 2 0 0 256 256 196)) (list (af/make-ampkop 20 0 (list 0 0) (list 0 0) 1043649811 0)))
                "OP_ALLOWLIST" "causal ATTN in IMAGE_ENCODE")
-        ;; 121 OP_SIG
+        ;; 121 OP_SIG. A 256-row F32 slice matches the vocabulary but is not the entire gather table.
+        (fx/fcw (text-mod (fx/package (fx/text-fields nil) (list (fx/tensor 0 0 (list 64 257) 0)) "" nil)
+                          b5 (cons (af/make-ampkview two31 0 0 256 256 256) (cdr sv)) (std-ops))
+                "OP_SIG" 0 "EMBED may not slice a larger F32 table to vocabulary size")
         (fx/fcw (text-mod b b5 sv (list (af/make-ampkop 1 0 (list 0 1) nil 0 0) s1 s2 s3)) "OP_SIG" 0 "EMBED with 2 operands")
         (fx/fcw (text-mod b b5 sv (list (af/make-ampkop 1 1 (list 0 1 2) nil 0 0) s1 s2 s3)) "OP_SIG" 0 "EMBED with nonzero flag")
         (fx/fcw (text-mod b b5 sv (list (af/make-ampkop 1 0 (list 0 1 2) (list 1) 0 0) s1 s2 s3)) "OP_SIG" 0 "EMBED with nonzero unused immediate")
@@ -561,7 +564,11 @@
            (b-hr (fx/package (fx/text-fields nil) (list (fx/tensor 0 0 (list 32) 0)) "" nil))
            (b-r16 (fx/package (fx/text-fields nil) (list (fx/tensor 0 0 (list 64 256) 0)) "" nil)))
       (list
-        ;; 127 BUF_REFS (> 256 ops referencing buffer 4 in one program, plus dual-buffer tiebreaker order check!)
+        ;; All four standard ops reference buffer 4. Repeated operands in ADD still count only once.
+        (fx/fcw (text-mod b b5 sv (append (list s0) (repeat-op (af/make-ampkop 7 0 (list 2 2 2) (list 64) 0 0) 252)
+                                          (list s1 s2 s3))) "OK" 0 "exactly 256 distinct operations")
+        (fx/fcw (text-mod b b5 sv (append (list s0) (repeat-op (af/make-ampkop 7 0 (list 2 2 2) (list 64) 0 0) 253)
+                                          (list s1 s2 s3))) "BUF_REFS" 4 "final LOGITS is the 257th reference")
         (fx/fcw (text-mod b b5 sv (append (list s0) (append (repeat-op (af/make-ampkop 7 0 (list 2 2 2) (list 64) 0 0) 256) (list s1 s2 s3))))
                 "BUF_REFS" 4 "buffer referenced by 257 ops in one program")
         (fx/fcw (text-mod b b6 (append sv (list (af/make-ampkview 5 1 0 256 256 0)))

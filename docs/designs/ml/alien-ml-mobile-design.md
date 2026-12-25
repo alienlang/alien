@@ -73,17 +73,20 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 ## 7. The Executor
 
 - **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,ffi,run,pool,sample,tok,whisper,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`.
-  - 10 hidden zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
+  - 11 hidden zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32):
-    - 7 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
+    - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
       - `open_native_{fits,proc}.o` and `metal_meta_native.o` from `lib/ml_mobile/{open,metal}_native.aln`.
       - `metal_e3_native.o`, `host_e3_native.o` and Apple `metal_apple_e3_native.o` from
         `lib/ml_mobile_{host,metal}_native.aln`.
       - `ampk_view_s.o` from `ext/ml_mobile/ampk_view_s.aln`: header padding, section table and META
         (`ampk_view_prefix`, `ampk_view_tail`), tokenizer piece boundaries (`ampk_view_piece`),
         tensor spans and storage (`ampk_view_tensors`), PLAN records (`ampk_view_plan`),
-        view geometry (`ampk_view_check`, `ampk_view_end`, `ampk_view_hit`), MEMPLAN buffer placement and
-        role bindings (`ampk_view_memory`), and per-thread scratch and region limits (`ampk_view_scratch`).
+        view geometry (`ampk_view_check`), MEMPLAN buffer placement and role bindings (`ampk_view_memory`),
+        and per-thread scratch and region limits (`ampk_view_scratch`).
+      - `ampk_plan_s.o` from `ext/ml_mobile/ampk_plan_s.aln`: row ends and overlap (`ampk_view_end`,
+        `ampk_view_hit`), workspace sizing (`ampk_plan_need`), and PLAN operation validation (`ampk_plan_ops`).
+        The validator reuses the recent-write log for liveness, strided coverage and tight placement sweeps.
     - 3 built directly via `build/alien --alien-s --hidden -Os --verify-ir` on Linux ELF, Apple Silicon Darwin
       (`Darwin-arm64`), and Wasm32 (Intel macOS runtime archives are excluded while FP/SIMD leaves target
       Apple Silicon Mach-O):

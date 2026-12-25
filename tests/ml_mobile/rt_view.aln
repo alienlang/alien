@@ -13,6 +13,14 @@
 (extern-c end-at "ampk_view_end" ((off i64) (st i64) (w i64) (n i64)) -> i64)
 (extern-c hit "ampk_view_hit" ((d i64) (st i64) (w i64) (n i64) (other i64)) -> i64)
 
+;; Region 1 size is part of the layout ABI. Pin the zero case, ring/sweep crossover and bucket cap.
+(extern-c work-bytes "ampk_plan_need" ((buffers i64) (views i64)) -> i64)
+
+;; Exact sizes include alignment slack, the last link and all 1024 rings at the count limits.
+(def- work-limits () -> bool !ffi
+  (and (= (work-bytes 0 65536) 8) (= (work-bytes 1 1) 123) (= (work-bytes 1 2) 143)
+       (= (work-bytes 1 1536) 43095) (= (work-bytes 1 1537) 43099) (= (work-bytes 1024 65536) 376839)))
+
 ;; The zeroed bitmap is borrowed scratch. Exercise its exact end with a binding at index 1023.
 (extern-c memory-check "ampk_view_memory" ((m c-ptr) (n i64) (a c-ptr) (k i64)
                                          (bound c-ptr) (bytes i64) (tok i64)) -> i64)
@@ -322,6 +330,6 @@
     (cond
       ((not (piece-limits args)) (print "view oracle mismatch") 1)
       (args 0)
-      ((and (tail-limits) (scratch-limits) (memory-limits) (limits) (records) (fuzz 100000 13849))
+      ((and (tail-limits) (scratch-limits) (work-limits) (memory-limits) (limits) (records) (fuzz 100000 13849))
        (print "view oracle passed") 0)
       (t (print "view oracle mismatch") 1))))

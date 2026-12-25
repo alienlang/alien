@@ -1,6 +1,6 @@
-;;; lib/ml_mobile/ampk_plan_ops_check.aln -- pure Alien mirror of ext/ml_mobile/ampk_plan_ops.c.
+;;; lib/ml_mobile/ampk_plan_ops_check.aln -- pure Alien mirror of ext/ml_mobile/ampk_plan_s.aln.
 ;;;
-;;; Pure (--caps none --strict-types). Mirrors every check of ext/ml_mobile/ampk_plan_ops.c in the same order
+;;; Pure (--caps none --strict-types). Mirrors every check of ext/ml_mobile/ampk_plan_s.aln in the same order
 ;;; (Sections 6.1 to 6.3, Section 7.3 step 6, Appendix A.5, A.6 and A.9): Region 3 and 4 fit (predicate 6),
 ;;; program allowlists, op signatures/immediates/flags/source kinds/tensor geometry, per-thread scratch bound,
 ;;; per-operand footprints/bounds/representations/alignment/roles/aliasing (predicate 5), per-buffer op-ref

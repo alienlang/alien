@@ -56,22 +56,7 @@
         (let* ((blocks i64 (* rows nb)) (q i64 (* blocks (- bytes scale))) (sc i64 (* blocks scale)))
           (if (or (>= q 281474976710656) (!= q (load-u64 e 40)) (!= sc (load-u64 e 56))
                   (and (= sc 0) (!= (load-u64 e 48) 0))) (return 64)))
-        (return 0)))
-
-    ;; Checked exclusive end. The span of u32 rows fits u64 even at maximum stride; reject before adding off.
-    (def ampk_view_end ((off i64) (st i64) (w i64) (n i64)) -> i64
-      (let ((span i64 (+ (* (- n 1) st) w)))
-        (if (or (u>= off 281474976710656) (u>= span (- 281474976710656 off))) (return -1))
-        (return (+ off span))))
-
-    ;; Only the row containing d or its successor can intersect the later view's first row. Later pairs
-    ;; repeat that phase with fewer rows left. Compare unsigned even before validating the 48-bit end.
-    (def ampk_view_hit ((d i64) (st i64) (w i64) (n i64) (other i64)) -> i64
-      (if (u< d w) (return 1))
-      (if (or (<= n 1) (u>= d (+ (* (- n 1) st) w))) (return 0))
-      (let ((r i64 (urem d st)))
-        (if (< r w) (return 1))
-        (return (if (< (- st r) other) 1 0))))))
+        (return 0)))))
 
 ;; TENSORS: validate the span partition once before resolving tensor storage by index.
 (def xa-mlm-tensors-src ()

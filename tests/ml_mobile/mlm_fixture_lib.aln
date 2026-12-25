@@ -25,7 +25,7 @@
           xs mutate pattern golden-spec golden-tensors
           pkg-fixtures full-fixtures case-fixtures check-cases check-valid write-fixtures
           validator-srcs build-hosted run-native run-ubsan run-asan run-aarch64 run-wasm run-archive
-          run-c-mutations run-hdr-mutations leaf-companions)
+          run-c-mutations run-hdr-mutations leaf-companions ops-companions)
 
   ;; Container validation rule names and ids (ext/ml_mobile/ampk_format.h).
   (def format-rule-ids () -> (list (pair str i64))
@@ -568,6 +568,10 @@
                                        "--caps" "ffi,io" "--target" tgt "--file" aln "--out-obj" o) "")))
              (if (fx= (at c 0) 0) (cons o nil) (cons "" c)))))))
 
+  ;; Both validator objects are required for native, freestanding and mutation replays.
+  (def- validators ((tgt str) (dir str)) -> (list str) !exec
+    (list (tc/view-obj tgt dir) (tc/plan-obj tgt dir)))
+
   ;; Build the hosted format harness with cc, extra flags, validator sources and hosted harness sources.
   (def build-hosted ((cc str) (flags (list str)) (srcs (list str)) (hosted (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((sp (split-c-aln hosted nil ""))
@@ -576,8 +580,8 @@
       (if (not (null aerr))
         aerr
         (let* ((has-aln (not (equal (car ao) "")))
-               (caller (cons (tc/view-obj (tc/host-alien-target) (sh/dirname bin))
-                             (if has-aln (cons (car ao) (car sp)) (car sp))))
+               (caller (append (validators (tc/host-alien-target) (sh/dirname bin))
+                               (if has-aln (cons (car ao) (car sp)) (car sp))))
                (tail (if has-aln (append (tc/host-link-libs) (list "-lm" "-o" bin)) (list "-o" bin))))
           (sh/exec-cmd (cons cc (append (tc/base-flags) (append flags (append caller (append srcs tail))))) "")))))
 
@@ -631,7 +635,7 @@
                   (has-aln (not (equal (car ao) "")))
                   (afl (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                              "-fno-stack-protector" "-O2" "-nostdlib" "-static" (cat "--ld-path=" lld)))
-                  (tail (cons (tc/view-obj "aarch64-linux" dir) (if has-aln (list (car ao) "-o" bin) (list "-o" bin))))
+                  (tail (append (validators "aarch64-linux" dir) (if has-aln (list (car ao) "-o" bin) (list "-o" bin))))
                   (asrcs (append (validator-srcs) (car sp) (tc/nolibc-objs mem io dir) tail))
                   (c (if (null aerr)
                        (sh/exec-cmd (cons cl (append (tc/base-flags) (append afl asrcs))) "")
@@ -806,7 +810,7 @@
                      (tc/skip (cat suite (cat " checkers wasm32 under bun: " why)))))))
         (t (let* ((sp (split-c-aln wasm-srcs nil ""))
                   (objs (fmt-wasm-objs cl (append (validator-srcs) (car sp)) dir (cat "w" suite "-")
-                                       (list (tc/view-obj "wasm32-none" dir) (tc/wasm-mem-obj mem dir))))
+                                       (append (validators "wasm32-none" dir) (list (tc/wasm-mem-obj mem dir)))))
                   (wasm (cat dir (cat "/" (cat suite ".wasm"))))
                   (aw (cat dir (cat "/rt-" (cat suite "-wasm.wasm"))))
                   (err (cdr objs))
@@ -878,16 +882,24 @@
               (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-c" (car srcs) "-o" o) "")))
          (if (fx= (at c 0) 0) (compile-companions cc (cdr srcs) dir (cons o acc)) (cons nil c))))))
 
-  ;; Link a replacement Alien-S object with the same hosted validator used by C mutation tests.
+  ;; Mutation tests replace one validator object and keep the other production object intact.
+  (def- companions ((cc str) (hosted (list str)) (dir str) (other str)) -> (list str) (!io !fs-ro !exec)
+    (let* ((build (compile-companions cc (append (validator-srcs) hosted) dir (list other))) (err (cdr build)))
+      (if (null err) (car build) (error (cat "validator mutation companion build: " (at err 2))))))
+
+  ;; Structural mutants retain the operation validator.
   (def leaf-companions ((cc str) (hosted (list str)) (dir str)) -> (list str) (!io !fs-ro !exec)
-    (let* ((build (compile-companions cc (append (validator-srcs) hosted) dir nil)) (err (cdr build)))
-      (if (null err) (car build) (error (cat "view mutation companion build: " (at err 2))))))
+    (companions cc hosted dir (tc/plan-obj (tc/host-alien-target) dir)))
+
+  ;; PLAN operation mutants retain the structural validator.
+  (def ops-companions ((cc str) (hosted (list str)) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (companions cc hosted dir (tc/view-obj (tc/host-alien-target) dir)))
 
   ;; Run C-unit mutations of file (linking precompiled companion others and hosted harness sources); returns failures.
   (def run-c-mutations ((suite str) (cc str) (file str) (others (list str)) (hosted (list str)) (ms (list (pair str str)))
                         (fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((comp (compile-companions cc (append others hosted) dir
-                                        (list (tc/view-obj (tc/host-alien-target) dir)))) (err (cdr comp)))
+                                        (validators (tc/host-alien-target) dir))) (err (cdr comp)))
       (if (not (null err))
         (progn (print-err (cat "[FAIL] " (cat suite (cat " mutation companion build: " (at err 2))))) 1)
         (c-mut-loop suite cc file (car comp) (read-file file) ms 0 fix expected dir 0))))
@@ -917,7 +929,7 @@
     (let* ((mdir (cat dir "/hdr-mut")) (_ (sh/mkdir-p mdir))
            (tcopy (cat mdir (cat "/" (sh/basename target-c))))
            (comp (compile-companions cc (append others hosted) mdir
-                                                 (list (tc/view-obj (tc/host-alien-target) mdir)))) (err (cdr comp)))
+                                     (validators (tc/host-alien-target) mdir))) (err (cdr comp)))
       (if (not (null err))
         (progn (print-err (cat "[FAIL] " (cat suite (cat " header-mutation companion build: " (at err 2))))) 1)
         (progn

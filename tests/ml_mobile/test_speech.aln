@@ -1440,7 +1440,7 @@
                 (cerr (cdr co))
                 (wasm-p (cat dir "/ampk_speech_simd128.wasm"))
                 (exps (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
-                            (tc/view-obj "wasm32-none" dir)
+                            (tc/view-obj "wasm32-none" dir) (tc/plan-obj "wasm32-none" dir)
                             (tc/layout-obj (input-of "open-native") "wasm32-none" dir)
                             (tc/wt-obj "tok" "wasm32-none" dir) (tc/wt-obj "whisper" "wasm32-none" dir)
                             (tc/wt-obj "xxh64" "wasm32-none" dir)

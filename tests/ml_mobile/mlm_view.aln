@@ -5,7 +5,7 @@
   (import mlm_test_common :as tc)
   (import mlm_fixture_lib :as fx)
   (import w7_wasm_audit :as wa)
-  (export run valgrind)
+  (export run valgrind kill-ops)
 
   ;; Use fresh object paths even for mutants: a compiler or linker error is never a kill.
   (def- checked ((argv (list str))) -> str !exec
@@ -14,6 +14,23 @@
 
   ;; All target checks and mutation replays consume this production source.
   (def- source () -> str "ext/ml_mobile/ampk_view_s.aln")
+
+  ;; Validate the operation ABI independently, including both direct geometry probes.
+  (def- compile-ops ((src str) (target str) (obj str)) -> str (!fs-ro !exec)
+    (let ((h (cat obj ".h")))
+      (checked (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
+                     "--file" src "--quoted-def" "xa-mlm-ops-src" "--emit-header" h "--out-obj" obj))
+      (let* ((header (string-join (s/split-ws (read-file h)) " "))
+             (c (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_plan_ops.c")) " "))
+             (need "int64_t ampk_plan_need(int64_t nb, int64_t nv);")
+             (ops (cat "int64_t ampk_plan_ops(const uint8_t *plan_base, int64_t plan_len, const uint8_t *m_base, "
+                       "int64_t m_len, const uint8_t *ts_base, int64_t ts_len, const uint8_t *a_base, int64_t a_len, "
+                       "uint8_t *w_base, int64_t w_len, uint8_t *df_base, int64_t df_len, int64_t scratch);")))
+        (if (and (s/contains header need) (s/contains c need) (s/contains header ops) (s/contains c ops)
+                 (s/contains header "int64_t ampk_view_end(int64_t off, int64_t st, int64_t w, int64_t n);")
+                 (s/contains header
+                   "int64_t ampk_view_hit(int64_t d, int64_t st, int64_t w, int64_t n, int64_t other);"))
+          obj (error (cat "PLAN op ABI drift: " target))))))
 
   ;; Pin all public C11 signatures to the emitted declarations.
   (def- compile-leaf ((src str) (target str) (obj str)) -> str (!fs-ro !exec)
@@ -35,17 +52,14 @@
              (structure (cat "int64_t ampk_view_plan(const uint8_t *p_base, int64_t p_len, "
                              "const uint8_t *ts_base, int64_t ts_len, const uint8_t *a_base, int64_t a_len);"))
              (scratch "int64_t ampk_view_scratch(const uint8_t *a_base, int64_t a_len, int64_t validate);")
-             (plan (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_plan.c")) " "))
-             (end "int64_t ampk_view_end(int64_t off, int64_t st, int64_t w, int64_t n);")
-             (hit "int64_t ampk_view_hit(int64_t d, int64_t st, int64_t w, int64_t n, int64_t other);"))
+             (plan (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_plan.c")) " ")))
         (if (and (s/contains header structure) (s/contains plan structure)
                  (s/contains header prefix) (s/contains format prefix)
                  (s/contains header piece) (s/contains tok piece)
                  (s/contains header tail) (s/contains (read-file "ext/ml_mobile/ampk_meta_tail.h") tail)
                  (s/contains header tensors) (s/contains format tensors)
                  (s/contains header scratch) (s/contains c scratch) (s/contains header memory) (s/contains plan memory)
-                 (s/contains header check) (s/contains h0 check) (s/contains header end)
-                 (s/contains header hit) (s/contains c end) (s/contains c hit)) obj
+                 (s/contains header check) (s/contains h0 check)) obj
           (error (cat "view ABI drift: " target))))))
 
   ;; Exercise the canonicalized driver on symlink installs: invoking plain lld without -flavor would fail.
@@ -61,36 +75,38 @@
       out))
 
   ;; Check the linked ELF image; unrelated runtime imports are allowed.
-  (def- shared ((cc str) (triple str) (obj str)) -> i64 (!io !fs-ro !exec)
+  (def- shared ((cc str) (triple str) (obj str) (leaf str)) -> i64 (!io !fs-ro !exec)
     (let ((ld (tc/find-lld)) (re (sh/which "readelf")) (so (cat obj ".so")))
       (if (or (null ld) (null re)) (tc/skip (cat "plan view " triple ": ld.lld or readelf not found"))
         (let ((ops (caller cc triple obj "plan_ops")) (pl (caller cc triple obj "plan"))
               (ten (caller cc triple obj "validate")) (tok (caller cc triple obj "tok")))
-          (checked (append (elf-driver ld) (list "-shared" ops pl ten tok obj "-o" so)))
+          (checked (append (elf-driver ld) (list "-shared" ops pl ten tok obj leaf "-o" so)))
           (let ((dyn (checked (list re "-Wr" "--dyn-syms" so))) (syms (checked (list re "-Ws" ops)))
                 (plan (checked (list re "-Ws" pl))) (format (checked (list re "-Ws" ten))))
             (if (and (s/contains (checked (list re "-Ws" tok)) "UND ampk_view_piece")
                      (s/contains plan "UND ampk_view_plan") (s/contains plan "UND ampk_view_memory")
                      (s/contains format "UND ampk_view_prefix") (s/contains format "UND ampk_view_tensors")
                      (s/contains syms "UND ampk_view_scratch")
-                     (s/contains syms "UND ampk_view_end") (s/contains syms "UND ampk_view_hit")
+                     (s/contains syms "UND ampk_plan_need") (s/contains syms "UND ampk_plan_ops")
+                     (not (s/contains dyn "ampk_plan_need")) (not (s/contains dyn "ampk_plan_ops"))
                      (s/contains dyn ".dynsym") (not (s/contains dyn "ampk_view_"))) 0
               (error (cat "view binding or dynamic relocation: " triple))))))))
 
   ;; Strip immediate prefixes before looking for reserved platform registers in decoded instructions.
-  (def- regs-ok ((od str) (obj str)) -> bool !exec
-    (let ((dis (s/replace-all (checked (list od "-d" obj)) "0x" "#")))
+  (def- regs-ok ((od str) (obj str) (ops str)) -> bool !exec
+    (let ((dis (s/replace-all (checked (list od "-d" obj ops)) "0x" "#")))
       (and (s/contains dis "ampk_view_piece") (s/contains dis "ampk_view_plan") (s/contains dis "ampk_view_scratch")
            (s/contains dis "ampk_view_check") (s/contains dis "ampk_view_hit")
+           (s/contains dis "ampk_plan_ops") (s/contains dis "ampk_plan_need")
            (s/contains dis "ampk_view_prefix") (s/contains dis "ampk_view_tail") (s/contains dis "ampk_view_tensors")
            (s/contains dis "ampk_view_end") (s/contains dis "ampk_view_memory") (s/contains dis "ret")
            (not (or (s/contains dis "x18") (s/contains dis "w18") (s/contains dis "x28") (s/contains dis "w28")
                     (s/contains dis "<unknown>"))))))
 
   ;; Direct Alien-S Mach-O has three sections, unlike the single-section freestanding repacker.
-  (def- private-exports ((nm str) (obj str)) -> bool !exec
+  (def- private-exports ((nm str) (obj str) (n i64)) -> bool !exec
     (let ((rows (s/split-lines (s/trim (checked (list nm "-gm" obj))))))
-      (and (fx= (len rows) 10) (all-private rows))))
+      (and (fx= (len rows) n) (all-private rows))))
 
   ;; Reject even one visible Mach-O definition.
   (def- all-private ((rows (list str))) -> bool
@@ -99,32 +115,40 @@
   ;; Reuse the raw ELF audit and check each N_PEXT via llvm-nm's Mach-O record display.
   (def- audit ((cc str) (dir str) (target str) (triple str)) -> i64 (!io !fs-ro !exec)
     (let* ((obj (compile-leaf (source) target (cat dir "/" target ".o")))
+           (ops (compile-ops "ext/ml_mobile/ampk_plan_s.aln" target (cat obj ".ops.o")))
            (apple (s/contains target "apple")) (x64 (s/starts-with target "x86"))
            (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
            (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (p (if apple "_" "")))
-      (if (or apple (tc/obj-symtab-hidden-ok-p (read-file obj) nil x64)) nil (error (cat "view symbols: " target)))
-      (fx+ (if apple 0 (shared cc triple obj))
+      (if (or apple (and (tc/obj-symtab-hidden-ok-p (read-file obj) nil x64)
+                         (tc/obj-symtab-hidden-ok-p (read-file ops) nil x64))) nil
+        (error (cat "view symbols: " target)))
+      (fx+ (if apple 0 (shared cc triple obj ops))
            (cond
              ((or (null nm) (null od)) (tc/skip (cat "plan view " target ": llvm-nm or llvm-objdump not found")))
              ((and (equal (s/trim (checked (list nm "-u" obj))) "")
                    (equal (s/split-ws (checked (list nm "-g" "--defined-only" "--just-symbol-name" obj)))
-                          (list (cat p "ampk_view_check") (cat p "ampk_view_end")
-                                (cat p "ampk_view_hit") (cat p "ampk_view_memory")
+                          (list (cat p "ampk_view_check") (cat p "ampk_view_memory")
                                 (cat p "ampk_view_piece") (cat p "ampk_view_plan") (cat p "ampk_view_prefix")
                                 (cat p "ampk_view_scratch") (cat p "ampk_view_tail") (cat p "ampk_view_tensors")))
-                   (or (not apple) (private-exports nm obj)) (or x64 (regs-ok od obj))) 0)
+                   (equal (s/trim (checked (list nm "-u" ops))) "")
+                   (equal (s/split-ws (checked (list nm "-g" "--defined-only" "--just-symbol-name" ops)))
+                          (list (cat p "ampk_plan_need") (cat p "ampk_plan_ops")
+                                (cat p "ampk_view_end") (cat p "ampk_view_hit")))
+                   (or (not apple) (and (private-exports nm obj 8) (private-exports nm ops 4)))
+                   (or x64 (regs-ok od obj ops))) 0)
              (t (error (cat "view exports or reserved registers: " target)))))))
 
-  ;; Link without runtime memory or logging imports. All ten shipped leaves must stand alone.
+  ;; Link without runtime memory or logging imports. All twelve shipped leaves must stand alone.
   (def- wasm ((dir str)) -> i64 (!io !fs-ro !exec)
     (let ((ld (tc/find-wasm-ld)) (out (cat dir "/view.wasm")))
       (if (null ld) (tc/skip "plan view: wasm-ld not found")
-        (let ((obj (compile-leaf (source) "wasm32-none" (cat dir "/view.wasm.o"))))
+        (let ((obj (compile-leaf (source) "wasm32-none" (cat dir "/view.wasm.o")))
+              (ops (compile-ops "ext/ml_mobile/ampk_plan_s.aln" "wasm32-none" (cat dir "/ops.wasm.o"))))
           (checked (list ld "--no-entry" "--export=ampk_view_check" "--export=ampk_view_end"
                          "--export=ampk_view_hit" "--export=ampk_view_memory"
                          "--export=ampk_view_prefix" "--export=ampk_view_tail" "--export=ampk_view_tensors"
                          "--export=ampk_view_piece" "--export=ampk_view_plan" "--export=ampk_view_scratch"
-                         obj "-o" out))
+                         "--export=ampk_plan_need" "--export=ampk_plan_ops" obj ops "-o" out))
           (let ((imports (wa/wasm-imports-of (read-file out))))
             (if (and (car imports) (null (cdr imports))) 0 (error "plan view: invalid wasm or imports")))))))
 
@@ -136,7 +160,7 @@
                 (audit cc dir "aarch64-linux-android" "aarch64-linux-android29")
                 (audit cc dir "aarch64-apple-darwin" "") (audit cc dir "aarch64-apple-ios" "")
                 (audit cc dir "aarch64-apple-ios-sim" "") (wasm dir))))
-      (if (= n 0) (print "[PASS] PLAN: 8 targets, 10 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
+      (if (= n 0) (print "[PASS] PLAN: 8 targets, 12 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
       n))
 
   ;; Move the former header and container mutants with their checks, including both product limits.
@@ -177,7 +201,8 @@
 
   ;; Off-by-one, high-bit, wrap, final-row, and phase changes, all applied to the actual shipped definitions.
   (def- row-mutations () -> (list (pair str str))
-    (list (cons "(u>= span" "(>= span") (cons "(u>= span" "(u> span") (cons "(+ off span)" "(+ off w)")
+    (list (cons "(< nv 1536)" "(< nv 1538)") (cons "(* 64 nb)" "(* 60 nb)")
+          (cons "(u>= span" "(>= span") (cons "(u>= span" "(u> span") (cons "(+ off span)" "(+ off w)")
           (cons "(u< d w)" "(u<= d w)") (cons "(u>= d (+" "(>= d (+") (cons "(u>= d (+" "(u> d (+")
           (cons "(u>= d (+ (* (- n 1) st) w))" "(= n 0)") (cons "(<= n 1)" "(>= n 1)")
           (cons "(< r w)" "(<= r w)") (cons "(< (- st r) other)" "(<= (- st r) other)")
@@ -301,19 +326,28 @@
           (cons "(bit-or pair 0x2020)" "pair") (cons "(* cp 64)" "(* cp 32)")))
 
   ;; Require a diagnostic and exit 1. Failed compilation, missing symbols, and crashes fail this gate.
-  (def- kill ((cc str) (dir str) (objs (list str)) (args (list str)) (ms (list (pair str str))) (idx i64))
+  (def- kill ((cc str) (dir str) (objs (list str)) (args (list str)) (ms (list (pair str str)))
+              (idx i64) (ops bool))
     -> i64 (!io !fs !fs-ro !exec)
     (if (null ms) idx
-      (let* ((m (car ms)) (text (tc/mutate-source (read-file (source)) (car m) (cdr m)))
+      (let* ((m (car ms)) (path (if ops "ext/ml_mobile/ampk_plan_s.aln" (source)))
+             (text (tc/mutate-source (read-file path) (car m) (cdr m)))
              (bin (cat dir "/mut" (str idx))) (src (cat bin ".aln")))
         (if (null text) (error (cat "view mutation drift: " (car m))) (write-file src text))
-        (let ((obj (compile-leaf src (tc/host-alien-target) (cat bin ".o"))))
+        (let ((obj (if ops (compile-ops src (tc/host-alien-target) (cat bin ".o"))
+                       (compile-leaf src (tc/host-alien-target) (cat bin ".o")))))
           (checked (append (cons cc objs) (append (list obj "-o" bin "-lm") (tc/host-link-libs))))
           (let* ((r (sh/exec-cmd (cons bin args) ""))
                  (ok (if (null args) (and (fx= (at r 0) 1) (equal (s/trim (at r 1)) "view oracle mismatch"))
                        (fx= (tc/mutant-outcome (car m) r) 0))))
-            (if ok (kill cc dir objs args (cdr ms) (fx+ idx 1))
+            (if ok (kill cc dir objs args (cdr ms) (fx+ idx 1) ops)
               (error (cat "view mutation not killed: " (car m) " -> " (cdr m) (at r 2)))))))))
+
+  ;; Require a verdict mismatch from every operation mutant, including in the fast tier.
+  (def kill-ops ((cc str) (dir str) (hosted (list str)) (args (list str)) (ms (list (pair str str))))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let ((n (kill cc dir (fx/ops-companions cc hosted dir) args ms 0 t)))
+      (if (= n (len ms)) 0 (error "incomplete PLAN operation mutant replay"))))
 
   ;; Reuse the shipped archive replay binary. The normal sanitizer harness also links the production leaf.
   (def valgrind ((bin str) (fix str) (expected str)) -> i64 (!io !fs-ro !exec)
@@ -333,20 +367,22 @@
       (if (or (null cc) (equal target "")) (tc/skip "plan view: clang not found or unsupported host")
         (let* ((sk (if full (matrix cc dir) 0)) (path (cat dir "/" target ".o"))
                (obj (if full path (compile-leaf (source) target path)))
+               (ops (if full (cat path ".ops.o") (tc/plan-obj target dir)))
                (rt (cat dir "/oracle.o")) (bin (cat dir "/oracle")))
           (checked (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                          "--target" target "--file" entry "--out-obj" rt))
-          (checked (append (list cc rt obj "-o" bin "-lm") (tc/host-link-libs)))
+          (checked (append (list cc rt obj ops "-o" bin "-lm") (tc/host-link-libs)))
           (if (not (equal (s/trim (checked (list bin))) "view oracle passed")) (error "view oracle failed") nil)
           (let* ((guards (list (cons "(< (len a) 148)" "(< (len a) 147)")
                                (cons "(< (len bound) 128)" "(<= (len bound) 128)")
                                (cons "(> nb 1024)) 8" "(>= nb 1024)) 8") (cons "(shr buf 3)" "(shr buf 4)")
                                (cons "(u> off (- region sz))" "(u>= off (- region sz))")))
-                 (ms (append guards (scratch-mutations) (storage-mutations) (byte-mutations) (row-mutations)
+                 (ms (append guards (scratch-mutations) (storage-mutations) (byte-mutations)
                              (tail-mutations) (piece-mutations)))
-                 (direct (if full (kill cc dir (list rt) nil ms 0) 0))
+                 (rows (if full (kill cc dir (list rt obj) nil (row-mutations) 0 t) 0))
+                 (direct (if full (kill cc dir (list rt ops) nil ms rows nil) 0))
                  (kills (if full (kill cc dir (fx/leaf-companions cc hosted dir) (list fix expected)
-                                       (append (plan-mutations) (memory-mutations)) direct) 0)))
+                                       (append (plan-mutations) (memory-mutations)) direct nil) 0)))
             (print (cat "[PASS] plan view: 100000 row pairs, 10000 tensor cases, META tail and boundary cases"
                         (if full (cat ", " (str kills) " mutants killed") ""))))
           (fx+ sk (if full (whitespace dir bin) 0)))))))
