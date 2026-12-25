@@ -603,7 +603,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
 - [Parquet](../bench/parquet/README.md): the Python baseline uses eight logical CPUs and PyArrow 27.0.0. Each projection has equal weight across five-repetition medians.
   - Eight logical CPUs (72-79): `2.287x` geometric mean, `11/11` wins in the recorded run. The [run notes](../bench/parquet/README.md) report three wins in four runs for `zstd:i`, which trails on minimum time (`0.974x`). Both `zstd:i` variability and `dict:all` scaling remain Active WIP.
   - One core (CPU 72): `1.491x` geometric mean, `9/11` wins. Both Zstd projections remain Active WIP.
-- [FFT and linear algebra](../bench/linalg_fft/README.md): Alien leads on all 11 matched workloads against native rivals. Against NumPy it leads on five. Real FFT, four matrix multiplies and LU solve remain Active WIP.
+- [FFT and linear algebra](../bench/linalg_fft/README.md): Alien leads on all 11 matched workloads against native rivals (`3.633x` geomean). Against NumPy 2.5.5 it leads cleanly on seven (`1.416x` geomean, flipping real FFT and LU solve; `gemm_256_8c` edges the co-run median for `8/11` raw medians but remains slower than NumPy's prior `0.208 ms` capture, so all four dense GEMMs remain Active WIP / parity against OpenBLAS).
 - [Wasm](../bench/wasm/README.md): the summary uses wall time including startup (`34.100x` vs Node V8). In process, Alien also leads on all `7/7` workloads (`4.093x` geometric mean vs Node V8, `float` `1.803x`) and `6/6` supported workloads vs wazero v1.10.1 (`2.900x` in process, `3.535x` wall).
 
 ### Further comparisons and tradeoffs
@@ -645,9 +645,9 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       - [JSON Schema](../bench/jsonschema/results.json): `1.329x`.
       - [Datalog](../bench/datalog/results.json): `4.114x`.
       - [Ropes and CRDTs](../bench/rope_crdt/results.json): `1.395x`.
-      - [Vector search](../bench/ann/README.md): `1.632x`.
-        - Alien leads by median on `exact_8c`, but C and Rust both have lower single-run minimums.
-      - [Graph analytics](../bench/graph_analytics/README.md): `1.715x`.
+      - [Vector search](../bench/ann/README.md): `1.944x` (`1.875x` on a companion scattered-core run; `c_sanitizers: true`).
+        - Decisive `#1` margins on `4/5` workloads; `exact_8c` is a statistical tie with Rust across both Genoa runs (pooled medians `5.014` vs `5.036 ms`, `63%` pair wins; Rust had the lower single-run min on the scattered run).
+      - [Graph analytics](../bench/graph_analytics/README.md): `2.977x`.
       - [JSON and web formats](../bench/json_web/README.md): `2.998x`.
       - [PEG parsing](../bench/peg/README.md): `1.663x`.
       - [Queries and diffs](../bench/query/README.md): `2.105x`.

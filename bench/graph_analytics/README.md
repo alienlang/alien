@@ -22,35 +22,37 @@ All six arms consume identical seeded edge lists and preserve row order. Brandes
 
 ## Recorded results
 
-[Median times](results.json) in milliseconds. CPU 10 for single-core runs and CPUs `10,17,20,25,44,46,48,54` for parallel Brandes. One-minute load fell from 32.37 to 31.47. These timings predate later changes to the graph libraries. The runner checks the same checksum on every run and takes the median of three timings.
+[Median times](results.json) in milliseconds at [`9b2f1c72fc`](https://github.com/alienlang/alien/commit/9b2f1c72fc5c564caf5618ca47433078e686325a). CPU 168 for single-core runs and contiguous CPUs `168-175` for parallel Brandes (symmetric `PR_SET_THP_DISABLE=0`; GCC 15.2.1, Rust 1.100.0, Go 1.27.4, Node v24.19.0, Python 3.14.11; `clang 23.1.3` ASan+UBSan+LSan clean on all 4 workloads). One-minute load moved from 62.35 to 57.88 on a 192-CPU host. The runner checks the same checksum on every run and takes the median of three back-to-back warm timings per arm (not interleaved; smallest native margin is `1.334x`).
 
-Alien has the lowest median on all 4 workloads among the implementations measured. Its geometric mean speedup over the fastest available C, Rust or Go baseline per workload is **1.715x**.
+- Rival cross-capture shifts `> 10%` slower than the prior run: `Python PageRank` (`5,097.02 -> 8,920.91 ms`, `1.75x`, a host/Python runtime effect; using each workload's faster old-or-new Python time puts Alien vs Python at `84.2x` instead of `103.4x`), `Rust Triangles + k-core + Louvain (1.19x)`, `Rust Brandes 8c (1.14x)`, and `Python Brandes 8c & Triangles + k-core + Louvain (1.14x)`.
+
+Alien has the lowest median on all 4 workloads among the implementations measured. Its geometric mean speedup over the fastest available C, Rust, or Go baseline per workload is **2.977x** (up from `1.715x`, led by `Brandes 1c` speeding up `3.18x` from `66.02` to `20.74 ms` and `Brandes 8c` `1.94x` from `8.60` to `4.44 ms`).
 
 - **`PageRank`**:
-  - Alien: 27.510 ms.
-  - C: 52.010 ms.
-  - Rust: 54.270 ms.
-  - Go: 89.310 ms.
-  - Node.js: 96.810 ms.
-  - Python: 5,097.020 ms.
+  - Alien: 22.090 ms.
+  - C: 52.930 ms.
+  - Rust: 55.390 ms.
+  - Go: 92.240 ms.
+  - Node.js: 100.510 ms.
+  - Python: 8,920.910 ms.
 - **`Brandes 1c`**:
-  - Alien: 66.020 ms.
-  - C: 109.530 ms.
-  - Rust: 100.100 ms.
-  - Go: 116.820 ms.
-  - Node.js: 126.150 ms.
-  - Python: 1,463.270 ms.
+  - Alien: 20.740 ms.
+  - C: 96.600 ms.
+  - Rust: 103.320 ms.
+  - Go: 118.090 ms.
+  - Node.js: 130.570 ms.
+  - Python: 1,309.690 ms.
 - **`Brandes 8c`**:
-  - Alien: 8.600 ms.
-  - C: 24.110 ms.
-  - Rust: 26.130 ms.
-  - Go: 28.070 ms.
-  - Node.js: 43.750 ms.
-  - Python: 335.310 ms.
+  - Alien: 4.440 ms.
+  - C: 23.430 ms.
+  - Rust: 29.870 ms.
+  - Go: 28.910 ms.
+  - Node.js: 42.890 ms.
+  - Python: 382.020 ms.
 - **`Triangles + k-core + Louvain`**:
-  - Alien: 26.850 ms.
-  - C: 28.880 ms.
-  - Rust: 33.380 ms.
-  - Go: 39.020 ms.
-  - Node.js: 56.980 ms.
-  - Python: 1,080.000 ms.
+  - Alien: 23.660 ms.
+  - C: 31.560 ms.
+  - Rust: 39.800 ms.
+  - Go: 41.080 ms.
+  - Node.js: 60.990 ms.
+  - Python: 1,232.340 ms.
