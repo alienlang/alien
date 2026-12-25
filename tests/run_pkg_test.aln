@@ -1137,7 +1137,7 @@
         alien
         "verify_mutants pure suite"
         "tests/tooling/check_mutations_test.aln"
-        nil
+        (list "--lib-dir" "bench/verify")
         "pure-main"
         nil
         "CHECK_MUTATIONS_PURE_PASSED"
@@ -1146,7 +1146,7 @@
         alien
         "perf_guard_tradeoff --verify-ir"
         "tests/perf_guard_tradeoff_test.aln"
-        (list "--verify-ir")
+        (list "--verify-ir" "--lib-dir" "tools/scripts" "--lib-dir" "bench/perf_guard")
         "PERF_GUARD_TRADEOFF_TESTS_PASSED"
         (all-modes)))))
 

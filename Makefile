@@ -2356,7 +2356,7 @@ $(DB_MOBILE_JOBS_GUARD)
 endif
 test-db-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-ir-verify
 	$(DB_MOBILE_JOBS_GUARD)
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln --jobs $(strip $(DB_MOBILE_TEST_JOBS))
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/db_mobile/run_db_mobile_tests.aln --jobs $(strip $(DB_MOBILE_TEST_JOBS))
 
 # Run the audio_rt suites and Lean gate in tests/audio_rt/ (docs/designs/audio/alien-audio-dsp-design.md). Without lean the
 # Lean proofs are skipped with a [SKIP] line; make verify-audio-rt fails closed instead.
@@ -4410,7 +4410,7 @@ VAULT_LEAN_FILES := bench/verify/vault/OsVaultExtracted.lean bench/verify/vault/
 # Run AlienKey Vault tests (Lean-free fast path: witnesses, ABI/policy codecs, 44 mutants, 0 B modularity).
 test-os-vault: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify tests/run_os_vault_access_test.aln; \
 	build/alien-run --lib-dir lib tests/os/run_os_vault_store_test.aln; \
 	build/alien-run --lib-dir lib tests/os/run_os_vault_broker_test.aln; \
 	build/alien-run --lib-dir lib tests/os/run_os_vault_integrations_test.aln; \
@@ -4426,7 +4426,7 @@ verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien
 	for req in $(VAULT_LEAN_FILES); do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify tests/run_os_vault_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/os/run_os_vault_store_test.aln; \
 	build/alien-run --lib-dir lib tests/os/run_os_vault_broker_test.aln; \
 	build/alien-run --lib-dir lib tests/os/run_os_vault_integrations_test.aln; \
@@ -4846,7 +4846,7 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 # Re-extract disposable production faults and check both the original proof and a concrete refutation.
 .PHONY: verify-crypto-mutants
 verify-crypto-mutants: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib bench/verify/crypto/test-crypto-mutants.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/crypto/test-crypto-mutants.aln
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
 #   1. All bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)

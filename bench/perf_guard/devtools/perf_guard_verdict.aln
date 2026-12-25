@@ -1,0 +1,9 @@
+;;; bench/perf_guard/devtools/perf_guard_verdict.aln -- `median` for the frozen browser_rt.aln workload.
+;;; browser_rt.aln is sha256-pinned in budgets.json and imports this name; the full module is
+;;; tools/scripts/perf_guard_verdict.aln, which is not on the workload's module path.
+(module devtools.perf_guard_verdict
+  (import str :as s)
+  (export median)
+  ;; Lower-middle median of an integer list, or -1 when empty (same result as perf_guard_verdict/median).
+  (def median ((xs (list i64))) -> int
+    (if (null xs) -1 (nth (fx/ (fx- (len xs) 1) 2) (s/sort-ints xs)))))

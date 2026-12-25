@@ -1914,7 +1914,8 @@
       (vec repo need-cd "alien-s-atomics" (xrt-aln-script repo "tests/alien_s/run_alien_s_s2_atomics_test.aln" nil) env-s))
     (xrt-cmd-job "alien-s-num-selftest" "" (xrt-aln-script repo "tests/alien_s/run_alien_s_num_selftest.aln" (list "--use-compiler" "build/alien-compiler"))
       env-s wd nil)
-    (xrt-cmd-job "alien-s-lean-extract" "" (xrt-aln-script repo "tests/alien_s/run_alien_s_lean_extract_test.aln" nil)
+    (xrt-cmd-job "alien-s-lean-extract" "" (list (sh/path-join repo "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/verify"
+                                            "tests/alien_s/run_alien_s_lean_extract_test.aln")
       env-s wd 1200)
     (xrt-mk-job 'temp-cmd "air-selftest" ""
       (vec repo need-cd "air-st" (xrt-aln-script repo "tests/air/run_air_selftest.aln" nil) env-s))

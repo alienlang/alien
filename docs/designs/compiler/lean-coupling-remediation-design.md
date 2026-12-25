@@ -299,7 +299,7 @@ Lean or of the expected answer. Never ship any mutant.
 ### Gate Protocol
 
 Extend [check-lean-extraction.aln](../../../bench/verify/check-lean-extraction.aln) and reuse
-[verify_mutants.aln](../../../lib/verify_mutants.aln) with its guard. Generate a source-side
+[verify_mutants.aln](../../../bench/verify/verify_mutants.aln) with its guard. Generate a source-side
 inventory from parsed exports, security-sensitive private decisions, constants, macro-expanded
 callees and actual entry points. Compare it with a separately reviewed coverage contract and
 resolved generated definitions, proof statements and killer IDs. Every export must be covered

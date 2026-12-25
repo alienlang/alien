@@ -559,7 +559,7 @@
 ;; Runs the Wave A Package 17 live Lean 4 semantic-mutation gate for MediaExtracted under a 600-second
 ;; limit. A missing Lean or alien-lean is one visible skip. Returns (failures skips).
 (def- run-lean-mutants () -> (list i64) (!io !fs-ro !exec)
-  (let* ((r (sh/exec-timeout 600 nil (list (alien-run) "--lib-dir" "lib" "tests/media/media_lean_mutants_test.aln") ""))
+  (let* ((r (sh/exec-timeout 600 nil (list (alien-run) "--lib-dir" "lib" "--lib-dir" "bench/verify" "tests/media/media_lean_mutants_test.aln") ""))
          (rec (terminal-record (at r 1))))
     (show (at r 1) (at r 2))
     (if (and (= (at r 0) 0) (or (equal rec "MEDIA_LEAN_MUTANTS_OK") (fx= (string-find rec "[SKIP] MEDIA lean mutants: " 0) 0)))

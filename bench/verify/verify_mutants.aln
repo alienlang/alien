@@ -1,4 +1,4 @@
-;;; lib/verify_mutants.aln -- Reusable Pure-Alien Lean 4 Extracted-Proof Mutation Engine
+;;; bench/verify/verify_mutants.aln -- Reusable Pure-Alien Lean 4 Extracted-Proof Mutation Engine
 ;;; Usage: (import verify_mutants :as vm)
 
 (module verify_mutants

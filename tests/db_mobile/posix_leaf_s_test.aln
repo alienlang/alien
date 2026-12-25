@@ -2493,7 +2493,7 @@
              (progn (print-err (cat "[FAIL] posix_leaf_s_test: " (str bad) " check(s) failed")) 1)))))))
 
 ;; Entry point: Linux hosts only (Apple slices are compile-audited by c_core_test's 7-target leaf check); prints the
-;; result code last, as lib/devtools/suite_runner.aln requires of script suites.
+;; result code last, as tools/scripts/suite_runner.aln requires of script suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((rc (gate-rc)))
     (print rc)

@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/db_mobile_lean_mutants_suite.aln -- Live semantic mutants of the seven modules behind DbMobileExtracted.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/db tests/db_mobile/db_mobile_lean_mutants_suite.aln [--lean FILE]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/db tests/db_mobile/db_mobile_lean_mutants_suite.aln [--lean FILE]
 ;;;        [--require-lean] [--jobs N] [--only ID,...]
 ;;; run_db_mobile_tests.aln starts it as a separate job. Both AlienDB families share the gate in tests/db, so that directory
 ;;; must be on the module path (lean_mutant_helpers.aln). Witnesses refute statements frozen in DbMobileExtractedContract.txt over definitions

@@ -3038,7 +3038,7 @@ The [`lib/`](../lib/README.md) opt-in package tier contains **1,000+ top-level `
 - **Search, time-series & sketches**: BM25, HNSW, FST/FM-index automata, TSDB/PromQL, HyperLogLog/CMS/DDSketch.
 - **Scientific computing, optimization & classical ML**: automatic differentiation (`num.autodiff`, `num.autodiff_rev`, `num.autodiff_vec`), nonlinear least squares (`num.nlsq`), Kalman filters, timeseries, FFT, statistics, dense/sparse linear algebra, ODE/interpolation/quadrature, L-BFGS/CG/Nelder-Mead/LP simplex, MILP, SAT, flow/min-cost-flow, Hungarian assignment, GBDT/trees/k-means/KD-tree.
 - **Cryptography, PKI & distributed systems**: AEAD, Curve25519/Ed25519, ML-KEM/ML-DSA, PKI/X.509/OpenSSH, `SecretBuf`, CRDTs, Raft.
-- **Storage, runtimes & developer tools**: Parquet, Arrow, SQLite, Git, WebAssembly, LSP, property testing (`devtools.prop`), profiling (`devtools.prof`), sanitizer probing (`san_probe`), and scripting (`{str,sjson,cli,sh,bench,testkit,devtools.suite_runner}`).
+- **Storage, runtimes & developer tools**: Parquet, Arrow, SQLite, Git, WebAssembly, LSP, property testing (`devtools.prop`), profiling (`devtools.prof`), sanitizer probing (`san_probe`), and scripting (`{str,sjson,cli,sh,bench,testkit,suite_runner}`).
 
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
@@ -3584,7 +3584,7 @@ power-of-two doubling (or bounded ratio-guided projection `<= lim` on exact-end 
 
 ### Scripting Extensions
 
-See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide (`str`, `sjson`, `cli`, `sh`, `bench`, `testkit`, `devtools.suite_runner`, `san_probe`, `devtools.prof`).
+See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide (`str`, `sjson`, `cli`, `sh`, `bench`, `testkit`, `suite_runner` (in `tools/scripts/`), `san_probe`, `devtools.prof`).
 
 - **`str`:**
   - **File:** [`lib/str.aln`](../lib/str.aln)
@@ -3610,8 +3610,8 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
   - **File:** [`lib/testkit.aln`](../lib/testkit.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec !try`
   - **Key Exports & Role:** Zero-fork assembly freshness checks (`check-assembled`: `!fs-ro !try`), backend entrypoint mapping & compilation (`backend-entry`: pure, `compile-aln`: `!exec`), `[SKIP]` log extraction (`skip-scan`, `skip-tools`), structured test assertions (`expect-eq`, `expect-contains`, `expect-rc`), and fail-closed exits and skips (`fail!`, `finish!`, `skip!`, `skip-suite!` with its `[SKIP-SUITE]` sentinel, `fail-lines`, `has-skip-suite`, `has-output-line`).
-- **`devtools.suite_runner`:**
-  - **File:** [`lib/devtools/suite_runner.aln`](../lib/devtools/suite_runner.aln)
+- **`suite_runner`:**
+  - **File:** [`tools/scripts/suite_runner.aln`](../tools/scripts/suite_runner.aln). Repository tool, not a library module: add `--lib-dir tools/scripts`.
   - **Capabilities (max):** `pure` + `!io !fs !fs-ro !exec !actors !try` (imports `sh` and `testkit`, so importers need `sh`'s capabilities and cannot use `--strict-types`)
   - **Key Exports & Role:** Parallel fail-closed runner for `*_test.aln` directories (`run-suite-dir` / `run-wasm-suite-dir`): runs shebang scripts via `build/alien-run` and other suites in isolated temp dirs with allowlisted flags (`suite-flags-ok-p`, 300 s `timeout` cap or explicit `[SKIP]`).
   - **Checks & Summaries:** `suite-check-output`, `wasm-check-output` (Node `>= 20` WASI runner requiring `__ALIEN_WASM_DONE__:0` and fixnum `0`), `suite-skip-lines`, `suite-summary-line` (`PASSED-WITH-SKIPS`), `suite-script-p`, and `dispatch-self-check-p`.

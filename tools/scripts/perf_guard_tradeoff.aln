@@ -1,8 +1,8 @@
-;;; lib/devtools/perf_guard_tradeoff.aln -- Rational Non-Pareto Tradeoff policy, 966-ID classifier, and trailer gate.
+;;; tools/scripts/perf_guard_tradeoff.aln -- Rational Non-Pareto Tradeoff policy, 966-ID classifier, and trailer gate.
 ;;;
 ;;; Pure, zero-I/O shared module imported by both tools/scripts/check_pre_push.aln and
 ;;; tools/scripts/perf_guard/tradeoff_score.aln (single source of truth for docs/TRADEOFF-FRAMEWORK.md v1).
-(module devtools.perf_guard_tradeoff
+(module perf_guard_tradeoff
   (export f64-ok-p f64-ge f64-le f64-abs f64-max f64-min f64-ln f64-log-ratio f64-exp vec->list
           fmt-f64-2 fmt-f64-3 fmt-f64-exact parse-nonneg-i64 parse-dec-f64 format-subject
           policy-from-text policy-valid-p diff-tradeoff-policies policy-change-matches-p

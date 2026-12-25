@@ -304,7 +304,7 @@
       "alien-fmt --check|-i -- <file>" "alien-fmt")
     (make-OpSpec "mutate" "verify" "Run Lean mutation testing in trusted local mode (opt-in ALIEN_MCP_ALLOW_RUN=1; Lean & transitive imports run with local user perms)."
       "{\"manifest_path\":\"str\",\"jobs\":\"int=2\",\"only\":\"str?\",\"timeout\":\"int=180\"}"
-      "alien-run tools/scripts/check_mutations.aln --manifest <m> --lean <lean> --json" "alien-run,lean")
+      "alien-run --lib-dir lib --lib-dir bench/verify tools/scripts/check_mutations.aln --manifest <m> --lean <lean> --json" "alien-run,lean")
     (make-OpSpec "prop" "verify" "Run stdlib shrinking property tester (tools/scripts/alien-prop.aln --json)."
       "{\"suite\":\"str[]?\",\"prop\":\"str?\",\"seed\":\"int?\",\"trials\":\"int?\",\"list\":\"bool=false\",\"self_test\":\"bool=false\",\"timeout\":\"int=90\"}"
       "alien-run tools/scripts/alien-prop.aln --json" "alien-run")
@@ -705,6 +705,11 @@
 ;; Appends --lib-dir <lib> when lib directory is configured.
 (def- with-lib ((argv (list str)) (env Env)) -> (list str)
   (add-opt-flag argv "--lib-dir" (Env-lib env)))
+
+;; Module roots for check_mutations.aln: the library root plus bench/verify (home of verify_mutants.aln).
+(def- with-mutate-libs ((argv (list str)) (env Env)) -> (list str)
+  (if (= (len (Env-repo env)) 0) (with-lib argv env)
+    (add-opt-flag (with-lib argv env) "--lib-dir" (sh/path-join (Env-repo env) "bench/verify"))))
 
 ;; Builds argv for check op, rejecting conflicting strict_types + no_typecheck.
 (def- argv-check ((env Env) (args any) (src str)) -> (pair bool any)
@@ -1109,7 +1114,7 @@
             (if (not (null err)) err (check-mutant-clauses env src-dirs (cdr fs)))))
          (t (check-mutant-clauses env src-dirs (cdr fs))))))))
 
-;; Validates one mutant entry across all 4 lib/verify_mutants.aln syntaxes.
+;; Validates one mutant entry across all 4 bench/verify/verify_mutants.aln syntaxes.
 (def- check-one-mutant ((env Env) (src-dirs (pair str str)) (m any)) -> (? str) (!fs-ro !exec !try)
   (cond
     ((not (pairp m)) "invalid mutant entry")
@@ -1224,7 +1229,7 @@
                            ((< j0 1) 1)
                            ((> j0 16) 16)
                            (t j0)))
-                       (a0 (with-lib (list (Env-run-bin env)) env))
+                       (a0 (with-mutate-libs (list (Env-run-bin env)) env))
                        (a1 (append a0 (list scr "--manifest" (cdr mp-ok) "--jobs" (str jn) "--lean" (Env-lean env) "--json"))))
                   (cons t (add-opt-flag a1 "--only" (cdr or_)))))))))))))
 
@@ -1307,7 +1312,7 @@
     (let ((r (xa-try (lambda () (sh/abs-path p)))))
       (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (str (at r 1)) ""))))
 
-;; Scans ver from pos for exact "version 4.36.0" terminated by comma, space, CR/LF, or end (matching lib/verify_mutants.aln).
+;; Scans ver from pos for exact "version 4.36.0" terminated by comma, space, CR/LF, or end (matching bench/verify/verify_mutants.aln).
 (def- exact-lean-436-scan ((ver str) (pos i64)) -> bool
   (let* ((pat "version 4.36.0")
          (idx (string-find ver pat pos)))

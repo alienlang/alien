@@ -306,9 +306,9 @@
                 ((canon-inside-p cd1 cr) (progn (xa-try (lambda () -> any (sh/rm-rf cd1))) ""))
                 (t cd1)))))))))
 
-;; Stages bisect_perf_guard.aln, check_perf_guard.aln, perf_guard/, and SHA-256-verified vendored AWFY +
-;; mini_alien.aln files strictly outside the moving checkout so bisecting across pre-v3.0.9/e1411eb61 commits
-;; preserves exact frozen inputs.
+;; Stages bisect_perf_guard.aln, check_perf_guard.aln, perf_guard_{tradeoff,verdict}.aln, perf_guard/, and
+;; SHA-256-verified vendored AWFY + mini_alien.aln files strictly outside the moving checkout so bisecting across
+;; pre-v3.0.9/e1411eb61 commits preserves exact frozen inputs.
 (def- stage-driver-scripts () -> str (!io !fs-ro !fs !exec !try)
   (let* ((root (or (sh/cwd) "."))
          (sdir (mk-out-of-tree-stage-dir root)))
@@ -316,6 +316,8 @@
       ""
       (let* ((r (sh/exec-cmd (list "cp" "-R" "tools/scripts/bisect_perf_guard.aln"
                                    "tools/scripts/check_perf_guard.aln"
+                                   "tools/scripts/perf_guard_tradeoff.aln"
+                                   "tools/scripts/perf_guard_verdict.aln"
                                    "tools/scripts/perf_guard" sdir) ""))
              (pw (load-pinned-workloads))
              (aw-ok (if (and (fx= (at r 0) 0) (vecp pw))

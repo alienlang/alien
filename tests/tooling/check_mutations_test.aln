@@ -1,8 +1,8 @@
 ;;; tests/tooling/check_mutations_test.aln -- Unit, CLI, Lean 4 end-to-end & O1/O2/GC64K parity tests
-;;; for lib/verify_mutants.aln and tools/scripts/check_mutations.aln.
+;;; for bench/verify/verify_mutants.aln and tools/scripts/check_mutations.aln.
 ;;; Run via:
-;;;   ./build/alien --lib-dir lib --file tests/tooling/check_mutations_test.aln --run main
-;;;   ./build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/tooling/check_mutations_test.aln --run pure-main
+;;;   ./build/alien --lib-dir lib --lib-dir bench/verify --file tests/tooling/check_mutations_test.aln --run main
+;;;   ./build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir bench/verify --file tests/tooling/check_mutations_test.aln --run pure-main
 
 (import sh :as sh)
 (import str :as s)
@@ -979,7 +979,7 @@
 ;; vacuous & syntax-broken Refute.lean relevance rejection (Sol H3/M1), and kill snippet preservation (Sol L1).
 (def- run-lean-live-tests ((dir str) (arun str) (cli str) (st (pair (list str) i64)))
     -> (pair (list str) i64) (!io !fs !exec !actors !try)
-  (let* ((r-st (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--self-test") ""))
+  (let* ((r-st (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--self-test") ""))
          (st (chk "CLI --self-test passes on real Lean 4"
                (and (fx= (at r-st 0) 0) (s/contains (at r-st 1) "[PASS] check_mutations --self-test")) st))
          (dsrc (sh/path-join dir "dep.aln"))
@@ -999,9 +999,9 @@
                    "    (\"M_DEP\" \"dep.aln\" \"main_dep_5\" \"(+ x 10)\" \"(+ x 99)\")\n"
                    "    (\"M_DROP\" \"main_dep_5\" \"((x i64)) -> i64\" \"(x)\")\n"
                    "    (\"M_SURV\" \"main_dep_5\" \"(+ x 1)\" \"(+ 1 x)\"))))\n") 420))
-         (r-dep (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" mman "--only" "M_DEP" "--jobs" "2" "--json") ""))
-         (r-drop (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" mman "--only" "M_DROP" "--jobs" "2" "--json") ""))
-         (r-all (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" mman "--jobs" "2" "--json") ""))
+         (r-dep (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" mman "--only" "M_DEP" "--jobs" "2" "--json") ""))
+         (r-drop (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" mman "--only" "M_DROP" "--jobs" "2" "--json") ""))
+         (r-all (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" mman "--jobs" "2" "--json") ""))
          (j-dep (j/decode (s/trim (at r-dep 1))))
          (j-drop (j/decode (s/trim (at r-drop 1))))
          (j-all (j/decode (s/trim (at r-all 1))))
@@ -1085,18 +1085,18 @@
          (cli "tools/scripts/check_mutations.aln"))
     (sh/with-temp-dir "cm-test"
       (lambda ((dir str))
-        (let* ((r-h (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--help") ""))
-               (r-hb (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--help" "--bogus") ""))
-               (r-mj (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "--json") ""))
-               (r-oj (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "a.sexp" "--only" "--json") ""))
-               (r-dup0 (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "" "--manifest" "x.sexp" "--json") ""))
-               (r-dup1 (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "" "--self-test" "--json") ""))
-               (r-hbj (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--bogus" "--json") ""))
-               (r-c1 (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "a.sexp" "--self-test" "--json") ""))
-               (r-c2 (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "a.sexp" "--manifest" "b.sexp") ""))
+        (let* ((r-h (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--help") ""))
+               (r-hb (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--help" "--bogus") ""))
+               (r-mj (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" "--json") ""))
+               (r-oj (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" "a.sexp" "--only" "--json") ""))
+               (r-dup0 (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" "" "--manifest" "x.sexp" "--json") ""))
+               (r-dup1 (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" "" "--self-test" "--json") ""))
+               (r-hbj (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--bogus" "--json") ""))
+               (r-c1 (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" "a.sexp" "--self-test" "--json") ""))
+               (r-c2 (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" "a.sexp" "--manifest" "b.sexp") ""))
                (bad-m (sh/path-join dir "bad.sexp"))
                (_ (sh/write-atomic bad-m "(suite . 42)\n" 420))
-               (r-jerr (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" bad-m "--json") ""))
+               (r-jerr (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "bench/verify" cli "--manifest" bad-m "--json") ""))
                (j-mj (j/decode (s/trim (at r-mj 1))))
                (j-oj (j/decode (s/trim (at r-oj 1))))
                (j-dup0 (j/decode (s/trim (at r-dup0 1))))
@@ -1119,8 +1119,8 @@
                            st)))
                    (b1 (sh/path-join dir "t_o1"))
                    (b2 (sh/path-join dir "t_o2"))
-                   (c1 (sh/exec-cmd (list alien "-O1" "--lib-dir" "lib" "--file" "tests/tooling/check_mutations_test.aln" "--bin" b1) ""))
-                   (c2 (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" "tests/tooling/check_mutations_test.aln" "--bin" b2) ""))
+                   (c1 (sh/exec-cmd (list alien "-O1" "--lib-dir" "lib" "--lib-dir" "bench/verify" "--file" "tests/tooling/check_mutations_test.aln" "--bin" b1) ""))
+                   (c2 (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--lib-dir" "bench/verify" "--file" "tests/tooling/check_mutations_test.aln" "--bin" b2) ""))
                    (ro1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "--call" "pure-main") "") (vec 1 "" "o1 compile failed")))
                    (ro2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--call" "pure-main") "") (vec 1 "" "o2 compile failed")))
                    (rgc1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "--gc-size" "65536" "--call" "pure-main") "") (vec 1 "" "gc64k o1 failed")))

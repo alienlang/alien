@@ -1,8 +1,8 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; Real-production mutant testing for the Zstd Lean 4.36.0 formal verification suite.
 ;;; Delegates positive control, fail-closed unique mutation, macro expansion, alien-lean
 ;;; extraction, mutated .olean compilation, target-pinned diagnostic verification, and
-;;; parallel worker dispatch to lib/verify_mutants.aln across both extracted proof modules
+;;; parallel worker dispatch to bench/verify/verify_mutants.aln across both extracted proof modules
 ;;; (`ZstdFseExtracted` / `ZstdFseHuffProof.lean` and `ZstdFrameExtracted` /
 ;;; `ZstdSeqFrameProof.lean`) (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`, `--quiet`).
 ;;; Clean-room pattern inspired by anthropics/rattle

@@ -1,6 +1,6 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; tests/db/db_lean_mutants_test.aln -- Live semantic mutants of the eleven lib/db modules behind AlienDbExtracted.
-;;; Usage: build/alien-run --lib-dir lib tests/db/db_lean_mutants_test.aln [--lean FILE] [--require-lean] [--jobs N]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/db/db_lean_mutants_test.aln [--lean FILE] [--require-lean] [--jobs N]
 ;;;        [--only ID,...]
 ;;; At least one case per extracted root. See lean_mutant_helpers.aln for the gate; witnesses refute the statements frozen
 ;;; in bench/verify/db/AlienDbExtractedContract.txt over definitions regenerated from the edited production source.
@@ -250,4 +250,7 @@
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (lm/run-suite (db-suite) (cdr (sys-argv))))
+  (let ((args (cdr (sys-argv))))
+    (if (equal args (list "--help"))
+      (progn (print "Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/db/db_lean_mutants_test.aln [--lean FILE] [--require-lean] [--jobs N] [--only ID,...]") 0)
+      (lm/run-suite (db-suite) args))))

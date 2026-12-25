@@ -1,6 +1,6 @@
-#!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir tests/alien_s
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s
 ;;; tests/os/vault_lean_mutants_test.aln -- Live semantic mutants of the six production modules behind the vault proofs.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/alien_s tests/os/vault_lean_mutants_test.aln [--lean FILE]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s tests/os/vault_lean_mutants_test.aln [--lean FILE]
 ;;;        [--jobs N] [--only ID,...] [--require-lean]
 ;;; Every generated root and helper of OsVault{,V2,Pq,Ext,Sm,V2Sm}Extracted has at least one fault in its production
 ;;; `.aln` source. The gate (tests/alien_s/lean_mutant_gate.aln) counts a fault as killed only when the kernel refutes the

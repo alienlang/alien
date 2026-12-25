@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; tools/scripts/check_mutations.aln -- Generic Lean 4 extracted-proof mutation testing CLI
 ;;; Usage:
 ;;;   check_mutations.aln --manifest <spec.sexp> [--jobs N] [--json] [--only <id1,id2>] [--lean <path>]
@@ -51,7 +51,7 @@
 (def- st-check ((label str) (ok bool)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] self-test: " label)) 1)))
 
-;; Verify pure helpers in lib/verify_mutants (replace-unique, versions, spans, diagnostics, manifests).
+;; Verify pure helpers in verify_mutants (replace-unique, versions, spans, diagnostics, manifests).
 (def- self-test-pure () -> i64 !io
   (let* ((f0 0)
          (f1 (fx+ f0 (bind ((ok0 bool) (_s0 str)) (vm/replace-unique "abc" "z" "q") (st-check "replace-unique 0 hits" (not ok0)))))

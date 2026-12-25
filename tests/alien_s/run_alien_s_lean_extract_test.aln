@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; tests/alien_s/run_alien_s_lean_extract_test.aln
 ;;; End-to-end CLI and conformance test suite for `build/alien --lean --alien-s`
 ;;; and `build/alien-lean --alien-s`:
@@ -485,7 +485,7 @@
 
 ;; Test 8: Every live mutant of the four extracted modules is refuted by the Lean kernel. Command of the full suite.
 (def- mutant-suite-argv ((o g/GateOpts) (lean-bin (? str))) -> (list str)
-  (append (list "./build/alien-run" "--lib-dir" "lib" "tests/alien_s/alien_s_lean_mutants_test.aln"
+  (append (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" "tests/alien_s/alien_s_lean_mutants_test.aln"
                 "--jobs" (str (vm/RunOpts-jobs (g/GateOpts-run o))))
           (append (if (null lean-bin) nil (list "--lean" lean-bin)) (if (g/GateOpts-required o) (list "--require-lean") nil))))
 

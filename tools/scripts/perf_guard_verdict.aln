@@ -1,5 +1,5 @@
-;;; lib/devtools/perf_guard_verdict.aln -- Schema v3 budgets, two-gate verdicts, budget-diff and CAS ratcheting.
-(module devtools.perf_guard_verdict
+;;; tools/scripts/perf_guard_verdict.aln -- Schema v3 budgets, two-gate verdicts, budget-diff and CAS ratcheting.
+(module perf_guard_verdict
   (export category-names metric-cat host-metric-p mt-par-rss-p max-tol default-tol default-floor tol-of floor-of row-floor
           mul-div limit-of tighten-below delta-bp fmt-bp median row-limit budget-of profile-metrics load-budgets budgets-from-text validate-budgets emit-budgets
           build-rows make-row verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err

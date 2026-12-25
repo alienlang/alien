@@ -197,6 +197,8 @@
                                  "check_pre_push.aln with unset ALIEN_TRUSTED_* ignores fake alien-run on PATH and skips safely" f2))
                       (_cp (sh/mkdir-p (sh/path-join iso "tools/scripts")))
                       (_c1 (sh/cp-file cpp-sc (sh/path-join iso "tools/scripts/check_pre_push.aln")))
+                      (_c2 (sh/cp-file (sh/path-join root "tools/scripts/perf_guard_tradeoff.aln") (sh/path-join iso "tools/scripts/perf_guard_tradeoff.aln")))
+                      (_c3 (sh/cp-file (sh/path-join root "tools/scripts/perf_guard_verdict.aln") (sh/path-join iso "tools/scripts/perf_guard_verdict.aln")))
                       (r-ns (sh/exec-in-dir td pinned-env
                               (list run-bin "--lib-dir" lib-d (sh/path-join iso "tools/scripts/check_pre_push.aln") "--staged" "--trusted-ref" "HEAD") ""))
                       (fa (chk (and (fx= (at r-ns 0) 0) (s/contains (at r-ns 1) "[PASS] check_pre_push (--staged):")

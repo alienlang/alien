@@ -155,8 +155,8 @@ These scripting-focused modules are part of the broader **390+-module** opt-in `
   - **File:** [`lib/testkit.aln`](testkit.aln)
   - **Capabilities (max across exports):** `pure` + `!io !fs-ro !exec !try`
   - **Actual Exports & Role:** Zero-fork Makefile/assembly freshness check (`check-assembled`: `!fs-ro !try`), backend entrypoint mapping & compilation (`backend-entry` `-> (? str)`: pure, `compile-aln` `-> (tuple i64 str str)`: `!exec`), `[SKIP]` log extraction (`skip-scan`, `skip-tools`: pure), structured assertions (`expect-eq`, `expect-contains`, `expect-rc` `-> (tuple bool str str)`: pure), and fail-closed exits and skips (`fail!`, `finish!`, `skip!`, `skip-suite!`: `!io`; `fail-lines`, `has-skip-suite`, `has-output-line`: pure)
-- **`devtools.suite_runner`:**
-  - **File:** [`lib/devtools/suite_runner.aln`](devtools/suite_runner.aln)
+- **`suite_runner`:**
+  - **File:** [`tools/scripts/suite_runner.aln`](../tools/scripts/suite_runner.aln). Repository tool, not a library module: add `--lib-dir tools/scripts`.
   - **Capabilities (max across exports):** `pure` + `!io !fs !fs-ro !exec !actors !try` (imports `sh` and `testkit`, so importers need `sh`'s capabilities and cannot use `--strict-types`)
   - **Actual Exports & Role:** Parallel, fail-closed runner for a directory of `*_test.aln` suites (`run-suite-dir`): shebang script suites run with `build/alien-run`, others run `main` with the caller's allowlisted flags (capability-free only under `--caps none`), each in its own temporary directory under a 300 s limit (an explicit skip when no trusted `timeout` exists); allowlisted compiler flags (`suite-flags-ok-p`), result checks (`suite-check-output`, and `wasm-check-output` for `run-wasm-suite-dir`, which reruns the non-shebang suites as `wasm32-wasi` programs under Node), skip lines with repeats (`suite-skip-lines`) and `PASSED-WITH-SKIPS` summaries (`suite-summary-line`), and the shebang dispatch rule (`suite-script-p`, `dispatch-self-check-p`)
 - **`san_probe`:**
@@ -176,7 +176,7 @@ These scripting-focused modules are part of the broader **390+-module** opt-in `
    - `bench`: `!io !exec` (`time-cmd-reps`), `!io !fs !exec` (`run-ab-bench`).
    - `testkit`: `!fs-ro !try` (`check-assembled`), `!exec` (`compile-aln`), `!io` (`fail!`, `finish!`, `skip!`, `skip-suite!`); it imports only `str`, so a `--caps io,fs-ro,exec,try` build accepts it.
    - `san_probe`: `!fs-ro !exec` (`probe-sanitizer-cc`, `probe-sanitizer-flags`, which do their cache I/O through subprocesses, so they need neither `!fs` nor `!try`), `!io !fs-ro !exec` (`san-cc-or-skip!`); importing it also requires the capabilities `sh` declares.
-   - `devtools.suite_runner`: pure (`suite-script-p`, `suite-flags-ok-p`, `suite-check-output`, `wasm-check-output`, `suite-skip-lines`, `suite-summary-line`, `dispatch-self-check-p`) and `!io !fs !fs-ro !exec !actors !try` (`run-suite-dir`, `run-wasm-suite-dir`); it imports `sh` and `testkit`, so importers need `sh`'s capabilities, and `testkit` keeps it out of `--strict-types` builds.
+   - `suite_runner` (in `tools/scripts/`): pure (`suite-script-p`, `suite-flags-ok-p`, `suite-check-output`, `wasm-check-output`, `suite-skip-lines`, `suite-summary-line`, `dispatch-self-check-p`) and `!io !fs !fs-ro !exec !actors !try` (`run-suite-dir`, `run-wasm-suite-dir`); it imports `sh` and `testkit`, so importers need `sh`'s capabilities, and `testkit` keeps it out of `--strict-types` builds.
 
 ### Safety Notes
 
