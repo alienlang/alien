@@ -3779,7 +3779,7 @@ static void rt_gemm_f32_transb_small_m_avx512(const float *A, const float *B, fl
  * first K block (f32 outputs are not pre-zeroed). Full 32-column panels and the narrower
  * tail both use one FMA per element in ascending K order,
  * so any column partition is bit-identical. */
-static void rt_gemm_f32_tile(const float *A, const float *B, float *C,
+static __attribute__((aligned(64))) void rt_gemm_f32_tile(const float *A, const float *B, float *C,
                              int64_t M, int64_t N, int64_t K,
                              bool trans_a, bool trans_b,
                              int64_t m_start, int64_t m_end,
@@ -4178,7 +4178,7 @@ static void rt_gemm_f32_kernel_avx2(const float * __restrict__ Ablk, int64_t lda
 /* Computes C[m_start:m_end, n_start:n_end]. f32 GEMM outputs are not pre-zeroed, so the
  * tile clears only its own columns first; every element accumulates in ascending K order,
  * so any row or column partition is bit-identical. */
-static void rt_gemm_f32_tile(const float *A, const float *B, float *C,
+static __attribute__((aligned(64))) void rt_gemm_f32_tile(const float *A, const float *B, float *C,
                              int64_t M, int64_t N, int64_t K,
                              bool trans_a, bool trans_b,
                              int64_t m_start, int64_t m_end,
@@ -4378,7 +4378,7 @@ static void rt_gemm_f64_tile(const double *A, const double *B, double *C,
 #else
 /* Portable tile kernels: each element still accumulates in ascending K order. f32
  * outputs are not pre-zeroed, so the accumulating path clears only its own columns. */
-static void rt_gemm_f32_tile(const float *A, const float *B, float *C,
+static __attribute__((aligned(64))) void rt_gemm_f32_tile(const float *A, const float *B, float *C,
                              int64_t M, int64_t N, int64_t K,
                              bool trans_a, bool trans_b,
                              int64_t m_start, int64_t m_end,
@@ -12279,7 +12279,7 @@ static void rt_qgemm_q4_g32_mgt1_avx512(const RtQgemmTask *t, int64_t n0, int64_
 }
 #endif
 
-static void rt_qgemm_nrange(RtQgemmTask *t, int64_t n0, int64_t n1) {
+static __attribute__((aligned(64))) void rt_qgemm_nrange(RtQgemmTask *t, int64_t n0, int64_t n1) {
     int64_t m = t->m;
     int64_t n = t->n;
     int64_t k = t->k;

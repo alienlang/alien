@@ -210,33 +210,20 @@
 ;; O(L) KV-pool handle uniqueness and draft/target disjointness hash sets.
 (def xa-w7l-kv-src ()
   '(
-    ;; Open-addressed 4096-slot hash insert into ht at byte base off; returns 1 if inserted, 0 if dup.
-    (def- w7l_hset_ins ((ht (slice u8 mut)) (off i64) (k i64)) -> i64
+    ;; Returns 1 for an existing key; optionally inserts a missing key into this power-of-two set.
+    (def- w7l_hset_seen ((ht (slice u8 mut)) (off i64) (mask i64) (k i64) (insert i64)) -> i64
       (let* ((h0 i64 (bit-xor k (shr k 33)))
              (h1 i64 (* h0 -49064778989728563))
-             (idx i64 (bit-and (bit-xor h1 (shr h1 33)) 4095))
+             (idx i64 (bit-xor h1 (shr h1 33)))
              (step i64 0))
-        (while (< step 4096)
-          (let* ((pos i64 (bit-and (+ idx step) 4095))
-                 (cur i64 (load-u64 ht (+ off (shl pos 3)))))
+        (while (<= step mask)
+          (let* ((pos i64 (+ off (shl (bit-and (+ idx step) mask) 3)))
+                 (cur i64 (load-u64 ht pos)))
             (if (= cur 0)
-              (progn (put-u64! ht (+ off (shl pos 3)) k) (return 1)))
-            (if (= cur k) (return 0)))
-          (set! step (+ step 1)))
-        (return 0)))
-
-    ;; Open-addressed 4096-slot hash membership probe in ht at byte base off.
-    (def- w7l_hset_has ((ht (slice u8 mut)) (off i64) (k i64)) -> i64
-      (let* ((h0 i64 (bit-xor k (shr k 33)))
-             (h1 i64 (* h0 -49064778989728563))
-             (idx i64 (bit-and (bit-xor h1 (shr h1 33)) 4095))
-             (step i64 0))
-        (while (< step 4096)
-          (let ((cur i64 (load-u64 ht (+ off (shl (bit-and (+ idx step) 4095) 3)))))
-            (if (= cur 0) (return 0))
+              (progn (if (!= insert 0) (put-u64! ht pos k)) (return 0)))
             (if (= cur k) (return 1)))
           (set! step (+ step 1)))
-        (return 0)))
+        (return 1)))
 
     ;; Checks KV pool handles in tkv[0..2*nl) (and optionally dkv[0..2*nl)) for positivity, uniqueness,
     ;; and draft/target disjointness using ht (32768 B if !has_draft, 65536 B if has_draft).
@@ -245,12 +232,15 @@
                                    (ht (slice u8 mut))) -> i64
       (let ((tlen i64 (len tkv)) (dlen i64 (len dkv)) (hlen i64 (len ht)))
         (if (or (< tlen 0) (< dlen 0) (< hlen 0) (< nl 1) (> nl 512)) (return 1))
-        (let ((n2 i64 (shl nl 1))
+        (let ((n2 i64 (shl nl 1)) (cap i64 8)
               (need_h i64 (if (!= has_draft 0) 65536 32768)))
-          (if (or (u< (shr tlen 3) n2) (< hlen need_h)
-                  (and (!= has_draft 0) (u< (shr dlen 3) n2)))
+          (if (or (slice-null? tkv) (slice-null? ht) (u< (shr tlen 3) n2) (< hlen need_h)
+                  (and (!= has_draft 0) (or (slice-null? dkv) (u< (shr dlen 3) n2))))
             (return 1))
-          (let ((z i64 0) (zn i64 (if (!= has_draft 0) 8192 4096)))
+          ;; Keep the full scratch ABI, but touch only the active sets. At most 1024 keys per
+          ;; set at <= 1/4 load: 16 slots for two layers, up to 4096 for 512 layers.
+          (while (< cap (shl n2 2)) (set! cap (shl cap 1)))
+          (let ((z i64 0) (zn i64 (if (!= has_draft 0) (shl cap 1) cap)))
             (while (< z zn)
               (put-u64! ht (shl z 3) 0)
               (set! z (+ z 1))))
@@ -258,15 +248,15 @@
             (while (< i n2)
               (let ((h i64 (load-u64 tkv (shl i 3))))
                 (if (<= h 0) (return 1))
-                (if (= (call-leaf w7l_hset_ins ht 0 h) 0) (return 2)))
+                (if (!= (call-leaf w7l_hset_seen ht 0 (- cap 1) h 1) 0) (return 2)))
               (set! i (+ i 1))))
           (if (!= has_draft 0)
             (let ((i i64 0))
               (while (< i n2)
                 (let ((h i64 (load-u64 dkv (shl i 3))))
                   (if (<= h 0) (return 1))
-                  (if (!= (call-leaf w7l_hset_has ht 0 h) 0) (return 3))
-                  (if (= (call-leaf w7l_hset_ins ht 32768 h) 0) (return 2)))
+                  (if (!= (call-leaf w7l_hset_seen ht 0 (- cap 1) h 0) 0) (return 3))
+                  (if (!= (call-leaf w7l_hset_seen ht (shl cap 3) (- cap 1) h 1) 0) (return 2)))
                 (set! i (+ i 1)))))
           (return 0))))))
 

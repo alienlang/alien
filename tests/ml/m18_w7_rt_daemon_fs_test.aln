@@ -662,6 +662,13 @@
       "  assert(w7rt_dist_slice_validate(1, 1, 0, 0, 0x1000, 0x2000, 16, 16, 2, 4, (uint8_t *)dp, 16) == 1 && dp[0] == 0x1008 && dp[1] == 0x2008);"
       "  uint64_t sa[3]; assert(w7rt_slot_alloc_plan(8, 3, 1024, 1, 0, 0, 0, 0, 0, (uint8_t *)sa, 24) == 1 && sa[0] == 6 && (sa[2] & 1) == 1);"
       "  assert(w7rt_slot_alloc_plan(0, INT64_MAX, 1024, 0, 0, 0, 0, 0, 0, (uint8_t *)sa, 24) == -3);"
+      "  /* Reuse poisoned output: host arena, empty, CUDA DLPack and odd half must each define all words. */"
+      "  memset(sa, 0xff, sizeof(sa));"
+      "  assert(w7rt_slot_alloc_plan(0, 8, 32, 0, 1, 0, 32, 1, 32, (uint8_t *)sa, 24) == 1 && sa[0] == 32 && sa[1] == 32 && sa[2] == 4);"
+      "  assert(w7rt_slot_alloc_plan(0, 0, 32, 0, 1, 0, 0, 1, 0, (uint8_t *)sa, 24) == 1 && !sa[0] && sa[1] == 1 && !sa[2]);"
+      "  assert(w7rt_slot_alloc_plan(7, 4, 32, 1, 1, 7, 8, 1, 8, (uint8_t *)sa, 24) == 1 && sa[0] == 8 && !sa[1] && sa[2] == 2);"
+      "  assert(w7rt_slot_alloc_plan(7, 3, 32, 1, 1, 7, 6, 1, 6, (uint8_t *)sa, 24) == 1 && sa[0] == 6 && sa[1] == 6 && sa[2] == 1);"
+      "  assert(w7rt_slot_alloc_plan(7, 3, 32, 0, 1, 7, 6, 1, 7, (uint8_t *)sa, 24) == 1 && sa[0] == 6 && sa[1] == 6 && !sa[2]);"
       "}")
     "\n"))
 

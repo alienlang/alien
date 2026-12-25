@@ -3157,9 +3157,9 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
     int64_t spec = w6e_op_ref_spec((int64_t)op->kind);
     if (spec != 0) {
         uint32_t req = (uint32_t)(spec & 0xFF), opt = (uint32_t)((spec >> 8) & 0xFF), ro = (uint32_t)((spec >> 16) & 0xFF);
-        for (int r = 0; r < 8; ++r) {
-            uint32_t bit = 1u << r;
-            if ((req & bit) || ((opt & bit) && op->refs[r].kind != REF_NONE)) {
+        for (uint32_t refs = req | opt; refs; refs &= refs - 1) {
+            int r = __builtin_ctz(refs); uint32_t bit = 1u << r;
+            if ((req & bit) || op->refs[r].kind != REF_NONE) {
                 s[r] = P_SL(r);
                 if (op->kind == POP_PAGED_ATTN_APPEND) {
                     if (!s[r] || s[r]->is_cuda) return E_ERR("BAD_HANDLE", "invalid CPU decode ref");
@@ -3840,14 +3840,16 @@ static bool rt_plan_cg_prepare_input(RtState *st, RtCompiledPlan *pl, int i, con
            st->cu.cuMemcpyDtoDAsync_v2(pl->cg_in_bufs[i].dev_ptr, in_s->dev_ptr, in_s->nbytes, st->cu.stream) == CUDA_SUCCESS;
 }
 
-/* Validates resident handles, KV pool geometry/disjointness, and allocates pl->kv_undo before any PAGED_ATTN_APPEND executes. */
+/* Check handles, KV shapes and overlap; reserve undo space before append. */
 static bool rt_plan_kv_preflight(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_slots,
-                                 uint64_t *paged_slots, int *fail_at, char *ec, char *eb, size_t esz) {
+                                 RtPlanScratch *ps, int *fail_at, char *ec, char *eb, size_t esz) {
     if (!pl->has_paged_append) return true;
     if (!rt_plan_ref_handles_live(st, pl)) { *fail_at = 0; return rt_op_errf(ec, eb, esz, "ERR_STALE_HANDLE", "invalid resident decode handle"); }
     size_t io_sz = 4160u + (size_t)pl->n_inputs * 4u;
-    uint8_t *io = (uint8_t *)malloc(io_sz);
-    if (!io) { *fail_at = 0; return rt_op_errf(ec, eb, esz, "OOM", "kv preflight alloc failed"); }
+    /* Reply scratch: [donate bits][paged bits][indices].
+     * Donation clears the expired header, not the paged bits. */
+    _Static_assert(sizeof(ps->out_buf) >= 8192u + RT_PLAN_MAX_IO * 4u, "KV preflight scratch");
+    uint8_t *io = (uint8_t *)ps->out_buf + 4096u - 64u;
     int64_t hdr[8] = { pl->n_ops, pl->n_inputs, pl->kv_undo ? 1 : 0, (int64_t)sizeof(RtPlanKvUndo), 0, 0, 0, 0 };
     memcpy(io, hdr, 64);
     for (int i = 0; i < pl->n_inputs; ++i) {
@@ -3857,8 +3859,6 @@ static bool rt_plan_kv_preflight(RtState *st, RtCompiledPlan *pl, RtSlot *const 
     int64_t rc = w6e_pl_kv_preflight_direct(pl->ops, (W6I)pl->n_ops * (W6I)sizeof(RtPlanOp),
                                             st->slots, (W6I)sizeof(st->slots), io, (W6I)io_sz);
     memcpy(hdr, io, 64);
-    if (paged_slots) memcpy(paged_slots, io + 64u, 4096u);
-    free(io);
     if (rc != 1) {
         *fail_at = (int)hdr[4];
         return rc == -2 ? rt_op_errf(ec, eb, esz, "BAD_SHAPE", "paged decode pools cannot alias other layers")
@@ -3875,7 +3875,7 @@ static bool rt_plan_kv_preflight(RtState *st, RtCompiledPlan *pl, RtSlot *const 
     return true;
 }
 
-static bool rt_plan_check_donate_outs(const uint64_t *hs, int n_out, const uint64_t *donate_bits) {
+static bool rt_plan_check_donate_outs(const uint64_t *hs, int n_out, const uint8_t *donate_bits) {
     int32_t sl[RT_PLAN_MAX_IO];
     for (int j = 0; j < n_out; ++j) sl[j] = (int32_t)rt_handle_slot(hs[j]);
     return w6v_donate_check_outputs(sl, (int64_t)n_out * 4, donate_bits, 4096, n_out) == 1;
@@ -3916,7 +3916,7 @@ static inline void rt_plan_free_hs(RtState *st, const uint64_t *hs, int64_t n) {
 
 /* Frees the donated inputs, or the outputs if one aliases them. */
 static bool rt_plan_commit_donates(RtState *st, const uint64_t *out_hs, int n_out,
-                                   uint64_t nd, const int *donate_slots, const uint64_t *donate_bits) {
+                                   uint64_t nd, const int *donate_slots, const uint8_t *donate_bits) {
     if (!nd) return true;
     if (!rt_plan_check_donate_outs(out_hs, n_out, donate_bits)) {
         rt_plan_free_hs(st, out_hs, n_out);
@@ -3948,23 +3948,18 @@ RT_NOINLINE static int rt_plan_run_core(RtState *st, RtPlanScratch *ps, int fd, 
             if (in_slots[i]->is_cuda) in_slots[i]->last_use_epoch = ep;
         }
     }
-    uint64_t paged_slots[(RT_MAX_SLOTS + 63) / 64];
+    uint8_t *donate_bits = (uint8_t *)ps->out_buf;
     char errcode[64] = {0}, errbuf[256] = {0};
     int failed_at = 0;
-    if (!rt_plan_kv_preflight(st, pl, in_slots, paged_slots, &failed_at, errcode, errbuf, sizeof(errbuf)))
+    if (!rt_plan_kv_preflight(st, pl, in_slots, ps, &failed_at, errcode, errbuf, sizeof(errbuf)))
         return R_FAIL(failed_at, errcode, errbuf);
     /* The in-process library shares no stream bookkeeping across sessions: it always joins. */
     async = async && rt_plan_async_allowed(st);
     if (nd > RT_PLAN_MAX_IO) return R_FAIL(0, "ERR_PARSE", "malformed PLAN_RUN donate handles");
-    uint64_t donate_bits[2 * ((RT_MAX_SLOTS + 63) / 64)];
     int *donate_slots = ps->run_donate_slots;
     if (nd) {
         const uint64_t *don_hs = hs + ni;
-        W6I db_len = 4096;
-        if (pl->has_paged_append) {
-            memcpy(donate_bits + ((RT_MAX_SLOTS + 63) / 64), paged_slots, sizeof(paged_slots));
-            db_len = 8192;
-        }
+        W6I db_len = pl->has_paged_append ? 8192 : 4096;
         int64_t drc = w6v_resolve_don_bits(don_hs, (W6I)nd * 8, st->slots, (W6I)sizeof(st->slots), donate_bits, db_len);
         if (drc != 1)
             return R_FAIL(0, drc == -1 ? "ERR_STALE_HANDLE" : "ERR_INVALID_ARG",

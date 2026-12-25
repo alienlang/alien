@@ -1228,14 +1228,17 @@
         (let ((nb i64 (* numel es)))
           (if (< nb 0) (return -3))
           (if (or (< max_slot_bytes 0) (> nb max_slot_bytes) (> nb 68719476736)) (return -4))
-          (let* ((odd i64 (if (and (!= is_cuda 0) (or (= dt 7) (= dt 8)) (!= (bit-and numel 1) 0)) 1 0))
-                 (use_dlp i64 (if (and (!= is_cuda 0) (!= dlp_armed 0) (> nb 0) (= odd 0)
-                                       (= dt dlp_dt) (= nb dlp_bytes)) 1 0))
-                 (use_ar i64 (if (and (= is_cuda 0) (!= arena_has 0) (> nb 0) (= nb arena_bytes)) 1 0))
-                 (ab i64 (if (!= use_dlp 0) 0 (if (> nb 0) nb 1))))
-            (put-u64! out 0 nb)
-            (put-u64! out 8 ab)
-            (put-u64! out 16 (bit-or odd (bit-or (shl use_dlp 1) (shl use_ar 2))))
+          ;; Host temporaries never need CUDA half padding or DLPack output negotiation.
+          (put-u64! out 0 nb)
+          (let ((ab i64 (if (> nb 0) nb 1)))
+            (if (= is_cuda 0)
+              (progn
+                (put-u64! out 8 ab)
+                (put-u64! out 16 (if (and (!= arena_has 0) (> nb 0) (= nb arena_bytes)) 4 0)))
+              (let* ((odd i64 (if (or (= dt 7) (= dt 8)) (bit-and numel 1) 0))
+                     (dlp i64 (if (and (!= dlp_armed 0) (> nb 0) (= odd 0) (= dt dlp_dt) (= nb dlp_bytes)) 1 0)))
+                (put-u64! out 8 (if (!= dlp 0) 0 ab))
+                (put-u64! out 16 (bit-or odd (shl dlp 1)))))
             (return 1)))))))
 
 ;; Unified control/IO/KV/pool verb argument parser (covers 18 daemon control verbs).
