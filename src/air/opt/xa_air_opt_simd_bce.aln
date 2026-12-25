@@ -2662,18 +2662,105 @@
         (t
          (xa-lvf-cse-one-bc insts (fx+ i 1) n bckeys k first-dn env (cons (xa-air-opt-subst-inst ins env) acc)))))))
 
-;; Greedily CSE up to `cap` duplicate unhoisted `v.broadcast` candidates in `vb` while keeping `peak_vec <= rem-bgt`.
-(def xa-lvf-cse-body-bc (ks (vb vec) vdefs bckeys cnt fst hkeys (cap i64) (rem-bgt i64) env)
+;; Return NEON 128-bit register weight for vector var `vn`: 1 for broadcasts or non-dual mode, 2 for dual-half vectors.
+(def- xa-lvf-var-wt (vn vdefs bckeys dual-p) -> i64
+  (if (and dual-p (not (eq (get vdefs vn) 'bc)) (not (has bckeys vn))) 2 1))
+
+;; Add one live occurrence of broadcast key `k`.
+(def- xa-lvf-bcl-inc-w (bcl k) (put bcl k (fx+ (if (has bcl k) (get bcl k) 0) 1)))
+
+;; Drop one live occurrence, removing `k` when the last one dies.
+(def- xa-lvf-bcl-dec-w (bcl k)
+  (let ((c (if (has bcl k) (get bcl k) 0)))
+    (if (fx<= c 1) (del bcl k) (put bcl k (fx- c 1)))))
+
+;; Intersect key list `ks` of map `m1` against map `m2` in O(|m1|) (bounded by `budget <= 22`, so O(1)).
+(def- xa-lvf-map-inter-w (ks m2 acc)
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (xa-lvf-map-inter-w (cdr ks) m2 (if (has m2 k) (put acc k t) acc)))))
+
+;; Update `(peak . pkeys)` when a site achieves weighted vector live count `cnt` (`<= budget`) with broadcast-key map `bcl`.
+(def- xa-lvf-peak-upd-w ((cnt i64) bcl (peak i64) pkeys)
+  (cond
+    ((fx> cnt peak) (cons cnt bcl))
+    ((and (fx= cnt peak) (fx> peak 0)) (cons peak (xa-lvf-map-inter-w (map-keys pkeys) bcl (map))))
+    (t (cons peak pkeys))))
+
+;; Add non-hoisted body vector operands of `as` into `(list live bcl wt)` without double-counting already-live vars.
+(def- xa-lvf-live-add-w (as vdefs bckeys hkeys dual-p live bcl (wt i64))
+  (if (null as) (list live bcl wt)
+    (let ((a (car as)))
+      (if (and (xa-air-opt-licm-var-p a) (has vdefs (nth 1 a))
+               (not (and (has bckeys (nth 1 a)) (has hkeys (get bckeys (nth 1 a))))))
+        (let* ((vn (nth 1 a))
+               (nw (not (has live vn)))
+               (bcl1 (if (and nw (has bckeys vn)) (xa-lvf-bcl-inc-w bcl (get bckeys vn)) bcl))
+               (wt1 (if nw (fx+ wt (xa-lvf-var-wt vn vdefs bckeys dual-p)) wt)))
+          (xa-lvf-live-add-w (cdr as) vdefs bckeys hkeys dual-p (if nw (put live vn t) live) bcl1 wt1))
+        (xa-lvf-live-add-w (cdr as) vdefs bckeys hkeys dual-p live bcl wt)))))
+
+;; Strict O(N) backward weighted vector-register liveness scan over `insts[0..i)` (`dual-p`: `2*non-bcast + bcast`),
+;; stopping early when weighted live vectors exceed `budget` (max 22 on AArch64 NEON) so `pkeys` stays O(1).
+(def xa-lvf-peak-vec-w ((insts vec) (i i64) vdefs bckeys hkeys (budget i64) dual-p live bcl (wt i64) (peak i64) pkeys)
+  (if (fx<= i 0) (cons peak pkeys)
+    (let* ((ins (vec-ref insts (fx- i 1))) (ds (xa-air-inst-dsts ins))
+           (d0 (if (and (pairp ds) (null (cdr ds))) (car ds) nil))
+           (dn (if (null d0) "" (nth 0 d0)))
+           (skip (and (not (equal dn "")) (has bckeys dn) (has hkeys (get bckeys dn)))))
+      (if skip
+        (xa-lvf-peak-vec-w insts (fx- i 1) vdefs bckeys hkeys budget dual-p live bcl wt peak pkeys)
+        (let* ((v-p (and (not (null d0)) (pairp (nth 1 d0))))
+               (dwt (if v-p (xa-lvf-var-wt dn vdefs bckeys dual-p) 0))
+               (add-d (and v-p (not (has live dn))))
+               (oc (if add-d (fx+ wt dwt) wt)))
+          (if (fx> oc budget) (cons oc (map))
+            (let* ((obcl (if (and add-d (has bckeys dn)) (xa-lvf-bcl-inc-w bcl (get bckeys dn)) bcl))
+                   (u1 (xa-lvf-peak-upd-w oc obcl peak pkeys))
+                   (rem-d (and v-p (has live dn)))
+                   (l1 (if rem-d (del live dn) live))
+                   (wt1 (if rem-d (fx- wt dwt) wt))
+                   (bcl1 (if (and rem-d (has bckeys dn)) (xa-lvf-bcl-dec-w bcl (get bckeys dn)) bcl))
+                   (ar (xa-lvf-live-add-w (xa-air-inst-args ins) vdefs bckeys hkeys dual-p l1 bcl1 wt1))
+                   (ac (nth 2 ar))
+                   ;; The low result overlaps the inputs still needed by the high instruction.
+                   (mid (if (fx= dwt 2) (fx+ ac 1) ac)))
+              (if (fx> mid budget) (cons mid (map))
+                (let ((u2 (xa-lvf-peak-upd-w mid (nth 1 ar) (car u1) (cdr u1))))
+                  (xa-lvf-peak-vec-w insts (fx- i 1) vdefs bckeys hkeys budget dual-p
+                    (nth 0 ar) (nth 1 ar) ac (car u2) (cdr u2)))))))))))
+
+;; Greedily accept up to `cap` hoist keys from `ks` in O(cap * N) = O(N) time while keeping `peak_body + nh <= budget`
+;; (`dual-p` applies exact AArch64 256-bit NEON weighting `2 * non-bcast + bcast <= budget`).
+(def xa-lvf-pick-hoist-w (ks (insts vec) vdefs bckeys fst (cap i64) (budget i64) dual-p hkeys sub hlist (nh i64) (cur-pk i64) pkeys)
+  (let ((tot (fx+ cur-pk nh)))
+    (cond
+      ((or (null ks) (fx>= nh cap) (fx> tot budget)) (list hkeys sub hlist nh))
+      ((and (fx= tot budget) (fx= (map-len pkeys) 0)) (list hkeys sub hlist nh))
+      ((and (fx= tot budget) (not (has pkeys (car ks))))
+       (xa-lvf-pick-hoist-w (cdr ks) insts vdefs bckeys fst cap budget dual-p hkeys sub hlist nh cur-pk pkeys))
+      (t
+       (let* ((k (car ks)) (hk1 (put hkeys k t)) (nh1 (fx+ nh 1))
+              (ent (get fst k)) (ins (if (pairp ent) (cdr ent) ent))
+              (dn (nth 0 (car (xa-air-inst-dsts ins))))
+              (hl1 (if (pairp ent) (cons ins (cons (car ent) hlist)) (cons ins hlist)))
+              (need-st (and (pairp (cdr ks)) (fx< nh1 cap)))
+              (st1 (if need-st (xa-lvf-peak-vec-w insts (vec-len insts) vdefs bckeys hk1 budget dual-p (map) (map) 0 0 (map)) (cons cur-pk pkeys))))
+         (xa-lvf-pick-hoist-w (cdr ks) insts vdefs bckeys fst cap budget dual-p hk1
+           (put sub k (xa-air-vop dn)) hl1 nh1 (car st1) (cdr st1)))))))
+
+;; Greedily CSE up to `cap` duplicate unhoisted `v.broadcast` candidates in `vb` under exact weighted budget `rem-bgt`.
+(def xa-lvf-cse-body-bc-w (ks (vb vec) vdefs bckeys cnt fst hkeys (cap i64) (rem-bgt i64) dual-p env)
   (if (or (null ks) (fx<= cap 0) (fx<= rem-bgt 0)) (cons vb env)
     (let ((k (car ks)))
       (if (or (has hkeys k) (fx< (get cnt k) 2) (pairp (get fst k)))
-        (xa-lvf-cse-body-bc (cdr ks) vb vdefs bckeys cnt fst hkeys cap rem-bgt env)
+        (xa-lvf-cse-body-bc-w (cdr ks) vb vdefs bckeys cnt fst hkeys cap rem-bgt dual-p env)
         (let* ((r (xa-lvf-cse-one-bc vb 0 (vec-len vb) bckeys k nil env nil))
                (cand (car r))
-               (pk (car (xa-lvf-peak-vec cand (vec-len cand) vdefs bckeys hkeys rem-bgt (map) (map) 0 (map)))))
+               (pk (car (xa-lvf-peak-vec-w cand (vec-len cand) vdefs bckeys hkeys rem-bgt dual-p (map) (map) 0 0 (map)))))
           (if (fx<= pk rem-bgt)
-            (xa-lvf-cse-body-bc (cdr ks) cand vdefs bckeys cnt fst hkeys (fx- cap 1) rem-bgt (cdr r))
-            (xa-lvf-cse-body-bc (cdr ks) vb vdefs bckeys cnt fst hkeys (fx- cap 1) rem-bgt env)))))))
+            (xa-lvf-cse-body-bc-w (cdr ks) cand vdefs bckeys cnt fst hkeys (fx- cap 1) rem-bgt dual-p (cdr r))
+            (xa-lvf-cse-body-bc-w (cdr ks) vb vdefs bckeys cnt fst hkeys (fx- cap 1) rem-bgt dual-p env)))))))
 
 ;; True when `ins` is an untagged 64-bit variable shift (`l.shl`/`l.shr`/`l.sar`) eligible for BMI2 `(bmi2 t)` lowering.
 (def- xa-be-x64-lvbm-vsh-p (ins) -> bool

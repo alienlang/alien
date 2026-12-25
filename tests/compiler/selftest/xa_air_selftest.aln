@@ -2315,7 +2315,7 @@
                   (xa-air-mk-inst (list (list "v5" hs-vty)) "v.add" (list (xa-air-top hs-vty) (xa-air-vop "v0") (xa-air-vop "v1")) nil nil nil)))
          (hs-vh (xa-air-mk-blk 0 "vh" '(("iv" "i64")) (vec) nil nil))
          (hs-tm (xa-air-mk-jmp (xa-air-bref "exit" (list (xa-air-vop "d6")))))
-         (hs-res (xa-lvf-hoist-splats nil hs-vb hs-vh hs-tm fx))
+         (hs-res (xa-lvf-hoist-splats-w nil hs-vb hs-vh hs-tm fx 14 8 nil))
          (hs-pre (nth 0 hs-res))
          (hs-b1 (nth 1 hs-res))
          (hs-env (nth 2 hs-res))
