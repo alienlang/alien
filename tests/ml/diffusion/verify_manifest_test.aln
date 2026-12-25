@@ -1,0 +1,565 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/diffusion/verify_manifest_test.aln -- Regression suite of bench/ml/diffusion/verify_manifest.aln:
+;;;   - the pure checks of verify_manifest_core_checks.aln, which also compile with --caps none
+;;;   - recording and verifying two complete sample checkpoints, through alien-run and as a compiled program that runs from
+;;;     the checkout, below it and from /, with blanks and apostrophes in all paths, and with a read-only /tmp
+;;;   - each required file missing or changed, and links, FIFOs and directories in place of files
+;;;   - each shadow file present, also below a path of almost PATH_MAX bytes, and lookups of shadow files that fail
+;;;   - malformed manifests and command lines, links and special files as manifest and as output, and failed writes
+;;;   - file size limits, also without /proc, few descriptors, and a temporary file that another process replaces
+;;; Every failure must print one exact error, print nothing to stdout, and leave the output directory as it was.
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion \
+;;;     tests/ml/diffusion/verify_manifest_test.aln
+(import verify_manifest_core :as core)
+(import verify_manifest_core_checks :as checks)
+(import sh :as sh)
+
+(type StrList (list str))
+(type Result (tuple i64 str str))
+
+;; Checkout, private directory of the test with the sample checkpoints, and the command under test.
+(struct Ctx (repo str) (dir str) (cmd StrList))
+
+;; ---- Helpers ----
+
+;; Raise with a label at the first failed check.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "verify_manifest: " label))))
+
+;; Run a tool that prepares a case. Its failure is a failure of the test.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") ": " (at r 2)))))
+
+;; Path below the test directory.
+(def- in-dir ((c Ctx) (rel str)) -> str
+  (cat (ctx-dir c) "/" rel))
+
+;; Same context with words in front of the command.
+(def- under ((c Ctx) (words StrList)) -> Ctx
+  (make-ctx (ctx-repo c) (ctx-dir c) (append words (ctx-cmd c))))
+
+;; Run the command in a directory. The time limit ends a program that waits for a FIFO.
+(def- invoke ((c Ctx) (cwd str) (args StrList)) -> Result !exec
+  (sh/exec-in-dir cwd nil
+    (append (list "timeout" "-k" "2" "60" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=en_DK.utf8") (append (ctx-cmd c) args)) ""))
+
+;; Run the command and compare its exit status and both outputs exactly.
+(def- expect ((c Ctx) (cwd str) (args StrList) (rc i64) (out str) (err str)) -> bool !exec
+  (let ((r (invoke c cwd args)))
+    (require (and (fx= (at r 0) rc) (equal (at r 1) out) (equal (at r 2) err))
+             (cat (string-join args " ") ": status " (str (at r 0)) "\nstdout: " (at r 1) "\nstderr: " (at r 2) "\nexpected " (str rc) ": " out err))))
+
+;; Same context, where strace changes the results of system calls, or only of those that name one of some paths.
+(def- traced ((c Ctx) (paths StrList) (what str)) -> Ctx
+  (under c (append (list "strace" "--quiet=all" "-o" "/dev/null") (append (path-options paths nil) (list "-e" (cat "inject=" what))))))
+
+;; Option -P of strace for each path.
+(def- path-options ((paths StrList) (acc StrList)) -> StrList
+  (if (null paths) acc (path-options (cdr paths) (append (list "-P" (car paths)) acc))))
+
+;; Run the command in the test directory, where it must fail with one error line.
+(def- fails ((c Ctx) (args StrList) (err str)) -> bool !exec
+  (expect c (ctx-dir c) args 1 "" (cat err "\n")))
+
+;; Arguments that verify the sample checkpoints, relative to the test directory.
+(def- verify-args ((manifest str)) -> StrList
+  (list "--flux-dir" "flux" "--dit-dir" "dit" "--expected-manifest" manifest))
+
+;; Arguments that record the sample checkpoints.
+(def- record-args ((out str)) -> StrList
+  (list "--flux-dir" "flux" "--dit-dir" "dit" "--generate-manifest" "--out-json" out))
+
+;; Last line of a successful verification.
+(def- verified ((manifest str)) -> str
+  (cat "[OK] Authenticated 16 FLUX files and 7 DiT files against " manifest "\n"))
+
+;; Last line of a successful recording.
+(def- recorded ((out str)) -> str
+  (cat "[GENERATED] Recorded 16 FLUX and 7 DiT digests -> " out " (unauthenticated)\n"))
+
+;; Create the sample files of one checkpoint.
+(def- write-files! ((dir str) (files (list (pair str str)))) -> bool (!fs !exec)
+  (if (null files)
+    t
+    (let ((path (cat dir "/" (car (car files)))))
+      (sh/mkdir-p (sh/dirname path))
+      (write-file path (cdr (car files)))
+      (write-files! dir (cdr files)))))
+
+;; Run body with path moved away and the result of make in its place, and restore path.
+(def- (with-replaced !e) ((path str) (make (fn () bool !e)) (body (fn () bool !e))) -> bool (!exec !e)
+  (progn
+    (tool! (list "mv" "-T" path (cat path ".kept")))
+    (make)
+    (body)
+    (tool! (list "rm" "-rf" "--" path))
+    (tool! (list "mv" "-T" (cat path ".kept") path))))
+
+;; ---- Checkpoints ----
+
+;; Error for a required file that is not there.
+(def- missing-error ((path str)) -> str
+  (cat "FileNotFoundError: Missing required checkpoint file: " path))
+
+;; Each required file must exist, and no other file may hide its absence. rels are paths below a checkpoint directory.
+(def- check-missing ((c Ctx) (model str) (rels StrList)) -> bool !exec
+  (or (null rels)
+      (let ((path (cat model "/" (car rels))))
+        (with-replaced (in-dir c path)
+          (lambda () -> bool t)
+          (lambda () -> bool (fails c (verify-args "pin.json") (missing-error path))))
+        (check-missing c model (cdr rels)))))
+
+;; Error for a shadow file that exists.
+(def- shadow-error ((path str)) -> str
+  (cat "RuntimeError: Ambiguous checkpoint directory: unauthenticated shadow archive exists alongside pinned layout: " path))
+
+;; Another path of a checkpoint directory. It has 4090 bytes, so that no path of a file below it fits into PATH_MAX.
+(def- long-root ((model str)) -> str
+  (cat (checks/fill "./" 4086) model))
+
+;; Arguments that use the sample checkpoints by their long paths.
+(def- long-args ((args StrList)) -> StrList
+  (append (list "--flux-dir" (long-root "flux") "--dit-dir" (long-root "dit")) args))
+
+;; A shadow file must not exist in any form. Its target or content does not matter.
+(def- check-shadows ((c Ctx) (model str) (rels StrList)) -> bool !exec
+  (or (null rels)
+      (let* ((path (cat model "/" (car rels)))
+             (full (in-dir c path))
+             (err (shadow-error path))
+             (long-err (shadow-error (cat (long-root model) "/" (car rels))))
+             (check (lambda ((argv StrList)) -> bool
+                      (progn (tool! (append argv (list full)))
+                             (fails c (verify-args "pin.json") err)
+                             (fails c (record-args "no.json") err)
+                             (fails c (long-args (list "--expected-manifest" "pin.json")) long-err)
+                             (fails c (long-args (list "--generate-manifest" "--out-json" "no.json")) long-err)
+                             (tool! (list "rm" "-rf" "--" full))))))
+        (check (list "touch"))
+        (check (list "ln" "-s" "nowhere"))
+        (check (list "ln" "-s" "config.json"))
+        (check (list "ln" "-s" (sh/basename path)))
+        (check (list "mkfifo"))
+        (check (list "mkdir"))
+        (check-shadows c model (cdr rels)))))
+
+;; A failed lookup of a shadow file does not count as its absence. The first six newfstatat calls look up the
+;; four shadow files of FLUX and the two of DiT, in this order; n is the number of the first one in rels.
+(def- check-shadow-errors ((c Ctx) (rels StrList) (n i64)) -> bool !exec
+  (or (null rels)
+      (let ((check (lambda ((name str) (code str)) -> bool
+                     (fails (traced c nil (cat "newfstatat:error=" name ":when=" (str n))) (record-args "no.json")
+                       (cat "ERROR: cannot rule out shadow archive " (car rels) " (errno " code ")")))))
+        (check "EACCES" "13")
+        (check "EIO" "5")
+        (check "ENAMETOOLONG" "36")
+        (check "ENOTDIR" "20")
+        (check-shadow-errors c (cdr rels) (fx+ n 1)))))
+
+;; Paths below the test directory of files of one checkpoint.
+(def- below ((model str) (rels StrList)) -> StrList
+  (if (null rels) nil (cons (cat model "/" (car rels)) (below model (cdr rels)))))
+
+;; Failed lookups of shadow files and of their directories.
+(def- check-lookup-errors ((c Ctx)) -> bool !exec
+  (let* ((shadows (append (below "flux" (core/spec-shadows (core/flux))) (below "dit" (core/spec-shadows (core/dit)))))
+         (unopened (lambda ((path str) (name str) (err str)) -> bool
+                     (fails (traced c (list path) (cat "openat:error=" name)) (record-args "no.json") err)))
+         (unknown (cat "ERROR: cannot rule out shadow archive " (car shadows) " (errno ")))
+    (check-shadow-errors c shadows 1)
+    ;; fd-openat reports EINVAL when it cannot tell whether a file is regular.
+    (fails (traced c nil "statx:error=EACCES") (record-args "no.json")
+      "ERROR: cannot open checkpoint file flux/transformer/config.json without following links (errno 22)")
+    (unopened "transformer" "EACCES" (cat unknown "13)"))
+    (unopened "transformer" "EIO" (cat unknown "5)"))
+    (unopened "." "EMFILE" (cat unknown "24)"))
+    (unopened "flux" "EACCES" "ERROR: cannot open checkpoint directory flux (errno 13)")
+    (unopened "dit" "EIO" "ERROR: cannot open checkpoint directory dit (errno 5)")))
+
+;; An empty checkpoint directory is the current one. Long paths work, and other directories fail.
+(def- check-roots ((c Ctx)) -> bool !exec
+  (let ((args (lambda ((flux str)) -> StrList (list "--flux-dir" flux "--dit-dir" "dit" "--expected-manifest" "pin.json"))))
+    (expect c (in-dir c "flux") (list "--flux-dir" "" "--dit-dir" "../dit" "--expected-manifest" "../pin.json") 0 (verified "../pin.json") "")
+    (expect c (ctx-dir c) (long-args (list "--expected-manifest" "pin.json")) 0 (verified "pin.json") "")
+    (fails c (args "") (missing-error "transformer/config.json"))
+    (fails c (args "absent") (missing-error "absent/transformer/config.json"))
+    (fails c (args "pin.json") "ERROR: cannot open checkpoint directory pin.json (errno 20)")))
+
+;; Special files in place of a required one, and links in place of its directory and of the checkpoint directory.
+(def- check-special ((c Ctx)) -> bool !exec
+  (let* ((rel "dit/transformer/config.json")
+         (full (in-dir c rel))
+         (link-error (lambda ((path str) (errno str)) -> str
+                       (cat "ERROR: cannot open checkpoint file " path " without following links (errno " errno ")")))
+         (unknown (lambda ((errno str)) -> str
+                    (cat "ERROR: cannot rule out shadow archive dit/" (car (core/spec-shadows (core/dit))) " (errno " errno ")")))
+         (check (lambda ((path str) (argv StrList) (err str)) -> bool
+                  (with-replaced (in-dir c path)
+                    (lambda () -> bool (tool! (append argv (list (in-dir c path)))))
+                    (lambda () -> bool (fails c (verify-args "pin.json") err))))))
+    (check rel (list "mkfifo") (missing-error rel))
+    (check rel (list "mkdir") (missing-error rel))
+    (check rel (list "ln" "-s" "nowhere") (missing-error rel))
+    (check rel (list "ln" "-s" "config.json") (missing-error rel))
+    (check rel (list "ln" "-s" "/dev/zero") (missing-error rel))
+    (check rel (list "ln" "-s" (cat full ".kept")) (link-error rel "40"))
+    (check "dit/transformer" (list "ln" "-s" "transformer.kept") (unknown "20"))
+    (check "dit/transformer" (list "touch") (unknown "20"))
+    (check "dit/transformer" (list "ln" "-s" "nowhere") (unknown "20"))
+    (check "dit/transformer" (list "mkdir") (missing-error rel))
+    (check "dit/scheduler" (list "ln" "-s" "scheduler.kept") (link-error "dit/scheduler/scheduler_config.json" "20"))
+    (with-replaced (in-dir c "dit")
+      (lambda () -> bool (tool! (list "ln" "-s" "dit.kept" (in-dir c "dit"))))
+      (lambda () -> bool (expect c (ctx-dir c) (verify-args "pin.json") 0 (verified "pin.json") "")))))
+
+;; A changed byte and an added one give the exact digests of the sample and of the changed file.
+(def- check-changed ((c Ctx) (sample str)) -> bool (!fs !exec)
+  (let* ((rel "text_encoder_2/config.json")
+         (path (in-dir c (cat "flux/" rel)))
+         (old (read-file path))
+         (at-entry (string-find sample (cat "\"" rel "\"") 0))
+         (sha-at (fx+ (string-find sample "\"sha256\": \"" at-entry) 11))
+         (check (lambda ((text str)) -> bool
+                  (with-replaced path
+                    (lambda () -> bool (progn (write-file path text) t))
+                    (lambda () -> bool
+                      (let ((digest (sub (at (sh/exec-cmd (list "sha256sum" "--" path) "") 1) 0 64)))
+                        (fails c (append (verify-args "pin.json") (list "--out-json" "no.json"))
+                          (cat "ValueError: Checkpoint digest mismatch for " rel ": got (" (str (len text)) "B, " digest "), expected ("
+                               (str (len old)) "B, " (sub sample sha-at (fx+ sha-at 64)) ")"))))))))
+    (check (cat "T" (sub old 1 (len old))))
+    (check (cat old "\n"))))
+
+;; ---- Manifests ----
+
+;; Replace the text of a manifest, and expect an error that begins with a prefix.
+(def- check-manifest ((c Ctx) (text str) (prefix str)) -> bool (!fs !exec)
+  (progn
+    (write-file (in-dir c "bad.json") text)
+    (let ((r (invoke c (ctx-dir c) (verify-args "bad.json"))))
+      (require (and (fx= (at r 0) 1) (equal (at r 1) "") (string-eq-at (at r 2) 0 prefix)) (cat "manifest " prefix ": " (at r 2))))))
+
+;; Malformed manifests, and manifests that are no regular files.
+(def- check-manifests ((c Ctx) (sample str)) -> bool (!fs !exec)
+  (let ((special (lambda ((argv StrList) (errno str)) -> bool
+                   (progn (tool! (append argv (list (in-dir c "special.json"))))
+                          (fails c (verify-args "special.json")
+                            (cat "ERROR: expected manifest is not a readable regular file (errno " errno "): special.json"))
+                          (tool! (list "rm" "-rf" "--" (in-dir c "special.json")))))))
+    (check-manifest c "" "ERROR: expected manifest is not valid JSON: ")
+    (check-manifest c (checks/replace-first sample "\"flux\"" "\"dit\"") "ERROR: expected manifest is not valid JSON: ")
+    (check-manifest c (checks/replace-first sample "\"flux\"" "\"other\"") "ERROR: expected manifest must contain both ")
+    (check-manifest c (checks/replace-first sample "\"dit\"" (cat "\"z\": " (checks/big-int) ", \"dit\"")) "ERROR: expected manifest has an integer ")
+    (check-manifest c (checks/replace-first sample "\"sha256\": \"" "\"sha256\": \"0") "ERROR: expected manifest entry ")
+    (check-manifest c (checks/replace-first sample "vae/config.json" "vae/other.json")
+      "ValueError: Expected manifest missing pin for vae/config.json\n")
+    (tool! (list "truncate" "-s" "16777217" (in-dir c "bad.json")))
+    (check-manifest-size c)
+    (special (list "ln" "-s" "pin.json") "40")
+    (special (list "ln" "-s" "nowhere") "40")
+    (special (list "ln" "-s" "special.json") "40")
+    (fails c (verify-args "absent.json") "ERROR: expected manifest is not a readable regular file (errno 2): absent.json")
+    (check-unreadable c (list "mkfifo"))
+    (check-unreadable c (list "mkdir"))))
+
+;; A manifest above the size limit is not read.
+(def- check-manifest-size ((c Ctx)) -> bool !exec
+  (fails c (verify-args "bad.json") "ERROR: cannot read expected manifest bad.json: larger than 16 MiB"))
+
+;; A FIFO or directory as manifest ends the run at once.
+(def- check-unreadable ((c Ctx) (argv StrList)) -> bool !exec
+  (progn
+    (tool! (append argv (list (in-dir c "special.json"))))
+    (let ((r (invoke c (ctx-dir c) (verify-args "special.json"))))
+      (require (and (fx= (at r 0) 1) (string-eq-at (at r 2) 0 "ERROR: expected manifest is not a readable regular file "))
+               (cat (car argv) " as manifest: status " (str (at r 0)) " " (at r 2))))
+    (tool! (list "rm" "-rf" "--" (in-dir c "special.json")))))
+
+;; ---- Output ----
+
+;; Error for an output path with its cause.
+(def- write-error ((path str) (cause str)) -> str
+  (cat "ERROR: cannot write " path " (" cause "): it must be a new or regular file, and its directories must be readable and not links"))
+
+;; Error for a file size limit.
+(def- limit-error ((path str)) -> str
+  (cat "ERROR: file size limit is unknown or too small for " path))
+
+;; True when a directory holds exactly the given names in any order.
+(def- holds ((dir str) (names StrList)) -> bool !fs-ro
+  (let ((found (sys-readdir-result dir)))
+    (and (not (fixnump found)) (fx= (len found) (len names)) (all-in names found))))
+
+;; True when all xs are members of ys.
+(def- all-in ((xs StrList) (ys StrList)) -> bool
+  (or (null xs) (and (not (null (member (car xs) ys))) (all-in (cdr xs) ys))))
+
+;; Run a failing command that must leave the old output, the only file in the directory out, unchanged.
+(def- keeps-old ((c Ctx) (err str)) -> bool (!fs-ro !exec)
+  (let ((path (in-dir c "out/old.json")))
+    (fails c (record-args "out/old.json") err)
+    (require (and (equal (read-file path) "old") (holds (in-dir c "out") (list "old.json"))) (cat "output changed by: " err))))
+
+;; Prefix that limits the size of files that a command can write.
+(def- limited ((size str)) -> StrList
+  (list "env" "--default-signal=XFSZ" "prlimit" (cat "--fsize=" size ":") "--"))
+
+;; Prefix that sets the umask of a command.
+(def- masked ((mask str)) -> StrList
+  (list "sh" "-c" "umask \"$1\"; shift; exec \"$@\"" "sh" mask))
+
+;; True when a file has mode 0644 and the given text.
+(def- published ((path str) (text str)) -> bool !fs-ro
+  (and (fx= (fxand (nth 2 (sys-lstat path)) 4095) 420) (equal (read-file path) text)))
+
+;; New and replaced files get mode 0644 and the exact text; another name of the old file keeps the old content.
+(def- check-output ((c Ctx) (sample str)) -> bool (!fs !exec)
+  (let* ((path (in-dir c "out/old.json"))
+         (alias (in-dir c "alias"))
+         (max "9223372036854775807")
+         (absolute (lambda ((out str)) -> StrList
+                     (list "--flux-dir" (in-dir c "flux") "--dit-dir" (in-dir c "dit/") "--expected-manifest" (in-dir c "pin.json")
+                           "--out-json" (in-dir c out))))
+         (plain (under c (masked "022"))))
+    (tool! (list "mkdir" (in-dir c "out")))
+    (write-file path "old")
+    (keeps-old (under c (limited "0")) (limit-error "out/old.json"))
+    (keeps-old (under c (limited (str (fx- (len sample) 1)))) (limit-error "out/old.json"))
+    ;; Linux takes a finite limit above the largest i64 as a negative one.
+    (keeps-old (under c (limited "9223372036854775808")) (limit-error "out/old.json"))
+    (keeps-old (under c (limited "18446744073709551614")) (limit-error "out/old.json"))
+    ;; Only the directory needs write access.
+    (tool! (list "chmod" "400" path))
+    (tool! (list "ln" path alias))
+    (expect (under plain (limited (str (len sample)))) (ctx-dir c) (record-args "out/old.json") 0 (recorded "out/old.json") "")
+    (require (and (published path sample) (equal (read-file alias) "old")) "replaced output")
+    (expect (under plain (limited max)) (ctx-dir c) (record-args "out/max.json") 0 (recorded "out/max.json") "")
+    (expect plain "/" (absolute "out//../out/new.json") 0 (verified (in-dir c "pin.json")) "")
+    (require (published (in-dir c "out/new.json") sample) "new output")
+    ;; Without a umask the mode is still 0644. Three descriptors besides the standard ones are enough, so none leaks.
+    (expect (under (under c (list "prlimit" "--nofile=6" "--")) (masked "0")) (ctx-dir c) (absolute "out/few.json")
+      0 (verified (in-dir c "pin.json")) "")
+    (require (published (in-dir c "out/few.json") sample) "output with few descriptors")
+    (expect (under c (masked "077")) (ctx-dir c) (record-args "out/mask.json") 0 (recorded "out/mask.json") "")
+    (require (fx= (fxand (nth 2 (sys-lstat (in-dir c "out/mask.json"))) 4095) 384) "umask")
+    (require (holds (in-dir c "out") (list "old.json" "max.json" "new.json" "few.json" "mask.json")) "files left behind")
+    (tool! (list "rm" "-rf" "--" (in-dir c "out") alias))))
+
+;; Every directory of an output path must be readable, and the last one writable, unless the user may ignore modes.
+(def- check-output-modes ((c Ctx)) -> bool (!fs !exec)
+  (let* ((dir (in-dir c "out"))
+         (check (lambda ((mode str) (test str) (out str) (cause str)) -> bool
+                  (progn
+                    (tool! (list "mkdir" "-p" (cat dir "/sub")))
+                    (tool! (list "chmod" mode dir))
+                    (if (fx= (at (sh/exec-cmd (list "test" test dir) "") 0) 0)
+                      (expect c (ctx-dir c) (record-args out) 0 (recorded out) "")
+                      (fails c (record-args out) (write-error out cause)))
+                    (tool! (list "chmod" "700" dir))
+                    (tool! (list "rm" "-rf" "--" dir))))))
+    (check "0311" "-r" "out/no.json" "cannot open its directory, errno 13")
+    (check "0711" "-r" "out/ok.json" "impossible")
+    (check "0311" "-r" "out/sub/no.json" "cannot open its directory, errno 13")
+    (check "0555" "-w" "out/no.json" "errno 13")))
+
+;; Links and special files are refused as output and stay as they are.
+(def- check-output-paths ((c Ctx)) -> bool (!fs !exec)
+  (let ((unopened (lambda ((path str) (errno str)) -> bool
+                    (fails c (record-args path) (write-error path (cat "cannot open its directory, errno " errno)))))
+        (check (lambda ((argv StrList)) -> bool
+                 (let ((path (in-dir c "special.json")))
+                   (tool! (append argv (list path)))
+                   (let ((before (sys-lstat path)))
+                     (fails c (record-args "special.json") (write-error "special.json" "not a regular file"))
+                     (require (equal (sys-lstat path) before) (cat "changed output " (string-join argv " "))))
+                   (tool! (list "rm" "-rf" "--" path))))))
+    (check (list "ln" "-s" "pin.json"))
+    (check (list "ln" "-s" "nowhere"))
+    (check (list "ln" "-s" "special.json"))
+    (check (list "mkfifo"))
+    (check (list "mkdir"))
+    (require (null (sys-lstat (in-dir c "nowhere"))) "link target created")
+    (tool! (list "mkdir" "-p" (in-dir c "real/sub")))
+    (tool! (list "ln" "-s" "real" (in-dir c "link")))
+    (unopened "link/no.json" "20")
+    (unopened "link/sub/../no.json" "20")
+    (unopened "absent/no.json" "2")
+    (unopened "pin.json/no.json" "20")
+    (fails c (record-args "real/") (write-error "real/" "not a regular file"))
+    (require (holds (in-dir c "real") (list "sub")) "file behind a linked directory")
+    (tool! (list "rm" "-r" "--" (in-dir c "link") (in-dir c "real")))))
+
+;; Command words that touch a file again and again while the command behind them runs, and return its exit status.
+(def- touching ((path str)) -> StrList
+  (list "sh" "-c" "f=$1; shift; while :; do touch -c -- \"$f\"; done & p=$!; rc=0; \"$@\" || rc=$?; kill \"$p\"; exit \"$rc\"" "sh" path))
+
+;; Command words that replace the temporary file in a directory once, while the command behind them runs.
+(def- replacing ((dir str)) -> StrList
+  (list "sh" "-c"
+        (cat "d=$1; shift; printf other > \"$d/../other\"; "
+             "while :; do for f in \"$d\"/.verify_manifest.*; do if test -f \"$f\"; then mv -T \"$d/../other\" \"$f\"; exit; fi; done; done & "
+             "p=$!; rc=0; \"$@\" || rc=$?; kill \"$p\" 2>/dev/null; exit \"$rc\"")
+        "sh" dir))
+
+;; A temporary file that another process has put in place of the own one is neither published nor removed.
+(def- check-replaced ((c Ctx)) -> bool (!fs !exec)
+  (let ((dir (in-dir c "out")))
+    (fails (under (traced c nil "fsync:delay_exit=1000000") (replacing dir)) (record-args "out/old.json")
+      (write-error "out/old.json" "temporary file was replaced"))
+    (require (equal (read-file (cat dir "/old.json")) "old") "output changed by a replaced file")
+    (tool! (list "sh" "-c" "set -eu; cd \"$1\"; set -- .verify_manifest.*; test \"$#\" = 1; test \"$(cat \"$1\")\" = other; rm \"$1\"" "sh" dir))
+    (require (holds dir (list "old.json")) "files left behind")))
+
+;; A failed read is an error, and a failed write or rename removes the temporary file. So does an unknown file size limit.
+(def- check-io-errors ((c Ctx)) -> bool (!fs !exec)
+  (let* ((inject (lambda ((what str) (err str)) -> bool (keeps-old (traced c nil what) err)))
+         ;; The first file with any content, so the first one that is read.
+         (first "flux/transformer/diffusion_pytorch_model.safetensors.index.json")
+         (unread (cat "ERROR: cannot read checkpoint file " first ": "))
+         (unwritten (lambda ((what str) (cause str)) -> bool (keeps-old (traced c nil what) (write-error "out/old.json" cause))))
+         (hidden (lambda ((paths StrList) (what str) (size str)) -> bool
+                   (keeps-old (under (traced c paths (cat "%file:error=" what)) (limited size)) (limit-error "out/old.json")))))
+    (tool! (list "mkdir" (in-dir c "out")))
+    (write-file (in-dir c "out/old.json") "old")
+    (inject "pread64:error=EIO" (cat unread "File I/O error"))
+    (inject "pread64:retval=0" (cat unread "unexpected end of file"))
+    (keeps-old (under (traced c nil "pread64:delay_exit=300000:when=1") (touching (in-dir c first))) (cat unread "file changed while it was read"))
+    (unwritten "pwrite64:error=ENOSPC" "errno 28")
+    (unwritten "pwrite64:retval=0" "incomplete write")
+    (unwritten "fsync:error=EIO" "errno 5")
+    (unwritten "renameat2:error=EIO" "errno 5")
+    (unwritten "renameat2:error=EACCES" "errno 13")
+    (hidden (list "/proc/self" "/proc/self/limits") "ENOENT" "0")
+    (hidden (list "/proc/self" "/proc/self/limits") "ENOENT" "unlimited")
+    (hidden (list "/proc/self/limits") "ENOENT" "0")
+    (hidden (list "/proc/self/limits") "EACCES" "0")
+    (check-replaced c)
+    (tool! (list "rm" "-r" "--" (in-dir c "out")))))
+
+;; Without /proc, the program writes only on macOS, which its version file shows. The test directory becomes the root.
+(def- check-without-proc ((c Ctx) (sample str)) -> bool (!io !fs !exec)
+  (let* ((dir (ctx-dir c))
+         (inside (make-ctx (ctx-repo c) dir (list "unshare" "-r" "chroot" dir (cat "/" (sh/basename (car (ctx-cmd c)))))))
+         (plist (cat dir "/System/Library/CoreServices/SystemVersion.plist"))
+         (refused (lambda () -> bool (fails inside (record-args "no.json") (limit-error "no.json")))))
+    (if (fx= (at (invoke inside dir (list "--help")) 0) 0)
+      (progn
+        (refused)
+        (tool! (list "mkdir" "-p" (sh/dirname plist)))
+        (tool! (list "ln" "-s" "/pin.json" plist))
+        (refused)
+        (tool! (list "rm" plist))
+        (tool! (list "touch" plist))
+        (expect inside dir (record-args "mac.json") 0 (recorded "mac.json") "")
+        (require (equal (read-file (in-dir c "mac.json")) sample) "output without /proc")
+        (tool! (list "mkdir" "-p" (in-dir c "proc/self")))
+        (refused)
+        (tool! (list "rm" "-r" "--" (in-dir c "System") (in-dir c "proc") (in-dir c "mac.json"))))
+      (progn (print "[SKIP] output without /proc: unshare or chroot not found or not permitted") t))))
+
+;; A full device, a closed pipe and a closed descriptor as stdout. The pipe has lost its reader before the program starts.
+;; alien-run relays the output of a script itself, so this concerns the compiled program.
+(def- check-stdout ((c Ctx)) -> bool !exec
+  (let* ((shell (lambda ((script str)) -> StrList (list "bash" "-c" (cat "set -eu; " script "; exec \"$@\"") "bash")))
+         (check (lambda ((script str) (args StrList)) -> bool
+                  (fails (under c (shell script)) args "ERROR: cannot write to standard output"))))
+    (check "exec > /dev/full" (list "--help"))
+    (check "exec > /dev/full" (verify-args "pin.json"))
+    (check "exec > >(exit 0); wait $!" (verify-args "pin.json"))
+    (check "exec >&-" (verify-args "pin.json"))))
+
+;; ---- Runs ----
+
+;; Malformed command lines print the usage and one message, before any file is opened.
+(def- check-usage ((c Ctx) (cases (list (pair StrList str)))) -> bool !exec
+  (or (null cases)
+      (let ((k (car cases)))
+        (expect c "/" (car k) 2 "" (cat (core/usage-text) "\nverify_manifest.aln: error: " (cdr k) "\n"))
+        (check-usage c (cdr cases)))))
+
+;; Command lines for check-usage. The other cases are pure checks.
+(def- usage-cases () -> (list (pair StrList str))
+  (list (cons nil "the following arguments are required: --flux-dir, --dit-dir")
+        (cons (list "--out-json" "--flux-dir" "x") "argument --out-json: expected one argument")
+        (cons (list "--help" "--bogus") "unrecognized arguments: --bogus")
+        (cons (list "-h" "--help") "argument -h/--help: given more than once")
+        (cons (append (record-args "o") (list "--g")) "argument --generate-manifest: given more than once")
+        (cons (append (verify-args "m") (list "--out-json" "-1")) "argument --out-json: expected one argument")
+        (cons (append (verify-args "m") (list "--model" "flux")) "unrecognized arguments: --model flux")
+        (cons (append (verify-args "m") (list "--expected-manifest" "n")) "argument --expected-manifest: given more than once")))
+
+;; Successful runs from a directory, with absolute paths.
+(def- check-runs ((c Ctx) (cwd str)) -> bool !exec
+  (let ((pin (in-dir c "pin.json")))
+    (expect c cwd (list "--help") 0 (cat (core/help-text) "\n") "")
+    (expect c cwd (list (cat "--flux-dir=" (in-dir c "flux")) "--dit" (in-dir c "dit") "--expected-manifest" pin) 0 (verified pin) "")))
+
+;; Runs with /tmp mounted read-only in a private mount namespace.
+(def- check-read-only-tmp ((c Ctx) (runner Ctx)) -> bool (!io !exec)
+  (let ((ns (list "unshare" "-rm" "sh" "-c"
+                  (cat "set -eu; mount --rbind /tmp /tmp; o=$(findmnt -nro VFS-OPTIONS -T /tmp | tail -n 1); "
+                       "mount -o \"remount,bind,ro,${o#rw,}\" /tmp; if test -w /tmp; then exit 99; fi; exec \"$@\"")
+                  "sh")))
+    (if (fx= (at (sh/exec-cmd (append ns (list "true")) "") 0) 0)
+      (progn (check-runs (under c ns) (ctx-dir c))
+             (check-runs (under runner ns) (ctx-repo c)))
+      (progn (print "[SKIP] read-only /tmp: unshare not found or not permitted") t))))
+
+;; All checks of one compiled program, and the successful runs of a second command.
+(def- check-all ((c Ctx) (runner Ctx)) -> bool (!io !fs !exec)
+  (let ((sample (checks/sample-manifest)) (dir (ctx-dir c)))
+    (write-files! (in-dir c "flux") (checks/sample-files t))
+    (write-files! (in-dir c "dit") (checks/sample-files nil))
+    (expect c dir (record-args "pin.json") 0 (recorded "pin.json") "")
+    (require (equal (read-file (in-dir c "pin.json")) sample) "recorded manifest")
+    (check-runs c dir)
+    (check-runs c "/")
+    (check-runs c (cat (ctx-repo c) "/bench/ml"))
+    (check-runs runner (ctx-repo c))
+    (check-read-only-tmp c runner)
+    (check-usage c (usage-cases))
+    (check-usage (make-ctx (ctx-repo c) dir (append (list "env" "-C" (ctx-repo c)) (ctx-cmd runner))) (usage-cases))
+    (check-missing c "flux" (core/spec-required (core/flux)))
+    (check-missing c "dit" (core/spec-required (core/dit)))
+    (check-shadows c "flux" (core/spec-shadows (core/flux)))
+    (check-shadows c "dit" (core/spec-shadows (core/dit)))
+    (check-roots c)
+    (check-special c)
+    (check-changed c sample)
+    (check-manifests c sample)
+    (check-output c sample)
+    (check-output-modes c)
+    (check-output-paths c)
+    (check-without-proc c sample)
+    (if (fx= (at (sh/exec-cmd (list "strace" "--quiet=all" "-o" "/dev/null" "true") "") 0) 0)
+      (progn (check-lookup-errors c) (check-io-errors c))
+      (progn (print "[SKIP] injected errors: strace not found or not permitted") t))
+    (check-stdout c)
+    (expect c dir (verify-args "pin.json") 0 (verified "pin.json") "")
+    (require (null (sys-lstat (in-dir c "no.json"))) "output of a failed run")))
+
+;; Compile the program and the pure modules with strict types, then run all checks in a private directory.
+(def- compile-and-check ((repo str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((dir (cat tmp "/it's a test"))
+         (src "bench/ml/diffusion/verify_manifest.aln")
+         (libs (list "--lib-dir" "lib" "--lib-dir" "bench/ml/diffusion"))
+         (strict (append (cons "build/alien" libs) (list "--lib-dir" "tests/ml/diffusion" "--strict-types" "-O2" "--verify-ir")))
+         (pure (lambda ((path str)) -> bool
+                 (tool! (append strict (list "--caps" "none" "--lib" "--file" path "--out-obj" (cat tmp "/pure.o")))))))
+    (tool! (list "mkdir" dir))
+    (pure "bench/ml/diffusion/verify_manifest_core.aln")
+    (pure "tests/ml/diffusion/verify_manifest_core_checks.aln")
+    (tool! (append strict (list "--file" src "--bin" (cat dir "/verify manifest"))))
+    (check-all (make-ctx repo dir (list (cat dir "/verify manifest")))
+               (make-ctx repo dir (append (cons "build/alien-run" libs) (list src))))))
+
+;; Run the pure checks, then the others in a new directory that is removed again.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((repo (or (sh/cwd) "")))
+    (checks/checks)
+    (sh/with-temp-dir "verify_manifest" (lambda ((tmp str)) -> bool (compile-and-check repo tmp)))
+    (print "ML_DIFFUSION_VERIFY_MANIFEST_ALL_PASSED")
+    0))

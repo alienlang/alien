@@ -1,0 +1,239 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/diffusion/verify_manifest.aln -- Authenticate the pinned AlienDiffusion checkpoints against a manifest of
+;;; SHA-256 digests, or record such a manifest.
+;;; Files are read without following symbolic links below a checkpoint directory, so a snapshot in the Hugging Face cache,
+;;; which consists of links, must be downloaded into a plain directory first (hf download --local-dir).
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion bench/ml/diffusion/verify_manifest.aln \
+;;;     --flux-dir DIR --dit-dir DIR (--expected-manifest FILE [--out-json FILE] | --generate-manifest --out-json FILE)
+;;; A value that starts with "-" needs the form --option=VALUE, so that a forgotten value is always an error.
+;;; --out-json publishes a new file of mode 0644 (less the umask) with renameat2. This replaces even a read-only file in a
+;;; writable directory. All directories of the path must be readable, such as 0755 or 0700 but not 0311 or 0711, because
+;;; fd-openat has no O_PATH, and none may be a symbolic link.
+;;; Exit status: 0 success, 1 a failed check or I/O error, 2 a malformed command line.
+(import verify_manifest_core :as core)
+(import crypto_stream :as cs)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import crypto :as crypto)
+
+;; Flags of fd-open: NOFOLLOW, NONBLOCK and REGONLY, so that no link is followed and no FIFO blocks.
+(def- read-flags () -> i64 448)
+
+;; Largest accepted manifest. A pinned one takes about 4 KiB.
+(def- max-manifest () -> i64 16777216)
+
+;; True for the mode of a regular file.
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; "errno N" for the result -N of a failed call.
+(def- errno ((r i64)) -> str
+  (cat "errno " (str (fx- 0 r))))
+
+;; The same for the result of any call, or nil if it did not fail.
+(def- failure ((r i64)) -> (? str)
+  (if (fx< r 0) (errno r) nil))
+
+;; Open each directory of a path in turn without following links, and return a descriptor of the last one, or -errno.
+;; Consumes dir, which may itself be -errno.
+(def- walk ((dir i64) (path str) (i i64)) -> i64 !fs
+  (let ((slash (string-find path "/" i)))
+    (cond ((or (fx< dir 0) (fx< slash 0)) dir)
+          ((fx= slash i) (walk dir path (fx+ i 1)))
+          (t (let ((next (fd-openat dir (sub path i slash) 576 0)))
+               (fd-close dir)
+               (walk next path (fx+ slash 1)))))))
+
+;; ---- Reading ----
+
+;; Hash an open file of a known size in blocks of 1 MiB. Each block is freed before the next one is read.
+(def- hash-blocks ((fd i64) (size i64) (sha cs/Sha256Stream)) -> str (!fs-ro)
+  (let ((off (cs/sha256stream-total-bytes sha)))
+    (if (fx>= off size)
+      (crypto/hex-encode (cs/sha256-stream-final sha))
+      (let ((next (with-arena
+                    (match (cs/sha256-stream-update sha (fd-pread fd (if (fx< (fx- size off) 1048576) (fx- size off) 1048576) off))
+                      ((res/Ok st) st)
+                      ((res/Err e) (error e))))))
+        (if (fx= (cs/sha256stream-total-bytes next) off) (error "unexpected end of file") (hash-blocks fd size next))))))
+
+;; Size and digest of an open file. It must have the same size and time stamp afterwards, so both describe one content.
+(def- hash-file ((fd i64)) -> core/Entry (!fs-ro)
+  (let ((st (fd-fstat fd)))
+    (if (not (vecp st)) (error "cannot read the file status"))
+    (let ((sha (hash-blocks fd (at st 4) (cs/sha256-stream-init))))
+      (if (equal (fd-fstat fd) st) (core/make-entry (at st 4) sha) (error "file changed while it was read")))))
+
+;; Descriptor of the directory of a file below the open checkpoint directory dir, or -errno. dir stays open.
+(def- open-parent ((dir i64) (rel str)) -> i64 !fs
+  (walk (fd-openat dir "." 512 0) rel 0))
+
+;; Descriptor of a file below an open checkpoint directory, or -errno.
+(def- open-below ((dir i64) (rel str)) -> i64 !fs
+  (let ((parent (open-parent dir rel)))
+    (if (fx< parent 0) parent (unwind-protect (fd-openat parent (sh/basename rel) (read-flags) 0) (fd-close parent)))))
+
+;; Entry of one required file. Raises the error of the Python program when nothing regular is there.
+(def- read-entry ((dir i64) (root str) (rel str)) -> core/Entry (!fs !try)
+  (let ((path (core/join-path root rel)) (fd (open-below dir rel)))
+    (cond
+      ((fx>= fd 0)
+       (match (rio/try-result (lambda () -> core/Entry (unwind-protect (hash-file fd) (fd-close fd))))
+         ((res/Ok e) e)
+         ((res/Err e) (error (cat "ERROR: cannot read checkpoint file " path ": " e)))))
+      ((let ((st (fd-fstatat dir rel 0))) (and (vecp st) (regular-p (at st 3))))
+       (error (cat "ERROR: cannot open checkpoint file " path " without following links (" (errno fd) ")")))
+      (t (error (cat "FileNotFoundError: Missing required checkpoint file: " path))))))
+
+;; 0 when something of any kind has the name rel below an open checkpoint directory, even a dangling link, or -errno.
+(def- shadow-status ((dir i64) (rel str)) -> i64 !fs
+  (let ((parent (open-parent dir rel)))
+    (if (fx< parent 0)
+      parent
+      (let ((st (unwind-protect (fd-fstatat parent (sh/basename rel) 1) (fd-close parent))))
+        (if (vecp st) 0 st)))))
+
+;; Raise unless every shadow file is absent. Only ENOENT proves that. Names are looked up from the open directory, so
+;; the length of root does not matter.
+(def- check-shadows ((dir i64) (root str) (rels (list str))) -> bool !fs
+  (if (null rels)
+    t
+    (let ((path (core/join-path root (car rels))) (status (shadow-status dir (car rels))))
+      (cond
+        ((fx= status -2) (check-shadows dir root (cdr rels)))
+        ((fx= status 0)
+         (error (cat "RuntimeError: Ambiguous checkpoint directory: unauthenticated shadow archive exists alongside pinned layout: " path)))
+        (t (error (cat "ERROR: cannot rule out shadow archive " path " (" (errno status) ")")))))))
+
+;; Entries of all required files. Each one is compared with its pin, if there are pins, before the next one is read.
+(def- read-entries ((dir i64) (root str) (rels (list str)) (pinned bool) (pins core/Entries) (acc core/Entries)) -> core/Entries (!fs !try)
+  (if (null rels)
+    acc
+    (let* ((e (read-entry dir root (car rels))) (bad (if pinned (core/check-entry (car rels) e pins) nil)))
+      (if (null bad) (read-entries dir root (cdr rels) pinned pins (put acc (car rels) e)) (error bad)))))
+
+;; Entries of one checkpoint. All its files are looked up from one descriptor. Only the directory itself may be a link.
+(def- verify-dir ((root str) (spec core/Spec) (pinned bool) (pins core/Entries)) -> core/Entries (!fs !try)
+  (let ((dir (fd-open (if (equal root "") "." root) 512 0)) (rels (core/spec-required spec)))
+    (cond
+      ((fx= dir -2) (error (cat "FileNotFoundError: Missing required checkpoint file: " (core/join-path root (car rels)))))
+      ((fx< dir 0) (error (cat "ERROR: cannot open checkpoint directory " root " (" (errno dir) ")")))
+      (t (unwind-protect
+           (progn (check-shadows dir root (core/spec-shadows spec))
+                  (read-entries dir root rels pinned pins (map)))
+           (fd-close dir))))))
+
+;; Text of a manifest, whose size is checked before it is read.
+(def- manifest-text ((fd i64)) -> str !fs-ro
+  (let ((size (fd-size fd)))
+    (if (or (fx< size 0) (fx> size (max-manifest))) (error "larger than 16 MiB"))
+    (let ((text (fd-pread fd (fx+ size 1) 0)))
+      (if (fx= (len text) size) text (error "file changed while it was read")))))
+
+;; Expected entries of both checkpoints.
+(def- read-pins ((path str)) -> core/Pins (!fs !try)
+  (let ((fd (fd-open path (read-flags) 0)))
+    (if (fx< fd 0) (error (cat "ERROR: expected manifest is not a readable regular file (" (errno fd) "): " path)))
+    (match (rio/try-result (lambda () -> str (unwind-protect (manifest-text fd) (fd-close fd))))
+      ((res/Err e) (error (cat "ERROR: cannot read expected manifest " path ": " e)))
+      ((res/Ok text) (match (core/parse-manifest text) ((res/Ok pins) pins) ((res/Err e) (error e)))))))
+
+;; ---- Writing ----
+
+;; True when the soft limit behind column i of a line in /proc/self/limits admits size bytes. Linux compares file offsets
+;; with the limit as signed numbers, so a finite limit above the largest i64 admits nothing.
+(def- limit-admits ((limits str) (i i64) (size i64)) -> bool
+  (cond ((fx>= i (len limits)) nil)
+        ((fx= (byte limits i) 32) (limit-admits limits (fx+ i 1) size))
+        ((string-eq-at limits i "unlimited") t)
+        (t (let* ((end (string-find limits " " i)) (lim (if (fx> end i) (string-to-number (sub limits i end)) 0)))
+             (and (<= size lim) (<= lim 9223372036854775807))))))
+
+;; True on macOS, which has no /proc: its version file is there, and /proc/self is not.
+(def- macos-p () -> bool !fs-ro
+  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-p (at st 3)))))
+
+;; True when RLIMIT_FSIZE admits a file of size bytes. Beyond the limit, SIGXFSZ would end the process and leave the
+;; temporary file behind, so an unknown limit admits nothing. Only macOS, which cannot tell, relies on the check of each write.
+(def- size-admitted ((size i64)) -> bool (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+    ((res/Ok limits) (let ((i (string-find limits "Max file size" 0))) (and (fx>= i 0) (limit-admits limits (fx+ i 13) size))))
+    ((res/Err _e) (macos-p))))
+
+;; True when a name in a directory still refers to an open file. The open descriptor keeps the inode from being reused.
+(def- same-file ((fd i64) (dir i64) (name str)) -> bool !fs-ro
+  (let ((a (fd-fstat fd)) (b (fd-fstatat dir name 1)))
+    (and (vecp a) (vecp b) (= (at a 0) (at b 0)) (= (at a 1) (at b 1)))))
+
+;; Write all of text to an empty file and to the disk. The result is the cause of a failure, or nil.
+(def- write-all ((fd i64) (text str)) -> (? str) !fs
+  (let ((n (fd-pwrite fd text 0)))
+    (cond ((fx< n 0) (errno n))
+          ((fx< n (len text)) "incomplete write")
+          (t (failure (fd-fsync fd))))))
+
+;; Write the open temporary file tmp and rename it to name, or remove it. A file that another process has put in its place
+;; is neither published nor removed. The result is the cause of a failure, or nil.
+(def- fill-and-rename ((fd i64) (dir i64) (tmp str) (name str) (text str)) -> (? str) !fs
+  (let ((cause (or (write-all fd text)
+                   (if (same-file fd dir tmp) (failure (fd-renameat2 dir tmp dir name 0)) "temporary file was replaced"))))
+    (if (and (not (null cause)) (same-file fd dir tmp)) (fd-unlinkat dir tmp 0))
+    cause))
+
+;; Publish text under a name in an open directory. Only a regular file is replaced, and it is unchanged after a failure.
+;; The result is the cause of a failure, or nil.
+(def- publish-in ((dir i64) (name str) (text str)) -> (? str) !fs
+  (let ((old (fd-fstatat dir name 1)))
+    (cond
+      ((and (vecp old) (not (regular-p (at old 3)))) "not a regular file")
+      ((not (or (vecp old) (equal old -2))) (errno old))
+      (t (let* ((tmp (cat ".verify_manifest." (sh/rand-hex 12))) (fd (fd-openat dir tmp 77 420)))
+           (if (fx< fd 0) (errno fd) (unwind-protect (fill-and-rename fd dir tmp name text) (fd-close fd))))))))
+
+;; Write the manifest file. No directory of its path may be a link, and the path must not end in "/".
+(def- publish ((path str) (text str)) -> bool (!fs !try)
+  (let ((dir (walk (fd-open (if (fx= (byte path 0) 47) "/" ".") 512 0) path 0)))
+    (if (not (size-admitted (len text)))
+      (progn (fd-close dir) (error (cat "ERROR: file size limit is unknown or too small for " path))))
+    (let ((cause (cond ((fx< dir 0) (cat "cannot open its directory, " (errno dir)))
+                       ((fx= (byte path (fx- (len path) 1)) 47) (fd-close dir) "not a regular file")
+                       (t (unwind-protect (publish-in dir (sh/basename path) text) (fd-close dir))))))
+      (or (null cause)
+          (error (cat "ERROR: cannot write " path " (" cause "): it must be a new or regular file, and its directories must be"
+                      " readable and not links"))))))
+
+;; Print a line and check that all of it was written.
+(def- say ((text str)) -> i64 (!io !try)
+  (match (rio/try-result (lambda () -> bool (write-stdout (cat text "\n"))))
+    ((res/Ok _t) 0)
+    ((res/Err _e) (print-err "ERROR: cannot write to standard output") 1)))
+
+;; ---- Entry ----
+
+;; End of a message without its trailing newlines, which errors of the runtime have.
+(def- line-end ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (line-end s (fx- n 1)) n))
+
+;; Verify both checkpoints, write the report if a path is given, and return the summary.
+(def- run ((a core/Args)) -> str (!fs !try)
+  (let* ((bad (core/args-error a))
+         (_c (if (null bad) nil (error bad)))
+         (pinned (not (core/args-generate a)))
+         (pins (if pinned (read-pins (core/args-expected a)) (core/make-pins (map) (map))))
+         (flux (verify-dir (core/args-flux a) (core/flux) pinned (core/pins-flux pins)))
+         (dit (verify-dir (core/args-dit a) (core/dit) pinned (core/pins-dit pins))))
+    (if (not (equal (core/args-out a) "")) (publish (core/args-out a) (core/report flux dit)))
+    (core/summary a)))
+
+;; Run the command line and return its exit status.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (match (core/parse-args (cdr (sys-argv)))
+    ((core/Help) (say (core/help-text)))
+    ((core/Bad msg) (print-err (cat (core/usage-text) "\nverify_manifest.aln: error: " msg)) 2)
+    ((core/Run a)
+     (match (rio/try-result (lambda () -> str (run a)))
+       ((res/Ok line) (say line))
+       ((res/Err e) (print-err (sub e 0 (line-end e (len e)))) 1)))))
