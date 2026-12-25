@@ -1,0 +1,119 @@
+;;; Pure-CPU regression tests for dw.gpu_exec and dw.gpu_ml_bridge bounds and checked-launch guards.
+;;; Covers:
+;;;   1. dw-gpu-chk-launch: rejects launch errors, unknown tags, non-fixnum flags, and nonzero faults.
+;;;   2. dw-gpu-chk-topn-cnt: rejects negative max-out / wrapped negative i32 atomic counters and clamps > max-out.
+;;;   3. dw-gpu-chk-synth-range: enforces non-negative offsets, n <= 250M, and i64 (gi * 31 + 7) overflow ceiling.
+;;;   4. dw-gpu-ml-chk-pack-meta: enforces n, max-rows, i32 bounds, column dtypes (i32, i32, f64, f64), and nrows.
+;;;   5. dw-gpu-ht-build: enforces power-of-2 capacity in 16..8388608 (matching the 64 MiB f64 upload limit).
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_ml_bridge :as gml)
+
+;; Prints a test failure message and returns exit code 1.
+(def- fail! ((msg str)) -> i64 !io
+  (print (cat "FAIL: " msg))
+  1)
+
+;; Returns 0 when ok, else prints msg and returns 1.
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (fail! msg)))
+
+;; Returns true iff r is a DwErrInvalidArg.
+(def- inv-p ((r any)) -> bool
+  (match r ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+
+;; Returns true iff r is a DwErrTypeError.
+(def- ty-p ((r any)) -> bool
+  (match r ((res/Err (s/DwErrTypeError _)) t) (_ nil)))
+
+;; Returns true iff r is a DwErrOverflow.
+(def- ovf-p ((r any)) -> bool
+  (match r ((res/Err (s/DwErrOverflow _)) t) (_ nil)))
+
+;; Returns true iff r is a DwErrIo.
+(def- io-p ((r any)) -> bool
+  (match r ((res/Err (s/DwErrIo _)) t) (_ nil)))
+
+;; Tests dw-gpu-chk-launch on ok/0, ok/fault, err, unknown tag, and non-fixnum fault flags.
+(def- test-chk-launch () -> i64 !io
+  (+ (check (match (ge/dw-gpu-chk-launch (cons 'ok 0) "k") ((res/Ok v) (fx= v 0)) (_ nil)) "ok 0 accepted")
+     (check (inv-p (ge/dw-gpu-chk-launch (cons 'ok 1) "k")) "fault 1 rejected")
+     (check (inv-p (ge/dw-gpu-chk-launch (cons 'ok -1) "k")) "fault -1 rejected")
+     (check (io-p (ge/dw-gpu-chk-launch (cons 'err "boom") "k")) "err rejected")
+     (check (io-p (ge/dw-gpu-chk-launch (cons 'bad 0) "k")) "unknown tag rejected")
+     (check (io-p (ge/dw-gpu-chk-launch (cons 'ok nil) "k")) "nil fault payload rejected")
+     (check (io-p (ge/dw-gpu-chk-launch (cons 'ok "x") "k")) "str fault payload rejected")))
+
+;; Tests dw-gpu-chk-topn-cnt clamping, negative max-out rejection, and negative wraparound rejection.
+(def- test-chk-topn-cnt () -> i64 !io
+  (+ (check (match (ge/dw-gpu-chk-topn-cnt 0 0) ((res/Ok v) (fx= v 0)) (_ nil)) "topn 0/0 ok")
+     (check (match (ge/dw-gpu-chk-topn-cnt 0 16) ((res/Ok v) (fx= v 0)) (_ nil)) "topn 0/16 ok")
+     (check (match (ge/dw-gpu-chk-topn-cnt 16 16) ((res/Ok v) (fx= v 16)) (_ nil)) "topn exact ok")
+     (check (match (ge/dw-gpu-chk-topn-cnt 25 16) ((res/Ok v) (fx= v 16)) (_ nil)) "topn clamped ok")
+     (check (ovf-p (ge/dw-gpu-chk-topn-cnt -1 16)) "topn -1 overflow")
+     (check (ovf-p (ge/dw-gpu-chk-topn-cnt -2147483648 16)) "topn i32min overflow")
+     (check (inv-p (ge/dw-gpu-chk-topn-cnt 0 -1)) "topn neg max-out 0/-1 rejected")
+     (check (inv-p (ge/dw-gpu-chk-topn-cnt 10 -5)) "topn neg max-out 10/-5 rejected")))
+
+;; Tests dw-gpu-chk-synth-range bounds and exact i64 (gi * 31 + 7) overflow boundary.
+(def- test-chk-synth-range () -> i64 !io
+  (+ (check (match (ge/dw-gpu-chk-synth-range 0 0) ((res/Ok v) (fx= v 0)) (_ nil)) "synth 0/0 ok")
+     (check (match (ge/dw-gpu-chk-synth-range 0 250000000) ((res/Ok v) (fx= v 250000000)) (_ nil)) "synth 250M ok")
+     (check (inv-p (ge/dw-gpu-chk-synth-range -1 1)) "synth neg offset rejected")
+     (check (inv-p (ge/dw-gpu-chk-synth-range 0 -1)) "synth neg n rejected")
+     (check (inv-p (ge/dw-gpu-chk-synth-range 0 250000001)) "synth n > 250M rejected")
+     (check (match (ge/dw-gpu-chk-synth-range 297528130221121800 1) ((res/Ok v) (fx= v 1)) (_ nil)) "synth exact max gi ok")
+     (check (ovf-p (ge/dw-gpu-chk-synth-range 297528130221121801 1)) "synth max gi + 1 overflow")
+     (check (match (ge/dw-gpu-chk-synth-range 297528130221121799 2) ((res/Ok v) (fx= v 2)) (_ nil)) "synth 2-row max gi ok")
+     (check (ovf-p (ge/dw-gpu-chk-synth-range 297528130221121800 2)) "synth 2-row overflow")
+     (check (match (ge/dw-gpu-chk-synth-range 297528130221121800 0) ((res/Ok v) (fx= v 0)) (_ nil)) "synth 0-row max off ok")
+     (check (ovf-p (ge/dw-gpu-chk-synth-range 297528130221121801 0)) "synth 0-row off+1 overflow")))
+
+;; Tests dw-gpu-ml-chk-pack-meta n, max-rows, and two-sided i32 scalar bounds.
+(def- test-ml-pack-bounds () -> i64 !io
+  (+ (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 100 50 10) ((res/Ok v) (fx= v 10)) (_ nil)) "pack valid ok")
+     (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 2147483647 2147483647 2147483647 2147483647
+                                                2147483647 -2147483648 2147483647 -2147483648 60000000)
+              ((res/Ok v) (fx= v 2147483647)) (_ nil)) "pack exact upper/lower valid bounds ok")
+     (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 2147483647 -2147483648 2147483647 1)
+              ((res/Ok v) (fx= v 10)) (_ nil)) "pack flipped i32 edges ok")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 0 0 100 50 10)) "pack n=0 rejected")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 -1 0 100 50 10)) "pack n=-1 rejected")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 2147483648 2147483648 2147483648 2147483648
+                                                2147483648 0 100 50 10)) "pack n>i32max rejected")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 100 50 0)) "pack max-rows=0 rejected")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 100 50 -1)) "pack max-rows=-1 rejected")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 100 50 60000001)) "pack max-rows>60M rejected")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 -2147483649 100 50 10)) "pack d-lo underflow")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 2147483648 100 50 10)) "pack d-lo overflow")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 -2147483649 50 10)) "pack d-hi underflow")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 2147483648 50 10)) "pack d-hi overflow")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 100 -2147483649 10)) "pack q-hi underflow")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 100 2147483648 10)) "pack q-hi overflow")))
+
+;; Tests dw-gpu-ml-chk-pack-meta dtype and per-column length validation plus dw-gpu-ht-build cap ceiling.
+(def- test-ml-pack-cols-and-ht () -> i64 !io
+  (+ (check (ty-p (gml/dw-gpu-ml-chk-pack-meta 'f64 'i32 'f64 'f64 10 10 10 10 10 0 100 50 10)) "pack bad sd dtype")
+     (check (ty-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'f64 'f64 'f64 10 10 10 10 10 0 100 50 10)) "pack bad qty dtype")
+     (check (ty-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'i32 'f64 10 10 10 10 10 0 100 50 10)) "pack bad ep dtype")
+     (check (ty-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'i32 10 10 10 10 10 0 100 50 10)) "pack bad disc dtype")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 9 10 10 10 10 0 100 50 10)) "pack short sd")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 9 10 10 10 0 100 50 10)) "pack short qty")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 9 10 10 0 100 50 10)) "pack short ep")
+     (check (inv-p (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 9 10 0 100 50 10)) "pack short disc")
+     (check (inv-p (ge/dw-gpu-ht-build (i32-vec-make 1 1) (f64-vec-make 1 1.0) 8)) "ht cap 8 rejected")
+     (check (inv-p (ge/dw-gpu-ht-build (i32-vec-make 1 1) (f64-vec-make 1 1.0) 16777216)) "ht cap 16M rejected (>64MiB f64)")
+     (check (match (ge/dw-gpu-ht-build (i32-vec-make 1 1) (f64-vec-make 1 1.0) 16) ((res/Ok _) t) (_ nil)) "ht cap 16 ok")))
+
+;; Runs all pure-CPU dw.gpu_exec and dw.gpu_ml_bridge bounds and checked-launch checks.
+(def main () -> i64 !io
+  (let ((fails (+ (test-chk-launch)
+                  (test-chk-topn-cnt)
+                  (test-chk-synth-range)
+                  (test-ml-pack-bounds)
+                  (test-ml-pack-cols-and-ht))))
+    (if (fx= fails 0)
+      (progn (print "DW_GPU_EXEC_ML_BOUNDS_OK ALL_TESTS_PASSED") 0)
+      (progn (print (cat "DW_GPU_EXEC_ML_BOUNDS_FAILED " (str fails))) 1))))

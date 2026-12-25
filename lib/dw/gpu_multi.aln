@@ -18,6 +18,7 @@
     dw-mgpu-hash-join-agg-exec dw-mgpu-radix-topn-i32-exec)
 
   (import result :as res)
+  (import ml.runtime :as rt)
   (import dw.schema :as s)
   (import dw.gpu_exec :as ge)
 
@@ -164,19 +165,24 @@
   ;; Allocate, synthesize, and sync one GPU shard [row-offset .. row-offset + nrows) in VRAM.
   (def dw-mgpu-synth-one-shard ((ctx ge/DwGpuCtx) (row-offset i64) (nrows i64))
                                -> (res/Result DwMultiGpuShard s/DwErr) (!io !fs !net !try)
-    (match (alloc-launch-shard ctx row-offset nrows)
-      ((res/Err e) (res/Err e))
-      ((res/Ok sh)
-       (match (ge/dw-gpu-sync ctx)
-         ((res/Err e) (progn (free-one-shard sh) (res/Err e)))
-         ((res/Ok _) (res/Ok sh))))))
+    (if (fx<= nrows 0)
+      (res/Err (s/DwErrInvalidArg "dw-mgpu-synth-one-shard: nrows must be > 0"))
+      (match (ge/dw-gpu-chk-synth-range row-offset nrows)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (alloc-launch-shard ctx row-offset nrows)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sh)
+            (match (ge/dw-gpu-sync ctx)
+              ((res/Err e) (progn (free-one-shard sh) (res/Err e)))
+              ((res/Ok _) (res/Ok sh)))))))))
 
   ;; Synthesize `total-rows` evenly sharded across all GPUs in hardware-overlapped VRAM parallel.
   (def dw-mgpu-synth-shards ((cl DwMultiGpuCluster) (total-rows i64))
                             -> (res/Result (pvec DwMultiGpuShard) s/DwErr) (!io !fs !net !try)
     (let ((ng (dwmultigpucluster-ngpus cl)))
-      (if (or (fx<= total-rows 0) (fx<= ng 0) (fx> (fx+ (fx/ (fx- total-rows 1) ng) 1) 250000000))
-        (res/Err (s/DwErrInvalidArg "dw-mgpu-synth-shards: per-GPU shard size must be in 1..250000000"))
+      (if (or (fx<= total-rows 0) (fx<= ng 0) (fx< total-rows ng) (fx> (fx+ (fx/ (fx- total-rows 1) ng) 1) 250000000))
+        (res/Err (s/DwErrInvalidArg "dw-mgpu-synth-shards: total-rows >= ng and per-GPU shard size in 1..250000000"))
         (let ((base (fx/ total-rows ng))
               (rem (fxmod total-rows ng)))
           (match (synth-launch-lp (dwmultigpucluster-ctxs cl) 0 ng base rem (pvec-empty))
@@ -227,13 +233,28 @@
         ((res/Err e) (q6-collect-lp shards flags (fx+ i 1) n acc (if (null err) e err)))
         ((res/Ok v) (q6-collect-lp shards flags (fx+ i 1) n (f64+ acc v) err)))))
 
+  ;; Single-pass O(G) loop checking that all shards in [i..n) own distinct runtime sessions.
+  (def- shards-unique-ctx-lp ((shards (pvec DwMultiGpuShard)) (i i64) (n i64) (seen (map i64 bool))) -> bool
+    (if (fx>= i n)
+      t
+      (let ((sk (rt/rtsession-sock (ge/dwgpuctx-sess (dwmultigpushard-ctx (pvec-ref shards i))))))
+        (if (has seen sk)
+          nil
+          (shards-unique-ctx-lp shards (fx+ i 1) n (put seen sk t))))))
+
+  ;; Return true iff all shards in [i..n) own distinct GPU contexts/sessions (prevents fan-out scratch clobber).
+  (def- shards-unique-ctx-p ((shards (pvec DwMultiGpuShard)) (i i64) (n i64)) -> bool
+    (shards-unique-ctx-lp shards i n (map)))
+
   ;; Execute multi-GPU fused TPC-H Q6 overlapping all GPUs simultaneously (deterministic ascending sum).
   (def dw-mgpu-q6-exec ((shards (pvec DwMultiGpuShard)) (sd-lo i64) (sd-hi i64) (qty-hi i64)
                         (d-lo f64) (d-hi f64)) -> (res/Result f64 s/DwErr) (!io !fs-ro !net !try)
     (let ((ng (pvec-len shards)))
-      (match (q6-launch-lp shards 0 ng sd-lo sd-hi qty-hi d-lo d-hi (pvec-empty))
-        ((res/Err e) (res/Err e))
-        ((res/Ok flags) (q6-collect-lp shards flags 0 ng 0.0 nil)))))
+      (if (not (shards-unique-ctx-p shards 0 ng))
+        (res/Err (s/DwErrInvalidArg "dw-mgpu-q6-exec: shards must not share a DwGpuCtx/session"))
+        (match (q6-launch-lp shards 0 ng sd-lo sd-hi qty-hi d-lo d-hi (pvec-empty))
+          ((res/Err e) (res/Err e))
+          ((res/Ok flags) (q6-collect-lp shards flags 0 ng 0.0 nil))))))
 
   ;; Fan-out launch Q1 on shards[i..n), draining already-launched GPUs on partial failure.
   (def- q1-launch-lp ((shards (pvec DwMultiGpuShard)) (i i64) (n i64) (sd-hi i64) (flags (pvec bool)))
@@ -280,9 +301,11 @@
   (def dw-mgpu-q1-exec ((shards (pvec DwMultiGpuShard)) (sd-hi i64))
                        -> (res/Result (pair i64-vec f64-vec) s/DwErr) (!io !fs-ro !net !try)
     (let ((ng (pvec-len shards)))
-      (match (q1-launch-lp shards 0 ng sd-hi (pvec-empty))
-        ((res/Err e) (res/Err e))
-        ((res/Ok flags) (q1-collect-lp shards flags 0 ng (i64-vec-make 6 0) (f64-vec-make 6 0.0) nil)))))
+      (if (not (shards-unique-ctx-p shards 0 ng))
+        (res/Err (s/DwErrInvalidArg "dw-mgpu-q1-exec: shards must not share a DwGpuCtx/session"))
+        (match (q1-launch-lp shards 0 ng sd-hi (pvec-empty))
+          ((res/Err e) (res/Err e))
+          ((res/Ok flags) (q1-collect-lp shards flags 0 ng (i64-vec-make 6 0) (f64-vec-make 6 0.0) nil))))))
 
   ;; Add f32-vec src[i..n) into mutable f64-vec dst[i..n).
   (def- add-f32-into-f64 ((src f32-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
@@ -346,11 +369,15 @@
                                    (ht-keys-v (pvec ge/DwGpuCol)) (ht-mult-v (pvec ge/DwGpuCol)))
                                   -> (res/Result f64 s/DwErr) (!io !fs-ro !net !try)
     (let ((ng (pvec-len shards)))
-      (if (or (not (fx= ng (pvec-len ht-keys-v))) (not (fx= ng (pvec-len ht-mult-v))))
-        (res/Err (s/DwErrInvalidArg "dw-mgpu-hash-join-agg-exec: hash-table broadcast count mismatch"))
-        (match (hjoin-launch-lp shards ht-keys-v ht-mult-v 0 ng (pvec-empty))
-          ((res/Err e) (res/Err e))
-          ((res/Ok flags) (q6-collect-lp shards flags 0 ng 0.0 nil))))))
+      (cond
+        ((or (not (fx= ng (pvec-len ht-keys-v))) (not (fx= ng (pvec-len ht-mult-v))))
+         (res/Err (s/DwErrInvalidArg "dw-mgpu-hash-join-agg-exec: hash-table broadcast count mismatch")))
+        ((not (shards-unique-ctx-p shards 0 ng))
+         (res/Err (s/DwErrInvalidArg "dw-mgpu-hash-join-agg-exec: shards must not share a DwGpuCtx/session")))
+        (t
+         (match (hjoin-launch-lp shards ht-keys-v ht-mult-v 0 ng (pvec-empty))
+           ((res/Err e) (res/Err e))
+           ((res/Ok flags) (q6-collect-lp shards flags 0 ng 0.0 nil)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Exact 4-Pass Multi-GPU Radix Histogram + Threshold Top-K over 1B+ Rows
