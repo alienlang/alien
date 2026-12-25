@@ -1343,8 +1343,9 @@
                    (set-st rt1b (raftnodert-with-pend-idx 0) (raftnodert-with-pend-one nil)
                      (raftnodert-with-pend-w (make-map)) (raftnodert-with-pend-r nil)))))
            (st2 (raftnodert-st rt2))
-           (rt3 (if (fx>= (fx- (raftnodestate-last-applied st2) (raftnodestate-snapshot-index st2))
-                          (rw/compact-threshold))
+           ;; A restart forgets the commit index. The snapshot of a leader that has just left keeps its removal committed.
+           (rt3 (if (or self-removed (fx>= (fx- (raftnodestate-last-applied st2) (raftnodestate-snapshot-index st2))
+                                           (rw/compact-threshold)))
                   (car (node-compact-now rt2))
                   rt2)))
       (if (or (not (fx= (raftnodestate-term old) (raftnodestate-term st2)))
@@ -1382,7 +1383,7 @@
                     (raftnodert-with-leader-idle (rw/min-election-ticks)))))
         (announce rt1) (cons rt1 t))))
 
-  ;; Logical clock tick: leaders heartbeat; voters count ticks and elect; removed nodes stay silent.
+  ;; Logical clock tick: leaders heartbeat; voters count ticks and elect; nodes whose removal is committed stay silent.
   (def- node-tick ((rt RaftNodeRt)) -> RaftNodeRt !actors
     (let* ((st (raftnodert-st rt))
            (vs (raftnodert-voters rt))
@@ -1397,7 +1398,10 @@
         ((follower candidate)
           (let ((rt0 (raftnodert-with-leader-idle rt lidle)))
             (cond
-              ((not (rs/voters-has vs (raftnodestate-id st))) rt0)
+              ;; A server outside its configuration is quiet only once the removal is committed (Raft thesis 4.2.2). Until
+              ;; then its log may be the only one that can win, and nobody else could lead.
+              ((and (not (rs/voters-has vs (raftnodestate-id st)))
+                    (fx<= (raftnodert-config-index rt) (raftnodestate-commit-index st))) rt0)
               ((fx>= idle (rw/election-ticks-calc (raftnodestate-id st) (raftnodestate-term st) (len vs) (not (null (raftnodert-store rt)))))
                (start-election (raftnodert-with-idle rt0 0)))
               (t (raftnodert-with-idle rt0 idle))))))))

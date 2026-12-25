@@ -14,6 +14,8 @@
 ;;;      4.2.3).
 ;;;   8. A follower whose log diverged is repaired, since its refusals are not taken for acceptance (Section 5.3).
 ;;;   9. A leader that has removed itself does not run for election once the removal is committed (thesis 4.2.2).
+;;;  10. Until then it does, although it is no longer in its own configuration: its log may be the only one that can win
+;;;      (thesis 4.2.2, Figure 4.6).
 
 (import acr_raft :as raft)
 (import acr_actor_helpers :only (sleep-ms))
@@ -254,6 +256,37 @@
       (check "the removed leader does not raise its term" (fx= (raft/raftnodestate-term (state-of c l)) term)))
     (check "stop the rest" (raft/raft-cluster-stop c))))
 
+;; Two nodes. The leader removes itself while it is cut off, so the removal is in its log alone. The other node still counts
+;; both, and cannot win against the longer log. Only the removed node can, and it commits its removal by leading.
+(def- test-uncommitted-removal-still-elects () -> bool !actors
+  (let* ((c (raft/raft-cluster-start 2)) (l (raft/raft-await-leader c 3000)) (o (fx- 1 l)))
+    (check "write with both nodes" (raft/raft-kv-put c "a" "1" 4000))
+    (check "cut off the leader" (raft/raft-partition c (list l) (list o)))
+    (check "its own removal cannot commit alone" (not (raft/raft-remove-voter-on c l l 300)))
+    (check "it is outside its own configuration" (equal (raft/raft-node-voters c l) (list o)))
+    ;; Long enough for the other node to run for election, so the old leader steps down when it hears of the higher term.
+    (check "the other node raises its term" (await-term c o (fx+ (raft/raftnodestate-term (state-of c l)) 1) 5000))
+    (check "heal the pair" (raft/raft-heal c))
+    (check "a leader is elected and commits" (raft/raft-kv-put c "b" "2" 10000))
+    (check "the removal took effect" (await-voters c o (list o) 5000))
+    (check "the other node leads" (await-leader-is c o 5000))
+    (check "it commits alone" (raft/raft-kv-put c "c" "3" 4000))
+    (check "stop the pair" (raft/raft-cluster-stop c))))
+
+;; Wait up to ms for replica id to use the voters vs.
+(def- await-voters ((c raft/RaftCluster) (id i64) (vs (list i64)) (ms i64)) -> bool !actors
+  (cond
+    ((equal (raft/raft-node-voters c id) vs) t)
+    ((fx<= ms 0) nil)
+    (t (sleep-ms 20) (await-voters c id vs (fx- ms 20)))))
+
+;; Wait up to ms for replica id to lead.
+(def- await-leader-is ((c raft/RaftCluster) (id i64) (ms i64)) -> bool !actors
+  (cond
+    ((eq (raft/raftnodestate-role (state-of c id)) 'leader) t)
+    ((fx<= ms 0) nil)
+    (t (sleep-ms 20) (await-leader-is c id (fx- ms 20)))))
+
 ;; Which of two logs is the newer one: the higher last term, then the higher last index (Raft Section 5.4.1).
 (def- test-log-order () -> bool
   (check "a higher term wins against a longer log" (raft/raft-log-up-to-date 2 1 1 9))
@@ -273,6 +306,7 @@
   (test-sole-voter-keeps-lease)
   (test-diverged-log-repair)
   (test-removed-leader-stays-silent)
+  (test-uncommitted-removal-still-elects)
   (print (cat "PASS t77_acr_raft_callers: leader-commit=2401 follower-commit=ok refusal=ok voters=ok reads=25 "
-              "partition=ok lease=ok repair=ok silence=ok"))
+              "partition=ok lease=ok repair=ok silence=ok removal=ok"))
   0)

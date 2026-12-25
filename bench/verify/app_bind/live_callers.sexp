@@ -100,7 +100,8 @@
     (call "lib/acr_raft.aln" node-progress
       (self-removed (and (fx> (raftnodert-config-index rt1) 0) (eq (raftnodestate-role st1) 'leader) (not (rs/voters-has (raftnodert-voters rt1) (raftnodestate-id st1))) (fx>= (raftnodestate-commit-index st1) (raftnodert-config-index rt1)))))
     (call "lib/acr_raft.aln" node-tick (if (and (fx= (len vs) 1) (rs/voters-has vs (raftnodestate-id st))) _ _))
-    (call "lib/acr_raft.aln" node-tick ((not (rs/voters-has vs (raftnodestate-id st))) _)))
+    (call "lib/acr_raft.aln" node-tick
+      ((and (not (rs/voters-has vs (raftnodestate-id st))) (fx<= (raftnodert-config-index rt) (raftnodestate-commit-index st))) _)))
   (root "acr_raft_store/voters-add"
     (call "lib/acr_raft_wire.aln" apply-cfg-cmd ((eq tag 'cfg-add) (rs/voters-add vs nid))))
   (root "acr_raft_store/voters-rem"
