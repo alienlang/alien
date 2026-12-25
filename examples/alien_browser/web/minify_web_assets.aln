@@ -1,38 +1,256 @@
 #!/usr/bin/env alien-run
-;;; examples/alien_browser/web/minify_web_assets.aln -- Minify AlienBrowser Web shell JS & CSS
-;;; Reuses shared `lib/touch/web_bundle.aln` (`minify-glue-js` + `minify-css`, Wave 20B `c506f7eca`)
-;;; to produce deployment-ready minified `browser_demo.mjs`, `browser_demo.css`, `browser_persist_alienfs.mjs`,
-;;; and `browser_reader_ai.mjs` while preserving exact ES module syntax (`node --check` verified).
+;;; examples/alien_browser/web/minify_web_assets.aln -- Minify the AlienBrowser web shell's JS & CSS
+;;; Reuses shared `lib/touch/web_bundle.aln` (`minify-glue-js`) for ES modules (`node --check` verified) and a
+;;; single-pass O(N) zero-sentinel W3C CSS Syntax Level 3 minifier (`minify-css-safe`) for stylesheets.
 ;;; Run: ./build/alien-run --lib-dir lib examples/alien_browser/web/minify_web_assets.aln -- <out-dir>
 
 (import touch.web_bundle :as wb)
 (import sh :as sh)
+(import str :as s)
 
 (def- pct-cut ((orig i64) (min-b i64)) -> i64
   (if (<= orig 0) 0 (/ (* (- orig min-b) 100) orig)))
 
-;; Entrypoint: minify all web shell JS/CSS modules into `<out-dir>`.
+;; Every module the shell imports, statically or on demand, plus its stylesheet.
+(def- assets () -> (list str)
+  (list "browser_demo.mjs" "browser_demo.css" "browser_wasm_host.mjs" "browser_v18_guards.mjs"
+        "browser_persist_alienfs.mjs" "browser_reader_ai.mjs"))
+
+;; True when byte `b` is ASCII whitespace (space, tab, LF, CR, FF).
+(def- css-ws? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)))
+
+;; True when byte `b` is an ASCII digit (`0`-`9`).
+(def- css-digit? ((b i64)) -> bool
+  (and (fx>= b 48) (fx<= b 57)))
+
+;; True when byte `b` is an ASCII hex digit (`0`-`9`, `A`-`F`, `a`-`f`).
+(def- css-hex? ((b i64)) -> bool
+  (or (css-digit? b) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+
+;; True when byte `b` can appear inside a CSS identifier (`[A-Za-z0-9_-]` or non-ASCII UTF-8).
+(def- css-ident-byte? ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 65) (fx<= b 90))
+      (css-digit? b)
+      (fx= b 45) (fx= b 95) (fx>= b 128)))
+
+;; Scan past a single- or double-quoted CSS string starting after opening quote `q`, honoring `\` escapes.
+(def- scan-css-str ((src str) (i i64) (n i64) (q i64)) -> i64
+  (if (fx>= i n) n
+    (let ((b (byte src i)))
+      (cond
+        ((and (fx= b 92) (fx< (fx+ i 1) n)) (scan-css-str src (fx+ i 2) n q))
+        ((fx= b q) (fx+ i 1))
+        (t (scan-css-str src (fx+ i 1) n q))))))
+
+;; Scan past a `/*...*/` block comment starting after `/*`.
+(def- scan-css-cmt ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((and (fx= (byte src i) 42) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 47))
+     (fx+ i 2))
+    (t (scan-css-cmt src (fx+ i 1) n))))
+
+;; True when `src[i..]` begins a standalone case-insensitive `url(` token (not preceded by an ident byte).
+(def- css-url-at? ((src str) (i i64) (n i64) (prev-b i64)) -> bool
+  (and (not (css-ident-byte? prev-b))
+       (fx< (fx+ i 3) n)
+       (or (fx= (byte src i) 117) (fx= (byte src i) 85))
+       (or (fx= (byte src (fx+ i 1)) 114) (fx= (byte src (fx+ i 1)) 82))
+       (or (fx= (byte src (fx+ i 2)) 108) (fx= (byte src (fx+ i 2)) 76))
+       (fx= (byte src (fx+ i 3)) 40)))
+
+;; Scan past CSS `url(...)` starting after opening `(`, honoring quotes and `\` escapes.
+(def- scan-css-url ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) n
+    (let ((b (byte src i)))
+      (cond
+        ((and (fx= b 92) (fx< (fx+ i 1) n)) (scan-css-url src (fx+ i 2) n))
+        ((or (fx= b 34) (fx= b 39)) (scan-css-url src (scan-css-str src (fx+ i 1) n b) n))
+        ((fx= b 41) (fx+ i 1))
+        (t (scan-css-url src (fx+ i 1) n))))))
+
+;; Consume up to `rem` ASCII hex digits starting at `i` (CSS hex escape body).
+(def- scan-css-hex ((src str) (i i64) (n i64) (rem i64)) -> i64
+  (if (or (fx<= rem 0) (fx>= i n) (not (css-hex? (byte src i))))
+    i
+    (scan-css-hex src (fx+ i 1) n (fx- rem 1))))
+
+;; Scan one contiguous run of ASCII whitespace and `/*...*/` comments in strictly O(run-length) time.
+;; Returns `(cons end-index has-whitespace?)`.
+(def- scan-ws-cmt-run ((src str) (i i64) (n i64) (has-ws bool)) -> (pair i64 bool)
+  (cond
+    ((fx>= i n) (cons i has-ws))
+    ((css-ws? (byte src i)) (scan-ws-cmt-run src (fx+ i 1) n t))
+    ((and (fx= (byte src i) 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 42))
+     (scan-ws-cmt-run src (scan-css-cmt src (fx+ i 2) n) n has-ws))
+    (t (cons i has-ws))))
+
+;; True when stripping a comment-only run between `prev-b` and `src[j..]` could fuse adjacent CSS tokens
+;; per W3C CSS Syntax Level 3 Section 9.
+(def- css-cmt-sep? ((prev-b i64) (src str) (j i64) (n i64)) -> bool
+  (if (or (fx= prev-b 0) (fx>= j n))
+    nil
+    (let ((nxt (byte src j))
+          (nxt2 (if (fx< (fx+ j 1) n) (byte src (fx+ j 1)) 0)))
+      (or
+        (and (css-digit? prev-b) (fx= nxt 37))
+        (and (or (css-ident-byte? prev-b) (fx= prev-b 37))
+             (or (css-ident-byte? nxt) (fx= nxt 92) (fx= nxt 40) (fx= nxt 43)))
+        (and (or (css-digit? prev-b) (fx= prev-b 43) (fx= prev-b 45))
+             (fx= nxt 46) (css-digit? nxt2))
+        (and (or (fx= prev-b 43) (fx= prev-b 46)) (css-digit? nxt))
+        (and (or (fx= prev-b 35) (fx= prev-b 64)) (or (css-ident-byte? nxt) (fx= nxt 92)))
+        (and (fx= prev-b 45) (fx= nxt 62))
+        (and (fx= prev-b 47) (fx= nxt 42))
+        (and (fx= prev-b 124) (fx= nxt 124))
+        (and (fx= nxt 61)
+             (or (fx= prev-b 126) (fx= prev-b 124) (fx= prev-b 94) (fx= prev-b 36) (fx= prev-b 42)))
+        (and (fx= prev-b 60) (fx= nxt 33))
+        (and (fx= prev-b 33) (fx= nxt 45) (fx= nxt2 45))))))
+
+;; True when ASCII whitespace between `prev-b` and `nxt` can be safely dropped without changing CSS semantics.
+;; Preserves spaces around `+`/`-` (`calc(100% + 4px)`), before `:` (`a :hover`), between `:` and `:`,
+;; before `(` (`calc (5px)`, `@media and (min-width:1px)`), and between `-` and `>` (`-- >`).
+(def- css-drop-ws? ((prev-b i64) (nxt i64)) -> bool
+  (or (fx= prev-b 123) (fx= prev-b 125) (fx= prev-b 59) (fx= prev-b 44)
+      (fx= prev-b 62) (fx= prev-b 40)
+      (and (fx= prev-b 58) (not (fx= nxt 58)))
+      (fx= nxt 123) (fx= nxt 125) (fx= nxt 59) (fx= nxt 44) (fx= nxt 41)
+      (and (fx= nxt 62) (not (fx= prev-b 45)))))
+
+;; Keep custom-property value state (`cp-state >= 4`), otherwise return `fallback`.
+(def- keep-cp-val ((cp-state i64) (fallback i64)) -> i64
+  (if (fx>= cp-state 4) cp-state fallback))
+
+;; True when whitespace inside a custom-property value (`cp-state >= 4`) is trailing before the
+;; declaration terminator (`;` or `}` at `cp-base`, or `)` closing a `style(--x: ...)` group).
+(def- cp-val-drop-ws? ((cp-state i64) (pdepth i64) (nxt i64)) -> bool
+  (let ((base (fx- cp-state 4)))
+    (and (fx= pdepth base)
+         (or (fx= nxt 59) (fx= nxt 125) (and (fx> base 0) (fx= nxt 41))))))
+
+;; Single-pass O(N) zero-sentinel W3C CSS Syntax Level 3 minifier loop.
+;; `cp-state`: 0=none, 1=saw `--` at decl-start, 2=in custom-prop ident, 3=post-ident ws/cmt before `:`,
+;; `>= 4`=inside custom-property value started at `pdepth == (cp-state - 4)` (preserves token-stream ws).
+(def- minify-css-loop ((src str) (i i64) (n i64) (pdepth i64) (decl-start bool)
+                       (cp-state i64) (prev-b i64) (prev-hex bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte src i)))
+      (cond
+        ((and (fx= b 92) (fx< (fx+ i 1) n))
+         (let ((nb (byte src (fx+ i 1))))
+           (cond
+             ((css-hex? nb)
+              (let* ((he (scan-css-hex src (fx+ i 1) n 6))
+                     (ncp (keep-cp-val cp-state (if (or (fx= cp-state 1) (fx= cp-state 2)) 2 0)))
+                     ((sb1 !strbuf) (strbuf-push-str! sb (sub src i he))))
+                (if (and (fx< he n) (css-ws? (byte src he)))
+                  (let ((j (if (and (fx= (byte src he) 13) (fx< (fx+ he 1) n) (fx= (byte src (fx+ he 1)) 10))
+                             (fx+ he 2)
+                             (fx+ he 1))))
+                    (minify-css-loop src j n pdepth nil ncp 97 nil (strbuf-push-byte! sb1 32)))
+                  (minify-css-loop src he n pdepth nil ncp 97 t sb1))))
+             ((or (fx= nb 10) (fx= nb 13) (fx= nb 12))
+              (let ((out-nb (if (fx= nb 12) 10 nb)))
+                (minify-css-loop src (fx+ i 2) n pdepth nil (keep-cp-val cp-state 0) out-nb nil
+                  (strbuf-push-byte! (strbuf-push-byte! sb 92) out-nb))))
+             (t
+              (let ((ncp (keep-cp-val cp-state (if (or (fx= cp-state 1) (fx= cp-state 2)) 2 0))))
+                (minify-css-loop src (fx+ i 2) n pdepth nil ncp 97 nil
+                  (strbuf-push-str! sb (sub src i (fx+ i 2)))))))))
+        ((or (fx= b 34) (fx= b 39))
+         (let ((j (scan-css-str src (fx+ i 1) n b)))
+           (minify-css-loop src j n pdepth nil (keep-cp-val cp-state 0) b nil (strbuf-push-str! sb (sub src i j)))))
+        ((css-url-at? src i n prev-b)
+         (let ((j (scan-css-url src (fx+ i 4) n)))
+           (minify-css-loop src j n pdepth nil (keep-cp-val cp-state 0) 41 nil (strbuf-push-str! sb (sub src i j)))))
+        ((or (css-ws? b) (and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 42)))
+         (let* ((run (scan-ws-cmt-run src i n nil))
+                (j (car run))
+                (has-ws (cdr run))
+                (ncp (keep-cp-val cp-state (if (or (fx= cp-state 2) (fx= cp-state 3)) 3 0))))
+           (cond
+             ((or (fx= prev-b 0) (fx>= j n))
+              (minify-css-loop src j n pdepth decl-start ncp prev-b prev-hex sb))
+             ((not has-ws)
+              (if (css-cmt-sep? prev-b src j n)
+                (minify-css-loop src j n pdepth decl-start ncp 47 nil (strbuf-push-str! sb "/**/"))
+                (minify-css-loop src j n pdepth decl-start ncp prev-b prev-hex sb)))
+             ((if (fx>= cp-state 4) (cp-val-drop-ws? cp-state pdepth (byte src j)) (css-drop-ws? prev-b (byte src j)))
+              (minify-css-loop src j n pdepth decl-start ncp prev-b prev-hex sb))
+             (prev-hex
+              (minify-css-loop src j n pdepth decl-start ncp 32 nil (strbuf-push-str! sb "  ")))
+             (t
+              (minify-css-loop src j n pdepth decl-start ncp 32 nil (strbuf-push-byte! sb 32))))))
+        ((fx= b 40)
+         (minify-css-loop src (fx+ i 1) n (fx+ pdepth 1) (fx< cp-state 4) (keep-cp-val cp-state 0) b nil
+           (strbuf-push-byte! sb b)))
+        ((fx= b 41)
+         (let* ((np (if (fx> pdepth 0) (fx- pdepth 1) 0))
+                (ncp (if (and (fx>= cp-state 4) (not (and (fx> (fx- cp-state 4) 0) (fx= pdepth (fx- cp-state 4)))))
+                       cp-state
+                       0)))
+           (minify-css-loop src (fx+ i 1) n np nil ncp b nil (strbuf-push-byte! sb b))))
+        ((or (fx= b 123) (and (fx>= cp-state 4) (fx= b 91)))
+         (if (fx>= cp-state 4)
+           (minify-css-loop src (fx+ i 1) n (fx+ pdepth 1) nil cp-state b nil (strbuf-push-byte! sb b))
+           (minify-css-loop src (fx+ i 1) n pdepth (fx= pdepth 0) 0 b nil (strbuf-push-byte! sb b))))
+        ((fx= b 125)
+         (if (and (fx>= cp-state 4) (fx> pdepth (fx- cp-state 4)))
+           (minify-css-loop src (fx+ i 1) n (fx- pdepth 1) nil cp-state b nil (strbuf-push-byte! sb b))
+           (minify-css-loop src (fx+ i 1) n pdepth (fx= pdepth 0) 0 b nil (strbuf-push-byte! sb b))))
+        ((and (fx>= cp-state 4) (fx= b 93))
+         (let ((np (if (fx> pdepth (fx- cp-state 4)) (fx- pdepth 1) pdepth)))
+           (minify-css-loop src (fx+ i 1) n np nil cp-state b nil (strbuf-push-byte! sb b))))
+        ((fx= b 59)
+         (if (and (fx>= cp-state 4) (fx> pdepth (fx- cp-state 4)))
+           (minify-css-loop src (fx+ i 1) n pdepth nil cp-state b nil (strbuf-push-byte! sb b))
+           (minify-css-loop src (fx+ i 1) n pdepth (fx= pdepth 0) 0 b nil (strbuf-push-byte! sb b))))
+        ((and (fx= b 58) (or (fx= cp-state 2) (fx= cp-state 3)))
+         (let* ((run (scan-ws-cmt-run src (fx+ i 1) n nil))
+                (j (car run))
+                (has-ws (cdr run))
+                (nxt (if (fx< j n) (byte src j) 0))
+                (val-st (fx+ 4 pdepth)))
+           (if (and has-ws (or (fx= nxt 59) (fx= nxt 125) (fx= nxt 58) (fx= nxt 33) (and (fx> pdepth 0) (fx= nxt 41))))
+             (minify-css-loop src j n pdepth nil val-st 32 nil (strbuf-push-str! sb ": "))
+             (minify-css-loop src j n pdepth nil val-st 58 nil (strbuf-push-byte! sb 58)))))
+        ((and decl-start (fx< cp-state 4) (fx= b 45) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 45))
+         (minify-css-loop src (fx+ i 2) n pdepth nil 1 45 nil (strbuf-push-str! sb "--")))
+        (t
+         (let ((ncp (keep-cp-val cp-state (if (and (or (fx= cp-state 1) (fx= cp-state 2)) (css-ident-byte? b)) 2 0))))
+           (minify-css-loop src (fx+ i 1) n pdepth nil ncp b nil (strbuf-push-byte! sb b))))))))
+
+;; Single-pass O(N) zero-sentinel CSS minifier preserving W3C CSS Syntax Level 3 Section 9 comment
+;; token boundaries (`/**/`), CSS Custom Properties Level 1 space-toggle values (`--<ident>: ;` /
+;; `--<ident>: }`), escapes, quoted strings, and `url(...)`.
+(def- minify-css-safe ((src str)) -> str
+  (minify-css-loop src 0 (len src) 0 t 0 0 nil (strbuf-new (fx+ (len src) 16))))
+
+;; Minify each named asset into `out-dir` and report its byte cut.
+(def- minify-all ((names (list str)) (out-dir str)) -> i64 (!io !fs !fs-ro)
+  (if (null names)
+    0
+    (let* ((name (car names))
+           (src (read-file (cat "examples/alien_browser/web/" name)))
+           (out (if (s/ends-with name ".css") (minify-css-safe src) (wb/minify-glue-js src))))
+      (write-file (cat out-dir "/" name) out)
+      (print (cat "[minify-web] " name ": " (str (len src)) " -> " (str (len out)) " B (" (str (pct-cut (len src) (len out))) "% cut)\n"))
+      (minify-all (cdr names) out-dir))))
+
+;; Entrypoint: minify all web shell JS/CSS modules into `<out-dir>`, or `--css <in> <out>` for a single stylesheet.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
-         (out-dir (cond
-                    ((null args) "/tmp/ab-web-min")
-                    ((equal (car args) "--") (if (null (cdr args)) "/tmp/ab-web-min" (car (cdr args))))
-                    (t (car args))))
-         (_ (sh/mkdir-p out-dir))
-         (js-src (read-file "examples/alien_browser/web/browser_demo.mjs"))
-         (css-src (read-file "examples/alien_browser/web/browser_demo.css"))
-         (pers-src (read-file "examples/alien_browser/web/browser_persist_alienfs.mjs"))
-         (ai-src (read-file "examples/alien_browser/web/browser_reader_ai.mjs"))
-         (js-min (wb/minify-glue-js js-src))
-         (css-min (wb/minify-css css-src))
-         (pers-min (wb/minify-glue-js pers-src))
-         (ai-min (wb/minify-glue-js ai-src)))
-    (write-file (cat out-dir "/browser_demo.mjs") js-min)
-    (write-file (cat out-dir "/browser_demo.css") css-min)
-    (write-file (cat out-dir "/browser_persist_alienfs.mjs") pers-min)
-    (write-file (cat out-dir "/browser_reader_ai.mjs") ai-min)
-    (print (cat "[minify-web] browser_demo.mjs: " (str (len js-src)) " -> " (str (len js-min)) " B (" (str (pct-cut (len js-src) (len js-min))) "% cut)\n"))
-    (print (cat "[minify-web] browser_demo.css: " (str (len css-src)) " -> " (str (len css-min)) " B (" (str (pct-cut (len css-src) (len css-min))) "% cut)\n"))
-    (print (cat "[minify-web] browser_persist_alienfs.mjs: " (str (len pers-src)) " -> " (str (len pers-min)) " B (" (str (pct-cut (len pers-src) (len pers-min))) "% cut)\n"))
-    (print (cat "[minify-web] browser_reader_ai.mjs: " (str (len ai-src)) " -> " (str (len ai-min)) " B (" (str (pct-cut (len ai-src) (len ai-min))) "% cut)\n"))
-    0))
+         (rest (if (and args (equal (car args) "--")) (cdr args) args)))
+    (if (and rest (equal (car rest) "--css") (cdr rest) (cdr (cdr rest)))
+      (let* ((in-path (car (cdr rest)))
+             (out-path (car (cdr (cdr rest))))
+             (out (minify-css-safe (read-file in-path))))
+        (write-file out-path out)
+        0)
+      (let ((out-dir (if (null rest) "/tmp/ab-web-min" (car rest))))
+        (sh/mkdir-p out-dir)
+        (minify-all (assets) out-dir)))))

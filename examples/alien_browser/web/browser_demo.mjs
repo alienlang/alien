@@ -560,15 +560,14 @@ async function boot() {
       const paint = () => blit(r.srcWasm || W); let committed = true; S.blitInFlight = true;
       try {
         if (isHtmlOrPdfDoc()) {
-          const wm = W.callJson("browser_web_meta_json", []);
+          const wm = W.callJson("browser_web_meta_json", []), atomic = typeof W.e.browser_web_prepare_commit_frame === "function";
           const meta = wm ? { ok: !!wm.ok, frame_id: wm.frame_id, frame_complete: wm.frame_complete, content_rev: wm.content_rev } : null;
-          const af = sh("chrome", { op: "adoptFrame", meta, atomic: typeof W.e.browser_web_prepare_commit_frame === "function", prev: S.presentedFrameId | 0 });
+          const af = sh("chrome", { op: "adoptFrame", meta, atomic, prev: S.presentedFrameId | 0 });
           if (af?.updateRev) S.presentedContentRev = af.contentRev;
-          if (!af) {
-            S.presentedFrameId = 0; S.frameInteractive = false; committed = false;
-          } else {
+          if (!af) { S.presentedFrameId = 0; S.frameInteractive = false; committed = false; }
+          else {
             S.presentedFrameId = af.fid; S.frameInteractive = af.ok;
-            if (af.ok) committed = G.atomicHostCommitFrame(W, S.presentedFrameId, paint);
+            if (af.ok && atomic) committed = G.atomicHostCommitFrame(W, af.fid, paint);
             else paint();
           }
         } else paint();
