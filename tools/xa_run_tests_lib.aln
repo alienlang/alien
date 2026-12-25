@@ -409,7 +409,8 @@
       (pkg-job "lib-textidx-test" (list "textidx"))
       (vec "lib-diag-json-test" "tests/test_diag_json.aln" nil)
       (vec "lib-proc-group-test" "tests/test_proc_group.aln" nil)
-      (vec "lib-image-qa-test" "tests/test_image_qa.aln" nil)))
+      (vec "lib-image-qa-test" "tests/test_image_qa.aln" nil)
+      (vec "als-phase1-gates-test" "tests/tooling/als_phase1_gates_test.aln" nil)))
 
   ;; Preserve the order of the library package, scripting, and library jobs in Wave 1.
   (def xrt-wave1-lib-jobs () -> (list XrtLibJobSpec)

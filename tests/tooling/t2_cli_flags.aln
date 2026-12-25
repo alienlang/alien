@@ -2891,9 +2891,12 @@
 ;; accepted form of quoting. It names old_test.aln only as part of a longer name, and cmt_test.aln only after mark.
 (def- hyg-path-refs ((r str) (mark str)) -> str
   (let ((n (cat "tests/" r "/nested/")))
-    (cat "\n(list \"tests/" r "/demo/" n "pair_test.aln\" \"up/./" n "pair_test.aln\" \"" n "old_test.aln.bak\" 'x/" n "old_test.aln'\n"
-         "  \"./" n "dot_test.aln\" \"alien-run '" n "sq_test.aln' './" n "sqdot_test.aln'\" \"alien-run \\\"" n "esc_test.aln\\\"\")\n"
-         mark "\"" n "cmt_test.aln\"\n")))
+    (cat "\n(def main () (list \"tests/" r "/demo/" n "pair_test.aln\""
+         " \"up/./" n "pair_test.aln\" \"" n "old_test.aln.bak\""
+         " \"'x/" n "old_test.aln'\"\n"
+         "  \"./" n "dot_test.aln\" \"alien-run '" n "sq_test.aln'"
+         " './" n "sqdot_test.aln'\" \"alien-run \\\"" n "esc_test.aln\\\"\"\n"
+         "  " mark "\"" n "cmt_test.aln\"\n  ))\n")))
 
 ;; Verify check-test-hygiene reports unwired tests at any depth of tests/compiler and tests/multi_target, a path that
 ;; matches only part of a wired one or stands in a comment, and flat copies of moved tests. It must accept every complete
@@ -3022,9 +3025,18 @@
                (list "/bin/sh" "-c"
                      (cat "set -e; mkdir -p \"$2/lib\"; ln -s \"$1/build\" \"$2/\"; for r in multi_target compiler; do "
                           "mkdir -p \"$2/tests/$r/topic\"; printf '(module topic_help (export one) (def one () -> i64 1))\\n' > \"$2/tests/$r/topic_help.aln\"; "
-                          "printf '#!/usr/bin/env alien-run\\n(import topic_help :as h)\\n(def xa-cli-main () -> i64 (fx- (h/one) 1))\\n' > \"$2/tests/$r/topic/a_test.aln\"; ln -s topic \"$2/tests/$r/alias\"; done; "
-                          "mkdir -p \"$2/out/sub\" \"$2/out/topic\" \"$2/out/plain\"; ln -s ../../out/sub \"$2/tests/multi_target/bridge\"; for t in topic plain; do "
-                          "printf '#!/usr/bin/env alien-run\\n(def xa-cli-main () -> i64 0)\\n' > \"$2/out/$t/b_test.aln\"; done")
+                          "printf '#!/usr/bin/env alien-run\\n(import topic_help :as h)\\n"
+                          "(def xa-cli-main () -> i64 (fx- (h/one) 1))\\n'"
+                          " > \"$2/tests/$r/topic/a_test.aln\";"
+                          " chmod +x \"$2/tests/$r/topic/a_test.aln\";"
+                          " ln -s topic \"$2/tests/$r/alias\"; done; "
+                          "mkdir -p \"$2/out/sub\" \"$2/out/topic\" \"$2/out/plain\";"
+                          " ln -s ../../out/sub \"$2/tests/multi_target/bridge\";"
+                          " for t in topic plain; do "
+                          "printf '#!/usr/bin/env alien-run\\n"
+                          "(def xa-cli-main () -> i64 0)\\n'"
+                          " > \"$2/out/$t/b_test.aln\";"
+                          " chmod +x \"$2/out/$t/b_test.aln\"; done")
                      "_" root d) ""))
          (script (sh/path-join root "tools/scripts/run-mt-ci.aln"))
          (cmd (list alien-run "--lib-dir" (sh/path-join root "lib") script "--" "--dir"))
@@ -3055,17 +3067,21 @@
          (sp (sh/path-join d "p/leaf_cabi_test.aln"))
          (sq (sh/path-join d "q/leaf_cabi_test.aln"))
          (_w1 (write-file sp body))
+         (_x1 (sh/chmod "700" sp))
          (_w2 (write-file sq body))
+         (_x2 (sh/chmod "700" sq))
          (r-dup (mt-ci-run alien-run env-base d))
          (_m2 (sh/mkdir-p (sh/path-join d ".h")))
          (_w3 (write-file (sh/path-join d ".h/x_test.aln") body))
+         (_x3 (sh/chmod "700" (sh/path-join d ".h/x_test.aln")))
          (r-hid (mt-ci-run alien-run env-base d))
          (_c0 (sh/chmod "000" sq))
          (locked (xa-try (lambda () -> str (read-file sq))))
          (r-lock (mt-ci-run alien-run env-base d))
-         (_c1 (sh/chmod "600" sq))
+         (_c1 (sh/chmod "700" sq))
          (_m3 (sh/mkdir-p (sh/path-join d "k/sub")))
          (_w4 (write-file (sh/path-join d "k/sub/y_test.aln") body))
+         (_x4 (sh/chmod "700" (sh/path-join d "k/sub/y_test.aln")))
          (_c2 (sh/chmod "400" (sh/path-join d "k")))
          (r-stat (mt-ci-run alien-run env-base d))
          (_c3 (sh/chmod "700" (sh/path-join d "k")))
@@ -3079,10 +3095,11 @@
          (f3 (chk (and (fx= (at r-hid 0) 0) (s/contains (at r-hid 1) "3/3 suites")
                        (s/contains (at r-hid 1) "/.h/x_test.aln "))
                   "run-mt-ci finds a suite in a hidden folder" f2))
-         ;; Root can read a mode-000 file, so there the run must include the suite instead of failing.
+         ;; Root can read mode-000 sq, which run-mt-ci skips via sh/exec-p (2/2 suites).
          (f4 (chk (if (eq (at locked 0) 'ok)
-                    (s/contains (at r-lock 1) "3/3 suites")
-                    (and (not (fx= (at r-lock 0) 0)) (s/contains (combined-out r-lock) "failed to read suite")))
+                    (s/contains (at r-lock 1) "2/2 suites")
+                    (and (not (fx= (at r-lock 0) 0))
+                         (s/contains (combined-out r-lock) "failed to read suite")))
                   "run-mt-ci fails on an unreadable suite" f3))
          (f5 (chk (if (eq (at locked 0) 'ok)
                     (s/contains (at r-stat 1) "4/4 suites")

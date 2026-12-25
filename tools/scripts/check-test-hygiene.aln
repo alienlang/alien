@@ -23,40 +23,64 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; Filter directory entries by suffix and return them in sorted order.
-(def- pick-matching ((xs (list str)) (suffix str) (acc (list str))) -> (list str)
+;; True when path or filename p ends with .aln or Typed Alien-S .als (case-insensitive).
+(def- alien-src-ext-p ((p str)) -> bool
+  (let ((lo (string-downcase p)))
+    (or (s/ends-with lo ".aln") (s/ends-with lo ".als"))))
+
+;; True when path or filename p ends with _test.aln or _test.als (case-insensitive).
+(def- alien-test-suffix-p ((p str)) -> bool
+  (let ((lo (string-downcase p)))
+    (or (s/ends-with lo "_test.aln") (s/ends-with lo "_test.als"))))
+
+;; Strip trailing .aln or .als extension (4 bytes) when present.
+(def- strip-alien-ext ((p str)) -> str
+  (if (alien-src-ext-p p) (sub p 0 (fx- (len p) 4)) p))
+
+;; True when lowercased string x ends with any lowercase suffix in sfxs.
+(def- ends-with-any-lo-p ((lo str) (sfxs (list str))) -> bool
+  (cond
+    ((null sfxs) nil)
+    ((s/ends-with lo (car sfxs)) t)
+    (t (ends-with-any-lo-p lo (cdr sfxs)))))
+
+;; True when string x ends with any suffix in sfxs (case-insensitive).
+(def- ends-with-any-p ((x str) (sfxs (list str))) -> bool
+  (ends-with-any-lo-p (string-downcase x) sfxs))
+
+;; Filter directory entries matching any suffix in sfxs and return them sorted.
+(def- pick-matching-any ((xs (list str)) (sfxs (list str)) (acc (list str))) -> (list str)
   (if (null xs)
     (s/sort-strings acc)
     (let ((x (car xs)))
-      (pick-matching (cdr xs) suffix (if (s/ends-with x suffix) (cons x acc) acc)))))
+      (pick-matching-any (cdr xs) sfxs (if (ends-with-any-p x sfxs) (cons x acc) acc)))))
 
-;; Drop the leading "/" that walk-entry puts before each path when the walk starts with an empty relative path.
+;; Drop the leading "/" that walk-entry puts before each path on empty rel walk.
 (def- drop-slashes ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (drop-slashes (cdr xs) (cons (sub (car xs) 1 (len (car xs))) acc))))
+  (if (null xs) (reverse acc)
+    (drop-slashes (cdr xs) (cons (sub (car xs) 1 (len (car xs))) acc))))
 
-;; Collect sorted files at any depth below dir matching suffix (e.g. "_test.aln"), as paths relative to dir such as
-;; "simd/avx2_v4f64_test.aln"; fails closed on a missing dir, an unreadable subfolder or a symlink.
-(def- dir-matching ((dir str) (suffix str)) -> (list str) (!fs-ro !try)
-  (let ((w (if (sh/dir-p dir) (walk-entry dir "" nil (cons nil nil)) (error (cat "check-test-hygiene: missing required dir: " dir)))))
+;; Collect sorted files at any depth below dir matching any suffix in sfxs, relative to dir;
+;; fails closed on a missing dir, an unreadable subfolder or a symlink.
+(def- dir-matching-any ((dir str) (sfxs (list str))) -> (list str) (!fs-ro !try)
+  (let ((w (if (sh/dir-p dir)
+             (walk-entry dir "" nil (cons nil nil))
+             (error (cat "check-test-hygiene: missing required dir: " dir)))))
     (if (null (cdr w))
-      (drop-slashes (pick-matching (car w) suffix nil) nil)
+      (drop-slashes (pick-matching-any (car w) sfxs nil) nil)
       (error (cat "check-test-hygiene: cannot walk " dir ": " (string-join (cdr w) "; "))))))
 
-;; Filter directory entries matching either prefix+suffix or alt-suffix (deduplicated, sorted).
-(def- pick-either ((xs (list str)) (prefix str) (suffix str) (alt-suffix str) (acc (list str))) -> (list str)
+;; Filter directory entries matching test_*.{aln,als} or *_test.{aln,als} (sorted).
+(def- pick-alien-tests ((xs (list str)) (acc (list str))) -> (list str)
   (if (null xs)
     (s/sort-strings acc)
     (let ((x (car xs)))
-      (pick-either (cdr xs) prefix suffix alt-suffix
-        (if (or (and (s/starts-with x prefix) (s/ends-with x suffix))
-                (s/ends-with x alt-suffix))
-          (cons x acc)
-          acc)))))
+      (pick-alien-tests (cdr xs) (if (touch-test-p x) (cons x acc) acc)))))
 
-;; Collect sorted filenames in dir matching either prefix+suffix or alt-suffix.
-(def- dir-either ((dir str) (prefix str) (suffix str) (alt-suffix str)) -> (list str) !fs-ro
+;; Collect sorted test_*.{aln,als} and *_test.{aln,als} filenames directly in dir.
+(def- dir-alien-tests ((dir str)) -> (list str) !fs-ro
   (if (sh/dir-p dir)
-    (pick-either (sys-readdir dir) prefix suffix alt-suffix nil)
+    (pick-alien-tests (sys-readdir dir) nil)
     (error (cat "check-test-hygiene: missing required dir: " dir))))
 
 ;; True iff byte c is an ASCII identifier/filename-stem byte [A-Za-z0-9_].
@@ -112,13 +136,15 @@
   (let ((abs (sh/path-join root rel)))
     (if (sh/dir-p abs) (s/sort-strings (walk-lean-entries abs rel (sys-readdir abs) nil)) nil)))
 
-;; Check that every filename (or its quoted stem without ".aln") appears in haystack; return count of missing files.
+;; Exact lowercase .aln shorthand remains valid; .als, .ALS, and .ALN require explicit names.
 (def- check-wired-list ((label str) (files (list str)) (haystack str) (fails i64)) -> i64 !io
   (if (null files)
     fails
     (let* ((f (car files))
-           (stem (if (s/ends-with f ".aln") (sub f 0 (fx- (len f) 4)) f))
-           (ok (or (tok-contains haystack f) (s/contains haystack (cat "\"" stem "\"")))))
+           (ok (if (s/ends-with f ".aln")
+                 (or (tok-contains haystack f)
+                     (s/contains haystack (cat "\"" (strip-alien-ext f) "\"")))
+                 (names-test-p haystack label f))))
       (if ok
         (check-wired-list label (cdr files) haystack fails)
         (progn
@@ -152,25 +178,31 @@
 ;; Report each test directly in tests tree rel whose name also exists in one of its subfolders: a flat copy that an
 ;; older branch brought back beside the moved test.
 (def- check-flat-copies ((root str) (rel str) (fails i64)) -> i64 (!io !fs-ro !try)
-  (let ((files (dir-matching (sh/path-join root rel) "_test.aln")))
+  (let ((files (dir-matching-any (sh/path-join root rel) (list "_test.aln" "_test.als"))))
     (flat-copies-loop rel files (nested-names files (make-map)) fails)))
 
-;; Map the basename of every path in a subfolder to that path.
+;; Canonical lowercase stem key of a test file's basename.
+(def- test-stem-key ((f str)) -> str
+  (string-downcase (strip-alien-ext (sh/basename f))))
+
+;; Map the lowercase stem of every path in a subfolder to that path.
 (def- nested-names ((files (list str)) (m (map str str))) -> (map str str)
   (cond
     ((null files) m)
-    ((s/contains (car files) "/") (nested-names (cdr files) (put m (sh/basename (car files)) (car files))))
+    ((s/contains (car files) "/")
+     (nested-names (cdr files) (put m (test-stem-key (car files)) (car files))))
     (t (nested-names (cdr files) m))))
 
-;; Print one failure per top-level name that nested holds; returns fails plus their count.
+;; Print one failure per top-level file whose stem matches a nested test.
 (def- flat-copies-loop ((rel str) (files (list str)) (nested (map str str)) (fails i64)) -> i64 !io
   (if (null files)
     fails
-    (let ((hit (get-or nested (car files) nil)))
+    (let* ((f (car files))
+           (hit (if (s/contains f "/") nil (get-or nested (test-stem-key f) nil))))
       (if (null hit)
         (flat-copies-loop rel (cdr files) nested fails)
         (progn
-          (print-err (cat "[FAIL] " rel ": '" (car files) "' is a flat copy of '" hit "'"))
+          (print-err (cat "[FAIL] " rel ": '" f "' is a flat copy of '" hit "'"))
           (flat-copies-loop rel (cdr files) nested (fx+ fails 1)))))))
 
 ;; Classify path p with one no-follow sys-lstat, run under xa-try because it raises on EACCES/ELOOP: "dir", "file",
@@ -242,22 +274,42 @@
       (print-err (cat "[FAIL] " label ": " (car ds)))
       (report-sorted label (cdr ds) (fx+ n 1)))))
 
-;; True when the runner or Makefile text names test f of tests tree rel exactly: quoted, as its path under rel with or
-;; without .aln or as its full path, or as a word of a make recipe. A longer name that contains it does not count.
+;; True when the runner or Makefile text names test f of tests tree rel exactly: quoted, as
+;; its source path, its exact lowercase .aln stem, or as a make/quoted-command word.
 (def- names-test-p ((haystack str) (rel str) (f str)) -> bool
   (let ((word (cat " " rel "/" f)))
-    (or (s/contains haystack (cat "\"" f "\"")) (s/contains haystack (cat "\"" (sub f 0 (fx- (len f) 4)) "\""))
+    (or (s/contains haystack (cat "\"" f "\""))
+        (and (s/ends-with f ".aln")
+             (s/contains haystack (cat "\"" (strip-alien-ext f) "\"")))
         (names-path-p haystack (cat rel "/" f))
-        (s/contains haystack (cat word " ")) (s/contains haystack (cat word ";")) (s/contains haystack (cat word "\n")))))
+        (s/contains haystack (cat word " "))
+        (s/contains haystack (cat word ";"))
+        (s/contains haystack (cat word "\n"))
+        (s/contains haystack (cat word "\"")))))
 
-;; In-memory check of names-test-p: every accepted spelling, then longer names, bare tails and messages that must not count.
+;; In-memory check of names-test-p across .aln, .als, and uppercase .ALN spellings.
 (def- names-self-check () -> i64 !io
-  (let ((ok (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.aln"))))
-    (if (and (ok "(\"x/a_test.aln\")") (ok "(job \"x/a_test\")") (ok "'tests/w/x/a_test.aln'") (ok "run tests/w/x/a_test.aln; fi")
-             (not (ok "\"x/a_test.aln.bak\" \"x/a_test_old\"")) (not (ok "\"a_test.aln\" \"y/x/a_test.aln\""))
-             (not (ok "run tests/w/x/a_test.aln.bak; echo \"[SKIP] tests/w/x/a_test.aln: no node\"")))
+  (let ((ok (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.aln")))
+        (oku (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.ALN")))
+        (oks (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.als"))))
+    (if (and (ok "(\"x/a_test.aln\")") (ok "(job \"x/a_test\")")
+             (ok "'tests/w/x/a_test.aln'") (ok "run tests/w/x/a_test.aln; fi")
+             (not (ok "\"x/a_test.aln.bak\" \"x/a_test_old\""))
+             (not (ok "\"a_test.aln\" \"y/x/a_test.aln\""))
+             (not (ok (cat "run tests/w/x/a_test.aln.bak; "
+                           "echo \"[SKIP] tests/w/x/a_test.aln: no\"")))
+             (not (oku "(job \"x/a_test\")")) (oku "(\"x/a_test.ALN\")")
+             (oks "(\"x/a_test.als\")") (not (oks "(job \"x/a_test\")"))
+             (oks "'tests/w/x/a_test.als'") (oks "run tests/w/x/a_test.als; fi")
+             (oks "\"./build/alien-run tests/w/x/a_test.als\"")
+             (not (oks "\"./build/alien-run tests/w/x/a_test.als.bak\""))
+             (not (oks "\"./build/alien-run y/tests/w/x/a_test.als\""))
+             (not (oks "\"x/a_test.als.bak\" \"x/a_test.aln\""))
+             (not (oks "\"a_test.als\" \"y/x/a_test.als\"")))
       0
-      (progn (print-err "[FAIL] check-test-hygiene: internal test-name matching self-check failed") 1))))
+      (progn
+        (print-err "[FAIL] check-test-hygiene: internal test-name matching self-check failed")
+        1))))
 
 ;; Print one failure per file that the text does not name; returns fails plus their count.
 (def- unnamed-tests ((files (list str)) (rel str) (haystack str) (fails i64)) -> i64 !io
@@ -269,16 +321,37 @@
        (print-err (cat "[FAIL] " rel ": unwired file '" (car files) "'"))
        (unnamed-tests (cdr files) rel haystack (fx+ fails 1))))))
 
-;; Check that the text names every *_test.aln file of tests tree rel and its folders. Anything test_tree cannot vouch for
-;; fails too, repeated file names included, so a stray copy cannot pass as the wired test whose name it shares.
-(def- check-wired-tree ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
-  (let ((w (tt/tree (sh/path-join root rel) "_test.aln")))
-    (unnamed-tests (pick-matching (car w) "_test.aln" nil) rel haystack (fx+ fails (report-diags rel (cdr w))))))
+;; Flag case-insensitive test stem collisions across all *_test.{aln,als} files.
+;; Exact lowercase _test.aln basename pairs are already reported by tt/tree.
+(def- dup-test-stem-errors ((files (list str)) (seen (map str str))
+                            (acc (list str))) -> (list str)
+  (if (null files)
+    (reverse acc)
+    (let* ((f (car files))
+           (hit (alien-test-suffix-p f)))
+      (if (not hit)
+        (dup-test-stem-errors (cdr files) seen acc)
+        (let* ((stem (test-stem-key f))
+               (dup (has seen stem))
+               (prev (if dup (get seen stem) ""))
+               (already (and dup (s/ends-with f "_test.aln") (s/ends-with prev "_test.aln")
+                             (equal (sh/basename f) (sh/basename prev)))))
+          (dup-test-stem-errors (cdr files) (if dup seen (put seen stem f))
+            (if (and dup (not already))
+              (cons (cat f ": same test stem as " prev) acc)
+              acc)))))))
 
-;; True when basename-bearing path p names a Touch test file (test_*.aln or *_test.aln).
+;; Check that the text names every *_test.{aln,als} file of tests tree rel and its folders.
+(def- check-wired-tree ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
+  (let* ((w (tt/tree (sh/path-join root rel) "_test.aln"))
+         (diags (append (cdr w) (dup-test-stem-errors (car w) (make-map) nil))))
+    (unnamed-tests (pick-matching-any (car w) (list "_test.aln" "_test.als") nil)
+      rel haystack (fx+ fails (report-diags rel diags)))))
+
+;; True when basename-bearing path p names a test file (test_*.{aln,als} or *_test.{aln,als}).
 (def- touch-test-p ((p str)) -> bool
-  (let ((b (sh/basename p)))
-    (or (and (s/starts-with b "test_") (s/ends-with b ".aln")) (s/ends-with b "_test.aln"))))
+  (let ((lo (string-downcase (sh/basename p))))
+    (or (and (s/starts-with lo "test_") (alien-src-ext-p lo)) (alien-test-suffix-p lo))))
 
 ;; True when relative path k is canonical: non-empty segments separated by single "/", none "." or "..".
 (def- canonical-rel-p ((k str)) -> bool
@@ -292,18 +365,19 @@
        (fx< (string-find k "/./" 0) 0)
        (fx< (string-find k "/../" 0) 0)))
 
-;; Register the Touch paths named by execution arguments ls (each "tests/touch/<rel>") into the set, queueing new
-;; canonical ones and reporting every non-canonical spelling (the bare "tests/touch/" prefix that runners join with a
-;; stem is not a path). Returns #(set queue errs).
-(def- touch-reg-add ((ls (list str)) (set (map str bool)) (q (list str)) (errs (list str))) -> any
+;; Register exact Touch paths and queue each new canonical path. Returns #(set queue errs).
+(def- touch-reg-add ((ls (list str)) (set (map str bool)) (q (list str))
+                     (errs (list str))) -> any
   (if (null ls)
     (vec set q errs)
     (let* ((l (car ls))
-           (k (if (and (s/starts-with l "tests/touch/") (not (equal l "tests/touch/"))) (sub l 12 (len l)) nil)))
+           (k (if (and (s/starts-with l "tests/touch/") (not (equal l "tests/touch/")))
+                (sub l 12 (len l)) nil)))
       (cond
         ((null k) (touch-reg-add (cdr ls) set q errs))
         ((not (canonical-rel-p k))
-         (touch-reg-add (cdr ls) set q (cons (cat "registered path is not canonical: \"" l "\"") errs)))
+         (touch-reg-add (cdr ls) set q
+           (cons (cat "registered path is not canonical: \"" l "\"") errs)))
         ((has set k) (touch-reg-add (cdr ls) set q errs))
         (t (touch-reg-add (cdr ls) (put set k t) (cons k q) errs))))))
 
@@ -391,15 +465,115 @@
       (push-inits (cdr bs) star (if (and star (not (null n))) (put env n t) env)
         (if (and (pairp e) (pairp (cdr e))) (cons (vec (car (cdr e)) "" 0 env) stack) stack)))))
 
-;; Walk one definition with lexical scoping: let/let*/par-let/lambda/bind/mv-let binders shadow top-level names only
-;; in their own scope. Reserved syntax (quote, quasiquote, if, let, let*, par-let, lambda, the def keywords, bind,
-;; mv-let) is dispatched on the raw head whatever its shape and never resolved as a callee; the arm of (if nil ...)
-;; that can never run is skipped. Only core syntax is modelled: defmacro forms such as the library when are not
-;; expanded, so their operands are walked like ordinary call arguments. A string counts when it fills an execution
-;; slot (exec-slot-p); the stem slot of alien-regress/alien-regress-checked must be a string literal (registered as
-;; tests/touch/<stem>.aln; any other expression is a violation); print, print-err, error and write-stdout calls are
-;; skipped; an unshadowed symbol naming a definition is queued. A call head that resolves to a lexical binder or a
-;; same-module definition gets no helper role (it is walked as an ordinary call). Returns #(strs defs-to-visit errs).
+;; True when keyword name s is unshadowed by lexical env, same-module def, or top-level def.
+(def- kw-unshadowed-p ((s str) (mod str) (env (map str bool)) (defs (map str any))) -> bool
+  (and (not (has env s))
+       (not (has defs s))
+       (or (equal mod "") (not (has defs (cat mod s))))))
+
+;; True when form x is a well-formed 1-argument (quote datum) expression.
+(def- quoted-form-p ((x any)) -> bool
+  (and (pairp x) (symbolp (car x)) (equal (str (car x)) "quote")
+       (pairp (cdr x)) (null (cdr (cdr x)))))
+
+;; True when form x is a literal false guard: nil, (), (quote nil), or unshadowed false.
+(def- const-false-p ((x any) (mod str) (env (map str bool)) (defs (map str any))) -> bool
+  (or (null x)
+      (and (quoted-form-p x) (null (car (cdr x))))
+      (and (symbolp x) (equal (str x) "false")
+           (kw-unshadowed-p "false" mod env defs))))
+
+;; True when form x is an always-truthy guard matching Alien runtime truthiness:
+;; unshadowable non-nil literals (int, f64, str, vec, non-nil quote) or unshadowed t/true.
+(def- const-true-p ((x any) (mod str) (env (map str bool)) (defs (map str any))) -> bool
+  (or (numberp x)
+      (f64p x)
+      (stringp x)
+      (vecp x)
+      (and (quoted-form-p x) (not (null (car (cdr x)))))
+      (and (eq x t) (kw-unshadowed-p "t" mod env defs))
+      (and (symbolp x) (equal (str x) "true")
+           (kw-unshadowed-p "true" mod env defs))))
+
+;; True when cond guard x is unconditional: any const-true-p guard or unshadowed
+;; else/otherwise (matching xa-air-l-step-cond-clause and xa-air-l-is-cond-default-p).
+(def- cond-always-true-p ((x any) (mod str) (env (map str bool))
+                          (defs (map str any))) -> bool
+  (or (const-true-p x mod env defs)
+      (and (symbolp x)
+           (let ((s (str x)))
+             (and (or (equal s "else") (equal s "otherwise"))
+                  (kw-unshadowed-p s mod env defs))))))
+
+;; Push elements of list xs onto reversed accumulator acc.
+(def- rev-append ((xs any) (acc (list any))) -> (list any)
+  (if (pairp xs) (rev-append (cdr xs) (cons (car xs) acc)) acc))
+
+;; Collect live sub-expressions of cond clauses, dropping false arms and tail after an
+;; unconditional guard. For a 1-element always-true clause (no body), keep the returned
+;; guard expression itself; when a body is present, keep only the body.
+(def- live-cond-clauses ((cls any) (mod str) (env (map str bool)) (defs (map str any))
+                         (acc (list any))) -> (list any)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let ((cl (car cls)))
+      (if (not (pairp cl))
+        (live-cond-clauses (cdr cls) mod env defs (cons cl acc))
+        (let ((g (car cl)) (body (cdr cl)))
+          (cond
+            ((const-false-p g mod env defs)
+             (live-cond-clauses (cdr cls) mod env defs acc))
+            ((cond-always-true-p g mod env defs)
+             (reverse (if (null body) (cons g acc) (rev-append body acc))))
+            (t (live-cond-clauses (cdr cls) mod env defs
+                 (rev-append body (cons g acc))))))))))
+
+;; Collect live operands of short-circuit (and ...) / (or ...), stopping at constant exit.
+(def- live-bool-args ((stop-on-true bool) (xs any) (mod str) (env (map str bool))
+                      (defs (map str any)) (acc (list any))) -> (list any)
+  (if (not (pairp xs))
+    (reverse acc)
+    (let ((x (car xs)))
+      (if (if stop-on-true (const-true-p x mod env defs) (const-false-p x mod env defs))
+        (reverse (cons x acc))
+        (live-bool-args stop-on-true (cdr xs) mod env defs (cons x acc))))))
+
+;; Prune provably dead constant arms of if, cond, when, unless, and, and or.
+(def- live-cond-args ((h0 str) (h str) (mod str) (env (map str bool)) (defs (map str any))
+                      (args any)) -> any
+  (cond
+    ((equal h0 "if")
+     (cond
+       ((not (pairp args)) nil)
+       ((const-false-p (car args) mod env defs)
+        (if (pairp (cdr args)) (cdr (cdr args)) nil))
+       ((const-true-p (car args) mod env defs)
+        (if (pairp (cdr args)) (list (car (cdr args))) nil))
+       (t args)))
+    ((equal h0 "cond") (live-cond-clauses args mod env defs nil))
+    ((equal h0 "and") (live-bool-args nil args mod env defs nil))
+    ((equal h0 "or") (live-bool-args t args mod env defs nil))
+    ((and (equal h "when") (not (has defs "when")) (pairp args))
+     (cond
+       ((const-false-p (car args) mod env defs) nil)
+       ((const-true-p (car args) mod env defs) (cdr args))
+       (t args)))
+    ((and (equal h "unless") (not (has defs "unless")) (pairp args))
+     (cond
+       ((const-true-p (car args) mod env defs) nil)
+       ((const-false-p (car args) mod env defs) (cdr args))
+       (t args)))
+    (t args)))
+
+;; Walk one definition with lexical scoping: let/let*/par-let/lambda/bind/mv-let binders
+;; shadow top-level names only in their own scope. Reserved syntax (quote, quasiquote, if,
+;; cond, and, or, let, let*, par-let, lambda, def keywords, bind, mv-let) is dispatched on
+;; the raw head and never resolved as a callee; dead constant branches of
+;; if/cond/when/unless/and/or are skipped. Strings count in execution slots (exec-slot-p);
+;; alien-regress/alien-regress-checked stem slots must be string literals (registered as
+;; tests/touch/<stem>.aln). Inert heads (print/print-err/error/write-stdout) are skipped;
+;; unshadowed def symbols are queued. Call heads resolving to a lexical binder or same-module
+;; def get no helper role. Returns #(strs defs-to-visit errs).
 (def- reach-body ((stack (list any)) (mod str) (defs (map str any)) (acc (list str)) (next (list str)) (errs (list str)))
   -> any
   (if (null stack)
@@ -421,9 +595,10 @@
                 (call (cons (vec (car x) "" 0 env) rest)))
            (cond
              ((or (equal-any-str h0 (list "quote" "quasiquote")) (inert-head-p h)) (reach-body rest mod defs acc next errs))
-             ((equal h0 "if")
-              (reach-body (push-args (if (and (pairp args) (null (car args))) (if (pairp (cdr args)) (cdr (cdr args)) nil) args)
-                                     "" 1 env rest)
+             ((or (equal-any-str h0 (list "if" "cond" "and" "or"))
+                  (and (equal h "when") (not (has defs "when")))
+                  (and (equal h "unless") (not (has defs "unless"))))
+              (reach-body (push-args (live-cond-args h0 h mod env defs args) "" 1 env rest)
                           mod defs acc next errs))
              ((equal-any-str h0 (list "let" "let*" "par-let"))
               (reach-body (if (pairp args) (push-let (car args) (equal h0 "let*") env (cdr args) rest) rest) mod defs acc next errs))
@@ -441,10 +616,15 @@
                             (push-args args "" 1 env rest))
                           mod defs acc next errs))
              ((equal-any-str h (list "alien-regress" "alien-regress-checked"))
-              (let ((stem (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (car (cdr (cdr args))) nil)))
+              (let ((stem (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                            (car (cdr (cdr args))) nil)))
                 (reach-body (push-args args h 1 env call) mod defs
-                  (if (stringp stem) (cons (cat "tests/touch/" stem ".aln") acc) acc) next
-                  (if (stringp stem) errs (cons (cat h " call whose stem argument is not a string literal") errs)))))
+                  ;; These two runner functions append .aln, not a source extension lookup.
+                  (if (stringp stem) (cons (cat "tests/touch/" stem ".aln") acc) acc)
+                  next
+                  (if (stringp stem)
+                    errs
+                    (cons (cat h " call whose stem argument is not a string literal") errs)))))
              (t (reach-body (push-args args h 1 env call) mod defs acc next errs)))))))))
 
 ;; The definition a symbol n names inside module prefix mod: nothing when a lexical binder shadows it, else the
@@ -491,10 +671,12 @@
            (kind (if (has inv k) (get inv k) "absent"))
            (base (sh/basename k)))
       (cond
-        ((and (equal kind "f") (s/ends-with k ".aln"))
+        ((and (equal kind "f") (alien-src-ext-p k))
          (let* ((rd (try-read (sh/path-join root (cat "tests/touch/" k))))
-                (ex (if (car rd) (exec-strs (cdr rd) "") (vec nil 0 (cat "unreadable (" (cdr rd) ")") nil)))
-                (r (touch-reg-add (at ex 0) set (cdr q) (append (script-errs k (at ex 3)) errs))))
+                (ex (if (car rd) (exec-strs (cdr rd) "")
+                      (vec nil 0 (cat "unreadable (" (cdr rd) ")") nil)))
+                (r (touch-reg-add (at ex 0) set (cdr q)
+                     (append (script-errs k (at ex 3)) errs))))
            (touch-reg-drain root inv (at r 0) (at r 1)
              (if (null (at ex 2)) (at r 2) (cons (cat "registered script tests/touch/" k " " (at ex 2)) (at r 2))))))
         ((equal kind "f") (touch-reg-drain root inv set (cdr q) errs))
@@ -754,8 +936,7 @@
                            (cons (cat "lib/ml_mobile/" (mlm-dots-to-slashes (sub (car names) 10 (len (car names)))) ".aln") acc)))
     (t (mlm-lib-import-paths (cdr names) acc))))
 
-;; The walked file that an import of `name` loads in a compile whose entry file is in folder `dir`, or nil for a module
-;; outside these trees. As in the compiler, the entry's own folder comes first, then lib/, whichever module imports it.
+;; Follow the compiler's current .aln-only module lookup, not entry-file extensions.
 (def- mlm-import-path ((texts (map str str)) (name str) (dir str)) -> (? str)
   (let* ((rel (cat (mlm-dots-to-slashes name) ".aln")) (p (sh/path-join dir rel)))
     (cond ((has texts p) p)
@@ -784,12 +965,13 @@
   (let ((dir (sh/dirname script)))
     (mlm-imports-walk texts (mlm-resolve-imports texts (mlm-parsed-import-names (get texts script)) dir nil) dir (make-map) nil)))
 
-;; The .aln files among the paths `ps`, each compiled as an entry file, and every walked module they import.
+;; The .aln/.als files among `ps`, each compiled as an entry file, and their walked imports.
 (def- mlm-entry-imports ((texts (map str str)) (ps (list str))) -> (list str)
   (cond
     ((null ps) nil)
-    ((s/ends-with (car ps) ".aln")
-     (append (mlm-imports-walk texts (list (car ps)) (sh/dirname (car ps)) (make-map) nil) (mlm-entry-imports texts (cdr ps))))
+    ((alien-src-ext-p (car ps))
+     (append (mlm-imports-walk texts (list (car ps)) (sh/dirname (car ps)) (make-map) nil)
+             (mlm-entry-imports texts (cdr ps))))
     (t (mlm-entry-imports texts (cdr ps)))))
 
 ;; C text with // and /* */ comments removed (string and character literals kept), so a commented-out include
@@ -983,9 +1165,12 @@
   (let ((sc (mlm-lookup id scripts)))
     (cond
       ((not (null sc)) (and (has suites sc) (has (cdr (get suites sc)) path)))
+      ;; The in-process runner globs .aln. An .als file must use an explicit suite input.
       ((equal id "pure") (and (s/starts-with path "lib/ml_mobile/") (s/ends-with path ".aln")))
       ((equal id "fmt") (s/ends-with path ".aln"))
-      ((equal id "size") (or (s/ends-with path ".aln") (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")))
+      ((equal id "size")
+       (or (s/ends-with path ".aln") (s/ends-with path ".c")
+           (s/ends-with path ".h") (s/ends-with path ".m")))
       ((equal id "manifest") (or (equal path "tests/ml_mobile/manifest.txt") (equal path "tests/ml_mobile/run_ml_mobile_tests.aln")))
       (t nil))))
 
@@ -1099,7 +1284,8 @@
                       (equal (mlm-headers texts (list "tests/ml_mobile/y.c") nil) (list "tests/ml_mobile/harness/n.h"))
                       (equal (mlm-search-flags (list "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni" "-Itests/ml_mobile/harness"))
                              (list "-Itests/ml_mobile/harness")))))
-    (if (and root-ok dir-ok q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok sib-imp-ok inc-ok)
+    (if (and root-ok dir-ok q-ok bar-q-ok mid-ok mid-imp-ok
+             span-ok imp-ok bar-imp-ok sib-imp-ok inc-ok)
       0
       (mlm-fail "internal ml_mobile scanner self-check failed"))))
 
@@ -1191,14 +1377,33 @@
       ((fx= (check-mlm-manifest root) 0) (print "[PASS] ml_mobile manifest: every file mapped once, every suite uses its files") 0)
       (t 1))))
 
-;; Check every tests/multi_target/**/*_test.aln is executable (+x for CI) or named by its full path in an
-;; executable runner.
-(def- check-mt-list ((root str) (files (list str)) (runners-txt str) (fails i64)) -> i64 (!io !fs-ro)
+;; Return the first line of s without trailing CR/LF (matches tools/scripts/run-mt-ci.aln).
+(def- first-line-of ((s str)) -> str
+  (let* ((nl (string-find s "\n" 0))
+         (line (if (fx< nl 0) s (sub s 0 nl)))
+         (n (len line)))
+    (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 13))
+      (sub line 0 (fx- n 1))
+      line)))
+
+;; True when path is readable and line 1 is a #! shebang with alien-run (matches run-mt-ci).
+(def- mt-alien-run-shebang-p ((path str)) -> bool (!fs-ro !try)
+  (let ((rd (try-read path)))
+    (if (and (car rd) (fx> (len (cdr rd)) 0))
+      (let ((line (first-line-of (cdr rd))))
+        (and (s/starts-with line "#!") (s/contains line "alien-run")))
+      nil)))
+
+;; Check every tests/multi_target/**/*_test.{aln,als} is CI-runnable (+x and #! alien-run
+;; shebang, matching tools/scripts/run-mt-ci.aln) or named in a reachable runner.
+(def- check-mt-list ((root str) (files (list str)) (runners-txt str) (fails i64)) -> i64
+  (!io !fs-ro !try)
   (if (null files)
     fails
     (let* ((f (car files))
            (full (sh/path-join root (cat "tests/multi_target/" f)))
-           (ok (or (sh/exec-p full) (names-path-p runners-txt (cat "tests/multi_target/" f)))))
+           (exec-ok (and (sh/exec-p full) (mt-alien-run-shebang-p full)))
+           (ok (or exec-ok (names-path-p runners-txt (cat "tests/multi_target/" f)))))
       (if ok
         (check-mt-list root (cdr files) runners-txt fails)
         (progn
@@ -2074,6 +2279,126 @@
   (let ((raw (read-file path)))
     (mlm-strip raw 0 (len raw) nil nil 0)))
 
+;; Push vector elements v[i..n) onto stack with lexical env.
+(def- push-rvec ((v any) (i i64) (n i64) (env (map str bool))
+                 (stack (list any))) -> (list any)
+  (if (fx>= i n) stack
+    (push-rvec v (fx+ i 1) n env (cons (vec (at v i) env) stack))))
+
+;; Push list items of xs onto stack with lexical env.
+(def- push-rlist ((xs any) (env (map str bool)) (stack (list any))) -> (list any)
+  (if (pairp xs) (push-rlist (cdr xs) env (cons (vec (car xs) env) stack)) stack))
+
+;; Push let/let*/par-let initializers in their visible env, then body in extended env.
+(def- push-rlet ((bs any) (star bool) (env (map str bool)) (body any)
+                 (stack (list any))) -> (list any)
+  (push-rinits bs star env (push-rlist body (bind-all bs env) stack)))
+
+;; Push each initializer of let binding list bs onto stack.
+(def- push-rinits ((bs any) (star bool) (env (map str bool))
+                   (stack (list any))) -> (list any)
+  (if (not (pairp bs)) stack
+    (let* ((e (car bs)) (n (binder-name e)))
+      (push-rinits (cdr bs) star (if (and star (not (null n))) (put env n t) env)
+        (if (and (pairp e) (pairp (cdr e)))
+          (cons (vec (car (cdr e)) env) stack) stack)))))
+
+;; Walk one runner definition with lexical scoping, collecting non-inert reachable string
+;; literals and callee names (skipping quote/quasiquote, print/error, and dead branches).
+(def- runner-reach-body ((stack (list any)) (mod str) (defs (map str any))
+                         (acc (list str)) (next (list str))) -> (pair (list str) (list str))
+  (if (null stack)
+    (cons acc next)
+    (let* ((it (car stack)) (x (at it 0)) (env (at it 1)) (rest (cdr stack)))
+      (cond
+        ((stringp x) (runner-reach-body rest mod defs (cons x acc) next))
+        ((symbolp x)
+         (let ((d (resolve-def (str x) mod env defs)))
+           (runner-reach-body rest mod defs acc (if (null d) next (cons d next)))))
+        ((vecp x)
+         (runner-reach-body (push-rvec x 0 (len x) env rest) mod defs acc next))
+        ((not (pairp x)) (runner-reach-body rest mod defs acc next))
+        (t
+         (let* ((h0 (if (symbolp (car x)) (str (car x)) ""))
+                (h (if (or (has env h0)
+                           (and (not (equal mod "")) (has defs (cat mod h0))))
+                     "" h0))
+                (args (cdr x))
+                (call (cons (vec (car x) env) rest)))
+           (cond
+             ((or (equal-any-str h0 (list "quote" "quasiquote")) (inert-head-p h))
+              (runner-reach-body rest mod defs acc next))
+             ((or (equal-any-str h0 (list "if" "cond" "and" "or"))
+                  (and (equal h "when") (not (has defs "when")))
+                  (and (equal h "unless") (not (has defs "unless"))))
+              (runner-reach-body
+                (push-rlist (live-cond-args h0 h mod env defs args) env rest)
+                mod defs acc next))
+             ((equal-any-str h0 (list "let" "let*" "par-let"))
+              (runner-reach-body
+                (if (pairp args)
+                  (push-rlet (car args) (equal h0 "let*") env (cdr args) rest) rest)
+                mod defs acc next))
+             ((or (equal h0 "lambda") (def-keyword-p h0))
+              (let ((ps (cond ((not (pairp args)) nil)
+                              ((equal h0 "lambda") (car args))
+                              ((pairp (cdr args)) (car (cdr args)))
+                              (t nil))))
+                (runner-reach-body (push-rlist args (bind-all ps env) rest)
+                  mod defs acc next)))
+             ((equal-any-str h0 (list "bind" "mv-let"))
+              (runner-reach-body
+                (if (and (pairp args) (pairp (cdr args)))
+                  (cons (vec (car (cdr args)) env)
+                        (push-rlist (cdr (cdr args)) (bind-all (car args) env) rest))
+                  (push-rlist args env rest))
+                mod defs acc next))
+             (t (runner-reach-body (push-rlist args env call) mod defs acc next)))))))))
+
+;; Visit queued runner definitions once each and collect all reachable string literals.
+(def- runner-reach-defs ((q (list str)) (defs (map str any)) (seen (map str bool))
+                         (acc (list str))) -> (list str)
+  (cond
+    ((null q) acc)
+    ((has seen (car q)) (runner-reach-defs (cdr q) defs seen acc))
+    (t
+     (let* ((d (get defs (car q)))
+            (r (runner-reach-body (list (vec (at d 0) (make-map))) (at d 1) defs acc nil)))
+       (runner-reach-defs (append (cdr r) (cdr q)) defs (put seen (car q) t) (car r))))))
+
+;; Format collected string literals as quoted lines for exact path/test matching.
+(def- join-quoted-strs ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (join-quoted-strs (cdr xs)
+      (strbuf-push-byte!
+        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) (car xs)) 34)
+        10))))
+
+;; Parse an Alien runner and return (ok . reachable-strings); fails closed on read/parse err.
+(def- read-reachable-aln-code ((path str)) -> (pair bool str) (!io !fs-ro !try)
+  (let ((rd (try-read path)))
+    (if (not (car rd))
+      (progn
+        (print-err (cat "[FAIL] check-test-hygiene: cannot read runner " path ": " (cdr rd)))
+        (cons nil ""))
+      (let ((r (try-parse-lisp (mlm-strip-shebang (cdr rd)))))
+        (if (not (eq (at r 0) 'ok))
+          (progn
+            (print-err (cat "[FAIL] check-test-hygiene: cannot parse runner " path ": "
+                            (str (at r 1))))
+            (cons nil ""))
+          (let* ((ix (index-defs (at r 1) "" "" (cons (make-map) 0)))
+                 (roots (append (if (has (car ix) "xa-cli-main") (list "xa-cli-main") nil)
+                                (if (has (car ix) "main") (list "main") nil)))
+                 (strs (runner-reach-defs roots (car ix) (make-map) nil)))
+            (cons t (join-quoted-strs strs (strbuf-new 4096)))))))))
+
+;; Count failed runner loads (car == nil) so read/parse errors always fail check-all closed.
+(def- runner-fail-count ((rs (list (pair bool str))) (acc i64)) -> i64
+  (if (null rs) acc
+    (runner-fail-count (cdr rs) (if (car (car rs)) acc (fx+ acc 1)))))
+
 ;; Audit all Lean proof files recursively across bench/verify/** and lib/** using comment-stripped runners and Makefile.
 (def- check-all-lean-wiring ((root str) (mk-code str) (fails i64)) -> i64 (!io !fs-ro)
   (let* ((os-f (cat (read-aln-code (sh/path-join root "tests/run_os_formal_test.aln")) "\n"
@@ -2096,26 +2421,25 @@
 (def- mc-registered ((xs (list str)) (set (map str bool))) -> (map str bool)
   (cond
     ((null xs) set)
-    ((and (s/starts-with (car xs) "tests/multicore/") (s/ends-with (car xs) ".aln"))
+    ((and (s/starts-with (car xs) "tests/multicore/") (alien-src-ext-p (car xs)))
      (mc-registered (cdr xs) (put set (car xs) t)))
     (t (mc-registered (cdr xs) set))))
 
-;; True when every byte of s from i on is a lower-case letter, a digit or an underscore. The runner builds file
-;; names from suite names, so "/" and ".." must never get in.
+;; True when every byte of s from i on is a lower-case letter, a digit or an underscore.
 (def- mc-name-p ((s str) (i i64)) -> bool
   (if (fx>= i (len s)) (fx> i 0)
     (let ((b (byte s i)))
       (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
            (mc-name-p s (fx+ i 1))))))
 
-;; The path of one manifest entry, or nil unless it is exactly (list "name" "tests/multicore/<file>.aln") with a
-;; [a-z0-9_]+ name.
+;; Path of one manifest entry, or nil unless (list "name" "tests/multicore/*.{aln,als}").
 (def- mc-entry-path ((e any)) -> (? str)
   (if (and (pairp e) (symbolp (car e)) (equal (str (car e)) "list") (fx= (len e) 3)
            (stringp (nth 1 e)) (stringp (nth 2 e)))
     (let ((p (nth 2 e)))
-      (if (and (mc-name-p (nth 1 e) 0) (s/starts-with p "tests/multicore/") (s/ends-with p ".aln")
-               (canonical-rel-p p)) p nil))
+      (if (and (mc-name-p (nth 1 e) 0) (s/starts-with p "tests/multicore/")
+               (alien-src-ext-p p) (canonical-rel-p p))
+        p nil))
     nil))
 
 ;; Collect the manifest paths of the entries es as (set . diagnostics): each entry has the strict two-string
@@ -2266,27 +2590,59 @@
       (progn (print-err "[FAIL] check-test-hygiene: run from Alien repo root") 1)
       (let* ((mk (read-file (sh/path-join root "Makefile")))
              (mk-code (strip-mk-comments mk))
-             (xrt (read-aln-code (sh/path-join root "tools/xa_run_tests.aln")))
-             (web-r (cat (read-aln-code (sh/path-join root "tests/web/run_web_tests.aln")) mk-code))
-             (br-r (read-aln-code (sh/path-join root "tests/browser/run_browser_tests.aln")))
-             (mvc-r (read-aln-code (sh/path-join root "tests/mvc/run_mvc_tests.aln")))
-             (surf-r (read-aln-code (sh/path-join root "tests/surface/run_surface_tests.aln")))
-             (art-r (read-aln-code (sh/path-join root "tests/audio_rt/run_audio_rt_tests.aln")))
-             (media-r (read-aln-code (sh/path-join root "tests/media/run_media_tests.aln")))
-             (mt-r (cat (read-aln-code (sh/path-join root "tests/multi_target/toolchain/compiler_concat_test.aln"))
-                        (cat (read-aln-code (sh/path-join root "tests/multi_target/platforms/phase2b_apple_test.aln"))
-                             (read-aln-code (sh/path-join root "tests/multi_target/runtime/embedded_perf_lib_test.aln")))))
-             (f0 (check-flat-copies root "tests/compiler" (check-flat-copies root "tests/multi_target" 0)))
-             (f1 (check-wired-paths "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt f0))
+             (xrt-rr (read-reachable-aln-code (sh/path-join root "tools/xa_run_tests.aln")))
+             (web-rr (read-reachable-aln-code
+                       (sh/path-join root "tests/web/run_web_tests.aln")))
+             (br-rr (read-reachable-aln-code
+                      (sh/path-join root "tests/browser/run_browser_tests.aln")))
+             (mvc-rr (read-reachable-aln-code
+                       (sh/path-join root "tests/mvc/run_mvc_tests.aln")))
+             (surf-rr (read-reachable-aln-code
+                        (sh/path-join root "tests/surface/run_surface_tests.aln")))
+             (art-rr (read-reachable-aln-code
+                       (sh/path-join root "tests/audio_rt/run_audio_rt_tests.aln")))
+             (media-rr (read-reachable-aln-code
+                         (sh/path-join root "tests/media/run_media_tests.aln")))
+             (mt1-rr (read-reachable-aln-code
+                       (sh/path-join root
+                         "tests/multi_target/toolchain/compiler_concat_test.aln")))
+             (mt2-rr (read-reachable-aln-code
+                       (sh/path-join root
+                         "tests/multi_target/platforms/phase2b_apple_test.aln")))
+             (mt3-rr (read-reachable-aln-code
+                       (sh/path-join root
+                         "tests/multi_target/runtime/embedded_perf_lib_test.aln")))
+             (parse-fails (runner-fail-count
+                            (list xrt-rr web-rr br-rr mvc-rr surf-rr art-rr media-rr
+                                  mt1-rr mt2-rr mt3-rr)
+                            0))
+             (xrt (cdr xrt-rr))
+             (web-r (cat (cdr web-rr) mk-code))
+             (br-r (cdr br-rr))
+             (mvc-r (cdr mvc-rr))
+             (surf-r (cdr surf-rr))
+             (art-r (cdr art-rr))
+             (media-r (cdr media-rr))
+             (mt-r (cat xrt (cat (cdr mt1-rr) (cat (cdr mt2-rr) (cdr mt3-rr)))))
+             (tsfxs (list "_test.aln" "_test.als"))
+             (f0 (check-flat-copies root "tests/compiler"
+                   (check-flat-copies root "tests/multi_target" parse-fails)))
+             (f1 (check-wired-paths "tests/compiler"
+                   (dir-matching-any (sh/path-join root "tests/compiler") tsfxs) xrt f0))
              (f2 (check-wired-tree root "tests/web" web-r (fx+ f1 (names-self-check))))
-             (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
+             (f3 (check-wired-list "tests/browser"
+                   (dir-alien-tests (sh/path-join root "tests/browser")) br-r f2))
              (f4 (check-touch-tree root f3))
-             (f5 (check-wired-list "tests/mvc" (dir-either (sh/path-join root "tests/mvc") "test_" ".aln" "_test.aln") mvc-r f4))
-             (f5s (check-wired-list "tests/surface" (dir-either (sh/path-join root "tests/surface") "test_" ".aln" "_test.aln") surf-r f5))
+             (f5 (check-wired-list "tests/mvc"
+                   (dir-alien-tests (sh/path-join root "tests/mvc")) mvc-r f4))
+             (f5s (check-wired-list "tests/surface"
+                    (dir-alien-tests (sh/path-join root "tests/surface")) surf-r f5))
              (f5a (check-wired-tree root "tests/audio_rt" art-r f5s))
-             (f5b (check-wired-list "tests/media" (dir-either (sh/path-join root "tests/media") "test_" ".aln" "_test.aln") media-r f5a))
+             (f5b (check-wired-list "tests/media"
+                    (dir-alien-tests (sh/path-join root "tests/media")) media-r f5a))
              (f5m (fx+ f5b (check-mlm-manifest root)))
-             (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
+             (f6 (check-mt-list root
+                   (dir-matching-any (sh/path-join root "tests/multi_target") tsfxs) mt-r f5m))
              (f6a (check-acr-fixtures root f6))
              (f7 (check-all-lean-wiring root mk-code f6a))
              (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk))
