@@ -602,10 +602,11 @@
          (parts (partition-objs objs "/space dir/" nil nil))
          (wave-objs (car parts))
          (cpu-objs (cdr parts)))
-    (chk! "space-dir returned 128 leaf .o paths (127 wave leaves + 1 cached W1C CPU leaf)"
-          (fx= (len objs) 128))
-    (chk! "space-dir partitioned into exact 127 wave leaf .o paths inside space dir"
-          (and (fx= (len wave-objs) 127) (all-objs-exist-with wave-objs "/space dir/")))
+    (chk! "space-dir returned 129 leaf .o paths (128 wave leaves + 1 cached W1C CPU leaf)"
+          (fx= (len objs) 129))
+    (chk! "space-dir partitioned into exact 128 wave leaf .o paths including the TBE CPU leaf"
+          (and (fx= (len wave-objs) 128) (all-objs-exist-with wave-objs "/space dir/")
+               (regular-obj-p (sh/path-join sdir "rt_tbe_cpu_leaves.o"))))
     (chk! "space-dir partitioned into exact 1 cached W1C CPU leaf object (rt_ops_plan_leaves.o) existing as regular file"
           (and (fx= (len cpu-objs) 1)
                (s/contains (car cpu-objs) "/cpu_leaves/")

@@ -1,0 +1,485 @@
+;;; Portable TBE CPU kernels. Wave 7 checks tensor descriptors and sizes before
+;;; dispatch. Lengths on f32 pointers count elements, not bytes. No runtime,
+;;; no contraction, no reassociation across samples or Adagrad reduction lanes.
+;;; When two NaNs meet, the left operand's payload survives on x86, so each sum
+;;; keeps the operand order of the C loops that short rows still run.
+
+;; CSR scans after w7_tbe_validate_csr checked the headers, row offsets and first bag.
+(def xa-tbe-csr-src ()
+  '(
+    ;; Check consecutive bag offsets. Return the last one, or -1 (ERR_RANGE, bag
+    ;; offsets). They never decrease, so only the last is compared with the limit.
+    (def tb_offsets ((bo (slice u8)) (wide i64) (lim i64)) -> i64
+      (if (or (slice-null? bo) (<= (len bo) 0) (< lim 0)
+              (!= (bit-and (len bo) (if (= wide 0) 3 7)) 0)) (return -1))
+      (let ((prev i64 0) (o i64 0))
+        (if (= wide 0)
+          (progn
+            (while (<= (+ o 8) (len bo))
+              (let* ((u i64 (sar (shl (load-u32 bo o) 32) 32)) (v i64 (sar (shl (load-u32 bo (+ o 4)) 32) 32)))
+                (if (or (< u prev) (< v u)) (return -1))
+                (set! prev v))
+              (set! o (+ o 8)))
+            (if (< o (len bo))
+              (let ((v i64 (sar (shl (load-u32 bo o) 32) 32)))
+                (if (< v prev) (return -1))
+                (set! prev v))))
+          (progn
+            (while (<= (+ o 16) (len bo))
+              (let* ((u i64 (load-u64 bo o)) (v i64 (load-u64 bo (+ o 8))))
+                (if (or (< u prev) (< v u)) (return -1))
+                (set! prev v))
+              (set! o (+ o 16)))
+            (if (< o (len bo))
+              (let ((v i64 (load-u64 bo o)))
+                (if (< v prev) (return -1))
+                (set! prev v)))))
+        (return (if (> prev lim) -1 prev))))
+
+    ;; Validate a table segment or AVX tail. Negative signed indices fail even
+    ;; when an i32 table has more than INT32_MAX rows. Empty segments need no base.
+    (def tb_indices ((idx (slice u8)) (wide i64) (rows i64)) -> i64
+      (if (= (len idx) 0) (return 0))
+      (if (or (slice-null? idx) (< (len idx) 0) (< rows 0)
+              (!= (bit-and (len idx) (if (= wide 0) 3 7)) 0)) (return 12))
+      (let ((o i64 0) (bad i64 0))
+        (if (!= wide 0)
+          (progn
+            (while (<= (+ o 32) (len idx))
+              (if (or (u>= (load-u64 idx o) rows) (u>= (load-u64 idx (+ o 8)) rows)
+                      (u>= (load-u64 idx (+ o 16)) rows) (u>= (load-u64 idx (+ o 24)) rows)) (return 12))
+              (set! o (+ o 32)))
+            (while (<= (+ o 8) (len idx))
+              (if (u>= (load-u64 idx o) rows) (return 12))
+              (set! o (+ o 8))))
+          ;; Two lanes per word: bit 31 of an index or of its sum with 2^31 - rows
+          ;; is set iff the index is negative or too large.
+          (let ((add i64 (* (- 2147483648 (if (< rows 2147483648) rows 2147483648)) 0x100000001)))
+            (while (<= (+ o 16) (len idx))
+              (let ((a i64 (load-u64 idx o)) (b i64 (load-u64 idx (+ o 8))))
+                (set! bad (bit-or bad (bit-or (bit-or a (+ a add)) (bit-or b (+ b add))))))
+              (set! o (+ o 16)))
+            (while (<= (+ o 4) (len idx))
+              (let ((a i64 (load-u32 idx o)))
+                (set! bad (bit-or bad (bit-or a (+ a (bit-and add 0xffffffff))))))
+              (set! o (+ o 4)))))
+        (return (if (= (bit-and bad 0x8000000080000000) 0) 0 12))))
+
+    ;; Use balanced table sharding only when no single table dominates the batch.
+    (def tb_table_threads ((workers i64) (nonempty i64) (largest i64) (nnz i64)) -> i64
+      (if (or (< workers 2) (< nonempty 2) (< largest 1) (< nnz nonempty)
+              (and (< nonempty workers) (> largest (shr nnz 1)))) (return 0))
+      (return (if (< workers nonempty) workers nonempty)))
+
+    ;; Per-table open-addressing capacity. Two slots per distinct row, minimum 16.
+    (def tb_capacity ((nnz i64) (rows i64)) -> i64
+      (let ((n i64 (if (< nnz rows) nnz rows)) (cap i64 16))
+        (if (or (<= n 0) (> n 288230376151711744)) (return 0))
+        (while (< cap (* n 2)) (set! cap (shl cap 1)))
+        (return cap)))))
+
+;; Row arithmetic shared by portable forward and backward.
+(def xa-tbe-rows-src ()
+  '(
+    ;; dst += src * factor. Mode bit 0 starts a newly inserted row from +0 instead
+    ;; of dst; without bit 1 the factor is one and is not applied. The stored row is
+    ;; the left operand of the plain sum and the product that of the scaled one.
+    (def tb_add ((dst (ptr f32 mut)) (di i64) (src (ptr f32)) (si i64)
+                 (n i64) (factor f32) (mode i64)) -> i64
+      (if (or (ptr-null? dst) (ptr-null? src) (<= n 0) (> n 1152921504606846975)
+              (u> di 1152921504606846975) (u> si 1152921504606846975) (u> mode 3)) (return -1))
+      (let* ((p i64 di) (q i64 si) (e i64 (+ di n))
+             (vf f32x4 (v128-splat-f32 factor)) (zero f32x4 (v128-splat-f32 (f32 0.0))))
+        (cond
+          ((= mode 0)
+           (while (<= p (- e 8))
+             (put-v128-f32! dst p (v128-f32x4-add (load-v128-f32 dst p) (load-v128-f32 src q)))
+             (put-v128-f32! dst (+ p 4) (v128-f32x4-add (load-v128-f32 dst (+ p 4)) (load-v128-f32 src (+ q 4))))
+             (set! p (+ p 8)) (set! q (+ q 8)))
+           (while (< p e)
+             (put-f32! dst p (f32+ (load-f32 dst p) (load-f32 src q)))
+             (set! p (+ p 1)) (set! q (+ q 1))))
+          ((= mode 2)
+           (while (<= p (- e 8))
+             (put-v128-f32! dst p (v128-f32x4-add (v128-f32x4-mul (load-v128-f32 src q) vf)
+                                                  (load-v128-f32 dst p)))
+             (put-v128-f32! dst (+ p 4) (v128-f32x4-add (v128-f32x4-mul (load-v128-f32 src (+ q 4)) vf)
+                                                        (load-v128-f32 dst (+ p 4))))
+             (set! p (+ p 8)) (set! q (+ q 8)))
+           (while (< p e)
+             (put-f32! dst p (f32+ (f32* (load-f32 src q) factor) (load-f32 dst p)))
+             (set! p (+ p 1)) (set! q (+ q 1))))
+          ((= mode 1)
+           (while (<= p (- e 4))
+             (put-v128-f32! dst p (v128-f32x4-add (load-v128-f32 src q) zero))
+             (set! p (+ p 4)) (set! q (+ q 4)))
+           (while (< p e)
+             (put-f32! dst p (f32+ (load-f32 src q) (f32 0.0)))
+             (set! p (+ p 1)) (set! q (+ q 1))))
+          (else
+           (while (<= p (- e 4))
+             (put-v128-f32! dst p (v128-f32x4-add (v128-f32x4-mul (load-v128-f32 src q) vf) zero))
+             (set! p (+ p 4)) (set! q (+ q 4)))
+           (while (< p e)
+             (put-f32! dst p (f32+ (f32* (load-f32 src q) factor) (f32 0.0)))
+             (set! p (+ p 1)) (set! q (+ q 1)))))
+        (return 0)))
+
+    ;; Scale once after reducing a nonempty mean bag. No reciprocal on empty bags.
+    (def tb_mean ((dst (ptr f32 mut)) (n i64) (count i64)) -> i64
+      (if (or (ptr-null? dst) (<= n 0) (> n 1152921504606846975) (< count 0)) (return -1))
+      (if (<= count 1) (return 0))
+      (let* ((inv f32 (f32/ (f32 1.0) (i64->f32 count))) (vi f32x4 (v128-splat-f32 inv)) (j i64 0))
+        (while (<= j (- n 4))
+          (put-v128-f32! dst j (v128-f32x4-mul (load-v128-f32 dst j) vi))
+          (set! j (+ j 4)))
+        (while (< j n)
+          (put-f32! dst j (f32* (load-f32 dst j) inv))
+          (set! j (+ j 1)))
+        (return 0)))))
+
+;; Sparse backward. Each call owns a table or a disjoint row partition. No
+;; atomic arithmetic: insertion order and every gradient addition are stable.
+(def xa-tbe-bwd-src ()
+  '(
+    ;; The C adapter supplies one table's B+1 offsets and the validated dout
+    ;; extent. Metadata words: base,end,B,T,t,D,flags,cap,limit,active,nt,shift,tid.
+    ;; flags: bit 0 = i64 offsets, bit 1 = i64 indices, bit 2 = mean. A row lands
+    ;; in its insertion-order slot. A full table, a slot at the scratch limit or a
+    ;; stale slot fails with -2 rather than spinning or touching unowned memory.
+    (def tb_dedup ((meta (slice u8)) (bo (slice u8)) (idx (slice u8)) (psw (ptr f32))
+                   (dout (ptr f32)) (keys (ptr i64 mut)) (vals (ptr i64 mut))
+                   (rows (ptr i64 mut)) (grads (ptr f32 mut))) -> i64
+      (if (or (slice-null? meta) (< (len meta) 104) (slice-null? bo) (< (len bo) 0) (< (len idx) 0)
+              (ptr-null? dout) (ptr-null? keys) (ptr-null? vals) (ptr-null? rows) (ptr-null? grads)) (return -2))
+      (let* ((base i64 (load-u64 meta 0)) (nr i64 (- (load-u64 meta 8) base)) (nb i64 (load-u64 meta 16))
+             (ntbl i64 (load-u64 meta 24)) (table i64 (load-u64 meta 32)) (dim i64 (load-u64 meta 40))
+             (flags i64 (load-u64 meta 48)) (cap i64 (load-u64 meta 56)) (limit i64 (load-u64 meta 64))
+             (active i64 (load-u64 meta 72)) (nt i64 (load-u64 meta 80)) (shift i64 (load-u64 meta 88))
+             (tid i64 (load-u64 meta 96)) (bw i64 (bit-and flags 1)) (iw i64 (bit-and flags 2))
+             (ni i64 (shr (len idx) (if (= iw 0) 2 3))) (mask i64 (- cap 1)) (b i64 0) (i i64 0)
+             ;; nt - 1 for a power of two (0 owns every row), or -1 to take the remainder.
+             (own i64 (if (= (bit-and nt (- nt 1)) 0) (- nt 1) -1)))
+        (if (or (< base 0) (< nr 0) (<= nb 0) (<= ntbl 0) (u>= table ntbl) (<= dim 0) (u> flags 7)
+                (>= nb (shr (len bo) (if (= bw 0) 2 3))) (<= cap 0) (> cap 1152921504606846975)
+                (!= (bit-and cap mask) 0) (< limit 0) (u> active limit) (<= nt 0) (u>= tid nt) (u>= shift 64)
+                (> limit (/ 1152921504606846975 dim)) (> nb (/ (/ 1152921504606846975 dim) ntbl))) (return -2))
+        (set! i (if (= bw 0) (sar (shl (load-u32 bo 0) 32) 32) (load-u64 bo 0)))
+        (if (u> i ni) (return -2))
+        (while (< b nb)
+          (set! b (+ b 1))
+          (let* ((stop i64 (if (= bw 0) (sar (shl (load-u32 bo (shl b 2)) 32) 32) (load-u64 bo (shl b 3))))
+                 (inv f32 (f32 1.0)) (si i64 (* (+ (* (- b 1) ntbl) table) dim)))
+            (if (or (< stop i) (> stop ni) (and (> stop i) (slice-null? idx))) (return -2))
+            (if (and (> stop i) (>= flags 4)) (set! inv (f32/ inv (i64->f32 (- stop i)))))
+            (while (< i stop)
+              (let* ((k i64 i) (row i64 (if (= iw 0) (sar (shl (load-u32 idx (shl i 2)) 32) 32) (load-u64 idx (shl i 3)))))
+                (set! i (+ i 1))
+                (if (u>= row nr) (return -2))
+                (set! row (+ row base))
+                (if (!= own 0)
+                  (if (!= (if (> own 0) (bit-and (shr row shift) own) (urem (shr row shift) nt)) tid) (continue)))
+                ;; Mix both halves of a global row before masking into the table.
+                (let* ((x i64 (* (bit-xor row (shr row 33)) 0xff51afd7ed558ccd))
+                       (y i64 (* (bit-xor x (shr x 33)) 0xc4ceb9fe1a85ec53))
+                       (h i64 (bit-and (bit-xor y (shr y 33)) mask)) (probes i64 cap) (slot i64 -1) (fresh i64 0)
+                       (scale f32 inv))
+                  (while (> probes 0)
+                    (let ((key i64 (load-i64 keys h)))
+                      (if (= key row)
+                        (progn (set! slot (load-i64 vals h)) (break)))
+                      (if (= key -1)
+                        (progn
+                          (if (>= active limit) (return -2))
+                          (put-i64! keys h row) (put-i64! vals h active) (put-i64! rows active row)
+                          (set! slot active) (set! active (+ active 1)) (set! fresh 1)
+                          (break))))
+                    (set! h (bit-and (+ h 1) mask)) (set! probes (- probes 1)))
+                  (if (u>= slot active) (return -2))
+                  (if (not (ptr-null? psw)) (set! scale (f32* (load-f32 psw k) inv)))
+                  (call-leaf tb_add grads (* slot dim) dout si dim scale
+                             (bit-or fresh (if (= (f32-eq scale (f32 1.0)) 1) 0 2))))))))
+        (return active)))
+
+    ;; Sum squares into the 16 independent hardware lanes; the caller reduces them
+    ;; left to right and adds the trailing elements. `gfirst` puts the gradient
+    ;; on the left of its weight decay. Return how many columns were taken.
+    (def tb_sq ((lanes (ptr f32 mut)) (wr (ptr f32)) (gr (ptr f32)) (n i64) (wd f32) (gfirst i64)) -> i64
+      (if (or (ptr-null? lanes) (ptr-null? wr) (ptr-null? gr) (<= n 0) (> n 1152921504606846975)) (return -1))
+      (let* ((i i64 0) (vw f32x4 (v128-splat-f32 wd)) (a f32x4 (v128-splat-f32 (f32 0.0)))
+             (b f32x4 a) (c f32x4 a) (d f32x4 a))
+        (cond
+          ((!= (f32-eq wd (f32 0.0)) 0)
+           (while (<= i (- n 16))
+             (let ((x f32x4 (load-v128-f32 gr i))
+                   (y f32x4 (load-v128-f32 gr (+ i 4)))
+                   (z f32x4 (load-v128-f32 gr (+ i 8)))
+                   (w f32x4 (load-v128-f32 gr (+ i 12))))
+               (set! a (v128-f32x4-add (v128-f32x4-mul x x) a))
+               (set! b (v128-f32x4-add (v128-f32x4-mul y y) b))
+               (set! c (v128-f32x4-add (v128-f32x4-mul z z) c))
+               (set! d (v128-f32x4-add (v128-f32x4-mul w w) d)))
+             (set! i (+ i 16))))
+          ((!= gfirst 0)
+           (while (<= i (- n 16))
+             (let ((x f32x4 (v128-f32x4-add (load-v128-f32 gr i) (v128-f32x4-mul (load-v128-f32 wr i) vw)))
+                   (y f32x4 (v128-f32x4-add (load-v128-f32 gr (+ i 4)) (v128-f32x4-mul (load-v128-f32 wr (+ i 4)) vw)))
+                   (z f32x4 (v128-f32x4-add (load-v128-f32 gr (+ i 8)) (v128-f32x4-mul (load-v128-f32 wr (+ i 8)) vw)))
+                   (w f32x4 (v128-f32x4-add (load-v128-f32 gr (+ i 12)) (v128-f32x4-mul (load-v128-f32 wr (+ i 12)) vw))))
+               (set! a (v128-f32x4-add (v128-f32x4-mul x x) a))
+               (set! b (v128-f32x4-add (v128-f32x4-mul y y) b))
+               (set! c (v128-f32x4-add (v128-f32x4-mul z z) c))
+               (set! d (v128-f32x4-add (v128-f32x4-mul w w) d)))
+             (set! i (+ i 16))))
+          (else
+           (while (<= i (- n 16))
+             (let ((x f32x4 (v128-f32x4-add (v128-f32x4-mul (load-v128-f32 wr i) vw) (load-v128-f32 gr i)))
+                   (y f32x4 (v128-f32x4-add (v128-f32x4-mul (load-v128-f32 wr (+ i 4)) vw) (load-v128-f32 gr (+ i 4))))
+                   (z f32x4 (v128-f32x4-add (v128-f32x4-mul (load-v128-f32 wr (+ i 8)) vw) (load-v128-f32 gr (+ i 8))))
+                   (w f32x4 (v128-f32x4-add (v128-f32x4-mul (load-v128-f32 wr (+ i 12)) vw) (load-v128-f32 gr (+ i 12)))))
+               (set! a (v128-f32x4-add (v128-f32x4-mul x x) a))
+               (set! b (v128-f32x4-add (v128-f32x4-mul y y) b))
+               (set! c (v128-f32x4-add (v128-f32x4-mul z z) c))
+               (set! d (v128-f32x4-add (v128-f32x4-mul w w) d)))
+             (set! i (+ i 16)))))
+        (put-v128-f32! lanes 0 a) (put-v128-f32! lanes 4 b)
+        (put-v128-f32! lanes 8 c) (put-v128-f32! lanes 12 d)
+        (return i)))
+
+    ;; Compute lr * (g / denom) when the usual factor overflows or underflows.
+    (def tb_step ((wr (ptr f32 mut)) (gr (ptr f32)) (n i64) (lr f32) (wd f32) (denom f32) (step f32)) -> i64
+      (if (or (ptr-null? wr) (ptr-null? gr) (<= n 0) (> n 1152921504606846975)) (return -1))
+      (let* ((i i64 0) (has i64 (f32-ne wd (f32 0.0))) (vs f32x4 (v128-splat-f32 step))
+             (vw f32x4 (v128-splat-f32 wd))
+             ;; Compare as floats: under DAZ a subnormal step or rate is a zero.
+             (slow i64 (if (or (>= (bit-and (f32->bits step) 2147483647) 2139095040)
+                               (and (!= (f32-eq step (f32 0.0)) 0) (!= (f32-ne lr (f32 0.0)) 0))) 1 0)))
+        (if (= slow 0)
+          (if (= has 0)
+            (while (<= i (- n 4))
+              (put-v128-f32! wr i (v128-f32x4-sub (load-v128-f32 wr i) (v128-f32x4-mul (load-v128-f32 gr i) vs)))
+              (set! i (+ i 4)))
+            (while (<= i (- n 4))
+              (let ((w f32x4 (load-v128-f32 wr i)))
+                (put-v128-f32! wr i (v128-f32x4-sub w (v128-f32x4-mul (v128-f32x4-add (load-v128-f32 gr i)
+                                                                                      (v128-f32x4-mul w vw)) vs))))
+              (set! i (+ i 4)))))
+        (while (< i n)
+          (let ((v f32 (load-f32 gr i)) (w f32 (load-f32 wr i)))
+            (if (!= has 0) (set! v (f32+ v (f32* w wd))))
+            (put-f32! wr i (f32- w (if (= slow 0) (f32* v step) (f32* (f32/ v denom) lr)))))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; INT4/INT8 affine packing and INT4/E4M3FN/binary16 decode. qmax is 15 or 255.
+(def xa-tbe-quant-src ()
+  '(
+    ;; Keep the maximum reconstructed endpoint strictly below the midpoint
+    ;; between FLT_MAX and infinity. Decrementing positive bits is nextDown.
+    ;; A zero, infinite or NaN scale is returned as is.
+    (def tb_stored_scale ((exact f64) (qmax f64) (mn f32) (mx f32)) -> f32
+      (let* ((sc f32 (f64->f32 exact)) (bits i64 (f32->bits sc)))
+        (if (!= (f32-gt mx (bits->f32 0x7effffff)) 0)
+          (while (and (> bits 0) (< bits 2139095040))
+            (let ((prod f64 (f64* (f32->f64 (bits->f32 bits)) qmax)))
+              (if (!= (f64-le prod (f32->f64 (bits->f32 0x7f7fffff))) 0)
+                (set! prod (f32->f64 (f64->f32 prod))))
+              (if (= (f64-ge (f64+ prod (f32->f64 mn)) (bits->f64 0x47effffff0000000)) 0) (break))
+              (set! bits (- bits 1)))))
+        (return (bits->f32 bits))))
+
+    ;; Quantize one row to floor((x - lo) / sc + 0.5). The code is the integer part
+    ;; of a 24.40 fixed-point product with rk = 2^40 / sc, whose error is far below
+    ;; 8 units; a value that close to an integer is divided exactly instead. That
+    ;; also catches NaN, which converts to INT64_MIN. The constants arrive as
+    ;; parameters so that they stay in registers.
+    (def- tb_codes ((src (ptr f32)) (n i64) (out (slice u8 mut)) (bits i64)
+                    (lo f64) (sc f64) (rk f64) (half f64) (lim f64)) -> i64
+      (let ((i i64 0) (low i64 0))
+        (while (< i n)
+          (let* ((d f64 (f64- (f32->f64 (load-f32 src i)) lo)) (code i64 (f64->i64 (f64+ (f64* d rk) half))))
+            (if (u< (bit-and (+ code 8) 0xffffffffff) 16)
+              (let ((e f64 (f64+ (f64/ d sc) (f64 0.5))))
+                (if (or (= (f64-ge e (f64 0.0)) 0) (= (f64-lt e lim) 0)) (return -1))
+                (set! code (shl (f64->i64 e) 40))))
+            (set! code (shr code 40))
+            (if (= bits 8)
+              (put-u8! out i code)
+              (if (= (bit-and i 1) 0)
+                (set! low code)
+                (put-u8! out (shr i 1) (bit-or low (shl code 4))))))
+          (set! i (+ i 1)))
+        (if (and (= bits 4) (= (bit-and n 1) 1)) (put-u8! out (shr n 1) low))
+        (return 0)))
+
+    ;; Pack one row and its (scale, bias). An odd final INT4 dimension leaves a zero
+    ;; high nibble. Return -1 on bad arguments or elements that are not finite.
+    (def tb_pack ((src (ptr f32)) (n i64) (out (slice u8 mut)) (bits i64) (params (ptr f32 mut))) -> i64
+      (if (or (ptr-null? src) (slice-null? out) (ptr-null? params) (<= n 0) (> n 1152921504606846975)
+              (and (!= bits 4) (!= bits 8))
+              (< (len out) (if (= bits 8) n (shr (+ n 1) 1)))) (return -1))
+      (let* ((mn f32 (load-f32 src 0)) (mx f32 mn) (i i64 0) (qm f64 (if (= bits 8) (f64 255.0) (f64 15.0)))
+             (a f32x4 (v128-splat-f32 mn)) (b f32x4 a))
+        (while (<= i (- n 4))
+          (let ((v f32x4 (load-v128-f32 src i)))
+            (set! a (v128-f32x4-min v a)) (set! b (v128-f32x4-max v b)))
+          (set! i (+ i 4)))
+        (set! mn (f32-min (f32-min (v128-f32x4-extract a 0) (v128-f32x4-extract a 1))
+                          (f32-min (v128-f32x4-extract a 2) (v128-f32x4-extract a 3))))
+        (set! mx (f32-max (f32-max (v128-f32x4-extract b 0) (v128-f32x4-extract b 1))
+                          (f32-max (v128-f32x4-extract b 2) (v128-f32x4-extract b 3))))
+        (while (< i n)
+          (let ((v f32 (load-f32 src i)))
+            (set! mn (f32-min v mn)) (set! mx (f32-max v mx)))
+          (set! i (+ i 1)))
+        ;; The bias keeps the sign of the first zero. Under DAZ that can be a
+        ;; subnormal element; the minimum stores the zero it compares as.
+        (if (!= (f32-eq mn (f32 0.0)) 0)
+          (progn
+            (set! i 0)
+            (while (and (< i n) (= (f32-eq (load-f32 src i) (f32 0.0)) 0)) (set! i (+ i 1)))
+            (if (< i n) (set! mn (f32-min (load-f32 src i) (load-f32 src i))))))
+        (let* ((lo f64 (f32->f64 mn)) (range f64 (f64- (f32->f64 mx) lo)) (sc f64 (f64/ range qm)))
+          (if (= (f64-lt range (bits->f64 0x7ff0000000000000)) 0) (return -1))
+          (put-f32! params 0 (call-leaf tb_stored_scale sc qm mn mx))
+          (put-f32! params 1 mn)
+          (if (!= (f32-eq (load-f32 params 0) (f32 0.0)) 0)
+            (progn
+              (set! i 0)
+              (while (< i n)
+                (if (= (f32-le (load-f32 src i) mx) 0) (return -1))
+                (put-u8! out (if (= bits 8) i (shr i 1)) 0)
+                (set! i (+ i 1)))
+              (return 0)))
+          (return (call-leaf tb_codes src n out bits lo sc (f64/ (f64 1099511627776.0) sc)
+                             (f64 549755813888.0) (f64+ qm (f64 1.0)))))))
+
+    ;; Assemble the last 0..7 bytes of a row as a little-endian word.
+    (def- tb_rest ((q (slice u8)) (o i64)) -> i64
+      (let ((x i64 0) (s i64 0))
+        (while (< o (len q))
+          (set! x (bit-or x (shl (at q o) s)))
+          (set! o (+ o 1)) (set! s (+ s 8)))
+        (return x)))
+
+    ;; Decode the E4M3FN codes q into `tmp`, 64 bytes for every eight. Four values w and
+    ;; four signed scales alternate. w = (1 + m / 8) * 2^(e - 7) for every exponent e;
+    ;; tb_scale_add corrects e = 0. `mul` spreads two codes to their exponent and mantissa
+    ;; bits, which `mag` selects; `sm` selects the signs to flip in the two scales `ss`.
+    (def- tb_e4m3 ((q (slice u8)) (tmp (slice u8 mut)) (ss i64) (sm i64) (mul i64) (mag i64) (bias i64)) -> i64
+      (let ((r i64 0) (o i64 0))
+        (while (<= r (- (len tmp) 64))
+          (let ((x i64 (if (<= o (- (len q) 8)) (load-u64 q o) (call-leaf tb_rest q o))) (l i64 32))
+            (let ((a i64 (* (bit-and x 0xffff) mul)))
+              (put-u64! tmp r (+ (bit-and a mag) bias))
+              (put-u64! tmp (+ r 16) (bit-xor (bit-and (shl a 4) sm) ss)))
+            (let ((a i64 (* (bit-and (shr x 16) 0xffff) mul)))
+              (put-u64! tmp (+ r 8) (+ (bit-and a mag) bias))
+              (put-u64! tmp (+ r 24) (bit-xor (bit-and (shl a 4) sm) ss)))
+            (let ((a i64 (* (bit-and (shr x 32) 0xffff) mul)))
+              (put-u64! tmp (+ r 32) (+ (bit-and a mag) bias))
+              (put-u64! tmp (+ r 48) (bit-xor (bit-and (shl a 4) sm) ss)))
+            (let ((a i64 (* (shr x 48) mul)))
+              (put-u64! tmp (+ r 40) (+ (bit-and a mag) bias))
+              (put-u64! tmp (+ r 56) (bit-xor (bit-and (shl a 4) sm) ss)))
+            ;; Codes 0x7f and 0xff are the two quiet NaNs, not 480. A NaN keeps its own sign.
+            (if (!= (bit-and (+ (bit-and x 0x7f7f7f7f7f7f7f7f) 0x0101010101010101) 0x8080808080808080) 0)
+              (while (> l 0)
+                (set! l (- l 4))
+                (let ((k i64 (bit-and (shr x (shl l 1)) 255)))
+                  (if (= (bit-and k 127) 127)
+                    (put-u32! tmp (+ r (+ l (bit-and l 16))) (bit-or 0x7fc00000 (shl (bit-and k 128) 24))))))))
+          (set! o (+ o 8)) (set! r (+ r 64)))
+        (return 0)))
+
+    ;; The same for binary16, with w = (1 + m / 1024) * 2^(e - 15).
+    (def- tb_half ((q (slice u8)) (tmp (slice u8 mut)) (ss i64) (sm i64) (mag i64) (bias i64)) -> i64
+      (let ((r i64 0) (o i64 0))
+        (while (<= r (- (len tmp) 32))
+          (let ((x i64 (if (<= o (- (len q) 8)) (load-u64 q o) (call-leaf tb_rest q o))) (l i64 16))
+            (let ((a i64 (bit-or (bit-and x 0xffffffff) (shl x 16))))
+              (put-u64! tmp r (+ (bit-and (shl a 13) mag) bias))
+              (put-u64! tmp (+ r 16) (bit-xor (bit-and (shl a 16) sm) ss)))
+            (let ((a i64 (bit-or (shr x 32) (shl (shr x 32) 16))))
+              (put-u64! tmp (+ r 8) (+ (bit-and (shl a 13) mag) bias))
+              (put-u64! tmp (+ r 24) (bit-xor (bit-and (shl a 16) sm) ss)))
+            ;; Infinities and NaNs need the full f32 exponent.
+            (if (!= (bit-and (+ (bit-and x 0x7fff7fff7fff7fff) 0x0400040004000400) 0x8000800080008000) 0)
+              (while (> l 0)
+                (set! l (- l 4))
+                (let* ((k i64 (bit-and (shr x (shl l 2)) 0xffff)) (m i64 (bit-and k 1023)))
+                  (if (>= (bit-and k 0x7fff) 0x7c00)
+                    (put-u32! tmp (+ r l) (if (= m 0) 0x7f800000
+                                            (bit-or (shl (bit-and k 0x8000) 16) (bit-or 0x7fc00000 (shl m 13))))))))))
+          (set! o (+ o 8)) (set! r (+ r 32)))
+        (return 0)))
+
+    ;; dst[p .. e) += w * scale * factor for the pairs in `tmp`. With c the smallest normal
+    ;; value of the format, a code with exponent 0 is worth 2w - c, which is less than w
+    ;; only there. Both are normal f32 values, so DAZ and FTZ leave every code intact and
+    ;; no subnormal operand stalls the loop.
+    (def- tb_scale_add ((dst (ptr f32 mut)) (p i64) (e i64) (tmp (slice u8)) (c f32) (factor f32)) -> i64
+      (if (or (< p 0) (> e 1152921504606846975)) (return -1))
+      (let ((r i64 0) (vc f32x4 (v128-splat-f32 c)) (vf f32x4 (v128-splat-f32 factor)))
+        (while (and (<= r (- (len tmp) 32)) (<= p (- e 4)))
+          (let* ((w f32x4 (load-v128-f32 tmp r))
+                 (v f32x4 (v128-f32x4-mul (v128-f32x4-min (v128-f32x4-sub (v128-f32x4-add w w) vc) w)
+                                          (load-v128-f32 tmp (+ r 16)))))
+            (put-v128-f32! dst p (v128-f32x4-add (v128-f32x4-mul v vf) (load-v128-f32 dst p))))
+          (set! r (+ r 32)) (set! p (+ p 4)))
+        (while (< p e)
+          (let* ((w f32 (load-f32 tmp r))
+                 (v f32 (f32* (f32-min (f32- (f32+ w w) c) w) (load-f32 tmp (+ r 16)))))
+            (put-f32! dst p (f32+ (f32* v factor) (load-f32 dst p))))
+          (set! r (+ r 4)) (set! p (+ p 1)))
+        (return 0)))
+
+    ;; Accumulate one row of INT4 (4), E4M3FN (9) or binary16 (16) codes, decoded in
+    ;; blocks that fill `tmp`. INT4 becomes 2^23 + code. `wide` selects its
+    ;; double-precision decode, for rows where code * scale overflows f32.
+    (def tb_dequant ((dst (ptr f32 mut)) (n i64) (q (slice u8)) (bits i64) (wide i64)
+                     (sc f32) (bias f32) (factor f32) (tmp (slice u8 mut))) -> i64
+      (if (or (ptr-null? dst) (slice-null? q) (slice-null? tmp) (<= n 0) (> n 1152921504606846975)
+              (and (!= bits 4) (!= bits 9) (!= bits 16)) (and (!= wide 0) (!= bits 4))
+              (< (len q) (if (= bits 16) (shl n 1) (if (= bits 4) (shr (+ n 1) 1) n)))
+              (< (len tmp) 256)) (return -1))
+      (let* ((p i64 0) (o i64 0) (vs f32x4 (v128-splat-f32 sc)) (vb f32x4 (v128-splat-f32 bias))
+             (vf f32x4 (v128-splat-f32 factor))
+             (unit f32 (f32 8388608.0)) (vu f32x4 (v128-splat-f32 unit)))
+        (if (> bits 4)
+          ;; Longer blocks leave more stores time to retire before they are read back.
+          ;; A NaN scale keeps its own sign.
+          (let ((block i64 (bit-and (shr (len tmp) 3) -8)) (ss i64 (* (f32->bits sc) 0x100000001)) (sm i64 (if (= (f32-eq sc sc) 0) 0 0x8000000080000000)))
+            (while (< p n)
+              (let ((e i64 (if (< (- n p) block) n (+ p block))))
+                (let ((out (slice u8 mut) (slice-sub tmp 0 (shl (bit-and (+ (- e p) 7) -8) 3))))
+                  (if (= bits 9)
+                    (let ((src (slice u8) (slice-sub q p (- e p))))
+                      (call-leaf tb_e4m3 src out ss sm 0x100000100000 0x7f0000007f00000 0x3c0000003c000000)
+                      (call-leaf tb_scale_add dst p e out (bits->f32 0x3c800000) factor))
+                    (let ((src (slice u8) (slice-sub q (shl p 1) (shl (- e p) 1))))
+                      (call-leaf tb_half src out ss sm 0xfffe0000fffe000 0x3800000038000000)
+                      (call-leaf tb_scale_add dst p e out (bits->f32 0x38800000) factor))))
+                (set! p e)))
+            (return 0)))
+        (while (< p n)
+          (let* ((e i64 (if (< (- n p) 64) n (+ p 64))) (end i64 (shl (- e p) 2)) (r i64 0))
+            (while (< r end)
+              (let ((x i64 (if (<= (+ o 4) (len q)) (load-u32 q o) (call-leaf tb_rest q o))))
+                (put-u64! tmp r (bit-or (bit-and (* (bit-and x 255) 0x10000001) 0xf0000000f) 0x4b0000004b000000))
+                (put-u64! tmp (+ r 8) (bit-or (bit-and (* (bit-and (shr x 8) 255) 0x10000001) 0xf0000000f) 0x4b0000004b000000))
+                (put-u64! tmp (+ r 16) (bit-or (bit-and (* (bit-and (shr x 16) 255) 0x10000001) 0xf0000000f) 0x4b0000004b000000))
+                (put-u64! tmp (+ r 24) (bit-or (bit-and (* (shr x 24) 0x10000001) 0xf0000000f) 0x4b0000004b000000)))
+              (set! o (+ o 4)) (set! r (+ r 32)))
+            (set! r 0)
+            (if (= wide 0)
+              (while (<= p (- e 4))
+                (let ((v f32x4 (v128-f32x4-add (v128-f32x4-mul (v128-f32x4-sub (load-v128-f32 tmp r) vu) vs) vb)))
+                  (put-v128-f32! dst p (v128-f32x4-add (v128-f32x4-mul v vf) (load-v128-f32 dst p))))
+                (set! r (+ r 16)) (set! p (+ p 4))))
+            (while (< p e)
+              (let ((v f32 (if (= wide 0) (f32+ (f32* (f32- (load-f32 tmp r) unit) sc) bias)
+                             (f64->f32 (f64+ (f64* (i64->f64 (at tmp r)) (f32->f64 sc)) (f32->f64 bias))))))
+                (put-f32! dst p (f32+ (f32* v factor) (load-f32 dst p))))
+              (set! r (+ r 4)) (set! p (+ p 1)))))
+        (return 0)))))

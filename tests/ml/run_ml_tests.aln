@@ -866,7 +866,8 @@
           (list "m10_trainer_test" "tests/ml/llm/m10_trainer_test.aln" "M10_TRAINER_TEST_OK")
           (list "m10_bug_swarm_r23_test" "tests/ml/core/regressions/m10_bug_swarm_r23_test.aln" "M10_BUG_SWARM_R23_PASSED")
           (list "m10_bug_swarm_sol2_r63_test" "tests/ml/core/regressions/m10_bug_swarm_sol2_r63_test.aln" "M10_BUG_SWARM_SOL2_R63_ALL_PASSED")
-          (list "m10_tbe_quant_dist_test" "tests/ml/recsys/embedding_tables/m10_tbe_quant_dist_test.aln" "M10_ALL_TESTS_PASSED")))
+          (list "m10_tbe_quant_dist_test" "tests/ml/recsys/embedding_tables/m10_tbe_quant_dist_test.aln" "M10_ALL_TESTS_PASSED")
+          (list "m69_tbe_aliens_test" "tests/ml/cpu/m69_tbe_aliens_test.aln" "M69_TBE_ALIENS_PASSED")))
       (run-modes-entry repo-dir alien "m10_fused_cpu_perf_test" "tests/ml/cpu/m10_fused_cpu_perf_test.aln"
         nil "xa-cli-main" "M10_FUSED_CPU_PERF_PASSED" (list 'o2))
       (run-modes repo-dir alien "m10_cpu_fused_ops_test" "tests/ml/cpu/m10_cpu_fused_ops_test.aln"

@@ -49,7 +49,7 @@
  * ------------------------------------------------------------------------- */
 
 #ifndef ALIEN_ML_HAVE_W7_TBE_ANN_LEAVES
-#error "ext/ml/rt_tbe_ops.h requires -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES + rt_w7_tbe_leaves_{a,b}.o"
+#error "ext/ml/rt_tbe_ops.h requires -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES and the TBE CPU leaf batch"
 #endif
 
 #if defined(__has_feature)
@@ -210,6 +210,48 @@ extern int64_t w7_tbe_bwd_plan_rows_pre(int64_t total_rows, int64_t max_nt, uint
 extern int64_t w7_tbe_bwd_plan_rows_post(const uint8_t *thr_nnz, int64_t nnz_len, int64_t nt, int64_t max_owned,
                                          int64_t dim, uint8_t *out_ht, int64_t ht_len, uint8_t *out_cap, int64_t cap_len,
                                          uint8_t *out_ge, int64_t ge_len);
+
+/* Hidden CPU leaf ABI (rt_tbe_cpu_leaves.aln, --allow-fp-simd). Byte spans
+ * use byte lengths; typed float pointers borrow D elements from validated slots. */
+extern int64_t tb_offsets(const uint8_t *, int64_t, int64_t, int64_t);
+extern int64_t tb_indices(const uint8_t *, int64_t, int64_t, int64_t);
+extern int64_t tb_table_threads(int64_t, int64_t, int64_t, int64_t);
+extern int64_t tb_capacity(int64_t, int64_t);
+extern float tb_stored_scale(double, double, float, float);
+/* Row leaves replace C loops that stay scalar: Clang below AVX2, GCC for plain x86-64 below -O3 (Makefile sets
+ * RT_TBE_VECTOR_LOOPS). GCC with SSE3 (-march=native) or on AArch64 keeps C. */
+#if !defined(__AVX512F__) && !defined(__AVX2__) && (defined(__clang__) || !(defined(RT_TBE_VECTOR_LOOPS) || defined(__SSE3__) || defined(__aarch64__)))
+#define RT_TBE_LEAVES 1
+extern int64_t tb_add(float *, int64_t, const float *, int64_t, int64_t, float, int64_t);
+extern int64_t tb_mean(float *, int64_t, int64_t);
+extern int64_t tb_dedup(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                        const float *, const float *, int64_t *, int64_t *, int64_t *, float *);
+extern int64_t tb_sq(float *, const float *, const float *, int64_t, float, int64_t);
+extern int64_t tb_step(float *, const float *, int64_t, float, float, float, float);
+extern int64_t tb_pack(const float *, int64_t, uint8_t *, int64_t, int64_t, float *);
+extern int64_t tb_dequant(float *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, float, float, float,
+                          uint8_t *, int64_t);
+
+/* x86 keeps the left operand's payload when two NaNs meet, and GCC and Clang do not order every operand alike.
+ * They disagree on a gradient and its weight decay, and Clang swaps the factors in the last column of an odd scaled
+ * row, so it sends scaled rows to the leaf only in multiples of eight columns. */
+#if defined(__clang__)
+#define RT_TBE_GRAD_FIRST 0
+#define RT_TBE_LEAF_COLS(D, SCALED) (!(SCALED) || (D) % 8 == 0)
+#else
+#define RT_TBE_GRAD_FIRST 1
+#define RT_TBE_LEAF_COLS(D, SCALED) true
+#endif
+
+/* A bag loop picks the NAME_leaf form of a kernel for wide rows, once per call. */
+#define RT_TBE_PICK(NAME, WIDE) ((WIDE) ? NAME##_leaf : NAME)
+
+/* Shortest row that pays for the call to the leaf, by format. bf16 and INT8 never do. TMP is the decode scratch. */
+enum { RT_TBE_LEAF_F32 = 16, RT_TBE_LEAF_F16 = 128, RT_TBE_LEAF_INT4 = 48, RT_TBE_LEAF_FP8 = 128,
+       RT_TBE_LEAF_DEDUP = 32, RT_TBE_LEAF_PACK = 32, RT_TBE_LEAF_TMP = 2048 };
+#else
+#define RT_TBE_PICK(NAME, WIDE) NAME
+#endif
 
 static inline bool rt_tbe_is_idx_dtype(RtDtype dt) {
     return dt == DT_I64 || dt == DT_I32;
@@ -621,11 +663,10 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
     int64_t tb = T * B;
     int64_t L = indices->numel;
     int64_t b0 = out.active_nnz;
-    int64_t prev_b = b0;
+    int64_t i = 1;
+#if defined(__AVX512F__)
     if (bag_offs->dtype == DT_I64) {
         const int64_t *bo64 = (const int64_t *)bag_offs->host_ptr;
-        int64_t i = 1;
-#if defined(__AVX512F__)
         const __m512i vL = _mm512_set1_epi64((long long)L);
         for (; i + 8 <= tb + 1; i += 8) {
             __m512i vp = _mm512_loadu_si512((const void *)(bo64 + i - 1));
@@ -634,17 +675,8 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
                 return TBE_ERR(k_codes[11], k_msgs[11]);
             }
         }
-        prev_b = bo64[i - 1];
-#endif
-        for (; i <= tb; ++i) {
-            int64_t cur_b = bo64[i];
-            if (cur_b < prev_b || cur_b > L) return TBE_ERR(k_codes[11], k_msgs[11]);
-            prev_b = cur_b;
-        }
     } else {
         const int32_t *bo32 = (const int32_t *)bag_offs->host_ptr;
-        int64_t i = 1;
-#if defined(__AVX512F__)
         if (L <= (int64_t)INT32_MAX) {
             const __m512i vL = _mm512_set1_epi32((int)L);
             for (; i + 16 <= tb + 1; i += 16) {
@@ -654,42 +686,31 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
                     return TBE_ERR(k_codes[11], k_msgs[11]);
                 }
             }
-            prev_b = (int64_t)bo32[i - 1];
-        }
-#endif
-        for (; i <= tb; ++i) {
-            int64_t cur_b = (int64_t)bo32[i];
-            if (cur_b < prev_b || cur_b > L) return TBE_ERR(k_codes[11], k_msgs[11]);
-            prev_b = cur_b;
         }
     }
+#endif
+    const int64_t bw = bag_offs->dtype == DT_I64 ? 8 : 4;
+    int64_t prev_b = tb_offsets((const uint8_t *)bag_offs->host_ptr + (i - 1) * bw, (tb - i + 2) * bw, bw == 8, L);
+    if (prev_b < 0) return TBE_ERR(k_codes[11], k_msgs[11]);
     const bool idx_i64 = (indices->dtype == DT_I64);
+    const int64_t iw = idx_i64 ? 8 : 4;
+#if defined(__AVX512F__)
     const int64_t *idx64 = idx_i64 ? (const int64_t *)indices->host_ptr : NULL;
     const int32_t *idx32 = idx_i64 ? NULL : (const int32_t *)indices->host_ptr;
+#endif
     for (int64_t t = 0; t < T; ++t) {
         int64_t local_v = rt_read_idx_elem(row_offs, t + 1) - rt_read_idx_elem(row_offs, t);
         int64_t seg_start = rt_read_idx_elem(bag_offs, t * B);
         int64_t seg_end = rt_read_idx_elem(bag_offs, (t + 1) * B);
         int64_t k = seg_start;
-        if (idx_i64) {
 #if defined(__AVX512F__)
+        if (idx_i64) {
             __m512i vlim = _mm512_set1_epi64((long long)local_v);
             for (; k + 8 <= seg_end; k += 8) {
                 __m512i vi = _mm512_loadu_si512((const void *)(idx64 + k));
                 if (_mm512_cmpge_epu64_mask(vi, vlim) != 0) return TBE_ERR(k_codes[12], k_msgs[12]);
             }
-#endif
-            const uint64_t ulv = (uint64_t)local_v;
-            for (; k + 4 <= seg_end; k += 4) {
-                unsigned bad = ((uint64_t)idx64[k] >= ulv) | ((uint64_t)idx64[k + 1] >= ulv) |
-                               ((uint64_t)idx64[k + 2] >= ulv) | ((uint64_t)idx64[k + 3] >= ulv);
-                if (__builtin_expect(bad != 0u, 0)) return TBE_ERR(k_codes[12], k_msgs[12]);
-            }
-            for (; k < seg_end; ++k) {
-                if ((uint64_t)idx64[k] >= ulv) return TBE_ERR(k_codes[12], k_msgs[12]);
-            }
         } else {
-#if defined(__AVX512F__)
             if (local_v <= (int64_t)INT32_MAX) {
                 __m512i vlim = _mm512_set1_epi32((int)local_v);
                 for (; k + 16 <= seg_end; k += 16) {
@@ -697,21 +718,25 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
                     if (_mm512_cmpge_epu32_mask(vi, vlim) != 0) return TBE_ERR(k_codes[12], k_msgs[12]);
                 }
             }
-#endif
-            const uint64_t ulv = (uint64_t)local_v;
-            for (; k + 4 <= seg_end; k += 4) {
-                unsigned bad = ((uint64_t)(int64_t)idx32[k] >= ulv) | ((uint64_t)(int64_t)idx32[k + 1] >= ulv) |
-                               ((uint64_t)(int64_t)idx32[k + 2] >= ulv) | ((uint64_t)(int64_t)idx32[k + 3] >= ulv);
-                if (__builtin_expect(bad != 0u, 0)) return TBE_ERR(k_codes[12], k_msgs[12]);
-            }
-            for (; k < seg_end; ++k) {
-                if ((uint64_t)(int64_t)idx32[k] >= ulv) return TBE_ERR(k_codes[12], k_msgs[12]);
-            }
         }
+#endif
+        if (k < seg_end && tb_indices((const uint8_t *)indices->host_ptr + k * iw, (seg_end - k) * iw, idx_i64, local_v))
+            return TBE_ERR(k_codes[12], k_msgs[12]);
     }
     *out_total_rows = out.total_rows;
     *out_active_nnz = prev_b - b0;
     return true;
+}
+
+/* A pool worker that reports a SIGBUS from a truncated backing file in its context instead of dying. */
+#define RT_TBE_GUARDED(NAME, CTX, WORKER) \
+static void NAME(void *vctx, int tid, int nthreads) { \
+    CTX *c = (CTX *)vctx; \
+    RT_SIGBUS_TRY_BEGIN() \
+        WORKER(vctx, tid, nthreads); \
+    RT_SIGBUS_CATCH() \
+        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed); \
+    RT_SIGBUS_TRY_END() \
 }
 
 /* -------------------------------------------------------------------------
@@ -750,6 +775,67 @@ static inline void rt_tbe_fwd_prefetch(const RtTbeFwdCtx *c,
     }
 }
 
+/* The bag kernels are macros so that every format compiles to the loop one would write out by hand.
+ * RT_TBE_W16 keeps the AVX-512 half of a kernel out of portable builds. */
+#if defined(__AVX512F__)
+#define RT_TBE_W16(...) __VA_ARGS__
+#else
+#define RT_TBE_W16(...)
+#endif
+
+/* Mean epilogue of a bag. */
+#define RT_TBE_FINISH_MEAN() \
+    if (do_mean) { \
+        int64_t d = 0; \
+        RT_TBE_W16(__m512 vi = _mm512_set1_ps(inv); \
+        for (; d + 16 <= D; d += 16) { \
+            _mm512_storeu_ps(dst + d, _mm512_mul_ps(_mm512_loadu_ps(dst + d), vi)); \
+        }) \
+        for (; d < D; ++d) dst[d] *= inv; \
+    }
+
+/* Mean and store of the D <= 128 register tiles. */
+#define RT_TBE_TILE_STORE() \
+    if (do_mean) { \
+        __m512 vi = _mm512_set1_ps(inv); \
+        for (int v = 0; v < full_vecs; ++v) _mm512_storeu_ps(dst + v * 16, _mm512_mul_ps(acc[v], vi)); \
+        if (tail) _mm512_mask_storeu_ps(dst + full_vecs * 16, tmask, _mm512_mul_ps(acc[full_vecs], vi)); \
+    } else { \
+        for (int v = 0; v < full_vecs; ++v) _mm512_storeu_ps(dst + v * 16, acc[v]); \
+        if (tail) _mm512_mask_storeu_ps(dst + full_vecs * 16, tmask, acc[full_vecs]); \
+    }
+
+/* Lane factors for the kernels below: RAW ignores the weight, PSW multiplies by it. */
+#define RT_TBE_RAW(V, W) V
+#define RT_TBE_PSW16(V, W) _mm512_mul_ps(V, W)
+#define RT_TBE_PSW(V, W) V * W
+#define RT_TBE_ID(V) V
+
+/* rt_f16_to_f32 without the call for normal values. */
+#if !defined(RT_TBE_LEAVES)
+#define rt_tbe_f16 rt_f16_to_f32
+#else
+static inline float rt_tbe_f16(uint16_t h) {
+    uint32_t mag = h & 0x7fffu, u = ((uint32_t)(h & 0x8000u) << 16) | ((mag + 0x1c000u) << 13);
+    if (__builtin_expect(mag - 0x400u >= 0x7800u, 0)) return rt_f16_to_f32(h);
+    float v; memcpy(&v, &u, sizeof(v)); return v;
+}
+#endif
+
+/* Accumulates every row of a bag, one specialization per element type and weighting. */
+#define RT_TBE_ROWS(T, BASE, VEC, ELEM, SETUP, MUL16, MUL) \
+    for (int64_t k = s0; k < s1; ++k) { \
+        rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes); \
+        const T *src = BASE + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D; \
+        SETUP \
+        RT_TBE_W16(for (; d + 16 <= D; d += 16) { \
+            __m512 acc = _mm512_loadu_ps(dst + d); \
+            __m512 vr = VEC(src + d); \
+            _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, MUL16(vr, vw))); \
+        }) \
+        for (; d < D; ++d) dst[d] += MUL(ELEM(src[d]), w); \
+    }
+
 /* Reduces one bag into dst[0..D-1] using non-FMA arithmetic so AVX-512F and
  * scalar builds are bit-identical for f32, bf16, and f16 weights. */
 static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
@@ -773,6 +859,41 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
     const float inv = do_mean ? (1.0f / (float)(s1 - s0)) : 1.0f;
 
 #if defined(__AVX512F__)
+/* Unweighted bag of N = 48 or 64 columns with one named accumulator per vector. */
+#define RT_TBE_X3(DO, VEC) DO(a0, 0, VEC) DO(a1, 16, VEC) DO(a2, 32, VEC)
+#define RT_TBE_X4(DO, VEC) RT_TBE_X3(DO, VEC) DO(a3, 48, VEC)
+#define RT_TBE_REG_ZERO(A, O, VEC) __m512 A = _mm512_setzero_ps();
+#define RT_TBE_REG_ADD(A, O, VEC) A = _mm512_add_ps(A, VEC(src + O));
+#define RT_TBE_REG_MUL(A, O, VEC) A = _mm512_mul_ps(A, vi);
+#define RT_TBE_REG_PUT(A, O, VEC) _mm512_storeu_ps(dst + O, A);
+#define RT_TBE_REG_BAG(T, BASE, N, EACH, VEC) { \
+    EACH(RT_TBE_REG_ZERO, VEC) \
+    for (int64_t k = s0; k < s1; ++k) { \
+        rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes); \
+        const T *src = BASE + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * N; \
+        EACH(RT_TBE_REG_ADD, VEC) \
+    } \
+    if (do_mean) { \
+        __m512 vi = _mm512_set1_ps(inv); \
+        EACH(RT_TBE_REG_MUL, VEC) \
+    } \
+    EACH(RT_TBE_REG_PUT, VEC) \
+    return; \
+}
+
+/* Zero-pads a D % 16 tail of 16-bit elements into tmp16. */
+#define RT_TBE_TAIL16(EXPR) \
+    uint16_t tmp16[16] = {0}; \
+    memcpy(tmp16, src + full_vecs * 16, (size_t)tail * sizeof(uint16_t)); \
+    acc[full_vecs] = EXPR;
+#define RT_TBE_TILE(T, BASE, VEC, SETUP, MUL16, TAIL) \
+    for (int64_t k = s0; k < s1; ++k) { \
+        rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes); \
+        const T *src = BASE + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D; \
+        SETUP \
+        for (int v = 0; v < full_vecs; ++v) acc[v] = _mm512_add_ps(acc[v], MUL16(VEC(src + v * 16), vw)); \
+        if (tail) { TAIL } \
+    }
     /* Register-tiled fast path for all D <= 128 (exact multiples of 16 and general D via masked tail)
      * using non-FMA arithmetic so AVX-512F and scalar builds remain bit-identical. */
     if (D <= 128) {
@@ -784,257 +905,85 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
         for (int v = 0; v < nvec; ++v) acc[v] = _mm512_setzero_ps();
         if (!c->psw) {
             if (c->w_dtype == DT_F32) {
-                if (D == 64) {
-                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-                    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
-                    for (int64_t k = s0; k < s1; ++k) {
-                        rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                        const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * 64;
-                        a0 = _mm512_add_ps(a0, _mm512_loadu_ps(src));
-                        a1 = _mm512_add_ps(a1, _mm512_loadu_ps(src + 16));
-                        a2 = _mm512_add_ps(a2, _mm512_loadu_ps(src + 32));
-                        a3 = _mm512_add_ps(a3, _mm512_loadu_ps(src + 48));
-                    }
-                    if (do_mean) {
-                        __m512 vi = _mm512_set1_ps(inv);
-                        a0 = _mm512_mul_ps(a0, vi); a1 = _mm512_mul_ps(a1, vi);
-                        a2 = _mm512_mul_ps(a2, vi); a3 = _mm512_mul_ps(a3, vi);
-                    }
-                    _mm512_storeu_ps(dst, a0); _mm512_storeu_ps(dst + 16, a1);
-                    _mm512_storeu_ps(dst + 32, a2); _mm512_storeu_ps(dst + 48, a3);
-                    return;
-                }
-                if (D == 48) {
-                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps();
-                    for (int64_t k = s0; k < s1; ++k) {
-                        rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                        const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * 48;
-                        a0 = _mm512_add_ps(a0, _mm512_loadu_ps(src));
-                        a1 = _mm512_add_ps(a1, _mm512_loadu_ps(src + 16));
-                        a2 = _mm512_add_ps(a2, _mm512_loadu_ps(src + 32));
-                    }
-                    if (do_mean) {
-                        __m512 vi = _mm512_set1_ps(inv);
-                        a0 = _mm512_mul_ps(a0, vi); a1 = _mm512_mul_ps(a1, vi); a2 = _mm512_mul_ps(a2, vi);
-                    }
-                    _mm512_storeu_ps(dst, a0); _mm512_storeu_ps(dst + 16, a1); _mm512_storeu_ps(dst + 32, a2);
-                    return;
-                }
-                for (int64_t k = s0; k < s1; ++k) {
-                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                    const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                    for (int v = 0; v < full_vecs; ++v) acc[v] = _mm512_add_ps(acc[v], _mm512_loadu_ps(src + v * 16));
-                    if (tail) acc[full_vecs] = _mm512_add_ps(acc[full_vecs], _mm512_maskz_loadu_ps(tmask, src + full_vecs * 16));
-                }
+                if (D == 64) RT_TBE_REG_BAG(float, wf32, 64, RT_TBE_X4, _mm512_loadu_ps)
+                if (D == 48) RT_TBE_REG_BAG(float, wf32, 48, RT_TBE_X3, _mm512_loadu_ps)
+                RT_TBE_TILE(float, wf32, _mm512_loadu_ps, , RT_TBE_RAW,
+                            acc[full_vecs] = _mm512_add_ps(acc[full_vecs], _mm512_maskz_loadu_ps(tmask, src + full_vecs * 16));)
             } else if (c->w_dtype == DT_BF16) {
-                if (D == 64) {
-                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-                    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
-                    for (int64_t k = s0; k < s1; ++k) {
-                        rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                        const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * 64;
-                        a0 = _mm512_add_ps(a0, rt_avx512_load_bf16_as_f32(src));
-                        a1 = _mm512_add_ps(a1, rt_avx512_load_bf16_as_f32(src + 16));
-                        a2 = _mm512_add_ps(a2, rt_avx512_load_bf16_as_f32(src + 32));
-                        a3 = _mm512_add_ps(a3, rt_avx512_load_bf16_as_f32(src + 48));
-                    }
-                    if (do_mean) {
-                        __m512 vi = _mm512_set1_ps(inv);
-                        a0 = _mm512_mul_ps(a0, vi); a1 = _mm512_mul_ps(a1, vi);
-                        a2 = _mm512_mul_ps(a2, vi); a3 = _mm512_mul_ps(a3, vi);
-                    }
-                    _mm512_storeu_ps(dst, a0); _mm512_storeu_ps(dst + 16, a1);
-                    _mm512_storeu_ps(dst + 32, a2); _mm512_storeu_ps(dst + 48, a3);
-                    return;
-                }
-                for (int64_t k = s0; k < s1; ++k) {
-                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                    const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                    for (int v = 0; v < full_vecs; ++v) acc[v] = _mm512_add_ps(acc[v], rt_avx512_load_bf16_as_f32(src + v * 16));
-                    if (tail) {
-                        uint16_t tmp16[16] = {0};
-                        memcpy(tmp16, src + full_vecs * 16, (size_t)tail * sizeof(uint16_t));
-                        acc[full_vecs] = _mm512_add_ps(acc[full_vecs], rt_avx512_load_bf16_as_f32(tmp16));
-                    }
-                }
+                if (D == 64) RT_TBE_REG_BAG(uint16_t, w16, 64, RT_TBE_X4, rt_avx512_load_bf16_as_f32)
+                RT_TBE_TILE(uint16_t, w16, rt_avx512_load_bf16_as_f32, , RT_TBE_RAW, RT_TBE_TAIL16(
+                            _mm512_add_ps(acc[full_vecs], rt_avx512_load_bf16_as_f32(tmp16))))
             } else {
-                for (int64_t k = s0; k < s1; ++k) {
-                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                    const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                    for (int v = 0; v < full_vecs; ++v) acc[v] = _mm512_add_ps(acc[v], rt_avx512_load_f16_as_f32(src + v * 16));
-                    if (tail) {
-                        uint16_t tmp16[16] = {0};
-                        memcpy(tmp16, src + full_vecs * 16, (size_t)tail * sizeof(uint16_t));
-                        acc[full_vecs] = _mm512_add_ps(acc[full_vecs], rt_avx512_load_f16_as_f32(tmp16));
-                    }
-                }
+                RT_TBE_TILE(uint16_t, w16, rt_avx512_load_f16_as_f32, , RT_TBE_RAW, RT_TBE_TAIL16(
+                            _mm512_add_ps(acc[full_vecs], rt_avx512_load_f16_as_f32(tmp16))))
             }
         } else {
+#define RT_TBE_VPSW __m512 vw = _mm512_set1_ps(c->psw[k]);
             if (c->w_dtype == DT_F32) {
-                for (int64_t k = s0; k < s1; ++k) {
-                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                    const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                    __m512 vw = _mm512_set1_ps(c->psw[k]);
-                    for (int v = 0; v < full_vecs; ++v) {
-                        acc[v] = _mm512_add_ps(acc[v], _mm512_mul_ps(_mm512_loadu_ps(src + v * 16), vw));
-                    }
-                    if (tail) {
-                        acc[full_vecs] = rt_tbe_tail_acc_w(acc[full_vecs],
-                            _mm512_maskz_loadu_ps(tmask, src + full_vecs * 16), vw, tmask);
-                    }
-                }
+                RT_TBE_TILE(float, wf32, _mm512_loadu_ps, RT_TBE_VPSW, RT_TBE_PSW16, acc[full_vecs] = rt_tbe_tail_acc_w(
+                            acc[full_vecs], _mm512_maskz_loadu_ps(tmask, src + full_vecs * 16), vw, tmask);)
             } else if (c->w_dtype == DT_BF16) {
-                for (int64_t k = s0; k < s1; ++k) {
-                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                    const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                    __m512 vw = _mm512_set1_ps(c->psw[k]);
-                    for (int v = 0; v < full_vecs; ++v) {
-                        acc[v] = _mm512_add_ps(acc[v], _mm512_mul_ps(rt_avx512_load_bf16_as_f32(src + v * 16), vw));
-                    }
-                    if (tail) {
-                        uint16_t tmp16[16] = {0};
-                        memcpy(tmp16, src + full_vecs * 16, (size_t)tail * sizeof(uint16_t));
-                        acc[full_vecs] = rt_tbe_tail_acc_w(acc[full_vecs],
-                            rt_avx512_load_bf16_as_f32(tmp16), vw, tmask);
-                    }
-                }
+                RT_TBE_TILE(uint16_t, w16, rt_avx512_load_bf16_as_f32, RT_TBE_VPSW, RT_TBE_PSW16, RT_TBE_TAIL16(
+                            rt_tbe_tail_acc_w(acc[full_vecs], rt_avx512_load_bf16_as_f32(tmp16), vw, tmask)))
             } else {
-                for (int64_t k = s0; k < s1; ++k) {
-                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                    const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                    __m512 vw = _mm512_set1_ps(c->psw[k]);
-                    for (int v = 0; v < full_vecs; ++v) {
-                        acc[v] = _mm512_add_ps(acc[v], _mm512_mul_ps(rt_avx512_load_f16_as_f32(src + v * 16), vw));
-                    }
-                    if (tail) {
-                        uint16_t tmp16[16] = {0};
-                        memcpy(tmp16, src + full_vecs * 16, (size_t)tail * sizeof(uint16_t));
-                        acc[full_vecs] = rt_tbe_tail_acc_w(acc[full_vecs],
-                            rt_avx512_load_f16_as_f32(tmp16), vw, tmask);
-                    }
-                }
+                RT_TBE_TILE(uint16_t, w16, rt_avx512_load_f16_as_f32, RT_TBE_VPSW, RT_TBE_PSW16, RT_TBE_TAIL16(
+                            rt_tbe_tail_acc_w(acc[full_vecs], rt_avx512_load_f16_as_f32(tmp16), vw, tmask)))
             }
         }
-        if (do_mean) {
-            __m512 vi = _mm512_set1_ps(inv);
-            for (int v = 0; v < full_vecs; ++v) _mm512_storeu_ps(dst + v * 16, _mm512_mul_ps(acc[v], vi));
-            if (tail) _mm512_mask_storeu_ps(dst + full_vecs * 16, tmask, _mm512_mul_ps(acc[full_vecs], vi));
-        } else {
-            for (int v = 0; v < full_vecs; ++v) _mm512_storeu_ps(dst + v * 16, acc[v]);
-            if (tail) _mm512_mask_storeu_ps(dst + full_vecs * 16, tmask, acc[full_vecs]);
-        }
+#undef RT_TBE_VPSW
+#undef RT_TBE_REG_BAG
+#undef RT_TBE_X4
+#undef RT_TBE_X3
+#undef RT_TBE_TAIL16
+#undef RT_TBE_TILE
+        RT_TBE_TILE_STORE()
         return;
     }
 #endif
 
     if (D > 0) memset(dst, 0, (size_t)D * sizeof(float));
+#define RT_TBE_NO_PSW int64_t d = 0;
+#define RT_TBE_LOAD_PSW float w = c->psw[k]; int64_t d = 0; RT_TBE_W16(__m512 vw = _mm512_set1_ps(w);)
     if (!c->psw) {
-        if (c->w_dtype == DT_F32) {
-            for (int64_t k = s0; k < s1; ++k) {
-                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                int64_t d = 0;
-#if defined(__AVX512F__)
-                for (; d + 16 <= D; d += 16) {
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    __m512 vr = _mm512_loadu_ps(src + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, vr));
-                }
-#endif
-                for (; d < D; ++d) dst[d] += src[d];
-            }
-        } else if (c->w_dtype == DT_BF16) {
-            for (int64_t k = s0; k < s1; ++k) {
-                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                int64_t d = 0;
-#if defined(__AVX512F__)
-                for (; d + 16 <= D; d += 16) {
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    __m512 vr = rt_avx512_load_bf16_as_f32(src + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, vr));
-                }
-#endif
-                for (; d < D; ++d) dst[d] += rt_bf16_to_f32(src[d]);
-            }
-        } else {
-            for (int64_t k = s0; k < s1; ++k) {
-                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                int64_t d = 0;
-#if defined(__AVX512F__)
-                for (; d + 16 <= D; d += 16) {
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    __m512 vr = rt_avx512_load_f16_as_f32(src + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, vr));
-                }
-#endif
-                for (; d < D; ++d) dst[d] += rt_f16_to_f32(src[d]);
-            }
-        }
+        if (c->w_dtype == DT_F32) RT_TBE_ROWS(float, wf32, _mm512_loadu_ps, RT_TBE_ID, RT_TBE_NO_PSW, RT_TBE_RAW, RT_TBE_RAW)
+        else if (c->w_dtype == DT_BF16)
+            RT_TBE_ROWS(uint16_t, w16, rt_avx512_load_bf16_as_f32, rt_bf16_to_f32, RT_TBE_NO_PSW, RT_TBE_RAW, RT_TBE_RAW)
+        else RT_TBE_ROWS(uint16_t, w16, rt_avx512_load_f16_as_f32, rt_tbe_f16, RT_TBE_NO_PSW, RT_TBE_RAW, RT_TBE_RAW)
     } else {
-        if (c->w_dtype == DT_F32) {
-            for (int64_t k = s0; k < s1; ++k) {
-                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                float w = c->psw[k];
-                int64_t d = 0;
-#if defined(__AVX512F__)
-                __m512 vw = _mm512_set1_ps(w);
-                for (; d + 16 <= D; d += 16) {
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    __m512 vr = _mm512_loadu_ps(src + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, _mm512_mul_ps(vr, vw)));
-                }
-#endif
-                for (; d < D; ++d) dst[d] += src[d] * w;
-            }
-        } else if (c->w_dtype == DT_BF16) {
-            for (int64_t k = s0; k < s1; ++k) {
-                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                float w = c->psw[k];
-                int64_t d = 0;
-#if defined(__AVX512F__)
-                __m512 vw = _mm512_set1_ps(w);
-                for (; d + 16 <= D; d += 16) {
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    __m512 vr = rt_avx512_load_bf16_as_f32(src + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, _mm512_mul_ps(vr, vw)));
-                }
-#endif
-                for (; d < D; ++d) dst[d] += rt_bf16_to_f32(src[d]) * w;
-            }
-        } else {
-            for (int64_t k = s0; k < s1; ++k) {
-                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
-                const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
-                float w = c->psw[k];
-                int64_t d = 0;
-#if defined(__AVX512F__)
-                __m512 vw = _mm512_set1_ps(w);
-                for (; d + 16 <= D; d += 16) {
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    __m512 vr = rt_avx512_load_f16_as_f32(src + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, _mm512_mul_ps(vr, vw)));
-                }
-#endif
-                for (; d < D; ++d) dst[d] += rt_f16_to_f32(src[d]) * w;
-            }
-        }
+        if (c->w_dtype == DT_F32)
+            RT_TBE_ROWS(float, wf32, _mm512_loadu_ps, RT_TBE_ID, RT_TBE_LOAD_PSW, RT_TBE_PSW16, RT_TBE_PSW)
+        else if (c->w_dtype == DT_BF16)
+            RT_TBE_ROWS(uint16_t, w16, rt_avx512_load_bf16_as_f32, rt_bf16_to_f32, RT_TBE_LOAD_PSW, RT_TBE_PSW16, RT_TBE_PSW)
+        else RT_TBE_ROWS(uint16_t, w16, rt_avx512_load_f16_as_f32, rt_tbe_f16, RT_TBE_LOAD_PSW, RT_TBE_PSW16, RT_TBE_PSW)
     }
-
-    if (do_mean) {
-        int64_t d = 0;
-#if defined(__AVX512F__)
-        __m512 vi = _mm512_set1_ps(inv);
-        for (; d + 16 <= D; d += 16) {
-            _mm512_storeu_ps(dst + d, _mm512_mul_ps(_mm512_loadu_ps(dst + d), vi));
-        }
-#endif
-        for (; d < D; ++d) dst[d] *= inv;
-    }
+#undef RT_TBE_LOAD_PSW
+#undef RT_TBE_NO_PSW
+#undef RT_TBE_ROWS
+    RT_TBE_FINISH_MEAN()
 }
+
+#if defined(RT_TBE_LEAVES)
+static inline bool rt_tbe_fwd_wide(const RtTbeFwdCtx *c) {
+    return c->w_dtype == DT_F32 ? c->D >= RT_TBE_LEAF_F32 && RT_TBE_LEAF_COLS(c->D, c->psw)
+                                : c->w_dtype == DT_F16 && c->D >= RT_TBE_LEAF_F16;
+}
+
+/* One f32 or f16 bag of at least RT_TBE_LEAF_* columns. */
+static void rt_tbe_fwd_one_bag_leaf(const RtTbeFwdCtx *c, const int64_t *idx64, const int32_t *idx32, int64_t row_base,
+                                    int64_t s0, int64_t s1, int64_t pf_end, float *dst) {
+    const int64_t D = c->D, row_bytes = D * (c->w_dtype == DT_F32 ? 4 : 2), pf_stop = c->pf_dist > 0 ? pf_end - c->pf_dist : 0;
+    uint8_t tmp[RT_TBE_LEAF_TMP];
+    memset(dst, 0, (size_t)D * sizeof(float));
+    for (int64_t k = s0; k < s1; ++k) {
+        rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
+        const uint8_t *src = (const uint8_t *)c->weights + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * row_bytes;
+        float w = c->psw ? c->psw[k] : 1.0f;
+        if (c->w_dtype == DT_F32) (void)tb_add(dst, 0, (const float *)(const void *)src, 0, D, w, c->psw ? 2 : 0);
+        else (void)tb_dequant(dst, D, src, row_bytes, 16, 0, 1.0f, 0.0f, w, tmp, RT_TBE_LEAF_TMP);
+    }
+    if (c->mode == 1 && s1 - s0 > 1) (void)tb_mean(dst, D, s1 - s0);
+}
+#endif
 
 static void rt_tbe_fwd_worker(void *vctx, int tid, int nthreads) {
     const RtTbeFwdCtx *c = (const RtTbeFwdCtx *)vctx;
@@ -1042,6 +991,9 @@ static void rt_tbe_fwd_worker(void *vctx, int tid, int nthreads) {
     const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
     const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
     int64_t rng[2] = {0, 0};
+#if defined(RT_TBE_LEAVES)
+    const bool wide = rt_tbe_fwd_wide(c);
+#endif
 
     if (B >= (int64_t)nthreads) {
         (void)w7_tbe_partition_range(B, tid, nthreads, (uint8_t *)rng, 16);
@@ -1051,10 +1003,10 @@ static void rt_tbe_fwd_worker(void *vctx, int tid, int nthreads) {
             int64_t pf_end = c->pf_dist ? rt_read_idx_elem(c->bag_offs, tb_base + rng[1]) : 0;
             for (int64_t b = rng[0]; b < rng[1]; ++b) {
                 int64_t tb_idx = tb_base + b;
-                rt_tbe_fwd_one_bag(c, idx64, idx32, row_base,
-                                   rt_read_idx_elem(c->bag_offs, tb_idx),
-                                   rt_read_idx_elem(c->bag_offs, tb_idx + 1),
-                                   pf_end, c->out + (b * T + t) * D);
+                RT_TBE_PICK(rt_tbe_fwd_one_bag, wide)(c, idx64, idx32, row_base,
+                                                      rt_read_idx_elem(c->bag_offs, tb_idx),
+                                                      rt_read_idx_elem(c->bag_offs, tb_idx + 1),
+                                                      pf_end, c->out + (b * T + t) * D);
             }
         }
         return;
@@ -1066,20 +1018,13 @@ static void rt_tbe_fwd_worker(void *vctx, int tid, int nthreads) {
         int64_t t = out_idx % T;
         int64_t tb_idx = t * B + b;
         int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
-        rt_tbe_fwd_one_bag(c, idx64, idx32, rt_read_idx_elem(c->row_offs, t),
-                           rt_read_idx_elem(c->bag_offs, tb_idx), s1, s1,
-                           c->out + out_idx * D);
+        RT_TBE_PICK(rt_tbe_fwd_one_bag, wide)(c, idx64, idx32, rt_read_idx_elem(c->row_offs, t),
+                                              rt_read_idx_elem(c->bag_offs, tb_idx), s1, s1,
+                                              c->out + out_idx * D);
     }
 }
 
-static void rt_tbe_fwd_worker_guarded(void *vctx, int tid, int nthreads) {
-    RtTbeFwdCtx *c = (RtTbeFwdCtx *)vctx;
-    RT_SIGBUS_TRY_BEGIN()
-        rt_tbe_fwd_worker(vctx, tid, nthreads);
-    RT_SIGBUS_CATCH()
-        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-    RT_SIGBUS_TRY_END()
-}
+RT_TBE_GUARDED(rt_tbe_fwd_worker_guarded, RtTbeFwdCtx, rt_tbe_fwd_worker)
 
 static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_offs,
                           const RtSlot *indices, const RtSlot *bag_offs, const RtSlot *psw,
@@ -1140,59 +1085,29 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
  *    f32/bf16/f16 weights, RNE or Philox SR, prefetch, and grow-only arena.
  * ------------------------------------------------------------------------- */
 
-/* Initializes a fresh active_grads row directly to 0.0f + gsrc * scale (eliminating memset + zero-load
- * while canonicalizing -0.0f to +0.0f so output bits stay identical to memset(0) + accum). */
-static inline void rt_tbe_init_grad(float *gdst, const float *gsrc, int64_t D, float scale) {
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#endif
-    int64_t d = 0;
-    if (scale == 1.0f) {
-#if defined(__AVX512F__)
-        __m512 vzero = _mm512_setzero_ps();
-        for (; d + 16 <= D; d += 16) {
-            _mm512_storeu_ps(gdst + d, _mm512_add_ps(vzero, _mm512_loadu_ps(gsrc + d)));
-        }
-#endif
-        for (; d < D; ++d) gdst[d] = 0.0f + gsrc[d];
-    } else {
-#if defined(__AVX512F__)
-        __m512 vzero = _mm512_setzero_ps();
-        __m512 vsc = _mm512_set1_ps(scale);
-        for (; d + 16 <= D; d += 16) {
-            _mm512_storeu_ps(gdst + d, _mm512_add_ps(vzero, _mm512_mul_ps(_mm512_loadu_ps(gsrc + d), vsc)));
-        }
-#endif
-        for (; d < D; ++d) gdst[d] = 0.0f + gsrc[d] * scale;
-    }
+/* gdst = gsrc * scale from +0, or gdst += gsrc * scale. rt_tbe_init_grad starts a fresh active_grads row (no memset,
+ * and -0.0f still becomes +0.0f as it would there). */
+#define RT_TBE_GRAD_LOOPS(ACC16, VEC, SET, VALUE) \
+    RT_TBE_W16(for (; d + 16 <= D; d += 16) { \
+        __m512 vg = ACC16; \
+        __m512 vs = _mm512_loadu_ps(gsrc + d); \
+        _mm512_storeu_ps(gdst + d, _mm512_add_ps(vg, VEC)); \
+    }) \
+    for (; d < D; ++d) gdst[d] SET VALUE;
+#define RT_TBE_GRAD_ROW(NAME, ACC16, SET) \
+static inline void NAME(float *gdst, const float *gsrc, int64_t D, float scale) { \
+    int64_t d = 0; \
+    if (scale == 1.0f) { \
+        RT_TBE_GRAD_LOOPS(ACC16, vs, SET, gsrc[d]) \
+    } else { \
+        RT_TBE_W16(__m512 vsc = _mm512_set1_ps(scale);) \
+        RT_TBE_GRAD_LOOPS(ACC16, _mm512_mul_ps(vs, vsc), SET, gsrc[d] * scale) \
+    } \
 }
-
-static inline void rt_tbe_accum_grad(float *gdst, const float *gsrc, int64_t D, float scale) {
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#endif
-    int64_t d = 0;
-    if (scale == 1.0f) {
-#if defined(__AVX512F__)
-        for (; d + 16 <= D; d += 16) {
-            __m512 vg = _mm512_loadu_ps(gdst + d);
-            __m512 vs = _mm512_loadu_ps(gsrc + d);
-            _mm512_storeu_ps(gdst + d, _mm512_add_ps(vg, vs));
-        }
-#endif
-        for (; d < D; ++d) gdst[d] += gsrc[d];
-    } else {
-#if defined(__AVX512F__)
-        __m512 vsc = _mm512_set1_ps(scale);
-        for (; d + 16 <= D; d += 16) {
-            __m512 vg = _mm512_loadu_ps(gdst + d);
-            __m512 vs = _mm512_loadu_ps(gsrc + d);
-            _mm512_storeu_ps(gdst + d, _mm512_add_ps(vg, _mm512_mul_ps(vs, vsc)));
-        }
-#endif
-        for (; d < D; ++d) gdst[d] += gsrc[d] * scale;
-    }
-}
+RT_TBE_GRAD_ROW(rt_tbe_init_grad, _mm512_setzero_ps(), = 0.0f +)
+RT_TBE_GRAD_ROW(rt_tbe_accum_grad, _mm512_loadu_ps(gdst + d), +=)
+#undef RT_TBE_GRAD_ROW
+#undef RT_TBE_GRAD_LOOPS
 
 #if defined(__AVX512F__)
 static inline void rt_tbe_load64_avx512(const void *w_base, RtDtype w_dtype, int64_t row,
@@ -1209,12 +1124,10 @@ static inline void rt_tbe_load64_avx512(const void *w_base, RtDtype w_dtype, int
 static inline void rt_tbe_load_w16_f32(float *wr, const uint16_t *w16_row, RtDtype w_dtype, int64_t D) {
     int64_t dl = 0;
     bool bf = (w_dtype == DT_BF16);
-#if defined(__AVX512F__)
-    for (; dl + 16 <= D; dl += 16)
+    RT_TBE_W16(for (; dl + 16 <= D; dl += 16)
         _mm512_storeu_ps(wr + dl, bf ? rt_avx512_load_bf16_as_f32(w16_row + dl)
-                                     : rt_avx512_load_f16_as_f32(w16_row + dl));
-#endif
-    for (; dl < D; ++dl) wr[dl] = bf ? rt_bf16_to_f32(w16_row[dl]) : rt_f16_to_f32(w16_row[dl]);
+                                     : rt_avx512_load_f16_as_f32(w16_row + dl));)
+    for (; dl < D; ++dl) wr[dl] = bf ? rt_bf16_to_f32(w16_row[dl]) : rt_tbe_f16(w16_row[dl]);
 }
 
 /* Applies one RowWiseAdagrad row update for f32, bf16, or f16 weights with
@@ -1346,14 +1259,16 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
             vacc = _mm512_add_ps(vacc, _mm512_mul_ps(vge, vge));
         }
         _mm512_storeu_ps(lanes, vacc);
+#elif defined(RT_TBE_LEAVES)
+        d = tb_sq(lanes, wr, gr, D, wdf, RT_TBE_GRAD_FIRST);
+        RT_W7_TBE_UNPOISON(lanes, sizeof(lanes));
 #else
         for (int k = 0; k < 16; ++k) lanes[k] = 0.0f;
-        for (; d + 16 <= D; d += 16) {
+        for (; d + 16 <= D; d += 16)
             for (int k = 0; k < 16; ++k) {
                 float ge = (wdf == 0.0f) ? gr[d + k] : (gr[d + k] + wdf * wr[d + k]);
                 lanes[k] += ge * ge;
             }
-        }
 #endif
         for (int k = 0; k < 16; ++k) sum_sq += lanes[k];
     }
@@ -1381,6 +1296,9 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
         float denom = sqrtf(new_acc) + epsf;
         float step = lrf / denom;
         d = 0;
+#if defined(RT_TBE_LEAVES)
+        if (D >= RT_TBE_LEAF_F32) { (void)tb_step(wr, gr, D, lrf, wdf, denom, step); d = D; }
+#endif
         if (!isfinite(step) || (step == 0.0f && lrf != 0.0f)) {
             /* lr / denom overflowed (tiny or subnormal eps with a zero or tiny
              * accumulator, or a huge lr) or underflowed: g * step would turn a
@@ -1392,26 +1310,21 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
                 wr[d] -= lrf * (ge / denom);
             }
         } else if (wdf == 0.0f) {
-#if defined(__AVX512F__)
-            __m512 vstep = _mm512_set1_ps(step);
+            RT_TBE_W16(__m512 vstep = _mm512_set1_ps(step);
             for (; d + 16 <= D; d += 16) {
                 __m512 vw = _mm512_loadu_ps(wr + d);
                 __m512 vg = _mm512_loadu_ps(gr + d);
                 _mm512_storeu_ps(wr + d, _mm512_sub_ps(vw, _mm512_mul_ps(vg, vstep)));
-            }
-#endif
+            })
             for (; d < D; ++d) wr[d] -= gr[d] * step;
         } else {
-#if defined(__AVX512F__)
-            __m512 vstep = _mm512_set1_ps(step);
-            __m512 vwd = _mm512_set1_ps(wdf);
+            RT_TBE_W16(__m512 vstep = _mm512_set1_ps(step), vwd = _mm512_set1_ps(wdf);
             for (; d + 16 <= D; d += 16) {
                 __m512 vw = _mm512_loadu_ps(wr + d);
                 __m512 vg = _mm512_loadu_ps(gr + d);
                 __m512 vge = _mm512_add_ps(vg, _mm512_mul_ps(vwd, vw));
                 _mm512_storeu_ps(wr + d, _mm512_sub_ps(vw, _mm512_mul_ps(vge, vstep)));
-            }
-#endif
+            })
             for (; d < D; ++d) {
                 float ge = gr[d] + wdf * wr[d];
                 wr[d] -= ge * step;
@@ -1422,19 +1335,16 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
             int is_f16 = (w_dtype == DT_F16);
             if (sr_mode == 0) {
                 d = 0;
-#if defined(__AVX512F__)
-                for (; d + 16 <= D; d += 16) {
+                RT_TBE_W16(for (; d + 16 <= D; d += 16) {
                     __m512 vw = _mm512_loadu_ps(wr + d);
                     __m256i v16 = is_f16 ? _mm512_cvtps_ph(vw, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)
                                          : rt_avx512_f32_to_bf16_rne(vw);
                     _mm256_storeu_si256((__m256i *)(void *)(w16_row + d), v16);
-                }
-#endif
+                })
                 for (; d < D; ++d) w16_row[d] = is_f16 ? rt_f32_to_f16(wr[d]) : rt_f32_to_bf16(wr[d]);
             } else {
                 int64_t col = 0;
-#if defined(__AVX512F__)
-                uint32_t rlo = (uint32_t)((uint64_t)row & 0xFFFFFFFFu);
+                RT_TBE_W16(uint32_t rlo = (uint32_t)((uint64_t)row & 0xFFFFFFFFu);
                 uint32_t rhi = (uint32_t)((uint64_t)row >> 32);
                 uint32_t tag = is_f16 ? UINT32_C(0x53524631) : UINT32_C(0x53524246);
                 for (; col + 16 <= D; col += 16) {
@@ -1442,8 +1352,7 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
                     __m512 vw = _mm512_loadu_ps(wr + col);
                     __m256i v16 = is_f16 ? rt_avx512_f32_to_f16_sr(vw, vrnd) : rt_avx512_f32_to_bf16_sr(vw, vrnd);
                     _mm256_storeu_si256((__m256i *)(void *)(w16_row + col), v16);
-                }
-#endif
+                })
                 if (col < D) {
                     (void)w7_tbe_sr_pack_row16((const uint8_t *)wr, D * 4, (uint8_t *)w16_row, D * 2,
                                                row, col, D, is_f16, (int64_t)sr_k0, (int64_t)sr_k1);
@@ -1526,6 +1435,33 @@ static inline int64_t rt_tbe_bwd_dedup_table_bags(const RtSlot *row_offs, const 
     return n_act;
 }
 
+#if defined(RT_TBE_LEAVES)
+static int64_t rt_tbe_bwd_dedup_table_bags_leaf(const RtSlot *row_offs, const RtSlot *indices, const RtSlot *bag_offs,
+                                                const float *dout_p, const float *psw_p, RtTbeThreadArena *sc,
+                                                size_t ht_cap, int64_t t, int64_t B, int64_t T, int64_t D, int mode,
+                                                int64_t n_act, bool filter_rows, int nt, int shift, int tid) {
+    const int64_t bw = bag_offs->dtype == DT_I64, iw = indices->dtype == DT_I64;
+    const int64_t width = bw ? 8 : 4;
+    /* Scratch capacities grow independently across calls with different D. */
+    size_t limit = sc->active_grads_cap / (size_t)D;
+    if (limit > sc->active_rows_cap) limit = sc->active_rows_cap;
+    const int64_t meta[] = {
+        rt_read_idx_elem(row_offs, t), rt_read_idx_elem(row_offs, t + 1), B, T, t, D,
+        bw | (iw << 1) | ((int64_t)mode << 2), (int64_t)ht_cap,
+        (int64_t)limit, n_act, filter_rows ? nt : 1, shift, tid
+    };
+    int64_t n = tb_dedup((const uint8_t *)meta, sizeof(meta),
+                         (const uint8_t *)bag_offs->host_ptr + t * B * width, (B + 1) * width,
+                         indices->host_ptr, (int64_t)indices->nbytes, psw_p, dout_p,
+                         sc->ht_keys, sc->ht_vals, sc->active_rows, sc->active_grads);
+    if (n > n_act) {
+        RT_W7_TBE_UNPOISON(sc->active_rows + n_act, (n - n_act) * 8);
+        RT_W7_TBE_UNPOISON(sc->active_grads + n_act * D, (n - n_act) * D * 4);
+    }
+    return n;
+}
+#endif
+
 /* Pass 3: Sparse RowWiseAdagrad update on n_act active rows with software prefetching. */
 static void rt_tbe_bwd_apply_updates(void *w_out, RtDtype w_dtype, float *acc_out,
                                      const int64_t *active_rows, const float *active_grads,
@@ -1578,6 +1514,10 @@ typedef struct {
     _Atomic bool dedup_err;
 } RtTbeBwdCtx;
 
+/* The dedup kernel for context C. */
+#define RT_TBE_DEDUP(C) RT_TBE_PICK(rt_tbe_bwd_dedup_table_bags, \
+    (C)->D >= RT_TBE_LEAF_DEDUP && RT_TBE_LEAF_COLS((C)->D, (C)->psw_p || (C)->mode == 1))
+
 /* Processes each thread's strictly disjoint table set through fused dedup+grad
  * accumulation and sparse RowWiseAdagrad with zero shared writes. */
 static void rt_tbe_bwd_table_worker(void *vctx, int tid, int nthreads) {
@@ -1590,12 +1530,10 @@ static void rt_tbe_bwd_table_worker(void *vctx, int tid, int nthreads) {
         int64_t local_v = rt_read_idx_elem(c->row_offs, t + 1) - rt_read_idx_elem(c->row_offs, t);
         int64_t nnz_t = rt_read_idx_elem(c->bag_offs, (t + 1) * c->B) - rt_read_idx_elem(c->bag_offs, t * c->B);
         if (nnz_t <= 0) continue;
-        int64_t cap_t = (nnz_t < local_v) ? nnz_t : local_v;
-        size_t ht_cap = 16, min_cap = (size_t)cap_t * 2u;
-        while (ht_cap < min_cap) ht_cap <<= 1;
+        size_t ht_cap = (size_t)tb_capacity(nnz_t, local_v);
         (void)w7_tbe_ht_clear((uint8_t *)sc->ht_keys, (int64_t)(ht_cap * sizeof(int64_t)), (int64_t)ht_cap);
         RT_W7_TBE_UNPOISON(sc->ht_keys, ht_cap * sizeof(int64_t));
-        int64_t n_act = rt_tbe_bwd_dedup_table_bags(c->row_offs, c->indices, c->bag_offs, c->dout_p,
+        int64_t n_act = RT_TBE_DEDUP(c)(c->row_offs, c->indices, c->bag_offs, c->dout_p,
                                                     c->psw_p, sc, ht_cap, t, c->B, c->T, c->D,
                                                     c->mode, 0, false, 1, 0, 0);
         if (n_act < 0) {
@@ -1611,14 +1549,7 @@ static void rt_tbe_bwd_table_worker(void *vctx, int tid, int nthreads) {
     c->thr_active[tid] = local_total;
 }
 
-static void rt_tbe_bwd_table_worker_guarded(void *vctx, int tid, int nthreads) {
-    RtTbeBwdCtx *c = (RtTbeBwdCtx *)vctx;
-    RT_SIGBUS_TRY_BEGIN()
-        rt_tbe_bwd_table_worker(vctx, tid, nthreads);
-    RT_SIGBUS_CATCH()
-        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-    RT_SIGBUS_TRY_END()
-}
+RT_TBE_GUARDED(rt_tbe_bwd_table_worker_guarded, RtTbeBwdCtx, rt_tbe_bwd_table_worker)
 
 /* Counts how many active indices belong to each thread's disjoint cyclic row blocks. */
 static void rt_tbe_bwd_row_count_worker(void *vctx, int tid, int nthreads) {
@@ -1662,7 +1593,7 @@ static void rt_tbe_bwd_row_worker(void *vctx, int tid, int nthreads) {
     RT_W7_TBE_UNPOISON(sc->ht_keys, ht_cap * sizeof(int64_t));
     int64_t n_act = 0;
     for (int64_t t = 0; t < c->T; ++t) {
-        n_act = rt_tbe_bwd_dedup_table_bags(c->row_offs, c->indices, c->bag_offs, c->dout_p,
+        n_act = RT_TBE_DEDUP(c)(c->row_offs, c->indices, c->bag_offs, c->dout_p,
                                             c->psw_p, sc, ht_cap, t, c->B, c->T, c->D,
                                             c->mode, n_act, true, c->nt, c->shift, tid);
         if (n_act < 0) {
@@ -1679,29 +1610,15 @@ static void rt_tbe_bwd_row_worker(void *vctx, int tid, int nthreads) {
     c->thr_active[tid] = n_act;
 }
 
-static void rt_tbe_bwd_row_count_worker_guarded(void *vctx, int tid, int nthreads) {
-    RtTbeBwdCtx *c = (RtTbeBwdCtx *)vctx;
-    RT_SIGBUS_TRY_BEGIN()
-        rt_tbe_bwd_row_count_worker(vctx, tid, nthreads);
-    RT_SIGBUS_CATCH()
-        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-    RT_SIGBUS_TRY_END()
-}
+RT_TBE_GUARDED(rt_tbe_bwd_row_count_worker_guarded, RtTbeBwdCtx, rt_tbe_bwd_row_count_worker)
 
-static void rt_tbe_bwd_row_worker_guarded(void *vctx, int tid, int nthreads) {
-    RtTbeBwdCtx *c = (RtTbeBwdCtx *)vctx;
-    RT_SIGBUS_TRY_BEGIN()
-        rt_tbe_bwd_row_worker(vctx, tid, nthreads);
-    RT_SIGBUS_CATCH()
-        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-    RT_SIGBUS_TRY_END()
-}
+RT_TBE_GUARDED(rt_tbe_bwd_row_worker_guarded, RtTbeBwdCtx, rt_tbe_bwd_row_worker)
 
 static void rt_tbe_bwd_seq_accum_run(RtTbeBwdCtx *c) {
     RtTbeThreadArena *sc = &c->thr_arenas[0];
     int64_t n_act = 0;
     for (int64_t t = 0; t < c->T; ++t) {
-        n_act = rt_tbe_bwd_dedup_table_bags(c->row_offs, c->indices, c->bag_offs, c->dout_p,
+        n_act = RT_TBE_DEDUP(c)(c->row_offs, c->indices, c->bag_offs, c->dout_p,
                                             c->psw_p, sc, c->thr_ht_cap[0], t, c->B, c->T, c->D,
                                             c->mode, n_act, false, 1, 0, 0);
         if (n_act < 0) {
@@ -1946,8 +1863,8 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         (void)w7_tbe_bwd_count_nonempty((const uint8_t *)bag_offs->host_ptr, (int64_t)bag_offs->nbytes,
                                         bag_offs->dtype == DT_I64 ? 1 : 0, B, T, (uint8_t *)ne_mx, 16);
         int64_t non_empty = ne_mx[0], max_t_nnz = ne_mx[1];
-        if (non_empty >= 2 && (non_empty >= max_nt || max_t_nnz <= active_nnz / 2)) {
-            int nt = ((int64_t)max_nt < non_empty) ? max_nt : (int)non_empty;
+        int nt = (int)tb_table_threads(max_nt, non_empty, max_t_nnz, active_nnz);
+        if (nt > 0) {
             if (!rt_tbe_scratch_ensure_tables(sc, (size_t)T)) {
                 return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD table schedule OOM");
             }
@@ -2110,15 +2027,11 @@ typedef struct {
 /* Checks that all n float elements are finite (exponent bits != 0xFF). */
 static bool rt_tbe_quant_check_finite(const float *wp, int64_t n) {
     int64_t fi = 0;
-#if defined(__AVX512F__)
-    const __m512i vexp_mask = _mm512_set1_epi32(0x7F800000);
+    RT_TBE_W16(const __m512i vexp_mask = _mm512_set1_epi32(0x7F800000);
     for (; fi + 16 <= n; fi += 16) {
         __m512i vu = _mm512_loadu_si512((const void *)(wp + fi));
-        if (_mm512_cmpeq_epi32_mask(_mm512_and_si512(vu, vexp_mask), vexp_mask) != 0) {
-            return false;
-        }
-    }
-#endif
+        if (_mm512_cmpeq_epi32_mask(_mm512_and_si512(vu, vexp_mask), vexp_mask) != 0) return false;
+    })
     if (fi < n) {
         return w7_tbe_check_finite_f32((const uint8_t *)(wp + fi), (n - fi) * 4, n - fi) == 1;
     }
@@ -2138,18 +2051,22 @@ static int rt_tbe_quant_check_finite_guarded(const float *wp, int64_t n) {
 /* Keep affine dequantization finite even if the stored f32 scale rounds up.
  * Match both the f32 multiply/add and the wide fallback used by consumers. */
 static inline float rt_tbe_quant_stored_scale(double exact, double qmax, float mn, float mx) {
-    float scale = (float)exact;
-    if (mx > FLT_MAX / 2.0f) {
-        for (;;) {
-            double prod = (double)scale * qmax;
-            double decoded = (prod <= FLT_MAX ? (double)(float)prod : prod) + (double)mn;
-            /* Half an f32 ULP above FLT_MAX rounds to infinity (the even endpoint). */
-            if (decoded < 0x1.ffffffp127) break;
-            scale = nextafterf(scale, 0.0f);
-        }
-    }
-    return scale;
+    return mx > FLT_MAX / 2.0f ? tb_stored_scale(exact, qmax, mn, mx) : (float)exact;
 }
+
+/* i16 = sixteen codes of row[col..] with the rounding and clamping of rt_tbe_quant_scalar. */
+#define RT_TBE_QUANT16 \
+    __m512d d0 = _mm512_cvtps_pd(_mm256_loadu_ps(row + col)); \
+    __m512d d1 = _mm512_cvtps_pd(_mm256_loadu_ps(row + col + 8)); \
+    __m512d q0 = _mm512_roundscale_pd(_mm512_add_pd(_mm512_div_pd(_mm512_sub_pd(d0, vmn), vsc), vhalf), \
+                                      _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC); \
+    __m512d q1 = _mm512_roundscale_pd(_mm512_add_pd(_mm512_div_pd(_mm512_sub_pd(d1, vmn), vsc), vhalf), \
+                                      _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC); \
+    q0 = _mm512_min_pd(vqmax, _mm512_max_pd(vzero_d, q0)); \
+    q1 = _mm512_min_pd(vqmax, _mm512_max_pd(vzero_d, q1)); \
+    __m256i i0 = _mm512_cvttpd_epi32(q0); \
+    __m256i i1 = _mm512_cvttpd_epi32(q1); \
+    __m512i i16 = _mm512_inserti64x4(_mm512_castsi256_si512(i0), i1, 1);
 
 /* Quantizes a contiguous range of rows using AVX-512 min/max and IEEE-754 double rounding
  * matching rt_tbe_quant_scalar bit-for-bit (including signed-zero bias tie-breaking). */
@@ -2161,20 +2078,22 @@ static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
     int64_t D = c->D, q_stride = c->q_stride;
     double qmax_d = c->qmax_d;
 
-#if defined(__AVX512F__)
-    const __m512d vhalf = _mm512_set1_pd(0.5);
-    const __m512d vzero_d = _mm512_setzero_pd();
-    const __m512d vqmax = _mm512_set1_pd(qmax_d);
+    RT_TBE_W16(const __m512d vhalf = _mm512_set1_pd(0.5), vzero_d = _mm512_setzero_pd(), vqmax = _mm512_set1_pd(qmax_d);)
+#if defined(RT_TBE_LEAVES)
+    if (D >= RT_TBE_LEAF_PACK) {
+        for (int64_t r = r0; r < r1; ++r)
+            (void)tb_pack(c->wp + r * D, D, c->qp + r * q_stride, q_stride, c->bits, c->pp + 2 * r);
+        RT_W7_TBE_UNPOISON(c->qp + r0 * q_stride, (r1 - r0) * q_stride);
+        RT_W7_TBE_UNPOISON(c->pp + 2 * r0, (r1 - r0) * 8);
+        return;
+    }
 #endif
-
     for (int64_t r = r0; r < r1; ++r) {
         const float *row = c->wp + r * D;
         float mn = row[0], mx = row[0];
         int64_t d = 0;
-#if defined(__AVX512F__)
-        if (D >= 16) {
-            __m512 vmin = _mm512_loadu_ps(row);
-            __m512 vmax = vmin;
+        RT_TBE_W16(if (D >= 16) {
+            __m512 vmin = _mm512_loadu_ps(row), vmax = vmin;
             for (d = 16; d + 16 <= D; d += 16) {
                 __m512 vv = _mm512_loadu_ps(row + d);
                 vmin = _mm512_min_ps(vmin, vv);
@@ -2182,24 +2101,17 @@ static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
             }
             mn = _mm512_reduce_min_ps(vmin);
             mx = _mm512_reduce_max_ps(vmax);
-        }
-#endif
+        })
         for (; d < D; ++d) {
             float v = row[d];
             if (v < mn) mn = v;
             if (v > mx) mx = v;
         }
-#if defined(__AVX512F__)
-        if (D >= 16 && mn == 0.0f) {
+        RT_TBE_W16(if (D >= 16 && mn == 0.0f) {
             /* Match scalar tie-breaking: preserve the sign bit of the first zero element. */
-            for (int64_t k = 0; k < D; ++k) {
-                if (row[k] == 0.0f) {
-                    mn = row[k];
-                    break;
-                }
-            }
-        }
-#endif
+            for (int64_t k = 0; k < D; ++k)
+                if (row[k] == 0.0f) { mn = row[k]; break; }
+        })
         double range = (double)mx - (double)mn;
         double scale_d = (range > 0.0) ? (range / qmax_d) : 0.0;
         float scale_f = rt_tbe_quant_stored_scale(scale_d, qmax_d, mn, mx);
@@ -2211,55 +2123,27 @@ static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
             memset(qrow, 0, (size_t)q_stride);
             continue;
         }
+        RT_TBE_W16(__m512d vmn = _mm512_set1_pd((double)mn), vsc = _mm512_set1_pd(scale_d);)
         if (c->bits == 8) {
             int64_t col = 0;
-#if defined(__AVX512F__)
-            __m512d vmn = _mm512_set1_pd((double)mn);
-            __m512d vsc = _mm512_set1_pd(scale_d);
-            for (; col + 16 <= D; col += 16) {
-                __m512d d0 = _mm512_cvtps_pd(_mm256_loadu_ps(row + col));
-                __m512d d1 = _mm512_cvtps_pd(_mm256_loadu_ps(row + col + 8));
-                __m512d q0 = _mm512_roundscale_pd(_mm512_add_pd(_mm512_div_pd(_mm512_sub_pd(d0, vmn), vsc), vhalf),
-                                                  _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
-                __m512d q1 = _mm512_roundscale_pd(_mm512_add_pd(_mm512_div_pd(_mm512_sub_pd(d1, vmn), vsc), vhalf),
-                                                  _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
-                q0 = _mm512_min_pd(vqmax, _mm512_max_pd(vzero_d, q0));
-                q1 = _mm512_min_pd(vqmax, _mm512_max_pd(vzero_d, q1));
-                __m256i i0 = _mm512_cvttpd_epi32(q0);
-                __m256i i1 = _mm512_cvttpd_epi32(q1);
-                __m512i i16 = _mm512_inserti64x4(_mm512_castsi256_si512(i0), i1, 1);
+            RT_TBE_W16(for (; col + 16 <= D; col += 16) {
+                RT_TBE_QUANT16
                 _mm_storeu_si128((__m128i *)(void *)(qrow + col), _mm512_cvtepi32_epi8(i16));
-            }
-#endif
+            })
             for (; col < D; ++col) qrow[col] = rt_tbe_quant_scalar(row[col], mn, scale_d, qmax_d);
         } else {
             int64_t j = 0;
-#if defined(__AVX512F__)
-            __m512d vmn = _mm512_set1_pd((double)mn);
-            __m512d vsc = _mm512_set1_pd(scale_d);
-            const __m512i veven = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0);
+            RT_TBE_W16(const __m512i veven = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0);
             const __m512i vodd  = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0);
             for (; (j + 8) * 2 <= D; j += 8) {
                 int64_t col = j * 2;
-                __m512d d0 = _mm512_cvtps_pd(_mm256_loadu_ps(row + col));
-                __m512d d1 = _mm512_cvtps_pd(_mm256_loadu_ps(row + col + 8));
-                __m512d q0 = _mm512_roundscale_pd(_mm512_add_pd(_mm512_div_pd(_mm512_sub_pd(d0, vmn), vsc), vhalf),
-                                                  _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
-                __m512d q1 = _mm512_roundscale_pd(_mm512_add_pd(_mm512_div_pd(_mm512_sub_pd(d1, vmn), vsc), vhalf),
-                                                  _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
-                q0 = _mm512_min_pd(vqmax, _mm512_max_pd(vzero_d, q0));
-                q1 = _mm512_min_pd(vqmax, _mm512_max_pd(vzero_d, q1));
-                __m256i i0 = _mm512_cvttpd_epi32(q0);
-                __m256i i1 = _mm512_cvttpd_epi32(q1);
-                __m512i i16 = _mm512_inserti64x4(_mm512_castsi256_si512(i0), i1, 1);
+                RT_TBE_QUANT16
                 __m512i ev = _mm512_permutexvar_epi32(veven, i16);
                 __m512i od = _mm512_permutexvar_epi32(vodd, i16);
                 __m512i pk = _mm512_or_si512(ev, _mm512_slli_epi32(od, 4));
                 __m128i b8 = _mm512_cvtepi32_epi8(pk);
-                uint64_t packed = (uint64_t)_mm_cvtsi128_si64(b8);
-                memcpy(qrow + j, &packed, 8);
-            }
-#endif
+                _mm_storel_epi64((__m128i *)(void *)(qrow + j), b8);
+            })
             for (; j < q_stride; ++j) {
                 int64_t d0 = 2 * j;
                 int64_t d1 = d0 + 1;
@@ -2293,14 +2177,7 @@ static void rt_tbe_quant_pack_dispatch(void *vctx, int tid, int nthreads) {
         rt_fp8_pack_row(c->wp + r * c->D, c->D, c->qp + r * c->D, c->pp + r);
 }
 
-static void rt_tbe_quant_pack_worker_guarded(void *vctx, int tid, int nthreads) {
-    RtTbeQuantPackCtx *c = (RtTbeQuantPackCtx *)vctx;
-    RT_SIGBUS_TRY_BEGIN()
-        rt_tbe_quant_pack_dispatch(vctx, tid, nthreads);
-    RT_SIGBUS_CATCH()
-        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-    RT_SIGBUS_TRY_END()
-}
+RT_TBE_GUARDED(rt_tbe_quant_pack_worker_guarded, RtTbeQuantPackCtx, rt_tbe_quant_pack_dispatch)
 
 /* CR2-W3 begin */
 /* Shared single-thread host packer for CUDA TBE_QUANT_PACK so GPU and CPU codes are byte-identical. */
@@ -2532,14 +2409,7 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
                 }
             }
         }
-        if (do_mean) {
-            __m512 vi = _mm512_set1_ps(inv);
-            for (int v = 0; v < full_vecs; ++v) _mm512_storeu_ps(dst + v * 16, _mm512_mul_ps(acc[v], vi));
-            if (tail) _mm512_mask_storeu_ps(dst + full_vecs * 16, tmask, _mm512_mul_ps(acc[full_vecs], vi));
-        } else {
-            for (int v = 0; v < full_vecs; ++v) _mm512_storeu_ps(dst + v * 16, acc[v]);
-            if (tail) _mm512_mask_storeu_ps(dst + full_vecs * 16, tmask, acc[full_vecs]);
-        }
+        RT_TBE_TILE_STORE()
         return;
     }
 #endif
@@ -2565,68 +2435,43 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
             continue;
         }
 
+#define RT_TBE_DEQ_ROWS(EXTRA, LANES) \
+    RT_TBE_W16(__m512 vs = _mm512_set1_ps(scale); \
+    __m512 vb = _mm512_set1_ps(bias); \
+    EXTRA \
+    if (!c->psw) { \
+        for (; d + 16 <= D; d += 16) { \
+            LANES \
+            __m512 acc = _mm512_loadu_ps(dst + d); \
+            _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, deq)); \
+        } \
+    } else { \
+        __m512 vw = _mm512_set1_ps(w); \
+        for (; d + 16 <= D; d += 16) { \
+            LANES \
+            __m512 acc = _mm512_loadu_ps(dst + d); \
+            _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, _mm512_mul_ps(deq, vw))); \
+        } \
+    })
+#define RT_TBE_DEQ_LANES(BYTES) \
+    __m512 qf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(BYTES)); \
+    __m512 deq = _mm512_add_ps(_mm512_mul_ps(qf, vs), vb);
         if (c->bits == 8) {
-#if defined(__AVX512F__)
-            __m512 vs = _mm512_set1_ps(scale);
-            __m512 vb = _mm512_set1_ps(bias);
-            if (!c->psw) {
-                for (; d + 16 <= D; d += 16) {
-                    __m128i raw = _mm_loadu_si128((const __m128i *)(const void *)(qrow + d));
-                    __m512 qf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(raw));
-                    __m512 deq = _mm512_add_ps(_mm512_mul_ps(qf, vs), vb);
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, deq));
-                }
-            } else {
-                __m512 vw = _mm512_set1_ps(w);
-                for (; d + 16 <= D; d += 16) {
-                    __m128i raw = _mm_loadu_si128((const __m128i *)(const void *)(qrow + d));
-                    __m512 qf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(raw));
-                    __m512 deq = _mm512_add_ps(_mm512_mul_ps(qf, vs), vb);
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, _mm512_mul_ps(deq, vw)));
-                }
-            }
-#endif
+            RT_TBE_DEQ_ROWS(, __m128i raw = _mm_loadu_si128((const __m128i *)(const void *)(qrow + d)); RT_TBE_DEQ_LANES(raw))
             for (; d < D; ++d) {
                 float deq = (float)qrow[d] * scale + bias;
                 dst[d] += c->psw ? (deq * w) : deq;
             }
         } else {
             /* INT4: 2 nibbles per byte (low nibble = even col, high nibble = odd col). */
-#if defined(__AVX512F__)
-            __m512 vs = _mm512_set1_ps(scale);
-            __m512 vb = _mm512_set1_ps(bias);
-            __m128i mask0f = _mm_set1_epi8(0x0F);
-            if (!c->psw) {
-                for (; d + 16 <= D; d += 16) {
-                    uint64_t b8 = 0;
-                    memcpy(&b8, qrow + (d >> 1), 8);
-                    __m128i packed = _mm_cvtsi64_si128((long long)b8);
-                    __m128i lo = _mm_and_si128(packed, mask0f);
-                    __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask0f);
-                    __m128i nibs = _mm_unpacklo_epi8(lo, hi);
-                    __m512 qf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(nibs));
-                    __m512 deq = _mm512_add_ps(_mm512_mul_ps(qf, vs), vb);
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, deq));
-                }
-            } else {
-                __m512 vw = _mm512_set1_ps(w);
-                for (; d + 16 <= D; d += 16) {
-                    uint64_t b8 = 0;
-                    memcpy(&b8, qrow + (d >> 1), 8);
-                    __m128i packed = _mm_cvtsi64_si128((long long)b8);
-                    __m128i lo = _mm_and_si128(packed, mask0f);
-                    __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask0f);
-                    __m128i nibs = _mm_unpacklo_epi8(lo, hi);
-                    __m512 qf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(nibs));
-                    __m512 deq = _mm512_add_ps(_mm512_mul_ps(qf, vs), vb);
-                    __m512 acc = _mm512_loadu_ps(dst + d);
-                    _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, _mm512_mul_ps(deq, vw)));
-                }
-            }
-#endif
+            RT_TBE_DEQ_ROWS(__m128i mask0f = _mm_set1_epi8(0x0F);,
+                            uint64_t b8 = 0;
+                            memcpy(&b8, qrow + (d >> 1), 8);
+                            __m128i packed = _mm_cvtsi64_si128((long long)b8);
+                            __m128i lo = _mm_and_si128(packed, mask0f);
+                            __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask0f);
+                            __m128i nibs = _mm_unpacklo_epi8(lo, hi);
+                            RT_TBE_DEQ_LANES(nibs))
             for (; d < D; ++d) {
                 uint8_t byte = qrow[d >> 1];
                 uint8_t q = (d & 1) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0F);
@@ -2634,21 +2479,70 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
                 dst[d] += c->psw ? (deq * w) : deq;
             }
         }
+#undef RT_TBE_DEQ_LANES
+#undef RT_TBE_DEQ_ROWS
     }
-
-    if (do_mean) {
-        int64_t d = 0;
-#if defined(__AVX512F__)
-        __m512 vi = _mm512_set1_ps(inv);
-        for (; d + 16 <= D; d += 16) {
-            _mm512_storeu_ps(dst + d, _mm512_mul_ps(_mm512_loadu_ps(dst + d), vi));
-        }
-#endif
-        for (; d < D; ++d) dst[d] *= inv;
-    }
+    RT_TBE_FINISH_MEAN()
 }
 
 #if defined(__AVX512F__)
+/* qf0 and qf1 are the 32 codes of qrow as f32. */
+#define RT_TBE_D32_INT8 \
+    __m512 qf0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)qrow))); \
+    __m512 qf1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(qrow + 16))));
+#define RT_TBE_D32_INT4 \
+    __m128i packed = _mm_loadu_si128((const __m128i *)(const void *)qrow); \
+    __m128i lo = _mm_and_si128(packed, mask0f); \
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask0f); \
+    __m512 qf0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi))); \
+    __m512 qf1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi)));
+#define RT_TBE_D32_BAGS(BITS, SHIFT, LANES) \
+    for (int64_t b = b0; b < b1; ++b) { \
+        const int64_t tb_idx = tb_base + b; \
+        const int64_t s0 = bo64 ? bo64[tb_idx] : (int64_t)bo32[tb_idx]; \
+        const int64_t s1 = bo64 ? bo64[tb_idx + 1] : (int64_t)bo32[tb_idx + 1]; \
+        float *dst = out + (b * T + t) * 32; \
+        if (__builtin_expect(s0 >= s1, 0)) { \
+            __m512 z = _mm512_setzero_ps(); \
+            _mm512_storeu_ps(dst, z); \
+            _mm512_storeu_ps(dst + 16, z); \
+            continue; \
+        } \
+        __m512 acc0 = _mm512_setzero_ps(); \
+        __m512 acc1 = _mm512_setzero_ps(); \
+        for (int64_t k = s0; k < s1; ++k) { \
+            if (k < pf_stop) { \
+                int64_t next = row_base + (idx64 ? idx64[k + pf_dist] : (int64_t)idx32[k + pf_dist]); \
+                _mm_prefetch((const char *)(q_data + (next << SHIFT)), _MM_HINT_T0); \
+                _mm_prefetch((const char *)(q_params + (next << 1)), _MM_HINT_T0); \
+            } \
+            int64_t row = row_base + (idx64 ? idx64[k] : (int64_t)idx32[k]); \
+            const uint8_t *qrow = q_data + (row << SHIFT); \
+            float scale = q_params[row << 1]; \
+            float bias = q_params[(row << 1) + 1]; \
+            if (__builtin_expect(rt_tbe_quant_row_wide(BITS, scale), 0)) { \
+                _mm512_storeu_ps(dst, acc0); \
+                _mm512_storeu_ps(dst + 16, acc1); \
+                rt_tbe_quant_accum_wide(qrow, 32, BITS, scale, bias, false, 1.0f, dst); \
+                acc0 = _mm512_loadu_ps(dst); \
+                acc1 = _mm512_loadu_ps(dst + 16); \
+                continue; \
+            } \
+            __m512 vs = _mm512_set1_ps(scale); \
+            __m512 vb = _mm512_set1_ps(bias); \
+            LANES \
+            acc0 = _mm512_add_ps(acc0, _mm512_add_ps(_mm512_mul_ps(qf0, vs), vb)); \
+            acc1 = _mm512_add_ps(acc1, _mm512_add_ps(_mm512_mul_ps(qf1, vs), vb)); \
+        } \
+        if (is_mean && (s1 - s0) > 1) { \
+            __m512 vi = _mm512_set1_ps(1.0f / (float)(s1 - s0)); \
+            acc0 = _mm512_mul_ps(acc0, vi); \
+            acc1 = _mm512_mul_ps(acc1, vi); \
+        } \
+        _mm512_storeu_ps(dst, acc0); \
+        _mm512_storeu_ps(dst + 16, acc1); \
+    }
+
 /* Specialized register-only AVX-512 fast path for D == 32, bits in {8, 4}, psw == NULL.
  * Keeps acc0/acc1 in ZMMs, hoists dtype/mode/bit branches out of the bag loop, prefetches
  * single-line rows (q_stride <= 32B) and q_params, and matches scalar dequant bit-for-bit. */
@@ -2682,104 +2576,8 @@ static void rt_tbe_quant_fwd_d32_fast_avx512(const RtTbeQuantFwdCtx *c,
             const int64_t pf_end = pf_dist > 0 ? (bo64 ? bo64[tb_base + b1] : (int64_t)bo32[tb_base + b1]) : 0;
             const int64_t pf_stop = pf_dist > 0 ? pf_end - pf_dist : 0;
 
-            if (bits == 8) {
-                for (int64_t b = b0; b < b1; ++b) {
-                    const int64_t tb_idx = tb_base + b;
-                    const int64_t s0 = bo64 ? bo64[tb_idx] : (int64_t)bo32[tb_idx];
-                    const int64_t s1 = bo64 ? bo64[tb_idx + 1] : (int64_t)bo32[tb_idx + 1];
-                    float *dst = out + (b * T + t) * 32;
-                    if (__builtin_expect(s0 >= s1, 0)) {
-                        __m512 z = _mm512_setzero_ps();
-                        _mm512_storeu_ps(dst, z);
-                        _mm512_storeu_ps(dst + 16, z);
-                        continue;
-                    }
-                    __m512 acc0 = _mm512_setzero_ps();
-                    __m512 acc1 = _mm512_setzero_ps();
-                    for (int64_t k = s0; k < s1; ++k) {
-                        if (k < pf_stop) {
-                            int64_t next = row_base + (idx64 ? idx64[k + pf_dist] : (int64_t)idx32[k + pf_dist]);
-                            _mm_prefetch((const char *)(q_data + (next << 5)), _MM_HINT_T0);
-                            _mm_prefetch((const char *)(q_params + (next << 1)), _MM_HINT_T0);
-                        }
-                        int64_t row = row_base + (idx64 ? idx64[k] : (int64_t)idx32[k]);
-                        const uint8_t *qrow = q_data + (row << 5);
-                        float scale = q_params[row << 1];
-                        float bias = q_params[(row << 1) + 1];
-                        if (__builtin_expect(rt_tbe_quant_row_wide(8, scale), 0)) {
-                            _mm512_storeu_ps(dst, acc0);
-                            _mm512_storeu_ps(dst + 16, acc1);
-                            rt_tbe_quant_accum_wide(qrow, 32, 8, scale, bias, false, 1.0f, dst);
-                            acc0 = _mm512_loadu_ps(dst);
-                            acc1 = _mm512_loadu_ps(dst + 16);
-                            continue;
-                        }
-                        __m512 vs = _mm512_set1_ps(scale);
-                        __m512 vb = _mm512_set1_ps(bias);
-                        __m512 qf0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)qrow)));
-                        __m512 qf1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(qrow + 16))));
-                        acc0 = _mm512_add_ps(acc0, _mm512_add_ps(_mm512_mul_ps(qf0, vs), vb));
-                        acc1 = _mm512_add_ps(acc1, _mm512_add_ps(_mm512_mul_ps(qf1, vs), vb));
-                    }
-                    if (is_mean && (s1 - s0) > 1) {
-                        __m512 vi = _mm512_set1_ps(1.0f / (float)(s1 - s0));
-                        acc0 = _mm512_mul_ps(acc0, vi);
-                        acc1 = _mm512_mul_ps(acc1, vi);
-                    }
-                    _mm512_storeu_ps(dst, acc0);
-                    _mm512_storeu_ps(dst + 16, acc1);
-                }
-            } else {
-                for (int64_t b = b0; b < b1; ++b) {
-                    const int64_t tb_idx = tb_base + b;
-                    const int64_t s0 = bo64 ? bo64[tb_idx] : (int64_t)bo32[tb_idx];
-                    const int64_t s1 = bo64 ? bo64[tb_idx + 1] : (int64_t)bo32[tb_idx + 1];
-                    float *dst = out + (b * T + t) * 32;
-                    if (__builtin_expect(s0 >= s1, 0)) {
-                        __m512 z = _mm512_setzero_ps();
-                        _mm512_storeu_ps(dst, z);
-                        _mm512_storeu_ps(dst + 16, z);
-                        continue;
-                    }
-                    __m512 acc0 = _mm512_setzero_ps();
-                    __m512 acc1 = _mm512_setzero_ps();
-                    for (int64_t k = s0; k < s1; ++k) {
-                        if (k < pf_stop) {
-                            int64_t next = row_base + (idx64 ? idx64[k + pf_dist] : (int64_t)idx32[k + pf_dist]);
-                            _mm_prefetch((const char *)(q_data + (next << 4)), _MM_HINT_T0);
-                            _mm_prefetch((const char *)(q_params + (next << 1)), _MM_HINT_T0);
-                        }
-                        int64_t row = row_base + (idx64 ? idx64[k] : (int64_t)idx32[k]);
-                        const uint8_t *qrow = q_data + (row << 4);
-                        float scale = q_params[row << 1];
-                        float bias = q_params[(row << 1) + 1];
-                        if (__builtin_expect(rt_tbe_quant_row_wide(4, scale), 0)) {
-                            _mm512_storeu_ps(dst, acc0);
-                            _mm512_storeu_ps(dst + 16, acc1);
-                            rt_tbe_quant_accum_wide(qrow, 32, 4, scale, bias, false, 1.0f, dst);
-                            acc0 = _mm512_loadu_ps(dst);
-                            acc1 = _mm512_loadu_ps(dst + 16);
-                            continue;
-                        }
-                        __m512 vs = _mm512_set1_ps(scale);
-                        __m512 vb = _mm512_set1_ps(bias);
-                        __m128i packed = _mm_loadu_si128((const __m128i *)(const void *)qrow);
-                        __m128i lo = _mm_and_si128(packed, mask0f);
-                        __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask0f);
-                        __m512 qf0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi)));
-                        __m512 qf1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi)));
-                        acc0 = _mm512_add_ps(acc0, _mm512_add_ps(_mm512_mul_ps(qf0, vs), vb));
-                        acc1 = _mm512_add_ps(acc1, _mm512_add_ps(_mm512_mul_ps(qf1, vs), vb));
-                    }
-                    if (is_mean && (s1 - s0) > 1) {
-                        __m512 vi = _mm512_set1_ps(1.0f / (float)(s1 - s0));
-                        acc0 = _mm512_mul_ps(acc0, vi);
-                        acc1 = _mm512_mul_ps(acc1, vi);
-                    }
-                    _mm512_storeu_ps(dst, acc0);
-                    _mm512_storeu_ps(dst + 16, acc1);
-                }
-            }
+            if (bits == 8) RT_TBE_D32_BAGS(8, 5, RT_TBE_D32_INT8)
+            else RT_TBE_D32_BAGS(4, 4, RT_TBE_D32_INT4)
         }
     }
 }
@@ -2818,14 +2616,12 @@ static void rt_tbe_quant_bag(const RtTbeQuantFwdCtx *c, const int64_t *idx64, co
         float scale = c->q_params[row];
         float w = c->psw ? c->psw[k] : 1.0f;
         int64_t d = 0;
-#if defined(__AVX512F__)
-        __m512 vs = _mm512_set1_ps(scale), vw = _mm512_set1_ps(w);
+        RT_TBE_W16(__m512 vs = _mm512_set1_ps(scale), vw = _mm512_set1_ps(w);
         for (; d + 16 <= c->D; d += 16) {
             __m512 v = _mm512_mul_ps(rt_tbe_fp8_lanes(src + d), vs);
             if (c->psw) v = _mm512_mul_ps(v, vw);
             _mm512_storeu_ps(dst + d, _mm512_add_ps(_mm512_loadu_ps(dst + d), v));
-        }
-#endif
+        })
         for (; d < c->D; ++d) {
             float v = rt_fp8_decode(src[d]) * scale;
             if (c->psw) v *= w;
@@ -2838,30 +2634,54 @@ static void rt_tbe_quant_bag(const RtTbeQuantFwdCtx *c, const int64_t *idx64, co
     }
 }
 
+#if defined(RT_TBE_LEAVES)
+/* One INT4 or FP8 bag of at least RT_TBE_LEAF_* columns, including wide rows. */
+static void rt_tbe_quant_bag_leaf(const RtTbeQuantFwdCtx *c, const int64_t *idx64, const int32_t *idx32, int64_t row_base,
+                                  int64_t s0, int64_t s1, int64_t pf_end, float *dst) {
+    const int64_t D = c->D, pf_stop = c->pf_dist > 0 ? (pf_end < 0 ? s1 : pf_end) - c->pf_dist : 0;
+    const bool fp8 = c->bits == RT_TBE_FP8;
+    uint8_t tmp[RT_TBE_LEAF_TMP];
+    memset(dst, 0, (size_t)D * sizeof(float));
+    for (int64_t k = s0; k < s1; ++k) {
+        if (k < pf_stop && !fp8) {
+            int64_t next = row_base + rt_tbe_idx_at(idx64, idx32, k + c->pf_dist);
+            rt_tbe_prefetch_row(c->q_data + next * c->q_stride, c->q_stride);
+            rt_tbe_prefetch_t0(c->q_params + 2 * next);
+        }
+        int64_t row = row_base + rt_tbe_idx_at(idx64, idx32, k);
+        float scale = c->q_params[fp8 ? row : 2 * row], bias = fp8 ? 0.0f : c->q_params[2 * row + 1];
+        (void)tb_dequant(dst, D, c->q_data + row * c->q_stride, c->q_stride, c->bits,
+                         !fp8 && rt_tbe_quant_row_wide(c->bits, scale), scale, bias, c->psw ? c->psw[k] : 1.0f, tmp, RT_TBE_LEAF_TMP);
+    }
+    if (c->mode == 1 && s1 - s0 > 1) (void)tb_mean(dst, D, s1 - s0);
+}
+#endif
+
 static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
     const RtTbeQuantFwdCtx *c = (const RtTbeQuantFwdCtx *)vctx;
     int64_t B = c->B, T = c->T, D = c->D;
     const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
     const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
     int64_t rng[2] = {0, 0};
+#if defined(RT_TBE_LEAVES)
+    const bool wide = c->bits != 8 && D >= (c->bits == 4 ? RT_TBE_LEAF_INT4 : RT_TBE_LEAF_FP8);
+#endif
     if (B >= (int64_t)nthreads) {
         (void)w7_tbe_partition_range(B, tid, nthreads, (uint8_t *)rng, 16);
-#if defined(__AVX512F__)
-        if (D == 32 && !c->psw && c->bits != RT_TBE_FP8) {
+        RT_TBE_W16(if (D == 32 && !c->psw && c->bits != RT_TBE_FP8) {
             rt_tbe_quant_fwd_d32_fast_avx512(c, rng[0], rng[1]);
             return;
-        }
-#endif
+        })
         for (int64_t t = 0; t < T; ++t) {
             int64_t row_base = rt_read_idx_elem(c->row_offs, t);
             int64_t tb_base = t * B;
             int64_t pf_end = c->pf_dist ? rt_read_idx_elem(c->bag_offs, tb_base + rng[1]) : 0;
             for (int64_t b = rng[0]; b < rng[1]; ++b) {
                 int64_t tb_idx = tb_base + b;
-                rt_tbe_quant_bag(c, idx64, idx32, row_base,
-                                 rt_read_idx_elem(c->bag_offs, tb_idx),
-                                 rt_read_idx_elem(c->bag_offs, tb_idx + 1),
-                                 pf_end, c->out + (b * T + t) * D);
+                RT_TBE_PICK(rt_tbe_quant_bag, wide)(c, idx64, idx32, row_base,
+                                                    rt_read_idx_elem(c->bag_offs, tb_idx),
+                                                    rt_read_idx_elem(c->bag_offs, tb_idx + 1),
+                                                    pf_end, c->out + (b * T + t) * D);
             }
         }
         return;
@@ -2873,21 +2693,14 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
         int64_t t = out_idx % T;
         int64_t tb_idx = t * B + b;
         /* Output order interleaves tables here, so look only within this bag. */
-        rt_tbe_quant_bag(c, idx64, idx32, rt_read_idx_elem(c->row_offs, t),
-                         rt_read_idx_elem(c->bag_offs, tb_idx),
-                         rt_read_idx_elem(c->bag_offs, tb_idx + 1),
-                         -1, c->out + (b * T + t) * D);
+        RT_TBE_PICK(rt_tbe_quant_bag, wide)(c, idx64, idx32, rt_read_idx_elem(c->row_offs, t),
+                                            rt_read_idx_elem(c->bag_offs, tb_idx),
+                                            rt_read_idx_elem(c->bag_offs, tb_idx + 1),
+                                            -1, c->out + (b * T + t) * D);
     }
 }
 
-static void rt_tbe_quant_fwd_worker_guarded(void *vctx, int tid, int nthreads) {
-    RtTbeQuantFwdCtx *c = (RtTbeQuantFwdCtx *)vctx;
-    RT_SIGBUS_TRY_BEGIN()
-        rt_tbe_quant_fwd_worker(vctx, tid, nthreads);
-    RT_SIGBUS_CATCH()
-        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-    RT_SIGBUS_TRY_END()
-}
+RT_TBE_GUARDED(rt_tbe_quant_fwd_worker_guarded, RtTbeQuantFwdCtx, rt_tbe_quant_fwd_worker)
 
 static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot *q_params,
                                 const RtSlot *row_offs, const RtSlot *indices,

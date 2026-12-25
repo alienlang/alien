@@ -1,0 +1,483 @@
+;;; Direct C ABI probes for rt_tbe_cpu_leaves.aln. Linked with the object
+;;; produced by the test, not a model or a checked-in native fixture. Rows are
+;;; never constant and every output ends in a guard, so a swapped lane, a read of
+;;; the wrong row and a write one element too far all change a checked bit.
+(extern-c alloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c get-fenv "fegetenv" ((env c-ptr)) -> i32)
+(extern-c set-fenv "fesetenv" ((env c-ptr)) -> i32)
+(extern-c offsets "tb_offsets" ((p c-ptr) (bytes i64) (wide i64) (limit i64)) -> i64)
+(extern-c indices "tb_indices" ((p c-ptr) (bytes i64) (wide i64) (rows i64)) -> i64)
+(extern-c slots "tb_capacity" ((nnz i64) (rows i64)) -> i64)
+(extern-c workers "tb_table_threads" ((nt i64) (nonempty i64) (largest i64) (nnz i64)) -> i64)
+(extern-c add-row "tb_add" ((dst c-ptr) (di i64) (src c-ptr) (si i64) (n i64) (factor f32) (mode i64)) -> i64)
+(extern-c mean-row "tb_mean" ((dst c-ptr) (n i64) (count i64)) -> i64)
+(extern-c dedup "tb_dedup" ((meta c-ptr) (ml i64) (bo c-ptr) (bl i64) (idx c-ptr) (il i64)
+                            (psw c-ptr) (grad c-ptr) (keys c-ptr) (vals c-ptr) (rows c-ptr) (out c-ptr)) -> i64)
+(extern-c squares "tb_sq" ((lanes c-ptr) (wr c-ptr) (gr c-ptr) (n i64) (wd f32) (gfirst i64)) -> i64)
+(extern-c step-row "tb_step" ((wr c-ptr) (gr c-ptr) (n i64) (lr f32) (wd f32) (denom f32) (step f32)) -> i64)
+(extern-c stored-scale "tb_stored_scale" ((exact f64) (qmax f64) (mn f32) (mx f32)) -> f32)
+(extern-c pack-row "tb_pack" ((src c-ptr) (n i64) (out c-ptr) (bytes i64) (bits i64) (params c-ptr)) -> i64)
+(extern-c dequant "tb_dequant" ((dst c-ptr) (n i64) (src c-ptr) (bytes i64) (bits i64) (wide i64) (scale f32)
+                                (bias f32) (weight f32) (tmp c-ptr) (tl i64)) -> i64)
+
+;; Include the failing probe name in the child process diagnostics.
+(def- check ((label str) (actual int) (want int)) -> bool
+  (if (= actual want) t (error (cat label ": " (str actual) " != " (str want)))))
+
+;; Raw f32 bits of element i, as an unsigned word.
+(def- bits-at ((p int) (i i64)) -> i64 !ffi
+  (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+
+;; Call f on 0..n-1, or on each element of xs.
+(def- each-from ((i i64) (n i64) (f (fn (i64) any !ffi))) -> nil !ffi
+  (if (fx>= i n) nil (progn (funcall f i) (each-from (fx+ i 1) n f))))
+(def- each ((n i64) (f (fn (i64) any !ffi))) -> nil !ffi (each-from 0 n f))
+(def- (each-of a) ((xs (list a)) (f (fn (a) any !ffi))) -> nil !ffi
+  (if (null xs) nil (progn (funcall f (car xs)) (each-of (cdr xs) f))))
+
+;; Write f(0..n-1) as f32 and a guard after it.
+(def- fill! ((p int) (n i64) (f (fn (i64) f64 !pure))) -> nil !ffi
+  (each n (lambda ((i i64)) -> any (ffi-write-f32 p (fx* i 4) (funcall f i))))
+  (ffi-write-i32 p (fx* n 4) 1234567)
+  nil)
+
+;; Compare n elements with f, rounded once to f32, and the guard fill! left.
+(def- row! ((label str) (p int) (n i64) (f (fn (i64) f64 !pure))) -> bool !ffi
+  (each n (lambda ((i i64)) -> any
+            (check (cat label "[" (str i) "] of " (str n)) (bits-at p i) (f64->f32-bits (funcall f i)))))
+  (check (cat label " guard " (str n)) (bits-at p n) 1234567))
+
+;; Distinct dyadic values: a gradient, a stored row and a second operand.
+(def- va ((i i64)) -> f64 (f64+ 1.0 (f64* 0.25 (f64 i))))
+(def- vb ((i i64)) -> f64 (f64- 40.0 (f64* 1.5 (f64 i))))
+
+;; Write index i of a w-byte table.
+(def- put! ((p int) (w i64) (i i64) (v i64)) -> nil !ffi
+  (if (fx= w 4) (ffi-write-i32 p (fx* i 4) v) (ffi-write-i64 p (fx* i 8) v))
+  nil)
+
+;; Every index position of both widths, including the last lane of a word and
+;; the elements after the unrolled part.
+(def- csr! ((p int)) !ffi
+  (check "null offsets" (offsets 0 8 1 0) -1)
+  (check "empty indices" (indices 0 0 1 0) 0)
+  (check "null indices" (indices 0 8 1 1) 12)
+  (check "ragged indices" (indices p 7 0 1) 12)
+  (check "ragged offsets" (offsets p 12 1 4) -1)
+  (each-of '(4 8) (lambda ((w i64)) -> any
+    (let* ((wide (fx- (fx/ w 4) 1)))
+      (each 11 (lambda ((i i64)) -> any (put! p w i (fx+ i 2))))
+      (each 10 (lambda ((n i64)) -> any
+        (check "offsets" (offsets p (fx* (fx+ n 1) w) wide (fx+ n 2)) (fx+ n 2))
+        (check "past limit" (offsets p (fx* (fx+ n 1) w) wide (fx+ n 1)) -1)
+        (check "indices" (indices p (fx* (fx+ n 1) w) wide (fx+ n 3)) 0)
+        (check "one row short" (indices p (fx* (fx+ n 1) w) wide (fx+ n 2)) 12)
+        (each-of '(-1 13 -2147483648) (lambda ((bad i64)) -> any
+          (put! p w n bad)
+          (check (cat "index " (str bad) " at " (str n)) (indices p (fx* 10 w) wide 12) 12)
+          (if (fx< bad 0) (check "negative, huge table" (indices p (fx* 10 w) wide 4294967296) 12) nil)
+          (check "backwards" (offsets p (fx* 11 w) wide 100) -1)
+          (put! p w n (fx+ n 2))))))))))
+
+(def- planner! () (!io !ffi)
+  (check "skew" (workers 8 3 11 20) 0)
+  (check "balanced" (workers 8 3 10 20) 3)
+  (check "capacity" (slots 100 9) 32)
+  (check "capacity floor" (slots 1 100) 16)
+  (check "capacity overflow" (slots 288230376151711745 288230376151711745) 0))
+
+;; Row arithmetic at offsets, with and without a factor, fresh and stored.
+(def- rows! ((p int) (q int)) !ffi
+  (check "null row" (add-row p 0 0 0 1 1.0 0) -1)
+  (check "negative dim" (add-row p 0 q 0 -1 1.0 0) -1)
+  (check "bad mode" (add-row p 0 q 0 1 1.0 4) -1)
+  (each-of '(1 3 7 8 15 16 31) (lambda ((n i64)) -> any
+    (fill! q (fx+ n 2) va)
+    (fill! p (fx+ n 3) vb)
+    (check "add" (add-row p 3 q 2 n 1.0 0) 0)
+    (row! "add" p (fx+ n 3) (lambda ((i i64)) -> f64 (if (fx< i 3) (vb i) (f64+ (vb i) (va (fx- i 1))))))
+    (fill! p (fx+ n 3) vb)
+    (check "scaled" (add-row p 3 q 2 n -0.5 2) 0)
+    (row! "scaled" p (fx+ n 3) (lambda ((i i64)) -> f64 (if (fx< i 3) (vb i) (f64- (vb i) (f64* 0.5 (va (fx- i 1)))))))
+    (fill! p (fx+ n 3) vb)
+    (check "fresh" (add-row p 3 q 2 n 2.0 3) 0)
+    (row! "fresh" p (fx+ n 3) (lambda ((i i64)) -> f64 (if (fx< i 3) (vb i) (f64* 2.0 (va (fx- i 1))))))
+    (fill! p n vb)
+    (check "mean" (mean-row p n 4) 0)
+    (row! "mean" p n (lambda ((i i64)) -> f64 (f64* 0.25 (vb i))))
+    (check "one row mean" (mean-row p n 1) 0)
+    (row! "one row mean" p n (lambda ((i i64)) -> f64 (f64* 0.25 (vb i))))
+    (check "two row mean" (mean-row p n 2) 0)
+    (row! "two row mean" p n (lambda ((i i64)) -> f64 (f64* 0.125 (vb i))))))
+  ;; A fresh negative zero canonicalizes to +0.
+  (ffi-write-i32 q 0 -2147483648)
+  (check "init" (add-row p 0 q 0 1 1.0 1) 0)
+  (check "positive zero" (bits-at p 0) 0))
+
+;; Both operand orders of the row sum and of the decayed gradient, in a vector
+;; lane and in the scalar tail. x86 keeps the left payload when two NaNs meet.
+(def- nans! ((p int) (q int) (r int)) !ffi
+  (each 17 (lambda ((i i64)) -> any
+             (ffi-write-i32 p (fx* i 4) 2143289345) (ffi-write-i32 q (fx* i 4) -4194302)))
+  (check "NaN sum" (add-row p 0 q 0 9 1.0 0) 0)
+  (check "stored NaN first" (bits-at p 2) 2143289345)
+  (check "stored NaN first, tail" (bits-at p 8) 2143289345)
+  (check "NaN squares" (squares r p q 17 1.0 0) 16)
+  (each 16 (lambda ((i i64)) -> any (check (cat "decay NaN first, lane " (str i)) (bits-at r i) 2143289345)))
+  (check "NaN squares" (squares r p q 17 1.0 1) 16)
+  (each 16 (lambda ((i i64)) -> any (check (cat "gradient NaN first, lane " (str i)) (bits-at r i) 4290772994)))
+  (check "NaN product" (add-row p 0 q 0 9 1.0 2) 0)
+  (check "product NaN first" (bits-at p 2) 4290772994)
+  (check "product NaN first, tail" (bits-at p 8) 4290772994))
+
+;; Column i of the decayed gradient va + wd * vb.
+(def- decayed ((wd f64) (i i64)) -> f64 (f64+ (va i) (f64* wd (vb i))))
+
+;; Lane i holds columns i and i + 16; the last three columns are left alone.
+(def- squares! ((w int) (g int) (r int)) !ffi
+  (fill! g 35 va) (fill! w 35 vb)
+  (check "null lanes" (squares 0 w g 35 0.0 0) -1)
+  (each-of '(0.0 0.5)
+    (lambda ((wd f64)) -> any
+      (each 2 (lambda ((order i64)) -> any
+                (fill! r 16 va)
+                (check "columns taken" (squares r w g 35 wd order) 32)
+                (row! "lanes" r 16 (lambda ((i i64)) -> f64
+                                     (let ((a (decayed wd i)) (b (decayed wd (fx+ i 16))))
+                                       (f64+ (f64* a a) (f64* b b))))))))))
+
+;; w - step * (g + wd * w), and lr * (g / denom) once the factor has over- or
+;; underflowed. Every operand is dyadic, so the results are exact.
+(def- steps! ((w int) (g int)) !ffi
+  (check "null grad" (step-row w 0 1 1.0 0.0 1.0 1.0) -1)
+  (check "zero dim" (step-row w g 0 1.0 0.0 1.0 1.0) -1)
+  (each-of '(1 4 15 31)
+    (lambda ((n i64)) -> any
+      (each-of '(0.0 0.5)
+        (lambda ((wd f64)) -> any
+          (fill! g n va)
+          (fill! w n vb)
+          (check "step" (step-row w g n 7.0 wd 3.0 0.25) 0)
+          (row! "step" w n (lambda ((i i64)) -> f64 (f64- (vb i) (f64* 0.25 (decayed wd i)))))
+          (each-of (list 0.0 (f32-bits->f64 2139095040))
+            (lambda ((factor f64)) -> any
+              (fill! w n vb)
+              (check "fallback" (step-row w g n 8.0 wd 4.0 factor) 0)
+              (row! "fallback" w n (lambda ((i i64)) -> f64 (f64- (vb i) (f64* 2.0 (decayed wd i)))))))))))
+  ;; A zero learning rate is not an underflow.
+  (fill! w 5 vb)
+  (check "zero rate" (step-row w g 5 0.0 0.0 0.0 0.0) 0)
+  (row! "zero rate" w 5 vb))
+
+;; Write consecutive i64 words.
+(def- words! ((p int) (xs (list i64))) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-i64 p 0 (car xs)) (words! (+ p 8) (cdr xs)))))
+
+;; Compare consecutive i64 words.
+(def- same! ((label str) (p int) (want (list i64))) -> nil !ffi
+  (if (null want) nil
+    (progn (check (cat label ", " (str (length want)) " from the end") (ffi-read-i64 p 0) (car want))
+           (same! label (+ p 8) (cdr want)))))
+
+;; One tb_dedup call. `m` holds the metadata, then eight keys, slots and rows.
+(def- dedup-run! ((m int) (bo int) (idx int) (psw int) (grad int) (out int) (d i64) (flags i64) (cap i64) (limit i64)
+                  (base i64) (nt i64) (tid i64)) -> i64 !ffi
+  (words! m (list base 9 2 2 1 d flags cap limit 0 nt 0 tid))
+  (each 8 (lambda ((i i64)) -> any
+            (ffi-write-i64 m (fx+ 128 (fx* i 8)) -1)
+            (ffi-write-i64 m (fx+ 192 (fx* i 8)) -7)
+            (ffi-write-i64 m (fx+ 256 (fx* i 8)) -7)))
+  (fill! out (fx* 3 d) va)
+  (dedup m 104 bo 12 idx 20 psw grad (+ m 128) (+ m 192) (+ m 256) out))
+
+;; Gradient column j of bag b for table 1 of 2: row 2b + 1 of the batch.
+(def- grad ((d i64) (b i64) (j i64)) -> f64 (va (fx+ (fx* d (fx+ (fx* 2 b) 1)) j)))
+
+;; Rows 2, 6 and 8 all hash to the last of four slots, so 6 wraps to slot 0 and
+;; 8 goes on to slot 1. Bag 0 is [2, 6, 2] and bag 1 is [8, 6].
+(def- dedup! ((idx int) (bo int) (r int) (x int) (g int)) !ffi
+  (let ((m (alloc 40 8)))
+    (if (= m 0) (error "allocation failed") nil)
+    (ffi-write-i32 idx 0 2) (ffi-write-i32 idx 4 6) (ffi-write-i32 idx 8 2) (ffi-write-i32 idx 12 8) (ffi-write-i32 idx 16 6)
+    (ffi-write-i32 bo 0 0) (ffi-write-i32 bo 4 3) (ffi-write-i32 bo 8 5)
+    (ffi-write-f32 x 0 2.0) (ffi-write-f32 x 4 -1.0) (ffi-write-f32 x 8 0.5) (ffi-write-f32 x 12 3.0) (ffi-write-f32 x 16 -2.0)
+    (each-of '(1 8 15 31)
+      (lambda ((d i64)) -> any
+        (fill! r (fx* 4 d) va)
+        (check "three rows" (dedup-run! m bo idx 0 r g d 0 4 4 0 1 0) 3)
+        (same! "keys" (+ m 128) '(6 8 -1 2 -1)) (same! "slots" (+ m 192) '(1 2 -7 0 -7)) (same! "rows" (+ m 256) '(2 6 8 -7))
+        (row! "sum" g (fx* 3 d) (lambda ((i i64)) -> f64
+                                  (let* ((j (fxmod i d)) (g0 (grad d 0 j)) (g1 (grad d 1 j)))
+                                    (cond ((fx< i d) (f64* 2.0 g0)) ((fx< i (fx* 2 d)) (f64+ g0 g1)) (t g1)))))
+        (check "weighted" (dedup-run! m bo idx x r g d 0 4 3 0 1 0) 3)
+        (row! "weighted" g (fx* 3 d) (lambda ((i i64)) -> f64
+                                       (let* ((j (fxmod i d)) (g0 (grad d 0 j)) (g1 (grad d 1 j)))
+                                         (cond ((fx< i d) (f64* 2.5 g0)) ((fx< i (fx* 2 d)) (f64- (f64* -2.0 g1) g0))
+                                               (t (f64* 3.0 g1))))))
+        ;; Scratch for two rows: the third is refused before anything is written.
+        (check "limit" (dedup-run! m bo idx 0 r g d 0 4 2 0 1 0) -2)
+        (same! "keys at the limit" (+ m 128) '(6 -1 -1 2)) (same! "rows at the limit" (+ m 256) '(2 6 -7))
+        (check "gradient at the limit" (bits-at g (fx* 2 d)) (f64->f32-bits (va (fx* 2 d))))
+        (check "full table" (dedup-run! m bo idx 0 r g d 0 2 5 0 1 0) -2)
+        ;; All three rows belong to worker 0 of 2; of three workers, 2 and 8 belong to the last.
+        (check "no row owned" (dedup-run! m bo idx 0 r g d 0 4 4 0 2 1) 0)
+        (check "every row owned" (dedup-run! m bo idx 0 r g d 0 4 4 0 2 0) 3)
+        (check "two rows owned" (dedup-run! m bo idx 0 r g d 0 4 4 0 3 2) 2)
+        (same! "owned rows" (+ m 256) '(2 8 -7))))
+    ;; Two-row bags [2, 6] and [2, 8] in mean mode, then malformed metadata.
+    (fill! r 4 va)
+    (ffi-write-i32 bo 4 2) (ffi-write-i32 bo 8 4)
+    (check "mean" (dedup-run! m bo idx 0 r g 1 4 8 5 0 1 0) 3)
+    (row! "mean" g 3 (lambda ((i i64)) -> f64
+                       (f64* 0.5 (cond ((fx= i 0) (f64+ (va 1) (va 3))) ((fx= i 1) (va 1)) (t (va 3))))))
+    ;; Weighted means of [2, 6] and [2] in a table whose first global row is 1.
+    (ffi-write-i32 bo 8 3)
+    (check "weighted mean" (dedup-run! m bo idx x r g 1 4 8 5 1 1 0) 2)
+    (same! "global rows" (+ m 256) '(3 7 -7))
+    (check "weighted mean, row 3" (bits-at g 0) (f64->f32-bits (f64+ (va 1) (f64* 0.5 (va 3)))))
+    (check "weighted mean, row 7" (bits-at g 1) (f64->f32-bits (f64* -0.5 (va 1))))
+    (ffi-write-i32 bo 8 4)
+    (check "row past the table" (dedup-run! m bo idx 0 r g 1 0 4 4 2 1 0) -2)
+    (check "zero dim" (dedup-run! m bo idx 0 r g 0 0 4 4 0 1 0) -2)
+    (check "capacity 3" (dedup-run! m bo idx 0 r g 1 0 3 4 0 1 0) -2)
+    (check "worker 2 of 2" (dedup-run! m bo idx 0 r g 1 0 4 4 0 2 2) -2)
+    (check "key untouched" (ffi-read-i64 m 128) -1)
+    (release m)))
+
+;; Bytes of n packed codes, and code i with the low nibble first.
+(def- packed-bytes ((bits i64) (n i64)) -> i64 (if (fx= bits 8) n (fx/ (fx+ n 1) 2)))
+(def- code-at ((q int) (bits i64) (i i64)) -> i64 !ffi
+  (if (fx= bits 8) (ffi-read-u8 q i) (fxand (fxshr (ffi-read-u8 q (fx/ i 2)) (fx* 4 (fxmod i 2))) 15)))
+
+;; Column i of a row that spans exactly qm units from -3, and its code.
+(def- unit-code ((qm i64) (n i64) (i i64)) -> i64
+  (cond ((fx= i 0) qm) ((fx= i (fx- n 1)) 0) (t (fxmod (fx+ 2 (fx* i 7)) qm))))
+(def- unit-value ((qm i64) (n i64) (i i64)) -> f64
+  ;; Between the ends: a tie that rounds up, just under a tie, and a quarter.
+  (f64+ (f64 (fx- (unit-code qm n i) 3))
+        (cond ((or (fx= i 0) (fx= i (fx- n 1))) 0.0) ((fx= (fxmod i 3) 0) -0.5) ((fx= (fxmod i 3) 1) 0.4375) (t 0.25))))
+
+;; Rounding, ties, padding and refusal.
+(def- packs! ((p int) (q int) (r int)) !ffi
+  (each-of '(4 8)
+    (lambda ((bits i64)) -> any
+      (let ((qm (if (fx= bits 8) 255 15)))
+        (each-of '(2 3 8 15 16 31)
+          (lambda ((n i64)) -> any
+            (fill! p n (lambda ((i i64)) -> f64 (unit-value qm n i)))
+            (ffi-memset q 165 64)
+            (check "short pack" (pack-row p n q (fx- (packed-bytes bits n) 1) bits r) -1)
+            (check "short pack wrote" (ffi-read-u8 q 0) 165)
+            (check "pack" (pack-row p n q 64 bits r) 0)
+            (each n (lambda ((i i64)) -> any
+                      (check (cat "code " (str i) " of " (str n)) (code-at q bits i) (unit-code qm n i))))
+            (if (and (fx= bits 4) (fx= (fxmod n 2) 1)) (check "zero pad" (code-at q 4 n) 0) nil)
+            (check "pack guard" (ffi-read-u8 q (packed-bytes bits n)) 165)
+            (check "scale" (bits-at r 0) (f64->f32-bits 1.0))
+            (check "bias" (bits-at r 1) (f64->f32-bits -3.0))
+            (each-of '(2143289344 2139095040 -8388608)
+              (lambda ((bad i64)) -> any
+                (ffi-write-i32 p (fx* (fx/ n 2) 4) bad)
+                (check "not finite" (pack-row p n q 64 bits r) -1)))))
+        ;; Elements next to a tie where only the exact quotient gives the right code: maximum, element, code.
+        (each-of (if (fx= bits 8) '((1111316407 1096242354 73) (1119712784 1100744416 52))
+                   '((1100392384 1092003776 8) (1116142653 1107754045 7)))
+          (lambda ((c (list i64))) -> any
+            (ffi-write-i32 p 0 0) (ffi-write-i32 p 4 (nth 1 c)) (ffi-write-i32 p 8 (nth 0 c))
+            (check "tie" (pack-row p 3 q 64 bits r) 0)
+            (check "code next to a tie" (code-at q bits 1) (nth 2 c))))
+        ;; The bias keeps the sign of the first zero; a constant row has scale 0.
+        (fill! p 9 (lambda ((i i64)) -> f64 (cond ((fx< i 4) 2.0) ((fx= i 4) -0.0) (t 0.0))))
+        (check "signed zero" (pack-row p 9 q 64 bits r) 0)
+        (check "first zero" (bits-at r 1) 2147483648)
+        (fill! p 9 (lambda ((_i i64)) -> f64 -7.5))
+        (ffi-memset q 165 64)
+        (check "constant" (pack-row p 9 q 64 bits r) 0)
+        (check "no scale" (bits-at r 0) 0)
+        (each 9 (lambda ((i i64)) -> any (check "zero code" (code-at q bits i) 0)))
+        (check "constant guard" (ffi-read-u8 q (packed-bytes bits 9)) 165))))
+  (check "null pack" (pack-row p 3 0 8 4 r) -1)
+  (check "bad format" (pack-row p 3 q 8 5 r) -1))
+
+;; Bits of the scale stored for a row from mn to FLT_MAX.
+(def- scale-bits ((exact f64) (qmax f64) (mn f64) (r int)) -> i64 !ffi
+  (ffi-write-f32 r 0 (stored-scale exact qmax mn (f32-bits->f64 2139095039)))
+  (bits-at r 0))
+
+;; Two rows whose rounded scale would decode the maximum to infinity and has to
+;; step down once, one that must not, and values without a finite neighbor.
+(def- scales! ((r int)) !ffi
+  (let ((big (f32-bits->f64 2139095039)) (low (f32-bits->f64 2131230711)) (below (f32-bits->f64 4286447631)))
+    (check "clamped int4" (scale-bits (f64/ (f64- big low) 15.0) 15.0 low r) 2097152008)
+    (check "clamped int8" (scale-bits (f64/ (f64- big below) 255.0) 255.0 below r) 2080374787)
+    (check "not clamped" (scale-bits (f64/ (f64* 2.0 big) 15.0) 15.0 (f64- 0.0 big) r) 2114488456)
+    (check "NaN scale" (fxand (scale-bits (f32-bits->f64 2143289344) 15.0 0.0 r) 2147483647) 2143289344)
+    (check "infinite scale" (scale-bits (f32-bits->f64 2139095040) 15.0 0.0 r) 2139095040)
+    (check "zero scale" (scale-bits 0.0 15.0 big r) 0)))
+
+;; Accumulate n codes onto a nonconstant row and compare with decode(i).
+(def- codec! ((label str) (dst int) (q int) (n i64) (bytes i64) (bits i64) (wide i64) (scale f64) (bias f64) (w f64)
+              (tmp int) (decode (fn (i64) f64 !pure))) !ffi
+  (fill! dst n vb)
+  (check (cat label " short") (dequant dst n q (fx- bytes 1) bits wide scale bias w tmp 256) -1)
+  (check (cat label " untouched") (bits-at dst 0) (f64->f32-bits (vb 0)))
+  ;; Blocks of 32 and of 128 codes for the floating formats.
+  (each-of '(256 1024) (lambda ((scratch i64)) -> any
+    (fill! dst n vb)
+    (check label (dequant dst n q bytes bits wide scale bias w tmp scratch) 0)
+    (row! label dst n (lambda ((i i64)) -> f64 (f64+ (vb i) (f64* w (funcall decode i))))))))
+
+;; Code byte i, and 2 or -2 times 1 + m / unit for alternating signs.
+(def- byte-of ((i i64)) -> i64 (fxand (fx+ 3 (fx* i 37)) 255))
+(def- signed-unit ((i i64) (m i64) (unit f64)) -> f64
+  (f64* (if (fx= (fxmod i 2) 1) -2.0 2.0) (f64+ 1.0 (f64/ (f64 m) unit))))
+
+;; One code in lane 0..8 of a nine-column row; its neighbor must stay zero.
+(def- special! ((label str) (dst int) (q int) (tmp int) (bits i64) (lane i64) (code i64) (want i64)) !ffi
+  (ffi-memset q 0 24) (ffi-memset dst 0 40)
+  (if (fx= bits 9) (ffi-write-u8 q lane code)
+    (progn (ffi-write-u8 q (fx* lane 2) (fxand code 255)) (ffi-write-u8 q (fx+ (fx* lane 2) 1) (fxshr code 8))))
+  (check label (dequant dst 9 q 18 bits 0 1.0 0.0 1.0 tmp 256) 0)
+  (check (cat label " " (str code) " in lane " (str lane)) (bits-at dst lane) want)
+  (check (cat label " neighbor") (bits-at dst (if (fx= lane 0) 1 (fx- lane 1))) 0))
+
+;; Every format across the block of 64 and the unroll of 8, then the codes that
+;; do not decode by shifting.
+(def- codecs! ((dst int) (q int) (tmp int)) !ffi
+  (check "bad format" (dequant dst 1 q 8 7 0 1.0 0.0 1.0 tmp 256) -1)
+  (check "no INT8" (dequant dst 1 q 8 8 0 1.0 0.0 1.0 tmp 256) -1)
+  (check "small scratch" (dequant dst 1 q 8 4 0 1.0 0.0 1.0 tmp 255) -1)
+  (check "wide needs an affine format" (dequant dst 1 q 8 9 1 1.0 0.0 1.0 tmp 256) -1)
+  (each-of '(1 4 7 8 15 31 64 79)
+    (lambda ((n i64)) -> any
+      (each-of '(1.0 -0.5)
+        (lambda ((w f64)) -> any
+          (each 80 (lambda ((i i64)) -> any (ffi-write-u8 q i (byte-of i))))
+          (each 2 (lambda ((wide i64)) -> any
+                    (codec! "int4" dst q n (packed-bytes 4 n) 4 wide 0.25 3.0 w tmp
+                            (lambda ((i i64)) -> f64
+                              (f64+ (f64* 0.25 (f64 (fxand (fxshr (byte-of (fx/ i 2)) (fx* 4 (fxmod i 2))) 15))) 3.0)))))
+          ;; FP8 codes 56..60 are 1 + m / 8 and half codes 0x3c00 + 64 m are 1 + m / 16.
+          (each 80 (lambda ((i i64)) -> any (ffi-write-u8 q i (fx+ (fx* 128 (fxmod i 2)) (fx+ 56 (fxmod i 5))))))
+          (codec! "fp8" dst q n n 9 0 2.0 9.0 w tmp (lambda ((i i64)) -> f64 (signed-unit i (fxmod i 5) 8.0)))
+          (each 80 (lambda ((i i64)) -> any
+                     (ffi-write-u8 q (fx* i 2) (fx* 64 (fxmod i 4)))
+                     (ffi-write-u8 q (fx+ (fx* i 2) 1) (fx+ 60 (fx* 128 (fxmod i 2))))))
+          (codec! "half" dst q n (fx* n 2) 16 0 2.0 9.0 w tmp
+                  (lambda ((i i64)) -> f64 (signed-unit i (fxmod i 4) 16.0)))))))
+  ;; Signed subnormals, the extremes, infinities and both signs of NaN.
+  (each 9 (lambda ((lane i64)) -> any
+            (each-of '((1 989855744) (129 3137339392) (126 1138753536) (254 3286237184) (127 2143289344) (255 4290772992))
+              (lambda ((c (list i64))) -> any (special! "fp8" dst q tmp 9 lane (nth 0 c) (nth 1 c))))
+            (each-of '((1 864026624) (32769 3011510272) (31743 1199562752) (31744 2139095040) (64512 4286578688)
+                       (31745 2143297536) (65025 4290781184))
+              (lambda ((c (list i64))) -> any (special! "half" dst q tmp 16 lane (nth 0 c) (nth 1 c))))))
+  ;; A NaN scale keeps its sign and payload under a negative code.
+  (ffi-memset dst 0 8) (ffi-write-u8 q 0 184)
+  (check "NaN scale" (dequant dst 1 q 1 9 0 (f32-bits->f64 2143289344) 0.0 1.0 tmp 256) 0)
+  (check "NaN scale sign" (bits-at dst 0) 2143289344)
+  ;; 15 * 3e37 overflows f32 before the bias brings it back; 15 * 6e37 stays out of range.
+  (let ((s3 (f32-bits->f64 (f64->f32-bits 3.0e37))) (b3 (f32-bits->f64 (f64->f32-bits -3.0e38))))
+    (ffi-memset dst 0 8) (ffi-write-u8 q 0 255)
+    (check "wide" (dequant dst 1 q 1 4 1 s3 b3 1.0 tmp 256) 0)
+    (check "wide value" (bits-at dst 0) (f64->f32-bits (f64+ (f64* 15.0 s3) b3)))
+    (ffi-memset dst 0 8)
+    (check "wide" (dequant dst 1 q 1 4 1 6.0e37 b3 1.0 tmp 256) 0)
+    (check "wide overflow" (bits-at dst 0) 2139095040)))
+
+;; Run f with exactly `mode` as the DAZ (64) and FTZ (32768) bits of MXCSR, whatever
+;; the process started with, then restore them and check every control bit. The
+;; register is the last word of the 32-byte x86-64 Linux fenv_t.
+(def- with-mxcsr ((mode i64) (f (fn () i64 !ffi))) -> i64 !ffi
+  (let ((env (alloc 8 8)))
+    (if (= env 0) (error "allocation failed") nil)
+    (check "read MXCSR" (get-fenv env) 0)
+    (let ((old (ffi-read-i32 env 28)))
+      (ffi-write-i32 env 28 (fxor (fxand old -32833) mode))
+      (check "set MXCSR" (set-fenv env) 0)
+      (let ((r (funcall f)))
+        (ffi-write-i32 env 28 old)
+        (check "restore MXCSR" (set-fenv env) 0)
+        (check "read MXCSR again" (get-fenv env) 0)
+        (check "restored MXCSR control bits" (fxand (ffi-read-i32 env 28) 65472) (fxand old 65472))
+        (release env)
+        r))))
+
+;; x for even i, -x for odd i, and +0 for either zero, as a sum from +0 stores it.
+(def- alternate ((i i64) (x f64)) -> f64 (f64+ 0.0 (if (fx= (fxmod i 2) 1) (f64- 0.0 x) x)))
+
+;; Subnormal codes are normal f32 values, so no mode may change them. The rows
+;; hold every magnitude with exponent 0, with alternating signs.
+(def- subnormal-codes! ((mode i64) (dst int) (q int) (tmp int)) !ffi
+  (each-of '(64 65 128)
+    (lambda ((n i64)) -> any
+      (each 16 (lambda ((block i64)) -> any
+        (each n (lambda ((i i64)) -> any
+                  (let ((m (fxand (fx+ (fx* block 64) i) 1023)))
+                    (ffi-write-u8 q (fx* i 2) (fxand m 255))
+                    (ffi-write-u8 q (fx+ (fx* i 2) 1) (fx+ (fxshr m 8) (fx* 128 (fxmod i 2)))))))
+        (fill! dst n (lambda ((_i i64)) -> f64 0.0))
+        (check "subnormal half" (with-mxcsr mode (lambda () -> i64 (dequant dst n q (fx* n 2) 16 0 1.0 0.0 1.0 tmp 1024))) 0)
+        (row! "subnormal half" dst n
+              (lambda ((i i64)) -> f64 (alternate i (f64/ (f64 (fxand (fx+ (fx* block 64) i) 1023)) 16777216.0))))))
+      (each n (lambda ((i i64)) -> any (ffi-write-u8 q i (fx+ (fxmod (fx/ i 2) 8) (fx* 128 (fxmod i 2))))))
+      (fill! dst n (lambda ((_i i64)) -> f64 0.0))
+      (each 2 (lambda ((_k i64)) -> any
+                (check "subnormal fp8" (with-mxcsr mode (lambda () -> i64 (dequant dst n q n 9 0 1.0 0.0 1.0 tmp 1024))) 0)))
+      (row! "subnormal fp8, two rows" dst n
+            (lambda ((i i64)) -> f64 (alternate i (f64/ (f64 (fxmod (fx/ i 2) 8)) 256.0)))))))
+
+;; Packing, the optimizer step and a fresh row on subnormal f32 operands. The C
+;; loops flush the minimum when they compare it, take the fallback when the step
+;; compares as zero, and add a fresh row to +0 without a multiplication.
+(def- flushes! ((p int) (q int) (r int)) !ffi
+  (each-of '(0 64 32832)
+    (lambda ((mode i64)) -> any
+      (each-of '(4 8)
+        (lambda ((bits i64)) -> any
+          (each-of '(32 64)
+            (lambda ((n i64)) -> any
+              (each-of '(1 -2147483647)
+                (lambda ((first i64)) -> any
+                  (let ((raw (fxand first 4294967295)))
+                    (fill! p n (lambda ((_i i64)) -> f64 1.0))
+                    (ffi-write-i32 p 0 first)
+                    (check "pack subnormal" (with-mxcsr mode (lambda () -> i64 (pack-row p n q 64 bits r))) 0)
+                    (check (cat "subnormal bias, MXCSR " (str mode)) (bits-at r 1) (if (fx= mode 0) raw (fxand raw 2147483648)))
+                    (check "subnormal scale" (bits-at r 0) (f64->f32-bits (f64/ 1.0 (if (fx= bits 8) 255.0 15.0))))
+                    (check "subnormal code" (code-at q bits 0) 0)
+                    (check "code of one" (code-at q bits 1) (if (fx= bits 8) 255 15)))))))))
+      ;; lr = 2^-120 over 2^10 is a subnormal step: 2^-120 * (2^125 / 2^10) = 2^-5.
+      (fill! p 17 vb)
+      (each 17 (lambda ((i i64)) -> any (ffi-write-i32 q (fx* i 4) 2113929216)))
+      (let ((lr (f32-bits->f64 58720256)) (step (f64/ (f32-bits->f64 58720256) 1024.0)))
+        (check "subnormal step" (with-mxcsr mode (lambda () -> i64 (step-row p q 17 lr 0.0 1024.0 step))) 0))
+      (row! "subnormal step" p 17 (lambda ((i i64)) -> f64 (f64- (vb i) 0.03125)))))
+  (each 9 (lambda ((i i64)) -> any (ffi-write-i32 q (fx* i 4) -2147483647)))
+  (check "fresh subnormal" (with-mxcsr 32768 (lambda () -> i64 (add-row p 0 q 0 9 1.0 1))) 0)
+  (each 9 (lambda ((i i64)) -> any (check "flushed sum keeps its sign" (bits-at p i) 2147483648))))
+
+;; Control for the modes: the same sum flushes in mode 64 and not in mode 0.
+;; False under an emulator that ignores it, such as Valgrind.
+(def- daz-works? ((p int) (q int)) -> bool !ffi
+  (ffi-write-i32 q 0 -2147483647)
+  (check "DAZ sum" (with-mxcsr 64 (lambda () -> i64 (add-row p 0 q 0 1 1.0 1))) 0)
+  (let ((flushed (fx= (bits-at p 0) 0)))
+    (check "plain sum" (with-mxcsr 0 (lambda () -> i64 (add-row p 0 q 0 1 1.0 1))) 0)
+    (check "plain sum keeps the subnormal" (bits-at p 0) 2147483649)
+    flushed))
+
+;; Keep the buffers disjoint and free them before returning.
+(def main () -> i64 (!io !ffi !exec)
+  (let ((p (alloc 256 4)) (q (alloc 256 4)) (r (alloc 256 4)) (s (alloc 256 4)) (g (alloc 256 4)))
+    (if (or (= p 0) (= q 0) (= r 0) (= s 0) (= g 0)) (error "allocation failed") nil)
+    (csr! p) (planner!) (rows! p q) (squares! p q r) (steps! p q) (dedup! p q r s g)
+    (packs! p q r) (scales! r) (codecs! p q r)
+    (if (equal (sys-exec (list "/usr/bin/uname" "-m") "") (list 0 "x86_64\n" "")) (nans! p q r) (print "NaN payload order not checked"))
+    (if (and (equal (sys-exec (list "/usr/bin/uname" "-sm") "") (list 0 "Linux x86_64\n" "")) (daz-works? p q))
+      (progn (each-of '(0 64 32768 32832) (lambda ((mode i64)) -> any (subnormal-codes! mode p q r)))
+             (flushes! p q r) (print "M69_DAZ_FTZ_OK"))
+      (print "DAZ and FTZ not checked"))
+    (release p) (release q) (release r) (release s) (release g)
+    (print "M69_ABI_OK") 0))

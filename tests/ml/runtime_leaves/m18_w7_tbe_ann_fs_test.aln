@@ -1087,7 +1087,7 @@
                                      "--verifier" (find-tool "alien-ir-verify")) ""))
            (_ckw (chk! (cat "build w10b-a for gate3c: " (at rw10b 1) (at rw10b 2)) (fx= (at rw10b 0) 0)))
            (aux (list "ext/ml/build/rt_common_leaves.o" "ext/ml/build/rt_path_wire_leaves.o"
-                      "ext/ml/build/rt_ann_ops_leaves.o" w10b-a))
+                      "ext/ml/build/rt_tbe_cpu_leaves.o" "ext/ml/build/rt_ann_ops_leaves.o" w10b-a))
            (r3c (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-Wall" "-Wextra"
                                            "-Wno-unused-function" "-Werror" "-Iext/ml"
                                            "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
@@ -1116,11 +1116,13 @@
          (fl (cdr br))
          (_f1 (chk! "w7-tbe-ann defines -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES"
                     (not (null (member "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" fl)))))
-         (_f2 (chk! "w7-tbe-ann emitted all 4 .o objects"
-                    (and (sh/file-p (sh/path-join od "rt_w7_tbe_leaves_a.o"))
+         (_f2 (chk! "w7-tbe-ann emitted all 6 .o objects"
+                    (and (sh/file-p (sh/path-join od "rt_tbe_cpu_leaves.o"))
+                         (sh/file-p (sh/path-join od "rt_w7_tbe_leaves_a.o"))
                          (sh/file-p (sh/path-join od "rt_w7_tbe_leaves_b.o"))
                          (sh/file-p (sh/path-join od "rt_w7_ann_leaves_a.o"))
-                         (sh/file-p (sh/path-join od "rt_w7_ann_leaves_b.o")))))
+                         (sh/file-p (sh/path-join od "rt_w7_ann_leaves_b.o"))
+                         (sh/file-p (sh/path-join od "rt_ann_ops_leaves.o")))))
          (rt-bin "ext/ml/build/alien-ml-rt")
          (_rt (chk! "ext/ml/build/alien-ml-rt missing (run make ml-runtime)" (sh/exec-p rt-bin)))
          (sr (rt/rt-start rt-bin "cpu"))
