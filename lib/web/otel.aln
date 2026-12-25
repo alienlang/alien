@@ -20,24 +20,31 @@
   (import web.types :as wt)
   (import web.mw :as mw)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. W3C Trace Context Level 1 (traceparent / tracestate)
-  ;; ---------------------------------------------------------------------------
 
   ;; Parsed W3C Trace Context Level 1 record with optional tracestate header value.
   (struct TraceContext (version str) (trace-id str) (parent-id str) (trace-flags i64) (tracestate str))
 
+  ;; True iff every byte in s[i..end) is non-space visible ASCII (0x21..0x7E) for web.otel future traceparent tails.
+  (def- tp-tail-vis-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 33) (fx<= b 126)) (tp-tail-vis-p s (fx+ i 1) end) nil))))
+
   ;; Strictly parse a W3C Level 1 traceparent ("00-<32hex>-<16hex>-<2hex>") delegating core parsing to otel.context.
-  ;; Preserves legacy web.otel behavior: future versions (01..fe) keep only the sampled flag bit.
+  ;; Preserves legacy web.otel behavior: future versions (01..fe) keep only sampled bit and require non-empty visible tail.
   (def otel-parse-traceparent ((hdr str)) -> (res/Result TraceContext str)
-    (match (oct/otel-parse-traceparent hdr)
-      ((res/Err e) (res/Err e))
-      ((res/Ok tp)
-       (let ((ver (oct/oteltraceparent-version tp))
-             (flags (oct/oteltraceparent-trace-flags tp)))
-         (res/Ok (make-tracecontext ver (oct/oteltraceparent-trace-id tp)
-                   (oct/oteltraceparent-parent-id tp)
-                   (if (equal ver "00") flags (fxand flags 1)) ""))))))
+    (let ((n (len hdr)))
+      (if (and (fx> n 55) (or (fx< n 57) (not (tp-tail-vis-p hdr 56 n))))
+        (res/Err "otel: invalid future traceparent tail")
+        (match (oct/otel-parse-traceparent hdr)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tp)
+           (let ((ver (oct/oteltraceparent-version tp))
+                 (flags (oct/oteltraceparent-trace-flags tp)))
+             (res/Ok (make-tracecontext ver (oct/oteltraceparent-trace-id tp)
+                       (oct/oteltraceparent-parent-id tp)
+                       (if (equal ver "00") flags (fxand flags 1)) ""))))))))
 
   ;; Format a TraceContext into canonical lowercase W3C traceparent header syntax.
   (def otel-format-traceparent ((tc TraceContext)) -> str
@@ -60,9 +67,14 @@
         "0000000000000001"
         h)))
 
-  ;; True iff tracestate satisfies W3C Trace Context Level 1 limits (<= 512 bytes, 1..32 valid, unique members).
+  ;; True iff tracestate satisfies W3C Trace Context Level 1 limits (<= 512 bytes, 1..32 valid unique members; empty members ok).
   (def- valid-tracestate-p ((s str)) -> bool
-    (and (wt/valid-header-val-p s) (oct/otel-tracestate-valid-strict-p s)))
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n 512) (wt/valid-header-val-p s)
+           (or (oct/otel-tracestate-valid-strict-p s)
+               (match (oct/otel-parse-tracestate s)
+                 ((res/Ok xs) (let ((k (length xs))) (and (fx> k 0) (fx<= k 32))))
+                 ((res/Err _) nil))))))
 
   ;; Join multiple tracestate header field lines with "," per W3C Trace Context 3.3.1.1, returning "" past 512 B.
   (def- join-tracestate-hdrs ((xs (list str)) (first bool) (sb !strbuf)) -> str
@@ -115,9 +127,7 @@
             (wt/resp-with-header r1 "tracestate" (tracecontext-tracestate tc))
             r1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Fixed-Bucket Latency Histogram & Prometheus Exposition 0.0.4
-  ;; ---------------------------------------------------------------------------
 
   ;; Pure telemetry registry tracking request counters, 14 fixed latency buckets, sum/count, and active connections.
   (struct OtelRegistry (req-counts (map str i64)) (hist-buckets (vec i64)) (hist-sum-us i64)
@@ -288,9 +298,7 @@
              (r1 (wt/resp-with-header r0 "cache-control" "no-store")))
         (wt/resp-with-header r1 "x-content-type-options" "nosniff"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Operational Probes (/healthz & /readyz)
-  ;; ---------------------------------------------------------------------------
 
   ;; Build a safe JSON probe payload {"status":"...","service":"..."} using escaped string values.
   (def- probe-json ((status-s str) (service-name str)) -> str
