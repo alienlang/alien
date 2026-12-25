@@ -62,7 +62,7 @@
 
   ;; Inline short-string push into affine `!strbuf` (0/1/2/3/4B inline keeping `__pwf` alive, else `strbuf-push-str!`).
   (defmacro rope-push-s! (sb s)
-    `(let (((rsb# !strbuf) ,sb) (rs# ,s) (rn# (len ,s)))
+    `(let (((rsb# !strbuf) ,sb) (rs# ,s) (rn# (string-length ,s)))
        (cond
          ((fx= rn# 0) rsb#)
          ((fx= rn# 1) (strbuf-push-byte! rsb# (byte rs# 0)))
@@ -71,7 +71,7 @@
          ((fx= rn# 4) (strbuf-push-u32! rsb# (bytes-u32-at rs# 0)))
          (t (strbuf-push-str! rsb# rs#)))))
 
-  ;; Zero-cons right-spine rope flattener into !strbuf (`sb` first -> `__pwf`, inline 0..4B pushes, fused `(str . str)` pair push).
+  ;; Zero-cons right-spine rope flattener into !strbuf (`sb` first, inline 0..4B pushes, fused `(str . str)` pair push).
   (def- rope-push-cur ((sb !strbuf) (cur any) (rem list)) -> !strbuf
     (cond
       ((stringp cur)
@@ -107,7 +107,7 @@
     (cond
       ((null cur) (if (null rem) t (rope-short-cur (car rem) (cdr rem) acc limit)))
       ((stringp cur)
-       (let ((nacc (fx+ acc (len cur))))
+       (let ((nacc (fx+ acc (string-length cur))))
          (cond
            ((or (fx>= nacc limit) (fx>= (bytes-find-byte cur 0 10) 0)) nil)
            ((null rem) t)
@@ -117,7 +117,7 @@
          (cond
            ((null a) (rope-short-cur b rem acc limit))
            ((stringp a)
-            (let ((nacc (fx+ acc (len a))))
+            (let ((nacc (fx+ acc (string-length a))))
               (if (or (fx>= nacc limit) (fx>= (bytes-find-byte a 0 10) 0))
                 nil
                 (rope-short-cur b rem nacc limit))))

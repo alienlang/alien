@@ -186,12 +186,6 @@
   (def- pn-c1 ((pn any)) -> i64
     (if (eq (at pn 0) 'emit) (at (at pn 1) 5) (at pn 5)))
 
-  ;; Extracts span end (line, col) from a PNode or wrapped EmitNode (retained for non-hot callers).
-  (def- pn-end-lc ((pn any)) -> (vec i64)
-    (if (eq (at pn 0) 'emit)
-      (let ((en (at pn 1))) (vec (at en 4) (at en 5)))
-      (vec (at pn 4) (at pn 5))))
-
   ;; Extracts leading trivia from a PNode or wrapped EmitNode.
   (def- pn-lead ((pn any)) -> any
     (if (eq (at pn 0) 'emit) (at (at pn 1) 8) (at pn 8)))
@@ -428,57 +422,44 @@
         (119 (or (equal s "when_some") (equal s "when_match") (equal s "with_arena")))
         (else nil))))
 
-  ;; Fast path for plain ident(args...) calls when outside loops with empty consts/shadows: skips 4 ParseState + 2 vec + 1 PNode allocs.
+  ;; Fast path for plain `ident(args...)` calls outside loops with empty consts/shadows (uses zero-alloc MV `parse-arg-list`).
   (def- parse-fast-call ((ps pt/ParseState) (tok lx/Tok) (d i64) (env any) (acc any)) -> any
-    (let* ((nm (lx/tok-text tok))
-           (fnm (sx/sym-ascii-fold nm)))
+    (let* ((nm (lx/tok-text tok)) (fnm (sx/sym-ascii-fold nm)))
       (if (or (special-call-ident-p nm) (equal fnm "future") (forbidden-quote-head-p fnm))
         nil
-        (let* ((l0 (lx/tok-line tok))
-               (c0 (lx/tok-col tok))
+        (let* ((l0 (lx/tok-line tok)) (c0 (lx/tok-col tok))
                (c1 (fx+ c0 (fx- (lx/tok-end tok) (lx/tok-start tok))))
                (callee (pl/env-fast-call-head env fnm l0 c0 c1 (lx/tok-trail tok))))
-          (if (null callee)
-            nil
-            (p-let* ((lead (lx/tok-lead tok))
-                     (:try ra (parse-arg-list (pt/ps-skip2-with-depth ps (fx+ d 2)) env acc 'rparen nil))
-                     (pn (pl/p-list (cons callee (vec-ref ra 0)) l0 c0 (vec-ref ra 1) (vec-ref ra 2) "" "" lead (vec-ref ra 3)))
-                     (ps-a (vec-ref ra 4))
-                     (acc1 (vec-ref ra 5))
-                     (:try _dc (check-composed-depth pn ps-a))
-                     (ka (pt/ps-kind ps-a)))
-              (if (leaf-term-p ka)
-                (vec pn (pt/ps-with-depth ps-a d) acc1)
-                (let ((ps-d1 (pt/ps-with-depth ps-a (fx+ d 1))))
-                  (p-let* ((:try rp (if (postfix-start-p ka) (parse-postfix-loop pn nil ps-d1 env acc1 1) (vec pn ps-d1 acc1)))
-                           (:try rf (pratt-loop (vec-ref rp 0) nil (vec-ref rp 1) env (vec-ref rp 2) 1 0)))
-                    (vec (vec-ref rf 0) (pt/ps-with-depth (vec-ref rf 1) d) (vec-ref rf 2)))))))))))
+          (if (null callee) nil
+            (bind ((err any) (args (list any)) (al1 i64) (ac1 i64) (atrail any) (ps-a pt/ParseState) (acc1 any))
+                  (parse-arg-list (pt/ps-skip2-with-depth ps (fx+ d 2)) env acc 'rparen d nil)
+              (if err err
+                (p-let* ((pn (pl/p-list (cons callee args) l0 c0 al1 ac1 "" "" (lx/tok-lead tok) atrail))
+                         (:try _dc (check-composed-depth pn ps-a))
+                         (ka (pt/ps-kind ps-a)))
+                  (if (leaf-term-p ka)
+                    (vec pn ps-a acc1)
+                    (let ((ps-d1 (pt/ps-with-depth ps-a (fx+ d 1))))
+                      (p-let* ((:try rp (if (postfix-start-p ka) (parse-postfix-loop pn nil ps-d1 env acc1 1) (vec pn ps-d1 acc1)))
+                               (:try rf (pratt-loop (vec-ref rp 0) nil (vec-ref rp 1) env (vec-ref rp 2) 1 0)))
+                        (vec (vec-ref rf 0) (pt/ps-with-depth (vec-ref rf 1) d) (vec-ref rf 2)))))))))))))
 
-  ;; Parses a full expression returning #(pnode ps1 acc1), with fast paths for standalone leaves and plain ident(args...) calls.
+  ;; Parses a full expression returning #(pnode ps1 acc1); recursive openers bump depth directly so `parse-prec` tail-calls cleanly.
   (def parse-expr ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
     (let ((d (pt/ps-depth ps)))
       (if (fx>= d 512)
         (pt/p-fail ps "nesting depth exceeds maximum (512)")
-        (let* ((tok (pt/ps-cur ps))
-               (k (lx/tok-kind tok)))
-          (cond
-            ((and (fx< d 510)
-                  (or (eq k 'ident) (eq k 'int) (eq k 'float) (eq k 'raw-ident) (eq k 'str) (eq k 'kw)))
-             (let ((k1 (pt/ps-peek-kind ps 1)))
-               (cond
-                 ((leaf-term-p k1) (parse-primary ps env acc tail-p))
-                 ((and (fx< d 508) (eq k 'ident) (eq k1 'lparen))
-                  (let ((fc (parse-fast-call ps tok d env acc)))
-                    (if fc
-                      fc
-                      (p-let* ((:try r (parse-prec (pt/ps-with-depth ps (fx+ d 1)) env acc tail-p 1)))
-                        (vec (vec-ref r 0) (pt/ps-with-depth (vec-ref r 1) d) (vec-ref r 2))))))
-                 (t
-                  (p-let* ((:try r (parse-prec (pt/ps-with-depth ps (fx+ d 1)) env acc tail-p 1)))
-                    (vec (vec-ref r 0) (pt/ps-with-depth (vec-ref r 1) d) (vec-ref r 2)))))))
-            (t
-             (p-let* ((:try r (parse-prec (pt/ps-with-depth ps (fx+ d 1)) env acc tail-p 1)))
-               (vec (vec-ref r 0) (pt/ps-with-depth (vec-ref r 1) d) (vec-ref r 2)))))))))
+        (let* ((tok (pt/ps-cur ps)) (k (lx/tok-kind tok))
+               (fast
+                 (if (and (fx< d 510)
+                          (or (eq k 'ident) (eq k 'int) (eq k 'float) (eq k 'raw-ident) (eq k 'str) (eq k 'kw)))
+                   (let ((k1 (pt/ps-peek-kind ps 1)))
+                     (cond
+                       ((leaf-term-p k1) (parse-primary ps env acc tail-p))
+                       ((and (fx< d 508) (eq k 'ident) (eq k1 'lparen)) (parse-fast-call ps tok d env acc))
+                       (t nil)))
+                   nil)))
+          (if fast fast (parse-prec ps env acc tail-p 1))))))
 
   ;; ---- Level 10 Unary & Level 11 Postfix ----
 
@@ -538,42 +519,69 @@
               (let ((r3 (cdr r2)))
                 (if (null r3) (cons (car r2) (cons (car r1) (cons (car xs) nil))) (reverse xs)))))))))
 
-  ;; Parses comma-separated argument expressions until stop-kind (rparen or rbrack), preserving interior comments (single tok read).
-  (def- parse-arg-list ((ps pt/ParseState) (env any) (acc any) (stop sym) (items (list any))) -> any
-    (let ((tok (pt/ps-cur ps)))
-      (if (eq (lx/tok-kind tok) stop)
-        (let* ((el0 (lx/tok-line tok))
-               (ec0 (lx/tok-col tok))
-               (ec1 (fx+ ec0 (fx- (lx/tok-end tok) (lx/tok-start tok))))
+  ;; Advances `ps` by `step` tokens (1 or 2), restoring depth `ret-d` when `ret-d >= 0`.
+  (def- ps-adv-d ((ps pt/ParseState) (step i64) (ret-d i64)) -> pt/ParseState
+    (cond
+      ((fx= step 2)
+       (if (fx>= ret-d 0) (pt/ps-skip2-with-depth ps ret-d) (pt/ps-skip2 ps)))
+      ((fx>= ret-d 0) (pt/ps-next-with-depth ps ret-d))
+      (t (pt/ps-next ps))))
+
+  ;; Zero-alloc multi-value argument list parser returning `(values err args el0 ec1 trail ps1 acc1)`.
+  ;; Fuses leaf plain `ident`/`int`/`float` + `,`/`stop` via `ps-peek1-tok` + `ps-skip2` (skips 2-3 heap allocs/arg).
+  (def- parse-arg-list ((ps pt/ParseState) (env any) (acc any) (stop sym) (ret-d i64) (items (list any)))
+    -> (values any (list any) i64 i64 any pt/ParseState any)
+    (let* ((tok (pt/ps-cur ps)) (k0 (lx/tok-kind tok)))
+      (if (eq k0 stop)
+        (let* ((el0 (lx/tok-line tok)) (ec1 (fx+ (lx/tok-col tok) (fx- (lx/tok-end tok) (lx/tok-start tok))))
                (c-lead (lx/tok-lead tok))
-               (items-out (cond
-                            ((null c-lead) items)
-                            ((not (null items)) (cons (pn-append-trail (car items) c-lead nil) (cdr items)))
-                            (t (list (pl/p-cmt c-lead el0 ec0))))))
-          (vec (rev-args-fast items-out) el0 ec1 (lx/tok-trail tok) (pt/ps-next ps) acc))
-        (p-let* ((:try r (parse-expr ps env acc nil))
-                 (arg0 (vec-ref r 0))
-                 (ps1 (vec-ref r 1))
-                 (acc1 (vec-ref r 2))
-                 (t1 (pt/ps-cur ps1))
-                 (k1 (lx/tok-kind t1)))
-          (cond
-            ((eq k1 'comma)
-             (let* ((arg1 (pn-append-trail arg0 (lx/tok-lead t1) (lx/tok-trail t1)))
-                    (items1 (cons arg1 items))
-                    (ps2 (pt/ps-next ps1))
-                    (t2 (pt/ps-cur ps2)))
-               (if (eq (lx/tok-kind t2) stop)
-                 (let* ((c-lead (lx/tok-lead t2))
-                        (items2 (if (null c-lead) items1 (cons (pn-append-trail arg1 c-lead nil) items))))
-                   (vec (rev-args-fast items2) (lx/tok-line t2) (fx+ (lx/tok-col t2) (fx- (lx/tok-end t2) (lx/tok-start t2)))
-                        (lx/tok-trail t2) (pt/ps-next ps2) acc1))
-                 (parse-arg-list ps2 env acc1 stop items1))))
-            ((eq k1 stop)
-             (let ((arg1 (pn-append-trail arg0 (lx/tok-lead t1) nil)))
-               (vec (rev-args-fast (cons arg1 items)) (lx/tok-line t1) (fx+ (lx/tok-col t1) (fx- (lx/tok-end t1) (lx/tok-start t1)))
-                    (lx/tok-trail t1) (pt/ps-next ps1) acc1)))
-            (t (pt/p-fail ps1 (if (eq stop 'rparen) "expected ',' or ')' in argument list" "expected ',' or ']' in vector"))))))))
+               (items-out (cond ((null c-lead) items)
+                                ((not (null items)) (cons (pn-append-trail (car items) c-lead nil) (cdr items)))
+                                (t (list (pl/p-cmt c-lead el0 (lx/tok-col tok)))))))
+          (values nil (rev-args-fast items-out) el0 ec1 (lx/tok-trail tok) (ps-adv-d ps 1 ret-d) acc))
+        (let* ((t1p (pt/ps-peek1-tok ps)) (k1p (lx/tok-kind t1p))
+               (fast-arg
+                 (if (and (fx< (pt/ps-depth ps) 512) (or (eq k1p 'comma) (eq k1p stop)))
+                   (cond
+                     ((eq k0 'ident)
+                      (let ((nm (lx/tok-text tok)))
+                        (if (special-call-ident-p nm) nil
+                          (let ((l0 (lx/tok-line tok)) (c0 (lx/tok-col tok)))
+                            (pl/env-fast-bare-ident env (sx/sym-ascii-fold nm) l0 c0
+                                                    (fx+ c0 (fx- (lx/tok-end tok) (lx/tok-start tok)))
+                                                    (lx/tok-lead tok) (lx/tok-trail tok))))))
+                     ((or (eq k0 'int) (eq k0 'float))
+                      (let ((l0 (lx/tok-line tok)) (c0 (lx/tok-col tok)))
+                        (pl/p-atom (lx/tok-text tok) l0 c0 l0 (fx+ c0 (fx- (lx/tok-end tok) (lx/tok-start tok)))
+                                   "" "" (lx/tok-lead tok) (lx/tok-trail tok))))
+                     (t nil))
+                   nil)))
+          (if fast-arg
+            (if (eq k1p stop)
+              (let* ((ld1 (lx/tok-lead t1p)) (arg1 (if (null ld1) fast-arg (pn-append-trail fast-arg ld1 nil))))
+                (values nil (rev-args-fast (cons arg1 items)) (lx/tok-line t1p)
+                        (fx+ (lx/tok-col t1p) (fx- (lx/tok-end t1p) (lx/tok-start t1p))) (lx/tok-trail t1p)
+                        (ps-adv-d ps 2 ret-d) acc))
+              (let* ((ld1 (lx/tok-lead t1p)) (tr1 (lx/tok-trail t1p))
+                     (arg1 (if (and (null ld1) (null tr1)) fast-arg (pn-append-trail fast-arg ld1 tr1)))
+                     (ps2 (pt/ps-skip2 ps)))
+                (parse-arg-list ps2 env acc stop ret-d (cons arg1 items))))
+            (let ((r (parse-expr ps env acc nil)))
+              (if (err-p r) (values r nil 0 0 nil ps acc)
+                (let* ((arg0 (vec-ref r 0)) (ps1 (vec-ref r 1)) (acc1 (vec-ref r 2))
+                       (t1 (pt/ps-cur ps1)) (k1 (lx/tok-kind t1)))
+                  (cond
+                    ((eq k1 'comma)
+                     (let* ((ld1 (lx/tok-lead t1)) (tr1 (lx/tok-trail t1))
+                            (arg1 (if (and (null ld1) (null tr1)) arg0 (pn-append-trail arg0 ld1 tr1))))
+                       (parse-arg-list (pt/ps-next ps1) env acc1 stop ret-d (cons arg1 items))))
+                    ((eq k1 stop)
+                     (let* ((ld1 (lx/tok-lead t1)) (arg1 (if (null ld1) arg0 (pn-append-trail arg0 ld1 nil))))
+                       (values nil (rev-args-fast (cons arg1 items)) (lx/tok-line t1)
+                               (fx+ (lx/tok-col t1) (fx- (lx/tok-end t1) (lx/tok-start t1))) (lx/tok-trail t1)
+                               (ps-adv-d ps1 1 ret-d) acc1)))
+                    (t (values (pt/p-fail ps1 (if (eq stop 'rparen) "expected ',' or ')' in argument list" "expected ',' or ']' in vector"))
+                               nil 0 0 nil ps1 acc1)))))))))))
 
   ;; Parses PipeCallee after '|>': [alias::]ident or [alias::]ident(args...), rejecting dotted chains and quote forms.
   (def- parse-pipe-rhs ((lhs any) (ps any) (env any) (acc any)) -> any
@@ -612,11 +620,12 @@
             ((eq (pt/ps-kind ps1) 'dot)
              (pt/p-fail ps1 "pipe RHS must be a plain or module-qualified function name, not a dotted expression"))
             ((eq (pt/ps-kind ps1) 'lparen)
-             (p-let* ((:try ra (parse-arg-list (pt/ps-next ps1) env acc1 'rparen nil))
-                      (pn (make-call-or-funcall is-shad-fut callee (cons lhs1 (at ra 0))
-                                                sl0 sc0 (at ra 1) (at ra 2) lead (at ra 3)))
-                      (:try _dc (check-composed-depth pn ps1)))
-               (vec pn (at ra 4) (at ra 5))))
+             (bind ((err any) (args (list any)) (al1 i64) (ac1 i64) (atrail any) (ps-a pt/ParseState) (acc2 any))
+                   (parse-arg-list (pt/ps-next ps1) env acc1 'rparen -1 nil)
+               (if err err
+                 (p-let* ((pn (make-call-or-funcall is-shad-fut callee (cons lhs1 args) sl0 sc0 al1 ac1 lead atrail))
+                          (:try _dc (check-composed-depth pn ps1)))
+                   (vec pn ps-a acc2)))))
             (t
              (p-let* ((pn (make-call-or-funcall is-shad-fut callee (list lhs1)
                                                 sl0 sc0 ql1 qc1 lead qtrail))
@@ -660,14 +669,15 @@
                               (:try _nl (if (pl/env-lookup-loop env fnm)
                                           (pt/p-fail-at fl0 fc0 (cat "loop binder '" fld "' cannot be called via method syntax"))
                                           nil))
-                              (acc1 (pl/env-note-use env fnm acc))
-                              (:try ra (parse-arg-list (pt/ps-next ps1) env acc1 'rparen nil))
-                              (is-shad-fut (and (equal fnm "future") (not (null (pl/env-lookup-local env "future")))))
-                              (head (pl/p-sym fld fl0 fc0 fl1 fc1 (if is-shad-fut "U" "C") fnm nil nil))
-                              (pn (make-call-or-funcall is-shad-fut head (cons lhs1 (at ra 0))
-                                                        sl0 sc0 (at ra 1) (at ra 2) lead (at ra 3)))
-                              (:try _dc (check-composed-depth pn ps1)))
-                       (parse-postfix-loop pn nil (pt/ps-with-depth (at ra 4) d) env (at ra 5) nd))
+                              (acc1 (pl/env-note-use env fnm acc)))
+                       (bind ((err any) (args (list any)) (al1 i64) (ac1 i64) (atrail any) (ps-a pt/ParseState) (acc2 any))
+                             (parse-arg-list (pt/ps-next ps1) env acc1 'rparen d nil)
+                         (if err err
+                           (p-let* ((is-shad-fut (and (equal fnm "future") (not (null (pl/env-lookup-local env "future")))))
+                                    (head (pl/p-sym fld fl0 fc0 fl1 fc1 (if is-shad-fut "U" "C") fnm nil nil))
+                                    (pn (make-call-or-funcall is-shad-fut head (cons lhs1 args) sl0 sc0 al1 ac1 lead atrail))
+                                    (:try _dc (check-composed-depth pn ps1)))
+                             (parse-postfix-loop pn nil ps-a env acc2 nd)))))
                      (p-let* ((kw (pl/p-quote (pl/p-sym (cat ":" fld) fl0 fc0 fl1 fc1 "" "" nil nil)
                                               fl0 fc0 fl1 fc1 "" "" nil nil))
                               (pn (pl/p-list (list (pl/p-atom "get" fl0 fc0 fl1 fc1 "" "" nil nil) lhs1 kw)
@@ -708,18 +718,16 @@
                           (is-fut-atom (and (eq (at lhs 0) 'atom) (equal (at lhs 6) "U") (equal (at lhs 7) "future")))
                           (fut-local (and is-fut-atom (not (null (pl/env-lookup-local env "future")))))
                           (is-future (and is-fut-atom (not fut-local)))
-                          (arg-env (if is-future (pl/env-with-effs env nil) env))
-                          (:try ra (parse-arg-list ps-in arg-env acc 'rparen nil))
-                          (sl0 (pn-l0 lhs))
-                          (sc0 (pn-c0 lhs))
-                          (lead (pn-lead lhs))
-                          (pn (if fut-local
-                                (make-call-or-funcall t (pn-strip-lead lhs) (at ra 0)
-                                                      sl0 sc0 (at ra 1) (at ra 2) lead (at ra 3))
-                                (pl/p-list (cons (upgrade-call-head lhs) (at ra 0))
-                                           sl0 sc0 (at ra 1) (at ra 2) "" "" lead (at ra 3))))
-                          (:try _dc (check-composed-depth pn (at ra 4))))
-                   (parse-postfix-loop pn nil (pt/ps-with-depth (at ra 4) d) env (at ra 5) nd)))
+                          (arg-env (if is-future (pl/env-with-effs env nil) env)))
+                   (bind ((err any) (args (list any)) (al1 i64) (ac1 i64) (atrail any) (ps-a pt/ParseState) (acc1 any))
+                         (parse-arg-list ps-in arg-env acc 'rparen d nil)
+                     (if err err
+                       (p-let* ((sl0 (pn-l0 lhs)) (sc0 (pn-c0 lhs)) (lead (pn-lead lhs))
+                                (pn (if fut-local
+                                      (make-call-or-funcall t (pn-strip-lead lhs) args sl0 sc0 al1 ac1 lead atrail)
+                                      (pl/p-list (cons (upgrade-call-head lhs) args) sl0 sc0 al1 ac1 "" "" lead atrail)))
+                                (:try _dc (check-composed-depth pn ps-a)))
+                         (parse-postfix-loop pn nil ps-a env acc1 nd))))))
                 ((eq k 'pipe-gt)
                  (p-let* ((:try _ok (check-nontail-lcall env lhs-lc (lx/tok-line tok) (lx/tok-col tok)))
                           (:try rp (parse-pipe-rhs lhs ps-in env acc)))
@@ -815,43 +823,45 @@
              (vec (reverse items1) env1 acc1 ps-end)))
           (t (pt/p-fail ps-sep "expected ',' or '|' in lambda parameter list"))))))
 
-  ;; Parses a lambda expression |params| [-> RetType] body.
-  (def- parse-lambda ((ps any) (env any) (acc any)) -> any
-    (p-let* ((l0 (pt/ps-line ps))
-             (c0 (pt/ps-col ps))
-             (lead (pt/ps-lead ps))
-             (:try ps0 (pt/ps-split-lambda-bar ps))
-             (:try rp (parse-lambda-params ps0 env acc nil))
-             (params (at rp 0))
-             (env1 (at rp 1))
-             (acc1 (at rp 2))
-             (ps1 (at rp 3))
-             (plist (pl/p-list params l0 c0 (pt/ps-line ps1) (pt/ps-col ps1) "" "" nil nil)))
-      (cond
-        ((eq (pt/ps-kind ps1) 'arrow)
-         (p-let* ((:try rt (pt/parse-type (pt/ps-next ps1) (make-expr-cb env1) nil))
-                  (:try acc2 (check-loop-ann ps1 env1 acc1 (at rt 1) l0 c0))
-                  (ps2 (at rt 2)))
-           (if (not (eq (pt/ps-kind ps2) 'lbrace))
-             (pt/p-fail ps2 "lambda with explicit '-> RetType' requires a '{ ... }' block body")
-             (p-let* ((:try rb (parse-body-items ps2 env1 acc2 nil))
-                      (items (cons (pl/p-atom "lambda" l0 c0 l0 (fx+ c0 1) "" "" nil nil)
-                                   (cons plist
-                                         (cons (pl/p-atom "->" l0 c0 l0 (fx+ c0 2) "" "" nil nil)
-                                               (cons (pl/p-emit (at rt 0)) (at rb 0)))))))
+  ;; Parses a lambda expression |params| [-> RetType] body (bumps depth across body for MAX_DEPTH=512).
+  (def- parse-lambda ((ps pt/ParseState) (env any) (acc any)) -> any
+    (let ((d (pt/ps-depth ps)))
+      (if (fx>= d 512) (pt/p-fail ps "nesting depth exceeds maximum (512)")
+        (p-let* ((l0 (pt/ps-line ps))
+                 (c0 (pt/ps-col ps))
+                 (lead (pt/ps-lead ps))
+                 (:try ps0 (pt/ps-split-lambda-bar (pt/ps-with-depth ps (fx+ d 1))))
+                 (:try rp (parse-lambda-params ps0 env acc nil))
+                 (params (at rp 0))
+                 (env1 (at rp 1))
+                 (acc1 (at rp 2))
+                 (ps1 (at rp 3))
+                 (plist (pl/p-list params l0 c0 (pt/ps-line ps1) (pt/ps-col ps1) "" "" nil nil)))
+          (cond
+            ((eq (pt/ps-kind ps1) 'arrow)
+             (p-let* ((:try rt (pt/parse-type (pt/ps-next ps1) (make-expr-cb env1) nil))
+                      (:try acc2 (check-loop-ann ps1 env1 acc1 (at rt 1) l0 c0))
+                      (ps2 (at rt 2)))
+               (if (not (eq (pt/ps-kind ps2) 'lbrace))
+                 (pt/p-fail ps2 "lambda with explicit '-> RetType' requires a '{ ... }' block body")
+                 (p-let* ((:try rb (parse-body-items ps2 env1 acc2 nil))
+                          (items (cons (pl/p-atom "lambda" l0 c0 l0 (fx+ c0 1) "" "" nil nil)
+                                       (cons plist
+                                             (cons (pl/p-atom "->" l0 c0 l0 (fx+ c0 2) "" "" nil nil)
+                                                   (cons (pl/p-emit (at rt 0)) (at rb 0)))))))
+                   (vec (pl/p-form 'lambda-form nil items l0 c0 (at rb 1) (at rb 2) "" "" lead (at rb 3))
+                        (pt/ps-with-depth (at rb 4) d) (at rb 5))))))
+            ((eq (pt/ps-kind ps1) 'lbrace)
+             (p-let* ((:try rb (parse-body-items ps1 env1 acc1 nil))
+                      (items (cons (pl/p-atom "lambda" l0 c0 l0 (fx+ c0 1) "" "" nil nil) (cons plist (at rb 0)))))
                (vec (pl/p-form 'lambda-form nil items l0 c0 (at rb 1) (at rb 2) "" "" lead (at rb 3))
-                    (at rb 4) (at rb 5))))))
-        ((eq (pt/ps-kind ps1) 'lbrace)
-         (p-let* ((:try rb (parse-body-items ps1 env1 acc1 nil))
-                  (items (cons (pl/p-atom "lambda" l0 c0 l0 (fx+ c0 1) "" "" nil nil) (cons plist (at rb 0)))))
-           (vec (pl/p-form 'lambda-form nil items l0 c0 (at rb 1) (at rb 2) "" "" lead (at rb 3))
-                (at rb 4) (at rb 5))))
-        (t
-         (p-let* ((:try re (parse-expr ps1 env1 acc1 nil))
-                  (elc (pn-end-lc (at re 0))))
-           (vec (pl/p-form 'lambda-form nil (list (pl/p-atom "lambda" l0 c0 l0 (fx+ c0 1) "" "" nil nil) plist (at re 0))
-                           l0 c0 (at elc 0) (at elc 1) "" "" lead nil)
-                (at re 1) (at re 2)))))))
+                    (pt/ps-with-depth (at rb 4) d) (at rb 5))))
+            (t
+             (p-let* ((:try re (parse-expr ps1 env1 acc1 nil))
+                      (pn (at re 0)))
+               (vec (pl/p-form 'lambda-form nil (list (pl/p-atom "lambda" l0 c0 l0 (fx+ c0 1) "" "" nil nil) plist pn)
+                               l0 c0 (pn-l1 pn) (pn-c1 pn) "" "" lead nil)
+                    (pt/ps-with-depth (at re 1) d) (at re 2)))))))))
 
   ;; Parses a loop recursive call go(a1, ...) enforcing innermost-only, tail-position, and arity.
   (def- parse-loop-call ((nm str) (fnm str) (lrec any) (l0 i64) (c0 i64) (lead any)
@@ -866,12 +876,14 @@
         ((not tail-p)
          (pt/p-fail-at l0 c0 (cat "loop recursive call '" nm "(...)' must be in tail position")))
         (t
-         (p-let* ((:try ra (parse-arg-list (pt/ps-next ps1) env acc 'rparen nil))
-                  (args (at ra 0)))
-           (if (not (fx= (length args) arity))
-             (pt/p-fail-at l0 c0 (cat "loop '" nm "' expects " (str arity) " argument(s), got " (str (length args))))
-             (vec (pl/p-lcall fnm args l0 c0 (at ra 1) (at ra 2) lead (at ra 3))
-                  (at ra 4) (pl/acc-inc-lcall (at ra 5)))))))))
+         (bind ((err any) (args (list any)) (al1 i64) (ac1 i64) (atrail any) (ps-a pt/ParseState) (acc1 any))
+           (parse-arg-list (pt/ps-next ps1) env acc 'rparen -1 nil)
+           (cond
+             (err err)
+             ((not (fx= (length args) arity))
+              (pt/p-fail-at l0 c0 (cat "loop '" nm "' expects " (str arity) " argument(s), got " (str (length args)))))
+             (t
+              (vec (pl/p-lcall fnm args l0 c0 al1 ac1 lead atrail) ps-a (pl/acc-inc-lcall acc1)))))))))
 
   ;; Resolves an identifier or qualified name in expression position; bare 'ident uses single-tok read + env-fast-bare-ident.
   (def- parse-ident-expr ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
@@ -934,6 +946,10 @@
                       (acc1 (pl/env-note-use env fnm acc)))
                (vec (pl/p-sym-folded fnm l0 c0 l1 c1 "U" fnm lead trail) ps1 acc1))))))))
 
+  ;; Restores depth `d` on a non-error `#(pnode ps1 acc1)` result from a cold keyword form.
+  (def- restore-d ((d i64) (r any)) -> any
+    (if (err-p r) r (vec (vec-ref r 0) (pt/ps-with-depth (vec-ref r 1) d) (vec-ref r 2))))
+
   ;; Dispatches an 'ident primary expression by first byte in O(1), avoiding 18 sequential keyword comparisons.
   (def- parse-ident-primary ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
     (let* ((s (pt/ps-text ps))
@@ -941,8 +957,8 @@
       (case b0
         (105 (cond
                ((equal s "if") (parse-if ps env acc tail-p))
-               ((equal s "if_some") (parse-if-some ps env acc tail-p))
-               ((equal s "if_match") (parse-if-match ps env acc tail-p))
+               ((equal s "if_some") (let ((d (pt/ps-depth ps))) (restore-d d (parse-if-some (pt/ps-with-depth ps (fx+ d 1)) env acc tail-p))))
+               ((equal s "if_match") (let ((d (pt/ps-depth ps))) (restore-d d (parse-if-match (pt/ps-with-depth ps (fx+ d 1)) env acc tail-p))))
                (t (parse-ident-expr ps env acc tail-p))))
         (116 (if (equal s "true")
                (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (c1 (pt/ps-end-col ps)))
@@ -963,19 +979,21 @@
         (99 (cond
               ((equal s "cond") (parse-cond ps env acc tail-p))
               ((equal s "case") (parse-case ps env acc tail-p))
-              ((equal s "catch_return") (parse-scoped-block ps env acc "catch-return"))
+              ((equal s "catch_return") (let ((d (pt/ps-depth ps))) (restore-d d (parse-scoped-block (pt/ps-with-depth ps (fx+ d 1)) env acc "catch-return"))))
               (t (parse-ident-expr ps env acc tail-p))))
         (109 (if (equal s "match") (parse-match ps env acc tail-p) (parse-ident-expr ps env acc tail-p)))
         (108 (cond
-               ((equal s "loop") (parse-loop ps env acc))
-               ((equal s "let_par") (parse-par-bind ps env acc "let" tail-p))
+               ((equal s "loop") (let ((d (pt/ps-depth ps))) (restore-d d (parse-loop (pt/ps-with-depth ps (fx+ d 1)) env acc))))
+               ((equal s "let_par") (let ((d (pt/ps-depth ps))) (restore-d d (parse-par-bind (pt/ps-with-depth ps (fx+ d 1)) env acc "let" tail-p))))
                (t (parse-ident-expr ps env acc tail-p))))
         (100 (if (equal s "do") (parse-do ps env acc tail-p) (parse-ident-expr ps env acc tail-p)))
-        (112 (if (equal s "par_let") (parse-par-bind ps env acc "par-let" nil) (parse-ident-expr ps env acc tail-p)))
+        (112 (if (equal s "par_let")
+               (let ((d (pt/ps-depth ps))) (restore-d d (parse-par-bind (pt/ps-with-depth ps (fx+ d 1)) env acc "par-let" nil)))
+               (parse-ident-expr ps env acc tail-p)))
         (119 (cond
-               ((equal s "when_some") (parse-when-some ps env acc))
-               ((equal s "when_match") (parse-when-match ps env acc))
-               ((equal s "with_arena") (parse-scoped-block ps env acc "with-arena"))
+               ((equal s "when_some") (let ((d (pt/ps-depth ps))) (restore-d d (parse-when-some (pt/ps-with-depth ps (fx+ d 1)) env acc))))
+               ((equal s "when_match") (let ((d (pt/ps-depth ps))) (restore-d d (parse-when-match (pt/ps-with-depth ps (fx+ d 1)) env acc))))
+               ((equal s "with_arena") (let ((d (pt/ps-depth ps))) (restore-d d (parse-scoped-block (pt/ps-with-depth ps (fx+ d 1)) env acc "with-arena"))))
                (t (parse-ident-expr ps env acc tail-p))))
         (115 (if (equal s "sexp")
                (if (fx> (pl/env-loop-depth env) 0)
@@ -999,17 +1017,20 @@
            (vec (pl/p-atom (lx/tok-text tok) l0 c0 l0 c1 "" "" (lx/tok-lead tok) (lx/tok-trail tok))
                 (pt/ps-next ps) acc)))
         ((eq k 'lparen)
-         (let ((lead (lx/tok-lead tok)))
-           (p-let* ((:try re (parse-expr (pt/ps-next ps) env acc tail-p))
+         (let ((d (pt/ps-depth ps)) (lead (lx/tok-lead tok)))
+           (p-let* ((:try re (parse-expr (pt/ps-next-with-depth ps (fx+ d 1)) env acc tail-p))
                     (ps-rp (at re 1))
                     (rp-lead (pt/ps-lead ps-rp))
-                    (:try ps1 (pt/ps-expect ps-rp 'rparen "expected ')' after grouped expression"))
+                    (:try ps1 (if (eq (pt/ps-kind ps-rp) 'rparen)
+                                (pt/ps-next-with-depth ps-rp d)
+                                (pt/p-fail ps-rp "expected ')' after grouped expression")))
                     (pn (pn-append-trail (pn-prepend-lead (at re 0) lead nil) rp-lead nil)))
              (vec pn ps1 (at re 2)))))
         ((eq k 'lbrace) (parse-single-slot-block ps env acc tail-p))
         ((eq k 'str)
-         (let ((l0 (lx/tok-line tok)) (c0 (lx/tok-col tok)) (elc (pt/tok-end-lc ps)))
-           (vec (pl/p-atom (pt/encode-aln-str (lx/tok-text tok)) l0 c0 (at elc 0) (at elc 1) "" "" (lx/tok-lead tok) (lx/tok-trail tok))
+         (bind ((l1 i64) (c1 i64)) (pt/tok-end-lc-mv ps)
+           (vec (pl/p-atom (sx/encode-aln-str (lx/tok-text tok)) (lx/tok-line tok) (lx/tok-col tok)
+                           l1 c1 "" "" (lx/tok-lead tok) (lx/tok-trail tok))
                 (pt/ps-next ps) acc)))
         ((eq k 'kw)
          (let* ((l0 (lx/tok-line tok))
@@ -1027,20 +1048,22 @@
         ((or (eq k 'pipe) (eq k 'or-or))
          (parse-lambda ps env acc))
         ((eq k 'lbrack)
-         (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (elc (pt/tok-end-lc ps)) (lead (pt/ps-lead ps)))
-           (p-let* ((:try ra (parse-arg-list (pt/ps-next ps) env acc 'rbrack nil)))
-             (vec (pl/p-list (cons (pl/p-atom "vec" l0 c0 (at elc 0) (at elc 1) "" "" nil nil) (at ra 0))
-                             l0 c0 (at ra 1) (at ra 2) "" "" lead (at ra 3))
-                  (at ra 4) (at ra 5)))))
+         (let ((d (pt/ps-depth ps)) (l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (elc (pt/tok-end-lc ps)) (lead (pt/ps-lead ps)))
+           (bind ((err any) (args (list any)) (al1 i64) (ac1 i64) (atrail any) (ps-a pt/ParseState) (acc1 any))
+                 (parse-arg-list (pt/ps-next-with-depth ps (fx+ d 1)) env acc 'rbrack d nil)
+             (if err err
+               (vec (pl/p-list (cons (pl/p-atom "vec" l0 c0 (at elc 0) (at elc 1) "" "" nil nil) args)
+                               l0 c0 al1 ac1 "" "" lead atrail)
+                    ps-a acc1)))))
         ((eq k 'hash-lbrack)
          (p-let* ((:try rd (pt/parse-datum ps)))
            (vec (pl/p-emit (at rd 0)) (at rd 1) acc)))
         ((eq k 'hash-lbrace)
-         (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (elc (pt/tok-end-lc ps)) (lead (pt/ps-lead ps)))
-           (p-let* ((:try rm (parse-map-lit-loop (pt/ps-next ps) env acc (map) nil)))
+         (let ((d (pt/ps-depth ps)) (l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (elc (pt/tok-end-lc ps)) (lead (pt/ps-lead ps)))
+           (p-let* ((:try rm (parse-map-lit-loop (pt/ps-next-with-depth ps (fx+ d 1)) env acc (map) nil)))
              (vec (pl/p-list (cons (pl/p-atom "map" l0 c0 (vec-ref elc 0) (vec-ref elc 1) "" "" nil nil) (vec-ref rm 0))
                              l0 c0 (vec-ref rm 1) (vec-ref rm 2) "" "" lead (vec-ref rm 3))
-                  (vec-ref rm 4) (vec-ref rm 5)))))
+                  (pt/ps-with-depth (vec-ref rm 4) d) (vec-ref rm 5)))))
         (t (pt/p-fail ps (cat "unexpected token '" (pt/ps-text ps) "' in expression"))))))
 
   ;; ---- Control-Flow & Block-Like Forms ----
@@ -1089,25 +1112,24 @@
                (l0 (lx/tok-line tok))
                (c0 (lx/tok-col tok))
                (lead (lx/tok-lead tok)))
-          (p-let* ((:try rc (parse-expr (pt/ps-next ps) env acc nil))
-                   (:try rt (parse-single-slot-block (vec-ref rc 1) env (vec-ref rc 2) tail-p))
+          (p-let* ((:try rc (parse-expr (pt/ps-next-with-depth ps (fx+ d 1)) env acc nil))
+                   (:try rt (parse-single-slot-block (pt/ps-with-depth (vec-ref rc 1) d) env (vec-ref rc 2) tail-p))
                    (ps1 (vec-ref rt 1))
                    (acc1 (vec-ref rt 2)))
             (if (pt/ps-is-kw ps1 "else")
               (p-let* ((ps2 (pt/ps-next ps1))
                        (:try re (if (pt/ps-is-kw ps2 "if")
-                                  (p-let* ((:try ri (parse-if (pt/ps-with-depth ps2 (fx+ d 1)) env acc1 tail-p)))
-                                    (vec (vec-ref ri 0) (pt/ps-with-depth (vec-ref ri 1) d) (vec-ref ri 2)))
+                                  (parse-if (pt/ps-with-depth ps2 (fx+ d 1)) env acc1 tail-p)
                                   (parse-single-slot-block ps2 env acc1 tail-p)))
-                       (elc (pn-end-lc (vec-ref re 0))))
+                       (repn (vec-ref re 0)))
                 (vec (pl/p-list (list (pl/p-atom "if" l0 c0 l0 (fx+ c0 2) "" "" nil nil)
-                                      (vec-ref rc 0) (vec-ref rt 0) (vec-ref re 0))
-                                l0 c0 (vec-ref elc 0) (vec-ref elc 1) "" "" lead nil)
-                     (vec-ref re 1) (vec-ref re 2)))
-              (let ((elc (pn-end-lc (vec-ref rt 0))))
+                                      (vec-ref rc 0) (vec-ref rt 0) repn)
+                                l0 c0 (pn-l1 repn) (pn-c1 repn) "" "" lead nil)
+                     (pt/ps-with-depth (vec-ref re 1) d) (vec-ref re 2)))
+              (let ((rtpn (vec-ref rt 0)))
                 (vec (pl/p-list (list (pl/p-atom "if" l0 c0 l0 (fx+ c0 2) "" "" nil nil)
-                                      (vec-ref rc 0) (vec-ref rt 0))
-                                l0 c0 (at elc 0) (at elc 1) "" "" lead nil)
+                                      (vec-ref rc 0) rtpn)
+                                l0 c0 (pn-l1 rtpn) (pn-c1 rtpn) "" "" lead nil)
                      ps1 acc1))))))))
 
   ;; Parses an arm body after '=>': either { body... } or a single expression, returning #(items single-pn l1 c1 ps1 acc1).
@@ -1122,9 +1144,8 @@
                (single (items->single-slot items l0 c0 el1 ec1 nil (at rb 3))))
         (vec items single el1 ec1 (at rb 4) (at rb 5)))
       (p-let* ((:try re (parse-expr ps env acc tail-p))
-               (pn (at re 0))
-               (elc (pn-end-lc pn)))
-        (vec (list pn) pn (at elc 0) (at elc 1) (at re 1) (at re 2)))))
+               (pn (at re 0)))
+        (vec (list pn) pn (pn-l1 pn) (pn-c1 pn) (at re 1) (at re 2)))))
 
   ;; Consumes optional ',' between match/cond/case arms and stops at '}'.
   (def- parse-arm-sep ((ps any)) -> any
@@ -1203,27 +1224,31 @@
             (lower-cond-clauses (cdr arms) (cons cl acc)))))))
 
   ;; Parses cond { c1 => b1, ... }.
-  (def- parse-cond ((ps any) (env any) (acc any) (tail-p bool)) -> any
-    (p-let* ((l0 (pt/ps-line ps))
-             (c0 (pt/ps-col ps))
-             (lead (pt/ps-lead ps))
-             (:try ps1 (pt/ps-expect (pt/ps-next ps) 'lbrace "expected '{' after 'cond'"))
-             (:try ra (parse-cond-arms ps1 env acc tail-p nil nil))
-             (arms (at ra 0))
-             (has-us (at ra 1)))
-      (cond
-        ((null arms) (pt/p-fail-at l0 c0 "cond requires at least one arm"))
-        ((and has-us (fx> (fx+ (pt/ps-depth ps) (length arms)) 512))
-         (pt/p-fail-at l0 c0 "nesting depth exceeds maximum (512)"))
-        (has-us
-         (p-let* ((pn (lower-cond-underscore arms l0 c0 (at ra 2) (at ra 3) lead (at ra 4)))
-                  (:try _dc (check-composed-depth pn ps)))
-           (vec pn (at ra 5) (at ra 6))))
-        (t
-         (vec (pl/p-form 'cond-form nil
-                         (cons (pl/p-atom "cond" l0 c0 l0 (fx+ c0 4) "" "" nil nil) (lower-cond-clauses arms nil))
-                         l0 c0 (at ra 2) (at ra 3) "" "" lead (at ra 4))
-              (at ra 5) (at ra 6))))))
+  (def- parse-cond ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
+    (let ((d (pt/ps-depth ps)))
+      (p-let* ((l0 (pt/ps-line ps))
+               (c0 (pt/ps-col ps))
+               (lead (pt/ps-lead ps))
+               (:try ps1 (if (eq (pt/ps-peek-kind ps 1) 'lbrace)
+                           (pt/ps-skip2-with-depth ps (fx+ d 1))
+                           (pt/p-fail (pt/ps-next ps) "expected '{' after 'cond'")))
+               (:try ra (parse-cond-arms ps1 env acc tail-p nil nil))
+               (arms (at ra 0))
+               (has-us (at ra 1))
+               (ps-out (pt/ps-with-depth (at ra 5) d)))
+        (cond
+          ((null arms) (pt/p-fail-at l0 c0 "cond requires at least one arm"))
+          ((and has-us (fx> (fx+ d (length arms)) 512))
+           (pt/p-fail-at l0 c0 "nesting depth exceeds maximum (512)"))
+          (has-us
+           (p-let* ((pn (lower-cond-underscore arms l0 c0 (at ra 2) (at ra 3) lead (at ra 4)))
+                    (:try _dc (check-composed-depth pn ps)))
+             (vec pn ps-out (at ra 6))))
+          (t
+           (vec (pl/p-form 'cond-form nil
+                           (cons (pl/p-atom "cond" l0 c0 l0 (fx+ c0 4) "" "" nil nil) (lower-cond-clauses arms nil))
+                           l0 c0 (at ra 2) (at ra 3) "" "" lead (at ra 4))
+                ps-out (at ra 6)))))))
 
   ;; Parses case arms inside { KeySpec => body, ... }.
   (def- parse-case-arms ((ps any) (env any) (acc any) (tail-p bool) (arms (list any)) (saw-else bool)) -> any
@@ -1242,17 +1267,15 @@
          (parse-case-arms (parse-arm-sep (at rb 4)) env (at rb 5) tail-p (cons clause arms) (at rk 1))))))
 
   ;; Parses case expr { KeySpec => body, ... }.
-  (def- parse-case ((ps any) (env any) (acc any) (tail-p bool)) -> any
-    (p-let* ((l0 (pt/ps-line ps))
-             (c0 (pt/ps-col ps))
-             (lead (pt/ps-lead ps))
-             (:try re (parse-expr (pt/ps-next ps) env acc nil))
-             (:try ps1 (pt/ps-expect (at re 1) 'lbrace "expected '{' after case scrutinee"))
-             (:try ra (parse-case-arms ps1 env (at re 2) tail-p nil nil)))
-      (vec (pl/p-list (cons (pl/p-atom "case" l0 c0 l0 (fx+ c0 4) "" "" nil nil)
-                            (cons (at re 0) (at ra 0)))
-                      l0 c0 (at ra 1) (at ra 2) "" "" lead (at ra 3))
-           (at ra 4) (at ra 5))))
+  (def- parse-case ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
+    (let ((d (pt/ps-depth ps)))
+      (p-let* ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (lead (pt/ps-lead ps))
+               (:try re (parse-expr (pt/ps-next-with-depth ps (fx+ d 1)) env acc nil))
+               (:try ps1 (pt/ps-expect (at re 1) 'lbrace "expected '{' after case scrutinee"))
+               (:try ra (parse-case-arms ps1 env (at re 2) tail-p nil nil)))
+        (vec (pl/p-list (cons (pl/p-atom "case" l0 c0 l0 (fx+ c0 4) "" "" nil nil) (cons (at re 0) (at ra 0)))
+                        l0 c0 (at ra 1) (at ra 2) "" "" lead (at ra 3))
+             (pt/ps-with-depth (at ra 4) d) (at ra 5)))))
 
   ;; Parses match arms inside { Pat [if guard] => body, ... } attaching parser-supplied normalized binder lists.
   (def- parse-match-arms ((ps any) (env any) (acc any) (tail-p bool) (arms (list any))) -> any
@@ -1298,18 +1321,16 @@
                 (parse-match-arms (parse-arm-sep (at rb 4)) env (at rb 5) tail-p (cons cl arms)))))))))
 
   ;; Parses match expr { Pat [if guard] => body, ... }.
-  (def- parse-match ((ps any) (env any) (acc any) (tail-p bool)) -> any
-    (p-let* ((l0 (pt/ps-line ps))
-             (c0 (pt/ps-col ps))
-             (lead (pt/ps-lead ps))
-             (:try re (parse-expr (pt/ps-next ps) env acc nil))
-             (:try ps1 (pt/ps-expect (at re 1) 'lbrace "expected '{' after match scrutinee"))
-             (:try ra (parse-match-arms ps1 env (at re 2) tail-p nil)))
-      (vec (pl/p-form 'match-form nil
-                      (cons (pl/p-atom "match" l0 c0 l0 (fx+ c0 5) "" "" nil nil)
-                            (cons (at re 0) (at ra 0)))
-                      l0 c0 (at ra 1) (at ra 2) "" "" lead (at ra 3))
-           (at ra 4) (at ra 5))))
+  (def- parse-match ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
+    (let ((d (pt/ps-depth ps)))
+      (p-let* ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (lead (pt/ps-lead ps))
+               (:try re (parse-expr (pt/ps-next-with-depth ps (fx+ d 1)) env acc nil))
+               (:try ps1 (pt/ps-expect (at re 1) 'lbrace "expected '{' after match scrutinee"))
+               (:try ra (parse-match-arms ps1 env (at re 2) tail-p nil)))
+        (vec (pl/p-form 'match-form nil
+                        (cons (pl/p-atom "match" l0 c0 l0 (fx+ c0 5) "" "" nil nil) (cons (at re 0) (at ra 0)))
+                        l0 c0 (at ra 1) (at ra 2) "" "" lead (at ra 3))
+             (pt/ps-with-depth (at ra 4) d) (at ra 5)))))
 
   ;; Parses if_some x = e { then } [else { els }].
   (def- parse-if-some ((ps any) (env any) (acc any) (tail-p bool)) -> any
@@ -1324,20 +1345,20 @@
              (acc1 (if (fx> (pl/env-loop-depth env) 0) (pl/acc-add-binder (at re 2) (sx/sym-ascii-fold orig)) (at re 2)))
              (:try rt (parse-single-slot-block (at re 1) env1 acc1 tail-p))
              (bpair (pl/p-list (list (pl/p-sym orig (at ri 2) (at ri 3) (at ri 4) (at ri 5) "" "" nil nil) (at re 0))
-                               (at ri 2) (at ri 3) (at (pn-end-lc (at re 0)) 0) (at (pn-end-lc (at re 0)) 1) "" "" nil nil))
+                               (at ri 2) (at ri 3) (pn-l1 (at re 0)) (pn-c1 (at re 0)) "" "" nil nil))
              (ps2 (at rt 1))
              (acc2 (at rt 2)))
       (if (pt/ps-is-kw ps2 "else")
         (p-let* ((:try rel (parse-single-slot-block (pt/ps-next ps2) env acc2 tail-p))
-                 (elc (pn-end-lc (at rel 0))))
+                 (reln (at rel 0)))
           (vec (pl/p-form 'if-some nil
-                          (list (pl/p-atom "if-some" l0 c0 l0 (fx+ c0 7) "" "" nil nil) bpair (at rt 0) (at rel 0))
-                          l0 c0 (at elc 0) (at elc 1) "" "" lead nil)
+                          (list (pl/p-atom "if-some" l0 c0 l0 (fx+ c0 7) "" "" nil nil) bpair (at rt 0) reln)
+                          l0 c0 (pn-l1 reln) (pn-c1 reln) "" "" lead nil)
                (at rel 1) (at rel 2)))
-        (let ((elc (pn-end-lc (at rt 0))))
+        (let ((rtn (at rt 0)))
           (vec (pl/p-form 'if-some nil
-                          (list (pl/p-atom "if-some" l0 c0 l0 (fx+ c0 7) "" "" nil nil) bpair (at rt 0))
-                          l0 c0 (at elc 0) (at elc 1) "" "" lead nil)
+                          (list (pl/p-atom "if-some" l0 c0 l0 (fx+ c0 7) "" "" nil nil) bpair rtn)
+                          l0 c0 (pn-l1 rtn) (pn-c1 rtn) "" "" lead nil)
                ps2 acc2)))))
 
   ;; Parses when_some x = e { body... }.
@@ -1353,7 +1374,7 @@
              (acc1 (if (fx> (pl/env-loop-depth env) 0) (pl/acc-add-binder (at re 2) (sx/sym-ascii-fold orig)) (at re 2)))
              (:try rb (parse-body-items (at re 1) env1 acc1 nil))
              (bpair (pl/p-list (list (pl/p-sym orig (at ri 2) (at ri 3) (at ri 4) (at ri 5) "" "" nil nil) (at re 0))
-                               (at ri 2) (at ri 3) (at (pn-end-lc (at re 0)) 0) (at (pn-end-lc (at re 0)) 1) "" "" nil nil)))
+                               (at ri 2) (at ri 3) (pn-l1 (at re 0)) (pn-c1 (at re 0)) "" "" nil nil)))
       (vec (pl/p-form 'when-some nil
                       (cons (pl/p-atom "when-some" l0 c0 l0 (fx+ c0 9) "" "" nil nil) (cons bpair (at rb 0)))
                       l0 c0 (at rb 1) (at rb 2) "" "" lead (at rb 3))
@@ -1378,17 +1399,17 @@
              (acc2 (at rt 2)))
       (if (pt/ps-is-kw ps2 "else")
         (p-let* ((:try rel (parse-single-slot-block (pt/ps-next ps2) env acc2 tail-p))
-                 (elc (pn-end-lc (at rel 0))))
+                 (reln (at rel 0)))
           (vec (pl/p-form 'if-match fmeta
                           (list (pl/p-atom "if-match" l0 c0 l0 (fx+ c0 8) "" "" nil nil)
-                                (pl/p-emit pat-en) (at re 0) (at rt 0) (at rel 0))
-                          l0 c0 (at elc 0) (at elc 1) "" "" lead nil)
+                                (pl/p-emit pat-en) (at re 0) (at rt 0) reln)
+                          l0 c0 (pn-l1 reln) (pn-c1 reln) "" "" lead nil)
                (at rel 1) (at rel 2)))
-        (let ((elc (pn-end-lc (at rt 0))))
+        (let ((rtn (at rt 0)))
           (vec (pl/p-form 'if-match fmeta
                           (list (pl/p-atom "if-match" l0 c0 l0 (fx+ c0 8) "" "" nil nil)
-                                (pl/p-emit pat-en) (at re 0) (at rt 0))
-                          l0 c0 (at elc 0) (at elc 1) "" "" lead nil)
+                                (pl/p-emit pat-en) (at re 0) rtn)
+                          l0 c0 (pn-l1 rtn) (pn-c1 rtn) "" "" lead nil)
                ps2 acc2)))))
 
   ;; Parses when_match pat = e { body... } attaching parser-supplied normalized binder list.
@@ -1420,7 +1441,9 @@
         (p-let* ((l0 (pt/ps-line ps))
                  (c0 (pt/ps-col ps))
                  (lead (pt/ps-lead ps))
-                 (:try ps1 (pt/ps-expect (pt/ps-with-depth (pt/ps-next ps) (fx+ d 1)) 'lbrace "expected '{' after 'do'"))
+                 (:try ps1 (if (eq (pt/ps-peek-kind ps 1) 'lbrace)
+                             (pt/ps-skip2-with-depth ps (fx+ d 1))
+                             (pt/p-fail (pt/ps-next ps) "expected '{' after 'do'")))
                  (:try rb (parse-block-stmts ps1 env acc tail-p nil)))
           (vec (pl/p-list (cons (pl/p-atom "progn" l0 c0 l0 (fx+ c0 5) "" "" nil nil) (at rb 0))
                           l0 c0 (at rb 1) (at rb 2) "" "" lead (at rb 3))
@@ -1459,7 +1482,7 @@
                    (st-trail (if (eq (pt/ps-kind ps3) 'semi) (pt/ps-trail ps3) nil))
                    (lhs (pl/p-list (list (pl/p-sym orig l0 c0 l1 c1 "" "" nil nil) (pl/p-emit (at rt 0)))
                                    l0 c0 l1 c1 "" "" nil nil))
-                   (bp (pl/p-list (list lhs (at re 0)) l0 c0 (at (pn-end-lc (at re 0)) 0) (at (pn-end-lc (at re 0)) 1)
+                   (bp (pl/p-list (list lhs (at re 0)) l0 c0 (pn-l1 (at re 0)) (pn-c1 (at re 0))
                                   "N" "" (at ri 6) st-trail))
                    (ie1 (pl/env-bind inner-env orig (at rt 0) (at rt 1) t))
                    (ps4 (if (or (eq (pt/ps-kind ps3) 'comma) (eq (pt/ps-kind ps3) 'semi)) (pt/ps-next ps3) ps3)))
@@ -1469,10 +1492,8 @@
                    (ps3 (at re 1))
                    (st-trail (if (eq (pt/ps-kind ps3) 'semi) (pt/ps-trail ps3) nil))
                    (bp (pl/p-list (list (pl/p-sym orig l0 c0 l1 c1 "" "" nil nil) (at re 0))
-                                  l0 c0 (at (pn-end-lc (at re 0)) 0) (at (pn-end-lc (at re 0)) 1)
-                                  "N" "" (at ri 6) st-trail))
+                                  l0 c0 (pn-l1 (at re 0)) (pn-c1 (at re 0)) "N" "" (at ri 6) st-trail))
                    (ie1 (pl/env-bind inner-env orig nil nil nil))
-                   (ps3 (at re 1))
                    (ps4 (if (or (eq (pt/ps-kind ps3) 'comma) (eq (pt/ps-kind ps3) 'semi)) (pt/ps-next ps3) ps3)))
             (parse-par-bind-list ps4 outer-env ie1 (at re 2) (cons bp binds)))))))
 
@@ -1533,7 +1554,7 @@
                     (lp (pl/p-list (list (pl/p-sym orig l0 c0 l1 c1 "" "" nil nil) (pl/p-emit ten))
                                    l0 c0 l1 c1 "" "" nil nil))
                     (ib (pl/p-list (list (pl/p-sym orig l0 c0 l1 c1 "" "" nil nil) (at re 0))
-                                   l0 c0 (at (pn-end-lc (at re 0)) 0) (at (pn-end-lc (at re 0)) 1) "" "" nil nil))
+                                   l0 c0 (pn-l1 (at re 0)) (pn-c1 (at re 0)) "" "" nil nil))
                     (ir (pl/p-sym orig l0 c0 l1 c1 "U" (sx/sym-ascii-fold orig) nil nil))
                     (ps3 (at re 1))
                     (ps4 (if (eq (pt/ps-kind ps3) 'comma) (pt/ps-next ps3) ps3)))
@@ -1793,7 +1814,9 @@
         (p-let* ((l0 (pt/ps-line ps))
                  (c0 (pt/ps-col ps))
                  (b-lead (if keep-lbrace-lead (pt/ps-lead ps) nil))
-                 (:try ps1 (pt/ps-expect (pt/ps-with-depth ps (fx+ d 1)) 'lbrace "expected '{' to start block"))
+                 (:try ps1 (if (eq (pt/ps-kind ps) 'lbrace)
+                             (pt/ps-next-with-depth ps (fx+ d 1))
+                             (pt/p-fail ps "expected '{' to start block")))
                  (:try rb (parse-block-stmts ps1 env acc tail-p nil))
                  (items0 (ensure-body-expr (at rb 0) l0 c0 (at rb 1) (at rb 2)))
                  (items (if (null b-lead) items0 (cons (pn-prepend-lead (car items0) b-lead nil) (cdr items0)))))

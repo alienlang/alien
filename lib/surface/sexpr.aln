@@ -85,9 +85,10 @@
              (if (or (and (stringp ep)
                           (let ((raw (snoderec-raw s0)) (st (snoderec-tag s0)))
                             (or (and (or (eq st 'sym) (eq st 'int) (eq st 'f64) (eq st 'str))
-                                     (equal raw ep)
                                      (let ((rn (string-length raw)))
-                                       (and (fx> rn 0) (not (and (fx= rn 1) (fx= (byte raw 0) 46))))))
+                                       (and (fx> rn 0) (fx= rn (string-length ep))
+                                            (not (and (fx= rn 1) (fx= (byte raw 0) 46)))
+                                            (or (eq raw ep) (string-eq-at raw 0 ep)))))
                                 (snode-atom-eq-p s0 ep))))
                      (sub-oracle s0 en0 d))
                (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
@@ -417,10 +418,11 @@
         (strbuf-push-byte! sb1 34)
         (push-aln-str! (push-aln-str-esc! sb1 (byte s e)) s (fx+ e 1) n))))
 
-  ;; Encodes s as a stock parse-lisp-compatible .aln double-quoted string literal.
+  ;; Encodes s as a stock parse-lisp-compatible .aln double-quoted string literal (zero-alloc fast path for `""`).
   (def encode-aln-str ((s str)) -> str
-    (let ((n (len s)))
-      (strbuf-to-str (push-aln-str! (strbuf-push-byte! (strbuf-new (fx+ n 2)) 34) s 0 n))))
+    (let ((n (string-length s)))
+      (if (fx= n 0) "\"\""
+        (strbuf-to-str (push-aln-str! (strbuf-push-byte! (strbuf-new (fx+ n 2)) 34) s 0 n)))))
 
   ;; ---- One-Reader-compliant span and comment-preserving S-expression parser ----
 

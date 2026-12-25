@@ -1458,8 +1458,8 @@
   (def- fmt-sb-err ((sb !strbuf) (msg str)) -> !strbuf
     (strbuf-push-str! (strbuf-push-byte! (strbuf-clear! sb) 0) msg))
 
-  ;; Finalizes a single-pass formatted HTTP/1.x message into affine !strbuf (O(1) fast exits for GET-empty & 1-chunk 200 OK).
-  (def- fmt-finish-msg-lex ((st i64) (cl-val i64) (body str) (trailers (list (pair str str))) (sb !strbuf)) -> !strbuf
+  ;; Finalizes a single-pass formatted HTTP/1.x message into affine !strbuf (sb first -> __pwf zero-COW/zero-barrier).
+  (def- fmt-finish-msg-lex ((sb !strbuf) (st i64) (cl-val i64) (body str) (trailers (list (pair str str)))) -> !strbuf
     (let ((fl (fxand st 4095)) (nb (fxshr st 12)) (blen (string-length body)))
       (cond
         ((and (fx= fl 41) (fx= blen 0) (null trailers) (fx<= (fx+ nb 2) 67108864))
@@ -1476,11 +1476,11 @@
                        2573))))
                 ((s2 !strbuf) (strbuf-push-str! s1 body)))
            (strbuf-push-u56! s2 2829086589192717)))
-        (t (fmt-finish-msg-cold st cl-val body trailers sb nb blen)))))
+        (t (fmt-finish-msg-cold sb st cl-val body trailers nb blen)))))
 
   ;; Full RFC 9112 finalizer for HTTP/1.0, fixed CL, auto-CL, multi-chunk, trailers, 1xx/204/304, and validation errors.
-  (def- fmt-finish-msg-cold ((st i64) (cl-val i64) (body str) (trailers (list (pair str str)))
-                             (sb !strbuf) (nb i64) (blen i64)) -> !strbuf
+  (def- fmt-finish-msg-cold ((sb !strbuf) (st i64) (cl-val i64) (body str) (trailers (list (pair str str)))
+                             (nb i64) (blen i64)) -> !strbuf
     (let* ((is-req (not (fx= (fxand st 1) 0))) (is-10 (not (fx= (fxand st 2) 0)))
            (is-1xx-204 (not (fx= (fxand st 4) 0))) (allow-body (not (fx= (fxand st 8) 0)))
            (auto-cl-empty (not (fx= (fxand st 16) 0))) (host-seen (not (fx= (fxand st 32) 0)))
@@ -1527,63 +1527,83 @@
     (let ((hsz (hdrs-size-cap rest nb 67108864)))
       (and (fx>= hsz 0) (fx<= (fx+ (fx+ hsz 2) blen) 67108864))))
 
-  ;; Compact L1-hot single-pass header validator + emitter (`eq` before `cur <= 1048540` eliminates 3 redundant budget
-  ;; checks per non-fixed header; direct `fx+` `st` update under 1 MiB; zero extra u64 temps for 0-boxing unboxing).
-  (def- fmt-emit-hdrs-lex ((hdrs (list (pair str str))) (st i64) (cl-val i64) (body str)
-                          (trailers (list (pair str str))) (sb !strbuf)) -> !strbuf
+  ;; Fast NOGC check for DNS host values `[A-Za-z0-9.-]*` (2-word u64 SWAR for 8..16B, else scan-host-dns).
+  (def- host-dns-fast? ((s str) (n i64)) -> bool
+    (cond ((fx= n 0) t)
+          ((and (fx>= n 8) (fx<= n 16)
+                (host-dns8-ok? (bytes-u64-at s (fx- n 8)))
+                (host-dns8-ok? (bytes-u64-at s 0))) t)
+          (t (fx= (scan-host-dns s 0 n) n))))
+
+  ;; Cold self-tail-recursive fallback loop for rare headers (IPv6/port Host, >1 MiB output, non-interned CL/TE/Host/Conn).
+  (def- fmt-emit-hdrs-slow ((sb !strbuf) (hdrs (list (pair str str))) (st i64) (cl-val i64) (body str)
+                            (trailers (list (pair str str)))) -> !strbuf
     (if (null hdrs)
-      (fmt-finish-msg-lex st cl-val body trailers sb)
+      (fmt-finish-msg-lex sb st cl-val body trailers)
+      (let* ((kv (car hdrs)) ((name str) (car kv)) ((val str) (cdr kv))
+             (nlen (string-length name)) (vlen (string-length val))
+             (add (fx+ (fx+ nlen vlen) 4)) (nb (fx+ (fxshr st 12) add)))
+        (if (and (fx> nb 1048576)
+                 (or (fx> nb 67108864) (and (fx= (fxand st 1024) 0) (not (fmt-rest-fits? (cdr hdrs) nb (string-length body))))))
+          (fmt-sb-err sb "http1: formatted output exceeds 64 MiB limit")
+          (let ((st-nb (if (fx<= nb 1048576) (fx+ st (fxshl add 12)) (fxor (fx+ st (fxshl add 12)) 1024))))
+            (bind ((st2 i64) (cl2 i64) (serr (? str))) (fmt-hdr-slow-check name nlen val vlen st st-nb cl-val)
+              (if (not (null serr)) (fmt-sb-err sb serr)
+                (fmt-emit-hdrs-slow (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! sb name) 8250) val) 2573)
+                                    (cdr hdrs) st2 cl2 body trailers))))))))
+
+  ;; Compact L1-hot single-pass `__pwf` header validator + emitter (sb first, 100% NOGC fast loop, zero COW/barriers).
+  (def- fmt-emit-hdrs-lex ((sb !strbuf) (hdrs (list (pair str str))) (st i64) (cl-val i64) (body str)
+                          (trailers (list (pair str str)))) -> !strbuf
+    (if (null hdrs)
+      (fmt-finish-msg-lex sb st cl-val body trailers)
       (let* ((kv (car hdrs)) ((name str) (car kv)) ((val str) (cdr kv)) (cur (fxshr st 12)))
         (cond
           ((and (eq name "Connection") (eq val "keep-alive") (fx<= cur 1048540))
-           (fmt-emit-hdrs-lex (cdr hdrs) (fx+ st 98304) cl-val body trailers
-                              (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 7598807758576447299 0)) (u64-or 8098991015672311407 0)) (u64-or 724346674325774637 0))))
+           (fmt-emit-hdrs-lex (strbuf-push-str! sb "Connection: keep-alive\r\n")
+                              (cdr hdrs) (fx+ st 98304) cl-val body trailers))
           ((and (eq name "Transfer-Encoding") (eq val "chunked") (fx<= cur 1048540))
            (cond ((not (fx= (fxand st 512) 0)) (fmt-sb-err sb "http1: conflicting Transfer-Encoding and Content-Length headers"))
                  ((not (fx= (fxand st 128) 0)) (fmt-sb-err sb "http1: duplicate chunked in Transfer-Encoding"))
-                 (t (fmt-emit-hdrs-lex (cdr hdrs) (fxor (fx+ st 114688) 448) cl-val body trailers
-                                       (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 8243107338930713172 0)) (u64-or 7956000646299010349 0)) (u64-or 7741253900696566375 0)) 168649829)))))
+                 (t (fmt-emit-hdrs-lex (strbuf-push-str! sb "Transfer-Encoding: chunked\r\n")
+                                       (cdr hdrs) (fxor (fx+ st 114688) 448) cl-val body trailers))))
           ((and (eq name "Content-Type") (eq val "text/plain") (fx<= cur 1048540))
-           (fmt-emit-hdrs-lex (cdr hdrs) (fx+ st 106496) cl-val body trailers
-                              (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 3275364211029339971 0)) (u64-or 7310503530311219540 0)) (u64-or 7955997335093212280 0)) 2573)))
+           (fmt-emit-hdrs-lex (strbuf-push-str! sb "Content-Type: text/plain\r\n")
+                              (cdr hdrs) (fx+ st 106496) cl-val body trailers))
           ((and (eq name "Accept") (eq val "application/json") (fx<= cur 1048540))
-           (fmt-emit-hdrs-lex (cdr hdrs) (fx+ st 106496) cl-val body trailers
-                              (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 2322296583949083457 0)) (u64-or 8386093285582598241 0)) (u64-or 7957705966486450025 0)) 2573)))
+           (fmt-emit-hdrs-lex (strbuf-push-str! sb "Accept: application/json\r\n")
+                              (cdr hdrs) (fx+ st 106496) cl-val body trailers))
           (t
            (let* ((nlen (string-length name)) (vlen (string-length val))
                   (add (fx+ (fx+ nlen vlen) 4)) (nb (fx+ cur add)))
-             (if (and (fx> nb 1048576)
-                      (or (fx> nb 67108864) (and (fx= (fxand st 1024) 0) (not (fmt-rest-fits? (cdr hdrs) nb (string-length body))))))
-               (fmt-sb-err sb "http1: formatted output exceeds 64 MiB limit")
-               (let ((st-nb (if (fx<= nb 1048576) (fx+ st (fxshl add 12)) (fxor (fxand st 4095) (fxor (fxshl nb 12) 1024)))))
+             (if (fx> nb 1048576)
+               (fmt-emit-hdrs-slow sb hdrs st cl-val body trailers)
+               (let ((st-nb (fx+ st (fxshl add 12))))
                  (cond
                    ((and (eq name "Host") (not (fx= (fxand st 1) 0)))
-                    (cond ((not (fx= (fxand st 32) 0)) (fmt-sb-err sb "http1: duplicate Host header"))
-                          ((valid-host-span? val 0 vlen)
-                           (fmt-emit-hdrs-lex (cdr hdrs) (fxor st-nb 32) cl-val body trailers
-                                              (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-u32! sb (h1-lit-le "Host")) 8250) val) 2573)))
-                          ((not (all-field-bytes-loop val 0 vlen)) (fmt-sb-err sb "http1: invalid control character in header value"))
-                          (t (fmt-sb-err sb "http1: invalid Host header value"))))
+                    (cond
+                      ((not (fx= (fxand st 32) 0)) (fmt-sb-err sb "http1: duplicate Host header"))
+                      ((host-dns-fast? val vlen)
+                       (fmt-emit-hdrs-lex (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-u32! sb (h1-lit-le "Host")) 8250) val) 2573)
+                                          (cdr hdrs) (fxor st-nb 32) cl-val body trailers))
+                      (t (fmt-emit-hdrs-slow sb hdrs st cl-val body trailers))))
                    ((eq name "Cookie")
                     (if (all-field-bytes-loop val 0 vlen)
-                      (fmt-emit-hdrs-lex (cdr hdrs) st-nb cl-val body trailers
-                                         (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u64! sb (u64-or 2322280061311348547 0)) val) 2573))
+                      (fmt-emit-hdrs-lex (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u32! sb (h1-lit-le "Cook")) (h1-lit-le "ie: ")) val) 2573)
+                                         (cdr hdrs) st-nb cl-val body trailers)
                       (fmt-sb-err sb "http1: invalid control character in header value")))
                    ((eq name "User-Agent")
                     (if (all-field-bytes-loop val 0 vlen)
-                      (fmt-emit-hdrs-lex (cdr hdrs) st-nb cl-val body trailers
-                                         (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u64! sb (u64-or 7306880583880504149 0)) 540701806) val) 2573))
+                      (fmt-emit-hdrs-lex (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb (h1-lit-le "User")) (h1-lit-le "-Age")) (h1-lit-le "nt: ")) val) 2573)
+                                         (cdr hdrs) st-nb cl-val body trailers)
                       (fmt-sb-err sb "http1: invalid control character in header value")))
                    ((and (not (fx= nlen 4)) (not (fx= nlen 10)) (not (fx= nlen 14)) (not (fx= nlen 17))
                          (fx> nlen 0) (all-tchar-loop name 0 nlen))
                     (if (all-field-bytes-loop val 0 vlen)
-                      (fmt-emit-hdrs-lex (cdr hdrs) st-nb cl-val body trailers
-                                         (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! sb name) 8250) val) 2573))
+                      (fmt-emit-hdrs-lex (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! sb name) 8250) val) 2573)
+                                         (cdr hdrs) st-nb cl-val body trailers)
                       (fmt-sb-err sb "http1: invalid control character in header value")))
-                   (t (bind ((st2 i64) (cl2 i64) (serr (? str))) (fmt-hdr-slow-check name nlen val vlen st st-nb cl-val)
-                        (if (not (null serr)) (fmt-sb-err sb serr)
-                          (fmt-emit-hdrs-lex (cdr hdrs) st2 cl2 body trailers
-                                             (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! sb name) 8250) val) 2573))))))))))))))
+                   (t (fmt-emit-hdrs-slow sb hdrs st cl-val body trailers)))))))))))
 
   ;; Cold framing validator for rare serializer headers (non-exact Host/CL/TE/Connection).
   (def- fmt-hdr-special-lex ((kind i64) (st i64) (st-nb i64) (cl-val i64) (val str) (vlen i64)) -> (values i64 i64 (? str))
@@ -1639,7 +1659,7 @@
                (all-vchar-loop target 0 tlen))
         (let* ((start-len (fx+ tlen 15))
                ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u56! (strbuf-push-str! (strbuf-push-u32! (strbuf-new (fx+ start-len (fx+ blen 196))) 542393671) target) 13844295917520928) 168636718)))
-          (strbuf-to-str (fmt-emit-hdrs-lex headers (fxor 9 (fxshl start-len 12)) 0 body trailers s1)))
+          (strbuf-to-str (fmt-emit-hdrs-lex s1 headers (fxor 9 (fxshl start-len 12)) 0 body trailers)))
         (let ((mlen (string-length method)))
           (cond
             ((and (not (or (eq method "GET") (eq method "POST") (eq method "PUT") (eq method "HEAD") (eq method "DELETE")))
@@ -1662,7 +1682,7 @@
                         ((s3 !strbuf) (if (not is-10)
                                         (strbuf-push-u32! (strbuf-push-u56! s2 13844295917520928) 168636718)
                                         (strbuf-push-u16! (strbuf-push-str! (strbuf-push-byte! s2 32) version) 2573)))
-                        ((s4 !strbuf) (fmt-emit-hdrs-lex headers st0 0 body trailers s3)))
+                        ((s4 !strbuf) (fmt-emit-hdrs-lex s3 headers st0 0 body trailers)))
                    (strbuf-to-str s4))))))))))
 
   ;; Single-pass module-local RFC 9112 request formatter wrapped in Result.
@@ -1680,7 +1700,7 @@
       (cond
         ((and (eq version "HTTP/1.1") (fx= status 200) (eq reason "OK") (fx<= blen 16384) (null trailers))
          (let (((s1 !strbuf) (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ blen 196)) (u64-or 3543824036068086856 0)) (u64-or 957946345412375072 0)) 10)))
-           (strbuf-to-str (fmt-emit-hdrs-lex headers (fxor 24 (fxshl 17 12)) 0 body trailers s1))))
+           (strbuf-to-str (fmt-emit-hdrs-lex s1 headers (fxor 24 (fxshl 17 12)) 0 body trailers))))
         ((and (not (eq version "HTTP/1.1")) (not (valid-http-version? version))) (fmt-err "http1: unsupported or malformed HTTP version"))
         ((or (< status 100) (> status 599)) (fmt-err "http1: HTTP status code out of 100..599 range"))
         ((and (not (or (eq reason "OK") (fx= (string-length reason) 0))) (not (all-field-bytes-loop reason 0 (string-length reason))))
@@ -1700,7 +1720,7 @@
                     ((s1 !strbuf) (if (and (not is-10) (fx= status 200) (eq reason "OK"))
                                     (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! s0 (u64-or 3543824036068086856 0)) (u64-or 957946345412375072 0)) 10)
                                     (strbuf-push-u16! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-str! s0 version) 32) status) 32) reason) 2573)))
-                    ((s2 !strbuf) (fmt-emit-hdrs-lex headers st0 0 body trailers s1)))
+                    ((s2 !strbuf) (fmt-emit-hdrs-lex s1 headers st0 0 body trailers)))
                (strbuf-to-str s2))))))))
 
   ;; Single-pass module-local RFC 9112 response formatter wrapped in Result.
