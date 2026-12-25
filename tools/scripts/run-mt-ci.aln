@@ -185,7 +185,9 @@
                   (ordered (prepend-ordered-heavy hnames (car split) nil (cdr split)))
                   (selected (if (fx<= sn 1) ordered (shard-paths-loop ordered 0 si sn nil)))
                   (cur-path (sh/getenv-or "PATH" "/usr/bin:/bin"))
-                  (env0 (list (cons "PATH" (cat (sh/path-join cwd "build") ":" cur-path))))
+                  ;; ALIEN_NO_SKIP demands host tools. CI builds no second compiler, so BASE_ALIEN checks stay visible skips.
+                  (env0 (list (cons "PATH" (cat (sh/path-join cwd "build") ":" cur-path))
+                              (cons "REQUIRE_BASE" (sh/getenv-or "REQUIRE_BASE" "0"))))
                   (env (if no-skip (cons (cons "ALIEN_NO_SKIP" "1") env0) env0))
                   (job-list (make-jobs-loop selected runner env cwd tsecs nil)))
              (if (null job-list)

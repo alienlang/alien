@@ -1,7 +1,7 @@
 ;;; src/air/xa_air_verify_term.aln -- AIR verifier shard: ret/trap/switch terminator operand checks,
 ;;; plus co-located AIR-L optimization passes (generalized AoS 4-field clamp-reflect AVX2 SIMD,
-;;; affine recurrence folding / affrec, R17SS strict-type / ll-strip helpers, and lhshl pure
-;;; fixnum-tag sinking, and R4 TCO/enum/i32-range/leaf-spec passes; co-located here because all 15 xa_air_opt_*.aln shards sit near 3,000 LOC).
+;;; affine recurrence folding / affrec, R17SS strict-type / ll-strip helpers, lhshl sinking of constant shifts out of
+;;; loops (all targets) and of fixnum tags (native), and R4 TCO/enum/i32-range/leaf-spec passes; co-located here because all 15 xa_air_opt_*.aln shards sit near 3,000 LOC).
 ;;; Split from src/air/xa_air_verify.aln (Phase 0 size ratchet); pure Stage-0, xa-air-v- / xa-air-opt- namespaces.
 ;;; The trap checker carries `allow-leaf-bail-p` from `xa-air-v-verify-fn-opts2` through the block walker
 ;;; (docs/ALIEN-LEAF-CABI-DESIGN.md Section 3.5).
@@ -1729,8 +1729,13 @@
               (xa-air-opt-ll-find-site-hf (fx+ b 1) nb caller-nm caller-rets ceff blocks valtbl cands budget max-nb
                 cold-hit relax-p))))))))
 
-;; Loop-header pure `(l.shl x 3)` / `(l.fix.word x)` sinking into dominated branch/exit blocks.
-;; True when instruction `ins` is a pure single-dst fixnum tagging op `(l.shl x (i 3))` or `(l.fix.word x)` safe to sink.
+;; True for a shift amount every target reads alike: a constant in 0..63. A constant amount requires no additional live
+;; shift-count operand.
+(def- xa-air-lhshl-amt-p (a) -> bool
+  (and (eq (xa-air-v-op-tag a) 'imm-i) (let ((k (xa-air-v-op-arg1 a))) (and (numberp k) (>= k 0) (<= k 63)))))
+;; True for a raw shift, as opposed to a fixnum conversion.
+(def- xa-air-lhshl-shl-p (ins) -> bool (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.shl"))
+;; Recognize i64 shifts by a constant and the existing native fixnum conversion. Only the prescan omits type lookups.
 (def- xa-air-lhshl-inst-ok-p (ins vt) -> bool
   (let* ((ds (xa-air-inst-dsts ins))
          (as (xa-air-inst-args ins))
@@ -1738,25 +1743,21 @@
     (and (pairp ds) (null (cdr ds))
          (or (and (equal op "l.shl") (equal (str (xa-air-v-param-type (car ds))) "i64") (null (xa-air-inst-attrs ins))
                   (null (xa-air-inst-facts ins)) (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
-                  (equal (nth 1 as) '(imm-i 3)) (or (null vt) (equal (str (xa-air-v-op-type (nth 0 as) vt)) "i64")))
+                  (xa-air-lhshl-amt-p (cadr as)) (or (null vt) (xa-air-v-type-is-p (xa-air-v-op-type (car as) vt) "i64")))
              (and (equal op "l.fix.word") (equal (str (xa-air-v-param-type (car ds))) "val") (fx= (xa-list-len as) 1)
                   (eq (xa-air-v-op-tag (nth 0 as)) 'var)
                   (or (null vt) (equal (str (xa-air-v-op-type (nth 0 as) vt)) "i64")))))))
-;; Fast O(insts) check for any sinkable `(l.shl _ 3)` or `(l.fix.word _)` inside block vector `iv`.
-(def- xa-air-lhshl-iv-cand-p ((iv vec) (i i64) (n i64)) -> bool
-  (and (fx< i n) (or (xa-air-lhshl-inst-ok-p (vec-ref iv i) nil) (xa-air-lhshl-iv-cand-p iv (fx+ i 1) n))))
-;; Fast O(blocks) pre-check: true when the function has a loop header and any non-cold block has a sink candidate.
-(def- xa-air-lhshl-has-cand-p ((blocks vec) (b i64) (nb i64) has-lh has-c) -> bool
-  (cond
-    ((and has-lh has-c) t)
-    ((fx>= b nb) nil)
-    (t
-      (let* ((blk (vec-ref blocks b))
-             (at (xa-air-blk-attrs blk))
-             (iv (xa-air-blk-insts blk))
-             (lh1 (or has-lh (xa-air-v-has-attr-p at "loop-header")))
-             (c1 (or has-c (and (not (xa-air-v-has-attr-p at "cold")) (xa-air-lhshl-iv-cand-p iv 0 (vec-len iv))))))
-        (xa-air-lhshl-has-cand-p blocks (fx+ b 1) nb lh1 c1)))))
+;; Check for an instruction which the target may sink before building any CFG tables. Wasm32 never sinks a conversion.
+(def- xa-air-lhshl-iv-cand-p ((iv vec) (i i64) (n i64) wasm-p) -> bool
+  (and (fx< i n)
+       (or (and (xa-air-lhshl-inst-ok-p (vec-ref iv i) nil) (or (not wasm-p) (xa-air-lhshl-shl-p (vec-ref iv i))))
+           (xa-air-lhshl-iv-cand-p iv (fx+ i 1) n wasm-p))))
+;; Stop at the first candidate in a non-cold block. Backedges need not have a loop-header annotation.
+(def- xa-air-lhshl-has-cand-p ((blocks vec) (b i64) (nb i64) wasm-p) -> bool
+  (and (fx< b nb)
+       (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)))
+         (or (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")) (xa-air-lhshl-iv-cand-p iv 0 (vec-len iv) wasm-p))
+             (xa-air-lhshl-has-cand-p blocks (fx+ b 1) nb wasm-p)))))
 ;; True when block `u` is a cold or function-exit block (`ret`/`tailcall*`/`trap`) safe to sink non-header defs into.
 (def xa-air-lhshl-exit-or-cold-p ((blocks vec) (u i64)) -> bool
   (let* ((blk (vec-ref blocks u)) (tm (xa-air-blk-term blk)))
@@ -1807,17 +1808,57 @@
            (tm (xa-air-blk-term blk))
            (u1 (xa-air-lhshl-um-iv iv 0 (vec-len iv) b um)))
       (xa-air-lhshl-um-blks blocks (fx+ b 1) nb (if (null tm) u1 (xa-air-lhshl-um-ops (xa-air-term-args tm) b u1))))))
-;; True when every block `u` in `ubks` is a non-header block strictly dominated by `b` with no intervening loop header,
-;; and (when `b` is not itself a loop header) every `u` is a cold or function-exit block so loop bodies stay hot.
-(def- xa-air-lhshl-ubks-ok-p (ubks (b i64) (blocks vec) (nb i64) dn idom lh-m exit-only-p) -> bool
+;; Record the innermost body first. Charge both blocks and predecessor edges to bound work on deeply nested CFGs.
+(def- xa-air-lhshl-index (bs body preds owners (fuel i64))
+  (if (null bs) (cons owners fuel)
+    (let ((b (car bs)))
+      (xa-air-lhshl-index (cdr bs) body preds (if (has owners b) owners (put owners b body))
+        (fx- (fx- fuel 1) (xa-list-len (xa-air-opt-dp-preds-at preds b)))))))
+;; Merge all latches per header in reverse RPO. Discard partial results if the linear traversal budget runs out.
+(def- xa-air-lhshl-bodies (hs hm preds rn owners (fuel i64))
+  (cond
+    ((fx< fuel 0) nil)
+    ((null hs) owners)
+    ((fx= fuel 0) nil)
+    (t (let* ((h (car hs)) (body (xa-air-opt-licm-body-wl (get hm h) (put (map) h t) preds rn))
+              (r (xa-air-lhshl-index (map-keys body) body preds owners fuel)))
+         (xa-air-lhshl-bodies (cdr hs) hm preds rn (car r) (cdr r))))))
+;; Nearest dominating header (including synthetic barriers) replaces a dominator walk per use. Collect pinned names once.
+(def- xa-air-lhshl-regions (rpo idom hm tags blocks regions refs)
+  (if (null rpo) (cons regions refs)
+    (let* ((b (car rpo)) (iv (xa-air-blk-insts (vec-ref blocks b)))
+           (h (if (or (has hm b) (has tags b)) b (get regions (xa-air-opt-dp-idom-at idom b)))))
+      (xa-air-lhshl-regions (cdr rpo) idom hm tags blocks (if (null h) regions (put regions b h))
+        (xa-air-r1-pinned-vars iv 0 (vec-len iv) refs)))))
+;; True when every retreating edge of `ss` enters a dominator of `b`: a cycle without a header would hide from `regions`.
+(def- xa-air-lhshl-edges-ok-p (ss (b i64) rn dom) -> bool
+  (or (null ss)
+      (and (or (fx> (xa-air-opt-rn-get rn (car ss)) (xa-air-opt-rn-get rn b)) (xa-air-v-dom-p (car ss) b dom))
+           (xa-air-lhshl-edges-ok-p (cdr ss) b rn dom))))
+;; True when all reachable cycles are natural loops, in one pass over the edges.
+(def- xa-air-lhshl-reducible-p (rpo blocks bi rn dom) -> bool
+  (or (null rpo)
+      (and (xa-air-lhshl-edges-ok-p (xa-air-opt-blk-succs-opt (vec-ref blocks (car rpo)) bi nil) (car rpo) rn dom)
+           (xa-air-lhshl-reducible-p (cdr rpo) blocks bi rn dom))))
+;; Strict dominance plus equal nearest headers excludes deeper loops, sibling loops and header destinations. An edge argument
+;; is a use in its predecessor, so it must also be outside `body` (the defining loop) unless the older `mode` rule allows it.
+(def- xa-air-lhshl-ubks-ok-p (ubks (b i64) blocks dom regions body mode) -> bool
   (or (null ubks)
       (let ((u (car ubks)))
-        (and (not (fx= u b)) (not (has lh-m u)) (xa-air-r1-no-lh-path-p u b idom lh-m nb)
-             (or (not exit-only-p) (xa-air-lhshl-exit-or-cold-p blocks u))
-             (not (xa-air-r1-blk-pinned-uses-p blocks u dn))
-             (xa-air-lhshl-ubks-ok-p (cdr ubks) b blocks nb dn idom lh-m exit-only-p)))))
-;; Finds first sinkable `(l.shl x 3)` or `(l.fix.word x)` in block `b` via O(1) lookup in `um`.
-(def- xa-air-lhshl-find-iv ((iv vec) (i i64) (n i64) (b i64) (blocks vec) (nb i64) idom lh-m vt um frefs exit-only-p)
+        (and (not (fx= u b)) (xa-air-v-dom-p b u dom) (eq (get regions b) (get regions u))
+             (or (and body (not (has body u))) (eq mode 'branch) (and (eq mode 'exit) (xa-air-lhshl-exit-or-cold-p blocks u)))
+             (xa-air-lhshl-ubks-ok-p (cdr ubks) b blocks dom regions body mode)))))
+;; Body of the innermost loop around `b` for a raw shift, which may leave it on every target.
+(def- xa-air-lhshl-body (ins (b i64) cx)
+  (if (xa-air-lhshl-shl-p ins) (get (vec-ref cx 2) b) nil))
+;; Native-only rule for tags (`x << 3` and conversions): a block tagged `loop-header` sinks into any branch, even in its loop.
+;; Other blocks, natural headers with no tag or only `lv-bce-fh` included, sink into exits or cold code only.
+(def- xa-air-lhshl-mode (ins (b i64) cx)
+  (cond ((or (vec-ref cx 3) (and (xa-air-lhshl-shl-p ins) (not (equal (cadr (xa-air-inst-args ins)) '(imm-i 3))))) nil)
+        ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref (vec-ref cx 4) b)) "loop-header") 'branch)
+        (t 'exit)))
+;; Find a candidate with bounded use blocks and no fact or pinned references.
+(def- xa-air-lhshl-find-iv ((iv vec) (i i64) (n i64) (b i64) blocks cx vt um frefs)
   (if (fx>= i n)
     nil
     (let* ((ins (vec-ref iv i))
@@ -1825,22 +1866,19 @@
            (ok (xa-air-lhshl-inst-ok-p ins vt))
            (dn (if ok (xa-air-v-dst-name (car ds)) nil))
            (ubks (if (or (null dn) (has frefs dn)) nil (get um dn))))
-      (if (and (pairp ubks) (xa-air-lhshl-ubks-ok-p ubks b blocks nb dn idom lh-m exit-only-p))
+      (if (and (pairp ubks)
+               (xa-air-lhshl-ubks-ok-p ubks b blocks (vec-ref cx 0) (vec-ref cx 1) (xa-air-lhshl-body ins b cx) (xa-air-lhshl-mode ins b cx)))
         (list b ins dn ubks)
-        (xa-air-lhshl-find-iv iv (fx+ i 1) n b blocks nb idom lh-m vt um frefs exit-only-p)))))
-;; Scans non-cold blocks for the first sinkable `(l.shl x 3)` / `(l.fix.word x)` candidate.
-(def- xa-air-lhshl-find-blks ((blocks vec) (b i64) (nb i64) idom lh-m vt um frefs)
+        (xa-air-lhshl-find-iv iv (fx+ i 1) n b blocks cx vt um frefs)))))
+;; Scan hot definitions in block order for deterministic placement.
+(def- xa-air-lhshl-find-blks ((blocks vec) (b i64) (nb i64) cx vt um frefs)
   (if (fx>= b nb)
     nil
     (let* ((blk (vec-ref blocks b))
            (at (xa-air-blk-attrs blk))
            (iv (xa-air-blk-insts blk))
-           (is-lh (has lh-m b))
-           (hit
-             (if (xa-air-v-has-attr-p at "cold")
-               nil
-               (xa-air-lhshl-find-iv iv 0 (vec-len iv) b blocks nb idom lh-m vt um frefs (not is-lh)))))
-      (if (not (null hit)) hit (xa-air-lhshl-find-blks blocks (fx+ b 1) nb idom lh-m vt um frefs)))))
+           (hit (if (xa-air-v-has-attr-p at "cold") nil (xa-air-lhshl-find-iv iv 0 (vec-len iv) b blocks cx vt um frefs))))
+      (if (not (null hit)) hit (xa-air-lhshl-find-blks blocks (fx+ b 1) nb cx vt um frefs)))))
 ;; Builds per-use-block local clone maps `(cons sink-m csub-m)` for sinking `ins` into `ubks`.
 (def- xa-air-lhshl-clones (ubks ins dn vt tk sink-m csub-m)
   (if (null ubks)
@@ -1853,22 +1891,13 @@
                (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
       (xa-air-lhshl-clones (cdr ubks) ins dn vt (put tk ndn t) (put sink-m u (list ni))
         (put csub-m u (put (map) dn (list 'var ndn)))))))
-;; Iteratively rematerializes unused-in-def-block `(l.shl x 3)` / `(l.fix.word x)` defs into dominated exit/branch blocks.
-(def- xa-air-lhshl-rounds (fn (rem i64))
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (if (vecp blocks) (vec-len blocks) 0))
-         (bi (xa-air-fn-blkidx fn))
-         (at (xa-air-fn-attrs fn)))
-    (if (or (fx<= rem 0) (fx< nb 3) (null bi) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p at "opt-size")
-            (xa-air-v-has-attr-p at "tgt-wasm") (not (xa-air-lhshl-has-cand-p blocks 0 nb nil nil))
-            (xa-air-opt-has-handler-p blocks 0 nb))
-      fn
-      (let* ((idom (cdr (xa-air-opt-blks-rpo-idom blocks bi)))
-             (lh-m (xa-air-r1-lh-set blocks 0 nb (map)))
-             (vt (xa-air-fn-valtbl fn))
-             (um (if (fx= (map-len lh-m) 0) (map) (xa-air-lhshl-um-blks blocks 0 nb (map))))
-             (frefs (if (fx= (map-len lh-m) 0) (map) (xa-air-uiv-fact-refs fn blocks 0 nb (map))))
-             (hit (if (fx= (map-len lh-m) 0) nil (xa-air-lhshl-find-blks blocks 0 nb idom lh-m vt um frefs))))
+;; Cloning keeps edges, block order, pinned prefixes and fact references, so all rounds share the tables in `cx`. Each of
+;; the at most 12 rounds costs one linear use scan and one linear SSA check with the dominators of the entry.
+(def- xa-air-lhshl-rounds (fn (rem i64) cx frefs)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
+    (if (fx<= rem 0) fn
+      (let* ((vt (xa-air-fn-valtbl fn)) (um (xa-air-lhshl-um-blks blocks 0 nb (map)))
+             (hit (xa-air-lhshl-find-blks blocks 0 nb cx vt um frefs)))
         (if (null hit)
           fn
           (let* ((b (nth 0 hit))
@@ -1883,9 +1912,28 @@
                        (xa-air-hgh-drop iv 0 (vec-len iv) ins nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
                  (cl (xa-air-lhshl-clones ubks ins dn vt (map) (map) (map)))
                  (nfn (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb ed (car cl) (cdr cl) nil))))
-            (if (xa-air-opt-loop-fn-ok-p nfn) (xa-air-lhshl-rounds nfn (fx- rem 1)) fn)))))))
-;; Public entry: sinks pure `(l.shl x (i 3))` / `(l.fix.word x)` defs out of loops into dominated branch/exit blocks.
-(def xa-air-hgh-sink-lh-shl-fn (fn) (xa-air-lhshl-rounds fn 12))
+            (if (xa-air-opt-loop-fn-dom-ok-p nfn (vec-ref cx 5) (vec-ref cx 0)) (xa-air-lhshl-rounds nfn (fx- rem 1) cx frefs) fn)))))))
+;; Build the CFG, dominator and loop tables once, for strict -O2 alone: a clone per exit would grow -Os and compact Wasm32.
+;; Functions without retreating block-order edges, with handlers or with no candidate return before CFG construction.
+(def xa-air-hgh-sink-lh-shl-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0))
+         (bi (xa-air-fn-blkidx fn)) (at (xa-air-fn-attrs fn)) (wasm-p (xa-air-v-has-attr-p at "tgt-wasm")))
+    (if (or (fx< nb 2) (null bi) (null (xa-air-fn-valtbl fn)) (not (xa-air-opt-loop-enabled-p fn))
+            (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact") (xa-air-v-has-attr-p at "wasm-compact-mod")
+            (not (xa-air-opt-licm-has-retreat-p blocks 0 nb bi))
+            (not (xa-air-lhshl-has-cand-p blocks 0 nb wasm-p)) (xa-air-opt-has-handler-p blocks 0 nb)
+            (xa-air-opt-l-ic-has-hcase-p blocks 0 nb))
+      fn
+      (let* ((pri (xa-air-opt-blks-pri-v blocks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri))
+             (dom (xa-air-v-dom-euler idom nb)) (hm (xa-air-opt-licm-backedges rpo blocks bi dom (map)))
+             (hs (xa-air-opt-licm-headers rpo hm nil))
+             (owners (if (null hs) nil (xa-air-lhshl-bodies hs hm (car pri) (nth 3 pri) (map) (fx* 32 nb)))))
+        (if (or (null owners) (not (xa-air-lhshl-reducible-p rpo blocks bi (nth 3 pri) dom))) fn
+          (let* ((refs (xa-air-uiv-fact-refs fn blocks 0 nb (map)))
+                 (tags (xa-air-r1-lh-set blocks 0 nb (map)))
+                 (rr (xa-air-lhshl-regions rpo idom hm tags blocks (map) refs))
+                 (cx (vec dom (car rr) owners wasm-p blocks rpo)))
+            (xa-air-lhshl-rounds fn 12 cx (cdr rr))))))))
 
 ;; R4 TCO Back-Edge Dispatch, D3 Enum-Leaf Inlining, i32-Range Hoist, Depth-2 Leaf Peel & Threshold Spec.
 (def xa-air-r4-fresh-n ((pfx str) (i i64) (n i64) tbl seen acc)
