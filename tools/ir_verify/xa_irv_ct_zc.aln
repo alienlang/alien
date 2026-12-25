@@ -2791,7 +2791,7 @@
                          (c2 (put (put (put c1 "alsz" (put (get-or c1 "alsz" (map)) id sz))
                                        "alown" (put (get-or c1 "alown" (map)) id fn))
                                   "albase" (put (get-or c1 "albase" (map)) id ab))))
-                    (values c2 (xct-with-po (xct-mk nil 0 0 nil nil (put (map) id t) nil) po))))))))))))
+                    (values c2 (xct-with-po (xct-mk (xct-s base) 0 0 nil nil (put (if (null (xct-rs base)) (map) (xct-rs base)) id t) nil) po))))))))))))
 
 ;; Exact-base `l.alloca` materialization wrapper (used by `lea` and AArch64 `add-i`/`sub-i`).
 (def xcb-try-alloca-mat ((c xai-cfg-map) base (disp i64) cur-sp alrel)
@@ -2809,9 +2809,9 @@
         (bind (c1 alv) (xcb-try-alloca-mat-ex c v 0 cur-sp (xcb-al-rel-regs regs) nil)
           (if (null alv)
             (xcb-mat-call-regs c1 regs (cdr ks) cur-sp mids)
-            (let* ((id (car (map-keys (xct-rs alv))))
-                   (ab (get (get c1 "albase") id)))
-              (xcb-mat-call-regs c1 (put regs k alv) (cdr ks) cur-sp (if (numberp ab) (put mids id ab) mids)))))))))
+            (let* ((ab (fx- (xct-so v) (xct-po alv)))
+                   (id (cat "al:" (get c1 "fn") "@" (str ab))))
+              (xcb-mat-call-regs c1 (put regs k alv) (cdr ks) cur-sp (put mids id ab)))))))))
 
 ;; Restore exact caller stack offset `so` on return/preserved arg registers whose singleton `al:` id was converted by `xcb-mat-call-regs`.
 (def xcb-restore-call-so ((regs xct-amap) (mids xct-amap) (akeys list) sp) -> xct-amap

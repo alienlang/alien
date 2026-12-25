@@ -1430,7 +1430,52 @@
                  "(func rt_adv_f ((s ptr)) -> (i64) (attrs (effects read write)) (block entry ((s ptr)) (ret (i 0))))"
                  "(\"rt_adv_f\" 0 0 t ((0 \"rt_adv_f\") (1 6 7) (70 7 0) (4 1 16) (54) (4 0 0) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
                  "rt_adv_f:0p" t nil "rep movs through TCB pointer")))
-      (sum-groups (list g1 g2 g3 g4 g5 g6 g7 g8 g9) nil 0)))
+      (sum-groups (list g1 g2 g3 g4 g5 g6 g7 g8 g9 (check-zc-fences ivf dir) (check-zc-mov-rsp ivf dir)) nil 0)))
+
+  ;; Check a secret-argument x86-64 MIR `body`: PASS when `needle` is empty, else a Level B failure containing `needle`.
+  (def- zc-run-fence ((ivf str) (dir str) (tag str) (body str) (needle str)) -> (pair (list str) i64) (!fs !exec)
+    (zc-run-synth-lv ivf dir (cat "fence-" tag)
+      "(func rt_adv_f ((s i64)) -> (i64) (attrs (effects read write)) (block entry ((s i64)) (ret (i 0))))"
+      (cat "(\"rt_adv_f\" 0 0 t ((0 \"rt_adv_f\") " body " (4 0 0) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))")
+      "rt_adv_f:0" t (fx= (len needle) 0) needle "B"))
+
+  ;; x86-64 fences (op 186): kinds 0..2 pass and keep secret registers and RFLAGS secret; malformed forms fail closed.
+  (def- check-zc-fences ((ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+    (sum-groups
+      (list (zc-run-fence ivf dir "kinds-pos" "(186 0) (186 1) (186 2)" "")
+            (zc-run-fence ivf dir "keeps-secret-flags" "(28 7 7) (186 2) (5 \"e\" 1) (4 0 1) (21) (0 1)" "secret RFLAGS")
+            (zc-run-fence ivf dir "keeps-secret-reg" "(186 2) (28 7 7) (5 \"e\" 1) (4 0 1) (21) (0 1)" "secret RFLAGS")
+            (zc-run-fence ivf dir "bad-kind" "(186 3)" "malformed fence operand")
+            (zc-run-fence ivf dir "neg-kind" "(186 -1)" "malformed fence operand")
+            (zc-run-fence ivf dir "str-kind" "(186 \"2\")" "malformed fence operand")
+            (zc-run-fence ivf dir "no-kind" "(186)" "malformed fence operand")
+            (zc-run-fence ivf dir "extra-arg" "(186 2 0)" "malformed fence operand"))
+      nil 0))
+
+  ;; Check MIR `body` over 16-byte `l.alloca` regions a = rsp = rbp-64 (r8, by `mov`) and b = rbp-48 (r9) after a's
+  ;; address goes through memory (b[0], reloaded into r10); rdi is secret and a[0], read back through `lea`, is branched on.
+  (def- zc-run-mov-rsp ((ivf str) (dir str) (tag str) (body str) (needle str)) -> (pair (list str) i64) (!fs !exec)
+    (zc-run-synth-lv ivf dir (cat "mov-rsp-" tag)
+      "(func rt_adv_f ((s i64)) -> (i64) (attrs (effects read write)) (block entry ((s i64)) (= (a ptr) (l.alloca (i 16))) (= (b ptr) (l.alloca (i 16))) (ret (i 0))))"
+      (cat "(\"rt_adv_f\" 0 64 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 56) (1 8 4) (14 9 5 -48) (142 8 0 0) (3 9 0 8) (2 10 9 0) " body
+           " (14 11 5 -64) (2 0 11 0) (10 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))")
+      "rt_adv_f:0" t (fx= (len needle) 0) needle "B"))
+
+  ;; A `mov r, rsp` pointer stored to memory keeps its `l.alloca` region: a secret beside the public word passes, a secret
+  ;; written over that word is seen through every alias, and an access past the 16-byte region (which may hit b[0]) is
+  ;; rejected. A pointer made secret by a secret `cmove` stays secret through memory, and a stack address stored through a
+  ;; TCB index is rejected like one stored through a TCB base.
+  (def- check-zc-mov-rsp ((ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+    (sum-groups
+      (list (zc-run-mov-rsp ivf dir "pub-pos" "(3 10 8 7)" "")
+            (zc-run-mov-rsp ivf dir "secret-alias" "(3 10 0 7)" "secret RFLAGS")
+            (zc-run-mov-rsp ivf dir "secret-mov" "(3 8 0 7)" "secret RFLAGS")
+            (zc-run-mov-rsp ivf dir "oob" "(142 10 16 0)" "secret base address register")
+            (zc-run-mov-rsp ivf dir "oob-load" "(2 0 10 16)" "out-of-bounds access")
+            (zc-run-mov-rsp ivf dir "secret-ptr" "(28 7 7) (76 \"e\" 8 8) (3 9 0 8) (2 0 9 0) (10 0 0) (5 \"e\" 1)" "secret RFLAGS")
+            (zc-run-mov-rsp ivf dir "tcb-base" "(70 10 0) (3 10 512 8)" "stack address stored into the thread control block")
+            (zc-run-mov-rsp ivf dir "tcb-index" "(4 1 512) (70 10 0) (188 1 10 8)" "stack address stored into the thread control block"))
+      nil 0))
 
   ;; Review-1 hardening fixtures (Part B): `rt_sha256_blocks_shani` void return, `getenv` stack/unattr,
   ;; HW leaf gating outside `--ct-rt`, HW open verdict without `--ct-declassify`, and 32-byte `v.load`/`v.store` straddle.

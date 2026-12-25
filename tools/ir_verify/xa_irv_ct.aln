@@ -576,8 +576,11 @@
           ((or (not (null so)) (and (fx>= ix 0) (not (null (xct-so ixv)))))
            (values (xct-viol c1 (cat (xcb-where c idx) ": indexed stack store (unmodeled, fail closed)")) (xcb-drop-sv st)))
           (t
-           (let* ((tc-p (or (xca-tc-p base) (and (fx>= ix 0) (xca-tc-p ixv))))
-                  (tco (if (and tc-p (fx< ix 0)) (xca-tc-off base disp) nil))
+           ;; A stored stack pointer (`mov r, rsp`) into a live `l.alloca` keeps its region, as a `lea`-formed one does.
+           ;; A store that may reach the TCB, through the base or the index, keeps the exact stack address for its check.
+           (let ((tc-p (or (xca-tc-p base) (and (fx>= ix 0) (xca-tc-p ixv)))))
+           (bind (c1 v) (if (and (fx= w 8) (not tc-p)) (xcb-mat-alloca-op c1 st v) (values c1 v))
+           (let* ((tco (if (and tc-p (fx< ix 0)) (xca-tc-off base disp) nil))
                   (c1b (if tc-p (xcb-tc-store-check c1 tco w v (xcb-where c idx)) c1))
                   (ab (xcb-access-base base ixv))
                   (ids0 (xct-base-ids ab))
@@ -596,7 +599,7 @@
                       (c3a (xcb-note-uniq-ids c3 "fn-wmod" ids))
                       (st0 (xcb-alfld-store c3a (if (and (fx< ix 0) (not alw)) (xcb-mark-di c3a st ids sorel w (xcb-cur-sp c st)) st) ids sorel (if (and (fx< ix 0) (not alw)) w 0) v))
                       (st1 (if tc-p (xcb-tc-store-path st0 tco w v) st0)))
-                 (if (or unk0 tcu) (xcb-unk-store c3a st1 v) (values c3a st1)))))))))))))
+                 (if (or unk0 tcu) (xcb-unk-store c3a st1 v) (values c3a st1)))))))))))))))
 
 ;; A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
 ;; any stack slot or thread-context word: join its taint into every tracked slot of this frame, forget the
@@ -2157,6 +2160,11 @@
          (if (or (fx= al 1) (and (fx= al 2) (fixnump (nth 1 ins))))
            (values c st 0 nil)
            (values (xct-viol c (cat (xcb-where c idx) ": malformed align operand (fail closed)")) st 3 nil))))
+      ;; lfence/sfence/mfence (kinds 0..2) touch no register, flag or memory value: the taint state is unchanged.
+      ((fx= op 186)
+       (if (and (fx= (xav-list-len ins) 2) (fixnump (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 2))
+         (values c st 0 nil)
+         (values (xct-viol c (cat (xcb-where c idx) ": malformed fence operand (fail closed)")) st 3 nil)))
       ((or (fx= op 54) (fx= op 55) (fx= op 73)) (xcb-step-zc-ops c st ins idx))
       ((xcb-simd-op-p op) (xcb-step-simd c st ins idx))
       (t (values (xct-viol c (cat (xcb-where c idx) ": unmodeled MIR opcode " (str op) " (fail closed)")) st 3 nil)))))
