@@ -237,6 +237,14 @@
       (ob/browserosstate-next-gesture-id bs) (ob/browserosstate-token-seed bs)
       (ob/browserosstate-clip-grants bs) (ob/browserosstate-storage-used bs)))
 
+  ;; Unified kernel state of the service's current BrowserOsState.
+  (def- svc-kst ((svc BrowserNetSvcState)) -> (map str any)
+    (ob/browserosstate-kst (browsernetsvcstate-bs svc)))
+
+  ;; Commit an edited kernel state; `net-svc-with-bs` drops documents whose owner died with it.
+  (def- with-kst ((svc BrowserNetSvcState) (kst (map str any))) -> BrowserNetSvcState
+    (net-svc-with-bs svc (bs-with-kst (browsernetsvcstate-bs svc) kst)))
+
   ;; Build a default unscoped durable egress CapRecord for domain `dom` at boot.
   (def- make-default-egress-cap ((boot-id i64) (dom-id i64) (gen i64) (slot-id i64)) -> oacc/CapRecord
     (oacc/make-caprecord
@@ -314,56 +322,45 @@
   ;; Return copy of svc updating authoritative provenance state for domain dom in BOTH dom-prov
   ;; and unified kst["dom_states"] so delivery and subsequent receiver egress share one state.
   (def net-svc-with-dom-prov ((svc BrowserNetSvcState) (dom str) (dp DomProvState)) -> BrowserNetSvcState
-    (let* ((bs0 (browsernetsvcstate-bs svc))
-           (kst0 (ob/browserosstate-kst bs0))
+    (let* ((kst0 (svc-kst svc))
            (cur-ds (ripc/ipc-dom-state-of kst0 dom))
            (ds1 (oacc/make-domainstate
                   (oacc/domainstate-dom-id cur-ds) dom (oacc/domainstate-gen cur-ds)
                   (oacc/domainstate-untrusted cur-ds)
                   (domprovstate-hwm-cls dp) (domprovstate-foreign-hwm dp)
                   (domprovstate-sinks-ceil dp) (oacc/domainstate-slot-count cur-ds)))
-           (kst1 (put kst0 "dom_states" (put (get-or kst0 "dom_states" (map)) dom ds1)))
-           (bs1 (bs-with-kst bs0 kst1)))
+           (kst1 (put kst0 "dom_states" (put (get-or kst0 "dom_states" (map)) dom ds1))))
       (copy-svc svc
-        (bs bs1)
+        (bs (bs-with-kst (browsernetsvcstate-bs svc) kst1))
         (dom-prov (put (browsernetsvcstate-dom-prov svc) dom dp)))))
 
   ;; Provision an authoritative egress CapRecord and live slot_ep for `dom` in unified kst.
   (def net-svc-provision-egress-cap ((svc BrowserNetSvcState) (dom str) (cap oacc/CapRecord)
                                      (slot-ep i64)) -> BrowserNetSvcState
-    (let* ((bs0 (browsernetsvcstate-bs svc))
-           (kst0 (ob/browserosstate-kst bs0))
-           (ecaps (put (get-or kst0 "egress_caps" (map)) dom cap))
-           (seps (put (get-or kst0 "egress_slot_eps" (map)) dom slot-ep))
-           (kst1 (put (put kst0 "egress_caps" ecaps) "egress_slot_eps" seps)))
-      (net-svc-with-bs svc (bs-with-kst bs0 kst1))))
+    (let* ((kst (svc-kst svc)) (ecaps (put (get-or kst "egress_caps" (map)) dom cap)))
+      (with-kst svc (put-slot-ep (put kst "egress_caps" ecaps) dom slot-ep))))
+
+  ;; Set `dom`'s live egress slot_ep in `kst`.
+  (def- put-slot-ep ((kst (map str any)) (dom str) (ep i64)) -> (map str any)
+    (put kst "egress_slot_eps" (put (get-or kst "egress_slot_eps" (map)) dom ep)))
+
+  ;; Advance `dom`'s live egress slot_ep in `kst`; an exhausted counter saturates to -1 (fail-closed).
+  (def- bump-slot-ep ((kst (map str any)) (dom str)) -> (map str any)
+    (let ((nxt (y/os-ctr-next (get-or (get-or kst "egress_slot_eps" (map)) dom 1))))
+      (put-slot-ep kst dom (if (fx< nxt 0) -1 nxt))))
 
   ;; Revoke `dom`'s egress cap and bump its live slot_ep in unified kst (fail-closed on egress).
   (def net-svc-revoke-egress-cap ((svc BrowserNetSvcState) (dom str)) -> BrowserNetSvcState
-    (let* ((bs0 (browsernetsvcstate-bs svc))
-           (kst0 (ob/browserosstate-kst bs0))
-           (ecaps0 (get-or kst0 "egress_caps" (map)))
-           (ecaps1 (if (has ecaps0 dom) (del ecaps0 dom) ecaps0))
-           (seps0 (get-or kst0 "egress_slot_eps" (map)))
-           (cur (get-or seps0 dom 1))
-           (nxt (y/os-ctr-next cur))
-           (seps1 (put seps0 dom (if (fx< nxt 0) -1 nxt)))
-           (kst1 (put (put kst0 "egress_caps" ecaps1) "egress_slot_eps" seps1)))
-      (net-svc-with-bs svc (bs-with-kst bs0 kst1))))
+    (let* ((kst (svc-kst svc)) (ecaps (get-or kst "egress_caps" (map))))
+      (with-kst svc (bump-slot-ep (put kst "egress_caps" (if (has ecaps dom) (del ecaps dom) ecaps)) dom))))
 
   ;; Bump `dom`'s live egress slot_ep without changing its stored CapRecord (stale slot_ep trigger).
   (def net-svc-bump-egress-slot-ep ((svc BrowserNetSvcState) (dom str)) -> BrowserNetSvcState
-    (let* ((bs0 (browsernetsvcstate-bs svc))
-           (kst0 (ob/browserosstate-kst bs0))
-           (seps0 (get-or kst0 "egress_slot_eps" (map)))
-           (cur (get-or seps0 dom 1))
-           (nxt (y/os-ctr-next cur))
-           (kst1 (put kst0 "egress_slot_eps" (put seps0 dom (if (fx< nxt 0) -1 nxt)))))
-      (net-svc-with-bs svc (bs-with-kst bs0 kst1))))
+    (with-kst svc (bump-slot-ep (svc-kst svc) dom)))
 
   ;; Read authoritative oacc/DomainState for `dom` from unified kst (synced with live principal gen).
   (def net-svc-dom-state-of ((svc BrowserNetSvcState) (dom str)) -> oacc/DomainState
-    (ripc/ipc-dom-state-of (ob/browserosstate-kst (browsernetsvcstate-bs svc)) dom))
+    (ripc/ipc-dom-state-of (svc-kst svc) dom))
 
   ;; Toggle the qualified IPC provenance mediation gate (SINK-IPC-LOCAL + os-acc-hwm-recv).
   (def net-svc-with-ipc-prov-enabled ((svc BrowserNetSvcState) (en bool)) -> BrowserNetSvcState
@@ -392,9 +389,7 @@
 
   ;; Update expected decode and validator service generations (e.g. after controlled service respawn).
   (def net-svc-with-service-gens ((svc BrowserNetSvcState) (dgen i64) (vgen i64)) -> BrowserNetSvcState
-    (copy-svc svc
-      (decode-gen dgen)
-      (validator-gen vgen)))
+    (copy-svc svc (decode-gen dgen) (validator-gen vgen)))
 
   ;; Read live kernel y/principal-gen for domain dom from BrowserOsState.kst (with optional race override).
   (def net-svc-live-principal-gen ((svc BrowserNetSvcState) (dom str)) -> i64
@@ -421,20 +416,16 @@
           (s (fxand (provlabel-sinks-ceil a) (provlabel-sinks-ceil b))))
       (make-provlabel c f s)))
 
-  ;; Convert DomProvState to ProvLabel.
-  (def- dom-to-label ((dp DomProvState)) -> ProvLabel
-    (make-provlabel (domprovstate-hwm-cls dp) (domprovstate-foreign-hwm dp)
-                    (domprovstate-sinks-ceil dp)))
+  ;; Provenance label carried by a domain's current state.
+  (def- state-label ((ds oacc/DomainState)) -> ProvLabel
+    (make-provlabel (oacc/domainstate-hwm-cls ds) (oacc/domainstate-foreign-hwm ds)
+                    (oacc/domainstate-sinks-ceil ds)))
 
   ;; Build live oacc/AccCtx from unified kst.
   (def- svc-acc-ctx ((kst (map str any))) -> oacc/AccCtx
-    (let ((cm (get-or kst "acc_ctx" nil)))
-      (if (mapp cm)
-        (oacc/make-accctx (get-or cm "live_boot" (get-or kst "boot_id" 1))
-                          (get-or cm "now_ms" 1)
-                          (get-or cm "live_obj_ep" 1)
-                          (get-or cm "anc_alive" 1))
-        (oacc/make-accctx (get-or kst "boot_id" 1) 1 1 1))))
+    (let* ((cm0 (get-or kst "acc_ctx" nil)) (cm (if (mapp cm0) cm0 (map))))
+      (oacc/make-accctx (get-or cm "live_boot" (get-or kst "boot_id" 1)) (get-or cm "now_ms" 1)
+                        (get-or cm "live_obj_ep" 1) (get-or cm "anc_alive" 1))))
 
   ;; Enforce real 5-argument os-acc-check-egress(cap, live_slot_ep, eff_snd_dom, ctx, SINK-IPC-LOCAL=4)
   ;; AND os-acc-hwm-recv, gated by browser.net_tab_access/tab-acc-prov-ipc-ok, committing unpacked
@@ -444,7 +435,7 @@
       -> (res/Result BrowserNetSvcState str)
     (if (not (browsernetsvcstate-ipc-prov-enabled svc))
       (res/Err "ERR_RIGHTS")
-      (let* ((kst (ob/browserosstate-kst (browsernetsvcstate-bs svc)))
+      (let* ((kst (svc-kst svc))
              (ecaps (get-or kst "egress_caps" nil))
              (seps (get-or kst "egress_slot_eps" nil))
              (cap (if (mapp ecaps) (get-or ecaps src-dom nil) nil))
@@ -452,9 +443,7 @@
         (if (or (null cap) (not (oacc/caprecord-p cap)) (fx< live-sep 1))
           (res/Err "ERR_PERM")
           (let* ((src-ds (net-svc-dom-state-of svc src-dom))
-                 (src-lbl0 (make-provlabel (oacc/domainstate-hwm-cls src-ds)
-                                           (oacc/domainstate-foreign-hwm src-ds)
-                                           (oacc/domainstate-sinks-ceil src-ds)))
+                 (src-lbl0 (state-label src-ds))
                  (out-lbl (if (null extra-floor) src-lbl0 (prov-join src-lbl0 extra-floor)))
                  (eff-snd (oacc/make-domainstate
                             (oacc/domainstate-dom-id src-ds) src-dom (oacc/domainstate-gen src-ds)
@@ -528,8 +517,7 @@
                     (tr (funcall send kst0 p slot)))
                (if (not (at tr 1))
                  (res/Err (nt/map-browser-err-to-abi (at tr 2)))
-                 (let* ((kst1 (at tr 0))
-                        (svc1 (net-svc-with-bs svc (bs-with-kst bs0 kst1)))
+                 (let* ((svc1 (with-kst svc (at tr 0)))
                         (dp1 (net-svc-dom-prov-of svc1 dst-dom)))
                    (res/Ok (net-svc-with-dom-prov svc1 dst-dom dp1)))))))))))
 
@@ -625,37 +613,34 @@
   ;; 3b. Owner-Qualified Receipt Custody (auth_slot, auth_gen, tab_slot, tab_gen, dispatch_id)
 
   ;; Build canonical owner-qualified receipt map key.
-  (def- receipt-key ((auth-slot str) (auth-gen i64) (tab-slot str) (tab-gen i64)
-                     (dispatch-id i64)) -> str
-    (cat auth-slot "#" (str auth-gen) "#" tab-slot "#" (str tab-gen) "#" (str dispatch-id)))
+  (def- receipt-key ((caller AuthTabCaller) (tab-slot str) (tab-gen i64) (dispatch-id i64)) -> str
+    (cat (authtabcaller-auth-slot caller) "#" (str (authtabcaller-auth-gen caller))
+         "#" tab-slot "#" (str tab-gen) "#" (str dispatch-id)))
+
+  ;; Live owner-qualified receipt table and its commit.
+  (def- receipts-of ((svc BrowserNetSvcState)) -> (map str OwnerReceipt)
+    (get-or (svc-kst svc) "owner_receipts" (map)))
+  (def- with-receipts ((svc BrowserNetSvcState) (rmap (map str OwnerReceipt))) -> BrowserNetSvcState
+    (with-kst svc (put (svc-kst svc) "owner_receipts" rmap)))
 
   ;; Reserve bounded owner-qualified receipt custody entry at V2 admission.
   (def net-svc-receipt-reserve ((svc BrowserNetSvcState) (caller AuthTabCaller)
                                 (tab-slot str) (tab-gen i64) (dispatch-id i64))
       -> (res/Result BrowserNetSvcState str)
-    (let* ((as (authtabcaller-auth-slot caller))
-           (ag (authtabcaller-auth-gen caller))
-           (bs0 (browsernetsvcstate-bs svc))
-           (kst0 (ob/browserosstate-kst bs0))
-           (rmap (get-or kst0 "owner_receipts" (map)))
-           (rk (receipt-key as ag tab-slot tab-gen dispatch-id)))
+    (let ((rmap (receipts-of svc)) (rk (receipt-key caller tab-slot tab-gen dispatch-id)))
       (cond
         ((not (tacc/tab-acc-id-p dispatch-id)) (res/Err "ERR_ARG"))
         ((fx>= (map-len rmap) (nt/MAX-TAB-INFLIGHT-TOTAL)) (res/Err "ERR_LIMIT"))
         ((has rmap rk) (res/Err "ERR_EXIST"))
-        (t
-         (let* ((rec (make-ownerreceipt as ag tab-slot tab-gen dispatch-id 0 (tacc/TAB-ACC-RECEIPT-ACTIVE)))
-                (kst1 (put kst0 "owner_receipts" (put rmap rk rec))))
-           (res/Ok (net-svc-with-bs svc (bs-with-kst bs0 kst1))))))))
+        (t (res/Ok (with-receipts svc
+                     (put rmap rk (make-ownerreceipt
+                                    (authtabcaller-auth-slot caller) (authtabcaller-auth-gen caller)
+                                    tab-slot tab-gen dispatch-id 0 (tacc/TAB-ACC-RECEIPT-ACTIVE)))))))))
 
   ;; Look up an owner-qualified receipt entry or nil.
   (def net-svc-receipt-get ((svc BrowserNetSvcState) (caller AuthTabCaller)
                             (tab-slot str) (tab-gen i64) (dispatch-id i64)) -> (? OwnerReceipt)
-    (let* ((kst (ob/browserosstate-kst (browsernetsvcstate-bs svc)))
-           (rmap (get-or kst "owner_receipts" (map)))
-           (rk (receipt-key (authtabcaller-auth-slot caller) (authtabcaller-auth-gen caller)
-                            tab-slot tab-gen dispatch-id)))
-      (get-or rmap rk nil)))
+    (get-or (receipts-of svc) (receipt-key caller tab-slot tab-gen dispatch-id) nil))
 
   ;; Transition an owner-qualified receipt across all 4 exits + non-consuming CloseTimedOut (BT6).
   ;; Forbids consuming CloseTimedOut directly (1 -> 3); removes entry on final one-use Consume (2 -> 3).
@@ -665,41 +650,33 @@
       -> (res/Result BrowserNetSvcState str)
     (let* ((as (authtabcaller-auth-slot caller))
            (ag (authtabcaller-auth-gen caller))
-           (bs0 (browsernetsvcstate-bs svc))
-           (kst0 (ob/browserosstate-kst bs0))
-           (rmap (get-or kst0 "owner_receipts" (map)))
-           (rk (receipt-key as ag tab-slot tab-gen dispatch-id))
+           (rmap (receipts-of svc))
+           (rk (receipt-key caller tab-slot tab-gen dispatch-id))
            (rec (get-or rmap rk nil)))
-      (if (null rec)
-        (res/Err "ERR_STALE")
-        (let* ((ok (tacc/browser-tab-ticket-custody-ok
-                     (if (equal as (ownerreceipt-auth-slot rec)) 1 0)
-                     (if (fx= ag (ownerreceipt-auth-gen rec)) 1 0)
-                     (if (equal tab-slot (ownerreceipt-tab-slot rec)) 1 0)
-                     (if (fx= tab-gen (ownerreceipt-tab-gen rec)) 1 0)
-                     dispatch-id exit-kind (ownerreceipt-state rec) next-state)))
-          (if (not ok)
-            (res/Err "ERR_STATE")
-            (let* ((rmap1 (if (fx= next-state (tacc/TAB-ACC-RECEIPT-CONSUMED))
-                            (del rmap rk)
-                            (put rmap rk (make-ownerreceipt as ag tab-slot tab-gen dispatch-id exit-kind next-state))))
-                   (kst1 (put kst0 "owner_receipts" rmap1)))
-              (res/Ok (net-svc-with-bs svc (bs-with-kst bs0 kst1)))))))))
+      (cond
+        ((null rec) (res/Err "ERR_STALE"))
+        ((not (tacc/browser-tab-ticket-custody-ok
+                (if (equal as (ownerreceipt-auth-slot rec)) 1 0)
+                (if (fx= ag (ownerreceipt-auth-gen rec)) 1 0)
+                (if (equal tab-slot (ownerreceipt-tab-slot rec)) 1 0)
+                (if (fx= tab-gen (ownerreceipt-tab-gen rec)) 1 0)
+                dispatch-id exit-kind (ownerreceipt-state rec) next-state))
+         (res/Err "ERR_STATE"))
+        (t (res/Ok (with-receipts svc
+                     (if (fx= next-state (tacc/TAB-ACC-RECEIPT-CONSUMED))
+                       (del rmap rk)
+                       (put rmap rk (make-ownerreceipt as ag tab-slot tab-gen dispatch-id exit-kind next-state)))))))))
 
   ;; Reclaim all owner-qualified receipts belonging to (tab-slot, tab-gen) on navigation teardown.
   (def net-svc-receipt-teardown-gen ((svc BrowserNetSvcState) (tab-slot str)
                                      (tab-gen i64)) -> BrowserNetSvcState
-    (let* ((bs0 (browsernetsvcstate-bs svc))
-           (kst0 (ob/browserosstate-kst bs0))
-           (rmap0 (get-or kst0 "owner_receipts" (map)))
-           (rmap1 (map-fold (lambda ((acc (map str OwnerReceipt)) (k str) (r OwnerReceipt)) -> (map str OwnerReceipt)
-                              (if (and (equal (ownerreceipt-tab-slot r) tab-slot)
-                                       (fx= (ownerreceipt-tab-gen r) tab-gen))
-                                acc
-                                (put acc k r)))
-                            (map) rmap0))
-           (kst1 (put kst0 "owner_receipts" rmap1)))
-      (net-svc-with-bs svc (bs-with-kst bs0 kst1))))
+    (with-receipts svc
+      (map-fold (lambda ((acc (map str OwnerReceipt)) (k str) (r OwnerReceipt)) -> (map str OwnerReceipt)
+                  (if (and (equal (ownerreceipt-tab-slot r) tab-slot)
+                           (fx= (ownerreceipt-tab-gen r) tab-gen))
+                    acc
+                    (put acc k r)))
+                (map) (receipts-of svc))))
 
   ;; 4. Inbound + Outbound 128-Frame Budget Accounting (Section 6.2 Step 3)
 
@@ -863,20 +840,13 @@
           (del locks cap-slot)))))
 
   ;; Release any hop lock owned by ticket-id.
-  (def- release-hop-lock-for-ticket-loop ((ks (list i64)) (svc BrowserNetSvcState)
-                                          (tid i64)) -> BrowserNetSvcState
-    (if (null ks)
-      svc
-      (let* ((cs (car ks))
-             (locks (browsernetsvcstate-hop-locks svc))
-             (svc1 (if (and (has locks cs)
-                            (fx= (granthoplock-owner-ticket-id (get locks cs)) tid))
-                     (net-svc-release-hop-lock svc cs)
-                     svc)))
-        (release-hop-lock-for-ticket-loop (cdr ks) svc1 tid))))
-
   (def- release-hop-lock-for-ticket ((svc BrowserNetSvcState) (tid i64)) -> BrowserNetSvcState
-    (release-hop-lock-for-ticket-loop (map-keys (browsernetsvcstate-hop-locks svc)) svc tid))
+    (let* ((locks (browsernetsvcstate-hop-locks svc))
+           (kept (map-fold (lambda ((acc (map i64 GrantHopLock)) (cs i64) (l GrantHopLock)) -> (map i64 GrantHopLock)
+                             (if (fx= (granthoplock-owner-ticket-id l) tid) (del acc cs) acc))
+                   locks locks)))
+      (if (eq kept locks) svc (browsernetsvcstate-with-hop-locks svc kept))))
+
 
   ;; Admit a per-tab fetch through net_svc (sole dom = 5 admission scheduler).
   ;; Fails closed ERR_NOSYS on T3-Wasm browser-live with zero Fetch calls; fails closed ERR_RIGHTS
@@ -988,6 +958,16 @@
         ((res/Err e) (res/Err e))
         ((res/Ok svc1) (send-ipc-records-loop svc1 chan-obj dst-dom expected-gen (cdr fs))))))
 
+  ;; Record a terminal outcome that a peer response influenced (POST-DISPATCH-PEER) on ticket-id.
+  (def- finish-ticket ((svc BrowserNetSvcState) (ticket-id i64) (st i64) (code str)) -> BrowserNetSvcState
+    (with-table svc (nt/tab-ticket-record-terminal (browsernetsvcstate-tab-table svc) ticket-id
+                                                   st code (nt/CAUSE-POST-DISPATCH-PEER))))
+
+  ;; Drop ticket-id's staged bytes and end it with ERR_LIMIT.
+  (def- overflow-ticket ((svc BrowserNetSvcState) (ticket-id i64)) -> BrowserNetSvcState
+    (finish-ticket (with-table svc (nt/tab-ticket-set-staged (browsernetsvcstate-tab-table svc) ticket-id 0))
+      ticket-id (nt/TERM-ERR-LIMIT) "ERR_LIMIT"))
+
   ;; Emit NetReqCloseRetire for ticket's bound handle if present.
   (def- close-req-if-bound ((tkt nt/TabFetchTicket) (deadline-ms i64)) -> (? cli/NetClientReq)
     (let ((h (nt/tabfetchticket-net-handle tkt)))
@@ -1031,12 +1011,8 @@
                          (match (send-one-ipc-record svc2 "net" "ch-net-dec" "decode" dgen "img-dec" body)
                            ((res/Err e) (res/Err e))
                            ((res/Ok svc3)
-                            (let ((svc4 (append-decode-delivery svc3 body)))
-                              (res/Ok (cons (with-table svc4
-                                              (nt/tab-ticket-record-terminal
-                                                (browsernetsvcstate-tab-table svc4) ticket-id
-                                                (nt/TERM-OK-DONE) "ok" (nt/CAUSE-POST-DISPATCH-PEER)))
-                                            nil)))))))))))
+                            (res/Ok (cons (finish-ticket (append-decode-delivery svc3 body)
+                                            ticket-id (nt/TERM-OK-DONE) "ok") nil))))))))))
                 ;; RES-EMBED / RES-DOC-NAV: NEVER send raw bytes to ch-<slot>-net-in (must use validator path).
                 ((or (fx= rk (nt/RES-EMBED)) (fx= rk (nt/RES-DOC-NAV)))
                  (res/Err "ERR_RIGHTS"))
@@ -1048,11 +1024,8 @@
                    (match cors-ok
                      ((res/Err ce)
                       ;; CORS denial is POST-DISPATCH-PEER (peer response headers influenced outcome).
-                      (let ((svc-d (with-table svc
-                                     (nt/tab-ticket-record-terminal
-                                       tbl ticket-id (nt/TERM-ERR-RIGHTS) ce
-                                       (nt/CAUSE-POST-DISPATCH-PEER)))))
-                        (res/Ok (cons svc-d (close-req-if-bound tkt deadline-ms)))))
+                      (res/Ok (cons (finish-ticket svc ticket-id (nt/TERM-ERR-RIGHTS) ce)
+                                    (close-req-if-bound tkt deadline-ms))))
                      ((res/Ok _)
                       (let* ((fhdrs (nt/tab-filter-response-headers tkt same? is-redirect-hop resp-hdrs))
                              (head-str (serialize-resp-head-loop fhdrs
@@ -1060,11 +1033,7 @@
                              (staged-tot (fx+ (nt/tabfetchticket-staged-bytes tkt)
                                               (fx+ (len head-str) (len body)))))
                         (if (fx> staged-tot (nt/MAX-TAB-STAGED-BACKLOG))
-                          (let* ((tbl1 (nt/tab-ticket-set-staged tbl ticket-id 0))
-                                 (tbl2 (nt/tab-ticket-record-terminal
-                                         tbl1 ticket-id (nt/TERM-ERR-LIMIT) "ERR_LIMIT"
-                                         (nt/CAUSE-POST-DISPATCH-PEER))))
-                            (res/Ok (cons (with-table svc tbl2) (close-req-if-bound tkt deadline-ms))))
+                          (res/Ok (cons (overflow-ticket svc ticket-id) (close-req-if-bound tkt deadline-ms)))
                           (match (net-svc-check-egress-and-merge svc "net" slot nil)
                             ((res/Err e) (res/Err e))
                             ((res/Ok svc1)
@@ -1086,14 +1055,9 @@
                                             ((res/Err e) (res/Err e))
                                             ((res/Ok svc3)
                                              (let ((svc4 (append-staged-deliveries svc3 slot all-fs)))
-                                               (if is-redirect-hop
-                                                 (res/Ok (cons svc4 nil))
-                                                 (res/Ok (cons (with-table svc4
-                                                                 (nt/tab-ticket-record-terminal
-                                                                   (browsernetsvcstate-tab-table svc4)
-                                                                   ticket-id (nt/TERM-OK-DONE) "ok"
-                                                                   (nt/CAUSE-POST-DISPATCH-PEER)))
-                                                               nil))))))))))))))))))))))))))))))
+                                               (res/Ok (cons (if is-redirect-hop svc4
+                                                               (finish-ticket svc4 ticket-id (nt/TERM-OK-DONE) "ok"))
+                                                             nil)))))))))))))))))))))))))))))
 
   ;; 7. K13 Redirect Continuation Inside net_svc
 
@@ -1135,11 +1099,9 @@
             ((nt/TabRedirectReturnAsIs tbl1 _ _)
              (cons (with-table (release-hop-lock-for-ticket svc ticket-id) tbl1) step))
             ((nt/TabRedirectDenied tbl1 code _)
-             (let* ((svc0 (release-hop-lock-for-ticket svc ticket-id))
-                    (tst (redirect-err-to-term-status code))
-                    (tbl2 (nt/tab-ticket-record-terminal tbl1 ticket-id tst code
-                                                         (nt/CAUSE-POST-DISPATCH-PEER))))
-               (cons (with-table svc0 tbl2) step))))))))
+             (cons (finish-ticket (with-table (release-hop-lock-for-ticket svc ticket-id) tbl1)
+                     ticket-id (redirect-err-to-term-status code) code)
+                   step)))))))
 
   ;; 8. Navigation Legs: net -> validator (ch-net-val) & validator -> dest-tab (ch-<dest-slot>-in)
 
@@ -1178,7 +1140,7 @@
            ((res/Ok tkt-orig)
             (if (not (nt/tab-origin-same-p (ob/navresult-final-origin nav-res) tkt-orig))
               (res/Err "ERR_RIGHTS")
-              (let ((floor-lbl (dom-to-label (net-svc-dom-prov-of svc "net"))))
+              (let ((floor-lbl (state-label (net-svc-dom-state-of svc "net"))))
                 (match (net-svc-check-egress-and-merge svc "net" "validator" floor-lbl)
                   ((res/Err e) (res/Err e))
                   ((res/Ok svc1)
@@ -1251,7 +1213,7 @@
                (nav-res (valjob-nav-result job))
                ;; Monotone join of job ProvLabel floor + validator's live DomProvState at commit.
                (val-joined (prov-join (valjob-prov-floor job)
-                                      (dom-to-label (net-svc-dom-prov-of svc "validator")))))
+                                      (state-label (net-svc-dom-state-of svc "validator")))))
           (cond
             ((or (null tkt) (nt/tabfetchticket-cancelled tkt)) (res/Err "ERR_STALE"))
             ((or (not (ticket-live-in-bs-p svc tkt)) (not (dest-slot-gen-live-p svc dest-slot)))
@@ -1383,11 +1345,7 @@
                                      (browsernetsvcstate-tab-table svc) ticket-id now-ms))
                    nil))
             ((fx>= (fx- now-ms since) (nt/TAB-DRAIN-DEADLINE-MS))
-             (let* ((tbl1 (nt/tab-ticket-set-staged (browsernetsvcstate-tab-table svc) ticket-id 0))
-                    (tbl2 (nt/tab-ticket-record-terminal
-                            tbl1 ticket-id (nt/TERM-ERR-LIMIT) "ERR_LIMIT"
-                            (nt/CAUSE-POST-DISPATCH-PEER))))
-               (cons (with-table svc tbl2) (close-req-if-bound tkt deadline-ms))))
+             (cons (overflow-ticket svc ticket-id) (close-req-if-bound tkt deadline-ms)))
             (t (cons svc nil)))))))
 
   ;; Response frames belong to fetches. A cancelled old ticket must not erase a new document.

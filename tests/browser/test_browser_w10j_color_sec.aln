@@ -1,0 +1,425 @@
+;;; tests/browser/test_browser_w10j_color_sec.aln -- Golden differential suite for CSS Color 4/5, CSS math, custom
+;;; properties, media and @supports values, V16 transforms and filters, and URL and host admission.
+;;; Every group folds complete results over fixed and seeded inputs into one 32-bit FNV-1a digest and compares it with
+;;; the digest recorded from the implementation these modules had before their scanners and tables were rewritten.
+;;; Browser Gate 4 runs it natively at -O2 and at -O1 with contracts; Gate 6 runs it as compact Wasm32 on a 60 KiB Node stack.
+;;; Compile & run:
+;;;   ./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10j_color_sec.aln --bin /tmp/tw10j && /tmp/tw10j --call main
+
+(import result :as res)
+(import browser.css_color4 :as c4)
+(import browser.web_v17 :as w17)
+(import browser.web_v16_fx :as fx)
+(import browser.sec_url :as u)
+
+;; Fold a signed integer into a 32-bit FNV-1a digest (low and high halves).
+(def- dg ((h i64) (v i64)) -> i64
+  (let ((a (fxand (fx* (fxxor h (fxand v 4294967295)) 16777619) 4294967295)))
+    (fxand (fx* (fxxor a (fxand (fxshr v 32) 268435455)) 16777619) 4294967295)))
+
+;; Fold the bytes of s starting at i.
+(def- dg-bytes ((h i64) (s str) (i i64)) -> i64
+  (if (fx>= i (len s)) h (dg-bytes (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295) s (fx+ i 1))))
+
+(def- dg-str ((h i64) (s str)) -> i64 (dg-bytes (dg h (len s)) s 0))
+(def- dg-bool ((h i64) (b bool)) -> i64 (dg h (if b 1 0)))
+(def- dg-pair ((h i64) (p (pair i64 i64))) -> i64 (dg (dg h (car p)) (cdr p)))
+(def- dg-strs ((h i64) (xs (list str))) -> i64 (if (null xs) (dg h -7) (dg-strs (dg-str h (car xs)) (cdr xs))))
+(def- dg-ints ((h i64) (xs (list i64))) -> i64 (if (null xs) (dg h -9) (dg-ints (dg h (car xs)) (cdr xs))))
+
+;; Fold a byte buffer.
+(def- dg-buf ((h i64) (v u8-vec) (i i64)) -> i64
+  (if (fx>= i (u8-vec-len v)) (dg h i) (dg-buf (fxand (fx* (fxxor h (u8-vec-ref v i)) 16777619) 4294967295) v (fx+ i 1))))
+
+;; Seeded generator with a well-mixed high half; `pick` draws an index from it.
+(def- nx ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+(def- pick ((st i64) (n i64)) -> i64 (fxmod (fxshr st 8) n))
+(def- from ((xs (vec str)) (st i64)) -> str (at xs (pick st (len xs))))
+
+;; Concatenate `k` drawn tokens.
+(def- soup-go ((xs (vec str)) (st i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (soup-go xs (nx st) (fx- k 1) (strbuf-push-str! sb (from xs st)))))
+(def- soup ((xs (vec str)) (st i64) (mx i64)) -> str (soup-go xs (nx st) (fx+ 1 (pick st mx)) (strbuf-new 64)))
+
+;; A byte outside ASCII.
+(def- hi () -> str (bytes-byte 233))
+
+;; In one case of four, overwrite one byte with a drawn delimiter, digit, letter, control or non-ASCII byte.
+(def- mutate ((s str) (st i64)) -> str
+  (let ((n (len s)) (alpha (cat (hi) " \t\n,/()%-+.eE0159AZazgr#:;'\"\\@[]_|=")))
+    (if (or (fx= n 0) (not (fx= (pick st 4) 0))) s
+      (let ((p (pick (nx st) n)) (q (pick (nx (nx st)) (len alpha))))
+        (cat (sub s 0 p) (cat (sub alpha q (fx+ q 1)) (sub s (fx+ p 1) n)))))))
+
+;; Every name in the table, then each name with a byte dropped, repeated, or appended.
+(def- names () -> (vec str)
+  (vec "aliceblue" "antiquewhite" "aqua" "aquamarine" "azure" "beige" "bisque" "black" "blanchedalmond" "blue" "blueviolet"
+       "brown" "burlywood" "cadetblue" "chartreuse" "chocolate" "coral" "cornflowerblue" "cornsilk" "crimson" "cyan" "darkblue"
+       "darkcyan" "darkgoldenrod" "darkgray" "darkgreen" "darkgrey" "darkkhaki" "darkmagenta" "darkolivegreen" "darkorange"
+       "darkorchid" "darkred" "darksalmon" "darkseagreen" "darkslateblue" "darkslategray" "darkslategrey" "darkturquoise"
+       "darkviolet" "deeppink" "deepskyblue" "dimgray" "dimgrey" "dodgerblue" "firebrick" "floralwhite" "forestgreen" "fuchsia"
+       "gainsboro" "ghostwhite" "gold" "goldenrod" "gray" "green" "greenyellow" "grey" "honeydew" "hotpink" "indianred" "indigo"
+       "ivory" "khaki" "lavender" "lavenderblush" "lawngreen" "lemonchiffon" "lightblue" "lightcoral" "lightcyan"
+       "lightgoldenrodyellow" "lightgray" "lightgreen" "lightgrey" "lightpink" "lightsalmon" "lightseagreen" "lightskyblue"
+       "lightslategray" "lightslategrey" "lightsteelblue" "lightyellow" "lime" "limegreen" "linen" "magenta" "maroon"
+       "mediumaquamarine" "mediumblue" "mediumorchid" "mediumpurple" "mediumseagreen" "mediumslateblue" "mediumspringgreen"
+       "mediumturquoise" "mediumvioletred" "midnightblue" "mintcream" "mistyrose" "moccasin" "navajowhite" "navy" "oldlace"
+       "olive" "olivedrab" "orange" "orangered" "orchid" "palegoldenrod" "palegreen" "paleturquoise" "palevioletred" "papayawhip"
+       "peachpuff" "peru" "pink" "plum" "powderblue" "purple" "rebeccapurple" "red" "rosybrown" "royalblue" "saddlebrown"
+       "salmon" "sandybrown" "seagreen" "seashell" "sienna" "silver" "skyblue" "slateblue" "slategray" "slategrey" "snow"
+       "springgreen" "steelblue" "tan" "teal" "thistle" "tomato" "turquoise" "violet" "wheat" "white" "whitesmoke" "yellow"
+       "yellowgreen" "accentcolor" "accentcolortext" "activeborder" "activecaption" "activetext" "appworkspace" "background"
+       "buttonborder" "buttonface" "buttonhighlight" "buttonshadow" "buttontext" "canvas" "canvastext" "captiontext" "field"
+       "fieldtext" "graytext" "greytext" "highlight" "highlighttext" "inactiveborder" "inactivecaption" "inactivecaptiontext"
+       "infobackground" "infotext" "linktext" "mark" "marktext" "menu" "menutext" "scrollbar" "selecteditem" "selecteditemtext"
+       "threeddarkshadow" "threedface" "threedhighlight" "threedlightshadow" "threedshadow" "visitedtext" "window" "windowframe"
+       "windowtext" "transparent" "currentcolor" "none" "inherit" "auto" "solid" "repeat" "initial" "lightblack" "darkwhite"))
+
+(def- g-names ((i i64) (h i64)) -> i64
+  (if (fx>= i (len (names))) h
+    (let* ((s (at (names) i)) (n (len s)) (p (fxmod i n)))
+      (g-names (fx+ i 1)
+        (dg (dg (dg (dg (dg h (c4/c4-color-rgba s)) (c4/css-color4-rgba s n)) (c4/c4-color-rgba (cat (sub s 0 p) (sub s (fx+ p 1) n))))
+                (c4/c4-color-rgba (cat " " (cat (bytes-byte (fx- (byte s 0) 32)) (cat (sub s 1 n) "\n")))))
+            (c4/c4-color-rgba (cat s (sub s p (fx+ p 1)))))))))
+
+;; Colour functions, hex, color-mix, relative colours and unknown functions, all built from one argument pool.
+(def- col-arg () -> (vec str)
+  (vec "0" "1" "12" "127.5" "255" "256" "-3" "+7" ".5" "0.25" "50%" "100%" "0%" "120%" "-10%" "33.333%" "1e2" "2.5e-1" "1e-9" "1e40" "1e"
+       "none" "none" "120deg" "0.5turn" "200grad" "3.14159rad" "-45deg" "720.25deg" "400" "calc(1 + 2)" "calc(30deg * 3)"
+       "max(10deg, 1turn)" "r" "g" "b" "h" "s" "l" "0.7" "0.123456789012345678" "99999999999999999999" "0x10" "" "a" "5px" "1.%" "1."))
+(def- col-fn () -> (vec str)
+  (vec "rgb(" "rgb(" "rgba(" "rgba(" "hsl(" "hsl(" "hsla(" "hwb(" "lab(" "lch(" "oklab(" "oklch(" "color(srgb " "color(srgb-linear "
+       "color(display-p3 " "color(display-p3-linear " "color(a98-rgb " "color(prophoto-rgb " "color(rec2020 " "color(xyz " "color(xyz-d50 "
+       "color(xyz-d65 " "color(bogus " "rgb(from red " "rgb(from #1234567f " "hsl(from teal " "hsl( from rgb(1 2 3 / 40%) " "lab(from red " "RGB(" "HsL("
+       "foo(" "color(" "rgb (" "light-dark(red, " "contrast-color(" "color-mix(in srgb, red, " "color-mix(in lab, red, " "var("))
+(def- col-sep () -> (vec str) (vec ", " "," " " " " "  " " / " "/" " , " "\t" ",," " " ", "))
+(def- col-end () -> (vec str) (vec ")" ")" ")" ")" ")" " )" "" "))" ") " "x"))
+(def- col-full () -> (vec str)
+  (vec "red" "#fff" "#1234" "#a1B2c3" "#11223344" "#12345" "#ggg" "#" "rgb(1,2,3)" "rgba(10, 20, 30, 0.5)" "rgb(10 20 30 / 50%)" "hsl(120, 50%, 50%)"
+       "blue 30%" "30% lime" "transparent" "currentcolor" "oklch(0.7 0.1 200)" "color-mix(in srgb, red 20%, blue)" "light-dark(white, black)" " navy " "" "GREEN"))
+
+(def- num-arg () -> (vec str) (vec "0" "12" "127.5" "255" "300" "-3" ".5" "0.25" "1e2" "2.5e-1" "0.123456789012345678" "none" "0.7" "0.04"))
+(def- pct-arg () -> (vec str) (vec "0%" "50%" "100%" "120%" "-10%" "33.333%" "99.9999%" "12.5%" "1e1%" "7%"))
+(def- ang-arg () -> (vec str) (vec "120" "120deg" "0.5turn" "200grad" "3.14159rad" "-45deg" "720.25deg" "calc(30deg * 3)" "max(10deg, 1turn)" "359.9999999deg" "none" "1e17deg" "calc(1turn / 7)" "-0.1"))
+;; A mostly well-typed call: `k` 0 = numbers, 1 = percentages, 2 = hue first, 3 = hue last.
+(def- typed ((st i64)) -> str
+  (let* ((k (pick st 4)) (s1 (nx st)) (s2 (nx s1)) (s3 (nx s2)) (s4 (nx s3)) (cm? (fx= (pick s4 3) 0)) (sp (if (and cm? (fx< k 3)) ", " " "))
+         (fnm (from (at (vec (vec "rgb(" "rgba(" "lab(" "oklab(" "color(srgb " "color(srgb-linear " "color(display-p3 " "color(a98-rgb " "color(prophoto-rgb " "color(rec2020 " "color(xyz " "color(xyz-d50 ")
+                             (vec "rgb(" "rgba(" "lab(" "oklab(" "color(srgb " "color(rec2020 ") (vec "hsl(" "hsla(" "hwb(" "hsl(") (vec "lch(" "oklch(" "oklch(")) k) s1))
+         (a (from (at (vec (num-arg) (pct-arg) (ang-arg) (pct-arg)) k) s2)) (b (from (if (fx= k 0) (num-arg) (pct-arg)) s3)) (c (from (at (vec (num-arg) (pct-arg) (pct-arg) (ang-arg)) k) s4))
+         (al (if (fx= (pick (nx s4) 2) 0) "" (cat (if (fx= (len sp) 2) ", " " / ") (from (if (fx= (pick s3 2) 0) (num-arg) (pct-arg)) (nx (nx s4)))))))
+    (cat fnm (cat a (cat sp (cat b (cat sp (cat c (cat al ")")))))))))
+
+(def- colour ((st i64)) -> str
+  (let* ((s1 (nx st)) (s2 (nx s1)) (s3 (nx s2)) (s4 (nx s3)) (s5 (nx s4)) (s6 (nx s5)) (k (pick st 10)))
+    (cond
+      ((fx= k 0) (from (col-full) s1))
+      ((fx>= k 5) (typed s1))
+      ((fx= k 4) (cat (from (vec "color-mix(in srgb, red 25%, " "rgb(from " "contrast-color(" "light-dark(white, ") s2) (cat (typed s1) (from (vec ")" " r g b)" ")" " 10%)") s2))))
+      ((fx= k 1) (cat "color-mix(in srgb, " (cat (from (col-full) s1) (cat ", " (cat (from (col-full) s2) (from (col-end) s3))))))
+      (t (let ((sp (from (col-sep) s2)) (ag (col-arg)))
+           (cat (from (col-fn) s1) (cat (from ag s3) (cat sp (cat (from ag s4) (cat sp (cat (from ag s5)
+             (cat (if (fx= (pick s6 3) 0) (cat (from (col-sep) (nx s6)) (from ag (nx (nx s6)))) "") (from (col-end) (nx (nx (nx s6))))))))))))))))
+
+(def- g-colours ((i i64) (n i64) (st i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((s (mutate (colour st) (nx (nx st)))) (lo (bytes-ascii-downcase s)) (sn (len s)) (v (c4/c4-color-ext-rgba s)))
+      (g-colours (fx+ i 1) n (nx (fx+ st 77))
+        (dg (dg (dg (dg (dg (dg (dg h v) (c4/c4-color-rgba s)) (c4/css-color4-rgba lo sn)) (c4/c4-rgb-rgba lo sn)) (c4/c4-hsl-rgba lo sn))
+                (c4/c4-rgb->hsl (fx+ (fxshl (fxand st 16777215) 8) (fxand i 1)))) (if (fx< v 0) 0 (c4/c4-contrast-color v)))))))
+
+;; CSS lengths, calc trees and numeric prefixes.
+(def- len-tok () -> (vec str)
+  (vec "calc(" "min(" "max(" "clamp(" "abs(" "sign(" "(" ")" ")" ")" ", " "," " + " " - " " * " " / " "*" "/" " +" "0" "1" "2.5" "10px" "50%" "3em" "1.5rem"
+       "100vw" "20vh" "5vmin" "7vmax" "12pt" "1in" "2.54cm" "10mm" "8q" "2ex" "4ch" "1cap" "10dvh" "5svw" "-4px" "+3px" ".5px" "1e3" "100000000px" "0px" "-0" "PX" " " "auto"))
+(def- len-lit () -> (vec str)
+  (vec "0" "-0" "+0.0" ".0" "0." "1" "10px" "-10px" "1.25px" "33.3333%" "99999999999px" "-99999999999px" "0.000001em" "1.5em" "2REM" "10 px" " 12pt " "1in" "2.54cm"
+       "25.4mm" "101.6q" "50vw" "50VH" "10vmin" "10vmax" "3lvh" "3xvh" "2ex" "2ch" "2cap" "1vi" "1vb" "2ic" "auto" "" "px" "calc(100% - 20px)" "min(10px, 5vw)"
+       "max(1rem, 2vw, 3px)" "clamp(1rem, 2.5vw, 3rem)" "calc(1px + (2px + 3em) * 2)" "calc((100% - 3 * 16px) / 4)" "calc(1px+2px)" "calc(10px / 0)" "calc(2 * 3)" "calc(-1 * 5px)"))
+
+;; Well-formed math trees of bounded depth; dimensions may still clash.
+(def- expr ((st i64) (d i64)) -> str
+  (let* ((s1 (nx st)) (s2 (nx (nx s1))) (k (if (fx<= d 0) 0 (pick st 7))) (rnd (fxxor s2 (fx* d 40503))))
+    (case k
+      ((0 1) (from (vec "1" "2.5" "0.125" "3" "10px" "1.5em" "2rem" "33.3%" "10vw" "4ch" "7.0001px" "-2" "1e2") s1))
+      ((2) (cat (expr s1 (fx- d 1)) (cat (from (vec " + " " - ") s2) (expr rnd (fx- d 1)))))
+      ((3) (cat (expr s1 (fx- d 1)) (cat (from (vec "*" " / " " * 2 * ") s2) (from (vec "2" "3" "0.5" "(1 + 1)" "7") rnd))))
+      ((4) (cat "(" (cat (expr s1 (fx- d 1)) ")")))
+      ((5) (cat (from (vec "min(" "max(") s2) (cat (expr s1 (fx- d 1)) (cat ", " (cat (expr rnd (fx- d 1)) ")")))))
+      (else (cat "clamp(1px, " (cat (expr s1 (fx- d 1)) ", 90px)"))))))
+
+(def- g-lengths ((i i64) (n i64) (st i64) (h i64)) -> i64
+  (if (fx>= i n)
+    h
+    (let* ((s1 (nx st))
+           (s2 (nx s1))
+           (lits (len-lit))
+           (s
+             (mutate
+               (cond
+                 ((fx< i (len lits)) (at lits i))
+                 ((fx= (pick st 3) 0) (from lits s1))
+                 ((fx= (pick s1 4) 0)
+                  (cat (from (vec "calc(" "min(" "clamp(" "") s1) (soup (len-tok) s2 9)))
+                 (t (cat "calc(" (cat (expr s2 4) ")"))))
+               (nx s2)))
+           (vw (pick (nx s2) 3000))
+           (em (fx+ 1 (pick s2 60)))
+           (m (w17/v17-eval-css-math s vw 720 640 em 16))
+           (p (c4/c4-parse-micro s))
+           (mp (c4/c4-parse-milli s)))
+      (g-lengths (fx+ i 1) n (nx (fx+ st 91))
+        (dg (dg (dg (dg (dg (dg-pair (dg (dg (dg-bool h (w17/cssmathval-ok m)) (w17/cssmathval-q16 m)) (w17/cssmathval-dim m)) p)
+                          (w17/v17-eval-css-len-px s vw 720 640 em 16 nil -65536 65536))
+                        (w17/v17-eval-css-len-px s vw 720 -1 em 16 t 6 96)) (if (car mp) 1 0)) (fx+ (fx* (cdr mp) 7) (c4/c4-eval-css-int s)))
+            (let ((a (w17/v17-parse-aspect-ratio s))) (fx+ (fx* (car a) 20000) (cdr a))))))))
+
+;; Custom properties: acyclic chains, self loops, longer cycles, fallbacks, quotes and token boundaries.
+(def- var-tok () -> (vec str)
+  (vec "var(--a)" "var(--b)" "var(--c)" "var(--d, 1px)" "var(--e,)" "var( --f , var(--a))" "VAR(--g)" "var(--missing)" "var(--missing, red)" "var(--A)" "var(a)" "var(--"
+       "1px" "10" "%" ".5" " " " " "+" "-" "red" "#fff" "'var(--a)'" "\"q)" "\\)" "(" ")" "," ";" "!" "initial" "inherit" "calc(" "xvar(--a)" "\n"))
+(def- var-key () -> (vec str) (vec "--a" "--b" "--c" "--d" "--e" "--f" "--g" "--A" "color" "--a-very-long-name"))
+
+(def- fill-vars ((i i64) (n i64) (st i64) (m (map str str))) -> (map str str)
+  (if (fx>= i n) m
+    (let* ((s1 (nx st)) (s2 (nx s1)))
+      (fill-vars (fx+ i 1) n (nx s2)
+        (put m (from (var-key) st) (if (fx= (pick s1 7) 0) (from (vec "initial" "UNSET" "Inherit" "revert-layer" "plain value") s2) (soup (var-tok) s2 5)))))))
+
+(def- dg-vars ((h i64) (m (map str str)) (i i64)) -> i64
+  (if (fx>= i (len (var-key))) (dg h (map-len m))
+    (let ((k (at (var-key) i))) (dg-vars (if (has m k) (dg-str h (get m k)) (dg h -5)) m (fx+ i 1)))))
+
+(def- g-vars ((i i64) (n i64) (st i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((s1 (nx st)) (s2 (nx (nx (nx s1)))) (own (fill-vars 0 (fx+ 1 (pick st 9)) s1 (map))) (base (fill-vars 0 (pick s1 5) s2 (map)))
+           (cv (w17/v17-css-compute-vars-b base own t (at (vec 65536 4096 40 0) (pick s2 4)))) (s (mutate (soup (var-tok) (nx s2) 6) s2)))
+      (g-vars (fx+ i 1) n (nx (fx+ st 53))
+        (dg-bool (dg-bool (dg-bool (dg (dg-str (dg-str (dg-str (dg-vars (dg-vars h cv 0) (w17/v17-css-var-cycles own) 0) (w17/v17-css-resolve-var-computed s cv))
+                                                 (w17/v17-css-resolve-var-computed-b s cv 24)) (w17/v17-css-resolve-var-raw s own)) (w17/v17-css-wide-kw s))
+                   (w17/v17-has-var? s)) (w17/v17-delims-ok? s 0 (len s) t)) (w17/v17-delims-ok? s 0 (len s) nil))))))
+
+;; Token splitting, media queries, @supports values, transforms' argument kinds and selectors.
+(def- sup-tok () -> (vec str)
+  (vec "10px" "-10px" "-0.1px" "50%" "auto" "solid" "dashed" "none" "thin" "medium" "red" "#123" "rgb(1, 2, 3)" "currentcolor" "inset" " " " " " " ", " "," "/" "'a b'" "\"x" "url(a.png)"
+       "attr(data-x)" "counter(n)" "counters(n, '.')" "open-quote" "no-close-quote" "left" "right" "top" "center" "bottom" "rotate(45deg)" "scale(2)" "translate(1px, 2%)" "matrix(1,0,0,1,0,0)"
+       "skewX(1turn)" "scale3d(1,1,1)" "perspective(none)" "(" ")" "[" "]" "normal" "calc(1px + 2px)" "calc(1deg * 2)" "\\"))
+;; Values that satisfy (or nearly satisfy) each @supports validator.
+(def- val-ok () -> (vec str)
+  (vec "1px solid red" "thin dashed" "medium" "2px" "solid" "2px 4px 6px" "1px 2px red, inset 0 0 5px 1px rgb(1 2 3)" "-1px 2px 3px blue" "auto" "0 auto" "5% 1em 2px" "calc(1px + 2px)" "'x' counter(a) attr(data-y)" "\"q\" / \"alt\""
+       "open-quote" "counters(a, '.', disc)" "url(x.png)" "left top" "center" "50% 10px 3px" "right 10%" "bottom center" "rotate(10deg) scale(2)" "translate(1px, 2%)translateZ(3px)" "matrix(1,0,0,1,5,6)" "perspective(4px)" "none" "normal" "red blue" "#fff #000 red"))
+(def- sel-ok () -> (vec str)
+  (vec "a" "a > b" "ul li:nth-child(2n + 1 of .x, #y)" ":is(a, b.c) > d ~ e + f" "div:has(> img, + p)" "[a|b='c' s]" "[*|x]" "ns|a" "*|*" "p::before" ":not(.a:hover)" ":lang(en, \"fr\")" ":host(.x)" "a:nth-last-of-type(-n+3)" "\\31 a.b\\:c" ":dir(rtl)" "a::picker(select)" "x:first-line"))
+(def- sel-tok () -> (vec str)
+  (vec "a" "div" "*" ".x" "#y" "[href]" "[a=b]" "[a~='q' i]" "[ns|a]" ":hover" ":is(" ":not(" ":has(" ":where(" ":nth-child(" "2n+1" "odd" " of .z" ":lang(" "en" "\"fr\"" ":host(" ":dir(ltr)"
+       "::before" (cat (hi) "x") ":after" "::picker(select)" ")" ")" " " " > " "+" "~" "," "|" "\\31 " "-" "--x" "&" "[" "]"))
+(def- mq-tok () -> (vec str)
+  (vec "screen" "print" "all" "not " "only " " and " " or " " " "(min-width: 600px)" "(max-width: 40em)" "(width >= 500px)" "(400px <= width < 1200px)" "(orientation: landscape)"
+       "(min-aspect-ratio: 16/9)" "(aspect-ratio: calc(4/3))" "(prefers-color-scheme: dark)" "(hover)" "(pointer: fine)" "(min-resolution: 2dppx)" "(resolution: 96dpi)" "(min-device-pixel-ratio: 1)"
+       "(color)" "(min-color: 8)" "(monochrome: 0)" "(height > 10vh)" "(max-height: calc(10px * 80))" "(bogus: 1)" "(" ")" "((" "))" "(not (hover))" "(prefers-reduced-motion)" "(width: 1000px)" "a-b_9" (cat "x" (hi)) "aB"))
+
+;; One bit per validator mode.
+(def- all-modes ((a str) (mx i64) (m i64) (acc i64)) -> i64
+  (if (fx>= m 10) acc (all-modes a mx (fx+ m 1) (fx+ (fx* acc 2) (if (c4/c4-sup-val-ok? m mx a) 1 0)))))
+
+(def- g-values ((i i64) (n i64) (st i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((s1 (nx st)) (s2 (nx s1)) (s3 (nx s2)) (a (mutate (if (fx= (pick st 3) 0) (soup (sup-tok) s1 6) (from (val-ok) s3)) s2)) (an (len a)) (sl (mutate (if (fx= (pick st 3) 0) (soup (sel-tok) s2 7) (from (sel-ok) s1)) s3))
+           (mq (mutate (if (fx= (pick st 3) 0) (soup (mq-tok) s3 5) (cat (from (mq-tok) s2) (cat (from (vec " and " " or " " and ") s1) (from (mq-tok) s3)))) s1))
+           (env (fxor (fxshl (fx+ 1 (pick s1 4000)) 23) (fxor (fxshl (fx+ 1 (pick s2 4000)) 3) (pick s3 8))))
+           (h1 (dg-strs (dg-strs (dg-strs (dg h (c4/c4-find-top-ch a 0 an 0 47 t)) (c4/c4-value-tokens a 0 an 0 0 -1 nil nil)) (c4/c4-value-tokens a 0 an 0 0 4 t nil)) (c4/c4-split-top-cm a 0 an 6 nil)))
+           (h2 (dg-bool (dg (dg (dg h1 (c4/c4-sup-fn-eval "selector" sl)) (c4/c4-sup-fn-eval (from (vec "at-rule" "font-format" "font-tech" "other") s1) (from (vec "@media" "woff2" "variations" "x") s2)))
+                              (c4/c4-sup-split-op mq 0 (len mq) 0 0 0)) (c4/c4-media-any (list mq (from (mq-tok) s2)) env)))
+           (h3 (dg-str (dg-bool (dg h2 (all-modes a (at (vec 1 2 4 12) (pick s2 4)) 0 0)) (c4/c4-tr-arg-ok? (from (col-arg) s3) (pick s1 5))) (c4/c4-sup-trim a)))
+           (h4 (dg (dg (dg h3 (c4/c4-tab-k "|a=1|bb=2|b=3|a b=4|c-d=:|" (from (vec "a" "bb" "b" "a b" "c-d" "" "a=1" "|a" "c") s1) -1)) (c4/c4-progress-pct (from (col-arg) s1) (from (col-arg) s2)))
+                   (c4/c4-mq-ratio-cmp (pick s1 2000) 900 (from (col-arg) s2) (from (col-arg) s3)))))
+      (g-values (fx+ i 1) n (nx (fx+ st 67)) (dg (dg h4 (c4/c4-bside-info (from (vec "top" "left-width" "bottom-color" "top-left-radius" "right-x" "topp" "") s2)))
+        (let ((mp (from (vec "margin" "margin-top" "margin-inline" "margin-block-end" "margin-x" "margin-inline-startx") s3))) (c4/c4-sup-mp-max mp (len mp) 6)))))))
+
+;; Exact transform parsing and matrix products.
+(def- xf-tok () -> (vec str)
+  (vec "translate(10px, -4.5px)" "translateX(3px)" "translatey(0)" "scale(1.5)" "scale(50%, 2)" "scaleX(-1)" "scaleY(8.5)" "rotate(45deg)" "rotate(0.125turn)" "rotate(-50grad)" "rotate(1.5707963267948966rad)"
+       "skewX(10deg)" "skewY(-89.9deg)" "skew(5deg, 3.0000000000005deg)" "matrix(1, 0.5, -0.5, 1, 10, 20)" "matrix(1,2,3)" "ROTATE(12.3456789012345678deg)" " " " " "none" "translate(4097px)" "blur(2px)" "rotate(" ")" "scale(1,)"))
+(def- fl-tok () -> (vec str)
+  (vec "blur(2px)" "blur(3.7px)" "blur(0)" "blur(-1px)" "grayscale(50%)" "grayscale()" "Grayscale(0.333)" "brightness(1.5)" "brightness(90%)" "contrast(200%)" "contrast(5)" " " " " "none" "sepia(1)" "contrast(-1)" "blur(2em)"))
+
+(def- dg-mat ((h i64) (m (? fx/Mat2D))) -> i64
+  (if (null m) (dg h -1)
+    (dg-ints h (list (fx/mat2d-a m) (fx/mat2d-b m) (fx/mat2d-c m) (fx/mat2d-d m) (fx/mat2d-tx m) (fx/mat2d-ty m)))))
+
+(def- g-transforms ((i i64) (n i64) (st i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((s1 (nx st)) (s2 (nx s1)) (s (mutate (soup (xf-tok) s1 4) s2)) (w (fx+ 1 (pick s1 700))) (r (fx/v16-parse-transform s (fxshr w 1) 40)) (m (car r))
+           (c (fx/v16-compose-node-mat (fx/v16-mat-scale 65536 98304) (pick s2 500) 7 0 3 (pick s1 90) m (cdr r))) (sp (fx/v16-parse-filter (mutate (soup (fl-tok) s2 4) s1)))
+           (h1 (dg (dg-mat (dg (dg-mat h m) (cdr r)) c) (fx/filterspecv16-blur-r sp))))
+      (g-transforms (fx+ i 1) n (nx (fx+ st 39))
+        (if (null c) h1
+          (let* ((ab (fx/v16-box-raster-aabb c w 80 24 1200 900)) (box (fx/make-presentedboxv16 c w 80 (pick s2 50) ab nil t nil nil i)) (x (pick s1 1200)) (y (pick s2 900)))
+            (dg-bool (dg-bool (dg-pair (dg (dg-ints h1 (list (fx/aabbv16-x0 ab) (fx/aabbv16-y0 ab) (fx/aabbv16-x1 ab) (fx/aabbv16-y1 ab))) (fx/v16-aabb-area ab)) (fx/v16-mat-inv-exact c (fx* x 65536) (fx* y 65536)))
+                       (fx/v16-point-in-presented-box? x y 24 box))
+              (fx/v16-five-point-distinct-pass? box 24 (lambda ((px i64) (py i64)) -> i64 (if (fx= (fxand (fx+ px py) 7) 0) 100 255))))))))))
+
+;; Layered filter painting, blur, merge and composite on small tiles.
+(def- paint-n ((k i64) (st i64) (ly fx/FilterLayerV16)) -> fx/FilterLayerV16
+  (if (fx<= k 0) ly
+    (let* ((x (fx- (pick st 60) 10)) (y (fx- (pick (nx st) 40) 8)) (col (fxor (fxshl (fxand (nx (nx st)) 16777215) 8) (at (vec 255 128 1 254 0 77) (pick st 6)))))
+      (paint-n (fx- k 1) (nx (nx (nx st))) (fx/v16-filter-layer-paint-rect ly x y (fx+ x (pick (nx st) 40)) (fx+ y (pick st 30)) col)))))
+
+(def- g-filters ((i i64) (n i64) (st i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((s1 (nx st)) (s2 (nx s1)) (sp (fx/v16-parse-filter (soup (fl-tok) s1 4))) (l0 (fx/v16-filter-layer-new 5 3 (fx+ 1 (pick s1 48)) (fx+ 1 (pick s2 32)) sp 0)) (l1 (fx/v16-filter-layer-new 9 1 (fx+ 1 (pick s2 40)) 20 sp 0))
+           (a (fx/v16-filter-layer-run-ops (paint-n 4 s1 l0) sp (at (vec 16 24 32 0) (pick s2 4)))) (m (fx/v16-filter-layer-merge-child a (paint-n 3 s2 l1))) (o (fx/v16-filter-layer-run-ops m sp 16)))
+      (g-filters (fx+ i 1) n (nx (fx+ st 41))
+        (dg-buf (dg-buf (dg-buf (dg-bool h (fx/filterlayerv16-valid o)) (fx/filterlayerv16-rgba o) 0) (fx/filterlayerv16-a-occ o) 0)
+          (fx/v16-filter-layer-composite-fb! (u8-vec-make 7680 (fxand i 255)) 48 40 o) 0)))))
+
+;; URL parsing, resolution, host classes and punycode, including the exact error text.
+(def- hosts () -> (vec str)
+  (vec "example.com" "EXAMPLE.com." "a.b.c.example" "xn--bcher-kva.example" "xn--" "xn--a" "xn--ls8h.la" "xn--80ak6aa92e.com" "-bad.com" "bad-.com" "a..b" "under_score.com" "localhost" "foo.localhost" "localhost." "a.internal" "metadata.goog"
+       "127.0.0.1" "127.1" "0x7f.1" "0177.0.0.1" "2130706433" "10.0.0.1" "8.8.8.8" "8.8.8.8." "172.16.0.1" "172.32.0.1" "192.168.1.1" "192.0.2.1" "198.18.0.1" "198.51.100.7" "203.0.113.9" "169.254.169.254" "100.64.0.1" "100.128.0.1" "224.0.0.1" "168.63.129.16" "192.88.99.1" "256.1.1.1" "1.2.3" "1.2.3.4.5"
+       "[::1]" "[::]" "[2001:db8::1]" "[2606:4700::1111]" "[2606:4700:0:0:1:0:0:1]" "[::ffff:127.0.0.1]" "[::ffff:8.8.8.8]" "[64:ff9b::8.8.8.8]" "[64:ff9b::7f00:1]" "[2002:7f00:1::]" "[2002:808:808::]" "[fe80::1]" "[fc00::1]" "[ff02::1]" "[100::1]" "[2001::1]" "[1:2:3:4:5:6:7:8]" "[1:2:3:4:5:6:7]" "[1::2::3]" "[g::1]" "[::1" "[1:2:3:4:5:6:7::]" "[::1.2.3.4.5]" "[12345::]" "[fe80::1%25eth0]" ""))
+(def- good-hosts () -> (vec str) (vec "example.com" "WWW.Example.org." "a-b.c0.example" "xn--bcher-kva.example" "xn--80ak6aa92e.com" "8.8.8.8" "[2606:4700::1111]" "[2606:4700:0:0:1:0:0:1]" "cdn.example" "sub.domain.example.net"))
+(def- url-pre () -> (vec str) (vec "https://" "https://" "https://" "http://" "HTTPS://" "aml://" "ftp://" "https:/" "https:" "//" "" "javascript:" "ht tps://"))
+(def- url-port () -> (vec str) (vec "" "" "" ":443" ":8080" ":0" ":65535" ":65536" ":" ":x" ":80:80" ":0443"))
+(def- url-path () -> (vec str)
+  (vec "" "/" "/a" "/a/b/" "/a/./b" "/a/../b" "/.." "/../.." "/a/%2e%2E/b" "/a/%2e/" "/a/.%2e" "/a//b" "/sp ace" "/q\"<>`" "?q=1" "?a=b&c=d e" "#frag" "#fr ag" "/a?x#y?z#w" "/%zz" "/..." "/a/..b" "/a;b=c" "\\x" "/\t" "/a/b/../../c/." "@evil.example/" "%2f/" "%41/"))
+(def- url-odd () -> (vec str)
+  (vec "data:image/png;base64,iVBORw0KGgo=" "DATA:image/PNG;base64,AA" "data:image/svg+xml;base64,AA" "data:text/html,hi" "data:" "data:image/png,AA" "a/b" "../x" "./y?z" "?only" "#only" "#" "//cdn.example/x" "/abs" "x:y" "1a:b" "mailto:a@b" "" "."))
+
+(def- dg-url ((h i64) (r (res/Result u/SafeUrl str))) -> i64
+  (match r
+    ((res/Err e) (dg-str (dg h -1) e))
+    ((res/Ok v)
+     (dg-bool (dg-strs (dg (dg h (u/safeurl-scheme-id v)) (u/safeurl-port v))
+                (list (u/safeurl-scheme v) (u/safeurl-host v) (u/safeurl-path v) (u/safeurl-query v) (u/safeurl-fragment v) (u/safeurl-canonical v) (u/origin-to-str (u/safeurl-origin v))))
+       (u/safeurl-homograph-warn v)))))
+
+(def- pol ((i i64)) -> u/UrlPolicy (u/make-urlpolicy (fx= (fxand i 1) 1) (fx= (fxand i 6) 0) (fx= (fxand i 4) 4) 8))
+
+;; IPv6 literals from group, gap and embedded-IPv4 pieces; roughly one in twenty is well formed.
+(def- v6-tok () -> (vec str) (vec "::" "::" "0:" "0:" "0:0:0:" "1:" "ffff:" "64:ff9b:" "2002:" "2001:" "db8:" "7f00:" "fe80:" "fc00:" "2606:4700:" "0:0:" "1" "0" "abcd" "8.8.8.8" "10.0.0.1" "127.0.0.1" "12345:" ":" "00a:"))
+(def- g-v6 ((i i64) (n i64) (st i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((s (soup (v6-tok) st 7)) (b (cat "[" (cat s "]"))) (h1 (dg-bool (dg-bool h (u/sec-ip-blocked? s)) (u/sec-host-is-private? b))))
+      (g-v6 (fx+ i 1) n (nx (fx+ st 17))
+        (match (u/sec-url-parse (cat "https://" b) (pol 5)) ((res/Err e) (dg-str h1 e)) ((res/Ok v) (dg-str (dg-bool h1 (u/sec-ip-blocked? (u/safeurl-host v))) (u/safeurl-host v))))))))
+
+(def- g-urls ((i i64) (n i64) (st i64) (h i64)) -> i64
+  (if (fx>= i n)
+    h
+    (let* ((s1 (nx st))
+           (s2 (nx s1))
+           (s3 (nx s2))
+           (hs (hosts))
+           (host
+             (cond
+               ((fx< i (len hs)) (at hs i))
+               ((fx= (pick st 3) 0) (mutate (from hs s1) s2))
+               (t (from (good-hosts) s1))))
+           (p (pol (pick s3 8)))
+           (raw (if (fx= (pick s1 6) 0) (from (url-odd) s2) (cat (from (url-pre) s2) (cat host (cat (from (url-port) s3) (mutate (from (url-path) s1) s3))))))
+           (r (u/sec-url-parse raw p))
+           (h1 (dg-bool (dg-bool (dg-url h r) (u/sec-ip-blocked? host)) (u/sec-host-is-private? host)))
+           (h2 (match (u/sec-punycode-decode-label host) ((res/Err e) (dg-str h1 e)) ((res/Ok cps) (dg-ints h1 cps)))))
+      (g-urls (fx+ i 1) n (nx (fx+ st 29))
+        (match r
+          ((res/Err _) h2)
+          ((res/Ok base)
+           (let* ((r2 (u/sec-url-resolve base (if (fx= (pick s2 2) 0) (from (url-odd) s3) (mutate (from (url-path) s3) s1)) p)) (h3 (dg-url h2 r2)))
+             (match r2
+               ((res/Err _) h3)
+               ((res/Ok b2)
+                (let ((h4 (dg-bool h3 (u/origin-same? (u/safeurl-origin base) (u/safeurl-origin b2)))))
+                  (match (u/sec-url-check-redirect (pick s3 7) base b2 (fx> (pick s1 5) 0) p)
+                    ((res/Err e) (dg-str h4 e))
+                    ((res/Ok _) (match (u/sec-url-check-subresource (u/safeurl-origin base) b2 p) ((res/Err e) (dg-str h4 e)) ((res/Ok _) (dg h4 1)))))))))))))))
+
+;; Boundary values that random draws rarely reach: digit limits, saturation, ties, label lengths, operator counts,
+;; every pair of `transform-origin` classes, and keywords in other cases.
+(def- edge-num () -> (vec str)
+  (vec "12345678.123456" "123456789.1234567" "0.00000012345678901234" "100000000" "100000001" "123456789012" "99999999999999" "1e8" "1e9" "1e-6" "9.9e-7" "255.4999" "255.5" "12.000000deg" "12.0000005deg" "359.9999995deg"
+       "200000000deg" "123456789.5deg" "-100000001deg" "-0deg" "-360deg" "65536px" "65537px" "-65537px" "99999px" "999999px" "99999999px" "-99999999px" "+7px" "00012px" "1.px" ".px" "1..2px" "2.0000000001px"))
+(def- edge-xf () -> (vec str)
+  (vec "scale(0.0000152587890625) translate(-0.0000152587890625px)" "translate(0.0000076293945313px, 0.0000076293945312px)" "translate(0.00000762939453125px, 0.00002288818359375px)" "translate(0.00000762939453125000001px)"
+       "scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1)" "scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1)" "translate(1.px)" "translateX(1px, 2px)" "scale(2, 0.5)"
+       "rotate(0.123456789012345678rad)" "rotate(0.0005deg)" "rotate(0.00049999999999999999999deg)" "rotate(0.0004999999999999999999999999turn)" "skew(83deg)" "skew(82.8deg)" "matrix(1,0,0,1,0,0,)" "matrix(8,8,8,8,1,1)" "matrix(8.1,0,0,1,0,0)" "rotate (3deg)" "scale(8) scale(8)"))
+(def- edge-fl () -> (vec str) (vec "grayscale(2000%)" "brightness(99999)" "contrast(4001%)" "blur(1px) blur(7px) blur(5px)" "blur(9999px)" "blur(2.)" "blur(1px) blur(1px) blur(1px) blur(1px) blur(1px)" "grayscale( 20% ) contrast( )" "blur (2px)"))
+(def- edge-media () -> (vec str) (vec (cat "not x" (hi)) "not xy" "not a_b-9" "not aB" "not -x" "not --x" "not 9x" (cat "only x" (hi)) "NOT (color)" "not (color)" "(a) and" "not"))
+(def- edge-url () -> (vec str)
+  (vec "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example/" "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example/" "https://h.example/..." "https://h.example/a/%2e%2e/%2E%2e" "https://h.example/a/b/%2e.//.."
+       "https://h.example/.a/%2/%2f./b" "https://h.example/a/.//" "https://xn--a-ecp.ru/" "https://xn--1ch.example/" "https://xn--ihqwcrb4cv8a8dqg056pqjye.example/" "https://[0:0:0:0:0:0:0:2]/" "https://[1:0:0:2:0:0:0:3]/" "https://[0:0:1::]/" "https://[::1:2:3:4:5:6:7]/"))
+(def- var-case () -> (vec str) (vec "Revert" "REVERT-LAYER" "Unset" "INITIAL" "iNHERIT" "resolve" "import"))
+(def- org-tok () -> (vec str) (vec "10px" "left" "top" "center" "bottom" "5%"))
+
+(def- g-edges ((i i64) (h i64)) -> i64
+  (if (fx>= i 36) h
+    (let* ((n (at (edge-num) (fxmod i (len (edge-num))))) (org (cat (at (org-tok) (fxmod i 6)) (cat " " (at (org-tok) (fx/ i 6))))) (kw (at (var-case) (fxmod i (len (var-case)))))
+           (rx (fx/v16-parse-transform (at (edge-xf) (fxmod i (len (edge-xf)))) 0 0)) (sp (fx/v16-parse-filter (at (edge-fl) (fxmod i (len (edge-fl))))))
+           (ly (fx/v16-filter-layer-run-ops (paint-n 3 (fx+ i 5) (fx/v16-filter-layer-new 0 0 12 9 sp 0)) sp 16)) (md (at (edge-media) (fxmod i (len (edge-media)))))
+           (h1 (dg (dg (dg-pair h (c4/c4-parse-micro n)) (c4/c4-angle-udeg n)) (w17/v17-eval-css-len-px n 800 600 100 16 16 nil -65536 65536)))
+           (h2 (dg (dg h1 (c4/c4-color-rgba (cat "rgb(" (cat n " 7 8 / 50%)")))) (c4/c4-color-rgba (cat "oklab(0.5 " (cat n " 0)")))))
+           (h3 (dg (dg-bool h2 (c4/c4-sup-val-ok? 8 1 org)) (all-modes n 2 0 0)))
+           (h4 (dg-buf (dg-bool (dg-mat (dg h3 (cdr rx)) (car rx)) (fx/filterlayerv16-valid ly)) (fx/filterlayerv16-rgba ly) 0))
+           (h5 (dg-vars (dg-bool h4 (c4/c4-media-any (list md) 6710886404)) (w17/v17-css-compute-vars-b (map "--a" "x" "--b" "y") (map "--a" kw "--c" "var(--a, z)" "--b" (cat "var(--c)" kw)) t 4096) 0)))
+      (g-edges (fx+ i 1) (dg-url h5 (u/sec-url-parse (at (edge-url) (fxmod i (len (edge-url)))) (u/url-default-policy)))))))
+
+;; Digest of group `g` over `k` times its base case count.
+(def digest ((g i64) (k i64)) -> i64
+  (let ((h 2166136261))
+    (case g
+      ((1) (g-names 0 h)) ((2) (g-colours 0 (fx* k 3000) 11 h)) ((3) (g-lengths 0 (fx* k 3000) 22 h)) ((4) (g-vars 0 (fx* k 1200) 33 h))
+      ((5) (g-values 0 (fx* k 1500) 44 h)) ((6) (g-transforms 0 (fx* k 2000) 55 h)) ((7) (g-filters 0 (fx* k 40) 66 h)) ((9) (g-edges 0 h)) (else (g-v6 0 (fx* k 3000) 88 (g-urls 0 (fx* k 2500) 77 h))))))
+
+;; Digests recorded from the parent implementation at scale 1.
+(def- golden () -> (vec i64) (vec 1937948700 2259482283 3562369628 1100755850 3936786824 603217120 3829632074 2224957606 4102679912))
+
+;; Return 0, or the number of the first group whose digest moved.
+(def- run-from ((g i64)) -> i64 (cond ((fx> g 9) 0) ((fx= (digest g 1) (at (golden) (fx- g 1))) (run-from (fx+ g 1))) (t g)))
+;; Oversized and extreme inputs. Expected values are those of the parent implementation; `pins` returns 0, or 100 plus
+;; the number of the first check that fails.
+(def- rep ((s str) (k i64)) -> str
+  (if (fx<= k 0) "" (let ((h (rep s (fxshr k 1)))) (cat h (cat h (if (fx= (fxand k 1) 1) s ""))))))
+
+;; Colors split where padding goes: every number channel kind and the alpha channel of each syntax.
+(def- far-colors () -> (vec str)
+  (vec "rgb(" "50% 0 0)" "rgb(1 2 3 /" "50%)" "rgba(1, 2," "3.5e0, .25)" "hsl(" "120.5deg 50% 50%)" "hsl(120 50%" "25.5% / 1e-1)"
+       "color(srgb" " 50% .25 1e-1)" "color(srgb 1 0 0 /" " 25%)" "color(display-p3 0.1 0.2" " 0.3 / .5)" "oklab(" "0.5 0.1 -0.1)" "hwb(90 10%" " 20.5% / 0.5)"))
+
+;; Each split color keeps its short value when `pad` spaces move its later tokens past the 19-bit offset range.
+(def- far-ok? ((i i64) (pad str)) -> bool
+  (let ((cs (far-colors)))
+    (or (fx>= i (len cs))
+        (let* ((a (at cs i)) (b (at cs (fx+ i 1))) (v (c4/c4-color-rgba (cat a (cat " " b)))))
+          (and (fx>= v 0) (fx= (c4/c4-color-rgba (cat a (cat pad b))) v) (far-ok? (fx+ i 2) pad))))))
+
+;; Transforms about, and boxes at, offsets whose Q16 form wraps to a small value or stays out of range.
+(def- far-offs () -> (vec i64)
+  (vec 281474976710656 281474976710666 -281474976710656 140737488355328 562949953421312 524288 524289 -524288 -524289 281474976186368 281474976186367 1099511627776))
+(def- dg-far ((i i64) (h i64)) -> i64
+  (if (fx>= i 48) h
+    (let* ((o (at (far-offs) (fx/ i 4))) (r (fx/v16-parse-transform (at (vec "scale(1)" "scale(0.5)" "rotate(30deg)" "matrix(1, 0.5, -0.5, 1, 10, 20)") (fxmod i 4)) o (fxmod i 3)))
+           (c (fx/v16-compose-node-mat (fx/v16-mat-id) (fxmod i 5) o 0 0 0 (fx/v16-mat-scale 65536 32768) 1)))
+      (dg-far (fx+ i 1) (dg-mat (dg (dg-mat h (car r)) (cdr r)) c)))))
+
+(def- id-mat? ((m (? fx/Mat2D))) -> bool (fx= (dg-mat 0 m) (dg-mat 0 (fx/v16-mat-id))))
+(def- err? ((r (res/Result (list i64) str))) -> bool (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+(def- pin ((k i64)) -> bool
+  (let ((far 281474976710656))
+    (case k
+      ;; 131,072 strings before one `(`: a scan that restarts its search after each string is quadratic here.
+      ((1) (w17/v17-has-var? (cat (rep "''" 131072) "var(--a)")))
+      ((2) (not (w17/v17-has-var? (cat (rep "''" 131072) "'var(--a)'"))))
+      ((3) (fx= (c4/c4-color-rgba (cat "rgb(" (cat (rep " " 524282) "50% 0 0)"))) 2147483903))
+      ((4) (far-ok? 0 (rep " " 524282)))
+      ((5) (far-ok? 0 (rep " " 600001)))
+      ((6) (id-mat? (car (fx/v16-parse-transform "scale(1)" far 0))))
+      ((7) (id-mat? (fx/v16-compose-node-mat (fx/v16-mat-id) far 0 0 0 0 (fx/v16-mat-id) 0)))
+      ((8) (fx= (dg-far 0 2166136261) 299132226))
+      ((9) (err? (u/sec-punycode-decode-label (cat "xn--" (rep "a" 1048576)))))
+      (else (fx= (c4/c4-angle-udeg (rep "5" 1048576)) -200000000000)))))
+(def- pins ((k i64)) -> i64 (cond ((fx> k 10) 0) ((pin k) (pins (fx+ k 1))) (t (fx+ 100 k))))
+
+;; Return 0, the number of the first group whose digest moved, or that of the first failed pin (native and Wasm runs share this entry).
+(def main () -> i64 (let ((g (run-from 1))) (if (fx= g 0) (pins 1) g)))
