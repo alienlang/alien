@@ -1,0 +1,602 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/exact_markdown_poc/gen_unicode_tables.aln
+;;; Pure-Alien replacement for gen_unicode_tables.rs (zero Rust dependency).
+;;; Regenerates and verifies the exact_md.aln Unicode tables over U+0080..U+10FFFF:
+;;;   Line 1: alnum-range-tbl hex literal (sorted non-ASCII is_alphanumeric ranges, 6+6 hex digits each).
+;;;   Line 2: non-ASCII is_whitespace code points (must equal unicode-ws-p in exact_md.aln).
+;;; Sources General_Category (Lu|Ll|Lt|Lm|Lo|Nd|Nl|No and Zl|Zp|Zs) from lib/unicode_data_prop.aln plus
+;;; the compact Other_Alphabetic / Unicode 17.0 delta table (or raw UCD files when --ucd-dir DIR is given).
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/multi_target/exact_markdown_poc/gen_unicode_tables.aln [--check PATH] [--ucd-dir DIR] [--transitions]
+
+(import sh :as sh)
+(import str :as s)
+(import unicode_data_prop :as pd)
+
+;; Non-ASCII White_Space code points hardcoded in exact_md.aln unicode-ws-p.
+(def- expected-ws-list () -> str
+  "133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288")
+
+;; Compact sorted Other_Alphabetic + Unicode 17.0 non-letter/number alnum delta ranges (273 pairs of 6+6 hex).
+;; Combined with lib/unicode_data_prop General_Category {Ll,Lm,Lo,Lt,Lu,Nd,Nl,No}, reproduces the exact
+;; UCD Alphabetic | Numeric (Nd|Nl|No) set over U+0080..U+10FFFF.
+(def- other-alnum-delta-tbl () -> str
+  "00034500034500036300036f0005b00005bd0005bf0005bf0005c10005c20005c40005c50005c70005c700061000061a00064b00065700065900065f0006700006700006d60006dc0006e10006e40006e70006e80006ed0006ed00071100071100073000073f0007a60007b000081600081700081b00082300082500082700082900082c00088f00088f0008970008970008d40008df0008e30008e90008f000090300093a00093b00093e00094c00094e00094f0009550009570009620009630009810009830009be0009c40009c70009c80009cb0009cc0009d70009d70009e20009e3000a01000a03000a3e000a42000a47000a48000a4b000a4c000a51000a51000a70000a71000a75000a75000a81000a83000abe000ac5000ac7000ac9000acb000acc000ae2000ae3000afa000afc000b01000b03000b3e000b44000b47000b48000b4b000b4c000b56000b57000b62000b63000b82000b82000bbe000bc2000bc6000bc8000bca000bcc000bd7000bd7000c00000c04000c3e000c44000c46000c48000c4a000c4c000c55000c56000c5c000c5c000c62000c63000c81000c83000cbe000cc4000cc6000cc8000cca000ccc000cd5000cd6000cdc000cdc000ce2000ce3000cf3000cf3000d00000d03000d3e000d44000d46000d48000d4a000d4c000d57000d57000d62000d63000d81000d83000dcf000dd4000dd6000dd6000dd8000ddf000df2000df3000e31000e31000e34000e3a000e4d000e4d000eb1000eb1000eb4000eb9000ebb000ebc000ecd000ecd000f71000f83000f8d000f97000f99000fbc00102b00103600103800103800103b00103e00105600105900105e00106000106200106400106700106d00107100107400108200108d00108f00108f00109a00109d0017120017130017320017330017520017530017720017730017b60017c80018850018860018a90018a900192000192b001930001938001a17001a1b001a55001a5e001a61001a74001abf001ac0001acc001ace001b00001b04001b35001b43001b80001b82001ba1001ba9001bac001bad001be7001bf1001c24001c36001dd3001df40024b60024e9002de0002dff00a67400a67b00a69e00a69f00a7ce00a7cf00a7d200a7d200a7d400a7d400a7f100a7f100a80200a80200a80b00a80b00a82300a82700a88000a88100a8b400a8c300a8c500a8c500a8ff00a8ff00a92600a92a00a94700a95200a98000a98300a9b400a9bf00a9e500a9e500aa2900aa3600aa4300aa4300aa4c00aa4d00aa7b00aa7d00aab000aab000aab200aab400aab700aab800aabe00aabe00aaeb00aaef00aaf500aaf500abe300abea00fb1e00fb1e01037601037a010940010959010a01010a03010a05010a06010a0c010a0f010d24010d27010d69010d69010eab010eac010ec5010ec7010efa010efc0110000110020110380110450110730110740110800110820110b00110b80110c20110c20111000111020111270111320111450111460111800111820111b30111bf0111ce0111cf01122c01123401123701123701123e01123e0112410112410112df0112e801130001130301133e01134401134701134801134b01134c0113570113570113620113630113b80113c00113c20113c20113c50113c50113c70113ca0113cc0113cd0114350114410114430114450114b00114c10115af0115b50115b80115be0115dc0115dd01163001163e0116400116400116ab0116b501171d01172a01182c01183801193001193501193701193801193b01193c0119400119400119420119420119d10119d70119da0119df0119e40119e4011a01011a0a011a35011a39011a3b011a3e011a51011a5b011a8a011a97011b60011b67011c2f011c36011c38011c3e011c92011ca7011ca9011cb6011d31011d36011d3a011d3a011d3c011d3d011d3f011d41011d43011d43011d47011d47011d8a011d8e011d90011d91011d93011d96011db0011ddb011de0011de9011ef3011ef6011f00011f01011f03011f03011f34011f3a011f3e011f4001611e01612e016ea0016eb8016ebb016ed3016f4f016f4f016f51016f87016f8f016f92016ff0016ff60187f80187ff018d09018d1e018d80018df201bc9e01bc9e01e00001e00601e00801e01801e01b01e02101e02301e02401e02601e02a01e08f01e08f01e6c001e6de01e6e001e6f501e6fe01e6ff01e94701e94701f13001f14901f15001f16901f17001f18902b73a02b73f02cea202cead0323b0033479")
+
+;; Number of 6+6 hex range pairs in other-alnum-delta-tbl.
+(def- other-alnum-delta-count () -> i64 273)
+
+;; Decode one hex digit byte (0-9, a-f, A-F); returns -1 if invalid.
+(def- hex-digit-val ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+;; Encode a 4-bit nibble 0..15 to lowercase ASCII hex byte.
+(def- hex-char ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Decode a 6-hex-digit code point at byte offset i of tbl.
+(def- hex6-at ((tbl str) (i i64)) -> i64
+  (fxor (fxshl (hex-digit-val (at tbl i)) 20)
+        (fxor (fxshl (hex-digit-val (at tbl (fx+ i 1))) 16)
+              (fxor (fxshl (hex-digit-val (at tbl (fx+ i 2))) 12)
+                    (fxor (fxshl (hex-digit-val (at tbl (fx+ i 3))) 8)
+                          (fxor (fxshl (hex-digit-val (at tbl (fx+ i 4))) 4)
+                                (hex-digit-val (at tbl (fx+ i 5)))))))))
+
+;; Append a 6-digit lowercase hex encoding of v onto sb.
+(def- push-hex6 ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (hex-char (fxand (fxshr v 20) 15))))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (hex-char (fxand (fxshr v 16) 15))))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (hex-char (fxand (fxshr v 12) 15))))
+         ((s4 !strbuf) (strbuf-push-byte! s3 (hex-char (fxand (fxshr v 8) 15))))
+         ((s5 !strbuf) (strbuf-push-byte! s4 (hex-char (fxand (fxshr v 4) 15)))))
+    (strbuf-push-byte! s5 (hex-char (fxand v 15)))))
+
+;; Binary search sorted 6+6 hex range table tbl[lo..hi) for code point c.
+(def- range-bsearch ((tbl str) (c i64) (lo i64) (hi i64)) -> bool
+  (if (fx>= lo hi)
+    nil
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (base (fx* mid 12)))
+      (cond
+        ((fx< c (hex6-at tbl base)) (range-bsearch tbl c lo mid))
+        ((fx> c (hex6-at tbl (fx+ base 6))) (range-bsearch tbl c (fx+ mid 1) hi))
+        (t t)))))
+
+;; True iff cp has General_Category in {Ll, Lm, Lo, Lt, Lu, Nd, Nl, No} in UCD 16.0.0.
+(def- gc-alnum-p ((cp i64)) -> bool
+  (let ((g (pd/gc-of cp)))
+    (or (and (fx>= g 5) (fx<= g 9))
+        (and (fx>= g 13) (fx<= g 15)))))
+
+;; True iff non-ASCII scalar cp is Unicode alphanumeric (Alphabetic | Nd | Nl | No).
+(def- nonascii-alnum-p ((cp i64)) -> bool
+  (or (gc-alnum-p cp)
+      (range-bsearch (other-alnum-delta-tbl) cp 0 (other-alnum-delta-count))))
+
+;; True iff non-ASCII scalar cp has Unicode White_Space property (Zl | Zp | Zs | U+0085 NEL).
+(def- nonascii-ws-p ((cp i64)) -> bool
+  (let ((g (pd/gc-of cp)))
+    (or (fx= cp 133) (and (fx>= g 27) (fx<= g 29)))))
+
+;; Parse a variable-length hex integer from s[i..hi), returning -1 on invalid digit or empty slice.
+(def- parse-hex-loop ((s str) (i i64) (hi i64) (acc i64)) -> i64
+  (if (fx>= i hi)
+    acc
+    (let ((d (hex-digit-val (at s i))))
+      (if (fx< d 0) -1 (parse-hex-loop s (fx+ i 1) hi (fxor (fxshl acc 4) d))))))
+
+;; Parse a UCD hex scalar or range "AAAA" or "AAAA..BBBB" into (lo . hi), or (-1 . -1) on error.
+(def- parse-ucd-range ((tok str)) -> (pair i64 i64)
+  (let* ((t0 (s/trim tok))
+         (dots (string-find t0 ".." 0)))
+    (if (fx< dots 0)
+      (let ((v (if (fx> (len t0) 0) (parse-hex-loop t0 0 (len t0) 0) -1)))
+        (cons v v))
+      (let ((a (parse-hex-loop t0 0 dots 0))
+            (b (parse-hex-loop t0 (fx+ dots 2) (len t0) 0)))
+        (cons a b)))))
+
+;; Mark bits in bitmap [lo..hi] inclusive (clamped to non-ASCII scalar range 0x80..0x10FFFF).
+(def- mark-range-bits ((bm !u8-vec) (cp i64) (hi i64)) -> !u8-vec
+  (cond
+    ((or (fx> cp hi) (fx>= cp 1114112)) bm)
+    ((and (fx>= cp 55296) (fx<= cp 57343)) (mark-range-bits bm 57344 hi))
+    (t
+     (mark-range-bits (if (fx>= cp 128) (u8-vec-set bm cp 1) bm) (fx+ cp 1) hi))))
+
+;; Populate bitmap from a UCD property file (DerivedCoreProperties.txt or PropList.txt) matching prop-name.
+(def- load-ucd-prop-lines ((lines (list str)) (prop-name str) (bm !u8-vec)) -> !u8-vec
+  (if (null lines)
+    bm
+    (let* ((raw (car lines))
+           (hash (string-find raw "#" 0))
+           (line (s/trim (if (fx< hash 0) raw (sub raw 0 hash))))
+           (semi (string-find line ";" 0)))
+      (if (fx< semi 0)
+        (load-ucd-prop-lines (cdr lines) prop-name bm)
+        (let ((prop (s/trim (sub line (fx+ semi 1) (len line)))))
+          (if (equal prop prop-name)
+            (let ((r (parse-ucd-range (sub line 0 semi))))
+              (if (and (fx>= (car r) 0) (fx>= (cdr r) (car r)))
+                (load-ucd-prop-lines (cdr lines) prop-name (mark-range-bits bm (car r) (cdr r)))
+                (load-ucd-prop-lines (cdr lines) prop-name bm)))
+            (load-ucd-prop-lines (cdr lines) prop-name bm)))))))
+
+;; Populate bitmap with Nd/Nl/No code points from UCD UnicodeData.txt.
+(def- load-ucd-numeric-lines ((lines (list str)) (bm !u8-vec)) -> !u8-vec
+  (if (null lines)
+    bm
+    (let* ((line (s/trim (car lines)))
+           (s1 (string-find line ";" 0))
+           (s2 (if (fx>= s1 0) (string-find line ";" (fx+ s1 1)) -1))
+           (s3 (if (fx>= s2 0) (string-find line ";" (fx+ s2 1)) -1)))
+      (if (fx< s3 0)
+        (load-ucd-numeric-lines (cdr lines) bm)
+        (let ((gc (sub line (fx+ s2 1) s3)))
+          (if (or (equal gc "Nd") (equal gc "Nl") (equal gc "No"))
+            (let ((cp (parse-hex-loop line 0 s1 0)))
+              (load-ucd-numeric-lines (cdr lines) (if (fx>= cp 128) (u8-vec-set bm cp 1) bm)))
+            (load-ucd-numeric-lines (cdr lines) bm)))))))
+
+;; Sweep U+0080..U+10FFFF using built-in lib/unicode_data_prop + delta table to emit (alnum-hex ws-csv count).
+(def- sweep-builtin ((cp i64) (rlo i64) (rhi i64) (sb !strbuf) (cnt i64) (ws-sb !strbuf) (ws-first bool)) -> (vec any)
+  (cond
+    ((fx>= cp 1114112)
+     (let (((sb1 !strbuf) (if (fx>= rlo 0) (push-hex6 (push-hex6 sb rlo) rhi) sb)))
+       (vec (strbuf-to-str sb1) (strbuf-to-str ws-sb) (if (fx>= rlo 0) (fx+ cnt 1) cnt))))
+    ((and (fx>= cp 55296) (fx<= cp 57343))
+     (if (fx>= rlo 0)
+       (sweep-builtin 57344 -1 -1 (push-hex6 (push-hex6 sb rlo) rhi) (fx+ cnt 1) ws-sb ws-first)
+       (sweep-builtin 57344 -1 -1 sb cnt ws-sb ws-first)))
+    (t
+     (let* ((is-w (nonascii-ws-p cp))
+            ((ws1 !strbuf) (if is-w
+                             (let (((w0 !strbuf) (if ws-first ws-sb (strbuf-push-byte! ws-sb 44))))
+                               (strbuf-push-str! w0 (str cp)))
+                             ws-sb))
+            (wf1 (if is-w nil ws-first))
+            (is-a (nonascii-alnum-p cp)))
+       (cond
+         (is-a
+          (cond
+            ((fx< rlo 0) (sweep-builtin (fx+ cp 1) cp cp sb cnt ws1 wf1))
+            ((fx= (fx+ rhi 1) cp) (sweep-builtin (fx+ cp 1) rlo cp sb cnt ws1 wf1))
+            (t (sweep-builtin (fx+ cp 1) cp cp (push-hex6 (push-hex6 sb rlo) rhi) (fx+ cnt 1) ws1 wf1))))
+         ((fx>= rlo 0)
+          (sweep-builtin (fx+ cp 1) -1 -1 (push-hex6 (push-hex6 sb rlo) rhi) (fx+ cnt 1) ws1 wf1))
+         (t (sweep-builtin (fx+ cp 1) -1 -1 sb cnt ws1 wf1)))))))
+
+;; Sweep U+0080..U+10FFFF from loaded UCD bitmaps to emit (alnum-hex ws-csv count).
+(def- sweep-bitmaps ((al u8-vec) (ws u8-vec) (cp i64) (rlo i64) (rhi i64) (sb !strbuf) (cnt i64) (ws-sb !strbuf) (ws-first bool)) -> (vec any)
+  (cond
+    ((fx>= cp 1114112)
+     (let (((sb1 !strbuf) (if (fx>= rlo 0) (push-hex6 (push-hex6 sb rlo) rhi) sb)))
+       (vec (strbuf-to-str sb1) (strbuf-to-str ws-sb) (if (fx>= rlo 0) (fx+ cnt 1) cnt))))
+    ((and (fx>= cp 55296) (fx<= cp 57343))
+     (if (fx>= rlo 0)
+       (sweep-bitmaps al ws 57344 -1 -1 (push-hex6 (push-hex6 sb rlo) rhi) (fx+ cnt 1) ws-sb ws-first)
+       (sweep-bitmaps al ws 57344 -1 -1 sb cnt ws-sb ws-first)))
+    (t
+     (let* ((is-w (fx= (at ws cp) 1))
+            ((ws1 !strbuf) (if is-w
+                             (let (((w0 !strbuf) (if ws-first ws-sb (strbuf-push-byte! ws-sb 44))))
+                               (strbuf-push-str! w0 (str cp)))
+                             ws-sb))
+            (wf1 (if is-w nil ws-first))
+            (is-a (fx= (at al cp) 1)))
+       (cond
+         (is-a
+          (cond
+            ((fx< rlo 0) (sweep-bitmaps al ws (fx+ cp 1) cp cp sb cnt ws1 wf1))
+            ((fx= (fx+ rhi 1) cp) (sweep-bitmaps al ws (fx+ cp 1) rlo cp sb cnt ws1 wf1))
+            (t (sweep-bitmaps al ws (fx+ cp 1) cp cp (push-hex6 (push-hex6 sb rlo) rhi) (fx+ cnt 1) ws1 wf1))))
+         ((fx>= rlo 0)
+          (sweep-bitmaps al ws (fx+ cp 1) -1 -1 (push-hex6 (push-hex6 sb rlo) rhi) (fx+ cnt 1) ws1 wf1))
+         (t (sweep-bitmaps al ws (fx+ cp 1) -1 -1 sb cnt ws1 wf1)))))))
+
+;; Load raw UCD bitmaps from ucd-dir into #(ok alnum-bm ws-bm).
+(def- load-ucd-bitmaps ((ucd-dir str)) -> (vec any) (!io !fs-ro)
+  (let* ((dcp (sh/path-join ucd-dir "DerivedCoreProperties.txt"))
+         (pl (sh/path-join ucd-dir "PropList.txt"))
+         (ud (sh/path-join ucd-dir "UnicodeData.txt")))
+    (if (and (sh/file-p dcp) (sh/file-p pl) (sh/file-p ud))
+      (let* (((al0 !u8-vec) (u8-vec-make 1114112 0))
+             ((al1 !u8-vec) (load-ucd-prop-lines (s/split-lines (read-file dcp)) "Alphabetic" al0))
+             (al2 (load-ucd-numeric-lines (s/split-lines (read-file ud)) al1))
+             ((ws0 !u8-vec) (u8-vec-make 1114112 0))
+             (ws1 (load-ucd-prop-lines (s/split-lines (read-file pl)) "White_Space" ws0)))
+        (vec t al2 ws1))
+      (progn
+        (print-err (cat "[FAIL] gen_unicode_tables.aln: missing UCD files in " ucd-dir))
+        (vec nil nil nil)))))
+
+;; Generate tables from loaded UCD bitmaps inside ucd-dir.
+(def- generate-from-ucd ((ucd-dir str)) -> (vec any) (!io !fs-ro)
+  (let ((bm (load-ucd-bitmaps ucd-dir)))
+    (if (at bm 0)
+      (sweep-bitmaps (at bm 1) (at bm 2) 128 -1 -1 (strbuf-new 12288) 0 (strbuf-new 256) t)
+      (vec "" "" -1))))
+
+;; Verify structural invariants of a 6+6 hex range table (sorted, non-overlapping, maximally merged, valid scalars).
+(def- validate-hex-table ((tbl str) (i i64) (n i64) (prev-hi i64)) -> str
+  (cond
+    ((not (fx= (mod n 12) 0)) "table length is not a multiple of 12")
+    ((fx>= i n) "")
+    (t
+     (let ((lo (hex6-at tbl i))
+           (hi (hex6-at tbl (fx+ i 6))))
+       (cond
+         ((or (fx< lo 128) (fx> hi 1114111)) (cat "out-of-range scalar at offset " (str i)))
+         ((fx> lo hi) (cat "inverted range at offset " (str i)))
+         ((and (fx<= lo 57343) (fx>= hi 55296)) (cat "surrogate range at offset " (str i)))
+         ((and (fx>= prev-hi 0) (fx<= lo (fx+ prev-hi 1)))
+          (cat "unsorted, overlapping, or unmerged range at offset " (str i)))
+         (t (validate-hex-table tbl (fx+ i 12) n hi)))))))
+
+;; Skip to end of line comment starting at i.
+(def- skip-comment ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (at src i) 10) (fx+ i 1))
+    (t (skip-comment src (fx+ i 1) n))))
+
+;; Skip a double-quoted string literal starting at opening quote index i; returns index after closing quote or -1.
+(def- skip-string-loop ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (at src i) 92) (skip-string-loop src (fx+ i 2) n))
+    ((fx= (at src i) 34) (fx+ i 1))
+    (t (skip-string-loop src (fx+ i 1) n))))
+
+;; Scan balanced parentheses starting at index after opening '(' (depth=1); returns index after matching ')' or -1.
+(def- scan-balanced ((src str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx= depth 0) i)
+    ((fx>= i n) -1)
+    (t
+     (let ((b (at src i)))
+       (cond
+         ((fx= b 59) (scan-balanced src (skip-comment src i n) n depth))
+         ((fx= b 34)
+          (let ((nxt (skip-string-loop src (fx+ i 1) n)))
+            (if (fx< nxt 0) -1 (scan-balanced src nxt n depth))))
+         ((fx= b 40) (scan-balanced src (fx+ i 1) n (fx+ depth 1)))
+         ((fx= b 41) (scan-balanced src (fx+ i 1) n (fx- depth 1)))
+         (t (scan-balanced src (fx+ i 1) n depth)))))))
+
+;; Find top-level (def- <name> ...) or (def <name> ...) form in src (ignoring comments/strings); returns form text or "".
+(def- find-top-def-loop ((src str) (i i64) (n i64) (depth i64) (want1 str) (want2 str)) -> str
+  (if (fx>= i n)
+    ""
+    (let ((b (at src i)))
+      (cond
+        ((fx= b 59) (find-top-def-loop src (skip-comment src i n) n depth want1 want2))
+        ((fx= b 34)
+         (let ((nxt (skip-string-loop src (fx+ i 1) n)))
+           (if (fx< nxt 0) "" (find-top-def-loop src nxt n depth want1 want2))))
+        ((and (fx= depth 0) (fx= b 40))
+         (let* ((end (scan-balanced src (fx+ i 1) n 1))
+                (m1 (fx<= (fx+ i (len want1)) n))
+                (m2 (fx<= (fx+ i (len want2)) n)))
+           (cond
+             ((fx< end 0) "")
+             ((or (and m1 (equal (sub src i (fx+ i (len want1))) want1))
+                  (and m2 (equal (sub src i (fx+ i (len want2))) want2)))
+              (sub src i end))
+             (t (find-top-def-loop src end n 0 want1 want2)))))
+        ((fx= b 40) (find-top-def-loop src (fx+ i 1) n (fx+ depth 1) want1 want2))
+        ((fx= b 41) (find-top-def-loop src (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) want1 want2))
+        (t (find-top-def-loop src (fx+ i 1) n depth want1 want2))))))
+
+;; Extract top-level def/def- form named name from Alien source src, or "" if missing.
+(def- extract-def-form ((src str) (name str)) -> str
+  (find-top-def-loop src 0 (len src) 0 (cat "(def- " name " ") (cat "(def " name " ")))
+
+;; True iff byte b is ASCII whitespace.
+(def- ws-byte-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; Scan atom end index from i..n.
+(def- scan-atom-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (at s i)))
+      (if (or (ws-byte-p b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59))
+        i
+        (scan-atom-end s (fx+ i 1) n)))))
+
+;; Tokenize a single Alien S-expression form into a list of tokens ("(", ")", quoted strings, or atoms).
+(def- tokenize-form ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((b (at s i)))
+      (cond
+        ((ws-byte-p b) (tokenize-form s (fx+ i 1) n acc))
+        ((fx= b 59) (tokenize-form s (skip-comment s i n) n acc))
+        ((fx= b 40) (tokenize-form s (fx+ i 1) n (cons "(" acc)))
+        ((fx= b 41) (tokenize-form s (fx+ i 1) n (cons ")" acc)))
+        ((fx= b 34)
+         (let ((e (skip-string-loop s (fx+ i 1) n)))
+           (if (fx< e 0) nil (tokenize-form s e n (cons (sub s i e) acc)))))
+        (t
+         (let ((e (scan-atom-end s i n)))
+           (tokenize-form s e n (cons (sub s i e) acc))))))))
+
+;; Strictly tail-recursive stack-based S-expression parser over token list.
+(def- parse-sexp-loop ((toks (list str)) (st (list any))) -> (pair bool any)
+  (if (null toks)
+    (if (and (not (null st)) (null (cdr st)))
+      (cons t (reverse (car st)))
+      (cons nil nil))
+    (let ((tk (car toks)))
+      (cond
+        ((equal tk "(") (parse-sexp-loop (cdr toks) (cons nil st)))
+        ((equal tk ")")
+         (if (or (null st) (null (cdr st)))
+           (cons nil nil)
+           (let ((done (reverse (car st))))
+             (parse-sexp-loop (cdr toks) (cons (cons done (cadr st)) (cddr st))))))
+        (t (parse-sexp-loop (cdr toks) (cons (cons tk (car st)) (cdr st))))))))
+
+;; Parse a single top-level S-expression form string into (t . list) or (nil . nil).
+(def- parse-one-form ((form-str str)) -> (pair bool any)
+  (if (fx= (len form-str) 0)
+    (cons nil nil)
+    (let ((r (parse-sexp-loop (tokenize-form form-str 0 (len form-str) nil) (list nil))))
+      (if (and (car r) (pairp (cdr r)) (null (cddr r)) (pairp (cadr r)))
+        (cons t (cadr r))
+        (cons nil nil)))))
+
+;; Parse a non-negative decimal integer atom string, returning -1 on error.
+(def- parse-dec-atom ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx= n 0) -1)
+    ((fx>= i n) acc)
+    (t
+     (let ((b (at s i)))
+       (if (and (fx>= b 48) (fx<= b 57))
+         (parse-dec-atom s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+         -1)))))
+
+;; Append inclusive integer range [lo..hi] onto acc.
+(def- push-int-range ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx> lo hi) acc (push-int-range (fx+ lo 1) hi (cons lo acc))))
+
+;; Extract code points from a single clause (fx= var N) or (and (fx>= var LO) (fx<= var HI)); returns (ok . cps).
+(def- eval-ws-clause ((cl any) (var str)) -> (pair bool (list i64))
+  (cond
+    ((not (pairp cl)) (cons nil nil))
+    ((and (equal (car cl) "fx=") (fx= (len cl) 3) (equal (nth 1 cl) var) (stringp (nth 2 cl)))
+     (let ((v (parse-dec-atom (nth 2 cl) 0 (len (nth 2 cl)) 0)))
+       (if (fx>= v 0) (cons t (list v)) (cons nil nil))))
+    ((and (equal (car cl) "and") (fx= (len cl) 3) (pairp (nth 1 cl)) (pairp (nth 2 cl)))
+     (let ((a (nth 1 cl))
+           (b (nth 2 cl)))
+       (if (and (equal (car a) "fx>=") (fx= (len a) 3) (equal (nth 1 a) var) (stringp (nth 2 a))
+                (equal (car b) "fx<=") (fx= (len b) 3) (equal (nth 1 b) var) (stringp (nth 2 b)))
+         (let ((lo (parse-dec-atom (nth 2 a) 0 (len (nth 2 a)) 0))
+               (hi (parse-dec-atom (nth 2 b) 0 (len (nth 2 b)) 0)))
+           (if (and (fx>= lo 0) (fx<= lo hi) (fx<= (fx- hi lo) 4096))
+             (cons t (push-int-range lo hi nil))
+             (cons nil nil)))
+         (cons nil nil))))
+    (t (cons nil nil))))
+
+;; Collect code points from a list of clauses inside (or ...), supporting nested (or ...) via worklist stack.
+(def- collect-ws-worklist ((work (list any)) (var str) (acc (list i64))) -> (pair bool (list i64))
+  (if (null work)
+    (cons t acc)
+    (let ((item (car work)))
+      (cond
+        ((and (pairp item) (equal (car item) "or"))
+         (collect-ws-worklist (append (cdr item) (cdr work)) var acc))
+        (t
+         (let ((r (eval-ws-clause item var)))
+           (if (car r)
+             (collect-ws-worklist (cdr work) var (append (cdr r) acc))
+             (cons nil nil))))))))
+
+;; Insert x into ascending sorted list xs using reversed prefix acc (strictly tail-recursive).
+(def- insert-i64-loop ((x i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs) (reverse (cons x acc)))
+    ((fx<= x (car xs)) (append (reverse acc) (cons x xs)))
+    (t (insert-i64-loop x (cdr xs) (cons (car xs) acc)))))
+
+;; Sort a small list of i64 ascending (strictly tail-recursive).
+(def- sort-i64s-loop ((xs (list i64)) (sorted (list i64))) -> (list i64)
+  (if (null xs)
+    sorted
+    (sort-i64s-loop (cdr xs) (insert-i64-loop (car xs) sorted nil))))
+
+;; Format sorted integer list as deduplicated comma-separated CSV string.
+(def- ints-to-csv-loop ((xs (list i64)) (prev i64) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let ((x (car xs)))
+      (if (fx= x prev)
+        (ints-to-csv-loop (cdr xs) prev sb)
+        (let (((s1 !strbuf) (if (fx< prev 0) sb (strbuf-push-byte! sb 44))))
+          (ints-to-csv-loop (cdr xs) x (strbuf-push-str! s1 (str x))))))))
+
+;; Verify actual (def- unicode-ws-p ((c i64)) -> bool ...) predicate in exact_md.aln; returns "" or error msg.
+(def- verify-unicode-ws-pred ((src str) (want-nonascii-csv str)) -> str
+  (let* ((form-s (extract-def-form src "unicode-ws-p"))
+         (pr (parse-one-form form-s)))
+    (if (not (car pr))
+      "missing or unparseable (def- unicode-ws-p ...) definition"
+      (let ((f (cdr pr)))
+        (if (or (not (fx= (len f) 6))
+                (not (equal (nth 1 f) "unicode-ws-p"))
+                (not (pairp (nth 2 f)))
+                (not (fx= (len (nth 2 f)) 1))
+                (not (pairp (car (nth 2 f))))
+                (not (equal (nth 3 f) "->"))
+                (not (equal (nth 4 f) "bool")))
+          "unicode-ws-p has unexpected signature"
+          (let* ((var (car (car (nth 2 f))))
+                 (body (nth 5 f)))
+            (if (or (not (pairp body))
+                    (not (fx= (len body) 4))
+                    (not (equal (car body) "if"))
+                    (not (equal (nth 1 body) (list "fx<" var "128"))))
+              "unicode-ws-p body must be (if (fx< c 128) <ascii> <non-ascii>)"
+              (let ((asc (collect-ws-worklist (list (nth 2 body)) var nil))
+                    (non (collect-ws-worklist (list (nth 3 body)) var nil)))
+                (cond
+                  ((not (car asc)) "unicode-ws-p ASCII branch contains unsupported/invalid clause")
+                  ((not (car non)) "unicode-ws-p non-ASCII branch contains unsupported/invalid clause")
+                  (t
+                   (let ((asc-csv (ints-to-csv-loop (sort-i64s-loop (cdr asc) nil) -1 (strbuf-new 64)))
+                         (non-csv (ints-to-csv-loop (sort-i64s-loop (cdr non) nil) -1 (strbuf-new 128))))
+                     (cond
+                       ((not (equal asc-csv "9,10,11,12,13,32"))
+                        (cat "unicode-ws-p ASCII set mismatch: got " asc-csv))
+                       ((not (equal non-csv want-nonascii-csv))
+                        (cat "unicode-ws-p non-ASCII set mismatch: got " non-csv ", expected " want-nonascii-csv))
+                       (t "")))))))))))))
+
+;; Verify named (def- alnum-range-tbl ...) and (def- alnum-range-count ...) definitions in exact_md.aln.
+(def- verify-alnum-defs ((src str) (tbl str) (nr i64)) -> str
+  (let* ((t-pr (parse-one-form (extract-def-form src "alnum-range-tbl")))
+         (c-pr (parse-one-form (extract-def-form src "alnum-range-count")))
+         (want-t (cat "\"" tbl "\""))
+         (want-c (str nr)))
+    (cond
+      ((or (not (car t-pr)) (not (fx= (len (cdr t-pr)) 6))
+           (not (equal (nth 1 (cdr t-pr)) "alnum-range-tbl"))
+           (not (equal (nth 5 (cdr t-pr)) want-t)))
+       "alnum-range-tbl definition missing or out of sync (rerun gen_unicode_tables.aln)")
+      ((or (not (car c-pr)) (not (fx= (len (cdr c-pr)) 6))
+           (not (equal (nth 1 (cdr c-pr)) "alnum-range-count"))
+           (not (equal (nth 5 (cdr c-pr)) want-c)))
+       (cat "alnum-range-count definition missing or does not match " want-c))
+      (t ""))))
+
+;; Verify exact_md.aln embeds exact named alnum-range-tbl, alnum-range-count, and unicode-ws-p predicate.
+(def- check-exact-md ((md-path str) (tbl str) (ws-csv str) (nr i64)) -> i64 (!io !fs-ro)
+  (if (not (sh/file-p md-path))
+    (progn (print-err (cat "[FAIL] gen_unicode_tables.aln: file not found: " md-path)) 1)
+    (let* ((src (read-file md-path))
+           (inv (validate-hex-table tbl 0 (len tbl) -1))
+           (al-err (verify-alnum-defs src tbl nr))
+           (ws-err (verify-unicode-ws-pred src ws-csv)))
+      (cond
+        ((not (equal inv ""))
+         (progn (print-err (cat "[FAIL] generated alnum table invalid: " inv)) 1))
+        ((not (equal al-err ""))
+         (progn (print-err (cat "[FAIL] " md-path ": " al-err)) 1))
+        ((not (equal ws-csv (expected-ws-list)))
+         (progn (print-err (cat "[FAIL] UCD non-ASCII White_Space set mismatch: got " ws-csv)) 1))
+        ((not (equal ws-err ""))
+         (progn (print-err (cat "[FAIL] " md-path ": " ws-err)) 1))
+        (t
+         (progn
+           (print (cat "UNICODE_TABLES: PASS (" (str nr) " alnum ranges, 19 non-ASCII whitespace scalars)"))
+           0))))))
+
+;; Emit every unique non-ASCII transition point (deduplicated via last-added) using built-in predicates.
+(def- collect-transitions ((cp i64) (has-prev bool) (prev-a bool) (prev-w bool) (last-added i64) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (cond
+    ((fx>= cp 1114112) (cons (strbuf-to-str sb) cnt))
+    ((and (fx>= cp 55296) (fx<= cp 57343))
+     (collect-transitions 57344 has-prev prev-a prev-w last-added sb cnt))
+    (t
+     (let* ((a (nonascii-alnum-p cp))
+            (w (nonascii-ws-p cp))
+            (changed (or (not has-prev) (not (eq a prev-a)) (not (eq w prev-w)))))
+       (if changed
+         (let* ((prev-cp (fx- cp 1))
+                (add-prev (and (fx> cp 128)
+                               (not (fx= prev-cp last-added))
+                               (not (and (fx>= prev-cp 55296) (fx<= prev-cp 57343)))))
+                ((s1 !strbuf) (if add-prev
+                                (strbuf-push-str! (if (fx> cnt 0) (strbuf-push-byte! sb 44) sb) (str prev-cp))
+                                sb))
+                (c1 (if add-prev (fx+ cnt 1) cnt))
+                ((s2 !strbuf) (strbuf-push-str! (if (fx> c1 0) (strbuf-push-byte! s1 44) s1) (str cp))))
+           (collect-transitions (fx+ cp 1) t a w cp s2 (fx+ c1 1)))
+         (collect-transitions (fx+ cp 1) t a w last-added sb cnt))))))
+
+;; Emit every unique non-ASCII transition point (deduplicated via last-added) from loaded UCD bitmaps.
+(def- collect-transitions-bm ((al u8-vec) (ws u8-vec) (cp i64) (has-prev bool) (prev-a bool) (prev-w bool)
+                              (last-added i64) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (cond
+    ((fx>= cp 1114112) (cons (strbuf-to-str sb) cnt))
+    ((and (fx>= cp 55296) (fx<= cp 57343))
+     (collect-transitions-bm al ws 57344 has-prev prev-a prev-w last-added sb cnt))
+    (t
+     (let* ((a (fx= (at al cp) 1))
+            (w (fx= (at ws cp) 1))
+            (changed (or (not has-prev) (not (eq a prev-a)) (not (eq w prev-w)))))
+       (if changed
+         (let* ((prev-cp (fx- cp 1))
+                (add-prev (and (fx> cp 128)
+                               (not (fx= prev-cp last-added))
+                               (not (and (fx>= prev-cp 55296) (fx<= prev-cp 57343)))))
+                ((s1 !strbuf) (if add-prev
+                                (strbuf-push-str! (if (fx> cnt 0) (strbuf-push-byte! sb 44) sb) (str prev-cp))
+                                sb))
+                (c1 (if add-prev (fx+ cnt 1) cnt))
+                ((s2 !strbuf) (strbuf-push-str! (if (fx> c1 0) (strbuf-push-byte! s1 44) s1) (str cp))))
+           (collect-transitions-bm al ws (fx+ cp 1) t a w cp s2 (fx+ c1 1)))
+         (collect-transitions-bm al ws (fx+ cp 1) t a w last-added sb cnt))))))
+
+;; Parse CLI arguments into (has-check check-path has-ucd-dir ucd-dir has-transitions err).
+(def- parse-args ((args (list str)) (has-check bool) (chk str) (has-ucd-dir bool) (ucd str) (has-transitions bool)) -> (vec any)
+  (if (null args)
+    (vec has-check chk has-ucd-dir ucd has-transitions "")
+    (let ((a (car args)))
+      (cond
+        ((equal a "--transitions") (parse-args (cdr args) has-check chk has-ucd-dir ucd t))
+        ((and (equal a "--check") (not (null (cdr args))))
+         (parse-args (cddr args) t (cadr args) has-ucd-dir ucd has-transitions))
+        ((and (equal a "--ucd-dir") (not (null (cdr args))))
+         (parse-args (cddr args) has-check chk t (cadr args) has-transitions))
+        (t (vec has-check chk has-ucd-dir ucd has-transitions (cat "unknown or incomplete argument: " a)))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((parsed (parse-args (cdr (sys-argv)) nil "" nil "" nil))
+         (has-check (at parsed 0))
+         (chk-path (at parsed 1))
+         (has-ucd-dir (at parsed 2))
+         (ucd-dir (at parsed 3))
+         (has-transitions (at parsed 4))
+         (err (at parsed 5)))
+    (cond
+      ((not (equal err ""))
+       (progn (print-err (cat "[FAIL] gen_unicode_tables.aln: " err)) 2))
+      ((and has-check (equal chk-path ""))
+       (progn (print-err "[FAIL] gen_unicode_tables.aln: empty --check path") 2))
+      ((and has-ucd-dir (equal ucd-dir ""))
+       (progn (print-err "[FAIL] gen_unicode_tables.aln: empty --ucd-dir path") 2))
+      ((and has-transitions has-check)
+       (progn (print-err "[FAIL] gen_unicode_tables.aln: cannot combine --transitions with --check") 2))
+      (has-transitions
+       (if (not has-ucd-dir)
+         (let ((res (collect-transitions 128 nil nil nil -1 (strbuf-new 16384) 0)))
+           (print (car res))
+           0)
+         (let ((bm (load-ucd-bitmaps ucd-dir)))
+           (if (at bm 0)
+             (let ((res (collect-transitions-bm (at bm 1) (at bm 2) 128 nil nil nil -1 (strbuf-new 16384) 0)))
+               (print (car res))
+               0)
+             1))))
+      (t
+       (let* ((gen (if (not has-ucd-dir)
+                     (sweep-builtin 128 -1 -1 (strbuf-new 12288) 0 (strbuf-new 256) t)
+                     (generate-from-ucd ucd-dir)))
+              (tbl (at gen 0))
+              (ws-csv (at gen 1))
+              (nr (at gen 2)))
+         (cond
+           ((fx< nr 0) 1)
+           (has-check (check-exact-md chk-path tbl ws-csv nr))
+           (t (progn (print tbl) (print ws-csv) 0))))))))
