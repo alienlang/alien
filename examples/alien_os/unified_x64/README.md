@@ -68,6 +68,16 @@ Errors are negative (`AOS_EPERM`, `AOS_EAGAIN`, `AOS_ENOEXEC`, `AOS_ERR_MOVED`, 
 - [`test_kabi.aln`](test_kabi.aln): pins the emitted hardware stubs, kills ABI and host-UAPI lock mutants, and differentially tests the spawn capability mask and grant-zone lookups.
 - [`build_unified.aln`](build_unified.aln): pure-Alien build of everything plus `disk.img` (sector pattern, test ELFs and 14 malformed ELF variants) and its `disk.map`. [`linux_baseline.c`](vmm/linux_baseline.c) is the host syscall baseline.
 
+## Kernel test scripts
+
+The Capstone Wave-1, Wave-2 and AlienFS test modes of `unified_test.elf` are data, not kernel code:
+
+- **Scripts:** `capstone_ktest/capstone_kt_{w1,w2,afs_*}.aln` read top to bottom as "do an action, state what must hold". Failure tags, pass banners and struct field names appear in place. Field offsets come from `kabi_*.aln`.
+- **Compiler:** [`ktest_table_emit.aln`](ktest_table_emit.aln) documents the script language and compiles all scripts into one step table at build time. It rejects unknown fields, reused names, wrong operand counts, constants it cannot represent, sums of an address and an offset that leave the buffer, stores that name a read-only kernel buffer (any other store to one traps in the runner) and temporaries that would have to survive an action, and it checks the stack effect of every emitted instruction.
+- **Runner:** [`capstone_kt_run_s.aln`](capstone_ktest/capstone_kt_run_s.aln), a MIR-verified Typed Alien-S leaf, embeds the table and resumes a script after each action. The C files `capstone_ktest/kcapstone_*_tests.inc` perform the actions under the kernel's own locks.
+
+Release kernels contain neither the table nor the runner.
+
 ## Quickstart
 
 ```sh

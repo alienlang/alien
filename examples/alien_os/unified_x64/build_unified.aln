@@ -3,14 +3,14 @@
 ;; x86-64 + AArch64 --strict-unpriv MIR dumps), the Ring-3 AlienFS storage leaf group (24 leaves co-emitted into
 ;; .text.alien_fs of cap_files.elf, x86-64 + AArch64 dumps), the privileged D4a x86-64-only ISA leaf blob (6 leaves,
 ;; matching the freestanding x86-64 guest; no unified-isa.a64.airdump is emitted; dual MIR gate: non-strict
-;; PASS + --strict-unpriv REJECT), the Ring-3 test ELFs, the kernel image, the kvm_unified VMM, the Linux
-;; syscall baseline and the VirtIO-Blk disk image with its disk.map manifest.
-;; Stale outputs (regular files and dangling symlinks) are removed before emission and after any failure.
+;; PASS + --strict-unpriv REJECT), the Ring-3 test ELFs, the kernel image, the kvm_unified VMM, the Linux syscall
+;; baseline and disk.img with its disk.map. Stale outputs and dangling symlinks are removed first and on failure.
 ;; Usage: build_unified.aln WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER]
 
 (import sh :as sh)
 (import str :as s)
 (import kabi_spec :as abi)
+(import ktest_table_emit :as kt)
 (import kvm_uapi_locks :as uapi)
 (import x64_el0_emit :as el0)
 (import x64_entry_emit :as entry)
@@ -710,15 +710,9 @@
         (vec "capstone_fs/capstone_ufiles_rpc_s.aln" "capstone-ufiles-rpc-s" "ufiles.rpc.s")
         (vec "capstone_fs/capstone_ufiles_v21_s.aln" "capstone-ufiles-v21-s" "ufiles.v21.s")
         (vec "capstone_kernel/capstone_kafs_s.aln" "capstone-kafs-s" "kafs.s")
-        (vec "capstone_ktest/capstone_kt_w1_s.aln" "capstone-kt-w1-s" "kt.w1.s")
-        (vec "capstone_ktest/capstone_kt_w2_s.aln" "capstone-kt-w2-s" "kt.w2.s")
+        (vec "capstone_ktest/capstone_kt_run_s.aln" "capstone-kt-run-s" "kt.run.s")
         (vec "capstone_ktest/capstone_kt_w3_s.aln" "capstone-kt-w3-s" "kt.w3.s")
-        (vec "capstone_ktest/capstone_kt_w3b_s.aln" "capstone-kt-w3b-s" "kt.w3b.s")
-        (vec "capstone_ktest/capstone_kt_afs_ops_s.aln" "capstone-kt-afs-ops-s" "kt.afs.ops.s")
-        (vec "capstone_ktest/capstone_kt_afs_v21_s.aln" "capstone-kt-afs-v21-s" "kt.afs.v21.s")
-        (vec "capstone_ktest/capstone_kt_afs_auth_s.aln" "capstone-kt-afs-auth-s" "kt.afs.auth.s")
-        (vec "capstone_ktest/capstone_kt_afs_drv_s.aln" "capstone-kt-afs-drv-s" "kt.afs.drv.s")
-        (vec "capstone_ktest/capstone_kt_afs_smp_s.aln" "capstone-kt-afs-smp-s" "kt.afs.smp.s")))
+        (vec "capstone_ktest/capstone_kt_w3b_s.aln" "capstone-kt-w3b-s" "kt.w3b.s")))
 
 ;; Ordered auxiliary leaf emitter specs: #(stem emit-fn).
 (def- aux-emit-specs () -> (list (pair str str))
@@ -762,7 +756,7 @@
 (def- aux-outputs () -> (list str)
   (append
     (expand-aux-leaf-files (aux-emit-specs) nil)
-    (list "capstone-fs-cabi.o")
+    (list "capstone-fs-cabi.o" "kt_tbl.bin")
     (expand-typed-s-files (typed-s-specs) nil)
     (list "x64_fspol.o" "x64_kvm_shims.o" "x64_kcore_shims.o" "x64_kcap_shims.o"
           "x64_kcap2.o" "x64_kcap_test2.o" "x64_kcap3.o" "x64_kcap_test3.o"
@@ -1504,10 +1498,8 @@
 ;; Shared test-only Capstone leaf objects linked into `k_kcapstone*_test.o`.
 (def- kcap-test-leaf-objs () -> (list str)
   (list "x64_kcap_test_shims.o" "x64_kcap_test2.o" "x64_kcap_test3.o"
-        "capstone-kcap-test-leaves.o" "capstone-kt-w1-s.o" "capstone-kt-w2-s.o"
-        "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o" "capstone-kt-afs-ops-s.o"
-        "capstone-kt-afs-v21-s.o" "capstone-kt-afs-auth-s.o" "capstone-kt-afs-drv-s.o"
-        "capstone-kt-afs-smp-s.o" "x64_r3_bench.o"))
+        "capstone-kcap-test-leaves.o" "capstone-kt-run-s.o" "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o"
+        "x64_r3_bench.o"))
 
 ;; Kernel C units (with the policy header generated before the Ring-3 services), assembly entry, embedded bench image
 ;; and verified Alien-S leaf blobs, linked by kernel.ld.
@@ -2131,15 +2123,21 @@
       ((report-gate work (if (pairp (cdr args)) (car (cdr args)) "build/alien-ir-verify") nil) 0)
       (t 1))))
 
+;; Extra compiler flags of one Typed Alien-S module: only the kernel test runner embeds a table and owns static storage.
+(def- typed-s-flags ((work str) (out-stem str)) -> (list str)
+  (if (equal out-stem "capstone-kt-run-s") (list "--allow-static-mut" "--embed-blob" (cat "kt_tbl=" work "/kt_tbl.bin")) nil))
+
 ;; Build and dual-arch MIR-verify one standalone Typed Alien-S object plus its zero-SIMD check.
 (def- build-typed-s-one ((work str) (src-name str) (out-stem str) (scope str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
   (let ((x64-o (cat work "/" out-stem ".o"))
         (a64-o (cat work "/" out-stem ".a64.o")))
-    (and (run-ok (list "build/alien" "--target" "x86-64-none" "--alien-s" "-Os" "--verify-ir"
-                       "--file" (src src-name) "--out-obj" x64-o "--emit-header" (cat work "/" out-stem ".h"))
+    (and (run-ok (append (list "build/alien" "--target" "x86-64-none" "--alien-s" "-Os" "--verify-ir" "--file" (src src-name)
+                               "--out-obj" x64-o "--emit-header" (cat work "/" out-stem ".h"))
+                         (typed-s-flags work out-stem))
                  120)
-         (run-ok (list "build/alien" "--target" "aarch64-none" "--alien-s" "-Os" "--verify-ir"
-                       "--file" (src src-name) "--out-obj" a64-o)
+         (run-ok (append (list "build/alien" "--target" "aarch64-none" "--alien-s" "-Os" "--verify-ir" "--file" (src src-name)
+                               "--out-obj" a64-o)
+                         (typed-s-flags work out-stem))
                  120)
          (check-zero-simd-target x64-o "" scope t req-simd))))
 
@@ -2165,12 +2163,12 @@
       (cat acc (leaf-proto-lines (s/split-lines (read-file (cat work "/" (car stems) ".h"))) nil)))))
 
 ;; Requires every struct offset and size compiled into the standalone Typed Alien-S modules to equal the ABI tables.
-;; The exact totals stop a rename from silently dropping a field out of the check: 208 matched, and 40 padding or
-;; split-array words without a C member of their own.
+;; The exact totals stop a rename from silently dropping a field out of the check: 195 matched, and 40 padding or
+;; split-array words without a C member of their own. ktest_table_emit.aln resolves the fields its scripts name itself.
 (def- check-leaf-layouts ((work str) (idx (map str str)) (specs (list (vec str))) (n i64) (u i64)) -> bool (!fs-ro !io)
   (if (null specs)
     (let ((msg (cat "matched=" (str n) " unmatched=" (str u))))
-      (if (and (fx= n 208) (fx= u 40)) (progn (print (cat "ABI-LEAF-LAYOUT PASS " msg " drift=0")) t)
+      (if (and (fx= n 195) (fx= u 40)) (progn (print (cat "ABI-LEAF-LAYOUT PASS " msg " drift=0")) t)
         (progn (print-err (cat "FAIL: ABI leaf layout totals changed: " msg)) nil)))
     (let ((r (abi/leaf-layout-drift idx (s/split-lines (read-file (cat work "/" (at (car specs) 1) ".h"))))))
       (if (equal (at r 2) "") (check-leaf-layouts work idx (cdr specs) (fx+ n (at r 0)) (fx+ u (at r 1)))
@@ -2188,10 +2186,7 @@
     (write-file (cat work "/kernel_leaves.h")
       (cat (leaf-protos work (list "capstone-kafs-s") "#pragma once\n#include <stdint.h>\n")
            "#ifdef CAPSTONE_W1_TESTS\n"
-           (leaf-protos work (list "capstone-kt-w1-s" "capstone-kt-w2-s" "capstone-kt-w3-s" "capstone-kt-w3b-s"
-                                   "capstone-kt-afs-ops-s" "capstone-kt-afs-v21-s" "capstone-kt-afs-auth-s"
-                                   "capstone-kt-afs-drv-s" "capstone-kt-afs-smp-s")
-                        "")
+           (leaf-protos work (list "capstone-kt-run-s" "capstone-kt-w3-s" "capstone-kt-w3b-s") "")
            "#endif\n"))
     t))
 
@@ -2214,7 +2209,9 @@
       ((not as) (print "[SKIP] unified build: as not found") 77)
       ((not ld) (print "[SKIP] unified build: ld not found") 77)
       ((not (sh/sys-which "timeout")) (print "[SKIP] unified build: timeout not found") 77)
-      ((and (build-leaves work)
+      ;; The script table comes first: a script error stops the build before it leaves any output behind.
+      ((and (kt/emit-ktest-table (cat work "/kt_tbl.bin") (abi/leaf-layout-index))
+            (build-leaves work)
             (report-gate work "build/alien-ir-verify" t)
             (entry/emit-user-start-obj (cat work "/user_start.o"))
             (entry/emit-user-fpu-obj (cat work "/user_fpu.o"))

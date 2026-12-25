@@ -1,0 +1,231 @@
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_drv.aln -- top-level AlienFS Capstone mode scripts
+;;; (193..200, 208..212, V1 and V2.1), their output banners, and the driver sub-scripts 900..913 (cut cycle, attach,
+;;; frontier, respawn, waits, asynchronous RPC, kill) for kcapstone_fs_tests.inc. Pure data: ktest_table_emit.aln
+;;; documents the script language and compiles it into the step table that capstone_kt_run_s.aln executes.
+
+(module capstone_ktest.capstone_kt_afs_drv
+  (export suites)
+
+  ;; Frame: a mode starts with arg = V2.1 TPM boot, arg1 = vCPU count; a sub-script gets up to six pushed arguments and
+  ;; its caller's failure tag in caller-tag.
+  (def- decls () -> any
+    '((bufs st acts pl (ro rep))
+      (words u64 st mode)
+      (words u64 (+ st 16) arg arg1 arg2 arg3 arg4 arg5 x y t0 lim)
+      (const caller-tag (+ st 96))
+      (const page 0x40168000)
+      (machine (+ st 8) mode (+ acts 8) 0 7)
+      (mac boot-core () (act 12 0))
+      (mac park (role id parent live) (act 12 1 role id parent live))
+      (mac spawn (id) (act 12 2 id))
+      (mac start-smp () (act 12 3))
+      (mac wait-ready (id ms) (act 12 4 id ms))
+      (mac find-live (id with-cap) (act 12 5 id with-cap))
+      (mac ticket-ttl (op) (act 12 7 op))
+      (mac block-driver (on) (act 12 8 on))
+      (mac mem (role op at) (act 13 0 role op at 1))
+      (mac tick (how reap) (act 13 13 how reap))
+      (mac recv (role) (act 13 3 role))
+      (mac run (machine suite a b) (act 11 machine suite a b))
+      (mac wait-dead () (push-drv 905))
+      (mac dom-state (role) (provenance role 2))
+      (mac boot-ok-log (id) (create 0 "boot.log" "capstone-w1-boot-ok\n" id))
+      (mac attach (cap id) (pack pl u64 cap) (call 0 0x0107 8 id))
+      (mac create-code () (if (and (= rc 0) (!= oc 1)) 0xfffe rc))
+      (mac no-model (tag) (no (= (band rc 0xffffffff) 0xffffffff) tag 0))
+      (mac boot-blk (ms tag-spawn code tag-ready ready-code)
+        (park 0 2 -1) (spawn 40) (no (< rc 0) tag-spawn code) (start-smp) (wait-ready 40 ms)
+        (no (< rc 0) tag-ready ready-code))
+      (mac v21-suite (suite)
+        (boot-blk 5000 "v21_afs_blk_spawn" -1 "v21_afs_blk_rdy" rc) (push-drv 901) (park 1 14 -2 1) (park 2 6 -2)
+        (run 2 suite))))
+
+  ;; Modes 193..196: V2.1 runs one RPC suite each; V1 runs operations, cuts, compaction or the cold-boot replay.
+  (def- modes-a () -> any
+    '((mac mutation-ttl (op) (ticket-ttl op) (no (!= rc 2000000000) "afs_ttl_mut" op))
+      (mac read-ttl (op) (ticket-ttl op) (no (!= rc 500000000) "afs_ttl_read" 0))
+      (on 193
+        (when arg
+          (v21-suite 0)
+          (say pl "CAPSTONE_V21_AFS_OPS_OK create=1 write4004=1 b3963=1 b3964=1 list=1 delete=1 snap=1 rights=1 taint=1\n") (ret 0))
+        (boot-core) (:= x rc) (park 2 6 -2)
+        (mutation-ttl 0x0102) (mutation-ttl 0x0103) (mutation-ttl 0x0107) (mutation-ttl 0x0108) (mutation-ttl 0x0109)
+        (read-ttl 0x0101) (read-ttl 0x010a) (stat 0 3 "boot.log" 9001) (err-is 10 "afs_boot_stat0")
+        (boot-ok-log 9002) (no (or create-code (!= val 1)) "afs_boot_create" (bor (shl val 20) create-code))
+        (stat 0 3 "boot.log" 9003) (no (or rc (!= (u64 rep 48) 1)) "afs_boot_stat_diag" (u64 rep 48))
+        (run 1 0) (run 1 1) (run 1 7) (run 1 2)
+        (say pl "CAPSTONE_AFS_OPS_OK objs=" rc " files=" x " write4004=1 delete=1 snapshots=1 rights=1 reply_ab=1 pages=2\n") (ret 0))
+      (on 194
+        (when arg
+          (v21-suite 2) (say pl "CAPSTONE_V21_AFS_CRASH_OK pre_stage=1 post_stage_rb=1 commit_fault_l2=1\n") (ret 0))
+        (boot-core) (run 1 3) (:= x rc) (:= y oc) (run 1 8)
+        (say pl "CAPSTONE_AFS_CUT_OK cuts=12 present=" x " absent=" y " fence=1 recover=1 writable=1 failed_flush_halt=1\n") (ret 0))
+      (on 195
+        (when arg
+          (v21-suite 3)
+          (say pl "CAPSTONE_V21_AFS_STRESS_OK bseq_wrap=140 snap_pin=1 quota_made=" rc " quota_rollback=1\n") (ret 0))
+        (boot-core) (run 1 4)
+        (say pl "CAPSTONE_AFS_COMPACT_OK writes=" rc " compactions=" oc " wrap_cuts=" rl " snap_read=1\n") (ret 0))
+      (on 196
+        (when arg
+          (v21-suite 1)
+          (say pl "CAPSTONE_V21_AFS_REBOOT_OK list=5 read4004=1 b3963=1 b3964=1 snap=1 taint=1 post_write=1\n") (ret 0))
+        (boot-core) (run 1 5) (say pl "CAPSTONE_AFS_REBOOT_OK checks=" rc "\n") (ret 0))))
+
+  ;; Modes 197, 198 and 208..211 (sector model and power cuts), 200 (picker) and 212 (SMP Cut-1).
+  (def- modes-b () -> any
+    '((mac sector-suite (suite)
+        (boot-core) (sector-model) (no-model "afs_sec_no_model") (create-pat "sec.log" 64 0 9780)
+        (committed "afs_sec_create")
+        (run 1 suite (u64 rep 72)))
+      (on 197
+        (sector-suite 13) (say pl "CAPSTONE_AFS_SECTOR_OK subsets=256 new=" rc " old=" oc " frontier=1\n") (ret 0))
+      (on 198
+        (sector-suite 14) (say pl "CAPSTONE_AFS_SECTOR2_OK cycles=" rc " recovery_cuts=" oc " frontier=1\n") (ret 0))
+      (on 200
+        (boot-core) (run 1 6) (say pl "CAPSTONE_AFS_PICKER_OK objs=" rc " pages=" oc " legacy_size=1 stale=1\n")
+        (ret 0))
+      (on 208 (boot-core) (run 1 15 7 0xff) (say pl "CAPSTONE_AFS_PCUT1_OK k=7 mask=255 blk_respawn=1\n") (ret 0))
+      (on 209 (boot-core) (run 1 15 10 0x0f) (say pl "CAPSTONE_AFS_PCUT1_OK k=10 mask=15 blk_respawn=1\n") (ret 0))
+      (on 210
+        (boot-blk 3000 "afs_pr_blk_spawn" 0 "afs_pr_blk_cold_ready" 0) (sector-model) (no-model "afs_pr_no_model")
+        (spawn-files-fault 3 0x10f 8000) (no (= rc -99) "afs_pr_files_spawn" 0)
+        (no (!= rc -1) "afs_pr_not_in_repair" rc)
+        (say pl "CAPSTONE_AFS_PCUT2_OK repair_cut=1\n") (ret 0))
+      (on 211
+        (boot-core) (run 1 16)
+        (if rc (say pl "CAPSTONE_AFS_PCUT_OK content=new\n") (say pl "CAPSTONE_AFS_PCUT_OK content=old\n")) (ret 0))
+      (on 212
+        (run 4 0 arg1)
+        (say pl "CAPSTONE_AFS_CUT1_SMP_OK create=1 mint=1 step_c=1 recv=1 tx_post=1 ncpu=" arg1 "\n") (ret 0))))
+
+  ;; Mode 199: every Section 2.2 kernel authority suite, on V1 with driver replacement and the durable frontier, on V2.1
+  ;; with malformed attach, the in-flight driver guard and the keystore store fence.
+  (def- mode-auth () -> any
+    '((mac v21-auth ()
+        (boot-blk 5000 "v21_auth_blk_spawn" -1 "v21_auth_blk_rdy" rc) (spawn 3) (no (< rc 0) "v21_auth_files_spawn" -1)
+        (find-live 3 1) (no (< rc 0) "v21_auth_files_slot" rc) (no (= oc 0) "v21_auth_mint_cap" 0) (:= x oc) (run 2 4 x)
+        (attach x 9905) (ok "v21_auth_attach_ok") (store-status)
+        (when (= ready 0) (attach x 9907) (err-is 0x1000b "v21_l5_double_attach"))
+        (wait-ready 3 15000) (no (< rc 0) "v21_auth_files_rdy" rc) (park 1 14 -2 1) (park 2 6 -2)
+        (boot-ok-log 9906) (committed "v21_auth_boot") (run 3 5) (run 3 6) (run 3 11) (run 3 9) (run 3 4)
+        (zero pl 352) (pack (+ pl 72) u64 2 6) (:= (u64 pl 216) 0x40190000) (pack (+ pl 248) u64 2 1 8288) (act 12 11)
+        (no (or (!= rc -16) (!= rl 1) (!= oc -16) (!= sg fgen) g0) "v21_blk_inflight_guard"
+          (bor (shl (- 0 rc) 16) (shl (- 0 oc) 8) (shl (band rl 1) 1) (band sg 1)))
+        (run 1 11 1) (run 3 12) (run 2 5)
+        (say pl "CAPSTONE_V21_AFS_AUTH_OK l5=4 gate=20 plan=4 fold=1 writedown=1 prov_race=1 store_fence=1\n") (ret 0))
+      (on 199
+        (when arg v21-auth)
+        (boot-core) (park 2 6 -2) (boot-ok-log 9890) (committed "afs_auth_boot")
+        (run 3 5) (run 3 0) (:= x rc) (run 3 4) (run 3 2) (run 3 7) (run 3 8) (run 3 1) (run 3 10) (run 1 11) (run 3 11)
+        (run 3 3)
+        (run 1 9) (run 1 10) (run 1 12) (push-drv 902)
+        (create 0 "after.log" "ok" 9920) (no create-code "afs_auth_after" create-code)
+        (say pl "CAPSTONE_AFS_AUTH_OK gate=20 matrix=" x " devgate=1 recv_pinned=1 cut1_serial=1 backpressure=1 fold=1 writedown=1 prov_race=1 freeze=1 queued=1 lost_ack=1 egress=1 drv_fence=1 failed_recovery_flush=1 frontier=1\n")
+        (ret 0))))
+
+  ;; Sub-script 900: one write of 64 or 600 B cut at frontier k with a sector mask (and optionally again while recovering)
+  ;; must read back entirely new or entirely old. 902: an unread driver reply and a forged flush never settle the frontier.
+  (def- cut-cycle () -> any
+    '((mac cut-fail (bad tag)
+        (no bad tag (bor (shl (band arg2 0xffff) 16) (shl (band arg3 0xffff) 8) (shl (shr arg2 16) 4) (band arg4 15))))
+      (on 900
+        (:= x 0) (pack pl u64 3 arg u16 arg1 0) (pat (+ pl 20) arg1 arg4)
+        (call 0 0x0103 (+ 20 arg1) (+ 9800 (band arg4 0x3ff)) 7 (bor (band arg2 0xffff) (shl (band arg3 0xffff) 16)))
+        (cut-fail (= rc 0) "afs_sec_acked") (wait-dead) (store-status) (cut-fail (= fenced 0) "afs_sec_fence")
+        (spawn-files-fault (shr arg2 16) (if (shr arg2 16) (bor 0x100 (shr arg3 16)) 0) 8000)
+        (cut-fail (= rc -99) "afs_sec_respawn")
+        (while (< rc 0)
+          (cut-fail (= rc -2) "afs_sec_ready") (+= x 1) (cut-fail (>= x 4) "afs_sec_never_ready")
+          (spawn-files-fault 0 0 8000) (cut-fail (= rc -99) "afs_sec_respawn"))
+        (store-status) (cut-fail (or unsettled fenced) "afs_sec_reopen")
+        (:= y 0) (while (and (< y 32) (u8 caller-tag y)) (:= (u8 pl (+ 12 y)) (u8 caller-tag y)) (+= y 1))
+        (pack pl u64 3 u16 y 0) (call 0 0x0101 (+ 12 y) 9790)
+        (cut-fail (or rc (!= (u16 rep 72) arg1)) "afs_sec_read")
+        (when (pat? (+ rep 76) arg1 arg4) (act 0 1 x)) (when (pat? (+ rep 76) arg1 arg5) (act 0 0 x))
+        (cut-fail 1 "afs_sec_torn"))
+      (on 902
+        (find-live 40) (block-driver 1) (ipc-send 3 16 (bor 0x10400 (shl 1026 32))) (ok "afs_fr_send")
+        (kill) (ok "afs_fr_cut1_fence") (wait-dead) (dom-state 0) (no (or rc oc) "afs_fr_unread_orphan" 0)
+        (park 3 3 -2) (:= x rc) (ipc-send (+ 16 x) 16 0x0402) (ok "afs_fr_rflush")
+        (ipc-send 4 0 (bor (shl 1 62) 0x0402 (shl 1 33)) 0 oc) (err-is -1 "afs_fr_forge")
+        (dom-state (+ 16 x)) (no (= rl sg) "afs_fr_forged_settled" 0) (kill 3 1 x) (block-driver 0)
+        (spawn 3) (no (< rc 0) "afs_fr_respawn" 0) (wait-ready 3 8000) (no (< rc 0) "afs_fr_recover" rc) (:= x rc)
+        (dom-state (+ 16 x)) (no (or fgen (!= rl sg)) "afs_fr_recover" x) (ret 0))))
+
+  ;; Sub-scripts 901 (V2.1 Files spawn or respawn plus keystore attach), 903 (V1 Files respawn report), 904 (block driver
+  ;; respawn), 911 (Files spawned with an injected fault) and 913 (Cut 1 on Files, the driver or a given slot).
+  (def- lifecycle () -> any
+    '((mac either (bad first-tag respawn-tag code) (when bad (if arg (fail respawn-tag code) (fail first-tag code))))
+      (on 901
+        (when arg (wait-dead) (store-status) (:= x fenced) (when (= x 0) (ret 0)))
+        (spawn 3) (either (< rc 0) "v21_afs_files_spawn" "v21_afs_respawn" -1)
+        (find-live 3 1) (either (< rc 0) "v21_afs_files_slot" "v21_afs_respawn_slot" rc)
+        (either (= oc 0) "v21_afs_mint_cap" "v21_afs_respawn_cap" 0)
+        (attach oc 99) (either rc "v21_afs_attach" "v21_afs_respawn_attach" rc)
+        (wait-ready 3 15000) (either (< rc 0) "v21_afs_files_rdy" "v21_afs_respawn_rdy" rc) (:= y rc)
+        (store-status) (act 0 x y 0 fenced))
+      ;; Results: Space-3 state before and after, 1 = not spawned, 2 = not ready, new dom_gen.
+      (on 903
+        (wait-dead) (store-status) (:= x sp3) (spawn 3)
+        (if (< rc 0) (:= y 1) (progn (wait-ready 3 5000) (:= y (if (< rc 0) 2 0))))
+        (store-status) (:= t0 sp3) (dom-state 3) (act 0 0 x y 0 t0 sg))
+      (on 904 (spawn 40) (when (< rc 0) (act 0 1)) (wait-ready 40 3000) (act 0 (if (< rc 0) 2 0)))
+      (on 911
+        (act 12 10 arg arg1) (spawn 3) (when (< rc 0) (act 12 10) (act 0 -99))
+        (push-drv 906 (if arg2 arg2 5000)) (:= x rc) (act 12 10) (when (= x -1) (wait-dead)) (act 0 x))
+      (on 913
+        (when (= arg 2) (wait-dead)) (act 12 12 arg arg2) (:= x rc)
+        (when arg1 (if (or (= arg 0) (= arg 3)) (wait-dead) (tick 0 1))) (act 0 x))))
+
+  ;; Bounded waits 905 (Files dead), 906 (Files ready or dead), 908 (reply queued), 910 (slot parked), 912 (message for
+  ;; init). `until` repeats a probe with one tick in between and runs `late` once ms have passed.
+  (def- waits () -> any
+    '((mac timer (ms) (act 13 16) (:= t0 rc) (:= lim (* ms oc)))
+      (mac late () (not (u< (- rc t0) lim)))
+      (mac until (ms probe done pause expired)
+        (timer ms) probe (while (not done) pause (when late expired) probe))
+      ;; Fails with the caller's tag when it gave one.
+      (mac fail-caller (tag)
+        (if (u8 caller-tag)
+          (let ((n 0))
+            (while (and (< n 63) (u8 caller-tag n)) (:= (u8 pl n) (u8 caller-tag n)) (+= n 1))
+            (:= (u8 pl n) 0) (ret 1))
+          (fail tag 0)))
+      (on 905 (until 5000 (act 13 14) rc (tick 1 1) (fail "afs_cut_not_dead" 0)) (ret 0))
+      (on 906
+        (until arg (progn (find-live 3) (when (< rc 0) (act 0 -1)) (:= x rc) (store-status)) (= ready 1) (tick 1 1) (act 0 -2))
+        (act 0 x))
+      (on 908 (until 15000 (push-auth 14 arg) rc (tick 2 1) (fail-caller "afs_cut_not_dead")) (ret 0))
+      (on 910 (until 500 (act 13 15 arg) rc (progn (:= x oc) (tick 2)) (fail "afs_cut1_smp_park_to" x)) (ret 0))
+      (on 912 (timer 5000) (while (= rl 0) (tick 2 1) (when late (act 0 0)) (act 13 16)) (act 0 1))))
+
+  ;; Sub-script 907: sends pl as a moved request page from role arg without waiting; arg4 carries envelope error, flags
+  ;; and one tail byte. 909: receives the reply to token arg1, copying its page when arg2 is set.
+  (def- async-rpc () -> any
+    '((on 907
+        (dom-state arg)
+        (let ((n arg2)) (while (> n 0) (+= n -1) (:= (u8 pl (+ n 72)) (u8 pl n))))
+        (zero pl 72) (zero (idx pl (+ 72 arg2)) (- 4024 arg2))
+        (pack pl "AOSCIPC1" u16 1 (band arg1 0xffff) (band arg4 0xffff) (band (shr arg4 16) 0xffff) u32 (band g0 0xffffffff) 0 u64 sg)
+        (:= (u64 pl 64) arg3) (when (band (shr arg4 40) 1) (:= (u8 pl 80) (band (shr arg4 32) 255)))
+        (mem arg 1 page) (:= x -1) (:= y 0) (mem arg 0 page)
+        (when (= rc 1)
+          (act 13 1 arg page 4096)
+          (when rc
+            (ipc-send arg 17 (bor (band arg1 0xffff) (shl (band arg2 0xffff) 32) (shl (band arg3 0x3fff) 48)) page) (:= x rc) (:= y oc)))
+        (mem arg 1 page) (act 0 x y))
+      ;; Results: reply word, source domain, page, bytes copied, then the receiver's dom_gen and sink ceiling.
+      (on 909
+        (timer 15000) (recv arg)
+        (while (or (= rc -11) (!= sg arg1))
+          (if (= rc -11) (progn (tick 2) (when late (fail-caller "afs_recv_tok"))) (when rl (mem arg 1 rl)))
+          (recv arg))
+        (:= x rc) (:= y (shr oc 32)) (:= t0 rl) (:= lim 0)
+        (when t0 (when arg2 (act 13 1 arg t0 80 1) (:= lim rc)) (mem arg 1 t0))
+        (provenance arg) (act 0 x y t0 lim rl oc))
+      (on else (fail "unknown_afs_mode" mode))))
+
+  ;; All driver declarations in compile order, after the shared AlienFS vocabulary.
+  (def suites () -> (list any)
+    (list (decls) (modes-a) (modes-b) (mode-auth) (cut-cycle) (lifecycle) (waits) (async-rpc))))

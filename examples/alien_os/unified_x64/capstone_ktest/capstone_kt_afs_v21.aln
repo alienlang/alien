@@ -1,0 +1,179 @@
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_v21.aln -- V2.1 encrypted AlienFS test suites 0..5
+;;; (operations, cold reboot, crash points, storage stress, malformed attach, store fence) for kcapstone_fs_tests.inc.
+;;; Pure data: ktest_table_emit.aln documents the script language and compiles it into the step table that
+;;; capstone_kt_run_s.aln executes.
+
+(module capstone_ktest.capstone_kt_afs_v21
+  (export suites)
+
+  ;; Frame registers: arg is the argument pushed by the driver.
+  (def- decls () -> any
+    '((bufs st acts pl (ro rep))
+      (words u64 st suite)
+      (words u64 (+ st 16) arg gen i x made first last hwm sinks)
+      (machine (+ st 8) suite (+ acts 8) 0 7)
+      (mac list-count (role sid id) (list role sid 0 0 8 id))))
+
+  ;; Suite 0 operations: create, stat, read, overwrite, snapshot, 4004 B records, paged listing and delete, then the
+  ;; malformed and cross-space requests and the exact 3963 B and 3964 B record boundaries.
+  (def- operations () -> any
+    '((mac boundary (path data n seed id tag-create tag-write tag-read)
+        (create 0 path data id) (committed tag-create) (write-pat 0 (u64 rep 72) n seed (+ id 1)) (got 2 tag-write)
+        (read 0 3 path (+ id 2)) (read-pat n seed tag-read))
+      (mac basic-ops ()
+        (create 0 "v21_note.txt" "v21-unified-create-payload\n" 9801) (created 1 "v21_ops_create1")
+        (stat 0 3 "v21_note.txt" 9802)
+        (no (or rc (!= (u64 rep 72) 1) (!= (u64 rep 80) 27) (!= (u64 rep 88) 1)) "v21_ops_stat1" 0)
+        (read 0 3 "v21_note.txt" 9803) (read-text "v21-unified-create-payload\n" "v21_ops_read1")
+        (write 0 1 "v21-unified-write-v2-secret!" 9804) (got 2 "v21_ops_write1")
+        (read 0 3 "v21_note.txt" 9805) (read-text "v21-unified-write-v2-secret!" "v21_ops_read2")
+        (create 2 "v21_snap_src.txt" "v21-snap-before-overwrite\n" 9806) (created 2 "v21_ops_create2")
+        (snap 0 "v21-snap1" 9807) (got 1 "v21_ops_snap_create")
+        (write-pat 0 1 4004 21 9808) (got 3 "v21_ops_write4004")
+        (read 0 3 "v21_note.txt" 9809) (read-pat 4004 21 "v21_ops_read4004")
+        (write 2 2 "v21-snap-after-overwrite!!\n" 9810) (got 2 "v21_ops_write2")
+        (read 0 3 "v21_snap_src.txt" 9811) (read-text "v21-snap-after-overwrite!!\n" "v21_ops_read_live2")
+        (snap-read 0 3 1 2 9812)
+        (no (or rc (!= (u16 rep 72) 26) (not (text? "v21-snap-before-overwrite\n"))) "v21_ops_snap_read" 0)
+        (create 0 "v21_temp.log" "ephemeral-v21-blob" 9813) (created 3 "v21_ops_create3")
+        (list-count 0 3 9814) (no (or rc (!= (u32 rep 72) 3)) "v21_ops_list8" (u32 rep 72))
+        (list 2 3 0 0 24 9000) (no rc "afs_gen_list" -1) (:= gen (u64 rep 72))
+        (no (or (= gen 0) (!= (u32 rep 88) 3)) "v21_ops_list24" gen)
+        (list 2 3 1 (+ gen 1) 24 9815) (err-is 5 "v21_ops_list_stale") (list 2 3 1 gen 24 9816)
+        (no (or rc (!= (u32 rep 88) 2) (!= (u64 rep 96) 2)) "v21_ops_list_seek" (u32 rep 88))
+        (delete 0 3 3 9817) (ok "v21_ops_del3") (read 0 3 "v21_temp.log" 9818) (err-is 10 "v21_ops_del3_gone")
+        (list-count 0 3 9819) (no (or rc (!= (u32 rep 72) 2)) "v21_ops_list_after_del" (u32 rep 72)))
+      (mac refusals ()
+        (create 0 "../bad" "x" 9820) (err-is 1 "v21_ops_bad_label")
+        (ipc-send 0 17 (bor 0x0103 (shl 4025 32))) (err-is -22 "v21_ops_write_env")
+        (ipc-send 0 17 (bor 0x0107 (shl 16 32))) (err-is -22 "v21_ops_del_nopage")
+        (create-zeros "big.log" 1025 9825) (err-is 17 "v21_ops_create_size")
+        (write-x 2 2 0 9822) (err-is 3 "v21_ops_deny_sp2_wr")
+        (read 0 2 "sunset.ppm" 9823) (err-is 3 "v21_ops_deny_sp2_rd") (list-count 0 2 9824)
+        (err-is 3 "v21_ops_deny_sp2_ls")
+        (boundary "v21_b3963.txt" "b" 3963 39 9826 "v21_ops_cr3963" "v21_ops_wr3963" "v21_ops_rd3963")
+        (boundary "v21_b3964.txt" "c" 3964 64 9829 "v21_ops_cr3964" "v21_ops_wr3964" "v21_ops_rd3964"))))
+
+  ;; Suite 0, Section 2.2 H1: a tainted AP may not write down, its sink ceiling binds to what it creates and folds into
+  ;; readers, and an object it may no longer send stays hidden.
+  (def- taint () -> any
+    '((mac create-tainted (path data id) (create-with 2 63 path data id))
+      (on 0
+        basic-ops refusals (provenance 2) (:= hwm rc) (:= sinks oc) (:= gen rl)
+        (provenance 2 1 2 63) (create-tainted "v21_wd_deny.txt" "wd" 9832)
+        (no (or (!= rc 3) (!= sg gen)) "v21_ops_h1_writedown" sg)
+        (read 0 3 "v21_wd_deny.txt" 9833) (err-is 10 "v21_ops_h1_wd_gone")
+        (provenance 2 1 1 5) (create-tainted "v21_taint5.txt" "v21-restricted-sinks5!" 9834)
+        (committed "v21_ops_h1_taint5_cr")
+        (provenance 0 1 0 63) (read 0 3 "v21_taint5.txt" 9835)
+        (read-text "v21-restricted-sinks5!" "v21_ops_h1_taint5_rd")
+        (provenance 0) (no (or (< rc 1) (!= oc 5)) "v21_ops_h1_taint5_fold" (bor (shl rc 8) oc))
+        (provenance 2 1 1 4) (create-tainted "v21_taint4.txt" "v21-nosinklocal-locked" 9836)
+        (committed "v21_ops_h1_taint4_cr")
+        (provenance 2 1 1 0) (create-tainted "v21_taint0.txt" "v21-nosinklocal-locked" 9837)
+        (err-is 0x10001 "v21_ops_h1_taint0_egress") (provenance 2 1 hwm sinks)
+        (read 2 3 "v21_taint4.txt" 9838) (err-is 10 "v21_ops_h1_taint4_rd")
+        (stat 2 3 "v21_taint4.txt" 9839) (err-is 10 "v21_ops_h1_taint4_st") (ret 0))))
+
+  ;; Suite 1: everything suite 0 left behind (taint, record sizes, snapshot, deletes) survives a cold reboot, and the
+  ;; store accepts new writes.
+  (def- reboot () -> any
+    '((on 1
+        (provenance 0) (no (or rc (!= oc 63)) "v21_rb_init_clean" oc)
+        (read 0 3 "v21_taint5.txt" 9848) (read-text "v21-restricted-sinks5!" "v21_rb_taint5_rd")
+        (provenance 0) (no (or (< rc 1) (!= oc 5)) "v21_rb_taint5_fold" (bor (shl rc 8) oc))
+        (read 2 3 "v21_taint4.txt" 9849) (err-is 10 "v21_rb_taint4_hidden")
+        (list-count 0 3 9850) (no (or rc (!= (u32 rep 72) 5)) "v21_rb_list8" (u32 rep 72))
+        (store-gen) (no (or (= (u64 rep 72) 0) (!= (u32 rep 88) 5)) "v21_rb_list24" (u64 rep 72))
+        (read 0 3 "v21_note.txt" 9851) (read-pat 4004 21 "v21_rb_read4004")
+        (read 0 3 "v21_b3963.txt" 9857) (read-pat 3963 39 "v21_rb_read3963")
+        (read 0 3 "v21_b3964.txt" 9858) (read-pat 3964 64 "v21_rb_read3964")
+        (read 0 3 "v21_snap_src.txt" 9852) (read-text "v21-snap-after-overwrite!!\n" "v21_rb_read2")
+        (read 0 3 "v21_temp.log" 9853) (err-is 10 "v21_rb_del_gone") (snap-read 0 3 1 2 9854)
+        (no (or rc (!= (u16 rep 72) 26) (not (text? "v21-snap-before-overwrite\n"))) "v21_rb_snap" 0)
+        (write 2 2 "v21-post-reboot-write-ok!\n" 9855) (got 3 "v21_rb_write2")
+        (read 0 3 "v21_snap_src.txt" 9856) (read-text "v21-post-reboot-write-ok!\n" "v21_rb_read2_post") (ret 0))))
+
+  ;; Suite 2: a write cut before and after staging, and a failed L2 commit, each roll back to the previous version and
+  ;; generation once Files respawns and reattaches its keystore.
+  (def- crash () -> any
+    '((mac reattach (tag-fence) (push-drv 901 1) (no (= rc 0) tag-fence 0) (:= x sg))
+      (mac rolled-back (was id tag-gen tag-read)
+        (store-gen) (no (or x (!= (u64 rep 72) gen)) tag-gen (u64 rep 72)) (read 0 3 "crash.txt" id)
+        (read-text was tag-read))
+      (mac crash-cut (cut-text point was next rev id tag-acked tag-fence tag-gen tag-read tag-write tag-next)
+        (write 0 1 cut-text id 3 point) (no (= rc 0) tag-acked 0) (reattach tag-fence)
+        (rolled-back was (+ id 1) tag-gen tag-read) (write 0 1 next (+ id 2)) (got rev tag-write)
+        (store-gen) (no (!= (u64 rep 72) (+ gen 1)) tag-next (u64 rep 72)) (:= gen (u64 rep 72)))
+      (on 2
+        (create 0 "crash.txt" "v21-crash-v1-initial!" 9500) (created 1 "v21_cr_init") (store-gen) (:= gen (u64 rep 72))
+        (crash-cut "v21-crash-v2-prestage" 9 "v21-crash-v1-initial!" "v21-crash-v2-after4a!" 2 9501
+          "v21_cr4a_acked" "v21_cr4a_fence" "v21_cr4a_gen" "v21_cr4a_read" "v21_cr4a_postwr" "v21_cr4a_g1")
+        (crash-cut "v21-crash-v3-staged!!" 10 "v21-crash-v2-after4a!" "v21-crash-v3-after4b!" 3 9504
+          "v21_cr4b_acked" "v21_cr4b_fence" "v21_cr4b_gen" "v21_cr4b_read" "v21_cr4b_postwr" "v21_cr4b_g2")
+        (write 0 1 "v21-crash-v4-comfail!" 9508 4 10)
+        (no (or (!= rc 24) (!= oc 3)) "v21_l2_err" (bor (shl rc 8) oc)) (reattach "v21_l2_fence")
+        (rolled-back "v21-crash-v3-after4b!" 9509 "v21_l2_recover" "v21_l2_priord")
+        (write 0 1 "v21-crash-v5-final-ok" 9510) (got 4 "v21_l2_postwr")
+        (read 0 3 "crash.txt" 9511) (read-text "v21-crash-v5-final-ok" "v21_l2_postrd") (ret 0))))
+
+  ;; Suite 3: 140 overwrites wrap the block sequence while a snapshot pins both old versions, then the 24-block quota
+  ;; refuses, rolls back and reclaims.
+  (def- stress () -> any
+    '((mac pinned (oid seed id tag code) (snap-read 0 3 1 oid id)
+        (no (or rc (!= (u16 rep 72) 300) (not (pat? (+ rep 76) 300 seed))) tag code))
+      (mac fill-one (n)
+        (pack pl u64 3 u32 1 31 u16 7 64 "q" u8 (+ 48 (/ n 10)) (+ 48 (urem n 10)) ".txt") (pat (+ pl 27) 64 (+ 2000 n))
+        (call 0 0x0102 91 (+ 9830 n)))
+      (on 3
+        (create-pat "pin_a.txt" 300 101 9600) (created 1 "v21_st_cr_a") (create-pat "pin_b.txt" 300 202 9601)
+        (created 2 "v21_st_cr_b") (snap 0 "s_pin" 9602) (got 1 "v21_st_snap") (delete 0 3 2 9603) (ok "v21_st_del_b")
+        (for i 0 140
+          (write-pat 0 1 300 (+ 1000 i) (+ 9610 i)) (no (or rc (!= (u64 rep 72) (+ i 2))) "v21_st_wrap_wr" i)
+          (when (or (= (urem i 20) 19) (= i 139))
+            (read 0 3 "pin_a.txt" (+ 9760 i))
+            (no (or rc (!= (u16 rep 72) 300) (not (pat? (+ rep 76) 300 (+ 1000 i)))) "v21_st_wrap_rd" i)
+            (pinned 1 101 (+ 9780 i) "v21_st_snap_a" i) (pinned 2 202 (+ 9800 i) "v21_st_snap_b" i)))
+        (read 0 3 "pin_b.txt" 9820) (err-is 10 "v21_st_b_gone") (:= made 0) (fill-one made)
+        (while (!= rc 13)
+          (no (or rc (!= oc 1)) "v21_st_quota_cr" (bor (shl made 16) (if rc rc 0xfffe)))
+          (:= last (u64 rep 72)) (when (= made 0) (:= first last)) (+= made 1)
+          (no (>= made 24) "v21_st_quota_cnt" made) (fill-one made))
+        (no oc "v21_st_quota_oc" oc) (no (< made 15) "v21_st_quota_cnt" made) (store-gen) (:= gen (u64 rep 72))
+        (create-pat "quota_over.txt" 64 2999 9860) (no (or (!= rc 13) oc) "v21_st_quota_refuse" oc)
+        (store-gen) (no (!= (u64 rep 72) gen) "v21_st_quota_refuse" 0)
+        (read 0 3 "quota_over.txt" 9861) (err-is 10 "v21_st_quota_rollback")
+        (list-count 0 3 9862) (no (or rc (!= (u32 rep 72) (+ 1 made))) "v21_st_quota_list" (u32 rep 72))
+        (delete 0 3 first 9863) (ok "v21_st_quota_del") (create-pat "after_quota.txt" 64 2999 9864)
+        (created (+ last 1) "v21_st_quota_after")
+        (read 0 3 "after_quota.txt" 9865) (read-pat 64 2999 "v21_st_quota_after_rd")
+        (pinned 1 101 9866 "v21_st_snap_a_final" 0) (pinned 2 202 9867 "v21_st_snap_b_final" 0) (act 0 made))))
+
+  ;; Suite 4 (L5): attach requests with an error code, flags, a nonzero tail or a zero capability are refused, and no
+  ;; mutation is admitted before the store is ready. Suite 5: the store fence latches, closes every keystore gate but
+  ;; status, blocks self-recovery and mutation, and lifts only after a respawn and reattach.
+  (def- fence () -> any
+    '((mac bad-attach (cap flags id tag)
+        (pack pl u64 cap) (send-async 0 0x0107 8 id (bor flags (shl 1 40))) (ok tag)
+        (pack pl "v21_l5_timeout" u8 0) (act 11 256 909 0 oc) (no (!= err 1) tag 0))
+      (on 4
+        (bad-attach arg 1 9901 "v21_l5_errcode") (bad-attach arg (shl 1 16) 9902 "v21_l5_flags")
+        (bad-attach arg (shl 0x55 32) 9903 "v21_l5_tail") (bad-attach 0 0 9904 "v21_l5_zerocap")
+        (delete 0 3 1 9900) (err-is 0x1000b "v21_l5_preready_del") (ret 0))
+      (mac gate (op want tag) (act 12 9 op) (err-is want tag))
+      (on 5
+        (gate 6 -1 "v21_auth_ks_noresv") (gate 9 -1 "v21_auth_ks_noresv") (gate 10 -1 "v21_auth_ks_noresv")
+        (gate 11 0 "v21_auth_ks_noresv") (cap32-files 8) (ok "v21_auth_fence_op")
+        (gate 6 -1 "v21_auth_ks_fenced") (gate 7 -1 "v21_auth_ks_fenced") (gate 8 -1 "v21_auth_ks_fenced")
+        (gate 9 -1 "v21_auth_ks_fenced") (gate 10 -1 "v21_auth_ks_fenced") (gate 11 0 "v21_auth_ks_fenced")
+        (store-status) (no (or (= fenced 0) ready) "v21_auth_fence_latch" 0)
+        (no (!= reconciling 7) "v21_auth_fence_sp" 1)
+        (stat 0 3 "boot.log" 9920) (err-is 0x1000b "v21_auth_fence_admit")
+        (cap32-files 6 0x10e) (err-is -1 "v21_auth_fence_selfrec") (kill) (push-drv 901 1)
+        (store-status) (ok "v21_auth_fence_clear") (no unsettled "v21_auth_fence_open" 1)
+        (create 0 "after_fence.txt" "ok" 9921) (committed "v21_auth_after") (ret 0))
+      (on else (ret 0))))
+
+  ;; All V2.1 suite declarations in compile order, after the shared AlienFS vocabulary.
+  (def suites () -> (list any)
+    (list (decls) (operations) (taint) (reboot) (crash) (stress) (fence))))

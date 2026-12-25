@@ -1,0 +1,78 @@
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_common.aln -- vocabulary shared by the AlienFS kernel
+;;; test scripts capstone_kt_afs_{drv,ops,v21,smp,auth}.aln: buffers, result words, failure reporting, the actions of
+;;; the C executor in kcapstone_fs_tests.inc, and packed Files requests. ktest_table_emit.aln documents the language.
+
+(module capstone_ktest.capstone_kt_afs_common
+  (export frame-decls rpc-decls)
+
+  ;; Suite frame, action block and payload page. An action's results land in act[8..15); a sub-script's result words
+  ;; land there too, so the store status and the respawn report get their own names for the same words.
+  (def frame-decls () -> any
+    '((words u64 (+ acts 64) rc oc rl sg fgen g0)
+      (words u64 (+ acts 64) fenced ready reconciling unsettled store-open frontier sp3)
+      (mac fail (tag code) (pack pl tag u8 0) (:= (u64 acts 16) code) (ret 1))
+      (mac no (bad tag code) (when bad (fail tag code)))
+      (mac += (v n) (:= v (+ v n)))
+      (mac err () (band (shr rc 16) 0xffff))
+      (mac outc () (band (shr rc 33) 15))
+      (mac err-is (e tag) (no (!= rc e) tag 0))
+      (mac ok (tag) (no rc tag 0))
+      ;; Sub-scripts (machine, suite, arguments) of the drv and auth machines.
+      (mac push-drv (suite a b c d e) (act 11 0 suite a b c d e))
+      (mac push-auth (suite a b c d) (act 11 3 suite a b c d))
+      (mac provenance (role mode hwm sinks) (push-auth 17 role mode hwm sinks))
+      (mac store-status () (push-auth 16))
+      (mac respawn-files () (push-drv 903))
+      (mac respawn-blk () (push-drv 904))
+      (mac kill (what wait slot) (push-drv 913 what wait slot))
+      (mac spawn-files-fault (k mask ms) (push-drv 911 k mask ms))
+      (mac cap32-files (op x who) (act 12 6 op x who))
+      (mac sector-model () (act 12 13))))
+
+  ;; Files requests: a payload packed into pl plus the call that sends it from role 0 (init), 1 (Display) or 2 (AP).
+  ;; `fk fv` select a fault injection hook.
+  (def rpc-decls () -> any
+    '((mac call (role op plen id fk fv) (act 2 role op plen id fk fv))
+      (mac pack-path (sid path) (pack pl u64 sid u16 (slen path) 0 path))
+      (mac pack-create (sinks path data) (pack pl u64 3 u32 1 sinks u16 (slen path) (slen data) path data))
+      (mac create-len (path data) (+ 20 (slen path) (slen data)))
+      (mac path-call (role op sid path id) (pack-path sid path) (call role op (+ 12 (slen path)) id))
+      (mac ids-call (role op a b c plen id) (pack pl u64 a b c) (call role op plen id))
+      (mac stat (role sid path id) (path-call role 0x0100 sid path id))
+      (mac read (role sid path id) (path-call role 0x0101 sid path id))
+      (mac create-with (role sinks path data id fk fv)
+        (pack-create sinks path data) (call role 0x0102 (create-len path data) id fk fv))
+      (mac create (role path data id) (create-with role 31 path data id))
+      (mac create-pat (path n seed id)
+        (pack pl u64 3 u32 1 31 u16 (slen path) n path) (pat (+ pl 20 (slen path)) n seed)
+        (call 0 0x0102 (+ 20 (slen path) n) id))
+      (mac create-zeros (path n id)
+        (pack pl u64 3 u32 1 31 u16 (slen path) n path) (zero (+ pl 20 (slen path)) n)
+        (call 0 0x0102 (+ 20 (slen path) n) id))
+      (mac write (role oid data id fk fv)
+        (pack pl u64 3 oid u16 (slen data) 0 data) (call role 0x0103 (+ 20 (slen data)) id fk fv))
+      (mac write-pat (role oid n seed id)
+        (pack pl u64 3 oid u16 n 0) (pat (+ pl 20) n seed) (call role 0x0103 (+ 20 n) id))
+      (mac write-x (role sid reserved id) (pack pl u64 sid 1 u16 1 reserved "x") (call role 0x0103 21 id))
+      (mac list (role sid seek g plen id) (ids-call role 0x0104 sid seek g plen id))
+      (mac delete (role sid oid id) (ids-call role 0x0107 sid oid 0 16 id))
+      (mac snap (role path id) (path-call role 0x0108 3 path id))
+      (mac snap-delete (role sn id) (ids-call role 0x0109 3 sn 0 16 id))
+      (mac snap-read (role sid sn oid id) (ids-call role 0x010a sid sn oid 24 id))
+      (mac store-gen () (list 0 3 0 0 24 9000) (no rc "afs_gen_list" -1))
+      (mac ipc-send (role cap msg at tok) (act 13 2 role cap msg at tok))
+      ;; Asynchronous requests: send (pl holds the payload), wait until the reply is queued, receive by token.
+      (mac send-async (role op plen id flags) (push-drv 907 role op plen id flags))
+      (mac wait-queued (tok tag) (fits 64 tag) (pack pl tag u8 0) (act 11 256 908 tok))
+      (mac recv-tok (role tok copied) (:= (u8 pl) 0) (act 11 256 909 role tok copied))
+      (mac expire-ticket (tok) (push-auth 13 tok))
+      ;; Expectations on the last reply: val and dl are its first u64 and u16, 0 on error.
+      (mac val () (if rc 0 (u64 rep 72)))
+      (mac dl () (if rc 0 (u16 rep 72)))
+      (mac text? (s) (eq (+ rep 76) s (slen s)))
+      (mac got (n tag) (no (or rc (!= val n)) tag val))
+      (mac created (n tag) (no (or rc (!= oc 1) (!= val n)) tag val))
+      (mac committed (tag code) (no (or rc (!= oc 1)) tag code))
+      (mac read-text (s tag) (no (or rc (!= (u16 rep 72) (slen s)) (not (text? s))) tag dl))
+      (mac read-pat (n seed tag) (no (or rc (!= (u16 rep 72) n) (not (pat? (+ rep 76) n seed))) tag dl))
+      (mac read-len (n tag) (no (or rc (!= (u16 rep 72) n)) tag dl)))))

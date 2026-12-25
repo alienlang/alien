@@ -1,0 +1,439 @@
+;;; examples/alien_os/unified_x64/ktest_table_emit.aln -- compiles the declarative Capstone kernel test scripts
+;;; capstone_ktest/capstone_kt_{w1,w2,afs_*}.aln into the step table that capstone_kt_run_s.aln embeds as `kt_tbl`.
+;;;
+;;; A script is straight-line data: do an action, state what must hold, continue. `act` hands one action to the C
+;;; executor and the script resumes behind it with the results in memory, so there are no step numbers.
+;;;
+;;; - **Expressions:** integers, "strings" (pointer to the bytes), names, `struct.field` offsets checked against
+;;;   kabi_*.aln, arithmetic, comparisons (0 or 1), `and` `or` `not` `if`, and loads `(u8|u16|u32|u64 base offset...)`.
+;;; - **Memory:** `(:= place v)`, `(pack p u64 a b u16 c "text" ...)` stores consecutive fields, `(say p "text" n ...)`
+;;;   formats a NUL-terminated line, and `zero` `copy` `eq` `pat` `pat?` work on byte ranges. `(fits n "text")` checks
+;;;   at compile time that the text and its NUL fit in n bytes.
+;;; - **Control:** `progn` `when` `if` `while` `case` `let`, `(for v from to body...)` (`to` is
+;;;   evaluated again before each round), `(act k a...)`, and `(ret k)`, which
+;;;   ends the script. `let` names live in the runner's scratch memory, so an `act` inside a `let` is rejected.
+;;; - **Declarations:** `bufs` (a store to a `(ro name)` buffer is a compile error, or traps), `words`, `const`,
+;;;   `mac` (missing arguments are 0), `machine`, and one `(on key body...)` per test mode or suite.
+
+(module ktest_table_emit
+  (import str :as s)
+  (import capstone_ktest.capstone_kt_afs_auth :as auth)
+  (import capstone_ktest.capstone_kt_afs_common :as afs)
+  (import capstone_ktest.capstone_kt_afs_drv :as drv)
+  (import capstone_ktest.capstone_kt_afs_ops :as ops)
+  (import capstone_ktest.capstone_kt_afs_smp :as smp)
+  (import capstone_ktest.capstone_kt_afs_v21 :as v21)
+  (import capstone_ktest.capstone_kt_w1 :as w1)
+  (import capstone_ktest.capstone_kt_w2 :as w2)
+  (export emit-ktest-table)
+
+  ;; Little-endian low 32 bits of v.
+  (def- le32 ((v i64)) -> str (bytes-u32 (fxand v 4294967295)))
+
+  ;; Push-constant instruction in its shortest form: 16 = u8, 0 = u32, 1 = u32 - 2^32, 2 = 64-bit.
+  (def- lit ((v i64)) -> str
+    (cond
+      ((and (fx>= v 0) (fx< v 256)) (cat (bytes-byte 16) (bytes-byte v)))
+      ((and (fx>= v 0) (fx< v 4294967296)) (cat (bytes-byte 0) (le32 v)))
+      ((and (fx< v 0) (fx>= v -4294967296)) (cat (bytes-byte 1) (le32 v)))
+      (t (cat (bytes-byte 2) (le32 v) (le32 (fxshr v 32))))))
+
+  ;; Branch over `n` bytes when the popped condition is 0.
+  (def- jz ((n i64)) -> str (cat (bytes-byte 6) (le32 n)))
+
+  ;; Unconditional signed branch relative to the next instruction.
+  (def- jmp ((n i64)) -> str (cat (bytes-byte 7) (le32 (fx+ n 8388608))))
+
+  ;; Opcode of a binary operator, or 0; must match kt_bin in capstone_kt_run_s.aln.
+  (def- bin-op ((h str)) -> i64
+    (get-or (map "+" 32 "-" 33 "*" 34 "/" 35 "urem" 36 "band" 37 "bor" 38 "bxor" 39 "shl" 40 "shr" 41 "=" 42 "!=" 43
+              "<" 44 "<=" 45 ">" 46 ">=" 47 "u<" 48 "u<=" 49)
+            h 0))
+
+  ;; Opcode of a byte-range operator, or 0; must match kt_bulk.
+  (def- bulk-op ((h str)) -> i64
+    (get-or (map "zero" 10 "copy" 11 "eq" 12 "pat" 13 "pat?" 14) h 0))
+
+  ;; Byte width named by a field type, or 0.
+  (def- width-of ((e any)) -> i64
+    (if (symbolp e) (get-or (map "u8" 1 "u16" 2 "u32" 4 "u64" 8) (str e) 0) 0))
+
+  ;; Replaces the macro parameters in `ps` by the argument forms in `as` throughout `e`; missing arguments are 0.
+  (def- subst ((e any) (m (map str any))) -> any
+    (cond
+      ((symbolp e) (get-or m (str e) e))
+      ((pairp e) (cons (subst (car e) m) (subst (cdr e) m)))
+      (t e)))
+
+  ;; Parameter map of one macro call.
+  (def- bind-args ((name str) (ps any) (as any) (m (map str any))) -> (map str any)
+    (cond
+      ((pairp ps) (bind-args name (cdr ps) (if (pairp as) (cdr as) nil) (put m (str (car ps)) (if (pairp as) (car as) 0))))
+      ((pairp as) (error (cat "ktest table: too many arguments to " name)))
+      (t m)))
+
+  ;; Value of the digits of `ds` from `i` in `base` (decimal, or lowercase hexadecimal).
+  (def- digits ((ds str) (i i64) (base i64) (acc i64)) -> i64
+    (if (and (fx>= i (len ds)) (or (fx= base 10) (fx> i 2))) acc
+      (let* ((c (if (fx< i (len ds)) (byte ds i) 0))
+             (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1))))
+        (if (or (fx< d 0) (fx>= d base) (fx> acc (if (fx= base 16) 72057594037927935 115292150460684696)))
+          (error (cat "ktest table: bad number, or one of 61 bits and up (build it with shl and bor): " ds))
+          (digits ds (fx+ i 1) base (fx+ (fx* acc base) d))))))
+
+  ;; Definition of `name`: a script name, a 0x literal (hexadecimal is a symbol to the
+  ;; Alien reader), or a `struct.field` offset or `struct` size of the ABI index.
+  (def- lookup ((name str) (env (map str any))) -> any
+    (cond
+      ((has env name) (get env name))
+      ((s/starts-with name "0x") (digits name 2 16 0))
+      ((has (get env "#abi") name) (digits (get (get env "#abi") name) 0 10 0))
+      (t (error (cat "ktest table: unknown name " name)))))
+
+  ;; Minimum and maximum operand counts of every built-in form and declaration.
+  (def- forms () -> (map str any)
+    (map "if" (cons 2 3) "not" (cons 1 1) ":=" (cons 2 2) "ret" (cons 1 1) "slen" (cons 1 1) "fits" (cons 2 2) "idx" (cons 2 2)
+         "case" (cons 2 99) "let" (cons 2 99) "when" (cons 2 99) "while" (cons 2 99) "for" (cons 4 99) "progn" (cons 0 99)
+         "and" (cons 1 99) "or" (cons 1 99) "act" (cons 1 99) "pack" (cons 2 99) "say" (cons 2 99)
+         "zero" (cons 2 2) "copy" (cons 3 3) "eq" (cons 3 3) "pat" (cons 3 3) "pat?" (cons 3 3)
+         "u8" (cons 1 99) "u16" (cons 1 99) "u32" (cons 1 99) "u64" (cons 1 99)
+         "+" (cons 1 99) "*" (cons 1 99) "-" (cons 2 99) "band" (cons 2 99) "bor" (cons 2 99)
+         "const" (cons 2 2) "machine" (cons 5 5) "words" (cons 3 99) "mac" (cons 3 99) "on" (cons 2 99) "bufs" (cons 1 99)
+         "ro" (cons 1 1) "let-binding" (cons 1 1)))
+
+  ;; True when form `h` accepts `n` operands; macros check their own.
+  (def- arity ((h str) (n i64)) -> bool
+    (let ((r (get-or (forms) h (if (fx> (bin-op h) 0) (cons 2 2) (cons 0 99)))))
+      (and (fx>= n (car r)) (fx<= n (cdr r)))))
+
+  ;; `name` when it may be defined: not yet known to the script, not a built-in form and not an ABI struct or field.
+  (def- fresh ((name str) (env (map str any))) -> str
+    (if (or (has env name)
+          (has (forms) name)
+          (fx> (bin-op name) 0)
+          (has (get env "#abi") name))
+      (error (cat "ktest table: name already in use: " name))
+      name))
+
+  ;; Fails on a built-in form with a wrong number of operands instead of dropping or guessing any.
+  (def- need-arity ((e any)) -> bool
+    (or (arity (str (car e)) (length (cdr e))) (error (cat "ktest table: wrong number of operands: " (str e)))))
+
+  ;; Value of a constant expression built from integers, constant names, +, - and *, or nil.
+  (def- const-of ((e any) (env (map str any))) -> (? i64)
+    (cond
+      ((fixnump e) e)
+      ((symbolp e) (let ((d (lookup (str e) env))) (if (fixnump d) d nil)))
+      ((and (pairp e) (pairp (cdr e)) (member (str (car e)) (list "+" "-" "*")))
+       (progn (need-arity e) (const-fold (str (car e)) (const-of (nth 1 e) env) (cdr (cdr e)) env)))
+      (t nil)))
+
+  ;; `v` when its magnitude is below `lim`; keeps constant folding inside the 61-bit fixnum range.
+  (def- within ((v i64) (lim i64)) -> i64
+    (if (and (fx< v lim) (fx> v (fx- 0 lim))) v (error (cat "ktest table: constant out of folding range: " (str v)))))
+
+  ;; Left fold of `h` over the remaining constant operands, or nil when one of them is not constant.
+  (def- const-fold ((h str) (a (? i64)) (es any) (env (map str any))) -> (? i64)
+    (if (or (null a) (not (pairp es))) a
+      (let ((b (const-of (car es) env)))
+        (if (null b) nil
+          (let* ((lim (if (equal h "*") 536870912 576460752303423488)) (p (within a lim)) (q (within b lim)))
+            (const-fold h (cond ((equal h "+") (fx+ p q)) ((equal h "-") (fx- p q)) (t (fx* p q))) (cdr es) env))))))
+
+  ;; True when address expression `e` points into a read-only buffer, directly or through a constant, macro, sum or
+  ;; any arithmetic. A loaded value is an offset, not an address, so read-only buffers may still supply offsets.
+  (def- names-ro-p ((e any) (env (map str any))) -> bool
+    (cond
+      ((symbolp e)
+       (let ((d (get-or env (str e) nil)))
+         (or (has env (cat "ro:" (str e))) (and (pairp d) (equal (car d) 'mac) (names-ro-p (expand (list e) env) env)))))
+      ((not (pairp e)) nil)
+      ((fx> (width-of (car e)) 0) nil)
+      ((equal (car (as-list (get-or env (str (car e)) nil))) 'mac) (names-ro-p (expand e env) env))
+      (t (any-ro-p (cdr e) env))))
+
+  ;; True when one of the operands `es` is a read-only address.
+  (def- any-ro-p ((es any) (env (map str any))) -> bool
+    (if (pairp es) (or (names-ro-p (car es) env) (any-ro-p (cdr es) env)) nil))
+
+  ;; `d` when it is a list, else a list that matches no definition.
+  (def- as-list ((d any)) -> any (if (pairp d) d (list nil)))
+
+  ;; Code of an expression that must leave exactly one value, checked on its own so that an operand can never take a
+  ;; value pushed by its surroundings.
+  (def- val ((e any) (env (map str any))) -> str (verify (cx e env) 0 0 1 (map)))
+
+  ;; Code of an address operand: a sum with a buffer goes through the checked index, like a field access.
+  (def- addr ((e any) (env (map str any))) -> str
+    (cond
+      ((not (pairp e)) (val e env))
+      ((equal (str (car e)) "+") (ptr 0 (cdr e) env))
+      ((equal (car (as-list (get-or env (str (car e)) nil))) 'mac) (addr (expand e env) env))
+      (t (val e env))))
+
+  ;; Code pushing `base + offsets...` tagged with access width `w`. Constant offsets are checked here and run-time
+  ;; offsets by the runner, so neither can reach another buffer.
+  (def- ptr ((w i64) (sum any) (env (map str any))) -> str
+    (let ((k (const-of (cons '+ sum) env)) (b (addr (car sum) env))
+          (tag (if (fx= w 0) "" (cat (lit (fxshl w 28)) (bytes-byte 32)))))
+      (cond
+        (k
+         (let* ((at (need-const (car sum) env)) (off (fx- (need-const (cons '+ sum) env) at)))
+           (if (or (fx< off 0) (fx> (fx+ (fxand at 16777215) off) 16777215))
+             (error (cat "ktest table: offset leaves its buffer: " (str sum)))
+             (lit (fx+ (fx+ at off) (fxshl w 28))))))
+        ((null (cdr sum)) (cat b tag))
+        (t (cat b (val (cons '+ (cdr sum)) env) (bytes-byte 17) tag)))))
+
+  ;; Code pushing the pointer word of an assignable place; `store` rejects read-only buffers.
+  (def- place ((e any) (env (map str any)) (store bool)) -> str
+    (cond
+      ((and store (or (names-ro-p e env) (and (pairp e) (fx> (width-of (car e)) 0) (any-ro-p (cdr e) env))))
+       (error (cat "ktest table: store to a read-only buffer: " (str e))))
+      ((and (pairp e) (fx> (width-of (car e)) 0)) (ptr (width-of (car e)) (cdr e) env))
+      ((and (pairp e) (pairp (get-or env (str (car e)) nil))) (place (expand e env) env store))
+      ((symbolp e)
+       (let ((d (lookup (str e) env)))
+         (if (and (pairp d) (equal (car d) 'var)) (lit (cdr d)) (error (cat "ktest table: not a place: " (str e))))))
+      (t (error (cat "ktest table: not a place: " (str e))))))
+
+  ;; One-step expansion of a macro call; several body forms become a `progn`.
+  (def- expand ((e any) (env (map str any))) -> any
+    (let* ((name (str (car e))) (d (lookup name env)))
+      (if (not (and (pairp d) (equal (car d) 'mac))) (error (cat "ktest table: not a macro: " name))
+        (let ((body (subst (cdr (cdr d)) (bind-args name (car (cdr d)) (cdr e) (map)))))
+          (if (null (cdr body)) (car body) (cons 'progn body))))))
+
+  ;; Concatenated code of the forms `es`.
+  (def- cx-all ((es any) (env (map str any)) (acc (list str))) -> str
+    (if (pairp es) (cx-all (cdr es) env (cons (cx (car es) env) acc)) (bytes-concat (reverse acc))))
+
+  ;; Left fold of a binary operator over two or more operands.
+  (def- cx-bin ((op i64) (acc str) (es any) (env (map str any))) -> str
+    (if (pairp es) (cx-bin op (cat acc (val (car es) env) (bytes-byte op)) (cdr es) env) acc))
+
+  ;; Two-armed or one-armed conditional.
+  (def- cx-if ((c str) (a str) (b (? str))) -> str
+    (if b (cat c (jz (fx+ (len a) 5)) a (jmp (len b)) b) (cat c (jz (len a)) a)))
+
+  ;; `case` clauses over the selector already stored in variable `e`. Keys are compiled with `kenv`, which keeps the
+  ;; selector's temporary reserved; an arm may reuse it because no key is tested after an arm starts.
+  (def- cx-case ((e any) (cs any) (env (map str any)) (kenv (map str any))) -> str
+    (cond
+      ((not (pairp cs)) "")
+      ((equal (car (car cs)) 'else)
+       (if (pairp (cdr cs)) (error "ktest table: case clause after else") (cx-all (cdr (car cs)) env nil)))
+      (t (cx-if (val (list '= e (car (car cs))) kenv) (cx-all (cdr (car cs)) env nil) (cx-case e (cdr cs) env kenv)))))
+
+  ;; Pointer word of the u64 temporary `n` in kt_temps.
+  (def- temp ((n i64)) -> i64
+    (if (fx< n 32) (fx+ 2248146944 (fx* 8 n)) (error "ktest table: too many temporaries")))
+
+  ;; Sequential temporaries in kt_temps, then the body. Shadowing is rejected, so a macro can never capture an argument.
+  (def- cx-let ((bs any) (body any) (env (map str any)) (acc str)) -> str
+    (if (not (pairp bs)) (cat acc (cx-all body env nil))
+      (let* ((n (get-or env "#tmp" 0)) (p (temp n)) (name (str (car (car bs)))))
+        (progn
+          (fresh name env)
+          (cx-let (cdr bs) body
+                  (let ((e2 (put (put env "#tmp" (fx+ n 1)) name (cons 'var p))))
+                    (progn (need-arity (cons 'let-binding (cdr (car bs))))
+                           (if (names-ro-p (nth 1 (car bs)) env) (seal (list name) e2) e2)))
+                  (cat acc (lit p) (val (nth 1 (car bs)) env) (bytes-byte 5)))))))
+
+  ;; Consecutive little-endian fields of the current width `w` from base expression `b`.
+  (def- cx-pack ((b any) (es any) (w i64) (off i64) (env (map str any)) (acc (list str))) -> str
+    (cond
+      ((not (pairp es)) (bytes-concat (reverse acc)))
+      ((fx> (width-of (car es)) 0) (cx-pack b (cdr es) (width-of (car es)) off env acc))
+      ((stringp (car es))
+       (cx-pack b (cdr es) w (fx+ off (len (car es))) env
+                (cons (cat (place (list 'u8 b off) env t) (cx (car es) env)
+                           (lit (len (car es))) (bytes-byte 11) (bytes-byte 9)) acc)))
+      (t (cx-pack b (cdr es) w (fx+ off w) env
+                  (cons (cat (ptr w (list b off) env) (val (car es) env) (bytes-byte 5)) acc)))))
+
+  ;; Text and decimal pieces appended through the pointer on the stack.
+  (def- cx-say ((es any) (env (map str any)) (acc (list str))) -> str
+    (cond
+      ((not (pairp es)) (bytes-concat (reverse (cons (cat (lit 0) (bytes-byte 5)) acc))))
+      ((stringp (car es)) (cx-say (cdr es) env (cons (cat (cx (car es) env) (lit (len (car es))) (bytes-byte 11)) acc)))
+      (t (cx-say (cdr es) env (cons (cat (val (car es) env) (bytes-byte 15)) acc)))))
+
+  ;; Stores action arguments into the C argument block and zero-fills the words the machine always passes.
+  (def- cx-act ((as any) (i i64) (env (map str any)) (acc str)) -> str
+    (if (or (pairp as) (fx< i (get env "#fill")))
+      (if (fx>= i (get env "#max")) (error (cat "ktest table: too many action arguments: " (str as)))
+       (cx-act (if (pairp as) (cdr as) nil) (fx+ i 1) env
+              (cat acc (lit (fx+ (get env "#act") (fx+ 2147483648 (fx* 8 i))))
+                   (val (if (pairp as) (car as) 0) env) (bytes-byte 5))))
+      acc))
+
+  ;; Compiles one form: an expression leaves one value on the stack, a statement leaves none.
+  (def- cx ((e any) (env (map str any))) -> str
+    (cond
+      ((fixnump e) (lit e))
+      ((stringp e) (cat (bytes-byte 3) (bytes-byte (fxand (len e) 255)) (bytes-byte (fxshr (len e) 8)) e))
+      ((symbolp e)
+       (let ((d (lookup (str e) env)))
+         (cond ((fixnump d) (lit d))
+               ((equal (car d) 'var) (cat (lit (cdr d)) (bytes-byte 4)))
+               (t (cx (expand (list e) env) env)))))
+      (t (cx-form (str (car e)) (cdr e) e env))))
+
+  ;; Compiles one call form by operator name.
+  (def- cx-form ((h str) (as any) (e any) (env (map str any))) -> str
+    (cond
+      ((not (need-arity e)) "")
+      ((const-of e env) (lit (need-const e env)))
+      ((fx> (bin-op h) 0) (cx-bin (bin-op h) (val (car as) env) (cdr as) env))
+      ((fx> (width-of (car e)) 0) (cat (place e env nil) (bytes-byte 4)))
+      ((equal h "not") (cx (list '= (car as) 0) env))
+      ((equal h "and") (if (null (cdr as)) (val (car as) env) (cx-if (val (car as) env) (cx (cons 'and (cdr as)) env) (lit 0))))
+      ((equal h "or") (if (null (cdr as)) (val (car as) env) (cx-if (val (car as) env) (lit 1) (cx (cons 'or (cdr as)) env))))
+      ((equal h "if") (cx-if (val (car as) env) (cx (nth 1 as) env) (if (pairp (cdr (cdr as))) (cx (nth 2 as) env) nil)))
+      ((equal h "when") (cx-if (val (car as) env) (cx-all (cdr as) env nil) nil))
+      ((equal h "progn") (cx-all as env nil))
+      ((equal h "while")
+       (let* ((c (val (car as) env)) (b (cx-all (cdr as) env nil)))
+         (cat c (jz (fx+ (len b) 5)) b (jmp (fx- 0 (fx+ (len c) (fx+ (len b) 10)))))))
+      ((equal h "for")
+       (let ((v (car as)))
+         (cx (list 'progn (list ':= v (nth 1 as))
+                   (cons 'while (cons (list '< v (nth 2 as)) (append (cdr (cdr (cdr as))) (list (list ':= v (list '+ v 1)))))))
+             env)))
+      ((equal h "case")
+       (let* ((n (get-or env "#tmp" 0)) (p (temp n)) (kenv (put (put env "#case" (cons 'var p)) "#tmp" (fx+ n 1))))
+         (cat (lit p) (val (car as) env) (bytes-byte 5) (cx-case '|#case| (cdr as) env kenv))))
+      ((equal h "idx") (cat (addr (car as) env) (val (nth 1 as) env) (bytes-byte 17)))
+      ((equal h "let") (cx-let (car as) (cdr as) env ""))
+      ((equal h ":=") (cat (place (car as) env t) (val (nth 1 as) env) (bytes-byte 5)))
+      ((equal h "pack")
+       (if (names-ro-p (car as) env) (error "ktest table: pack into a read-only buffer") (cx-pack (car as) (cdr as) 1 0 env nil)))
+      ((and (equal h "say") (names-ro-p (car as) env)) (error "ktest table: say into a read-only buffer"))
+      ((equal h "say") (cat (ptr 1 (list (car as)) env) (cx-say (cdr as) env nil)))
+      ((equal h "slen") (lit (len (car as))))
+      ((equal h "fits")
+       (if (fx< (len (nth 1 as)) (need-const (car as) env)) "" (error (cat "ktest table: text too long: " (str (nth 1 as))))))
+      ((and (equal h "act") (has env "#tmp")) (error "ktest table: act inside let"))
+      ((equal h "act") (cat (cx-act (cdr as) 0 env "") (val (car as) env) (bytes-byte 8)))
+      ;; A finished script stays finished: resuming behind `ret` returns the same code again, so the code is a constant.
+      ((equal h "ret") (let ((c (cat (lit (need-const (car as) env)) (bytes-byte 8)))) (cat c (jmp (fx- -5 (len c))))))
+      ((fx> (bulk-op h) 0)
+       (let ((b (bulk-op h)))
+         (cond ((and (not (member h (list "eq" "pat?"))) (names-ro-p (car as) env))
+                (error (cat "ktest table: store to a read-only buffer: " (str e))))
+               (t (cat (addr (car as) env) (if (member h (list "copy" "eq")) (addr (nth 1 as) env) (val (nth 1 as) env))
+                       (if (pairp (cdr (cdr as))) (val (nth 2 as) env) "") (bytes-byte b)
+                       (if (member h (list "copy" "pat")) (bytes-byte 9) ""))))))
+      (t (cx (expand e env) env))))
+
+  ;; Adds a script-wide definition; a second definition of the same name is an error, never a silent override.
+  (def- define ((name str) (v any) (env (map str any))) -> (map str any)
+    (put env (fresh name env) v))
+
+  ;; Names consecutive buffers from index `i`.
+  (def- def-bufs ((bs any) (i i64) (env (map str any))) -> (map str any)
+    (cond
+      ((not (pairp bs)) env)
+      ((and (pairp (car bs)) (need-arity (car bs)))
+       (def-bufs (cdr bs) (fx+ i 1)
+                 (put (put (define (str (nth 1 (car bs))) (fxshl i 24) env) (cat "ro:" (str (nth 1 (car bs)))) t)
+                      "#ro" (fx+ (get-or env "#ro" 0) (fxshl 1 i)))))
+      (t (def-bufs (cdr bs) (fx+ i 1) (define (str (car bs)) (fxshl i 24) env)))))
+
+  ;; Names consecutive `w`-byte variables from pointer `p`.
+  (def- def-words ((ns any) (w i64) (p i64) (env (map str any))) -> (map str any)
+    (if (pairp ns) (def-words (cdr ns) w (fx+ p w) (define (str (car ns)) (cons 'var (fx+ p (fxshl w 28))) env)) env))
+
+  ;; Marks names derived from a read-only buffer as read-only too.
+  (def- seal ((ns any) (env (map str any))) -> (map str any)
+    (if (pairp ns) (seal (cdr ns) (put env (cat "ro:" (str (car ns))) t)) env))
+
+  ;; Integer value of a declaration operand.
+  (def- need-const ((e any) (env (map str any))) -> i64
+    (let ((k (const-of e env))) (if (null k) (error (cat "ktest table: not constant: " (str e))) k)))
+
+  ;; Compiles the declarations of one machine to #(resume-cell code read-only-mask): each `on` clause tests the
+  ;; selector in turn.
+  (def- machine ((ds any) (env (map str any)) (acc (list str))) -> (vec any)
+    (if (not (pairp ds)) (vec (get env "#cell") (bytes-concat (reverse (cons (cx '(ret 1) env) acc))) (get-or env "#ro" 0))
+      (let* ((d (car ds)) (_ (need-arity (car ds))) (h (str (car d))) (as (cdr d)))
+        (cond
+          ((equal h "bufs") (machine (cdr ds) (def-bufs as 0 (define "bufs:" t env)) acc))
+          ((equal h "words")
+           (let ((_ (addr (nth 1 as) env)) (e2 (def-words (cdr (cdr as)) (width-of (car as)) (need-const (nth 1 as) env) env)))
+             (machine (cdr ds) (if (names-ro-p (nth 1 as) env) (seal (cdr (cdr as)) e2) e2) acc)))
+          ((equal h "const")
+           (let ((_ (addr (nth 1 as) env)) (e2 (define (str (car as)) (need-const (nth 1 as) env) env)))
+             (machine (cdr ds) (if (names-ro-p (nth 1 as) env) (seal (list (car as)) e2) e2) acc)))
+          ((equal h "mac") (machine (cdr ds) (define (str (car as)) (cons 'mac (cdr as)) env) acc))
+          ((equal h "machine")
+           (machine (cdr ds)
+                    (put (put (put (put (put env "#cell" (fx+ 2147483648 (need-const (nth 0 as) env))) "#sel" (nth 1 as))
+                                   "#act" (need-const (nth 2 as) env))
+                              "#fill" (nth 3 as))
+                         "#max" (nth 4 as))
+                    acc))
+          ((equal h "on")
+           (let ((sel (if (equal (car as) 'else) 1 (list '= (get env "#sel") (car as)))) (key (cat "on:" (str (car as)))))
+             (if (has env "on:else") (error (cat "ktest table: clause after else: " key)) nil)
+             (machine (cdr ds) (define key t env)
+                      (cons (cx-if (cx sel env) (cat (cx-all (cdr as) env nil) (cx '(ret 1) env)) nil) acc))))
+          (t (error (cat "ktest table: unknown declaration " h)))))))
+
+  ;; Little-endian unsigned integer of `n` bytes at `i`.
+  (def- rd ((b str) (i i64) (n i64)) -> i64
+    (if (fx= n 0) 0 (fx+ (byte b i) (fxshl (rd b (fx+ i 1) (fx- n 1)) 8))))
+
+  ;; Checks the stack effect of every instruction of one machine: each branch joins at one depth, every action and `ret`
+  ;; sees exactly its code on the stack, and the code ends empty. This catches a statement used as a value and a value
+  ;; nobody consumes. `d` is the depth at `i` (-1 after a jump, where unreachable code may start afresh); `want` is the
+  ;; depth at the end; `m` maps a code offset to its depth.
+  (def- verify ((b str) (i i64) (d i64) (want i64) (m (map i64 i64))) -> str
+    (let ((d0 (get-or m i (if (fx< d 0) 0 d))))
+      (cond
+        ((or (fx< d0 0) (fx> d0 32) (and (fx>= d 0) (not (fx= d d0))))
+         (error (cat "ktest table: value and statement mixed up at " (str i))))
+        ((fx= i (len b)) (if (fx= d0 want) b (error "ktest table: value and statement mixed up")))
+        (t
+         (let* ((op (byte b i))
+                (n (cond ((or (fx<= op 1) (fx= op 6) (fx= op 7)) 5) ((fx= op 2) 9) ((fx= op 16) 2)
+                         ((fx= op 3) (fx+ 3 (rd b (fx+ i 1) 2))) (t 1)))
+                (d1 (fx+ d0 (cond ((or (fx<= op 3) (fx= op 16)) 1) ((or (fx= op 4) (fx= op 7)) 0)
+                                  ((or (fx= op 5) (fx= op 10) (and (fx>= op 11) (fx<= op 14))) -2) (t -1))))
+                (need (cond ((and (fx>= op 11) (fx<= op 14)) 3) ((or (fx= op 5) (fx= op 10) (fx= op 15) (fx>= op 17)) 2)
+                            ((or (fx<= op 3) (fx= op 7) (fx= op 16)) 0) (t 1)))
+                (nx (fx+ i n))
+                (to (if (fx= op 6) (fx+ nx (rd b (fx+ i 1) 4)) (fx- (fx+ nx (if (fx= op 7) (rd b (fx+ i 1) 4) 0)) 8388608)))
+                (m1 (put m i d0)))
+           (cond
+             ((or (fx< d0 need) (and (fx= op 8) (not (fx= d1 0)))) (error (cat "ktest table: missing operand at " (str i))))
+             ((and (or (fx= op 6) (fx= op 7)) (has m1 to) (not (fx= (get m1 to) d1))) (error "ktest table: branch depth mismatch"))
+             ((fx= op 6) (verify b nx d1 want (put m1 to d1)))
+             ((fx= op 7) (verify b nx -1 want (put m1 to d1)))
+             (t (verify b nx d1 want m1))))))))
+
+  ;; Header entries (resume cell, entry offset, read-only mask) and bodies of the machines in kt_run order; `off` is the
+  ;; next entry.
+  (def- link ((ms (list any)) (env (map str any)) (off i64) (hdr (list str)) (body (list str))) -> str
+    (if (null ms)
+      (if (fx> off 16777215) (error "ktest table: table exceeds 24-bit offsets") (bytes-concat (append (reverse hdr) (reverse body))))
+      (let ((m (machine (car ms) env nil)))
+        (link (cdr ms) env (fx+ off (len (at m 1))) (cons (cat (le32 (at m 0)) (le32 (fx+ off (fxshl (at m 2) 24)))) hdr)
+              (cons (verify (at m 1) 0 0 0 (map)) body)))))
+
+  ;; Declarations of one AlienFS machine: its buffers first, then the shared vocabulary, then its suites.
+  (def- afs-machine ((parts (list any))) -> any
+    (append (car parts) (append (afs/frame-decls) (append (afs/rpc-decls) (concat-all (cdr parts) nil)))))
+
+  ;; Concatenation of declaration lists.
+  (def- concat-all ((parts any) (acc any)) -> any
+    (if (pairp parts) (concat-all (cdr parts) (append acc (car parts))) acc))
+
+  ;; Writes the step table; `idx` is the `struct.field -> offset` index of kabi_spec.aln.
+  (def emit-ktest-table ((path str) (idx (map str str))) -> bool !fs
+    (let ((ms (list (w1/scripts) (w2/scripts) (afs-machine (drv/suites)) (afs-machine (ops/suites)) (afs-machine (v21/suites))
+                    (afs-machine (smp/suites)) (afs-machine (auth/suites)))))
+      (progn (write-file path (link ms (map "#abi" idx) (fx* 8 (length ms)) nil nil)) t))))

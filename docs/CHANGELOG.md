@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [AlienOS Capstone](../examples/alien_os/unified_x64/README.md#kernel-test-scripts) in-kernel tests are now
+  declarative scripts in ordinary Alien, compiled into one step table and run by a single small Alien-S leaf. This
+  replaced seven hand-written state machines with 61% less source and kept every check, failure tag and banner.
 - Moved the [AlienTouch](touch.md) hot-reload patch reader, bytecode writer and State-migration schema walkers from C
   to freestanding Typed Alien-S. This removes 363 lines of C, cuts native reload code by 9% to 19%, and makes the dev
   web engine smaller. Release builds are byte-identical. An embedded C11 oracle checks the new code on random and

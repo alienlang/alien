@@ -1,14 +1,13 @@
 /* AlienOS Capstone ring-3 AlienFS live KVM tests (included by kcapstone.c ONLY under #ifdef
  * CAPSTONE_W1_TESTS so release unified.elf carries zero test symbols). All 13 modes (193..200,
- * 208..212, V1 and V2.1), Section 2.2 authority suites, SMP Cut-1 handshakes, wait/polling FSMs,
- * envelope packers, and output banners live in freestanding MIR-verified Typed Alien-S
- * (capstone_kt_afs_{drv,ops,v21,auth,smp}_s.aln); this file holds only the compact C effect
- * executor and spinlock/atomic/HW primitives. */
+ * 208..212, V1 and V2.1), Section 2.2 authority suites, SMP Cut-1 handshakes, wait loops and output
+ * banners are the script tables of capstone_kt_afs_{drv,ops,v21,auth,smp}.aln, run by MIR-verified
+ * Typed Alien-S (capstone_kt_run_s.aln); this file holds only the compact C effect executor and
+ * spinlock/atomic/HW primitives. */
 
 static u8 g_afs_rep[4096];
 #define AFS_SEND_ERR(rc) (0x10000u + (u32)(-(rc)))
 #define KT_SL(x) ((u8 *)&(x)), (i64)sizeof(x)
-#define KT_CSL(x) ((const u8 *)&(x)), (i64)sizeof(x)
 
 /* Strict prov_lock(1) -> frame_lock(2) -> permit_lock(4) -> sched_lock(8) transition. */
 static void afs_locks(u8 *h, u64 lf[3], u8 w) {
@@ -141,7 +140,7 @@ static void afs_exec_auth_op(i64 kind, u64 *a, u8 *pl, struct kt_afs_kb *kb, con
 }
 
 _Noreturn void capstone_run_afs_test(u64 mode) {
-  typedef i64 (*kt_step_fn)(void *, i64, void *, i64, void *, i64, const void *, i64);
+  typedef i64 (*kt_step_fn)(void *, i64, void *, i64, void *, i64, void *, i64);
   static const kt_step_fn fns[5] = {kt_afs_drv_step, kt_afs_ops_fsm_step, kt_afs_v21_fsm_step, 0,
                                     kt_afs_smp_step};
   static u8 st_s[6][256], act_s[6][128], pl[4096] __attribute__((aligned(4096)));
@@ -162,7 +161,7 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
     memset(a, 0, 64);
     i64 kind = 1;
     if (which[sp] != 3)
-      kind = fns[which[sp]](KT_SL(st_s[sp]), KT_SL(act_s[sp]), KT_SL(pl), KT_CSL(g_afs_rep));
+      kind = fns[which[sp]](KT_SL(st_s[sp]), KT_SL(act_s[sp]), KT_SL(pl), KT_SL(g_afs_rep));
     else {
       kb.next_tok = g_next_reply_tok;
       kb.now_ns = clock_ns();
