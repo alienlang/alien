@@ -4482,6 +4482,69 @@
     (w7g-sweep "w7g l1 long-match"
                (w7g-prefix (w7g-fill (make-w7g (u8-vec-make 600000 0) 0 6) 122 20000) 2500 1 99))))
 
+;; Packs a match (ln, d) as a split token: (253 + ln) << 23 as a signed i32, then di << 13 | dex.
+(def- w7h-tok ((ln i64) (d i64)) -> i64
+  (let ((di (dh/dist-code d)))
+    (fx+ (fxshl (fx- ln 259) 23) (fxor (fxshl di 13) (fx- d (vec-ref (dh/dist-base) di))))))
+
+;; Fills toks[k..] with one match per length ln, ln + step, .. <= 258 inside a run, at distances spread up to pos.
+(def- w7h-fill-lens! ((toks !i32-vec) (k i64) (ln i64) (step i64) (pos i64)) -> !i32-vec
+  (if (fx> ln 258) toks
+    (w7h-fill-lens! (i32-vec-set toks k (w7h-tok ln (dh/imin 32768 (fx+ 1 (fxmod (fx* ln 8191) pos)))))
+                    (fx+ k 1) (fx+ ln step) step (fx+ pos ln))))
+
+;; Sums ln, ln + step, .. <= 258.
+(def- w7h-sum-lens ((ln i64) (step i64) (acc i64)) -> i64
+  (if (fx> ln 258) acc (w7h-sum-lens (fx+ ln step) step (fx+ acc ln))))
+
+;; Plans and emits one literal plus the matches of w7h-fill-lens! from a toks-cap vector. Checks the block mode and output.
+(def- w7h-lens-ok? ((ln i64) (step i64) (toks-cap i64) (mode i64)) -> bool
+  (let* ((ns (fx+ 2 (fx/ (fx- 258 ln) step)))
+         (want (rep "a" (fx+ 1 (w7h-sum-lens ln step 0))))
+         ((toks !i32-vec) (w7h-fill-lens! (i32-vec-set (i32-vec-make toks-cap 0) 0 (fxor (fxshl 97 23) 245760)) 1 ln step 1))
+         ((hw !i32-vec) (dh/huff-plan-utoks-split! toks (i32-vec-make 4608 0) ns 0 (len want) t))
+         (got (fxand (i32-vec-ref hw 5) 3))
+         ((o !u8-vec) (dh/emit-planned-utoks-split! want toks hw (u8-vec-make 256 0) 0 0 0))
+         (wr (dh/u8-written o)))
+    (and (fx= got mode) (ok-is (z/deflate-decompress (dh/tvec->str o wr)) want))))
+
+;; Text whose repeats end in runs: "word<run>word<run>.." with run lengths cycling through 1..300.
+(def- w7h-run-text ((sb !strbuf) (k i64) (n i64)) -> str
+  (if (fx>= k n) (strbuf-to-str sb)
+    (let ((r (fx+ 1 (fxmod (fx* k 37) (if (fx= (fxand k 15) 0) 300 11)))))
+      (w7h-run-text (strbuf-push-str! sb (cat "w" (str (fxmod (fx* k k) 911)) (rep (if (fx= (fxand k 1) 0) " " "=") r) "tail"))
+                    (fx+ k 1) n))))
+
+;; Length and Adler-32 of the raw stream c in one integer, or -1 when c does not decode to s.
+(def- w7h-stream-sig ((c str) (s str)) -> i64
+  (if (ok-is (z/deflate-decompress c) s) (fx+ (fx* (len c) 4294967296) (adler32-update 1 c 0 (len c))) -1))
+
+;; Signature of the raw level lv stream of s.
+(def- w7h-sig ((s str) (lv i64)) -> i64
+  (w7h-stream-sig (z/deflate-compress-level s lv) s))
+
+;; Round-trips s[0..n) for n in lo..hi so 4-aligned and unaligned chunk ends both reach build-links-4!.
+(def- w7h-ends-ok? ((s str) (n i64) (hi i64)) -> bool
+  (if (fx> n hi) t (and (w9b-dp-direct-ok? (sub s 0 n)) (w7h-ends-ok? s (fx+ n 1) hi))))
+
+;; Wave 7H: split-token codewords for every length, chunk ends, and level 1 and 6 streams pinned to the previous encoder.
+(def- t-w7h ((tl Tally)) -> Tally
+  (let* ((med (w9b-med-text 140000 47)) (runs (w7h-run-text (strbuf-new 1024) 0 9000))
+         (deep (cat (w9b-med-text 32768 107) (w9b-deep-chain-go (strbuf-new 1024) 0 40) (w9b-med-text 40000 109)))
+         (bin (cat med (bytes-byte 200) (bytes-byte 201) (sub runs 0 70000)))
+         (rec (rep "{\"id\":17,\"name\":\"alpha\",\"tags\":[1,2,3]},\n" 4000)))
+    (->> tl
+      (check "deflate w7h every split-token length, dynamic" (w7h-lens-ok? 3 1 32768 2))
+      (check "deflate w7h every split-token length, compact toks" (w7h-lens-ok? 3 1 257 2))
+      (check "deflate w7h split tokens in a fixed block" (and (w7h-lens-ok? 258 1 32768 1) (w7h-lens-ok? 11 247 2048 1)))
+      (check "deflate w7h dp chunk ends" (w7h-ends-ok? med 65532 65545))
+      (check "deflate w7h L6 text stream pinned" (fx= (w7h-sig med 6) 263937164037216))
+      (check "deflate w7h L6 run tails pinned" (fx= (w7h-stream-sig (dp/enc-dp-l6-str runs "" "") runs) 123316552154889))
+      (check "deflate w7h L6 deep chains pinned" (fx= (w7h-sig deep 6) 144186918363719))
+      (check "deflate w7h L6 mixed chunks pinned" (fx= (w7h-sig bin 6) 311109193274254))
+      (check "deflate w7h L1 text and record streams pinned"
+             (and (fx= (w7h-sig med 1) 281027839130062) (fx= (w7h-sig runs 1) 163625807194904) (fx= (w7h-sig rec 1) 5093246210647))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -4535,7 +4598,8 @@
               (t-w7g-pairs)
               (t-w7g-route)
               (t-w7g-dist32k)
-              (t-w7g-l1-sweep))))
+              (t-w7g-l1-sweep)
+              (t-w7h))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

@@ -60,8 +60,8 @@
   ;; Packs lb into bb in parallel with dist_emit load, then shifts dcode & dex into b1 concurrently on 2 ALU ports!
   (defmacro emit-match-tag! (fn s w i d bl lim out opos bb bc olim)
     `(let* ((__nx (fxand (fx+ ,i ,bl) 134217727))
-            (__v (fx- ,d 1))
-            (__di (fxand (if (fx< __v 256) __v (fx+ 256 (fxshr __v 7))) 511))
+            (__v (u64- (u64 ,d) 1))
+            (__di (u64-fx (if (u64< __v 256) __v (u64+ 256 (u64-shr __v 7))) 511))
             (__le (i32-vec-ref ,w (fx+ 12800 (fxand ,bl 511))))
             (__de (i32-vec-ref ,w (fx+ 13568 __di)))
             (__lln (fxand __le 31))
@@ -69,36 +69,36 @@
             (__c1 (fx+ ,bc __lln))
             (__dcl (fxand (fxshr __de 12) 15))
             (__ex (fxand (fxshr __de 8) 15))
-            (__dex (u64-and (u64 __v) (u64- (u64-shl (u64 1) __ex) 1)))
+            (__dex (u64-and __v (u64- (u64-shl (u64 1) __ex) 1)))
             (__c1d (fx+ __c1 __dcl))
             (__b2 (u64-or (u64-or __b1 (u64-shl (u64 (fxshr __de 16)) __c1)) (u64-shl __dex __c1d)))
             (__c2 (fx+ __c1d __ex))
             ((__o1 !u8-vec) (u8-vec-set-u64 ,out ,opos __b2)))
-       (,fn ,s ,w __nx ,lim __o1 (fxand (fx+ ,opos (fxshr __c2 3)) 4294967295)
+       (,fn ,s ,w __nx ,lim __o1 (fxand (fx+ ,opos (u64-fx (u64-shr (u64 __c2) 3) 15)) 4294967295)
             (u64-fx (u64-shr __b2 (fxand __c2 56)) 255) (fxand __c2 7) ,olim)))
 
   ;; Safe 1-load pre-combined LUT match-emit tail for high-comp scanner (uses w[13568..14079] dist_emit, exits cleanly if unseen!).
   (defmacro emit-match-hc! (fn s w i d bl lim out opos bb bc olim)
     `(let* ((__nx (fxand (fx+ ,i ,bl) 134217727))
-            (__v (fx- ,d 1))
-            (__didx (fxand (if (fx< __v 256) __v (fx+ 256 (fxshr __v 7))) 511))
+            (__v (u64- (u64 ,d) 1))
+            (__didx (u64-fx (if (u64< __v 256) __v (u64+ 256 (u64-shr __v 7))) 511))
             (__le (i32-vec-ref ,w (fx+ 12800 (fxand ,bl 511))))
             (__de (i32-vec-ref ,w (fx+ 13568 __didx))))
        (if (fx< __de 4096)
-         (let* ((__e (fx- 62 (i64-clz (fxor __v 3))))
-                (__di (fx+ (fxshl __e 1) (fxshr __v __e))))
+         (let* ((__vx (fx- ,d 1)) (__e (fx- 62 (i64-clz (fxor __vx 3))))
+                (__di (fx+ (fxshl __e 1) (fxshr __vx __e))))
            (dir-exit-hc-fn! ,w ,out ,i (fx+ 2 (fxshl __di 2)) ,opos ,bb ,bc))
          (let* ((__lln (fxand __le 31))
                 (__b1 (u64-or (u64 ,bb) (u64-shl (u64 (fxshr __le 5)) ,bc)))
                 (__c1 (fx+ ,bc __lln))
                 (__dcl (fxand (fxshr __de 12) 15))
                 (__ex (fxand (fxshr __de 8) 15))
-                (__dex (u64-and (u64 __v) (u64- (u64-shl (u64 1) __ex) 1)))
+                (__dex (u64-and __v (u64- (u64-shl (u64 1) __ex) 1)))
                 (__c1d (fx+ __c1 __dcl))
                 (__b2 (u64-or (u64-or __b1 (u64-shl (u64 (fxshr __de 16)) __c1)) (u64-shl __dex __c1d)))
                 (__c2 (fx+ __c1d __ex))
                 ((__o1 !u8-vec) (u8-vec-set-u64 ,out ,opos __b2)))
-           (,fn ,s ,w __nx ,lim __o1 (fxand (fx+ ,opos (fxshr __c2 3)) 4294967295)
+           (,fn ,s ,w __nx ,lim __o1 (fxand (fx+ ,opos (u64-fx (u64-shr (u64 __c2) 3) 15)) 4294967295)
                 (u64-fx (u64-shr __b2 (fxand __c2 56)) 255) (fxand __c2 7) ,olim)))))
 
   ;; Inline macro storing loop exit cursor [i, bb, bc, opos] into the last 16 bytes of out.
@@ -145,8 +145,8 @@
 
   ;; Count matching bytes in a pair of words with at least one mismatch.
   (defmacro ctz16 (x0 x1)
-    `(let ((lo (fxshr (i64-ctz ,x0) 3)) (hi (fx+ 8 (fxshr (i64-ctz ,x1) 3))))
-       (if (u64= ,x0 0) hi lo)))
+    `(let ((lo (u64-shr (u64 (i64-ctz ,x0)) 3)) (hi (u64+ 8 (u64-shr (u64 (i64-ctz ,x1)) 3))))
+       (u64-fx (if (u64= ,x0 0) hi lo) 31)))
 
   ;; Keep the long-match path out of the two tagged probes. The block limit reserves 264 bytes.
   (def- leaf-match-len ((s str) (p i64) (i i64)) -> i64
@@ -469,7 +469,7 @@
                       (b1 (u64-or (u64 bb) (u64-shl (u64 (fxshr e0 9)) bc)))
                       (c1 (fx+ bc (fxand e0 31)))
                       ((o1 !u8-vec) (u8-vec-set-u32 out opos (u64-fx b1 4294967295))))
-                 (scan-direct-leaf s w1 (fxand (fx+ i 1) 134217727) lim o1 (fxand (fx+ opos (fxshr c1 3)) 4294967295)
+                 (scan-direct-leaf s w1 (fxand (fx+ i 1) 134217727) lim o1 (fxand (fx+ opos (u64-fx (u64-shr (u64 c1) 3) 7)) 4294967295)
                                    (u64-fx (u64-shr b1 (fxand c1 56)) 255) (fxand c1 7) olim))))
            (let* ((w1v (u64-shr w0 8))
                   (hm1 (h5-mul w1v))
@@ -512,7 +512,7 @@
                           (b2 (u64-or (u64 bb) (u64-shl p01 bc)))
                           (c2 (fx+ bc (fx+ l0 (fxand e1 31))))
                           ((o1 !u8-vec) (u8-vec-set-u64 out opos b2)))
-                     (scan-direct-leaf s w2 (fxand i2 134217727) lim o1 (fxand (fx+ opos (fxshr c2 3)) 4294967295)
+                     (scan-direct-leaf s w2 (fxand i2 134217727) lim o1 (fxand (fx+ opos (u64-fx (u64-shr (u64 c2) 3) 7)) 4294967295)
                                        (u64-fx (u64-shr b2 (fxand c2 56)) 255) (fxand c2 7) olim))
                    (let* (((w3 !i32-vec) (i32-vec-set w2 sl2 ent2))
                           (e0 (i32-vec-ref w3 (fx+ 336 (u64-fx w0 255))))
@@ -524,7 +524,7 @@
                           (b2 (u64-or (u64 bb) (u64-shl p02 bc)))
                           (c2 (fx+ bc (fx+ l01 (fxand e2 31))))
                           ((o1 !u8-vec) (u8-vec-set-u64 out opos b2)))
-                     (scan-direct-leaf s w3 (fxand (fx+ i 3) 134217727) lim o1 (fxand (fx+ opos (fxshr c2 3)) 4294967295)
+                     (scan-direct-leaf s w3 (fxand (fx+ i 3) 134217727) lim o1 (fxand (fx+ opos (u64-fx (u64-shr (u64 c2) 3) 7)) 4294967295)
                                        (u64-fx (u64-shr b2 (fxand c2 56)) 255) (fxand c2 7) olim)))))))))))
 
   ;; Single guarded entrypoint for scan-direct-leaf: proves len(w) >= 31492 and both cursor limits once, so the
@@ -540,7 +540,7 @@
   ;; 6-param 0-BCE 8B/iter raw-literal serializer (packs bb/bc into bb-bc; reads end8 from w[0]) when max lit len <= 14.
   (def- emit-raw-lits-l1! ((s str) (w &i32-vec) (i i64) (out !u8-vec) (opos i64) (bb-bc i64)) -> !u8-vec
     (let ((end8 (i32-vec-ref w 0)) (bb (fxand bb-bc 255)) (bc (fxshr bb-bc 8)))
-      (if (or (fx< i 0) (fx< opos 0) (fx> i end8) (fx> opos (fx- (u8-vec-len out) 32)))
+      (if (or (fx< opos 0) (fx> i end8) (fx> opos (fx- (u8-vec-len out) 32)))
         (raw-put-exit! out i opos bb bc)
         (let* ((w64 (bytes-u64-at s i))
                (lo (u64-fx w64 4294967295))
