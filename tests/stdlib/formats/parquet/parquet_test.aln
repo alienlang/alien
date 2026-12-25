@@ -1852,6 +1852,465 @@
       ;; 6. Pure-Alien >=12 MiB multi-RG multi-page ZSTD (codec=6) slab + NaNs/+-Inf + corrupt RG1 fail-closed.
       (slab-zstd-ok?))))
 
+;; Fills an i64-vec with deterministic INT64 or signed INT32 boundary values for parallel raw-leaf tests.
+(def- fill-par-leaf-vec ((v !i64-vec) (i i64) (n i64) (is32 bool) (salt i64)) -> i64-vec
+  (if (fx>= i n) (let (((done i64-vec) v)) done)
+    (let ((x (cond
+               ((and (fx= i 0) is32) -2147483648)
+               ((and (fx= i 1) is32) 2147483647)
+               ((and (fx= i 0) (not is32)) -9223372036854775808)
+               ((and (fx= i 1) (not is32)) 9223372036854775807)
+               ((fx= i 2) -1)
+               ((fx= i 3) 0)
+               (is32 (fx- (fxmod (fx+ (fx* i 1103515245) salt) 2000001) 1000000))
+               (t (fx+ (fx* i 1000003) salt)))))
+      (fill-par-leaf-vec (i64-vec-set v i x) (fx+ i 1) n is32 salt))))
+
+;; Builds a list of n validity booleans with every 3rd entry null (for nullable fallback tests).
+(def- make-valid-list ((i i64) (n i64) (acc (list bool))) -> (list bool)
+  (if (fx>= i n) (reverse acc) (make-valid-list (fx+ i 1) n (cons (not (fx= (fxmod i 3) 0)) acc))))
+
+;; Verifies read-parallel == read-limited bit-identically (and column-values slicing) on a multi-RG file.
+(def- par-leaf-parity? ((raw str) (paths (list (list str))) (groups (list i64)) (want-i32 bool)) -> bool
+  (match (pq/open raw)
+    ((r/Ok f)
+     (let ((lim (pq/default-limits)))
+       (match (pq/read-limited f paths groups lim)
+         ((r/Ok seq-bs)
+          (match (pq/read-parallel f paths groups lim)
+            ((r/Ok par-bs)
+             (and (equal (pd/dump par-bs) (pd/dump seq-bs))
+                  (if (or (null par-bs) (fx= (len (pq/batch-columns (car par-bs))) 0)) t
+                    (let* ((last-b (nth (fx- (len par-bs) 1) par-bs))
+                           (c0 (at (pq/batch-columns last-b) 0))
+                           (vals (pq/column-values c0)))
+                      (if want-i32
+                        (match vals ((pv/I32s a) (fx= (len a) (pq/column-count c0))) (_ nil))
+                        (match vals ((pv/Ints a) (fx= (len a) (pq/column-count c0))) (_ nil)))))))
+            (_ nil)))
+         (_ nil))))
+    (_ nil)))
+
+;; One pre-encoded row-group chunk specification for multi-RG parallel slab tests.
+(struct ParRgSpec (codec i64) (n i64) (raw-sz i64) (bytes str) (dict-len i64))
+
+;; Builds a 1-column multi-RG Parquet file from pre-encoded ParRgSpec chunks.
+(def- mk-1col-rgs ((phys i64) (specs (list ParRgSpec)) (off i64) (tot i64)
+                   (parts (list str)) (rgs (list tc/Compact))) -> str
+  (if (null specs)
+    (let* ((root (tc/Fields (put (put (map) 4 (tc/Binary "schema")) 5 (tc/Number 5 1))))
+           (s0 (tc/Fields (put (put (put (map) 1 (tc/Number 5 phys)) 3 (tc/Number 5 0)) 4 (tc/Binary "c"))))
+           (fmd (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 1)) 2 (tc/Seq 9 12 (list root s0)))
+                                     3 (tc/Number 6 tot)) 4 (tc/Seq 9 12 (reverse rgs)))))
+           (foot (match (tc/encode fmd) ((r/Ok s) s) (_ ""))))
+      (bytes-concat (cons "PAR1" (append (reverse parts) (list foot (bytes-u32 (len foot)) "PAR1")))))
+    (let* ((sp (car specs)) (cb (parrgspec-bytes sp)) (clen (len cb)) (dl (parrgspec-dict-len sp))
+           (doff (fx+ off dl)) (n (parrgspec-n sp)) (rsz (parrgspec-raw-sz sp))
+           (cm0 (put (put (put (put (put (put (put (put (map) 1 (tc/Number 5 phys))
+                                                   2 (tc/Seq 9 5 (list (tc/Number 5 0) (tc/Number 5 2) (tc/Number 5 3))))
+                                              3 (tc/Seq 9 8 (list (tc/Binary "c"))))
+                                         4 (tc/Number 5 (parrgspec-codec sp)))
+                                    5 (tc/Number 6 n)) 6 (tc/Number 6 rsz)) 7 (tc/Number 6 clen)) 9 (tc/Number 6 doff)))
+           (cm (if (fx> dl 0) (put cm0 11 (tc/Number 6 off)) cm0))
+           (cc (tc/Fields (put (put (map) 2 (tc/Number 6 off)) 3 (tc/Fields cm))))
+           (rg (tc/Fields (put (put (put (put (put (map) 1 (tc/Seq 9 12 (list cc))) 2 (tc/Number 6 rsz))
+                                         3 (tc/Number 6 n)) 5 (tc/Number 6 off)) 6 (tc/Number 6 clen)))))
+      (mk-1col-rgs phys (cdr specs) (fx+ off clen) (fx+ tot n) (cons cb parts) (cons rg rgs)))))
+
+;; Verifies pq/open succeeds, pq/read fails, and pq/read-parallel returns the exact same error string.
+(def- par-err-parity? ((raw str)) -> bool
+  (match (pq/open raw)
+    ((r/Ok bf)
+     (let ((seq (pq/read bf)) (par (pq/read-parallel bf nil nil (pq/default-limits))))
+       (and (r/err-p seq) (equal seq par))))
+    (_ nil)))
+
+;; Verifies exact error-string parity on corrupt header, corrupt Snappy, corrupt LZ4_RAW, and dual-corrupt-RG (lowest index wins).
+(def- par-corrupt-ok? ((r64-1 str) (r64-7 str)) -> bool
+  (match (pq/open r64-1)
+    ((r/Ok f1)
+     (match (pq/open r64-7)
+       ((r/Ok f7)
+        (let* ((ck11 (pq/chunk-of f1 11 1)) (ck4 (pq/chunk-of f1 4 0)) (ck7 (pq/chunk-of f7 11 1))
+               (p11 (if (null ck11) 0 (m/chunk-start ck11)))
+               (p4 (if (null ck4) 0 (m/chunk-start ck4)))
+               (bad-hdr (cat (sub r64-1 0 p11) (bytes-byte (fxxor (byte r64-1 p11) 255)) (sub r64-1 (fx+ p11 1) (len r64-1))))
+               (pl1 (if (null ck11) nil (pp/scan-plain-plan r64-1 ck11 (pp/make-budget 10000000 1000 100000) 8)))
+               (q1 (if (null pl1) 0 (fx+ (pp/plainspan-q (car (pp/plainplan-spans pl1))) 2)))
+               ;; Copy1+d=0 (0x01 0x00) after 2B Snappy varint: scan-plain-plan passes, decompress fails.
+               (bad-sn (cat (sub r64-1 0 q1) (bytes-byte 1) (bytes-byte 0) (sub r64-1 (fx+ q1 2) (len r64-1))))
+               ;; Dual corrupt RG: RG 4 bad header + RG 11 bad Snappy -> exact lowest-index RG 4 error must match pq/read.
+               (bad-dual (cat (sub bad-sn 0 p4) (bytes-byte (fxxor (byte bad-sn p4) 255)) (sub bad-sn (fx+ p4 1) (len bad-sn))))
+               (pl7 (if (null ck7) nil (pp/scan-plain-plan r64-7 ck7 (pp/make-budget 10000000 1000 100000) 8)))
+               (q7 (if (null pl7) 0 (pp/plainspan-q (car (pp/plainplan-spans pl7)))))
+               ;; LZ4_RAW token 0x00 + offset 0x0000: scan-plain-plan passes, LZ4 block decompress fails.
+               (bad-lz4 (cat (sub r64-7 0 q7) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (sub r64-7 (fx+ q7 3) (len r64-7)))))
+          (and (not (null pl1)) (not (null pl7))
+               (par-err-parity? bad-hdr)
+               (par-err-parity? bad-sn)
+               (par-err-parity? bad-lz4)
+               (par-err-parity? bad-dual))))
+       (_ nil)))
+    (_ nil)))
+
+;; Verifies every column in bs has off=0 and full raw-vals count (O(1) zero-copy column-values for <1 MiB chunks).
+(def- par-zero-off-ok? ((bs (list pq/Batch))) -> bool
+  (if (null bs) t
+    (let ((cs (pq/batch-columns (car bs))))
+      (and (par-zero-off-cols? cs 0 (len cs)) (par-zero-off-ok? (cdr bs))))))
+
+;; Helper checking off=0 and exact raw-vals count on columns[i..n).
+(def- par-zero-off-cols? ((cs (vec pq/Column)) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (at cs i)))
+      (and (fx= (pq/column-val-off c) 0)
+           (fx= (pv/vals-count (pq/column-raw-vals c)) (pq/column-count c))
+           (par-zero-off-cols? cs (fx+ i 1) n)))))
+
+;; Verifies 8-RG shared >=2 MiB THP slabs: exact parity with pq/read and non-zero column-val-off on odd RGs.
+(def- par-shared-slab-ok? ((raw str) (want-off i64) (want-i32 bool)) -> bool
+  (match (pq/open raw)
+    ((r/Ok f)
+     (match (pq/read f)
+       ((r/Ok seq-bs)
+        (match (pq/read-parallel f nil nil (pq/default-limits))
+          ((r/Ok par-bs) (and (fx= (len seq-bs) 8) (fx= (len par-bs) 8)
+                              (par-shared-slab-lp? seq-bs par-bs 0 want-off want-i32)))
+          (_ nil)))
+       (_ nil)))
+    (_ nil)))
+
+;; Checks each RG in an 8-RG shared THP slab file for value parity and expected 0 / want-off slab offsets.
+(def- par-shared-slab-lp? ((sb (list pq/Batch)) (pb (list pq/Batch)) (g i64) (want-off i64) (want-i32 bool)) -> bool
+  (if (null sb) t
+    (let* ((sc (at (pq/batch-columns (car sb)) 0)) (pc (at (pq/batch-columns (car pb)) 0))
+           (n (pq/column-count pc)) (exp-off (if (fx= (fxand g 1) 0) 0 want-off))
+           (vals (pq/column-values pc)) (mid (fxshr n 1)))
+      (and (fx= n want-off)
+           (fx= (pq/column-val-off pc) exp-off)
+           (fx= (pv/vals-count (pq/column-raw-vals pc)) (fxshl want-off 1))
+           (equal (pq/column-int pc 0) (pq/column-int sc 0))
+           (equal (pq/column-int pc 7) (pq/column-int sc 7))
+           (equal (pq/column-int pc mid) (pq/column-int sc mid))
+           (equal (pq/column-int pc (fx- n 1)) (pq/column-int sc (fx- n 1)))
+           (if want-i32
+             (match vals ((pv/I32s a) (and (fx= (len a) n) (equal (i32-vec-ref a 0) (pq/column-int sc 0)))) (_ nil))
+             (match vals ((pv/Ints a) (and (fx= (len a) n) (equal (i64-vec-ref a 0) (pq/column-int sc 0)))) (_ nil)))
+           (par-shared-slab-lp? (cdr sb) (cdr pb) (fx+ g 1) want-off want-i32)))))
+
+;; Builds a 1-chunk RLE_DICTIONARY INT64 ParRgSpec of n rows (used for late-dictionary decline parity tests).
+(def- mk-dict-i64-rg ((n i64) (dn i64)) -> ParRgSpec
+  (let* ((dbody (mc-i64-body (strbuf-new (fx* dn 8)) 0 dn 4200))
+         (dph (tc/Fields (put (put (map) 1 (tc/Number 5 dn)) 2 (tc/Number 5 0))))
+         (dh (match (tc/encode (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 2)) 2 (tc/Number 5 (len dbody)))
+                                                    3 (tc/Number 5 (len dbody))) 7 dph))) ((r/Ok s) s) (_ "")))
+         (dpage (cat dh dbody))
+         (pbody (cat (bytes-byte 4) (pb/hybrid-encode (fill-dict-idx 0 n dn -1 (i64-vec-make n 0)) 4)))
+         (ph0 (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 n)) 2 (tc/Number 5 8)) 3 (tc/Number 5 3)) 4 (tc/Number 5 3))))
+         (ph (match (tc/encode (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 (len pbody)))
+                                                    3 (tc/Number 5 (len pbody))) 5 ph0))) ((r/Ok s) s) (_ "")))
+         (cb (cat dpage ph pbody)))
+    (make-parrgspec 0 n (len cb) cb (len dpage))))
+
+;; Builds a 1-page ParRgSpec of nrows (multiple of 1024, or +1 tail) by repeating a 1024-row body under codec.
+(def- mk-plain-rg ((phys i64) (codec i64) (blocks i64) (tail i64) (salt i64)) -> ParRgSpec
+  (let* ((is32 (fx= phys 1))
+         (n (fx+ (fx* blocks 1024) tail))
+         (b1 (if is32 (i32-edge-body 0 1024 (strbuf-new 4096)) (mc-i64-body (strbuf-new 8192) 0 1024 salt)))
+         (bt
+           (cond
+             ((fx= tail 0) "")
+             (is32 (i32-edge-body 0 tail (strbuf-new (fx* tail 4))))
+             (t (mc-i64-body (strbuf-new (fx* tail 8)) 0 tail salt))))
+         (body (cat (rep-page (strbuf-new (fx* blocks (len b1))) b1 blocks) bt))
+         (pg (v1-plain-page n body codec)))
+    (make-parrgspec codec n (len body) pg 0)))
+
+;; Builds k copies of ParRgSpec sp prepended to acc.
+(def- rep-rg-spec ((sp ParRgSpec) (k i64) (acc (list ParRgSpec))) -> (list ParRgSpec)
+  (if (fx<= k 0) acc (rep-rg-spec sp (fx- k 1) (cons sp acc))))
+
+;; Scans all n chunks of column 0 in file f into a PlainPlan vector (for LPT unit tests).
+(def- scan-col0-plans ((raw str) (f pq/File) (tw i64) (i i64) (n i64) (acc (list pp/PlainPlan))) -> (vec pp/PlainPlan)
+  (if (fx>= i n) (apply vec (reverse acc))
+    (let* ((ck (pq/chunk-of f i 0))
+           (pl (if (null ck) nil (pp/scan-plain-plan raw ck (pp/make-budget 67108864 4096 8388608) tw))))
+      (if (null pl) (vec) (scan-col0-plans raw f tw (fx+ i 1) n (cons pl acc))))))
+
+;; Verifies every index 0..n-1 appears in exactly one bucket of bkts.
+(def- bkts-cover-ok? ((bkts (vec (list i64))) (b i64) (nb i64) (ks (list i64)) (n i64) (seen !i64-vec)) -> bool
+  (cond
+    ((pairp ks)
+     (let ((k (car ks)))
+       (if (or (fx< k 0) (fx>= k n) (not (fx= (i64-vec-ref seen k) 0))) nil
+         (bkts-cover-ok? bkts b nb (cdr ks) n (i64-vec-set seen k 1)))))
+    ((fx< b nb) (bkts-cover-ok? bkts (fx+ b 1) nb (at bkts b) n seen))
+    (t (fx= (i64-vec-sum seen) n))))
+
+;; Checks that every bucket in [b..nb) has exactly one compressed and one raw plan (mixed 16 SNAPPY + 16 raw).
+(def- bkts-mix-balanced? ((bkts (vec (list i64))) (plans (vec pp/PlainPlan)) (b i64) (nb i64)) -> bool
+  (if (fx>= b nb) t
+    (let ((ks (at bkts b)))
+      (and (fx= (len ks) 2)
+           (fx> (pp/plainplan-max-raw (at plans (car ks))) 0)
+           (fx= (pp/plainplan-max-raw (at plans (car (cdr ks)))) 0)
+           (bkts-mix-balanced? bkts plans (fx+ b 1) nb)))))
+
+;; Builds n ascending-weight single-chunk jobs (weight i+1 at index i) for lpt-sort-jobs boundary checks.
+(def- mk-asc-lpt-case ((lf m/Leaf) (i i64) (n i64) (cs (!vec m/Chunk)) (js (!vec (list i64))))
+  -> (pair (vec m/Chunk) (vec (list i64)))
+  (if (fx>= i n) (let (((cd (vec m/Chunk)) cs) ((jd (vec (list i64))) js)) (cons cd jd))
+    (let ((ch (m/make-chunk lf 1 4 4 64 4 -1 (fx+ i 1) (m/no-stats) nil 0)))
+      (mk-asc-lpt-case lf (fx+ i 1) n (vec-set cs i ch) (vec-set js i (list i))))))
+
+;; True when ord[i..n) equals identity [i..n).
+(def- ord-id? ((ord (vec i64)) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t (and (fx= (at ord i) i) (ord-id? ord (fx+ i 1) n))))
+
+;; True when ord[i..n) equals reverse [n-1..0].
+(def- ord-rev? ((ord (vec i64)) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t (and (fx= (at ord i) (fx- (fx- n 1) i)) (ord-rev? ord (fx+ i 1) n))))
+
+;; Verifies lpt-sort-jobs sorts descending at nj=126 and preserves exact identity order at nj=127 and nj=161.
+(def- lpt-gate-126-ok? () -> bool
+  (let* ((lf (m/make-leaf (list "a") 0 2 0 0 0 (m/NoLogical) -1 0))
+         (ch0 (m/make-chunk lf 1 4 4 64 4 -1 1 (m/no-stats) nil 0))
+         (c126 (mk-asc-lpt-case lf 0 126 (vec-make 126 ch0) (vec-make 126 nil)))
+         (c127 (mk-asc-lpt-case lf 0 127 (vec-make 127 ch0) (vec-make 127 nil)))
+         (c161 (mk-asc-lpt-case lf 0 161 (vec-make 161 ch0) (vec-make 161 nil)))
+         (o126 (pv/lpt-sort-jobs (car c126) (cdr c126) 126 126))
+         (o127 (pv/lpt-sort-jobs (car c127) (cdr c127) 127 127))
+         (o161 (pv/lpt-sort-jobs (car c161) (cdr c161) 161 161)))
+    (and (fx= (len o126) 126) (ord-rev? o126 0 126)
+         (fx= (len o127) 127) (ord-id? o127 0 127)
+         (fx= (len o161) 161) (ord-id? o161 0 161))))
+
+;; Verifies LPT bucket packing (skewed large-first/last + mixed SNAPPY/raw), boundary n=16/17, INT32 raw-leaf
+;; decoders, and fail-closed decompress-plain-span on unsupported codecs.
+(def- par-lpt-and-i32-ok? () -> bool
+  (let* ((big64 (mk-plain-rg 2 1 4 0 51)) (sm64 (mk-plain-rg 2 1 1 0 52))
+         (r-skew-f (mk-1col-rgs 2 (append (rep-rg-spec big64 4 nil) (rep-rg-spec sm64 28 nil)) 4 0 nil nil))
+         (r-skew-l (mk-1col-rgs 2 (append (rep-rg-spec sm64 28 nil) (rep-rg-spec big64 4 nil)) 4 0 nil nil))
+         (r-mix-sr (mk-1col-rgs 2 (append (rep-rg-spec (mk-plain-rg 2 1 2 0 61) 16 nil)
+                                          (rep-rg-spec (mk-plain-rg 2 0 2 0 62) 16 nil)) 4 0 nil nil))
+         (r-i32-16 (mk-1col-rgs 1 (rep-rg-spec (mk-plain-rg 1 1 1 0 71) 16 nil) 4 0 nil nil))
+         (r-i32-17 (mk-1col-rgs 1 (rep-rg-spec (mk-plain-rg 1 7 1 0 72) 17 nil) 4 0 nil nil))
+         (r-i64-17 (mk-1col-rgs 2 (rep-rg-spec (mk-plain-rg 2 1 1 0 73) 17 nil) 4 0 nil nil))
+         (lpt-skew-ok
+           (match (pq/open r-skew-l)
+             ((r/Ok f)
+              (let* ((plans (scan-col0-plans r-skew-l f 8 0 32 nil))
+                     (bkts (pv/pack-lpt-buckets plans 32 16)))
+                (and (fx= (len plans) 32) (fx= (len bkts) 16)
+                     (bkts-cover-ok? bkts 0 16 nil 32 (i64-vec-make 32 0))
+                     (fx= (len (at bkts 0)) 1) (fx= (len (at bkts 1)) 1)
+                     (fx= (len (at bkts 2)) 1) (fx= (len (at bkts 3)) 1)
+                     (fx>= (car (at bkts 0)) 28) (fx>= (car (at bkts 3)) 28))))
+             (_ nil)))
+         (lpt-mix-ok
+           (match (pq/open r-mix-sr)
+             ((r/Ok f)
+              (let* ((plans (scan-col0-plans r-mix-sr f 8 0 32 nil))
+                     (bkts (pv/pack-lpt-buckets plans 32 16)))
+                (and (fx= (len plans) 32) (fx= (len bkts) 16)
+                     (bkts-cover-ok? bkts 0 16 nil 32 (i64-vec-make 32 0))
+                     (bkts-mix-balanced? bkts plans 0 16))))
+             (_ nil)))
+         (i32-bkt-ok
+           (match (pq/open r-i32-17)
+             ((r/Ok f)
+              (let* ((plans (scan-col0-plans r-i32-17 f 4 0 17 nil))
+                     (pls (list (at plans 0) (at plans 1))) (mx (pv/plans-list-max-raw pls 0))
+                     (b (pv/decode-bkt-i32 r-i32-17 pls nil 0 (u8-vec-make (fx+ mx 64) 0)
+                                           (i32-vec-make 0 0) (vec-make 2 (i32-vec-make 0 0)) 0))
+                     (p0 (pv/decode-plan-i32 r-i32-17 (at plans 0))))
+                (and (fx= (len b) 2) (not (null p0)) (fx= (len (at b 0)) 1024)
+                     (fx= (i32-vec-ref (at b 0) 0) (i32-vec-ref p0 0))
+                     (fx= (i32-vec-ref (at b 0) 1023) (i32-vec-ref p0 1023)))))
+             (_ nil)))
+         (fc-ok
+           (let ((z0 (bytes-byte 0)))
+             (and (fx= (u8-vec-len (pp/decompress-plain-span z0 7 0 1 0 (u8-vec-make 64 0))) 64)
+                  (fx= (u8-vec-len (pp/decompress-plain-span z0 6 0 1 0 (u8-vec-make 64 0))) 0))))
+         ;; GPT R3 M1 + R4 L1: four 2^60-1 LZ4_RAW chunks saturate cleanly via production job-lpt-w & lpt-sort-jobs.
+         (sat-lpt-ok
+           (let* ((lf64 (m/make-leaf (list "a") 0 2 0 0 0 (m/NoLogical) -1 0))
+                  (lfd (m/make-leaf (list "d") 0 5 0 0 0 (m/NoLogical) -1 0))
+                  (mx 1152921504606846975)
+                  (ch-huge (m/make-chunk lf64 7 131072 4 64 4 -1 mx (m/no-stats) nil 0))
+                  (ch-32 (m/make-chunk lf64 7 4 4 64 4 -1 32 (m/no-stats) nil 0))
+                  (ch-z64 (m/make-chunk lfd 6 131072 4 64 4 -1 mx (m/no-stats) nil 0))
+                  (chs (vec ch-32 ch-huge))
+                  (jobs (vec (list 0) (list 1 1 1 1)))
+                  (w-grp (pv/job-lpt-w chs (list 1 1 1 1) 0))
+                  (w-sm (pv/job-lpt-w chs (list 0) 0))
+                  (ord (pv/lpt-sort-jobs chs jobs 2 2))
+                  (lz0 (mk-plain-rg 2 7 1 0 91))
+                  (lz-huge (make-parrgspec 7 1024 mx (parrgspec-bytes lz0) 0))
+                  (r-huge (mk-1col-rgs 2 (append (rep-rg-spec lz-huge 4 nil) (rep-rg-spec lz0 4 nil)) 4 0 nil nil)))
+             (and (fx= (pv/sat-add-fx mx mx) mx)
+                  (fx= (pv/sat-add-fx -7 5) 5)
+                  (fx= (pv/sat-add-fx 5 -7) 5)
+                  (fx= (pv/chunk-lpt-w ch-z64) mx)
+                  (fx= w-grp mx) (fx> w-grp 0) (fx= w-sm 32)
+                  (fx= (at ord 0) 1) (fx= (at ord 1) 0)
+                  (lpt-gate-126-ok?)
+                  (par-leaf-parity? r-huge nil nil nil))))
+         ;; Opus R3 M1: medium chunks (>64 KiB/chunk, 17 <= n <= 126) take direct LPT-ordered leaf path with off=0 parity.
+         (med-18-ok
+           (let ((r-med (mk-1col-rgs 2 (rep-rg-spec (mk-plain-rg 2 1 10 0 81) 18 nil) 4 0 nil nil)))
+             (and (par-leaf-parity? r-med nil nil nil)
+                  (match (pq/open r-med)
+                    ((r/Ok f) (match (pq/read-parallel f nil nil (pq/default-limits)) ((r/Ok bs) (par-zero-off-ok? bs)) (_ nil)))
+                    (_ nil)))))
+         ;; Opus R3 L1: >64-page chunk trips caller-side pre-plan page cap and falls back cleanly with exact parity.
+         (page-cap-ok
+           (let* ((p4 (v1-plain-page 4 (mc-i64-body (strbuf-new 32) 0 4 88) 0))
+                  (rg260 (make-parrgspec 0 1040 8320 (rep-page (strbuf-new (fx* 260 (len p4))) p4 260) 0))
+                  (r-many (mk-1col-rgs 2 (list rg260 (mk-plain-rg 2 0 1 0 89) (mk-plain-rg 2 0 1 0 90) (mk-plain-rg 2 0 1 0 92)) 4 0 nil nil)))
+             (and (match (pq/open r-many)
+                    ((r/Ok f)
+                     (let ((ck0 (pq/chunk-of f 0 0)))
+                       (and (not (null ck0))
+                            (null (pp/scan-plain-plan r-many ck0 (pp/make-budget 10000000 64 100000) 8))
+                            (not (null (pp/scan-plain-plan r-many ck0 (pp/make-budget 10000000 300 100000) 8))))))
+                    (_ nil))
+                  (par-leaf-parity? r-many nil nil nil)))))
+    (and lpt-skew-ok lpt-mix-ok i32-bkt-ok fc-ok sat-lpt-ok med-18-ok page-cap-ok
+         (par-leaf-parity? r-skew-f nil nil nil)
+         (par-leaf-parity? r-skew-l nil nil nil)
+         (par-leaf-parity? r-mix-sr nil nil nil)
+         (par-leaf-parity? r-i32-16 nil nil t)
+         (par-leaf-parity? r-i32-17 nil nil t)
+         (par-leaf-parity? r-i64-17 nil nil nil)
+         (match (pq/open r-skew-l) ((r/Ok f) (match (pq/read-parallel f nil nil (pq/default-limits)) ((r/Ok bs) (par-zero-off-ok? bs)) (_ nil))) (_ nil))
+         (match (pq/open r-i32-17) ((r/Ok f) (match (pq/read-parallel f nil nil (pq/default-limits)) ((r/Ok bs) (par-zero-off-ok? bs)) (_ nil))) (_ nil)))))
+
+;; Verifies mixed codec 0/1 8x131,072 (2 MiB) & 8x163,840 (2.5 MiB) INT64 slabs, 8x262,144 INT32 standalone off=0
+;; mixed 0/1/7 raw-leaf decode (never slab-grouped), late-dictionary & over-cap declines, and scan-plain-list ZSTD rejection.
+(def- par-thp-and-decline-ok? () -> bool
+  (let* ((r-mix01 (mk-1col-rgs 2 (list (mk-plain-rg 2 0 128 0 1) (mk-plain-rg 2 1 128 0 2)
+                                       (mk-plain-rg 2 0 128 0 3) (mk-plain-rg 2 1 128 0 4)
+                                       (mk-plain-rg 2 0 128 0 5) (mk-plain-rg 2 1 128 0 6)
+                                       (mk-plain-rg 2 0 128 0 7) (mk-plain-rg 2 1 128 0 8)) 4 0 nil nil))
+         (r-163k (mk-1col-rgs 2 (list (mk-plain-rg 2 1 160 0 11) (mk-plain-rg 2 1 160 0 12)
+                                      (mk-plain-rg 2 1 160 0 13) (mk-plain-rg 2 1 160 0 14)
+                                      (mk-plain-rg 2 1 160 0 15) (mk-plain-rg 2 1 160 0 16)
+                                      (mk-plain-rg 2 1 160 0 17) (mk-plain-rg 2 1 160 0 18)) 4 0 nil nil))
+         (r-i32-big (mk-1col-rgs 1 (list (mk-plain-rg 1 0 256 0 1) (mk-plain-rg 1 1 256 0 2)
+                                         (mk-plain-rg 1 7 256 0 3) (mk-plain-rg 1 1 256 0 4)
+                                         (mk-plain-rg 1 0 256 0 5) (mk-plain-rg 1 7 256 0 6)
+                                         (mk-plain-rg 1 1 256 0 7) (mk-plain-rg 1 0 256 0 8)) 4 0 nil nil))
+         (r-late-dict (mk-1col-rgs 2 (list (mk-plain-rg 2 1 1 0 21) (mk-plain-rg 2 1 1 0 22)
+                                           (mk-plain-rg 2 1 1 0 23) (mk-plain-rg 2 1 1 0 24)
+                                           (mk-plain-rg 2 1 1 0 25) (mk-plain-rg 2 1 1 0 26)
+                                           (mk-plain-rg 2 1 1 0 27) (mk-dict-i64-rg 1024 16)) 4 0 nil nil))
+         (oc-rg (mk-plain-rg 1 0 1024 1 0))
+         (r-overcap (mk-1col-rgs 1 (list oc-rg oc-rg oc-rg oc-rg) 4 0 nil nil))
+         (zraw (mk-1col-rgs 2 (list (mk-plain-rg 2 6 1 0 99)) 4 0 nil nil))
+         (zstd-rej (match (pq/open zraw)
+                     ((r/Ok zf)
+                      (let ((zck (pq/chunk-of zf 0 0)))
+                        (and (not (null zck))
+                             (null (pp/scan-plain-list zraw (list zck) 8 (pp/make-budget 10000000 1000 100000) 1048576 0 0 nil nil)))))
+                     (_ nil)))
+         (i32-big-ok
+           (match (pq/open r-i32-big)
+             ((r/Ok f32)
+              (let ((c0 (pq/chunk-of f32 0 0)) (c1 (pq/chunk-of f32 1 0)) (c2 (pq/chunk-of f32 2 0)))
+                (and (not (null c0)) (not (null c1)) (not (null c2))
+                     (not (null (pp/scan-plain-list r-i32-big (list c0 c1 c2) 4 (pp/make-budget 67108864 4096 8388608) 1048576 0 0 nil nil)))
+                     (match (pq/read f32)
+                       ((r/Ok sb)
+                        (match (pq/read-parallel f32 nil nil (pq/default-limits))
+                          ((r/Ok pb)
+                           (and (fx= (len pb) 8) (par-zero-off-ok? pb)
+                                (equal (pq/column-int (at (pq/batch-columns (nth 0 pb)) 0) 0)
+                                       (pq/column-int (at (pq/batch-columns (nth 0 sb)) 0) 0))
+                                (equal (pq/column-int (at (pq/batch-columns (nth 2 pb)) 0) 262143)
+                                       (pq/column-int (at (pq/batch-columns (nth 2 sb)) 0) 262143))
+                                (equal (pq/column-int (at (pq/batch-columns (nth 7 pb)) 0) 131072)
+                                       (pq/column-int (at (pq/batch-columns (nth 7 sb)) 0) 131072))))
+                          (_ nil)))
+                       (_ nil)))))
+             (_ nil)))
+         (overcap-ok (match (pq/open r-overcap)
+                       ((r/Ok of)
+                        (match (pq/read of)
+                          ((r/Ok sb)
+                           (match (pq/read-parallel of nil nil (pq/default-limits))
+                             ((r/Ok pb)
+                              (and (fx= (len pb) 4)
+                                   (fx= (pq/column-count (at (pq/batch-columns (nth 3 pb)) 0)) 1048577)
+                                   (equal (pq/column-int (at (pq/batch-columns (nth 3 pb)) 0) 1048576)
+                                          (pq/column-int (at (pq/batch-columns (nth 3 sb)) 0) 1048576))))
+                             (_ nil)))
+                          (_ nil)))
+                       (_ nil))))
+    (and (par-shared-slab-ok? r-mix01 131072 nil)
+         (par-shared-slab-ok? r-163k 163840 nil)
+         i32-big-ok
+         (par-lpt-and-i32-ok?)
+         (par-leaf-parity? r-late-dict nil nil nil)
+         overcap-ok
+         zstd-rej)))
+
+;; Verifies raw-leaf parallel slab path (codecs 0/1/7, INT64 & INT32, nj=5/8, projection, reordered groups,
+;; zero-copy small chunks, shared >=2 MiB THP slabs, nullable/mixed/tight-budget/corrupt/late-dict/over-cap fallbacks).
+(def- par-leaf-slab-ok? () -> bool
+  (let* ((a64 (fill-par-leaf-vec (i64-vec-make 1600 0) 0 1600 nil 17))
+         (b64 (fill-par-leaf-vec (i64-vec-make 1600 0) 0 1600 nil -409))
+         (a32 (fill-par-leaf-vec (i64-vec-make 1200 0) 0 1200 t 31))
+         (b32 (fill-par-leaf-vec (i64-vec-make 1200 0) 0 1200 t 997))
+         (c64 (list (pw/int64-column "a" a64 nil) (pw/int64-column "b" b64 nil)))
+         (c32 (list (pw/int32-column "x" a32 nil) (pw/int32-column "y" b32 nil)))
+         (cnul (list (pw/int64-column "a" (fill-par-leaf-vec (i64-vec-make 600 0) 0 600 nil 5) (make-valid-list 0 600 nil))
+                     (pw/int32-column "x" (fill-par-leaf-vec (i64-vec-make 600 0) 0 600 t 9) (make-valid-list 0 600 nil))))
+         (r64-0 (match (pw/write c64 0 100) ((r/Ok s) s) (_ "")))
+         (r64-1 (match (pw/write c64 1 100) ((r/Ok s) s) (_ "")))
+         (r64-7 (match (pw/write c64 7 100) ((r/Ok s) s) (_ "")))
+         (r64-5 (match (pw/write (list (pw/int64-column "a" (fill-par-leaf-vec (i64-vec-make 500 0) 0 500 nil 11) nil)) 1 100) ((r/Ok s) s) (_ "")))
+         (r64-10 (match (pw/write c64 1 320) ((r/Ok s) s) (_ "")))
+         (r32-0 (match (pw/write c32 0 100) ((r/Ok s) s) (_ "")))
+         (r32-1 (match (pw/write c32 1 100) ((r/Ok s) s) (_ "")))
+         (r32-7 (match (pw/write c32 7 100) ((r/Ok s) s) (_ "")))
+         (rnul (match (pw/write cnul 1 60) ((r/Ok s) s) (_ "")))
+         (rsmall (match (pw/write (list (pw/int64-column "a" (fill-par-leaf-vec (i64-vec-make 300 0) 0 300 nil 3) nil)) 1 100) ((r/Ok s) s) (_ "")))
+         (rmix (match (pw/write (list (pw/int64-column "a" (fill-par-leaf-vec (i64-vec-make 400 0) 0 400 nil 7) nil)
+                                      (pw/double-column "d" (f64-vec-make 400 1.25) nil)) 1 100) ((r/Ok s) s) (_ "")))
+         (small-zcopy-ok
+           (and (match (pq/open r64-1)
+                  ((r/Ok f) (match (pq/read-parallel f nil nil (pq/default-limits)) ((r/Ok bs) (par-zero-off-ok? bs)) (_ nil)))
+                  (_ nil))
+                (match (pq/open r32-7)
+                  ((r/Ok f) (match (pq/read-parallel f nil nil (pq/default-limits)) ((r/Ok bs) (par-zero-off-ok? bs)) (_ nil)))
+                  (_ nil))))
+         (budget-ok
+           (match (pq/open r64-1)
+             ((r/Ok f)
+              (and (r/err-p (pq/read-parallel f nil nil (pq/make-limits 16777216 4000000 1000 1048576 268435456)))
+                   (match (pq/read-parallel f nil nil (pq/make-limits 16777216 4000000 200000 32 3200))
+                     ((r/Ok bs) (fx= (len bs) 16))
+                     (_ nil))))
+             (_ nil))))
+    (and (par-leaf-parity? r64-0 nil nil nil)
+         (par-leaf-parity? r64-1 nil nil nil)
+         (par-leaf-parity? r64-7 nil nil nil)
+         (par-leaf-parity? r64-5 nil nil nil)
+         (par-leaf-parity? r64-10 nil nil nil)
+         (par-leaf-parity? r64-1 (list (list "b")) (list 7 2 11 0 5 14 1 9) nil)
+         (par-leaf-parity? r32-0 nil nil t)
+         (par-leaf-parity? r32-1 nil nil t)
+         (par-leaf-parity? r32-7 nil nil t)
+         (par-leaf-parity? r32-1 (list (list "y") (list "x")) (list 11 0 5 3 8) t)
+         (par-leaf-parity? rnul nil nil nil)
+         (par-leaf-parity? rsmall nil nil nil)
+         (par-leaf-parity? rmix nil nil nil)
+         small-zcopy-ok
+         (par-corrupt-ok? r64-1 r64-7)
+         (par-thp-and-decline-ok?)
+         budget-ok)))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (let* ((flat (read-file "tests/data/parquet/flat_plain_v1.parquet"))
@@ -1892,4 +2351,5 @@
       ((not (and (distinct-multichunk-bytes-ok? 1) (distinct-multichunk-bytes-ok? 7))) "FAIL: distinct multi-chunk compressed BYTE_ARRAY")
       ((not (dict-eof-and-dw-pins-ok?)) "FAIL: dict EOF, non-12 OOB, dn=4097, RLE nz, lane-7/15, DW I32s/DwBool")
       ((not (multi-rg-slab-ok?)) "FAIL: multi-RG >=12 MiB slab (PLAIN/SNAPPY/LZ4_RAW, reversed groups, NaN, limits, corrupt RG1)")
+      ((not (par-leaf-slab-ok?)) "FAIL: raw-leaf parallel slab path (INT64/INT32, codecs 0/1/7, nj=5/8, projection, fallbacks)")
       (t "ALL_TESTS_PASSED"))))

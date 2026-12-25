@@ -6,7 +6,7 @@
   (import data.columnar_wire :as w)
   (import data.parquet_delta :as d)
   (export Seg make-seg seg-base seg-count seg-data seg-offsets seg-prefixed seg-value seg-length seg-start
-          plain-seg fixed-seg bss-seg delta-length-seg delta-bytes-seg gather-seg dict-seg)
+          plain-seg fixed-seg bss-seg delta-length-seg delta-bytes-seg gather-seg dict-seg detach-segs reattach-segs)
 
   ;; Entries [base, base + count) of a chunk. Entry base + i spans data[offsets[i], offsets[i + 1]); in a prefixed
   ;; segment (PLAIN BYTE_ARRAY borrowed from its page) offsets mark the 4-byte length prefixes instead, so a value
@@ -259,4 +259,31 @@
         ((and (fx> k 0) (fx> step (fx/ (fx- end p) k)))
          (r/Err "parquet: truncated dictionary page"))
         ((fx> wd 0) (r/Ok (fixed-seg s p wd 0 k (i64-vec-make 0 0) 0 t)))
-        (t (plain-seg s p end 0 k (i64-vec-make 0 0) 0 t))))))
+        (t (plain-seg s p end 0 k (i64-vec-make 0 0) 0 t)))))
+
+  ;; Strips references to whole file string s from borrowed segments before returning from a pmap-vec worker.
+  (def- detach-segs-loop ((gs (vec Seg)) (s str) (i i64) (n i64) (sg (!vec Seg)) (mk (!vec bool)))
+    -> (pair (vec Seg) (vec bool))
+    (if (fx>= i n) (cons sg mk)
+      (let* ((g (at gs i)) (b (eq (seg-data g) s)))
+        (detach-segs-loop gs s (fx+ i 1) n
+                          (vec-set sg i (if b (make-seg (seg-base g) (seg-count g) "" (seg-offsets g) (seg-prefixed g)) g))
+                          (vec-set mk i b)))))
+
+  ;; Detaches borrowed segments into affine vectors in one pass.
+  (def detach-segs ((gs (vec Seg)) (s str)) -> (pair (vec Seg) (vec bool))
+    (let ((n (len gs)))
+      (if (fx= n 0) (cons gs (vec))
+        (detach-segs-loop gs s 0 n (vec-make n (at gs 0)) (vec-make n nil)))))
+
+  ;; Restores shared file string s into borrowed segments on the calling thread in O(pages) time.
+  (def- reattach-segs-loop ((gs (vec Seg)) (mk (vec bool)) (s str) (i i64) (n i64) (out (!vec Seg))) -> (vec Seg)
+    (if (fx>= i n) out
+      (let ((g (at gs i)))
+        (reattach-segs-loop gs mk s (fx+ i 1) n
+                            (vec-set out i (if (at mk i) (make-seg (seg-base g) (seg-count g) s (seg-offsets g) (seg-prefixed g)) g))))))
+
+  ;; Reattaches borrowed segments into an affine vector in one pass.
+  (def reattach-segs ((gs (vec Seg)) (mk (vec bool)) (s str)) -> (vec Seg)
+    (let ((n (len gs)))
+      (if (fx= n 0) gs (reattach-segs-loop gs mk s 0 n (vec-make n (at gs 0)))))))

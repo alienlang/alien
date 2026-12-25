@@ -6,6 +6,7 @@
   (import data.columnar_wire :as w)
   (import data.parquet_bits :as b)
   (import data.parquet_delta :as d)
+  (import data.parquet_meta :as m)
   (import data.parquet_pages :as p)
   (import data.parquet_bytes :as by)
   (export Vals Ints I32s Floats Bytes Dict Prep prep-page prep-present prep-aux prep-end
@@ -13,7 +14,12 @@
           float-nans nan-map f64-at f32-at count-present vals-count dict-nan-map
           all-dense-plain? slice-vals
           str-to-i64-into! str-to-i32v-into! str-to-f64-into!
-          u8-to-i64-into! u8-to-i32v-into! u8-to-f64-into! i32-vec->i64-vec)
+          u8-to-i64-into! u8-to-i32v-into! u8-to-f64-into! i32-vec->i64-vec
+          stream-plain-ints stream-plain-i32 stream-plain-doubles
+          sat-add-fx chunk-lpt-w job-lpt-w id-order sort-weights-desc lpt-sort-jobs
+          plans-list-max-raw sort-plans-desc reorder-plans pack-lpt-buckets bkts-to-plans
+          decode-plan-i64 decode-plan-i32 decode-bkt-i64 decode-bkt-i32
+          decode-bkt-i64-plans decode-bkt-i32-plans)
 
   ;; Decoded values by level entry. Ints hold BOOLEAN (0/1) and INT64 (full 64-bit lanes); I32s holds physical
   ;; INT32 values in native 32-bit storage; Floats hold FLOAT and DOUBLE widened to f64 with canonical NaNs, plus
@@ -701,4 +707,272 @@
 
   ;; The NaN table of dictionary values keyed by dictionary index.
   (def dict-nan-map ((v (? Vals))) -> (map i64 int)
-    (if (null v) (map) (match v ((Floats _a ns) ns) (_ (map))))))
+    (if (null v) (map) (match v ((Floats _a ns) ns) (_ (map)))))
+
+  ;; Streams required PLAIN INT64 pages into !i64-vec out using ONE reusable scratch !u8-vec (per-span codec 0/1/7).
+  (def stream-plain-ints ((s str) (xs (list p/PlainSpan)) (base i64) (scratch !u8-vec) (out !i64-vec)) -> !i64-vec
+    (if (null xs) out
+      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)) (scd (p/plainspan-codec sp)))
+        (if (fx= scd 0)
+          (stream-plain-ints s (cdr xs) (fx+ base pn) scratch (str-to-i64-into! s q out base pn))
+          (let (((sc1 !u8-vec) (p/decompress-plain-span s scd q e raw scratch)))
+            (if (fx= (u8-vec-len sc1) 0) (i64-vec-make 0 0)
+              (let (((o2 !i64-vec) (u8-to-i64-into! sc1 out base pn)))
+                (stream-plain-ints s (cdr xs) (fx+ base pn) sc1 o2))))))))
+
+  ;; Streams required PLAIN INT32 pages into native !i32-vec out using ONE reusable scratch !u8-vec (per-span codec 0/1/7).
+  (def stream-plain-i32 ((s str) (xs (list p/PlainSpan)) (base i64) (scratch !u8-vec) (out !i32-vec)) -> i32-vec
+    (if (null xs) (let ((done out)) done)
+      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)) (scd (p/plainspan-codec sp)))
+        (if (fx= scd 0)
+          (stream-plain-i32 s (cdr xs) (fx+ base pn) scratch (str-to-i32v-into! s q out base pn))
+          (let (((sc1 !u8-vec) (p/decompress-plain-span s scd q e raw scratch)))
+            (if (fx= (u8-vec-len sc1) 0) (i32-vec-make 0 0)
+              (let (((o2 !i32-vec) (u8-to-i32v-into! sc1 out base pn)))
+                (stream-plain-i32 s (cdr xs) (fx+ base pn) sc1 o2))))))))
+
+  ;; Streams required PLAIN DOUBLE pages into !f64-vec out using ONE reusable scratch !u8-vec (per-span codec 0/1/7).
+  (def stream-plain-doubles ((s str) (xs (list p/PlainSpan)) (base i64) (scratch !u8-vec) (out !f64-vec)) -> !f64-vec
+    (if (null xs) out
+      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)) (scd (p/plainspan-codec sp)))
+        (if (fx= scd 0)
+          (stream-plain-doubles s (cdr xs) (fx+ base pn) scratch (str-to-f64-into! s q out base pn))
+          (let (((sc1 !u8-vec) (p/decompress-plain-span s scd q e raw scratch)))
+            (if (fx= (u8-vec-len sc1) 0) (f64-vec-make 0 0.0)
+              (let (((o2 !f64-vec) (u8-to-f64-into! sc1 out base pn)))
+                (stream-plain-doubles s (cdr xs) (fx+ base pn) sc1 o2))))))))
+
+  ;; Computes max plainplan-max-raw across a bucket's PlainPlan list for one reusable scratch !u8-vec.
+  (def plans-list-max-raw ((pls (list p/PlainPlan)) (mx i64)) -> i64
+    (if (null pls) mx
+      (let ((pmx (p/plainplan-max-raw (car pls))))
+        (plans-list-max-raw (cdr pls) (if (fx> pmx mx) pmx mx)))))
+
+  ;; Saturating non-negative 61-bit fixnum addition clamped to 2^60 - 1 (1152921504606846975); clamps negatives to 0.
+  (def sat-add-fx ((a i64) (b i64)) -> i64
+    (let ((a0 (if (fx< a 0) 0 a)) (b0 (if (fx< b 0) 0 b)))
+      (if (fx> b0 (fx- 1152921504606846975 a0)) 1152921504606846975 (fx+ a0 b0))))
+
+  ;; LPT scheduling weight of one chunk (0.25x raw uncompressed, 1x compressed, 1.25x ZSTD DOUBLE; saturating).
+  (def chunk-lpt-w ((ch m/Chunk)) -> i64
+    (let ((raw (m/chunk-raw-size ch)) (cd (m/chunk-codec ch)))
+      (cond
+        ((fx<= raw 0) 0)
+        ((fx= cd 0) (fx+ 1 (fxshr raw 2)))
+        ((and (fx= cd 6) (fx= (m/leaf-type (m/chunk-leaf ch)) 5)) (sat-add-fx raw (fxshr raw 2)))
+        (t raw))))
+
+  ;; Sums LPT scheduling weights across a job's task indices ks into chunks with saturating addition (never wraps negative).
+  (def job-lpt-w ((chunks (vec m/Chunk)) (ks (list i64)) (acc i64)) -> i64
+    (if (null ks) acc
+      (job-lpt-w chunks (cdr ks) (sat-add-fx acc (chunk-lpt-w (at chunks (car ks)))))))
+
+  ;; Sums per-span work cost of a PlainPlan with saturating addition (raw = 1x; compressed = 4x decoded + 2x compressed).
+  (def- spans-cost ((xs (list p/PlainSpan)) (acc i64)) -> i64
+    (if (null xs) acc
+      (let* ((sp (car xs)) (raw (p/plainspan-raw sp))
+             (c (if (fx= (p/plainspan-codec sp) 0) (if (fx< raw 0) 0 raw)
+                  (let ((r4 (cond ((fx<= raw 0) 0) ((fx> raw 288230376151711743) 1152921504606846975) (t (fxshl raw 2))))
+                        (cb (fx- (p/plainspan-e sp) (p/plainspan-q sp))))
+                    (sat-add-fx r4 (cond ((fx<= cb 0) 0) ((fx> cb 576460752303423487) 1152921504606846975) (t (fxshl cb 1))))))))
+        (spans-cost (cdr xs) (sat-add-fx acc c)))))
+
+  ;; Computes per-plan work costs into an i64-vec of length n for LPT sorting and bucket packing.
+  (def- plans-costs ((plans (vec p/PlainPlan)) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) (let (((done i64-vec) out)) done)
+      (plans-costs plans (fx+ i 1) n (i64-vec-set out i (spans-cost (p/plainplan-spans (at plans i)) 0)))))
+
+  ;; True when index a has strictly smaller work cost than b (ties break by larger index so smaller indices sort first).
+  (def- idx-less? ((costs i64-vec) (a i64) (b i64)) -> bool
+    (let ((ca (i64-vec-ref costs a)) (cb (i64-vec-ref costs b)))
+      (or (fx< ca cb) (and (fx= ca cb) (fx> a b)))))
+
+  ;; Restores min-heap property on ord[i..end) ordered by idx-less? (extracting min leaves ord sorted descending).
+  (def- sift-down ((costs i64-vec) (ord !i64-vec) (i i64) (end i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l end) ord
+        (let* ((r (fx+ l 1)) (iv (i64-vec-ref ord i)) (lv (i64-vec-ref ord l))
+               (sm (if (idx-less? costs lv iv) l i)) (smv (if (fx= sm l) lv iv))
+               (sm2 (if (and (fx< r end) (idx-less? costs (i64-vec-ref ord r) smv)) r sm)))
+          (if (fx= sm2 i) ord
+            (let ((sv (i64-vec-ref ord sm2)))
+              (sift-down costs (i64-vec-set (i64-vec-set ord i sv) sm2 iv) sm2 end)))))))
+
+  ;; Initializes ord[i..n) = i..n-1 in place.
+  (def- init-ord ((ord !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) ord (init-ord (i64-vec-set ord i i) (fx+ i 1) n)))
+
+  ;; Builds a min-heap over ord[0..n) bottom-up in O(n).
+  (def- heapify ((costs i64-vec) (ord !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx< i 0) ord (heapify costs (sift-down costs ord i n) (fx- i 1) n)))
+
+  ;; Repeatedly moves min-heap root to ord[end], leaving ord[0..n) sorted descending in O(n log n).
+  (def- heap-extract ((costs i64-vec) (ord !i64-vec) (end i64)) -> i64-vec
+    (if (fx<= end 0) (let (((done i64-vec) ord)) done)
+      (let ((v0 (i64-vec-ref ord 0)) (ve (i64-vec-ref ord end)))
+        (heap-extract costs (sift-down costs (i64-vec-set (i64-vec-set ord 0 ve) end v0) 0 end) (fx- end 1)))))
+
+  ;; Returns indices 0..n-1 sorted descending by costs[i] in guaranteed O(n log n) worst-case time.
+  (def- sort-idx-desc ((costs i64-vec) (n i64)) -> i64-vec
+    (let* (((o0 !i64-vec) (init-ord (i64-vec-make n 0) 0 n))
+           ((o1 !i64-vec) (heapify costs o0 (fx- (fxshr n 1) 1) n)))
+      (heap-extract costs o1 (fx- n 1))))
+
+  ;; Copies an i64-vec into a boxed (vec i64) for pmap-vec dispatch.
+  (def- i64v->vec ((a i64-vec) (i i64) (n i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i n) (let (((done (vec i64)) out)) done)
+      (i64v->vec a (fx+ i 1) n (vec-set out i (i64-vec-ref a i)))))
+
+  ;; Copies indices [i..m) from sorted i64-vec s (for i < nj) or identity i (for i >= nj) into boxed (vec i64).
+  (def- pad-ord-vec ((s i64-vec) (i i64) (nj i64) (m i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i m) (let (((done (vec i64)) out)) done)
+      (pad-ord-vec s (fx+ i 1) nj m (vec-set out i (if (fx< i nj) (i64-vec-ref s i) i)))))
+
+  ;; Returns identity order [0..m) as a boxed (vec i64).
+  (def- id-ord-vec ((i i64) (m i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i m) (let (((done (vec i64)) out)) done)
+      (id-ord-vec (fx+ i 1) m (vec-set out i i))))
+
+  ;; Returns identity job order [0..m) so pmap-vec contiguous range chunking preserves original job layout.
+  (def id-order ((m i64)) -> (vec i64) (id-ord-vec 0 m (vec-make m 0)))
+
+  ;; Fills ws[j..nj) with saturating LPT scheduling weights of jobs[j..nj).
+  (def- fill-job-ws ((chunks (vec m/Chunk)) (jobs (vec (list i64))) (ws !i64-vec) (j i64) (nj i64)) -> i64-vec
+    (if (fx< j nj)
+      (fill-job-ws chunks jobs (i64-vec-set ws j (job-lpt-w chunks (at jobs j) 0)) (fx+ j 1) nj)
+      (let (((wf i64-vec) ws)) wf)))
+
+  ;; Returns ord[0..m) with [0..nj) sorted descending by ws[0..nj) in O(nj log nj) and [nj..m) identity-padded.
+  (def sort-weights-desc ((ws i64-vec) (m i64) (nj i64)) -> (vec i64)
+    (let ((s (if (fx> nj 1) (sort-idx-desc ws nj) (init-ord (i64-vec-make nj 0) 0 nj))))
+      (pad-ord-vec s 0 nj m (vec-make m 0))))
+
+  ;; Returns job order ord[0..m): sorted descending by saturating LPT weight when nj <= 126, else identity [0..m)
+  ;; so pmap-vec contiguous range chunking above 126 tasks never packs all large jobs onto worker 0.
+  (def lpt-sort-jobs ((chunks (vec m/Chunk)) (jobs (vec (list i64))) (m i64) (nj i64)) -> (vec i64)
+    (if (fx<= nj 126)
+      (sort-weights-desc (fill-job-ws chunks jobs (i64-vec-make nj 0) 0 nj) m nj)
+      (id-order m)))
+
+  ;; Returns boxed task indices 0..n-1 sorted descending by weighted PlainPlan work cost for LPT pmap-vec dispatch.
+  (def sort-plans-desc ((plans (vec p/PlainPlan)) (n i64)) -> (vec i64)
+    (let ((ord (sort-idx-desc (plans-costs plans 0 n (i64-vec-make n 0)) n)))
+      (i64v->vec ord 0 n (vec-make n 0))))
+
+  ;; Reorders plans into ord order so pmap-vec passes one PlainPlan per worker without capturing the whole plans vector.
+  (def reorder-plans ((plans (vec p/PlainPlan)) (ord (vec i64)) (i i64) (n i64) (out (!vec p/PlainPlan))) -> (vec p/PlainPlan)
+    (if (fx>= i n) (let (((done (vec p/PlainPlan)) out)) done)
+      (reorder-plans plans ord (fx+ i 1) n (vec-set out i (at plans (at ord i))))))
+
+  ;; Maps one bucket's task index list ks into its PlainPlan list.
+  (def- ks->plans ((plans (vec p/PlainPlan)) (ks (list i64)) (acc (list p/PlainPlan))) -> (list p/PlainPlan)
+    (if (null ks) (reverse acc) (ks->plans plans (cdr ks) (cons (at plans (car ks)) acc))))
+
+  ;; Converts bucket index lists into per-bucket PlainPlan lists so pmap-vec workers never capture the full plans vector.
+  (def bkts-to-plans ((plans (vec p/PlainPlan)) (bkts (vec (list i64))) (i i64) (nb i64)
+                      (out (!vec (list p/PlainPlan)))) -> (vec (list p/PlainPlan))
+    (if (fx>= i nb) (let (((done (vec (list p/PlainPlan))) out)) done)
+      (bkts-to-plans plans bkts (fx+ i 1) nb (vec-set out i (ks->plans plans (at bkts i) nil)))))
+
+  ;; Orders packed buckets descending by total weight and reverses each bucket's task list into descending cost order.
+  (def- order-bkts ((bks (vec (list i64))) (bord i64-vec) (i i64) (nb i64) (out (!vec (list i64)))) -> (vec (list i64))
+    (if (fx>= i nb) (let (((done (vec (list i64))) out)) done)
+      (order-bkts bks bord (fx+ i 1) nb (vec-set out i (reverse (at bks (i64-vec-ref bord i)))))))
+
+  ;; Greedily assigns LPT-ordered task indices ord[i..n) to the lightest bucket in bw[0..nb), then sorts buckets descending.
+  ;; Scans bw[j..nb) for the minimum-weight bucket when j < nb; commits ord[i] to best and advances i when j == nb.
+  (def- lpt-assign ((costs i64-vec) (ord i64-vec) (i i64) (n i64) (nb i64) (j i64) (best i64) (best-w i64)
+                    (bw !i64-vec) (bks (!vec (list i64)))) -> (vec (list i64))
+    (cond
+      ((fx>= i n)
+       (let* (((bwf i64-vec) bw) ((bksf (vec (list i64))) bks) (bord (sort-idx-desc bwf nb)))
+         (order-bkts bksf bord 0 nb (vec-make nb nil))))
+      ((fx< j nb)
+       (let ((w (i64-vec-ref bw j)))
+         (if (fx< w best-w) (lpt-assign costs ord i n nb (fx+ j 1) j w bw bks)
+           (lpt-assign costs ord i n nb (fx+ j 1) best best-w bw bks))))
+      (t
+       (let* ((k (i64-vec-ref ord i))
+              ((bw1 !i64-vec) (i64-vec-set bw best (sat-add-fx best-w (i64-vec-ref costs k))))
+              ((bks1 (!vec (list i64))) (vec-set bks best (cons k (vec-ref bks best)))))
+         (lpt-assign costs ord (fx+ i 1) n nb 1 0 (i64-vec-ref bw1 0) bw1 bks1)))))
+
+  ;; Packs n > nb standalone PlainPlans into nb LPT-balanced buckets ordered descending by total weighted cost.
+  (def pack-lpt-buckets ((plans (vec p/PlainPlan)) (n i64) (nb i64)) -> (vec (list i64))
+    (let* ((costs (plans-costs plans 0 n (i64-vec-make n 0))) (ord (sort-idx-desc costs n)))
+      (lpt-assign costs ord 0 n nb 1 0 0 (i64-vec-make nb 0) (vec-make nb nil))))
+
+  ;; Decodes one pre-planned job directly into a raw i64-vec leaf (deferred leaf / flat medium / LOS zero-copy in pmap-vec).
+  (def decode-plan-i64 ((s str) (pl p/PlainPlan)) -> (? i64-vec)
+    (let ((tot (p/plainplan-entries pl)) (spans (p/plainplan-spans pl)) (mx (p/plainplan-max-raw pl)))
+      (if (and (fx= mx 0) (pairp spans) (null (cdr spans))) (bytes-to-i64-vec s (p/plainspan-q (car spans)) tot)
+        (let* (((sc !u8-vec) (if (fx= mx 0) (u8-vec-make 0 0) (u8-vec-make (fx+ mx 64) 0)))
+               ((iv !i64-vec) (stream-plain-ints s spans 0 sc (i64-vec-make tot 0))))
+          (if (fx= (i64-vec-len iv) 0) nil (let (((done i64-vec) iv)) done))))))
+
+  ;; Decodes one pre-planned job directly into a raw i32-vec leaf (deferred leaf / flat medium / LOS zero-copy in pmap-vec).
+  (def decode-plan-i32 ((s str) (pl p/PlainPlan)) -> (? i32-vec)
+    (let ((tot (p/plainplan-entries pl)) (spans (p/plainplan-spans pl)) (mx (p/plainplan-max-raw pl)))
+      (if (and (fx= mx 0) (pairp spans) (null (cdr spans))) (bytes-to-i32-vec s (p/plainspan-q (car spans)) tot)
+        (let* (((sc !u8-vec) (if (fx= mx 0) (u8-vec-make 0 0) (u8-vec-make (fx+ mx 64) 0)))
+               (iv (stream-plain-i32 s spans 0 sc (i32-vec-make tot 0))))
+          (if (fx= (i32-vec-len iv) 0) nil iv)))))
+
+  ;; Decodes standalone i64-vecs (off=0) for one bucket's PlainPlan list pls, reusing ONE affine !u8-vec scratch.
+  (def decode-bkt-i64 ((s str) (pls (list p/PlainPlan)) (xs (list p/PlainSpan)) (base i64)
+                       (sc !u8-vec) (cur !i64-vec) (out (!vec i64-vec)) (oi i64)) -> (vec i64-vec)
+    (cond
+      ((pairp xs)
+       (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+              (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)) (scd (p/plainspan-codec sp)))
+         (if (fx= scd 0)
+           (decode-bkt-i64 s pls (cdr xs) (fx+ base pn) sc (str-to-i64-into! s q cur base pn) out oi)
+           (let (((sc1 !u8-vec) (p/decompress-plain-span s scd q e raw sc)))
+             (if (fx= (u8-vec-len sc1) 0) (vec)
+               (let (((o2 !i64-vec) (u8-to-i64-into! sc1 cur base pn)))
+                 (decode-bkt-i64 s pls (cdr xs) (fx+ base pn) sc1 o2 out oi)))))))
+      ((fx> base 0)
+       (let (((done i64-vec) cur))
+         (decode-bkt-i64 s (cdr pls) nil 0 sc (i64-vec-make 0 0) (vec-set out oi done) (fx+ oi 1))))
+      ((null pls) (let (((done (vec i64-vec)) out)) done))
+      (t (let* ((pl (car pls)) (tot (p/plainplan-entries pl)) (spans (p/plainplan-spans pl)))
+           (if (and (fx= (p/plainplan-max-raw pl) 0) (pairp spans) (null (cdr spans)))
+             (decode-bkt-i64 s (cdr pls) nil 0 sc cur (vec-set out oi (bytes-to-i64-vec s (p/plainspan-q (car spans)) tot)) (fx+ oi 1))
+             (decode-bkt-i64 s pls spans 0 sc (i64-vec-make tot 0) out oi))))))
+
+  ;; Decodes standalone i32-vecs (off=0) for one bucket's PlainPlan list pls, reusing ONE affine !u8-vec scratch.
+  (def decode-bkt-i32 ((s str) (pls (list p/PlainPlan)) (xs (list p/PlainSpan)) (base i64)
+                       (sc !u8-vec) (cur !i32-vec) (out (!vec i32-vec)) (oi i64)) -> (vec i32-vec)
+    (cond
+      ((pairp xs)
+       (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+              (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)) (scd (p/plainspan-codec sp)))
+         (if (fx= scd 0)
+           (decode-bkt-i32 s pls (cdr xs) (fx+ base pn) sc (str-to-i32v-into! s q cur base pn) out oi)
+           (let (((sc1 !u8-vec) (p/decompress-plain-span s scd q e raw sc)))
+             (if (fx= (u8-vec-len sc1) 0) (vec)
+               (let (((o2 !i32-vec) (u8-to-i32v-into! sc1 cur base pn)))
+                 (decode-bkt-i32 s pls (cdr xs) (fx+ base pn) sc1 o2 out oi)))))))
+      ((fx> base 0)
+       (let (((done i32-vec) cur))
+         (decode-bkt-i32 s (cdr pls) nil 0 sc (i32-vec-make 0 0) (vec-set out oi done) (fx+ oi 1))))
+      ((null pls) (let (((done (vec i32-vec)) out)) done))
+      (t (let* ((pl (car pls)) (tot (p/plainplan-entries pl)) (spans (p/plainplan-spans pl)))
+           (if (and (fx= (p/plainplan-max-raw pl) 0) (pairp spans) (null (cdr spans)))
+             (decode-bkt-i32 s (cdr pls) nil 0 sc cur (vec-set out oi (bytes-to-i32-vec s (p/plainspan-q (car spans)) tot)) (fx+ oi 1))
+             (decode-bkt-i32 s pls spans 0 sc (i32-vec-make tot 0) out oi))))))
+
+  ;; Decodes one bucket's PlainPlan list into standalone i64-vecs (off=0) using one reusable scratch buffer.
+  (def decode-bkt-i64-plans ((s str) (pls (list p/PlainPlan))) -> (vec i64-vec)
+    (let ((mx (plans-list-max-raw pls 0)))
+      (decode-bkt-i64 s pls nil 0 (if (fx= mx 0) (u8-vec-make 0 0) (u8-vec-make (fx+ mx 64) 0))
+                      (i64-vec-make 0 0) (vec-make (len pls) (i64-vec-make 0 0)) 0)))
+
+  ;; Decodes one bucket's PlainPlan list into standalone i32-vecs (off=0) using one reusable scratch buffer.
+  (def decode-bkt-i32-plans ((s str) (pls (list p/PlainPlan))) -> (vec i32-vec)
+    (let ((mx (plans-list-max-raw pls 0)))
+      (decode-bkt-i32 s pls nil 0 (if (fx= mx 0) (u8-vec-make 0 0) (u8-vec-make (fx+ mx 64) 0))
+                      (i32-vec-make 0 0) (vec-make (len pls) (i32-vec-make 0 0)) 0))))
