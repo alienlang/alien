@@ -1,0 +1,219 @@
+;;; tests/tooling/perf_guard_coverage_test.aln -- Regression tests for tools/scripts/check_perf_guard_coverage.aln.
+;;; Needs --lib-dir lib --lib-dir tools/scripts and build/alien-run, from the repository root.
+;;; Runs the pure engine self-test, checks that the frozen exception lists match the live manifest, runs the CLI on
+;;; this repository, and drives it in its working tree, index and commit modes on a scratch git repository with new,
+;;; borrowed, symlinked, untracked, unmerged and submodule benchmark directories, and `git add -N` placeholders.
+
+(import sh :as sh)
+(import perf_guard.coverage :as cov)
+
+;; Records one assertion.
+(def- chk ((ok bool) (msg str) (fails i64)) -> i64 !io
+  (if ok fails (progn (print-err (cat "[FAIL] perf_guard_coverage_test: " msg)) (fx+ fails 1))))
+
+;; Environment that hides the user's git setup and any enclosing repository from the scratch repository.
+(def- git-env () -> (list (pair str (? str)))
+  (list (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_CONFIG_GLOBAL" "/dev/null")
+        (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_PREFIX" nil) (cons "GIT_CONFIG_NOSYSTEM" "1")))
+
+;; Runs git in `td`, raising when it fails.
+(def- git-ok ((td str) (args (list str))) -> str !exec
+  (let ((r (sh/exec-in-dir td (git-env) (append (list "git" "-c" "core.hooksPath=/dev/null" "-c" "user.name=Test Dev" "-c" "user.email=dev@open.example") args) "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "fixture git failed: " (at r 2))))))
+
+;; Writes `txt` to `rel` under `td`, creating its directory.
+(def- wr ((td str) (rel str) (txt str)) -> bool !fs
+  (let ((p (sh/path-join td rel)))
+    (if (sh/mkdir-p (sh/dirname p)) (progn (write-file p txt) t) (error (cat "cannot create the directory of " rel)))))
+
+;; Fixture manifest with `extra` suite entries before the rest.
+(def- manifest ((extra str)) -> str
+  (cat "(perf-guard-coverage (version 1) (infra \"history\" \"perf_guard\" \"verify\") (suites\n" extra
+       "(\"awfy\" catalog \"runtime.awfy_\" \"bench/perf_guard/awfy/Queens.aln\")\n(\"rattle\" history \"rattle\")\n(\"zstd\" stdlib-rollup)))\n"))
+
+;; Fixture budgets with `extra` metrics after the rest.
+(def- budgets ((extra str)) -> str
+  (cat "{\"sizes\":{},\"profiles\":[{\"host\":\"h\",\"metrics\":{\"runtime.awfy_queens.insns\":1,\"runtime.dom_jpeg.insns\":2" extra "}}]}\n"))
+
+;; Fixture catalog with `extra` compile rows after the rest.
+(def- catalog ((extra str)) -> str
+  (cat "(module perf_guard.catalog\n  (def compile-catalog () -> (list any) (list (vec \"mini_x64\" \"quick\" \"bench/perf_guard/domain.aln\" \"-O1\" \"x86-64-linux\" \"elf\" nil)" extra "))\n"
+       "  (def runtime-catalog () -> (list any)\n    (list (vec \"awfy_queens\" \"quick\" \"Queens\" (list \"5\")) (vec \"dom_jpeg\" \"full\" \"domain\" nil)))\n"
+       "  (def runtime-builds () -> (list any)\n    (list (vec \"Queens\" \"bench/perf_guard/awfy/Queens.aln\" nil \"elf\" \"\") (vec \"domain\" \"bench/perf_guard/domain.aln\" nil \"elf\" \"\"))))\n"))
+
+;; Writes and commits a repository that passes the gate.
+(def- seed-repo ((td str)) -> str (!fs !exec)
+  (let* ((_w (list (wr td (cov/manifest-path) (manifest "")) (wr td (cov/budgets-path) (budgets "")) (wr td (cov/catalog-path) (catalog ""))
+                   (wr td (cov/history-path) "{\"kind\":\"suites_summary\",\"suite\":\"rattle\",\"sha\":\"ce27fb97cf\",\"awfy_geomean_vs_gcc\":1.2}\n")
+                   (wr td (cov/rollup-path) "{\"per_suite\":{\"zstd\":{\"workloads\":1}},\"suites_skipped_schema\":[]}\n")
+                   (wr td "bench/perf_guard/awfy/Queens.aln" ";; q\n") (wr td "bench/perf_guard/domain.aln" ";; d\n") (wr td "bench/verify/A.lean" "-- a\n")
+                   (wr td "bench/awfy/a.aln" ";; a\n") (wr td "bench/rattle/r.aln" ";; r\n") (wr td "bench/zstd/z.c" "/* z */\n")))
+         (_i (git-ok td (list "init" "-q"))) (_a (git-ok td (list "add" "-A"))))
+    (git-ok td (list "commit" "-q" "-m" "seed"))))
+
+;; Runs the gate CLI in directory `td` and checks its exit status and that its output holds `want`.
+(def- expect ((root str) (td str) (args (list str)) (rc i64) (want str) (label str) (fails i64)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-in-dir td (git-env) (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                                       (sh/path-join root "tools/scripts/check_perf_guard_coverage.aln")) args) ""))
+         (out (cat (at r 1) (at r 2))))
+    (chk (and (fx= (at r 0) rc) (fx>= (string-find out want 0) 0)) (cat label ": exit " (str (at r 0)) ", output: " out) fails)))
+
+;; A clean repository passes in every mode and from a subdirectory; bad arguments, revisions and places do not.
+(def- test-clean ((root str) (td str) (fails i64)) -> i64 (!io !exec)
+  (let ((sum "6 bench directories: catalog=1 (1 runtime), history=1, stdlib-rollup=1, hw-profile=0, tracked-standalone=0, infra=3"))
+    (->> (expect root td nil 0 (cat "(fs): " sum) "clean working tree" fails)
+      (expect root td (list "--staged") 0 (cat "(staged): " sum) "clean index")
+      (expect root td (list "--rev" "HEAD") 0 sum "clean commit")
+      (expect root (sh/path-join td "bench/awfy") nil 0 (cat "(fs): " sum) "working tree from a subdirectory")
+      (expect root (sh/path-join td "bench/awfy") (list "--rev" "HEAD") 0 sum "commit from a subdirectory")
+      (expect root "/" nil 1 "not inside a git working tree" "outside a repository")
+      (expect root td (list "--rev" "no-such-rev") 1 "not a commit: no-such-rev" "unknown revision")
+      (expect root td (list "--rev" "--help") 1 "not a commit: --help" "option-like revision")
+      (expect root td (list "--rev") 2 "usage:" "missing revision")
+      (expect root td (list "--nope") 2 "usage:" "unknown option"))))
+
+;; Writes a manifest that binds suite `aaa` with `form` and checks that the working tree is rejected with `want`.
+(def- reject-aaa ((root str) (td str) (form str) (want str) (fails i64)) -> i64 (!io !fs !exec)
+  (let ((_m (wr td (cov/manifest-path) (manifest (cat "(\"aaa\" " form ")\n"))))) (expect root td nil 1 want (cat "aaa bound as " form) fails)))
+
+;; No binding that costs a new suite nothing is accepted: self-granted exceptions, borrowed and mismatched workloads.
+(def- test-free-riders ((root str) (td str) (fails i64)) -> i64 (!io !fs !exec)
+  (->> (reject-aaa root td "tracked-standalone reviewed-defer \"A new suite that excuses itself\"" "aaa (tracked-standalone): not a reviewed deferral" fails)
+    (reject-aaa root td "hw-profile requires-gpu \"A new suite that excuses itself\"" "aaa (hw-profile): not a reviewed hardware suite")
+    (reject-aaa root td "catalog \"runtime.awfy_\" \"bench/perf_guard/awfy/Queens.aln\"" "aaa (catalog): workload source must be under bench/aaa/")
+    (reject-aaa root td "catalog \"runtime.awfy_\" \"bench/perf_guard/awfy/Queens.aln\"" "awfy (catalog): shares workload source")
+    (reject-aaa root td "catalog \"runtime.dom_jpeg\" \"bench/perf_guard/awfy/Queens.aln\"" "no workload of 'runtime.dom_jpeg' is built from")
+    (reject-aaa root td "catalog \"runtime.dom_jpeg\" \"bench/perf_guard/domain.aln\"" "aaa (catalog): workload source must be under bench/aaa/")
+    (reject-aaa root td "catalog \"runtime.dom_jpeg\" \"bench/aaa/deep/run.aln\"" "is built from bench/aaa/deep/run.aln")
+    (reject-aaa root td "history \"aaa\"" "no measured row for this suite")
+    (reject-aaa root td "stdlib-rollup" "not measured under per_suite")
+    (reject-aaa root td "catalog \"compile.aaa_x64\" \"bench/aaa/deep/run.aln\"" "no numeric budget")))
+
+;; A new suite passes once the catalog builds its own source and a budget holds a number for that workload.
+(def- test-real-binding ((root str) (td str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((_m (wr td (cov/manifest-path) (manifest "(\"aaa\" catalog \"compile.aaa_x64\" \"bench/aaa/deep/run.aln\")\n")))
+         (_b (wr td (cov/budgets-path) (budgets ",\"compile.aaa_x64.insns\":9")))
+         (f1 (expect root td nil 1 "no workload in" "budget without a catalog workload" fails))
+         (_c (wr td (cov/catalog-path) (catalog " (vec \"aaa_x64\" \"full\" \"bench/aaa/deep/run.aln\" \"-O2\" \"x86-64-linux\" \"elf\" nil)")))
+         (f2 (expect root td nil 0 "catalog=2 (1 runtime)" "bound suite, working tree" f1))
+         (f3 (expect root td (list "--staged") 1 "bench/aaa/ has no entry" "binding not staged yet" f2))
+         (_n (wr td (cov/budgets-path) (budgets ",\"compile.aaa_x64.insns\":null")))
+         (f4 (expect root td nil 1 "no numeric budget" "null budget" f3))
+         (_o (wr td (cov/budgets-path) (budgets ",\"compile.aaa_x64.insns\":9"))) (_a (git-ok td (list "add" "-A"))))
+    (->> (expect root td (list "--staged") 0 "catalog=2 (1 runtime)" "bound suite, index" f4)
+      (expect root td (list "--rev" "HEAD~1") 0 "catalog=1 (1 runtime)" "older commit after staging a new manifest"))))
+
+;; A new benchmark directory is rejected as soon as it exists, is staged or is committed.
+(def- test-new-suite ((root str) (td str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((miss "bench/new suite/ has no entry in the coverage manifest")
+         (_w (wr td "bench/new suite/deep/run.aln" ";; new\n"))
+         (f1 (->> (expect root td nil 1 miss "untracked suite, working tree" fails)
+               (expect root td (list "--staged") 0 "[PASS]" "untracked suite, index")))
+         (_a (git-ok td (list "add" "-A")))
+         (f2 (->> (expect root td (list "--staged") 1 miss "staged suite, index" f1)
+               (expect root td (list "--rev" "HEAD") 0 "[PASS]" "staged suite, commit")))
+         (_c (git-ok td (list "commit" "-q" "-m" "new")))
+         (f3 (->> (expect root td (list "--rev" "HEAD") 1 miss "committed suite" f2)
+               (expect root td (list "--rev" "HEAD~1") 0 "[PASS]" "parent of the committed suite")))
+         (_m (git-ok td (list "mv" "bench/new suite" "bench/aaa"))))
+    (test-real-binding root td (test-free-riders root td f3))))
+
+;; Runs a command, raising when it fails.
+(def- run-ok ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) (at r 1) (error (cat "fixture command failed: " (at r 2))))))
+
+;; A catalog source must be a regular file that git tracks, in every mode.
+(def- test-source-file ((root str) (td str) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((q "bench/perf_guard/awfy/Queens.aln") (want (cat "not a tracked regular file: " q))
+         (_c (git-ok td (list "rm" "-q" "--cached" q)))
+         (f1 (->> (expect root td nil 1 want "source removed from the index, working tree" fails)
+               (expect root td (list "--staged") 1 want "source removed from the index, index")))
+         (_r (git-ok td (list "reset" "-q" "--hard"))) (_d (sh/rm-rf (sh/path-join td q))) (_l (run-ok (list "ln" "-s" "gone.aln" (sh/path-join td q))))
+         (f2 (expect root td nil 1 want "dangling symlink as source, working tree" f1))
+         (_a (git-ok td (list "add" "-A"))) (f3 (expect root td (list "--staged") 1 want "dangling symlink as source, index" f2))
+         (_m (git-ok td (list "commit" "-q" "-m" "link"))) (f4 (expect root td (list "--rev" "HEAD") 1 want "dangling symlink as source, commit" f3)))
+    (progn (git-ok td (list "reset" "-q" "--hard" "HEAD~1")) f4)))
+
+;; A symlink or submodule directly under `bench/` cannot hide a suite.
+(def- test-hidden-suite ((root str) (td str) (fails i64)) -> i64 (!io !exec)
+  (let* ((want "bench/aaa is a symlink or submodule") (_l (run-ok (list "ln" "-s" "../lib" (sh/path-join td "bench/aaa"))))
+         (f1 (expect root td nil 1 want "untracked symlink" fails)) (_a (git-ok td (list "add" "-A")))
+         (f2 (expect root td (list "--staged") 1 want "staged symlink" f1)) (_c (git-ok td (list "commit" "-q" "-m" "link")))
+         (f3 (expect root td (list "--rev" "HEAD") 1 want "committed symlink" f2)) (_r (git-ok td (list "reset" "-q" "--hard" "HEAD~1")))
+         (_s (git-ok td (list "update-index" "--add" "--cacheinfo" (cat "160000," (sub (git-ok td (list "rev-parse" "HEAD")) 0 40) ",bench/aaa"))))
+         (f4 (expect root td (list "--staged") 1 want "submodule" f3)))
+    (progn (git-ok td (list "reset" "-q" "--hard")) f4)))
+
+;; Commit id of the tree that the index of `td` would commit. A copy of the index keeps the real one untouched.
+(def- index-commit ((td str)) -> str !exec
+  (let* ((idx (sh/path-join td ".git/copy.idx")) (_c (run-ok (list "cp" (sh/path-join td ".git/index") idx)))
+         (r (sh/exec-in-dir td (append (git-env) (list (cons "GIT_INDEX_FILE" idx))) (list "git" "write-tree") "")))
+    (if (not (fx= (at r 0) 0)) (error (cat "write-tree failed: " (at r 2)))
+      (sub (git-ok td (list "commit-tree" "-m" "index" (sub (at r 1) 0 40))) 0 40))))
+
+;; A `git add -N` placeholder is not part of a commit, so the index check ignores it like `git write-tree` does.
+(def- test-intent-to-add ((root str) (td str) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((q "bench/perf_guard/awfy/Queens.aln") (no-src (cat "not a tracked regular file: " q)) (new "bench/aaa/ has no entry") (stale "stale entry: bench/aaa/")
+         (_w (wr td "bench/aaa/f.als" ";; f\n")) (_n (git-ok td (list "add" "-N" "bench/aaa/f.als")))
+         (f1 (->> (expect root td nil 1 new "placeholder of a new suite, working tree" fails)
+               (expect root td (list "--staged") 0 "[PASS]" "placeholder of a new suite, index")
+               (expect root td (list "--rev" (index-commit td)) 0 "[PASS]" "placeholder of a new suite, commit of the index")))
+         (_m (wr td (cov/manifest-path) (manifest "(\"aaa\" stdlib-rollup)\n"))) (_a (git-ok td (list "add" (cov/manifest-path))))
+         (f2 (->> (expect root td (list "--staged") 1 stale "entry for a placeholder, index" f1)
+               (expect root td (list "--rev" (index-commit td)) 1 stale "entry for a placeholder, commit of the index")))
+         (_d (sh/rm-rf (sh/path-join td "bench/aaa"))) (f3 (expect root td (list "--staged") 1 stale "placeholder deleted from disk, index" f2))
+         (_r (git-ok td (list "reset" "-q" "--hard"))) (_c (git-ok td (list "rm" "-q" "--cached" q))) (_i (git-ok td (list "add" "-N" q)))
+         (f4 (->> (expect root td nil 1 no-src "source as a placeholder, working tree" f3)
+               (expect root td (list "--staged") 1 no-src "source as a placeholder, index")
+               (expect root td (list "--rev" (index-commit td)) 1 no-src "source as a placeholder, commit of the index"))))
+    (progn (git-ok td (list "reset" "-q" "--hard")) f4)))
+
+;; A submodule stays visible when `.gitmodules` or the git configuration says to ignore it.
+(def- test-ignored-submodule ((root str) (td str) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((want "bench/aaa is a symlink or submodule") (id (sub (git-ok td (list "rev-parse" "HEAD")) 0 40))
+         (_w (wr td ".gitmodules" "[submodule \"aaa\"]\n\tpath = bench/aaa\n\turl = ./aaa\n\tignore = all\n")) (_a (git-ok td (list "add" ".gitmodules")))
+         (_c (git-ok td (list "config" "diff.ignoreSubmodules" "all"))) (_s (git-ok td (list "update-index" "--add" "--cacheinfo" (cat "160000," id ",bench/aaa"))))
+         (_d (sh/mkdir-p (sh/path-join td "bench/aaa")))
+         (f1 (->> (expect root td (list "--rev" (index-commit td)) 1 want "ignored submodule, commit of the index" fails)
+               (expect root td (list "--staged") 1 want "ignored submodule, index")
+               (expect root td nil 1 want "ignored submodule, working tree"))))
+    (progn (git-ok td (list "config" "--unset" "diff.ignoreSubmodules")) (git-ok td (list "reset" "-q" "--hard")) (sh/rm-rf (sh/path-join td "bench/aaa")) f1)))
+
+;; An index with unmerged paths cannot be committed, so the index check fails.
+(def- test-unmerged ((root str) (td str) (fails i64)) -> i64 (!io !exec)
+  (let* ((id (sub (git-ok td (list "rev-parse" "HEAD:bench/zstd/z.c")) 0 40)) (p "bench/zstd/z.c") (_r (git-ok td (list "update-index" "--force-remove" p)))
+         (info (cat "100644 " id " 1\t" p "\n100644 " id " 2\t" p "\n100644 " id " 3\t" p "\n"))
+         (r (sh/exec-in-dir td (git-env) (list "git" "update-index" "--index-info") info))
+         (f1 (chk (fx= (at r 0) 0) (cat "fixture unmerged entry: " (at r 2)) fails)) (f2 (expect root td (list "--staged") 1 "unmerged paths" "unmerged path, index" f1)))
+    (progn (git-ok td (list "reset" "-q" "--hard")) f2)))
+
+;; A deleted suite directory leaves a stale entry, and an unreadable source fails instead of passing empty.
+(def- test-removed ((root str) (td str) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((_r (sh/rm-rf (sh/path-join td "bench/rattle")))
+         (f1 (expect root td nil 1 "stale entry: bench/rattle/ does not exist" "suite deleted from disk only" fails))
+         (_b (sh/rm-rf (sh/path-join td (cov/budgets-path)))))
+    (expect root td nil 1 (cat "cannot read " (cov/budgets-path)) "missing budgets file" f1)))
+
+;; Every frozen exception must still be in use, so the lists shrink together with the manifest.
+(def- test-frozen-lists ((fails i64)) -> i64 (!io !fs-ro !try)
+  (let* ((m (cov/parse-manifest (read-file (cov/manifest-path)))) (errs (at m 2)) (un (cov/unused-frozen (at m 1))))
+    (->> (chk (null errs) (cat "live manifest: " (string-join errs " | ")) fails)
+      (chk (null un) (cat "remove unused names from the frozen lists in tools/scripts/perf_guard/coverage.aln: " (string-join un " "))))))
+
+;; Runs every group in one scratch repository and returns the number of failures.
+(def- run-all () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((root (sh/abs-path ".")))
+    (if (not (sh/exec-p (sh/path-join root "build/alien-run"))) (chk nil "build/alien-run not found; run from the repository root" 0)
+      (let ((f1 (->> (chk (fx= (cov/run-self-test) 0) "engine self-test" 0) test-frozen-lists
+                  (expect root root nil 0 "[PASS] check_perf_guard_coverage (fs)" "this repository"))))
+        (sh/with-temp-dir "pg-cov-test"
+          (lambda ((td str)) -> i64
+            (progn (seed-repo td)
+              (->> (test-clean root td f1) (test-source-file root td) (test-hidden-suite root td) (test-intent-to-add root td) (test-ignored-submodule root td) (test-unmerged root td)
+                (test-new-suite root td) (test-removed root td)))))))))
+
+;; Entry point for tests/run_pkg_test.aln and --run main.
+(def main () -> str (!io !fs-ro !fs !exec !try)
+  (let ((fails (run-all)))
+    (if (fx= fails 0) (progn (print "PERF_GUARD_COVERAGE_TESTS_PASSED") "PERF_GUARD_COVERAGE_TESTS_PASSED")
+      (error (cat "perf_guard_coverage_test failed: " (str fails))))))

@@ -1,0 +1,1271 @@
+;;; tools/scripts/perf_guard/coverage.aln -- Pure fail-closed benchmark coverage engine.
+;;; Behind tools/scripts/check_perf_guard_coverage.aln. Given the repository paths with their git modes and the texts
+;;; of the manifest and its four live sources, it requires that:
+;;;   1. every `bench/<dir>/` is listed once in bench/perf_guard/coverage_manifest.sexp, as infra or as a suite, and
+;;;      no symlink or submodule stands in for such a directory;
+;;;   2. no manifest entry is stale, repeated or out of order;
+;;;   3. every binding resolves to a real measurement. A catalog entry needs a numeric budget for a workload which the
+;;;      parsed catalog builds from the named source, and no two suites share a workload or a source;
+;;;   4. no suite uses a weaker kind while a stronger one is live;
+;;;   5. infra names, deferrals, hardware suites and shared workload sources stay inside the frozen lists below. The
+;;;      lists live here, not in the manifest, so a manifest edit alone can never excuse a new suite.
+;;; Every live source is indexed once, so a check takes time linear in the size of its inputs.
+;;; Does not import `str`, whose gradual table rows fail `--strict-types`.
+
+(module perf_guard.coverage
+  (export Entry make-entry entry-name entry-kind entry-target entry-aux entry-xref
+          manifest-path budgets-path catalog-path history-path rollup-path
+          frozen-infra frozen-defer frozen-hw frozen-shared unused-frozen
+          bench-dirs parse-manifest numeric-budgets catalog-sources history-suites rollup-suites
+          split-on check-coverage run-self-test)
+  (import sjson :as js)
+
+  ;; One suite binding: `target` is a budget key, suite name or tag; `aux` a source path or reason; `xref` optional.
+  (struct Entry (name str) (kind str) (target str) (aux str) (xref str))
+
+  ;; Parsed manifest form: list, quoted text, symbol name, integer or anything else.
+  (data Sx (Lst (items (list Sx))) (Txt (text str)) (Name (sym str)) (Num (n i64)) (Odd))
+
+  ;; ===========================================================================
+  ;; Checked files and frozen lists
+  ;; ===========================================================================
+
+  ;; The coverage manifest.
+  (def manifest-path () -> str "bench/perf_guard/coverage_manifest.sexp")
+  ;; Live Perf-Guard budgets.
+  (def budgets-path () -> str "bench/perf_guard/budgets.json")
+  ;; Live Perf-Guard workload catalog.
+  (def catalog-path () -> str "tools/scripts/perf_guard/catalog.aln")
+  ;; Recorded suite history.
+  (def history-path () -> str "bench/history/suites_summary.jsonl")
+  ;; Stdlib benchmark rollup.
+  (def rollup-path () -> str "bench/stdlib_summary.json")
+
+  ;; Directories that hold no benchmark suite of their own.
+  (def frozen-infra () -> (list str) (list "history" "perf_guard" "verify"))
+
+  ;; Suites with no live binding yet, reviewed one by one. Shrink only: a new suite needs a real binding.
+  (def frozen-defer () -> (list str)
+    (list "alien_s" "audio" "crypto_proto" "embedded" "otel" "pdf" "pgo" "search" "x509"))
+
+  ;; Suites that need hardware which hosted runners lack. Shrink only: adding one is an engine change under review.
+  (def frozen-hw () -> (list str) (list "ml"))
+
+  ;; Suites whose workload source is an app, a library or a guard kernel outside `bench/<suite>/`, each with the only such
+  ;; binding it may have. Shrink only: a new suite needs a source under its own directory.
+  (def frozen-shared () -> (list Entry)
+    (let ((c (lambda ((nm str) (target str) (src str)) -> Entry (make-entry nm "catalog" target src ""))))
+      (list (c "acr" "runtime.acr_" "bench/perf_guard/actors.aln")
+            (c "audio_rt" "compile.app_audio_opus_wasm32" "examples/audio_rt/studio/opus_audition_wasm.aln")
+            (c "awfy" "runtime.awfy_" "bench/perf_guard/awfy/Queens.aln")
+            (c "browser" "runtime.dom_browser" "bench/perf_guard/browser_rt.aln")
+            (c "crypto" "runtime.hot_sha256" "bench/perf_guard/hot.aln")
+            (c "db_mobile" "compile.app_dbm_" "lib/db_mobile/profile_core_native.aln")
+            (c "games" "compile.app_games_hyperion_wasm32" "examples/games/hyperion_3d/hyperion_3d_wasm.aln")
+            (c "gif_webp" "compile.codec_gif_only_a64" "bench/perf_guard/codecs/gif_only.aln")
+            (c "media" "runtime.dom_jpeg" "bench/perf_guard/domain.aln")
+            (c "ml_mobile" "compile.app_ml_mobile_x64" "lib/ml_mobile/kernels_q8.aln")
+            (c "playground" "size.app_alienpic_backend_wasm32" "examples/alienpic/playground/backend_wasm.aln")
+            (c "scicomp" "runtime.dom_scicomp" "bench/perf_guard/scicomp.aln")
+            (c "touch" "compile.app_alienpic_touch_" "examples/alienpic/mvc/touch_app.aln")
+            (c "web" "compile.app_web_starter_" "examples/web/starter_api.aln"))))
+
+  ;; History rows that sum up several suites or belong to another one. A directory of that name cannot claim them.
+  (def- aggregate-rows () -> (list str) (list "aarch64_multicore" "aarch64_multicore_suite" "stdlib"))
+
+  ;; The geometric means that history rows record. A name is listed in full, so a count or a note is never taken for one.
+  (def- geomean-keys () -> (list str)
+    (list "awfy_geomean_vs_clang" "awfy_geomean_vs_gcc" "awfy_geomean_vs_rattle" "awfy_geomean_vs_rust" "geomean_scale_4" "geomean_scale_8"
+          "geomean_vs_best_native" "geomean_vs_bun" "geomean_vs_c" "geomean_vs_clang" "geomean_vs_cpp" "geomean_vs_go" "geomean_vs_node"
+          "geomean_vs_ocaml" "geomean_vs_python" "geomean_vs_rust"))
+
+  ;; Unit endings of a measured value in a history row, such as `ring_ns`, `http_ka_rps` or `t8_ms`.
+  (def- unit-endings () -> (list str)
+    (list "_ns" "_us" "_ms" "_s" "_rps" "_per_s" "_mbps" "_gbps" "_kb" "_bytes" "_kb_per_actor"))
+
+  ;; Hardware tags a `hw-profile` entry may use.
+  (def- hw-tags () -> (list str)
+    (list "requires-gpu" "requires-aarch64-hw" "requires-kvm" "requires-device" "requires-macos"))
+
+  ;; ===========================================================================
+  ;; Small helpers
+  ;; ===========================================================================
+
+  ;; True when `s0` starts with `pre`.
+  (def- starts-p ((s0 str) (pre str)) -> bool (string-eq-at s0 0 pre))
+
+  ;; True when `s0` ends with `suf`.
+  (def- ends-p ((s0 str) (suf str)) -> bool
+    (and (fx>= (len s0) (len suf)) (string-eq-at s0 (fx- (len s0) (len suf)) suf)))
+
+  ;; True when `s0` contains `needle`.
+  (def- has-str-p ((s0 str) (needle str)) -> bool (fx>= (string-find s0 needle 0) 0))
+
+  ;; Non-empty pieces of `txt[i..]` between bytes equal to `sep`, prepended to `acc` in reverse.
+  (def- split-loop ((txt str) (sep i64) (i i64) (acc (list str))) -> (list str)
+    (let* ((n (len txt)) (j0 (if (fx< i n) (bytes-find-byte txt i sep) -1)) (j (if (fx< j0 0) n j0)))
+      (if (fx>= i n) (reverse acc) (split-loop txt sep (fx+ j 1) (if (fx= j i) acc (cons (sub txt i j) acc))))))
+
+  ;; Non-empty pieces of `txt` between bytes equal to `sep`.
+  (def split-on ((txt str) (sep i64)) -> (list str) (split-loop txt sep 0 nil))
+
+  ;; Membership in a string list.
+  (def- in-list-p ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (in-list-p x (cdr xs)))))
+
+  ;; Members of `xs` that are keys of `m`, in order.
+  (def- present-in ((xs (list str)) (m (map str bool))) -> (list str)
+    (cond ((null xs) nil) ((has m (car xs)) (cons (car xs) (present-in (cdr xs) m))) (t (present-in (cdr xs) m))))
+
+  ;; Members of `xs` that are not keys of `m`, in order.
+  (def- missing-from ((xs (list str)) (m (map str bool))) -> (list str)
+    (cond ((null xs) nil) ((has m (car xs)) (missing-from (cdr xs) m)) (t (cons (car xs) (missing-from (cdr xs) m)))))
+
+  ;; Set of the strings in `xs`.
+  (def- to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (to-set (cdr xs) (put m (car xs) t))))
+
+  ;; True when bytes `[i, n)` of `s0` are all lower case letters, digits or underscores.
+  (def- ident-from-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s0 i)))
+        (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)) (ident-from-p s0 (fx+ i 1) n)))))
+
+  ;; True when `s0` is a non-empty lower case identifier.
+  (def- ident-p ((s0 str)) -> bool (and (fx> (len s0) 0) (ident-from-p s0 0 (len s0))))
+
+  ;; Erases the static type at the parser boundary, as `sjson` does for JSON values.
+  (def- (erase a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; True when `xs` is a list written without a dot. The parser turns `(a . b)` into a pair with a tail, and `(a . b c)`
+  ;; into a list that holds the symbol `.`.
+  (def- (undotted-p a) ((xs a)) -> bool
+    (cond ((null xs) t) ((not (pairp xs)) nil)
+          (t (let ((p (erase xs))) (if (and (symbolp (car p)) (equal (str (car p)) ".")) nil (undotted-p (cdr p)))))))
+
+  ;; Typed copy of one parsed form. A dotted list, or any value the manifest grammar has no use for, becomes `Odd`.
+  (def- (to-sx a) ((x a)) -> Sx
+    (cond ((or (null x) (pairp x)) (if (undotted-p x) (Lst (to-sxs x nil)) (Odd))) ((stringp x) (Txt (erase x))) ((symbolp x) (Name (str x)))
+          ((fixnump x) (Num (erase x))) (t (Odd))))
+
+  ;; Typed copies of the forms in list `xs`, after `acc` in reverse.
+  (def- (to-sxs a) ((xs a) (acc (list Sx))) -> (list Sx)
+    (if (null xs) (reverse acc) (let ((p (erase xs))) (to-sxs (cdr p) (cons (to-sx (car p)) acc)))))
+
+  ;; Arguments of a list form headed by symbol `name`, after a leading success flag.
+  (def- form-args ((f Sx) (name str)) -> (pair bool (list Sx))
+    (match f ((Lst (cons (Name n) rest)) (if (equal n name) (cons t rest) (cons nil nil))) (_ (cons nil nil))))
+
+  ;; Suite directory of a tracked path: `bench/<dir>/...` gives `<dir>`, a file directly under `bench/` gives `""`.
+  (def- path-dir ((p str)) -> str
+    (if (not (starts-p p "bench/")) ""
+      (let ((j (string-find p "/" 6))) (if (fx> j 6) (sub p 6 j) ""))))
+
+  ;; Collects `path-dir` over the paths of `files`, a list of `(mode . path)`.
+  (def- dirs-loop ((files (list (pair str str))) (m (map str bool))) -> (map str bool)
+    (if (null files) m
+      (let ((d (path-dir (cdr (car files))))) (dirs-loop (cdr files) (if (fx= (len d) 0) m (put m d t))))))
+
+  ;; Set of the `bench/<dir>/` names among `files`.
+  (def bench-dirs ((files (list (pair str str)))) -> (map str bool) (dirs-loop files (map)))
+
+  ;; Sorted members of `m` that are not in `known`. Nothing is sorted when there are none.
+  (def- extra-keys ((m (map str bool)) (known (map str bool))) -> (list str)
+    (map-keys (map-fold (lambda ((a (map str bool)) (k str) (_v bool)) -> (map str bool) (if (has known k) a (put a k t))) (map) m)))
+
+  ;; True for the git mode of a tracked regular file.
+  (def- regular-p ((mode str)) -> bool (or (equal mode "100644") (equal mode "100755")))
+
+  ;; Paths of the tracked regular files.
+  (def- regular-files ((files (list (pair str str))) (m (map str bool))) -> (map str bool)
+    (cond ((null files) m) ((regular-p (car (car files))) (regular-files (cdr files) (put m (cdr (car files)) t)))
+          (t (regular-files (cdr files) m))))
+
+  ;; Paths directly under `bench/` that are neither a plain file nor an untracked one: symlinks, submodules and tracked
+  ;; files whose type changed on disk. Such a path could hide a suite directory.
+  (def- odd-links ((files (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null files) (reverse acc)
+      (let* ((mode (car (car files))) (p (cdr (car files))))
+        (odd-links (cdr files)
+          (if (and (starts-p p "bench/") (fx< (string-find p "/" 6) 0) (not (regular-p mode)) (not (equal mode "untracked"))) (cons p acc) acc)))))
+
+  ;; ===========================================================================
+  ;; Manifest parser
+  ;; ===========================================================================
+
+  ;; One suite binding from its arguments, as `(cons "" entry)`, or `(cons error entry)` when their shape is wrong.
+  (def- parse-binding ((nm str) (kind str) (args (list Sx))) -> (pair str Entry)
+    (let* ((none (make-entry "" "" "" "" ""))
+           (bad (lambda ((want str)) -> (pair str Entry) (cons (cat nm ": expected (\"" nm "\" " want ")") none))))
+      (cond
+        ((equal kind "stdlib-rollup") (if (null args) (cons "" (make-entry nm kind nm "" "")) (bad "stdlib-rollup")))
+        ((equal kind "history")
+         (match args ((cons (Txt h) nil) (cons "" (make-entry nm kind h "" ""))) (_ (bad "history \"<suite>\""))))
+        ((equal kind "catalog")
+         (match args ((cons (Txt k) (cons (Txt src) nil)) (cons "" (make-entry nm kind k src "")))
+                     (_ (bad "catalog \"<budget-key>\" \"<workload-source>\""))))
+        ((equal kind "hw-profile")
+         (match args ((cons (Name tag) (cons (Txt r) nil)) (cons "" (make-entry nm kind tag r "")))
+                     ((cons (Name tag) (cons (Txt r) (cons (Txt x) nil))) (cons "" (make-entry nm kind tag r x)))
+                     (_ (bad "hw-profile <tag> \"<reason>\" [\"history:<suite>\"|\"catalog:<budget-key>\"]"))))
+        ((equal kind "tracked-standalone")
+         (match args ((cons (Name "reviewed-defer") (cons (Txt r) nil)) (cons "" (make-entry nm kind "reviewed-defer" r "")))
+                     (_ (bad "tracked-standalone reviewed-defer \"<reason>\""))))
+        (t (cons (cat nm ": unknown kind '" kind "' (catalog, history, stdlib-rollup, hw-profile or tracked-standalone)") none)))))
+
+  ;; One suite form as `(cons "" entry)`, or `(cons error entry)` when its shape is wrong.
+  (def- parse-suite ((f Sx) (prev str)) -> (pair str Entry)
+    (match f
+      ((Lst (cons (Txt nm) (cons (Name kind) args)))
+       (if (ident-p nm) (parse-binding nm kind args) (cons (cat "malformed suite name (want lower case letters, digits and _): " nm) (make-entry "" "" "" "" ""))))
+      (_ (cons (cat "malformed suite entry after \"" prev "\"") (make-entry "" "" "" "" "")))))
+
+  ;; Order error of `nm` after `prev`, or `""`. Strict order also makes a repeated name visible.
+  (def- order-err ((nm str) (prev str)) -> str
+    (cond ((equal nm prev) (cat "duplicate entry: " nm))
+          ((equal nm (car (map-keys (to-set (list prev nm) (map))))) (cat "entries out of order: " nm " after " prev))
+          (t "")))
+
+  ;; Parses suite forms into `#(entries errors)`, both newest first.
+  (def- parse-suites ((xs (list Sx)) (prev str) (es (list Entry)) (errs (list str))) -> (tuple (list Entry) (list str))
+    (if (null xs) (vec es errs)
+      (let* ((r (parse-suite (car xs) prev)) (e (cdr r)) (nm (entry-name e)))
+        (if (fx> (len (car r)) 0) (parse-suites (cdr xs) prev es (cons (car r) errs))
+          (let ((oe (order-err nm prev))) (parse-suites (cdr xs) nm (cons e es) (if (fx= (len oe) 0) errs (cons oe errs))))))))
+
+  ;; Parses infra names into `#(names errors)`, both newest first.
+  (def- parse-infra ((xs (list Sx)) (prev str) (ns (list str)) (errs (list str))) -> (tuple (list str) (list str))
+    (if (null xs) (vec ns errs)
+      (match (car xs)
+        ((Txt nm)
+         (let ((oe (if (ident-p nm) (order-err nm prev) (cat "malformed name: " nm))))
+           (parse-infra (cdr xs) nm (cons nm ns) (if (fx= (len oe) 0) errs (cons (cat "infra: " oe) errs)))))
+        (_ (parse-infra (cdr xs) prev ns (cons "infra: expected quoted directory names" errs))))))
+
+  ;; Parses the manifest text into `#(infra-names entries errors)`, each in file order.
+  (def parse-manifest ((text str)) -> (tuple (list str) (list Entry) (list str))
+    (let ((pr (try-parse-lisp text)) (want "expected one (perf-guard-coverage (version 1) (infra ...) (suites ...)) form"))
+      (if (not (eq (at pr 0) 'ok)) (vec nil nil (list "cannot parse as S-expressions"))
+        (match (to-sxs (at pr 1) nil)
+          ((cons (Lst (cons (Name "perf-guard-coverage") (cons v (cons inf (cons su nil))))) nil)
+           (let* ((va (form-args v "version")) (ia (form-args inf "infra")) (sa (form-args su "suites"))
+                  (v1 (match (cdr va) ((cons (Num n) nil) (fx= n 1)) (_ nil))))
+             (if (not (and v1 (car ia) (car sa))) (vec nil nil (list want))
+               (let* ((a (parse-infra (cdr ia) "" nil nil)) (b (parse-suites (cdr sa) "" nil nil)))
+                 (vec (reverse (at a 0)) (reverse (at b 0)) (append (reverse (at a 1)) (reverse (at b 1))))))))
+          (_ (vec nil nil (list want)))))))
+
+  ;; ===========================================================================
+  ;; Live sources
+  ;; ===========================================================================
+
+  ;; True for a value that perf_guard_verdict.aln accepts as a budget: an integer from 0 to 10^15.
+  (def- (budget-p v) ((x v)) -> bool (and (fixnump x) (fx>= (erase x) 0) (fx<= (erase x) 1000000000000000)))
+
+  ;; Adds the keys of JSON object `m` that hold a valid budget to `acc`.
+  (def- (add-nums v) ((m (map str v)) (acc (map str bool))) -> (map str bool)
+    (map-fold (lambda ((a (map str bool)) (k str) (x v)) -> (map str bool) (if (budget-p x) (put a k t) a)) acc m))
+
+  ;; Adds the budgeted metrics of host profiles `[i, n)`.
+  (def- (add-profiles v) ((ps (vec v)) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
+    (if (fx>= i n) acc (add-profiles ps (fx+ i 1) n (add-nums (js/jget-map (at ps i) "metrics" (map)) acc))))
+
+  ;; Keys of `budgets.json` that hold a valid budget, from `sizes` and all host profiles. Empty on malformed input.
+  (def numeric-budgets ((text str)) -> (map str bool)
+    (let ((d (js/decode text)))
+      (if (or (not (eq (car d) 'ok)) (not (mapp (cdr d)))) (map)
+        (let ((ps (js/jget-vec (cdr d) "profiles" (vec))))
+          (add-profiles ps 0 (len ps) (add-nums (js/jget-map (cdr d) "sizes" (map)) (map)))))))
+
+  ;; True for a JSON number above zero.
+  (def- (pos-num-p v) ((x v)) -> bool (cond ((f64p x) (f64> (erase x) 0.0)) ((numberp x) (> (erase x) 0)) (t nil)))
+
+  ;; True when `s0` ends in one of `ends`.
+  (def- ends-in-p ((s0 str) (ends (list str))) -> bool
+    (cond ((null ends) nil) ((ends-p s0 (car ends)) t) (t (ends-in-p s0 (cdr ends)))))
+
+  ;; True when `k` names a measured value and `x` is a number above zero.
+  (def- (measure-p v) ((k str) (x v)) -> bool (and (pos-num-p x) (ends-in-p k (unit-endings))))
+
+  ;; True when `m` holds a measured value.
+  (def- (some-measure-p v) ((m (map str v))) -> bool
+    (map-fold (lambda ((r bool) (k str) (x v)) -> bool (or r (measure-p k x))) nil m))
+
+  ;; True when `m` names at least one workload and each is a measured value or an object that holds one.
+  (def- (all-timed-p v) ((m (map str v))) -> bool
+    (and (fx> (map-len m) 0)
+         (map-fold (lambda ((r bool) (k str) (x v)) -> bool (and r (or (measure-p k x) (and (mapp x) (some-measure-p (erase x)))))) t m)))
+
+  ;; True when `m` has one of the geometric means `ks`, above zero.
+  (def- (geomean-p v) ((m (map str v)) (ks (list str))) -> bool
+    (cond ((null ks) nil) ((and (has m (car ks)) (pos-num-p (get m (car ks)))) t) (t (geomean-p m (cdr ks)))))
+
+  ;; True when bytes `[i, n)` of `s0` are lower case hexadecimal digits.
+  (def- hex-from-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s0 i))) (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (hex-from-p s0 (fx+ i 1) n)))))
+
+  ;; True when history row `row` records a measurement: a commit id with measured workloads or a geometric mean. Counts
+  ;; such as `schema`, `total` or `wins` do not measure anything.
+  (def- (measured-row-p v) ((row (map str v))) -> bool
+    (let ((sha (js/jget-str row "sha" "")))
+      (and (fx>= (len sha) 7) (hex-from-p sha 0 (len sha)) (or (all-timed-p (js/jget-map row "workloads" (map))) (geomean-p row (geomean-keys))))))
+
+  ;; Collects measured suite names over JSONL lines, or gives an empty set as soon as one line is malformed.
+  (def- history-loop ((ls (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null ls) acc
+      (let* ((d (js/decode (car ls))) (ok (and (eq (car d) 'ok) (mapp (cdr d)))) (nm (if ok (js/jget-str (cdr d) "suite" "") "")))
+        (if (or (fx= (len nm) 0) (not (equal (js/jget-str (cdr d) "kind" "") "suites_summary"))) (map)
+          (history-loop (cdr ls) (if (measured-row-p (erase (cdr d))) (put acc nm t) acc))))))
+
+  ;; Suites with a measured row in `suites_summary.jsonl`. Empty on malformed input.
+  (def history-suites ((text str)) -> (map str bool) (history-loop (split-on text 10) (map)))
+
+  ;; String elements of JSON array `[i, n)`.
+  (def- (vec-strs v) ((xs (vec v)) (i i64) (n i64) (m (map str bool))) -> (map str bool)
+    (if (fx>= i n) m (vec-strs xs (fx+ i 1) n (let ((x (at xs i))) (if (stringp x) (put m (erase x) t) m)))))
+
+  ;; True when `x` is an integer of at least 1, of any size.
+  (def- (count-p v) ((x v)) -> bool (and (numberp x) (>= (erase x) 1)))
+
+  ;; Members of `m` that are objects with a `workloads` count of at least 1 and are not in `skip`.
+  (def- (rollup-loop v) ((m (map str v)) (skip (map str bool))) -> (map str bool)
+    (map-fold (lambda ((a (map str bool)) (k str) (x v)) -> (map str bool)
+                (if (and (mapp x) (not (has skip k)) (count-p (js/jget-int x "workloads" 0))) (put a k t) a))
+              (map) m))
+
+  ;; Suites measured by the stdlib rollup. A name under `suites_skipped_schema` never counts, even if `per_suite` has it.
+  (def rollup-suites ((text str)) -> (map str bool)
+    (let ((d (js/decode text)))
+      (if (not (eq (car d) 'ok)) (map)
+        (let ((sk (js/jget-vec (cdr d) "suites_skipped_schema" (vec))))
+          (rollup-loop (js/jget-map (cdr d) "per_suite" (map)) (vec-strs sk 0 (len sk) (map)))))))
+
+  ;; ===========================================================================
+  ;; Workload catalog reader
+  ;; ===========================================================================
+
+  ;; A catalog table: its definition, the element of a row to read and the number of elements that check_perf_guard.aln
+  ;; needs in each row. It stops with an error on a shorter one.
+  (struct Table (name str) (slot i64) (width i64))
+
+  ;; What a walk over catalog expressions has read: `vals` maps each row id to a string, `done` each definition entered to
+  ;; whether its body is finished, and `bad` says what could not be read, or is `""`.
+  (struct Rows (vals (map str str)) (done (map str bool)) (bad str))
+
+  ;; Deepest nesting of catalog expressions that the reader follows.
+  (def- max-depth () -> i64 40)
+
+  ;; Element `i >= 0` of `xs`, or `Odd` past the end.
+  (def- sx-at ((xs (list Sx)) (i i64)) -> Sx
+    (cond ((null xs) (Odd)) ((fx= i 0) (car xs)) (t (sx-at (cdr xs) (fx- i 1)))))
+
+  ;; Last element of `xs`, or `Odd` when it is empty.
+  (def- sx-last ((xs (list Sx))) -> Sx (cond ((null xs) (Odd)) ((null (cdr xs)) (car xs)) (t (sx-last (cdr xs)))))
+
+  ;; String value of a literal or of a variable bound to one in `env`, or `""`.
+  (def- sx-str ((x Sx) (env (map str str))) -> str
+    (match x ((Txt v) v) ((Name v) (if (has env v) (get env v) "")) (_ "")))
+
+  ;; Adds the string bindings of a `let`, plain `(v "x")` or typed `((v str) "x")`, to `env`. Values are read in `outer`, or
+  ;; for a sequential `let*` in the environment so far. A value that is not a string hides an outer one of the same name.
+  (def- bind-strs ((bs (list Sx)) (outer (map str str)) (seq bool) (env (map str str))) -> (map str str)
+    (if (null bs) env
+      (let ((bind1 (lambda ((v str) (rest (list Sx))) -> (map str str) (put env v (sx-str (sx-at rest 0) (if seq env outer))))))
+        (bind-strs (cdr bs) outer seq
+          (match (car bs) ((Lst (cons (Name v) rest)) (bind1 v rest)) ((Lst (cons (Lst (cons (Name v) _)) rest)) (bind1 v rest)) (_ env))))))
+
+  ;; Name and zero-argument body of the definition `head rest`, or an `Odd` body when it has parameters or type variables.
+  (def- def-parts ((head Sx) (rest (list Sx))) -> (pair str Sx)
+    (match head
+      ((Name nm) (cons nm (match rest ((cons (Lst nil) body) (sx-last body)) (_ (Odd)))))
+      ((Lst (cons (Name nm) _)) (cons nm (Odd)))
+      (_ (cons "" (Odd)))))
+
+  ;; Bodies of the definitions of a parsed module, by name, and why the module cannot be read, or `""`. Its top level may
+  ;; hold only `def`, `def-`, `export` and `(import m :as a)`. Any other form could give a row form or a definition
+  ;; another meaning, and so could a second definition of a name or one named like a row form.
+  (def- module-defs ((items (list Sx)) (m (map str Sx))) -> (pair str (map str Sx))
+    (if (null items) (cons "" m)
+      (match (car items)
+        ((Lst (cons (Name "export") _)) (module-defs (cdr items) m))
+        ((Lst (cons (Name "import") (cons (Name _) (cons (Name ":as") (cons (Name _) nil))))) (module-defs (cdr items) m))
+        ((Lst (cons (Name "import") _)) (cons "an import that is not `(import m :as a)`" m))
+        ((Lst (cons (Name d) (cons head rest)))
+         (let* ((p (def-parts head rest)) (nm (car p)))
+           (cond ((not (in-list-p d (list "def" "def-"))) (cons (cat "a top-level `" d "`") m))
+                 ((in-list-p nm (list "" "vec" "list" "append" "cons" "let" "let*")) (cons (cat "it redefines `" nm "`") m))
+                 ((has m nm) (cons (cat "it defines `" nm "` twice") m))
+                 (t (module-defs (cdr items) (put m nm (cdr p)))))))
+        (_ (cons "a top-level form that is not a definition" m)))))
+
+  ;; `r` with `why` as the reason that the catalog cannot be read, unless it has one already.
+  (def- unread ((r Rows) (why str)) -> Rows (if (fx= (len (rows-bad r)) 0) (make-rows (rows-vals r) (rows-done r) why) r))
+
+  ;; Longest workload id, in bytes. Every underscore prefix of an id is indexed, so the cap keeps that linear. The longest
+  ;; real id has 27 bytes.
+  (def- max-id-len () -> i64 128)
+
+  ;; Longest source path, in bytes. A path bound once can stand in many rows, so the cap keeps reading them linear. The
+  ;; longest path in the repository has 111 bytes.
+  (def- max-path-len () -> i64 255)
+
+  ;; Adds row `id -> v0`. An id keeps the value `""` for good once a row for it has no readable value, or two rows disagree.
+  (def- add-row ((r Rows) (id str) (v0 str)) -> Rows
+    (let ((m (rows-vals r)) (v (if (fx> (len v0) (max-path-len)) "" v0)))
+      (cond ((fx= (len id) 0) (unread r "a row whose first element is not a plain string"))
+            ((fx> (len id) (max-id-len)) (unread r (cat "a row id of more than " (str (max-id-len)) " bytes")))
+            (t (make-rows (put m id (if (and (has m id) (not (equal (get m id) v))) "" v)) (rows-done r) (rows-bad r))))))
+
+  ;; Table of the reuse slot of `runtime-builds`: the compile whose output is run instead of the binary's own.
+  (def- reuse-table () -> Table (make-table "runtime-builds" 4 5))
+
+  ;; Value that table `tb` reads from a row, or `""`. The reuse slot reads as `none` for `""` or `nil` and as `=<id>` for an
+  ;; id, so that no id can pass for `none`. An id that cannot be read gives `=`, which names no compile.
+  (def- row-val ((args (list Sx)) (tb Table) (env (map str str))) -> str
+    (let* ((x (sx-at args (table-slot tb))) (v (sx-str x env)))
+      (if (not (fx= (table-slot tb) (table-slot (reuse-table)))) v
+        (match x ((Txt "") "none") ((Lst nil) "none") (_ (cat "=" v))))))
+
+  ;; Adds the row with elements `args` to `r`.
+  (def- read-vec ((args (list Sx)) (env (map str str)) (tb Table) (r Rows)) -> Rows
+    (if (fx< (length args) (table-width tb)) (unread r (cat "a row of `" (table-name tb) "` with fewer than " (str (table-width tb)) " elements"))
+      (add-row r (sx-str (sx-at args 0) env) (row-val args tb env))))
+
+  ;; Reads the rows `(vec "<id>" ...)` that expression `e` evaluates to, each mapped to the element that table `tb` reads. With `one`,
+  ;; `e` must be a single row: a `vec`, or a `let` or `let*` around one. Otherwise it must be a list of rows: `nil`, `list`
+  ;; of rows, `append` of lists, `cons` of a row and a list, a `let` or `let*` around a list, or a call of a zero-argument
+  ;; definition in `defs`. Anything else, such as a conditional, a variable, a local function, a call with arguments or a
+  ;; list where a row belongs, could change the rows unseen, so it makes the whole catalog unreadable.
+  (def- read-rows ((e Sx) (one bool) (env (map str str)) (defs (map str Sx)) (tb Table) (depth i64) (r Rows)) -> Rows
+    (match e
+      ((Lst nil) (if one (unread r "`nil` in place of a row") r))
+      ((Lst (cons (Name f) args))
+       (cond
+         ((fx> depth (max-depth)) (unread r (cat "nesting deeper than " (str (max-depth)))))
+         ((has env f) (unread r (cat "a call of local `" f "` in place of rows")))
+         ((or (equal f "let") (equal f "let*"))
+          (match args ((cons (Lst bs) body) (read-rows (sx-last body) one (bind-strs bs env (equal f "let*") env) defs tb (fx+ depth 1) r))
+                      (_ (unread r "a malformed let"))))
+         ((equal f "vec") (if one (read-vec args env tb r) (unread r "a row in place of a list of rows")))
+         (one (unread r (cat "a call of `" f "` in place of a row")))
+         ((equal f "list") (read-all args t env defs tb (fx+ depth 1) r))
+         ((equal f "append") (read-all args nil env defs tb (fx+ depth 1) r))
+         ((equal f "cons")
+          (match args ((cons a (cons b nil)) (read-rows b nil env defs tb (fx+ depth 1) (read-rows a t env defs tb (fx+ depth 1) r)))
+                      (_ (unread r "a `cons` without two arguments"))))
+         ((and (null args) (has defs f)) (read-call f defs tb depth r))
+         (t (unread r (cat "a call of `" f "` in place of rows")))))
+      ((Name v) (unread r (cat "variable `" v "` in place of rows")))
+      (_ (unread r "a value in place of rows"))))
+
+  ;; Reads the rows of definition `f` on its first call only, since every call gives the same ones. A call from inside its
+  ;; own body never ends, so it is unreadable.
+  (def- read-call ((f str) (defs (map str Sx)) (tb Table) (depth i64) (r Rows)) -> Rows
+    (let ((done (rows-done r)))
+      (if (has done f) (if (get done f) r (unread r (cat "a recursive call of `" f "`")))
+        (let ((b (read-rows (get defs f) nil (map) defs tb (fx+ depth 1) (make-rows (rows-vals r) (put done f nil) (rows-bad r)))))
+          (make-rows (rows-vals b) (put (rows-done b) f t) (rows-bad b))))))
+
+  ;; Folds `read-rows` over expressions, each a single row with `one`, or else a list of rows.
+  (def- read-all ((es (list Sx)) (one bool) (env (map str str)) (defs (map str Sx)) (tb Table) (depth i64) (r Rows)) -> Rows
+    (if (null es) r (read-all (cdr es) one env defs tb depth (read-rows (car es) one env defs tb depth r))))
+
+  ;; Adds the rows of table `tb` to `r`, or nothing when the catalog does not define it. Tables that differ in slot or width
+  ;; must not share `done`, since a definition common to both has to be read for each.
+  (def- read-table ((tb Table) (defs (map str Sx)) (r Rows)) -> Rows
+    (if (has defs (table-name tb)) (read-call (table-name tb) defs tb 0 r) r))
+
+  ;; True for a binary name that check_perf_guard.aln does not look up in `runtime-builds`: repository tools and C hosts.
+  (def- reserved-bin-p ((bin str)) -> bool (or (starts-p bin "tool:") (equal bin "lib_trim_host") (equal bin "lib_rss_host")))
+
+  ;; Source that binary `bin` is really built from, or `""`. When its build row reuses the output of a compile, that
+  ;; compile must have the same source.
+  (def- bin-source ((bin str) (builds (map str str)) (reuse (map str str)) (compiled (map str str))) -> str
+    (if (or (fx= (len bin) 0) (reserved-bin-p bin) (not (has builds bin))) ""
+      (let* ((src (get builds bin)) (v (get reuse bin)) (id (if (starts-p v "=") (sub v 1 (len v)) "")))
+        (if (or (equal v "none") (and (has compiled id) (equal (get compiled id) src))) src ""))))
+
+  ;; Replaces each binary name of `runs` with its source.
+  (def- join-builds ((runs (map str str)) (builds (map str str)) (reuse (map str str)) (compiled (map str str))) -> (map str str)
+    (map-fold (lambda ((a (map str str)) (id str) (bin str)) -> (map str str) (put a id (bin-source bin builds reuse compiled))) (map) runs))
+
+  ;; Sources of the catalog workloads as `#(compiled run unreadable)`. The maps go from workload id to `.aln` path: compiled
+  ;; workloads give `compile.*` and `size.*` budgets, run workloads give `runtime.*`. `unreadable` says what the reader
+  ;; could not follow, or is `""`.
+  (def catalog-sources ((text str)) -> (tuple (map str str) (map str str) str)
+    (let ((pr (try-parse-lisp text)))
+      (match (if (eq (at pr 0) 'ok) (to-sxs (at pr 1) nil) nil)
+        ((cons (Lst (cons (Name "module") (cons _ items))) nil)
+         (let* ((md (module-defs items (map))) (defs (cdr md)) (next (lambda ((r Rows)) -> Rows (make-rows (map) (map) (rows-bad r))))
+                (co (read-table (make-table "compile-catalog" 2 7) defs (make-rows (map) (map) (car md))))
+                (ru (read-table (make-table "cachegrind-runs" 2 4) defs (read-table (make-table "runtime-catalog" 2 4) defs (next co))))
+                (bu (read-table (make-table "runtime-builds" 1 5) defs (next ru))) (re (read-table (reuse-table) defs (next bu)))
+                (all (read-table (make-table "devloop-runs" 3 7) defs (make-rows (rows-vals co) (map) (rows-bad re)))))
+           (vec (rows-vals all) (join-builds (rows-vals ru) (rows-vals bu) (rows-vals re) (rows-vals co)) (rows-bad all))))
+        (_ (vec (map) (map) "")))))
+
+  ;; ===========================================================================
+  ;; Binding checks
+  ;; ===========================================================================
+
+  ;; The live facts every binding is checked against, indexed once per check. `targets` maps each budget target that some
+  ;; numeric budget satisfies to whether its source can be read, and each `<target> <source number>` pair to true. `srcs`
+  ;; numbers the catalog sources, `built` holds the suites with a source under `bench/<suite>/` in the catalog, and
+  ;; `cat-err` says why the catalog cannot be used, or is `""`.
+  (struct Live (regular (map str bool)) (srcs (map str str)) (targets (map str bool)) (built (map str bool)) (cat-err str) (history (map str bool)) (rollup (map str bool)))
+
+  ;; What the catalog entries checked so far use, each with the suite that uses it: sources, id prefixes given as a
+  ;; target, and every id or id prefix that a target reaches.
+  (struct Seen (srcs (map str str)) (prefixes (map str str)) (reached (map str str)))
+
+  ;; Splits `family.id` or `family.id.field` into `#(family id field)`, with `""` for a missing part.
+  (def- key-parts ((key str)) -> (tuple str str str)
+    (let* ((n (len key)) (a (string-find key "." 0)) (b (if (fx< a 0) -1 (string-find key "." (fx+ a 1)))))
+      (cond ((fx< a 0) (vec "" "" "")) ((fx< b 0) (vec (sub key 0 a) (sub key (fx+ a 1) n) ""))
+            (t (vec (sub key 0 a) (sub key (fx+ a 1) b) (sub key (fx+ b 1) n))))))
+
+  ;; End of the shortest prefix of `id` that ends in an underscore past byte `i`, or -1.
+  (def- next-prefix ((id str) (i i64)) -> i64 (let ((j (string-find id "_" i))) (if (fx< j 0) -1 (fx+ j 1))))
+
+  ;; True when `family` is one that catalog workloads are budgeted under.
+  (def- family-p ((family str)) -> bool (in-list-p family (list "runtime" "compile" "size")))
+
+  ;; True when `target` is `runtime`, `compile` or `size` and a workload id or id prefix of at most `max-id-len` bytes.
+  (def- target-ok-p ((target str)) -> bool
+    (let ((k (key-parts target)))
+      (and (family-p (at k 0)) (fx<= (len (at k 1)) (max-id-len)) (ident-p (at k 1)) (not (equal (at k 1) "_")) (fx= (len (at k 2)) 0))))
+
+  ;; Numbers the sources in `m`, after those in `nums`. An index entry can then name a source in a few bytes.
+  (def- number-srcs ((m (map str str)) (nums (map str str))) -> (map str str)
+    (map-fold (lambda ((a (map str str)) (_k str) (src str)) -> (map str str)
+                (if (or (fx= (len src) 0) (has a src)) a (put a src (str (map-len a)))))
+              nums m))
+
+  ;; Adds one target of a workload with source number `num`, or `""` for an unknown source, to the target index.
+  (def- add-target ((m (map str bool)) (target str) (num str)) -> (map str bool)
+    (let ((known (fx> (len num) 0)))
+      (put (if known (put m (cat target " " num) t) m) target (or known (and (has m target) (get m target))))))
+
+  ;; Adds the target of workload `id` and one target per underscore prefix of it, from byte `i` on.
+  (def- add-targets ((m (map str bool)) (fam str) (id str) (num str) (i i64)) -> (map str bool)
+    (let ((j (next-prefix id i)))
+      (if (fx< j 0) (add-target m (cat fam "." id) num) (add-targets (add-target m (cat fam "." (sub id 0 j)) num) fam id num j))))
+
+  ;; Number of source `src`, or `""` when the catalog does not build it.
+  (def- src-num ((src str) (nums (map str str))) -> str (if (has nums src) (get nums src) ""))
+
+  ;; Target index of numeric budget keys `keys` over the catalog sources. Line-count budgets measure source size, not a
+  ;; benchmark, so `.loc` keys do not count. Neither do ids that no entry can bind: ones over `max-id-len`, and ones with a
+  ;; space or another odd byte, which could pass for a `<target> <source number>` pair.
+  (def- index-targets ((keys (map str bool)) (compiled (map str str)) (ran (map str str)) (nums (map str str))) -> (map str bool)
+    (map-fold (lambda ((m (map str bool)) (key str) (_v bool)) -> (map str bool)
+                (let* ((k (key-parts key)) (id (at k 1)) (srcs (if (equal (at k 0) "runtime") ran compiled)))
+                  (if (or (not (family-p (at k 0))) (fx> (len id) (max-id-len)) (not (ident-p id)) (fx= (len (at k 2)) 0) (equal (at k 2) "loc")) m
+                    (add-targets m (at k 0) id (if (has srcs id) (src-num (get srcs id) nums) "") 0))))
+              (map) keys))
+
+  ;; Adds the suites that own the sources of `srcs` to `m`.
+  (def- add-built ((srcs (map str str)) (m (map str bool))) -> (map str bool)
+    (map-fold (lambda ((a (map str bool)) (_k str) (v str)) -> (map str bool) (let ((d (path-dir v))) (if (fx= (len d) 0) a (put a d t)))) m srcs))
+
+  ;; Indexes the live sources.
+  (def- index-live ((files (list (pair str str))) (budgets str) (cat-text str) (history str) (rollup str)) -> Live
+    (let* ((cs (catalog-sources cat-text)) (co (at cs 0)) (ra (at cs 1)) (nums (number-srcs ra (number-srcs co (map)))))
+      (make-live (regular-files files (map)) nums (index-targets (numeric-budgets budgets) co ra nums) (add-built ra (add-built co (map)))
+                 (cond ((fx> (len (at cs 2)) 0) (cat (catalog-path) " cannot be read: " (at cs 2)))
+                       ((or (fx= (map-len co) 0) (fx= (map-len ra) 0)) (cat "no workloads read from " (catalog-path)))
+                       (t ""))
+                 (history-suites history) (rollup-suites rollup))))
+
+  ;; Error of a budget target against the live budgets and the parsed catalog, or `""`.
+  (def- target-err ((target str) (lv Live)) -> str
+    (cond
+      ((not (target-ok-p target)) (cat "bad budget key '" target "' (want runtime|compile|size.<id>, or .<id-prefix>_)"))
+      ((not (has (live-targets lv) target)) (cat "no numeric budget in " (budgets-path) " matches '" target "'"))
+      ((not (get (live-targets lv) target)) (cat "no workload in " (catalog-path) " produces '" target "'"))
+      (t "")))
+
+  ;; True when `src` is under the directory of suite `nm`.
+  (def- own-source-p ((nm str) (src str)) -> bool (starts-p src (cat "bench/" nm "/")))
+
+  ;; The frozen shared-source binding of `nm` among `es` as `(cons t entry)`, or `(cons nil _)`.
+  (def- shared-binding ((nm str) (es (list Entry))) -> (pair bool Entry)
+    (cond ((null es) (cons nil (make-entry "" "" "" "" ""))) ((equal (entry-name (car es)) nm) (cons t (car es)))
+          (t (shared-binding nm (cdr es)))))
+
+  ;; Error when the source of catalog entry `e` is neither its own nor its frozen shared binding, or `""`.
+  (def- place-err ((e Entry)) -> str
+    (let* ((nm (entry-name e)) (b (shared-binding nm (frozen-shared))) (f (cdr b)))
+      (cond
+        ((own-source-p nm (entry-aux e)) "")
+        ((not (car b)) (cat "workload source must be under bench/" nm "/: " (entry-aux e)))
+        ((and (equal (entry-target e) (entry-target f)) (equal (entry-aux e) (entry-aux f))) "")
+        (t (cat "reviewed shared binding is '" (entry-target f) "' from " (entry-aux f) "; any other source must be under bench/" nm "/")))))
+
+  ;; Error of a `catalog` entry, or `""`.
+  (def- catalog-err ((e Entry) (lv Live)) -> str
+    (let* ((src (entry-aux e)) (target (entry-target e)) (te (target-err target lv)))
+      (cond
+        ((fx> (len te) 0) te)
+        ((not (has (live-regular lv) src)) (cat "workload source is not a tracked regular file: " src))
+        ((not (has (live-targets lv) (cat target " " (src-num src (live-srcs lv))))) (cat "no workload of '" target "' is built from " src " in " (catalog-path)))
+        (t (place-err e)))))
+
+  ;; Error of an optional `hw-profile` cross-reference, or `""`.
+  (def- xref-err ((x str) (lv Live)) -> str
+    (cond
+      ((fx= (len x) 0) "")
+      ((starts-p x "history:")
+       (if (has (live-history lv) (sub x 8 (len x))) "" (cat "cross-reference not in " (history-path) ": " x)))
+      ((starts-p x "catalog:") (target-err (sub x 8 (len x)) lv))
+      (t (cat "cross-reference must start with history: or catalog: " x))))
+
+  ;; Names the stronger live source that a weaker binding of `e` leaves unused, or `""`. The order is `catalog`, then
+  ;; `history` and `stdlib-rollup`, then `hw-profile` and `tracked-standalone`.
+  (def- stronger-err ((e Entry) (lv Live)) -> str
+    (let ((nm (entry-name e)) (kind (entry-kind e)))
+      (cond
+        ((equal kind "catalog") "")
+        ((car (shared-binding nm (frozen-shared))) (cat "use catalog: " nm " is a frozen shared-source suite"))
+        ((has (live-built lv) nm) (cat "use catalog: " (catalog-path) " already builds bench/" nm "/"))
+        ((in-list-p kind (list "history" "stdlib-rollup")) "")
+        ((has (live-history lv) nm) (cat "use history: " (history-path) " already records " nm))
+        ((has (live-rollup lv) nm) (cat "use stdlib-rollup: " (rollup-path) " already measures " nm))
+        (t ""))))
+
+  ;; Counts bytes of `r[i..n)` other than a space, or gives -1 when one is not printable ASCII.
+  (def- ink ((r str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((b (byte r i))) (if (or (fx< b 32) (fx> b 126)) -1 (ink r (fx+ i 1) n (if (fx= b 32) acc (fx+ acc 1)))))))
+
+  ;; True when reason `r` is printable ASCII with at least 20 characters besides spaces and no space at either end.
+  (def- reason-ok-p ((r str)) -> bool
+    (let ((n (len r))) (and (fx>= (ink r 0 n 0) 20) (not (fx= (byte r 0) 32)) (not (fx= (byte r (fx- n 1)) 32)))))
+
+  ;; Error of an `hw-profile` entry with a valid reason, or `""`.
+  (def- hw-err ((e Entry) (lv Live)) -> str
+    (cond
+      ((not (in-list-p (entry-target e) (hw-tags)))
+       (cat "unknown hardware tag '" (entry-target e) "' (want " (string-join (hw-tags) ", ") ")"))
+      ((not (in-list-p (entry-name e) (frozen-hw))) "not a reviewed hardware suite; bind it to catalog, history or stdlib-rollup")
+      (t (xref-err (entry-xref e) lv))))
+
+  ;; Error of one suite entry against every live source, or `""`.
+  (def- entry-err ((e Entry) (lv Live)) -> str
+    (let ((kind (entry-kind e)) (nm (entry-name e)) (se (stronger-err e lv)))
+      (cond
+        ((fx> (len se) 0) se)
+        ((equal kind "catalog") (catalog-err e lv))
+        ((equal kind "history")
+         (cond ((not (equal (entry-target e) nm)) (cat "history name must equal the suite name, got '" (entry-target e) "'"))
+               ((in-list-p nm (aggregate-rows)) "the history row of this name is not a suite; rename the directory")
+               ((not (has (live-history lv) nm)) (cat "no measured row for this suite in " (history-path)))
+               (t "")))
+        ((equal kind "stdlib-rollup") (if (has (live-rollup lv) nm) "" (cat "not measured under per_suite in " (rollup-path))))
+        ((not (reason-ok-p (entry-aux e))) "reason must be printable ASCII with at least 20 characters besides spaces and no outer spaces")
+        ((equal kind "hw-profile") (hw-err e lv))
+        ((in-list-p nm (frozen-defer)) "")
+        (t "not a reviewed deferral; a new suite needs catalog, history or stdlib-rollup"))))
+
+  ;; Adds `k -> nm` unless `k` is there already.
+  (def- put-new ((m (map str str)) (k str) (nm str)) -> (map str str) (if (has m k) m (put m k nm)))
+
+  ;; Suite of the first key of `m` that is an underscore prefix of `id` past byte `i`, or `""`.
+  (def- prefix-owner ((id str) (i i64) (m (map str str))) -> str
+    (let ((j (next-prefix id i)))
+      (cond ((fx< j 0) "") ((has m (sub id 0 j)) (get m (sub id 0 j))) (t (prefix-owner id j m)))))
+
+  ;; Adds `id` and its underscore prefixes past byte `i` to `m` for suite `nm`.
+  (def- reach ((m (map str str)) (id str) (nm str) (i i64)) -> (map str str)
+    (let ((j (next-prefix id i))) (if (fx< j 0) (put-new m id nm) (reach (put-new m (sub id 0 j) nm) id nm j))))
+
+  ;; Suite that already uses a workload which id or id prefix `id` names, whatever the budget family, or `""`.
+  (def- workload-owner ((id str) (sn Seen)) -> str
+    (if (has (seen-reached sn) id) (get (seen-reached sn) id) (prefix-owner id 0 (seen-prefixes sn))))
+
+  ;; Error when catalog entry `e` shares its source or a workload with an entry in `sn`, or `""`.
+  (def- shared-err ((e Entry) (sn Seen)) -> str
+    (let* ((src (entry-aux e)) (target (entry-target e)) (own (if (target-ok-p target) (workload-owner (at (key-parts target) 1) sn) "")))
+      (cond ((has (seen-srcs sn) src) (cat "shares workload source " src " with " (get (seen-srcs sn) src)))
+            ((fx> (len own) 0) (cat "shares workload '" target "' with " own))
+            (t ""))))
+
+  ;; Adds the source and workloads of catalog entry `e` to `sn`.
+  (def- see ((e Entry) (sn Seen)) -> Seen
+    (let* ((nm (entry-name e)) (id (at (key-parts (entry-target e)) 1)) (srcs (put-new (seen-srcs sn) (entry-aux e) nm)))
+      (if (not (target-ok-p (entry-target e))) (make-seen srcs (seen-prefixes sn) (seen-reached sn))
+        (make-seen srcs (if (ends-p id "_") (put-new (seen-prefixes sn) id nm) (seen-prefixes sn)) (reach (seen-reached sn) id nm 0)))))
+
+  ;; Prefixed errors of all suite entries, newest first. Each catalog entry is compared with the ones before it, `sn`.
+  (def- entries-errs ((es (list Entry)) (lv Live) (sn Seen) (acc (list str))) -> (list str)
+    (if (null es) acc
+      (let* ((e (car es)) (is-cat (equal (entry-kind e) "catalog")) (r (entry-err e lv)) (sh (if is-cat (shared-err e sn) ""))
+             (pre (cat (entry-name e) " (" (entry-kind e) "): ")) (a1 (if (fx= (len r) 0) acc (cons (cat pre r) acc))))
+        (entries-errs (cdr es) lv (if is-cat (see e sn) sn) (if (fx= (len sh) 0) a1 (cons (cat pre sh) a1))))))
+
+  ;; ===========================================================================
+  ;; Whole-tree check
+  ;; ===========================================================================
+
+  ;; Prefixes and suffixes every string in `xs`.
+  (def- wrap-all ((pre str) (xs (list str)) (post str)) -> (list str)
+    (if (null xs) nil (cons (cat pre (car xs) post) (wrap-all pre (cdr xs) post))))
+
+  ;; Names of the entries.
+  (def- entry-names ((es (list Entry))) -> (list str) (if (null es) nil (cons (entry-name (car es)) (entry-names (cdr es)))))
+
+  ;; Names of the entries of kind `kind`.
+  (def- kind-names ((es (list Entry)) (kind str)) -> (list str)
+    (cond ((null es) nil) ((equal (entry-kind (car es)) kind) (cons (entry-name (car es)) (kind-names (cdr es) kind)))
+          (t (kind-names (cdr es) kind))))
+
+  ;; Catalog entries whose budget times a running program rather than its compile or size.
+  (def- count-runtime ((es (list Entry)) (n i64)) -> i64
+    (if (null es) n
+      (count-runtime (cdr es) (if (and (equal (entry-kind (car es)) "catalog") (starts-p (entry-target (car es)) "runtime."))
+                                (fx+ n 1) n))))
+
+  ;; One-line totals by kind.
+  (def- summary ((dirs (map str bool)) (infra (list str)) (es (list Entry))) -> str
+    (let ((c (lambda ((k str)) -> str (cat k "=" (str (length (kind-names es k)))))))
+      (cat (str (map-len dirs)) " bench directories: " (c "catalog") " (" (str (count-runtime es 0)) " runtime), " (c "history") ", "
+           (c "stdlib-rollup") ", " (c "hw-profile") ", " (c "tracked-standalone") ", infra=" (str (length infra)))))
+
+  ;; Names of the catalog entries whose source is not their own.
+  (def- shared-names ((es (list Entry))) -> (list str)
+    (cond ((null es) nil)
+          ((and (equal (entry-kind (car es)) "catalog") (not (own-source-p (entry-name (car es)) (entry-aux (car es)))))
+           (cons (entry-name (car es)) (shared-names (cdr es))))
+          (t (shared-names (cdr es)))))
+
+  ;; Frozen names the manifest no longer uses, so the frozen lists can shrink with it.
+  (def unused-frozen ((es (list Entry))) -> (list str)
+    (append (missing-from (frozen-defer) (to-set (kind-names es "tracked-standalone") (map)))
+            (append (missing-from (frozen-hw) (to-set (kind-names es "hw-profile") (map)))
+                    (missing-from (entry-names (frozen-shared)) (to-set (shared-names es) (map))))))
+
+  ;; Errors of live sources that are not tracked regular files or yield nothing to check against.
+  (def- source-errs ((lv Live)) -> (list str)
+    (append (wrap-all "not a tracked regular file: "
+                      (missing-from (list (manifest-path) (budgets-path) (catalog-path) (history-path) (rollup-path)) (live-regular lv)) "")
+            (append (if (fx= (map-len (live-targets lv)) 0) (list (cat "no numeric budgets read from " (budgets-path))) nil)
+                    (append (if (fx> (len (live-cat-err lv)) 0) (list (live-cat-err lv)) nil)
+                            (append (if (fx= (map-len (live-history lv)) 0) (list (cat "no valid history read from " (history-path))) nil)
+                                    (if (fx= (map-len (live-rollup lv)) 0) (list (cat "no per_suite read from " (rollup-path))) nil))))))
+
+  ;; Checks the manifest against `files`, a list of `(git-mode . path)`, and the live source texts: `#(ok summary errors)`.
+  ;; A manifest that does not parse reports only its own errors, since every later check would repeat them.
+  (def check-coverage ((files (list (pair str str))) (manifest str) (budgets str) (cat-text str) (history str) (rollup str)) -> (tuple bool str (list str))
+    (let* ((dirs (bench-dirs files)) (m (parse-manifest manifest)) (infra (at m 0)) (es (at m 1)) (perrs (at m 2))
+           (names (entry-names es)) (sm (to-set names (map))) (listed (to-set names (to-set infra (map))))
+           (lv (index-live files budgets cat-text history rollup))
+           (errs (if (pairp perrs) (wrap-all "manifest: " perrs "")
+                  (append (if (fx= (map-len dirs) 0) (list "no bench/<dir>/ found") nil)
+                   (append (source-errs lv)
+                    (append (wrap-all "" (odd-links files nil) " is a symlink or submodule, not a benchmark directory")
+                     (append (wrap-all "bench/" (extra-keys dirs listed) "/ has no entry in the coverage manifest")
+                      (append (wrap-all "stale entry: bench/" (missing-from (append infra names) dirs) "/ does not exist")
+                       (append (wrap-all "listed as infra and as a suite: " (present-in infra sm) "")
+                        (append (wrap-all "not a reviewed infra directory: " (missing-from infra (to-set (frozen-infra) (map))) "")
+                                (reverse (entries-errs es lv (make-seen (map) (map) (map)) nil))))))))))))
+      (vec (null errs) (summary dirs infra es) errs)))
+
+  ;; ===========================================================================
+  ;; Self-test
+  ;; ===========================================================================
+
+  ;; Gives every path the mode of a tracked regular file.
+  (def- plain ((ps (list str))) -> (list (pair str str)) (if (null ps) nil (cons (cons "100644" (car ps)) (plain (cdr ps)))))
+
+  ;; Synthetic repository listing.
+  (def- st-files () -> (list (pair str str))
+    (plain (list "bench/README.md" "bench/loose_bench.aln" "bench/ann/b.c" "bench/awfy/c.go" "bench/db/d.aln"
+                 "bench/media/m.c" "bench/ml/a.aln" "bench/perf_guard/awfy/Queens.aln" "bench/perf_guard/awfy/Sieve.aln" "bench/perf_guard/copy_kern.aln" "bench/perf_guard/domain.aln"
+                 "bench/pgo/results.json" "bench/rattle/run.aln" "bench/touch/t.aln" "bench/verify/x.lean"
+                 "examples/alienpic/mvc/touch_app.aln" "lib/other.aln"
+                 (manifest-path) (budgets-path) (catalog-path) (history-path) (rollup-path))))
+
+  ;; Suite entries of the valid synthetic manifest, by name.
+  (def- st-suites () -> (list (pair str str))
+    (list (cons "ann" "(\"ann\" stdlib-rollup)")
+          (cons "awfy" "(\"awfy\" catalog \"runtime.awfy_\" \"bench/perf_guard/awfy/Queens.aln\")")
+          (cons "db" "(\"db\" catalog \"compile.db_x64\" \"bench/db/d.aln\")")
+          (cons "media" "(\"media\" catalog \"runtime.dom_jpeg\" \"bench/perf_guard/domain.aln\")")
+          (cons "ml" "(\"ml\" hw-profile requires-gpu \"Runs on real GPU hardware only\" \"history:aarch64_multicore\")")
+          (cons "pgo" "(\"pgo\" tracked-standalone reviewed-defer \"Compiler probe with no guard workload yet\")")
+          (cons "rattle" "(\"rattle\" history \"rattle\")")
+          (cons "touch" "(\"touch\" catalog \"compile.app_alienpic_touch_\" \"examples/alienpic/mvc/touch_app.aln\")")))
+
+  ;; Joins suite entries, using `form` in place of the entry named `nm`.
+  (def- st-join ((xs (list (pair str str))) (nm str) (form str)) -> str
+    (if (null xs) "" (cat (if (equal (car (car xs)) nm) form (cdr (car xs))) " " (st-join (cdr xs) nm form))))
+
+  ;; Synthetic manifest from an infra section body and a suites section body.
+  (def- st-manifest ((infra str) (suites str)) -> str
+    (cat "(perf-guard-coverage (version 1) (infra " infra ") (suites " suites "))"))
+
+  ;; One `compile.<id>.insns` budget per workload id.
+  (def- st-insns ((ids (list str))) -> str
+    (if (null ids) "" (cat "\"compile." (car ids) ".insns\":4," (st-insns (cdr ids)))))
+
+  ;; Synthetic budgets.
+  (def- st-budgets () -> str
+    (cat "{\"sizes\":{\"size.db_x64.bytes\":1,\"size.lib_ml.loc\":2},\"profiles\":[{\"host\":\"h\",\"metrics\":{"
+         (st-insns (list "db_x64" "fake_x64" "dead_x64" "twice_x64" "hidden_x64" "outer_x64" "seq_x64" "joined_x64"
+                         "app_db_x64" "app_zoo_x64" "zoo_s" "app_alienpic_touch_x64" "db_a" "db_b" "db_c" "db_d" "db_e" "db_f"))
+         "\"runtime.awfy_queens.insns\":3,\"runtime.awfy_sieve.insns\":3,\"runtime.dom_jpeg.insns\":3,\"runtime.copy_concat.insns\":3,\"compile.void_x64.insns\":null}}]}"))
+
+  ;; Synthetic catalog. It reaches its rows through calls, `let`, `let*` and `append`. No source can be read for some ids:
+  ;; `fake_x64` is only in a comment and `dead_x64` in an unused definition, `twice_x64` has two sources,
+  ;; `joined_x64` also has a computed one, and the variable of `hidden_x64` is not a string.
+  ;; A parallel `let` reads `old` outside, so `outer_x64` is built from lib/other.aln. `db_a` to `db_f` have a budget only.
+  (def- st-catalog () -> str
+    (cat "(module perf_guard.catalog\n ;; (vec \"fake_x64\" \"quick\" \"bench/db/d.aln\" \"-O2\" \"x\" \"elf\" nil)\n"
+         "(def compile-catalog () -> (list any) (append (apps) (list (vec \"app_alienpic_touch_x64\" \"full\" \"examples/alienpic/mvc/touch_app.aln\" \"-O2\" \"x\" \"elf\" nil)"
+         " (vec \"app_zoo_x64\" \"full\" \"bench/zoo/z.aln\" \"-O2\" \"x\" \"elf\" nil) (vec \"zoo_s\" \"full\" \"bench/zoo/z.als\" \"-O2\" \"x\" \"elf\" nil))))\n"
+         "(def- apps () -> (list any) (let* ((n 1) (src \"lib/other.aln\") ((src str) \"bench/db/d.aln\") (same src)) (list (vec \"db_x64\" \"full\" src \"-O2\" n \"elf\" nil)"
+         " (vec \"void_x64\" \"full\" src \"-O2\" \"x\" \"elf\" nil) (vec \"app_db_x64\" \"full\" src \"-O2\" \"x\" \"elf\" nil) (vec \"seq_x64\" \"full\" same \"-O2\" \"x\" \"elf\" nil)"
+         " (vec \"twice_x64\" \"full\" src \"-O2\" \"x\" \"elf\" nil) (vec \"twice_x64\" \"full\" \"lib/other.aln\" \"-O2\" \"x\" \"elf\" nil)"
+         " (vec \"joined_x64\" \"full\" (cat \"bench/db\" \"/d.aln\") \"-O2\" \"x\" \"elf\" nil) (vec \"joined_x64\" \"full\" src \"-O2\" \"x\" \"elf\" nil)"
+         " (let ((src n)) (vec \"hidden_x64\" \"full\" src \"-O2\" \"x\" \"elf\" nil))"
+         " (let ((src \"lib/other.aln\")) (let ((src \"bench/db/d.aln\") (old src)) (vec \"outer_x64\" \"full\" old \"-O2\" \"x\" \"elf\" nil))))))\n"
+         "(def- unused () -> (list any) (list (vec \"dead_x64\" \"full\" \"bench/db/d.aln\" \"-O2\" \"x\" \"elf\" nil)))\n"
+         "(def runtime-catalog () -> (list any) (list (vec \"awfy_queens\" \"quick\" \"Queens\" (list \"5\")) (vec \"dom_jpeg\" \"full\" \"domain\" nil)"
+         " (vec \"awfy_sieve\" \"quick\" \"Sieve\" nil) (vec \"copy_concat\" \"quick\" \"copy_kern\" nil)))\n"
+         "(def runtime-builds () -> (list any) (list (vec \"Queens\" \"bench/perf_guard/awfy/Queens.aln\" nil \"elf\" \"\") (vec \"domain\" \"bench/perf_guard/domain.aln\" nil \"elf\" \"\")"
+         " (vec \"Sieve\" \"bench/perf_guard/awfy/Sieve.aln\" nil \"elf\" nil) (vec \"copy_kern\" \"bench/perf_guard/copy_kern.aln\" nil \"elf\" \"\"))))"))
+
+  ;; Synthetic history followed by `extra` lines.
+  (def- st-history ((extra str)) -> str
+    (cat "{\"kind\":\"suites_summary\",\"suite\":\"rattle\",\"sha\":\"ce27fb97cf\",\"awfy_geomean_vs_gcc\":1.2}\n"
+         "{\"kind\":\"suites_summary\",\"suite\":\"stdlib\",\"sha\":\"ce27fb97cf\",\"geomean_vs_c\":2.1}\n"
+         "{\"kind\":\"suites_summary\",\"suite\":\"aarch64_multicore\",\"sha\":\"5b2c091799\",\"workloads\":{\"q1\":{\"t1_ms\":3}}}\n" extra))
+
+  ;; Synthetic rollup with `extra` members in `per_suite`.
+  (def- st-rollup ((extra str)) -> str
+    (cat "{\"per_suite\":{\"ann\":{\"workloads\":1}" extra "},\"suites_skipped_schema\":[\"pgo\"]}"))
+
+  ;; Checks `files` and `manifest` against the synthetic live sources.
+  (def- st-run ((files (list (pair str str))) (manifest str)) -> (tuple bool str (list str))
+    (check-coverage files manifest (st-budgets) (st-catalog) (st-history "") (st-rollup "")))
+
+  ;; Valid infra section body.
+  (def- st-infra () -> str "\"history\" \"perf_guard\" \"verify\"")
+
+  ;; Manifest with the entry `nm` replaced by `form`.
+  (def- st-swap ((nm str) (form str)) -> str (st-manifest (st-infra) (st-join (st-suites) nm form)))
+
+  ;; Counts one assertion, printing its label on failure.
+  (def- st-ok ((ok bool) (label str) (fails i64)) -> i64 !io
+    (if ok fails (progn (print-err (cat "[FAIL] perf_guard coverage self-test: " label)) (fx+ fails 1))))
+
+  ;; True when `xs` holds a string that contains `needle`.
+  (def- any-has-p ((xs (list str)) (needle str)) -> bool
+    (cond ((null xs) nil) ((has-str-p (car xs) needle) t) (t (any-has-p (cdr xs) needle))))
+
+  ;; True when every needle is in some string of `xs`.
+  (def- all-found-p ((xs (list str)) (needles (list str))) -> bool
+    (cond ((null needles) t) ((any-has-p xs (car needles)) (all-found-p xs (cdr needles))) (t nil)))
+
+  ;; One input: label, listing, manifest and the texts of its errors, one per line. An accepted input has none.
+  (type StCase (tuple str (list (pair str str)) str str))
+
+  ;; Runs cases; each must give exactly the expected errors.
+  (def- st-cases ((cs (list StCase)) (fails i64)) -> i64 !io
+    (if (null cs) fails
+      (let* ((c (car cs)) (r (st-run (at c 1) (at c 2))) (errs (at r 2)) (want (split-on (at c 3) 10)))
+        (st-cases (cdr cs)
+          (st-ok (and (if (at r 0) (null want) (pairp want)) (fx= (length errs) (length want)) (all-found-p errs want))
+                 (cat (at c 0) ": got " (string-join errs " | ")) fails)))))
+
+  ;; Catalog bindings of one suite: `#(label files manifest expected-errors)`.
+  (def- st-catalog-cases () -> (list StCase)
+    (let* ((fs (st-files))
+           (w (lambda ((label str) (nm str) (args str) (want str)) -> StCase
+                (vec label fs (st-swap nm (cat "(\"" nm "\" catalog " args ")")) want)))
+           (q "\"bench/perf_guard/awfy/Queens.aln\"") (d "\"bench/db/d.aln\""))
+      (list (w "size budget" "db" (cat "\"size.db_x64\" " d) "")
+            (w "id prefix that also covers budgets without a workload" "db" (cat "\"compile.db_\" " d) "")
+            (w "source read through a sequential let" "db" (cat "\"compile.seq_x64\" " d) "")
+            (w "bogus id prefix" "awfy" (cat "\"runtime.nope_\" " q) "no numeric budget in")
+            (w "bare underscore prefix" "awfy" (cat "\"runtime._\" " q) "bad budget key")
+            (w "unknown family" "awfy" (cat "\"info.awfy_\" " q) "bad budget key")
+            (w "target with a field" "awfy" (cat "\"runtime.awfy_queens.insns\" " q) "bad budget key")
+            (w "id prefix without underscore" "awfy" (cat "\"runtime.awf\" " q) "no numeric budget in")
+            (w "line-count budget" "awfy" (cat "\"size.lib_ml\" " q) "no numeric budget in")
+            (w "null budget" "db" (cat "\"compile.void_x64\" " d) "no numeric budget in")
+            (w "workload named only in a comment" "db" (cat "\"compile.fake_x64\" " d) "no workload in")
+            (w "workload in an unused definition" "db" (cat "\"compile.dead_x64\" " d) "no workload in")
+            (w "workload with two sources" "db" (cat "\"compile.twice_x64\" " d) "no workload in")
+            (w "workload with a computed source first" "db" (cat "\"compile.joined_x64\" " d) "no workload in")
+            (w "source variable hidden by another value" "db" (cat "\"compile.hidden_x64\" " d) "no workload in")
+            (w "source variable of a parallel let" "db" (cat "\"compile.outer_x64\" " d) "is built from bench/db/d.aln")
+            (w "compiled workload claimed as run" "db" (cat "\"runtime.db_x64\" " d) "no numeric budget in")
+            (w "missing workload source" "awfy" "\"runtime.awfy_\" \"bench/awfy/gone.aln\"" "not a tracked regular file")
+            (w "source of another workload" "media" (cat "\"runtime.dom_jpeg\" " q)
+               "no workload of 'runtime.dom_jpeg' is built from bench/perf_guard/awfy/Queens.aln\nshares workload source bench/perf_guard/awfy/Queens.aln with awfy")
+            (w "source the catalog does not build" "awfy" "\"runtime.awfy_\" \"bench/awfy/c.go\"" "is built from bench/awfy/c.go")
+            (w "shared suite moved to another kernel" "media" "\"runtime.copy_concat\" \"bench/perf_guard/copy_kern.aln\"" "reviewed shared binding is 'runtime.dom_jpeg'")
+            (w "shared suite with another target" "awfy" (cat "\"runtime.awfy_queens\" " q) "reviewed shared binding is 'runtime.awfy_'")
+            (w "shared suite with another source of its target" "awfy" "\"runtime.awfy_\" \"bench/perf_guard/awfy/Sieve.aln\"" "reviewed shared binding is 'runtime.awfy_'")
+            (w "borrowed kernel" "db" "\"runtime.copy_concat\" \"bench/perf_guard/copy_kern.aln\"" "workload source must be under bench/db/")
+            (w "short prefix before a longer one" "db" (cat "\"compile.app_\" " d) "touch (catalog): shares workload 'compile.app_alienpic_touch_' with db"))))
+
+  ;; Other edits of one suite entry: `#(label files manifest expected-errors)`.
+  (def- st-entry-cases () -> (list StCase)
+    (let* ((fs (st-files)) (w (lambda ((label str) (nm str) (form str) (want str)) -> StCase (vec label fs (st-swap nm form) want)))
+           (hw (lambda ((label str) (reason str) (want str)) -> StCase (w label "ml" (cat "(\"ml\" hw-profile requires-gpu " reason ")") want)))
+           (bad-reason "reason must be printable ASCII") (frozen "is a frozen shared-source suite"))
+      (list (hw "reason of 20 characters" "\"12345 67890 12345 67890\"" "")
+            (hw "reason of 19 characters" "\"12345 67890 12345 6789\"" bad-reason)
+            (hw "blank reason" "\"                         \"" bad-reason)
+            (hw "tab-only reason" "\"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\"" bad-reason)
+            (hw "reason with an outer space" "\"Runs on real hardware only \"" bad-reason)
+            (hw "dead history cross-reference" "\"Runs on real hardware only\" \"history:gone\"" "cross-reference not in")
+            (hw "dead catalog cross-reference" "\"Runs on real hardware only\" \"catalog:runtime.gone\"" "no numeric budget in")
+            (hw "unknown cross-reference" "\"Runs on real hardware only\" \"see:docs\"" "cross-reference must start with")
+            (w "bogus hardware tag" "ml" "(\"ml\" hw-profile requires-luck \"Runs on real GPU hardware only\")" "unknown hardware tag")
+            (w "bogus rollup suite" "pgo" "(\"pgo\" stdlib-rollup)" "not measured under per_suite")
+            (w "history suite without a row" "pgo" "(\"pgo\" history \"pgo\")" "no measured row for this suite")
+            (w "history of another suite" "pgo" "(\"pgo\" history \"rattle\")" "must equal the suite name")
+            (w "catalog suite downgraded to history" "db" "(\"db\" history \"db\")" "already builds bench/db/")
+            (w "catalog suite downgraded to the rollup" "db" "(\"db\" stdlib-rollup)" "already builds bench/db/")
+            (w "catalog suite downgraded to hardware" "db" "(\"db\" hw-profile requires-gpu \"Pretends to need a graphics card\")" "already builds bench/db/")
+            (w "catalog suite deferred" "db" "(\"db\" tracked-standalone reviewed-defer \"Pretends to have no binding\")" "already builds bench/db/")
+            (w "shared suite downgraded to history" "awfy" "(\"awfy\" history \"awfy\")" frozen)
+            (w "shared suite downgraded to the rollup" "media" "(\"media\" stdlib-rollup)" frozen)
+            (w "shared suite downgraded to hardware" "touch" "(\"touch\" hw-profile requires-device \"Pretends to need a handheld device\")" frozen)
+            (w "shared suite deferred" "touch" "(\"touch\" tracked-standalone reviewed-defer \"Pretends to have no binding\")" frozen)
+            (w "history suite downgraded to hardware" "rattle" "(\"rattle\" hw-profile requires-kvm \"Pretends to need virtualization\")" "use history")
+            (w "history suite deferred" "rattle" "(\"rattle\" tracked-standalone reviewed-defer \"Pretends to have no binding\")" "use history")
+            (w "rollup suite downgraded to hardware" "ann" "(\"ann\" hw-profile requires-gpu \"Pretends to need a graphics card\")" "use stdlib-rollup")
+            (w "rollup suite deferred" "ann" "(\"ann\" tracked-standalone reviewed-defer \"Pretends to have no binding\")" "use stdlib-rollup")
+            (w "empty deferral reason" "pgo" "(\"pgo\" tracked-standalone reviewed-defer \"\")" bad-reason)
+            (w "deferral without its tag" "pgo" "(\"pgo\" tracked-standalone \"Compiler probe with no guard workload\")" "expected (\"pgo\"")
+            (w "unknown kind" "ann" "(\"ann\" trust-me)" "unknown kind")
+            (w "malformed entry" "ann" "(\"ann\" stdlib-rollup) (oops)" "malformed suite entry"))))
+
+  ;; New suite directories: `#(label files manifest expected-errors)`. `foo` sorts after `db` and `zoo` after `touch`.
+  (def- st-new-cases () -> (list StCase)
+    (let* ((fs (st-files)) (ok-m (st-swap "" "")) (no-dir "bench/foo/ has no entry") (d "(\"db\" catalog \"compile.db_x64\" \"bench/db/d.aln\")")
+           (with (lambda ((mode str) (p str)) -> (list (pair str str)) (cons (cons mode p) fs)))
+           (new (lambda ((label str) (nm str) (form str) (want str)) -> StCase
+                  (vec label (with "100644" (cat "bench/" nm "/run.aln"))
+                       (if (equal nm "aaa") (st-swap "ann" (cat "(\"aaa\" " form ") " (cdr (car (st-suites))))) (st-swap "db" (cat d " (\"" nm "\" " form ")"))) want)))
+           (zoo (lambda ((label str) (args str) (want str)) -> StCase
+                  (vec label (with "100644" "bench/zoo/z.aln") (st-manifest (st-infra) (cat (st-join (st-suites) "" "") "(\"zoo\" catalog " args ")")) want))))
+      (list (vec "new suite missing from the manifest" (with "100644" "bench/foo/run.aln") ok-m no-dir)
+            (vec "untracked new suite" (with "untracked" "bench/foo/run.aln") ok-m no-dir)
+            (vec "new suite with only an unknown file type" (with "100644" "bench/foo/deep/kernel.zig") ok-m no-dir)
+            (vec "symlinked suite" (with "120000" "bench/foo") ok-m "bench/foo is a symlink or submodule")
+            (vec "suite as a submodule" (with "160000" "bench/foo") ok-m "bench/foo is a symlink or submodule")
+            (zoo "new suite with its own workload" "\"compile.app_zoo_x64\" \"bench/zoo/z.aln\"" "")
+            (vec "new suite with an Alien-S workload" (with "100644" "bench/zoo/z.als")
+                 (st-manifest (st-infra) (cat (st-join (st-suites) "" "") "(\"zoo\" catalog \"compile.zoo_s\" \"bench/zoo/z.als\")")) "")
+            (zoo "longer prefix before a short one" "\"compile.app_\" \"bench/zoo/z.aln\"" "zoo (catalog): shares workload 'compile.app_' with touch")
+            (zoo "same workload in another family" "\"size.db_x64\" \"bench/zoo/z.aln\"" "is built from bench/zoo/z.aln\nshares workload 'size.db_x64' with db")
+            (new "new suite cannot defer itself" "foo" "tracked-standalone reviewed-defer \"A new suite that excuses itself\"" "not a reviewed deferral")
+            (new "new suite cannot claim hardware" "foo" "hw-profile requires-gpu \"A new suite that excuses itself\"" "not a reviewed hardware suite")
+            (new "new suite cannot borrow awfy" "foo" "catalog \"runtime.awfy_\" \"bench/perf_guard/awfy/Queens.aln\""
+                 "workload source must be under bench/foo/\nshares workload source bench/perf_guard/awfy/Queens.aln with awfy")
+            (new "one workload of an earlier prefix" "foo" "catalog \"runtime.awfy_queens\" \"bench/foo/run.aln\""
+                 "is built from bench/foo/run.aln\nfoo (catalog): shares workload 'runtime.awfy_queens' with awfy")
+            (new "prefix over an earlier workload" "aaa" "catalog \"runtime.awfy_queens\" \"bench/aaa/run.aln\""
+                 "is built from bench/aaa/run.aln\nawfy (catalog): shares workload 'runtime.awfy_' with aaa")
+            (new "same workload twice" "foo" "catalog \"compile.db_x64\" \"bench/foo/run.aln\""
+                 "is built from bench/foo/run.aln\nfoo (catalog): shares workload 'compile.db_x64' with db")
+            (new "suite named after a guard kernel" "domain" "catalog \"runtime.copy_concat\" \"bench/perf_guard/copy_kern.aln\"" "workload source must be under bench/domain/"))))
+
+  ;; Edits of the tree or of whole manifest sections: `#(label files manifest expected-errors)`.
+  (def- st-tree-cases () -> (list StCase)
+    (let* ((fs (st-files)) (ok-m (st-swap "" "")) (body (st-join (st-suites) "" "")) (d "bench/db/d.aln") (no-file (cat "not a tracked regular file: " d))
+           (tail (lambda ((form str)) -> str (st-manifest (st-infra) (cat body form)))))
+      (list (vec "valid mixed manifest" fs ok-m "")
+            (vec "suite named after an aggregate history row" (cons (cons "100644" "bench/stdlib/r.aln") fs)
+                 (st-swap "rattle" "(\"rattle\" history \"rattle\") (\"stdlib\" history \"stdlib\")") "not a suite; rename the directory")
+            (vec "suite with the name of a guard kernel" (cons (cons "100644" "bench/copy_kern/r.aln") fs)
+                 (st-swap "awfy" (cat (cdr (nth 1 (st-suites))) " (\"copy_kern\" catalog \"runtime.copy_concat\" \"bench/perf_guard/copy_kern.aln\")"))
+                 "workload source must be under bench/copy_kern/")
+            (vec "new suite cannot call itself infra" (cons (cons "100644" "bench/foo/r.aln") fs)
+                 (st-manifest "\"foo\" \"history\" \"perf_guard\" \"verify\"" body) "not a reviewed infra directory: foo")
+            (vec "stale suite entry" fs (tail "(\"yard\" stdlib-rollup)") "stale entry: bench/yard/\nnot measured under per_suite")
+            (vec "stale infra entry" (drop-path fs "bench/verify/x.lean" nil) ok-m "stale entry: bench/verify/")
+            (vec "duplicate suite entry" fs (st-swap "ann" "(\"ann\" stdlib-rollup) (\"ann\" stdlib-rollup)") "duplicate entry: ann")
+            (vec "duplicate infra entry" fs (st-manifest "\"history\" \"history\" \"perf_guard\" \"verify\"" body) "duplicate entry: history")
+            (vec "infra directory listed as a suite too" fs (tail "(\"verify\" stdlib-rollup)")
+                 "listed as infra and as a suite: verify\nnot measured under per_suite")
+            (vec "entries out of order" fs (st-swap "ann" "(\"awfz\" stdlib-rollup)") "out of order")
+            (vec "symlinked workload source" (cons (cons "120000" d) (drop-path fs d nil)) ok-m no-file)
+            (vec "untracked workload source" (cons (cons "untracked" d) (drop-path fs d nil)) ok-m no-file)
+            (vec "executable workload source" (cons (cons "100755" d) (drop-path fs d nil)) ok-m "")
+            (vec "untracked manifest" (drop-path fs (manifest-path) nil) ok-m (cat "not a tracked regular file: " (manifest-path))))))
+
+  ;; `files` without the entry for `p`.
+  (def- drop-path ((files (list (pair str str))) (p str) (acc (list (pair str str)))) -> (list (pair str str))
+    (cond ((null files) (reverse acc)) ((equal (cdr (car files)) p) (drop-path (cdr files) p acc)) (t (drop-path (cdr files) p (cons (car files) acc)))))
+
+  ;; Checks one manifest against the given sources. `want` is a text its errors must hold, or `""` when it must pass.
+  (def- st-source ((label str) (m str) (b str) (c str) (h str) (r str) (want str) (fails i64)) -> i64 !io
+    (let ((x (check-coverage (st-files) m b c h r)))
+      (st-ok (if (fx= (len want) 0) (at x 0) (and (not (at x 0)) (any-has-p (at x 2) want))) (cat label ": got " (string-join (at x 2) " | ")) fails)))
+
+  ;; Checks whether a history row for `pgo` with members `rest` counts as a measurement.
+  (def- st-row ((label str) (ok bool) (rest str) (fails i64)) -> i64 !io
+    (st-source label (st-swap "pgo" "(\"pgo\" history \"pgo\")") (st-budgets) (st-catalog)
+      (st-history (cat "{\"kind\":\"suites_summary\",\"suite\":\"pgo\"" rest "}\n")) (st-rollup "") (if ok "" "no measured row") fails))
+
+  ;; Checks whether rollup entry `x` for `pgo` counts as a measurement. The synthetic skip list is left out.
+  (def- st-roll ((label str) (ok bool) (x str) (fails i64)) -> i64 !io
+    (st-source label (st-swap "pgo" "(\"pgo\" stdlib-rollup)") (st-budgets) (st-catalog) (st-history "")
+      (cat "{\"per_suite\":{\"ann\":{\"workloads\":1},\"pgo\":" x "}}") (if ok "" "not measured under per_suite") fails))
+
+  ;; Checks history rows: which commits, means and workloads count.
+  (def- st-rows ((fails i64)) -> i64 !io
+    (let ((sha ",\"sha\":\"ce27fb97cf\""))
+      (->> (st-row "bare history stub" nil "" fails)
+        (st-row "row with a commit of 7 digits" t ",\"sha\":\"ce27fb9\",\"geomean_vs_c\":1.5")
+        (st-row "row with a commit of 6 digits" nil ",\"sha\":\"ce27fb\",\"geomean_vs_c\":1.5")
+        (st-row "row with a commit of 1 digit" nil ",\"sha\":\"c\",\"geomean_vs_c\":1.5")
+        (st-row "row with a commit that is not hexadecimal" nil ",\"sha\":\"not-a-commit\",\"geomean_vs_c\":1.5")
+        (st-row "row with a zero mean" nil (cat sha ",\"geomean_vs_c\":0"))
+        (st-row "row with a negative mean" nil (cat sha ",\"geomean_vs_c\":-1.5"))
+        (st-row "row with a null mean" nil (cat sha ",\"geomean_vs_c\":null"))
+        (st-row "row with a mean count" nil (cat sha ",\"geomean_count\":3,\"geomean_note\":1"))
+        (st-row "row with bookkeeping counts" nil (cat sha ",\"schema\":1,\"total\":3,\"wins\":3"))
+        (st-row "row with empty workloads" nil (cat sha ",\"workloads\":{}"))
+        (st-row "row with plain timed workloads" t (cat sha ",\"workloads\":{\"ring_ns\":3.5,\"http_rps\":9}"))
+        (st-row "row with nested timed workloads" t (cat sha ",\"workloads\":{\"q1\":{\"wins\":1,\"t1_ms\":3},\"q2\":{\"t8_ms\":1}}"))
+        (st-row "row with one untimed workload" nil (cat sha ",\"workloads\":{\"q1\":{\"t1_ms\":3},\"q2\":{\"wins\":1,\"checksum\":3}}"))
+        (st-row "row with a null workload" nil (cat sha ",\"workloads\":{\"ring_ns\":null}"))
+        (st-row "row with a zero workload" nil (cat sha ",\"workloads\":{\"ring_ns\":0}"))
+        (st-row "row with a true workload" nil (cat sha ",\"workloads\":{\"ring_ns\":true}"))
+        (st-row "row with a workload without a unit" nil (cat sha ",\"workloads\":{\"checksum\":3}")))))
+
+  ;; Checks that empty or malformed sources fail closed, and which rollup entries count.
+  (def- st-sources ((fails i64)) -> i64 !io
+    (let* ((ok-m (st-swap "" "")) (b (st-budgets)) (c (st-catalog)) (h (st-history "")) (r (st-rollup "")) (one "expected one (perf-guard-coverage"))
+      (->> (st-source "unbalanced manifest" "(perf-guard-coverage" b c h r "cannot parse as S-expressions" fails)
+        (st-source "manifest version" "(perf-guard-coverage (version 2) (infra) (suites))" b c h r one)
+        (st-source "empty manifest" "" b c h r one)
+        (st-source "truncated budgets" ok-m "{" c h r "no numeric budgets read")
+        (st-source "truncated catalog" ok-m b "(module perf_guard.catalog" h r "no workloads read")
+        (st-source "catalog row with a computed id" ok-m b
+          "(module c (def compile-catalog () -> x (list (vec (cat \"a\" \"b\") \"full\" \"x\" \"-O2\" \"x\" \"elf\" nil))) (def runtime-catalog () -> x (list (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil))))"
+          h r "cannot be read: a row whose first element is not a plain string")
+        (st-source "budget key that looks like a target and a source number" (st-swap "db" "(\"db\" catalog \"compile.db_x64\" \"bench/db/d.aln\")")
+          "{\"sizes\":{\"compile.db_x64 .insns\":1,\"compile.db_x64 0.insns\":1,\"compile.db_x64 1.insns\":1}}" c h r "no numeric budgets read")
+        (st-source "source outside the catalog beside a budget key with a space" (st-swap "db" "(\"db\" catalog \"compile.seq_x64\" \"bench/loose_bench.aln\")")
+          "{\"sizes\":{\"compile.seq_x64.insns\":1,\"compile.seq_x64 .insns\":1}}" c h r "no workload of 'compile.seq_x64' is built from bench/loose_bench.aln")
+        (st-source "corrupt history line" ok-m b c (st-history "not json\n") r "no valid history read")
+        (st-source "rollup without per_suite" ok-m b c h "[]" "no per_suite read")
+        (st-source "rollup entry that is also skipped" (st-swap "pgo" "(\"pgo\" stdlib-rollup)") b c h (st-rollup ",\"pgo\":{\"workloads\":3}") "not measured under per_suite")
+        (st-roll "null rollup entry" nil "null")
+        (st-roll "rollup entry without workloads" nil "{\"workloads\":0}")
+        (st-roll "rollup entry with a fraction" nil "{\"workloads\":1.5}")
+        (st-roll "rollup entry with one workload" t "{\"workloads\":1}")
+        (st-roll "rollup entry with a huge count" t "{\"workloads\":1180591620717411303424}"))))
+
+  ;; Synthetic catalog module with compile rows `body`, runtime rows `runs`, build rows `builds` and other definitions `defs`.
+  (def- st-module ((defs str) (body str) (runs str) (builds str)) -> str
+    (cat "(module c (export compile-catalog) (import str :as s) " defs " (def compile-catalog () -> (list any) " body ") (def runtime-catalog () -> (list any) (list " runs
+         ")) (def runtime-builds () -> (list any) (list " builds ")))"))
+
+  ;; Checks the source read for one workload id of a catalog with compile rows `body`.
+  (def- st-reads ((label str) (body str) (want str) (fails i64)) -> i64 !io
+    (let* ((r (catalog-sources (st-module "" body "" ""))) (m (at r 0)) (got (if (has m "app_dw_x64") (get m "app_dw_x64") "none")))
+      (st-ok (and (equal (at r 2) "") (equal got want)) (cat label ": got '" got "' " (at r 2)) fails)))
+
+  ;; Checks that a catalog cannot be read, for a reason that holds `want`.
+  (def- st-unread ((label str) (text str) (want str) (fails i64)) -> i64 !io
+    (let ((got (at (catalog-sources text) 2))) (st-ok (has-str-p got want) (cat label ": got '" got "'") fails)))
+
+  ;; Checks that `form` beside a good row makes the catalog unreadable, both before and after that row.
+  (def- st-beside ((label str) (form str) (want str) (fails i64)) -> i64 !io
+    (let* ((dw "(list (vec \"app_dw_x64\" \"full1\" \"bench/dw/bench_dw.aln\" \"-O2\" \"x\" \"elf\" nil))") (defs "(def- helper ((x str)) -> (list any) (list (vec x \"q\" \"lib/a.aln\" \"-O2\" \"x\" \"elf\" nil)))")
+           (two (lambda ((a str) (b str)) -> str (st-module defs (cat "(append " a " " b ")") "" ""))))
+      (st-unread (cat label ", after a row") (two dw form) want (st-unread (cat label ", before a row") (two form dw) want fails))))
+
+  ;; `form` inside `n` nested calls of `append`.
+  (def- st-nest ((form str) (n i64)) -> str (if (fx= n 0) form (cat "(append " (st-nest form (fx- n 1)) ")")))
+
+  ;; Checks how the catalog reader binds variables and merges rows for one id.
+  (def- st-reader ((fails i64)) -> i64 !io
+    (let ((dw "(vec \"app_dw_x64\" \"full1\" \"bench/dw/bench_dw.aln\" \"-O2\" \"x\" \"elf\" nil)") (hello "examples/hello_pure.aln"))
+      (->> (st-reads "plain row" (cat "(list " dw ")") "bench/dw/bench_dw.aln" fails)
+        (st-reads "cons and nil" (cat "(cons " dw " nil)") "bench/dw/bench_dw.aln")
+        (st-reads "rows nested to the limit" (st-nest (cat "(list " dw ")") (fx- (max-depth) 2)) "bench/dw/bench_dw.aln")
+        (st-reads "parallel let around a row" "(list (let ((x \"examples/hello_pure.aln\")) (let ((x \"bench/dw/bench_dw.aln\") (y x)) (vec \"app_dw_x64\" \"full1\" y \"-O2\" \"x\" \"elf\" nil))))" hello)
+        (st-reads "sequential let around a list" "(let ((x \"examples/hello_pure.aln\")) (let* ((x \"bench/dw/bench_dw.aln\") (y x)) (list (vec \"app_dw_x64\" \"full1\" y \"-O2\" \"x\" \"elf\" nil))))" "bench/dw/bench_dw.aln")
+        (st-reads "cons of a let row and an append" (cat "(cons (let ((n 1)) " dw ") (append nil (list)))") "bench/dw/bench_dw.aln")
+        (st-reads "cons of a row that reads an outer variable" "(let ((p \"lib/a.aln\")) (cons (vec \"app_dw_x64\" \"q\" p \"-O2\" \"x\" \"elf\" nil) nil))" "lib/a.aln")
+        (st-reads "id in a variable" "(let ((id \"app_dw_x64\")) (list (vec id \"full1\" \"lib/a.aln\" \"-O2\" \"x\" \"elf\" nil)))" "lib/a.aln")
+        (st-reads "unused binding that holds rows" (cat "(let ((more (list (vec \"app_dw_x64\" \"q\" \"lib/a.aln\" \"-O2\" \"x\" \"elf\" nil)))) (list " dw "))") "bench/dw/bench_dw.aln")
+        (st-reads "computed source before a literal one" (cat "(list (vec \"app_dw_x64\" \"full1\" (cat \"examples/\" \"hello_pure.aln\") \"-O2\" \"x\" \"elf\" nil) " dw ")") "")
+        (st-reads "computed source after a literal one" (cat "(list " dw " (vec \"app_dw_x64\" \"full1\" (cat \"examples/\" \"hello_pure.aln\") \"-O2\" \"x\" \"elf\" nil))") "")
+        (st-reads "two sources, then the first again" (cat "(list " dw " (vec \"app_dw_x64\" \"full1\" \"lib/a.aln\" \"-O2\" \"x\" \"elf\" nil) " dw ")") ""))))
+
+  ;; Checks that every expression which could add rows unseen makes the catalog unreadable.
+  (def- st-opaque ((fails i64)) -> i64 !io
+    (let* ((bad "(list (vec \"app_dw_x64\" \"q\" \"lib/a.aln\" \"-O2\" \"x\" \"elf\" nil))") (mod (lambda ((defs str) (body str)) -> str (st-module defs body "" ""))))
+      (->> (st-beside "conditional" (cat "(if nil " bad " nil)") "a call of `if`" fails)
+        (st-beside "cond clause" (cat "(cond ((fx= 1 1) " bad "))") "a call of `cond`")
+        (st-beside "helper with an argument" "(helper \"app_dw_x64\")" "a call of `helper`")
+        (st-beside "helper without its argument" "(helper)" "a value in place of rows")
+        (st-beside "unknown function" "(elsewhere)" "a call of `elsewhere`")
+        (st-beside "string" "\"rows\"" "a value in place of rows")
+        (st-beside "row with a computed id" "(list (vec (cat \"app_dw\" \"_x64\") \"q\" \"lib/a.aln\" \"-O2\" \"x\" \"elf\" nil))" "first element is not a plain string")
+        (st-unread "append inside list" (mod "" (cat "(list (append " bad " (list (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil))))")) "a call of `append` in place of a row")
+        (st-unread "list inside list" (mod "" (cat "(list " bad ")")) "a call of `list` in place of a row")
+        (st-unread "definition inside list" (mod (cat "(def- apps () -> x " bad ")") "(list (apps))") "a call of `apps` in place of a row")
+        (st-unread "nil inside list" (mod "" "(list nil)") "`nil` in place of a row")
+        (st-unread "row inside append" (mod "" "(append (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil))") "a row in place of a list of rows")
+        (st-unread "row as a whole table" (mod "" "(vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil)") "a row in place of a list of rows")
+        (st-unread "let row as a whole table" (mod "" "(let ((n 1)) (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil))") "a row in place of a list of rows")
+        (st-unread "let list inside list" (mod "" (cat "(list (let ((n 1)) " bad "))")) "a call of `list` in place of a row")
+        (st-unread "cons of a list" (mod "" (cat "(cons " bad " nil)")) "a call of `list` in place of a row")
+        (st-unread "cons onto a row" (mod "" "(cons (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil) (vec \"c\" \"q\" \"d\" \"-O2\" \"x\" \"elf\" nil))") "a row in place of a list of rows")
+        (st-unread "cons with one argument" (mod "" "(cons (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil))") "a `cons` without two arguments")
+        (st-unread "cons with three arguments" (mod "" "(cons (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil) nil nil)") "a `cons` without two arguments")
+        (st-unread "variable that holds rows, before a row" (mod "" (cat "(let ((more " bad ")) (append more (list (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil))))")) "variable `more`")
+        (st-unread "variable that holds rows, after a row" (mod "" (cat "(let ((more " bad ")) (append (list (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil)) more))")) "variable `more`")
+        (st-unread "variable as a let body" (mod "" (cat "(let* ((more " bad ")) more)")) "variable `more`")
+        (st-unread "local function with the name of a definition"
+          (mod "(def- apps () -> (list any) (list (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil)))" (cat "(let ((apps (lambda () -> (list any) " bad "))) (apps))")) "a call of local `apps`")
+        (st-unread "local function named vec" (mod "" "(let ((vec (lambda ((a str) (b str) (c str)) -> any nil))) (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil))") "a call of local `vec`")
+        (st-unread "module that redefines append" (mod (cat "(def- append ((a any) (b any)) -> any " bad ")") "(append nil nil)") "it redefines `append`")
+        (st-unread "module that redefines vec" (mod "(def- vec ((a any) (b any) (c any)) -> any nil)" "(list (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil))") "it redefines `vec`")
+        (st-unread "polymorphic definition that redefines cons" (mod "(def- (cons a) ((x a) (y a)) -> a y)" "(cons nil nil)") "it redefines `cons`")
+        (st-unread "definition given twice" (mod "(def- apps () -> x nil) (def- apps () -> x (list (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil)))" "(apps)") "it defines `apps` twice")
+        (st-unread "polymorphic second definition" (mod "(def- apps () -> x nil) (def- (apps a) () -> a nil)" "(apps)") "it defines `apps` twice")
+        (st-unread "import without an alias" (mod "(import helpers)" "nil") "an import that is not `(import m :as a)`")
+        (st-unread "import of single names" (mod "(import helpers :only (vec))" "nil") "an import that is not `(import m :as a)`")
+        (st-unread "constructor named list" (mod "(data Row (list (x any)))" "nil") "a top-level `data`")
+        (st-unread "macro" (mod "(defmacro apps () nil)" "nil") "a top-level `defmacro`")
+        (st-unread "top-level string" (mod "\"notes\"" "nil") "a top-level form that is not a definition")
+        (st-reads "module with an alias import and an export" "(list (vec \"app_dw_x64\" \"q\" \"lib/a.aln\" \"-O2\" \"x\" \"elf\" nil))" "lib/a.aln")
+        (st-unread "recursive definition" (mod "(def- apps () -> x (append (apps) nil))" "(apps)") "a recursive call of `apps`")
+        (st-unread "nesting past the limit" (mod "" (st-nest "(list (vec \"a\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil))" (fx- (max-depth) 1))) "nesting deeper than 40"))))
+
+  ;; Source read for runtime workload `dom_jpeg`, whose row names binary `bin`, from build rows `builds`. `warm_x64` is only
+  ;; in `devloop-runs`, whose outputs are never reused.
+  (def- st-run-source ((bin str) (builds str)) -> str
+    (let* ((body "(list (vec \"jpeg_x64\" \"q\" \"bench/perf_guard/domain.aln\" \"-O2\" \"x\" \"elf\" nil) (vec \"hello_x64\" \"q\" \"examples/hello_pure.aln\" \"-O2\" \"x\" \"elf\" nil))")
+           (warm "(def devloop-runs () -> (list any) (list (vec \"warm_x64\" \"q\" \"warm\" \"bench/perf_guard/domain.aln\" \"x\" \"elf\" nil)))")
+           (m (at (catalog-sources (st-module warm body (cat "(vec \"dom_jpeg\" \"full\" " bin " nil)") builds)) 1)))
+      (if (has m "dom_jpeg") (get m "dom_jpeg") "none")))
+
+  ;; Build row of binary `bin` from the source of `dom_jpeg`, with `reuse` in the reuse slot.
+  (def- st-build ((bin str) (reuse str)) -> str (cat "(vec " bin " \"bench/perf_guard/domain.aln\" nil \"elf\" " reuse ")"))
+
+  ;; Source read for `dom_jpeg` when a compile named `-` has source `src` and the build row has `reuse` in its reuse slot.
+  (def- st-dash ((src str) (reuse str)) -> str
+    (get (at (catalog-sources (st-module "" (cat "(list (vec \"-\" \"q\" \"" src "\" \"-O2\" \"x\" \"elf\" nil))") "(vec \"dom_jpeg\" \"full\" \"domain\" nil)"
+                                         (st-build "\"domain\"" reuse))) 1) "dom_jpeg"))
+
+  ;; Checks that a row too short for check_perf_guard.aln makes the catalog unreadable, in every table.
+  (def- st-short-rows ((fails i64)) -> i64 !io
+    (let* ((c "(vec \"app_dw_x64\" \"full1\" \"bench/dw/bench_dw.aln\" \"-O2\" \"x\" \"elf\")") (c3 "(vec \"app_dw_x64\" \"full1\" \"bench/dw/bench_dw.aln\")")
+           (table (lambda ((nm str) (row str)) -> str (st-module (cat "(def " nm " () -> (list any) (list " row "))") "nil" "" ""))))
+      (->> (st-unread "compile row of 6 elements" (st-module "" (cat "(list " c ")") "" "") "a row of `compile-catalog` with fewer than 7 elements" fails)
+        (st-unread "compile row of 3 elements" (st-module "" (cat "(list " c3 ")") "" "") "a row of `compile-catalog` with fewer than 7 elements")
+        (st-unread "runtime row of 3 elements" (st-module "" "nil" "(vec \"r\" \"q\" \"b\")" "") "a row of `runtime-catalog` with fewer than 4 elements")
+        (st-unread "cachegrind row of 3 elements" (table "cachegrind-runs" "(vec \"r\" \"q\" \"b\")") "a row of `cachegrind-runs` with fewer than 4 elements")
+        (st-unread "build row of 4 elements" (st-module "" "nil" "" "(vec \"b\" \"lib/a.aln\" nil \"elf\")") "a row of `runtime-builds` with fewer than 5 elements")
+        (st-unread "dotted compile row" (st-module "" (cat "(list " (sub c 0 (fx- (len c) 1)) " . nope))") "" "") "a value in place of rows")
+        (st-unread "compile row with a dot among its elements" (st-module "" (cat "(list " (sub c 0 (fx- (len c) 1)) " . nope nil))") "" "") "a value in place of rows")
+        (st-unread "dotted list of rows" (st-module "" "(append nil . nil2)" "" "") "a value in place of rows")
+        (st-unread "devloop row of 6 elements" (table "devloop-runs" "(vec \"w\" \"q\" \"warm\" \"lib/a.aln\" \"-O2\" \"x\")") "a row of `devloop-runs` with fewer than 7 elements"))))
+
+  ;; Checks which budget values count, on a workload of `db`.
+  (def- st-values ((fails i64)) -> i64 !io
+    (let ((try-it (lambda ((v str)) -> bool
+                    (at (check-coverage (st-files) (st-swap "" "") (cat "{\"sizes\":{\"compile.db_x64.insns\":" v ",\"size.x.bytes\":1},"
+                                                                         "\"profiles\":[{\"host\":\"h\",\"metrics\":{\"runtime.awfy_queens.insns\":3,\"runtime.dom_jpeg.insns\":3,\"compile.app_alienpic_touch_x64.insns\":3}}]}")
+                          (st-catalog) (st-history "") (st-rollup "")) 0))))
+      (->> (st-ok (try-it "0") "budget of 0" fails) (st-ok (try-it "1000000000000000") "budget of 10^15") (st-ok (not (try-it "1000000000000001")) "budget over 10^15")
+        (st-ok (not (try-it "-1")) "negative budget") (st-ok (not (try-it "1.5")) "fractional budget") (st-ok (not (try-it "1e3")) "budget with an exponent")
+        (st-ok (not (try-it "1180591620717411303424")) "huge budget") (st-ok (not (try-it "true")) "true budget") (st-ok (not (try-it "\"5\"")) "quoted budget"))))
+
+  ;; Checks that a runtime row reaches a source only through a binary that is really built from it.
+  (def- st-builds ((fails i64)) -> i64 !io
+    (let* ((d "\"domain\"") (src "bench/perf_guard/domain.aln") (anon (st-build "(cat \"un\" \"used\")" "\"\"")) (jpeg (st-build d "\"\""))
+           (is (lambda ((bin str) (builds str) (want str)) -> bool (equal (st-run-source bin builds) want))))
+      (->> (st-ok (is d jpeg src) "binary with its own build" fails)
+        (st-ok (is d (st-build d "nil") src) "nil in the reuse slot")
+        (st-ok (is d (st-build d "\"jpeg_x64\"") src) "reused compile of the same source")
+        (st-ok (is d (st-build d "\"hello_x64\"") "") "reused compile of another source")
+        (st-ok (is d (st-build d "\"gone_x64\"") "") "reused compile that does not exist")
+        (st-ok (is d (st-build d "(cat \"hello\" \"_x64\")") "") "computed name in the reuse slot")
+        (st-ok (is d "(vec \"domain\" \"bench/perf_guard/domain.aln\")" "") "build row without a reuse slot")
+        (st-ok (is d (st-build d "\"warm_x64\"") "") "reused id that only devloop-runs has")
+        (st-ok (is d (cat jpeg " " (st-build d "\"hello_x64\"")) "") "two build rows that disagree about reuse")
+        (st-ok (is "\"other\"" jpeg "") "binary without a build row")
+        (st-ok (is "\"tool:alien-eval\"" (st-build "\"tool:alien-eval\"" "\"\"") "") "repository tool with a build row")
+        (st-ok (is "\"lib_trim_host\"" (st-build "\"lib_trim_host\"" "\"\"") "") "C host lib_trim_host with a build row")
+        (st-ok (is "\"lib_rss_host\"" (st-build "\"lib_rss_host\"" "\"\"") "") "C host lib_rss_host with a build row")
+        (st-ok (is "(cat \"copy_\" \"kern\")" (cat anon " " jpeg) "") "computed binary name never matches a computed build name")
+        (st-ok (is "(cat \"copy_\" \"kern\")" (cat (st-build "\"\"" "\"\"") " " jpeg) "") "computed binary name never matches an empty build name")
+        (st-ok (let ((m (at (catalog-sources (st-module (cat "(def- both () -> x (list (vec \"app_dw_x64\" \"q\" \"warm\" \"lib/a.aln\" \"x\" \"elf\" nil)))"
+                                                             " (def devloop-runs () -> x (both))") "(both)" "" "")) 0)))
+                 (equal (get m "app_dw_x64") ""))
+               "definition shared by two tables is read once for each")
+        (st-ok (equal (st-dash "bench/perf_guard/domain.aln" "\"-\"") src) "reused compile named - of the same source")
+        (st-ok (equal (st-dash "lib/a.aln" "\"-\"") "") "reused compile named - of another source")
+        (st-ok (equal (st-dash "lib/a.aln" "\"\"") src) "no reuse beside a compile named -")
+        (st-ok (is d (st-build d "\"-\"") "") "reused id - without such a compile")
+        (st-ok (is d (st-build d "\"none\"") "") "reused id that spells none")
+        (st-unread "build row with a computed name" (st-module "" "nil" "" (cat jpeg " " anon)) "first element is not a plain string"))))
+
+  ;; Checks the length limits of ids and paths in catalog rows.
+  (def- st-long-rows ((fails i64)) -> i64 !io
+    (let* ((i (max-id-len)) (n (max-path-len)) (row (lambda ((id str) (src str)) -> str (st-module "" (cat "(list (vec \"" id "\" \"q\" \"" src "\" \"-O2\" \"x\" \"elf\" nil))") "" "")))
+           (src (lambda ((k i64)) -> str (get (at (catalog-sources (row "a" (st-letters k))) 0) "a"))))
+      (->> (st-ok (equal (at (catalog-sources (row (st-letters i) "b")) 2) "") "row id at the length limit" fails)
+        (st-unread "row id past the length limit" (row (st-letters (fx+ i 1)) "b") "a row id of more than 128 bytes")
+        (st-ok (and (fx= (len (src n)) n) (fx= (len (src (fx+ n 1))) 0)) "source paths are read up to the length limit"))))
+
+  ;; Errors of entry `db` when its workload id has `n` bytes everywhere.
+  (def- st-id-errs ((n i64)) -> (list str)
+    (let ((id (st-letters n)))
+      (at (check-coverage (st-files) (st-swap "db" (cat "(\"db\" catalog \"compile." id "\" \"bench/db/d.aln\")")) (cat "{\"sizes\":{\"compile." id ".insns\":1}}")
+            (st-module "" (cat "(list (vec \"" id "\" \"q\" \"bench/db/d.aln\" \"-O2\" \"x\" \"elf\" nil))") "(vec \"r\" \"q\" \"b\" \"-O2\" \"x\" \"elf\" nil)" "") (st-history "") (st-rollup "")) 2)))
+
+  ;; Checks the length limit of workload ids in entries and in the budget index.
+  (def- st-long-ids ((fails i64)) -> i64 !io
+    (let ((n (max-id-len)) (size (lambda ((k i64)) -> i64 (map-len (index-targets (put (map) (cat "compile." (st-letters k) ".insns") t) (map) (map) (map))))))
+      (->> (st-ok (not (any-has-p (st-id-errs n) "db (catalog)")) "workload id at the length limit" fails)
+        (st-ok (any-has-p (st-id-errs (fx+ n 1)) "db (catalog): bad budget key") "workload id past the length limit")
+        (st-ok (and (fx= (size n) 1) (fx= (size (fx+ n 1)) 0)) "budget index stops at the length limit"))))
+
+  ;; String of `n` letters.
+  (def- st-letters ((n i64)) -> str (if (fx= n 0) "" (cat "a" (st-letters (fx- n 1)))))
+
+  ;; Checks that `unused-frozen` names exactly the frozen suites which the entries leave out.
+  (def- st-unused ((fails i64)) -> i64 !io
+    (let* ((mk (lambda ((kind str)) -> (fn (str) Entry) (lambda ((nm str)) -> Entry (make-entry nm kind "" "" ""))))
+           (defer (st-entries (frozen-defer) (mk "tracked-standalone"))) (hw (st-entries (frozen-hw) (mk "hw-profile"))) (sh (frozen-shared))
+           (gone (lambda ((d (list Entry)) (w (list Entry)) (s0 (list Entry))) -> str (string-join (unused-frozen (append d (append w s0))) " "))))
+      (->> (st-ok (equal (gone defer hw sh) "") "all frozen names in use" fails)
+        (st-ok (equal (gone (cdr defer) hw sh) "alien_s") "unused deferral")
+        (st-ok (equal (gone defer (cdr hw) sh) "ml") "unused hardware suite")
+        (st-ok (equal (gone defer hw (cdr sh)) "acr") "unused shared binding")
+        (st-ok (equal (gone defer hw (cons (make-entry "acr" "catalog" "runtime.x" "bench/acr/x.aln" "") (cdr sh))) "acr") "shared suite with a source of its own"))))
+
+  ;; Entries that `f` makes of names.
+  (def- st-entries ((xs (list str)) (f (fn (str) Entry))) -> (list Entry) (if (null xs) nil (cons (funcall f (car xs)) (st-entries (cdr xs) f))))
+
+  ;; Number of single assertions in the check functions that `run-self-test` calls.
+  (def- st-singles () -> i64 143)
+
+  ;; Runs the built-in positive and negative cases, prints the result, and returns the number of failures.
+  (def run-self-test () -> i64 !io
+    (let* ((cases (append (st-catalog-cases) (append (st-entry-cases) (append (st-new-cases) (st-tree-cases))))) (sum (at (st-run (st-files) (st-swap "" "")) 1))
+           (f1 (st-ok (equal sum "11 bench directories: catalog=4 (2 runtime), history=1, stdlib-rollup=1, hw-profile=1, tracked-standalone=1, infra=3")
+                      (cat "summary: got " sum) 0))
+           (f2 (st-ok (equal (map-keys (bench-dirs (plain (list "bench/b/x" "bench/a/y/z" "bench/b/w" "bench/top.aln" "lib/bench/c/x")))) (list "a" "b"))
+                      "bench-dirs deduplicates and skips loose files" f1))
+           (fails (st-values (st-short-rows (st-long-rows (st-long-ids (st-builds (st-opaque (st-unused (st-reader (st-sources (st-rows (st-cases cases f2)))))))))))) (n (fx+ (st-singles) (length cases))))
+      (if (fx= fails 0) (print (cat "[PASS] perf_guard coverage self-test: " (str n) "/" (str n) " cases"))
+        (print-err (cat "[FAIL] perf_guard coverage self-test: " (str fails) " of " (str n) " cases failed")))
+      fails)))
