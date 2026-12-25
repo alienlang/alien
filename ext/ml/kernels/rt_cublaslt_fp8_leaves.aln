@@ -23,13 +23,13 @@
       (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (k5 i64) (k6_u16 u16) (p0 u16) (p1 u32))
 
     ;; Aux kernel grid request (64 bytes, 8 x i64).
-    ;; op: 1=transpose, 2=dequant, 3=quant_bf16, 4=res_rmsnorm, 5=swiglu.
+    ;; op: 1=transpose, 2=dequant, 3=quant_bf16, 4=res_rmsnorm, 5=swiglu, 6=post_epilogue.
     (struct-layout Fp8AuxReq
       (op i64) (d0 i64) (d1 i64) (d2 i64) (p0 i64) (p1 i64) (p2 i64) (flags i64))
 
-    ;; Aux kernel grid output (24 bytes, 3 x i64).
+    ;; Aux kernel launch plan (40 bytes, 5 x i64). A 24-byte caller receives only the grid prefix.
     (struct-layout Fp8AuxOut
-      (gx i64) (gy i64) (use_vec i64))
+      (gx i64) (gy i64) (use_vec i64) (bx i64) (by i64))
 
     ;; Post-epilogue flags request (112 bytes, 14 x i64).
     (struct-layout Fp8PostReq
@@ -58,6 +58,15 @@
       (direct_post_epi i64) (flags_direct_post i64) (flags_f32_post i64)
       (d_eb i64) (has_bias i64) (silu i64) (native_amax i64)
       (direct_do_amax i64) (direct_do_ramax i64) (rsv0 i64))
+
+    ;; Ordered attempts after the 368-byte plan. Only a missing heuristic advances the cursor.
+    ;; Each word packs path | dense<<8 | post<<16 | clear_amax<<24 | post_flags<<32.
+    (struct-layout Fp8Attempts (a0 i64) (a1 i64) (a2 i64))
+
+    ;; Native Lt consumes B before A. Accumulator routes instead use unit alpha and no bindings.
+    (struct-layout Fp8Native
+      (bias i64) (sc_b i64) (sc_a i64) (sc_c i64) (sc_d i64) (amax i64)
+      (cp i64) (dp i64) (alpha u32) (beta u32))
 
     ;; Autotune plan output (64 bytes, 8 x i64).
     (struct-layout Fp8TunePlan
@@ -210,9 +219,10 @@
       (if (> v 65535) (return 65535))
       (return v))
 
-    ;; Computes launch grid (gx, gy, use_vec) for all 5 FP8 auxiliary PTX kernels.
+    ;; Computes the launch grid, vector mode and block (gx, gy, use_vec, bx, by) for the 6 FP8
+    ;; auxiliary PTX kernels. The 40-byte launch plan returns -1 for an unknown op or an empty grid.
     (def fp8_as_aux_grid ((req (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len req) 64) (< (len out) 24)) (return -1))
+      (if (or (slice-null? req) (slice-null? out) (< (len req) 64) (< (len out) 24)) (return -1))
       (let* ((op i64 (field-get Fp8AuxReq op req 0))
              (d0 i64 (field-get Fp8AuxReq d0 req 0))
              (d1 i64 (field-get Fp8AuxReq d1 req 0))
@@ -242,9 +252,19 @@
             (let ((cw i64 (if (!= uv 0) (sar d1 3) d1)))
               (set! gx (call-leaf fp8_ceil_clamp cw 8 1))
               (set! gy (call-leaf fp8_clamp_grid d0 1)))))
+        ;; The post kernel owns a full row per block, not a grid-stride loop (no 65535 clamp).
+        (if (= op 6)
+          (progn
+            (if (or (< d0 1) (> d0 2147483647)) (return -1))
+            (set! gx d0)))
+        (if (and (>= (len out) (sizeof Fp8AuxOut)) (or (< op 1) (> op 6) (= gx 0) (= gy 0))) (return -1))
         (field-put! Fp8AuxOut gx out 0 gx)
         (field-put! Fp8AuxOut gy out 0 gy)
         (field-put! Fp8AuxOut use_vec out 0 uv)
+        (if (>= (len out) (sizeof Fp8AuxOut))
+          (progn
+            (field-put! Fp8AuxOut bx out 0 (if (= op 1) 32 256))
+            (field-put! Fp8AuxOut by out 0 (if (= op 1) 8 1))))
         (return 0)))
 
     ;; Encodes exact 24-bit flags word for alien_fp8_post_epilogue.
@@ -417,9 +437,44 @@
             (field-put! Fp8PlanOut silu out 0 (bit-and (shr e_info 17) 1))
             (return 0)))))
 
+    ;; Appends the native descriptor bindings and up to three ordered attempts to the 368-byte plan.
+    ;; Path 2 (dequantize) is terminal. Path 3 reports overflow only after a direct miss.
+    (def- fp8_dispatch ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (let* ((pf i64 (field-get Fp8PlanOut path_flags out 0))
+             (amax i64 (field-get Fp8PlanReq amax_d_ptr req 0))
+             (acc i64 (bit-or (if (= amax 0) 65536 16842752)
+                              (shl (field-get Fp8PlanOut flags_f32_post out 0) 32)))
+             (dq i64 (bit-or acc 2))
+             (ovf i64 (bit-and (field-get Fp8PlanOut ovf_flags out 0) 1))
+             (a i64 (if (!= ovf 0) 3 (if (= (bit-and pf 2) 0) dq (bit-or acc 1)))))
+        (if (= (bit-and pf 1) 0)
+          (progn
+            (field-put! Fp8Attempts a0 out 440 a)
+            (field-put! Fp8Attempts a1 out 440 dq)
+            (return 0)))
+        (field-put! Fp8Native bias out 368 (field-get Fp8PlanReq bias_ptr req 0))
+        (field-put! Fp8Native sc_b out 368 (field-get Fp8PlanReq scale_b_ptr req 0))
+        (field-put! Fp8Native sc_a out 368 (field-get Fp8PlanReq scale_a_ptr req 0))
+        (field-put! Fp8Native sc_c out 368 (field-get Fp8PlanReq scale_c_ptr req 0))
+        (field-put! Fp8Native sc_d out 368 (field-get Fp8PlanReq scale_d_ptr req 0))
+        (field-put! Fp8Native amax out 368 (if (= (field-get Fp8PlanOut native_amax out 0) 0) 0 amax))
+        (field-put! Fp8Native cp out 368 (field-get Fp8PlanReq c_ptr req 0))
+        (field-put! Fp8Native dp out 368 (field-get Fp8PlanReq d_ptr req 0))
+        (field-put! Fp8Native alpha out 368 (bit-and (field-get Fp8PlanReq alpha_u32 req 0) 4294967295))
+        (field-put! Fp8Native beta out 368 (bit-and (field-get Fp8PlanReq beta_u32 req 0) 4294967295))
+        ;; path_flags bit 3 = dense sm_90a kernel first, bit 2 = post-epilogue after native Lt.
+        (field-put! Fp8Attempts a0 out 440
+          (bit-or (shl (bit-and pf 8) 5)
+            (bit-or (shl (bit-and pf 4) 14)
+              (bit-or (shl (field-get Fp8PlanOut direct_do_amax out 0) 24)
+                      (shl (field-get Fp8PlanOut flags_direct_post out 0) 32)))))
+        (field-put! Fp8Attempts a1 out 440 a)
+        (field-put! Fp8Attempts a2 out 440 dq)
+        (return 0)))
+
     ;; Public C-ABI complete FP8 GEMM validator + path/scratch/key/flags planner.
     (def fp8_as_plan_gemm ((req (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len req) 208) (< (len out) 368)) (return -1))
+      (if (or (slice-null? req) (slice-null? out) (< (len req) 208) (< (len out) 368)) (return -1))
       (field-put! Fp8PlanOut err_id out 0 0)
       (let ((vrc i64 (call-leaf fp8_validate_req req out)))
         (if (!= vrc 0) (return vrc)))
@@ -535,6 +590,7 @@
         (let ((_k0 i64 (call-leaf fp8_put_key req out dts_dir (bit-or 208 (bit-or (shl lt_ep 16) (shl bm_dir 32)))))
               (_k1 i64 (call-leaf fp8_put_key req out dts_hw (bit-or 260 (shl 1 16))))
               (_k2 i64 (call-leaf fp8_put_key req out dts_fb (bit-or 312 (shl 1 16)))))
+          (if (>= (len out) 464) (return (call-leaf fp8_dispatch req out)))
           (return 0))))))
 
 ;; Autotune eligibility, top-K finalist ranking, median-of-3, and 4-element sort helpers.
@@ -542,7 +598,7 @@
   '(
     ;; Computes autotune eligibility & small/large policy from integer M*N*K.
     (def fp8_as_tune_plan ((m i64) (n i64) (k i64) (d_cu_dt i64) (out (slice u8 mut))) -> i64
-      (if (< (len out) 64) (return 0))
+      (if (or (slice-null? out) (< (len out) 64)) (return 0))
       (field-put! Fp8TunePlan eligible out 0 0)
       (if (or (<= m 0) (<= n 0) (<= k 0) (!= (umulh m n) 0)) (return 0))
       (let* ((mn i64 (* m n))

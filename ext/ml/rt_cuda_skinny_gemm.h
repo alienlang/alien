@@ -4,69 +4,18 @@
 #include "rt_common.h"
 #include <stddef.h>
 
-/* -------------------------------------------------------------------------
- * Skinny-M GEMM, two-pass argmax and FP32 prefill plan cache for the XFORM verbs
- * (rt_cuda_xform_ops.h routes into this header; sm_80 / sm_90, 0 spills, 0 stack).
- *
- *   rt_sk_argmax       XFORM_ARGMAX over [N, V]: pass 1 reduces C chunks of each row on C blocks,
- *                      pass 2 folds the C (value, index) pairs per row. NaN-first / larger value /
- *                      lowest index is a strict total order, so the ids are bit-identical to the
- *                      one-block kernel for every input (ties and NaNs included).
- *   rt_sk_gemm         XFORM_GEMM / CUDA_BF16_GEMV for 2 <= M <= 8 (packed rows, alpha 1, beta 0):
- *                      BF16 inputs on mma.sync m16n8k16 with FP32 accumulation (BF16 or F32 output),
- *                      FP32 inputs on strict IEEE fma.rn.f32 (never TF32). Each weight byte is read
- *                      once for all M rows with 16-byte loads; narrow outputs split K over CTAs and
- *                      fold the partials in a fixed order (deterministic, run-to-run identical).
- *   rt_sk_gemm_f32     Strict IEEE FP32 skinny-M GEMM for 1 <= M <= 64 (NT and NN, arbitrary
- *                      alpha/beta/lda/ldb/ldc), routed from both rt_cublas_gemm (GEMM/GEMM_INTO/
- *                      MATMUL and non-cuBLASLt GEMM_EPI fallback; fused bias/ReLU GEMM_EPI tries
- *                      cuBLASLt first) and rt_xf_gemm (XFORM_GEMM). Uses
- *                      in-CTA warp split-K (zero scratch buffers, 100% CUDA Graph capture-safe,
- *                      eagerly pre-loaded at cuBLAS init). Controlled by ALIEN_ML_SKINNY_GEMM
- *                      (0 = off, 1 = auto winning-envelope heuristic [default], 2 = force on).
- *   rt_sk_prefill      FP32 / BF16 XFORM_GEMM with M > 8 (prefill): a hot eager call of a shape times
- *                      classic cuBLAS and every cuBLASLt CUBLAS_COMPUTE_32F heuristic candidate of the
- *                      column-major TN and row-major NT formulations from a cold L2, then pins the
- *                      fastest (captures only replay a cached plan; FP32 compute, never TF32).
- *                      Opt-in ALIEN_ML_STATIC_WEIGHTS=1 (weights never written in place after first use)
- *                      also times an NN GEMM on a K-major copy of each FP32 weight, kept per slot
- *                      generation and released once the slot is freed and no graph is live.
- *
- * Every launch is stream-ordered and allocation-free under CUDA Graph capture. Scratch (argmax
- * partials, split-K partials and self-resetting arrival counters) is owned by one stream (eager)
- * or by one captured graph (a spare buffer claimed at capture and recycled after CGRAPH_FREE), so
- * concurrent graphs and streams never share it. Without scratch the kernels run unsplit or the
- * caller keeps its previous kernel, so every path stays correct.
- *
- * Pure-Alien PTX overlay (rt_cuda_skinny_gemm_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_skinny_gemm.aln (PTX 7.4, sm_80+;
- * defines RT_CUDA_SKINNY_PTX[], RT_CUDA_SKINNY_F32_PTX[], and RT_CUDA_BF16_GEMM_SWIGLU_PTX[];
- * 0 .local, 0 spills, 0 bytes stack frame across sm_80..sm_103a).
- * ------------------------------------------------------------------------- */
-
+/* Driver boundary for rt_skinny_gemm_leaves.aln. The generated PTX reads packed rows,
+ * accumulates in FP32 without TF32, and folds split-K partials in fixed order. Scratch and
+ * counters belong to a stream or captured graph, never both. A cold capture runs unsplit
+ * or defers to the caller. The prefill cache times only eager calls. */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_skinny_gemm_ptx.h"
 #endif
 
 enum { SK_FN_AM1 = 0, SK_FN_AM2, SK_FN_BF16_W4, SK_FN_BF16_W8, SK_FN_F32, SK_FN_COUNT };
-enum {
-    SK_F32_FN_GEMV_NT = 0,
-    SK_F32_FN_GEMV_NN,
-    SK_F32_FN_NT_16X16,
-    SK_F32_FN_NN_16X16,
-    SK_F32_FN_NT_16X32,
-    SK_F32_FN_NN_16X32,
-    SK_F32_FN_COUNT
-};
-enum {
-    SK_PLAN_DEFER = 0,
-    SK_PLAN_LT_COL = 1,
-    SK_PLAN_LT_ROW = 2,
-    SK_PLAN_KMAJOR = 3,
-    SK_PLAN_CLASSIC = 4,
-    SK_PLAN_KM_COL = 5,
-    SK_PLAN_KM_ROW = 6
-};
+enum { SK_F32_FN_COUNT = 6 };
+enum { SK_PLAN_DEFER, SK_PLAN_LT_COL, SK_PLAN_LT_ROW, SK_PLAN_KMAJOR, SK_PLAN_CLASSIC,
+       SK_PLAN_KM_COL, SK_PLAN_KM_ROW, SK_TRIAL_ABBA };
 
 #define SK_SCRATCH_BYTES ((size_t)2 << 20)
 #define SK_CNT_BYTES ((size_t)64 << 10)
@@ -89,42 +38,23 @@ enum {
 #define SK_SWIGLU_SMEM_BYTES (3u * (128u + 160u) * 128u)
 
 /* Flat C-ABI descriptors pinned to struct-layout definitions in rt_skinny_gemm_leaves.aln. */
+typedef struct { int64_t c, l_step, dt, pv_off, pi_off, gx1, gy1, gx2; } RtSkArgmaxPlan;
+typedef struct { int64_t dt_in, dt_out, x_ptr, w_ptr, m, n, k; } RtSkGemmReq;
+typedef struct { int64_t fn_idx, tiles, bx, want_splits, max_splits, per_split, of32, need_scratch, is_bf; } RtSkGemmPlan;
+typedef struct { int64_t mode, defer_m2_8_nt, a_ptr, b_ptr, m, n, k, tb, lda, ldb, ldc, alpha_bits, beta_bits; } RtSkF32Req;
+typedef struct { int64_t fn_idx, tiles, bx, flags, is_gemv; } RtSkF32Plan;
+typedef struct { int64_t arch_ok, has_m32, has_128x80, x_ptr, w_ptr, y_ptr, m, f, k; } RtSkSwigluReq;
+typedef struct { int64_t variant, grid, smem, used_m32; } RtSkSwigluPlan;
+typedef struct { int64_t row, km, ta, tb_op, dims[3][3]; } RtSkLtDescPlan;
 typedef struct {
-    int64_t c, l_step, dt, pv_off, pi_off, gx1, gy1, gx2;
-} RtSkArgmaxPlan;
-typedef struct {
-    int64_t dt_in, dt_out, x_ptr, w_ptr, m, n, k;
-} RtSkGemmReq;
-typedef struct {
-    int64_t fn_idx, tiles, bx, want_splits, max_splits, per_split, of32, need_scratch, is_bf;
-} RtSkGemmPlan;
-typedef struct {
-    int64_t mode, defer_m2_8_nt, a_ptr, b_ptr, m, n, k, tb, lda, ldb, ldc, alpha_bits, beta_bits;
-} RtSkF32Req;
-typedef struct {
-    int64_t fn_idx, tiles, bx, flags, is_gemv;
-} RtSkF32Plan;
-typedef struct {
-    int64_t arch_ok, has_m32, has_128x80, x_ptr, w_ptr, y_ptr, m, f, k;
-} RtSkSwigluReq;
-typedef struct {
-    int64_t variant, grid, smem, used_m32;
-} RtSkSwigluPlan;
-typedef struct {
-    int64_t row, km, ta, tb_op, ar, ac, lda, br, bc, ldb, cr, cc, ldc;
-} RtSkLtDescPlan;
-typedef struct {
-    int64_t m, dt, tb, tf32, deterministic, has_lt, plain_en, has_cb, has_gemm_ex, ptr_or, warmup_dry;
-} RtSkPrefillReq;
-typedef struct {
-    int64_t m, n, k, dt, tb;
-} RtSkPlanKey;
-typedef struct {
-    int64_t slot, gen, epoch, w, n, k;
-} RtSkKmKey;
-typedef struct {
-    int64_t gid, cap_seq, stream;
-} RtSkGraphKey;
+    RtSkLtDescPlan desc;
+    int64_t elements[3], es, ldb;
+    uint64_t steps;
+} RtSkRecipe;
+typedef struct { int64_t m, dt, tb, tf32, deterministic, has_lt, plain_en, has_cb, has_gemm_ex, ptr_or, warmup_dry, n, k; } RtSkPrefillReq;
+typedef struct { int64_t m, n, k, dt, tb; } RtSkPlanKey;
+typedef struct { int64_t slot, gen, epoch, w, n, k; } RtSkKmKey;
+typedef struct { int64_t gid, cap_seq, stream; } RtSkGraphKey;
 
 _Static_assert(sizeof(RtSkArgmaxPlan) == 64 && offsetof(RtSkArgmaxPlan, gx2) == 56 &&
                    sizeof(RtSkGemmReq) == 56 && offsetof(RtSkGemmReq, k) == 48 &&
@@ -133,8 +63,10 @@ _Static_assert(sizeof(RtSkArgmaxPlan) == 64 && offsetof(RtSkArgmaxPlan, gx2) == 
                    sizeof(RtSkF32Plan) == 40 && offsetof(RtSkF32Plan, is_gemv) == 32 &&
                    sizeof(RtSkSwigluReq) == 72 && offsetof(RtSkSwigluReq, k) == 64 &&
                    sizeof(RtSkSwigluPlan) == 32 && offsetof(RtSkSwigluPlan, used_m32) == 24 &&
-                   sizeof(RtSkLtDescPlan) == 104 && offsetof(RtSkLtDescPlan, ldc) == 96 &&
-                   sizeof(RtSkPrefillReq) == 88 && offsetof(RtSkPrefillReq, warmup_dry) == 80 &&
+                   sizeof(RtSkLtDescPlan) == 104 && offsetof(RtSkLtDescPlan, dims) == 32 &&
+                   sizeof(RtSkRecipe) == 152 && offsetof(RtSkRecipe, elements) == 104 && offsetof(RtSkRecipe, steps) == 144 &&
+                   sizeof(RtSkPrefillReq) == 104 && offsetof(RtSkPrefillReq, n) == 88 && offsetof(RtSkPrefillReq, k) == 96 &&
+                   SK_FN_F32 == 4 && SK_TRIAL_ABBA == 7 && SK_LT_CANDIDATES == 64 &&
                    sizeof(RtSkPlanKey) == 40 && offsetof(RtSkPlanKey, tb) == 32 &&
                    sizeof(RtSkKmKey) == 48 && offsetof(RtSkKmKey, k) == 40 &&
                    sizeof(RtSkGraphKey) == 24 && offsetof(RtSkGraphKey, stream) == 16 &&
@@ -150,48 +82,30 @@ _Static_assert(sizeof(RtSkArgmaxPlan) == 64 && offsetof(RtSkArgmaxPlan, gx2) == 
 #endif
 typedef struct { int64_t v0, v1, v2, v3, v4, v5, v6, v7; } RtW8fSkIo;
 #define SK_OFF(T, F, O) (offsetof(T, F) == (O))
-_Static_assert(sizeof(RtW8fSkIo) == 64 && SK_OFF(RtW8fSkIo, v0, 0) && SK_OFF(RtW8fSkIo, v1, 8) &&
-                   SK_OFF(RtW8fSkIo, v2, 16) && SK_OFF(RtW8fSkIo, v3, 24) && SK_OFF(RtW8fSkIo, v4, 32) &&
-                   SK_OFF(RtW8fSkIo, v5, 40) && SK_OFF(RtW8fSkIo, v6, 48) && SK_OFF(RtW8fSkIo, v7, 56),
-               "RtW8fSkIo layout mismatch");
-extern int64_t w8f_sk_reclaim_pools(uint8_t *gb, int64_t gbl, uint8_t *gk, int64_t gkl, uint8_t *eb, int64_t ebl,
-                                    uint8_t *es, int64_t esl, uint8_t *sp, int64_t spl, const uint8_t *cg, int64_t cgl,
-                                    const uint8_t *ls, int64_t lsl, uint8_t *io, int64_t iol);
-extern int64_t w8f_sk_km_sweep_slots(uint8_t *km, int64_t kml, uint8_t *kk, int64_t kkl, const uint8_t *sl, int64_t sll,
-                                     uint8_t *out_f, int64_t ofl, uint8_t *io, int64_t iol);
-extern int64_t w8f_sk_reset_km_plans(uint8_t *plans, int64_t plen, int64_t n_plans);
-extern int64_t w8f_sk_km_build_plan(int64_t is_cap, int64_t n_km, int64_t n, int64_t k, int64_t free_mem, uint8_t *out, int64_t ol);
-extern int64_t w8f_sk_prefill_plan(const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
-extern int64_t sk_as_parse_f32_mode(const uint8_t *s, int64_t n);
-extern int64_t sk_as_prefer_inplace(const uint8_t *s, int64_t n);
-extern int64_t sk_as_parse_budget_ns(const uint8_t *s, int64_t n);
-extern int64_t sk_as_swiglu_arch_ok(const uint8_t *s, int64_t n);
-extern int64_t sk_as_abba_reps(int64_t m, int64_t n, int64_t k);
-extern int64_t sk_as_abba_eligible(int64_t dt, const uint8_t *arch, int64_t n, int64_t m, int64_t N, int64_t k);
-extern int64_t sk_as_sort6_u32(uint8_t *vals, int64_t n);
-extern int64_t sk_as_plan_argmax(int64_t n, int64_t v, int64_t bf16, int64_t logits_ptr, uint8_t *out, int64_t olen);
-extern int64_t sk_as_plan_gemm(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
-extern int64_t sk_as_plan_gemm_f32(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
-extern int64_t sk_as_plan_rope_qkv(int64_t s, int64_t hq, int64_t hkv, int64_t dh);
-extern int64_t sk_as_plan_swiglu(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
-extern int64_t sk_as_plan_lt_desc(int64_t kind_flags, int64_t m, int64_t n, int64_t k, uint8_t *out, int64_t olen);
-extern int64_t sk_as_prefill_eligible(const uint8_t *req, int64_t rlen);
-extern int64_t sk_as_cgraph_ok(int64_t uses_static, int64_t cg_epoch, int64_t has_cx, int64_t sw, int64_t cx_epoch);
-extern int64_t sk_as_plan_find(const uint8_t *keys, int64_t klen, const uint8_t *ht, int64_t hlen, const uint8_t *tgt,
-                               int64_t tlen);
-extern int64_t sk_as_plan_ht_put(const uint8_t *keys, int64_t klen, uint8_t *ht, int64_t hlen, int64_t idx);
-extern int64_t sk_as_km_find(const uint8_t *keys, int64_t klen, const uint8_t *ht, int64_t hlen, const uint8_t *tgt,
-                             int64_t tlen);
-extern int64_t sk_as_km_ht_sync(const uint8_t *keys, int64_t klen, uint8_t *ht, int64_t hlen, int64_t op);
-extern int64_t sk_as_graph_buf_find(const uint8_t *keys, int64_t klen, const uint8_t *ht, int64_t hlen,
-                                    const uint8_t *tgt, int64_t tlen);
-extern int64_t sk_as_graph_ht_sync(const uint8_t *keys, int64_t klen, uint8_t *ht, int64_t hlen, int64_t op);
-extern int64_t sk_as_eager_buf_find(const uint8_t *streams, int64_t slen, int64_t n_eager, int64_t stream);
+_Static_assert(sizeof(RtW8fSkIo) == 64 && SK_OFF(RtW8fSkIo, v7, 56), "RtW8fSkIo layout mismatch");
+#define SK_IN(x) (const uint8_t *)&(x), (int64_t)sizeof(x)
+#define SK_IO(x) (uint8_t *)&(x), (int64_t)sizeof(x)
+#define SK_TEXT(s) (const uint8_t *)((s) ? (s) : ""), (int64_t)((s) ? strlen(s) : 0)
+#define SK_R const uint8_t *, int64_t
+#define SK_W uint8_t *, int64_t
+extern int64_t w8f_sk_reclaim_pools(SK_W, SK_W, SK_W, SK_W, SK_W, SK_R, SK_R, SK_W);
+extern int64_t w8f_sk_km_sweep_slots(SK_W, SK_W, SK_R, SK_W, SK_W), w8f_sk_reset_km_plans(SK_W, int64_t);
+extern int64_t w8f_sk_km_build_plan(int64_t, int64_t, int64_t, int64_t, int64_t, SK_W), w8f_sk_prefill_plan(SK_R, SK_W);
+extern int64_t w8a_fp8_tune_collect(SK_R, int64_t, int64_t, int64_t, int64_t, SK_W);
+extern int64_t sk_as_parse_f32_mode(SK_R), sk_as_prefer_inplace(SK_R), sk_as_parse_budget_ns(SK_R), sk_as_swiglu_arch_ok(SK_R);
+extern int64_t sk_as_abba_reps(int64_t, int64_t, int64_t), sk_as_abba_eligible(int64_t, SK_R, int64_t, int64_t, int64_t);
+extern int64_t sk_as_sort6_u32(SK_W), sk_as_plan_argmax(int64_t, int64_t, int64_t, int64_t, SK_W);
+extern int64_t sk_as_plan_gemm(SK_R, SK_W), sk_as_plan_gemm_f32(SK_R, SK_W), sk_as_plan_swiglu(SK_R, SK_W);
+extern int64_t sk_as_plan_rope_qkv(int64_t, int64_t, int64_t, int64_t), sk_as_prefill_eligible(SK_R);
+extern int64_t sk_as_plan_lt_desc(int64_t, int64_t, int64_t, int64_t, SK_W);
+extern int64_t sk_as_cgraph_ok(int64_t, int64_t, int64_t, int64_t, int64_t), sk_as_plan_find(SK_R, SK_R, SK_R);
+extern int64_t sk_as_plan_ht_put(SK_R, SK_W, int64_t), sk_as_km_find(SK_R, SK_R, SK_R), sk_as_km_ht_sync(SK_R, SK_W, int64_t);
+extern int64_t sk_as_graph_buf_find(SK_R, SK_R, SK_R), sk_as_graph_ht_sync(SK_R, SK_W, int64_t);
+extern int64_t sk_as_eager_buf_find(SK_R, int64_t, int64_t);
+#undef SK_R
+#undef SK_W
 
-typedef struct {
-    CUstream stream;
-    CUdeviceptr buf;
-} RtSkStreamBuf;
+typedef struct { CUstream stream; CUdeviceptr buf; } RtSkStreamBuf;
 typedef struct {
     int gid;
     uint64_t cap_seq;
@@ -263,8 +177,7 @@ static void rt_sk_free_buf(RtState *st, CUdeviceptr p) {
         (void)st->cu.cuMemFree_v2(p);
 }
 
-/* Runs after every CUDA graph is destroyed and every stream drained (chained from the late
- * teardown hook), so no replay can still reference a scratch buffer. */
+/* Runs after graph destruction and stream drain. Pinned buffers are released with their graph. */
 static void rt_sk_teardown(void *opaque) {
     RtState *st = opaque;
     RtSkinnyCtx *cx = st->cu.skinny;
@@ -309,7 +222,6 @@ static void rt_sk_chain_teardown(RtState *st) {
 /* Releases copies whose weight slot was freed/reallocated or whose static epoch was revoked (eager, no live graph). */
 static void rt_sk_km_sweep(RtState *st, RtSkinnyCtx *cx);
 
-/* Shared PTX kernel-table resolver for modules loaded via direct cuModuleLoadDataEx (pack-ptx safe). */
 static bool rt_sk_load_fns(RtState *st, CUresult r, CUmodule mod, const char *const *names, int count, CUfunction *fns,
                            CUmodule *out_mod, int *out_err) {
     *out_mod = NULL;
@@ -329,9 +241,7 @@ static bool rt_sk_load_fns(RtState *st, CUresult r, CUmodule mod, const char *co
     return true;
 }
 
-/* Returns the loaded context, or NULL (callers then keep their existing kernels). The module is
- * loaded on the first eager call; a capture never loads it. Every eager entry also releases stale
- * K-major weight copies (static-weight mode), so freed weights do not pin device memory. */
+/* Only eager entries may load PTX or release stale K-major weight copies. */
 static RtSkinnyCtx *rt_sk_ctx(RtState *st) {
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock || st->poisoned) return NULL;
     RtSkinnyCtx *cx = st->cu.skinny;
@@ -360,8 +270,7 @@ static RtSkinnyCtx *rt_sk_ctx(RtState *st) {
 #endif
 }
 
-/* Allocates one scratch buffer with zeroed counters (stream-ordered before any later use: eager
- * users share the stream, graph users start after CGRAPH_BEGIN drains every stream). */
+/* Zero counters on the owning stream, before any split launch. */
 static CUdeviceptr rt_sk_alloc_scratch(RtState *st) {
     CUdeviceptr p = 0;
     if (st->cu.is_capturing || st->cu.cuMemAlloc_v2(&p, SK_SCRATCH_BYTES) != CUDA_SUCCESS || !p) return 0;
@@ -373,19 +282,7 @@ static CUdeviceptr rt_sk_alloc_scratch(RtState *st) {
     return p;
 }
 
-static inline void rt_sk_graph_ht(RtSkinnyCtx *cx, int64_t op) {
-    (void)sk_as_graph_ht_sync((const uint8_t *)cx->graph_keys, (int64_t)sizeof(cx->graph_keys), (uint8_t *)cx->graph_ht,
-                              (int64_t)sizeof(cx->graph_ht), op);
-}
-
-static inline void rt_sk_km_ht(RtSkinnyCtx *cx, int64_t op) {
-    (void)sk_as_km_ht_sync((const uint8_t *)cx->km_keys, (int64_t)sizeof(cx->km_keys), (uint8_t *)cx->km_ht,
-                           (int64_t)sizeof(cx->km_ht), op);
-}
-
-/* Buffers of freed graphs (CGRAPH_FREE drains every stream first) and of destroyed streams return to
- * the spare list; their counters are already zero because every kernel resets what it used. Never
- * frees: a cuMemFree would invalidate an open capture (the eager path trims the list instead). */
+/* No frees during capture. The reclaim leaf computes trim and refill counts within the pool cap. */
 static RtW8fSkIo rt_sk_reclaim(RtState *st, RtSkinnyCtx *cx) {
     uint64_t ls[RT_MAX_STREAMS + 3];
     int nls = 0;
@@ -400,25 +297,16 @@ static RtW8fSkIo rt_sk_reclaim(RtState *st, RtSkinnyCtx *cx) {
     int64_t cgm = (int64_t)((uint64_t)sizeof(RtCudaGraph) | ((uint64_t)offsetof(RtCudaGraph, in_use) << 16) |
                             ((uint64_t)offsetof(RtCudaGraph, cap_seq) << 32));
     RtW8fSkIo io = {cx->n_graph, cx->n_eager, cx->n_spare, nls, cgm, 0, 0, 0};
-    if (w8f_sk_reclaim_pools((uint8_t *)cx->graph, (int64_t)sizeof(cx->graph), (uint8_t *)cx->graph_keys,
-                             (int64_t)sizeof(cx->graph_keys), (uint8_t *)cx->eager, (int64_t)sizeof(cx->eager),
-                             (uint8_t *)cx->eager_streams, (int64_t)sizeof(cx->eager_streams), (uint8_t *)cx->spare,
-                             (int64_t)sizeof(cx->spare), (const uint8_t *)st->cgraphs, (int64_t)sizeof(st->cgraphs),
-                             (const uint8_t *)ls, (int64_t)sizeof(ls), (uint8_t *)&io, (int64_t)sizeof(io)) != 0)
-        return (RtW8fSkIo){0};
+    if (w8f_sk_reclaim_pools(SK_IO(cx->graph), SK_IO(cx->graph_keys), SK_IO(cx->eager), SK_IO(cx->eager_streams),
+                             SK_IO(cx->spare), SK_IN(st->cgraphs), SK_IN(ls), SK_IO(io))) return (RtW8fSkIo){0};
     cx->n_graph = (int)io.v0;
     cx->n_eager = (int)io.v1;
     cx->n_spare = (int)io.v2;
-    if (io.v3) rt_sk_graph_ht(cx, -(int64_t)cx->n_graph - 1);
-    io.v4 = io.v4 < 0 ? 0 : (io.v4 > cx->n_spare ? cx->n_spare : io.v4);
-    int64_t max_bank = (int64_t)SK_SPARE_CAP - (int64_t)(cx->n_spare - io.v4) - (int64_t)cx->n_graph;
-    io.v5 = (io.v5 < 0 || max_bank <= 0) ? 0 : (io.v5 > max_bank ? max_bank : io.v5);
+    if (io.v3) (void)sk_as_graph_ht_sync(SK_IN(cx->graph_keys), SK_IO(cx->graph_ht), -(int64_t)cx->n_graph - 1);
     return io;
 }
 
-/* Capture with no spare left: a graph-private buffer from the capture-safe allocator, pinned to
- * the graph (freed with it) and zeroed by a captured memset node, so the split never depends on
- * how many spares happened to be banked. */
+/* Exhausted bank: pin a capture-safe allocation and record a memset node for its counters. */
 static CUdeviceptr rt_sk_capture_alloc(RtState *st, int gid) {
     CUdeviceptr p = 0;
     if (!st->cu.cuThreadExchangeStreamCaptureMode || !rt_cgraph_pin(st, gid, 0, SK_SCRATCH_BYTES)) return 0;
@@ -436,8 +324,6 @@ static CUdeviceptr rt_sk_capture_alloc(RtState *st, int gid) {
     return p;
 }
 
-/* Scratch of the current stream (eager) or of the capturing graph; 0 means "run without scratch".
- * Buffers are never shared by two streams or two graphs, so concurrent replays cannot race. */
 static CUdeviceptr rt_sk_scratch(RtState *st, RtSkinnyCtx *cx) {
     CUstream s = st->cu.stream;
     if (st->cu.is_capturing) {
@@ -445,9 +331,7 @@ static CUdeviceptr rt_sk_scratch(RtState *st, RtSkinnyCtx *cx) {
         if (gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].in_use || st->plan_own_capture) return 0;
         uint64_t seq = st->cgraphs[gid].cap_seq;
         RtSkGraphKey gk = {gid, (int64_t)seq, (int64_t)(uintptr_t)s};
-        int64_t hit = sk_as_graph_buf_find((const uint8_t *)cx->graph_keys, (int64_t)sizeof(cx->graph_keys),
-                                           (const uint8_t *)cx->graph_ht, (int64_t)sizeof(cx->graph_ht),
-                                           (const uint8_t *)&gk, (int64_t)sizeof(gk));
+        int64_t hit = sk_as_graph_buf_find(SK_IN(cx->graph_keys), SK_IN(cx->graph_ht), SK_IN(gk));
         if (hit >= 0) return cx->graph[hit].buf;
         (void)rt_sk_reclaim(st, cx);
         if (cx->n_graph >= SK_GRAPH_SLOTS) return 0;
@@ -457,18 +341,17 @@ static CUdeviceptr rt_sk_scratch(RtState *st, RtSkinnyCtx *cx) {
         int idx = cx->n_graph++;
         cx->graph[idx] = (RtSkGraphBuf){.gid = gid, .cap_seq = seq, .stream = s, .buf = p, .pinned = pinned};
         cx->graph_keys[idx] = gk;
-        rt_sk_graph_ht(cx, idx);
+        (void)sk_as_graph_ht_sync(SK_IN(cx->graph_keys), SK_IO(cx->graph_ht), idx);
         return p;
     }
     RtW8fSkIo io = rt_sk_reclaim(st, cx);
-    for (int64_t i = 0; i < io.v4 && cx->n_spare > 0; ++i) rt_sk_free_buf(st, cx->spare[--cx->n_spare]);
-    for (int64_t i = 0; i < io.v5 && cx->n_spare < SK_SPARE_CAP && cx->n_spare + cx->n_graph < SK_SPARE_CAP; ++i) {
+    for (int i = 0; i < io.v4; ++i) rt_sk_free_buf(st, cx->spare[--cx->n_spare]);
+    for (int i = 0; i < io.v5; ++i) {
         CUdeviceptr p = rt_sk_alloc_scratch(st);
         if (!p) break;
         cx->spare[cx->n_spare++] = p;
     }
-    int64_t ehit = sk_as_eager_buf_find((const uint8_t *)cx->eager_streams, (int64_t)sizeof(cx->eager_streams),
-                                        cx->n_eager, (int64_t)(uintptr_t)s);
+    int64_t ehit = sk_as_eager_buf_find(SK_IN(cx->eager_streams), cx->n_eager, (int64_t)(uintptr_t)s);
     if (ehit >= 0) return cx->eager[ehit].buf;
     if (cx->n_eager >= SK_STREAM_SLOTS) return 0;
     CUdeviceptr p = rt_sk_alloc_scratch(st);
@@ -496,15 +379,11 @@ static int rt_sk_do_launch(RtState *st, CUfunction fn, unsigned gx, unsigned gy,
     return 1;
 }
 
-/* -------------------------------------------------------------------------
- * Two-pass argmax. Returns 1 (done), -1 (launch error) or 0 (caller runs the one-block kernel:
- * single-chunk rows, no module, no scratch, or N beyond one grid dimension).
- * ------------------------------------------------------------------------- */
+/* Both passes use the same NaN-first, larger-value, lowest-index tie break. */
 static int rt_sk_argmax(RtState *st, CUdeviceptr logits, bool bf16, CUdeviceptr ids, bool ids64, int N, int V,
                         int ids_ld, CUdeviceptr pos, int wr_off, int T, char *errcode, char *errbuf, size_t errsz) {
     RtSkArgmaxPlan pl = {0};
-    if (!sk_as_plan_argmax(N, V, bf16 ? 1 : 0, (int64_t)(uint64_t)logits, (uint8_t *)&pl, (int64_t)sizeof(pl)))
-        return 0;
+    if (!sk_as_plan_argmax(N, V, bf16, (int64_t)logits, SK_IO(pl))) return 0;
     RtSkinnyCtx *cx = rt_sk_ctx(st);
     CUdeviceptr ws = cx ? rt_sk_scratch(st, cx) : 0;
     if (!ws) return 0;
@@ -522,33 +401,25 @@ static int rt_sk_argmax(RtState *st, CUdeviceptr logits, bool bf16, CUdeviceptr 
 /* Skinny-M GEMM y[M,N] = x[M,K] @ w[N,K]^T for 2 <= M <= 8 (packed rows, alpha 1, beta 0). */
 static int rt_sk_gemm(RtState *st, RtDtype dt_in, RtDtype dt_out, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
                       int M, int N, int K, char *errcode, char *errbuf, size_t errsz) {
-    RtSkGemmReq rq = {(int64_t)dt_in, (int64_t)dt_out, (int64_t)(uint64_t)x, (int64_t)(uint64_t)w, M, N, K};
+    RtSkGemmReq rq = {dt_in, dt_out, (int64_t)x, (int64_t)w, M, N, K};
     RtSkGemmPlan pl = {0};
-    if (!sk_as_plan_gemm((const uint8_t *)&rq, (int64_t)sizeof(rq), (uint8_t *)&pl, (int64_t)sizeof(pl))) return 0;
+    if (!sk_as_plan_gemm(SK_IN(rq), SK_IO(pl))) return 0;
     RtSkinnyCtx *cx = rt_sk_ctx(st);
     if (!cx) return 0;
-    CUdeviceptr ws = pl.need_scratch ? rt_sk_scratch(st, cx) : 0;
-    int S = ws ? (int)pl.max_splits : 1;
-    CUdeviceptr cnt = ws;
-    ws += ws ? SK_CNT_BYTES : 0;
-    int of32 = (int)pl.of32;
+    CUdeviceptr cnt = pl.need_scratch ? rt_sk_scratch(st, cx) : 0, ws = cnt ? cnt + SK_CNT_BYTES : 0;
+    int S = cnt ? (int)pl.max_splits : 1, of32 = (int)pl.of32;
     void *p[10] = {&x, &w, &y, &ws, &cnt, &M, &N, &K, &S, &of32};
-    return rt_sk_do_launch(st, cx->fn[pl.is_bf ? pl.fn_idx : SK_FN_F32], (unsigned)pl.tiles, (unsigned)S,
-                           pl.is_bf ? (unsigned)pl.bx : 128u, 0u, p,
+    return rt_sk_do_launch(st, cx->fn[pl.fn_idx], pl.tiles, S, pl.bx, 0, p,
                            pl.is_bf ? "XFORM_GEMM(skinny bf16)" : "XFORM_GEMM(skinny f32)", errcode, errbuf, errsz);
 }
 
-/* -------------------------------------------------------------------------
- * Strict IEEE FP32 skinny-M GEMM (1 <= M <= 64, NT and NN, arbitrary alpha/beta/ld).
- * Controlled by ALIEN_ML_SKINNY_GEMM: 0 = off (cuBLAS baseline), 1 = auto (default), 2 = force on.
- * In-CTA warp split-K requires zero scratch buffers and is 100% CUDA Graph capture/replay safe.
- * ------------------------------------------------------------------------- */
+/* ALIEN_ML_SKINNY_GEMM: 0 off, 1 auto, 2 forced. */
 static int rt_sk_f32_mode(void) {
     static int cached = -1;
     int m = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (m >= 0) return m;
     const char *v = getenv("ALIEN_ML_SKINNY_GEMM");
-    m = (int)sk_as_parse_f32_mode((const uint8_t *)(v ? v : ""), v ? (int64_t)strlen(v) : 0);
+    m = (int)sk_as_parse_f32_mode(SK_TEXT(v));
     __atomic_store_n(&cached, m, __ATOMIC_RELAXED);
     return m;
 }
@@ -570,9 +441,7 @@ static RtSkinnyCtx *rt_sk_f32_ctx(RtState *st) {
 #endif
 }
 
-/* Pre-loads the F32 skinny-M and BF16 fused GEMM+SwiGLU modules eagerly outside capture (called
- * from rt_cublas_init) so even a session whose very first GEMM occurs inside CUDA Graph capture
- * uses the exact same kernel as eager execution (preserving bitwise eager == replay parity). */
+/* Eager preloading gives the same kernel on the first capture as on a normal call. */
 static RtSkinnyCtx *rt_sk_swiglu_ctx(RtState *st);
 static void rt_sk_f32_preinit(RtState *st) {
     if (!st || st->cu.is_capturing) return;
@@ -580,7 +449,6 @@ static void rt_sk_f32_preinit(RtState *st) {
     (void)rt_sk_swiglu_ctx(st);
 }
 
-/* Shared arch predicate for fused BF16 GEMM+SwiGLU (sm_80..sm_99; Blackwell sm_100+ uses cuBLASLt). */
 static bool rt_sk_swiglu_arch_ok(const RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) return false;
     return sk_as_swiglu_arch_ok((const uint8_t *)st->sm_arch, (int64_t)strlen(st->sm_arch)) != 0;
@@ -604,11 +472,7 @@ static RtSkinnyCtx *rt_sk_swiglu_ctx(RtState *st) {
     CUfunction fn_rope = NULL;
     const char *rope_nm = "alien_sk_rope_qkv_bshd";
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_BF16_GEMM_SWIGLU_PTX, 0, NULL, NULL);
-    if (!rt_sk_load_fns(st, r, mod, &rope_nm, 1, &fn_rope, &loaded, &cx->swiglu_load_error) || !fn_rope) {
-        if (loaded) (void)st->cu.cuModuleUnload(loaded);
-        if (!cx->swiglu_load_error) cx->swiglu_load_error = -3;
-        return NULL;
-    }
+    if (!rt_sk_load_fns(st, r, mod, &rope_nm, 1, &fn_rope, &loaded, &cx->swiglu_load_error)) return NULL;
     if (rt_sk_swiglu_arch_ok(st)) {
         CUfunction fn_m32 = NULL, fn_sw = NULL;
         if (st->cu.cuModuleGetFunction(&fn_m32, loaded, "alien_sk_bf16_gemm_swiglu_m32") == CUDA_SUCCESS && fn_m32)
@@ -627,40 +491,23 @@ static RtSkinnyCtx *rt_sk_swiglu_ctx(RtState *st) {
 #endif
 }
 
-/* Reports whether the fused M<=32 BF16 GEMM+SwiGLU kernel (12 KiB static SMEM) is loaded and ready. */
-static int rt_sk_swiglu_m32_avail(RtState *st) {
+static int rt_sk_swiglu_mask(RtState *st) {
     RtSkinnyCtx *cx = rt_sk_swiglu_arch_ok(st) ? rt_sk_swiglu_ctx(st) : NULL;
-    return (cx && cx->fn_swiglu_m32) ? 1 : 0;
+    return cx ? (cx->fn_swiglu_m32 != NULL) | ((cx->fn_swiglu != NULL) << 1) : 0;
 }
-
-/* Reports whether the fused 128x80 BF16 GEMM+SwiGLU kernel (110592 B opt-in SMEM) is loaded and ready. */
-static int rt_sk_swiglu_128x80_avail(RtState *st) {
-    RtSkinnyCtx *cx = rt_sk_swiglu_arch_ok(st) ? rt_sk_swiglu_ctx(st) : NULL;
-    return (cx && cx->fn_swiglu) ? 1 : 0;
-}
-
-/* Reports whether any fused BF16 GEMM+SwiGLU kernel (m32 or 128x80) is available on this device. */
-static int rt_sk_swiglu_avail(RtState *st) {
-    return (rt_sk_swiglu_m32_avail(st) || rt_sk_swiglu_128x80_avail(st)) ? 1 : 0;
-}
-
-/* Reports how many DT_F32 prefill launches used a cuBLASLt INPLACE split-K (>1) plan. */
+static int rt_sk_swiglu_m32_avail(RtState *st) { return rt_sk_swiglu_mask(st) & 1; }
+static int rt_sk_swiglu_128x80_avail(RtState *st) { return rt_sk_swiglu_mask(st) >> 1; }
+static int rt_sk_swiglu_avail(RtState *st) { return rt_sk_swiglu_m32_avail(st) || rt_sk_swiglu_128x80_avail(st); }
 static uint64_t rt_sk_f32_inplace_hits(const RtState *st) {
     return (st && st->cu.skinny) ? ((const RtSkinnyCtx *)st->cu.skinny)->f32_inplace_hits : 0;
 }
-
-/* Reports the RT_LT_ALGO_SPLITK_NUM (>1) of the most recent DT_F32 INPLACE split-K launch. */
 static int rt_sk_f32_inplace_last_splitk(const RtState *st) {
     return (st && st->cu.skinny) ? ((const RtSkinnyCtx *)st->cu.skinny)->f32_inplace_last_splitk : 0;
 }
-
-/* Reports how many fused BF16 GEMM+SwiGLU launches executed the M<=32 kernel. */
 static uint64_t rt_sk_swiglu_m32_hits(const RtState *st) {
     return (st && st->cu.skinny) ? ((const RtSkinnyCtx *)st->cu.skinny)->swiglu_m32_hits : 0;
 }
 
-/* Fused single-launch GQA prefill NeoX RoPE + V-split in native BSHD layout.
- * Returns 1 (launched), -1 (error), or 0 (caller falls back to 2x XFORM_ROPE_FWD). */
 static int rt_sk_rope_qkv_bshd(RtState *st, CUdeviceptr qkv, CUdeviceptr q_out, CUdeviceptr k_out,
                                CUdeviceptr v_out, CUdeviceptr cos_tab, CUdeviceptr sin_tab,
                                int S, int Hq, int Hkv, int Dh, int ld, int pos_off, bool is_bf16,
@@ -674,26 +521,19 @@ static int rt_sk_rope_qkv_bshd(RtState *st, CUdeviceptr qkv, CUdeviceptr q_out, 
     return rt_sk_do_launch(st, cx->fn_rope_qkv, (unsigned)S, (unsigned)gy, 128u, 0u, p, "XFORM_ROPE_QKV_BSHD", errcode,
                            errbuf, errsz);
 }
-
-/* Fused BF16 Tensor-Core Gate+Up GEMM + SwiGLU:
- *   Y[M, F] = silu(X[M, K] @ W[0..F, K]^T) * (X[M, K] @ W[F..2F, K]^T).
- * Precision contract: when launched (16 <= M <= 128, K >= 64, K % 64 == 0), SiLU is applied
- * directly to the FP32 GEMM accumulators before final BF16 store (higher intermediate precision,
- * avoiding BF16 overflow/underflow of intermediate gate/up values), whereas the 2-step fallback
- * rounds intermediate gate/up through BF16 scratch before XFORM_SWIGLU_FWD.
- * Returns 1 (launched), -1 (error), or 0 (caller runs GEMM + SwiGLU fallback). */
+/* Fused SiLU consumes FP32 accumulators before the only BF16 rounding. */
 static int rt_sk_bf16_gemm_swiglu(RtState *st, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
                                   int M, int F, int K, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_sk_swiglu_arch_ok(st)) return 0;
     /* Run shape and alignment eligibility checks before loading the SwiGLU CUDA module. */
-    RtSkSwigluReq rq = {1, 1, 1, (int64_t)(uint64_t)x, (int64_t)(uint64_t)w, (int64_t)(uint64_t)y, M, F, K};
+    RtSkSwigluReq rq = {1, 1, 1, (int64_t)x, (int64_t)w, (int64_t)y, M, F, K};
     RtSkSwigluPlan pl = {0};
-    if (!sk_as_plan_swiglu((const uint8_t *)&rq, (int64_t)sizeof(rq), (uint8_t *)&pl, (int64_t)sizeof(pl))) return 0;
+    if (!sk_as_plan_swiglu(SK_IN(rq), SK_IO(pl))) return 0;
     RtSkinnyCtx *cx = rt_sk_swiglu_ctx(st);
     if (!cx) return 0;
     rq.has_m32 = cx->fn_swiglu_m32 ? 1 : 0;
     rq.has_128x80 = cx->fn_swiglu ? 1 : 0;
-    if (!sk_as_plan_swiglu((const uint8_t *)&rq, (int64_t)sizeof(rq), (uint8_t *)&pl, (int64_t)sizeof(pl))) return 0;
+    if (!sk_as_plan_swiglu(SK_IN(rq), SK_IO(pl))) return 0;
     CUfunction fn = pl.used_m32 ? cx->fn_swiglu_m32 : cx->fn_swiglu;
     void *p[6] = {&x, &w, &y, &M, &F, &K};
     int rc = rt_sk_do_launch(st, fn, (unsigned)pl.grid, 1u, 256u, (unsigned)pl.smem, p, "XFORM_GEMM_SWIGLU", errcode,
@@ -702,8 +542,7 @@ static int rt_sk_bf16_gemm_swiglu(RtState *st, CUdeviceptr x, CUdeviceptr w, CUd
     return rc;
 }
 
-/* Records that the currently capturing CUDA Graph depends on a static-weight K-major copy
- * from the given epoch, so CGRAPH_RUN refuses replay if XFORM_STATIC_WEIGHTS is later revoked. */
+/* Revoking static weights invalidates both cached plans and captured graphs from this epoch. */
 static void rt_sk_cgraph_record_static(RtState *st, uint64_t epoch) {
     if (!st || !st->cu.is_capturing || st->cu.capturing_gid <= 0 || st->cu.capturing_gid >= RT_MAX_CGRAPHS) return;
     RtCudaGraph *cg = &st->cgraphs[st->cu.capturing_gid];
@@ -711,24 +550,16 @@ static void rt_sk_cgraph_record_static(RtState *st, uint64_t epoch) {
     cg->static_kmajor_epoch = epoch;
 }
 
-/* Fails closed before replaying any CUDA Graph whose captured K-major FP32 weights were revoked. */
 static bool rt_sk_cgraph_validate(RtState *st, const RtCudaGraph *cg,
                                   char *errcode, char *errbuf, size_t errsz) {
     if (!cg) return true;
     const RtSkinnyCtx *cx = st ? (const RtSkinnyCtx *)st->cu.skinny : NULL;
-    if (!sk_as_cgraph_ok(cg->uses_static_kmajor ? 1 : 0, (int64_t)cg->static_kmajor_epoch, cx ? 1 : 0,
-                         (cx && cx->static_weights) ? 1 : 0, cx ? (int64_t)cx->static_epoch : 0)) {
-        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_STALE_HANDLE",
-                              "CUDA Graph captured static FP32 weights that were revoked; free and recapture");
-    }
-    return true;
+    return sk_as_cgraph_ok(cg->uses_static_kmajor, (int64_t)cg->static_kmajor_epoch, cx != NULL,
+                           cx && cx->static_weights, cx ? (int64_t)cx->static_epoch : 0) ||
+           rt_cgraph_fail(errcode, errbuf, errsz, "ERR_STALE_HANDLE",
+                          "CUDA Graph captured static FP32 weights that were revoked; free and recapture");
 }
 
-/* Declares (or revokes) static immutable inference weights for this session. When enabled,
- * FP32 M > 8 prefill GEMMs may cache K-major weight copies when NN times faster. When revoked,
- * static_epoch advances (invalidating every prior copy and refusing CGRAPH_RUN on previously
- * captured static-weight graphs) and cached K-major plans are reset so subsequent mutable or
- * re-enabled GEMMs never read stale copies. */
 static bool rt_sk_set_static_weights(RtState *st, bool enable, char *errcode, char *errbuf, size_t errsz) {
     if (!st || st->cu.is_capturing)
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_STATE",
@@ -752,79 +583,62 @@ static bool rt_sk_set_static_weights(RtState *st, bool enable, char *errcode, ch
     cx->static_weights = enable;
     if (!enable) {
         cx->static_epoch++;
-        (void)w8f_sk_reset_km_plans((uint8_t *)cx->plans, (int64_t)sizeof(cx->plans), cx->n_plans);
+        (void)w8f_sk_reset_km_plans(SK_IO(cx->plans), cx->n_plans);
         if (cx->n_km) rt_sk_km_sweep(st, cx);
     }
     return true;
 #endif
 }
 
-/* Returns 1 (launched), -1 (launch error), or 0 (caller keeps existing path / cuBLAS).
- * defer_m2_8_nt: true when called from rt_xf_gemm (where legacy rt_sk_gemm M=2..8 NT follows),
- * false when called from rt_cublas_gemm (which has no legacy M=2..8 NT fallback). */
+/* defer_m2_8_nt: the XFORM route has its own packed M=2..8 kernel, the cuBLAS route does not. */
 static int rt_sk_gemm_f32(RtState *st, CUdeviceptr a, CUdeviceptr b, CUdeviceptr c, int M, int N, int K, bool tb,
                           int lda, int ldb, int ldc, float alpha, float beta, bool defer_m2_8_nt,
                           char *errcode, char *errbuf, size_t errsz) {
     uint32_t abits = 0, bbits = 0;
     memcpy(&abits, &alpha, 4);
     memcpy(&bbits, &beta, 4);
-    RtSkF32Req rq = {rt_sk_f32_mode(), defer_m2_8_nt ? 1 : 0, (int64_t)(uint64_t)a, (int64_t)(uint64_t)b,
-                     M, N, K, tb ? 1 : 0, lda, ldb, ldc, (int64_t)abits, (int64_t)bbits};
+    RtSkF32Req rq = {rt_sk_f32_mode(), defer_m2_8_nt, (int64_t)a, (int64_t)b, M, N, K, tb, lda, ldb, ldc, abits, bbits};
     RtSkF32Plan pl = {0};
-    if (!sk_as_plan_gemm_f32((const uint8_t *)&rq, (int64_t)sizeof(rq), (uint8_t *)&pl, (int64_t)sizeof(pl))) return 0;
+    if (!sk_as_plan_gemm_f32(SK_IN(rq), SK_IO(pl))) return 0;
     RtSkinnyCtx *cx = rt_sk_f32_ctx(st);
     if (!cx) return 0;
     int flags = (int)pl.flags;
-    if (pl.is_gemv) {
-        void *p[9] = {&a, &b, &c, &N, &K, &ldb, &alpha, &beta, &flags};
-        return rt_sk_do_launch(st, cx->fn_f32[pl.fn_idx], (unsigned)pl.tiles, 1u, 128u, 0u, p,
-                               tb ? "GEMM(skinny f32 gemv nt)" : "GEMM(skinny f32 gemv nn)", errcode, errbuf, errsz);
-    }
-    void *p[12] = {&a, &b, &c, &M, &N, &K, &lda, &ldb, &ldc, &alpha, &beta, &flags};
-    return rt_sk_do_launch(st, cx->fn_f32[pl.fn_idx], (unsigned)pl.tiles, 1u, (unsigned)pl.bx, 0u, p,
-                           tb ? "GEMM(skinny f32 nt)" : "GEMM(skinny f32 nn)", errcode, errbuf, errsz);
+    void *gemv[] = {&a, &b, &c, &N, &K, &ldb, &alpha, &beta, &flags};
+    void *gemm[] = {&a, &b, &c, &M, &N, &K, &lda, &ldb, &ldc, &alpha, &beta, &flags};
+    static const char *const names[2][2] = {{"GEMM(skinny f32 nn)", "GEMM(skinny f32 nt)"},
+                                            {"GEMM(skinny f32 gemv nn)", "GEMM(skinny f32 gemv nt)"}};
+    return rt_sk_do_launch(st, cx->fn_f32[pl.fn_idx], (unsigned)pl.tiles, 1u, (unsigned)pl.bx, 0u,
+                           pl.is_gemv ? gemv : gemm, names[pl.is_gemv][tb], errcode, errbuf, errsz);
 }
 
 /* Prefill plan cache (FP32 / BF16, CUBLAS_COMPUTE_32F). */
 typedef struct {
-    RtLtOp op;
-    RtLtLayout a, b, c;
+    RtLtEntry e;
     const void *pa, *pb;
 } RtSkLtDesc;
 
-static void rt_sk_lt_desc_free(struct RtCublasLt *lt, RtSkLtDesc *d) {
-    if (d->c) lt->layout_destroy(d->c);
-    if (d->b) lt->layout_destroy(d->b);
-    if (d->a) lt->layout_destroy(d->a);
-    if (d->op) lt->op_destroy(d->op);
-    memset(d, 0, sizeof(*d));
-}
-
-/* Four equivalent formulations of y[M,N] = x[M,K] @ w[N,K]^T (w is wt[K,N] for the KM_* kinds):
- *   LT_COL  D[N,M] = op_T(w as col [K,N]) * x(col [K,M])        (the classic column-major mapping)
- *   LT_ROW  D[M,N] = x(row [M,K]) * op_T(w row [N,K]), every layout row-major
- *   KM_COL  D[N,M] = wt(col [N,K]) * x(col [K,M])                (NN on the K-major copy)
- *   KM_ROW  D[M,N] = x(row [M,K]) * wt(row [K,N]), every layout row-major */
+/* Lt column-major binds W first, row-major X first. K-major copies use NN instead of TN/NT. */
 static bool rt_sk_lt_desc(RtState *st, RtSkinnyCtx *cx, const RtSkPlan *p, int kind, CUdeviceptr x,
                           CUdeviceptr w, RtSkLtDesc *d) {
     struct RtCublasLt *lt = st->cublaslt;
     const cudaDataType_t dt = p->dt == DT_BF16 ? CUDA_R_16BF : CUDA_R_32F;
-    memset(d, 0, sizeof(*d));
-    int64_t kf = (int64_t)kind | ((p->tb ? 1 : 0) << 8) | ((cx->layout_set ? 1 : 0) << 9);
+    d->e.op = NULL;
+    d->e.first = d->e.second = d->e.out = d->e.transpose_input = NULL;
+    int kf = kind | (p->tb << 8) | ((cx->layout_set != NULL) << 9);
     RtSkLtDescPlan g = {0};
-    if (!sk_as_plan_lt_desc(kf, p->m, p->n, p->k, (uint8_t *)&g, (int64_t)sizeof(g))) return false;
+    if (!sk_as_plan_lt_desc(kf, p->m, p->n, p->k, SK_IO(g))) return false;
     int32_t ta = (int32_t)g.ta, tb = (int32_t)g.tb_op, order = 1;
-    cublasStatus_t s = lt->op_create(&d->op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(d->op, RT_LT_DESC_TRANSA, &ta, sizeof(ta));
-    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(d->op, RT_LT_DESC_TRANSB, &tb, sizeof(tb));
-    RtLtLayout *lays[3] = {&d->a, &d->b, &d->c};
-    const int64_t dims[3][3] = {{g.ar, g.ac, g.lda}, {g.br, g.bc, g.ldb}, {g.cr, g.cc, g.ldc}};
+    cublasStatus_t s = lt->op_create(&d->e.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(d->e.op, RT_LT_DESC_TRANSA, &ta, sizeof(ta));
+    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(d->e.op, RT_LT_DESC_TRANSB, &tb, sizeof(tb));
+    RtLtLayout *lays[3] = {&d->e.first, &d->e.second, &d->e.out};
     for (int i = 0; i < 3 && s == CUBLAS_STATUS_SUCCESS; ++i) {
-        s = lt->layout_create(lays[i], dt, (uint64_t)dims[i][0], (uint64_t)dims[i][1], dims[i][2]);
+        s = lt->layout_create(lays[i], dt, g.dims[i][0], g.dims[i][1], g.dims[i][2]);
         if (s == CUBLAS_STATUS_SUCCESS && g.row) s = cx->layout_set(*lays[i], 1, &order, sizeof(order));
     }
     if (s != CUBLAS_STATUS_SUCCESS) {
-        rt_sk_lt_desc_free(lt, d);
+        rt_lt_entry_destroy(lt, &d->e);
+        memset(d, 0, sizeof(*d));
         return false;
     }
     d->pa = (const void *)(uintptr_t)(g.row ? x : w);
@@ -832,9 +646,7 @@ static bool rt_sk_lt_desc(RtState *st, RtSkinnyCtx *cx, const RtSkPlan *p, int k
     return true;
 }
 
-/* One cuBLASLt launch: 1 launched, 0 nothing launched (a workspace algorithm found no graph lease or
- * stream workspace), -1 the library refused or failed (*status). Eager calls use the stream
- * workspace, captures the graph's private lease. */
+/* 0 means no lease, not a launch failure. Captures never take the eager stream workspace. */
 static int rt_sk_lt_run(RtState *st, const RtSkLtDesc *d, CUdeviceptr y, const RtLtAlgo *algo, size_t bytes,
                         cublasStatus_t *status) {
     struct RtCublasLt *lt = st->cublaslt;
@@ -852,13 +664,12 @@ static int rt_sk_lt_run(RtState *st, const RtSkLtDesc *d, CUdeviceptr y, const R
     }
     const float alpha = 1.0f, beta = 0.0f;
     void *out = (void *)(uintptr_t)y;
-    *status = lt->matmul(lt->handle, d->op, &alpha, d->pa, d->a, d->pb, d->b, &beta, out, d->c, out, d->c, algo,
-                         (void *)(uintptr_t)ws, bytes, st->cu.stream);
+    *status = lt->matmul(lt->handle, d->e.op, &alpha, d->pa, d->e.first, d->pb, d->e.second, &beta, out, d->e.out,
+                         out, d->e.out, algo, (void *)(uintptr_t)ws, bytes, st->cu.stream);
     return *status == CUBLAS_STATUS_SUCCESS ? 1 : -1;
 }
 
-/* Classic cuBLAS launch with the XFORM math policy (default math: FP32 compute, never TF32). wt != 0
- * selects the NN GEMM on the K-major weight copy wt[K, N] (eager timing only). */
+/* Default FP32 compute, never TF32. Restore the caller's pedantic policy on all exits. */
 static cublasStatus_t rt_sk_classic(RtState *st, const RtSkPlan *p, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
                                     CUdeviceptr wt) {
     const float one = 1.0f, zero = 0.0f;
@@ -866,14 +677,12 @@ static cublasStatus_t rt_sk_classic(RtState *st, const RtSkPlan *p, CUdeviceptr 
     int M = p->m, N = p->n, K = p->k;
     cublasStatus_t s;
     bool mm = cb->cublasSetMathMode && cb->cublasSetMathMode(cb->handle, CUBLAS_DEFAULT_MATH) == CUBLAS_STATUS_SUCCESS;
-    if (wt || !p->tb)
-        s = cb->cublasSgemm_v2(cb->handle, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &one,
-                               (const float *)(uintptr_t)(wt ? wt : w), N, (const float *)(uintptr_t)x, K, &zero,
-                               (float *)(uintptr_t)y, N);
-    else if (p->dt == DT_F32)
-        s = cb->cublasSgemm_v2(cb->handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, (const float *)(uintptr_t)w, K,
-                               (const float *)(uintptr_t)x, K, &zero, (float *)(uintptr_t)y, N);
-    else
+    if (p->dt == DT_F32) {
+        bool tn = p->tb && !wt;
+        s = cb->cublasSgemm_v2(cb->handle, tn ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &one,
+                               (const float *)(uintptr_t)(wt ? wt : w), tn ? K : N, (const float *)(uintptr_t)x, K,
+                               &zero, (float *)(uintptr_t)y, N);
+    } else
         s = cb->cublasGemmEx(cb->handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, (const void *)(uintptr_t)w,
                              CUDA_R_16BF, K, (const void *)(uintptr_t)x, CUDA_R_16BF, K, &zero, (void *)(uintptr_t)y,
                              CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -884,86 +693,75 @@ static cublasStatus_t rt_sk_classic(RtState *st, const RtSkPlan *p, CUdeviceptr 
     return s;
 }
 
-/* One launch of a candidate (d == NULL: classic cuBLAS, wt != 0: classic NN on the K-major copy). */
-static cublasStatus_t rt_sk_launch_cand(RtState *st, const RtSkLtDesc *d, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
-                                        const RtLtAlgo *algo, size_t bytes, const RtSkPlan *p, CUdeviceptr wt) {
-    if (!d) return rt_sk_classic(st, p, x, w, y, wt);
-    cublasStatus_t s = CUBLAS_STATUS_SUCCESS;
-    return rt_sk_lt_run(st, d, y, algo, bytes, &s) == 0 ? (cublasStatus_t)15 : s;
+/* A null descriptor times classic cuBLAS, optionally with a K-major weight. */
+typedef struct {
+    RtState *st;
+    RtSkinnyCtx *cx;
+    RtSkPlan *plan;
+    CUdeviceptr x, w, y;
+    uint64_t deadline;
+    RtLtPreference pref;
+    bool force;
+} RtSkSearch;
+typedef struct {
+    const RtSkLtDesc *desc;
+    const RtLtAlgo *algo;
+    size_t bytes;
+    CUdeviceptr wt;
+} RtSkCandidate;
+
+static bool rt_sk_launch_cand(const RtSkSearch *s, RtSkCandidate c) {
+    RtState *st = s->st;
+    cublasStatus_t rc;
+    if (!c.desc) rc = rt_sk_classic(st, s->plan, s->x, s->w, s->y, c.wt);
+    else if (!rt_sk_lt_run(st, c.desc, s->y, c.algo, c.bytes, &rc)) return false;
+    if (rc != CUBLAS_STATUS_SUCCESS && rc != (cublasStatus_t)15) st->poisoned = true;
+    return rc == CUBLAS_STATUS_SUCCESS;
 }
 
-/* Records ev1, waits up to deadline, and returns elapsed ms from ev0 (INFINITY on timeout or error). */
-static float rt_sk_event_ms(RtState *st, RtSkinnyCtx *cx, uint64_t deadline) {
-    if (st->cu.cuEventRecord(cx->ev1, st->cu.stream) != CUDA_SUCCESS) {
-        st->poisoned = true;
-        return INFINITY;
-    }
-    if (!rt_lt_wait_event(st, cx->ev1, deadline)) return INFINITY;
-    float ms = 0.0f;
-    if (st->cu.cuEventElapsedTime(&ms, cx->ev0, cx->ev1) != CUDA_SUCCESS) {
-        st->poisoned = true;
-        return INFINITY;
-    }
-    return ms;
-}
-
-/* Mean GPU time of SK_TUNE_REPS launches after one warmup. Each timed launch starts from a cold L2
- * (SK_FLUSH_BYTES are written first, untimed), as in a real model where every layer streams new
- * weights; repeating one weight would favour candidates that hit L2. INFINITY when the candidate is
- * refused, the deadline passes (events are polled, never waited on blindly) or a launch fails; a
- * failure that is not a refusal poisons the session (it may be an asynchronous fault). */
-static float rt_sk_time(RtState *st, RtSkinnyCtx *cx, const RtSkLtDesc *d, CUdeviceptr x, CUdeviceptr w,
-                        CUdeviceptr y, const RtLtAlgo *algo, size_t bytes, const RtSkPlan *p, uint64_t deadline,
-                        CUdeviceptr wt, float prune_ms) {
-    float total = 0.0f;
-    for (int i = 0; i <= SK_TUNE_REPS; ++i) {
-        if (!rt_lt_budget_left(deadline)) return INFINITY;
-        if (cx->flush && st->cu.cuMemsetD8Async(cx->flush, (unsigned char)i, SK_FLUSH_BYTES, st->cu.stream) != CUDA_SUCCESS) {
-            st->poisoned = true;
-            return INFINITY;
-        }
-        if (i > 0 && st->cu.cuEventRecord(cx->ev0, st->cu.stream) != CUDA_SUCCESS) {
-            st->poisoned = true;
-            return INFINITY;
-        }
-        cublasStatus_t s = rt_sk_launch_cand(st, d, x, w, y, algo, bytes, p, wt);
-        if (s != CUBLAS_STATUS_SUCCESS) {
-            if (s != (cublasStatus_t)15) st->poisoned = true;
-            return INFINITY;
-        }
-        if (i == 0) continue;
-        float ms = rt_sk_event_ms(st, cx, deadline);
+/* Cold samples flush L2 before each launch, including an untimed warmup. ABBA bursts instead
+ * use one event pair for the entire batch. Never wait on a GPU event past the search deadline. */
+static float rt_sk_time(const RtSkSearch *s, RtSkCandidate c, int burst, float prune) {
+    RtState *st = s->st;
+    RtSkinnyCtx *cx = s->cx;
+    CudaApi *cu = &st->cu;
+    float total = 0;
+    for (int i = burst ? SK_TUNE_REPS : 0; i <= SK_TUNE_REPS; ++i) {
+        if (!rt_lt_budget_left(s->deadline)) return INFINITY;
+        if (!burst && cx->flush && cu->cuMemsetD8Async(cx->flush, (unsigned char)i, SK_FLUSH_BYTES, cu->stream) != CUDA_SUCCESS)
+            goto fault;
+        if (i && cu->cuEventRecord(cx->ev0, cu->stream) != CUDA_SUCCESS) goto fault;
+        for (int j = 0; j < (burst ? burst : 1); ++j)
+            if (!rt_sk_launch_cand(s, c)) return INFINITY;
+        if (!i) continue;
+        if (cu->cuEventRecord(cx->ev1, cu->stream) != CUDA_SUCCESS) goto fault;
+        if (!rt_lt_wait_event(st, cx->ev1, s->deadline)) return INFINITY;
+        float ms = 0;
+        if (cu->cuEventElapsedTime(&ms, cx->ev0, cx->ev1) != CUDA_SUCCESS) goto fault;
         if (!isfinite(ms)) return INFINITY;
-        if (i == 1 && ms > prune_ms) return ms;
+        if (burst) return ms > 0 ? ms / (float)burst : INFINITY;
+        if (i == 1 && ms > prune) return ms;
         total += ms;
     }
-    return total > 0.0f ? total / SK_TUNE_REPS : INFINITY;
+    return total > 0 ? total / SK_TUNE_REPS : INFINITY;
+fault:
+    st->poisoned = true;
+    return INFINITY;
 }
 
-static inline float rt_sk_time_classic(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
-                                       const RtSkPlan *p, uint64_t dl, CUdeviceptr wt) {
-    return rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, p, dl, wt, INFINITY);
+static float rt_sk_time_classic(const RtSkSearch *s, CUdeviceptr wt) {
+    return rt_sk_time(s, (RtSkCandidate){.wt = wt}, 0, INFINITY);
 }
 
-/* -------------------------------------------------------------------------
- * Opt-in static-weight mode (ALIEN_ML_STATIC_WEIGHTS=1): the caller declares that every FP32 [N, K]
- * B operand of a packed XFORM_GEMM (the weights of an inference deployment) is never written in place
- * after its first use, so a K-major copy may be kept and the GEMM run as NN (prefill and any M > 8
- * call). Each copy costs N*K*4 bytes of device memory outside the slot accounting. Copies are bound
- * to (slot, generation, base pointer): a freed or reallocated slot never reuses one, and stale copies
- * are released on the next eager call once no graph is live.
- * ------------------------------------------------------------------------- */
+/* Static copies are keyed by slot generation, epoch, base pointer and shape. */
 static void rt_sk_km_sweep_or_evict(RtState *st, RtSkinnyCtx *cx, int evict_idx) {
     if (cx->n_km <= 0) return;
     CUdeviceptr freed[SK_KMAJOR_SLOTS];
     RtW8fSkIo io = {cx->n_km, cx->static_weights ? 1 : 0, (int64_t)cx->static_epoch, evict_idx, RT_MAX_SLOTS, 0, 0, 0};
-    if (w8f_sk_km_sweep_slots((uint8_t *)cx->km, (int64_t)sizeof(cx->km), (uint8_t *)cx->km_keys,
-                              (int64_t)sizeof(cx->km_keys), (const uint8_t *)st->slots, (int64_t)sizeof(st->slots),
-                              (uint8_t *)freed, (int64_t)sizeof(freed), (uint8_t *)&io, (int64_t)sizeof(io)) != 0)
-        return;
+    if (w8f_sk_km_sweep_slots(SK_IO(cx->km), SK_IO(cx->km_keys), SK_IN(st->slots), SK_IO(freed), SK_IO(io))) return;
     for (int64_t i = 0; i < io.v1; ++i) rt_sk_free_buf(st, freed[i]);
     cx->n_km = (int)io.v0;
-    if (io.v2) rt_sk_km_ht(cx, -(int64_t)cx->n_km - 1);
+    if (io.v2) (void)sk_as_km_ht_sync(SK_IN(cx->km_keys), SK_IO(cx->km_ht), -(int64_t)cx->n_km - 1);
 }
 
 static void rt_sk_km_sweep(RtState *st, RtSkinnyCtx *cx) {
@@ -971,22 +769,20 @@ static void rt_sk_km_sweep(RtState *st, RtSkinnyCtx *cx) {
 }
 
 static RtSkKmajor *rt_sk_km_find(RtState *st, RtSkinnyCtx *cx, int slot, CUdeviceptr w, int N, int K) {
-    if (slot < 0 || !st->slots[slot].in_use) return NULL;
-    RtSkKmKey tgt = {slot, (int64_t)st->slots[slot].gen, (int64_t)cx->static_epoch, (int64_t)(uint64_t)w, N, K};
-    int64_t idx = sk_as_km_find((const uint8_t *)cx->km_keys, (int64_t)sizeof(cx->km_keys), (const uint8_t *)cx->km_ht,
-                                (int64_t)sizeof(cx->km_ht), (const uint8_t *)&tgt, (int64_t)sizeof(tgt));
-    return (idx >= 0 && st->slots[slot].dev_ptr == w) ? &cx->km[idx] : NULL;
+    if (slot <= 0 || slot >= RT_MAX_SLOTS || !st->slots[slot].in_use || st->slots[slot].dev_ptr != w) return NULL;
+    RtSkKmKey tgt = {slot, (int64_t)st->slots[slot].gen, (int64_t)cx->static_epoch, (int64_t)w, N, K};
+    int64_t idx = sk_as_km_find(SK_IN(cx->km_keys), SK_IN(cx->km_ht), SK_IN(tgt));
+    return idx >= 0 ? &cx->km[idx] : NULL;
 }
 
-/* Builds the K-major copy wt[K, N] of w[N, K] (eager only) with a cuBLASLt transpose, keeping
- * SK_KMAJOR_RESERVE bytes of device memory free. Returns NULL when it cannot. */
 static RtSkKmajor *rt_sk_km_build(RtState *st, RtSkinnyCtx *cx, int slot, CUdeviceptr w, int N, int K) {
     struct RtCublasLt *lt = st->cublaslt;
-    if (st->cu.is_capturing || cx->n_km >= SK_KMAJOR_SLOTS || N <= 0 || K <= 0 || !st->cu.cuMemGetInfo_v2) return NULL;
+    if (slot <= 0 || slot >= RT_MAX_SLOTS || !st->slots[slot].in_use || st->slots[slot].dev_ptr != w ||
+        st->cu.is_capturing || cx->n_km >= SK_KMAJOR_SLOTS || !st->cu.cuMemGetInfo_v2) return NULL;
     size_t fr = 0, total = 0;
     RtW8fSkIo bo = {0};
     if (st->cu.cuMemGetInfo_v2(&fr, &total) != CUDA_SUCCESS ||
-        !w8f_sk_km_build_plan(0, cx->n_km, N, K, (int64_t)fr, (uint8_t *)&bo, (int64_t)sizeof(bo)))
+        !w8f_sk_km_build_plan(0, cx->n_km, N, K, (int64_t)fr, SK_IO(bo)))
         return NULL;
     size_t bytes = (size_t)bo.v0;
     CUdeviceptr wt = 0;
@@ -1012,11 +808,10 @@ static RtSkKmajor *rt_sk_km_build(RtState *st, RtSkinnyCtx *cx, int slot, CUdevi
         return NULL;
     }
     int idx = cx->n_km++;
-    cx->km[idx] = (RtSkKmajor){
-        .slot = slot, .gen = st->slots[slot].gen, .epoch = cx->static_epoch, .w = w, .wt = wt, .n = N, .k = K};
-    cx->km_keys[idx] =
-        (RtSkKmKey){slot, (int64_t)st->slots[slot].gen, (int64_t)cx->static_epoch, (int64_t)(uint64_t)w, N, K};
-    rt_sk_km_ht(cx, idx);
+    uint64_t gen = st->slots[slot].gen, epoch = cx->static_epoch;
+    cx->km[idx] = (RtSkKmajor){.slot = slot, .gen = gen, .epoch = epoch, .w = w, .wt = wt, .n = N, .k = K};
+    cx->km_keys[idx] = (RtSkKmKey){slot, (int64_t)gen, (int64_t)epoch, (int64_t)w, N, K};
+    (void)sk_as_km_ht_sync(SK_IN(cx->km_keys), SK_IO(cx->km_ht), idx);
     return &cx->km[idx];
 }
 
@@ -1034,191 +829,142 @@ static int rt_sk_algo_f32_inplace_splitk(const struct RtCublasLt *lt, const RtLt
     return (int)splitk;
 }
 
-/* Opt-in sanitizer/test knob: when ALIEN_ML_SK_PREFER_F32_INPLACE=1, DT_F32 M>=256 tuning
- * restricts to RT_LT_RED_INPLACE split-K (>1) candidates even under synccheck/racecheck barrier
- * instrumentation (where split-K measures artificially slower than non-split-K). Off in prod. */
-static bool rt_sk_prefer_f32_inplace(void) {
-    const char *env = getenv("ALIEN_ML_SK_PREFER_F32_INPLACE");
-    return env && sk_as_prefer_inplace((const uint8_t *)env, (int64_t)strlen(env)) != 0;
-}
-
 static inline RtW8fSkIo rt_sk_prefill_query(int64_t kind, int64_t calls, RtDtype dt, int m, int wslot,
                                             uint64_t budget_ns, int64_t flags) {
     RtW8fSkIo in = {kind, calls, (int64_t)dt, m, wslot, (int64_t)budget_ns, flags, 0}, out = {0};
-    if (w8f_sk_prefill_plan((const uint8_t *)&in, (int64_t)sizeof(in), (uint8_t *)&out, (int64_t)sizeof(out)) != 0)
+    if (w8f_sk_prefill_plan(SK_IN(in), SK_IO(out)) != 0)
         return (RtW8fSkIo){0};
     return out;
 }
 
-static int rt_sk_lt_heur(struct RtCublasLt *lt, const RtSkLtDesc *d, RtLtPreference pref, int max_c,
-                         RtLtHeuristic *cand) {
-    int count = 0;
-    RtLtPreference ps[2] = {pref, lt->pref};
-    for (int i = 0; i < (pref == lt->pref ? 1 : 2) && count <= 0; ++i)
-        if (lt->heuristic(lt->handle, d->op, d->a, d->b, d->c, d->c, ps[i], max_c, cand, &count) !=
-            CUBLAS_STATUS_SUCCESS)
-            count = 0;
-    return count;
+/* The same 96-byte Lt records and workspace limit are used by the FP8 tuner. The collector
+ * bounds malformed driver counts, retains order and applies the ABBA limit before filtering. */
+typedef struct { int64_t first, count; uint8_t ids[64]; } RtSkTrials;
+static int rt_sk_lt_heur(const RtSkSearch *s, const RtSkLtDesc *d, RtLtHeuristic *hs, int cap, RtSkTrials *out) {
+    struct RtCublasLt *lt = s->st->cublaslt;
+    RtLtPreference ps[] = {s->pref, lt->pref};
+    int n = 0;
+    for (int i = 0; i < (s->pref == lt->pref ? 1 : 2) && n <= 0; ++i)
+        if (lt->heuristic(lt->handle, d->e.op, d->e.first, d->e.second, d->e.out, d->e.out, ps[i], cap, hs, &n) !=
+            CUBLAS_STATUS_SUCCESS) n = 0;
+    (void)w8a_fp8_tune_collect((const uint8_t *)hs, cap * (int64_t)sizeof(*hs), n, cap == 16 ? 8 : cap, 1,
+                               RT_LT_WORKSPACE_BYTES, SK_IO(*out));
+    return n;
 }
 
-/* Times every heuristic candidate of one formulation, keeping the best in *plan / *best. */
-static void rt_sk_tune_kind(RtState *st, RtSkinnyCtx *cx, int kind, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
-                            RtSkPlan *plan, float *best, uint64_t deadline) {
-    struct RtCublasLt *lt = st->cublaslt;
+static void rt_sk_accept(RtSkPlan *plan, int kind, const RtLtHeuristic *h) {
+    plan->kind = kind;
+    plan->algo = h->algo;
+    plan->ws = h->workspace_size;
+}
+
+static void rt_sk_tune_kind(const RtSkSearch *s, int kind, CUdeviceptr w, float *best) {
+    RtState *st = s->st;
     RtSkLtDesc d;
-    if (!rt_sk_lt_desc(st, cx, plan, kind, x, w, &d)) return;
-    RtLtHeuristic cand[SK_LT_CANDIDATES];
-    int64_t pfl = (rt_sk_prefer_f32_inplace() ? 8 : 0) | (lt->pref16 ? 16 : 0) | (rt_gemm_fp32_reduction() ? 32 : 0);
-    RtW8fSkIo po = rt_sk_prefill_query(0, 0, plan->dt, plan->m, 0, 0, pfl);
-    bool force_inplace = (po.v3 & 4) != 0;
-    int count = rt_sk_lt_heur(lt, &d, (po.v3 & 8) ? lt->pref16 : lt->pref, SK_LT_CANDIDATES, cand);
-    for (int i = 0; i < count && !st->poisoned && rt_lt_budget_left(deadline); ++i) {
-        if (cand[i].state != CUBLAS_STATUS_SUCCESS || cand[i].workspace_size > RT_LT_WORKSPACE_BYTES) continue;
-        if (force_inplace) {
-            if (rt_sk_algo_f32_inplace_splitk(lt, &cand[i].algo) <= 1) continue;
-            cublasStatus_t s = rt_sk_launch_cand(st, &d, x, w, y, &cand[i].algo, cand[i].workspace_size, plan, 0);
-            if (s != CUBLAS_STATUS_SUCCESS) {
-                if (s != (cublasStatus_t)15) st->poisoned = true;
-                continue;
-            }
-            if (st->cu.cuEventRecord(cx->ev1, st->cu.stream) != CUDA_SUCCESS || !rt_lt_wait_event(st, cx->ev1, deadline))
-                break;
-            *best = 0.0f;
-            plan->kind = kind;
-            plan->algo = cand[i].algo;
-            plan->ws = cand[i].workspace_size;
+    if (!rt_sk_lt_desc(st, s->cx, s->plan, kind, s->x, w, &d)) return;
+    RtLtHeuristic hs[SK_LT_CANDIDATES];
+    RtSkTrials trials;
+    rt_sk_lt_heur(s, &d, hs, SK_LT_CANDIDATES, &trials);
+    for (int i = 0; i < trials.count && !st->poisoned && rt_lt_budget_left(s->deadline); ++i) {
+        const RtLtHeuristic *h = &hs[trials.ids[i]];
+        RtSkCandidate c = {&d, &h->algo, h->workspace_size, 0};
+        if (s->force) {
+            if (!rt_sk_algo_f32_inplace_splitk(st->cublaslt, c.algo) || !rt_sk_launch_cand(s, c)) continue;
+            if (st->cu.cuEventRecord(s->cx->ev1, st->cu.stream) != CUDA_SUCCESS ||
+                !rt_lt_wait_event(st, s->cx->ev1, s->deadline)) break;
+            rt_sk_accept(s->plan, kind, h);
             break;
         }
-        float ms =
-            rt_sk_time(st, cx, &d, x, w, y, &cand[i].algo, cand[i].workspace_size, plan, deadline, 0, *best * 1.25f);
+        float ms = rt_sk_time(s, c, 0, *best * 1.25f);
         if (ms < *best) {
             *best = ms;
-            plan->kind = kind;
-            plan->algo = cand[i].algo;
-            plan->ws = cand[i].workspace_size;
+            rt_sk_accept(s->plan, kind, h);
         }
     }
-    rt_sk_lt_desc_free(lt, &d);
+    rt_lt_entry_destroy(st->cublaslt, &d.e);
 }
 
-/* One eager launch through the shared cuBLASLt route seeds its descriptor (and its no-workspace
- * algorithm), so a later capture that finds no graph workspace lease for the plan can still fall back. */
-static void rt_sk_seed_shared(RtState *st, const RtSkPlan *p, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y) {
-    int64_t nx = (int64_t)p->m * p->k, nw = (int64_t)p->n * p->k, ny = (int64_t)p->m * p->n;
-    size_t es = rt_dtype_size(p->dt);
-    RtSlot xs = {.dtype = p->dt, .numel = nx, .nbytes = (size_t)nx * es, .is_cuda = true, .dev_ptr = x};
-    RtSlot ws = {.dtype = p->dt, .numel = nw, .nbytes = (size_t)nw * es, .is_cuda = true, .dev_ptr = w};
-    RtSlot ys = {.dtype = p->dt, .numel = ny, .nbytes = (size_t)ny * es, .is_cuda = true, .dev_ptr = y};
-    char details[256];
-    if (rt_cublaslt_gemm(st, &xs, &ws, &ys, p->m, p->n, p->k, false, p->tb, p->k, p->tb ? p->k : p->n, p->n, details,
-                         sizeof(details)) < 0)
-        st->poisoned = true;
+/* Three interleaved rounds. Each side contributes six positive binary32 event samples. */
+static float rt_sk_abba_ratio(const RtSkSearch *s, RtSkCandidate a, RtSkCandidate b, int reps) {
+    float times[2][6];
+    for (int i = 0; i < 12; ++i) {
+        int side = ((i + 1) >> 1) & 1;
+        float ms = rt_sk_time(s, side ? b : a, reps, INFINITY);
+        if (!isfinite(ms) || s->st->poisoned) return 0;
+        times[side][i / 4 * 2 + (i % 4 >= 2)] = ms;
+    }
+    (void)sk_as_sort6_u32(SK_IO(times[0]));
+    (void)sk_as_sort6_u32(SK_IO(times[1]));
+    return (times[0][2] + times[0][3]) / (times[1][2] + times[1][3]);
 }
 
-/* Times n_rep consecutive launches with NO L2 flush (for A-B-B-A head-to-head on large compute-bound GEMMs). */
-static float rt_sk_time_burst(RtState *st, RtSkinnyCtx *cx, const RtSkLtDesc *d, CUdeviceptr x, CUdeviceptr w,
-                              CUdeviceptr y, const RtLtAlgo *algo, size_t bytes, const RtSkPlan *p,
-                              uint64_t deadline, int n_rep) {
-    if (!rt_lt_budget_left(deadline)) return INFINITY;
-    if (st->cu.cuEventRecord(cx->ev0, st->cu.stream) != CUDA_SUCCESS) {
-        st->poisoned = true;
-        return INFINITY;
+static bool rt_sk_tune_bf16_abba(const RtSkSearch *s) {
+    RtState *st = s->st;
+    RtSkPlan *p = s->plan;
+    RtSkLtDesc col, inc = {0};
+    bool confirmed = false;
+    RtSkCandidate a = {0}, winner = {0};
+    if (!rt_sk_lt_desc(st, s->cx, p, SK_PLAN_LT_COL, s->x, s->w, &col)) return false;
+    if (p->kind == SK_PLAN_LT_COL || p->kind == SK_PLAN_LT_ROW) {
+        if (!rt_sk_lt_desc(st, s->cx, p, p->kind, s->x, s->w, &inc)) goto done;
+        a = (RtSkCandidate){&inc, &p->algo, p->ws, 0};
     }
-    for (int i = 0; i < n_rep; ++i) {
-        cublasStatus_t s = rt_sk_launch_cand(st, d, x, w, y, algo, bytes, p, 0);
-        if (s != CUBLAS_STATUS_SUCCESS) {
-            if (s != (cublasStatus_t)15) st->poisoned = true;
-            return INFINITY;
+    RtLtHeuristic hs[16];
+    RtSkTrials trials;
+    if (rt_sk_lt_heur(s, &col, hs, 16, &trials) <= 0 || !isfinite(rt_sk_time(s, a, 2, INFINITY))) goto done;
+    int reps = (int)sk_as_abba_reps(p->m, p->n, p->k), win = -1;
+    float best = 1.012f;
+    for (int i = 0; i < trials.count && !st->poisoned && rt_lt_budget_left(s->deadline); ++i) {
+        int j = trials.ids[i];
+        RtSkCandidate b = {&col, &hs[j].algo, hs[j].workspace_size, 0};
+        if (!isfinite(rt_sk_time(s, b, 1, INFINITY))) continue;
+        float gain = rt_sk_abba_ratio(s, a, b, reps);
+        if (gain > best) {
+            best = gain;
+            win = j;
+            winner = b;
         }
     }
-    float ms = rt_sk_event_ms(st, cx, deadline);
-    return (ms > 0.0f && isfinite(ms)) ? (ms / (float)n_rep) : INFINITY;
-}
-
-/* 3-round interleaved A-B-B-A head-to-head burst comparison; returns median(A)/median(B) or 0.0f on failure. */
-static float rt_sk_abba_ratio(RtState *st, RtSkinnyCtx *cx, const RtSkLtDesc *da, const RtLtAlgo *aa, size_t wa,
-                              const RtSkLtDesc *db, const RtLtAlgo *ab, size_t wb, CUdeviceptr x, CUdeviceptr w,
-                              CUdeviceptr y, const RtSkPlan *p, uint64_t deadline, int n_rep) {
-    float ra[6], rb[6];
-    static const int ord[4] = {0, 1, 1, 0};
-    for (int r = 0; r < 3; ++r) {
-        int ia = r * 2, ib = r * 2;
-        for (int s = 0; s < 4; ++s) {
-            bool is_b = ord[s] != 0;
-            float t = rt_sk_time_burst(st, cx, is_b ? db : da, x, w, y, is_b ? ab : aa, is_b ? wb : wa, p, deadline,
-                                       n_rep);
-            if (!isfinite(t) || st->poisoned) return 0.0f;
-            if (is_b) rb[ib++] = t;
-            else ra[ia++] = t;
-        }
+    if (win >= 0 && !st->poisoned && rt_lt_budget_left(s->deadline) && rt_sk_abba_ratio(s, a, winner, reps) > 1.010f) {
+        rt_sk_accept(p, SK_PLAN_LT_COL, &hs[win]);
+        confirmed = true;
     }
-    (void)sk_as_sort6_u32((uint8_t *)ra, (int64_t)sizeof(ra));
-    (void)sk_as_sort6_u32((uint8_t *)rb, (int64_t)sizeof(rb));
-    return (ra[2] + ra[3]) / (rb[2] + rb[3]);
-}
-
-static bool rt_sk_tune_bf16_abba(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
-                                 RtSkPlan *plan, uint64_t deadline) {
-    struct RtCublasLt *lt = st->cublaslt;
-    RtSkLtDesc d_col, d_inc;
-    bool has_inc = (plan->kind == SK_PLAN_LT_COL || plan->kind == SK_PLAN_LT_ROW), confirmed = false;
-    if (!rt_sk_lt_desc(st, cx, plan, SK_PLAN_LT_COL, x, w, &d_col)) return false;
-    if (has_inc && !rt_sk_lt_desc(st, cx, plan, plan->kind, x, w, &d_inc)) {
-        rt_sk_lt_desc_free(lt, &d_col);
-        return false;
-    }
-    const RtSkLtDesc *inc_d = has_inc ? &d_inc : NULL;
-    const RtLtAlgo *inc_a = has_inc ? &plan->algo : NULL;
-    size_t inc_w = has_inc ? plan->ws : 0;
-    RtLtHeuristic cand[16];
-    int count = rt_sk_lt_heur(lt, &d_col, (lt->pref16 && !rt_gemm_fp32_reduction()) ? lt->pref16 : lt->pref, 16, cand);
-    int n_rep = (int)sk_as_abba_reps(plan->m, plan->n, plan->k), lim = count > 8 ? 8 : count, win_i = -1;
-    float best_gain = 1.0f;
-    if (count > 0 && isfinite(rt_sk_time_burst(st, cx, inc_d, x, w, y, inc_a, inc_w, plan, deadline, 2)) &&
-        !st->poisoned) {
-        for (int i = 0; i < lim && !st->poisoned && rt_lt_budget_left(deadline); ++i) {
-            if (cand[i].state != CUBLAS_STATUS_SUCCESS || cand[i].workspace_size > RT_LT_WORKSPACE_BYTES ||
-                !isfinite(rt_sk_time_burst(st, cx, &d_col, x, w, y, &cand[i].algo, cand[i].workspace_size, plan,
-                                           deadline, 1)))
-                continue;
-            float gain = rt_sk_abba_ratio(st, cx, inc_d, inc_a, inc_w, &d_col, &cand[i].algo, cand[i].workspace_size, x,
-                                          w, y, plan, deadline, n_rep);
-            if (st->poisoned) {
-                win_i = -1;
-                break;
-            }
-            if (gain > 1.012f && gain > best_gain) {
-                best_gain = gain;
-                win_i = i;
-            }
-        }
-        if (win_i >= 0 && !st->poisoned && rt_lt_budget_left(deadline) &&
-            rt_sk_abba_ratio(st, cx, inc_d, inc_a, inc_w, &d_col, &cand[win_i].algo, cand[win_i].workspace_size, x, w,
-                             y, plan, deadline, n_rep) > 1.010f &&
-            !st->poisoned) {
-            plan->kind = SK_PLAN_LT_COL;
-            plan->algo = cand[win_i].algo;
-            plan->ws = cand[win_i].workspace_size;
-            confirmed = true;
-        }
-    }
-    if (has_inc) rt_sk_lt_desc_free(lt, &d_inc);
-    rt_sk_lt_desc_free(lt, &d_col);
+done:
+    rt_lt_entry_destroy(st->cublaslt, &inc.e);
+    rt_lt_entry_destroy(st->cublaslt, &col.e);
     return confirmed;
 }
 
-/* Builds the plan for one hot shape (eager only), within SK_TUNE_BUDGET_NS of GPU wall time. Work
- * queued earlier must drain within SK_TUNE_DRAIN_NS, else the tuning is retried on a later call
- * (at most SK_TUNE_TRIES times). A candidate must beat classic cuBLAS by 0.5%, and again on a
- * confirming re-time against a fresh classic time, to replace it, so timing noise never flips it. */
-static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, RtSkPlan *plan,
-                       int wslot) {
+/* Warm the shared no-workspace fallback before any capture. */
+static void rt_sk_seed_shared(const RtSkSearch *s, const RtSkRecipe *r) {
+    const RtSkPlan *p = s->plan;
+    RtSlot slots[3];
+    CUdeviceptr ptrs[] = {s->x, s->w, s->y};
+    for (int i = 0; i < 3; ++i)
+        slots[i] = (RtSlot){.dtype = p->dt, .numel = r->elements[i], .nbytes = (size_t)r->elements[i] * r->es,
+                            .is_cuda = true, .dev_ptr = ptrs[i]};
+    char details[256];
+    if (rt_cublaslt_gemm(s->st, slots, slots + 1, slots + 2, p->m, p->n, p->k, false, p->tb, p->k, r->ldb, p->n,
+                         details, sizeof(details)) < 0) s->st->poisoned = true;
+}
+
+/* Re-time the winning formulation and a fresh classic baseline under the confirmation budget. */
+static float rt_sk_confirm(RtSkSearch *s, const RtSkKmajor *km, bool uses_km) {
+    const RtSkPlan *p = s->plan;
+    if (p->kind == SK_PLAN_KMAJOR) return rt_sk_time_classic(s, km->wt);
+    RtSkLtDesc d;
+    if (!rt_sk_lt_desc(s->st, s->cx, p, p->kind, s->x, uses_km ? km->wt : s->w, &d)) return INFINITY;
+    float ms = rt_sk_time(s, (RtSkCandidate){&d, &p->algo, p->ws, 0}, 0, INFINITY);
+    rt_lt_entry_destroy(s->st->cublaslt, &d.e);
+    return ms;
+}
+
+static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, RtSkPlan *p, int slot) {
     struct RtCublasLt *lt = st->cublaslt;
-    plan->tuned = true;
+    p->tuned = true;
     if (!st->cu.has_batch_events || !st->cu.cuEventElapsedTime || !lt->event_query ||
         (!cx->ev0 && st->cu.cuEventCreate(&cx->ev0, 0) != CUDA_SUCCESS) ||
-        (!cx->ev1 && st->cu.cuEventCreate(&cx->ev1, 0) != CUDA_SUCCESS))
-        return;
+        (!cx->ev1 && st->cu.cuEventCreate(&cx->ev1, 0) != CUDA_SUCCESS)) return;
     if (!cx->layout_set_probed) {
         cx->layout_set_probed = true;
         cx->layout_set = dlsym(lt->lib, "cublasLtMatrixLayoutSetAttribute");
@@ -1227,96 +973,79 @@ static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr 
         if (st->cu.cuMemAlloc_v2(&cx->flush, SK_FLUSH_BYTES) == CUDA_SUCCESS) st->cuda_allocs++;
         else cx->flush = 0;
     }
-    /* Opt-in ALIEN_ML_SK_TUNE_BUDGET_MS clamped to [100, 60000] ms (default SK_TUNE_BUDGET_NS = 2000 ms). */
-    const char *benv = getenv("ALIEN_ML_SK_TUNE_BUDGET_MS");
-    uint64_t budget_ns = (uint64_t)sk_as_parse_budget_ns((const uint8_t *)(benv ? benv : ""),
-                                                         benv ? (int64_t)strlen(benv) : 0);
-    int64_t tfl = 1 | (rt_sk_prefer_f32_inplace() ? 8 : 0);
-    RtW8fSkIo po = rt_sk_prefill_query(0, 0, plan->dt, plan->m, 1, budget_ns, tfl);
-    uint64_t drain_ns = (uint64_t)po.v4, confirm_ns = (uint64_t)po.v5;
-    bool force_inplace = (po.v3 & 4) != 0;
+    const char *env = getenv("ALIEN_ML_SK_TUNE_BUDGET_MS");
+    uint64_t budget = (uint64_t)sk_as_parse_budget_ns(SK_TEXT(env));
+    const char *force = getenv("ALIEN_ML_SK_PREFER_F32_INPLACE");
+    int fl = 1 | (sk_as_prefer_inplace(SK_TEXT(force)) ? 8 : 0) | (lt->pref16 ? 16 : 0);
+    fl |= rt_gemm_fp32_reduction() ? 32 : 0;
+    RtW8fSkIo po = rt_sk_prefill_query(0, 0, p->dt, p->m, slot, budget, fl);
+    RtSkSearch s = {st, cx, p, x, w, y, 0, (po.v3 & 8) ? lt->pref16 : lt->pref, (po.v3 & 4) != 0};
+    RtSkRecipe recipe;
+    bool abba = sk_as_abba_eligible(p->dt, (const uint8_t *)st->sm_arch, (int64_t)strlen(st->sm_arch), p->m, p->n, p->k) != 0;
+    int kf = SK_PLAN_LT_COL | (p->tb << 8) | ((cx->layout_set != NULL) << 9) | ((p->dt == DT_BF16) << 10) |
+             (s.force << 11) | (abba << 12) | (cx->static_weights << 13) | ((slot > 0) << 14);
+    if (!sk_as_plan_lt_desc(kf, p->m, p->n, p->k, SK_IO(recipe))) return;
     uint64_t now = rt_lt_monotonic_ns();
     if (!now || st->cu.cuEventRecord(cx->ev0, st->cu.stream) != CUDA_SUCCESS) return;
-    if (!rt_lt_wait_event(st, cx->ev0, now + drain_ns)) {
-        plan->tuned = st->poisoned || ++plan->tries >= SK_TUNE_TRIES;
+    if (!rt_lt_wait_event(st, cx->ev0, now + po.v4)) {
+        p->tuned = st->poisoned || ++p->tries >= SK_TUNE_TRIES;
         return;
     }
-    rt_sk_seed_shared(st, plan, x, w, y);
+    rt_sk_seed_shared(&s, &recipe);
     if (st->poisoned) return;
-    uint64_t deadline = rt_lt_monotonic_ns() + budget_ns;
+    s.deadline = rt_lt_monotonic_ns() + budget;
     if (!cx->clock_warmed) {
-        uint64_t w_end = rt_lt_monotonic_ns() + UINT64_C(80000000);
-        if (w_end > deadline) w_end = deadline;
-        while (!st->poisoned && rt_lt_budget_left(w_end) &&
-               isfinite(rt_sk_time_classic(st, cx, x, w, y, plan, deadline, 0))) {
-        }
+        uint64_t end = rt_lt_monotonic_ns() + UINT64_C(80000000);
+        if (end > s.deadline) end = s.deadline;
+        while (!st->poisoned && rt_lt_budget_left(end) && isfinite(rt_sk_time_classic(&s, 0))) {}
         cx->clock_warmed = true;
         if (st->poisoned) return;
-        deadline = rt_lt_monotonic_ns() + budget_ns;
+        s.deadline = rt_lt_monotonic_ns() + budget;
     }
-    float classic = INFINITY;
-    if (!force_inplace) {
-        classic = rt_sk_time_classic(st, cx, x, w, y, plan, deadline, 0);
-        if (isfinite(classic)) classic = rt_sk_time_classic(st, cx, x, w, y, plan, deadline, 0);
-        if (!isfinite(classic) || st->poisoned) return;
+    float base = INFINITY;
+    if (!s.force) {
+        if (!isfinite(rt_sk_time_classic(&s, 0))) return;
+        base = rt_sk_time_classic(&s, 0);
+        if (!isfinite(base) || st->poisoned) return;
     }
-    float best = force_inplace ? INFINITY : (classic * 0.995f);
-    plan->kind = SK_PLAN_CLASSIC;
-    rt_sk_tune_kind(st, cx, SK_PLAN_LT_COL, x, w, y, plan, &best, deadline);
-    if (!force_inplace || plan->kind == SK_PLAN_CLASSIC)
-        rt_sk_tune_kind(st, cx, SK_PLAN_LT_ROW, x, w, y, plan, &best, deadline);
-    bool abba_confirmed = false;
-    if (sk_as_abba_eligible((int64_t)plan->dt, (const uint8_t *)st->sm_arch, (int64_t)strlen(st->sm_arch), plan->m,
-                            plan->n, plan->k) &&
-        !st->poisoned && rt_lt_budget_left(deadline))
-        abba_confirmed = rt_sk_tune_bf16_abba(st, cx, x, w, y, plan, deadline);
+    float best = base * 0.995f;
+    p->kind = SK_PLAN_CLASSIC;
     RtSkKmajor *km = NULL;
-    bool built = false;
-    if (plan->tb && wslot > 0 && cx->static_weights && plan->dt == DT_F32 && !st->poisoned &&
-        (!force_inplace || plan->kind == SK_PLAN_CLASSIC)) {
-        km = rt_sk_km_find(st, cx, wslot, w, plan->n, plan->k);
-        if (!km) built = (km = rt_sk_km_build(st, cx, wslot, w, plan->n, plan->k)) != NULL;
-        if (!force_inplace && km) {
-            float ms = rt_sk_time_classic(st, cx, x, w, y, plan, deadline, km->wt);
+    bool built = false, confirmed = false;
+    for (uint64_t steps = recipe.steps; steps && !st->poisoned; steps >>= 8) {
+        int kind = steps & 255;
+        if (kind == SK_TRIAL_ABBA) {
+            if (rt_lt_budget_left(s.deadline)) confirmed = rt_sk_tune_bf16_abba(&s);
+            break;
+        }
+        if (kind >= SK_PLAN_KMAJOR && !km) {
+            km = rt_sk_km_find(st, cx, slot, w, p->n, p->k);
+            if (!km) built = (km = rt_sk_km_build(st, cx, slot, w, p->n, p->k)) != NULL;
+            if (!km) break;
+        }
+        if (kind == SK_PLAN_KMAJOR) {
+            float ms = rt_sk_time_classic(&s, km->wt);
             if (ms < best) {
                 best = ms;
-                plan->kind = SK_PLAN_KMAJOR;
-                plan->ws = 0;
+                p->kind = kind;
+                p->ws = 0;
             }
-        }
-        if (km) {
-            static const int km_k[2] = {SK_PLAN_KM_COL, SK_PLAN_KM_ROW};
-            for (int ki = 0; ki < 2 && (!force_inplace || plan->kind == SK_PLAN_CLASSIC); ++ki)
-                rt_sk_tune_kind(st, cx, km_k[ki], x, km->wt, y, plan, &best, deadline);
-        }
+        } else rt_sk_tune_kind(&s, kind, km ? km->wt : w, &best);
+        if (s.force && p->kind != SK_PLAN_CLASSIC) break;
     }
-    if (plan->kind == SK_PLAN_CLASSIC || st->poisoned) {
-        if (built && !st->poisoned) rt_sk_km_sweep_or_evict(st, cx, (int)(km - cx->km));
-        return;
+    if (st->poisoned) return;
+    po = rt_sk_prefill_query(p->kind, 0, p->dt, p->m, slot, budget, fl);
+    if (p->kind != SK_PLAN_CLASSIC && !s.force && !confirmed) {
+        s.deadline = rt_lt_monotonic_ns() + po.v5;
+        float again = rt_sk_confirm(&s, km, po.v3 & 1);
+        if (!(again < 0.995f * fminf(base, rt_sk_time_classic(&s, 0)))) p->kind = SK_PLAN_CLASSIC;
     }
-    if (!force_inplace && !abba_confirmed) {
-        RtSkLtDesc d;
-        float again = INFINITY;
-        uint64_t confirm = rt_lt_monotonic_ns() + confirm_ns;
-        bool on_km = plan->kind == SK_PLAN_KM_COL || plan->kind == SK_PLAN_KM_ROW;
-        if (plan->kind == SK_PLAN_KMAJOR)
-            again = rt_sk_time_classic(st, cx, x, w, y, plan, confirm, km->wt);
-        else if (rt_sk_lt_desc(st, cx, plan, plan->kind, x, on_km ? km->wt : w, &d)) {
-            again = rt_sk_time(st, cx, &d, x, w, y, &plan->algo, plan->ws, plan, confirm, 0, INFINITY);
-            rt_sk_lt_desc_free(lt, &d);
-        }
-        float base = rt_sk_time_classic(st, cx, x, w, y, plan, confirm, 0);
-        if (!(again < 0.995f * fminf(classic, base))) plan->kind = SK_PLAN_CLASSIC;
-    }
-    po = rt_sk_prefill_query(plan->kind, 0, plan->dt, plan->m, 1, budget_ns, tfl);
-    plan->f32_inplace_splitk =
-        (plan->dt == DT_F32 && (po.v3 & 2)) ? rt_sk_algo_f32_inplace_splitk(lt, &plan->algo) : 0;
+    if (p->kind == SK_PLAN_CLASSIC) po.v3 = 0;
+    p->f32_inplace_splitk = p->dt == DT_F32 && (po.v3 & 2) ? rt_sk_algo_f32_inplace_splitk(lt, &p->algo) : 0;
     if (built && !(po.v3 & 1)) rt_sk_km_sweep_or_evict(st, cx, (int)(km - cx->km));
 }
 
-/* Classic cuBLAS for a CLASSIC plan, with the shared route's capture discipline: a captured launch
- * uses the graph's private workspace lease (restored afterwards), an eager one banks leases first.
- * Returns 1, -1, or 0 when nothing was launched (no lease: the caller's route runs instead). */
+/* A captured classic launch temporarily binds the graph-private workspace. */
 static int rt_sk_classic_run(RtState *st, const RtSkPlan *p, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
                              CUdeviceptr wt, char *errcode, char *errbuf, size_t errsz) {
     CublasApi *cb = &st->cublas;
@@ -1345,40 +1074,27 @@ static int rt_sk_classic_run(RtState *st, const RtSkPlan *p, CUdeviceptr x, CUde
     return 1;
 }
 
-static RtSkPlan *rt_sk_plan_find(RtSkinnyCtx *cx, RtDtype dt, int M, int N, int K, bool tb) {
-    RtSkPlanKey tgt = {M, N, K, (int64_t)dt, tb ? 1 : 0};
-    int64_t idx =
-        sk_as_plan_find((const uint8_t *)cx->plan_keys, (int64_t)sizeof(cx->plan_keys), (const uint8_t *)cx->plan_ht,
-                        (int64_t)sizeof(cx->plan_ht), (const uint8_t *)&tgt, (int64_t)sizeof(tgt));
-    return idx >= 0 ? &cx->plans[idx] : NULL;
-}
-
-/* Returns 1 (ran the cached plan), -1 (error) or 0 (caller keeps its route). Shapes are tuned on
- * their SK_TUNE_HOT_CALLS-th eager call (the first in static-weight mode, so every layer's weight
- * gets its K-major copy during the eager warmup), so one-off shapes never pay for a search.
- * Requires 256-byte aligned operands (the alignment cuBLASLt heuristics assume by default) and
- * honours ALIEN_ML_NO_CUBLASLT_GEMM like the plain cuBLASLt route. wslot: slot index of the weight
- * when w is its base pointer, else 0. */
+/* A cold capture always defers. The prefill leaf owns the hot-call threshold and route. */
 static int rt_sk_prefill(RtState *st, RtDtype dt, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, int M, int N, int K,
                          bool tb, int wslot, char *errcode, char *errbuf, size_t errsz) {
     struct RtCublasLt *lt = st->cublaslt;
-    RtSkPrefillReq pr = {M, (int64_t)dt, tb ? 1 : 0, st->tf32 ? 1 : 0, st->deterministic ? 1 : 0,
-                         (lt && lt->handle) ? 1 : 0, (lt && lt->plain_enabled) ? 1 : 0, st->cublas.loaded ? 1 : 0,
-                         st->cublas.cublasGemmEx ? 1 : 0, (int64_t)(uint64_t)(x | w | y), st->plan_warmup_dry ? 1 : 0};
-    if (!sk_as_prefill_eligible((const uint8_t *)&pr, (int64_t)sizeof(pr))) return 0;
+    RtSkPrefillReq pr = {M, dt, tb, st->tf32, st->deterministic, lt && lt->handle, lt && lt->plain_enabled,
+                         st->cublas.loaded, st->cublas.cublasGemmEx != NULL, (int64_t)(x | w | y), st->plan_warmup_dry, N, K};
+    if (!sk_as_prefill_eligible(SK_IN(pr))) return 0;
     RtSkinnyCtx *cx = rt_sk_ctx(st);
     if (!cx) return 0;
-    RtSkPlan *plan = rt_sk_plan_find(cx, dt, M, N, K, tb);
-    if (!plan) {
+    RtSkPlanKey key = {M, N, K, dt, tb};
+    int idx = (int)sk_as_plan_find(SK_IN(cx->plan_keys), SK_IN(cx->plan_ht), SK_IN(key));
+    if (idx < 0) {
         if (st->cu.is_capturing || cx->n_plans >= SK_PLAN_SLOTS) return 0;
-        int idx = cx->n_plans++;
-        plan = &cx->plans[idx];
-        *plan = (RtSkPlan){.m = M, .n = N, .k = K, .kind = SK_PLAN_DEFER, .tb = tb, .dt = dt};
-        cx->plan_keys[idx] = (RtSkPlanKey){M, N, K, (int64_t)dt, tb ? 1 : 0};
-        (void)sk_as_plan_ht_put((const uint8_t *)cx->plan_keys, (int64_t)sizeof(cx->plan_keys), (uint8_t *)cx->plan_ht,
-                                (int64_t)sizeof(cx->plan_ht), idx);
+        idx = cx->n_plans;
+        cx->plan_keys[idx] = key;
+        if (sk_as_plan_ht_put(SK_IN(cx->plan_keys), SK_IO(cx->plan_ht), idx)) return 0;
+        cx->plans[idx] = (RtSkPlan){.m = M, .n = N, .k = K, .kind = SK_PLAN_DEFER, .tb = tb, .dt = dt};
+        ++cx->n_plans;
     }
-    int64_t fl = (plan->tuned ? 1 : 0) | (st->cu.is_capturing ? 2 : 0) | (cx->static_weights ? 4 : 0);
+    RtSkPlan *plan = &cx->plans[idx];
+    int fl = plan->tuned | (st->cu.is_capturing << 1) | (cx->static_weights << 2);
     RtW8fSkIo ao = rt_sk_prefill_query(plan->kind, plan->calls, dt, M, wslot, 0, fl);
     plan->calls = (int)ao.v1;
     if (ao.v0) {
@@ -1390,36 +1106,32 @@ static int rt_sk_prefill(RtState *st, RtDtype dt, CUdeviceptr x, CUdeviceptr w, 
         ao = rt_sk_prefill_query(plan->kind, plan->calls, dt, M, wslot, 0, fl | 1);
     }
     if (ao.v2 == 0) return 0;
-    if (ao.v2 == 1) return rt_sk_classic_run(st, plan, x, w, y, 0, errcode, errbuf, errsz);
-    CUdeviceptr wop = w;
-    const RtSkKmajor *km_used = NULL;
+    RtSkKmajor *km = NULL;
     if (ao.v2 == 2 || ao.v2 == 3) {
-        RtSkKmajor *km = rt_sk_km_find(st, cx, wslot, w, N, K);
+        km = rt_sk_km_find(st, cx, wslot, w, N, K);
         if (!km) km = rt_sk_km_build(st, cx, wslot, w, N, K);
         if (st->poisoned) {
             (void)rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA fault while building a K-major weight copy");
             return -1;
         }
         if (!km) return 0;
-        if (ao.v2 == 2) {
-            int cr = rt_sk_classic_run(st, plan, x, w, y, km->wt, errcode, errbuf, errsz);
-            if (cr > 0) rt_sk_cgraph_record_static(st, km->epoch);
-            return cr;
-        }
-        wop = km->wt;
-        km_used = km;
+    }
+    if (ao.v2 <= 2) {
+        int rc = rt_sk_classic_run(st, plan, x, w, y, km ? km->wt : 0, errcode, errbuf, errsz);
+        if (rc > 0 && km) rt_sk_cgraph_record_static(st, km->epoch);
+        return rc;
     }
     RtSkLtDesc d;
-    if (!rt_sk_lt_desc(st, cx, plan, plan->kind, x, wop, &d)) return 0;
+    if (!rt_sk_lt_desc(st, cx, plan, plan->kind, x, km ? km->wt : w, &d)) return 0;
     cublasStatus_t s = CUBLAS_STATUS_SUCCESS;
     int r = rt_sk_lt_run(st, &d, y, &plan->algo, plan->ws, &s);
-    rt_sk_lt_desc_free(lt, &d);
+    rt_lt_entry_destroy(lt, &d.e);
     if (r == 0) return 0;
     if (r < 0) {
         rt_cgraph_mark_failed(st);
         return rt_sk_fail_i(errcode, errbuf, errsz, "ERR_CUDA", "XFORM_GEMM cuBLASLt plan failed: status", (int)s);
     }
-    if (km_used) rt_sk_cgraph_record_static(st, km_used->epoch);
+    if (km) rt_sk_cgraph_record_static(st, km->epoch);
     if (plan->f32_inplace_splitk > 1) {
         cx->f32_inplace_hits++;
         cx->f32_inplace_last_splitk = plan->f32_inplace_splitk;
@@ -1428,4 +1140,7 @@ static int rt_sk_prefill(RtState *st, RtDtype dt, CUdeviceptr x, CUdeviceptr w, 
     return 1;
 }
 
+#undef SK_IN
+#undef SK_IO
+#undef SK_TEXT
 #endif /* ALIEN_ML_RT_CUDA_SKINNY_GEMM_H */
