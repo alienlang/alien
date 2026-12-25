@@ -1,5 +1,5 @@
 // examples/alien_os/desktop/web/desktop_wireless_bridge.mjs -- Lazy-loaded AlienOS Wireless Lab Bridge.
-import { domEl, fetchVerifiedWasm } from './desktop_core.mjs';
+import { fetchVerifiedWasm, ui, viewer } from './desktop_core.mjs';
 
 const CAP = 4096;
 export const WIRELESS_SCENARIOS = Object.freeze([[0, 'Wi-Fi WPA3-SAE / OWE (v3)'], [1, 'BLE 5.x LESC & GATT (v3)'], [2, 'IEEE 802.15.4 + 6LoWPAN'], [3, 'LTE/5G WWAN MBIM NTB32'], [5, 'v4 BLE 4-Slot + Vault Bond'], [6,
@@ -30,15 +30,9 @@ export class AlienWirelessBridge {
 }
 
 export function mountWirelessLabPanel(container, bridge, opts = {}) {
-  const doc = container.ownerDocument, fenced = () => Boolean(opts.isFenced?.()), status = domEl(doc, 'div', { text: 'Wireless Lab idle (lazy-loads 0-import wireless_lab.wasm on click)' }), out = domEl(doc, 'pre',
-    { text: '{ "loaded": false }' });
-  const run = (fn, fmt) => async () => { if (fenced()) return;
-    try { const r = await fn();
-      if (!fenced()) { status.textContent = fmt(r); out.textContent = JSON.stringify(r.report, null, 2); } } catch (e) { if (!fenced()) { status.textContent = `Load error (click to retry): ${e.message}`;
-        out.textContent = JSON.stringify({ error: String(e) }, null, 2); } } finally { opts.onUpdate?.(); } };
-  const wrap = domEl(doc, 'div', null, status, domEl(doc, 'div', null,
-    ...WIRELESS_SCENARIOS.map((s) => domEl(doc, 'button', { type: 'button', text: s.label,
-      on: { click: run(() => bridge.runScenario(s.id, 0), (r) => `${s.label}: ${r.ok ? 'PASS' : 'REJECT'} | RFKILL=${r.rfkillLatched ? 'DEAD' : 'CLEAR'}`) } })),
-    domEl(doc, 'button', { type: 'button', text: 'Latch One-Way RFKILL', on: { click: run(() => bridge.latchRfkill(), (r) => `RFKILL: ${r.rfkillLatched ? 'GATE_DEAD (sticky until reboot)' : 'CLEAR'}`) } })), out);
-  container.appendChild(wrap); return wrap;
+  const fenced = () => Boolean(opts.isFenced?.()), show = (t, o) => { if (!fenced()) { V.refs.status.textContent = t; V.refs.out.textContent = JSON.stringify(o, null, 2); } };
+  const run = async (fn, fmt) => { if (fenced()) return; try { const r = await fn(); show(fmt(r), r.report); } catch (e) { show(`Load error (click to retry): ${e.message}`, { error: String(e) }); } finally { opts.onUpdate?.(); } };
+  const V = viewer(container.ownerDocument, { latch: () => run(() => bridge.latchRfkill(), (r) => `RFKILL: ${r.rfkillLatched ? 'GATE_DEAD (sticky until reboot)' : 'CLEAR'}`),
+    run: (id, label) => run(() => bridge.runScenario(id, 0), (r) => `${label}: ${r.ok ? 'PASS' : 'REJECT'} | RFKILL=${r.rfkillLatched ? 'DEAD' : 'CLEAR'}`) });
+  V.show(container, ui('wireless_lab', WIRELESS_SCENARIOS)); return { status: V.refs.status, out: V.refs.out };
 }

@@ -1,0 +1,217 @@
+;;; examples/alien_os/desktop/desktop_ui_wasmscan.aln -- Fail-closed Wasm 1.0 section scanner that admits
+;;; TC1 worker modules (env.port_* + one bounded env.memory import, no own memory) and the AlienStore
+;;; verifier module (zero imports, exactly one bounded own memory, required exports).
+
+(module desktop_ui_wasmscan
+  (export worker-schema verifier-schema)
+
+  (import os.ui_json_lite :as json)
+  (import desktop_ui_vnode :only (one-of))
+  (import desktop_wire_util :only (leb-u32))
+
+  ;; Accumulated scan facts; err is "" while the module is well formed, else "CODE: detail".
+  (struct Scan (err str) (last i64) (seen i64) (imps i64) (fns (list str)) (mem-n i64) (mem-min i64) (mem-max i64)
+          (tags str) (ftypes str) (exps (map str any)))
+
+  ;; Fresh scan state.
+  (def- scan0 () -> Scan (make-scan "" 0 0 0 nil 0 0 0 "" "" (map)))
+
+  ;; Record a failure.
+  (def- bad ((s Scan) (e str)) -> Scan (scan-with-err s e))
+
+  ;; True when b starts with the Wasm 1.0 magic and version.
+  (def- magic-p ((b str)) -> bool
+    (and (fx>= (len b) 8) (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+         (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)))
+
+  ;; ULEB128 u32 at p bounded by e as (vec value next); value is -1 when malformed.
+  (def- u32 ((b str) (p i64) (e i64)) -> (vec i64) (leb-u32 b p e 0 0))
+
+  ;; True when byte i of s exists and lies in [lo, hi].
+  (def- in-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i n) (fx>= (byte s i) lo) (fx<= (byte s i) hi)))
+
+  ;; True when s[i..n) is strict RFC 3629 UTF-8 (no overlong forms, surrogates or values above U+10FFFF).
+  (def- utf8-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((c (byte s i)) (i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3)))
+        (cond
+          ((fx< c 128) (utf8-p s i1 n))
+          ((and (fx>= c 194) (fx<= c 223)) (and (in-p s i1 n 128 191) (utf8-p s i2 n)))
+          ((and (fx>= c 224) (fx<= c 239))
+           (and (in-p s i1 n (if (fx= c 224) 160 128) (if (fx= c 237) 159 191)) (in-p s i2 n 128 191) (utf8-p s i3 n)))
+          ((and (fx>= c 240) (fx<= c 244))
+           (and (in-p s i1 n (if (fx= c 240) 144 128) (if (fx= c 244) 143 191)) (in-p s i2 n 128 191) (in-p s i3 n 128 191) (utf8-p s (fx+ i 4) n)))
+          (t nil)))))
+
+  ;; Length-prefixed name at p as (name . next), or nil when truncated or not UTF-8.
+  (def- name-at ((b str) (p i64) (e i64)) -> any
+    (let* ((r (u32 b p e)) (n (at r 0)) (q (at r 1)))
+      (if (or (fx< n 0) (fx> n (fx- e q))) nil
+        (let ((s (sub b q (fx+ q n)))) (if (utf8-p s 0 n) (cons s (fx+ q n)) nil)))))
+
+  ;; Tag of a function type: 1 for () -> i32, 2 for (i64 i64) -> i64, 0 otherwise.
+  (def- type-tag ((b str) (ps i64) (pc i64) (rs i64) (rc i64)) -> i64
+    (cond ((not (fx= rc 1)) 0)
+          ((and (fx= pc 0) (fx= (byte b rs) 127)) 1)
+          ((and (fx= pc 2) (fx= (byte b ps) 126) (fx= (byte b (fx+ ps 1)) 126) (fx= (byte b rs) 126)) 2)
+          (t 0)))
+
+  ;; Type section entries, one tag byte each; a string buffer keeps the scan linear (vec-push copies).
+  (def- types-loop ((b str) (p i64) (e i64) (k i64) (tags !strbuf) (s Scan)) -> Scan
+    (cond
+      ((fx<= k 0) (scan-with-tags s (strbuf-to-str tags)))
+      ((or (fx>= p e) (not (fx= (byte b p) 96)))
+       (bad s "ERR_CORRUPT: bad functype"))
+      (t
+       (let* ((r1 (u32 b (fx+ p 1) e)) (pc (at r1 0)) (ps (at r1 1)))
+         (if (or (fx< pc 0) (fx> pc (fx- e ps))) (bad s "ERR_CORRUPT: truncated params")
+           (let* ((r2 (u32 b (fx+ ps pc) e)) (rc (at r2 0)) (rs (at r2 1)))
+             (if (or (fx< rc 0) (fx> rc (fx- e rs))) (bad s "ERR_CORRUPT: truncated results")
+               (types-loop b (fx+ rs rc) e (fx- k 1) (strbuf-push-byte! tags (type-tag b ps pc rs rc)) s))))))))
+
+  ;; Append v to sb as 4 little-endian bytes.
+  (def- push-u32 ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))
+
+  ;; Function section entries, each type index as 4 little-endian bytes.
+  (def- funcs-loop ((b str) (p i64) (e i64) (k i64) (fts !strbuf) (s Scan)) -> Scan
+    (if (fx<= k 0) (scan-with-ftypes s (strbuf-to-str fts))
+      (let ((r (u32 b p e)))
+        (if (fx< (at r 0) 0) (bad s "ERR_CORRUPT: truncated function section")
+          (funcs-loop b (at r 1) e (fx- k 1) (push-u32 fts (at r 0)) s)))))
+
+  ;; Export section entries as name -> [kind, index]; duplicate names are malformed.
+  (def- exports-loop ((b str) (p i64) (e i64) (k i64) (m (map str any)) (s Scan)) -> Scan
+    (if (fx<= k 0) (if (fx= p e) (scan-with-exps s m) (bad s "ERR_CORRUPT: trailing bytes in export section"))
+      (let ((nm (name-at b p e)))
+        (if (or (null nm) (fx>= (cdr nm) e)) (bad s "ERR_CORRUPT: truncated export")
+          (let ((r (u32 b (fx+ (cdr nm) 1) e)))
+            (cond ((fx< (at r 0) 0) (bad s "ERR_CORRUPT: truncated export"))
+                  ((has m (car nm)) (bad s (cat "ERR_CORRUPT: duplicate export " (car nm))))
+                  (t (exports-loop b (at r 1) e (fx- k 1) (put m (car nm) (vec (byte b (cdr nm)) (at r 0))) s))))))))
+
+  ;; Admit one env.memory import with explicit min and max limits.
+  (def- mem-import ((b str) (p i64) (e i64) (fld str) (s Scan)) -> (pair any i64)
+    (if (or (not (equal fld "memory")) (fx>= p e) (not (fx= (byte b p) 1))) (cons (bad s (cat "ERR_RIGHTS: forbidden mem env." fld)) e)
+      (let* ((r1 (u32 b (fx+ p 1) e)) (r2 (u32 b (at r1 1) e)))
+        (if (or (fx< (at r1 0) 0) (fx< (at r2 0) 0)) (cons (bad s "ERR_CORRUPT: truncated memory limits") e)
+          (cons (scan-with-mem-n (scan-with-mem-min (scan-with-mem-max s (at r2 0)) (at r1 0)) (fx+ (scan-mem-n s) 1)) (at r2 1))))))
+
+  ;; Admit one env.port_* function import.
+  (def- fn-import ((b str) (p i64) (e i64) (fld str) (s Scan)) -> (pair any i64)
+    (let ((r (u32 b p e)))
+      (cons (cond ((not (or (equal fld "port_exec") (equal fld "port_read") (equal fld "port_wait"))) (bad s (cat "ERR_RIGHTS: forbidden fn env." fld)))
+                  ((one-of fld (scan-fns s)) (bad s (cat "ERR_CORRUPT: dup fn env." fld)))
+                  ((fx< (at r 0) 0) (bad s "ERR_CORRUPT: truncated import"))
+                  (t (scan-with-fns s (cons fld (scan-fns s)))))
+            (at r 1))))
+
+  ;; Import section entries: only env.port_* functions and env.memory are admitted.
+  (def- imports-loop ((b str) (p i64) (e i64) (k i64) (s Scan)) -> Scan
+    (cond
+      ((not (equal (scan-err s) "")) s)
+      ((fx<= k 0) (if (fx= p e) s (bad s "ERR_CORRUPT: trailing bytes in import section")))
+      (t
+       (let* ((m (name-at b p e)) (f (if (null m) nil (name-at b (cdr m) e))))
+         (if (or (null f) (fx>= (cdr f) e)) (bad s "ERR_CORRUPT: truncated import")
+           (let ((kind (byte b (cdr f))) (q (fx+ (cdr f) 1)))
+             (cond
+               ((not (equal (car m) "env")) (bad s (cat "ERR_RIGHTS: forbidden import " (car m) "." (car f))))
+               ((fx= kind 0) (let ((r (fn-import b q e (car f) s))) (imports-loop b (cdr r) e (fx- k 1) (car r))))
+               ((fx= kind 2) (let ((r (mem-import b q e (car f) s))) (imports-loop b (cdr r) e (fx- k 1) (car r))))
+               (t (bad s (cat "ERR_RIGHTS: forbidden import kind " (str kind)))))))))))
+
+  ;; Own-memory section entries, each capped at 1024 pages.
+  (def- mems-loop ((b str) (p i64) (e i64) (k i64) (s Scan)) -> Scan
+    (cond
+      ((fx<= k 0)
+       (if (fx= p e) s (bad s "ERR_CORRUPT: trailing bytes in memory section")))
+      ((or (fx>= p e) (fx> (byte b p) 1))
+       (bad s "ERR_CORRUPT: invalid memory limits flags"))
+      (t
+       (let* ((mx-p (fx= (byte b p) 1)) (r1 (u32 b (fx+ p 1) e)) (mn (at r1 0)) (r2 (if mx-p (u32 b (at r1 1) e) (vec mn (at r1 1)))))
+         (cond ((or (fx< mn 0) (fx< (at r2 0) 0)) (bad s "ERR_CORRUPT: truncated memory limits"))
+               ((or (fx> mn 1024) (fx> (at r2 0) 1024) (fx< (at r2 0) mn)) (bad s "ERR_LIMIT: verifier memory limits invalid or exceed 1024 pages"))
+               (t (mems-loop b (at r2 1) e (fx- k 1) (scan-with-mem-n s (fx+ (scan-mem-n s) 1)))))))))
+
+  ;; Parse the body of one known section; own is true for modules that define their memory.
+  (def- section ((b str) (id i64) (p i64) (e i64) (own bool) (s Scan)) -> Scan
+    (let* ((counted (or (fx= id 2) (fx= id 5) (fx= id 7) (and (not own) (or (fx= id 1) (fx= id 3))))) (r (if counted (u32 b p e) (vec 0 p))) (k (at r 0)) (q (at r 1)))
+      (cond
+        ((and own (fx= id 2)) (bad s "ERR_RIGHTS: module must have 0 import sections"))
+        ((and (not own) (fx= id 5)) (bad s "ERR_RIGHTS: Section 5 memory forbidden"))
+        ((fx< k 0) (bad s "ERR_CORRUPT: truncated section count"))
+        ((not counted) s)
+        ((fx= id 1) (types-loop b q e k (strbuf-new 256) s))
+        ((fx= id 2) (imports-loop b q e k s))
+        ((fx= id 3) (funcs-loop b q e k (strbuf-new 256) s))
+        ((fx= id 5) (mems-loop b q e k s))
+        (t (exports-loop b q e k (map) s)))))
+
+  ;; Walk every section; modules with their own memory must list known sections in ascending order.
+  (def- walk ((b str) (p i64) (n i64) (own bool) (start-ok bool) (s Scan)) -> Scan
+    (cond
+      ((not (equal (scan-err s) "")) s)
+      ((fx>= p n) s)
+      (t
+       (let* ((id (byte b p)) (r (u32 b (fx+ p 1) n)) (body (at r 1)))
+         (cond
+           ((fx> id (if own 11 13)) (bad s (cat "ERR_CORRUPT: invalid section " (str id))))
+           ((or (fx< (at r 0) 0) (fx> (at r 0) (fx- n body))) (bad s "ERR_CORRUPT: truncated section"))
+           ((and (fx> id 0) (not (fx= (fxand (scan-seen s) (fxshl 1 id)) 0))) (bad s (cat "ERR_CORRUPT: dup section " (str id))))
+           ((and own (fx> id 0) (fx<= id (scan-last s))) (bad s (cat "ERR_CORRUPT: out-of-order section " (str id))))
+           ((and (fx= id 8) (not start-ok)) (bad s (if own "ERR_RIGHTS: start section forbidden" "ERR_WASM_ABI: Start section forbidden")))
+           (t
+            (let ((s1 (if (fx= id 0) s (scan-with-last (scan-with-seen s (fxor (scan-seen s) (fxshl 1 id))) id))))
+              (walk b (fx+ body (at r 0)) n own start-ok (section b id body (fx+ body (at r 0)) own s1)))))))))
+
+  ;; Split "CODE: detail" into a rejection record.
+  (def- reject ((e str)) -> (map str any)
+    (let ((c (string-find e ":" 0)))
+      (map "ok" (json/json-false) "code" (sub e 0 c) "detail" (sub e (fx+ c 2) (len e)) "err" (sub e (fx+ c 2) (len e)))))
+
+  ;; True when export nm is a defined function of type tag; imported functions come first in the index space.
+  (def- typed-export-p ((s Scan) (nm str) (tag i64)) -> bool
+    (if (not (has (scan-exps s) nm)) nil
+      (let* ((x (get (scan-exps s) nm)) (fi (fx- (at x 1) (len (scan-fns s)))))
+        (and (fx= (at x 0) 0) (fx>= fi 0) (fx< fi (fxshr (len (scan-ftypes s)) 2))
+             (let* ((f (scan-ftypes s)) (o (fx* fi 4)) (ty (fx+ (fx+ (byte f o) (fxshl (byte f (fx+ o 1)) 8)) (fx+ (fxshl (byte f (fx+ o 2)) 16) (fxshl (byte f (fx+ o 3)) 24)))))
+               (and (fx< ty (len (scan-tags s))) (fx= (byte (scan-tags s) ty) tag)))))))
+
+  ;; Validate a TC1 worker (store = AlienStore app ABI) against max-pages; returns limits and sorted port imports.
+  (def worker-schema ((b str) (max-pages i64) (store bool) (need-ports bool)) -> (map str any)
+    (cond
+      ((or (fx< max-pages 1) (fx> max-pages (if store 64 4096)))
+       (reject (cat "ERR_RIGHTS: invalid maxPages ceiling " (str max-pages))))
+      ((not (magic-p b)) (reject "ERR_CORRUPT: invalid wasm 1.0 header"))
+      (t
+       (let* ((s (walk b 8 (len b) nil (not store) (scan0))) (mn (scan-mem-min s)) (mx (scan-mem-max s)) (fns (scan-fns s)))
+         (cond
+           ((not (equal (scan-err s) "")) (reject (scan-err s)))
+           ((or (not (fx= (scan-mem-n s) 1)) (fx< mn 1) (fx< mx mn) (fx> mx max-pages))
+            (reject (cat "ERR_RIGHTS: invalid env.memory (" (str (scan-mem-n s)) ", [" (str mn) "," (str mx) "] > " (str max-pages) ")")))
+           ((and need-ports (not (fx= (length fns) 3))) (reject "ERR_RIGHTS: missing env.port_* import"))
+           ((and store (not (and (typed-export-p s "alien_lib_init" 1) (typed-export-p s "worker_step" 2))))
+            (reject "ERR_WASM_ABI: missing alien_lib_init / worker_step"))
+           (t (map "ok" t "memMin" mn "memMax" mx "fnImports"
+                   (apply vec (append (if (one-of "port_exec" fns) (list "port_exec") nil)
+                                      (append (if (one-of "port_read" fns) (list "port_read") nil) (if (one-of "port_wait" fns) (list "port_wait") nil)))))))))))
+
+  ;; First name of req not exported as a function, or "".
+  (def- missing-fn ((s Scan) (req (list str))) -> str
+    (cond ((null req) "")
+          ((and (has (scan-exps s) (car req)) (fx= (at (get (scan-exps s) (car req)) 0) 0)) (missing-fn s (cdr req)))
+          (t (car req))))
+
+  ;; Validate the AlienStore package verifier module.
+  (def verifier-schema ((b str)) -> (map str any)
+    (if (not (magic-p b)) (reject "ERR_CORRUPT: invalid wasm 1.0 magic/version header")
+      (let* ((s (walk b 8 (len b) t nil (scan0)))
+             (miss (missing-fn s (list "alien_lib_init" "pv_init" "pv_buf_ptr" "pv_buf_cap" "pv_out_ptr" "pv_out_len" "pv_verify_aospkg2"))))
+        (cond
+          ((not (equal (scan-err s) "")) (reject (scan-err s)))
+          ((not (fx= (scan-mem-n s) 1)) (reject (cat "ERR_RIGHTS: verifier wasm must define exactly 1 memory (got " (str (scan-mem-n s)) ")")))
+          ((not (and (has (scan-exps s) "memory") (fx= (at (get (scan-exps s) "memory") 0) 2))) (reject "ERR_CORRUPT: verifier wasm must export memory as kind=2"))
+          ((not (equal miss "")) (reject (cat "ERR_CORRUPT: verifier wasm must export " miss " as FUNC (kind=0)")))
+          (t (map "ok" t "impSecs" 0 "memSecs" 1 "memDefCount" 1)))))))

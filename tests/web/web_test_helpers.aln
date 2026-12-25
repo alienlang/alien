@@ -7,7 +7,7 @@
           jvec-has jvec-has-int jvec-any-sub jvec-count jvec-count-prefix slist-to-vec
           lower-hex-p extract-between wasm-magic-ok-p read-uleb
           js-id-p skip-js-ws has-eval-call has-new-function strip-js-comments
-          has-flag find-root-by resolve-root resolve-node-bin valid-exec-path-p run-json-shim)
+          has-flag find-root-by resolve-root resolve-node-bin valid-exec-path-p run-json-shim build-desktop-ui)
 
   (import sjson :as j)
   (import sh :as sh)
@@ -247,4 +247,13 @@
            (_ (chk (fx= (at rr 0) 0) (cat name " exited " (str (at rr 0)) ": " (at rr 2))))
            (dec (j/decode (at rr 1))))
       (chk (eq (car dec) 'ok) (cat name " invalid JSON: " (str (cdr dec))))
-      (cdr dec))))
+      (cdr dec)))
+
+  ;; Compile desktop_ui_wasm.aln into dir and return the alien_desktop_ui.wasm path.
+  (def build-desktop-ui ((root str) (dir str)) -> str (!io !fs-ro !exec)
+    (let* ((out (sh/path-join dir "alien_desktop_ui.wasm"))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                 "--wasm-max-pages" "2048" "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "examples/alien_os/desktop/apps")
+                                 "--file" (sh/path-join root "examples/alien_os/desktop/desktop_ui_wasm.aln") "--out-obj" out) "")))
+      (chk (fx= (at r 0) 0) (cat "desktop_ui_wasm.aln compile failed: " (at r 2)))
+      out)))

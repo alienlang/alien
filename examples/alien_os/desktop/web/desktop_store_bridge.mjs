@@ -1,5 +1,5 @@
 // examples/alien_os/desktop/web/desktop_store_bridge.mjs -- Lazy SHA-256-pinned AlienStore AOSPKG2 verifier bridge.
-import { HEX64_RE, isHex64, sha256HexBrowser, readLebU32, makeCodedError, viewSpec, isBinaryInput, copyPrivateBytes } from './desktop_core.mjs';
+import { copyPrivateBytes, HEX64_RE, isBinaryInput, isHex64, makeCodedError, sha256HexBrowser, ui } from './desktop_core.mjs';
 export { copyPrivateBytes };
 
 const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { fatal: true }), u8Set = Uint8Array.prototype.set;
@@ -8,63 +8,24 @@ const MAX_WASM = 4194304, MAX_ANC = 65536, MAX_REP = 65536;
 const REQ_EXPS = ['alien_lib_init', 'pv_init', 'pv_buf_ptr', 'pv_buf_cap', 'pv_out_ptr', 'pv_out_len', 'pv_verify_aospkg2'], fail = (code, err) => ({ ok: false, code, err });
 export const sha256Hex = async (b) => sha256HexBrowser(copyPrivateBytes(b));
 
-export function validateVerifierWasmZeroImports(raw) {
-  let bytes; try { bytes = copyPrivateBytes(raw, MAX_WASM); } catch (e) { return fail(e?.code || 'ERR_ARG', String(e?.message || e)); }
-  if (bytes.length < 8 || [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0].some((b, i) => bytes[i] !== b)) return fail('ERR_CORRUPT', 'invalid wasm 1.0 magic/version header');
-  let pos = 8, lastSec = 0, impSecs = 0, memSecs = 0, memDefCount = 0, exps = null; const seen = new Set();
-  try {
-    while (pos < bytes.length) {
-      const id = bytes[pos++]; if (id > 11) return fail('ERR_CORRUPT', `invalid wasm section id ${id}`);
-      if (id !== 0) { if (seen.has(id)) return fail('ERR_CORRUPT', `duplicate wasm section id ${id}`); if (id <= lastSec) return fail('ERR_CORRUPT', `out-of-order wasm section id ${id}`); seen.add(id); lastSec = id; }
-      const [sz, bs] = readLebU32(bytes, pos, bytes.length); if (sz > bytes.length - bs) return fail('ERR_CORRUPT', 'truncated wasm section'); const be = bs + sz;
-      if (id === 2) impSecs++;
-      else if (id === 5) {
-        memSecs++; let [cnt, p] = readLebU32(bytes, bs, be);
-        for (let i = 0; i < cnt; i++) { if (p >= be) throw makeCodedError('ERR_CORRUPT', 'truncated memory limits'); const fl = bytes[p++];
-          if (fl !== 0 && fl !== 1) throw makeCodedError('ERR_CORRUPT', `invalid memory limits flags ${fl}`); let mn, mx; [mn, p] = readLebU32(bytes, p, be);
-          if (mn > 1024) throw makeCodedError('ERR_LIMIT', `verifier memory min pages ${mn} exceeds 1024 cap`);
-          if (fl === 1) { [mx, p] = readLebU32(bytes, p, be); if (mx < mn || mx > 1024) throw makeCodedError('ERR_LIMIT', `verifier memory limits [${mn}, ${mx}] invalid or exceed 1024 cap`); } }
-        if (p !== be) throw makeCodedError('ERR_CORRUPT', 'trailing bytes in memory section'); memDefCount = cnt;
-      } else if (id === 7) {
-        let [cnt, p] = readLebU32(bytes, bs, be); exps = new Map();
-        for (let i = 0; i < cnt; i++) { const [nl, np] = readLebU32(bytes, p, be); if (nl > be - np) throw makeCodedError('ERR_CORRUPT', 'truncated export name'); const nm = TD.decode(bytes.subarray(np, np + nl)), kp = np + nl;
-          if (kp >= be) throw makeCodedError('ERR_CORRUPT', 'truncated export kind'); const kind = bytes[kp], [, nx] = readLebU32(bytes, kp + 1, be); if (exps.has(nm)) throw makeCodedError('ERR_CORRUPT', `duplicate export ${nm}`);
-          exps.set(nm, kind); p = nx; }
-        if (p !== be) throw makeCodedError('ERR_CORRUPT', 'trailing bytes in export section');
-      } else if (id === 8) return fail('ERR_RIGHTS', 'start section 8 forbidden in verifier wasm');
-      pos = be;
-    }
-  } catch (e) { return fail('ERR_CORRUPT', String(e?.message || e)); }
-  if (impSecs !== 0) return fail('ERR_RIGHTS', `verifier wasm must have 0 import sections, got ${impSecs}`);
-  if (memSecs !== 1 || memDefCount !== 1) return fail('ERR_RIGHTS', `verifier wasm must define exactly 1 memory (sections=${memSecs}, defs=${memDefCount})`);
-  if (!exps || exps.get('memory') !== 2) return fail('ERR_CORRUPT', 'verifier wasm must export memory as kind=2');
-  for (const nm of REQ_EXPS) if (exps.get(nm) !== 0) return fail('ERR_CORRUPT', `verifier wasm must export ${nm} as FUNC (kind=0)`); return { ok: true, impSecs, memSecs, memDefCount };
-}
+export function validateVerifierWasmZeroImports(raw) { try { return ui('verifier_schema', null, copyPrivateBytes(raw, MAX_WASM)); } catch (e) { return fail(e?.code || 'ERR_ARG', String(e?.message || e)); } }
 
 export async function readBoundedStream(src, maxB = MAX_AOSPKG2_BYTES) {
   if (!Number.isInteger(maxB) || maxB < 1) throw makeCodedError('ERR_ARG', 'maxBytes must be a positive integer');
   if (isBinaryInput(src)) return copyPrivateBytes(src, maxB); if (typeof src?.body?.getReader === 'function') return readBoundedStream(src.body, maxB);
-  let buf = new Uint8Array(new ArrayBuffer(Math.min(65536, maxB))), used = 0;
-  const push = (ch) => { const { buf: b, off, len } = viewSpec(ch); if (!len) return; if (len > maxB - used) throw makeCodedError('ERR_LIMIT', `stream exceeds ${maxB} B cap before append`);
-    if (used + len > buf.byteLength) { let nc = buf.byteLength || 1024; while (nc < used + len) nc = Math.min(maxB, nc * 2); const nx = new Uint8Array(new ArrayBuffer(nc)); if (used) u8Set.call(nx, buf.subarray(0, used), 0);
-      buf = nx; } u8Set.call(buf, new Uint8Array(b, off, len), used);
-    used += len; };
-  const fin = () => { if (used === buf.byteLength) return buf; const o = new Uint8Array(new ArrayBuffer(used)); if (used) u8Set.call(o, buf.subarray(0, used), 0); return o; };
-  if (typeof src?.getReader === 'function') { const r = src.getReader();
-    try { for (;;) { const { done, value } = await r.read(); if (done) break;
-      try { push(value); } catch (e) { if (e?.code === 'ERR_LIMIT') try { await r.cancel('ERR_LIMIT'); } catch (_) {} throw e; } } } finally { try { r.releaseLock(); } catch (_) {} } return fin(); }
-  if (typeof src?.[Symbol.asyncIterator] === 'function') { for await (const x of src) push(x); return fin(); } if (typeof src?.[Symbol.iterator] === 'function') { for (const x of src) push(x); return fin(); }
+  let buf = new Uint8Array(new ArrayBuffer(Math.min(65536, maxB))), used = 0; const grow = (n) => { const b = new Uint8Array(new ArrayBuffer(n)); u8Set.call(b, buf.subarray(0, used), 0); return b; }, fin = () => (used === buf.length ? buf : grow(used));
+  const push = (ch) => { const c = copyPrivateBytes(ch, maxB - used); if (used + c.length > buf.length) buf = grow(Math.min(maxB, Math.max(buf.length * 2, used + c.length))); u8Set.call(buf, c, used); used += c.length; };
+  if (typeof src?.getReader === 'function') { const r = src.getReader(); try { for (;;) { const { done, value } = await r.read(); if (done) return fin(); push(value); } } catch (e) { if (e?.code === 'ERR_LIMIT') try {
+    await r.cancel('ERR_LIMIT'); } catch (_) {} throw e; } finally { try { r.releaseLock(); } catch (_) {} } }
+  if (typeof src?.[Symbol.asyncIterator] === 'function' || typeof src?.[Symbol.iterator] === 'function') { for await (const x of src) push(x); return fin(); }
   throw makeCodedError('ERR_ARG', 'unsupported package stream source');
 }
 
+// Bind a verifier ok-report to the package bytes: field invariants and layout are checked in Alien, hashes here.
 async function checkOkReport(rep, pkg, expKid) {
-  if (rep.code !== 'OK' || !isHex64(rep.manifest_sha256) || !isHex64(rep.wasm_sha256) || !isHex64(rep.anchor_key_id) || (expKid && rep.anchor_key_id !== expKid) || rep.tc1_ok !== 1 || !Number.isInteger(rep.thr_store) ||
-    rep.thr_store < 1 || !Number.isInteger(rep.n_store) || rep.n_store < rep.thr_store || rep.trust_class !== 2 || rep.sig_policy !== 1 || rep.anchor_id_ok !== 1 || !Number.isInteger(rep.wasm_len) || rep.wasm_len <= 0 ||
-    pkg.byteLength < 17) return fail('ERR_CORRUPT', 'verifier ok report failed required field invariants');
-  const dv = new DataView(pkg.buffer, pkg.byteOffset, pkg.byteLength), sbLen = dv.getUint32(9, true), aLen = dv.getUint32(13, true), wOff = 17 + aLen, wLen = sbLen - 4 - aLen;
-  if (sbLen < 4 || sbLen > pkg.byteLength - 17 || aLen <= 0 || aLen > sbLen - 4 || wLen <= 0 || wOff + wLen > pkg.byteLength || wLen !== rep.wasm_len) return fail('ERR_CORRUPT', 'verified wasm payload length mismatch');
-  if ((await sha256Hex(pkg.subarray(17, wOff))) !== rep.manifest_sha256) return fail('ERR_CORRUPT', 'verified manifest AOSA1 SHA-256 mismatch');
-  const wp = pkg.subarray(wOff, wOff + wLen); if ((await sha256Hex(wp)) !== rep.wasm_sha256) return fail('ERR_CORRUPT', 'verified wasm payload SHA-256 mismatch');
+  const lay = ui('store_report', { rep, kid: expKid, size: pkg.byteLength }, pkg.subarray(0, 17)); if (!lay.ok) return lay; const wp = pkg.subarray(lay.wasmOff, lay.wasmOff + rep.wasm_len);
+  if ((await sha256Hex(pkg.subarray(17, lay.wasmOff))) !== rep.manifest_sha256) return fail('ERR_CORRUPT', 'verified manifest AOSA1 SHA-256 mismatch'); if ((await sha256Hex(wp)) !== rep.wasm_sha256) return fail('ERR_CORRUPT',
+    'verified wasm payload SHA-256 mismatch');
   return WebAssembly.validate(wp) ? rep : fail('ERR_WASM_ABI', 'WebAssembly.validate rejected verified wasm payload');
 }
 

@@ -265,6 +265,16 @@
     (print "  [PASS] 13. vaultd.wasm linear memory stays at +0 MiB over 200 x 1 MiB executor calls")
     t))
 
+;; Assert Test 14: no secret survives a lock fence and the Reset Demo confirmation is bound to one lock epoch.
+(def- check-test-14 ((res (map str any))) -> bool !io
+  (let ((t14 (j/jget-map res "t14" (map))))
+    (h/chk (and (fx> (j/jget-int t14 "revWon" 0) 0) (fx> (j/jget-int t14 "revLost" 0) 0) (fx> (j/jget-int t14 "labWon" 0) 0) (fx> (j/jget-int t14 "labLost" 0) 0)) (cat "t14 sweep must cover both outcomes: " (j/encode t14)))
+    (h/chk-bools t14 (list "shown") (list "stays") "t14")
+    (h/chk-ints t14 (list (cons "leaks" 0) (cons "resLock" 0) (cons "resEdit" 1)) "t14")
+    (h/chk-strs t14 (list (cons "rotLeft" "") (cons "lblLock" "Reset Demo") (cons "lblHide" "Reset Demo") (cons "lblEdit" "Reset Demo") (cons "resets" "[\"MyOwn#2026\",\"Second#2026\"]")) "t14")
+    (print "  [PASS] 14. lock fence at every microtask leaves no secret; typed passphrases cleared; Reset Demo confirmation")
+    t))
+
 ;; Entry point: reads ALIEN_DESKTOP_DIST (default dist/alien-os-desktop), runs Pure-Alien + V8 shim checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (h/resolve-root "examples/alien_os/desktop/build_desktop.aln"))
@@ -289,5 +299,6 @@
          (check-tests-9-and-10 res)
          (check-tests-11-and-12 res)
          (check-test-13 res)
-         (print "[PASS] desktop_vault_e2e_test: 13/13 checks passed")
+         (check-test-14 res)
+         (print "[PASS] desktop_vault_e2e_test: 14/14 checks passed")
          0)))))

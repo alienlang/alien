@@ -1,0 +1,206 @@
+;;; examples/alien_os/desktop/desktop_ui_host.aln -- Pure decision core of the desktop host shim.
+;;;
+;;; Every reducer maps (host state projection, event or kernel reply) to an ordered effect list
+;;; [[method, arg...]...]. The JavaScript interpreter runs effects through a fixed method allow-list;
+;;; the pseudo effect ["set", {field: value}] assigns host fields. No effect list is ever built from
+;;; untrusted page input: events carry normalized coordinates and kernel-issued ids only.
+
+(module desktop_ui_host
+  (export pointer-fx hit-fx overlay-up-fx key-fx overlay-fx pointer-records key-class frame-class settle-plan viewport-plan)
+
+  (import os.ui_json_lite :as json)
+  (import desktop_ui_vnode :as v)
+
+  ;; Explicit JSON null, distinct from an absent field.
+  (def- nul () -> any (json/json-null))
+
+  ;; ["set", {k: x}] effect.
+  (def- set1 ((k str) (x any)) -> (vec any) (vec "set" (put (map) k x)))
+
+  ;; Smallest window content size accepted by an interactive resize.
+  (def- MIN-W () -> i64 320)
+  (def- MIN-H () -> i64 150)
+
+  ;; Absolute value and maximum of fixnums.
+  (def- iabs ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Mouse button of a record; touch and pen always act as button 0.
+  (def- btn-of ((rec any)) -> i64 (if (equal (v/gs rec "pointerType" "") "mouse") (v/gi rec "button" 0) 0))
+
+  ;; True when capture c belongs to the pointer and button of rec.
+  (def- owns-p ((c any) (rec any)) -> bool
+    (and (mapp c) (fx= (v/gi c "pointerId" -1) (v/gi rec "pointerId" -2)) (fx= (v/gi c "button" 0) (btn-of rec))))
+
+  ;; Pointer-up: release owned captures and ask for an overlay release test when the press still matches.
+  (def- up-fx ((s any) (rec any)) -> (vec any)
+    (let* ((p (v/gm s "press")) (f0 (map "overlayPress" (nul))) (f1 (if (owns-p (v/gm s "drag") rec) (put f0 "dragState" (nul)) f0))
+           (f2 (if (owns-p (v/gm s "resize") rec) (put f1 "resizeState" (nul)) f1))
+           (live (and (has p "mode") (fx= (v/gi p "pointerId" -1) (v/gi rec "pointerId" -2)) (fx= (v/gi rec "button" 0) 0)
+                      (fx= (v/gi p "viewEpoch" -1) (v/gi rec "viewEpoch" -2)))))
+      (if live (vec (vec "set" f2) (vec "_overlayUp" (v/gi rec "x" 0) (v/gi rec "y" 0) p)) (vec (vec "set" f2)))))
+
+  ;; Pointer-move: advance an owned resize or drag in steps of at least 4 px.
+  (def- move-fx ((s any) (rec any)) -> (vec any)
+    (let* ((pid (v/gi rec "pointerId" -2)) (z (v/gm s "resize")) (d (v/gm s "drag")) (x (v/gi rec "x" 0)) (y (v/gi rec "y" 0)))
+      (cond
+        ((fx= (v/gi z "pointerId" -1) pid)
+         (let ((w (imax (MIN-W) (fx+ (v/gi z "origW" 0) (fx- x (v/gi z "startX" 0))))) (h (imax (MIN-H) (fx+ (v/gi z "origH" 0) (fx- y (v/gi z "startY" 0))))))
+           (if (and (fx< (iabs (fx- w (v/gi z "lastW" 0))) 4) (fx< (iabs (fx- h (v/gi z "lastH" 0))) 4)) (vec)
+             (vec (set1 "resizeState" (put (put z "lastW" w) "lastH" h)) (vec "resizeWindow" (v/gi z "sid" 0) w h)))))
+        ((fx= (v/gi d "pointerId" -1) pid)
+         (let ((nx (fx+ (v/gi d "origX" 0) (fx- x (v/gi d "startX" 0)))) (ny (fx+ (v/gi d "origY" 0) (fx- y (v/gi d "startY" 0)))))
+           (if (and (fx< (iabs (fx- nx (v/gi d "lastX" 0))) 4) (fx< (iabs (fx- ny (v/gi d "lastY" 0))) 4)) (vec)
+             (vec (set1 "dragState" (put (put d "lastX" nx) "lastY" ny)) (vec "moveWindow" (v/gi d "sid" 0) nx ny)))))
+        (t (vec)))))
+
+  ;; Reduce one normalized pointer record; a press asks the kernel for an authoritative hit test.
+  (def pointer-fx ((s any) (rec any)) -> (vec any)
+    (let ((k (v/gs rec "kind" "")))
+      (cond ((equal k "PTR-RETIRE") (vec (vec "set" (map "dragState" (nul) "resizeState" (nul) "overlayPress" (nul)))))
+            ((equal k "PTR-UP") (up-fx s rec)) ((equal k "PTR-MOVE") (move-fx s rec))
+            ((equal k "PTR-DOWN") (vec (vec "_hitDown" rec))) (t (vec)))))
+
+  ;; Release over the same positive overlay control confirms it.
+  (def overlay-up-fx ((p any) (h any)) -> (vec any)
+    (if (not (and (has h "kind") (equal (v/gs h "kind" "") (v/gs p "kind" "-")) (equal (v/gs h "id" "") (v/gs p "id" "")))) (vec)
+      (vec (if (equal (v/gs h "kind" "") "launcher_tile") (vec "actOnOverlay" "launch" (v/gs h "id" "")) (vec "actOnOverlay" "allow" "")))))
+
+  ;; Toolbar action idx of the AlienPic window.
+  (def- pic-fx ((idx i64) (cam bool)) -> (vec any)
+    (cond ((fx= idx 0) (vec "openOverlay" "consent_photo" 0))
+          ((fx= idx 1) (if cam (vec "captureCameraSnapshot") (vec "openOverlay" "consent_cam" 0)))
+          ((fx= idx 2) (vec "exportCurrentPng")) (t (vec "stopCamera"))))
+
+  ;; Content actions inside a focused window.
+  (def- content-fx ((a str) (h any) (s any)) -> (vec any)
+    (let ((idx (v/gi h "idx" 0)) (files (vec "_refreshAppFrame" "alien-files")) (sel (v/gi s "selId" 0)))
+      (cond
+        ((equal a "pic_btn") (vec (pic-fx idx (v/gb s "camLive"))))
+        ((equal a "pic_gal") (vec (vec "selectPicGallery" idx)))
+        ((equal a "insp_revoke") (vec (vec "openOverlay" "consent_revoke" (v/gi h "ref_id" 0))))
+        ((equal a "files_new")
+         (if (and (v/gb s "filesInput") (not (equal (v/gs s "newName" "") ""))) (vec (vec "createFilesEntry" (v/gs s "newName" "")))
+           (vec (vec "set" (map "filesEditActive" (json/json-false) "filesInputActive" (v/jnot-p (not (v/gb s "filesInput"))))) files)))
+        ((and (equal a "files_bar") (fx= idx 0))
+         (vec (if (v/gb s "filesEdit") (vec "saveSelectedFileEdit" (v/gs s "editDraft" "")) (vec "startEditSelectedFile"))))
+        ((equal a "files_bar") (if (fx= sel 0) (vec) (vec (vec (if (fx= idx 1) "deleteFilesEntryById" "openFileInPicById") sel))))
+        ((equal a "files_sel") (vec (set1 "selectedFileIdx" idx) files))
+        ((equal a "browser_back") (vec (vec "browserBack")))
+        ((equal a "browser_fwd") (vec (vec "browserForward")))
+        ((equal a "browser_go") (vec (vec "navigateBrowser" (v/gs s "urlDraft" ""))))
+        ((equal a "browser_edit") (vec (vec "set" (map "browserUrlEditing" t "browserUrlSelectAll" t)) (vec "_refreshAppFrame" "alien-browser")))
+        ((equal a "browser_quick") (vec (vec "navigateBrowser" (v/gs h "url" ""))))
+        (t (vec)))))
+
+  ;; Effects of a press given the kernel hit-test reply h.
+  (def hit-fx ((s any) (rec any) (h any)) -> (vec any)
+    (let* ((a (v/gs h "act" "none")) (sid (v/gi h "sid" 0)) (x (v/gi rec "x" 0)) (y (v/gi rec "y" 0)) (pid (v/gi rec "pointerId" 1)) (oh (v/gm h "hit")))
+      (cond
+        ((or (not (v/gb h "ok")) (equal a "none")) (vec))
+        ((equal a "toggle_launcher") (vec (vec "toggleLauncher")))
+        ((equal a "open_sak_menu") (vec (vec "openOverlay" "sak_menu" 0)))
+        ((equal a "overlay")
+         (cond ((not (has oh "kind")) (vec (set1 "overlayPress" (nul))))
+               ((not (v/gb oh "positive")) (vec (set1 "overlayPress" (nul)) (vec "actOnOverlay" "cancel" "")))
+               ((fx= (v/gi rec "button" 0) 0)
+                (vec (set1 "overlayPress" (map "pointerId" pid "mode" (v/gs h "overlay_mode" "") "kind" (v/gs oh "kind" "") "id" (v/gs oh "id" "") "viewEpoch" (v/gi rec "viewEpoch" 0)))))
+               (t (vec))))
+        ((equal a "close") (vec (vec "closeWindow" sid)))
+        ((equal a "toggle_max") (vec (vec "toggleMaximizeWindow" sid)))
+        ((equal a "drag")
+         (let ((wx (v/gi h "wx" 0)) (wy (v/gi h "wy" 0)))
+           (vec (vec "focusWindow" sid)
+                (set1 "dragState" (map "sid" sid "pointerId" pid "button" (btn-of rec) "startX" x "startY" y "origX" wx "origY" wy "lastX" wx "lastY" wy)))))
+        ((equal a "resize")
+         (let ((ww (v/gi h "ww" 0)) (wh (v/gi h "wh" 0)))
+           (vec (vec "focusWindow" sid) (set1 "resizeState" (map "sid" sid "pointerId" pid "startX" x "startY" y "origW" ww "origH" wh "lastW" ww "lastH" wh)))))
+        (t (vec-append (vec (vec "focusWindow" sid)) (content-fx a h s))))))
+
+  ;; Effects of a kernel-routed keystroke (Alt+Arrow window management and line editing).
+  (def key-fx ((r any) (url str)) -> (vec any)
+    (let ((a (v/gs r "act" "")) (sid (v/gi r "sid" 0)) (x (v/gs r "val" "")) (no (json/json-false))
+          (br (vec "_refreshAppFrame" "alien-browser")) (fl (vec "_refreshAppFrame" "alien-files")))
+      (cond
+        ((equal a "wm_max") (vec (vec "toggleMaximizeWindow" sid)))
+        ((equal a "wm_snap_left") (vec (vec "snapWindow" sid "left")))
+        ((equal a "wm_snap_right") (vec (vec "snapWindow" sid "right")))
+        ((equal a "nav") (vec (vec "navigateBrowser" x)))
+        ((equal a "cancel_browser") (vec (vec "set" (map "browserUrlEditing" no "browserUrlSelectAll" no "browserUrlDraft" url)) br))
+        ((equal a "edit_browser") (vec (vec "set" (map "browserUrlEditing" t "browserUrlSelectAll" no "browserUrlDraft" x)) br))
+        ((equal a "create_file") (vec (vec "createFilesEntry" x)))
+        ((equal a "cancel_files_in") (vec (vec "set" (map "filesInputActive" no "filesNewName" "")) fl))
+        ((equal a "edit_files_in") (vec (set1 "filesNewName" x) fl))
+        ((equal a "save_edit") (vec (vec "saveSelectedFileEdit" x)))
+        ((equal a "cancel_files_ed") (vec (vec "set" (map "filesEditActive" no "filesEditDraft" "")) fl))
+        ((equal a "edit_files_ed") (vec (set1 "filesEditDraft" x) fl))
+        (t (vec)))))
+
+  ;; Effects of a settled TCB overlay decision.
+  (def overlay-fx ((r any)) -> (vec any)
+    (let ((d (v/gs r "decision" "")) (say (lambda ((s str)) -> (vec any) (vec "_notifyStatus" s))) (pics (vec "_refreshPicAndInspector")) (photo (v/gs r "photo_granted" "")))
+      (cond
+        ((equal d "launch") (if (equal (v/gs r "launch_app" "") "") (vec) (vec (vec "launchApp" (v/gs r "launch_app" "")))))
+        ((and (equal d "allowed") (v/gb r "cam_live")) (vec (vec "_bump" "camFrames") pics (vec "_startSensor" 3) (say "Camera LIVE (TCB CAM pill ON)")))
+        ((and (equal d "allowed") (v/gb r "mic_live")) (vec pics (vec "_startSensor" 4) (say "Mic LIVE (TCB MIC pill ON)")))
+        ((and (equal d "allowed") (not (equal photo ""))) (vec (vec "_grantPhoto" photo) (say (cat "Photo granted: " photo))))
+        ((equal d "revoked") (vec (vec "_bump" "authEpoch") pics (say (cat "Revoked grant #" (str (v/gi r "revoked_ref" 0))))))
+        ((equal d "stop_cam") (vec (vec "_bump" "authEpoch") (vec "_stopSensor" 3) pics (say "Camera stopped")))
+        ((equal d "open_inspector") (vec (vec "launchApp" "sec-inspector")))
+        (t (vec)))))
+
+  ;; DOM button number of the i-th bit of PointerEvent.buttons.
+  (def- dom-button ((i i64)) -> i64 (at (vec 0 2 1 3 4) i))
+
+  ;; Emit one edge record per changed mouse button bit.
+  (def- edges-loop ((i i64) (diff i64) (cur i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i 5) acc
+      (edges-loop (fx+ i 1) diff cur
+        (if (fx= (fxand diff (fxshl 1 i)) 0) acc
+          (vec-push acc (map "kind" (if (fx= (fxand cur (fxshl 1 i)) 0) "PTR-UP" "PTR-DOWN") "button" (dom-button i)))))))
+
+  ;; Split one DOM pointer event into normalized records; mouse chords become per-button edges.
+  (def pointer-records ((e any)) -> (map str any)
+    (let ((ty (v/gs e "type" "")) (mouse (equal (v/gs e "pointerType" "mouse") "mouse")) (last (v/gi e "last" 0)))
+      (cond
+        ((or (equal ty "pointercancel") (equal ty "lostpointercapture")) (map "last" (if mouse 0 last) "contact" "drop" "recs" (vec (map "kind" "PTR-RETIRE"))))
+        ((and mouse (has e "buttons"))
+         (let* ((cur (fxand (v/gi e "buttons" 0) 31)) (diff (fxxor last cur)))
+           (map "last" cur "recs" (cond ((not (fx= diff 0)) (edges-loop 0 diff cur (vec))) ((equal ty "pointermove") (vec (map "kind" "PTR-MOVE"))) (t (vec))))))
+        (t
+         (let ((k (cond ((equal ty "pointerdown") "PTR-DOWN") ((equal ty "pointerup") "PTR-UP") (t "PTR-MOVE"))))
+           (map "last" last "contact" (cond ((equal k "PTR-DOWN") "add") ((equal k "PTR-UP") "drop") (t ""))
+                "recs" (vec (map "kind" k "button" (v/gi e "button" (if (equal k "PTR-MOVE") -1 0))))))))))
+
+  ;; Classify a key event: "sak" (secure attention), "sak_menu" or "" for ordinary input.
+  (def key-class ((e any)) -> str
+    (let ((c (v/gs e "code" "")) (k (v/gs e "key" "")) (sh (v/gb e "shiftKey")))
+      (cond
+        ((not (and (v/gb e "ctrlKey") (v/gb e "altKey") (equal (v/gs e "type" "") "keydown") (not (v/gb e "repeat")))) "")
+        ((or (equal c "KeyL") (equal k "l") (equal k "L") (equal c "Delete") (equal k "Delete") (and sh (or (equal c "Escape") (equal k "Escape")))) "sak")
+        ((and (not sh) (or (equal c "KeyS") (equal k "s") (equal k "S"))) "sak_menu")
+        (t ""))))
+
+  ;; Presentation class of a kernel frame.
+  (def frame-class ((r any) (framed bool) (locked bool)) -> str
+    (cond ((not (fx= (v/gi r "qstate" 0) 0)) "emergency") (framed "teardown") ((fx= (v/gi r "lock_state" 0) 4) "neutral") (locked "lock") (t "ordinary")))
+
+  ;; What to do after the kernel acknowledged a settled lock / neutral / overlay presentation.
+  (def settle-plan ((s any) (rep any)) -> str
+    (let* ((cls (v/gs s "cls" "")) (ls (v/gi rep "lock_state" -1)) (la (v/gb rep "latched")) (lon (or (equal cls "lock") (equal cls "neutral"))))
+      (cond
+        ((and (equal cls "neutral") la (fx= ls 1)) "unlock")
+        ((and (equal cls "lock") la (fx= ls 2)) "locked")
+        ((and (equal cls "lock") la (fx= ls 0)) "handoff_done")
+        ((and lon (not (v/gb s "qualified")) (not la) (v/gb s "viewQualified") (not (equal (v/gs s "pending" "none") "none")) (fx< (v/gi s "retries" 0) 8)) "retry")
+        (t ""))))
+
+  ;; Decide whether a viewport change needs a recompose: "resize", "handoff_retry" or "noop"; keepQ defers the
+  ;; qualification latch while a handoff draw is still in flight.
+  (def viewport-plan ((s any)) -> (map str any)
+    (let* ((pend (or (equal (v/gs s "pending" "") "neutral") (equal (v/gs s "pending" "") "lock"))) (ho (and pend (not (v/gb s "framedRo")))) (q (v/gb s "curQ"))
+           (busy (v/gb s "drawing")))
+      (map "keepQ" (v/jnot-p (and ho q busy))
+           "act" (cond ((v/gb s "dimsChanged") "resize")
+                       ((and ho q (v/gb s "prevUnqualified") (not busy) (fx< (v/gi s "retries" 0) 8)) "handoff_retry")
+                       (t "noop"))))))

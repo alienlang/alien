@@ -67,7 +67,8 @@
     (list
       "import { readFileSync } from 'node:fs';"
       "import { pathToFileURL } from 'node:url';"
-      "const [mjsPath, wasmPath] = process.argv.slice(2);"
+      "const [mjsPath, wasmPath, uiPath] = process.argv.slice(2);"
+      "const { initDesktopUi } = await import(new URL('./desktop/web/desktop_core.mjs', pathToFileURL(mjsPath)).href); await initDesktopUi(readFileSync(uiPath));"
       "const mod = await import(pathToFileURL(mjsPath).href);"
       "const { ACC_MAX_ID, crc32c, assertSafeU52, OpfsPersistBackend, IdbPersistBackend, MemoryPersistBackend, AlienFsWasmHost } = mod;"
       "const TE = new TextEncoder();"
@@ -157,6 +158,14 @@
       "assertEq(p2.ok && p2.outcome_kind === 0, true, 'put2');"
       "assertEq(host.read({ spaceId: sid, objId: p1.obj_id, nowMs: 102 }).data, 'hello-wasm-alienfs-v1', 'read1');"
       "const q1 = host.query({ spaceId: sid, nowMs: 103, tag: 'fav', limit: 10 }); assertEq(q1.ok && q1.total_matched === 1 && q1.rows[0].label === 'sunrise.png', true, 'query');"
+      "const sbRo = backend.saveCount, qOp = host.query({ spaceId: sid, space_id: 99, op: 'put', label: 'smuggled.txt', payload: 'xyz', nowMs: 103 });"
+      "assertEq(qOp.ok && Array.isArray(qOp.rows) && !qOp.obj_id && backend.saveCount === sbRo && host.query({ spaceId: sid, nowMs: 103, labelPrefix: 'smuggled', limit: 5 }).rows.length === 0, true, 'query cannot be turned into a write');"
+      "let reads = 0; const flip = { get spaceId() { reads++; return reads === 1 ? sid : 99; }, nowMs: 103, limit: 1 }; assertEq(host.query(flip).ok && reads === 1, true, 'checked id is the id sent');"
+      "for (const bad of [Symbol(), () => 1, 1n, NaN, null]) await assertRejects(() => host.put({ spaceId: sid, callerDom: bad, label: 'x' }), 'ERR_ARG', 'unsendable callerDom');"
+      "const idbRec = (rec) => ({ open: () => { const q = {}; queueMicrotask(() => { q.result = { objectStoreNames: { contains: () => true }, close() {}, transaction: () => ({ objectStore: () => ({ get: () => { const g = {}; queueMicrotask(() => { g.result = rec; g.onsuccess?.(); }); return g; } }), abort() {} }) }; q.onsuccess(); }); return q; } });"
+      "const idbSt = async (x) => (await new IdbPersistBackend({ indexedDB: idbRec({ image: new Uint8Array(200), ...x }), desktopMeta: true }).loadCandidates()).status;"
+      "assertEq([await idbSt({}), await idbSt({ bootId: null }), await idbSt({ writeGen: null })].join(), 'ok,io_error,io_error', 'null IDB counters refused');"
+      "const bigMem = new MemoryPersistBackend({ desktopMeta: true }); await bigMem.save(new Uint8Array(17 << 20), 1, {}); assertEq((await bigMem.loadCandidates()).status, 'ok', '17 MiB record loads');"
       "const sn = await host.snapshot({ spaceId: sid, nowMs: 104, name: 'snap-v1' }); assertEq(sn.ok && sn.outcome_kind === 0 && sn.snap_id >= 1, true, 'snap');"
       "const plog = await host.put({ spaceId: sid, nowMs: 105, typeBit: 2, reqCls: 0, label: 'events.log', isLog: true }); assertEq(plog.ok && plog.outcome_kind === 0, true, 'plog');"
       "const la1 = await host.logAppend({ spaceId: sid, objId: plog.obj_id, nowMs: 106, entry: 'ev-1:boot' }); assertEq(la1.ok && la1.outcome_kind === 0, true, 'la1');"
@@ -253,7 +262,12 @@
           (let* ((rc-chk (sh/exec-cmd (list node-bin "--check" mjs) ""))
                  (driver (sh/path-join tdir "persist_e2e_driver.mjs"))
                  (_w (write-file driver (cat (build-node-adapter-checks) "\n" (build-node-wasm-checks) "\n")))
-                 (rc-e2e (sh/exec-cmd (list node-bin driver mjs wasm-out) ""))
+                 (ui-out (sh/path-join tdir "alien_desktop_ui.wasm"))
+                 (rc-ui (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                           "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "examples/alien_os/desktop/apps")
+                                           "--file" (sh/path-join root "examples/alien_os/desktop/desktop_ui_wasm.aln") "--out-obj" ui-out) ""))
+                 (ok (chk (fx= (at rc-ui 0) 0) (cat "desktop_ui_wasm.aln compile failed: " (at rc-ui 2)) ok))
+                 (rc-e2e (sh/exec-cmd (list node-bin driver mjs wasm-out ui-out) ""))
                  (ok (chk (fx= (at rc-chk 0) 0) (cat "node --check failed: " (at rc-chk 2)) ok))
                  (ok (chk (and (fx= (at rc-e2e 0) 0)
                                (s/contains (at rc-e2e 1) "[PASS]")

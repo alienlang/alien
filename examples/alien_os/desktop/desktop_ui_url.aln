@@ -1,0 +1,89 @@
+;;; examples/alien_os/desktop/desktop_ui_url.aln -- Offline TabPolicy URL checks shared by the desktop
+;;; kernel (desktop_wasm.aln) and the host view-model module (desktop_ui_wasm.aln).
+
+(module desktop_ui_url
+  (export ascii-lower validate-browser-url validate-v16-url)
+
+  (import os.ui_json_lite :as json)
+
+  ;; Return true when byte b is ASCII whitespace (space, tab, LF, VT, FF, CR).
+  (def- ascii-ws-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Scan forward past leading ASCII whitespace.
+  (def- trim-l ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ascii-ws-p (byte s i))) (trim-l s (fx+ i 1) n) i))
+
+  ;; Scan backward past trailing ASCII whitespace.
+  (def- trim-r ((s str) (lo i64) (j i64)) -> i64
+    (if (and (fx> j lo) (ascii-ws-p (byte s (fx- j 1)))) (trim-r s lo (fx- j 1)) j))
+
+  ;; Trim leading and trailing ASCII whitespace from s.
+  (def- trim-ascii ((s str)) -> str
+    (let* ((n (len s)) (lo (trim-l s 0 n)) (hi (trim-r s lo n)))
+      (sub s lo hi)))
+
+  ;; Return true when s contains any ASCII control byte (<= 0x20 or 0x7f).
+  (def- has-ctrl-byte-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx<= b 32) (fx= b 127)) t (has-ctrl-byte-p s (fx+ i 1) n)))))
+
+  ;; Scan RFC 3986 scheme prefix ending with ':'; returns index of ':' or -1 if invalid.
+  (def- scan-url-scheme ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= i 0)
+           (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)))
+             (scan-url-scheme s 1 n)
+             -1))
+          ((fx= b 58) i)
+          ((or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+               (and (fx>= b 48) (fx<= b 57)) (fx= b 43) (fx= b 45) (fx= b 46))
+           (scan-url-scheme s (fx+ i 1) n))
+          (t -1)))))
+
+  ;; Lowercase ASCII A-Z bytes of s[i..n) into !strbuf.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (c (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))
+
+  ;; Lowercase ASCII A-Z bytes of s in O(n) via !strbuf.
+  (def ascii-lower ((s str)) -> str
+    (let ((n (len s)))
+      (ascii-lower-loop s 0 n (strbuf-new (if (fx> n 0) n 1)))))
+
+  ;; Policy rejection record.
+  (def- deny ((why str)) -> (map str any)
+    (map "ok" (json/json-false) "code" "ERR_POLICY" "reason" why))
+
+  ;; Shared TabPolicy prefix checks: returns the lowercased alien:// URL or a rejection record.
+  (def- alien-url ((raw str) (max-n i64) (what str)) -> any
+    (let* ((s (trim-ascii raw)) (n (len s)))
+      (if (or (fx= n 0) (fx> n max-n) (has-ctrl-byte-p s 0 n)) (deny (cat "TabPolicy: malformed " what))
+        (let ((col (scan-url-scheme s 0 n)))
+          (if (fx<= col 0) (deny "TabPolicy: missing scheme (alien:// required)")
+            (let* ((norm (ascii-lower s)) (sch (sub norm 0 col)))
+              (if (equal sch "alien") norm (deny (cat "TabPolicy blocked " sch ": scheme (offline only)")))))))))
+
+  ;; Validate AlienBrowser URL against offline TabPolicy (alien://os/{shell,caps,proofs,bench}).
+  (def validate-browser-url ((raw str)) -> (map str any)
+    (let ((u (alien-url raw 64 "URL")))
+      (cond ((mapp u) u)
+            ((or (equal u "alien://os/shell") (equal u "alien://os/caps") (equal u "alien://os/proofs") (equal u "alien://os/bench")) (map "ok" t "url" u))
+            (t (deny (cat "TabPolicy: unknown page " (sub u 0 (if (fx< (len u) 24) (len u) 24))))))))
+
+  ;; Validate an AlienBrowser V16 Lab URL; the bare lab page selects the first preset.
+  (def validate-v16-url ((raw str)) -> (map str any)
+    (let ((u (alien-url raw 96 "V16 lab URL")) (lab "alien://os/html5-lab"))
+      (cond ((mapp u) u)
+            ((equal u lab) (map "ok" t "url" lab "presetId" "grid-dashboard"))
+            ((or (equal u (cat lab "#grid-dashboard")) (equal u (cat lab "#css-cards")) (equal u (cat lab "#dom-canvas-lab")))
+             (map "ok" t "url" u "presetId" (sub u (fx+ (len lab) 1) (len u))))
+            (t (deny (cat "TabPolicy: unknown V16 page " (sub u 0 (if (fx< (len u) 32) (len u) 32)))))))))

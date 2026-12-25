@@ -635,7 +635,7 @@
                (dist-w-sha (s/bytes-to-hex (sha256 (read-file (sh/path-join dist-dir "alien_os_desktop.wasm"))))))
           (chk (equal pub-w-sha dist-w-sha) "published alien_os_desktop.wasm must match DIST_DIR bytes")
           (chk (jstr-eq pj "aosd1_sha256" (EXPECTED_AOSD1)) "pages_sha256.json aosd1_sha256 mismatch")
-          (chk (fx= (length fkeys) 49) (cat "pages_sha256.json expected 49 files, got " (str (length fkeys))))
+          (chk (fx= (length fkeys) 50) (cat "pages_sha256.json expected 50 files, got " (str (length fkeys))))
           ;; Relative './*.mjs' import coverage + positive/negative controls (comments/strings ignored; CR/LS/PS & ${...} scanned)
           (let* ((dh (check-rel-imports-loop tmp-dir fkeys fmap 0))
                  (ls (bytes-of (list 226 128 168)))

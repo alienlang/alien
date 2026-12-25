@@ -38,6 +38,10 @@ Verified metrics from [`bench/alien_os/results/desktop_results.json`](../bench/a
   - **311.4 KiB** gzip (`318,855 B` gzip `<= 385,000 B` ratchet / `802,984 B` raw; optional fixture-only [`desktop_core_wasm.aln`](../examples/alien_os/desktop/desktop_core_wasm.aln) is **195.8 KiB** gzip)
   - **0** Wasm imports (`19` C-ABI function exports plus `memory`)
   - **0 B** `T2` desktop symbol delta
+- **Boot View-Model Module (`alien_desktop_ui.wasm`, `0` imports, stateless):**
+  - Holds panel layouts, input and presentation decisions, Wasm admission checks and AlienFS browser store framing in pure Alien ([`desktop_ui_wasm.aln`](../examples/alien_os/desktop/desktop_ui_wasm.aln)); [`desktop_core.mjs`](../examples/alien_os/desktop/web/desktop_core.mjs) turns its replies into DOM nodes and effects.
+  - The page verifies its SHA-256 pin and binds it before the kernel boots. It adds about **97 KiB** gzip to the cold boot (`<= 120 KiB` cap).
+  - Secrets stay out of it: a panel names a password or recovery key by reference and the page fills in the text.
 - **Lazy Opt-In Wasm32 Modules (`0 B` fetched on cold boot):**
   - `alien_audio_dsp.unshared.wasm`: **2.5 KiB** gzip (`2,547 B` gz / `5,083 B` raw, `0` imports, `13.6 us` p50 48 kHz & 44.1 kHz per 128-sample block in Node v24 Wasm32 + real Chromium `OfflineAudioContext`/`AudioContext` verified)
   - `alien_term.wasm` (`dom=4` TC1): **~13.7 KiB** gzip (`<= 45 KiB` cap, `<= 64` pages)

@@ -9,8 +9,8 @@
   (import web_bridge :as b)
 
   ;; Build shared init steps importing desktop host/fs/sync/ui/persist modules and reading Wasm bytes.
-  (def build-fs-init ((wasm-path str) (sync-path str) (sync-cid str) (dump-dir str)) -> (list any)
-    (append
+  (def build-fs-init ((wasm-path str) (sync-path str) (sync-cid str) (dump-dir str) (ui-path str)) -> (list any)
+    (append (b/ui-init-steps ui-path)
       (list
         (b/s-imp "dh" "examples/alien_os/desktop/web/desktop_host.mjs")
         (b/s-imp "dfb" "examples/alien_os/desktop/web/desktop_fs_bridge.mjs")
@@ -517,6 +517,8 @@
   (def op-browser ((root str)) -> (list any)
     (let ((probe-mjs
             (cat "import { IdbPersistBackend } from '/examples/alien_os/web_fs_persist.mjs';\n"
+                 "import { initDesktopUi } from '/examples/alien_os/desktop/web/desktop_core.mjs';\n"
+                 "await initDesktopUi(await (await fetch('/ui.wasm')).arrayBuffer());\n"
                  "import { DesktopFsBridge } from '/examples/alien_os/desktop/web/desktop_fs_bridge.mjs';\n"
                  "const U = '0123456789abcdef0123456789abcdef';\n"
                  "const idb = () => new IdbPersistBackend({ dbName: 'aos-probe', storeName: 's', key: 'k', desktopMeta: true });\n"
@@ -533,6 +535,8 @@
                  "window.__opfsWorker = () => new Promise((res) => { const w = new Worker('/fsprobe_worker.mjs', { type: 'module' }); w.onmessage = (ev) => { res(ev.data); w.terminate(); }; w.onerror = (e) => res({ error: String(e.message) }); });\n"))
           (probe-wkr
             (cat "import { OpfsPersistBackend } from '/examples/alien_os/web_fs_persist.mjs';\n"
+                 "import { initDesktopUi } from '/examples/alien_os/desktop/web/desktop_core.mjs';\n"
+                 "await initDesktopUi(await (await fetch('/ui.wasm')).arrayBuffer());\n"
                  "const U = '0123456789abcdef0123456789abcdef';\n"
                  "(async () => { const out = {}; try {\n"
                  "  const root = await navigator.storage.getDirectory();\n"
@@ -558,6 +562,7 @@
               (cons "rootDir" root)
               (cons "routes" (b/jmap (list
                 (cons "/fsprobe.html" (b/jmap (list (cons "ct" "text/html; charset=utf-8") (cons "body" "<!doctype html><script type=\"module\" src=\"/fsprobe.mjs\"></script>"))))
+                (cons "/ui.wasm" (b/jmap (list (cons "ct" "application/wasm") (cons "body" (b/r "UI_BYTES")))))
                 (cons "/fsprobe.mjs" (b/jmap (list (cons "ct" "application/javascript") (cons "body" probe-mjs))))
                 (cons "/fsprobe_worker.mjs" (b/jmap (list (cons "ct" "application/javascript") (cons "body" probe-wkr))))))))))
             (b/s-try-blk

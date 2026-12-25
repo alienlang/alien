@@ -1,0 +1,39 @@
+;;; examples/alien_os/desktop/desktop_ui_pkg.aln -- Pure AOSPKG2 container layout and verifier report checks.
+;;;
+;;; Container: magic[9] signed-body-len:u32 aosa1-len:u32 aosa1-bytes wasm-bytes signatures (little-endian).
+
+(module desktop_ui_pkg
+  (export pkg-layout report-check)
+
+  (import os.ui_json_lite :as json)
+  (import desktop_ui_vnode :as v)
+
+  ;; Rejection record carrying both field names used by callers.
+  (def- no ((why str)) -> (map str any) (map "ok" (json/json-false) "code" "ERR_CORRUPT" "err" why "detail" why))
+
+  ;; Little-endian u32 at offset i.
+  (def- le32 ((b str) (i i64)) -> i64
+    (fxor (byte b i) (fxor (fxshl (byte b (fx+ i 1)) 8) (fxor (fxshl (byte b (fx+ i 2)) 16) (fxshl (byte b (fx+ i 3)) 24)))))
+
+  ;; Locate the AOSA1 manifest [17, wasmOff) and Wasm payload [wasmOff, wasmOff + wasmLen) from the 17-byte header h.
+  (def pkg-layout ((h str) (size i64)) -> (map str any)
+    (if (or (fx< size 17) (fx< (len h) 17)) (no "AOSPKG2 too short")
+      (let* ((sb (le32 h 9)) (al (le32 h 13)))
+        (if (or (fx< sb 4) (fx> sb (fx- size 17)) (fx<= al 0) (fx> al (fx- sb 4))) (no "AOSPKG2 length out of range")
+          (map "ok" t "wasmOff" (fx+ 17 al) "wasmLen" (fx- (fx- sb 4) al))))))
+
+  ;; True when s is exactly 64 lowercase hex digits.
+  (def- hex-loop ((s str) (i i64)) -> bool
+    (if (fx>= i 64) t (let ((c (byte s i))) (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (hex-loop s (fx+ i 1))))))
+  (def- hex64-p ((s str)) -> bool (and (fx= (len s) 64) (hex-loop s 0)))
+
+  ;; Check an ok-report's required fields, anchor key id (when kid is given) and payload length against the container.
+  (def report-check ((h str) (size i64) (r any) (kid str)) -> (map str any)
+    (let ((lay (pkg-layout h size)) (thr (v/gi r "thr_store" 0)) (akid (v/gs r "anchor_key_id" "")) (wl (v/gi r "wasm_len" 0)))
+      (cond
+        ((not (and (equal (v/gs r "code" "") "OK") (hex64-p (v/gs r "manifest_sha256" "")) (hex64-p (v/gs r "wasm_sha256" "")) (hex64-p akid)
+                   (or (equal kid "") (equal kid akid)) (fx= (v/gi r "tc1_ok" 0) 1) (fx>= thr 1) (fx>= (v/gi r "n_store" 0) thr) (fx= (v/gi r "trust_class" 0) 2)
+                   (fx= (v/gi r "sig_policy" 0) 1) (fx= (v/gi r "anchor_id_ok" 0) 1) (fx> wl 0)))
+         (no "verifier ok report failed required field invariants"))
+        ((or (not (v/gb lay "ok")) (not (fx= (v/gi lay "wasmLen" -1) wl))) (no "verified wasm payload length mismatch"))
+        (t lay)))))

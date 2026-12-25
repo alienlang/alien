@@ -68,11 +68,12 @@
 
 ;; Node v24 probe: boot the live kernel, seed + persist a 1 MiB store, unlock, durably write 40 KiB, and print linear memory bytes.
 (def- peak-probe-js () -> str
-  (cat "const [w, root] = process.argv.slice(1); const imp = (p) => import('file://' + root + '/' + p);"
+  (cat "const [w, root, uiw] = process.argv.slice(1); const imp = (p) => import('file://' + root + '/' + p);"
        "const { WasmDesktopKernel, DesktopHostShim } = await imp('examples/alien_os/desktop/web/desktop_host.mjs');"
        "const { DesktopFsBridge } = await imp('examples/alien_os/desktop/web/desktop_fs_bridge.mjs');"
        "const { MemoryPersistBackend } = await imp('examples/alien_os/web_fs_persist.mjs');"
-       "const fs = await import('node:fs'); const k = await WasmDesktopKernel.fromBytes(new Uint8Array(fs.readFileSync(w)));"
+       "const { initDesktopUi } = await imp('examples/alien_os/desktop/web/desktop_core.mjs');"
+       "const fs = await import('node:fs'); await initDesktopUi(fs.readFileSync(uiw)); const k = await WasmDesktopKernel.fromBytes(new Uint8Array(fs.readFileSync(w)));"
        "const sh = new DesktopHostShim(k, { fsMode: 'live' }); sh._nextHostNowMs = () => (sh._lastHostNowMs = Math.max(sh._lastHostNowMs, k._lastNowMs) + 1);"
        "sh.bootDesktop(512, 300, 1000);"
        "const br = new DesktopFsBridge(k, { backend: new MemoryPersistBackend({ desktopMeta: true }), requireWebLock: false });"
@@ -82,10 +83,10 @@
        "if (!r.ok) throw new Error('probe put failed ' + r.code); console.log(k.e.memory.buffer.byteLength);"))
 
 ;; Measured peak linear memory of the kernel under the 1 MiB probe (-1 when Node >= 24 is unavailable).
-(def- measure-peak ((wasm str)) -> i64 (!io !fs-ro !exec)
+(def- measure-peak ((wasm str) (ui-wasm str)) -> i64 (!io !fs-ro !exec)
   (let ((node (sh/which "node")))
     (if (null node) -1
-      (let ((r (sh/exec-cmd (list node "--input-type=module" "-e" (peak-probe-js) wasm (sys-getcwd)) "")))
+      (let ((r (sh/exec-cmd (list node "--input-type=module" "-e" (peak-probe-js) wasm (sys-getcwd) ui-wasm) "")))
         (need (fx= (at r 0) 0) (cat "peak memory probe failed: " (at r 2)))
         (int (s/trim (at r 1)))))))
 
@@ -326,6 +327,15 @@
                       (cat "wireless_lab.wasm gz9 out of (0..122880] budget: " (str gzb)))))
     (lazy-manifest "wireless_lab.wasm" wb gzb 0)))
 
+;; Compile the stateless view-model / policy module every desktop page binds at boot (0 imports, 1 defined memory).
+(def- build-desktop-ui ((out-dir str)) -> (map str any) (!io !fs-ro !exec)
+  (let* ((name "alien_desktop_ui.wasm") (out (sh/path-join out-dir name))
+         (wb (compile-lazy "examples/alien_os/desktop/desktop_ui_wasm.aln" out name "-O1"
+                           (list "--wasm-max-pages" "2048" "--lib-dir" "examples/alien_os/desktop/apps")))
+         (gzb (gzip-size out name t)))
+    (need (fx<= gzb 122880) (cat name " gz9 exceeds 120 KiB budget: " (str gzb)))
+    (map "file" name "cid" (prof/os-ui-prof-bytes-to-hex (sha256 wb)) "bytes" (len wb) "gzip_bytes" gzb "max_pages" 2048)))
+
 ;; Copy one static web asset into dist/ and return its SHA-256 hex digest.
 (def- copy-web-asset ((src-dir str) (dst-dir str) (name str)) -> str (!fs !fs-ro)
   (let* ((raw (read-file (sh/path-join src-dir name)))
@@ -354,7 +364,8 @@
          (_k3 (need (fx<= kgz 385000) (cat "kernel gzip-9 bytes exceed 385000 cap: " (str kgz))))
          (k-exports (wasm-exports kb))
          (_k4 (need (fx= (vec-len k-exports) 20) (cat "kernel must export exactly 20 symbols, got " (str (vec-len k-exports)))))
-         (k-peak (measure-peak k-out))
+         (dui-map (build-desktop-ui out-dir))
+         (k-peak (measure-peak k-out (sh/path-join out-dir "alien_desktop_ui.wasm")))
          (_k5 (need (fx<= k-peak 67108864) (cat "kernel peak linear memory exceeds 64 MiB: " (str k-peak))))
          (w-map
            (sh/with-temp-dir "osh5_build_"
@@ -406,7 +417,9 @@
          (h-wlw (get wl-map "cid"))
          (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
          (h-wkl (copy-web-asset web-dir out-dir "desktop_worklet.mjs"))
-         (h-pers (copy-web-asset "examples/alien_os" out-dir "web_fs_persist.mjs"))
+         (pers-raw (s/replace-all (read-file "examples/alien_os/web_fs_persist.mjs") "./desktop/web/desktop_core.mjs" "./desktop_core.mjs"))
+         (_wpers (write-file (sh/path-join out-dir "web_fs_persist.mjs") pers-raw))
+         (h-pers (prof/os-ui-prof-bytes-to-hex (sha256 pers-raw)))
          (br-raw (s/replace-all (read-file (sh/path-join web-dir "desktop_fs_bridge.mjs")) "../../web_fs_persist.mjs" "./web_fs_persist.mjs"))
          (_wbr (write-file (sh/path-join out-dir "desktop_fs_bridge.mjs") br-raw))
          (h-br (prof/os-ui-prof-bytes-to-hex (sha256 br-raw)))
@@ -435,6 +448,7 @@
                                  "min_pages" 128 "max_pages" 4096 "exports" k-exports
                                  "peak_linear_memory_bytes" (if (fx< k-peak 0) (json/json-null) k-peak)
                                  "peak_probe" "1 MiB seed + persist, unlock, 40 KiB durable put (null when node is unavailable)")
+                   "desktop_ui" dui-map
                    "browser_v16" v16-map
                    "audio_dsp" adsp-map
                    "wireless_lab" wl-map
@@ -454,6 +468,7 @@
     (print (cat "[OK] Built zero-server T3-Wasm AlienOS Desktop in " out-dir))
     (print (cat "  kernel alien_os_desktop.wasm: " (str (len kb)) " B raw / " (str kgz) " B gzip (AOSD1=" aosd1-dg ")"))
     (print (cat "  kernel exports: " (str (vec-len k-exports)) ", peak linear memory: " (if (fx< k-peak 0) "[SKIP] node not found" (cat (str k-peak) " B"))))
+    (print (cat "  boot alien_desktop_ui.wasm:   " (str (get dui-map "bytes")) " B raw / " (str (get dui-map "gzip_bytes")) " B gz9 (0 imports)"))
     (print (cat "  lazy alien_browser_v16.wasm:  " (str (get v16-map "bytes")) " B raw / " (str (get v16-map "gzip_bytes")) " B gzip (0 imports)"))
     (print (cat "  lazy alien_fs_sync.wasm:      " (str (get fsync-map "bytes")) " B raw / " (str (get fsync-map "gzip_bytes")) " B gz9 (0 imports)"))
     (print (cat "  lazy vaultd_v2.wasm:          " (str (get vlt2-map "bytes")) " B raw / " (str (get vlt2-map "gzip_bytes")) " B gz9 (0 imports)"))

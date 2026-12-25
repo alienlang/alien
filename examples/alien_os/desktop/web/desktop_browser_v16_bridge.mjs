@@ -1,20 +1,14 @@
 // examples/alien_os/desktop/web/desktop_browser_v16_bridge.mjs -- Lazy SHA-256-pinned AlienBrowser V16 Wasm bridge.
-import { domEl, clearChildren, HEX64_RE, fetchVerifiedWasm, wasmAllocCopy, wasmReadResize } from './desktop_core.mjs';
+import { boundedUrl, fetchVerifiedWasm, HEX64_RE, ui, viewer, wasmAllocCopy, wasmReadResize } from './desktop_core.mjs';
 
-const TE = new TextEncoder(), TD = new TextDecoder(), SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+const TE = new TextEncoder(), TD = new TextDecoder();
 export const V16_LAB_URL = 'alien://os/html5-lab';
 export const V16_PRESETS = Object.freeze([
   { id: 'grid-dashboard', url: 'alien://os/html5-lab#grid-dashboard', label: 'Grid Dashboard' },
   { id: 'css-cards', url: 'alien://os/html5-lab#css-cards', label: 'CSS Cards & Tokens' },
   { id: 'dom-canvas-lab', url: 'alien://os/html5-lab#dom-canvas-lab', label: 'Interactive DOM Test' },
 ]);
-export function validateV16LabUrl(raw) {
-  const s = String(raw || '').trim(); if (!s || s.length > 96 || /[\x00-\x20\x7f]/.test(s)) return { ok: false, code: 'ERR_POLICY', reason: 'TabPolicy: malformed V16 lab URL' };
-  const m = SCHEME_RE.exec(s); if (!m) return { ok: false, code: 'ERR_POLICY', reason: 'TabPolicy: missing scheme (alien:// required)' };
-  const sc = m[1].toLowerCase(), norm = s.toLowerCase(); if (sc !== 'alien') return { ok: false, code: 'ERR_POLICY', reason: `TabPolicy blocked ${sc}: scheme (offline only)` };
-  if (norm === V16_LAB_URL) return { ok: true, url: V16_LAB_URL, presetId: V16_PRESETS[0].id };
-  const f = V16_PRESETS.find((p) => p.url === norm); return f ? { ok: true, url: f.url, presetId: f.id } : { ok: false, code: 'ERR_POLICY', reason: `TabPolicy: unknown V16 page ${norm.slice(0, 32)}` };
-}
+export const validateV16LabUrl = (raw) => ui('v16_url', boundedUrl(raw, 96));
 
 export class AlienBrowserV16Bridge {
   constructor(o = {}) {
@@ -57,26 +51,15 @@ export class AlienBrowserV16Bridge {
 }
 
 export function mountBrowserV16Panel(el, shim, bridge, opts = {}) {
-  if (!el || typeof document === 'undefined') return null; clearChildren(el);
-  const doc = el.ownerDocument || document, fenced = () => shim.locked || shim.halted || shim.framedRo, tr = (fn) => (ev) => { if (ev.isTrusted !== true) { shim.input.droppedUntrusted++; return; } fn(ev); };
-  const statusEl = domEl(doc, 'div', { id: 'v16-engine-status', cls: 'lab-summary-banner', 'aria-live': 'polite', text: 'Cold state: 0 B fetched (alien_browser_v16.wasm is strictly opt-in).' }), canvas = domEl(doc, 'canvas',
-    { id: 'v16-render-canvas', cls: 'v16-render-canvas', width: 480, height: 280, 'aria-label': 'AlienBrowser V16 Sandboxed RGBA Output' }), metaEl = domEl(doc, 'div',
-    { id: 'v16-render-meta', cls: 'lab-scenario-detail', text: 'TabPolicy: alien:// offline only | Zero host DOM injection | Output painted to isolated <canvas>.' });
-  const renderSelected = (id) => { const r = bridge.renderPreset(id, 480, 280, canvas);
-    if (!r.ok) { statusEl.textContent = `V16 Render Error: ${r.error}`; statusEl.className = 'lab-summary-banner lab-summary-warn'; return r; } const a = r.audit || {}, p = r.patch || {};
-    statusEl.textContent = `Rendered ${r.url} (${r.w}x${r.h} RGBA) | SHA-256:${bridge.verifiedCid.slice(0, 12)}`; statusEl.className = 'lab-summary-banner lab-summary-pass';
-    metaEl.textContent = `Audit ok=${a.ok} | Risk Tier ${a.risk_tier ?? 0} | .amlb v2: ${a.amlb_v2_bytes ?? 0} B | AMLP1: ${p.amlp1_bytes ?? 0} B | A11y nodes: ${p.a11y_nodes ?? 0}`; return r; };
-  const presetBar = domEl(doc, 'div', 'v16-preset-bar',
-    ...V16_PRESETS.map((p) => domEl(doc, 'button', { type: 'button', id: `btn-v16-preset-${p.id}`, cls: 'lab-btn lab-btn-attack', text: p.label, disabled: true, on: { click: tr(() => { if (!fenced()) renderSelected(p.id); }) } })));
-  const loadBtn = domEl(doc, 'button', { id: 'btn-v16-load', type: 'button', cls: 'lab-btn lab-btn-primary', text: 'Load AlienBrowser V16 Wasm Engine',
-    on: { click: tr(async () => { if (fenced()) { statusEl.textContent = 'V16 Load Refused (fail-closed): desktop is locked, halted, or framed read-only.';
-    statusEl.className = 'lab-summary-banner lab-summary-warn'; return; } statusEl.textContent = 'Fetching & SHA-256 verifying alien_browser_v16.wasm...';
-    const lr = await bridge.loadEngine({ manifest: shim.manifest }); if (fenced()) return;
-    if (!lr.ok) { statusEl.textContent = `V16 Load Failed (fail-closed): ${lr.error}`; statusEl.className = 'lab-summary-banner lab-summary-warn';
-      return; } loadBtn.textContent = `V16 Loaded (${(lr.bytes / 1024).toFixed(0)} KiB raw, 0 imports)`;
-    for (const c of presetBar.children) c.disabled = false; renderSelected(bridge.activePresetId); }) } });
-  for (const n of [domEl(doc, 'div', 'lab-panel-header', domEl(doc, 'strong', { cls: 'lab-panel-title', text: 'AlienBrowser V16 Engine (alien://os/html5-lab)' }),
-    domEl(doc, 'button', { type: 'button', cls: 'lab-close-btn', 'aria-label': 'Close AlienBrowser V16 Lab', text: 'Close', on: { click: tr(() => { el.hidden = true; opts.onClose?.(); }) } })), statusEl, loadBtn, presetBar, canvas,
-    metaEl]) el.appendChild(n);
-  return { renderSelected, canvas, statusEl, metaEl };
+  if (!el || typeof document === 'undefined') return null;
+  const fenced = () => shim.locked || shim.halted || shim.framedRo, say = (t, k = '') => { $.status.textContent = t; $.status.className = `lab-summary-banner${k && ` lab-summary-${k}`}`; };
+  const renderSelected = (id) => { const r = bridge.renderPreset(id, 480, 280, $.canvas); if (!r.ok) { say(`V16 Render Error: ${r.error}`, 'warn'); return r; }
+    const [st, meta] = ui('v16_text', { url: r.url, w: r.w, h: r.h, cid: bridge.verifiedCid, audit: r.audit, patch: r.patch }); say(st, 'pass'); $.meta.textContent = meta; return r; };
+  const $ = viewer(el.ownerDocument || document, {
+    close: () => { el.hidden = true; opts.onClose?.(); }, preset: (id) => { if (!fenced()) renderSelected(id); },
+    load: async () => { if (fenced()) return say('V16 Load Refused (fail-closed): desktop is locked, halted, or framed read-only.', 'warn'); say('Fetching & SHA-256 verifying alien_browser_v16.wasm...');
+      const lr = await bridge.loadEngine({ manifest: shim.manifest }); if (fenced()) return; if (!lr.ok) return say(`V16 Load Failed (fail-closed): ${lr.error}`, 'warn');
+      $.load.textContent = `V16 Loaded (${(lr.bytes / 1024).toFixed(0)} KiB raw, 0 imports)`; for (const c of $.bar.children) c.disabled = false; renderSelected(bridge.activePresetId); },
+  }, { trusted: (ev) => ev.isTrusted === true || (shim.input.droppedUntrusted++, false) }).show(el, ui('v16', V16_PRESETS));
+  return { renderSelected, canvas: $.canvas, statusEl: $.status, metaEl: $.meta };
 }

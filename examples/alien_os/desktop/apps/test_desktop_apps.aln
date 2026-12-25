@@ -872,9 +872,11 @@
                                         "--wasm-max-pages" "64" "--lib-dir" "examples/alien_os/desktop/apps"
                                         "--file" tmp "--out-obj" out) ""))
                  (gz (if (fx= (at cb 0) 0)
-                       (sh/exec-cmd (list "sh" "-c" "gzip -c \"$1\" | wc -c" "--" out) "")
+                       (sh/exec-cmd (list "gzip" "-c" "--" out) "")
                        (vec 1 "" "")))
-                 (gz-ok (and (fx= (at gz 0) 0) (fx<= (int (s/trim (at gz 1))) max-gz)))
+                 ;; Run gzip without a pipe so its own exit status counts, and reject an empty stream.
+                 (gz-n (len (at gz 1)))
+                 (gz-ok (and (fx= (at gz 0) 0) (fx> gz-n 0) (fx<= gz-n max-gz)))
                  (nv (if (fx= (at cb 0) 0)
                        (sh/exec-cmd
                          (list "node" "-e"

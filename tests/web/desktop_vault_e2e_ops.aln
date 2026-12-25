@@ -34,7 +34,7 @@
 
   ;; Build shared init steps importing desktop vault modules and reading dist Wasm/manifest files.
   (def build-vault-init ((dist str)) -> (list any)
-    (list
+    (append (b/ui-init-steps (sh/path-join dist "alien_desktop_ui.wasm")) (list
       (b/s-imp "vbr" "examples/alien_os/desktop/web/desktop_vault_bridge.mjs")
       (b/s-imp "dh" "examples/alien_os/desktop/web/desktop_host.mjs")
       (b/s-imp "vui" "examples/alien_os/desktop/web/desktop_vault_ui.mjs")
@@ -43,7 +43,7 @@
       (b/s-read "v2Buf" (sh/path-join dist "vaultd_v2.wasm") "bin")
       (b/s-read "pqBuf" (sh/path-join dist "vaultd_pq.wasm") "bin")
       (b/s-read "kBuf" (sh/path-join dist "alien_os_desktop.wasm") "bin")
-      (b/s-read "akBuf" (sh/path-join dist "alien_key.wasm") "bin")))
+      (b/s-read "akBuf" (sh/path-join dist "alien_key.wasm") "bin"))))
 
   ;; Test 2: Cold desktop boot performs zero vaultd.wasm fetches; tampered SHA-256 fails closed.
   (def- op-t2 () -> (list any)
@@ -568,9 +568,99 @@
           (cons "live" (b/jlen (b/jkeys (b/r "live"))))
           (cons "grown" (b/jsub (b/rp (list "vi13" "exports" "memory" "buffer" "byteLength")) (b/r "m13"))))))))
 
+  ;; Type text v into panel field id as a user would, then click button btn unless it is "".
+  (def- type-in ((id str) (v str) (btn str)) -> (list any)
+    (append
+      (list (b/s-call "_el" (list "root14" "findById") (list id)) (b/s-set "_el" "value" v)
+            (b/s-call "_hs" (list "_el" "listeners" "get") (list "input"))
+            (b/s-each "_h" (b/r "_hs") (list (b/s-call0 "_h" (list (b/jmap (list (cons "target" (b/r "_el")) (cons "isTrusted" (b/jt)))))))))
+      (if (equal btn "") nil (click14 btn))))
+
+  ;; Click button btn and let its handlers settle.
+  (def- click14 ((btn str)) -> (list any)
+    (list (b/s-call "_btn" (list "root14" "findById") (list btn)) (b/s-call0 (list "_btn" "click") nil) (b/s-flush 8)))
+
+  ;; Store the value of field id under as ("" when absent).
+  (def- val14 ((as str) (id str)) -> (list any)
+    (list (b/s-call "_v" (list "root14" "findById") (list id)) (b/s-let as (b/jor (list (b/ropt (list "_v" "value")) "")))))
+
+  ;; Append a list of step lists.
+  (def- flat ((xs (list any))) -> (list any) (if (null xs) nil (append (car xs) (flat (cdr xs)))))
+
+  ;; Unlock v14 with a fresh demo vault.
+  (def- unlock14 () -> any
+    (b/s-call "u14" (list "v14" "unlockVault") (list "FencePass#2026!" (b/jmap (list (cons "freshDemo" (b/jt)) (cons "prodKdf" (b/jf)))))))
+
+  ;; Run step start (leaves its promise in op14) 48 times, locking k microtasks later; count a leak when left holds after the wipe.
+  (def- sweep14 ((start any) (left any)) -> any
+    (b/s-for "k" 0 48 (list
+      (unlock14) start
+      (b/s-for "j" 0 (b/r "k") (list (b/s-await "" (b/jn))))
+      (b/s-start "lk" (list "v14" "onLockFence") nil) (b/s-await "rk" (b/r "op14")) (b/s-await "" (b/r "lk")) (b/s-flush 8)
+      (b/s-if2 (b/rp (list "rk" "ok")) (list (b/s-inc "won" 1)) (list (b/s-inc "lost" 1)))
+      (b/s-if left (list (b/s-inc "leaks" 1))))))
+
+  ;; Panel half of test 14: refused rotation, then Reset Demo with and without a lock or a hidden drawer in between.
+  (def- panel14 ((ui-path str)) -> (list any)
+    (flat (list
+      (list (b/s-call "root14" (list "fd14" "createElement") (list "section"))
+            (b/s-call "um14" (list "vui" "mountAlienKeyPanel") (list (b/r "root14") (b/r "v14"))) (unlock14))
+      (click14 "ak-btn-toggle-rotate")
+      (list (b/s-set "v14" "storeUncertain" (b/jt)))
+      (type-in "ak-rot-old" "OldTyped#1" "") (type-in "ak-rot-new" "NewTyped#1" "ak-btn-do-rotate")
+      (val14 "rotOld" "ak-rot-old") (val14 "rotNew" "ak-rot-new")
+      (list (b/s-set "v14" "storeUncertain" (b/jf)) (b/s-call "" (list "v14" "onLockFence") nil) (b/s-let "resets" (b/jvec))
+            (b/s-set "v14" "unlockVault" (b/jafn (list "p" "o") (list (b/s-push "resets" (b/r "p"))) (b/jmap (list (cons "ok" (b/jf)))))))
+      (type-in "ak-pass-input" "MyOwn#2026" "ak-btn-reset-demo")
+      (list (b/s-call "" (list "v14" "onLockFence") nil) (b/s-call "_btn" (list "root14" "findById") (list "ak-btn-reset-demo"))
+            (b/s-let "lblLock" (b/rp (list "_btn" "textContent"))))
+      (click14 "ak-btn-reset-demo")
+      (list (b/s-call0 (list "root14" "onDrawerHide") nil) (b/s-call "_btn" (list "root14" "findById") (list "ak-btn-reset-demo"))
+            (b/s-let "lblHide" (b/rp (list "_btn" "textContent"))))
+      (type-in "ak-pass-input" "MyOwn#2026" "ak-btn-reset-demo")
+      (list (b/s-let "resLock" (b/jlen (b/r "resets"))))
+      (click14 "ak-btn-reset-demo")
+      ;; Clearing or changing the passphrase cancels the confirmation; the next click only asks again.
+      (type-in "ak-pass-input" "Third#2026" "ak-btn-reset-demo") (type-in "ak-pass-input" "" "")
+      (list (b/s-call "_btn" (list "root14" "findById") (list "ak-btn-reset-demo")) (b/s-let "lblEdit" (b/rp (list "_btn" "textContent"))))
+      (click14 "ak-btn-reset-demo") (type-in "ak-pass-input" "Fourth#2026" "")
+      (list (b/s-call0 (list "v14" "onChange") nil)) (click14 "ak-btn-reset-demo")
+      (list (b/s-let "resEdit" (b/jlen (b/r "resets"))) (b/s-call0 (list "root14" "onDrawerHide") nil))
+      ;; Another render between the two clicks (a failed unlock) must not swap in the demo passphrase.
+      (type-in "ak-pass-input" "Second#2026" "ak-btn-reset-demo")
+      (list (b/s-set "v14" "lastStatus" "ERR_PERM") (b/s-call0 (list "v14" "onChange") nil))
+      (click14 "ak-btn-reset-demo") (list (b/s-call0 "um14" nil))
+      ;; A trapped view model must not leave a revealed secret on screen after a lock.
+      (list (b/s-del "v14" "unlockVault") (b/s-call "um14" (list "vui" "mountAlienKeyPanel") (list (b/r "root14") (b/r "v14"))) (unlock14)
+            (b/s-call "rv14" (list "v14" "revealOrTotp") (list 3 19)) (b/s-call "txt0" (list "root14" "collectText") nil)
+            (b/s-let "shown" (b/jinc (b/r "txt0") (b/rp (list "rv14" "value"))))
+            (b/s-call0 (list "core14" "bindDesktopUi") (list (b/jmap (list (cons "exports" (b/jmap (list (cons "alien_wasm_alloc" (b/jthrow-fn "trap" "")))))))))
+            (b/s-try "lk14" (list "v14" "onLockFence") nil) (b/s-call "txt1" (list "root14" "collectText") nil)
+            (b/s-let "stays" (b/jinc (b/r "txt1") (b/rp (list "rv14" "value")))))
+      (b/ui-init-steps ui-path) (list (b/s-call0 "um14" nil)))))
+
+  ;; Test 14: a lock fence at any microtask after a reveal or lab reply leaves no secret behind; typed passphrases leave the
+  ;; DOM when submitted, even if refused; Reset Demo uses the typed passphrase and its confirmation dies with a lock or a hidden drawer.
+  (def- op-t14 ((dist str)) -> (list any)
+    (list
+      (b/s-let "won" 0) (b/s-let "lost" 0) (b/s-let "leaks" 0)
+      (b/s-new "v14" (list "vbr" "AlienVaultBridge")
+               (list (b/jmap (list (cons "manifest" (b/r "manifest")) (cons "fetchFn" (std-fetch)) (cons "testHarness" (b/jt))))))
+      (sweep14 (b/s-start "op14" (list "v14" "revealOrTotp") (list 3 19)) (b/jgt (b/rp (list "v14" "revealedMap" "size")) 0))
+      (b/s-let "revWon" (b/r "won")) (b/s-let "revLost" (b/r "lost"))
+      (sweep14 (b/s-start "op14" (list "v14" "runV2Lab") (list "rk1")) (b/sbool (b/rp (list "v14" "v2Results" "rk1"))))
+      (b/s-let "prevDoc14" (b/rp (list "global" "document"))) (b/s-mk "fd14" "fake_doc" (b/jmap nil)) (b/s-set "global" "document" (b/r "fd14"))
+      (b/s-imp "core14" "examples/alien_os/desktop/web/desktop_core.mjs")
+      (b/s-try-blk (panel14 (sh/path-join dist "alien_desktop_ui.wasm")) "" nil (list (b/s-set "global" "document" (b/r "prevDoc14"))))
+      (b/s-outs (list
+        (cons "leaks" (b/r "leaks")) (cons "revWon" (b/r "revWon")) (cons "revLost" (b/r "revLost"))
+        (cons "labWon" (b/jsub (b/r "won") (b/r "revWon"))) (cons "labLost" (b/jsub (b/r "lost") (b/r "revLost")))
+        (cons "rotLeft" (b/jcat (list (b/r "rotOld") (b/r "rotNew")))) (cons "lblLock" (b/r "lblLock")) (cons "lblHide" (b/r "lblHide")) (cons "lblEdit" (b/r "lblEdit")) (cons "resEdit" (b/r "resEdit")) (cons "resLock" (b/r "resLock")) (cons "shown" (b/r "shown")) (cons "stays" (b/r "stays"))
+        (cons "resets" (b/jstr (b/r "resets")))))))
+
   ;; Build the complete ops pair list for desktop_vault_e2e_test.aln.
   (def build-vault-ops ((dist str)) -> (list any)
     (list (cons "t2" (op-t2)) (cons "t3" (op-t3)) (cons "t4" (op-t4)) (cons "t5" (op-t5))
           (cons "t7" (op-t7)) (cons "t8" (op-t8)) (cons "t9" (op-t9)) (cons "t10" (op-t10))
-          (cons "t11" (op-t11)) (cons "t12" (op-t12 dist)) (cons "t13" (op-t13))))
+          (cons "t11" (op-t11)) (cons "t12" (op-t12 dist)) (cons "t13" (op-t13)) (cons "t14" (op-t14 dist))))
 )

@@ -1,6 +1,6 @@
 // examples/alien_os/desktop/web/desktop_v2_shell.mjs -- AlienOS Desktop V2 Shell Host Controller.
 
-import { domEl, clearChildren } from './desktop_core.mjs';
+import { clearChildren, domEl, ui, viewer } from './desktop_core.mjs';
 import { DesktopStoreBridge } from './desktop_store_bridge.mjs';
 import { MediaSlotController, DesktopAdspObserver, SENSOR_CAMERA, SENSOR_MIC, SLOT_ACTIVE } from './desktop_media_bridge.mjs';
 import { mountAudioMonitorPanel } from './desktop_audio_monitor_ui.mjs';
@@ -14,7 +14,6 @@ export const WORKLET_SHA256_PIN = '42211d609e815d62739c2170140a1105a6b8a29508698
 
 const DOM_TO_EP = { 3: 'alien-files', 4: 'alien-term', 5: 'alien-browser', 6: 'alien-pic', 11: 'sec-inspector' };
 const PTR_KIND = Object.assign(Object.create(null), { 'PTR-DOWN': WM_EV_DOWN, 'PTR-MOVE': WM_EV_MOVE, 'PTR-UP': WM_EV_UP, 'PTR-CANCEL': WM_EV_CANCEL, 'PTR-RETIRE': WM_EV_RETIRE });
-const WL_CARDS = [['Wi-Fi', 'WPA3-SAE / FT-SAE / OWE'], ['BLE 5.x', '4-Slot LESC + Vault Bond'], ['802.15.4', '6LoWPAN Mesh'], ['WWAN', 'MBIM NTB32 + Failover']];
 const PERMIT_KEYS = 'permitBoot,liveBoot,permitSensor,permitSess,liveSess,permitSessEp,liveSessEp,permitDispEp,liveDispEp,permitRevGen,liveRevGen,permitPowerEp,livePowerEp,permitExpiresMs'.split(',').map((k) => [k, k.replace(/[A-Z]/g,
   (c) => `_${c.toLowerCase()}`)]);
 
@@ -87,24 +86,19 @@ export class DesktopV2Shell {
     }
   }
   _mountWirelessPanel(panel, mod) {
-    const doc = panel.ownerDocument || this._dom?.doc || globalThis.document, badge = domEl(doc, 'span', { cls: 'wl-badge wl-badge-clear', text: 'RFKILL: CLEAR' }), cardStates = [];
-    const grid = domEl(doc, 'div', 'wl-grid', ...WL_CARDS.map(([n, s]) => { const st = domEl(doc, 'div', { cls: 'wl-card-state', text: 'READY' }); cardStates.push(st);
-      return domEl(doc, 'div', 'wl-card', domEl(doc, 'div', { cls: 'wl-card-name', text: n }), domEl(doc, 'div', { cls: 'wl-card-sub', text: s }), st); }));
-    const labHost = domEl(doc, 'div', 'wl-lab-host'), lw = mod.mountWirelessLabPanel(labHost, this.wirelessBridge, { isFenced: () => this._isFenced(), onUpdate: () => this._syncWirelessUi() }), labStatus = lw?.firstChild || null,
-      labPre = lw?.lastChild || null;
-    const btnAll = domEl(doc, 'button', { type: 'button', cls: 'lab-btn lab-btn-primary wl-run-all-btn', text: 'Run All 8 Scenarios (v3+v4)', on: { click: async () => {
-      if (this._isFenced() || this._wirelessRunning) return; const seq = this._wirelessOpenSeq; this._wirelessRunning = true; btnAll.disabled = true;
-      try {
-        const res = []; for (const s of mod.WIRELESS_SCENARIOS) { if (this._isFenced() || seq !== this._wirelessOpenSeq) return; res.push({ id: s.id, label: s.label, ok: (await this.wirelessBridge.runScenario(s.id, 0)).ok }); }
-        if (this._isFenced() || seq !== this._wirelessOpenSeq) return; const rf = await this.wirelessBridge.latchRfkill(); if (this._isFenced() || seq !== this._wirelessOpenSeq) return;
-        res.push({ id: 4, label: 'Terminal RFKILL Kill-Switch', ok: rf.ok, rfkillLatched: rf.rfkillLatched }); const passed = res.filter((x) => x.ok).length;
-        if (labStatus) labStatus.textContent = `Suite: ${passed}/8 PASS | RFKILL=${rf.rfkillLatched ? 'GATE_DEAD' : 'CLEAR'}`; if (labPre) labPre.textContent = JSON.stringify({ passed, total: res.length, results: res }, null, 2);
-      } catch (e) { if (!this._isFenced() && seq === this._wirelessOpenSeq && labStatus) labStatus.textContent = `Suite error: ${e?.message || e}`; } finally { this._wirelessRunning = false; this._syncWirelessUi(); }
-    } } });
-    for (const n of [domEl(doc, 'div', 'wl-header', domEl(doc, 'span', { cls: 'wl-title', text: 'Wireless Control (v3+v4)' }),
-      domEl(doc, 'div', 'wl-hdr-right', badge, domEl(doc, 'button', { type: 'button', cls: 'lab-close-btn', text: 'Close', on: { click: () => this.closeWirelessPanel() } }))), grid, domEl(doc, 'div', 'wl-actions', btnAll),
-      labHost]) panel.appendChild(n);
-    this._wirelessUi = { badge, cardStates, labHost, labStatus, btnAll };
+    const $ = this._viewer({ close: () => this.closeWirelessPanel(), all: () => this._runWirelessSuite(mod) }, () => true, panel.ownerDocument).show(panel, ui('wireless'));
+    const lab = mod.mountWirelessLabPanel($.lab, this.wirelessBridge, { isFenced: () => this._isFenced(), onUpdate: () => this._syncWirelessUi() });
+    this._wirelessUi = { badge: $.badge, cardStates: $.state, labHost: $.lab, labStatus: lab.status, labPre: lab.out, btnAll: $.all };
+  }
+  async _runWirelessSuite(mod) {
+    if (this._isFenced() || this._wirelessRunning) return; const seq = this._wirelessOpenSeq, { btnAll, labStatus, labPre } = this._wirelessUi, off = () => this._isFenced() || seq !== this._wirelessOpenSeq, res = [];
+      this._wirelessRunning = true; btnAll.disabled = true;
+    try {
+      for (const s of mod.WIRELESS_SCENARIOS) { if (off()) return; res.push({ id: s.id, label: s.label, ok: (await this.wirelessBridge.runScenario(s.id, 0)).ok }); }
+      if (off()) return; const rf = await this.wirelessBridge.latchRfkill(); if (off()) return; res.push({ id: 4, label: 'Terminal RFKILL Kill-Switch', ok: rf.ok, rfkillLatched: rf.rfkillLatched });
+      const passed = res.filter((x) => x.ok).length; labStatus.textContent = `Suite: ${passed}/8 PASS | RFKILL=${rf.rfkillLatched ? 'GATE_DEAD' : 'CLEAR'}`; labPre.textContent = JSON.stringify({ passed, total: res.length, results: res },
+        null, 2);
+    } catch (e) { if (!off()) labStatus.textContent = `Suite error: ${e?.message || e}`; } finally { this._wirelessRunning = false; this._syncWirelessUi(); }
   }
   bindDom(doc = globalThis.document) {
     if (typeof doc?.getElementById !== 'function') return;
@@ -167,14 +161,11 @@ Object.assign(DesktopV2Shell.prototype, {
     if (badge) { badge.textContent = dead ? 'RFKILL: GATE_DEAD' : 'RFKILL: CLEAR';
       badge.className = dead ? 'wl-badge wl-badge-dead' : 'wl-badge wl-badge-clear'; } for (const st of cardStates) { st.textContent = dead ? 'GATE_DEAD' : 'READY';
       st.className = dead ? 'wl-card-state wl-card-state-dead' : 'wl-card-state'; } if (btnAll) { btnAll.disabled = dead || this._wirelessRunning; if (dead) btnAll.textContent = 'RFKILL Latched (GATE_DEAD until reboot)'; } },
-  _openPasteModal() { if (this._isFenced()) return { ok: false, code: 'ERR_LOCKED' }; this.shim?.tickHost?.(); const pr = this.clipPastePrompt(), dr = this._dom?.drawer, doc = this._dom?.doc; if (!dr) return pr; clearChildren(dr);
-    dr.hidden = false;
-    for (const n of [domEl(doc, 'div', { cls: 'v2-modal-title', text: 'TCB Clipboard Paste Confirmation' }), domEl(doc, 'div', { cls: 'v2-modal-body', text: 'Confirm one-shot paste into focused app? (Root 18 consent)' }), domEl(doc,
-      'div', 'v2-modal-actions',
-      domEl(doc, 'button', { cls: 'v2-btn-confirm', text: 'Confirm Paste', on: { click: (e) => { if (this._isTrustedClick(e) && !this._isFenced()) { this.shim?.tickHost?.();
-        if (this.clipGrantMint(true)?.code !== 'ERR_TOO_EARLY') dr.hidden = true; } } } }),
-      domEl(doc, 'button', { cls: 'v2-btn-cancel', text: 'Cancel', on: { click: (e) => { if (this._isTrustedClick(e)) { this.shim?.tickHost?.(); this.clipGrantMint(false); dr.hidden = true; } } } }))]) dr.appendChild(n);
-    this.clipPastePresent(); return pr; },
+  _viewer(acts, trusted = (ev) => this._isTrustedClick(ev), doc = null) { return viewer(doc || this._dom?.doc || globalThis.document, acts, { trusted }); },
+  _openPasteModal() { if (this._isFenced()) return { ok: false, code: 'ERR_LOCKED' }; this.shim?.tickHost?.(); const pr = this.clipPastePrompt(), dr = this._dom?.drawer; if (!dr) return pr; dr.hidden = false;
+    this._viewer({ paste: () => { if (this._isFenced()) return; this.shim?.tickHost?.(); if (this.clipGrantMint(true)?.code !== 'ERR_TOO_EARLY') dr.hidden = true; }, cancel: () => { this.shim?.tickHost?.(); this.clipGrantMint(false);
+      dr.hidden = true; } })
+      .show(dr, ui('paste')); this.clipPastePresent(); return pr; },
   destroy() { if (this._winListeners && typeof globalThis.removeEventListener === 'function') { globalThis.removeEventListener('pagehide', this._winListeners.onHide); globalThis.removeEventListener('pageshow', this._winListeners.onShow);
     this._winListeners = null; } if (this.audioMonitorUi) { this.audioMonitorUi.destroy(); this.audioMonitorUi = null; } this.onLockFence();
     this.storeWasmCache.clear(); if (this.storeBridge) { this.storeBridge.destroy(); this.storeBridge = null; } },

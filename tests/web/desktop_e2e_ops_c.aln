@@ -179,14 +179,14 @@
       (b/s-read "anc" (b/jcat (list (b/r "DIST_DIR") "/store_anchor.json")) "utf8")
       (b/s-let "vL" 0)
       (b/s-call "deny" (list "s2" "v2Shell" "installPackageBytes") (list (b/r "pkgB") (b/r "anc") (b/jmap (list (cons "loadWasmBytes" (b/jafn nil (list (b/s-inc "vL" 1)) (b/r "pvB")))))))
-      (b/s-call "badAbi" (list "dwk" "validateWorkerWasmSchema") (list (b/u8 (b/jlist (list 0 97 115 109 1 0 0 0))) (b/jmap (list (cons "requireStoreAbi" (b/jt)) (cons "maxPages" 64)))))
+      (b/s-call "badAbi" (list "dui" "validateWorkerWasmSchema") (list (b/u8 (b/jlist (list 0 97 115 109 1 0 0 0))) (b/jmap (list (cons "requireStoreAbi" (b/jt)) (cons "maxPages" 64)))))
       (b/s-let "term1" (b/jf)) (b/s-let "calcAbiOk" (b/jf)) (b/s-let "calcInitOk" (b/jf)) (b/s-let "calcBig" (b/jf))
       (b/s-call "inst" (list "s2" "v2Shell" "installPackageBytes") (list (b/r "pkgB") (b/r "anc") (b/jmap (list
         (cons "loadWasmBytes" (b/jafn nil (list (b/s-inc "vL" 1)) (b/r "pvB")))
         (cons "confirmFn" (b/jafn nil (list (b/s-call "_n2" (list "Math" "max") (list 1150 (b/jor (list (b/ropt (list "k2" "_lastNowMs")) 1150))))
           (b/s-call0 (list "k2" "execHostCtrl") (list (b/jmap (list (cons "op" "host_tick") (cons "now_ms" (b/jadd (b/r "_n2") 450)) (cons "wall_ms" (b/jadd (b/r "_n2") 450))))))) (b/jt)))
         (cons "launchWorker" (b/jafn (list "wb" "tok") (list
-          (b/s-call "_abi" (list "dwk" "validateWorkerWasmSchema") (list (b/r "wb") (b/jmap (list (cons "requireStoreAbi" (b/jt)) (cons "maxPages" 64)))))
+          (b/s-call "_abi" (list "dui" "validateWorkerWasmSchema") (list (b/r "wb") (b/jmap (list (cons "requireStoreAbi" (b/jt)) (cons "maxPages" 64)))))
           (b/s-mut "calcAbiOk" (b/rp (list "_abi" "ok")))
           (b/s-wasm-mem "_mem" (b/jmap (list (cons "initial" (b/rp (list "_abi" "memMin"))) (cons "maximum" (b/rp (list "_abi" "memMax"))))))
           (b/s-wasm-inst "_wi" (b/r "wb") (b/jmap (list (cons "env" (b/jmap (list (cons "memory" (b/r "_mem")) (cons "port_exec" (b/jfn nil nil (b/bi 0))) (cons "port_read" (b/jfn nil nil (b/bi 0))) (cons "port_wait" (b/jfn nil nil (b/bi 0)))))))))
