@@ -253,7 +253,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) (66 roots, 51 public / 115 total theorems covering
     X.690 universal tags `1..30` excluding reserved `15`, `DerValidTree` inductive container soundness,
     `Rfc3629Valid` UTF-8, strict SET ordering, and zero-alloc caller-reused stack validation via
-    `asn1-validate-into` / `asn1-validate-with-stack`; 41/41 mutants killed) and
+    `asn1-validate-into` / `asn1-validate-with-stack`; 59/59 mutants killed) and
     [`lib/quic_checked.aln`](../lib/quic_checked.aln) (55 roots, 52 public / 95 total theorems covering RFC
     8999/9000/9369 version gating, RFC 9000 Section 17.2.5.2 non-empty Retry token, unconditional RFC 9000
     Section 12.4 minimal Frame Type, `Rfc3629Valid` CLOSE reason phrases, and inductive
@@ -315,7 +315,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     Section 7.1.1 chunk extensions, truncated-version `-4` and reason-phrase CTL/DEL/obs-text
     witnesses, concrete RFC 3986 IPv6 grammar and malformed `Host`/IPv6 examples,
     nonzero-offset spans, valid messages incl. 12-byte bare status lines, and 4 canonical
-    checked encoder round-trips; 107/107 mutants killed) and
+    checked encoder round-trips; 111/111 mutants killed) and
     [`lib/uri_checked.aln`](../lib/uri_checked.aln) (85 roots, 62 public /
     105 total theorems separating universal proofs for dangerous-scheme impossibility over
     arbitrary trailing bytes and all `allowed-scheme-mask` values, unreserved/illegal-byte &

@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Every public theorem in the proof modules of 23 [checked codec suites](verification-and-security.md) now has a source
+  fault that contradicts it: 764 of 766, up from 590. The other two are arithmetic facts about `swiss_map` that use no
+  shipped code. Proofs that had relied on a lemma now check the shipped function, and the TLS 1.3 handshake theorem also
+  covers a badly framed second message.
+
 - Optimized AArch64 `-O2` bump allocation, cold-call shrink-wrapping, and `i32-vec` bounds-check codegen: enabled
   inline small-vector allocation (`vec-make-fast`) for spilled destinations with strictly ascending zero-overlap 16B
   `stp` fills (avoiding backward overlapping store-buffer stalls on Neoverse-V2), added post-pair straight-line
