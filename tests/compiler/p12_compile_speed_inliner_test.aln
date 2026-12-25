@@ -200,8 +200,8 @@
 
 ;; AOT backtrace parity of both regress programs at -O1/-O2 (x86-64, and AArch64 under qemu-aarch64).
 (def- check-bt ((alien str) (qemu (? str)) (work str)) -> i64 (!io !fs !exec)
-  (let* ((n1 "w/w2_air_bt_rev_fixes")
-         (n2 "neon/neon_r3_r4l2_btbl_toplev_lam")
+  (let* ((n1 "w/backtraces_errors_and_tail_calls/w2_air_bt_rev_fixes")
+         (n2 "neon/runtime_and_data/neon_r3_r4l2_btbl_toplev_lam")
          (a64 (list "--target" "aarch64-linux"))
          (fx (fx+ (fx+ (bt-one alien (list "-O1" "--bin") nil n1 (join-path work "bt1x1") (cat n1 " x86-64 -O1"))
                        (bt-one alien (list "-O2" "--bin") nil n1 (join-path work "bt1x2") (cat n1 " x86-64 -O2")))

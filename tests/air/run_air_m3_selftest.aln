@@ -1245,7 +1245,7 @@
 
 ;; Check both emitted AIR dialects against each source fixture and its native expected value.
 (def check-air-eval-fixture (w comp alien eval-bin name mode error-case) (!io !fs-ro !exec)
-  (let* ((base (cat "tests/regress/sol/" name))
+  (let* ((base (cat "tests/regress/sol/air_optimizer/" name))
          (air (sh/path-join w (cat name mode)))
          (expected (read-file (cat base ".expected")))
          (em (sh/exec-cmd (list alien "--compiler" comp mode "--file" (cat base ".aln") "--out" air) "")))

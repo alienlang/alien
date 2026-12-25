@@ -412,7 +412,7 @@
          (comp (env-or "COMPILER" "build/alien-compiler"))
          (ev (env-or "EVAL" "build/alien-eval"))
          (irv (env-or "IRV" "build/alien-ir-verify"))
-         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "codegen"))
+         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "codegen/bytes_strings_and_u8_vectors"))
          (_m (sh/mkdir-p work)))
     (if bench-p
       (run-bench alien work)
