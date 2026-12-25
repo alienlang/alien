@@ -67,8 +67,8 @@
       ((not (mapp entry))
        (sk/err-map (cat "Unknown pack key: " key)))
       (t
-       (let* ((file (j/jget-str entry "file" ""))
-              (sha (sk/ascii-lower (j/jget-str entry "sha256" "")))
+       (let* ((file (sk/vs entry "file"))
+              (sha (sk/ascii-lower (sk/vs entry "sha256")))
               (raw-eb (get-or entry "bytes" nil)))
          (cond
            ((not (valid-pack-file-p file))

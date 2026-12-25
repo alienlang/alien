@@ -192,15 +192,15 @@
     (if (fx>= i (len rows))
       acc
       (let* ((d (at rows i))
-             (nm (j/jget-str d "name" ""))
+             (nm (sk/vs d "name"))
              (st (j/jget-str d "state" "RUNNING"))
              (entry (put (put (put (put (put (put (put (put (map)
                       "id" i) "name" nm) "role" (dom-role nm))
-                      "sup" (j/jget-str d "sup" ""))
+                      "sup" (sk/vs d "sup"))
                       "status" (sk/ascii-lower st))
                       "state" st)
                       "domain_gen" (j/jget-int d "gen" 1))
-                      "restarts" (j/jget-int d "restarts" 0))))
+                      "restarts" (sk/vi d "restarts"))))
         (norm-doms rows (fx+ i 1) (put acc nm entry)))))
 
   ;; Convert string vector of revoked object IDs into a set map.
@@ -212,12 +212,12 @@
     (if (fx>= i (len rows))
       acc
       (let* ((o (at rows i))
-             (oid (j/jget-str o "id" ""))
+             (oid (sk/vs o "id"))
              (ep (j/jget-int o "epoch" 1))
-             (act (j/jget-bool o "active" nil))
+             (act (sk/vb o "active"))
              (entry (put (put (put (put (put (put (put (map)
-                      "id" oid) "kind" (j/jget-str o "kind" ""))
-                      "name" (j/jget-str o "name" ""))
+                      "id" oid) "kind" (sk/vs o "kind"))
+                      "name" (sk/vs o "name"))
                       "owner" (obj-owner oid))
                       "epoch" ep)
                       "active" (j/json-bool act))
@@ -229,18 +229,18 @@
     (if (fx>= i (len rows))
       acc
       (let* ((c (at rows i))
-             (cid (j/jget-str c "id" ""))
-             (obj (j/jget-str c "obj" ""))
-             (own (j/jget-str c "owner" ""))
-             (val (j/jget-bool c "valid" nil))
+             (cid (sk/vs c "id"))
+             (obj (sk/vs c "obj"))
+             (own (sk/vs c "owner"))
+             (val (sk/vb c "valid"))
              (ogen (if (has doms own) (j/jget-int (get doms own) "domain_gen" 1) 1))
              (oep (if (has objs obj) (j/jget-int (get objs obj) "epoch" 1) 1))
              (entry (put (put (put (put (put (put (put (put (put (put (map)
                       "id" cid) "obj_id" obj) "obj" obj) "owner" own)
                       "owner_gen" ogen) "obj_epoch" oep)
-                      "rights" (j/jget-int c "rights" 0))
-                      "prefix" (j/jget-str c "prefix" ""))
-                      "flags" (j/jget-int c "flags" 0))
+                      "rights" (sk/vi c "rights"))
+                      "prefix" (sk/vs c "prefix"))
+                      "flags" (sk/vi c "flags"))
                       "active" (j/json-bool val))))
         (norm-caps rows (fx+ i 1) doms objs (put acc cid (put entry "valid" (j/json-bool val)))))))
 
@@ -253,15 +253,15 @@
     (if (fx>= i (len rows))
       acc
       (let* ((f (at rows i))
-             (fid (j/jget-str f "id" ""))
-             (mv (j/jget-int f "moves" 0))
-             (st (j/jget-str f "state" ""))
+             (fid (sk/vs f "id"))
+             (mv (sk/vi f "moves"))
+             (st (sk/vs f "state"))
              (tombs (if (fx<= mv 0) (vec) (build-tombs fid 0 mv (vec-make mv nil))))
              (entry (put (put (put (put (put (put (put (put (map)
                       "id" fid) "handle_id" (cat fid "@" (str mv)))
-                      "owner" (j/jget-str f "owner" ""))
+                      "owner" (sk/vs f "owner"))
                       "state" st) "moves" mv)
-                      "byte_len" (j/jget-int f "size" 0))
+                      "byte_len" (sk/vi f "size"))
                       "tombstones" tombs) "label" st)))
         (norm-frames rows (fx+ i 1) (put acc fid entry)))))
 
@@ -270,12 +270,12 @@
     (if (fx>= i (len rows))
       v
       (let* ((r (at rows i))
-             (p (j/jget-str r "path" ""))
+             (p (sk/vs r "path"))
              (ro (or (equal p "/etc") (s/starts-with p "/etc/")
                      (equal p (data-packs-dir)) (s/starts-with p (cat (data-packs-dir) "/"))))
              (entry (put (put (put (put (map) "path" p)
                       "rev" (j/jget-int r "rev" 1))
-                      "bytes" (j/jget-int r "size" 0))
+                      "bytes" (sk/vi r "size"))
                       "readonly" (j/json-bool ro))))
         (norm-vfs rows (fx+ i 1) (put v i entry)))))
 
@@ -283,7 +283,7 @@
   (def- norm-audit ((rows (vec any)) (i i64) (v (!vec any))) -> (vec any)
     (if (fx>= i (len rows))
       v
-      (norm-audit rows (fx+ i 1) (put v i (j/jget-str (at rows i) "line" "")))))
+      (norm-audit rows (fx+ i 1) (put v i (sk/vs (at rows i) "line")))))
 
   ;; Slice trailing up to 32 IPC records.
   (def- slice-tail-lp ((xs (vec any)) (start i64) (i i64) (n i64) (v (!vec any))) -> (vec any)
@@ -301,8 +301,8 @@
 
   ;; Unambiguous "owner:obj" key of cap row c ("" for non-objects and missing, empty, or ":"-bearing owner/obj).
   (def- slot-key ((c any)) -> str
-    (let ((o (if (mapp c) (j/jget-str c "owner" "") ""))
-          (b (if (mapp c) (j/jget-str c "obj" "") "")))
+    (let ((o (if (mapp c) (sk/vs c "owner") ""))
+          (b (if (mapp c) (sk/vs c "obj") "")))
       (if (or (fx= (len o) 0) (fx= (len b) 0) (s/contains o ":") (s/contains b ":")) "" (cat o ":" b))))
 
   ;; Prepend caps[..i] (walking backwards) onto per-key row lists, recording each new key once in ks.
@@ -324,26 +324,26 @@
 
   ;; Build complete normalized AlienOS snapshot map from raw paginated kernel tables.
   (def build-os-snapshot ((req (map str any))) -> (map str any)
-    (let* ((doms (norm-doms (j/jget-vec req "domRows" (vec)) 0 (map)))
-           (op-rev (vec-to-set (j/jget-vec req "opRevokedObjs" (vec)) 0 (map)))
-           (objs (norm-objs (j/jget-vec req "objRows" (vec)) 0 op-rev (map)))
-           (caps (norm-caps (j/jget-vec req "capRows" (vec)) 0 doms objs (map)))
-           (frs (norm-frames (j/jget-vec req "frRows" (vec)) 0 (map)))
-           (vfs-red (j/jget-bool req "vfsRedacted" nil))
-           (vfs-raw (j/jget-vec req "vfsRows" (vec)))
+    (let* ((doms (norm-doms (sk/vv req "domRows") 0 (map)))
+           (op-rev (vec-to-set (sk/vv req "opRevokedObjs") 0 (map)))
+           (objs (norm-objs (sk/vv req "objRows") 0 op-rev (map)))
+           (caps (norm-caps (sk/vv req "capRows") 0 doms objs (map)))
+           (frs (norm-frames (sk/vv req "frRows") 0 (map)))
+           (vfs-red (sk/vb req "vfsRedacted"))
+           (vfs-raw (sk/vv req "vfsRows"))
            (vfs-files (if (or vfs-red (fx= (len vfs-raw) 0))
                         (vec)
                         (norm-vfs vfs-raw 0 (vec-make (len vfs-raw) nil))))
-           (aud-raw (j/jget-vec req "audRows" (vec)))
+           (aud-raw (sk/vv req "audRows"))
            (aud (if (fx= (len aud-raw) 0) (vec) (norm-audit aud-raw 0 (vec-make (len aud-raw) nil))))
-           (ipc-raw (j/jget-vec req "ipcHist" (vec)))
+           (ipc-raw (sk/vv req "ipcHist"))
            (ipc-n (len ipc-raw))
            (ipc-take (if (fx> ipc-n 32) 32 ipc-n))
            (ipc (if (fx= ipc-take 0) (vec) (slice-tail-lp ipc-raw (fx- ipc-n ipc-take) 0 ipc-take (vec-make ipc-take nil)))))
       (put (put (put (put (put (put (put (put (put (put (put (map)
         "boot_id" (j/jget-int req "bootId" 1))
         "tick" (j/jget-int req "tick" 1))
-        "framed_ro" (j/json-bool (j/jget-bool req "roLatched" nil)))
+        "framed_ro" (j/json-bool (sk/vb req "roLatched")))
         "domains" doms) "objects" objs) "caps" caps) "frames" frs)
         "vfs_files" vfs-files) "vfs_redacted" (j/json-bool vfs-red))
         "ipc" ipc) "audit" aud)))
@@ -401,11 +401,11 @@
     (if (null ks)
       (join-nl (sk/rev-onto acc nil) t (strbuf-new 256))
       (let* ((d (get doms (car ks)))
-             (sup (j/jget-str d "sup" ""))
-             (line (cat (pad-end (j/jget-str d "name" "") 13) " "
-                        (pad-end (j/jget-str d "state" "") 11)
+             (sup (sk/vs d "sup"))
+             (line (cat (pad-end (sk/vs d "name") 13) " "
+                        (pad-end (sk/vs d "state") 11)
                         " gen=" (str (j/jget-int d "domain_gen" 1))
-                        " restarts=" (str (j/jget-int d "restarts" 0))
+                        " restarts=" (str (sk/vi d "restarts"))
                         " sup=" (if (fx> (len sup) 0) sup "-"))))
         (fmt-ps-lp (cdr ks) doms (cons line acc)))))
 
@@ -414,11 +414,11 @@
     (if (null ks)
       (join-nl (sk/rev-onto acc nil) t (strbuf-new 256))
       (let* ((o (get objs (car ks)))
-             (line (cat (pad-end (j/jget-str o "id" "") 11) " "
-                        (pad-end (j/jget-str o "kind" "") 9)
+             (line (cat (pad-end (sk/vs o "id") 11) " "
+                        (pad-end (sk/vs o "kind") 9)
                         " epoch=" (str (j/jget-int o "epoch" 1))
-                        " active=" (if (j/jget-bool o "active" nil) "true" "false")
-                        " name=" (j/jget-str o "name" ""))))
+                        " active=" (if (sk/vb o "active") "true" "false")
+                        " name=" (sk/vs o "name"))))
         (fmt-objs-lp (cdr ks) objs (cons line acc)))))
 
   ;; Format caps table lines from snapshot caps map.
@@ -426,13 +426,13 @@
     (if (null ks)
       (join-nl (sk/rev-onto acc nil) t (strbuf-new 512))
       (let* ((c (get caps (car ks)))
-             (line (cat (pad-end (j/jget-str c "id" "") 5) " "
-                        (pad-end (j/jget-str c "owner" "") 12) " "
-                        (pad-end (j/jget-str c "obj" "") 10)
-                        " rights=" (pad-end (str (j/jget-int c "rights" 0)) 3)
-                        " flags=" (str (j/jget-int c "flags" 0))
-                        " valid=" (if (j/jget-bool c "valid" nil) "true" "false")
-                        " " (j/jget-str c "prefix" ""))))
+             (line (cat (pad-end (sk/vs c "id") 5) " "
+                        (pad-end (sk/vs c "owner") 12) " "
+                        (pad-end (sk/vs c "obj") 10)
+                        " rights=" (pad-end (str (sk/vi c "rights")) 3)
+                        " flags=" (str (sk/vi c "flags"))
+                        " valid=" (if (sk/vb c "valid") "true" "false")
+                        " " (sk/vs c "prefix"))))
         (fmt-caps-lp (cdr ks) caps (cons line acc)))))
 
   ;; Format frames table lines from snapshot frames map.
@@ -440,10 +440,10 @@
     (if (null ks)
       (join-nl (sk/rev-onto acc nil) t (strbuf-new 256))
       (let* ((f (get frs (car ks)))
-             (line (cat (pad-end (j/jget-str f "handle_id" "") 8)
-                        " owner=" (pad-end (j/jget-str f "owner" "") 12)
-                        " state=" (pad-end (j/jget-str f "state" "") 10)
-                        " bytes=" (str (j/jget-int f "byte_len" 0)))))
+             (line (cat (pad-end (sk/vs f "handle_id") 8)
+                        " owner=" (pad-end (sk/vs f "owner") 12)
+                        " state=" (pad-end (sk/vs f "state") 10)
+                        " bytes=" (str (sk/vi f "byte_len")))))
         (fmt-frames-lp (cdr ks) frs (cons line acc)))))
 
   ;; Join audit vector lines into one string.
@@ -497,22 +497,22 @@
           (cond
             ((equal cmd "help") (sh-done t (help-text)))
             ((or (equal cmd "ps") (equal cmd "domains"))
-             (let ((doms (j/jget-map snap "domains" (map))))
+             (let ((doms (sk/vm snap "domains")))
                (sh-done t (fmt-ps-lp (map-keys doms) doms nil))))
             ((equal cmd "objects")
-             (let ((objs (j/jget-map snap "objects" (map))))
+             (let ((objs (sk/vm snap "objects")))
                (sh-done t (fmt-objs-lp (map-keys objs) objs nil))))
             ((equal cmd "caps")
-             (let ((caps (j/jget-map snap "caps" (map))))
+             (let ((caps (sk/vm snap "caps")))
                (sh-done t (fmt-caps-lp (map-keys caps) caps nil))))
             ((equal cmd "frames")
-             (let* ((frs (j/jget-map snap "frames" (map)))
+             (let* ((frs (sk/vm snap "frames"))
                     (ks (map-keys frs)))
                (sh-done t (if (null ks)
                             "(no frames allocated yet -- try `test-uam` or import a pack)"
                             (fmt-frames-lp ks frs nil)))))
             ((equal cmd "audit")
-             (let ((aud (j/jget-vec snap "audit" (vec))))
+             (let ((aud (sk/vv snap "audit")))
                (sh-done t (if (fx= (len aud) 0) "(audit empty)" (fmt-audit-lp aud 0 (strbuf-new 256))))))
             ((equal cmd "cat") (if (fx< argc 2) (sh-done nil "usage: cat <canonical-path>") (sh-action cmd argv)))
             ((equal cmd "stat") (if (fx< argc 2) (sh-done nil "usage: stat <canonical-path>") (sh-action cmd argv)))
@@ -540,8 +540,8 @@
 
   ;; Compute canonical identity key "owner|obj|rights|prefix" for a capability record.
   (def- cap-id-key ((c (map str any))) -> str
-    (cat (j/jget-str c "owner" "") "|" (j/jget-str c "obj" "") "|"
-         (str (j/jget-int c "rights" 0)) "|" (j/jget-str c "prefix" "")))
+    (cat (sk/vs c "owner") "|" (sk/vs c "obj") "|"
+         (str (sk/vi c "rights")) "|" (sk/vs c "prefix")))
 
   ;; Collect valid capability slot IDs matching revoked-set (and optional dom-filter) in O(C).
   (def- find-re-revokes-lp ((ks (list str)) (caps (map str any)) (rev-set (map str bool))
@@ -550,8 +550,8 @@
       (sk/rev-onto acc nil)
       (let* ((cid (car ks))
              (c (get caps cid)))
-        (if (and (mapp c) (j/jget-bool c "valid" nil)
-                 (or (fx= (len dom-f) 0) (equal (j/jget-str c "owner" "") dom-f))
+        (if (and (mapp c) (sk/vb c "valid")
+                 (or (fx= (len dom-f) 0) (equal (sk/vs c "owner") dom-f))
                  (has rev-set (cap-id-key c)))
           (find-re-revokes-lp (cdr ks) caps rev-set dom-f (cons cid acc))
           (find-re-revokes-lp (cdr ks) caps rev-set dom-f acc)))))
@@ -568,9 +568,9 @@
     (if (null ks)
       m
       (let ((c (get caps (car ks))))
-        (if (and (mapp c) (j/jget-bool c "valid" nil) (fx= (j/jget-int c "flags" 0) 0))
-          (let* ((k (cat (j/jget-str c "owner" "") ":" (j/jget-str c "obj" "")))
-                 (r (j/jget-int c "rights" 0))
+        (if (and (mapp c) (sk/vb c "valid") (fx= (sk/vi c "flags") 0))
+          (let* ((k (cat (sk/vs c "owner") ":" (sk/vs c "obj")))
+                 (r (sk/vi c "rights"))
                  (prev (get-or m k nil)))
             (index-live-rights (cdr ks) caps (put m k (cons r prev))))
           (index-live-rights (cdr ks) caps m)))))
@@ -587,10 +587,10 @@
     (if (fx>= i (len dcaps))
       (sk/rev-onto acc nil)
       (let* ((dc (at dcaps i))
-             (ow (j/jget-str dc "owner" ""))
-             (ob (j/jget-str dc "obj" ""))
-             (rg (j/jget-int dc "rights" 0))
-             (pr (j/jget-str dc "prefix" ""))
+             (ow (sk/vs dc "owner"))
+             (ob (sk/vs dc "obj"))
+             (rg (sk/vi dc "rights"))
+             (pr (sk/vs dc "prefix"))
              (slots (get-or live-r (cat ow ":" ob) nil)))
         (if (or (equal ow "init") (equal ow "kernel") (any-slot-covers-p slots rg))
           (plan-restore-lp dcaps (fx+ i 1) live-r acc)
@@ -624,7 +624,7 @@
                    ((equal cmd "cat") (if (stringp res-val) (str res-val) ""))
                    ((equal cmd "stat")
                     (if (mapp res-val)
-                      (cat "rev=" (str (j/jget-int res-val "rev" 0)) " size=" (str (j/jget-int res-val "size" 0)))
+                      (cat "rev=" (str (sk/vi res-val "rev")) " size=" (str (sk/vi res-val "size")))
                       "rev=0 size=0"))
                    ((equal cmd "write") (cat "OK: wrote " a1 " (rev=" (str res-val) ")"))
                    ((equal cmd "clock")

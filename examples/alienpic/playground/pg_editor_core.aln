@@ -236,8 +236,8 @@
   ;; Tokenize editor text (Alien-H when lang is "al") into a buildTree highlight span tree plus line gutter text.
   (def tokenize-tree ((text str) (lang str)) -> (map str any)
     (let* ((r (tokenize-src text lang))
-           (toks (j/jget-vec r "tokens" (vec))))
-      (put (sk/ok1 "gutter" (j/jget-str r "gutter" ""))
+           (toks (sk/vv r "tokens")))
+      (put (sk/ok1 "gutter" (sk/vs r "gutter"))
            "tree" (vt/tnode "span" "" nil (tok-spans-lp toks 0 (vec-make (len toks) nil))))))
 
   ;; Count newline characters in s[i..n).

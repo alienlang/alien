@@ -47,9 +47,9 @@
     (let* ((d (if (has doms dom) (get doms dom) (map)))
            (st (j/jget-str d "status" "running"))
            (gen (j/jget-int d "domain_gen" 1))
-           (rst (j/jget-int d "restarts" 0))
+           (rst (sk/vi d "restarts"))
            (lazy-idle (and (or (equal dom "alienai") (equal dom "aliendw") (equal dom "alienml"))
-                           (j/jget-bool idle dom nil)))
+                           (sk/vb idle dom)))
            (cls (cond
                   ((equal st "failed") "pg-os-pill pg-os-pill-err")
                   ((or (equal st "quiescing") (equal st "recovering")) "pg-os-pill pg-os-pill-warn")
@@ -66,15 +66,15 @@
 
   ;; Build AlienOS health strip pills + tick badge text.
   (def os-ui-health-model ((snap (map str any)) (idle (map str any))) -> (map str any)
-    (let* ((doms (j/jget-map snap "domains" (map)))
+    (let* ((doms (sk/vm snap "domains"))
            (pills (vec (mk-pill "aliendb" "db" "AlienDB OLTP" doms idle)
                        (mk-pill "aliendw" "dw" "AlienDW OLAP" doms idle)
                        (mk-pill "alienml" "ml" "Alien-ML" doms idle)
                        (mk-pill "alienai" "ai" "AlienAI LLM" doms idle)
                        (mk-pill "alienpic-ui" "ui" "AlienPic UI" doms idle)))
-           (ro-tag (if (j/jget-bool snap "framed_ro" nil) (cat " " (sk/mdot) " RO") ""))
+           (ro-tag (if (sk/vb snap "framed_ro") (cat " " (sk/mdot) " RO") ""))
            (badge (cat "AlienOS b" (str (j/jget-int snap "boot_id" 1))
-                       " " (sk/mdot) " t=" (str (j/jget-int snap "tick" 0)) ro-tag)))
+                       " " (sk/mdot) " t=" (str (sk/vi snap "tick")) ro-tag)))
       (put (sk/ok1 "pills" pills) "badge" badge)))
 
   ;; ---------------------------------------------------------------------------
@@ -86,7 +86,7 @@
     (if (null xs)
       out
       (let ((nm (car xs)))
-        (build-dom-vec (cdr xs) doms (fx+ i 1) (put out i (cons (j/jget-int (get doms nm) "id" 0) nm))))))
+        (build-dom-vec (cdr xs) doms (fx+ i 1) (put out i (cons (sk/vi (get doms nm) "id") nm))))))
 
   ;; Merge two ascending sorted runs src[i..mid) and src[mid..hi) into dst[k..hi) stably (tail-recursive).
   (def- merge-doms-lp ((src (vec any)) (dst (!vec any)) (i i64) (j i64) (mid i64) (hi i64) (k i64)) -> (!vec any)
@@ -160,10 +160,10 @@
                     (cell-muted "protected")))
              (row (put (put (map) "cls" (if (equal nm focus) "pg-os-row-focus" ""))
                        "cells" (vec (cell-txt "pg-os-mono" nm)
-                                    (cell-txt "" (j/jget-str d "role" ""))
+                                    (cell-txt "" (sk/vs d "role"))
                                     (cell-badge (cat "pg-os-badge " st-cls) st)
                                     (cell-txt "pg-os-mono" (cat "g" (str (j/jget-int d "domain_gen" 1))))
-                                    (cell-txt "pg-os-mono" (str (j/jget-int d "restarts" 0)))
+                                    (cell-txt "pg-os-mono" (str (sk/vi d "restarts")))
                                     act))))
         (dom-rows-lp (cdr nms) doms focus ro (cons row acc) (fx+ cnt 1)))))
 
@@ -175,10 +175,10 @@
              (o (get objs oid))
              (row (put (put (map) "cls" "")
                        "cells" (vec (cell-txt "pg-os-mono" oid)
-                                    (cell-txt "" (j/jget-str o "kind" ""))
-                                    (cell-txt "pg-os-mono" (j/jget-str o "owner" ""))
+                                    (cell-txt "" (sk/vs o "kind"))
+                                    (cell-txt "pg-os-mono" (sk/vs o "owner"))
                                     (cell-txt "pg-os-mono" (str (j/jget-int o "epoch" 1)))
-                                    (cell-txt "" (if (j/jget-bool o "revoked_by_op" nil) "YES" "no"))
+                                    (cell-txt "" (if (sk/vb o "revoked_by_op") "YES" "no"))
                                     (cell-btn "pg-btn pg-btn-sm pg-btn-danger" "Revoke Obj" "revoke_obj" oid ro)))))
         (obj-rows-lp (cdr oids) objs ro (cons row acc) (fx+ cnt 1)))))
 
@@ -189,16 +189,16 @@
       (sk/rev-vec acc cnt)
       (let* ((cid (car cids))
              (c (get caps cid))
-             (oid (j/jget-str c "obj_id" ""))
-             (own (j/jget-str c "owner" ""))
+             (oid (sk/vs c "obj_id"))
+             (own (sk/vs c "owner"))
              (o (if (has objs oid) (get objs oid) nil))
              (d (if (has doms own) (get doms own) nil))
-             (valid (and (j/jget-bool c "active" nil)
-                         (mapp o) (j/jget-bool o "active" nil)
-                         (fx= (j/jget-int c "obj_epoch" 0) (j/jget-int o "epoch" -1))
+             (valid (and (sk/vb c "active")
+                         (mapp o) (sk/vb o "active")
+                         (fx= (sk/vi c "obj_epoch") (j/jget-int o "epoch" -1))
                          (mapp d) (fx= (j/jget-int c "owner_gen" 1) (j/jget-int d "domain_gen" 1))))
-             (fl (j/jget-int c "flags" 0))
-             (sc (j/jget-str c "scope" ""))
+             (fl (sk/vi c "flags"))
+             (sc (sk/vs c "scope"))
              (fl-txt (if (not (fx= (fxand fl 1) 0))
                        (cat "ONESHOT" (if (fx> (len sc) 0) (cat ":" (osc/clamp-utf8 sc 8)) ""))
                        "durable"))
@@ -207,7 +207,7 @@
                        "cells" (vec (cell-txt "pg-os-mono" cid)
                                     (cell-txt "pg-os-mono" (cat own "@g" (str (j/jget-int c "owner_gen" 1))))
                                     (cell-txt "pg-os-mono" (cat oid "@" (str (j/jget-int c "obj_epoch" 1))))
-                                    (cell-txt "pg-os-mono" (osc/format-rights-mask (j/jget-int c "rights" 0)))
+                                    (cell-txt "pg-os-mono" (osc/format-rights-mask (sk/vi c "rights")))
                                     (cell-txt "pg-os-mono" fl-txt)
                                     (cell-badge (cat "pg-os-badge " (if valid "pg-os-badge-ok" "pg-os-badge-err"))
                                                 (if valid "VALID" "STALE/REVOKED"))
@@ -220,17 +220,17 @@
       (sk/rev-vec acc cnt)
       (let* ((fid (car fids))
              (f (get frs fid))
-             (ts (j/jget-vec f "tombstones" (vec)))
+             (ts (sk/vv f "tombstones"))
              (ts-s (if (fx= (len ts) 0) "--" (sk/join-vec ts 0 ", ")))
-             (hid (j/jget-str f "handle_id" (cat fid "@" (str (j/jget-int f "moves" 0)))))
+             (hid (j/jget-str f "handle_id" (cat fid "@" (str (sk/vi f "moves")))))
              (row (put (put (map) "cls" "")
                        "cells" (vec (cell-txt "pg-os-mono" fid)
                                     (cell-txt "pg-os-mono" hid)
-                                    (cell-txt "pg-os-mono" (j/jget-str f "owner" ""))
-                                    (cell-txt "" (j/jget-str f "state" ""))
+                                    (cell-txt "pg-os-mono" (sk/vs f "owner"))
+                                    (cell-txt "" (sk/vs f "state"))
                                     (cell-txt "pg-os-mono" (str (j/jget-int f "byte_len" 4096)))
                                     (cell-txt "pg-os-mono" ts-s)
-                                    (cell-txt "" (j/jget-str f "label" ""))))))
+                                    (cell-txt "" (sk/vs f "label"))))))
         (fr-rows-lp (cdr fids) frs (cons row acc) (fx+ cnt 1)))))
 
   ;; Build reversed (newest-first) IPC list items in a single O(N) pass.
@@ -240,8 +240,8 @@
         (vec (put (put (map) "cls" "pg-os-muted") "text" "No linear transfers recorded yet."))
         (sk/list-vec acc))
       (let* ((r (at ipc i))
-             (line (cat "#" (str (get-or r "seq" "?")) " " (j/jget-str r "src" "") " -> " (j/jget-str r "dst" "")
-                        " [" (j/jget-str r "chan" "o_ipc") "] frame=" (j/jget-str r "frame" "")
+             (line (cat "#" (str (get-or r "seq" "?")) " " (sk/vs r "src") " -> " (sk/vs r "dst")
+                        " [" (j/jget-str r "chan" "o_ipc") "] frame=" (sk/vs r "frame")
                         " (" (str (j/jget-int r "bytes" 4096)) " B)")))
         (ipc-items-lp ipc (fx+ i 1) (cons (put (put (map) "cls" "pg-os-mono") "text" line) acc) (fx+ cnt 1)))))
 
@@ -250,15 +250,15 @@
     (if (fx>= i (len files))
       (sk/rev-vec acc cnt)
       (let* ((f (at files i))
-             (p (j/jget-str f "path" ""))
+             (p (sk/vs f "path"))
              (is-app (s/starts-with p "/apps/alienpic/"))
              (btn (cell-btn "pg-btn pg-btn-sm" (if is-app "Open in IDE" "Cat")
                             (if is-app "open_vfs" "cat_vfs") p nil))
              (row (put (put (map) "cls" "")
                        "cells" (vec (cell-txt "pg-os-mono" p)
                                     (cell-txt "pg-os-mono" (cat "r" (str (j/jget-int f "rev" 1))))
-                                    (cell-txt "pg-os-mono" (str (j/jget-int f "bytes" 0)))
-                                    (cell-txt "" (if (j/jget-bool f "readonly" nil) "ro (immutable)" "rw"))
+                                    (cell-txt "pg-os-mono" (str (sk/vi f "bytes")))
+                                    (cell-txt "" (if (sk/vb f "readonly") "ro (immutable)" "rw"))
                                     btn))))
         (vfs-rows-lp files (fx+ i 1) (cons row acc) (fx+ cnt 1)))))
 
@@ -292,14 +292,14 @@
     (let ((blocks
             (cond
               ((equal tab "domains")
-               (let* ((doms (j/jget-map snap "domains" (map)))
+               (let* ((doms (sk/vm snap "domains"))
                       (nms (sort-doms (map-keys doms) doms)))
                  (vec (blk-table (vec "Domain" "Role" "Status" "Gen" "Restarts" "Action")
                                  (dom-rows-lp nms doms focus ro nil 0)))))
               ((equal tab "caps")
-               (let* ((objs (j/jget-map snap "objects" (map)))
-                      (caps (j/jget-map snap "caps" (map)))
-                      (doms (j/jget-map snap "domains" (map)))
+               (let* ((objs (sk/vm snap "objects"))
+                      (caps (sk/vm snap "caps"))
+                      (doms (sk/vm snap "domains"))
                       (subbar (put (put (put (put (map) "kind" "subbar")
                                         "title" "Authoritative ObjectTable (checked 52-bit monotonic epochs)")
                                         "btnText" "Restore Defaults (init)")
@@ -311,21 +311,21 @@
                       (blk-table (vec "Cap" "Owner" "Obj@Ep" "Rights" "Flags" "Status" "Action")
                                  (cap-rows-lp (map-keys caps) caps objs doms ro nil 0)))))
               ((equal tab "frames")
-               (let* ((frs (j/jget-map snap "frames" (map)))
-                      (ipc (j/jget-vec snap "ipc" (vec))))
+               (let* ((frs (sk/vm snap "frames"))
+                      (ipc (sk/vv snap "ipc")))
                  (vec (blk-title "pg-os-subbar-title" "Linear IPC Frames (transferable ArrayBuffer ownership + ERR_MOVED tombstones)")
                       (blk-table (vec "Frame" "Handle" "Owner" "State" "Bytes" "Tombstones" "Label")
                                  (fr-rows-lp (map-keys frs) frs nil 0))
                       (blk-title "pg-os-subbar-title pg-os-mt" (cat "Recent Zero-Copy Transfers (" (str (len ipc)) ")"))
                       (blk-list (ipc-items-lp ipc 0 nil 0)))))
               ((equal tab "vfs")
-               (if (j/jget-bool snap "vfs_redacted" nil)
+               (if (sk/vb snap "vfs_redacted")
                  (vec (blk-title "pg-os-term-err"
                         "VFS listing redacted: shell lacks valid o_vfs READ (1) capability. Click Restore Defaults in Caps & Objects to recover."))
                  (vec (blk-table (vec "Path" "Rev" "Bytes" "Access" "Action")
-                                 (vfs-rows-lp (j/jget-vec snap "vfs_files" (vec)) 0 nil 0)))))
+                                 (vfs-rows-lp (sk/vv snap "vfs_files") 0 nil 0)))))
               (t
-               (vec (blk-list (audit-items-lp (j/jget-vec snap "audit" (vec)) 0 nil 0)))))))
+               (vec (blk-list (audit-items-lp (sk/vv snap "audit") 0 nil 0)))))))
       (sk/ok1 "blocks" blocks)))
 
   ;; ---------------------------------------------------------------------------
@@ -335,31 +335,31 @@
   ;; Convert one inspector table cell model (text, badge, muted, btn) into a `td` node.
   (def- cell-tree ((c (map str any))) -> (map str any)
     (let ((kind (j/jget-str c "kind" "text"))
-          (txt (j/jget-str c "text" ""))
-          (cls (j/jget-str c "cls" "")))
+          (txt (sk/vs c "text"))
+          (cls (sk/vs c "cls")))
       (cond
         ((equal kind "badge") (vt/tnode "td" "" nil (vec (vt/tnode "span" cls txt (vec)))))
         ((equal kind "muted") (vt/tnode "td" "" nil (vec (vt/tnode "span" "pg-os-muted" txt (vec)))))
         ((equal kind "btn")
-         (vt/tnode "td" "" nil (vec (vt/tbtn cls txt (j/jget-str c "act" "") (j/jget-str c "arg" "")
+         (vt/tnode "td" "" nil (vec (vt/tbtn cls txt (sk/vs c "act") (sk/vs c "arg")
                                        (get-or c "disabled" (j/json-false))))))
         (t (vt/tnode "td" cls txt (vec))))))
 
   ;; Convert one inspector block model (title, subbar, table, list) into a view-tree node.
   (def- block-tree ((b (map str any))) -> (map str any)
-    (let ((kind (j/jget-str b "kind" "")))
+    (let ((kind (sk/vs b "kind")))
       (cond
-        ((equal kind "title") (vt/tnode "div" (j/jget-str b "cls" "") (j/jget-str b "text" "") (vec)))
+        ((equal kind "title") (vt/tnode "div" (sk/vs b "cls") (sk/vs b "text") (vec)))
         ((equal kind "subbar")
          (vt/tnode "div" "pg-os-subbar" nil
-                (vec (vt/tnode "span" "pg-os-subbar-title" (j/jget-str b "title" "") (vec))
-                     (vt/tbtn "pg-btn pg-btn-sm pg-btn-primary" (j/jget-str b "btnText" "") "restore" ""
+                (vec (vt/tnode "span" "pg-os-subbar-title" (sk/vs b "title") (vec))
+                     (vt/tbtn "pg-btn pg-btn-sm pg-btn-primary" (sk/vs b "btnText") "restore" ""
                            (get-or b "disabled" (j/json-false))))))
         ((equal kind "table")
          (vt/tnode "table" "pg-os-table" nil
-                (vec (vt/tnode "thead" "" nil (vec (vt/tnode "tr" "" nil (vmap (j/jget-vec b "headers" (vec)) "th"))))
-                     (vt/tnode "tbody" "" nil (vmap (j/jget-vec b "rows" (vec)) "tr")))))
-        ((equal kind "list") (vt/tnode "ul" "pg-os-list" nil (vmap (j/jget-vec b "items" (vec)) "li")))
+                (vec (vt/tnode "thead" "" nil (vec (vt/tnode "tr" "" nil (vmap (sk/vv b "headers") "th"))))
+                     (vt/tnode "tbody" "" nil (vmap (sk/vv b "rows") "tr")))))
+        ((equal kind "list") (vt/tnode "ul" "pg-os-list" nil (vmap (sk/vv b "items") "li")))
         (t (vt/tnode "div" "" nil (vec))))))
 
   ;; Convert one inspector model element x of kind (th, td, tr, li, blk) into a view-tree node.
@@ -367,8 +367,8 @@
     (cond
       ((equal kind "th") (vt/tnode "th" "" (if (stringp x) x (str x)) (vec)))
       ((equal kind "td") (cell-tree x))
-      ((equal kind "tr") (vt/tnode "tr" (j/jget-str x "cls" "") nil (vmap (j/jget-vec x "cells" (vec)) "td")))
-      ((equal kind "li") (vt/tnode "li" (j/jget-str x "cls" "") (j/jget-str x "text" "") (vec)))
+      ((equal kind "tr") (vt/tnode "tr" (sk/vs x "cls") nil (vmap (sk/vv x "cells") "td")))
+      ((equal kind "li") (vt/tnode "li" (sk/vs x "cls") (sk/vs x "text") (vec)))
       (t (block-tree x))))
 
   ;; Fill out[i..] with conv-one of kind over xs[i..].
@@ -381,31 +381,31 @@
 
   ;; Build one health-strip pill button node (focus act) from its view-model.
   (def- pill-tree ((p (map str any))) -> (map str any)
-    (put (put (vt/tnode "button" (j/jget-str p "cls" "") nil
-                     (vec (vt/tnode "span" "pg-os-pill-dot" (j/jget-str p "dot" "") (vec))
-                          (vt/tnode "span" "pg-os-pill-name" (j/jget-str p "short" "") (vec))
-                          (vt/tnode "span" "pg-os-pill-gen" (j/jget-str p "gen" "") (vec))))
+    (put (put (vt/tnode "button" (sk/vs p "cls") nil
+                     (vec (vt/tnode "span" "pg-os-pill-dot" (sk/vs p "dot") (vec))
+                          (vt/tnode "span" "pg-os-pill-name" (sk/vs p "short") (vec))
+                          (vt/tnode "span" "pg-os-pill-gen" (sk/vs p "gen") (vec))))
               "act" "focus")
-         "arg" (j/jget-str p "dom" "")))
+         "arg" (sk/vs p "dom")))
 
   ;; Fill out[i..] with pill-tree over pills[i..], adding each pill title attribute.
   (def- pills-lp ((ps (vec any)) (i i64) (out (!vec any))) -> (vec any)
     (if (fx>= i (len ps))
       out
       (let ((p (at ps i)))
-        (pills-lp ps (fx+ i 1) (put out i (put (pill-tree p) "attrs" (put (map) "title" (j/jget-str p "title" ""))))))))
+        (pills-lp ps (fx+ i 1) (put out i (put (pill-tree p) "attrs" (put (map) "title" (sk/vs p "title"))))))))
 
   ;; Build the Kernel Inspector tab view tree for the AlienOS DOM shell.
   (def os-ui-inspector-tree ((tab str) (snap (map str any)) (focus str) (ro bool)) -> (map str any)
-    (let ((blocks (j/jget-vec (os-ui-inspector-model tab snap focus ro) "blocks" (vec))))
+    (let ((blocks (sk/vv (os-ui-inspector-model tab snap focus ro) "blocks")))
       (sk/ok1 "tree" (vt/tnode "div" "pg-os-tab-wrap" nil (vmap blocks "blk")))))
 
   ;; Build health-strip pill button view trees plus tick badge text.
   (def os-ui-health-tree ((snap (map str any)) (idle (map str any))) -> (map str any)
     (let* ((hm (os-ui-health-model snap idle))
-           (pills (j/jget-vec hm "pills" (vec))))
+           (pills (sk/vv hm "pills")))
       (put (sk/ok1 "pills" (pills-lp pills 0 (vec-make (len pills) nil)))
-           "badge" (j/jget-str hm "badge" ""))))
+           "badge" (sk/vs hm "badge"))))
 
   ;; Build one AlienOS terminal entry view tree (optional `alien-os> cmd` echo + classified output block).
   (def os-ui-term-entry ((cmd str) (text str) (is-err bool)) -> (map str any)

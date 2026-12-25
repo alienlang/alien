@@ -52,95 +52,92 @@ function generateNebulaJpeg(doc, worldName) {
   return c.toDataURL("image/jpeg", 0.82);
 }
 
+/** Register the 4 AlienPic native views: Pure-Alien trees (buildTree) + host event wiring. */
 function registerLiveViews(reg, st, { doc, engine, onOpenSsr, onSyncBridgeReady, onOpenAiPanel, onPrefillUpload, pushFeedToVm }) {
-  const setBox = (el) => (w, h) => { el.style.width = `${w}px`; el.style.height = `${h}px`; };
-  const ro = Boolean(engine.isFramedReadOnly?.()), viewTree = (v) => pgCoreCall("live_view_tree", { view: v, ro }).tree;
-  const view = (v, onAct = null, refs = {}) => [buildTree(doc, viewTree(v), onAct, refs), refs];
-
-  reg.registerView("alienpic.sync_bridge", {
+  const ro = Boolean(engine.isFramedReadOnly?.());
+  /** init(refs, ctx, on) wires one instance; on(el, type, f) listens until ctx.signal aborts. */
+  const view = (name, tree, init) => reg.registerView(`alienpic.${name}`, {
     create(_kind, ctx) {
-      const [root, { txt, right }] = view("sync");
-      st.syncEmit = (a0, a1, a2, s = "") => ctx.emitEvent(a0, a1, a2, s);
-      onSyncBridgeReady?.(st.syncEmit);
-      queueMicrotask(() => { pushFeedToVm().catch(() => {}); });
-      return {
-        el: root, setFrame: setBox(root), destroy() { st.syncEmit = null; root.replaceChildren(); },
-        updateConfig(cfg) {
-          const m = scanFlatJson(cfg), s = pgCoreCall("live_sync_status", { tx: m?.get("tx") || "0", posts: m?.get("posts") || "0", walBytes: engine.getStorageStats().walBytes });
-          if (m) txt.textContent = s.left; right.textContent = s.right;
-        },
-      };
+      const refs = {}, live = () => !ctx.signal?.aborted, on = (el, type, f) => el.addEventListener(type, f, { signal: ctx.signal });
+      const onAct = () => { if (live()) onOpenAiPanel?.(); };
+      const el = buildTree(doc, pgCoreCall("live_view_tree", { view: tree, ro }).tree, onAct, refs);
+      const { updateConfig = () => {}, destroy } = init?.(refs, ctx, on, live) || {};
+      return { el, updateConfig, setFrame(w, h) { el.style.width = `${w}px`; el.style.height = `${h}px`; },
+        destroy() { destroy?.(); el.replaceChildren(); } };
     },
   });
 
-  reg.registerView("alienpic.world_card", {
-    create(_kind, ctx) {
-      const [root, { hTitle, hSub, saveBtn, ssrBtn, cmtsEl, input, sendBtn }] = view("world_card");
-      let postId = 0, saved = false, loadedFor = -1, commentSeq = 0;
-
-      async function loadComments(pid) {
-        const mySeq = ++commentSeq, r = await engine.request({ method: "GET", path: `/api/posts/${pid}` });
-        if (r.status !== 200 || mySeq !== commentSeq || pid !== postId || ctx.signal?.aborted) return;
-        const c = pgCoreCall("live_comments", { body: r.body }); // a malformed reply renders no comments
-        cmtsEl.replaceChildren(...(Array.isArray(c?.kids) ? c.kids : []).map((n) => buildTree(doc, n)));
-      }
-      saveBtn.addEventListener("click", (ev) => ctx.emitEvent(1, postId, 0, JSON.stringify({ bookmarked: saved ? "0" : "1" }), ev), { signal: ctx.signal });
-      ssrBtn.addEventListener("click", () => onOpenSsr?.(postId), { signal: ctx.signal });
-      sendBtn.addEventListener("click", async () => {
-        const text = input.value.trim(), targetPid = postId; if (!text || !targetPid) return;
-        input.value = "";
-        const r = await engine.request({ method: "POST", path: `/api/posts/${targetPid}/comments`, body: JSON.stringify({ body: text }) });
-        if (r.status === 201) { if (targetPid === postId && !ctx.signal?.aborted) await loadComments(targetPid); await pushFeedToVm(); }
-      }, { signal: ctx.signal });
-      return {
-        el: root, setFrame: setBox(root), destroy() { root.replaceChildren(); },
-        updateConfig(cfg) {
-          const m = scanFlatJson(cfg); if (!m) return;
-          postId = parseInt(m.get("post_id") || "0", 10) | 0; saved = m.get("bookmarked") === "1";
-          const vm = pgCoreCall("live_world_card", { postId, world: m.get("world") || "", author: m.get("author") || "", likes: m.get("likes") || "0", saved });
-          hTitle.textContent = vm.title; hSub.textContent = vm.sub; saveBtn.textContent = vm.saveText; saveBtn.className = vm.saveCls;
-          if (postId > 0 && loadedFor !== postId) { loadedFor = postId; loadComments(postId).catch(() => {}); }
-        },
-      };
-    },
+  view("sync_bridge", "sync", ({ txt, right }, ctx) => {
+    st.syncEmit = (a0, a1, a2, s = "") => ctx.emitEvent(a0, a1, a2, s);
+    onSyncBridgeReady?.(st.syncEmit);
+    queueMicrotask(() => { pushFeedToVm().catch(() => {}); });
+    return {
+      destroy() { st.syncEmit = null; },
+      updateConfig(cfg) {
+        const m = scanFlatJson(cfg), s = pgCoreCall("live_sync_status", { tx: m?.get("tx") || "0", posts: m?.get("posts") || "0", walBytes: engine.getStorageStats().walBytes });
+        if (m) txt.textContent = s.left; right.textContent = s.right;
+      },
+    };
   });
 
-  reg.registerView("alienpic.upload_composer", {
-    create(_kind, ctx) {
-      const [root, { preview, worldSel, capIn, fileIn, genBtn, submitBtn, msg }] = view("upload");
-      let currentDataUrl = generateNebulaJpeg(doc, "Europa"); preview.src = currentDataUrl;
-      const regen = (w) => { currentDataUrl = generateNebulaJpeg(doc, w); preview.src = currentDataUrl; };
-      st.uploadComposerApi = { prefill(world, caption) { worldSel.value = world; capIn.value = caption; regen(world); msg.textContent = `Drafted by AlienAI for ${world}. Review and click Upload to commit.`; } };
-      onPrefillUpload?.(st.uploadComposerApi);
-      genBtn.addEventListener("click", () => { regen(worldSel.value); msg.textContent = `Generated ${worldSel.value} JPEG preview.`; }, { signal: ctx.signal });
-      worldSel.addEventListener("change", () => { if (!fileIn.files?.length) regen(worldSel.value); }, { signal: ctx.signal });
-      fileIn.addEventListener("change", () => {
-        if (ro) { fileIn.value = ""; return; }
-        const f = fileIn.files?.[0]; if (!f) return;
-        if (f.size > 2 * 1024 * 1024) { fileIn.value = ""; msg.textContent = `Image ${f.name} (${f.size} B) exceeds 2 MiB limit.`; return; }
-        const reader = new FileReader();
-        reader.onload = () => { currentDataUrl = String(reader.result || ""); preview.src = currentDataUrl; msg.textContent = `Selected ${f.name} (${f.size} B)`; };
-        reader.readAsDataURL(f);
-      }, { signal: ctx.signal });
-      submitBtn.addEventListener("click", async () => {
-        msg.textContent = "Uploading via RFC 7578 multipart -> AlienDB...";
-        const b64 = currentDataUrl.includes(",") ? currentDataUrl.split(",")[1] : "";
-        const mp = buildMultipartBody({ world: worldSel.value, caption: capIn.value.trim() || "AlienPic live upload", photoBytes: b64 ? base64ToBytes(b64) : null });
-        const r = await engine.request({ method: "POST", path: "/api/posts", contentType: mp.contentType, bodyBytes: mp.bodyBytes, callerDomain: "alienpic-ui" });
-        const u = pgCoreCall("live_upload_reply", { status: r.status, body: r.body });
-        msg.textContent = u.text;
-        if (Array.isArray(u.ev)) ctx.emitEvent(...u.ev);
-      }, { signal: ctx.signal });
-      return { el: root, updateConfig() {}, setFrame: setBox(root), destroy() { const d = st.uploadComposerApi; st.uploadComposerApi = null; onPrefillUpload?.(null, d); root.replaceChildren(); } };
-    },
+  view("world_card", "world_card", ({ hTitle, hSub, saveBtn, ssrBtn, cmtsEl, input, sendBtn }, ctx, on, live) => {
+    let postId = 0, saved = false, loadedFor = -1, commentSeq = 0;
+    async function loadComments(pid) {
+      const mySeq = ++commentSeq, r = await engine.request({ method: "GET", path: `/api/posts/${pid}` });
+      if (r.status !== 200 || mySeq !== commentSeq || pid !== postId || !live()) return;
+      const c = pgCoreCall("live_comments", { body: r.body }); // a malformed reply renders no comments
+      cmtsEl.replaceChildren(...(Array.isArray(c?.kids) ? c.kids : []).map((n) => buildTree(doc, n)));
+    }
+    on(saveBtn, "click", (ev) => ctx.emitEvent(1, postId, 0, JSON.stringify({ bookmarked: saved ? "0" : "1" }), ev));
+    on(ssrBtn, "click", () => onOpenSsr?.(postId));
+    on(sendBtn, "click", async () => {
+      const text = input.value.trim(), targetPid = postId; if (!text || !targetPid) return;
+      input.value = "";
+      const r = await engine.request({ method: "POST", path: `/api/posts/${targetPid}/comments`, body: JSON.stringify({ body: text }) });
+      if (r.status === 201) { if (targetPid === postId && live()) await loadComments(targetPid); await pushFeedToVm(); }
+    });
+    return { updateConfig(cfg) {
+      const m = scanFlatJson(cfg); if (!m) return;
+      postId = parseInt(m.get("post_id") || "0", 10) | 0; saved = m.get("bookmarked") === "1";
+      const vm = pgCoreCall("live_world_card", { postId, world: m.get("world") || "", author: m.get("author") || "", likes: m.get("likes") || "0", saved });
+      hTitle.textContent = vm.title; hSub.textContent = vm.sub; saveBtn.textContent = vm.saveText; saveBtn.className = vm.saveCls;
+      if (postId > 0 && loadedFor !== postId) { loadedFor = postId; loadComments(postId).catch(() => {}); }
+    } };
   });
 
-  reg.registerView("alienpic.ai_assistant", {
-    create(_kind, ctx) {
-      const [root] = view("ai", () => { if (!ctx.signal?.aborted) onOpenAiPanel?.(); });
-      return { el: root, updateConfig() {}, setFrame: setBox(root), destroy() { root.replaceChildren(); } };
-    },
+  view("upload_composer", "upload", ({ preview, worldSel, capIn, fileIn, genBtn, submitBtn, msg }, ctx, on) => {
+    let dataUrl = "";
+    const say = (t) => { msg.textContent = t; }, show = (url) => { dataUrl = preview.src = url; };
+    const regen = (w) => show(generateNebulaJpeg(doc, w));
+    regen("Europa");
+    const api = { prefill(world, caption) {
+      worldSel.value = world; capIn.value = caption; regen(world);
+      say(`Drafted by AlienAI for ${world}. Review and click Upload to commit.`);
+    } };
+    onPrefillUpload?.(api);
+    on(genBtn, "click", () => { regen(worldSel.value); say(`Generated ${worldSel.value} JPEG preview.`); });
+    on(worldSel, "change", () => { if (!fileIn.files?.length) regen(worldSel.value); });
+    on(fileIn, "change", () => {
+      if (ro) { fileIn.value = ""; return; }
+      const f = fileIn.files?.[0]; if (!f) return;
+      if (f.size > 2 * 1024 * 1024) { fileIn.value = ""; say(`Image ${f.name} (${f.size} B) exceeds 2 MiB limit.`); return; }
+      const reader = new FileReader();
+      reader.onload = () => { show(String(reader.result || "")); say(`Selected ${f.name} (${f.size} B)`); };
+      reader.readAsDataURL(f);
+    });
+    on(submitBtn, "click", async () => {
+      say("Uploading via RFC 7578 multipart -> AlienDB...");
+      const b64 = dataUrl.split(",")[1] || "";
+      const mp = buildMultipartBody({ world: worldSel.value, caption: capIn.value.trim() || "AlienPic live upload", photoBytes: b64 ? base64ToBytes(b64) : null });
+      const r = await engine.request({ method: "POST", path: "/api/posts", contentType: mp.contentType, bodyBytes: mp.bodyBytes, callerDomain: "alienpic-ui" });
+      const u = pgCoreCall("live_upload_reply", { status: r.status, body: r.body });
+      say(u.text);
+      if (Array.isArray(u.ev)) ctx.emitEvent(...u.ev);
+    });
+    return { destroy() { onPrefillUpload?.(null, api); } };
   });
+
+  view("ai_assistant", "ai");
 }
 
 function createFeedPusher(st, { engine, onRankFeed, onCheckDbRead }) {
@@ -200,7 +197,7 @@ export function createLiveAlienPicHost({
   win = window, doc = document, measurer, raf, timers, now,
 } = {}) {
   const reg = installStandardServices(new AlienWebNativeRegistry(), { navigator: win.navigator, document: doc });
-  const st = { syncEmit: null, uploadComposerApi: null, lastFeedQuery: "", feedSeq: 0, explicitFilterInFlight: 0, backgroundRefreshInFlight: 0, pendingBackgroundRefresh: false };
+  const st = { syncEmit: null, lastFeedQuery: "", feedSeq: 0, explicitFilterInFlight: 0, backgroundRefreshInFlight: 0, pendingBackgroundRefresh: false };
   const pushFeedToVm = createFeedPusher(st, { engine, onRankFeed, onCheckDbRead });
   registerLiveViews(reg, st, { doc, engine, onOpenSsr, onSyncBridgeReady, onOpenAiPanel, onPrefillUpload, pushFeedToVm });
   const pendingTimers = new Set(), clearT = timers?.clearTimeout || clearTimeout;

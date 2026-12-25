@@ -2,54 +2,23 @@
 // Thin browser CompressionStream/DecompressionStream wrapper around Pure-Alien pg_share_codec.aln.
 
 import { pgB64uDecode, pgB64uEncode, pgCoreCall } from "./playground_core_bridge.mjs";
+import { readStreamBounded } from "./playground_wasm_rt.mjs";
 
 const TE = new TextEncoder();
 const TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export const SHARE_MAX_DECODED_BYTES = 32768;
 
-async function transformStreamBounded(Ctor, bytes, maxOutBytes, throwOnCap) {
-  let writer, reader;
-  try {
-    const s = new Ctor("deflate-raw");
-    writer = s.writable.getWriter();
-    reader = s.readable.getReader();
-  } catch (err) { if (throwOnCap) throw err; return null; }
-  let writeErr = null, total = 0;
-  const writeP = writer.write(bytes).then(() => writer.close()).catch((e) => { writeErr = e; });
-  const chunks = [];
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxOutBytes) {
-        try { await reader.cancel(); } catch {}
-        await writeP;
-        if (throwOnCap) throw new Error(`Decompressed share payload exceeds ${maxOutBytes} B cap`);
-        return null;
-      }
-      chunks.push(value);
-    }
-    await writeP;
-    if (writeErr) { if (throwOnCap) throw writeErr; return null; }
-  } catch (err) {
-    try { await reader.cancel(); } catch {}
-    await writeP;
-    if (throwOnCap) throw err;
-    return null;
-  }
-  const out = new Uint8Array(total);
-  for (let i = 0, off = 0; i < chunks.length; off += chunks[i++].byteLength) out.set(chunks[i], off);
-  return out;
-}
+/** Bytes run through a deflate-raw (De)CompressionStream; more than SHARE_MAX_DECODED_BYTES of output throws. */
+const deflateRaw = async (Ctor, bytes) => readStreamBounded(new Blob([bytes]).stream().pipeThrough(new Ctor("deflate-raw")),
+  SHARE_MAX_DECODED_BYTES, `Decompressed share payload exceeds ${SHARE_MAX_DECODED_BYTES} B cap`);
 
 /** Encode a validated workspace snapshot into a compact #pg1= / #pg1z= URL fragment. */
 export async function encodeShareHash(snapshot) {
   const vr = pgCoreCall("share_validate", { raw: { v: 1, ...snapshot } });
   if (!vr.ok) throw new Error(vr.error);
   const rawBytes = TE.encode(vr.json);
-  const deflated = typeof CompressionStream === "function" ? await transformStreamBounded(CompressionStream, rawBytes, SHARE_MAX_DECODED_BYTES, false) : null;
+  const deflated = await deflateRaw(globalThis.CompressionStream, rawBytes).catch(() => null); // else sent raw
   const useZ = Boolean(deflated && deflated.byteLength + 1 < rawBytes.byteLength);
   const fh = pgCoreCall("share_format_hash", { compressed: useZ, b64u: pgB64uEncode(useZ ? deflated : rawBytes) });
   if (!fh.ok) throw new Error(fh.error);
@@ -66,7 +35,7 @@ export async function decodeShareHash(hashStr) {
   let jsonBytes = rawBin;
   if (ph.compressed) {
     if (typeof DecompressionStream !== "function") throw new Error("DecompressionStream unavailable for #pg1z link");
-    jsonBytes = await transformStreamBounded(DecompressionStream, rawBin, SHARE_MAX_DECODED_BYTES, true);
+    jsonBytes = await deflateRaw(DecompressionStream, rawBin);
   }
   if (jsonBytes.byteLength > SHARE_MAX_DECODED_BYTES) throw new Error(`Decoded share payload exceeds ${SHARE_MAX_DECODED_BYTES} B cap`);
   const vr = pgCoreCall("share_validate", { raw: JSON.parse(TD.decode(jsonBytes)) });
