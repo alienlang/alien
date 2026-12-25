@@ -1,0 +1,445 @@
+;;; tests/acr/timers_mailboxes/t79_acr_glane_page_oom.aln -- Accepted green fan-in lane words survive mailbox page exhaustion
+;;; A send that takes the mailbox lock first moves the receiver's lock-free lane into mailbox pages. When no page can
+;;; be mapped, that send must raise and every word already accepted must still arrive, in order, exactly once:
+;;;   1. hold: words left in the lane stay ahead of words pushed after the failure, across repeated failures, and are
+;;;      received while pages are still unavailable.
+;;;   2. recover: once pages are back, the next locked send spills them ahead of itself.
+;;;   3. race: three pushers against locked sends, 48 of which get one page each and so move only part of the lane.
+;;;      Nothing is lost, repeated or reordered, the lane never holds more than 8,192 words, and the first locked send
+;;;      after the outage comes last. A second form stretches the partial moves so that pushes land in them.
+;;;   4. cap: the same partial moves within 8,192 messages of the mailbox cap, where a spill disarms the lane first, and
+;;;      pushes that cross that limit during a move.
+;;;   5. reap: receivers that are killed, or return, with words left in the lane free every node.
+;;; Pages fail on demand: `prlimit --as=1:` refuses every new mapping, one-page messages to a hog actor use up the pages
+;;; that are already pooled (few, under ALIEN_ACR_MSG_POOL_CAP=0), and a helper started beforehand lifts the limit.
+
+(import acr_supervisor :as sup)
+(import acr_test_helpers :only (read-status-kb self-exec-prefix spin-until))
+(import acr_pure_helpers :only (has-sub))
+
+;; Hook stub rewritten by xa_acr_pass.aln to rt_acr_pid_alive: a lock-free liveness poll that allocates nothing.
+(def- __acr_rt_pid_alive ((p pid)) -> bool !actors
+  (let ((_s (self)))
+    (if (eq p _s) t (pidp p))))
+
+;; Hook stub rewritten by xa_acr_pass.aln to rt_acr_try_send: like send, but nil instead of an error when msg is not
+;; accepted, which keeps a refused send free of garbage (a collection cannot map its to-space during an outage).
+(def- __acr_rt_try_send ((p pid) (msg any)) -> bool !actors
+  (progn (send p msg) t))
+
+;; Abort with label unless ok is truthy.
+(def- assert-ok ((label str) ok) -> bool
+  (if ok t (error (cat "t79 FAIL: " label))))
+
+;; Spin until actor p has exited; the caller stays runnable, so its lane takes pushes and nothing is received.
+(def- spin-dead ((p pid)) -> bool !actors
+  (if (__acr_rt_pid_alive p) (spin-dead p) t))
+
+;; Gate actor: lives until it is sent anything.
+(def- gate () -> bool !actors
+  (progn (recv) t))
+
+;; Receive messages that must be i + 1, i + 2, ... n, returning n when all match, else the last one before the mismatch.
+(def- drain-run ((i i64) (n i64)) -> i64 !actors
+  (cond
+    ((fx>= i n) n)
+    ((equal (recv-timeout 10000) (cons 'ok (fx+ i 1)))
+     (drain-run (fx+ i 1) n))
+    (t i)))
+
+;; Receiver for the hold and recover phases: wait for the gate, drain n messages, report how many were in order, then
+;; report the next message as is.
+(def- ordered-rx ((parent pid) (g pid) (n i64)) -> bool !actors
+  (progn
+    (spin-dead g)
+    (send parent (drain-run 0 n))
+    (send parent (recv))
+    t))
+
+;; Send r the integers i..hi.
+(def- push-run ((r pid) (i i64) (hi i64)) -> bool !actors
+  (if (fx> i hi) t (progn (send r i) (push-run r (fx+ i 1) hi))))
+
+;; Pusher: for each count k received, push the next k integers to r and answer k; 0 stops it.
+(def- pusher ((parent pid) (r pid) (next i64)) -> bool !actors
+  (let ((k (recv)))
+    (if (fx<= k 0)
+      t
+      (progn
+        (push-run r next (fx- (fx+ next k) 1))
+        (send parent k)
+        (pusher parent r (fx+ next k))))))
+
+;; Have pusher s push k more integers and wait until it has.
+(def- push-more ((s pid) (k i64)) -> bool !actors
+  (progn (send s k) (assert-ok "pusher answer" (equal (recv-timeout 20000) (cons 'ok k)))))
+
+;; Send h the one-page message msg until one is refused, failing if 100000 pages were still there.
+(def- use-up-pages ((h pid) (msg any) (k i64)) -> bool !actors
+  (cond
+    ((not (__acr_rt_try_send h msg)) t)
+    ((fx>= k 100000) (error "t79 FAIL: mailbox pages never ran out"))
+    (t (use-up-pages h msg (fx+ k 1)))))
+
+;; An outage: removing file `flag` makes its helper process lift the limit, and the hog holds its pages until actor
+;; `gate` is gone.
+(data Outage (MkOutage (flag str) (gate pid)))
+
+;; Receiver that returns without receiving once gate g goes.
+(def- quit-rx ((g pid)) -> bool !actors
+  (spin-dead g))
+
+;; Refuse every further mapping of this process, then use up the pooled pages. The helper sets the limit only once
+;; sys-exec has returned (it maps its capture buffers while the child already runs); it reports each step by removing
+;; a file, and stops when this process is gone. With stall, it walks this process's page tables all through the outage,
+;; which holds the kernel lock that a refused mapping also needs.
+(def- pages-off ((stall bool)) -> Outage (!io !fs !fs-ro !exec !actors)
+  (let ((f (cat "/tmp/t79_" (str (sys-time-ns)))))
+    (write-file f "")
+    (write-file (cat f ".go") "")
+    (write-file (cat f ".on") "")
+    (write-file (cat f ".off") "")
+    (let* ((g (spawn gate nil))
+           (h (spawn quit-rx (list g)))
+           (r (sys-exec (list "/bin/sh" "-c"
+                              (cat "l=$(ulimit -S -v); [ \"$l\" = unlimited ] || l=$((l * 1024)); "
+                                  "w() { while [ -e \"$1\" ] && kill -0 $PPID; do sleep 0.002; done; }; "
+                                  "(w \"$1.go\"; prlimit --pid $PPID --as=1: && rm -f \"$1.on\"; "
+                                  (if stall
+                                    "while [ -e \"$1\" ] && kill -0 $PPID; do echo 1 >/proc/$PPID/clear_refs; done; "
+                                    "")
+                                  "w \"$1\"; "
+                                  "prlimit --pid $PPID --as=$l:; rm -f \"$1\" \"$1.go\" \"$1.on\" \"$1.off\") "
+                                  ">/dev/null 2>&1 &")
+                             "_" f) "")))
+      (assert-ok "limit helper start" (fx= (nth 0 r) 0))
+      (sys-unlink (cat f ".go"))
+      (wait-gone (cat f ".on") (fx+ (sys-time-ns) 20000000000))
+      (use-up-pages h (list 1 2 3) 0)
+      (MkOutage f g))))
+
+;; End outage o: lift its limit, wait until that is done, and let the hog go.
+(def- pages-on ((o Outage)) -> bool (!io !fs !fs-ro !actors)
+  (match o
+    ((MkOutage f g)
+     (sys-unlink f)
+     (wait-gone (cat f ".off") (fx+ (sys-time-ns) 20000000000))
+     (send g 1)
+     t)))
+
+;; Poll until path is gone, failing at the deadline.
+(def- wait-gone ((path str) (dl i64)) -> bool (!io !fs-ro)
+  (cond
+    ((null (sys-stat path)) t)
+    ((fx>= (sys-time-ns) dl) (error (cat "t79 FAIL: limit helper left " path)))
+    (t (progn (spin-until (fx+ (sys-time-ns) 500000)) (wait-gone path dl)))))
+
+;; True when sending the pair (7 . 8), which needs the mailbox lock and so spills the lane, raises out of memory.
+(def- pair-send-fails ((r pid)) -> bool (!actors !try)
+  (let ((e (xa-try (lambda () (send r (cons 7 8))))))
+    (and (vecp e) (eq (at e 0) 'err))))
+
+;; Message count that fills the inline word and first mailbox page (257) and leaves 3 words with no page to go to.
+(def- three-over () -> i64 260)
+
+;; Phase 1: 3 words without a page, then 2 and 3 more pushed after failed spills, all received during the outage.
+(def- test-hold ((me pid)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((g (spawn gate nil))
+         (r (spawn ordered-rx (list me g (fx+ (three-over) 5))))
+         (s (spawn pusher (list me r 1)))
+         (_a (push-more s (three-over)))
+         (o (pages-off nil))
+         (e1 (pair-send-fails r))
+         (_b (push-more s 2))
+         (e2 (pair-send-fails r))
+         (_c (push-more s 3))
+         (_g (send g 1))
+         (n (recv-timeout 20000))
+         (_d (send r 266))
+         (last (recv-timeout 20000))
+         (_z (send s 0)))
+    (pages-on o)
+    (assert-ok "hold: locked sends must raise without a page" (and e1 e2))
+    (assert-ok (cat "hold: in-order words of 265: " (str n)) (equal n (cons 'ok (fx+ (three-over) 5))))
+    (assert-ok (cat "hold: next word: " (str last)) (equal last (cons 'ok 266)))))
+
+;; Phase 2: the first locked send after the outage lands behind 262 held words and ahead of 3 later ones.
+(def- test-recover ((me pid)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((g (spawn gate nil))
+         (r (spawn ordered-rx (list me g (fx+ (three-over) 2))))
+         (s (spawn pusher (list me r 1)))
+         (_a (push-more s (three-over)))
+         (o (pages-off nil))
+         (e1 (pair-send-fails r))
+         (_b (push-more s 2))
+         (e2 (pair-send-fails r)))
+    (pages-on o)
+    (send r (cons 7 8))
+    (push-more s 3)
+    (send g 1)
+    (send s 0)
+    (let ((n (recv-timeout 20000)) (next (recv-timeout 20000)))
+      (assert-ok "recover: locked sends must raise without a page" (and e1 e2))
+      (assert-ok (cat "recover: in-order words of 262: " (str n)) (equal n (cons 'ok (fx+ (three-over) 2))))
+      (assert-ok (cat "recover: the locked send comes next: " (str next)) (equal next (cons 'ok (cons 7 8)))))))
+
+;; Racing pusher sid: push 8 words, which leaves lane nodes on its worker, then, once told to, push a burst each time
+;; the next actor of gates goes, and, once asked, answer the accepted count.
+(def- race-tx ((parent pid) (r pid) (gates (list pid)) (sid i64)) -> bool !actors
+  (progn
+    (push-run r (fxshl sid 20) (fx+ (fxshl sid 20) 7))
+    (send parent 8)
+    (recv)
+    (let ((n (race-bursts r gates sid 8)))
+      (recv)
+      (send parent n)
+      t)))
+
+;; Push one burst per gate and return the next sequence number. The pause, longer for each pusher, lets the spill that
+;; follows a gate detach the lane first: a pusher refused by a full lane waits for the lock that the spill holds.
+(def- race-bursts ((r pid) (gates (list pid)) (sid i64) (seq i64)) -> i64 !actors
+  (if (null gates)
+    seq
+    (progn (spin-dead (car gates)) (pause r (fx* sid 10000)) (race-bursts r (cdr gates) sid (burst r sid seq)))))
+
+;; Send sid * 2^20 + seq, sid * 2^20 + seq + 1, ... until one is refused, returning its sequence number.
+(def- burst ((r pid) (sid i64) (seq i64)) -> i64 !actors
+  (if (__acr_rt_try_send r (fx+ (fxshl sid 20) seq)) (burst r sid (fx+ seq 1)) seq))
+
+;; Poll actor p k times.
+(def- pause ((p pid) (k i64)) -> bool !actors
+  (if (fx<= k 0) t (progn (__acr_rt_pid_alive p) (pause p (fx- k 1)))))
+
+;; Spawn k gate actors.
+(def- gate-list ((k i64)) -> (list pid) !actors
+  (if (fx<= k 0) nil (cons (spawn gate nil) (gate-list (fx- k 1)))))
+
+;; Drain up to the message (7 . 9) or an empty mailbox, requiring each sender's words in order, and return the count, or
+;; -1 on a gap or repeat. The pairs (7 . 8) of accepted locked sends count but have no order.
+(def- race-drain ((n i64) (seen (map i64 i64))) -> i64 !actors
+  (let ((r (recv-timeout 0)))
+    (cond
+      ((or (null r) (equal r (cons 'ok (cons 7 9)))) n)
+      ((pairp (cdr r)) (race-drain (fx+ n 1) seen))
+      (t (let* ((w (cdr r)) (sid (fxshr w 20)) (seq (fxand w 1048575)))
+        (if (fx= (get-or seen sid 0) seq) (race-drain (fx+ n 1) (put seen sid (fx+ seq 1))) -1))))))
+
+;; Racing receiver: ignore the mailbox until the gate goes, then drain it and report the count and what is left.
+(def- race-rx ((parent pid) (g pid)) -> bool !actors
+  (progn (spin-dead g) (send parent (race-drain 0 (map))) (send parent (recv-timeout 0)) t))
+
+;; Queue k one-page messages on this actor, so that each recv during an outage frees exactly one page.
+(def- hold-pages ((me pid) (k i64)) -> bool !actors
+  (if (fx<= k 0) t (progn (send me (list 1 2 3)) (hold-pages me (fx- k 1)))))
+
+;; Try k locked sends of pair to r and return how many were accepted.
+(def- try-pairs ((r pid) (pair any) (k i64) (n i64)) -> i64 !actors
+  (if (fx<= k 0) n (try-pairs r pair (fx- k 1) (if (__acr_rt_try_send r pair) (fx+ n 1) n))))
+
+;; For each gate: free one held page, let the pushers go, and make k locked sends, the first of which finds that page;
+;; then, for k = 1, leave the lock alone for a while. Return how many were accepted.
+(def- race-spills ((r pid) (gates (list pid)) (pair any) (k i64) (n i64)) -> i64 !actors
+  (if (null gates)
+    n
+    (progn
+      (recv)
+      (send (car gates) 1)
+      (spin-dead (car gates))
+      (let ((n1 (try-pairs r pair k n)))
+        (if (fx= k 1) (pause r 200000) nil)
+        (race-spills r (cdr gates) pair k n1)))))
+
+;; Ask each pusher in turn for its accepted count and add them up.
+(def- sum-accepted ((ss (list pid)) (acc i64)) -> i64 !actors
+  (if (null ss)
+    acc
+    (progn
+      (send (car ss) 1)
+      (let ((r (recv-timeout 20000)))
+        (assert-ok "race: pusher answer" (pairp r))
+        (sum-accepted (cdr ss) (fx+ acc (cdr r)))))))
+
+;; Receive n messages and return how many came.
+(def- drain-count ((n i64)) -> i64 !actors
+  (cond
+    ((fx<= n 0) 0)
+    ((null (recv-timeout 20000)) 0)
+    (t (fx+ 1 (drain-count (fx- n 1))))))
+
+;; Most words the lane may hold: pushes stop at 4096, and a spill of at most 4096 lets as many more in while it runs.
+(def- lane-max () -> i64 8192)
+
+;; Leave the 16-byte lane nodes of k dead receivers with 4000 queued words each to later pushes, which cannot map any
+;; during an outage.
+(def- spare-nodes ((me pid) (g pid) (k i64)) -> bool !actors
+  (if (fx<= k 0)
+    (progn (send g 1) t)
+    (let* ((r (spawn quit-rx (list g))) (s (spawn pusher (list me r 1))))
+      (push-more s 4000)
+      (send s 0)
+      (spare-nodes me g (fx- k 1))
+      (spin-dead r))))
+
+;; Phase 3: three pushers against 48 * k locked sends that find 48 pages in all; the receiver gets exactly what was
+;; accepted. With k = 1 the outage stalls refused mappings, and so the moves that need one. Returns the lane depth:
+;; the inline word and 49 mailbox pages take at most 12545 words, so the rest were in the lane at once.
+(def- test-race ((me pid) (k i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((g (spawn gate nil))
+         (r (spawn race-rx (list me g)))
+         (s0 (spawn pusher (list me r 0)))
+         (_a (push-more s0 (three-over)))
+         (gates (gate-list 48))
+         (ss (list (spawn race-tx (list me r gates 1)) (spawn race-tx (list me r gates 2))
+                   (spawn race-tx (list me r gates 3))))
+         (_w (assert-ok "race: pushers ready" (fx= (drain-count 3) 3)))
+         (_n (spare-nodes me (spawn gate nil) 4))
+         (_h (hold-pages me 48))
+         (o (pages-off (fx= k 1)))
+         (_s (progn (send (nth 0 ss) 1) (send (nth 1 ss) 1) (send (nth 2 ss) 1)))
+         (pairs (race-spills r gates (cons 7 8) k 0))
+         (acc (sum-accepted ss (three-over)))
+         (_on (pages-on o))
+         (_l (send r (cons 7 9)))
+         (_g (send g 1))
+         (n (recv-timeout 20000))
+         (left (recv-timeout 20000))
+         (_z (send s0 0))
+         (lane (fx- acc (fx+ 1 (fx* 256 49)))))
+    (assert-ok "race: some locked sends must be refused" (fx< pairs (fx* 48 k)))
+    (assert-ok (cat "race: accepted " (str acc) "+" (str pairs) ", received in order " (str n))
+               (equal n (cons 'ok (fx+ acc pairs))))
+    (assert-ok (cat "race: received after the last send: " (str left)) (equal left (cons 'ok nil)))
+    (assert-ok (cat "race: lane words " (str lane)) (fx<= lane (lane-max)))
+    lane))
+
+;; Words that bring a mailbox to 8192 messages below the 65536 cap, the last word a lane still takes.
+(def- near-cap () -> i64 57344)
+
+;; Near-cap race, k rounds: 57201 messages end in a page of its own, so the next move needs a new page. While it waits
+;; for that page, pushers cross the near-cap limit; the at most 143 words fit the page, and the lane is then drained
+;; again and disarmed. Counts and order must still hold.
+(def- test-cross-cap ((me pid) (k i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if (fx<= k 0)
+    t
+    (let* ((g (spawn gate nil))
+           (r (spawn race-rx (list me g)))
+           (s0 (spawn pusher (list me r 0)))
+           (_a (push-more s0 57200))
+           (_m (send r (list 1 2 3)))
+           (_b (push-more s0 10))
+           (gates (gate-list 1))
+           (ss (list (spawn race-tx (list me r gates 1)) (spawn race-tx (list me r gates 2))
+                     (spawn race-tx (list me r gates 3))))
+           (_w (assert-ok "cross: pushers ready" (fx= (drain-count 3) 3)))
+           (_h (hold-pages me 1))
+           (o (pages-off t))
+           (_s (progn (send (nth 0 ss) 1) (send (nth 1 ss) 1) (send (nth 2 ss) 1)))
+           (pairs (race-spills r gates (cons 7 8) 1 0))
+           (acc (sum-accepted ss 57211)))
+      (pages-on o)
+      (send r (cons 7 9))
+      (send g 1)
+      (send s0 0)
+      (let ((n (recv-timeout 20000)) (left (recv-timeout 20000)))
+        (assert-ok (cat "cross: accepted " (str acc) "+" (str pairs) ", received in order " (str n))
+                   (equal n (cons 'ok (fx+ acc pairs))))
+        (assert-ok (cat "cross: received after the last send: " (str left)) (equal left (cons 'ok nil))))
+      (test-cross-cap me (fx- k 1)))))
+
+;; Three rounds of phase 3 with stalled moves; big, 128 MiB of touched pages, makes one page table walk take about 1
+;; ms. The near-cap race follows under the same stall. Without the disarm above 4096 words about four rounds in five
+;; end with more than 8192 words in the lane.
+(def- test-race-stall ((me pid) (big i64-vec)) -> str (!io !fs !fs-ro !exec !actors !try)
+  (let* ((a (test-race me 1)) (b (test-race me 1)) (c (test-race me 1)))
+    (test-cross-cap me 4)
+    (assert-ok "race: touched pages" (fx= (i64-vec-ref big 0) 1))
+    (cat (str a) "/" (str b) "/" (str c))))
+
+;; Phase 4: the last ~3,950 words before the near-cap limit are in the lane. Two pages arrive during the outage, so
+;; three spills move part of it, and both kinds of send are refused without losing the words that stay.
+(def- test-cap ((me pid)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((g (spawn gate nil))
+         (r (spawn ordered-rx (list me g (near-cap))))
+         (s (spawn pusher (list me r 1)))
+         (_a (push-more s (near-cap)))
+         (_h (hold-pages me 2))
+         (o (pages-off nil))
+         (e1 (pair-send-fails r))
+         (e2 (progn (recv) (pair-send-fails r)))
+         (e3 (progn (recv) (not (__acr_rt_try_send r 9))))
+         (e4 (pair-send-fails r)))
+    (pages-on o)
+    (send r (cons 7 8))
+    (send g 1)
+    (send s 0)
+    (let ((n (recv-timeout 20000)) (next (recv-timeout 20000)))
+      (assert-ok "cap: sends must be refused without a page" (and e1 e2 e3 e4))
+      (assert-ok (cat "cap: in-order words of 57344: " (str n)) (equal n (cons 'ok (near-cap))))
+      (assert-ok (cat "cap: the locked send comes next: " (str next)) (equal next (cons 'ok (cons 7 8)))))))
+
+;; One reap round: leave about 3,800 words in the lane of a receiver, then kill it (even rounds) or let it return.
+(def- reap-round ((me pid) (k i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((g (spawn gate nil))
+         (r (spawn quit-rx (list g)))
+         (s (spawn pusher (list me r 1)))
+         (_a (push-more s 4000))
+         (o (pages-off nil))
+         (e (pair-send-fails r)))
+    (pages-on o)
+    (if (fx= (fxand k 1) 0) (sup/exit-actor r 'kill) nil)
+    (if (fx= (fxand k 1) 0) (spin-dead r) nil)
+    (send g 1)
+    (spin-dead r)
+    (send s 0)
+    (assert-ok "reap: locked send must raise without a page" e)))
+
+;; Run reap rounds k..n-1.
+(def- reap-rounds ((me pid) (k i64) (n i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if (fx>= k n) t (progn (reap-round me k) (reap-rounds me (fx+ k 1) n))))
+
+;; Phase 5: 48 rounds would leak about 2.9 MiB of 16-byte nodes; allow 1 MiB of growth after 16 warm-up rounds.
+(def- test-reap ((me pid)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (progn
+    (reap-rounds me 0 16)
+    (let ((v0 (read-status-kb "VmSize:")))
+      (reap-rounds me 0 48)
+      (let ((grow (fx- (read-status-kb "VmSize:") v0)))
+        (assert-ok (cat "reap: VmSize grew by KiB: " (str grow)) (fx< grow 1024))
+        grow))))
+
+;; Re-run this binary with unpooled mailbox pages (and env) in the given mode, returning its one output line. The
+;; limit also binds a user-mode emulator, so the MALLOC_ settings give its own heap 64 MiB in advance.
+(def- run-mode ((env (list str)) (mode str)) -> str (!io !fs-ro !exec !try)
+  (let ((r (sys-exec (append (list "/usr/bin/timeout" "100" "/usr/bin/env" "ALIEN_ACR_MSG_POOL_CAP=0"
+                                   "MALLOC_ARENA_MAX=1" "MALLOC_TOP_PAD_=67108864")
+                             (append env (append (self-exec-prefix (car (sys-argv))) (list "--" mode)))) "")))
+    (assert-ok (cat mode " rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))
+               (and (fx= (nth 0 r) 0) (has-sub (nth 1 r) "OK ")))
+    (sub (nth 1 r) 3 (fx- (len (nth 1 r)) 1))))
+
+;; Entry point: run the ordering phases on the configured workers and the reap phase on one, where the process size
+;; does not depend on which workers cached actor memory. Stalled races use four workers, one per busy actor. A cap of
+;; 65536 is the least that allows a lane. Skip when prlimit is missing.
+(def run-t79 () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((av (sys-argv)) (mode (nth (fx- (len av) 1) av)))
+    (cond
+      ((equal mode "order")
+       (let ((me (self)))
+         (test-hold me)
+         (test-recover me)
+         (print (cat "OK hold=265/265 recover=262+pair race_lane=" (str (test-race me 40))))
+         0))
+      ((equal mode "race")
+       (print (cat "OK stall_lanes=" (test-race-stall (self) (i64-vec-make 16777216 1)) " cross=4")) 0)
+      ((equal mode "cap") (test-cap (self)) (print "OK cap=57344+pair") 0)
+      ((equal mode "reap") (progn (print (cat "OK reap_grow_kb=" (str (test-reap (self))))) 0))
+      ((not (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "command -v prlimit") "")) 0))
+       (progn (print "[SKIP] t79_acr_glane_page_oom: prlimit not found") 0))
+      (t
+       (let* ((a (run-mode nil "order")) (b (run-mode (list "ALIEN_ACR_MAX_MBOX=65536") "cap"))
+              (c (run-mode (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_MAX_MBOX=65536") "race"))
+              (d (run-mode (list "ALIEN_ACR_WORKERS=1") "reap")))
+         (print (cat "PASS t79_acr_glane_page_oom: " a " " b " " c " " d))
+         0)))))
+
+(run-t79)

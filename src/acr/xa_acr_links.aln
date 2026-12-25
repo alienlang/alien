@@ -664,7 +664,12 @@ bit)0)(progn(call-void\"rt_acr_mlane_bmap_or\"bit)(impl(x86-64(progn))(portable(
 if(!=(load-acq i64(i64->ptr(sym-addr\"acr_main_sleep\"))0)0)(if(!=(load-acq i64(i64->ptr act)120)0)(progn
 (xadd i64(i64->ptr act)152 1)(sys-void futex(+ act 152)129 1 0 0 0))))(if(!=($x6(sym-addr
 \"acr_wake_stats\")0)1)(call-void\"rt_acr_wake_stat_k\"6))(ret 1))))))"))
-;; Emit lock-free per-green-actor immediate fan-in lane (act+152) and worker return-batch helpers.
+;; Emit lock-free per-green-actor immediate fan-in lane (act+152) and worker return-batch helpers. A spill first makes
+;; room for one word; with no page for it, the lane stays as it is and the spill returns -2 in O(1). A spill that runs
+;; out of pages later relinks its unspilled words under any newer pushes and returns -2. Either way no accepted word is
+;; lost, recv takes them without a page, and the lane stays armed: a locked send skips a disarmed lane and would
+;; overtake its words. Pushes stop at 4,096 words, and a spill of more disarms the lane first, so it holds at most 8,192.
+;; A spill that ends within 8,192 messages of the mailbox cap runs once more, disarming the lane.
 (def- xa-acr-links-glane-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_mlane_ret_one\"((node i64))->()(attrs noguard)($x8(mw($x6(+(tc-load base)122896)0)slot
@@ -700,14 +705,15 @@ i64->ptr hp)0 h($x20(or n 2)(+(shr h 48)1)48))(if ok(set! done 1)(progn(spin-hin
 load-acq i64(i64->ptr act)16)4)(call-void\"rt_acr_glane_wake\"act))(ret 1))))(routine
 \"rt_acr_glane_spill_locked\"((act i64))i64($x8(hp(+ act 152)h0(load-acq i64(i64->ptr hp)0))($x14(!=(and
 h0 1)0)0)($x8(mcap(load-acq i64(i64->ptr(sym-addr\"acr_max_mbox\"))0)dlen(and($x6 act 168)4294967295)plen
-($x13(load-acq i64(i64->ptr act)112)(load-acq i64(i64->ptr act)224)0)nh(if(and(>= mcap 65536)(>=($x40(+
-dlen plen)(shr h0 48)8192)mcap))0 2))($x14(and(==(shr h0 48)0)(or(== nh 2)(==(and h0 2)0)))0)($x9(c(xchg
-i64(i64->ptr hp)0 nh))($x13(shr c 48)(ret 0))($x9(rem(call\"rt_acr_mlane_append_chain\"act(call
-\"rt_acr_mlane_reverse\"(and c 281474976710652))))($x11(!= rem 0)(call-void\"rt_acr_mlane_free_list\"rem)(
-ret -2))(if(and(== nh 2)(>= mcap 65536)(>=($x40(and($x6 act 168)4294967295)plen 8192)mcap))($x9(c2(xchg
-i64(i64->ptr hp)0 0))($x12(shr c2 48)($x9(rem2(call\"rt_acr_mlane_append_chain\"act(call
-\"rt_acr_mlane_reverse\"(and c2 281474976710652))))($x11(!= rem2 0)(call-void\"rt_acr_mlane_free_list\"
-rem2)(ret -2))))))(ret 0))))))"))
+($x13(load-acq i64(i64->ptr act)112)(load-acq i64(i64->ptr act)224)0)nh(if(or(>(shr h0 48)4096)(and(>=
+mcap 65536)(>=($x40(+ dlen plen)(shr h0 48)8192)mcap)))0 2))($x14(and(==(shr h0 48)0)(or(== nh 2)(==(and
+h0 2)0)))0)($x12(shr h0 48)($x14(==(call\"rt_acr_mbox_room_locked\"act)0)-2))($x9(c(xchg i64(i64->ptr hp)0
+nh))($x13(shr c 48)(ret 0))($x9(rem(call\"rt_acr_mlane_append_chain\"act(call\"rt_acr_mlane_reverse\"c)))(
+$x16(and(== rem 0)(== nh 2)(>= mcap 65536)(>=($x40(and($x6 act 168)4294967295)plen 8192)mcap))
+\"rt_acr_glane_spill_locked\"act)($x14(== rem 0)0)($x8(nc(xchg i64(i64->ptr hp)0 0)n(shr nc 48)p rem last 0)
+(while(!= p 0)($x23 n 1)($x10 last p p($x6 p 0)))($x45 last 0(call\"rt_acr_mlane_reverse\"nc))($x48 hp 0(
+$x20(or(call\"rt_acr_mlane_reverse\"rem)2)n 48))(ret -2)
+))))))"))
 ;; Emit wrap-safe local ID allocation. rt_next_local_id packs (wrap epoch << 32) | next id, so one 64-bit CAS both hands
 ;; out an id and, at the ceiling 4,294,967,230, wraps the id back to 2 and increments the epoch. An id is reused only
 ;; after a full cycle of about 4.29 billion allocations. Worker id magazines (TC+127552, 64 ids, never past the

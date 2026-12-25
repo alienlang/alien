@@ -1293,12 +1293,16 @@ call-void\"rt_acr_rebase_pairs\"ns(+ ns hlen)hb hlen delta))(let((zp ptr(i64->pt
 )"))
 
 ;; Emit the locked spill of native main's fan-in lane into its queue and main's own lane batch.
+;; rt_acr_mbox_room_locked returns the tail page if it has a free word slot, else a fresh empty page it attached, or 0
+;; when none can be mapped. recv never expects an empty page, so the caller must add a word before it unlocks.
 (def- xa-acr-rt-sched-mlane-drain ()
   (xa-std-parse-lisp
-"(routine\"rt_acr_mbox_append_imm_locked\"(($x7 act w))i64($x8(tl(@l act 80)wi(if(and(!= tl 0)(!=(and(@l
-tl 16)(shl 1 59))0))(@l tl 32)256))($x11(< wi 256)(storex i64(i64->ptr tl)wi 8 40 w)(@s tl 32(+ wi 1))(ret
-1))($x9(msg(call\"rt_acr_msg_alloc\"))($x14(== msg 0)0)(@s msg 0 0)(@s msg 16(shl 1 59))(@s msg 24 0)(@s
-msg 32 1)(@s msg 40 w)(if(== tl 0)(@s act 72 msg)(@s tl 0 msg))(@s act 80 msg)(ret 1))))(routine
+"(routine\"rt_acr_mbox_room_locked\"((act i64))i64($x8(tl(@l act 80))($x14(and(!= tl 0)(!=(and(@l tl 16)(shl 1 59
+))0)(<(@l tl 32)256))tl)($x9(msg(call\"rt_acr_msg_alloc\"))($x14(== msg 0)0)(@s msg 0 0)(@s msg 16(shl 1
+59))(@s msg 24 0)(@s msg 32 0)(if(== tl 0)(@s act 72 msg)(@s tl 0 msg))(@s act 80 msg)(ret msg))))(routine
+\"rt_acr_mbox_append_imm_locked\"(($x7 act w))i64($x8(tl(@l act 80)wi(if(and(!= tl 0)(!=(and(@l tl 16)(shl
+1 59))0))(@l tl 32)256))($x11(< wi 256)(storex i64(i64->ptr tl)wi 8 40 w)(@s tl 32(+ wi 1))(ret 1))($x9(
+msg(call\"rt_acr_mbox_room_locked\"act))($x14(== msg 0)0)(@s msg 32 1)(@s msg 40 w)(ret 1))))(routine
 \"rt_acr_mlane_append_chain\"(($x7 act first))i64($x9(p first last 0 k 0)(while(!= p 0)($x13(call
 \"rt_acr_mbox_append_imm_locked\"act(@l p 8))(break))($x23 k 1)($x10 last p p(@l p 0)))(@s act 168(+(@l
 act 168)k))($x12 last(call-void\"rt_acr_mlane_free_chain\"first last))(ret p)))(routine
