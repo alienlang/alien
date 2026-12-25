@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_init_test.aln -- Track bpk-5 conformance & adversarial test suite
 ;;;
 ;;; Exercises lib/os/boot_policy.aln (authoritative AOSP1/AOSN1 v3/AOSH1 v5/AOSD1 decoders & cross-policy rules),

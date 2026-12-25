@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_bpk_m5_tpm_sim_test.aln -- Wave M7 live TCG libtpms + AlienFS bridge + Wave M5 super-root certification
 ;;;
 ;;; Certifies Wave M5a (lib/os/keystore_user.aln), Wave M5b (lib/os/pkg_install.aln), Wave M5c (lib/os/boot_ops_v2.aln)

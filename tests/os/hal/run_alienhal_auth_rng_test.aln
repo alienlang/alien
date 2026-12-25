@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_alienhal_auth_rng_test.aln -- HW-HAL Auth Time, RNG, Power Transitions & T3-Wasm Bridge Suite
 ;;;
 ;;; Comprehensive Section 11 item 5 verification suite for track ahal-4b:

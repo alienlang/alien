@@ -1667,7 +1667,8 @@
       (equal p "docs/designs/os/alien-fs-proven-access-design.md")
       (s/starts-with p "tests/run_os_fs_")
       (s/starts-with p "tests/run_alienfs")
-      (s/starts-with p "tests/run_os_access")))
+      (s/starts-with p "tests/run_os_access")
+      (s/starts-with p "tests/os/fs/run_")))
 
 ;; True iff repository-relative path `p` falls under a non-AlienFS crypto-owned file pattern.
 (def- crypto-owned-path-p ((p str)) -> bool

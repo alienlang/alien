@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_boot_sm_test.aln -- Stateful AlienOS Boot/Commit/Keystore/Init Lean 4.36.0 Gate
 ;;;
 ;;; Verifies all 5 extracted & stateful safety Lean 4.36.0 modules:

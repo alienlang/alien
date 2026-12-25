@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/capstone/run_os_wave19c_regress_test.aln -- Pure-Alien dual-arch --strict-unpriv MIR & FFI
 ;;; regression suite for Wave-19C/20C unified_x64 freestanding Typed Alien-S leaves
 ;;; (kcore3, kcap3, boot, tpm2, ks2, nb2, uapp, vmm).

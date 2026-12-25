@@ -1,4 +1,4 @@
-#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/desktop/run_os_ui_proto_sm_test.aln -- Live runtime parity, zero-drift extraction, Lean 4.36.0
 ;;; verification, and targeted per-theorem negative mutation harness for lib/os/ui_proto_sm.aln.
 ;;;

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/desktop/run_os_ui_v2_sm_test.aln -- Live runtime witnesses for all 13 V2 roots, zero-drift
 ;;; alien-lean extraction check, Lean 4 verification (93 public theorems), and 27 targeted
 ;;; semantic mutation + distinguishing-witness tests for lib/os/ui_v2_sm.aln.

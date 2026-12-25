@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_alienhal_platform_test.aln -- HW-HAL Platform Firmware Table Parsers (track ahal-5)
 ;;;
 ;;; Verifies lib/os/hal_fdt.aln and lib/os/hal_acpi.aln (docs/ALIEN-OS-HW-HAL-DESIGN.md Section 7.1,

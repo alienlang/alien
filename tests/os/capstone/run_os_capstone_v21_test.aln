@@ -1,6 +1,6 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/capstone/run_os_capstone_v21_test.aln -- AlienOS Capstone V2.1 (W1/W2/W3) adversarial & positive KVM test driver.
-;;; Usage: build/alien-run --lib-dir lib tests/os/capstone/run_os_capstone_v21_test.aln [--require-kvm] [WORKDIR]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/os tests/os/capstone/run_os_capstone_v21_test.aln [--require-kvm] [WORKDIR]
 ;;; Covers CAPSTONE-VTPM-V1 CRB MMIO, CLI validation, 12-command wire builder & HMAC checks,
 ;;; S0->S6 provisioning & cold reboot, W1 CRB Transport Spike, NEG-10a..NEG-13 faults,
 ;;; CAPSTONE_V21_REQUIRE_TPM=1, CAP-B4 timings, and os_capstone_pack --verify-fs-region --aosk-key.

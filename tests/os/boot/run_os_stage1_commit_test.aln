@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_stage1_commit_test.aln -- AlienOS Stage 1 handoff/ELF64, boot commit service, formatter & E2E driver
 ;;;
 ;;; Verifies track bpk-3 Slice 4 (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 2.2, 4.5, 6.2, 6.3, 6.5, 7.2,

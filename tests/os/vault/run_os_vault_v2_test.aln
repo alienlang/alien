@@ -1,4 +1,4 @@
-#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/vault/run_os_vault_v2_test.aln -- AlienKey v2 End-to-End, Adversarial Red-Team Regressions,
 ;;; 26-Mutant Root Suite, Independent OpenSSL 3.5.9 Interop & Stateful Lean 4.36.0 Verification.
 ;;;

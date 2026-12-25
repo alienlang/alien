@@ -373,23 +373,23 @@ Run the full pure-Alien E2E suite to validate ELF64/PVH/Multiboot2 headers, gold
 
 ```bash
 # Strict pinned E2E + benchmarks on CPUs 12-15 (preferred [12, 13] boot pair, [12..15] user set)
-taskset -c 12-15 env PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
+taskset -c 12-15 env PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib --lib-dir tests/os \
   tests/os/boot/run_os_boot_test.aln
 
 # Portable fallback E2E + benchmarks on CPUs 16-19 ([16, 17] boot pair, [16..19] user set)
-taskset -c 16-19 env PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
+taskset -c 16-19 env PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib --lib-dir tests/os \
   tests/os/boot/run_os_boot_test.aln
 
 # Explicit workdir and benchmark JSON output path
-PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
+PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib --lib-dir tests/os \
   tests/os/boot/run_os_boot_test.aln /tmp/alienos-boot /tmp/alienos-boot/boot_results.json
 
 # Functional E2E only (skip benchmarks)
-PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
+PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib --lib-dir tests/os \
   tests/os/boot/run_os_boot_test.aln --no-bench /tmp/alienos-boot
 
 # Fail-closed CI gate (fails on any skip, including missing /dev/kvm or disabled benchmarks)
-PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
+PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib --lib-dir tests/os \
   tests/os/boot/run_os_boot_test.aln --require-kvm /tmp/alienos-boot
 ```
 

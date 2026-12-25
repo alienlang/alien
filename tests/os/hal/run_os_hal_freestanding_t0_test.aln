@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_os_hal_freestanding_t0_test.aln -- Freestanding T0 HW-HAL verification & parity suite.
 ;;;
 ;;; Verifies docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.1 and 10 end-to-end on x86-64-none and aarch64-none:

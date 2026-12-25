@@ -1,6 +1,6 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_boot_test.aln -- End-to-end build, ELF/PVH/Multiboot2, KVM boot, and boot-bench test for AlienOS x86-64
-;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/os/boot/run_os_boot_test.aln [--require-kvm] [--no-bench]
+;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib --lib-dir tests/os tests/os/boot/run_os_boot_test.aln [--require-kvm] [--no-bench]
 ;;;        [WORKDIR [RESULTS_JSON]]
 ;;; --require-kvm fails closed on every skip (missing /dev/kvm, build tools, readelf, mkfifo, a skipped or disabled
 ;;; benchmark arm) except a legitimate host CPU feature skip (`skip-host`, a pre-UMIP host).

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/vault/run_os_vault_modularity_test.aln -- AlienKey Wave av-0 Modularity, 0 B Headless/Browser-Cold
 ;;; Footprint, Pure-Caps, LOC Cap, CRYPTO_HITS = 0, LIB_EXP_FILES = 0 & Zero-Edit Audit.
 ;;;

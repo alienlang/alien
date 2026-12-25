@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;; tests/os/hal/run_os_hal_capstone_a64_test.aln -- End-to-end HW-HAL <-> Capstone Unified AArch64
 ;; integration gate (CAPSTONE-A64-V1): MIR verification (--strict-unpriv + per-leaf D4a reject),
 ;; AArch64 D4a/reset/readback def-use instruction audit + 17 negative mutants, exact 12-byte

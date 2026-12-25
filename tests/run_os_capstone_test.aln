@@ -267,12 +267,12 @@
                 (skip "offline: AlienFS leaf AArch64 execution parity" "clang, ld.lld or qemu-aarch64 not found")
                 (report a64-ok "offline: AlienFS leaf AArch64 execution parity under qemu-aarch64" "")))
          (r5 (sh/exec-timeout 360 nil
-               (list "build/alien-run" "--lib-dir" "lib" "tests/os/capstone/run_os_wave11c_8c_regress_test.aln") ""))
+               (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/os" "tests/os/capstone/run_os_wave11c_8c_regress_test.aln") ""))
          (st5 (report (and (fx= (at r5 0) 0) (has-sub (at r5 1) "OS-WAVE11C-8C-REGRESS: passed=15 failed=0"))
                       "offline: run_os_wave11c_8c_regress_test.aln (dual-arch MIR + 15/15 leaf regression cases)"
                       (if (fx= (at r5 0) 0) "" (why r5))))
          (r6 (sh/exec-timeout 360 nil
-               (list "build/alien-run" "--lib-dir" "lib"
+               (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/os"
                      "tests/os/capstone/run_os_wave19c_regress_test.aln") ""))
          (st6 (report (and (fx= (at r6 0) 0)
                            (has-sub (at r6 1) "OS-WAVE19C-REGRESS: pass=11 fail=0"))

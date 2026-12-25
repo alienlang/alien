@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/desktop/run_os_desktop_hw_a64_test.aln -- AArch64 T3-HW freestanding leaf ET_REL & parity harness
 ;;;
 ;;; Verifies all 11 freestanding desktop_hw leaves (5 decision + 6 compositor/strip) compile through

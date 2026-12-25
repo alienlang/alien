@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_alienhal_drivers_test.aln -- HW-HAL Drivers Suite (NVMe, FsBackend, NIC, xHCI, HID, inputd, Sensor)
 ;;;
 ;;; Deterministic verification suite for track ahal-6 (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 5.6, 6.5,
