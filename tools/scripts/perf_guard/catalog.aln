@@ -9,6 +9,7 @@
           run-mode run-env run-base emit-out subst-args build-opt
           leaf-calls browser-web-ceiling src-file-cap lib-file-cap tools-file-cap
           all-size-ids all-host-ids expected-metrics frozen-workloads abs-limit-defaults
+          compiler-size-key host-target-for-id foreign-compiler-size-p nothing-selected-for-p
           lib-subsystem-ids ext-component-ids repo-bloat-size-ids
           multi-worker-env-p mw-ok-p
           find-build compile-ids run-ids keep-strs member-str)
@@ -44,7 +45,7 @@
   ;; Compile catalogs: #(id tier src opt target kind extra-flags)
   ;; ===========================================================================
 
-  ;; Full list of measured cold compiles across v1, v2, apps, cross-targets, leaf C-ABI, codecs, pillars, and dev-loop.
+  ;; Full list of measured cold compiles across v1, v2, apps, cross-targets, leaf C-ABI, codecs, pillars, aarch64, and dev-loop.
   (def compile-catalog () -> (list any)
     (append (compile-catalog-v1)
             (append (compile-catalog-v2)
@@ -52,7 +53,8 @@
                             (append (compile-catalog-cross)
                                     (append (compile-catalog-leaf-cabi)
                                             (append (compile-catalog-codecs)
-                                                    (append (compile-catalog-pillars) (compile-catalog-devloop)))))))))
+                                                    (append (compile-catalog-pillars)
+                                                            (append (compile-catalog-aarch64) (compile-catalog-devloop))))))))))
 
   ;; Core v1 compiles (keys kept stable for continuous budget history).
   (def- compile-catalog-v1 () -> (list any)
@@ -184,6 +186,15 @@
             (vec "app_scicomp_x64" "full1" "bench/scicomp/bench_scicomp.aln" "-O2" "x86-64-linux" "elf"
                  (list "--strict-types" "--lib-dir" "lib")))))
 
+  ;; v3.1 AArch64 real-hardware benchmark suite cross-compiles (Linux ARM64 ELF + Apple Silicon Mach-O64).
+  (def- compile-catalog-aarch64 () -> (list any)
+    (let ((ld (list "--lib-dir" "lib"))
+          (acr (list "--acr" "--lib-dir" "lib")))
+      (list (vec "bench_a64_mc_scaling_linux" "full1" "bench/aarch64/bench_mc_scaling.aln" "-O2" "aarch64-linux" "elf" ld)
+            (vec "bench_a64_mc_scaling_darwin" "full1" "bench/aarch64/bench_mc_scaling.aln" "-O2" "aarch64-apple-darwin" "obj" ld)
+            (vec "bench_a64_mc_acr_linux" "full1" "bench/aarch64/bench_mc_acr.aln" "-O2" "aarch64-linux" "elf" acr)
+            (vec "bench_a64_mc_acr_darwin" "full1" "bench/aarch64/bench_mc_acr.aln" "-O2" "aarch64-apple-darwin" "obj" acr))))
+
   ;; v3.0 developer-loop -O0 quick compiles.
   (def- compile-catalog-devloop () -> (list any)
     (list (vec "hello_o0_x64" "quick" "examples/hello_pure.aln" "-O0" "x86-64-linux" "elf" nil)
@@ -221,11 +232,13 @@
           "app_crypto_x64" "app_crypto_a64" "app_ml_retrieval_x64" "app_ml_retrieval_a64"
           "app_media_full_x64" "app_media_full_a64" "app_alienpic_touch_x64" "app_alienpic_touch_a64"
           "app_os_net_x64" "app_os_net_a64" "app_dbm_native_x64" "app_dbm_native_a64"
-          "app_dw_x64" "app_os_fs_x64" "app_ml_mobile_x64" "app_scicomp_x64"))
+          "app_dw_x64" "app_os_fs_x64" "app_ml_mobile_x64" "app_scicomp_x64"
+          "bench_a64_mc_scaling_linux" "bench_a64_mc_acr_linux"))
 
   ;; Mach-O64 outputs whose .text/.const/.data/.data_const section sizes are budgeted.
   (def macho-outputs () -> (list str)
-    (list "hello_darwin_a64" "pc_lib_ios_a64"))
+    (list "hello_darwin_a64" "pc_lib_ios_a64"
+          "bench_a64_mc_scaling_darwin" "bench_a64_mc_acr_darwin"))
 
   ;; COFF/PE64 outputs whose .text/.rdata/.data/.pdata/.xdata/.bss section sizes are budgeted.
   (def coff-outputs () -> (list str)
@@ -331,7 +344,11 @@
           "bench/perf_guard/codecs/jpeg_only.aln"
           "bench/perf_guard/codecs/png_only.aln"
           "bench/perf_guard/codecs/gif_only.aln"
-          "bench/perf_guard/codecs/yuv_only.aln"))
+          "bench/perf_guard/codecs/yuv_only.aln"
+          "bench/aarch64/bench_mc_scaling.aln"
+          "bench/aarch64/bench_mc_acr.aln"
+          "bench/aarch64/mc_matrix.aln"
+          "bench/aarch64/validate_results_a64.aln"))
 
   ;; Default exact maximum growth overrides for all 11 Rule 2a non-waivable ceilings:
   ;; 5 isolated single-codec targets (+4096 B), 3 ext/ml C/CUDA/header LOC caps (+1),
@@ -561,7 +578,9 @@
   (def app-row-p ((id str)) -> bool
     (or (s/contains id ".app_") (s/contains id "browser_web") (s/contains id "alienpic")
         (s/contains id "media_os_a64") (s/contains id "media_decode_wasm32") (s/contains id "media_full_wasm32")
-        (s/contains id "codec_") (s/contains id "stage2") (s/starts-with id "size.compiler.")))
+        (s/contains id "codec_") (s/contains id "stage2")
+        (s/starts-with id "size.compiler.") (s/starts-with id "size.compiler_a64.")
+        (s/starts-with id "size.compiler_darwin_a64.")))
 
   ;; ===========================================================================
   ;; Exhaustive metric ID derivation (all-size-ids, all-host-ids, expected-metrics)
@@ -594,11 +613,54 @@
   (def repo-bloat-size-ids () -> (list str)
     (append (ext-component-ids) (lib-subsystem-ids)))
 
+  ;; Host-native compiler binary size metric stem ("compiler" on x86-64 Linux, "compiler_a64" on AArch64 Linux, "compiler_darwin_a64" on Apple Silicon Darwin).
+  (def compiler-size-key ((ht str)) -> str
+    (cond
+      ((equal ht "aarch64-linux") "compiler_a64")
+      ((equal ht "aarch64-apple-darwin") "compiler_darwin_a64")
+      (t "compiler")))
+
+  ;; Maps a registered Perf-Guard host profile string to its host target triple ("aarch64-linux", "aarch64-apple-darwin", or "x86-64-linux").
+  (def host-target-for-id ((host str)) -> str
+    (cond
+      ((s/starts-with host "aarch64 |") "aarch64-linux")
+      ((s/starts-with host "arm64 |") "aarch64-apple-darwin")
+      (t "x86-64-linux")))
+
+  ;; True when metric id is a host-native compiler binary size key belonging to a different host target than ht.
+  (def foreign-compiler-size-p ((id str) (ht str)) -> bool
+    (and (or (s/starts-with id "size.compiler.")
+             (s/starts-with id "size.compiler_a64.")
+             (s/starts-with id "size.compiler_darwin_a64."))
+         (not (s/starts-with id (cat "size." (compiler-size-key ht) ".")))))
+
+  ;; True when any entry in catalog xs matches tier mode sm and --only substring only.
+  (def- any-cat-selected-p ((xs (list any)) (sm str) (only str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (tier-on-p (at (car xs) 1) sm) (only-p only (at (car xs) 0))) t)
+      (t (any-cat-selected-p (cdr xs) sm only))))
+
+  ;; True when --only selects zero workloads on host target ht after applying host-specific filtering (e.g. Darwin omits Linux /proc/self rss-runs).
+  (def nothing-selected-for-p ((mode str) (sm str) (heavy bool) (only str) (ht str)) -> bool
+    (let ((is-darwin (equal ht "aarch64-apple-darwin")))
+      (and (not (equal only ""))
+           (not (any-cat-selected-p (compile-catalog) sm only))
+           (not (any-cat-selected-p (runtime-catalog) sm only))
+           (or is-darwin (not (any-cat-selected-p (rss-runs) sm only)))
+           (not (any-cat-selected-p (cachegrind-runs) sm only))
+           (not (any-cat-selected-p (devloop-runs) sm only))
+           (not (only-p only "leaf_cabi"))
+           (not (and (equal mode "full") heavy (only-p only "stage2_self"))))))
+
   ;; Every host-independent metric id in the catalog (sizes, sections, and zero-budget invariants).
   (def all-size-ids () -> (list str)
     (let* ((base (append (repo-bloat-size-ids)
                          (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
                                "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
+                               "size.compiler_a64.bytes" "size.compiler_a64.text" "size.compiler_a64.rodata"
+                               "size.compiler_a64.data" "size.compiler_a64.bss" "size.compiler_a64.dirty_pages"
+                               "size.compiler_darwin_a64.bytes"
                                "size.src.loc" "size.lib.loc" "size.rt_templates.bytes"
                                "size.alienpic_a64_aot.bytes" "size.app_alienpic_ambc.bytes"
                                "size.app_alienpic_wasm.bytes" "size.app_alienpic_swift.bytes" "size.app_alienpic_kotlin.bytes"
@@ -648,7 +710,7 @@
         (cg-run-ids (cdr cs) (append (list (cat "runtime." id ".cg_ir") (cat "runtime." id ".cg_d1m")) acc)))))
 
   ;; Expected metrics of runtime entries (PMU + wall/median + GC + emit size).
-  (def- expect-runs ((rs (list any)) (perf bool) (perf-full bool) (include-v2-gc bool) (acc (list str))) -> (list str)
+  (def- expect-runs ((rs (list any)) (perf bool) (perf-full bool) (include-gc bool) (acc (list str))) -> (list str)
     (if (null rs)
       acc
       (let* ((r (car rs))
@@ -664,12 +726,12 @@
                                   (cat base ".branches") (cat base ".branch_misses")) a1))
                    (perf (cons (cat base ".insns") a1))
                    (t a1)))
-             (a3 (if (member-str id (gc-runs))
+             (a3 (if (and include-gc (member-str id (gc-runs)))
                    (append (list (cat "mem." id ".alloc_bytes") (cat "mem." id ".gc_count")
                                  (cat "mem." id ".peak_live_bytes"))
                            a2)
                    a2)))
-        (expect-runs (cdr rs) perf perf-full include-v2-gc a3))))
+        (expect-runs (cdr rs) perf perf-full include-gc a3))))
 
   ;; Host-dependent leaf C-ABI metric ids.
   (def- leaf-metric-ids ((perf bool) (perf-full bool)) -> (list str)
@@ -709,14 +771,19 @@
 
   ;; Expected static size, format-section, gzip, RSS, and invariant metric ids for this run.
   (def- static-expected ((cfg any) (cids (list str))) -> (list str)
-    (let* ((base (append (repo-bloat-size-ids)
-                         (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
-                               "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
-                               "size.src.loc" "size.lib.loc" "size.rt_templates.bytes"
-                               "invariant.elf_wx_segments" "invariant.elf_exec_stack"
-                               "invariant.elf_dynamic" "invariant.elf_unreadable"
-                               "invariant.src_files_over_cap" "invariant.lib_files_over_cap"
-                               "invariant.tools_files_over_cap")))
+    (let* ((ht (if (stringp (get cfg "host-target")) (get cfg "host-target") "x86-64-linux"))
+           (ck (compiler-size-key ht))
+           (comp-bd (if (get cfg "is-darwin") nil
+                      (list (cat "size." ck ".text") (cat "size." ck ".rodata")
+                            (cat "size." ck ".data") (cat "size." ck ".bss") (cat "size." ck ".dirty_pages"))))
+           (base (append (repo-bloat-size-ids)
+                         (append comp-bd
+                                 (list (cat "size." ck ".bytes")
+                                       "size.src.loc" "size.lib.loc" "size.rt_templates.bytes"
+                                       "invariant.elf_wx_segments" "invariant.elf_exec_stack"
+                                       "invariant.elf_dynamic" "invariant.elf_unreadable"
+                                       "invariant.src_files_over_cap" "invariant.lib_files_over_cap"
+                                       "invariant.tools_files_over_cap"))))
            (s1 (size-matrix-ids (keep-strs (sized-outputs) cids nil) (list ".bytes") base))
            (s2 (size-matrix-ids (keep-strs (segment-outputs) cids nil)
                                 (list ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages") s1))
@@ -764,9 +831,9 @@
        (active-runs cfg (cdr rs) acc))
       (t (active-runs cfg (cdr rs) (cons (car rs) acc)))))
 
-  ;; Filters rss-runs to entries whose host binary is available in cfg and whose core count is satisfied.
+  ;; Filters rss-runs to entries whose host binary is available in cfg, /proc/self/status exists (Linux), and core count is satisfied.
   (def- active-rss-runs ((cfg any) (rs (list any)) (acc (list any))) -> (list any)
-    (if (null rs)
+    (if (or (null rs) (get cfg "is-darwin"))
       (reverse acc)
       (let* ((r (car rs))
              (bk (at r 2))
@@ -791,7 +858,7 @@
            (a1 (expect-pmu-ids cids "compile." ".wall_us" perf pfull a0))
            (a2 (if (get cfg "stage2") (expect-pmu-ids (list "stage2_self") "compile." ".wall_us" perf pfull a1) a1))
            (a3 (expect-pmu-ids dids "compile." ".wall_us" perf pfull a2))
-           (a4 (expect-runs (active-runs cfg (get cfg "runs") nil) perf pfull nil a3))
+           (a4 (expect-runs (active-runs cfg (get cfg "runs") nil) perf pfull (not (get cfg "is-darwin")) a3))
            (a5 (if (get cfg "leaf-bin") (append (leaf-metric-ids perf pfull) a4) a4))
            (rr (if (pairp (get cfg "rss-runs")) (active-rss-runs cfg (get cfg "rss-runs") nil) nil))
            (a6 (if (pairp rr) (rss-run-ids rr a5) a5)))

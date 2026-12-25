@@ -5,14 +5,15 @@
 ;;; pinned actor work queue with zero wave barriers, solo unpinned execution, clean env -i isolation,
 ;;; and leaf C-ABI absorption. Imports only standard libraries (sh, str) to avoid circular dependencies.
 (module perf_guard.measure
-  (export perf-ok-p valgrind-ok-p host-id host-id-from mem-available-kb combine-mem-headroom-kb cg-avail-from-pair cg-find-root-mount cg-walk-kb cg-lines-avail-kb cgroup-avail-from-text resolve-explicit-cpus
+  (export perf-ok-p valgrind-ok-p host-id host-id-from host-id-from-darwin host-target host-target-from mem-available-kb combine-mem-headroom-kb cg-avail-from-pair cg-find-root-mount cg-walk-kb cg-lines-avail-kb cgroup-avail-from-text resolve-explicit-cpus
           quiet-cpus select-quiet-cpus pick-cpus all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
-          parse-perf-v3 parse-perf parse-cachegrind perf-events-str perf-sample-ok-p insns-stable-p rss-spread-within-p parse-rss-kb
+          parse-perf-v3 parse-perf parse-cachegrind perf-events-str perf-sample-ok-p insns-stable-p rss-spread-within-p parse-rss-kb parse-rss-kb-for
           run-dynamic-pool run-solo-task can-backfill-builds-p band-cost split-rep-compiles
           solo-rss-compile-ids split-solo-rss-compiles solo-rss-rep-limit compile-out-path baseline-pc-lib-os-compat-p run-and-absorb-solo-rss
           stage2-out-path stage2-rep-count stage2-pin-ready-p stage2-task-spec path-absent-p clean-stage2-files
           canonical-awfy-files bisect-stage-awfy bisect-stage-file remap-awfy-path remap-awfy-args remap-mini-path absorb-stage2-reps
-          stage2-use-3core-p stage2-needs-solo-confirm-p run-stage2-solo run-stage2-phase run-cachegrind-tasks result-field verified-p gc-field gc-lines
+          stage2-use-3core-p stage2-needs-solo-confirm-p run-stage2-solo run-stage2-phase run-cachegrind-tasks result-field verified-p gc-field gc-peak-live gc-lines
+          find-objdump-for
           scan-uint scan-digits secs-to-us tail-text cold-env single-compile-env par-compile-env warm-env clean-env-argv compile-env-argv
           build-rss-helper sort-desc add-sample add-err perf-file ns-file rss-file rss-ok-p absorb-leaf-v3)
   (import sh :as sh)
@@ -62,9 +63,11 @@
   (def add-err ((st any) (msg str)) -> any (put st "errors" (cons msg (get st "errors"))))
   ;; Last line starting with "RESULT " (or "" if none), preventing diagnostics from forging fields.
   (def- result-line ((ls (list str)) (acc str)) -> str (if (null ls) acc (result-line (cdr ls) (if (s/starts-with (car ls) "RESULT ") (car ls) acc))))
-  ;; First position of needle at or after i that starts out or follows a space or newline, or -1.
+  ;; First position of needle at or after i that starts out or follows a space, tab, newline, or carriage return, or -1.
   (def- field-pos ((out str) (needle str) (i i64)) -> i64 (let ((p (string-find out needle i))) (cond ((fx< p 0) -1)
-        ((or (fx= p 0) (fx= (at out (fx- p 1)) 32) (fx= (at out (fx- p 1)) 10)) p) (t (field-pos out needle (fx+ p 1))))))
+        ((or (fx= p 0) (fx= (at out (fx- p 1)) 32) (fx= (at out (fx- p 1)) 9)
+             (fx= (at out (fx- p 1)) 10) (fx= (at out (fx- p 1)) 13)) p)
+        (t (field-pos out needle (fx+ p 1))))))
   ;; Counts occurrences of needle in t0 at or after i.
   (def- count-sub ((t0 str) (needle str) (i i64) (acc i64)) -> i64 (let ((p (string-find t0 needle i)))
       (if (fx< p 0) acc (count-sub t0 needle (fx+ p 1) (fx+ acc 1)))))
@@ -78,10 +81,19 @@
   ;; Collects lines starting with "GC_COLLECTIONS=" from ls in order.
   (def gc-lines ((ls (list str)) (acc (list str))) -> (list str) (cond ((null ls) (reverse acc))
       ((s/starts-with (car ls) "GC_COLLECTIONS=") (gc-lines (cdr ls) (cons (car ls) acc))) (t (gc-lines (cdr ls) acc))))
-  ;; Extracts unique integer field key=<digits> from one ALIEN_GC_STATS line, or -1 if absent or duplicated.
+  ;; Extracts unique integer field key=<digits> from one ALIEN_GC_STATS line, or -1 if absent, malformed, or duplicated.
   (def gc-field ((ln str) (key str)) -> i64 (let* ((needle (cat key "=")) (p (field-pos ln needle 0))) (if (or (fx< p 0) (fx>= (field-pos ln needle (fx+ p 1)) 0)) -1
-        (let ((a (scan-digits ln (fx+ p (len needle)) 0 0))) (if (and (fx> (at a 2) 0) (fx<= (at a 2) 15) (or (fx= (at a 1) (len ln)) (fx= (at ln (at a 1)) 32)))
+        (let ((a (scan-digits ln (fx+ p (len needle)) 0 0)))
+          (if (and (fx> (at a 2) 0) (fx<= (at a 2) 15)
+                   (or (fx= (at a 1) (len ln)) (fx= (at ln (at a 1)) 32)
+                       (fx= (at ln (at a 1)) 9) (fx= (at ln (at a 1)) 13)))
             (at a 0) -1)))))
+  ;; Extracts peak live bytes from one ALIEN_GC_STATS line: uses PEAK_LIVE when present (failing closed on malformed or duplicated PEAK_LIVE without fallback), and falls back to TRUE_PEAK_LIVE only on AArch64 hosts when PEAK_LIVE= is genuinely absent.
+  (def gc-peak-live ((ln str) (ht str)) -> i64
+    (cond
+      ((fx>= (field-pos ln "PEAK_LIVE=" 0) 0) (gc-field ln "PEAK_LIVE"))
+      ((or (equal ht "aarch64-linux") (equal ht "aarch64-apple-darwin")) (gc-field ln "TRUE_PEAK_LIVE"))
+      (t -1)))
   ;; ===========================================================================
   ;; Multi-Counter PMU and Cachegrind Parsing
   ;; ===========================================================================
@@ -169,9 +181,60 @@
         (let* ((model (proc-field ls "model name")) (flags (s/split-ws (proc-field ls "flags"))) (want (list "avx2" "avx512f" "avx512vl" "bmi2" "sha_ni" "vaes"
                            "fma" "pclmulqdq" "vpclmulqdq" "aes" "ssse3" "sse4_2"))) (cat arch " | " (if (equal model "") "unknown-cpu" model) " | "
                (s/join-nonempty (feature-subset want flags nil) ","))))))
-  ;; Host profile identifier built from arch, CPU model/implementer+part, and ISA features; never a hostname.
-  (def host-id () -> str (!io !fs-ro !exec !try) (let* ((u (sh/exec-cmd (list "uname" "-m") "")) (arch (if (fx= (at u 0) 0) (s/trim (at u 1)) "unknown"))
-           (info (read-file-or-empty "/proc/cpuinfo"))) (host-id-from arch info)))
+  ;; Pure host-target classifier from uname -m and uname -s.
+  (def host-target-from ((arch str) (os str)) -> str
+    (cond ((and (or (equal arch "aarch64") (equal arch "arm64")) (equal os "Darwin")) "aarch64-apple-darwin")
+          ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+          (t "x86-64-linux")))
+  ;; Native Alien compiler target triple for this host.
+  (def host-target () -> str (!io !fs-ro !exec !try)
+    (let* ((um (sh/exec-cmd (list "uname" "-m") "")) (arch (if (fx= (at um 0) 0) (s/trim (at um 1)) "unknown"))
+           (us (sh/exec-cmd (list "uname" "-s") "")) (os (if (fx= (at us 0) 0) (s/trim (at us 1)) "Linux")))
+      (host-target-from arch os)))
+  ;; Resolves objdump binary for host target ht: on x86-64-linux returns any present executable path verbatim (so a broken objdump fails closed with exit 2); on non-x86-64 hosts probes `objdump -i` for x86-64 disassembly support and returns nil when unsupported.
+  (def find-objdump-for ((ht str) (b any)) -> any (!io !fs-ro !exec !try)
+    (cond
+      ((not (stringp b)) nil)
+      ((equal ht "x86-64-linux") b)
+      (t (let ((r (sh/exec-cmd (list b "-i") "")))
+           (if (and (fx= (at r 0) 0)
+                    (or (s/contains (at r 1) "i386:x86-64") (s/contains (at r 1) "elf64-x86-64")))
+             b nil)))))
+  ;; Pure Darwin host-id formatter from uname -m, sysctl brand string, and ARM64 feature tokens (never includes hostnames).
+  (def host-id-from-darwin ((arch str) (brand str) (feats (list str))) -> str
+    (let* ((b (s/trim brand)) (model (if (equal b "") "unknown-cpu" b))
+           (want (if (or (equal arch "aarch64") (equal arch "arm64"))
+                   (list "asimd" "aes" "pmull" "sha2" "crc32" "asimddp" "i8mm" "sve")
+                   (list "avx2" "avx512f" "avx512vl" "bmi2" "sha_ni" "vaes" "fma" "pclmulqdq" "vpclmulqdq" "aes" "ssse3" "sse4_2"))))
+      (cat arch " | " model " | " (s/join-nonempty (feature-subset want feats nil) ","))))
+  ;; Reads a single Darwin sysctl value, returning "" on failure (uses /usr/sbin/sysctl when present).
+  (def- sysctl-val ((key str)) -> str (!io !fs-ro !exec !try)
+    (let* ((bin (if (sh/exec-p "/usr/sbin/sysctl") "/usr/sbin/sysctl" "sysctl"))
+           (r (sh/exec-cmd (list bin "-n" key) "")))
+      (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+  ;; Collects ARM64 feature tokens whose Darwin hw.optional.* sysctl reports "1".
+  (def- darwin-arm-feats ((pairs (list any)) (acc (list str))) -> (list str) (!io !fs-ro !exec !try)
+    (if (null pairs) (reverse acc)
+      (let* ((p (car pairs)) (v (sysctl-val (car p))))
+        (darwin-arm-feats (cdr pairs) (if (equal v "1") (cons (cdr p) acc) acc)))))
+  ;; Host profile identifier built from arch, CPU model/implementer+part (or Darwin sysctl), and ISA features; never a hostname.
+  (def host-id () -> str (!io !fs-ro !exec !try)
+    (let* ((u (sh/exec-cmd (list "uname" "-m") "")) (arch (if (fx= (at u 0) 0) (s/trim (at u 1)) "unknown"))
+           (info (read-file-or-empty "/proc/cpuinfo")))
+      (if (and (equal info "") (or (equal arch "aarch64") (equal arch "arm64")))
+        (let* ((us (sh/exec-cmd (list "uname" "-s") "")) (os (if (fx= (at us 0) 0) (s/trim (at us 1)) "")))
+          (if (equal os "Darwin")
+            (let* ((brand (sysctl-val "machdep.cpu.brand_string"))
+                   (feats (darwin-arm-feats (list (cons "hw.optional.neon" "asimd")
+                                                  (cons "hw.optional.arm.FEAT_AES" "aes")
+                                                  (cons "hw.optional.arm.FEAT_PMULL" "pmull")
+                                                  (cons "hw.optional.arm.FEAT_SHA256" "sha2")
+                                                  (cons "hw.optional.armv8_crc32" "crc32")
+                                                  (cons "hw.optional.arm.FEAT_DotProd" "asimddp")
+                                                  (cons "hw.optional.arm.FEAT_I8MM" "i8mm")) nil)))
+              (host-id-from-darwin arch brand feats))
+            (host-id-from arch info)))
+        (host-id-from arch info))))
   ;; SMT siblings of cpu from sysfs topology, falling back to (list cpu) when absent.
   (def- siblings ((cpu i64)) -> (list i64) (!fs-ro !try) (let ((f (cat "/sys/devices/system/cpu/cpu" (str cpu) "/topology/thread_siblings_list")))
       (if (sh/file-p f) (parse-cpu-list (read-file f)) (list cpu))))
@@ -239,9 +302,16 @@
   ;; Moves CPU 0 to the tail of xs so non-zero physical cores are preferred while still usable as a 4th core.
   (def- cpu0-last ((xs (list i64)) (non0 (list i64)) (has0 bool)) -> (list i64) (cond ((null xs) (if has0 (append (reverse non0) (list 0)) (reverse non0)))
       ((fx= (car xs) 0) (cpu0-last (cdr xs) non0 t)) (t (cpu0-last (cdr xs) (cons (car xs) non0) has0))))
-  ;; Returns all allowed distinct physical cores (non-zero cores first, CPU 0 last if present).
-  (def all-phys-cpus () -> (list i64) (!fs-ro !try) (let* ((st (read-file-or-empty "/proc/self/status")) (ln (proc-field (s/split-lines st) "Cpus_allowed_list"))
-           (al (parse-cpu-list ln))) (one-per-core (cpu0-last al nil nil) nil nil)))
+  ;; Builds (0 1 ... n-1) for synthetic Darwin physical-CPU lists when /proc/self/status is absent.
+  (def- iota-cpus ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (iota-cpus (fx+ i 1) n (cons i acc))))
+  ;; Returns all allowed distinct physical cores (non-zero cores first, CPU 0 last if present; Darwin falls back to sysctl hw.physicalcpu).
+  (def all-phys-cpus () -> (list i64) (!io !fs-ro !exec !try)
+    (let* ((st (read-file-or-empty "/proc/self/status")) (ln (proc-field (s/split-lines st) "Cpus_allowed_list"))
+           (al (parse-cpu-list ln)))
+      (if (pairp al) (one-per-core (cpu0-last al nil nil) nil nil)
+        (let* ((v (sysctl-val "hw.physicalcpu")) (u (scan-uint v 0 0 0)) (n (if (and (fx> (at u 2) 0) (fx= (at u 1) (len v))) (at u 0) 0)))
+          (if (and (fx> n 0) (fx<= n 256)) (iota-cpus 0 n nil) nil)))))
   ;; Safely tests path existence under xa-try: returns 'yes, 'no, or 'err (never aborts on EACCES).
   (def- safe-exists-p ((path str)) -> any (!fs-ro !try) (let ((tr (xa-try (lambda () -> bool (sh/exists-p path)))))
       (if (eq (at tr 0) 'ok) (if (at tr 1) 'yes 'no) 'err)))
@@ -396,8 +466,8 @@
   (def ns-file ((cfg any) (id str)) -> str (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".ns"))
   ;; Path of the peak-RSS file written by maxrss for task id inside cfg's work directory.
   (def rss-file ((cfg any) (id str)) -> str (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".rss"))
-  ;; Shell timing shim writing elapsed nanoseconds to $0 while preserving the child exit status.
-  (def- time-shim () -> str "s=$(date +%s%N); \"$@\"; r=$?; e=$(date +%s%N); case \"$s$e\" in *[!0-9]*) ;; *) echo $((e - s)) > \"$0\";; esac; exit $r")
+  ;; Shell timing shim writing elapsed nanoseconds to $0 while preserving the child exit status (falls back to perl Time::HiRes on BSD/Darwin where date +%s%N is unsupported).
+  (def- time-shim () -> str "s=$(date +%s%N); case \"$s\" in ''|*[!0-9]*) s=$(perl -MTime::HiRes=time -e 'printf \"%d\", time()*1e9' 2>/dev/null); \"$@\"; r=$?; e=$(perl -MTime::HiRes=time -e 'printf \"%d\", time()*1e9' 2>/dev/null);; *) \"$@\"; r=$?; e=$(date +%s%N);; esac; case \"$s$e\" in ''|*[!0-9]*) ;; *) echo $((e - s)) > \"$0\";; esac; exit $r")
   ;; Shell chdir trampoline entering $1 safely before execing the wrapped command.
   (def- cd-shim () -> str "case \"$1\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$1\";; esac && shift && exec \"$@\"")
   ;; ===========================================================================
@@ -434,6 +504,10 @@
   ;; Strict whole-string plain-decimal positive KiB parser for maxrss output (rejects commas, trailing junk, and out-of-range values > 2^40 KiB = 1 PiB so downstream spread arithmetic can never overflow 61-bit fixnums).
   (def parse-rss-kb ((raw str)) -> i64 (let* ((t0 (s/trim raw)) (u (scan-digits t0 0 0 0)))
       (if (and (fx> (at u 2) 0) (fx= (at u 1) (len t0)) (fx> (at u 0) 0) (fx<= (at u 0) 1099511627776)) (at u 0) -1)))
+  ;; OS-aware peak-RSS parser: Linux wait4 ru_maxrss is KiB; Darwin wait4 ru_maxrss is bytes (convert to KiB, ceil >= 1).
+  (def parse-rss-kb-for ((raw str) (is-darwin bool)) -> i64
+    (let ((v (parse-rss-kb raw)))
+      (cond ((fx<= v 0) -1) (is-darwin (let ((kb (fx/ (fx+ v 1023) 1024))) (if (fx> kb 0) kb 1))) (t v))))
   ;; True when parsed perf-v3 vector p has complete valid counters for cfg (insns > 0, plus cycles/branches > 0 and branch-misses >= 0 when perf-full is active). Shared by stage2 early-stop and absorb-pmu.
   (def perf-sample-ok-p ((cfg any) (p (vec any))) -> bool (and (fx> (at p 0) 0) (or (not (get cfg "perf-full"))
              (and (fx> (at p 1) 0) (fx> (at p 2) 0) (fx>= (at p 3) 0)))))
@@ -541,12 +615,12 @@
                         (add-sample (add-sample (add-sample s1 (cat pfx ".cycles") (if (fx> (at pp 1) 0) (at pp 1) -1))
                                                 (cat pfx ".branches") (if (fx> (at pp 2) 0) (at pp 2) -1)) (cat pfx ".branch_misses") (at pp 3)) s1))
                   (st2 (put st1 "samples" (add-sample s2 (cat pfx ".wall_us") us))))
-             (if (rss-ok-p cfg) (let ((kb (parse-rss-kb (read-file-or-empty (rss-file cfg tid))))) (if (fx> kb 0)
+             (if (rss-ok-p cfg) (let ((kb (parse-rss-kb-for (read-file-or-empty (rss-file cfg tid)) (get cfg "is-darwin")))) (if (fx> kb 0)
                    (vec (put st2 "samples" (add-sample (get st2 "samples") (cat "mem." id ".max_rss_kb") kb)) (equal pmu-err ""))
                    (vec (add-err st2 (cat "mem." id ": no peak RSS recorded")) nil))) (vec st2 (equal pmu-err ""))))))))
-  ;; Runs repetitions rep..end-rep of one solo RSS compile strictly 1-at-a-time pinned on one quiet physical core. Fails closed if maxrss is active without CPU pinning; catches execution throws via xa-try; stops immediately in O(1) after any repetition that fails validation (rc!=0, empty output, bad RSS/PMU, SHA mismatch).
+  ;; Runs repetitions rep..end-rep of one solo RSS compile strictly 1-at-a-time pinned on one quiet physical core (Darwin runs solo unpinned since macOS has no taskset). Fails closed on Linux if maxrss is active without CPU pinning; catches execution throws via xa-try; stops immediately in O(1) after any repetition that fails validation (rc!=0, empty output, bad RSS/PMU, SHA mismatch).
   (def- run-solo-rss-one ((cfg any) (st any) (c (vec any)) (rep i64) (end-rep i64)) -> any (!io !fs-ro !exec !try)
-    (cond ((fx> rep end-rep) st) ((and (rss-ok-p cfg) (not (stage2-pin-ready-p cfg)))
+    (cond ((fx> rep end-rep) st) ((and (rss-ok-p cfg) (not (get cfg "is-darwin")) (not (stage2-pin-ready-p cfg)))
        (add-err st (cat "solo RSS " (at c 0) ": requires taskset and an allowed physical CPU for pinned solo measurement")))
       (t (let* ((id (at c 0)) (tid (cat "c:" id ":" (str rep))) (out (solo-compile-out cfg c rep))
                 (tk (vec 1 tid (solo-compile-argv cfg c out) (single-compile-env) (get cfg "root") t t
