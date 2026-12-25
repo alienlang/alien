@@ -19,6 +19,7 @@
     dw-q3-dense-bounds
     dw-q3-chunk-count
     dw-q3-dense-range
+    dw-q3-dense-pos-group
     dw-q3-fused-topn
     dw-q3-ht-range
     dw-q3-ht-lanes
@@ -49,32 +50,12 @@
   ;; Largest power of two <= n (clamped >= 1).
   (def dw-prev-pow2 ((n i64)) -> i64 (if (fx<= n 1) 1 (prev-pow2-loop n 1)))
 
-  ;; Compute nursery-safe max open-addressed hash table slots (each slot ~25 B: key+cnt+sum+used).
-  (def- nursery-max-slots ((budget i64)) -> i64
-    (let* ((raw (fx/ budget 128)) (p2 (dw-prev-pow2 raw))) (cond ((fx< p2 64) 64) ((fx> p2 65536) 65536) (t p2))))
-
-  ;; Compute nursery-safe scatter fanout F and buf_rows strictly satisfying (F + F*buf*2)*8 <= budget/4!
-  (def- nursery-scatter-params ((budget i64)) -> (pair i64 i64)
-    (let ((qtr-words (fx/ budget 32)))
-      (cond
-        ((fx<= qtr-words 1032) (cons 4 32))
-        ((fx<= qtr-words 4112) (cons 8 64))
-        ((fx<= qtr-words 16416) (cons 16 128))
-        (t (cons 32 128)))))
-
   ;; == 1b. Shared Cold Non-Acyclic Error & Opaque Return Helpers (0 __ipa_ret Clones) ==
 
-  ;; Non-acyclic, ret-sroa-opaque InvalidArg error Result builder.
-  (def- (ea-err-arg a) ((msg str)) -> (res/Result a s/DwErr)
-    (cond ((fx< (len msg) 0) (at (vec (res/Err (s/DwErrInvalidArg msg))) 0))
-          ((fx< (len msg) -1) (ea-err-arg msg))
-          (t (res/Err (s/DwErrInvalidArg msg)))))
-
-  ;; Non-acyclic, ret-sroa-opaque TypeError error Result builder.
-  (def- (ea-err-ty a) ((msg str)) -> (res/Result a s/DwErr)
-    (cond ((fx< (len msg) 0) (at (vec (res/Err (s/DwErrTypeError msg))) 0))
-          ((fx< (len msg) -1) (ea-err-ty msg))
-          (t (res/Err (s/DwErrTypeError msg)))))
+  ;; Non-acyclic, ret-sroa-opaque error Result builder (kind: 0=InvalidArg, 1=TypeError).
+  (def- (ea-err a) ((kind i64) (msg str)) -> (res/Result a s/DwErr)
+    (let ((e (if (fx= kind 0) (s/DwErrInvalidArg msg) (s/DwErrTypeError msg))))
+      (cond ((fx< (len msg) 0) (at (vec (res/Err e)) 0)) ((fx< (len msg) -1) (ea-err kind msg)) (t (res/Err e)))))
 
   ;; Non-acyclic, ret-sroa-opaque pair builder guarded by impossible (fx< (len s) 0).
   (def- (ea-pair a b) ((x a) (y b) (s str)) -> (pair a b)
@@ -163,10 +144,6 @@
                          (cnt i64) (sn s/SafeNeumaier) (sum-q i64) (tnm str)) -> (tuple i64 s/SafeNeumaier i64)
     (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm i n t0 t1 reg-v min-amt cnt sn sum-q tnm))
 
-  ;; True when a float stripe zone map proves 0 NULLs and 0 NaNs (so IEEE f64> matches total order for non-zero min-amt!).
-  (def- q1-zone-no-nan ((zm c/DwZoneMap)) -> bool
-    (match zm ((c/FltZone _ _ _ nl nan-c _) (and (fx= nl 0) (fx= nan-c 0))) (_ nil)))
-
   ;; Bundled Q1 chunk evaluation config (zero i64/f64 ABI params on dw-q1-eval-chunk -> avoids 3x __fx/_f64 cloning!).
   (struct Q1Cfg (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64) (fast-min bool) (tnm str))
 
@@ -196,33 +173,30 @@
         (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
           (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm 0 nr t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0 tnm)))))
 
-  ;; Fold chunks [ci..nc) of one surviving stripe for Q1 in ascending order.
-  (def- q1-chunks-loop ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (interior bool) (no-nan bool)
-                        (cfg Q1Cfg) (cnt i64) (sn s/SafeNeumaier) (sq i64)) -> (tuple i64 s/SafeNeumaier i64)
+  ;; Iterate stripes [si..ns) and chunks [ci..nc) with zone-map pruning & full-inclusion for Q1 (non-inlined -> no __fx dup!).
+  (def- q1-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                         (interior bool) (no-nan bool) (cfg Q1Cfg) (cnt i64) (sn s/SafeNeumaier) (sq i64)) -> (tuple i64 f64 i64)
     (let ((tnm (q1cfg-tnm cfg)))
-      (if (fx>= ci nc)
-        (ea-tup3 cnt sn sq tnm)
-        (let* ((r (dw-q1-eval-chunk (pvec-ref chs ci) interior no-nan cfg)) (cc (vec-ref r 0)))
-          (q1-chunks-loop chs (fx+ ci 1) nc interior no-nan cfg
-                          (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge-ni sn (vec-ref r 1) tnm) sn) (fx+ sq (vec-ref r 2)))))))
-
-  ;; Iterate stripes [si..ns) with zone-map pruning & full-inclusion detection for Q1.
-  (def- q1-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (cfg Q1Cfg)
-                         (cnt i64) (sn s/SafeNeumaier) (sq i64)) -> (tuple i64 f64 i64)
-    (let ((tnm (q1cfg-tnm cfg)))
-      (if (fx>= si ns)
-        (let ((fv (s/dw-sn-finalize sn))) (ea-tup3 cnt (if (null fv) 0.0 fv) sq tnm))
-        (let* ((st (pvec-ref stripes si)) (zms (c/dwstripe-zones st))
-               (zt (pvec-ref zms (q1cfg-ts-c cfg))) (za (pvec-ref zms (q1cfg-amt-c cfg)))
-               (keep (and (c/dw-zone-may-match zt (c/ZmBetween) (s/DwValI64 (q1cfg-t0 cfg)) (s/DwValI64 (q1cfg-t1 cfg)))
-                          (c/dw-zone-may-match (pvec-ref zms (q1cfg-reg-c cfg)) (c/ZmEq) (s/DwValI32 (q1cfg-reg-v cfg)) (s/DwValNull))
-                          (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 (q1cfg-min-amt cfg)) (s/DwValNull)))))
-          (if keep
-            (let ((r (q1-chunks-loop (c/dwstripe-chunks st) 0 (pvec-len (c/dwstripe-chunks st))
-                                     (q9-zone-in-range zt (q1cfg-t0 cfg) (q1cfg-t1 cfg)) (q1-zone-no-nan za)
-                                     cfg cnt sn sq)))
-              (q1-stripes-loop stripes (fx+ si 1) ns cfg (vec-ref r 0) (vec-ref r 1) (vec-ref r 2)))
-            (q1-stripes-loop stripes (fx+ si 1) ns cfg cnt sn sq))))))
+      (cond
+        ((fx< si -1) (q1-stripes-loop stripes si ns chs ci nc interior no-nan cfg cnt sn sq))
+        ((fx< ci nc)
+         (let* ((r (dw-q1-eval-chunk (pvec-ref chs ci) interior no-nan cfg)) (cc (vec-ref r 0)))
+           (q1-stripes-loop stripes si ns chs (fx+ ci 1) nc interior no-nan cfg
+                            (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge-ni sn (vec-ref r 1) tnm) sn) (fx+ sq (vec-ref r 2)))))
+        ((fx>= si ns)
+         (let ((fv (s/dw-sn-finalize sn))) (ea-tup3 cnt (if (null fv) 0.0 fv) sq tnm)))
+        (t
+         (let* ((st (pvec-ref stripes si)) (zms (c/dwstripe-zones st))
+                (zt (pvec-ref zms (q1cfg-ts-c cfg))) (za (pvec-ref zms (q1cfg-amt-c cfg)))
+                (keep (and (c/dw-zone-may-match zt (c/ZmBetween) (s/DwValI64 (q1cfg-t0 cfg)) (s/DwValI64 (q1cfg-t1 cfg)))
+                           (c/dw-zone-may-match (pvec-ref zms (q1cfg-reg-c cfg)) (c/ZmEq) (s/DwValI32 (q1cfg-reg-v cfg)) (s/DwValNull))
+                           (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 (q1cfg-min-amt cfg)) (s/DwValNull)))))
+           (if keep
+             (let ((chs1 (c/dwstripe-chunks st))
+                   (nn (match za ((c/FltZone _ _ _ nl nan-c _) (and (fx= nl 0) (fx= nan-c 0))) (_ nil))))
+               (q1-stripes-loop stripes (fx+ si 1) ns chs1 0 (pvec-len chs1)
+                                (q9-zone-in-range zt (q1cfg-t0 cfg) (q1cfg-t1 cfg)) nn cfg cnt sn sq))
+             (q1-stripes-loop stripes (fx+ si 1) ns chs 0 0 nil nil cfg cnt sn sq)))))))
 
   ;; Execute Q1 vectorized filtered global aggregation returning (count, sum_amount, sum_qty).
   (def dw-exec-q1-vectorized ((tbl c/DwTable) (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
@@ -230,17 +204,13 @@
     (let* ((stripes (c/dwtable-stripes tbl))
            (fast-min (and (f64= (f64- min-amt min-amt) 0.0) (not (f64= min-amt 0.0))))
            (cfg (make-q1cfg ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min (s/dwschema-name (c/dwtable-schema tbl)))))
-      (q1-stripes-loop stripes 0 (pvec-len stripes) cfg 0 (s/dw-sn-zero) 0)))
+      (q1-stripes-loop stripes 0 (pvec-len stripes) (pvec-empty) 0 0 nil nil cfg 0 (s/dw-sn-zero) 0)))
 
   ;; == 3. DirectArray Low-Card Group-By (Q2, Q5, Q9 -- Fresh Nursery Per Chunk) ==
 
   ;; @opt-hot Merge two i64-vec accumulators into a fresh young vector (promotion-safe!).
   (def- merge-i64-vec-loop ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n) out (merge-i64-vec-loop a b (i64-vec-set out i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) (fx+ i 1) n)))
-
-  ;; Merge two f64-vec accumulators into a fresh young vector.
-  (def- merge-f64-vec-rev ((a f64-vec) (b f64-vec) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (merge-f64-vec-rev a b (fx- i 1) (cons (f64+ (f64-vec-ref a i) (f64-vec-ref b i)) acc))))
 
   ;; @opt-hot Inner zero-alloc DirectArray loop over one chunk for Q2 honoring validity bitmaps!
   (def- q2-chunk-loop ((kv i32-vec) (k-bm (? i64-vec)) (av f64-vec) (a-bm (? i64-vec))
@@ -258,50 +228,38 @@
                   ((sums1 !f64-vec) (f64-vec-set sums g (f64+ (f64-vec-ref sums g) a-add))))
              (q2-chunk-loop kv k-bm av a-bm (fx+ i 1) n cap cnts1 sums1)))))))
 
-  ;; Fold chunks [ci..nc) for Q2 using fresh young per-chunk DirectArrays (strictly ChunkI32 + ChunkF64!).
-  (def- q2-chunks-loop ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (key-c i64) (amt-c i64) (cap i64)
-                        (tc i64-vec) (ts f64-vec)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
-    (if (fx>= ci nc)
-      (res/Ok (vec tc ts))
-      (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch)) (kcol (pvec-ref cols key-c))
-             (acol (pvec-ref cols amt-c)))
-        (match kcol
-          ((c/ChunkI32 kv k-bm)
-           (match acol
-             ((c/ChunkF64 av a-bm)
-              (let* (((lc !i64-vec) (i64-vec-make cap 0)) ((ls !f64-vec) (s/dw-make-f64-vec-mut cap 0.0))
-                     (r (q2-chunk-loop kv k-bm av a-bm 0 (c/dwchunk-rows ch) cap lc ls)))
-                (if (not (vec-ref r 2))
-                  (res/Err (s/DwErrInvalidArg "DirectArray key out of range"))
-                  (q2-chunks-loop chs (fx+ ci 1) nc key-c amt-c cap
-                                  (merge-i64-vec-loop tc (vec-ref r 0) (i64-vec-make cap 0) 0 cap)
-                                  (f64-vec-from-list (merge-f64-vec-rev ts (vec-ref r 1) (fx- cap 1) nil))))))
-             (_ (res/Err (s/DwErrTypeError "dw-exec-q2-direct-i32 requires ChunkF64 amount column")))))
-          (_ (res/Err (s/DwErrTypeError "dw-exec-q2-direct-i32 requires ChunkI32 key column (use Q5 remap for ChunkStrDict)")))))))
-
-  ;; Fold stripes [si..ns) for Q2.
-  (def- q2-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (amt-c i64) (cap i64)
-                         (tc i64-vec) (ts f64-vec)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
-    (if (fx>= si ns)
-      (res/Ok (vec tc ts))
-      (let ((chs (c/dwstripe-chunks (pvec-ref stripes si))))
-        (match (q2-chunks-loop chs 0 (pvec-len chs) key-c amt-c cap tc ts)
-          ((res/Err e) (res/Err e))
-          ((res/Ok r) (q2-stripes-loop stripes (fx+ si 1) ns key-c amt-c cap (vec-ref r 0) (vec-ref r 1)))))))
+  ;; Fold stripes [si..ns) and chunks [ci..nc) for Q2 using fresh young per-chunk DirectArrays.
+  (def- q2-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                         (key-c i64) (amt-c i64) (cap i64) (tc i64-vec) (ts f64-vec)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
+    (cond
+      ((fx< ci nc)
+       (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch)))
+         (match (pvec-ref cols key-c)
+           ((c/ChunkI32 kv k-bm)
+            (match (pvec-ref cols amt-c)
+              ((c/ChunkF64 av a-bm)
+               (let ((r (q2-chunk-loop kv k-bm av a-bm 0 (c/dwchunk-rows ch) cap (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0))))
+                 (if (not (vec-ref r 2))
+                   (res/Err (s/DwErrInvalidArg "DirectArray key out of range"))
+                   (q2-stripes-loop stripes si ns chs (fx+ ci 1) nc key-c amt-c cap
+                                    (merge-i64-vec-loop tc (vec-ref r 0) (i64-vec-make cap 0) 0 cap)
+                                    (q3-add-slice (q3-copy-at (s/dw-make-f64-vec-mut cap 0.0) 0 ts 0 cap) (vec-ref r 1) 0 0 cap)))))
+              (_ (res/Err (s/DwErrTypeError "dw-exec-q2-direct-i32 requires ChunkF64 amount column")))))
+           (_ (res/Err (s/DwErrTypeError "dw-exec-q2-direct-i32 requires ChunkI32 key column (use Q5 remap for ChunkStrDict)"))))))
+      ((fx>= si ns) (res/Ok (vec tc ts)))
+      (t (let ((chs1 (c/dwstripe-chunks (pvec-ref stripes si))))
+           (q2-stripes-loop stripes (fx+ si 1) ns chs1 0 (pvec-len chs1) key-c amt-c cap tc ts)))))
 
   ;; Execute Q2 low-card DirectArray group-by (GROUP BY i32-key -> COUNT, SUM(f64)), capping cap <= 4096.
-  (def dw-exec-q2-direct-i32 ((tbl c/DwTable) (key-c i64) (amt-c i64) (cap i64))
-                             -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
-    (if (or (fx<= cap 0) (fx> cap 4096))
-      (res/Err (s/DwErrInvalidArg "DirectArray cap must be in 1..4096"))
+  (def dw-exec-q2-direct-i32 ((tbl c/DwTable) (key-c i64) (amt-c i64) (cap i64)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
+    (if (or (fx<= cap 0) (fx> cap 4096)) (res/Err (s/DwErrInvalidArg "DirectArray cap must be in 1..4096"))
       (let ((stripes (c/dwtable-stripes tbl)))
-        (q2-stripes-loop stripes 0 (pvec-len stripes) key-c amt-c cap
+        (q2-stripes-loop stripes 0 (pvec-len stripes) (pvec-empty) 0 0 key-c amt-c cap
                          (i64-vec-make cap 0) (s/dw-make-f64-vec cap 0.0)))))
 
-  ;; Build dictionary-code boolean LUT for prefix matching on ChunkStrDict (0 PWF fallbacks!).
+  ;; Build dictionary-code boolean LUT list for prefix matching on ChunkStrDict (0 PWF fallbacks!).
   (def- dict-pfx-lut-rev ((dict (pvec str)) (pfx str) (i i64) (acc (list i64))) -> (list i64)
     (if (fx< i 0) acc (dict-pfx-lut-rev dict pfx (fx- i 1) (cons (if (s/dw-str-starts-with (pvec-ref dict i) pfx) 1 0) acc))))
-  (def- dict-pfx-lut-loop ((dict (pvec str)) (pfx str) (n i64)) -> u8-vec (u8-vec-from-list (dict-pfx-lut-rev dict pfx (fx- n 1) nil)))
 
   ;; Build local-code -> canonical global-dict-id remap table for cross-stripe ChunkStrDict GROUP BY (0 PWF fallbacks!).
   (def- dict-remap-loop ((dict (pvec str)) (i i64) (n i64) (rm-rev (list i64))
@@ -328,23 +286,12 @@
           ((fx= st 1) (if (fx= v 1) (dict-lut-range lut (fx+ i 1) n 1 lo i) (dict-lut-range lut (fx+ i 1) n 2 lo hi)))
           (t (if (fx= v 1) (vec 0 -1 nil) (dict-lut-range lut (fx+ i 1) n 2 lo hi)))))))
 
-  ;; Verify all nb full 8-byte words of AVX2 mask are 0xFF and any trailing bytes/bits match 1s (32 cycles for 2048 rows!).
-  (def- mask-all-ones-u64? ((m u8-vec) (off i64) (end8 i64)) -> bool
+  ;; Verify full 8-byte words then trailing bytes [off..full-b) of an AVX2 mask are all 0xFF (32 cycles for 2048 rows!).
+  (def- mask-all-ones-lp ((m u8-vec) (off i64) (full-b i64)) -> bool
     (cond
-      ((fx>= off end8) t)
-      ((u64= (u8-vec-u64-at m off) (u64- 0 1)) (mask-all-ones-u64? m (fx+ off 8) end8))
-      (t nil)))
-
-  ;; Verify remaining whole bytes [off..full-b) of an AVX2 mask are 0xFF.
-  (def- mask-all-ones-bytes? ((m u8-vec) (off i64) (full-b i64)) -> bool
-    (cond ((fx>= off full-b) t) ((fx= (u8-vec-ref m off) 255) (mask-all-ones-bytes? m (fx+ off 1) full-b)) (t nil)))
-
-  ;; True iff every bit [0..nr) of the AVX2 mask m is 1.
-  (def- mask-all-ones? ((m u8-vec) (nr i64)) -> bool
-    (let* ((full-b (fxshr nr 3)) (end8 (fxand full-b -8)) (rem (fxand nr 7)))
-      (and (mask-all-ones-u64? m 0 end8)
-           (mask-all-ones-bytes? m end8 full-b)
-           (or (fx= rem 0) (fx= (u8-vec-ref m full-b) (fx- (fxshl 1 rem) 1))))))
+      ((fx<= (fx+ off 8) full-b) (if (u64= (u8-vec-u64-at m off) (u64- 0 1)) (mask-all-ones-lp m (fx+ off 8) full-b) nil))
+      ((fx< off full-b) (if (fx= (u8-vec-ref m off) 255) (mask-all-ones-lp m (fx+ off 1) full-b) nil))
+      (t t)))
 
   ;; Branchless Pass 1 for Q5 non-contiguous dictionary LUT (packs io=(i<<12)|out-i -> 0 LICM fallbacks!).
   (def- q5-sel-pass1 ((url-c i32-vec) (lut u8-vec) (io i64) (sel !i32-vec)) -> !i32-vec
@@ -390,11 +337,6 @@
   ;; Split the first cap groups of an interleaved accumulator into (cnts . sums), exact for counts <= 2^52. Used by exec_par.
   (def dw-unpack-inter ((acc f64-vec) (cap i64)) -> (pair i64-vec f64-vec)
     (cons (ea-unpack-cnts acc 0 cap (i64-vec-make cap 0)) (ea-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0))))
-
-  ;; Unpack interleaved Q5 accumulator into Result((gdict, cnts, sums)).
-  (def- q5-finish-acc ((gdict (pvec str)) (acc f64-vec) (cap i64)) -> (res/Result (tuple (pvec str) i64-vec f64-vec) s/DwErr)
-    (res/Ok (vec gdict (ea-unpack-cnts acc 0 cap (i64-vec-make cap 0))
-                 (ea-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0)))))
 
   ;; Validate url/country/remap bounds for general Q5 chunk (nullable or nr > 2048).
   (def- q5-chunk-ok? ((url-c i32-vec) (u-bm (? i64-vec)) (lut u8-vec) (ulen i64)
@@ -454,7 +396,7 @@
                      (let* ((ulen (pvec-len u-dict))
                             (clen (pvec-len c-dict))
                             (lut (if (and (not (null prev-lut)) (eq u-dict prev-ud))
-                                   prev-lut (dict-pfx-lut-loop u-dict pfx ulen)))
+                                   prev-lut (u8-vec-from-list (dict-pfx-lut-rev u-dict pfx (fx- ulen 1) nil))))
                             (rng (if (and (not (null prev-rng)) (eq u-dict prev-ud))
                                    prev-rng (dict-lut-range lut 0 ulen 0 0 0)))
                             (rm-res (if (and (not (null prev-rm)) (eq c-dict prev-cd))
@@ -465,46 +407,45 @@
                             (gdict2 (vec-ref rm-res 2))
                             (is-id (if (and (not (null prev-rm)) (eq c-dict prev-cd)) prev-id (dict-remap-is-id rm 0 clen))))
                        (cond
-                         ((fx> (pvec-len gdict2) cap) (ea-err-arg "Q5 distinct country count exceeds DirectArray cap"))
+                         ((fx> (pvec-len gdict2) cap) (ea-err 0 "Q5 distinct country count exceeds DirectArray cap"))
                          ((and (null u-bm) (null c-bm) (null a-bm) (or (and (fx> nr 0) (vec-ref rng 2)) (fx<= nr 2048)))
                           (let ((use-rng (and (fx> nr 0) (vec-ref rng 2))))
-                            (if (and use-rng (or (fx<= ulen 0) (not (mask-all-ones? (i32-vec-mask-range u-codes 0 nr 0 (fx- ulen 1)) nr))))
-                              (ea-err-arg "Q5 dictionary code or group out of bounds")
-                              (let* ((lo (vec-ref rng 0))
-                                     (hi (vec-ref rng 1))
-                                     (skip (and use-rng (fx> lo hi)))
+                            (if (and use-rng
+                                     (or (fx<= ulen 0)
+                                         (let ((mm (i32-vec-mask-range u-codes 0 nr 0 (fx- ulen 1)))
+                                               (fb (fxshr nr 3)) (rm (fxand nr 7)))
+                                           (not (and (mask-all-ones-lp mm 0 fb)
+                                                     (or (fx= rm 0) (fx= (u8-vec-ref mm fb) (fx- (fxshl 1 rm) 1))))))))
+                              (ea-err 0 "Q5 dictionary code or group out of bounds")
+                              (let* ((lo (vec-ref rng 0)) (hi (vec-ref rng 1)) (skip (and use-rng (fx> lo hi)))
                                      ((sel1 !i32-vec) (if (or skip use-rng) sel (q5-sel-pass1 u-codes lut 0 sel)))
                                      (sv (if (or skip (not use-rng)) (i32-vec-make 0 0) (i32-vec-filter-range u-codes 0 nr lo hi)))
-                                     (m
-                                       (cond
-                                         (skip 0)
-                                         (use-rng (i32-vec-len sv))
-                                         (t (i32-vec-ref sel1 2048)))))
+                                     (m (cond (skip 0) (use-rng (i32-vec-len sv)) (t (i32-vec-ref sel1 2048)))))
                                 (if (fx< m 0)
-                                  (ea-err-arg "Q5 dictionary code or group out of bounds")
+                                  (ea-err 0 "Q5 dictionary code or group out of bounds")
                                   (let (((acc1 !f64-vec)
-                                          (cond
-                                            ((fx= m 0) acc)
-                                            (use-rng
-                                             (if is-id (q5-leaf-id c-codes amtv clen sv 0 m acc) (q5-leaf-rm c-codes rm amtv clen sv 0 m acc)))
-                                            (is-id
-                                             (q5-leaf-id c-codes amtv clen sel1 0 m acc))
-                                            (t
-                                             (q5-leaf-rm c-codes rm amtv clen sel1 0 m acc)))))
+                                         (cond
+                                           ((fx= m 0) acc)
+                                           (use-rng (if is-id (q5-leaf-id c-codes amtv clen sv 0 m acc) (q5-leaf-rm c-codes rm amtv clen sv 0 m acc)))
+                                           (is-id (q5-leaf-id c-codes amtv clen sel1 0 m acc))
+                                           (t (q5-leaf-rm c-codes rm amtv clen sel1 0 m acc)))))
                                     (if (f64< (f64-vec-ref acc1 (fxshl cap 1)) 0.0)
-                                      (ea-err-arg "Q5 dictionary code or group out of bounds")
+                                      (ea-err 0 "Q5 dictionary code or group out of bounds")
                                       (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
                                                        u-dict lut rng c-dict rm is-id gmap2 gdict2 sel1 acc1))))))))
                          ((not (q5-chunk-ok? u-codes u-bm lut ulen c-codes c-bm rm clen cap 0 nr))
-                          (ea-err-arg "Q5 dictionary code or group out of bounds"))
+                          (ea-err 0 "Q5 dictionary code or group out of bounds"))
                          (t
                           (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
                                            u-dict lut rng c-dict rm is-id gmap2 gdict2 sel
                                            (q5-chunk-acc u-codes u-bm lut c-codes c-bm rm amtv a-bm 0 nr acc))))))
-                   (_ (ea-err-ty "Q5 amount column must be ChunkF64"))))
-               (_ (ea-err-ty "Q5 country column must be ChunkStrDict"))))
-           (_ (ea-err-ty "Q5 url column must be ChunkStrDict")))))
-      ((fx>= si ns) (q5-finish-acc gdict acc cap))
+                   (_ (ea-err 1 "Q5 amount column must be ChunkF64"))))
+               (_ (ea-err 1 "Q5 country column must be ChunkStrDict"))))
+           (_ (ea-err 1 "Q5 url column must be ChunkStrDict")))))
+      ((fx>= si ns)
+       (let ((af (at (vec acc) 0)))
+         (res/Ok (vec gdict (ea-unpack-cnts af 0 cap (i64-vec-make cap 0))
+                      (ea-unpack-sums af 0 cap (s/dw-make-f64-vec-mut cap 0.0))))))
       (t
        (let ((chs1 (c/dwstripe-chunks (pvec-ref stripes si))))
          (q5-stripes-loop stripes (fx+ si 1) ns chs1 0 (pvec-len chs1) url-col ctry-col amt-col pfx cap
@@ -514,10 +455,8 @@
   (def- q5-impl ((tbl c/DwTable) (url-col i64) (ctry-col i64) (amt-col i64)
                 (pfx str) (cap i64)) -> (res/Result (tuple (pvec str) i64-vec f64-vec) s/DwErr)
     (cond
-      ((or (fx<= cap 0) (fx> cap 4096))
-       (ea-err-arg "Q5 DirectArray cap must be in 1..4096"))
-      ((fx> (c/dwtable-total-rows tbl) 4503599627370496)
-       (ea-err-arg "Q5 row count exceeds exact f64 counter limit"))
+      ((or (fx<= cap 0) (fx> cap 4096)) (ea-err 0 "Q5 DirectArray cap must be in 1..4096"))
+      ((fx> (c/dwtable-total-rows tbl) 4503599627370496) (ea-err 0 "Q5 row count exceeds exact f64 counter limit"))
       (t
        (let ((stripes (c/dwtable-stripes tbl)))
          (q5-stripes-loop stripes 0 (pvec-len stripes) (pvec-empty) 0 0 url-col ctry-col amt-col pfx cap
@@ -533,29 +472,15 @@
   (def- q9-zone-in-range ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
     (match zm ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (fx>= mn lo) (fx<= mx hi))) (_ nil)))
 
-  ;; Compute log2(x) for positive power-of-2 stride.
-  (def- pow2-shift-loop ((x i64) (s i64)) -> i64 (if (fx<= x 1) s (pow2-shift-loop (fxshr x 1) (fx+ s 1))))
-
   ;; Return log2(x) when x is a positive power of 2, or -1 otherwise.
-  (def- pow2-shift ((x i64)) -> i64 (if (and (fx> x 0) (fx= (fxand x (fx- x 1)) 0)) (pow2-shift-loop x 0) -1))
+  (def- pow2-shift ((x i64) (s i64)) -> i64
+    (cond ((or (fx<= x 0) (not (fx= (fxand x (fx- x 1)) 0))) -1)
+          ((fx<= x 1) s)
+          (t (pow2-shift (fxshr x 1) (fx+ s 1)))))
 
   ;; Unpack Q9 c-all = c-nn + cn into single !i64-vec (avoids 3-unique-param PWF twin cloning).
   (def- q9-unpack-call ((c-nn i64-vec) (cn i64-vec) (i i64) (cap i64) (out !i64-vec)) -> i64-vec
     (if (fx>= i cap) out (q9-unpack-call c-nn cn (fx+ i 1) cap (i64-vec-set out i (fx+ (i64-vec-ref c-nn i) (i64-vec-ref cn i))))))
-
-  ;; Unpack Q9 interleaved acc + null counts cn via single-unique-param helpers (zero PWF cloning!).
-  (def- q9-unpack-all ((acc f64-vec) (cn i64-vec) (_i i64) (cap i64)
-                       (c-all !i64-vec) (c-nn !i64-vec) (s-nn !f64-vec)) -> (tuple i64-vec i64-vec f64-vec)
-    (let ((nn (ea-unpack-cnts acc 0 cap c-nn)))
-      (vec (q9-unpack-call nn cn 0 cap c-all) nn (ea-unpack-sums acc 0 cap s-nn))))
-
-  ;; True when an integer zone map proves all values lie in [-(2^58-1), 2^58-1] so (thresh - v) fits in [-2^59+2, 2^59-2]!
-  (def- q9-zone-safe-diff ((zm c/DwZoneMap) (thresh i64)) -> bool
-    (if (or (< thresh -288230376151711743) (> thresh 288230376151711743))
-      nil
-      (match zm
-        ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn -288230376151711743) (<= mx 288230376151711743)))
-        (_ nil))))
 
   ;; Pure PTW-eligible single-call chunk-level Q9 Pass-1 leaf: branchlessly splits valid rows to sel[0..vf) and
   ;; null rows to sel[vb+1..2050) in 1 call/chunk (36x fewer calls, 0 rt_b_i64_vec_ref, 0 branch mispredicts!).
@@ -672,21 +597,24 @@
                               (q9-stripes-loop stripes si ns chs (fx+ ci 1) nc in-rng u-c r-c c-c m-c thresh stride sh max-r cap
                                                sel1 acc1 cn1)))
                            ((not (q9-chunk-ok? uv u-bm rv r-bm cv c-bm thresh stride max-r cap 0 nr))
-                            (ea-err-arg "Q9 region/category key out of DirectArray range"))
+                            (ea-err 0 "Q9 region/category key out of DirectArray range"))
                            (t
                             (q9-stripes-loop stripes si ns chs (fx+ ci 1) nc in-rng u-c r-c c-c m-c thresh stride sh max-r cap
                                              sel (q9-chunk-acc uv u-bm rv r-bm cv c-bm mv mbm thresh stride 0 nr acc)
                                              (q9-chunk-cn uv u-bm rv r-bm cv c-bm mbm thresh stride 0 nr cn)))))
-                       (_ (ea-err-ty "Q9 metric column must be ChunkF64"))))
-                   (_ (ea-err-ty "Q9 category column must be ChunkI32"))))
-               (_ (ea-err-ty "Q9 region column must be ChunkI32"))))
-           (_ (ea-err-ty "Q9 unsorted column must be ChunkI64")))))
+                       (_ (ea-err 1 "Q9 metric column must be ChunkF64"))))
+                   (_ (ea-err 1 "Q9 category column must be ChunkI32"))))
+               (_ (ea-err 1 "Q9 region column must be ChunkI32"))))
+           (_ (ea-err 1 "Q9 unsorted column must be ChunkI64")))))
       ((fx>= si ns)
-       (res/Ok (q9-unpack-all acc cn 0 cap (i64-vec-make cap 0) (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0))))
+       (let* ((af (at (vec acc) 0)) (nn (ea-unpack-cnts af 0 cap (i64-vec-make cap 0))))
+         (res/Ok (vec (q9-unpack-call nn cn 0 cap (i64-vec-make cap 0)) nn
+                      (ea-unpack-sums af 0 cap (s/dw-make-f64-vec-mut cap 0.0))))))
       (t
        (let* ((st (pvec-ref stripes si)) (chs1 (c/dwstripe-chunks st)) (zms (c/dwstripe-zones st))
               (ir (and (fx< (fx+ (fx* max-r stride) (fx- stride 1)) cap)
-                       (q9-zone-safe-diff (pvec-ref zms u-c) thresh)
+                       (>= thresh -288230376151711743) (<= thresh 288230376151711743)
+                       (q9-zone-in-range (pvec-ref zms u-c) -288230376151711743 288230376151711743)
                        (q9-zone-in-range (pvec-ref zms r-c) 0 max-r)
                        (q9-zone-in-range (pvec-ref zms c-c) 0 (fx- stride 1)))))
          (q9-stripes-loop stripes (fx+ si 1) ns chs1 0 (pvec-len chs1) ir u-c r-c c-c m-c thresh stride sh max-r cap sel acc cn)))))
@@ -696,10 +624,10 @@
                 (thresh i64) (cat-stride i64) (cap i64))
                 -> (res/Result (tuple i64-vec i64-vec f64-vec) s/DwErr)
     (if (or (fx<= cat-stride 0) (fx<= cap 0) (fx> cap 4096) (fx>= (c/dwtable-total-rows tbl) 268435455))
-      (ea-err-arg "Q9 invalid cat-stride, cap, or row count")
+      (ea-err 0 "Q9 invalid cat-stride, cap, or row count")
       (let ((stripes (c/dwtable-stripes tbl)) (max-r (fx/ (fx- cap 1) cat-stride)))
         (q9-stripes-loop stripes 0 (pvec-len stripes) (pvec-empty) 0 0 nil u-c r-c c-c m-c thresh cat-stride
-                         (pow2-shift cat-stride) max-r cap
+                         (pow2-shift cat-stride 0) max-r cap
                          (i32-vec-make 2052 0) (s/dw-make-f64-vec-mut (fxshl cap 1) 0.0) (i64-vec-make cap 0)))))
 
   ;; Execute Q9 unsorted + nullable multi-key group-by returning Result((count_all, count_nonnull, sum_nonnull)).
@@ -707,13 +635,6 @@
                                         (thresh i64) (cat-stride i64) (cap i64))
                                         -> (res/Result (tuple i64-vec i64-vec f64-vec) s/DwErr)
     (q9-impl tbl u-c r-c c-c m-c thresh cat-stride cap))
-
-  ;; Inline suffix byte-check for bytes [pi..plen) after the first 7 bytes already matched pfx7!
-  (def- q10-tail-eq ((bs str) (base i64) (pfx str) (pi i64) (plen i64)) -> bool
-    (cond
-      ((fx>= pi plen) t)
-      ((fx= (char-code-at bs (fx+ base pi)) (char-code-at pfx pi)) (q10-tail-eq bs base pfx (fx+ pi 1) plen))
-      (t nil)))
 
   ;; 4x-unrolled untagged u64 full-56-bit prefix7 skip scan (0 bare u64, 4x fewer loop branches!).
   (def- q10-skip-p7-eq4 ((pfx7v i64-vec) (p7-target i64) (i i64) (n4 i64)) -> i64
@@ -768,7 +689,7 @@
     (if (fx< i 0) (q10-safe-row-ok? mc s-bm 0)
       (and (c/dw-valid-get s-bm i)
            (let* ((o (vec-ref mc 0)) (s0 (i64-vec-ref o i)) (s1 (i64-vec-ref o (fx+ i 1))) (pl (vec-ref mc 3)))
-             (and (fx<= pl (fx- s1 s0)) (if (fx<= pl 7) t (q10-tail-eq (vec-ref mc 1) s0 (vec-ref mc 2) 7 pl)))))))
+             (and (fx<= pl (fx- s1 s0)) (if (fx<= pl 7) t (string-eq-at (vec-ref mc 1) s0 (vec-ref mc 2))))))))
   (def- q10-loop-safe ((pfx7v i64-vec) (s-bm (? i64-vec)) (amtv f64-vec) (a-bm (? i64-vec))
                        (mc (tuple i64-vec str str i64 i64 i64)) (i i64) (n i64) (cnt i64) (sn s/SafeNeumaier))
                        -> (pair i64 s/SafeNeumaier)
@@ -777,12 +698,6 @@
            (q10-loop-safe pfx7v s-bm amtv a-bm mc (fx+ i 1) n (fx+ cnt 1)
              (if (c/dw-valid-get a-bm i) (s/dw-sn-add-ni sn (f64-vec-ref amtv i) (vec-ref mc 2)) sn)))
           (t (q10-loop-safe pfx7v s-bm amtv a-bm mc (fx+ i 1) n cnt sn))))
-
-  ;; Exact SafeNeumaier Q10 chunk loop (nullable columns or non-finite Inf/NaN fallback!).
-  (def- q10-chunk-loop ((offs i64-vec) (bs str) (pfx7v i64-vec) (s-bm (? i64-vec)) (amtv f64-vec) (a-bm (? i64-vec))
-                        (pfx str) (plen i64) (p7-target i64) (p7-mask i64) (i i64) (n i64) (cnt i64) (sn s/SafeNeumaier))
-                        -> (pair i64 s/SafeNeumaier)
-    (q10-loop-safe pfx7v s-bm amtv a-bm (vec offs bs pfx plen p7-target p7-mask) i n cnt sn))
 
   ;; Single self-tail Q10 stripe+chunk loop (zero per-chunk alloc, dispatches non-null views to q10-chunk-loop-nn).
   (def- q10-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
@@ -807,12 +722,12 @@
                      (q10-stripes-loop stripes si ns chs (fx+ ci 1) nc str-c amt-c pfx plen p7-t p7-m tail7
                                        (fx+ cnt cc)
                                        (if (fx> cc 0) (s/dw-sn-merge-ni sn (s/make-safeneumaier (vec-ref fast 1) (vec-ref fast 2) 0 0 nil cc) pfx) sn)))
-                   (let* ((pr (q10-chunk-loop offs bs pfx7v sbm amtv abm pfx plen p7-t p7-m 0 nr 0 (s/dw-sn-zero)))
+                   (let* ((pr (q10-loop-safe pfx7v sbm amtv abm (vec offs bs pfx plen p7-t p7-m) 0 nr 0 (s/dw-sn-zero)))
                           (cc (car pr)))
                      (q10-stripes-loop stripes si ns chs (fx+ ci 1) nc str-c amt-c pfx plen p7-t p7-m tail7
                                        (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge-ni sn (cdr pr) pfx) sn))))))
-              (_ (ea-err-ty "Q10 amount column must be ChunkF64"))))
-           (_ (ea-err-ty "Q10 string column must be ChunkStrView")))))
+              (_ (ea-err 1 "Q10 amount column must be ChunkF64"))))
+           (_ (ea-err 1 "Q10 string column must be ChunkStrView")))))
       ((fx>= si ns)
        (let ((fv (s/dw-sn-finalize sn))) (res/Ok (ea-pair cnt (if (null fv) 0.0 fv) pfx))))
       (t
@@ -937,13 +852,28 @@
                               (f64-vec-set sums slot (f64+ (f64-vec-ref sums slot) v))
                               used n-used tnm)))))))
 
-  ;; Non-inlined HT drain emitter using (pair i64-vec f64-vec) (0 struct .bss, 0 LICM fallbacks!). Any nonzero tag is used.
-  (def- ht-drain-emit ((kv (pair i64-vec f64-vec)) (i i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (fx< i 0) (ht-drain-emit kv 0 acc) (cons (cons (i64-vec-ref (car kv) i) (f64-vec-ref (cdr kv) i)) acc)))
-  (def- ht-drain-lp ((kv (pair i64-vec f64-vec)) (used u8-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
-                    -> (list (pair i64 f64))
-    (cond ((fx>= i n) acc) ((fx= (u8-vec-ref used i) 0) (ht-drain-lp kv used (fx+ i 1) n acc))
-          (t (ht-drain-lp kv used (fx+ i 1) n (ht-drain-emit kv i acc)))))
+  ;; Return the n-th (1-based) pair of xs, or nil when (len xs) < n (O(K) cutoff extractor after heap trim).
+  (def- topn-kth-entry ((xs (list (pair i64 f64))) (n i64)) -> (? (pair i64 f64))
+    (cond ((null xs) nil) ((fx<= n 1) (car xs)) (t (topn-kth-entry (cdr xs) (fx- n 1)))))
+
+  ;; Drain used slots [i..hi) over hash keys (when non-null) or dense base+i (any nonzero tag is used).
+  ;; When kl > 0, skips slots <= current K-th cutoff cut and trims via dw-topn-i64-f64 every max(kl, 512) hits (O(K) space!).
+  (def- drain-used-loop ((keys (? i64-vec)) (base i64) (sums f64-vec) (used u8-vec) (i i64) (hi i64)
+                       (kl i64) (bat i64) (cut (? (pair i64 f64))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond
+      ((fx>= i hi) (if (and (fx> kl 0) (fx> bat 0)) (dw-topn-i64-f64 acc kl) acc))
+      ((fx= (u8-vec-ref used i) 0) (drain-used-loop keys base sums used (fx+ i 1) hi kl bat cut acc))
+      (t (let ((sv (f64-vec-ref sums i)))
+           (if (and (not (null cut)) (f64< sv (cdr cut)))
+             (drain-used-loop keys base sums used (fx+ i 1) hi kl bat cut acc)
+             (let ((kv (if (null keys) (+ base i) (i64-vec-ref keys i))))
+               (if (and (not (null cut)) (not (topn-better-p kv sv (car cut) (cdr cut))))
+                 (drain-used-loop keys base sums used (fx+ i 1) hi kl bat cut acc)
+                 (let* ((a1 (cons (cons kv sv) acc)) (b1 (fx+ bat 1)) (lim (if (fx> kl 512) kl 512)))
+                   (if (and (fx> kl 0) (fx>= b1 lim))
+                     (let ((a2 (dw-topn-i64-f64 a1 kl)))
+                       (drain-used-loop keys base sums used (fx+ i 1) hi kl 0 (topn-kth-entry a2 kl) a2))
+                     (drain-used-loop keys base sums used (fx+ i 1) hi kl b1 cut a1))))))))))
 
   ;; Count total rows in a partition chunk list.
   (def- part-total-rows ((pcs (pvec PartChunk)) (ci i64) (nc i64) (acc i64)) -> i64
@@ -958,51 +888,36 @@
       ((<= (car (car a)) (car (car b))) (merge-kv-asc (cdr a) b (cons (car a) acc)))
       (t (merge-kv-asc a (cdr b) (cons (car b) acc)))))
 
-  ;; Contiguous stable split taking first half [0..mid) and second half [mid..len) preserving order!
-  (def- split-kv-at ((xs (list (pair i64 f64))) (rem i64) (acc (list (pair i64 f64))))
-                    -> (pair (list (pair i64 f64)) (list (pair i64 f64)))
-    (if (or (fx<= rem 0) (null xs)) (cons (reverse acc) xs) (split-kv-at (cdr xs) (fx- rem 1) (cons (car xs) acc))))
-
-  ;; Contiguous stable split of kv list at midpoint.
-  (def- split-kv-list ((xs (list (pair i64 f64))) (_a (list (pair i64 f64))) (_b (list (pair i64 f64))))
-                      -> (pair (list (pair i64 f64)) (list (pair i64 f64)))
-    (split-kv-at xs (fxshr (len xs) 1) nil))
+  ;; Contiguous stable split taking first rem elements and the remainder preserving order.
+  (def- (split-list-at a) ((xs (list a)) (rem i64) (acc (list a))) -> (pair (list a) (list a))
+    (if (or (fx<= rem 0) (null xs)) (cons (reverse acc) xs) (split-list-at (cdr xs) (fx- rem 1) (cons (car xs) acc))))
 
   ;; Sort list of (i64 . f64) pairs ascending by key.
   (def- sort-kv ((xs (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((halves (split-kv-list xs nil nil)))
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((halves (split-list-at xs (fxshr (len xs) 1) nil)))
         (merge-kv-asc (sort-kv (car halves)) (sort-kv (cdr halves)) nil))))
 
-  ;; Collect all PartChunk (key . val) pairs into a list for sort-merge fallback.
-  (def- collect-pc-pairs ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
-                         -> (list (pair i64 f64))
-    (if (fx>= i n) acc (collect-pc-pairs ks vs (fx+ i 1) n (cons (cons (i64-vec-ref ks i) (f64-vec-ref vs i)) acc))))
-
-  ;; Collect all pairs across PartChunks [ci..nc).
-  (def- collect-all-pc-pairs ((pcs (pvec PartChunk)) (ci i64) (nc i64) (acc (list (pair i64 f64))))
-                             -> (list (pair i64 f64))
-    (if (fx>= ci nc)
-      acc
-      (let ((pc (pvec-ref pcs ci)))
-        (collect-all-pc-pairs pcs (fx+ ci 1) nc
-                              (collect-pc-pairs (partchunk-keys pc) (partchunk-vals pc)
-                                                0 (i64-vec-len (partchunk-keys pc)) acc)))))
+  ;; Collect all (key . val) pairs across PartChunks [ci..nc) for sort-merge skew fallback.
+  (def- collect-all-pc-pairs ((pcs (pvec PartChunk)) (ci i64) (nc i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
+                              (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond
+      ((fx< i n) (collect-all-pc-pairs pcs ci nc ks vs (fx+ i 1) n (cons (cons (i64-vec-ref ks i) (f64-vec-ref vs i)) acc)))
+      ((fx>= ci nc) acc)
+      (t (let* ((pc (pvec-ref pcs ci)) (nks (partchunk-keys pc)))
+           (collect-all-pc-pairs pcs (fx+ ci 1) nc nks (partchunk-vals pc) 0 (i64-vec-len nks) acc)))))
 
   ;; Collapse sorted (key . val) pairs into aggregated (key . sum) pairs.
   (def- collapse-sorted-kv ((xs (list (pair i64 f64))) (cur-k i64) (cur-s f64) (acc (list (pair i64 f64))))
                            -> (list (pair i64 f64))
-    (if (null xs)
-      (cons (cons cur-k cur-s) acc)
+    (if (null xs) (cons (cons cur-k cur-s) acc)
       (let ((k (car (car xs))) (v (cdr (car xs))))
-        (if (= k cur-k)
-          (collapse-sorted-kv (cdr xs) cur-k (f64+ cur-s v) acc)
+        (if (= k cur-k) (collapse-sorted-kv (cdr xs) cur-k (f64+ cur-s v) acc)
           (collapse-sorted-kv (cdr xs) k v (cons (cons cur-k cur-s) acc))))))
 
   ;; Deterministic immutable sort-merge aggregation fallback preserving encounter order!
   (def- sort-merge-agg-part ((pcs (pvec PartChunk))) -> (list (pair i64 f64))
-    (let ((sorted (sort-kv (reverse (collect-all-pc-pairs pcs 0 (pvec-len pcs) nil)))))
+    (let ((sorted (sort-kv (reverse (collect-all-pc-pairs pcs 0 (pvec-len pcs) (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0 nil)))))
       (if (null sorted) nil (collapse-sorted-kv (cdr sorted) (car (car sorted)) (cdr (car sorted)) nil))))
 
   ;; Find maximum child row count across child partitions [p..F).
@@ -1023,21 +938,22 @@
              (r (ht-insert-all-lp tbl (fxxor seed (fx* salt-try 2654435761)) shift pcs 0 (pvec-len pcs) (i64-vec-make 0 0)
                                   (f64-vec-make 0 0.0) 0 0 mask max-load ks cs ss us 0 tnm)))
         (if (vec-ref r 3)
-          (ht-drain-lp (cons (vec-ref r 0) (vec-ref r 1)) (vec-ref r 2) 0 slots nil)
+          (drain-used-loop (vec-ref r 0) 0 (vec-ref r 1) (vec-ref r 2) 0 slots 0 0 nil nil)
           (agg-leaf-part tbl seed 0 pcs max-slots (fx+ salt-try 1) tnm)))))
 
   ;; Recursive nursery-budgeted radix-partition + aggregate with hard budget guard, max_size_passes = 8 & 0.75 progress check.
   (def- agg-radix-part ((tbl i64-vec) (seed i64) (pcs (pvec PartChunk)) (budget i64)
                         (pass i64) (shift i64) (acc (list (pair i64 f64))) (tnm str)) -> (list (pair i64 f64))
-    (let* ((tot (part-total-rows pcs 0 (pvec-len pcs) 0)) (max-slots (nursery-max-slots budget))
-           (max-load (fx/ (fx* max-slots 7) 10)))
+    (let* ((tot (part-total-rows pcs 0 (pvec-len pcs) 0)) (p2 (dw-prev-pow2 (fx/ budget 128)))
+           (max-slots (cond ((fx< p2 64) 64) ((fx> p2 65536) 65536) (t p2))) (max-load (fx/ (fx* max-slots 7) 10)))
       (cond
         ((fx= tot 0) acc)
         ((fx< budget 8320) (append (sort-merge-agg-part pcs) acc))
-        ((fx<= tot max-load) (append (agg-leaf-part tbl seed shift pcs max-slots 0 tnm) acc))
-        ((or (fx>= pass 8) (fx>= shift 40)) (append (agg-leaf-part tbl seed shift pcs max-slots 0 tnm) acc))
+        ((or (fx<= tot max-load) (fx>= pass 8) (fx>= shift 40)) (append (agg-leaf-part tbl seed shift pcs max-slots 0 tnm) acc))
         (t
-         (let* ((sp (nursery-scatter-params budget)) (f-fan (car sp)) (buf-rows (cdr sp))
+         (let* ((qw (fx/ budget 32))
+                (f-fan (cond ((fx<= qw 1032) 4) ((fx<= qw 4112) 8) ((fx<= qw 16416) 16) (t 32)))
+                (buf-rows (cond ((fx= f-fan 4) 32) ((fx= f-fan 8) 64) (t 128)))
                 (bits (cond ((fx= f-fan 4) 2) ((fx= f-fan 8) 3) ((fx= f-fan 16) 4) (t 5)))
                 (children (scatter-part-chunks tbl seed shift (fx- f-fan 1) pcs 0 (pvec-len pcs)
                                                f-fan buf-rows (make-empty-parts f-fan (pvec-empty))))
@@ -1057,10 +973,6 @@
   ;; Unboxed Top-K comparator: true when (ka, va) strictly beats (kb, vb) under (sum DESC, key ASC).
   (def- topn-better-p ((ka i64) (va f64) (kb i64) (vb f64)) -> bool
     (let ((c-sum (s/dw-f64-cmp-total va vb))) (cond ((fx> c-sum 0) t) ((fx< c-sum 0) nil) (t (< ka kb)))))
-
-  ;; Unboxed min-heap order: true when (ka, va) is strictly worse than (kb, vb) under (sum DESC, key ASC).
-  (def- topn-worse-p ((ka i64) (va f64) (kb i64) (vb f64)) -> bool
-    (let ((c-sum (s/dw-f64-cmp-total va vb))) (cond ((fx< c-sum 0) t) ((fx> c-sum 0) nil) (t (> ka kb)))))
 
   ;; Bounded length of xs capped at lim (walks at most lim cons cells so huge k never over-allocates).
   (def- bounded-len-kv ((xs (list (pair i64 f64))) (lim i64) (acc i64)) -> i64
@@ -1086,7 +998,7 @@
        (if (fx<= pos 0)
          (topn-heap-run 0 xs (i64-vec-set hk 0 ck) (f64-vec-set hv 0 cv) sz k 0 0 0.0 acc)
          (let* ((par (fxshr (fx- pos 1) 1)) (pk (i64-vec-ref hk par)) (pv (f64-vec-ref hv par)))
-           (if (topn-worse-p ck cv pk pv)
+           (if (topn-better-p pk pv ck cv)
              (topn-heap-run 1 xs (i64-vec-set hk pos pk) (f64-vec-set hv pos pv) sz k par ck cv acc)
              (topn-heap-run 0 xs (i64-vec-set hk pos ck) (f64-vec-set hv pos cv) sz k 0 0 0.0 acc)))))
       ((or (fx= mode 2) (fx= mode 4))
@@ -1094,9 +1006,9 @@
          (if (fx>= l sz)
            (topn-heap-run ret xs (i64-vec-set hk pos ck) (f64-vec-set hv pos cv) sz k 0 0 0.0 acc)
            (let* ((r (fx+ l 1)) (lk (i64-vec-ref hk l)) (lv (f64-vec-ref hv l))
-                  (ch (if (and (fx< r sz) (topn-worse-p (i64-vec-ref hk r) (f64-vec-ref hv r) lk lv)) r l))
+                  (ch (if (and (fx< r sz) (topn-better-p lk lv (i64-vec-ref hk r) (f64-vec-ref hv r))) r l))
                   (chk (i64-vec-ref hk ch)) (chv (f64-vec-ref hv ch)))
-             (if (topn-worse-p chk chv ck cv)
+             (if (topn-better-p ck cv chk chv)
                (topn-heap-run mode xs (i64-vec-set hk pos chk) (f64-vec-set hv pos chv) sz k ch ck cv acc)
                (topn-heap-run ret xs (i64-vec-set hk pos ck) (f64-vec-set hv pos cv) sz k 0 0 0.0 acc))))))
       (t
@@ -1195,7 +1107,7 @@
       ((fx>= i n) (topk-to-list tk tv 0 sz nil))
       ((fx= (u8-vec-ref used i) 0) (topn-scan keys base sums used (fx+ i 1) n k-lim sz tk tv))
       (t
-       (let* ((kv (if (null keys) (fx+ base i) (i64-vec-ref keys i))) (sv (f64-vec-ref sums i)) (full (fx>= sz k-lim))
+       (let* ((kv (if (null keys) (+ base i) (i64-vec-ref keys i))) (sv (f64-vec-ref sums i)) (full (fx>= sz k-lim))
               (last (if full (fx- k-lim 1) sz)))
          (if (and full (or (f64< sv (f64-vec-ref tv last)) (not (topn-better-p kv sv (i64-vec-ref tk last) (f64-vec-ref tv last)))))
            (topn-scan keys base sums used (fx+ i 1) n k-lim sz tk tv)
@@ -1203,12 +1115,17 @@
              (topn-scan keys base sums used (fx+ i 1) n k-lim (fx+ last 1)
                         (topk-shift-i64! tk last dst kv) (topk-shift-f64! tv last dst sv))))))))
 
+  ;; Shared Top-K over used slots [lo..hi) of hash or dense arrays; K > 64 uses O(K)-space windowed min-heap.
+  (def- topn-used-i64-f64 ((keys (? i64-vec)) (base i64) (sums f64-vec) (used u8-vec) (lo i64) (hi i64) (k i64))
+               -> (list (pair i64 f64))
+    (let* ((n (fx- hi lo)) (kl (if (fx> k n) n k)))
+      (cond ((fx<= kl 0) nil)
+            ((fx> k 64) (drain-used-loop keys base sums used lo hi kl 0 nil nil))
+            (t (topn-scan keys base sums used lo hi kl 0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0))))))
+
   ;; Top-K directly over flat HT arrays. Sorted insertion shifts O(K) per hit, so K > 64 uses the O(N log K) heap instead.
   (def dw-ht-topn-i64-f64 ((keys i64-vec) (sums f64-vec) (used u8-vec) (slots i64) (k i64)) -> (list (pair i64 f64))
-    (cond ((or (fx<= k 0) (fx<= slots 0)) nil)
-          ((fx> k 64) (dw-topn-i64-f64 (ht-drain-lp (cons keys sums) used 0 slots nil) k))
-          (t (let ((kl (if (fx> k slots) slots k)))
-               (topn-scan keys 0 sums used 0 slots kl 0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0))))))
+    (topn-used-i64-f64 keys 0 sums used 0 slots k))
 
   ;; @opt-hot Single-pass direct flat HT self-tail-recursive loop over the rows at cur (inlines probe 0 & 1; O(1) stack).
   (def- q3-ht-loop ((seed i64) (cur Q3Cur) (max-load i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64)
@@ -1242,9 +1159,6 @@
     (q3-ht-loop seed (make-q3cur sts key-c amt-c 0 lo 0 lo hi) (fx/ (fx* slots 7) 10) (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
                 (fx- slots 1) (i64-vec-make slots 0) (s/dw-make-f64-vec-mut slots 0.0) (u8-vec-make slots 0) 0))
 
-  ;; Index of the range holding i when [0..total) is cut into n ranges at floor(j * total / n), for n <= total.
-  (def- range-of ((i i64) (total i64) (n i64)) -> i64 (fx/ (fx- (fx* (fx+ i 1) n) 1) total))
-
   ;; One-table form of the lane tree for a single thread. A slot has two sums in acc: the open sum of the lane in its
   ;; tag, then the total of earlier lanes. A later lane folds the first into the second when it touches the key. Both start
   ;; at -0.0, the identity of f64+. n-lane counts keys of the open lane and parts keys per home-slot range. They stop the
@@ -1253,7 +1167,8 @@
                      (acc !f64-vec) (tags !u8-vec) (parts !i64-vec) (n-used i64) (n-lane i64)) -> (? (tuple i64-vec f64-vec u8-vec))
     (if (fx>= i n)
       (if (fx>= (q3cur-no cur) (q3cur-hi cur)) (vec keys acc tags)
-        (let* ((r (q3-rows cur)) (nks (vec-ref r 0)) (ln (fx+ (range-of (q3cur-no cur) (q3cur-hi cur) (i64-vec-len parts)) 1)))
+        (let* ((r (q3-rows cur)) (nks (vec-ref r 0))
+               (ln (fx+ (fx/ (fx- (fx* (fx+ (q3cur-no cur) 1) (i64-vec-len parts)) 1) (q3cur-hi cur)) 1)))
           (q3-tag-loop seed (vec-ref r 2) nks (vec-ref r 1) 0 (i64-vec-len nks) mask ln keys acc tags parts n-used
                        (if (fx= ln lane) n-lane 0))))
       (let* ((k (i64-vec-ref ks i)) (s0 (fxand (s/dw-fast-hash-i64 seed k) mask)) (u0 (u8-vec-ref tags s0)))
@@ -1266,7 +1181,7 @@
             (if (fx= u lane)
               (q3-tag-loop seed cur ks vs (fx+ i 1) n mask lane keys
                            (f64-vec-set acc op (f64+ (f64-vec-ref acc op) (f64-vec-ref vs i))) tags parts n-used n-lane)
-              (let ((p (if (fx= u 0) (range-of (fxand s0 65535) 65536 (i64-vec-len parts)) 0)))
+              (let ((p (if (fx= u 0) (fx/ (fx- (fx* (fx+ (fxand s0 65535) 1) (i64-vec-len parts)) 1) 65536) 0)))
                 (cond
                   ((or (fx< sl 0) (fx>= n-lane 45875) (and (fx= u 0) (fx>= (i64-vec-ref parts p) 22937))) nil)
                   ((fx> u 0)
@@ -1308,8 +1223,8 @@
 
   ;; Single-threaded Top-K over nl equal lanes of nc chunks, bit-identical to one dw-q3-ht-range table per lane merged in order
   ;; over nl home-slot ranges. Returns nil when that merge would overflow, so the caller can go straight to the serial engine.
-  ;; With every key NULL the result is empty, which is also nil, and the serial engine returns the same.
-  (def dw-q3-ht-lanes ((seed i64) (sts (pvec c/DwStripe)) (nc i64) (nl i64) (key-c i64) (amt-c i64) (k i64)) -> (? (list (pair i64 f64)))
+  (def dw-q3-ht-lanes ((seed i64) (sts (pvec c/DwStripe)) (nc i64) (nl i64) (key-c i64) (amt-c i64) (k i64))
+                      -> (? (list (pair i64 f64)))
     (let ((r (q3-tag-loop seed (make-q3cur sts key-c amt-c 0 0 0 0 nc) (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0 65535 0
                           (i64-vec-make 65536 0) (s/dw-make-f64-vec-mut 131072 (s/dw-f64-neg-zero)) (u8-vec-make 65536 0)
                           (i64-vec-make nl 0) 0 0)))
@@ -1323,13 +1238,22 @@
       cur
       (q3-direct-slots tot budget (fxshl cur 1))))
 
-  ;; Public O(N) Top-K extractor over dense PerfectHashAggregate slice [lo..hi) where slot j has key (base-k + j).
+  ;; Public Top-K extractor over dense PerfectHashAggregate slice [lo..hi) where slot j has key (base-k + j); K > 64 uses heap.
   (def dw-dense-topn-i64-f64 ((sums f64-vec) (seen u8-vec) (base-k i64) (lo i64) (hi i64) (k i64)) -> (list (pair i64 f64))
-    (let ((n (fx- hi lo)))
-      (if (or (fx<= k 0) (fx<= n 0))
-        nil
-        (let ((kl (if (fx> k n) n k)))
-          (topn-scan nil base-k sums seen lo hi kl 0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0))))))
+    (topn-used-i64-f64 nil base-k sums seen lo hi k))
+
+  ;; @opt-hot Add src[soff..soff+n) into dst[0..n) in exact left-fold order (auto-vectorized AVX-512!).
+  (def- q3-add-slice ((dst !f64-vec) (src &f64-vec) (soff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (q3-add-slice (f64-vec-set dst i (f64+ (f64-vec-ref dst i) (f64-vec-ref src (fx+ soff i)))) src soff (fx+ i 1) n)))
+
+  ;; @opt-hot Copy src[0..n) into dst[doff..doff+n) for packed multi-lane worker outputs (auto-vectorized!).
+  (def- q3-copy-at ((dst !f64-vec) (doff i64) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (q3-copy-at (f64-vec-set dst (fx+ doff i) (f64-vec-ref src i)) doff src (fx+ i 1) n)))
+
+  ;; @opt-hot Zero f64-vec[i..n) in place for reusable lane scratch (auto-vectorized AVX-512!).
+  (def- q3-zero-f64 ((dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (q3-zero-f64 (f64-vec-set dst i 0.0) (fx+ i 1) n)))
 
   ;; @opt-hot Find sorted Top-K insertion index for finite positive (k, v) in borrowed (tk, tv) (self-tail, O(1) stack).
   (def- topk-pos-find ((tk &i64-vec) (tv &f64-vec) (pos i64) (k i64) (v f64)) -> i64
@@ -1338,62 +1262,105 @@
       (let* ((p (fx- pos 1)) (pv (f64-vec-ref tv p)))
         (if (or (f64> v pv) (and (f64= v pv) (< k (i64-vec-ref tk p)))) (topk-pos-find tk tv p k v) pos))))
 
-  ;; Register-resident skip scan: first i in [i..hi) whose sum is above kth, or hi when none is.
-  (def- next-gt1 ((s0 f64-vec) (i i64) (hi i64) (kth f64)) -> i64
+  ;; @opt-hot Register-resident skip scan: first i in [i..hi) whose sum is above kth, or hi when none is.
+  (def- next-gt1 ((s0 &f64-vec) (i i64) (hi i64) (kth f64)) -> i64
     (if (or (fx>= i hi) (f64> (f64-vec-ref s0 i) kth)) i (next-gt1 s0 (fx+ i 1) hi kth)))
-  ;; @opt-hot The same scan over the sums of eight lanes.
-  (def- next-gt8 ((s0 f64-vec) (s1 f64-vec) (s2 f64-vec) (s3 f64-vec) (s4 f64-vec) (s5 f64-vec) (s6 f64-vec) (s7 f64-vec)
-                  (i i64) (hi i64) (kth f64)) -> i64
-    (if (fx>= i hi) hi
-      (let ((sv (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref s0 i) (f64-vec-ref s1 i)) (f64-vec-ref s2 i))
-                                              (f64-vec-ref s3 i)) (f64-vec-ref s4 i)) (f64-vec-ref s5 i))
-                            (f64-vec-ref s6 i)) (f64-vec-ref s7 i))))
-        (if (f64> sv kth) i (next-gt8 s0 s1 s2 s3 s4 s5 s6 s7 (fx+ i 1) hi kth)))))
 
-  ;; Sum the lanes of slot i from lane wi on in ascending order, matching next-gt8.
-  (def- sum-lanes ((ps (vec f64-vec)) (wi i64) (i i64) (acc f64)) -> f64
-    (if (fx>= wi (vec-len ps)) acc (sum-lanes ps (fx+ wi 1) i (f64+ acc (f64-vec-ref (vec-ref ps wi) i)))))
+  ;; Sum all packed sub-lanes across ps (stride = len(ps[0])) for block [b..b+m) into L1-resident buf[0..m).
+  (def- q3-blk-sum ((ps (vec f64-vec)) (pi i64) (off i64) (stride i64) (b i64) (m i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= pi (vec-len ps)) buf
+      (let ((v (vec-ref ps pi)))
+        (if (fx>= off (f64-vec-len v))
+          (q3-blk-sum ps (fx+ pi 1) 0 stride b m buf)
+          (q3-blk-sum ps pi (fx+ off stride) stride b m (q3-add-slice buf v (fx+ off b) 0 m))))))
 
-  ;; @opt-hot Top-K over [i..hi) of one or eight lanes of positive sums. The skip scans pass over noncontenders, so only survivors
-  ;; pay for the ranked insertion.
-  (def- topn-pos-scan ((ps (vec f64-vec)) (base-k i64) (i0 i64) (hi i64) (kl i64) (sz i64) (kth f64) (tk !i64-vec) (tv !f64-vec))
-                      -> (list (pair i64 f64))
-    (let ((i (if (fx= (vec-len ps) 1) (next-gt1 (vec-ref ps 0) i0 hi kth)
-               (next-gt8 (vec-ref ps 0) (vec-ref ps 1) (vec-ref ps 2) (vec-ref ps 3) (vec-ref ps 4) (vec-ref ps 5) (vec-ref ps 6)
-                         (vec-ref ps 7) i0 hi kth))))
-      (if (fx>= i hi) (topk-to-list tk tv 0 sz nil)
-        (let* ((sv (sum-lanes ps 0 i 0.0)) (kv (+ base-k i)) (pos (if (fx< sz kl) sz (fx- kl 1)))
+  ;; @opt-hot Unified Top-K over 1 lane (zero-copy direct scan) or packed multi-lane ps (2048-key AVX-512 L1 blocks!).
+  (def- topn-pos-scan ((ps (vec f64-vec)) (stride i64) (base-k i64) (b i64) (hi i64) (i0 i64) (end i64)
+                       (kl i64) (sz i64) (kth f64) (buf !f64-vec) (tk !i64-vec) (tv !f64-vec)) -> (list (pair i64 f64))
+    (let* ((one (fx= (vec-len ps) 1))
+           (i (if one (next-gt1 (vec-ref ps 0) i0 end kth) (next-gt1 buf i0 end kth))))
+      (if (fx< i end)
+        (let* ((sv (if one (f64-vec-ref (vec-ref ps 0) i) (f64-vec-ref buf i)))
+               (kv (+ base-k (fx+ b i))) (pos (if (fx< sz kl) sz (fx- kl 1)))
                (dst (topk-pos-find tk tv pos kv sv))
                ((tk1 !i64-vec) (topk-shift-i64! tk pos dst kv)) ((tv1 !f64-vec) (topk-shift-f64! tv pos dst sv))
                (nkth (if (fx= (fx+ pos 1) kl) (f64-vec-ref tv1 (fx- kl 1)) 0.0)))
-          (topn-pos-scan ps base-k (fx+ i 1) hi kl (fx+ pos 1) nkth tk1 tv1)))))
+          (topn-pos-scan ps stride base-k b hi (fx+ i 1) end kl (fx+ pos 1) nkth buf tk1 tv1))
+        (let ((nb (fx+ b end)))
+          (if (or one (fx>= nb hi)) (topk-to-list tk tv 0 sz nil)
+            (let ((m (if (fx> (fx- hi nb) 2048) 2048 (fx- hi nb))))
+              (topn-pos-scan ps stride base-k nb hi 0 m kl sz kth
+                             (q3-blk-sum ps 0 0 stride nb m (q3-zero-f64 buf 0 m)) tk tv)))))))
 
-  ;; Top-K of slots [lo..hi), whose keys start at base-k, over one or eight lanes of positive sums.
+  ;; Cutoff-pruned bounded-memory Top-K over positive lanes (1 lane zero-copy, multi-lane 2048-key L1 blocks, K > 64).
+  (def- topn-pos-window ((ps (vec f64-vec)) (stride i64) (base-k i64) (b i64) (hi i64) (i i64) (m i64)
+                      (kl i64) (bat i64) (lim i64) (kth f64) (buf !f64-vec) (acc (list (pair i64 f64))))
+                     -> (list (pair i64 f64))
+    (let* ((one (fx= (vec-len ps) 1))
+           (j (if one (next-gt1 (vec-ref ps 0) i m kth) (next-gt1 buf i m kth))))
+      (if (fx< j m)
+        (let* ((sv (if one (f64-vec-ref (vec-ref ps 0) j) (f64-vec-ref buf j)))
+               (a1 (cons (cons (+ base-k (fx+ b j)) sv) acc)) (b1 (fx+ bat 1)))
+          (if (fx>= b1 lim)
+            (let* ((a2 (dw-topn-i64-f64 a1 kl)) (c (topn-kth-entry a2 kl)))
+              (topn-pos-window ps stride base-k b hi (fx+ j 1) m kl 0 lim (if (null c) 0.0 (cdr c)) buf a2))
+            (topn-pos-window ps stride base-k b hi (fx+ j 1) m kl b1 lim kth buf a1)))
+        (let ((nb (fx+ b m)))
+          (if (or one (fx>= nb hi))
+            (if (fx> bat 0) (dw-topn-i64-f64 acc kl) acc)
+            (let ((nm (if (fx> (fx- hi nb) 2048) 2048 (fx- hi nb))))
+              (topn-pos-window ps stride base-k nb hi 0 nm kl bat lim kth
+                            (q3-blk-sum ps 0 0 stride nb nm (q3-zero-f64 buf 0 nm)) acc)))))))
+
+  ;; Top-K of slots [lo..hi), keys starting at base-k, over positive lanes; K > 64 uses O(K)-space cutoff-pruned heap.
+  ;; Precondition: ps[0] is a single (folded or unpacked) lane of length stride >= hi; ps[1..] are multiples of stride.
   (def dw-q3-fused-topn ((ps (vec f64-vec)) (base-k i64) (lo i64) (hi i64) (k i64)) -> (list (pair i64 f64))
     (let* ((n (fx- hi lo)) (kl (if (fx> k n) n k)))
-      (if (fx<= kl 0) nil (topn-pos-scan ps base-k lo hi kl 0 0.0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))))
+      (if (or (fx<= kl 0) (fx= (vec-len ps) 0)) nil
+        (let ((stride (f64-vec-len (vec-ref ps 0))))
+          (cond
+            ((fx<= stride 0) nil)
+            ((fx> k 64)
+             (let ((lim (if (fx> kl 512) kl 512)))
+               (if (fx= (vec-len ps) 1)
+                 (topn-pos-window ps stride base-k 0 hi lo hi kl 0 lim 0.0 (s/dw-make-f64-vec-mut 0 0.0) nil)
+                 (let ((m (if (fx> n 2048) 2048 n)))
+                   (topn-pos-window ps stride base-k lo hi 0 m kl 0 lim 0.0
+                                 (q3-blk-sum ps 0 0 stride lo m (s/dw-make-f64-vec-mut m 0.0)) nil)))))
+            ((fx= (vec-len ps) 1)
+             (topn-pos-scan ps stride base-k 0 hi lo hi kl 0 0.0 (s/dw-make-f64-vec-mut 0 0.0)
+                            (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))
+            (t (let* ((m (if (fx> n 2048) 2048 n))
+                      ((buf !f64-vec) (q3-blk-sum ps 0 0 stride lo m (s/dw-make-f64-vec-mut m 0.0))))
+                 (topn-pos-scan ps stride base-k lo hi 0 m kl 0 0.0 buf
+                                (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))))))))
+
+  ;; Private zero-i64-param zone-map bounds loop (eliminates 3 KB __fx clone of dw-q3-dense-bounds!).
+  ;; cfg = (ns, key-c, amt-c, tnm); st = (si, mn, mx, has, pos).
+  (def- q3-bounds-loop ((stripes (pvec c/DwStripe)) (cfg (tuple i64 i64 i64 str))
+                   (st (tuple i64 i64 i64 bool bool))) -> (tuple i64 i64 bool bool)
+    (let ((si (vec-ref st 0)) (mn (vec-ref st 1)) (mx (vec-ref st 2)) (has (vec-ref st 3)) (pos (vec-ref st 4))
+          (tnm (vec-ref cfg 3)))
+      (if (fx>= si (vec-ref cfg 0))
+        (ea-tup4 mn mx (and has (<= (- mx mn) 131071)) pos tnm)
+        (let* ((zms (c/dwstripe-zones (pvec-ref stripes si)))
+               (nxt (match (pvec-ref zms (vec-ref cfg 1))
+                      ((c/IntZone zmn zmx znn znl _)
+                       (if (or (fx> znl 0) (fx<= znn 0)) nil
+                         (match (pvec-ref zms (vec-ref cfg 2))
+                           ((c/FltZone amn _ _ anl anan flags)
+                            (if (fx> anl 0) nil
+                              (let ((mn2 (if (or (not has) (< zmn mn)) zmn mn)) (mx2 (if (or (not has) (> zmx mx)) zmx mx))
+                                    (pos2 (and pos (fx= anan 0) (fx= (fxand flags (c/ZM-FLAG-HAS-NEG-INF)) 0) (f64> amn 0.0))))
+                                (if (> (- mx2 mn2) 131071) nil (vec (fx+ si 1) mn2 mx2 t pos2)))))
+                           (_ nil))))
+                      (_ nil))))
+          (if (null nxt) (ea-tup4 0 0 nil nil tnm) (q3-bounds-loop stripes cfg nxt))))))
 
   ;; Compute global integer zone-map bounds [mn, mx] across stripes [si..ns); returns (vec mn mx ok pos-only). Shared with exec_par.
   (def dw-q3-dense-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (amt-c i64)
-                         (has bool) (mn i64) (mx i64) (pos bool) (tnm str)) -> (tuple i64 i64 bool bool)
-    (if (fx>= si ns)
-      (ea-tup4 mn mx (and has (<= (- mx mn) 131071)) pos tnm)
-      (let* ((st (pvec-ref stripes si)) (zms (c/dwstripe-zones st)))
-        (match (pvec-ref zms key-c)
-          ((c/IntZone zmn zmx znn znl _)
-           (if (or (fx> znl 0) (fx<= znn 0))
-             (ea-tup4 0 0 nil nil tnm)
-             (match (pvec-ref zms amt-c)
-               ((c/FltZone amn _ _ anl anan flags)
-                (if (fx> anl 0)
-                  (ea-tup4 0 0 nil nil tnm)
-                  (let ((mn2 (if (or (not has) (< zmn mn)) zmn mn)) (mx2 (if (or (not has) (> zmx mx)) zmx mx))
-                        (pos2 (and pos (fx= anan 0) (fx= (fxand flags (c/ZM-FLAG-HAS-NEG-INF)) 0) (f64> amn 0.0))))
-                    (if (> (- mx2 mn2) 131071)
-                      (ea-tup4 0 0 nil nil tnm)
-                      (dw-q3-dense-bounds stripes (fx+ si 1) ns key-c amt-c t mn2 mx2 pos2 tnm)))))
-               (_ (ea-tup4 0 0 nil nil tnm)))))
-          (_ (ea-tup4 0 0 nil nil tnm))))))
+                           (has bool) (mn i64) (mx i64) (pos bool) (tnm str)) -> (tuple i64 i64 bool bool)
+    (q3-bounds-loop stripes (vec ns key-c amt-c tnm) (vec si mn mx has pos)))
 
   ;; 2x-unrolled PerfectHashAggregate tight inner loop for base == 0 (0 bare u64, 0 mul.ovf!).
   (def- q3-dense-row0 ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
@@ -1424,14 +1391,8 @@
              (d0 (if (fixnump u0) u0 lim)) (sl (if (fx< d0 lim) d0 lim)))
         (q3-dense-tile base lim ks vs (fx+ i 1) n (f64-vec-set sums sl (f64+ (f64-vec-ref sums sl) (f64-vec-ref vs i)))))))
 
-  ;; Mark the slots of keys that occur, all of them in range.
-  (def- q3-dense-mark ((base i64) (ks i64-vec) (i i64) (n i64) (seen !u8-vec)) -> !u8-vec
-    (if (fx>= i n) seen
-      (let* ((u0 (u64-and (u64- (i64-vec-ref ks i) base) 1152921504606846975)) (sl (if (fixnump u0) u0 0)))
-        (q3-dense-mark base ks (fx+ i 1) n (u8-vec-set seen sl 1)))))
-
-  ;; Sum and mark the rows at cur for one tile in a single pass, with the sink of q3-dense-tile. Each tile scans every row,
-  ;; so two passes per tile would cost 20% more. The opaque return stops -O2 from adding an unboxed clone.
+  ;; Sum and mark the rows at cur in a single pass, with sink at slot lim (tiled general path).
+  ;; The opaque return stops -O2 from adding an unboxed clone.
   (def- q3-tile-run ((cur Q3Cur) (base i64) (lim i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec) (seen !u8-vec))
                     -> (pair f64-vec u8-vec)
     (if (fx>= i n)
@@ -1443,30 +1404,82 @@
         (q3-tile-run cur base lim ks vs (fx+ i 1) n (f64-vec-set sums sl (f64+ (f64-vec-ref sums sl) (f64-vec-ref vs i)))
                      (u8-vec-set seen sl 1)))))
 
-  ;; Sum the rows of the next left NULL-free chunks by key. An empty seen vector means no caller needs it, since every amount is
-  ;; positive. The opaque return stops -O2 from adding an unboxed clone.
-  (def- q3-dense-loop ((sts (pvec c/DwStripe)) (si i64) (ci i64) (left i64) (key-c i64) (amt-c i64) (base i64) (tiled bool)
-                       (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
-    (if (fx<= left 0) (at (vec (cons sums seen)) 0)
-      (let* ((c (q3-chunk-at sts si ci)) (cols (c/dwchunk-cols (vec-ref c 0))) (lim (fx- (f64-vec-len sums) 1))
+  ;; Sum the next left NULL-free chunks into affine sums (lim = span is the tile sink slot when tiled=t!).
+  (def- q3-sums-loop ((sts (pvec c/DwStripe)) (si i64) (ci i64) (left i64) (key-c i64) (amt-c i64)
+                   (base i64) (span i64) (tiled bool) (sums !f64-vec)) -> !f64-vec
+    (if (fx<= left 0) sums
+      (let* ((c (q3-chunk-at sts si ci)) (cols (c/dwchunk-cols (vec-ref c 0)))
              (ks (match (pvec-ref cols key-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
              (vs (match (pvec-ref cols amt-c) ((c/ChunkF64 d _) d) (_ (f64-vec-make 0 0.0))))
              (n (if (fx= (f64-vec-len vs) 0) 0 (i64-vec-len ks)))
-             ((s1 !f64-vec) (cond (tiled (q3-dense-tile base lim ks vs 0 n sums)) ((fx= base 0) (q3-dense-row0 ks vs 0 n sums))
-                                  (t (q3-dense-row base ks vs 0 n sums))))
-             ((u1 !u8-vec) (if (fx= (u8-vec-len seen) 0) seen (q3-dense-mark base ks 0 n seen))))
-        (q3-dense-loop sts (vec-ref c 1) (fx+ (vec-ref c 2) 1) (fx- left 1) key-c amt-c base tiled s1 u1))))
+             ((s1 !f64-vec) (cond (tiled (q3-dense-tile base span ks vs 0 n sums))
+                                  ((fx= base 0) (q3-dense-row0 ks vs 0 n sums))
+                                  (t (q3-dense-row base ks vs 0 n sums)))))
+        (q3-sums-loop sts (vec-ref c 1) (fx+ (vec-ref c 2) 1) (fx- left 1) key-c amt-c base span tiled s1))))
+
+  ;; Fold (fold=t) or pack (fold=nil) remaining positive lanes rgs using ONE reusable tmp buffer (exact left-fold order!).
+  (def- q3-pos-ranges-loop ((sts (pvec c/DwStripe)) (rgs (list (pair i64 i64))) (key-c i64) (amt-c i64) (base i64) (span i64)
+                   (stride i64) (doff i64) (tiled bool) (fold bool) (out !f64-vec) (tmp !f64-vec)) -> !f64-vec
+    (if (null rgs) out
+      (let* ((rg (car rgs)) (lo (fx+ (car rg) 0)) (left (fx- (cdr rg) lo))
+             ((t1 !f64-vec) (q3-sums-loop sts 0 lo left key-c amt-c base span tiled tmp))
+             ((o1 !f64-vec) (if fold (q3-add-slice out t1 0 0 span) (q3-copy-at out doff t1 0 span)))
+             (rest (cdr rgs))
+             ((t2 !f64-vec) (if (null rest) t1 (q3-zero-f64 t1 0 stride))))
+        (q3-pos-ranges-loop sts rest key-c amt-c base span stride (if fold 0 (fx+ doff stride)) tiled fold o1 t2))))
+
+  ;; Execute a contiguous group of positive dense Q3 lanes: fold prefix lanes via 2-buffer streaming fold, or pack into 1 leaf.
+  (def dw-q3-dense-pos-group ((sts (pvec c/DwStripe)) (rgs (list (pair i64 i64))) (key-c i64) (amt-c i64)
+                              (base i64) (span i64) (tiled bool) (fold bool)) -> f64-vec
+    (let ((stride (if tiled (fx+ span 1) span)))
+      (if (null rgs) (s/dw-make-f64-vec stride 0.0)
+        (let* ((rg0 (car rgs)) (lo0 (fx+ (car rg0) 0)) (rest (cdr rgs))
+               (sz (if (or fold (null rest)) stride (fx* (len rgs) stride)))
+               ((out !f64-vec) (q3-sums-loop sts 0 lo0 (fx- (cdr rg0) lo0) key-c amt-c base span tiled
+                                          (s/dw-make-f64-vec-mut sz 0.0))))
+          (if (null rest) out
+            (q3-pos-ranges-loop sts rest key-c amt-c base span stride (if fold 0 stride) tiled fold out
+                       (s/dw-make-f64-vec-mut stride 0.0)))))))
+
+  ;; Mark the slots of keys that occur, all of them in range (tight 5-param leaf -> bounds & writable hoisted!).
+  (def- q3-dense-mark ((base i64) (ks i64-vec) (i i64) (n i64) (seen !u8-vec)) -> !u8-vec
+    (if (fx>= i n) seen
+      (let* ((u0 (u64-and (u64- (i64-vec-ref ks i) base) 1152921504606846975)) (sl (if (fixnump u0) u0 0)))
+        (q3-dense-mark base ks (fx+ i 1) n (u8-vec-set seen sl 1)))))
+
+  ;; Per-chunk sum + mark loop for untiled general dense Q3 (keeps each chunk's keys L1-hot, exact baseline speed!).
+  (def- q3-mark-loop ((sts (pvec c/DwStripe)) (si i64) (ci i64) (left i64) (key-c i64) (amt-c i64)
+                 (base i64) (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
+    (if (fx<= left 0) (at (vec (cons sums seen)) 0)
+      (let* ((c (q3-chunk-at sts si ci)) (cols (c/dwchunk-cols (vec-ref c 0)))
+             (ks (match (pvec-ref cols key-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+             (vs (match (pvec-ref cols amt-c) ((c/ChunkF64 d _) d) (_ (f64-vec-make 0 0.0))))
+             (n (if (fx= (f64-vec-len vs) 0) 0 (i64-vec-len ks)))
+             ((s1 !f64-vec) (if (fx= base 0) (q3-dense-row0 ks vs 0 n sums) (q3-dense-row base ks vs 0 n sums))))
+        (q3-mark-loop sts (vec-ref c 1) (fx+ (vec-ref c 2) 1) (fx- left 1) key-c amt-c base s1 (q3-dense-mark base ks 0 n seen)))))
+
+  ;; Private zero-i64-param worker for dw-q3-dense-range (eliminates __fx clones of both dw-q3-dense-range & q3-sums-loop!).
+  ;; cfg = (lo, hi, key-c, amt-c, base, span, tiled, pos).
+  (def- q3-dense-range ((sts (pvec c/DwStripe)) (cfg (tuple i64 i64 i64 i64 i64 i64 bool bool))) -> (pair f64-vec u8-vec)
+    (let ((lo (fx+ (vec-ref cfg 0) 0)) (hi (fx+ (vec-ref cfg 1) 0)) (key-c (fx+ (vec-ref cfg 2) 0))
+          (amt-c (fx+ (vec-ref cfg 3) 0)) (base (fx+ (vec-ref cfg 4) 0)) (span (fx+ (vec-ref cfg 5) 0))
+          (tiled (vec-ref cfg 6)) (pos (vec-ref cfg 7)))
+      (cond
+        ((and tiled (not pos))
+         (q3-tile-run (make-q3cur sts key-c amt-c 0 lo 0 lo hi) base span (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
+                      (s/dw-make-f64-vec-mut (fx+ span 1) 0.0) (u8-vec-make (fx+ span 1) 0)))
+        ((not pos)
+         (q3-mark-loop sts 0 lo (fx- hi lo) key-c amt-c base (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0)))
+        (t
+         (at (vec (cons (q3-sums-loop sts 0 lo (fx- hi lo) key-c amt-c base span tiled
+                                   (s/dw-make-f64-vec-mut (if tiled (fx+ span 1) span) 0.0))
+                        (u8-vec-make 0 0))) 0)))))
 
   ;; PerfectHashAggregate of chunks [lo..hi), without NULLs, over keys [base .. base + span). Shared by both engines.
-  ;; Returns (sums . seen), with seen empty when pos says that every amount is positive. When tiled, keys of other tiles
-  ;; go to one extra slot at the end.
+  ;; Returns (sums . seen), with seen empty when pos says that every amount is positive. When tiled, slot span is sink.
   (def dw-q3-dense-range ((sts (pvec c/DwStripe)) (lo i64) (hi i64) (key-c i64) (amt-c i64) (base i64) (span i64) (tiled bool)
                           (pos bool)) -> (pair f64-vec u8-vec)
-    (if (and tiled (not pos))
-      (q3-tile-run (make-q3cur sts key-c amt-c 0 lo 0 lo hi) base span (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
-                   (s/dw-make-f64-vec-mut (fx+ span 1) 0.0) (u8-vec-make (fx+ span 1) 0))
-      (q3-dense-loop sts 0 lo (fx- hi lo) key-c amt-c base tiled
-                     (s/dw-make-f64-vec-mut (if tiled (fx+ span 1) span) 0.0) (u8-vec-make (if pos 0 span) 0))))
+    (q3-dense-range sts (vec lo hi key-c amt-c base span tiled pos)))
 
   ;; Execute Q3 high-card GROUP BY i64-key -> SUM(f64) + deterministic Top-K (rev DESC, key ASC).
   (def- q3-radix-topn-impl ((sbbf-tbl i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
@@ -1523,31 +1536,18 @@
       ((fx<= (cmp-rows-keys (car a) (car b) keys 0 nk) 0) (merge-rows-loop (cdr a) b keys nk (cons (car a) acc)))
       (t (merge-rows-loop a (cdr b) keys nk (cons (car b) acc)))))
 
-  ;; Contiguous stable split taking first half [0..mid) and second half [mid..len) preserving relative order!
-  (def- split-rows-at ((xs (list (pvec s/DwVal))) (rem i64) (acc (list (pvec s/DwVal))))
-                      -> (pair (list (pvec s/DwVal)) (list (pvec s/DwVal)))
-    (if (or (fx<= rem 0) (null xs)) (cons (reverse acc) xs) (split-rows-at (cdr xs) (fx- rem 1) (cons (car xs) acc))))
-
-  ;; Split row list contiguously at midpoint so dw-exec-sort-rows is strictly stable!
-  (def- split-rows-list ((xs (list (pvec s/DwVal))) (_a (list (pvec s/DwVal))) (_b (list (pvec s/DwVal))))
-                        -> (pair (list (pvec s/DwVal)) (list (pvec s/DwVal)))
-    (split-rows-at xs (fxshr (len xs) 1) nil))
-
   ;; Deterministic stable merge-sort on row list using keys.
   (def dw-exec-sort-rows ((rows (list (pvec s/DwVal))) (keys (pvec p/DwSortKey))) -> (list (pvec s/DwVal))
-    (if (or (null rows) (null (cdr rows)))
-      rows
-      (let ((halves (split-rows-list rows nil nil)))
+    (if (or (null rows) (null (cdr rows))) rows
+      (let ((halves (split-list-at rows (fxshr (len rows) 1) nil)))
         (merge-rows-loop (dw-exec-sort-rows (car halves) keys)
                          (dw-exec-sort-rows (cdr halves) keys) keys (pvec-len keys) nil))))
 
-  ;; General aggregate accumulator state (exact 117-bit accumulators for BOTH Int & Dec64 SUM and AVG!).
+  ;; General aggregate accumulator state (exact 117-bit accumulators shared by Int & Dec64 SUM and AVG!).
   (data GenAggState
     (GenCnt (n i64))
     (GenIntSum (acc s/IntSum117))
     (GenDecSum (acc s/IntSum117) (scale i64))
-    (GenIntAvg (acc s/IntSum117))
-    (GenDecAvg (acc s/IntSum117) (scale i64))
     (GenFltSum (acc s/SafeNeumaier))
     (GenMinMax (best (? s/DwVal)))
     (GenDistinct (seen (map str bool))))
@@ -1623,9 +1623,9 @@
       ((s/DwValI32 x) (cat "I" (str x)))
       ((s/DwValF64 x) (agg-f64-key x))
       ((s/DwValF32 x) (agg-f64-key x))
-      ((s/DwValBool b) (if b "B1" "B0"))
+      ((s/DwValBool b) (if b "T" "F"))
       ((s/DwValStr st) (cat "S" (str (len st)) ":" st))
-      ((s/DwValBytes st) (cat "Y" (str (len st)) ":" st))
+      ((s/DwValBytes st) (cat "B" (str (len st)) ":" st))
       ((s/DwValDec64 x sc) (agg-dec64-key x sc))
       (_ "X")))
 
@@ -1644,111 +1644,49 @@
   (def- init-gen-aggs ((aggs (pvec p/DwAggSpec)) (i i64) (n i64) (acc (pvec GenAggState))) -> (pvec GenAggState)
     (if (fx>= i n) acc (init-gen-aggs aggs (fx+ i 1) n (pvec-push acc (init-gen-agg (pvec-ref aggs i))))))
 
+  ;; Shared integer/float update helpers for SUM/AVG state transitions.
+  (def- update-num-agg ((st GenAggState) (v s/DwVal) (tag str)) -> (res/Result GenAggState s/DwErr)
+    (if (s/dw-val-null-p v) (res/Ok st)
+      (match v
+        ((s/DwValI64 x)
+         (match st
+           ((GenIntSum is) (res/Ok (GenIntSum (s/dw-isum-add is x))))
+           ((GenFltSum sn) (if (fx= (s/safeneumaier-cnt sn) 0) (res/Ok (GenIntSum (s/dw-isum-add (s/dw-isum-zero) x)))
+                             (res/Ok (GenFltSum (s/dw-sn-add sn (f64 x))))))
+           (_ (res/Err (s/DwErrTypeError (cat "incompatible " tag " state for i64"))))))
+        ((s/DwValI32 x)
+         (match st
+           ((GenIntSum is) (res/Ok (GenIntSum (s/dw-isum-add is x))))
+           ((GenFltSum sn) (if (fx= (s/safeneumaier-cnt sn) 0) (res/Ok (GenIntSum (s/dw-isum-add (s/dw-isum-zero) x)))
+                             (res/Ok (GenFltSum (s/dw-sn-add sn (f64 x))))))
+           (_ (res/Err (s/DwErrTypeError (cat "incompatible " tag " state for i32"))))))
+        ((s/DwValDec64 x sc)
+         (match st
+           ((GenDecSum is dsc) (if (fx= sc dsc) (res/Ok (GenDecSum (s/dw-isum-add is x) dsc))
+                                 (res/Err (s/DwErrTypeError (cat "Dec64 scale mismatch in " tag)))))
+           ((GenFltSum sn) (if (fx= (s/safeneumaier-cnt sn) 0) (res/Ok (GenDecSum (s/dw-isum-add (s/dw-isum-zero) x) sc))
+                             (res/Err (s/DwErrTypeError (cat "cannot mix Dec64 and float in " tag)))))
+           (_ (res/Err (s/DwErrTypeError (cat "incompatible " tag " state for Dec64"))))))
+        ((s/DwValF64 x)
+         (match st ((GenFltSum sn) (res/Ok (GenFltSum (s/dw-sn-add sn x))))
+           ((GenIntSum is) (res/Ok (GenFltSum (s/dw-sn-add (isum->sn is) x))))
+           (_ (res/Err (s/DwErrTypeError (cat "cannot mix f64 into decimal " tag))))))
+        ((s/DwValF32 x)
+         (match st ((GenFltSum sn) (res/Ok (GenFltSum (s/dw-sn-add sn x))))
+           ((GenIntSum is) (res/Ok (GenFltSum (s/dw-sn-add (isum->sn is) x))))
+           (_ (res/Err (s/DwErrTypeError (cat "cannot mix f32 into decimal " tag))))))
+        (_ (res/Err (s/DwErrTypeError (cat tag " unsupported for non-numeric value")))))))
+
   ;; Update one GenAggState with scalar value v (exact Dec64 support & fail-closed type checks!).
   (def- update-gen-agg ((op p/DwAggOp) (st GenAggState) (v s/DwVal)) -> (res/Result GenAggState s/DwErr)
     (match op
       (p/AggCountStar (res/Ok (match st ((GenCnt n) (GenCnt (fx+ n 1))) (_ st))))
       (p/AggCount (res/Ok (if (s/dw-val-null-p v) st (match st ((GenCnt n) (GenCnt (fx+ n 1))) (_ st)))))
-      (p/AggCountDistinct
-       (res/Ok (if (s/dw-val-null-p v)
-                 st
-                 (match st ((GenDistinct m) (GenDistinct (map-put m (distinct-val-key v) t))) (_ st)))))
-      (p/AggSum
-       (if (s/dw-val-null-p v)
-         (res/Ok st)
-         (match v
-           ((s/DwValI64 x)
-            (match st
-              ((GenIntSum is) (res/Ok (GenIntSum (s/dw-isum-add is x))))
-              ((GenFltSum sn)
-               (if (fx= (s/safeneumaier-cnt sn) 0)
-                 (res/Ok (GenIntSum (s/dw-isum-add (s/dw-isum-zero) x)))
-                 (res/Ok (GenFltSum (s/dw-sn-add sn (f64 x))))))
-              (_ (res/Err (s/DwErrTypeError "incompatible SUM state for i64")))))
-           ((s/DwValI32 x)
-            (match st
-              ((GenIntSum is) (res/Ok (GenIntSum (s/dw-isum-add is x))))
-              ((GenFltSum sn)
-               (if (fx= (s/safeneumaier-cnt sn) 0)
-                 (res/Ok (GenIntSum (s/dw-isum-add (s/dw-isum-zero) x)))
-                 (res/Ok (GenFltSum (s/dw-sn-add sn (f64 x))))))
-              (_ (res/Err (s/DwErrTypeError "incompatible SUM state for i32")))))
-           ((s/DwValDec64 x sc)
-            (match st
-              ((GenDecSum is dsc)
-               (if (fx= sc dsc)
-                 (res/Ok (GenDecSum (s/dw-isum-add is x) dsc))
-                 (res/Err (s/DwErrTypeError "Dec64 scale mismatch in SUM"))))
-              ((GenFltSum sn)
-               (if (fx= (s/safeneumaier-cnt sn) 0)
-                 (res/Ok (GenDecSum (s/dw-isum-add (s/dw-isum-zero) x) sc))
-                 (res/Err (s/DwErrTypeError "cannot mix Dec64 and float in SUM"))))
-              (_ (res/Err (s/DwErrTypeError "incompatible SUM state for Dec64")))))
-           ((s/DwValF64 x)
-            (match st
-              ((GenFltSum sn) (res/Ok (GenFltSum (s/dw-sn-add sn x))))
-              ((GenIntSum is) (res/Ok (GenFltSum (s/dw-sn-add (isum->sn is) x))))
-              (_ (res/Err (s/DwErrTypeError "cannot mix f64 into decimal SUM")))))
-           ((s/DwValF32 x)
-            (match st
-              ((GenFltSum sn) (res/Ok (GenFltSum (s/dw-sn-add sn x))))
-              ((GenIntSum is) (res/Ok (GenFltSum (s/dw-sn-add (isum->sn is) x))))
-              (_ (res/Err (s/DwErrTypeError "cannot mix f32 into decimal SUM")))))
-           (_ (res/Err (s/DwErrTypeError "SUM unsupported for non-numeric value"))))))
-      (p/AggAvg
-       (if (s/dw-val-null-p v)
-         (res/Ok st)
-         (match v
-           ((s/DwValI64 x)
-            (match st
-              ((GenIntAvg is) (res/Ok (GenIntAvg (s/dw-isum-add is x))))
-              ((GenFltSum sn)
-               (if (fx= (s/safeneumaier-cnt sn) 0)
-                 (res/Ok (GenIntAvg (s/dw-isum-add (s/dw-isum-zero) x)))
-                 (res/Ok (GenFltSum (s/dw-sn-add sn (f64 x))))))
-              (_ (res/Err (s/DwErrTypeError "incompatible AVG state for i64")))))
-           ((s/DwValI32 x)
-            (match st
-              ((GenIntAvg is) (res/Ok (GenIntAvg (s/dw-isum-add is x))))
-              ((GenFltSum sn)
-               (if (fx= (s/safeneumaier-cnt sn) 0)
-                 (res/Ok (GenIntAvg (s/dw-isum-add (s/dw-isum-zero) x)))
-                 (res/Ok (GenFltSum (s/dw-sn-add sn (f64 x))))))
-              (_ (res/Err (s/DwErrTypeError "incompatible AVG state for i32")))))
-           ((s/DwValDec64 x sc)
-            (match st
-              ((GenDecAvg is dsc)
-               (if (fx= sc dsc)
-                 (res/Ok (GenDecAvg (s/dw-isum-add is x) dsc))
-                 (res/Err (s/DwErrTypeError "Dec64 scale mismatch in AVG"))))
-              ((GenFltSum sn)
-               (if (fx= (s/safeneumaier-cnt sn) 0)
-                 (res/Ok (GenDecAvg (s/dw-isum-add (s/dw-isum-zero) x) sc))
-                 (res/Err (s/DwErrTypeError "cannot mix Dec64 and float in AVG"))))
-              (_ (res/Err (s/DwErrTypeError "incompatible AVG state for Dec64")))))
-           ((s/DwValF64 x)
-            (match st
-              ((GenFltSum sn) (res/Ok (GenFltSum (s/dw-sn-add sn x))))
-              ((GenIntAvg is) (res/Ok (GenFltSum (s/dw-sn-add (isum->sn is) x))))
-              (_ (res/Err (s/DwErrTypeError "cannot mix f64 into decimal AVG")))))
-           ((s/DwValF32 x)
-            (match st
-              ((GenFltSum sn) (res/Ok (GenFltSum (s/dw-sn-add sn x))))
-              ((GenIntAvg is) (res/Ok (GenFltSum (s/dw-sn-add (isum->sn is) x))))
-              (_ (res/Err (s/DwErrTypeError "cannot mix f32 into decimal AVG")))))
-           (_ (res/Err (s/DwErrTypeError "AVG unsupported for non-numeric value"))))))
-      (p/AggMin
-       (res/Ok (if (s/dw-val-null-p v)
-                 st
-                 (match st
-                   ((GenMinMax cur) (if (or (null cur) (fx< (s/dw-val-cmp v cur) 0)) (GenMinMax v) st))
-                   (_ st)))))
-      (p/AggMax
-       (res/Ok (if (s/dw-val-null-p v)
-                 st
-                 (match st
-                   ((GenMinMax cur) (if (or (null cur) (fx> (s/dw-val-cmp v cur) 0)) (GenMinMax v) st))
-                   (_ st)))))))
+      (p/AggCountDistinct (res/Ok (if (s/dw-val-null-p v) st (match st ((GenDistinct m) (GenDistinct (map-put m (distinct-val-key v) t))) (_ st)))))
+      (p/AggSum (update-num-agg st v "SUM"))
+      (p/AggAvg (update-num-agg st v "AVG"))
+      (p/AggMin (res/Ok (if (s/dw-val-null-p v) st (match st ((GenMinMax cur) (if (or (null cur) (fx< (s/dw-val-cmp v cur) 0)) (GenMinMax v) st)) (_ st)))))
+      (p/AggMax (res/Ok (if (s/dw-val-null-p v) st (match st ((GenMinMax cur) (if (or (null cur) (fx> (s/dw-val-cmp v cur) 0)) (GenMinMax v) st)) (_ st)))))))
 
   ;; Finalize one GenAggState into output DwVal (fails closed with DwErrOverflow if IntSum117 > domain!).
   (def- finalize-gen-agg ((op p/DwAggOp) (st GenAggState)) -> (res/Result s/DwVal s/DwErr)
@@ -1758,84 +1696,52 @@
       (p/AggCountDistinct (res/Ok (match st ((GenDistinct m) (s/DwValI64 (len m))) (_ (s/DwValI64 0)))))
       (p/AggSum
        (match st
-         ((GenIntSum is)
-          (let ((r (s/dw-isum-finalize is)))
-            (cond
-              ((null r) (res/Ok (s/DwValNull)))
-              ((fixnump r) (res/Ok (s/DwValI64 r)))
-              (t (res/Err (s/DwErrOverflow "integer SUM exceeds 61-bit fixnum range"))))))
-         ((GenDecSum is sc)
-          (let ((r (s/dw-isum-finalize is)))
-            (cond
-              ((null r) (res/Ok (s/DwValNull)))
-              ((and (fixnump r) (s/dw-dec-valid-p r)) (res/Ok (s/DwValDec64 r sc)))
-              (t (res/Err (s/DwErrOverflow "Dec64 SUM exceeds symmetric domain"))))))
+         ((GenIntSum is) (let ((r (s/dw-isum-finalize is)))
+                           (cond ((null r) (res/Ok (s/DwValNull))) ((fixnump r) (res/Ok (s/DwValI64 r)))
+                                 (t (res/Err (s/DwErrOverflow "integer SUM exceeds 61-bit fixnum range"))))))
+         ((GenDecSum is sc) (let ((r (s/dw-isum-finalize is)))
+                              (cond ((null r) (res/Ok (s/DwValNull))) ((and (fixnump r) (s/dw-dec-valid-p r)) (res/Ok (s/DwValDec64 r sc)))
+                                    (t (res/Err (s/DwErrOverflow "Dec64 SUM exceeds symmetric domain"))))))
          ((GenFltSum sn) (let ((r (s/dw-sn-finalize sn))) (res/Ok (if (null r) (s/DwValNull) (s/DwValF64 r)))))
          (_ (res/Ok (s/DwValNull)))))
       (p/AggAvg
        (match st
-         ((GenIntAvg is)
-          (let ((r (s/dw-isum-finalize is)))
-            (if (null r)
-              (res/Ok (s/DwValNull))
-              (res/Ok (s/DwValF64 (s/dw-f64-canon (f64/ (f64 r) (f64 (s/intsum117-cnt is)))))))))
-         ((GenDecAvg is sc)
-          (let ((r (s/dw-isum-finalize is)))
-            (if (null r)
-              (res/Ok (s/DwValNull))
-              (res/Ok (s/DwValF64 (s/dw-f64-canon (f64/ (f64 r) (f64* (f64 (s/intsum117-cnt is)) (f64 (s/dw-dec-scale-pow10 sc))))))))))
+         ((GenIntSum is) (let ((r (s/dw-isum-finalize is)))
+                           (res/Ok (if (null r) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (f64/ (f64 r) (f64 (s/intsum117-cnt is)))))))))
+         ((GenDecSum is sc) (let ((r (s/dw-isum-finalize is)))
+                              (res/Ok (if (null r) (s/DwValNull)
+                                        (s/DwValF64 (s/dw-f64-canon (f64/ (f64 r) (f64* (f64 (s/intsum117-cnt is)) (f64 (s/dw-dec-scale-pow10 sc))))))))))
          ((GenFltSum sn) (let ((r (s/dw-sn-avg sn))) (res/Ok (if (null r) (s/DwValNull) (s/DwValF64 r)))))
          (_ (res/Ok (s/DwValNull)))))
       (_ (res/Ok (match st ((GenMinMax b) (if (null b) (s/DwValNull) b)) (_ (s/DwValNull)))))))
 
   ;; Build canonical string key for group columns (NULL == NULL; F32 & F64 normalized identically to canonical F64!).
   (def- row-group-key ((row (pvec s/DwVal)) (gcs (pvec i64)) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let* ((v (pvec-ref row (pvec-ref gcs i)))
-             (vs (match v
-                   (s/DwValNull "N")
-                   ((s/DwValI64 x) (cat "I" (str x)))
-                   ((s/DwValI32 x) (cat "I" (str x)))
-                   ((s/DwValF64 x) (agg-f64-key x))
-                   ((s/DwValF32 x) (agg-f64-key x))
-                   ((s/DwValBool b) (if b "T" "F"))
-                   ((s/DwValDec64 x sc) (agg-dec64-key x sc))
-                   ((s/DwValStr st) (cat "S" (str (len st)) ":" st))
-                   ((s/DwValBytes st) (cat "B" (str (len st)) ":" st)))))
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let ((vs (distinct-val-key (pvec-ref row (pvec-ref gcs i)))))
         (row-group-key row gcs (fx+ i 1) n (cons (cat (bytes-u32 (len vs)) vs) acc)))))
 
   ;; Update all aggregate accumulators [ai..na) for one row.
   (def- update-row-aggs ((row (pvec s/DwVal)) (aggs (pvec p/DwAggSpec)) (states (pvec GenAggState))
                          (ai i64) (na i64)) -> (res/Result (pvec GenAggState) s/DwErr)
-    (if (fx>= ai na)
-      (res/Ok states)
-      (let* ((sp (pvec-ref aggs ai)) (op (p/dwaggspec-op sp)) (expr (p/dwaggspec-expr sp)))
-        (match op
-          (p/AggCountStar
-           (match (update-gen-agg op (pvec-ref states ai) (s/DwValNull))
-             ((res/Err e) (res/Err e))
-             ((res/Ok ns) (update-row-aggs row aggs (pvec-set states ai ns) (fx+ ai 1) na))))
-          (_
-           (let ((val-res (if (null expr)
-                            (res/Ok (pvec-ref row (p/dwaggspec-col sp)))
-                            (es/dw-eval-expr-row expr row))))
-             (match val-res
-               ((res/Err e) (res/Err e))
-               ((res/Ok v)
-                (match (update-gen-agg op (pvec-ref states ai) v)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok ns) (update-row-aggs row aggs (pvec-set states ai ns) (fx+ ai 1) na)))))))))))
+    (if (fx>= ai na) (res/Ok states)
+      (let* ((sp (pvec-ref aggs ai)) (op (p/dwaggspec-op sp)) (expr (p/dwaggspec-expr sp))
+             (vr (match op
+                   (p/AggCountStar (res/Ok (s/DwValNull)))
+                   (_ (if (null expr) (res/Ok (pvec-ref row (p/dwaggspec-col sp))) (es/dw-eval-expr-row expr row))))))
+        (match vr
+          ((res/Err e) (res/Err e))
+          ((res/Ok v) (match (update-gen-agg op (pvec-ref states ai) v)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok ns) (update-row-aggs row aggs (pvec-set states ai ns) (fx+ ai 1) na))))))))
 
   ;; Fold all input rows into group map (key -> (group-vals . agg-states)).
   (def- agg-rows-loop ((rows (list (pvec s/DwVal))) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))
                        (gmap (map str (pair (pvec s/DwVal) (pvec GenAggState)))))
                        -> (res/Result (map str (pair (pvec s/DwVal) (pvec GenAggState))) s/DwErr)
-    (if (null rows)
-      (res/Ok gmap)
+    (if (null rows) (res/Ok gmap)
       (let* ((row (car rows)) (gk (row-group-key row gcs 0 (pvec-len gcs) nil))
-             (entry (if (map-has gmap gk)
-                      (map-get-or gmap gk (cons (pvec-empty) (pvec-empty)))
+             (entry (if (map-has gmap gk) (map-get-or gmap gk (cons (pvec-empty) (pvec-empty)))
                       (cons (extract-group-vals row gcs 0 (pvec-len gcs) (pvec-empty))
                             (init-gen-aggs aggs 0 (pvec-len aggs) (pvec-empty))))))
         (match (update-row-aggs row aggs (cdr entry) 0 (pvec-len aggs))
@@ -1849,8 +1755,7 @@
   ;; Finalize one group entry into a single output row (propagating DwErrOverflow cleanly).
   (def- finalize-group-row ((gvals (pvec s/DwVal)) (aggs (pvec p/DwAggSpec)) (states (pvec GenAggState))
                             (ai i64) (na i64) (acc (pvec s/DwVal))) -> (res/Result (pvec s/DwVal) s/DwErr)
-    (if (fx>= ai na)
-      (res/Ok acc)
+    (if (fx>= ai na) (res/Ok acc)
       (match (finalize-gen-agg (p/dwaggspec-op (pvec-ref aggs ai)) (pvec-ref states ai))
         ((res/Err e) (res/Err e))
         ((res/Ok v) (finalize-group-row gvals aggs states (fx+ ai 1) na (pvec-push acc v))))))
@@ -1859,8 +1764,7 @@
   (def- emit-groups-loop ((ks (list str)) (gmap (map str (pair (pvec s/DwVal) (pvec GenAggState))))
                           (aggs (pvec p/DwAggSpec)) (acc (list (pvec s/DwVal))))
                           -> (res/Result (list (pvec s/DwVal)) s/DwErr)
-    (if (null ks)
-      (res/Ok (reverse acc))
+    (if (null ks) (res/Ok (reverse acc))
       (let ((entry (map-get-or gmap (car ks) (cons (pvec-empty) (pvec-empty)))))
         (match (finalize-group-row (car entry) aggs (cdr entry) 0 (pvec-len aggs) (car entry))
           ((res/Err e) (res/Err e))
@@ -1868,38 +1772,29 @@
 
   ;; True iff every group-by column index in gcs[i..n) is within [0..ncols).
   (def- gcs-in-bounds-p ((gcs (pvec i64)) (ncols i64) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((c (pvec-ref gcs i))) (and (fx>= c 0) (fx< c ncols))) (gcs-in-bounds-p gcs ncols (fx+ i 1) n))
-      (t nil)))
+    (cond ((fx>= i n) t)
+          ((let ((c (pvec-ref gcs i))) (and (fx>= c 0) (fx< c ncols))) (gcs-in-bounds-p gcs ncols (fx+ i 1) n))
+          (t nil)))
 
   ;; True iff every direct aggregate column reference in aggs[i..n) is within [0..ncols).
   (def- aggs-in-bounds-p ((aggs (pvec p/DwAggSpec)) (ncols i64) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      (t
-       (let* ((sp (pvec-ref aggs i))
-              (ok (or (match (p/dwaggspec-op sp) (p/AggCountStar t) (_ nil))
-                      (not (null (p/dwaggspec-expr sp)))
-                      (let ((c (p/dwaggspec-col sp))) (and (fx>= c 0) (fx< c ncols))))))
-         (if ok (aggs-in-bounds-p aggs ncols (fx+ i 1) n) nil)))))
+    (if (fx>= i n) t
+      (let* ((sp (pvec-ref aggs i))
+             (ok (or (match (p/dwaggspec-op sp) (p/AggCountStar t) (_ nil)) (not (null (p/dwaggspec-expr sp)))
+                     (let ((c (p/dwaggspec-col sp))) (and (fx>= c 0) (fx< c ncols))))))
+        (if ok (aggs-in-bounds-p aggs ncols (fx+ i 1) n) nil))))
 
   ;; Execute general multi-key 3VL/bag HashAgg (GlobalAgg emits 1 row on Empty; grouped emits 0 rows!).
   (def dw-exec-agg-general ((rows (list (pvec s/DwVal))) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)))
                            -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (cond
       ((and (null rows) (fx= (pvec-len gcs) 0))
-       ;; SQL GlobalAgg over Empty emits 1 row (COUNT=0, SUM/AVG/MIN/MAX=NULL)!
        (let ((st0 (init-gen-aggs aggs 0 (pvec-len aggs) (pvec-empty))))
          (match (finalize-group-row (pvec-empty) aggs st0 0 (pvec-len aggs) (pvec-empty))
-           ((res/Err e) (res/Err e))
-           ((res/Ok r) (res/Ok (list r))))))
+           ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (list r))))))
       ((and (not (null rows))
             (let ((nc (pvec-len (car rows))))
-              (or (not (gcs-in-bounds-p gcs nc 0 (pvec-len gcs)))
-                  (not (aggs-in-bounds-p aggs nc 0 (pvec-len aggs))))))
+              (or (not (gcs-in-bounds-p gcs nc 0 (pvec-len gcs))) (not (aggs-in-bounds-p aggs nc 0 (pvec-len aggs))))))
        (res/Err (s/DwErrInvalidArg "aggregate or group column index out of bounds")))
-      (t
-       (match (agg-rows-loop rows gcs aggs (make-map))
-         ((res/Err e) (res/Err e))
-         ((res/Ok gmap) (emit-groups-loop (map-keys gmap) gmap aggs nil)))))))
+      (t (match (agg-rows-loop rows gcs aggs (make-map))
+           ((res/Err e) (res/Err e)) ((res/Ok gmap) (emit-groups-loop (map-keys gmap) gmap aggs nil)))))))
