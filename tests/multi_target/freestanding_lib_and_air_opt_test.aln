@@ -3476,11 +3476,11 @@
          (dis (if (and (not (null od)) (fx= (at cdg 0) 0))
                 (sh/exec-cmd (list od "-d" "--disassemble=rt_w2p_pool_decode_par" b-dg) "")
                 (list 0 "" "")))
-         (_ (if (null od) (print "[SKIP] par-worker-nursery-sym decode_par 512 KiB cutoff check: objdump not found") nil))
+         (_ (if (null od) (print "[SKIP] par-worker-nursery-sym decode_par 256 KiB cutoff check: objdump not found") nil))
          (dec-cut-ok
            (if (null od) t
              (let* ((dtxt (if (and (fx= (at cdg 0) 0) (fx= (at dis 0) 0)) (at dis 1) ""))
-                    (cpos (string-find dtxt "$0x80000," 0))
+                    (cpos (string-find dtxt "$0x40000," 0))
                     (nl1 (if (fx>= cpos 0) (string-find dtxt "\n" cpos) -1))
                     (nl2 (if (fx>= nl1 0) (string-find dtxt "\n" (fx+ nl1 1)) -1))
                     (jline (if (fx> nl2 nl1) (sub dtxt (fx+ nl1 1) nl2) ""))

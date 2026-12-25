@@ -637,7 +637,7 @@
 ;; Part 4 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-04 ()
   '(
-    ;; Map and install an initial old-gen of (isz & -4) bytes (draining rt_slab_pool on Linux ENOMEM) and apply the
+    ;; Map and install an initial old-gen of (isz & -4) bytes (draining rt_slab_pool on Linux/Apple ENOMEM) and apply the
     ;; heap THP hint once at map time. Bit 1 (2): hint whole region (skip = 0) for >= 2 MiB large allocs.
     ;; Bit 0 (1): called from rt_gc_run init-old (clamp sz to mcap; preserve any staged nursery in old-alt).
     ;; Returns the mapped base (> 0) on success, or 0 on failure.
@@ -654,6 +654,7 @@
                 (progn (sys-void munmap alt_s (- alt_e alt_s)) (tc-store old-alt-start 0) (tc-store old-alt-end 0))))))
         (let ((m i64 0))
           (impl (linux-kernel (set! m (call "rt_w1s_mmap_or_drain" sz)))
+            (apple (set! m (call "rt_w1s_mmap_or_drain" sz)))
             (portable (set! m (sys mmap 0 sz 3 34 -1 0))))
           (if (<= m 0) (ret 0))
           (tc-store old-start m) (tc-store old-bump m) (tc-store old-end (+ m sz))
@@ -1159,19 +1160,23 @@
              (impl (wasm32 (progn))
                (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
              (hp-set saved_hp) (ret v)))))
-     ;; Map `sz` anonymous RW bytes; on Linux ENOMEM for a valid size (1 B..8 GiB), drain rt_slab_pool once and retry.
+     ;; Map `sz` anonymous RW bytes; on Linux/Apple ENOMEM for a valid size (1 B..8 GiB), drain rt_slab_pool once and retry.
      (routine "rt_w1s_mmap_or_drain" ((sz i64)) -> (i64)
        (attrs noguard no-tc)
        (impl
-         (linux-kernel
+         (windows (ret (sys mmap 0 sz 3 34 -1 0)))
+         (wasm32 (ret (sys mmap 0 sz 3 34 -1 0)))
+         (alienos (ret (sys mmap 0 sz 3 34 -1 0)))
+         (portable
            (let ((did i64 0))
              (while (== 1 1)
-               (let ((m i64 (sys mmap 0 sz 3 34 -1 0)))
+               (let ((m i64 0))
+                 (impl (apple (set! m (call "rt_pal_mmap_anon_raw" sz)))
+                   (portable (set! m (sys mmap 0 sz 3 34 -1 0))))
                  (if (or (!= m -12) (!= (shr (- sz 1) 33) 0) (!= did 0)) (ret m))
                  (if (== (call "rt_w1s_slab_pool_op" 2 0 0) 0) (break))
                  (set! did 1)))
-             (ret -12)))
-         (portable (ret (sys mmap 0 sz 3 34 -1 0)))))
+             (ret -12)))))
      ;; Keep future finalization separate from the shared slab table.
      )))
 
@@ -1237,21 +1242,27 @@
           (call-void "rt_w1s_sbin_mark_in" tab m))))
    ))
 
-;; Compact exact-size slab pool (<= 64 slabs / <= 72 MiB single-thread & --lib + 1 oversized slot <= 128 MiB / 193 MiB static multicore cap) aliased when arena slabs are unreachable.
+;; Compact exact-size slab pool (<= 256 slabs / <= 72 MiB single-thread, --lib & Apple + 1 oversized slot <= 128 MiB / 193 MiB static multicore cap) aliased when arena slabs are unreachable.
 (def- xa-air-rt-w1s-slab-pool-noar ()
   '(
     (parse-s "rt_w1s_slab_pool_op_noar" (($x7 op a b)) (i64) (attrs noguard no-tc)
-      "(routine \"rt_w1s_slab_pool_op_noar\" (($x7 op a b)) -> (i64) (attrs noguard no-tc) (impl (linux-kernel (let
+      "(routine \"rt_w1s_slab_pool_op_noar\" (($x7 op a b)) -> (i64) (attrs noguard no-tc) (impl (windows
+      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
+      (if (== op 1) (sys-void munmap a b)) (ret 0)) (wasm32
+      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
+      (if (== op 1) (sys-void munmap a b)) (ret 0)) (alienos
+      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
+      (if (== op 1) (sys-void munmap a b)) (ret 0)) (portable (let
       ((p ptr (i64->ptr (sym-addr \"rt_slab_pool\"))) ($x2 res 0 ev_h 0)) ($x11 (== op 1) (let
       ((mp ptr (i64->ptr a))) ($x11 (== (load i64 mp 16) 0) (let ((ot i64 (shr (load i64 mp 48) 8)))
       (if (and (u>= ot 16) (u<= ot (- b 56))) (store i64 mp (+ ot 48) 0)) (store i64 mp 48 0) (store i64 mp 56 0)))))
       (while (== 1 1) (if
-      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 262144) 133955584)))) (progn
+      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 131072) 134086656)))) (progn
       (while (or (!= (load-acq i64 p 0) 0) (!= (xchg i64 p 0 1) 0)) (spin-hint)) ($x8
       (cnt (load i64 p 8) tot (load i64 p 16) hd (load i64 p 24)) ($x13 op ($x9 (prev 0 cur hd) (while (!= cur 0)
       ($x9 (nxt (load i64 (i64->ptr cur) 0)) ($x11 (== (load i64 (i64->ptr cur) 8) a)
       ($x13 prev (store i64 p 24 nxt) (store i64 (i64->ptr prev) 0 nxt)) ($x3 p 8 (- cnt 1) 16 (- tot a)) (set! res cur)
-      (break)) ($x10 prev cur cur nxt)))) (if (== op 1) ($x9 (cap 75497472 mcnt 64) (impl (static (if
+      (break)) ($x10 prev cur cur nxt)))) (if (== op 1) ($x9 (cap 75497472 mcnt 256) (impl (static (if
       (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) (set! cap 202375168))) (portable (progn)))
       (if (u> b 134217728)
       (progn ($x3 (i64->ptr a) 0 0 8 b) (set! ev_h a)) (progn (while
@@ -1260,33 +1271,35 @@
       ($x10 ev_h hd hd nxt cnt (- cnt 1) tot (- tot eb)))) ($x3 (i64->ptr a) 0 hd 8 b)
       ($x3 p 8 (+ cnt 1) 16 (+ tot b) 24 a)))) (progn (set! ev_h hd) ($x3 p 8 0 16 0 24 0))))) (store-rel i64 p 0 0)))
       ($x11 (!= res 0) ($x3 (i64->ptr res) 0 0 8 0) (break)) (while (!= ev_h 0) ($x9
-      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (sys-void munmap ev_h eb) (set! res (+ res eb)) (set! ev_h nxt)))
-      (if (or (== op 1) (== b 0)) (break)) (set! res (sys mmap 0 a 3 34 -1 0))
+      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (impl (apple (call-void \"rt_pal_munmap_raw\" ev_h eb)) (portable (sys-void munmap ev_h eb))) (set! res (+ res eb)) (set! ev_h nxt)))
+      (if (or (== op 1) (== b 0)) (break)) (impl (apple (set! res (call \"rt_pal_mmap_anon_raw\" a))) (portable (set! res (sys mmap 0 a 3 34 -1 0))))
       (if (> res 0) (progn (set! res (or res (shr b 1))) (break)))
       (let ((er i64 res)) (set! res 0) (if (or (!= op 0) (!= er -12) (!= (shr (- a 1) 33) 0) (== (load-acq i64 p 8) 0)) (break)))
-      (set! op 2)) (ret res))) (apple
-      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
-      (if (== op 1) (call-void \"rt_pal_munmap_raw\" a b)) (ret 0)) (portable
-      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
-      (if (== op 1) (sys-void munmap a b)) (ret 0))))")
+      (set! op 2)) (ret res)))))")
   ))
 
 ;; Bounded process-wide large-slab reuse pool: intrusive LIFO list, guarded TC drop, bucketing, and worker (non-main == 2) direct alloc.
 ;; Layout of rt_slab_pool (544 B 16B-aligned in .bss): [0]=lock, [8]=cnt, [16]=total_bytes, [24]=head ([m+0]=next, [m+8]=bytes
 ;; inside exclusively owned dead slabs), [64]=arena_epoch_gen (separate cache line for rt_w1d_arena_epoch_get),
 ;; [128]=no_prefault (separate read-mostly cache line set by rt_cli_env_telemetry when ALIEN_NO_PREFAULT=1, and by rt_lib_do_init in --lib builds).
-;; cnt is strictly bounded (<=64, <=72 MiB single-thread/--lib + 1 oversized slot <=128 MiB, <=193 MiB static multicore), so
+;; cnt is strictly bounded (<=256, <=72 MiB single-thread/--lib/apple + 1 oversized slot <=128 MiB, <=193 MiB static multicore), so
 ;; O(1)-bounded traversal keeps rt_w1s_slab_pool_op compact for every compiled binary while eliminating mmap/munmap churn.
 (def- xa-air-rt-w1s-slab-pool ()
   (append (xa-air-rt-w1s-slab-pool-noar)
   '(
     (parse-s "rt_w1s_slab_pool_op" (($x7 op a b)) (i64) (attrs noguard no-tc)
-      "(routine \"rt_w1s_slab_pool_op\" (($x7 op a b)) -> (i64) (attrs noguard no-tc) (impl (linux-kernel (let
+      "(routine \"rt_w1s_slab_pool_op\" (($x7 op a b)) -> (i64) (attrs noguard no-tc) (impl (windows
+      (if (and (or (== op 0) (== op 3)) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
+      (if (== op 1) (sys-void munmap a b)) (ret 0)) (wasm32
+      (if (and (or (== op 0) (== op 3)) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
+      (if (== op 1) (sys-void munmap a b)) (ret 0)) (alienos
+      (if (and (or (== op 0) (== op 3)) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
+      (if (== op 1) (sys-void munmap a b)) (ret 0)) (portable (let
       ((p ptr (i64->ptr (sym-addr \"rt_slab_pool\"))) ($x2 res 0 ev_h 0)) ($x11 (== op 1) (let
       ((mp ptr (i64->ptr a))) ($x11 (== (load i64 mp 16) 0) (let ((ot i64 (shr (load i64 mp 48) 8)))
       (if (and (u>= ot 16) (u<= ot (- b 56))) (store i64 mp (+ ot 48) 0)) (store i64 mp 32 0) (store i64 mp 40 0) (store i64 mp 48 0) (store i64 mp 56 0)))))
       (while (== 1 1) (if
-      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 262144) 133955584)))) (progn
+      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 131072) 134086656)))) (progn
       (while (or (!= (load-acq i64 p 0) 0) (!= (xchg i64 p 0 1) 0)) (spin-hint)) ($x8
       (cnt (load i64 p 8) tot (load i64 p 16) hd (load i64 p 24)) (if (== (and op 1) (shr op 1))
       ($x8 (prev 0 cur hd bp 0 bc 0 bb -1 lim (select (== op 3) (shl a 1) a)) (while (!= cur 0)
@@ -1294,7 +1307,7 @@
       ($x11 (and (u>= eb a) (u<= eb lim) (u< eb bb)) ($x10 bp prev bc cur bb eb) (if (== eb a) (break)))
       ($x10 prev cur cur nxt))) ($x11 (!= bc 0) ($x9 (bn (load i64 (i64->ptr bc) 0))
       ($x13 bp (store i64 p 24 bn) (store i64 (i64->ptr bp) 0 bn)) ($x3 p 8 (- cnt 1) 16 (- tot bb)) (set! res bc))))
-      (if (== op 1) ($x9 (cap 75497472 mcnt 64) (impl (static (if
+      (if (== op 1) ($x9 (cap 75497472 mcnt 256) (impl (static (if
       (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) (set! cap 202375168))) (portable (progn)))
       (if (u> b 134217728)
       (progn ($x3 (i64->ptr a) 0 0 8 b) (set! ev_h a)) ($x8 (mcap (select (u> cap 134217728) cap 134217728)
@@ -1310,15 +1323,11 @@
       (progn (set! ev_h hd) ($x3 p 8 0 16 0 24 0))))) (store-rel i64 p 0 0)))
       ($x11 (!= res 0) (store i64 (i64->ptr res) 0 (select (== op 3) (load i64 (i64->ptr res) 8) 0))
       (store i64 (i64->ptr res) 8 0) (break)) (while (!= ev_h 0) ($x9
-      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (sys-void munmap ev_h eb) (set! res (+ res eb)) (set! ev_h nxt)))
-      (if (or (== op 1) (== b 0)) (break)) (set! res (sys mmap 0 a 3 34 -1 0))
+      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (impl (apple (call-void \"rt_pal_munmap_raw\" ev_h eb)) (portable (sys-void munmap ev_h eb))) (set! res (+ res eb)) (set! ev_h nxt)))
+      (if (or (== op 1) (== b 0)) (break)) (impl (apple (set! res (call \"rt_pal_mmap_anon_raw\" a))) (portable (set! res (sys mmap 0 a 3 34 -1 0))))
       (if (> res 0) (progn (set! res (or res (shr b 1))) (break)))
       (let ((er i64 res)) (set! res 0) (if (or (!= (and op 1) (shr op 1)) (!= er -12) (!= (shr (- a 1) 33) 0) (== (load-acq i64 p 8) 0)) (break)))
-      (set! op 2)) (ret res))) (apple
-      (if (and (or (== op 0) (== op 3)) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
-      (if (== op 1) (call-void \"rt_pal_munmap_raw\" a b)) (ret 0)) (portable
-      (if (and (or (== op 0) (== op 3)) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
-      (if (== op 1) (sys-void munmap a b)) (ret 0))))")
+      (set! op 2)) (ret res)))))")
     (routine "rt_w1s_slab_drop_tc" (($x7 tc m))
       ->
       ()
@@ -1328,7 +1337,7 @@
           ($x9 (bytes (load i64 mp 0))
             (if
               (and (!= tc 0)
-                (u<= (- bytes 262144) 133955584)
+                (u<= (- bytes 131072) 134086656)
                 (== (load i64 mp 16) 0)
                 (!= (and (load i64 mp 48) 4) 0)
                 (u>= (- (load i64 (i64->ptr (+ tc 320)) 0) 1) 2)
@@ -1341,6 +1350,9 @@
       ->
       (i64)
       (attrs noguard no-tc)
+      (if (u<= need 147456) (ret 147456))
+      (if (u<= need 278528) (ret 278528))
+      (if (u<= need 540672) (ret 540672))
       (if (u<= need 1064960) (ret 1064960))
       (if (u<= need 2113536) (ret 2113536))
       (if (u<= need 4210688) (ret 4210688))
@@ -1410,7 +1422,7 @@
                                   (portable (call-void "rt_w1s_thp_hint" m (and (+ totb 4151) -4096) -1)))))
                             (store i64 (i64->ptr m) (+ totb 48) 0))
                           (let ((mp ptr (i64->ptr m)) (fl i64 4))
-                            (if (and (not w2) (!= sub 16)) (set! fl 6))
+                            (if (!= sub 16) (progn (set! fl 6) (store i64 (i64->ptr (+ tc 73936)) 0 2)))
                             ($x3 mp 0 bytes 8 1 32 0 40 0 48 (or (shl totb 8) (or sub fl)) 56 n))
                           (if (!= (call "rt_w1s_los_reg" tc m totb 0) 0)
                             (set! out (or (+ m 48) fresh))))))))))
@@ -1456,6 +1468,7 @@
                   (nbytes i64 (call "rt_w1s_sbin_bytes" ncap))
                   (ntab i64 0))
              (impl (linux-kernel (set! ntab (call "rt_w1s_mmap_or_drain" nbytes)))
+               (apple (set! ntab (call "rt_w1s_mmap_or_drain" nbytes)))
                (portable (set! ntab (sys mmap 0 nbytes 3 34 -1 0))))
              (if (<= ntab 0) (progn (if (!= is_maj 2) (call-void "rt_w1s_slab_drop_tc" 0 m)) (ret 0)))
              ($x3 (i64->ptr ntab) 0 ncap 8 len)
@@ -1490,11 +1503,12 @@
                          (raw i64 0)
                          (m i64 0))
                     (impl
-                      (linux-kernel
-                        (set! raw (call "rt_w1s_slab_pool_op" 0 bytes 2))
-                        (set! m (and raw -2)))
+                      (windows (set! m (call "rt_w1s_slab_pool_op" 0 bytes 1)))
+                      (wasm32 (set! m (call "rt_w1s_slab_pool_op" 0 bytes 1)))
+                      (alienos (set! m (call "rt_w1s_slab_pool_op" 0 bytes 1)))
                       (portable
-                        (set! m (call "rt_w1s_slab_pool_op" 0 bytes 1))))
+                        (set! raw (call "rt_w1s_slab_pool_op" 0 bytes 2))
+                        (set! m (and raw -2))))
                     (if (!= m 0)
                       (progn
                         (impl (linux-kernel

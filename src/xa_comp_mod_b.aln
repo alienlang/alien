@@ -2926,9 +2926,9 @@
 
 ;; Emit shared x86-64 out-of-line slow half `rt_x64_wr_slow(r10=obj) -> r10=0|1` of `rt_w1d_vec_writable` (0 pushes,
 ;; clobbers only r10/r11/RFLAGS; works in both gs: and tc-r15 modes): checks sandbox 0|3, old-gen range, and exclusive
-;; non-frozen LOS slabs (`hdr & 4`, `refcnt == 1`, `freeze_memo == 0`). Outside with-arena, a regular-thread
-;; (`non-main != 2`) exclusive LOS hit self-heals TC+73936 = 2 for the inline loop fast path; pool workers keep
-;; in-place writes without arming TC+73936. When `ar-p` is non-nil (arenas/JIT/--lib), inside with-arena never arms
+;; non-frozen LOS slabs (`hdr & 4`, `refcnt == 1`, `freeze_memo == 0`). Outside with-arena, any thread (regular or
+;; pool worker) with an exclusive LOS hit self-heals TC+73936 = 2 for the inline loop fast path (pool scratch
+;; reset/exit clears TC+73936 = 0). When `ar-p` is non-nil (arenas/JIT/--lib), inside with-arena never arms
 ;; TC+73936 and accepts vectors carrying the exact active per-activation arena epoch (TC+70112) at `+totb-8`; when
 ;; `ar-p` is nil (standalone static executable without `rt_arena_enter`), fails closed whenever arena-base/depth != 0.
 (def xa-air-m4b-tramp-wr-slow-onto (acc ar-p)
@@ -2947,7 +2947,6 @@
       (mov-rm 10 11 -40) (cmp-ri 10 1) (jcc "ne" ".Lm4b_wrs_no")
       (mov-rm 10 11 0) (shr-ri 10 8) (add-rr 10 11)
       (mov-rm 10 10 0) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_no")
-      (mov-rgs 10 272) (cmp-ri 10 2) (jcc "e" ".Lm4b_wrs_yes")
       (mov-gsi64 73936 2)
       (label ".Lm4b_wrs_yes") (mov-ri 10 1) (ret)
       (label ".Lm4b_wrs_no") (xor-rr 10 10) (ret))
@@ -2968,7 +2967,6 @@
       (mov-rm 10 10 0) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_no")
       (mov-rgs 10 65488) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_archk")
       (mov-rgs 10 65496) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_archk")
-      (mov-rgs 10 272) (cmp-ri 10 2) (jcc "e" ".Lm4b_wrs_yes")
       (mov-gsi64 73936 2)
       (label ".Lm4b_wrs_yes") (mov-ri 10 1) (ret)
       (label ".Lm4b_wrs_no") (xor-rr 10 10) (ret)
