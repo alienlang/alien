@@ -355,6 +355,31 @@
     (if (and (s/contains a lib) (s/contains a ext) (s/contains a lnk) (not (s/contains b lib)) (s/contains b ext) (s/contains b lnk)) fails
       (progn (print (cat "[FAIL] README layout audit: " a b)) (fx+ fails 1)))))
 
+;; Renders all sources of checkout t0 to Python below t0. An empty string means success.
+(def- render-all ((bin str) (t0 str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "r=$PWD; cd \"$1\" && \"$2/alien-run\" --lib-dir \"$r/lib\" \"$r/tools/scripts/render-src.aln\" --all --langs py --out-dir \"$1/out\" --stamp-dir \"$1/st\" --render-bin \"$2/alien-render\" --no-derived-cache"
+                          "_" t0 bin) "")))
+    (if (fx= (at r 0) 0) "" (text-of r))))
+
+;; The renderer writes a file below its topic folder and removes that output when the folder is gone.
+(def- renders ((bin str) (top str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (sh/path-join top "rs")) (old (sh/path-join t0 "out/py/lib/t_mods/")) (new (sh/path-join t0 "out/py/lib/"))
+         (_l (lay-all t0 (list (raw "lib/TOPIC-FOLDERS" (marker)) (list "text" "lib/t_mods/acr_a.aln" (src "acr_a" "1")) (list "text" "lib/t_mods/acr_b.als" (src "acr_b" "1"))) nil))
+         (e1 (render-all bin t0)) (in1 (and (sh/file-p (cat old "acr_a.py")) (sh/file-p (cat old "acr_b.py")) (not (sh/file-p (cat new "acr_a.py")))))
+         (_m (sh/exec-cmd (list "/bin/sh" "-c" "cd \"$1/lib\" && mv t_mods/acr_a.aln . && rm -r t_mods" "_" t0) ""))
+         (e2 (render-all bin t0)) (in2 (and (sh/file-p (cat new "acr_a.py")) (not (sh/file-p (cat old "acr_a.py"))) (not (sh/file-p (cat old "acr_b.py"))))))
+    (if (and (equal e1 "") in1 (equal e2 "") in2) fails
+      (progn (print (cat "[FAIL] render-src: written " (str in1) " removed " (str in2) " " e1 e2)) (fx+ fails 1)))))
+
+;; The test runner lists `.aln` and `.als` files of topic folders, and nothing else.
+(def- listing ((bin str) (top str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (sh/path-join top "ls")) (prog (sh/path-join t0 "l.aln"))
+         (_l (lay-all t0 (list (raw "lib/TOPIC-FOLDERS" (marker)) (raw "lib/t_mods/a.aln" "") (raw "lib/t_mods/b.als" "") (raw "lib/t_mods/README.md" "") (raw "lib/c.aln" "")
+                               (raw "l.aln" (cat "(import str :as s)\n(import xa_run_tests_lib :as m)\n(def xa-cli-main () -> i64 (!io !fs-ro) (progn (print (string-join (s/sort-strings (m/xrt-topic-sources \"" t0 "\" \"lib\")) \" \")) 0))\n"))) nil))
+         (got (s/trim (text-of (sh/exec-cmd (list (cat bin "/alien-run") "--lib-dir" "lib" "--lib-dir" "tools" prog) "")))))
+    (if (equal got "lib/t_mods/a.aln lib/t_mods/b.als") fails
+      (progn (print (cat "[FAIL] test runner listing: " got)) (fx+ fails 1)))))
+
 ;; Path helpers that audits use.
 (def- helpers ((fails i64)) -> i64 (!io !fs-ro !try)
   (let ((ok (and (equal (mp/flat-path "lib/a/t_mods/b.aln") "lib/a/b.aln") (equal (mp/flat-path "lib/a/t_mods/b.als") "lib/a/b.als")
@@ -382,7 +407,7 @@
       ((or (equal bin "") (equal tmp "") (not (fx= (at b 0) 0))) (progn (print-err (cat "FAIL: setup: " (text-of b))) 1))
       (t
        (let* ((all (append (lookup-cases) (append (header-cases) (stop-cases)))) (cases (if root-user (readable all) all)) ; root reads every file
-              (f (helpers (readme-audit bin tmp (audits tmp (two-docs lsp tmp t "7 2 7" (two-docs lsp tmp nil "1 2 1" (index-life tmp (moves bin tmp (run-cases bin lsp tmp 0 cases 0))))))))))
+              (f (helpers (listing bin tmp (renders bin tmp (readme-audit bin tmp (audits tmp (two-docs lsp tmp t "7 2 7" (two-docs lsp tmp nil "1 2 1" (index-life tmp (moves bin tmp (run-cases bin lsp tmp 0 cases 0))))))))))))
          (sh/rm-rf tmp)
          (print (cat (if (fx= f 0) "[PASS]" "[FAIL]") " topic_folders_test: " (str (len cases)) " cases, 8 tool modes, " (str f) " failures"))
          (if (fx= f 0) 0 1))))))
