@@ -110,21 +110,14 @@
   ;; Packed i64->i64 Dual-Arena Shard Engine (Fast Mode + TTL Mode + Auto-Shrink)
   ;; ---------------------------------------------------------------------------
 
-  ;; Single-pass get-many over ks: probes each key once into (fks, fvs) and sends exact-sized reply (3x fewer probes!).
-  (def- i64-send-get-many ((tab &i64-vec) (ks i64-vec) (i i64) (kn i64)
-                           (fks !i64-vec) (fvs !i64-vec) (j i64)
+  ;; Single-pass get-many over ks via pure __pwf core/i64t-get-batch: hoisted seed/mask, zero (? i64) boxing!
+  (def- i64-send-get-many ((tab &i64-vec) (ks i64-vec) (kn i64)
                            (from (pid EtsI64Reply)) (ref i64)) -> bool !actors
-    (if (fx>= i kn)
-      (progn
-        (if (fx= j kn)
-          (send from (EtsI64ReplyMany ref fks fvs))
-          (send from (EtsI64ReplyMany ref (vec-sub fks 0 j) (vec-sub fvs 0 j))))
-        t)
-      (let* ((k (fx+ (i64-vec-ref ks i) 0))
-             (v (core/i64t-get tab k)))
-        (if (null v)
-          (i64-send-get-many tab ks (fx+ i 1) kn fks fvs j from ref)
-          (i64-send-get-many tab ks (fx+ i 1) kn (i64-vec-set fks j k) (i64-vec-set fvs j v) (fx+ j 1) from ref)))))
+    (bind ((fks i64-vec) (fvs i64-vec) (j i64)) (core/i64t-get-batch tab ks kn)
+      (if (fx= j kn)
+        (send from (EtsI64ReplyMany ref fks fvs))
+        (send from (EtsI64ReplyMany ref (vec-sub fks 0 j) (vec-sub fvs 0 j))))
+      t))
 
   ;; True iff inserting key into tab can succeed without exceeding the 8,388,608-slot shard cap.
   (def- i64-can-insert-p ((tab &i64-vec) (key i64)) -> bool
@@ -133,20 +126,15 @@
         (fx>= (core/i64t-find-slot tab key) 0)
         (core/i64t-can-grow-p tab)))
 
-  ;; Apply packed i64-vec batch in fast non-TTL mode with capacity check per entry.
-  (def- i64-fast-put-many ((tab !i64-vec) (ks i64-vec) (vs i64-vec) (i i64) (n i64)
+  ;; Apply packed i64-vec batch in fast non-TTL mode via pure __pwf core/i64t-put-batch.
+  (def- i64-fast-put-many ((tab !i64-vec) (ks i64-vec) (vs i64-vec) (n i64)
                            (from (pid EtsI64Reply)) (ref i64)) -> sym (!io !actors)
-    (if (fx>= i n)
-      (progn
-        (send from (EtsI64ReplyOk ref))
-        (i64-shard-loop-fast tab))
-      (let ((k (i64-vec-ref ks i)))
-        (if (not (i64-can-insert-p tab k))
-          (progn
-            (send from (EtsI64ReplyErr ref 'capacity))
-            (i64-shard-loop-fast tab))
-          (i64-fast-put-many (core/i64t-put tab k (i64-vec-ref vs i))
-            ks vs (fx+ i 1) n from ref)))))
+    (let* (((t1 !i64-vec) (core/i64t-put-batch tab ks vs n))
+           (rc (core/i64t-ret0 t1)))
+      (if (fx< rc 0)
+        (send from (EtsI64ReplyErr ref (if (fx= rc -1) 'capacity 'range)))
+        (send from (EtsI64ReplyOk ref)))
+      (i64-shard-loop-fast t1)))
 
   ;; Zero-TTL-overhead packed i64 shard TCO loop (1 register); promotes on first EtsI64CmdPutTtl.
   (def- i64-shard-loop-fast ((tab !i64-vec)) -> sym (!io !actors)
@@ -175,13 +163,22 @@
       ((EtsI64CmdIncr key delta from ref dl)
        (if (i64-expired-p dl)
          (i64-shard-loop-fast tab)
-         (let* ((cur-opt (core/i64t-get tab key))
-                (nxt (core/ets-i64-checked-add (if (null cur-opt) 0 cur-opt) delta)))
+         (let* ((slot (core/i64t-find-slot tab key))
+                (cur (cond ((fx>= slot 0) (core/i64t-val-at tab slot))
+                           ((fx= slot -2) (core/i64t-val0 tab))
+                           (t 0)))
+                (nxt (core/ets-i64-checked-add cur delta)))
            (cond
              ((null nxt)
               (send from (EtsI64ReplyErr ref 'overflow))
               (i64-shard-loop-fast tab))
-             ((and (null cur-opt) (not (i64-can-insert-p tab key)))
+             ((fx>= slot 0)
+              (send from (EtsI64ReplyInt ref nxt))
+              (i64-shard-loop-fast (core/i64t-set-val-at tab slot nxt)))
+             ((fx= slot -2)
+              (send from (EtsI64ReplyInt ref nxt))
+              (i64-shard-loop-fast (core/i64t-put-no-grow tab 0 nxt)))
+             ((not (i64-can-insert-p tab key))
               (send from (EtsI64ReplyErr ref 'capacity))
               (i64-shard-loop-fast tab))
              (t
@@ -190,12 +187,11 @@
       ((EtsI64CmdPutMany ks vs from ref dl)
        (if (i64-expired-p dl)
          (i64-shard-loop-fast tab)
-         (i64-fast-put-many tab ks vs 0 (i64-vec-len ks) from ref)))
+         (i64-fast-put-many tab ks vs (i64-vec-len ks) from ref)))
       ((EtsI64CmdGetMany ks from ref dl)
        (if (i64-expired-p dl)
          nil
-         (let ((kn (i64-vec-len ks)))
-           (i64-send-get-many tab ks 0 kn (i64-vec-make kn 0) (i64-vec-make kn 0) 0 from ref)))
+         (i64-send-get-many tab ks (i64-vec-len ks) from ref))
        (i64-shard-loop-fast tab))
       ((EtsI64CmdSize from ref dl)
        (if (i64-expired-p dl) nil (send from (EtsI64ReplyInt ref (core/i64t-size tab))))
@@ -360,37 +356,43 @@
   ;; Apply packed i64-vec batch in TTL mode (cancelling overwritten TTLs), then reply Ok.
   (def- i64-ttl-put-many ((tab !i64-vec) (tn !i32-vec) (w !i64-vec) (ks i64-vec) (vs i64-vec)
                           (i i64) (n i64) (from (pid EtsI64Reply)) (ref i64)) -> sym (!io !actors)
-    (if (fx>= i n)
-      (progn
-        (send from (EtsI64ReplyOk ref))
-        (i64-shard-loop-ttl tab tn w))
-      (let ((k (i64-vec-ref ks i))
-            (v (i64-vec-ref vs i)))
-        (if (and (not (fx= k 0)) (core/i64t-needs-grow-p tab) (fx< (core/i64t-find-slot tab k) 0))
-          (if (not (core/i64t-can-grow-p tab))
-            (progn
-              (send from (EtsI64ReplyErr ref 'capacity))
-              (i64-shard-loop-ttl tab tn w))
-            (let* ((ocap (core/i64t-cap tab))
-                   ((ntab !i64-vec) (core/i64t-grow-copy tab))
-                   (ncap (core/i64t-cap ntab))
-                   ((ntn !i32-vec) (core/i64t-remap-tnodes tab ntab tn (i32-vec-make ncap -1) 0 ocap))
-                   ((nw !i64-vec) (core/i64t-remap-wheel tab ntab tn w 0 ocap)))
-              (i64-ttl-put-many ntab ntn nw ks vs i n from ref)))
-          (let* (((tab1 !i64-vec) (core/i64t-put-no-grow tab k v))
-                 (slot (core/i64t-ret0 tab1)))
-            (cond
-              ((and (fx= slot -2) (fx>= (core/i64t-nid0 tab1) 0))
-               (let* ((nid (core/i64t-nid0 tab1))
-                      ((w1 !i64-vec) (wh/wheel-cancel w nid))
-                      ((tab2 !i64-vec) (core/i64t-set-nid0 tab1 -1)))
-                 (i64-ttl-put-many tab2 tn w1 ks vs (fx+ i 1) n from ref)))
-              ((and (fx>= slot 0) (fx>= (i32-vec-ref tn slot) 0))
-               (let* ((nid (i32-vec-ref tn slot))
-                      ((w1 !i64-vec) (wh/wheel-cancel w nid))
-                      ((tn1 !i32-vec) (i32-vec-set tn slot -1)))
-                 (i64-ttl-put-many tab1 tn1 w1 ks vs (fx+ i 1) n from ref)))
-              (t (i64-ttl-put-many tab1 tn w ks vs (fx+ i 1) n from ref))))))))
+    (cond
+      ((fx>= i n)
+       (progn
+         (send from (EtsI64ReplyOk ref))
+         (i64-shard-loop-ttl tab tn w)))
+      ((and (fx= i 0) (not (and (i64-vec-all-fixnum-p ks 0 n) (i64-vec-all-fixnum-p vs 0 n))))
+       (progn
+         (send from (EtsI64ReplyErr ref 'range))
+         (i64-shard-loop-ttl tab tn w)))
+      (t
+       (let ((k (fx+ (i64-vec-ref ks i) 0))
+             (v (fx+ (i64-vec-ref vs i) 0)))
+         (if (and (not (fx= k 0)) (core/i64t-needs-grow-p tab) (fx< (core/i64t-find-slot tab k) 0))
+           (if (not (core/i64t-can-grow-p tab))
+             (progn
+               (send from (EtsI64ReplyErr ref 'capacity))
+               (i64-shard-loop-ttl tab tn w))
+             (let* ((ocap (core/i64t-cap tab))
+                    ((ntab !i64-vec) (core/i64t-grow-copy tab))
+                    (ncap (core/i64t-cap ntab))
+                    ((ntn !i32-vec) (core/i64t-remap-tnodes tab ntab tn (i32-vec-make ncap -1) 0 ocap))
+                    ((nw !i64-vec) (core/i64t-remap-wheel tab ntab tn w 0 ocap)))
+               (i64-ttl-put-many ntab ntn nw ks vs i n from ref)))
+           (let* (((tab1 !i64-vec) (core/i64t-put-no-grow tab k v))
+                  (slot (core/i64t-ret0 tab1)))
+             (cond
+               ((and (fx= slot -2) (fx>= (core/i64t-nid0 tab1) 0))
+                (let* ((nid (core/i64t-nid0 tab1))
+                       ((w1 !i64-vec) (wh/wheel-cancel w nid))
+                       ((tab2 !i64-vec) (core/i64t-set-nid0 tab1 -1)))
+                  (i64-ttl-put-many tab2 tn w1 ks vs (fx+ i 1) n from ref)))
+               ((and (fx>= slot 0) (fx>= (i32-vec-ref tn slot) 0))
+                (let* ((nid (i32-vec-ref tn slot))
+                       ((w1 !i64-vec) (wh/wheel-cancel w nid))
+                       ((tn1 !i32-vec) (i32-vec-set tn slot -1)))
+                  (i64-ttl-put-many tab1 tn1 w1 ks vs (fx+ i 1) n from ref)))
+               (t (i64-ttl-put-many tab1 tn w ks vs (fx+ i 1) n from ref)))))))))
 
   ;; Compute remaining TTL in ms for an i64 key in TTL mode (>0 expiring, -1 persistent, -2 absent).
   (def- i64-ttl-of ((tab &i64-vec) (tn &i32-vec) (w &i64-vec) (key i64) (now-ms i64)) -> i64
@@ -454,8 +456,7 @@
       ((EtsI64CmdGetMany ks from ref dl)
        (if (i64-expired-with-p dl now-ns)
          nil
-         (let ((kn (i64-vec-len ks)))
-           (i64-send-get-many tab ks 0 kn (i64-vec-make kn 0) (i64-vec-make kn 0) 0 from ref)))
+         (i64-send-get-many tab ks (i64-vec-len ks) from ref))
        (i64-shard-loop-ttl tab tn w))
       (_ (i64-shard-loop-ttl tab tn w))))
 
@@ -664,12 +665,19 @@
           (send sh (EtsI64CmdIncr key delta me ref dl))
           (i64-await-int sh ref dl 25 25)))))
 
-  ;; Fused single-pass shard assignment + per-shard tally (eliminates separate tally pass; sids param 0 for __pwf!).
+  ;; True iff every lane in v[i..n) is a 61-bit fixnum (rejects wide 64-bit BigInt lanes uniformly without raising).
+  (def- i64-vec-all-fixnum-p ((v i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fixnump (i64-vec-ref v i)) (i64-vec-all-fixnum-p v (fx+ i 1) n))
+      (t nil)))
+
+  ;; Fused single-pass shard assignment + per-shard tally (ns > 1; inline keyed splitmix61+fastrange60, __pwf!).
   (def- i64-assign-tally ((sids !i32-vec) (cnts !i32-vec) (ks i64-vec) (i i64) (n i64)
                            (ns i64) (seed i64)) -> (values i32-vec i32-vec)
     (if (fx>= i n)
       (values sids cnts)
-      (let* ((sid (core/ets-shard-idx-i64-seeded (fx+ (i64-vec-ref ks i) 0) ns seed))
+      (let* ((sid (core/fastrange60 (core/splitmix61-seeded (fx+ (i64-vec-ref ks i) 0) seed) ns))
              (c (i32-vec-ref cnts sid)))
         (i64-assign-tally (i32-vec-set sids i sid) (i32-vec-set cnts sid (fx+ c 1)) ks (fx+ i 1) n ns seed))))
 
@@ -679,24 +687,24 @@
       (i32-vec-set offs ns acc)
       (i64-prefix-sums (i32-vec-set offs i acc) cnts (fx+ i 1) ns (fx+ acc (i32-vec-ref cnts i)))))
 
-  ;; Fused single-pass scatter of (keys, vals) by sids using running cursors cur (eliminates pos !i32-vec + 2 passes!).
+  ;; Fused single-pass scatter of (keys, vals) by sids using running cursors cur (unboxed i64-vec-ref unlocks __pwf!).
   (def- i64-scatter-kv ((pks !i64-vec) (pvs !i64-vec) (cur !i32-vec) (sids i32-vec)
                         (ks i64-vec) (vs i64-vec) (i i64) (n i64)) -> (values i64-vec i64-vec)
     (if (fx>= i n)
       (values pks pvs)
       (let* ((s (i32-vec-ref sids i))
              (p (i32-vec-ref cur s)))
-        (i64-scatter-kv (i64-vec-set pks p (i64-vec-ref ks i))
-          (i64-vec-set pvs p (i64-vec-ref vs i))
+        (i64-scatter-kv (i64-vec-set pks p (fx+ (i64-vec-ref ks i) 0))
+          (i64-vec-set pvs p (fx+ (i64-vec-ref vs i) 0))
           (i32-vec-set cur s (fx+ p 1)) sids ks vs (fx+ i 1) n))))
 
-  ;; Fused single-pass scatter of keys by sids using running cursors cur (eliminates pos !i32-vec + 1 pass!).
+  ;; Fused single-pass scatter of keys by sids using running cursors cur (unboxed i64-vec-ref unlocks __pwf!).
   (def- i64-scatter-k ((pks !i64-vec) (cur !i32-vec) (sids i32-vec) (ks i64-vec) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n)
       pks
       (let* ((s (i32-vec-ref sids i))
              (p (i32-vec-ref cur s)))
-        (i64-scatter-k (i64-vec-set pks p (i64-vec-ref ks i))
+        (i64-scatter-k (i64-vec-set pks p (fx+ (i64-vec-ref ks i) 0))
           (i32-vec-set cur s (fx+ p 1)) sids ks (fx+ i 1) n))))
 
   ;; Send one shard's [lo..hi) range as <= 65536-lane put-many chunks to stay under ACR message caps.
@@ -737,12 +745,13 @@
         ((EtsI64ReplyErr r2 _) (if (fx= r2 ref) nil (i64-await-writes n ref dl)))
         ((:after (i64-batch-wait dl)) nil))))
 
-  ;; Write packed i64-vec (keys, vals) across shards in parallel via O(N) scatter; failure may leave partial writes.
+  ;; Write packed i64-vec (keys, vals) across shards in parallel via O(N) scatter; returns nil on non-fixnum lanes.
   (def ets-i64-put-many ((tbl EtsI64Table) (keys i64-vec) (vals i64-vec)) -> bool (!io !actors)
     (let ((n (i64-vec-len keys)))
       (cond
         ((not (fx= n (i64-vec-len vals))) nil)
         ((fx= n 0) t)
+        ((or (not (i64-vec-all-fixnum-p keys 0 n)) (not (i64-vec-all-fixnum-p vals 0 n))) nil)
         (t
          (let* ((ns (etsi64table-n-shards tbl))
                 (svec (etsi64table-shards tbl))
@@ -833,30 +842,32 @@
         ((EtsI64ReplyErr r2 _) (if (fx= r2 ref) nil (i64-await-reads n ref dl kcs vcs tot)))
         ((:after (i64-batch-wait dl)) nil))))
 
-  ;; Read packed i64-vec keys across shards in parallel via O(N) scatter, returning (found-keys . found-vals).
+  ;; Read packed i64-vec keys across shards in parallel via O(N) scatter, returning (found-keys . found-vals) or nil on non-fixnum keys.
   (def ets-i64-get-many ((tbl EtsI64Table) (keys i64-vec)) -> (? (pair i64-vec i64-vec)) (!io !actors)
     (let ((n (i64-vec-len keys)))
-      (if (fx= n 0)
-        (cons (i64-vec-make 0 0) (i64-vec-make 0 0))
-        (let* ((ns (etsi64table-n-shards tbl))
-               (svec (etsi64table-shards tbl))
-               ((me (pid EtsI64Reply)) (self))
-               (ref (i64-fresh-ref))
-               (dl (i64-deadline)))
-          (if (fx= ns 1)
-            (let ((sh (vec-ref svec 0)))
-              (if (not (__acr_rt_pid_alive sh))
-                nil
-                (let ((sent (if (fx<= n 65536)
-                              (progn (send sh (EtsI64CmdGetMany keys me ref dl)) 1)
-                              (i64-send-get-range sh keys 0 n me ref dl 0))))
-                  (i64-await-reads sent ref dl nil nil 0))))
-            (bind ((sids i32-vec) (cnts i32-vec))
-                  (i64-assign-tally (i32-vec-make n 0) (i32-vec-make ns 0) keys 0 n ns (etsi64table-seed tbl))
-              (let* ((offs (i64-prefix-sums (i32-vec-make (fx+ ns 1) 0) cnts 0 ns 0))
-                     (pks (i64-scatter-k (i64-vec-make n 0) (vec-sub offs 0 ns) sids keys 0 n))
-                     (sent (i64-send-get-slices svec pks offs 0 ns me ref dl 0)))
-                (if (fx< sent 0) nil (i64-await-reads sent ref dl nil nil 0)))))))))
+      (cond
+        ((fx= n 0) (cons (i64-vec-make 0 0) (i64-vec-make 0 0)))
+        ((not (i64-vec-all-fixnum-p keys 0 n)) nil)
+        (t
+         (let* ((ns (etsi64table-n-shards tbl))
+                (svec (etsi64table-shards tbl))
+                ((me (pid EtsI64Reply)) (self))
+                (ref (i64-fresh-ref))
+                (dl (i64-deadline)))
+           (if (fx= ns 1)
+             (let ((sh (vec-ref svec 0)))
+               (if (not (__acr_rt_pid_alive sh))
+                 nil
+                 (let ((sent (if (fx<= n 65536)
+                               (progn (send sh (EtsI64CmdGetMany keys me ref dl)) 1)
+                               (i64-send-get-range sh keys 0 n me ref dl 0))))
+                   (i64-await-reads sent ref dl nil nil 0))))
+             (bind ((sids i32-vec) (cnts i32-vec))
+                   (i64-assign-tally (i32-vec-make n 0) (i32-vec-make ns 0) keys 0 n ns (etsi64table-seed tbl))
+               (let* ((offs (i64-prefix-sums (i32-vec-make (fx+ ns 1) 0) cnts 0 ns 0))
+                      (pks (i64-scatter-k (i64-vec-make n 0) (vec-sub offs 0 ns) sids keys 0 n))
+                      (sent (i64-send-get-slices svec pks offs 0 ns me ref dl 0)))
+                 (if (fx< sent 0) nil (i64-await-reads sent ref dl nil nil 0))))))))))
 
   ;; Fan out an integer query (kind 0 = size, 1 = expire-now) across all live i64 shards.
   (def- i64-fanout-int ((svec (vec (pid EtsI64Cmd))) (i i64) (n i64) (kind i64)

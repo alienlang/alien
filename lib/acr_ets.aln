@@ -912,20 +912,27 @@
       nil
       (reply-int (ets-rpc! tbl key me ref dl (EtsCmdUpdateCounter key delta me ref dl)))))
 
-  ;; Group validated read keys into a flat affine vector of per-shard lists using the table's HashDoS seed.
-  (def- ets-group-keys ((keys (list str)) (n i64) (seed i64) (groups (!vec (list str)))) -> (vec (list str))
-    (if (null keys)
-      groups
-      (let* ((key (car keys)) (idx (core/ets-shard-idx-str-seeded key n seed)))
-        (ets-group-keys (cdr keys) n seed (vec-set groups idx (cons key (vec-ref groups idx)))))))
+  ;; Validate and group read keys into per-shard lists in a single O(N) pass (nil if improper list or non-string).
+  (def- ets-group-keys ((keys (list str)) (n i64) (seed i64) (groups (!vec (list str)))) -> (? (vec (list str)))
+    (cond
+      ((null keys) groups)
+      ((or (not (pairp keys)) (not (stringp (car keys)))) nil)
+      (t (let* ((key (car keys)) (tl (cdr keys)) (idx (core/ets-shard-idx-str-seeded key n seed))
+                ((g1 (!vec (list str))) (vec-set groups idx (cons key (vec-ref groups idx)))))
+           (cond ((null tl) g1) ((pairp tl) (ets-group-keys tl n seed g1)) (t nil))))))
 
-  ;; Group validated write entries into a flat affine vector of per-shard reversed lists.
+  ;; Validate and group write entries into per-shard reversed lists in a single O(N) pass (nil if malformed).
   (def- ets-group-entries ((entries (list (pair str str))) (n i64) (seed i64)
-                            (groups (!vec (list (pair str str))))) -> (vec (list (pair str str)))
-    (if (null entries)
-      groups
-      (let* ((entry (car entries)) (idx (core/ets-shard-idx-str-seeded (car entry) n seed)))
-        (ets-group-entries (cdr entries) n seed (vec-set groups idx (cons entry (vec-ref groups idx)))))))
+                            (groups (!vec (list (pair str str))))) -> (? (vec (list (pair str str))))
+    (cond
+      ((null entries) groups)
+      ((not (pairp entries)) nil)
+      (t (let ((entry (car entries)))
+           (if (not (and (pairp entry) (stringp (car entry)) (stringp (cdr entry))))
+             nil
+             (let* ((tl (cdr entries)) (idx (core/ets-shard-idx-str-seeded (car entry) n seed))
+                    ((g1 (!vec (list (pair str str)))) (vec-set groups idx (cons entry (vec-ref groups idx)))))
+               (cond ((null tl) g1) ((pairp tl) (ets-group-entries tl n seed g1)) (t nil))))))))
 
   ;; Send one read batch per occupied shard; returns sent count or -1 if any target shard is dead.
   (def- ets-send-reads ((svec (vec (pid EtsShardCmd))) (groups (vec (list str))) (i i64) (n i64)
@@ -990,37 +997,45 @@
 
   ;; Read one snapshot per occupied shard in parallel, omitting missing keys; nil on malformed/dead/timeout.
   (def ets-get-many ((tbl EtsTable) (keys (list str))) -> (? (map str str)) (!io !actors)
-    (cond
-      ((null keys) (map))
-      ((not (ets-valid-keys-p keys)) nil)
-      (t
-       (let* ((n (etstable-n-shards tbl)) (svec (etstable-shard-vec tbl))
-              ((me (pid EtsShardReply)) (self)) (ref (ets-fresh-ref)) (dl (ets-deadline)))
-         (if (fx= n 1)
-           (let ((sh (vec-ref svec 0)))
-             (if (not (__acr_rt_pid_alive sh))
-               nil
-               (progn (send sh (EtsCmdGetMany keys me ref dl)) (ets-await-reads 1 ref dl (make-map)))))
-           (let* ((groups (ets-group-keys keys n (etstable-seed tbl) (vec-make n nil)))
-                  (sent (ets-send-reads svec groups 0 n me ref dl 0)))
-             (if (fx< sent 0) nil (ets-await-reads sent ref dl (make-map)))))))))
+    (if (null keys)
+      (map)
+      (let* ((n (etstable-n-shards tbl)) (svec (etstable-shard-vec tbl)))
+        (if (fx= n 1)
+          (if (not (ets-valid-keys-p keys))
+            nil
+            (let ((sh (vec-ref svec 0)))
+              (if (not (__acr_rt_pid_alive sh))
+                nil
+                (let* (((me (pid EtsShardReply)) (self)) (ref (ets-fresh-ref)) (dl (ets-deadline)))
+                  (send sh (EtsCmdGetMany keys me ref dl))
+                  (ets-await-reads 1 ref dl (make-map))))))
+          (let ((groups (ets-group-keys keys n (etstable-seed tbl) (vec-make n nil))))
+            (if (null groups)
+              nil
+              (let* (((me (pid EtsShardReply)) (self)) (ref (ets-fresh-ref)) (dl (ets-deadline))
+                     (sent (ets-send-reads svec groups 0 n me ref dl 0)))
+                (if (fx< sent 0) nil (ets-await-reads sent ref dl (make-map))))))))))
 
   ;; Write independently across shards in parallel; last duplicate wins. Failure may leave partial writes.
   (def ets-put-many ((tbl EtsTable) (entries (list (pair str str)))) -> bool (!io !actors)
-    (cond
-      ((null entries) t)
-      ((not (ets-valid-entries-p entries)) nil)
-      (t
-       (let* ((n (etstable-n-shards tbl)) (svec (etstable-shard-vec tbl))
-              ((me (pid EtsShardReply)) (self)) (ref (ets-fresh-ref)) (dl (ets-deadline)))
-         (if (fx= n 1)
-           (let ((sh (vec-ref svec 0)))
-             (if (not (__acr_rt_pid_alive sh))
-               nil
-               (progn (send sh (EtsCmdPutMany entries me ref dl)) (ets-await-writes 1 ref dl))))
-           (let* ((groups (ets-group-entries entries n (etstable-seed tbl) (vec-make n nil)))
-                  (sent (ets-send-writes svec groups 0 n me ref dl 0)))
-             (if (fx< sent 0) nil (ets-await-writes sent ref dl))))))))
+    (if (null entries)
+      t
+      (let* ((n (etstable-n-shards tbl)) (svec (etstable-shard-vec tbl)))
+        (if (fx= n 1)
+          (if (not (ets-valid-entries-p entries))
+            nil
+            (let ((sh (vec-ref svec 0)))
+              (if (not (__acr_rt_pid_alive sh))
+                nil
+                (let* (((me (pid EtsShardReply)) (self)) (ref (ets-fresh-ref)) (dl (ets-deadline)))
+                  (send sh (EtsCmdPutMany entries me ref dl))
+                  (ets-await-writes 1 ref dl)))))
+          (let ((groups (ets-group-entries entries n (etstable-seed tbl) (vec-make n nil))))
+            (if (null groups)
+              nil
+              (let* (((me (pid EtsShardReply)) (self)) (ref (ets-fresh-ref)) (dl (ets-deadline))
+                     (sent (ets-send-writes svec groups 0 n me ref dl 0)))
+                (if (fx< sent 0) nil (ets-await-writes sent ref dl)))))))))
 
   ;; Fan out a table-wide query (kind 0 = size, 1 = expire-now, 2 = keys) across all live string shards.
   (def- ets-fanout-cmd ((svec (vec (pid EtsShardCmd))) (i i64) (n i64) (kind i64)

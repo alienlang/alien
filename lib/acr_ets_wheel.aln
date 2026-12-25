@@ -70,32 +70,32 @@
 
   ;; Return the wheel's current tick cursor.
   (def wheel-cur ((w &i64-vec)) -> i64
-    (i64-vec-ref w (w-off-cur)))
+    (wref w (w-off-cur)))
 
   ;; Return the count of active scheduled TTL nodes.
   (def wheel-live ((w &i64-vec)) -> i64
-    (i64-vec-ref w (w-off-live)))
+    (wref w (w-off-live)))
 
   ;; Read scratch return slot 0 (allocated node id or popped ht-slot).
   (def wheel-ret0 ((w &i64-vec)) -> i64
-    (i64-vec-ref w (w-off-ret0)))
+    (wref w (w-off-ret0)))
 
   ;; Read scratch return slot 1 (popped node id or metadata).
   (def wheel-ret1 ((w &i64-vec)) -> i64
-    (i64-vec-ref w (w-off-ret1)))
+    (wref w (w-off-ret1)))
 
   ;; Return the number of due nodes waiting on the expired list.
   (def wheel-exp-cnt ((w &i64-vec)) -> i64
-    (i64-vec-ref w (w-off-exp-cnt)))
+    (wref w (w-off-exp-cnt)))
 
   ;; Return the head node id of the pending expired list (-1 if empty).
   (def wheel-exp-head ((w &i64-vec)) -> i64
-    (i64-vec-ref w (w-off-exp-head)))
+    (wref w (w-off-exp-head)))
 
   ;; True iff allocating one new wheel node will succeed without hitting the 4,194,304-node cap.
   (def wheel-can-alloc-p ((w &i64-vec)) -> bool
-    (or (fx>= (i64-vec-ref w (w-off-free)) 0)
-        (let ((plen (i64-vec-ref w (w-off-plen))) (pcap (i64-vec-ref w (w-off-pcap))))
+    (or (fx>= (wref w (w-off-free)) 0)
+        (let ((plen (wref w (w-off-plen))) (pcap (wref w (w-off-pcap))))
           (or (fx< plen pcap) (fx< pcap (w-max-pcap))))))
 
   ;; Base word index of node nid inside the wheel arena.
@@ -117,22 +117,22 @@
   ;; True iff nid is an allocated node index in [0, plen).
   (def- valid-nid-p ((w &i64-vec) (nid i64)) -> bool
     (and (fx>= nid 0)
-         (fx< nid (i64-vec-ref w (w-off-plen)))))
+         (fx< nid (wref w (w-off-plen)))))
 
   ;; Return the exact expiration tick stored for node nid, or 0 when nid is out of bounds or unallocated.
   (def wheel-node-exp ((w &i64-vec) (nid i64)) -> i64
-    (if (valid-nid-p w nid) (i64-vec-ref w (node-base nid)) 0))
+    (if (valid-nid-p w nid) (wref w (node-base nid)) 0))
 
   ;; Return the hash-table slot back-pointer stored for node nid, or -1 when nid is out of bounds or unallocated.
   (def wheel-node-ht ((w &i64-vec) (nid i64)) -> i64
-    (if (valid-nid-p w nid) (meta-ht (i64-vec-ref w (fx+ (node-base nid) 3))) -1))
+    (if (valid-nid-p w nid) (meta-ht (wref w (fx+ (node-base nid) 3))) -1))
 
   ;; Update only the hash-table slot back-pointer of node nid after a shift or rehash.
   (def wheel-set-ht ((w !i64-vec) (nid i64) (new-ht i64)) -> !i64-vec
     (if (not (valid-nid-p w nid))
       w
       (let* ((off (fx+ (node-base nid) 3))
-             (bkt (meta-bkt (i64-vec-ref w off))))
+             (bkt (meta-bkt (wref w off))))
         (i64-vec-set w off (pack-meta bkt new-ht)))))
 
   ;; Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow (handles exp <= cur & 61-bit delta overflow).
@@ -150,22 +150,22 @@
            ((fx< d 33554432) (fx+ 128 (fxand (fxshr exp 20) 31)))
            (t (w-bkt-ovf)))))))
 
-  ;; Copy n words from src into dst in place (4x-unrolled, dst param 0 for __pwf, high-offset-first BCE).
+  ;; Copy n words from src into dst in place (4x-unrolled, dst param 0 for __pwf, high-offset-first BCE + unboxed wref).
   (def- copy-words ((dst !i64-vec) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ i 4) n)
        (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-              (v3 (i64-vec-ref src i3)) (v2 (i64-vec-ref src i2)) (v1 (i64-vec-ref src i1)) (v0 (i64-vec-ref src i))
+              (v3 (wref src i3)) (v2 (wref src i2)) (v1 (wref src i1)) (v0 (wref src i))
               ((d1 !i64-vec) (i64-vec-set dst i3 v3))
               ((d2 !i64-vec) (i64-vec-set d1 i2 v2))
               ((d3 !i64-vec) (i64-vec-set d2 i1 v1)))
          (copy-words (i64-vec-set d3 i v0) src (fx+ i 4) n)))
-      ((fx< i n) (copy-words (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n))
+      ((fx< i n) (copy-words (i64-vec-set dst i (wref src i)) src (fx+ i 1) n))
       (t dst)))
 
   ;; Double the timing-wheel node pool capacity while preserving all live bucket links and indices.
   (def- wheel-grow ((w !i64-vec)) -> !i64-vec
-    (let ((pcap (i64-vec-ref w (w-off-pcap))))
+    (let ((pcap (wref w (w-off-pcap))))
       (if (fx>= pcap (w-max-pcap))
         (error "acr_ets_wheel: pool capacity exceeded")
         (let* ((ncap (fxshl pcap 1))
@@ -236,13 +236,13 @@
                                 (fx+ nb 2) fh)
                    (w-off-free) nid)))
 
-  ;; Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1) (high-offset-first BCE).
+  ;; Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1) (high-offset-first BCE + unboxed wref).
   (def- wheel-unlink-exp ((w !i64-vec) (nid i64)) -> !i64-vec
     (let* ((nb (node-base nid))
-           (meta (i64-vec-ref w (fx+ nb 3)))
-           (nxt (i64-vec-ref w (fx+ nb 2)))
-           (prev (i64-vec-ref w (fx+ nb 1)))
-           (ec (i64-vec-ref w (w-off-exp-cnt)))
+           (meta (wref w (fx+ nb 3)))
+           (nxt (wref w (fx+ nb 2)))
+           (prev (wref w (fx+ nb 1)))
+           (ec (wref w (w-off-exp-cnt)))
            ((w1 !i64-vec) (if (fx>= prev 0)
                             (i64-vec-set w (fx+ (node-base prev) 2) nxt)
                             (i64-vec-set w (w-off-exp-head) nxt)))
@@ -306,14 +306,14 @@
              (lo-mask (fx- (fxshl 1 (fx+ hi 1)) 1)))
         (fxor hi-mask lo-mask))))
 
-  ;; Walk a detached bucket chain with register-hoisted (eh, ec, live) and high-offset-first BCE, writing headers once at end.
+  ;; Walk a detached bucket chain with register-hoisted (eh, ec, live), high-offset-first BCE, and unboxed wref (__pwf!).
   (def- drain-chain-loop ((w !i64-vec) (nid i64) (now i64) (eh i64) (ec i64) (live i64)) -> !i64-vec
     (if (fx< nid 0)
       (i64-vec-set (i64-vec-set (i64-vec-set w (w-off-exp-cnt) ec) (w-off-exp-head) eh) (w-off-live) live)
       (let* ((nb (node-base nid))
-             (ht (meta-ht (i64-vec-ref w (fx+ nb 3))))
-             (nxt (i64-vec-ref w (fx+ nb 2)))
-             (exp (i64-vec-ref w nb)))
+             (ht (meta-ht (wref w (fx+ nb 3))))
+             (nxt (wref w (fx+ nb 2)))
+             (exp (wref w nb)))
         (if (fx<= exp now)
           (let* (((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (pack-meta (w-bkt-exp) ht))
                                                           (fx+ nb 2) eh)
@@ -326,21 +326,21 @@
 
   ;; Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now (high-offset BCE).
   (def- drain-chain ((w !i64-vec) (nid i64) (now i64)) -> !i64-vec
-    (let ((ec (i64-vec-ref w (w-off-exp-cnt)))
-          (eh (i64-vec-ref w (w-off-exp-head)))
-          (live (i64-vec-ref w (w-off-live))))
+    (let ((ec (wref w (w-off-exp-cnt)))
+          (eh (wref w (w-off-exp-head)))
+          (live (wref w (w-off-live))))
       (drain-chain-loop w nid now eh ec live)))
 
-  ;; Drain all non-empty buckets indicated by bitmask todo within wheel level lvl.
+  ;; Drain all non-empty buckets indicated by bitmask todo within wheel level lvl (unboxed wref preserves __pwf).
   (def- sweep-mask ((w !i64-vec) (lvl i64) (todo i64) (now i64)) -> !i64-vec
     (if (fx= todo 0)
       w
       (let* ((bit-idx (i64-ctz todo))
              (bkt (fx+ (fxshl lvl 5) bit-idx))
              (b-off (fx+ (w-off-buckets) bkt))
-             (head (i64-vec-ref w b-off))
+             (head (wref w b-off))
              (bm-off (fx+ (w-off-bm0) lvl))
-             (bm (fxand (i64-vec-ref w bm-off) (fxxor 4294967295 (fxshl 1 bit-idx))))
+             (bm (fxand (wref w bm-off) (fxxor 4294967295 (fxshl 1 bit-idx))))
              ((w1 !i64-vec) (i64-vec-set (i64-vec-set w b-off -1) bm-off bm))
              ((w2 !i64-vec) (drain-chain w1 head now)))
         (sweep-mask w2 lvl (fxand todo (fx- todo 1)) now))))
@@ -352,7 +352,7 @@
            (c-hi (fxshr now shift)))
       (if (fx<= c-hi c-lo)
         w
-        (let ((bm (i64-vec-ref w (fx+ (w-off-bm0) lvl))))
+        (let ((bm (wref w (fx+ (w-off-bm0) lvl))))
           (if (fx= bm 0)
             w
             (let* ((ovf (and (fx< c-lo 0) (fx> c-hi (fx+ 1152921504606846975 c-lo))))
@@ -366,17 +366,17 @@
     (if (fx<= (fxshr now 25) (fxshr cur 25))
       w
       (let* ((b-off (fx+ (w-off-buckets) (w-bkt-ovf)))
-             (head (i64-vec-ref w b-off)))
+             (head (wref w b-off)))
         (if (fx< head 0)
           w
           (drain-chain (i64-vec-set w b-off -1) head now)))))
 
   ;; Advance the timing wheel to now, queuing all due entries onto W-EXP-HEAD (short-circuits upper levels on L0/L1 ticks!).
   (def wheel-advance ((w !i64-vec) (now i64)) -> !i64-vec
-    (let ((cur (i64-vec-ref w (w-off-cur))))
+    (let ((cur (wref w (w-off-cur))))
       (cond
         ((fx<= now cur) w)
-        ((fx= (i64-vec-ref w (w-off-live)) 0) (i64-vec-set w (w-off-cur) now))
+        ((fx= (wref w (w-off-live)) 0) (i64-vec-set w (w-off-cur) now))
         (t
          (let (((w0 !i64-vec) (sweep-level w 0 cur now)))
            (if (fx= (fxshr cur 5) (fxshr now 5))

@@ -97,7 +97,7 @@
 
   ;; Runtime context of an instance: compiled module, packed i32 code/frames/table-0 caches, export/leaf caches, hosts and limits.
   (struct Px (m WasmModule) (c WComp) (code i32-vec) (frames32 i32-vec) (tab0 i32-vec) (hosts (vec HostFn))
-    (tabs (vec i64-vec)) (maxpages i64) (maxdepth i64) (maxslots i64) (pow2 f64-vec) (ndata i64) (dbase i64)
+    (tabs (vec i64-vec)) (maxpages i64) (maxdepth i64) (maxslots i64) (ndata i64) (dbase i64)
     (emap (map str i64)) (fuel i64) (exp0-name str) (exp0-leaf i64))
 
   ;; Instance: runtime context, global and data-dropped slots, linear memory and its size in bytes (-1: none).
@@ -863,7 +863,7 @@
          ((fx= tag# 2) (st-exit! s2# 1 pc sp fp 0 (fxshr dmem 30) 2))
          (t (let (((st !i32-vec) s2#)) ,fallback)))))
 
-  ;; Continues outer run-loop with both st and mem updated (used by run-mem-store-loop!).
+  ;; Continues outer run-loop with both st and mem updated (frames/tab0/maxd hoisted -> 0 px re-validation!).
   (defmacro run-at-sm (pc st sp mem fuel)
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((st# !i32-vec) ,st) ((mem# !i32-vec) ,mem))
        (run-loop st# ,(sym "px") code frames tab0 maxd pc# sp# fp1 mem# msz fl# depth1)))
@@ -873,7 +873,7 @@
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((st# !i32-vec) ,st))
        (run-loop st# ,(sym "px") code frames tab0 maxd pc# sp# fp1 mem msz fl# depth1)))
 
-  ;; Continues run-loop in store-active mode (pc = -2 - rpc <= -2) via direct self-tail-call (O(1) Wasm32 stack, 0 hops!).
+  ;; Continues run-loop in store-active mode (pc = -2 - rpc <= -2) via direct self-tail-call (O(1) stack!).
   (defmacro mem-at (pc st sp mem fuel)
     `(let* ((pc# (fx- -2 ,pc)) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st# !i32-vec) ,st))
        (run-loop st# ,(sym "px") code frames tab0 maxd pc# sp# fp mem# msz fl# depth)))
@@ -881,9 +881,10 @@
   (defmacro mem-to-hot (pc st sp mem fuel)
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st# !i32-vec) ,st))
        (run-loop st# ,(sym "px") code frames tab0 maxd pc# sp# fp mem# msz fl# depth)))
-  ;; Continues after a store in store-active mode (pc <= -2 -> 0 bounce on store loops, strict self-TCO O(1) stack!).
+  ;; Continues after a scalar store: skips hot-mem-step! in 1 compare when next op >= 240 (241..255 run in run-hot__pwf!).
   (defmacro store-at (pc sp mem fuel)
-    `(let* ((pc# (fx- -2 ,pc)) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem))
+    `(let* ((pc0# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem)
+            (pc# (if (fx>= (cref code pc0#) 240) pc0# (fx- -2 pc0#))))
        (run-loop st1 ,(sym "px") code frames tab0 maxd pc# sp# fp1 mem# msz fl# depth1)))
 
   ;; Binds names to the top value-stack slots in order as u32 values from !i32-vec st.
@@ -942,7 +943,25 @@
              (w3 (if (fx>= n 4) (sref st (fx+ pos 3)) 0)))
         (read-host-args st (cdr ts) (fx+ pos n) (cons (slot-val t w0 w1 w2 w3) acc)))))
 
-  ;; Dispatches a cold st-mutating helper result back into run via direct self-tail-call (O(1) Wasm32 stack).
+  ;; Invokes host import ec2 borrowing st2 (out-of-line from run-loop to keep run-loop GC slots & Wasm32 size minimal).
+  (def- call-host-fn ((st2 &i32-vec) (px Px) (sp2 i64) (ec2 i64)) -> (r/Result (list WasmVal) str)
+    (let* ((c (px-c px)) (ft (func-type (px-m px) ec2))
+           (nps (iref (wcomp-frames c) (fx+ (fxshl ec2 2) 1))))
+      ((at (px-hosts px) ec2) (read-host-args st2 (ftype-params ft) (fx- sp2 nps) nil))))
+
+  ;; Writes validated host-import return values into st2 and encodes next control state in trailing 8 lanes (strict O(1) stack!).
+  (def- finish-host-call! ((st2 !i32-vec) (px Px) (st-k i64) (pc2 i64) (sp2 i64) (fp2 i64) (fl2 i64) (d2 i64)
+                           (ec2 i64) (vals (list WasmVal))) -> !i32-vec
+    (let* ((m (fx- (i32-vec-len st2) 8)) (c (px-c px)) (ft (func-type (px-m px) ec2))
+           (base (fx- sp2 (iref (wcomp-frames c) (fx+ (fxshl ec2 2) 1)))) (nrs (iref (wcomp-fnrs c) ec2)))
+      (cond
+        ((not (vals-match (ftype-results ft) vals)) (st-meta! st2 1 0 0 fp2 fl2 d2 14))
+        ((fx> (fx+ base nrs) m) (st-meta! st2 1 0 0 fp2 fl2 d2 3))
+        (t (let (((st3 !i32-vec) (sput-s (push-args st2 base vals) (fx+ m 7) (px-maxslots px))))
+             (if (fx= st-k 3) (st-meta! st3 2 pc2 (fx+ base nrs) fp2 fl2 d2 0)
+               (do-return! st3 (fx+ base nrs) fp2 fl2 d2 nrs pc2)))))))
+
+  ;; Dispatches a cold-step !i32-vec result by its trailing 8-lane control metadata (strict self-TCO O(1) stack!).
   (defmacro dispatch-st! (st-expr op-expr)
     `(let* (((st2# !i32-vec) ,st-expr)
             (m# (fx- (i32-vec-len st2#) 8))
@@ -953,32 +972,18 @@
          ((fx= st-k# 2) (run-loop st2# ,(sym "px") code frames tab0 maxd pc2# sp2# fp2# mem msz fl2# d2#))
          ((fx= st-k# 0) (halt st2# mem msz fl2# 0 "" pc2# sp2#))
          ((fx= st-k# 1) (trap st2# mem msz fl2# (trap-code-msg ec2# ,op-expr)))
-         (t
-          (let* ((c# (px-c ,(sym "px"))) (ft# (func-type (px-m ,(sym "px")) ec2#))
-                 (nps# (iref (wcomp-frames c#) (fx+ (fxshl ec2# 2) 1)))
-                 (base# (fx- sp2# nps#))
-                 (hres# ((at (px-hosts ,(sym "px")) ec2#) (read-host-args st2# (ftype-params ft#) base# nil))))
-            (match hres#
+         (t (match (call-host-fn st2# ,(sym "px") sp2# ec2#)
               ((r/Err e#) (trap st2# mem msz fl2# (cat "wasm: host: " e#)))
               ((r/Ok vals#)
-               (let ((nrs# (iref (wcomp-fnrs c#) ec2#)))
+               (let* (((st4# !i32-vec) (finish-host-call! st2# ,(sym "px") st-k# pc2# sp2# fp2# fl2# d2# ec2# vals#))
+                      (m4# (fx- (i32-vec-len st4#) 8)) (k4# (sref-s st4# m4#))
+                      (p4# (sref-s st4# (fx+ m4# 1))) (s4# (sref-s st4# (fx+ m4# 2)))
+                      (f4# (sref-s st4# (fx+ m4# 3))) (fl4# (meta-fuel st4# m4#))
+                      (d4# (sref-s st4# (fx+ m4# 6))) (e4# (sref-s st4# (fx+ m4# 7))))
                  (cond
-                   ((not (vals-match (ftype-results ft#) vals#))
-                    (trap st2# mem msz fl2# "wasm: host: result type mismatch"))
-                   ((fx> (fx+ base# nrs#) m#) (trap st2# mem msz fl2# "wasm: call stack exhausted"))
-                   (t
-                    (let (((st3# !i32-vec) (sput-s (push-args st2# base# vals#) (fx+ m# 7) (px-maxslots ,(sym "px")))))
-                      (if (fx= st-k# 3)
-                        (run-loop st3# ,(sym "px") code frames tab0 maxd pc2# (fx+ base# nrs#) fp2# mem msz fl2# d2#)
-                        (let* (((st4# !i32-vec) (do-return! st3# (fx+ base# nrs#) fp2# fl2# d2# nrs# pc2#))
-                               (m4# (fx- (i32-vec-len st4#) 8)) (k4# (sref-s st4# m4#))
-                               (p4# (sref-s st4# (fx+ m4# 1))) (s4# (sref-s st4# (fx+ m4# 2)))
-                               (f4# (sref-s st4# (fx+ m4# 3))) (fl4# (meta-fuel st4# m4#))
-                               (d4# (sref-s st4# (fx+ m4# 6))) (e4# (sref-s st4# (fx+ m4# 7))))
-                          (cond
-                            ((fx= k4# 2) (run-loop st4# ,(sym "px") code frames tab0 maxd p4# s4# f4# mem msz fl4# d4#))
-                            ((fx= k4# 0) (halt st4# mem msz fl4# 0 "" p4# s4#))
-                            (t (trap st4# mem msz fl4# (trap-code-msg e4# ,op-expr)))))))))))))))))
+                   ((fx= k4# 2) (run-loop st4# ,(sym "px") code frames tab0 maxd p4# s4# f4# mem msz fl4# d4#))
+                   ((fx= k4# 0) (halt st4# mem msz fl4# 0 "" p4# s4#))
+                   (t (trap st4# mem msz fl4# (trap-code-msg e4# ,op-expr)))))))))))
 
   ;; Handles mem-touching bulk/grow/v128-load/store opcodes (64, 216, 218, 219, 223, 224) in outer run.
   (defmacro step-mem-op! ()
@@ -1017,16 +1022,16 @@
                    (cond
                      ((or (fx> (fx+ s# n#) slen#) (fx> (fx+ d# n#) msz)) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access"))
                      ((fx< f1 cost#) (trap st1 mem msz f1 "wasm: out of fuel"))
-                     (t (store-at (fx+ pc1 2) (fx- sp1 3)
+                     (t (run-at-sm (fx+ pc1 2) st1 (fx- sp1 3)
                           (init-mem mem d# (wasmmodule-bytes (px-m ,(sym "px"))) (fx+ (wdata-start wd#) s#) n#) (fx- f1 cost#))))))
             (218 (cond
                    ((or (fx> (fx+ s# n#) msz) (fx> (fx+ d# n#) msz)) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access"))
                    ((fx< f1 cost#) (trap st1 mem msz f1 "wasm: out of fuel"))
-                   (t (store-at (fx+ pc1 1) (fx- sp1 3) (copy-words-fast! mem d# s# n#) (fx- f1 cost#)))))
+                   (t (run-at-sm (fx+ pc1 1) st1 (fx- sp1 3) (copy-words-fast! mem d# s# n#) (fx- f1 cost#)))))
             (else (cond
                     ((fx> (fx+ d# n#) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access"))
                     ((fx< f1 cost#) (trap st1 mem msz f1 "wasm: out of fuel"))
-                    (t (store-at (fx+ pc1 1) (fx- sp1 3) (fill-mem mem d# (fxand s# 255) n#) (fx- f1 cost#))))))))))
+                    (t (run-at-sm (fx+ pc1 1) st1 (fx- sp1 3) (fill-mem mem d# (fxand s# 255) n#) (fx- f1 cost#))))))))))
 
   ;; Strictly self-tail-recursive hot dispatch loop (code in %rbx, dmem = msz1 | (dleft<<30), zero fuel/f1 spills!).
   ;; Packing invariant: linear memory is capped at 8,191 pages (536,805,376 B in instantiate-checked / memory.grow),
@@ -1104,7 +1109,7 @@
           (40 (let ((ea (fx+ (sref st (fx- sp 1)) (cu32 code (fx+ pc 1)))))
                 (if (and (fx= (fxand ea 3) 0) (fx< (fx+ ea 4) (fxand dmem 1073741823)))
                   (hot-at (fx+ pc 2) (sput-s st (fx- sp 1) (i32-vec-ref mem (fxshr ea 2))) sp f1) (hot-bounce!))))
-          ((41 44 45 46 47) (hot-load-op! code st mem (fxand dmem 1073741823) pc sp op f1 hot-at (hot-bounce!)))
+          ((41 44 45 46 47 48 49 50 51 52 53) (hot-load-op! code st mem (fxand dmem 1073741823) pc sp op f1 hot-at (hot-bounce!)))
           (229 (if (fx= f1 0) (push-local f1)
                  (let* ((off (cu32 code (fx+ pc 3))) (la (cref code (fx+ pc 1)))
                         (as (sref-s st (fx+ fp la))) (ea (fx+ (fxand as 4294967295) off)))
@@ -1174,7 +1179,7 @@
           (167 (hot-at (fx+ pc 1) st (fx- sp 1) f1))
           (172 (hot-at (fx+ pc 1) (sput-s st sp (if (fx< (sref-s st (fx- sp 1)) 0) -1 0)) (fx+ sp 1) f1))
           (173 (hot-at (fx+ pc 1) (sput-s st sp 0) (fx+ sp 1) f1))
-          ((109 111 121 122 123 127 129 141 142 143 150 151 152 155 156 157 164 165 166 179 184 192 193 194 195 196)
+          ((109 111 121 122 123 127 129 141 142 143 144 150 151 152 155 156 157 158 164 165 166 168 169 170 171 179 180 181 184 185 186 192 193 194 195 196 208 209 210 211)
            (hot-ext-ro! st sp op f1 pc hot-at (hot-bounce!)))
           (else (hot-bounce!))))))
 
@@ -1183,8 +1188,8 @@
              (depth i64)) -> RunOut
     (run-loop st px code (px-frames32 px) (px-tab0 px) (px-maxdepth px) pc sp fp mem msz fuel depth))
 
-  ;; Outer interpreter loop: delegates hot execution to call-free leaf run-hot (pc >= 0), stays in bounce-free store-active
-  ;; mode (pc <= -2) across linear-memory store loops, and services cold ops via direct self-tail-calls (O(1) Wasm32 stack).
+  ;; Outer interpreter loop: delegates hot execution to call-free leaf run-hot__pwf (pc >= 0), stays in bounce-free
+  ;; store-active mode (pc <= -2) across linear-memory store loops, and services cold ops via self-TCO (O(1) Wasm32 stack).
   (def- run-loop ((st !i32-vec) (px Px) (code i32-vec) (frames i32-vec) (tab0 i32-vec) (maxd i64) (pc i64) (sp i64)
                   (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)) -> RunOut
     (if (fx< pc -1)
@@ -1282,7 +1287,7 @@
               (b (if (fx>= np 2) (sref st (fx- sp (fx- np 1))) 0))
               (c (if (fx= np 4) (sref st (fx- sp 2)) 0))
               (d (if (fx= np 4) (sref st (fx- sp 1)) 0)))
-         (bind ((nout i64) (rl i64) (rh i64)) (eval-flt-op (px-pow2 px) op a b c d)
+         (bind ((nout i64) (rl i64) (rh i64)) (eval-flt-op (pow2-table) op a b c d)
            (let ((p0 (fx- sp np)))
              (if (fx= nout 1)
                (st-meta! (sput st p0 rl) 2 (fx+ pc 1) (fx+ p0 1) fp fuel depth 0)
@@ -1724,7 +1729,7 @@
                            (tab0 (if (fx= (len tabs) 0) (if (fx= (len gstate) 0) gstate (i32-vec-make 0 0))
                                    (build-tab0-raw tabs (wcomp-frames c) (wcomp-fcanon c))))
                            (px (make-px m c (wcomp-code c) (wcomp-frames32 c) tab0
-                                 (if (null hl) (vec) (apply vec hl)) tabs maxp maxd maxs (f64-vec-make 0 0.0) ndat ng emap (wasmconfig-fuel cfg) e0n e0l))
+                                 (if (null hl) (vec) (apply vec hl)) tabs maxp maxd maxs ndat ng emap (wasmconfig-fuel cfg) e0n e0l))
                            (inst (make-wasminstance px gstate mem msz)))
                       (if (fx< (wasmmodule-start m) 0)
                         (r/Ok inst)

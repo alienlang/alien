@@ -89,10 +89,12 @@
           (str-lt-swar a b (fx+ i 8) lim la lb)
           (u64< (u64-bswap wa) (u64-bswap wb))))))
 
-  ;; Strict lexicographic bytewise less-than on strings (8-byte SWAR for strings >= 8 B).
+  ;; Strict lexicographic bytewise less-than on strings (O(1) pointer fast path + 8-byte SWAR for >= 8 B).
   (def- str-lt ((a str) (b str)) -> bool
-    (let* ((la (len a)) (lb (len b)) (lim (if (fx< la lb) la lb)))
-      (if (fx>= lim 8) (str-lt-swar a b 0 lim la lb) (str-lt-tail a b 0 la lb))))
+    (if (eq a b)
+      nil
+      (let* ((la (len a)) (lb (len b)) (lim (if (fx< la lb) la lb)))
+        (if (fx>= lim 8) (str-lt-swar a b 0 lim la lb) (str-lt-tail a b 0 la lb)))))
 
   ;; Return the maximum of two fixnums.
   (def- fx-max ((a i64) (b i64)) -> i64
@@ -153,30 +155,37 @@
   (def- sort-strings ((xs (list str))) -> (list str)
     (if (or (null xs) (null (cdr xs))) xs (msort-str-all (msort-str-init xs nil))))
 
-  ;; Pointwise maximum of two non-negative (map str i64) maps in O(min(|a|, |b|)) via larger-base map-fold.
+  ;; Pointwise maximum of two non-negative (map str i64) maps in O(min(|a|, |b|)) with O(1) eq fast path.
   (def- merge-i64-maps ((a (map str i64)) (b (map str i64))) -> (map str i64)
     (cond
+      ((or (eq a b) (fx= (len b) 0)) a)
       ((fx= (len a) 0) b)
-      ((fx= (len b) 0) a)
       (t
        (let ((big (if (fx>= (len a) (len b)) a b))
              (small (if (fx>= (len a) (len b)) b a)))
-         (map-fold (lambda ((dst (map str i64)) (k str) (sv i64)) -> (map str i64)
-                     (let ((dv (get-or dst k 0)))
-                       (if (fx> sv dv) (put dst k sv) dst)))
-                   big small)))))
+         (if (fx= (len small) 1)
+           (let* ((k (map-fold pick-i64-key "" small))
+                  (sv (get-or small k 0)))
+             (if (fx> sv (get-or big k 0)) (put big k sv) big))
+           (map-fold (lambda ((dst (map str i64)) (k str) (sv i64)) -> (map str i64)
+                       (let ((dv (get-or dst k 0)))
+                         (if (fx> sv dv) (put dst k sv) dst)))
+                     big small))))))
 
-  ;; Union two (map str bool) sets in O(min(|a|, |b|)) via larger-base map-fold (zero map-keys allocation).
+  ;; Union two (map str bool) sets in O(min(|a|, |b|)) with O(1) eq and 1-element fast paths.
   (def- union-bool-maps ((a (map str bool)) (b (map str bool))) -> (map str bool)
     (cond
+      ((or (eq a b) (fx= (len b) 0)) a)
       ((fx= (len a) 0) b)
-      ((fx= (len b) 0) a)
       (t
        (let ((big (if (fx>= (len a) (len b)) a b))
              (small (if (fx>= (len a) (len b)) b a)))
-         (map-fold (lambda ((dst (map str bool)) (k str) (_v bool)) -> (map str bool)
-                     (if (has dst k) dst (put dst k t)))
-                   big small)))))
+         (if (fx= (len small) 1)
+           (let ((k (map-fold pick-bool-key "" small)))
+             (if (has big k) big (put big k t)))
+           (map-fold (lambda ((dst (map str bool)) (k str) (_v bool)) -> (map str bool)
+                       (if (has dst k) dst (put dst k t)))
+                     big small))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. G-Counter (Grow-Only Counter)
@@ -278,15 +287,23 @@
   (def orset-new () -> ORSet
     (make-orset (map) (map) (map)))
 
-  ;; Format a collision-free length-prefixed dot tag "(replica, seq)" in a single !strbuf (zero-div fast path!).
+  ;; Format a collision-free length-prefixed dot tag "(replica, seq)" in a single !strbuf (zero-div 0..999 fast path!).
   (def- make-dot ((replica str) (seq i64)) -> str
     (let* ((rlen (len replica))
            ((sb !strbuf) (strbuf-new (fx+ rlen 24)))
            ((sb1 !strbuf) (sb-enc-uint-delim! sb rlen 58))
            ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb1 replica) 58)))
-      (strbuf-to-str (if (and (fx>= seq 0) (fx< seq 10))
-                       (strbuf-push-byte! sb2 (fx+ 48 seq))
-                       (strbuf-push-i64! sb2 seq)))))
+      (strbuf-to-str
+        (cond
+          ((and (fx>= seq 0) (fx< seq 10)) (strbuf-push-byte! sb2 (fx+ 48 seq)))
+          ((and (fx>= seq 10) (fx< seq 100))
+           (let* ((q (fxshr (fx* seq 52429) 19)) (r (fx- seq (fx* q 10))))
+             (strbuf-push-u16! sb2 (fxor (fx+ 48 q) (fxshl (fx+ 48 r) 8)))))
+          ((and (fx>= seq 100) (fx< seq 1000))
+           (let* ((h (fxshr (fx* seq 41944) 22)) (rem (fx- seq (fx* h 100)))
+                  (t1 (fxshr (fx* rem 52429) 19)) (u (fx- rem (fx* t1 10))))
+             (strbuf-push-byte! (strbuf-push-u16! sb2 (fxor (fx+ 48 h) (fxshl (fx+ 48 t1) 8))) (fx+ 48 u))))
+          (t (strbuf-push-i64! sb2 seq))))))
 
   ;; Add elem to the OR-Set from replica, minting a fresh (replica, clocks[replica] + 1) dot.
   ;; The decoder guarantees every dot is <= its replica clock, so the minted dot is fresh; a
@@ -303,13 +320,15 @@
                (new-dots (put cur-dots dot t)))
           (make-orset (put adds elem new-dots) (orset-tombstones s) (put clocks replica next-seq))))))
 
-  ;; Remove elem from the OR-Set by tombstoning all currently observed dots of elem (single HAMT lookup!).
+  ;; Remove elem from the OR-Set by tombstoning all currently observed dots of elem (single HAMT lookup, 0-alloc if already removed!).
   (def orset-remove ((s ORSet) (elem str)) -> ORSet
     (let* ((adds (orset-adds s))
            (edots (get adds elem)))
       (if (null edots)
         s
-        (make-orset adds (union-bool-maps (orset-tombstones s) edots) (orset-clocks s)))))
+        (let* ((t0 (orset-tombstones s))
+               (t1 (union-bool-maps t0 edots)))
+          (if (eq t1 t0) s (make-orset adds t1 (orset-clocks s)))))))
 
   ;; Return t iff at least one dot in dot-map edots is absent from tombstones (0-closure fast path for 1-dot sets!).
   (def- any-live-dot-map ((edots (map str bool)) (tombs (map str bool))) -> bool
@@ -332,23 +351,32 @@
                            nil (orset-adds s))))
       (sort-strings live)))
 
-  ;; Semilattice join of two OR-Sets in O(min(|a|, |b|)) via larger-base map-fold (single HAMT lookup per key!).
+  ;; Semilattice join of two OR-Sets in O(min(|a|, |b|)) with O(1) eq and zero-alloc subset fast paths.
   (def orset-merge ((a ORSet) (b ORSet)) -> ORSet
-    (let* ((aa (orset-adds a))
-           (ab (orset-adds b))
-           (adds (cond
-                   ((fx= (len aa) 0) ab)
-                   ((fx= (len ab) 0) aa)
-                   (t (let ((big (if (fx>= (len aa) (len ab)) aa ab))
-                            (small (if (fx>= (len aa) (len ab)) ab aa)))
-                        (map-fold (lambda ((dst (map str (map str bool))) (k str) (sdots (map str bool)))
-                                      -> (map str (map str bool))
-                                    (let ((cur (get dst k)))
-                                      (put dst k (if (null cur) sdots (union-bool-maps cur sdots)))))
-                                  big small)))))
-           (tombs (union-bool-maps (orset-tombstones a) (orset-tombstones b)))
-           (clocks (merge-i64-maps (orset-clocks a) (orset-clocks b))))
-      (make-orset adds tombs clocks)))
+    (if (eq a b)
+      a
+      (let* ((aa (orset-adds a))
+             (ab (orset-adds b))
+             (adds (cond
+                     ((or (eq aa ab) (fx= (len ab) 0)) aa)
+                     ((fx= (len aa) 0) ab)
+                     (t (let ((big (if (fx>= (len aa) (len ab)) aa ab))
+                              (small (if (fx>= (len aa) (len ab)) ab aa)))
+                          (map-fold (lambda ((dst (map str (map str bool))) (k str) (sdots (map str bool)))
+                                        -> (map str (map str bool))
+                                      (let ((cur (get dst k)))
+                                        (if (null cur)
+                                          (put dst k sdots)
+                                          (let ((u (union-bool-maps cur sdots)))
+                                            (if (eq u cur) dst (put dst k u))))))
+                                    big small)))))
+             (ta (orset-tombstones a))
+             (tombs (union-bool-maps ta (orset-tombstones b)))
+             (ca (orset-clocks a))
+             (clocks (merge-i64-maps ca (orset-clocks b))))
+        (if (and (eq adds aa) (eq tombs ta) (eq clocks ca))
+          a
+          (make-orset adds tombs clocks)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. MV-Register (Multi-Value Register with Vector Clocks)
@@ -476,11 +504,15 @@
       (t (prep-dominated p (cdr all)))))
 
   ;; Filter prepared entries xs, keeping only entries not strictly dominated by any entry in all.
-  (def- filter-maximal-prep ((xs (list MVPrep)) (all (list MVPrep)) (acc (list MVEntry))) -> (list MVEntry)
+  ;; When dom-lim >= 0 (max-sum < crdt-fx-cap), any entry with sum >= dom-lim cannot be dominated -> O(1) skip!
+  (def- filter-maximal-prep ((xs (list MVPrep)) (all (list MVPrep)) (dom-lim i64) (acc (list MVEntry))) -> (list MVEntry)
     (if (null xs)
       acc
       (let ((p (car xs)))
-        (filter-maximal-prep (cdr xs) all (if (prep-dominated p all) acc (cons (mvprep-entry p) acc))))))
+        (filter-maximal-prep (cdr xs) all dom-lim
+          (if (or (and (fx>= dom-lim 0) (fx>= (mvprep-sum p) dom-lim)) (not (prep-dominated p all)))
+            (cons (mvprep-entry p) acc)
+            acc)))))
 
   ;; Reverse-append MVEntry list onto tail.
   (def- rev-append-mv ((xs (list MVEntry)) (tail (list MVEntry))) -> (list MVEntry)
@@ -527,15 +559,17 @@
       ((null (cdr runs)) (car runs))
       (t (msort-prep-all (msort-prep-pass runs nil)))))
 
-  ;; Deduplicate adjacent equal precomputed keys in a sorted MVPrep list.
-  (def- dedup-sorted-prep ((xs (list MVPrep)) (prev-key (? str)) (acc (list MVPrep))) -> (list MVPrep)
+  ;; Deduplicate adjacent equal precomputed keys in a sorted MVPrep list and track max positive VC sum in one pass.
+  (def- dedup-sorted-prep ((xs (list MVPrep)) (prev-key (? str)) (max-sum i64) (acc (list MVPrep)))
+      -> (values (list MVPrep) i64)
     (if (null xs)
-      (rev-append-prep acc nil)
+      (values (rev-append-prep acc nil) max-sum)
       (let* ((p (car xs))
              (k (mvprep-key p)))
         (if (and (not (null prev-key)) (equal k prev-key))
-          (dedup-sorted-prep (cdr xs) prev-key acc)
-          (dedup-sorted-prep (cdr xs) k (cons p acc))))))
+          (dedup-sorted-prep (cdr xs) prev-key max-sum acc)
+          (let ((s (mvprep-sum p)))
+            (dedup-sorted-prep (cdr xs) k (if (fx> s max-sum) s max-sum) (cons p acc)))))))
 
   ;; Count positive (> 0) components in vector clock vc once (treats absent and explicit 0 identically).
   (def- vc-pos-count ((vc (map str i64))) -> i64
@@ -574,6 +608,14 @@
               (vc0 (mventry-vc e0))
               (vc1 (mventry-vc e1)))
          (cond
+           ((eq e0 e1) (list e0))
+           ((eq vc0 vc1)
+            (let ((v0 (mventry-val e0)) (v1 (mventry-val e1)))
+              (cond
+                ((or (eq v0 v1) (equal v0 v1)) (list e0))
+                ((fx= (len v0) (len v1)) (if (str-lt v1 v0) (list e1 e0) (list e0 e1)))
+                (t (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
+                     (if (str-lt p1 p0) (list e1 e0) (list e0 e1)))))))
            ((and (fx= (len vc0) 1) (fx= (len vc1) 1))
             (let* ((k0 (map-fold pick-i64-key "" vc0)) (v0 (get-or vc0 k0 0))
                    (k1 (map-fold pick-i64-key "" vc1)) (v1 (get-or vc1 k1 0)))
@@ -600,10 +642,11 @@
             (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
               (cond ((equal p0 p1) (list e0)) ((str-lt p1 p0) (list e1 e0)) (t (list e0 e1))))))))
       (t
-       (let* ((sorted (msort-prep-all (msort-prep-init xs nil)))
-              (uniq (dedup-sorted-prep sorted nil nil))
-              (maxed (filter-maximal-prep uniq uniq nil)))
-         (rev-append-mv maxed nil)))))
+       (let ((sorted (msort-prep-all (msort-prep-init xs nil))))
+         (bind ((uniq (list MVPrep)) (max-sum i64)) (dedup-sorted-prep sorted nil 0 nil)
+           (let* ((dom-lim (if (fx< max-sum (crdt-fx-cap)) max-sum -1))
+                  (maxed (filter-maximal-prep uniq uniq dom-lim nil)))
+             (rev-append-mv maxed nil)))))))
 
   ;; Semilattice join of two MV-Registers: empty/eq/1x1/singleton causal-overwrite fast paths, else canonical maximal antichain.
   (def mvreg-merge ((a MVRegister) (b MVRegister)) -> MVRegister

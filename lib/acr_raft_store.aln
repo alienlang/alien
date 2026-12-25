@@ -160,9 +160,20 @@
   (def- sb-voters! ((sb !strbuf) (vs (list i64))) -> !strbuf
     (sb-i64-list! (sb-u32-be! sb (len vs)) vs))
 
-  ;; Push a single WalEntry directly into !strbuf (0 intermediate string allocs; replaces ~45 allocs!).
+  ;; Map a canonical Raft command tag symbol to its static ASCII name (zero alloc!).
+  (def- tag-to-str ((tag sym)) -> str
+    (cond
+      ((eq tag 'put) "put")
+      ((eq tag 'del) "del")
+      ((eq tag 'cas) "cas")
+      ((eq tag 'noop) "noop")
+      ((eq tag 'cfg-add) "cfg-add")
+      ((eq tag 'cfg-rem) "cfg-rem")
+      (t (str tag))))
+
+  ;; Push a single WalEntry directly into !strbuf (0 intermediate string allocs).
   (def- sb-wal-entry! ((sb !strbuf) (e WalEntry)) -> !strbuf
-    (let* ((ts (str (walentry-tag e)))
+    (let* ((ts (tag-to-str (walentry-tag e)))
            ((sb1 !strbuf) (sb-i64-be! (sb-i64-be! sb (walentry-term e)) (walentry-index e)))
            ((sb2 !strbuf) (strbuf-push-str! (sb-u16-be! sb1 (len ts)) ts)))
       (sb-str! (sb-str! (sb-str! sb2 (walentry-key e)) (walentry-v1 e)) (walentry-v2 e))))
@@ -200,14 +211,17 @@
         (let ((x (u64->i64 u)))
           (if (fixnump x) x -1)))))
 
-  ;; Decode a length-prefixed (u32) byte string at off, returning (cons str next-off) or nil.
-  (def- dec-str ((s str) (off i64) (end i64)) -> (? (pair str i64))
+  ;; Decode a length-prefixed (u32) byte string at off into (values next-off str) (-1 on error, zero cons/empty-sub alloc!).
+  (def- dec-str-mv ((s str) (off i64) (end i64)) -> (values i64 str)
     (if (fx> (fx+ off 4) end)
-      nil
+      (values -1 "")
       (let* ((n (dec-u32 s off))
              (s0 (fx+ off 4))
              (s1 (fx+ s0 n)))
-        (if (or (fx< n 0) (fx> s1 end)) nil (cons (sub s s0 s1) s1)))))
+        (cond
+          ((or (fx< n 0) (fx> s1 end)) (values -1 ""))
+          ((fx= n 0) (values s0 ""))
+          (t (values s1 (sub s s0 s1)))))))
 
   ;; Decode count non-negative 60-bit voter IDs starting at off.
   (def- dec-voters-loop ((s str) (off i64) (end i64) (rem i64) (acc (list i64)))
@@ -226,15 +240,18 @@
       (let ((cnt (dec-u32 s off)))
         (if (or (fx< cnt 0) (fx> cnt 4096)) nil (dec-voters-loop s (fx+ off 4) end cnt nil)))))
 
-  ;; Map serialized tag string back to a canonical Raft command symbol, or nil on unknown tags.
-  (def- tag-from-str ((s str)) -> (? sym)
+  ;; Match serialized command tag bytes directly inside s[off..off+tlen) without allocating a substring.
+  (def- tag-at ((s str) (off i64) (tlen i64)) -> (? sym)
     (cond
-      ((equal s "put") 'put)
-      ((equal s "del") 'del)
-      ((equal s "cas") 'cas)
-      ((equal s "noop") 'noop)
-      ((equal s "cfg-add") 'cfg-add)
-      ((equal s "cfg-rem") 'cfg-rem)
+      ((fx= tlen 3)
+       (let ((w (fxor (bytes-u16-at s off) (fxshl (byte s (fx+ off 2)) 16))))
+         (cond ((fx= w 7632240) 'put) ((fx= w 7103844) 'del) ((fx= w 7561571) 'cas) (t nil))))
+      ((fx= tlen 4) (if (fx= (bytes-u32-at s off) 1886351214) 'noop nil))
+      ((fx= tlen 7)
+       (if (fx= (bytes-u32-at s off) 761751139)
+         (let ((w (fxor (bytes-u16-at s (fx+ off 4)) (fxshl (byte s (fx+ off 6)) 16))))
+           (cond ((fx= w 6579297) 'cfg-add) ((fx= w 7169394) 'cfg-rem) (t nil)))
+         nil))
       (t nil)))
 
   ;; Decode one WalEntry at off within [off, end), enforcing non-negative term, index >= 1, and known command tag.
@@ -247,17 +264,16 @@
              (t-end (fx+ (fx+ off 18) tlen)))
         (if (or (fx< tm 0) (fx< idx 1) (fx> t-end end))
           nil
-          (let ((tag (tag-from-str (sub s (fx+ off 18) t-end))))
+          (let ((tag (tag-at s (fx+ off 18) tlen)))
             (if (null tag)
               nil
-              (let ((kr (dec-str s t-end end)))
-                (if (null kr) nil
-                  (let ((v1r (dec-str s (cdr kr) end)))
-                    (if (null v1r) nil
-                      (let ((v2r (dec-str s (cdr v1r) end)))
-                        (if (null v2r) nil
-                          (cons (make-walentry tm idx tag (car kr) (car v1r) (car v2r))
-                                (cdr v2r))))))))))))))
+              (bind ((koff i64) (ks str)) (dec-str-mv s t-end end)
+                (if (fx< koff 0) nil
+                  (bind ((v1off i64) (v1s str)) (dec-str-mv s koff end)
+                    (if (fx< v1off 0) nil
+                      (bind ((v2off i64) (v2s str)) (dec-str-mv s v1off end)
+                        (if (fx< v2off 0) nil
+                          (cons (make-walentry tm idx tag ks v1s v2s) v2off)))))))))))))
 
   ;; Decode rem WalEntry records starting at off.
   (def- dec-entries-loop ((s str) (off i64) (end i64) (rem i64) (acc (list WalEntry)))
@@ -280,18 +296,17 @@
   ;; Initial previous-frame CRC seed for a fresh RWL2 WAL header ("RWL2" as u32).
   (def- wal-init-crc () -> i64 1381452850)
 
-  ;; Compute chained header-covered CRC32C over domain tag, previous frame CRC, length, and body in one !strbuf.
-  (def- wal-body-crc ((prev-crc i64) (len-be str) (body str)) -> i64
-    (let* (((sb0 !strbuf) (strbuf-new (fx+ (len body) 12)))
-           ((sb1 !strbuf) (strbuf-push-str! (sb-u32-be! (strbuf-push-u32! sb0 1179408210) prev-crc) len-be))
-           (buf (strbuf-to-str (strbuf-push-str! sb1 body))))
+  ;; Compute chained header-covered CRC32C over domain tag, previous frame CRC, length, and slice data[bstart..bend).
+  (def- wal-body-crc-slice ((prev-crc i64) (blen i64) (data str) (bstart i64) (bend i64)) -> i64
+    (let* (((sb0 !strbuf) (strbuf-new (fx+ blen 12)))
+           ((sb1 !strbuf) (sb-u32-be! (sb-u32-be! (strbuf-push-u32! sb0 1179408210) prev-crc) blen))
+           (buf (strbuf-to-str (strbuf-push-slice! sb1 data bstart bend))))
       (bytes-crc32c buf 0 (len buf))))
 
   ;; Wrap a WAL record body with [u32 len][u32 chained-crc][body] in one !strbuf, returning (cons bytes frame-crc).
   (def- frame-wal-rec ((prev-crc i64) (body str)) -> (pair str i64)
     (let* ((blen (len body))
-           (lbe (bytes-u32 (u32-be-word blen)))
-           (crc (wal-body-crc prev-crc lbe body))
+           (crc (wal-body-crc-slice prev-crc blen body 0 blen))
            ((sb0 !strbuf) (strbuf-new (fx+ blen 8)))
            ((sb1 !strbuf) (sb-u32-be! (sb-u32-be! sb0 blen) crc)))
       (cons (strbuf-to-str (strbuf-push-str! sb1 body)) crc)))
@@ -313,16 +328,16 @@
            ((sb1 !strbuf) (sb-voters! (sb-meta-body! sb0 term voted-for voters) base-voters)))
       (seal-crc (strbuf-to-str sb1))))
 
-  ;; Decode rem KV pairs starting at off into affine !map acc (FBIP in-place updates).
+  ;; Decode rem KV pairs starting at off into affine !map acc (FBIP in-place updates, zero dec-str cons alloc!).
   (def- dec-kv-loop ((s str) (off i64) (end i64) (rem i64) (acc (!map str str)))
       -> (? (pair (map str str) i64))
     (if (fx= rem 0)
       (cons acc off)
-      (let ((kr (dec-str s off end)))
-        (if (null kr) nil
-          (let ((vr (dec-str s (cdr kr) end)))
-            (if (null vr) nil
-              (dec-kv-loop s (cdr vr) end (fx- rem 1) (put acc (car kr) (car vr)))))))))
+      (bind ((koff i64) (ks str)) (dec-str-mv s off end)
+        (if (fx< koff 0) nil
+          (bind ((voff i64) (vs str)) (dec-str-mv s koff end)
+            (if (fx< voff 0) nil
+              (dec-kv-loop s voff end (fx- rem 1) (put acc ks vs))))))))
 
   ;; Encode snap.bin file bytes with magic, snapshot metadata, voters, KV map, and CRC32C trailer in one !strbuf.
   (def- encode-snap-file ((snap-idx i64) (snap-term i64) (snap-voters (list i64))
@@ -473,15 +488,15 @@
              (idx (walentry-index e)))
         (put-entries-loop (cdr es) (put m idx e) (if (fx> idx hi) idx hi)))))
 
-  ;; Decode and apply one verified WAL record body to acc; returns updated acc or nil on bad payload.
-  (def- apply-wal-body ((acc ReplayAcc) (body str)) -> (? ReplayAcc)
-    (let ((n (len body)))
+  ;; Decode and apply one verified WAL record body slice data[b0..b1) to acc (zero body substring copy!).
+  (def- apply-wal-body ((acc ReplayAcc) (data str) (b0 i64) (b1 i64)) -> (? ReplayAcc)
+    (let ((n (fx- b1 b0)))
       (if (fx< n 1) nil
-        (let ((typ (byte body 0)))
+        (let ((typ (byte data b0)))
           (cond
             ((fx= typ 1)
-             (let ((mr (dec-meta-body body 1 n)))
-               (if (or (null mr) (not (fx= (at mr 3) n))) nil
+             (let ((mr (dec-meta-body data (fx+ b0 1) b1)))
+               (if (or (null mr) (not (fx= (at mr 3) b1))) nil
                  (let ((nt (at mr 0))
                        (nv (at mr 1))
                        (nvs (at mr 2))
@@ -493,18 +508,19 @@
                      (t (make-replayacc ct (if (null cv) nv cv) nvs (replayacc-log acc) (replayacc-last-idx acc))))))))
             ((fx= typ 2)
              (if (fx< n 5) nil
-               (let* ((cnt (dec-u32 body 1))
-                      (er (if (fx> cnt 1048576) nil (dec-entries-loop body 5 n cnt nil))))
-                 (if (or (null er) (not (fx= (cdr er) n))) nil
+               (let* ((cnt (dec-u32 data (fx+ b0 1)))
+                      (er (if (fx> cnt 1048576) nil (dec-entries-loop data (fx+ b0 5) b1 cnt nil))))
+                 (if (or (null er) (not (fx= (cdr er) b1))) nil
                    (let ((ins (put-entries-loop (car er) (replayacc-log acc) (replayacc-last-idx acc))))
-                     (replayacc-with-last-idx (replayacc-with-log acc (car ins)) (cdr ins)))))))
+                     (make-replayacc (replayacc-term acc) (replayacc-voted-for acc) (replayacc-voters acc)
+                       (car ins) (cdr ins)))))))
             ((fx= typ 3)
              (if (not (fx= n 9)) nil
-               (let ((keep (dec-u60 body 1)))
+               (let ((keep (dec-u60 data (fx+ b0 1))))
                  (if (fx< keep 0) nil
                    (let ((m1 (drop-after (replayacc-log acc) keep (replayacc-last-idx acc))))
-                     (replayacc-with-last-idx (replayacc-with-log acc m1)
-                       (if (fx< keep (replayacc-last-idx acc)) keep (replayacc-last-idx acc))))))))
+                     (make-replayacc (replayacc-term acc) (replayacc-voted-for acc) (replayacc-voters acc)
+                       m1 (if (fx< keep (replayacc-last-idx acc)) keep (replayacc-last-idx acc))))))))
             (t nil))))))
 
   ;; O(1) structural pre-filter checking whether data at pos can begin a valid WAL frame within [pos, n).
@@ -531,21 +547,21 @@
                       (and (fx>= cnt 0) (fx<= cnt 1048576)
                            (if (fx= cnt 0) (fx= rlen 5) (fx>= rlen (fx+ 5 (fx* cnt 30))))))))))))))
 
-  ;; True when body is a structurally well-formed WAL record payload (type 1, 2, or 3).
-  (def- valid-wal-body-p ((body str)) -> bool
-    (let ((n (len body)))
+  ;; True when slice data[b0..b1) is a structurally well-formed WAL record payload (type 1, 2, or 3; zero substring!).
+  (def- valid-wal-body-p ((data str) (b0 i64) (b1 i64)) -> bool
+    (let ((n (fx- b1 b0)))
       (if (fx< n 1) nil
-        (let ((typ (byte body 0)))
+        (let ((typ (byte data b0)))
           (cond
             ((fx= typ 1)
-             (let ((mr (dec-meta-body body 1 n)))
-               (and (not (null mr)) (fx= (at mr 3) n))))
+             (let ((mr (dec-meta-body data (fx+ b0 1) b1)))
+               (and (not (null mr)) (fx= (at mr 3) b1))))
             ((fx= typ 2)
              (if (fx< n 5) nil
-               (let* ((cnt (dec-u32 body 1))
-                      (er (if (fx> cnt 1048576) nil (dec-entries-loop body 5 n cnt nil))))
-                 (and (not (null er)) (fx= (cdr er) n)))))
-            ((fx= typ 3) (and (fx= n 9) (fx>= (dec-u60 body 1) 0)))
+               (let* ((cnt (dec-u32 data (fx+ b0 1)))
+                      (er (if (fx> cnt 1048576) nil (dec-entries-loop data (fx+ b0 5) b1 cnt nil))))
+                 (and (not (null er)) (fx= (cdr er) b1)))))
+            ((fx= typ 3) (and (fx= n 9) (fx>= (dec-u60 data (fx+ b0 1)) 0)))
             (t nil))))))
 
   ;; Verify a contiguous chain of chained-CRC, structurally valid WAL frames from pos to exact EOF n.
@@ -562,10 +578,9 @@
            (let* ((bstart (fx+ pos 8))
                   (rend (fx+ bstart rlen))
                   (rcrc (dec-u32 data (fx+ pos 4)))
-                  (body (sub data bstart rend))
                   (budget1 (fx- budget (if (fx> rlen 0) rlen 1))))
-             (if (and (fx= (wal-body-crc prev-crc (sub data pos (fx+ pos 4)) body) rcrc)
-                      (valid-wal-body-p body))
+             (if (and (fx= (wal-body-crc-slice prev-crc rlen data bstart rend) rcrc)
+                      (valid-wal-body-p data bstart rend))
                (valid-frame-chain-p data rend n rcrc (fx+ frames 1) budget1)
                (cons 'miss budget1))))))))
 
@@ -617,8 +632,7 @@
               (cat "corrupted mid-wal frame length at offset " (str off))))
            (t
             (let* ((rec-end (fx+ body-start rlen))
-                   (body (sub data body-start rec-end))
-                   (actual (wal-body-crc prev-crc (sub data off (fx+ off 4)) body)))
+                   (actual (wal-body-crc-slice prev-crc rlen data body-start rec-end)))
               (if (not (fx= actual rcrc))
                 (if (fx= rec-end n)
                   ;; Final frame has CRC mismatch -> truncate only if no valid chained frame follows.
@@ -626,7 +640,7 @@
                     (cat "corrupted wal frame crc at offset " (str off)))
                   ;; Earlier frame before subsequent records is corrupted -> reject loudly!
                   (Err (cat "corrupted wal frame crc at offset " (str off))))
-                (let ((acc1 (apply-wal-body acc body)))
+                (let ((acc1 (apply-wal-body acc data body-start rec-end)))
                   (if (null acc1)
                     (if (fx= rec-end n)
                       (classify-tail-scan data off n rcrc prev-crc acc

@@ -3,7 +3,7 @@
 (module acr_raft_wire
   (export PackedAppend pack-append packed-from packed-to packed-term packed-ok packed-match packed-round
           FastPutAppend make-fastputappend fastputappend-p fastputappend-a fastputappend-b fastputappend-c
-          fastputappend-key fastputappend-val pack-put-append
+          fastputappend-key fastputappend-val pack-put-append pack-put-base-ok-p pack-put-a pack-put-b pack-put-c
           fpa-from fpa-to fpa-term fpa-prev fpa-round fpa-commit fpa-prev-term
           alive-bit-p alive-mask-all alive-mask-set alive-all
           apply-command-res config-cmd-p apply-cfg-cmd
@@ -27,6 +27,21 @@
       (cons (fxor (fxshl term 21) (fxor (fxshl to 11) (fxor (fxshl from 1) (if ok 1 0))))
             (fxor (fxshl idx 29) round))
       nil))
+
+  ;; True iff peer-invariant FastPutAppend fields fit in their packed bit widths (hoisted once per broadcast!).
+  (def pack-put-base-ok-p ((from i64) (term i64) (prev i64) (prev-term i64)
+                           (leader-commit i64) (round i64)) -> bool
+    (and (fx>= from 0) (fx< from 1024)
+         (fx>= term 0) (fx< term 549755813888)
+         (fx>= prev 0) (fx< prev 536870912) (fx>= round 0) (fx< round 536870912)
+         (fx>= leader-commit 0) (fx< leader-commit 536870912)
+         (fx>= prev-term 0) (fx< prev-term 536870912)))
+  ;; Pack FastPutAppend word a base (term << 20) | from; per-peer word is (fxor a-base (fxshl to 10)).
+  (def pack-put-a ((from i64) (term i64)) -> i64 (fxor (fxshl term 20) from))
+  ;; Pack FastPutAppend word b = (prev << 29) | round.
+  (def pack-put-b ((prev i64) (round i64)) -> i64 (fxor (fxshl prev 29) round))
+  ;; Pack FastPutAppend word c = (leader-commit << 29) | prev-term.
+  (def pack-put-c ((leader-commit i64) (prev-term i64)) -> i64 (fxor (fxshl leader-commit 29) prev-term))
 
   ;; Pack a single-entry current-term 'put AppendEntries (entry index = prev + 1, entry term = term), or nil if out of range.
   (def pack-put-append ((from i64) (to i64) (term i64) (prev i64) (prev-term i64)
