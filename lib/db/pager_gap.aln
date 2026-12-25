@@ -5,7 +5,7 @@
   (export
     set-count move-block move-up entry-insert entry-remove page-move page-center gap-close gap-insert dir-find dir-find-ix
     dir-insert dir-delete lb-find lb-find-ix ub-find lb-up lb-bounded lb-bounded-ix stage-words stage-init stage-find
-    stage-add stage-column stage-clear zero-range fill-pairs bulk-node page-init)
+    stage-add stage-column stage-clear zero-range fill-pairs bulk-node page-init pack-page-into)
   ;; Read state word i (a borrow of the affine state).
   (defmacro rd (st i) `(i64-vec-ref ,st ,i))
   ;; Read a proven-fixnum state word i without cold BigInt-boxing fallback (keeps read-only lookup helpers in PWF ro-fns).
@@ -33,7 +33,7 @@
     (cond ((fx<= nw 0) st) ((fx> dst src) (down-loop st (fx+ dst (fx- nw 1)) (fx+ src (fx- nw 1)) 0 nw)) (t (up-loop st dst src 0 nw))))
   ;; Ascending copy of words k .. nw-1 from src.. to dst.. (exact when dst <= src or the ranges are disjoint).
   (def move-up ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec (up-loop st dst src k nw))
-  ;; The move-up loop (4-word unrolled; 2-arm counted loop keeps -O2 BCE/PWF loop hoisting active; overlap-safe when dst <= src).
+  ;; The move-up loop (4-word unrolled; overlap-safe when dst <= src).
   (def- up-loop ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ k 4) nw)
@@ -41,7 +41,7 @@
          (up-loop (wr (wr (wr (wr st d v0) (fx+ d 1) v1) (fx+ d 2) v2) (fx+ d 3) v3) dst src (fx+ k 4) nw)))
       ((fx< k nw) (up-loop (wr st (fx+ dst k) (rd st (fx+ src k))) dst src (fx+ k 1) nw))
       (t st)))
-  ;; Descending copy of words dtop - j <- stop - j for j in [j, nw) (4-word unrolled; 2-arm counted loop keeps -O2 BCE/PWF hoisting active).
+  ;; Descending copy of words dtop - j <- stop - j for j in [j, nw) (4-word unrolled).
   (def- down-loop ((st !i64-vec) (dtop i64) (stop i64) (j i64) (nw i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ j 4) nw)
@@ -226,15 +226,18 @@
   (def lb-find-ix ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64 (find-lb st eb n key))
   ;; Lower bound (first index whose key is >= key) over n sorted entries at eb, into r2.
   (def lb-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec (let ((r (find-lb st eb n key))) (wr st (hx r2) r)))
-  ;; Module-private lower bound body returning the index directly (dense span shortcut + inline 1st probe skips lb-near call!).
+  ;; Module-private lower bound body returning the index directly (dense shortcut + shifted large-span interp for wide index keys!).
   (def- find-lb ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64
-    (if (fx< n 8) (lb-loop st eb 0 n key)
+    (if (or (fx< n 8) (fx> n 1024)) (lb-loop st eb 0 n key)
       (let ((k0 (rd-fx st eb)))
         (if (fx<= key k0) 0
           (let ((nm (fx- n 1)) (kl (rd-fx st (fx+ eb (fxshl (fx- n 1) 1)))))
             (cond ((fx> key kl) n)
-                  ((or (fx< k0 -288230376151711744) (fx> kl 288230376151711744) (fx> (fx- kl k0) 1125899906842624)) (lb-loop st eb 0 n key))
-                  (t (let* ((span (fx- kl k0)) (g0 (if (fx= span nm) (fx- key k0) (fx/ (fx* (fx- key k0) nm) span)))
+                  ((or (fx< k0 -576460752303423488) (fx> kl 576460752303423487)) (lb-loop st eb 0 n key))
+                  (t (let* ((span (fx- kl k0))
+                            (g0 (cond ((fx= span nm) (fx- key k0))
+                                      ((fx<= span 1125899906842624) (fx/ (fx* (fx- key k0) nm) span))
+                                      (t (fx/ (fx* (fxshr (fx- key k0) 10) nm) (fxshr span 10)))))
                             (g (if (fx> g0 nm) nm g0)))
                        (lb-probe1 st eb n key g)))))))))
   ;; Upper bound (first index whose key is > key) over n sorted entries at eb, into r2.
@@ -242,9 +245,11 @@
     (let ((r (if (fx>= key 1152921504606846975) n (find-lb st eb n (fx+ key 1))))) (wr st (hx r2) r)))
   ;; Lower bound of key over n entries at eb with parent separator bounds lo <= key < hi, returned directly (inlines 1st probe!).
   (def lb-bounded-ix ((st &i64-vec) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> i64
-    (if (and (fx>= n 8) (fx<= lo key) (fx< key hi) (fx>= lo -288230376151711744) (fx<= hi 288230376151711744)
-             (fx<= (fx- hi lo) 1125899906842624))
-      (let* ((span (fx- hi lo)) (g0 (if (fx= span n) (fx- key lo) (fx/ (fx* (fx- key lo) n) span)))
+    (if (and (fx>= n 8) (fx<= n 1024) (fx<= lo key) (fx< key hi) (fx>= lo -576460752303423488) (fx<= hi 576460752303423487))
+      (let* ((span (fx- hi lo))
+             (g0 (cond ((fx= span n) (fx- key lo))
+                       ((fx<= span 1125899906842624) (fx/ (fx* (fx- key lo) n) span))
+                       (t (fx/ (fx* (fxshr (fx- key lo) 10) n) (fxshr span 10)))))
              (g (if (fx>= g0 n) (fx- n 1) g0)))
         (lb-probe1 st eb n key g))
       (find-lb st eb n key)))
@@ -273,13 +278,17 @@
     (let* ((s (rd-fx st (fx+ sb 1))) (mask (rd-fx st (fx+ sb 2)))
            (r (stage-probe-raw st sb (fx+ sb (fx+ 8 (fxshl s 1))) mask (stage-home key mask) key)))
       (wr (wr st (fx+ sb 3) (fx- (fxshr r 28) 1)) (fx+ sb 4) (fxand r 268435455))))
-  ;; Upsert key -> v into write buffer at sb (register-only probe avoids sb+3/sb+4 writes on every put).
+  ;; Upsert key -> v into write buffer at sb (inlines empty home-slot hit to skip stage-probe-raw on ~75% of puts!).
   (def stage-add ((st !i64-vec) (sb i64) (key i64) (v i64)) -> !i64-vec
     (let* ((s (rd-fx st (fx+ sb 1))) (mask (rd-fx st (fx+ sb 2))) (hb (fx+ sb (fx+ 8 (fxshl s 1))))
-           (r (stage-probe-raw st sb hb mask (stage-home key mask) key)) (ix (fx- (fxshr r 28) 1)))
-      (if (fx>= ix 0) (wr st (fx+ sb (fx+ 9 (fxshl ix 1))) v)
-        (let* ((n (rd-fx st sb)) (e (fx+ sb (fx+ 8 (fxshl n 1)))) (hs (fx+ hb (fxand r 268435455))))
-          (wr (wr (wr (wr st e key) (fx+ e 1) v) hs (fx+ n 1)) sb (fx+ n 1))))))
+           (h0 (stage-home key mask)) (hs0 (fx+ hb h0)) (hv0 (rd-fx st hs0)))
+      (if (fx= hv0 0)
+        (let* ((n (rd-fx st sb)) (e (fx+ sb (fx+ 8 (fxshl n 1)))))
+          (wr (wr (wr (wr st e key) (fx+ e 1) v) hs0 (fx+ n 1)) sb (fx+ n 1)))
+        (let* ((r (stage-probe-raw st sb hb mask h0 key)) (ix (fx- (fxshr r 28) 1)))
+          (if (fx>= ix 0) (wr st (fx+ sb (fx+ 9 (fxshl ix 1))) v)
+            (let* ((n (rd-fx st sb)) (e (fx+ sb (fx+ 8 (fxshl n 1)))) (hs (fx+ hb (fxand r 268435455))))
+              (wr (wr (wr (wr st e key) (fx+ e 1) v) hs (fx+ n 1)) sb (fx+ n 1))))))))
   ;; Extract keys (k 0) or values (k 1) of n buffered entries at sb in arrival order.
   (def stage-column ((st &i64-vec) (sb i64) (n i64) (k i64)) -> i64-vec
     (stage-col-loop st (fx+ sb (fx+ 8 k)) (i64-vec-make n 0) 0 n))
@@ -299,10 +308,24 @@
   (def zero-range ((st !i64-vec) (b i64) (n i64)) -> !i64-vec (stage-zero st b 0 n))
   ;; Store pairs keys[j] -> vals[j] for j = ord[i..e) (or i..e when ord is empty) from word w.
   (def fill-pairs ((st !i64-vec) (w i64) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (e i64)) -> !i64-vec
-    (if (fx= (i64-vec-len ord) 0) (fill-loop st w keys vals i e) (fill-ord-loop st w keys vals ord i e)))
+    (if (fx= (i64-vec-len ord) 0) (fill-run st w keys vals i e) (fill-ord-loop st w keys vals ord i e)))
+  ;; Single-latch 4-pair unrolled fill loop (unlocks hoisted BCE and __pwf on sequential leaf fills).
+  (def- fill4 ((st !i64-vec) (w i64) (keys i64-vec) (vals i64-vec) (i i64) (lim i64)) -> !i64-vec
+    (if (fx<= i lim)
+      (fill4 (wr (wr (wr (wr (wr (wr (wr (wr st w (rd-fx keys i)) (fx+ w 1) (rd-fx vals i))
+                                     (fx+ w 2) (rd-fx keys (fx+ i 1))) (fx+ w 3) (rd-fx vals (fx+ i 1)))
+                             (fx+ w 4) (rd-fx keys (fx+ i 2))) (fx+ w 5) (rd-fx vals (fx+ i 2)))
+                     (fx+ w 6) (rd-fx keys (fx+ i 3))) (fx+ w 7) (rd-fx vals (fx+ i 3)))
+             (fx+ w 8) keys vals (fx+ i 4) lim)
+      st))
   ;; Store keys[j] -> vals[j] for j in [i, e) as consecutive page entries from word w.
   (def- fill-loop ((st !i64-vec) (w i64) (keys i64-vec) (vals i64-vec) (i i64) (e i64)) -> !i64-vec
-    (if (fx>= i e) st (fill-loop (wr (wr st w (i64-vec-ref keys i)) (fx+ w 1) (i64-vec-ref vals i)) (fx+ w 2) keys vals (fx+ i 1) e)))
+    (if (fx>= i e) st (fill-loop (wr (wr st w (rd-fx keys i)) (fx+ w 1) (rd-fx vals i)) (fx+ w 2) keys vals (fx+ i 1) e)))
+  ;; Dispatch 4-pair unrolled fill4 + 0..3-pair tail.
+  (def- fill-run ((st !i64-vec) (w i64) (keys i64-vec) (vals i64-vec) (i i64) (e i64)) -> !i64-vec
+    (let* ((cnt (fx- e i)) (rem (fxand cnt 3)) (mid (fx- e rem))
+           ((s1 !i64-vec) (if (fx>= cnt 4) (fill4 st w keys vals i (fx- mid 4)) st)))
+      (if (fx= rem 0) s1 (fill-loop s1 (fx+ w (fxshl (fx- mid i) 1)) keys vals mid e))))
   ;; Store keys[ord[i]] -> vals[ord[i]] for i in [i, e) as consecutive page entries from word w.
   (def- fill-ord-loop ((st !i64-vec) (w i64) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (e i64)) -> !i64-vec
     (if (fx>= i e) st
@@ -314,7 +337,7 @@
            (lo (fx/ (fx* k cnt) m)) (hi (fx/ (fx* (fx+ k 1) cnt) m))
            (ne (if (fx= lvl 1) (fx- hi lo) (fx- (fx- hi lo) 1))) (ns (fxshr (fx- (MAXE) ne) 1))
            (eb (fx+ b (fx+ 8 (fx* ns 2))))
-           ((s1 !i64-vec) (if (fx= lvl 1) (fill-loop (wr st (fx+ b (px right)) right) eb keys vals lo hi)
+           ((s1 !i64-vec) (if (fx= lvl 1) (fill-run (wr st (fx+ b (px right)) right) eb keys vals lo hi)
                             (fill-int-loop (wr st (fx+ b (px left)) (fx+ cbase lo)) eb keys lv (fx- lvl 1) cbase (fx+ lo 1) hi))))
       (set-count s1 b ne ns)))
   ;; Smallest key under node k of level lvl (level 0 is the entries themselves).
@@ -325,7 +348,32 @@
   (def- fill-int-loop ((st !i64-vec) (e i64) (keys i64-vec) (lv i64-vec) (clvl i64) (cbase i64) (i i64) (hi i64)) -> !i64-vec
     (if (fx>= i hi) st
       (fill-int-loop (i64-vec-set (i64-vec-set st e (bulk-min keys lv clvl i)) (fx+ e 1) (fx+ cbase i)) (fx+ e 2) keys lv clvl cbase (fx+ i 1) hi)))
-  ;; Initialize an empty APG1 page header of type ty for pid at b (n 0, free-start 64, free-end 4096, no siblings).
+  ;; Initialize an empty APG1 page header of type ty for pid at b (8 direct header stores; entry slots are written before n grows).
   (def page-init ((st !i64-vec) (b i64) (pid i64) (ty i64)) -> !i64-vec
-    (let (((s1 !i64-vec) (zero-range st b 16)))
-      (wr (wr (wr s1 b (fx+ 826757185 (fx* ty 4294967296))) (fx+ b 1) pid) (fx+ b 4) (fx+ 64 (fx* 4096 65536))))))
+    (wr (wr (wr (wr (wr (wr (wr (wr st b (fx+ 826757185 (fx* ty 4294967296))) (fx+ b 1) pid) (fx+ b 2) 0) (fx+ b 3) 0)
+                    (fx+ b 4) (fx+ 64 (fx* 4096 65536))) (fx+ b 5) 0) (fx+ b 6) 0) (fx+ b 7) 0))
+  ;; Single-latch 4-word unrolled copier from frame base b into pre-zeroed u8-vec uv at byte base off + 8*i.
+  (def- pack-u8-4 ((uv !u8-vec) (st &i64-vec) (b i64) (off i64) (i i64) (lim i64)) -> !u8-vec
+    (if (fx<= i lim)
+      (let ((bi (fx+ b i)) (o (fx+ off (fxshl i 3))))
+        (pack-u8-4
+          (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 uv o (rd-fx st bi))
+                                                          (fx+ o 8) (rd-fx st (fx+ bi 1)))
+                                          (fx+ o 16) (rd-fx st (fx+ bi 2)))
+                          (fx+ o 24) (rd-fx st (fx+ bi 3)))
+          st b off (fx+ i 4) lim))
+      uv))
+  ;; 0..3-word tail copier from frame base b into u8-vec uv at byte base off + 8*i.
+  (def- pack-u8-1 ((uv !u8-vec) (st &i64-vec) (b i64) (off i64) (i i64) (hi i64)) -> !u8-vec
+    (if (fx< i hi) (pack-u8-1 (u8-vec-set-u64 uv (fx+ off (fxshl i 3)) (rd-fx st (fx+ b i))) st b off (fx+ i 1) hi) uv))
+  ;; Serialize and CRC32C-seal gap-free frame at b into pre-zeroed u8-vec uv at byte offset off (for contiguous multi-page writes).
+  (def pack-page-into ((uv !u8-vec) (st &i64-vec) (b i64) (off i64)) -> !u8-vec
+    (let* ((lo (fx+ 8 (fxshl (fxand (fxshr (rd-fx st (fx+ b 4)) 32) 65535) 1)))
+           (hi (fx+ lo (fxshl (rd-fx st (fx+ b 3)) 1))) (mid (fx- hi (fxand (fx- hi lo) 3)))
+           ((u1 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 uv
+                            off (rd-fx st b)) (fx+ off 8) (rd-fx st (fx+ b 1))) (fx+ off 16) (rd-fx st (fx+ b 2))) (fx+ off 24) (rd-fx st (fx+ b 3)))
+                            (fx+ off 32) (rd-fx st (fx+ b 4))) (fx+ off 40) (rd-fx st (fx+ b 5))) (fx+ off 48) (rd-fx st (fx+ b 6))))
+           ((u2 !u8-vec) (if (fx> mid lo) (pack-u8-4 u1 st b off lo (fx- mid 4)) u1))
+           ((u3 !u8-vec) (if (fx< mid hi) (pack-u8-1 u2 st b off mid hi) u2))
+           (crc (crc32c-u8-vec (crc32c-u8-vec 0 u3 off 56) u3 (fx+ off 64) 4032)))
+      (u8-vec-set-u32 u3 (fx+ off 56) crc))))
