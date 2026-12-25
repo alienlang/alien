@@ -17,23 +17,30 @@
         (if (< p 0) (return -1))
         (return p)))
 
-    ;; Computes overflow-safe dims for INTERACT_DOT_FWD (is_bwd=0) or BWD (is_bwd=1).
-    ;; Writes [P, out_dim, dense_n, sparse_n, fwd_n, packed_n] (48 B) into out_dims; returns 1 ok / 0 overflow.
+    ;; A saturated work estimate needs only one small multiply: fwd_n >= 8192
+    ;; already qualifies and 8191^2 fits even for hostile dimensions after clamping.
+    (def- w7in_needs_pool ((nb i64) (fwd_n i64) (nd i64)) -> i64
+      (if (< nb 4) (return 0))
+      (if (u>= fwd_n 8192) (return 1))
+      (if (= fwd_n 0) (return 0))
+      (return (if (or (>= nd 8192) (>= (* fwd_n nd) 8192)) 1 0)))
+
+    ;; The six-word validation ABI is [P, out_dim, dense_n, sparse_n, fwd_n, packed_n].
+    ;; Extended plans append [allocation elements, needs_pool] for dispatch after validation.
     (def w7in_compute_dims ((nb i64) (nt_f i64) (nd i64) (is_bwd i64) (out_dims (slice u8 mut))) -> i64
       (if (or (< nb 0) (< nt_f 0) (< nd 0) (slice-null? out_dims) (< (len out_dims) 48)) (return 0))
-      (if (= nt_f 9223372036854775807) (return 0))
-      (let* ((nm i64 (+ nt_f 1))
-             (ha i64 (if (!= (bit-and nt_f 1) 0) nt_f (shr nt_f 1)))
-             (hb i64 (if (!= (bit-and nt_f 1) 0) (shr nm 1) nm))
-             (np i64 (call-leaf w7in_mul_pos ha hb)))
-        (if (< np 0) (return 0))
+      ;; T=2^32 is the first triangular dimension above INT64_MAX. Below
+      ;; that boundary the undivided product fits in one unsigned word.
+      (if (> nt_f 4294967295) (return 0))
+      (let ((np i64 (shr (* nt_f (+ nt_f 1)) 1)))
         (if (> nd (- 9223372036854775807 np)) (return 0))
         (let* ((od i64 (+ nd np))
-               (dn i64 (call-leaf w7in_mul_pos nb nd))
-               (bt i64 (call-leaf w7in_mul_pos nb nt_f))
-               (sn i64 (if (< bt 0) -1 (call-leaf w7in_mul_pos bt nd)))
-               (fn i64 (call-leaf w7in_mul_pos nb od)))
-          (if (or (< dn 0) (< sn 0) (< fn 0)) (return 0))
+               (dn i64 (* nb nd))
+               (sn i64 (* dn nt_f))
+               (fn i64 (* nb od)))
+          ;; od >= nd and od >= nt_f, so the forward extent also bounds B*D
+          ;; and B*T (even at D=0). Check the independent sparse product too.
+          (if (or (!= (umulh nb od) 0) (< fn 0) (!= (umulh dn nt_f) 0) (< sn 0)) (return 0))
           (let ((pn i64 0))
             (if (!= is_bwd 0)
               (progn
@@ -45,16 +52,18 @@
             (put-u64! out_dims 24 sn)
             (put-u64! out_dims 32 fn)
             (put-u64! out_dims 40 pn)
+            (if (>= (len out_dims) 64)
+              (let ((cells i64 (if (!= is_bwd 0) pn fn)))
+                (put-u64! out_dims 48 cells)
+                (put-u64! out_dims 56 (if (= cells 0) 0 (call-leaf w7in_needs_pool nb fn nd)))))
             (return 1)))))
 
     ;; Chooses thread count for INTERACT_DOT_FWD/BWD.
     ;; Returns 1 for small work, 0 if large work needs rt_pool_init first (pool_nt <= 0), else clamped nt.
     (def w7in_choose_threads ((nb i64) (out_dim i64) (nd i64) (pool_nt i64) (max_nt i64)) -> i64
       (if (or (< nb 4) (< out_dim 0) (< nd 0)) (return 1))
-      (let* ((w0 i64 (call-leaf w7in_mul_pos nb out_dim))
-             (w1 i64 (if (< w0 0) -1 (if (> nd 0) (call-leaf w7in_mul_pos w0 nd) w0)))
-             (large i64 (if (u>= w1 8192) 1 0)))
-        (if (= large 0) (return 1))
+      (let ((w0 i64 (call-leaf w7in_mul_pos nb out_dim)))
+        (if (= (call-leaf w7in_needs_pool nb w0 nd) 0) (return 1))
         (if (<= pool_nt 0) (return 0))
         (let ((nt i64 pool_nt))
           (if (<= nt 1) (return 1))

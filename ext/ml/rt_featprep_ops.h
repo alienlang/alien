@@ -67,12 +67,10 @@ _Static_assert(sizeof(FpSeen) == 16 && offsetof(FpSeen, key) == 0 && offsetof(Fp
 
 #if defined(__GNUC__) || defined(__clang__)
 #define FP_CONST __attribute__((const))
-#define FP_NOINLINE_CONST __attribute__((const, noinline))
 #define FP_ALWAYS_INLINE __attribute__((always_inline))
 #define FP_ALIGN64 __attribute__((aligned(64)))
 #else
 #define FP_CONST
-#define FP_NOINLINE_CONST
 #define FP_ALWAYS_INLINE
 #define FP_ALIGN64
 #endif
@@ -202,29 +200,8 @@ static uint64_t fp_hash_bytes(FpHash alg, const uint8_t *p, size_t n, uint64_t s
     return fp_xfinal(h);
 }
 
-static inline bool fp_pow2(uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
-static inline uint64_t fp_bucket(uint64_t h, uint64_t n) {
-    return !n ? h : fp_pow2(n) ? h & (n - 1) : h % n;
-}
-
 #define FP_SC(p, n) ((w7fcu)(p)), ((w7fi)(n))
 #define FP_SM(p, n) ((w7fu)(p)), ((w7fi)(n))
-
-typedef struct {
-    uint64_t m, shift;
-} FpFastDivMS;
-
-static FP_NOINLINE_CONST FpFastDivMS fp_fastdiv_slow(uint64_t d) {
-    FpFastDiv fd = {0};
-    (void)w7fp_fastdiv_init((w7fi)d, FP_SM(&fd, sizeof(fd)));
-    return (FpFastDivMS){fd.m, fd.shift};
-}
-
-static inline FpFastDiv fp_fastdiv_init(uint64_t d) {
-    if (d == 0 || fp_pow2(d)) return (FpFastDiv){d, 0, 0, true};
-    FpFastDivMS ms = fp_fastdiv_slow(d);
-    return (FpFastDiv){d, ms.m, (unsigned)ms.shift, false};
-}
 
 static inline uint64_t fp_fastdiv_rem(uint64_t h, FpFastDiv fd) {
     if (!fd.d) return h;
@@ -270,12 +247,30 @@ static inline bool fp_daz_enabled(void) {
 #endif
 }
 
-static bool fp_offsets_ok(const RtSlot *offsets, int64_t len) {
-    if (offsets->dtype != DT_I64 || offsets->numel <= 0) return false;
-    const int64_t *p = offsets->host_ptr;
-    if (p[0] != 0 || p[offsets->numel - 1] != len) return false;
-    for (int64_t i = 1; i < offsets->numel; ++i)
-        if (p[i] < p[i - 1] || p[i] > len) return false;
+/* Fuse the vectorizable scan with validation. The sign bit of either a raw
+ * offset or an unsigned difference rejects negative or descending offsets.
+ * Valid spans telescope to len, so clipping can only reduce the sum. */
+static inline bool fp_offsets_ok(const RtSlot *off, int64_t len, uint64_t limit, size_t *total, size_t *mx) {
+    const int64_t *p = off->host_ptr;
+    if (off->dtype != DT_I64 || off->numel <= 0 || !p || (uint64_t)off->numel > off->nbytes / 8 ||
+        p[0] || p[off->numel - 1] != len) return false;
+    uint64_t sum = 0, max = 0;
+    if (len < 0) return false;
+    /* Bound work after a bad offset, even if the remaining tensor is huge.
+     * Within a monotone block its last offset is also its largest. */
+    for (int64_t start = 1; start < off->numel; start += 256) {
+        int64_t end = off->numel - start < 256 ? off->numel : start + 256;
+        uint64_t bad = 0;
+        for (int64_t i = start; i < end; ++i) {
+            uint64_t span = (uint64_t)p[i] - (uint64_t)p[i - 1];
+            bad |= (uint64_t)p[i] | span;
+            sum += span > limit ? limit : span;
+            if (span > max) max = span;
+        }
+        if (bad > INT64_MAX || p[end - 1] > len) return false;
+    }
+    if (total) *total = sum;
+    if (mx) *mx = max > limit ? limit : max;
     return true;
 }
 
@@ -519,6 +514,7 @@ typedef struct {
     FpFastDiv fd;
     FpHash alg;
     int arity;
+    uint32_t mask, reciprocal;
 } FpHashTask;
 
 static void fp_hash_worker(void *ctx, int tid, int nt) {
@@ -559,10 +555,9 @@ static void fp_hash_worker(void *ctx, int tid, int nt) {
         /* u32 hash: buckets > UINT32_MAX are a no-op; keep 32-bit reciprocal path fast. */
         const uint64_t *in = t->ids[0] + i;
         uint64_t *out = t->out + i;
-        bool use_mask = t->buckets > UINT32_MAX || !t->buckets || fp_pow2(t->buckets);
+        bool use_mask = !t->reciprocal;
         uint32_t seed = (uint32_t)t->seed, d = (uint32_t)t->buckets;
-        uint32_t sm = t->buckets > UINT32_MAX ? UINT32_MAX : (d - 1);
-        uint32_t reciprocal = use_mask ? 0 : (uint32_t)((UINT64_C(1) << 32) / d);
+        uint32_t sm = t->mask, reciprocal = t->reciprocal;
         size_t k = 0;
 #if defined(__AVX512F__)
         size_t n16 = n & ~(size_t)15;
@@ -684,7 +679,8 @@ typedef struct {
     const uint64_t *ids, *table;
     uint64_t *out;
     size_t n, cap;
-    uint64_t count, seed, oov;
+    uint64_t count, seed;
+    FpFastDiv fd;
     atomic_bool invalid;
 } FpVocabTask;
 
@@ -721,7 +717,7 @@ static void fp_vocab_worker(void *ctx, int tid, int nt) {
     const uint64_t *restrict table = t->table;
     const size_t cap = t->cap, mask = cap - 1;
     const uint64_t count = t->count, seed = t->seed;
-    FpFastDiv fd = fp_fastdiv_init(t->oov);
+    const FpFastDiv fd = t->fd;
 #if defined(__AVX512F__)
     const __m512i vmask = fp_v64((uint64_t)mask);
     if (end - i >= 16) {
@@ -1004,17 +1000,14 @@ static size_t fp_slice_dedup_rows(
     return used;
 }
 
-static inline size_t fp_split_leaf(size_t n, int tid, int nt) { size_t t = (size_t)tid, d = (size_t)nt; return (n / d) * t + ((n % d) * t) / d; }
-
 static FP_ALIGN64 void fp_slice_small_count_worker(void *ctx, int tid, int nt) {
     FpSliceTask *t = ctx;
     const FpSliceHdr *h = &t->h;
-    size_t begin = fp_split_leaf(h->rows, tid, nt), end = fp_split_leaf(h->rows, tid + 1, nt);
+    size_t begin = fp_split(h->rows, tid, nt), end = fp_split(h->rows, tid + 1, nt);
     uint64_t tmp[16];
     size_t used = 0;
     for (size_t i = begin; i < end; ++i) {
-        size_t s = (size_t)h->o[i], e = (size_t)h->o[i + 1], len = e - s;
-        if (len > h->limit) { len = h->limit; if (h->last) s = e - len; }
+        size_t s, len = fp_slice_span(h->o, i, h->limit, h->last, &s);
         size_t u = (len <= 1) ? len : fp_slice_dedup_small(h->v + s, len, tmp);
         h->small_lens[i] = (uint8_t)u;
         used += u;
@@ -1025,13 +1018,12 @@ static FP_ALIGN64 void fp_slice_small_count_worker(void *ctx, int tid, int nt) {
 static FP_ALIGN64 void fp_slice_small_write_worker(void *ctx, int tid, int nt) {
     const FpSliceTask *t = ctx;
     const FpSliceHdr *h = &t->h;
-    size_t begin = fp_split_leaf(h->rows, tid, nt), end = fp_split_leaf(h->rows, tid + 1, nt);
+    size_t begin = fp_split(h->rows, tid, nt), end = fp_split(h->rows, tid + 1, nt);
     size_t off = t->chunk_dst[tid];
     uint64_t *out_off = h->out_packed;
     uint64_t *out_vals = h->out_packed + h->rows + 1;
     for (size_t i = begin; i < end; ++i) {
-        size_t s = (size_t)h->o[i], e = (size_t)h->o[i + 1], len = e - s;
-        if (len > h->limit) { len = h->limit; if (h->last) s = e - len; }
+        size_t s, len = fp_slice_span(h->o, i, h->limit, h->last, &s);
         size_t u = h->small_lens[i];
         if (u == len) {
             for (size_t j = 0; j < len; ++j) out_vals[off + j] = h->v[s + j];
@@ -1088,14 +1080,10 @@ static bool fp_list_slice(const FpRpc *r, const RtSlot *vals, const RtSlot *off,
                           bool last, bool unique) {
     RtState *st = r->st;
     const int64_t *o = off->host_ptr;
-    size_t rows = (size_t)off->numel - 1, total = 0, maxspan = 0;
-    for (size_t i = 0; i < rows; ++i) {
-        size_t len = (size_t)(o[i + 1] - o[i]);
-        if (len > limit) len = limit;
-        total += len;
-        if (len > maxspan) maxspan = len;
-    }
-    int64_t pl[4] = {0};
+    int64_t pl[5];
+    size_t rows = (size_t)off->numel - 1, total, maxspan;
+    if (!fp_offsets_ok(off, vals->numel, limit, &total, &maxspan))
+        return fp_err(r, "ERR_INVALID_ARG", "invalid feature dtype, size, or parameter");
     w7fi prc = 0;
     for (int pass = 0; pass < 2; ++pass) {
         int nth = st->pool.initialized ? st->pool.nthreads : 0;
@@ -1104,7 +1092,7 @@ static bool fp_list_slice(const FpRpc *r, const RtSlot *vals, const RtSlot *off,
         if (prc != 2) break;
         rt_pool_init(&st->pool);
     }
-    if (prc == 0) return fp_err(r, "ERR_INVALID_ARG", "slice exceeds slot limit");
+    if (prc != 1) return fp_err(r, "ERR_INVALID_ARG", "slice exceeds slot limit");
     size_t cap = (size_t)pl[0], cells = (size_t)pl[1];
     int nt = (int)pl[2], path = (int)pl[3];
     const uint64_t *v = vals->host_ptr;
@@ -1122,8 +1110,7 @@ static bool fp_list_slice(const FpRpc *r, const RtSlot *vals, const RtSlot *off,
         size_t acc = 0;
         for (size_t i = 0; i < rows; ++i) {
             size_t len = (size_t)(o[i + 1] - o[i]);
-            if (len > limit) len = limit;
-            acc += len;
+            acc += len > limit ? limit : len;
             packed[i + 1] = acc;
         }
         if (total > 0) {
@@ -1133,7 +1120,7 @@ static bool fp_list_slice(const FpRpc *r, const RtSlot *vals, const RtSlot *off,
         }
         return true;
     }
-    /* Path 1: zero-scratch two-pass dedup (maxspan<=16); Path 2: parallel hash-dedup + pack. */
+    /* Path 1: one byte per row for small dedup. Path 2: parallel hash-dedup + pack. */
     if (path == 1 || path == 2) {
         FpSliceTask task;
         task.h = (FpSliceHdr){.o = o, .v = v, .rows = rows, .total = total,
@@ -1142,13 +1129,12 @@ static bool fp_list_slice(const FpRpc *r, const RtSlot *vals, const RtSlot *off,
         atomic_init(&task.failed, false);
         const char *ec = NULL, *em = NULL;
         int slot = -1;
-        if (path == 1) {
-            task.h.small_lens = malloc(rows);
-            if (!task.h.small_lens) goto par_oom;
-        } else {
-            task.h.scratch_vals = total ? malloc(total * sizeof(uint64_t)) : NULL;
-            task.h.row_lens = malloc(rows * sizeof(uint64_t));
-            if ((total && !task.h.scratch_vals) || !task.h.row_lens) goto par_oom;
+        void *scratch = malloc((size_t)pl[4]);
+        if (!scratch) return fp_err(r, "ERR_ALLOC", "slice scratch allocation failed");
+        if (path == 1) task.h.small_lens = scratch;
+        else {
+            task.h.row_lens = scratch;
+            task.h.scratch_vals = task.h.row_lens + rows;
             if (!w7fp_slice_up_offs(FP_SC(o, off->nbytes), (w7fi)rows, (w7fi)limit,
                                     (w7fi)nt, FP_SM(task.up_off, (size_t)(nt + 1) * sizeof(size_t)))) {
                 ec = "ERR_INVALID_ARG";
@@ -1180,26 +1166,17 @@ static bool fp_list_slice(const FpRpc *r, const RtSlot *vals, const RtSlot *off,
             if (atomic_load_explicit(&task.failed, memory_order_relaxed)) {
                 fp_drop_slot(r, slot);
                 slot = -1;
-                goto par_fail;
+                ec = "ERR_INVALID_ARG";
+                em = "slice dedup failed";
             }
         }
-        goto par_done;
-    par_oom:
-        ec = "ERR_ALLOC";
-        em = "slice scratch allocation failed";
-        goto par_done;
-    par_fail:
-        ec = "ERR_INVALID_ARG";
-        em = "slice dedup failed";
     par_done:
-        free(task.h.small_lens);
-        free(task.h.scratch_vals);
-        free(task.h.row_lens);
+        free(scratch);
         return ec ? fp_err(r, ec, em) : (slot >= 0);
     }
     FpSeen *seen = maxspan > 16 ? calloc(cap, sizeof(*seen)) : NULL;
     if (maxspan > 16 && !seen) return fp_err(r, "ERR_ALLOC", "slice set allocation failed");
-    uint64_t *packed = malloc(cells * sizeof(uint64_t));
+    uint64_t *packed = malloc((size_t)pl[4]);
     if (!packed) {
         free(seen);
         return fp_err(r, "ERR_ALLOC", "slice scratch allocation failed");
@@ -1262,8 +1239,8 @@ static bool fp_exec_hash(const FpRpc *r, char **s, int nt, int64_t vid) {
     } else {
         if (nt < 4 || !fp_hash_parse(s[1], s[2], &t.alg, &t.seed) || (vid == 3 && !rt_parse_u64(s[3], &t.buckets))) goto parse;
     }
-    int64_t hp[3] = {0};
-    int64_t prc = w7fp_hash_plan(vid, nt, (w7fi)t.buckets, FP_SM(hp, sizeof(hp)));
+    int64_t hp[5];
+    int64_t prc = w7fp_hash_plan(vid, nt, (w7fi)t.buckets, FP_SM(hp, t.alg == FP_MUR32 ? sizeof(hp) : 24));
     if (prc == 0) goto parse;
     if (prc < 0) goto invalid;
     int first = (int)hp[1];
@@ -1282,7 +1259,7 @@ static bool fp_exec_hash(const FpRpc *r, char **s, int nt, int64_t vid) {
         if (hp[0] == 1) {
             RtSlot *b = fp_ref(r, s[first + 1]);
             if (!b) return false;
-            if (b->dtype != DT_U8 || !fp_offsets_ok(a, b->numel)) goto invalid;
+            if (b->dtype != DT_U8 || !fp_offsets_ok(a, b->numel, 0, NULL, NULL)) goto invalid;
             t.n = (size_t)a->numel - 1;
             t.off = a->host_ptr;
             t.bytes = b->host_ptr;
@@ -1295,7 +1272,12 @@ static bool fp_exec_hash(const FpRpc *r, char **s, int nt, int64_t vid) {
     int slot = fp_alloc(r, t.buckets ? DT_I64 : DT_U64, (int64_t)t.n);
     if (slot < 0) return false;
     t.out = r->st->slots[slot].host_ptr;
-    if (t.off || t.arity > 1 || t.alg != FP_MUR32) t.fd = fp_fastdiv_init(t.buckets);
+    if (t.off || t.arity > 1 || t.alg != FP_MUR32)
+        (void)w7fp_fastdiv_init((w7fi)t.buckets, FP_SM(&t.fd, sizeof(t.fd)));
+    else {
+        t.mask = (uint32_t)hp[3];
+        t.reciprocal = (uint32_t)hp[4];
+    }
     fp_run(r->st, t.n, 4096, fp_hash_worker, &t);
     return true;
 parse:
@@ -1402,7 +1384,8 @@ static bool fp_exec(const FpRpc *r, char **s, int nt) {
         int slot = fp_alloc(r, DT_I64, a->numel);
         if (slot < 0) return false;
         FpVocabTask t = {a->host_ptr, p + 2, st->slots[slot].host_ptr, (size_t)a->numel, (size_t)cap,
-                         p[1], seed, oov, ATOMIC_VAR_INIT(false)};
+                         p[1], seed, {0}, ATOMIC_VAR_INIT(false)};
+        (void)w7fp_fastdiv_init((w7fi)oov, FP_SM(&t.fd, sizeof(t.fd)));
         fp_run(st, t.n, 4096, fp_vocab_worker, &t);
         if (atomic_load_explicit(&t.invalid, memory_order_relaxed)) {
             fp_drop_slot(r, slot);
@@ -1415,7 +1398,7 @@ static bool fp_exec(const FpRpc *r, char **s, int nt) {
         if (nt != 6 || !rt_parse_u64(s[3], &limit) || !rt_parse_u64(s[4], &last) || !rt_parse_u64(s[5], &unique)) goto parse;
         RtSlot *v = fp_ref(r, s[1]), *o = v ? fp_ref(r, s[2]) : NULL;
         if (!o) return false;
-        if (v->dtype != DT_I64 || !fp_offsets_ok(o, v->numel) || last > 1 || unique > 1 || limit > SIZE_MAX) goto invalid;
+        if (v->dtype != DT_I64 || last > 1 || unique > 1 || limit > SIZE_MAX) goto invalid;
         return fp_list_slice(r, v, o, (size_t)limit, last, unique);
     }
 parse:
@@ -1426,7 +1409,6 @@ invalid:
 
 #undef FP_ALIGN64
 #undef FP_ALWAYS_INLINE
-#undef FP_NOINLINE_CONST
 #undef FP_CONST
 #undef FP_SM
 #undef FP_SC

@@ -399,7 +399,7 @@
           (return bytes))))
 
     ;; Plans LIST_SLICE execution in O(1) from pre-scanned (rows, tot, mx):
-    ;; computes [cap, cells, nt, path] (32 B). path: 0=copy, 1=small_2pass, 2=par_dedup, 3=seq_dedup.
+    ;; [cap, cells, nt, path, optional scratch bytes]; paths: copy, small two-pass, parallel, sequential.
     ;; Returns 0 on overflow/limit exceeded, 2 if dedup with rows>=4096 needs rt_pool_init (pool_nt<=0), else 1.
     (def w7fp_slice_plan ((rows i64) (tot i64) (mx i64) (unique i64)
                           (pool_nt i64) (max_nt i64) (max_slot_bytes i64)
@@ -438,10 +438,14 @@
           (put-u64! out_plan 8 cells)
           (put-u64! out_plan 16 nt)
           (put-u64! out_plan 24 path)
+          ;; Parallel rows and values share one allocation, bounded by the checked output size.
+          (if (>= (len out_plan) 40)
+            (put-u64! out_plan 32 (if (= path 1) rows (if (= path 2) (* (- cells 1) 8)
+                                                      (if (= path 3) (* cells 8) 0)))))
           (return rc))))
 
     ;; Plans HASH_IDS/HASH_BYTES/HASH_BUCKET/HASHED_CROSS token positions & validates arity/buckets.
-    ;; Writes [mode(0=ids,1=bytes,2=cross), first_slot_idx, arity] (24 B) to out_plan;
+    ;; Writes [mode(0=ids,1=bytes,2=cross), first_slot_idx, arity, optional ID mask and u32 reciprocal];
     ;; returns 1 ok, 0 parse error, -1 invalid arg.
     (def w7fp_hash_plan ((vid i64) (nt i64) (buckets i64) (out_plan (slice u8 mut))) -> i64
       (if (or (slice-null? out_plan) (< (len out_plan) 24)) (return 0))
@@ -461,4 +465,9 @@
         (put-u64! out_plan 0 is_str)
         (put-u64! out_plan 8 first)
         (put-u64! out_plan 16 1)
+        ;; A zero reciprocal selects masking, including identity for a wider bucket count.
+        (if (and (= is_str 0) (>= (len out_plan) 40))
+          (let ((d i64 (if (u> buckets 4294967295) 0 buckets)))
+            (put-u64! out_plan 24 (bit-and (- d 1) 4294967295))
+            (put-u64! out_plan 32 (if (or (= d 0) (= (bit-and d (- d 1)) 0)) 0 (udiv 4294967296 d)))))
         (return 1)))))
