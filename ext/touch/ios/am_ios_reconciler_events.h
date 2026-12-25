@@ -154,5 +154,5 @@ AmApp *am_ios_host_app(AmIosHost *h) { return on_owner_thread(h) ? h->app : NULL
 uint32_t am_ios_host_view_epoch(const AmIosHost *h) { return on_owner_thread(h) ? h->committed_view_epoch : 0; }
 uint32_t am_ios_host_frame_seq(const AmIosHost *h) { return on_owner_thread(h) ? h->committed_frame_seq : 0; }
 uint32_t am_ios_host_measure_env_gen(const AmIosHost *h) { return on_owner_thread(h) ? h->measure_env_gen : 0; }
-uint32_t am_ios_host_root_id(const AmIosHost *h) { return on_owner_thread(h) ? h->live.root_id : 0; }
+uint32_t am_ios_host_root_id(const AmIosHost *h) { return on_owner_thread(h) ? h->live.roots.id : 0; }
 uint32_t am_ios_host_live_count(const AmIosHost *h) { return on_owner_thread(h) ? h->live.count : 0; }

@@ -1,0 +1,445 @@
+;;; Object, header and mutant checks shared by the reconciler and UIKit leaf suites.
+(module ios_leaf_s_common
+  (import sh :as sh)
+  (import str :as s)
+  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
+  (export find-root-up find-tool expected-leaf-names leaf-set ios-targets host-target probe-san ensure-core-leaves
+          mock-host-srcs prefix-paths c-span c-fn-body proto-lines leaf-targets audit-targets leaf-mutant-loop
+          check-elf-hi-bit-reject receipt-loop)
+
+  ;; Walk upward from `dir` looking for `lib/touch/am_ios_leaf_s.aln`.
+  (def find-root-up ((dir (? str))) -> str (!fs-ro)
+    (cond
+      ((or (null dir) (equal dir "")) ".")
+      ((sh/file-p (sh/path-join dir "lib/touch/am_ios_leaf_s.aln")) dir)
+      (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+  ;; Probe a host binary on PATH.
+  (def find-tool ((name str)) -> (? str) !exec
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+      (if (fx= (at r 0) 0)
+        (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+        nil)))
+
+  ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+  (def- rd-u16 ((bs str) (off i64)) -> i64
+    (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+  ;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+  (def- rd-u32 ((bs str) (off i64)) -> i64
+    (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+  ;; Read little-endian unsigned 64-bit integer from `bs` at `off`; fail closed (-1) if bits 60..63 are set.
+  (def- rd-u64 ((bs str) (off i64)) -> i64
+    (let ((hi (rd-u32 bs (fx+ off 4))))
+      (if (fx> hi 268435455) -1 (fxor (rd-u32 bs off) (fxshl hi 32)))))
+
+  ;; Advance index `p` in `bs` until NUL byte or `lim`.
+  (def- cstr-end ((bs str) (p i64) (lim i64)) -> i64
+    (if (or (fx>= p lim) (fx= (byte bs p) 0)) p (cstr-end bs (fx+ p 1) lim)))
+
+  ;; Extract NUL-terminated ASCII string from `bs` starting at `off` bounded by `lim`.
+  (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
+    (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
+
+  ;; Return the canonical list of all 25 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
+  (def expected-leaf-names () -> (list str)
+    (list "am_ios_s_index_get" "am_ios_s_index_op" "am_ios_s_index_rehash" "am_ios_s_grow_cap"
+          "am_ios_s_pending_rm" "am_ios_s_pending_op" "am_ios_s_node_find" "am_ios_s_tree_walk"
+          "am_ios_s_node_life" "am_ios_s_children_op" "am_ios_s_node_op" "am_ios_s_sat_add"
+          "am_ios_s_validate_lazy" "am_ios_s_pass1_prop" "am_ios_s_pass1_scroll" "am_ios_s_check_present"
+          "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
+          "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present" "am_ios_s_modal_tag"))
+
+  ;; Build once per target family. Each object consumes a persistent copy, with no fixnum-width leaf limit.
+  (def leaf-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (cond
+      ((null xs) acc)
+      ((has acc (car xs)) (map))
+      (t (leaf-set (cdr xs) (put acc (car xs) t)))))
+
+  ;; Walk Mach-O64 LC_SYMTAB nlist_64 entries: verify 0 N_UNDF and every `_<pfx>*` leaf is N_PEXT|N_EXT|N_SECT.
+  (def- scan-macho-syms ((bs str) (symoff i64) (nsyms i64) (stroff i64) (strend i64) (i i64)
+                         (pfx str) (names (map str bool))) -> i64
+    (if (fx>= i nsyms)
+      (len names)
+      (let* ((e (fx+ symoff (fx* i 16)))
+             (n-strx (rd-u32 bs e))
+             (n-type (byte bs (fx+ e 4)))
+             (is-stab (not (fx= (fxand n-type 224) 0)))
+             (kind (fxand n-type 14)))
+        (cond
+          (is-stab (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) pfx names))
+          ((fx= kind 0) -1)
+          (t (let ((nm (cstr-at bs (fx+ stroff n-strx) strend)))
+               (if (s/starts-with nm pfx)
+                 (let ((key (sub nm 1 (len nm))))
+                   (if (and (fx= kind 14) (fx= (fxand n-type 17) 17) (has names key))
+                     (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) pfx (del names key))
+                     -1))
+                 (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) pfx names))))))))
+
+  ;; Walk Mach-O64 load commands looking for LC_SYMTAB (cmd=2) and audit its symbol table.
+  (def- audit-macho-cmds ((bs str) (pos i64) (cmd-end i64) (left i64) (pfx str) (names (map str bool))) -> i64
+    (cond
+      ((fx<= left 0) -1)
+      ((fx> (fx+ pos 8) cmd-end) -1)
+      (t
+       (let ((cmd (rd-u32 bs pos))
+             (csz (rd-u32 bs (fx+ pos 4))))
+         (cond
+           ((or (fx< csz 8) (fx> (fx+ pos csz) cmd-end)) -1)
+           ((fx= cmd 2)
+            (if (fx< csz 24)
+              -1
+              (let* ((symoff (rd-u32 bs (fx+ pos 8)))
+                     (nsyms (rd-u32 bs (fx+ pos 12)))
+                     (stroff (rd-u32 bs (fx+ pos 16)))
+                     (strsz (rd-u32 bs (fx+ pos 20)))
+                     (blen (len bs)))
+                (cond
+                  ((or (fx< symoff 0) (fx< nsyms 0) (fx< stroff 0) (fx< strsz 0)
+                       (fx> symoff blen) (fx> (fx* nsyms 16) (fx- blen symoff))
+                       (fx> stroff blen) (fx> strsz (fx- blen stroff)))
+                   -1)
+                  ((fx= (scan-macho-syms bs symoff nsyms stroff (fx+ stroff strsz) 0 (cat "_" pfx) names) 0) 0)
+                  (t -1)))))
+           (t (audit-macho-cmds bs (fx+ pos csz) cmd-end (fx- left 1) pfx names)))))))
+
+  ;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and every `<pfx>*` leaf is STB_GLOBAL+STV_HIDDEN.
+  (def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64)
+                       (pfx str) (names (map str bool))) -> i64
+    (if (fx>= i nsyms)
+      (len names)
+      (let* ((e (fx+ symoff (fx* i entsz)))
+             (st-name (rd-u32 bs e))
+             (st-bind (fxshr (byte bs (fx+ e 4)) 4))
+             (st-other (byte bs (fx+ e 5)))
+             (st-shndx (rd-u16 bs (fx+ e 6))))
+        (if (fx= st-shndx 0)
+          -1
+          (let ((nm (cstr-at bs (fx+ stroff st-name) strend)))
+            (if (s/starts-with nm pfx)
+              (if (and (fx= st-bind 1) (fx= (fxand st-other 3) 2) (has names nm))
+                (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) pfx (del names nm))
+                -1)
+              (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) pfx names)))))))
+
+  ;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exactly `names` STB_GLOBAL+STV_HIDDEN leaves.
+  (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64) (pfx str) (names (map str bool))) -> i64
+    (if (fx>= i shnum)
+      -1
+      (let* ((sh (fx+ shoff (fx* i shent)))
+             (shtype (rd-u32 bs (fx+ sh 4))))
+        (if (not (fx= shtype 2))
+          (audit-elf-symtab bs shoff shent shnum (fx+ i 1) pfx names)
+          (let* ((symoff (rd-u64 bs (fx+ sh 24)))
+                 (symsz (rd-u64 bs (fx+ sh 32)))
+                 (stridx (rd-u32 bs (fx+ sh 40)))
+                 (entsz (rd-u64 bs (fx+ sh 56)))
+                 (blen (len bs)))
+            (if (or (fx< symoff 0) (fx< symsz 0) (fx< entsz 24) (fx>= stridx shnum)
+                    (fx> symoff blen) (fx> symsz (fx- blen symoff)))
+              -1
+              (let* ((str-sh (fx+ shoff (fx* stridx shent)))
+                     (stroff (rd-u64 bs (fx+ str-sh 24)))
+                     (strsz (rd-u64 bs (fx+ str-sh 32))))
+                (cond
+                  ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
+                  ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 pfx names) 0)
+                   0)
+                  (t -1)))))))))
+
+  ;; Verify ELF64 (fmt=0) or Mach-O64 (fmt=1) magic, arch, 0 UND, and exactly `names` hidden (STV_HIDDEN/N_PEXT) leaves.
+  (def- verify-obj ((obj str) (fmt i64) (want-mach i64) (pfx str) (names (map str bool))) -> i64 (!fs-ro)
+    (let* ((bs (read-file obj)) (blen (len bs)))
+      (cond
+        ((or (fx< blen 64) (fx= (len names) 0)) -1)
+        ((fx= fmt 1)
+         (let ((ncmds (rd-u32 bs 16)) (szcmds (rd-u32 bs 20)))
+           (if (or (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1)))
+                   (fx< szcmds 0) (fx> szcmds (fx- blen 32)))
+             -1
+             (audit-macho-cmds bs 32 (fx+ 32 szcmds) ncmds pfx names))))
+        ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+        ;; ELFCLASS64 (byte 4 == 2), ELFDATA2LSB (byte 5 == 1), ET_REL (u16@16 == 1), e_machine == want-mach.
+        ((not (and (fx= (byte bs 4) 2) (fx= (byte bs 5) 1) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+        (t (let ((shoff (rd-u64 bs 40)) (shent (rd-u16 bs 58)) (shnum (rd-u16 bs 60)))
+             (if (or (fx< shoff 0) (fx< shent 64) (fx> shoff blen) (fx> (fx* shnum shent) (fx- blen shoff)))
+               -1
+               (audit-elf-symtab bs shoff shent shnum 0 pfx names)))))))
+
+  ;; Build both families against exactly the same target matrix, with the reference header first.
+  (def ios-targets () -> (list (vec any))
+    (let ((ios (list "--minos" "15.0")))
+      (list (vec "x86-64-linux" nil 0 62)
+            (vec "aarch64-linux" nil 0 183)
+            (vec "aarch64-linux-android" (list "--android-api" "24") 0 183)
+            (vec "aarch64-none" nil 0 183)
+            (vec "aarch64-apple-darwin" nil 1 16777228)
+            (vec "aarch64-apple-ios" ios 1 16777228)
+            (vec "aarch64-apple-ios-sim" ios 1 16777228))))
+
+  ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
+  (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
+    (let ((i (string-find text reg pos)))
+      (if (fx< i 0)
+        nil
+        (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+               (next-i (fx+ i (len reg)))
+               (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
+               (is-alnum (lambda ((c i64)) -> bool
+                           (or (and (fx>= c 48) (fx<= c 57))
+                               (and (fx>= c 65) (fx<= c 90))
+                               (and (fx>= c 97) (fx<= c 122))
+                               (fx= c 95)))))
+          (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
+            t
+            (has-reg-token-p text reg (fx+ i 1)))))))
+
+  ;; Probe an AArch64-capable disassembler on PATH.
+  (def- find-a64-objdump () -> (? str) !exec
+    (if-some (lo (find-tool "llvm-objdump"))
+      lo
+      (if-some (ao (find-tool "aarch64-linux-gnu-objdump"))
+        ao
+        (if-some (od (find-tool "objdump"))
+          (let ((ir (sh/exec-cmd (list od "--info") "")))
+            (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
+          nil))))
+
+  ;; Audit AArch64 disassembly of `obj` for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
+  (def- audit-a64-disasm ((obj str) (label str)) -> i64 (!io !exec)
+    (if-some (aod (find-a64-objdump))
+      (let* ((ra (sh/exec-cmd (list aod "-d" obj) ""))
+             (oa (at ra 1))
+             (ok (and (fx= (at ra 0) 0)
+                      (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
+                      (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0)))))
+        (if ok
+          (progn (print (cat "[OK] test_ios_leaf_s (" label " AArch64 disasm: 0 x18/x28)")) 0)
+          (progn (print-err (cat "[FAIL] test_ios_leaf_s: " label " AArch64 disassembly touches x18/x28")) -1)))
+      (progn (print "[SKIP] test_ios_leaf_s (AArch64 disasm): no AArch64-capable objdump found") 1)))
+
+  ;; Determine canonical Alien host target for native C11 link checks.
+  (def host-target () -> str !exec
+    (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+           (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+      (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+            ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+            ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+            (t ""))))
+
+  ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
+  (def probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+    (let* ((src (sh/path-join wd "san_probe.c"))
+           (bin (sh/path-join wd "san_probe"))
+           (_ (write-file src "int main(void) { return 0; }\n"))
+           (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+      (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+  ;; Compile the core, animation and layout leaves once into `wd`. `with-reload` (every non-AOT-only link)
+  ;; also adds `am_core_reload_leaf_s` and `am_vm_leaf_s`.
+  (def ensure-core-leaves ((root str) (wd str) (with-reload bool)) -> (list str) (!io !exec !fs-ro)
+    (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
+          (no (sh/path-join wd "am_anim_leaf_s_host.o"))
+          (yo (sh/path-join wd "am_layout_leaf_s_host.o"))
+          (rec (sh/path-join wd "am_reconcile_leaf_s_host.o"))
+          (codec (sh/path-join wd "am_codec_leaf_s_host.o"))
+          (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
+          (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
+          (delta (sh/path-join wd "am_reload_leaf_s_host.o"))
+          (vo (sh/path-join wd "am_vm_leaf_s_host.o"))
+          (alien (sh/path-join root "build/alien"))
+          (tgt (host-target)))
+      (if (sh/file-p co) nil
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "lib/touch/am_core_leaf_s.aln") "--out-obj" co) "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core leaf build:\n" (at r 2))) nil)))
+      (if (sh/file-p ao) nil
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "lib/touch/am_core_aot_leaf_s.aln")
+                                    "--out-obj" ao) "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core AOT leaf build:\n" (at r 2))) nil)))
+      (if (sh/file-p no) nil
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln")
+                                    "--out-obj" no) "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] anim leaf build:\n" (at r 2))) nil)))
+      (if (sh/file-p rec) nil
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "ext/touch/core/am_reconcile_leaf_s.aln")
+                                    "--out-obj" rec) "")))
+          (if (not (fx= (at r 0) 0)) (error (cat "reconcile leaf build: " (at r 2))))))
+      (if (sh/file-p yo) nil
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "ext/touch/core/am_layout_leaf_s.aln") "--out-obj" yo)
+                                      "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] layout leaf build:\n" (at r 2))) nil)))
+      (if (sh/file-p codec) nil
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                    "--file" (sh/path-join root "ext/touch/core/am_codec_leaf_s.aln")
+                                    "--out-obj" codec) "")))
+          (if (not (fx= (at r 0) 0)) (error (cat "codec leaf build:\n" (at r 2))) nil)))
+      (if (or (not with-reload) (sh/file-p ro)) nil
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "lib/touch/am_core_reload_leaf_s.aln") "--out-obj" ro)
+                              "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core reload leaf build:\n" (at r 2))) nil)))
+      (if (or (not with-reload) (sh/file-p delta)) nil
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                    "--file" (sh/path-join root "ext/touch/core/am_reload_leaf_s.aln")
+                                    "--out-obj" delta) "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] AMDP leaf build:\n" (at r 2))) nil)))
+      (if (or (not with-reload) (sh/file-p vo)) nil
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "ext/touch/core/am_vm_leaf_s.aln") "--out-obj" vo) "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] VM leaf build:\n" (at r 2))) nil)))
+      (if with-reload (list co ao no codec yo rec ro delta vo) (list co ao no codec yo rec))))
+
+  ;; AMUIKitMockRuntime plus the am_app_* runtime sources it needs; callers add (or include) am_ios_reconciler.c.
+  (def mock-host-srcs () -> (list str)
+    (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c" "ext/touch/core/am_codec.c"
+          "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+          "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+          "ext/touch/core/am_vm.c" "ext/touch/ios/AMUIKitMockRuntime.c"))
+
+  ;; Prefix every relative path in `ps` with `root`.
+  (def prefix-paths ((root str) (ps (list str))) -> (list str)
+    (if (null ps) nil (cons (sh/path-join root (car ps)) (prefix-paths root (cdr ps)))))
+
+  ;; Regression check: setting bit 61 (0x20 = ASCII space at e_shoff+7, byte 47) on an ELF64 .o must fail closed.
+  (def check-elf-hi-bit-reject ((wd str) (names (map str bool))) -> i64 (!io !fs !fs-ro)
+    (let* ((good-o (sh/path-join wd "am_ios_leaf_s_x86-64-linux.o"))
+           (bs (read-file good-o))
+           (bad-o (sh/path-join wd "am_ios_leaf_s_hi61_bad.o"))
+           (mut (cat (sub bs 0 47) " " (sub bs 48 (len bs)))))
+      (write-file bad-o mut)
+      (if (and (fx= (byte bs 47) 0) (fx= (byte mut 47) 32)
+               (fx< (rd-u64 mut 40) 0) (not (fx= (verify-obj bad-o 0 62 "am_ios_s_" names) 0)))
+        (progn (print "[OK] test_ios_leaf_s (ELF64 bit-61 e_shoff corruption rejected fail-closed)") 0)
+        (progn (print-err "[FAIL] test_ios_leaf_s: bit-61 corrupted ELF64 e_shoff was not rejected") -1))))
+
+  ;; Every emitted declaration, including parameter names, from either leaf family.
+  (def proto-lines ((xs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((or (s/starts-with (car xs) "int64_t am_ios_s_") (s/starts-with (car xs) "int64_t am_uikit_s_")
+           (s/starts-with (car xs) "double am_uikit_s_"))
+       (proto-lines (cdr xs) (cons (car xs) acc)))
+      (t (proto-lines (cdr xs) acc))))
+
+  ;; Build and check the exact hidden symbol set and declarations on every target. Only UIKit needs FP/SIMD.
+  (def leaf-targets ((alien str) (src str) (wd str) (xs (list (vec any))) (names (map str bool)) (ui bool))
+    -> i64 (!io !fs-ro !exec)
+    (if (null xs) 0
+      (let* ((sp (car xs)) (tgt (at sp 0))
+             (stem (if ui "am_uikit_leaf_s_" "am_ios_leaf_s_"))
+             (obj (sh/path-join wd (cat stem tgt ".o")))
+             (hdr (sh/path-join wd (cat stem tgt ".h")))
+             (ref (sh/path-join wd (cat stem "x86-64-linux.h")))
+             (extra (if ui (cons "--allow-fp-simd" (at sp 1)) (at sp 1)))
+             (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+                          (append extra (list "--emit-header" hdr "--file" src "--out-obj" obj))))
+             (rc (sh/exec-cmd cmd ""))
+             (pfx (if ui "am_uikit_s_" "am_ios_s_"))
+             (vr (if (fx= (at rc 0) 0) (verify-obj obj (at sp 2) (at sp 3) pfx names) -1)))
+        (cond
+          ((fx< vr 0) (progn (print-err (cat "[FAIL] " stem tgt ":\n" (at rc 1) (at rc 2))) -1))
+          ((not (equal (proto-lines (s/split-lines (read-file hdr)) nil)
+                       (proto-lines (s/split-lines (read-file ref)) nil)))
+           (progn (print-err (cat "[FAIL] " stem tgt " --emit-header differs")) -1))
+          (t (progn
+               (print (cat "[OK] test_ios_leaf_s " stem tgt " (" (str (len (read-file obj)))
+                           " B, --verify-ir, 0 UND, " (str (len names)) " hidden, header parity)"))
+               (leaf-targets alien src wd (cdr xs) names ui)))))))
+
+  ;; GNU cross-objdump may only read ELF. Audit Mach-O as well whenever LLVM is available.
+  (def audit-targets ((wd str) (stem str) (specs (list (vec any))) (skips i64)) -> i64 (!io !exec)
+    (if (null specs) skips
+      (let* ((sp (car specs)) (label (cat stem (at sp 0)))
+             (r (cond ((fx= (at sp 3) 62) 0)
+                      ((and (fx= (at sp 2) 1) (null (find-tool "llvm-objdump")))
+                       (progn (print (cat "[SKIP] " label " disasm: llvm-objdump not found")) 1))
+                      (t (audit-a64-disasm (sh/path-join wd (cat label ".o")) label)))))
+        (if (fx< r 0) -1 (audit-targets wd stem (cdr specs) (fx+ skips r))))))
+
+  ;; Rewrite `old` (exactly once in src) to `new`, rebuild the host leaf and relink the prebuilt parity driver object:
+  ;; returns 0 when mutant-killed-p accepts the raw sys-exec result for the spec's check id, -1 when it survives or
+  ;; misbuilds. The child runs via raw sys-exec (never sh/exec-cmd) so signal deaths stay negative.
+  (def- leaf-mutant-one ((alien str) (cc str) (wd str) (src str) (drv-o str) (sp (vec str)) (ui bool) (i i64)) -> i64
+    (!io !fs !exec)
+    (let* ((old (at sp 2))
+           (id (or (s/parse-pos-int (at sp 1)) -1))
+           (a (s/index-of src old))
+           (family (if ui "uikit" "reconciler"))
+           (m-x (sh/path-join wd (cat family "_mut_" (str i))))
+           (m-aln (cat m-x ".aln"))
+           (m-o (cat m-x ".o"))
+           (ok-src (and (fx> id 0) (fx>= a 0) (fx= a (s/last-index-of src old))))
+           (_w (if ok-src (write-file m-aln (s/replace-all src old (at sp 3))) nil))
+           (rb (if ok-src
+                 (sh/exec-cmd (append (list alien "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir")
+                                      (append (if ui (list "--allow-fp-simd") nil)
+                                              (list "--file" m-aln "--out-obj" m-o))) "")
+                 (list 1 "" "mutation site not unique or bad check id")))
+           (rl (if (fx= (at rb 0) 0) (sh/exec-cmd (list cc drv-o m-o "-lm" "-o" m-x) "") (list 1 "" "")))
+           (rr (if (fx= (at rl 0) 0)
+                 (ufxb/mutant-run-raw (list m-x))
+                 (list 0 "[PASS] uikit_leaf_s parity" "")))
+           (want (cat (if ui "UIKIT PARITY FAIL " "IOS LEAF FAIL ") (str id)))
+           (err (s/trim (at rr 2)))
+           (prefix (cat want " line "))
+           (killed (if ui (ufxb/mutant-killed-p (at rr 0) (at rr 1) (at rr 2) id)
+                     (and (fx= (at rr 0) id) (equal (at rr 1) "") (s/starts-with err prefix)
+                          (fx> (or (s/parse-pos-int (sub err (len prefix) (len err))) -1) 0)))))
+      (if killed
+        (progn (print (cat "[OK] test_ios_leaf_s " family " mutant killed: " (at sp 0) " (" want
+                           ", exit " (str (at rr 0)) ")"))
+               0)
+        (progn (print-err (cat "[FAIL] " family " mutant survived, failed to build or missed " want " / exit "
+                               (str (fxand id 255)) ": " (at sp 0) " (exit " (str (at rr 0)) ", stdout "
+                               (at rr 1) ", stderr " err ")\n" (at rb 2) (at rl 2)))
+               -1))))
+
+  ;; Run every mutant spec from index `i`; returns the number of surviving (or unbuildable) mutants.
+  (def leaf-mutant-loop ((alien str) (cc str) (wd str) (src str) (drv-o str) (xs (list (vec str))) (ui bool)
+                          (i i64) (bad i64)) -> i64 (!io !fs !exec)
+    (if (null xs)
+      bad
+      (leaf-mutant-loop alien cc wd src drv-o (cdr xs) ui (fx+ i 1)
+                        (fx+ bad (if (fx< (leaf-mutant-one alien cc wd src drv-o (car xs) ui i) 0) 1 0)))))
+
+  ;; Span of `text` from the first `head` up to the next `tail` after it ("" if either is absent).
+  (def c-span ((text str) (head str) (tail str)) -> str
+    (let* ((a (string-find text head 0))
+           (b (if (fx< a 0) -1 (string-find text tail a))))
+      (if (fx< b 0) "" (sub text a b))))
+
+  ;; Body of the C function whose definition starts with `head` in `text` (up to its closing "\n}\n"; "" if absent).
+  (def c-fn-body ((text str) (head str)) -> str
+    (c-span text head "\n}\n"))
+
+  ;; Substitute the two object getters and capture dispatch_async arguments in a one-turn C queue. Exercise the
+  ;; extracted loop with both injected failures and the live reconciler; a second outstanding retry is a test error.
+  (def receipt-loop ((host str)) -> str
+    (let* ((body (c-fn-body host "static void deliverReceipt("))
+           (a (s/replace-all body "vc.alienHost" "vc"))
+           (b (s/replace-all a "data.bytes" "data"))
+           (c (s/replace-all b "__weak " ""))
+           (d (s/replace-all c "dispatch_async(dispatch_get_main_queue(), ^{\n        deliverReceipt(" "enqueue("))
+           (e (s/replace-all d "\n      });" "")))
+      (cat
+        "typedef AmIosHost AMUIKitViewController; typedef const uint8_t NSData;\n"
+        "static struct Retry { AmIosHost *h; int kind; uint32_t id, ep; int32_t status; const uint8_t *p;\n"
+        "  uint16_t len; int flags; unsigned retries; } queued;\n"
+        "static int drains;\n"
+        "static void enqueue(AmIosHost *h, int kind, uint32_t id, uint32_t ep, int32_t status, const uint8_t *p,\n"
+        "                    uint16_t len, int flags, unsigned retries) {\n"
+        "  if (queued.h) abort();\n"
+        "  queued = (struct Retry){h,kind,id,ep,status,p,len,flags,retries};\n}\n"
+        (s/replace-all e "[vc dispatchCommittedEffects]" "++drains") "\n}\n"
+        "static void nextTurn(void) {\n"
+        "  struct Retry r=queued; queued.h=NULL;\n"
+        "  deliverReceipt(r.h,r.kind,r.id,r.ep,r.status,r.p,r.len,r.flags,r.retries);\n}\n")))
+)

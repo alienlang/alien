@@ -64,8 +64,8 @@ typedef struct {
 
 typedef struct ShadowTree {
   const struct ShadowTree *base; ShadowNode *nodes; IosIndex ids, fields, lists;
-  uint32_t count, cap, root_id;
-  uint32_t present[AM_IOS_MAX_PRESENT_DEPTH]; /* Only root ids outlive the patch. */
+  uint32_t count, cap;
+  struct { uint32_t id, modal[AM_IOS_MAX_PRESENT_DEPTH]; } roots; /* Only root ids outlive the patch. */
   uint8_t present_count;
   bool oom;
 } ShadowTree;
@@ -296,16 +296,16 @@ static void stage_discard(ShadowTree *t) {
     if (n->kind == AM_VIEW_TEXT_FIELD && index_get(&t->fields, n->field_id) == n->node_id) index_remove(&t->fields, n->field_id);
     if (n->kind == AM_VIEW_LAZY_LIST && index_get(&t->lists, n->list.list_id) == n->node_id) index_remove(&t->lists, n->list.list_id);
   }
-  t->count = t->ids.count = t->root_id = t->present_count = 0;
+  t->count = t->ids.count = t->roots.id = t->present_count = 0;
   t->base = NULL;
   t->oom = false;
 }
 static bool is_present_root(const ShadowTree *t, uint32_t id) {
-  return am_ios_s_check_present(t->present, t->present_count, id, AM_IOS_PRES_HAS) != 0;
+  return am_ios_s_check_present(t->roots.modal, t->present_count, id, AM_IOS_PRES_HAS) != 0;
 }
 static int tree_destroy(ShadowTree *t, uint32_t id) {
   ShadowNode *n = node_stage(t, id);
-  if (!n || n->parent_id || n->child_count || t->root_id == id || is_present_root(t, id)) return AM_ERR_INVALID;
+  if (!n || n->parent_id || n->child_count || t->roots.id == id || is_present_root(t, id)) return AM_ERR_INVALID;
   if (n->owns_children) ios_free(n->children);
   n->children = NULL; n->owns_children = false; n->kind = IOS_NODE_EMPTY; return AM_OK;
 }
@@ -349,7 +349,7 @@ static bool children_write(ShadowNode *n, uint32_t count) {
 }
 
 static int insert_child(ShadowTree *t, uint32_t pid, uint32_t cid, uint32_t at) {
-  int64_t m[6] = {AM_IOS_WALK_INS, pid, cid, at, t->root_id, is_present_root(t, cid)};
+  int64_t m[6] = {AM_IOS_WALK_INS, pid, cid, at, t->roots.id, is_present_root(t, cid)};
   int64_t chk = tree_walk(t, m);
   ShadowNode *p, *c;
   if (chk < 0 || !stage_pair(t, pid, cid, &p, &c)) return t->oom ? AM_ERR_OOM : AM_ERR_INVALID;
@@ -387,10 +387,10 @@ static int claim_root(ShadowTree *t, uint32_t id, IosNodeRole role) {
   return (int)am_ios_s_node_op(U32P(node_stage(t, id)), NULL, role, AM_IOS_NODE_ROOT);
 }
 static int parse_present(ShadowTree *t, const AmBpOp *op, PatchHeader *h) {
-  int64_t depth = am_ios_s_present(op->payload, op->payload_len, t->present, U32P(h->entries));
+  int64_t depth = am_ios_s_present(op->payload, op->payload_len, t->roots.modal, U32P(h->entries));
   if (depth < 0) return AM_ERR_INVALID;
   for (int64_t i = 0; i < depth; ++i)
-    if (claim_root(t, t->present[i], AM_ROLE_PRES_ROOT)) return AM_ERR_INVALID;
+    if (claim_root(t, t->roots.modal[i], AM_ROLE_PRES_ROOT)) return AM_ERR_INVALID;
   t->present_count = (uint8_t)depth;
   h->presenting = true;
   return AM_OK;
@@ -406,10 +406,10 @@ static int validate_identity(ShadowTree *t, IosIndex *m, const IosIndex *base, u
 }
 static int64_t projected_y(const ShadowNode *p, int32_t y) { return am_ios_s_node_op(NULL, CU32P(p), y, AM_IOS_NODE_PROJY); }
 static int validate_final(const AmIosHost *host, ShadowTree *t) {
-  if (tree_walk(t, (int64_t[3]){AM_IOS_WALK_ROOT, t->root_id}) != 0 ||
-      is_present_root(t, t->root_id)) return AM_ERR_INVALID;
+  if (tree_walk(t, (int64_t[3]){AM_IOS_WALK_ROOT, t->roots.id}) != 0 ||
+      is_present_root(t, t->roots.id)) return AM_ERR_INVALID;
   for (uint32_t i = 0; i < t->present_count; ++i)
-    if (tree_walk(t, (int64_t[3]){AM_IOS_WALK_ROOT, t->present[i]}) != 0)
+    if (tree_walk(t, (int64_t[3]){AM_IOS_WALK_ROOT, t->roots.modal[i]}) != 0)
       return AM_ERR_INVALID;
   int64_t s_phys = am_lazy_phys_surface_q4(host->display_scale_q4);
   for (uint32_t i = 0; i < t->count; ++i) {
@@ -487,9 +487,8 @@ static int pass1(AmIosHost *host, const uint8_t *buf, size_t len, PatchHeader *h
   h->presenting = false;
   if (!reset) {
     cand->base = &host->live;
-    cand->root_id = host->live.root_id;
+    cand->roots = host->live.roots;
     cand->present_count = host->live.present_count;
-    am_memcpy(cand->present, host->live.present, cand->present_count * sizeof(*cand->present));
   }
   h->frame_run = h->count; h->may_have_lazy = cand->base && cand->base->lists.count;
   uint64_t next_bind = host->next_bind_incarnation; size_t pos = AM_AMBP_HDR_SIZE;
@@ -505,7 +504,7 @@ static int pass1(AmIosHost *host, const uint8_t *buf, size_t len, PatchHeader *h
     case AM_BP_CREATE: h->may_have_lazy |= op.a == AM_VIEW_LAZY_LIST; rc = tree_create(cand, op.node_id, (uint8_t)op.a, i + 1U); break;
     case AM_BP_SET_ROOT:
       if (op.node_id) rc = claim_root(cand, op.node_id, AM_ROLE_MAIN_ROOT);
-      cand->root_id = op.node_id;
+      cand->roots.id = op.node_id;
       break;
     case AM_BP_PRESENT_STACK:
       rc = op.a && !host->ops.present_stack ? AM_IOS_ERR_UNSUPPORTED : parse_present(cand, decoded, h);
@@ -666,9 +665,8 @@ static void stage_publish(ShadowTree *live, ShadowTree *stage) {
       } else { dst = node_local(live, n->node_id); if (n->owns_children) ios_free(dst->children); }
       *dst = *n; (void)am_ios_s_node_life(U32P(dst), NULL, NULL, 0, 0, AM_IOS_LIFE_PUB1); n->owns_children = false;
     }
-    live->root_id = stage->root_id;
+    live->roots = stage->roots;
     live->present_count = stage->present_count;
-    am_memcpy(live->present, stage->present, live->present_count * sizeof(*live->present));
   }
   stage_discard(stage);
 }
