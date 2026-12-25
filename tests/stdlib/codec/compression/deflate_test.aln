@@ -47,13 +47,14 @@
 ;; Byte-string builders
 ;; ---------------------------------------------------------------------------
 
-;; s repeated k times (by doubling).
+;; acc followed by s repeated k times (by doubling).
+(def- rep-onto ((s str) (k i64) (acc str)) -> str
+  (if (fx<= k 0) acc
+    (rep-onto (cat s s) (fxshr k 1) (if (fx= (fxand k 1) 0) acc (cat acc s)))))
+
+;; s repeated k times.
 (def- rep ((s str) (k i64)) -> str
-  (cond
-    ((fx<= k 0) "")
-    ((fx= k 1) s)
-    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
-    (t (cat s (rep (cat s s) (fxshr k 1))))))
+  (rep-onto s k ""))
 
 ;; Single-byte strings of xs, in order.
 (def- byte-strs ((xs (list i64)) (acc (list str))) -> (list str)
@@ -3996,6 +3997,491 @@
          ((_o !u8-vec) (dh/emit-planned-utoks-split! "" (i32-vec-make 2 0) hw (u8-vec-make 64 0) 0 0 0)))
     "UNEXPECTED_OK"))
 
+;; ---------------------------------------------------------------------------
+;; Two-literal mode 0 entries: table shape, tail decoding, limits, truncation, footers and incomplete codes
+;; ---------------------------------------------------------------------------
+
+;; Litlen lengths (complete): 0 -> 2; 127 128 -> 3; 65 255 EOB -> 4; 66 67 -> 6; 68 -> 7; 150..219 -> 8; dist slot 0.
+(def- w7g-lens () -> !u8-vec
+  (let (((v !u8-vec) (w6-u8-fill (u8-vec-make 258 0) 150 220 8)))
+    (w6-u8-sets v (list (cons 0 2) (cons 127 3) (cons 128 3) (cons 65 4) (cons 255 4) (cons 256 4)
+                        (cons 66 6) (cons 67 6) (cons 68 7)))))
+
+;; Fused mode 0 table for litlen lens[0..257) with no distance code; cl-left is nonzero for an incomplete code.
+(def- w7g-tab ((lens &u8-vec) (cl-left i64)) -> !i32-vec
+  (dinf/fused-build-tab! lens 257 1 (w6-canon-cnt lens 0 0 257 (i32-vec-make 16 0)) (i32-vec-make 16 0) cl-left 32768
+                         (i32-vec-make 8192 0)))
+
+;; The 12-bit table slot whose bits are the code of a followed by the code of b, then zeros.
+(def- w7g-slot ((ll &i32-vec) (a i64) (b i64)) -> i64
+  (let* ((ea (i32-vec-ref ll a)) (eb (i32-vec-ref ll b)) (la (fxand ea 15)))
+    (fxor (rev (fxshr ea 4) la 0) (fxshl (rev (fxshr eb 4) (fxand eb 15) 0) la))))
+
+;; True when the (a, b) slot holds the two-literal entry a b with both code lengths.
+(def- w7g-pair? ((tab &i32-vec) (ll &i32-vec) (a i64) (b i64)) -> bool
+  (let ((e (i32-vec-ref tab (w7g-slot ll a b)))
+        (la (fxand (i32-vec-ref ll a) 15))
+        (lb (fxand (i32-vec-ref ll b) 15)))
+    (and (fx>= e 0) (fx= (fxand e 4128) 4128) (fx= (fxshr e 16) (fxor a (fxshl b 8)))
+         (fx= (fxand (fxshr e 6) 31) (fx+ la lb)) (fx= (fxand e 15) la))))
+
+;; True when the (a, b) slot still holds the single literal a.
+(def- w7g-single? ((tab &i32-vec) (ll &i32-vec) (a i64) (b i64)) -> bool
+  (let ((e (i32-vec-ref tab (w7g-slot ll a b))))
+    (and (fx>= e 0) (fx= (fxand e 4128) 32) (fx= (fxshr e 16) (fx+ 256 a))
+         (fx= (fxand (fxshr e 6) 31) (fxand (i32-vec-ref ll a) 15)) (fx= (fxand e 15) 0))))
+
+;; True when two tables agree on slots i..8191.
+(def- w7g-same? ((x &i32-vec) (y &i32-vec) (i i64)) -> bool
+  (if (fx>= i 8192) t
+    (and (fx= (i32-vec-ref x i) (i32-vec-ref y i)) (w7g-same? x y (fx+ i 1)))))
+
+;; Fusion turns on at olen 32768, pairs exactly the eligible slots, and a second call changes nothing.
+(def- t-w7g-table ((tl Tally)) -> Tally
+  (let* (((lens !u8-vec) (w7g-lens))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 257))
+         ((off !i32-vec) (dinf/fuse-lit-pairs! (w7g-tab lens 0) 32767))
+         ((on !i32-vec) (dinf/fuse-lit-pairs! (w7g-tab lens 0) 32768))
+         ((twice !i32-vec) (dinf/fuse-lit-pairs! (dinf/fuse-lit-pairs! (w7g-tab lens 0) 32768) 32768))
+         (ok-off (w7g-same? off (w7g-tab lens 0) 0))
+         (ok-pairs (and (w7g-pair? on ll 0 0) (fx= (fxshr (i32-vec-ref on 0) 16) 0) (w7g-pair? on ll 0 127)
+                        (w7g-pair? on ll 127 0) (w7g-pair? on ll 128 0) (w7g-pair? on ll 255 127)
+                        (w7g-pair? on ll 66 67)))
+         (ok-singles (and (w7g-single? on ll 0 128) (w7g-single? on ll 255 128) (w7g-single? on ll 66 68)
+                          (w7g-single? off ll 0 0)))
+         (ok-twice (w7g-same? on twice 0)))
+    (->> tl
+      (check "w7g lit pairs off below olen 32768" ok-off)
+      (check "w7g lit pairs s2=0/127, l1+l2=12, dbase 0 and 32767, slot 0 self-pair" ok-pairs)
+      (check "w7g lit singles for s2=128, l1+l2=13" ok-singles)
+      (check "w7g fuse-lit-pairs! is idempotent" ok-twice))))
+
+;; Appends the codes of syms from a canonical table.
+(def- w7g-put ((w Bw) (tbl &i32-vec) (syms (list i64))) -> Bw
+  (if (null syms) w (w7g-put (w6-put-sym w tbl (car syms)) tbl (cdr syms))))
+
+;; unit repeated k times in front of acc.
+(def- w7g-times ((unit (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (w7g-times unit (fx- k 1) (append unit acc))))
+
+;; Exit status, output length and bytes written after a pretended 32768-byte history.
+(struct W7Run (st i64) (olen i64) (out str))
+
+;; Runs the block kernel over header-less symbol bits src with pairs fused and output cap lim.
+(def- w7g-run ((lens &u8-vec) (cl-left i64) (src str) (lim i64)) -> W7Run
+  (let* (((tab !i32-vec) (dinf/fuse-lit-pairs! (w7g-tab lens cl-left) 32768))
+         (flg (i32-vec-ref tab 7133))
+         ((o !u8-vec) (dinf/fused-run-block! src (len src) 0 0 0 (u8-vec-make 40000 0) 32768 lim tab flg))
+         (oc (fx- (u8-vec-len o) 40))
+         (st (u8-vec-u32-at o (fx+ oc 20)))
+         (olen (u8-vec-u32-at o (fx+ oc 16))))
+    (make-w7run st olen (sub (dh/tvec->str o olen) 32768 olen))))
+
+;; True when the run ended with status st after writing exactly the first n symbols of syms.
+(def- w7g-ran? ((r W7Run) (st i64) (syms (list i64)) (n i64)) -> bool
+  (and (fx= (w7run-st r) st) (fx= (w7run-olen r) (fx+ 32768 n))
+       (equal (w7run-out r) (sub (bytes-of syms) 0 n))))
+
+;; Limits and truncation around a final fused pair (66 67) after 4r+4 literals; 66 ends on a byte boundary.
+(def- w7g-edge-ok? ((r i64)) -> bool
+  (let* (((lens !u8-vec) (w7g-lens))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 257))
+         (syms (w7g-times (list 0 0 0 0) r (list 127 127 0 0 66 67)))
+         (src (bdone (w6-put-sym (w7g-put (bw0) ll syms) ll 256)))
+         (cut (sub src 0 (fx+ r 2)))
+         (n (fx+ (fxshl r 2) 4))
+         (at (fx+ 32768 n)))
+    (and (w7g-ran? (w7g-run lens 0 src 100000) 0 syms (fx+ n 2))
+         (w7g-ran? (w7g-run lens 0 src (fx+ at 2)) 0 syms (fx+ n 2))
+         (w7g-ran? (w7g-run lens 0 src (fx+ at 1)) 1 syms (fx+ n 1))
+         (w7g-ran? (w7g-run lens 0 src at) 1 syms n)
+         (w7g-ran? (w7g-run lens 0 cut 100000) 4 syms (fx+ n 1))
+         (w7g-ran? (w7g-run lens 0 cut (fx+ at 1)) 4 syms (fx+ n 1))
+         (w7g-ran? (w7g-run lens 0 cut at) 1 syms n))))
+
+;; A cut inside the first code of a pair stays a truncation even when the output is already at its cap.
+(def- w7g-short-ok? () -> bool
+  (let* (((lens !u8-vec) (w7g-lens))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 257))
+         (syms (list 127 127 127 127 66 67))
+         (cut (sub (bdone (w7g-put (bw0) ll syms)) 0 2)))
+    (and (w7g-ran? (w7g-run lens 0 cut 100000) 4 syms 4)
+         (w7g-ran? (w7g-run lens 0 cut 32772) 4 syms 4))))
+
+;; A lone 1-bit literal code (incomplete) pairs with itself only, and the unused bit stays invalid.
+(def- w7g-incomplete-ok? () -> bool
+  (let* (((lens !u8-vec) (u8-vec-set (u8-vec-make 258 0) 65 1))
+         ((tab !i32-vec) (dinf/fuse-lit-pairs! (w7g-tab lens 16384) 32768))
+         (e0 (i32-vec-ref tab 0))
+         (a (w7g-run lens 16384 (bytes-byte 8) 100000))
+         (b (w7g-run lens 16384 (cat (rep (bytes-byte 0) 20) (bytes-byte 8)) 100000)))
+    (and (fx= (fxshr e0 16) 16705) (fx= (fxand e0 4111) 4097)
+         (fx= (i32-vec-ref tab 1) -67108864) (fx= (fxshr (i32-vec-ref tab 2) 16) 321)
+         (fx= (w7run-st a) 7) (equal (w7run-out a) "AAA")
+         (fx= (w7run-st b) 7) (equal (w7run-out b) (rep "A" 163)))))
+
+;; A non-final stored block (BTYPE 0) holding data.
+(def- w7g-stored ((data str)) -> str
+  (let ((n (len data)))
+    (cat (bytes-of (list 0 (fxand n 255) (fxshr n 8) (fxand (fxxor n 255) 255) (fxand (fxshr (fxxor n 65535) 8) 255)))
+         data)))
+
+;; 32768 incompressible bytes, so the next dynamic block starts with pair fusion on.
+(def- w7g-hist () -> str
+  (let (((u !u8-vec) (w8-fill-seed (u8-vec-make 32768 0) 0 32768 4242)))
+    (bytes-from-tvec u 0 32768)))
+
+;; Appends a dynamic block with litlen lengths lens coding syms and then EOB.
+(def- w7g-dyn ((w Bw) (bfinal i64) (lens &u8-vec) (syms (list i64))) -> Bw
+  (let (((ll !i32-vec) (w6-canon-tbl lens 0 257)))
+    (w6-put-sym (w7g-put (w6-put-dyn-hdr w bfinal lens 257 1) ll syms) ll 256)))
+
+;; The final empty fixed block, appended at any bit offset.
+(def- w7g-fin ((w Bw)) -> Bw
+  (bcode (bput (bput w 1 1) 1 2) 0 7))
+
+;; The low k bytes of v, least significant first.
+(def- w7g-le ((v i64) (k i64)) -> str
+  (if (fx= k 4) (bytes-u32 v) (sub (bytes-u32 v) 0 k)))
+
+;; deflate-decompress-into! with output cap cap (the path through the fused kernel), as a Result.
+(def- w7g-into ((src str) (cap i64)) -> (res/Result str str)
+  (let* (((o !u8-vec) (z/deflate-decompress-into! src (u8-vec-make 40 0) cap))
+         (n (z/deflate-into-len o)))
+    (if (fx< n 0) (res/Err (z/deflate-into-err o)) (res/Ok (dh/tvec->str o n)))))
+
+;; raw decodes to want through zlib (str and into!) and gzip framing, so both footers are found after EOB.
+(def- w7g-framed-ok? ((raw str) (want str)) -> bool
+  (let* ((ad (z/adler32 want))
+         (zs (cat (bytes-of (list 120 156)) raw
+                  (bytes-of (list (fxshr ad 24) (fxand (fxshr ad 16) 255) (fxand (fxshr ad 8) 255) (fxand ad 255)))))
+         (gs (cat (bytes-of (list 31 139 8 0 0 0 0 0 0 255)) raw (w7g-le (z/crc32 want) 4) (w7g-le (len want) 4)))
+         ((o !u8-vec) (z/zlib-decompress-into! zs (u8-vec-make 40 0) 16777216))
+         (n (z/deflate-into-len o)))
+    (and (ok-is (z/deflate-decompress raw) want) (ok-is (w7g-into raw 16777216) want) (ok-is (z/zlib-decompress zs) want)
+         (ok-is (z/gzip-decompress gs) want) (fx= n (len want)) (equal (dh/tvec->str o n) want))))
+
+;; Trailing 1- and 2-literal tails before EOB, both ending a long final block and as whole small blocks.
+(def- w7g-footers-ok? () -> bool
+  (let* (((lens !u8-vec) (w7g-lens))
+         (hist (w7g-hist))
+         (head (w7g-stored hist))
+         (long1 (w7g-times (list 0 0 0 0) 600 (list 65)))
+         (long2 (w7g-times (list 0 0 0 0) 600 (list 65 255))))
+    (and (w7g-framed-ok? (cat head (bdone (w7g-dyn (bw0) 1 lens long1))) (cat hist (bytes-of long1)))
+         (w7g-framed-ok? (cat head (bdone (w7g-dyn (bw0) 1 lens long2))) (cat hist (bytes-of long2)))
+         (w7g-framed-ok? (cat head (bdone (w7g-fin (w7g-dyn (bw0) 0 lens (list 65))))) (cat hist "A"))
+         (w7g-framed-ok? (cat head (bdone (w7g-fin (w7g-dyn (bw0) 0 lens (list 66 67))))) (cat hist "BC")))))
+
+;; Smallest number of extra (0 127) pairs, from j on, that makes a following 6-bit code end on a byte boundary.
+(def- w7g-align ((w Bw) (ll &i32-vec) (j i64)) -> i64
+  (if (or (fx= (fxand (fx+ (bw-n w) 6) 7) 0) (fx>= j 8)) j
+    (w7g-align (w7g-put w ll (list 0 127)) ll (fx+ j 1))))
+
+;; Public decoder limits at exact, -1 and -2 across a final pair, alone and together with a cut after its first code.
+(def- w7g-limits-ok? () -> bool
+  (let* (((lens !u8-vec) (w7g-lens))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 257))
+         (hist (w7g-hist))
+         (head (w7g-stored hist))
+         (fill (w7g-times (list 0 0 0 0) 600 nil))
+         (j (w7g-align (w7g-put (w6-put-dyn-hdr (bw0) 1 lens 257 1) ll fill) ll 0))
+         (pre (append fill (w7g-times (list 0 127) j nil)))
+         (syms (append pre (list 66 67)))
+         (w (w7g-put (w6-put-dyn-hdr (bw0) 1 lens 257 1) ll pre))
+         (cut-len (fx+ (len head) (fx+ (length (bw-acc w)) (fxshr (fx+ (bw-n w) 6) 3))))
+         (raw (cat head (bdone (w7g-dyn (bw0) 1 lens syms))))
+         (cut (sub raw 0 cut-len))
+         (want (cat hist (bytes-of syms)))
+         (n (len want))
+         (lim "deflate: output exceeds limit")
+         (eof "deflate: unexpected end of stream"))
+    (and (fx= (fxand (fx+ (bw-n w) 6) 7) 0)
+         (ok-is (z/deflate-decompress-limit raw n) want) (ok-is (w7g-into raw n) want)
+         (err-is (z/deflate-decompress-limit raw (fx- n 1)) lim) (err-is (w7g-into raw (fx- n 1)) lim)
+         (err-is (z/deflate-decompress-limit raw (fx- n 2)) lim) (err-is (w7g-into raw (fx- n 2)) lim)
+         (err-is (z/deflate-decompress-limit cut (fx- n 2)) lim) (err-is (w7g-into cut (fx- n 2)) lim)
+         (err-is (z/deflate-decompress-limit cut (fx- n 1)) eof) (err-is (w7g-into cut (fx- n 1)) eof)
+         (err-is (z/deflate-decompress cut) eof) (err-is (w7g-into cut 16777216) eof))))
+
+;; The only incomplete litlen code the header parser accepts (a lone 1-bit EOB) after pair-fusion history.
+(def- w7g-lone-eob-ok? () -> bool
+  (let* (((lens !u8-vec) (u8-vec-set (u8-vec-make 258 0) 256 1))
+         (hist (w7g-hist))
+         (head (w7g-stored hist))
+         (good (cat head (bdone (w7g-fin (w7g-dyn (bw0) 0 lens nil)))))
+         (bad (cat head (bdone (bput (w6-put-dyn-hdr (bw0) 1 lens 257 1) 65535 16)) (rep "x" 600))))
+    (and (ok-is (z/deflate-decompress good) hist) (ok-is (w7g-into good 16777216) hist)
+         (err-is (z/deflate-decompress bad) "deflate: invalid literal/length code")
+         (err-is (w7g-into bad 16777216) "deflate: invalid literal/length code"))))
+
+;; Wave-7G pair regressions through the block kernel and the public decoders.
+(def- t-w7g-pairs ((tl Tally)) -> Tally
+  (->> tl
+    (check "w7g pair limits and cut after s1, tail path" (w7g-edge-ok? 0))
+    (check "w7g pair limits and cut after s1, fused loop" (w7g-edge-ok? 100))
+    (check "w7g cut inside s1 at the cap stays truncated" (w7g-short-ok?))
+    (check "w7g incomplete single-literal code" (w7g-incomplete-ok?))
+    (check "w7g lone 1-bit EOB code" (w7g-lone-eob-ok?))
+    (check "w7g public limits and truncation across a pair" (w7g-limits-ok?))
+    (check "w7g zlib and gzip footers after 1 or 2 trailing literals" (w7g-footers-ok?))))
+
+;; ---------------------------------------------------------------------------
+;; Levels 6..9 routing at the 64 KiB boundary and matches at distance 32768
+;; ---------------------------------------------------------------------------
+
+;; Output buffer under construction with its write position and LCG state.
+(struct W7G (v u8-vec) (p i64) (st i64))
+
+;; Appends byte b.
+(def- w7g-byte ((g W7G) (b i64)) -> W7G
+  (make-w7g (u8-vec-set (w7g-v g) (w7g-p g) b) (fx+ (w7g-p g) 1) (w7g-st g)))
+
+;; Appends n bytes drawn from base .. base+m-1.
+(def- w7g-rand ((g W7G) (n i64) (base i64) (m i64)) -> W7G
+  (if (fx<= n 0) g
+    (let ((s1 (fxand (fx+ (fx* (w7g-st g) 1103515245) 12345) 2147483647)))
+      (w7g-rand (w7g-byte (make-w7g (w7g-v g) (w7g-p g) s1) (fx+ base (fxmod (fxshr s1 16) m))) (fx- n 1) base m))))
+
+;; Appends n copies of byte b.
+(def- w7g-fill ((g W7G) (b i64) (n i64)) -> W7G
+  (if (fx<= n 0) g (w7g-fill (w7g-byte g b) b (fx- n 1))))
+
+;; Appends n bytes copied from dist back, repeating the period when dist < n.
+(def- w7g-copy ((g W7G) (dist i64) (n i64)) -> W7G
+  (if (fx<= n 0) g
+    (w7g-copy (w7g-byte g (u8-vec-ref (w7g-v g) (fx- (w7g-p g) dist))) dist (fx- n 1))))
+
+;; Appends runs of 4 equal letters until position n.
+(def- w7g-rle4 ((g W7G) (n i64)) -> W7G
+  (if (fx>= (w7g-p g) n) g
+    (let ((s1 (fxand (fx+ (fx* (w7g-st g) 1103515245) 12345) 2147483647)))
+      (w7g-rle4 (w7g-fill (make-w7g (w7g-v g) (w7g-p g) s1) (fx+ 97 (fxand (fxshr s1 16) 15)) 4) n))))
+
+;; JSON-like rows i..k-1.
+(def- w7g-rows ((i i64) (k i64) (acc (list str))) -> str
+  (if (fx>= i k) (bytes-concat (reverse acc))
+    (w7g-rows (fx+ i 1) k
+              (cons (cat "{\"id\":" (str i) ",\"name\":\"item" (str (fxmod i 37)) "\",\"ok\":true},\n") acc))))
+
+;; Pseudo-random words i..k-1.
+(def- w7g-words ((i i64) (k i64) (st i64) (acc (list str))) -> str
+  (if (fx>= i k) (bytes-concat (reverse acc))
+    (let ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+          (words #("the " "match " "length " "of " "distance " "code " "window " "block ")))
+      (w7g-words (fx+ i 1) k s1 (cons (vec-ref words (fxand (fxshr s1 16) 7)) acc)))))
+
+;; s round-trips exactly at level lv through both decoders and shrinks below max-len.
+(def- w7g-level-ok? ((s str) (lv i64) (max-len i64)) -> bool
+  (let ((c (z/deflate-compress-level s lv)))
+    (and (fx< (len c) max-len) (ok-is (z/deflate-decompress c) s) (ok-is (w7g-into c 16777216) s))))
+
+;; Levels 1 and 6..9 on the first n bytes of a high-repeat input.
+(def- w7g-route-ok? ((s str) (n i64)) -> bool
+  (let ((x (sub s 0 n)) (cap (fxshr n 1)))
+    (and (fx= (len x) n) (w7g-level-ok? x 1 cap) (w7g-level-ok? x 6 cap) (w7g-level-ok? x 7 cap)
+         (w7g-level-ok? x 8 cap) (w7g-level-ok? x 9 cap) (ok-is (z/zlib-decompress (z/zlib-compress-level x 9)) x))))
+
+;; JSON, text, periodic and RLE4 inputs on both sides of the 64 KiB routing boundary.
+(def- t-w7g-route ((tl Tally)) -> Tally
+  (let* ((json (w7g-rows 0 2000 nil))
+         (text (w7g-words 0 14000 77 nil))
+         (per (rep "periodic-13b." 6000))
+         (g (w7g-rle4 (make-w7g (u8-vec-make 66000 0) 0 9) 65536))
+         (rle (bytes-from-tvec (w7g-v g) 0 65536)))
+    (->> tl
+      (check "w7g route json 65535" (w7g-route-ok? json 65535))
+      (check "w7g route json 65536" (w7g-route-ok? json 65536))
+      (check "w7g route text 65535" (w7g-route-ok? text 65535))
+      (check "w7g route text 65536" (w7g-route-ok? text 65536))
+      (check "w7g route periodic 65535" (w7g-route-ok? per 65535))
+      (check "w7g route periodic 65536" (w7g-route-ok? per 65536))
+      (check "w7g route rle4 65535" (w7g-route-ok? rle 65535))
+      (check "w7g route rle4 65536" (w7g-route-ok? rle 65536)))))
+
+;; A 32 KiB random block three times: only distance 32768 matches can shrink it, at every chain level.
+(def- t-w7g-dist32k ((tl Tally)) -> Tally
+  (let* ((g (w7g-rand (make-w7g (u8-vec-make 32768 0) 0 31) 32768 48 64))
+         (c (bytes-from-tvec (w7g-v g) 0 32768))
+         (s (cat c c c)))
+    (->> tl
+      (check "w7g dist 32768 round trip level 1" (w7g-level-ok? s 1 (len s)))
+      (check "w7g dist 32768 level 6" (w7g-level-ok? s 6 40000))
+      (check "w7g dist 32768 level 7" (w7g-level-ok? s 7 40000))
+      (check "w7g dist 32768 level 8" (w7g-level-ok? s 8 40000))
+      (check "w7g dist 32768 level 9" (w7g-level-ok? s 9 40000)))))
+
+;; ---------------------------------------------------------------------------
+;; A token walker recording which match distances and lengths a raw DEFLATE stream uses
+;; ---------------------------------------------------------------------------
+
+;; Canonical decoder: code counts per length and symbols sorted by (length, symbol).
+(struct W7Huff (cnt i32-vec) (sym i32-vec))
+
+;; Lists symbols s..n-1 of length l, then longer ones, from index k.
+(def- w7g-syms ((lens &u8-vec) (off i64) (n i64) (l i64) (s i64) (k i64) (out !i32-vec)) -> !i32-vec
+  (cond
+    ((fx> l 15) out)
+    ((fx>= s n) (w7g-syms lens off n (fx+ l 1) 0 k out))
+    ((fx= (u8-vec-ref lens (fx+ off s)) l) (w7g-syms lens off n l (fx+ s 1) (fx+ k 1) (i32-vec-set out k s)))
+    (t (w7g-syms lens off n l (fx+ s 1) k out))))
+
+;; Decoder for the code lengths lens[off..off+n).
+(def- w7g-huff ((lens &u8-vec) (off i64) (n i64)) -> W7Huff
+  (make-w7huff (w6-canon-cnt lens off 0 n (i32-vec-make 16 0)) (w7g-syms lens off n 1 0 0 (i32-vec-make n 0))))
+
+;; Decodes one symbol at bit bp and returns it as (next-bp << 9) | symbol.
+(def- w7g-dec ((s str) (bp i64) (h W7Huff) (l i64) (code i64) (base i64) (k i64)) -> i64
+  (if (fx> l 15) (error "w7g: invalid code")
+    (let ((c (fxor code (w9-bits-at s bp 1))) (m (i32-vec-ref (w7huff-cnt h) l)))
+      (if (fx< (fx- c base) m)
+        (fxor (fxshl (fx+ bp 1) 9) (i32-vec-ref (w7huff-sym h) (fx+ k (fx- c base))))
+        (w7g-dec s (fx+ bp 1) h (fx+ l 1) (fxshl c 1) (fxshl (fx+ base m) 1) (fx+ k m))))))
+
+;; Reads tot code lengths from bit bp using the code-length decoder; prev is the last length.
+(def- w7g-cl-lens ((s str) (bp i64) (h W7Huff) (out !u8-vec) (i i64) (tot i64) (prev i64)) -> (values i64 u8-vec)
+  (if (fx>= i tot) (values bp out)
+    (let* ((r (w7g-dec s bp h 1 0 0 0)) (y (fxand r 511)) (b (fxshr r 9)))
+      (if (fx< y 16) (w7g-cl-lens s b h (u8-vec-set out i y) (fx+ i 1) tot y)
+        (let* ((xb (cond ((fx= y 16) 2) ((fx= y 17) 3) (t 7)))
+               (n (fx+ (if (fx= y 18) 11 3) (w9-bits-at s b xb)))
+               (v (if (fx= y 16) prev 0)))
+          (w7g-cl-lens s (fx+ b xb) h (w6-u8-fill out i (fx+ i n) v) (fx+ i n) tot v))))))
+
+;; Copies 19 code-length code lengths into a byte vector.
+(def- w7g-u8 ((x i32-vec) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i 19) out (w7g-u8 x (fx+ i 1) (u8-vec-set out i (i32-vec-ref x i)))))
+
+;; Walks Huffman tokens until EOB, marking distance d at seen[d] and length n at seen[32769+n] from output offset from.
+;; Leaves the decoded length at seen[33028] and the bit after EOB at seen[33029].
+(def- w7g-toks ((s str) (bp i64) (op i64) (from i64) (ll W7Huff) (dd W7Huff) (seen !i32-vec)) -> !i32-vec
+  (let* ((r (w7g-dec s bp ll 1 0 0 0)) (y (fxand r 511)) (b (fxshr r 9)))
+    (cond
+      ((fx< y 256) (w7g-toks s b (fx+ op 1) from ll dd seen))
+      ((fx= y 256) (i32-vec-set (i32-vec-set seen 33028 op) 33029 b))
+      (t
+       (let* ((i (fx- y 257))
+              (le (if (or (fx< i 8) (fx= y 285)) 0 (fxshr (fx- i 4) 2)))
+              (ln (+ (cond ((fx= y 285) 258) ((fx< i 8) (fx+ 3 i)) (t (fx+ 3 (fxshl (fx+ 4 (fxand i 3)) le))))
+                     (w9-bits-at s b le)))
+              (r2 (w7g-dec s (fx+ b le) dd 1 0 0 0)) (c (fxand r2 511)) (b2 (fxshr r2 9))
+              (de (if (fx< c 4) 0 (fxshr (fx- c 2) 1)))
+              (dist (+ (if (fx< c 4) (fx+ c 1) (fx+ 1 (fxshl (fx+ 2 (fxand c 1)) de))) (w9-bits-at s b2 de)))
+              ((s1 !i32-vec) (if (fx>= op from) (i32-vec-set (i32-vec-set seen dist 1) (fx+ 32769 ln) 1) seen)))
+         (w7g-toks s (fx+ b2 de) (fx+ op ln) from ll dd s1))))))
+
+;; Code lengths of the Huffman block at bp (BTYPE 1 or 2): (values first-token-bp nlen ndist lens).
+(def- w7g-block-lens ((s str) (bp i64) (ty i64)) -> (values i64 i64 i64 u8-vec)
+  (if (fx= ty 1)
+    (values (fx+ bp 3) 288 30
+            (w6-u8-fill (w6-u8-fill (w6-u8-fill (w6-u8-fill (w6-u8-fill (u8-vec-make 318 0) 0 144 8) 144 256 9)
+                                                256 280 7) 280 288 8) 288 318 5))
+    (let* ((nlen (fx+ 257 (w9-bits-at s (fx+ bp 3) 5)))
+           (ndist (fx+ 1 (w9-bits-at s (fx+ bp 8) 5)))
+           (ncl (fx+ 4 (w9-bits-at s (fx+ bp 13) 4)))
+           ((cl !u8-vec) (w7g-u8 (w9-read-cll s (fx+ bp 17) 0 ncl (i32-vec-make 19 0)) 0 (u8-vec-make 19 0)))
+           (h (w7g-huff cl 0 19)))
+      (bind (b lens) (w7g-cl-lens s (fx+ bp (fx+ 17 (fx* 3 ncl))) h (u8-vec-make 320 0) 0 (fx+ nlen ndist) 0)
+        (values b nlen ndist lens)))))
+
+;; Walks every block of s from bit bp; returns the marks with the decoded length at seen[33028].
+(def- w7g-walk ((s str) (bp i64) (op i64) (from i64) (seen !i32-vec)) -> !i32-vec
+  (let ((fin (fx= (w9-bits-at s bp 1) 1)) (ty (w9-bits-at s (fx+ bp 1) 2)))
+    (if (fx= ty 0)
+      (let* ((p (fxshr (fx+ bp 10) 3)) (n (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))))
+        (if fin (i32-vec-set seen 33028 (fx+ op n))
+          (w7g-walk s (fxshl (fx+ (fx+ p 4) n) 3) (fx+ op n) from seen)))
+      (bind (b nlen ndist lens) (w7g-block-lens s bp ty)
+        (let (((s2 !i32-vec) (w7g-toks s b op from (w7g-huff lens 0 nlen) (w7g-huff lens nlen ndist) seen)))
+          (if fin s2
+            (w7g-walk s (i32-vec-ref s2 33029) (i32-vec-ref s2 33028) from s2)))))))
+
+;; ---------------------------------------------------------------------------
+;; Level 1 direct loops: every distance code boundary and the emit table lengths
+;; ---------------------------------------------------------------------------
+
+;; First and last distance of the RFC 1951 codes.
+(def- w7g-dists () -> (list i64)
+  (list 1 2 3 4 5 6 7 8 9 12 13 16 17 24 25 32 33 48 49 64 65 96 97 128 129 192 193 256 257 384 385 512 513 768 769
+        1024 1025 1536 1537 2048 2049 3072 3073 4096 4097 6144 6145 8192 8193 12288 12289 16384 16385 24576 24577
+        32768))
+
+;; Plants one copy of length l at distance d between distinct separators, with run filler in between.
+(def- w7g-plant ((g W7G) (d i64) (l i64)) -> W7G
+  (cond
+    ((fx<= d l) (w7g-byte (w7g-copy (w7g-rand g d 97 16) d l) 66))
+    ((fx= d (fx+ l 1)) (w7g-byte (w7g-copy (w7g-byte (w7g-rand g l 97 16) 65) d l) 66))
+    (t (let ((g1 (w7g-byte (w7g-fill (w7g-byte (w7g-rand g l 97 16) 65) 122 (fx- d (fx+ l 2))) 67)))
+         (w7g-byte (w7g-copy g1 d l) 66)))))
+
+;; Plants every distance in ds, cycling through the lengths the level 1 loops can emit.
+(def- w7g-plants ((g W7G) (ds (list i64)) (i i64)) -> W7G
+  (if (null ds) g
+    (w7g-plants (w7g-plant g (car ds) (vec-ref #(5 10 11 257 258) (fxmod i 5))) (cdr ds) (fx+ i 1))))
+
+;; Plants each boundary length at distance 300.
+(def- w7g-plant-lens ((g W7G) (ls (list i64))) -> W7G
+  (if (null ls) g (w7g-plant-lens (w7g-plant g 300 (car ls)) (cdr ls))))
+
+;; Training prefix of k pieces: kind 0 = 6-byte words of 512 (short matches), else 40-byte phrases of 16 (long ones,
+;; after a leading run, so level 1 sees a high match ratio from its first tokens).
+(def- w7g-prefix ((g W7G) (k i64) (kind i64) (st i64)) -> W7G
+  (if (fx<= k 0) g
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (r (fxshr s1 16))
+           (seed (fx+ 1000 (fxand r (if (fx= kind 0) 511 15))))
+           (g1 (cond
+                 ((and (fx= kind 1) (fx= (fxand k 15) 0)) (w7g-byte (w7g-fill g 122 40) (vec-ref #(65 66 67) (fxmod r 3))))
+                 (t (let ((w (w7g-rand (make-w7g (w7g-v g) (w7g-p g) seed) (if (fx= kind 0) 6 40) 97 16)))
+                      (make-w7g (w7g-v w) (w7g-p w) (w7g-st g)))))))
+      (w7g-prefix g1 (fx- k 1) kind s1))))
+
+;; True when every value in xs is marked at seen[base + x].
+(def- w7g-all? ((seen &i32-vec) (base i64) (xs (list i64))) -> bool
+  (or (null xs)
+      (and (fx= (i32-vec-ref seen (fx+ base (car xs))) 1) (w7g-all? seen base (cdr xs)))))
+
+;; Walker marks for output past from of the raw stream c, all zero unless c decodes back to s.
+(def- w7g-marks ((s str) (c str) (from i64)) -> !i32-vec
+  (if (ok-is (z/deflate-decompress c) s)
+    (w7g-walk c 0 0 from (i32-vec-make 33030 0))
+    (i32-vec-make 33030 0)))
+
+;; The level 1 stream of s from the -into! encoder (the only path into scan-direct-hc).
+(def- w7g-l1-into ((s str)) -> str
+  (let* (((o !u8-vec) (z/deflate-compress-into! s 1 (u8-vec-make 40 0)))
+         (n (z/deflate-into-len o)))
+    (dh/tvec->str o n)))
+
+;; Every distance code boundary and each level 1 length appears in the level 1 stream c.
+(def- w7g-l1-check ((label str) (s str) (c str) (from i64) (tl Tally)) -> Tally
+  (let (((m !i32-vec) (w7g-marks s c from)))
+    (->> tl
+      (check (cat label " round trip") (fx= (i32-vec-ref m 33028) (len s)))
+      (check (cat label " distance code boundaries") (w7g-all? m 0 (w7g-dists)))
+      (check (cat label " lengths 5 10 11 257 258") (w7g-all? m 32769 (list 5 10 11 257 258))))))
+
+;; Sweep input: the prefix g0, then every planted distance (largest first) and length. Level 1 must use each
+;; boundary past the prefix through both encoder entries; lengths 3 and 4 need level 9 (level 1 indexes 5 bytes).
+(def- w7g-sweep ((label str) (g0 W7G) (tl Tally)) -> Tally
+  (let* ((from (w7g-p g0))
+         (g1 (w7g-plant-lens (w7g-plants g0 (reverse (w7g-dists)) 0) (list 3 4 5 10 11 257 258)))
+         (s (bytes-from-tvec (w7g-v g1) 0 (w7g-p g1)))
+         ((m9 !i32-vec) (w7g-marks s (z/deflate-compress-level s 9) from)))
+    (->> tl
+      (check (cat label " input >= 64 KiB") (fx>= from 65536))
+      (w7g-l1-check (cat label " str") s (z/deflate-compress-level s 1) from)
+      (w7g-l1-check (cat label " into!") s (w7g-l1-into s) from)
+      (check (cat label " level 9 lengths 3 4 10 11 257 258")
+             (and (fx= (i32-vec-ref m9 33028) (len s)) (w7g-all? m9 32769 (list 3 4 10 11 257 258)))))))
+
+;; Short matches keep level 1 on scan-direct-leaf. A leading run and long phrases send -into! to scan-direct-hc.
+(def- t-w7g-l1-sweep ((tl Tally)) -> Tally
+  (->> tl
+    (w7g-sweep "w7g l1 short-match" (w7g-prefix (make-w7g (u8-vec-make 600000 0) 0 5) 16000 0 99))
+    (w7g-sweep "w7g l1 long-match"
+               (w7g-prefix (w7g-fill (make-w7g (u8-vec-make 600000 0) 0 6) 122 20000) 2500 1 99))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -4044,7 +4530,12 @@
               (t-fused-inf-w6-regress)
               (t-fused-inf-w7-regress)
               (t-fused-inf-w8-regress)
-              (t-enc-w9b-regress))))
+              (t-enc-w9b-regress)
+              (t-w7g-table)
+              (t-w7g-pairs)
+              (t-w7g-route)
+              (t-w7g-dist32k)
+              (t-w7g-l1-sweep))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

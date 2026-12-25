@@ -61,8 +61,7 @@
   ;; Uses 512-entry toks[33027..33538]: ((di<<13) - base_v) at v (v<256) and at 256+(v>>7) (v>=256).
   (def- pack-utok-match ((w &i32-vec) (ln i64) (dist i64)) -> i64
     (let* ((v (fx- dist 1))
-           (m (fxshr (fx- 255 v) 60))
-           (idx (fxand (fx+ (fxshr v (fxand m 7)) (fxand m 256)) 511))
+           (idx (fxand (if (fx< v 256) v (fx+ 256 (fxshr v 7))) 511))
            (lt (i32-vec-ref w (fx+ 32768 (fxand ln 511)))))
       (fxor lt (fx+ (i32-vec-ref w (fx+ 33027 idx)) v))))
 
