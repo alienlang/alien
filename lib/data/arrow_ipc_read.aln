@@ -11,7 +11,7 @@
   (import zstd :as zstd)
   (export Frame EndOfStream Framed read-frame block-frame Dicts empty-dicts dict-fields value-field
           load-batch load-batch-structural load-dictionary
-          Job make-job job-src job-cost run-job run-jobs plan-batch plan-dictionary
+          Job make-job job-src job-cost run-job run-jobs run-jobs-detached plan-batch plan-dictionary
           validate-array validate-array-nodict validate-array-structural validate-array-structural-nodict
           validate-array-full validate-array-full-nodict validate-tree validate-tree-full
           validate-batches-parallel validate-batches-parallel-full
@@ -84,15 +84,20 @@
   (def- skip ((c Cur) (dn i64) (db i64)) -> Cur
     (make-cur (fx+ (cur-node c) dn) (fx+ (cur-buf c) db) (cur-used c) (cur-pre c) (cur-mode c) (cur-jobs c)))
 
-  ;; Declared uncompressed size of a job: 0 for a raw (-1) buffer, -1 when the prefix is invalid or the buffer
-  ;; is past the 64 MiB string limit either way.
+  ;; True when job slice [pos, pos + len) lies inside job-src with at least an 8-byte length prefix (overflow-safe).
+  (def- job-bounds-ok? ((j Job)) -> bool
+    (let* ((s (job-src j)) (sl (len s)) (p (job-pos j)) (n (job-len j)))
+      (and (fx>= p 0) (fx<= p sl) (fx>= n 8) (fx<= n (fx- sl p)))))
+
+  ;; Declared uncompressed size of a job: 0 for a raw (-1) buffer, -1 when the slice is out of bounds, the prefix is
+  ;; invalid, or the buffer is past the 64 MiB string limit either way.
   (def job-cost ((j Job)) -> i64
-    (let ((s (job-src j)) (p (job-pos j)) (n (job-len j)))
-      (if (fx< n 8) -1
-        (let ((lo (bytes-u32-at s p)) (hi (bytes-u32-at s (fx+ p 4))))
-          (cond ((and (fx= lo 4294967295) (fx= hi 4294967295)) 0)
-                ((or (not (fx= hi 0)) (fx> lo 67108864) (fx> (fx- n 8) 67108864)) -1)
-                (t lo))))))
+    (if (not (job-bounds-ok? j)) -1
+      (let* ((s (job-src j)) (p (job-pos j)) (n (job-len j))
+             (lo (bytes-u32-at s p)) (hi (bytes-u32-at s (fx+ p 4))))
+        (cond ((and (fx= lo 4294967295) (fx= hi 4294967295)) 0)
+              ((or (not (fx= hi 0)) (fx> lo 67108864) (fx> (fx- n 8) 67108864)) -1)
+              (t lo)))))
 
   ;; Scans RFC 8878 ZSTD block headers from bp to end (capped at 4096 blocks to bound crafted 0-byte-block inputs):
   ;; returns block count (>= 1) when every block is a Raw_Block (btype == 0) bounded by bmax and limit, ending cleanly
@@ -160,9 +165,11 @@
   ;; one frame whose output must be exactly that long (a declared 0 still needs one valid empty frame, as in
   ;; Arrow C++). Single-uncompressed-block LZ4 and ZSTD frames borrow the input string zero-copy. Callers charge job-cost first.
   (def run-job ((j Job)) -> (r/Result m/Buf str)
-    (let* ((s (job-src j)) (p (job-pos j)) (n (job-len j)) (cost (job-cost j)) (p8 (fx+ p 8)) (pe (fx+ p n)))
-      (cond ((fx< cost 0) (r/Err "arrow: invalid compressed buffer length prefix"))
-            ((fx< n 8) (r/Err "arrow: compressed buffer shorter than its length prefix"))
+    (let ((cost (job-cost j)))
+      (if (fx< cost 0)
+        (r/Err "arrow: invalid compressed buffer length prefix")
+        (let* ((s (job-src j)) (p (job-pos j)) (n (job-len j)) (p8 (fx+ p 8)) (pe (fx+ p n)))
+          (cond
             ((and (fx= cost 0) (fx= (bytes-u32-at s p) 4294967295)) (r/Ok (m/make-buf s p8 (fx- n 8))))
             ((fx= (job-codec j) 0)
              (bind ((rq i64) (rn i64)) (z4/raw-frame-span s p8 pe cost)
@@ -170,18 +177,22 @@
                  (r/Ok (m/make-buf s rq rn))
                  (match (z4/frame-decompress-range s p8 pe cost)
                    ((r/Err e) (r/Err (cat "arrow: " e)))
-                   ((r/Ok x) (if (fx= (len x) cost) (r/Ok (m/make-buf x 0 cost)) (r/Err "arrow: decompressed buffer length mismatch")))))))
+                   ((r/Ok x)
+                    (if (fx= (len x) cost)
+                      (r/Ok (if (fx= cost 0) (m/empty-buf) (m/make-buf x 0 cost)))
+                      (r/Err "arrow: decompressed buffer length mismatch")))))))
             (t
              (let ((sp (zstd-raw-span s p8 pe cost)))
                (if (and (fx>= sp 0) (fx= (fxand sp 1) 1))
                  (r/Ok (m/make-buf s (fx+ (fxshr sp 1) 3) cost))
                  (match (zstd-dec-str-sp s p8 pe cost sp)
                    ((r/Err e) (r/Err (cat "arrow: " e)))
-                   ((r/Ok x) (r/Ok (m/make-buf x 0 cost))))))))))
+                   ((r/Ok x)
+                    (r/Ok (if (fx= cost 0) (m/empty-buf) (m/make-buf x 0 cost)))))))))))))
 
   ;; True when j is a valid raw (-1 length prefix) buffer needing no decompression.
   (def- raw-job? ((j Job) (cost i64)) -> bool
-    (and (fx= cost 0) (fx>= (job-len j) 8) (fx= (bytes-u32-at (job-src j) (job-pos j)) 4294967295)))
+    (and (fx= cost 0) (job-bounds-ok? j) (fx= (bytes-u32-at (job-src j) (job-pos j)) 4294967295)))
 
   ;; O(1) estimated work weight of a decompression job (cls: 0 compressed, 1 raw-blocks, -1 unsplit mixed).
   ;; For ZSTD compressed buffers, Huffman+FSE work scales with uncompressed size plus expansion work (cost + max(0, cost-n)),
@@ -213,31 +224,54 @@
       (let ((it (car xs)))
         (sort-lpt (cdr xs) cls (insert-lpt it (job-weight (cdr it) cls) cls sorted nil)))))
 
-  ;; Resolves raw (-1), single-raw-block LZ4/ZSTD, and invalid jobs directly on the main thread (preventing pmap-vec
-  ;; from snapshotting the entire source file per raw buffer), collecting active jobs into (active-list, count, bytes).
-  (def- split-jobs ((js (vec Job)) (i i64) (n i64) (out (!vec (r/Result m/Buf str)))
+  ;; Decodes one compressed buffer like run-job, detaching any zero-copy slice of (job-src j) into an independent
+  ;; exact-length string (or m/empty-buf for 0-byte payloads) so temporary read chunks are never retained.
+  (def- run-job-detached ((j Job)) -> (r/Result m/Buf str)
+    (match (run-job j)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (if (eq (m/buf-src b) (job-src j))
+         (let ((ln (m/buf-len b)))
+           (if (fx= ln 0)
+             (r/Ok (m/empty-buf))
+             (let ((o (m/buf-off b)))
+               (r/Ok (m/make-buf (sub (m/buf-src b) o (fx+ o ln)) 0 ln)))))
+         (r/Ok b)))))
+
+  ;; Resolves raw (-1), single-raw-block LZ4/ZSTD, and invalid jobs directly on the main thread when detach? is nil
+  ;; (preventing pmap-vec from snapshotting the entire source file per raw buffer); when detach? is true, 0-byte
+  ;; slices resolve to m/empty-buf at zero allocation while non-empty slices join act for parallel worker detachment.
+  (def- split-jobs ((js (vec Job)) (i i64) (n i64) (detach? bool) (out (!vec (r/Result m/Buf str)))
                     (act (list (pair i64 Job))) (acnt i64) (abytes i64))
     -> (tuple (vec (r/Result m/Buf str)) (list (pair i64 Job)) i64 i64)
     (if (fx>= i n) (vec out (reverse act) acnt abytes)
-      (let* ((j (at js i)) (cost (job-cost j)) (s (job-src j)) (p (job-pos j)) (jn (job-len j)) (p8 (fx+ p 8)) (pe (fx+ p jn)))
-        (cond
-          ((fx< cost 0)
-           (split-jobs js (fx+ i 1) n (vec-set out i (r/Err "arrow: invalid compressed buffer length prefix")) act acnt abytes))
-          ((raw-job? j cost)
-           (split-jobs js (fx+ i 1) n (vec-set out i (r/Ok (m/make-buf s p8 (fx- jn 8)))) act acnt abytes))
-          (t
-           (let* ((c (job-codec j))
-                  (off (cond
-                         ((fx= c 0)
-                          (bind ((rq i64) (rn i64)) (z4/raw-frame-span s p8 pe cost)
-                            (if (and (fx>= rq 0) (fx= rn cost)) rq -1)))
-                         ((fx= c 1)
-                          (let ((sp (zstd-raw-span s p8 pe cost)))
-                            (if (and (fx>= sp 0) (fx= (fxand sp 1) 1)) (fx+ (fxshr sp 1) 3) -1)))
-                         (t -1))))
-             (if (fx>= off 0)
-               (split-jobs js (fx+ i 1) n (vec-set out i (r/Ok (m/make-buf s off cost))) act acnt abytes)
-               (split-jobs js (fx+ i 1) n out (cons (cons i j) act) (fx+ acnt 1) (fx+ abytes jn)))))))))
+      (let* ((j (at js i)) (cost (job-cost j)))
+        (if (fx< cost 0)
+          (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Err "arrow: invalid compressed buffer length prefix")) act acnt abytes)
+          (let* ((s (job-src j)) (p (job-pos j)) (jn (job-len j)) (p8 (fx+ p 8)) (pe (fx+ p jn)))
+            (if (raw-job? j cost)
+              (let ((rlen (fx- jn 8)))
+                (cond
+                  ((not detach?)
+                   (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Ok (m/make-buf s p8 rlen))) act acnt abytes))
+                  ((fx= rlen 0)
+                   (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Ok (m/empty-buf))) act acnt abytes))
+                  (t (split-jobs js (fx+ i 1) n detach? out (cons (cons i j) act) (fx+ acnt 1) (fx+ abytes jn)))))
+              (let* ((c (job-codec j))
+                     (off (cond
+                            ((fx= c 0)
+                             (bind ((rq i64) (rn i64)) (z4/raw-frame-span s p8 pe cost)
+                               (if (and (fx>= rq 0) (fx= rn cost)) rq -1)))
+                            ((fx= c 1)
+                             (let ((sp (zstd-raw-span s p8 pe cost)))
+                               (if (and (fx>= sp 0) (fx= (fxand sp 1) 1)) (fx+ (fxshr sp 1) 3) -1)))
+                            (t -1))))
+                (cond
+                  ((and (fx>= off 0) (not detach?))
+                   (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Ok (m/make-buf s off cost))) act acnt abytes))
+                  ((and (fx>= off 0) (fx= cost 0))
+                   (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Ok (m/empty-buf))) act acnt abytes))
+                  (t (split-jobs js (fx+ i 1) n detach? out (cons (cons i j) act) (fx+ acnt 1) (fx+ abytes jn)))))))))))
 
   ;; Extracts jobs from (idx . job) list into a flat vector.
   (def- active-job-vec ((xs (list (pair i64 Job))) (i i64) (out (!vec Job))) -> (vec Job)
@@ -248,14 +282,18 @@
                          (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
     (if (null xs) out (scatter-job-res (cdr xs) rs (fx+ k 1) (vec-set out (car (car xs)) (at rs k)))))
 
-  ;; Runs active jobs sequentially directly into out.
-  (def- run-active-seq ((xs (list (pair i64 Job))) (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
-    (if (null xs) out (run-active-seq (cdr xs) (vec-set out (car (car xs)) (run-job (cdr (car xs)))))))
+  ;; Runs active jobs sequentially directly into out (detaching slices from job-src when detach? is true).
+  (def- run-active-seq ((xs (list (pair i64 Job))) (detach? bool) (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
+    (if (null xs) out
+      (let ((j (cdr (car xs))))
+        (run-active-seq (cdr xs) detach? (vec-set out (car (car xs)) (if detach? (run-job-detached j) (run-job j)))))))
 
-  ;; True when every active job uses codec c and has >= 8 bytes.
+  ;; True when every active job uses codec c, has valid in-bounds >= 8-byte range, and is not a raw (-1) frame.
   (def- all-codec-jobs? ((xs (list (pair i64 Job))) (c i64)) -> bool
     (cond ((null xs) t)
-          ((or (not (fx= (job-codec (cdr (car xs))) c)) (fx< (job-len (cdr (car xs))) 8)) nil)
+          ((let ((j (cdr (car xs))))
+             (or (not (fx= (job-codec j) c)) (not (job-bounds-ok? j)) (raw-job? j (job-cost j))))
+           nil)
           (t (all-codec-jobs? (cdr xs) c))))
 
   ;; Returns index (0..nb-1) of the least-loaded bucket in loads (nb <= 16).
@@ -326,7 +364,8 @@
                (p2 (if (fx= nbr 0) p1 (pack-spec-range (sort-lpt raw 1 nil) nbc nbr 1 (vec-make nbr 0) (car p1) (cdr p1)))))
           (vec nb (car p2) (cdr p2))))))
 
-  ;; Scatters one packed bucket's (big . descriptors) into out as zero-copy m/Buf slices, checking lengths.
+  ;; Scatters one packed bucket's (big . descriptors) into out as zero-copy m/Buf slices, checking lengths and
+  ;; normalizing validated 0-byte outputs to m/empty-buf so empty buffers never retain a <= 16 MiB shared output slab.
   (def- scatter-bucket-one ((idxs (list i64)) (specs (list z4/DecSpec)) (big str)
                             (items (list (tuple i64 i64 (r/Result str str))))
                             (out (!vec (r/Result m/Buf str)))) -> (!vec (r/Result m/Buf str))
@@ -335,10 +374,15 @@
              (it (car items))
              (off (at it 0)) (ln (at it 1))
              (v (if (fx>= off 0)
-                  (if (fx= ln cost) (r/Ok (m/make-buf big off ln)) (r/Err "arrow: decompressed buffer length mismatch"))
+                  (if (fx= ln cost)
+                    (r/Ok (if (fx= ln 0) (m/empty-buf) (m/make-buf big off ln)))
+                    (r/Err "arrow: decompressed buffer length mismatch"))
                   (match (at it 2)
                     ((r/Err e) (r/Err (cat "arrow: " e)))
-                    ((r/Ok x) (if (fx= (len x) cost) (r/Ok (m/make-buf x 0 cost)) (r/Err "arrow: decompressed buffer length mismatch")))))))
+                    ((r/Ok x)
+                     (if (fx= (len x) cost)
+                       (r/Ok (if (fx= cost 0) (m/empty-buf) (m/make-buf x 0 cost)))
+                       (r/Err "arrow: decompressed buffer length mismatch")))))))
         (scatter-bucket-one (cdr idxs) (cdr specs) big (cdr items) (vec-set out (car idxs) v)))))
 
   ;; Scatters all packed bucket decompression results back into original job slots.
@@ -372,12 +416,14 @@
             (cons (vec cur lim (r/Ok "")) acc))
           (dec-zstd-raw-loop (cdr xs) sb cur cap (cons (vec -1 0 (zstd-dec-str-sp s pos end lim rs)) acc))))))
 
-  ;; Runs jobs in order: raw (-1) and single-raw-block LZ4/ZSTD buffers resolve zero-copy on the main thread;
-  ;; LZ4 and mixed-raw ZSTD batches (12..512 jobs) pack into single-slab worker buckets; other batches use LPT pmap-vec.
-  (def run-jobs ((js (vec Job))) -> (vec (r/Result m/Buf str))
+  ;; Shared job-runner core: when detach? is nil, raw (-1) and single-raw-block LZ4/ZSTD buffers resolve zero-copy
+  ;; on the main thread; when detach? is true, 0-byte buffers resolve to m/empty-buf and non-empty slices detach from
+  ;; job-src (serially for small batches with < 2 active jobs or < 128 KiB total, or in parallel across workers;
+  ;; multi-job ZSTD single-raw buckets share a <= 16 MiB detached slab rather than individual exact-length strings).
+  (def- run-jobs-core ((js (vec Job)) (detach? bool)) -> (vec (r/Result m/Buf str))
     (let ((n (len js)))
       (if (fx= n 0) (vec)
-        (let* ((sp (split-jobs js 0 n (vec-make n (r/Ok (m/empty-buf))) nil 0 0))
+        (let* ((sp (split-jobs js 0 n detach? (vec-make n (r/Ok (m/empty-buf))) nil 0 0))
                (out0 (at sp 0))
                (act (at sp 1))
                (acnt (at sp 2))
@@ -385,7 +431,7 @@
           (cond
             ((fx= acnt 0) out0)
             ((or (fx< acnt 2) (fx< abytes 131072))
-             (run-active-seq act (vec-take out0 n)))
+             (run-active-seq act detach? (vec-take out0 n)))
             (t
              (let* ((c (job-codec (cdr (car act))))
                     (pk (if (and (fx>= acnt 12) (fx<= acnt 512) (or (fx= c 0) (fx= c 1)) (all-codec-jobs? act c))
@@ -405,8 +451,18 @@
                    (scatter-buckets bidxs bspecs brs 0 nb (vec-take out0 n)))
                  (let* ((ordered (if (fx<= acnt 512) (sort-lpt act -1 nil) act))
                         (jv (active-job-vec ordered 0 (vec-make acnt (cdr (car ordered)))))
-                        (rs (pmap-vec (lambda ((j Job)) -> (r/Result m/Buf str) (run-job j)) jv)))
+                        (rs (pmap-vec (lambda ((j Job)) -> (r/Result m/Buf str) (if detach? (run-job-detached j) (run-job j))) jv)))
                    (scatter-job-res ordered rs 0 (vec-take out0 n)))))))))))
+
+  ;; Runs jobs in order, resolving raw (-1) and single-raw-block LZ4/ZSTD buffers zero-copy against job-src.
+  (def run-jobs ((js (vec Job))) -> (vec (r/Result m/Buf str))
+    (run-jobs-core js nil))
+
+  ;; Runs jobs in order, detaching every non-empty result from job-src (serially below the parallel threshold or in
+  ;; parallel above it; multi-job ZSTD single-raw buckets may share a <= 16 MiB detached slab) and normalizing 0-byte
+  ;; outputs to m/empty-buf so temporary read chunks can drop immediately.
+  (def run-jobs-detached ((js (vec Job))) -> (vec (r/Result m/Buf str))
+    (run-jobs-core js t))
 
   ;; Decompresses one buffer inline after charging its declared size to the remaining budget.
   (def- inflate ((b Body) (j Job) (c Cur)) -> (r/Result (pair m/Buf Cur) str)

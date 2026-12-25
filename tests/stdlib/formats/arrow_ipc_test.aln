@@ -6,6 +6,7 @@
 ;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro --lib-dir lib --file tests/stdlib/formats/arrow_ipc_test.aln --run main
 (import data.arrow_ipc :as a)
 (import data.arrow_ipc_meta :as m)
+(import data.arrow_ipc_read :as rd)
 (import data.arrow_ipc_write :as w)
 (import data.arrow_ipc_dump :as d)
 (import data.arrow_ipc_lz4 :as z4)
@@ -394,6 +395,210 @@
          (fx< dt-rng 250000000)
          (match (z4/block-decompress-range small-blk 0 (len small-blk) 16777216) ((r/Ok y) (equal y "hello")) (_ nil)))))
 
+;; Builds a synthetic LZ4 block with a 32-byte seed prefix, 4 repetitions of (hi literals, match at dist/low), and
+;; a 16-byte literal tail so every (hi in 0..14, dist in {4,5,6,7,8,12,16,32}, low in {0,1,4,8,12,14}) hits dec-fast.
+(def- mk-fast-lz4-blk ((hi i64) (dist i64) (low i64)) -> str
+  (let* ((seed "0123456789abcdefghijklmnopqrstuv")
+         (lits (sub "ABCDEFGHIJKLMN" 0 hi))
+         (seq (cat (bytes-byte (fxor (fxshl hi 4) low)) lits (bytes-byte (fxand dist 255)) (bytes-byte (fxshr dist 8))))
+         (tail "ZZZZYYYYXXXXWWWW"))
+    (cat (bytes-byte 240) (bytes-byte 17) seed (bytes-byte 4) (bytes-byte 0)
+         seq seq seq seq
+         (bytes-byte 240) (bytes-byte 1) tail)))
+
+;; Checks every (hi 0..14) x (dist in ds) x (low in ls) block against reference lz4/block-decompress-limit.
+(def- check-u64-hi-loop ((hi i64) (ds (list i64)) (ls (list i64))) -> bool
+  (if (fx> hi 14) t
+    (and (check-u64-dist-loop hi ds ls) (check-u64-hi-loop (fx+ hi 1) ds ls))))
+
+;; Inner distance loop for check-u64-hi-loop.
+(def- check-u64-dist-loop ((hi i64) (ds (list i64)) (ls (list i64))) -> bool
+  (if (null ds) t
+    (and (check-u64-low-loop hi (car ds) ls) (check-u64-dist-loop hi (cdr ds) ls))))
+
+;; Inner match-length loop for check-u64-dist-loop verifying exact byte parity of u8-vec-set-u64 dec-fast.
+(def- check-u64-low-loop ((hi i64) (dist i64) (ls (list i64))) -> bool
+  (if (null ls) t
+    (let* ((low (car ls))
+           (blk (mk-fast-lz4-blk hi dist low))
+           (raw-n (fx+ 52 (fx* 4 (fx+ hi (fx+ low 4)))))
+           (ref (lz4/block-decompress-limit blk raw-n))
+           (got (z4/block-decompress-range blk 0 (len blk) raw-n)))
+      (and (match ref
+             ((r/Ok r0) (match got ((r/Ok g0) (and (fx= (len g0) raw-n) (equal g0 r0))) (_ nil)))
+             (_ nil))
+           (check-u64-low-loop hi dist (cdr ls))))))
+
+;; Exercises u8-vec-set-u64 literal copy boundaries (hi=0..8 single store, 9..14 dual u64 store) with tight dist>=4.
+(def- lz4-dec-fast-u64-matrix? () -> bool
+  (check-u64-hi-loop 0 (list 4 5 6 7 8 12 16 32) (list 0 1 4 8 12 14)))
+
+;; Builds a valid single-uncompressed-block LZ4_FRAME Arrow buffer (8B u64 len + frame) for payload s.
+(def- mk-raw1-lz4-arrow ((s str)) -> str
+  (let* ((n (len s))
+         (desc (cat (bytes-byte 96) (bytes-byte 112)))
+         (hc (fxand (fxshr (bytes-xxh32 desc 0 2 0) 8) 255)))
+    (cat (bytes-u64 n) (bytes-u32 407708164) desc (bytes-byte hc) (bytes-u32 (fxor 2147483648 n)) s (bytes-u32 0))))
+
+;; Builds a valid 2-uncompressed-block LZ4_FRAME Arrow buffer (bypasses single-raw fast path, hits raw-packed-loop).
+(def- mk-raw2-lz4-arrow ((a str) (b str)) -> str
+  (let* ((na (len a)) (nb (len b)) (n (fx+ na nb))
+         (desc (cat (bytes-byte 96) (bytes-byte 112)))
+         (hc (fxand (fxshr (bytes-xxh32 desc 0 2 0) 8) 255)))
+    (cat (bytes-u64 n) (bytes-u32 407708164) desc (bytes-byte hc)
+         (bytes-u32 (fxor 2147483648 na)) a (bytes-u32 (fxor 2147483648 nb)) b (bytes-u32 0))))
+
+;; Builds a valid single-Raw_Block ZSTD Arrow buffer (8B u64 len + RFC 8878 frame, n <= 131072, wd=56 -> 128 KiB win).
+(def- mk-raw1-zstd-arrow ((s str)) -> str
+  (let* ((n (len s))
+         (bh (fxor 1 (fxshl n 3))))
+    (cat (bytes-u64 n) (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 56)
+         (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255)) (bytes-byte (fxand (fxshr bh 16) 255)) s)))
+
+;; Builds a valid 2-Raw_Block ZSTD Arrow buffer (cnt==2 bypasses single-raw fast path and hits dec-zstd-raw-loop).
+(def- mk-raw2-zstd-arrow ((a str) (b str)) -> str
+  (let* ((na (len a)) (nb (len b)) (n (fx+ na nb))
+         (bh1 (fxshl na 3)) (bh2 (fxor 1 (fxshl nb 3))))
+    (cat (bytes-u64 n) (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 56)
+         (bytes-byte (fxand bh1 255)) (bytes-byte (fxand (fxshr bh1 8) 255)) (bytes-byte (fxand (fxshr bh1 16) 255)) a
+         (bytes-byte (fxand bh2 255)) (bytes-byte (fxand (fxshr bh2 8) 255)) (bytes-byte (fxand (fxshr bh2 16) 255)) b)))
+
+;; Verifies every result in rs is Ok, detached from src, and matches want (exact-slice? also requires off==0 & exact len).
+(def- all-detached-eq? ((rs (vec (r/Result m/Buf str))) (src str) (i i64) (want str) (exact-slice? bool)) -> bool
+  (if (fx>= i (len rs)) t
+    (and (match (at rs i)
+           ((r/Ok b)
+            (let ((bs (m/buf-src b)) (bo (m/buf-off b)) (bl (m/buf-len b)))
+              (and (not (eq bs src))
+                   (fx= bl (len want))
+                   (or (not exact-slice?) (and (fx= bo 0) (fx= (len bs) (len want))))
+                   (equal (sub bs bo (fx+ bo bl)) want))))
+           (_ nil))
+         (all-detached-eq? rs src (fx+ i 1) want exact-slice?))))
+
+;; Verifies two result vectors are all Err and carry identical error message strings at every slot.
+(def- errs-exact-eq? ((a (vec (r/Result m/Buf str))) (b (vec (r/Result m/Buf str))) (i i64)) -> bool
+  (if (fx>= i (len a)) (fx= (len a) (len b))
+    (and (match (at a i)
+           ((r/Err e1) (match (at b i) ((r/Err e2) (equal e1 e2)) (_ nil)))
+           (_ nil))
+         (errs-exact-eq? a b (fx+ i 1)))))
+
+;; Builds a vector of k identical jobs pointing at [off..off+n) of src with codec c.
+(def- rep-jobs ((k i64) (src str) (off i64) (n i64) (c i64) (acc (list rd/Job))) -> (vec rd/Job)
+  (if (fx<= k 0) (apply vec acc) (rep-jobs (fx- k 1) src off n c (cons (rd/make-job src off n c) acc))))
+
+;; Prepends head job j0 onto k copies of j1 (for >= 12-job / >= 128 KiB packed-bucket tests).
+(def- jobs-with-head ((j0 rd/Job) (k i64) (j1 rd/Job) (acc (list rd/Job))) -> (vec rd/Job)
+  (if (fx<= k 0) (apply vec (cons j0 acc)) (jobs-with-head j0 (fx- k 1) j1 (cons j1 acc))))
+
+;; Verifies rd/run-jobs-detached across single-raw-block & multi-raw-block LZ4/ZSTD (non-empty & 0-byte m/empty-buf
+;; normalization), raw (-1) buffers (standalone & >= 12-job / >= 128 KiB mixed parallel), overflow-safe out-of-bounds
+;; make-job rejection, and exact Err message parity with rd/run-jobs (including corrupt declared-0 frames).
+(def- run-jobs-detached-contract? () -> bool
+  (let* ((pay-l (th/rep-strbuf "01234567" 2048 (strbuf-new 16384)))
+         (pay-h (th/rep-strbuf "01234567" 1024 (strbuf-new 8192)))
+         (pay-z "abcdefgh12345678")
+         (pay-r "raw-neg1-payload!")
+         (l1 (mk-raw1-lz4-arrow pay-l))
+         (l0 (mk-raw1-lz4-arrow ""))
+         (l2 (mk-raw2-lz4-arrow pay-h pay-h))
+         (l2-0 (mk-raw2-lz4-arrow "" ""))
+         (lc (cat (bytes-u64 (len pay-l)) (th/ok-or-raise (z4/frame pay-l))))
+         (z1 (mk-raw1-zstd-arrow pay-z))
+         (z0 (mk-raw1-zstd-arrow ""))
+         (z2-0 (mk-raw2-zstd-arrow "" ""))
+         (rn1 (cat (bytes-u32 4294967295) (bytes-u32 4294967295) pay-r))
+         (rn0 (cat (bytes-u32 4294967295) (bytes-u32 4294967295)))
+         (bad-pfx (cat (bytes-u32 4294967294) (bytes-u32 4294967295) "1234"))
+         (bad-lz4 (cat (bytes-u64 8) "not-lz4-frame!!"))
+         (bad-0 (cat (bytes-u64 0) "corrupt!"))
+         ;; Pack all frames into one large backing string so zero-copy slices strictly satisfy (eq buf-src src).
+         (o-l1 8) (o-l0 (fx+ o-l1 (len l1))) (o-l2 (fx+ o-l0 (len l0))) (o-l20 (fx+ o-l2 (len l2)))
+         (o-lc (fx+ o-l20 (len l2-0))) (o-z1 (fx+ o-lc (len lc))) (o-z0 (fx+ o-z1 (len z1)))
+         (o-z20 (fx+ o-z0 (len z0))) (o-rn1 (fx+ o-z20 (len z2-0))) (o-rn0 (fx+ o-rn1 (len rn1)))
+         (o-bp (fx+ o-rn0 (len rn0))) (o-bl (fx+ o-bp (len bad-pfx))) (o-b0 (fx+ o-bl (len bad-lz4)))
+         (src (cat "PADDING!" l1 l0 l2 l2-0 lc z1 z0 z2-0 rn1 rn0 bad-pfx bad-lz4 bad-0 "TAIL!"))
+         (j-l1 (rd/make-job src o-l1 (len l1) 0))
+         (j-l0 (rd/make-job src o-l0 (len l0) 0))
+         (j-l2 (rd/make-job src o-l2 (len l2) 0))
+         (j-l20 (rd/make-job src o-l20 (len l2-0) 0))
+         (j-lc (rd/make-job src o-lc (len lc) 0))
+         (j-z1 (rd/make-job src o-z1 (len z1) 1))
+         (j-z0 (rd/make-job src o-z0 (len z0) 1))
+         (j-z20 (rd/make-job src o-z20 (len z2-0) 1))
+         (j-rn1 (rd/make-job src o-rn1 (len rn1) 0))
+         (j-rn0 (rd/make-job src o-rn0 (len rn0) 0))
+         (j-bp (rd/make-job src o-bp (len bad-pfx) 0))
+         (j-bl (rd/make-job src o-bl (len bad-lz4) 0))
+         (j-b0l (rd/make-job src o-b0 (len bad-0) 0))
+         (j-b0z (rd/make-job src o-b0 (len bad-0) 1))
+         ;; Direct negative out-of-bounds make-job tests on an 8-byte all-0xFF string (Astra M2).
+         (ff8 (cat (bytes-u32 4294967295) (bytes-u32 4294967295)))
+         (j-oob1 (rd/make-job ff8 0 9 0))
+         (j-oob2 (rd/make-job ff8 -1 8 0))
+         (j-oob3 (rd/make-job ff8 1 8 0))
+         (j-oob4 (rd/make-job ff8 0 7 0))
+         (j-ff8-ok (rd/make-job ff8 0 8 0))
+         ;; 1. Contrast: run-jobs borrows src zero-copy; run-jobs-detached detaches every non-empty & empties 0-byte.
+         (r-zc (rd/run-jobs (vec j-l1 j-z1 j-rn1)))
+         (r-dt (rd/run-jobs-detached (vec j-l1 j-l0 j-z1 j-z0 j-rn1 j-rn0 j-ff8-ok)))
+         ;; 2. Parallel >= 12-job LZ4 bucket path (16 x 16 KiB = 256 KiB >= 128 KiB): single-raw + compressed.
+         (p-l1 (rd/run-jobs-detached (rep-jobs 16 src o-l1 (len l1) 0 nil)))
+         ;; 3. Parallel >= 12-job AND >= 128 KiB mixed raw (-1) + LZ4 path (10 x 16 KiB = 164 KiB >= 131072 B):
+         ;; enters all-codec-jobs? + pmap-vec and kills any mutant removing raw-job? from all-codec-jobs?.
+         (p-mix (rd/run-jobs-detached (vec j-rn1 j-lc j-l1 j-l1 j-l1 j-l1 j-l1 j-l1 j-l1 j-l1 j-l1 j-l1 j-lc j-lc)))
+         ;; 4. Parallel >= 12-job ZSTD single-raw-block path (14 jobs >= 128 KiB via 16 KiB single raw ZSTD block).
+         (zbig (mk-raw1-zstd-arrow pay-l))
+         (zsrc (cat "HDR8BYTE" zbig "END"))
+         (j-zbig (rd/make-job zsrc 8 (len zbig) 1))
+         (p-z1 (rd/run-jobs-detached (rep-jobs 14 zsrc 8 (len zbig) 1 nil)))
+         ;; 5. Packed 0-byte multi-raw-block LZ4 & ZSTD frames alongside 13 x 16 KiB siblings (> 208 KiB >= 128 KiB):
+         ;; must normalize to m/empty-buf (off=0, len=0, len(mem)=0), NEVER retaining the <= 16 MiB packed slab!
+         (p-l20 (rd/run-jobs-detached (jobs-with-head j-l20 13 j-l2 nil)))
+         (p-z20 (rd/run-jobs-detached (jobs-with-head j-z20 13 j-zbig nil)))
+         ;; 6. Corrupt declared-0 frames inside packed >= 12-job / >= 128 KiB LZ4 & ZSTD buckets must still return Err.
+         (p-b0l (rd/run-jobs-detached (jobs-with-head j-b0l 13 j-l2 nil)))
+         (p-b0z (rd/run-jobs-detached (jobs-with-head j-b0z 13 j-zbig nil)))
+         ;; 7. Exact Err message string parity between run-jobs and run-jobs-detached across bad prefixes, corrupt
+         ;; frames (including declared-0), and out-of-bounds make-job ranges.
+         (err-jobs (vec j-bp j-bl j-b0l j-b0z j-oob1 j-oob2 j-oob3 j-oob4))
+         (r-err-zc (rd/run-jobs err-jobs))
+         (r-err-dt (rd/run-jobs-detached err-jobs))
+         (ok-empty (lambda ((x (r/Result m/Buf str))) -> bool
+                     (match x ((r/Ok b) (and (fx= (m/buf-off b) 0) (fx= (m/buf-len b) 0) (fx= (len (m/buf-src b)) 0))) (_ nil))))
+         (ok-det (lambda ((x (r/Result m/Buf str)) (want str)) -> bool
+                   (match x ((r/Ok b) (and (not (eq (m/buf-src b) src)) (fx= (m/buf-off b) 0)
+                                           (fx= (m/buf-len b) (len want)) (equal (m/buf-src b) want))) (_ nil)))))
+    (and (fx= (rd/job-cost j-oob1) -1) (fx= (rd/job-cost j-oob2) -1)
+         (fx= (rd/job-cost j-oob3) -1) (fx= (rd/job-cost j-oob4) -1)
+         (fx= (rd/job-cost j-ff8-ok) 0)
+         (match (at r-zc 0) ((r/Ok b) (and (eq (m/buf-src b) src) (fx> (m/buf-off b) 0))) (_ nil))
+         (match (at r-zc 1) ((r/Ok b) (and (eq (m/buf-src b) src) (fx> (m/buf-off b) 0))) (_ nil))
+         (match (at r-zc 2) ((r/Ok b) (and (eq (m/buf-src b) src) (fx> (m/buf-off b) 0))) (_ nil))
+         (ok-det (at r-dt 0) pay-l)
+         (ok-empty (at r-dt 1))
+         (ok-det (at r-dt 2) pay-z)
+         (ok-empty (at r-dt 3))
+         (ok-det (at r-dt 4) pay-r)
+         (ok-empty (at r-dt 5))
+         (ok-empty (at r-dt 6))
+         (all-detached-eq? p-l1 src 0 pay-l t)
+         (ok-det (at p-mix 0) pay-r)
+         (ok-det (at p-mix 1) pay-l)
+         (ok-det (at p-mix 2) pay-l)
+         (ok-det (at p-mix 13) pay-l)
+         (all-detached-eq? p-z1 zsrc 0 pay-l nil)
+         (ok-empty (at p-l20 0))
+         (all-detached-eq? p-l20 src 1 pay-l nil)
+         (ok-empty (at p-z20 0))
+         (all-detached-eq? p-z20 zsrc 1 pay-l nil)
+         (r/err-p (at p-b0l 0))
+         (all-detached-eq? p-b0l src 1 pay-l nil)
+         (r/err-p (at p-b0z 0))
+         (all-detached-eq? p-b0z zsrc 1 pay-l nil)
+         (errs-exact-eq? r-err-zc r-err-dt 0))))
+
 ;; Runs every check (fixtures are read with fs-ro; io prints the name of a failing case).
 (def main () -> str (!io !fs-ro)
   (cond
@@ -411,4 +616,6 @@
     ((not (lz4-raw-frame-and-stride?)) "FAIL: LZ4 zero-copy raw frame and stride-8 decode")
     ((not (lz4-raw-frame-negatives?)) "FAIL: LZ4 zero-copy raw frame guards and LZ4_RAW decode status")
     ((not (lz4-raw-block-empty-and-bomb?)) "FAIL: LZ4_RAW empty-block parity and 255x bomb guard")
+    ((not (lz4-dec-fast-u64-matrix?)) "FAIL: LZ4 dec-fast u8-vec-set-u64 literal matrix")
+    ((not (run-jobs-detached-contract?)) "FAIL: run-jobs-detached parallel detachment contract")
     (t "ALL_TESTS_PASSED")))
