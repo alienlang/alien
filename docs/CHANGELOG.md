@@ -9,6 +9,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The [GPU training scorecard](designs/ml/alien-train-gpu-design.md) now formats A100 and H100 results in pure Alien.
   It rejects unsafe public labels and non-finite metrics before replacing an output file.
 
+- On Apple Silicon, [`make ml-runtime`](cli-and-tooling.md) skips CUDA PTX generation and packing by default
+  to avoid running out of memory. It still builds Metal and Vulkan shaders.
+
 - Split AlienDB Mobile test drivers, Web SDK probes and mutant fixtures into modules without changing coverage.
 
 - Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.

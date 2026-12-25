@@ -130,7 +130,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-db` / `test-dw` / `test-dw-stream`:** Runs the parallel AlienDB suites ([`tests/db/run_all_db_tests.aln`](../tests/db/run_all_db_tests.aln)), the AlienDW warehouse suite (`tests/run_pkg_test.aln dw`), or the C11 `rt_dw_stream` host test (`test-dw-stream`).
 - **`make test-touch` / `test-touch-kit` / `test-browser` / `test-ml-cpu`:** Runs the consolidated AlienTouch ([`tests/touch/run_touch_tests.aln`](../tests/touch/run_touch_tests.aln)), opt-in AlienTouch Kit ([`tests/touch_kit/run_touch_kit_tests.aln`](../tests/touch_kit/run_touch_kit_tests.aln)), AlienBrowser ([`tests/browser/run_browser_tests.aln`](../tests/browser/run_browser_tests.aln)), or parallel Alien-ML CPU fast (`tests/ml/run_ml_tests.aln --fast cpu`) regression suites.
 - **`make ml-runtime`:** Builds the native Alien-ML host-device runtime (`alien-ml-rt` and `libalien_ml_rt.so`).
-  - **PTX packing & Pure-Alien overlays:** `make ml-runtime` emits build-time Pure-Alien PTX overlays
+  - **Apple Silicon:** Metal and Vulkan shaders stay enabled. CUDA PTX generation, Hopper PTX generation and
+    packing default to off. Pass `ML_GEN_PTX=1 ML_HSOC_GEN_PTX=1 ML_RT_PACK_PTX=1` to opt into all three.
+    Enabling packing alone leaves an empty pool and does not satisfy `--require-packed`.
+  - **PTX packing & Pure-Alien overlays:** On Linux, `make ml-runtime` emits build-time Pure-Alien PTX overlays
     (`ext/ml/build/*_ptx.h`, controlled by `ML_GEN_PTX ?= 1`, via
     [`ext/ml/kernels/emit_ml_ptx.aln`](../ext/ml/kernels/emit_ml_ptx.aln)), Pure-Alien Vulkan SPIR-V 1.0
     overlays (`ext/ml/build/rt_vulkan_spirv_gen.h` + freestanding Typed Alien-S verifier

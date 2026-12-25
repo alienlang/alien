@@ -99,6 +99,35 @@
 ;; Shader overlay emitter this suite runs and audits.
 (def- p10-shader-cli () -> str "ext/ml/kernels/emit_shaders_cli.aln")
 
+;; Use a fresh output directory so an incremental build cannot hide a generator. Ignore parent make overrides.
+(def- p10-runtime-plan ((st any) (tmp str) (mk str) (label str) (opts (list str)) (need (list str)) (omit (list str))) -> any (!io !exec)
+  (let* ((env (list (cons "MAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MAKEFILES" nil)
+                    (cons "ML_GEN_PTX" nil) (cons "ML_HSOC_GEN_PTX" nil) (cons "ML_RT_PACK_PTX" nil)
+                    (cons "ML_GEN_MSL" nil) (cons "ML_GEN_SPIRV" nil)))
+         (r (sh/exec-env env (append (list mk "-j2" "-n" "ml-runtime" (cat "ML_RT_BUILD=" tmp "/rt")) opts) ""))
+         (missing (first-missing (at r 1) need))
+         (unexpected (p10-first-present (at r 1) omit)))
+    (p10-check st label (and (fx= (at r 0) 0) (equal missing "") (equal unexpected ""))
+      (cat "missing=" missing " unexpected=" unexpected " " (s/trunc (at r 2) 400 "...")))))
+
+;; Apple Silicon must not compile the CUDA emitter graph unless explicitly requested.
+(def- p10-runtime-plans ((st any) (tmp str)) -> any (!io !fs-ro !exec)
+  (let* ((mk (which-or-empty "make"))
+         (emitters (list ".gen_ptx_stamp" "emit_ml_ptx.aln" "emit_hopper_soc_ptx.aln"))
+         (ptx (cons "rt_cuda_hopper_soc_ptx.c" emitters))
+         (cli (cat (p10-shader-cli) " --out-dir \"$d\" --only "))
+         (shaders (list (cat cli "metal-msl") (cat cli "vulkan-spirv") "rt_metal_msl_gen.h" "rt_vulkan_spirv_gen.h")))
+    (if (equal mk "")
+      (record-optional-skip st "ml-runtime build plans: make not found")
+      (let* ((s1 (p10-runtime-plan st tmp mk "Darwin ml-runtime: Metal and Vulkan without CUDA PTX"
+                   (list "DARWIN_HOST=1") shaders (cons "pack-ptx.aln" ptx)))
+             (s2 (p10-runtime-plan s1 tmp mk "Darwin ml-runtime: packing alone does not enable PTX generation"
+                   (list "DARWIN_HOST=1" "ML_RT_PACK_PTX=1") (list "pack-ptx.aln") emitters))
+             (s3 (p10-runtime-plan s2 tmp mk "Darwin ml-runtime: explicit CUDA and Hopper PTX opt-in"
+                   (list "DARWIN_HOST=1" "ML_GEN_PTX=1" "ML_HSOC_GEN_PTX=1") ptx nil)))
+        (p10-runtime-plan s3 tmp mk "Non-Darwin ml-runtime: packed CUDA and Hopper PTX by default"
+          (list "DARWIN_HOST=") (cons "pack-ptx.aln" ptx) nil)))))
+
 ;; Modules the shader CLI may reach; the CUDA PTX emitter graph exhausts memory when compiled to an arm64 macOS object.
 (def- p10-shader-modules () -> (list str)
   (list "emit_shaders_cli" "emit_ml_ptx_path" "emit_metal_msl" "emit_vulkan_spirv" "emit_vulkan_spirv_core" "sh" "str"))
@@ -628,7 +657,7 @@
                (fx= (len bad) 0) (cat "foreign import " bad))))
     (if (fx> (len bad) 0)
       s0
-      (let* ((s1 (p10-test-c-builds s0 ccs tmp))
+      (let* ((s1 (p10-test-c-builds (p10-runtime-plans s0 tmp) ccs tmp))
              (s2 (p10-test-vulkan s1 ccs tmp))
              (s3 (p10-test-android s2 tmp cc)))
         (p10-test-darwin s3 tmp)))))
