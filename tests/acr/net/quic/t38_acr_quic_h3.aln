@@ -644,13 +644,17 @@
 (def- trailers-rejected ((base (list (pair str str))) (trailers (list (pair str str)))) -> bool
   (or (null trailers) (and (not (req-ok base (list (hdrs (list (car trailers)))))) (trailers-rejected base (cdr trailers)))))
 
+;; n empty DATA and n empty extension frames, prepended to acc.
+(def- empty-frames ((n i64) (acc (list h3/H3Frame))) -> (list h3/H3Frame)
+  (if (fx<= n 0) acc (empty-frames (fx- n 1) (cons (h3/H3Data "") (cons (h3/H3Unknown 33 "") acc)))))
+
 ;; Request/response message validation (RFC 9114 Section 4): pseudo-headers, case, control bytes,
 ;; content-length, frame order, trailers and interim responses.
 (def- test-h3-messages () -> i64
   (let* ((base (list (cons ":method" "POST") (cons ":scheme" "https") (cons ":authority" "a.test") (cons ":path" "/p")))
          (st200 (list (cons ":status" "200")))
          (ok (h3/h3-parse-request (msg-wire (append base (list (cons "x-a" "1") (cons "content-length" "5")))
-                                    (list (h3/H3Unknown 33 "skip") (h3/H3Data "ab") (h3/H3Data "cde")
+                                    (list (h3/H3Unknown 33 "skip") (h3/H3Unknown 1000000 "skip") (h3/H3Data "ab") (h3/H3Data "cde")
                                           (hdrs (list (cons "x-trailer" "t")))))))
          (resp (h3/h3-parse-response (cat (msg-wire (list (cons ":status" "103") (cons "link" "</x>")) nil)
                                          (msg-wire (list (cons ":status" "200") (cons "content-length" "2")) (list (h3/H3Data "hi"))))
@@ -686,6 +690,8 @@
       (and (req-ok (list (cons ":method" "CONNECT") (cons ":authority" "a:443")) nil)
            (not (req-ok (list (cons ":method" "CONNECT") (cons ":authority" "a:443") (cons ":path" "/")) nil))
            (not (req-ok (list (cons ":method" "CONNECT")) nil))))
+    (check "h3 request with 8192 empty frames accepted" (req-ok base (empty-frames 4096 nil)))
+    (check "h3 request with 8193 empty frames refused" (not (req-ok base (cons (h3/H3Data "") (empty-frames 4096 nil)))))
     (check "h3 connection-specific headers"
       (and (extras-rejected base (list (cons "connection" "close") (cons "keep-alive" "5") (cons "proxy-connection" "x")
                                        (cons "transfer-encoding" "chunked") (cons "upgrade" "h2c") (cons "te" "gzip")))
@@ -714,7 +720,7 @@
       (and (not (interim-ok (list (cons ":status" "103") (cons "content-length" "0")) st200))
            (not (interim-ok (list (cons ":status" "100") (cons "transfer-encoding" "chunked")) st200))
            (interim-ok (list (cons ":status" "100")) (list (cons ":status" "200") (cons "content-length" "0")))))
-    33))
+    35))
 
 ;; Varint encoding of v (empty when out of range).
 (def- vlq-bytes ((v i64)) -> str
