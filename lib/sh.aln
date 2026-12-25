@@ -9,7 +9,7 @@
           exists-p file-p dir-p exec-p symlink-p file-size
           files-equal-p read-file-or write-atomic
           mkdir-p rm-rf rm-rf-allowed-p safe-scratch-dir-p resolve-scratch-dir cp-file copy-tree chmod hardlink
-          mktemp-dir mktemp-file with-temp-dir
+          mktemp-dir mktemp-file with-temp-dir with-temp-dir-in
           sys-which which nproc find-qemu-aarch64 find-lean safe-exe-p find-gnu-time rand-hex
           norm-rc exec-cmd exec-env exec-in-dir exec-timeout
           exec-timed exec-timed-rss exec-ulimit-v run-parallel)
@@ -1192,11 +1192,11 @@
              (not (null st))
              (fx= (fxand (nth 2 st) 61440) 16384)))))
 
-  ;; Create a private temp dir, run (funcall thunk dir) under xa-try (propagating thunk's effects without !dyn), then
+  ;; Create a private temp dir in parent ("" means $TMPDIR or /tmp), run (funcall thunk dir) under xa-try (propagating thunk's effects without !dyn), then
   ;; remove it (verifying it is still a real non-symlink dir before chmod/rm so locked subdirectories cannot block
   ;; removal and a symlink swap cannot escape) and raise if it survives.
-  (def (with-temp-dir a !e) ((prefix (? str)) (thunk (fn (str) a !e))) -> a (!fs-ro !exec !try !e)
-    (let ((dir (mktemp-dir-core "" prefix)))
+  (def (with-temp-dir-in a !e) ((parent str) (prefix (? str)) (thunk (fn (str) a !e))) -> a (!fs-ro !exec !try !e)
+    (let ((dir (mktemp-dir-core parent prefix)))
       (if (null dir)
         (error "with-temp-dir: failed to create temporary directory")
         (let* ((tdir (if (stringp dir) dir ""))
@@ -1212,6 +1212,10 @@
              (error (if left (cat (str (at tr 1)) " (and with-temp-dir failed to remove " tdir ")") (at tr 1))))
             (left (error (cat "with-temp-dir: failed to remove temporary directory " tdir)))
             (t (at tr 1)))))))
+
+  ;; with-temp-dir-in under $TMPDIR or /tmp.
+  (def (with-temp-dir a !e) ((prefix (? str)) (thunk (fn (str) a !e))) -> a (!fs-ro !exec !try !e)
+    (with-temp-dir-in "" prefix thunk))
 
   ;; Host & Tool Discovery
 

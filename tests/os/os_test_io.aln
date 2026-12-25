@@ -1,7 +1,7 @@
 ;;; Shared process, filesystem and verdict-printing helpers for AlienOS tests (strict-types clean).
 (module os_test_io
   (export all-files-p as-obj chk concat-files emit-and-verify-pair ext-tpm-sim-present-p find-qemu-user read-all
-          rm-state run-ok slurp write-fakes)
+          rm-state run-ok slurp with-kvm-work-dir write-fakes)
   (import sh :as sh)
 
   ;; True when every name exists as a regular file under dir.
@@ -91,4 +91,9 @@
       (let ((p (cat dir "/fake-verify-" (str idx))))
         (write-file p (cat "#!/bin/sh\n" (car bodies) "\n"))
         (sh/chmod "755" p)
-        (cons p (write-fakes dir (cdr bodies) (fx+ idx 1)))))))
+        (cons p (write-fakes dir (cdr bodies) (fx+ idx 1))))))
+
+  ;; sh/with-temp-dir under /dev/shm when that is writable, else under $TMPDIR or /tmp.
+  ;; vTPM commits fsync here; on a shared disk one can outlast the guest's 1 s runtime command budget and freeze its store.
+  (def (with-kvm-work-dir !e) ((prefix str) (thunk (fn (str) i64 !e))) -> i64 (!fs-ro !exec !try !e)
+    (sh/with-temp-dir-in (if (fx= (at (sh/exec-cmd (list "test" "-w" "/dev/shm") "") 0) 0) "/dev/shm" "") prefix thunk)))

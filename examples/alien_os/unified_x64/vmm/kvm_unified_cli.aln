@@ -14,7 +14,7 @@
           UniCfg-udp-peer-port UniCfg-net-peer-silent UniCfg-inject-net-tx-hold
           UniCfg-tpm-file UniCfg-has-tpm-file UniCfg-tpm-seed-raw UniCfg-has-tpm-seed
           UniCfg-inject-tpm-timeout UniCfg-inject-tpm-tamper UniCfg-inject-tpm-dirsync-fail
-          UniCfg-inject-tpm-stall-ms UniCfg-afs-sector-model UniCfg-inp-evs
+          UniCfg-inject-tpm-stall-ms UniCfg-inject-tpm-sync-stall-ms UniCfg-afs-sector-model UniCfg-inp-evs
           capstone-test-id parse-unified-args print-usage)
 
   ;; Validated configuration parsed from kvm_unified argv.
@@ -38,7 +38,7 @@
     (tpm-file str) (has-tpm-file bool)
     (tpm-seed-raw str) (has-tpm-seed bool)
     (inject-tpm-timeout bool) (inject-tpm-tamper bool)
-    (inject-tpm-dirsync-fail bool) (inject-tpm-stall-ms i64)
+    (inject-tpm-dirsync-fail bool) (inject-tpm-stall-ms i64) (inject-tpm-sync-stall-ms i64)
     (afs-sector-model bool) (inp-evs (list (vec i64))))
 
   ;; Print strict CLI usage synopsis to stderr (matching kvm_unified exit 2 contract).
@@ -52,7 +52,7 @@
            "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n"
            "       [--inject-gpu-stall-ms MS] [--inject-inp-overflow]\n"
            "       [--tpm-file PATH] [--tpm-seed HEX64] [--inject-tpm-timeout] [--inject-tpm-tamper]\n"
-           "       [--inject-tpm-dirsync-fail] [--inject-tpm-stall-ms MS] [--afs-sector-model]"))
+           "       [--inject-tpm-dirsync-fail] [--inject-tpm-stall-ms MS] [--inject-tpm-sync-stall-ms MS] [--afs-sector-model]"))
     t)
 
   ;; Map a named Capstone test mode to its numeric boot_info_cap test_mode ID, or 0 if unknown.
@@ -81,13 +81,13 @@
   (def- bad-cfg () -> UniCfg
     (make-UniCfg nil "" 1 -1 -1 -1 -1 "" nil nil "" nil "" nil 120 nil 0 nil nil "" nil
                  "/dev/kvm" nil "" nil "" nil 0 0 nil 0 -1 0 nil nil "" 0 nil nil "" nil
-                 "" nil nil nil nil 0 nil nil))
+                 "" nil nil nil nil 0 0 nil nil))
 
   ;; Construct a default UniCfg before parsing flags.
   (def- default-cfg () -> UniCfg
     (make-UniCfg t "" 1 -1 -1 -1 -1 "" nil nil "" nil "" nil 120 nil 0 nil nil "" nil
                  "/dev/kvm" nil "" nil "" nil 0 0 nil 0 -1 0 nil nil "" 0 nil nil "" nil
-                 "" nil nil nil nil 0 nil nil))
+                 "" nil nil nil nil 0 0 nil nil))
 
   ;; Reject empty paths, PATH_MAX overflows (>= 4096 bytes), or option-like values starting with "--".
   (def- valid-path-p ((s str)) -> bool
@@ -241,14 +241,14 @@
        (if (UniCfg-afs-sector-model c) nil (UniCfg-with-afs-sector-model c t)))
       (t nil)))
 
-  ;; Map a value-taking option name to its dedup slot index (0..20, slot 8 = repeatable --input-event), or -1.
+  ;; Map a value-taking option name to its dedup slot index (0..21, slot 8 = repeatable --input-event), or -1.
   (def- val-slot ((a str)) -> i64
     (let ((tbl (map "--kernel" 0 "--cpus" 1 "--disk" 2 "--script" 3 "--script-text" 4
                     "--timeout" 5 "--blk-delay-ms" 6 "--scanout-ppm" 7 "--input-event" 8
                     "--input-delay-ms" 9 "--tab-delay-ms" 10 "--pin" 11 "--kvm-dev" 12
                     "--floor-file" 13 "--capstone-test" 14 "--inject-blk-stall-ms" 15
                     "--inject-gpu-stall-ms" 16 "--net-udp-peer" 17 "--tpm-file" 18
-                    "--tpm-seed" 19 "--inject-tpm-stall-ms" 20)))
+                    "--tpm-seed" 19 "--inject-tpm-stall-ms" 20 "--inject-tpm-sync-stall-ms" 21)))
       (get-or tbl a -1)))
 
   ;; Apply slots 0..10 (core VMM + serial + input options) to UniCfg, returning nil on invalid value.
@@ -270,7 +270,7 @@
       ((fx= slot 10) (let ((n (parse-u64-range v 0 5000))) (if (fx< n 0) nil (UniCfg-with-tab-delay-ms c n))))
       (t nil)))
 
-  ;; Apply slots 11..20 (pinning, KVM dev, Capstone, UDP peer, vTPM options) to UniCfg.
+  ;; Apply slots 11..21 (pinning, KVM dev, Capstone, UDP peer, vTPM options) to UniCfg.
   (def- apply-val-hi ((slot i64) (v str) (c UniCfg) (cpu-max i64)) -> (? UniCfg)
     (cond
       ((fx= slot 11)
@@ -293,6 +293,7 @@
       ((fx= slot 18) (if (valid-path-p v) (UniCfg-with-has-tpm-file (UniCfg-with-tpm-file c v) t) nil))
       ((fx= slot 19) (UniCfg-with-has-tpm-seed (UniCfg-with-tpm-seed-raw c v) t))
       ((fx= slot 20) (let ((n (parse-u64-range v 0 5000))) (if (fx< n 0) nil (UniCfg-with-inject-tpm-stall-ms c n))))
+      ((fx= slot 21) (let ((n (parse-u64-range v 0 30000))) (if (fx< n 0) nil (UniCfg-with-inject-tpm-sync-stall-ms c n))))
       (t nil)))
 
   ;; Test whether bit slot is set in seen bitmask.
@@ -310,7 +311,7 @@
                  (bit-set-p seen 17) (UniCfg-net-peer-silent c) (UniCfg-inject-net-tx-hold c)
                  (bit-set-p seen 18) (bit-set-p seen 19) (UniCfg-inject-tpm-timeout c)
                  (UniCfg-inject-tpm-tamper c) (UniCfg-inject-tpm-dirsync-fail c)
-                 (bit-set-p seen 20))))
+                 (bit-set-p seen 20) (bit-set-p seen 21))))
       (cond
         ((or (not (bit-set-p seen 0))
              (and (bit-set-p seen 3) (bit-set-p seen 4))

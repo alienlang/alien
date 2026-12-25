@@ -9,7 +9,7 @@
     DiskRes make-DiskRes DiskRes-ok DiskRes-fd DiskRes-sectors
     get-errno errno-str read-cstr
     read-reg-file free-buf open-dir-lock open-disk host-getrandom
-    host-atomic-write host-close host-write-all host-recv host-send host-eventfd host-socketpair
+    host-atomic-write host-stall-ms host-close host-write-all host-recv host-send host-eventfd host-socketpair
     wait-or-stop)
 
   (import kvm_unified_vmm_exec :as vexec)
@@ -197,6 +197,10 @@
             ((and (fx>= dir-fd 0) (or (not (fx= inj 0)) (not (fx= (c-fsync dir-fd) 0))))
              -2)
             (t 0))))))
+
+  ;; Block the calling thread for ms milliseconds (test-only slow-persistence injection).
+  (def host-stall-ms ((ms i64)) -> i64 !ffi
+    (c-poll 0 0 ms))
 
   ;; Non-blocking datagram receive on host VirtIO-Net socketpair fd (MSG_DONTWAIT=64).
   (def host-recv ((fd i64) (buf int) (cap i64)) -> i64 !ffi

@@ -14,6 +14,7 @@
 (import os_kvm_test_helpers :only (report kvm-available-p))
 (import os_test_util :only (all-subs-p any-sub-p has-sub tally))
 (import os_test_check :only (make-blank-r3-disk))
+(import os_test_io :only (with-kvm-work-dir))
 
 ;; Remove stale TPM state files before a fresh test.
 (def- rm-tpm ((path str)) -> bool (!fs !exec)
@@ -44,6 +45,7 @@
          (r6 (run-vmm work (list "--kernel" k "--inject-tpm-tamper")))
          (r7 (run-vmm work (list "--kernel" k "--inject-tpm-dirsync-fail")))
          (r8 (run-vmm work (list "--kernel" k "--inject-tpm-stall-ms" "50")))
+         (r8b (run-vmm work (list "--kernel" k "--inject-tpm-sync-stall-ms" "50")))
          (r9 (run-vmm work (list "--kernel" k "--capstone" "--tpm-file" tf "--tpm-file" tf)))
          (r10 (run-vmm work (list "--kernel" k "--disk" (cat work "/cap.img") "--capstone"
                                   "--tpm-file" sym-tf "--tpm-seed" seed "--timeout" "10"))))
@@ -56,6 +58,7 @@
       (report (fx= (at r6 0) 2) "cli_tamper_no_capstone" (why r6))
       (report (fx= (at r7 0) 2) "cli_dirsync_no_capstone" (why r7))
       (report (fx= (at r8 0) 2) "cli_stall_no_capstone" (why r8))
+      (report (fx= (at r8b 0) 2) "cli_sync_stall_no_capstone" (why r8b))
       (report (fx= (at r9 0) 2) "cli_dup_tpm_file" (why r9))
       (report (not (fx= (at r10 0) 0)) "cli_tpm_file_symlink_nofollow" (why r10)))))
 
@@ -203,6 +206,21 @@
          (crc (bytes-crc32c hdr 0 8)))
     (progn (write-file path (cat hdr (le32-bytes crc))) t)))
 
+;; Link os_crb_budget_probe.aln against the production TPM leaf object and require both command budgets to be exact.
+(def- check-crb-budget ((work str)) -> sym (!fs-ro !io !exec)
+  (if (not (tool-exists-p "cc"))
+    (progn (print "[SKIP] v21_crb_command_budget_exact: cc not found") 'skip)
+    (let* ((obj (cat work "/crb_budget.o")) (bin (cat work "/crb_budget"))
+           (a (sh/exec-timeout 120 nil (list "build/alien" "--strict-types" "--out-obj" obj
+                                             "--file" "tests/os/capstone/os_crb_budget_probe.aln") ""))
+           (c (if (fx= (at a 0) 0)
+                (sh/exec-timeout 60 nil (list (sh/which "cc") obj (cat work "/capstone-tpm-leaves.o") "-o" bin
+                                              "-lm" "-lpthread" "-ldl") "")
+                a))
+           (r (if (fx= (at c 0) 0) (sh/exec-timeout 30 nil (list bin) "") c)))
+      (report (and (fx= (at r 0) 0) (has-sub (at r 1) "CRB_BUDGET_OK ops=5"))
+              "v21_crb_command_budget_exact" (cat (at r 1) (why r))))))
+
 ;; Return the first leaked fixture needle found in Region-3 raw bytes, or "" when clean.
 (def- scan-r3-plaintext ((r3 str) (needles (list str))) -> str
   (cond
@@ -260,7 +278,7 @@
          (_ (rm-tpm tf-to))
          (r-to (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
                                    "--tpm-file" tf-to "--tpm-seed" seed "--inject-tpm-timeout"
-                                   "--cpus" "2" "--timeout" "15" "--script-text" "x")))
+                                   "--cpus" "2" "--timeout" "45" "--script-text" "x")))
          (o-to (at r-to 1))
          ;; 7. NEG-10a --inject-tpm-tamper halts before init
          (tf-tm (cat work "/tpm_tm.state"))
@@ -276,6 +294,22 @@
                                    "--tpm-file" tf-ds "--tpm-seed" seed "--inject-tpm-dirsync-fail"
                                    "--cpus" "2" "--timeout" "15" "--script-text" "x")))
          (o-ds (at r-ds 1))
+         ;; 8b. First NV commit stalled 1.5 s (cold filesystem fsync): provisioning must wait it out and complete
+         (tf-sl (cat work "/tpm_slow_sync.state"))
+         (img-sl (cat work "/cap_v21_slow.img"))
+         (_ (make-blank-r3-disk img img-sl))
+         (_ (rm-tpm tf-sl))
+         (r-sl (run-vmm work (list "--kernel" k-rel "--disk" img-sl "--capstone"
+                                   "--tpm-file" tf-sl "--tpm-seed" seed "--inject-tpm-sync-stall-ms" "1500"
+                                   "--cpus" "2" "--timeout" "45" "--script-text" "x")))
+         (o-sl (at r-sl 1))
+         ;; 8c. First NV commit hung 12 s (past the 10 s Stage-1 budget) must still halt before init
+         (tf-hg (cat work "/tpm_hung_sync.state"))
+         (_ (rm-tpm tf-hg))
+         (r-hg (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
+                                   "--tpm-file" tf-hg "--tpm-seed" seed "--inject-tpm-sync-stall-ms" "12000"
+                                   "--cpus" "2" "--timeout" "45" "--script-text" "x")))
+         (o-hg (at r-hg 1))
          ;; 9. NEG-10a original PCR 12 closure, PCR 13 measurement, and S6 lattice enforcement
          (tf-p12 (cat work "/tpm_pcr12.state"))
          (_ (rm-tpm tf-p12))
@@ -323,6 +357,13 @@
       (report (and (has-sub o-ds "ERR_TPM_FAULT")
                    (not (has-sub o-ds "CAPSTONE_STAGE1_OK")))
               "v21_neg10a_inject_dirsync_fail" o-ds)
+      (report (and (fx= (at r-sl 0) 0)
+                   (all-subs-p o-sl '("CAPSTONE_V21_TPM_OK" "provisioned=1" "CAPSTONE_STAGE1_OK")))
+              "v21_slow_first_sync_provisions" o-sl)
+      (report (and (fx= (at r-hg 0) 1) (has-sub (at r-hg 2) "guest reported failure (exit 1;")
+                   (has-sub o-hg "CAPSTONE_BOOT_ERR err=ERR_TPM_FAULT reason=provision")
+                   (not (has-sub o-hg "CAPSTONE_STAGE1_OK")))
+              "v21_neg10a_hung_first_sync_fails_closed" o-hg)
       (report (has-sub o-p12 "V21_W1_TEST_PASS neg10a_pcr12")
               "v21_neg10a_pcr12_live" o-p12)
       (report (has-sub o-p13 "V21_W1_TEST_PASS neg10a_pcr13")
@@ -830,21 +871,6 @@
                        " empty=" (if ok-empty "ok" "FAIL")
                        " clean=" (if ok-clean "ok" "FAIL"))))))))
 
-;; Run a positive PQ KVM boot, retrying once on transient host-load ERR_TPM_FAULT reason=provision.
-;; Never invoked for security-negative NEG-13 assertions; fails hard if the retry fails.
-(def- run-vmm-pq-pos ((work str) (args (list str)) (label str) (tf str) (raw-img str) (enc-img str))
-  -> (vec any) (!fs !fs-ro !io !exec)
-  (let* ((r1 (run-vmm work args))
-         (o1 (at r1 1)))
-    (if (and (not (fx= (at r1 0) 0))
-             (has-sub o1 "CAPSTONE_BOOT_ERR err=ERR_TPM_FAULT reason=provision"))
-      (progn
-        (print (cat "[RETRY-LOAD] " label ": transient ERR_TPM_FAULT reason=provision; resetting state and retrying once"))
-        (if (fx> (len enc-img) 0) (make-blank-r3-disk raw-img enc-img))
-        (rm-tpm tf)
-        (run-vmm work args))
-      r1)))
-
 ;; Run positive CAPSTONE_PQ_STAGE1=1 S0->S6 provisioning, cold S6 reboot, PCR-13 readback, and full NEG-13 matrix.
 (def- check-kvm-v21-pq-neg13 ((work str)) -> (list sym) (!fs !fs-ro !io !exec)
   (let* ((k-pq (cat work "/unified_pq.elf"))
@@ -868,11 +894,10 @@
              (_ (rm-tpm tf))
              (_ (rm-tpm tf-p13))
              (_ (rm-tpm tf-mix))
-             (r1 (run-vmm-pq-pos work
+             (r1 (run-vmm work
                    (list "--kernel" k-pq "--disk" img-pos "--capstone"
                          "--tpm-file" tf "--tpm-seed" seed
-                         "--cpus" "2" "--timeout" "45" "--script-text" "x")
-                   "pq_pos_first_boot_s0_to_s6" tf img-pos-raw img-pos))
+                         "--cpus" "2" "--timeout" "45" "--script-text" "x")))
              (o1 (at r1 1))
              (ok1 (and (fx= (at r1 0) 0)
                        (has-sub o1 "CAPSTONE_V21_TPM_OK") (has-sub o1 "provisioned=1")
@@ -888,12 +913,11 @@
                        (has-sub o2 "CAPSTONE_STAGE1_OK svn=1 floor=1")
                        (has-sub o2 "CAP_PQ1_VERIFIED cyc=") (has-sub o2 "sigs=1") (has-sub o2 "pcr13_pq=1")
                        (has-sub o2 "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=1")))
-             (rp13 (run-vmm-pq-pos work
+             (rp13 (run-vmm work
                      (list "--kernel" k-pq-tst "--disk" img-p13 "--capstone"
                            "--capstone-test" "neg10a_pcr13"
                            "--tpm-file" tf-p13 "--tpm-seed" seed
-                           "--cpus" "2" "--timeout" "30" "--script-text" "x")
-                     "pq_pos_pcr13_active_1" tf-p13 "" ""))
+                           "--cpus" "2" "--timeout" "30" "--script-text" "x")))
              (op13 (at rp13 1))
              (s-bad-sig (run-pq-neg-case work tf "bad_sig_flip" "ERR_SIG" "ed25519" "pq_neg13_bad_ed25519_sig"))
              (s-bad-pq (run-pq-neg-case work tf "bad_pq_sig" "ERR_PQ_SIG" "mldsa65" "pq_neg13_bad_mldsa65_sig"))
@@ -911,11 +935,10 @@
                           (has-sub o-svn "CAPSTONE_STAGE1_OK svn=1 floor=1")
                           (has-sub o-svn "CAP_PQ1_VERIFIED cyc=") (has-sub o-svn "pcr13_pq=1")))
              ;; Mixed-role (valid release + valid platform key) MUST pass with CAPSTONE_PQ_STAGE1=1.
-             (r-mix (run-vmm-pq-pos work
+             (r-mix (run-vmm work
                       (list "--kernel" k-pq "--disk" img-mix "--capstone"
                             "--tpm-file" tf-mix "--tpm-seed" seed
-                            "--cpus" "2" "--timeout" "45" "--script-text" "x")
-                      "pq_pos_mixed_role" tf-mix img-mix-raw img-mix))
+                            "--cpus" "2" "--timeout" "45" "--script-text" "x")))
              (o-mix (at r-mix 1))
              (ok-mix (and (fx= (at r-mix 0) 0)
                           (has-sub o-mix "CAPSTONE_STAGE1_OK svn=1")
@@ -931,20 +954,16 @@
           (report ok-mix "pq_pos_mixed_role" (if ok-mix "" o-mix))
           s-link)))))
 
-;; Return the first non-flag argument as WORKDIR, or the default temp directory.
+;; Return the first non-flag argument as WORKDIR, or "" for a private temporary one.
 (def- find-work ((args (list str))) -> str
   (cond
-    ((null args) "/tmp/v21_w1_test_work")
+    ((null args) "")
     ((or (equal (car args) "--require-kvm") (equal (car args) "--pq")) (find-work (cdr args)))
     (t (car args))))
 
-;; Entrypoint: parse [--pq] [--require-kvm] [WORKDIR], build, run gates, and exit 0 iff 0 fails.
-(def xa-cli-main () -> i64 (!fs !io !exec)
-  (let* ((args (cdr (sys-argv)))
-         (req-kvm (not (null (member "--require-kvm" args))))
-         (pq-only (not (null (member "--pq" args))))
-         (work (find-work args))
-         (_ (sh/exec-timeout 10 nil (list "mkdir" "-p" work) ""))
+;; Build into work, run the gates (only the PQ ones when pq-only), and return 0 iff 0 fail.
+(def- run-suite ((work str) (req-kvm bool) (pq-only bool)) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((_ (sh/exec-timeout 10 nil (list "mkdir" "-p" work) ""))
          (has-kvm (kvm-available-p)))
     (if (and req-kvm (not has-kvm))
       (progn (print "[FAIL] preflight: /dev/kvm required but unavailable") 1)
@@ -977,7 +996,7 @@
                  (pk-r (pack-w1-variant work (cat work "/cap.img") (cat work "/unified.elf") "1" "normal"))
                  (st2 (report (fx= (at pk-r 0) 0) "pack_capstone_disk" (why pk-r)))
                  (sts-cli (check-cli work))
-                 (sts-wire (check-wire-parity))
+                 (sts-wire (cons (check-crb-budget work) (check-wire-parity)))
                  (sts-pack-aosk (check-pack-aosk-verify work))
                  (sts-kvm (if has-kvm
                             (check-kvm-v21 work)
@@ -1006,3 +1025,13 @@
               (print (cat "CAPSTONE-V21 SUMMARY: pass=" (str npass)
                           " fail=" (str nfail) " skip=" (str nskip)))
               (if (fx= nfail 0) 0 1))))))))
+
+;; Entrypoint: parse [--pq] [--require-kvm] [WORKDIR], then run the suite in WORKDIR or a private temporary directory.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-kvm (not (null (member "--require-kvm" args))))
+         (pq-only (not (null (member "--pq" args))))
+         (work (find-work args)))
+    (if (equal work "")
+      (with-kvm-work-dir "alien_os_capstone_v21" (lambda ((d str)) (run-suite d req-kvm pq-only)))
+      (run-suite work req-kvm pq-only))))

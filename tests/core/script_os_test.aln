@@ -456,8 +456,17 @@
          (_csw2 (sh/chmod "700" swap-decoy))
          (_rmsw (sh/rm-rf swap-box))
          (a39 (check-true "with-temp-dir refuses symlink-swapped dir without chmod/rm escaping to target"
-                          swap-ok a38)))
-    a39))
+                          swap-ok a38))
+         (in-box (sh/mktemp-dir "w1b-in"))
+         (in-dir (sh/with-temp-dir-in in-box "w1b-wtdi" (lambda (d) (write-file (sh/path-join d "f") "x") d)))
+         (in-bad (xa-try (lambda () (sh/with-temp-dir-in (sh/path-join in-box "missing") "w1b-wtdi" (lambda (d) d)))))
+         (in-left (sh/exists-p in-dir))
+         (_rmin (sh/rm-rf in-box))
+         (a40 (check-true "with-temp-dir-in uses parent, cleans up, and fails on a missing parent"
+                          (and (fx= (string-find in-dir (cat in-box "/w1b-wtdi.") 0) 0) (not in-left)
+                               (not (eq (at in-bad 0) 'ok)))
+                          a39)))
+    a40))
 
 ;; Exercise host/tool discovery, PATH/HOME safety guards, and bounded zero-fork rand-hex in sh.
 (def test-sh-discovery (acc) (!io !fs !exec !try)

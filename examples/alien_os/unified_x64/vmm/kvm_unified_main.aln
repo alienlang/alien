@@ -41,7 +41,8 @@
 
 ;; Host vTPM persistence handles and eventfd owned by the main thread.
 (struct VtpmHost (ok bool) (present bool) (dev (? tpmst/TpmDev))
-  (path str) (tmp-path str) (lock-fd i64) (dir-fd i64) (evt-fd i64) (inj-dirsync i64))
+  (path str) (tmp-path str) (lock-fd i64) (dir-fd i64) (evt-fd i64) (inj-dirsync i64)
+  (sync-stall-ms i64))
 
 ;; Host FloorPort lock state, paths, and initial SVN.
 (struct FloorHost (ok bool) (present bool) (svn i64) (lock-fd i64) (dir-fd i64) (path str) (tmp-path str))
@@ -168,19 +169,19 @@
 ;; Open, lock, and load vTPM state if --tpm-file was specified; returns VtpmHost.
 (def- setup-vtpm ((c cli/UniCfg)) -> VtpmHost (!io !ffi)
   (if (not (cli/UniCfg-has-tpm-file c))
-    (make-VtpmHost t nil nil "" "" -1 -1 -1 0)
+    (make-VtpmHost t nil nil "" "" -1 -1 -1 0 0)
     (let* ((p (cli/UniCfg-tpm-file c))
            (tp (cat p ".tmp"))
            (lk (host/open-dir-lock (cat p ".lock") (parent-dir p))))
       (if (not (host/LockRes-ok lk))
         (progn (print-err (cat "kvm_unified: failed to init vTPM " p))
-               (make-VtpmHost nil nil nil "" "" -1 -1 -1 0))
+               (make-VtpmHost nil nil nil "" "" -1 -1 -1 0 0))
         (let ((efd (host/host-eventfd)))
           (if (fx< efd 0)
             (progn (host/host-close (host/LockRes-lock-fd lk))
                    (host/host-close (host/LockRes-dir-fd lk))
                    (print-err (cat "kvm_unified: failed to init vTPM " p))
-                   (make-VtpmHost nil nil nil "" "" -1 -1 -1 0))
+                   (make-VtpmHost nil nil nil "" "" -1 -1 -1 0 0))
             (let ((dev (tpm/tpm-init-dev p
                                          (cli/UniCfg-has-tpm-seed c)
                                          (cli/UniCfg-tpm-seed-raw c)
@@ -190,9 +191,10 @@
                        (host/host-close (host/LockRes-dir-fd lk))
                        (host/host-close efd)
                        (print-err (cat "kvm_unified: failed to init vTPM " p))
-                       (make-VtpmHost nil nil nil "" "" -1 -1 -1 0))
+                       (make-VtpmHost nil nil nil "" "" -1 -1 -1 0 0))
                 (make-VtpmHost t t dev p tp (host/LockRes-lock-fd lk) (host/LockRes-dir-fd lk) efd
-                               (if (cli/UniCfg-inject-tpm-dirsync-fail c) 1 0))))))))))
+                               (if (cli/UniCfg-inject-tpm-dirsync-fail c) 1 0)
+                               (cli/UniCfg-inject-tpm-sync-stall-ms c))))))))))
 
 ;; Castagnoli CRC32C bit loop over 1 byte.
 (def- crc32c-bits ((crc i64) (b i64)) -> i64
@@ -241,7 +243,8 @@
 ;; Execute one vTPM command and publish its response into VmmMem vtpm_bufs@3648 under vtpm mutex 4.
 (def- finish-tpm-cmd ((vh VtpmHost) (dev tpmst/TpmDev) (gen i64) (cmd str) (mem int)) -> tpmst/TpmDev !ffi
   (let* ((r (tpm/tpm-handle-request dev cmd (VtpmHost-path vh) (VtpmHost-tmp-path vh)
-                                    (VtpmHost-dir-fd vh) (VtpmHost-inj-dirsync vh)))
+                                    (VtpmHost-dir-fd vh) (VtpmHost-inj-dirsync vh)
+                                    (VtpmHost-sync-stall-ms vh)))
          (rsp (tpm/TpmReqRes-rsp r))
          (dev1 (tpm/TpmReqRes-dev r))
          (rlen (let ((n (len rsp))) (if (fx> n 3968) 0 n))))

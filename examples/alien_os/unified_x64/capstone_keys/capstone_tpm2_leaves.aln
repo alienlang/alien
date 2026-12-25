@@ -673,12 +673,15 @@
 
 ;; CRB state-machine step and unified FSM dispatcher (Wave 20C-B part 1).
 (def xa-tpm2-drv-p1-src ()
-  '(;; Checked-MMIO CRB state machine over regs[4096] + KtpmIo io[8000] (cmd@0, rsp@3968, crb[8]@7936).
+  '(;; Checked-MMIO CRB state machine over regs[4096] + KtpmIo io[8008] (cmd@0, rsp@3968, crb[8]@7936, meta@8000).
     ;; crb[0..7]: mode(0=quiesce,1=prep,2=tx)@7936 ready@7944 frozen@7952 clen@7960 to@7968 rlen@7976 ph@7984 t0@7992.
     ;; Returns >0 pause count to spin, 0 ok, or negative error (-1 / -22 / -119).
+    ;; Budget while a command is still busy: 10 s in Stage-1 (op=io[8000]&15 is 0), where a mutation waits on the
+    ;; host's fsync and a timeout aborts boot; 1 s at runtime (op 1..4), where the vCPU must not spin long and a
+    ;; timeout fails closed unless an op-1 write can settle it by authenticated TPM_H_FRESH readback.
     (def ktpm2_crb_step ((regs (slice u8 mut)) (io (slice u8 mut)) (now_ns i64)) -> i64
       (let ((_ i64 0))
-        (if (or (< (len regs) 4096) (< (len io) 8000)) (return -119))
+        (if (or (< (len regs) 4096) (< (len io) 8008)) (return -119))
         (let ((mode i64 (load-u64 io 7936)) (ph i64 (load-u64 io 7984)))
           (if (= mode 0)
             (progn
@@ -742,7 +745,7 @@
                         (set! i (+ i 1))))
                     (set! _ (call-leaf ktpm2_crb_scrub regs rlen))
                     (put-u64! io 7976 rlen) (return 0)))
-                (if (u> (- now_ns (load-u64 io 7992)) 1000000000)
+                (if (u> (- now_ns (load-u64 io 7992)) (if (= (bit-and (load-u64 io 8000) 15) 0) 10000000000 1000000000))
                   (progn (put-u64! io 7968 1) (put-u64! io 7944 0) (fence-rel) (mmio-put-u32! regs 64 2)
                          (put-u64! io 7992 now_ns) (put-u64! io 7984 22) (return 1))
                   (return 16))))

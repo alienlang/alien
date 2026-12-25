@@ -58,6 +58,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   [multi-domain](../bench/alien_os/kvm_md/README.md) and [web](../bench/alien_os/uk_web/README.md) benchmarks from
   Typed Alien-S into their regular Alien runners. The timed VMM loops and the JSON schemas are unchanged.
 
+- Fixed AlienOS Capstone first boots failing with `ERR_TPM_FAULT reason=provision` on busy hosts: Stage 1 now waits 10 s, not 1 s, for the host to sync each virtual TPM commit. Hung, tampered and failed-sync TPMs still halt before `init`. The KVM suites now keep TPM state in `/dev/shm`.
 - Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.
 
 - Fixed Chrome boxing wide [AudioWorklet](audio-dsp.md) ring cursors and sample positions during successive shared-memory swaps.
