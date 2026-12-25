@@ -1,0 +1,425 @@
+#!/usr/bin/env alien-run
+;;; Run from the repository root. Only measured children and probes inherit wider caps.
+(import mc_host :as host)
+(import mc_tests :as tests)
+(import crypto :as crypto)
+(import json :as j)
+(import radix_sort :as rs)
+
+;; Command line choices, independent of the machine's observed performance.
+(struct Options (rounds i64) (cpus str) (out str) (check bool))
+
+;; Each launch contributes seven batches, process instructions and main-thread allocation.
+(struct Sample (times (vec i64)) (checksum i64) (insns i64) (alloc i64))
+
+;; Width-specific summaries keep both round totals and every individual batch.
+(struct Arm (ns f64) (best i64) (insns f64) (alloc f64) (times (list i64))
+            (raw (list (vec i64))))
+
+;; Fix work per process so changing --rounds never dilutes setup in the counters.
+(def- batches () -> i64 7)
+
+;; Fixed sample budget. Complete rotations balance the arm that runs first.
+(def- sweeps () -> i64 6)
+
+;; Immutable experiment context for every subprocess in the suite.
+(struct Run (dir str) (ids (list i64)) (perf bool) (rounds i64))
+
+;; JSON policies mix numeric limits, an exact integer checksum and stall metadata.
+(struct Floor (checksum i64) (target4 f64) (target8 f64) (ratchet4 f64) (ratchet8 f64)
+              (max-insn f64) (owner str) (expiry str))
+
+;; One validated policy per workload, independent of the observed scaling.
+(type Floors (map str Floor))
+
+;; Central dispatch order also identifies the operation requested from each worker.
+(def- names () -> (list str)
+  (list "par_pmap_compute" "par_pmap_vec_compute" "par_pmap_vec_large_ret"
+        "par_let_flat_8" "par_let_nested_4x2" "par_pfold" "dw_q1" "dw_q2" "dw_q3" "dw_q4"
+        "parquet_par_read" "db_multi_shard" "acr_worker_throughput"))
+
+;; Require at least seven samples, including for non-gating exploratory runs.
+(def- options ((args (list str)) (n i64) (cpus str) (out str) (check bool)) -> Options
+  (cond
+    ((null args)
+     (if (or (fx< n 7) (fx> n 101)) (error "--rounds must be 7..101")
+       (make-options n cpus out check)))
+    ((host/same (car args) "--check-floors") (options (cdr args) n cpus out t))
+    ((not (member (car args) (list "--cpus" "--rounds" "--out-json")))
+     (error (cat "unknown option: " (car args))))
+    ((or (null (cdr args)) (fx= (len (cadr args)) 0) (string-eq-at (cadr args) 0 "-"))
+     (error (cat "missing option value: " (car args))))
+    ((host/same (car args) "--cpus") (options (cddr args) n (cadr args) out check))
+    ((host/same (car args) "--rounds")
+     (options (cddr args) (host/uint (cadr args)) cpus out check))
+    (t (options (cddr args) n cpus (cadr args) check))))
+
+;; Ordered comparison also rejects NaN in either operand.
+(def- at-most ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+;; Validate numeric limits before launching expensive builds or timed children.
+(def- (limit v) ((m (map str v)) (key str)) -> f64
+  (let ((x (get m key)))
+    (if (and (f64p x) (f64< 0.0 x) (f64< x 1000000.0)) x
+      (error (cat "invalid floor: " key)))))
+
+;; Only coarse compute rows have a blocking instruction budget.
+(def- compute ((name str)) -> bool
+  (member name (list "par_pmap_compute" "par_pmap_vec_compute" "par_let_flat_8"
+                     "par_let_nested_4x2" "par_pfold" "acr_worker_throughput")))
+
+;; Check the golden value, stall ownership and applicable ceilings before measurement.
+(def- (decode-floor v) ((name str) (m (map str v))) -> Floor
+  (let ((sum (j/get-int m "expected_checksum" -1)) (owner (j/get-str m "owner" ""))
+        (expiry (j/get-str m "expiry_wave" ""))
+        (t4 (limit m "target_floor_4")) (t8 (limit m "target_floor_8"))
+        (r4 (limit m "ratchet_floor_4")) (r8 (limit m "ratchet_floor_8"))
+        (ins (if (compute name) (limit m "max_insn_inflation_8") 0.0)))
+    (if (and (fx= (map-len m) (if (compute name) 8 7))
+             (fx>= sum 0) (host/same owner "alien-multicore") (host/same expiry "Wave-MC2")
+             (at-most r4 t4) (at-most r8 t8) (at-most ins 1.05))
+      (make-floor sum t4 t8 r4 r8 ins owner expiry)
+      (error (cat "inconsistent policy: " name)))))
+
+;; Require one entry per workload and narrow the heterogeneous JSON at the boundary.
+(def- (validate v) ((xs (list str)) (raw (map str (map str v))) (out Floors)) -> Floors
+  (if (null xs) out
+    (let ((name (car xs)))
+      (if (not (mapp (get raw name))) (error (cat "missing policy: " name))
+        (validate (cdr xs) raw (put out name (decode-floor name (get raw name))))))))
+
+;; Reject duplicate JSON keys as well as absent or nonnumeric entries.
+(def- policy () -> Floors !fs-ro
+  (let ((p (j/parse-unique (read-file "bench/multicore/floors.json"))))
+    (if (and (car p) (mapp (cdr p)) (fx= (map-len (cdr p)) (len (names))))
+      (validate (names) (cdr p) (map))
+      (error "invalid floors.json"))))
+
+;; Compile a native, strictly typed worker. ACR is opt-in only for the actor row.
+(def- build ((dir str) (name str) (acr bool)) -> bool !exec
+  (host/checked (append (list "build/alien" "-O2" "--strict-types" "--lib-dir" "lib")
+                  (append (if acr (list "--acr") nil)
+                    (list "--file" (cat "bench/multicore/bench_" name ".aln")
+                          "--bin" (cat dir "/" name)))))
+  t)
+
+;; Link only the process startup code around an Alien-S prctl/execve leaf.
+(def- prepare ((dir str)) -> bool !exec
+  (let ((obj (cat dir "/thp.o")) (thp (cat dir "/thp")))
+    (if (not (host/same (car (host/checked (list "uname" "-m"))) "x86_64\n"))
+      (error "requires x86-64 Linux") nil)
+    (host/checked (list "build/alien" "--alien-s" "--target" "x86-64-linux"
+                        "--allow-syscall" "-O2" "--verify-ir"
+                        "--file" "bench/multicore/thp_exec.aln" "--out-obj" obj))
+    (host/checked (list "cc" "-no-pie" "-Wl,-z,noexecstack,--defsym,main=mc_thp_exec"
+                        "-o" thp obj))
+    (build dir "primitives" nil)
+    (build dir "subsystems" nil)
+    (build dir "acr_scale" t)
+    (host/checked (list thp (cat dir "/subsystems") "--" "13" "1" (cat dir "/input.parquet")))
+    t))
+
+;; Single non-multiplexed user-space event, with locale-independent CSV fields.
+(def- perf-cmd () -> (list str) (list "/usr/bin/perf" "stat" "-x," "-e" "instructions:u" "--"))
+
+;; Missing PMU support is explicit. After a successful probe every sample must count.
+(def- have-perf () -> bool (!exec !io)
+  (let ((p (sys-exec (append (list "/usr/bin/env" "LC_ALL=C")
+                              (append (perf-cmd) (list "/usr/bin/true"))) "")))
+    (if (and (fx= (car p) 0) (fx>= (string-find (nth 2 p) ",,instructions:u," 0) 0)
+             (fx< (string-find (nth 2 p) "<not" 0) 0)) t
+      (progn (print "[SKIP] instructions:u unavailable; recording null, not zero") nil))))
+
+;; Find the requested perf event by name, not the first numeric stderr token.
+(def- instructions ((lines (list str))) -> i64
+  (if (null lines) (error "missing instructions:u")
+    (let ((v (host/fields (car lines) ",")))
+      (if (and (fx>= (len v) 3) (host/same (nth 2 v) "instructions:u")) (host/uint (car v))
+        (instructions (cdr lines))))))
+
+;; Read a complete GC counter token from the runtime epilogue.
+(def- allocation ((text str)) -> i64
+  (let* ((key "ALLOC_BYTES=") (p (string-find text key 0)))
+    (if (fx< p 0) (error (cat "missing ALIEN_GC_STATS: " text))
+      (let ((line (car (host/fields (sub text (fx+ p (len key)) (len text)) "\n"))))
+        (host/uint (car (host/fields line " ")))))))
+
+;; Set the stock runtime's actual total pool cap too. Compiler caps stay at one.
+(def- command ((cfg Run) (mode i64) (w i64) (probe bool)) -> (list str)
+  (let* ((dir (run-dir cfg)) (acr (fx= mode 12))
+         (name (cond ((fx< mode 6) "primitives") (acr "acr_scale") (t "subsystems")))
+         (prefix (list "timeout" "90" "taskset" "-c" (host/mask (run-ids cfg) w)
+                       "/usr/bin/env" "LC_ALL=C" "ALIEN_GC_STATS=1" "ALIEN_ACR_SIM_SEED=0"
+                       (cat "ALIEN_PAR_WORKERS=" (str w))
+                       (cat "ALIEN_POOL_MAX_WORKERS=" (str w))
+                       "ALIEN_ACR_DIRTY_WORKERS=2" "ALIEN_ACR_WORK_STEAL=1"
+                       (cat "ALIEN_ACR_WORKERS=" (if acr (str w) "1"))
+                       (cat dir "/thp")))
+         (args (list (cat dir "/" name) "--" (str mode) (str w)
+                     (cat dir "/input.parquet") (if probe "0" (str (batches))))))
+    (append prefix (cond (probe (append args (list (host/mask (run-ids cfg) w))))
+                         ((run-perf cfg) (append (perf-cmd) args)) (t args)))))
+
+;; Preserve only canonical positive IDs. Both schedulers must prove full participation.
+(def- participants ((cfg Run) (mode i64) (w i64)) -> str !exec
+  (let* ((out (car (host/checked (command cfg mode w t))))
+         (lines (host/fields out "\n")) (v (host/fields (car lines) " "))
+         (acr (fx= mode 12)) (prefix (if acr "acr" "pool")))
+    (if (and (fx= (len lines) 2) (fx= (len (cadr lines)) 0) (fx= (len v) 2)
+             (fx= (host/uint (car v)) (fx+ w (if acr 3 0)))
+             (fx= (len (host/fields (cadr v) ",")) w)
+             (increasing (host/fields (cadr v) ",") 0))
+      (cat ",\"" prefix "_os_threads\":" (car v) ",\"" prefix "_active_tids\":[" (cadr v) "]")
+      (error (cat "bad witness: " out)))))
+
+;; Sorted procfs IDs cannot count the same thread twice.
+(def- increasing ((xs (list str)) (prev i64)) -> bool
+  (or (null xs) (let ((id (host/uint (car xs))))
+                  (and (fx> id prev) (increasing (cdr xs) id)))))
+
+;; The static Linux pool cap counts helpers, not the calling thread (design section 2).
+(def- witness ((cfg Run) (w i64) (cores i64)) -> str !exec
+  (let* ((mask (host/mask (run-ids cfg) w)) (n (len (host/fields mask ",")))
+         (base (if (fx> n 16) 15 (fx- n 1))) (cap (if (fx< base w) base (fx- w 1))))
+    (if (fx< (fx+ cap 1) w) (error "clamped pool width")
+      (cat "    \"T" (str w) "\":{\"requested_width\":" (str w)
+           ",\"effective_cap\":" (str cap) ",\"cpu_mask\":[" mask "]"
+           ",\"host_physical_cores\":" (str cores)
+           (participants cfg 0 w) (participants cfg 12 w) "}"))))
+
+;; Refuse to attribute a different compiler or library source tree to the fetched base.
+(def- revision () -> str !exec
+  (let* ((git (list "git" "rev-parse" "--verify" "origin/main^{commit}"))
+         (sha (car (host/fields (car (host/checked git)) "\n"))))
+    (if (not (fx= (len sha) 40)) (error "expected a full Git SHA-1") nil)
+    (host/checked (list "git" "diff" "--quiet" sha "--" "src" "lib" "tools" "Makefile"))
+    sha))
+
+;; Enforce the exact record count and compare every batch, including within a process.
+(def- records ((lines (list str)) (n i64) (want i64) (acc (list i64))) -> (pair i64 (vec i64))
+  (cond
+    ((null lines) (error "missing worker output"))
+    ((fx= n 0)
+     (if (and (null (cdr lines)) (fx= (len (car lines)) 0))
+       (cons want (apply vec (reverse acc))) (error "unexpected worker output")))
+    (t (let ((v (host/fields (car lines) " ")))
+         (if (not (fx= (len v) 2)) (error "malformed worker record")
+           (let ((ns (host/uint (car v))) (sum (host/uint (cadr v))))
+             (if (and (fx> ns 0) (or (null acc) (fx= sum want)))
+               (records (cdr lines) (fx- n 1) sum (cons ns acc))
+               (error "bad timing or inconsistent batch checksum"))))))))
+
+;; Never interpret a failed subprocess or a missing counter as a zero-cost sample.
+(def- measure ((cfg Run) (mode i64) (w i64)) -> Sample !exec
+  (let* ((p (host/checked (command cfg mode w nil)))
+         (data (records (host/fields (car p) "\n") (batches) 0 nil))
+         (ins (if (run-perf cfg) (instructions (host/fields (cdr p) "\n")) 0))
+         (bytes (allocation (cdr p))))
+    (if (and (fx> bytes 0) (or (not (run-perf cfg)) (fx> ins 0)))
+      (make-sample (cdr data) (car data) ins bytes)
+      (error (cat "invalid counters: " (cdr p))))))
+
+;; A checksum failure stops publication, independently of the optional timing gates.
+(def- checked-sample ((s Sample) (mode i64) (w i64) (want i64)) -> Sample
+  (if (fx= (sample-checksum s) want) s
+    (error (cat (nth mode (names)) " checksum mismatch at T=" (str w)
+                ": " (str (sample-checksum s)) " != " (str want)))))
+
+;; Rotate starting widths across launches; check even the first against the golden value.
+(def- rounds ((cfg Run) (mode i64) (i i64) (want i64)
+              (acc (map i64 (list Sample)))) -> (map i64 (list Sample)) !exec
+  (if (fx= i (fx* (fx* 3 (sweeps)) (run-rounds cfg))) acc
+    (let* ((w (nth (fxmod (fx+ i (fx/ i 3)) 3) (list 1 4 8)))
+           (s (checked-sample (measure cfg mode w) mode w want)))
+      (rounds cfg mode (fx+ i 1) want (put acc w (cons s (get-or acc w nil)))))))
+
+;; Six consecutive launches per width preserve drift and balance start order 2/2/2.
+(def- block-ns ((xs (vec (vec i64))) (r i64) (i i64) (acc i64)) -> i64
+  (if (fx= i (fx* (sweeps) (batches))) acc
+    (let ((k (fx+ (fx* r (sweeps)) (fx/ i (batches)))) (p (fxmod i (batches))))
+      (block-ns xs r (fx+ i 1) (fx+ acc (at (at xs k) p))))))
+
+;; Every duration belongs to exactly one round. Preserve the unsorted round order in JSON.
+(def- totals ((xs (vec (vec i64))) (n i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx= i n) (reverse acc) (totals xs n (fx+ i 1) (cons (block-ns xs i 0 0) acc))))
+
+;; Sort a packed copy; never mutate the chronological data used for the report.
+(def- sorted ((xs (list i64))) -> i64-vec (rs/radix-sort-i64 (i64-vec-from-list xs)))
+
+;; Linearly interpolate rank (n - 1) * q / 4, including even-count medians.
+(def- quartile ((xs i64-vec) (q i64)) -> f64
+  (let* ((rank (fx* (fx- (i64-vec-len xs) 1) q)) (i (fx/ rank 4)) (part (fxmod rank 4))
+         (a (f64 (i64-vec-ref xs i))) (b (f64 (i64-vec-ref xs (fx+ i 1)))))
+    (f64+ a (f64* (f64- b a) (f64* 0.25 (f64 part))))))
+
+;; Restore chronological launch order and compute independent counter medians.
+(def- collect-arm ((xs (list Sample)) (raw (list (vec i64)))
+                   (insns (list i64)) (alloc (list i64))) -> Arm
+  (if (null xs)
+    (let* ((times (totals (apply vec raw) (fx/ (len raw) (sweeps)) 0 nil))
+           (ns (sorted times)))
+      (make-arm (quartile ns 2) (i64-vec-ref ns 0) (quartile (sorted insns) 2)
+                (quartile (sorted alloc) 2) times raw))
+    (let ((s (car xs)))
+      (collect-arm (cdr xs) (cons (sample-times s) raw)
+                   (cons (sample-insns s) insns) (cons (sample-alloc s) alloc)))))
+
+;; Keep the best wall time as a noise diagnostic, never as the speedup numerator.
+(def- summarize ((xs (list Sample))) -> Arm (collect-arm xs nil nil nil))
+
+;; Use full precision for all comparisons, including the dispersion cutoff.
+(def- spread ((a Arm)) -> f64 (f64/ (arm-ns a) (f64 (arm-best a))))
+
+;; Serialize unavailable PMU counts as JSON null, never as a successful zero-cost sample.
+(def- optional ((x f64)) -> str (if (f64< 0.0 x) (f64->str x) "null"))
+
+;; Flatten all launches for batch statistics without reordering the archived samples.
+(def- flatten ((xs (list (vec i64))) (p i64) (acc (list i64))) -> (list i64)
+  (cond ((null xs) acc)
+        ((fx= p (batches)) (flatten (cdr xs) 0 acc))
+        (t (flatten xs (fx+ p 1) (cons (at (car xs) p) acc)))))
+
+;; Keep batch dispersion distinct from the blocking round-level median/minimum.
+(def- batch-json ((a Arm)) -> str
+  (let* ((xs (sorted (flatten (arm-raw a) 0 nil)))
+         (lo (quartile xs 1)) (hi (quartile xs 3)))
+    (cat "{\"p25_ms\":" (f64->str (f64/ lo 1000000.0))
+         ",\"median_ms\":" (f64->str (f64/ (quartile xs 2) 1000000.0))
+         ",\"p75_ms\":" (f64->str (f64/ hi 1000000.0))
+         ",\"iqr_ratio\":" (f64->str (f64/ hi lo)) "}")))
+
+;; Retain all samples in run order so medians and minima can be recomputed.
+(def- arm-json ((a Arm)) -> str
+  (cat "{\"median_ms\":" (f64->str (f64/ (arm-ns a) 1000000.0))
+       ",\"min_ms\":" (f64->str (f64/ (f64 (arm-best a)) 1000000.0))
+       ",\"med_min\":" (f64->str (spread a)) ",\"batch\":" (batch-json a)
+       ",\"instructions\":" (optional (arm-insns a))
+       ",\"alloc_bytes\":" (f64->str (arm-alloc a))
+       ",\"samples_ns\":" (j/stringify (apply vec (arm-times a)))
+       ",\"launch_ns\":" (j/stringify (apply vec (arm-raw a))) "}"))
+
+;; Distinguish a skipped instruction check from a passing one.
+(def- run-pmu-p ((a Arm)) -> bool (f64< 0.0 (arm-insns a)))
+
+;; A definite regression takes precedence over inconclusive dispersion in either order.
+(def- combine ((a i64) (b i64)) -> i64
+  (cond ((or (fx= a 1) (fx= b 1)) 1) ((or (fx= a 2) (fx= b 2)) 2) (t 0)))
+
+;; Target misses are tracked separately from hard gates and measurement noise.
+(def- verdict ((ratchet bool) (insn-ok bool) (quiet bool)) -> i64
+  (cond ((not (and ratchet insn-ok)) 1) ((not quiet) 2) (t 0)))
+
+;; Report every target miss even when a lower regression ratchet still holds.
+(def- report ((name str) (m Floor) (data (map i64 (list Sample))))
+    -> (pair str i64) !io
+  (let* ((a (summarize (get data 1))) (b (summarize (get data 4))) (c (summarize (get data 8)))
+         (s4 (f64/ (arm-ns a) (arm-ns b))) (s8 (f64/ (arm-ns a) (arm-ns c)))
+         (ir (if (f64< 0.0 (arm-insns a)) (f64/ (arm-insns c) (arm-insns a)) 0.0))
+         (ar (f64/ (arm-alloc c) (arm-alloc a)))
+         (stall (or (f64< s4 (floor-target4 m)) (f64< s8 (floor-target8 m))))
+         (status (if stall "stall_active_wip" "target_met"))
+         (ratchet (and (at-most (floor-ratchet4 m) s4) (at-most (floor-ratchet8 m) s8)))
+         (gate (and (compute name) (run-pmu-p a)))
+         (insn-ok (or (not gate) (at-most ir (floor-max-insn m))))
+         (quiet (and (at-most (spread a) 1.08) (at-most (spread b) 1.08)
+                     (at-most (spread c) 1.08)))
+         (row (cat "    {\"workload\":" (j/quote-str name)
+                   ",\"status\":" (j/quote-str status)
+                   (if stall
+                     (cat ",\"owner\":" (j/quote-str (floor-owner m))
+                          ",\"expiry_wave\":" (j/quote-str (floor-expiry m))) "")
+                   ",\"checksum\":" (str (sample-checksum (car (get data 1))))
+                   ",\n     \"T1\":" (arm-json a) ",\n     \"T4\":" (arm-json b)
+                   ",\n     \"T8\":" (arm-json c)
+                   ",\n     \"scale_4\":" (f64->str s4) ",\"scale_8\":" (f64->str s8)
+                   ",\"insn_ratio_8\":" (optional ir)
+                   ",\"alloc_ratio_8\":" (f64->str ar)
+                   ",\"ratchet_ok\":" (if ratchet "true" "false")
+                   ",\"insn_ok\":" (if gate (if insn-ok "true" "false") "null")
+                   ",\"noise_ok\":" (if quiet "true" "false") "}")))
+    (print (cat name " " status " scale=" (f64->str s4) "/" (f64->str s8)
+                " insn=" (optional ir) " alloc=" (f64->str ar)
+                (if ratchet "" " FAIL ratchet") (if insn-ok "" " FAIL instructions")
+                (if quiet "" " FAIL med/min")))
+    (cons row (verdict ratchet insn-ok quiet))))
+
+;; Accumulate failures instead of dropping later workloads after a floor violation.
+(def- suite ((cfg Run) (xs (list str)) (floors Floors) (mode i64)
+             (rows (list str)) (code i64)) -> (pair str i64) (!exec !io)
+  (if (null xs) (cons (string-join (reverse rows) ",\n") code)
+    (let* ((m (get floors (car xs)))
+           (data (rounds cfg mode 0 (floor-checksum m) (map)))
+           (row (report (car xs) m data)))
+      (suite cfg (cdr xs) floors (fx+ mode 1) (cons (car row) rows)
+             (combine code (cdr row))))))
+
+;; Exploratory runs still record every gate result, but do not gate the caller.
+(def- exit-code ((o Options) (code i64)) -> i64 (if (options-check o) code 0))
+
+;; Write only complete, parity-checked suites, including regressions and noisy runs.
+(def- run-suite ((dir str) (o Options) (floors Floors)) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((cpus (options-cpus o))
+         (manual (if (fx= (len cpus) 0) nil (host/choose cpus)))
+         (sha (revision)) (_ (prepare dir)) (perf (have-perf))
+         (digest (crypto/sha256-hex (read-file (cat dir "/input.parquet"))))
+         (cores (host/physical-cores)) (ids (if (null manual) (host/choose "") manual))
+         (cfg (make-run dir ids perf (options-rounds o)))
+         (proof (cat (witness cfg 1 cores) ",\n" (witness cfg 4 cores) ",\n"
+                     (witness cfg 8 cores)))
+         (before (host/load)) (_ (print (cat "CPUs=" (host/mask ids 8) " load=" before)))
+         (rows (suite cfg (names) floors 0 nil 0))
+         (text (cat "{\n  \"commit_sha\":" (j/quote-str sha)
+                    ",\n  \"input_parquet_sha256\":" (j/quote-str digest)
+                    ",\n  \"witness\":{\n" proof
+                    "\n  },\n  \"rounds\":" (str (options-rounds o))
+                    ",\n  \"batches_per_round\":" (str (fx* (sweeps) (batches)))
+                    ",\n  \"cpus\":[" (host/mask ids 8) "],\n"
+                    "  \"load_before\":\"" before
+                    "\",\n  \"load_after\":\"" (host/load) "\",\n"
+                    "  \"allocation_scope\":\"main_thread_context_only\",\n"
+                    "  \"perf_available\":" (if perf "true" "false")
+                    ",\n  \"workloads\":[\n" (car rows) "\n  ]\n}\n")))
+    (if (not (write-file (options-out o) text)) (error "cannot write results") nil)
+    (exit-code o (cdr rows))))
+
+;; Synthetic launches cover three complete blocks. The first can be 10% faster.
+(def- fixture ((ns i64) (ins i64) (noisy bool) (i i64) (acc (list Sample))) -> (list Sample)
+  (if (fx= i (fx* 3 (sweeps))) acc
+    (let* ((x (if (and noisy (fx< i (sweeps))) (fx/ (fx* ns 9) 10) ns))
+           (s (make-sample (vec x x x x x x x) 1 ins 1)))
+      (fixture ns ins noisy (fx+ i 1) (cons s acc)))))
+
+;; Drive the real report and exit paths in children without executing a benchmark.
+(def- test-code ((name str) (o Options)) -> i64 !io
+  (if (not (member name (list "clean" "noise" "scaling" "instructions" "checksum")))
+    (error "unknown test case") nil)
+  (let* ((noisy (host/same name "noise")) (slow (host/same name "scaling"))
+         (heavy (host/same name "instructions")) (a (fixture 800 100 nil 0 nil))
+         (_ (checked-sample (car a) 0 1 (if (host/same name "checksum") 2 1)))
+         (b (fixture 200 100 nil 0 nil))
+         (c (fixture (if slow 200 100) (if heavy 106 100) noisy 0 nil))
+         (m (make-floor 1 3.0 5.0 3.0 5.0 1.05 "alien-multicore" "Wave-MC2"))
+         (code (cdr (report (car (names)) m (put (put (put (map) 1 a) 4 b) 8 c)))))
+    (exit-code o (cond (slow (combine 2 code)) (heavy (combine code 2))
+                       (t (combine code 0))))))
+
+;; Keep binaries and the fixture in a private temporary directory, also on error.
+(def- dispatch ((args (list str)) (test bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((o (options args 7 "" "bench/multicore/results.json" nil)) (floors (policy))
+         (dir (car (host/fields
+                     (car (host/checked
+                            (list "mktemp" "-d" "-t" "alien-multicore.XXXXXXXXXX")))
+                     "\n")))
+         (result (xa-try (lambda () -> i64
+                           (if test (tests/run dir) (run-suite dir o floors))))))
+    (host/checked (list "rm" "-rf" "--" dir))
+    (if (eq (at result 0) 'ok) (at result 1) (error (at result 1)))))
+
+;; Keep test fixtures explicitly opt-in and separate from normal option processing.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (not (null args)) (host/same (car args) "--self-test"))
+      (cond ((null (cdr args)) (dispatch nil t))
+            ((fx<= (len args) 3) (test-code (cadr args) (options (cddr args) 7 "" "" nil)))
+            (t (error "unexpected self-test arguments")))
+      (dispatch args nil))))

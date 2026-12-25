@@ -1,0 +1,157 @@
+;;; Linux topology and subprocess utilities for the multicore runner.
+(module mc_host
+  (export same fields uint checked choose mask load physical-cores)
+
+  ;; Match complete tokens, not prefixes or object identity.
+  (def same ((a str) (b str)) -> bool (and (fx= (len a) (len b)) (string-eq-at a 0 b)))
+
+  ;; Split on one literal delimiter, preserving empty fields in perf CSV and CPU lists.
+  (def- split ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
+    (let ((p (string-find s sep i)))
+      (if (fx< p 0) (reverse (cons (sub s i (len s)) acc))
+        (split s sep (fx+ p (len sep)) (cons (sub s i p) acc)))))
+
+  ;; All callers use a nonempty fixed delimiter.
+  (def fields ((s str) (sep str)) -> (list str)
+    (if (fx= (len sep) 0) (error "empty delimiter") (split s sep 0 nil)))
+
+  ;; Reject negative, fractional, malformed and overflowing counts before arithmetic.
+  (def uint ((s str)) -> i64
+    (let ((x (string-to-number s)))
+      (if (and (fixnump x) (fx>= x 0) (same s (str x))) x
+        (error (cat "bad nonnegative integer: " s)))))
+
+  ;; Capture both streams, and do not parse partial output after a failed subprocess.
+  (def checked ((cmd (list str))) -> (pair str str) !exec
+    (let ((p (sys-exec cmd "")))
+      (if (fx= (car p) 0) (cons (cadr p) (nth 2 p))
+        (error (cat (string-join cmd " ") " exit=" (str (car p)) ": " (cadr p) (nth 2 p))))))
+
+  ;; Read a single numeric line from sysfs without assuming a meaningful stat size.
+  (def- line ((path str)) -> str !fs-ro (car (fields (read-file path) "\n")))
+
+  ;; Include only the three load averages, never PIDs, login counts or host names.
+  (def load () -> str !fs-ro
+    (let ((v (fields (line "/proc/loadavg") " ")))
+      (string-join (list (car v) (cadr v) (nth 2 v)) " ")))
+
+  ;; Expand a bounded Linux CPU interval onto a reversed accumulator.
+  (def- interval ((i i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx> i hi) acc (interval (fx+ i 1) hi (cons i acc))))
+
+  ;; Kernel lists can name every supported CPU ID once.
+  (def- cpu-limit () -> i64 65536)
+
+  ;; Parse kernel list syntax including sparse affinity masks and non-adjacent siblings.
+  ;; Charge each range against the remaining room before allocating any of its IDs.
+  (def- expand ((parts (list str)) (room i64) (acc (list i64))) -> (list i64)
+    (if (null parts) (reverse acc)
+      (let* ((ends (fields (car parts) "-")) (lo (uint (car ends)))
+             (hi (if (null (cdr ends)) lo (uint (cadr ends))))
+             (left (fx- room (fx+ (fx- hi lo) 1))))
+        (cond ((or (fx> (len ends) 2) (fx< hi lo) (fx>= hi (cpu-limit)))
+               (error "invalid CPU range"))
+              ((fx< left 0) (error "CPU list is longer than the allowed set"))
+              (t (expand (cdr parts) left (interval lo hi acc)))))))
+
+  ;; Reject CPU IDs excluded by taskset, cpusets or offline CPU state.
+  (def- allowed () -> (list i64) !fs-ro
+    (let* ((s (read-file "/proc/self/status")) (key "Cpus_allowed_list:\t")
+           (p (string-find s key 0)))
+      (if (fx< p 0) (error "no Linux CPU affinity")
+        (expand (fields (sub s (fx+ p (len key)) (string-find s "\n" p)) ",")
+                (cpu-limit) nil))))
+
+  ;; Validate reciprocal membership, even when only a non-first sibling is allowed.
+  (def- siblings ((cpu i64)) -> (list i64) !fs-ro
+    (let* ((path (cat "/sys/devices/system/cpu/cpu" (str cpu)
+                      "/topology/thread_siblings_list"))
+           (ids (expand (fields (line path) ",") (cpu-limit) nil)))
+      (if (member cpu ids) ids (error "inconsistent thread topology"))))
+
+  ;; One representative and all sibling IDs for measuring interference on a core.
+  (struct Core (cpu i64) (threads (list i64)))
+
+  ;; Deduplicate by sibling membership, not by assumed even/odd numbering.
+  (def- cores ((cpus (list i64)) (blocked (map i64 bool)) (acc (list Core)))
+      -> (list Core) !fs-ro
+    (if (null cpus) (reverse acc)
+      (let ((cpu (car cpus)))
+        (if (has blocked cpu) (cores (cdr cpus) blocked acc)
+          (let ((ids (siblings cpu)))
+            (cores (cdr cpus) (block ids blocked) (cons (make-core cpu ids) acc)))))))
+
+  ;; A partially overlapping second sibling set is a topology error, never a usable core.
+  (def- block ((ids (list i64)) (seen (map i64 bool))) -> (map i64 bool)
+    (cond ((null ids) seen) ((has seen (car ids)) (error "overlapping CPU topology"))
+          (t (block (cdr ids) (put seen (car ids) t)))))
+
+  ;; Charge user, nice, kernel, interrupt and stolen ticks on both SMT siblings.
+  (def- busy ((v (list str))) -> i64
+    (fx+ (fx+ (uint (nth 1 v)) (fx+ (uint (nth 2 v)) (uint (nth 3 v))))
+         (fx+ (uint (nth 6 v)) (fx+ (uint (nth 7 v)) (uint (nth 8 v))))))
+
+  ;; Skip the all-CPU summary and stop at the first non-CPU record.
+  (def- snapshot ((lines (list str)) (out (map i64 i64))) -> (map i64 i64)
+    (if (or (null lines) (not (string-eq-at (car lines) 0 "cpu"))) out
+      (let* ((v (fields (car lines) " ")) (tag (car v)))
+        (snapshot (cdr lines) (put out (uint (sub tag 3 (len tag))) (busy v))))))
+
+  ;; Take a single atomic procfs sample for all CPUs.
+  (def- ticks () -> (map i64 i64) !fs-ro
+    (snapshot (cdr (fields (read-file "/proc/stat") "\n")) (map)))
+
+  ;; Require counter coverage on every hardware thread before considering a window.
+  (def- cost ((ids (list i64)) (a (map i64 i64)) (b (map i64 i64)) (sum i64)) -> i64
+    (if (null ids) sum
+      (let ((delta (fx- (get b (car ids)) (get a (car ids)))))
+        (if (fx< delta 0) (error "CPU counters reset") (cost (cdr ids) a b (fx+ sum delta))))))
+
+  ;; Leave four physical cores free for scheduling at every requested width.
+  (def- capacity ((width i64)) -> i64 (fx+ width 4))
+
+  ;; Score contiguous physical-core windows by both peak and total load.
+  (def- window ((cs (list Core)) (a (map i64 i64)) (b (map i64 i64))
+                (n i64) (peak i64) (sum i64)) -> i64
+    (if (fx= n 0) (fx+ (fx* peak (capacity 8)) sum)
+      (let ((x (cost (core-threads (car cs)) a b 0)))
+        (window (cdr cs) a b (fx- n 1) (if (fx> x peak) x peak) (fx+ sum x)))))
+
+  ;; Preserve the chosen order across T=1, 4 and 8.
+  (def- prefix ((cs (list Core)) (n i64)) -> (list i64)
+    (if (fx= n 0) nil (cons (core-cpu (car cs)) (prefix (cdr cs) (fx- n 1)))))
+
+  ;; Choose once before taking any workload timings, never by benchmark results.
+  (def- quiet ((cs (list Core)) (left i64) (a (map i64 i64)) (b (map i64 i64))
+               (best i64) (pick (list Core))) -> (list i64)
+    (if (fx< left (capacity 8)) (prefix pick (capacity 8))
+      (let ((x (window cs a b (capacity 8) 0 0)))
+        (if (or (null pick) (fx< x best)) (quiet (cdr cs) (fx- left 1) a b x cs)
+          (quiet (cdr cs) (fx- left 1) a b best pick)))))
+
+  ;; Manual lists must fit the current affinity; do not silently widen taskset.
+  (def- permitted ((ids (list i64)) (valid (map i64 bool))) -> bool
+    (or (null ids) (and (has valid (car ids)) (permitted (cdr ids) valid))))
+
+  ;; Validate the entire override, even when only its first twelve cores will be used.
+  (def choose ((override str)) -> (list i64) (!fs-ro !exec)
+    (let ((valid (allowed)))
+      (if (fx> (len override) 0)
+        (let ((ids (expand (fields override ",") (len valid) nil)))
+          (if (and (fx>= (len ids) (capacity 8)) (permitted ids (block valid (map)))
+                   (fx= (len (cores ids (map) nil)) (len ids))) ids
+            (error "--cpus needs >= 12 allowed CPUs without duplicates or SMT siblings")))
+        (let ((cs (cores valid (map) nil)))
+          (if (fx< (len cs) (capacity 8)) (error "need at least 12 physical cores")
+            (let* ((a (ticks)) (_ (checked (list "sleep" "3"))) (b (ticks)))
+              (quiet cs (len cs) a b 0 nil)))))))
+
+  ;; Count physical cores visible to the unpinned runner, not logical CPUs or quota.
+  (def physical-cores () -> i64 !fs-ro (len (cores (allowed) (map) nil)))
+
+  ;; Format only the prefix reserved for this arm.
+  (def- cpu-list ((ids (list i64)) (n i64)) -> str
+    (if (fx= n 1) (str (car ids)) (cat (str (car ids)) "," (cpu-list (cdr ids) (fx- n 1)))))
+
+  ;; Pin T workers to T + 4 distinct cores without changing either worker cap.
+  (def mask ((ids (list i64)) (width i64)) -> str (cpu-list ids (capacity width))))

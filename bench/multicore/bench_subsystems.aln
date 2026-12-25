@@ -1,0 +1,212 @@
+;;; Real library queries. Timing excludes fixture creation and Parquet validation.
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.exec_par :as dw)
+(import db.store :as db)
+(import data.parquet :as pq)
+(import data.parquet_write :as pw)
+(import result :as r)
+
+;; Derive reproducible dimensions from the global row number, not the worker index.
+(def- sample ((id i64)) -> i64
+  (fxand (fx+ (fx* id 2654435761) 1013904223) 4294967295))
+
+;; Generate sorted keys, a dense 50k-key foreign column, or an account balance.
+(def- longs ((v !i64-vec) (base i64) (i i64) (kind i64)) -> i64-vec
+  (if (fx= i (i64-vec-len v)) v
+    (let* ((id (fx+ base i)) (x (sample id))
+           (value (case kind (0 id) (1 (fxmod (fxshr x 4) 50000)) (else (fxmod x 100000)))))
+      (longs (i64-vec-set v i value) base (fx+ i 1) kind))))
+
+;; Use different bits for the low-cardinality grouping and filter columns.
+(def- ints ((v !i32-vec) (base i64) (i i64) (shift i64) (mask i64)) -> i32-vec
+  (if (fx= i (i32-vec-len v)) v
+    (let ((x (fxand (fxshr (sample (fx+ base i)) shift) mask)))
+      (ints (i32-vec-set v i x) base (fx+ i 1) shift mask))))
+
+;; Positive whole cents guarantee exactly representable f64 sums in any merge order.
+(def- amounts ((v !f64-vec) (base i64) (i i64)) -> f64-vec
+  (if (fx= i (f64-vec-len v)) v
+    (let ((x (fx+ 1 (fxmod (sample (fx+ base i)) 25000))))
+      (amounts (f64-vec-set v i (f64 x)) base (fx+ i 1)))))
+
+;; Keep only columns consumed by Q1 through Q4, with zone maps built from actual rows.
+(def- schema ((fact bool)) -> s/DwSchema
+  (let* ((uid (s/make-dwcoldef "uid" (s/DwI64) nil))
+         (cols (if fact
+                 (list (s/make-dwcoldef "ts" (s/DwTsUs) nil) uid
+                       (s/make-dwcoldef "category" (s/DwI32) nil)
+                       (s/make-dwcoldef "region" (s/DwI32) nil)
+                       (s/make-dwcoldef "qty" (s/DwI32) nil)
+                       (s/make-dwcoldef "amount" (s/DwF64) nil))
+                 (list uid (s/make-dwcoldef "segment" (s/DwI32) nil)
+                       (s/make-dwcoldef "tier" (s/DwI32) nil)))))
+    (match (s/dw-make-schema (if fact "events" "users") (s/dw-pvec-from-list cols)
+                             (pvec-push (pvec-empty) 0))
+      ((r/Ok sc) sc) ((r/Err _) (error "bad DW fixture schema")))))
+
+;; Build packed event or user batches using the stock 2048-row chunk layout.
+(def- chunk ((fact bool) (base i64) (n i64)) -> c/DwChunk
+  (let* ((id (c/ChunkI64 (longs (i64-vec-make n 0) base 0 0) nil))
+         (cols (if fact
+                 (list id (c/ChunkI64 (longs (i64-vec-make n 0) base 0 1) nil)
+                       (c/ChunkI32 (ints (i32-vec-make n 0) base 0 13 63) nil)
+                       (c/ChunkI32 (ints (i32-vec-make n 0) base 0 22 7) nil)
+                       (c/ChunkI32 (ints (i32-vec-make n 0) base 0 7 31) nil)
+                       (c/ChunkF64 (amounts (s/dw-make-f64-vec-mut n 0.0) base 0) nil))
+                 (list id (c/ChunkI32 (ints (i32-vec-make n 0) base 0 11 15) nil)
+                       (c/ChunkI32 (ints (i32-vec-make n 0) base 0 22 3) nil)))))
+    (c/make-dwchunk n (s/dw-pvec-from-list cols))))
+
+;; Keep the last partial user chunk instead of padding it with duplicate keys.
+(def- chunks ((fact bool) (lo i64) (hi i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx= lo hi) acc
+    (let ((size (if (fx< (fx- hi lo) 2048) (fx- hi lo) 2048)))
+      (chunks fact (fx+ lo size) hi (pvec-push acc (chunk fact lo size))))))
+
+;; Materialize independent 64K stripes, including the metadata used by pruning.
+(def- table ((sc s/DwSchema) (fact bool) (lo i64) (n i64) (acc (pvec c/DwStripe))) -> c/DwTable
+  (if (fx= lo n) (c/dw-table-from-stripes sc acc)
+    (let* ((hi (if (fx< (fx- n lo) 65536) n (fx+ lo 65536)))
+           (stripe (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc
+                     (chunks fact lo hi (pvec-empty)) 0)))
+      (table sc fact hi n (pvec-push acc stripe)))))
+
+;; Bind both the ordering and values of grouped outputs, within fixnum bounds.
+(def- mix ((h i64) (x i64)) -> i64 (fxand (fx+ (fx* 65599 h) x) 1099511627775))
+
+;; Fail on fractional aggregate corruption instead of silently rounding the checksum.
+(def- cents ((x f64)) -> i64
+  (let ((v (f64->int x))) (if (f64= x (f64 v)) v (error "inexact DW aggregate"))))
+
+;; Hash count and amount for every group, not just the first bucket.
+(def- groups ((g (pair i64-vec f64-vec)) (i i64) (n i64) (h i64)) -> i64
+  (if (fx= i n) h
+    (groups g (fx+ i 1) n (mix (mix h (i64-vec-ref (car g) i))
+                             (cents (f64-vec-ref (cdr g) i))))))
+
+;; Include every ranked key and sum, rejecting partial Top-20 results.
+(def- ranked ((xs (list (pair i64 f64))) (n i64) (h i64)) -> i64
+  (if (null xs) (if (fx= n 20) h (error "wrong Top-N length"))
+    (ranked (cdr xs) (fx+ n 1) (mix (mix h (car (car xs))) (cents (cdr (car xs)))))))
+
+;; Pass the requested width to DW itself, including its native single-thread fast paths.
+(def- query ((mode i64) (w i64) (ev c/DwTable) (users c/DwTable)
+             (bits i64-vec) (cfg s/DwExecConfig)) -> i64 !actors
+  (case mode
+    (6 (let ((v (dw/dw-par-q1 ev 0 3 5 4 262144 786432 3 10.0 w)))
+         (mix (mix (at v 0) (cents (at v 1))) (at v 2))))
+    (7 (groups (dw/dw-par-q2 ev 2 5 64 w) 0 64 0))
+    (8 (ranked (dw/dw-par-q3-topn bits cfg ev 1 5 20 w) 0 0))
+    (9 (groups (dw/dw-par-q4-star-join bits cfg ev users 0 1 5 0 1 2 2 524288 16 w) 0 16 0))
+    (else (error "unknown DW query"))))
+
+;; Exercise repeated query dispatch and merge, checking every repetition against warmup.
+(def- repeat-query ((mode i64) (w i64) (ev c/DwTable) (users c/DwTable)
+                    (bits i64-vec) (cfg s/DwExecConfig) (left i64) (expected i64))
+    -> i64 !actors
+  (cond ((fx= left 0) expected)
+        ((fx= expected (query mode w ev users bits cfg))
+         (repeat-query mode w ev users bits cfg (fx- left 1) expected))
+        (t (error "unstable DW result"))))
+
+;; Time multiple batches on the same resident data, retaining all observations.
+(def- queries ((n i64) (mode i64) (w i64) (ev c/DwTable) (users c/DwTable)
+               (bits i64-vec) (cfg s/DwExecConfig) (warm i64)) -> i64 (!actors !io)
+  (if (fx<= n 0) 0
+    (let* ((reps (case mode (6 80) (7 48) (8 32) (else 48))) (start (sys-time-ns))
+           (sum (repeat-query mode w ev users bits cfg reps warm))
+           (ns (fx- (sys-time-ns) start)))
+      (print (cat (str ns) " " (str sum)))
+      (queries (fx- n 1) mode w ev users bits cfg warm))))
+
+;; Build and warm a new table on each process launch.
+(def- warehouse ((n i64) (mode i64) (w i64)) -> i64 (!actors !io)
+  (let* ((ev (table (schema t) t 0 1048576 (pvec-empty)))
+         (users (table (schema nil) nil 0 50000 (pvec-empty)))
+         (bits (s/dw-sbbf-make-table)) (cfg (s/dw-default-config))
+         (warm (query mode w ev users bits cfg)))
+    (queries n mode w ev users bits cfg warm)))
+
+;; Construct 32 disjoint resident snapshot projections with independent key and value buffers.
+(def- shards ((k i64) (acc (list db/ColSegment))) -> (list db/ColSegment)
+  (if (fx= k 0) acc
+    (let* ((lo (fx* (fx- k 1) 32768)) (keys (longs (i64-vec-make 32768 0) lo 0 0))
+           (vals (longs (i64-vec-make 32768 0) lo 0 2))
+           (seg (db/make-colsegment (str k) 1 1 2 keys vals (i64-vec-make 32768 1))))
+      (shards (fx- k 1) (cons seg acc)))))
+
+;; Run AlienDB's checked filtered aggregate in each shard, not an imitation scan.
+(def- balance ((seg db/ColSegment)) -> i64
+  (match (db/db-col-sum-where-ge seg 50000)
+    ((r/Ok p) (mix (car p) (cdr p))) ((r/Err _) (error "DB scan failed"))))
+
+;; Gather all shards in key order and reject truncated results.
+(def- gather ((xs (list i64)) (n i64) (h i64)) -> i64
+  (if (null xs) (if (fx= n 32) h (error "missing DB shard"))
+    (gather (cdr xs) (fx+ n 1) (mix h (car xs)))))
+
+;; Dispatch each scan independently so both scheduling and gathering costs remain visible.
+(def- scans ((segs (list db/ColSegment)) (n i64) (h i64)) -> i64 !actors
+  (if (fx= n 0) h (scans segs (fx- n 1) (gather (pmap balance segs) 0 h))))
+
+;; Exclude projection construction and one pool warmup from the scan interval.
+(def- database ((n i64) (segs (list db/ColSegment)) (warm i64)) -> i64 (!actors !io)
+  (if (fx<= n 0) 0
+    (let* ((start (sys-time-ns)) (sum (scans segs 32 warm)) (ns (fx- (sys-time-ns) start)))
+      (print (cat (str ns) " " (str sum)))
+      (database (fx- n 1) segs warm))))
+
+;; Encode one shared two-column, 16-row-group Snappy fixture before running any arm.
+(def- fixture ((path str)) -> i64 !fs
+  (let ((cols (list (pw/int64-column "id" (longs (i64-vec-make 262144 0) 0 0 0) nil)
+                    (pw/int64-column "balance" (longs (i64-vec-make 262144 0) 0 0 2) nil))))
+    (match (pw/write cols 1 16384)
+      ((r/Ok bytes) (if (bytes-write-file bytes path 384) 0 (error "fixture write failed")))
+      ((r/Err e) (error e)))))
+
+;; INT64 permits wider integers, but this fixture contains only small positive values.
+(def- small ((x int)) -> i64
+  (if (fixnump x) x (error "out-of-range INT64 value")))
+
+;; Check every decoded id and balance in physical order, outside the timed decode.
+(def- rows ((a pq/Column) (b pq/Column) (i i64) (h i64)) -> i64
+  (if (fx= i 16384) h
+    (rows a b (fx+ i 1) (mix (mix h (small (pq/column-int a i)))
+                             (small (pq/column-int b i))))))
+
+;; Bind batch boundaries and verify the full result shape.
+(def- batches ((xs (list pq/Batch)) (k i64) (h i64)) -> i64
+  (if (null xs) (if (fx= k 16) h (error "missing row group"))
+    (let ((cols (pq/batch-columns (car xs))))
+      (if (and (fx= (len cols) 2) (fx= (pq/column-count (at cols 0)) 16384)
+               (fx= (pq/column-count (at cols 1)) 16384))
+        (batches (cdr xs) (fx+ k 1) (rows (at cols 0) (at cols 1) 0 (mix h k)))
+        (error "unexpected Parquet shape")))))
+
+;; Always use read-parallel, including at width one, to keep the decode path matched.
+(def- decode ((f pq/File) (n i64) (ns i64) (h i64)) -> (pair i64 i64) !io
+  (if (fx= n 0) (cons ns h)
+    (let* ((start (sys-time-ns)) (out (pq/read-parallel f nil nil (pq/default-limits)))
+           (elapsed (fx- (sys-time-ns) start)))
+      (match out
+        ((r/Ok bs) (decode f (fx- n 1) (fx+ ns elapsed) (batches bs 0 h)))
+        ((r/Err e) (error e))))))
+
+;; Retain the same file and parsed footer across decode batches.
+(def- parquet ((n i64) (f pq/File) (warm i64)) -> i64 !io
+  (if (fx<= n 0) 0
+    (let ((run (decode f 8 0 warm)))
+      (print (cat (str (car run)) " " (str (cdr run))))
+      (parquet (fx- n 1) f warm))))
+
+;; Modes 6..11 correspond to the runner's six subsystem rows. Mode 13 writes the fixture.
+(def xa-cli-main () -> i64 (!actors !io !fs-ro !fs)
+  (let* ((args (cli-args)) (mode (int (car args))) (w (int (nth 1 args))) (path (nth 2 args)))
+    (if (fx= mode 13) (fixture path)
+      (let ((n (int (nth 3 args))))
+        (case mode
+          (10 (match (pq/open (read-file path))
+               ((r/Ok f) (parquet n f (cdr (decode f 1 0 0)))) ((r/Err e) (error e))))
+          (11 (let ((segs (shards 32 nil))) (database n segs (scans segs 1 0))))
+          (else (warehouse n mode w)))))))

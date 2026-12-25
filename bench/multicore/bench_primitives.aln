@@ -1,0 +1,112 @@
+;;; Fixed work across all pool sizes. Durations are nanoseconds per batch.
+(import mc_witness :as witness)
+
+;; Advance a deterministic 32-bit random stream without overflowing a fixnum.
+(def- step ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Estimate unit disk area with integer coordinates so all reduction orders agree.
+(def- darts ((n i64) (seed i64) (hits i64)) -> i64
+  (if (fx= n 0) hits
+    (let* ((a (step seed)) (b (step a)) (x (fxshr a 16)) (y (fxshr b 16))
+           (inside (fx< (fx+ (fx* x x) (fx* y y)) 4294967296)))
+      (darts (fx- n 1) b (fx+ hits (if inside 1 0))))))
+
+;; Use the same eight streams and scalar result type for both map forms.
+(def- chunk ((id i64)) -> i64 (darts 4194304 (step id) 0))
+
+;; Reduce independent results without allocating on the hot path.
+(def- total ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; Expose all eight independent streams in one outer job.
+(def- flat-eight () -> i64
+  (par-let ((a (chunk 1)) (b (chunk 2)) (c (chunk 3)) (d (chunk 4))
+            (e (chunk 5)) (f (chunk 6)) (g (chunk 7)) (h (chunk 8)))
+    (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h)))))
+
+;; Issue two nested leaves per outer fork, not eight serial calls on one task.
+(def- fork-two ((id i64)) -> i64
+  (par-let ((a (chunk id)) (b (chunk (fx+ id 1)))) (fx+ a b)))
+
+;; Keep the fork tree fixed even when the pool runs out of helpers.
+(def- nested-four-pairs () -> i64
+  (par-let ((a (fork-two 1)) (b (fork-two 3)) (c (fork-two 5)) (d (fork-two 7)))
+    (fx+ (fx+ a b) (fx+ c d))))
+
+;; Materialize all intermediate states, not a worker-local vector reduced to a scalar.
+(def- stream ((n i64) (seed i64) (v !i64-vec)) -> i64-vec
+  (if (fx= n 0) v
+    (let ((next (step seed)))
+      (stream (fx- n 1) next (i64-vec-set v (fx- n 1) next)))))
+
+;; Each of the eight results is a 512 KiB packed vector, like a dense group tile.
+(def- tile ((id i64)) -> i64-vec (stream 65536 (step id) (i64-vec-make 65536 0)))
+
+;; Validate every transferred lane, including its position, after stopping the clock.
+(def- digest ((xs i64-vec) (i i64) (h i64)) -> i64
+  (if (fx= i 65536) h
+    (digest xs (fx+ i 1) (fxand (fx+ (fx* h 65599) (i64-vec-ref xs i)) 4294967295))))
+
+;; Check shape before accepting the ordered tile checksum.
+(def- digest-all ((vs (vec i64-vec)) (i i64) (h i64)) -> i64
+  (cond ((not (fx= (len vs) 8)) (error "missing tile"))
+        ((fx= i 8) h)
+        ((not (fx= (i64-vec-len (at vs i)) 65536)) (error "short tile"))
+        (t (digest-all vs (fx+ i 1) (digest (at vs i) 0 h)))))
+
+;; Time only production and return, retaining the parent-side vectors until checked.
+(def- transfers ((ids (vec i64)) (n i64) (ns i64) (sum i64)) -> (pair i64 i64) !io
+  (if (fx= n 0) (cons ns sum)
+    (let* ((start (sys-time-ns)) (vs (pmap-vec tile ids)) (elapsed (fx- (sys-time-ns) start)))
+      (transfers ids (fx- n 1) (fx+ ns elapsed) (fx+ sum (digest-all vs 0 n))))))
+
+;; Map short independent Monte Carlo paths and fold by exact associative addition.
+(def- path-hits ((seed i64)) -> i64 (darts 128 seed 0))
+
+;; Feed the same full input vector to pfold for each pool size.
+(def- add-hits ((x i64) (y i64)) -> i64 (fx+ x y))
+
+;; Consume the scalar vector directly rather than building another list.
+(def- total-vec ((v (vec i64)) (i i64) (acc i64)) -> i64
+  (if (fx= i (len v)) acc (total-vec v (fx+ i 1) (fx+ acc (at v i)))))
+
+;; Dispatch the scalar reductions with no file, timer or process work in a worker.
+(def- scalar ((mode i64) (ids (list i64)) (v (vec i64)) (seeds i64-vec)) -> i64 !actors
+  (case mode
+    (0 (total (pmap chunk ids) 0))
+    (1 (total-vec (pmap-vec chunk v) 0 0))
+    (3 (flat-eight))
+    (4 (nested-four-pairs))
+    (5 (pfold path-hits add-hits 0 seeds))
+    (else (error "invalid primitive"))))
+
+;; Report every timed batch. Warmup and output are never inside the measured interval.
+(def- batches ((n i64) (mode i64) (ids (list i64)) (v (vec i64)) (seeds i64-vec) (warm i64))
+    -> i64 (!actors !io)
+  (if (fx<= n 0) 0
+    (progn
+      (if (fx= mode 2)
+        (let ((run (transfers v 32 0 0)))
+          (print (cat (str (car run)) " " (str (fx+ warm (cdr run))))))
+        (let* ((start (sys-time-ns)) (sum (scalar mode ids v seeds))
+               (ns (fx- (sys-time-ns) start)))
+          (if (not (fx= warm sum)) (error "unstable scalar reduction") nil)
+          (print (cat (str ns) " " (str sum)))))
+      (batches (fx- n 1) mode ids v seeds warm))))
+
+;; One substantial job per thread triggers the static L0 assignment after pool warmup.
+(def- probe ((w i64) (mask str)) -> i64 (!actors !io !fs-ro !try)
+  (let* ((ids (case w (1 (list 1)) (4 (list 1 2 3 4)) (else (list 1 2 3 4 5 6 7 8))))
+         (before (witness/snapshot w mask nil)) (hits (total (pmap chunk ids) 0)))
+    (if (fx> hits 0) (witness/finish before w nil) (error "empty pool probe"))))
+
+;; Keep the input streams and pool alive across rounds in a process.
+(def xa-cli-main () -> i64 (!actors !io !fs-ro !try)
+  (let* ((args (cli-args)) (mode (int (car args))) (ids (list 1 2 3 4 5 6 7 8))
+         (v (apply vec ids))
+         (seeds (if (fx= mode 5)
+                  (stream 262144 42 (i64-vec-make 262144 0)) (i64-vec-make 0 0)))
+         (warm (if (fx= mode 2) (cdr (transfers v 1 0 0)) (scalar mode ids v seeds))))
+    (if (fx= (int (nth 3 args)) 0) (probe (int (cadr args)) (nth 4 args))
+      (batches (int (nth 3 args)) mode ids v seeds warm))))
