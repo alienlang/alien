@@ -293,6 +293,14 @@ try {
 
 Use `bigint` for signed 61-bit `i64` and unsigned 60-bit `u60` values. The SDK checks both ranges.
 
+**Incognito windows.** Chromium keeps OPFS in memory there and evicts it after 10 minutes without file activity.
+The next write then fails with `persist-failed` (Chromium's `InvalidStateError`) and the database is lost, even if
+its tab stayed open. While a database is open for writing, the worker prevents this by calling `getSize()` on the
+active log every 4 minutes. `flush()` does not reset the eviction clock. The timer stops on close.
+
+- A suspended worker cannot run the timer. Read-only opens have no active log, so they have no keepalive.
+- Closing the last Incognito window still deletes the data. Sync or export anything that must survive.
+
 **Range budgets.** `maxBytes` bounds one column value, not the whole query. A positive `page.limit` caps output rows.
 `{ kind: 'all', limit: 0n }` requests unpaged output up to `maxRows`. Cursor and offset pages reject a zero limit.
 The default query heap is 4 MiB. A query can exceed its budget even when it returns just one row.
@@ -426,7 +434,11 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
     `profile_core_native`, `profile_search_native`, `profile_full_native`, R1 direct-handle shell, R2 POSIX
     `mmap` + VA-cap fallback + `AdmOpenOpts`, full storage-command pump, raw-exec safety guards, concurrent
     pthread callback quiescence fence, and fail-closed `unsupported-profile` rejection).
-  - [`web_sdk_runner_test.aln`](../tests/db_mobile/web_sdk_runner_test.aln): `35/35` live Wasm32 + OPFS SDK test suites covering concurrent close fencing, trap drain, durability-lost, checkpoint/reopen, two-replica sync convergence, end-to-end sealed DB lifecycle + >4 MiB sealed log reopen + trap-drain seal teardown + bidirectional sealed sync, `open({ searchDefs })` pre-replay `OP-OPEN-DEFS`, multi-chunk `writeFileChunk`, and `AbortSignal`-only checkpoint cancellation.
+  - [`web_sdk_runner_test.aln`](../tests/db_mobile/web_sdk_runner_test.aln): `38/38` live Wasm32 + OPFS SDK test suites
+    covering concurrent close fencing, trap drain, durability-lost, checkpoint/reopen, two-replica sync convergence,
+    end-to-end sealed DB lifecycle + >4 MiB sealed log reopen + trap-drain seal teardown + bidirectional sealed sync,
+    `open({ searchDefs })` pre-replay `OP-OPEN-DEFS`, multi-chunk `writeFileChunk`, and `AbortSignal`-only checkpoint
+    cancellation.
   - [`abi_shell_test.aln`](../tests/db_mobile/abi_shell_test.aln): live Wasm32 (`local/core/search/full`), native serve-loop (`local/core`), native R1 C-ABI trap-poison/detach-busy/cross-thread isolation, Wasm32 EH + reset trap-poisoning, and ACR fail-closed checks.
   - [`row_seg_view_test.aln`](../tests/db_mobile/row_seg_view_test.aln),
     [`r2_mmap_test.aln`](../tests/db_mobile/r2_mmap_test.aln),
@@ -454,7 +466,8 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
     `Ready 2411.0 ms`, `1,000` docs, `6.00 ms` initial live query, `0 B` lazy seal, clean portrait mobile
     layout).
   - **Android (`aarch64-linux-android26`)**: ELF64 AArch64 cross-compile verified across all 5 profiles (`local`/`core`/`search`/`full`/`seal`); Bionic-linked 16 KiB-aligned (`Align = 0x4000`) `libaliendb_mobile.so` verified with Android NDK r27b.
-  - **Web Runtimes**: `35/35` live Wasm32 + OPFS SDK test suites PASS on both Node.js `v24.19.0` and Bun `1.3.11`, plus live Mobile Safari WebKit on iOS 26.2 Simulator.
+  - **Web Runtimes**: `38/38` live Wasm32 + OPFS SDK test suites PASS on both Node.js `v24.19.0` and Bun `1.3.11`, plus
+    live Mobile Safari WebKit on iOS 26.2 Simulator.
 - **Constant-Time Taint Audits (`alien-ir-verify --ct-check-all`)**: `4/4` checks passing on [`lib/db_mobile/seal.aln`](../lib/db_mobile/seal.aln) and `2/2` on [`lib/db_mobile/seal_key_wasm.aln`](../lib/db_mobile/seal_key_wasm.aln) across Level-A AIR-L and Level-B post-RA MIR (`-O1` and `-O2`).
 - **Formal Proofs (`make verify-db-mobile`)**: 85 public / 295 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
 - **Sanitizers & Repo Gates**: `make test-sanitizers` (`UBSan-trap` + Valgrind 0 leaks), `./build/alien-test --only 0`, `./tools/scripts/check-test-hygiene.aln`, `./tools/scripts/sync-doc-links.aln --check`, `./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln -- --check`.

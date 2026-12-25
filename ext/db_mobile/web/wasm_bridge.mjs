@@ -1,4 +1,4 @@
-// Before using either bridge outside the SDK, call initWebCodec from admp_codec.mjs with ABI 17 web_codec.wasm.
+// To use either bridge outside the SDK, first call initWebCodec (admp_codec.mjs) with ABI 17 web_codec.wasm.
 import * as C from './admp_codec.mjs';
 const SEAL_MAX_BUF = 68 * 1024 * 1024, { dbErr, zeroSpan, safeFree } = C, toView = C.toOwnedBytes.view;
 const ENGINE_EXPORTS = (
