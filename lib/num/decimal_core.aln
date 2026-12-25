@@ -121,7 +121,6 @@
   ;; Python's default context: prec 28, ROUND_HALF_EVEN, Emin -999999, Emax 999999, clamp 0.
   (def dec-ctx-default () -> DecCtx
     (make-decctx 28 (RHalfEven) -999999 999999 0 (dec-limits-default) 2 -1000026 999972))
-
   ;; True when the context fields are within the documented ranges (O(1) fast-bit check on standard contexts).
   (def ctx-ok-p ((c DecCtx)) -> bool
     (or (fx>= (decctx-fast c) 1)
@@ -131,25 +130,20 @@
                (fx<= emin 0) (fx>= emax 0)
                (fx<= emax 999999999999999999) (fx>= emin -999999999999999999)
                (fx>= (decctx-clamp c) 0) (fx<= (decctx-clamp c) 1)))))
-
   ;; A context with every field given; Err when a field is outside its range.
   (def dec-ctx-full ((prec i64) (rnd Rounding) (emin int) (emax int) (clamp i64) (lim DecLimits)) -> (r/Result DecCtx str)
     (let ((c (build-ctx prec rnd emin emax clamp lim)))
       (if (ctx-ok-p c) (r/Ok c) (r/Err "decimal: invalid context (prec, Emin, Emax or clamp out of range)"))))
-
   ;; A default-range context with the given precision and rounding.
   (def dec-ctx ((prec i64) (rnd Rounding)) -> (r/Result DecCtx str)
     (dec-ctx-full prec rnd -999999 999999 0 (dec-limits-default)))
-
   ;; The context with another precision.
   (def dec-ctx-with-prec ((c DecCtx) (prec i64)) -> (r/Result DecCtx str)
     (dec-ctx-full prec (decctx-rnd c) (decctx-emin c) (decctx-emax c) (decctx-clamp c) (decctx-lim c)))
-
   ;; The context with another rounding mode.
   (def dec-ctx-with-rounding ((c DecCtx) (rnd Rounding)) -> DecCtx
     (make-decctx (decctx-prec c) rnd (decctx-emin c) (decctx-emax c) (decctx-clamp c) (decctx-lim c)
                  (decctx-fast c) (decctx-etiny-v c) (decctx-etop-v c)))
-
   ;; Python's rounding constant names (ROUND_HALF_EVEN, ...) or the bare suffix, case-insensitive.
   (def dec-rounding-parse ((s str)) -> (r/Result Rounding str)
     (let* ((l (string-downcase s)) (n (if (string-eq-at l 0 "round_") (sub l 6 (len l)) l)))
@@ -159,14 +153,12 @@
         ((equal n "floor") (r/Ok (RFloor))) ((equal n "up") (r/Ok (RUp))) ((equal n "down") (r/Ok (RDown)))
         ((equal n "05up") (r/Ok (R05Up)))
         (t (r/Err "decimal: unknown rounding mode")))))
-
   ;; Python's name of a rounding mode.
   (def dec-rounding-name ((m Rounding)) -> str
     (match m
       ((RHalfEven) "ROUND_HALF_EVEN") ((RHalfUp) "ROUND_HALF_UP") ((RHalfDown) "ROUND_HALF_DOWN")
       ((RCeiling) "ROUND_CEILING") ((RFloor) "ROUND_FLOOR") ((RUp) "ROUND_UP") ((RDown) "ROUND_DOWN")
       ((R05Up) "ROUND_05UP")))
-
   ;; A working context derived from c with precision prec (limits raised to fit), rounding rnd and clamp 0,
   ;; over c's exponent range or, when wide, the widest range (libmpdec's maxcontext).
   (def ctx-work ((c DecCtx) (prec i64) (rnd Rounding) (wide bool)) -> DecCtx
@@ -174,18 +166,14 @@
       (build-ctx prec rnd (if wide (- 0 (max-emax)) (decctx-emin c)) (if wide (max-emax) (decctx-emax c)) 0
                  (make-declimits (if (fx> prec (declimits-max-prec l)) prec (declimits-max-prec l))
                                  (declimits-max-digits l) (declimits-max-chars l)))))
-
   ;; True when x is exactly zero (0 is always a canonical fixnum).
   (def- int-zero-p ((x int)) -> bool (and (fixnump x) (fx= x 0)))
-
   ;; True when exponent e is a fixnum safely within [-10^18, 10^18] so e +/- nd/prec cannot overflow fixnum.
   (def- exp-fx-p ((e int)) -> bool
     (and (fixnump e) (fx>= e -1000000000000000000) (fx<= e 1000000000000000000)))
-
   ;; True when exponent e is within [-5*10^17, 5*10^17] so ea + eb and ea - eb stay within 61-bit fixnum range.
   (def- exp-safe-p ((e int)) -> bool
     (and (fixnump e) (fx>= e -500000000000000000) (fx<= e 500000000000000000)))
-
   ;; True when ctx's prec, emin and emax lie safely inside fixnum arithmetic bounds (no wraparound on emin - prec).
   (def- ctx-fx-p ((c DecCtx)) -> bool
     (let ((emin (decctx-emin c)) (emax (decctx-emax c)))
@@ -316,11 +304,11 @@
   ;; Branchless zero-boxing base-10^18 split of 128-bit (phi*2^64 + plo) < 2^120 (phi < 2^56) into (values q r) fixnums.
   (defmacro split18-m (phi plo)
     `(let* ((s18--h ,phi) (s18--l ,plo) (s18--e18 1000000000000000000)
-            (s18--q0 (u64-fx60 (u64-mulhi (u64-or (u64-shl s18--h 8) (u64-shr s18--l 56)) 1329227995784915872)))
+            (s18--q0 (u64-mulhi (u64-or (u64-shl s18--h 8) (u64-shr s18--l 56)) 1329227995784915872))
             (s18--r0 (u64- s18--l (u64* s18--q0 s18--e18)))
-            (s18--b (fxxor (fxand (ix (u64->i64 (u64-sub-borrow s18--r0 s18--e18))) 1) 1))
-            (s18--r (u64-fx60 (u64- s18--r0 (u64-and (u64- 0 s18--b) s18--e18)))))
-       (values (fx+ s18--q0 s18--b) s18--r)))
+            (s18--bw (u64-sub-borrow s18--r0 s18--e18)))
+       (values (u64-fx60 (u64- (u64+ s18--q0 1) s18--bw))
+               (u64-fx60 (u64- s18--r0 (u64-and (u64- s18--bw 1) s18--e18))))))
 
   ;; Exact base-10^18 split of (x * y + c) for 0 <= x, y < 10^18 and 0 <= c < 3*10^18 into (values q r).
   (defmacro mul-add-split18-m (x y c)
@@ -1003,7 +991,12 @@
         (t
          (let* ((hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000)))
                 (c (fxshr (fx* lo 10486) 20)) (d (fx- lo (fx* c 100)))
-                ((s1 !strbuf) (push-d-small! sb hi (fx- w 4))))
+                ((s1 !strbuf)
+                 (case w
+                   (5 (strbuf-push-byte! sb (fx+ hi 48)))
+                   (6 (strbuf-push-u16! sb (bytes-u16-at lut (fxshl (fxand hi 127) 1))))
+                   (t (let* ((a (fxshr (fx* hi 10486) 20)) (b (fx- hi (fx* a 100))))
+                        (strbuf-push-u16! (strbuf-push-byte! sb (fx+ a 48)) (bytes-u16-at lut (fxshl (fxand b 127) 1))))))))
            (strbuf-push-u32! s1 (fxor (bytes-u16-at lut (fxshl (fxand c 127) 1))
                                       (fxshl (bytes-u16-at lut (fxshl (fxand d 127) 1)) 16))))))))
 
@@ -1429,7 +1422,7 @@
       (cond
         ((and (fx= ha 0) (fx= hb 0))
          (bind ((hi i64) (lo i64)) (split18-m (u64-mulhi la lb) (u64* la lb))
-           (fix2-fast-fx ctx s hi lo e (if (fx= hi 0) (nd-fix lo) (fx+ 18 (nd-fix hi))))))
+           (fix2-fast-fx ctx s hi lo e (if (fx= hi 0) 18 (fx+ 18 (nd-fix hi))))))
         ((or (fx= ha 0) (fx= hb 0))
          (let ((hx (if (fx= hb 0) ha hb)) (lx (if (fx= hb 0) la lb)) (ly (if (fx= hb 0) lb la)))
            (bind ((c0 i64) (p0 i64)) (split18-m (u64-mulhi lx ly) (u64* lx ly))
@@ -1638,7 +1631,8 @@
   (def- div-2limb-full ((ctx DecCtx) (s i64) (a Dec) (b Dec) (ideal i64)) -> (r/Result Dec str)
     (let* ((prec (decctx-prec ctx)) (na (d-nd a)) (nb (d-nd b))
            (ha (dec-hi a)) (la (d-lo-fx a)) (hb (dec-hi b)) (lb (d-lo-fx b)))
-      (bind ((bh i64) (bl i64)) (shl-2limb hb lb (fx- 36 nb))
+      (bind ((bh i64) (bl i64))
+        (if (fx= hb 0) (values (fx* lb (p10fix (fx- 18 nb))) 0) (shl-2limb hb lb (fx- 36 nb)))
         (bind ((adj i64) (ah i64) (al i64))
           (cond
             ((and (fx<= prec 30) (fx= na nb))

@@ -98,7 +98,6 @@
   (def TCP-FLAG-URG () -> i64 32)
   ;; Reserved TCP header bits in the 12-bit flags word (bits 9..11 = 0x0E00 -> 0x0E0 in flags).
   (def TCP-FLAG-RESERVED-MASK () -> i64 3584)
-
   ;; RFC 6298 initial RTO (1,000 ms).
   (def TCP-RTO-INIT-MS () -> i64 1000)
   ;; RFC 6298 minimum RTO (200 ms).
@@ -135,7 +134,6 @@
   (def TCP-DEFAULT-MSS-V4 () -> i64 536)
   ;; Default peer MSS when omitted in SYN+ACK (IPv6).
   (def TCP-DEFAULT-MSS-V6 () -> i64 1220)
-
   ;; Out-of-order reassembly segment.
   (type TcpOooSeg (pair i64 str))
   ;; Construct a TcpOooSeg value.
@@ -146,7 +144,6 @@
   (def tcpoooseg-seq ((s TcpOooSeg)) -> i64 (car s))
   ;; Return payload of TcpOooSeg.
   (def tcpoooseg-payload ((s TcpOooSeg)) -> str (cdr s))
-
   ;; Birth-classified TX byte range covering tx-buf.
   (type TcpTxRange (pair (pair i64 i64) (pair i64 i64)))
   ;; Construct a TcpTxRange value.
@@ -162,14 +159,12 @@
   (def tcptxrange-class ((r TcpTxRange)) -> i64 (car (cdr r)))
   ;; Return record-id of TcpTxRange.
   (def tcptxrange-record-id ((r TcpTxRange)) -> i64 (cdr (cdr r)))
-
   ;; Separate bounded TIME-WAIT tombstone surviving interface fence and recovery.
   (struct TcpTwEntry
     (ifc-id i64) (ifc-epoch i64) (slot-id i64) (slot-epoch i64)
     (family i64) (local-ip str) (local-port i64) (peer-ip str) (peer-port i64)
     (rcv-nxt i64) (snd-nxt i64) (tw-exp-ms i64) (tw-max-exp-ms i64) (eff-lease-exp-ms i64)
     (slot-revoked-flag bool) (anc-lease-alive-flag bool))
-
   ;; Bounded TIME-WAIT tombstone table with open-time slot reservations.
   (type TcpTwTable (pair (pair i64 i64) (list TcpTwEntry)))
   ;; Construct a TcpTwTable value.
@@ -183,13 +178,11 @@
   (def tcptwtable-reserved ((tbl TcpTwTable)) -> i64 (cdr (car tbl)))
   ;; Return entries list of TcpTwTable.
   (def tcptwtable-entries ((tbl TcpTwTable)) -> (list TcpTwEntry) (cdr tbl))
-
   ;; Parsed TCP segment header + payload.
   (struct TcpSegment
     (src-port i64) (dst-port i64) (seq i64) (ack i64)
     (data-off i64) (flags i64) (wnd i64) (checksum i64)
     (urg-ptr i64) (mss-opt i64) (payload str))
-
   ;; Active client TCP connection state (Appendix A.1).
   (struct TcpConn
     (tcp-id i64) (tcp-gen i64) (retired bool) (state i64)
@@ -211,7 +204,6 @@
     (is-tls bool) (conn-open bool) (read-closed bool)
     (fin-queued bool) (fin-sent bool) (peer-fin bool) (invalidated bool)
     (caller-close-witness bool) (hs-bytes-used i64) (tw-reserved-held bool))
-
   ;; Typed output command emitted by pure TCP transitions (Appendix A.1).
   (data TcpOutCmd
     (TcpEmitSeg (tcp-id i64) (tcp-gen i64) (ifc-epoch i64) (seq i64) (ack i64)
@@ -221,7 +213,6 @@
                   (seq i64) (ack i64) (permit-kind i64))
     (TcpDeliverRx (tcp-id i64) (tcp-gen i64) (bytes str) (eof bool))
     (TcpNotifyState (tcp-id i64) (tcp-gen i64) (new-state i64) (err-code str)))
-
   ;; Result bundle returned by every pure TCP state-machine step.
   (type TcpStepOut (pair (pair TcpConn TcpTwTable) (pair (list TcpOutCmd) str)))
   ;; Construct a TcpStepOut value.
@@ -244,14 +235,12 @@
 
   ;; Convert bool to 0/1 scalar for os.net_tcp_access predicates.
   (def- b01 ((b bool)) -> i64 (if b 1 0))
-
   ;; Encode two raw bytes as a 2-byte string.
   (def- b2 ((a i64) (b i64)) -> str
     (let* (((sb !strbuf) (strbuf-new 2))
            ((sb !strbuf) (strbuf-push-byte! sb (fxand a 255)))
            ((sb !strbuf) (strbuf-push-byte! sb (fxand b 255))))
       (strbuf-to-str sb)))
-
   ;; Encode four raw bytes as a 4-byte string.
   (def- b4 ((a i64) (b i64) (c i64) (d i64)) -> str
     (let* (((sb !strbuf) (strbuf-new 4))
@@ -260,31 +249,31 @@
            ((sb !strbuf) (strbuf-push-byte! sb (fxand c 255)))
            ((sb !strbuf) (strbuf-push-byte! sb (fxand d 255))))
       (strbuf-to-str sb)))
-
   ;; Encode unsigned 16-bit big-endian integer as a 2-byte string.
   (def- u16-be ((v i64)) -> str
     (b2 (fxshr v 8) v))
-
   ;; Encode unsigned 32-bit big-endian integer as a 4-byte string.
   (def- u32-be ((v i64)) -> str
     (b4 (fxshr v 24) (fxshr v 16) (fxshr v 8) v))
-
   ;; Read unsigned 16-bit big-endian integer at offset off in s.
   (def- rd-u16 ((s str) (off i64)) -> i64
     (bytes-u16be-at s off))
-
   ;; Read unsigned 32-bit big-endian integer at offset off in s.
   (def- rd-u32 ((s str) (off i64)) -> i64
     (bytes-u32be-at s off))
-
-  ;; Accumulate little-endian 32-bit words over s[i..end) in 16-byte strides (high-offset-first BCE, zero bswap).
+  ;; Accumulate little-endian 32-bit words over s[i..end) in 32-byte strides (high-offset-first BCE, zero bswap).
   (def- csum-sum-le-chunk ((s str) (i i64) (end i64) (acc i64)) -> i64
     (cond
+      ((fx<= (fx+ i 32) end)
+       (let* ((w7 (bytes-u32-at s (fx+ i 28))) (w6 (bytes-u32-at s (fx+ i 24)))
+              (w5 (bytes-u32-at s (fx+ i 20))) (w4 (bytes-u32-at s (fx+ i 16)))
+              (w3 (bytes-u32-at s (fx+ i 12))) (w2 (bytes-u32-at s (fx+ i 8)))
+              (w1 (bytes-u32-at s (fx+ i 4)))  (w0 (bytes-u32-at s i)))
+         (csum-sum-le-chunk s (fx+ i 32) end
+                            (fx+ acc (fx+ (fx+ (fx+ w0 w1) (fx+ w2 w3)) (fx+ (fx+ w4 w5) (fx+ w6 w7)))))))
       ((fx<= (fx+ i 16) end)
-       (let* ((w3 (bytes-u32-at s (fx+ i 12)))
-              (w2 (bytes-u32-at s (fx+ i 8)))
-              (w1 (bytes-u32-at s (fx+ i 4)))
-              (w0 (bytes-u32-at s i)))
+       (let* ((w3 (bytes-u32-at s (fx+ i 12))) (w2 (bytes-u32-at s (fx+ i 8)))
+              (w1 (bytes-u32-at s (fx+ i 4)))  (w0 (bytes-u32-at s i)))
          (csum-sum-le-chunk s (fx+ i 16) end (fx+ acc (fx+ (fx+ w0 w1) (fx+ w2 w3))))))
       ((fx<= (fx+ i 4) end)
        (csum-sum-le-chunk s (fx+ i 4) end (fx+ acc (bytes-u32-at s i))))
@@ -292,7 +281,6 @@
        (csum-sum-le-chunk s (fx+ i 2) end (fx+ acc (bytes-u16-at s i))))
       ((fx< i end) (fx+ acc (byte s i)))
       (t acc)))
-
   ;; Fold a < 2^58 little-endian one's-complement sum into a big-endian 16-bit sum (0..65535).
   (def- csum-le-to-be16 ((le i64)) -> i64
     (let* ((s1 (fx+ (fxand le 4294967295) (fxshr le 32)))
@@ -300,8 +288,7 @@
            (s3 (fx+ (fxand s2 65535) (fxshr s2 16)))
            (s4 (fx+ (fxand s3 65535) (fxshr s3 16))))
       (fxor (fxshl (fxand s4 255) 8) (fxshr s4 8))))
-
-  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..end) using 16B zero-bswap LE strides (chunked at 16 MiB).
+  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..end) using 32B zero-bswap LE strides (chunked at 16 MiB).
   (def- csum-sum-range ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end)
       acc
@@ -309,27 +296,35 @@
              (e1 (if (fx> rem 16777216) (fx+ i 16777216) end))
              (be16 (csum-le-to-be16 (csum-sum-le-chunk s i e1 0))))
         (csum-sum-range s e1 end (fx+ acc be16)))))
-
   ;; Fold one's-complement accumulator to 16-bit complement (exact for sums < 2^48, i.e., buffers up to ~8.5 GiB).
   (def- csum-fold16 ((acc i64)) -> i64
     (let* ((s1 (fx+ (fxand acc 65535) (fxshr acc 16)))
            (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
            (s3 (fx+ (fxand s2 65535) (fxshr s2 16))))
       (fxand (fxxor s3 65535) 65535)))
-
-  ;; Accumulate IPv4 or IPv6 TCP pseudo-header one's-complement sum without allocating.
-  (def- tcp-pseudo-sum ((family i64) (src-ip str) (dst-ip str) (tlen i64)) -> i64
-    (let* ((s0 (csum-sum-range src-ip 0 (len src-ip) 0))
-           (s1 (csum-sum-range dst-ip 0 (len dst-ip) s0)))
-      (if (fx= family 4)
-        (fx+ (fx+ s1 6) (fxand tlen 65535))
-        (fx+ (fx+ s1 6) (fx+ (fxand (fxshr tlen 16) 65535) (fxand tlen 65535))))))
-
+  ;; Direct little-endian u32 sum of validated 4-byte IPv4 or 16-byte IPv6 src/dst addresses (zero range-loop overhead).
+  (def- tcp-ip-le-sum ((family i64) (src-ip str) (dst-ip str)) -> i64
+    (if (fx= family 4)
+      (fx+ (bytes-u32-at src-ip 0) (bytes-u32-at dst-ip 0))
+      (fx+ (fx+ (fx+ (bytes-u32-at src-ip 12) (bytes-u32-at src-ip 8))
+                (fx+ (bytes-u32-at src-ip 4) (bytes-u32-at src-ip 0)))
+           (fx+ (fx+ (bytes-u32-at dst-ip 12) (bytes-u32-at dst-ip 8))
+                (fx+ (bytes-u32-at dst-ip 4) (bytes-u32-at dst-ip 0))))))
+  ;; Accumulate IPv4/IPv6 pseudo-header + s[0..slen) + extra BE16 sum in one LE chunk pass for slen <= 16 MiB.
+  (def- tcp-csum-fast ((family i64) (src-ip str) (dst-ip str) (tlen i64) (s str) (slen i64) (extra i64)) -> i64
+    (let ((ip-le (tcp-ip-le-sum family src-ip dst-ip))
+          (pt (if (fx= family 4)
+                (fx+ (fx+ 6 (fxand tlen 65535)) extra)
+                (fx+ (fx+ 6 (fx+ (fxand (fxshr tlen 16) 65535) (fxand tlen 65535))) extra))))
+      (csum-fold16
+        (if (fx<= slen 16777216)
+          (fx+ pt (csum-le-to-be16 (csum-sum-le-chunk s 0 slen ip-le)))
+          (csum-sum-range s 0 slen (fx+ pt (csum-le-to-be16 ip-le)))))))
   ;; Compute TCP checksum over IPv4 pseudo-header + raw TCP segment bytes (zero copy, zero alloc; preserves 64 MiB cap).
   (def os-net-tcp-checksum-v4 ((src-ip str) (dst-ip str) (tcp-bytes str)) -> i64
     (let ((tlen (len tcp-bytes)))
       (if (and (fx= (len src-ip) 4) (fx= (len dst-ip) 4) (fx<= tlen 67108852))
-        (csum-fold16 (csum-sum-range tcp-bytes 0 tlen (tcp-pseudo-sum 4 src-ip dst-ip tlen)))
+        (tcp-csum-fast 4 src-ip dst-ip tlen tcp-bytes tlen 0)
         (let ((pseudo (cat src-ip dst-ip (b2 0 6) (u16-be tlen) tcp-bytes)))
           (l2/l2l3-inet-checksum pseudo 0 (len pseudo))))))
 
@@ -337,7 +332,7 @@
   (def os-net-tcp-checksum-v6 ((src-ip str) (dst-ip str) (tcp-bytes str)) -> i64
     (let ((tlen (len tcp-bytes)))
       (if (and (fx= (len src-ip) 16) (fx= (len dst-ip) 16) (fx<= tlen 67108824))
-        (csum-fold16 (csum-sum-range tcp-bytes 0 tlen (tcp-pseudo-sum 6 src-ip dst-ip tlen)))
+        (tcp-csum-fast 6 src-ip dst-ip tlen tcp-bytes tlen 0)
         (let ((pseudo (cat src-ip dst-ip (u32-be tlen) (b4 0 0 0 6) tcp-bytes)))
           (l2/l2l3-inet-checksum pseudo 0 (len pseudo))))))
 
@@ -403,12 +398,12 @@
   (def- push-be16! ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
 
-  ;; Push a big-endian u32 into !strbuf.
+  ;; Push a big-endian u32 into !strbuf via hardware bswap32 (2 insns vs 12 software shifts/masks).
   (def- push-be32! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u32! sb (fxor (fxor (fxshl (fxand v 255) 24) (fxshl (fxand (fxshr v 8) 255) 16))
-                               (fxor (fxshl (fxand (fxshr v 16) 255) 8) (fxand (fxshr v 24) 255)))))
+    (let ((bw (u64->i64 (u64-and (u64-shr (u64-bswap (u64-or v 0)) 32) 4294967295))))
+      (strbuf-push-u32! sb (if (fixnump bw) bw 0))))
 
-  ;; Build a wire TCP segment with optional MSS option (when mss-opt > 0) and computed checksum (single alloc/copy).
+  ;; Build a wire TCP segment with optional MSS option (when mss-opt > 0) and computed checksum (single alloc/zero-copy freeze).
   (def os-net-tcp-build-segment ((family i64) (src-ip str) (dst-ip str)
                                  (src-port i64) (dst-port i64) (seq i64) (ack i64)
                                  (flags i64) (wnd i64) (mss-opt i64) (payload str)) -> str
@@ -434,8 +429,8 @@
                        (and (fx= (len src-ip) 4) (fx= (len dst-ip) 4))
                        (and (fx= (len src-ip) 16) (fx= (len dst-ip) 16)))))
       (if (and canon-ip (fx<= tlen pseudo-lim))
-        (let* ((csum (csum-fold16 (csum-sum-range payload 0 plen (fx+ (tcp-pseudo-sum family src-ip dst-ip tlen) hsum))))
-               ((sb !strbuf) (strbuf-new tlen))
+        (let* ((csum (tcp-csum-fast family src-ip dst-ip tlen payload plen hsum))
+               ((sb !strbuf) (strbuf-new (fx+ tlen 1)))
                ((sb !strbuf) (push-be32! sb (fxor (fxshl sp 16) dp)))
                ((sb !strbuf) (push-be32! sb seq32))
                ((sb !strbuf) (push-be32! sb ack32))
