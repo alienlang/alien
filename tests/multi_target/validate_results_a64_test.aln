@@ -2,7 +2,7 @@
 ;;; tests/multi_target/validate_results_a64_test.aln -- Run from the repository root:
 ;;; build/alien-run --lib-dir lib tests/multi_target/validate_results_a64_test.aln
 ;;; Checks bench/aarch64/validate_results_a64.aln rejection reasons, its
-;;; multi-file behavior, and the JSON emitted by bench/aarch64/mc_matrix.aln.
+;;; multi-file behavior, --mode rival, and the JSON from bench/aarch64/mc_matrix.aln.
 (import sh :as sh)
 (import str :as s)
 
@@ -234,6 +234,101 @@
        (check "all passing files give exit status 0" (= (car (run root (cons validator ok-paths))) 0))
        (check "no files gives exit status 2" (= (car (run root (list validator))) 2)))))
 
+;; One rival workload whose alien and c arms share the given members.
+(def- rival-load ((name str) (first str) (second str) (extra str)) -> str
+  (cat "{\"name\":\"" name "\",\"arms\":[" (arm first extra) "," (arm second extra) "]}"))
+
+;; A two-workload rival suite with SHA-256 parity.
+(def- rival-doc ((first str) (second str) (extra str)) -> str
+  (suite "" (rival-load "nbody" "alien" "c" (cat "\"output_sha256\":\"" (digest) "\""))
+         (rival-load "sieve" first second extra)))
+
+;; The second workload's digest member.
+(def- sha-member () -> str (cat "\"sha256\":\"" (digest) "\""))
+
+;; Rival documents and the reason --mode rival must give for each.
+(def- rival-cases () -> (list (list str))
+  (list
+    (list (rival-doc "alien" "c" (sha-member)) "")
+    (list (doc (cat "\"arms\":[" (arm "alien" (sha-member)) "," (arm "c" (sha-member)) ","
+                    (arm "rust" (sha-member)) "]")) "")
+    (list (rival-doc "alien" "c" "\"checksum\":42")
+          "workload sieve: rival mode: arm alien lacks sha256 or output_sha256")
+    (list (rival-doc "alien" "rust" (sha-member)) "workload sieve: rival mode: missing c arm")
+    (list (rival-doc "alien-fast" "c" (sha-member))
+          "workload sieve: rival mode: missing alien arm")
+    (list (s/replace-all (rival-doc "alien" "c" (sha-member)) "\"skips\":[]" "\"skips\":[\"c\"]")
+          "skips must be 0, empty or false in root")
+    (list (s/replace-all (rival-doc "alien" "c" (sha-member)) "\"qemu\":false" "\"qemu\":true")
+          "expected qemu=false")
+    (list (doc (cat "\"arms\":[" (arm "alien" (sha-member)) ","
+                    (arm "c" (cat "\"sha256\":\"" (s/replace-all (digest) "0" "1") "\"")) "]"))
+          "checksum mismatch between arms")
+    (list (doc (cat "\"min\":1,\"med\":2," (sha-member) ",\"expected_sha256\":\"" (digest) "\""))
+          "rival mode: workload has no arms")
+    (list (suite "" (rival-load "nbody" "alien" "c" (sha-member))
+                 (cat "{\"name\":\"flat\",\"min\":1,\"med\":2," (sha-member)
+                      ",\"expected_sha256\":\"" (digest) "\"}"))
+          "workload flat: rival mode: workload has no arms")))
+
+;; A rival pair whose alien and c arms carry their own provenance members.
+(def- prov ((alien-extra str) (c-extra str)) -> str
+  (doc (cat "\"arms\":[" (arm "alien" (cat (sha-member) alien-extra)) ","
+            (arm "c" (cat (sha-member) c-extra)) "]")))
+
+;; Only native AArch64 builds, with C in the c arm, may stand as rivals.
+(def- provenance-cases () -> (list (list str))
+  (list
+    (list (prov ",\"native\":true,\"language\":\"alien\",\"target\":\"aarch64-apple-darwin\""
+                ",\"native\":true,\"language\":\"C\",\"target\":\"aarch64-linux\"") "")
+    (list (prov "" ",\"target\":\"x86-64-linux\"") "rival mode: arm c: target must be aarch64")
+    (list (prov "" ",\"native\":false,\"language\":\"rust\",\"target\":\"wasm32\"")
+          "rival mode: arm c: native must be true")
+    (list (prov "" ",\"language\":\"rust\"") "rival mode: arm c: language must be c")
+    (list (prov ",\"target\":\"x86-64-linux\"" "") "rival mode: arm alien: target must be aarch64")
+    (list (prov ",\"native\":false" "") "rival mode: arm alien: native must be true")
+    (list (prov "" ",\"native\":\"false\"") "rival mode: arm c: native must be true")
+    (list (prov "" ",\"target\":7") "rival mode: arm c: target must be aarch64")
+    (list (prov ",\"target\":\"aarch64\"" ",\"target\":\"aarch64\"") "")
+    (list (prov "" ",\"target\":\"aarch64x86-64-linux\"") "rival mode: arm c: target must be aarch64")
+    (list (suite "" (rival-load "nbody" "alien" "c" (sha-member))
+                 (s/replace-all (rival-load "sieve" "alien" "c" (sha-member)) "\"arms\""
+                                "\"target\":\"aarch64x86-64-linux\",\"arms\""))
+          "workload sieve: rival mode: workload: target must be aarch64")
+    (list (s/replace-all (rival-doc "alien" "c" (sha-member)) "\"skips\":[]"
+                         "\"skips\":[],\"target\":\"aarch64x86-64-linux\"")
+          "rival mode: root: target must be aarch64")
+    (list (s/replace-all (prov "" "") "\"skips\":[]" "\"skips\":[],\"target\":\"x86-64-linux\"")
+          "rival mode: workload: target must be aarch64")
+    (list (s/replace-all (rival-doc "alien" "c" (sha-member)) "\"skips\":[]"
+                         "\"skips\":[],\"target\":\"x86-64-linux\"")
+          "rival mode: root: target must be aarch64")
+    (list (suite "" (rival-load "nbody" "alien" "c" (sha-member))
+                 (s/replace-all (rival-load "sieve" "alien" "c" (sha-member)) "\"arms\""
+                                "\"native\":false,\"arms\""))
+          "workload sieve: rival mode: workload: native must be true")))
+
+;; --mode rival rejects exactly what it should, and misuse exits 2.
+(def- rivals ((root str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((cases (append (rival-cases) (provenance-cases)))
+         (paths (write-cases dir cases 2000))
+         (validator (sh/path-join root "bench/aarch64/validate_results_a64.aln"))
+         (strict (run root (append (list validator "--mode" "rival") paths)))
+         (matrix (run root (list validator "--mode" "rival"
+                                 (sh/path-join root "bench/aarch64/results_a64.json"))))
+         (first (car paths)))
+    (+ (mismatches paths cases (s/split-lines (nth 1 strict)) 0)
+       (check "a failing rival file gives exit status 1" (= (car strict) 1))
+       (check "passing rival files give exit status 0"
+              (= (car (run root (list validator "--mode" "rival" first (nth 1 paths)))) 0))
+       (check "a scaling matrix is not a rival comparison" (= (car matrix) 1))
+       (check "default mode still accepts a rival document"
+              (= (car (run root (list validator first))) 0))
+       (check "an unknown mode exits 2" (= (car (run root (list validator "--mode" "riva" first))) 2))
+       (check "--mode without files exits 2" (= (car (run root (list validator "--mode" "rival"))) 2))
+       (check "a trailing --mode exits 2"
+              (= (car (run root (list validator first "--mode" "rival"))) 2)))))
+
 ;; The matrix driver's document must satisfy the validator, and its CPU-list
 ;; and slot-probe rules must hold.
 (def- emitted ((root str) (dir str)) -> i64 (!io !fs !exec)
@@ -256,9 +351,9 @@
     (if (not (sh/file-p (sh/path-join root "bench/aarch64/validate_results_a64.aln")))
       (progn (print "[FAIL] validate_results_a64_test: run from the repository root") 1)
       (let ((fails (sh/with-temp-dir "a64-validate"
-                     (lambda (dir) (+ (reasons root dir) (emitted root dir))))))
+                     (lambda (dir) (+ (reasons root dir) (rivals root dir) (emitted root dir))))))
         (if (= fails 0)
           (progn (print (cat "[PASS] validate_results_a64_test: "
-                             (str (length (all-cases)))
+                             (str (+ (length (all-cases)) (length (rival-cases)) (length (provenance-cases))))
                              " documents")) 0)
           (progn (print (cat "[FAIL] validate_results_a64_test: " (str fails) " failed")) 1))))))

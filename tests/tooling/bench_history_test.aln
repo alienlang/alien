@@ -2,8 +2,9 @@
 ;;; Exercises Schema v1 JSONL round-trip, idempotent --record and --backfill in an isolated git repo,
 ;;; P0 #1-flip detection, P0 >=10% -O1 compile regressions, P1 >=5% single-step regressions,
 ;;; P1 >=8% cumulative boiling-frog drift from all_time_best (--check vs --strict/--fail-on-best-drift),
-;;; P1 >=3% -Os/mobile/Wasm32 size and RSS growth, same-host vs cross-host profile handling, and live
-;;; --check / --summary against bench/history/*.jsonl.
+;;; P1 >=3% -Os/mobile/Wasm32 size and RSS growth, same-host vs cross-host profile handling,
+;;; aarch64_* hardware-suite isolation and validation, and live --check / --summary against
+;;; bench/history/*.jsonl.
 ;;; Run with: build/alien --strict-types --verify-ir --lib-dir lib --file tests/tooling/bench_history_test.aln --run main
 
 (import sh :as sh)
@@ -1920,6 +1921,294 @@
                 (fx= (j/jget-int (at sc-81 1) "open_best_info" -1) 1)
                 (has-finding (at sc-81 1) "open_all_time_drifts" "compile_wall_us.deltablue_o1_a64" "INFO" "volatile_best_drift_ge_8pct"))))))
 
+;; A synthetic real-hardware suite row; extra is "" or members ending in a comma.
+(def- mk-a64 ((suite str) (ts str) (sha str) (host str) (extra str) (wls str)) -> str
+  (cat "{\"schema\":1,\"kind\":\"suites_summary\",\"suite\":\"" suite "\",\"ts_utc\":\"" ts
+       "\",\"sha\":\"" sha "\",\"commit\":\"" sha sha sha sha
+       "\",\"host_profile\":\"" host "\",\"arch\":\"aarch64\",\"qemu\":false,\"skips\":0," extra
+       "\"workloads\":" wls ",\"best\":{},\"delta_vs_prev_pct\":{},\"delta_vs_best_pct\":{}}\n"))
+
+;; One workload with a timing, a rival ratio and a self-scaling ratio.
+(def- a64-wls ((t8 str) (vs-c str) (scale str)) -> str
+  (cat "{\"w\":{\"t8_ms\":" t8 ",\"vs_c\":" vs-c ",\"t8_vs_t1\":" scale "}}"))
+
+;; An aarch64_multicore row on day d (also used as its sha suffix).
+(def- mc-row ((d str) (host str) (t8 str) (vs-c str) (scale str)) -> str
+  (mk-a64 "aarch64_multicore" (cat "2026-12-0" d "T00:00:00Z") (cat "a64000000" d) host ""
+          (a64-wls t8 vs-c scale)))
+
+;; Series label of the Apple Silicon rows used below.
+(def- m4-series () -> str "aarch64_multicore@Apple M4 Pro/aarch64-apple-darwin")
+
+;; True iff some finding under key has this metric, series and reference sha.
+(def- (finding-ref-loop v) ((vs (vec (map str v))) (i i64) (metric str) (series str) (ref str)) -> bool
+  (and (fx< i (len vs))
+       (let ((f (at vs i)))
+         (or (and (equal (j/jget-str f "metric" "") metric)
+                  (equal (j/jget-str f "series" "") series)
+                  (equal (j/jget-str f "ref_sha" "") ref))
+             (finding-ref-loop vs (fx+ i 1) metric series ref)))))
+
+;; Looks up a finding by metric, series and reference sha in check output.
+(def- (finding-ref v) ((obj (? (map str v))) (key str) (metric str) (series str) (ref str)) -> bool
+  (and (not (null obj)) (finding-ref-loop (j/jget-vec obj key (vec)) 0 metric series ref)))
+
+;; True iff the check output reports no step or best findings at all.
+(def- (no-findings-p v) ((obj (? (map str v)))) -> bool
+  (and (not (null obj))
+       (equal (j/jget-str obj "status" "") "PASS")
+       (fx= (len (j/jget-vec obj "new_step_regressions" (vec))) 0)
+       (fx= (len (j/jget-vec obj "open_all_time_drifts" (vec))) 0)))
+
+;; Apple Silicon, ARM64 Linux and other targets never share a baseline.
+(def- test-a64-isolation ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* ((m4 "Apple M4 Pro")
+         (lx "CPU implementer 0x41 part 0xd4f")
+         (iso (run-scenario-full repo bin tmp "a64_iso" ""
+                (cat (mc-row "1" m4 "1.0" "1.5" "1.5") (mc-row "2" lx "100.0" "0.5" "0.5")
+                     (mc-row "3" m4 "1.0" "1.5" "1.5") (mc-row "4" lx "100.0" "0.5" "0.5"))
+                "" "--strict"))
+         (step (run-scenario-full repo bin tmp "a64_step" ""
+                 (cat (mc-row "1" m4 "1.0" "1.5" "1.5") (mc-row "2" lx "0.1" "9.0" "7.0")
+                      (mc-row "3" m4 "1.2" "0.9" "0.9"))
+                 "" ""))
+         (other (run-scenario-full repo bin tmp "a64_other" ""
+                  (cat (mk-a64 "aarch64_multicore" "2026-12-01T00:00:00Z" "a640000001" "Neoverse-N1"
+                               "\"target\":\"aarch64-linux\"," (a64-wls "1.0" "1.5" "1.5"))
+                       (mk-a64 "aarch64_multicore" "2026-12-02T00:00:00Z" "a640000002" "Neoverse-N1"
+                               "" (a64-wls "9.0" "0.5" "0.5"))
+                       (mk-a64 "aarch64_awfy" "2026-12-03T00:00:00Z" "a640000003" "Neoverse-N1"
+                               "\"target\":\"aarch64-linux\"," (a64-wls "9.0" "0.5" "0.5")))
+                  "" "--strict"))
+         (sum (run-in repo repo (list bin "--summary" "--root" (sh/path-join tmp "a64_step")))))
+    (->> fails
+      (chk "a64: M4 and ARM64 Linux rows never compare, even under --strict"
+           (and (fx= (at iso 0) 0) (no-findings-p (at iso 1))))
+      (chk "a64: target and suite also separate series"
+           (and (fx= (at other 0) 0) (no-findings-p (at other 1))))
+      (chk "a64: step regressions compare with the same host only"
+           (and (fx= (at step 0) 1)
+                (finding-ref (at step 1) "new_step_regressions" "workloads.w.t8_ms" (m4-series) "a640000001")
+                (has-finding (at step 1) "new_step_regressions" "workloads.w.t8_ms" "P1" "step_regression_ge_5pct")))
+      (chk "a64: a rival ratio dropping below 1.0 is P0"
+           (has-finding (at step 1) "new_step_regressions" "workloads.w.vs_c" "P0" "no1_rival_flip"))
+      (chk "a64: a self-scaling ratio dropping below 1.0 is P1, not a rival flip"
+           (and (has-finding (at step 1) "new_step_regressions" "workloads.w.t8_vs_t1" "P1"
+                             "step_regression_ge_5pct")
+                (fx= (j/jget-int (at step 1) "new_step_p0" -1) 1)
+                (fx= (j/jget-int (at step 1) "new_step_p1" -1) 2)))
+      (chk "a64: --summary prints the series and its historical step findings"
+           (and (fx= (at sum 0) 0)
+                (str-contains (at sum 1) (cat (m4-series) " (2 snapshots, 2026-12-01 to 2026-12-03)"))
+                (str-contains (at sum 1) "workloads=1 metrics=3 | open drift vs best: P0=1 P1=2")
+                (str-contains (at sum 1) (cat (m4-series) ".workloads.w.vs_c: 1.50 (a640000001)")))))))
+
+;; Cumulative drift gates only under --strict, and improvements stay clean.
+(def- test-a64-drift ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* ((rows (cat (mc-row "1" "Apple M4 Pro" "100" "1.5" "1.5")
+                    (mc-row "2" "Apple M4 Pro" "104" "1.5" "1.5")
+                    (mc-row "3" "Apple M4 Pro" "108.1" "1.5" "1.5")))
+         (lax (run-scenario-full repo bin tmp "a64_drift" "" rows "" ""))
+         (strict (run-scenario-full repo bin tmp "a64_drift_s" "" rows "" "--strict"))
+         (better (run-scenario-full repo bin tmp "a64_better" ""
+                   (cat (mc-row "1" "Apple M4 Pro" "2.0" "1.1" "1.1")
+                        (mc-row "2" "Apple M4 Pro" "1.0" "2.0" "3.0"))
+                   "" "--strict")))
+    (->> fails
+      (chk "a64: cumulative 8% drift is reported but passes without --strict"
+           (and (fx= (at lax 0) 0)
+                (has-finding (at lax 1) "open_all_time_drifts" "workloads.w.t8_ms" "P1"
+                             "all_time_best_drift_ge_8pct")))
+      (chk "a64: --strict fails on the cumulative drift" (fx= (at strict 0) 1))
+      (chk "a64: improvements pass" (and (fx= (at better 0) 0) (no-findings-p (at better 1)))))))
+
+;; Replaces the first occurrence of old in s.
+(def- swap-text ((s str) (old str) (new str)) -> str
+  (let ((i (string-find s old 0)))
+    (if (fx< i 0) s (cat (sub s 0 i) new (sub s (fx+ i (len old)) (len s))))))
+
+;; Count of rows that --check fails to reject with exit 2.
+(def- a64-accepted ((repo str) (bin str) (tmp str) (rows (list str)) (i i64)) -> i64 (!fs !exec !try)
+  (if (null rows) 0
+    (let ((res (run-scenario-full repo bin tmp (cat "a64_bad" (str i)) "" (car rows) "" "")))
+      (fx+ (if (fx= (at res 0) 2) 0 1)
+           (a64-accepted repo bin tmp (cdr rows) (fx+ i 1))))))
+
+;; A string of n zeros.
+(def- zeros ((n i64)) -> str
+  (if (fx<= n 0) "" (cat "0" (zeros (fx- n 1)))))
+
+;; Host labels that name no AArch64 CPU, in any casing or padding.
+(def- a64-bad-hosts () -> (list str)
+  (list "   " " arm64 " "ARM64" "AArch64" "Unknown" "amd epyc 9654" "INTEL XEON" "X86_64" "x86-64 host"
+        ;; JSON escapes, so the ledger decodes to real form feeds and vertical tabs.
+        "\\f" "\\u000b" "\\fArM64\\f" "\\u000bAARCH64"))
+
+;; One otherwise valid row per bad host label.
+(def- a64-host-rows ((hosts (list str))) -> (list str)
+  (if (null hosts) nil
+    (cons (mc-row "1" (car hosts) "1.0" "1.5" "1.5") (a64-host-rows (cdr hosts)))))
+
+;; Malformed or mislabelled hardware rows fail closed.
+(def- test-a64-validation ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* ((ok (mc-row "1" "Apple M4 Pro" "1.0" "1.5" "1.5"))
+         (bad (list (swap-text ok "\"qemu\":false" "\"qemu\":true")
+                    (swap-text ok "\"skips\":0" "\"skips\":1")
+                    (swap-text ok "\"skips\":0," "")
+                    (swap-text ok "\"arch\":\"aarch64\"" "\"arch\":\"x86_64\"")
+                    (swap-text ok "Apple M4 Pro" "unknown")
+                    (swap-text ok "Apple M4 Pro" "aarch64")
+                    (swap-text ok "Apple M4 Pro" "AMD EPYC-Genoa")
+                    (swap-text ok "Apple M4 Pro" "x86_64_192cpu")
+                    (swap-text ok "\"skips\":0," "\"skips\":0,\"target\":\"aarch64-linux\",")
+                    (swap-text ok "\"skips\":0," "\"skips\":0,\"target\":\"x86-64-linux\",")
+                    (swap-text ok "\"skips\":0," "\"skips\":0,\"total\":2,")
+                    (swap-text ok "\"t8_ms\"" "\"t8\"")
+                    (swap-text ok "\"t8_ms\":1.0" "\"t8_ms\":0")
+                    (swap-text ok "\"t8_ms\":1.0" "\"t8_ms\":\"1.0\"")
+                    (mk-a64 "aarch64_multicore" "2026-12-01T00:00:00Z" "a640000001" "Apple M4 Pro" "" "{}")
+                    (mk-a64 "aarch64_multicore" "2026-12-01T00:00:00Z" "a640000001" "Apple M4 Pro" ""
+                            "{\"w\":{}}")
+                    (swap-text ok "\"t8_ms\":1.0" (cat "\"t8_ms\":1" (zeros 400)))
+                    (swap-text (swap-text ok "Apple M4 Pro" " apple M4 Pro") "\"skips\":0,"
+                               "\"skips\":0,\"target\":\"aarch64-linux\",")))
+         (hosts (a64-host-rows (a64-bad-hosts)))
+         (good (run-scenario-full repo bin tmp "a64_good" "" ok "" ""))
+         (accepted (a64-accepted repo bin tmp bad 0))
+         (accepted-hosts (a64-accepted repo bin tmp hosts 100)))
+    (->> fails
+      (chk "a64: a well-formed row passes" (fx= (at good 0) 0))
+      (chk (cat "a64: all 18 malformed rows exit 2 (accepted=" (str accepted) ")") (fx= accepted 0))
+      (chk (cat "a64: all 13 non-AArch64 host labels exit 2 (accepted=" (str accepted-hosts) ")")
+           (fx= accepted-hosts 0)))))
+
+;; Series names of the findings under key, in output order.
+(def- (series-seq-loop v) ((vs (vec (map str v))) (i i64) (acc str)) -> str
+  (if (fx>= i (len vs)) acc
+    (series-seq-loop vs (fx+ i 1) (cat acc "|" (j/jget-str (at vs i) "series" "")))))
+
+;; Joined series names of the step findings in check output.
+(def- (step-series v) ((obj (? (map str v)))) -> str
+  (if (null obj) "" (series-seq-loop (j/jget-vec obj "new_step_regressions" (vec)) 0 "")))
+
+;; Grouping never collides or splits on CPU spelling, and findings keep series order.
+(def- test-a64-grouping ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* ((clash (run-scenario-full repo bin tmp "a64_clash" ""
+                  (cat (mk-a64 "aarch64_multicore" "2026-12-01T00:00:00Z" "a640000001" "cpu1"
+                               "\"target\":\"aarch64-linux\"," (a64-wls "1.0" "1.5" "1.5"))
+                       (mc-row "2" "cpu1/aarch64-linux" "9.0" "0.5" "0.5"))
+                  "" "--strict"))
+         (spelled (run-scenario-full repo bin tmp "a64_spelled" ""
+                    (cat (mc-row "1" "Apple M4 Pro" "1.0" "1.5" "1.5")
+                         (mc-row "2" " apple m4 pro " "9.0" "1.5" "1.5"))
+                    "" ""))
+         (two (run-scenario-full repo bin tmp "a64_two" ""
+                (cat (mc-row "1" "Apple M4 Pro" "1.0" "1.5" "1.5") (mc-row "2" "Neoverse-N1" "1.0" "1.5" "1.5")
+                     (mc-row "3" "Apple M4 Pro" "2.0" "1.5" "1.5") (mc-row "4" "Neoverse-N1" "2.0" "1.5" "1.5"))
+                "" "")))
+    (->> fails
+      (chk "a64: a cpu string containing a platform suffix does not join another series"
+           (and (fx= (at clash 0) 0) (no-findings-p (at clash 1))))
+      (chk "a64: casing and padding of one CPU do not split its series"
+           (and (fx= (at spelled 0) 1)
+                (has-finding (at spelled 1) "new_step_regressions" "workloads.w.t8_ms" "P1"
+                             "step_regression_ge_5pct")
+                (finding-ref (at spelled 1) "new_step_regressions" "workloads.w.t8_ms" (m4-series)
+                             "a640000001")))
+      (chk "a64: findings stay in series first-appearance order"
+           (equal (step-series (at two 1))
+                  (cat "|" (m4-series) "|aarch64_multicore@Neoverse-N1"))))))
+
+;; Canonical encodings of the aarch64_multicore lines, in ledger order.
+(def- mc-lines ((lines (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((str-contains (car lines) "\"suite\":\"aarch64_multicore\"")
+         (cons (j/encode (cdr (j/decode (car lines)))) (mc-lines (cdr lines))))
+        (t (mc-lines (cdr lines)))))
+
+;; Repeated runs of one commit must keep their recorded order across backfills.
+(def- test-a64-backfill-order ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str)
+  (!fs !exec !try)
+  (let* ((gdir (sh/path-join tmp "a64_order"))
+         (_mk (sh/mkdir-p gdir))
+         (_i (run-in repo gdir (list "git" "init" "-q")))
+         (_c1 (run-in repo gdir (list "git" "config" "user.name" "Test User")))
+         (_c2 (run-in repo gdir (list "git" "config" "user.email" "test@example.com")))
+         (_w1 (write-rel gdir "README" "x"))
+         (_ga (run-in repo gdir (list "git" "add" ".")))
+         (gc (run-in repo gdir (list "git" "commit" "-q" "-m" "seed")))
+         (rows (cat (mc-row "1" "Apple M4 Pro" "1.0" "1.5" "1.5")
+                    (mc-row "1" "Apple M4 Pro" "1.0" "1.5" "1.5")
+                    (mc-row "1" "Apple M4 Pro" "3.0" "1.5" "1.5")))
+         (_w2 (write-rel gdir "bench/history/suites_summary.jsonl" rows))
+         (bf (run-in repo repo (list bin "--backfill" "--root" gdir)))
+         (bf2 (run-in repo repo (list bin "--backfill" "--root" gdir)))
+         (after (or (sh/read-file-or (sh/path-join gdir "bench/history/suites_summary.jsonl") "") ""))
+         (chk2 (run-scenario-full repo bin tmp "a64_order_chk" "" after "" "")))
+    (->> fails
+      (chk "a64: repeated --backfill succeeds" (and (fx= (at gc 0) 0) (fx= (at bf 0) 0) (fx= (at bf2 0) 0)))
+      (chk "a64: --backfill keeps the order of equal-key hardware rows"
+           (equal (mc-lines (split-lines after)) (mc-lines (split-lines rows))))
+      (chk "a64: the regression in the last repeated run survives --backfill"
+           (and (fx= (at chk2 0) 1)
+                (has-finding (at chk2 1) "new_step_regressions" "workloads.w.t8_ms" "P1"
+                             "step_regression_ge_5pct"))))))
+
+;; First ledger line that holds an aarch64_multicore row.
+(def- first-mc-line ((lines (list str))) -> str
+  (cond ((null lines) "")
+        ((str-contains (car lines) "\"suite\":\"aarch64_multicore\"") (car lines))
+        (t (first-mc-line (cdr lines)))))
+
+;; The live baseline row parses fully: doubling one timing yields exactly one finding.
+(def- test-a64-live ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* ((raw (or (sh/read-file-or (sh/path-join repo "bench/history/suites_summary.jsonl") "") ""))
+         (line (first-mc-line (split-lines raw)))
+         (next (swap-text (swap-text (swap-text line "\"ts_utc\":\"2026" "\"ts_utc\":\"2027")
+                                     "\"commit\":\"5b2c091799" "\"commit\":\"6b2c091799")
+                          "\"sha\":\"5b2c091799\"" "\"sha\":\"6b2c091799\""))
+         (slow (swap-text next "\"t8_ms\":0.126," "\"t8_ms\":0.252,"))
+         (res (run-scenario-full repo bin tmp "a64_live" "" (cat line "\n" slow "\n") "" ""))
+         (sum (run-in repo repo (list bin "--summary" "--root" repo))))
+    (->> fails
+      (chk "a64: live baseline row is present and was perturbed"
+           (and (fx> (len line) 0) (not (equal next slow))))
+      (chk "a64: live baseline schema yields exactly the one injected regression"
+           (and (fx= (at res 0) 1)
+                (fx= (j/jget-int (at res 1) "new_step_p0" -1) 0)
+                (fx= (j/jget-int (at res 1) "new_step_p1" -1) 1)
+                (has-finding (at res 1) "new_step_regressions" "workloads.pmap_compute.t8_ms" "P1"
+                             "step_regression_ge_5pct")))
+      (chk "a64: live --summary lists the Apple Silicon series"
+           (and (fx= (at sum 0) 0)
+                (str-contains (at sum 1)
+                              "aarch64_multicore@Apple M4 Pro (Virtual)/aarch64-apple-darwin ("))))))
+
+;; --backfill rebuilds from git JSON, so it must carry hand-recorded rows over.
+(def- test-a64-backfill ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* ((gdir (sh/path-join tmp "a64_git"))
+         (_mk (sh/mkdir-p gdir))
+         (_i (run-in repo gdir (list "git" "init" "-q")))
+         (_c1 (run-in repo gdir (list "git" "config" "user.name" "Test User")))
+         (_c2 (run-in repo gdir (list "git" "config" "user.email" "test@example.com")))
+         (_w1 (write-rel gdir "bench/awfy/results.json"
+                (cat "{\"schema\":\"alien-awfy-bench/2\",\"arch\":\"x86_64\",\"geomean_vs_alien\":{\"c\":1.4},"
+                     "\"benchmarks\":[{\"id\":\"Richards\",\"vs_c\":1.05}]}")))
+         (_ga (run-in repo gdir (list "git" "add" ".")))
+         (gc (run-in repo gdir (list "git" "commit" "-q" "-m" "awfy")))
+         (row (mc-row "1" "Apple M4 Pro" "1.0" "1.5" "1.5"))
+         (_w2 (write-rel gdir "bench/history/suites_summary.jsonl" row))
+         (bf (run-in repo repo (list bin "--backfill" "--root" gdir)))
+         (bf2 (run-in repo repo (list bin "--backfill" "--root" gdir)))
+         (after (or (sh/read-file-or (sh/path-join gdir "bench/history/suites_summary.jsonl") "") "")))
+    (->> fails
+      (chk "a64: --backfill succeeds twice" (and (fx= (at gc 0) 0) (fx= (at bf 0) 0) (fx= (at bf2 0) 0)))
+      (chk "a64: --backfill keeps the hardware row exactly once beside rebuilt suites"
+           (and (str-contains after "\"suite\":\"awfy\"")
+                (str-contains after "\"suite\":\"aarch64_multicore\"")
+                (str-contains after "\"workloads\":{\"w\":{\"t8_ms\":1.0,\"t8_vs_t1\":1.5,\"vs_c\":1.5}}")
+                (fx= (verify-ledger gdir "suites_summary.jsonl" "suites_summary") 2))))))
+
 ;; Runs all bench_history checks inside scratch dir tmp and returns failure list.
 (def- run-all-checks ((repo str) (tmp str)) -> (list str) (!fs !exec !try)
   (let* ((bin (sh/path-join tmp "bench_history"))
@@ -1968,7 +2257,14 @@
       (test-w32-volatile-filter repo bin tmp)
       (test-w32-r2-seal repo bin tmp)
       (test-debt-bank-coverage-and-parity repo bin tmp)
-      (test-cohort-bridge-cli repo bin tmp))))
+      (test-cohort-bridge-cli repo bin tmp)
+      (test-a64-isolation repo bin tmp)
+      (test-a64-drift repo bin tmp)
+      (test-a64-validation repo bin tmp)
+      (test-a64-live repo bin tmp)
+      (test-a64-backfill repo bin tmp)
+      (test-a64-grouping repo bin tmp)
+      (test-a64-backfill-order repo bin tmp))))
 
 ;; Entry point executing all bench_history verification checks inside an isolated temp directory.
 (def main () -> str (!io !fs !exec !try)
@@ -1978,7 +2274,7 @@
                     (run-all-checks repo tmp)))))
     (if (null fails)
       (progn
-        (print "BENCH_HISTORY_TESTS_PASSED 125 checks")
+        (print "BENCH_HISTORY_TESTS_PASSED 148 checks")
         "BENCH_HISTORY_TESTS_PASSED")
       (progn
         (print-err (cat "BENCH_HISTORY_TESTS_FAILED: " (join-semi-loop (reverse fails) t (strbuf-new 256))))
