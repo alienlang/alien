@@ -630,19 +630,16 @@ static void rt_cublaslt_on_stream_free(RtState *st, CUstream stream) {
 }
 
 /* Release a complete or partially initialized library before trying the next one. */
-static void rt_lt_close_library(struct RtCublasLt *lt, bool cap_blocked) {
+static void rt_lt_close_library(struct RtCublasLt *lt, bool retain) {
     if (lt->pref16) lt->pref_destroy(lt->pref16);
     if (lt->no_workspace_pref) lt->pref_destroy(lt->no_workspace_pref);
     if (lt->pref) lt->pref_destroy(lt->pref);
     if (lt->transpose) lt->transform_destroy(lt->transpose);
     if (lt->handle) {
-        if (!cap_blocked && lt->destroy) {
-            lt->destroy(lt->handle);
-        } else if (cap_blocked) {
-            (void)rt_cublas_defer_stuck_handle((void *)lt->handle);
-        }
+        if (retain) (void)rt_cublas_defer_stuck_handle((void *)lt->handle);
+        else if (lt->destroy) lt->destroy(lt->handle);
     }
-    if (lt->lib) dlclose(lt->lib);
+    if (lt->lib && !retain) dlclose(lt->lib);
     lt->pref16 = lt->no_workspace_pref = lt->pref = NULL;
     lt->transpose = NULL;
     lt->handle = NULL;
@@ -680,7 +677,7 @@ static void rt_cublaslt_shutdown(RtState *st) {
     bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) rt_lt_entry_destroy(lt, &lt->entries[i]);
     for (int i = 0; i < lt->n_plain_entries; ++i) rt_lt_entry_destroy(lt, &lt->plain_entries[i]);
-    rt_lt_close_library(lt, cap_blocked);
+    rt_lt_close_library(lt, cap_blocked || st->poisoned); /* Destroy waits for queued GEMMs. */
     for (int i = 0; i < lt->n_bufs; ++i) rt_lt_free_bufs(st, &lt->bufs[i]);
     for (int i = 0; i < lt->n_retired; ++i) rt_lt_free_bufs(st, &lt->retired[i]);
     for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {

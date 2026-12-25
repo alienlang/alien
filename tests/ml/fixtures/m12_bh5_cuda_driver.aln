@@ -1,11 +1,12 @@
 ;;; tests/ml/fixtures/m12_bh5_cuda_driver.aln -- Pure-Alien fault-injected host-side CUDA ordering
-;;; and resource ownership suite (15 cases; retires tests/ml/fixtures/m12_bh5_cuda_driver.c).
+;;; and resource ownership suite (50 cases; retires tests/ml/fixtures/m12_bh5_cuda_driver.c).
 
 (import str :as s)
 
 (extern-c c-setenv "setenv" ((k c-str) (v c-str) (ov i32)) -> i32)
 (extern-c bh5-new "bh5_shim_new" () -> c-ptr)
-(extern-c bh5-teardown "bh5_shim_teardown" ((st c-ptr)) -> void)
+(extern-c bh5-teardown "bh5_shim_teardown" ((st c-ptr) (mode i32)) -> void)
+(extern-c bh5-complete "bh5_shim_complete" () -> void)
 (extern-c bh5-free "bh5_shim_free" ((st c-ptr)) -> void)
 (extern-c bh5-get "bh5_shim_get" ((st c-ptr) (k i32)) -> i64)
 (extern-c bh5-set "bh5_shim_set" ((st c-ptr) (k i32) (v i64)) -> void)
@@ -134,14 +135,17 @@
     (cond
       (timeout?
        (check! (and (fx= (bh5-get st 16) 0) (fx= (bh5-get st 18) 1)
-                    (fx= (bh5-get st 17) 0) (fx= (bh5-get st 20) 0)) "timeout phase 1")
+                    (fx= (bh5-get st 17) 0) (fx= (bh5-get st 20) 0)
+                    (fx= (bh5-get st 31) 1) (fx= (bh5-get st 32) 1)) "timeout phase 1")
        (check! (fx= (bh5-call st 11 h0 h1) 0) "second call times out")
        (check! (and (fx= (bh5-get st 16) 0) (fx= (bh5-get st 17) 0)
-                    (equal (err-code) "ERR_DIST_TIMEOUT")) "timeout phase 2")
+                    (fx= (bh5-get st 31) 1) (fx= (bh5-get st 32) 1)
+                    (fx= (bh5-get st 18) 1) (equal (err-code) "ERR_DIST_TIMEOUT")) "blocked retry preserves ring")
        (bh5-call st 12 0 0)
        (bh5-set st 4 0)
        (check! (fx= (bh5-call st 11 h0 h1) 0) "third call reaches pack error")
-       (check! (and (fx= (bh5-get st 16) 1) (fx= (bh5-get st 26) 1)) "meta_in_flight[1]"))
+       (check! (and (fx= (bh5-get st 16) 1) (fx= (bh5-get st 26) 1)
+                    (fx= (bh5-get st 31) 2) (fx= (bh5-get st 32) 0)) "meta_in_flight[1]"))
       (rec-err?
        (check! (and (fx= (bh5-get st 16) 0) (fx= (bh5-get st 18) 0) (fx= (bh5-get st 25) 0)) "record error state")
        (check! (and (equal (err-code) "ERR_CUDA") (s/contains (err-msg) "event record")) "record error msg"))
@@ -192,6 +196,286 @@
   (check! (fx= (bh5-call st 15 2147483392 0) 0) "hist INT32_MAX-255 reaches launch")
   (check! (and (fx= (bh5-get st 16) 1) (equal (err-code) "ERR_CUDA")) "reached launch stub"))
 
+;; Fails one bucket launch after its ring upload, leaving an initialized ring and a 50 ms teardown budget.
+(def- arm-ring! ((st int)) -> bool (!io !ffi)
+  (bh5-call st 9 2 0)
+  (check! (fx= (c-setenv "ALIEN_ML_NCCL_TIMEOUT_MS" "50" 1) 0) "setenv")
+  (let ((h0 (bh5-call st 19 4 0)) (h1 (bh5-call st 19 4 0)))
+    (check! (and (fx= (bh5-call st 11 h0 h1) 0) (fx= (bh5-get st 16) 1)) "bucket reaches pack error")
+    (bh5-call st 20 h0 0)
+    (bh5-call st 20 h1 0)
+    (check! (and (fx= (bh5-get st 22) 2) (fx= (bh5-get st 35) 1) (fx= (bh5-get st 36) 1)) "ring, flat buffer, pool")))
+
+;; Asserts that teardown unloaded no module, allocated nothing and destroyed neither a graph executable nor cuBLASLt.
+(def- retained! ((st int)) -> bool (!io !ffi)
+  (check! (and (fx= (bh5-get st 50) 0) (fx= (bh5-get st 15) 0)) "busy modules and graph executables are retained")
+  (check! (fx= (bh5-get st 51) 0) "teardown allocates no workspace")
+  (check! (and (fx= (bh5-get st 52) 0) (fx= (bh5-get st 53) 0)) "cuBLASLt outlives a poisoned drain"))
+
+;; A poisoned teardown never enters a blocking sync or cublasDestroy, allocates and frees nothing, and retains exactly
+;; devs + ring blocks, every module, graph executable and cuBLASLt library.
+(def- quarantine! ((st int) (devs i64) (ring i64)) -> bool (!io !ffi)
+  (check! (fx= (bh5-get st 20) 1) "failed drain poisons")
+  (retained! st)
+  (check! (and (fx= (bh5-get st 33) 0) (fx= (bh5-get st 40) 0)) "teardown never blocks")
+  (check! (fx= (bh5-get st 41) 0) "teardown frees nothing")
+  (check! (fx< (bh5-get st 34) 200) (cat "50 ms deadline overrun: " (str (bh5-get st 34)) " ms"))
+  (check! (and (fx= (bh5-get st 12) (fx+ devs ring)) (fx= (bh5-get st 13) ring)) "live resources retained")
+  (bh5-complete)
+  t)
+
+;; Cases: dlpack-{event-timeout,eager-timeout,no-query} (modes 1, 3, 5). Session shutdown must not retry the wait.
+(def- test-dlpack-stuck! ((st int) (mode i64)) -> bool (!io !ffi)
+  (arm-ring! st)
+  (bh5-call st 21 mode 0)
+  (bh5-teardown st 2)
+  (quarantine! st 3 (bh5-get st 28))) ; flat buffer + both pooled blocks
+
+;; Case: dlpack-event-ready. An ordinary drain still blocks on the event; teardown polls it, then frees everything.
+(def- test-dlpack-ready! ((st int)) -> bool (!io !ffi)
+  (arm-ring! st)
+  (bh5-call st 21 2 0)
+  (check! (and (fx= (bh5-call st 22 0 0) 1) (fx= (bh5-get st 37) 0)) "ordinary drain clears the event")
+  (check! (fx> (bh5-get st 33) 2) "ordinary drain blocks")
+  (bh5-call st 21 2 0)
+  (bh5-teardown st 0)
+  (check! (and (fx= (bh5-get st 20) 0) (fx= (bh5-get st 33) 0) (fx= (bh5-get st 37) 0)) "ready event drains by polling"))
+
+;; Cases: flat-oom-graph (default stream stuck) and flat-oom-shutdown (comm stream stuck, no graph pre-drain).
+(def- test-flat-oom! ((st int) (graph? bool)) -> bool (!io !ffi)
+  (arm-ring! st)
+  (let ((h0 (bh5-call st 19 200000 0)) (h1 (bh5-call st 19 200000 0)))
+    (bh5-set st 6 1)
+    (check! (and (fx= (bh5-call st 11 h0 h1) 0) (equal (err-code) "ERR_OOM")) "flat buffer growth fails")
+    (check! (and (fx= (bh5-get st 35) 0) (fx= (bh5-get st 36) 1)) "ring outlives flat buffer")
+    (bh5-call st 20 h0 0)
+    (bh5-call st 20 h1 0))
+  (if graph? (bh5-set st 38 4) (bh5-set st 11 2))
+  (let ((pooled (if graph? (bh5-get st 22) 0))) ; only session shutdown owns the pool
+    (bh5-teardown st (if graph? 2 1))
+    (quarantine! st pooled (bh5-get st 28))))
+
+;; Cases: combined-stuck and combined-ready. A graph, the ring, DLPack, colred, paged attention, the NVFP4 stream
+;; and cuBLAS all reach one session shutdown, which either retains everything without blocking or releases it all.
+(def- test-combined! ((st int) (stuck? bool)) -> bool (!io !ffi)
+  (capture! st)
+  (arm-ring! st)
+  (bh5-call st 18 0 0)
+  (bh5-call st 27 0 0)
+  (bh5-call st 23 0 0)
+  (check! (fx= (bh5-call st 13 4096 0) 1) "paged-attention workspace")
+  (bh5-call st 21 (if stuck? 1 2) 0)
+  (bh5-teardown st 2)
+  (if stuck?
+    (quarantine! st 7 (bh5-get st 28)) ; flat buffer, two pooled blocks, graph block, three workspaces
+    (check! (and (fx= (bh5-get st 20) 0) (fx= (bh5-get st 40) 1) (fx= (bh5-get st 15) 1) (fx= (bh5-get st 50) 3)
+                 (fx= (bh5-get st 52) 1) (fx= (bh5-get st 53) 1))
+            "healthy shutdown destroys cuBLAS, cuBLASLt and the graph and unloads all three modules")))
+
+;; Cases: one failed sync (bad) must poison the session and retain devs blocks. aux? first runs a real fork/use/join.
+(def- test-sync-error! ((st int) (null? bool) (aux? bool) (bad i64) (devs i64)) -> bool (!io !ffi)
+  (bh5-call st 18 0 0)
+  (if null? (bh5-call st 24 0 0) (bh5-call st 23 0 0))
+  (bh5-call st 20 (bh5-call st 19 4 0) 0)
+  (bh5-set st 39 bad)
+  (if (fx= bad 6) (bh5-call st 26 0 0) 0)
+  (if aux?
+    (check! (and (fx= (bh5-call st 25 0 0) (if (fx= bad 5) 0 1)) (fx= (bh5-get st 20) (if (fx= bad 5) 1 0))
+                 (fx= (bh5-get st 23) 2)) "only a failed aux join poisons")
+    t)
+  (bh5-teardown st 2)
+  (check! (and (fx= (bh5-get st 20) (if (fx= bad 0) 0 1)) (fx= (bh5-get st 12) devs)) "poisoned session retains blocks")
+  (check! (fx= (bh5-get st 40) (if (or (fx= bad 0) (fx= bad 4)) 1 0)) "cuBLAS outlives a poisoned drain")
+  (check! (fx= (bh5-get st 50) (cond ((fx= bad 0) 2) ((fx= bad 4) 1) (t 0))) "only drained modules are unloaded")
+  (if (and (fx> bad 0) (not (fx= bad 4))) (check! (fx= (bh5-get st 41) 0) "poisoned drain frees nothing") t)
+  (if (fx= bad 0) nil (bh5-complete))
+  t)
+
+;; Asserts what a poisoned session releases once one poll proves it idle: the pooled block and the module that colred
+;; does not own. The devs blocks and both cuBLAS libraries stay.
+(def- idle-poisoned! ((st int) (devs i64)) -> bool (!io !ffi)
+  (check! (and (fx= (bh5-get st 20) 1) (fx= (bh5-get st 33) 0) (fx= (bh5-get st 40) 0)) "idle poisoned session never blocks")
+  (check! (and (fx= (bh5-get st 41) 1) (fx= (bh5-get st 12) devs)) "only the pooled block is released")
+  (check! (fx= (bh5-get st 50) 1) "the colred module is retained")
+  (check! (and (fx= (bh5-get st 51) 0) (fx= (bh5-get st 52) 0) (fx= (bh5-get st 53) 0)) "no cuBLAS rebind or cuBLASLt destroy")
+  (bh5-complete)
+  t)
+
+;; Cases: null-streams-poisoned (0, idle), poisoned-busy (1, default stream stuck under a live graph), poisoned-no-query
+;; (2, a real driver without cuStreamQuery) and poisoned-mock-no-query (3). Shutdown never synchronizes a session
+;; poisoned earlier. It keeps the cuBLAS workspace either way, and everything else unless one poll proves it idle.
+(def- test-poisoned! ((st int) (kind i64)) -> bool (!io !ffi)
+  (if (fx= kind 1) (capture! st) 0)
+  (bh5-call st 18 0 0)
+  (bh5-call st 27 0 0)
+  (bh5-call st 20 (bh5-call st 19 4 0) 0)
+  (if (fx= kind 0) (bh5-call st 24 0 0) 0)
+  (if (fx= kind 1) (bh5-set st 38 4) nil)
+  (if (fx>= kind 2) (bh5-set st 42 1) nil)
+  (if (fx= kind 3) (bh5-set st 43 1) nil)
+  (bh5-set st 20 1)
+  (bh5-teardown st 2)
+  (if (or (fx= kind 0) (fx= kind 3))
+    (idle-poisoned! st 1)
+    (progn
+      (check! (fx= (bh5-get st 55) 1) "a sealed wait reports NOT_READY")
+      (quarantine! st (if (fx= kind 1) 3 2) 0))))
+
+;; Cases: colred-poisoned-{busy,no-query,ready} (0, 1, 2). Every stream is idle, so only the pending column-reduction
+;; event can prove the session busy. Its workspace and module stay even once the event is ready.
+(def- test-colred-poisoned! ((st int) (kind i64)) -> bool (!io !ffi)
+  (bh5-call st 23 0 0)
+  (bh5-call st 20 (bh5-call st 19 4 0) 0)
+  (bh5-call st 28 (if (fx= kind 1) 0 1) 0)
+  (bh5-set st 38 (if (fx= kind 0) 1 0))
+  (bh5-set st 20 1)
+  (bh5-teardown st 2)
+  (if (fx= kind 2) (idle-poisoned! st 1) (quarantine! st 2 0)))
+
+;; Case: ext-free-sync-error. A freed DLPack import runs its deleter only after a successful sync.
+(def- test-ext-free! ((st int)) -> bool (!io !ffi)
+  (let ((h0 (bh5-call st 29 0 0)) (h1 (bh5-call st 29 0 0)))
+    (check! (and (not (= h0 0)) (not (= h1 0))) "import two tensors")
+    (bh5-call st 20 h0 0)
+    (check! (and (fx= (bh5-get st 54) 1) (fx= (bh5-get st 20) 0)) "a drained import is returned once")
+    (bh5-set st 39 1)
+    (bh5-call st 20 h1 0)
+    (check! (and (fx= (bh5-get st 54) 1) (fx= (bh5-get st 20) 1)) "an undrained import is retained and poisons")
+    (bh5-set st 39 0)
+    (bh5-teardown st 2)
+    t))
+
+;; Cases: adopted-{clean,busy,null-busy,saved-busy,saved-null-busy,replay-busy} (0 to 5). alien_ml_ffi_destroy runs while a
+;; caller stream is adopted. Work on that stream, on a NULL one, on the saved session stream (NULL or not) or in an async
+;; plan replay must seal a poisoned session, which then returns no import. The live export outlives destroy through a
+;; keepalive in every case.
+(def- test-adopted! ((st int) (kind i64)) -> bool (!io !ffi)
+  (capture! st)
+  (bh5-call st 18 0 0)
+  (bh5-call st 20 (bh5-call st 19 4 0) 0)
+  (check! (not (= (bh5-call st 29 0 0) 0)) "import a tensor")
+  (bh5-call st 30 (if (fx= kind 2) 1 0) (if (fx= kind 4) 1 0))
+  (cond
+    ((fx= kind 5) (bh5-call st 32 0 0))
+    ((fx>= kind 3) (bh5-call st 24 0 0))
+    (t 0))
+  (bh5-set st 38 (cond ((fx= kind 1) 3) ((fx= kind 2) 6) ((fx= kind 3) 4) ((fx= kind 4) 6) ((fx= kind 5) 1) (t 0)))
+  (if (fx> kind 0) (bh5-set st 20 1) nil)
+  (bh5-teardown st 3)
+  (if (fx= kind 0)
+    (check! (and (fx= (bh5-get st 12) 1) (fx= (bh5-get st 54) 1) (fx= (bh5-get st 15) 1) (fx= (bh5-get st 40) 1)
+                 (fx= (bh5-get st 50) 2)) "a clean destroy releases all but the export")
+    (progn
+      (retained! st)
+      (check! (and (fx= (bh5-get st 33) 0) (fx= (bh5-get st 40) 0) (fx= (bh5-get st 41) 0) (fx= (bh5-get st 12) 4))
+              "adopted work retains every block without blocking")
+      (check! (fx= (bh5-get st 54) 0) "a busy import is never returned")))
+  (check! (fx= (bh5-call st 31 0 0) 1) "the export keeps the driver mapped")
+  (if (fx= kind 0) nil (bh5-complete))
+  t)
+
+;; Cases: adopted-ring-busy (the adopted stream is stuck) and adopted-ring-replay (an async plan replay is). The session
+;; is healthy and its ring gives destroy a 50 ms budget, so destroy must poll, then poison and retain everything.
+(def- test-adopted-ring! ((st int) (replay? bool)) -> bool (!io !ffi)
+  (arm-ring! st)
+  (bh5-call st 30 0 0)
+  (if replay? (bh5-call st 32 0 0) (progn (bh5-set st 38 3) 0))
+  (check! (fx= (bh5-get st 20) 0) "session starts healthy")
+  (let ((ring (bh5-get st 28))) ; destroy frees the session
+    (bh5-teardown st 3)
+    (check! (fx= (bh5-call st 31 0 0) 1) "the export keeps the driver mapped")
+    (quarantine! st 4 ring))) ; flat buffer, both pooled blocks, exported block
+
+;; Case: ring-pageable-retry. A pageable upload blocked by a busy comm stream keeps the ring cursor.
+(def- test-pageable-retry! ((st int)) -> bool (!io !ffi)
+  (bh5-call st 9 4 0)
+  (bh5-set st 9 1)
+  (check! (fx= (c-setenv "ALIEN_ML_NCCL_TIMEOUT_MS" "1" 1) 0) "setenv")
+  (let ((h0 (bh5-call st 19 4 0)) (h1 (bh5-call st 19 4 0)))
+    (check! (and (fx= (bh5-call st 11 h0 h1) 1) (fx= (bh5-get st 31) 1)) "first pageable bucket uses slot 0")
+    (bh5-set st 9 0)
+    (check! (and (fx= (bh5-call st 11 h0 h1) 0) (fx= (bh5-call st 11 h0 h1) 0) (equal (err-code) "ERR_DIST_TIMEOUT")
+                 (fx= (bh5-get st 31) 1) (fx= (bh5-get st 16) 2) (fx= (bh5-get st 20) 0)) "blocked retries keep the cursor")
+    (bh5-call st 12 0 0)
+    (bh5-set st 9 1)
+    (check! (and (fx= (bh5-call st 11 h0 h1) 1) (fx= (bh5-get st 31) 2)) "drained retry uses slot 1")
+    (bh5-call st 20 h0 0)
+    (bh5-call st 20 h1 0)
+    (bh5-teardown st 2)
+    (check! (fx= (bh5-get st 20) 0) "pageable ring drains")))
+
+;; Cases: stream-bind-drain-error (cuBLAS unbind also fails) and cublas-drain-error. The side stream cannot drain.
+(def- test-cublas-retain! ((st int) (unbind? bool)) -> bool (!io !ffi)
+  (if unbind? (progn (test-stream-bind! st) (bh5-set st 7 1)) (progn (bh5-call st 18 0 0) (bh5-call st 27 0 0) t))
+  (bh5-set st 2 1)
+  (bh5-teardown st (if unbind? 0 2))
+  (retained! st)
+  (check! (and (fx= (bh5-get st 20) 1) (fx= (bh5-get st 12) 1) (fx= (bh5-get st 40) 0)) "cuBLAS workspace retained")
+  (bh5-complete)
+  t)
+
+;; Missing query poisons the graph pre-drain; a wedged stream (2) tests standalone shutdown even after abort.
+;; An abort that releases the stream (1) must still drain and free everything within the same deadline.
+;; Only the mock driver may reclaim the quarantined endpoints after explicitly completing the upload.
+(def- teardown! ((st int) (name str)) -> bool (!io !ffi)
+  (let ((busy (equal name "ring-event-timeout")) (rel (equal name "ring-event-error")) (ring (bh5-get st 28)))
+    (if busy (bh5-set st 11 2) nil)
+    (if (equal name "stream-bind") (bh5-set st 7 1) nil) ; A failed cuBLAS unbind still drains and frees.
+    (if rel
+      (progn (bh5-set st 11 1) (check! (fx= (c-setenv "ALIEN_ML_NCCL_TIMEOUT_MS" "400" 1) 0) "setenv"))
+      nil)
+    (bh5-teardown st (if busy 1 0))
+    (check! (or (not rel) (and (fx= (bh5-get st 17) 1) (fx= (bh5-get st 20) 0))) "abort leaves time to drain")
+    (if (or busy (equal name "ring-pack-error"))
+      (progn
+        (check! (and (fx= (bh5-get st 20) 1) (fx= (bh5-get st 18) 1)
+                     (fx= (bh5-get st 17) (if busy 1 0))
+                     (fx= (bh5-get st 12) (fx+ ring 1)) (fx= (bh5-get st 13) ring))
+                "undrained upload retains host ring, device ring and flat buffer")
+        (bh5-complete)
+        t)
+      t)))
+
+;; Runs the cases that own their teardown. False when name is not one of them.
+(def- stuck-case! ((st int) (name str)) -> bool (!io !ffi)
+  (cond
+    ((equal name "dlpack-event-timeout") (test-dlpack-stuck! st 1))
+    ((equal name "dlpack-eager-timeout") (test-dlpack-stuck! st 3))
+    ((equal name "dlpack-no-query") (test-dlpack-stuck! st 5))
+    ((equal name "dlpack-event-ready") (test-dlpack-ready! st))
+    ((equal name "flat-oom-graph") (test-flat-oom! st t))
+    ((equal name "flat-oom-shutdown") (test-flat-oom! st nil))
+    ((equal name "stream-bind-drain-error") (test-cublas-retain! st t))
+    ((equal name "cublas-drain-error") (test-cublas-retain! st nil))
+    ((equal name "combined-stuck") (test-combined! st t))
+    ((equal name "combined-ready") (test-combined! st nil))
+    ((equal name "ring-pageable-retry") (test-pageable-retry! st))
+    ((equal name "null-streams-poisoned") (test-poisoned! st 0))
+    ((equal name "poisoned-busy") (test-poisoned! st 1))
+    ((equal name "poisoned-no-query") (test-poisoned! st 2))
+    ((equal name "poisoned-mock-no-query") (test-poisoned! st 3))
+    ((equal name "colred-poisoned-busy") (test-colred-poisoned! st 0))
+    ((equal name "colred-poisoned-no-query") (test-colred-poisoned! st 1))
+    ((equal name "colred-poisoned-ready") (test-colred-poisoned! st 2))
+    ((equal name "ext-free-sync-error") (test-ext-free! st))
+    ((equal name "adopted-clean") (test-adopted! st 0))
+    ((equal name "adopted-busy") (test-adopted! st 1))
+    ((equal name "adopted-null-busy") (test-adopted! st 2))
+    ((equal name "adopted-saved-busy") (test-adopted! st 3))
+    ((equal name "adopted-saved-null-busy") (test-adopted! st 4))
+    ((equal name "adopted-replay-busy") (test-adopted! st 5))
+    ((equal name "adopted-ring-busy") (test-adopted-ring! st nil))
+    ((equal name "adopted-ring-replay") (test-adopted-ring! st t))
+    ((equal name "null-streams-clean") (test-sync-error! st t t 0 0))
+    ((equal name "null-streams-sync-error") (test-sync-error! st t nil 1 2))
+    ((equal name "null-streams-aux-error") (test-sync-error! st t t 2 2))
+    ((equal name "aux-join-error") (test-sync-error! st nil t 5 3))
+    ((equal name "aux-sync-error") (test-sync-error! st nil t 2 3))
+    ((equal name "adopted-sync-error") (test-sync-error! st nil nil 6 3))
+    ((equal name "nvfp4-sync-error") (test-sync-error! st nil nil 3 3))
+    ((equal name "colred-sync-error") (test-sync-error! st nil nil 4 1)) ; the drained rest was released
+    (t nil)))
+
 ;; Dispatches one named case and checks leak-free teardown.
 (def main () -> i64 (!io !ffi)
   (let* ((av (sys-argv))
@@ -199,24 +483,27 @@
     (check! (fx> (len tname) 0) "argc == 2")
     (let ((st (bh5-new)))
       (check! (not (= st 0)) "state_new")
-      (cond
-        ((equal tname "graph-free") (test-graph-free! st nil))
-        ((equal tname "graph-free-sync-error") (test-graph-free! st t))
-        ((equal tname "graph-begin") (test-graph-begin! st nil))
-        ((equal tname "graph-begin-sync-error") (test-graph-begin! st t))
-        ((equal tname "graph-destroy-error") (test-graph-destroy-err! st nil))
-        ((equal tname "graph-capture-mode-error") (test-graph-destroy-err! st t))
-        ((equal tname "graph-comm-timeout") (test-graph-comm-timeout! st))
-        ((equal tname "stream-bind") (test-stream-bind! st))
-        ((equal tname "ring-retry") (test-ring-retry! st))
-        ((equal tname "ring-pack-error") (test-ring-fence! st nil nil))
-        ((equal tname "ring-event-error") (test-ring-fence! st t nil))
-        ((equal tname "ring-event-timeout") (test-ring-fence! st t t))
-        ((equal tname "ring-pageable-fallback") (test-ring-fallback! st))
-        ((equal tname "paged-workspace-retry") (test-paged-ws-retry! st))
-        ((equal tname "rep-history-bound") (test-rep-history! st))
-        (t (check! nil (cat "unknown test case: " tname))))
-      (bh5-teardown st)
+      (if (stuck-case! st tname)
+        t
+        (progn
+          (cond
+            ((equal tname "graph-free") (test-graph-free! st nil))
+            ((equal tname "graph-free-sync-error") (test-graph-free! st t))
+            ((equal tname "graph-begin") (test-graph-begin! st nil))
+            ((equal tname "graph-begin-sync-error") (test-graph-begin! st t))
+            ((equal tname "graph-destroy-error") (test-graph-destroy-err! st nil))
+            ((equal tname "graph-capture-mode-error") (test-graph-destroy-err! st t))
+            ((equal tname "graph-comm-timeout") (test-graph-comm-timeout! st))
+            ((equal tname "stream-bind") (test-stream-bind! st))
+            ((equal tname "ring-retry") (test-ring-retry! st))
+            ((equal tname "ring-pack-error") (test-ring-fence! st nil nil))
+            ((equal tname "ring-event-error") (test-ring-fence! st t nil))
+            ((equal tname "ring-event-timeout") (test-ring-fence! st t t))
+            ((equal tname "ring-pageable-fallback") (test-ring-fallback! st))
+            ((equal tname "paged-workspace-retry") (test-paged-ws-retry! st))
+            ((equal tname "rep-history-bound") (test-rep-history! st))
+            (t (check! nil (cat "unknown test case: " tname))))
+          (teardown! st tname)))
       (check! (and (fx= (bh5-get st 19) 0) (fx= (bh5-get st 12) 0)
                    (fx= (bh5-get st 13) 0) (fx= (bh5-get st 14) 0))
               "state_free leak check")

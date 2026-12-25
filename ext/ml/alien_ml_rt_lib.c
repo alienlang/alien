@@ -1146,14 +1146,6 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
         rt_cu_aux_force_join(st);
     }
     ffi_dw_destroy_session_locked(st, slot);
-    if (st->is_cuda && st->dlpack_stream_active) {
-        if (st->cu.loaded && st->cu.cuStreamSynchronize &&
-            !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
-            (void)st->cu.cuStreamSynchronize(st->cu.stream);
-        }
-        st->cu.stream = st->dlpack_saved_stream;
-        st->dlpack_stream_active = false;
-    }
     /* rt_cleanup_all_ex unbinds the session context (leaving NULL) and closes the session's driver handle. The
      * calling thread gets the binding it had on entry back, also when that was the session's own primary
      * context and the host still holds it (PyTorch on the same GPU). */
@@ -1162,19 +1154,18 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     FfiCudaKeep keep;
     memset(&keep, 0, sizeof(keep));
     if (prev_known) keep = ffi_cuda_keep(st);
-    if (g_ffi_bind_failed) {
-        ffi_cuda_abandon(st);
-    } else if (st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
-        (void)rt_cuda_drain_async_dma(st);
-        (void)rt_plan_join_async_all(st);
-        (void)rt_cuda_sync(st);
+    bool cu_live = !g_ffi_bind_failed && st->is_cuda && st->cu.loaded;
+    if (g_ffi_bind_failed) ffi_cuda_abandon(st);
+    /* Drain or seal while an adopted caller stream is still selected, then restore ours. The drain also joins
+     * async copies and plan replays, so no wait precedes it and escapes its deadline. Destroy live CUDA
+     * Graphs before unloading FFI PTX modules or freeing captured scratch (rt_cgraph_shutdown_all is
+     * idempotent and rt_cuda_shutdown will observe 0 live graphs). */
+    if (cu_live) rt_cgraph_shutdown_all_prepare(st);
+    if (st->is_cuda && st->dlpack_stream_active) {
+        st->cu.stream = st->dlpack_saved_stream;
+        st->dlpack_stream_active = false;
     }
-    /* Destroy live CUDA Graphs before unloading FFI PTX modules or freeing captured scratch
-     * (rt_cgraph_shutdown_all is idempotent and rt_cuda_shutdown will observe 0 live graphs). */
-    if (!g_ffi_bind_failed && st->is_cuda && st->cu.loaded) {
-        rt_cgraph_shutdown_all_prepare(st);
-        rt_cgraph_shutdown_all(st);
-    }
+    if (cu_live) rt_cgraph_shutdown_all(st);
     bool cuda_abandon = g_ffi_bind_failed || st->cu.is_capturing || st->cu.capture_stuck;
     ffi_pinned_cleanup_session(st, slot->session_id);
     ffi_shampoo_cleanup_session(st, slot->session_id, cuda_abandon || st->poisoned);

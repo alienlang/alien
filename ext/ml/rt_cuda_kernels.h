@@ -958,7 +958,6 @@ static void rt_topk_fast_unbind(const RtState *st); /* rt_cuda_topk_fast.h (CR7-
 static void rt_cuda_cast_unbind(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
 
 static void rt_nccl_p2p_on_cuda_dlclose(void *dl_handle); /* rt_nccl_p2p.h */
-static void rt_cu_aux_force_join(RtState *st); /* rt_cuda_graph.h */
 #if defined(__linux__)
 /* CUDA 12/13 libcublasLt.so / libcublas.so register lazy C++/driver teardown hooks on first
  * matmul that run during cuDevicePrimaryCtxRelease() and exit(). Pin already-loaded physical
@@ -997,9 +996,8 @@ static void rt_pin_cublas_libs_nodelete(const RtState *st) { (void)st; }
 static void rt_kernel_ht_rehash(RtState *st);
 static void rt_kernel_free_rebuild(RtState *st);
 
-/* Shared capture-safety release gate: returns true iff obj may be destroyed immediately;
- * when capture exit is unconfirmed (is_capturing || capture_stuck), quarantines obj in the
- * process-lifetime deferred owner so teardown never synchronizes behind a stuck capture. */
+/* True if obj may be destroyed now. While capture exit is unconfirmed, quarantines obj for the process
+ * lifetime instead, so teardown never synchronizes behind a stuck capture. */
 static inline bool rt_cuda_can_destroy_now(const RtState *st, void *obj) {
     if (st && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck) return true;
     if (st && (st->cu.is_capturing || st->cu.capture_stuck)) (void)rt_cublas_defer_stuck_handle(obj);
@@ -1054,17 +1052,11 @@ static void rt_cuda_shutdown(RtState *st) {
     if (st->cu.loaded) {
         rt_pin_cublas_libs_nodelete(st);
         rt_cgraph_shutdown_all_prepare(st);
-        if (!st->cu.is_capturing && !st->cu.capture_stuck) {
-            rt_cu_aux_force_join(st);
-            if (!st->poisoned && st->cu.aux_stream && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
-            if (!st->poisoned && st->cu.stream) (void)rt_cuda_sync(st);
-        }
         /* 1. Destroy every CUDA Graph (and release its pinned/deferred blocks) BEFORE unloading
          *    any PTX module, cuBLAS/cuBLASLt state or side stream that its nodes reference. */
         rt_cgraph_shutdown_all(st);
         /* 2. Side streams (S11 streams_state): drain, restore the default stream. */
         rt_cuda_streams_shutdown(st);
-        if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.stream) (void)rt_cuda_sync(st);
         /* 3. Libraries: release engine cuBLASLt caches BEFORE tearing down cuBLAS/cuBLASLt. */
         if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
         if (st->cu.qm_teardown) st->cu.qm_teardown(st);
@@ -1083,20 +1075,13 @@ static void rt_cuda_shutdown(RtState *st) {
         st->cu.optim_ctx = NULL;
         bool cap_blk = st->cu.is_capturing || st->cu.capture_stuck;
         bool dev_free_ok = !cap_blk && st->cu.cuMemFree_v2 != NULL;
-        if (!cap_blk && st->cu.nvfp4_aux_stream && st->cu.cuStreamSynchronize)
-            (void)st->cu.cuStreamSynchronize(st->cu.nvfp4_aux_stream);
         /* Split-K GQA decode scratch, AWQ scratch, built-in PTX modules, and NVFP4 sync handles. */
         uint64_t ext[60] = {0};
         if (w8b_ck_shutdown_extract(CK_RW(st->cu), 0, CK_RW(ext)) > 0) {
             for (uint64_t i = 0; i < ext[56]; ++i) {
                 CUdeviceptr dp = (CUdeviceptr)ext[i * 2];
-                if (ext[i * 2 + 1] == 0) {
-                    if (dev_free_ok) (void)st->cu.cuMemFree_v2(dp);
-                } else if (dev_free_ok && !st->poisoned) {
-                    (void)st->cu.cuMemFree_v2(dp);
-                } else if (cap_blk) {
-                    (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)dp);
-                }
+                if (dev_free_ok && !(st->poisoned && ext[i * 2 + 1])) (void)st->cu.cuMemFree_v2(dp);
+                else if (cap_blk && ext[i * 2 + 1]) (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)dp);
             }
             for (uint64_t i = 0; i < ext[57]; ++i) {
                 CUmodule m = (CUmodule)(uintptr_t)ext[14 + i];
@@ -1128,7 +1113,6 @@ static void rt_cuda_shutdown(RtState *st) {
             }
             if (ext[5]) {
                 CUstream as = (CUstream)(uintptr_t)ext[5];
-                if (!st->poisoned && !cap_blk && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(as);
                 rt_cuda_destroy_stream_safe(st, &as);
             }
         }
@@ -1138,10 +1122,9 @@ static void rt_cuda_shutdown(RtState *st) {
         /* Rebuild kernel dedup hash table and O(1) free-ID stack to drop unloaded PTX entries cleanly (retaining any CPU entries). */
         rt_kernel_ht_rehash(st);
         rt_kernel_free_rebuild(st);
-        if (!cap_blk) (void)rt_dlpack_pool_sync(st);
+        dev_free_ok = dev_free_ok && (st->poisoned || rt_dlpack_pool_sync(st));
         rt_cuda_destroy_event_safe(st, &st->dlpack_pool_ev);
         st->dlpack_pool_ev_pending = false;
-        dev_free_ok = !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuMemFree_v2 != NULL;
         rt_cu_pool_drain(st, false, 0, dev_free_ok);
         rt_ck_free_deferred_ws(st, dev_free_ok);
         rt_cuda_destroy_stream_safe(st, &st->cu.stream);
@@ -1185,7 +1168,7 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown); /* rt_cuda_streams
 static bool rt_streams_sync_local(RtState *st); /* rt_cuda_streams.h */
 static void rt_streams_free_parked(RtState *st); /* rt_cuda_streams.h */
 static bool rt_streams_has_parked(const RtState *st); /* rt_cuda_streams.h */
-static bool rt_plan_join_async_all(RtState *st); /* rt_plan.h (CR11-W5) */
+static bool rt_plan_join_async_all(RtState *st); /* rt_plan.h */
 
 /* CR11-W5: records a block handed out during a plan's own CUDA Graph capture (rt_cuda_cg_patch.h
  * proves single ownership from it). A failed growth marks the log incomplete: patching then
@@ -1221,11 +1204,9 @@ static void rt_cg_alloc_log_set(RtState *st, bool on) {
     lg->active = on;
 }
 
-/* CR11-W5: proves no queued work can still touch an idle pooled block before it goes back to the
- * driver: joins every unjoined PLAN_RUN ASYNC / DLPack async replay on the stream it ran on, the comm
- * streams, the selected stream (possibly an adopted caller stream the stream table does not track)
- * and the session's known streams, and only then frees the parked pool-full blocks (as
- * rt_streams_drain_all, with the selected stream joined first). False when a join failed or timed out. */
+/* Proves no queued work can touch an idle pooled block: joins async plan and DLPack replays, comm streams,
+ * the selected stream (possibly adopted, so untracked) and every known stream, then frees the parked
+ * blocks. False when a join failed or timed out. */
 static bool rt_cu_pool_join(RtState *st) {
     if (st->poisoned || !st->cu.cuStreamSynchronize || !rt_dlpack_pool_sync(st) ||
         !rt_plan_join_async_all(st)) {

@@ -240,15 +240,15 @@
         (free! cell)
         v)))
 
-  ;; K4: rt_cgraph_shutdown_all_prepare installs sync no-ops, and destroy skips rt_cu_aux_force_join when aux_forked && stuck.
+  ;; K4: rt_cgraph_shutdown_all_prepare installs NOT_READY sync stubs, and destroy skips rt_cu_aux_force_join when aux_forked && stuck.
   (def- part-k4! () -> bool (!io !ffi)
     (let ((st (ffi-create "cuda" 0)))
       (check! (not (= st 0)) "W31D R7-K4 shutdown_all_prepare sync no-op & aux_forked guard create session")
       (wb-lock)
       (let* ((rt (wb-find-rt st)) (v (if (and (not (= rt 0)) (wb-bind rt)) (let ((x (k4-core rt))) (wb-unbind rt) x) (vec 1 1 -1 -1))))
         (wb-unlock)
-        (check! (and (= (at v 0) 0) (= (at v 1) 0) (= (at v 2) 0) (= (at v 3) 0))
-                "W31D R7-K4a rt_cgraph_shutdown_all_prepare installs cuStreamSynchronize & cuEventSynchronize no-ops")
+        (check! (and (= (at v 0) 600) (= (at v 1) 600) (= (at v 2) 0) (= (at v 3) 0))
+                "W31D R7-K4a rt_cgraph_shutdown_all_prepare installs non-blocking NOT_READY cuStreamSynchronize & cuEventSynchronize stubs")
         (check! (and (= (ffi-destroy st) 0) (= (gi "g_c6b_w31d_n_rejoined") 0))
                 "W31D R7-K4b alien_ml_ffi_destroy skips rt_cu_aux_force_join when aux_forked && capture_stuck"))))
 

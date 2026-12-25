@@ -904,9 +904,9 @@ static bool rt_plan_async_join(RtState *st, RtCompiledPlan *pl) {
     /* CGRAPH_BEGIN drained every stream before the capture began. */
     W6I act = w10a_b_async_join_plan(pl, (W6I)sizeof(*pl), fl);
     if (act == 0 || act == 1) return true;
-    bool ok = act == 2 ? (st->cu.cuEventSynchronize(pl->cg_async_ev) == CUDA_SUCCESS)
+    bool ok = act == 2 ? rt_dist_fence(st, NULL, pl->cg_async_ev)
             : act == 3 ? (rt_cuda_sync(st) == CUDA_SUCCESS)
-            : act == 4 ? (st->cu.cuStreamSynchronize(NULL) == CUDA_SUCCESS)
+            : act == 4 ? rt_dist_fence(st, NULL, NULL)
             : act == 5 ? rt_streams_sync_handle(st, pl->cg_async_stream, NULL, NULL, 0) : false;
     if (!ok || w10a_b_async_finish(pl, (W6I)sizeof(*pl), 0, 0, 0) != 1) {
         st->poisoned = true;
@@ -915,8 +915,7 @@ static bool rt_plan_async_join(RtState *st, RtCompiledPlan *pl) {
     return true;
 }
 
-/* CR11-W5: joins every plan's unjoined async replay (rt_cu_pool_join, before pooled blocks go back
- * to the driver). False when a join failed (the session is then poisoned). */
+/* Joins every plan's unjoined async replay. False when a join failed (the session is then poisoned). */
 static bool rt_plan_join_async_all(RtState *st) {
     if (!st || !st->plan_async_maybe) return true;
     for (int i = 0; i < RT_MAX_PLANS; ++i) {
