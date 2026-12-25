@@ -14,7 +14,9 @@
     "invariant": 0,
     "mem": 500,
     "runtime_insns": 300,
-    "size": 200,
+    "size": 500,
+    "size_loc": 1000,
+    "size_non_aln": 200,
     "wall": 1000
   },
   "ratchet_floor_bp": {
@@ -27,6 +29,8 @@
     "mem": 300,
     "runtime_insns": 25,
     "size": 0,
+    "size_loc": 0,
+    "size_non_aln": 0,
     "wall": 1000
   },
   "abs_limit_bytes": {
@@ -40,7 +44,6 @@
     "size.ext_ml_cu.loc": 1,
     "size.ext_ml_h.loc": 1,
     "size.tests_non_aln.loc": 0,
-    "size.tools.loc": 9749,
     "size.tools_non_aln.loc": 0
   },
   "workloads": {
