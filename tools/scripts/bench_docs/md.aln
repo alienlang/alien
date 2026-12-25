@@ -1,13 +1,13 @@
-;;; tools/scripts/bench_docs_md.aln -- Markdown table and summary builders for update-bench-docs
+;;; tools/scripts/bench_docs/md.aln -- Markdown table and summary builders for update-bench-docs
 
-(module bench_docs_md
+(module bench_docs.md
   (export build-highlights-speed build-highlights-tokens build-highlights-conc build-headline-table
           build-steady-summary build-steady-table build-verif-table build-token-table
           build-code-table build-concurrency-table build-concurrency-summary build-ml-table
           build-ml-summary build-ml-infer-summary build-ml-headline)
   (import str :as s)
   (import sjson :as j)
-  (import bench_docs_common)
+  (import bench_docs.common)
 
   ;; ===========================================================================
   ;; Private JSON Binding Macros

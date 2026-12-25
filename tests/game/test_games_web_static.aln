@@ -428,7 +428,7 @@
 ;; Verify signed AGMP1 mutator CLI signs a valid Ed25519 envelope from ALIEN_GAMES_ED25519_SEED.
 (def- check-signed-mutator-cli () -> bool !exec
   (let* ((rr (sh/exec-env (list (cons "ALIEN_GAMES_ED25519_SEED" "0123456789abcdef0123456789abcdef"))
-                          (list "./build/alien-run" "tools/scripts/alien-games-mutator-srv.aln"
+                          (list "./build/alien-run" "tools/scripts/games/alien-games-mutator-srv.aln"
                                 "--" "titan_defense" "987654321" "7") ""))
          (_ (chk (fx= (at rr 0) 0) (cat "mutator-srv failed: " (at rr 2))))
          (dec (j/decode (s/trim (at rr 1)))))

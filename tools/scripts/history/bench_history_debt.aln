@@ -1,4 +1,4 @@
-;;; tools/scripts/bench_history_debt.aln -- Shared 5-bucket hysteretic Debt-Bank (schema: 1).
+;;; tools/scripts/history/bench_history_debt.aln -- Shared 5-bucket hysteretic Debt-Bank (schema: 1).
 ;;; Pure-Alien module implementing Layer 4 Debt-Bank accounting from docs/TRADEOFF-FRAMEWORK.md:
 ;;; per-metric workload_sha scoping, 4-tuple cohort keys (host_profile, stage2_rss_mode,
 ;;; pc_lib_os_rss_solo, host_toolchain_sha), schema: 2 live_run/transitions/cohort_bridge/

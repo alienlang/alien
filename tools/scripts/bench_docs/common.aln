@@ -1,6 +1,6 @@
-;;; tools/scripts/bench_docs_common.aln -- Shared pure math, formatting, and JSON accessors for update-bench-docs
+;;; tools/scripts/bench_docs/common.aln -- Shared pure math, formatting, and JSON accessors for update-bench-docs
 
-(module bench_docs_common
+(module bench_docs.common
   (export font-sans arm-color text-primary text-secondary text-muted border-color grid-color
           panel-bg card-bg badge-bg badge-border badge-text u-mdot u-ndash u-mdash u-neq
           utf8-char-len xesc f64-finite-p f64-abs f64-le f64-ge f64-max f64-min f64-ceil

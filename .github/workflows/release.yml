@@ -208,12 +208,12 @@ jobs:
           mkdir -p build
           cp alien/bin/* build/
           export PATH="$PWD/build:$PATH"
-          alien-run --lib-dir lib tools/scripts/test_release_install.aln -- dist/alien-linux-x86_64.tar.gz
+          alien-run --lib-dir lib tools/scripts/release/test_release_install.aln -- dist/alien-linux-x86_64.tar.gz
       - name: Check Homebrew and offline npm installation
         if: needs.resolve.outputs.preview == 'false'
         run: |
           set -euo pipefail
-          build/alien-run --lib-dir lib tools/scripts/stage_release_packages.aln -- "$TAG" dist staged
+          build/alien-run --lib-dir lib tools/scripts/release/stage_release_packages.aln -- "$TAG" dist staged
           ruby -c staged/Formula/alien.rb
           if node staged/cli/bin/alien.js --version 2>missing.log; then exit 1; fi
           grep -F 'optional dependencies' missing.log
@@ -350,7 +350,7 @@ jobs:
         run: |
           set -euo pipefail
           tar -xzf dist/alien-linux-x86_64.tar.gz
-          alien/bin/alien-run --lib-dir lib tools/scripts/stage_release_packages.aln -- "$TAG" dist staged
+          alien/bin/alien-run --lib-dir lib tools/scripts/release/stage_release_packages.aln -- "$TAG" dist staged
           tar -czf packages.tar.gz staged
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

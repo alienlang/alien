@@ -107,7 +107,7 @@
         (t raw)))
     nil))
 
-;; Emits mobile-first 14.5px bar rows (11px rx=4 bars) and 13px italic outlier rows matching bench_docs_resp_svg.
+;; Emits mobile-first 14.5px bar rows (11px rx=4 bars) and 13px italic outlier rows matching bench_docs.resp_svg.
 (def- emit-rows (rows y stride max-v fmt-fn dark? acc)
   (if (null rows)
     acc
@@ -151,7 +151,7 @@
                      tr-acc)))))
       (emit-rows (cdr rows) (f64+ y stride) stride max-v fmt-fn dark? a3))))
 
-;; Renders one 386px responsive Light or Dark card matching the shared bench_docs_resp_svg design system.
+;; Renders one 386px responsive Light or Dark card matching the shared bench_docs.resp_svg design system.
 (def- render-card (title sub desc rows fmt-fn badge dark?)
   (let* ((n (len rows))
          (y0 72.0)

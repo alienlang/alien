@@ -33,7 +33,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
   - *Jump to*: [Track 2: GPU Kernel Hackers](ml-internals.md#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2).
   - *More GPU sections*: [Certifying Tile GPU DSL](ml-internals.md#certifying-triton-like-tile-gpu-dsl-mltriton--deftile), [NVIDIA A100 GPU Stack](ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels).
   - *Kernels & DSL*: Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, and C++20 views (`alien-render --lang cpp`).
-  - *CUDA Runtime*: 161 PTX modules/variants (1,380 0-spill kernels via [`audit-all-ptx-sass.aln`](../tools/scripts/audit-all-ptx-sass.aln) & [`m10_ptx_hygiene_test.aln`](../tests/ml/gpu/m10_ptx_hygiene_test.aln)), cuBLASLt, CUDA Graphs, and multi-stream overlap.
+  - *CUDA Runtime*: 161 PTX modules/variants (1,380 0-spill kernels via [`audit-all-ptx-sass.aln`](../tools/scripts/ptx/audit-all-ptx-sass.aln) & [`m10_ptx_hygiene_test.aln`](../tests/ml/gpu/m10_ptx_hygiene_test.aln)), cuBLASLt, CUDA Graphs, and multi-stream overlap.
 - **Distributed Systems Engineers** -> [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers)
   - Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2` (P2P, 1F1B, AllToAll, uneven collectives).
   - Transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP, `2x2` DPxTP, and 4-GPU sharded RecSys.

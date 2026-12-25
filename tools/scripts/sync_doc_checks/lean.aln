@@ -1,4 +1,4 @@
-;;; tools/scripts/sync_doc_lean.aln -- Live Lean 4 verification inventory guard ([LEAN-INVENTORY])
+;;; tools/scripts/sync_doc_checks/lean.aln -- Live Lean 4 verification inventory guard ([LEAN-INVENTORY])
 ;;;
 ;;; Verifies that docs/verification-and-security.md (Complete Lean 4 Verification
 ;;; Inventory rows, Total row, prose summary, and library-local bullets) and
@@ -6,7 +6,7 @@
 ;;; and docs/cli-and-tooling.md match the live .lean files under bench/verify/**
 ;;; and lib/{browser,touch}/, failing closed on symlinks.
 
-(module sync_doc_lean
+(module sync_doc_checks.lean
   (export sdl-check-lean-inventory)
   (import str :as s)
   (import sh :as sh)

@@ -1745,7 +1745,9 @@
                             "lib/devtools" "lib/compress" "lib/jtools" "lib/http" "lib/qr" "lib/vision" "lib/ann" "lib/git") nil))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (exp-manifest/xrt-fmt-check-bench-files))
-         (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
+         (script-fs (xrt-list-pillar-files repo-root
+                      (list "tools/scripts" "tools/scripts/bench_docs" "tools/scripts/games" "tools/scripts/history" "tools/scripts/interop"
+                            "tools/scripts/ptx" "tools/scripts/release" "tools/scripts/sync_doc_checks") nil))
          (test-fs (cons "tests/pgo/run_pgo_tests.aln" (exp-manifest/xrt-fmt-check-test-files))))
     (append src-fs tool-fs tool-main-fs lib-fs ml-fs pillar-fs ex-fs bench-fs script-fs test-fs)))
 

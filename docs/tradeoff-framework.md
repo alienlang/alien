@@ -149,7 +149,7 @@ make check-perf-guard
 
 # 2. Check Debt-Bank bucket drift (or emit JSON for --debt-json):
 make check-bench-regressions
-build/alien-run --lib-dir lib tools/scripts/bench_history.aln --check --json > /tmp/debt.json
+build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --check --json > /tmp/debt.json
 
 # 3. Score two matched full v2 reports and print the canonical Tradeoff: trailer
 #    (pass --debt-json for ledger replay, and --subject for a single-parent staged tree;
@@ -181,4 +181,4 @@ make check-pre-push
 ## Full Normative Specification & Implementation
 
 - **Complete formal specification (exact formulas, 966-metric partitioning, zero transitions, DAG ledger replay, and full trailer grammar):** [`docs/designs/compiler/tradeoff-framework-spec.md`](designs/compiler/tradeoff-framework-spec.md)
-- **Live implementation & tests:** [`bench/perf_guard/tradeoff.json`](../bench/perf_guard/tradeoff.json) | [`tools/scripts/perf_guard_tradeoff.aln`](../tools/scripts/perf_guard_tradeoff.aln) | [`tools/scripts/perf_guard/tradeoff_score.aln`](../tools/scripts/perf_guard/tradeoff_score.aln) | [`tools/scripts/perf_guard/tradeoff_selftest.aln`](../tools/scripts/perf_guard/tradeoff_selftest.aln) | [`tools/scripts/bench_history_debt.aln`](../tools/scripts/bench_history_debt.aln)
+- **Live implementation & tests:** [`bench/perf_guard/tradeoff.json`](../bench/perf_guard/tradeoff.json) | [`tools/scripts/perf_guard_tradeoff.aln`](../tools/scripts/perf_guard_tradeoff.aln) | [`tools/scripts/perf_guard/tradeoff_score.aln`](../tools/scripts/perf_guard/tradeoff_score.aln) | [`tools/scripts/perf_guard/tradeoff_selftest.aln`](../tools/scripts/perf_guard/tradeoff_selftest.aln) | [`tools/scripts/history/bench_history_debt.aln`](../tools/scripts/history/bench_history_debt.aln)

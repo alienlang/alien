@@ -1,13 +1,13 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-cublaslt-fp8.aln -- Pure-Alien CLI wrapper for the FP8 auxiliary PTX overlay
+;;; tools/scripts/ptx/gen-cublaslt-fp8.aln -- Pure-Alien CLI wrapper for the FP8 auxiliary PTX overlay
 ;;;
 ;;; Delegates to the single canonical Pure-Alien PTX emitter (ext/ml/kernels/emit_ml_ptx.aln
 ;;; --only fp8, backed by ext/ml/kernels/emit_cublaslt_fp8_ptx.aln) to write or verify
 ;;; ext/ml/build/rt_cublaslt_fp8_ptx.h without embedding PTX in tracked ext/ml/rt_cublaslt_fp8.h.
 ;;;
 ;;; Usage:
-;;;   ./tools/scripts/gen-cublaslt-fp8.aln [--write [PATH]]
-;;;   ./tools/scripts/gen-cublaslt-fp8.aln --check [PATH]
+;;;   ./tools/scripts/ptx/gen-cublaslt-fp8.aln [--write [PATH]]
+;;;   ./tools/scripts/ptx/gen-cublaslt-fp8.aln --check [PATH]
 
 (import sh :as sh)
 (import fs_safe :as fs-safe)
@@ -17,7 +17,7 @@
   (let ((sp (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
     (if (equal sp "")
       "."
-      (sh/dirname (sh/dirname (sh/dirname (sh/abs-path sp)))))))
+      (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/abs-path sp))))))))
 
 ;; Default output overlay header path resolved relative to the repository root.
 (def- gfp8-default-path () -> str (!fs-ro !exec)

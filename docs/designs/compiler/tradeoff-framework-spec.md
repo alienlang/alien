@@ -14,7 +14,7 @@ Status: frozen v1 (Wave 1 approved; amended 2026-12-20 and clarified 2026-12-21 
   - **Final-gate carve-out:** on a standalone re-baselining commit (raising only these eight metrics), a pre-existing unrelated Gate 2 `FAIL` stays reported and does not block it iff the row is outside `size.src.loc`/`size.compiler.*`/`size.tools.loc`, its budget is unchanged from the parent, and Gate 1 holds with no regression against the matched pre-growth baseline (3-LLM reviewers attest this until `universal-final-gate` filters it mechanically).
 - **Related docs:** [`AGENTS.md`](../../../AGENTS.md), [`docs/README.md`](../../README.md), [`docs/design-review.md`](../../design-review.md), [`bench/perf_guard/README.md`](../../../bench/perf_guard/README.md).
 - **Implementation waves:** **Wave 1** (this frozen spec); **Wave 2** (`bench/perf_guard/tradeoff.json`, `--score-tradeoff` inside [`tools/scripts/check_perf_guard.aln`](../../../tools/scripts/check_perf_guard.aln) / [`tools/scripts/perf_guard/`](../../../tools/scripts/perf_guard/) , and [`tools/scripts/check_pre_push.aln`](../../../tools/scripts/check_pre_push.aln) enforcement); **Wave 3** (`schema: 2` live history in
-  [`bench/history/perf_guard.jsonl`](../../../bench/history/perf_guard.jsonl) / [`tools/scripts/bench_history.aln`](../../../tools/scripts/bench_history.aln) and isolated base-controlled CI authority).
+  [`bench/history/perf_guard.jsonl`](../../../bench/history/perf_guard.jsonl) / [`tools/scripts/history/bench_history.aln`](../../../tools/scripts/history/bench_history.aln) and isolated base-controlled CI authority).
 
 ## Core Principle: Strictly Additive Log-Ratio Accounting
 

@@ -311,11 +311,13 @@
 ;; Compile the test callbacks against the staged modules; propagate any nested compilation or assertion failure.
 (def- run-staged ((dir str)) -> i64 (!fs-ro !fs !exec !io)
   (let* ((entry (sh/path-join dir "driver.aln")) (src (read-file "tests/os/os_bench_charts_test.aln")))
-    (stage-modules dir '("tools/scripts/bench_docs_os_svg.aln" "tools/scripts/bench_docs_common.aln"
-                         "tools/scripts/bench_docs_resp_svg.aln" "tools/scripts/bench_docs_stack_svg.aln"
-                         "tools/scripts/bench_docs_svg.aln" "bench/alien_os/os_chart.aln"))
+    (sys-mkdir (sh/path-join dir "bench_docs"))
+    (stage-modules (sh/path-join dir "bench_docs")
+      '("tools/scripts/bench_docs/os_svg.aln" "tools/scripts/bench_docs/common.aln" "tools/scripts/bench_docs/resp_svg.aln"
+        "tools/scripts/bench_docs/stack_svg.aln" "tools/scripts/bench_docs/svg.aln"))
+    (stage-modules dir '("bench/alien_os/os_chart.aln"))
     (write-file entry
-      (cat src "\n(import bench_docs_os_svg :as os)\n(import bench_docs_resp_svg :as bresp)\n(import os_chart :as chart)\n"
+      (cat src "\n(import bench_docs.os_svg :as os)\n(import bench_docs.resp_svg :as bresp)\n(import os_chart :as chart)\n"
            ;; Export only the callback so the nested binary honors --call instead of re-running this script.
            "(export chart-test-driver)\n"
            "(def- render-panels ((dir str) (data map)) -> (list (pair str str))\n"

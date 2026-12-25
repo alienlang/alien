@@ -1,6 +1,6 @@
-;;; tools/scripts/sync_doc_extra.aln -- Additional pure doc-hygiene guards
+;;; tools/scripts/sync_doc_checks/extra.aln -- Additional pure doc-hygiene guards
 ;;;
-;;; Zero-import pure (--caps none --strict-types) helper module imported by sync_doc_hygiene and sync-doc-links:
+;;; Zero-import pure (--caps none --strict-types) helper module imported by sync_doc_checks.hygiene and sync-doc-links:
 ;;;   1. [DUP-LINE]: detects accidental near-consecutive duplicate unindented long prose lines (>= 120 B)
 ;;;      outside fenced code blocks and HTML comments.
 ;;;   2. [VERIFY-TARGET-DOC] brace-group sync: verifies every `make verify` (`verify-{a,b,...}`) brace
@@ -11,7 +11,7 @@
 ;;;   6. [BROWSER-BENCH-SYNC]: verifies AlienBrowser export, gate, assertion, and iOS Mach-O byte counts match bench/browser/results.json.
 ;;;   7. [TOOL-COUNT]: verifies explicit native tool counts in core docs match live Makefile `tools:` prerequisites.
 
-(module sync_doc_extra
+(module sync_doc_checks.extra
   (export sde-check-dup-lines sde-check-verify-brace-groups sde-check-code-home-line
           sde-extract-x64-max-opcode sde-check-x64-opcode-doc sde-check-x64-opcode-doc-at
           sde-extract-bench-core-total sde-extract-recsys-svg-count sde-extract-audio-rt-svg-count

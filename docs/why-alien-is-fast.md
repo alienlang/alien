@@ -585,7 +585,7 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
 - **Native profiling and low-level auditors:**
   - [`alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln) for hotspot profiling.
   - [`xa_ir_verify.aln`](../tools/xa_ir_verify.aln) (`--verify-ir`) for post-RA MIR and GC-rooting soundness.
-  - [`audit-all-ptx-sass.aln`](../tools/scripts/audit-all-ptx-sass.aln) enforcing `0 B` PTX register spills and [`verify-ptx-repro.aln`](../tools/scripts/verify-ptx-repro.aln).
+  - [`audit-all-ptx-sass.aln`](../tools/scripts/ptx/audit-all-ptx-sass.aln) enforcing `0 B` PTX register spills and [`verify-ptx-repro.aln`](../tools/scripts/ptx/verify-ptx-repro.aln).
   - `--ct-check` and `--ct-leaf` ELF constant-time cryptographic auditors.
   - `make test-sanitizers` (ASan/UBSan/TSan/Valgrind on C11 host adapters) and [`check-test-hygiene.aln`](../tools/scripts/check-test-hygiene.aln) (forbidding orphan tests and unwired Lean proofs).
 - **Regression ratchets:** File/function modularity caps ([`size_ratchet.sexp`](../tools/size_ratchet.sexp)), Wasm32/mobile binary-size ratchets, macro-expansion caching (ensuring compile benchmarks never reward source bloat), and automated `--check` gates on benchmark SVGs, showcase GIFs, and documentation links ([`sync-doc-links.aln`](../tools/scripts/sync-doc-links.aln)).

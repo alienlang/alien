@@ -2286,13 +2286,13 @@
          (xat-mk-norm-code s (fx+ i 4) n nil nil nil nil rewrite-smk (cons "xamk-" acc)))
         (t (xat-mk-norm-code s (fx+ i 1) n nil nil nil nil rewrite-smk (cons (sub s i (fx+ i 1)) acc)))))))
 
-;; Mechanical whole-file Phase 0 parity check (zero marker splitting): guarantees `tools/scripts/sync_doc_mk.aln`
-;; equals `(module sync_doc_mk (export smk-find-single-assign-rhs smk-parse-addprefix-rhs) <xa_make_scan>)` under
+;; Mechanical whole-file Phase 0 parity check (zero marker splitting): guarantees `tools/scripts/sync_doc_checks/mk.aln`
+;; equals `(module sync_doc_checks.mk (export smk-find-single-assign-rhs smk-parse-addprefix-rhs) <xa_make_scan>)` under
 ;; bijective `smk-` <-> `xamk-` naming, verbatim string literals, and fail-closed rejection of `|`, `#`, `\`,
 ;; non-printable bytes, or unclosed strings anywhere in either file.
 (def xat-phase0-mk-parity (root) (!fs-ro !try)
   (let ((r1 (xat-read-reg-file (xat-path-join root "tools/common/xa_make_scan.aln")))
-        (r2 (xat-read-reg-file (xat-path-join root "tools/scripts/sync_doc_mk.aln"))))
+        (r2 (xat-read-reg-file (xat-path-join root "tools/scripts/sync_doc_checks/mk.aln"))))
     (cond
       ((not (car r1)) (cat "make-scan parity: " (cdr r1)))
       ((not (car r2)) (cat "make-scan parity: " (cdr r2)))
@@ -2304,9 +2304,9 @@
          (cond
            ((or (null n1) (null n2))
             "make-scan parity: unsupported reader syntax or cross-namespace prefix leak in scanner")
-           ((equal n2 (cat "(module sync_doc_mk (export xamk-find-single-assign-rhs xamk-parse-addprefix-rhs) " n1 ")"))
+           ((equal n2 (cat "(module sync_doc_checks.mk (export xamk-find-single-assign-rhs xamk-parse-addprefix-rhs) " n1 ")"))
             nil)
-           (t "make-scan parity: tools/scripts/sync_doc_mk.aln diverged from tools/common/xa_make_scan.aln")))))))
+           (t "make-scan parity: tools/scripts/sync_doc_checks/mk.aln diverged from tools/common/xa_make_scan.aln")))))))
 
 ;; Return a 1-byte string containing ASCII byte `b`.
 (def- xat-byte-str (b)

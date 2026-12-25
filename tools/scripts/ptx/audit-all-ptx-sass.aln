@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/audit-all-ptx-sass.aln -- PTX/SASS register, spill, occupancy, and hazard auditor for Alien-ML
+;;; tools/scripts/ptx/audit-all-ptx-sass.aln -- PTX/SASS register, spill, occupancy, and hazard auditor for Alien-ML
 ;;;
 ;;; Discovers every built-in PTX module across ext/ml/ (both static C arrays and
 ;;; dynamically generated paged-attention / quantized KV decode variants), assembles

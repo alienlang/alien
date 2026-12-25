@@ -1,4 +1,4 @@
-;;; tools/scripts/ptx_common.aln -- Shared C preprocessing, PTX array extraction, tokenizer, and SHA-256 helpers
+;;; tools/scripts/ptx/ptx_common.aln -- Shared C preprocessing, PTX array extraction, tokenizer, and SHA-256 helpers
 
 (module ptx_common
   (export find-cc ascii-lower sha256-hex unescape-c-string

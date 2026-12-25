@@ -1,11 +1,11 @@
-;;; tools/scripts/bench_docs_os_svg.aln -- Responsive Light/Dark AlienOS benchmark panel SVGs
+;;; tools/scripts/bench_docs/os_svg.aln -- Responsive Light/Dark AlienOS benchmark panel SVGs
 
-(module bench_docs_os_svg
+(module bench_docs.os_svg
   (export build-os-responsive-svgs)
   (import str :as s)
   (import sh :as sh)
-  (import bench_docs_common)
-  (import bench_docs_resp_svg :as bresp)
+  (import bench_docs.common)
+  (import bench_docs.resp_svg :as bresp)
 
   ;; ===========================================================================
   ;; JSON Lookup & Unit Formatting Helpers
@@ -228,13 +228,13 @@
   (def- build-os-core-panels (bench-dir os-map)
     (if (or (null os-map) (and (mapp os-map) (fx= (map-len os-map) 0)))
       nil
-      (let* ((_ (if (not (mapp os-map)) (error "bench_docs_os_svg: results.json is not a map")))
+      (let* ((_ (if (not (mapp os-map)) (error "bench_docs.os_svg: results.json is not a map")))
              (rounds (get-or os-map "rounds" nil))
              (workloads (get-or os-map "workloads" nil))
              (_ (if (not (and (fixnump rounds) (fx> rounds 0)))
-                  (error "bench_docs_os_svg: results.json missing positive integer rounds")))
+                  (error "bench_docs.os_svg: results.json missing positive integer rounds")))
              (_ (if (not (and (vecp workloads) (fx> (len workloads) 0)))
-                  (error "bench_docs_os_svg: results.json missing workloads")))
+                  (error "bench_docs.os_svg: results.json missing workloads")))
              (mdot-sep (cat " " (u-mdot) " "))
              (al-c (arm-color "alien_pure"))
              (go-c (arm-color "go"))
@@ -461,7 +461,7 @@
              (b4 (cat (fmt-x s-lnx s-acr) " faster (L2)" mdot-sep (fmt-x s-lnx s-kvm) " w/ HW-MMU vs Linux"))
              (rounds (get den "rounds")))
         (if (or (not (numberp rounds)) (<= rounds 0))
-          (error "bench_docs_os_svg: density_results.json missing positive rounds"))
+          (error "bench_docs.os_svg: density_results.json missing positive rounds"))
         (bresp/stack-panel-pairs bench-dir
           (list
             (vec "os-den-1" "1,000 Domains: Launch Time (ms)"

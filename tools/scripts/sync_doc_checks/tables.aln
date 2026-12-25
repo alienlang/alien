@@ -1,10 +1,10 @@
-;;; tools/scripts/sync_doc_tables.aln -- No-Table Policy and README-ICON-TABLE HTML/Markdown guards
+;;; tools/scripts/sync_doc_checks/tables.aln -- No-Table Policy and README-ICON-TABLE HTML/Markdown guards
 ;;;
 ;;; Enforces the repo-wide No-Table Policy (disallowing Markdown pipe tables and
 ;;; HTML <table> tags outside fenced code blocks) and validates the narrow 2-column
 ;;; <!-- README-ICON-TABLE:START/END --> block permitted in README.md.
 
-(module sync_doc_tables
+(module sync_doc_checks.tables
   (export sdh-html-type6-open-p sdh-line-is-md-table-sep-p sdh-line-is-pipe-table-row-p
           sdh-itbl-open-p sdh-check-readme-table-line)
   (import str :as s)

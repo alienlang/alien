@@ -2,7 +2,7 @@
 ;;;
 ;;; Concatenated into both `CLI_MODULES` (`build/alien`) and `SELF_TEST_MODULES`
 ;;; (`build/alien-test`), and mechanically parity-checked byte-for-byte in Phase 0
-;;; against its `(module sync_doc_mk ...)` wrapper `tools/scripts/sync_doc_mk.aln`.
+;;; against its `(module sync_doc_checks.mk ...)` wrapper `tools/scripts/sync_doc_checks/mk.aln`.
 ;;;
 ;;; Implements single-pass O(N) GNU Make logical-line scanning with:
 ;;;   - backslash continuation splicing before directive/comment classification

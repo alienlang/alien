@@ -270,7 +270,7 @@
     (let ((b (at s i))) (cond ((fx= b 45) (md-table-sep-loop s (fx+ i 1) n (fx+ dashes 1) pipes))
         ((fx= b 124) (md-table-sep-loop s (fx+ i 1) n dashes (fx+ pipes 1)))
         ((or (fx= b 58) (fx= b 32) (fx= b 9)) (md-table-sep-loop s (fx+ i 1) n dashes pipes)) (t nil)))))
-;; True when a Markdown added line introduces a GFM pipe table separator or HTML <table>. For README.md, `<table` is validated contextually on the full blob (mirroring sync_doc_tables.aln 1-for-1).
+;; True when a Markdown added line introduces a GFM pipe table separator or HTML <table>. For README.md, `<table` is validated contextually on the full blob (mirroring sync_doc_checks/tables.aln 1-for-1).
 (def- html-ws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 12) (fx= b 10)))
 ;; True when lowercased `lo` has HTML tag `tag` at index `lt` followed by '>', '/', HTML whitespace, or EOL.
 (def- html-tag-at-p ((lo str) (lt i64) (n i64) (tag str)) -> bool (let ((tlen (len tag))) (and (fx<= (fx+ lt tlen) n) (equal (sub lo lt (fx+ lt tlen)) tag)
@@ -293,7 +293,7 @@
 ;; Advances past an unquoted HTML attribute value in `lo[i..n)` until whitespace, '>', or EOL.
 (def- itbl-unquoted-val-end ((lo str) (i i64) (n i64)) -> i64 (if (fx>= i n) n (let ((b (at lo i)))
       (if (or (html-ws-p b) (fx= b 62)) i (itbl-unquoted-val-end lo (fx+ i 1) n)))))
-;; Classifies an HTML tag/comment starting at `<` offset `lt` inside README-ICON-TABLE (mirroring `sync_doc_tables.aln`): returns `#(next-pos tbl-depth tbl-cnt in-tr td-cnt tag-state errs)`. `tag-state`: `0`=normal, `1`=in-tag, `2`=after `=`, `34`=`"..."`, `39`=`'...'`, `3`=in HTML comment `<!-- ... -->`.
+;; Classifies an HTML tag/comment starting at `<` offset `lt` inside README-ICON-TABLE (mirroring `sync_doc_checks/tables.aln`): returns `#(next-pos tbl-depth tbl-cnt in-tr td-cnt tag-state errs)`. `tag-state`: `0`=normal, `1`=in-tag, `2`=after `=`, `34`=`"..."`, `39`=`'...'`, `3`=in HTML comment `<!-- ... -->`.
 (def- itbl-step-open-tag ((lo str) (lt i64) (n i64) (line-no i64) (tbl-depth i64) (tbl-cnt i64) (in-tr bool) (td-cnt i64) (errs (list str))) -> (vec any)
   (cond ((and (fx<= (fx+ lt 4) n) (equal (sub lo lt (fx+ lt 4)) "<!--")) (vec (fx+ lt 4) tbl-depth tbl-cnt in-tr td-cnt 3 errs))
     ((html-tag-at-p lo lt n "<table") (let* ((tc1 (fx+ tbl-cnt 1)) (td1 (fx+ tbl-depth 1)) (e1 (if (fx> tc1 1)
@@ -315,7 +315,7 @@
     ((and (fx< (fx+ lt 1) n) (ascii-alpha-p (at lo (fx+ lt 1)))) (vec (itbl-skip-tag-name lo (fx+ lt 1) n) tbl-depth tbl-cnt in-tr td-cnt 1 errs))
     ((and (fx< (fx+ lt 2) n) (fx= (at lo (fx+ lt 1)) 47) (ascii-alpha-p (at lo (fx+ lt 2))))
      (vec (itbl-skip-tag-name lo (fx+ lt 2) n) tbl-depth tbl-cnt in-tr td-cnt 1 errs)) (t (vec (fx+ lt 1) tbl-depth tbl-cnt in-tr td-cnt 0 errs))))
-;; Full HTML tag + attribute + comment tokenizer across lowercased `lo` inside an open `README-ICON-TABLE` (mirroring `tools/scripts/sync_doc_tables.aln`): properly distinguishes attribute names from quoted/unquoted values so `<td data-url=/rowspan>` and `<!-- don't use rowspan -->` PASS while `<td title="x"colspan="2">` FAILS.
+;; Full HTML tag + attribute + comment tokenizer across lowercased `lo` inside an open `README-ICON-TABLE` (mirroring `tools/scripts/sync_doc_checks/tables.aln`): properly distinguishes attribute names from quoted/unquoted values so `<td data-url=/rowspan>` and `<!-- don't use rowspan -->` PASS while `<td title="x"colspan="2">` FAILS.
 (def- scan-icon-tags-loop ((lo str) (i i64) (n i64) (line-no i64) (tbl-depth i64) (tbl-cnt i64)
                            (in-tr bool) (td-cnt i64) (tag-state i64) (errs (list str))) -> (vec any)
   (cond ((fx>= i n) (vec tbl-depth tbl-cnt in-tr td-cnt tag-state errs)) ((fx= tag-state 3)
@@ -340,7 +340,7 @@
 ;; Scans lowercased line `lo` inside an open `README-ICON-TABLE` block using the full HTML tag/attribute tokenizer.
 (def- scan-icon-table-line ((lo str) (line-no i64) (tbl-depth i64) (tbl-cnt i64) (in-tr bool) (td-cnt i64) (tag-state i64) (errs (list str))) -> (vec any)
   (scan-icon-tags-loop lo 0 (len lo) line-no tbl-depth tbl-cnt in-tr td-cnt tag-state errs))
-;; Contextually checks a full README.md blob mirroring `sync_doc_tables.aln`: - Rejects lookalike markers containing `README-ICON-TABLE` that are not exact START/END lines - Rejects duplicate blocks, nested START, stray END, unclosed START/<table>/tag/comment at EOF - Rejects `<table>` outside the block, GFM pipe tables anywhere, and forbidden tags/attributes/>2 cells inside.
+;; Contextually checks a full README.md blob mirroring `sync_doc_checks/tables.aln`: - Rejects lookalike markers containing `README-ICON-TABLE` that are not exact START/END lines - Rejects duplicate blocks, nested START, stray END, unclosed START/<table>/tag/comment at EOF - Rejects `<table>` outside the block, GFM pipe tables anywhere, and forbidden tags/attributes/>2 cells inside.
 (def- check-readme-tables-loop ((ls (list str)) (in-icon bool) (seen-blk bool) (tbl-depth i64) (tbl-cnt i64) (in-tr bool) (td-cnt i64) (tag-state i64)
                                 (line-no i64) (errs (list str))) -> (list str) (if (null ls) (if in-icon
       (cons "unclosed <!-- README-ICON-TABLE:START --> block (missing exact END marker) in README.md" errs) errs)

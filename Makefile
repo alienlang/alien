@@ -1208,7 +1208,7 @@ ML_RT_CFLAGS ?= -O2
 ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) $(if $(filter -O3 -Ofast,$(ML_RT_CFLAGS)),-DRT_TBE_VECTOR_LOOPS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_NEON_GEMM_LEAVES -DALIEN_ML_HAVE_QDECODE_LEAVES -DALIEN_ML_HAVE_W2C_LEAVES -DALIEN_ML_HAVE_W2D_LEAVES -DALIEN_ML_HAVE_W2G_LEAVES -DALIEN_ML_HAVE_W2E_LEAVES -DALIEN_ML_HAVE_W2F_LEAVES -DALIEN_ML_HAVE_W2H_LEAVES -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_W3A_LEAVES -DALIEN_ML_HAVE_W3B_LEAVES -DALIEN_ML_HAVE_W3C_LEAVES -DALIEN_ML_HAVE_W3D_LEAVES -DALIEN_ML_HAVE_W4A_LEAVES -DALIEN_ML_HAVE_W4B_LEAVES -DALIEN_ML_HAVE_W4C_LEAVES -DALIEN_ML_HAVE_W4D_LEAVES -DALIEN_ML_HAVE_W4E_LEAVES -DALIEN_ML_HAVE_W7A_LEAVES -DALIEN_ML_HAVE_W7B_LEAVES -DALIEN_ML_HAVE_W7C_LEAVES -DALIEN_ML_HAVE_CUDA_KV_LEAVES -DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES -DALIEN_ML_HAVE_W6_PLAN_LEAVES -DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES -DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES -DALIEN_ML_HAVE_W7_RT_LEAVES -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES -DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES -DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES -DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES -DALIEN_ML_HAVE_W8C_DIST_LEAVES -DALIEN_ML_HAVE_C9E_LEAVES -DALIEN_ML_HAVE_DIST_LLM_LEAVES -DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES -DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES -DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES -DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES -DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES -DALIEN_ML_HAVE_RT_OPS_LEAVES -DALIEN_ML_HAVE_C7B_LEAVES -DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES -DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES -DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES -DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES -DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES -DALIEN_ML_HAVE_C8B_LEAVES -DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES
 ML_RT_LIBS := -pthread -ldl -lm
 ML_RT_SHARED := -shared
-# Build-time PTX packing (tools/scripts/pack-ptx.aln, docs/cli-and-tooling.md): the runtime is compiled from a
+# Build-time PTX packing (tools/scripts/ptx/pack-ptx.aln, docs/cli-and-tooling.md): the runtime is compiled from a
 # generated overlay of ext/ml in which every large embedded PTX literal is an LZMA blob, decoded per module at load
 # time by ext/ml/rt_ptx_codec.h (shrinks alien-ml-rt / libalien_ml_rt.so about 4.6x). ML_RT_PACK_PTX=0 builds the
 # unpacked sources directly while keeping Pure-.aln PTX overlays enabled (ML_GEN_PTX ?= 1). Pass ML_GEN_PTX=0
@@ -1414,8 +1414,8 @@ test-ml-dw-gpu: build/alien-compiler build/alien build/alien-run build/alien-ir-
 # Optional CUDA gate. Check shipped PTX images even when a generator is unavailable or drifts.
 ptx-check: build/alien-run
 	@status=0; $(SCRIPT_CACHE_SH); \
-	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/verify-ptx-repro.aln || status=1; \
-	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/audit-all-ptx-sass.aln --fail-on-spill || status=1; \
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/ptx/verify-ptx-repro.aln || status=1; \
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/ptx/audit-all-ptx-sass.aln --fail-on-spill || status=1; \
 	exit $$status
 
 test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
@@ -1497,8 +1497,8 @@ $(ML_GEN_MSL_HEADER): $(ML_SHADER_CLI_ALN_SRCS) Makefile | build/alien build/ali
 	touch "$@"
 
 # Preprocesses both runtime translation units with the exact build flags and packs their PTX literals into the
-# overlay (tools/scripts/pack-ptx.aln writes ext/ml/build/ptx_z/*.{h,c,m} and MANIFEST.txt).
-$(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_RT_PACK_MODE) tools/scripts/pack-ptx.aln Makefile | build/alien build/alien-run
+# overlay (tools/scripts/ptx/pack-ptx.aln writes ext/ml/build/ptx_z/*.{h,c,m} and MANIFEST.txt).
+$(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_RT_PACK_MODE) tools/scripts/ptx/pack-ptx.aln Makefile | build/alien build/alien-run
 	@set -eu; $(ML_CHECK_STAGE_INPUTS_SH); mkdir -p $(ML_PTXZ_DIR); \
 	stage=$$(mktemp -d $(ML_RT_BUILD_ABS)/ptx_stage.XXXXXX); trap 'rm -rf -- "$$stage"' EXIT; \
 	cp $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m "$$stage"/; \
@@ -1509,7 +1509,7 @@ $(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -E "$$stage/alien_ml_rt.c" -o "$$stage/rt.i"; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/alien_ml_rt_lib.c" -o "$$stage/lib.i"; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/rt_cuda_hopper_soc.c" -o "$$stage/hsoc.i"; \
-	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/pack-ptx.aln --src "$$stage" \
+	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/ptx/pack-ptx.aln --src "$$stage" \
 		--out $(ML_PTXZ_DIR) --pre "$$stage/rt.i" --pre "$$stage/lib.i" --pre "$$stage/hsoc.i" --quiet; \
 	touch $@
 
@@ -5182,12 +5182,12 @@ update-bench-docs: build/alien-compiler build/alien build/alien-run
 
 # Append live working-tree HEAD benchmark snapshots idempotently to bench/history/*.jsonl (pure Alien, zero python3)
 record-bench-history: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/bench_history.aln --record
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --record
 
 # Evaluate latest bench/history/*.jsonl snapshots against immediate predecessors and all-time bests (pass BENCH_HISTORY_ARGS="--strict" to fail on open all-time-best drifts)
 BENCH_HISTORY_ARGS ?=
 check-bench-regressions: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/bench_history.aln --check $(BENCH_HISTORY_ARGS)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --check $(BENCH_HISTORY_ARGS)
 
 # Synchronize shifted #L<line> source deep links and verify doc links/anchors (pure Alien, zero python3)
 sync-doc-links: build/alien-compiler build/alien build/alien-run

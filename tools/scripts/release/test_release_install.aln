@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Offline installer tests: build/alien-run --lib-dir lib tools/scripts/test_release_install.aln -- [alien-<target>.tar.gz]
+;;; Offline installer tests: build/alien-run --lib-dir lib tools/scripts/release/test_release_install.aln -- [alien-<target>.tar.gz]
 ;;; Pipes install.sh into /bin/sh with fake curl, uname and sysctl programs first on PATH, so no request leaves
 ;;; the machine and the installer needs no test hooks. The fake curl also checks the TLS flags and URL prefix.
 ;;; Given a release archive for this host, the first install uses it and compiles a program; otherwise stubs do.
@@ -199,7 +199,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((argv (cdr (sys-argv))) (args (if (and (pairp argv) (equal (car argv) "--")) (cdr argv) argv))
          (archive (if (pairp args) (sh/realpath-existing (car args)) nil))
-         (repo (sh/dirname (sh/dirname (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "tools/scripts/x"))))))
+         (repo (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "tools/scripts/release/x")))))))
     (if (and (pairp args) (or (null archive) (pairp (cdr args))))
       (progn (print-err "usage: test_release_install.aln [alien-<target>.tar.gz]\n") 2) (let ((n (sh/with-temp-dir "alien-install-test" (lambda (tmp) (run-all repo tmp archive)))))
         (print (if (= n 0) "RELEASE_INSTALL_TESTS_PASSED" (cat "RELEASE_INSTALL_TESTS_FAILED " (str n))))
