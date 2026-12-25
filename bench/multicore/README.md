@@ -2,84 +2,77 @@
 
 ## At a glance
 
-- At T8, the database scan reached 7.555x and Parquet reached 3.769x.
-  Flat eight-way `par-let` reached 7.855x versus 3.971x for four pairs.
-  The run predates a later [codec change](#recorded-run).
-- DW Q3 reached 1.752x at T4 and 2.823x at T8. At T8 it used 1.304x
-  the instructions and 1.003x the main-thread allocation of T1.
-- DW Q3 got 58.2% slower at T4 than in the previous archived run. See
-  the [T4 slowdown](#dw-q3-slowdown-at-t4).
-- Large vector returns, nested forks, DW Q3 and DW Q4 missed targets.
-  All four are **Active WIP (optimization in progress)**.
+- At T8, `par_pfold` reached 8.079x, flat eight-way `par-let` reached
+  7.879x (versus 3.999x for four pairs), the database scan reached
+  7.437x, ACR reached 7.028x and Parquet reached 4.037x.
+- `par_pmap_vec_large_ret` cut T8 wall time by 7.6% after Wave W3A
+  (737.68 to 681.93 ms, 2.383x to 2.560x).
+- DW Q3 cut T8 wall time by 8.5% (1,043.07 to 954.93 ms, 2.823x to
+  3.057x), reflecting different CPU placement and lower host load
+  across runs rather than Wave W3A.
+- Nine of thirteen workloads met both T4 and T8 targets. Large vector
+  returns, nested forks, DW Q3 and DW Q4 missed targets and remain
+  **Active WIP (optimization in progress)**.
 
 ## Recorded run
 
-[results.json](results.json) contains the only run on measured base
-[e6ab2129341498a05e6e125d9f2e3c72ac3bd0f6][base]. It includes the
-fixed-lane DW reductions and the updated Parquet reader. Only the
-committed run's raw samples are stored in Git. No rows were replaced.
-`commit_sha` in the report is the revision used for timing.
+[results.json](results.json) holds the complete seven-round capture on
+measured base [d7abdc1cfabe7f49eec2f66ef2b9d3d1f9ca66aa][base]. It
+includes Wave W3A worker handoff ([56d6b2598e][w3a]), the core codec
+updates ([59ee04d9b5][codecs]) and the fixed-lane DW reductions. All
+three measured worker binaries match `commit_sha` byte-for-byte, and
+the witness records include the corrected helper-excluded ACR thread
+IDs. Only this single committed run's raw samples are stored in Git.
+No retries were run and no rows were replaced.
 
-**This source no longer builds the measured workers**, and we have not
-repeated the timed run:
+**`--check-floors` exited 0.** All 26 scaling ratchets, all six
+compute instruction gates, all 39 round median/minimum checks and all
+11,466 timed batch checksums passed on the first run. The highest
+round `med_min` was 1.05051 (DW Q3 at T4). Individual batches still
+varied: T8 `iqr_ratio` ranged from 1.004 (`par_pfold`) to 1.867
+(`dw_q3`). The runner auto-selected twelve even physical CPUs
+(`136` through `158`); load averages moved from `12.22/12.35/12.07` to
+`13.72/11.67/11.81` on a shared AMD EPYC Genoa VM with 83 visible
+physical cores. `input_parquet_sha256` matches the prior run.
 
-- The run on `e6ab212934` predates [commit 59ee04d9b5][codecs]. That
-  commit changed `lib/compress/snappy.aln`, used by `parquet_par_read`,
-  plus `lib/lz4.aln` and `lib/lz4_encode.aln`. All three change the
-  binary shared by the DW, Parquet and database rows.
-- In an untimed decode of the same input at T1, T4 and T8, Parquet did
-  not reach the changed Snappy block check. The other Snappy edits are
-  in the encoder, which only writes the input file. The file still has
-  the recorded hash. We have not measured whether the new binary runs
-  at the same speed, so the Parquet timings and ratchets describe the
-  older build.
-- We compared worker builds from `2240cb86a3` to `10339e25`. No other
-  commit in that range changed a worker. `1f836235` edits DEFLATE
-  files that the subsystem worker imports, but its binary is the same.
-- The primitive and actor workers changed because we later fixed the
-  untimed witness they link. Their timed code did not change.
-
-**`--check-floors` exited 1.** DW Q3 missed its previous T4 ratchet
-of 2.00x. The other 25 scaling checks, all six instruction gates and
-all 11,466 timed batch checksums passed. We did not retry. The raw
-`ratchet_ok: false` records that failure, not a check against the
-subsequent calibration below.
-
-All 39 round median/minimum ratios passed. The highest was 1.06099
-(DW Q1 at T1). Individual batches were less stable: T8 `iqr_ratio`
-ranged from 1.004 for `par_pfold` to 1.792 for `dw_q3`. Load averages
-went from 16.94/17.16/18.07 to 16.44/16.94/17.83 on a shared AMD EPYC
-Genoa VM with 83 visible physical cores.
-
-[base]: https://github.com/alienlang/alien/commit/e6ab2129341498a05e6e125d9f2e3c72ac3bd0f6
+[base]: https://github.com/alienlang/alien/commit/d7abdc1cfabe7f49eec2f66ef2b9d3d1f9ca66aa
+[w3a]: https://github.com/alienlang/alien/commit/56d6b2598e4a2d6201dc2fc753ccc6c10e99fcac
 [codecs]: https://github.com/alienlang/alien/commit/59ee04d9b585010369c6f74123c812b0691b5295
+[prev]: https://github.com/alienlang/alien/commit/e6ab2129341498a05e6e125d9f2e3c72ac3bd0f6
 
 DW queries are short. Dividing each median round by 42 batches and
 then by queries per batch gives the following **amortized milliseconds
 per query at T1 / T4 / T8**, not single-query latency percentiles:
 
-- Q1: 0.572 / 0.214 / 0.148.
-- Q2: 1.482 / 0.387 / 0.253.
-- Q3: 2.191 / 1.251 / 0.776.
-- Q4: 1.514 / 0.609 / 0.471.
+- Q1: 0.519 / 0.219 / 0.148.
+- Q2: 1.325 / 0.380 / 0.250.
+- Q3: 2.172 / 1.233 / 0.711.
+- Q4: 1.482 / 0.624 / 0.482.
 
-### DW Q3 slowdown at T4
+### Comparison against [e6ab212934][prev]
 
-Amortized milliseconds per query, from the previous archived run to
-this one:
+Both runs used the same AMD EPYC Genoa host but different CPU masks
+(`8-30` then, `136-158` now), lower load (`12.2-13.7` vs `16.4-16.9`)
+and newer runtime/library sources, so single-run deltas do not isolate
+one commit:
 
-- T1: 1.864 -> 2.191 (+17.5%).
-- T4: 0.791 -> 1.251 (+58.2%).
-- T8: 0.803 -> 0.776 (-3.3%).
-
-[Commit cfcd89c865][exact] made strict parallel float group-by exact at
-every width. A real T4 slowdown came in alongside that fix, so we
-**lowered the T4 ratchet from 2.00 to 1.53**. The lower floor accepts a
-regression; it does not correct a bad calibration. The slowdown has
-been escalated to the DW owner. The two runs also used different CPU
-masks and base revisions, so they do not isolate the cost of the fix.
-
-[exact]: https://github.com/alienlang/alien/commit/cfcd89c865be131d26e51e564fd353c9976c75af
+- `par_pmap_vec_large_ret`: T1 1,758.26 -> 1,745.91 ms (-0.7%), T4
+  1,361.07 -> 1,364.14 ms (+0.2%), T8 737.68 -> 681.93 ms (-7.6%),
+  scaling 1.292x/2.383x -> 1.280x/2.560x. Each returned tile is a
+  512 KiB `i64-vec`, which uses the Wave W3A deferred direct-copy
+  handoff (16 KiB to under 1 MiB) rather than the 1 MiB+ zero-copy
+  worker LOS adoption path, so targets (2.2x/3.5x) remain Active WIP.
+- Other wall-time gains (reflecting CPU placement, lower load and
+  source changes across runs, not Wave W3A): `db_multi_shard` T1/T4/T8
+  -8.9%/-7.5%/-7.5% (scaling 3.955x/7.555x -> 3.895x/7.437x), `dw_q2`
+  T1 -10.6% and T4/T8 -1.9%/-1.3% (scaling 3.828x/5.853x ->
+  3.490x/5.301x), `dw_q1` T1 -9.3% (scaling 2.678x/3.859x ->
+  2.374x/3.507x), `dw_q3` T8 -8.5% (1.752x/2.823x -> 1.762x/3.057x),
+  and `parquet_par_read` T8 -4.0% (2.538x/3.769x -> 2.617x/4.037x).
+- Slower cells vs `e6ab212934`: `dw_q4` T4 +2.4% and T8 +2.3% (scaling
+  2.485x/3.214x -> 2.374x/3.074x), `dw_q1` T4 +2.3%, `parquet_par_read`
+  T1 +2.8%, `par_pmap_vec_compute` T8 +1.4% and `par_pmap_compute` T4
+  +1.3%. All 13 workloads cleared every prior and updated ratchet.
 
 ## Reproduce
 
@@ -148,11 +141,9 @@ publication. The `witness` record for each width includes:
   all T threads by every timed job, especially the nested fork. CPU
   time also includes scheduler overhead.
 
-The archived `acr_active_tids` predate the helper exclusion. That probe
-left out only main, so a busy helper could have hidden an idle
-scheduler thread. We found no sign that it did. The corrected probes
-passed at T1, T4 and T8 in a separate untimed check, not recorded in
-`results.json`.
+The archived `acr_active_tids` in [results.json](results.json) now
+come directly from the corrected helper-excluded probe: 1 of 4 OS
+threads at T1, 4 of 7 at T4 and 8 of 11 at T8.
 
 ## What a batch measures
 
@@ -242,19 +233,24 @@ This standalone Linux suite does not modify CI or Perf-Guard.
 
 ## Calibration and repeatability
 
-For changed DW and Parquet code, multiply each speedup by 0.875,
-round to the nearest hundredth and cap at the unchanged target. This
-is one observation, not a repeatability estimate. Q2 stays at its
-2.20/3.50 targets. Q3 moves from 2.00/1.98 to 1.53/2.47 and Q4 from
-2.12/2.71 to 2.17/2.81 (T4/T8). This does not remove target misses.
-The lower Q3 T4 floor reflects the [slowdown](#dw-q3-slowdown-at-t4).
+Following the clean exit-0 capture on `d7abdc1cfabe`, we tightened
+three T8 ratchets upward using `min(target, round(0.875 * scale, 2))`
+on workloads with clear T8 gains, and lowered zero floors:
 
-Parquet moves from 2.20/3.37 to 2.20/3.30. Rebuilding with only the
-previous Parquet and Zstd sources changed the linked reader binary.
-The fixture uses Snappy INT64, not Zstd or the modified dictionary
-kernels, so the timing difference cannot be attributed to those
-optimizations. All other ratchets stay fixed. The recorded ratios
-clear the new ratchets on replay; that is not a second timing run.
+- `par_pmap_vec_large_ret`: T8 `2.13 -> 2.24` (measured `2.560x`,
+  T8 wall -7.6%).
+- `dw_q3`: T8 `2.47 -> 2.68` (measured `3.057x`, T8 wall -8.5%).
+- `parquet_par_read`: T8 `3.30 -> 3.5` (measured `4.037x`, T8 wall
+  -4.0%, capped at `target_floor_8`).
+
+All other ratchets and all targets remain unchanged. The recorded
+ratios clear every updated ratchet on replay; that is not a second
+timing run. Earlier calibration after [cfcd89c865][exact] had lowered
+`dw_q3` T4 from `2.00` to `1.53` when strict parallel float group-by
+slowed T4; versus pre-`cfcd89c865`, `dw_q3` T4 remains ~56% slower
+(`0.791 -> 1.233 ms/query`, `1.762x`, unresolved `stall_active_wip`).
+
+[exact]: https://github.com/alienlang/alien/commit/cfcd89c865be131d26e51e564fd353c9976c75af
 
 ### Earlier calibration, before the fixed-lane DW changes
 

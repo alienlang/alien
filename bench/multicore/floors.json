@@ -14,7 +14,7 @@
   "par_pmap_vec_large_ret": {
     "expected_checksum": 70608749073,
     "target_floor_4": 2.2, "target_floor_8": 3.5,
-    "ratchet_floor_4": 1.20, "ratchet_floor_8": 2.13,
+    "ratchet_floor_4": 1.20, "ratchet_floor_8": 2.24,
     "owner": "alien-multicore", "expiry_wave": "Wave-MC2"
   },
   "par_let_flat_8": {
@@ -50,7 +50,7 @@
   "dw_q3": {
     "expected_checksum": 387822268066,
     "target_floor_4": 2.2, "target_floor_8": 3.5,
-    "ratchet_floor_4": 1.53, "ratchet_floor_8": 2.47,
+    "ratchet_floor_4": 1.53, "ratchet_floor_8": 2.68,
     "owner": "alien-multicore", "expiry_wave": "Wave-MC2"
   },
   "dw_q4": {
@@ -62,7 +62,7 @@
   "parquet_par_read": {
     "expected_checksum": 310335412520,
     "target_floor_4": 2.2, "target_floor_8": 3.5,
-    "ratchet_floor_4": 2.2, "ratchet_floor_8": 3.30,
+    "ratchet_floor_4": 2.2, "ratchet_floor_8": 3.5,
     "owner": "alien-multicore", "expiry_wave": "Wave-MC2"
   },
   "db_multi_shard": {
