@@ -1,0 +1,472 @@
+;;; Unit checks for the pure modules of bench/u64/wasm32_parity.aln, run by
+;;; tests/regress/codegen/u64_wasm32_parity_test.aln with bench/u64 on the module path and --caps none.
+;;; main returns U64_PARITY_CORE_OK or stops at the first wrong value.
+
+(import result :as res)
+(import u64_parity_checks :as ck)
+(import u64_wasm_scan :as scan)
+
+;; One case: a label, the text it gave and the text it must contain. "ok" stands for a check that passed.
+(struct Case (label str) (got str) (want str))
+
+;; Stop at the first case whose text lacks the wanted one. A passing check and a plain number must match exactly.
+(def- check-cases ((cases (list Case))) -> bool
+  (if (null cases)
+    t
+    (let* ((c (car cases)) (got (case-got c)) (want (case-want c)))
+      (if (if (fx< (len want) 3) (equal got want) (fx>= (string-find got want 0) 0))
+        (check-cases (cdr cases))
+        (error (cat "parity probe FAIL [" (case-label c) "]: got " got ", want " want))))))
+
+;; ---- Module scan ----
+
+;; Byte string of xs.
+(def- raw ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (raw (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+;; Section with a payload shorter than 128 bytes.
+(def- section ((id i64) (payload (list i64))) -> (list i64)
+  (cons id (cons (len payload) payload)))
+
+;; Elements of all lists in order.
+(def- joined ((lists (list (list i64)))) -> (list i64)
+  (if (null lists) nil (append (car lists) (joined (cdr lists)))))
+
+;; Module of the given sections.
+(def- module-from ((sections (list (list i64)))) -> str
+  (raw (cons 0 (append (list 97 115 109 1 0 0 0) (joined sections))) (strbuf-new 64)))
+
+;; Module with one function type, one function of the given body and more sections after the code.
+(def- module-of ((body (list i64)) (more (list i64))) -> str
+  (module-from
+    (list (section 1 (list 1 96 0 0)) (section 3 (list 1 0)) (section 10 (cons 1 (cons (len body) body))) more)))
+
+;; Number of rotates that the scan finds, or its error text.
+(def- scanned ((module str)) -> str
+  (match (scan/rotl31-sites module) ((res/Ok n) (str n)) ((res/Err e) e)))
+
+;; Case for a function without locals: code is wrapped in a body with its final end.
+(def- code-case ((label str) (code (list i64)) (want str)) -> Case
+  (make-case label (scanned (module-of (cons 0 (append code (list 11))) nil)) want))
+
+;; Case for a function that starts with the given local declarations and then rotates once.
+(def- locals-case ((label str) (locals (list i64)) (want str)) -> Case
+  (make-case label (scanned (module-of (append locals (append (rotate) (list 11))) nil)) want))
+
+;; Code with one native rotate by 31: i64.const 1, i64.const 31, i64.rotl, drop.
+(def- rotate () -> (list i64) (list 66 1 66 31 137 26))
+
+;; Modules in which the byte pattern 42 1f 89 and the instruction pair differ.
+(def- scan-cases () -> (list Case)
+  (list
+    (code-case "one rotate" (rotate) "1")
+    (code-case "two rotates" (append (rotate) (rotate)) "2")
+    (code-case "no code" nil "0")
+    (code-case "rotate by 32" (list 66 1 66 32 137 26) "0")
+    (code-case "rotate by a local" (list 66 1 66 31 33 0 32 0 137 26) "0")
+    (code-case "rotate right" (list 66 1 66 31 138 26) "0")
+    (code-case "i32.const 31" (list 66 1 65 31 137 26) "0")
+    (code-case "rotate by 2^32 + 31" (list 66 1 66 159 128 128 128 16 137 26) "0")
+    (code-case "long form of 31" (list 66 1 66 159 0 137 26) "1")
+    (code-case "pattern in f64.const" (list 68 66 31 137 66 31 137 0 0 26) "0")
+    (code-case "pattern in v128.const" (list 253 12 66 31 137 0 0 0 0 0 0 0 0 0 0 0 0 0 26) "0")
+    ;; An f64.const that contains the pattern, after a load whose memory index must not be taken for its offset.
+    (code-case "load, implicit memory" (append (list 65 0 40 2 0 26) (list 68 0 0 66 31 137 26 1 1 26)) "0")
+    (code-case "load, explicit memory" (append (list 65 0 40 66 0 67 26) (list 68 0 0 66 31 137 26 1 1 26)) "0")
+    (code-case "blocks" (append (list 2 64 3 64 4 64) (append (rotate) (list 5 11 11 11))) "1")
+    (code-case "try and catch" (append (list 6 64 7 0) (append (rotate) (list 25 9 0 11 6 64 24 0))) "1")
+    (code-case "blocks with references"
+      (append (list 2 99 11 3 112 4 100 111) (append (rotate) (list 11 11 11))) "1")
+    (code-case "null reference" (append (list 208 11 26 208 112 26) (rotate)) "1")
+    (locals-case "locals" (list 2 1 126 3 127) "1")
+    (locals-case "number locals" (list 5 1 127 1 126 1 125 1 124 1 123) "1")
+    (locals-case "reference locals" (list 4 1 112 1 111 1 100 112 1 99 111) "1")
+    ;; The heap type 11 is a type index here, not the end of the function.
+    (locals-case "(ref null 11) local" (list 1 1 99 11) "1")
+    (locals-case "(ref 300) local" (list 1 1 100 172 2) "1")
+    ;; 0x69 and 0x74, exn and noexn, are the first and the last name of a reference type and of a heap type.
+    (locals-case "local of type 0x69" (list 1 1 105) "1")
+    (locals-case "local of type 0x74" (list 1 1 116) "1")
+    (locals-case "reference to 0x69" (list 1 1 99 105) "1")
+    (locals-case "reference to 0x74" (list 1 1 99 116) "1")
+    (make-case "pattern in a custom section" (scanned (module-of (list 0 11) (section 0 (list 1 120 66 31 137)))) "0")))
+
+;; Instructions with their operands. Most end in 68, the opcode of f64.const, and the rest in an operand that would end
+;; the function. A walk that stops one byte early misreads it, and one that goes too far misses the next constant.
+(def- operand-formats () -> (list (list i64))
+  (list (list 8 68) (list 14 2 0 0 68) (list 16 68) (list 17 0 68) (list 18 68) (list 19 0 68) (list 28 1 99 11)
+        (list 32 68) (list 41 3 68) (list 62 0 128 68) (list 40 67 1 68) (list 62 64 1 128 68) (list 64 68) (list 65 68)
+        (list 66 128 68) (list 67 0 0 0 68) (list 68 0 0 0 0 0 0 0 68) (list 208 11) (list 210 68) (list 252 0)
+        (list 252 7) (list 252 8 0 68) (list 252 9 68) (list 252 10 0 68) (list 252 11 68) (list 252 12 0 68)
+        (list 252 14 0 68) (list 252 17 68) (list 253 0 4 68) (list 253 11 68 1 68)
+        (list 253 13 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 68) (list 253 14) (list 253 20) (list 253 21 68) (list 253 34 68)
+        (list 253 35) (list 253 83) (list 253 84 0 0 68) (list 253 84 64 1 0 68) (list 253 91 0 128 0 68)
+        (list 253 91 67 1 0 68) (list 253 92 2 68) (list 253 93 3 68) (list 253 93 67 1 68) (list 253 94) (list 253 100)
+        (list 254 0 2 68) (list 254 2 67 1 68) (list 254 3 68) (list 254 16 2 68) (list 254 17 3 68)
+        (list 254 17 67 1 68) (list 254 78 2 68) (list 254 78 66 1 68)))
+
+;; Case for each format, followed directly by i64.const 31 and i64.rotl.
+(def- operand-cases ((formats (list (list i64)))) -> (list Case)
+  (if (null formats)
+    nil
+    (cons (code-case (cat "operands of " (str (car formats))) (append (car formats) (list 66 31 137 26)) "1")
+          (operand-cases (cdr formats)))))
+
+;; SIMD instruction numbers below 276 that the specification reserves.
+(def- reserved-simd () -> (list i64)
+  (list 154 162 165 166 175 176 178 179 180 187 194 197 198 207 208 210 211 212 226 238))
+
+;; Cases for the SIMD instructions op to 299, which have no operands. Relaxed SIMD ends at 275.
+(def- simd-cases ((op i64)) -> (list Case)
+  (if (fx= op 300)
+    nil
+    (cons (code-case (cat "vector instruction " (str op))
+            (append (list 253 (fxor (fxand op 127) 128) (fx/ op 128)) (list 66 31 137 26))
+            (if (or (member op (reserved-simd)) (fx> op 275)) "unknown instruction 253" "1"))
+          (simd-cases (fx+ op 1)))))
+
+;; Number of times pattern occurs in text from pos.
+(def- occurrences ((text str) (pattern str) (pos i64) (n i64)) -> i64
+  (let ((p (string-find text pattern pos))) (if (fx< p 0) n (occurrences text pattern (fx+ p 1) (fx+ n 1)))))
+
+;; Five rotates, before and after a custom section that repeats their bytes is appended. Only the raw count changes.
+(def- appended-cases () -> (list Case)
+  (let* ((two (append (rotate) (rotate)))
+         (plain (module-of (cons 0 (append two (append two (append (rotate) (list 11))))) nil))
+         (longer (cat plain (raw (section 0 (list 1 120 66 31 137)) (strbuf-new 8))))
+         (pattern (raw (list 66 31 137) (strbuf-new 3))))
+    (list
+      (make-case "decoded rotates" (scanned plain) "5")
+      (make-case "raw patterns" (str (occurrences plain pattern 0 0)) "5")
+      (make-case "decoded rotates with a custom section" (scanned longer) "5")
+      (make-case "raw patterns with a custom section" (str (occurrences longer pattern 0 0)) "6"))))
+
+;; Modules that must be refused.
+(def- refused-cases () -> (list Case)
+  (list
+    (make-case "empty file" (scanned "") "truncated header")
+    (make-case "text file" (scanned "(module) ;; text") "invalid magic")
+    (make-case "no code section" (scanned (raw (list 0 97 115 109 1 0 0 0) (strbuf-new 8))) "no code section")
+    (make-case "missing end" (scanned (module-of (cons 0 (rotate)) nil)) "unexpected end")
+    (make-case "code after the end" (scanned (module-of (list 0 11 1 11) nil)) "code after the end")
+    (make-case "open block" (scanned (module-of (list 0 2 64 11) nil)) "unexpected end")
+    (make-case "function longer than its section"
+      (scanned (raw (append (list 0 97 115 109 1 0 0 0) (section 10 (list 1 9 0 11))) (strbuf-new 16))) "function size")
+    (make-case "bytes after the last function"
+      (scanned (raw (append (list 0 97 115 109 1 0 0 0) (section 10 (list 1 2 0 11 0))) (strbuf-new 16)))
+      "bytes after the last function")
+    (locals-case "local of type 0xff" (list 1 1 255) "malformed value type")
+    (locals-case "local of type 0x40" (list 1 1 64) "malformed value type")
+    (locals-case "local of type i8" (list 1 1 120) "malformed value type")
+    (locals-case "second local of type 0xff" (list 2 1 127 1 255) "malformed value type")
+    (locals-case "reference to 0x40" (list 1 1 99 64) "malformed value type")
+    (locals-case "local of type 0x68" (list 1 1 104) "malformed value type")
+    (locals-case "local of type 0x75" (list 1 1 117) "malformed value type")
+    (locals-case "reference to 0x68" (list 1 1 99 104) "malformed value type")
+    (locals-case "reference to 0x75" (list 1 1 99 117) "malformed value type")
+    (make-case "cut reference local" (scanned (module-of (list 1 1 99) nil)) "unexpected end")
+    (make-case "cut local" (scanned (module-of (list 1 1) nil)) "unexpected end")
+    (code-case "select of type 0xff" (list 28 1 255) "malformed value type")
+    (code-case "block of type 0x41" (list 2 65 11) "malformed value type")
+    (code-case "block of a negative type index" (list 2 255 127 11) "malformed value type")
+    (code-case "null reference to 0x44" (list 208 68) "malformed value type")
+    (code-case "alignment with bit 7" (list 65 0 40 130 1 0 26) "integer too large")
+    (code-case "vector alignment with bit 7" (list 65 0 253 0 130 1 0 26) "integer too large")
+    (code-case "atomic alignment with bit 7" (list 65 0 254 16 130 1 0 26) "integer too large")
+    (code-case "cut constant" (list 68 0 0) "unexpected end")
+    (code-case "huge branch table" (list 14 255 255 255 255 15) "unexpected end")
+    (code-case "unknown instruction" (list 255) "unknown instruction 255")
+    (code-case "unknown bulk instruction" (list 252 18) "unknown instruction 252")
+    (code-case "unknown vector instruction" (list 253 148 2) "unknown instruction 253")
+    (code-case "unknown atomic instruction" (list 254 4) "unknown instruction 254")))
+
+;; ---- WASI interface ----
+
+;; Bytes of s before position i, followed by acc.
+(def- bytes-before ((s str) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx= i 0) acc (bytes-before s (fx- i 1) (cons (byte s (fx- i 1)) acc))))
+
+;; Bytes of s, after its length.
+(def- name-bytes ((s str)) -> (list i64) (cons (len s) (bytes-before s (len s) nil)))
+
+;; Import entry of a function of type 0.
+(def- import-of ((from str) (name str)) -> (list i64) (append (name-bytes from) (append (name-bytes name) (list 0 0))))
+
+;; Export entry.
+(def- export-of ((name str) (kind i64) (index i64)) -> (list i64) (append (name-bytes name) (list kind index)))
+
+;; Number of imports that the check of the interface finds, or its error text.
+(def- interface ((module str)) -> str
+  (match (scan/wasi-imports module) ((res/Ok n) (str n)) ((res/Err e) e)))
+
+;; Case for a command that imports one function of type imported and defines _start with type start. The types are
+;; parameters and results with their counts.
+(def- type-case ((name str) (imported (list i64)) (start (list i64)) (want str)) -> Case
+  (make-case (cat name " " (str imported) " " (str start))
+    (interface
+      (module-from
+        (list (section 1 (cons 2 (append (cons 96 imported) (cons 96 start))))
+              (section 2 (cons 1 (import-of "wasi_snapshot_preview1" name)))
+              (section 3 (list 1 1))
+              (section 7 (cons 1 (export-of "_start" 0 1)))
+              (section 10 (list 1 2 0 11)))))
+    want))
+
+;; Every function of the bridge with its type, and wrong types for each and for _start.
+(def- type-cases () -> (list Case)
+  (let ((none (list 0 0)) (two (list 2 127 127 1 127)) (four (list 4 127 127 127 127 1 127)))
+    (list
+      (type-case "proc_exit" (list 1 127 0) none "1")
+      (type-case "fd_write" four none "1")
+      (type-case "fd_read" four none "1")
+      (type-case "args_sizes_get" two none "1")
+      (type-case "args_get" two none "1")
+      (type-case "environ_sizes_get" two none "1")
+      (type-case "environ_get" two none "1")
+      (type-case "clock_time_get" (list 3 127 126 127 1 127) none "1")
+      (type-case "proc_exit" none none "import proc_exit has type () -> () instead of (i32) -> ()")
+      (type-case "proc_exit" (list 2 127 127 0) none "import proc_exit has type (i32 i32) -> () instead of (i32) -> ()")
+      (type-case "proc_exit" (list 1 125 0) none "import proc_exit has type (f32) -> () instead of (i32) -> ()")
+      (type-case "proc_exit" (list 1 127 1 127) none "import proc_exit has type (i32) -> (i32) instead of")
+      (type-case "proc_exit" (list 1 99 112 0) none "import proc_exit has type (ref) -> () instead of")
+      (type-case "fd_write" two none "fd_write has type (i32 i32) -> (i32) instead of (i32 i32 i32 i32) -> (i32)")
+      (type-case "fd_write" (list 4 127 127 127 127 0) none "fd_write has type (i32 i32 i32 i32) -> () instead of")
+      (type-case "fd_write" (list 4 127 127 127 127 2 127 127) none "-> (i32 i32) instead of")
+      (type-case "fd_read" two none "fd_read has type (i32 i32) -> (i32) instead of (i32 i32 i32 i32) -> (i32)")
+      (type-case "fd_read" (list 4 127 126 127 127 1 127) none "import fd_read has type (i32 i64 i32 i32) -> (i32)")
+      (type-case "args_sizes_get" four none "import args_sizes_get has type (i32 i32 i32 i32) -> (i32) instead of")
+      (type-case "args_get" (list 1 127 1 127) none "import args_get has type (i32) -> (i32) instead of")
+      (type-case "environ_sizes_get" none none "import environ_sizes_get has type () -> () instead of")
+      (type-case "environ_get" (list 2 127 127 1 124) none "import environ_get has type (i32 i32) -> (f64) instead of")
+      (type-case "clock_time_get" (list 3 127 127 127 1 127) none "import clock_time_get has type (i32 i32 i32)")
+      (type-case "proc_exit" (list 1 127 0) (list 1 127 0) "export _start has type (i32) -> () instead of () -> ()")
+      (type-case "proc_exit" (list 1 127 0) (list 0 1 127) "export _start has type () -> (i32) instead of () -> ()")
+      (type-case "proc_exit" (list 1 127 0) (list 1 255 0) "malformed value type")
+      (type-case "path_open" none none "import wasi_snapshot_preview1.path_open is not a WASI function"))))
+
+;; Result for a command with these payloads of its type, import, function and export sections.
+(def- command ((types (list i64)) (imports (list i64)) (functions (list i64)) (exports (list i64))) -> str
+  (interface (module-from (list (section 1 types) (section 2 imports) (section 3 functions) (section 7 exports)))))
+
+;; Payload of an export section that has only _start.
+(def- start-as ((kind i64) (index i64)) -> (list i64) (cons 1 (export-of "_start" kind index)))
+
+;; Other uses of the four sections, right and wrong.
+(def- interface-cases () -> (list Case)
+  (let* ((types (list 2 96 1 127 0 96 0 0))
+         (exit (import-of "wasi_snapshot_preview1" "proc_exit"))
+         (global (append (name-bytes "wasi_snapshot_preview1") (append (name-bytes "fd_write") (list 3 127 0))))
+         (start (start-as 0 1))
+         (memory (export-of "memory" 2 0))
+         (imports (lambda ((payload (list i64))) -> str (command types payload (list 1 1) start)))
+         (exports (lambda ((payload (list i64))) -> str (command types (cons 1 exit) (list 1 1) payload))))
+    (list
+      (make-case "one import" (exports start) "1")
+      (make-case "two imports" (command types (cons 2 (append exit exit)) (list 1 1) (start-as 0 2)) "2")
+      (make-case "no imports" (command (list 1 96 0 0) (list 0) (list 2 0 0) start) "0")
+      (make-case "second function" (command types (list 0) (list 2 0 1) start) "0")
+      (make-case "first function" (command types (list 0) (list 2 0 1) (start-as 0 0)) "_start has type (i32) -> ()")
+      (make-case "imported _start" (exports (start-as 0 0)) "export _start has type (i32) -> ()")
+      (make-case "other module" (imports (cons 1 (import-of "env" "proc_exit"))) "env.proc_exit is not a WASI function")
+      (make-case "imported global" (imports (cons 1 global)) "preview1.fd_write is not a WASI function")
+      (make-case "no exports" (exports (list 0)) "no export _start")
+      (make-case "no export section" (interface (module-of (list 0 11) nil)) "no export _start")
+      (make-case "other export" (exports (cons 1 (export-of "start" 0 1))) "no export _start")
+      (make-case "_start after another export" (exports (cons 2 (append memory (cdr start)))) "1")
+      (make-case "_start before another export" (exports (cons 2 (append (cdr start) memory))) "1")
+      (make-case "_start as a memory" (exports (start-as 2 1)) "export _start is not a function")
+      (make-case "two _start" (exports (cons 2 (append (cdr start) (cdr start)))) "two exports _start")
+      (make-case "missing function" (exports (start-as 0 2)) "_start has type an unknown type")
+      (make-case "missing type" (command types (list 0) (list 2 0 2) start) "_start has type an unknown type")
+      (make-case "missing import type" (command (list 0) (cons 1 exit) (list 1 1) start) "has type an unknown type")
+      (make-case "struct type" (command (list 1 95 0) (list 0) (list 1 0) start) "not a function type")
+      (make-case "bytes after the types" (command (append types (list 0)) (list 0) (list 1 1) start) "the last type")
+      (make-case "bytes after the imports" (imports (cons 1 (append exit (list 0)))) "after the last import")
+      (make-case "bytes after the exports" (exports (append start (list 0))) "after the last export")
+      (make-case "cut types" (command (list 2 96 0 0) (list 0) (list 1 0) start) "unexpected end")
+      (make-case "cut imports" (imports (cons 2 exit)) "unexpected end")
+      (make-case "cut exports" (exports (cons 2 (cdr start))) "unexpected end")
+      (make-case "empty type section" (command nil (list 0) (list 1 0) start) "type count")
+      (make-case "empty import section" (imports nil) "import count")
+      (make-case "empty export section" (exports nil) "export count")
+      (make-case "text file" (interface "(module) ;; text") "invalid magic"))))
+
+;; ---- Damaged modules ----
+
+;; Every proper prefix of a module is refused.
+(def- prefixes-refused-p ((module str) (n i64)) -> bool
+  (cond
+    ((fx>= n (len module)) t)
+    ((or (match (scan/rotl31-sites (sub module 0 n)) ((res/Ok _) t) ((res/Err _) nil))
+         (match (scan/wasi-imports (sub module 0 n)) ((res/Ok _) t) ((res/Err _) nil)))
+     (error (cat "parity probe FAIL [prefix]: accepted " (str n) " bytes")))
+    (t (prefixes-refused-p module (fx+ n 1)))))
+
+;; Every change of one byte gives a count or an error, never a crash. Returns the number of modules scanned.
+(def- mutations ((module str) (i i64) (c i64) (n i64)) -> i64
+  (cond
+    ((fx>= i (len module)) n)
+    ((fx= c 256) (mutations module (fx+ i 1) 0 n))
+    (t (let ((changed (cat (sub module 0 i) (raw (list c) (strbuf-new 1)) (sub module (fx+ i 1) (len module)))))
+         (mutations module i (fx+ c 1)
+           (if (and (fx> (len (scanned changed)) 0) (fx> (len (interface changed)) 0)) (fx+ n 1) n))))))
+
+;; ---- Bridge replies ----
+
+;; What a reply describes, or its error.
+(def- replied ((text str)) -> str
+  (match (ck/parse-reply text)
+    ((res/Ok run) (cat (or (ck/run-error "run" run) "clean") "|" (ck/run-out run)))
+    ((res/Err e) e)))
+
+;; Case for a reply with the given members, in which ' stands for a double quote.
+(def- reply-case ((label str) (text str) (want str)) -> Case
+  (make-case label (replied (bytes-concat (quoted text 0 nil))) want))
+
+;; Pieces of text with every ' replaced by a double quote.
+(def- quoted ((text str) (i i64) (acc (list str))) -> (list str)
+  (let ((p (string-find text "'" i)))
+    (if (fx< p 0)
+      (reverse (cons (sub text i (len text)) acc))
+      (quoted text (fx+ p 1) (cons "\"" (cons (sub text i p) acc))))))
+
+;; Good replies, and replies with a wrong shape or type.
+(def- reply-cases () -> (list Case)
+  (let ((bad "malformed bridge reply"))
+    (list
+      (reply-case "clean exit" "{'exit':0,'trap':null,'stdout':'6f6b0a','stderr':''}\n" "clean|ok\n")
+      (reply-case "status 3" "{'exit':3,'trap':null,'stdout':'','stderr':'6e6f'}" "run exited 3: no")
+      (reply-case "trap" "{'exit':null,'trap':'RuntimeError: unreachable','stdout':'','stderr':''}"
+        "run trapped: engine: RuntimeError: unreachable")
+      (reply-case "empty trap text" "{'exit':null,'trap':'','stdout':'','stderr':''}" "run trapped: engine: ")
+      (reply-case "no reply" "" bad)
+      (reply-case "text" "ok\n" bad)
+      (reply-case "array" "[0,null,'','']" bad)
+      (reply-case "two replies" "{'exit':0,'trap':null,'stdout':'','stderr':''}{}" bad)
+      (reply-case "cut reply" "{'exit':0,'trap':null,'stdout':'6f6b0a','std" bad)
+      (reply-case "extra member" "{'exit':0,'trap':null,'stdout':'','stderr':'','x':1}" bad)
+      (reply-case "missing trap" "{'exit':0,'stdout':'','stderr':'','x':null}" bad)
+      (reply-case "missing exit" "{'x':0,'trap':null,'stdout':'','stderr':''}" bad)
+      (reply-case "exit and trap" "{'exit':0,'trap':'x','stdout':'','stderr':''}" bad)
+      (reply-case "neither exit nor trap" "{'exit':null,'trap':null,'stdout':'','stderr':''}" bad)
+      (reply-case "text status" "{'exit':'0','trap':null,'stdout':'','stderr':''}" bad)
+      (reply-case "fraction status" "{'exit':0.5,'trap':null,'stdout':'','stderr':''}" bad)
+      (reply-case "negative status" "{'exit':-1,'trap':null,'stdout':'','stderr':''}" bad)
+      (reply-case "huge status" "{'exit':4294967296,'trap':null,'stdout':'','stderr':''}" bad)
+      (reply-case "half a byte" "{'exit':0,'trap':null,'stdout':'6f6','stderr':''}" bad)
+      (reply-case "not hexadecimal" "{'exit':0,'trap':null,'stdout':'6G','stderr':''}" bad)
+      (reply-case "stream as a number" "{'exit':0,'trap':null,'stdout':12,'stderr':''}" bad))))
+
+;; ---- Verdicts ----
+
+;; Text of a verdict.
+(def- verdict ((e (? str))) -> str (if (null e) "ok" e))
+
+;; Program that ended with status and these streams.
+(def- ran ((status int) (out str) (err str)) -> ck/Run (ck/make-run status out err nil))
+
+;; Case for the values that a backend printed when "((1) (2) (3))" is wanted.
+(def- value-case ((label str) (out str) (want str)) -> Case
+  (make-case label (verdict (ck/value-error "wasm32 -O2" (ran 0 out "") "((1) (2) (3))\n")) want))
+
+;; Exact output passes, and every other output is a mismatch at the first different byte.
+(def- value-cases () -> (list Case)
+  (list
+    (value-case "same output" "((1) (2) (3))\n" "ok")
+    (value-case "other value" "((1) (9) (3))\n" "wasm32 -O2 output mismatch at byte 6:")
+    (value-case "no output" "" "mismatch at byte 0:")
+    (value-case "cut output" "((1) (2)" "mismatch at byte 8:")
+    (value-case "missing newline" "((1) (2) (3))" "mismatch at byte 13:")
+    (value-case "extra line" "((1) (2) (3))\nmore\n" "mismatch at byte 14:")
+    (value-case "line before" "x\n((1) (2) (3))\n" "mismatch at byte 0:")
+    (make-case "reference" (verdict (ck/reference-error "r" "((1) (2) (3))\n")) "ok")
+    (make-case "empty reference" (verdict (ck/reference-error "r" "")) "three corpus vectors")
+    (make-case "nil reference" (verdict (ck/reference-error "r" "nil\n")) "three corpus vectors")
+    (make-case "two vectors" (verdict (ck/reference-error "r" "((1) (2))\n")) "three corpus vectors")
+    (make-case "four vectors" (verdict (ck/reference-error "r" "((1) (2) (3) (4))\n")) "three corpus vectors")
+    (make-case "empty vector" (verdict (ck/reference-error "r" "((1) nil (3))\n")) "three corpus vectors")
+    (make-case "two lines" (verdict (ck/reference-error "r" "((1) (2) (3))\n5\n")) "three corpus vectors")
+    (make-case "two forms" (verdict (ck/reference-error "r" "((1) (2) (3)) 5\n")) "three corpus vectors")
+    (make-case "open list" (verdict (ck/reference-error "r" "((1) (2) (3)\n")) "three corpus vectors")
+    (make-case "clean run" (verdict (ck/run-error "r" (ran 0 "" "note"))) "ok")
+    (make-case "failed run" (verdict (ck/run-error "r" (ran 139 "" "crash"))) "r exited 139: crash")
+    (make-case "no rotate" (verdict (ck/rotl-error 0)) "expected native i64.rotl by 31")
+    (make-case "one rotate" (verdict (ck/rotl-error 1)) "ok")))
+
+;; Cases for one fixture whose diagnostic line is want. The label of an error names the fixture and the backend.
+(def- trap-cases ((fixture ck/Fixture) (want str)) -> (list Case)
+  (let* ((name (ck/fixture-name fixture))
+         (label (cat "trap " name " (m)"))
+         (line (cat want "\n"))
+         (judge (lambda ((run ck/Run)) -> str (verdict (ck/trap-error fixture "m" run)))))
+    (list
+      (make-case name (judge (ran 1 "" line)) "ok")
+      (make-case name (judge (ran 1 line "")) "ok")
+      (make-case name (judge (ran 1 "" (cat "sh: warning: setlocale\n" line "Backtrace:\n  at main\n"))) "ok")
+      (make-case name (judge (ran 0 "" line)) (cat label " unexpectedly succeeded"))
+      (make-case name (judge (ran 0 "1\n" "")) (cat label " unexpectedly succeeded"))
+      (make-case name (judge (ran 1 "" "")) (cat label " diagnostic mismatch"))
+      (make-case name (judge (ran 1 "" "LispError: Expected pair\n")) (cat label " diagnostic mismatch"))
+      (make-case name (judge (ran 1 "" (cat want "s\n"))) (cat label " diagnostic mismatch"))
+      (make-case name (judge (ran 1 "" (cat "x" line))) (cat label " diagnostic mismatch"))
+      (make-case name (judge (ran 139 "" line)) (cat label " exited 139 instead of 1"))
+      (make-case name (judge (ran 1 "5\n" line)) (cat label " printed extra output: 5"))
+      (make-case name (judge (ran 1 (cat line line) "")) (cat label " printed extra output"))
+      (make-case name (judge (ck/make-run 1 "" line "RuntimeError: unreachable")) (cat label " broke the engine")))))
+
+;; Name, diagnostic line and exact source of a fixture. An altered source could pass everywhere for another reason.
+(struct Expected (name str) (line str) (source str))
+
+;; The fixtures in order.
+(def- expected-fixtures () -> (list Expected)
+  (let ((bits "LispError: bits->f64 expects an integer from 0 to 18446744073709551615"))
+    (list
+      (make-expected "b2f_u64_to_i64" bits "(def main () (bits->f64 (u64->i64 9223372036854775808)))\n")
+      (make-expected "b2f_bytes_i64" bits
+        "(def main () (let ((w (bytes-i64-at (bytes-u64 9223372036854775809) 0))) (list (bits->f64 w) (u64+ w 0))))\n")
+      (make-expected "b2f_ivec_ref" bits
+        "(def main () (let ((w (i64-vec-ref (i64-vec-from-list (list -1 0)) 0))) (list (bits->f64 w) (u64+ w 0))))\n")
+      (make-expected "iset_uncast_u64" "LispError: Expected integer"
+        "(def main () (i64-vec-set (i64-vec-from-list (list 0)) 0 (u64 9223372036854775808)))\n")
+      (make-expected "div0_wrapped" "LispError: Division by zero"
+        "(def main () (u64-div 5 (u64+ 18446744073709551615 1)))\n")
+      (make-expected "rem0_wrapped" "LispError: Division by zero"
+        "(def main () (u64-rem 5 (car (list 18446744073709551616))))\n")
+      (make-expected "non_int_arg" "LispError: Expected integer" "(def main () (u64+ (car (list \"x\")) 1))\n"))))
+
+;; Text of got when it is exactly want.
+(def- exactly ((got str) (want str)) -> str (if (equal got want) "ok" got))
+
+;; The seven fixtures are all there, and each accepts and refuses what it must.
+(def- check-fixtures ((fixtures (list ck/Fixture)) (wants (list Expected))) -> bool
+  (if (or (null fixtures) (null wants))
+    (or (and (null fixtures) (null wants)) (error "parity probe FAIL [fixtures]: wrong number"))
+    (let* ((fixture (car fixtures)) (want (car wants)) (name (expected-name want)))
+      (check-cases
+        (cons (make-case (cat "name of " name) (exactly (ck/fixture-name fixture) name) "ok")
+              (cons (make-case (cat "source of " name)
+                      (exactly (ck/fixture-source fixture) (expected-source want)) "ok")
+                    (trap-cases fixture (expected-line want)))))
+      (check-fixtures (cdr fixtures) (cdr wants)))))
+
+;; Run all checks.
+(def main () -> str
+  (let ((module (module-of (append (list 1 1 126 2 64) (append (rotate) (list 11 11))) (section 0 (list 1 120)))))
+    (check-cases (scan-cases))
+    (check-cases (operand-cases (operand-formats)))
+    (check-cases (simd-cases 94))
+    (check-cases (appended-cases))
+    (check-cases (refused-cases))
+    (check-cases (type-cases))
+    (check-cases (interface-cases))
+    (prefixes-refused-p (module-of (cons 0 (append (rotate) (list 11))) nil) 0)
+    (check-cases (list (make-case "mutations" (str (mutations module 0 0 0)) (str (fx* 256 (len module))))))
+    (check-cases (reply-cases))
+    (check-cases (value-cases))
+    (check-fixtures (ck/fixtures) (expected-fixtures))
+    (check-cases
+      (list (make-case "summary" (ck/summary "PASS" 5 7)
+              "AArch64=PASS, alien-eval, wasm32 -O1/-O2), wasm32 i64.rotl(31) sites=5, strict-unpriv")
+            (make-case "wasm entry" (ck/wasm-entry "(def main () 1)")
+              "(def main () 1)\n(def xa-cli-main () !io (print (main)) 0)")))
+    "U64_PARITY_CORE_OK"))

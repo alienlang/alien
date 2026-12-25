@@ -59,6 +59,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   [AlienDW-GPU](../bench/verify/dw_gpu/verify_lean.aln) Lean proof gates from Bash and Python to Alien. All three now
   compile the exact text they checked, replay it through the kernel with `leanchecker` and audit every compiled constant.
 
+- Moved the [`u64` Wasm32 parity check](../bench/u64/README.md) from JavaScript to Alien.
+  A bridge of 60 lines remains to run modules on V8.
+
 - Moved the [AlienGames benchmark runner](../bench/games/README.md) from JavaScript to Alien.
   A bridge of 50 lines remains for Go Wasm and zlib on V8.
 

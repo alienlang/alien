@@ -1,0 +1,154 @@
+;;; bench/u64/u64_parity_checks.aln -- Fixtures and verdicts of the u64 cross-target parity check.
+;;; Pure (--caps none): the trap fixtures, the wasm32 entry point, the reply of the V8 bridge, and the comparison of
+;;; what the backends printed. A check returns nil when it passes, and otherwise says what is wrong.
+
+(module u64_parity_checks
+  (export Run make-run run-out Fixture fixture-name fixture-source fixtures wasm-entry parse-reply
+          run-error reference-error value-error trap-error rotl-error summary)
+  (import result :as res)
+  (import sjson :as json)
+
+  ;; What one program did: exit status, stdout, stderr, and the engine's text if a Wasm trap ended it.
+  (struct Run (status int) (out str) (err str) (trap (? str)))
+
+  ;; A program that must stop with the given diagnostic on every backend.
+  (struct Fixture (name str) (source str) (diag str))
+
+  ;; Diagnostic of bits->f64 for a raw word that is negative as an i64.
+  (def- bits-diag () -> str "bits->f64 expects an integer from 0 to 18446744073709551615")
+
+  ;; The seven trap fixtures.
+  (def fixtures () -> (list Fixture)
+    (list
+      (make-fixture "b2f_u64_to_i64" "(def main () (bits->f64 (u64->i64 9223372036854775808)))\n" (bits-diag))
+      (make-fixture "b2f_bytes_i64"
+        (cat "(def main () (let ((w (bytes-i64-at (bytes-u64 9223372036854775809) 0)))"
+             " (list (bits->f64 w) (u64+ w 0))))\n")
+        (bits-diag))
+      (make-fixture "b2f_ivec_ref"
+        (cat "(def main () (let ((w (i64-vec-ref (i64-vec-from-list (list -1 0)) 0)))"
+             " (list (bits->f64 w) (u64+ w 0))))\n")
+        (bits-diag))
+      (make-fixture "iset_uncast_u64"
+        "(def main () (i64-vec-set (i64-vec-from-list (list 0)) 0 (u64 9223372036854775808)))\n" "Expected integer")
+      (make-fixture "div0_wrapped" "(def main () (u64-div 5 (u64+ 18446744073709551615 1)))\n" "Division by zero")
+      (make-fixture "rem0_wrapped" "(def main () (u64-rem 5 (car (list 18446744073709551616))))\n" "Division by zero")
+      (make-fixture "non_int_arg" "(def main () (u64+ (car (list \"x\")) 1))\n" "Expected integer")))
+
+  ;; Source with an entry point for wasm32-wasi, which has no --call: it prints the value of main.
+  (def wasm-entry ((source str)) -> str (cat source "\n(def xa-cli-main () !io (print (main)) 0)\n"))
+
+  ;; ---- Bridge reply ----
+
+  ;; Value of a lowercase hexadecimal digit, or -1.
+  (def- hex-digit ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1)))
+
+  ;; Append the bytes that hex encodes from position i, or return nil for text that is not hexadecimal.
+  (def- hex-bytes ((hex str) (i i64) (out !strbuf)) -> (? str)
+    (if (fx>= i (len hex))
+      (strbuf-to-str out)
+      (let ((hi (hex-digit (byte hex i))) (lo (if (fx< (fx+ i 1) (len hex)) (hex-digit (byte hex (fx+ i 1))) -1)))
+        (if (or (fx< hi 0) (fx< lo 0))
+          nil
+          (hex-bytes hex (fx+ i 2) (strbuf-push-byte! out (fx+ (fx* hi 16) lo)))))))
+
+  ;; Bytes of the hexadecimal member key of a reply, or nil.
+  (def- (stream v) ((reply (map str v)) (key str)) -> (? str)
+    (let (((hex (? str)) (json/jget-str reply key nil)))
+      (if (null hex) nil (hex-bytes hex 0 (strbuf-new (fx/ (len hex) 2))))))
+
+  ;; True when member key of a reply is the JSON null.
+  (def- (null-at v) ((reply (map str v)) (key str)) -> bool (json/json-null-p (get reply key)))
+
+  ;; Exit status of a reply, or -1 when it has none in range.
+  (def- (exit-of v) ((reply (map str v))) -> int
+    (let (((n int) (json/jget-int reply "exit" -1))) (if (and (>= n 0) (< n 4294967296)) n -1)))
+
+  ;; Program outcome that a reply object describes, or nil when a member is missing or has the wrong type.
+  (def- (run-of v) ((reply (map str v))) -> (? Run)
+    (let ((out (stream reply "stdout"))
+          (err (stream reply "stderr"))
+          (status (exit-of reply))
+          ((trap (? str)) (json/jget-str reply "trap" nil)))
+      (cond
+        ((or (null out) (null err) (not (fx= (len reply) 4))) nil)
+        ((and (null-at reply "trap") (>= status 0)) (make-run status out err nil))
+        ((and (not (null trap)) (null-at reply "exit")) (make-run 1 out err trap))
+        (t nil))))
+
+  ;; The one JSON object that the bridge prints. It holds either an exit status or a trap text, never both.
+  (def parse-reply ((text str)) -> (res/Result Run str)
+    (let* ((decoded (json/decode text))
+           (shown (sub text 0 (if (fx< (len text) 200) (len text) 200)))
+           (run (if (and (eq (car decoded) 'ok) (mapp (cdr decoded))) (run-of (cdr decoded)) nil)))
+      (if (null run) (res/Err (cat "malformed bridge reply: " shown)) (res/Ok run))))
+
+  ;; ---- Verdicts ----
+
+  ;; Everything a program said, for a failure message.
+  (def- said ((run Run)) -> str
+    (let ((trap (run-trap run))) (cat (run-out run) (run-err run) (if (null trap) "" (cat "engine: " trap)))))
+
+  ;; Error unless the program ended by itself with status 0.
+  (def run-error ((label str) (run Run)) -> (? str)
+    (cond
+      ((not (null (run-trap run))) (cat label " trapped: " (said run)))
+      ((= (run-status run) 0) nil)
+      (t (cat label " exited " (str (run-status run)) ": " (said run)))))
+
+  ;; True when xs holds n lists that are not empty.
+  (def- (vectors-p a) ((xs a) (n i64)) -> bool
+    (cond ((null xs) (fx= n 0)) ((or (not (pairp xs)) (not (pairp (car xs)))) nil) (t (vectors-p (cdr xs) (fx- n 1)))))
+
+  ;; Error unless the reference output is one line with the three result lists of the corpus. Without this, backends
+  ;; that all print nothing would agree.
+  (def reference-error ((label str) (out str)) -> (? str)
+    (let ((n (len out)))
+      (if (and (fx> n 2) (fx= (string-find out "\n" 0) (fx- n 1))
+               (match (res/parse-lisp-result out)
+                 ((res/Ok forms) (and (pairp forms) (null (cdr forms)) (vectors-p (car forms) 3)))
+                 ((res/Err _) nil)))
+        nil
+        (cat label " did not print the three corpus vectors: " out))))
+
+  ;; First position at which a and b differ.
+  (def- diff-at ((a str) (b str) (i i64)) -> i64
+    (if (and (fx< i (len a)) (fx< i (len b)) (fx= (byte a i) (byte b i))) (diff-at a b (fx+ i 1)) i))
+
+  ;; Error unless a backend printed exactly the reference output.
+  (def value-error ((label str) (run Run) (want str)) -> (? str)
+    (if (equal (run-out run) want)
+      nil
+      (cat label " output mismatch at byte " (str (diff-at (run-out run) want 0))
+           ":\n  got:  " (run-out run) "\n  want: " want)))
+
+  ;; True when text has line as a whole line.
+  (def- has-line ((text str) (line str)) -> bool
+    (fx>= (string-find (cat "\n" text) (cat "\n" line "\n") 0) 0))
+
+  ;; Error unless a fixture stopped with status 1 and its diagnostic on a line of its own. alien-eval prints that line
+  ;; on stdout and the other backends print it on stderr, where native programs add a backtrace. Any other text on
+  ;; stdout is an error, because main must not return.
+  (def trap-error ((fixture Fixture) (mode str) (run Run)) -> (? str)
+    (let ((label (cat "trap " (fixture-name fixture) " (" mode ")"))
+          (want (cat "LispError: " (fixture-diag fixture)))
+          (out (run-out run)))
+      (cond
+        ((not (null (run-trap run))) (cat label " broke the engine: " (said run)))
+        ((= (run-status run) 0) (cat label " unexpectedly succeeded: " (said run)))
+        ((not (or (has-line out want) (has-line (run-err run) want)))
+         (cat label " diagnostic mismatch:\n  want: " want "\n  got:  " (said run)))
+        ((not (= (run-status run) 1)) (cat label " exited " (str (run-status run)) " instead of 1: " (said run)))
+        ((not (or (equal out "") (equal out (cat want "\n")))) (cat label " printed extra output: " out))
+        (t nil))))
+
+  ;; Error unless the wasm32 module rotates natively.
+  (def rotl-error ((sites i64)) -> (? str)
+    (if (fx> sites 0) nil (cat "expected native i64.rotl by 31 in the wasm32 -O2 module, found " (str sites) " sites")))
+
+  ;; The passing line. a64 is PASS or why AArch64 was skipped.
+  (def summary ((a64 str) (sites i64) (traps i64)) -> str
+    (cat "[PASS] u64 Wasm32 parity: values=EXACT (x86-64 -O1/-O2, AArch64=" a64 ", alien-eval, wasm32 -O1/-O2), "
+         "wasm32 i64.rotl(31) sites=" (str sites) ", strict-unpriv IRV=x86-64+AArch64 PASS, traps="
+         (str traps) "/" (str traps) " normalized diagnostics exact")))

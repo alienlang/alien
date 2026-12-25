@@ -1,0 +1,223 @@
+#!/usr/bin/env alien-run
+;;; bench/u64/wasm32_parity.aln -- Parity check of native unboxed u64 arithmetic across backends.
+;;;
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/u64 bench/u64/wasm32_parity.aln [--help]
+;;;
+;;; Compiles u64_wasm_values.aln and requires the same output from x86-64 (-O1, -O2), AArch64 (-O2), alien-eval and
+;;; wasm32 (-O1, -O2). Then requires native i64.rotl instructions in the wasm32 -O2 module, a clean
+;;; alien-ir-verify --strict-unpriv for both native targets, and the same diagnostic from seven programs that must trap
+;;; on x86-64 (-O2), alien-eval and wasm32 (-O1, -O2). Every wasm32 module must use the exact WASI function types.
+;;; Exit status: 0 when everything passes, 1 on the first failure, 2 on a bad command line.
+;;;
+;;; Needs Node, or the program that NODE_BIN names. AArch64 runs are skipped without qemu-aarch64. A compiled copy finds
+;;; the checkout from the working directory or from its own location. Files go to a private directory in TMPDIR that is
+;;; removed at the end, also after a failure. A signal such as Ctrl-C ends the process at once and leaves
+;;; u64-wasm-parity.* there, and a running child for at most its time limit. Only wasm32_parity.mjs is JavaScript: it
+;;; runs one module on V8 and reports what happened.
+
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import u64_parity_checks :as ck)
+(import u64_wasm_scan :as scan)
+
+;; Checkout, Node, qemu-aarch64 if there is one, and the private directory.
+(struct Kit (root str) (node str) (qemu (? str)) (dir str))
+
+;; ---- Helpers ----
+
+;; Unwrap a checked value, or raise its error after what.
+(def- (need a) ((what str) (r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat what ": " e)))))
+
+;; Raise an error text, if any.
+(def- must ((e (? str))) -> bool (if (null e) t (error e)))
+
+;; Path of a file in the checkout.
+(def- src ((kit Kit) (name str)) -> str (sh/path-join (kit-root kit) name))
+
+;; Path of a file in the private directory.
+(def- work ((kit Kit) (name str)) -> str (sh/path-join (kit-dir kit) name))
+
+;; Size of a regular file. Links, devices and FIFOs are refused before any open, which might never end.
+(def- regular-size ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path)))
+    (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
+      (nth 0 st)
+      (error (cat "missing or not a regular file: " path)))))
+
+;; Read a regular file of at most 16 MiB. The open flags are NOFOLLOW, NONBLOCK and REGONLY, so that a file swapped
+;; after the first look is refused as well.
+(def- read-regular ((path str)) -> str (!fs !fs-ro)
+  (let* ((_size (regular-size path))
+         (fd (fd-open path 448 0))
+         (size (if (fx< fd 0) -1 (fd-size fd)))
+         (text (if (and (fx>= size 0) (fx<= size 16777216)) (fd-pread fd size 0) "")))
+    (if (fx>= fd 0) (fd-close fd))
+    (cond
+      ((fx< fd 0) (error (cat "cannot open " path)))
+      ((fx> size 16777216) (error (cat "larger than 16 MiB: " path)))
+      ((not (fx= (len text) size)) (error (cat "cannot read " path)))
+      (t text))))
+
+;; ---- Programs ----
+
+;; Run argv for at most 120 seconds. timeout gives it a process group of its own and then ends the whole group, also
+;; the compiler that build/alien starts.
+(def- run ((argv (list str))) -> ck/Run !exec
+  (let* (((env (list (pair str (? str)))) (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil) (cons "NODE_OPTIONS" nil)))
+         (r (sh/exec-env env (append (list "timeout" "-k" "5" "--" "120") argv) "")))
+    (if (fx= (at r 0) 124)
+      (error (cat "timed out after 120 s: " (string-join argv " ")))
+      (ck/make-run (at r 0) (at r 1) (at r 2) nil))))
+
+;; Compile source with the given options and return the path of the output, which must be a regular file.
+(def- compile ((kit Kit) (source str) (name str) (options (list str))) -> str (!fs-ro !exec)
+  (let ((out (work kit name)))
+    (must (ck/run-error (cat "compile " source " (" (string-join options " ") ")")
+                        (run (append (list (src kit "build/alien") "--file" source) (append options (list out))))))
+    (regular-size out)
+    out))
+
+;; Compile source to an x86-64 program.
+(def- native ((kit Kit) (source str) (name str) (level str)) -> str (!fs-ro !exec)
+  (compile kit source name (list level "--bin")))
+
+;; Compile source to a wasm32 module.
+(def- wasm ((kit Kit) (source str) (name str) (level str)) -> str (!fs-ro !exec)
+  (compile kit source name (list level "--target" "wasm32-wasi" "--out-obj")))
+
+;; Run main in alien-eval.
+(def- eval-main ((kit Kit) (source str)) -> ck/Run !exec
+  (run (list (src kit "build/alien-eval") "--eval-file" source "--call" "main")))
+
+;; Run a wasm32 module on V8, unless it uses WASI functions or _start with a wrong type.
+(def- wasm-run ((kit Kit) (module str)) -> ck/Run (!fs !fs-ro !exec)
+  (let* ((_imports (need module (scan/wasi-imports (read-regular module))))
+         (r (run (list (kit-node kit) (src kit "bench/u64/wasm32_parity.mjs") module "prog" "--call" "main"))))
+    (must (ck/run-error (cat "V8 bridge on " module) r))
+    (need module (ck/parse-reply (ck/run-out r)))))
+
+;; ---- Checks ----
+
+;; Require the reference output from each labelled run.
+(def- same-values ((want str) (runs (list (pair str ck/Run)))) -> bool
+  (or (null runs)
+      (progn
+        (must (ck/run-error (car (car runs)) (cdr (car runs))))
+        (must (ck/value-error (car (car runs)) (cdr (car runs)) want))
+        (same-values want (cdr runs)))))
+
+;; Compare the AArch64 output with the reference. Returns PASS, or why the check was skipped.
+(def- check-a64 ((kit Kit) (corpus str) (want str)) -> str (!io !fs-ro !exec)
+  (let ((qemu (kit-qemu kit)))
+    (if (null qemu)
+      (progn (print-err "[SKIP] u64 AArch64 parity: qemu-aarch64 not found") "skipped (no qemu-aarch64)")
+      (let ((bin (compile kit corpus "val_a64_o2" (list "-O2" "--target" "aarch64-linux" "--bin"))))
+        (same-values want (list (cons "aarch64 -O2" (run (list qemu bin "--call" "main")))))
+        "PASS"))))
+
+;; Compare every backend on the corpus. Returns the AArch64 verdict and the number of native rotates by 31.
+(def- check-values ((kit Kit) (corpus str)) -> (pair str i64) (!io !fs !fs-ro !exec)
+  (let* ((entry (work kit "val_wasm_entry.aln"))
+         (_w (write-file entry (ck/wasm-entry (read-regular corpus))))
+         (x64-o1 (native kit corpus "val_x64_o1" "-O1"))
+         (x64-o2 (native kit corpus "val_x64_o2" "-O2"))
+         (wasm-o1 (wasm kit entry "val_o1.wasm" "-O1"))
+         (wasm-o2 (wasm kit entry "val_o2.wasm" "-O2"))
+         (reference (run (list x64-o2 "--call" "main")))
+         (want (ck/run-out reference)))
+    (must (ck/run-error "x86-64 -O2" reference))
+    (must (ck/reference-error "x86-64 -O2" want))
+    (same-values want (list (cons "x86-64 -O1" (run (list x64-o1 "--call" "main")))
+                            (cons "alien-eval" (eval-main kit corpus))
+                            (cons "wasm32 -O1" (wasm-run kit wasm-o1))
+                            (cons "wasm32 -O2" (wasm-run kit wasm-o2))))
+    (let* ((a64 (check-a64 kit corpus want)) (sites (need wasm-o2 (scan/rotl31-sites (read-regular wasm-o2)))))
+      (must (ck/rotl-error sites))
+      (cons a64 sites))))
+
+;; Verify the machine code of the corpus for one native target without privileged operations.
+(def- check-ir ((kit Kit) (corpus str) (arch str) (target (list str))) -> bool !exec
+  (must (ck/run-error (cat "ir-verify " arch " --strict-unpriv")
+                      (run (append (list (src kit "build/alien-ir-verify") "--strict-unpriv")
+                                   (append target (list "--file" corpus)))))))
+
+;; Require the diagnostic of one fixture from every backend.
+(def- check-trap ((kit Kit) (fixture ck/Fixture)) -> bool (!fs !fs-ro !exec)
+  (let* ((stem (cat "trap_" (ck/fixture-name fixture)))
+         (plain (work kit (cat stem ".aln")))
+         (entry (work kit (cat stem "_wasm.aln")))
+         (_p (write-file plain (ck/fixture-source fixture)))
+         (_e (write-file entry (ck/wasm-entry (ck/fixture-source fixture))))
+         (x64 (native kit plain (cat stem "_x64") "-O2"))
+         (wasm-o1 (wasm kit entry (cat stem "_o1.wasm") "-O1"))
+         (wasm-o2 (wasm kit entry (cat stem "_o2.wasm") "-O2")))
+    (must (ck/trap-error fixture "x86-64 -O2" (run (list x64 "--call" "main"))))
+    (must (ck/trap-error fixture "alien-eval" (eval-main kit plain)))
+    (must (ck/trap-error fixture "wasm32 -O1" (wasm-run kit wasm-o1)))
+    (must (ck/trap-error fixture "wasm32 -O2" (wasm-run kit wasm-o2)))))
+
+;; Check every fixture and return their number.
+(def- check-traps ((kit Kit) (fixtures (list ck/Fixture)) (n i64)) -> i64 (!fs !fs-ro !exec)
+  (if (null fixtures) n (progn (check-trap kit (car fixtures)) (check-traps kit (cdr fixtures) (fx+ n 1)))))
+
+;; Run all checks and return the passing line.
+(def- check-all ((kit Kit)) -> str (!io !fs !fs-ro !exec)
+  (let* ((corpus (src kit "bench/u64/u64_wasm_values.aln")) (values (check-values kit corpus)))
+    (check-ir kit corpus "x86-64" nil)
+    (check-ir kit corpus "aarch64" (list "--target" "aarch64-linux"))
+    (ck/summary (car values) (cdr values) (check-traps kit (ck/fixtures) 0))))
+
+;; ---- Setup ----
+
+;; Nearest directory at or above dir that holds this check, or nil.
+(def- climb ((dir str)) -> (? str) !fs-ro
+  (cond
+    ((and (sh/file-p (sh/path-join dir "bench/u64/wasm32_parity.mjs"))
+          (sh/file-p (sh/path-join dir "bench/u64/u64_wasm_values.aln")))
+     dir)
+    ((equal (sh/dirname dir) dir) nil)
+    (t (climb (sh/dirname dir)))))
+
+;; Checkout that holds file, with symbolic links resolved, or nil.
+(def- checkout-of ((file str)) -> (? str) (!fs-ro !exec)
+  (let ((real (sh/realpath-existing file))) (if (null real) nil (climb (sh/dirname real)))))
+
+;; Checkout of the script that alien-run started, else the one around the working directory, else the one around this
+;; program. A script path left in the environment by another program is ignored.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let* ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") ""))
+         (dir (sh/cwd))
+         (exe (sys-readlink "/proc/self/exe"))
+         (root (or (if (equal (sh/basename script) "wasm32_parity.aln") (checkout-of script) nil)
+                   (if (null dir) nil (climb dir))
+                   (if (null exe) nil (climb (sh/dirname exe))))))
+    (if (null root) (error "no Alien checkout around the working directory or this program") root)))
+
+;; Node: the executable file that NODE_BIN names, else node on PATH.
+(def- find-node () -> str (!fs-ro !exec)
+  (let* ((named (or (sh/getenv "NODE_BIN") "")) (path (if (equal named "") (sh/which "node") (sh/abs-path named))))
+    (if (or (null path) (not (sh/file-p path)) (not (sh/exec-p path)))
+      (error (if (equal named "") "node not found" (cat "NODE_BIN does not name an executable file: " named)))
+      path)))
+
+;; Run all checks in a private directory and print the passing line.
+(def- check () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (repo-root)) (node (find-node)) (qemu (sh/find-qemu-aarch64)))
+    (print (sh/with-temp-dir "u64-wasm-parity"
+             (lambda ((tmp str)) -> str
+               (let ((dir (sh/abs-path tmp)))
+                 (if (null dir) (error "cannot resolve TMPDIR") (check-all (make-kit root node qemu dir)))))))
+    0))
+
+;; Dispatch the command line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (usage "usage: wasm32_parity.aln [--help]"))
+    (cond
+      ((null args)
+       (match (rio/try-result (lambda () -> i64 (check)))
+         ((res/Ok status) status)
+         ((res/Err e) (progn (print-err (cat "[FAIL] " e)) 1))))
+      ((and (equal (car args) "--help") (null (cdr args))) (progn (print usage) 0))
+      (t (progn (print-err usage) 2)))))

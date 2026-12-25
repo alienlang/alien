@@ -1,0 +1,749 @@
+;; regress: modes=o2,noa64
+;;; Regression suite for bench/u64/wasm32_parity.aln, its pure modules and its V8 bridge wasm32_parity.mjs.
+;;; Covers strict compilation, the unit checks in tests/fixtures/u64_wasm32_parity_probe.aln, the bridge on small
+;;; modules and on files that it must refuse, and full runs of the compiled check in a scratch checkout. There, shell
+;;; stubs in front of the real toolchain plant one fault per run: a wrong value, a wrong, missing or misplaced
+;;; diagnostic, a module without native rotates, with a hidden rotate pattern or with a wrong WASI type, a program that
+;;; alien-ir-verify rejects, a compiler that hangs, or an output that is not a regular file. Every fault must end the
+;;; run with status 1, name what failed, and leave nothing in TMPDIR. The stubs record their arguments and keep build
+;;; results, so that only the first run compiles everything.
+;;; Needs Node for all but the first two parts. The scratch directory is removed on success and on failure. A signal
+;;; ends the process at once and leaves u64_wasm32_parity.* in TMPDIR.
+;;; No imports: the regression runner compiles cases without a library path.
+
+;; One subprocess result: exit code, stdout and stderr.
+(struct Ran (rc i64) (out str) (err str))
+
+;; Shared paths: checkout under test, scratch directory, and the scratch checkout, whose name needs quoting.
+(struct Ctx (root str) (work str) (home str))
+
+;; One planted fault: what the stub does to the file named at, the replacement text, and the failure it must cause.
+(struct Fault (kind str) (at str) (bad str) (want str))
+
+;; Raise a labelled error unless ok.
+(def- up-assert ((ok bool) (label str) (detail str)) -> bool
+  (if ok t (error (cat "u64_wasm32_parity_test FAIL [" label "]: " detail))))
+
+;; True when hay contains needle.
+(def- up-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Run a command for at most 300 seconds. Every subprocess of this file starts here.
+(def- up-exec ((argv (list str))) -> Ran !exec
+  (let ((r (sys-exec (append (list "/usr/bin/env" "timeout" "-k" "5" "300") argv) "")))
+    (make-ran (car r) (cadr r) (nth 2 r))))
+
+;; Everything a run gave, for a failure message.
+(def- up-shown ((r Ran)) -> str
+  (cat "rc=" (str (ran-rc r)) "\n" (ran-out r) (ran-err r)))
+
+;; Run a command that must succeed and return its stdout.
+(def- up-ok ((label str) (argv (list str))) -> str !exec
+  (let ((r (up-exec argv)))
+    (up-assert (fx= (ran-rc r) 0) label (up-shown r))
+    (ran-out r)))
+
+;; Run a shell script with $0 set to the scratch directory and more arguments.
+(def- up-sh ((ctx Ctx) (label str) (script str) (args (list str))) -> str !exec
+  (up-ok label (append (list "/bin/sh" "-euc" script (ctx-work ctx)) args)))
+
+;; ---- Compilation and unit checks ----
+
+;; Compile a source of the checkout with strict types, -O2 and IR verification.
+(def- up-strict ((ctx Ctx) (source str) (options (list str))) -> str !exec
+  (up-ok (cat "strict compile " source)
+    (append (list (cat (ctx-root ctx) "/build/alien") "--lib-dir" (cat (ctx-root ctx) "/lib")
+                  "--lib-dir" (cat (ctx-root ctx) "/bench/u64") "--strict-types" "-O2" "--verify-ir"
+                  "--file" (cat (ctx-root ctx) "/" source))
+            options)))
+
+;; Compile the pure modules without capabilities, the check itself, and the unit checks, which must pass.
+(def- up-check-core ((ctx Ctx)) -> bool !exec
+  (let ((probe (cat (ctx-work ctx) "/probe")))
+    (up-strict ctx "bench/u64/u64_wasm_scan.aln"
+      (list "--caps" "none" "--lib" "--out-obj" (cat (ctx-work ctx) "/scan.o")))
+    (up-strict ctx "bench/u64/u64_parity_checks.aln"
+      (list "--caps" "none" "--lib" "--out-obj" (cat (ctx-work ctx) "/checks.o")))
+    (up-strict ctx "bench/u64/wasm32_parity.aln" (list "--bin" (cat (ctx-work ctx) "/parity")))
+    (up-strict ctx "tests/fixtures/u64_wasm32_parity_probe.aln" (list "--caps" "none" "--bin" probe))
+    (let ((out (up-ok "unit checks" (list probe "--call" "main"))))
+      (up-assert (equal out "\"U64_PARITY_CORE_OK\"\n") "unit checks" out))))
+
+;; ---- Bridge ----
+
+;; Largest line length and number of lines of text from pos.
+(def- up-extent ((text str) (pos i64) (widest i64) (lines i64)) -> (pair i64 i64)
+  (let ((end (string-find text "\n" pos)))
+    (if (fx< end 0)
+      (cons widest lines)
+      (up-extent text (fx+ end 1) (if (fx> (fx- end pos) widest) (fx- end pos) widest) (fx+ lines 1)))))
+
+;; Require that the bridge has none of these words.
+(def- up-lacks ((text str) (words (list str))) -> bool
+  (or (null words)
+      (progn
+        (up-assert (not (up-has text (car words))) "bridge" (cat "'" (car words) "' belongs in Alien"))
+        (up-lacks text (cdr words)))))
+
+;; The bridge stays small and knows nothing about compilers, the corpus or the verdicts.
+(def- up-check-bridge-text ((ctx Ctx)) -> bool !fs-ro
+  (let* ((text (read-file (cat (ctx-root ctx) "/bench/u64/wasm32_parity.mjs"))) (extent (up-extent text 0 0 0)))
+    (up-assert (and (fx<= (cdr extent) 60) (fx<= (car extent) 120)) "bridge"
+               (cat (str (cdr extent)) " lines, widest " (str (car extent))))
+    (up-lacks text
+      (list "child_process" "spawn" "exec" "build/" "u64_wasm_values" "rotl" "LispError" "PASS" "--call"))))
+
+;; Byte string of xs.
+(def- up-bytes ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (up-bytes (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+;; Unsigned LEB128 form of n.
+(def- up-uleb ((n i64)) -> (list i64)
+  (if (fx< n 128) (list n) (cons (fx+ 128 (fxand n 127)) (up-uleb (fx/ n 128)))))
+
+;; Signed LEB128 form of n.
+(def- up-sleb ((n i64)) -> (list i64)
+  (let ((low (fxand n 127)))
+    (if (and (fx>= n -64) (fx< n 64)) (list low) (cons (fx+ 128 low) (up-sleb (fx/ (fx- n low) 128))))))
+
+;; An i32.const instruction for each number.
+(def- up-consts ((numbers (list i64))) -> (list i64)
+  (if (null numbers) nil (append (cons 65 (up-sleb (car numbers))) (up-consts (cdr numbers)))))
+
+;; Code or bytes of all parts in order.
+(def- up-join ((parts (list (list i64)))) -> (list i64)
+  (if (null parts) nil (append (car parts) (up-join (cdr parts)))))
+
+;; Section of a module.
+(def- up-section ((id i64) (payload str)) -> str
+  (cat (up-bytes (cons id (up-uleb (len payload))) (strbuf-new 8)) payload))
+
+;; WASI command with one page of memory that imports function name as function 0. imported and start are the types of
+;; that function and of _start: parameters and results, each with its count. code is the body of _start and data the
+;; text at address 64.
+(def- up-typed ((name str) (imported (list i64)) (start (list i64)) (code (list i64)) (data str)) -> str
+  (let* ((b (lambda ((xs (list i64))) -> str (up-bytes xs (strbuf-new 32))))
+         (body (b (up-join (list (list 0) code (list 11))))))
+    (cat (b (list 0 97 115 109 1 0 0 0))
+         (up-section 1 (b (up-join (list (list 2 96) start (list 96) imported))))
+         (up-section 2 (cat (b (list 1 22)) "wasi_snapshot_preview1" (b (list (len name))) name (b (list 0 1))))
+         (up-section 3 (b (list 1 0)))
+         (up-section 5 (b (list 1 0 1)))
+         (up-section 7 (cat (b (list 2 6)) "memory" (b (list 2 0 6)) "_start" (b (list 0 1))))
+         (up-section 10 (cat (b (cons 1 (up-uleb (len body)))) body))
+         (up-section 11 (cat (b (append (list 1 0 65 192 0 11) (up-uleb (len data)))) data)))))
+
+;; Command whose import takes arity numbers of type i32 and returns one, or none for arity 1. That fits all of WASI but
+;; clock_time_get.
+(def- up-module ((name str) (arity i64) (code (list i64)) (data str)) -> str
+  (let ((type (case arity (1 (list 1 127 0)) (2 (list 2 127 127 1 127)) (else (list 4 127 127 127 127 1 127)))))
+    (up-typed name type (list 0 0) code data)))
+
+;; Store numbers as words from address at. Leave nothing on the stack.
+(def- up-store ((at i64) (numbers (list i64))) -> (list i64)
+  (if (null numbers)
+    nil
+    (up-join (list (up-consts (list at (car numbers))) (list 54 2 0) (up-store (fx+ at 4) (cdr numbers))))))
+
+;; fd_write of the n bytes at 64 to the stream fd. It leaves the status on the stack.
+(def- up-write ((fd i64) (n i64)) -> (list i64)
+  (up-join (list (up-store 0 (list 64 n)) (up-consts (list fd 0 1 8)) (list 16 0))))
+
+;; Trap unless the number on the stack is want.
+(def- up-want ((want i64)) -> (list i64)
+  (append (up-consts (list want)) (list 71 4 64 0 11)))
+
+;; Trap unless the word at address at is want.
+(def- up-word ((at i64) (want i64)) -> (list i64)
+  (up-join (list (up-consts (list at)) (list 40 2 0) (up-want want))))
+
+;; Call the import with args and trap unless it returns status.
+(def- up-call ((args (list i64)) (status i64)) -> (list i64)
+  (up-join (list (up-consts args) (list 16 0) (up-want status))))
+
+;; Run the bridge with args.
+(def- up-bridge ((ctx Ctx) (args (list str))) -> Ran !exec
+  (up-exec (cons "node" (cons (cat (ctx-root ctx) "/bench/u64/wasm32_parity.mjs") args))))
+
+;; Write module to a file, run it on the bridge and compare the whole reply.
+(def- up-reply ((ctx Ctx) (label str) (module str) (args (list str)) (want str)) -> bool (!fs !exec)
+  (let ((path (cat (ctx-work ctx) "/small.wasm")))
+    (write-file path module)
+    (let ((r (up-bridge ctx (cons path args))))
+      (up-assert (and (fx= (ran-rc r) 0) (equal (ran-out r) (cat want "\n"))) (cat "bridge " label) (up-shown r)))))
+
+;; Reply with an exit status and hexadecimal streams.
+(def- up-exit ((status str) (out str) (err str)) -> str
+  (cat "{\"exit\":" status ",\"trap\":null,\"stdout\":\"" out "\",\"stderr\":\"" err "\"}"))
+
+;; Exit status, trap text, both streams, unknown streams and arguments all reach the reply. Imports outside WASI, also
+;; names that every JavaScript object has, do not link.
+(def- up-check-replies ((ctx Ctx)) -> bool (!fs !exec)
+  (let ((exits (up-module "proc_exit" 1 (list 65 42 16 0) "")))
+    (up-reply ctx "clean exit" (up-module "proc_exit" 1 nil "") nil (up-exit "0" "" ""))
+    (up-reply ctx "status 42" exits nil (up-exit "42" "" ""))
+    (up-reply ctx "unsigned status" (up-module "proc_exit" 1 (list 65 127 16 0) "") nil
+      (up-exit "4294967295" "" ""))
+    (up-reply ctx "trap" (up-module "fd_write" 4 (append (up-write 1 3) (list 26 0)) "a\nz") nil
+      "{\"exit\":null,\"trap\":\"RuntimeError: unreachable\",\"stdout\":\"610a7a\",\"stderr\":\"\"}")
+    (up-reply ctx "stderr"
+      (up-module "fd_write" 4 (append (up-write 2 2) (list 26)) (up-bytes (list 255 0) (strbuf-new 2))) nil
+      (up-exit "0" "" "ff00"))
+    ;; Status 8 from fd_write skips the trap.
+    (up-reply ctx "unknown stream" (up-module "fd_write" 4 (append (up-write 3 2) (up-want 8)) "no") nil
+      (up-exit "0" "" ""))
+    ;; Three arguments of 1 + 3 + 0 bytes, each with a NUL, need 7 bytes.
+    (up-reply ctx "argument sizes"
+      (up-module "args_sizes_get" 2
+        (list 65 0 65 4 16 0 26 65 0 40 2 0 65 3 71 65 4 40 2 0 65 7 71 114 4 64 0 11) "")
+      (list "p" "a b" "") (up-exit "0" "" ""))
+    ;; With the text at 64, the second argument starts at 66 with the letter a.
+    (up-reply ctx "arguments"
+      (up-module "args_get" 2
+        (list 65 0 65 192 0 16 0 26 65 4 40 2 0 65 194 0 71 65 194 0 45 0 0 65 225 0 71 114 4 64 0 11) "")
+      (list "p" "a b" "") (up-exit "0" "" ""))
+    (let* ((_w (write-file (cat (ctx-work ctx) "/small.wasm") (up-module "toString" 2 nil "")))
+           (r (up-bridge ctx (list (cat (ctx-work ctx) "/small.wasm")))))
+      (up-assert (and (not (fx= (ran-rc r) 0)) (equal (ran-out r) "") (up-has (ran-err r) "LinkError"))
+                 "bridge toString" (up-shown r)))))
+
+;; One call of a WASI function: its arguments, two words to store at address 64 before, and the wanted status.
+(struct Call (args (list i64)) (words (list i64)) (status i64))
+
+;; Code that makes the calls in order and traps at the first other status.
+(def- up-calls ((calls (list Call))) -> (list i64)
+  (if (null calls)
+    nil
+    (let ((c (car calls)))
+      (up-join (list (up-store 64 (call-words c)) (up-call (call-args c) (call-status c)) (up-calls (cdr calls)))))))
+
+;; Require the wanted status of every call of the function name, and no output.
+(def- up-check-calls ((ctx Ctx) (name str) (arity i64) (calls (list Call))) -> bool (!fs !exec)
+  (up-reply ctx (cat "bounds of " name) (up-module name arity (up-calls calls) "") nil (up-exit "0" "" "")))
+
+;; Calls at the ends of the one page of memory, for fd_write or fd_read on a good stream. Status 21 is EFAULT.
+(def- up-iovec-calls ((fd i64)) -> (list Call)
+  (let ((array (lambda ((iovs i64) (n i64) (total i64) (status i64)) -> Call
+                 (make-call (list fd iovs n total) (list 0 0) status)))
+        (buffer (lambda ((at i64) (size i64) (status i64)) -> Call
+                  (make-call (list fd 64 1 8) (list at size) status))))
+    (list
+      ;; A count of -1 is 4294967295.
+      (array 65536 -1 8 21) (array 0 -1 8 21) (array 1024 -1 8 21) (array 0 -2147483648 8 21)
+      ;; 8 * 2^29 is 0 in 32 bits.
+      (array 1024 536870912 8 21)
+      (array 65536 0 8 0) (array 65537 0 8 21) (array 65528 1 8 0) (array 65529 1 8 21) (array 65528 2 8 21)
+      (array 1024 8064 8 0) (array 1024 8065 8 21) (array -8 1 8 21) (array -1 0 8 21)
+      (array 1024 0 65532 0) (array 1024 0 65533 21) (array 1024 0 -4 21) (array 1024 0 -1 21)
+      (buffer 65536 0 0) (buffer 65537 0 21) (buffer 65535 2 21) (buffer 0 65537 21) (buffer -1 0 21) (buffer -1 1 21)
+      (buffer 1 -1 21) (buffer -8 8 21)
+      ;; The second buffer, from the words at 72, is bad. The first must not be written.
+      (make-call (list fd 64 2 8) (list 0 4 65536 1) 21)
+      ;; Nor when the total cannot be stored.
+      (make-call (list fd 64 1 65533) (list 0 4) 21))))
+
+;; Every address and count is unsigned and must be in memory. Unknown streams give status 8, EBADF.
+(def- up-check-bounds ((ctx Ctx)) -> bool (!fs !exec)
+  (let* ((call (lambda ((args (list i64)) (status i64)) -> Call (make-call args nil status)))
+         (stream (lambda ((fd i64)) -> Call (call (list fd 1024 0 8) 8)))
+         (sizes (list (call (list 65532 0) 0) (call (list 0 65532) 0) (call (list 65533 0) 21) (call (list 0 65533) 21)
+                      (call (list -4 0) 21) (call (list 0 -4) 21))))
+    (up-check-calls ctx "fd_write" 4 (append (list (stream 0) (stream 3) (stream -1)) (up-iovec-calls 1)))
+    (up-check-calls ctx "fd_read" 4 (append (list (stream 1) (stream 3) (stream -1)) (up-iovec-calls 0)))
+    (up-check-calls ctx "args_sizes_get" 2 sizes)
+    (up-check-calls ctx "environ_sizes_get" 2 sizes)
+    ;; Without arguments nothing is stored, so the end of memory is a good address.
+    (up-check-calls ctx "args_get" 2
+      (list (call (list 65536 65536) 0) (call (list 65537 0) 21) (call (list 0 65537) 21) (call (list 0 -1) 21)))
+    ;; One argument of 2 bytes needs 4 and 2.
+    (up-reply ctx "bounds of an argument"
+      (up-module "args_get" 2
+        (up-calls (list (call (list 65532 65534) 0) (call (list 65533 0) 21) (call (list 0 65535) 21))) "")
+      (list "x") (up-exit "0" "" ""))
+    (up-reply ctx "bounds of the clock"
+      (up-typed "clock_time_get" (list 3 127 126 127 1 127) (list 0 0)
+        (up-join (list (list 65 0 66 0) (up-consts (list 65529)) (list 16 0) (up-want 21)
+                       (list 65 0 66 0) (up-consts (list 65528)) (list 16 0) (up-want 0)))
+        "")
+      nil (up-exit "0" "" ""))))
+
+;; Addresses from 2^31 are negative as i32. With 2 GiB and one page of memory, they work like all others.
+(def- up-check-high ((ctx Ctx)) -> bool (!fs !exec)
+  (let ((grow (append (up-consts (list 32768)) (list 64 0 26)))
+        (base -2147483648))
+    (up-reply ctx "high buffers"
+      (up-module "fd_write" 4
+        (up-join (list grow (up-store base (list 64 1 (fx+ base 32) 2)) (up-store (fx+ base 32) (list 25442))
+                       (up-call (list 1 base 2 (fx+ base 16)) 0) (up-word (fx+ base 16) 3)))
+        "a")
+      nil (up-exit "0" "616263" ""))
+    (up-reply ctx "high arguments"
+      (up-module "args_get" 2
+        (up-join (list grow (up-call (list base (fx+ base 32)) 0) (up-word (fx+ base 4) (fx+ base 34))
+                       (up-word (fx+ base 32) 6422625)))
+        "")
+      (list "a" "b") (up-exit "0" "" ""))))
+
+;; Module that writes its whole page of memory n times. The word at 16 counts.
+(def- up-flood ((n i64)) -> str
+  (up-module "fd_write" 4
+    (up-join (list (up-store 0 (list 0 65536)) (list 3 64) (up-call (list 1 0 1 8) 0)
+                   (list 65 16 65 16 40 2 0 65 1 106 54 2 0 65 16 40 2 0) (up-consts (list n)) (list 73 13 0 11)))
+    ""))
+
+;; Require a reply that starts with head and then has 16 MiB of output.
+(def- up-check-flood ((ctx Ctx) (n i64) (head str)) -> bool (!fs !exec)
+  (let ((path (cat (ctx-work ctx) "/small.wasm")))
+    (write-file path (up-flood n))
+    (let* ((r (up-bridge ctx (list path))) (text (ran-out r)) (tail "\",\"stderr\":\"\"}\n"))
+      (up-assert (and (fx= (ran-rc r) 0) (string-eq-at text 0 head)
+                      (fx= (len text) (fx+ (len head) (fx+ 33554432 (len tail)))))
+                 (cat "bridge flood " (str n)) (sub text 0 (if (fx< (len text) 200) (len text) 200))))))
+
+;; Output of several buffers, of a buffer that changes between two writes, and of 16 MiB in all, which is the most.
+(def- up-check-writes ((ctx Ctx)) -> bool (!fs !exec)
+  (let ((three (append (up-call (list 1 0 3 32) 0) (up-word 32 3)))
+        ;; Store b over the a at 64 before the second write.
+        (changed (up-join (list (up-write 1 1) (list 26 65 192 0 65 226 0 58 0 0) (up-write 1 1) (list 26)))))
+    ;; Each call returns its own total.
+    (up-reply ctx "three buffers"
+      (up-module "fd_write" 4 (up-join (list (up-store 0 (list 64 1 66 0 65 2)) three three)) "abc") nil
+      (up-exit "0" "616263616263" ""))
+    (up-reply ctx "changed buffer" (up-module "fd_write" 4 changed "a") nil (up-exit "0" "6162" ""))
+    (up-check-flood ctx 256 "{\"exit\":0,\"trap\":null,\"stdout\":\"")
+    (up-check-flood ctx 257 "{\"exit\":null,\"trap\":\"RangeError: more than 16 MiB of output\",\"stdout\":\"")))
+
+;; The bridge places 60000 arguments, 348894 bytes with their NULs, in one pass. A copy per argument would take longer
+;; than the limit. The words checked are the first and last address and the text there: 1 NUL 2 NUL, and 6000.
+(def- up-check-many-args ((ctx Ctx)) -> bool (!fs !exec)
+  (write-file (cat (ctx-work ctx) "/small.wasm")
+    (up-module "args_get" 2
+      (up-join (list (list 65 15 64 0 26) (up-call (list 65536 327680) 0) (up-word 65536 327680)
+                     (up-word 305532 676568) (up-word 327680 3276849) (up-word 676568 808464438)))
+      ""))
+  (let ((out (up-sh ctx "bridge 60000 arguments"
+               "timeout 20 node \"$1/bench/u64/wasm32_parity.mjs\" \"$0/small.wasm\" $(seq 60000)"
+               (list (ctx-root ctx)))))
+    (up-assert (equal out (cat (up-exit "0" "" "") "\n")) "bridge 60000 arguments" out)))
+
+;; Require that the bridge refuses args without a reply.
+(def- up-refused ((ctx Ctx) (label str) (args (list str)) (want str)) -> bool !exec
+  (let ((r (up-bridge ctx args)))
+    (up-assert (and (fx= (ran-rc r) 1) (equal (ran-out r) "") (up-has (ran-err r) want)) (cat "bridge " label)
+               (up-shown r))))
+
+;; Files that the bridge must not read, and a missing argument.
+(def- up-check-refusals ((ctx Ctx)) -> bool !exec
+  (let ((file (lambda ((name str)) -> (list str) (list (cat (ctx-work ctx) "/" name)))))
+    (up-sh ctx "bridge files"
+      "cd \"$0\"; mkfifo pipe; ln -s small.wasm link; echo text >text; : >huge; truncate -s 16777217 huge" nil)
+    (up-refused ctx "without arguments" nil "usage: node wasm32_parity.mjs")
+    (up-refused ctx "FIFO" (file "pipe") "not a regular file")
+    (up-refused ctx "device" (list "/dev/zero") "not a regular file")
+    (up-refused ctx "directory" (list (ctx-work ctx)) "not a regular file")
+    (up-refused ctx "symbolic link" (file "link") "ELOOP")
+    (up-refused ctx "large file" (file "huge") "at most 16 MiB")
+    (up-refused ctx "text file" (file "text") "CompileError")
+    (up-refused ctx "missing file" (list "__proto__") "ENOENT")))
+
+;; ---- Scratch checkout ----
+
+;; Stub for alien, alien-eval and alien-ir-verify. It adds its name and arguments, without directories, to $TRACE, runs
+;; the tool of the same name in $REAL and keeps the results in $CACHE. The fault $KIND applies to the output named $AT,
+;; the source named $AT for alien-eval, or the target named $AT for alien-ir-verify. $BAD is the replacement file.
+(def- up-stub () -> str
+  (cat "#!/bin/sh\n"
+       "me=${0##*/}\n"
+       "{ printf %s \"$me\"; for last; do printf ' %s' \"${last##*/}\"; done; echo; } >>\"$TRACE\"\n"
+       "case $me in\n"
+       "  alien-eval)\n"
+       "    [ \"${2##*/}\" != \"$AT\" ] || set -- --eval-file \"$BAD\" --call main\n"
+       "    exec \"$REAL/$me\" \"$@\";;\n"
+       "  alien-ir-verify)\n"
+       "    [ \"$2\" = --target ] && at=$3 || at=x86-64\n"
+       "    [ \"$at\" != \"$AT\" ] || last=$BAD\n"
+       "    key=$CACHE/ir-$at-$(cksum <\"$last\" | tr ' ' -)\n"
+       "    [ ! -e \"$key\" ] || exit 0\n"
+       "    [ $at = x86-64 ] && set -- || set -- --target $at\n"
+       "    \"$REAL/$me\" --strict-unpriv \"$@\" --file \"$last\" || exit\n"
+       "    : >\"$key\"; exit;;\n"
+       "esac\n"
+       "src=$2 kind=none; shift 2\n"
+       "[ \"${last##*/}\" != \"$AT\" ] || kind=$KIND\n"
+       "[ $kind != source ] || src=$BAD\n"
+       "[ $kind != refuse ] || { echo planted refusal >&2; exit 3; }\n"
+       "[ $kind != hang ] || { sleep 600 >/dev/null 2>&1 & echo $! $$ >\"$CACHE/hung\"; wait; }\n"
+       "key=$CACHE/$({ cat \"$src\"; echo \"${*%\"$last\"}\"; } | cksum | tr ' ' -)\n"
+       "[ -e \"$key\" ] || { \"$REAL/$me\" --file \"$src\" \"$@\" || exit; cp -p \"$last\" \"$key\"; }\n"
+       "cp -p \"$key\" \"$last\"\n"
+       "case $kind in\n"
+       "  missing) rm \"$last\";;\n"
+       "  fifo) rm \"$last\"; mkfifo \"$last\";;\n"
+       "  device) ln -sf /dev/zero \"$last\";;\n"
+       "  link) mv \"$last\" \"$last.real\"; ln -s \"$last.real\" \"$last\";;\n"
+       "  cut) head -c 1000 \"$key\" >\"$last\";;\n"
+       "  huge) truncate -s 16777217 \"$last\";;\n"
+       "  bytes) cat \"$BAD\" >\"$last\";;\n"
+       "  append) cp \"$last\" \"$CACHE/original\"; cat \"$BAD\" >>\"$last\"; cp \"$last\" \"$CACHE/appended\";;\n"
+       "esac\n"))
+
+;; Build the scratch checkout with the compiled check in its build directory, and a foreign checkout without tools.
+;; TMPDIR has spaces and a quote.
+(def- up-setup ((ctx Ctx)) -> bool (!fs !exec)
+  (write-file (cat (ctx-work ctx) "/stub") (up-stub))
+  (up-sh ctx "setup"
+    (cat "cd \"$0\"; mkdir -p \"$2/bench/u64/sub dir\" \"$2/build\" \"tmp dir's\" cache; chmod +x stub\n"
+         "cp \"$1\"/bench/u64/wasm32_parity.mjs \"$1\"/bench/u64/u64_wasm_values.aln \"$2/bench/u64/\"\n"
+         "mkdir -p foreign/bench/u64; cp \"$2\"/bench/u64/*.* foreign/bench/u64/; : >foreign/bench/u64/other.aln\n"
+         "for t in alien alien-eval alien-ir-verify; do cp stub \"$2/build/$t\"; done; cp parity \"$2/build/parity\"\n")
+    (list (ctx-root ctx) (ctx-home ctx)))
+  t)
+
+;; Run program from dir with the stub settings, more environment settings and args. ALIEN_SCRIPT_PATH is unset.
+(def- up-run ((ctx Ctx) (dir str) (env (list str)) (program str) (args (list str))) -> Ran !exec
+  (up-exec
+    (append (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_PATH" "-u" "NODE_BIN" (cat "REAL=" (ctx-root ctx) "/build")
+                  (cat "CACHE=" (ctx-work ctx) "/cache") (cat "BAD=" (ctx-work ctx) "/bad") "TRACE=/dev/null"
+                  (cat "TMPDIR=" (ctx-work ctx) "/tmp dir's"))
+            (append env (append (list "/bin/sh" "-c" "cd \"$0\" && exec \"$@\"" dir program) args)))))
+
+;; Compiled check in the scratch checkout.
+(def- up-parity ((ctx Ctx)) -> str
+  (cat (ctx-home ctx) "/build/parity"))
+
+;; Require an empty TMPDIR after a run.
+(def- up-no-leftovers ((ctx Ctx) (label str)) -> bool !fs-ro
+  (up-assert (null (sys-readdir (cat (ctx-work ctx) "/tmp dir's"))) label "files left in TMPDIR"))
+
+;; Require a passing run that printed the one summary line. AArch64 is skipped only on hosts without qemu. The -O2
+;; module of the corpus has five native rotates by 31. Update that number when the compiler changes it.
+(def- up-passed ((ctx Ctx) (label str) (r Ran)) -> bool !fs-ro
+  (let* ((skipped (up-has (ran-err r) "[SKIP] u64 AArch64 parity: qemu-aarch64 not found"))
+         (want (cat "[PASS] u64 Wasm32 parity: values=EXACT (x86-64 -O1/-O2, AArch64="
+                    (if skipped "skipped (no qemu-aarch64)" "PASS")
+                    ", alien-eval, wasm32 -O1/-O2), wasm32 i64.rotl(31) sites=5, "
+                    "strict-unpriv IRV=x86-64+AArch64 PASS, traps=7/7 normalized diagnostics exact\n")))
+    (up-assert (and (fx= (ran-rc r) 0) (equal (ran-out r) want)) label (up-shown r))
+    (up-no-leftovers ctx label)))
+
+;; Number of times pattern occurs in text from pos.
+(def- up-count ((text str) (pattern str) (pos i64) (n i64)) -> i64
+  (let ((p (string-find text pattern pos))) (if (fx< p 0) n (up-count text pattern (fx+ p 1) (fx+ n 1)))))
+
+;; Append sections, which hold the bytes of a rotate extra times, to the corpus module. The compiler may emit these
+;; bytes elsewhere too, so their number is compared with that of the original. The check must still pass with the same
+;; number of rotates, and V8 must give the same reply for both modules.
+(def- up-check-sections ((ctx Ctx) (sections str) (extra i64)) -> bool (!fs !exec)
+  (write-file (cat (ctx-work ctx) "/bad") sections)
+  (let* ((label (cat "custom sections: " (str extra)))
+         (_p (up-passed ctx label (up-run ctx "/" (list "KIND=append" "AT=val_o2.wasm") (up-parity ctx) nil)))
+         (path (lambda ((name str)) -> str (cat (ctx-work ctx) "/cache/" name)))
+         (raw (lambda ((name str)) -> i64
+                (up-count (read-file (path name)) (up-bytes (list 66 31 137) (strbuf-new 3)) 0 0)))
+         (reply (lambda ((name str)) -> str
+                  (up-ok label (list "node" (cat (ctx-root ctx) "/bench/u64/wasm32_parity.mjs") (path name)))))
+         (before (raw "original")) (after (raw "appended")))
+    (up-assert (fx= after (fx+ before extra)) label (cat "raw pattern count " (str before) " -> " (str after)))
+    (up-assert (equal (reply "appended") (reply "original")) label "V8 output differs")))
+
+;; One and two custom sections at the end of the corpus module change nothing but the raw byte count.
+(def- up-check-appended ((ctx Ctx)) -> bool (!fs !exec)
+  (let ((section (up-section 0 (up-bytes (list 1 120 66 31 137) (strbuf-new 5)))))
+    (up-check-sections ctx section 1)
+    (up-check-sections ctx (cat section section) 2)))
+
+;; Tool runs for the fixtures: all are compiled at the same levels.
+(def- up-trap-trace ((traps (list (pair str str)))) -> str
+  (if (null traps)
+    ""
+    (let ((stem (cat "trap_" (car (car traps)))))
+      (cat "alien --file " stem ".aln -O2 --bin " stem "_x64\n"
+           "alien --file " stem "_wasm.aln -O1 --target wasm32-wasi --out-obj " stem "_o1.wasm\n"
+           "alien --file " stem "_wasm.aln -O2 --target wasm32-wasi --out-obj " stem "_o2.wasm\n"
+           "alien-eval --eval-file " stem ".aln --call main\n"
+           (up-trap-trace (cdr traps))))))
+
+;; The check ran exactly these tools with exactly these options, in this order. A wrong optimization level or target
+;; would give the same values.
+(def- up-check-trace ((ctx Ctx) (a64 bool)) -> bool !fs-ro
+  (let ((got (read-file (cat (ctx-work ctx) "/trace")))
+        (want (cat "alien --file u64_wasm_values.aln -O1 --bin val_x64_o1\n"
+                   "alien --file u64_wasm_values.aln -O2 --bin val_x64_o2\n"
+                   "alien --file val_wasm_entry.aln -O1 --target wasm32-wasi --out-obj val_o1.wasm\n"
+                   "alien --file val_wasm_entry.aln -O2 --target wasm32-wasi --out-obj val_o2.wasm\n"
+                   "alien-eval --eval-file u64_wasm_values.aln --call main\n"
+                   (if a64 "alien --file u64_wasm_values.aln -O2 --target aarch64-linux --bin val_a64_o2\n" "")
+                   "alien-ir-verify --strict-unpriv --file u64_wasm_values.aln\n"
+                   "alien-ir-verify --strict-unpriv --target aarch64-linux --file u64_wasm_values.aln\n"
+                   (up-trap-trace (up-traps)))))
+    (up-assert (equal got want) "tool runs" (cat "got:\n" got "want:\n" want))))
+
+;; The check passes from the root, a subdirectory and /, in a German locale and despite the script path of a program in
+;; another checkout. A copy that is in no checkout says so. Returns true when AArch64 programs ran.
+(def- up-check-starts ((ctx Ctx)) -> bool (!fs !exec)
+  (let* ((run (lambda ((dir str) (env (list str))) -> Ran (up-run ctx dir env (up-parity ctx) nil)))
+         (first (run (ctx-home ctx) (list (cat "TRACE=" (ctx-work ctx) "/trace"))))
+         (a64 (up-has (ran-out first) "AArch64=PASS")))
+    (up-passed ctx "from the root" first)
+    (up-check-trace ctx a64)
+    (up-check-appended ctx)
+    (up-passed ctx "from a subdirectory" (run (cat (ctx-home ctx) "/bench/u64/sub dir") nil))
+    (up-passed ctx "from /" (run "/" nil))
+    (up-passed ctx "German locale" (run "/" (list "LC_ALL=de_DE.UTF-8" "LANGUAGE=de")))
+    (up-passed ctx "missing script path" (run (ctx-home ctx) (list "ALIEN_SCRIPT_PATH=/nonexistent/wasm32_parity.aln")))
+    (up-passed ctx "script of another program"
+      (run (ctx-home ctx) (list (cat "ALIEN_SCRIPT_PATH=" (ctx-work ctx) "/foreign/bench/u64/other.aln"))))
+    (up-passed ctx "relative TMPDIR" (run (cat (ctx-home ctx) "/bench") (list "TMPDIR=../../tmp dir's")))
+    (up-passed ctx "alien-run"
+      (up-run ctx "/" nil (cat (ctx-root ctx) "/build/alien-run")
+        (list "--lib-dir" (cat (ctx-root ctx) "/lib") (cat (ctx-root ctx) "/bench/u64/wasm32_parity.aln"))))
+    (let ((lost (up-run ctx "/" nil (cat (ctx-work ctx) "/parity") nil)))
+      ;; The scratch directory may itself be inside a checkout.
+      (up-assert (or (and (fx= (ran-rc lost) 1) (up-has (ran-err lost) "[FAIL] no Alien checkout around"))
+                     (string-eq-at (ctx-work ctx) 0 (cat (ctx-root ctx) "/")))
+                 "outside of a checkout" (up-shown lost)))
+    a64))
+
+;; Help and wrong arguments.
+(def- up-check-usage ((ctx Ctx)) -> bool !exec
+  (let ((help (up-run ctx "/" nil (up-parity ctx) (list "--help")))
+        (extra (up-run ctx "/" nil (up-parity ctx) (list "x"))))
+    (up-assert (and (fx= (ran-rc help) 0) (up-has (ran-out help) "usage: ")) "--help" (up-shown help))
+    (up-assert (and (fx= (ran-rc extra) 2) (equal (ran-out extra) "") (up-has (ran-err extra) "usage: "))
+               "extra argument" (up-shown extra))))
+
+;; With an empty file system mounted on /tmp, a run whose TMPDIR is elsewhere leaves /tmp empty. Needs a private mount
+;; namespace and a checkout that is not below /tmp.
+(def- up-check-tmp ((ctx Ctx)) -> bool (!io !exec)
+  (let ((r (up-exec (list "/bin/sh" "-c"
+             (cat "case $1/ in /tmp/*) exit 77;; esac\n"
+                  "[ -d /dev/shm ] && unshare -rm mount -t tmpfs none /tmp 2>/dev/null || exit 77\n"
+                  "d=$(mktemp -d /dev/shm/u64_wasm32_parity.XXXXXX) || exit 77; trap 'rm -rf \"$d\"' EXIT\n"
+                  "mkdir \"$d/t\"; cp \"$0/parity\" \"$d/\"; cd \"$1\" || exit\n"
+                  "env -u ALIEN_SCRIPT_PATH -u NODE_BIN TMPDIR=\"$d/t\" ALIEN_MACRO_CACHE=\"$d/m\""
+                  " unshare -rm /bin/sh -c 'mount -t tmpfs none /tmp && \"$0\" && ls -A /tmp && ls -A \"$TMPDIR\"'"
+                  " \"$d/parity\"\n")
+             (ctx-work ctx) (ctx-root ctx)))))
+    (if (fx= (ran-rc r) 77)
+      (progn (print-err "[SKIP] u64_wasm32_parity_test /tmp writes: no mount namespace, or the checkout is in /tmp") t)
+      ;; The listings of both directories add nothing to the summary line.
+      (up-assert (and (fx= (ran-rc r) 0) (string-eq-at (ran-out r) 0 "[PASS] ") (fx= (up-count (ran-out r) "\n" 0 0) 1))
+                 "/tmp writes" (up-shown r)))))
+
+;; ---- Planted faults ----
+
+;; Source with the entry point that wasm32 needs, if the output at is a wasm32 module.
+(def- up-source ((at str) (source str)) -> str
+  (if (up-has at ".wasm") (cat source "\n(def xa-cli-main () !io (print (main)) 0)\n") source))
+
+;; Fault that compiles or evaluates source instead of the right program.
+(def- up-swap ((at str) (source str) (want str)) -> Fault
+  (make-fault "source" at (up-source at source) want))
+
+;; Run with each fault. The run must fail with the wanted text and print no verdict.
+(def- up-check-faults ((ctx Ctx) (faults (list Fault))) -> bool (!fs !exec)
+  (if (null faults)
+    t
+    (let* ((f (car faults))
+           (label (cat "fault " (fault-kind f) " at " (fault-at f)))
+           (_w (write-file (cat (ctx-work ctx) "/bad") (fault-bad f)))
+           (r (up-run ctx "/" (list (cat "KIND=" (fault-kind f)) (cat "AT=" (fault-at f))) (up-parity ctx) nil)))
+      (up-assert (and (fx= (ran-rc r) 1) (equal (ran-out r) "") (up-has (ran-err r) "[FAIL] ")
+                      (up-has (ran-err r) (fault-want f)))
+                 label (cat "want " (fault-want f) "\n" (up-shown r)))
+      (up-no-leftovers ctx label)
+      (up-check-faults ctx (cdr faults)))))
+
+;; Replace every occurrence of old in s from pos.
+(def- up-swap-all ((s str) (old str) (new str) (pos i64)) -> str
+  (let ((p (string-find s old pos)))
+    (if (fx< p 0) s (up-swap-all (cat (sub s 0 p) new (sub s (fx+ p (len old)) (len s))) old new (fx+ p (len new))))))
+
+;; Corpus that rotates by the number of digits of 10^30, which is 31. The compiler does not see that, so the output is
+;; the same without native rotates by 31. It does recognize shifts and rotates to the right that amount to the same.
+(def- up-hidden-rotates ((ctx Ctx)) -> str !fs-ro
+  (let ((text (read-file (cat (ctx-root ctx) "/bench/u64/u64_wasm_values.aln")))
+        (hidden " (len (str 1000000000000000000000000000000)))"))
+    (up-swap-all (up-swap-all (up-swap-all text "nlo 31)" (cat "nlo" hidden) 0) " x 31)" (cat " x" hidden) 0)
+                 "(k31 (hide 31))" (cat "(k31" hidden) 0)))
+
+;; Faults in the values, the rotates, the machine code and the output files. a64 says whether AArch64 programs run here.
+(def- up-value-faults ((ctx Ctx) (a64 bool)) -> (list Fault) !fs-ro
+  (let ((other "(def main () (list (list 1) (list 2) (list 3)))\n")
+        (trap (up-module "proc_exit" 1 (list 0) ""))
+        (unsafe "(def main () !exec (sys-exec (list \"true\") \"\"))\n"))
+    (append
+      (if a64 (list (up-swap "val_a64_o2" other "aarch64 -O2 output mismatch at byte 3")
+                    (up-swap "val_a64_o2" "(def main () (car 5))\n" "aarch64 -O2 exited 1")) nil)
+      (list
+        (up-swap "val_x64_o1" other "x86-64 -O1 output mismatch at byte 3")
+        (up-swap "u64_wasm_values.aln" other "alien-eval output mismatch at byte 3")
+        (up-swap "val_o1.wasm" other "wasm32 -O1 output mismatch at byte 3")
+        (up-swap "val_o2.wasm" other "wasm32 -O2 output mismatch at byte 3")
+        (up-swap "val_x64_o2" other "x86-64 -O1 output mismatch at byte 3")
+        (up-swap "val_x64_o2" "(def main () nil)\n" "x86-64 -O2 did not print the three corpus vectors")
+        (up-swap "val_x64_o2" "(def main () (car 5))\n" "x86-64 -O2 exited 1")
+        (up-swap "val_o1.wasm" "(def main () (car 5))\n" "wasm32 -O1 exited 1")
+        (make-fault "source" "val_o2.wasm" (up-source ".wasm" (up-hidden-rotates ctx)) "expected native i64.rotl by 31")
+        (make-fault "bytes" "val_o1.wasm" trap "wasm32 -O1 trapped: engine: RuntimeError: unreachable")
+        (make-fault "bytes" "trap_non_int_arg_o2.wasm" trap "trap non_int_arg (wasm32 -O2) broke the engine")
+        (make-fault "source" "x86-64" unsafe "ir-verify x86-64 --strict-unpriv exited 1")
+        (make-fault "source" "aarch64-linux" unsafe "ir-verify aarch64 --strict-unpriv exited 1")
+        (make-fault "refuse" "val_x64_o1" "" "exited 3: planted refusal")
+        (make-fault "refuse" "trap_b2f_ivec_ref_o1.wasm" "" "exited 3: planted refusal")
+        (make-fault "missing" "val_x64_o1" "" "missing or not a regular file: ")
+        (make-fault "missing" "val_o2.wasm" "" "missing or not a regular file: ")
+        (make-fault "fifo" "val_o1.wasm" "" "missing or not a regular file: ")
+        (make-fault "device" "val_o2.wasm" "" "missing or not a regular file: ")
+        (make-fault "link" "val_o2.wasm" "" "missing or not a regular file: ")
+        (make-fault "huge" "val_o2.wasm" "" "larger than 16 MiB: ")
+        (make-fault "cut" "val_o2.wasm" "" "malformed section envelope")
+        ;; i32.add without operands.
+        (make-fault "bytes" "val_o1.wasm" (up-module "proc_exit" 1 (list 106) "") "CompileError")))))
+
+;; Commands that print the reference output and drop an f64.const with the bytes 42 1f 89 after a load with an implicit
+;; or an explicit memory index. They have no rotate. A decoder that skips the index would find one.
+(def- up-memarg-faults ((ctx Ctx)) -> (list Fault) !exec
+  (let* ((text (up-ok "corpus" (list (cat (ctx-root ctx) "/build/alien-eval") "--eval-file"
+                                     (cat (ctx-root ctx) "/bench/u64/u64_wasm_values.aln") "--call" "main")))
+         (fault (lambda ((load (list i64))) -> Fault
+                  (make-fault "bytes" "val_o2.wasm"
+                    (up-module "fd_write" 4
+                      (up-join (list (up-write 1 (len text)) (list 26 65 0) load (list 26 68 0 0 66 31 137 26 1 1 26)))
+                      text)
+                    "expected native i64.rotl by 31 in the wasm32 -O2 module, found 0 sites"))))
+    (list (fault (list 40 2 0)) (fault (list 40 66 0 67)))))
+
+;; Commands whose import or _start has a wrong type. V8 would run the first four and the last.
+(def- up-type-faults () -> (list Fault)
+  (let ((fault (lambda ((name str) (imported (list i64)) (start (list i64)) (want str)) -> Fault
+                 (make-fault "bytes" "val_o1.wasm" (up-typed name imported start nil "") want)))
+        (exit (list 1 127 0)))
+    (list (fault "proc_exit" (list 0 0) (list 0 0) "import proc_exit has type () -> () instead of (i32) -> ()")
+          (fault "proc_exit" (list 2 127 127 0) (list 0 0) "import proc_exit has type (i32 i32) -> () instead of")
+          (fault "proc_exit" (list 1 125 0) (list 0 0) "import proc_exit has type (f32) -> () instead of")
+          (fault "fd_write" (list 2 127 127 1 127) (list 0 0) "import fd_write has type (i32 i32) -> (i32) instead of")
+          (fault "proc_exit" exit (list 0 1 127) "export _start has type () -> (i32) instead of () -> ()")
+          (fault "proc_exit" exit (list 1 127 0) "export _start has type (i32) -> () instead of () -> ()"))))
+
+;; Names and diagnostics of the trap fixtures.
+(def- up-traps () -> (list (pair str str))
+  (let ((bits "bits->f64 expects an integer from 0 to 18446744073709551615"))
+    (list (cons "b2f_u64_to_i64" bits) (cons "b2f_bytes_i64" bits) (cons "b2f_ivec_ref" bits)
+          (cons "iset_uncast_u64" "Expected integer") (cons "div0_wrapped" "Division by zero")
+          (cons "rem0_wrapped" "Division by zero") (cons "non_int_arg" "Expected integer"))))
+
+;; Fault number k for one backend of a fixture: no trap at all, another diagnostic that contains the right one, or
+;; output before the right diagnostic.
+(def- up-trap-fault ((name str) (diag str) (at str) (mode str) (k i64)) -> Fault
+  (let ((label (cat "trap " name " (" mode ") ")))
+    (case (fxmod k 3)
+      (0 (up-swap at "(def main () 1)\n" (cat label "unexpectedly succeeded")))
+      (1 (up-swap at (cat "(def main () (error \"" diag "s\"))\n") (cat label "diagnostic mismatch")))
+      (else (up-swap at (cat "(def main () !io (progn (print \"extra\") (error \"" diag "\")))\n")
+                     (cat label "printed extra output"))))))
+
+;; Faults on all four backends for every fixture, with each kind of fault at least once per fixture.
+(def- up-trap-faults ((traps (list (pair str str))) (k i64)) -> (list Fault)
+  (if (null traps)
+    nil
+    (let* ((name (car (car traps))) (diag (cdr (car traps))) (stem (cat "trap_" name)))
+      (append
+        (list (up-trap-fault name diag (cat stem "_x64") "x86-64 -O2" k)
+              (up-trap-fault name diag (cat stem ".aln") "alien-eval" (fx+ k 1))
+              (up-trap-fault name diag (cat stem "_o1.wasm") "wasm32 -O1" (fx+ k 2))
+              (up-trap-fault name diag (cat stem "_o2.wasm") "wasm32 -O2" (fx+ k 3)))
+        (up-trap-faults (cdr traps) (fx+ k 1))))))
+
+;; Run with a Node that is replaced by the shell script text.
+(def- up-check-node ((ctx Ctx) (text str) (want str)) -> bool (!fs !exec)
+  (let ((node (cat (ctx-work ctx) "/node stub")))
+    (write-file node (cat "#!/bin/sh\n" text "\n"))
+    (up-ok "chmod" (list "chmod" "+x" node))
+    (let ((r (up-run ctx "/" (list (cat "NODE_BIN=" node)) (up-parity ctx) nil)))
+      (up-assert (and (fx= (ran-rc r) 1) (equal (ran-out r) "") (up-has (ran-err r) want)) (cat "node: " text)
+                 (up-shown r))
+      (up-no-leftovers ctx (cat "node: " text)))))
+
+;; Stub that is mounted over timeout(1). It shortens the limit of 120 seconds to 2 and passes everything else on.
+(def- up-timeout-stub () -> str
+  (cat "#!/bin/sh\n"
+       "for a; do shift; [ \"$a\" != 120 ] || a=2; set -- \"$@\" \"$a\"; done\n"
+       "exec \"$CACHE/timeout\" \"$@\"\n"))
+
+;; Script that runs the program $0 with the stub in place of timeout(1), or exits with 77 without a mount namespace.
+(def- up-hang-script () -> str
+  (cat "real=$(command -v timeout); cp \"$real\" \"$CACHE/timeout\"\n"
+       "cd \"$CACHE/..\"; chmod +x short\n"
+       "unshare -rm mount --bind short \"$real\" 2>/dev/null || exit 77\n"
+       "exec unshare -rm /bin/sh -c 'mount --bind short \"$1\" && cd / && exec \"$0\"' \"$0\" \"$real\"\n"))
+
+;; Script that fails if a process of $0/cache/hung still runs after 5 seconds, and kills it. A zombie is dead.
+(def- up-survivors-script () -> str
+  (cat "read -r pids <\"$0/cache/hung\"\n"
+       "alive() {\n"
+       "  for p in $pids; do\n"
+       "    s=$(sed -n 's/^State:[^A-Z]*\\(.\\).*/\\1/p' /proc/$p/status 2>/dev/null) || :\n"
+       "    case $s in ''|Z|X) ;; *) echo $p;; esac\n"
+       "  done\n"
+       "}\n"
+       "for i in 1 2 3 4 5 6 7 8 9 10; do left=$(alive); [ -n \"$left\" ] || exit 0; sleep 0.5; done\n"
+       "kill -9 $left; echo \"still running: $left\" >&2; exit 1\n"))
+
+;; The time limit ends a compiler that hangs, and also the process that this compiler started.
+(def- up-check-hang ((ctx Ctx)) -> bool (!io !fs !exec)
+  (write-file (cat (ctx-work ctx) "/short") (up-timeout-stub))
+  (let ((r (up-run ctx "/" (list "KIND=hang" "AT=val_x64_o1") "/bin/sh" (list "-c" (up-hang-script) (up-parity ctx)))))
+    (if (fx= (ran-rc r) 77)
+      (progn (print-err "[SKIP] u64_wasm32_parity_test time limit: no mount namespace") t)
+      (progn
+        (up-assert (and (fx= (ran-rc r) 1) (equal (ran-out r) "") (up-has (ran-err r) "[FAIL] timed out after 120 s: ")
+                        (up-has (ran-err r) "val_x64_o1"))
+                   "time limit" (up-shown r))
+        (up-no-leftovers ctx "time limit")
+        (up-sh ctx "processes after the time limit" (up-survivors-script) nil)
+        t))))
+
+;; ---- Entry ----
+
+;; Checks that need Node.
+(def- up-check-node-parts ((ctx Ctx)) -> bool (!io !fs !exec)
+  (up-ok "node --check" (list "node" "--check" (cat (ctx-root ctx) "/bench/u64/wasm32_parity.mjs")))
+  (up-check-replies ctx)
+  (up-check-bounds ctx)
+  (up-check-high ctx)
+  (up-check-writes ctx)
+  (up-check-many-args ctx)
+  (up-check-refusals ctx)
+  (up-setup ctx)
+  (up-check-usage ctx)
+  (let ((a64 (up-check-starts ctx)))
+    (up-check-faults ctx (up-value-faults ctx a64))
+    (up-check-faults ctx (up-memarg-faults ctx))
+    (up-check-faults ctx (up-type-faults))
+    (up-check-faults ctx (up-trap-faults (up-traps) 0))
+    (up-check-node ctx "echo hello" "malformed bridge reply: hello")
+    (up-check-node ctx "echo planted crash >&2; exit 7" "exited 7: planted crash")
+    (let ((r (up-run ctx "/" (list "NODE_BIN=/nonexistent") (up-parity ctx) nil)))
+      (up-assert (and (fx= (ran-rc r) 1) (up-has (ran-err r) "NODE_BIN does not name")) "NODE_BIN" (up-shown r)))
+    (up-check-hang ctx)
+    (up-check-tmp ctx)))
+
+;; Run every check from the repository root in a private directory, then print the expected line. This entry serves both
+;; alien-run and the regression runner.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((root (sys-getcwd))
+         (tmp (up-ok "mktemp" (list "mktemp" "-d" "-t" "u64_wasm32_parity.XXXXXXXX")))
+         (work (sub tmp 0 (fx- (len tmp) 1)))
+         (ctx (make-ctx root work (cat work "/it's a checkout")))
+         (r (xa-try
+              (lambda () -> bool
+                (up-check-core ctx)
+                (up-check-bridge-text ctx)
+                (if (fx= (ran-rc (up-exec (list "node" "--version"))) 0)
+                  (up-check-node-parts ctx)
+                  (progn (print-err "[SKIP] u64_wasm32_parity_test bridge and full runs: node not found") t)))))
+         (_rm (up-exec (list "rm" "-rf" "--" work))))
+    (if (not (eq (at r 0) 'ok)) (error (str (at r 1))))
+    (print "\"U64_WASM32_PARITY_OK\"")
+    0))

@@ -1,0 +1,287 @@
+;;; bench/u64/u64_wasm_scan.aln -- Find native u64 rotate instructions in a wasm32 module and check its WASI interface.
+;;; Walks the code section instruction by instruction, so bytes inside constants, data or custom sections never count.
+;;; Pure (--caps none). An instruction or type that the walk does not know is an error, not a guess.
+
+(module u64_wasm_scan
+  (export rotl31-sites wasi-imports)
+  (import macros)
+  (import result :as res)
+  (import wasm_bin :as bin)
+
+  ;; Error code of an unknown instruction. The codes of wasm_bin start at -1.
+  (def- unknown-op () -> i64 -20)
+
+  ;; Position after n bytes at p, or an error code. Every skip passes an earlier error on.
+  (def- skip-bytes ((p i64) (n i64) (end i64)) -> i64
+    (cond ((fx< p 0) p) ((fx> n (fx- end p)) -1) (t (fx+ p n))))
+
+  ;; Position after an unsigned LEB128 number at p.
+  (def- skip-u32 ((s str) (p i64) (end i64)) -> i64
+    (if (fx< p 0) p (bind ((_v i64) (q i64)) (bin/rd-u32 s p end) q)))
+
+  ;; Position after n unsigned LEB128 numbers at p.
+  (def- skip-u32s ((s str) (n i64) (p i64) (end i64)) -> i64
+    (if (or (fx= n 0) (fx< p 0)) p (skip-u32s s (fx- n 1) (skip-u32 s p end) end)))
+
+  ;; Position after a memory operand at p: alignment, memory index if bit 6 of the alignment is set, and offset.
+  (def- skip-memarg ((s str) (p i64) (end i64)) -> i64
+    (bind ((align i64) (q i64)) (bin/rd-u32 s p end)
+      (cond ((fx< q 0) q) ((fx> align 127) -3) (t (skip-u32s s (if (fx< align 64) 1 2) q end)))))
+
+  ;; Position after a heap type at p: a type index, or one of the names from exn (-23) to noexn (-12).
+  (def- skip-heap ((s str) (p i64) (end i64)) -> i64
+    (bind ((heap i64) (q i64)) (bin/rd-s33 s p end)
+      (if (or (fx< q 0) (fx>= heap 0) (and (fx>= heap -23) (fx<= heap -12))) q -5)))
+
+  ;; Position after a value type at p: a number, v128, (ref null h) or (ref h) as 0x63 or 0x64 and a heap type, or the
+  ;; short form of a nullable reference.
+  (def- skip-valtype ((s str) (p i64) (end i64)) -> i64
+    (cond
+      ((fx< p 0) p)
+      ((fx>= p end) -1)
+      (t (let ((b (byte s p)))
+           (cond
+             ((or (fx= b 99) (fx= b 100)) (skip-heap s (fx+ p 1) end))
+             ((or (and (fx>= b 123) (fx<= b 127)) (and (fx>= b 105) (fx<= b 116))) (fx+ p 1))
+             (t -5))))))
+
+  ;; Position after n value types at p.
+  (def- skip-valtypes ((s str) (n i64) (p i64) (end i64)) -> i64
+    (if (or (fx= n 0) (fx< p 0)) p (skip-valtypes s (fx- n 1) (skip-valtype s p end) end)))
+
+  ;; Position after a block type at p: 0x40 for no result, a value type, or a type index.
+  (def- skip-blocktype ((s str) (p i64) (end i64)) -> i64
+    (cond
+      ((fx>= p end) -1)
+      ((fx= (byte s p) 64) (fx+ p 1))
+      ((fx= (fxand (byte s p) 192) 64) (skip-valtype s p end))
+      (t (bind ((index i64) (q i64)) (bin/rd-s33 s p end) (if (or (fx< q 0) (fx>= index 0)) q -5)))))
+
+  ;; Position after the operands of an instruction with prefix 0xfc: saturating truncation, bulk memory and tables.
+  (def- skip-fc ((s str) (p i64) (end i64)) -> i64
+    (bind ((op i64) (q i64)) (bin/rd-u32 s p end)
+      (cond
+        ((fx< q 0) q)
+        ((fx<= op 7) q)
+        ((fx> op 17) (unknown-op))
+        (t (skip-u32s s (case op ((8 10 12 14) 2) (else 1)) q end)))))
+
+  ;; True for the numbers from 94 to 255 that no SIMD instruction has.
+  (def- unused-simd-p ((op i64)) -> bool
+    (case op
+      ((154 162 165 166 175 176 178 179 180 187 194 197 198 207 208 210 211 212 226 238) t)
+      (else nil)))
+
+  ;; Position after the operands of an instruction with prefix 0xfd: SIMD, and relaxed SIMD from 256 to 275.
+  (def- skip-fd ((s str) (p i64) (end i64)) -> i64
+    (bind ((op i64) (q i64)) (bin/rd-u32 s p end)
+      (cond
+        ((fx< q 0) q)
+        ((or (fx<= op 11) (fx= op 92) (fx= op 93)) (skip-memarg s q end))
+        ((fx<= op 13) (skip-bytes q 16 end))
+        ((and (fx>= op 21) (fx<= op 34)) (skip-bytes q 1 end))
+        ((and (fx>= op 84) (fx<= op 91)) (skip-bytes (skip-memarg s q end) 1 end))
+        ((and (fx<= op 275) (not (unused-simd-p op))) q)
+        (t (unknown-op)))))
+
+  ;; Position after the operands of an instruction with prefix 0xfe: atomics.
+  (def- skip-fe ((s str) (p i64) (end i64)) -> i64
+    (bind ((op i64) (q i64)) (bin/rd-u32 s p end)
+      (cond
+        ((fx< q 0) q)
+        ((fx= op 3) (skip-bytes q 1 end))
+        ((or (fx<= op 2) (and (fx>= op 16) (fx<= op 78))) (skip-memarg s q end))
+        (t (unknown-op)))))
+
+  ;; Position after a branch table at p: a count, that many labels and the default label.
+  (def- skip-labels ((s str) (p i64) (end i64)) -> i64
+    (bind ((n i64) (q i64)) (bin/rd-u32 s p end) (if (fx< q 0) q (skip-u32s s (fx+ n 1) q end))))
+
+  ;; Position after the operands at p of the instruction op.
+  (def- skip-operands ((s str) (op i64) (p i64) (end i64)) -> i64
+    (case op
+      ((0 1 5 11 15 25 26 27 209) p)
+      ((2 3 4 6) (skip-blocktype s p end))
+      ((7 8 9 12 13 16 18 24 32 33 34 35 36 37 38 63 64 210) (skip-u32 s p end))
+      (14 (skip-labels s p end))
+      ((17 19) (skip-u32s s 2 p end))
+      (28 (bind ((n i64) (q i64)) (bin/rd-u32 s p end) (if (fx< q 0) q (skip-valtypes s n q end))))
+      (65 (bind ((_v i64) (q i64)) (bin/rd-s32 s p end) q))
+      (66 (bind ((_lo i64) (_hi i64) (q i64)) (bin/rd-s64 s p end) q))
+      (67 (skip-bytes p 4 end))
+      (68 (skip-bytes p 8 end))
+      (208 (skip-heap s p end))
+      (252 (skip-fc s p end))
+      (253 (skip-fd s p end))
+      (254 (skip-fe s p end))
+      (else
+        (cond
+          ((and (fx>= op 40) (fx<= op 62)) (skip-memarg s p end))
+          ((and (fx>= op 69) (fx<= op 196)) p)
+          (t (unknown-op))))))
+
+  ;; Block depth after op: block, loop, if and try open one, end and delegate close one.
+  (def- depth-after ((op i64) (depth i64)) -> i64
+    (case op ((2 3 4 6) (fx+ depth 1)) ((11 24) (fx- depth 1)) (else depth)))
+
+  ;; True when the instruction at p is i64.const 31.
+  (def- const31-p ((s str) (p i64) (end i64)) -> bool
+    (and (fx= (byte s p) 66)
+         (bind ((lo i64) (hi i64) (q i64)) (bin/rd-s64 s (fx+ p 1) end) (and (fx> q 0) (fx= lo 31) (fx= hi 0)))))
+
+  ;; Add the i64.rotl instructions that directly follow i64.const 31 between p and end to n. The function body must
+  ;; close its last block exactly at end.
+  (def- scan-body ((s str) (p i64) (end i64) (depth i64) (after31 bool) (n i64)) -> (res/Result i64 str)
+    (cond
+      ((fx= depth 0) (if (fx= p end) (res/Ok n) (res/Err (cat "code after the end of a function at offset " (str p)))))
+      ((fx>= p end) (res/Err (bin/rd-err -1 "function body" p)))
+      (t
+       (let* ((op (byte s p)) (q (skip-operands s op (fx+ p 1) end)))
+         (cond
+           ((fx= q (unknown-op)) (res/Err (cat "unknown instruction " (str op) " at offset " (str p))))
+           ((fx< q 0) (res/Err (bin/rd-err q "instruction" p)))
+           (t (scan-body s q end (depth-after op depth) (const31-p s p end)
+                (if (and after31 (fx= op 137)) (fx+ n 1) n))))))))
+
+  ;; Position after k groups of local variables at p, each a count and a value type.
+  (def- skip-locals ((s str) (k i64) (p i64) (end i64)) -> i64
+    (if (or (fx= k 0) (fx< p 0)) p (skip-locals s (fx- k 1) (skip-valtype s (skip-u32 s p end) end) end)))
+
+  ;; Count over the k function bodies from p, which must fill the section up to end.
+  (def- scan-bodies ((s str) (k i64) (p i64) (end i64) (n i64)) -> (res/Result i64 str)
+    (if (fx= k 0)
+      (if (fx= p end) (res/Ok n) (res/Err (cat "bytes after the last function at offset " (str p))))
+      (bind ((size i64) (start i64)) (bin/rd-u32 s p end)
+        (let ((stop (if (fx< start 0) start (skip-bytes start size end))))
+          (if (fx< stop 0)
+            (res/Err (bin/rd-err stop "function size" p))
+            (bind ((groups i64) (q i64)) (bin/rd-u32 s start stop)
+              (let ((code (if (fx< q 0) q (skip-locals s groups q stop))))
+                (if (fx< code 0)
+                  (res/Err (bin/rd-err code "locals" start))
+                  (match (scan-body s code stop 1 nil n)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok m) (scan-bodies s (fx- k 1) stop end m)))))))))))
+
+  ;; Entry count, position after the count and end of the section id among the sections from p. A missing section gives
+  ;; three zeros. After an error the count is the place and the position the error code.
+  (def- open-section ((s str) (id i64) (p i64)) -> (values i64 i64 i64)
+    (if (fx>= p (len s))
+      (values 0 0 0)
+      (bind ((size i64) (q i64)) (bin/rd-u32 s (fx+ p 1) (len s))
+        (cond
+          ((fx< q 0) (values p q 0))
+          ((not (fx= (byte s p) id)) (open-section s id (fx+ q size)))
+          (t (bind ((k i64) (body i64)) (bin/rd-u32 s q (fx+ q size))
+               (values (if (fx< body 0) q k) body (fx+ q size))))))))
+
+  ;; Number of i64.rotl instructions by the constant 31 in a wasm32 module, or what is wrong with the module.
+  (def rotl31-sites ((module str)) -> (res/Result i64 str)
+    (match (bin/wasm-validate-envelope module nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (bind ((k i64) (p i64) (end i64)) (open-section module 10 8)
+         (cond
+           ((fx= p 0) (res/Err "no code section"))
+           ((fx< p 0) (res/Err (bin/rd-err p "function count" k)))
+           (t (scan-bodies module k p end 0)))))))
+
+  ;; ---- WASI interface ----
+
+  ;; Name of the value type that starts with byte b. No WASI function uses references, so they share one name.
+  (def- type-name ((b i64)) -> str
+    (case b (127 "i32") (126 "i64") (125 "f32") (124 "f64") (123 "v128") (else "ref")))
+
+  ;; Names of n value types at p after the given ones, and the position after them.
+  (def- read-names ((s str) (n i64) (p i64) (end i64) (names (list str))) -> (values str i64)
+    (if (fx= n 0)
+      (values (cat "(" (string-join (reverse names) " ") ")") p)
+      (let ((q (skip-valtype s p end)))
+        (if (fx< q 0) (values "" q) (read-names s (fx- n 1) q end (cons (type-name (byte s p)) names))))))
+
+  ;; Names of the counted value types at p, and the position after them.
+  (def- read-types ((s str) (p i64) (end i64)) -> (values str i64)
+    (if (fx< p 0)
+      (values "" p)
+      (bind ((n i64) (q i64)) (bin/rd-u32 s p end) (if (fx< q 0) (values "" q) (read-names s n q end nil)))))
+
+  ;; Function types i to k - 1 from p by index, each as text such as "(i32 i32) -> (i32)".
+  (def- read-functypes ((s str) (i i64) (k i64) (p i64) (end i64) (types (map i64 str)))
+      -> (res/Result (map i64 str) str)
+    (cond
+      ((fx< p 0) (res/Err (bin/rd-err p "type count" k)))
+      ((fx= i k) (if (fx= p end) (res/Ok types) (res/Err (cat "bytes after the last type at offset " (str p)))))
+      ((fx>= p end) (res/Err (bin/rd-err -1 "function type" p)))
+      ((not (fx= (byte s p) 96)) (res/Err (cat "not a function type at offset " (str p))))
+      (t (bind ((params str) (q i64)) (read-types s (fx+ p 1) end)
+           (bind ((results str) (r i64)) (read-types s q end)
+             (if (fx< r 0)
+               (res/Err (bin/rd-err r "function type" p))
+               (read-functypes s (fx+ i 1) k r end (put types i (cat params " -> " results)))))))))
+
+  ;; Type of a function that the V8 bridge provides, or nil.
+  (def- wasi-type ((name str)) -> (? str)
+    (cond
+      ((equal name "proc_exit") "(i32) -> ()")
+      ((or (equal name "fd_write") (equal name "fd_read")) "(i32 i32 i32 i32) -> (i32)")
+      ((or (equal name "args_sizes_get") (equal name "args_get")) "(i32 i32) -> (i32)")
+      ((or (equal name "environ_sizes_get") (equal name "environ_get")) "(i32 i32) -> (i32)")
+      ((equal name "clock_time_get") "(i32 i64 i32) -> (i32)")
+      (t nil)))
+
+  ;; Types of the imports i to k - 1 from p by function index. Each must be a bridge function with its exact type.
+  (def- read-imports ((s str) (i i64) (k i64) (p i64) (end i64) (types (map i64 str)) (found (map i64 str)))
+      -> (res/Result (map i64 str) str)
+    (cond
+      ((fx< p 0) (res/Err (bin/rd-err p "import count" k)))
+      ((fx= i k) (if (fx= p end) (res/Ok found) (res/Err (cat "bytes after the last import at offset " (str p)))))
+      (t (bind ((from str) (q i64)) (bin/rd-name s p end)
+           (bind ((name str) (r i64)) (if (fx< q 0) (values "" q) (bin/rd-name s q end))
+             (bind ((index i64) (next i64)) (if (fx< r 0) (values 0 r) (bin/rd-u32 s (fx+ r 1) end))
+               (let ((want (wasi-type name)) (type (get-or types index "an unknown type")))
+                 (cond
+                   ((fx< next 0) (res/Err (bin/rd-err next "import" p)))
+                   ((or (null want) (not (equal from "wasi_snapshot_preview1")) (not (fx= (byte s r) 0)))
+                    (res/Err (cat "import " from "." name " is not a WASI function that the bridge provides")))
+                   ((not (equal type want)) (res/Err (cat "import " name " has type " type " instead of " want)))
+                   (t (read-imports s (fx+ i 1) k next end types (put found i type)))))))))))
+
+  ;; Function index of the export _start among the k exports from p. start is the index if it was seen before, or -1.
+  (def- read-start ((s str) (k i64) (p i64) (end i64) (start i64)) -> (res/Result i64 str)
+    (cond
+      ((fx< p 0) (res/Err (bin/rd-err p "export count" k)))
+      ((and (fx= k 0) (not (fx= p end))) (res/Err (cat "bytes after the last export at offset " (str p))))
+      ((fx= k 0) (if (fx< start 0) (res/Err "no export _start") (res/Ok start)))
+      (t (bind ((name str) (q i64)) (bin/rd-name s p end)
+           (bind ((index i64) (next i64)) (if (fx< q 0) (values 0 q) (bin/rd-u32 s (fx+ q 1) end))
+             (cond
+               ((fx< next 0) (res/Err (bin/rd-err next "export" p)))
+               ((not (equal name "_start")) (read-start s (fx- k 1) next end start))
+               ((not (fx= (byte s q) 0)) (res/Err "export _start is not a function"))
+               ((fx>= start 0) (res/Err "two exports _start"))
+               (t (read-start s (fx- k 1) next end index))))))))
+
+  ;; Type of the function index. Imported functions come first, then those that section 3 declares.
+  (def- function-type ((s str) (index i64) (types (map i64 str)) (imports (map i64 str))) -> str
+    (let ((i (fx- index (len imports))))
+      (if (fx< i 0)
+        (get-or imports index "an unknown type")
+        (bind ((k i64) (p i64) (end i64)) (open-section s 3 8)
+          (let ((at (if (fx< i k) (skip-u32s s i p end) -1)))
+            (bind ((type i64) (q i64)) (if (fx< at 0) (values 0 at) (bin/rd-u32 s at end))
+              (if (fx< q 0) "an unknown type" (get-or types type "an unknown type"))))))))
+
+  ;; Number of functions that a WASI command imports, or what is wrong with its imports or its export _start. V8
+  ;; converts the arguments of calls between Wasm and JavaScript, so a wrong type would otherwise go unnoticed.
+  (def wasi-imports ((module str)) -> (res/Result i64 str)
+    (macros/let-result (res/Ok res/Err)
+        ((_size (bin/wasm-validate-envelope module nil))
+         (types (bind ((k i64) (p i64) (end i64)) (open-section module 1 8)
+                  (read-functypes module 0 k p end (make-map))))
+         (imports (bind ((k i64) (p i64) (end i64)) (open-section module 2 8)
+                    (read-imports module 0 k p end types (make-map))))
+         (start (bind ((k i64) (p i64) (end i64)) (open-section module 7 8) (read-start module k p end -1))))
+      (let ((type (function-type module start types imports)))
+        (if (equal type "() -> ()")
+          (res/Ok (len imports))
+          (res/Err (cat "export _start has type " type " instead of () -> ()")))))))
