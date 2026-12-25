@@ -14,4 +14,4 @@
     (slice-until (top "xan-mnorm-needed-p") "tools/verify/xa_verify_vc_eval.aln")
     (slice-until (top "xan-verify-source") "tools/verify/xa_verify_traits.aln")
     (slice-until (top "xan-st-t7-types") "tools/verify/xa_verify_equiv.aln")
-    (slice-until (top "xan-st-t11-bad-redteam") "tools/verify/xa_verify_selftest.aln")))
+    (slice-until (top "xan-st-t11-bad-redteam") "tests/tools/verify/xa_verify_selftest.aln")))
