@@ -592,29 +592,17 @@
             (,kc (fxor (fxshl ds-c0 ds-sh) (fxand ,w (fxand ds-rm 255)))))
        ,body))
 
-  ;; Branchless cmov 2-bit zero-normalize direct-bit step (2 cyc/bit critical path, safe when range >= 2^26!).
-  (defmacro direct-zn2! (range code acc kr kc kacc body)
-    `(let* ((zn-r1 (fxshr ,range 1)) (zn-d0 (fx- ,code zn-r1))
-            (zn-c1 (if (fx< zn-d0 0) ,code zn-d0))
-            (zn-a1 (fx+ (fx+ (fxshl ,acc 1) 1) (fxshr zn-d0 40)))
-            (,kr (fxshr ,range 2)) (zn-d1 (fx- zn-c1 ,kr))
-            (,kc (if (fx< zn-d1 0) zn-c1 zn-d1))
-            (,kacc (fx+ (fx+ (fxshl zn-a1 1) 1) (fxshr zn-d1 40))))
-       ,body))
-
-  ;; Fast-path 4x/2x-unrolled 100% branchless direct-bit + rev4 tail-loop (0 non-tail calls, spliced into dec-dist-far-f!).
+  ;; Fast-path 4x/2x-unrolled 100% branchless direct-bit + rev4 tail-loop (0 range-threshold branch misses, spliced into dec-dist-far-f!).
   (def- dec-dist-far-go! ((s str) (w i64) (p i64) (range i64) (code i64) (n i64) (acc i64) (kss i64) (v !i32-vec)) -> !i32-vec
     (cond
-      ((and (fx>= n 4) (fx>= range 268435456))
-       (direct-zn2! range code acc r2 c2 a2
-         (direct-zn2! r2 c2 a2 r4 c4 a4 (dec-dist-far-go! s w p r4 c4 (fx- n 4) a4 kss v))))
       ((fx>= n 4)
        (direct-step-w w p range code acc w1 p1 r1 c1 a1
          (direct-step-w w1 p1 r1 c1 a1 w2 p2 r2 c2 a2
            (direct-step-w w2 p2 r2 c2 a2 w3 p3 r3 c3 a3
              (direct-step-w w3 p3 r3 c3 a3 w4 p4 r4 c4 a4 (dec-dist-far-go! s w4 p4 r4 c4 (fx- n 4) a4 kss v))))))
-      ((and (fx>= n 2) (fx>= range 67108864))
-       (direct-zn2! range code acc r2 c2 a2 (dec-dist-far-go! s w p r2 c2 (fx- n 2) a2 kss v)))
+      ((fx>= n 2)
+       (direct-step-w w p range code acc w1 p1 r1 c1 a1
+         (direct-step-w w1 p1 r1 c1 a1 w2 p2 r2 c2 a2 (dec-dist-far-go! s w2 p2 r2 c2 (fx- n 2) a2 kss v))))
       ((fx> n 0)
        (direct-step-w w p range code acc w1 p1 r1 c1 a1 (dec-dist-far-go! s w1 p1 r1 c1 (fx- n 1) a1 kss v)))
       ((fx>= code range) (save-rc v -1 range code (fxshr kss 10)))
@@ -987,7 +975,7 @@
          (let ((n (cdr sz)) (q (car sz)))
            (if (fx= n 0) (out/Decoded "" q)
              (let* ((win (b/min-size dict n)) (pr (m/make-props 3 0 2 93))
-                    (flat (and (fx>= n 2) (fx<= n 16777216) (fx<= n (fxshl (fx- q p) 8))))
+                    (flat (and (fx>= n 2) (fx<= n 16777216) (fx<= n (fxshl (fx- q p) 10))))
                     ((rg !u8-vec) (if flat (u8-vec-make (fx+ n (if (fx>= n 4096) 32768 8)) 0) (first-ring win (fx- q p))))
                     (rlen (if (and flat (fx>= n 4096)) n (u8-vec-len rg)))
                     (seg (make-segment s p 0 nil pr q n win flat)))
