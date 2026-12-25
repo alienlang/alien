@@ -1,0 +1,331 @@
+;; Each runtime reads its worker bound at startup. Launch fresh arms, never
+;; simulate fewer workers by scaling down the input. Child output is S-expressions.
+;; Three rounds rotate the T=1/4/8 order; each arm pools 7 samples per round.
+;; --json-out PATH writes results for validate_results_a64.aln. --commit-sha SHA
+;; names the commit the binary was built from; without it the current checkout
+;; must be clean and its HEAD is recorded. Stock-pool JSON also requires a
+;; --probe-workers child to show eight parallel slots under the T=8 setting.
+(module mc_matrix
+  (export measure args split-flags arm-workers results-doc matrix
+          probe-slots slots-ok cpu-list-count)
+  (import sjson :as sj)
+  (import str :as s)
+
+  ;; Keep a bounded sample set ordered for nearest-rank percentiles.
+  (def- insert ((n i64) (xs (list i64))) -> (list i64)
+    (if (or (null xs) (fx<= n (car xs))) (cons n xs)
+      (cons (car xs) (insert n (cdr xs)))))
+
+  ;; Stop the clock before verifying every sample against the first warmup.
+  (def- (trials a b !e) ((name str) (work (fn () a !e)) (check (fn (a) b))
+                       (expected b) (left i64) (ns (list i64))) -> i64 (!io !e)
+    (if (fx= left 0)
+      (progn (print (format-sexp (list name ns expected))) 0)
+      (let* ((start (sys-time-ns)) (value (funcall work)) (dt (fx- (sys-time-ns) start)))
+        (if (or (fx<= dt 0) (not (equal expected (funcall check value))))
+          (error (cat name ": clock or checksum failure"))
+          (trials name work check expected (fx- left 1) (if (fx> left 7) ns (insert dt ns)))))))
+
+  ;; Two warmups and 7 measured runs per process, with setup outside the closure.
+  (def (measure a b !e) ((name str) (work (fn () a !e)) (check (fn (a) b))) -> i64 (!io !e)
+    (trials name work check (funcall check (funcall work)) 8 nil))
+
+  ;; Keep the documented --call main spelling with a custom CLI. Unlike generic
+  ;; --call, xa-cli-main returns process status without printing a result form.
+  (def args ((xs (list str))) -> (list str)
+    (let ((flags (cdr xs)))
+      (cond ((null flags) nil)
+            ((equal (car flags) "--") (cdr flags))
+            ((and (equal (car flags) "--call") (cdr flags) (equal (nth 1 flags) "main"))
+             (let ((rest (cdr (cdr flags))))
+               (cond ((null rest) nil) ((equal (car rest) "--") (cdr rest))
+                     (t (error "expected -- after --call main")))))
+            (t (error "expected --call main")))))
+
+  ;; Accept a flag once, with a real value.
+  (def- flag-value ((opts (list str)) (old str)) -> str
+    (cond ((not (equal old "")) (error (cat "duplicate " (car opts))))
+          ((or (null (cdr opts)) (s/blank-p (nth 1 opts)) (s/starts-with (nth 1 opts) "--"))
+           (error (cat "missing value for " (car opts))))
+          (t (nth 1 opts))))
+
+  ;; Return (json-path commit-sha suite-options); children never see the first two.
+  (def split-flags ((opts (list str)) (json str) (sha str) (rest (list str))) -> (list any)
+    (cond ((null opts)
+           (if (and (equal json "") (not (equal sha ""))) (error "--commit-sha requires --json-out")
+             (list json sha (reverse rest))))
+          ((equal (car opts) "--json-out")
+           (split-flags (cdr (cdr opts)) (flag-value opts json) sha rest))
+          ((equal (car opts) "--commit-sha")
+           (split-flags (cdr (cdr opts)) json (flag-value opts sha) rest))
+          (t (split-flags (cdr opts) json sha (cons (car opts) rest)))))
+
+  ;; Validate the worker count of a child command line (--arm W ...).
+  (def arm-workers ((opts (list str))) -> i64
+    (if (and (cdr opts) (member (nth 1 opts) '("1" "4" "8"))) (int (nth 1 opts))
+      (error "usage: --arm 1|4|8")))
+
+  ;; Use env directly, not a shell, so paths and flags stay separate arguments.
+  ;; An inherited ACR sim seed would silently force a single worker.
+  (def- child ((key str) (workers str) (words (list str))) (!exec !io)
+    (let* ((cmd (append (list "/usr/bin/env" "-u" "ALIEN_ACR_SIM_SEED" (cat key "=" workers)
+                              (car (sys-argv)) "--") words))
+           (r (sys-exec cmd "")))
+      (if (not (= (car r) 0)) (error (cat "arm " workers " failed: " (nth 2 r) (nth 1 r)))
+        (parse-lisp (nth 1 r)))))
+
+  ;; Latin square: every worker count runs once in every position.
+  (def- orders () -> (list (list str)) '(("1" "4" "8") ("4" "8" "1") ("8" "1" "4")))
+
+  ;; Run one round, tagging each process's rows with its worker count.
+  (def- run-order ((key str) (opts (list str)) (order (list str)) (acc (list any)))
+    -> (list any) (!exec !io)
+    (if (null order) acc
+      (let ((rows (child key (car order) (append (list "--arm" (car order)) opts))))
+        (run-order key opts (cdr order) (cons (list (car order) rows) acc)))))
+
+  ;; Run all rounds in the declared order.
+  (def- run-rounds ((key str) (opts (list str)) (rounds (list (list str))) (acc (list any)))
+    -> (list any) (!exec !io)
+    (if (null rounds) acc
+      (run-rounds key opts (cdr rounds) (run-order key opts (car rounds) acc))))
+
+  ;; Take the next row from every run; nil marks a run that ended early.
+  (def- heads ((runs (list any))) -> (list any)
+    (if (null runs) nil
+      (let ((rows (nth 1 (car runs))))
+        (cons (list (car (car runs)) (if (null rows) nil (car rows))) (heads (cdr runs))))))
+
+  ;; Advance every run by one row.
+  (def- tails ((runs (list any))) -> (list any)
+    (if (null runs) nil
+      (cons (list (car (car runs)) (cdr (nth 1 (car runs)))) (tails (cdr runs)))))
+
+  ;; No run may emit more rows than expected.
+  (def- drained ((runs (list any))) -> bool
+    (or (null runs) (and (null (nth 1 (car runs))) (drained (cdr runs)))))
+
+  ;; Fixed-point rows carry (exact-units raw-bits); other results are exact strings.
+  (def- exact-of (row) -> str
+    (let ((v (nth 2 row))) (if (pairp v) (car v) v)))
+
+  ;; Require one workload name and one exact checksum from all nine processes.
+  (def- agree ((hs (list any)) (name str) (exact str)) -> bool
+    (or (null hs)
+        (let ((row (nth 1 (car hs))))
+          (and (pairp row) (equal (car row) name) (equal (exact-of row) exact)
+               (agree (cdr hs) name exact)))))
+
+  ;; Show whether floating reductions also agree in their low bits.
+  (def- same-result ((hs (list any)) v) -> bool
+    (or (null hs)
+        (and (equal (nth 2 (nth 1 (car hs))) v) (same-result (cdr hs) v))))
+
+  ;; Merge sorted samples.
+  (def- add-samples ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (add-samples (cdr xs) (insert (car xs) acc))))
+
+  ;; Pool one worker count's samples over all rounds.
+  (def- pool ((hs (list any)) (w str) (acc (list i64))) -> (list i64)
+    (if (null hs) acc
+      (pool (cdr hs) w
+            (if (equal (car (car hs)) w) (add-samples (nth 1 (nth 1 (car hs))) acc) acc))))
+
+  ;; Nearest-rank (min p50 p95) of 21 pooled samples.
+  (def- stats ((ns (list i64))) -> (list i64)
+    (if (not (= (length ns) 21)) (error "expected 21 samples per worker count")
+      (list (car ns) (nth 10 ns) (nth 19 ns))))
+
+  ;; Build (name checksum detail T1-stats T4-stats T8-stats) after parity checks.
+  (def- record ((hs (list any))) -> (list any)
+    (let ((row (nth 1 (car hs))))
+      (if (not (pairp row)) (error "missing arm result")
+        (let ((name (car row)) (exact (exact-of row)))
+          (if (not (agree hs name exact)) (error (cat name ": T=1/4/8 row or checksum mismatch"))
+            (list name exact
+                  (if (pairp (nth 2 row))
+                    (cat " raw_bits=" (if (same-result hs (nth 2 row)) "equal" "different")
+                         " checksum_1_400=" exact)
+                    (cat " result_bits=" exact))
+                  (stats (pool hs "1" nil)) (stats (pool hs "4" nil))
+                  (stats (pool hs "8" nil))))))))
+
+  ;; Reject missing, extra or non-identical results before scoring throughput.
+  (def- report ((runs (list any)) (left i64) (acc (list any))) -> (list any)
+    (if (fx= left 0)
+      (if (drained runs) (reverse acc) (error "unexpected extra arm output"))
+      (report (tails runs) (fx- left 1) (cons (record (heads runs)) acc))))
+
+  ;; Express wall time in ms without rounding short dispatches to zero.
+  (def- ms ((ns i64)) -> str (str (f64/ (f64 ns) 1000000.0)))
+
+  ;; Format one worker count's timings.
+  (def- timings ((label str) (st (list i64))) -> str
+    (cat " " label "_min_ms=" (ms (car st)) " " label "_p50_ms=" (ms (nth 1 st))
+         " " label "_p95_ms=" (ms (nth 2 st))))
+
+  ;; ACR completes 2048 actor round trips per fixed-size fanout trial.
+  (def- rate ((st (list i64))) -> str (str (f64/ 2048000000000.0 (f64 (nth 1 st)))))
+
+  ;; Print one scored row per workload.
+  (def- print-records ((records (list any))) -> i64 !io
+    (if (null records) 0
+      (let* ((rec (car records)) (name (car rec))
+             (a (nth 3 rec)) (b (nth 4 rec)) (c (nth 5 rec)) (p (f64 (nth 1 a))))
+        (print (cat name (timings "T1" a) (timings "T4" b) (timings "T8" c)
+                    " T4/T1=" (str (f64/ p (f64 (nth 1 b)))) " T8/T1=" (str (f64/ p (f64 (nth 1 c))))
+                    (if (equal name "acr_fanout_2048")
+                      (cat " actors_per_sec_T1=" (rate a) " T4=" (rate b) " T8=" (rate c)) "")
+                    (nth 2 rec)))
+        (print-records (cdr records)))))
+
+  ;; Timings are exact integer nanoseconds.
+  (def- json-arm ((w i64) (st (list i64)) (digest str)) -> any
+    (map "arm" (cat "T" (str w)) "threads" w "min" (car st) "med" (nth 1 st) "p95" (nth 2 st)
+         "output_sha256" digest))
+
+  ;; Hash the exact checksum text, which every arm already matched.
+  (def- json-workloads ((records (list any)) (acc (list any))) -> (list any)
+    (if (null records) (reverse acc)
+      (let* ((rec (car records)) (digest (s/bytes-to-hex (sha256 (nth 1 rec)))))
+        (json-workloads (cdr records)
+                        (cons (map "name" (car rec)
+                                   "arms" (vec (json-arm 1 (nth 3 rec) digest)
+                                               (json-arm 4 (nth 4 rec) digest)
+                                               (json-arm 8 (nth 5 rec) digest)))
+                              acc)))))
+
+  ;; Canonical document. Callers reach it only for a complete suite, so no skips.
+  (def results-doc ((cpu str) (sha str) (records (list any))) -> str
+    (sj/encode (map "arch" "aarch64" "qemu" (sj/json-false) "cpu" cpu "commit_sha" sha
+                    "skips" (vec) "expected_threads" (vec 1 4 8) "time_unit" "ns"
+                    "rounds" 3 "warmups" 2 "trials" 21
+                    "workloads" (apply vec (json-workloads records nil)))))
+
+  ;; Run a fixed absolute tool and return its trimmed output.
+  (def- capture ((cmd (list str))) -> str (!exec !io)
+    (let ((r (sys-exec cmd "")))
+      (if (= (car r) 0) (s/trim (nth 1 r)) (error (cat (car cmd) " failed: " (nth 2 r))))))
+
+  ;; First "key : value" line of a /proc text file, or "".
+  (def- proc-field ((lines (list str)) (key str)) -> str
+    (cond ((null lines) "")
+          ((and (s/starts-with (car lines) key) (>= (string-find (car lines) ":" 0) 0))
+           (s/trim (sub (car lines) (+ (string-find (car lines) ":" 0) 1) (len (car lines)))))
+          (t (proc-field (cdr lines) key))))
+
+  ;; Name the real CPU. Refuse hosts that look emulated, since we record qemu=false.
+  ;; This is a heuristic: it cannot prove that no emulator is present.
+  (def- cpu-model () -> str (!fs-ro !exec !io)
+    (if (sys-stat "/proc/cpuinfo")
+      (let* ((text (read-file "/proc/cpuinfo")) (lines (s/split-lines text))
+             (impl (proc-field lines "CPU implementer")) (part (proc-field lines "CPU part")))
+        (if (or (>= (string-find text "vendor_id" 0) 0) (equal impl "") (equal part ""))
+          (error "--json-out: /proc/cpuinfo is not a native AArch64 CPU description")
+          (cat "CPU implementer " impl " part " part)))
+      (let ((name (if (sys-stat "/usr/sbin/sysctl")
+                    (capture (list "/usr/sbin/sysctl" "-n" "machdep.cpu.brand_string")) "")))
+        (if (equal name "") (error "--json-out: cannot identify the CPU model") name))))
+
+  ;; Use the given build commit, else the HEAD of a clean checkout.
+  (def- commit-id ((sha str)) -> str (!fs-ro !exec !io)
+    (let* ((given (not (equal sha "")))
+           (id (cond (given sha)
+                     ((null (sys-stat "/usr/bin/git")) (error "--json-out: pass --commit-sha"))
+                     ((not (equal (capture (list "/usr/bin/git" "status" "--porcelain"
+                                                 "--untracked-files=no")) ""))
+                      (error "--json-out: tracked files are modified; pass --commit-sha"))
+                     (t (capture (list "/usr/bin/git" "rev-parse" "HEAD")))))
+           (bytes (s/hex-to-bytes id)))
+      (if (and (= (len id) 40) (not (null bytes)) (equal (s/bytes-to-hex bytes) id)) id
+        (error "--json-out: commit SHA must be 40 lowercase hex digits"))))
+
+  ;; Collect (cpu sha) before any timing, so bad metadata fails fast.
+  (def- host-meta ((sha str)) -> (list str) (!fs-ro !exec !io)
+    (let* ((uname (if (sys-stat "/usr/bin/uname") "/usr/bin/uname" "/bin/uname"))
+           (machine (capture (list uname "-m"))))
+      (if (not (member machine '("aarch64" "arm64")))
+        (error (cat "--json-out requires an AArch64 host, uname -m is " machine))
+        (list (cpu-model) (commit-id sha)))))
+
+  ;; Count the CPUs in a kernel list such as "0-3,8,10-11".
+  (def cpu-list-count ((parts (list str)) (acc i64)) -> i64
+    (if (null parts) acc
+      (let* ((p (s/trim (car parts)))
+             (dash (string-find p "-" 0))
+             (n (if (< dash 0) 1
+                  (+ 1 (- (int (sub p (+ dash 1) (len p))) (int (sub p 0 dash)))))))
+        (cpu-list-count (cdr parts) (+ acc n)))))
+
+  ;; Read Linux affinity directly (nproc also obeys OMP_NUM_THREADS); Darwin
+  ;; exposes online logical CPUs via sysctl.
+  (def- cpu-count () -> i64 (!fs-ro !exec !io)
+    (cond ((sys-stat "/proc/self/status")
+           (let ((allowed (proc-field (s/split-lines (read-file "/proc/self/status"))
+                                      "Cpus_allowed_list")))
+             (if (equal allowed "") (error "[SKIP] scaling: no Cpus_allowed_list")
+               (cpu-list-count (s/split-str allowed ",") 0))))
+          ((sys-stat "/usr/sbin/sysctl")
+           (int (capture (list "/usr/sbin/sysctl" "-n" "hw.logicalcpu"))))
+          (t (error "[SKIP] scaling: cannot determine available CPUs"))))
+
+  ;; A serial dependence chain for one indivisible probe task.
+  (def- churn ((x i64) (n i64)) -> i64
+    (if (fx= n 0) x
+      (churn (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295) (fx- n 1))))
+
+  ;; Wall time of one pmap over equal tasks.
+  (def- wall ((xs (list i64)) (n i64)) -> i64 (!io !actors)
+    (let* ((start (sys-time-ns))
+           (out (pmap (lambda (x) (churn x n)) xs))
+           (dt (fx- (sys-time-ns) start)))
+      (if (= (length out) (length xs)) dt (error "probe lost a task"))))
+
+  ;; Fastest of several trials, to shed wakeup and frequency noise.
+  (def- fastest ((xs (list i64)) (n i64) (left i64) (best i64)) -> i64 (!io !actors)
+    (if (fx= left 0) best
+      (let ((dt (wall xs n)))
+        (fastest xs n (fx- left 1) (if (or (fx= best 0) (fx< dt best)) dt best)))))
+
+  ;; Child mode: print (one-task-ns eight-task-ns). The first, widest dispatch
+  ;; sizes the stock pool.
+  (def probe-slots () -> i64 (!io !actors)
+    (let ((eight '(1 2 3 4 5 6 7 8))
+          (n 20000000))
+      (wall eight n)
+      (let* ((one (fastest '(9) n 5 0))
+             (all (fastest eight n 5 0)))
+        (print (format-sexp (list one all)))
+        0)))
+
+  ;; Eight slots run eight tasks in about one task time; four to seven slots
+  ;; need two. The 1.5x bound separates them and fails closed on slow cores.
+  (def slots-ok ((one i64) (all i64)) -> bool
+    (fx< (fx* all 2) (fx* one 3)))
+
+  ;; Require eight real parallel slots before claiming T=8 in JSON.
+  (def- require-slots ((key str)) -> i64 (!exec !io)
+    (let* ((times (car (child key "8" (list "--probe-workers"))))
+           (seen (cat "one_task_ms=" (ms (car times)) " eight_tasks_ms=" (ms (nth 1 times)))))
+      (if (slots-ok (car times) (nth 1 times))
+        (progn (print (cat "slot_probe " seen)) 0)
+        (error (cat "--json-out: " key "=8 did not run eight parallel slots, " seen)))))
+
+  ;; Worker settings are requests, not measured occupancy. Rotation spreads slow
+  ;; drift across arms but does not remove noise; use a quiet host.
+  (def matrix ((key str) (opts (list str)) (count i64) (json str) (sha str) (probe bool))
+    -> i64 (!io !exec !fs !fs-ro)
+    (if (null (sys-stat "/usr/bin/env")) (error "[SKIP] scaling: /usr/bin/env not found")
+      (let ((meta (if (equal json "") nil (host-meta sha)))
+            (n (cpu-count)))
+        (print (cat "available_cpus=" (str n) " requested_" key
+                    "=1,4,8 rounds=3 order=rotated warmups=2 trials=21"))
+        (if (fx< n 8) (error "[SKIP] scaling: fewer than eight CPUs available")
+          (progn
+            (if (and probe (not (null meta))) (require-slots key) 0)
+            (let ((records (report (run-rounds key opts (orders) nil) count nil)))
+              (print-records records)
+              (if (null meta) 0
+                (progn (write-file json (results-doc (car meta) (nth 1 meta) records))
+                       (print (cat "wrote " json))
+                       0)))))))))

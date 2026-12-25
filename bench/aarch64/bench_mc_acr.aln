@@ -1,0 +1,48 @@
+;; Build with --acr -O2 --lib-dir lib. Run ./bench_mc_acr --call main.
+;; Add -- --json-out PATH [--commit-sha SHA] to also write JSON.
+(import mc_matrix :as mc)
+
+;; Hold each actor live at the same barrier as conc_bench fanout.
+(def- worker ((parent pid) (id i64)) !actors
+  (send parent 'ready)
+  (send parent (if (eq (recv) 'go) id -1)))
+
+;; Launch a fixed population independent of the scheduler worker count.
+(def- launch ((parent pid) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx= n 0) acc
+    (launch parent (fx- n 1) (cons (spawn worker (list parent n)) acc))))
+
+;; Release all actors after the last readiness message.
+(def- release ((ps (list pid))) !actors
+  (if (null ps) nil (progn (send (car ps) 'go) (release (cdr ps)))))
+
+;; Bound waits and reject out-of-phase messages.
+(def- collect ((n i64) (ready bool) (total i64)) -> i64 !actors
+  (if (fx= n 0) total
+    (let ((r (recv-timeout 120000)))
+      (cond ((null r) (error "fanout timeout"))
+            (ready (if (eq (cdr r) 'ready) (collect (fx- n 1) ready total) (error "expected ready")))
+            ((> (cdr r) 0) (collect (fx- n 1) ready (fx+ total (cdr r))))
+            (t (error "unexpected fanout reply"))))))
+
+;; Time spawn, barrier, broadcast and reply collection in one process.
+(def- fanout () -> i64 !actors
+  (let ((ps (launch (self) 2048 nil)))
+    (collect 2048 t 0)
+    (release ps)
+    (collect 2048 nil 0)))
+
+;; Sum the complete sequence 1..2048.
+(def- verify ((x i64)) -> str
+  (if (fx= x 2098176) (str x) (error "fanout checksum")))
+
+;; ACR sizes the OS scheduler at process startup, not at actor spawn.
+(def xa-cli-main () -> i64 (!actors !io !exec !fs !fs-ro)
+  (let* ((parts (mc/split-flags (mc/args (sys-argv)) "" "" nil))
+         (json (car parts))
+         (opts (nth 2 parts)))
+    (cond ((null opts) (mc/matrix "ALIEN_ACR_WORKERS" nil 1 json (nth 1 parts) nil))
+          ((and (equal (car opts) "--arm") (= (length opts) 2) (equal json ""))
+           (progn (mc/arm-workers opts)
+                  (mc/measure "acr_fanout_2048" fanout verify)))
+          (t (error "usage: bench_mc_acr --call main [-- --json-out PATH]")))))

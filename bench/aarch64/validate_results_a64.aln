@@ -1,0 +1,364 @@
+#!/usr/bin/env alien-run
+;; Usage: build/alien-run --lib-dir lib bench/aarch64/validate_results_a64.aln FILE...
+;; Every file is checked; the exit status is 1 if any file fails.
+;; Root: arch=aarch64, qemu=false, cpu or hardware, lowercase 40-hex commit_sha,
+;; and skips or skipped. Skip fields at any level must be 0, [], {} or false;
+;; other skip* keys are rejected. Nested commit_sha, cpu, hardware and
+;; expected_threads may repeat the enclosing declaration, never contradict it.
+;; A status field, if present, must be "ok", "pass" or "passed".
+;; Validate workloads[].arms[] (distinct "name") or a single workload at the root.
+;; Arms have distinct "arm" or "name", med, min and checksum (integer, or 8+
+;; lowercase hex), sha256 or output_sha256 (64 lowercase hex). A flat record
+;; pairs its value with expected_checksum or expected_sha256. Scaling arms
+;; (named T<n>, or with expected_threads) need distinct thread counts.
+;; Compare recorded evidence, not a self-reported parity flag.
+(import sjson :as sj)
+(import str :as s)
+
+;; Return the first non-empty reason, evaluating later checks only on success.
+(defmacro first-problem (&rest checks)
+  (if (null checks) ""
+    `(let ((why ,(car checks)))
+       (if (equal why "") (first-problem ,@(cdr checks)) why))))
+
+;; Accept only lowercase [0-9a-f] from byte i to the end.
+(def- lower-hex-from ((v str) (i i64)) -> bool
+  (or (fx= i (len v))
+      (let ((c (byte v i)))
+        (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+             (lower-hex-from v (fx+ i 1))))))
+
+;; Require a full hexadecimal identifier in canonical lowercase form.
+(def- hex-id ((v any) (n i64)) -> bool
+  (and (stringp v) (= (len v) n) (lower-hex-from v 0)))
+
+;; Only false, exact zero or an empty collection mean nothing was skipped.
+(def- empty-skips ((v any)) -> bool
+  (or (sj/json-false-p v)
+      (and (numberp v) (= v 0))
+      (and (or (vecp v) (mapp v)) (= (len v) 0))))
+
+;; Any other skip* key could hide a skipped rival; return the first, else "".
+(def- unknown-skip ((keys (list any))) -> str
+  (cond ((null keys) "")
+        ((and (stringp (car keys)) (s/starts-with (car keys) "skip")
+              (not (member (car keys) '("skips" "skipped"))))
+         (car keys))
+        (t (unknown-skip (cdr keys)))))
+
+;; Nested provenance must agree with the root's commit and machine model.
+(def- provenance-problem ((m (map str any)) (root (map str any)) (where str)) -> str
+  (cond ((and (has m "commit_sha") (not (equal (get m "commit_sha") (get root "commit_sha"))))
+         (cat "conflicting commit_sha in " where))
+        ((and (has m "cpu")
+              (not (equal (get m "cpu") (get root (if (has root "cpu") "cpu" "hardware")))))
+         (cat "conflicting cpu in " where))
+        ((and (has m "hardware")
+              (not (equal (get m "hardware") (get root (if (has root "hardware") "hardware" "cpu")))))
+         (cat "conflicting hardware in " where))
+        (t "")))
+
+;; Reject contradictory skip, status, qemu and arch metadata at every level.
+(def- level-problem ((m (map str any)) (root (map str any)) (where str)) -> str
+  (let ((extra (unknown-skip (map-keys m))))
+    (cond ((not (equal extra "")) (cat "unknown skip key " extra " in " where))
+          ((or (and (has m "skips") (not (empty-skips (get m "skips"))))
+               (and (has m "skipped") (not (empty-skips (get m "skipped")))))
+           (cat "skips must be 0, empty or false in " where))
+          ((and (has m "status") (not (member (get m "status") '("ok" "pass" "passed"))))
+           (cat "non-passing status in " where))
+          ((and (has m "qemu") (not (sj/json-false-p (get m "qemu"))))
+           (cat "qemu is not false in " where))
+          ((and (has m "arch") (not (equal (get m "arch") "aarch64")))
+           (cat "conflicting arch in " where))
+          (t (provenance-problem m root where)))))
+
+;; sjson rejects nonfinite floats; numberp covers exact integers only.
+(def- number ((v any)) -> bool
+  (or (numberp v) (f64p v)))
+
+;; Convert an integral float exactly, halving until it fits a machine integer.
+(def- integral ((f f64)) -> any
+  (if (and (f64< -4.0e18 f) (f64< f 4.0e18)) (int f)
+    (* 2 (integral (f64/ f 2.0)))))
+
+;; Floats at or beyond 2^53 are integers; compare those as exact integers.
+(def- exactify ((v any)) -> any
+  (if (and (f64p v) (or (f64< v -9007199254740991.0) (f64< 9007199254740991.0 v)))
+    (integral v)
+    v))
+
+;; Widen only for small floats, so large integers never round.
+(def- at-most ((a any) (b any)) -> bool
+  (let ((x (exactify a)) (y (exactify b)))
+    (if (or (f64p x) (f64p y))
+      (let ((p (f64 x)) (q (f64 y))) (or (f64< p q) (f64= p q)))
+      (<= x y))))
+
+;; A measurement is a finite number above zero.
+(def- positive ((v any)) -> bool
+  (and (number v) (not (at-most v 0))))
+
+;; Require positive ordered timings and consistent optional percentiles.
+(def- timing-problem ((a (map str any))) -> str
+  (let ((lo (get a "min")) (mid (get a "med")) (p50 (get a "p50")) (p95 (get a "p95")))
+    (cond ((not (and (positive lo) (positive mid))) "expected positive numeric min and med")
+          ((not (at-most lo mid)) "min exceeds med")
+          ((and (has a "p50") (not (and (positive p50) (at-most mid p50) (at-most p50 mid))))
+           "p50 contradicts med")
+          ((and (has a "p95") (not (and (positive p95) (at-most mid p95)))) "med exceeds p95")
+          (t ""))))
+
+;; Exact integers or canonical hex; reject floats and short placeholder words.
+(def- valid-value ((key str) (v any)) -> bool
+  (if (equal key "checksum")
+    (or (numberp v) (and (stringp v) (>= (len v) 8) (lower-hex-from v 0)))
+    (hex-id v 64)))
+
+;; Validate every checksum column present on either side, not just the first.
+(def- matches ((a (map str any)) (b (map str any)) (key str)) -> bool
+  (or (and (not (has a key)) (not (has b key)))
+      (and (valid-value key (get a key)) (equal (get a key) (get b key)))))
+
+;; Every arm must agree with the first on every checksum column.
+(def- parity-problem ((first (map str any)) (a (map str any))) -> str
+  (if (and (matches first a "checksum") (matches first a "output_sha256")
+           (matches first a "sha256"))
+    ""
+    "checksum mismatch between arms"))
+
+;; Check one declared reference, if present, against the measured column.
+(def- reference-problem ((m (map str any)) (a (map str any)) (key str) (ref str)) -> str
+  (if (or (not (has m ref))
+          (and (valid-value key (get m ref)) (equal (get m ref) (get a key))))
+    ""
+    (cat "invalid or conflicting " ref)))
+
+;; Compare the digests declared by record m with those measured in a.
+(def- references-problem ((m (map str any)) (a (map str any))) -> str
+  (first-problem
+    (reference-problem m a "checksum" "checksum")
+    (reference-problem m a "checksum" "expected_checksum")
+    (reference-problem m a "sha256" "sha256")
+    (reference-problem m a "output_sha256" "output_sha256")
+    (reference-problem m a "output_sha256" "expected_output_sha256")
+    (reference-problem m a (if (has a "sha256") "sha256" "output_sha256") "expected_sha256")))
+
+;; One measurement: ordered timings plus at least one self-consistent digest.
+(def- measured-problem ((a (map str any))) -> str
+  (first-problem
+    (timing-problem a)
+    (if (or (has a "checksum") (has a "sha256") (has a "output_sha256")) ""
+      "missing checksum or sha256")
+    (if (and (has a "sha256") (has a "output_sha256")
+             (not (equal (get a "sha256") (get a "output_sha256"))))
+      "sha256 and output_sha256 disagree"
+      "")
+    (references-problem a a)))
+
+;; Return the trimmed identifier under key a or b; "" if blank or contradictory.
+(def- ident ((m (map str any)) (a str) (b str)) -> str
+  (let ((v (if (has m a) (get m a) (get m b))))
+    (cond ((and (has m a) (has m b) (not (equal (get m a) (get m b)))) "")
+          ((stringp v) (s/trim v))
+          (t ""))))
+
+;; Parse a T<n> scaling arm name; -1 means the name has another form.
+(def- name-threads ((name str)) -> any
+  (if (and (> (len name) 1) (or (s/starts-with name "T") (s/starts-with name "t"))
+           (s/digits-p (sub name 1 (len name))))
+    (int (sub name 1 (len name)))
+    -1))
+
+;; Bound counts so they stay small map keys.
+(def- sane-count ((v any)) -> bool
+  (and (numberp v) (> v 0) (<= v 65536)))
+
+;; Thread count from threads, workers or T<n>: 0 is invalid, -1 is undeclared.
+(def- arm-threads ((a (map str any)) (name str)) -> any
+  (let* ((named (name-threads name))
+         (key (cond ((has a "threads") "threads") ((has a "workers") "workers") (t "")))
+         (v (if (equal key "") named (get a key))))
+    (cond ((and (equal key "") (= named -1)) -1)
+          ((and (has a "threads") (has a "workers")
+                (not (equal (get a "threads") (get a "workers")))) 0)
+          ((not (sane-count v)) 0)
+          ((and (>= named 0) (not (= named v))) 0)
+          (t v))))
+
+;; Names are unique everywhere; thread counts are unique in scaling matrices.
+(def- identity-problem ((name str) (n any) (names (map str bool)) (counts (map any bool))
+                        (scaling bool)) -> str
+  (cond ((equal name "") "arm name missing, blank or conflicting")
+        ((has names name) (cat "duplicate arm name: " name))
+        ((= n 0) (cat "invalid or conflicting thread count for arm " name))
+        ((and scaling (< n 0)) (cat "missing thread count for arm " name))
+        ((and scaling (has counts n)) (cat "duplicate thread count: " (str n)))
+        (t "")))
+
+;; Check an arm's content against the first arm and both reference scopes.
+(def- arm-problem ((w (map str any)) (root (map str any)) (a (map str any)) (first any)
+                   (want any)) -> str
+  (first-problem
+    (if (or (has a "arms") (has a "workloads")) "contradictory record: nested suite in arm" "")
+    (level-problem a root "arm")
+    (if (and (has a "expected_threads") (not (equal (get a "expected_threads") want)))
+      "conflicting expected_threads in arm" "")
+    (measured-problem a)
+    (references-problem w a)
+    (references-problem root a)
+    (parity-problem first a)))
+
+;; True when every expected count was measured.
+(def- covers ((want (vec any)) (counts (map any bool)) (i i64)) -> bool
+  (or (= i (len want))
+      (and (has counts (at want i)) (covers want counts (+ i 1)))))
+
+;; Walk all arms, collecting name and thread-count sets for distinctness.
+(def- arms-problem ((w (map str any)) (root (map str any)) (arms (vec any)) (want any)
+                    (scaling bool) (i i64) (names (map str bool)) (counts (map any bool))) -> str
+  (if (= i (len arms))
+    (if (or (null want) (and (= (len want) (len arms)) (covers want counts 0))) ""
+      "arm thread counts do not match expected_threads")
+    (let ((a (at arms i)))
+      (if (not (mapp a)) "arm is not an object"
+        (let* ((name (ident a "arm" "name"))
+               (n (arm-threads a name)))
+          (first-problem
+            (identity-problem name n names counts scaling)
+            (arm-problem w root a (at arms 0) want)
+            (arms-problem w root arms want scaling (+ i 1)
+                          (map-put names name t) (map-put counts n t))))))))
+
+;; Any T<n> arm name makes the whole workload a scaling matrix.
+(def- any-thread-name ((arms (vec any)) (i i64)) -> bool
+  (and (< i (len arms))
+       (let ((a (at arms i)))
+         (or (and (mapp a) (>= (name-threads (ident a "arm" "name")) 0))
+             (any-thread-name arms (+ i 1))))))
+
+;; expected_threads is a non-empty array of distinct positive integers.
+(def- thread-list-from ((v (vec any)) (i i64) (seen (map any bool))) -> bool
+  (or (= i (len v))
+      (let ((n (at v i)))
+        (and (sane-count n) (not (has seen n))
+             (thread-list-from v (+ i 1) (map-put seen n t))))))
+
+;; A workload may repeat the root declaration but never contradict it.
+(def- expected-problem ((w (map str any)) (root (map str any))) -> str
+  (let ((v (if (has w "expected_threads") (get w "expected_threads") (get root "expected_threads"))))
+    (cond ((not (or (has w "expected_threads") (has root "expected_threads"))) "")
+          ((and (has w "expected_threads") (has root "expected_threads")
+                (not (equal v (get root "expected_threads")))) "conflicting expected_threads")
+          ((not (and (vecp v) (> (len v) 0) (thread-list-from v 0 (map))))
+           "expected_threads must be an array of distinct positive integers")
+          (t ""))))
+
+;; A single uncorroborated arm is not evidence of parity.
+(def- armed-problem ((w (map str any)) (root (map str any))) -> str
+  (let ((arms (get w "arms"))
+        (want (if (has w "expected_threads") (get w "expected_threads") (get root "expected_threads"))))
+    (cond ((or (has w "min") (has w "med") (has w "p50") (has w "p95"))
+           "contradictory record: timings beside arms")
+          ((not (and (vecp arms) (>= (len arms) 2))) "expected at least two arms")
+          (t (first-problem
+               (expected-problem w root)
+               (arms-problem w root arms want (or (not (null want)) (any-thread-name arms 0))
+                             0 (map) (map)))))))
+
+;; A flat record must pair its own value with its own expected digest.
+(def- flat-problem ((w (map str any)) (root (map str any))) -> str
+  (first-problem
+    (if (or (has w "expected_threads") (has root "expected_threads"))
+      "expected_threads requires arms" "")
+    (measured-problem w)
+    (references-problem root w)
+    (if (and (or (not (has w "checksum")) (has w "expected_checksum"))
+             (or (not (or (has w "sha256") (has w "output_sha256")))
+                 (has w "expected_sha256") (has w "expected_output_sha256")))
+      ""
+      "flat record lacks a paired expected_checksum or expected_sha256")))
+
+;; Dispatch one workload by shape.
+(def- workload-problem ((w (map str any)) (root (map str any))) -> str
+  (first-problem
+    (level-problem w root "workload")
+    (if (has w "arms") (armed-problem w root) (flat-problem w root))))
+
+;; Check the entire suite, naming each workload once and only once.
+(def- workloads-problem ((ws (vec any)) (root (map str any)) (i i64) (names (map str bool))) -> str
+  (if (= i (len ws)) ""
+    (let ((w (at ws i)))
+      (if (not (mapp w)) "workload is not an object"
+        (let* ((name (ident w "name" "workload"))
+               (why (cond ((equal name "") "workload name missing, blank or conflicting")
+                          ((has names name) (cat "duplicate workload name: " name))
+                          ((has w "workloads") "contradictory record: nested workloads")
+                          (t (let ((bad (workload-problem w root)))
+                               (if (equal bad "") "" (cat "workload " name ": " bad)))))))
+          (if (equal why "") (workloads-problem ws root (+ i 1) (map-put names name t)) why))))))
+
+;; A suite is either workloads[] or one workload at the root, never both.
+(def- suite-problem ((m (map str any))) -> str
+  (if (has m "workloads")
+    (let ((ws (get m "workloads")))
+      (cond ((or (has m "arms") (has m "min") (has m "med") (has m "p50") (has m "p95"))
+             "contradictory record: workloads beside arms or timings")
+            ((not (and (vecp ws) (> (len ws) 0))) "expected a non-empty workloads array")
+            (t (first-problem (expected-problem m m) (workloads-problem ws m 0 (map))))))
+    (workload-problem m m)))
+
+;; Return the first failed requirement for a decoded document.
+(def- problem ((m any)) -> str
+  (cond ((not (mapp m)) "expected JSON object")
+        ((not (equal (get m "arch") "aarch64")) "expected arch=aarch64")
+        ((not (and (has m "qemu") (sj/json-false-p (get m "qemu")))) "expected qemu=false")
+        ((and (s/blank-p (sj/jget-str m "cpu" "")) (s/blank-p (sj/jget-str m "hardware" "")))
+         "missing cpu or hardware model")
+        ((not (hex-id (get m "commit_sha") 40)) "expected 40 lowercase hex digits in commit_sha")
+        ((not (or (has m "skips") (has m "skipped"))) "missing skips or skipped")
+        (t (first-problem (level-problem m m "root") (suite-problem m)))))
+
+;; decode returns (ok . value) or (err . message); both tags are truthy.
+(def- check-json ((text str)) -> str
+  (let ((decoded (sj/decode text)))
+    (if (eq (car decoded) 'ok)
+      (problem (cdr decoded))
+      (cat "invalid JSON: " (str (cdr decoded))))))
+
+;; Alien's (map ...) builds a hash map, so walk the fixtures explicitly.
+(def- all-rejected ((docs (list str))) -> bool
+  (or (null docs)
+      (and (not (equal (check-json (car docs)) "")) (all-rejected (cdr docs)))))
+
+;; Exercise later-arm failures as well as root metadata and placeholder values.
+(def- self-test () -> i64 !io
+  (let* ((doc "{\"arch\":\"aarch64\",\"qemu\":false,\"hardware\":\"M4\",\"skips\":[],\"commit_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"arms\":[{\"arm\":\"alien\",\"min\":1,\"med\":2,\"checksum\":42},{\"arm\":\"c\",\"min\":1,\"med\":3,\"checksum\":42}]}")
+         (bad (list (s/replace-all doc "\"qemu\":false," "") (s/replace-all doc "false" "true")
+                    (s/replace-all doc "aarch64" "arm64") (s/replace-all doc "abcdef" "")
+                    (s/replace-all doc "[]" "1") (s/replace-all doc "\"min\":1," "")
+                    (s/replace-all doc "\"med\":3" "\"med\":0.5") (s/replace-all doc "\"min\":1" "\"min\":0")
+                    (s/replace-all doc "42" "\"n/a\"") (s/replace-all doc "42}]" "43}]")
+                    (s/replace-all doc "\"c\"" "\"alien\"") "{")))
+    (if (and (equal (check-json doc) "") (all-rejected bad))
+      (progn (print "[PASS] validator fixtures") 0)
+      (progn (print "[FAIL] validator fixtures") 1))))
+
+;; An unreadable path is a failure of that file, not of the whole run.
+(def- file-problem ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (eq (at r 0) 'ok) (check-json (at r 1)) "cannot read file")))
+
+;; Report every file; remember any failure in the exit status.
+(def- validate ((paths (list str)) (status i64)) -> i64 (!io !fs-ro !try)
+  (if (null paths) status
+    (let* ((path (car paths)) (why (file-problem path)))
+      (print (if (equal why "") (cat "[PASS] " path) (cat "[FAIL] " path ": " why)))
+      (validate (cdr paths) (if (equal why "") status 1)))))
+
+;; Make the result usable as an exit-status gate, not a printed return value.
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let ((paths (cdr (sys-argv))))
+    (cond ((null paths) (print "usage: validate_results_a64.aln FILE... | --self-test") 2)
+          ((equal paths '("--self-test")) (self-test))
+          (t (validate paths 0)))))
