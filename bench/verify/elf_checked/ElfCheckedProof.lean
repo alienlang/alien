@@ -1045,7 +1045,14 @@ theorem elf64_validate_of_shdr_fail (buf : List Int) (pos n flags maxP maxS sh_r
   dsimp only
   simp only [hbe, het, hee, hpo, hso, hpn, hsn, hm1, hsh,
              show Not (elf_checked_get_i64_typed m1 0 < 0) by omega, hsh_neg, reduceIte]
-  exact (elf64_meta_fail_clears_all_slots m1 sh_rc hm1_len).2.1
+  -- `elf64-meta-rc` is unfolded here, so a change to it fails this theorem itself
+  have h := elf64_meta_fail_clears_all_slots m1 sh_rc hm1_len
+  unfold elf_checked_elf64_meta_rc_typed
+  simp only [show Not (aI64VecLenTyped (elf_checked_meta_fail_typed m1 sh_rc) < 14) by omega, reduceDIte,
+    elf_checked_get_i64_typed, show (decide ((0 : Int) >= 0) && decide ((0 : Int) <
+      aI64VecLenTyped (elf_checked_meta_fail_typed m1 sh_rc))) = true by
+        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega]
+  exact h.2.2.1
 
 /-- Fast corollary: when header, PHDR (`m1[0] >= 0`, `len >= 14`), and SHDR (`= 0`) all succeed,
     `elf64-validate` returns `n`. -/
@@ -1097,7 +1104,7 @@ theorem elf64_validate_of_all_ok (buf : List Int) (pos n flags maxP maxS : Int)
   unfold elf_checked_meta_write_lo_typed
   simp only [show Not (aI64VecLenTyped m1 < 14) by omega, reduceDIte]
   repeat (rw [put_i64_ref_ne _ _ 0 _ (by omega) (by omega)])
-  exact put_i64_ref_same m1 0 n (by omega) (by omega)
+  rw [put_i64_ref_same m1 0 n (by omega) (by omega)]
 
 /-- Concrete witness (-1): OOB span, invalid flags (`-1`, `32`), and bad caps (`max_phdrs < 0`,
     `max_shdrs > 65535`) are rejected end-to-end with `-1`. -/
@@ -2117,10 +2124,21 @@ theorem elf64_kernel_valid_ehdr (buf : List Int) (pos n : Int)
   have h7 := hf32.2.2.2.2.2.2.1
   have h8 := hf32.2.2.2.2.2.2.2.1
   have h9 := hf32.2.2.2.2.2.2.2.2.1
-  have h10 := hf32.2.2.2.2.2.2.2.2.2.1
-  have h11 := hf32.2.2.2.2.2.2.2.2.2.2.1
-  have h12 := hf32.2.2.2.2.2.2.2.2.2.2.2
   clear hf32
+  -- `kimg-ehdr-rc` is also unfolded here (flags and table bounds), so a change to it fails this theorem itself
+  have h := hehdr
+  unfold elf_checked_kimg_ehdr_rc_typed at h
+  dsimp only at h
+  replace h := (kdite_ok (by decide) h).2
+  replace h := (kdite_ok (by decide) h).2
+  replace h := (kdite_ok (by decide) h).2
+  have c5 := (kdite_ok (by decide) h).1
+  simp only [Bool.not_eq_true', decide_eq_false_iff_not, Decidable.not_not, Bool.or_eq_true,
+    decide_eq_true_eq, not_or, Int.not_lt, Int.not_le, Bool.not_eq_false', Bool.not_eq_true] at c5
+  have h10 : elf_checked_read_u32_typed buf (pos + 36) false = 0 := by omega
+  have h11 : 64 <= elf_checked_read_u32_typed buf (pos + 32) false := by omega
+  have h12 : elf_checked_read_u32_typed buf (pos + 32) false +
+      elf_checked_read_u16_typed buf (pos + 56) false * 56 <= n := by omega
   simp only [elf_checked_check_span_typed, Bool.and_eq_true, decide_eq_true_eq] at hspan
   unfold kMach kPhnum kBase
   exact .intro hret (.intro (by omega) (.intro h1 (.intro (by omega) (.intro h2 (.intro h3 (.intro h4 (.intro h5
@@ -2130,21 +2148,38 @@ theorem elf64_kernel_valid_ehdr (buf : List Int) (pos n : Int)
 theorem elf64_kernel_load_filesz_le_memsz (buf : List Int) (pos n i : Int)
     (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
     1 <= kFld buf (kBase buf pos) i 40 /\ kFld buf (kBase buf pos) i 32 <= kFld buf (kBase buf pos) i 40 := by
-  have hf33 := kimg_load_file_facts buf pos n i hacc hl
-  have h1 := hf33.1
-  have h2 := hf33.2.1
-  clear hf33
-  exact .intro h1 h2
+  -- `kimg-load-file-rc` is unfolded here, so a change to it fails this theorem itself
+  have h := (kimg_load_rcs buf pos n i hacc hl).1
+  unfold elf_checked_kimg_load_file_rc_typed at h
+  have c6 := (kdite_ok (by decide) h).1
+  have c6a := (kor_false c6).1
+  have hle := (kimg_le_spec _ _ _ _ (kimg_u32_limb buf (kBase buf pos) i 32) (kimg_u32_limb buf (kBase buf pos) i 40)).1
+    (kbang_false (kor_false c6).2)
+  have hml := kimg_u32_limb buf (kBase buf pos) i 40
+  have hmh := kimg_u32_limb buf (kBase buf pos) i 44
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at c6a
+  simp only [kFld, show (40 : Int) + 4 = 44 by rfl, show (32 : Int) + 4 = 36 by rfl]
+  unfold kU64 at hle |-; unfold kLimb at hml hmh
+  refine .intro ?_ hle
+  by_cases hm0 : elf_checked_kimg_u32_typed buf (kBase buf pos) i 44 = 0
+  . have : Not (elf_checked_kimg_u32_typed buf (kBase buf pos) i 40 = 0) := fun h0 => c6a (.intro hm0 h0)
+    omega
+  . omega
 
 /-- Every accepted PT_LOAD file range `[p_offset, p_offset + p_filesz)` lies inside the image with no wrap. -/
 theorem elf64_kernel_load_file_range (buf : List Int) (pos n i : Int)
     (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
     0 <= kFld buf (kBase buf pos) i 8 /\ 0 <= kFld buf (kBase buf pos) i 32 /\
     kFld buf (kBase buf pos) i 8 + kFld buf (kBase buf pos) i 32 <= n := by
-  have hf34 := kimg_load_file_facts buf pos n i hacc hl
-  have h3 := hf34.2.2.1
-  clear hf34
-  exact .intro (kfld_range _ _ _ _).1 (.intro (kfld_range _ _ _ _).1 h3)
+  -- `kimg-load-file-rc` is unfolded here, so a change to it fails this theorem itself
+  have h := (kimg_load_rcs buf pos n i hacc hl).1
+  unfold elf_checked_kimg_load_file_rc_typed at h
+  replace h := (kdite_ok (by decide) h).2
+  have c7 := (kdite_ok (by decide) h).1
+  have hfile := (kimg_file_in_spec n _ _ _ _).1 (kbang_not c7)
+  refine .intro (kfld_range _ _ _ _).1 (.intro (kfld_range _ _ _ _).1 ?_)
+  simp only [kFld, show (8 : Int) + 4 = 12 by rfl, show (32 : Int) + 4 = 36 by rfl]
+  exact hfile
 
 /-- Loader alignment: `p_align` is a power of 2 in `[4096, 2^32)`, `p_offset % p_align = p_vaddr % p_align`
     (System V gABI), `p_paddr % 4096 = p_vaddr % 4096` (equal VA and PA page offsets on 4 KiB MMUs), and
@@ -2157,14 +2192,44 @@ theorem elf64_kernel_load_granule_alignment (buf : List Int) (pos n i : Int)
     kFld buf base i 8 % kFld buf base i 48 = kFld buf base i 16 % kFld buf base i 48 /\
     kFld buf base i 24 % 4096 = kFld buf base i 16 % 4096 /\
     kFld buf base i 8 % 4096 = kFld buf base i 16 % 4096 := by
-  have hf35 := kimg_load_file_facts buf pos n i hacc hl
-  have h4 := hf35.2.2.2.1
-  have h5 := hf35.2.2.2.2.1
-  have hkx := hf35.2.2.2.2.2.1
-  have hoa := hf35.2.2.2.2.2.2.1
-  have hpv := hf35.2.2.2.2.2.2.2.1
-  have h7 := hf35.2.2.2.2.2.2.2.2.1
-  clear hf35
+  -- `kimg-load-file-rc` is unfolded here, so a change to it fails this theorem itself
+  have h := (kimg_load_rcs buf pos n i hacc hl).1
+  unfold elf_checked_kimg_load_file_rc_typed at h
+  replace h := (kdite_ok (by decide) h).2
+  replace h := (kdite_ok (by decide) h).2
+  have c8 := (kdite_ok (by decide) h).1
+  have c8a := (kor_false c8).1
+  replace c8 := (kor_false c8).2
+  have c8b := (kor_false' c8).1
+  replace c8 := (kor_false' c8).2
+  have c8c := (kor_false' c8).1
+  replace c8 := (kor_false' c8).2
+  have hoa := kbang_not (kor_false' c8).1
+  have hpv := kbang_false (kor_false' c8).2
+  have hpow := (elf64_pow2_iff_exact_pow2 _).1 (kbang_not c8c)
+  simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not, Decidable.not_not,
+    alien_fmod_pos_eq _ 4096 (by omega)] at c8a c8b hpv
+  have h5 : 4096 <= elf_checked_kimg_u32_typed buf (kBase buf pos) i 48 := by omega
+  have h4 := c8a
+  have ha0 : 0 <= elf_checked_kimg_u32_typed buf (kBase buf pos) i 48 := by omega
+  simp only [decide_eq_true_eq, alien_fmod_pos_eq _ _ ha0] at hoa
+  have hkx : exists k : Nat, 12 <= k /\ k <= 31 /\ elf_checked_kimg_u32_typed buf (kBase buf pos) i 48 = 2 ^ k := by
+    cases hpow with
+    | intro k hk =>
+      have hl48 := kimg_u32_limb buf (kBase buf pos) i 48
+      unfold kLimb at hl48
+      have hr := kimg_pow2_align_range k (by omega) (by omega)
+      exact .intro k (.intro hr.1 (.intro hr.2.1 hk.2))
+  have h7 : elf_checked_kimg_u32_typed buf (kBase buf pos) i 8 % 4096 =
+      elf_checked_kimg_u32_typed buf (kBase buf pos) i 16 % 4096 := by
+    cases hkx with
+    | intro k hk =>
+      have hd := (kimg_pow2_align_range k (by omega) (by
+        have hl48 := kimg_u32_limb buf (kBase buf pos) i 48
+        unfold kLimb at hl48; omega)).2.2
+      rw [<- hk.2.2] at hd
+      rw [<- Int.emod_emod_of_dvd (elf_checked_kimg_u32_typed buf (kBase buf pos) i 8) hd,
+        <- Int.emod_emod_of_dvd (elf_checked_kimg_u32_typed buf (kBase buf pos) i 16) hd, hoa]
   dsimp only
   have hl48 := kimg_u32_limb buf (kBase buf pos) i 48
   have hl8 := kimg_u32_limb buf (kBase buf pos) i 8
@@ -2188,11 +2253,19 @@ theorem elf64_kernel_load_wx (buf : List Int) (pos n i : Int)
     (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
     let pf := elf_checked_kimg_u32_typed buf (kBase buf pos) i 4
     0 <= pf /\ pf <= 7 /\ Not (pf / 2 % 2 = 1 /\ pf % 2 = 1) := by
-  have hf37 := kimg_load_file_facts buf pos n i hacc hl
-  have h8 := hf37.2.2.2.2.2.2.2.2.2.1
-  have h9 := hf37.2.2.2.2.2.2.2.2.2.2
-  clear hf37
-  exact .intro (kimg_u32_limb _ _ _ _).1 (.intro h8 h9)
+  -- `kimg-load-file-rc` is unfolded here, so a change to it fails this theorem itself
+  have h := (kimg_load_rcs buf pos n i hacc hl).1
+  unfold elf_checked_kimg_load_file_rc_typed at h
+  replace h := (kdite_ok (by decide) h).2
+  replace h := (kdite_ok (by decide) h).2
+  replace h := (kdite_ok (by decide) h).2
+  have c9 := (kdite_ok (by decide) h).1
+  have c9a := (kor_false c9).1
+  have c9c := kand_false (kor_false c9).2
+  rw [kimg_bit1_spec, kimg_bit2_spec] at c9c
+  simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at c9a c9c
+  refine .intro (kimg_u32_limb _ _ _ _).1 (.intro (by omega) ?_)
+  intro hwx; exact absurd hwx.2 (by simpa using c9c hwx.1)
 
 private theorem kimg_load_span_facts (buf : List Int) (pos n i : Int)
     (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
@@ -2227,14 +2300,20 @@ theorem elf64_kernel_load_rounded_spans_no_wrap (buf : List Int) (pos n i : Int)
     ((v + m - 1) / 4096 + 1) * 4096 <= 18446744073709551616 /\
     p / 4096 * 4096 <= p /\ p + m <= ((p + m - 1) / 4096 + 1) * 4096 /\
     ((p + m - 1) / 4096 + 1) * 4096 <= 18446744073709551616 := by
-  have hf39 := kimg_load_span_facts buf pos n i hacc hl
-  have h1 := hf39.1
-  have h3 := hf39.2.2.1
-  clear hf39
+  -- `kimg-load-span-rc` is unfolded here, so a change to it fails this theorem itself
+  have hs := (kimg_load_rcs buf pos n i hacc hl).2
+  have hsp := kimg_seg_pages buf (kBase buf pos) i
+  rw [hsp.1, hsp.2.1, hsp.2.2.1, hsp.2.2.2] at hs
+  unfold elf_checked_kimg_load_span_rc_typed at hs
+  have c10 := (kdite_ok (by decide) hs).1
+  replace hs := (kdite_ok (by decide) hs).2
+  replace hs := (kdite_ok (by decide) hs).2
+  have c12 := (kdite_ok (by decide) hs).1
+  simp only [elf_checked_kimg_max_page_typed] at c10 c12
   have hm := (elf64_kernel_load_filesz_le_memsz buf pos n i hacc hl).1
   have hv := kfld_range buf (kBase buf pos) i 16
   have hp := kfld_range buf (kBase buf pos) i 24
-  dsimp only at h1 h3 |-
+  dsimp only
   omega
 
 /-- The page-rounded VA span lies in one canonical 48-bit half without crossing the hole
@@ -2275,11 +2354,23 @@ theorem elf64_kernel_load_low_pa (buf : List Int) (pos n i : Int)
     4096 <= p / 4096 * 4096 /\
     (kMach buf pos = 62 -> ((p + m - 1) / 4096 + 1) * 4096 <= 140737488355328) /\
     (kMach buf pos = 183 -> ((p + m - 1) / 4096 + 1) * 4096 <= 281474976710656) := by
-  have hf41 := kimg_load_span_facts buf pos n i hacc hl
-  have h4 := hf41.2.2.2.1
-  have h5 := hf41.2.2.2.2
-  clear hf41
-  dsimp only at h4 h5 |-
+  -- `kimg-load-span-rc` is unfolded here, so a change to it fails this theorem itself
+  have hs := (kimg_load_rcs buf pos n i hacc hl).2
+  have hsp := kimg_seg_pages buf (kBase buf pos) i
+  rw [hsp.1, hsp.2.1, hsp.2.2.1, hsp.2.2.2] at hs
+  unfold elf_checked_kimg_load_span_rc_typed at hs
+  have c10 := (kdite_ok (by decide) hs).1
+  replace hs := (kdite_ok (by decide) hs).2
+  replace hs := (kdite_ok (by decide) hs).2
+  have c12 := (kdite_ok (by decide) hs).1
+  replace hs := (kdite_ok (by decide) hs).2
+  have c13 := (kdite_ok (by decide) hs).1
+  have h45 : 1 <= kFld buf (kBase buf pos) i 24 / 4096 /\
+      (kFld buf (kBase buf pos) i 24 + kFld buf (kBase buf pos) i 40 - 1) / 4096 <=
+        elf_checked_kimg_low_max_page_typed (kMach buf pos) := by simpa using c13
+  have h4 := h45.1
+  have h5 := h45.2
+  dsimp only
   refine .intro (by omega) (.intro ?_ ?_)
   . intro hmach
     simp only [elf_checked_kimg_low_max_page_typed, hmach, reduceDIte] at h5; omega
@@ -2287,7 +2378,7 @@ theorem elf64_kernel_load_low_pa (buf : List Int) (pos n i : Int)
     simp only [elf_checked_kimg_low_max_page_typed, hmach, reduceDIte,
       show Not ((183 : Int) = 62) by decide] at h5; omega
 
-private theorem kimg_pair_facts (buf : List Int) (pos n i j : Int)
+private theorem kimg_pair_rc0 (buf : List Int) (pos n i j : Int)
     (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0)
     (hi : kLoad buf pos i) (hj : kLoad buf pos j) (hij : i < j) :
     let base := kBase buf pos
@@ -2297,8 +2388,8 @@ private theorem kimg_pair_facts (buf : List Int) (pos n i j : Int)
     let vj := kFld buf base j 16
     let pj := kFld buf base j 24
     let mj := kFld buf base j 40
-    ((vi + mi - 1) / 4096 < vj / 4096 \/ (vj + mj - 1) / 4096 < vi / 4096) /\
-    ((pi + mi - 1) / 4096 < pj / 4096 \/ (pj + mj - 1) / 4096 < pi / 4096) := by
+    elf_checked_kimg_pair_rc_typed (vi / 4096) ((vi + mi - 1) / 4096) (pi / 4096) ((pi + mi - 1) / 4096)
+      (vj / 4096) ((vj + mj - 1) / 4096) (pj / 4096) ((pj + mj - 1) / 4096) = 0 := by
   have hf42 := hj
   have hj0 := hf42.1
   have hj1 := hf42.2.1
@@ -2326,7 +2417,7 @@ private theorem kimg_pair_facts (buf : List Int) (pos n i j : Int)
   have b4 := hf46.2.2.2
   clear hf46
   rw [a1, a2, a3, a4, b1, b2, b3, b4] at hp
-  exact kimg_pair_rc_sound _ _ _ _ _ _ _ _ hp
+  exact hp
 
 /-- Distinct accepted PT_LOAD segments never share a 4 KiB virtual page. -/
 theorem elf64_kernel_va_page_disjoint (buf : List Int) (pos n i j : Int)
@@ -2336,10 +2427,22 @@ theorem elf64_kernel_va_page_disjoint (buf : List Int) (pos n i j : Int)
     forall a b : Int, kFld buf base i 16 <= a -> a < kFld buf base i 16 + kFld buf base i 40 ->
       kFld buf base j 16 <= b -> b < kFld buf base j 16 + kFld buf base j 40 -> Ne (a / 4096) (b / 4096) := by
   dsimp only; intro a b ha1 ha2 hb1 hb2
-  rcases Int.lt_or_gt_of_ne hij with hlt | hgt
-  . have h := (kimg_pair_facts buf pos n i j hacc hi hj hlt).1
+  -- `kimg-pair-rc` is unfolded here, so a change to it fails this theorem itself
+  have key : forall i j : Int, kLoad buf pos i -> kLoad buf pos j -> i < j ->
+      (kFld buf (kBase buf pos) i 16 + kFld buf (kBase buf pos) i 40 - 1) / 4096 <
+        kFld buf (kBase buf pos) j 16 / 4096 \/
+      (kFld buf (kBase buf pos) j 16 + kFld buf (kBase buf pos) j 40 - 1) / 4096 <
+        kFld buf (kBase buf pos) i 16 / 4096 := by
+    intro i j hi hj hlt
+    have h := kimg_pair_rc0 buf pos n i j hacc hi hj hlt
+    unfold elf_checked_kimg_pair_rc_typed at h
+    have c := (kdite_ok (by decide) h).1
+    simp only [Bool.and_eq_true, decide_eq_true_eq, not_and, Int.not_le] at c
     omega
-  . have h := (kimg_pair_facts buf pos n j i hacc hj hi hgt).1
+  rcases Int.lt_or_gt_of_ne hij with hlt | hgt
+  . have h := key i j hi hj hlt
+    omega
+  . have h := key j i hj hi hgt
     omega
 
 /-- Distinct accepted PT_LOAD segments never share a 4 KiB physical (`p_paddr`) page. -/
@@ -2350,10 +2453,23 @@ theorem elf64_kernel_pa_page_disjoint (buf : List Int) (pos n i j : Int)
     forall a b : Int, kFld buf base i 24 <= a -> a < kFld buf base i 24 + kFld buf base i 40 ->
       kFld buf base j 24 <= b -> b < kFld buf base j 24 + kFld buf base j 40 -> Ne (a / 4096) (b / 4096) := by
   dsimp only; intro a b ha1 ha2 hb1 hb2
-  rcases Int.lt_or_gt_of_ne hij with hlt | hgt
-  . have h := (kimg_pair_facts buf pos n i j hacc hi hj hlt).2
+  -- `kimg-pair-rc` is unfolded here, so a change to it fails this theorem itself
+  have key : forall i j : Int, kLoad buf pos i -> kLoad buf pos j -> i < j ->
+      (kFld buf (kBase buf pos) i 24 + kFld buf (kBase buf pos) i 40 - 1) / 4096 <
+        kFld buf (kBase buf pos) j 24 / 4096 \/
+      (kFld buf (kBase buf pos) j 24 + kFld buf (kBase buf pos) j 40 - 1) / 4096 <
+        kFld buf (kBase buf pos) i 24 / 4096 := by
+    intro i j hi hj hlt
+    have h := kimg_pair_rc0 buf pos n i j hacc hi hj hlt
+    unfold elf_checked_kimg_pair_rc_typed at h
+    replace h := (kdite_ok (by decide) h).2
+    have c := (kdite_ok (by decide) h).1
+    simp only [Bool.and_eq_true, decide_eq_true_eq, not_and, Int.not_le] at c
     omega
-  . have h := (kimg_pair_facts buf pos n j i hacc hj hi hgt).2
+  rcases Int.lt_or_gt_of_ne hij with hlt | hgt
+  . have h := key i j hi hj hlt
+    omega
+  . have h := key j i hj hi hgt
     omega
 
 /-- Virtual-page W^X: an executable and a writable PT_LOAD are distinct and share no 4 KiB page. -/
@@ -2368,7 +2484,25 @@ theorem elf64_kernel_wx_no_shared_page (buf : List Int) (pos n i j : Int)
   have hne : Ne i j := by
     intro e; subst e
     exact (elf64_kernel_load_wx buf pos n i hacc hi).2.2 (.intro hw hx)
-  exact .intro hne (elf64_kernel_va_page_disjoint buf pos n i j hacc hi hj hne)
+  -- `kimg-pair-rc` is unfolded here, so a change to it fails this theorem itself
+  have key : forall i j : Int, kLoad buf pos i -> kLoad buf pos j -> i < j ->
+      (kFld buf (kBase buf pos) i 16 + kFld buf (kBase buf pos) i 40 - 1) / 4096 <
+        kFld buf (kBase buf pos) j 16 / 4096 \/
+      (kFld buf (kBase buf pos) j 16 + kFld buf (kBase buf pos) j 40 - 1) / 4096 <
+        kFld buf (kBase buf pos) i 16 / 4096 := by
+    intro i j hi hj hlt
+    have h := kimg_pair_rc0 buf pos n i j hacc hi hj hlt
+    unfold elf_checked_kimg_pair_rc_typed at h
+    have c := (kdite_ok (by decide) h).1
+    simp only [Bool.and_eq_true, decide_eq_true_eq, not_and, Int.not_le] at c
+    omega
+  refine .intro hne ?_
+  intro a b ha1 ha2 hb1 hb2
+  rcases Int.lt_or_gt_of_ne hne with hlt | hgt
+  . have h := key i j hi hj hlt
+    omega
+  . have h := key j i hj hi hgt
+    omega
 
 /-- File-backed `PF_R|PF_X` entry: `e_entry` lies in `[p_vaddr, p_vaddr + p_filesz)` of a PT_LOAD whose
     `p_flags` is exactly `5` (`PF_R|PF_X`, never `PF_W`, never execute-only `PF_X`). -/

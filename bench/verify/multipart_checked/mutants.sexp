@@ -180,4 +180,12 @@
     ("M92_delim_lws_err_m8" "finish_delim_line_rejects_over_64_lws" "((> (- p after) 64) -5)" "((> (- p after) 64) -8)")
     ("M93_enc_part_dst_cap_err_m13" "mp_encode_part_undersized_dst_rejects_neg14"
       "((or (< sz 0) (< dst-len 0) (< dst-off 0)\n                  (> dst-off dst-len) (> sz (- dst-len dst-off)))\n              -14)"
-      "((or (< sz 0) (< dst-len 0) (< dst-off 0)\n                  (> dst-off dst-len) (> sz (- dst-len dst-off)))\n              -13)"))))
+      "((or (< sz 0) (< dst-len 0) (< dst-off 0)\n                  (> dst-off dst-len) (> sz (- dst-len dst-off)))\n              -13)")
+    ("M94_fn_loop_allows_colon" "mp_filename_safe_rejects_bad_byte"
+      "((or (ascii-ctl? b) (= b 34) (= b 47) (= b 58) (= b 92)) nil)"
+      "((or (ascii-ctl? b) (= b 34) (= b 47) (= b 92)) nil)")
+    ("M95_fn_loop_forgets_prev_dot" "mp_filename_safe_rejects_dot_and_dotdot"
+      "((= b 46) (if prev-dot nil (filename-safe-loop buf (+ i 1) end t (- rem 1))))"
+      "((= b 46) (if prev-dot nil (filename-safe-loop buf (+ i 1) end nil (- rem 1))))")
+    ("M96_cte_before_cd_as_unknown" "parse_one_hdr_cte_smuggling_impossible"
+      "(3 (set-hdr-rc out base -13))" "(3 (set-hdr-rc out base (if seen-cd -13 -1)))"))))

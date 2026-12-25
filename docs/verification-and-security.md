@@ -800,7 +800,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**433** Lean 4 proof files prove **17,310 public / 24,278 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,310 public / 24,276 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -2351,12 +2351,12 @@ the approved recovery process.
   - **Directory / Files:** [`bench/verify/multipart_checked/`](../bench/verify/multipart_checked/) (`MultipartCheckedExtracted`, `MultipartCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 57
-  - **Total Theorems:** 69
+  - **Total Theorems:** 68
   - **Make Target / Notes:** `make verify-multipart-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 110 production roots from
     [`lib/multipart_checked.aln`](../lib/multipart_checked.aln) via
     [`check-lean-extraction.aln --suite multipart-checked`](../bench/verify/check-lean-extraction.aln),
-    Init-only Lean 4.36.0 proofs (34 public / 46 total in `MultipartCheckedProof.lean` plus 12 extracted
+    Init-only Lean 4.36.0 proofs (34 public / 45 total in `MultipartCheckedProof.lean` plus 12 extracted
     `*_spec` and 11 `*_aval_bridge` theorems in `MultipartCheckedExtracted.lean`). **Universal theorems:** strict `flags` `0..15`
     characterization, RFC 2046 `bcharsnospace`/`bchars` byte-class characterization, boundary `1..70` length
     bounds & all-`bchar` validity, `meta-fail` stale-slot clearing and bad-flags hygiene, filename
@@ -2497,12 +2497,12 @@ the approved recovery process.
   - **Directory / Files:** [`bench/verify/png_checked/`](../bench/verify/png_checked/) (`PngCheckedExtracted`, `PngCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 30
-  - **Total Theorems:** 46
+  - **Total Theorems:** 45
   - **Make Target / Notes:** `make verify-png-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 53 typed production roots from
     [`lib/png_checked.aln`](../lib/png_checked.aln) via
     [`check-lean-extraction.aln --suite png-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs with `0` `AValModel` and `0` `eval*_eq` (20 public / 36 total in `PngCheckedProof.lean`
+    4.36.0 proofs with `0` `AValModel` and `0` `eval*_eq` (20 public / 35 total in `PngCheckedProof.lean`
     plus 2 extracted `*_spec` termination theorems `png_checked_crc32_loop_spec` and
     `png_checked_scan_chunks_loop_spec` plus 8 `*_aval_bridge` theorems in `PngCheckedExtracted.lean`). **Universal theorems (19 + 2
     `*_spec`):** `flags` `0..31` bounds and CRC default-on/override policy
@@ -3078,7 +3078,7 @@ the approved recovery process.
     CD-DA/ISRC/index-point contents or rejecting trailing bytes after the track table); rejecting
     `sample_rate == 0` (`STREAMINFO`) and `frame_samples == 0` (`SEEKTABLE`) are strict audio-only policies
     beyond RFC 9639. 100% `#print axioms`-audited, plus 500,000-iteration decorrelated differential/property
-    fuzzing (`0` violations) and 100/100 target-pinned real-production semantic mutants KILLED across 22
+    fuzzing (`0` violations) and 101/101 target-pinned real-production semantic mutants KILLED across 23
     `FlacCheckedProof.lean` public theorems on Lean 4.36.0 via
     [`flac mutants`](../bench/verify/flac_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
@@ -4326,7 +4326,7 @@ the approved recovery process.
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **433**
   - **Public Theorems:** **17,310**
-  - **Total Theorems:** **24,278**
+  - **Total Theorems:** **24,276**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

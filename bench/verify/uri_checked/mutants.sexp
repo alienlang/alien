@@ -135,4 +135,35 @@
     ("U74_host_pct_allow" "uri_ambiguous_numeric_host_universal"
       "((>= (find-byte buf h-start h-end 37) 0) -8)" "((>= (find-byte buf h-start h-end 37) 0) 1)")
     ("U75_host_pct_only_strict" "uri_ambiguous_numeric_host_universal"
-      "((>= (find-byte buf h-start h-end 37) 0) -8)" "((and (flag-set? flags 2) (>= (find-byte buf h-start h-end 37) 0)) -8)"))))
+      "((>= (find-byte buf h-start h-end 37) 0) -8)" "((and (flag-set? flags 2) (>= (find-byte buf h-start h-end 37) 0)) -8)")
+    ("U76_into_dangerous_scheme_as_disallowed" "uri_dangerous_scheme_universal"
+      "((< sid 0) (meta-fail meta sid))" "((< sid 0) (meta-fail meta -13))")
+    ("U77_classify_javascript_last_byte" "uri_dangerous_scheme_prefix_impossibility"
+      "(= (ascii-lower (get-u8 buf (+ pos 9))) 116))" "(= (ascii-lower (get-u8 buf (+ pos 9))) 117))")
+    ("U78_classify_gopher_last_byte" "uri_dangerous_scheme_impossibility"
+      "(= (ascii-lower (get-u8 buf (+ pos 5))) 114))\n           -12)"
+      "(= (ascii-lower (get-u8 buf (+ pos 5))) 115))\n           -12)")
+    ("U79_userinfo_reject_code" "uri_userinfo_at_ssrf_universal"
+      "((and (>= at-pos 0) (flag-set? flags 1)) (meta-fail meta -6))"
+      "((and (>= at-pos 0) (flag-set? flags 1)) (meta-fail meta -7))")
+    ("U80_dot_segment_code" "uri_path_traversal_universal"
+      "((and (flag-set? flags 8) (path-seg-dot? buf s se)) -10)"
+      "((and (flag-set? flags 8) (path-seg-dot? buf s se)) -11)")
+    ("U81_web_scheme_without_authority" "uri_mandatory_authority_witnesses"
+      "((<= sid 5) (meta-fail meta -8))" "((and (<= sid 5) (> sid 2)) (meta-fail meta -8))")
+    ("U82_numeric_reg_name_allowed" "uri_ambiguous_host_witnesses"
+      "((= (scan-stop-loop buf h-start h-end 3 (- h-end h-start)) h-end) -8)"
+      "((= (scan-stop-loop buf h-start h-end 3 (- h-end h-start)) h-end) 1)")
+    ("U83_wrapper_cap_code" "uri_validate_into_sound"
+      "((> n max-uri-len) -15)\n      (t (uri-meta-rc" "((> n max-uri-len) -16)\n      (t (uri-meta-rc")
+    ("U84_empty_input_keeps_stale_meta" "uri_validate_into_reused_and_spans_universal"
+      "((= n 0) (meta-fail meta -2))" "((= n 0) meta)")
+    ("U85_fragment_start_off_by_one" "uri_validate_into_nonzero_offset_witnesses"
+      "(let* ((f-start (+ next 1))" "(let* ((f-start (+ next 2))")
+    ("U86_origin_size_path_unchecked_add" "uri_61bit_range_safety_universal"
+      "(s3 (add-bounded s2 path-len))" "(s3 (+ s2 path-len))")
+    ("U87_origin_bad_port_code" "uri_encode_origin_errors_exact"
+      "((< (uri-port-digits port) 0) -9)" "((< (uri-port-digits port) 0) -8)")
+    ("U88_ipv6_port_host_end" "uri_end_to_end_structural_validation"
+      "(validate-tail-into buf sid colon hp-start (+ cb 1) 3 pv a-end end flags meta)"
+      "(validate-tail-into buf sid colon hp-start (+ cb 2) 3 pv a-end end flags meta)"))))
