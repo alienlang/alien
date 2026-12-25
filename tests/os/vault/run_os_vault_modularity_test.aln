@@ -6,14 +6,16 @@
 ;;;   1. Every lib/os/vault_*.aln module obeys <= 2,000 LOC, --caps none --strict-types (pure modules),
 ;;;      and zero legacy lib/exp/ imports.
 ;;;   2. Transitive import closure of T0/T1/T1-Enc/T1-TLS/T1-UDP/Stage1 and cold standalone AlienBrowser
-;;;      (examples/alien_browser/browser_wasm_web.aln) links ZERO os.vault_* modules (0 B delta).
+;;;      (examples/alien_browser/browser_wasm_web.aln) links ZERO os.vault_* modules (0 B delta). The walk fails
+;;;      closed on any unresolved, unreadable, unparseable or undeclared module; scratch-tree self-tests prove it.
 ;;;   3. tests/crypto/crypto_footgun_audit.aln passes across all lib/os/vault_*.aln (CRYPTO_HITS = 0).
 ;;;   4. Zero edits in bench/verify/os/ or crypto-owned paths relative to origin/main (when vault diff).
 ;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 1.1, 2.2, 2.3, 9.
 
 (import sh :as sh)
 (import str :as s)
-(import os_test_util :only (has-mod-p))
+(import result :as res)
+(import devtools.lsp_util :only (module-rel-path-u))
 
 ;; Record check verdict in 2-slot box #(pass fail).
 (def- chk (b (ok bool) (lbl str)) -> (pair i64 i64) !io
@@ -23,49 +25,207 @@
       (print-err (cat "  [FAIL] " lbl))
       (cons (car b) (fx+ (cdr b) 1)))))
 
-;; Collect all (import <mod> ...) module names from an .aln source file.
-(def- extract-imports-loop ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines) acc
-    (let ((tln (s/trim (car lines))))
-      (if (s/starts-with tln "(import ")
-        (let* ((rest (s/trim (sub tln 8 (len tln))))
-               (sp (bytes-find-byte rest 0 32))
-               (rp (bytes-find-byte rest 0 41))
-               (end (cond ((and (fx>= sp 0) (or (fx< rp 0) (fx< sp rp))) sp)
-                          ((fx>= rp 0) rp)
-                          (t (len rest))))
-               (mn (sub rest 0 end)))
-          (extract-imports-loop (cdr lines) (cons mn acc)))
-        (extract-imports-loop (cdr lines) acc)))))
+;; The modules a source file declares, and the modules it imports.
+(struct Src (mods (list str)) (imps (list str)))
 
-;; Map module name (e.g. browser.web_engine_core or os.boot_codec) to relative lib/ file path.
-(def- mod-to-lib-path ((m str)) -> str
-  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+;; Name of the module that form f declares or imports; raises unless it is a symbol the compiler accepts as a name.
+(def- mod-name ((f any)) -> str
+  (let* ((m (cadr f)) (nm (if (symbolp m) (str m) "")))
+    (if (null (module-rel-path-u nm)) (error "malformed module name") nm)))
 
-;; Compute transitive closure of imported module names starting from worklist wl.
-(def- closure-bfs ((wl (list str)) (seen (list str))) -> (list str) (!fs-ro !try)
-  (if (null wl) seen
-    (let ((m (car wl)))
-      (if (has-mod-p m seen)
-        (closure-bfs (cdr wl) seen)
-        (let* ((p (mod-to-lib-path m))
-               (rd (xa-try (lambda () (read-file p))))
-               (imps (if (stringp rd) (extract-imports-loop (s/split-lines rd) nil) nil)))
-          (closure-bfs (append imps (cdr wl)) (cons m seen)))))))
+;; Collect the modules declared and imported by forms fs, which are top-level forms or (when top is nil) a module body.
+;; The compiler accepts an import only in those two places and a module only at top level, and the reader case-folds
+;; names, so no other position or spelling can link a module.
+(def- scan-forms ((fs (list any)) (top bool) (mods (list str)) (imps (list str))) -> Src
+  (if (null fs) (make-src mods imps)
+    (let* ((f (car fs)) (hd (if (pairp f) (car f) nil)))
+      (cond
+        ((eq hd 'import) (scan-forms (cdr fs) top mods (cons (mod-name f) imps)))
+        ((and (eq hd 'module) (not top)) (error "nested module"))
+        ((eq hd 'module)
+         (let ((m (scan-forms (cddr f) nil (cons (mod-name f) mods) imps)))
+           (scan-forms (cdr fs) t (src-mods m) (src-imps m))))
+        (t (scan-forms (cdr fs) top mods imps))))))
 
-;; True iff any module name in xs starts with "os.vault".
-(def- has-vault-mod-p ((xs (list str))) -> bool
+;; Scan source file p; raises naming p when it is missing, unreadable or does not parse.
+(def- scan-file ((p str)) -> Src (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () (scan-forms (parse-lisp (read-file p)) t nil nil))))
+    ((res/Ok sc) sc)
+    ((res/Err e) (error (cat "cannot scan " p ": " e)))))
+
+;; Path of the file rel in the first of dirs that has it, or "" when none does.
+(def- find-in ((rel (? str)) (dirs (list str))) -> str !fs-ro
+  (if (or (null rel) (null dirs)) ""
+    (let ((p (cat (car dirs) "/" rel)))
+      (if (sh/file-p p) p (find-in rel (cdr dirs))))))
+
+;; One audit's rule and search path: no file may declare a module named forb*, or have a path starting with fpath.
+(struct Rule (forb str) (fpath str) (dirs (list str)))
+
+;; Import chain from module m back to the entry (the empty name, which ends every chain), for diagnostics.
+(def- chain ((m str) (via (map str str)) (acc (list str))) -> str
+  (if (equal m "") (s/join-nonempty (reverse (cons "entry" acc)) " <- ")
+    (chain (get-or via m "") via (cons m acc))))
+
+;; Raise if any name in ms, all belonging to module where (reached through via), starts with forb.
+(def- refuse-forbidden ((ms (list str)) (forb str) (where str) (via (map str str))) -> nil
   (cond
-    ((null xs) nil)
-    ((s/starts-with (car xs) "os.vault") t)
-    (t (has-vault-mod-p (cdr xs)))))
+    ((null ms) nil)
+    ((s/starts-with (car ms) forb) (error (cat "forbidden module " (car ms) " in " (chain where via nil))))
+    (t (refuse-forbidden (cdr ms) forb where via))))
 
-;; Check one entry source file has 0 transitive os.vault_* imports.
-(def- check-zero-vault-entry (b (entry str) (label str)) -> (pair i64 i64) (!io !fs-ro !try)
-  (let* ((txt (read-file entry))
-         (imps (extract-imports-loop (s/split-lines txt) nil))
-         (cl (closure-bfs imps nil)))
-    (chk b (not (has-vault-mod-p cl)) (cat "0 B vault closure: " label " (" entry ")"))))
+;; Scan the file p of module where, reached through via, and raise if it breaks rule r.
+(def- scan-allowed ((p str) (r Rule) (where str) (via (map str str))) -> Src (!fs-ro !try)
+  (let ((sc (scan-file p)))
+    (refuse-forbidden (src-mods sc) (rule-forb r) where via)
+    (refuse-forbidden (list p) (rule-fpath r) where via)
+    sc))
+
+;; Names xs as a set.
+(def- set-of ((xs (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null xs) acc (set-of (cdr xs) (put acc (car xs) t))))
+
+;; Push one (module . importer) edge onto work per name in ms that decl does not satisfy.
+(def- push-edges ((ms (list str)) (from str) (decl (map str bool)) (work (list (pair str str))))
+  -> (list (pair str str))
+  (cond
+    ((null ms) work)
+    ((has decl (car ms)) (push-edges (cdr ms) from decl work))
+    (t (push-edges (cdr ms) from decl (cons (cons (car ms) from) work)))))
+
+;; Follow every edge once and scan each module once, mapping each to its first importer. Raises on a forbidden,
+;; unresolved or unreadable module, and on a file that does not declare the module it was imported as. As in the
+;; compiler, a module declared in a file satisfies that file's own imports.
+(def- walk ((work (list (pair str str))) (r Rule) (via (map str str))) -> (map str str) (!fs-ro !try)
+  (if (null work) via
+    (let ((m (car (car work))))
+      (if (has via m) (walk (cdr work) r via)
+        (let* ((via1 (put via m (cdr (car work))))
+               (p (find-in (module-rel-path-u m) (rule-dirs r)))
+               (_u (if (equal p "") (error (cat "unresolved import " (chain m via1 nil))) nil))
+               (sc (scan-allowed p r m via1))
+               (decl (set-of (src-mods sc) (map)))
+               (_d (if (has decl m) nil (error (cat p " does not declare module " m)))))
+          (walk (push-edges (src-imps sc) m decl (cdr work)) r via1))))))
+
+;; Full import closure of root/entry, resolved as the compiler does (entry directory, then root/lib): every reached
+;; module mapped to its first importer. Err when any part cannot be verified or belongs to the forbidden package forb*.
+(def- audit ((root str) (entry str) (forb str)) -> (res/Result (map str str) str) (!fs-ro !try)
+  (res/from-try
+    (xa-try
+      (lambda ()
+        (let* ((p (cat root "/" entry)) (lib (cat root "/lib"))
+               (r (make-rule forb (cat lib "/" (s/replace-all forb "." "/")) (list (sh/dirname p) lib)))
+               (sc (scan-allowed p r "" (map))))
+          (walk (push-edges (src-imps sc) "" (set-of (src-mods sc) (map)) nil) r (map)))))))
+
+;; Check that entry's closure is complete, non-empty and free of forb modules. Only an entry marked leaf may (and must)
+;; import nothing.
+(def- check-closure (b (label str) (entry str) (forb str) (leaf bool)) -> (pair i64 i64) (!io !fs-ro !try)
+  (let ((what (cat "0 B " forb "* closure: " label " (" entry "): ")))
+    (match (audit "." entry forb)
+      ((res/Err e) (chk b nil (cat what e)))
+      ((res/Ok via)
+       (let* ((n (len via)) (msg (cat what (str n) " visited")))
+         (print (cat "  " msg))
+         (chk b (if leaf (fx= n 0) (fx> n 0)) msg))))))
+
+;; True iff source file p imports exactly the modules in want; raises when p cannot be read.
+(def- imports-only-p ((p str) (want (list str))) -> bool (!fs-ro !try)
+  (equal (src-imps (scan-file p)) want))
+
+;; Library fixtures for the walker self-tests: (path source) under a scratch root.
+(def- fixture-files () -> (list (list str))
+  '(("lib/os/vault_x.aln" "(module os.vault_x)")
+    ("lib/leaf.aln" "(module leaf)")
+    ("lib/mid.aln" "(module mid (import leaf))")
+    ("lib/hop.aln" "(module hop\n  (import leaf) (import os.vault_x :as v))")
+    ("lib/far.aln" "(module far (import hop))")
+    ("lib/ring_a.aln" "(module ring_a (import ring_b))")
+    ("lib/ring_b.aln" "(module ring_b (import ring_a) (import leaf))")
+    ("lib/dangling.aln" "(module dangling (import absent))")
+    ("lib/torn.aln" "(module torn (import leaf)")
+    ("lib/blank.aln" "; no module here")
+    ("lib/os/vault_y.aln" "(module vault_y)")
+    ("lib/inner.aln" "(module inner (import inl)) (module inl)")
+    ("lib/trio.aln" "(module trio (import leaf) (import os.vault_x) (import inl)) (module inl)")
+    ("lib/host.aln" "(module host) (module os.vault_z) (module tail)")
+    ("lib/near.aln" "(module near)")
+    ("app/near.aln" "(module near (import os.vault_x))")))
+
+;; Walker self-test cases: (name entry-path entry-source expected-verdict), the verdict matched as a substring.
+(def- fixture-cases () -> (list (list str))
+  '(("clean 2-hop closure" "app/e.aln" "(import mid)" "clean: 2 visited")
+    ("import satisfied in the same file" "app/e.aln" "(import inl) (module inl)" "clean: 0 visited")
+    ("import satisfied in an imported file" "app/e.aln" "(import inner)" "clean: 1 visited")
+    ("cyclic closure" "app/e.aln" "(import ring_a)" "clean: 3 visited")
+    ("commented and quoted imports" "app/e.aln"
+     "; (import os.vault_x)\n(def s () \"(import os.vault_x)\")" "clean: 0 visited")
+    ("direct vault import" "app/e.aln" "(import leaf)\n(import os.vault_x)" "os.vault_x <- entry")
+    ("vault import after a module" "app/e.aln" "(module m)\n(import os.vault_x)" "os.vault_x <- entry")
+    ("multi-line vault import" "app/e.aln" "(import\n  os.vault_x\n  :as v)" "os.vault_x <- entry")
+    ("upper-case vault import" "app/e.aln" "(IMPORT OS.Vault_X)" "os.vault_x <- entry")
+    ("2-hop vault import" "app/e.aln" "(import hop)" "os.vault_x <- hop <- entry")
+    ("3-hop vault import" "app/e.aln" "(import far)" "os.vault_x <- hop <- far <- entry")
+    ("vault import between two others" "app/e.aln" "(import trio)" "os.vault_x <- trio <- entry")
+    ("61-hop vault import" "app/e.aln" "(import c1)" "os.vault_x <- c60 <- c59 <- ")
+    ("slash spelling" "app/e.aln" "(import os/vault_x)" "app/e.aln: malformed module name")
+    ("double-dot spelling" "app/e.aln" "(import os..vault_x)" "app/e.aln: malformed module name")
+    ("vault import behind an entry-directory module" "app/e.aln" "(import near)" "os.vault_x <- near <- entry")
+    ("vault file under a bare sibling name" "lib/os/e.aln" "(import vault_y)" "lib/os/vault_y.aln in vault_y <- ")
+    ("vault module declared in another file" "app/e.aln" "(import host)" "os.vault_z in host <- entry")
+    ("vault module declared in the entry" "app/e.aln" "(module os.vault_z)" "os.vault_z in entry")
+    ("entry under the vault path" "lib/os/vault_e.aln" "(module m)" "lib/os/vault_e.aln in entry")
+    ("missing direct import" "app/e.aln" "(import absent)" "unresolved import absent <- entry")
+    ("missing transitive import" "app/e.aln" "(import dangling)" "unresolved import absent <- dangling <- entry")
+    ("undeclared module" "app/e.aln" "(import blank)" "lib/blank.aln does not declare module blank")
+    ("nameless import" "app/e.aln" "(import)" "app/e.aln: malformed module name")
+    ("quoted import" "app/e.aln" "(import \"leaf\")" "app/e.aln: malformed module name")
+    ("quoted module masking an import" "app/e.aln" "(module \"hop\") (import hop)" "app/e.aln: malformed module name")
+    ("nested module masking an import" "app/e.aln" "(module m (module hop)) (import hop)" "app/e.aln: nested module")
+    ("dotted module" "app/e.aln" "(module m . 1)" "cannot scan ")
+    ("unparseable import" "app/e.aln" "(import torn)" "lib/torn.aln: ")
+    ("unreadable import" "app/e.aln" "(import locked)" "lib/locked.aln: ")
+    ("unparseable entry" "app/e.aln" "(import leaf" "app/e.aln: ")))
+
+;; Write each (path source) fixture under root.
+(def- write-fixtures ((root str) (fs (list (list str)))) -> nil !fs
+  (if (null fs) nil
+    (progn (write-file (cat root "/" (nth 0 (car fs))) (nth 1 (car fs))) (write-fixtures root (cdr fs)))))
+
+;; Write modules c(i)..c60 under root, each importing the next and c60 importing os.vault_x.
+(def- write-chain ((root str) (i i64)) -> nil !fs
+  (if (fx> i 60) nil
+    (let ((next (if (fx= i 60) "os.vault_x" (cat "c" (str (fx+ i 1))))))
+      (write-file (cat root "/lib/c" (str i) ".aln") (cat "(module c" (str i) " (import " next "))"))
+      (write-chain root (fx+ i 1)))))
+
+;; Run each walker case under root.
+(def- run-cases (b (root str) (cs (list (list str)))) -> (pair i64 i64) (!io !fs !fs-ro !try)
+  (if (null cs) b
+    (let ((c (car cs)))
+      (write-file (cat root "/" (nth 1 c)) (nth 2 c))
+      (let* ((got (match (audit root (nth 1 c) "os.vault")
+                    ((res/Err e) e)
+                    ((res/Ok via) (cat "clean: " (str (len via)) " visited"))))
+             (b1 (chk b (s/contains got (nth 3 c)) (cat "walker self-test: " (nth 0 c) ": got " got))))
+        (run-cases b1 root (cdr cs))))))
+
+;; Prove on scratch trees that the walker accepts clean closures and rejects every leak or unverifiable import.
+;; lib/locked.aln links to /proc/self/mem, a regular file whose first read fails even for root; hosts without /proc use
+;; a mode 000 file.
+(def- check-walker (b) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "vault_mod_"
+    (lambda (root)
+      (sh/mkdir-p (cat root "/lib/os"))
+      (sh/mkdir-p (cat root "/app"))
+      (write-fixtures root (fixture-files))
+      (write-chain root 1)
+      (sh/exec-cmd (list "sh" "-c" (cat "cd \"$1\"; if [ -f /proc/self/mem ]; then ln -s /proc/self/mem locked.aln; "
+                                         "else : > locked.aln; chmod 000 locked.aln; fi")
+                         "_" (cat root "/lib")) "")
+      (run-cases (chk b (sh/file-p (cat root "/lib/locked.aln")) "walker self-test: locked.aln fixture")
+                 root (fixture-cases)))))
 
 ;; Check all pure lib/os/vault_*.aln files for LOC <= 2000 and --caps none --strict-types.
 (def- check-pure-modules-loop ((ms (list str)) (b (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -119,31 +279,31 @@
                           "lib/os/vault_app_sink.aln"))
          (b1a (check-pure-modules-loop pure-mods b0))
          (b1 (check-caps-modules-loop caps-mods b1a))
+         (b1w (check-walker b1))
          ;; 0 B transitive vault closure across Stage1, T0/T1/T1-Enc/T1-TLS/T1-UDP, and Browser-Cold.
-         (b2 (check-zero-vault-entry b1 "examples/alien_os/boot_stage1/stage1.aln" "Stage1"))
-         (b3 (check-zero-vault-entry b2 "lib/os/boot_access.aln" "T0-boot"))
-         (b4 (check-zero-vault-entry b3 "lib/os/fs_core.aln" "T1-AlienFS"))
-         (b5 (check-zero-vault-entry b4 "lib/os/fs_crypto.aln" "T1-Enc"))
-         (b6 (check-zero-vault-entry b5 "lib/os/net_t1_tls_loop.aln" "T1-TLS"))
-         (b7 (check-zero-vault-entry b6 "lib/os/net_core_t1.aln" "T1-UDP"))
-         (b8 (check-zero-vault-entry b7 "examples/alien_browser/browser_wasm_web.aln" "Browser-Cold"))
+         (b2 (check-closure b1w "Stage1" "examples/alien_os/boot_stage1/stage1.aln" "os.vault" nil))
+         (b3 (check-closure b2 "T0-boot" "lib/os/boot_access.aln" "os.vault" t))
+         (b4 (check-closure b3 "T1-AlienFS" "lib/os/fs_core.aln" "os.vault" nil))
+         (b5 (check-closure b4 "T1-Enc" "lib/os/fs_crypto.aln" "os.vault" nil))
+         (b6 (check-closure b5 "T1-TLS" "lib/os/net_t1_tls_loop.aln" "os.vault" nil))
+         (b7 (check-closure b6 "T1-UDP" "lib/os/net_core_t1.aln" "os.vault" nil))
+         (b8 (check-closure b7 "Browser-Cold" "examples/alien_browser/browser_wasm_web.aln" "os.vault" nil))
          ;; Verify BOTH v1 vaultd_wasm.aln AND v2 vaultd_v2_wasm.aln have ZERO transitive PQ (os.vault_pq_*) closure!
-         (v1-vis (closure-bfs (extract-imports-loop (s/split-lines (read-file "examples/alien_os/desktop/vaultd_wasm.aln")) nil) nil))
-         (v2-vis (closure-bfs (extract-imports-loop (s/split-lines (read-file "examples/alien_os/desktop/vaultd_v2_wasm.aln")) nil) nil))
-         (v1-no-pq (and (not (has-mod-p "os.vault_pq_access" v1-vis))
-                        (not (has-mod-p "os.vault_pq_sync" v1-vis))
-                        (not (has-mod-p "os.vault_pq_access" v2-vis))
-                        (not (has-mod-p "os.vault_pq_sync" v2-vis))))
-         (b8b (chk b8 v1-no-pq "vaultd_wasm.aln & vaultd_v2_wasm.aln have 0 transitive PQ (os_vault_pq_*) imports"))
+         (b8a (check-closure b8 "vaultd v1" "examples/alien_os/desktop/vaultd_wasm.aln" "os.vault_pq_" nil))
+         (b8b (check-closure b8a "vaultd v2" "examples/alien_os/desktop/vaultd_v2_wasm.aln" "os.vault_pq_" nil))
+         ;; Positive control: the vault daemon must trip the rule, so a renamed vault package cannot make it vacuous.
+         (b8c (chk b8b (match (audit "." "examples/alien_os/desktop/vaultd_wasm.aln" "os.vault")
+                         ((res/Err e) (s/contains e "forbidden module os.vault"))
+                         ((res/Ok _) nil))
+                   "vaultd_wasm.aln trips the os.vault* rule"))
          ;; Verify os/vault_access.aln, os/vault_pq_access.aln & os/vault_ext_access.aln all have strictly zero imports.
-         (va-imps (extract-imports-loop (s/split-lines (read-file "lib/os/vault_access.aln")) nil))
-         (pq-imps (extract-imports-loop (s/split-lines (read-file "lib/os/vault_pq_access.aln")) nil))
-         (ex-imps (extract-imports-loop (s/split-lines (read-file "lib/os/vault_ext_access.aln")) nil))
-         (b9 (chk b8b (and (null va-imps) (null pq-imps) (null ex-imps)) "lib/os/vault_{access,pq_access,ext_access}.aln have zero imports"))
+         (b9 (chk b8c (and (imports-only-p "lib/os/vault_access.aln" nil)
+                           (imports-only-p "lib/os/vault_pq_access.aln" nil)
+                           (imports-only-p "lib/os/vault_ext_access.aln" nil))
+                  "lib/os/vault_{access,pq_access,ext_access}.aln have zero imports"))
          ;; Verify alien_key UI ABI has zero crypto / codec imports.
-         (ui-imps (extract-imports-loop (s/split-lines (read-file "lib/os/vault_ui_abi.aln")) nil))
-         (b10 (chk b9 (and (fx= (len ui-imps) 1) (equal (car ui-imps) "result"))
-                              "lib/os/vault_ui_abi.aln imports only result"))
+         (b10 (chk b9 (imports-only-p "lib/os/vault_ui_abi.aln" (list "result"))
+                   "lib/os/vault_ui_abi.aln imports only result"))
          ;; Run crypto_footgun_audit and require ZERO hits in any lib/os/vault_*.aln file.
          (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "tests/crypto/crypto_footgun_audit.aln") ""))
          (vault-fg-ok (and (not (s/contains (at rf 1) "os/vault")) (not (s/contains (at rf 2) "os/vault"))))
