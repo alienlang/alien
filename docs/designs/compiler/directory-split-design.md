@@ -1,269 +1,325 @@
 # Library Directory Split: 50 Files per Directory
 
-Status: draft v1, awaiting design review.
+Status: draft v2, awaiting design review. v2 replaces the v1 recommendation (rename modules) after three reviews disproved its safety claims.
 
-Every directory should hold at most 50 direct tracked files. This design covers `lib/`, `ext/` and `bench/`. No file moves until it is approved.
+Every directory should hold at most 50 direct tracked files. This design covers `lib/`, `ext/`, `bench/` and `docs/assets/bench/`. No file moves until it is approved.
 
-Evidence is pinned to `c8680d1e38` unless a line says otherwise. Trials ran in a scratch clone and are not committed.
+Evidence is pinned to `55d933038a` unless a line says otherwise. The trials ran in scratch clones and are not committed.
 
 ## 1. Decisions
 
-- **Rename modules and rewrite every import (option a).** No alias, forwarding module or extra library root. This is what the 18 earlier package moves did, and it needs no `src/` edit.
-- **Prefer turning an underscore into a dot.** `os.net_tcp` becomes `os.net.tcp`, in `lib/os/net/tcp.aln`. The name keeps its length, and `alien-lean` emits the same identifier, so proofs do not change.
-- **Keep 28 hub modules at the `lib/` root.** They carry 8,715 of 11,552 root import lines (75%). Moving the other 359 unheld modules touches only 1,871 lines.
-- **Land the gates first (wave W0).** Several checks would otherwise pass while checking less.
-- **`lib/` cannot reach 50 without the crypto owner.** The unscheduled crypto and TLS modules alone number 67. After every wave here the root holds 99 files.
-- **No `src/` change is needed**, provided `acr_qos` and `macros` stay at the root.
+- **Move files, keep every module name (option F).** A package may group files into *topic folders* whose name ends in `_mods`. Module `png_decode` moves from `lib/png_decode.aln` to `lib/image_mods/png_decode.aln`. Its name, its `(module ...)` line and every import stay the same.
+- **One lookup rule, one helper.** If the exact path is missing, a tool looks for the same file name in the `_mods` folders of that package. Five tools and the language server share one helper of about 115 lines.
+- **No rename, no alias, no map file, and no `src/` change.**
+- **Fix the gates first (wave W0).** Some checks list a directory without recursing, and some security audits skip a file they cannot find. Both would pass while checking less.
+- **`lib/` reaches 50 only when the crypto owner moves files too.** After every wave here the root holds 100: 68 crypto files, 4 that Wave 3AA-1 moves, and 28 that stay. Topic folders let the crypto owner move files without changing a name.
 
-## 2. What the Earlier Moves Teach
+The complete old-to-new list is [`directory-split-moves.tsv`](directory-split-moves.tsv): wave, old path, new path. It has 1,161 library rows and 305 benchmark and chart rows. No module is renamed, so there is no name list.
 
-Eighteen commits on 2026-12-22 and 2026-12-23 moved root families into packages, including `acc1adf7bf` (268 files to `lib/os/`), `a579c7d92f` (34 to `lib/data/`) and `0c98446ca4` (32 to `lib/store/`).
+## 2. Why v1 Was Wrong
 
-- **Old names:** removed in the same commit, with "zero legacy alias shims". An old import fails with `Module error: module 'x' not found in E or lib`.
-- **What broke outside:** `alien-sci` needed two repair commits, `dc62486` (optimizers now in `num.*`) and `d8fbbd9` (`devtools.prop`).
-- **What needed hand work inside:**
-  - struct tags: 890 `__struct_os_x/` literals in the OS move alone;
-  - module lists in test runners, dependency-closure fixtures and `--opt-notes-fn` targets;
-  - benchmark harnesses that compare against an older revision, which must accept both layouts;
-  - formatter coverage, because the package list in [`xa_run_tests.aln`](../../../tools/xa_run_tests.aln) is explicit.
-- **What needed a preparatory commit:** `39fdf68fb7` taught the validators both layouts before the OS move. `check_pre_push.aln` runs validators from `origin/main`, so they must understand the new paths before the move lands.
-- **Line cost:** `lib/` grew by 3 to 24 lines per move.
+v1 proposed renaming modules, for example `os.net_tcp` to `os.net.tcp`. The reviews found three failures. I rebuilt each as a real program against `lib/`:
 
-## 3. Options Compared
+- **A program can change its answer.** Type tags come from the module name. With `web.cache_http` renamed, `(mod (at (c/CacheShared) 0) 7)` returns 1 instead of 3. Both binaries are 109,920 bytes.
+- **A type nobody moved can change.** Renaming only `os.net_abi` changes the tag of `db_mobile.query`'s `QPredTrue` from 1923624 to 1923688.
+- **An app can refuse its own database.** A migration stores a hash of its expanded source. With `mvc.auth_flows` renamed, the checksum changes from `d6ede2a6` to `7e9603ea`, and startup fails with `migration checksum drift on version 1`.
 
-### 3.1 Option a: rename and rewrite (recommended)
+Keeping names removes the cause of all three, instead of adding a proof step for each.
 
-- **Breaks:** outside code that imports a moved name. Of 2,145 core imports in `alien-sci` at `d8fbbd9`, this plan breaks 16: 13 of `raster_math`, 2 of `png`, 1 of `san_probe`. Keeping `math_tabs` at the root avoids another 55.
-- **Costs:** 8,263 import lines for 1,162 `lib/` files, plus about 6,100 path literals that the move tool rewrites.
-- **Trial of two waves:** every importing file gave the same type-check result as before.
-  - Image (52 files): 117 importing files checked, 106 pass in both trees, 11 fail in both, 0 differ.
-  - Audio (76 files): 112 checked, 111 pass in both, 1 fails in both, 0 differ.
-  - The import rewrite changed 971 lines in place, for a net change of 0 lines. The formatter found no new differences.
-- **`src/`:** none.
+## 3. The Rule
 
-### 3.2 Option b: map old names to new files
+- **Exact path first.** `a.b_c` is looked up at `a/b_c.aln`, as today. If it exists, it wins and nothing else is read. Hub modules such as `result` and `str` cost nothing extra.
+- **Then topic folders.** Otherwise the tool lists directory `a/` and tries `a/<topic>_mods/b_c.aln` for each entry that ends in `_mods`. There is one level, with no recursion.
+- **The header decides.** A file counts only if its first form is `(module a.b_c`. A name in a comment or string does not count.
+- **Two matches are an error** that names both files.
+- **A link or special file is refused**, as it is for an exact path. A topic folder that is itself a link is not searched.
+- **The entry file's own directory is searched by exact path only.** A user project cannot match by accident.
+- **Several `--lib-dir` roots:** each root is settled completely before the next, so root order still decides.
+- **Cache keys** need no change. `alien-run` keys on module name and source text. The macro cache keys on source text.
+- **Compatibility:** no path in the repository contains `_mods/` today, so the rule changes no existing lookup.
+- **One stale-copy risk:** if an old branch adds `lib/png_decode.aln` back, the exact path wins silently. The density gate therefore also fails when two files under `lib/` declare one module. There are none today.
 
-A map such as `png_decode -> image/png_decode.aln` lets a moved file keep its old `(module ...)` name.
+**Folder names.** Use the family prefix where there is one: `lib/os/fs_mods/`, `lib/acr_mods/`, `lib/db/acr_mods/`. Path rules such as `lib/os/fs_` and `lib/acr_` then still match. I tested all 1,161 moves against `three-llm-path-p` and the budget classifier: no file loses its three-review rule, and no file changes budget.
 
-- **Breaks:** little at first. Module names stay, so binaries and proofs stay.
-- **Costs:**
-  - The rule that a path is a module name is implemented separately in `alien` ([`xac-find-mod-file-prepped`](../../../tools/alien_cli/xa_cli_bundle.aln)), `alien-run` ([`xar-find-mod-file-prepped`](../../../tools/run/xa_run_core.aln)), `alien-opt`, `alien-tv`, `alien-mvc` and the language server.
-  - Another 23 files convert dots to slashes themselves, mostly OS audits.
-  - The map becomes a permanent second source of truth that every reader must consult.
-- **`src/`:** none, but it changes six tools. It is a workable fallback if outside compatibility outweighs simplicity.
+### Where names become paths
 
-### 3.3 Option c: search subfolders through extra roots
+- **Must change, share the helper:** `alien` ([`xa_cli_bundle.aln`](../../../tools/alien_cli/xa_cli_bundle.aln)), `alien-run` ([`xa_run_core.aln`](../../../tools/run/xa_run_core.aln)), `alien-opt` ([`xa_opt_guard.aln`](../../../tools/opt/xa_opt_guard.aln)), `alien-tv` ([`alien_tv_driver.aln`](../../../tools/tv/alien_tv_driver.aln)), `alien-mvc` ([`alien_mvc.aln`](../../../tools/mvc/alien_mvc.aln)), and the language server (`module-rel-path-u` in [`lsp_util.aln`](../../../lib/devtools/lsp_util.aln)). The first five are patched and built in the prototype. The language server is not.
+- **Lean gate, two places:** `resolve-import-rel` and the import-mode entry in [`check-lean-extraction.aln`](../../../bench/verify/check-lean-extraction.aln), and `tokens-ok-p` in [`lean_extract_manifest_ast.aln`](../../../bench/verify/lean_extract_manifest_ast.aln). Patched in the prototype.
+- **No change:** `alien-render`, `alien-eval`, `alien-fmt` and `alien-lean` do not resolve library imports by name.
+- **Audits and harnesses:** 23 other files turn a module name into a path themselves (Section 6.1).
+- **Path to name:** nothing derives a module name from a path. The `(module ...)` line is the authority.
+- **`src/`:** nothing. The helper is concatenated into three tool bundles through the Makefile, as `tools/common/xa_make_scan.aln` already is. Tests that list those bundles by hand (`run_alien_s_num_selftest.aln`, `opt_notes_test.aln`) need the same line.
 
-Files move, names stay, and each command passes one more `--lib-dir` per folder.
+## 4. Options Compared
 
-- **Works in principle:** three programs built with an extra root were byte-identical to the originals.
-- **Breaks:** any command that lacks the new flag. The repository has 6,136 lines that pass `--lib-dir`, and 1,411 scripts start with `#!/usr/bin/env alien-run`, which adds only `<repo>/lib`. Installed toolchains also default to one root.
-- **Costs:**
-  - About 45 roots, or new default-root logic in two tools.
-  - `--stdlib-cache` is bypassed ([`xac-sc-multi-root-bypass`](../../../tools/alien_cli/xa_cli_compile_b.aln)). This matters less than expected: on a small program a warm cache took 0.31 s and the bypass 0.19 s.
-  - Lookup time is not a concern. With 41 roots, expansion of a large test stayed at 1.2 to 1.4 s.
-- **`src/`:** none. Rejected for `lib/`, but suitable for `ext/ml/kernels`, which is private and built by few commands (Section 7.3).
+- **A. Rename and rewrite imports**
+  - Correctness: the three failures in Section 2, name capture inside macros, and strings that look like module names.
+  - Proofs: names appear in extracted Lean as `__struct_<module>/` and `__data_<n>:<module>/`. About 66,000 references change for the checked codecs alone.
+  - Outside code: 16 of 2,145 `alien-sci` core imports break. Private users were never measured.
+  - Work: 8,263 import lines, about 5,000 strings to classify by hand, no tool change.
+  - Clarity: best. A path is a module name.
+- **B. Map file from old name to new path**
+  - Correctness, proofs and outside code: as good as F.
+  - Work: the same tools, plus a file that every tool must find, trust and cache, and that every move must edit.
+  - Clarity: worst. The map is a second source of truth.
+- **E. An underscore may be a folder** (`png_decode` at `lib/png/decode.aln`)
+  - Correctness, proofs and outside code: as good as F in the tests below.
+  - It does not finish the job: the best grouping leaves 122 files in `lib/` and 88 in `lib/ml`. About 25 `*_checked` modules have no partner, so they need one-file folders or renames.
+  - Files get new names. `lib/os/fs/crypto.aln` would sit in a folder whose modules import root `crypto`, which is the entry-directory clash that review `opus` M2 found.
+  - Lookup must try every underscore, and `dw_*` files join a package that is already full.
+- **E plus renames**
+  - Reaches 50, but brings back the risks of A for every renamed file.
+- **F. Topic folders (recommended)**
+  - Correctness and proofs: names do not change, so compiled output does not change. Section 5 has the evidence.
+  - Outside code: source keeps working. A tool built before W0 cannot find a moved module and says so. `alien-sci` and private users must rebuild the tools when they update.
+  - Work: about 150 lines of tool change and the Section 6 gate fixes. No import line changes.
+  - Folders can follow the subject and not the spelling, and one rule covers every package.
+  - Clarity: a path no longer spells the whole module name. The file name still does, so searching for `png_decode.aln` finds it. This is the main price.
 
-### 3.4 Option d: forwarding modules
+**Why F over E:** same safety, but F needs no renames, keeps file names and history, and is the only option tested that gets every library package except the root to 50.
 
-- **Does not work:** a module can only export what it defines. `(module png (export png-encode) (import image.png :as n))` fails with `exported symbol png-encode is not defined in module png`.
-- Wrapping each function compiles, but types cannot be forwarded: `symbol pngdecoded is not exported by module png`.
-- It also leaves the file count unchanged. Real re-exports would need a `src/` change.
+**Extra roots and forwarding modules** stay rejected, as in v1. 6,136 lines pass `--lib-dir`, and a forwarding module cannot export another module's types.
 
-## 4. Modules That Stay at the Root
+## 5. Evidence
 
-The rule: at least 50 import lines, a name the toolchain hardcodes, the base of a family that has its own folder, or a small helper that proofs, tools or `alien-sci` build on.
+Prototypes: E moved 142 files (images and OS networking). F moved all 1,161. Both toolchains were built from the moved trees.
 
-- **Core:** `result` (2,267 import lines), `str` (2,040), `sh` (1,919), `sjson` (450), `common_util` (368), `json` (174), `json_scan` (59), `internal_util` (72), `macros` (58), `cli` (57), `testkit` (156), `bench` (55), `path` (17), `fs_safe` (34), `result_io` (1).
-- **Family bases:** `ptx_emit_cabi` (329), `acr_net` (264), `acr_supervisor` (104), `acr_http` (52), `image` (97), `image_codec` (50), `deflate` (68), `os` (8).
-- **Hardcoded:** `acr_qos`. [`xa_acr_driver.aln`](../../../src/acr/xa_acr_driver.aln) matches `(module acr_qos ...)` by name, so moving it needs a `src/` edit. `macros` is named in `xa_comp_newtype.aln`.
-- **Proof bases and `alien-sci`:** `swiss_map`, `f32_math`, `codec_emit`, `math_tabs`.
-- **Not modules:** `README.md`, `SCRIPTING.md`, `FDLIBM-NOTICE.txt`.
+- **Reviewer programs, compiled against the F tree:** all three are byte-identical to the originals. They print 3, and the tags 4599400 and 1923624, as before.
+- **Existing database:** the old build creates the database and the F build opens it with nothing to apply. The renamed build refuses it.
+- **The same three programs under E:** also byte-identical, and the database opened.
+- **Byte-identical binaries, images and OS networking (F):** 473 programs reach a moved image or networking module. In a random sample of 200, 184 were identical, 14 fail to build in both trees with the same message, and 2 differed. The two that differed print a library path that the move tool had rewritten. With the keep list of Section 6.5 both are identical.
+- **Byte-identical binaries, random sample of all waves (F):** of 300 programs, 227 were identical and 17 fail to build in both trees with the same message. The other 56 are ML programs that link `lib/ml/runtime_build.aln`. That module holds a list of library source paths, so its text must change with the move. With only that file's old text restored, all 56 were identical.
+- **Random sample under E:** of 80 programs, 69 were identical, 9 fail to build in both trees with the same message, and 2 differed. Both of those tests contain a moved path as a string literal, which the move tool had rewritten.
+- **Type check of every affected file (F):** 3,649 files are moved or reach a moved module. 3,508 pass in both trees, 141 fail in both with the same message, and 0 differ.
+- **Lean extraction, all suites in the manifest:** 143 of 143 suites pass at the base. Under F, 143 of 143 pass after four path fixes: `check-lean-extraction.aln` and its manifest reader, `check-media-extraction.aln`, and a shell glob in `check_browser_extraction.aln`. No extracted code changes. One generated file, `ExtractedOsNetFreestanding.lean`, names its source path in a header line and must be regenerated.
+- **AlienNet module audit:** 328 of 328 checks pass at the base and under F, with the audit patched to use the helper.
+- **Other audits on the F tree, before their W0 fixes:** `run_os_desktop_svc_test.aln` passes on the unpatched F tree although its import walk covers 28 modules instead of 44. This is the silent case that Section 6.1 fixes. `run_os_fs_modularity_test.aln` fails loudly. `run_os_hal_modularity_test.aln` also fails loudly, and it already fails 10 of 549 checks at the base.
+- **Hostile lookups (F):** two topic folders that define one module are an error. A linked file and a named pipe are refused. A linked folder is ignored, so the module is not found. A wrong header or a name in a comment does not match. A topic folder in the entry directory is ignored. With two roots, the first root wins in both `alien` and `alien-run`. A warm `alien-run` still works after the file moves between folders, and sees a later edit.
+- **Lookup cost:** an exact-path import costs nothing extra (9.5 ms before and after for a warm `alien-run` with three hub imports). A warm run that resolves 40 moved modules rose from 20.0 to 24.6 ms, about 0.1 ms each. W0 should list each folder once per process. `alien --check-only` showed no measurable change.
+- **`--stdlib-cache`:** a program that imports three moved modules gives the same binary, cold and warm, in both trees, with 4 of 4 warm hits.
+- **Other tools:** `alien-opt` output is identical on both trees. `alien-mvc routes` output is identical. `alien-tv` stage 1 passes on both with the same image hash.
+- **Clean replay:** a fresh clone, the committed rules and the keep list gave the Lean, AlienNet and certificate results above.
+- **`lib/` line count:** the moves add 0 lines. The path rewrite edits 790 files that do not move. No import line changes, and the set of module names is the same.
 
-That is 31 files. It leaves 19 places under the cap for crypto entry points.
+**Not tested:** full `make test`, GPU and device runs, macOS and Windows builds, the language server change, Lean proof replay, performance suites, and private users of the library.
 
-## 5. The Import Rewrite
+### How each wave proves it changed nothing
 
-`dirsplit.py` rewrites paths. A second pass must rewrite names. It reads the same move list and prints every match it does not change.
+1. **Names:** the set of `(module ...)` names under `lib/` is equal before and after, and no import line changed.
+2. **Source:** every moved file equals the old one, except for rewritten path text. The move tool's `check` reports anything else as a hand edit, and `pincheck.py` reports any broken hash pin.
+3. **Binaries:** compile the *unmodified old* test source against both trees. Output must be byte-identical. If a program contains moved path text on purpose, restore that text and show that the difference disappears.
+4. **Lean:** `check-lean-extraction.aln` passes with zero drift.
+5. **Coverage:** the list of tests each runner executes, and the list of files each audit reads, are equal after mapping through the move list. A green exit code is not enough.
 
-- **Imports:** rewrite `(import old` everywhere, including comments, strings and Markdown, because tests generate programs. Keep `:as` and `:only` text. Tokenized source has 11,552 root import lines in 5,031 files. A plain text search finds 12,384, because it also counts strings and comments.
-- **Module headers:** rewrite `(module old` only in the moved file.
-- **Aliases:** nearly all root imports use `:as`, so their call sites do not change. Only 173 of the 11,552 are unaliased.
-- **Qualified names without an alias:** rewrite `old/name` when `old` is a moved module and not a local alias. Aliases win: many files import `store.sql :as sql`.
-- **Macros:** exported macro names do not change. Their templates often spell the module's own full name, such as `web.cache_http/...`, and must be rewritten even though the file does not import itself. The trial tool flagged 23 such sites across all waves.
-- **Struct tags:** rewrite `__struct_old/`. The waves contain about 680 of them.
-- **Module names inside strings:** never rewrite automatically. `"png"` can be a module or a file format. The tool lists each one, and the author classifies it. Expect about 5,000 to review, led by OS boot/HAL/FS (1,051) and OS networking (973).
-- **Generated files:** regenerate with their own commands. Do not edit `docs/rendered/**`, chart SVGs or emitted PTX headers by hand.
-- **Lean extraction:**
-  - Update the 53 `*_roots.txt` files, the watched paths in [`check-lean-extraction.aln`](../../../bench/verify/check-lean-extraction.aln), and the `.pins` files.
-  - Regenerate extracted files and require zero drift for underscore-to-dot renames.
-  - Other renames change Lean identifiers. The same substitution then applies to handwritten proofs, which must be checked with Lean again.
+## 6. Checks That Path Moves Affect (W0)
 
-The tool must be pure Alien if it is committed. It belongs in a new `tools/reorg/`, next to a machine-readable old-to-new name list that outside users can run on their own code.
+### 6.1 Would pass while checking less
 
-### Proving a move changes nothing
+- **Import audits that skip a missing file.** These walk a program's imports to prove that forbidden modules are absent. A moved module looks like a dead end, so the walk stops and the audit passes: `test_desktop_apps.aln`, `run_os_desktop_hw_test.aln`, `run_os_desktop_svc_test.aln`, `run_os_desktop_test.aln`, `run_os_keystore_test.aln`, `run_os_keystore_tpm_test.aln`, `run_os_stage1_commit_test.aln`, `run_os_vault_modularity_test.aln`, `run_aliennet_mock_test.aln` and `test_browser_modcap_data_regress.aln`. W0 switches them to the helper and makes a missing library module an error.
+- **An audit that is already empty:** `run_os_vault_modularity_test.aln` tests `(stringp rd)` on the result of `xa-try`, which is a vector. So on main today it never follows an import, and its "zero vault imports" checks prove little. Fix it on its own, before M13.
+- **The same conversion, but it fails loudly:** `run_aliennet_integration_test.aln`, `run_os_net_modularity_test.aln` (patched in the prototype), `run_os_fs_modularity_test.aln`, `run_os_bpk_modularity_test.aln`, `run_os_hal_modularity_test.aln`, `run_os_desktop_hw_kvm_test.aln`, `run_os_whole_access_test.aln`, `run_alienfs_desktop_sync_test.aln`, `run_alienfs_hw_storage_test.aln`, `run_pkg_test.aln`, `build_hal.aln`, `moe_deps.aln` and one showcase renderer.
+- **Flat directory scans:**
+  - `check-pure-aln-gpu.aln` finds `dw_gpu_engine_ptx_*` only directly in `lib/`.
+  - `m10_ptx_hygiene_test.aln` reads only direct `lib/ml` files. Its floor of 75 files stays, and it must also compare the exact list.
+  - `xrt-fmt-check-files` in [`xa_run_tests.aln`](../../../tools/xa_run_tests.aln) must read topic folders for `lib`, `lib/ml` and every listed package, plus `tools/scripts` subfolders.
+- **Makefile:** `ALN_TOOL_LIBS` and `ALN_SERVE_LIBS` use `$(wildcard lib/*.aln)`. Add `lib/*_mods/*.aln` and `lib/ml/*_mods/*.aln`, or edits would not trigger rebuilds.
+- **Change filter:** `run_touch_tests.aln:929` diffs `:(glob)lib/*.aln`. Add the topic folders.
 
-Binaries are not byte-identical after a rename, for two reasons:
+### 6.2 Would fail, so the wave must edit them
 
-- names of functions and structs are stored in the binary;
-- [`xa-data-str-hash`](../../../src/comp/xa_comp_mac_struct.aln) derives each data type's tag number from its qualified name.
+- **Path lists in library code:** `lib/ml/runtime_build.aln` names 12 moved source files. The move tool rewrites them.
+- **Built paths:** `lib/ml_mobile_$(1)_native.aln` in three Makefile rules and two scripts; `lib/db_mobile/profile_*` in eight build and test scripts; `lib/ml/cuda_dcn_tc_*` in `check_dcn_launch_mutants.aln`; `lib/ml/<name>.aln` in 15 CPU batch tests.
+- **Flat copies of `lib/`:** `check-db-mobile-extraction.aln`, `lean_mutant_helpers.aln` and `run_tv_negatives.aln` copy `lib/*.aln` to a scratch tree. They must copy topic folders too.
+- **Lean tools:** `run-mutants.aln` and `check-media-extraction.aln` build `lib/<name>.aln`, and `check_browser_extraction.aln` reads `lib/browser/*.aln`. Proof directories and suite names do not change.
+- **Files with no `(module ...)` line:** 32 moved files, such as `ml_mobile_*_native`, `media_ffi_*`, `db_mobile/profile_*` and four JavaScript files. Commands address them by path, so the move tool updates those commands. No file imports one of them by name.
+- **README rule:** `sdh-check-layout-dirs` wants a README entry for each new `lib/` folder. Skip `*_mods`, because a topic folder is not a package. One README sentence explains the rule.
 
-So the proof has layers:
+### 6.3 Files that must stay at their exact path
 
-1. **Source:** reverse the rename on the new file and compare with the old one. They must be byte-identical, except for listed hand edits.
-2. **AIR:** emit AIR-H and AIR-L before and after, reverse the names, and compare line by line. The only allowed difference is one consistent one-to-one mapping of type tags and name lengths. In the image trial, 17 of 24 sampled programs could be compiled this way, and all 17 matched. The other 7 do not emit AIR for the host in either tree.
-3. **Binary:** programs that import nothing moved must be byte-identical. With an underscore-to-dot rename, size must also be identical. The PNG trial changed about 570 bytes out of 1.9 MB, with no size change.
-4. **Tests:** the list of tests each runner executes must be equal before and after, once mapped through the move list. A green exit code is not enough.
+Installed git hooks run an old `alien-run` against the newest `lib/`. That binary does not know topic folders. These 22 modules are imported by hook validators and must not move until hooks are reinstalled everywhere: `cli`, `fs_safe`, `internal_util`, `json_scan`, `macros`, `non_aln_scope`, `path`, `result`, `sh`, `sjson`, `str`, `testkit`, `verify_mutants`, `verify_mutants_guard`, three `devtools` modules, and `crypto`, `crypto_ecc_vm`, `crypto_field25519`, `crypto_hash`, `crypto_scalar25519`.
 
-One visible change remains: printing a raw data value shows its tag number, so stored transcripts can change. The data move already met this.
+Two more reasons to stay: `acr_qos` is named in `src/`, and `common_util`, `result_io`, `json`, `os`, `bench`, `f32_math`, `math_tabs`, `swiss_map`, `codec_emit` and `image` are hubs with no family folder.
 
-## 6. Paths, Globs and Budgets
+A new test fails if a hook validator imports a module from a topic folder.
 
-### 6.1 Checks that would pass while checking less
+### 6.4 Reviews and budgets
 
-- **Makefile:** `ALN_TOOL_LIBS` uses `$(wildcard lib/*.aln)` and `ALN_SERVE_LIBS` uses `$(wildcard lib/*.aln lib/ml/*.aln)`. Moved files would stop triggering rebuilds, which leaves stale binaries and no error. `ML_KERNEL_ALN_SRCS`, `ML_RT_HEADERS` and the packed-PTX rule have the same problem under `ext/ml`. W0 replaces the `lib/` ones with a recursive list.
-- **Built paths:** the Makefile builds `lib/ml_mobile_$(1)_native.aln` and `lib/ml_mobile_$${u}_native.aln`, which no path rewrite can see.
-- **Formatter:** `xrt-fmt-check-files` lists directories without recursing. Files in `lib/ml/cuda/` would leave the check. W0 makes it recursive.
-- **PTX packing:** `pack-ptx.aln` reads `ext/ml` with a flat `sys-readdir`, so headers in subfolders would not be packed.
-- **Cache prebuild:** `xal-sc-prebuild-stdlib-mode` names 10 root files and skips missing ones silently. Five of them are crypto files.
-- **Crypto audit:** `crypto_footgun_audit.aln` and `run_os_net_modularity_test.aln` select files by prefixes such as `lib/acr_`. The crypto owner must review those lines.
-
-### 6.2 Files that must still require three reviews
-
-`three-llm-path-p` in [`check_pre_push.aln`](../../../tools/scripts/check_pre_push.aln) matches path prefixes. This plan would drop 19 files out of it:
-
-- 11 files `lib/db/acr_*`: add `lib/db/acr/`;
-- 6 files `lib/mvc/auth_*`: add `lib/mvc/auth/`;
-- `lib/browser/net_tab_access.aln`: add `lib/browser/net/tab_access`;
-- `lib/non_aln_scope.aln`: add `lib/devtools/non_aln_scope.aln`.
-
-W0 adds the new prefixes and keeps the old ones. `lib/acr/` is already listed, and the `lib/os/` rules match both `_vault` and `/vault`, so those moves lose nothing. Every wave then runs the old and new path of each file through the function and fails if a file loses the requirement.
-
-Separately, 12 crypto-owned root files do not require three reviews today: `age`, `argon2`, `asn1`, `asn1_checked`, `bech32`, `cose_checked`, `ct`, `jwt_checked`, `noise`, `noise_pq`, `pem`, `pem_checked`. That gap exists already and needs an owner decision.
-
-### 6.3 Budgets
-
+- **Three reviews:** no moved file loses the rule. W0 also adds the 12 crypto files that lack it today: `age`, `argon2`, `asn1`, `asn1_checked`, `bech32`, `cose_checked`, `ct`, `jwt_checked`, `noise`, `noise_pq`, `pem`, `pem_checked`. The crypto owner asked for this.
+- **`size.lib.loc`:** the limit is 1,490,035. The count was 1,490,082 at the pin, 47 over, and is 1,488,876 at `d7abdc1cfa`, 1,159 under. W0 adds about 130 lines. Every other wave adds 0.
+- **Subsystem budgets:** no change. `bloat.aln` already searches `lib/` recursively, so nested files keep counting.
 - **`tools/size_ratchet.sexp`:** no effect. It has no entries.
-- **`size.lib.loc`:** the budget is 1,460,819 with a 2% tolerance, so the limit is 1,490,035.
-  - At `c8680d1e38` the count was 1,492,503, which is 2,468 over.
-  - At `c0c643cb43` it is 1,489,473, which is 562 under. Recheck it before each wave.
-  - The rewrite adds 0 lines. Past moves added 3 to 24 lines to `lib/` through hand edits. Each wave here must add 0.
-- **Subsystem budgets:** no wave moves lines between them. That is why the mobile ML entry files go to `lib/native/` and not `lib/ml_mobile/`, whose budget has no room for 3,990 more lines.
-- **Binary size:** names that grow make binaries grow. The single-codec objects grew by 32 to 136 bytes, within their 4,096-byte limit.
-- **Workload pins:** `bench/perf_guard` files that import a moved module change their SHA-256 pin in `budgets.json`. Refresh it with a `Perf-Workload-Update:` trailer. This affects W10, W11, W12 and W21.
-- **Performance catalog:** it hardcodes 7 moved paths: four `media_ffi_*`, two `db_mobile/profile_*` and `non_aln_scope`.
+- **Workload pins:** files under `bench/perf_guard` that name a moved path change their SHA-256 pin. Refresh it with a `Perf-Workload-Update:` trailer.
+- **Hash pins:** 141 files that mention a moved path are pinned by hash elsewhere, 98 of them in `proof_value.lock`. Rewriting a path in a comment would break the pin for nothing.
 
-### 6.4 The freeze on non-Alien files
+### 6.5 The move tool
 
-`check_pre_push.aln` accepts a moved `.h`, `.c` or `.js` file only when its content is unchanged. A header cannot move and have its `#include` lines edited in the same push. Header moves must therefore be pure renames, with new `-I` flags.
+`dirsplit.py` moves files and rewrites path references. It needs these rules:
+
+- **Leave bytes alone where the path is only a comment or a label.** The move list starts with 173 `# keep:` lines for this:
+  - 129 files pinned by hash, and 5 other Lean files;
+  - 27 C, header and other frozen non-Alien files;
+  - 7 crypto-owned files, which the AlienNet gate does not let us edit;
+  - 4 library files that print their own path into generated output. Rewriting them changed three Lean certificates;
+  - 1 comment in `src/acr/xa_acr_pass.aln`.
+- **Refresh 11 pins by hand.** These pinned files use a moved path in code: `perf_guard/catalog.aln`, `flash_journal_d2_manifest.json` and its design doc, `check-ml-mobile-vectors.aln`, `verify_touch_theorems.pins`, `m42_pr1_cuda_ops_test.aln` and five Python benchmark references. The regenerated Lean file of Section 5 is a twelfth. A replay with the keep list leaves exactly these 12 stale.
+- **Rewrite only full paths with an extension.** Today it also turns the message `lib/regex compile failed` into `lib/text_mods/regex compile failed`.
+- **Report every string that is a partial prefix of a moved path.** A scan found 29 such prefixes. 11 keep matching, and 18 do not. Most of the 18 are messages. The real rules are listed in 6.1 and 6.2.
+- **Skip the move list itself.**
+
+If it is committed, it must be pure Alien and live in `tools/reorg/`.
 
 ## 7. Waves
 
-Common gates for every wave:
+Names do not change, so one topic folder is a complete unit. A wave may land in several pushes, and a failed one is reverted alone. No folder exceeds 42 files.
 
-- the move list check, and the four proof layers of Section 5;
-- `check_ci_coverage.aln`, `check-test-hygiene.aln`, the doc link check and `alien-fmt --check`;
-- the affected `make test-*` and `make verify-*` targets, `make check-perf-guard`, and `check_pre_push.aln --require-ff`;
-- three-family review.
+**Common gates:** Section 5 proofs, `check_ci_coverage.aln`, `check-test-hygiene.aln`, the doc link check, `alien-fmt --check`, affected `make test-*` and `verify-*` targets, `make check-perf-guard`, `check_pre_push.aln --require-ff`, and three-family review. For each check in 6.1 that a wave touches, plant one violation at the new path and show that it fails.
 
-To replay on a moved main: reset to it, run both tools, apply the hand patch, and rerun the gates. Never resolve conflicts by hand.
+**Replay:** reset to the newest main, run the tool, apply the hand patch, rerun the gates. Never resolve conflicts by hand.
 
-"Branches" below counts branches with commits in the last three days that edit a file the wave moves. There were 402 recent branches. Of the 151 that are unmerged, 40 were excluded because their diffs cover more than 400 files each and say nothing about overlap. Start after the test-directory lanes land, because both rewrite the same test files.
+"Branches" counts unmerged branches from the last three days that edit a file the wave moves. Of 389 recent branches, 44 were excluded because their diffs exceed 400 files.
 
 ### 7.1 Library waves, in order
 
-- **W0. Gates and tools (0 moves).** Section 6.1 fixes, Section 6.2 prefixes, the rewrite tool, the density gate, and validators that accept both layouts. Put the new code under `tools/`, because `lib/` has no line budget to spare.
-- **W1. Audio runtime (pilot):** 76 files, 433 import lines, 0 branches. Creates `lib/audio_rt/` `emit` (23), `nodes` (22), `opus` (11), `x64` (11), `a64` (9); 41 stay. Type-checked in the trial. Gates: `test-audio-rt`, `verify-audio-rt`.
-- **W2. Touch:** 30 files, 112 lines, 0 branches. `lib/touch/aot` (30); 38 stay.
-- **W3. Data warehouse:** 17 files, 119 lines, 1 branch. `lib/dw/aql` (10), `lib/dw/gpu` (7); 39 stay.
-- **W4. Database:** 21 files, 84 lines, 2 branches. `lib/db/acr` (11), `lib/db/embed` (10); 43 stay. Security paths.
-- **W5. Mobile database:** 17 files, 77 lines, 3 branches. `lib/db_mobile/profile` (10), `step` (7); 43 stay.
-- **W6. MVC:** 16 files, 81 lines, 1 branch. `lib/mvc/adapters` (10), `auth` (6); 42 stay. Security paths.
-- **W7. Web:** 12 files, 61 lines, 0 branches. `lib/web/compress` (5), `assets` (4), `cache` (3); 42 stay.
-- **W8. PTX kernels:** 68 files, 138 lines, 1 branch. New `lib/ptx` (10) with `dw` (21), `diffusion` (11), `vlm` (11), `train` (8), `audio` (7). Root: 458 to 390. Gate: `verify-ptx-repro.aln` output is byte-identical.
-- **W9. Compression:** 24 files, 146 lines, 0 branches. `lib/compress` 20 to 44. Root 366. About 1,400 Lean references.
-- **W10. Text and documents:** 47 files, 272 lines, 4 branches. `lib/text` 31 to 43, `lib/doc` 14 to 23, `lib/jtools` 10 to 15, new `lib/markup` (11), `lib/tokenize` (10). Root 319.
-- **W11. Images:** 52 files, 346 lines, 0 branches. New `lib/image` (29), `lib/image/webp` (23). Root 267. Type-checked and AIR-sampled in the trial. About 1,200 Lean references.
-- **W12. Media:** 45 files, 376 lines, 2 branches. New `lib/media` (36), `lib/graphics` (9). Root 222.
-- **W13. Formats, network and tooling:** 44 files, 264 lines, 5 branches. New `lib/binary` (12), `lib/native` (10), `lib/net` (5); `lib/devtools` 16 to 24, `lib/data` 35 to 40, `lib/qr` 6 to 8, and one each to `lib/num` and `lib/store`. Root 178. Edits 4 crypto-held files' import lines.
-- **W14. Actor runtime:** 37 files, 230 lines, 0 branches. New `lib/acr` (37). Root 141. Edits the crypto audit.
-- **W15. OS boot, HAL, storage:** 76 files, 677 lines, 0 branches. `lib/os` `hal` (32), `fs` (15), `boot` (14), `keystore` (8), `whole` (7).
-- **W16. OS networking:** 92 files, 1,157 lines, 0 branches. `lib/os/net` (47) with ten subfolders of 2 to 9.
-- **W17. OS desktop and vault:** 57 files, 418 lines, 0 branches. `lib/os/vault` (31), `ui` (26); 43 stay in `lib/os`.
-- **W18. ML CUDA:** 110 files, 836 lines, 0 branches. `lib/ml/cuda` (13) with `ops` (38), `recsys` (34), `rank` (25).
-- **W19. ML recommendation and GPU:** 99 files, 800 lines, 3 branches. `lib/ml/recsys` (33), `recsys/serve` (17), `gpu` (23), `gpu/ptx` (26).
-- **W20. ML models, serving, training:** 115 files, 1,002 lines, 0 branches. `lib/ml/models` (37), `plan` (29), `train` (26), `serve` (23); 37 stay in `lib/ml`.
-- **W21. Browser:** 65 files, 535 lines, 2 branches that together edit 29 `lib/browser` files. `web` (33), `js` (15), `aml` (8), `net` (6), `storage` (3); 44 stay. Wait for the rendering-parity branches.
-- **W22. Checked codecs:** 42 files, 99 lines, 0 branches. New `lib/checked`, so `png_checked` becomes `checked.png`. Root 99. Last, because it is the most expensive to prove: about 66,000 Lean references in 82 files, and `104df6ccb9` is still changing these proofs.
+- **W0. Lookup rule and gates (0 moves).** The helper, the five tools, the language server, Section 6 fixes, and the density gate. Everyone rebuilds tools and reinstalls hooks after it.
+- **M1. Audio runtime (pilot):** 77 files, 0 branches. `emit` (23), `nodes` (22), `opus` (12), `x64` (11), `a64` (9).
+- **M2. Touch and web:** 42 files, 0 branches. `touch/aot` (30), `web/compress` (5), `web/assets` (4), `web/cache` (3).
+- **M3. Images:** 60 files, 1 branch. `image` (30), `webp` (23), `graphics` (7).
+- **M4. Compression:** 24 files, 0 branches. `compress` (24).
+- **M5. Media and sound:** 36 files, 0 branches. `media` (27), `sound` (9).
+- **M6. Text and web formats:** 49 files, 4 branches. `web_text` (27), `text` (22).
+- **M7. Binary formats and network data:** 38 files, 3 branches. `binary` (12), `net` (11), `ml_mobile` (10), `audit` (5).
+- **M8. PTX kernels:** 69 files, 1 branch. `ptx_models` (37), `ptx_dw` (21), `ptx` (11).
+- **M9. Actor runtime:** 40 files, 0 branches. `acr` (40).
+- **M10. Database, warehouse, MVC:** 71 files, 5 branches. `db/acr` (11), `db/embed` (10), `dw/aql_exec` (10), `dw/gpu` (7), `mvc/adapters` (10), `mvc/auth` (6), `db_mobile/profile` (10), `db_mobile/step` (7). `dw/aql_session` stays.
+- **M11. OS boot, HAL, storage:** 76 files, 1 branch. `os/hal` (32), `fs` (15), `boot` (14), `keystore` (8), `whole` (7).
+- **M12. OS networking:** 92 files, 0 branches. `os/net` (39), `net_proto` (28), `net_radio` (16), `net_wl` (9).
+- **M13. OS vault and desktop:** 57 files, 0 branches. `os/vault` (31), `ui` (26).
+- **M14. ML CUDA:** 110 files, 0 branches. `ml/cuda_ops` (38), `cuda_recsys` (34), `cuda_rank` (25), `cuda_attn` (13).
+- **M15. ML recommendation and GPU:** 99 files, 3 branches. `ml/recsys_core` (33), `ptx` (26), `gpu` (23), `recsys_serve` (17).
+- **M16. ML models, serving, training:** 115 files, 0 branches. `ml/models` (37), `plan` (29), `train` (26), `serve` (23).
+- **M17. Checked codecs:** 42 files, 0 branches. `checked` (42). Names stay, so no proof changes.
+- **M18. Browser:** 64 files, 2 branches that together edit 29 of them. `web_v` (20), `js` (15), `web` (13), `aml` (8), `net` (5), `storage` (3).
 
-All OS moves are underscore-to-dot, so the 19,500 Lean references to `os_*` names stay valid. An extraction of `os.boot_sm` under both names was identical. For `png_checked`, swapping the name changed 183 of 439 lines, and all matched after reversing the swap.
+Every folder name above ends in `_mods` on disk. After M18 the direct counts are: `lib` 100, `lib/ml` 37, `lib/os` 43, `lib/audio_rt` 40, `lib/browser` 45, `lib/touch` 38, `lib/db` 43, `lib/db_mobile` 43, `lib/mvc` 42, `lib/dw` 39, `lib/web` 42. `lib/game` is at exactly 50 today and is not planned.
 
-`lib/os/net` ends at 47 and `lib/game` is at exactly 50 today. Neither has much room for new files.
+**Left for Wave 3AA-1:** `inflate_stream`, `radix_sort`, `toml` and `toml_lex`. That wave is not in any branch on `origin`, so I could not read its exact list from git. These four come from its description. Recheck before M4 and M6.
 
-### 7.2 Benchmark and asset waves, any time after W0
+### 7.2 Extra gates the owners asked for
 
-- **B1. `bench/ml`:** 155 to 32. `scorecards` (40 JSON), `gpu` (38), `frontier` (33), `ptx` (12). Four top-level Python files import the sibling `_bench_common.py`. It must stay, because 52 scripts in subfolders already find it there.
-- **B2. `bench/verify/os`:** 88 to 43. `net` (30), `ui` (15). Lean imports use module names, not paths. Three-family review still applies.
-- **B3. `bench/verify`, `bench/alien_os`, `bench/db`:** 29 negative fixtures to `neg`, 21 files to `fs`, `hal` and `net`, and 14 JSON files to `results`. `bench/verify` had 60 files at the pin and has 70 now, so it ends at 41. The others end at 39 and 38.
-- **B4. Chart SVGs:** `docs/assets/bench/ml` 100 to 36 with `recsys` (44) and `tabular` (20). `docs/assets/bench` 56 to 38. The generators own these paths, and the root README links to some of them, so the documentation maintainer must agree.
+- **M3, M17:** regenerate with `check-lean-extraction.aln --all`; `make verify-provenance`; `test_lean_extraction_gate.aln`; `proof_value.lock` in the same commit. M17 starts only after the active `--typed` migration and an explicit go from Quality.
+- **M8, M14 to M16:** `check-lean-pins.aln --all --require-lean`, `audit_proof_value.aln`, `m13_lean_ml_proofs_test.aln --require-lean`, `check_dcn_{launch,wide}_{plans,mutants}.aln`. Update `lib/ml` paths in the mutant checkers and pins in the same commit. `perf_guard/catalog.aln` must count the same files. Tell ML before the first of these starts. M8 adds `dw_gpu_pure_aln_ptxas_test.aln`.
+- **M9:** send the diff to the crypto owner before landing. `crypto_footgun_audit.aln` must read the same files.
+- **M11:** `make test-os-hal`, `build_hal.aln`, `run_os_hal_modularity_test.aln`. Start after the HAL audit, AlienFS and vault changes land.
+- **M12:** `run_os_net_modularity_test.aln` closure fixtures unchanged.
+- **M18:** closure counts in `test_browser_modcap_data_regress.aln` must not rise. Compressed Wasm size for the web, full and slim profiles unchanged. On hold until the OS owner says the browser lanes are clear.
 
-### 7.3 Blocked: `ext/ml` and `ext/ml_mobile`
+### 7.3 Benchmarks and charts, any time after W0
 
-Ten `burn/rt-*` branches have commits from 2026-12-24. All of them edit both `ext/ml/*.h` and `ext/ml/kernels/*_leaves.aln`, and four edit the Makefile. Together they touch 37 files under `ext/ml`. These waves start only after those branches land or are abandoned.
+These are plain folders, not modules. Files that import a sibling stay with it. These moves are planned but not tried: run `pincheck.py` on each, because the keep list covers only the library waves.
 
-- **E1. Kernel emitters:** about 285 files, into folders by subject. Names stay flat, and the build passes one extra root per folder (option c). Of 497 internal imports, 213 cross the proposed folders, and 92 of those are `emit_ptx_common`. Shared helpers stay in `ext/ml/kernels`.
-- **E2. Kernel leaves:** about 150 files, in at least four folders. Choose the folders after the branches land.
-- **E3. Headers:** 165 headers as pure renames with `-I` flags. `pack-ptx.aln` must recurse first.
-- **E4. `ext/ml_mobile`:** 54 to 44, by moving 10 operator files to `ops`. Two active branches edit 4 files there.
+- **B1. `bench/ml`:** 155 to 35. `scorecards` (39 JSON), `gpu` (38), `frontier` (34), `p1b` (9). `results.json` stays, as ML asked, and so does `_bench_common.py`.
+- **B2. `bench/verify/os`:** 88 to 40. `net` (31), `ui` (17). Update the certificate paths in `rv_provenance.aln`.
+- **B3. `bench/verify`** 70 to 41, `neg` (29); **`bench/alien_os`** 60 to 45, `results` (11), `reference` (4); **`bench/db`** 52 to 39, `results` (13). `rv_provenance.aln` runs from `origin/main`, so it must accept both layouts first.
+- **B4. Charts:** `docs/assets/bench/ml` 100 to 36, `recsys` (44), `tabular` (20); `docs/assets/bench` 56 to 40, `data` (16). The documentation maintainer must agree, because the README links some of them.
 
-### 7.4 Crypto: listed, not scheduled
+### 7.4 Held: `ext/ml` and `ext/ml_mobile`
 
-67 modules and `crypto_cabi.h` belong to the crypto owner:
+Of 11 `burn/rt-*` branches, 10 are already on main by patch id. Only `rt-featprep-interact` has an unmerged commit. ML must also confirm that its own waves are done before E1 to E3 start.
 
-- `crypto` and 24 `crypto_*`; `x509` and 6 `x509_*`; `asn1`, `asn1_checked`, `pem`, `pem_checked`, `noise`, `noise_pq`, `age`, `argon2`, `bech32`, `ct`; `webauth`, `webauth_jwks`;
-- 9 `acr_tls*`, 8 `acr_quic*`, `acr_grpc_tls`, `acr_http_tls_buf`;
-- `cose_checked`, `jwt_checked`, `ssh_checked`, `tls13_checked`. The first three are a judgment call.
+- **E1, E2. `ext/ml/kernels` (440):** topic folders work under any `--lib-dir` root. Every kernel build passes `--lib-dir ext/ml/kernels` once, instead of one root per folder. Keep the `ML_*_LEAVES_O` names that `rv_mk_wiring.aln` requires. Teach `check-ml-rt-size.aln` the same lookup.
+- **E3. Headers (165):** move them unchanged and add `-I` flags. First give the build, `bloat.aln` (`resolve-one-include`), `pack-ptx.aln`, `check-ml-rt-size.aln` and `m10_ptx_hygiene_test.aln` one shared list of header folders.
+- **E4. `ext/ml_mobile` (55):** needs its owner's agreement and `$(wildcard $(MLM_DIR)/*.h)` widened.
 
-To bring the root to 50, at least 49 of these 68 files must move. For the working target of 44, it is 55. `lib/crypto/` fits the existing security prefix and line budget. It would need subfolders of its own.
+The file lists for E1 to E4 are not in the move list. They depend on what those branches leave behind.
 
-### 7.5 Over 50 elsewhere, not planned here
+### 7.5 Crypto: listed, not scheduled
 
-- `examples/alienpic/assets/photos` 240, `examples/alien_os/unified_x64` 121, `examples/alien_os/boot_x64` 52
-- `tools/scripts` 67, `docs` 64, `src/comp` 58
-- 61 directories under `tests/`, owned by the test lanes
+67 modules and `crypto_cabi.h` belong to the crypto owner. Five are hook modules and stay. A suggestion that needs no rename: `crypto_mods` (20), `acr_tls_mods` (11), `x509_mods` (11, with ASN.1 and PEM), `acr_quic_mods` (8), `webauth_mods` (2), and 10 others. That leaves `lib/` at about 34.
+
+v1 suggested `lib/crypto/` for everything. That was wrong: it would move 35,506 lines into `size.lib_crypto.loc`, whose budget is 14,656. With topic folders each family keeps its present prefix and budget.
+
+### 7.6 Over 50 elsewhere, not planned here
+
+`tools/scripts` 68, `docs` 64, `src/comp` 58, `examples/alienpic/assets/photos` 240, `examples/alien_os/unified_x64` 121, `examples/alien_os/boot_x64` 52, and the `tests/` directories owned by the test lanes.
 
 ## 8. The Final Gate: `check-dir-density`
 
-- **Count:** direct entries per directory from `git ls-tree -r -z <head>`, or from the index in staged mode. Every tracked entry counts, and there are no exemptions by file type. Untracked files do not count.
-- **Baseline:** `tools/dir_density.sexp`, sorted, one `("path" count)` per line. It starts with today's 88 directories.
-- **Limit:** for each directory, the smallest of:
-  - the entry in the pushed table, or 50 if there is none;
-  - the entry in the table on the comparison commit, or 50 if there is none;
-  - the larger of 50 and the directory's actual count on the comparison commit.
-- **Why three values:** the table lets CI check `main` on its own. The older table stops a push from editing its own limit. The actual count stops slack: if a directory falls from 88 to 70, it cannot return to 88 even if nobody updated the table.
-- **Comparison commit:** `origin/main` for a push to main, and the merge base for a topic push, so an old branch is not blamed for splits it has not merged.
-- **New directories:** the limit is 50 from the first commit. Renaming an oversized directory creates a new path, so it must be split.
-- **Merges:** check the merged tree. Two branches can each add the 50th file and merge to 51. The later push fails and moves one file.
-- **After a split, old branches:** Git follows a moved file, but a new file added to a directory that still exists stays there. The gate then fails on main with the name of the directory.
-- **Table errors that fail:** missing or unreadable table, duplicate or unsorted entries, an entry for a missing directory, an entry of 50 or less, a new entry, a raised entry.
-- **No silent raise:** there is no environment variable, flag or trailer. The table, the gate module and `check_pre_push.aln` all require three reviews, and deleting the table fails, as it does for the CI coverage allowlist.
-- **Lowering:** `--tighten` rewrites each entry to the smaller of its value and the real count. Use it after a merge conflict too.
-- **Placement:** the logic goes in `tools/scripts/gates/dir_density.aln`, imported as `gates.dir_density`. `check_pre_push.aln` has 163 lines left under its 3,000-line cap, so it gets only the call. The pre-commit, pre-push and CI paths all use it.
-- **Tests:** 50 passes and 51 fails; a grandfathered directory may shrink or stay but not grow; a new directory at 51; a raised or added entry; slack that is reused; a renamed oversized directory; two branches that merge to 51; staged deletions; a path with spaces; a deleted table.
+**No table.** The limit for a directory is the larger of 50 and its own count in the comparison tree. History is the baseline, so there is no file to raise, forget or conflict on. This replaces the v1 table, which rejected its own first commit.
+
+- **Count:** direct tracked files per directory in the candidate tree. The repository root is `.`.
+- **Comparison tree:**
+  - staged check: `HEAD`, using `git write-tree` on the index. With unmerged entries `write-tree` fails, and so does the check. During a merge, each parent is compared and the larger count wins;
+  - push to main: the remote's current commit;
+  - topic push: the merge base with `origin/main`;
+  - pull request: the merged tree from `git merge-tree`, against the base branch.
+- **Old branches:** a branch from before the gate, or before a split, is compared with its own merge base, so it passes unless it adds files to a full directory.
+- **New or renamed directories:** the limit is 50 at once.
+- **Merges:** two branches can each reach 50 and merge to 51. The second push fails.
+- **Reverts:** a revert of a split needs a trailer, `Dir-Density-Revert: <split sha>`. The named commit must be on main. The limit becomes the count before that commit, so extra files still fail. The commit needs three reviews.
+- **One module, one file:** fail if two files under `lib/` declare the same module.
+- **No silent raise:** there is no flag, variable or number to edit. W0 adds `tools/scripts/pre_push/` to `three-llm-path-p`, so the gate's own files require three reviews.
+- **New files after W0:** put a new `lib/` file in a topic folder or a package. The error message names the topic folders of that package.
+- **Start in two steps:** replayed on 682 commits on main since 2026-12-22, the rule would have rejected 130 (19%), mostly in `ext/ml/kernels`, `tests/multi_target`, `tests/ml/ffi` and `lib`. So from W0 it blocks any directory that is at or under 50, and only warns for the ones still over. One reviewed line makes it blocking everywhere after the last split.
+- **Placement:** [`check_pre_push.aln`](../../../tools/scripts/check_pre_push.aln) has 4 lines left under its 3,000-line cap. The engine is a separate script, `tools/scripts/pre_push/dir_density.aln`, run from the trusted archive, as the CI coverage engine already is. There is no new import, so the legacy hook self-test, which archives only `lib` and `check_pre_push.aln`, still passes. If the trusted copy lacks the engine, the check prints `PENDING`.
+- **Pure-move format exception:** Core and Quality approved skipping the format check for a file that is byte-identical to one deleted in the same commit. It goes in the same folder, matches one to one, and has negative tests for a one-byte edit and for two copies of one deletion.
+
+A model of the rule passes 16 cases on real git repositories: first commit, old branches, two branches that merge to 51, regrowth after a split, plain and marked reverts, a revert with an extra file, staged deletion, a renamed full directory, a path with a space, and an unmerged index.
 
 ## 9. Decisions That Need an Owner
 
-1. **Library lead:** approve breaking old names without aliases, as before, and publish the name list for outside users.
-2. **Crypto owner:** schedule the 49 or more root files, decide who owns `cose`, `jwt` and `ssh`, close the three-review gap in Section 6.2, and review the edits to the crypto audits.
-3. **ML owners:** approve the `lib/ml` folders (W18 to W20) and name the point at which the `ext/ml` waves may start.
-4. **OS and browser owners:** approve W15 to W17 and W21.
-5. **Proof owners:** confirm that W22 is worth re-checking 42 proof suites. The alternative is to leave the checked codecs at the root, which then cannot reach 50.
-6. **Documentation maintainer:** approve one README link for each new top-level `lib/` folder, which the layout check requires, and the chart paths in B4.
-7. **Budget owner:** decide what happens if `size.lib.loc` is over its limit when a wave is ready.
+Owners approved parts of v1. The recommendation changed, so these need a new answer.
 
-## 10. Limits of This Evidence
+1. **Library lead (Core):** approve topic folders and the `_mods` suffix. This replaces the approval for renaming without aliases.
+2. **Everyone with a checkout:** agree on a date to rebuild tools and reinstall hooks after W0. Without that, moved modules are not found.
+3. **Quality:** approve the table-free gate, its two-step start, and the revert trailer. Confirm when M17 may start.
+4. **ML:** confirm the `lib/ml` folders (contents as in v1, new folder names), who owns `ptx_dw`, and when E1 to E3 may start.
+5. **OS and browser:** confirm M11 to M13 and M18 with the new folder names. The audits in 6.1 are yours to review.
+6. **Crypto:** accept or change the suggestion in 7.5. Review the M9 diff.
+7. **Documentation:** approve one README sentence on topic folders, and the chart paths in B4.
+8. **`alien-sci` and private users:** no import changes. Rebuild the tools when updating past M1.
 
-- Two of the 22 library waves were tried. Both were type-checked, and only the image wave had a sample of AIR comparisons. No test suites, Lean checks or performance runs were done for either.
-- Import counts for later waves come from a scan. The active-branch counts will change.
-- `--stdlib-cache` rejected one PNG test on unmodified main with `cross-unit interface of 8 uses Wave-T21 records without the t21 marker`. That failure is separate from this plan.
-- Private consumers of these modules were not measured.
+## 10. Response to the v1 Reviews
+
+Finding numbers are from the three round 1 reviews.
+
+**neon**
+
+- **C1, Lean output changes under renaming:** correct. Not applicable now, because no name changes. Zero drift is measured, not assumed (Section 5).
+- **C2, the four-layer proof is unsound:** correct. Dropped. The proof is now byte-identical binaries from unmodified source.
+- **H1, import rewriting corrupts macros, fixtures and generators:** not applicable. No import, symbol or string that names a module is rewritten.
+- **H2, checks that cover less:** fixed in 6.1, 6.2, 6.4 and 7.4. The name-pattern checks need no change. `size.lib_ml.loc` already recurses.
+- **H3, the gate rejects old branches, and staged mode and pull requests are undefined:** fixed in Section 8.
+- **H4, `lib/crypto/` breaks its budget:** correct. Fixed in 7.5.
+- **M1, private users not measured, and no single migration step:** no import breaks. The remaining cost is one tool rebuild (Section 9).
+- **M2, README lockstep, large waves, no list or collision check:** fixed in 6.2, Section 7 and the move list. Paths are unique, and no module name appears twice in a package.
+- **L1, counting terms and the root key:** fixed in Section 8.
+- **L2, struct tag count mixed `.aln` and `.lean`:** not applicable.
+- **Q1:** `aql_session.aln` stays. **Q2:** no import of a private user changes.
+
+**opus**
+
+- **H1, stored migration checksums:** correct and reproduced. Not applicable now; the old database opens (Section 5).
+- **H2, checks that match partial names:** names do not change, so those checks keep working. The path-based ones are in 6.1.
+- **M1, reversed comparison hides wrong strings:** fixed. Nothing is reversed.
+- **M2, a new file name shadows a root module:** fixed. File names do not change. Each moved file was also type-checked as an entry (Section 5).
+- **M3, the gate rejects its first commit:** fixed. No table.
+- **M4, a wave cannot be reverted:** fixed with the revert trailer.
+- **M5, wasm size changes:** not applicable. Output is identical.
+- **M6, the name list is missing:** fixed. The path list is committed.
+- **L1, `burn/rt-*` is nearly landed:** correct. Fixed in 7.4.
+- **L2, growth stops at W0:** fixed in Section 8.
+- **L3, option b undersold:** fixed in Section 4.
+
+**astra**
+
+- **C1, changed answers with equal binary size:** correct and reproduced, for both programs. Not applicable now; both binaries are byte-identical.
+- **H1, lexical and inline-module capture:** not applicable. No symbol is rewritten.
+- **H2, contradictory string rules:** not applicable for module names. Path strings are covered in 6.5.
+- **H3, waves need edits to crypto files:** resolved. No import changes. Comment edits in seven crypto-owned files are skipped (6.5).
+- **H4, AlienNet checks lose their subject:** fixed. The audit is patched and run (Section 5).
+- **H5, Lean manifest and mutant tools reject dotted names:** the grammar stays, because names stay. The path lookups are in 3 and 6.2.
+- **H6, a new import breaks the legacy hook test:** fixed. The engine is a separate archived script.
+- **H7, ML hygiene covers less:** fixed in 6.1, with an exact list and the floor.
+- **M1, `-I` flags do not repair the include scanner:** accepted. Precondition of E3.
+- **M2, M3, table start-up, `--tighten` and reused slack:** fixed. No table.
+- **M4, the crypto budget:** correct. Fixed in 7.5.
