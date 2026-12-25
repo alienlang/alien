@@ -59,15 +59,18 @@
            (v (if (and not-c (fx> v0n 64) (not (css-clean-ws? v0 0 v0n)))
                 (css-trim (css-collapse-ws v0 0 v0n nil t (strbuf-new (_cu/imin v0n 256)))) v0))
            (vn (len v))
-           (kw (let* ((tv (css-trim v)) (tn (len tv)))
-                 (if (and (fx>= tn 5) (fx<= tn 12)) (c4/c4-tab-k "|initial=1|inherit=2|unset=3|revert-layer=4|revert=5|" (css-fast-lo tv) 0) 0)))
+           (tv (if (or (fx= vn 0) (and (not (css-ws? (byte v 0))) (not (css-ws? (byte v (fx- vn 1)))))) v (css-trim v)))
+           (tn (len tv))
+           (kw (if (and (fx>= tn 5) (fx<= tn 12)) (c4/c4-tab-k "|initial=1|inherit=2|unset=3|revert-layer=4|revert=5|" (css-fast-lo tv) 0) 0))
+           (has-lp? (fx>= (bytes-find-byte v 0 40) 0))
            (flags0 (fxor (if imp 1 0)
                          (cond ((fx= kw 4) 32) ((fx= kw 5) 64) ((fx> kw 0) (fxshl kw 2))
+                               ((not has-lp?) 0)
                                ((css-has-var? v) 2)
                                ((and (not cp?) (fx> vn 512) (fx<= vn 16384) (lim/tbl-has? ";background;background-image;" prop)
                                      (let ((lo (css-fast-lo v))) (or (fx>= (string-find lo "gradient(" 0) 0) (fx>= (string-find lo "url(" 0) 0)))) 16)
                                (t 0))))
-           (flags (if (and (fx>= vn 6) (fx>= (css-find-attr-ci v 0) 0)) (fxor flags0 256) flags0)))
+           (flags (if (and has-lp? (fx>= vn 6) (fx>= (css-find-attr-ci v 0) 0)) (fxor flags0 256) flags0)))
       (make-cssdecldata prop v flags)))
   ;; Parsed CSS rule with precomputed specificity key (`spec-key`: ids, classes, tags) and source order.
   (struct CssRule (selector str) (specificity i64) (decls (list CssDecl)) (order i64))
@@ -174,16 +177,27 @@
                  (t (let ((rp (url-rp s j n))) (if (fx< rp n) (fx+ rp 1) n)))))
              e)))
         (t (fx+ i 1)))))
-  ;; First index in [i, n) of byte c1 or c2 outside strings, unquoted url(...), escapes, and `()`/`[]` nesting (`-1` if unclosed or absent).
-  (def- find-unquoted ((s str) (i i64) (n i64) (c1 i64) (c2 i64) (pd i64) (bd i64)) -> i64
+  ;; True when any `(` in `s[i..)` is immediately preceded by ASCII case-insensitive `url` (conservative check for fast scanners).
+  (def- has-url-paren? ((s str) (i i64)) -> bool
+    (let ((p (bytes-find-byte s i 40)))
+      (cond ((fx< p 0) nil)
+            ((and (fx>= p 3) (_cu/ci-match? s (fx- p 3) "url(" 0 4)) t)
+            (t (has-url-paren? s (fx+ p 1))))))
+  ;; True when `s` has zero backslashes and zero ASCII case-insensitive `url(` sequences (guarantees `atom-end` never needs ident/url/escape scanning).
+  (def- no-url-bsl? ((s str)) -> bool
+    (and (fx< (bytes-find-byte s 0 92) 0) (not (has-url-paren? s 0))))
+  ;; First index in [i, n) of byte c1 or c2 outside strings, unquoted url(...), escapes, and `()`/`[]` nesting (`-1` if absent).
+  ;; `no-ub?=t` skips `atom-end`/`ident-end` on plain bytes when caller proved zero `\` and zero `url(`.
+  (def- find-unquoted ((s str) (i i64) (n i64) (c1 i64) (c2 i64) (pd i64) (bd i64) (no-ub? bool)) -> i64
     (if (fx>= i n) -1
       (let ((b (byte s i)))
         (cond ((and (fx= pd 0) (fx= bd 0) (or (fx= b c1) (fx= b c2))) i)
-              ((fx= b 40) (find-unquoted s (fx+ i 1) n c1 c2 (fx+ pd 1) bd))
-              ((fx= b 41) (find-unquoted s (fx+ i 1) n c1 c2 (if (fx> pd 0) (fx- pd 1) 0) bd))
-              ((fx= b 91) (find-unquoted s (fx+ i 1) n c1 c2 pd (fx+ bd 1)))
-              ((fx= b 93) (find-unquoted s (fx+ i 1) n c1 c2 pd (if (fx> bd 0) (fx- bd 1) 0)))
-              (t (find-unquoted s (atom-end s i n) n c1 c2 pd bd))))))
+              ((and no-ub? (or (fx= b 34) (fx= b 39))) (find-unquoted s (css-skip-str s (fx+ i 1) n b) n c1 c2 pd bd t))
+              ((fx= b 40) (find-unquoted s (fx+ i 1) n c1 c2 (fx+ pd 1) bd no-ub?))
+              ((fx= b 41) (find-unquoted s (fx+ i 1) n c1 c2 (if (fx> pd 0) (fx- pd 1) 0) bd no-ub?))
+              ((fx= b 91) (find-unquoted s (fx+ i 1) n c1 c2 pd (fx+ bd 1) no-ub?))
+              ((fx= b 93) (find-unquoted s (fx+ i 1) n c1 c2 pd (if (fx> bd 0) (fx- bd 1) 0) no-ub?))
+              (t (find-unquoted s (if no-ub? (fx+ i 1) (atom-end s i n)) n c1 c2 pd bd no-ub?))))))
   ;; Splits `s` on byte `sep` outside quoted strings, escapes and `()[]{}` nesting, capped at `cap` segments (reuses `decl-seg-end`).
   (def- split-top ((s str) (sep i64) (cap i64)) -> (list str)
     (split-top-go s 0 (len s) sep cap nil))
@@ -259,17 +273,17 @@
   ;; Pure CSS Selectors Level 4 specificity scanner (bounded depth <= 8; handles `#id`, `.class`, `[attr]`, `:pseudo`, `::pseudo`, `:where`/`:is`/`:not`/`:has`, `:nth-[last-]child(An+B of S)`).
   (def- spec-l4-arm ((s str) (i i64) (end i64) (sp i64) (dep i64)) -> i64
     (if (or (fx>= i end) (fx> dep 8)) sp
-      (let ((ch (lim/lim-b-at s i)))
+      (let ((ch (byte s i)))
         (bind (ni add)
           (cond
             ((or (fx= ch 34) (fx= ch 39)) (values (css-skip-str s (fx+ i 1) end ch) 0))
             ((fx= ch 91) (let ((rb (find-close-str s (fx+ i 1) end -1 93 1))) (values (if (fx< rb 0) end (fx+ rb 1)) 1000000)))
             ((or (fx= ch 35) (fx= ch 46)) (values (ident-end s (fx+ i 1) end) (if (fx= ch 35) 1000000000000 1000000)))
             ((fx= ch 58)
-             (if (and (fx< (fx+ i 1) end) (fx= (lim/lim-b-at s (fx+ i 1)) 58))
+             (if (and (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 58))
                (values (ident-end s (fx+ i 2) end) 1)
                (let* ((ne (ident-end s (fx+ i 1) end)) (nm (css-fast-lo (sub s (fx+ i 1) ne))))
-                 (if (and (fx< ne end) (fx= (lim/lim-b-at s ne) 40))
+                 (if (and (fx< ne end) (fx= (byte s ne) 40))
                    (let* ((rp (css-find-paren s (fx+ ne 1) end 1)) (re (if (fx< rp 0) end rp))
                           (a1 (cond ((lim/lim-se? nm "where") 0)
                                     ((lim/tbl-has? ";is;not;has;" nm) (if (fx>= dep 8) 0 (spec-l4-list s (fx+ ne 1) re 0 (fx+ dep 1))))
@@ -279,8 +293,8 @@
                                     (t 1000000))))
                      (values (if (fx< rp 0) end (fx+ rp 1)) a1))
                    (values ne (if (lim/tbl-has? ";before;after;first-letter;first-line;" nm) 1 1000000))))))
-            ((and (or (fx= i 0) (let ((p (lim/lim-b-at s (fx- i 1)))) (or (css-sep? p) (fx>= (bytes-find-byte ">+~(," 0 p) 0))))
-                  (or (escape-at? s i end) (_cu/ascii-alpha? ch)))
+            ((and (or (fx= i 0) (let ((p (byte s (fx- i 1)))) (or (css-sep? p) (fx= p 62) (fx= p 43) (fx= p 126) (fx= p 40) (fx= p 44))))
+                  (or (_cu/ascii-alpha? ch) (escape-at? s i end)))
              (values (ident-end s i end) 1))
             (t (values (fx+ i 1) 0)))
           (spec-l4-arm s ni end (if (fx= add 0) sp (spec-add sp add)) dep)))))
@@ -356,9 +370,27 @@
        (values (fx+ e 1) (fx+ depth 1) (ctx-enter ctx (fx+ depth 1) t) acc))
       ((ident-is? s i e "type") (values (fx+ e 1) (fx+ depth 1) (ctx-enter ctx (fx+ depth 1) nil) acc))
       (t (values e depth ctx acc))))
-  ;; Every URL the CSS slice s names, in source order (`extract-all-urls-loop`).
+  ;; Every URL the CSS slice s names, in source order (`extract-all-urls-loop`; O(1) skip when no URL construct can appear).
   (def- extract-all-urls ((s str)) -> (list str)
-    (extract-all-urls-loop s 0 (len s) 0 nil nil))
+    (if (and (fx< (bytes-find-byte s 0 92) 0) (fx< (bytes-find-byte s 0 64) 0)
+             (not (has-url-paren? s 0)) (fx< (string-find s "src(" 0) 0) (fx< (string-find s "set(" 0) 0)
+             (not (_cu/has-upper? s 0 (len s))))
+      nil
+      (extract-all-urls-loop s 0 (len s) 0 nil nil)))
+  ;; Fast top-level `;` segment scanner for escape-free, `url(`-free strings: returns `(values seg-e clean?)`
+  ;; where `clean?=t` guarantees zero `!`, `"`, `'`, `(`, `)`, `<`, `[`, `]`, `{`, `}` bytes inside `[i, seg-e)`.
+  (def- decl-seg-fast ((s str) (i i64) (end i64) (depth i64) (clean? bool)) -> (values i64 bool)
+    (if (fx>= i end) (values end clean?)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= depth 0) (fx= b 59)) (values i clean?))
+          ((or (and (fx>= b 94) (fx<= b 122)) (and (fx>= b 61) (fx<= b 90)) (and (fx>= b 42) (fx<= b 58)) (fx= b 32))
+           (decl-seg-fast s (fx+ i 1) end depth clean?))
+          ((or (fx= b 34) (fx= b 39)) (decl-seg-fast s (css-skip-str s (fx+ i 1) end b) end depth nil))
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (decl-seg-fast s (fx+ i 1) end (fx+ depth 1) nil))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125)) (decl-seg-fast s (fx+ i 1) end (if (fx> depth 0) (fx- depth 1) 0) nil))
+          ((or (fx= b 33) (fx= b 60)) (decl-seg-fast s (fx+ i 1) end depth nil))
+          (t (decl-seg-fast s (fx+ i 1) end depth clean?))))))
   ;; Scan end of one top-level `sep`-terminated segment inside `s[i, end)` (when `no-bang?` is true, also stops on top-level `!` for CSSOM validation).
   (def- decl-seg-end ((s str) (i i64) (end i64) (sep i64) (depth i64) (no-bang? bool)) -> i64
     (if (fx>= i end) end
@@ -432,18 +464,35 @@
   ;; Append `(prop, val, imp)` to `decls`, pre-folding context-free `z-index` math through bounded memo `zm`, returning `(decls1 . zm1)`.
   (def css-add-decl-m ((prop str) (val str) (imp bool) (decls (list CssDecl)) (zm (map str i64))) -> (pair (list CssDecl) (map str i64))
     (bind (ds1 z1) (add-decl-go prop val imp decls zm) (cons ds1 z1)))
-  ;; Fast cold declaration splitter without URL extraction, threading bounded `z-index` memo `zm` (`rem < 0`: unlimited `;` segments; `rem >= 0`: cap at `rem` raw `;` segments).
+  ;; Fast cold declaration splitter without URL extraction, threading bounded `z-index` memo `zm` (`rem < 0`: unlimited `;` segments; `rem >= 0`: cap at `rem` raw `;` segments; `no-ub?` enables fast escape/url-free scan).
+  (def- parse-decls-fast-go ((s str) (i i64) (end i64) (rem i64) (no-ub? bool) (decls (list CssDecl)) (zm (map str i64))) -> (values (list CssDecl) (map str i64))
+    (if (or (fx>= i end) (fx= rem 0))
+      (values (lim/lim-rv decls) zm)
+      (bind (seg-e clean?)
+        (if no-ub? (decl-seg-fast s i end 0 t) (values (decl-seg-end s i end 59 0 nil) nil))
+        (let* ((a (css-trim-l s i seg-e))
+               (b (css-trim-r s seg-e a))
+               (col
+                 (cond
+                   ((or (fx>= a b) (fx= (byte s a) 64)) -1)
+                   (no-ub? (find-b s a b 58))
+                   (t (find-decl-colon s a b)))))
+          (bind (ds1 z1)
+            (if (fx<= col a) (values decls zm)
+              (let* ((pe (if no-ub? (css-trim-r s col a) (prop-end s a col)))
+                     (raw-p (sub s a pe))
+                     (prop (if no-ub?
+                             (if (and (fx>= (fx- pe a) 2) (fx= (byte s a) 45) (fx= (byte s (fx+ a 1)) 45))
+                               raw-p (css-fast-lo raw-p))
+                             (norm-prop-name s a pe)))
+                     (va (css-trim-l s (fx+ col 1) b))
+                     (ie (if clean? -1 (strip-imp-end s va b))) (imp (fx>= ie 0)) (ve (if imp ie b)))
+                (if (or (fx= (len prop) 0) (and (not clean?) (not (w17/v17-delims-ok? s va ve t)))) (values decls zm)
+                  (add-decl-go prop (if (fx>= va ve) "" (sub s va ve)) imp decls zm))))
+            (parse-decls-fast-go s (if (fx< seg-e end) (fx+ seg-e 1) end) end (if (fx> rem 0) (fx- rem 1) rem) no-ub? ds1 z1))))))
+  ;; Entry wrapper preserving `(s i end rem decls zm)` signature while computing `no-ub?` once when not already known.
   (def- parse-decls-fast ((s str) (i i64) (end i64) (rem i64) (decls (list CssDecl)) (zm (map str i64))) -> (values (list CssDecl) (map str i64))
-    (if (or (fx>= i end) (fx= rem 0)) (values (lim/lim-rv decls) zm)
-      (let* ((seg-e (decl-seg-end s i end 59 0 nil)) (a (css-trim-l s i seg-e)) (b (css-trim-r s seg-e 0))
-             (col (if (or (fx>= a b) (fx= (lim/lim-b-at s a) 64)) -1 (find-decl-colon s a b))))
-        (bind (ds1 z1)
-          (if (fx<= col a) (values decls zm)
-            (let* ((prop (norm-prop-name s a (prop-end s a col))) (va (css-trim-l s (fx+ col 1) b))
-                   (ie (strip-imp-end s va b)) (imp (fx>= ie 0)) (ve (if imp ie b)))
-              (if (or (fx= (len prop) 0) (not (w17/v17-delims-ok? s va ve t))) (values decls zm)
-                (add-decl-go prop (if (fx>= va ve) "" (sub s va ve)) imp decls zm))))
-          (parse-decls-fast s (if (fx< seg-e end) (fx+ seg-e 1) end) end (if (fx> rem 0) (fx- rem 1) rem) ds1 z1)))))
+    (parse-decls-fast-go s i end rem (no-url-bsl? s) decls zm))
   ;; Fast cold declaration parser threading caller's bounded `z-index` memo `zm` (comments stripped when `/` present, no URL list extraction).
   (def css-parse-decls-fast-m ((raw str) (zm (map str i64))) -> (pair (list CssDecl) (map str i64))
     (let ((clean (if (fx>= (bytes-find-byte raw 0 47) 0) (css-strip-comments raw) raw)))
@@ -469,13 +518,22 @@
         (if (fx>= ord max-rules) (values acc (fx+ max-rules 1))
           (add-sel-rules-go (lim/lim-tl sels) decls (fx+ ord 1) lid max-rules
             (cons (make-cssrule sl (css-specificity-of sl) decls (if (fx> lid 0) (fxor (fxshl lid 24) ord) ord)) acc))))))
-  ;; Find matching closing '}' from pos after '{' (`pb?=t`: track `{}`, `()`, `[]` per CSS2.1 §4.2 forgiving mode; `pb?=nil`: `{}` only for strict URL extraction).
-  (def- find-brace-go ((s str) (i i64) (n i64) (stk (list i64)) (pb? bool)) -> i64
-    (if (fx>= i n) -1 (let ((b (lim/lim-b-at s i))) (cond
-          ((or (fx= b 123) (and pb? (or (fx= b 40) (fx= b 91)))) (find-brace-go s (fx+ i 1) n (cons (if (fx= b 40) 41 (fx+ b 2)) stk) pb?))
-          ((or (fx= b 125) (and pb? (or (fx= b 41) (fx= b 93)))) (if (and (not (null stk)) (fx= (lim/lim-hd stk) b)) (if (null (lim/lim-tl stk)) i (find-brace-go s (fx+ i 1) n (lim/lim-tl stk) pb?)) (find-brace-go s (fx+ i 1) n stk pb?)))
-          (t (find-brace-go s (atom-end s i n) n stk pb?))))))
-  (def- find-matching-brace ((s str) (i i64) (n i64) (pb? bool)) -> i64 (find-brace-go s i n (list 125) pb?))
+  ;; Find matching closing '}' from pos after '{' (`pb?=t`: track `{}`, `()`, `[]` per CSS2.1 Sec 4.2; `no-ub?=t`: skip `atom-end` on plain bytes).
+  (def- find-brace-go ((s str) (i i64) (n i64) (stk (list i64)) (pb? bool) (no-ub? bool)) -> i64
+    (if (fx>= i n) -1
+      (let ((b (byte s i)))
+        (cond
+          ((and no-ub? (or (and (fx>= b 94) (fx<= b 122)) (and (fx>= b 42) (fx<= b 90)) (fx= b 32)))
+           (find-brace-go s (fx+ i 1) n stk pb? t))
+          ((and no-ub? (or (fx= b 34) (fx= b 39))) (find-brace-go s (css-skip-str s (fx+ i 1) n b) n stk pb? t))
+          ((or (fx= b 123) (and pb? (or (fx= b 40) (fx= b 91))))
+           (find-brace-go s (fx+ i 1) n (cons (if (fx= b 40) 41 (fx+ b 2)) stk) pb? no-ub?))
+          ((or (fx= b 125) (and pb? (or (fx= b 41) (fx= b 93))))
+           (if (and (not (null stk)) (fx= (car stk) b))
+             (if (null (cdr stk)) i (find-brace-go s (fx+ i 1) n (cdr stk) pb? no-ub?))
+             (find-brace-go s (fx+ i 1) n stk pb? no-ub?)))
+          (t (find-brace-go s (if no-ub? (fx+ i 1) (atom-end s i n)) n stk pb? no-ub?))))))
+  (def- find-matching-brace ((s str) (i i64) (n i64) (pb? bool)) -> i64 (find-brace-go s i n (list 125) pb? nil))
   ;; Media Queries 4 evaluator (1x-DPR, fine-pointer, scripting off; `df`: bit0=dark, bit1=reduced-motion).
   (def css-eval-mq4 ((cond-s str) (vw-px i64) (vh-px i64) (df i64)) -> bool
     (if (fx> (len cond-s) 4096) nil
@@ -512,7 +570,7 @@
       (if (fx>= acc 1000000000) 1000000000 (read-dec-px s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (lim/lim-b-at s i) 48))))
       acc))
   ;; Top-level declaration text of a nested ruleset body s[i, end) with its nested `hdr { ... }` blocks removed (keeps `prop: { ... }` declaration values).
-  (def- nest-decl-text ((s str) (i i64) (end i64) (sb !strbuf)) -> str (let ((p (find-unquoted s i end 59 123 0 0))) (cond
+  (def- nest-decl-text ((s str) (i i64) (end i64) (sb !strbuf)) -> str (let ((p (find-unquoted s i end 59 123 0 0 nil))) (cond
         ((fx< p 0) (strbuf-to-str (strbuf-push-slice! sb s i end))) ((fx= (lim/lim-b-at s p) 59) (nest-decl-text s (fx+ p 1) end (strbuf-push-slice! sb s i (fx+ p 1))))
         (t (let* ((rb (find-matching-brace s (fx+ p 1) end t)) (trp (css-trim-r s p i)))
              (cond ((fx< rb 0) (strbuf-to-str sb)) ((and (fx> trp i) (fx= (lim/lim-b-at s (fx- trp 1)) 58)) (nest-decl-text s (fx+ rb 1) end (strbuf-push-slice! sb s i (fx+ rb 1))))
@@ -649,13 +707,13 @@
   ;; Shared quote-, escape-, and bracket-aware selector scanner (`pse?=nil`: last top-level combinator index; `pse?=t`: `1` if pseudo-element present else `0`).
   (def- sel-scan ((s str) (i i64) (n i64) (d i64) (best i64) (pse? bool)) -> i64
     (if (fx>= i n) best
-      (let ((b (lim/lim-b-at s i)))
+      (let ((b (byte s i)))
         (if (and pse? (fx= d 0) (fx= b 58))
-          (if (and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 58)) 1
+          (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 58)) 1
             (let ((e (ident-end s (fx+ i 1) n)))
               (if (lim/tbl-has? ";before;after;first-letter;first-line;" (css-fast-lo (sub s (fx+ i 1) e))) 1 (sel-scan s e n 0 0 t))))
           (let ((ni (cond ((or (fx= b 34) (fx= b 39)) (css-skip-str s (fx+ i 1) n b))
-                          ((escape-at? s i n) (escape-end s i n)) (t (fx+ i 1))))
+                          ((and (fx= b 92) (escape-at? s i n)) (escape-end s i n)) (t (fx+ i 1))))
                 (nd (cond ((or (fx= b 40) (fx= b 91)) (fx+ d 1)) ((and (or (fx= b 41) (fx= b 93)) (fx> d 0)) (fx- d 1)) (t d)))
                 (nb (if (and (not pse?) (fx= d 0) (or (css-ws? b) (fx= b 62) (fx= b 43) (fx= b 126))) i best)))
             (sel-scan s ni n nd nb pse?))))))
@@ -664,29 +722,30 @@
     (if (null sels) seen?
       (let ((sl (css-trim (lim/lim-hd sels))))
         (cond ((fx= (len sl) 0) (all-pseudo-sels? (lim/lim-tl sels) seen?))
+              ((and (fx< (bytes-find-byte sl 0 58) 0)) nil)
               ((fx= (sel-scan sl 0 (len sl) 0 0 t) 1) (all-pseudo-sels? (lim/lim-tl sels) t)) (t nil)))))
-  ;; Rules of one (possibly nested) ruleset body `s[a, b)` under selectors `sels`, threading bounded `z-index` memo in `acc` (skips `z-index` eval on pseudo-only rules).
+  ;; Rules of one (possibly nested) ruleset body `s[a, b)` under selectors `sels`, threading bounded `z-index` memo in `acc` (`md = (mx<<5)|(no-ub<<4)|depth`).
   (def- nest-rule ((s str) (a i64) (b i64) (sels (list str)) (efl i64) (md i64) (acc SheetAcc)) -> SheetAcc
-    (let* ((depth (fxand md 15)) (mx (fxshr md 4)) (forg (fx= (fxand efl 1) 1))
+    (let* ((depth (fxand md 15)) (no-ub? (not (fx= (fxand md 16) 0))) (mx (fxshr md 5)) (forg (fx= (fxand efl 1) 1))
            (nested (and (fx< depth 8) (fx>= (find-b s a b 123) 0)))
            (po? (all-pseudo-sels? sels nil)) (zm0 (if po? (mi-p (map) " __zb" 262144) (sheetacc-zm acc)))
            (srem (if po? (mi-g (sheetacc-zm acc) " __ps" -1) -1))
            (ds-s (if nested (nest-decl-text s a b (strbuf-new (fx- b a))) s))
            (ds-a (if nested 0 a)) (ds-b (if nested (len ds-s) b)))
-      (bind (ds zm1) (parse-decls-fast ds-s ds-a ds-b srem nil zm0)
+      (bind (ds zm1) (parse-decls-fast-go ds-s ds-a ds-b srem (and no-ub? (not nested)) nil zm0)
         (bind (rs1 ord1) (if (and nested (null ds)) (values (sheetacc-rules acc) (sheetacc-ord acc))
                            (add-sel-rules sels ds (sheetacc-ord acc) (mi-g (sheetacc-zm acc) " __cl" 0) mx (sheetacc-rules acc)))
           (let ((acc1 (make-sheetacc rs1 (add-urls forg ds-s ds-a ds-b (sheetacc-urls acc)) ord1 (if po? (sheetacc-zm acc) zm1))))
             (if (or (not nested) (fx> ord1 mx)) acc1 (nest-blocks s a b sels efl md acc1)))))))
   ;; Expands the nested `hdr { ... }` blocks of `s[i, end)`, threading bounded `z-index` memo in `acc`.
   (def- nest-blocks ((s str) (i i64) (end i64) (sels (list str)) (efl i64) (md i64) (acc SheetAcc)) -> SheetAcc
-    (let ((p (find-unquoted s i end 59 123 0 0)))
+    (let ((p (find-unquoted s i end 59 123 0 0 nil)))
       (cond
-        ((or (fx< p 0) (fx> (sheetacc-ord acc) (fxshr md 4))) acc)
-        ((fx= (lim/lim-b-at s p) 59) (nest-blocks s (fx+ p 1) end sels efl md acc))
+        ((or (fx< p 0) (fx> (sheetacc-ord acc) (fxshr md 5))) acc)
+        ((fx= (byte s p) 59) (nest-blocks s (fx+ p 1) end sels efl md acc))
         (t
          (let* ((rb0 (find-matching-brace s (fx+ p 1) end (fx= (fxand efl 1) 1))) (rb (if (fx< rb0 0) end rb0))
-                (raw-h (css-trim (sub s i p))) (hn (len raw-h)) (at? (and (fx> hn 0) (fx= (lim/lim-b-at raw-h 0) 64)))
+                (raw-h (css-trim (sub s i p))) (hn (len raw-h)) (at? (and (fx> hn 0) (fx= (byte raw-h 0) 64)))
                 (ak (if at? (at-rule-kind (css-fast-lo raw-h) efl) -1))
                 (cs (cond (at? (if (fx= ak 1) sels nil)) ((fx= hn 0) nil) (t (nest-comb sels sels (split-top raw-h 44 16) nil 16))))
                 (acc1 (if (null cs)
@@ -724,9 +783,10 @@
                (close-eof-go s (fx+ i 1) n nq nd (strbuf-push-byte! sb b))))))))
   ;; Repair unclosed strings/parentheses at EOF of an unclosed ruleset body `s[a..b)`.
   (def- close-eof-body ((s str) (a i64) (b i64)) -> str (close-eof-go s a b 0 0 (strbuf-new (fx+ (fx- b a) 4))))
-  ;; Main stylesheet parser loop with work/rule caps, @media/@import/@layer handling, and bounded `z-index` memo in `acc` (`efl = (vw<<2)|(dark<<1)|forg`, `md = (max-rules<<4)|depth`).
+  ;; Main stylesheet parser loop with work/rule caps, @media/@import/@layer handling, and bounded `z-index` memo in `acc` (`efl = (vw<<2)|(dark<<1)|forg`, `md = (max-rules<<5)|(no-ub<<4)|depth`).
   (def- parse-sheet-loop ((s str) (i0 i64) (n i64) (efl i64) (md i64) (lpref str) (acc SheetAcc)) -> (res/Result SheetAcc str)
-    (let* ((i (css-trim-l s i0 n)) (forg (fx= (fxand efl 1) 1)) (depth (fxand md 15)) (mx (fxshr md 4)) (ord (sheetacc-ord acc))
+    (let* ((i (css-trim-l s i0 n)) (forg (fx= (fxand efl 1) 1)) (depth (fxand md 15))
+           (no-ub? (not (fx= (fxand md 16) 0))) (mx (fxshr md 5)) (ord (sheetacc-ord acc))
            (sl (if (fx>= i n) 0 (sgml-len s i n))))
       (cond
         ((fx>= i n) (res/Ok (finish-raw acc)))
@@ -734,22 +794,25 @@
         ((or (fx> depth 8) (fx>= ord mx))
          (sheet-stop forg acc (if (fx> depth 8) "ERR_LIMIT: @media nesting exceeds depth 8" "ERR_LIMIT: CSS rules exceed max_styles")))
         (t
-         (let* ((at? (and (fx= (lim/lim-b-at s i) 64) (fx< (fx+ i 1) n) (ident-start? s (fx+ i 1) n)))
-                (lb (find-unquoted s i n 123 (if at? 59 123) 0 0)))
+         (let* ((at? (and (fx= (byte s i) 64) (fx< (fx+ i 1) n) (ident-start? s (fx+ i 1) n)))
+                (lb (find-unquoted s i n 123 (if at? 59 123) 0 0 no-ub?)))
            (if (fx< lb 0)
              (res/Ok (finish-raw (if at? (sa-urls acc (add-urls forg s i n (sheetacc-urls acc))) acc)))
              (let ((hdr (if at? (css-fast-lo (css-trim (sub s i lb))) "")))
-               (if (and at? (fx= (lim/lim-b-at s lb) 59))
-                 (let ((z1 (if (and forg (fx> (len hdr) 6) (string-eq-at hdr 0 "@layer") (css-sep? (lim/lim-b-at hdr 6)))
+               (if (and at? (fx= (byte s lb) 59))
+                 (let ((z1 (if (and forg (fx> (len hdr) 6) (string-eq-at hdr 0 "@layer") (css-sep? (byte hdr 6)))
                              (layer-reg-stmt lpref (split-top (sub hdr 6 (len hdr)) 44 32) (sheetacc-zm acc)) (sheetacc-zm acc))))
                    (parse-sheet-loop s (fx+ lb 1) n efl md lpref (make-sheetacc (sheetacc-rules acc) (add-urls forg s i lb (sheetacc-urls acc)) ord z1)))
-                 (let ((rb0 (find-matching-brace s (fx+ lb 1) n forg)))
+                 (let ((rb0 (find-brace-go s (fx+ lb 1) n (list 125) forg no-ub?)))
                    (if (and (fx< rb0 0) (not forg))
                      (res/Err (if at? "ERR_CSS: unclosed @-rule block" "ERR_CSS: unclosed ruleset block"))
                      (let ((rb (if (fx< rb0 0) n rb0)))
                        (if (not at?)
                          (let* ((eof? (fx< rb0 0)) (cap0 (fx+ (fx- mx ord) 2))
-                                (sels (split-top (css-trim (sub s i lb)) 44 (if (and forg (fx> cap0 256)) 256 cap0)))
+                                (sel-raw (css-trim (sub s i lb)))
+                                (sels (if (and no-ub? (fx< (bytes-find-byte sel-raw 0 44) 0))
+                                        (list sel-raw)
+                                        (split-top sel-raw 44 (if (and forg (fx> cap0 256)) 256 cap0))))
                                 (bs (if eof? (close-eof-body s (fx+ lb 1) rb) s))
                                 (acc1 (nest-rule bs (if eof? 0 (fx+ lb 1)) (if eof? (len bs) rb) sels efl md acc)))
                            (if (fx> (sheetacc-ord acc1) mx)
@@ -774,19 +837,22 @@
   ;; Parse a CSS stylesheet string with BrowserLimits and viewport/theme env.
   (def css-parse-stylesheet ((raw str) (vw-px i64) (dark bool) (limits lim/BrowserLimits))
       -> (res/Result CssSheet str)
-    (let ((l (lim/browser-clamp-limits limits)))
-      (if (fx> (len raw) (lim/browserlimits-max-doc-bytes l))
+    (let* ((mx-b (_cu/clampi (lim/browserlimits-max-doc-bytes limits) 1024 16777216))
+           (mx-s (_cu/clampi (lim/browserlimits-max-styles limits) 1 4096)))
+      (if (fx> (len raw) mx-b)
         (res/Err "ERR_LIMIT: stylesheet exceeds max_doc_bytes")
-        (let ((clean (css-strip-comments raw)))
-          (match (parse-sheet-loop clean 0 (len clean) (fxor (fxshl vw-px 2) (if dark 2 0)) (fxshl (lim/browserlimits-max-styles l) 4) "" (make-sheetacc nil nil 0 (map)))
+        (let* ((clean (css-strip-comments raw))
+               (md0 (fxor (fxshl mx-s 5) (if (no-url-bsl? clean) 16 0))))
+          (match (parse-sheet-loop clean 0 (len clean) (fxor (fxshl vw-px 2) (if dark 2 0)) md0 "" (make-sheetacc nil nil 0 (map)))
             ((res/Err e) (res/Err e))
             ((res/Ok a) (res/Ok (make-csssheet (sheetacc-rules a) (extract-urls-slices (sheetacc-urls a) nil) (css-index-rules (sheetacc-rules a))))))))))
   ;; Parse a list of isolated stylesheets forgivingly (each sheet resets open delimiters while sharing `@layer` order, `max_doc_bytes`, `max_styles`, and `zm`; O(N) single final reversal).
   (def- parse-sheets-go ((xs (list str)) (efl i64) (md i64) (mx-b i64) (acc SheetAcc)) -> SheetAcc
-    (if (or (null xs) (fx<= mx-b 0) (fx> (sheetacc-ord acc) (fxshr md 4))) (finish-raw acc)
+    (if (or (null xs) (fx<= mx-b 0) (fx> (sheetacc-ord acc) (fxshr md 5))) (finish-raw acc)
       (let* ((r0 (lim/lim-hd xs)) (rn (len r0)) (r (if (fx> rn mx-b) (sub r0 0 mx-b) r0)) (clean (css-strip-comments r))
+             (md1 (if (no-url-bsl? clean) (fxor md 16) md))
              (acc0 (make-sheetacc nil nil (sheetacc-ord acc) (mi-p (sheetacc-zm acc) " __cl" 0))))
-        (match (parse-sheet-loop clean 0 (len clean) efl md "" acc0)
+        (match (parse-sheet-loop clean 0 (len clean) efl md1 "" acc0)
           ((res/Ok a) (parse-sheets-go (lim/lim-tl xs) efl md (fx- mx-b (len r))
                         (make-sheetacc (lim/lim-rev-cat (sheetacc-rules a) (sheetacc-rules acc))
                                        (lim/lim-rev-cat (sheetacc-urls a) (sheetacc-urls acc))
@@ -794,8 +860,9 @@
           ((res/Err _) (parse-sheets-go (lim/lim-tl xs) efl md (fx- mx-b (len r)) acc))))))
   ;; Forgiving multi-stylesheet parse isolating delimiter state at every stylesheet boundary, returning `(sheet . zm1)`.
   (def css-parse-stylesheets-forgiving-m ((sheets (list str)) (vw-px i64) (dark bool) (limits lim/BrowserLimits) (zm (map str i64))) -> (pair CssSheet (map str i64))
-    (let* ((l (lim/browser-clamp-limits limits))
-           (a (parse-sheets-go sheets (fxor (fxshl vw-px 2) (if dark 3 1)) (fxshl (fx* (lim/browserlimits-max-styles l) 12) 4) (lim/browserlimits-max-doc-bytes l) (make-sheetacc nil nil 0 zm))))
+    (let* ((mx-b (_cu/clampi (lim/browserlimits-max-doc-bytes limits) 1024 16777216))
+           (mx-s (_cu/clampi (lim/browserlimits-max-styles limits) 1 4096))
+           (a (parse-sheets-go sheets (fxor (fxshl vw-px 2) (if dark 3 1)) (fxshl (fx* mx-s 12) 5) mx-b (make-sheetacc nil nil 0 zm))))
       (cons (make-csssheet (sheetacc-rules a) (sheetacc-urls a) (map)) (sheetacc-zm a))))
   ;; Forgiving real-world stylesheet parse threading caller's bounded `z-index` memo `zm`, returning `(sheet . zm1)`.
   (def css-parse-stylesheet-forgiving-m ((raw0 str) (vw-px i64) (dark bool) (limits lim/BrowserLimits) (zm (map str i64))) -> (pair CssSheet (map str i64))

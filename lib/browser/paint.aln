@@ -173,12 +173,12 @@
   ;; Updates 2-bit vertical ink-hull mask for one LayoutBox against rows `[vy0, vy1)` (bit 0: top < vy1, bit 1: bot > vy0).
   (def- box-self-ink ((bx lay/LayoutBox) (vy0 i64) (vy1 i64) (acc i64)) -> i64
     (let* ((r (lay/layoutbox-rect bx)) (st (lay/layoutbox-style bx)) (bw (ast/computedstyle-border-w-q4 st))
-           (ry (lay/rectq4-y r))
+           (ry (lay/rectq4-y r)) (rh (lay/rectq4-h r))
            (b0 (if (or (not (fx= (fxand acc 1) 0)) (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1)) 1 0))
            (b1 (if (or (not (fx= (fxand acc 2) 0))
-                       (and (fx>= ry vy1) (fx> vy1 vy0) (fx>= (lay/rectq4-h r) 0) (fx>= bw 0)))
+                       (and (fx> ry vy0) (fx< vy0 536870911) (fx>= rh 0) (fx>= bw 0)))
                  2
-                 (let* ((y1-box (q4-end ry (fx+ (lay/rectq4-h r) bw)))
+                 (let* ((y1-box (q4-end ry (fx+ rh bw)))
                         (lines (lay/layoutbox-lines bx))
                         (y1 (if (or (fx> y1-box vy0) (null lines)) y1-box
                               (let* ((fs0 (ast/computedstyle-font-size-q4 st)) (fs (if (fx> fs0 0) fs0 256))
@@ -202,26 +202,27 @@
                  ((null cs) (box-ink-work rst stk vy0 vy1 acc1))
                  ((null rst) (box-ink-work cs stk vy0 vy1 acc1))
                  (t (box-ink-work cs (cons rst stk) vy0 vy1 acc1)))))))))
-  ;; Fast zero-alloc check whether any unclipped box in `cur`/`stk` has top edge `ry - bw < vy1` (inlines 1-child leaves).
+  ;; Fast zero-alloc check whether any unclipped box in `cur`/`stk` has top edge `ry - bw < vy1` (defers clip-flag check on offscreen 1-child leaves).
   (def- box-has-above? ((cur (list lay/LayoutBox)) (stk (list (list lay/LayoutBox))) (vy1 i64)) -> bool
     (if (null cur) (if (null stk) nil (box-has-above? (car stk) (cdr stk) vy1))
       (let* ((bx (car cur)) (rst (cdr cur)) (st (lay/layoutbox-style bx))
              (ry (lay/rectq4-y (lay/layoutbox-rect bx))) (bw (ast/computedstyle-border-w-q4 st)))
         (if (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1) t
           (let ((raw-cs (lay/layoutbox-children bx)))
-            (if (null raw-cs)
-              (box-has-above? rst stk vy1)
-              (let ((cs (if (or (fx= (lay/layoutbox-kind bx) (ast/NK-SCROLL))
-                                (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
-                          nil raw-cs)))
-                (cond
-                  ((null cs) (box-has-above? rst stk vy1))
-                  ((and (null (cdr cs)) (null (lay/layoutbox-children (car cs))))
-                   (let* ((c0 (car cs)) (cy (lay/rectq4-y (lay/layoutbox-rect c0)))
-                          (cbw (ast/computedstyle-border-w-q4 (lay/layoutbox-style c0))))
-                     (if (fx< (if (fx= cbw 0) cy (q4c (fx- cy cbw))) vy1) t (box-has-above? rst stk vy1))))
-                  ((null rst) (box-has-above? cs stk vy1))
-                  (t (box-has-above? cs (cons rst stk) vy1))))))))))
+            (cond
+              ((null raw-cs) (box-has-above? rst stk vy1))
+              ((and (null (cdr raw-cs)) (null (lay/layoutbox-children (car raw-cs))))
+               (let* ((c0 (car raw-cs)) (cy (lay/rectq4-y (lay/layoutbox-rect c0)))
+                      (cbw (ast/computedstyle-border-w-q4 (lay/layoutbox-style c0))))
+                 (if (and (fx< (if (fx= cbw 0) cy (q4c (fx- cy cbw))) vy1)
+                          (not (fx= (lay/layoutbox-kind bx) (ast/NK-SCROLL)))
+                          (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))
+                   t (box-has-above? rst stk vy1))))
+              ((or (fx= (lay/layoutbox-kind bx) (ast/NK-SCROLL))
+                   (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
+               (box-has-above? rst stk vy1))
+              ((null rst) (box-has-above? raw-cs stk vy1))
+              (t (box-has-above? raw-cs (cons rst stk) vy1))))))))
   ;; True iff LayoutBox `cb` or any unclipped descendant intersects vertical viewport `[vy0, vy1)` (O(1) zero-alloc on hit/leaf).
   (def- box-visible? ((cb lay/LayoutBox) (vy0 i64) (vy1 i64)) -> bool
     (let ((m0 (box-self-ink cb vy0 vy1 0)))
@@ -550,20 +551,33 @@
                  (if (and (fx>= p 4) (run-eligible? bt cx0 cy0 cx1 cy1 by0 by1)) p best))))
             (t (dup-or-pfx-len (cdr ts) txt tl b0 rgba cx0 cy0 cx1 cy1 by0 by1 (fx- rem 1) best)))
           (dup-or-pfx-len (cdr ts) txt tl b0 rgba cx0 cy0 cx1 cy1 by0 by1 (fx- rem 1) best)))))
+  ;; Compact 5-param lookahead across up to `rem` upcoming DisplayCmds for exact/prefix sc=2 opaque matches.
+  (def- dup-in-cmds ((cmds (list DisplayCmd)) (txt str) (tl i64) (rgba i64) (rem i64)) -> i64
+    (if (or (null cmds) (fx<= rem 0)) 0
+      (match (car cmds)
+        ((DDrawText _ _ fs cr s)
+         (let ((sl (len s)))
+           (if (and (fx= cr rgba) (fx= fs 256) (fx>= sl 4) (fx= (byte s 0) (byte txt 0)))
+             (if (and (fx= sl tl) (or (eq s txt) (equal s txt))) tl
+               (let ((p (common-pfx-len txt s 1 (if (fx< tl sl) tl sl))))
+                 (if (fx>= p 4) p (dup-in-cmds (cdr cmds) txt tl rgba (fx- rem 1)))))
+             (dup-in-cmds (cdr cmds) txt tl rgba (fx- rem 1)))))
+        (_ (dup-in-cmds (cdr cmds) txt tl rgba (fx- rem 1))))))
   ;; Populate the per-paint run cache once on the first band with repeating texts or shared `>=4`-char prefixes (bounded to 8 entries).
-  (def- band-runs-go ((ts (list BandText)) (fill i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
+  (def- band-runs-go ((ts (list BandText)) (rest-cmds (list DisplayCmd)) (fill i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
                       (by0 i64) (by1 i64) (cache (list RunEnt)) (nc i64) (lut i64-vec)) -> (list RunEnt)
     (if (or (null ts) (fx>= nc 8)) cache
       (let* ((bt (car ts)) (txt (bandtext-txt bt)) (tl (len txt)) (rgba (bandtext-rgba bt)))
         (if (and (fx>= tl 4) (fx= (fxand rgba 255) 255) (null (run-find cache txt rgba fill))
                  (run-eligible? bt cx0 cy0 cx1 cy1 by0 by1))
-          (let ((ml (dup-or-pfx-len (cdr ts) txt tl (byte txt 0) rgba cx0 cy0 cx1 cy1 by0 by1 16 0)))
+          (let* ((ml0 (dup-or-pfx-len (cdr ts) txt tl (byte txt 0) rgba cx0 cy0 cx1 cy1 by0 by1 16 0))
+                 (ml (if (fx>= ml0 4) ml0 (dup-in-cmds rest-cmds txt tl rgba 16))))
             (if (fx>= ml 4)
               (let ((key (if (fx= ml tl) txt (sub txt 0 ml))))
-                (band-runs-go (cdr ts) fill cx0 cy0 cx1 cy1 by0 by1
+                (band-runs-go (cdr ts) rest-cmds fill cx0 cy0 cx1 cy1 by0 by1
                   (cons (build-run-ent key rgba fill lut (fx< ml tl)) cache) (fx+ nc 1) lut))
-              (band-runs-go (cdr ts) fill cx0 cy0 cx1 cy1 by0 by1 cache nc lut)))
-          (band-runs-go (cdr ts) fill cx0 cy0 cx1 cy1 by0 by1 cache nc lut)))))
+              (band-runs-go (cdr ts) rest-cmds fill cx0 cy0 cx1 cy1 by0 by1 cache nc lut)))
+          (band-runs-go (cdr ts) rest-cmds fill cx0 cy0 cx1 cy1 by0 by1 cache nc lut)))))
   ;; Blit all 10 scanlines of a cached sc=2 text run in ONE single `u8-vec-blit-2d` call.
   (def- draw-run-ent! ((buf !u8-vec) (base i64) (stride i64) (re RunEnt)) -> !u8-vec
     (let ((rb (runent-rb re))) (u8-vec-blit-2d buf base stride (runent-pix re) 0 rb rb 10)))
@@ -659,7 +673,7 @@
                               (pr1 (warm-band-text-pr-go texts pr 8))
                               (by0 (fx+ y0 1)) (by1 (fx- y1 1))
                               (runs1 (if (and (null runs) (not (null texts)) (fx>= (fx- cx1 cx0) 512) (fx= (fxand fill 255) 255))
-                                       (reverse (band-runs-go texts fill cx0 cy0 cx1 cy1 by0 by1 nil 0 lut1)) runs))
+                                       (reverse (band-runs-go texts rest-cmds fill cx0 cy0 cx1 cy1 by0 by1 nil 0 lut1)) runs))
                               ((b3 !u8-vec) (draw-band-texts! texts b2 w h clip cx0 cy0 cx1 cy1 by0 by1 lut1 fill
                                               (fx/paintreg-tk pr1) (fx/paintreg-tsp1 pr1) (fx/paintreg-tsp2 pr1)
                                               (fx/paintreg-tsp3 pr1) -999999 0 runs1))
