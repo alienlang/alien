@@ -425,6 +425,8 @@
        (cons "O2 uring" 16) (cons "O2 one-slice" 1)))
     ((equal name "t78_acr_ets_failure_isolation")
      (list (cons "O2 GC64K" 4) (cons "O2" 8) (cons "O2 one-slice" 1)))
+    ;; t79: accepted fan-in lane words outlive a mailbox page outage; 8 workers race pushers against failing spills.
+    ((equal name "t79_acr_glane_page_oom") (list (cons "O2" 8)))
     (t nil)))
 
 ;; Run (tier . workers) cells of fixture name on bin in order (stress flags when budget1-p), threading the tally.

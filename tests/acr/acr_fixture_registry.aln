@@ -137,6 +137,7 @@
           "t75_acr_mbox_lifecycle_signals"
           "t76_acr_wave2_lifecycle"
           "t78_acr_ets_failure_isolation"
+          "t79_acr_glane_page_oom"
           "t_w11c_uring_p3_udp_sendzc"
           "t19_acr_bugs_regress"
           "t_bug_m4_acr_concurrency"

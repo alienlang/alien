@@ -89,6 +89,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     the `down` messages, so delivery allocates nothing.
   - TCP: each connection has its own pending-byte counter, so unread bytes of closed connections no
     longer count against new ones. A failed `node-listen` never exposes a node id and can be retried.
+  - Mailboxes: when memory runs out while a busy actor's fan-in lane moves into its mailbox, messages that
+    were already accepted now stay queued in order. They used to be dropped with no error on either side.
   - Pool and large vectors: a failed pool start releases its lock, and a vector lent to a pool task is
     never updated in place.
   - Futures: a pool worker no longer keeps a finished result as a GC root after resetting its heap. On x86-64 a later

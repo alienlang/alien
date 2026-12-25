@@ -563,6 +563,8 @@
             (lib-step "t77_acr_kill_blocking_waits" "4" 240 st2 (list (cons "T77_QUICK" "1"))
               " O2 W=4" skip)
             (lib-step "t78_acr_ets_failure_isolation" "4" 240 o2 nil " O2 W=4" skip)
+            ;; t79 accepted fan-in lane words outlive a mailbox page outage.
+            (lib-step "t79_acr_glane_page_oom" "4" 180 o2 nil " O2 W=4" skip)
             ;; Wave 14B O(1) chunked QUIC send queue and multi-MiB live QUIC and HTTP/3 streams.
             (lib-step "t_w14b_quic_tx_chunked" "4" 240 st2 nil " W=4" skip)
             (lib-step "t_w14b_quic_tx_chunked" "1" 240 st2 nil " W=1" quiet)))))
