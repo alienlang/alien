@@ -1259,7 +1259,7 @@
 (def- w7c-leaf-specs ((sel str)) -> (list (list str))
   (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
     (if (w7c-selected-p sel)
-      (list (list "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "auto" "rt_cpu_pr1_leaves.o" p)
+      (list (list "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "auto" "rt_cpu_pr1_leaves.o" p "fp-simd")
             (list "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "auto" "rt_cpu_pr1_istft_leaves.o" p))
       nil)))
 

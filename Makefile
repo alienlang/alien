@@ -1855,7 +1855,7 @@ define ML_BUILD_W3_LEAF_CMD
 	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
-		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln --visibility hidden --cache \
+		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln --visibility hidden --cache $(2) \
 		$(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),) \
 		--prelude $(ML_RT_DIR)/kernels/rt_w3_common_leaves.aln \
 		--src $< --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) \
@@ -1894,7 +1894,7 @@ $(ML_SK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_skinny_gemm_leaves.aln $(ML_W3_LEAF_D
 
 # Freestanding Typed Alien-S Wave 7C leaves (CPU PR #1 ops + iSTFT).
 $(ML_W7C_PR1_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cpu_pr1_leaves.aln $(ML_W3_LEAF_DEPS)
-	$(call ML_BUILD_W3_LEAF_CMD,auto)
+	$(call ML_BUILD_W3_LEAF_CMD,auto,--allow-fp-simd)
 $(ML_W7C_ISTFT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cpu_pr1_istft_leaves.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
 

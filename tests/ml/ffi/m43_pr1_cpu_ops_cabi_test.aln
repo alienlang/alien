@@ -346,30 +346,29 @@
       (w-f32! p i (f64* scale (f64 (fx- (fxmod i modv) bias))))
       (fill-mod-f32! p (fx+ i 1) n modv bias scale))))
 
-;; Reference last output tap for Conv1d channel co.
-(def- conv1d-ref-last ((xp int) (wp int) (cin i64) (lin i64) (co i64) (k-cnt i64) (stride i64) (pad i64)
+;; Reference one output tap for Conv1d channel co.
+(def- conv1d-ref ((xp int) (wp int) (cin i64) (lin i64) (co i64) (k-cnt i64) (stride i64) (pad i64)
                        (o i64) (ci i64) (k i64) (acc f64)) -> f64 !ffi
   (cond
     ((fx>= ci cin) acc)
-    ((fx>= k k-cnt) (conv1d-ref-last xp wp cin lin co k-cnt stride pad o (fx+ ci 1) 0 acc))
+    ((fx>= k k-cnt) (conv1d-ref xp wp cin lin co k-cnt stride pad o (fx+ ci 1) 0 acc))
     (t
      (let* ((ix (fx+ (fx- (fx* o stride) pad) k))
             (term (if (and (fx>= ix 0) (fx< ix lin))
                     (f64* (r-f32 xp (fx+ (fx* ci lin) ix))
                           (r-f32 wp (fx+ (fx* (fx+ (fx* co cin) ci) k-cnt) k)))
                     0.0)))
-       (conv1d-ref-last xp wp cin lin co k-cnt stride pad o ci (fx+ k 1) (f64+ acc term))))))
+       (conv1d-ref xp wp cin lin co k-cnt stride pad o ci (fx+ k 1) (f64+ acc term))))))
 
-;; Verifies last output tap across all Cout channels.
-(def- check-conv1d-last! ((got int) (xp int) (wp int) (cin i64) (lin i64) (cout i64) (lout i64)
-                          (k i64) (stride i64) (pad i64) (co i64)) -> bool (!io !ffi)
-  (if (fx>= co cout)
-    t
-    (let ((ref (conv1d-ref-last xp wp cin lin co k stride pad (fx- lout 1) 0 0 0.0)))
-      (check! (f64< (f64-abs (f64- (r-f32 got (fx+ (fx* co lout) (fx- lout 1))) ref)) 1.0e-4) "guard conv1d")
-      (check-conv1d-last! got xp wp cin lin cout lout k stride pad (fx+ co 1)))))
+;; Check every output, including both padded edges, panel seams and the final tail.
+(def- check-conv1d-all! ((got int) (xp int) (wp int) (cin i64) (lin i64) (cout i64) (lout i64)
+                         (k i64) (stride i64) (pad i64) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i (fx* cout lout)) t
+    (let ((ref (conv1d-ref xp wp cin lin (fx/ i lout) k stride pad (fxmod i lout) 0 0 0.0)))
+      (check! (f64< (f64-abs (f64- (r-f32 got i) ref)) 1.0e-4) "guard conv1d")
+      (check-conv1d-all! got xp wp cin lin cout lout k stride pad (fx+ i 1)))))
 
-;; Runs one PROT_NONE guard-page stride-2 Conv1d case.
+;; Runs one PROT_NONE guard-page Conv1d case.
 (def- guard-conv1d-case! ((st int) (cin i64) (lin i64) (cout i64) (k i64) (stride i64) (pad i64)) -> bool (!io !ffi)
   (let* ((xel (fx* cin lin)) (xbytes (fx* xel 4))
          (meta (alloc! 2 8))
@@ -394,18 +393,104 @@
              (lout (fx+ 1 (fx/ (fx- (fx+ lin (fx* 2 pad)) k) stride)))
              (got (alloc! (fx* cout lout) 4)))
         (dl-f32! st hy got (fx* cout lout))
-        (check-conv1d-last! got xp wp cin lin cout lout k stride pad 0)
+        (check-conv1d-all! got xp wp cin lin cout lout k stride pad 0)
         (free-h! st hy) (free-h! st hw) (free-h! st hx)
         (c-free wp) (c-free got)))
     (c-free meta) (c-free sh) (c-free sr) (c-free hp) (c-free vw)
     (m43-guard-free base mlen)
     t))
 
+;; Independent integer reference for a padded 3x3 filter over 5x17 images.
+(def- panel-ref ((oy i64) (ox i64) (k i64) (n i64) (acc i64)) -> i64
+  (if (fx= k n) acc
+    (let* ((r (fx- (fx+ oy (fxmod (fx/ k 3) 3)) 1)) (c (fx- (fx+ ox (fxmod k 3)) 1))
+           (p (fx+ (fx* (fx/ k 9) 85) (fx+ (fx* r 17) c)))
+           (x (if (or (fx< r 0) (fx>= r 5) (fx< c 0) (fx>= c 17)) 0 (fx- (fxmod p 29) 14))))
+      (panel-ref oy ox (fx+ k 1) n (fx+ acc (fx* x (fx- (fxmod k 13) 6)))))))
+
+;; Walk the output independently of the runtime's channel and panel tiling.
+(def- check-panel! ((got int) (sw i64) (wo i64) (n i64) (k i64) (i i64)) -> bool (!io !ffi)
+  (if (fx= i n) t
+    (let ((ref (panel-ref (fx* sw (fx/ i wo)) (fx* sw (fxmod i wo)) 0 k 0)))
+      (check! (f64= (r-f32 got i) (f64 ref)) "conv2d padded panel")
+      (check-panel! got sw wo n k (fx+ i 1)))))
+
+;; K=2061 splits in the middle of a channel. All sums are exact f32 integers.
+(def- check-packed-conv! ((st int) (stride i64)) -> bool (!io !ffi)
+  (let* ((n (if (fx= stride 1) 85 27)) (x (alloc! 19465 4)) (w (alloc! 2061 4)) (y (alloc! n 4)))
+    (fill-mod-f32! x 0 19465 29 14 1.0) (fill-mod-f32! w 0 2061 13 6 1.0)
+    (let* ((hx (up! st 0 x 19465)) (hw (up! st 0 w 2061))
+           (hy (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx) " " (str hw) " 0 1 229 5 17 1 3 3 "
+                                    (str stride) " " (str stride) " 1 1"))))
+      (dl-f32! st hy y n)
+      (check-panel! y stride (if (fx= stride 1) 17 9) n 2061 0)
+      (free-h! st hy) (free-h! st hw) (free-h! st hx))
+    (c-free y) (c-free w) (c-free x) t))
+
+;; For each of the 18 input samples, directly compute the corresponding filter
+;; coordinate in a 9x67 kernel. The two channels have different exact weights.
+(def- partial-ref ((row i64) (col i64) (i i64) (acc i64)) -> i64
+  (if (fx= i 18) acc
+    (let* ((r (fx- (fx+ 8 (fxmod (fx/ i 3) 3)) (fx* row 2))) (c (fx- (fx+ 65 (fxmod i 3)) (fx* col 3)))
+           (idx (fx+ (fx* (fx/ i 9) 603) (fx+ (fx* r 67) c)))
+           (term (if (or (fx< r 0) (fx>= r 9) (fx< c 0) (fx>= c 67)) 0
+                   (fx* (fx- i 7) (fx- (fxmod idx 13) 6)))))
+      (partial-ref row col (fx+ i 1) (fx+ acc term)))))
+
+;; Pixel (0,0) is excluded from the final row and column. A masked multiply
+;; must not carry its NaN into those outputs, including the final seven lanes.
+(def- check-partial-plane! ((p int) (nan bool) (i i64)) -> bool (!io !ffi)
+  (if (fx= i 138) t
+    (let ((r (fx/ i 23)) (c (fxmod i 23)) (z (r-f32 p i)))
+      (check! (if (and nan (fx< r 5) (fx< c 22)) (f64-nan? z) (f64= z (f64 (partial-ref r c 0 0))))
+              "partial sparse mask")
+      (check-partial-plane! p nan (fx+ i 1)))))
+
+;; Exercise the masked gather runtime specialization with a non-unit stride on both axes.
+(def- partial-plane! ((st int) (nan bool)) -> bool (!io !ffi)
+  (let ((x (alloc! 18 4)) (w (alloc! 1206 4)) (y (alloc! 138 4)))
+    (fill-mod-f32! x 0 18 19 7 1.0) (fill-mod-f32! w 0 1206 13 6 1.0)
+    (if nan (w-f32-bits! x 0 2143289344) t)
+    (let* ((hx (up! st 0 x 18)) (hw (up! st 0 w 1206))
+           (hy (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx) " " (str hw) " 0 1 2 3 3 1 9 67 2 3 8 65"))))
+      (dl-f32! st hy y 138) (check-partial-plane! y nan 0)
+      (free-h! st hy) (free-h! st hw) (free-h! st hx))
+    (c-free x) (c-free w) (c-free y) t))
+
+;; A one-hot patch filter selects the final tap. The 9x9 grid covers a full
+;; panel plus a 17-pixel tail in both the gather and transpose implementations.
+(def- check-patch-grid! ((p int) (k i64) (i i64)) -> bool (!io !ffi)
+  (if (fx= i 81) t
+    (let* ((r (fx- (fx* (fx+ 1 (fx/ i 9)) k) 1)) (c (fx- (fx* (fx+ 1 (fxmod i 9)) k) 1))
+           (src (fx+ (fx* r (fx* 9 k)) c)))
+      (check! (f64= (r-f32 p i) (f64 (fx- (fxmod src 127) 63))) "patch-grid final tap")
+      (check-patch-grid! p k (fx+ i 1)))))
+
+;; A zero-padded panel lane must never alias a live patch, even across a row boundary.
+(def- patch-grid! ((st int) (k i64)) -> bool (!io !ffi)
+  (let* ((d (fx* k 9)) (n (fx* d d)) (m (fx* k k)) (x (alloc! n 4)) (w (alloc! m 4)) (y (alloc! 81 4)))
+    (fill-mod-f32! x 0 n 127 63 1.0) (fill-f32-const! w 0 m 0.0) (w-f32! w (fx- m 1) 1.0)
+    (let* ((hx (up! st 0 x n)) (hw (up! st 0 w m)) (ks (cat " " (str k)))
+           (hy (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx) " " (str hw) " 0 1 1 " (str d) " " (str d)
+                                    " 1" ks ks ks ks " 0 0"))))
+      (dl-f32! st hy y 81) (check-patch-grid! y k 0)
+      (free-h! st hy) (free-h! st hw) (free-h! st hx))
+    (c-free x) (c-free w) (c-free y) t))
+
 ;; Group 3 driver.
 (def- test-conv1d-guard-page! ((st int)) -> bool (!io !ffi)
   (guard-conv1d-case! st 2 31 4 1 2 0)
   (guard-conv1d-case! st 4 3008 4 3 2 1)
-  (print "  [PASS] PROT_NONE guard-page stride-2 CPU_CONV1D_FWD + writable DLPack import")
+  (guard-conv1d-case! st 3 211 7 5 1 2)
+  (guard-conv1d-case! st 3 192 7 5 1 2)
+  (guard-conv1d-case! st 3 211 7 5 3 2)
+  (guard-conv1d-case! st 2 8 2 300 1 147)
+  (guard-conv1d-case! st 2 8 2 300 1 298)
+  (guard-conv1d-case! st 2 8 2 300 2 298)
+  (check-packed-conv! st 1) (check-packed-conv! st 2)
+  (partial-plane! st nil) (partial-plane! st t)
+  (patch-grid! st 8) (patch-grid! st 16)
+  (print "  [PASS] guarded Conv1d strides 1..3, writable DLPack import and split-K Conv2d")
   t)
 
 ;; ---------------------------------------------------------------------------

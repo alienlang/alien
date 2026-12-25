@@ -2,10 +2,11 @@
 ;;;
 ;;; Implements overflow-safe geometry/shape/stride validation, 128-bit exact active-overlap tap calculation,
 ;;; exact 128-by-64 worker range partitioning, tiling & thread scheduling, and bit-level non-finite f32 weight
-;;; scanners (scalar + 1D/2D per-channel bounds).
+;;; scanners, portable GEMM, sparse convolution and im2col. Internal compute leaves borrow raw f32 pointers
+;;; only after the matching planner validates the tensor products, output extents and worker ranges.
 ;;; Leverages 7..16 flattened ABI parameter words to accept parsed token vectors directly without C Req wrappers.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude ext/ml/kernels/rt_w3_common_leaves.aln
-;;; --quoted-def auto --strict-unpriv --verify-ir --visibility hidden).
+;;; --quoted-def auto --allow-fp-simd --strict-unpriv --verify-ir --visibility hidden).
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cpu_pr1_ops.h).
 (def xa-pr1-layout-src ()
@@ -826,6 +827,385 @@
             (field-put! Pr1Conv2dJob s0 out 0 s0)
             (field-put! Pr1Conv2dJob nc out 0 nc)
             (return 0)))))))
+
+;; Portable GEMM: retain each output in registers for the entire K panel. The C ABI passes
+;; a bias pointer only on the final panel, and first=0 only with an initialized C tile.
+(def xa-pr1-gemm-src ()
+  '(
+    ;; Row-major A[mc,kc], B[kc,nc], C[mc,nc], with element strides. Preserve K order and
+    ;; separate multiply/add rounding on all targets, including the final partial vector.
+    (def pr1_as_gemm ((a (ptr f32)) (lda i64) (b (ptr f32)) (ldb i64) (c (ptr f32 mut)) (ldc i64)
+                      (bias (ptr f32)) (add_bias i64) (mc i64) (nc i64) (kc i64) (first i64)) -> i64
+      (if (or (ptr-null? a) (ptr-null? b) (ptr-null? c) (and (!= add_bias 0) (ptr-null? bias))
+              (< mc 1) (< nc 1) (> nc 64) (< kc 1) (> kc 2048) (< lda kc) (< ldb nc) (< ldc nc)) (return -1))
+      (let ((i i64 0) (z f32x4 (v128-splat-f32 (f32 0.0))))
+        (while (< i mc)
+          (let* ((ai i64 (* i lda)) (ci i64 (* i ldc)) (j i64 0)
+                 (bv f32 (if (= add_bias 0) (f32 0.0) (ptr-load-f32 bias i)))
+                 (vb f32x4 (v128-splat-f32 bv)))
+            (while (<= (+ j 16) nc)
+              (let ((p i64 (+ ci j)) (k i64 0) (bj i64 j)
+                    (v0 f32x4 z) (v1 f32x4 z) (v2 f32x4 z) (v3 f32x4 z))
+                (if (= first 0)
+                  (progn
+                    (set! v0 (ptr-load-v128 c p)) (set! v1 (ptr-load-v128 c (+ p 4)))
+                    (set! v2 (ptr-load-v128 c (+ p 8))) (set! v3 (ptr-load-v128 c (+ p 12)))))
+                (while (< k kc)
+                  (let ((av f32x4 (v128-splat-f32 (ptr-load-f32 a (+ ai k)))))
+                    (set! v0 (v128-f32x4-add v0 (v128-f32x4-mul av (ptr-load-v128 b bj))))
+                    (set! v1 (v128-f32x4-add v1 (v128-f32x4-mul av (ptr-load-v128 b (+ bj 4)))))
+                    (set! v2 (v128-f32x4-add v2 (v128-f32x4-mul av (ptr-load-v128 b (+ bj 8)))))
+                    (set! v3 (v128-f32x4-add v3 (v128-f32x4-mul av (ptr-load-v128 b (+ bj 12))))))
+                  (set! bj (+ bj ldb)) (set! k (+ k 1)))
+                (if (!= add_bias 0)
+                  (progn
+                    (set! v0 (v128-f32x4-add v0 vb)) (set! v1 (v128-f32x4-add v1 vb))
+                    (set! v2 (v128-f32x4-add v2 vb)) (set! v3 (v128-f32x4-add v3 vb))))
+                (ptr-put-v128! c p v0) (ptr-put-v128! c (+ p 4) v1)
+                (ptr-put-v128! c (+ p 8) v2) (ptr-put-v128! c (+ p 12) v3))
+              (set! j (+ j 16)))
+            (while (<= (+ j 4) nc)
+              (let ((p i64 (+ ci j)) (k i64 0) (bj i64 j) (v f32x4 z))
+                (if (= first 0) (set! v (ptr-load-v128 c p)))
+                (while (< k kc)
+                  (let ((av f32x4 (v128-splat-f32 (ptr-load-f32 a (+ ai k)))))
+                    (set! v (v128-f32x4-add v (v128-f32x4-mul av (ptr-load-v128 b bj)))))
+                  (set! bj (+ bj ldb)) (set! k (+ k 1)))
+                (if (!= add_bias 0) (set! v (v128-f32x4-add v vb)))
+                (ptr-put-v128! c p v))
+              (set! j (+ j 4)))
+            (while (< j nc)
+              (let* ((p i64 (+ ci j)) (k i64 0) (bj i64 j)
+                     (acc f32 (if (= first 0) (ptr-load-f32 c p) (f32 0.0))))
+                (while (< k kc)
+                  (set! acc (f32+ acc (f32* (ptr-load-f32 a (+ ai k)) (ptr-load-f32 b bj))))
+                  (set! bj (+ bj ldb)) (set! k (+ k 1)))
+                (if (!= add_bias 0) (set! acc (f32+ acc bv)))
+                (ptr-put-f32! c p acc))
+              (set! j (+ j 1))))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; CPU Conv1d and Conv2d share one sparse plane kernel (height one for 1D).
+(def xa-pr1-sparse-src ()
+  '(
+    ;; A wholly padded row takes the bias verbatim, unless an omitted tap is non-finite.
+    (def- pr1_fill ((y (ptr f32 mut)) (start i64) (end i64) (val f32)) -> i64
+      (let ((i i64 start) (v f32x4 (v128-splat-f32 val)))
+        (while (<= (+ i 16) end)
+          (ptr-put-v128! y i v) (ptr-put-v128! y (+ i 4) v)
+          (ptr-put-v128! y (+ i 8) v) (ptr-put-v128! y (+ i 12) v)
+          (set! i (+ i 16)))
+        (while (< i end) (ptr-put-f32! y i val) (set! i (+ i 1)))
+        (return end)))
+
+    ;; A single pixel with full padding visits each weight once, in reverse. Avoid
+    ;; rebuilding a tap box per pixel; accumulate in channel order even for signed zero.
+    (def- pr1_point ((x (ptr f32)) (w (ptr f32)) (y (ptr f32 mut)) (n i64) (cin i64) (bv f32)) -> i64
+      (let ((i i64 0) (x0 f32 (ptr-load-f32 x 0)))
+        (if (= cin 1)
+          (while (< i n)
+            (let ((p f32 (f32* x0 (ptr-load-f32 w (- (- n 1) i)))))
+              (ptr-put-f32! y i (f32+ (f32+ (f32 0.0) p) bv)))
+            (set! i (+ i 1))))
+        (if (= cin 2)
+          (let ((x1 f32 (ptr-load-f32 x 1)))
+            (while (< i n)
+              (let* ((k i64 (- (- n 1) i)) (p f32 (f32* x0 (ptr-load-f32 w k)))
+                     (q f32 (f32* x1 (ptr-load-f32 w (+ n k)))))
+                (ptr-put-f32! y i (f32+ (f32+ (f32+ (f32 0.0) p) q) bv)))
+              (set! i (+ i 1)))))
+        (while (< i n)
+          (let ((k i64 (- (- n 1) i)) (ci i64 0) (acc f32 (f32 0.0)))
+            (while (< ci cin)
+              (set! acc (f32+ acc (f32* (ptr-load-f32 x ci) (ptr-load-f32 w k))))
+              (set! k (+ k n)) (set! ci (+ ci 1)))
+            (ptr-put-f32! y i (f32+ acc bv)))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Full padding and unit strides let each input visit the entire filter once.
+    ;; Scatter in input order (the original tap order), reversing Y only at the end
+    ;; so both source and destination are contiguous in the inner vector loop.
+    (def- pr1_scatter ((x (ptr f32)) (w (ptr f32)) (y (ptr f32 mut)) (h i64) (width i64)
+                       (kh i64) (kw i64) (cin i64) (bv f32)) -> i64
+      (let* ((pitch i64 (- (+ width kw) 1)) (n i64 (* pitch (- (+ h kh) 1)))
+             (i i64 (call-leaf pr1_fill y 0 n (f32 0.0))) (ci i64 0) (src i64 0))
+        (while (< ci cin)
+          (let ((iy i64 0))
+            (while (< iy h)
+              (let ((ix i64 0))
+                (while (< ix width)
+                  (let* ((val f32 (ptr-load-f32 x src)) (v f32x4 (v128-splat-f32 val))
+                         (base i64 (+ (* (- (- h 1) iy) pitch) (- (- width 1) ix)))
+                         (k i64 (* ci (* kh kw))) (r i64 0))
+                    (while (< r kh)
+                      (let ((j i64 0))
+                        (while (<= (+ j 4) kw)
+                          (let* ((p i64 (+ base j)) (a f32x4 (ptr-load-v128 y p))
+                                 (b f32x4 (ptr-load-v128 w (+ k j))))
+                            (ptr-put-v128! y p (v128-f32x4-add a (v128-f32x4-mul v b))))
+                          (set! j (+ j 4)))
+                        (while (< j kw)
+                          (let ((p i64 (+ base j)))
+                            (ptr-put-f32! y p (f32+ (ptr-load-f32 y p) (f32* val (ptr-load-f32 w (+ k j))))))
+                          (set! j (+ j 1))))
+                      (set! base (+ base pitch)) (set! k (+ k kw)) (set! r (+ r 1))))
+                  (set! src (+ src 1)) (set! ix (+ ix 1))))
+              (set! iy (+ iy 1))))
+          (set! ci (+ ci 1)))
+        (set! i 0)
+        (while (< i (shr (+ n 1) 1))
+          (let* ((j i64 (- (- n 1) i)) (lo f32 (ptr-load-f32 y i)) (hi f32 (ptr-load-f32 y j)))
+            (ptr-put-f32! y i (f32+ hi bv)) (ptr-put-f32! y j (f32+ lo bv)))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; Short output rows can see the complete input. Group four independent
+;; products per load, but add each lane separately in the original tap order.
+(def xa-pr1-covered-src ()
+  '(
+    ;; Two fully covered, vector-aligned windows share X. Alternate two independent
+    ;; accumulation chains without reassociating either dot product.
+    (def- pr1_covered_pair ((x (ptr f32)) (w (ptr f32)) (base i64) (h i64) (width i64)
+                            (kh i64) (kw i64) (cin i64) (sw i64) (y (ptr f32 mut)) (dst i64) (bv f32)) -> i64
+      (let ((a f32 (f32 0.0)) (b f32 (f32 0.0)) (p i64 0) (q i64 base) (ci i64 0))
+        (while (< ci cin)
+          (let ((r i64 0))
+            (while (< r h)
+              (let ((end i64 (+ p width)))
+                (while (< p end)
+                  (let* ((v f32x4 (ptr-load-v128 x p)) (va f32x4 (v128-f32x4-mul v (ptr-load-v128 w q)))
+                         (vb f32x4 (v128-f32x4-mul v (ptr-load-v128 w (- q sw)))))
+                    (set! a (f32+ a (v128-f32x4-extract va 0))) (set! b (f32+ b (v128-f32x4-extract vb 0)))
+                    (set! a (f32+ a (v128-f32x4-extract va 1))) (set! b (f32+ b (v128-f32x4-extract vb 1)))
+                    (set! a (f32+ a (v128-f32x4-extract va 2))) (set! b (f32+ b (v128-f32x4-extract vb 2)))
+                    (set! a (f32+ a (v128-f32x4-extract va 3))) (set! b (f32+ b (v128-f32x4-extract vb 3))))
+                  (set! p (+ p 4)) (set! q (+ q 4))))
+              (set! q (+ q (- kw width))) (set! r (+ r 1))))
+          (set! q (+ q (* (- kh h) kw))) (set! ci (+ ci 1)))
+        (ptr-put-f32! y dst (f32+ a bv)) (ptr-put-f32! y (+ dst 1) (f32+ b bv))
+        (return 2)))
+
+    ;; Consume contiguous columns from each filter row, stepping over any gaps.
+    (def- pr1_covered_dot ((x (ptr f32)) (w (ptr f32)) (base i64) (h i64) (width i64)
+                           (kh i64) (kw i64) (cin i64)) -> f32
+      (let ((sum f32 (f32 0.0)) (p i64 0) (q i64 base) (ci i64 0))
+        (while (< ci cin)
+          (let ((r i64 0))
+            (while (< r h)
+              (let ((end i64 (+ p width)))
+                (while (<= (+ p 4) end)
+                  (let ((z f32x4 (v128-f32x4-mul (ptr-load-v128 x p) (ptr-load-v128 w q))))
+                    (set! sum (f32+ sum (v128-f32x4-extract z 0)))
+                    (set! sum (f32+ sum (v128-f32x4-extract z 1)))
+                    (set! sum (f32+ sum (v128-f32x4-extract z 2)))
+                    (set! sum (f32+ sum (v128-f32x4-extract z 3))))
+                  (set! p (+ p 4)) (set! q (+ q 4)))
+                (while (< p end)
+                  (set! sum (f32+ sum (f32* (ptr-load-f32 x p) (ptr-load-f32 w q))))
+                  (set! p (+ p 1)) (set! q (+ q 1))))
+              (set! q (+ q (- kw width))) (set! r (+ r 1))))
+          (set! q (+ q (* (- kh h) kw))) (set! ci (+ ci 1)))
+        (return sum)))))
+
+;; Shared plane checks and clipped sparse filtering for non-unit strides.
+(def xa-pr1-clipped-src ()
+  '(
+    ;; Validate the geometry before any division or indexing. The planner owns the
+    ;; backing-store size checks; these raw pointers deliberately do not carry lengths.
+    (def- pr1_plane_ok ((v (slice u8)) (hout i64) (wout i64) (s0 i64) (nc i64) (k0 i64) (kc i64)) -> i64
+      (if (or (slice-null? v) (< (len v) 88)) (return 0))
+      (let ((cin i64 (load-u64 v 8)) (h i64 (load-u64 v 16)) (width i64 (load-u64 v 24))
+            (kh i64 (load-u64 v 40)) (kw i64 (load-u64 v 48)) (sh i64 (load-u64 v 56))
+            (sw i64 (load-u64 v 64)) (ph i64 (load-u64 v 72)) (pw i64 (load-u64 v 80)))
+        (if (or (< cin 1) (< h 1) (< width 1) (< kh 1) (< kw 1) (< sh 1) (< sw 1) (< ph 0) (< pw 0)
+                (> ph (shr (- 9223372036854775807 h) 1)) (> pw (shr (- 9223372036854775807 width) 1))
+                (= (call-leaf pr1_mul_pos_ok h width) 0) (= (call-leaf pr1_mul_pos_ok kh kw) 0)
+                (= (call-leaf pr1_mul_pos_ok cin (* h width)) 0) (= (call-leaf pr1_mul_pos_ok cin (* kh kw)) 0))
+          (return 0))
+        (let ((dh i64 (- (+ h (* 2 ph)) kh)) (dw i64 (- (+ width (* 2 pw)) kw)))
+          (if (or (< dh 0) (< dw 0)) (return 0))
+          (let ((oh i64 (+ 1 (udiv dh sh))) (ow i64 (+ 1 (udiv dw sw))))
+            (if (or (and (!= hout 0) (!= hout oh)) (!= wout ow) (= (call-leaf pr1_mul_pos_ok oh ow) 0)
+                    (> s0 (- (* oh ow) nc)) (> k0 (- (* cin (* kh kw)) kc))) (return 0))
+            (return 1)))))
+
+    ;; Keep only row-local indices live in the strided multiply/add loop.
+    (def- pr1_run ((w (ptr f32)) (y (ptr f32 mut)) (k0 i64) (sw i64) (dst i64) (stop i64) (val f32)) -> i64
+      (let ((i i64 dst) (k i64 k0))
+        (while (< i stop)
+          (ptr-put-f32! y i (f32+ (ptr-load-f32 y i) (f32* val (ptr-load-f32 w k))))
+          (set! i (+ i 1)) (set! k (- k sw)))
+        (return i)))
+
+    ;; For large filters with partial padding, clip the output window once per
+    ;; input pixel. Only use this for small inputs with no all-padding outputs.
+    (def- pr1_partial ((x (ptr f32)) (w (ptr f32)) (y (ptr f32 mut)) (v (slice u8))
+                       (ho i64) (wo i64) (bv f32)) -> i64
+      (let* ((cin i64 (load-u64 v 8)) (h i64 (load-u64 v 16)) (width i64 (load-u64 v 24))
+             (kh i64 (load-u64 v 40)) (kw i64 (load-u64 v 48)) (sh i64 (load-u64 v 56))
+             (sw i64 (load-u64 v 64)) (ph i64 (load-u64 v 72)) (pw i64 (load-u64 v 80))
+             (n i64 (* ho wo)) (i i64 (call-leaf pr1_fill y 0 n (f32 0.0))) (src i64 0) (ci i64 0))
+        (while (< ci cin)
+          (let ((r i64 ph))
+            (while (< r (+ ph h))
+              (let* ((lo i64 (if (< r kh) 0 (+ 1 (udiv (- r kh) sh)))) (hi i64 (+ 1 (udiv r sh))) (c i64 pw))
+                (while (< c (+ pw width))
+                  (let* ((left i64 (if (< c kw) 0 (+ 1 (udiv (- c kw) sw)))) (right i64 (+ 1 (udiv c sw)))
+                         (end i64 (if (< right wo) right wo)) (val f32 (ptr-load-f32 x src)) (oy i64 lo))
+                    (while (and (< oy hi) (< oy ho))
+                      (let* ((dst i64 (+ (* oy wo) left)) (stop i64 (+ (* oy wo) end))
+                             (k i64 (+ (* (+ (* ci kh) (- r (* oy sh))) kw) (- c (* left sw)))))
+                        (set! i (call-leaf pr1_run w y k sw dst stop val)))
+                      (set! oy (+ oy 1))))
+                  (set! c (+ c 1)) (set! src (+ src 1))))
+              (set! r (+ r 1))))
+          (set! ci (+ ci 1)))
+        (set! i 0)
+        (while (< i n)
+          (ptr-put-f32! y i (f32+ (ptr-load-f32 y i) bv)) (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Geometry v is the validated 11-word Conv2d request; nf is a four-word tap box
+    ;; with kh_hi=-1 for finite filters. X, W and Y start at batch, channel and job.
+    (def pr1_as_sparse ((x (ptr f32)) (w (ptr f32)) (y (ptr f32 mut)) (v (slice u8))
+                        (nf (slice u8)) (hout i64) (wout i64) (bv f32)) -> i64
+      (if (or (ptr-null? x) (ptr-null? w) (ptr-null? y) (slice-null? nf) (< (len nf) 32)
+              (< hout 1) (= (call-leaf pr1_plane_ok v hout wout 0 1 0 1) 0)) (return -1))
+      (let* ((cin i64 (load-u64 v 8)) (h i64 (load-u64 v 16)) (width i64 (load-u64 v 24))
+             (kh i64 (load-u64 v 40)) (kw i64 (load-u64 v 48))
+             (sh i64 (load-u64 v 56)) (sw i64 (load-u64 v 64))
+             (ph i64 (load-u64 v 72)) (pw i64 (load-u64 v 80))
+             (hl i64 (field-get Pr1Nf2d kh_lo nf 0)) (hh i64 (field-get Pr1Nf2d kh_hi nf 0))
+             (wl i64 (field-get Pr1Nf2d kw_lo nf 0)) (wh i64 (field-get Pr1Nf2d kw_hi nf 0))
+             (nanv f32 (bits->f32 2143289344)) (hw i64 (* h width)) (kk i64 (* kh kw)) (oh i64 0))
+        (if (and (< hh 0) (= sh 1) (= sw 1) (= ph (- kh 1)) (= pw (- kw 1)))
+          (progn
+            (if (= hw 1) (return (call-leaf pr1_point x w y kk cin bv)))
+            (return (call-leaf pr1_scatter x w y h width kh kw cin bv))))
+        (if (and (< hh 0) (< wout 8) (<= (+ h ph) kh) (<= (+ width pw) kw))
+          (progn
+            (while (< oh hout)
+              (let ((ow i64 0) (base i64 (+ (* (- ph (* oh sh)) kw) pw)))
+                (if (= (bit-and width 3) 0)
+                  (while (< (+ ow 1) wout)
+                    (set! ow (+ ow (call-leaf pr1_covered_pair x w (- base (* ow sw)) h width kh kw cin sw
+                                              y (+ (* oh wout) ow) bv)))))
+                (while (< ow wout)
+                  (let ((dot f32 (call-leaf pr1_covered_dot x w (- base (* ow sw)) h width kh kw cin)))
+                    (ptr-put-f32! y (+ (* oh wout) ow) (f32+ dot bv)))
+                  (set! ow (+ ow 1))))
+              (set! oh (+ oh 1)))
+            (return 0)))
+        (if (and (< hh 0) (< ph kh) (< pw kw) (<= h hout) (<= width wout) (<= sh 4) (<= sw 4))
+          (return (call-leaf pr1_partial x w y v hout wout bv)))
+        (while (< oh hout)
+          (let* ((iy i64 (- (* oh sh) ph)) (h0 i64 (if (< iy 0) (- 0 iy) 0))
+                 (h1 i64 (if (< (- h iy) kh) (- h iy) kh)) (row i64 (* oh wout)) (ow i64 0))
+            (if (or (>= h0 h1) (and (>= hh 0) (or (< hl h0) (>= hh h1))))
+              (let ((fill f32 (if (>= hh 0) nanv bv)))
+                (set! ow (- (call-leaf pr1_fill y row (+ row wout) fill) row))))
+            (while (< ow wout)
+              (let* ((ix i64 (- (* ow sw) pw)) (w0 i64 (if (< ix 0) (- 0 ix) 0))
+                     (w1 i64 (if (< (- width ix) kw) (- width ix) kw))
+                     (acc f32 (f32 0.0)) (ci i64 0))
+                (if (and (>= hh 0) (or (>= w0 w1) (< wl w0) (>= wh w1)))
+                  (ptr-put-f32! y (+ row ow) nanv)
+                  (progn
+                    (if (< w0 w1)
+                      (while (< ci cin)
+                        (let ((xr i64 (+ (+ (* ci hw) (* (+ iy h0) width)) ix))
+                              (wr i64 (+ (* ci kk) (* h0 kw))) (r i64 h0))
+                          (while (< r h1)
+                            (let ((j i64 w0))
+                              (while (< j w1)
+                                (set! acc (f32+ acc (f32* (ptr-load-f32 x (+ xr j)) (ptr-load-f32 w (+ wr j)))))
+                                (set! j (+ j 1))))
+                            (set! xr (+ xr width)) (set! wr (+ wr kw)) (set! r (+ r 1))))
+                        (set! ci (+ ci 1))))
+                    (ptr-put-f32! y (+ row ow) (f32+ acc bv)))))
+              (set! ow (+ ow 1))))
+          (set! oh (+ oh 1)))
+        (return 0)))))
+
+;; General im2col packing. Each source is a validated single batch, each destination
+;; is a disjoint worker panel with at most 2048 rows and 64 columns.
+(def xa-pr1-pack-src ()
+  '(
+    ;; Copy exactly n contiguous floats without reading past the last valid tap.
+    (def- pr1_copy ((x (ptr f32)) (y (ptr f32 mut)) (src i64) (dst i64) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (<= (+ i 16) n)
+          (let ((a i64 (+ src i)) (b i64 (+ dst i)))
+            (ptr-put-v128! y b (ptr-load-v128 x a))
+            (ptr-put-v128! y (+ b 4) (ptr-load-v128 x (+ a 4)))
+            (ptr-put-v128! y (+ b 8) (ptr-load-v128 x (+ a 8)))
+            (ptr-put-v128! y (+ b 12) (ptr-load-v128 x (+ a 12))))
+          (set! i (+ i 16)))
+        (while (<= (+ i 4) n)
+          (ptr-put-v128! y (+ dst i) (ptr-load-v128 x (+ src i)))
+          (set! i (+ i 4)))
+        (while (< i n)
+          (ptr-put-f32! y (+ dst i) (ptr-load-f32 x (+ src i)))
+          (set! i (+ i 1)))
+        (return (+ dst n))))
+
+    ;; Clip one unit-stride segment before forming addresses. Never compute a
+    ;; source pointer for padding, including windows completely outside the input.
+    (def- pr1_segment ((x (ptr f32)) (y (ptr f32 mut)) (row i64) (dst i64) (n i64)
+                       (ix i64) (width i64)) -> i64
+      (let* ((lo i64 (if (< ix 0) (- 0 ix) 0)) (hi i64 (if (> (+ ix n) width) (- width ix) n))
+             (end i64 (+ dst n)))
+        (if (>= lo hi) (return (call-leaf pr1_fill y dst end (f32 0.0))))
+        (let ((p i64 dst))
+          (if (> lo 0) (set! p (call-leaf pr1_fill y dst (+ dst lo) (f32 0.0))))
+          (set! p (call-leaf pr1_copy x y (+ row (+ ix lo)) p (- hi lo)))
+          (if (< p end) (return (call-leaf pr1_fill y p end (f32 0.0))))
+          (return end))))
+
+    ;; Decode k0 and s0 once, then advance channels, kernel rows and pixels by
+    ;; carry. Handles both partial K panels and strips spanning multiple image rows.
+    (def pr1_as_pack ((x (ptr f32)) (y (ptr f32 mut)) (v (slice u8)) (wout i64)
+                      (s0 i64) (nc i64) (k0 i64) (kc i64)) -> i64
+      (if (or (ptr-null? x) (ptr-null? y) (< s0 0) (< k0 0) (< nc 1) (> nc 64) (< kc 1) (> kc 2048)
+              (= (call-leaf pr1_plane_ok v 0 wout s0 nc k0 kc) 0)) (return -1))
+      (let* ((h i64 (load-u64 v 16)) (width i64 (load-u64 v 24))
+             (kh i64 (load-u64 v 40)) (kw i64 (load-u64 v 48))
+             (sh i64 (load-u64 v 56)) (sw i64 (load-u64 v 64))
+             (ph i64 (load-u64 v 72)) (pw i64 (load-u64 v 80))
+             (hw i64 (* h width)) (kk i64 (* kh kw))
+             (oh0 i64 (udiv s0 wout)) (ow0 i64 (- s0 (* oh0 wout)))
+             (iy0 i64 (- (* oh0 sh) ph)) (ix0 i64 (- (* ow0 sw) pw))
+             (ci i64 (udiv k0 kk)) (remk i64 (- k0 (* ci kk)))
+             (r i64 (udiv remk kw)) (c i64 (- remk (* r kw)))
+             (base i64 (* ci hw)) (dst i64 0) (total i64 (* kc nc)))
+        (while (< dst total)
+          (let ((iy i64 (+ iy0 r)) (ix i64 (+ ix0 c)) (left i64 (- wout ow0)) (end i64 (+ dst nc)))
+            (while (< dst end)
+              (let* ((n i64 (if (< left (- end dst)) left (- end dst))) (stop i64 (+ dst n)))
+                (if (u>= iy h)
+                  (set! dst (call-leaf pr1_fill y dst stop (f32 0.0)))
+                  (let ((row i64 (+ base (* iy width))))
+                    (if (= sw 1)
+                      (if (and (>= ix 0) (<= (+ ix n) width))
+                        (set! dst (call-leaf pr1_copy x y (+ row ix) dst n))
+                        (set! dst (call-leaf pr1_segment x y row dst n ix width)))
+                      (if (= pw 0)
+                        (let ((src i64 (+ row ix)))
+                          (while (< dst stop)
+                            (ptr-put-f32! y dst (ptr-load-f32 x src))
+                            (set! src (+ src sw)) (set! dst (+ dst 1))))
+                        (while (< dst stop)
+                          (ptr-put-f32! y dst (if (u< ix width) (ptr-load-f32 x (+ row ix)) (f32 0.0)))
+                          (set! ix (+ ix sw)) (set! dst (+ dst 1))))))))
+              (set! left wout) (set! iy (+ iy sh)) (set! ix (- c pw))))
+          (set! c (+ c 1))
+          (if (= c kw)
+            (progn
+              (set! c 0) (set! r (+ r 1))
+              (if (= r kh) (progn (set! r 0) (set! base (+ base hw)))))))
+        (return 0)))))
 
 ;; Op 7: CPU_CONV_TRANSPOSE2D_FWD planner.
 (def xa-pr1-conv-t2d-src ()
