@@ -249,13 +249,13 @@
          nil))
       (t nil)))
 
-  ;; Decode one WalEntry at off within [off, end) into (values next-off entry) (-1 on error, zero cons pair allocation!).
+  ;; Decode one WalEntry at off within [off, end) into (values next-off entry) (-1 on error, high-offset-first BCE).
   (def- dec-wal-entry ((s str) (off i64) (end i64)) -> (values i64 (? WalEntry))
     (if (fx> (fx+ off 18) end)
       (values -1 nil)
-      (let* ((tm (dec-u60 s off))
+      (let* ((tlen (dec-u16 s (fx+ off 16)))
              (idx (dec-u60 s (fx+ off 8)))
-             (tlen (dec-u16 s (fx+ off 16)))
+             (tm (dec-u60 s off))
              (t-end (fx+ (fx+ off 18) tlen)))
         (if (or (fx< tm 0) (fx< idx 1) (fx> t-end end))
           (values -1 nil)
@@ -296,15 +296,6 @@
                    (let ((v2off (skip-str s v1off end)))
                      (if (fx< v2off 0) -1
                        (valid-entries-loop s v2off end (fx- rem 1) (if (fx> idx hi) idx hi)))))))))))))
-
-  ;; Decode rem pre-validated WalEntry records directly into affine !map m via in-place FBIP (zero list/HAMT-copy alloc!).
-  (def- dec-put-entries-loop ((s str) (off i64) (end i64) (rem i64) (m (!map i64 WalEntry))) -> (!map i64 WalEntry)
-    (if (fx= rem 0)
-      m
-      (bind ((noff i64) (ent (? WalEntry))) (dec-wal-entry s off end)
-        (if (or (fx< noff 0) (null ent))
-          m
-          (dec-put-entries-loop s noff end (fx- rem 1) (put m (walentry-index ent) ent))))))
 
   ;; Append a 4-byte big-endian CRC32C checksum over payload (single 4-byte bytes-u32 alloc).
   (def- seal-crc ((payload str)) -> str
@@ -595,106 +586,119 @@
   (def- has-valid-frame-after ((data str) (pos i64) (n i64) (prev-crc i64)) -> sym
     (has-valid-frame-after-loop data pos n prev-crc (fx+ n 33554432) n))
 
+  ;; Spill monotonic reverse WalEntry list mlog into affine !map m when an overwrite, gap, or truncate occurs.
+  ;; Insert oldest-to-newest (reversed first) or in any order since all indices in mlog are strictly distinct.
+  (def- spill-mlog ((mlog (list WalEntry)) (m (!map i64 WalEntry))) -> (!map i64 WalEntry)
+    (if (null mlog) m
+      (let ((e (car mlog))) (spill-mlog (cdr mlog) (put m (walentry-index e) e)))))
+
+  ;; Finalize WAL replay entries: O(n) reverse on monotonic mlog (0 HAMT lookups!), else collect-post-snap from log.
+  (def- replay-finish-entries ((use-map bool) (mlog (list WalEntry)) (log (map i64 WalEntry))
+                               (snap-idx i64) (last-idx i64)) -> (list WalEntry)
+    (if use-map (collect-post-snap log snap-idx last-idx) (reverse mlog)))
+
   ;; Classify a bad frame at off as torn tail or mid-WAL corruption, failing closed on scan budget.
   (def- classify-tail-scan ((data str) (off i64) (n i64) (rcrc i64) (prev-crc i64)
-                            (acc ReplayAcc) (log (map i64 WalEntry)) (err-msg str))
-      -> (Result (tuple ReplayAcc (map i64 WalEntry) i64 bool i64) str)
+                            (acc ReplayAcc) (es (list WalEntry)) (err-msg str))
+      -> (Result (tuple ReplayAcc (list WalEntry) i64 bool i64) str)
     (let ((scan (has-valid-frame-after data (fx+ off 1) n rcrc)))
       (cond
         ((eq scan 'found) (Err err-msg))
         ((eq scan 'budget-exhausted) (Err "wal recovery scan budget exhausted"))
-        (t (Ok (vec acc log off t prev-crc))))))
+        (t (Ok (vec acc es off t prev-crc))))))
 
   ;; Report a malformed WAL record body at off (torn tail if at EOF and no valid frame follows, else hard error).
   (def- bad-body-res ((data str) (off i64) (b1 i64) (n i64) (rcrc i64) (prev-crc i64)
-                      (acc ReplayAcc) (log (map i64 WalEntry)))
-      -> (Result (tuple ReplayAcc (map i64 WalEntry) i64 bool i64) str)
+                      (acc ReplayAcc) (use-map bool) (mlog (list WalEntry)) (log (map i64 WalEntry))
+                      (snap-idx i64) (last-idx i64))
+      -> (Result (tuple ReplayAcc (list WalEntry) i64 bool i64) str)
     (let ((msg (cat "corrupted wal record body at offset " (str off))))
-      (if (fx= b1 n) (classify-tail-scan data off n rcrc prev-crc acc log msg) (Err msg))))
+      (if (fx= b1 n)
+        (classify-tail-scan data off n rcrc prev-crc (acc-with-idx acc last-idx)
+          (replay-finish-entries use-map mlog log snap-idx last-idx) msg)
+        (Err msg))))
 
   ;; Materialize ReplayAcc with updated last-idx only on exit, meta, or error (zero alloc on append frames).
   (def- acc-with-idx ((acc ReplayAcc) (last-idx i64)) -> ReplayAcc
     (if (fx= last-idx (replayacc-last-idx acc)) acc
       (make-replayacc (replayacc-term acc) (replayacc-voted-for acc) (replayacc-voters acc) last-idx)))
 
-  ;; Replay WAL frames from off with affine !map log + reused 12B CRC hdr !u8-vec + unboxed last-idx:
-  ;; zero ReplayAcc/strbuf alloc per append frame and single-pass cnt==1 decode with exact rollback!
+  ;; Replay WAL frames from off with zero-HAMT monotonic fast path + single-pass multi-entry decode for non-final frames:
+  ;; fstate == 0 decodes frame headers; fstate == rem | (bend << 21) streams entries in 1 pass when b1 < n (O(1) stack!).
   (def- replay-wal-loop ((data str) (off i64) (n i64) (prev-crc i64) (acc ReplayAcc) (last-idx i64)
+                         (snap-idx i64) (fstate i64) (use-map bool) (mlog (list WalEntry))
                          (hdr !u8-vec) (log (!map i64 WalEntry)))
-      -> (Result (tuple ReplayAcc (map i64 WalEntry) i64 bool i64) str)
+      -> (Result (tuple ReplayAcc (list WalEntry) i64 bool i64) str)
     (cond
-      ((fx= off n) (Ok (vec (acc-with-idx acc last-idx) log off nil prev-crc)))
-      ((fx< (fx- n off) 8) (Ok (vec (acc-with-idx acc last-idx) log off t prev-crc)))
+      ((fx> fstate 0)
+       (let ((rem (fxand fstate 2097151)) (bend (fxshr fstate 21)))
+         (bind ((noff i64) (ent (? WalEntry))) (dec-wal-entry data off bend)
+           (if (or (fx< noff 0) (null ent) (and (fx= rem 1) (not (fx= noff bend))))
+             (Err (cat "corrupted wal record body at entry offset " (str off)))
+             (let ((idx (walentry-index ent)) (nfs (if (fx= rem 1) 0 (fx- fstate 1))))
+               (cond
+                 ((and (not use-map) (fx= idx (fx+ last-idx 1)))
+                  (replay-wal-loop data noff n prev-crc acc idx snap-idx nfs nil (cons ent mlog) hdr log))
+                 ((and (not use-map) (null mlog) (fx<= idx snap-idx))
+                  (replay-wal-loop data noff n prev-crc acc last-idx snap-idx nfs nil nil hdr log))
+                 (use-map
+                  (replay-wal-loop data noff n prev-crc acc (if (fx> idx last-idx) idx last-idx) snap-idx nfs t nil hdr
+                    (put log idx ent)))
+                 (t (let (((log1 (!map i64 WalEntry)) (put (spill-mlog mlog log) idx ent)))
+                      (replay-wal-loop data noff n prev-crc acc (if (fx> idx last-idx) idx last-idx) snap-idx nfs t nil hdr log1)))))))))
+      ((fx= off n)
+       (Ok (vec (acc-with-idx acc last-idx) (replay-finish-entries use-map mlog log snap-idx last-idx) off nil prev-crc)))
+      ((fx< (fx- n off) 8)
+       (Ok (vec (acc-with-idx acc last-idx) (replay-finish-entries use-map mlog log snap-idx last-idx) off t prev-crc)))
       (t
-       (let ((rlen (dec-u32 data off)) (rcrc (dec-u32 data (fx+ off 4))) (b0 (fx+ off 8)))
+       (let ((rcrc (dec-u32 data (fx+ off 4))) (rlen (dec-u32 data off)) (b0 (fx+ off 8)))
          (if (or (fx<= rlen 0) (fx> rlen 33554432) (fx> (fx+ b0 rlen) n))
-           (classify-tail-scan data off n rcrc prev-crc (acc-with-idx acc last-idx) log
+           (classify-tail-scan data off n rcrc prev-crc (acc-with-idx acc last-idx)
+             (replay-finish-entries use-map mlog log snap-idx last-idx)
              (cat "corrupted mid-wal frame length at offset " (str off)))
            (let* ((b1 (fx+ b0 rlen))
-                  ((hdr1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 hdr 4 (u32-be-word prev-crc)) 8 (u32-be-word rlen)))
+                  ((hdr1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 hdr 8 (u32-be-word rlen)) 4 (u32-be-word prev-crc)))
                   (actual (crc32c-str (crc32c-u8-vec 0 hdr1 0 12) data b0 (fx- b1 b0))))
              (if (not (fx= actual rcrc))
                (let ((msg (cat "corrupted wal frame crc at offset " (str off))))
-                 (if (fx= b1 n) (classify-tail-scan data off n rcrc prev-crc (acc-with-idx acc last-idx) log msg) (Err msg)))
+                 (if (fx= b1 n)
+                   (classify-tail-scan data off n rcrc prev-crc (acc-with-idx acc last-idx)
+                     (replay-finish-entries use-map mlog log snap-idx last-idx) msg)
+                   (Err msg)))
                (let ((typ (byte data b0)))
                  (cond
                    ((fx= typ 2)
                     (let ((cnt (if (fx>= rlen 5) (dec-u32 data (fx+ b0 1)) -1)))
                       (cond
-                        ((fx= cnt 1)
-                         (bind ((noff i64) (ent (? WalEntry))) (dec-wal-entry data (fx+ b0 5) b1)
-                           (if (or (not (fx= noff b1)) (null ent))
-                             (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)
-                             (let ((idx (walentry-index ent)))
-                               (replay-wal-loop data b1 n rcrc acc (if (fx> idx last-idx) idx last-idx) hdr1 (put log idx ent))))))
-                        ((and (fx>= cnt 0) (fx<= cnt 1048576))
-                         (let ((nhi (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx)))
-                           (if (fx< nhi 0) (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)
-                             (replay-wal-loop data b1 n rcrc acc nhi hdr1 (dec-put-entries-loop data (fx+ b0 5) b1 cnt log)))))
-                        (t (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)))))
+                        ((and (fx= cnt 0) (fx= rlen 5))
+                         (replay-wal-loop data b1 n rcrc acc last-idx snap-idx 0 use-map mlog hdr1 log))
+                        ((and (fx>= cnt 1) (fx<= cnt 1048576))
+                         (cond
+                           ((fx>= b1 549755813888) (Err (cat "wal frame offset exceeds 512 GiB at offset " (str off))))
+                           ((or (fx< b1 n) (fx>= (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx) 0))
+                            (replay-wal-loop data (fx+ b0 5) n rcrc acc last-idx snap-idx (fxor cnt (fxshl b1 21)) use-map mlog hdr1 log))
+                           (t (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx))))
+                        (t (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx)))))
                    ((fx= typ 1)
                     (let ((acc1 (apply-wal-meta (acc-with-idx acc last-idx) data b0 b1)))
-                      (if (null acc1) (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)
-                        (replay-wal-loop data b1 n rcrc acc1 last-idx hdr1 log))))
+                      (if (null acc1)
+                        (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx)
+                        (replay-wal-loop data b1 n rcrc acc1 last-idx snap-idx 0 use-map mlog hdr1 log))))
                    ((and (fx= typ 3) (fx= rlen 9))
                     (let ((keep (dec-u60 data (fx+ b0 1))))
-                      (if (fx< keep 0) (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)
-                        (replay-wal-loop data b1 n rcrc acc (if (fx< keep last-idx) keep last-idx) hdr1
-                          (drop-after log keep last-idx)))))
-                   (t (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)))))))))))
+                      (if (fx< keep 0)
+                        (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx)
+                        (let (((log0 (!map i64 WalEntry)) (if use-map log (spill-mlog mlog log))))
+                          (replay-wal-loop data b1 n rcrc acc (if (fx< keep last-idx) keep last-idx) snap-idx 0 t nil hdr1
+                            (drop-after log0 keep last-idx))))))
+                   (t (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx)))))))))))
 
-  ;; Collect map keys strictly greater than snap-idx.
-  (def- post-snap-keys ((ks (list i64)) (snap-idx i64) (acc (list i64))) -> (list i64)
-    (if (null ks) acc
-      (let ((k (car ks)))
-        (post-snap-keys (cdr ks) snap-idx (if (fx> k snap-idx) (cons k acc) acc)))))
-
-  ;; Reverse-append xs onto tail.
-  (def- rev-append-i64s ((xs (list i64)) (tail (list i64))) -> (list i64)
-    (if (null xs) tail (rev-append-i64s (cdr xs) (cons (car xs) tail))))
-
-  ;; Split list xs into two halves (a . b) for O(n log n) merge sort.
-  (def- split-i64s ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
-    (if (null xs) (cons a b) (split-i64s (cdr xs) b (cons (car xs) a))))
-
-  ;; Merge two ascending i64 lists tail-recursively.
-  (def- merge-i64s ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null a) (rev-append-i64s acc b))
-      ((null b) (rev-append-i64s acc a))
-      ((fx<= (car a) (car b)) (merge-i64s (cdr a) b (cons (car a) acc)))
-      (t (merge-i64s a (cdr b) (cons (car b) acc)))))
-
-  ;; Sort an i64 list in ascending order in O(n log n).
-  (def- sort-i64s ((xs (list i64))) -> (list i64)
-    (if (or (null xs) (null (cdr xs))) xs
-      (let ((sp (split-i64s xs nil nil)))
-        (merge-i64s (sort-i64s (car sp)) (sort-i64s (cdr sp)) nil))))
-
-  ;; Gather WalEntry records for sorted ascending indices ks.
-  (def- collect-by-keys ((m (map i64 WalEntry)) (ks (list i64)) (acc (list WalEntry))) -> (list WalEntry)
+  ;; Gather WalEntry records for indices > snap-idx from canonically ascending (map-keys m) in O(1) stack.
+  (def- collect-post-snap-sorted ((m (map i64 WalEntry)) (ks (list i64)) (snap-idx i64) (acc (list WalEntry)))
+      -> (list WalEntry)
     (if (null ks) (reverse acc)
-      (collect-by-keys m (cdr ks) (cons (get m (car ks)) acc))))
+      (let ((k (car ks)))
+        (collect-post-snap-sorted m (cdr ks) snap-idx (if (fx> k snap-idx) (cons (get m k) acc) acc)))))
 
   ;; Collect chronological WalEntry list for dense contiguous indices in [lo, idx] descending (1 get-or/key, zero reverse!).
   ;; Guard idx == lo before decrementing so lo = -2^60 cannot underflow.
@@ -705,12 +709,12 @@
              (acc1 (if (null e) acc (cons e acc))))
         (if (fx= idx lo) acc1 (collect-post-snap-dense m lo (fx- idx 1) acc1)))))
 
-  ;; Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback.
+  ;; Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m|) tail-recursive fallback over sorted map-keys.
   (def- collect-post-snap ((m (map i64 WalEntry)) (snap-idx i64) (hi i64)) -> (list WalEntry)
     (cond
       ((or (fx<= hi snap-idx) (fx= (len m) 0)) nil)
       ((and (fx>= snap-idx 0) (fx<= (fx- hi snap-idx) (fx* 2 (len m)))) (collect-post-snap-dense m (fx+ snap-idx 1) hi nil))
-      (t (collect-by-keys m (sort-i64s (post-snap-keys (map-keys m) snap-idx nil)) nil))))
+      (t (collect-post-snap-sorted m (map-keys m) snap-idx nil))))
 
   ;; Decode snap.bin bytes into #(snap-idx snap-term snap-voters snap-kv) or Err.
   (def- decode-snap-file ((blob str)) -> (Result (tuple i64 i64 (list i64) (map str str)) str)
@@ -811,12 +815,12 @@
            ((or (not (fx= (bytes-u32-at wblob 0) 843863890)) (not (fx= (dec-u32 wblob 4) 2)))
             (Err "corrupted wal.bin magic header"))
            (t
-            (match (replay-wal-loop wblob 8 (len wblob) icrc acc0 (at sp 0)
+            (match (replay-wal-loop wblob 8 (len wblob) icrc acc0 (at sp 0) (at sp 0) 0 nil nil
                      (u8-vec-set-u32 (u8-vec-make 12 0) 0 1179408210) (make-map))
               ((Err e) (Err e))
               ((Ok res)
                (let* ((acc1 (at res 0))
-                      (log1 (at res 1))
+                      (es (at res 1))
                       (valid-end (at res 2))
                       (trunc-p (at res 3))
                       (last-crc (at res 4))
@@ -824,10 +828,9 @@
                  (match tr-ok
                    ((Err e) (Err e))
                    ((Ok _)
-                    (let ((es (collect-post-snap log1 (at sp 0) (replayacc-last-idx acc1))))
-                      (Ok (cons (make-raftrecovered (replayacc-term acc1) (replayacc-voted-for acc1)
-                                  (replayacc-voters acc1) (at sp 0) (at sp 1) (at sp 2) (at sp 3) es trunc-p)
-                                last-crc))))))))))))))
+                    (Ok (cons (make-raftrecovered (replayacc-term acc1) (replayacc-voted-for acc1)
+                                (replayacc-voters acc1) (at sp 0) (at sp 1) (at sp 2) (at sp 3) es trunc-p)
+                              last-crc)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Per-Cluster Durable Storage Actor
@@ -1000,22 +1003,16 @@
   (def- dispatch-to-node ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))
                           (nid i64) (msg RaftStoreMsg)) -> (map i64 (pid RaftStoreMsg)) (!fs !actors !try)
     (if (has workers nid)
-      (progn
-        (send (get workers nid) msg)
-        workers)
+      (progn (send (get workers nid) msg) workers)
       (let ((w (spawn store-actor-loop (list data-dir (make-storehandles (map) (map))))))
-        (send w msg)
-        (put workers nid w))))
+        (send w msg) (put workers nid w))))
 
   ;; Monitor and send StoreShutdown to every worker in keys in parallel, returning the set of monitored PIDs.
   (def- send-shutdown-all ((workers (map i64 (pid RaftStoreMsg))) (keys (list i64))
                            (pend (map (pid RaftStoreMsg) bool))) -> (map (pid RaftStoreMsg) bool) !actors
-    (if (null keys)
-      pend
+    (if (null keys) pend
       (let ((w (get workers (car keys))))
-        (monitor w)
-        (send w (StoreShutdown (self)))
-        (send-shutdown-all workers (cdr keys) (put pend w t)))))
+        (monitor w) (send w (StoreShutdown (self))) (send-shutdown-all workers (cdr keys) (put pend w t)))))
 
   ;; Wait until every monitored worker in pend exits (so every WAL fd is closed) and verify all total
   ;; workers reported StoreAck ok before exiting. Each worker sends StoreAck before returning so FIFO
@@ -1033,29 +1030,20 @@
   (def- store-dispatch-loop ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))) -> sym (!fs !actors !try)
     (recv-match
       ((StoreInitNode nid dflt reply-to)
-       (store-dispatch-loop data-dir
-         (dispatch-to-node data-dir workers nid (StoreInitNode nid dflt reply-to))))
+       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreInitNode nid dflt reply-to))))
       ((StoreSaveMeta nid term vf voters base-voters reply-to)
-       (store-dispatch-loop data-dir
-         (dispatch-to-node data-dir workers nid (StoreSaveMeta nid term vf voters base-voters reply-to))))
+       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreSaveMeta nid term vf voters base-voters reply-to))))
       ((StoreAppend nid entries reply-to)
-       (store-dispatch-loop data-dir
-         (dispatch-to-node data-dir workers nid (StoreAppend nid entries reply-to))))
+       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreAppend nid entries reply-to))))
       ((StoreTruncate nid keep-idx reply-to)
-       (store-dispatch-loop data-dir
-         (dispatch-to-node data-dir workers nid (StoreTruncate nid keep-idx reply-to))))
+       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreTruncate nid keep-idx reply-to))))
       ((StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to)
-       (store-dispatch-loop data-dir
-         (dispatch-to-node data-dir workers nid
-           (StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to))))
+       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to))))
       ((StoreCloseNode nid reply-to)
        (if (has workers nid)
-         (progn
-           (send (get workers nid) (StoreCloseNode nid reply-to))
-           (store-dispatch-loop data-dir workers))
-         (progn
-           (send reply-to (StoreAck t ""))
-           (store-dispatch-loop data-dir workers))))
+         (send (get workers nid) (StoreCloseNode nid reply-to))
+         (send reply-to (StoreAck t "")))
+       (store-dispatch-loop data-dir workers))
       ((StoreShutdown reply-to)
        (spawn (lambda ()
                 (let* ((pend (send-shutdown-all workers (map-keys workers) (make-map)))
