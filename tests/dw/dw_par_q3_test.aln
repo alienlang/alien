@@ -7,7 +7,8 @@
 ;;; Special values (NaN payloads, -0.0, infinities, NULLs) must match bit for bit at every width.
 ;;; Key counts at and one past each hash-table limit must pick the tree or the serial fold alike at
 ;;; every width. Any k over 150,000 sparse keys is a prefix of one full ranking, at heap speed.
-;;; Nullable tables of 4M and 8M rows must aggregate under a 32 and a 16 MiB heap.
+;;; Nullable tables of 4M and 8M rows must aggregate under a 32 and a 16 MiB heap, also when every
+;;; stripe holds a single 16-row chunk. How chunks are cut into stripes never changes a result.
 
 (import dw.schema :as s)
 (import dw.column :as c)
@@ -553,6 +554,51 @@
          (v (f64* 0.5 (f64 (fx* nc (fx- (fxshr n 1) (fxshr (fx+ n 2047) 11)))))))
     (q3-all ts (s/dw-sbbf-make-table) cfg tbl 3 (list (cons 5 v) (cons 5000000000 v)))))
 
+;; Stripes of rows chunks each, in order, after one stripe with no chunks at all.
+(def- split-stripes ((sc s/DwSchema) (chs (list c/DwChunk)) (sizes (list i64))
+                     (cur (list c/DwChunk)) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+  (if (or (null chs) (fx>= (len cur) (car sizes)))
+    (let ((out (pvec-push acc (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc
+                                (s/dw-pvec-from-list (reverse cur)) 0))))
+      (if (null chs) out (split-stripes sc chs (append (cdr sizes) (list (car sizes))) nil out)))
+    (split-stripes sc (cdr chs) sizes (cons (car chs) cur) acc)))
+
+;; Lanes are ranges of chunks, so a table cut into stripes of 0, 1, 7 and 2 chunks must give what
+;; one stripe gives, bit for bit, although most lanes then start inside a stripe or before an
+;; empty one. Without the empty stripes, zone maps also allow the dense paths.
+(def- same-cut ((b i64-vec) (cfg s/DwExecConfig) (chs (list c/DwChunk)) (sizes (list i64)))
+               -> bool (!actors)
+  (let* ((sc (q3-schema)) (one (stripe-table sc chs))
+         (cut (c/dw-table-from-stripes sc (split-stripes sc chs sizes nil (pvec-empty)))))
+    (and (topk-same (ea/dw-exec-radix-group-topn b cfg one 0 1 50)
+                    (ea/dw-exec-radix-group-topn b cfg cut 0 1 50))
+         (q3-all (widths) b cfg cut 50 (ep/dw-par-q3-topn b cfg one 0 1 50 1)))))
+(def- chunk-list ((tbl c/DwTable)) -> (list c/DwChunk)
+  (s/dw-pvec-to-list (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl) 0))))
+(def- test-stripes ((b i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
+  (let* ((sc (q3-schema)) (e (pvec-empty)) (cut (list 1 7 2)) (gaps (list 0 1 7 2))
+         (pos (chunk-list (make-dense-tbl sc 75 2048 0 9000 nil 0 e)))
+         (neg (chunk-list (make-dense-tbl sc 75 2048 -300 90000 t 0 e)))
+         (hash (chunk-list (make-sparse-tbl sc 75 2048 10007 20000 0 e))))
+    (and (same-cut b cfg pos cut) (same-cut b cfg neg cut) (same-cut b cfg hash cut)
+         (same-cut b cfg pos gaps) (same-cut b cfg neg gaps) (same-cut b cfg hash gaps))))
+
+;; 524,288 references to a stripe holding one nullable chunk of 16 rows. A list of all chunks takes
+;; 12 MiB by itself and fails under the cap, at T=1 as well.
+(def- repeat-stripe ((n i64) (st c/DwStripe) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+  (if (fx<= n 0) acc (repeat-stripe (fx- n 1) st (pvec-push acc st))))
+(def- fragments-ok ((nc i64) (ts (list i64))) -> bool (!actors)
+  (let* ((sc (q3-schema)) (w (c/dw-valid-words 16))
+         (ch (sparse-null-chunk 0 16 (i64-vec-make 16 0) (s/dw-make-f64-vec-mut 16 0.0)
+                                (i64-vec-make w 0) (i64-vec-make w 0)))
+         (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (s/dw-pvec-from-list (list ch)) 0))
+         (tbl (c/dw-table-from-stripes sc (repeat-stripe nc st (pvec-empty))))
+         (cfg (s/make-dwexecconfig 2097152 8388608 50000000 10000000 305419896 t nil 1))
+         (v (f64* 3.5 (f64 nc))))
+    (q3-all ts (s/dw-sbbf-make-table) cfg tbl 3 (list (cons 5 v) (cons 5000000000 v)))))
+(def heap-stripes () -> str (!actors)
+  (if (fragments-ok 524288 (list 1 2 8)) "HEAP_OK" "BAD"))
+
 ;; Entry points for test-heap. The rows compact to 64 MiB and 128 MiB, and one large chunk alone to
 ;; 16 MiB, so only a scan that holds one window of a nullable chunk at a time fits.
 (def heap-32m () -> str (!actors)
@@ -570,7 +616,8 @@
     (if (not ok) (print fn-name " under " cap ": " r) nil)
     ok))
 (def- test-heap () -> bool (!io !exec)
-  (and (capped-ok "heap-32m" "33554432") (capped-ok "heap-16m" "16777216")))
+  (and (capped-ok "heap-32m" "33554432") (capped-ok "heap-16m" "16777216")
+       (capped-ok "heap-stripes" "16777216")))
 
 ;; Run all parallel edge and parity tests.
 (def main () -> i64 (!io !exec !actors)
@@ -650,18 +697,19 @@
          (wrap (test-wrap sbbf cfg))
          (limits (test-limits sbbf cfg))
          (large-k (test-large-k sbbf cfg))
+         (stripes (test-stripes sbbf cfg))
          ;; 12. Nullable chunks of one, several and partial windows, then under a capped heap.
          (nulls (and (nulls-ok 72 2048 268435456 (widths)) (nulls-ok 30 6000 268435456 (widths))
                      (nulls-ok 72 2048 8388608 (widths)) (nulls-ok 30 6000 8388608 (widths))
                      (nulls-ok 30 6000 1048576 (widths)) (test-heap)))
          (all-ok (and ok-empty ok-sm ok-md ok-few ok-neg ok-t2 ok-t2-ovf ok-hi ok-negk
                       ok-bigk ok-ns many top tiles groups specials config wrap limits
-                      large-k nulls)))
+                      large-k stripes nulls)))
     (print "empty=" ok-empty " sm=" ok-sm " md=" ok-md " few=" ok-few
            " neg=" ok-neg " t2=" ok-t2 " t2_ovf=" ok-t2-ovf " hi=" ok-hi " negk=" ok-negk
            " bigk=" ok-bigk " nostrict=" ok-ns " many=" many " top=" top " tiles=" tiles
            " groups=" groups " specials=" specials " config=" config " wrap=" wrap
-           " limits=" limits " large_k=" large-k " nulls=" nulls)
+           " limits=" limits " large_k=" large-k " stripes=" stripes " nulls=" nulls)
     (if all-ok
       (progn (print "DW_PAR_Q3_OK ALL_TESTS_PASSED") 0)
       (error "DW_PAR_Q3_FAIL"))))
