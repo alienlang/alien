@@ -17,7 +17,7 @@
 ;;;                   WebRTC AGC2 48 kHz (480/480 0-ULP C11==Wasm32), 3D Binaural HRTF + LR4 Multiband
 ;;;                   Comp, AND certified zero-alloc neural RNN-VAD (`W7`/`W10b_full`) across all 4
 ;;;                   backends: C11 + audited Wasm32 + Direct AArch64 NEON + Direct x86-64 AVX2/FMA ELF64!
-;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photos/photo_0.jpg via
+;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photos/europa/photo_0.jpg via
 ;;;                   pure-Alien lib/jpeg.aln, resizes 64x64 RGBA + 32x32 crop, staged RFC 9649 VP8L
 ;;;                   preset 0/4 pixel-exact round-trip, AND Wave 5 33-point 3D tetrahedral LUT grading
 ;;;                   (`media_lut`) + exact integer camera filters (`media_filter`) over `media_frame`!
@@ -1392,7 +1392,7 @@
          (agc2-out (parse-opt args "--emit-agc2-c"))
          (agc2-wasm-out (parse-opt args "--emit-agc2-wasm"))
          (photo-arg (parse-opt args "--photo"))
-         (photo-path (if (equal photo-arg "") "examples/alienpic/assets/photos/photo_0.jpg" photo-arg))
+         (photo-path (if (equal photo-arg "") "examples/alienpic/assets/photos/europa/photo_0.jpg" photo-arg))
          (ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
          (aud-res (br/bridge-audio-spec (br/make-audiobridgecfg "adsp_studio_shutter" 48000 128)))
          (med-res (br/bridge-media-spec (br/make-mediabridgecfg "studio_preview" "webp" "bloom_hdr")))
