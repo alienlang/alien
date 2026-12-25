@@ -2022,6 +2022,8 @@
           (list "AlienEmbed sm_80 Pure-Alien PTX 7.0 emitters (32 entries) & 3-slot C-ABI" "tests/ml/llm/m34_embed_cuda_pure_aln_test.aln" "M34_EMBED_CUDA_PURE_ALN_OK")
           (list "AlienVLM sm_80/sm_90a Pure-Alien PTX 7.0/8.5 emitters (41 entries)" "tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln" "M35_VLM_CUDA_PURE_ALN_OK")
           (list "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)" "tests/ml/ffi/m18_fp8_lt_ffi_test.aln" "M18_FP8_LT_FFI_OK")))
+      (run-marker-check repo-dir "Hosted CPU session flags: V1 parity and AF_UNIX cost"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/ffi/inproc/daemon_flags_test.aln") nil "DAEMON_FLAGS_PARITY_OK")
       (run-m19-lt-acc-ffi repo-dir alien tmp-dir)
       (run-marker-check repo-dir "recsys evaluation, slice NE, weighted AUC, ECE, Platt calibration & bootstrap CI (--caps try)"
         (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/recsys/m19_eval_recsys_test.aln" "--run" "main") nil "M19_EVAL_RECSYS_OK")

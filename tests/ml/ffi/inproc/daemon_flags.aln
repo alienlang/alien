@@ -1,0 +1,141 @@
+;;; Experimental CPU-only V1 session flag endpoint, not a general daemon.
+;;; Link with libalien_ml_rt.so. Only canonical, validated mutations reach the ABI.
+(import ml.runtime_ffi :as rt)
+(import str :as s)
+(import sh :as sh)
+
+;; Linux transport adapter. unix-accept returns a tagged handle, not a raw descriptor for byte reads.
+(extern-c open-socket "socket" ((domain i32) (kind i32) (protocol i32)) -> i32)
+(extern-c bind-path "bind" ((fd i32) (addr c-ptr) (n u32)) -> i32)
+(extern-c listen-fd "listen" ((fd i32) (backlog i32)) -> i32)
+(extern-c accept-fd "accept4" ((fd i32) (addr c-ptr) (size c-ptr) (flags i32)) -> i32)
+(extern-c send-fd "send" ((fd i32) (data c-str) (n u64) (flags i32)) -> i64)
+(extern-c close-fd "close" ((fd i32)) -> i32)
+(extern-c alloc "malloc" ((n u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+
+;; Construct only the used bytes of sockaddr_un, including the terminating NUL.
+(def- listen-private ((path str)) -> i64 !ffi
+  (if (fx> (len path) 107) (error "socket path too long") nil)
+  (let* ((name (cat (bytes-byte 1) (bytes-byte 0) path (bytes-byte 0))) (p (alloc (len name))))
+    (if (fx= p 0) (error "address allocation failed") nil)
+    (ffi-write-bytes p (len name) name)
+    (let* ((fd (open-socket 1 524289 0))
+           (ok (and (fx>= fd 0) (fx= (bind-path fd p (len name)) 0) (fx= (listen-fd fd 4) 0))))
+      (release p)
+      (if ok fd (progn (if (fx>= fd 0) (close-fd fd) nil) (error "listen failed"))))))
+
+;; V1 accepts SP and HT only, not the other whitespace accepted by split-ws.
+(def- scan ((line str) (i i64) (space bool)) -> i64
+  (if (fx= i (len line)) i
+    (let ((c (byte line i)))
+      (if (equal space (or (fx= c 32) (fx= c 9))) (scan line (fx+ i 1) space) i))))
+
+;; Keep only the four meaningful fields. Count extra arguments up to the daemon's token limit.
+(def- fields ((line str) (pos i64) (n i64) (acc (list str))) -> (pair i64 (list str))
+  (let ((i (scan line pos t)))
+    (cond
+      ((fx= i (len line)) (cons n (reverse acc)))
+      ((fx= n 256) (cons 257 (reverse acc)))
+      (t (let ((end (scan line i nil)))
+           (fields line end (fx+ n 1) (if (fx< n 4) (cons (sub line i end) acc) acc)))))))
+
+;; Leading zeroes do not count toward the unsigned decimal range.
+(def- request-id ((raw str) (i i64)) -> (? str)
+  (cond
+    ((fx= i (len raw)) "0")
+    ((fx= (byte raw i) 48) (request-id raw (fx+ i 1)))
+    ((fx> (fx- (len raw) i) 20) nil)
+    (t (let ((id (sub raw i (len raw))))
+         (if (and (s/digits-p id) (or (fx< (len id) 20) (<= (s/parse-int-strict id) 18446744073709551615))) id nil)))))
+
+;; V1 verb grammar is [A-Z][A-Z0-9_]* with no trailing underscore.
+(def- verb-ok ((v str) (i i64)) -> bool
+  (if (fx= i (len v)) t
+    (let ((c (byte v i)))
+      (and (or (and (fx>= c 65) (fx<= c 90))
+               (and (fx> i 0) (or (and (fx>= c 48) (fx<= c 57)) (and (fx= c 95) (fx< (fx+ i 1) (len v))))))
+           (verb-ok v (fx+ i 1))))))
+
+;; Errors have an operation index even outside a batch.
+(def- bad ((id str) (msg str)) -> str (cat "ERR " id " 0 ERR_PARSE " msg "\n"))
+
+;; The ABI owns the actual plan invalidation and flag state. Never pass through client bytes unchecked.
+(def- apply-flag ((sess rt/RtFfiSession) (id str) (verb str) (arg str)) -> str !ffi
+  (let ((r (rt/rtf-raw-rpc sess (cat "V1 1 " verb " " arg))))
+    (if (and (eq (car r) 'ok) (equal (cdr r) "OK 1")) (cat "OK " id "\n")
+      (error (cat "unexpected CPU setter result: " (str r))))))
+
+;; INFO is a readback probe only; its session-specific payload comes from the real runtime.
+(def- dispatch ((sess rt/RtFfiSession) (parsed (pair i64 (list str)))) -> str !ffi
+  (let ((n (car parsed)) (args (cdr parsed)))
+    (if (or (fx< (len args) 3) (not (equal (car args) "V1"))) (bad "0" "expected V1 <req_id> <VERB>")
+      (let ((id (request-id (nth 1 args) 0)) (v (nth 2 args)))
+        (cond
+          ((null id) (bad "0" "invalid req_id"))
+          ((or (fx> (len v) 64) (not (verb-ok v 0))) (bad id "malformed or overlong verb"))
+          ((equal v "SHUTDOWN") (cat "OK " id " BYE\n"))
+          ((fx> n 256) (bad id "too many command tokens"))
+          ((equal v "INFO")
+           (let ((r (rt/rtf-raw-rpc sess (cat "V1 " id " INFO"))))
+             (if (eq (car r) 'ok) (cat (cdr r) "\n") (error (str (cdr r))))))
+          ((not (or (equal v "SET_DETERMINISTIC") (equal v "SET_TF32") (equal v "SET_PLAN_CGRAPH")))
+           (bad id "unknown verb"))
+          ((or (not (fx= n 4)) (not (or (equal (nth 3 args) "0") (equal (nth 3 args) "1"))))
+           (bad id "SET_* expects 0 or 1"))
+          (t (apply-flag sess id v (nth 3 args))))))))
+
+;; Framing errors take precedence over header errors, including across read boundaries.
+(def- reply ((sess rt/RtFfiSession) (line str)) -> str !ffi
+  (cond
+    ((s/contains line (bytes-byte 0)) (bad "0" "NUL byte not allowed"))
+    ((s/contains line (bytes-byte 13)) (bad "0" "CR not allowed"))
+    (t (dispatch sess (fields line 0 0 nil)))))
+
+;; MSG_NOSIGNAL confines a disconnected reader to its own connection. All replies are NUL-free.
+(def- send-reply ((fd i64) (out str)) -> bool !ffi
+  (let ((n (send-fd fd out (len out) 16384)))
+    (cond ((fx= n (len out)) t) ((fx<= n 0) nil) (t (send-reply fd (sub out n (len out)))))))
+
+;; Read raw bytes: unix-read-line-bounded normalizes CRLF and cannot distinguish overflow from EOF.
+;; The fixed receive buffer holds prior fragments plus this chunk. Only scan new bytes for LF.
+(def- serve ((sess rt/RtFfiSession) (fd i64) (p i64) (used i64) (chunk str) (pos i64)) -> bool (!io !ffi)
+  (let ((lf (string-find chunk "\n" pos)))
+    (if (fx>= lf 0)
+      (let* ((line (if (fx= used 0) (sub chunk pos lf) (ffi-read-str p (fx+ used lf))))
+             (out (reply sess line)))
+        (cond ((s/ends-with out " BYE\n") (send-reply fd out) t)
+              ((not (send-reply fd out)) nil)
+              (t (serve sess fd p 0 chunk (fx+ lf 1)))))
+      (let* ((size (fx+ used (fx- (len chunk) pos))) (room (fx- 16777216 size)))
+        ;; Only the unconsumed suffix of a pipelined read needs moving. No growing-prefix copies.
+        (if (and (fx> pos 0) (fx> size 0)) (ffi-write-bytes p size (sub chunk pos (len chunk))) nil)
+        (if (fx= room 0)
+          (progn (send-reply fd (bad "0" "line exceeds max bytes")) nil)
+          (let* ((dst (fx+ p size)) (n (sys-fd-read-ptr fd dst (if (fx< room 65536) room 65536))))
+            (if (fx<= n 0) nil (serve sess fd p size (ffi-read-str dst n) 0))))))))
+
+;; A disconnected peer drops its partial frame but does not reset the session.
+(def- accept-loop ((sess rt/RtFfiSession) (listener i64) (p i64)) -> bool (!io !ffi !try)
+  (let* ((fd (accept-fd listener 0 0 524288))
+         (r (if (fx< fd 0) (error "accept failed") (xa-try (lambda () (serve sess fd p 0 "" 0))))))
+    (close-fd fd)
+    (cond ((eq (at r 0) 'err) (error (at r 1))) ((at r 1) t) (t (accept-loop sess listener p)))))
+
+;; Bind only in a private temporary directory and report readiness after CPU initialization.
+(def- run-server ((dir str)) -> i64 (!io !ffi !try)
+  (let* ((path (cat dir "/flags.sock")) (listener (listen-private path)) (start (rt/rtf-start "cpu" 0)))
+    (if (not (eq (car start) 'ok)) (progn (close-fd listener) (error (str (cdr start))))
+      (let* ((sess (cdr start)) (p (alloc 16777216))
+             (run (xa-try (lambda ()
+                            (if (fx= p 0) (error "receive buffer allocation failed") nil)
+                            (print (cat "READY " path " " dir " cpu"))
+                            (accept-loop sess listener p))))
+             (stop (rt/rtf-stop sess)))
+        (release p)
+        (close-fd listener)
+        (if (and (eq (at run 0) 'ok) (eq (car stop) 'ok)) 0 (error (str (list run stop))))))))
+
+;; Native entry point for the linked experimental endpoint.
+(def main () -> i64 (!io !fs-ro !exec !ffi !try)
+  (sh/with-temp-dir "alien-flags" (lambda (dir) (run-server dir))))

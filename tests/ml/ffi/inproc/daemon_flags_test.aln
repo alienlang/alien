@@ -1,0 +1,207 @@
+#!/usr/bin/env alien-run
+;;; Run from the repo root. Both arms use persistent CPU AF_UNIX sockets, never SHM.
+(import sh :as sh)
+(import str :as s)
+(import radix_sort :as radix)
+(import testkit :as tk)
+
+;; Charge every byte before LF against the exact limit: even an extra CR exceeds it before normalization.
+(def- receive-line ((fd i64) (want str)) -> bool !net
+  (let* ((n (fx- (len want) 1)) (got (unix-read-line-bounded fd n 5000)))
+    (if (equal got (sub want 0 n)) t (error (cat "expected " want "got " (str got))))))
+
+;; A mismatch is fatal even during warmup and timing.
+(def- expect ((fd i64) (wire str) (want str)) -> bool (!io !fs-ro !net)
+  (if (not (unix-write-bounded fd wire 10000)) (error "RPC write failed")
+    (receive-line fd want)))
+
+;; Exercise every flag with both valid values, invalid spellings and extra tokens.
+(def- setters ((fd i64) (verbs (list str))) -> bool (!io !fs-ro !net)
+  (if (null verbs) t
+    (let ((v (car verbs)) (bad "ERR 7 0 ERR_PARSE SET_* expects 0 or 1\n"))
+      (expect fd (cat "V1 7 " v " 1\n") "OK 7\n")
+      (expect fd (cat "  V1\t0007  " v "\t0 \t\n") "OK 7\n")
+      (expect fd (cat "V1 7 " v "\n") bad)
+      (expect fd (cat "V1 7 " v " 2\n") bad)
+      (expect fd (cat "V1 7 " v " 01\n") bad)
+      (expect fd (cat "V1 7 " v " 1 0\n") bad)
+      (setters fd (cdr verbs)))))
+
+;; Probe the backend after successful and rejected mutations, not just the response syntax.
+(def- state-check ((fd i64) (flag str)) -> bool !net
+  (if (not (unix-write-bounded fd "V1 4 INFO\n" 5000)) (error "INFO write failed") nil)
+  (let ((info (unix-read-line-bounded fd 16384 5000)))
+    (if (and (s/starts-with info "OK 4 ") (s/contains info (cat " deterministic=" flag " "))) t
+      (error (cat "INFO did not reflect SET_DETERMINISTIC: " (str info))))))
+
+;; One oracle corpus for the production endpoint and the hosted one.
+(def- corpus ((fd i64)) -> bool (!io !fs-ro !net)
+  (setters fd (list "SET_DETERMINISTIC" "SET_TF32" "SET_PLAN_CGRAPH"))
+  (state-check fd "0")
+  (expect fd "V1 18446744073709551615 SET_DETERMINISTIC 1\n" "OK 18446744073709551615\n")
+  (expect fd "V1 18446744073709551616 SET_DETERMINISTIC 0\n" "ERR 0 0 ERR_PARSE invalid req_id\n")
+  (expect fd "V1 +7 SET_TF32 1\n" "ERR 0 0 ERR_PARSE invalid req_id\n")
+  (expect fd "V1 1 SET_DETERMINISTIC 0 1\n" "ERR 1 0 ERR_PARSE SET_* expects 0 or 1\n")
+  (state-check fd "1")
+  (expect fd "V2 1 SET_TF32 1\n" "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n")
+  (expect fd "\n" "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n")
+  (expect fd "V1 3 SET_TF32X 1\n" "ERR 3 0 ERR_PARSE unknown verb\n")
+  (expect fd "V1 4 SET_tf32 1\n" "ERR 4 0 ERR_PARSE malformed or overlong verb\n")
+  (expect fd (cat "V1 4 " (s/repeat "X" 65) "\n") "ERR 4 0 ERR_PARSE malformed or overlong verb\n")
+  (expect fd (cat "V1 4 SET_TF32" (s/repeat " 1" 253) "\n") "ERR 4 0 ERR_PARSE SET_* expects 0 or 1\n")
+  (expect fd (cat "V1 4 SET_TF32" (s/repeat " 1" 254) "\n") "ERR 4 0 ERR_PARSE too many command tokens\n")
+  (expect fd (cat "V1 0 SET_TF32 1" (bytes-byte 13) "\n") "ERR 0 0 ERR_PARSE CR not allowed\n")
+  (expect fd (cat "V1 0 SET_" (bytes-byte 0) "TF32 1\n") "ERR 0 0 ERR_PARSE NUL byte not allowed\n")
+  (expect fd (cat "V1 4 SET_TF32" (bytes-byte 13) (s/repeat " " 66000) (bytes-byte 0) "\n")
+          "ERR 0 0 ERR_PARSE NUL byte not allowed\n")
+  (expect fd (cat "V1 3 SET_TF32 0\nV1 4 " (s/repeat " " 66000) "SET_PLAN_CGRAPH 1\n") "OK 3\n")
+  (receive-line fd "OK 4\n")
+  (if (not (unix-write-bounded fd "V1 0000000000000000000000000000 SET_" 5000)) (error "fragment write failed") nil)
+  (expect fd "TF32 0\nV1 8 SET_PLAN_CGRAPH 1\n" "OK 0\n")
+  (receive-line fd "OK 8\n"))
+
+;; Cycles cover each flag equally and change every flag once per half-cycle.
+(def- wire-at ((i i64)) -> str
+  (at (vec "V1 1 SET_TF32 0\n" "V1 1 SET_DETERMINISTIC 0\n" "V1 1 SET_PLAN_CGRAPH 0\n"
+           "V1 1 SET_TF32 1\n" "V1 1 SET_DETERMINISTIC 1\n" "V1 1 SET_PLAN_CGRAPH 1\n") (fxmod i 6)))
+
+;; The two measures use the same validated round trips. Throughput also charges client loop costs.
+(def- sample ((fd i64) (left i64) (acc (list i64))) -> (list i64) (!io !fs-ro !net)
+  (if (fx= left 0) acc
+    (let* ((wire (wire-at left))
+           (start (sys-time-ns)) (_ok (expect fd wire "OK 1\n")) (elapsed (fx- (sys-time-ns) start)))
+      (sample fd (fx- left 1) (cons elapsed acc)))))
+
+;; Alternate AB and BA blocks without including the other endpoint's time in the rate.
+(def- blocks ((a i64) (b i64) (i i64) (xs (list i64)) (ys (list i64)) (ta i64) (tb i64))
+  -> (tuple (list i64) (list i64) i64 i64) (!io !fs-ro !net)
+  (if (fx= i 20) (vec xs ys ta tb)
+    (let* ((start (sys-time-ns)) (x (sample a 600 xs)) (mid (sys-time-ns)) (y (sample b 600 ys)) (end (sys-time-ns)))
+      (blocks b a (fx+ i 1) y x (fx+ tb (fx- end mid)) (fx+ ta (fx- mid start))))))
+
+;; Linear-time fixed-width radix ordering gives all three exact nearest ranks.
+(def- fill ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
+  (if (null xs) v (fill (cdr xs) (i64-vec-set v i (car xs)) (fx+ i 1))))
+
+;; Preserve all measured nanoseconds when reporting microseconds.
+(def- us ((ns i64)) -> str (cat (str (fx/ ns 1000)) "." (s/pad-left (str (fxmod ns 1000)) 3 "0")))
+
+;; Read live per-process counters, not the client or its watchdog.
+(def- kib ((status str) (key str)) -> i64
+  (let ((i (string-find status key 0)))
+    (if (fx< i 0) (error (cat "missing " key))
+      (let ((v (s/parse-pos-int (nth 1 (s/split-ws (sub status i (string-find status "\n" i)))))))
+        (if (null v) (error (cat "invalid " key)) v)))))
+
+;; Report steady RSS and high-water mark before the separate 16 MiB framing probes.
+(def- report ((name str) (pid str) (xs (list i64)) (ns i64) (size i64)) -> bool (!io !fs-ro)
+  (let* ((n (len xs)) (v (radix/radix-sort-i64! (fill xs (i64-vec-make n 0) 0)))
+         (status (read-file (cat "/proc/" pid "/status")))
+         (rollup (read-file (cat "/proc/" pid "/smaps_rollup"))))
+    (if (not (fx= n 12000)) (error "incomplete sample") nil)
+    (print (cat name " n=" (str n) " us p50=" (us (i64-vec-ref v 5999)) " p95=" (us (i64-vec-ref v 11399))
+                " p99=" (us (i64-vec-ref v 11879)) " ops/s=" (str (fx/ (fx* n 1000000000) ns))
+                " RSS_KiB=" (str (kib rollup "Rss:")) " HWM_KiB=" (str (kib status "VmHWM:")) " bytes=" (str size)))
+    t))
+
+;; A truncated request must not execute. Check both sides of the inclusive LF bound and EOF.
+(def- bounds ((sock str)) -> bool (!io !fs-ro !net)
+  (let* ((head "V1 8 SET_DETERMINISTIC 1") (pad (s/repeat " " (fx- 16777215 (len head))))
+         (fd (unix-connect sock)))
+    (expect fd (cat head pad "\n") "OK 8\n")
+    (if (not (unix-write-bounded fd "V1 9 SET_DETERMINISTIC 0" 5000)) (error "truncated write failed") nil)
+    (unix-close fd)
+    (let ((next (unix-connect sock)))
+      (state-check next "1")
+      (expect next (cat head pad " ") "ERR 0 0 ERR_PARSE line exceeds max bytes\n")
+      (let ((start (sys-time-ns)))
+        (if (or (unix-read-line-bounded next 16 5000) (fx>= (fx- (sys-time-ns) start) 5000000000))
+          (error "expected prompt close after overflow") nil))
+      (unix-close next)
+      t)))
+
+;; Separate setup, warmup and oversized frames from the timed phase.
+(def- measure ((fa i64) (fb i64) (pa str) (pb str) (exe str)) -> bool (!io !fs-ro !net)
+  (let ((lib (sh/file-size "ext/ml/build/libalien_ml_rt.so")))
+    (corpus fa)
+    (corpus fb)
+    (sample fa 1200 nil)
+    (sample fb 1200 nil)
+    (let ((result (blocks fa fb 0 nil nil 0 0)))
+      (print (cat "host bytes=" (str (sh/file-size exe)) " library bytes=" (str lib)))
+      (report "daemon" pa (at result 0) (at result 2) (sh/file-size "ext/ml/build/alien-ml-rt"))
+      (report "host+library" pb (at result 1) (at result 3) (fx+ (sh/file-size exe) lib)))))
+
+;; Release both clients before opening fresh connections, even on a failed assertion.
+(def- compare-servers ((a str) (b str) (pa str) (pb str) (exe str)) -> bool (!io !fs-ro !net !try)
+  (let* ((fa (unix-connect a)) (fb (unix-connect b)) (r (xa-try (lambda () (measure fa fb pa pb exe)))))
+    (unix-close fa)
+    (unix-close fb)
+    (if (eq (at r 0) 'err) (error (at r 1)) nil)
+    (bounds a)
+    (bounds b)
+    (print (cat "after cap HWM_KiB daemon=" (str (kib (read-file (cat "/proc/" pa "/status")) "VmHWM:"))
+                " hosted=" (str (kib (read-file (cat "/proc/" pb "/status")) "VmHWM:"))))
+    t))
+
+;; exec keeps the printed PID, while timeout bounds both startup and teardown on a broken server.
+(def- launch ((cmd (list str))) -> i64 !exec
+  (proc-spawn (append (list "timeout" "-k" "2" "60" "/bin/sh" "-c" "echo $$; exec \"$@\"" "sh") cmd)))
+
+;; READY is emitted only after listen. Neither endpoint may silently use an accelerator.
+(def- endpoint ((ph i64)) -> str !exec
+  (let ((line (proc-read-line ph)))
+    (if (or (null line) (not (s/starts-with line "READY ")) (not (s/ends-with line " cpu")))
+      (error (cat "missing CPU readiness: " (str line))) (nth 1 (s/split-ws line)))))
+
+;; Verify shutdown on a fresh connection after the over-limit close.
+(def- shutdown ((sock str)) -> bool (!io !fs-ro !net)
+  (let ((fd (unix-connect sock)))
+    (expect fd "V1 99 SHUTDOWN\n" "OK 99 BYE\n")
+    (unix-close fd)
+    t))
+
+;; Run the linked endpoint against the packed executable from the very same build.
+(def- exercise ((exe str)) -> bool (!io !fs-ro !net !exec !try)
+  (let* ((a (launch (list "ext/ml/build/alien-ml-rt" "--backend" "cpu")))
+         (b (launch (list "env" "LD_LIBRARY_PATH=ext/ml/build" exe)))
+         (pa (proc-read-line a)) (pb (proc-read-line b))
+         (sa (xa-try (lambda () (endpoint a)))) (sb (xa-try (lambda () (endpoint b))))
+         (r (xa-try (lambda ()
+                      (if (and (eq (at sa 0) 'ok) (eq (at sb 0) 'ok))
+                        (compare-servers (at sa 1) (at sb 1) pa pb exe) (error (str (list sa sb)))))))
+         (ra (xa-try (lambda () (and (eq (at sa 0) 'ok) (shutdown (at sa 1))))))
+         (rb (xa-try (lambda () (and (eq (at sb 0) 'ok) (shutdown (at sb 1))))))
+         (ca (proc-wait a)) (cb (proc-wait b)))
+    (if (and (eq (at r 0) 'ok) (eq (at ra 0) 'ok) (eq (at rb 0) 'ok) (fx= ca 0) (fx= cb 0)) t
+      (error (cat "flag parity failed: " (str (list r ra rb ca cb)))))))
+
+;; Link outside the source tree, including when run standalone.
+(def- build-test ((dir str)) -> bool (!io !fs-ro !net !exec !try)
+  (let* ((exe (cat dir "/flags"))
+         (link (sys-exec (list "build/alien" "-O2" "--lib-dir" "lib" "--file" "tests/ml/ffi/inproc/daemon_flags.aln"
+                               "--link-exe" exe "--link-lib" "alien_ml_rt" "--link-dir" "ext/ml/build") "")))
+    (if (not (fx= (at link 0) 0)) (error (str link)) (exercise exe))))
+
+;; A client build can replace the daemon without updating make's pack stamp. Check the actual pair.
+(def- runtime-build () -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-env (list (cons "ALIEN_STAGE0_JOBS" "2") (cons "OMP_NUM_THREADS" "2")
+                              (cons "ALIEN_PAR_WORKERS" "2") (cons "VERIFY_JOBS" "2"))
+                        (list "make" "-j2" "ML_RT_PACK_PTX=1" "ml-runtime") "")))
+    (if (not (fx= (at r 0) 0)) (error (cat "ml-runtime failed: " (at r 1) (at r 2))) nil)
+    (if (not (and (sh/exec-p "ext/ml/build/alien-ml-rt") (sh/file-p "ext/ml/build/libalien_ml_rt.so")))
+      (error "missing ML runtime artifact") nil)
+    (let ((check (sys-exec (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/check-ml-rt-size.aln"
+                                 "--check" "--require-packed") "")))
+      (if (and (fx= (at check 0) 0) (not (s/contains (at check 1) "[SKIP]"))) t
+        (error (cat "need matched packed artifacts: " (at check 1) (at check 2)))))))
+
+;; Missing optional host dependencies are visible skips, never successful measurements.
+(def xa-cli-main () -> i64 (!io !fs-ro !net !exec !try)
+  (cond
+    ((or (not (sh/file-p "/proc/self/smaps_rollup")) (null (sh/sys-which "timeout")) (null (sh/sys-which "cc"))
+         (null (sh/sys-which "make")) (null (sh/sys-which "ar")))
+     (tk/skip-suite! "daemon flags" "requires Linux procfs, timeout, make, ar and cc") 0)
+    (t (runtime-build)
+       (sh/with-temp-dir "alien-flags-test" (lambda (dir) (build-test dir)))
+       (print "DAEMON_FLAGS_PARITY_OK") 0)))

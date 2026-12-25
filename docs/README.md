@@ -66,7 +66,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 
 ## Machine Learning & GPU
 
-- **[Alien-ML (`ml`)](ml.md)** ([Internals](ml-internals.md)): Tensors, reverse-mode autodiff, kernel fusion, `.safetensors` checkpoints, direct `.aln -> PTX` GPU kernels, quantized CPU/mobile inference, and distributed DDP/ZeRO/FSDP/TP training.
+- **[Alien-ML (`ml`)](ml.md)** ([Internals](ml-internals.md), [hosted daemon prototype](designs/ml/daemon-control-plane-aln-proto.md)): Tensors, reverse-mode autodiff, kernel fusion, `.safetensors` checkpoints, direct `.aln -> PTX` GPU kernels, quantized CPU/mobile inference, and distributed DDP/ZeRO/FSDP/TP training.
 - **[AlienServe (`ext/ml/serve`)](ml-serve.md)**: Single-binary continuous-batching LLM inference server with ACR HTTP/SSE, Radix prefix caching, Paged FlashAttention, and dual-arch A100/H100 kernels.
 - **[AlienVLM (`ext/ml/vlm`)](ml-vlm.md)**: Pure-Alien + direct GPU Vision-Language multimodal inference engine (`Qwen2.5-VL`, `SigLIP`).
 - **[AlienDiffusion (`ext/ml/diffusion`)](ml-diffusion.md)**: Native Diffusion Transformer (`FLUX.1-lite-8B`, `DiT-XL-2`) engine with Pure-Alien tokenizers and whole-trajectory CUDA Graphs.
