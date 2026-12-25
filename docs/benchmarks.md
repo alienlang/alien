@@ -41,9 +41,9 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
 
 All combined and responsive Light/Dark charts plus auto-generated tables in Sections 2-7 (including built-in cryptography, AlienDB, AlienWeb, TechEmpower, AlienMVC, AlienDW, AlienOS, and Alien-ML A100/H100/B300 GPU) are built by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln).
 
-Pure Alien (zero Python) managing 230 outputs: 12 combined SVGs, 214 responsive Light/Dark per-panel SVGs, and 4 Markdown files:
+The pure Alien updater checks 258 outputs in this checkout. Its main pass covers 12 combined SVGs, 120 responsive SVGs and four Markdown files. Suite-specific generators check another 122 charts.
 
-- **41 source benchmark JSONs**:
+- **Selected benchmark inputs**:
   - Core, concurrency & crypto: [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/crypto/results.json`](../bench/crypto/results.json).
   - Alien-ML core & LLM: [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results/results_a100_infer.json`](../bench/ml/results/results_a100_infer.json), [`bench/ml/results/results_a100_multigpu.json`](../bench/ml/results/results_a100_multigpu.json), [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json), [`bench/ml/results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json).
   - Alien-ML CPU audio, vision & attention ops: [`bench/ml/results/results_cpu_pr1_ops.json`](../bench/ml/results/results_cpu_pr1_ops.json).
@@ -2161,51 +2161,56 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       `AOSA1`+SHA-256 **5.68 us**, 5-root check **113.7 ns**, **0 B** defined crypto symbols in `T0`/`T1`
       (`0` post-v1 symbols leaked into v1 profiles), and tree-shaken native `build/alien-pkg` **1.61 MiB**
       (`1,687,480 B`).
-  - **AlienFS (`-O2` native, Typed Alien-S S2 vs GCC `-O3`, Wasm32 & SQLite3 `3.34.1` rival bench; [`alienfs_results.json`](../bench/alien_os/alienfs_results.json)):**
-    - Typed Alien-S S2 leaves vs GCC `-O3` (`noipa`, **5/5 `#1`**, `s2_le_1x_c11: true` on all 5 leaves,
-      `60` probes / `39` negatives / `7/7` x64+a64 `--strict-unpriv` MIR, **40** Lean 4.36.0 proofs in
-      [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean)):
-      - `cow_snapshot_pin`: **3.49 vs 4.02 ns** (`0.87x` S2/C11, **1.15x** faster).
-      - `aoslog_frame_verify`: **80.04 vs 87.26 ns** (`0.92x` S2/C11, **1.09x** faster).
-      - `hot_log_append`: **7.19 vs 7.68 ns** (`0.94x` S2/C11, **1.07x** faster).
-      - `os_acc_fs_allowed`: **8.71 vs 9.18 ns** (`0.95x` S2/C11, **1.05x** faster).
-      - `hot_log_read_4k`: **670.80 vs 673.75 ns** (`1.00x` S2/C11).
-    - Access, reads, O(1) snapshots, replay & Wasm32 footprint (`-O2` native / Wasm32 speed;
-      `-O1 --wasm-compact` hosted Wasm32 footprint): **10/10 Native p50 & p99** and **10/10 Wasm32 p50 & p99**
-      speed targets met; **2/3 hosted Wasm32 gz9 footprint targets met** (`T0` regressed above `12 KiB`,
-      `target_gz_met: false`, `Active WIP (optimization in progress)`):
-      - Native / Wasm32 p50: `op1` scalar **7.89 ns** / **8.49 ns**; `op2` wrapper **149.70 ns** / **221.03 ns**;
-        `op3` hot 4 KiB read **47.18 ns** / **141.97 ns** (`op6` cold **3.17 us** / **71.33 us**); `op4` 128 B
-        append **241.81 ns** / **1.54 us**; `op5` 4 KiB read **250.43 ns** / **1.33 us**; `op7` 1 KiB put
-        **2.74 us** / **34.23 us**; O(1) `op8` snapshot **1.12 / 1.11 us** (10/100 obj) native (**7.58 / 7.38 us**
-        Wasm32); `op9` 100x1 KiB replay **0.86 ms** (`855.46 us`) / **11.97 ms**.
-      - Hosted Wasm32 gz9 footprint deltas: `T0` **+12.37 KiB** (`12,664 B` > `12,288 B` / `12 KiB` target,
-        `target_gz_met: false`, `Active WIP (optimization in progress)`), `T1` **+122.0 KiB**
-        (`124,922 B <= 128 KiB`, `target_gz_met: true`), `T1-Enc` **+150.1 KiB** (`153,665 B <= 384 KiB`,
-        `target_gz_met: true`), `T3-Wasm` [`fs_wasm.aln`](../examples/alien_os/fs_wasm.aln) **217.9 KiB**
-        (`223,158 B` gz9 / `553,987 B` raw, `0` imports).
-      - Hosted native ELF `.text` deltas (`text_all_delta`): `78.0 KiB` (`79,851 B`, `T0`), `1,011.7 KiB`
-        (`1,035,963 B`, `T1`), and `1,535.7 KiB` (`1,572,554 B`, `T1-Enc`; `target_text_met: false`,
-        `Active WIP (optimization in progress)`); separate `make test-alienfs-footprint` Layer-1 T0 4-root leaf
-        ELF audit measures `256 B` (`x86_64-none`) and `244 B` (`aarch64-none`) `.text`
-        (`footprint.{x86_64_none,aarch64_none,cortex_m33}` remain `"skipped"` in `alienfs_results.json` pending
-        Layer-2 full 4-profile bare-metal TCG / Cortex-M33 execution).
-    - SQLite3 `3.34.1` rival bench ([`alienfs_rivals_c.c`](../bench/alien_os/alienfs_rivals_c.c), **5/6
-      `speedup_vs_sqlite3` wins**; AlienFS runs on sparse RAM with no-op flush + 3x SHA-256 + Radix-16
-      Merkle + CRC-32C + dual-mirror `AOSB` + Proven Access vs SQLite3 `:memory:` unhashed in-RAM and
-      SQLite3 tmpfs WAL `synchronous=NORMAL` without per-commit `fsync`):
-      - Wins (5/6): hot 4 KiB read **47.18 ns** vs SQLite3 `:memory:` `487.05 ns` (**10.32x**), opaque O(1)
-        metadata `ReadView` pin **185.81 ns** vs SQLite3 WAL read-mark `1.23 us` (**6.63x**), inline 1 KiB put
-        **2.74 us** vs SQLite3 tmpfs WAL `synchronous=NORMAL` `4.83 us` (**1.76x**), authorized
-        `query_tag_100obj` **1.19 us** vs SQLite3 `:memory:` B-tree `1.42 us` (**1.19x**), and dual-mirror
-        `AOSB`-encoded CoW snapshot (`snapshot_100obj` on sparse RAM) **1.11 us** vs volatile zero-write WAL
-        read-mark `1.23 us` (**1.11x**, closed as `#1`).
-      - Remaining cross-semantics deficit (1/6): hashed CoW put **2.74 us** vs unhashed `:memory:` insert
-        `1.78 us` (`0.65x`, `Active WIP (optimization in progress)`, where AlienFS performs 3x SHA-256 + CRC-32C
-        + 3x 4 KiB CoW page splices + dual-mirror `AOSB` readback).
-      - Under `different_semantics_comparisons`: O(1) CoW snapshot **1.11 us** is **33.14x** faster than
-        SQLite3 100-row table copy (`36.82 us`), while unhashed reopen runs `0.14 ms` (`144.65 us`) vs
-        `0.86 ms` (`855.46 us`) 100x SHA-256 replay.
+  - **AlienFS (`-O2` native, Typed Alien-S S2 vs GCC `-O3`, Wasm32 & SQLite3 `3.34.1`; [`alienfs_results.json`](../bench/alien_os/alienfs_results.json), [method](../bench/alien_os/README.md#alienfs--proven-access-make-bench-alienfs)):**
+    - Typed Alien-S S2 leaves vs GCC `-O3` lead on median in all five repeats of all five leaves. Each value is
+      the median of five repeats of 1,000 fresh processes per side. The leaves pass `60` parity probes and
+      `--strict-unpriv` MIR checks on x86-64 and AArch64, with **40** Lean 4.36.0 proofs in
+      [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean).
+      - `cow_snapshot_pin`: **3.80 vs 4.30 ns** (**1.13x** faster).
+      - `aoslog_frame_verify`: **81.07 vs 89.30 ns** (**1.10x** faster).
+      - `hot_log_append`: **7.55 vs 8.32 ns** (**1.10x** faster).
+      - `os_acc_fs_allowed`: **9.11 vs 9.75 ns** (**1.07x** faster).
+      - `hot_log_read_4k`: **682.67 vs 688.83 ns** (under `1%` faster).
+      - p99 was lower in every repeat on `cow_snapshot_pin` and `hot_log_append`, and inconclusive on the other
+        three. These verdicts changed between full runs on a loaded host, so no p99 lead is established.
+    - Latency: **10/10 native** and **10/10 Wasm32** operations meet their p50 and p99 targets. Medians, native
+      then Wasm32:
+      - `op1` scalar access check: **8.04 ns** / **8.62 ns**.
+      - `op2` wrapper and depth-8 chain: **154.82 ns** / **225.66 ns**.
+      - `op3` hot 4 KiB read: **44.04 ns** / **125.15 ns**.
+      - `op4` 128 B log append: **230.85 ns** / **1.33 us**.
+      - `op5` 4 KiB log read: **228.05 ns** / **1.22 us**.
+      - `op6` cold 4 KiB read: **3.14 us** / **53.27 us**.
+      - `op7` first 1 KiB create in an empty Space: **2.66 us** / **29.85 us**.
+      - `op8` snapshot of 10 objects: **1.15 us** / **8.09 us**.
+      - `op8` snapshot of 100 objects: **1.12 us** / **7.75 us**.
+      - `op9` replay of 100 x 1 KiB: **0.67 ms** / **7.75 ms**.
+    - Hosted Wasm32 gzip deltas (`-O1 --wasm-compact`) meet **3/3** targets:
+      - `T0`: **11.8 KiB** (`12,075 B`, target `12,288 B`).
+      - `T1`: **120.4 KiB** (`123,262 B`, target `131,072 B`).
+      - `T1-Enc`: **147.5 KiB** (`151,008 B`, target `393,216 B`).
+      - `T3-Wasm` [`fs_wasm.aln`](../examples/alien_os/fs_wasm.aln), no target: **212.4 KiB** (`217,509 B` gzip,
+        `542,965 B` raw, `0` imports).
+    - Hosted native `os.*` `.text` deltas miss all three targets (`Active WIP (optimization in progress)`):
+      - `T0`: `22,144 B` vs a `16,384 B` target.
+      - `T1`: `784,040 B` vs a `98,304 B` target.
+      - `T1-Enc`: `1,020,012 B` vs a `393,216 B` target.
+      - The separate `make test-alienfs-footprint` audit measures 4-root `T0` leaf ELFs at `256 B`
+        (`x86_64-none`) and `244 B` (`aarch64-none`) of `.text`. Full freestanding profiles and Cortex-M33
+        remain `"skipped"` in `alienfs_results.json`.
+    - SQLite3 `3.34.1` ([`alienfs_rivals_c.c`](../bench/alien_os/alienfs_rivals_c.c)): AlienFS leads on **4/6**
+      median ratios over 15 paired runs. Ranges are the lowest and highest pair. AlienFS hashes written data
+      on sparse RAM with a no-op flush. SQLite3 does not hash; its WAL uses tmpfs with `synchronous=NORMAL` and no
+      per-commit `fsync`.
+      - Hot 4 KiB read vs `:memory:`: **11.58x** faster (`7.74x` to `21.31x`).
+      - `ReadView` pin vs the WAL read mark, which also reads one row: **14.68x** faster (`11.02x` to `21.26x`).
+      - `query_tag_100obj` vs `:memory:`: **1.72x** faster (`1.58x` to `3.27x`).
+      - 100-object snapshot vs the WAL read mark: **1.08x** (`0.72x` to `1.57x`), not a consistent lead.
+      - 1 KiB replacement put vs WAL: `0.84x` (`0.47x` to `1.12x`), `Active WIP (optimization in progress)`.
+      - 1 KiB replacement put vs `:memory:`: `0.16x` (`0.15x` to `0.29x`), `Active WIP (optimization in progress)`.
+    - Two operations do different work from their SQLite3 counterpart, so they are not ranked:
+      - 100-object snapshot vs a 100-row table copy: `32.49x` faster.
+      - Replay with SHA-256 vs an unhashed WAL reopen: `0.24x` the speed.
   - **AlienKey Credential Vault & Blind Agent Auth ([`alienvault_results.json`](../bench/alien_os/alienvault_results.json), [Design Spec](designs/os/alien-os-vault-design.md), [chart](../bench/alien_os/charts/alienvault_bench_light.svg)):**
     - Native x86-64 pure-Alien true interleaved ABBA vs C11 `-O3` + OpenSSL `3.5.9` (**4/4 checksum-parity
       matched workloads #1** plus **5/5 paired OpenSSL crypto/ceremony comparisons faster**):
@@ -2315,23 +2320,26 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest eligible native rival per workload: **2.138x** suite geomean (**2.173x** workload geomean). Alien leads on `34/34` suite averages and `160/161` workload medians. See [the sparse matrix loss, DNS uncertainty and mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+  - Fastest eligible native rival per workload: **2.143x** suite geomean (**2.179x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workload medians. See [the three median losses, DNS uncertainty and mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+    - [CSV](../bench/xlang/README.md#core-workloads): `0.991x` vs C, including startup (Active WIP).
+    - [WebSocket](../bench/h2_ws/README.md): `0.990x` vs Rust by wall time, with overlapping ranges (Active WIP).
+    - [Eight-core sparse matrix-vector multiplication](../bench/scicomp/README.md): `0.820x` vs C with OpenMP (Active WIP).
     - [Network and archive round trips](../bench/netarch/README.md): Alien leads on all six medians, but DNS beats C in only three of nine paired rounds (Active WIP).
-  - C and native command-line tools: **2.189x** (`34/34` suites, `148/149` workload medians, `2.232x` workload geomean).
+  - C and native command-line tools: **2.196x** (`34/34` suites, `147/149` workload medians, `2.237x` workload geomean).
     - The C group includes the [Bzip2 and XZ command-line tools](../bench/bzip2_xz/README.md). The [query suite](../bench/query/README.md) scores `2.105x` with exact hashes and `2.058x` when the faster valid GNU diff patch on `diff-20pct` is included.
-  - Rust `-O`: **2.330x** (`20/20` suites, `87/87` workloads, `2.466x` workload geomean).
-  - Go: **4.055x** (`32/32` suites, `140/140` workloads, `4.271x` workload geomean).
-  - Node V8: **12.399x** (`30/30` suites, `126/126` workloads, `12.992x` workload geomean).
+  - Rust `-O`: **2.322x** (`20/20` suites, `86/87` workloads, `2.486x` workload geomean).
+  - Go: **4.064x** (`32/32` suites, `140/140` workloads, `4.284x` workload geomean).
+  - Node V8: **12.446x** (`30/30` suites, `126/126` workloads, `13.066x` workload geomean).
     - The Wasm component uses wall time, including Node startup. It does not measure steady-state execution alone.
-  - Python and its libraries: **20.785x** across suites.
-    - Alien leads on `35/35` suite averages and `156/159` raw workload medians. The workload geometric mean is `15.514x`.
+  - Python and its libraries: **20.828x** across suites.
+    - Alien leads on `35/35` suite averages and `156/159` raw workload medians. The workload geometric mean is `15.550x`.
     - In [FFT and linear algebra](../bench/linalg_fft/README.md), Alien leads NumPy cleanly on `7/11` workloads. All four dense GEMMs remain Active WIP against OpenBLAS, including `gemm_256_8c`, a narrow lead treated as parity.
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
   - Image codecs: **1.43x** in the [stdlib summary](../bench/stdlib_summary.json) across 23 [exploratory rows](../bench/media/results.json). The [media guide](../bench/media/README.md) reports its matched-arm comparison separately.
   - `libyuv`: **1.24x** across five 1080p camera stages.
   - `JUCE 8.0.6`: **1.73x** across four M4 Pro audio graphs.
-  - [ICU 67.1](../bench/xlang/README.md#unicode-rows): **2.61x** across six Unicode workloads.
+  - [ICU 67.1](../bench/xlang/README.md#unicode-rows): **2.55x** across six Unicode workloads.
   - [Frame decoding](../bench/xlang/README.md#frame-decode-results) includes process startup and is separate from the standard library aggregate:
     - LZ4: **1.061x** vs `liblz4`, with JSON near parity (Active WIP).
     - Zstandard: **0.902x** vs `libzstd`, trailing on all three JSON inputs and two binary inputs (Active WIP).
@@ -2349,20 +2357,20 @@ the 112 scientific and engineering suites live in
     - Wall time including startup: **34.100x** geometric mean.
   - wazero v1.10.1: Alien leads on all six supported workloads (`2.900x` in process, `3.535x` wall). The engine does not support `return_call`.
   - Native C runs six kernels faster in process without a Wasm engine.
-- **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** The reusable `ZCtx` workspace allocates `0.00 B/iter` in steady state. Alien leads on all nine of nine workloads (`9/9 #1`) against `libzstd 1.5.5`.
-  - Fastest C implementation per workload: **1.118x** geometric mean.
-  - Reused output buffer (`dctx`): **1.120x** geometric mean.
-  - Fresh output buffer per chunk (`alloc`): **1.120x** geometric mean.
-  - Throughput and speed relative to the faster C implementation on each workload:
-    - `source_l3_nocheck`: **4,039.5 MB/s** (`1.0885x`).
-    - `source_l3_check`: **3,192.5 MB/s** (`1.1403x`).
-    - `source_l9_nocheck`: **4,884.7 MB/s** (`1.0902x`).
-    - `json_l3_nocheck`: **2,557.5 MB/s** (`1.0358x`).
-    - `int64_col_l3_nocheck`: **884.3 MB/s** (`1.3319x`).
-    - `huff_heavy_l1_nocheck`: **1,408.8 MB/s** (`1.1372x`).
-    - `match_heavy_l3_nocheck`: **12,725.5 MB/s** (`1.1788x`).
-    - `pages_64k_l3_nocheck`: **2,288.1 MB/s** (`1.0066x`, non-overlapping across 7 rounds in the committed CPU 8 capture; see [methodology](../bench/zstd/README.md) for all three captures on this host).
-    - `dict_4k_l3_nocheck`: **1,446.8 MB/s** (`1.0818x`).
+- **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** Alien has the faster in-process median on all nine workloads against `libzstd` 1.5.5 at [`35e30cb8c5`](https://github.com/alienlang/alien/commit/35e30cb8c5c250ab4c3e6a8e7ab20df3b97c93e8). The `pages_64k_l3_nocheck` ranges overlap, so that row remains Active WIP. This is one pinned capture on a shared host.
+  - Faster C arm per workload: **1.123x** geometric mean.
+  - Reused output buffer (`dctx`): **1.124x** geometric mean.
+  - Fresh output buffer per chunk (`alloc`): **1.126x** geometric mean.
+  - Throughput and speed relative to the faster C arm on each workload:
+    - `source_l3_nocheck`: **4,063.3 MB/s** (`1.0927x`).
+    - `source_l3_check`: **3,195.3 MB/s** (`1.1393x`).
+    - `source_l9_nocheck`: **4,943.6 MB/s** (`1.1106x`).
+    - `json_l3_nocheck`: **2,572.1 MB/s** (`1.0422x`).
+    - `int64_col_l3_nocheck`: **911.2 MB/s** (`1.3687x`).
+    - `huff_heavy_l1_nocheck`: **1,421.5 MB/s** (`1.1366x`).
+    - `match_heavy_l3_nocheck`: **12,685.8 MB/s** (`1.1664x`).
+    - `pages_64k_l3_nocheck`: **2,308.1 MB/s** (`1.0121x`, near parity, Active WIP).
+    - `dict_4k_l3_nocheck`: **1,437.0 MB/s** (`1.0693x`).
 
 #### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
 
@@ -2954,17 +2962,18 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
 
 ## 10. Reproducing & Auto-Updating
 
-Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.aln`, or `make verify` automatically refreshes all 230 managed outputs (12 combined SVGs, 214 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`).
+`make bench` and `make verify` refresh the charts and guides when they write full results. The ACR concurrency runner does the same when Node.js runs and the output is the canonical JSON file. Set `UPDATE_BENCH_DOCS=0` to skip automatic updates.
 
 For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
 
 ```bash
 make all                                                               # Build self-hosted compiler + all 17 native tools
+export PATH="$PWD/build:$PATH"                                         # Let the script launchers find alien-run
 make bench                                                             # Workloads 1-4 across 7 languages (writes bench/results.json + updates charts/docs)
 ./bench/acr/conc_bench/run_conc_bench.aln                              # 6-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
 ./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer # Alien-ML CPU + quantized inference (matched 8-thread CPU run; updates docs if path resolves to <repo>/bench/ml/results.json)
 make verify                                                            # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
-make update-bench-docs                                                 # Regenerate all 230 managed outputs (12 combined SVGs + 214 responsive Light/Dark SVGs + 4 Markdown docs)
+make update-bench-docs                                                 # Regenerate the charts and Markdown summaries
 ```
 
 Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):

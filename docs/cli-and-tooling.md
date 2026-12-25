@@ -906,7 +906,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - Pass `--base-ref REV` to the test script to check fenced compiler, crypto and workflow paths against a pinned revision, including local changes.
   - `build_embedded.aln --json --freestanding` and `alienfs_bench.aln --freestanding` refuse to publish incomplete profile inventories. `alienfs_bench.aln --check --freestanding` requires structured records in the snapshot; it does not verify system execution.
 - **`make bench-alienfs`:** Runs [`bench/alien_os/alienfs_bench.aln`](../bench/alien_os/alienfs_bench.aln):
-  measures Native `x86-64 -O2` and Wasm32 Node v24 latencies across all 9 Section 6.2 AlienFS operations
+  measures Native `x86-64 -O2` and Wasm32 Node v24 latencies across ten Section 6.2 cases (two snapshot sizes). It also measures six median ratios over 15 paired runs against SQLite3
   plus `T0`/`T1`/`T1-Enc` footprint deltas and five Typed Alien-S S2 data-plane leaves
   ([`alienfs_s2_leaves.aln`](../bench/alien_os/alienfs_s2_leaves.aln)) against GCC `-O3` baselines
   ([`alienfs_c_ref.c`](../bench/alien_os/alienfs_c_ref.c); exact parity, negative and tamper probes,
@@ -1301,11 +1301,11 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make crypto-extract`:** Regenerates checked-in extracted crypto Lean 4 bridge modules (`bench/verify/crypto/*Extracted.lean`) from their `lib/` `.aln` sources via `run_verify.aln --crypto-extract`, then checks the ChaCha20/GHASH bridge with `check-chacha-ghash-extraction.aln --check`.
 - **`make air-m*-selftest` / `air-m6-selfhost`:** Individual AIR milestone self-test gates (`air-m2-selftest`, `air-m3-selftest`, `air-m4b-selftest`, `air-m4b-jit-selftest`, `air-m5a-selftest`, `air-m5b-selftest`, `air-m6-selftest`, `air-m6-selfhost`).
 - **`make update-bench-docs`:**
-  - Regenerates all 230 managed benchmark outputs (12 combined SVGs under `docs/assets/charts/bench-*.svg`, 214 Light/Dark per-panel SVGs under [`docs/assets/bench/`](assets/bench/) including 8 A100 RecSys + 80 A100/H100/B300 ML charts via [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln) + 6 AlienAudio DSP charts via [`bench/audio_rt/gen_charts.aln`](../bench/audio_rt/gen_charts.aln), plus [`README.md`](../README.md), [`docs/benchmarks.md`](benchmarks.md), [`docs/concurrency-guide.md`](concurrency-guide.md), and [`docs/ml.md`](ml.md)) via [`update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) (pure Alien; `--check` verifies freshness).
-  - Reads all 38 benchmark JSONs:
-    - Core, web, DB, DW, OS, audio DSP, crypto & proofs: [`bench/results.json`](../bench/results.json), `acr/conc_bench`, `db`, `web/{results,techempower,mvc}`, `dw`, `alien_os/{results,kvm_md_results,density_results}`, `audio_rt/{results_mac_a64,results_w45}`, `crypto`, and `verify/verif_results.json`.
-    - Alien-ML core & RecSys (`14` JSONs): `ml/{results,results_a100_infer,results_a100_multigpu,results_msl_2xh100_sm90a_oss,results_msl_4xgb300_blackwell_oss,results_a100_recsys,results_a100_tabular,results_a100_recsys_cross,results_a100_gbdt_oblivious,results_a100_gbdt_hist_leafwise,results_a100_gbdt_multitask,results_a100_recsys_loss,results_a100_listwise_attn,results_a100_recsys_hstu}`.
-    - Alien-ML pipelines & fused ops (`10` JSONs): `ml/{results_a100_recsys_e2e,results_a100_recsys_sparse_emb,results_a100_recsys_mmoe,results_a100_recsys_fullstack,results_a100_recsys_fullstack_v2,results_a100_fp8_quant_fused,results_a100_recsys_fused_ln,results_a100_recsys_adamw_fused,results_a100_fused_swiglu,results_a100_fused_qkv_rope}`.
+  - [`update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) checks 258 outputs in this checkout. Use `--check` to report drift without rewriting files.
+    - The main pass generates 12 combined charts and 120 responsive SVGs.
+    - It updates marked sections of [`README.md`](../README.md), [`docs/benchmarks.md`](benchmarks.md), [`docs/concurrency-guide.md`](concurrency-guide.md) and [`docs/ml.md`](ml.md).
+    - The other generators cover 122 charts, including 88 GPU charts from [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln).
+  - See [the benchmark guide](benchmarks.md) for links to the input JSON files.
 - **`make record-bench-history` / `make check-bench-regressions`:** Maintain and audit Alien's append-only
   longitudinal benchmark history ledgers under [`bench/history/`](../bench/history/README.md)
   (`core_compile.jsonl`, `suites_summary.jsonl`, and `perf_guard.jsonl`, Schema v1) via

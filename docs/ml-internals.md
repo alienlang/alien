@@ -938,7 +938,7 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU 
   - *C11 headers*: `rt_cuda_sampling.h` (23 kernels), `rt_cuda_optim.h` (12 kernels) · *Alien*: [`cuda_sampling.aln`](../lib/ml/cuda_sampling.aln), [`cuda_optim.aln`](../lib/ml/cuda_optim.aln)
   - *Capabilities*: Device-resident Philox Top-K/Top-P sampling, multi-tensor AdamW/grad-clip, and flat-layout training spans (`OPTIM_TRAIN_SPANS_*`, `OPTIM_TRAIN_SPAN_SUMSQ/ADAMW`, `OPTIM_TRAIN_EMBED_BWD/SUMSQ`, `OPTIM_TRAIN_SPLITK_REDUCE`).
 - **Fused Vision Transformer (`ViT-B/16`)**:
-  - *C11 header*: `rt_cuda_vit_fused.h` (32 kernels) · *Test*: [`tests/ml/framework_parity/m14_vit_parity_test.aln`](../tests/ml/framework_parity/m14_vit_parity_test.aln)
+  - *C11 header*: `rt_cuda_vit_fused.h` (32 kernels). *Test*: [`tests/ml/framework_parity/m14_vit_parity_test.aln`](../tests/ml/framework_parity/m14_vit_parity_test.aln)
   - *Capabilities*: Graph-capturable `VIT_PREPARE`, `VIT_PATCHIFY`, `VIT_LN`/`VIT_LN_BWD`, `VIT_ATTN_FWD`/`VIT_ATTN_BWD`, `VIT_COLSUM`, `VIT_EMBED_BWD`, `VIT_TRANSPOSE`, `VIT_ADAMW`, `VIT_BIAS_GELU`, `VIT_DGELU_BGRAD`, and shape-tuned `VIT_GEMM` ([wire spec](designs/ml/ml-architecture-design.md#52-complete-frozen-v1-wire-protocol-ascii-line-control--private-blob-data-plane)).
 - **CUDA Fusion, Memory Planning & Checkpointing**:
   - *Pure slot planner*: `ml.cuda_mem_slots/mem-plan-reuse-slots` (`--caps none`, also re-exported by `ml.cuda_mem_plan`) plans a fixed workspace from tensor byte sizes and inclusive operation lifetimes, returning slot IDs and capacities (or `nil` on invalid inputs) with strict non-overlapping reuse.

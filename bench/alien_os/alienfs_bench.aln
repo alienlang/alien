@@ -631,7 +631,7 @@
          (row "4. Fast Log Append (128 B hot)" "op4_log_append_128b" 286)
          (row "5. Fast Log Read Range (4,096 B)" "op5_log_read_range_4k" 348)
          (row "6. Cold BlobRef Read + SHA-256 (4K)" "op6_cold_blob_read_4k" 410)
-         (row "7. Inline Put 1 KiB + SHA-256/CRC" "op7_inline_put_1k" 472)
+         (row "7. First 1 KiB Put + SHA-256/CRC" "op7_inline_put_1k" 472)
          (row "8a. Snapshot Create (10 objs)" "op8_snapshot_10obj" 534)
          (row "8b. Snapshot Create (100 objs)" "op8_snapshot_100obj" 596)
          (row "9. Cold Replay 100x1 KiB (mount)" "op9_replay_100x1k" 658)

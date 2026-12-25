@@ -204,14 +204,14 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **271-module** compiler (**251** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,055 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,053 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
-    - **2.137x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
-    - **2.188x** vs C and native command-line tools
-    - **2.330x** vs Rust `-O`
-    - **4.052x** vs Go
-    - **12.324x** vs Node V8
-    - **20.749x** vs Python and its libraries
+    - **2.143x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
+    - **2.196x** vs C and native command-line tools
+    - **2.322x** vs Rust `-O`
+    - **4.064x** vs Go
+    - **12.446x** vs Node V8
+    - **20.828x** vs Python and its libraries
   - **Cryptography ([Guide](docs/cryptography.md) | [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs (*not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/designs/crypto/crypto-audit-scope.md)):
     - **1.56x** geomean faster than OpenSSL `3.5.9`
     - **2.00x** geomean faster than Go `1.27`
@@ -225,7 +225,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **2.2x-5.0x** faster than `libopus`
     - **8.6x** faster than `WebRTC` AEC3
   - **Text, Codecs, Search & Wasm ([`bench/xlang/`](bench/xlang/README.md) | [`bench/search/`](bench/search/README.md) | [`bench/wasm/`](bench/wasm/README.md)):**
-    - [Unicode](bench/xlang/results_unicode.json): **2.61x** faster than ICU 67.1
+    - [Unicode](bench/xlang/results_unicode.json): **2.55x** faster than ICU 67.1
     - [Bzip2 and XZ](bench/bzip2_xz/README.md): **1.95x** the speed of the system command-line tools across four file-to-file tests. Go covers Bzip2 decoding only.
     - [Parquet](bench/parquet/README.md): **2.29x** the speed of PyArrow on eight logical CPUs (geometric mean of median times; single-core Zstd remains Active WIP)
     - [Network and archive round trips](bench/netarch/README.md): Alien leads `libarchive` on TAR and both ZIP workloads. DNS has a lower median than C but wins only three of nine paired rounds (Active WIP).
@@ -262,31 +262,31 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
 - **Methodology ([`stdlib_summary.json`](bench/stdlib_summary.json)):** Each suite has equal weight in the geometric mean of speed ratios (`1.00x` = parity; higher = Alien faster). The generator includes **38** of 45 non-pillar core suites and lists the seven skipped schemas. The [TSDB query](bench/tsdb/README.md) compares eight Alien cores with single-core rivals, not equal core counts. The `112` specialized scientific and engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) are separate.
   - The C baseline includes system tools such as `xz` and GNU diff. The [query suite](bench/query/README.md) also reports results for valid patches excluded by the aggregate's exact-hash filter.
 - **Language baselines:** Each speedup is the geometric mean across suites. The middle 50% range describes individual workloads.
-  - **Fastest eligible native rival per workload: 2.137x**
-    - Alien leads on `34/34` suite averages and `160/161` workload medians.
-    - Median suite speedup: `1.947x`.
-    - Middle 50% of workload ratios: `1.301x` to `3.386x`.
-    - [Eight-core sparse matrix-vector multiplication trails C, and DNS is inconclusive](docs/why-alien-is-fast.md#core-benchmark-gaps) (Active WIP).
-  - **C and native command-line tools: 2.188x**
-    - Alien leads on `34/34` suite averages and `148/149` workload medians.
+  - **Fastest eligible native rival per workload: 2.143x**
+    - Alien leads on `34/34` suite averages and `158/161` workload medians.
+    - Median suite speedup: `1.941x`.
+    - Middle 50% of workload ratios: `1.295x` to `3.289x`.
+    - [CSV, WebSocket wall time and eight-core sparse matrix multiplication trail native rivals. DNS is inconclusive.](docs/why-alien-is-fast.md#core-benchmark-gaps) (Active WIP)
+  - **C and native command-line tools: 2.196x**
+    - Alien leads on `34/34` suite averages and `147/149` workload medians.
     - Median suite speedup: `1.967x`.
-    - Middle 50% of workload ratios: `1.322x` to `3.386x`.
-  - **Rust (`-O`): 2.330x**
-    - Alien leads on `20/20` suite averages and `87/87` workload medians.
+    - Middle 50% of workload ratios: `1.309x` to `3.335x`.
+  - **Rust (`-O`): 2.322x**
+    - Alien leads on `20/20` suite averages and `86/87` workload medians.
     - Median suite speedup: `2.106x`.
     - Middle 50% of workload ratios: `1.472x` to `3.772x`.
-  - **Go: 4.052x**
+  - **Go: 4.064x**
     - Alien leads on `32/32` suite averages and `140/140` workload medians.
     - Median suite speedup: `3.998x`.
-    - Middle 50% of workload ratios: `2.404x` to `6.345x`.
-  - **Node.js (V8): 12.324x**
+    - Middle 50% of workload ratios: `2.394x` to `6.487x`.
+  - **Node.js (V8): 12.446x**
     - Alien leads on `30/30` suite averages and `126/126` workload medians.
-    - Median suite speedup: `11.343x`.
-    - Middle 50% of workload ratios: `5.844x` to `22.755x`.
-  - **Python and its libraries: 20.749x**
+    - Median suite speedup: `10.833x`.
+    - Middle 50% of workload ratios: `6.147x` to `21.898x`.
+  - **Python and its libraries: 20.828x**
     - Alien leads on `35/35` suite averages and `156/159` workload medians.
     - Median suite speedup: `20.127x`.
-    - Middle 50% of workload ratios: `3.689x` to `66.295x`.
+    - Middle 50% of workload ratios: `3.756x` to `64.892x`.
     - [Matrix multiplication](bench/linalg_fft/README.md) remains Active WIP against NumPy: three slower medians and one narrow lead counted as parity.
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.56x** geomean
@@ -301,7 +301,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **`WebRTC 1.3` AEC3:** **8.58x** faster
     - **`libopus 1.5.2`:** **2.18x-5.00x** faster
     - **`xiph/rnnoise`:** **1.05x-3.75x** faster
-  - **C `libicu` 67.1** ([six workloads](bench/xlang/README.md#unicode-rows)): **2.61x** geomean
+  - **C `libicu` 67.1** ([six workloads](bench/xlang/README.md#unicode-rows)): **2.55x** geomean
   - **[PyArrow 27.0.0](bench/parquet/results.json)** (Parquet, equal weight per projection):
     - Eight logical CPUs: **2.29x** by median time (`11/11` wins in this run; `zstd:i` variability and `dict:all` scaling remain Active WIP).
     - One core: **1.49x** by median time (`9/11` wins; `zstd:i` and `zstd:all` remain Active WIP).
@@ -1434,10 +1434,15 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - `ML-KEM-768` wrap: **1.41x** faster (`140.62` vs `197.94 us`)
     - Hybrid `ML-DSA-65 + Ed25519`: **1.17x** faster (`973.61` vs `1,135.31 us`)
     - Zero-import Wasm32: **115.6 KiB** gz9 `vaultd.wasm` (**6.1 KiB** `alien_key.wasm`), **184** public (**229** total) Lean 4 proofs
-  - **AlienFS (`os_fs`, [Design](docs/designs/os/alien-fs-hw-storage-design.md) | [`alienfs_results.json`](bench/alien_os/alienfs_results.json)):** **`10/10`** Native & **`10/10`** Wasm32 speed targets met, **`5/5` median wins for** Typed Alien-S S2 leaves vs GCC `-O3`, and **`5/6 #1`** `speedup_vs_sqlite3` wins (sparse RAM no-op flush vs SQLite3 `:memory:` / tmpfs WAL `synchronous=NORMAL`):
-    - `op8_snapshot_100obj`: **1.11 us** (**1.11x** vs SQLite3 WAL read-snap `1.23 us`; **33.14x** vs SQLite3 100-row table copy `36.82 us`)
-    - `op7_inline_put_1k`: **2.74 us** (**1.76x** faster than SQLite3 tmpfs WAL `4.83 us`; `0.65x` vs unhashed `:memory:` `1.78 us`, `Active WIP (optimization in progress)`)
-    - Hosted Wasm32 gz9 footprint: **2/3** targets met (`T1 +122.0 KiB`, `T1-Enc +150.1 KiB`; `T0 +12.37 KiB` exceeds `12 KiB` target, `target_gz_met: false`, `Active WIP (optimization in progress)`); `T3-Wasm` **217.9 KiB** gz9 (`223,158 B`, `0` imports)
+  - **AlienFS (`os_fs`, [Design](docs/designs/os/alien-fs-hw-storage-design.md) | [`alienfs_results.json`](bench/alien_os/alienfs_results.json)):** all native and Wasm32 latency targets met. SQLite3 ratios are medians of 15 paired runs. AlienFS hashes written data but uses a no-op flush, so they do not compare durability.
+    - Typed Alien-S leaves vs GCC `-O3`: lower median on **5/5**; no established p99 lead
+    - Hot 4 KiB read: **11.58x** faster than SQLite3 `:memory:`
+    - Tag query over 100 objects: **1.72x** faster than SQLite3 `:memory:`
+    - 100-object snapshot: **1.08x** vs the SQLite3 WAL read mark (`0.72x` to `1.57x` across pairs)
+    - 1 KiB replacement put: `0.84x` the speed of SQLite3 WAL, `Active WIP (optimization in progress)`
+    - 1 KiB replacement put: `0.16x` the speed of unhashed SQLite3 `:memory:`, `Active WIP (optimization in progress)`
+    - Hosted Wasm32 gzip size: **3/3** targets met
+    - Hosted native `.text` size: `0/3` targets met, `Active WIP (optimization in progress)`
   - **AlienNet & `os_net` ([Guide](docs/os-networking.md) | [`aliennet_results.json`](bench/alien_os/aliennet_results.json) | [`bench/os_net/`](bench/os_net/README.md)):**
     - **`9/9 #1`** sweep vs C11 `-O3` & Rust `-O3` across broker admission (`440.3 ns`, **1.41x** C11 / **2.24x** Rust) and S2 leaves (`1.74-81.4 ns`)
     - [HTTP/2 header compression and 16 KiB data frames](bench/os_net/README.md): **394.3k ops/s** (`1.36x` nghttp2). This ranked result predates the single-pass Huffman encoder.

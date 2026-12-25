@@ -46,7 +46,7 @@
   <rect x="20" y="435" width="20" height="8" rx="4" fill="#58a6ff"/>
   <rect x="20" y="447" width="346" height="8" rx="4" fill="#21262d"/>
   <rect x="20" y="447" width="346" height="8" rx="4" fill="#6e7681"/>
-  <text x="20" y="472" fill="#e6edf3" font-size="14.5" font-weight="600">7. Inline Put 1 KiB + SHA-256/CRC</text>
+  <text x="20" y="472" fill="#e6edf3" font-size="14.5" font-weight="600">7. First 1 KiB Put + SHA-256/CRC</text>
   <text x="20" y="491" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 2.66 us</text>
   <text x="366" y="491" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 29.85 us</text>
   <rect x="20" y="497" width="346" height="8" rx="4" fill="#21262d"/>

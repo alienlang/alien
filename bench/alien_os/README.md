@@ -209,42 +209,55 @@ The committed [`results.json`](results/results.json) and SVGs (`docs/assets/char
 The [recorded results](alienfs_results.json) use 100 samples per operation. Both native and Wasm32 meet all ten p50 and p99 targets. For short operations the percentiles describe batch means, not individual calls.
 
 - **Native vs Wasm32, p50 and p99 in nanoseconds:**
-  - `op1_scalar_allowed` (batch_mean): `7.89` / `10.38` native vs `8.49` / `11.4` Wasm32.
-  - `op2_wrapper_chain8` (batch_mean): `149.7` / `156.17` native vs `221.03` / `348.72` Wasm32.
-  - `op3_hot_blob_read_4k` (batch_mean): `47.18` / `76.23` native vs `141.97` / `389.66` Wasm32.
-  - `op4_log_append_128b` (batch_mean): `241.81` / `295.85` native vs `1,540.98` / `3,080.8` Wasm32.
-  - `op5_log_read_range_4k` (batch_mean): `250.43` / `302.76` native vs `1,326.39` / `1,990.08` Wasm32.
-  - `op6_cold_blob_read_4k` (per_op): `3,174.0` / `3,625.0` native vs `71,327` / `80,761` Wasm32.
-  - `op7_inline_put_1k` (per_op): `2,744.0` / `8,973.0` native vs `34,232` / `49,985` Wasm32.
-  - `op8_snapshot_100obj` (per_op): `1,111.0` / `4,157.0` native vs `7,381` / `17,506` Wasm32.
-  - `op8_snapshot_10obj` (per_op): `1,121.0` / `5,087.0` native vs `7,581` / `16,825` Wasm32.
-  - `op9_replay_100x1k` (per_op): `855,464.0` / `943,756.0` native vs `11,969,868` / `15,617,591` Wasm32.
-- **SQLite3 comparisons:** AlienFS leads on five of six reported medians, not on equivalent durability contracts.
+  - `op1_scalar_allowed` (batch_mean): `8.04` / `16.6` native vs `8.62` / `11.91` Wasm32.
+  - `op2_wrapper_chain8` (batch_mean): `154.82` / `204.95` native vs `225.66` / `709.32` Wasm32.
+  - `op3_hot_blob_read_4k` (batch_mean): `44.04` / `81.33` native vs `125.15` / `317.98` Wasm32.
+  - `op4_log_append_128b` (batch_mean): `230.85` / `288.28` native vs `1,330.83` / `2,657.5` Wasm32.
+  - `op5_log_read_range_4k` (batch_mean): `228.05` / `361.9` native vs `1,224.95` / `1,976.29` Wasm32.
+  - `op6_cold_blob_read_4k` (per_op): `3,135.0` / `3,265.0` native vs `53,270` / `69,043` Wasm32.
+  - `op7_inline_put_1k` (per_op): `2,664.0` / `3,776.0` native vs `29,845` / `47,621` Wasm32.
+  - `op8_snapshot_100obj` (per_op): `1,122.0` / `1,251.0` native vs `7,752` / `8,954` Wasm32.
+  - `op8_snapshot_10obj` (per_op): `1,151.0` / `1,272.0` native vs `8,093` / `16,435` Wasm32.
+  - `op9_replay_100x1k` (per_op): `673,897.0` / `871,095.0` native vs `7,751,095` / `8,437,730` Wasm32.
+- **SQLite3 comparisons:** AlienFS leads on four of six median ratios, not on equivalent durability contracts.
+  - Method: 15 pairs run AlienFS and SQLite3 `3.34.1` back to back on one CPU, alternating which starts. Each ratio is the median over pairs, followed by the lowest and highest pair. Above `1x`, AlienFS is faster.
   - Backend contracts: AlienFS runs on a 4 KiB sparse RAM backend with no-op flush while computing SHA-256 + Radix-16 Merkle + CRC-32C + dual-mirror `AOSB` + Proven Access; SQLite3 `:memory:` runs in RAM without cryptographic hashing; SQLite3 WAL (`synchronous=NORMAL`, no per-commit `fsync`) runs on `tmpfs`.
-  - Hot 4 KiB reads: `10.32x` vs in-memory SQLite3.
-  - Tag queries: `1.19x` vs in-memory SQLite3.
-  - Volatile read snapshots: `6.63x` vs the WAL read-mark.
-  - Copy-on-write snapshots: `1.11x` vs the WAL read-mark.
-  - Inline 1 KiB puts: `1.76x` vs WAL, but `0.65x` vs unhashed in-memory insertion (Active WIP).
-- **Typed Alien-S vs C11:** All five operations lead on p50. Only log append leads on p99. Small differences may be noise.
+  - Hot 4 KiB reads vs in-memory SQLite3: `11.58x` (`7.74x` to `21.31x`).
+  - Tag queries vs in-memory SQLite3: `1.72x` (`1.58x` to `3.27x`).
+  - Volatile read snapshots vs the WAL read mark: `14.68x` (`11.02x` to `21.26x`). AlienFS only pins a view; the read mark also reads one row.
+  - Copy-on-write snapshots vs the WAL read mark: `1.08x` (`0.72x` to `1.57x`), so the lead is not consistent.
+  - 1 KiB replacement puts vs WAL: `0.84x` (`0.47x` to `1.12x`, Active WIP).
+  - 1 KiB replacement puts vs unhashed in-memory SQLite3: `0.16x` (`0.15x` to `0.29x`, Active WIP).
+  - Replacement put workload: both sides replace 1 KiB objects over 8 rotating ids beside 100 others. Neither compacts or checkpoints in the timed window.
+  - Replacement put times come from each side's own median pair, so they differ slightly from the paired ratios.
+    - p50 vs WAL: `5,738 ns` vs `4,887 ns` (Active WIP).
+    - p99 vs WAL: `19,209 ns` vs `11,207 ns` (Active WIP).
+    - p50 vs in-memory SQLite3: `5,738 ns` vs `912 ns` (Active WIP).
+    - p99 vs in-memory SQLite3: `19,209 ns` vs `992 ns` (Active WIP).
+  - Not ranked: `op7_inline_put_1k` creates the first object in an empty Space, so it is not compared with a SQLite3 replacement.
+- **Typed Alien-S vs C11:** All five leaves lead on p50 in every repeat. No p99 lead is established.
   - Sources: [`alienfs_s2_leaves.aln`](alienfs_s2_leaves.aln) (safe Typed Alien-S, checked loads/stores only; single source directly extracted into Lean 4.36.0 `ExtractedAlienFsS2.lean` + **40** machine-checked theorems in `AlienFsS2Proofs.lean` under `make verify-alien-s-extract`) vs [`alienfs_c_ref.c`](alienfs_c_ref.c) (GCC `-O3 -fno-ipa-cp -fno-ipa-sra`, `noipa` leaves, identical checks and return codes).
-  - `aoslog_frame_verify`: p50 `80.04 ns` vs `87.26 ns`; p99 `98.46 ns` vs `95.21 ns`.
-  - `cow_snapshot_pin`: p50 `3.49 ns` vs `4.02 ns`; p99 `7.44 ns` vs `6.56 ns`.
-  - `hot_log_append`: p50 `7.19 ns` vs `7.68 ns`; p99 `11.59 ns` vs `12.66 ns`.
-  - `hot_log_read_4k`: p50 `670.8 ns` vs `673.75 ns`; p99 `718.08 ns` vs `712.11 ns`.
-  - `os_acc_fs_allowed`: p50 `8.71 ns` vs `9.18 ns`; p99 `14.03 ns` vs `10.5 ns`.
-  - Method: one 8,192 B fixture built with the production `os-fs-encode-record` and `os-fs-frame-log-entry` encoders; every sample times one batch after an untimed warm-up batch; 10 rounds interleave 4 fresh S2 ELF runs with 4 C11 samples per leaf (`40` samples each).
+  - `aoslog_frame_verify`: p50 `81.07 ns` vs `89.30 ns`; p99 `124.23 ns` vs `125.11 ns` (inconclusive).
+  - `cow_snapshot_pin`: p50 `3.80 ns` vs `4.30 ns`; p99 `7.96 ns` vs `8.61 ns` (ahead).
+  - `hot_log_append`: p50 `7.55 ns` vs `8.32 ns`; p99 `15.54 ns` vs `18.80 ns` (ahead).
+  - `hot_log_read_4k`: p50 `682.67 ns` vs `688.83 ns`; p99 `865.12 ns` vs `911.72 ns` (inconclusive).
+  - `os_acc_fs_allowed`: p50 `9.11 ns` vs `9.75 ns`; p99 `17.81 ns` vs `20.88 ns` (inconclusive).
+  - Method: both sides are fresh processes that run one untimed warm-up batch, then one timed batch of the same 8,192 B fixture. They alternate and share one CPU per round. Each of 5 repeats takes 1,000 samples per side, and each value above is the median over repeats.
+  - Verdicts: a leaf is ahead or behind only if all 5 repeats agree; otherwise it is inconclusive. The p99 verdicts changed between full runs on a loaded shared host.
   - Parity: `60` probes match across pure Alien (`os-acc-fs-allowed-core`, `os-fs-decode-record`, `os-fs-crc32c`), C11 and S2, including `39` negative probes (high-bit `fl = 0x8000`, `elen = INT64_MIN`) and multi-block `elen = 260` (`> 128`) append verification.
   - Tamper gate: the S2 access, frame, read and snapshot ELFs all exit non-zero on a corrupted fixture.
   - MIR gate: `alien-ir-verify --strict-unpriv` passes all `7/7` S2 routines on x86-64 and on AArch64.
 - **Simulated NOR Flash Durability & Wear:**
   - Dirty 1 KiB `os-fs-log-flush`: `1,600 B` physical programmed (`1.56x` write amp including log framing, padding, and dual `AOSB` superblock writes); clean flush `0 B / noop`.
   - Exact 100-commit NOR wear: `64,000 B` programmed and `4` erase cycles (`per_100_commits`).
-- **Hosted footprint deltas:** Two of three Wasm32 gzip targets pass. All three native text deltas exceed their targets (Active WIP).
-  - T0: `12,664 B` compressed, `376 B` over the `12,288 B` target.
-  - T1: `124,922 B` compressed, below `131,072 B`.
-  - T1-Enc: `153,665 B` compressed, below `393,216 B`.
-  - The separate T3 module is `553,987 B` raw and `223,158 B` compressed, with zero Wasm imports. Cortex-M33 checks were skipped on this host.
+- **Hosted footprint deltas:** All three Wasm32 gzip targets pass. All three native `os.*` `.text` deltas exceed their targets (Active WIP).
+  - T0 gzip: `12,075 B`, below `12,288 B`.
+  - T1 gzip: `123,262 B`, below `131,072 B`.
+  - T1-Enc gzip: `151,008 B`, below `393,216 B`.
+  - T0 native `.text`: `22,144 B` vs a `16,384 B` target.
+  - T1 native `.text`: `784,040 B` vs a `98,304 B` target.
+  - T1-Enc native `.text`: `1,020,012 B` vs a `393,216 B` target.
+  - The separate T3 module is `542,965 B` raw and `217,509 B` compressed, with zero Wasm imports. Cortex-M33 checks were skipped on this host.
 - **Freestanding footprint audit fixtures (separate gate, not in `alienfs_results.json`):** `make test-alienfs-footprint` links and audits startup-only, probe, and Layer-1 `T0` 4-root leaf ELFs (`x86_64-none` `256 B` / `aarch64-none` `244 B` `.text`, `0 B` `.rodata`/`.bss`, verified zero-libc); `footprint.{x86_64_none,aarch64_none}` remain `"skipped"` in `alienfs_results.json` pending Layer-2 full 4-profile bare-metal TCG system execution (`--require-baremetal-qemu`).
 - **Backend & compiler attribution:** RAM-log latency ops (`op7`, `op8`, `op9`) run on the 4 KiB page-mapped `make-sparse-ram-backend` (5-slot vector direct-indexing reserved blocks `0..3` + sparse map for blocks `>= 4`, reusing `lib/os/fs_sim.aln`), alongside pointer-eq AOSB/wire-len caches, single-pass `os-fs-encode-superblock-padded` and `os-fs-plan-{single-rec,snap-create}-bytes`, single-encode `os-fs-create` + `os-fs-encode-commit-single-inline`, zero-alloc `2:COMMIT` inline-CID scanning, integer-key `id-radix16-hash`, and fused pre-sorted `os.fs_query` execution; `durability_wear` continues to run on full NOR `SimMedia` (`os-fs-make-nor-backend`).
 - **Qualification:**

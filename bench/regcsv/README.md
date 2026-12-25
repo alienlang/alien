@@ -54,47 +54,67 @@ Every eligible arm is verified via exact full-output **SHA-256** against all oth
 
 ## Recorded results
 
-[Median wall times](results.json) in milliseconds. CPU 27, nine rounds. The first figure is wall time, the second is CPU time. The one-minute load rose from 58.56 to 75.19. These timings predate later library changes. Neither the C nor the Rust comparator implements `template`.
+### At a Glance
 
-Alien has the lowest median on all 6 workloads among the implementations measured. Its geometric mean speedup over the fastest available C, Rust or Go baseline per workload is **2.310x**.
+- **Strongest native baseline:** 3.000x geometric mean wall speedup over the fastest C, Rust or Go arm of each workload.
+- **Wall time:** Alien has the lowest median on all 6 workloads among the implementations measured.
+- **CSV:** 1.219x vs C.
+- **Date and time:** 1.211x vs C.
+- **Near tie:** `regex-redos` 1.261x over C is a sub-millisecond difference, where process startup and host noise matter.
+- **Peak memory (Active WIP):** Alien uses more peak RSS than some baselines on `regex-scan` and `regex-cap`, as marked below.
 
-- **`regex-scan`**:
-  - Alien: 23.866 ms wall, 23.375 ms CPU.
-  - C: 209.997 ms wall, 208.477 ms CPU.
-  - Rust: 106.068 ms wall, 105.166 ms CPU.
-  - Go: 809.397 ms wall, 800.925 ms CPU.
-  - Node.js: 134.014 ms wall, 131.839 ms CPU.
-  - Python: 265.851 ms wall, 263.473 ms CPU.
-- **`regex-cap`**:
-  - Alien: 19.621 ms wall, 18.781 ms CPU.
-  - C: 101.831 ms wall, 100.903 ms CPU.
-  - Rust: 156.866 ms wall, 155.710 ms CPU.
-  - Go: 291.702 ms wall, 288.790 ms CPU.
-  - Node.js: 78.462 ms wall, 77.300 ms CPU.
-  - Python: 63.928 ms wall, 62.998 ms CPU.
-- **`regex-redos`**:
-  - Alien: 0.621 ms wall, 0.522 ms CPU.
-  - C: 0.695 ms wall, 0.595 ms CPU.
-  - Rust: 0.885 ms wall, 0.778 ms CPU.
-  - Go: 1.577 ms wall, 1.264 ms CPU.
-  - Node.js: 939.939 ms wall, 934.162 ms CPU.
-  - Python: 1,176.841 ms wall, 1,168.465 ms CPU.
-- **`csv`**:
-  - Alien: 25.595 ms wall, 25.194 ms CPU.
-  - C: 31.478 ms wall, 30.946 ms CPU.
-  - Rust: 36.870 ms wall, 36.383 ms CPU.
-  - Go: 80.777 ms wall, 79.372 ms CPU.
-  - Node.js: 331.651 ms wall, 327.288 ms CPU.
-  - Python: 344.105 ms wall, 340.505 ms CPU.
-- **`template`**:
-  - Alien: 3.312 ms wall, 3.159 ms CPU.
-  - Go: 13.981 ms wall, 13.239 ms CPU.
-  - Node.js: 51.334 ms wall, 50.549 ms CPU.
-  - Python: 29.205 ms wall, 28.659 ms CPU.
-- **`datetime`**:
-  - Alien: 18.227 ms wall, 17.962 ms CPU.
-  - C: 20.680 ms wall, 20.271 ms CPU.
-  - Rust: 29.378 ms wall, 28.957 ms CPU.
-  - Go: 92.454 ms wall, 90.145 ms CPU.
-  - Node.js: 539.738 ms wall, 534.557 ms CPU.
-  - Python: 966.968 ms wall, 958.865 ms CPU.
+### Run conditions
+
+- **Source:** [`35e30cb8c5c`](https://github.com/alienlang/alien/commit/35e30cb8c5c250ab4c3e6a8e7ab20df3b97c93e8).
+- **Data:** [complete results](results.json), median of nine rounds, pinned to CPU 98 on an x86-64 AMD EPYC-Genoa host. No AArch64 run is recorded here.
+- **Noise:** shared host; the one-minute load was 38.01 at the start and 39.44 at the end.
+- **Verification:** output SHA-256 matched across all eligible arms; inputs and outputs also match the previous record.
+- **Not run:** C ASan, UBSan and LSan (sanitizer runtimes unavailable).
+- **Not implemented:** `template` has no C or Rust arm.
+- **Comparing records:** differences from earlier recordings are not attributed to any code change (host load, pinned CPU and some toolchain versions differ).
+
+### Comparisons
+
+Each group gives the Alien median, followed by the wall time of each rival. Ratios divide rival time by Alien time. The [full results](results.json) also give CPU time and peak resident memory for every measured arm.
+
+- **`regex-scan`:** Alien took `15.047 ms`.
+  - C (`gcc -O3`): `246.894 ms` (`16.409x`).
+  - Rust (standard library): `121.619 ms` (`8.083x`).
+  - Go: `942.753 ms` (`62.656x`).
+  - Node.js: `164.254 ms` (`10.916x`).
+  - Python: `323.112 ms` (`21.474x`).
+  - Peak RSS vs C (`gcc -O3`): `17,264 KiB` vs `5,316 KiB` (Active WIP).
+  - Peak RSS vs Rust (standard library): `17,264 KiB` vs `5,348 KiB` (Active WIP).
+  - Peak RSS vs Go: `17,264 KiB` vs `14,628 KiB` (Active WIP).
+  - Peak RSS vs Python: `17,264 KiB` vs `16,108 KiB` (Active WIP).
+- **`regex-cap`:** Alien took `11.869 ms`.
+  - C (`gcc -O3`): `123.498 ms` (`10.405x`).
+  - Rust (standard library): `193.519 ms` (`16.304x`).
+  - Go: `361.877 ms` (`30.489x`).
+  - Node.js: `81.213 ms` (`6.842x`).
+  - Python: `69.733 ms` (`5.875x`).
+  - Peak RSS vs C (`gcc -O3`): `17,264 KiB` vs `9,300 KiB` (Active WIP).
+  - Peak RSS vs Rust (standard library): `17,264 KiB` vs `9,332 KiB` (Active WIP).
+- **`regex-redos`:** Alien took `0.566 ms`.
+  - C (`gcc -O3`): `0.714 ms` (`1.261x`).
+  - Rust (standard library): `0.915 ms` (`1.615x`).
+  - Go: `1.538 ms` (`2.716x`).
+  - Node.js: `1,326.353 ms` (`2,341.902x`).
+  - Python: `1,425.553 ms` (`2,517.058x`).
+  - Alien peak RSS was recorded as zero and is treated as missing.
+- **`csv`:** Alien took `30.757 ms`.
+  - C (`gcc -O3`): `37.486 ms` (`1.219x`).
+  - Rust (standard library): `44.905 ms` (`1.460x`).
+  - Go: `97.355 ms` (`3.165x`).
+  - Node.js: `342.655 ms` (`11.141x`).
+  - Python: `411.684 ms` (`13.385x`).
+- **`template`:** Alien took `3.476 ms`.
+  - Go: `16.203 ms` (`4.662x`).
+  - Node.js: `56.027 ms` (`16.120x`).
+  - Python: `30.584 ms` (`8.800x`).
+- **`datetime`:** Alien took `19.139 ms`.
+  - C (`gcc -O3`): `23.174 ms` (`1.211x`).
+  - Rust (standard library): `32.753 ms` (`1.711x`).
+  - Go: `100.045 ms` (`5.227x`).
+  - Node.js: `583.584 ms` (`30.491x`).
+  - Python: `1,113.276 ms` (`58.167x`).

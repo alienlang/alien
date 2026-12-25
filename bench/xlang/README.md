@@ -38,22 +38,31 @@ Compile the driver once with `build/alien-run -O2 --build-only bench/xlang/drive
 
 ## Comparison snapshot
 
-The [eight core workloads](results.json), [six Unicode workloads](results_unicode.json) and [15 frame decodes](results_codecs.json) are separate runs. The core and frame decode snapshots predate later compression changes. Each row compares median process wall times, including startup and input reads. Ratios use unrounded times. The harness rotates arm order and checks complete output hashes before timing. It saves medians, not the sample spread, so close results do not establish a reliable lead.
+The [eight core workloads](results.json), [six Unicode workloads](results_unicode.json) and [15 frame decodes](results_codecs.json) are separate runs. The core and Unicode runs use the same [measured source](https://github.com/alienlang/alien/commit/35e30cb8c5c250ab4c3e6a8e7ab20df3b97c93e8). The frame decode snapshot predates later compression changes. Each row compares median process wall times, including startup and input reads. Ratios use unrounded times. The harness rotates arm order and checks complete output hashes before timing. It saves medians, not the sample spread, so close results do not establish a reliable lead.
 
 ### Core workloads
 
-The [core capture](results.json) used seven rotated rounds on CPU 26 (AMD EPYC Genoa). Both hardware threads were at least 98% idle in the three-second preflight. One-minute load moved from `10.39` to `9.21` during timing. All 46 measured arms matched their output fixtures. Erlang OTP 26 ran six workloads, excluding JSON and CSV. Optional Rust crates and Go `x/text` were unavailable.
+The [core capture](results.json) used seven rotated rounds on CPU 66 (AMD EPYC Genoa). Both hardware threads were at least 98% idle in the three-second preflight. One-minute load moved from `19.02` to `18.16` during timing. All 46 measured arms matched their output fixtures. Erlang OTP 26 ran six workloads, excluding JSON and CSV. Optional Rust crates and Go `x/text` were unavailable.
 
-Alien had the lowest median on all eight workloads. Each row shows the fastest measured rival, including Node for JSON. These ratios are not isolated kernel timings. Rival versions and load differ from the previous run, so changes in the ratios cannot be attributed to a single optimization.
+Alien had the lowest median on seven of eight workloads (1.914x geometric mean against the fastest rival per workload). CSV narrowly trailed C. Each row shows the fastest measured rival, including Node for JSON. These ratios are not isolated kernel timings. The CPU and load changed, so this is not a controlled comparison with the previous run.
 
-- `json`: **57.24 ms** vs Node `183.60 ms` (`3.21x`).
-- `regex`: **2.12 ms** vs Go `9.79 ms` (`4.62x`).
-- `sha256`: **2.73 ms** vs Go `4.06 ms` (`1.49x`).
-- `hmac`: **2.77 ms** vs Go `4.25 ms` (`1.53x`).
-- `base64`: **3.62 ms** vs C `6.14 ms` (`1.70x`).
-- `deflate`: **20.05 ms** vs Go `71.42 ms` (`3.56x`).
-- `csv`: **2.29 ms** vs C `2.93 ms` (`1.27x`).
-- `url`: **5.08 ms** vs C `9.67 ms` (`1.90x`).
+- `json`: **68.33 ms** vs Node `183.49 ms` (`2.69x`).
+- `regex`: **2.23 ms** vs Go `9.69 ms` (`4.34x`).
+- `sha256`: **2.74 ms** vs Go `4.20 ms` (`1.53x`).
+- `hmac`: **2.73 ms** vs Go `4.15 ms` (`1.52x`).
+- `base64`: **5.09 ms** vs C `6.04 ms` (`1.19x`).
+- `deflate`: **20.81 ms** vs Go `71.17 ms` (`3.42x`).
+- `csv`: **3.030 ms** vs C `3.003 ms` (`0.991x`, Active WIP). C was 0.9% faster by median; the harness does not retain the spread.
+- `url`: **5.93 ms** vs C `9.78 ms` (`1.65x`).
+
+### Changes since the previous core run
+
+The geometric mean against the fastest eligible native rival per workload fell from `2.202x` to `1.937x`. On the four workloads below, the fastest rival's median moved by less than 3% from the [previous capture](https://github.com/alienlang/alien/blob/79f4c2fd287345fc96b995bfa12dc57012f74807/bench/xlang/results.json). Alien's median wall time rose more substantially. The cause is unknown (Active WIP).
+
+- `base64`: 41% longer, from 3.62 to 5.09 ms.
+- `csv`: 32% longer, from 2.29 to 3.03 ms.
+- `json`: 19% longer, from 57.24 to 68.33 ms.
+- `url`: 17% longer, from 5.08 to 5.93 ms.
 
 ### DEFLATE follow-up
 
@@ -61,14 +70,14 @@ Separate codec-only L6 runs (excluding process startup and file I/O) measured ab
 
 ### Unicode rows
 
-The [Unicode capture](results_unicode.json) used CPU 100 for 11 rounds. One-minute load moved from 11.25 to 10.81. Both hardware threads were at least 98% idle over the three-second preflight. Alien had the lowest median on all six workloads, with a **2.605x** geometric mean against ICU 67.1. Optional Go `x/text` and Rust crates were unavailable; Rust's standard library ran on `upper`.
+The [Unicode capture](results_unicode.json) used CPU 12 for 11 rounds. One-minute load moved from 17.51 to 18.86. Both hardware threads were at least 98% idle over the three-second preflight. Alien had the lowest median on all six workloads, with a **2.555x** geometric mean against ICU 67.1. Optional Go `x/text` and Rust crates were unavailable; Rust's standard library ran on `upper`.
 
-- `nfc`: **5.83 ms** vs ICU `13.64 ms` (`2.34x`).
-- `nfc-from-nfd`: **12.72 ms** vs ICU `27.05 ms` (`2.13x`).
-- `nfd`: **12.04 ms** vs ICU `22.12 ms` (`1.84x`).
-- `casefold`: **9.23 ms** vs ICU `13.60 ms` (`1.47x`).
-- `upper`: **9.60 ms** vs ICU `20.01 ms` (`2.09x`).
-- `graphemes`: **6.42 ms** vs ICU `71.46 ms` (`11.13x`).
+- `nfc`: **6.07 ms** vs ICU `13.76 ms` (`2.27x`).
+- `nfc-from-nfd`: **12.64 ms** vs ICU `27.03 ms` (`2.14x`).
+- `nfd`: **12.40 ms** vs ICU `22.79 ms` (`1.84x`).
+- `casefold`: **9.78 ms** vs ICU `14.14 ms` (`1.45x`).
+- `upper`: **10.19 ms** vs ICU `20.78 ms` (`2.04x`).
+- `graphemes`: **6.77 ms** vs ICU `71.68 ms` (`10.59x`).
 
 ### Historical library-only measurements
 
