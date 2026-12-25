@@ -45,9 +45,7 @@
   ;; Live compiled plan handle returned by rmmoe-*-plan-compile!.
   (struct RmmoeHandle (pid i64) (plan RmmoePlan) (kids (map str i64)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Validation, Regime Dispatch & Naming
-  ;; ---------------------------------------------------------------------------
 
   (def- ceil-div ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
 
@@ -101,9 +99,7 @@
   (def rmmoe-tc-fwd-grid ((b i64) (tt i64) (hh i64)) -> (list i64)
     (list b (ceil-div tt 16) (ceil-div hh 256)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared PTX Codegen Primitives
-  ;; ---------------------------------------------------------------------------
 
   ;; Optional per-(kernel, arch) .maxnreg ceiling preventing ptxas heuristic register drift above baseline.
   (def- ptx-maxnreg ((kind sym) (dt sym) (arch str)) -> i64
@@ -237,9 +233,7 @@
       (ld-vec-global dt "%p_do" "%v0" "%v1" "%v2" "%v3" "DO")
       (append (ld-vec-global dt "%p_do" "%b0" "%b1" "%b2" "%b3" "DO") (unpack-8 dt "%v"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Regime A: Single-Pass SMEM-Cached Fused Forward & Backward (T <= 24 or F32)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits single-pass SMEM-cached fused MMoE/PLE forward PTX.
   (def rmmoe-fwd-ptx-for ((arch str) (dt sym)) -> str
@@ -321,11 +315,9 @@
   ;; Backward MMoE/PLE PTX targeting sm_80.
   (def rmmoe-bwd-ptx ((dt sym)) -> str (rmmoe-bwd-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Regime B: Pure-PTX TensorCore mma.sync.m16n8k16 Forward (T >= 16, bf16/f16)
   ;;   grid = (B, ceil(T/16), ceil(H/256)), 256 thr (8 warps), 512 B SMEM only!
   ;;   Each warp owns [16 tasks x 32 hidden] (4 x m16n8k16 tiles, zero K-loop since E <= 16!).
-  ;; ---------------------------------------------------------------------------
 
   (def- tc-pack2 ((dt sym) (dst str) (r0 str) (r1 str)) -> (list str)
     (if (eq dt 'bf16)
@@ -372,9 +364,7 @@
       (join-chunks (list hdr regs (tc-guards-stage) lds s1 lds s2 lds s3 a-frag
                          (tc-mma-tile dt 0) (tc-mma-tile dt 1) (tc-mma-tile dt 2) (tc-mma-tile dt 3) fl))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel Catalog & Pure PLAN_CREATE Plan Builders
-  ;; ---------------------------------------------------------------------------
 
   ;; TensorCore forward PTX targeting sm_80.
   (def rmmoe-tc-fwd-ptx ((dt sym)) -> str (rmmoe-tc-fwd-ptx-for "sm_80" dt))
@@ -467,9 +457,7 @@
                       (list out-r w-r de-r dg-r)
                       (list "out" "gate_probs" "d_experts" "d_gate_logits") rmap)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Effect-Polymorphic CUDA-Graph Plan Lifecycle
-  ;; ---------------------------------------------------------------------------
 
   (def- (load-kspecs! !e) ((load-k (fn (str str i64) (pair sym any) !e))
                            (ks (list RmmoeKSpec)) (acc (map str i64))) -> (pair sym any) !e

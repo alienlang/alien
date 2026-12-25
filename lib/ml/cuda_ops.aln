@@ -55,8 +55,7 @@
           unary-body-expr
           binary-body-expr
           cast-body-expr)
-  ;; Module-private AST builder macros (Tier-1 cacheable, pure, flat)
-  ;; Builds a nested (fma x (fma x ... c_n c_{n-1}) ... c_0) Horner polynomial AST expression.
+  ;; Module-private AST builder macros (Tier-1 cacheable, pure, flat) Builds a nested (fma x (fma x ... c_n c_{n-1}) ... c_0) Horner polynomial AST expression.
   (defmacro horner-fma (x coeffs)
     (let ((go (lambda (self acc cs)
                 (if (null cs)
@@ -71,8 +70,7 @@
                   (let ((c (car xs)))
                     (list 'list ''if (car c) (car (cdr c)) (self self (cdr xs))))))))
       (go go clauses)))
-  ;; Block size constants, grid launch helpers, and dtype/op predicates
-  ;; Returns the default 1D block width (64 threads, 2 warps) for elementwise/reduction kernels.
+  ;; Block size constants, grid launch helpers, and dtype/op predicates Returns the default 1D block width (64 threads, 2 warps) for elementwise/reduction kernels.
   (def cuda-op-block-1d () -> i64
     64)
   ;; Returns the default 2D tile width (16x16 = 256 threads) for GEMM and BMM kernels.
@@ -217,8 +215,7 @@
       ((eq family 'gemm) (cuda-op-gemm-supported-p arg1))
       ((eq family 'bmm) (cuda-op-bmm-supported-p arg1))
       (t nil)))
-  ;; Internal AST construction and verification helpers
-  ;; Parses and statically verifies a quoted Alien-S-GPU kernel AST, returning GirKernel.
+  ;; Internal AST construction and verification helpers Parses and statically verifies a quoted Alien-S-GPU kernel AST, returning GirKernel.
   (def- compile-and-verify ((ast any)) -> ir/GirKernel
     (let ((pr (fe/parse-kernel ast)))
       (if (not (eq (car pr) 'ok))
@@ -256,8 +253,7 @@
     (if (fx>= e 0)
       (f64-pow-nonneg e 2.0 1.0)
       (f64-pow-nonneg (fx- 0 e) 0.5 1.0)))
-  ;; High-accuracy f32/f64 math expression builders (pure GPU IR ops only)
-  ;; Builds an Alien-S-GPU expression computing exp(arg) for f32 (exp2-approx) or f64 (Cody-Waite + Horner).
+  ;; High-accuracy f32/f64 math expression builders (pure GPU IR ops only) Builds an Alien-S-GPU expression computing exp(arg) for f32 (exp2-approx) or f64 (Cody-Waite + Horner).
   (def- exp-expr ((dt sym) (arg any)) -> any
     (if (eq dt 'f32)
       (list 'exp2-approx (list '* arg 1.4426950408889634))
@@ -440,8 +436,7 @@
                    (list '* (list '* 0.5 x) '(- 2.0 gl_erfc))
                    (list '* (list '* 0.5 x) 'gl_erfc))))
       (t (error (cat "cuda_ops: unsupported unary op: " (str op))))))
-  ;; Builds an Alien-S-GPU expression computing pow(a, b) for f32 or f64 with the IEEE-754 / C99
-  ;; Annex F special cases of math_pure pow: NaN operands, signed zeros, infinities, and negative bases.
+  ;; Builds an Alien-S-GPU expression computing pow(a, b) for f32 or f64 with the IEEE-754 / C99 Annex F special cases of math_pure pow: NaN operands, signed zeros, infinities, and negative bases.
   (def- pow-expr ((dt sym) (a sym) (b sym)) -> any
     (let* ((pos-pow
              (if (eq dt 'f32)
@@ -510,8 +505,7 @@
                ('(= pw_ab pw_inf) inf-exp))
               neg-base)
             'pw_out)))
-  ;; 1. Fill kernel
-  ;; Builds and verifies a fill kernel: out[i] = val for i < n.
+  ;; 1. Fill kernel Builds and verifies a fill kernel: out[i] = val for i < n.
   (def cuda-op-fill-kernel ((dt sym)) -> ir/GirKernel
     (if (not (cuda-op-fill-supported-p dt))
       (error (cat "cuda-op-fill-kernel: unsupported dtype " (str dt)))
@@ -524,8 +518,7 @@
               (list 'let (list (list 'idx 'i64 (tid-1d-expr)))
                     '(if (< idx n)
                        (put! out idx val)))))))
-  ;; 2. Arange kernel
-  ;; Builds and verifies an arange kernel: out[i] = start + i * step for i < n.
+  ;; 2. Arange kernel Builds and verifies an arange kernel: out[i] = start + i * step for i < n.
   (def cuda-op-arange-kernel ((dt sym)) -> ir/GirKernel
     (if (not (cuda-op-arange-supported-p dt))
       (error (cat "cuda-op-arange-kernel: unsupported dtype " (str dt)))
@@ -540,8 +533,7 @@
                 (list 'let (list (list 'idx 'i64 (tid-1d-expr)))
                       (list 'if '(< idx n)
                             (list 'put! 'out 'idx (list '+ 'start (list '* idx-dt-expr 'step))))))))))
-  ;; 3. Unary elementwise kernels (all 13 ops)
-  ;; Builds and verifies a unary elementwise kernel: out[i] = op(x[i]) for i < n.
+  ;; 3. Unary elementwise kernels (all 13 ops) Builds and verifies a unary elementwise kernel: out[i] = op(x[i]) for i < n.
   (def cuda-op-unary-kernel ((op sym) (dt sym)) -> ir/GirKernel
     (if (not (cuda-op-unary-supported-p op dt))
       (error (cat "cuda-op-unary-kernel: unsupported op/dtype " (str op) "/" (str dt)))
@@ -555,8 +547,7 @@
                     (list 'if '(< idx n)
                           (list 'let (list (list 'v dt '(at x idx)))
                                 (list 'put! 'out 'idx (unary-body-expr op dt 'v)))))))))
-  ;; 4. Binary elementwise kernels (arithmetic + comparisons)
-  ;; Maps a binary op symbol to its Alien-S-GPU expression on operands a and b.
+  ;; 4. Binary elementwise kernels (arithmetic + comparisons) Maps a binary op symbol to its Alien-S-GPU expression on operands a and b.
   (def binary-body-expr ((op sym) (dt sym) (a sym) (b sym)) -> any
     (cond
       ((eq op 'add) (list '+ a b))
@@ -593,8 +584,7 @@
                             (list 'let (list (list 'va dt '(at a ai))
                                              (list 'vb dt '(at b bi)))
                                   (list 'put! 'out 'idx (binary-body-expr op dt 'va 'vb))))))))))
-  ;; 5. Ternary where kernel
-  ;; Builds and verifies an elementwise where kernel: out[i] = cond[i] ? a[i] : b[i] (with 1-elem broadcast).
+  ;; 5. Ternary where kernel Builds and verifies an elementwise where kernel: out[i] = cond[i] ? a[i] : b[i] (with 1-elem broadcast).
   (def cuda-op-where-kernel ((dt sym)) -> ir/GirKernel
     (if (not (cuda-op-where-supported-p dt))
       (error (cat "cuda-op-where-kernel: unsupported dtype " (str dt)))
@@ -613,8 +603,7 @@
                           '(bi i64 (if (= (len b) (cast i64 1)) (cast i64 0) idx)))
                     '(if (< idx n)
                        (put! out idx (if (at cond ci) (at a ai) (at b bi)))))))))
-  ;; 6. Elementwise cast kernel
-  ;; Builds a verified Alien-S-GPU conversion expression from src-dt to dst-dt (handling bool<->float safely).
+  ;; 6. Elementwise cast kernel Builds a verified Alien-S-GPU conversion expression from src-dt to dst-dt (handling bool<->float safely).
   (def cast-body-expr ((src-dt sym) (dst-dt sym) (v sym)) -> any
     (cond
       ((eq src-dt dst-dt) v)
@@ -637,8 +626,7 @@
                     (list 'if '(< idx n)
                           (list 'let (list (list 'v src-dt '(at in idx)))
                                 (list 'put! 'out 'idx (cast-body-expr src-dt dst-dt 'v)))))))))
-  ;; 7. N-D strided / broadcast / transpose / slice / concat copy kernel (rank 1..6)
-  ;; Prepend each parameter group from high to low, sharing its already ordered suffix.
+  ;; 7. N-D strided / broadcast / transpose / slice / concat copy kernel (rank 1..6) Prepend each parameter group from high to low, sharing its already ordered suffix.
   ;; @opt-hot
   (def- make-indexed-i64-params ((pfx str) (i i64) (tail (list any))) -> (list any)
     (if (fx< i 0) tail
@@ -654,8 +642,7 @@
                          (list 'set! 'si (list '+ 'si (list '* ck isk)))
                          (list 'set! 'di (list '+ 'di (list '* ck osk))))))
         (make-strided-decomp-stmts (fx+ k 1) rank (cons step tail)))))
-  ;; Builds and verifies an N-D strided copy kernel for dtype dt and rank in [1, 6].
-  ;; Parameters: (in, out, out_numel, in_off, out_off, d0..d{r-1}, is0..is{r-1}, os0..os{r-1}).
+  ;; Builds and verifies an N-D strided copy kernel for dtype dt and rank in [1, 6]. Parameters: (in, out, out_numel, in_off, out_off, d0..d{r-1}, is0..is{r-1}, os0..os{r-1}).
   (def cuda-op-copy-strided-kernel ((dt sym) (rank i64)) -> ir/GirKernel
     (if (not (cuda-op-copy-strided-supported-p dt rank))
       (error (cat "cuda-op-copy-strided-kernel: unsupported dt/rank " (str dt) "/" (str rank)))
@@ -679,8 +666,7 @@
                             (cons 'let
                                   (cons '((rem i64 idx) (si i64 in_off) (di i64 out_off))
                                         decomp-stmts)))))))))
-  ;; 8. General axis reduction kernel (sum, max, min, mean)
-  ;; Builds and verifies a general axis reduction kernel over (in, out, outer, axis_len, inner).
+  ;; 8. General axis reduction kernel (sum, max, min, mean) Builds and verifies a general axis reduction kernel over (in, out, outer, axis_len, inner).
   (def cuda-op-reduce-axis-kernel ((op sym) (dt sym)) -> ir/GirKernel
     (if (not (cuda-op-reduce-axis-supported-p op dt))
       (error (cat "cuda-op-reduce-axis-kernel: unsupported op/dtype " (str op) "/" (str dt)))
@@ -858,8 +844,7 @@
             (pos i64 (+ (* (+ (* o axis_len) r0) inner) col))
             (step2 i64 (+ inner inner)) (step3 i64 (+ step2 inner)) (step4 i64 (+ step2 step2)))
        ,@(reduce-col-4x-stmts dt acc-dt '+) ,fin-stmt))
-  ;; 1-launch 2D SMEM-fold column reduction: grid=(ceil(inner/32), outer, 1), block=(256,1,1).
-  ;; 8 warps x 32 coalesced columns; 4x-unrolled row loop, 256-slot SMEM, warp-0 deterministic fold.
+  ;; 1-launch 2D SMEM-fold column reduction: grid=(ceil(inner/32), outer, 1), block=(256,1,1). 8 warps x 32 coalesced columns; 4x-unrolled row loop, 256-slot SMEM, warp-0 deterministic fold.
   (def cuda-op-reduce-col-1k-kernel ((op sym) (dt sym)) -> ir/GirKernel
     (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (or (eq op 'sum) (eq op 'max))))
       (error (cat "cuda-op-reduce-col-1k-kernel: unsupported op/dtype " (str op) "/" (str dt)))
@@ -900,8 +885,7 @@
                                 (s3 ,acc-dt (,comb (shared-at smem (+ col_in_tile 192)) (shared-at smem (+ col_in_tile 224))))
                                 (total ,acc-dt (,comb (,comb s0 s1) (,comb s2 s3))))
                            (put! out (+ (* o inner) col) ,store-val)))))))))))
-  ;; Coalesced 2D split-row column reduction Stage 1: grid=(ceil(inner/128), splits, outer), block=(128,1,1).
-  ;; Adjacent warp lanes read adjacent columns (100% coalesced); f32 sums accumulate in f64 with 4x unrolling.
+  ;; Coalesced 2D split-row column reduction Stage 1: grid=(ceil(inner/128), splits, outer), block=(128,1,1). Adjacent warp lanes read adjacent columns (100% coalesced); f32 sums accumulate in f64 with 4x unrolling.
   (def cuda-op-reduce-col-s1-kernel ((op sym) (dt sym)) -> ir/GirKernel
     (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (or (eq op 'sum) (eq op 'max))))
       (error (cat "cuda-op-reduce-col-s1-kernel: unsupported op/dtype " (str op) "/" (str dt)))
@@ -992,8 +976,7 @@
   ;; Multi-CTA contiguous split-K reduction Stage 2: folds splits partials per output o into out[o].
   (def cuda-op-reduce-splitk-s2-kernel ((op sym) (dt sym)) -> ir/GirKernel
     (make-reduce-splitk-kernel nil op dt "cuda-op-reduce-splitk-s2-kernel"))
-  ;; 9-10. Gather and Scatter-add kernels
-  ;; Shared division-free bounds guard for gather and scatter-add kernels.
+  ;; 9-10. Gather and Scatter-add kernels Shared division-free bounds guard for gather and scatter-add kernels.
   (def- wrap-gs-guard ((axis-sym sym) (axis-pos bool) (idx-pos bool) (tot-axis sym)
                        (tot-buf sym) (oth-buf sym) (oth-axis sym) (body any)) -> any
     `(let* ((tid i64 ,(tid-1d-expr)) (total i64 (* (* outer ,tot-axis) inner)))
@@ -1046,8 +1029,7 @@
         (compile-and-verify
           `(def-kernel ,(ksym (list "cuda_op_scatter_add_" (str dt) "_" (str idx-dt)))
              ,params (:block (,(cuda-op-block-1d) 1 1)) ,body)))))
-  ;; 11. Tiled 16x16 GEMM and BMM kernels (all 4 transpose flags, f32 and f64)
-  ;; Formats the 2-character transpose tag (nn, nt, tn, tt) from boolean flags ta and tb.
+  ;; 11. Tiled 16x16 GEMM and BMM kernels (all 4 transpose flags, f32 and f64) Formats the 2-character transpose tag (nn, nt, tn, tt) from boolean flags ta and tb.
   (def- trans-tag ((ta bool) (tb bool)) -> str
     (cat (if ta "t" "n") (if tb "t" "n")))
   ;; Builds the tiled 16x16 matrix multiplication body shared by GEMM and BMM.

@@ -33,13 +33,11 @@
   (def max-lanes () -> i64
     33554432)
 
-  ;; Defaults: 8 channels, 2^30 frames per channel, 2^25 interleaved samples (the vector ceiling, 256 MiB of i64
-  ;; lanes), FLAC's 65535-sample block size ceiling.
+  ;; Defaults: 8 channels, 2^30 frames per channel, 2^25 interleaved samples (the vector ceiling, 256 MiB of i64 lanes), FLAC's 65535-sample block size ceiling.
   (def default-limits () -> AudioLimits
     (make-audiolimits 8 1073741824 33554432 65535))
 
-  ;; Checks a channels x frames allocation against lim before it happens; the max-lanes vector ceiling applies
-  ;; whatever lim allows.
+  ;; Checks a channels x frames allocation against lim before it happens; the max-lanes vector ceiling applies whatever lim allows.
   (def limits-check ((lim AudioLimits) (channels i64) (frames i64)) -> (res/Result i64 str)
     (let ((cap (if (fx< (audiolimits-max-samples lim) (max-lanes)) (audiolimits-max-samples lim) (max-lanes))))
       (cond
@@ -48,8 +46,7 @@
         ((fx> frames (fx/ cap channels)) (res/Err "audio: sample count exceeds limit"))
         (t (res/Ok (fx* frames channels))))))
 
-  ;; Interleaved PCM audio: integer samples right-justified to bits in samples, or floats in fsamples. container
-  ;; is the stored width in bits (8, 16, 24, 32 or 64) and mask a WAVE_FORMAT_EXTENSIBLE channel mask (0 when unset).
+  ;; Interleaved PCM audio: integer samples right-justified to bits in samples, or floats in fsamples. container is the stored width in bits (8, 16, 24, 32 or 64) and mask a WAVE_FORMAT_EXTENSIBLE channel mask (0 when unset).
   (struct Pcm
     (rate i64)
     (channels i64)
@@ -61,8 +58,7 @@
     (fsamples f64-vec)
     (mask i64))
 
-  ;; The standard WAVE speaker mask for FLAC's default channel order of 1..8 channels (0 beyond 8): FL FR FC LFE
-  ;; BL BR in order, BC SL SR for 7 channels and BL BR SL SR for 8.
+  ;; The standard WAVE speaker mask for FLAC's default channel order of 1..8 channels (0 beyond 8): FL FR FC LFE BL BR in order, BC SL SR for 7 channels and BL BR SL SR for 8.
   (def default-channel-mask ((ch i64)) -> i64
     (case ch ((1) 4) ((2) 3) ((3) 7) ((4) 51) ((5) 55) ((6) 63) ((7) 1807) ((8) 1599) (else 0)))
 
@@ -194,8 +190,7 @@
     (let ((n4 (fx+ i (fxand (fx- n i) -4))))
       (and (i64-range-eq4 a b i n4) (i64-range-eq1 a b n4 n))))
 
-  ;; True when both float lanes are bit-identical in value over [i, n) (NaN equals NaN, signed zeros distinguished);
-  ;; skips the 1.0/x signed-zero check for all non-zero equal lanes (#505 BCE).
+  ;; True when both float lanes are bit-identical in value over [i, n) (NaN equals NaN, signed zeros distinguished); skips the 1.0/x signed-zero check for all non-zero equal lanes (#505 BCE).
   (def- f64-range-eq ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
@@ -273,8 +268,7 @@
       (let ((e (if (fx> (fx+ i 32768) n) n (fx+ i 32768))))
         (md5-chunks (fc/md5-update m (pack-signed-le v i e nb)) v e n nb))))
 
-  ;; Absorbs samples v[from .. to) of nb bytes each into a running MD5: a pending tail is first completed from packed
-  ;; samples, then 1, 2 and 4-byte samples feed whole blocks straight from the vector and the rest is packed.
+  ;; Absorbs samples v[from .. to) of nb bytes each into a running MD5: a pending tail is first completed from packed samples, then 1, 2 and 4-byte samples feed whole blocks straight from the vector and the rest is packed.
   (def md5-lanes ((m fc/Md5) (v i64-vec) (from i64) (to i64) (nb i64)) -> fc/Md5
     (let* ((a0 (if (fx< from 0) 0 from))
            (b0 (if (fx> to (len v)) (len v) to))
@@ -288,8 +282,7 @@
           (if (fx= w 3) (md5-chunks m1 v a b0 w)
             (let ((r (fc/md5-update-samples m1 v a b0 w))) (md5-chunks (car r) v (cdr r) b0 w)))))))
 
-  ;; Raw MD5 of v[0 .. n) packed as ceil(bits / 8)-byte signed little-endian samples: 1, 2 and 4-byte samples feed
-  ;; the block function straight from the vector, 3-byte samples (and the last partial block) are packed first.
+  ;; Raw MD5 of v[0 .. n) packed as ceil(bits / 8)-byte signed little-endian samples: 1, 2 and 4-byte samples feed the block function straight from the vector, 3-byte samples (and the last partial block) are packed first.
   (def md5-samples ((v i64-vec) (n i64) (bits i64)) -> str
     (let* ((b (if (or (fx< bits 1) (fx> bits 32)) 32 bits))
            (nb (fxshr (fx+ b 7) 3))

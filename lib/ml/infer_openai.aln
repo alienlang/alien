@@ -71,9 +71,7 @@
     (alpha f64)
     (target-suffixes (list str)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal UTF-8, validation, and JSON extraction helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff v is absent or JSON null.
   (def- json-absent-or-null-p ((obj (map str any)) (key str)) -> bool
@@ -354,9 +352,7 @@
                                  (at c 6)
                                  (at c 7))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Chat prompt templates (Llama-3 and ChatML)
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats chat turns using Llama-3 header delimiters.
   ;; @opt-hot
@@ -384,9 +380,7 @@
       (format-llama3-loop messages (list "<|begin_of_text|>"))
       (format-chatml-loop messages nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; UTF-8 validation and stop-string trailing byte buffer
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the maximum byte length across a list of stop strings.
   (def- max-str-len-loop ((xs (list str)) (best i64)) -> i64
@@ -488,8 +482,7 @@
   (def stop-buffer-init ((stop-strings (list str))) -> StopBufferState
     (make-stopbufferstate "" (max-str-len-loop stop-strings 0) stop-strings nil ""))
 
-  ;; Appends decoded token bytes into st, returning (next-state . safe-utf8-delta-to-emit).
-  ;; Holds up to max_stop_bytes - 1 trailing bytes and never splits a multi-byte UTF-8 sequence.
+  ;; Appends decoded token bytes into st, returning (next-state . safe-utf8-delta-to-emit). Holds up to max_stop_bytes - 1 trailing bytes and never splits a multi-byte UTF-8 sequence.
   (def stop-buffer-push ((st StopBufferState) (chunk str)) -> (pair StopBufferState str)
     (if (stopbufferstate-stopped st)
       (cons st "")
@@ -522,9 +515,7 @@
             ""
             (utf8-sanitize (stopbufferstate-pending st)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Adapter path sanitizer and /v1/adapters request parser
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff string s contains NUL, backslash, or any ASCII control byte (< 32 or 127).
   (def- has-bad-path-byte-loop ((s str) (i i64) (n i64)) -> bool
@@ -552,8 +543,7 @@
       ((fx= n (len dir)) dir)
       (t (sub dir 0 n))))
 
-  ;; Validates rel-path against traversal/escapes and joins it under base-dir.
-  ;; Rejects leading '/', backslashes, NUL/control bytes, empty segments, '.', and '..'.
+  ;; Validates rel-path against traversal/escapes and joins it under base-dir. Rejects leading '/', backslashes, NUL/control bytes, empty segments, '.', and '..'.
   (def sanitize-adapter-relpath ((base-dir str) (rel-path str)) -> (pair sym any)
     (cond
       ((fx= (len base-dir) 0)
@@ -639,9 +629,7 @@
               (cons 'ok (make-adapterregreq (cdr raid) (cdr rpath) (cdr rrank)
                                             (cdr ralpha) (cdr rsufs))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; OpenAI JSON response and SSE chunk formatters
-  ;; ---------------------------------------------------------------------------
 
   ;; Converts an internal finish-reason symbol into its OpenAI string ("stop" or "length").
   (def finish-reason-to-str ((fr sym)) -> str

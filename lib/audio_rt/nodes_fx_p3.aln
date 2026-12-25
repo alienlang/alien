@@ -189,8 +189,7 @@
 
   ;; ---- 2. Stereo 2x Oversampled Tape Saturation (`tape-sat-program`, `adsp_tape_sat`) ----
 
-  ;; Frozen 31-tap Kaiser (`beta = 6.5`) linear-phase half-band FIR coefficients `h[0..30]`
-  ;; (`h[15] = 0.5`, even offsets from center = `0.0`, sum = `1.0`, stopband <= -68.12 dB on `[0.68, 1.0]*Nyq`).
+  ;; Frozen 31-tap Kaiser (`beta = 6.5`) linear-phase half-band FIR coefficients `h[0..30]` (`h[15] = 0.5`, even offsets from center = `0.0`, sum = `1.0`, stopband <= -68.12 dB on `[0.68, 1.0]*Nyq`).
   (def tape-sat-hb31-coeffs () -> (list f64)
     (list
       -0.00019962 0.0  0.00137130 0.0 -0.00443201 0.0  0.01084047 0.0
@@ -209,8 +208,7 @@
           (ev/VF (fe/f32-round -0.09403330))
           (ev/VF (fe/f32-round  0.31406662))))
 
-  ;; Emit symmetric 8-pair stereo `TF32x4` FIR dot product over 16x4 ring `buf` starting at `wp`:
-  ;; `sum_{k=0..7} (scale * h[2k]) * (buf[4*((wp - k) & 15)] + buf[4*((wp - (15 - k)) & 15)])`, stored into `out-var`.
+  ;; Emit symmetric 8-pair stereo `TF32x4` FIR dot product over 16x4 ring `buf` starting at `wp`: `sum_{k=0..7} (scale * h[2k]) * (buf[4*((wp - k) & 15)] + buf[4*((wp - (15 - k)) & 15)])`, stored into `out-var`.
   (def- emit-hb-poly8-v4 ((fused bool) (buf str) (scale f64) (pfx str) (out-var str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
            (loop-v (cat pfx "_k"))
@@ -278,8 +276,7 @@
                (ir/SOut 1 (ir/XExtract v4 1 (ir/XVar "tp_out"))))))
       (append pre (append up-e (append u4-pack (append ws4 (append st-s (append dn-e post))))))))
 
-  ;; Build certified stereo 2x oversampled asymmetric tape saturation Program
-  ;; (`adsp_tape_sat`, 2 -> 2, 48 kHz, 128 fr, exact `latency_frames = 15`).
+  ;; Build certified stereo 2x oversampled asymmetric tape saturation Program (`adsp_tape_sat`, 2 -> 2, 48 kHz, 128 fr, exact `latency_frames = 15`).
   (def tape-sat-program ((fused bool)) -> sc/Program
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (ps (list
@@ -352,8 +349,7 @@
             (emit-schroeder-ap fused (cat "sh_ap2_" s) 10 d2 v2 v3 (cat "a2_" s))
             (emit-schroeder-ap fused (cat "sh_ap3_" s) 10 d3 v3 out-var (cat "a3_" s)))))))
 
-  ;; Emit unity-bounded dual-tap Hann (`w0 + w1 = 1`, `w0, w1 >= 0`) octave-up pitch shifter
-  ;; reading from 2048-sample ring `ps-buf` using shared phase `w0, w1` and tap delays `td0, td1`.
+  ;; Emit unity-bounded dual-tap Hann (`w0 + w1 = 1`, `w0, w1 >= 0`) octave-up pitch shifter reading from 2048-sample ring `ps-buf` using shared phase `w0, w1` and tap delays `td0, td1`.
   (def- emit-octave-up ((fused bool) (ps-buf str) (in-var str) (out-var str) (pfx str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32))
            (wr-ix (ir/IMask 11 (ir/IVar "wp")))
@@ -380,8 +376,7 @@
         (ir/SLet vt1 f32 (ir/XLoad f32 buf i1))
         (ir/SLet out-var f32 (fc/fmac-f32 fused (ir/XVar vfr) (ir/XFBin (ir/FSub) f32 (ir/XVar vt1) (ir/XVar vt0)) (ir/XVar vt0))))))
 
-  ;; Build certified stereo beat-synced shimmer ping-pong delay Program
-  ;; (`adsp_shimmer_delay`, 2 -> 2, 48 kHz, 128 fr, `|fb_out| <= 0.92` on every feedback return sample).
+  ;; Build certified stereo beat-synced shimmer ping-pong delay Program (`adsp_shimmer_delay`, 2 -> 2, 48 kHz, 128 fr, `|fb_out| <= 0.92` on every feedback return sample).
   (def shimmer-delay-program ((fused bool)) -> sc/Program
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (ps (list

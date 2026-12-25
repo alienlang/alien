@@ -25,9 +25,7 @@
       (if-some (sl (map-get env nm))
         (if (and (ra/LocSlot-is-reg sl) (equal (ra/LocSlot-ty sl) (ir/TF32x4))) (ra/LocSlot-idx sl) -1) -1)))
 
-  ;; Paired or single GEMV accumulator entry.
-  ;; `hi-reg >= 0`: 256-bit YMM pair `(lo-reg, hi-reg)` at element offset `coff`;
-  ;; `hi-reg < 0`: 128-bit XMM single `lo-reg` at element offset `coff`.
+  ;; Paired or single GEMV accumulator entry. `hi-reg >= 0`: 256-bit YMM pair `(lo-reg, hi-reg)` at element offset `coff`; `hi-reg < 0`: 128-bit XMM single `lo-reg` at element offset `coff`.
   (struct GemvItem
     (lo-reg i64)
     (hi-reg i64)
@@ -324,8 +322,7 @@
            (_ nil)))
         (_ nil))))
 
-  ;; Try emitting multi-region `TF32x4` cross-correlation loop `SFor vn n` with shared hoisted index `rdx`
-  ;; (supports BOTH slab and `KConst` `src-rn`, e.g. `rv_sinc_k` shared 48 kHz SincResampler!).
+  ;; Try emitting multi-region `TF32x4` cross-correlation loop `SFor vn n` with shared hoisted index `rdx` (supports BOTH slab and `KConst` `src-rn`, e.g. `rv_sinc_k` shared 48 kHz SincResampler!).
   (def- try-emit-xcorr4-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                              (vn str) (n i64) (body (list ir/Stmt))
                              (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
@@ -438,8 +435,7 @@
                       (emit-unpack-pairs b11 its))))
                 nil)))))))
 
-  ;; Try emitting `SFor vn n body` as a 256-bit YMM paired-accumulator GEMV loop or hoisted-pointer `TF32x4` dot loop;
-  ;; Emit hoisted-pointer 256-bit YMM (`32B`) zero-fill or disjoint region copy for single-store `SFor vn n` loops.
+  ;; Try emitting `SFor vn n body` as a 256-bit YMM paired-accumulator GEMV loop or hoisted-pointer `TF32x4` dot loop; Emit hoisted-pointer 256-bit YMM (`32B`) zero-fill or disjoint region copy for single-store `SFor vn n` loops.
   (def- try-emit-copy-zero-for ((b enc/X64Buf) (p sc/Program) (vn str) (n i64) (body (list ir/Stmt))
                                 (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
     (if (or (fx< n 2) (null body) (not (null (cdr body))))
@@ -633,8 +629,7 @@
              nil)))
         (_ nil))))
 
-  ;; Validate free variables `ks` used inside widened `SFor`: outer `TF32x4` vars must be reg-resident splats.
-  ;; Returns list of XMM register numbers to broadcast (`vinsertf128`), or `nil` wrapped in `(cons nil nil)` on failure.
+  ;; Validate free variables `ks` used inside widened `SFor`: outer `TF32x4` vars must be reg-resident splats. Returns list of XMM register numbers to broadcast (`vinsertf128`), or `nil` wrapped in `(cons nil nil)` on failure.
   (def- check-v8-free-vars ((ks (list str)) (env (map str ra/LocSlot)) (splats (map str bool))
                             (body (list ir/Stmt)) (regs (list i64))) -> (pair bool (list i64))
     (if (null ks) (cons t regs)
@@ -1012,8 +1007,7 @@
             (fxor acc (fxshl 1 (fx- (ra/LocSlot-idx sl) 4)))
             acc)))))
 
-  ;; Try emitting phase-outer unaligned 256-bit YMM cross-correlation loop (up to 10 YMM accumulators, 0-ULP exact).
-  ;; Requires every live `LocPool` XMM register (`used-vmask`) to belong strictly to the matched accumulators.
+  ;; Try emitting phase-outer unaligned 256-bit YMM cross-correlation loop (up to 10 YMM accumulators, 0-ULP exact). Requires every live `LocPool` XMM register (`used-vmask`) to belong strictly to the matched accumulators.
   (def- try-emit-xcorr-phase-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                                   (loc-base i64) (stride i64) (used-vmask i64) (vn str) (n i64) (body (list ir/Stmt))
                                   (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
@@ -1143,8 +1137,7 @@
              (or (equal kd (ir/KState)) (equal kd (ir/KScratch)))))
       nil))
 
-  ;; Try emitting `SFor vn n body` as a 4x-`y`-reuse sliding-`x` 256-bit YMM dot-product block (0-ULP exact).
-  ;; Requires zero live XMM registers in `LocPool` (`used-vmask == 0`) and unlocked `xmm14/15` (`not pin-p`).
+  ;; Try emitting `SFor vn n body` as a 4x-`y`-reuse sliding-`x` 256-bit YMM dot-product block (0-ULP exact). Requires zero live XMM registers in `LocPool` (`used-vmask == 0`) and unlocked `xmm14/15` (`not pin-p`).
   (def- try-emit-dot-slide4-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                                  (pin-p bool) (used-vmask i64) (vn str) (n i64) (body (list ir/Stmt))
                                  (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
@@ -1188,8 +1181,7 @@
                      (b14 (enc/x-alu-ri (enc/x-alu-ri b13 0 1 rdx 2) 0 0 rdi 1)))
                 (enc/x-jcc (enc/x-alu-ri b14 7 0 rdi n) (enc/CC-L) l-sub))))))))
 
-  ;; Try emitting `SFor vn n body` as a 256-bit YMM paired-accumulator GEMV/xcorr, bulk copy, or hoisted-pointer dot loop;
-  ;; returns `nil` if not matched. `eval-ix-fn` evaluates a loop-invariant `IExpr` into GPR `EV-G1` (`RDI`).
+  ;; Try emitting `SFor vn n body` as a 256-bit YMM paired-accumulator GEMV/xcorr, bulk copy, or hoisted-pointer dot loop; returns `nil` if not matched. `eval-ix-fn` evaluates a loop-invariant `IExpr` into GPR `EV-G1` (`RDI`).
   (def try-emit-gemv-for ((b enc/X64Buf) (p sc/Program) (blk-rns (list str)) (env (map str ra/LocSlot))
                           (loc-base i64) (stride i64) (pin-p bool) (used-vmask i64) (vn str) (n i64) (body (list ir/Stmt))
                           (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)

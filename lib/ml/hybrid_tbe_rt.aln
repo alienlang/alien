@@ -128,8 +128,7 @@
                                (f32-hex-wire lr) " " (f32-hex-wire eps))
                           "hybrid-tbe-bwd-adagrad!")))))
 
-  ;; Enqueues cache fills. Join other CUDA streams' ID producers onto the
-  ;; active stream first. Warm clean fills can overlap independent dense GEMMs.
+  ;; Enqueues cache fills. Join other CUDA streams' ID producers onto the active stream first. Warm clean fills can overlap independent dense GEMMs.
   (def hybrid-tbe-prefetch! ((sess rt/RtSession) (table i64) (ids i64)) -> (pair sym any) (!io !net !try)
     (cond
       ((not (handle-ok-p table))
@@ -145,8 +144,7 @@
         c
         (rpc-ok-empty sess (cat "HYBRID_TBE_SYNC " (str table))))))
 
-  ;; Flushes dirty rows to backing; on failure the dirty flags are retained
-  ;; for retry, but bytes already copied to backing are not rolled back.
+  ;; Flushes dirty rows to backing; on failure the dirty flags are retained for retry, but bytes already copied to backing are not rolled back.
   (def hybrid-tbe-flush! ((sess rt/RtSession) (table i64)) -> (pair sym any) (!io !net !try)
     (let ((c (check-table table "hybrid-tbe-flush!")))
       (if (eq (car c) 'err)
@@ -199,9 +197,7 @@
                          (cat "HYBRID_TBE_DENSE " (str a) " " (str b) " " (str out) " "
                               (str m) " " (str n) " " (str k) " " (str repeats)))))))
 
-  ;; Transfers encoded rows on the comm stream. A nonzero done-eid returns
-  ;; asynchronously: keep both buffers live and untouched until it completes.
-  ;; A zero wait-eid fences the active compute stream; a zero done-eid waits.
+  ;; Transfers encoded rows on the comm stream. A nonzero done-eid returns asynchronously: keep both buffers live and untouched until it completes. A zero wait-eid fences the active compute stream; a zero done-eid waits.
   (def hybrid-tbe-qcomms! ((sess rt/RtSession)
                            (pg i64)
                            (seq i64)

@@ -32,9 +32,7 @@
     (rope-base f64)
     (eps f64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Looks up a required Tensor parameter by canonical string key or raises an error.
   (def- param-get ((params (map str ten/Tensor)) (k str)) -> ten/Tensor
@@ -72,9 +70,7 @@
         ((not (fx= (fxmod (fx/ d nh) 2) 0)) (error "minigpt: head_dim (d-model / n-heads) must be even for RoPE"))
         (t t))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Deterministic parameter initialization helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes an f32 Tensor of the given shape with Philox normal variates scaled by std.
   (def init-normal-tensor ((key (pair i64 i64)) (shape (list i64)) (std f64)) -> ten/Tensor
@@ -165,9 +161,7 @@
            (base (put (put (put (map) "tok_emb" tok-emb) "ln_f.w" ln-f) "lm_head.w" lm-head)))
       (init-minigpt-blocks-loop cfg key 0 n-layers base)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Forward layer functions
-  ;; ---------------------------------------------------------------------------
 
   ;; Applies a linear projection x @ transpose(w, -2, -1) + optional bias.
   (def linear-fwd ((w ten/Tensor) (bias-opt (? ten/Tensor)) (x ten/Tensor)) -> ten/Tensor

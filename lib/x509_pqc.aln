@@ -20,9 +20,7 @@
           mldsa-key-from-seed mldsa-pkcs8-encode mldsa-pkcs8-pem mldsa-pkcs8-decode mldsa-pkcs8-decode-key
           mldsa-sign-tbs mldsa-verify-tbs mldsa-ku-allowed?)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Parameter Sets, OIDs and Sizes
-  ;; ---------------------------------------------------------------------------
 
   ;; Dotted id-ml-dsa-* OID for level 44, 65 or 87 ("" for any other level).
   (def mldsa-oid ((level i64)) -> str
@@ -76,9 +74,7 @@
   (def- valid-level? ((level i64)) -> bool
     (or (fx= level 44) (fx= level 65) (fx= level 87)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Minimal Canonical DER Encoder and Strict Reader
-  ;; ---------------------------------------------------------------------------
 
   ;; Encode a canonical DER definite length (payloads below 16 MiB).
   (def- der-len ((n i64)) -> str
@@ -136,9 +132,7 @@
   (def- tlv-bytes ((s str) (t0 Tlv)) -> str
     (sub s (tlv-vs t0) (tlv-ve t0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. AlgorithmIdentifier and SubjectPublicKeyInfo
-  ;; ---------------------------------------------------------------------------
 
   ;; DER AlgorithmIdentifier SEQUENCE { id-ml-dsa-* } with parameters ABSENT (13 bytes), "" for an invalid level.
   (def mldsa-alg-id-der ((level i64)) -> str
@@ -194,9 +188,7 @@
       ((r/Err e) (r/Err e))
       ((r/Ok der) (pem/pem-encode "PUBLIC KEY" der))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. PKCS#8 PrivateKeyInfo (seed / expandedKey / both)
-  ;; ---------------------------------------------------------------------------
 
   ;; ML-DSA private key: 32-byte seed xi ("" for expanded-only keys), expanded sk, and public key ("" if unknown).
   (struct MldsaPrivKey (level i64) (seed str) (sk str) (pk str))
@@ -340,9 +332,7 @@
       ((fx= (byte der pos) 160) (r/Err "x509_pqc: duplicate or misplaced PKCS#8 [0] attributes"))
       (t (r/Err "x509_pqc: trailing bytes in PKCS#8 PrivateKeyInfo"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. Certificate Signing and Verification (pure ML-DSA, empty context)
-  ;; ---------------------------------------------------------------------------
 
   ;; Sign tbs with a seed-bearing key; rnd is a fresh 32-byte CSPRNG draw, or "" for deterministic signing.
   (def mldsa-sign-tbs ((k MldsaPrivKey) (tbs str) (rnd str)) -> (r/Result str str)
@@ -361,7 +351,6 @@
       ((not (fx= (len sig) (mldsa-sig-len level))) (r/Err "x509_pqc: ML-DSA signature length mismatch"))
       (t (r/Ok (mldsa/mldsa-verify level pk tbs "" sig)))))
 
-  ;; LAMPS profile: an ML-DSA KeyUsage must not assert keyEncipherment, dataEncipherment, keyAgreement,
-  ;; encipherOnly or decipherOnly (x509_ext bit masks 4, 8, 16, 128, 256).
+  ;; LAMPS profile: an ML-DSA KeyUsage must not assert keyEncipherment, dataEncipherment, keyAgreement, encipherOnly or decipherOnly (x509_ext bit masks 4, 8, 16, 128, 256).
   (def mldsa-ku-allowed? ((ku-bits i64)) -> bool
     (fx= (fxand ku-bits (fxor 4 (fxor 8 (fxor 16 (fxor 128 256))))) 0)))

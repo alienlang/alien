@@ -60,15 +60,12 @@
           dlrm-fused-train-kernels-for dlrm-fused-train-plan-build
           dlrm-fused-train-plan-compile! dlrm-fused-train-plan-run! dlrm-fused-train-plan-free!)
 
-  ;; DLRM training configuration: element dtype ('f32/'bf16/'f16), batch size B, dense input width,
-  ;; sparse table count nt, embedding dim D, bottom MLP widths (last == D), top MLP widths (last == 1),
-  ;; and loss kind ('bce or 'mse).
+  ;; DLRM training configuration: element dtype ('f32/'bf16/'f16), batch size B, dense input width, sparse table count nt, embedding dim D, bottom MLP widths (last == D), top MLP widths (last == 1), and loss kind ('bce or 'mse).
   (struct DlrmTrainCfg (dt sym) (b i64) (in-dim i64) (nt i64) (d i64)
                        (bot-dims (list i64)) (top-dims (list i64)) (loss-kind sym))
   ;; One PTX kernel spec: entry name, full PTX module text, and CTA thread count.
   (struct DlrmTrainKSpec (name str) (ptx str) (threads i64))
-  ;; Compiled DLRM training plan IR: PLAN_CREATE op lines, output register indices, output names,
-  ;; named intermediate/output registers, and dot-interact output width D + nt*(nt+1)/2.
+  ;; Compiled DLRM training plan IR: PLAN_CREATE op lines, output register indices, output names, named intermediate/output registers, and dot-interact output width D + nt*(nt+1)/2.
   (struct DlrmTrainPlan (lines (list str)) (out-regs (list i64)) (out-names (list str))
                         (regs (map str i64)) (inter-dim i64))
   ;; Live compiled plan handle returned by dlrm-fused-train-plan-compile!.
@@ -147,8 +144,7 @@
   (def- head ((name str) (ps (list any)) (smem i64)) -> (list str)
     (dk/ptx-head name (dk/ptx-decl-params ps) 256 smem))
 
-  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim == (256, 1, 1), gridDim.z == 1,
-  ;; all slices meet element counts, all products < 2^32, and all extra scalar/grid bounds hold.
+  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim == (256, 1, 1), gridDim.z == 1, all slices meet element counts, all products < 2^32, and all extra scalar/grid bounds hold.
   (def- guard ((needs (list any)) (extra (list (list str)))) -> (list str)
     (dk/ptx-guard needs extra))
   ;; Cached (.nc) scalar global load into f32 dst.
@@ -179,9 +175,7 @@
   (def- emit-loss-and-dlogit ((lk sym)) -> (list str)
     (if (eq lk 'mse)
       (u/il (cat "sub.rn.f32 %f14, %f0, %f10|mul.rn.f32 %f15, %f14, %f14|mul.rn.f32 %f12, %f15, %f11|mul.rn.f32 %f16, %f14, 0f40000000|mul.rn.f32 %f13, %f16, %f11"))
-      ;; Numerically stable BCE with logits:
-      ;;   loss = (max(z, 0) - z * t + log(1 + exp(-|z|))) * inv_b
-      ;;   sig  = (z >= 0 ? 1.0 : exp(-|z|)) / (1 + exp(-|z|)), dlogit = (sig - t) * inv_b
+      ;; Numerically stable BCE with logits: loss = (max(z, 0) - z * t + log(1 + exp(-|z|))) * inv_b sig  = (z >= 0 ? 1.0 : exp(-|z|)) / (1 + exp(-|z|)), dlogit = (sig - t) * inv_b
       (u/il (cat "abs.f32 %f14, %f0|neg.f32 %f14, %f14|mul.rn.f32 %f15, %f14, 0f3FB8AA3B|ex2.approx.ftz.f32 %f16, %f15|add.rn.f32 %f17, %f16, 0f3F800000|lg2.approx.ftz.f32 %f18, %f17|mul.rn.f32 %f18, %f18, 0f3F317218|max.f32 %f19, %f0, 0f00000000|mul.rn.f32 %f20, %f0, %f10|sub.rn.f32 %f19, %f19, %f20|add.rn.f32 %f19, %f19, %f18|mul.rn.f32 %f12, %f19, %f11|setp.ge.f32 %p5, %f0, 0f00000000|selp.f32 %f21, 0f3F800000, %f16, %p5|div.rn.f32 %f22, %f21, %f17|sub.rn.f32 %f22, %f22, %f10|mul.rn.f32 %f13, %f22, %f11"))))
 
   ;; Emits the dot-product loop for dlrm-skinny-out-loss-bwd (vectorized when H%4==0 & aligned, else scalar).
@@ -201,15 +195,13 @@
   (def- emit-skinny-cta-epilogue () -> (list str)
     (u/il (cat "bar.sync 0|setp.ne.u32 %p6, %r1, 0|@%p6 bra L_DONE|mov.f32 %f24, 0f00000000|mov.f32 %f25, 0f00000000|mov.u32 %r12, 0|L_SUM8:|setp.ge.u32 %p7, %r12, 8|@%p7 bra L_ST_PART|shl.b32 %r13, %r12, 2|add.u32 %r95, %r94, %r13|ld.shared.f32 %f26, [%r95]|add.rn.f32 %f24, %f24, %f26|ld.shared.f32 %f27, [%r95+32]|add.rn.f32 %f25, %f25, %f27|add.u32 %r12, %r12, 1|bra L_SUM8|L_ST_PART:|mul.wide.u32 %rd33, %r0, 4|add.u64 %rd33, %rd33, %rd7|st.global.f32 [%rd33], %f24|add.u32 %r15, %r82, %r0|mul.wide.u32 %rd33, %r15, 4|"
                "add.u64 %rd33, %rd33, %rd7|st.global.f32 [%rd33], %f25|L_DONE:|ret|}")))
-  ;; PTX entry lines for dlrm-skinny-out-loss-bwd (dt in {f32, bf16, f16}, lk in {bce, mse}).
-  ;; Accumulates exact f32 dlogit into part[gx+cta] for db_out while storing dlogit in dt for GEMMs.
+  ;; PTX entry lines for dlrm-skinny-out-loss-bwd (dt in {f32, bf16, f16}, lk in {bce, mse}). Accumulates exact f32 dlogit into part[gx+cta] for db_out while storing dlogit in dt for GEMMs.
   (def dlrm-skinny-out-loss-bwd-entry ((dt sym) (lk sym)) -> (list str)
     (let* ((_d (check-dt! "dlrm-skinny-out-loss-bwd-entry" dt))
            (_l (check-loss! "dlrm-skinny-out-loss-bwd-entry" lk))
            (ps (u/ps "r:x|r:w|r:b_out|r:target|w:logits|w:dlogit|w:part|u32:b|u32:h|u32:gx"))
            (nm (dlrm-skinny-out-loss-bwd-name dt lk)))
-      ;; %rd1=x, %rd2=w, %rd3=b_out, %rd4=target, %rd5=logits, %rd6=dlogit, %rd7=part
-      ;; %rd20..26 = slice lengths, %r80=B, %r81=H, %r82=gx
+      ;; %rd1=x, %rd2=w, %rd3=b_out, %rd4=target, %rd5=logits, %rd6=dlogit, %rd7=part %rd20..26 = slice lengths, %r80=B, %r81=H, %r82=gx
       (cat-lines
         (list
           (head nm ps 64)
@@ -402,8 +394,7 @@
       (let ((dst (rg "f" k)))
         (cons (cat "  @%p4 fma.rn.f32 " dst ", %f40, %f" (str (fx+ 16 k)) ", " dst ";") (emit-di-vec-fmas (fx+ k 1) v)))))
 
-  ;; Emits 128-bit vectorized SMEM staging of F[M, D] (raw b16/f32) and d_sym[M, M] (f32).
-  ;; Expects %r1=tid, %r2=M, %r31=f_floats, %r6=b*D, %r7=b*T*D, %r8=b*istr, %r27=nv, %r28=log2_nv, %r29=nv-1, %r30=M*nv.
+  ;; Emits 128-bit vectorized SMEM staging of F[M, D] (raw b16/f32) and d_sym[M, M] (f32). Expects %r1=tid, %r2=M, %r31=f_floats, %r6=b*D, %r7=b*T*D, %r8=b*istr, %r27=nv, %r28=log2_nv, %r29=nv-1, %r30=M*nv.
   (def- emit-di-bwd-vec-stage ((dt sym)) -> (list str)
     (let* ((vsh (if (eq dt 'f32) 2 3))
            (esz (if (eq dt 'f32) 4 2))
@@ -500,8 +491,7 @@
           (dk/ptx-st-vec128 dt "%rd33" 0)
           (u/il "L_VSM_NEXT:|add.u32 %r10, %r10, 256|bra L_VSM_OUT")))))
 
-  ;; Emits SMEM staging of F[M, D+1] and symmetric d_sym[M, M] for batch row %r0.
-  ;; Expects %r1=tid, %r2=M, %r3=D+1, %r4=M*D, %r5=M*(D+1) (sym_off), %r6=b*D, %r7=b*T*D, %r8=b*istr.
+  ;; Emits SMEM staging of F[M, D+1] and symmetric d_sym[M, M] for batch row %r0. Expects %r1=tid, %r2=M, %r3=D+1, %r4=M*D, %r5=M*(D+1) (sym_off), %r6=b*D, %r7=b*T*D, %r8=b*istr.
   (def- emit-di-bwd-stage ((dt sym)) -> (list str)
     (cat-lines
       (list
@@ -550,8 +540,7 @@
     (let* ((_d (check-dt! "dlrm-dot-interact-bwd-entry" dt))
            (ps (u/ps "r:d_top_in|r:bot_out|r:emb|w:d_bot_out|w:d_emb|u32:b|u32:nt|u32:d|u32:istr"))
            (nm (dlrm-dot-interact-bwd-name dt)))
-      ;; %rd1=d_top_in, %rd2=bot_out, %rd3=emb, %rd4=d_bot_out, %rd5=d_emb
-      ;; %rd20..24=lens, %r80=B, %r81=T, %r82=D, %r83=istr
+      ;; %rd1=d_top_in, %rd2=bot_out, %rd3=emb, %rd4=d_bot_out, %rd5=d_emb %rd20..24=lens, %r80=B, %r81=T, %r82=D, %r83=istr
       (cat-lines
         (list
           (head nm ps 12288)
@@ -630,8 +619,7 @@
               (append (mlp-keys "dense_arch" 0 (length (dlrmtraincfg-bot-dims c)) nil)
                       (mlp-keys "over_arch" 0 (length (dlrmtraincfg-top-dims c)) nil)))))
 
-  ;; Ordered output keys produced by dlrm-fused-train-plan-build for cfg:
-  ;; loss, logits, d_emb, then dense_arch and over_arch dW/db pairs.
+  ;; Ordered output keys produced by dlrm-fused-train-plan-build for cfg: loss, logits, d_emb, then dense_arch and over_arch dW/db pairs.
   (def dlrm-fused-train-output-keys ((c DlrmTrainCfg)) -> (list str)
     (let ((_c (check-cfg! "dlrm-fused-train-output-keys" c)))
       (append (list "loss" "logits" "d_emb")
@@ -760,9 +748,7 @@
                                        (cat "s:u32:" (str n-dim)))))))
       (cons p5 (cons dz-reg db-reg))))
 
-  ;; Emits backward for a reversed list of hidden ReLU layers starting from dH of the topmost layer.
-  ;; When compute-first-dx is nil, skips dX GEMM on the bottommost layer (dense_arch.0).
-  ;; Returns (new-pe . (last-dx-ref . regs-map)).
+  ;; Emits backward for a reversed list of hidden ReLU layers starting from dH of the topmost layer. When compute-first-dx is nil, skips dX GEMM on the bottommost layer (dense_arch.0). Returns (new-pe . (last-dx-ref . regs-map)).
   (def- emit-bwd-stack ((p u/Pe) (c DlrmTrainCfg) (kids (map str i64)) (refs (map str str))
                         (recs (list LayerRec)) (dh-ref str) (compute-first-dx bool)
                         (regs (map str i64))) -> (pair u/Pe (pair str (map str i64)))
@@ -799,8 +785,7 @@
              (next-dh (if need-dx (_cu/rref (last-reg p3)) "")))
         (emit-bwd-stack p3 c kids refs (cdr recs) next-dh compute-first-dx regs1))))
 
-  ;; Emits fused output-layer dW_out + last-hidden ReLU backward + db_last + last-hidden dW/dX.
-  ;; Returns (new-pe . (next-dh-ref . regs-map)). Falls back to 2 GEMMs when top-recs is empty.
+  ;; Emits fused output-layer dW_out + last-hidden ReLU backward + db_last + last-hidden dW/dX. Returns (new-pe . (next-dh-ref . regs-map)). Falls back to 2 GEMMs when top-recs is empty.
   (def- emit-out-and-top-bwd ((p u/Pe) (c DlrmTrainCfg) (kids (map str i64)) (refs (map str str))
                               (dlogit-ref str) (hlast-ref str) (wout-ref str) (hlast-dim i64)
                               (top-last-idx i64) (top-recs (list LayerRec)) (regs0 (map str i64)))
@@ -905,8 +890,7 @@
       (cons p regs)
       (let* ((r (emit-copy-cols p dt kids (_cu/rref (get regs key)) m pad-dim orig-dim)))
         (cons (car r) (put regs key (cdr r))))))
-  ;; Emits forward + fused skinny output/loss/dlogit + backward for the complete DLRM model.
-  ;; Returns DlrmTrainPlan ready for PLAN_CREATE.
+  ;; Emits forward + fused skinny output/loss/dlogit + backward for the complete DLRM model. Returns DlrmTrainPlan ready for PLAN_CREATE.
   (def dlrm-fused-train-plan-build ((c DlrmTrainCfg) (kids (map str i64)) (refs (map str str))) -> DlrmTrainPlan
     (let* ((_c (check-cfg! "dlrm-fused-train-plan-build" c))
            (dt (dlrmtraincfg-dt c))

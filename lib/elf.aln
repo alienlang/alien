@@ -48,9 +48,7 @@
   ;; Default BinfmtLimits for ELF parsing.
   (def elf-default-limits () -> w/BinfmtLimits (w/binfmt-default-limits))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public ELF data structures
-  ;; ---------------------------------------------------------------------------
 
   ;; Parsed ELF32 or ELF64 file header (with gABI extended phnum/shnum/shstrndx resolved).
   (struct ElfEhdr
@@ -167,9 +165,7 @@
   ;; Internal result of parsing both .symtab and .dynsym alongside the updated StrPool.
   (struct SymRes (symtab (vec ElfSym)) (dynsym (vec ElfSym)) (pool w/StrPool))
 
-  ;; ---------------------------------------------------------------------------
   ;; Header parsing (ELF64 & ELF32, LE & BE, gABI extended numbering)
-  ;; ---------------------------------------------------------------------------
 
   ;; Resolve gABI extended phnum/shnum/shstrndx from section header 0 when sentinel values appear.
   (def- resolve-extended-ehdr ((s str) (eh ElfEhdr)) -> (r/Result ElfEhdr str)
@@ -243,9 +239,7 @@
                       (w/u16-at s 44 be) (w/u16-at s 46 be) (w/u16-at s 48 be)
                       (w/u16-at s 50 be))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Program header parser (ELF64 & ELF32)
-  ;; ---------------------------------------------------------------------------
 
   ;; Parse one ELF64 or ELF32 program header at o and validate its file-backed extent.
   (def- parse-phdr-one ((s str) (o i64) (cls i64) (be bool)) -> (r/Result ElfPhdr str)
@@ -312,9 +306,7 @@
                 ((r/Ok st) (r/Ok (r/Some st))))))
           (parse-interp s phdrs (fx+ i 1) max-str)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Section header parser (ELF64 & ELF32, interned .shstrtab)
-  ;; ---------------------------------------------------------------------------
 
   ;; Read raw section header fields at o and resolve its interned name from pool.
   (def- parse-shdr-one ((s str) (idx i64) (o i64) (cls i64) (be bool)
@@ -397,9 +389,7 @@
                 (fx>= st-off 0) (if (fx>= st-off 0) st-off 0) st-end (w/binfmtlimits-max-str-len lim)
                 (w/strpool-reset-cache pool) nil))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Symbol table parser (.symtab & .dynsym with SHT_SYMTAB_SHNDX & StrPool)
-  ;; ---------------------------------------------------------------------------
 
   ;; Find an SHT_SYMTAB_SHNDX (type 18) section whose sh_link matches sym-shidx, or None.
   (def- find-xshndx ((shdrs (vec ElfShdr)) (sym-shidx i64) (i i64)) -> (r/Option ElfShdr)
@@ -513,9 +503,7 @@
               (parse-all-syms s shdrs be lim (fx+ i 1) symtab (car pr) (fx+ used (len (car pr))) (cdr pr)))))
           (t (parse-all-syms s shdrs be lim (fx+ i 1) symtab dynsym used pool))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Relocation parser (SHT_RELA and SHT_REL)
-  ;; ---------------------------------------------------------------------------
 
   ;; Resolve the symbol table vector linked by sh_link once per relocation section.
   (def- rela-linked-syms ((shdrs (vec ElfShdr)) (lnk i64) (symtab (vec ElfSym)) (dynsym (vec ElfSym))) -> (vec ElfSym)
@@ -580,9 +568,7 @@
                          shdrs tbl 0 cnt acc))))))))
           (parse-all-relas s shdrs be lim symtab dynsym (fx+ i 1) used acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Dynamic section parser (.dynamic or PT_DYNAMIC fallback, interned .dynstr)
-  ;; ---------------------------------------------------------------------------
 
   ;; Translate a virtual address va to its file offset using PT_LOAD segments, or -1 if unmapped.
   (def elf-vaddr-to-offset ((phdrs (vec ElfPhdr)) (va int)) -> i64
@@ -690,9 +676,7 @@
               (parse-dyn-loop s doff dend be has-st (if has-st st-off 0) (if has-st (fx+ st-off st-sz) 0)
                 ms cap 0 p0 nil))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; ELF note parser (deduplicated SHT_NOTE / PT_NOTE, lazy desc & hex)
-  ;; ---------------------------------------------------------------------------
 
   ;; Lazily slice raw descriptor bytes of note from ELF image s (uses cached desc when already materialized).
   (def elf-note-desc ((s str) (nt ElfNote)) -> str
@@ -837,9 +821,7 @@
         (parse-shdr-notes s shdrs be lim 0 na0)
         (parse-phdr-notes s phdrs be lim 0 na0))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Top-level strict and lenient ELF parsers
-  ;; ---------------------------------------------------------------------------
 
   ;; Strictly parse ELF64 symbol, relocation, dynamic, and note tables.
   (def- parse-elf64-strict ((s str) (eh ElfEhdr) (phdrs (vec ElfPhdr)) (shdrs (vec ElfShdr))
@@ -936,9 +918,7 @@
   (def elf-parse-lenient ((s str)) -> (r/Result (pair ElfFile (list str)) str)
     (elf-parse-lenient-opts s (w/binfmt-default-limits)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Query helpers: sections, notes, dynamic entries, and O(log N) symbol lookup
-  ;; ---------------------------------------------------------------------------
 
   ;; True when section header sh carries the SHF_COMPRESSED (0x800) flag bit.
   (def elf-section-compressed-p ((sh ElfShdr)) -> bool
@@ -1171,9 +1151,7 @@
   (def elf-lookup-addr-nearest ((elf ElfFile) (addr int)) -> (r/Option (pair ElfSym int))
     (elf-addr-index-lookup-nearest (elf-build-addr-index elf) addr))
 
-  ;; ---------------------------------------------------------------------------
   ;; Human-readable name helpers matching readelf vocabulary
-  ;; ---------------------------------------------------------------------------
 
   ;; Map ELF e_type integer to its canonical short name.
   (def elf-type-name ((typ i64)) -> str

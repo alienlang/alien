@@ -17,8 +17,7 @@
   ;; List of strings for paths, directory entries, and this module's own built fragments.
   (type StrList (list str))
 
-  ;; Command argv list. Its elements are nullable because callers routinely splice in a which/realpath result;
-  ;; valid-argv-p then refuses a nil (or NUL-bearing) element with a 127 result instead of running anything.
+  ;; Command argv list. Its elements are nullable because callers routinely splice in a which/realpath result; valid-argv-p then refuses a nil (or NUL-bearing) element with a 127 result instead of running anything.
   (type ArgvList (list (? str)))
 
   ;; Map of environment variable names to string values.
@@ -51,8 +50,7 @@
   ;; Timed subprocess execution result tuple carrying exit code, stdout, stderr, and elapsed ms.
   (type TimedResult (tuple i64 str str i64))
 
-  ;; Timed execution result tuple adding the optional GNU time max RSS in KiB. The RSS slot stays open (it is
-  ;; nil when no time binary ran), so call sites keep reading it exactly as they did before this module was typed.
+  ;; Timed execution result tuple adding the optional GNU time max RSS in KiB. The RSS slot stays open (it is nil when no time binary ran), so call sites keep reading it exactly as they did before this module was typed.
   (type (TimedRssResult r) (tuple i64 str str i64 r))
 
   ;; Submitted job spec #(id argv env-pairs cwd timeout-secs) over job-id type k and timeout type s.
@@ -88,15 +86,13 @@
   ;; Initial parallel worker dispatch tuple carrying remaining jobs, pending count, and active job map.
   (type (InitialDispatch k s) (tuple (list (IndexedJob k s)) i64 (ActiveJobs k s)))
 
-  ;; sys-stat/sys-lstat metadata list (size, mtime, mode, is-dir), or nil when the entry is absent. The probes
-  ;; below read the entry type out of the mode bits (`S_IFMT`), so every slot they touch is an integer.
+  ;; sys-stat/sys-lstat metadata list (size, mtime, mode, is-dir), or nil when the entry is absent. The probes below read the entry type out of the mode bits (`S_IFMT`), so every slot they touch is an integer.
   (type StatList (? (list i64)))
 
   ;; Cache of verified directory searchability (canonical-dir -> 1 searchable, 0 denied) for partial-mode ancestors.
   (type SearchCache (map str i64))
 
-  ;; Path walk outcome: #(tag canonical-path aux-list cache) with integer tags:
-  ;; 0 = ok, 1 = err, 2 = missing, 3 = prefix (aux-list = traversed symlinks or peeled tail).
+  ;; Path walk outcome: #(tag canonical-path aux-list cache) with integer tags: 0 = ok, 1 = err, 2 = missing, 3 = prefix (aux-list = traversed symlinks or peeled tail).
   (type WalkRes (tuple i64 (? str) StrList SearchCache))
 
   ;; Kernel chdir+pwd outcome: #(tag path peeled-count), tags: 0=ok, 1=err, 3=prefix, 4=notdir-leaf, 5=notdir, 6=fallback.
@@ -105,21 +101,17 @@
   ;; Guard-list build outcome: #(tag guards cache) with tag 0 = ok or 1 = err (inaccessible protected root).
   (type GuardBuildRes (tuple i64 StrList SearchCache))
 
-  ;; -------------------------------------------------------------------------
   ;; Internal string, validation, and encoding helpers (pure, zero external imports)
-  ;; -------------------------------------------------------------------------
 
   ;; Check whether a byte is ASCII whitespace (space, tab, LF, VT, FF, CR).
   (def- ws-byte-p ((c i64)) -> bool
     (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
 
-  ;; Render a scalar as a string (identity on strings, zero copy) so the gradually typed mode, timeout, and
-  ;; pin-cpu arguments can reach the concrete validators below: strict typing has no int-or-string union.
+  ;; Render a scalar as a string (identity on strings, zero copy) so the gradually typed mode, timeout, and pin-cpu arguments can reach the concrete validators below: strict typing has no int-or-string union.
   (def- (as-str a) ((v a)) -> str
     (str v))
 
-  ;; Read one argv or shell-option element as a string. Every call site runs after valid-argv-p, or on a list
-  ;; this module built itself, so the nil case is unreachable and only keeps the nullable element type honest.
+  ;; Read one argv or shell-option element as a string. Every call site runs after valid-argv-p, or on a list this module built itself, so the nil case is unreachable and only keeps the nullable element type honest.
   (def- argv-str ((v (? str))) -> str
     (if (stringp v) v ""))
 
@@ -214,8 +206,7 @@
              (fx< (string-find s ".." 0) 0)))
       nil))
 
-  ;; Strip exactly one trailing LF (the line terminator of pwd/readlink/mktemp output), keeping a CR that is part
-  ;; of the path itself so "dir\r" never collapses to a sibling "dir".
+  ;; Strip exactly one trailing LF (the line terminator of pwd/readlink/mktemp output), keeping a CR that is part of the path itself so "dir\r" never collapses to a sibling "dir".
   (def- chomp-nl ((s str)) -> str
     (let ((n (len s)))
       (if (and (fx> n 0) (fx= (at s (fx- n 1)) 10))
@@ -248,8 +239,7 @@
       ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (all-digits-loop s (fx+ i 1) n))
       (t nil)))
 
-  ;; Parse a bounded decimal digit string into a fixnum, rejecting signs, non-digits, and values whose digit
-  ;; count exceeds max-digits, so an arbitrary-precision literal never reaches the fixnum parser.
+  ;; Parse a bounded decimal digit string into a fixnum, rejecting signs, non-digits, and values whose digit count exceeds max-digits, so an arbitrary-precision literal never reaches the fixnum parser.
   (def- small-decimal ((s str) (max-digits i64)) -> (? i64)
     (let ((n (len s)))
       (if (and (fx> n 0) (fx<= n max-digits) (all-digits-loop s 0 n))
@@ -354,17 +344,13 @@
          (if (valid-chmod-str-p s) s nil)))
       (t nil)))
 
-  ;; Combined POSIX shell trust & tool-discovery validator with pinned PATH: resets IFS/globbing/shadow functions,
-  ;; verifies ownership, non-world/non-UPG group-writability, ancestors, symlink chains (<=40 hops), $HOME dirs, and PATH.
+  ;; Combined POSIX shell trust & tool-discovery validator with pinned PATH: resets IFS/globbing/shadow functions, verifies ownership, non-world/non-UPG group-writability, ancestors, symlink chains (<=40 hops), $HOME dirs, and PATH.
   (def- safe-chk-sh () -> str
     "IFS=' \t\n';set -f;unset -f '[' test true ls id getent readlink printf 2>/dev/null;P=/usr/bin:/bin;ls_l(){ PATH=$P ls -ldL -- \"$1\" 2>/dev/null;};rl(){ PATH=$P readlink \"$@\" 2>/dev/null;};upg_ok(){ u=$(PATH=$P id -un 2>/dev/null)||return 1;[ \"$1\" = \"$u\" ]||return 1;e=$(PATH=$P getent group \"$1\" 2>/dev/null)||return 1;e=${e##*:};[ -z \"$e\" ]||[ \"$e\" = \"$u\" ];};no_uw(){ m=$(ls_l \"$1\")||return 1;case \"$m\" in ????????w*)return 1;;?????w*)set -- \"$1\" $m;upg_ok \"$5\"||return 1;;esac;};chk(){ [ -O \"$1\" ]&&no_uw \"$1\";};anc_ok(){ d=$1;while :;do m=$(ls_l \"$d\")||return 1;case \"$m\" in ????????w[tT]*);;????????w*)return 1;;?????w*)set -- \"$d\" $m;upg_ok \"$5\"||return 1;d=$1;;esac;[ \"$d\" = / ]&&return 0;d=${d%/*};d=${d:-/};done;};uh(){ case \"${HOME-}\" in /*);;*)return 1;;esac;h=${HOME-};while [ \"${#h}\" -gt 1 ];do case \"$h\" in */)h=${h%/};;*)break;;esac;done;[ \"$h\" != / ]||return 1;case \"$1\" in \"$h\"|\"$h\"/*)return 0;;esac;rh=$(rl -f -- \"$h\"||:);rp=$(rl -f -- \"$1\"||:);[ -n \"$rh\" ]&&[ \"$rh\" != / ]&&[ -n \"$rp\" ]&&case \"$rp\" in \"$rh\"|\"$rh\"/*)return 0;;esac;return 1;};co(){ _p=$1;_h=0;while :;do case \"$_p\" in /*);;*)return 1;;esac;_c=/;_r=${_p#/};while [ -n \"$_r\" ];do _s=${_r%%/*};[ \"$_s\" = \"$_r\" ]&&_r=||_r=${_r#*/};anc_ok \"$_c\"||return 1;case \"$_s\" in ''|.)continue;;..)[ \"$_c\" != / ]&&{ _c=${_c%/*};_c=${_c:-/};};continue;;esac;[ \"$_c\" = / ]&&_x=/$_s||_x=$_c/$_s;if [ -L \"$_x\" ];then no_uw \"$_c\"||return 1;uh \"$_c\"&&{ chk \"$_c\"||return 1;};_h=$((_h+1));[ \"$_h\" -le 40 ]||return 1;_t=$(rl -- \"$_x\")||return 1;[ -n \"$_t\" ]||return 1;case \"$_t\" in /*)_p=$_t;;*)[ \"$_c\" = / ]&&_p=/$_t||_p=$_c/$_t;;esac;[ -n \"$_r\" ]&&_p=$_p/$_r;continue 2;fi;_c=$_x;done;return 0;done;};ok2(){ hd=${1%/*};hd=${hd:-/};no_uw \"$hd\"&&no_uw \"$1\"&&anc_ok \"$hd\"||return 1;uh \"$1\"&&{ chk \"$hd\"&&chk \"$1\"||return 1;};return 0;};chk_hit(){ [ -f \"$1\" ]&&[ -x \"$1\" ]&&co \"$1\"&&ok2 \"$1\"||return 1;rp=$(rl -f -- \"$1\")||return 1;[ -n \"$rp\" ]&&ok2 \"$rp\";};ph()( _n='\n';_i=$IFS;IFS=:;set -f;for _d in ${PATH-};do IFS=$_i;case \"$_d\" in /*);;*)continue;;esac;case \"$_d\" in *\"$_n\"*)continue;;esac;case \"$_d/\" in */./*|*/../*)continue;;esac;while [ \"${#_d}\" -gt 1 ];do case \"$_d\" in */)_d=${_d%/};;*)break;;esac;done;[ \"$_d\" = / ]&&_p=/$1||_p=$_d/$1;[ -f \"$_p\" ]&&[ -x \"$_p\" ]&&chk_hit \"$_p\"&&{ printf %s \"$_p\";exit 0;};done;exit 1 );hh(){ case \"$1\" in ''|.|*/*|*..*)exit 1;;esac;nl='\n';case \"${HOME-}\" in /*)case \"${HOME-}\" in */..|*/../*|*\"$nl\"*);;*)for s in $2;do d=\"${HOME-}/$s\";p=\"$d/$1\";[ -f \"$p\" ]&&[ -x \"$p\" ]&&chk \"$d\"&&chk \"$p\"&&chk_hit \"$p\"&&{ printf %s \"$p\";exit 0;};done;;esac;;esac;[ \"$3\" = 1 ]&&ph \"$1\"&&exit 0;exit 1;}")
 
-  ;; -------------------------------------------------------------------------
   ;; Environment variables
-  ;; -------------------------------------------------------------------------
 
-  ;; Parses NUL-separated KEY=VALUE environment records into a HAMT map (the first occurrence of a key wins, as
-  ;; with libc getenv); records without '=' are ignored.
+  ;; Parses NUL-separated KEY=VALUE environment records into a HAMT map (the first occurrence of a key wins, as with libc getenv); records without '=' are ignored.
   (def- parse-environ-loop ((buf str) (pos i64) (n i64) (acc EnvMap)) -> EnvMap
     (if (fx>= pos n)
       acc
@@ -377,8 +363,7 @@
                      acc)))
         (parse-environ-loop buf (fx+ end 1) n acc2))))
 
-  ;; Returns the real process environment as a map from the NUL-separated output of /usr/bin/env -0, exec'd directly
-  ;; (no shell), so shell variables such as SHLVL, RANDOM, PWD or IFS never leak in and nothing is expanded.
+  ;; Returns the real process environment as a map from the NUL-separated output of /usr/bin/env -0, exec'd directly (no shell), so shell variables such as SHLVL, RANDOM, PWD or IFS never leak in and nothing is expanded.
   (def- environ-map () -> EnvMap !exec
     (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
       (if (fx= (car ex) 0)
@@ -401,8 +386,7 @@
     (let ((ex (sys-exec (list "/usr/bin/printenv" name) "")))
       (if (fx= (car ex) 0) (chomp-nl (cadr ex)) nil)))
 
-  ;; Read an exported environment variable by name, returning its exact string value or nil if unset (names must
-  ;; match ^[A-Za-z_][A-Za-z0-9_]*$).
+  ;; Read an exported environment variable by name, returning its exact string value or nil if unset (names must match ^[A-Za-z_][A-Za-z0-9_]*$).
   (def getenv ((name (? str))) -> (? str) !exec
     (if (and (stringp name) (valid-env-name-p name))
       (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
@@ -412,8 +396,7 @@
           (getenv-bsd name)))
       nil))
 
-  ;; Read an environment variable by name, returning fallback when the variable is unset (the result keeps the
-  ;; call site's own type, as before this module was typed).
+  ;; Read an environment variable by name, returning fallback when the variable is unset (the result keeps the call site's own type, as before this module was typed).
   (def (getenv-or a b) ((name (? str)) (fallback a)) -> b !exec
     (let ((v (getenv name)))
       (if (null v) (gradual fallback) (gradual v))))
@@ -440,15 +423,12 @@
         (getenv-many-bsd names (make-map))
         (select-env-names names env (make-map)))))
 
-  ;; -------------------------------------------------------------------------
   ;; Paths & Filesystem
-  ;; -------------------------------------------------------------------------
   ;; The plain !fs-ro probes (exists-p, file-p, dir-p, exec-p, symlink-p, file-size), mkdir-p and rm-rf call sys-stat or
   ;; sys-lstat directly, so a symlink loop (ELOOP) or an unsearchable directory (EACCES) on the path raises; the !try
   ;; helpers (read-file-or, files-equal-p, write-atomic) catch those errors and fail closed instead.
 
-  ;; Return the directory component of path following POSIX dirname rules. Like basename and path-join it stays
-  ;; gradual in its input (callers hand these three raw, still untyped values) and reads a non-string as empty.
+  ;; Return the directory component of path following POSIX dirname rules. Like basename and path-join it stays gradual in its input (callers hand these three raw, still untyped values) and reads a non-string as empty.
   (def (dirname p) ((path p)) -> str
     (if (and (stringp path) (fx> (len path) 0))
       (let* ((s (as-str path))
@@ -596,8 +576,7 @@
   (def (file-size a) ((path (? str))) -> a !fs-ro
     (gradual (list-head-or (stat-if-valid path) nil)))
 
-  ;; Runs sys-stat under xa-try. sys-stat raises (instead of returning nil) on ELOOP from a symlink loop, EACCES from an
-  ;; unsearchable directory and other errnos, so the !try helpers below use this to fail closed with nil.
+  ;; Runs sys-stat under xa-try. sys-stat raises (instead of returning nil) on ELOOP from a symlink loop, EACCES from an unsearchable directory and other errnos, so the !try helpers below use this to fail closed with nil.
   (def- try-stat ((path str)) -> StatList (!fs-ro !try)
     (let ((r (xa-try (lambda () -> StatList (sys-stat path)))))
       (if (eq (at r 0) 'ok) (at r 1) nil)))
@@ -646,8 +625,7 @@
             (if (car r) (cdr r) nil))))
       nil))
 
-  ;; Read regular file path as a string, or return fallback if path is missing, non-regular (e.g. dir/FIFO), or unreadable
-  ;; (including a symlink loop or an unsearchable directory on the way).
+  ;; Read regular file path as a string, or return fallback if path is missing, non-regular (e.g. dir/FIFO), or unreadable (including a symlink loop or an unsearchable directory on the way).
   (def (read-file-or a b) ((path (? str)) (fallback a)) -> b (!fs-ro !try)
     (let ((txt (read-file-opt path)))
       (if (null txt) (gradual fallback) (gradual txt))))
@@ -661,8 +639,7 @@
          (if (and (not (null n)) (<= n 511)) n nil)))
       (t nil)))
 
-  ;; Refuses a symlink or directory destination or a missing parent, then picks an unused sibling temp name, returning
-  ;; it or nil. Its stat probes raise on ELOOP/EACCES, so write-atomic runs it under xa-try.
+  ;; Refuses a symlink or directory destination or a missing parent, then picks an unused sibling temp name, returning it or nil. Its stat probes raise on ELOOP/EACCES, so write-atomic runs it under xa-try.
   (def- atomic-tmp-path ((path str)) -> (? str) !fs-ro
     (if (or (symlink-p path) (dir-p path))
       nil
@@ -787,8 +764,7 @@
     (if (null segs) (cons cnt has-dd)
       (segs-info-loop (cdr segs) (fx+ cnt 1) (or has-dd (equal (car segs) "..")))))
 
-  ;; Verify directory searchability before descending (zero LispError on EACCES): 0000 fails closed, 0111 passes,
-  ;; partial modes check cached test -x via get-or without inline HAMT bloat.
+  ;; Verify directory searchability before descending (zero LispError on EACCES): 0000 fails closed, 0111 passes, partial modes check cached test -x via get-or without inline HAMT bloat.
   (def- dir-searchable-cached ((d str) (mode i64) (cache SearchCache)) -> (pair bool SearchCache) !exec
     (let ((xmask (fxand mode 73)))
       (cond
@@ -833,8 +809,7 @@
         ((fx= rc 3) (vec 5 nil 0))
         (t (vec 6 nil 0)))))
 
-  ;; Read HOME and TMPDIR via /usr/bin/env -0 (never /proc/self/environ, so chmod 111 non-dumpable binaries never
-  ;; raise File I/O error), falling back to printenv on BSD/macOS. Returns (home-opt . tmpdir-opt).
+  ;; Read HOME and TMPDIR via /usr/bin/env -0 (never /proc/self/environ, so chmod 111 non-dumpable binaries never raise File I/O error), falling back to printenv on BSD/macOS. Returns (home-opt . tmpdir-opt).
   (def- read-home-tmpdir-env () -> (pair (? str) (? str)) !exec
     (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
       (if (fx= (car ex) 0)
@@ -862,8 +837,7 @@
             (t (canon-walk-stk (if (null pstk) nil (cdr pstk)) rest (fx- hops 1) links cache rmode)))
           (collapse-missing-stk pstk (cons seg mstack) rest hops links cache fmode)))))
 
-  ;; Walk a kernel-verified prefix of n-ok segments in fmode 2 (collecting symlinks with 0 test -x forks),
-  ;; then walk the remaining tail from canonical ep in fmode 0 (full EACCES checks on unverified suffix).
+  ;; Walk a kernel-verified prefix of n-ok segments in fmode 2 (collecting symlinks with 0 test -x forks), then walk the remaining tail from canonical ep in fmode 0 (full EACCES checks on unverified suffix).
   (def- canon-prefix-need-links ((pstk StrList) (segs StrList) (n-ok i64) (ep str)
                                  (hops i64) (links StrList) (cache SearchCache)) -> WalkRes (!fs-ro !exec)
     (let ((pr (canon-walk-stk pstk (take-segs segs n-ok nil) hops links cache 2)))
@@ -879,8 +853,7 @@
       (if (not (car sc)) (vec 1 nil nil (cdr sc))
         (canon-walk-stk (cons cand pstk) rest hops links (cdr sc) fmode))))
 
-  ;; Delegate a path walk (cand="" for top-level >16-seg dispatch, or cand=partial-mode dir) to the O(D) kernel
-  ;; helper, caching cand on confirmed searchability and falling back cleanly on ambiguity.
+  ;; Delegate a path walk (cand="" for top-level >16-seg dispatch, or cand=partial-mode dir) to the O(D) kernel helper, caching cand on confirmed searchability and falling back cleanly on ambiguity.
   (def- walk-fast-delegate ((pstk StrList) (cand str) (mode i64) (rest StrList)
                             (hops i64) (links StrList) (cache SearchCache) (fmode i64)) -> WalkRes (!fs-ro !exec)
     (let* ((top (fx= (len cand) 0))
@@ -919,8 +892,7 @@
         (top (canon-walk-stk nil rest hops nil cache nfmode))
         (t (walk-dir-searchable pstk cand mode rest hops links cache nfmode)))))
 
-  ;; Unified segment-by-segment path walker with O(1) prefix stack pstk and EACCES/ENAMETOOLONG-safe descent.
-  ;; fmode: 0=links-std, 1=links-fast, 2=links-verified, 3=need-links-fast, 4=dir-std, 5=dir-fast.
+  ;; Unified segment-by-segment path walker with O(1) prefix stack pstk and EACCES/ENAMETOOLONG-safe descent. fmode: 0=links-std, 1=links-fast, 2=links-verified, 3=need-links-fast, 4=dir-std, 5=dir-fast.
   (def- canon-walk-stk ((pstk StrList) (segs StrList) (hops i64)
                         (links StrList) (cache SearchCache) (fmode i64)) -> WalkRes (!fs-ro !exec)
     (if (null segs)
@@ -961,8 +933,7 @@
                         (walk-fast-delegate pstk cand mode rest hops links cache fmode))
                        (t (walk-dir-searchable pstk cand mode rest hops links cache fmode)))))))))))))
 
-  ;; Canonicalize absolute path ra (mode: 1=links-no-collect, 3=links-collect, 5=existing-dir), using the O(D)
-  ;; 1-execve POSIX kernel fast path for deep paths (>16 segs) and shallow partial-mode chains.
+  ;; Canonicalize absolute path ra (mode: 1=links-no-collect, 3=links-collect, 5=existing-dir), using the O(D) 1-execve POSIX kernel fast path for deep paths (>16 segs) and shallow partial-mode chains.
   (def- canon-walk ((ra str) (hops i64) (cache SearchCache) (mode i64)) -> WalkRes (!fs-ro !exec)
     (let ((segs (split-path-segs ra 0 (len ra) nil)))
       (if (fx> (len segs) 16)
@@ -990,8 +961,7 @@
       ((null cw) nil)
       (t (path-join cw trimmed))))
 
-  ;; Protect raw's canonical path, lexical absolute fallback, and every symlink entry resolved along the way.
-  ;; Returns #(1 nil cache) if raw is inaccessible (EACCES/EPERM) or hits a symlink loop (ELOOP).
+  ;; Protect raw's canonical path, lexical absolute fallback, and every symlink entry resolved along the way. Returns #(1 nil cache) if raw is inaccessible (EACCES/EPERM) or hits a symlink loop (ELOOP).
   (def- guards-for ((raw (? str)) (cw (? str)) (acc StrList) (cache SearchCache)) -> GuardBuildRes (!fs-ro !exec)
     (if (and (stringp raw) (valid-nonempty-str-p raw))
       (let* ((trimmed (strip-trailing-slashes raw))
@@ -1062,8 +1032,7 @@
                     nil))))
              (t (not (protected-victim-p entry guards)))))))))
 
-  ;; Shared fail-closed preamble for rm-rf-allowed-p and safe-scratch-dir-p: returns non-nullable
-  ;; #(ok raw-abs guards cache) so callers avoid dynamic nullable-tuple indexing and stay cleanly dead-shakable.
+  ;; Shared fail-closed preamble for rm-rf-allowed-p and safe-scratch-dir-p: returns non-nullable #(ok raw-abs guards cache) so callers avoid dynamic nullable-tuple indexing and stay cleanly dead-shakable.
   (def- guard-prep-target ((path (? str))) -> (tuple bool str StrList SearchCache) (!fs-ro !exec)
     (let ((fail (vec nil "" nil (make-map))))
       (if (not (and (stringp path) (valid-nonempty-str-p path)))
@@ -1243,9 +1212,7 @@
             (left (error (cat "with-temp-dir: failed to remove temporary directory " tdir)))
             (t (at tr 1)))))))
 
-  ;; -------------------------------------------------------------------------
   ;; Host & Tool Discovery
-  ;; -------------------------------------------------------------------------
 
   ;; Probe a list of trusted system directories for an executable regular file matching name.
   (def- probe-sys-dirs ((name str) (dirs StrList)) -> (? str) !fs-ro
@@ -1264,16 +1231,14 @@
            (out (chomp-nl (cadr ex))))
       (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (byte out 0) 47)) out nil)))
 
-  ;; Strictly locate a tool in /usr/bin:/bin:/usr/local/bin or an owner/mode/ancestor-verified $HOME/.local/bin
-  ;; entry (its symlink target included), else nil.
+  ;; Strictly locate a tool in /usr/bin:/bin:/usr/local/bin or an owner/mode/ancestor-verified $HOME/.local/bin entry (its symlink target included), else nil.
   (def sys-which ((name (? str))) -> (? str) (!fs-ro !exec)
     (if (not (and (stringp name) (valid-bare-name-p name)))
       nil
       (let ((sys-hit (probe-sys-dirs name (list "/usr/bin" "/bin" "/usr/local/bin"))))
         (if (not (null sys-hit)) sys-hit (probe-safe-tool name ".local/bin" "0")))))
 
-  ;; Locate an executable tool across system dirs, safe $HOME tool dirs, and validated absolute PATH entries (empty,
-  ;; "." and relative entries never select a CWD binary), else nil.
+  ;; Locate an executable tool across system dirs, safe $HOME tool dirs, and validated absolute PATH entries (empty, "." and relative entries never select a CWD binary), else nil.
   (def which ((name (? str))) -> (? str) (!fs-ro !exec)
     (if (not (and (stringp name) (valid-bare-name-p name)))
       nil
@@ -1301,8 +1266,7 @@
   (def (find-lean a) () -> a (!fs-ro !exec)
     (gradual (probe-safe-tool "lean" ".local/lean4/bin .local/bin .elan/bin" "1")))
 
-  ;; Report whether path is an absolute executable file passing the checks sys-which, which and find-lean apply to
-  ;; their hits, so an explicitly named tool (such as a `--lean FILE` flag) cannot be one other users could replace.
+  ;; Report whether path is an absolute executable file passing the checks sys-which, which and find-lean apply to their hits, so an explicitly named tool (such as a `--lean FILE` flag) cannot be one other users could replace.
   (def safe-exe-p ((path (? str))) -> bool (!fs-ro !exec)
     (and (stringp path) (valid-nonempty-str-p path) (fx= (byte path 0) 47)
          (fx= (car (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c"
@@ -1310,8 +1274,7 @@
                              ""))
               0)))
 
-  ;; Return "/usr/bin/time" if GNU time is present and supports `-q -f "%M"`, else nil; the probe runs a resolved
-  ;; absolute true (time itself would search $PATH, where an empty entry selects ./true).
+  ;; Return "/usr/bin/time" if GNU time is present and supports `-q -f "%M"`, else nil; the probe runs a resolved absolute true (time itself would search $PATH, where an empty entry selects ./true).
   (def find-gnu-time () -> (? str) (!fs-ro !exec)
     (let ((true-bin (resolve-exe "true")))
       (if (and (not (null true-bin)) (file-p "/usr/bin/time") (exec-p "/usr/bin/time"))
@@ -1341,9 +1304,7 @@
           ((fx> n 1048576) (error "sh/rand-hex: n-bytes exceeds maximum"))
           (t (rand-hex-loop n nil))))))
 
-  ;; -------------------------------------------------------------------------
   ;; Process Execution & Native OS-Thread Worker Pool
-  ;; -------------------------------------------------------------------------
 
   ;; Convert negative signal exit codes from sys-exec into POSIX 128+sig status codes.
   (def norm-rc ((rc i64)) -> i64
@@ -1363,8 +1324,7 @@
   (def- resolve-bare-sh () -> str
     "IFS=' \t\n'; set -f; unset -f '[' test printf 2>/dev/null; p=\"$1\"; mode=\"$2\"; ep=\"$3\"; case \"$p\" in ''|.|..|*/*) exit 127;; esac; for d in /usr/bin /bin /usr/local/bin; do if [ -f \"$d/$p\" ] && [ -x \"$d/$p\" ]; then printf '%s\\n' \"$d/$p\"; exit 0; fi; done; if [ \"$mode\" = u ]; then exit 127; fi; if [ \"$mode\" = s ]; then sp=\"$ep\"; else sp=\"${PATH-}\"; fi; IFS=:; for d in $sp; do case \"$d\" in /*) ;; *) continue;; esac; case \"$d/\" in */./*|*/../*) continue;; esac; while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; if [ \"$d\" = / ]; then cand=\"/$p\"; else cand=\"$d/$p\"; fi; if [ -f \"$cand\" ] && [ -x \"$cand\" ]; then printf '%s\\n' \"$cand\"; exit 0; fi; done; exit 127")
 
-  ;; Scans validated env-pairs for the effective override of target with build-env-args precedence (pairs apply in
-  ;; order, so the last pair naming target wins), returning #("s" val), #("u" ""), or #("i" "") for inherit.
+  ;; Scans validated env-pairs for the effective override of target with build-env-args precedence (pairs apply in order, so the last pair naming target wins), returning #("s" val), #("u" ""), or #("i" "") for inherit.
   (def- find-env-override ((pairs (? EnvPairs)) (target str) (seen-unset bool) (last-set LastSet)) -> EnvOverride
     (if (null pairs)
       (cond
@@ -1380,8 +1340,7 @@
             (find-env-override (cdr pairs) target nil (cons t v)))
           (find-env-override (cdr pairs) target seen-unset last-set)))))
 
-  ;; Reads the parent process's exported IFS, SHELLOPTS, and BASHOPTS via /usr/bin/env -0, returning
-  ;; #(ifs-mode ifs-val sh-opts-sets) so wrapper shells can strip SHELLOPTS/BASHOPTS while preserving child env.
+  ;; Reads the parent process's exported IFS, SHELLOPTS, and BASHOPTS via /usr/bin/env -0, returning #(ifs-mode ifs-val sh-opts-sets) so wrapper shells can strip SHELLOPTS/BASHOPTS while preserving child env.
   (def- read-parent-sh-env () -> ParentShEnv !exec
     (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
       (if (not (fx= (car ex) 0))
@@ -1406,8 +1365,7 @@
           (filter-inherited-sh-opts env-pairs (cdr opts) (cons kv acc))
           (filter-inherited-sh-opts env-pairs (cdr opts) acc)))))
 
-  ;; Applies environment changes without a shell. GNU env treats any argv[0] containing '=' as an assignment,
-  ;; even after '--'; coreutils nice -n 0 runs the explicit path without changing its niceness or environment.
+  ;; Applies environment changes without a shell. GNU env treats any argv[0] containing '=' as an assignment, even after '--'; coreutils nice -n 0 runs the explicit path without changing its niceness or environment.
   (def- env-command-argv ((unsets ArgvList) (sets ArgvList) (argv ArgvList)) -> ArgvList
     (if (and (null unsets) (null sets))
       argv
@@ -1417,8 +1375,7 @@
                         argv)))
         (cons "/usr/bin/env" (append unsets (cons "--" (append sets command)))))))
 
-  ;; Resolves a bare argv[0] (no '/') into an absolute executable path using system dirs then effective absolute PATH
-  ;; entries, returning #(t resolved-argv "") or #(nil nil err-msg); explicit paths pass through unchanged.
+  ;; Resolves a bare argv[0] (no '/') into an absolute executable path using system dirs then effective absolute PATH entries, returning #(t resolved-argv "") or #(nil nil err-msg); explicit paths pass through unchanged.
   (def- resolve-bare-argv ((env-pairs (? EnvPairs)) (argv ArgvList)) -> ResolvedArgv !exec
     (let ((argv0 (argv-str (car argv))))
       (if (fx>= (bytes-find-byte argv0 0 47) 0)
@@ -1446,8 +1403,7 @@
          (let ((ex (sys-exec argv in-s)))
            (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex)))))))
 
-  ;; Maps each environment name to the index of its last entry in env-pairs (malformed entries are skipped here and
-  ;; rejected by build-env-args), so a later pair for the same name supersedes every earlier set or unset.
+  ;; Maps each environment name to the index of its last entry in env-pairs (malformed entries are skipped here and rejected by build-env-args), so a later pair for the same name supersedes every earlier set or unset.
   (def- env-last-index ((pairs (? EnvPairs)) (i i64) (acc (map str i64))) -> (map str i64)
     (if (not (pairp pairs))
       acc
@@ -1539,8 +1495,7 @@
            (vec 127 "" (at built 3))
            (exec-with-built ep built nil nil nil argv stdin))))))
 
-  ;; Execute argv inside working directory dir with optional env-pairs; bare argv[0] is resolved beforehand (system
-  ;; dirs, then effective absolute PATH entries; never dir/CWD) and IFS/SHELLOPTS/exported vars are preserved.
+  ;; Execute argv inside working directory dir with optional env-pairs; bare argv[0] is resolved beforehand (system dirs, then effective absolute PATH entries; never dir/CWD) and IFS/SHELLOPTS/exported vars are preserved.
   (def (exec-in-dir e) ((dir (? str)) (env-pairs e) (argv ArgvList) (stdin (? str))) -> ExecResult !exec
     (cond
       ((not (and (stringp dir) (valid-nonempty-str-p dir)))
@@ -1672,8 +1627,7 @@
                                 (parse-nonneg-int txt)))))
                (vec (at res 0) (at res 1) (at res 2) dt (gradual rss-kb)))))))))
 
-  ;; Execute argv under a virtual memory cap `ulimit -v <kb>` via positional-parameter `/bin/sh` while stripping
-  ;; SHELLOPTS/BASHOPTS from the wrapper shell, preserving inherited IFS/SHELLOPTS/vars, and resolving bare argv[0].
+  ;; Execute argv under a virtual memory cap `ulimit -v <kb>` via positional-parameter `/bin/sh` while stripping SHELLOPTS/BASHOPTS from the wrapper shell, preserving inherited IFS/SHELLOPTS/vars, and resolving bare argv[0].
   (def (exec-ulimit-v a) ((kb a) (argv ArgvList) (stdin (? str))) -> ExecResult !exec
     (let ((kb-s (norm-pos-str kb)))
       (cond
@@ -1690,8 +1644,7 @@
                (exec-cmd (sh-wrap-argv "unset -f ulimit 2>/dev/null; ulimit -v \"$3\"" kb-s inner (at pe 0) (at pe 1))
                          stdin))))))))
 
-  ;; Execute one indexed parallel job spec #(idx id argv env-pairs cwd timeout-secs) inside a worker thread, resolving
-  ;; bare argv[0] cleanly, preserving IFS/SHELLOPTS, and failing closed when a timeout is requested but unavailable.
+  ;; Execute one indexed parallel job spec #(idx id argv env-pairs cwd timeout-secs) inside a worker thread, resolving bare argv[0] cleanly, preserving IFS/SHELLOPTS, and failing closed when a timeout is requested but unavailable.
   (def- (run-one-spec k s) ((item (IndexedJob k s))) -> (ParallelResult k) (!io !fs-ro !exec)
     (let* ((id (at item 1))
            (argv (at item 2))

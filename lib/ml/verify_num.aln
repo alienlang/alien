@@ -17,9 +17,7 @@
           grad-scaler-clamp grad-scaler-grow
           grad-scaler-backoff grad-scaler-sim-steps)
 
-  ;; ---------------------------------------------------------------------------
   ;; IEEE-754 binary16 (f16) 16-bit field extraction, packing, and roundtrip
-  ;; ---------------------------------------------------------------------------
 
   ;; Extract the 1-bit sign field from an unsigned 16-bit IEEE-754 f16 encoding.
   (def f16-sign ((bits i64)) -> i64
@@ -55,9 +53,7 @@
           (* (mod (/ bits 1024) 32) 1024))
        (mod bits 1024)))
 
-  ;; ---------------------------------------------------------------------------
   ;; IEEE-754 bfloat16 (bf16) 16-bit field extraction, packing, and roundtrip
-  ;; ---------------------------------------------------------------------------
 
   ;; Extract the 1-bit sign field from an unsigned 16-bit bfloat16 encoding.
   (def bf16-sign ((bits i64)) -> i64
@@ -93,9 +89,7 @@
           (* (mod (/ bits 128) 256) 128))
        (mod bits 128)))
 
-  ;; ---------------------------------------------------------------------------
   ;; IEEE-754 binary32 (f32) 32-bit field extraction, packing, and roundtrip
-  ;; ---------------------------------------------------------------------------
 
   ;; Extract the 1-bit sign field from an unsigned 32-bit IEEE-754 f32 encoding.
   (def f32-sign ((bits i64)) -> i64
@@ -131,9 +125,7 @@
           (* (mod (/ bits 8388608) 256) 8388608))
        (mod bits 8388608)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Little-endian byte packing/unpacking for u16, u32, and u64 limb pairs
-  ;; ---------------------------------------------------------------------------
 
   ;; Extract little-endian byte 0 (least significant byte) in [0, 255] from a u16 value.
   (def u16-byte0 ((u i64)) -> i64
@@ -258,9 +250,7 @@
     (let ((s (+ (+ hi-a hi-b) carry)))
       (if (>= s 4294967296) (- s 4294967296) s)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Philox-4x32-10 u32 wrapping arithmetic, counter increment, and round termination
-  ;; ---------------------------------------------------------------------------
 
   ;; Add two u32 words modulo 2^32, proving exact unsigned 32-bit wrap bounds [0, 2^32 - 1].
   (def philox-u32-add-wrap ((a i64) (b i64)) -> i64
@@ -303,9 +293,7 @@
              (nk (if (>= s 4294967296) (- s 4294967296) s)))
         (philox-rounds-advance nk (- rem 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; GradScaler integer scale clamping, growth, backoff, and step termination
-  ;; ---------------------------------------------------------------------------
 
   ;; Clamp a GradScaler scale value into [lo, hi] whenever lo <= hi.
   (def grad-scaler-clamp ((s i64) (lo i64) (hi i64)) -> i64

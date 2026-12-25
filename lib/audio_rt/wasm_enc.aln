@@ -55,8 +55,7 @@
     WasmData make-wasmdata wasmdata-offset wasmdata-bytes
     encode-module)
 
-  ;; Value type bytes (WebAssembly Core 2.0 + SIMD128).
-  ;; Empty block result type (0x40).
+  ;; Value type bytes (WebAssembly Core 2.0 + SIMD128). Empty block result type (0x40).
   (def WT-VOID () -> i64 64)
   ;; 32-bit integer value type (0x7F).
   (def WT-I32 () -> i64 127)
@@ -69,8 +68,7 @@
   ;; 128-bit SIMD vector value type (0x7B).
   (def WT-V128 () -> i64 123)
 
-  ;; Standard WebAssembly section IDs used by audio_rt modules.
-  ;; Type section ID (1).
+  ;; Standard WebAssembly section IDs used by audio_rt modules. Type section ID (1).
   (def SEC-TYPE () -> i64 1)
   ;; Function section ID (3).
   (def SEC-FUNC () -> i64 3)
@@ -416,12 +414,10 @@
   ;; WebAssembly SIMD128 sub-opcode `f64x2_pmax` (0xFD 0xF7).
   (def SIMD-F64X2-PMAX () -> i64 247)
 
-  ;; Module descriptors.
-  ;; Function signature: parameter value types and result value types.
+  ;; Module descriptors. Function signature: parameter value types and result value types.
   (struct WasmType (params (list i64)) (results (list i64)))
 
-  ;; Function definition: index into the Type section, non-parameter local types, and encoded instruction body
-  ;; (excluding the trailing `end` byte, which `encode-module` appends).
+  ;; Function definition: index into the Type section, non-parameter local types, and encoded instruction body (excluding the trailing `end` byte, which `encode-module` appends).
   (struct WasmFunc (type-idx i64) (locals (list i64)) (body str))
 
   ;; Export entry: UTF-8 name, descriptor kind (`EXP-FUNC` or `EXP-MEM`), and index.

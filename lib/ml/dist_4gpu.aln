@@ -31,9 +31,7 @@
           hybrid-mlp-shard! hybrid-mlp-step!
           pp-stage-keys pp-stage-fwd pp-1f1b-schedule pp-schedule-comm-trace pp-1f1b-step!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Wire RPC helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates a positive per-RPC request id from the monotonic clock (as ml.runtime does).
   (def- d4-req-id () -> i64 !io
@@ -231,9 +229,7 @@
     (let ((r (d4-rpc sess (cat "DIST_PG_INFO " (str pg-id)))))
       (if (eq (car r) 'err) r (cons 'ok (parse-kv (s/split-ws (cdr r)) (map))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tensor-level P2P and all-to-all
-  ;; ---------------------------------------------------------------------------
 
   ;; A full, contiguous, offset-0 constant runtime tensor can be sent without a copy.
   (def- full-rt-p ((x ten/Tensor)) -> bool
@@ -293,8 +289,7 @@
           r
           (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dtype shape) (fx+ seq 1)))))))
 
-  ;; Grouped exchange: send x to send-peer (or -1) while receiving dtype/shape from recv-peer (or -1).
-  ;; Returns (ok . (received-tensor-or-nil . next-seq)); both sides progress inside one NCCL group.
+  ;; Grouped exchange: send x to send-peer (or -1) while receiving dtype/shape from recv-peer (or -1). Returns (ok . (received-tensor-or-nil . next-seq)); both sides progress inside one NCCL group.
   (def p2p-sendrecv! ((pg dist/DistGroup) (seq i64) (x (? ten/Tensor)) (send-peer i64)
                       (recv-peer i64) (dtype sym) (shape (list i64))) -> (pair sym any) (!io !fs !net !try)
     (if (and (fx>= recv-peer 0) (not (shape-nonneg-p shape)))
@@ -320,9 +315,7 @@
       (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) (ten/tensor-dtype x) (ten/tensor-shape x))
                                       (fx+ seq 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2D TP x DP mesh
-  ;; ---------------------------------------------------------------------------
 
   ;; World group plus its tensor-parallel (inner, adjacent ranks) and data-parallel (outer) subgroups.
   (struct Mesh2D
@@ -369,8 +362,7 @@
                                            (dist/make-distgroup sess dp-pg-id (nth 1 dv) (nth 2 dv) "nccl")
                                            tp-size (fx/ w tp-size))))))))))))
 
-  ;; Builds the 2D mesh with one DIST_INIT bootstrap per subgroup (works for tcp and nccl backends).
-  ;; TP group c listens on base-port + c, DP group c on base-port + (W / tp-size) + c.
+  ;; Builds the 2D mesh with one DIST_INIT bootstrap per subgroup (works for tcp and nccl backends). TP group c listens on base-port + c, DP group c on base-port + (W / tp-size) + c.
   (def mesh2d-init-tcp! ((world dist/DistGroup) (tp-size i64) (tp-pg-id i64) (dp-pg-id i64)
                          (host str) (base-port i64) (token str) (timeout-ms i64)) -> (pair sym any) (!io !fs !net !try)
     (let* ((w (dist/distgroup-world-size world))
@@ -397,12 +389,9 @@
            (b (dist/dist-destroy! (mesh2d-dp m))))
       (cond ((eq (car a) 'err) a) ((eq (car b) 'err) b) (t (cons 'ok t)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Hybrid 2D TP x DP MLP training (y = silu(x W1^T + b1) W2^T + b2, MSE loss)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Uploads this rank's TP shards of a 2-layer MLP: column-parallel W1/b1, row-parallel W2, replicated b2.
-  ;; Daemon-resident inputs are copied, so the returned map never aliases the caller's buffers.
+  ;; Uploads this rank's TP shards of a 2-layer MLP: column-parallel W1/b1, row-parallel W2, replicated b2. Daemon-resident inputs are copied, so the returned map never aliases the caller's buffers.
   (def hybrid-mlp-shard! ((m Mesh2D) (w1 ten/Tensor) (b1 ten/Tensor) (w2 ten/Tensor) (b2 ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
     (let* ((tp (mesh2d-tp m))
            (sess (dist/distgroup-sess tp)))
@@ -453,8 +442,7 @@
         (if (eq (car r) 'err) r (cons 'ok (car (cdr r)))))
       (ex/ml-upload-tensor! sess (ten/t-contiguous x))))
 
-  ;; Uploads (or, for daemon inputs, copies) parallel key/tensor lists into a map of fresh owned runtime
-  ;; buffers, freeing partial results on failure. The training step frees these maps every generation.
+  ;; Uploads (or, for daemon inputs, copies) parallel key/tensor lists into a map of fresh owned runtime buffers, freeing partial results on failure. The training step frees these maps every generation.
   (def- upload-map! ((sess rt/RtSession) (ks (list str)) (vs (list any)) (acc any)) -> (pair sym any) (!io !fs !net !try)
     (if (null ks)
       (cons 'ok acc)
@@ -576,9 +564,7 @@
                                       (cons 'ok (list (f64/ (cdr gl) (f64 global-elems))
                                                       (car (cdr up)) (cdr (cdr up)) seq4))))))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1F1B pipeline parallelism (Mini-GPT, one contiguous block range per stage)
-  ;; ---------------------------------------------------------------------------
 
   ;; Parameter keys owned by stage of n-stages (stage 0 adds tok_emb, the last adds ln_f/lm_head).
   (def pp-stage-keys ((cfg nn/MiniGptCfg) (stage i64) (n-stages i64)) -> (list str)
@@ -619,8 +605,7 @@
   (def- rep-actions ((xs (list sym)) (n i64) (acc (list sym))) -> (list sym)
     (if (fx<= n 0) acc (rep-actions xs (fx- n 1) (append xs acc))))
 
-  ;; Pure 1F1B (PipeDream-flush) action list for stage s of n-stages with m microbatches:
-  ;; warmup forwards, steady one-forward-one-backward with combined grouped exchanges, cooldown backwards.
+  ;; Pure 1F1B (PipeDream-flush) action list for stage s of n-stages with m microbatches: warmup forwards, steady one-forward-one-backward with combined grouped exchanges, cooldown backwards.
   (def pp-1f1b-schedule ((s i64) (n-stages i64) (m i64)) -> (list sym)
     (let* ((w0 (fx- (fx- n-stages s) 1))
            (warm (if (fx< w0 m) w0 m))

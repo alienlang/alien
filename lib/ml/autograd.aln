@@ -724,8 +724,7 @@
       (at cpool slot)
       (ten/tensor-full '() dt val)))
 
-  ;; Module-private VJP macros capture cpool, dt0, dt, sh, coll-p, active, grads, out,
-  ;; inputs and dout by name. Keep those bindings at the VJP expansion sites.
+  ;; Module-private VJP macros capture cpool, dt0, dt, sh, coll-p, active, grads, out, inputs and dout by name. Keep those bindings at the VJP expansion sites.
 
   ;; Emit a cpool-cached dt scalar (zero, one, half or neg-half in slots 0-3) broadcast to shape sh.
   (defmacro pool-scalar (name sh)
@@ -833,8 +832,7 @@
   (def- layer-norm-project ((v ten/Tensor) (xh ten/Tensor) (mean-v-xh ten/Tensor)) -> ten/Tensor
     (ops/t-sub (ops/t-sub v (ops/t-mean v -1 t)) (ops/t-mul xh mean-v-xh)))
 
-  ;; Differentiates the packed [dx, dw, optional db] kernel using only differentiable ops.
-  ;; Keep the first-order VJP fused; build these widened expressions only for higher orders.
+  ;; Differentiates the packed [dx, dw, optional db] kernel using only differentiable ops. Keep the first-order VJP fused; build these widened expressions only for higher orders.
   (def- layer-norm-bwd-vjp ((inputs (list ten/Tensor)) (attrs any) (dout ten/Tensor)
                             (active any) (coll-p bool) (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
     (let* ((dy (car inputs))
@@ -899,8 +897,7 @@
           (if (and (fx= (ten/tensor-rank w) 2) (not (fx= n0 n1))) w nil))
         nil)))
 
-  ;; Accumulates the activation cotangent din = dout @ op(rhs) into grads[a], attaching a GEMM_EPI
-  ;; residual hint on f32 accumulation adds so multi-consumer projections (Q/K/V, gate/up) fuse cleanly.
+  ;; Accumulates the activation cotangent din = dout @ op(rhs) into grads[a], attaching a GEMM_EPI residual hint on f32 accumulation adds so multi-consumer projections (Q/K/V, gate/up) fuse cleanly.
   (def- accum-matmul-2d-a ((grads (!map any ten/Tensor)) (coll-p bool) (a ten/Tensor)
                            (dout ten/Tensor) (b ten/Tensor) (w (? ten/Tensor))) -> (!map any ten/Tensor)
     (let* ((din (ops/t-matmul dout (if (null w) (ten/t-transpose b -2 -1) w)))
@@ -1486,8 +1483,7 @@
       ((and (eq verb 'layernorm-fwd) (fx= idx 0)) (list 'layernorm-bwd-dx (list dout (car ins) (cadr ins)) args))
       (t nil)))
 
-  ;; Annotates the complete local cotangent g of hint input x with its fused backward verb when the
-  ;; kernel's output layout (x's dtype and shape, contiguous) matches; otherwise returns g unchanged.
+  ;; Annotates the complete local cotangent g of hint input x with its fused backward verb when the kernel's output layout (x's dtype and shape, contiguous) matches; otherwise returns g unchanged.
   (def- fused-annotate ((verb sym) (idx i64) (x ten/Tensor) (g ten/Tensor) (cur ten/Tensor) (dout ten/Tensor)
                         (ins (list (? ten/Tensor))) (args (list any))) -> ten/Tensor
     (let ((spec (fused-bwd-spec verb idx cur dout ins args))
@@ -1548,8 +1544,7 @@
 
   ;; Phase 3: Reverse cotangent accumulation
 
-  ;; Walks active reverse topological order to accumulate cotangents into active nodes. With fuse
-  ;; set, fused composites take fused-vjp-plan; the local interior walk passes nil (primitive VJPs only).
+  ;; Walks active reverse topological order to accumulate cotangents into active nodes. With fuse set, fused composites take fused-vjp-plan; the local interior walk passes nil (primitive VJPs only).
   (def- (backward-loop !e) ((topo-rev (list ten/Tensor)) (active any) (coll-p bool)
                             (dt0 sym) (cpool (? vec)) (fuse bool) (domain (DomainVjp !e))
                             (grads (!map any ten/Tensor))) -> (!map any ten/Tensor) !e
@@ -1829,8 +1824,7 @@
       (t
        (if seed seed (ten/tensor-ones (ten/tensor-shape loss) (ten/tensor-dtype loss))))))
 
-  ;; Stamps the leaves of a hashed PyTree plan pr = (trace-tag . plan), runs loss-fn and the backward pass,
-  ;; and returns (loss . grad-tree) shaped like the params.
+  ;; Stamps the leaves of a hashed PyTree plan pr = (trace-tag . plan), runs loss-fn and the backward pass, and returns (loss . grad-tree) shaped like the params.
   (def- (reverse-via-plan !e) ((loss-fn (fn (any) ten/Tensor !e)) (pr (pair Id120 any)) (h-leaf-pfx Id120)
                                 (seed (? ten/Tensor)) (domain (DomainVjp !e))) -> (pair ten/Tensor any) !e
     (let* ((trace-tag (car pr))

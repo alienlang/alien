@@ -43,8 +43,7 @@
           hstu-train-plan-compile-for! hstu-train-plan-compile!
           hstu-plan-run! hstu-plan-free!)
 
-  ;; HSTU config: dt ('bf16/'f16), shape [b, h, l, d], causal flag, jagged seq_lens flag,
-  ;; rab-mode ('none/'shared/'per-head), qk scale, and pointwise SiLU output multiplier alpha.
+  ;; HSTU config: dt ('bf16/'f16), shape [b, h, l, d], causal flag, jagged seq_lens flag, rab-mode ('none/'shared/'per-head), qk scale, and pointwise SiLU output multiplier alpha.
   (struct HstuCfg
     (dt sym) (b i64) (h i64) (l i64) (d i64)
     (causal bool) (has-seqlens bool) (rab-mode sym) (scale f64) (alpha f64))
@@ -129,9 +128,7 @@
   (def- chk-align ((ptrs (list (pair str i64)))) -> (list str)
     (u/extra-lines (u/align-chks ptrs "%rd38" "%p29") "%p28" "%p29"))
 
-  ;; Shared launch guards.
-  ;; Expects u32 params: %r10=B, %r11=H, %r12=L, %r13=causal(0..1), %r14=has_seqlens(0..1),
-  ;; %r15=rab_mode(0..2); f32 %f0=scale (>0, finite), %f1=alpha (>0, finite).
+  ;; Shared launch guards. Expects u32 params: %r10=B, %r11=H, %r12=L, %r13=causal(0..1), %r14=has_seqlens(0..1), %r15=rab_mode(0..2); f32 %f0=scale (>0, finite), %f1=alpha (>0, finite).
   (def- hstu-guards ((d i64) (bhld-lens (list str)) (sl-ptr str) (sl-len str)
                      (rab-ptr str) (rab-len str) (aligns (list (pair str i64)))) -> (list str)
     (append
@@ -158,8 +155,7 @@
                    "add.u32 %r23, %r23, %r28|and.b32 %r29, %r2, 7|shr.u32 %r30, %r2, 4|shl.b32 %r30, %r30, 3|add.u32 %r29, %r29, %r30|"
                    "mul.lo.u32 %r24, %r29, " (str rs) "|shr.u32 %r30, %r2, 3|and.b32 %r30, %r30, 1|shl.b32 %r30, %r30, 4|add.u32 %r24, %r24, %r30")))))
 
-  ;; Stages a 32xD tile from global `base-reg` at `row-base` (< %r16) into SMEM at `smem-off`.
-  ;; Out-of-bounds rows (>= %r16) are zero-filled without touching global memory.
+  ;; Stages a 32xD tile from global `base-reg` at `row-base` (< %r16) into SMEM at `smem-off`. Out-of-bounds rows (>= %r16) are zero-filled without touching global memory.
   (def- tc-stage-tile ((tag str) (d i64) (base-reg str) (row-base str) (smem-off i64)
                       (align-pred str) (async bool)) -> (list str)
     (let ((rs (fx+ (fx* d 2) 16))
@@ -280,14 +276,11 @@
                        (cat "@%p11 st.global.b16 [%rd43+" b0 "], %h0")
                        (cat "@%p11 st.global.b16 [%rd43+" b1 "], %h1"))))))
         (list (cat "L_ep_done_" tag ":")))))
-  ;; Emits IEEE-clean f32 sigmoid(%f10 = sig(sreg)) via ex2.approx + rcp.approx:
-  ;; finite s <= -88.7 -> ex2=+Inf -> rcp=+0.0 (exact 0 SiLU); finite s >= 88.7 -> 1.0; preserves NaN.
+  ;; Emits IEEE-clean f32 sigmoid(%f10 = sig(sreg)) via ex2.approx + rcp.approx: finite s <= -88.7 -> ex2=+Inf -> rcp=+0.0 (exact 0 SiLU); finite s >= 88.7 -> 1.0; preserves NaN.
   (def- emit-sigmoid-f10 ((sreg str)) -> (list str)
     (u/il (cat "mul.rn.f32 %f10, " sreg ", 0fBFB8AA3B|ex2.approx.f32 %f10, %f10|add.rn.f32 %f10, %f10, 0f3F800000|rcp.approx.f32 %f10, %f10")))
 
-  ;; Forward pointwise transform on one element `sreg` at (row=q_idx, col=k_idx) with valid pred `pv`:
-  ;;   s = s * %f0 + (rab_mode ? rab[q_idx * L + k_idx] : 0)
-  ;;   a = pv ? (s * sig(s) * %f1) : 0.0
+  ;; Forward pointwise transform on one element `sreg` at (row=q_idx, col=k_idx) with valid pred `pv`: s = s * %f0 + (rab_mode ? rab[q_idx * L + k_idx] : 0) a = pv ? (s * sig(s) * %f1) : 0.0
   (def- hstu-elem-fwd ((sreg str) (qreg str) (kreg str) (pv str)) -> (list str)
     (append
       (u/il (cat "mul.rn.f32 " sreg ", " sreg ", %f0|and.pred %p7, %p17, " pv "|mov.f32 %f11, 0f00000000|mad.lo.u32 %r55, " qreg ", %r12, " kreg "|"
@@ -324,8 +317,7 @@
       (emit-sigmoid-f10 sreg)
       (u/il (cat "sub.rn.f32 %f11, 0f3F800000, %f10|fma.rn.f32 %f11, " sreg ", %f11, 0f3F800000|mul.rn.f32 %f11, %f10, %f11|mul.rn.f32 %f11, " dreg ", %f11|mul.rn.f32 %f11, %f11, %f2|selp.f32 " dreg ", %f11, 0f00000000, " pv))))
 
-  ;; Computes pre-act S[0..15] -> stores S[0..15] to sScr (4096 B at `scr-off`), and when `make-a` is true
-  ;; also transforms %s[0..15] into A = pv ? (S * sig(S) * alpha) : 0.0 (skipped by bwd_dq to avoid dead work).
+  ;; Computes pre-act S[0..15] -> stores S[0..15] to sScr (4096 B at `scr-off`), and when `make-a` is true also transforms %s[0..15] into A = pv ? (S * sig(S) * alpha) : 0.0 (skipped by bwd_dq to avoid dead work).
   (def- hstu-save-s-and-make-a ((scr-off i64) (transposed bool) (make-a bool)) -> (list str)
     (lfor 4 (lambda ((nt i64)) -> (list str)
               (let ((b (fx* nt 4)) (co (str (fx* nt 8))))

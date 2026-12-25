@@ -67,9 +67,7 @@
            (fv (fill-f32 xs v0 0)))
       (upload-f32-vec-all! ss dst fv)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Training Workspace Allocation (mb=2 Zero-Rematerialization Saved Activations)
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates saved activation slots for one layer and one microbatch half (hm tokens).
   (def- alloc-save-layer! ((ss (list rt/RtSession)) (c any) (hm i64)) -> any (!io !net !try)
@@ -118,8 +116,7 @@
            'dq dq 'dk dk 'dv dv 'dqkv dqkv 'h16 h16 'g16 g16
            'handles (list z inv qkv mrg o act lse delta dy dres dz dact dgu dmrg dattn dq dk dv dqkv h16 g16))))
 
-  ;; Allocates a reusable mb=2 zero-remat training engine bound to resident model md for (batch x seq).
-  ;; Supports any batch >= 1 (including odd batch via uneven halves hb0 = ceil(batch/2), hb1 = floor(batch/2)).
+  ;; Allocates a reusable mb=2 zero-remat training engine bound to resident model md for (batch x seq). Supports any batch >= 1 (including odd batch via uneven halves hb0 = ceil(batch/2), hb1 = floor(batch/2)).
   (def grpo70-train-new! ((ss (list rt/RtSession)) (md any) (batch i64) (seq i64)) -> any (!io !net !try)
     (if (fx< batch 1) (error "grpo70-train-new!: batch must be >= 1") nil)
     (if (fx< seq 1) (error "grpo70-train-new!: seq must be >= 1") nil)
@@ -227,9 +224,7 @@
     (free-evs4! ss (get tr 'evs))
     (tp4/tp4-free4-list! ss (get tr 'handles)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pre-Compiled EXT_MULTI + SHM_DMA_AR_ASYNC Forward & Backward Batch Builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns (acc1 . weight-handles) for base BF16 weight (direct or AWQ_W4_DEQUANT into tr['wbuf]).
   (def- layer-w-add ((acc (list (list str))) (tr any) (ly any) (pk sym) (sc sym) (zr sym) (bw sym)
@@ -540,8 +535,7 @@
          (null (map-get-or ly 'dn1 nil))
          (null (map-get-or ly 'dn2 nil))))
 
-  ;; Appends column-parallel backward (dX -> async SHM_DMA AR -> overlapped LoRA dB/dA!).
-  ;; When skip-dx-p is true (layer 0 with frozen embed & norms), skips base dX GEMM and dz AllReduce.
+  ;; Appends column-parallel backward (dX -> async SHM_DMA AR -> overlapped LoRA dB/dA!). When skip-dx-p is true (layer 0 with frozen embed & norms), skips base dX GEMM and dz AllReduce.
   (def- tr-bwd-col-half-add ((acc (list (list str))) (tr any) (w (list i64)) (lo any) (nw (list i64))
                              (x-in (list i64)) (dy (list i64)) (hh any) (evr (list i64)) (evd (list i64))
                              (hm-cur i64) (n i64) (k i64) (skip-dx-p bool)) -> (list (list str))
@@ -648,9 +642,7 @@
            (a6 (tp4/tp4-batch-add4 a5 (cmds4 r (cat "EVENT_RECORD " (str (nth r evj)) " -1")))))
       (wait0-add a6 evj)))
 
-  ;; ---------------------------------------------------------------------------
   ;; High-Level Public APIs: Ref/Actor Logprobs, DPO Step, GRPO Step & Pure-Host Math
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes exact TP4 vocab-parallel reference logprobs (alpha=0 bypass): returns (f32-vec . ref-ms).
   (def grpo70-ref-logprobs! ((ss (list rt/RtSession)) (tr any) (tokens (list i64)) (targets (list i64)))
@@ -752,9 +744,7 @@
           (map "loss" (f64 (at mv 0)) "kl" (f64 (at mv 1)) "pg_loss" (f64 (at mv 2))
                "clip_frac" (f64 (at mv 3)) "ref_ms" ref-ms "pol_ms" pol-ms)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure-Host GRPO Advantage Normalization, DPO Pair Weighting & Batch Packer
-  ;; ---------------------------------------------------------------------------
 
   ;; Sums a list of f64 values (non-finite inputs propagate into the sum and trigger the cold handler).
   (def- sum-f64 ((xs (list f64)) (acc f64)) -> f64

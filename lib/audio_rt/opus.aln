@@ -100,9 +100,7 @@
                         (senc/silk-enc-new ch fs-khz) (cenc/celt-enc-new ch)
                         (f64-vec-make (fx* 192 ch) 0.0))))
 
-  ;; ===========================================================================
   ;; Frame & Packet Decoding (SILK, CELT, Hybrid, Multi-Frame & PLC)
-  ;; ===========================================================================
 
   ;; Convert TOC `dur-half-ms in {5, 10, 20, 40}` to CELT `LM in {0, 1, 2, 3}`.
   (def- dur-to-lm ((dur i64)) -> i64
@@ -360,8 +358,7 @@
            (decode-frames-loop st pkt tc (toc/opuspacket-frames parsed) (f64-vec-make tot-sam 0.0) 0 cc)
            (res/Ok (make-opusdecodedpacket pcm tot-fr cc st1)))))))
 
-  ;; Conceal a lost packet (`PLC`) of `frame-samples` (`120, 240, 480, 960, 1920, 2880` @ 48 kHz).
-  ;; Dispatches by `prev-redundancy` / `last-mode` (`0=init, 1=SILK, 2=Hybrid, 3=CELT`) so decoder states advance consistently.
+  ;; Conceal a lost packet (`PLC`) of `frame-samples` (`120, 240, 480, 960, 1920, 2880` @ 48 kHz). Dispatches by `prev-redundancy` / `last-mode` (`0=init, 1=SILK, 2=Hybrid, 3=CELT`) so decoder states advance consistently.
   (def opus-decode-plc ((st OpusDecoder) (frame-samples i64)) -> (res/Result OpusDecodedPacket str)
     (let ((cc (opusdecoder-channels st))
           (ok (or (fx= frame-samples 120) (fx= frame-samples 240) (fx= frame-samples 480)
@@ -371,9 +368,7 @@
         (bind (pcm st1) (decode-plc-total st frame-samples)
           (res/Ok (make-opusdecodedpacket pcm frame-samples cc st1))))))
 
-  ;; ===========================================================================
   ;; Frame & Packet Encoding (CELT, SILK, Hybrid)
-  ;; ===========================================================================
 
   ;; True when every float sample in `pcm[i..n)` is finite (4x-unrolled sum check: finite sum of 4 guarantees all 4 finite; zero extra Wasm32 runtime pull-in).
   (def- pcm-all-finite-p ((pcm f64-vec) (i i64) (n i64)) -> bool
@@ -451,9 +446,7 @@
                                (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br silk1 celt1
                                                                                      (opusencoder-delay-buf enc))))))))))))))))))))
 
-  ;; ===========================================================================
   ;; RFC 7845 Ogg Opus End-to-End Decode & Encode
-  ;; ===========================================================================
 
   ;; Pre-count total 48 kHz frames across all packets in all audio pages (fail-closed if > `AUDIO-RT-MAX-FRAMES`).
   (def- count-page-pkts ((pkts (list str)) (acc i64)) -> (res/Result i64 str)
@@ -533,8 +526,7 @@
                                           (f64-vec-scale trimmed (mp/exp2 (f64* (f64 gain) 0.0006488140810326879))))))
                            (res/Ok (make-opusoggaudio scaled kept ch 48000 hd tg)))))))))))))))))
 
-  ;; Slice 20 ms (`960`-frame) chunks from `[0..pre-skip)` leading prefix + `[pre-skip..pre-skip+tot-fr)` source PCM
-  ;; (zero-padding trailing partial packet), so RFC 7845 section 4.2 pre-skip trimming returns exact source audio `[0..tot-fr)`.
+  ;; Slice 20 ms (`960`-frame) chunks from `[0..pre-skip)` leading prefix + `[pre-skip..pre-skip+tot-fr)` source PCM (zero-padding trailing partial packet), so RFC 7845 section 4.2 pre-skip trimming returns exact source audio `[0..tot-fr)`.
   (def- enc-ogg-loop ((enc OpusEncoder) (pcm f64-vec) (pos i64) (pre-skip i64) (tot-fr i64) (pad-total i64)
                       (cc i64) (acc (list str))) -> (res/Result (list str) str)
     (if (fx>= pos pad-total)

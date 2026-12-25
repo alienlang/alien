@@ -66,8 +66,7 @@
 
   ;; ---- Shared inline primitives (slab check, stat bump, param apply, bank state resets) ----
 
-  ;; Emit slab pointer, alignment, magic (`0x50534441`), init (`1`), layout_hash, and slab_bytes checks
-  ;; on `r-slab`; branches to `l-err` on failure. Clobbers `x10`, `x11`, `x16`.
+  ;; Emit slab pointer, alignment, magic (`0x50534441`), init (`1`), layout_hash, and slab_bytes checks on `r-slab`; branches to `l-err` on failure. Clobbers `x10`, `x11`, `x16`.
   (def emit-check-slab ((b buf/A64Buf) (p sc/Program) (r-slab i64) (l-err i64)) -> buf/A64Buf
     (let* ((lay (sc/program-layout p))
            (al (lay/layout-slab-align lay))
@@ -94,8 +93,7 @@
            (b13 (buf/b-mov-u32 b12 0 11 sb)))
       (buf/buf-bcond (buf/buf-emit b13 (enc/enc-subs-reg 0 (enc/REG-ZR) 10 11)) (enc/CC-NE) l-err)))
 
-  ;; Emit `_adsp_stats[idx] += x[r-delta]` (64-bit) on `r-slab`. Clobbers `x10`, `x16`.
-  ;; Fails closed if `r-delta` aliases internal scratch `x10` or `x16`.
+  ;; Emit `_adsp_stats[idx] += x[r-delta]` (64-bit) on `r-slab`. Clobbers `x10`, `x16`. Fails closed if `r-delta` aliases internal scratch `x10` or `x16`.
   (def emit-bump-stat ((b buf/A64Buf) (p sc/Program) (r-slab i64) (idx i64) (r-delta i64)) -> buf/A64Buf
     (if (or (fx= r-delta 10) (fx= r-delta 16))
       (error (cat "emit_a64_rt: emit-bump-stat r-delta aliases scratch x10/x16: " (str r-delta)))
@@ -133,8 +131,7 @@
                (b18 (buf/buf-emit b17 (enc/enc-str-fp-reg 8 3 r-slab 11))))
           (buf/buf-def-lbl b18 l-dn)))))
 
-  ;; Emit zeroing of `nbytes` (multiple of 2) starting at `slab + dst-off`. Uses 2-byte steps for odd-count EI16.
-  ;; Clobbers `x10`, `x11`, `x16`.
+  ;; Emit zeroing of `nbytes` (multiple of 2) starting at `slab + dst-off`. Uses 2-byte steps for odd-count EI16. Clobbers `x10`, `x11`, `x16`.
   (def- emit-zero-span ((b buf/A64Buf) (r-slab i64) (dst-off i64) (nbytes i64)) -> buf/A64Buf
     (if (fx<= nbytes 0) b
       (let* ((step (if (fx= (fxand nbytes 3) 0) 4 2))
@@ -178,8 +175,7 @@
                                          (fx* (len (sc/resetinit-values ri)) (ir/elem-bytes (ir/region-elem r)))))))
             (emit-bank-state-resets b2 p r-slab (cdr rns)))))))
 
-  ;; Emit bank stability validation over staged slab `f32` coefficients for bank `bk` (`r-slab`).
-  ;; Branches to `l-fail` if magnitude bound or biquad Schur-Cohn margin fails. Clobbers `x10..x14`, `x16`, `s0..s5`.
+  ;; Emit bank stability validation over staged slab `f32` coefficients for bank `bk` (`r-slab`). Branches to `l-fail` if magnitude bound or biquad Schur-Cohn margin fails. Clobbers `x10..x14`, `x16`, `s0..s5`.
   (def emit-validate-bank-stage ((b buf/A64Buf) (p sc/Program) (bk sc/BankSpec) (r-slab i64) (l-fail i64))
       -> buf/A64Buf
     (let* ((id (str (sc/bankspec-id bk)))
@@ -459,8 +455,7 @@
 
   ;; ---- `param_set`, `table_set`, and `bank_set` ----
 
-  ;; Save/clear FPCR (`ADSP_A64_FPCR_CLEAR_MASK = 0x07C8BF07 = 130596615`) into `x[r-fpcr]` and FPSR into `x[r-fpsr]`.
-  ;; Skips `msr fpcr` when clean. Clobbers `x10`, `x11`.
+  ;; Save/clear FPCR (`ADSP_A64_FPCR_CLEAR_MASK = 0x07C8BF07 = 130596615`) into `x[r-fpcr]` and FPSR into `x[r-fpsr]`. Skips `msr fpcr` when clean. Clobbers `x10`, `x11`.
   (def- emit-fp-enter-regs ((b buf/A64Buf) (r-fpcr i64) (r-fpsr i64)) -> buf/A64Buf
     (let* ((l-p (buf/buf-new-lbl b)) (l-ok (car l-p)) (b1 (cdr l-p))
            (b2 (buf/buf-emit b1 (enc/enc-mrs-fpcr r-fpcr)))
@@ -539,8 +534,7 @@
            (b8 (buf/buf-def-lbl b7 l-arg)))
       (buf/buf-emit (buf/b-mov-u32 b8 0 0 -2) (enc/enc-ret (enc/REG-LR)))))
 
-  ;; Validate `const double *coeffs` (`x2`) directly in registers without touching slab `stage` (section 5.6/6.1).
-  ;; Branches to `l-fail` if magnitude bound or biquad Schur-Cohn check fails. Clobbers `x10..x13`, `s0..s5`, `d0`.
+  ;; Validate `const double *coeffs` (`x2`) directly in registers without touching slab `stage` (section 5.6/6.1). Branches to `l-fail` if magnitude bound or biquad Schur-Cohn check fails. Clobbers `x10..x13`, `s0..s5`, `d0`.
   (def- emit-validate-bank-coeffs ((b buf/A64Buf) (bk sc/BankSpec) (l-fail i64)) -> buf/A64Buf
     (let* ((sz (sc/bankspec-size bk))
            (mb-bits (fe/f32-bits (sc/bankspec-mag-bound bk)))
@@ -577,8 +571,7 @@
                (b24 (buf/buf-emit b23 (enc/enc-add-imm 1 11 11 5 0))))
           (buf/buf-bcond (buf/buf-emit b24 (enc/enc-subs-reg 1 (enc/REG-ZR) 11 12)) (enc/CC-CC) lb)))))
 
-  ;; Emit dispatch cases for `bank_set` (`x0=slab, w1=bid, x2=coeffs, w3=n`).
-  ;; Validates directly over `coeffs` BEFORE touching any slab word, then scatters directly into `active`!
+  ;; Emit dispatch cases for `bank_set` (`x0=slab, w1=bid, x2=coeffs, w3=n`). Validates directly over `coeffs` BEFORE touching any slab word, then scatters directly into `active`!
   (def- emit-bank-set-cases ((b buf/A64Buf) (p sc/Program) (bs (list sc/BankSpec)) (sbase i64)
                              (l-arg i64) (l-unst i64)) -> buf/A64Buf
     (if (null bs) (buf/buf-b b l-arg)
@@ -667,8 +660,7 @@
              (b6 (buf/b-mov-u32 b5 0 7 (if (sc/bankspec-partial-p bk) 1 0))))
         (emit-bank-meta (buf/buf-def-lbl (buf/buf-b b6 l-got) l-next) (cdr bs) l-got l-bad))))
 
-  ;; Emit `EV_BANK` (`kind == 3`) whole-bank and partial-bank member validation helper for `emit-classify-unit`.
-  ;; Expects `w10=kind`, `w11=target(bid)`, `w12=when`, `w13=group(gr)`, `x[r-arr]`, `w[r-off]`.
+  ;; Emit `EV_BANK` (`kind == 3`) whole-bank and partial-bank member validation helper for `emit-classify-unit`. Expects `w10=kind`, `w11=target(bid)`, `w12=when`, `w13=group(gr)`, `x[r-arr]`, `w[r-off]`.
   (def- emit-classify-bank-group ((b buf/A64Buf) (p sc/Program) (r-arr i64) (stride i64) (r-off i64)
                                   (l-ok i64) (l-bad i64)) -> buf/A64Buf
     (if (fx= (len (sc/program-banks p)) 0)
@@ -757,8 +749,7 @@
            (b3 (cdr lbg-p))
            ;; `avail == 0` -> l-bad
            (b4 (buf/buf-cbz b3 0 r-avail l-bad))
-           ;; Load head event at `x9 = r-arr + r-off * stride`:
-           ;; `w10 = kind (u16@0)`, `w14 = flags (u16@2)`, `w11 = target (u32@4)`, `w12 = when (u32@8)`, `w13 = group (u32@12)`
+           ;; Load head event at `x9 = r-arr + r-off * stride`: `w10 = kind (u16@0)`, `w14 = flags (u16@2)`, `w11 = target (u32@4)`, `w12 = when (u32@8)`, `w13 = group (u32@12)`
            (b5 (emit-ev-ptr b4 9 r-arr r-off stride))
            (b6 (buf/buf-emit b5 (enc/enc-ldr-imm 0 10 9 0)))
            (b7 (buf/buf-emit b6 (enc/enc-lsr-imm 0 14 10 16))) ;; flags

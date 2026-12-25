@@ -81,9 +81,7 @@
         ((res/Err e) (res/Err (cat "noise: " e)))
         ((res/Ok pub) (res/Ok (make-noisekeypair priv pub))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Hash & HKDF dispatch (SHA256 / BLAKE2b)
-  ;; ---------------------------------------------------------------------------
 
   ;; Return HASHLEN (32 for SHA256, 64 for BLAKE2b).
   (def- hash-len ((alg sym)) -> i64
@@ -114,9 +112,7 @@
              (out2 (bytes-hmac-sha256-mac st (cat out1 (byte1 2)))))
         (cons out1 out2))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. CipherState (Noise rev 34 Section 5.1: ChaChaPoly and AESGCM)
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff alg is a supported Noise rev 34 cipher suite ('chachapoly or 'aesgcm).
   (def- cipher-alg-valid? ((alg sym)) -> bool
@@ -250,9 +246,7 @@
            ((res/Err e) (res/Err (cat "noise: " e)))
            ((res/Ok ct) (res/Ok (make-cipherstate (sub ct 0 32) (cipherstate-n-hi cs) (cipherstate-n-lo cs) alg))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. SymmetricState (Noise rev 34 Section 5.2)
-  ;; ---------------------------------------------------------------------------
 
   ;; SymmetricState holding active CipherState, chaining key ck, handshake hash h, and hash algorithm.
   (struct SymmetricState (cs CipherState) (ck str) (h str) (hash-alg sym))
@@ -317,9 +311,7 @@
            (k2-32 (if (fx= (len k2) 32) k2 (sub k2 0 32))))
       (cons (make-cipherstate k1-32 0 0 calg) (make-cipherstate k2-32 0 0 calg))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. HandshakeState & TransportState (XX, IK, NK)
-  ;; ---------------------------------------------------------------------------
 
   ;; Bidirectional post-handshake transport cipher pair, handshake hash h, and optional peer static key.
   (struct TransportState
@@ -653,9 +645,7 @@
                  (transportstate-handshake-hash ts) (transportstate-remote-static ts)
                  (transportstate-initiator ts))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 6. SecretSlot-Backed Zero-GC-Residue TransportState
-  ;; ---------------------------------------------------------------------------
 
   ;; Non-moving wipeable SecretSlot-backed Noise transport state (zero GC-heap traffic keys; ChaChaPoly or AESGCM).
   (struct NoiseSlotTransport
@@ -802,8 +792,7 @@
                 (secret-slot-aead-open-into dst (slot-aead-alg alg) sl (make-cipher-nonce alg hi lo) "" ct clen)))
            (if (u8-vecp res) res (error "noise: authentication failed")))))))
 
-  ;; Rekey send-slot per Noise rev 34 Section 4.2 (derives ENCRYPT(k, 2^64-1, "", 0^32)[0..32) into a fresh
-  ;; SecretSlot and wipes the superseded SecretSlot immediately; note the transient ciphertext slice passes through GC).
+  ;; Rekey send-slot per Noise rev 34 Section 4.2 (derives ENCRYPT(k, 2^64-1, "", 0^32)[0..32) into a fresh SecretSlot and wipes the superseded SecretSlot immediately; note the transient ciphertext slice passes through GC).
   (def noise-slot-rekey-send! ((ts NoiseSlotTransport)) -> (res/Result NoiseSlotTransport str)
     (let ((sl (noiseslottransport-send-slot ts))
           (alg (noiseslottransport-cipher-alg ts)))
@@ -817,8 +806,7 @@
                     (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
                     (noiseslottransport-initiator ts) nil alg))))))
 
-  ;; Rekey recv-slot per Noise rev 34 Section 4.2 (loads successor key into a fresh SecretSlot and wipes the
-  ;; superseded SecretSlot immediately; note the transient ciphertext slice passes through GC).
+  ;; Rekey recv-slot per Noise rev 34 Section 4.2 (loads successor key into a fresh SecretSlot and wipes the superseded SecretSlot immediately; note the transient ciphertext slice passes through GC).
   (def noise-slot-rekey-recv! ((ts NoiseSlotTransport)) -> (res/Result NoiseSlotTransport str)
     (let ((sl (noiseslottransport-recv-slot ts))
           (alg (noiseslottransport-cipher-alg ts)))

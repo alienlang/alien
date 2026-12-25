@@ -166,9 +166,7 @@
     (stopped-early-p bool)
     (last-ckpt-dir str))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns default AdamW optimizer hyperparameters (beta1=0.9, beta2=0.999, eps=1e-8, wd=0.01).
   (def default-optim-cfg () -> TrainerOptimCfg
@@ -257,9 +255,7 @@
             (cons 'ok (make-databatch (cdr dr) (cdr jr) (fx- end start)
                                       ep sidx rc next-ep next-sidx next-rc)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Double-Buffered Async ALNDATA1 Prefetcher (AlnDataLoader)
-  ;; ---------------------------------------------------------------------------
 
   ;; Opens all ALNDATA1 shard paths into a list of AlnDataShard values.
   (def- open-shards-loop ((paths (list str)) (acc (list mdata/AlnDataShard))) -> (pair sym any) (!fs-ro !try)
@@ -489,8 +485,7 @@
         (at tr 1)
         (cons 'err (cat "dataloader-next: prefetch read failed: " (str (at tr 1)))))))
 
-  ;; Creates a single-file loader in file order; short physical batches are retained.
-  ;; The caller closes the file after the run; loader snapshots do not own extra handles.
+  ;; Creates a single-file loader in file order; short physical batches are retained. The caller closes the file after the run; loader snapshots do not own extra handles.
   (def columnar-dataloader-open ((file pqrt/ColumnarFile) (projections (list pq/ColumnProjection))
                                  (dense-name str) (batch-size i64)) -> (pair sym any)
     (if (or (fx<= batch-size 0) (fx> batch-size 1048576) (fx= (pqrt/columnarfile-rows file) 0))
@@ -553,9 +548,7 @@
           (let ((pair (cdr nr)))
             (dataloader-take-loop (cdr pair) (fx- k 1) (cons (car pair) acc)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Tensor Map / Daemon Handle Lifecycle Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Tail-recursive accumulator helper for map-vals-ordered (O(1) stack).
   (def- map-vals-ordered-loop ((m (map str ten/Tensor)) (ks (list str)) (acc (list ten/Tensor))) -> (list ten/Tensor)
@@ -601,8 +594,7 @@
               fr
               (free-handles-except-loop! sess (cdr hs) keep-set (put freed h t))))))))
 
-  ;; Uploads every pure tensor in map m to sess (keeping already-rt tensors untouched),
-  ;; tracking newly allocated handles so partial failure frees them cleanly without leaks.
+  ;; Uploads every pure tensor in map m to sess (keeping already-rt tensors untouched), tracking newly allocated handles so partial failure frees them cleanly without leaks.
   (def- upload-tensor-map-loop! ((sess rt/RtSession) (ks (list str))
                                  (m (map str ten/Tensor))
                                  (acc (map str ten/Tensor))
@@ -726,9 +718,7 @@
         (let ((plans (trainerstate-compiled-plans state)))
           (free-compiled-plans-loop! sess (map-keys plans) plans)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Optional ml-compile-fast Plan Caching Wrappers
-  ;; ---------------------------------------------------------------------------
 
   ;; Compiles a pure tensor step function into a daemon CompiledGraph via ml-compile-fast.
   (def (trainer-compile-step! !e) ((sess rt/RtSession) (name str) (version i64)
@@ -747,8 +737,7 @@
   (def trainer-free-compiled-step! ((sess rt/RtSession) (cg frt/CompiledGraph)) -> (pair sym any) (!io !net !try)
     (frt/ml-free-compiled! sess cg))
 
-  ;; Derives the plan-cache slot for cache-key so a changed version, input-spec list, or fast-math flag compiles a
-  ;; fresh CompiledGraph instead of silently reusing a stale one (all slots are freed by trainer-free-state!).
+  ;; Derives the plan-cache slot for cache-key so a changed version, input-spec list, or fast-math flag compiles a fresh CompiledGraph instead of silently reusing a stale one (all slots are freed by trainer-free-state!).
   (def- plan-cache-slot ((cache-key str) (version i64) (input-specs (list any)) (fast-math-p bool)) -> str
     (cat cache-key "@v" (str version) (if fast-math-p "+fast-math" "") "#" (format-sexp input-specs)))
 
@@ -780,12 +769,9 @@
                                            (trainerstate-best-eval-loss state))))
               (cons 'ok (cons cg st1))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Mixed-Precision AMP + Gradient Accumulation + Norm Clipping Step
-  ;; ---------------------------------------------------------------------------
 
-  ;; Promotes an f16/bf16 loss to f32 for value-and-grad (which accepts only f32/f64 losses), matching the fp16
-  ;; path where grad-scaler-scale-loss already widens; f32 and f64 losses pass through unchanged.
+  ;; Promotes an f16/bf16 loss to f32 for value-and-grad (which accepts only f32/f64 losses), matching the fp16 path where grad-scaler-scale-loss already widens; f32 and f64 losses pass through unchanged.
   (def- widen-half-loss ((l ten/Tensor)) -> ten/Tensor
     (let ((dt (ten/tensor-dtype l)))
       (if (or (eq dt 'f16) (eq dt 'bf16)) (ops/t-cast l 'f32) l)))
@@ -1029,9 +1015,7 @@
                                                    (trainerstate-best-eval-loss state))))
                 (cons 'ok (cons metric new-state)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. Atomic Non-Blocking Sharded Checkpointing & SHA-256 Verified Resume
-  ;; ---------------------------------------------------------------------------
 
   ;; Prefixes every tensor key in m with pfx into dst.
   (def- prefix-tensor-map ((ks (list str)) (m (map str ten/Tensor))
@@ -1258,8 +1242,7 @@
           (cons 'err (cat "trainer-load-checkpoint!: duplicate tensor key across shards: " k))
           (merge-unique-tensors (cdr ks) src (put dst k (get src k)))))))
 
-  ;; Requires restored AdamW moments m and v to cover exactly the restored parameter keys with equal shapes, unless
-  ;; both are empty (a weights-only checkpoint), so partial optimizer state fails closed instead of crashing a resume.
+  ;; Requires restored AdamW moments m and v to cover exactly the restored parameter keys with equal shapes, unless both are empty (a weights-only checkpoint), so partial optimizer state fails closed instead of crashing a resume.
   (def- check-moments-cover-params ((ks (list str)) (params (map str ten/Tensor))
                                     (m (map str ten/Tensor)) (v (map str ten/Tensor))) -> (pair sym any)
     (cond
@@ -1302,8 +1285,7 @@
                (cons 'err (cat "trainer-run!: checkpoint " what " mismatch: dtype of " k)))
               (t (check-ckpt-schema-loop what (cdr ks) want got))))))))
 
-  ;; Rejects resuming init-params' model from a checkpoint of a different architecture (strict state-dict
-  ;; semantics), checking parameters and both AdamW moment trees before anything is uploaded.
+  ;; Rejects resuming init-params' model from a checkpoint of a different architecture (strict state-dict semantics), checking parameters and both AdamW moment trees before anything is uploaded.
   (def- check-ckpt-matches-model ((lc LoadedCkpt) (init-params (map str ten/Tensor))) -> (pair sym any)
     (let* ((ks (map-keys init-params))
            (want-opt (opt/adamw-init init-params))
@@ -1423,9 +1405,7 @@
                                                                       (tc/ckptmanifest-best-eval-loss man)
                                                                       man)))))))))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 6. Periodic Evaluation Loop and End-to-End Driver (trainer-run!)
-  ;; ---------------------------------------------------------------------------
 
   ;; Evaluates each batch in an isolated epoch, which owns columnar inputs as well as intermediates.
   (def- (eval-batches-loop! !e) ((sess rt/RtSession)
@@ -1531,8 +1511,7 @@
             wr
             (cons 'ok (cons (cdr wr) (trainerstate-with-pending-ckpt state nil))))))))
 
-  ;; Error exit for trainer-loop!: frees state best-effort, then publishes the in-flight async checkpoint (a host
-  ;; snapshot of an earlier, successful step) so a later failure never discards it; returns err-res, noting any publish failure.
+  ;; Error exit for trainer-loop!: frees state best-effort, then publishes the in-flight async checkpoint (a host snapshot of an earlier, successful step) so a later failure never discards it; returns err-res, noting any publish failure.
   (def- abort-run! ((sess rt/RtSession) (state TrainerState) (err-res (pair sym any))) -> (pair sym any) (!io !fs !net !try)
     (let* ((pend (trainerstate-pending-ckpt state))
            (_fr (xa-try (lambda () -> any (trainer-free-state! sess state))))
@@ -1686,8 +1665,7 @@
                                                                        (trainerstate-best-eval-loss st-fl))))
                                            (cons 'ok (cons ldir st3))))))))))
                         (if (eq (car ck-res) 'err)
-                          ;; No abort-run! here: st2's pending checkpoint either just failed to publish or was
-                          ;; already published by flush-pending-ckpt! before the new async save failed.
+                          ;; No abort-run! here: st2's pending checkpoint either just failed to publish or was already published by flush-pending-ckpt! before the new async save failed.
                           (progn (trainer-free-state! sess st2) ck-res)
                           (let* ((ckp (cdr ck-res))
                                  (ldir1 (car ckp))

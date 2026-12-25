@@ -148,8 +148,7 @@
   (def moe-swiglu-split-bwd-grid ((dt sym) (m i64) (hh i64)) -> (list i64)
     (moe-swiglu-split-grid dt m hh))
 
-  ;; 128-bit vectorized SwiGLU backward body for one vector group.
-  ;; %rd32 = &GU_g, %rd34 = &GU_u, %rd35 = &dAct, %rd33 = &dGU_g, %rd31 = &dGU_u.
+  ;; 128-bit vectorized SwiGLU backward body for one vector group. %rd32 = &GU_g, %rd34 = &GU_u, %rd35 = &dAct, %rd33 = &dGU_g, %rd31 = &dGU_u.
   (def- swiglu-split-bwd-vec-body ((dt sym)) -> (list str)
     (if (eq dt 'f32)
       (mr/cat-lines
@@ -226,8 +225,7 @@
   ;; Grid dims (1 1 1) for moe-fast-scan-slots.
   (def moe-fast-scan-slots-grid () -> (list i64) '(1 1 1))
 
-  ;; Emits PTX entry lines for moe-fast-scan-slots (warp-ballot + popc, 4608 B smem).
-  ;; Shared memory: [0..255]=off[64], [256..511]=base[64], [512..2559]=wcnt[64*8], [2560..4607]=wbase[64*8].
+  ;; Emits PTX entry lines for moe-fast-scan-slots (warp-ballot + popc, 4608 B smem). Shared memory: [0..255]=off[64], [256..511]=base[64], [512..2559]=wcnt[64*8], [2560..4607]=wbase[64*8].
   (def- fast-scan-slots-entry () -> (list str)
     (let* ((ps (u/ps "s:counts|s:topk_ids|s:expert_offsets|s:scatter_idx|u32:TK|u32:E|u32:cap"))
            (needs (list '("%rd20" "%r81") '("%rd21" "%r80") '("%rd23" "%r80")))
@@ -290,8 +288,7 @@
           (list (mr/ins "st.global.u32 [%rd33], 0"))
           (list (mr/ins "st.global.b16 [%rd33], %h15"))))))
 
-  ;; Emits PTX entry lines for moe-permute-scatter-zero.
-  ;; Params: x [T,D], scatter_idx [T*K] i32, counts [E] i32, x_perm [E*cap,D], T, D, K, E, cap.
+  ;; Emits PTX entry lines for moe-permute-scatter-zero. Params: x [T,D], scatter_idx [T*K] i32, counts [E] i32, x_perm [E*cap,D], T, D, K, E, cap.
   (def- permute-zero-entry ((dt sym)) -> (list str)
     (let* ((esz (if (eq dt 'f32) 4 2))
            (vw (mr/dt-vec-w dt))
@@ -377,8 +374,7 @@
                         (mr/pack2 dt (mr/rg "r" (fx+ 24 i)) (mr/rg "f" (fx* 2 i)) (mr/rg "f" (fx+ (fx* 2 i) 1)))))
           (list (mr/ins "st.global.v4.b32 [%rd33], {%r24, %r25, %r26, %r27}"))))))
 
-  ;; Emits PTX entry lines for moe-unpermute-fast (zero smem, zero bar.sync, 128 threads flat 1D).
-  ;; Params: y_perm [in_rows, D], scatter_idx [T*K] i32, topk_w [T, K] f32, y_out [T, D], T, D, K, in_rows.
+  ;; Emits PTX entry lines for moe-unpermute-fast (zero smem, zero bar.sync, 128 threads flat 1D). Params: y_perm [in_rows, D], scatter_idx [T*K] i32, topk_w [T, K] f32, y_out [T, D], T, D, K, in_rows.
   (def- unperm-fast-entry ((dt sym)) -> (list str)
     (let* ((esz (if (eq dt 'f32) 4 2))
            (vw (mr/dt-vec-w dt))
@@ -599,8 +595,7 @@
                             (list r-dxp r-dwgu r-dwd r-dlog r-dw)
                             (moe-gateup-bwd-output-keys) rm ec)))
 
-  ;; Shared compiler helper for forward and backward plans; loads portable sm_80 PTX
-  ;; (forward-compatible across sm_80/86/90/100; use moe-gateup-*-kernels-for "sm_90" for native sm_90).
+  ;; Shared compiler helper for forward and backward plans; loads portable sm_80 PTX (forward-compatible across sm_80/86/90/100; use moe-gateup-*-kernels-for "sm_90" for native sm_90).
   (def- (compile-gu-core! !e) ((who str)
                                (load-fn (fn (str str i64) (pair sym any) !e))
                                (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))

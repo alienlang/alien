@@ -36,9 +36,7 @@
           ring-attn-dq0 ring-attn-dq1 ring-attn-dk0 ring-attn-dk1
           ring-attn-dv0 ring-attn-dv1)
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level RPC helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates a positive per-RPC request id from the monotonic nanosecond clock.
   (def- next-id () -> i64 !io
@@ -78,9 +76,7 @@
       (let ((p (car pairs)))
         (pairs-tokens (cdr pairs) (cons (str (cdr p)) (cons (str (car p)) acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Runtime verb wrappers (ext/ml/rt_cuda_8gpu_scale.h)
-  ;; ---------------------------------------------------------------------------
 
   ;; Loads the built-in 8-GPU scale PTX module once per CUDA context.
   (def scale8-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
@@ -133,8 +129,7 @@
         (let ((h (s/parse-int-strict (s/trim (cdr r)))))
           (if (null h) (cons 'err (cat "moe-ep-n-forward!: bad handle " (cdr r))) (cons 'ok h))))))
 
-  ;; Runs general N-rank (1..16) MoE EP forward + backward (overlap=t uses 2-chunk async AllToAll).
-  ;; Returns (ok . (out dx dlogits dgate-up ddown)).
+  ;; Runs general N-rank (1..16) MoE EP forward + backward (overlap=t uses 2-chunk async AllToAll). Returns (ok . (out dx dlogits dgate-up ddown)).
   (def moe-ep-n-fwd-bwd! ((sess rt/RtSession) (pg i64) (seq i64) (x i64) (logits i64)
                           (gate-up i64) (down i64) (dy i64) (tokens i64) (experts i64) (topk i64)
                           (dim i64) (hidden i64) (aux-grad f64) (overlap bool))
@@ -145,9 +140,7 @@
                                            (if overlap "1" "0")) " "))))
       (if (eq (car r) 'err) r (parse-handles (s/split-ws (cdr r)) 5 nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zig-Zag Ring FlashAttention-2 State & Lifecycle
-  ;; ---------------------------------------------------------------------------
 
   ;; Configuration for distributed Zig-Zag Ring FlashAttention-2.
   (struct RingAttnCfg
@@ -216,14 +209,12 @@
                                                 (str done-eid) (str (len hs)))
                                           (_cu/join-ints-loop hs nil)) " ")) "shm cp dkv get"))
 
-  ;; Synchronizes session comm and compute streams fail-closed (checking bounded comm streams first
-  ;; so busy shared or per-PG NCCL streams return retryable ERR_DIST_TIMEOUT without poisoning).
+  ;; Synchronizes session comm and compute streams fail-closed (checking bounded comm streams first so busy shared or per-PG NCCL streams return retryable ERR_DIST_TIMEOUT without poisoning).
   (def- ring-quiesce! ((sess rt/RtSession) (tag str)) -> any (!io !net !try)
     (must (cs/nccl-comm-sync! sess) (cat tag " comm sync"))
     (must (rt/rt-sync sess) (cat tag " sync")))
 
-  ;; Creates CUDA events for labels in order without eager pre-quiescence destruction.
-  ;; Returns (vec 'ok evs-fwd evs-lifo) on success or (vec 'err msg evs-lifo) on error.
+  ;; Creates CUDA events for labels in order without eager pre-quiescence destruction. Returns (vec 'ok evs-fwd evs-lifo) on success or (vec 'err msg evs-lifo) on error.
   (def- create-events-acc! ((sess rt/RtSession) (labels (list str)) (acc (list i64)))
     -> any (!io !net !try)
     (if (null labels)
@@ -233,8 +224,7 @@
           (create-events-acc! sess (cdr labels) (cons (vec-ref r 1) acc))
           (vec 'err (str (vec-ref r 1)) acc)))))
 
-  ;; Allocates optional local step-0 dKV accumulators and events for Direct Host-SHM CP mode.
-  ;; Returns (vec 'ok scp-map evs-lifo) or (vec 'err msg evs-lifo) with zero eager event frees.
+  ;; Allocates optional local step-0 dKV accumulators and events for Direct Host-SHM CP mode. Returns (vec 'ok scp-map evs-lifo) or (vec 'err msg evs-lifo) with zero eager event frees.
   (def- init-shm-cp-extra! ((sess rt/RtSession) (pg i64) (world i64) (nkv i64)
                             (bf bool) (need-bwd bool) (evs-rev (list i64))) -> any (!io !net !try)
     (let* ((kv-b (fx* 4 (fx* nkv (if bf 2 4))))
@@ -273,8 +263,7 @@
     (let ((d (ringattncfg-d cfg)))
       (and (ringattncfg-bf16 cfg) (or (fx= d 64) (fx= d 128)))))
 
-  ;; Allocates backward ring buffers + SHM extra state inside ring epoch; caller owns rollback.
-  ;; Returns (vec 'ok RingAttnState evs-lifo) or (vec 'err msg evs-lifo).
+  ;; Allocates backward ring buffers + SHM extra state inside ring epoch; caller owns rollback. Returns (vec 'ok RingAttnState evs-lifo) or (vec 'err msg evs-lifo).
   (def- ring-attn-build-bwd! ((sess rt/RtSession) (pg i64) (rank i64) (world i64)
                               (cfg RingAttnCfg) (need-bwd bool) (base any)
                               (evs (list i64)) (evs-rev (list i64)))
@@ -339,8 +328,7 @@
                             "bwd-final-buf" 0)))
               (vec 'ok (make-ringattnstate sess pg rank world cfg st) (vec-ref r-scp 2))))))))
 
-  ;; Allocates forward ring buffers + CUDA events inside the ring epoch, delegating backward build.
-  ;; Returns (vec 'ok RingAttnState evs-lifo) or (vec 'err msg evs-lifo).
+  ;; Allocates forward ring buffers + CUDA events inside the ring epoch, delegating backward build. Returns (vec 'ok RingAttnState evs-lifo) or (vec 'err msg evs-lifo).
   (def- ring-attn-build-body! ((sess rt/RtSession) (pg i64) (rank i64) (world i64)
                                (cfg RingAttnCfg) (need-bwd bool)) -> any (!io !net !try)
     (let ((r-fwd (xa-try
@@ -444,8 +432,7 @@
             nil)
           (error orig)))))
 
-  ;; Returns all created CUDA events for rs in exact reverse (LIFO) creation order:
-  ;; [ev-dg] -> [ev-kp] -> [ev-dc1 ev-dc0 ev-d1 ev-d0] -> [ev-f1 ev-f0 ev-c1 ev-c0].
+  ;; Returns all created CUDA events for rs in exact reverse (LIFO) creation order: [ev-dg] -> [ev-kp] -> [ev-dc1 ev-dc0 ev-d1 ev-d0] -> [ev-f1 ev-f0 ev-c1 ev-c0].
   (def- ring-events-rev ((rs RingAttnState)) -> (list i64)
     (let* ((base (if (rg rs "need-bwd")
                    (list (rg rs "ev-dc1") (rg rs "ev-dc0") (rg rs "ev-d1") (rg rs "ev-d0")
@@ -456,8 +443,7 @@
            (with-kp (if (fx> ev-kp 0) (cons ev-kp base) base)))
       (if (fx> ev-dg 0) (cons ev-dg with-kp) with-kp)))
 
-  ;; Destroys CUDA event handles in exact given order without stopping on secondary errors,
-  ;; accumulating every non-nil error string encountered via join-rb-err.
+  ;; Destroys CUDA event handles in exact given order without stopping on secondary errors, accumulating every non-nil error string encountered via join-rb-err.
   (def- free-events-rev-err! ((sess rt/RtSession) (evs (list i64)) (err0 any)) -> any (!io !net !try)
     (if (null evs)
       err0
@@ -554,9 +540,7 @@
       (must (ring-attn-slice-seq! sess src0 full-h bh c s-tot 0 off0 c d) "gather zz0")
       (must (ring-attn-slice-seq! sess src1 full-h bh c s-tot 0 off1 c d) "gather zz1")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Forward Pass (Zig-Zag Load-Balanced Causal Ring FlashAttention-2)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns (k0 k1 v0 v1) handles for double-buffer index idx (0 or 1).
   (def- kv-buf ((rs RingAttnState) (idx i64)) -> (list i64)
@@ -597,8 +581,7 @@
          (fwd-block! rs q1 k0 v0 o1 l1 nil)
          (fwd-block! rs q1 k1 v1 o1 l1 nil)))))
 
-  ;; Executes ring steps [step, world) with double-buffered async K/V ring exchange.
-  ;; Step 0 reads directly from caller-owned init-kv (zero copy into k0a..v1a).
+  ;; Executes ring steps [step, world) with double-buffered async K/V ring exchange. Step 0 reads directly from caller-owned init-kv (zero copy into k0a..v1a).
   (def- fwd-loop! ((rs RingAttnState) (q0 i64) (q1 i64) (init-kv (list i64)) (step i64)
                    (overlap bool)) -> any (!io !net !try)
     (let ((w (ringattnstate-world rs)))
@@ -695,8 +678,7 @@
                           (ringattnstate-rank rs) (ringattnstate-world rs)
                           (ringattnstate-cfg rs) st2)))
 
-  ;; Runs Zig-Zag Ring FlashAttention-2 forward writing directly into rs's bound o0/o1/lse0/lse1 slots
-  ;; without populating norm0/norm1 (for selective-checkpointing callers that build norm in backward).
+  ;; Runs Zig-Zag Ring FlashAttention-2 forward writing directly into rs's bound o0/o1/lse0/lse1 slots without populating norm0/norm1 (for selective-checkpointing callers that build norm in backward).
   (def ring-attn-fwd-save! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
                             (overlap bool)) -> any (!io !net !try)
     (let* ((sess (ringattnstate-sess rs)) (cfg (ringattnstate-cfg rs))
@@ -713,8 +695,7 @@
         nil)
       t))
 
-  ;; Runs Zig-Zag Ring FlashAttention-2 forward on rank-local (q0, q1, k0, k1, v0, v1).
-  ;; Populates ring-attn-o0/o1, ring-attn-lse0/lse1 (and norm0/norm1 when need-bwd is set).
+  ;; Runs Zig-Zag Ring FlashAttention-2 forward on rank-local (q0, q1, k0, k1, v0, v1). Populates ring-attn-o0/o1, ring-attn-lse0/lse1 (and norm0/norm1 when need-bwd is set).
   (def ring-attn-fwd! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
                        (overlap bool)) -> any (!io !net !try)
     (ring-attn-fwd-save! rs q0 q1 k0 k1 v0 v1 overlap)
@@ -737,9 +718,7 @@
         (if (fx> (ringattnstate-world rs) 1) (must (cs/nccl-comm-sync! sess) "post-time comm sync") nil)
         (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Backward Pass (Zig-Zag Load-Balanced Causal Ring FlashAttention-2 Backward)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns (dk0 dk1 dv0 dv1) handles for double-buffer index idx (0 or 1).
   (def- dkv-buf ((rs RingAttnState) (idx i64)) -> (list i64)
@@ -985,8 +964,7 @@
       (make-ringattnstate sess pg r w (ringattnstate-cfg rs)
                           (put (ringattnstate-st rs) "bwd-final-buf" 2))))
 
-  ;; Runs Zig-Zag Ring FlashAttention-2 backward after ring-attn-fwd!.
-  ;; Returns updated RingAttnState whose ring-attn-dq0/1, dk0/1, dv0/1 hold this rank's exact grads.
+  ;; Runs Zig-Zag Ring FlashAttention-2 backward after ring-attn-fwd!. Returns updated RingAttnState whose ring-attn-dq0/1, dk0/1, dv0/1 hold this rank's exact grads.
   (def ring-attn-bwd! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
                        (do0 i64) (do1 i64)) -> RingAttnState (!io !net !try)
     (if (not (rg rs "need-bwd"))

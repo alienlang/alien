@@ -35,9 +35,7 @@
           m2-prefill! m2-decode-step! m2-decode-eager! m2-set-tokens! m2-set-state!
           m2-generate! m2-download-logits m2-download-i32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration & Derived Geometry
-  ;; ---------------------------------------------------------------------------
 
   ;; Hybrid Mamba-2 + Squared-ReLU MLP + NoPE GQA Attention configuration.
   (struct M2Config
@@ -132,9 +130,7 @@
                 (cons 'err "m2-parse-config-json: invalid or incomplete Nemotron-H config fields")
                 (cons 'ok (make-m2config nl d v eps pat mh mp sn ng ck ffn ah akv ahd)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; RPC & Allocation Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates a positive per-RPC request id from the monotonic clock.
   (def- next-id () -> i64 !io
@@ -198,9 +194,7 @@
   (def m2-download-logits ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try)
     (ok! "download logits" (rt/rt-download-f32 sess h)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-Level M2_* Kernel Wrappers
-  ;; ---------------------------------------------------------------------------
 
   ;; Loads the RT_M2_PTX module ahead of CUDA Graph capture.
   (def m2-prepare! ((sess rt/RtSession)) -> bool (!io !net !try)
@@ -276,9 +270,7 @@
     (m2-call! sess (j (list "M2_BF16_GEMV" x w out n k)))
     t)
 
-  ;; ---------------------------------------------------------------------------
   ;; Model Loading (HuggingFace Safetensors Directory)
-  ;; ---------------------------------------------------------------------------
 
   ;; Device handles for one hybrid layer (Mamba-2, Squared-ReLU MLP, or NoPE Attention).
   (struct M2Layer
@@ -406,9 +398,7 @@
   (def m2-model-free! ((sess rt/RtSession) (md M2Model)) -> bool (!io !net !try)
     (m2-free-all! sess (m2model-handles md)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Serving Engine & Whole-Step CUDA Graph Decode
-  ;; ---------------------------------------------------------------------------
 
   ;; Serving engine holding persistent Mamba-2 states, 4-layer paged KV caches, and decode graph.
   (struct M2Engine
@@ -676,9 +666,7 @@
     (ok! "set tok" (pa/pa-update-i32! sess (m2engine-tok e) toks))
     t)
 
-  ;; ---------------------------------------------------------------------------
   ;; Prefill & End-to-End Autoregressive Generation
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits one Mamba-2 prefill layer over [B, S] using shared scratch buffers.
   (def- prefill-mamba-layer! ((sess rt/RtSession) (e M2Engine) (ly M2Layer) (next-norm i64)
@@ -807,8 +795,7 @@
                        (pad-toks toks (m2engine-max-batch e)))
         (cons toks (if keep-logits logits 0)))))
 
-  ;; Prefills bp equal-length prompts, initializes all 24 Mamba-2 states + 4 KV caches, and returns
-  ;; (first-tokens . logits-handle-or-0). Caller must free logits handle when keep-logits is t.
+  ;; Prefills bp equal-length prompts, initializes all 24 Mamba-2 states + 4 KV caches, and returns (first-tokens . logits-handle-or-0). Caller must free logits handle when keep-logits is t.
   (def m2-prefill! ((sess rt/RtSession) (e M2Engine) (prompts (list any)) (keep-logits bool))
     -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
     (let* ((_ep (ok! "epoch push" (rt/rt-epoch-push sess)))

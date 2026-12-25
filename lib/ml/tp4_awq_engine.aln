@@ -27,9 +27,7 @@
           tp4-dma-warmup! tp4-upload-dec-half! tp4-upload-dec-pair! tp4-upload-meta-half! tp4-upload-meta-pair!)
   (import internal_util :only (cmds4))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure helpers & wire formatting
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns minimum of two fixnums.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -204,9 +202,7 @@
   (def- segs-ntoks ((segs (list any)) (acc i64)) -> i64
     (if (null segs) acc (segs-ntoks (cdr segs) (fx+ acc (length (nth 2 (car segs)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Parallel 4-GPU Pipelined AF_UNIX Daemon Transport
-  ;; ---------------------------------------------------------------------------
 
   ;; Monotonic-ish positive request id.
   (def- next-rid () -> str !io
@@ -376,9 +372,7 @@
              (v (tp4-parse-i! (map-get-or kv k "0") k)))
         (max-info-field (cdr ps) k (imax acc v)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Parallel TP4 AutoAWQ Checkpoint Loader (Zero CPU Dequantization)
-  ;; ---------------------------------------------------------------------------
 
   ;; Parses config.json from checkpoint dir into architecture map.
   (def- parse-cfg ((dir str)) -> any !fs-ro
@@ -501,9 +495,7 @@
   (def tp4-model-free! ((ss (list rt/RtSession)) (m any)) -> bool (!io !net !try)
     (tp4-free4-list! ss (get m 'handles)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unified Ragged Paged Attention + Zero-Bubble mb=2 Bucketed CUDA-Graph Engine
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates nl per-layer KV pools on all 4 ranks.
   (def- alloc-kv-pools! ((ss (list rt/RtSession)) (nl i64) (numel i64) (acc (list (list i64))))
@@ -600,8 +592,7 @@
       (progn (tp4-rpc-each! ss (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r ev)))) 30000) t)
       t))
 
-  ;; Allocates per-half activation scratch slots (h, xn, qkv, q, attn, proj, gu, act) so all kernels
-  ;; run without pointer offsets and use 128-bit L3_ADD_RMSNORM_BF16 / L3_SWIGLU_FUSED_BF16.
+  ;; Allocates per-half activation scratch slots (h, xn, qkv, q, attn, proj, gu, act) so all kernels run without pointer offsets and use 128-bit L3_ADD_RMSNORM_BF16 / L3_SWIGLU_FUSED_BF16.
   (def- alloc-act-half! ((ss (list rt/RtSession)) (c any) (m i64)) -> any (!io !net !try)
     (let* ((d (get c 'dim)) (hq (fx/ (get c 'n-heads) 4)) (hkv (fx/ (get c 'n-kv) 4))
            (hd (get c 'head-dim)) (fl (fx/ (get c 'ffn) 4))
@@ -613,8 +604,7 @@
       (map 'h h 'xn xn 'qkv qkv 'q q 'attn attn 'proj proj 'gu gu 'act act
            'handles (list h xn qkv q attn proj gu act))))
 
-  ;; Dequantizes every layer's AWQ W4 projections into BF16 once on GPU (~250ms, 35 GiB/GPU) for cuBLASLt
-  ;; Tensor-Core mixed/prefill buckets T >= 80 (hb >= 40); pure decode and mixed T <= 64 keep AWQ W4A16.
+  ;; Dequantizes every layer's AWQ W4 projections into BF16 once on GPU (~250ms, 35 GiB/GPU) for cuBLASLt Tensor-Core mixed/prefill buckets T >= 80 (hb >= 40); pure decode and mixed T <= 64 keep AWQ W4A16.
   (def- dequant-layers! ((ss (list rt/RtSession)) (c any) (ls (list any)) (acc (list any)))
     -> (list any) (!io !net !try)
     (if (null ls) (reverse acc)
@@ -640,8 +630,7 @@
       (let ((d0 (car ds)))
         (dense-hlist (cdr ds) (append (list (get d0 'qkv) (get d0 'o) (get d0 'gu) (get d0 'dn)) acc)))))
 
-  ;; Prepares cuBLASLt dense BF16 plans for each half-bucket row width hb of the dense T >= 80 buckets
-  ;; (engine passes 40 48 56 64 80 96 128 192 256 272 288 320 384 512 768 1024, filtered to hb <= mhalf).
+  ;; Prepares cuBLASLt dense BF16 plans for each half-bucket row width hb of the dense T >= 80 buckets (engine passes 40 48 56 64 80 96 128 192 256 272 288 320 384 512 768 1024, filtered to hb <= mhalf).
   (def- prep-dense-lt! ((ss (list rt/RtSession)) (e any) (ms (list i64))) -> bool (!io !net !try)
     (if (or (null ms) (null (get e 'dense))) t
       (let* ((m (car ms)) (c (get e 'cfg)) (d (get c 'dim)) (hd (get c 'head-dim))
@@ -802,8 +791,7 @@
          (list (nth 0 pair) (nth 1 pair) (get e 'dbt0) (get e 'dlen0)))
         (t (list (nth 2 pair) (nth 3 pair) (get e 'dbt1) (get e 'dlen1))))))
 
-  ;; Emits full unified step for bucket tt: T < 12 runs single-stream on half 0, T >= 12 runs mb=2 halves (hb = T/2);
-  ;; dec-p uses PAGED_ATTN_DECODE FlashDecoding, and non-decode T >= 80 uses the BF16 dense cache when enabled.
+  ;; Emits full unified step for bucket tt: T < 12 runs single-stream on half 0, T >= 12 runs mb=2 halves (hb = T/2); dec-p uses PAGED_ATTN_DECODE FlashDecoding, and non-decode T >= 80 uses the BF16 dense cache when enabled.
   (def- emit-forward! ((ss (list rt/RtSession)) (e any) (tt i64) (seq0 i64) (cap-p bool) (dec-p bool))
     -> i64 (!io !net !try)
     (let* ((md (get e 'model)) (c (get md 'cfg)) (d (get c 'dim)) (v (get c 'vocab))
@@ -847,8 +835,7 @@
             (let ((s3 (tp4-emit-head-half! ss e (get e 'mh0) ah0 rr s2)))
               (tp4-emit-head-half! ss e (get e 'mh1) ah1 rr s3)))))))
 
-  ;; Allocates exact-sized (dq0 da0 dq1 da1) decode attention slots per row width in rs (engine passes 1 2 4 6 8 10
-  ;; 12 14 16: single-stream T = 1/2/4/8 plus the hb = T/2 halves of decode buckets T = 12..32).
+  ;; Allocates exact-sized (dq0 da0 dq1 da1) decode attention slots per row width in rs (engine passes 1 2 4 6 8 10 12 14 16: single-stream T = 1/2/4/8 plus the hb = T/2 halves of decode buckets T = 12..32).
   (def- alloc-dec-bufs! ((ss (list rt/RtSession)) (ql i64) (rs (list i64)) (m any) (hs (list (list i64))))
     -> (pair any (list (list i64))) (!io !net !try)
     (if (null rs) (cons m hs)
@@ -1046,8 +1033,7 @@
       (let ((base (filter-le (list 1 16 32 64) max-rr nil)))
         (if (in-i64-list-p max-rr base) base (append base (list max-rr))))))
 
-  ;; Executes the smallest pre-compiled head batch in hmap covering nl logit rows, failing closed (never
-  ;; skipping the head and returning stale tokens) when no bucket in rrs, or no compiled batch, covers nl.
+  ;; Executes the smallest pre-compiled head batch in hmap covering nl logit rows, failing closed (never skipping the head and returning stale tokens) when no bucket in rrs, or no compiled batch, covers nl.
   (def tp4-run-head-map! ((ss (list rt/RtSession)) (hmap any) (rrs (list i64)) (nl i64)) -> bool (!io !net !try)
     (if (fx<= nl 0) t
       (let ((rb (tp4-bucket-of rrs nl)))
@@ -1365,8 +1351,7 @@
               (l1 (if (eq (car l0) 'ok) (recv-line0! fd0) l0)))
          (append (parse-toks-line l0 r0 nl0) (parse-toks-line l1 r1 nl1))))))
 
-  ;; Pipelined dual-half token read from rank 0 (1 RTT when both halves emit logits); both reply lines are
-  ;; always read before either is parsed, so an error reply on the first never desyncs rank 0's socket.
+  ;; Pipelined dual-half token read from rank 0 (1 RTT when both halves emit logits); both reply lines are always read before either is parsed, so an error reply on the first never desyncs rank 0's socket.
   (def tp4-read-toks0-pair! ((ss (list rt/RtSession)) (tok0 i64) (nl0 i64) (tok1 i64) (nl1 i64))
     -> (list i64) (!io !net !try)
     (cond
@@ -1388,8 +1373,7 @@
           ((fx= (nth 0 (car segs)) expect) (contiguous-from-p (cdr segs) (fx+ expect 1)))
           (t nil)))
 
-  ;; Gathers active block-table rows from authoritative bt into dedicated per-step decode scratch dbt
-  ;; (1 coalesced SV_COPY when contiguous, else row-by-row) and writes dlen. Never relies on a stale mirror.
+  ;; Gathers active block-table rows from authoritative bt into dedicated per-step decode scratch dbt (1 coalesced SV_COPY when contiguous, else row-by-row) and writes dlen. Never relies on a stale mirror.
   (def tp4-prep-dec-half! ((ss (list rt/RtSession)) (e any) (dbt (list i64)) (dlen (list i64))
                            (segs (list any)) (rows i64)) -> bool (!io !net !try)
     (let* ((lens (dec-lens-go segs rows nil))
@@ -1552,9 +1536,7 @@
           (tp4-read-toks0-pair! ss (nth 0 (get (get e 'mh0) 'tok)) nl0
                                    (nth 0 (get (get e 'mh1) 'tok)) nl1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared 4-GPU transport & serving infrastructure exports for sibling TP4 engines
-  ;; ---------------------------------------------------------------------------
 
   ;; Space-joins tokens into wire command.
   (def tp4-j ((xs (list any))) -> str (j xs))

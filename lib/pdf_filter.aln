@@ -36,9 +36,7 @@
     (let ((c (canonical-filter name)))
       (or (se? c "DCTDecode") (se? c "JPXDecode") (se? c "CCITTFaxDecode") (se? c "JBIG2Decode"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Flate
-  ;; ---------------------------------------------------------------------------
 
   ;; Strips trailing CR, LF, space and NUL bytes (stray end-of-line bytes counted in /Length).
   (def- rstrip-eol ((s str)) -> str
@@ -50,8 +48,7 @@
     (if (and (fx> k 0) (let ((b (byte s (fx- k 1)))) (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 0))))
       (rstrip-len s (fx- k 1)) k))
 
-  ;; Most bytes a failed decode of n input bytes can have produced before its error, at k output bytes per input byte
-  ;; (DEFLATE reaches 1,032), within the output budget; the whole budget when the error is the limit.
+  ;; Most bytes a failed decode of n input bytes can have produced before its error, at k output bytes per input byte (DEFLATE reaches 1,032), within the output budget; the whole budget when the error is the limit.
   (def- fail-work ((e str) (n i64) (k i64) (max-out i64)) -> i64
     (if (equal e (too-big)) max-out (let ((b (fx* k (fx+ n 1)))) (if (fx< b max-out) b max-out))))
 
@@ -63,8 +60,7 @@
   (def flate-decode ((raw str) (max-out i64)) -> (r/Result str str)
     (bind ((res (r/Result str str)) (_w i64)) (flate-decode-cost raw max-out) res))
 
-  ;; flate-decode plus the bytes its inflate passes produced (bounded by fail-work when one failed). A DEFLATE error
-  ;; inside the data fails at once: dropping trailing bytes cannot repair it.
+  ;; flate-decode plus the bytes its inflate passes produced (bounded by fail-work when one failed). A DEFLATE error inside the data fails at once: dropping trailing bytes cannot repair it.
   (def flate-decode-cost ((raw str) (max-out i64)) -> (values (r/Result str str) i64)
     (let ((cap (clamp-cap max-out)))
       (if (fx< cap 0)
@@ -100,9 +96,7 @@
   ;; Compresses data as a zlib stream at the given level (0..9).
   (def flate-encode ((data str) (level i64)) -> str (z/zlib-compress-level data level))
 
-  ;; ---------------------------------------------------------------------------
   ;; Predictors
-  ;; ---------------------------------------------------------------------------
 
   ;; Positive integer parameter of a DecodeParms dictionary, or the default when absent or invalid.
   (def- parm ((p po/Obj) (key str) (default i64)) -> i64
@@ -127,8 +121,7 @@
   ;; Absolute value of a fixnum.
   (def- fxabs ((x i64)) -> i64 (if (fx< x 0) (fx- x) x))
 
-  ;; Strictly self-tail-recursive PNG predictor loop over all rows and columns (O(1) stack under --wasm-no-tail-call).
-  ;; Rows alternate between the two halves of win; i == -1 starts the next row by reading and validating its filter byte.
+  ;; Strictly self-tail-recursive PNG predictor loop over all rows and columns (O(1) stack under --wasm-no-tail-call). Rows alternate between the two halves of win; i == -1 starts the next row by reading and validating its filter byte.
   (def- png-loop ((data str) (n i64) (row i64) (rows i64) (rb i64) (bpp i64) (win !u8-vec) (sb !strbuf)
                   (src i64) (cur i64) (prev i64) (ft i64) (i i64)) -> (r/Result str str)
     (cond
@@ -146,8 +139,7 @@
                 (v (fxand (fx+ raw (case ft ((1) left) ((2) up) ((3) (fxshr (fx+ left up) 1)) ((4) (paeth left up ul)) (else 0))) 255)))
            (png-loop data n row rows rb bpp (u8-vec-set win (fx+ cur i) v) (strbuf-push-byte! sb v) src cur prev ft (fx+ i 1))))))
 
-  ;; Reverses PNG prediction (filter byte per row: None, Sub, Up, Average, Paeth). A short final row is padded with
-  ;; zeros, as pypdf does. bpp is max(1, ceil(colors * bpc / 8)).
+  ;; Reverses PNG prediction (filter byte per row: None, Sub, Up, Average, Paeth). A short final row is padded with zeros, as pypdf does. bpp is max(1, ceil(colors * bpc / 8)).
   (def png-unpredict ((data str) (cols i64) (colors i64) (bpc i64) (max-out i64)) -> (r/Result str str)
     (let ((cap (clamp-cap max-out)))
       (cond
@@ -230,9 +222,7 @@
            (u8-to-str v 0 n (strbuf-new n))))
         (t data))))
 
-  ;; ---------------------------------------------------------------------------
   ;; ASCIIHex, ASCII85, RunLength
-  ;; ---------------------------------------------------------------------------
 
   ;; ASCIIHexDecode body loop: stops at '>', skips whitespace, pads an odd final digit, and checks max-out before growth.
   (def- ahx-loop ((s str) (i i64) (n i64) (hi i64) (sb !strbuf) (max-out i64)) -> (r/Result str str)
@@ -295,8 +285,7 @@
   (def- skip-plain-ws ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (po/ws? (byte s i))) (skip-plain-ws s (fx+ i 1) n) i))
 
-  ;; Decodes ASCII85Decode data (an optional "<~" prefix and the "~>" end marker are accepted; a missing end
-  ;; marker ends at the input's end, as pypdf tolerates).
+  ;; Decodes ASCII85Decode data (an optional "<~" prefix and the "~>" end marker are accepted; a missing end marker ends at the input's end, as pypdf tolerates).
   (def ascii85-decode ((s str) (max-out i64)) -> (r/Result str str)
     (let ((cap (clamp-cap max-out)))
       (if (fx< cap 0) (r/Err (too-big))
@@ -326,8 +315,7 @@
   ;; Encodes bytes as ASCII85Decode text terminated by "~>".
   (def ascii85-encode ((s str)) -> str (a85-enc s 0 (len s) (strbuf-new (fx+ (fx/ (fx* (len s) 5) 4) 8))))
 
-  ;; RunLengthDecode loop: literal runs (0..127), repeats (129..255) and EOD (128); a missing EOD ends at the
-  ;; input's end, as pypdf tolerates.
+  ;; RunLengthDecode loop: literal runs (0..127), repeats (129..255) and EOD (128); a missing EOD ends at the input's end, as pypdf tolerates.
   (def- rl-loop ((s str) (i i64) (n i64) (sb !strbuf) (max-out i64)) -> (r/Result str str)
     (if (fx>= i n) (r/Ok (strbuf-to-str sb))
       (let ((c (byte s i)))
@@ -350,9 +338,7 @@
       (if (fx< cap 0) (r/Err (too-big))
         (rl-loop s 0 (len s) (strbuf-new (cap-len (fx+ (len s) 16) cap)) cap))))
 
-  ;; ---------------------------------------------------------------------------
   ;; LZW (ISO 32000-1 7.4.4)
-  ;; ---------------------------------------------------------------------------
 
   ;; Code width for the next code given the table size and the EarlyChange flag.
   (def- lzw-width ((size i64) (early i64)) -> i64
@@ -387,8 +373,7 @@
   (def- lzw-push-rev ((rev &u8-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n) sb (lzw-push-rev rev (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref rev i)))))
 
-  ;; LZW decode loop using flat 32 KiB tab (prefix<<16|first<<8|suffix, len) and 4 KiB scratch rev buffer.
-  ;; prev is the previous code (-1 right after a clear, which resets size to 258 without reallocating).
+  ;; LZW decode loop using flat 32 KiB tab (prefix<<16|first<<8|suffix, len) and 4 KiB scratch rev buffer. prev is the previous code (-1 right after a clear, which resets size to 258 without reallocating).
   (def- lzw-loop ((s str) (bp i64) (tab !i32-vec) (rev !u8-vec) (size i64) (prev i64) (early i64)
                   (sb !strbuf) (max-out i64)) -> (r/Result str str)
     (let* ((w (lzw-width size early)) (code (lzw-code s bp w)))
@@ -424,16 +409,13 @@
         (t (lzw-loop s 0 (i32-vec-make 8192 0) (u8-vec-make 4096 0) 258 -1 early
                      (strbuf-new (cap-len (fx+ (fx* (len s) 2) 16) cap)) cap)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Filter chains
-  ;; ---------------------------------------------------------------------------
 
   ;; Applies one decode filter (canonical or abbreviated name) with its DecodeParms within max-out bytes.
   (def decode-one ((data str) (name str) (parms po/Obj) (max-out i64)) -> (r/Result str str)
     (bind ((res (r/Result str str)) (_w i64)) (decode-one-cost data name parms max-out) res))
 
-  ;; decode-one plus the bytes the filter produced (its predictor's output included), or the most it could have
-  ;; produced before an error: input bytes times 1,032 for Flate, 4,096 for LZW, 64 for RunLength, 4 for ASCII85.
+  ;; decode-one plus the bytes the filter produced (its predictor's output included), or the most it could have produced before an error: input bytes times 1,032 for Flate, 4,096 for LZW, 64 for RunLength, 4 for ASCII85.
   (def- decode-one-cost ((data str) (name str) (parms po/Obj) (max-out i64)) -> (values (r/Result str str) i64)
     (let ((c (canonical-filter name)))
       (cond
@@ -453,8 +435,7 @@
   (def- with-work ((res (r/Result str str)) (n i64) (k i64) (max-out i64)) -> (values (r/Result str str) i64)
     (values res (match res ((r/Ok d) (len d)) ((r/Err e) (fail-work e n k max-out)))))
 
-  ;; Applies the predictor to a decoded result; w is the decoding work so far and the predictor adds its output (or
-  ;; its input, when it fails).
+  ;; Applies the predictor to a decoded result; w is the decoding work so far and the predictor adds its output (or its input, when it fails).
   (def- predict ((res (r/Result str str)) (w i64) (parms po/Obj) (max-out i64)) -> (values (r/Result str str) i64)
     (match res
       ((r/Err e) (values (r/Err e) w))

@@ -18,9 +18,7 @@
           jagged-dense-bmm-grid jagged-jagged-bmm-grid
           jagged-dense-bmm-ref jagged-jagged-bmm-ref)
 
-  ;; ---------------------------------------------------------------------------
   ;; Dtype and offset-type validation
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff dt is a supported floating-point dtype (f32, bf16, f16).
   (def jagged-bmm-dt-p ((dt any)) -> bool
@@ -48,9 +46,7 @@
     (let ((pr (fe/parse-kernel ast)))
       (if (eq (car pr) 'err) pr (gv/verify-kernel (cdr pr)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Element conversion and race-free masked-u32 store helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Underlying GPU-IR slice storage type for dt (f32 or packed u32 for 16-bit floats).
   (def- slice-ty ((dt sym)) -> sym
@@ -116,8 +112,7 @@
                         (widx i64 (shr (+ (* tr1 ,ndim) (+ n0 co)) 1)))
                    (put! out widx (bit-or lo (shl hi (cast u32 16))))))))))))
 
-  ;; Emits the post-loop boundary store joining even row 2*p (col N-1) and odd row 2*p+1 (col 0),
-  ;; falling back to race-free masked-u32 RMW on the sole final row when total rows is odd.
+  ;; Emits the post-loop boundary store joining even row 2*p (col N-1) and odd row 2*p+1 (col 0), falling back to race-free masked-u32 RMW on the sole final row when total rows is odd.
   (def- odd-boundary-stmt ((rbase sym) (rmax sym) (ndim sym)) -> any
     `(if (< tid32 8)
        (let* ((p i32 tid32)
@@ -130,9 +125,7 @@
                (put! out wb (bit-or lo (shl (shared-at first_odd p) (cast u32 16))))
                ,(store-half-tail 'out 'wb 'lo)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. jagged_dense_bmm_broadcast_add: Out[total_L, N] = Jagged @ Dense + Bias
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits the output store for one 2x2 micro-tile in jagged-dense-bmm-ast (f32 or even-N 16-bit).
   (def- jd-store-stmt ((dt sym)) -> any
@@ -153,8 +146,7 @@
            (if (< r1 seq_end)
              (put! out (shr (+ (* r1 n_dim) c0) 1) ,(pack-pair dt 'acc10 'acc11)))))))
 
-  ;; Tiled shared-memory jagged_dense_bmm_broadcast_add kernel (32x32x16 CTA tile, 256 threads).
-  ;; Handles f32 for any K/N and bf16/f16 for even N and any K. Empty sequences exit immediately.
+  ;; Tiled shared-memory jagged_dense_bmm_broadcast_add kernel (32x32x16 CTA tile, 256 threads). Handles f32 for any K/N and bf16/f16 for even N and any K. Empty sequences exit immediately.
   (def jagged-dense-bmm-ast ((dt sym) (off-ty sym)) -> any
     (let* ((d (assert-dt! dt "jagged-dense-bmm-ast"))
            (ot (assert-off-ty! off-ty "jagged-dense-bmm-ast"))
@@ -314,9 +306,7 @@
       (jagged-dense-bmm-odd-ast dt off-ty)
       (jagged-dense-bmm-ast dt off-ty)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. jagged_jagged_bmm_reduce_sum: Out[B, D1, D2] = sum_t A[t, D1] * B[t, D2]
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits the output store for one 2x2 micro-tile in jagged-jagged-bmm-ast (f32 or even-D2 16-bit).
   (def- jj-store-stmt ((dt sym)) -> any
@@ -337,8 +327,7 @@
            (if (< r1 d1_dim)
              (put! out (shr (+ out_b (+ (* r1 d2_dim) c0)) 1) ,(pack-pair dt 'acc10 'acc11)))))))
 
-  ;; Tiled shared-memory jagged_jagged_bmm_reduce_sum kernel (32x32 output tile, BT=16, 256 threads).
-  ;; Deterministic 0-atomic FP32 accumulation per (b, d1, d2); empty sequences write exact 0.0.
+  ;; Tiled shared-memory jagged_jagged_bmm_reduce_sum kernel (32x32 output tile, BT=16, 256 threads). Deterministic 0-atomic FP32 accumulation per (b, d1, d2); empty sequences write exact 0.0.
   (def jagged-jagged-bmm-ast ((dt sym) (off-ty sym)) -> any
     (let* ((d (assert-dt! dt "jagged-jagged-bmm-ast"))
            (ot (assert-off-ty! off-ty "jagged-jagged-bmm-ast"))
@@ -412,8 +401,7 @@
                (set! b (+ b bstep))))
            (progn)))))
 
-  ;; Race-free odd-D2 16-bit (bf16/f16) jagged_jagged_bmm_reduce_sum kernel (16 flat (b,d1) rows/CTA).
-  ;; Handles arbitrary odd B, D1, D2 with empty sequences -> exact 0.0 and zero canary-sentinel clobber.
+  ;; Race-free odd-D2 16-bit (bf16/f16) jagged_jagged_bmm_reduce_sum kernel (16 flat (b,d1) rows/CTA). Handles arbitrary odd B, D1, D2 with empty sequences -> exact 0.0 and zero canary-sentinel clobber.
   (def jagged-jagged-bmm-odd-ast ((dt sym) (off-ty sym)) -> any
     (let* ((d (assert-dt! dt "jagged-jagged-bmm-odd-ast"))
            (_h (if (eq d 'f32) (error "jagged-jagged-bmm-odd-ast: only for bf16 or f16") d))
@@ -475,9 +463,7 @@
       (jagged-jagged-bmm-odd-ast dt off-ty)
       (jagged-jagged-bmm-ast dt off-ty)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Launch grid helpers and pure FP64 references
-  ;; ---------------------------------------------------------------------------
 
   ;; Grid dimensions (gx gy gz) for jagged-dense-bmm-ast-for (clamps gy <= 65535 for batch grid-stride).
   (def jagged-dense-bmm-grid ((dt sym) (b-cnt i64) (total-l i64) (n-dim i64)) -> (list i64)

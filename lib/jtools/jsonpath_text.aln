@@ -14,8 +14,7 @@
   (import json_scan :as scan)
   (import jtools.jsonpath_lex :as lex)
 
-  ;; Extra steps charged for work proportional to text size (one per 64 bytes), so long member names and strings
-  ;; cannot multiply the cost of one step.
+  ;; Extra steps charged for work proportional to text size (one per 64 bytes), so long member names and strings cannot multiply the cost of one step.
   (def- text-cost ((n i64)) -> i64
     (fxshr n 6))
 
@@ -135,8 +134,7 @@
         ((fx< k 0) (res/Ok (reverse (cons tok acc))))
         (t (ptr-split ptr (fx+ k 1) n (cons tok acc))))))
 
-  ;; Decodes ~0 and ~1 in one token, or nil when a "~" is not followed by "0" or "1". Decoding only shrinks a token,
-  ;; so it writes into one buffer of the token's size (two list cells per escape held 788 MB live for a 16 MB pointer).
+  ;; Decodes ~0 and ~1 in one token, or nil when a "~" is not followed by "0" or "1". Decoding only shrinks a token, so it writes into one buffer of the token's size (two list cells per escape held 788 MB live for a 16 MB pointer).
   (def- ptr-unescape ((tok str)) -> (? str)
     (let ((k (bytes-find-byte tok 0 126)))
       (if (fx< k 0) tok (ptr-unescape-loop tok 0 k (len tok) (strbuf-new (len tok))))))
@@ -206,8 +204,7 @@
          (let ((i (lex/digits-val s st en 0)))
            (if (if end (fx> i n) (fx>= i n)) -2 i))))))
 
-  ;; Decodes an array token against length n: the index, n for "-" when end is allowed (add), or -1 (not an index:
-  ;; leading zeros, signs or other bytes), -2 (out of range) or -3 ("-" names no existing element).
+  ;; Decodes an array token against length n: the index, n for "-" when end is allowed (add), or -1 (not an index: leading zeros, signs or other bytes), -2 (out of range) or -3 ("-" names no existing element).
   (def- arr-index ((tok str) (n i64) (end bool)) -> i64
     (arr-index-span tok 0 (len tok) n end))
 
@@ -268,8 +265,7 @@
                              ((fx< b 32) 6)
                              (t 1)))))))
 
-  ;; Renders path steps whose normalized path is known to fit, writing every piece into one buffer of the exact size
-  ;; (a list of pieces per escaped byte held 400 MB live for a 5 MB control-byte member name).
+  ;; Renders path steps whose normalized path is known to fit, writing every piece into one buffer of the exact size (a list of pieces per escaped byte held 400 MB live for a 5 MB control-byte member name).
   (def- path-join ((steps (list (or str i64)))) -> str
     (strbuf-to-str (path-pieces steps (strbuf-push-byte! (strbuf-new (steps-bytes steps 1 (max-path-bytes))) 36))))
 

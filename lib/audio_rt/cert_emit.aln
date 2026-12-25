@@ -42,8 +42,7 @@
            (filter-placed (cdr ps) want-const (cons (car ps) acc)))
           (t (filter-placed (cdr ps) want-const acc))))
 
-  ;; Per-region layout propositions: positive bytes, base alignment covers region alignment, offset alignment,
-  ;; in-bounds, and consecutive non-overlap.
+  ;; Per-region layout propositions: positive bytes, base alignment covers region alignment, offset alignment, in-bounds, and consecutive non-overlap.
   (def- area-props ((ps (list lay/Placed)) (base-al i64) (hi i64) (prev-end i64) (acc (list str))) -> (list str)
     (if (null ps) (reverse acc)
       (let* ((pl (car ps))
@@ -147,8 +146,7 @@
            w " ≤ " cnt " ∧ ((wordEval env " le ").toInt + " w ") * " eb " ≤ 134217728 ∧ (0 : Int) < " w
            " ∧ (" w " : Int) ≤ " cnt ")")))
 
-  ;; Emit the Lean tactic block proving one `AccessSite` (uses `dsimp` so BitVec.toInt is never unfolded and
-  ;; unusedSimpArgs never fires under -DwarningAsError=true).
+  ;; Emit the Lean tactic block proving one `AccessSite` (uses `dsimp` so BitVec.toInt is never unfolded and unusedSimpArgs never fires under -DwarningAsError=true).
   (def- site-proof ((a bnd/AccessSite) (ind str)) -> str
     (let* ((ls (bnd/accesssite-loops a))
            (vars (site-vars ls (bnd/accesssite-idx a)))
@@ -273,8 +271,7 @@
              (work-terms nm (cdr sts) (fx+ si 1) fr-acc (cat runs-acc " + " re) (cat pcost-acc " + " re " * " sb) da)))
           (_ (work-terms nm (cdr sts) (fx+ si 1) fr-acc runs-acc pcost-acc da))))))
 
-  ;; Emit `  have hs<i> : staticBound <nm>_step_<i>_prog = <cost> := by decide +kernel` lines for every step of `sts`
-  ;; (kernel evaluation, so deep step ASTs do not hit the elaborator recursion limit that `rfl` reaches).
+  ;; Emit `  have hs<i> : staticBound <nm>_step_<i>_prog = <cost> := by decide +kernel` lines for every step of `sts` (kernel evaluation, so deep step ASTs do not hit the elaborator recursion limit that `rfl` reaches).
   (def- emit-step-cost-haves ((nm str) (sts (list ir/Step)) (si i64) (acc str)) -> str
     (if (null sts) acc
       (emit-step-cost-haves nm (cdr sts) (fx+ si 1)
@@ -344,8 +341,7 @@
   (def cert-for-program ((p sc/Program)) -> (res/Result str str)
     (cert-for-program-sfx p ""))
 
-  ;; Validate `p` and emit its profile-qualified (`_fused` / `_unfused`) Lean 4 certificate section so
-  ;; both `fused` and `unfused` variants of the same kernel coexist without theorem-name collisions.
+  ;; Validate `p` and emit its profile-qualified (`_fused` / `_unfused`) Lean 4 certificate section so both `fused` and `unfused` variants of the same kernel coexist without theorem-name collisions.
   (def cert-for-program-profile ((p sc/Program)) -> (res/Result str str)
     (cert-for-program-sfx p (if (ir/kernel-fused (sc/program-kernel p)) "_fused" "_unfused")))
 

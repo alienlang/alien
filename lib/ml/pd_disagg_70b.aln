@@ -26,9 +26,7 @@
           pd-decode-steps! pd-decode-step-latencies!
           pd-sort-i64 pd-percentile-i64 pd-bw-gbps pd-prefix-hash pd-route-request)
 
-  ;; ---------------------------------------------------------------------------
   ;; Wire RPC helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Sends one V1-framed LLAMA3_KV_* command and checks the echoed request id.
   (def- kvx-req! ((sess rt/RtSession) (parts (list str))) -> (pair sym any) (!io !net !try)
@@ -62,26 +60,21 @@
           (parse-u64s parts nil)
           (cons 'err (cat "KV transfer expected " (str n) " fields, got " (str (len parts))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level KV transfer RPC wrappers
-  ;; ---------------------------------------------------------------------------
 
-  ;; Sends cached KV pages of src-seq (1..n-tokens) and first-tok over xfer-pg to peer.
-  ;; Mode is "bulk", "bulk_fp8", or "layer". Returns (ok . (wall-us bytes n-blocks wire-kv)).
+  ;; Sends cached KV pages of src-seq (1..n-tokens) and first-tok over xfer-pg to peer. Mode is "bulk", "bulk_fp8", or "layer". Returns (ok . (wall-us bytes n-blocks wire-kv)).
   (def kvx-send! ((sess rt/RtSession) (xfer-pg i64) (peer i64) (src-seq i64)
                   (n-tokens i64) (first-tok i64) (mode str)) -> (pair sym any) (!io !net !try)
     (kvx-parse-n (kvx-req! sess (list "LLAMA3_KV_SEND" (str xfer-pg) (str peer)
                                       (str src-seq) (str n-tokens) (str first-tok) mode)) 4))
 
-  ;; Receives KV pages into dst-seq from peer (sync bounded wait on kv_stream).
-  ;; Returns (ok . (wall-us bytes n-tokens first-tok wire-kv)).
+  ;; Receives KV pages into dst-seq from peer (sync bounded wait on kv_stream). Returns (ok . (wall-us bytes n-tokens first-tok wire-kv)).
   (def kvx-recv! ((sess rt/RtSession) (xfer-pg i64) (peer i64) (dst-seq i64)
                   (set-step bool) (mode str)) -> (pair sym any) (!io !net !try)
     (kvx-parse-n (kvx-req! sess (list "LLAMA3_KV_RECV" (str xfer-pg) (str peer)
                                       (str dst-seq) (if set-step "1" "0") mode)) 5))
 
-  ;; Posts a non-blocking bulk KV receive onto kv_stream into the staging buffer.
-  ;; Returns (ok . (bytes n-blocks)) immediately so Decode can continue CUDA Graph steps.
+  ;; Posts a non-blocking bulk KV receive onto kv_stream into the staging buffer. Returns (ok . (bytes n-blocks)) immediately so Decode can continue CUDA Graph steps.
   (def kvx-recv-async! ((sess rt/RtSession) (xfer-pg i64) (peer i64)
                         (n-tokens i64) (wire-kv i64)) -> (pair sym any) (!io !net !try)
     (kvx-parse-n (kvx-req! sess (list "LLAMA3_KV_RECV_ASYNC" (str xfer-pg) (str peer)
@@ -92,22 +85,18 @@
     (let ((r (kvx-parse-n (kvx-req! sess (list "LLAMA3_KV_RECV_POLL")) 1)))
       (if (eq (car r) 'err) r (cons 'ok (fx= (car (cdr r)) 1)))))
 
-  ;; Waits for the pending async KV receive, validates header, and unpacks into dst-seq.
-  ;; Returns (ok . (total-us unpack-us bytes n-tokens first-tok wire-kv)).
+  ;; Waits for the pending async KV receive, validates header, and unpacks into dst-seq. Returns (ok . (total-us unpack-us bytes n-tokens first-tok wire-kv)).
   (def kvx-recv-commit! ((sess rt/RtSession) (dst-seq i64) (set-step bool)) -> (pair sym any) (!io !net !try)
     (kvx-parse-n (kvx-req! sess (list "LLAMA3_KV_RECV_COMMIT" (str dst-seq) (if set-step "1" "0"))) 6))
 
-  ;; Runs the final prefill step (B=1 or spec=R) while pipelining layer L KV transfer
-  ;; on kv_stream concurrently with layer L FFN and layer L+1 compute.
-  ;; Returns (ok . (total-us compute-us exposed-us bytes first-tok)).
+  ;; Runs the final prefill step (B=1 or spec=R) while pipelining layer L KV transfer on kv_stream concurrently with layer L FFN and layer L+1 compute. Returns (ok . (total-us compute-us exposed-us bytes first-tok)).
   (def kvx-prefill-pipe! ((sess rt/RtSession) (xfer-pg i64) (peer i64) (src-seq i64)
                           (p i64) (valid-cnt i64) (toks (list i64))) -> (pair sym any) (!io !net !try)
     (kvx-parse-n (kvx-req! sess (append (list "LLAMA3_KV_PREFILL_PIPE" (str xfer-pg) (str peer)
                                               (str src-seq) (str p) (str valid-cnt))
                                         (_cu/join-ints-loop toks nil))) 5))
 
-  ;; Matching layer-pipelined KV receiver on Decode ranks.
-  ;; Returns (ok . (wall-us bytes n-tokens first-tok wire-kv)).
+  ;; Matching layer-pipelined KV receiver on Decode ranks. Returns (ok . (wall-us bytes n-tokens first-tok wire-kv)).
   (def kvx-recv-pipe! ((sess rt/RtSession) (xfer-pg i64) (peer i64)
                        (dst-seq i64) (set-step bool)) -> (pair sym any) (!io !net !try)
     (kvx-parse-n (kvx-req! sess (list "LLAMA3_KV_RECV_PIPE" (str xfer-pg) (str peer)
@@ -117,12 +106,9 @@
   (def kvx-info! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
     (kvx-parse-n (kvx-req! sess (list "LLAMA3_KV_INFO")) 4))
 
-  ;; ---------------------------------------------------------------------------
   ;; 8-GPU Disaggregated 4P + 4D Process Group Mesh via DIST_SPLIT
-  ;; ---------------------------------------------------------------------------
 
-  ;; Holds the 8-GPU world communicator, TP=4 pool communicator (prefill or decode),
-  ;; and dedicated 2-rank shard-local KV transfer lane communicator for one rank.
+  ;; Holds the 8-GPU world communicator, TP=4 pool communicator (prefill or decode), and dedicated 2-rank shard-local KV transfer lane communicator for one rank.
   (struct PdMesh
     (world-pg i64)
     (tp-pg i64)
@@ -141,8 +127,7 @@
           (tp-r (fxmod world-rank 4)))
       (list pool tp-r tp-r pool (if (fx= pool 0) 1 0))))
 
-  ;; Initializes the 8-GPU world group (pg 0) and splits it into TP=4 pools (pg 1)
-  ;; and 4 parallel 2-rank KV transfer lanes (pg 2) with zero extra TCP ports.
+  ;; Initializes the 8-GPU world group (pg 0) and splits it into TP=4 pools (pg 1) and 4 parallel 2-rank KV transfer lanes (pg 2) with zero extra TCP ports.
   (def pd-mesh-init! ((sess rt/RtSession) (world-rank i64) (host str) (port i64)
                       (token str) (timeout-ms i64)) -> (pair sym any) (!io !net !try)
     (if (or (fx< world-rank 0) (fx>= world-rank 8))
@@ -176,9 +161,7 @@
            (r0 (rt/rt-dist-destroy sess (pdmesh-world-pg m))))
       (cond ((eq (car r2) 'err) r2) ((eq (car r1) 'err) r1) ((eq (car r0) 'err) r0) (t (cons 'ok t)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Prefill & Decode execution helpers (B=1, spec=R chunked, and pipelined)
-  ;; ---------------------------------------------------------------------------
 
   ;; Pads a token list with zeros to exact length r for causal spec=R chunked prefill.
   (def- pad-chunk ((xs (list i64)) (r i64)) -> (list i64)
@@ -193,8 +176,7 @@
         r
         (cons 'ok (cons (fx/ (fx- (sys-time-ns) t0) 1000) (cdr r))))))
 
-  ;; Feeds tokens [0..n-2] on a B=1 engine, then runs final token via kvx-prefill-pipe!.
-  ;; Returns (ok . (prefill-us total-last-us compute-last-us exposed-us bytes first-tok)).
+  ;; Feeds tokens [0..n-2] on a B=1 engine, then runs final token via kvx-prefill-pipe!. Returns (ok . (prefill-us total-last-us compute-last-us exposed-us bytes first-tok)).
   (def pd-prefill-b1-pipe! ((sess rt/RtSession) (m PdMesh) (tokens (list i64))) -> (pair sym any) (!io !net !try)
     (let ((n (len tokens)))
       (if (fx<= n 0)
@@ -230,8 +212,7 @@
           (let ((g-tok (nth (fx+ 2 (fx+ r (fx- valid 1))) (cdr rep))))
             (chunked-go! sess tp-rank r (fx+ pos valid) (cdr sp) g-tok))))))
 
-  ;; Prefills arbitrary-length prompt tokens on a spec=R engine (10x faster than B=1,
-  ;; bit-identical to B=1,bi). Returns (ok . (prefill-us . first-tok)).
+  ;; Prefills arbitrary-length prompt tokens on a spec=R engine (10x faster than B=1, bit-identical to B=1,bi). Returns (ok . (prefill-us . first-tok)).
   (def pd-prefill-chunked! ((sess rt/RtSession) (tp-rank i64) (chunk-r i64)
                             (tokens (list i64))) -> (pair sym any) (!io !net !try)
     (if (or (null tokens) (fx< chunk-r 2))
@@ -295,9 +276,7 @@
     (let ((r (decode-loop! sess n-steps nil nil)))
       (if (eq (car r) 'err) r (cons 'ok (car (cdr r))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure statistics & prefix-aware DP=2 routing helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Sorts an i64 list in ascending order.
   (def pd-sort-i64 ((xs (list i64))) -> (list i64)
@@ -458,9 +437,7 @@
        (min-load-idx (cdr loads) (fx+ i 1) i (car loads)))
       (t (min-load-idx (cdr loads) (fx+ i 1) best-i best-v))))
 
-  ;; Prefix-aware load-balanced router for a DP=N cluster.
-  ;; Routes to the replica holding the cached prefix unless its load exceeds the
-  ;; least-loaded replica by more than 2; returns (replica-id . prefix-hit-bool).
+  ;; Prefix-aware load-balanced router for a DP=N cluster. Routes to the replica holding the cached prefix unless its load exceeds the least-loaded replica by more than 2; returns (replica-id . prefix-hit-bool).
   (def pd-route-request ((tokens (list i64)) (loads (list i64)) (prefix-map any)) -> (pair i64 bool)
     (let* ((key (str (pd-prefix-hash tokens)))
            (cached (map-get-or prefix-map key -1))

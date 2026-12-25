@@ -46,8 +46,7 @@
         (ir/SSet "a4" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd b0 (ir/IConst 16))) (ir/XVar "a4")))
         (ir/SSet "a5" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd b0 (ir/IConst 20))) (ir/XVar "a5"))))))
 
-  ;; Reusable tiled GRU emitter (`N = 24 * ntiles`, `SIGMOID`/`SIGMOID`/`RELU`), reading `in-rn[0..m-1]`
-  ;; and updating `st-rn[0..n-1]` via `safe-v4`.
+  ;; Reusable tiled GRU emitter (`N = 24 * ntiles`, `SIGMOID`/`SIGMOID`/`RELU`), reading `in-rn[0..m-1]` and updating `st-rn[0..n-1]` via `safe-v4`.
   (def- emit-rnnoise-gru ((fused bool) (pfx str) (m i64) (n i64) (in-rn str) (st-rn str)
                           (w-in-off i64) (w-rec-off i64) (b-off i64)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
@@ -145,8 +144,7 @@
           (append (rnf/emit-sigmoid-rn "do" (ir/XLoad f32 "rn_g" (ir/IVar "o")) "gv")
                   (list (ir/SStore f32 "rn_g" (ir/IVar "o") (ir/XVar "gv"))))))))
 
-  ;; Emit full `compute_rnn` (`rnn.c:133-152`): reads `rn_feat[0..41]`, updates GRU states, writes `rn_g[0..21]`
-  ;; and `rn_f[1] = vad_prob`.
+  ;; Emit full `compute_rnn` (`rnn.c:133-152`): reads `rn_feat[0..41]`, updates GRU states, writes `rn_g[0..21]` and `rn_f[1] = vad_prob`.
   (def emit-rnnoise-rnn ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (g4 (ir/IMulc 4 (ir/IVar "g"))))
       (append
@@ -271,8 +269,7 @@
                 (ir/SStore f32 "rn_smem" (ir/IVar "i")
                            (rnf/safe-f (ir/XLoad f32 "rn_xwin" (ir/IAdd (ir/IConst 480) (ir/IVar "i"))))))))))))
 
-  ;; Full 480-sample RNNoise block: unpack-once -> HPF -> features -> (if active: RNN + pitch_filter + gains)
-  ;; -> frame_synthesis (FloatS16 in `rn_out[0..479]`, raw VAD in `rn_f[1]`, smoothed VAD in `rn_f[2]`).
+  ;; Full 480-sample RNNoise block: unpack-once -> HPF -> features -> (if active: RNN + pitch_filter + gains) -> frame_synthesis (FloatS16 in `rn_out[0..479]`, raw VAD in `rn_f[1]`, smoothed VAD in `rn_f[2]`).
   (def emit-rnnoise-block ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (append (rnf/emit-rnnoise-unpack-once)
@@ -332,8 +329,7 @@
                           (append (emit-rnnoise-block fused) (rn-scale-out-stmts))
                           nil nil (rnw/rnnoise-const-inits))))
 
-  ;; Certified `W10c_neural_voice` Program (`adsp_w10c_neural_voice`, 48 kHz, 480 fr, `1 in -> 2 out`:
-  ;; ch0 = denoised + AGC2 speech audio, ch1 = sample-held smoothed VAD `0.7*prev + 0.3*vad_prob`).
+  ;; Certified `W10c_neural_voice` Program (`adsp_w10c_neural_voice`, 48 kHz, 480 fr, `1 in -> 2 out`: ch0 = denoised + AGC2 speech audio, ch1 = sample-held smoothed VAD `0.7*prev + 0.3*vad_prob`).
   (def w10c-neural-voice-program ((fused bool)) -> sc/Program
     (let* ((f32 (ir/TF32))
            (regs (append (rnw/rnnoise-const-regions)

@@ -140,9 +140,7 @@
     (scale f64)
     (slab-mc i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Limits, numeric validation, math, PRNG, and slab utilities
-  ;; ---------------------------------------------------------------------------
 
   ;; Default safe resource limits bounded by Alien's 33,554,432 packed-vector and 64 MiB string caps.
   (def default-ann-limits () -> AnnLimits
@@ -428,8 +426,7 @@
       ((ann-finite? (f32-vec-ref v i)) (ann-tail-finite? v (fx+ i 1) end))
       (t nil)))
 
-  ;; Prepares an augmented SIMD slab with automatic centering + exact power-of-two scaling for L2/Cosine/Dot.
-  ;; Guards n, dim, and 61-bit products (n * dim, n * stride) before any allocation or scan.
+  ;; Prepares an augmented SIMD slab with automatic centering + exact power-of-two scaling for L2/Cosine/Dot. Guards n, dim, and 61-bit products (n * dim, n * stride) before any allocation or scan.
   (def- ann-build-slab-xform ((mc i64) (data f32-vec) (n i64) (dim i64)) -> (res/Result SlabPrep str)
     (if (or (fx< n 0) (fx> n 33554432) (fx<= dim 0) (fx> dim 33554424))
       (res/Err "ann: invalid slab dimensions")
@@ -488,8 +485,7 @@
                                    (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
                          (res/Ok (make-slabprep (car pr) (cdr pr) empty-c sc 2))))))))))))))
 
-  ;; Builds an uncentered augmented SIMD slab (stride = (dim+8)&-8) and exact f64 norms2 from flat f32-vec data.
-  ;; Guards n, dim, and 61-bit products (n * dim, n * stride) so wrapped/oversized dimensions fail closed with Err.
+  ;; Builds an uncentered augmented SIMD slab (stride = (dim+8)&-8) and exact f64 norms2 from flat f32-vec data. Guards n, dim, and 61-bit products (n * dim, n * stride) so wrapped/oversized dimensions fail closed with Err.
   (def ann-build-slab ((mc i64) (data f32-vec) (n i64) (dim i64)) -> (res/Result (pair f32-vec f64-vec) str)
     (if (or (fx< n 0) (fx> n 33554432) (fx<= dim 0) (fx> dim 33554424))
       (res/Err "ann: invalid slab dimensions")
@@ -780,9 +776,7 @@
     (let ((nc (imin total (imax 1 chunks))))
       (if (fx<= total 0) (vec) (chunk-ranges-loop total nc 0 0 nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. HNSW configuration and index validation
-  ;; ---------------------------------------------------------------------------
 
   ;; Default HNSW configuration ('l2, M=16, ef_construction=128, ef_search=64, deterministic seed).
   (def default-hnsw-config () -> HnswConfig
@@ -871,9 +865,7 @@
                     (and (ann-in-range? (hnswindex-entry-point idx) 0 (fx- n 1))
                          (ann-in-range? (hnswindex-max-layer idx) 0 64))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Flat graph addressing, scratch layout, and greedy/beam helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Starting lane of node u's adjacency block [cnt, id0, id1, ...] at layer l in the flat graph slab.
   (def- graph-blk ((n i64) (b0 i64) (bu i64) (uoff i32-vec) (u i64) (layer i64)) -> i64
@@ -906,9 +898,7 @@
       g
       (zero-pad-adj! (i32-vec-set g (fx+ base j) 0) base (fx+ j 1) max-deg)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. HNSW graph construction (Algorithm 1 + Algorithm 2 + Algorithm 4)
-  ;; ---------------------------------------------------------------------------
 
   ;; @opt-hot Assigns deterministic SplitMix64 levels and upper-layer slot prefix offsets for nodes [i..n).
   (def- assign-levels ((i i64) (n i64) (ml f64) (rng i64) (up-cur i64)
@@ -1293,9 +1283,7 @@
           (res/Err "hnsw: id out of range")
           (res/Ok (not (fx= (u8-vec-ref (hnswindex-deleted idx) (ann-fix id)) 0)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. HNSW search (unfiltered, tombstoned, predicate-filtered, batch, pmap-vec)
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs layer-0 beam search from exact integer entry point ep0 (eliminating (f64 cur) round-trip through s[517]).
   (def- search-one-beam-l0 ((s !f64-vec) (sc SearchCtx) (qf &f32-vec) (ep0 i64)
@@ -1591,9 +1579,7 @@
       -> (res/Result (vec (vec AnnHit)) str)
     (hnsw-batch-core idx queries k ef threads))
 
-  ;; ---------------------------------------------------------------------------
   ;; 6. Compact CRC32C-verified binary serialization (AHN1 v2 wire format)
-  ;; ---------------------------------------------------------------------------
 
   ;; Magic header word "AHN1" in little-endian u32 (0x314E4841).
   (def- ahn1-magic () -> i64 827213889)
@@ -1683,8 +1669,7 @@
         (and (fx= (i32-vec-ref g (fx+ base j)) 0)
              (check-adj-pad g base (fx+ j 1) max-deg))))
 
-  ;; Validates cnt neighbor ids at layer l (in [0, n), v != u, levels[v] >= l) and rejects duplicates in O(1)
-  ;; each by stamping st[v] with the block's unique generation gen; a failure sets the flag lane st[n].
+  ;; Validates cnt neighbor ids at layer l (in [0, n), v != u, levels[v] >= l) and rejects duplicates in O(1) each by stamping st[v] with the block's unique generation gen; a failure sets the flag lane st[n].
   (def- check-adj-ids ((g i32-vec) (lvls i32-vec) (base i64) (j i64) (cnt i64)
                        (u i64) (n i64) (layer i64) (gen i64) (st !i32-vec)) -> !i32-vec
     (if (fx>= j cnt)
@@ -1704,8 +1689,7 @@
         (check-adj-ids g lvls (fx+ blk 1) 0 cnt u n layer gen st)
         (i32-vec-set st n 1))))
 
-  ;; Validates all upper-layer adjacency blocks of node u (layers 1..ulvl); each block's generation is
-  ;; n + its upper slot index + 1, distinct from every layer-0 generation u + 1.
+  ;; Validates all upper-layer adjacency blocks of node u (layers 1..ulvl); each block's generation is n + its upper slot index + 1, distinct from every layer-0 generation u + 1.
   (def- check-node-upper ((g i32-vec) (lvls i32-vec) (n i64) (b0 i64) (bu i64) (uoff i32-vec)
                           (u i64) (l i64) (ulvl i64) (m i64) (st !i32-vec)) -> !i32-vec
     (if (or (fx> l ulvl) (not (fx= (i32-vec-ref st n) 0)))
@@ -1741,8 +1725,7 @@
           ((or (f64> sq 1.0e34) (and (fx= smc 0) (f64> n2 1.0e34)))
            (res/Err "hnsw: vector norm out of f32 range in encoded index"))
           (t
-           ;; The encoder stores exactly the norm the builder wrote into the lane; recomputing it from the
-           ;; rounded centered rows changed lanes, so decoded indexes searched differently.
+           ;; The encoder stores exactly the norm the builder wrote into the lane; recomputing it from the rounded centered rows changed lanes, so decoded indexes searched differently.
            (let* ((nlane (if (fx= smc 0) n2 0.0))
                   ((slab1 !f32-vec) (copy-row-scaled! vecs (fx* i d) slab (fx* i stride) 0 d 1.0 nlane)))
              (rebuild-decoded-slab smc vecs norms2 (fx+ i 1) n d stride slab1)))))))

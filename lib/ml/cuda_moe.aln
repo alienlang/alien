@@ -43,8 +43,7 @@
   (def- dtype-wire ((dtype any)) -> str
     (if (symbolp dtype) (symbol-to-string dtype) (str dtype)))
 
-  ;; Returns ids, top-k weights, softmax probabilities, counts, E+1 offsets,
-  ;; a token-slot-to-sorted-row permutation, and the scalar load-balancing loss.
+  ;; Returns ids, top-k weights, softmax probabilities, counts, E+1 offsets, a token-slot-to-sorted-row permutation, and the scalar load-balancing loss.
   (def router-topk! ((sess rt/RtSession) (logits i64) (tokens i64) (experts i64) (k i64))
     -> (pair sym any) (!io !net !try)
     (handles! sess (list "MOE_ROUTER_TOPK" (str logits) (str tokens) (str experts) (str k)) 7))
@@ -78,8 +77,7 @@
     (handle! sess (list "MOE_ROUTER_BWD" (str probs) (str ids) (str weights) (str counts)
                         (str dweights) (str tokens) (str experts) (str k) (str aux-grad))))
 
-  ;; Runs the experts over sorted rows. Gate/up stores [E,2F,D] with gate first,
-  ;; and down stores [E,D,F]. All storage is contiguous in row-major order.
+  ;; Runs the experts over sorted rows. Gate/up stores [E,2F,D] with gate first, and down stores [E,D,F]. All storage is contiguous in row-major order.
   (def grouped-gemm! ((sess rt/RtSession) (dtype any) (sorted i64) (offsets i64) (gate-up i64) (down i64)
                        (rows i64) (experts i64) (dim i64) (hidden i64)) -> (pair sym any) (!io !net !try)
     (let ((dt (dtype-wire dtype)))
@@ -112,9 +110,7 @@
     (handle! sess (list "MOE_FORWARD" (dtype-wire dtype) (str x) (str logits) (str gate-up) (str down)
                         (str tokens) (str experts) (str k) (str dim) (str hidden))))
 
-  ;; Runs a four-rank NCCL layer with contiguous E/4 weight shards and any local
-  ;; token count, including zero. Use the default session stream and the same
-  ;; seq on all ranks, reserving four sequence IDs.
+  ;; Runs a four-rank NCCL layer with contiguous E/4 weight shards and any local token count, including zero. Use the default session stream and the same seq on all ranks, reserving four sequence IDs.
   (def ep-forward! ((sess rt/RtSession) (pg i64) (seq i64) (x i64) (logits i64) (gate-up i64) (down i64)
                      (tokens i64) (experts i64) (k i64) (dim i64) (hidden i64))
     -> (pair sym any) (!io !net !try)

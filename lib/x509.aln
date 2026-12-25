@@ -34,9 +34,7 @@
           x509-verify-self-signed x509-verify-signature x509-verify-host
           x509-cert-fingerprint-sha256 x509-cert-fingerprint-sha256-hex)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Bounded Canonical DER TLV Scanner & Primitive Decoders
-  ;; ---------------------------------------------------------------------------
 
   ;; Decoded single DER TLV slice pointing into raw DER bytes.
   (struct Tlv (class i64) (constructed bool) (tag i64) (tlv-start i64) (val-start i64) (val-end i64) (next i64))
@@ -180,9 +178,7 @@
             ((r/None) (r/Err "x509: malformed OBJECT IDENTIFIER"))
             ((r/Some oid) (r/Ok oid)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Distinguished Name (RFC 5280 / RFC 4514) and Validity Time Decoders
-  ;; ---------------------------------------------------------------------------
 
   ;; Map common X.520 and PKCS#9 DN attribute OIDs to canonical short names.
   (def- dn-oid->short ((oid str)) -> str
@@ -379,9 +375,7 @@
                       (r/Ok (cons unix (sub s vs ve))))))))))
           (t (r/Err "x509: malformed UTCTime or GeneralizedTime encoding"))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. AlgorithmIdentifier (incl. RSA-PSS) & SubjectPublicKeyInfo Decoders
-  ;; ---------------------------------------------------------------------------
 
   ;; Map a hash algorithm OID (SHA-1/256/384/512) to its symbol, or 'unknown.
   (def- hash-oid->sym ((oid str)) -> sym
@@ -650,9 +644,7 @@
            ((r/Err e) (r/Err e))
            ((r/Ok pair) (r/Ok (car pair))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. RFC 5280 X.509 v1/v2/v3 DER & PEM Certificate Parser
-  ;; ---------------------------------------------------------------------------
 
   ;; Parse optional TBSCertificate tail fields: [1] issuerUniqueID, [2] subjectUniqueID, [3] extensions.
   (def- parse-tbs-tail ((s str) (p i64) (end i64) (ver i64) (prev-tag i64)
@@ -875,9 +867,7 @@
   (def x509-parse-pem-bundle ((pem-text str)) -> (r/Result (list xext/X509Cert) str)
     (x509-parse-pem-bundle-opts pem-text (xext/x509-default-limits)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. PKCS#8 PrivateKeyInfo, SEC1 ECPrivateKey, and PKCS#1 RSAPrivateKey Parser
-  ;; ---------------------------------------------------------------------------
 
   ;; Parsed private key material for Ed25519, ECDSA P-256, RSA, or ML-DSA-44/65/87.
   (data X509PrivateKey
@@ -1155,9 +1145,7 @@
            ((equal lbl "RSA PRIVATE KEY") (parse-pkcs1-rsa raw))
            (t (r/Err (cat "x509: unexpected private key PEM label: " lbl))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 6. PKCS#10 Certification Request (CSR) Parser & Verifier
-  ;; ---------------------------------------------------------------------------
 
   ;; Parsed RFC 2986 PKCS#10 Certificate Signing Request.
   (struct X509Csr
@@ -1278,9 +1266,7 @@
     (xverify/x509-verify-signature (x509csr-cri-der csr) (x509csr-sig-alg csr)
       (x509csr-sig-bytes csr) (x509csr-spki csr) 1024 nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; 7. X.509 v3 Canonical DER & PEM Certificate Builder (Ed25519 & P-256)
-  ;; ---------------------------------------------------------------------------
 
   ;; Declarative specification for constructing an RFC 5280 X.509 v3 certificate.
   (struct CertBuildSpec
@@ -1549,8 +1535,7 @@
       ((xext/PkUnknown oid _raw)
        (r/Err (cat "x509: cannot encode SPKI for unsupported key algorithm: " oid)))))
 
-  ;; Return the signature AlgorithmIdentifier DER and sign tbs-der with an Ed25519, P-256 or ML-DSA key
-  ;; (rnd is the ML-DSA hedging draw, "" for deterministic signing).
+  ;; Return the signature AlgorithmIdentifier DER and sign tbs-der with an Ed25519, P-256 or ML-DSA key (rnd is the ML-DSA hedging draw, "" for deterministic signing).
   (def- sign-tbs-with-key ((tbs-der str) (signer X509PrivateKey) (rnd str)) -> (r/Result (pair str str) str)
     (match signer
       ((PrivMldsa k)
@@ -1640,14 +1625,12 @@
                                      ((r/Ok sig-pair)
                                       (r/Ok (der-seq (list tbs-der (car sig-pair) (der-bits (cdr sig-pair))))))))))))))))))))))))))))
 
-  ;; Build and sign a canonical DER X.509 v3 certificate for subject-pub signed by signer-key
-  ;; (ML-DSA signers sign deterministically; use x509-sign-mldsa-cert for hedged signing).
+  ;; Build and sign a canonical DER X.509 v3 certificate for subject-pub signed by signer-key (ML-DSA signers sign deterministically; use x509-sign-mldsa-cert for hedged signing).
   (def x509-build-cert ((spec CertBuildSpec) (subject-pub xext/X509PublicKey)
                         (signer-key X509PrivateKey)) -> (r/Result str str)
     (build-cert-rnd spec subject-pub signer-key ""))
 
-  ;; Issue an ML-DSA-signed v3 certificate (self-signed when subject-pub is the issuer's own key);
-  ;; rnd is a fresh 32-byte CSPRNG draw for hedged FIPS 204 signing, or "" for deterministic signing.
+  ;; Issue an ML-DSA-signed v3 certificate (self-signed when subject-pub is the issuer's own key); rnd is a fresh 32-byte CSPRNG draw for hedged FIPS 204 signing, or "" for deterministic signing.
   (def x509-sign-mldsa-cert ((spec CertBuildSpec) (subject-pub xext/X509PublicKey)
                              (issuer-key pqc/MldsaPrivKey) (rnd str)) -> (r/Result str str)
     (if (or (fx= (len rnd) 0) (fx= (len rnd) 32))
@@ -1662,9 +1645,7 @@
   (def x509-cert-to-pem ((der str)) -> (r/Result str str)
     (pem/pem-encode "CERTIFICATE" der))
 
-  ;; ---------------------------------------------------------------------------
   ;; 8. Re-exported Facade Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Return default X509Limits (re-exported from x509_ext).
   (def x509-default-limits () -> xext/X509Limits (xext/x509-default-limits))

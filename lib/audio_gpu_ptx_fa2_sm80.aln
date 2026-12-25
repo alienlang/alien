@@ -17,8 +17,7 @@
       (pu/ins (cat "st.shared.v4.u32 [" saddr "], {0, 0, 0, 0}"))
       (cat lbl "_d:")))
 
-  ;; Helper: emit Q@K^T (4 warps x 16 rows x 64 cols) via 8 N-blocks x 4 K-steps of m16n8k16 MMA.
-  ;; %u_sq_base = sQ + w_row*144, %u_sk_base = sk_cur; %r_gid = lane>>2, %r_tg = lane&3.
+  ;; Helper: emit Q@K^T (4 warps x 16 rows x 64 cols) via 8 N-blocks x 4 K-steps of m16n8k16 MMA. %u_sq_base = sQ + w_row*144, %u_sk_base = sk_cur; %r_gid = lane>>2, %r_tg = lane&3.
   (def- emit-qk-mma () -> (list str)
     (pu/cat-lines
       (list
@@ -51,8 +50,7 @@
                                        d0 "," d1 "," d2 "," d3 "}, {%ma0,%ma1,%ma2,%ma3}, {%mb0,%mb1}, {"
                                        d0 "," d1 "," d2 "," d3 "}"))))))))))))))
 
-  ;; Helper: emit shuffle-free P@V (4 K-steps of k=16 x 8 N-blocks of n=8 -> %o0..%o31).
-  ;; %u_sv_base = sv_cur; %r_gid = lane>>2, %r_tg = lane&3.
+  ;; Helper: emit shuffle-free P@V (4 K-steps of k=16 x 8 N-blocks of n=8 -> %o0..%o31). %u_sv_base = sv_cur; %r_gid = lane>>2, %r_tg = lane&3.
   (def- emit-pv-mma () -> (list str)
     (pu/cat-lines
       (list
@@ -87,8 +85,7 @@
   (def- emit-fa2-softmax-and-epi ((causal bool)) -> (list str)
     (pu/cat-lines
       (list
-        ;; 2. Online softmax over rows r0 = q_base + warp*16 + gid and r1 = r0 + 8
-        ;; Dynamic interior check: non-causal iff (k_base + 64 <= S_kv_real), causal iff ALSO (k_base + 63 <= q_base + warp*16).
+        ;; 2. Online softmax over rows r0 = q_base + warp*16 + gid and r1 = r0 + 8 Dynamic interior check: non-causal iff (k_base + 64 <= S_kv_real), causal iff ALSO (k_base + 63 <= q_base + warp*16).
         (list
           "  shl.b32 %r14, %r22, 6;" ;; k_base = tk*64
           "  shl.b32 %r15, %r10, 4; add.s32 %r15, %r9, %r15;" ;; warp_row0 = q_base + warp*16
@@ -237,8 +234,7 @@
           "  mul.wide.s32 %rd12, %r7, 4; add.u64 %rd12, %rd4, %rd12; atom.global.exch.b32 %u8, [%rd12], 1;"
           "L_fa2_ret:" "  ret;" "}"))))
 
-  ;; Emit one complete FA2 kernel: causal=nil -> ag_fa2_sm80_0, causal=t -> ag_fa2_sm80_1.
-  ;; SMEM: sQ[64][72] (9216B) + sK[2][64][72] (18432B) + sV[2][64][72] (18432B) = 46,080 B!
+  ;; Emit one complete FA2 kernel: causal=nil -> ag_fa2_sm80_0, causal=t -> ag_fa2_sm80_1. SMEM: sQ[64][72] (9216B) + sK[2][64][72] (18432B) + sV[2][64][72] (18432B) = 46,080 B!
   (def- emit-fa2-one ((causal bool)) -> (list str)
     (let ((nm (if causal "ag_fa2_sm80_1" "ag_fa2_sm80_0")))
       (pu/cat-lines
@@ -294,8 +290,7 @@
             (if causal
               "  add.s32 %r19, %r9, 64; min.s32 %r19, %r19, %r4; add.s32 %r19, %r19, 63; shr.s32 %r19, %r19, 6;"
               "  add.s32 %r19, %r4, 63; shr.s32 %r19, %r19, 6;")
-            ;; Pre-compute thread SMEM base offsets for sQ, sK, sV
-            ;; u_sq_t = smem + (warp*16 + gid)*144 + tg*4
+            ;; Pre-compute thread SMEM base offsets for sQ, sK, sV u_sq_t = smem + (warp*16 + gid)*144 + tg*4
             "  shl.b32 %r14, %r10, 4; add.s32 %r14, %r14, %r_gid; mul.lo.s32 %r14, %r14, 144;"
             "  shl.b32 %r15, %r_tg, 2; add.u32 %u_sq_t, %u0, %r14; add.u32 %u_sq_t, %u_sq_t, %r15;"
             ;; Preload KV tile 0 into stage 0 if max_kv_tiles > 0
@@ -350,9 +345,7 @@
             "L_fa2_pfd:"
             "  cp.async.commit_group;"
             "L_fa2_nopf:"
-            ;; Compute thread SMEM pointers for cur_st:
-            ;; u_sk_t = sK[cur_st] + gid*144 + tg*4
-            ;; u_sv_t = sV[cur_st] + (2*tg)*144 + gid*2
+            ;; Compute thread SMEM pointers for cur_st: u_sk_t = sK[cur_st] + gid*144 + tg*4 u_sv_t = sV[cur_st] + (2*tg)*144 + gid*2
             "  mul.lo.s32 %r14, %r23, 9216;"
             "  mul.lo.s32 %r15, %r_gid, 144; shl.b32 %r16, %r_tg, 2;"
             "  add.u32 %u_sk_t, %u0, 9216; add.u32 %u_sk_t, %u_sk_t, %r14; add.u32 %u_sk_t, %u_sk_t, %r15; add.u32 %u_sk_t, %u_sk_t, %r16;"

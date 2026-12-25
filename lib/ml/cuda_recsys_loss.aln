@@ -39,13 +39,9 @@
           rl-bce-plan-compile! rl-focal-plan-compile!
           rl-plan-run! rl-plan-free!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Config, structs, validation, and split/grid helpers
-  ;; ---------------------------------------------------------------------------
 
-  ;; Multi-task loss config: storage dtype ('f32/'bf16/'f16), batch rows B, task count T,
-  ;; IEEE-754 f32 bit pattern for focal gamma (0 = pure BCE; 0x40000000 = 2.0f), and
-  ;; IEEE-754 f32 bit pattern for grad-scale (e.g. 0x3F800000 = 1.0f).
+  ;; Multi-task loss config: storage dtype ('f32/'bf16/'f16), batch rows B, task count T, IEEE-754 f32 bit pattern for focal gamma (0 = pure BCE; 0x40000000 = 2.0f), and IEEE-754 f32 bit pattern for grad-scale (e.g. 0x3F800000 = 1.0f).
   (struct RlLossCfg
     (dt sym) (b-size i64) (n-tasks i64) (focal-gamma-bits i64) (grad-scale-bits i64))
 
@@ -82,8 +78,7 @@
            (fx>= tt 1) (fx<= tt 4096)
            (finite-nonneg-bits-p (rllosscfg-focal-gamma-bits c))
            (finite-nonneg-bits-p (rllosscfg-grad-scale-bits c))
-           ;; bb <= 2^32-1 and tt <= 4096 => bb*tt < 2^44 << 2^60, so fx* cannot wrap 61-bit fixnum;
-           ;; sp <= 128 => sp*4*tt <= 2,097,152 < 2^32 automatically.
+           ;; bb <= 2^32-1 and tt <= 4096 => bb*tt < 2^44 << 2^60, so fx* cannot wrap 61-bit fixnum; sp <= 128 => sp*4*tt <= 2,097,152 < 2^32 automatically.
            (fx<= (fx* bb tt) 4294967295))))
 
   ;; Fails closed on an invalid RlLossCfg.
@@ -116,13 +111,11 @@
       (list "  abs.f32 %f9, %f8;\n  sub.rn.f32 %f10, 0f3F800000, %f9;\n  setp.eq.f32 %p7, %f14, 0f00000000;\n  setp.le.f32 %p8, %f9, 0f00000000;\n  selp.f32 %f11, 0f3F800000, %f9, %p8;\n  lg2.approx.f32 %f11, %f11;\n  mul.rn.f32 %f11, %f14, %f11;\n  ex2.approx.f32 %f11, %f11;\n  selp.f32 %f11, 0f00000000, %f11, %p8;\n  selp.f32 %f11, 0f3F800000, %f11, %p7;\n  fma.rn.f32 %f12, %f1, 0fC0000000, 0f3F800000;\n  mul.rn.f32 %f12, %f12, %f10;\n  mul.rn.f32 %f12, %f12, %f14;\n  setp.eq.f32 %p9, %f12, 0f00000000;"
               "  setp.num.f32 %p10, %f7, %f7;\n  and.pred %p9, %p9, %p10;\n  mul.rn.f32 %f12, %f12, %f7;\n  selp.f32 %f12, 0f00000000, %f12, %p9;\n  add.rn.f32 %f8, %f8, %f12;\n  mul.rn.f32 %f8, %f8, %f11;\n  mul.rn.f32 %f7, %f7, %f11;")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 1: rl_bce_fwd_bwd_{f32,bf16,f16}
   ;; 1 CTA per (task_tile, stripe s): threads stride across B/S rows for a given task t,
   ;; computing d_logits[b, t] and accumulating 4 f32 calibration/loss stats in SMEM.
   ;; Layout: grid = (T, S, 1), block = (256, 1, 1) -> every thread handles row b = s*256 + tid + k*S*256
   ;; for task t = ctaid.x, giving 100% SM utilization & coalesced 256-thread SMEM tree reduction!
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry symbol name for the fused multi-task BCE forward+backward kernel.
   (def rl-bce-name ((dt sym)) -> str
@@ -151,9 +144,7 @@
 
   ;; Emits complete PTX entry body for fused multi-task BCE or Focal loss forward+backward.
   (def- bce-entry ((dt sym) (focal bool)) -> (list str)
-    ;; Ptrs: %rd1=logits(dt), %rd2=labels(dt), %rd3=row_w(f32), %rd4=task_w(f32),
-    ;;       %rd5=d_logits(dt), %rd6=part_stats(f32, [S*T*4])
-    ;; Scalars: %r80=B, %r81=T, %r82=S, %r83=grad_scale_bits [, %r84=gamma_bits]
+    ;; Ptrs: %rd1=logits(dt), %rd2=labels(dt), %rd3=row_w(f32), %rd4=task_w(f32), %rd5=d_logits(dt), %rd6=part_stats(f32, [S*T*4]) Scalars: %r80=B, %r81=T, %r82=S, %r83=grad_scale_bits [, %r84=gamma_bits]
     (let* ((ps (if focal
                  (list (cons 'ptr "logits") (cons 'ptr "labels") (cons 'ptr "row_w")
                        (cons 'ptr "task_w") (cons 'ptr "d_logits") (cons 'ptr "part_stats")
@@ -236,19 +227,14 @@
 
   (def rl-focal-ptx ((dt sym)) -> str (rl-focal-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Kernel 3: rl_stats_reduce -- Deterministic stage-2 reduction [S, T, 4] f32 ->
-  ;;   task_stats[T, 4] (loss_sum, pred_sum, pos_sum, w_sum) and scalar total_loss[1]
-  ;;   = sum_t task_w[t] * (loss_sum[t] / max(w_sum[t], 1e-12)).
-  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: rl_stats_reduce -- Deterministic stage-2 reduction [S, T, 4] f32 -> task_stats[T, 4] (loss_sum, pred_sum, pos_sum, w_sum) and scalar total_loss[1] = sum_t task_w[t] * (loss_sum[t] / max(w_sum[t], 1e-12)).
 
   (def rl-reduce-name () -> str "alien_rl_stats_reduce_f32")
   (def rl-reduce-grid () -> (list i64) (list 1 1 1))
 
   ;; Emits stage-2 stats reduction kernel with 4B-aligned scalar fallback and NaN-preserving floor.
   (def- reduce-entry () -> (list str)
-    ;; Ptrs: %rd1=part_stats[S*T*4], %rd2=task_w[T], %rd3=out_stats[T*4], %rd4=out_loss[1]
-    ;; Scalars: %r80=S, %r81=T
+    ;; Ptrs: %rd1=part_stats[S*T*4], %rd2=task_w[T], %rd3=out_stats[T*4], %rd4=out_loss[1] Scalars: %r80=S, %r81=T
     (let* ((ps (list (cons 'ptr "part_stats") (cons 'ptr "task_w")
                      (cons 'ptr "out_stats") (cons 'ptr "out_loss")
                      (cons 'u32 "splits") (cons 'u32 "n_tasks")))
@@ -303,9 +289,7 @@
 
   (def rl-reduce-ptx () -> str (rl-reduce-ptx-for "sm_80"))
 
-  ;; ---------------------------------------------------------------------------
   ;; CUDA-Graph PLAN_CREATE Builders & Lifecycles
-  ;; ---------------------------------------------------------------------------
 
   (def rl-input-keys () -> (list str) (list "logits" "labels" "row_w" "task_w"))
   (def rl-output-keys () -> (list str) (list "d_logits" "task_stats" "total_loss"))

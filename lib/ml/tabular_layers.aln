@@ -30,9 +30,7 @@
           ple-cuda-fwd-plan-build ple-cuda-bwd-plan-build
           node-cfg->cuda-cfg node-cuda-fwd-plan-build node-cuda-train-plan-build)
 
-  ;; ---------------------------------------------------------------------------
   ;; Config & Specification Structs
-  ;; ---------------------------------------------------------------------------
 
   ;; Fitted column indices and bin parameters for piecewise linear encoding.
   (struct PleSpec
@@ -91,9 +89,7 @@
       (get params key)
       (error (cat ctx ": missing parameter '" key "'"))))
 
-  ;; Fits deduplicated empirical quantile bins from a row-major [n-rows, d-in]
-  ;; training matrix x (f64-vec). Constant and binary columns (< 3 unique edges)
-  ;; are automatically skipped.
+  ;; Fits deduplicated empirical quantile bins from a row-major [n-rows, d-in] training matrix x (f64-vec). Constant and binary columns (< 3 unique edges) are automatically skipped.
   (def ple-fit-quantiles ((x f64-vec) (n-rows i64) (d-in i64)
                           (n-bins i64) (eps f64)) -> PleSpec
     (let* ((cpu-spec (pcpu/ple-fit-quantiles-cpu x n-rows d-in n-bins eps))
@@ -163,9 +159,7 @@
                         (clamped (ops/t-min (ops/t-max u z0) z1)))
                    (ops/t-sub clamped half))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Differentiable Oblivious Decision Trees (NODE, Popov et al. ICLR 2020)
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates and constructs a NodeCfg. gate-mode is 'sparse or 'softmax.
   (def node-cfg ((in-dim i64) (num-trees i64) (depth i64) (out-dim i64)
@@ -239,8 +233,7 @@
          (let ((dt (ten/tensor-dtype feat-logits)))
            (ops/t-softmax (ops/t-mul feat-logits (ten/tensor-full sh dt tau)) 1))))))
 
-  ;; Initializes an oblivious decision tree ensemble parameter map with keys:
-  ;; "feat" [M*d, D], "thresh" [1, M*d], "steep" [1, M*d], "leaf" [M*2^d, C], "bias" [C].
+  ;; Initializes an oblivious decision tree ensemble parameter map with keys: "feat" [M*d, D], "thresh" [1, M*d], "steep" [1, M*d], "leaf" [M*2^d, C], "bias" [C].
   (def init-oblivious-trees ((cfg NodeCfg) (seed i64)) -> (map str ten/Tensor)
     (let* ((d-in (nodecfg-in-dim cfg))
            (m (nodecfg-num-trees cfg))
@@ -275,9 +268,7 @@
              (next-probs (ten/t-reshape merged (list b-size m next-leaves))))
         (oblivious-outer-loop next-probs p-right b-size m (fx+ k 1) depth next-leaves dt))))
 
-  ;; Forward pass of a differentiable oblivious decision tree ensemble.
-  ;; x: [B, in-dim], tree-drop-mask: nil or [B, num-trees] inverted dropout mask.
-  ;; Returns [B, out-dim].
+  ;; Forward pass of a differentiable oblivious decision tree ensemble. x: [B, in-dim], tree-drop-mask: nil or [B, num-trees] inverted dropout mask. Returns [B, out-dim].
   (def oblivious-trees-fwd ((cfg NodeCfg) (params (map str ten/Tensor))
                             (x ten/Tensor) (tree-drop-mask any)) -> ten/Tensor
     (let* ((x-sh (ten/tensor-shape x))
@@ -319,9 +310,7 @@
                                     (ten/tensor-full (list b-size c-out) dt inv-s))))
            (ops/t-add raw-out bias))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-Rank Dense Bilinear Factorization Machine (O(B * D * K))
-  ;; ---------------------------------------------------------------------------
 
   ;; Slow path for dense-fm-cfg (kept behind tailcall so dense-fm-cfg has no error/div frame).
   (def- dense-fm-cfg-slow ((in-dim i64) (rank i64) (out-dim i64) (use-linear-p bool)) -> DenseFmCfg
@@ -341,8 +330,7 @@
       (make-densefmcfg in-dim rank out-dim use-linear-p)
       (dense-fm-cfg-slow in-dim rank out-dim use-linear-p)))
 
-  ;; Initializes dense low-rank FM params: "v" [D, K], "proj" [K, C], "bias" [C],
-  ;; plus optional linear skip "w_lin" [D, C] when use-linear-p is true.
+  ;; Initializes dense low-rank FM params: "v" [D, K], "proj" [K, C], "bias" [C], plus optional linear skip "w_lin" [D, C] when use-linear-p is true.
   (def init-dense-bilin-fm ((cfg DenseFmCfg) (seed i64)) -> (map str ten/Tensor)
     (let* ((d-in (densefmcfg-in-dim cfg))
            (rk (densefmcfg-rank cfg))
@@ -377,9 +365,7 @@
                            fm-out)))
           (ops/t-add with-lin bias)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; GPU PTX / CUDA-Graph Bridge Helpers (ml.cuda_ple & ml.cuda_node_tree)
-  ;; ---------------------------------------------------------------------------
 
   ;; Copies a list of numeric indices into affine !i32-vec dst without boxed rt_b_int fallback.
   ;; @opt-hot

@@ -84,9 +84,7 @@
     (temperature f64)
     (normalize-p bool))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks whether dt is a supported floating-point tensor dtype.
   (def- float-dtype-p ((dt sym)) -> bool
@@ -213,9 +211,7 @@
       (t
        (sum-task-bce-loop who logits-list targets-list task-weights nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. MMoE (Multi-gate Mixture-of-Experts -- Ma et al., KDD 2018)
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates all MmoeCfg hyperparameters before initialization or forward execution.
   (def- validate-mmoe-cfg ((cfg MmoeCfg)) -> bool
@@ -288,9 +284,7 @@
     (let ((logits-list (mmoe-forward cfg params x)))
       (multi-task-bce-loss "mmoe-loss" (mmoecfg-num-tasks cfg) logits-list targets-list task-weights)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. PLE (Progressive Layered Extraction -- Tang et al., RecSys 2020)
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates all PleCfg hyperparameters before initialization or forward execution.
   (def- validate-ple-cfg ((cfg PleCfg)) -> bool
@@ -468,9 +462,7 @@
     (let ((logits-list (ple-forward cfg params x)))
       (multi-task-bce-loss "ple-loss" (plecfg-num-tasks cfg) logits-list targets-list task-weights)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Full-Rank DCNv2 (Deep & Cross Network V2 -- Wang et al., WWW 2021)
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates DcnV2Cfg dimensions and architecture structure ('parallel or 'stacked).
   (def- validate-dcnv2-cfg ((cfg DcnV2Cfg)) -> bool
@@ -583,9 +575,7 @@
                    (x ten/Tensor) (targets ten/Tensor)) -> ten/Tensor
     (rec/bce-with-logits (dcnv2-forward cfg params x) targets nil 'mean))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. SENet Feature Gating (FiBiNET -- Huang et al., RecSys 2019)
-  ;; ---------------------------------------------------------------------------
 
   ;; Constructs a SenetCfg using Huang et al. Eq. 3 default 'relu excitation activation.
   (def senet-cfg ((num-fields i64) (emb-dim i64) (reduction-ratio i64)) -> SenetCfg
@@ -644,9 +634,7 @@
                       (fields-3d ten/Tensor)) -> ten/Tensor
     (senet-forward-act cfg params fields-3d (senetcfg-act cfg)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. Two-Tower Retrieval + InfoNCE / LogQ Correction + Top-K Retrieval
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates RetrievalCfg dimensions and positive finite softmax temperature.
   (def- validate-retrieval-cfg ((cfg RetrievalCfg)) -> bool
@@ -674,8 +662,7 @@
   (def- recsys-model-error ((msg str)) -> any
     (error msg))
 
-  ;; Validates cfg and rank-2 input x against the side tower ("query" or "item", named x-name in
-  ;; errors), then runs that tower MLP with optional L2 normalization.
+  ;; Validates cfg and rank-2 input x against the side tower ("query" or "item", named x-name in errors), then runs that tower MLP with optional L2 normalization.
   (defmacro two-tower-encode-body (side x-name x cfg params in-dim hidden-dims)
     (let ((who (cat "two-tower-encode-" side)))
       `(let ((_ (validate-retrieval-cfg ,cfg)))
@@ -795,8 +782,7 @@
                (pure-tensor-dag-p (append (car (cdr (cdr node))) rest) (put seen key t))
                nil)))))))
 
-  ;; Returns t iff (va, ia) ranks strictly ahead of (vb, ib) under descending stable argsort
-  ;; (NaN first, then larger value, then smaller index on ties).
+  ;; Returns t iff (va, ia) ranks strictly ahead of (vb, ib) under descending stable argsort (NaN first, then larger value, then smaller index on ties).
   (def- topk-better-p ((va f64) (ia i64) (vb f64) (ib i64)) -> bool
     (let ((na (num/f64-nan-p va))
           (nb (num/f64-nan-p vb)))
@@ -1150,8 +1136,7 @@
              (acc (topk-append-row (car sel) (cdr sel) 0 k rev-s rev-i)))
         (topk-direct-f32-rows qv cv (fx+ qi 1) q n d k rs1 (car acc) (cdr acc)))))
 
-  ;; Runs O(N log K) worst-case (O(N + K log K) random-order expected) min-heap top-K selection across Q rows
-  ;; reusing two length-K scratch vectors (hs, hi) with zero O(N) score copies (handles >33.5M matrices & f16/bf16).
+  ;; Runs O(N log K) worst-case (O(N + K log K) random-order expected) min-heap top-K selection across Q rows reusing two length-K scratch vectors (hs, hi) with zero O(N) score copies (handles >33.5M matrices & f16/bf16).
   (def- topk-rows-loop ((pv any) (qi i64) (q i64) (n i64) (k i64) (hs !f64-vec) (hi !i64-vec)
                         (rev-s (list f64)) (rev-i (list i64))) -> (pair (list f64) (list i64))
     (if (fx>= qi q)
@@ -1167,8 +1152,7 @@
         r
         (ten/ml-eval-pure (ten/t-contiguous r)))))
 
-  ;; Computes exact top-K dot-product retrieval returning (top-scores . top-indices) of shape [Q, min(k, N)].
-  ;; Uses direct zero-transpose AVX2 dot on pure f32 tensors; reusable length-K min-heap on f64/f16/bf16; preserves lazy DAG for AD/rt.
+  ;; Computes exact top-K dot-product retrieval returning (top-scores . top-indices) of shape [Q, min(k, N)]. Uses direct zero-transpose AVX2 dot on pure f32 tensors; reusable length-K min-heap on f64/f16/bf16; preserves lazy DAG for AD/rt.
   (def topk-dot-retrieve ((query-embs ten/Tensor) (corpus-embs ten/Tensor)
                           (k i64)) -> (pair ten/Tensor ten/Tensor)
     (let* ((qsh (ten/tensor-shape query-embs))
@@ -1235,9 +1219,7 @@
                      (top-scores (ten/t-squeeze (ops/t-embedding flat-scores flat-idx) -1)))
                 (cons top-scores top-idx)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 6. Online Ranking & Calibration Metrics (Pure, f64-accumulated)
-  ;; ---------------------------------------------------------------------------
 
   ;; Converts an element from a list or vector into f64, rejecting NaN values.
   (def- metric-elem-f64 ((who str) (v any)) -> f64
@@ -1278,8 +1260,7 @@
   (def- vec-to-f64-checked ((who str) (v any) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx< i 0) out (vec-to-f64-checked who v (fx- i 1) (f64-vec-set out i (metric-elem-f64 who (at v i))))))
 
-  ;; Binds names (a-vec b-vec n) to validated f64-vecs of xs and ys, raising who's what-named length
-  ;; mismatch error before trying the given cond clauses.
+  ;; Binds names (a-vec b-vec n) to validated f64-vecs of xs and ys, raising who's what-named length mismatch error before trying the given cond clauses.
   (defmacro with-metric-vecs (names who what xs ys &rest clauses)
     (let ((av (nth 0 names))
           (bv (nth 1 names))
@@ -1458,8 +1439,7 @@
           (check-unit-interval who what v (fx+ i 1) n)
           (error (cat who ": " what " must be finite and in [0, 1]"))))))
 
-  ;; Computes exact binned Expected Calibration Error over uniform [b/M, (b+1)/M) bins (1.0 in last bin);
-  ;; probabilities and labels must lie in [0, 1] (anything else raises a descriptive error).
+  ;; Computes exact binned Expected Calibration Error over uniform [b/M, (b+1)/M) bins (1.0 in last bin); probabilities and labels must lie in [0, 1] (anything else raises a descriptive error).
   (def expected-calibration-error ((probs any) (labels any) (num-bins i64)) -> f64
     (if (fx<= num-bins 0)
       (error "expected-calibration-error: num-bins must be positive")

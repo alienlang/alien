@@ -33,9 +33,7 @@
           ml-exec-compiled! ml-free-compiled!
           ml-plan-info)
 
-  ;; ---------------------------------------------------------------------------
   ;; Module-private lowering macros (pure, flat, expanded once per module)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emit a make-execstate copy of st replacing only the listed (field value) overrides.
   (defmacro execstate-with (st &rest overrides)
@@ -55,8 +53,7 @@
                      (self self (cdr fs) (cons (if (null o) (list (car (cdr (car fs))) st) (car (cdr o))) acc)))))))
       (go go fields nil)))
 
-  ;; Emit sequential threading of lowering results, returning the first err result unchanged.
-  ;; Steps: (v s expr) binds v and s from (ok v . s); (s expr) binds s from (ok . s); (= v s expr) splits (v . s).
+  ;; Emit sequential threading of lowering results, returning the first err result unchanged. Steps: (v s expr) binds v and s from (ok v . s); (s expr) binds s from (ok . s); (= v s expr) splits (v . s).
   (defmacro cuda-chain (steps body)
     (let ((go (lambda (self ss)
                 (if (null ss)
@@ -82,8 +79,7 @@
                               ,rest))))))))))
       (go go steps)))
 
-  ;; Emit a CUDA launch into a fresh FILL-zeroed out-dt buffer of out-n elements (skipped when skip holds); args may
-  ;; use the bound kid and out-ref, and dims is (1d n) or (bvar block-expr grid-expr block-dims-expr).
+  ;; Emit a CUDA launch into a fresh FILL-zeroed out-dt buffer of out-n elements (skipped when skip holds); args may use the bound kid and out-ref, and dims is (1d n) or (bvar block-expr grid-expr block-dims-expr).
   (defmacro cuda-launch-fresh! (st key family a1 a2 out-dt out-n skip dims args)
     (let ((d (if (eq (car dims) '1d)
                (list 'bx (list 'cops/cuda-op-block-1d) (list 'cops/cuda-op-grid-1d (car (cdr dims)) 'bx) (list 'list 'bx 1 1))
@@ -107,8 +103,7 @@
                           (em (emit-op st2 (fmt-cuda-launch kid gd bd args))))
                      (cons 'ok (cons out-ref (cdr em))))))))))))
 
-  ;; Emit the shared rt-op node lowering frame: resolve input nodes and refs (err when unbound), bind ins, in-refs,
-  ;; op, dt, dt-s, shape, numel and attrs for the cond clauses, then bind the clause's (ok ref . st) to the node.
+  ;; Emit the shared rt-op node lowering frame: resolve input nodes and refs (err when unbound), bind ins, in-refs, op, dt, dt-s, shape, numel and attrs for the cond clauses, then bind the clause's (ok ref . st) to the node.
   (defmacro rt-op-lower (nd node-map st &rest clauses)
     `(let ((lk (lookup-in-nodes-refs (gr/mlnode-input-idxs ,nd) ,node-map (execstate-node-refs ,st) nil nil)))
        (if (eq (car lk) 'err) (cons 'err (cons (cdr lk) ,st))
@@ -124,9 +119,7 @@
   ;; Returns the list of preloaded daemon kernel IDs in a CompiledGraph.
   (def compiled-graph-kernel-ids ((cg CompiledGraph)) -> (list i64) (compiledgraph-kernel-ids cg))
 
-  ;; ---------------------------------------------------------------------------
   ;; Plan compilation and kernel preloading
-  ;; ---------------------------------------------------------------------------
 
   ;; Registers a native CPU bytecode plan without synthesizing or loading a JIT kernel.
   (def- compile-cpu-program! ((sess rt/RtSession) (g gr/MlGraph)) -> (? CompiledGraph) (!io !fs !net !try)
@@ -150,8 +143,7 @@
           (if (or (cr/cuda-recsys-wire-op-p op) (eq op 'cuda-gemm-epi) (cfb/topk-op-p op) (bl/half-native-step-p step))
             acc (cons step acc))))))
 
-  ;; Synthesizes, verifies, and preloads kernels for CUDA and CPU graphs outside the native subset.
-  ;; bwd-p enables the CR7 CUDA forward/backward pointwise extensions (cuda_fuse_bwd.aln).
+  ;; Synthesizes, verifies, and preloads kernels for CUDA and CPU graphs outside the native subset. bwd-p enables the CR7 CUDA forward/backward pointwise extensions (cuda_fuse_bwd.aln).
   (def- compile-kernel-plan! ((sess rt/RtSession) (g0 gr/MlGraph) (tbe any) (bwd-p bool)) -> (pair sym any) (!io !fs !net !try)
     (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
            (has-cublas (and is-cuda (rt/rt-session-has-cublas sess)))
@@ -191,8 +183,7 @@
         (let ((cg (if (equal (rt/rtsession-backend sess) "cpu") (compile-cpu-program! sess (cdr rc)) nil)))
           (if (null cg) (compile-kernel-plan! sess (cdr rc) nil t) (cons 'ok cg))))))
 
-  ;; Returns (ok . PLAN_INFO payload "ops=N cgraph=0|1 replays=R captures=C") for a CompiledGraph's daemon plan,
-  ;; or (ok . "") when no daemon plan is attached (the BATCH_RUN fallback).
+  ;; Returns (ok . PLAN_INFO payload "ops=N cgraph=0|1 replays=R captures=C") for a CompiledGraph's daemon plan, or (ok . "") when no daemon plan is attached (the BATCH_RUN fallback).
   (def ml-plan-info ((sess rt/RtSession) (cg CompiledGraph)) -> (pair sym any) (!io !net !try)
     (let ((pid (map-get-or (compiledgraph-step-kids cg) "__plan:id" 0)))
       (if (fx> pid 0) (rt/rt-plan-info sess pid) (cons 'ok ""))))
@@ -204,9 +195,7 @@
            (_fp (if (fx> pid 0) (rt/rt-plan-free sess pid) nil)) (_fc (free-handles-loop! sess chs)))
       (cons 'ok t)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Execution state and input binding
-  ;; ---------------------------------------------------------------------------
 
   ;; Threaded state for lowering a FusedPlan into one BATCH_RUN RPC.
   (struct ExecState (ops (list str)) (next-reg i64) (node-refs any) (temp-hs (list i64))
@@ -332,9 +321,7 @@
           (t
            (prebind-inputs-consts! sess (cdr nodes) in-vec st))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused kernel step lowering
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds KERNEL_LAUNCH arg tokens by walking GirKernel params alongside step I/O lists.
   (def- build-kernel-args-loop ((params (list ir/GirParam))
@@ -483,9 +470,7 @@
                     (em (emit-op st1 line)))
                (cons 'ok (cdr em)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tier-1 'rt-op step lowering (matching exec_rt.aln)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits COPY_STRIDED to broadcast a contiguous matmul operand to target batch-shape.
   (def- maybe-bcast-matmul-op ((ref str)
@@ -565,9 +550,7 @@
           (lookup-in-nodes-refs (cdr in-idxs) node-map refs (cons (get node-map idx) nds-acc)
                                 (cons (get refs idx) refs-acc))))))
 
-  ;; CR1-W7 begin
-  ;; Lowers a fused Flash-HSTU forward/backward node to its HSTU_ATTN_FWD/BWD wire line (same format as
-  ;; exec_rt), so ml-compile-fast keeps HSTU layers inside one daemon PLAN with no host round-trips.
+  ;; CR1-W7 begin Lowers a fused Flash-HSTU forward/backward node to its HSTU_ATTN_FWD/BWD wire line (same format as exec_rt), so ml-compile-fast keeps HSTU layers inside one daemon PLAN with no host round-trips.
   (def- lower-hstu-attn-line ((op sym) (ins (list gr/MlNode)) (in-refs (list str)) (attrs any)
                               (st ExecState)) -> (pair sym any)
     (let* ((bwd-p (eq op 'hstu-attn-bwd))
@@ -703,8 +686,7 @@
                 (e7 (emit-op (cdr e6) (cat "EW_TERNARY where " r-cond " " r-ninf " " r-zero))))
            (cons 'ok e7))))))
 
-  ;; Lowers a single Tier-1 'rt-op MlNode into BATCH_RUN op lines. Single-line ops come from
-  ;; rt-op-wire-line (fuse_rt_wire); multi-line ops thread ExecState through their own helpers.
+  ;; Lowers a single Tier-1 'rt-op MlNode into BATCH_RUN op lines. Single-line ops come from rt-op-wire-line (fuse_rt_wire); multi-line ops thread ExecState through their own helpers.
   (def- lower-rt-op-node ((nd gr/MlNode) (node-map any) (st ExecState)) -> (pair sym any)
     (rt-op-lower nd node-map st
       ((or (eq op 'contiguous) (eq op 'reshape)) (cons 'ok (cons (car in-refs) st)))
@@ -716,9 +698,7 @@
       ((or (eq op 'hstu-attn-fwd) (eq op 'hstu-attn-bwd)) (lower-hstu-attn-line op ins in-refs attrs st))
       (t (emit-rt-line (rt-op-wire-line op dt shape numel attrs ins in-refs) st))))
 
-  ;; ---------------------------------------------------------------------------
   ;; CUDA VRAM lowering helpers (zero CPU fallbacks, uses preloaded kernel cache)
-  ;; ---------------------------------------------------------------------------
 
   ;; Looks up a CUDA op kernel in ExecState kcache, loading it once on miss.
   (def- cuda-ensure-kernel! ((sess rt/RtSession) (st ExecState) (key str) (family sym)
@@ -879,8 +859,7 @@
           rc
           (cuda-lower-concat-loop! sess dt (cdr in-nodes) (cdr refs) ax (fx+ cum-ax ax-len) inner out-ref out-strides (cdr rc))))))
 
-  ;; CR1-W3 begin
-  ;; Emits a 1D/2D f32 sum reduction on CUDA for (outer, alen, inner) -> (outer * inner).
+  ;; CR1-W3 begin Emits a 1D/2D f32 sum reduction on CUDA for (outer, alen, inner) -> (outer * inner).
   (def- cuda-emit-reduce-sum-f32! ((sess rt/RtSession)
                                    (in-ref str)
                                    (outer i64)
@@ -1163,8 +1142,7 @@
               (= r-zero s6 (emit-op s5 (cat "FILL " dt-s " " (str n2) " " (cdr rf-zero)))))
              (cuda-emit-where! sess dt r-cond r-ninf r-zero n2 s6)))))))
 
-  ;; CR1-W3 begin
-  ;; Lowers layer-norm (bwd-p nil, inputs x w [b]) or layer-norm-bwd (inputs dy x w) on CUDA over (m, d).
+  ;; CR1-W3 begin Lowers layer-norm (bwd-p nil, inputs x w [b]) or layer-norm-bwd (inputs dy x w) on CUDA over (m, d).
   (def- cuda-lower-layernorm! ((sess rt/RtSession) (bwd-p bool) (ins (list gr/MlNode)) (in-refs (list str))
                                (attrs any) (st ExecState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((xs (if bwd-p (cdr ins) ins))
@@ -1248,10 +1226,7 @@
       ;; CR1-W3 end
       (t (cons 'err (cons (cat "ml-exec-compiled!: unsupported rt-op: " (str op)) st)))))
 
-  ;; CR1-W3 begin
-  ;; ---------------------------------------------------------------------------
-  ;; CPU fused-node lowering (fusion analysis lives in fuse_rt_cpu.aln)
-  ;; ---------------------------------------------------------------------------
+  ;; CR1-W3 begin CPU fused-node lowering (fusion analysis lives in fuse_rt_cpu.aln)
 
   ;; Lowers a fused CPU node spec (gemm-epi, gemm-trans, or ew-chain) into ExecState.
   (def- lower-cpu-fused-node ((nidx i64) (spec any) (st ExecState)) -> (pair sym any)
@@ -1313,8 +1288,7 @@
          (lower-rt-op-node nd node-map st)))))
   ;; CR1-W3 end
 
-  ;; Lowers topk-values / topk-indices (CPU and CUDA) into one ALLOC i64 + TOPK_F32 pair memoized in kcache under
-  ;; the score ref and k, so the sibling output binds to the same registers without a second selection.
+  ;; Lowers topk-values / topk-indices (CPU and CUDA) into one ALLOC i64 + TOPK_F32 pair memoized in kcache under the score ref and k, so the sibling output binds to the same registers without a second selection.
   (def- lower-topk-step ((nd gr/MlNode) (node-map any) (st ExecState)) -> (pair sym any)
     (rt-op-lower nd node-map st
       (t (let* ((k (if (pairp attrs) (car attrs) -1)) (d (cfb/topk-dims (gr/mlnode-dtype (car ins)) (gr/mlnode-shape (car ins)) k)))
@@ -1359,9 +1333,7 @@
           (t
            (cons 'err (cons (cat "ml-exec-compiled!: unknown FusedStep kind: " (str kind)) st)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Output register materialization and batch execution
-  ;; ---------------------------------------------------------------------------
 
   ;; Ensures every output node maps to a distinct batch register index in out-regs.
   (def- ensure-output-regs! ((sess rt/RtSession)
@@ -1563,8 +1535,7 @@
         (t (plan-wire-ops-loop tbes wpos-v (apply vec (gr/mlgraph-input-specs g))
                                (apply vec (gr/mlgraph-output-idxs g)) (apply vec regs) nodes rev)))))
 
-  ;; Lowers and registers the daemon plan, keeping temp handles on either result for cleanup.
-  ;; Returns (ok plan-id . temp-handles) or (err msg . temp-handles).
+  ;; Lowers and registers the daemon plan, keeping temp handles on either result for cleanup. Returns (ok plan-id . temp-handles) or (err msg . temp-handles).
   (def- plan-lower-create! ((sess rt/RtSession) (plan fu/FusedPlan) (sk any) (st1 ExecState))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((g (fu/fusedplan-graph plan))
@@ -1617,8 +1588,7 @@
              (let ((_fr (free-handles-quietly! sess (cddr res))))
                (put sk "__plan:error" (cadr res)))))))))
 
-  ;; Compiles f into a fast daemon-side compiled plan: on CPU uses direct AVX-512F rt_ops without
-  ;; software-SIMT tiny-kernel launch overhead; on CUDA uses full fused PTX ml-compile-plan.
+  ;; Compiles f into a fast daemon-side compiled plan: on CPU uses direct AVX-512F rt_ops without software-SIMT tiny-kernel launch overhead; on CUDA uses full fused PTX ml-compile-plan.
   (def (ml-compile-fast !e) ((sess rt/RtSession)
                              (name str)
                              (version i64)
@@ -1649,8 +1619,7 @@
                  (sk1 (attach-daemon-plan! sess plan sk0 t)))
             (cons 'ok (make-compiledgraph plan sk1 nil)))))))
 
-  ;; ml-compile-fast with the CR7 CUDA backward/forward fusion switched on or off (the A/B baseline).
-  ;; CPU sessions ignore bwd-p and take the ml-compile-fast path.
+  ;; ml-compile-fast with the CR7 CUDA backward/forward fusion switched on or off (the A/B baseline). CPU sessions ignore bwd-p and take the ml-compile-fast path.
   (def (ml-compile-fast-x !e) ((sess rt/RtSession) (name str) (version i64) (f (fn (any) any !e))
                                (input-specs (list any)) (fast-math-p bool) (bwd-p bool)) -> (pair sym any)
     (!io !fs !net !try !e)
@@ -1746,8 +1715,7 @@
                                  (weights-h i64) (acc-h i64)) -> (pair sym any) (!io !fs !net !try !e)
     (ml-compile-fast-multi-tbe! sess name version f specs fast-math-p (list (list update weights-h acc-h))))
 
-  ;; Lowers every plan step from prebound state st1 into one BATCH_RUN, freeing temporary uploads on
-  ;; every returned path, and wraps the returned handles as output Tensors.
+  ;; Lowers every plan step from prebound state st1 into one BATCH_RUN, freeing temporary uploads on every returned path, and wraps the returned handles as output Tensors.
   (def- exec-batch-lowered! ((sess rt/RtSession) (plan fu/FusedPlan) (sk any) (node-map any)
                              (out-idxs (list i64)) (donate-hs (list i64)) (st1 ExecState))
     -> (pair sym any) (!io !fs !net !try)

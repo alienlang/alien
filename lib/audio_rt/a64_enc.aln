@@ -192,8 +192,7 @@
   (def emit-insns! ((sb !strbuf) (ws (list i64))) -> !strbuf
     (if (null ws) sb (emit-insns! (emit-u32! sb (car ws)) (cdr ws))))
 
-  ;; Patch 4 little-endian bytes at byte offset `off` inside byte string `code` with instruction word `w`.
-  ;; Uses subtraction-based bounds check to prevent fixnum wraparound.
+  ;; Patch 4 little-endian bytes at byte offset `off` inside byte string `code` with instruction word `w`. Uses subtraction-based bounds check to prevent fixnum wraparound.
   (def patch-u32 ((code str) (off i64) (w i64)) -> str
     (if (or (fx< off 0) (fx< (len code) 4) (fx> off (fx- (len code) 4)) (not (fx= (fxand off 3) 0)))
       (error (cat "a64_enc: invalid patch offset " (str off)))
@@ -222,8 +221,7 @@
         ;; AdvSIMD 3-same FP16 `fmaxnm`/`fminnm`/`fmax`/`fmin`/`fmaxp`/`fminp` (H): (u & 0x9F60FC00) == 0x0E400400|0x0E403400
         ((or (fx= (fxand u 2673933312) 239076352) (fx= (fxand u 2673933312) 239088640))
          "forbidden AdvSIMD FP16 fmin/fmax/fminnm/fmaxnm/fminp/fmaxp")
-        ;; AdvSIMD across-lanes `fminv`/`fmaxv` & scalar pairwise `fminp`/`fmaxp`/`fminnmp`/`fmaxnmp` (S/D/H):
-        ;; (u & 0x8F3FFC00) == 0x0E30C800 | 0x0E30F800
+        ;; AdvSIMD across-lanes `fminv`/`fmaxv` & scalar pairwise `fminp`/`fmaxp`/`fminnmp`/`fmaxnmp` (S/D/H): (u & 0x8F3FFC00) == 0x0E30C800 | 0x0E30F800
         ((or (fx= (fxand u 2403335168) 238077952) (fx= (fxand u 2403335168) 238090240))
          "forbidden AdvSIMD scalar-pairwise or across-lanes fmin/fmax")
         ;; Scalar & vector `frecpe`/`frsqrte` (S/D: (u & 0x8FBFFC00) == 0x0EA1D800; FP16: (u & 0x8FFFFC00) == 0x0EF9D800)
@@ -359,8 +357,7 @@
   ;; `bic rd, rn, rm`.
   (def enc-bic-reg ((sf i64) (rd i64) (rn i64) (rm i64)) -> i64 (enc-log-reg sf 0 1 rd rn rm))
 
-  ;; `and rd, rn, #((1 << k) - 1)` for contiguous low-bit mask width `k` (`1 <= k <= 31` for sf=0, `1 <= k <= 63` for sf=1).
-  ;; Forbids `REG-SP` and `REG-ZR` in `rd` (architectural `rd=31` writes SP/WSP!).
+  ;; `and rd, rn, #((1 << k) - 1)` for contiguous low-bit mask width `k` (`1 <= k <= 31` for sf=0, `1 <= k <= 63` for sf=1). Forbids `REG-SP` and `REG-ZR` in `rd` (architectural `rd=31` writes SP/WSP!).
   (def enc-and-imm-mask ((sf i64) (rd i64) (rn i64) (k i64)) -> i64
     (let* ((s (sf-bit sf))
            (max-k (if (fx= s 1) 63 31)))
@@ -555,8 +552,7 @@
   (def enc-strh-reg ((wt i64) (rn i64) (xm i64)) -> i64
     (u32 (b4 2015389696 (fxshl (gpr-zr xm) 16) (fxshl (gpr-sp rn) 5) (gpr-zr wt))))
 
-  ;; Shared 64-bit GPR `ldp`/`stp` encoder (`byte-off` multiple of 8 in `[-512, 504]`).
-  ;; Rejects ARMv8-A CONSTRAINED UNPREDICTABLE combinations (`is-load` with `rt1 == rt2`, and `wb` with `rn == rt1/rt2`).
+  ;; Shared 64-bit GPR `ldp`/`stp` encoder (`byte-off` multiple of 8 in `[-512, 504]`). Rejects ARMv8-A CONSTRAINED UNPREDICTABLE combinations (`is-load` with `rt1 == rt2`, and `wb` with `rn == rt1/rt2`).
   (def- enc-pair-x ((base i64) (is-load bool) (wb bool) (rt1 i64) (rt2 i64) (rn i64) (byte-off i64)) -> i64
     (let ((r1 (gpr-gp rt1))
           (r2 (gpr-gp rt2))

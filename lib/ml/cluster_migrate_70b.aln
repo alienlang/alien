@@ -21,9 +21,7 @@
           mig-blocks-for-tokens mig-should-rebalance mig-plan-rebalance
           mig-linear-scale-pct mig-itl-speedup mig-pages-balanced-p)
 
-  ;; ---------------------------------------------------------------------------
   ;; Wire RPC helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns true when tok contains whitespace or ASCII control bytes that would break V1 tokenization.
   (def- bad-token-loop ((tok str) (i i64) (n i64)) -> bool
@@ -73,9 +71,7 @@
           (parse-u64s parts nil)
           (cons 'err (cat "migration RPC expected " (str n) " fields, got " (str (len parts))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level Live Migration & Batch-Switch RPC Wrappers
-  ;; ---------------------------------------------------------------------------
 
   ;; Migrates live KV pages of src-seq (1..n-tokens) plus last-tok to peer over xfer-pg.
   ;; Mode is "bulk" or "bulk_fp8"; reclaim=true scrubs source pages (zero leaks).
@@ -86,42 +82,33 @@
                                       (str src-seq) (str n-tokens) (str last-tok)
                                       mode (if reclaim "1" "0"))) 6))
 
-  ;; Receives migrated KV pages into dst-seq from peer over xfer-pg.
-  ;; set-step-mode: 0 = KV only, 1 = KV + step + token, 2 = KV + single-slot token only.
-  ;; Returns (ok . (wall-us bytes n-tokens last-tok wire-kv n-blocks)).
+  ;; Receives migrated KV pages into dst-seq from peer over xfer-pg. set-step-mode: 0 = KV only, 1 = KV + step + token, 2 = KV + single-slot token only. Returns (ok . (wall-us bytes n-tokens last-tok wire-kv n-blocks)).
   (def mig-recv! ((sess rt/RtSession) (xfer-pg i64) (peer i64) (dst-seq i64)
                   (set-step-mode i64) (mode str)) -> (pair sym any) (!io !net !try)
     (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_RECV" (str xfer-pg) (str peer)
                                       (str dst-seq) (str set-step-mode) mode)) 6))
 
-  ;; Commits a pending kvx-recv-async! into any allocated slot dst-seq (< max-batch).
-  ;; Returns (ok . (total-us unpack-us bytes n-tokens last-tok wire-kv)).
+  ;; Commits a pending kvx-recv-async! into any allocated slot dst-seq (< max-batch). Returns (ok . (total-us unpack-us bytes n-tokens last-tok wire-kv)).
   (def mig-recv-commit! ((sess rt/RtSession) (dst-seq i64) (set-step-mode i64)) -> (pair sym any) (!io !net !try)
     (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_RECV_COMMIT" (str dst-seq) (str set-step-mode))) 6))
 
-  ;; Collectively resizes the active batch (1..max-batch) on a TP=4 replica without weight reload.
-  ;; Returns (ok . (switch-us new-batch pa-pb)).
+  ;; Collectively resizes the active batch (1..max-batch) on a TP=4 replica without weight reload. Returns (ok . (switch-us new-batch pa-pb)).
   (def mig-set-batch! ((sess rt/RtSession) (new-batch i64)) -> (pair sym any) (!io !net !try)
     (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_SET_BATCH" (str new-batch))) 3))
 
-  ;; Commits m->step and uploads active batch input tokens after multi-slot migration.
-  ;; Returns (ok . (step batch)).
+  ;; Commits m->step and uploads active batch input tokens after multi-slot migration. Returns (ok . (step batch)).
   (def mig-set-step! ((sess rt/RtSession) (step i64)) -> (pair sym any) (!io !net !try)
     (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_SET_STEP" (str step))) 2))
 
-  ;; Explicitly scrubs and reclaims n-tokens worth of KV pages for local slot seq.
-  ;; Returns (ok . (reclaim-us n-blocks pages-reclaimed active-pages-sum)).
+  ;; Explicitly scrubs and reclaims n-tokens worth of KV pages for local slot seq. Returns (ok . (reclaim-us n-blocks pages-reclaimed active-pages-sum)).
   (def mig-reclaim! ((sess rt/RtSession) (seq i64) (n-tokens i64)) -> (pair sym any) (!io !net !try)
     (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_RECLAIM" (str seq) (str n-tokens))) 4))
 
-  ;; Queries live migration telemetry and page-leak accounting counters.
-  ;; Returns (ok . (mig-out mig-in pages-reclaimed active-pages total-bytes total-us batch-switches cur-batch max-batch)).
+  ;; Queries live migration telemetry and page-leak accounting counters. Returns (ok . (mig-out mig-in pages-reclaimed active-pages total-bytes total-us batch-switches cur-batch max-batch)).
   (def mig-info! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
     (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_INFO")) 9))
 
-  ;; ---------------------------------------------------------------------------
   ;; Live Single-Hop & Multi-Hop Ping-Pong Mid-Generation Migration
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns true when this rank belongs to replica-id (0 = ranks 0..3, 1 = ranks 4..7).
   (def- on-replica-p ((m pd/PdMesh) (replica-id i64)) -> bool
@@ -230,9 +217,7 @@
         pf
         (mig-pingpong-decode! sess m (len prompt) (cdr (cdr pf)) decode-segs send-mode reclaim-final bseq))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Dynamic Load-Rebalancing Orchestrator (e.g. Replica 0 B=16 -> R0 B=8 + R1 B=8)
-  ;; ---------------------------------------------------------------------------
 
   ;; Migrates a list of (src-slot . dst-slot) pairs sequentially over the 4 parallel P2P lanes,
   ;; reclaiming each source slot on src-replica and installing each slot's KV + last-tok on dst.
@@ -296,13 +281,9 @@
                            (cons 'ok (list (nth 0 xv) (nth 1 xv) (nth 0 (cdr sw))
                                            (nth 2 xv) (nth 3 xv))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; DP=2 x TP=4 Simultaneous 1B -> 70B Speculative Serving Cluster Helpers
-  ;; ---------------------------------------------------------------------------
 
-  ;; Opens a speculative TP=4 target (spec=k+1) on every rank and a local draft model on each
-  ;; replica's TP rank 0 (world rank 0 on Replica 0, world rank 4 on Replica 1).
-  ;; Returns (ok . draft-or-nil).
+  ;; Opens a speculative TP=4 target (spec=k+1) on every rank and a local draft model on each replica's TP rank 0 (world rank 0 on Replica 0, world rank 4 on Replica 1). Returns (ok . draft-or-nil).
   (def dp2-spec-open! ((sess rt/RtSession) (m pd/PdMesh) (k i64) (cap i64)
                        (weights str) (draft-dir str) (kv str) (draft-head sym)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((tr (sp/sp-open-target! sess (pd/pdmesh-tp-pg m) (fx+ k 1) cap weights kv)))
@@ -322,15 +303,12 @@
       nil)
     (l3/l3-close! sess))
 
-  ;; Runs greedy lossless speculative generation on this rank's TP=4 replica (ranks 0..3 or 4..7).
-  ;; Returns (ok . (tokens rounds accepted-drafts prefill-us decode-ns verify-us)).
+  ;; Runs greedy lossless speculative generation on this rank's TP=4 replica (ranks 0..3 or 4..7). Returns (ok . (tokens rounds accepted-drafts prefill-us decode-ns verify-us)).
   (def dp2-spec-generate! ((sess rt/RtSession) (m pd/PdMesh) (k i64) (draft any)
                            (prompt (list i64)) (max-new i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (sp/sp-generate! sess (pd/pdmesh-tp-rank m) (fx+ k 1) draft prompt max-new nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure Rebalance Policy, Page Accounting & Cluster Metrics (Zero Effects)
-  ;; ---------------------------------------------------------------------------
 
   ;; Number of 16-token KV pages required to hold n-tokens without 61-bit addition wraparound.
   (def mig-blocks-for-tokens ((n-tokens i64)) -> i64

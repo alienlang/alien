@@ -22,9 +22,7 @@
           ckpt-load-resumable)
   (import common_util :as _cu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Constants and result helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the maximum allowed safetensors JSON header length in bytes (64 MiB).
   (def- max-header-bytes () -> i64
@@ -50,9 +48,7 @@
   (def- err ((msg str)) -> (pair sym any)
     (cons 'err msg))
 
-  ;; ---------------------------------------------------------------------------
   ;; Strict custom recursive-descent JSON parser (rejects duplicate keys everywhere)
-  ;; ---------------------------------------------------------------------------
 
   ;; Advances pos past any JSON whitespace bytes in raw[pos..n) via native bytes-skip-ws.
   (def- json-skip-ws ((raw str) (pos i64) (n i64)) -> i64
@@ -378,9 +374,7 @@
                 (ok (car value-end))
                 (err "safetensors: header may only be padded with spaces"))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; JSON serialization helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the lowercase ASCII hex character string for nibble v in [0, 15].
   (def- hex-char ((v i64)) -> str
@@ -479,9 +473,7 @@
                          (nb (fx+ nbytes (fx+ sep (fx+ qk qv)))))
                      (json-str-map-loop (cdr keys) m nil nb (cons entry acc))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Dtype and little-endian byte packing/unpacking helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Maps a Tensor dtype symbol to its safetensors dtype string, or empty string if unsupported.
   (def- dtype-sym->str ((dt sym)) -> str
@@ -641,9 +633,7 @@
     (if (null specs) (strbuf-to-str sb)
       (let ((sp (car specs))) (pack-all-tensors-sb (cdr specs) (pack-tensor-into! (car sp) (cdr sp) sb)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; safetensors-encode
-  ;; ---------------------------------------------------------------------------
 
   ;; Walks a lazy DAG for runtime or symbolic leaves; returns 'rt, 'sym, or nil when purely evaluable.
   (def- non-pure-dependency ((todo (list ten/Tensor)) (seen (map (pair i64 i64) bool))) -> (? sym)
@@ -666,8 +656,7 @@
                 (non-pure-dependency (cons (cadr node) rest) (put seen id t)))
                (t (non-pure-dependency rest seen)))))))))
 
-  ;; Encodes sorted tensor entries in a strictly self-tail-recursive loop (O(1) stack), failing fast before
-  ;; escaping or packing when header or total output would exceed the 64 MiB string ceiling.
+  ;; Encodes sorted tensor entries in a strictly self-tail-recursive loop (O(1) stack), failing fast before escaping or packing when header or total output would exceed the 64 MiB string ceiling.
   (def- encode-tensors-loop ((keys (list str))
                              (tmap (map str any))
                              (off i64)
@@ -802,9 +791,7 @@
                               ((sb1 !strbuf) (strbuf-push-slice! (strbuf-push-str! sb0 hdr-str) "       " 0 padding)))
                          (ok (pack-all-tensors-sb bin-chunks sb1))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; safetensors-decode validation and unpacking
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates that every value in the __metadata__ object is a string.
   (def- validate-metadata-loop ((keys (list str)) (m (map str any))) -> (pair sym any)
@@ -816,8 +803,7 @@
           (err (cat "safetensors: __metadata__ value must be string for key " (err-key k)))
           (validate-metadata-loop (cdr keys) m)))))
 
-  ;; Validates shape list (rank <= 8, non-negative i64 dims) and computes overflow-checked numel.
-  ;; Tracks pos-prod independently of zero dims so contiguous stride computation can never overflow.
+  ;; Validates shape list (rank <= 8, non-negative i64 dims) and computes overflow-checked numel. Tracks pos-prod independently of zero dims so contiguous stride computation can never overflow.
   (def- validate-shape-loop ((xs any) (rank i64) (pos-prod i64) (has-zero bool)) -> (pair sym any)
     (cond
       ((null xs) (ok (if has-zero 0 pos-prod)))
@@ -1134,9 +1120,7 @@
                                        tres
                                        (ok (cons (cdr tres) (cdr meta-res))))))))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Atomic file save and bounded regular-file load (stock + --acr compatible)
-  ;; ---------------------------------------------------------------------------
 
   ;; Atomically writes tensor-map and metadata-map to path via temp file and sys-rename.
   (def safetensors-save ((path str) (tensor-map any) (metadata-map any)) -> (pair sym any) (!fs !try)
@@ -1153,9 +1137,7 @@
         (err (cat "safetensors-load: read failed: " (str (cdr mm))))
         (safetensors-decode (cdr mm)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Resumable training checkpoint save and load
-  ;; ---------------------------------------------------------------------------
 
   ;; Inserts all entries of src into dst with prefix prepended to each key.
   (def- prefix-map-loop ((keys (list str)) (src (map str any)) (pfx str) (dst (map str any))) -> (map str any)
@@ -1237,8 +1219,7 @@
       (sh/rm-rf tmp-dir)
       res))
 
-  ;; Saves dir/ckpt-<step> via temp dir + atomic rename and latest.manifest, rejecting rng-key halves and optimizer
-  ;; steps outside the 61-bit range load accepts, and removing the temp dir when a write or the publish rename fails.
+  ;; Saves dir/ckpt-<step> via temp dir + atomic rename and latest.manifest, rejecting rng-key halves and optimizer steps outside the 61-bit range load accepts, and removing the temp dir when a write or the publish rename fails.
   (def ckpt-save-resumable ((dir str) (step i64) (params any) (opt-state any) (rng-key any) (data-offset i64)) -> (pair sym any) (!fs !exec !try)
     (cond
       ((fx< step 0) (err "ckpt-save-resumable: step must be non-negative"))

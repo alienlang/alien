@@ -47,17 +47,13 @@
           l2norm-fwd-cpu-fp64-ref l2norm-bwd-cpu-fp64-ref l2norm-fd-grad-max-err
           two-tower-cpu-fp64-ref two-tower-fd-grad-max-err)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configs, structs, and fail-closed validation
-  ;; ---------------------------------------------------------------------------
 
-  ;; InfoNCE + Log-Q config: dtype, batch B (1..65535), items N (1..8192), inv_tau > 0,
-  ;; scale >= 0, and flags in {0, 1} (bit 0 enables canonical Log-Q correction on all columns).
+  ;; InfoNCE + Log-Q config: dtype, batch B (1..65535), items N (1..8192), inv_tau > 0, scale >= 0, and flags in {0, 1} (bit 0 enables canonical Log-Q correction on all columns).
   (struct InfoNceCfg
     (dt sym) (b-size i64) (n-items i64) (inv-tau-bits i64) (scale-bits i64) (flags i64))
 
-  ;; L2-normalization forward/backward config: dtype, rows B (1..65535), dim D (1..4096),
-  ;; eps > 0, and mode in {0 (fwd), 1 (bwd)}.
+  ;; L2-normalization forward/backward config: dtype, rows B (1..65535), dim D (1..4096), eps > 0, and mode in {0 (fwd), 1 (bwd)}.
   (struct L2NormCfg
     (dt sym) (b-size i64) (d-dim i64) (eps-bits i64) (mode i64))
 
@@ -128,9 +124,7 @@
                   " B=" (str (twotowercfg-b-size c)) " N=" (str (twotowercfg-n-items c))
                   " D=" (str (twotowercfg-d-dim c))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared PTX safety prologues & 256-thread SMEM halving-tree reduction
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits non-overlap check between byte ranges [a, a+na) and [b, b+nb), OR-ing into %p28.
   (def- emit-no-alias ((a str) (na str) (b str) (nb str)) -> (list str)
@@ -250,10 +244,7 @@
                             "setp.gt.u32 %p13, %r23, 0"
                             (cat "@%p13 bra " l-step)))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Kernel 1: alien_infonce_logq_fwd_bwd_{f32,bf16,f16}
-  ;; 1 CTA per query (grid=(B,1,1), block=(256,1,1), 1024B SMEM), 1 <= N <= 8192.
-  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: alien_infonce_logq_fwd_bwd_{f32,bf16,f16} 1 CTA per query (grid=(B,1,1), block=(256,1,1), 1024B SMEM), 1 <= N <= 8192.
 
   ;; Entry symbol name for the fused InfoNCE + Log-Q forward + backward kernel.
   (def infonce-name ((dt sym)) -> str
@@ -361,12 +352,10 @@
   ;; Default sm_80 PTX module for fused InfoNCE + Log-Q forward + backward.
   (def infonce-ptx ((dt sym)) -> str (infonce-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 2: alien_l2norm_fwd_bwd_{f32,bf16,f16}
   ;; 1 CTA per row (grid=(B,1,1), block=(256,1,1), 1024B SMEM), 1 <= D <= 4096.
   ;; mode=0: y = x / sqrt(sum(x^2) + eps), inv_norm[b] = 1/sqrt(sum(x^2) + eps).
   ;; mode=1: d_x = (d_y - y * dot(y, d_y)) * inv_norm[b].
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry symbol name for the fused L2-normalization forward/backward kernel.
   (def l2norm-name ((dt sym)) -> str
@@ -454,9 +443,7 @@
   ;; Default sm_80 PTX module for fused L2-normalization forward/backward.
   (def l2norm-ptx ((dt sym)) -> str (l2norm-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; CUDA-Graph PLAN_CREATE Builders & Effect-Polymorphic Lifecycles
-  ;; ---------------------------------------------------------------------------
 
   ;; Ordered input tensor names for standalone InfoNCE + Log-Q plan.
   (def infonce-input-keys () -> (list str) (list "sim" "pos_idx" "log_q"))
@@ -509,9 +496,7 @@
            (rm (put (put (map) "losses" lo-reg) "d_sim" ds-reg)))
       (make-inceplan (reverse (mr/mpe-rev p3)) (list lo-reg ds-reg) (infonce-output-keys) rm)))
 
-  ;; Pure PLAN_CREATE builder for end-to-end Two-Tower Retrieval training step:
-  ;; l2norm(Q) -> l2norm(K) -> GEMM(Q, K^T) -> infonce_logq_fwd_bwd ->
-  ;; GEMM(dS, K) -> GEMM(dS^T, Q) -> l2norm_bwd(Q) -> l2norm_bwd(K).
+  ;; Pure PLAN_CREATE builder for end-to-end Two-Tower Retrieval training step: l2norm(Q) -> l2norm(K) -> GEMM(Q, K^T) -> infonce_logq_fwd_bwd -> GEMM(dS, K) -> GEMM(dS^T, Q) -> l2norm_bwd(Q) -> l2norm_bwd(K).
   (def two-tower-infonce-plan-build ((c TwoTowerCfg) (refs (map str str)) (kids (map str i64))) -> IncePlan
     (let* ((_ok (check-tt-cfg! "two-tower-infonce-plan-build" c))
            (dt (twotowercfg-dt c)) (bb (twotowercfg-b-size c))
@@ -632,9 +617,7 @@
     ((plan-f (fn (i64) (pair sym any) !e)) (h InceHandle)) -> (pair sym any) !e
     (funcall plan-f (incehandle-pid h)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure CPU FP64 References & Central Finite-Difference Gradchecks
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes temperature-scaled logit with optional canonical Log-Q bias on all columns.
   (def- logit-at ((sim f64-vec) (lq f64-vec) (base i64) (j i64) (inv-tau f64) (flags i64)) -> f64
@@ -679,8 +662,7 @@
              ((ds1 !f64-vec) (ince-grad-loop sim lq ds base 0 nn pos inv-tau scale flags mx (f64/ 1.0 zz))))
         (ince-row-loop sim pos-v lq lo1 ds1 (fx+ b 1) bb nn inv-tau scale flags))))
 
-  ;; Pure CPU FP64 reference for fused InfoNCE + Log-Q forward + backward.
-  ;; Returns (losses [B] . d_sim [B*N]).
+  ;; Pure CPU FP64 reference for fused InfoNCE + Log-Q forward + backward. Returns (losses [B] . d_sim [B*N]).
   (def infonce-cpu-fp64-ref ((sim f64-vec) (pos-v i64-vec) (lq f64-vec)
                              (bb i64) (nn i64) (inv-tau f64) (scale f64) (flags i64)) -> (pair f64-vec f64-vec)
     (ince-row-loop sim pos-v lq (f64-vec-make bb 0.0) (f64-vec-make (fx* bb nn) 0.0)
@@ -816,8 +798,7 @@
   (def- cpu-gemm ((a f64-vec) (b f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)) -> f64-vec
     (gemm-i a b (f64-vec-make (fx* m n) 0.0) m n kk ta tb 0))
 
-  ;; Pure CPU FP64 reference for the complete Two-Tower Retrieval training step.
-  ;; Returns (list losses d_q d_k d_sim sim).
+  ;; Pure CPU FP64 reference for the complete Two-Tower Retrieval training step. Returns (list losses d_q d_k d_sim sim).
   (def two-tower-cpu-fp64-ref ((q f64-vec) (k f64-vec) (pos-v i64-vec) (lq f64-vec)
                                (bb i64) (nn i64) (dd i64)
                                (inv-tau f64) (scale f64) (eps f64) (flags i64)) -> (list f64-vec)

@@ -37,9 +37,7 @@
           w8-generate-one! w8-teacher-force-logits! w8-generate-batch!
           w8-step-weight-bytes)
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level RPC helpers and W8A8 verb wrappers
-  ;; ---------------------------------------------------------------------------
 
   ;; Joins heterogeneous protocol tokens with single spaces.
   (def- j ((xs (list any))) -> str
@@ -98,8 +96,7 @@
     -> (pair sym any) (!io !net !try)
     (w8-x! sess (j (list "W8A8_QUANT_TOKEN" x inv-s xq xsc m k))))
 
-  ;; INT8 Tensor Core GEMM with fused per-token * per-channel dequant + optional residual -> bf16/f32.
-  ;; mode: 0=auto (fastest), 1=custom MMA/GEMV, 2=cuBLASLt INT8 + dequant epilogue.
+  ;; INT8 Tensor Core GEMM with fused per-token * per-channel dequant + optional residual -> bf16/f32. mode: 0=auto (fastest), 1=custom MMA/GEMV, 2=cuBLASLt INT8 + dequant epilogue.
   (def w8-gemm! ((sess rt/RtSession) (xq i64) (wq i64) (xsc i64) (wsc i64) (res i64) (out i64)
                  (m i64) (n i64) (k i64) (mode i64))
     -> (pair sym any) (!io !net !try)
@@ -139,9 +136,7 @@
   (def- qkv-width ((c l3/L3Config)) -> i64
     (fx* (fx+ (l3/l3config-n-heads c) (fx* 2 (l3/l3config-n-kv c))) (l3/l3config-head-dim c)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Model structures and loading (W8A8 SmoothQuant + Dense BF16)
-  ;; ---------------------------------------------------------------------------
 
   ;; Per-layer device weights (mode='w8a8 uses u8 weights + f32 scales/invs; mode='bf16 uses bf16 weights).
   (struct W8Layer
@@ -268,9 +263,7 @@
       (fx+ (fx* (l3/l3config-n-layers c) layer-b)
            (fx+ (fx* 2 (fx* v d)) (fx+ (fx* 2 d) lm-b)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; On-GPU SmoothQuant calibration over real BF16 activations
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates per-layer f32 absmax vectors (qkv-max o-max gu-max down-max) for layers l..n-1.
   (def- alloc-calib-stats! ((sess rt/RtSession) (c l3/L3Config) (l i64) (acc (list any))) -> (list any) (!io !net !try)
@@ -466,9 +459,7 @@
   (def w8-model-free! ((sess rt/RtSession) (m W8Model)) -> bool (!io !net !try)
     (l3/l3-free-all! sess (w8model-handles m)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Serving engine (supports B=1..512, paged KV bf16/int8/fp8, CUDA Graphs)
-  ;; ---------------------------------------------------------------------------
 
   ;; Engine device state for prefill and CUDA-Graph-captured decode.
   (struct W8Engine
@@ -685,9 +676,7 @@
   (def w8-set-tokens! ((sess rt/RtSession) (e W8Engine) (toks (list i64))) -> bool (!io !fs !net !try)
     (update-i32! sess (w8engine-tok e) toks))
 
-  ;; ---------------------------------------------------------------------------
   ;; Prefill (W8A8 INT8 Tensor Cores + Dense BF16)
-  ;; ---------------------------------------------------------------------------
 
   ;; Flattens a list of prompt token lists.
   (def- flat-ids ((xs (list any)) (acc (list i64))) -> (list i64)
@@ -830,9 +819,7 @@
              (_p (ok! "pre pop" (rt/rt-epoch-pop sess (if keep-logits (list logits) nil)))))
         (cons toks (if keep-logits logits 0)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; High-level generation, teacher-forced evaluation, and static-batch benchmark
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds padded row-major [B, mbps] block table list.
   (def- block-table ((seqs (list any)) (mbps i64)) -> (list i64)

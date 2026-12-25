@@ -16,9 +16,7 @@
           dist-nccl-alltoall! dist-nccl-alltoallv! dist-nccl-comm-wait! dist-nccl-comm-sync!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_dist.h)
-  ;; ---------------------------------------------------------------------------
 
   (extern-c c-dist-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-dist-free "free" ((p c-ptr)) -> void)
@@ -43,9 +41,7 @@
   (extern-c c-dist-comm-sync "alien_ml_ffi_nccl_comm_sync"
             ((st c-ptr) (pg-id i32)) -> i32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Session struct and flag constants
-  ;; ---------------------------------------------------------------------------
 
   ;; Live in-process runtime session handle with never-reused session id and ownership flag.
   (struct DistFfiCtx
@@ -65,9 +61,7 @@
   ;; Optional BF16 wire-precision cast flag for F32 tensors on CUDA NCCL process groups.
   (def dist-alltoall-flag-wire-bf16 () -> i64 2)
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal FFI error and memory helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads this thread's last error string from libalien_ml_rt.so.
   (def- last-err-str () -> str !ffi
@@ -145,9 +139,7 @@
            (buf (c-dist-malloc (if (fx> n 0) (fx* n 8) 8))))
       (if (fx= buf 0) 0 (write-c-i64s-loop buf vs 0 n))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Session lifecycle and tensor I/O helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Creates a new in-process runtime session on backend ("cpu", "cuda", or "auto").
   (def dist-ffi-open ((backend str) (device-id i64) (threads i64)) -> (pair sym any) !ffi
@@ -250,9 +242,7 @@
             (c-dist-free buf)
             res)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Generic NCCL AllToAll / AllToAllv / Event Wait & Sync FFI calls
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs uniform AllToAll over pg-id (or local single-rank pass-through when pg-id == -1).
   (def dist-nccl-alltoall! ((ctx DistFfiCtx) (pg-id i64) (in-h i64) (out-h i64)

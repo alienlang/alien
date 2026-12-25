@@ -43,9 +43,7 @@
           g4-engine-new! g4-engine-free! g4-prefill! g4-decode-step! g4-decode-eager!
           g4-decode-bench! g4-generate! g4-download-logits! g4-set-positions! g4-set-tokens!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
   ;; Gemma-4 text decoder hyperparameters supporting hybrid sliding and global attention.
   (struct G4Config
@@ -153,9 +151,7 @@
                   (cons 'ok (make-g4config nl d nh nkv ngkv hd ghd ffn v win
                                            stheta ftheta fpart eps sc keqv lt))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level RPC wrappers
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates a positive per-RPC request id from the monotonic clock.
   (def- next-id () -> i64 !io
@@ -332,9 +328,7 @@
     -> (pair sym any) (!io !net !try)
     (g4-rpc! sess (string-join (list "G4_SLICE_LAST_BF16" (str src) (str dst) (str b) (str sl) (str w)) " ")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Checkpoint loader (mmap zero-copy safetensors -> native GPU BF16 + NVFP4)
-  ;; ---------------------------------------------------------------------------
 
   ;; Device handles for one Gemma-4 decoder layer (BF16 attention + native NVFP4 MLP).
   (struct G4Layer
@@ -504,9 +498,7 @@
           (rt/rt-epoch-pop sess nil)
           (cons 'err (str (at r 1)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Serving engine (KV caches, CUDA Graph capture/replay, prefill & decode)
-  ;; ---------------------------------------------------------------------------
 
   ;; Live Gemma-4 serving engine with hybrid sliding/global KV caches and CUDA Graph.
   (struct G4Engine

@@ -101,8 +101,7 @@
   ;; Width-tagged stack spill slot entry preventing mismatched-width or overlapping-store reloads.
   (struct SlotVal (width i64) (val AVal))
 
-  ;; Per-point abstract dataflow state carried across basic blocks.
-  ;; `reg-src` tracks intra-block copy/reload origins (`>= 0`: GPR `r`; `< -1`: stack slot `-(v + 2)`) for alias refinement.
+  ;; Per-point abstract dataflow state carried across basic blocks. `reg-src` tracks intra-block copy/reload origins (`>= 0`: GPR `r`; `< -1`: stack slot `-(v + 2)`) for alias refinement.
   (struct BState
     (regs (vec AVal))
     (slots (map i64 SlotVal))
@@ -300,8 +299,7 @@
       ((and (bud-inv-p a) (bud-inv-p b)) 1)
       (t 0)))
 
-  ;; Join two `BState`s at a basic-block entry (resets intra-block NZCV flags).
-  ;; Note: safety-fact booleans (`fr-adm`, `vec-rem`) intersect (`and`); monotone publication flags (`saw-*-pub`) union (`or`).
+  ;; Join two `BState`s at a basic-block entry (resets intra-block NZCV flags). Note: safety-fact booleans (`fr-adm`, `vec-rem`) intersect (`and`); monotone publication flags (`saw-*-pub`) union (`or`).
   (def bstate-join ((a BState) (b BState) (widen bool)) -> BState
     (let ((same-ge (and (fx= (BState-ge-lhs a) (BState-ge-lhs b)) (fx= (BState-ge-rhs a) (BState-ge-rhs b)))))
       (make-BState (join-regs (BState-regs a) (BState-regs b) 0 widen)
@@ -475,8 +473,7 @@
         (iv-overlaps lo hi (lay/HDR-CONS-OFF) (fx+ (lay/HDR-CONS-OFF) 4))
         (iv-overlaps lo hi (lay/HDR-POS-OFF) (fx+ (lay/HDR-POS-OFF) 4))))
 
-  ;; Check whether a dynamic slab access `[lo, hi)` is permitted inside a delay/history region (requires mask/align).
-  ;; Skipped for `_init` bulk zeroing of the whole slab.
+  ;; Check whether a dynamic slab access `[lo, hi)` is permitted inside a delay/history region (requires mask/align). Skipped for `_init` bulk zeroing of the whole slab.
   (def- check-delay-hist-dyn ((ctx AuditCtx) (lo i64) (hi i64) (step i64) (w i64) (pc i64)) -> str
     (if (equal (AuditCtx-role ctx) "_init") ""
       (let ((in-dl (iv-overlaps-any lo hi (AuditCtx-delay-ivs ctx)))
@@ -490,8 +487,7 @@
            (cat (AuditCtx-nm ctx) ": unaligned or mask-after-shift delay/history access at #" (str pc)))
           (t "")))))
 
-  ;; Verify one decoded non-atomic memory access (stack, slab, `.rodata`, or host arg) at instruction `pc`.
-  ;; Returns `""` on pass or concrete diagnostic string on failure.
+  ;; Verify one decoded non-atomic memory access (stack, slab, `.rodata`, or host arg) at instruction `pc`. Returns `""` on pass or concrete diagnostic string on failure.
   (def check-mem-access ((ctx AuditCtx) (st BState) (is-ld bool) (w i64) (base-is-sp bool)
                          (addr AVal) (off i64) (pc i64)) -> str
     (let ((nm (AuditCtx-nm ctx))
@@ -625,8 +621,7 @@
            ;; Unproven / unverified memory address!
            (_ (cat nm ": unproven or clobbered memory address at #" (str pc))))))))
 
-  ;; Verify `ldar w` / `stlr w` targets strictly one of the 3 header atomic words matching entry role AND
-  ;; carries the exact certified release-store source operand!
+  ;; Verify `ldar w` / `stlr w` targets strictly one of the 3 header atomic words matching entry role AND carries the exact certified release-store source operand!
   (def check-atomic-access ((ctx AuditCtx) (is-st bool) (addr AVal) (src-val AVal) (pc i64)) -> str
     (let ((nm (AuditCtx-nm ctx))
           (role (AuditCtx-role ctx)))

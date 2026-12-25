@@ -16,8 +16,7 @@
           single-nonamp-child?)
   (import jtools.jsonpath_lex :as lex)
 
-  ;; One selector: member name, wildcard, array index, slice (omitted parts hold slice-none), filter, or a constant-false
-  ;; filter (SelNone; constant-true filters compile to SelWild).
+  ;; One selector: member name, wildcard, array index, slice (omitted parts hold slice-none), filter, or a constant-false filter (SelNone; constant-true filters compile to SelWild).
   (data (JpSel a)
     (SelName (name str))
     (SelWild)
@@ -31,8 +30,7 @@
     (SegChild (sels (list (JpSel a))))
     (SegDesc (sels (list (JpSel a)))))
 
-  ;; Query starting at the root ($) or, when rel, at the current filter node (@); singular when every segment is a
-  ;; one-name or one-index child segment written without blanks inside its brackets (RFC 9535 section 2.3.5.1).
+  ;; Query starting at the root ($) or, when rel, at the current filter node (@); singular when every segment is a one-name or one-index child segment written without blanks inside its brackets (RFC 9535 section 2.3.5.1).
   (struct (JpQuery a) (rel bool) (segs (list (JpSeg a))) (singular bool))
 
   ;; Type-checked function call: id 0 length, 1 count, 2 value.
@@ -51,8 +49,7 @@
     (CmpQuery (q (JpQuery a)))
     (CmpFn (f (JpFn a))))
 
-  ;; Filter expression: disjunction, conjunction, negation, existence test, logical call or comparison (op 0 ==, 1 !=,
-  ;; 2 <, 3 <=, 4 >, 5 >=).
+  ;; Filter expression: disjunction, conjunction, negation, existence test, logical call or comparison (op 0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=).
   (data (JpExpr a)
     (ExOr (xs (list (JpExpr a))))
     (ExAnd (xs (list (JpExpr a))))
@@ -93,8 +90,7 @@
                 (lex/POk (SelSlice start end step) (if (fx= step (lex/slice-none)) (fx+ k2 1) p2))))
              (lex/POk (SelSlice start end (lex/slice-none)) (if (fx= end (lex/slice-none)) (fx+ c 1) p))))))))
 
-  ;; True when seg, parsed from s[j, p), is a singular-query segment: one name or index child selector, and for the
-  ;; bracket form no blank right after '[' or right before ']'.
+  ;; True when seg, parsed from s[j, p), is a singular-query segment: one name or index child selector, and for the bracket form no blank right after '[' or right before ']'.
   (def- (seg-singular? a) ((seg (JpSeg a)) (s str) (j i64) (p i64)) -> bool
     (match seg
       ((SegChild sels)

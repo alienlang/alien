@@ -39,12 +39,9 @@
           wv-save-gif! wv-save-frame-png! wv-filmstrip! wv-sched wv-vae-bytes)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
-  ;; DiT + VAE decoder hyper-parameters (head_dim 128, 48 latent channels, patch (1, 2, 2), VAE dims
-  ;; [4b, 4b, 4b, 2b, b] for decoder base b).
+  ;; DiT + VAE decoder hyper-parameters (head_dim 128, 48 latent channels, patch (1, 2, 2), VAE dims [4b, 4b, 4b, 2b, b] for decoder base b).
   (struct WvConfig
     (dim i64)
     (heads i64)
@@ -62,8 +59,7 @@
   (def wv-config-tiny () -> WvConfig
     (make-wvconfig 256 2 2 512 128 64 32))
 
-  ;; Video geometry and sampler settings: frames F = 1 + 4k, height / width multiples of 32, nb = 2 (batched CFG)
-  ;; or 1 (no guidance).
+  ;; Video geometry and sampler settings: frames F = 1 + 4k, height / width multiples of 32, nb = 2 (batched CFG) or 1 (no guidance).
   (struct WvGeom
     (frames i64)
     (height i64)
@@ -97,9 +93,7 @@
   (def wv-rgb-numel ((g WvGeom)) -> i64
     (fx* (wvgeom-frames g) (fx* (wvgeom-height g) (fx* (wvgeom-width g) 3))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Issues one runtime verb and raises on error.
   (def- call! ((sess rt/RtSession) (xs (list any))) -> str (!io !net !try)
@@ -150,9 +144,7 @@
   (def wv-sched ((sess rt/RtSession) (steps i64) (shift f64)) -> str (!io !net !try)
     (call! sess (list "VD_SCHED" steps shift)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Model and weight loading
-  ;; ---------------------------------------------------------------------------
 
   ;; Loaded weights: w maps keys to slot handles.
   (struct WvModel
@@ -257,8 +249,7 @@
   ;; Channel count rounded up to the conv K tile (32).
   (def- cpad ((cin i64)) -> i64 (fx* 32 (fx/ (fx+ cin 31) 32)))
 
-  ;; Loads a conv (taps = kt*kh*kw) reordered to [cout-pad, taps, Cpad] (tap-major K order, zero rows / channels)
-  ;; under key, bias under key.b (zero-padded to cout-pad).
+  ;; Loads a conv (taps = kt*kh*kw) reordered to [cout-pad, taps, Cpad] (tap-major K order, zero rows / channels) under key, bias under key.b (zero-padded to cout-pad).
   (def- ld-conv ((L WvLd) (key str) (p str) (cout i64) (cin i64) (taps i64) (copad i64)) -> WvLd (!io !net !try)
     (let* ((sess (wvld-sess L)) (cp (cpad cin)) (n (fx* copad (fx* taps cp)))
            (raw (ok! (cat "load " p) (st/st-load! sess (wvld-fid L) (cat p ".weight") "bf16")))
@@ -269,8 +260,7 @@
       (ok! (cat "load bias " p) (st/st-load-into! sess (wvld-fid L) (cat p ".bias") bi 0))
       (ld-put (ld-put L key wr "bf16" n) (cat key ".b") bi "bf16" copad)))
 
-  ;; Loads the 3x3 conv of an up block's 2x upsampler as its four sub-pixel phase convolutions: [4][cout][4 taps][Cpad]
-  ;; 2x2 weights (sums of the 3x3 taps landing on each low-resolution neighbour) under key, bias under key.b.
+  ;; Loads the 3x3 conv of an up block's 2x upsampler as its four sub-pixel phase convolutions: [4][cout][4 taps][Cpad] 2x2 weights (sums of the 3x3 taps landing on each low-resolution neighbour) under key, bias under key.b.
   (def- ld-conv-phase ((L WvLd) (key str) (p str) (cout i64) (cin i64)) -> WvLd (!io !net !try)
     (let* ((sess (wvld-sess L)) (cp (cpad cin)) (n (fx* 16 (fx* cout cp)))
            (raw (ok! (cat "load " p) (st/st-load! sess (wvld-fid L) (cat p ".weight") "bf16")))
@@ -333,9 +323,7 @@
   (def wv-model-free! ((sess rt/RtSession) (md WvModel)) -> bool (!io !net !try)
     (l3/l3-free-all! sess (wvmodel-handles md)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine (per-geometry activations, RoPE tables, timestep sinusoids, CUDA Graph)
-  ;; ---------------------------------------------------------------------------
 
   ;; One geometry's buffers (b) and its captured graph id (0 = none).
   (struct WvEngine
@@ -498,9 +486,7 @@
       (ok! "close" (st/st-close! sess fid))
       t))
 
-  ;; ---------------------------------------------------------------------------
   ;; DiT building blocks
-  ;; ---------------------------------------------------------------------------
 
   ;; Model weight map of an engine.
   (def- wmap ((e WvEngine)) -> (map str i64)
@@ -590,8 +576,7 @@
       (call! sess (list "VD_GEMM" "bias" a lda (hget w wk) k (hget w (cat wk ".b")) c n m n k 1))
       t))
 
-  ;; Step-invariant preparation: time embeddings + AdaLN projections of all steps, text context, cross-attention
-  ;; K/V of all layers, latent initialization.
+  ;; Step-invariant preparation: time embeddings + AdaLN projections of all steps, text context, cross-attention K/V of all layers, latent initialization.
   (def wv-run-prep! ((sess rt/RtSession) (e WvEngine)) -> bool (!io !net !try)
     (let* ((c (wvengine-cfg e)) (g (wvengine-geom e)) (dm (wvconfig-dim c)) (n (wvgeom-steps g)) (nd (fx* n dm))
            (nt (fx* (wvgeom-nb g) (wvconfig-ntxt c))) (T1 (wvengine-buf e "T1")) (TE (wvengine-buf e "TE"))
@@ -630,12 +615,9 @@
   (def wv-run-steps! ((sess rt/RtSession) (e WvEngine) (k i64)) -> bool (!io !net !try)
     (if (fx>= k (wvgeom-steps (wvengine-geom e))) t (progn (wv-run-step! sess e k) (wv-run-steps! sess e (fx+ k 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Causal 3D video VAE decoder
-  ;; ---------------------------------------------------------------------------
 
-  ;; Implicit-GEMM conv with weight key wk (res 0 = none); mode 0 causal 3x3x3, 1 per-frame 3x3, 2 temporal, 3 1x1x1;
-  ;; rft 1 / 2 = res is the low-resolution block input of a fused DupUp3D shortcut with rcin channels.
+  ;; Implicit-GEMM conv with weight key wk (res 0 = none); mode 0 causal 3x3x3, 1 per-frame 3x3, 2 temporal, 3 1x1x1; rft 1 / 2 = res is the low-resolution block input of a fused DupUp3D shortcut with rcin channels.
   (def- conv! ((sess rt/RtSession) (e WvEngine) (wk str) (in i64) (res i64) (out i64) (mode i64) (tf i64) (H i64)
                (wd i64) (cin i64) (cout i64) (rft i64) (rcin i64)) -> bool (!io !net !try)
     (let ((wm (wmap e)))
@@ -682,8 +664,7 @@
                           C P C P 0))
         (vattn-frames! sess e P C (fx+ f 1) tf))))
 
-  ;; Nearest-2x upsample + 3x3 conv of PAD (padded low-resolution frames) into out as four sub-pixel phase convolutions
-  ;; (2x2 taps each, 2.25x fewer FLOPs than convolving the upsampled frames), DupUp3D shortcut of res fused in.
+  ;; Nearest-2x upsample + 3x3 conv of PAD (padded low-resolution frames) into out as four sub-pixel phase convolutions (2x2 taps each, 2.25x fewer FLOPs than convolving the upsampled frames), DupUp3D shortcut of res fused in.
   (def- upconv! ((sess rt/RtSession) (e WvEngine) (wk str) (res i64) (out i64) (tf i64) (H i64) (wd i64) (co i64)
                  (rft i64) (rcin i64) (ph i64)) -> bool (!io !net !try)
     (if (fx>= ph 4)
@@ -745,12 +726,9 @@
     (wv-run-steps! sess e 0)
     (wv-run-vae! sess e))
 
-  ;; ---------------------------------------------------------------------------
   ;; CUDA Graph, outputs and parity
-  ;; ---------------------------------------------------------------------------
 
-  ;; Captures one part ('prep, 'step k, 'den = prep + all steps, 'vae, or 'all = the whole video) as its own CUDA Graph
-  ;; (plans, scratch and modules must be warm): (ok . gid).
+  ;; Captures one part ('prep, 'step k, 'den = prep + all steps, 'vae, or 'all = the whole video) as its own CUDA Graph (plans, scratch and modules must be warm): (ok . gid).
   (def wv-capture-part! ((sess rt/RtSession) (e WvEngine) (part sym) (k i64)) -> (pair sym any) (!io !net !try)
     (let ((b (cg/cg-begin! sess)))
       (if (eq (car b) 'err)
@@ -804,8 +782,7 @@
                         scale path))
       t))
 
-  ;; Parity statistics between two device tensors of n elements: (map key value) (rel_l2, cos, mean_abs, max_abs,
-  ;; psnr255 and their integer-scaled *_e9 / psnr255_e6 copies).
+  ;; Parity statistics between two device tensors of n elements: (map key value) (rel_l2, cos, mean_abs, max_abs, psnr255 and their integer-scaled *_e9 / psnr255_e6 copies).
   (def wv-compare! ((sess rt/RtSession) (a str) (b str) (n i64)) -> (map str str) (!io !net !try)
     (kv-parse (s/split-ws (call! sess (list "VD_COMPARE" a b n))) (map)))
 

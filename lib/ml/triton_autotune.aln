@@ -44,9 +44,7 @@
           autotune-tile-kernel autotune-tile-kernel-live
           format-autotune-leaderboard)
 
-  ;; ---------------------------------------------------------------------------
   ;; Auto-tuner telemetry, occupancy, candidate, and result structs
-  ;; ---------------------------------------------------------------------------
 
   (struct PtxasStats
     (regs i64)
@@ -97,9 +95,7 @@
     (ptxas-bin str)
     (nvdisasm-bin str))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure numeric and parsing helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Wraps value v in an ok result pair.
   (def- ok ((v any)) -> (pair sym any)
@@ -271,9 +267,7 @@
   (def parse-sass-counts ((sass-text str)) -> SassStats
     (parse-sass-lines (strx/split-lines sass-text) nil 0 0 0 0 0 0 0 0))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact Analytical SM Occupancy Model (sm_80 A100 & sm_90 H100)
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes exact active blocks/SM, active warps/SM, and warp occupancy for sm_80 or sm_90 using
   ;; 4-subpartition register granularity (16384 regs per subpartition), the 1 KB per-block shared memory
@@ -318,9 +312,7 @@
         (f64/ (f64* bm bn) (f64* 2.0 (f64+ bm bn)))
         1.5)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Real CUDA 13.3 ptxas & nvdisasm Tool Resolution and Execution
-  ;; ---------------------------------------------------------------------------
 
   ;; Matches only the CUDA tools this module knows how to invoke.
   (def- cuda-tool-name-p ((name str)) -> bool
@@ -334,8 +326,7 @@
          (not (strx/contains path "\r"))
          (not (member ".." (strx/split-str path "/")))))
 
-  ;; Checks every original and symlink-target component, permitting only root/current-user
-  ;; ownership and no group/other writes (except root-owned sticky ancestor directories).
+  ;; Checks every original and symlink-target component, permitting only root/current-user ownership and no group/other writes (except root-owned sticky ancestor directories).
   (def- cuda-tool-path-check () -> str
     (cat "IFS=' \t\n'; set -f; unset -f '[' test printf 2>/dev/null; uid=$(/usr/bin/id -u) || exit 1; "
          "trusted() { data=$(/usr/bin/stat -c '%u %a' -- \"$1\" 2>/dev/null) || return 1; "
@@ -453,9 +444,7 @@
                  ((sh/rm-rf dir) res)
                  (t (err (cat (cdr res) "; could not remove " dir)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Composite Scoring, Candidate Evaluation, and Ranking
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes the composite auto-tuner score for a valid candidate.
   (def- score-candidate ((occ OccupancyInfo) (ai f64) (rep tr/TileOptReport)
@@ -534,8 +523,7 @@
                        (live-ms (if (and static-ok (not (null bench-fn)))
                                   (funcall bench-fn k cfg)
                                   0.0))
-                       ;; With a live benchmark every valid candidate must be timed, so scores never mix
-                       ;; 1000/ms with the analytical heuristic (a failed timing would otherwise win).
+                       ;; With a live benchmark every valid candidate must be timed, so scores never mix 1000/ms with the analytical heuristic (a failed timing would otherwise win).
                        (live-bad (and static-ok (not (null bench-fn))
                                       (not (and (f64> live-ms 0.0) (f64< live-ms 1.0e300)))))
                        (valid-p (and static-ok (not live-bad)))
@@ -585,8 +573,7 @@
        (grid-entries-ok-p (cdr xs)))
       (t nil)))
 
-  ;; Runs real ptxas -v + nvdisasm occupancy & spill auto-tuning with an optional live GPU benchmark hook.
-  ;; An unusable ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override, a missing tmpdir, or a malformed grid is an error.
+  ;; Runs real ptxas -v + nvdisasm occupancy & spill auto-tuning with an optional live GPU benchmark hook. An unusable ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override, a missing tmpdir, or a malformed grid is an error.
   (def (autotune-tile-kernel-live !e) ((spec tr/TileSpec) (candidate-grid (list any)) (arch sym)
                                        (tmpdir str)
                                        (bench-fn (? (fn (ir/GirKernel tr/TileOptConfig) f64 !e))))
@@ -623,9 +610,7 @@
     -> (pair sym any) (!fs !fs-ro !exec)
     (autotune-tile-kernel-live spec candidate-grid arch tmpdir nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Leaderboard Table Formatter
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats one AutotuneCandidate as a single aligned leaderboard row.
   (def- format-cand-row ((rank i64) (c AutotuneCandidate)) -> str

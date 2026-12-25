@@ -13,9 +13,7 @@
   (export defkernel defkernel-checked defkernel-ptx
           compile-and-verify-kernel compile-and-emit-ptx)
 
-  ;; ---------------------------------------------------------------------------
   ;; Runtime compilation, static verification, and PTX emission helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Unwraps compiler macro-expanded float literals (quote <f64>) back to bare f64 atoms.
   (def- dk-normalize-ast ((x any)) -> any
@@ -29,8 +27,7 @@
       (t (cons (dk-normalize-ast (car x))
                (dk-normalize-ast (cdr x))))))
 
-  ;; Compiles a quoted Alien-S-GPU kernel AST and verifies all static GPU invariants,
-  ;; raising a descriptive error if parsing or verification fails.
+  ;; Compiles a quoted Alien-S-GPU kernel AST and verifies all static GPU invariants, raising a descriptive error if parsing or verification fails.
   (def compile-and-verify-kernel ((ast any)) -> ir/GirKernel
     (let ((pr (fe/parse-kernel (dk-normalize-ast ast))))
       (if (not (and (pairp pr) (eq (car pr) 'ok)))
@@ -42,8 +39,7 @@
                         (if (pairp vr) (str (cdr vr)) (format-sexp vr))))
             (cdr vr))))))
 
-  ;; Compiles, verifies, and lowers a kernel AST to PTX for arch ('sm_80 or 'sm_90),
-  ;; returning (cons GirKernel ptx-str) or raising an error on any failure.
+  ;; Compiles, verifies, and lowers a kernel AST to PTX for arch ('sm_80 or 'sm_90), returning (cons GirKernel ptx-str) or raising an error on any failure.
   (def compile-and-emit-ptx ((ast any) (arch sym)) -> (pair ir/GirKernel str)
     (let* ((k (compile-and-verify-kernel ast))
            (er (ptx/emit-ptx k arch)))
@@ -52,9 +48,7 @@
                     (if (pairp er) (str (cdr er)) (format-sexp er))))
         (cons k (cdr er)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Compile-time macro header validators (sandbox-compact, zero heavy imports)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff xs is a proper nil-terminated list.
   (def- dk-proper-list-p (xs)
@@ -298,9 +292,7 @@
        (cadr arch))
       (t (error (cat who ": expected PTX arch sm_80 or sm_90, got " (format-sexp arch))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exported staged macros
-  ;; ---------------------------------------------------------------------------
 
   ;; Defines a zero-arg function returning a compiled, statically verified GirKernel
   ;; from an unquoted Alien-S-GPU kernel definition. The expansion names no type: its return
@@ -315,8 +307,7 @@
       `(def ,name ()
          (compile-and-verify-kernel ',ast))))
 
-  ;; Defines a verified GirKernel with checked-mode fault guards enforced at compile time
-  ;; (rejecting :checked nil/false and injecting :checked t when omitted).
+  ;; Defines a verified GirKernel with checked-mode fault guards enforced at compile time (rejecting :checked nil/false and injecting :checked t when omitted).
   (defmacro defkernel-checked (name params opts &rest body)
     (let* ((_n (dk-check-name name "defkernel-checked"))
            (pnames (dk-check-params params "defkernel-checked"))
@@ -326,8 +317,7 @@
       `(def ,name ()
          (compile-and-verify-kernel ',ast))))
 
-  ;; Defines a zero-arg function returning (cons GirKernel ptx-str) for arch (sm_80 or sm_90)
-  ;; directly from an unquoted Alien-S-GPU kernel definition.
+  ;; Defines a zero-arg function returning (cons GirKernel ptx-str) for arch (sm_80 or sm_90) directly from an unquoted Alien-S-GPU kernel definition.
   (defmacro defkernel-ptx (name arch params opts &rest body)
     (let* ((_n (dk-check-name name "defkernel-ptx"))
            (arch-sym (dk-normalize-arch arch "defkernel-ptx"))

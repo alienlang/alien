@@ -161,8 +161,7 @@
   (def- v8-ok-ty-p ((ty ir/Ty)) -> bool
     (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)) (equal ty (ir/TF32))))
 
-  ;; Rewrite expression `e` inside a widened `vn` loop (`4 * vn` -> `8 * vn`), rejecting unsupported ops/uses of `vn`.
-  ;; Vector `XLoad` (`TF32x4`/`TMask4`) requires strictly linear `4 * vn + c` indexing (never loop-invariant 16B loads!).
+  ;; Rewrite expression `e` inside a widened `vn` loop (`4 * vn` -> `8 * vn`), rejecting unsupported ops/uses of `vn`. Vector `XLoad` (`TF32x4`/`TMask4`) requires strictly linear `4 * vn + c` indexing (never loop-invariant 16B loads!).
   (def- rewrite-vec8-expr ((e ir/Expr) (vn str) (forbid (map str bool))) -> (? ir/Expr)
     (match e
       ((ir/XF32 _) e)
@@ -264,8 +263,7 @@
            nil))
         (_ nil))))
 
-  ;; Check that every `SLet` in `hoist` is YMM-safe: scalar `TF32`/`TI32` or uniform splat/lane-wise `TF32x4`/`TMask4`
-  ;; (no non-splat 16B `XLoad TF32x4`, `XInsert`, or `TI32x4`/`TF64x2`/`TI16x8` conflicts).
+  ;; Check that every `SLet` in `hoist` is YMM-safe: scalar `TF32`/`TI32` or uniform splat/lane-wise `TF32x4`/`TMask4` (no non-splat 16B `XLoad TF32x4`, `XInsert`, or `TI32x4`/`TF64x2`/`TI16x8` conflicts).
   (def- hoist-v8-ok-p ((ss (list ir/Stmt))) -> bool
     (if (null ss) t
       (match (car ss)
@@ -315,8 +313,7 @@
         ((ir/SLet nm (ir/TF32x4) _) (collect-outer-v4s (cdr ss) (map-put acc nm t)))
         (_ (collect-outer-v4s (cdr ss) acc)))))
 
-  ;; Collect `SSet acc (FAdd TF32x4 (XVar acc) term)` outer accumulators inside `lbody` (at most one `SSet` per
-  ;; accumulator and zero inner `SLet` shadowing of outer `TF32x4` names to preserve exact 0-ULP reduction order).
+  ;; Collect `SSet acc (FAdd TF32x4 (XVar acc) term)` outer accumulators inside `lbody` (at most one `SSet` per accumulator and zero inner `SLet` shadowing of outer `TF32x4` names to preserve exact 0-ULP reduction order).
   (def- scan-loop-accums ((ss (list ir/Stmt)) (outer (map str bool)) (acc (map str bool))) -> (? (map str bool))
     (if (null ss) acc
       (match (car ss)
@@ -820,8 +817,7 @@
               nil))
           nil))))
 
-  ;; Try widening a single-`SFor` `SKFrame` step (W2 `svf16`, `fm4_synth`, `wt_synth`) from 4-wide XMM to 8-wide YMM (`VEX.L=1`).
-  ;; Returns `(widened-step . accum-v4s-map)` or `nil`.
+  ;; Try widening a single-`SFor` `SKFrame` step (W2 `svf16`, `fm4_synth`, `wt_synth`) from 4-wide XMM to 8-wide YMM (`VEX.L=1`). Returns `(widened-step . accum-v4s-map)` or `nil`.
   (def step-try-widen-vec8 ((st ir/Step)) -> (? (pair ir/Step (map str bool)))
     (if (not (equal (ir/step-kind st) (ir/SKFrame))) nil
       (if-some (sp (split-single-sfor (ir/step-body st) nil))

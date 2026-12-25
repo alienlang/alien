@@ -31,9 +31,7 @@
     qptx-ld-elem-f32 qptx-st-elem-f32 qptx-unpack-x2-f32
     qptx-u8-4 qptx-u4-4 qptx-fma16 qptx-load-x16 qptx-ld-w qptx-sc-ch qptx-shfl-reduce)
 
-  ;; ---------------------------------------------------------------------------
   ;; Arithmetic, List & Formatting Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Ceiling integer division for positive a and b.
   (def ceil-div ((a i64) (b i64)) -> i64
@@ -116,9 +114,7 @@
   (def ref-of ((refs (map str str)) (k str) (msg str)) -> str
     (if (has refs k) (get refs k) (error msg)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Compact Linear-Time PTX Block Emitters (O(|s|))
-  ;; ---------------------------------------------------------------------------
 
   ;; Splits s on "|" in O(|s|), applying wrap-ins ("  <seg>;") when wrap is true.
   (def- split-pipe-go ((s str) (pos i64) (n i64) (wrap bool) (acc (list str))) -> (list str)
@@ -148,9 +144,7 @@
   (def ptx-s ((s str)) -> str
     (ptx-s-go s 0 (len s) (strbuf-new (fx+ (len s) 1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; PTX Headers, Parameter Lists & Launch Guards
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits PTX 8.0 (sm_80) or 8.4 (sm_90) header lines.
   (def ptx-hdr-80-84 ((arch str)) -> (list str)
@@ -284,9 +278,7 @@
   (def or-ptrs ((pnames (list str)) (acc-rd str) (tmp-rd str) (first bool)) -> (list str)
     (or-ptrs-go pnames acc-rd tmp-rd first nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; TensorCore, Half-Precision & Warp-Reduction PTX Primitives
-  ;; ---------------------------------------------------------------------------
 
   ;; Converts one 16-bit half register (b16) of dtype dt to an f32 register using %r55.
   (def half-to-f32 ((dt sym) (dst str) (hsrc str)) -> (list str)
@@ -369,9 +361,7 @@
   (def zero-f32-regs ((pfx str) (n i64)) -> (list str)
     (for-range 0 n (lambda ((i i64)) (list (cat "  mov.f32 %" pfx (str i) ", 0f00000000;")))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared DCN TensorCore Kernel Helpers (dyn, gemm, wide, dw, bwd)
-  ;; ---------------------------------------------------------------------------
 
   ;; True when a * b fits in a signed 30-bit element index (<= 2^30 - 1).
   (def dcn-index-ok-p ((a i64) (b i64)) -> bool
@@ -548,9 +538,7 @@
       (ins-s "mul.wide.u32 %rd10, %r5, %r2|cvt.u64.u32 %rd12, %r6|add.u64 %rd10, %rd10, %rd12|shl.b64 %rd10, %rd10, 1")
       (dcn-gen-elem-ep dt mode bdt)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared Rowwise Affine Quantization Pack/Unpack & PTX Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when v is finite (neither NaN nor +/-Inf).
   (def f64-finite-p ((v f64)) -> bool

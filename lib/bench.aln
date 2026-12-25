@@ -21,12 +21,10 @@
   ;; List of floating-point timing samples in milliseconds.
   (type F64List (list f64))
 
-  ;; List of exact-integer samples; `int` admits fixnums and BigInts alike, and `i64 <: int` widens a
-  ;; `(list i64)` argument without a copy.
+  ;; List of exact-integer samples; `int` admits fixnums and BigInts alike, and `i64 <: int` widens a `(list i64)` argument without a copy.
   (type IntList (list int))
 
-  ;; Mixed list of exact-integer and floating-point samples; `num` admits both, and `(list i64)` or
-  ;; `(list f64)` widens into it without a copy.
+  ;; Mixed list of exact-integer and floating-point samples; `num` admits both, and `(list i64)` or `(list f64)` widens into it without a copy.
   (type NumList (list num))
 
   ;; Timing result tuple carrying ok flag, median ms, min ms, last stdout, and error message.
@@ -44,9 +42,7 @@
   ;; Overall A/B benchmark result tuple carrying ok flag, entrypoint rows, and error message.
   (type AbBenchResult (tuple bool (list AbRow) str))
 
-  ;; -------------------------------------------------------------------------
   ;; Internal helpers (pure + minimal OS wrappers so bench is standalone)
-  ;; -------------------------------------------------------------------------
 
   ;; Check whether a byte is ASCII whitespace.
   (def- ws-byte-p ((c i64)) -> bool
@@ -164,9 +160,7 @@
           p
           (probe-sys-exec name (cdr dirs))))))
 
-  ;; -------------------------------------------------------------------------
   ;; Pure sorting and i64 / f64 statistics
-  ;; -------------------------------------------------------------------------
 
   ;; Averages two f64 values without intermediate overflow while propagating any NaN.
   (def- avg-f64 ((a f64) (b f64)) -> f64
@@ -300,8 +294,7 @@
            (pivot (if (f64> a1 b2) a1 b2)))
       (hoare-scan-l v3 lo hi1 pivot lo hi k limit)))
 
-  ;; Selects the k-th smallest element of NaN-free v[lo..hi) in place via Hoare Introselect with min/max,
-  ;; tail-recursive insertion sort (m <= 7), and O(m log m) Heapsort fallback.
+  ;; Selects the k-th smallest element of NaN-free v[lo..hi) in place via Hoare Introselect with min/max, tail-recursive insertion sort (m <= 7), and O(m log m) Heapsort fallback.
   (def- introselect-f64 ((v !f64-vec) (lo i64) (hi i64) (k i64) (limit i64)) -> !f64-vec
     (let ((m (fx- hi lo)))
       (cond
@@ -428,9 +421,7 @@
   (def (weighted-mean-f64 N) ((xs (f64-vec N)) (ws (f64-vec N))) -> (? f64)
     (finite-ratio (f64-vec-dot xs ws) (f64-vec-sum ws)))
 
-  ;; -------------------------------------------------------------------------
   ;; Carryover-Balanced Run Order (Williams design)
-  ;; -------------------------------------------------------------------------
 
   ;; Rows in one balanced cycle for n arms (1 <= n <= 65536): n for even n, 2n for odd n (square plus mirror), else 0.
   (def balanced-order-cycle ((n i64)) -> i64
@@ -467,9 +458,7 @@
     (let ((c (balanced-order-cycle n)))
       (if (fx= c 0) nil (williams-row n (fxmod r c) (fx- n 1) nil))))
 
-  ;; -------------------------------------------------------------------------
   ;; Formatting & Ratio Gate Predicates
-  ;; -------------------------------------------------------------------------
 
   ;; Format a number with exactly 1 decimal place via str/fmt-f64-1: exact integers keep every digit, f64 values
   ;; round once from their exact binary value (half away from zero at exact ties: 1.25 -> "1.3"), never in exponent
@@ -510,9 +499,7 @@
           (l (f64 lim)))
       (or (null r) (not (finite-f64-p l)) (f64> r l))))
 
-  ;; -------------------------------------------------------------------------
   ;; Command Timing & Interleaved A/B Compiler Benchmark Engine
-  ;; -------------------------------------------------------------------------
 
   ;; Run argv for rem repetitions, collecting high-resolution f64 wall times in milliseconds.
   (def- time-reps-loop ((argv StrList) (rem i64) (times F64List) (last-out str)) -> TimeRepsResult (!io !exec)
@@ -561,8 +548,7 @@
                                   (cons (at r1 3) old-ms)
                                   (cons (at r2 3) new-ms))))))))
 
-  ;; Verify exact output digest parity (warmup runs under warm-pfx, e.g. the memory cap + pin) and run interleaved
-  ;; A/B timings for each entrypoint in fn-names under time-pfx (pin only), so wrapper startup never skews samples.
+  ;; Verify exact output digest parity (warmup runs under warm-pfx, e.g. the memory cap + pin) and run interleaved A/B timings for each entrypoint in fn-names under time-pfx (pin only), so wrapper startup never skews samples.
   (def- ab-fns-loop ((fns StrList) (old-bin str) (new-bin str) (warm-pfx StrList) (time-pfx StrList) (runs PosRuns) (acc (list AbRow))) -> AbBenchResult (!io !exec)
     (if (null fns)
       (vec t (reverse acc) "")

@@ -33,9 +33,7 @@
           quant-q8-rows dequant-q8-rows quant-q4-g32 dequant-q4-g32 round-f16-vec argmax-f32
           llama-load! llama-free! llama-forward! llama-generate!)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Sessions
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff an error message reports a host without a usable Metal GPU.
   (def mtl-no-metal-p ((msg any)) -> bool
@@ -83,9 +81,7 @@
   (def mtl-info-get ((info any) (key str) (dflt str)) -> str
     (map-get-or info key dflt))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Tensors (shared MTLBuffers on Metal sessions, host buffers on CPU sessions)
-  ;; ---------------------------------------------------------------------------
 
   ;; Uploads an f32-vec, returning (ok . handle).
   (def mtl-upload-f32 ((sess rt/RtSession) (fv f32-vec)) -> (pair sym any) (!io !fs !net !try)
@@ -115,9 +111,7 @@
   (def mtl-free ((sess rt/RtSession) (h i64)) -> (pair sym any) (!io !net !try)
     (rt/rt-free sess h))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Device verbs (each returns (ok . destination-handle))
-  ;; ---------------------------------------------------------------------------
 
   ;; Joins integer and string arguments into one space separated command tail.
   (def- args ((xs (list any))) -> str
@@ -199,9 +193,7 @@
   (def mtl-simdgroup! ((sess rt/RtSession) (on bool)) -> (pair sym any) (!io !net !try)
     (verb sess "SIMDGROUP" (list (_cu/bool-s on))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Internal fault boundary helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Unwraps (ok . v) or raises ctx: msg (caught by the public API's xa-try boundary).
   (def- ok! ((r (pair sym any)) (ctx str)) -> any
@@ -216,8 +208,7 @@
         (cons 'ok (at r 1))
         (cons 'err (str (at r 1))))))
 
-  ;; Times iters runs of an n^3 GEMM of dtype dt ("f32" or "f16") and returns GFLOPS. The operands live in
-  ;; a runtime epoch, so they are freed on every path, including a failed GEMM.
+  ;; Times iters runs of an n^3 GEMM of dtype dt ("f32" or "f16") and returns GFLOPS. The operands live in a runtime epoch, so they are freed on every path, including a failed GEMM.
   (def mtl-bench-gemm! ((sess rt/RtSession) (dt str) (n i64) (iters i64)) -> (pair sym any) (!io !net !try)
     (let ((r (rt/with-ml-epoch sess (lambda () -> any (bench-body sess dt n iters)) nil)))
       (if (eq (car r) 'ok) r (cons 'err (str (cdr r))))))
@@ -240,9 +231,7 @@
       (let ((_g (ok! (mtl-gemm! sess dt a b c n n n nil nil) "bench gemm")))
         (bench-loop sess dt a b c n (fx- iters 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. Pure model data: config, weights, RoPE tables, quantization
-  ;; ---------------------------------------------------------------------------
 
   ;; Llama-style decoder hyper-parameters (head-dim = dim / heads; kv-heads divides heads).
   (struct LlamaCfg
@@ -345,8 +334,7 @@
   (def- round-int ((x f64)) -> i64
     (f64->int (if (not (f64< x 0.0)) (f64+ x 0.5) (f64- x 0.5))))
 
-  ;; Max |w[i]| over [lo, hi); a NaN or infinite weight has no int8/int4 code under any scale, so it raises
-  ;; (llama-load! reports it as an error) instead of failing later in f64->int.
+  ;; Max |w[i]| over [lo, hi); a NaN or infinite weight has no int8/int4 code under any scale, so it raises (llama-load! reports it as an error) instead of failing later in f64->int.
   (def- absmax-loop ((w f32-vec) (i i64) (hi i64) (acc f64)) -> f64
     (if (fx>= i hi)
       acc
@@ -491,9 +479,7 @@
       (let ((x (f32-vec-ref v i)))
         (if (f64> x bv) (argmax-loop v (fx+ i 1) n i x) (argmax-loop v (fx+ i 1) n best bv)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 6. Device-resident model
-  ;; ---------------------------------------------------------------------------
 
   ;; A device linear layer: weights (and scales for q8/q4) for y[rows, n] = x[rows, k] W^T.
   (struct MtlLinear
@@ -627,13 +613,11 @@
           (llamascratch-dn s0) (llamascratch-last s0) (llamascratch-lastn s0) (llamascratch-logits s0)
           (llamascratch-x16 s0) (llamascratch-y16 s0) (llamascratch-rin s0) (llamascratch-rout s0)))
 
-  ;; True iff every extent of xs is in [1, 2^30). Fixnums are 61-bit signed, so a product of two extents below
-  ;; 2^30 (at most 2^60 - 2^31 + 1) is exact, while two extents of 2^30 already wrap to -2^60.
+  ;; True iff every extent of xs is in [1, 2^30). Fixnums are 61-bit signed, so a product of two extents below 2^30 (at most 2^60 - 2^31 + 1) is exact, while two extents of 2^30 already wrap to -2^60.
   (def- extents-ok ((xs (list i64))) -> bool
     (or (null xs) (and (fx> (car xs) 0) (fx< (car xs) 1073741824) (extents-ok (cdr xs)))))
 
-  ;; True iff MTL_RMSNORM accepts eps: its strtof parse refuses an f32 overflow or underflow (ERANGE), so eps is 0
-  ;; or above 2^-126 (2^-126 itself prints just below it, tiny for libcs that detect tininess before rounding).
+  ;; True iff MTL_RMSNORM accepts eps: its strtof parse refuses an f32 overflow or underflow (ERANGE), so eps is 0 or above 2^-126 (2^-126 itself prints just below it, tiny for libcs that detect tininess before rounding).
   (def- eps-ok ((eps f64)) -> bool
     (or (f64= eps 0.0) (and (f64> eps 1.1754943508222875e-38) (num/f64-finite-p (num/f32-round eps)))))
 
@@ -690,8 +674,7 @@
       (let ((e (layer-error c (car lws) li)))
         (if (fx> (len e) 0) e (layers-error c (cdr lws) (fx+ li 1))))))
 
-  ;; Shape check of every weight tensor against c, so a mis-sized checkpoint is refused before any upload
-  ;; instead of failing inside quantization or with a device shape error mid-forward.
+  ;; Shape check of every weight tensor against c, so a mis-sized checkpoint is refused before any upload instead of failing inside quantization or with a device shape error mid-forward.
   (def- weights-error ((c LlamaCfg) (w LlamaWeights)) -> str
     (let ((vd (fx* (llamacfg-vocab c) (llamacfg-dim c))))
       (first-error (list (len-error "embed" (llamaweights-embed w) vd)
@@ -735,9 +718,7 @@
         (let ((_f (map-list (lambda ((h any)) -> any (ok! (rt/rt-free sess h) "free")) (llamamodel-handles md))))
           (length (llamamodel-handles md))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 7. Forward pass (all intermediate tensors stay on the device)
-  ;; ---------------------------------------------------------------------------
 
   ;; Geometry of a 3D strided copy as the MTL_COPY argument list.
   (def- geo ((n0 i64) (n1 i64) (n2 i64) (so i64) (s0 i64) (s1 i64) (dof i64) (d0 i64) (d1 i64)) -> (list i64)
@@ -880,9 +861,7 @@
              (nxt (if (null forced) (argmax-f32 lg) (car forced))))
         (generate-loop sess md nxt (fx+ pos 1) (fx- left 1) (if (null forced) nil (cdr forced)) (cons (cons nxt lg) acc)))))
 
-  ;; Prefills prompt then decodes steps tokens through the KV cache, greedily or along forced
-  ;; tokens (teacher forcing, for backend comparisons): (ok . list of (next-token . logits)),
-  ;; the first entry from the prefill and one per decode step.
+  ;; Prefills prompt then decodes steps tokens through the KV cache, greedily or along forced tokens (teacher forcing, for backend comparisons): (ok . list of (next-token . logits)), the first entry from the prefill and one per decode step.
   (def llama-generate! ((sess rt/RtSession) (md LlamaModel) (prompt (list i64)) (steps i64) (forced (list i64)))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
     (cond

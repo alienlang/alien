@@ -58,8 +58,7 @@
              (emp (u8-vec-make 0 0)))
         (freeze-u8 (u8-vec-png-unfilter-row 12 0 (u8-vec-make 1024 0) 0 ti 0 emp 0 256)))))
 
-  ;; Derives the upper-bound streaming-fold canvas byte budget from CodecLimits and input byte count
-  ;; (<= 4,096 B decoded RGBA per byte, clamped to [max-bytes, 64*max-bytes]; tightened by precheck-stream).
+  ;; Derives the upper-bound streaming-fold canvas byte budget from CodecLimits and input byte count (<= 4,096 B decoded RGBA per byte, clamped to [max-bytes, 64*max-bytes]; tightened by precheck-stream).
   (def- compute-fold-budget ((input-bytes i64) (lim c/CodecLimits)) -> i64
     (let* ((mb (c/codeclimits-max-bytes lim))
            (cap (fx* mb 64))
@@ -268,14 +267,12 @@
         (t (let (((o1 !u8-vec) (fill-rgba-span (put-px out off0 color) off0 4 rb)))
              (clear-rows o1 off0 (fx+ off0 stride) rb stride (fx- th 1)))))))
 
-  ;; Resolves the GIF89a effective background RGBA word for a frame's transparent index:
-  ;; when has_transparency=1 and transparent_index == logical screen bg_index, clears to transparent [0,0,0,0].
+  ;; Resolves the GIF89a effective background RGBA word for a frame's transparent index: when has_transparency=1 and transparent_index == logical screen bg_index, clears to transparent [0,0,0,0].
   (defmacro bg-for-trans (h trans)
     `(let* ((bft-h ,h) (bft-bi (header-bg-index bft-h)))
        (if (and (fx>= bft-bi 0) (fx= ,trans bft-bi)) 0 (header-background bft-h))))
 
-  ;; One-step outcome returned by parse-image and parse-extension so parse-loop stays strictly self-tail-recursive
-  ;; (O(1) stack on Wasm32 --wasm-no-tail-call across arbitrary numbers of extensions and frames).
+  ;; One-step outcome returned by parse-image and parse-extension so parse-loop stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call across arbitrary numbers of extensions and frames).
   (data (Step a)
     (StepCont (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
               (base (res/Option u8-vec)) (pending (res/Option PendingClear)) (acc a))
@@ -324,8 +321,7 @@
           (raw-indices-byte-ok? raw (fx+ i 1) n pn trans)
           nil))))
 
-  ;; True when palette index trans occurs in raw[i..n): 64-byte strides OR four inline 16-lane compare masks and
-  ;; branch once, then 16-byte strides and a scalar tail (never reads raw[n..]; no u8-vec-find mask table).
+  ;; True when palette index trans occurs in raw[i..n): 64-byte strides OR four inline 16-lane compare masks and branch once, then 16-byte strides and a scalar tail (never reads raw[n..]; no u8-vec-find mask table).
   (def- raw-has-index? ((raw &u8-vec) (i i64) (n i64) (trans i64)) -> bool
     (cond
       ((fx<= (fx+ i 64) n)
@@ -498,8 +494,7 @@
         (let ((mb (fx/ (c/codeclimits-max-bytes lim) b))) (if (fx< mb m1) mb m1))
         m1)))
 
-  ;; Zero-allocation full-stream framing, rectangle, palette, LZW-entropy budget, and mandatory-trailer pre-check
-  ;; before allocating any canvas in gif-decode-frames-opts / gif-decode-fold (blocks <1 KiB 32-64 MiB OOM bombs).
+  ;; Zero-allocation full-stream framing, rectangle, palette, LZW-entropy budget, and mandatory-trailer pre-check before allocating any canvas in gif-decode-frames-opts / gif-decode-fold (blocks <1 KiB 32-64 MiB OOM bombs).
   (def- precheck-stream ((h Header) (p i64) (budget i64) (count i64) (lzw-bytes i64) (max-f i64) (has-trans bool)) -> (res/Result i64 str)
     (let ((s (header-s h)) (end (header-end h)))
       (if (fx>= p end)

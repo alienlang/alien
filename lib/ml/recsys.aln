@@ -145,9 +145,7 @@
     (logit-scale-init f64)
     (pooling-mode sym))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff dt is a floating-point tensor dtype.
   (def- float-dtype-p ((dt sym)) -> bool
@@ -232,9 +230,7 @@
           (let ((nxt (fx+ cur l)))
             (lengths-to-offsets-loop (cdr lens) nxt (cons nxt acc)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; JaggedBag constructors and EmbeddingBag / EmbeddingBagCollection
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds a validated JaggedBag from monotonic CSR offsets (length B+1), flat values (length L), and optional weights.
   (def jagged-bag-from-offsets ((offsets (list i64)) (values (list i64))
@@ -298,8 +294,7 @@
            (w (if (null w0) nil (cast-if-needed w0 dt))))
       (ops/t-embedding-bag table (csrbag-values bag) (csrbag-offsets bag) w mode)))
 
-  ;; Evaluates EmbeddingBag pooling (SUM or MEAN, with optional per-entry weights) with full reverse-mode AD.
-  ;; f16/bf16 tables pool and divide in f32 and round once, so a representable mean never overflows or drifts.
+  ;; Evaluates EmbeddingBag pooling (SUM or MEAN, with optional per-entry weights) with full reverse-mode AD. f16/bf16 tables pool and divide in f32 and round once, so a representable mean never overflows or drifts.
   (def embedding-bag-fwd ((table ten/Tensor) (bag JaggedBag) (mode sym)) -> ten/Tensor
     (let* ((tsh (ten/tensor-shape table))
            (dt (ten/tensor-dtype table))
@@ -376,9 +371,7 @@
                                      (mode sym)) -> (map str ten/Tensor)
     (ebc-loop tables feature-table-pairs bags mode (map)))
 
-  ;; ---------------------------------------------------------------------------
   ;; RecSys losses, metrics, normalization, MLP, and Low-Rank DCN
-  ;; ---------------------------------------------------------------------------
 
   ;; Replaces the final dimension of a non-empty shape list with 1 for RowWiseAdagrad accumulator shapes.
   (def- replace-last-dim-one ((xs (list i64)) (acc (list i64))) -> (list i64)
@@ -414,8 +407,7 @@
              (hi-t (ten/tensor-full '() dt hi)))
         (ops/t-min (ops/t-max x lo-t) hi-t))))
 
-  ;; Numerically stable binary cross-entropy with logits supporting optional weights and 'mean/'sum/'none reduction.
-  ;; f16/bf16 inputs are computed and reduced in f32 (PyTorch opmath) and rounded once, so sums never overflow.
+  ;; Numerically stable binary cross-entropy with logits supporting optional weights and 'mean/'sum/'none reduction. f16/bf16 inputs are computed and reduced in f32 (PyTorch opmath) and rounded once, so sums never overflow.
   (def bce-with-logits ((logits ten/Tensor) (targets ten/Tensor)
                         (weights-opt (? ten/Tensor)) (reduction sym)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype logits)))
@@ -468,8 +460,7 @@
            (flag (ops/t-reduce-max (ops/t-cast bad 'i32) nil nil)))
       (ops/t-ne flag (ten/tensor-zeros '() 'i32))))
 
-  ;; Computes weighted BCE over background entropy in f64 (like torchrec), so f16/bf16 sums never overflow.
-  ;; Invalid opaque weights give NaN, not a metric.
+  ;; Computes weighted BCE over background entropy in f64 (like torchrec), so f16/bf16 sums never overflow. Invalid opaque weights give NaN, not a metric.
   (def normalized-entropy ((logits ten/Tensor) (targets ten/Tensor)
                            (weights-opt (? ten/Tensor)) (eps f64)) -> ten/Tensor
     (cond
@@ -572,9 +563,7 @@
            (cross (ops/t-add proj b)))
       (ops/t-add (ops/t-mul x0 cross) x)))
 
-  ;; ---------------------------------------------------------------------------
   ;; RecSys optimizers: RowWiseAdagrad, Adagrad, and coupled-L2 Adam
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates tensor scalars before applying coupled weight decay in the optimizer's accumulation dtype.
   (def- optimizer-grad ((who str) (p ten/Tensor) (g ten/Tensor)
@@ -630,8 +619,7 @@
                     params)))
         (make-adagradstate 0 sums))))
 
-  ;; Fused RowWiseAdagrad leaf update: validates dtype/shape invariants and uses single C11
-  ;; AVX-512F zero-row-skipping ops on non-empty 2D f32/f64 tables.
+  ;; Fused RowWiseAdagrad leaf update: validates dtype/shape invariants and uses single C11 AVX-512F zero-row-skipping ops on non-empty 2D f32/f64 tables.
   (def- rwa-step-leaf ((p ten/Tensor) (g ten/Tensor) (s ten/Tensor)
                        (lr f64) (clr f64) (weight-decay f64) (eps f64)) -> (pair ten/Tensor ten/Tensor)
     (let* ((dt (accum-dtype p))
@@ -728,8 +716,7 @@
                ((null p) (rwa-step-walk rest (cons nil pvals) (cons nil svals) lr clr wd eps))
                (t (error "rowwise-adagrad-step: unsupported PyTree node")))))))))
 
-  ;; Performs one RowWiseAdagrad step (per-row mean squared gradient accumulator, fused AVX-512F on 2D tables).
-  ;; Weight decay is coupled and dense (torch.optim.Adagrad style), so it also decays rows absent from the batch.
+  ;; Performs one RowWiseAdagrad step (per-row mean squared gradient accumulator, fused AVX-512F on 2D tables). Weight decay is coupled and dense (torch.optim.Adagrad style), so it also decays rows absent from the batch.
   (def rowwise-adagrad-step ((params any) (grads any) (state AdagradState)
                              (lr f64) (lr-decay f64) (weight-decay f64)
                              (eps f64)) -> (pair any AdagradState)
@@ -841,9 +828,7 @@
                             params grads)))
            (opt/adamw-step params eff-grads state lr beta1 beta2 eps 0.0))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; DLRM (Deep Learning Recommendation Model)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns flat upper-triangular indices for F sparse features and one dense feature.
   (def dlrm-triu-indices ((num-sparse i64)) -> ten/Tensor
@@ -923,8 +908,7 @@
            (dense-m (init-mlp (ph/rng-split key 2) "over_arch" over-in (dlrmcfg-over-arch-layers cfg) dense-m0)))
       (put (put (map) "sparse" sparse-m) "dense" dense-m)))
 
-  ;; Emit the next sparse-feature lookup, retaining the caller's missing-bag diagnostic.
-  ;; The success form uses tbl and bag to pool and advance the typed traversal.
+  ;; Emit the next sparse-feature lookup, retaining the caller's missing-bag diagnostic. The success form uses tbl and bag to pool and advance the typed traversal.
   (defmacro sparse-feature-lookup (missing-bag success)
     `(if (null names)
        (reverse acc)
@@ -1035,9 +1019,7 @@
     (let ((logits (dlrm-forward-csr cfg params dense-x bags triu-opt)))
       (bce-with-logits logits labels weights-opt 'mean)))
 
-  ;; CR1-W2 begin
-  ;; Evaluates DLRM forward from dense features and pre-pooled TBE embeddings (B, T, D)
-  ;; using fused INTERACT_DOT_FWD instead of materialized [B, M, M] BMM + gather.
+  ;; CR1-W2 begin Evaluates DLRM forward from dense features and pre-pooled TBE embeddings (B, T, D) using fused INTERACT_DOT_FWD instead of materialized [B, M, M] BMM + gather.
   (def dlrm-forward-tbe-embs ((cfg DlrmCfg) (dense-params (map str ten/Tensor))
                               (dense-x ten/Tensor) (sparse-embs ten/Tensor)) -> ten/Tensor
     (let* ((n-dense-layers (len (dlrmcfg-dense-arch-layers cfg)))
@@ -1088,9 +1070,7 @@
            (logits (dlrm-forward-with-triu cfg params dense-x bags triu-idx)))
       (bce-with-logits logits labels weights-opt 'mean)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Two-Tower Early-Stage Ranker (ESR)
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates the tower dimensions, table namespace, pooling, and f32 initial temperature.
   (def- validate-esr-cfg ((cfg EsrCfg)) -> bool
@@ -1184,9 +1164,7 @@
     (bce-with-logits (esr-forward cfg params user-dense item-dense bags)
                      labels weights-opt 'mean))
 
-  ;; ---------------------------------------------------------------------------
   ;; Flat safetensors <-> 2-level sparse/dense PyTree helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Flattens a 2-level {"sparse": {...}, "dense": {...}} PyTree into flat "sparse.*" / "dense.*" keys for safetensors.
   (def flatten-param-tree ((params (map str (map str ten/Tensor)))) -> (map str ten/Tensor)
@@ -1196,9 +1174,7 @@
   (def unflatten-param-tree ((flat (map str ten/Tensor))) -> (map str (map str ten/Tensor))
     (rcfg/unflatten-param-tree flat))
 
-  ;; ---------------------------------------------------------------------------
   ;; Open-source HSTU Sequential Transducer (ICML 2024 generative-recommenders)
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates HstuCfg dimensions and hyperparameters.
   (def- validate-hstu-cfg ((cfg HstuCfg)) -> bool
@@ -1397,9 +1373,7 @@
                        (attn-mask-opt (? ten/Tensor))) -> ten/Tensor
     (hstu-stack-loop cfg params prefix 0 (hstucfg-num-layers cfg) x rel-bias-opt attn-mask-opt))
 
-  ;; CR1-W7 begin
-  ;; Evaluates one HSTU block directly on jagged rows x (L, D) with fused causal attention over CSR
-  ;; offsets (norm 1/max_S), equal to the padded block on every valid row (padding never reaches them).
+  ;; CR1-W7 begin Evaluates one HSTU block directly on jagged rows x (L, D) with fused causal attention over CSR offsets (norm 1/max_S), equal to the padded block on every valid row (padding never reaches them).
   (def- hstu-jagged-layer-fwd ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
                                (x ten/Tensor) (offsets ten/Tensor) (bias (? ten/Tensor))) -> ten/Tensor
     (let* ((l (car (ten/tensor-shape x))) (h (hstucfg-num-heads cfg)) (dq (hstucfg-qk-dim cfg))
@@ -1424,8 +1398,7 @@
       (let ((x1 (hstu-jagged-layer-fwd cfg params (cat prefix (cat "." (str idx))) x offsets bias)))
         (hstu-jagged-stack-loop cfg params prefix (fx+ idx 1) n x1 offsets bias))))
 
-  ;; Returns true when hstu-jagged-forward can skip padding: f32 rank-2 rows, causal, qk-dim == v-dim,
-  ;; no attn-mask, 1D offsets, and a bias that is absent or accepted by hstu-fast-bias.
+  ;; Returns true when hstu-jagged-forward can skip padding: f32 rank-2 rows, causal, qk-dim == v-dim, no attn-mask, 1D offsets, and a bias that is absent or accepted by hstu-fast-bias.
   (def- hstu-jagged-fast-p ((cfg HstuCfg) (jagged-x ten/Tensor) (offsets ten/Tensor)
                             (rel-bias-opt (? ten/Tensor)) (fast-bias (? ten/Tensor))
                             (attn-mask-opt (? ten/Tensor))) -> bool
@@ -1435,8 +1408,7 @@
          (hstucfg-causal-p cfg) (fx= (hstucfg-qk-dim cfg) (hstucfg-v-dim cfg))
          (null attn-mask-opt) (or (null rel-bias-opt) (not (null fast-bias)))))
 
-  ;; Folds the max segment length over CSR offsets, or returns -1 when offsets break the fused-op
-  ;; contract (offsets[0] = 0, non-decreasing, offsets[B] = L).
+  ;; Folds the max segment length over CSR offsets, or returns -1 when offsets break the fused-op contract (offsets[0] = 0, non-decreasing, offsets[B] = L).
   ;; @opt-hot
   (def- hstu-offsets-max-len ((xs (list any)) (prev i64) (mx i64) (l i64)) -> i64
     (cond
@@ -1458,8 +1430,7 @@
              (if (fx< mx 0) (fx+ max-s 1) mx))
            (fx+ max-s 1))))))
 
-  ;; Returns a (L, 1) f32 row mask equal to 1 for rows at within-sequence position < max-s and 0 for the
-  ;; rows jagged_to_padded truncates (built with the same ops, so it matches the padded path exactly).
+  ;; Returns a (L, 1) f32 row mask equal to 1 for rows at within-sequence position < max-s and 0 for the rows jagged_to_padded truncates (built with the same ops, so it matches the padded path exactly).
   (def- hstu-jagged-trunc-mask ((offsets ten/Tensor) (l i64) (max-s i64)) -> ten/Tensor
     (ops/t-padded-to-jagged (ops/t-jagged-to-padded (ten/tensor-ones (list l 1) 'f32) offsets max-s 0.0)
                             offsets l))
@@ -1508,9 +1479,7 @@
                (out-pad (hstu-stack-fwd cfg params prefix padded rel-bias-opt attn-mask-opt)))
           (ops/t-padded-to-jagged out-pad offsets l)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Verified Alien-S-GPU kernel AST: Fused CSR EmbeddingBag SUM pooling
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the quoted Alien-S-GPU AST for fused f32 CSR EmbeddingBag SUM pooling (1 block per bag).
   (def kernel-embedding-bag-sum-f32 () -> any

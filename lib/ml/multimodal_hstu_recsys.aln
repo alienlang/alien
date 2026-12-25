@@ -56,9 +56,7 @@
     mm-bench-graph-ms! mm-e2e-step!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal RPC and memory helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Unwraps an (ok . v) result or raises with contextual error.
   (def- ok! ((what str) (r (pair sym any))) -> any
@@ -120,9 +118,7 @@
   (def- dt-sym ((dt str)) -> sym
     (if (equal dt "bf16") 'bf16 'f32))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level HSTUP / ANN / VITF kernel RPC wrappers
-  ;; ---------------------------------------------------------------------------
 
   ;; Loads the HSTUP PTX module (must run before CUDA Graph capture).
   (def hstup-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
@@ -211,9 +207,7 @@
     -> (pair sym any) (!io !net !try)
     (rpc! sess (_iu/join-any (list "HSTUP_COPY_RANGE" src soff dst doff cnt))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Stage 1A: Multimodal CLIP-ViT-H-14 Text Query Encoder (W5-26 VITF + cuBLASLt)
-  ;; ---------------------------------------------------------------------------
 
   (struct MmClipTxtCfg
     (n-layers i64) (dim i64) (n-heads i64) (head-dim i64)
@@ -353,9 +347,7 @@
   (def mm-clip-txt-free! ((sess rt/RtSession) (m MmClipTxtModel)) -> bool (!io !net !try)
     (free-list! sess (mmcliptxtmodel-handles m)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Stage 1B: 1,000,000-Item GPU IVF-SQ8 Retrieval (W5-14 ANN + Top-512 Merge)
-  ;; ---------------------------------------------------------------------------
 
   (struct MmIvfIndex
     (n i64) (d i64) (nlist i64)
@@ -529,9 +521,7 @@
   (def mm-ivf-free! ((sess rt/RtSession) (ix MmIvfIndex)) -> bool (!io !net !try)
     (free-list! sess (mmivfindex-handles ix)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Stage 2: Sparse Feature Pre-Ranker (CR5 Warp-per-Bag / FP8 TBE + MLP)
-  ;; ---------------------------------------------------------------------------
 
   (struct MmPreRankModel
     (n-items i64) (t-tables i64) (l-bag i64) (d-emb i64) (d-dense i64)
@@ -601,8 +591,7 @@
       (make-mmprerankscratch k c out-dt tidx toff min mh mout tv tp sids tv semb
                              (list tidx toff min mh mout tv tp sids semb))))
 
-  ;; Runs Stage 2 on GPU: gather TBE CSR -> CR5 TBE_FWD/FP8 -> concat -> MLP -> Top-C -> gather Stage-3 emb.
-  ;; Returns the transient TBE output handle (caller frees after graph end or immediately in eager mode).
+  ;; Runs Stage 2 on GPU: gather TBE CSR -> CR5 TBE_FWD/FP8 -> concat -> MLP -> Top-C -> gather Stage-3 emb. Returns the transient TBE output handle (caller frees after graph end or immediately in eager mode).
   (def mm-prerank-run! ((sess rt/RtSession) (pm MmPreRankModel) (sc MmPreRankScratch)
                         (cand-ids i64) (ret-scores i64)) -> i64 (!io !net !try)
     (let* ((k (mmprerankscratch-k sc)) (c (mmprerankscratch-c sc))
@@ -648,9 +637,7 @@
   (def mm-prerank-free! ((sess rt/RtSession) (pm MmPreRankModel)) -> bool (!io !net !try)
     (free-list! sess (mmprerankmodel-handles pm)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Stage 3: Generative HSTU Long-Horizon Ranker (Shared-Prefix KV Cache!)
-  ;; ---------------------------------------------------------------------------
 
   (struct HstuCfg
     (n-layers i64) (dim i64) (n-heads i64) (head-dim i64)
@@ -690,8 +677,7 @@
              (if (fx> fit max-sk) max-sk fit)))
           (t (best-wave-sk base-ctas 1 max-sk 1 0))))))
 
-  ;; Finds best wave-packing split_k on 108 A100 SMs.
-  ;; Picks smallest sk where total CTAs nearly fill integer waves.
+  ;; Finds best wave-packing split_k on 108 A100 SMs. Picks smallest sk where total CTAs nearly fill integer waves.
   (def- best-wave-sk ((base i64) (sk i64) (max-sk i64)
                       (best-sk i64) (best-score i64)) -> i64
     (if (fx> sk max-sk)
@@ -780,8 +766,7 @@
                          x-norm raw u q o-att gated proj x-out
                          (cons k-cache ks) (cons v-cache vs)))))
 
-  ;; Prefills a user's action history [S_hist, D] + timestamps [S_hist] ONCE into a reusable GPU KV cache.
-  ;; norm-denom is the HSTU normalization denominator (use S_hist + 1 so prefix matches full [history || cand]).
+  ;; Prefills a user's action history [S_hist, D] + timestamps [S_hist] ONCE into a reusable GPU KV cache. norm-denom is the HSTU normalization denominator (use S_hist + 1 so prefix matches full [history || cand]).
   (def hstu-prefill-prefix! ((sess rt/RtSession) (m HstuModel) (x-hist i64) (t-hist i64)
                              (s-hist i64) (norm-denom f64)) -> HstuKvCache (!io !net !try)
     (let* ((cfg (hstumodel-cfg m)) (d (hstucfg-dim cfg)) (dt (hstucfg-dtype cfg))
@@ -957,9 +942,7 @@
              ((o1 !f32-vec) (put out i val)))
         (uncached-loop! sess m xh th xc (fx+ i 1) c sh tr-v xf tf tr xn raw u v q k oa gt pr xo lr sc1 o1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; End-to-End 3-Stage Pipeline Step & CUDA Graph GPU-Event Benchmark
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs one complete 3-Stage Multimodal Generative RecSys step on GPU (CUDA-Graph capturable!).
   ;; Stage 1 (CLIP Text + 1M IVF-SQ8 K) -> Stage 2 (CR5 TBE + MLP Pre-Rank K->C) -> Stage 3 (HSTU S_hist->Top-10).
@@ -981,8 +964,7 @@
                                                t-req alpha top-k)))
       tbe-h))
 
-  ;; Captures a pre-warmed CUDA Graph (caller runs warmup + cg-begin! + body + cg-end!) and
-  ;; returns exact GPU event time per iteration (ms) via CGRAPH_RUN + INFO last_batch_ms.
+  ;; Captures a pre-warmed CUDA Graph (caller runs warmup + cg-begin! + body + cg-end!) and returns exact GPU event time per iteration (ms) via CGRAPH_RUN + INFO last_batch_ms.
   (def mm-bench-graph-ms! ((sess rt/RtSession) (gid i64) (warmup i64) (iters i64)) -> f64 (!io !net !try)
     (let* ((_w (ok! "graph warmup" (cg/cg-run! sess gid t warmup)))
            (_r (ok! "graph bench" (cg/cg-run! sess gid t iters)))

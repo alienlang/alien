@@ -103,9 +103,7 @@
   ;; sqrt(0.5) in f64.
   (def- INV-SQRT2 () -> f64 0.70710678118654752440084436210485)
 
-  ;; ===========================================================================
   ;; Compact Hex Table Decoders (Zero Cons-Cell Code Bloat)
-  ;; ===========================================================================
 
   ;; Decode one lowercase ASCII hex digit (`0-9`, `a-f`) to `0..15`.
   (def- hex-nib ((b i64)) -> i64
@@ -141,9 +139,7 @@
     (let ((n (fxshr (len s) 2)))
       (hex->i16-loop s (i64-vec-make n 0) 0 n)))
 
-  ;; ===========================================================================
   ;; RFC 6716 / `libopus` 1.5.2 Exact Static CELT Tables
-  ;; ===========================================================================
 
   ;; Exact 22 CELT critical-band edges `eBands[0..21]` (2.5 ms resolution, scaled by `1 << LM`).
   (def celt-ebands () -> i64-vec
@@ -248,9 +244,7 @@
   (def celt-window120 () -> f64-vec
     (fill-window120 (f64-vec-make 120 0.0) 0))
 
-  ;; ===========================================================================
   ;; Bit-Exact CELT Integer Mathops & Rate Helpers
-  ;; ===========================================================================
 
   ;; Linear congruential PRNG (`celt_lcg_rand`: `1664525 * seed + 1013904223` mod 2^32).
   (def celt-lcg-rand ((seed i64)) -> i64
@@ -346,9 +340,7 @@
   (def celt-init-caps ((eb i64-vec) (cc i64-vec) (lm i64) (ch i64)) -> i64-vec
     (init-caps-loop eb cc (i64-vec-make 21 0) 0 lm ch))
 
-  ;; ===========================================================================
   ;; Algebraic CWRS Pulse Coding (`celt/cwrs.c`)
-  ;; ===========================================================================
 
   ;; Advance CWRS row `u[j..end)` by one (`unext`) writing `u[j]` directly (`u[0]=0, u[1]=1` invariant for all n>=1).
   (def- cwrs-unext-r ((u !i64-vec) (j i64) (end i64) (ui0 i64) (prev i64)) -> !i64-vec
@@ -367,8 +359,7 @@
              (c (fxand (fx+ (fx+ b u1) u2) 4294967295)))
         (cwrs-unext2-r (i64-vec-set u j c) (fx+ j 1) end a b c))))
 
-  ;; Fused 2-row CWRS `unext` recording intermediate `u'[k]` in scratch slot `u[0]` (when `k >= 2`, caller restores `u[0]=0`).
-  ;; `ek = (end << 24) | k` keeps 6 GP params (zero TLS spills, supports kmax up to 16M!).
+  ;; Fused 2-row CWRS `unext` recording intermediate `u'[k]` in scratch slot `u[0]` (when `k >= 2`, caller restores `u[0]=0`). `ek = (end << 24) | k` keeps 6 GP params (zero TLS spills, supports kmax up to 16M!).
   (def- cwrs-unext2-k ((u !i64-vec) (j i64) (ek i64) (p1 i64) (u1 i64) (u2 i64)) -> !i64-vec
     (let ((end (fxshr ek 24)))
       (if (fx>= j end)
@@ -749,9 +740,7 @@
            (bind (idx nc) (icwrs-loop u0 y (fx- n 5) k4 kmax (fxand idx4 (U32-MASK)))
              (rc/ec-enc-uint enc idx nc)))))))
 
-  ;; ===========================================================================
   ;; PVQ Rotation, Normalization, Hadamard/Haar, and Comb Filter
-  ;; ===========================================================================
 
   ;; Directional Givens pass for `exp_rotation1` on `v[p .. end)` (`step` = +1 forward, -1 backward; 7 params, compact Wasm32).
   (def- rot1-loop ((v !f64-vec) (p i64) (end i64) (step i64) (st i64) (c f64) (s f64)) -> !f64-vec
@@ -945,9 +934,7 @@
           d1
           (comb-const-loop d1 off ov n t1 g10 g11 g12)))))
 
-  ;; ===========================================================================
   ;; Exact Stockham Mixed-Radix Complex FFT (`60/120/240/480`) & CELT MDCT/IMDCT
-  ;; ===========================================================================
 
   ;; Fill stage twiddles `tw[off + 2*j .. off + 2*j + 1] = (cos(j*step), -sin(j*step))` for `j = 0..q-1`.
   (def- fill-stage-tw ((dst !f64-vec) (off i64) (j i64) (q i64) (step f64)) -> !f64-vec
@@ -1277,9 +1264,7 @@
            ((o1 !f64-vec) (imdct-post out fft trig (fx+ out-off 60) 0 n2 n4)))
       (imdct-tdac o1 out-off win 0 120)))
 
-  ;; ===========================================================================
   ;; Cached CELT Table Bundle & Zero-Trig Fast MDCT/IMDCT
-  ;; ===========================================================================
 
   ;; Precomputed CELT static tables, MDCT trig tables, and FFT twiddle tables (allocated once per codec instance).
   (struct CeltTables

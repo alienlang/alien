@@ -98,9 +98,7 @@
     (d i64)
     (stride i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Shared helpers, validation, centered centroid slab, and k-means++ / Lloyd
-  ;; ---------------------------------------------------------------------------
 
   ;; Smaller of two fixnums.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -532,9 +530,7 @@
     (let ((init (kmpp-init pts tn d k seed)))
       (lloyd-loop pts tn d k iters init)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Product Quantization (PQ-ADC) training, encoding, LUT, and search
-  ;; ---------------------------------------------------------------------------
 
   ;; Default PQ configuration (M=16 subspaces, K=256 centroids, 10 Lloyd iters, deterministic seed).
   (def default-pq-config () -> PqConfig
@@ -1317,8 +1313,7 @@
     (idx PqIndex) (pb PqBucket) (queries f32-vec)
     (nq i64) (d i64) (dsub i64) (ki i64) (cand i64) (do-rerank bool) (dqo i64))
 
-  ;; Evaluates exact f64 PQ16 distances on survivors sv[1..ns] and merges hits into beam 1032.
-  ;; The unreachable `(fx< ns 0)` branch is a semantic-preserving inline barrier keeping `pq-c0-batch-loop` PWF 0-fallback.
+  ;; Evaluates exact f64 PQ16 distances on survivors sv[1..ns] and merges hits into beam 1032. The unreachable `(fx< ns 0)` branch is a semantic-preserving inline barrier keeping `pq-c0-batch-loop` PWF 0-fallback.
   (def- eval-and-merge-leaf! ((s !f64-vec) (pb PqBucket) (lut &f64-vec) (sv &i32-vec) (ns i64) (t1 f64)) -> !f64-vec
     (cond
       ((fx< ns 0) (eval-and-merge-leaf! s pb lut sv 0 t1))
@@ -1335,8 +1330,7 @@
         (if (and (f64> qraw 0.0) (f64< qraw 4000.0)) (f64->int qraw) -1))
       -1))
 
-  ;; Strictly self-tail-recursive PQ16 (ksub=256) batch + ball scanner (O(1) stack under --wasm-no-tail-call!).
-  ;; Reuses s, lut, surv, and 4 KiB qlut across all queries with zero per-query allocs (cur-b: -2=start, -1=pick, >=0=scan).
+  ;; Strictly self-tail-recursive PQ16 (ksub=256) batch + ball scanner (O(1) stack under --wasm-no-tail-call!). Reuses s, lut, surv, and 4 KiB qlut across all queries with zero per-query allocs (cur-b: -2=start, -1=pick, >=0=scan).
   (def- pq-c0-batch-loop ((s !f64-vec) (surv !i32-vec) (lut !f64-vec) (qlut !u8-vec) (cur-b i64) (pos i64) (mask i64)
                           (ctx PqBatchCtx) (qi i64) (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (let ((pb (pqbatchctx-pb ctx)) (dqo (pqbatchctx-dqo ctx)))
@@ -1546,9 +1540,7 @@
                                    (pq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
                                      idx queries 0 nq d ki cand (fx> rk 0) (i32-vec-make 0 0) nil))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. IVF-PQ (coarse k-means inverted file + residual PQ encoding)
-  ;; ---------------------------------------------------------------------------
 
   ;; Default IVF-PQ configuration (nlist=32, M=8, K=64, 10 coarse/PQ iters, deterministic seed).
   (def default-ivfpq-config () -> IvfPqConfig

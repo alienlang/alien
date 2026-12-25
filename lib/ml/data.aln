@@ -26,9 +26,7 @@
     (dense-meta any)
     (jagged-meta any))
 
-  ;; ---------------------------------------------------------------------------
   ;; Binary encoding / decoding helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns element byte size for supported ALNDATA1 dtypes.
   (def- dtype-elem-bytes ((dt str)) -> i64
@@ -114,9 +112,7 @@
         ((eq dt 'i32) (encode-i32-loop xs (strbuf-new (fxshl n 2))))
         (t (error (cat "alndata-write-shard: unsupported dtype: " (str dt)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; ALNDATA1 Shard Open, Batch Read, and Atomic Write
-  ;; ---------------------------------------------------------------------------
 
   ;; Recognizes metadata integers representable by the fixnum operations below.
   (def- bounded-nat-p ((x any) (limit i64)) -> bool

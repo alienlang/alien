@@ -4,9 +4,7 @@
 ;;; Verify native: build/alien --verify-native --file lib/ml/verify_infer.aln --json
 ;;; Verify Lean 4: build/alien --verify --file lib/ml/verify_infer.aln --json
 
-;; ---------------------------------------------------------------------------
 ;; Quantized weight packing, nibble roundtrip, symmetric clamping, and VNNI safety
-;; ---------------------------------------------------------------------------
 
 ;; Prove exact VNNI u8*i8 bias-subtraction identity (a + 128) * w - 128 * w == a * w for all integers.
 (law q8-vnni-bias-identity (a w) (- (* (+ a 128) w) (* 128 w)) (* a w))
@@ -93,9 +91,7 @@
         (next-wsum (+ w-sum w)))
     (- next-raw (* 128 next-wsum))))
 
-;; ---------------------------------------------------------------------------
 ;; Speculative decoding cursor conservation and rollback invariants
-;; ---------------------------------------------------------------------------
 
 ;; Model ordinary, non-terminal rounds; a stop or exhausted output budget may skip the bonus token.
 (def spec-accepted-bounds ((accepted i64) (k i64)) -> i64
@@ -125,9 +121,7 @@
   (ensures (and (= result (- k reject-idx)) (>= result 1) (<= result k)))
   (- (+ (+ n k) 1) (+ (+ n reject-idx) 1)))
 
-;; ---------------------------------------------------------------------------
 ;; Constrained JSON PDA progress/depth and sampling top-k / top-p survival
-;; ---------------------------------------------------------------------------
 
 ;; Read a mask bit safely so proof preconditions and postconditions use the same total lookup.
 (def- grammar-mask-bit ((mask i64-vec) (idx i64)) -> i64

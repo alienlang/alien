@@ -38,9 +38,7 @@
     (col-start i64)
     (col-count i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small pure list and numeric helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Appends elements of xs in reverse order onto acc (tail-recursive).
   (def- rev-append ((xs (list any)) (acc (list any))) -> (list any)
@@ -76,9 +74,7 @@
   (def- len-eq-prod-p ((total i64) (rows i64) (cols i64)) -> bool
     (and (fx= (fxmod total cols) 0) (fx= (fx/ total cols) rows)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Multi-table weight packing & CSR batch packing
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates and flattens a list of 2D host tensors with shared embedding dim d.
   (def- pack-tables-loop ((tables (list ten/Tensor))
@@ -157,9 +153,7 @@
       (cons (ten/tensor-from-i64-list '(0) '()) (ten/tensor-from-i64-list '(1) '(0)))
       (pack-csr-tables-loop bags-per-table (length (car bags-per-table)) 0 '(0) '())))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure row-wise affine INT8 and INT4 quantization/dequantization references
-  ;; ---------------------------------------------------------------------------
 
   ;; Finds (pair min max) over a non-empty list of f64 values.
   (def- row-minmax-loop ((xs (list f64)) (mn f64) (mx f64)) -> (pair f64 f64)
@@ -203,8 +197,7 @@
              (stored (num/f32-round scale)))
         (list mn scale (if (f64> mx 1.7014117331926443e38) (finite-row-scale stored qmax mn) stored)))))
 
-  ;; Emulates TBE_QUANT_PACK's code floor((x - min) / scale + 0.5) in f64, clamped to [0, qmax], and 0
-  ;; for every element of a row whose stored f32 scale is zero.
+  ;; Emulates TBE_QUANT_PACK's code floor((x - min) / scale + 0.5) in f64, clamped to [0, qmax], and 0 for every element of a row whose stored f32 scale is zero.
   (def- quant-code ((x f64) (prm (list f64)) (qmax i64)) -> i64
     (if (f64= (nth 2 prm) 0.0)
       0
@@ -246,8 +239,7 @@
     (quant-rows-body quant-int8-rows-loop quant-row-int8-loop 255.0
       "tbe-quantize-int8-ref" rem rows-left d q-rev p-rev))
 
-  ;; Pure reference row-wise affine INT8 quantization, bit-exact with TBE_QUANT_PACK (f32 inputs and
-  ;; stored scale, f64 range and codes, same rejections): returns (pair u8-codes params-scale-bias).
+  ;; Pure reference row-wise affine INT8 quantization, bit-exact with TBE_QUANT_PACK (f32 inputs and stored scale, f64 range and codes, same rejections): returns (pair u8-codes params-scale-bias).
   (def tbe-quantize-int8-ref ((weights (list f64)) (rows i64) (d i64)) -> (pair (list i64) (list f64))
     (quantize-ref-body "tbe-quantize-int8-ref"
       (quant-int8-rows-loop (round-f32-loop weights '()) rows d '() '()) weights rows d))
@@ -310,8 +302,7 @@
     (quant-rows-body quant-int4-rows-loop quant-row-int4-loop 15.0
       "tbe-quantize-int4-ref" rem rows-left d q-rev p-rev))
 
-  ;; Pure reference row-wise affine INT4 quantization (2 nibbles/byte), bit-exact with TBE_QUANT_PACK
-  ;; like tbe-quantize-int8-ref: returns (pair u8-bytes params).
+  ;; Pure reference row-wise affine INT4 quantization (2 nibbles/byte), bit-exact with TBE_QUANT_PACK like tbe-quantize-int8-ref: returns (pair u8-bytes params).
   (def tbe-quantize-int4-ref ((weights (list f64)) (rows i64) (d i64)) -> (pair (list i64) (list f64))
     (quantize-ref-body "tbe-quantize-int4-ref"
       (quant-int4-rows-loop (round-f32-loop weights '()) rows d '() '()) weights rows d))
@@ -362,9 +353,7 @@
            (t
             (dequant-int4-rows-loop q-bytes q-params rows d q-stride '())))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Deterministic greedy embedding sharding planner (table / row / column-wise)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the exact f32 byte footprint of an embedding table spec without 61-bit fixnum wrap.
   (def- spec-bytes ((sp TbeTableSpec)) -> int
@@ -515,8 +504,7 @@
       ((equal (tbetablespec-name (car specs)) name) t)
       (t (spec-name-member-p name (cdr specs)))))
 
-  ;; Returns t iff no two specs share a table name: placements are keyed by name, so a duplicate
-  ;; would let one table's shards stand in for another's.
+  ;; Returns t iff no two specs share a table name: placements are keyed by name, so a duplicate would let one table's shards stand in for another's.
   (def- unique-spec-names-p ((specs (list TbeTableSpec))) -> bool
     (cond
       ((null specs) t)
@@ -539,9 +527,7 @@
                          world-size max-mem-per-rank
                          (zeros-int-list world-size '()) '()))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure shard plan invariant verifier
-  ;; ---------------------------------------------------------------------------
 
   ;; Looks up a TbeTableSpec by name in table-specs, or returns nil.
   (def- find-spec-by-name ((name str) (specs (list TbeTableSpec))) -> (? TbeTableSpec)
@@ -550,8 +536,7 @@
       ((equal (tbetablespec-name (car specs)) name) (car specs))
       (t (find-spec-by-name name (cdr specs)))))
 
-  ;; Collects matching placements latest first: coverage sorts intervals and
-  ;; rejects any mixed strategy, so encounter order cannot change its answer.
+  ;; Collects matching placements latest first: coverage sorts intervals and rejects any mixed strategy, so encounter order cannot change its answer.
   (def- filter-placements-for ((name str) (plan (list ShardPlacement))
                                (acc (list ShardPlacement))) -> (list ShardPlacement)
     (if (null plan) acc
@@ -692,8 +677,7 @@
       ((verify-table-coverage (car specs) plan) (verify-specs-loop (cdr specs) plan))
       (t nil)))
 
-  ;; Proves exact non-overlapping full coverage of every (table, row, col) across [0, world-size);
-  ;; duplicate table names are rejected, since one table's placements would also cover its namesake.
+  ;; Proves exact non-overlapping full coverage of every (table, row, col) across [0, world-size); duplicate table names are rejected, since one table's placements would also cover its namesake.
   (def verify-shard-plan ((table-specs (list TbeTableSpec))
                           (world-size i64)
                           (plan (list ShardPlacement))) -> bool

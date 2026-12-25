@@ -155,9 +155,7 @@
       ;;           [5]=last_gain_db(8), [6]=last_gain_lin(DbToRatio(8)), [7]=noise_energy(1),
       ;;           [8]=lim_env(0), [9]=lim_last_sc(1), [10..13]=sp_ring[0..3], [14..17]=bq_state[b0,b1,a0,a1]`
       (ir/make-region "agc_f" (ir/EF32) 20 16 (ir/KState) owner)
-      ;; `agc_i`: `[0]=time_to_full(1200), [1]=sp_next(0), [2]=sp_size(0), [3]=sp_since_ms(0),
-      ;;           [4]=frames_to_inc(1), [5]=noise_first(1), [6]=noise_hold(0), [7]=sc_init_left(2),
-      ;;           [8]=sc_consist(3), [9]=sc_last_type(1=nonstat), [10]=rd_idx(0)`
+      ;; `agc_i`: `[0]=time_to_full(1200), [1]=sp_next(0), [2]=sp_size(0), [3]=sp_since_ms(0), [4]=frames_to_inc(1), [5]=noise_first(1), [6]=noise_hold(0), [7]=sc_init_left(2), [8]=sc_consist(3), [9]=sc_last_type(1=nonstat), [10]=rd_idx(0)`
       (ir/make-region "agc_i" (ir/EI32) 12 16 (ir/KState) owner)
       (ir/make-region "agc_ds_old" (ir/EF32) 48 16 (ir/KState) owner)
       (ir/make-region "agc_nspec" (ir/EF32) 68 16 (ir/KState) owner)
@@ -417,8 +415,7 @@
           (list
             (ir/SLet "s0" f32 (ir/XLoad f32 "agc_sf21" (ir/IVar "sf")))
             (ir/SLet "s1" f32 (ir/XLoad f32 "agc_sf21" (ir/IAdd (ir/IVar "sf") (ir/IConst 1))))
-            ;; 0-ULP exact unity-gain / non-clipping fast path: `fr-rn` is already `safe-v4` from AdaptiveGain, and
-            ;; `agc_env20[sf] >= max(|fr-rn[sf]|)` after Step 2 lookahead, so `s0 == 1 && s1 == 1 && env <= 32767` is a no-op.
+            ;; 0-ULP exact unity-gain / non-clipping fast path: `fr-rn` is already `safe-v4` from AdaptiveGain, and `agc_env20[sf] >= max(|fr-rn[sf]|)` after Step 2 lookahead, so `s0 == 1 && s1 == 1 && env <= 32767` is a no-op.
             (ir/SLet "u_skip" (ir/TMask)
                      (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar "s0") (fc/kf32 1.0))
                                  (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar "s1") (fc/kf32 1.0))
@@ -442,8 +439,7 @@
                                  (fc/safe-v4 (ir/XFBin (ir/FPmin) v4 (ir/XFBin (ir/FPmax) v4 (ir/XGuard v4 (ir/XVar "yv") (fc/kf32x4 0.0)) (fc/kf32x4 -32768.0)) (fc/kf32x4 32767.0))))
                       (ir/SSet "j4v" (ir/XFBin (ir/FAdd) v4 (ir/XVar "j4v") (fc/kf32x4 4.0)))))))))))))
 
-  ;; Emit complete AGC2 frame processing on FloatS16 `fr-rn[0..blk-1]` given `prob-e` in `[0, 1]`.
-  ;; Runs NoiseLevelEstimator -> AdaptiveModeLevelEstimator + SaturationProtector + GainApplier -> Limiter.
+  ;; Emit complete AGC2 frame processing on FloatS16 `fr-rn[0..blk-1]` given `prob-e` in `[0, 1]`. Runs NoiseLevelEstimator -> AdaptiveModeLevelEstimator + SaturationProtector + GainApplier -> Limiter.
   (def emit-agc2-frame ((fused bool) (sr i64) (blk i64) (fr-rn str) (prob-e ir/Expr)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (blk4 (fxshr blk 2)) (q4 (ir/IMulc 4 (ir/IVar "q"))))
       (append
@@ -595,8 +591,7 @@
                               (ir/SSet "cg_v" (ir/XFBin (ir/FAdd) v4 (ir/XVar "cg_v") (ir/XVar "inc4"))))))
                         (ir/SStore f32 "agc_env20" (ir/IVar "sf") (fc/safe-f (hmax4 "mxv"))))))))))))
 
-  ;; Build certified standalone AGC2 component Program (`sr` in `{16000, 32000, 48000}`, 10 ms `SKBlock`,
-  ;; `in 0` = audio, `in 1` = speech probability in `[0, 1]` -> `out 0` = gained & limited audio).
+  ;; Build certified standalone AGC2 component Program (`sr` in `{16000, 32000, 48000}`, 10 ms `SKBlock`, `in 0` = audio, `in 1` = speech probability in `[0, 1]` -> `out 0` = gained & limited audio).
   (def agc2-program ((sr i64) (fused bool)) -> sc/Program
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (blk (case sr (16000 160) (32000 320) (48000 480)

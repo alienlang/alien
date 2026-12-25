@@ -242,8 +242,7 @@
   (def- push-cstr! ((sb !strbuf) (s str)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-str! sb s) 0))
 
-  ;; Build the canonical `.shstrtab` byte string with fixed offsets:
-  ;; 0:"" 1:".text" 7:".rodata" 15:".note.GNU-stack" 31:".rela.text" 42:".symtab" 50:".strtab" 58:".shstrtab"
+  ;; Build the canonical `.shstrtab` byte string with fixed offsets: 0:"" 1:".text" 7:".rodata" 15:".note.GNU-stack" 31:".rela.text" 42:".symtab" 50:".strtab" 58:".shstrtab"
   (def- make-shstrtab () -> str
     (strbuf-to-str
       (push-cstr!
@@ -281,8 +280,7 @@
         sh-align)
       sh-entsz))
 
-  ;; Emit a freestanding AArch64 ELF64 relocatable object (`ET_REL`) with AAELF64 `$x`/`$d` mapping symbols
-  ;; and section 6.5/7.4 forbidden-opcode enforcement. `rodata-align` must be a power of two in `[16, 4096]`.
+  ;; Emit a freestanding AArch64 ELF64 relocatable object (`ET_REL`) with AAELF64 `$x`/`$d` mapping symbols and section 6.5/7.4 forbidden-opcode enforcement. `rodata-align` must be a power of two in `[16, 4096]`.
   (def emit-elf64-reloc ((text str) (rodata str) (rodata-align i64) (syms (list ObjSym)) (rels (list ObjReloc)))
       -> (res/Result str str)
     (let ((err (or (if (fx> (fx+ (len text) (len rodata)) (MAX-OBJ-BYTES)) "object exceeds 32 MiB size limit" nil)
@@ -353,8 +351,7 @@
 
   ;; ---- Freestanding AArch64 ELF64 static test executable (`ET_EXEC`) for `qemu-aarch64` ----
 
-  ;; Resolve all `ADR_PREL_PG_HI21` and `ADD_ABS_LO12_NC` relocations in `text` given final virtual addresses.
-  ;; Range-checks signed 21-bit ADRP page delta and returns `res/Err` cleanly on any violation.
+  ;; Resolve all `ADR_PREL_PG_HI21` and `ADD_ABS_LO12_NC` relocations in `text` given final virtual addresses. Range-checks signed 21-bit ADRP page delta and returns `res/Err` cleanly on any violation.
   (def- resolve-exec-relocs-map ((text str) (rels (list ObjReloc)) (sym-map (map str ObjSym))
                                   (text-va i64) (rodata-va i64)) -> (res/Result str str)
     (if (null rels)
@@ -848,8 +845,7 @@
                     ((res/Err m) (res/Err m))
                     ((res/Ok acc2) (lk-plan-all-relas raw-img (cdr ss) all ntot pm gm acc2))))))))))))
 
-  ;; Link freestanding AArch64 ELF64 relocatable objects (`ET_REL`) into a static `ET_EXEC` binary
-  ;; starting at `entry-sym` (zero external linker; used for `qemu-aarch64` differential oracles).
+  ;; Link freestanding AArch64 ELF64 relocatable objects (`ET_REL`) into a static `ET_EXEC` binary starting at `entry-sym` (zero external linker; used for `qemu-aarch64` differential oracles).
   (def link-elf64-exec ((objs (list str)) (entry-sym str)) -> (res/Result str str)
     (match (lk-parse-objs objs 0 nil)
       ((res/Err m) (res/Err m))

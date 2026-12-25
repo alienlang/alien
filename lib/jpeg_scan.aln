@@ -141,8 +141,7 @@
   (def- reset-dc-preds ((st !i64-vec)) -> !i64-vec
     (zero-st-range st 8 12))
 
-  ;; Allocates a 208-slot affine scan state vector initialized at byte offset pos.
-  ;; Layout: 0..3=(pos,bb,bc,mk), 5=err, 6=tmp, 8..11=dc-preds, 12=max-k, 13=nwritten, 16..79=blk, 80..143=ws, 144..207=written-list.
+  ;; Allocates a 208-slot affine scan state vector initialized at byte offset pos. Layout: 0..3=(pos,bb,bc,mk), 5=err, 6=tmp, 8..11=dc-preds, 12=max-k, 13=nwritten, 16..79=blk, 80..143=ws, 144..207=written-list.
   (def- make-scan-st ((pos i64)) -> !i64-vec
     (i64-vec-set (i64-vec-make 208 0) 0 pos))
 
@@ -183,8 +182,7 @@
                      (refill-slow data end (fx+ p2 1) (fxor (fxshl bb 8) 255) (fx+ bc 8))
                      (values (fx+ p2 1) bb bc m))))))))))
 
-  ;; SWAR 6-byte (48-bit when bc <= 12: bm<<48|be4<<16|be2 <= 2^60-1, exact 61-bit fixnum ceiling; never loosen above 12)
-  ;; or 4-byte (32-bit) unmasked-buffer refill when no 0xFF byte is present.
+  ;; SWAR 6-byte (48-bit when bc <= 12: bm<<48|be4<<16|be2 <= 2^60-1, exact 61-bit fixnum ceiling; never loosen above 12) or 4-byte (32-bit) unmasked-buffer refill when no 0xFF byte is present.
   (def- jrefill-fast ((data str) (end i64) (pos i64) (bb i64) (bc i64)) -> (values i64 i64 i64 i64)
     (let ((bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1)))))
       (cond
@@ -233,8 +231,7 @@
       ((fx= (byte data p) 255) p)
       (t (find-rst-ff data (fx+ p 1) end))))
 
-  ;; Scans forward in data[p..end) for the next non-stuffed JPEG marker, skipping any trailing padding/junk bytes
-  ;; (matching libjpeg process_restart tolerant behavior so sequential and parallel DRI paths always agree).
+  ;; Scans forward in data[p..end) for the next non-stuffed JPEG marker, skipping any trailing padding/junk bytes (matching libjpeg process_restart tolerant behavior so sequential and parallel DRI paths always agree).
   (def- find-next-rst-marker ((data str) (p i64) (end i64)) -> (values i64 i64)
     (let ((ff (find-rst-ff data p end)))
       (if (or (fx< ff 0) (fx>= ff end))
@@ -274,9 +271,7 @@
        (idct/idct-dc-only-i32 dst base4 stride4 (i64-vec-ref st 16)))
       (t (idct/idct-full-8x8-i32-base! st dst base4 stride4))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Baseline / Extended Sequential (SOF0/SOF1) block decoder (6-arg register-carried AC loop)
-  ;; ---------------------------------------------------------------------------
 
   ;; Per-component hoisted block decoder tables (ac-fast: 4 KiB i32-vec 10-bit LUT; qzz: 256 B i32-vec dequant+scatter).
   (struct BlkDec
@@ -459,9 +454,7 @@
   (def consume-rst-blk! ((data str) (end i64) (rst-idx i64) (st !i64-vec)) -> !i64-vec
     (consume-rst-st data end rst-idx st))
 
-  ;; ---------------------------------------------------------------------------
   ;; Specialized 4:2:0 / 4:4:4 and generic baseline MCU loops (hoisted BlkDecs)
-  ;; ---------------------------------------------------------------------------
 
   ;; Converts scan state st[5] to an error string, mapping budget-clamped EOF (err=1, mk=-1, pos==end<len(data)) to err=5.
   (def- scan-st-err ((data str) (end i64) (st &i64-vec)) -> str
@@ -561,8 +554,7 @@
       (apply vec (reverse acc))
       (build-scan-bds ctx zz (fx+ sj 1) (cons (mk-scan-bd ctx zz sj) acc))))
 
-  ;; Strictly self-tail-recursive generic MCU loop for baseline scans (O(1) stack under --wasm-no-tail-call).
-  ;; Handles all baseline sampling factors (4:2:0, 4:4:4, 4:2:2, CMYK, general) with hoisted BlkDecs.
+  ;; Strictly self-tail-recursive generic MCU loop for baseline scans (O(1) stack under --wasm-no-tail-call). Handles all baseline sampling factors (4:2:0, 4:4:4, 4:2:2, CMYK, general) with hoisted BlkDecs.
   (def- base-mcu-comps ((ctx ScanCtx) (bds (vec BlkDec)) (mx i64) (my i64) (mcu i64) (tot-mcu i64)
                         (rst-idx i64) (todo i64) (sj i64) (bx i64) (by i64) (st !i64-vec)
                         (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec) (p3 !i32-vec)) -> (res/Result BaseScanOut str)
@@ -642,9 +634,7 @@
                               0 0 0 tot 0 (scanctx-dri ctx) (make-scan-st pos) p0 p1 p2 p3)))
         (t (base-mcu-comps ctx (build-scan-bds ctx zz 0 nil) 0 0 0 tot 0 (scanctx-dri ctx) 0 0 0 (make-scan-st pos) p0 p1 p2 p3)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zero-clone single-component baseline scan decoder (H1 + H3 fix: in-place + safe 1-comp DRI)
-  ;; ---------------------------------------------------------------------------
 
   ;; Maps budget-clamped EOF (err=1, mk=-1, pos==end<len(data)) in trailer slots to work-budget error 5.
   (def- i32-map-budget-eof ((data str) (end i64) (buf !i32-vec)) -> !i32-vec
@@ -684,8 +674,7 @@
                 (base-1comp-loop bd ci stride4 cbw dri by-off nbx nby nblk tot
                                  rst-idx (if (fx> dri 0) (fx- todo 1) 0) s1 p1))))))))
 
-  ;; Decodes a single-component baseline SOS scan (ns=1) directly in place into affine plane p (+4 status slots).
-  ;; Handles arbitrary non-1x1 sampling factors and DRI safely over component block grid cbw x cbh (pool-free).
+  ;; Decodes a single-component baseline SOS scan (ns=1) directly in place into affine plane p (+4 status slots). Handles arbitrary non-1x1 sampling factors and DRI safely over component block grid cbw x cbh (pool-free).
   (def decode-baseline-1comp-inplace ((ctx ScanCtx) (pos i64) (p !i32-vec)) -> !i32-vec
     (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) 0))
            (dc-tab (vec-ref (scanctx-dc-tabs ctx) (i64-vec-ref (scanctx-sc-td ctx) 0)))
@@ -702,9 +691,7 @@
         (i32-map-budget-eof (scanctx-data ctx) (scanctx-end ctx)
                             (base-1comp-loop bd ci stride4 cbw dri 0 0 0 0 tot 0 dri (make-scan-st pos) p)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Progressive DC scan decoder (compact 1-stride flat DC output, libjpeg-tolerant DRI)
-  ;; ---------------------------------------------------------------------------
 
   ;; Decodes one progressive DC sample (first or refine) using hoisted (data, end, dc-tab, ah, al) into st[6].
   (def- prog-dc-step ((data str) (end i64) (dc-tab i64-vec) (ah i64) (al i64) (ci i64)
@@ -825,10 +812,7 @@
         (prog-dc-comps ctx (scanctx-data ctx) (scanctx-end ctx) (scanctx-ah ctx) (scanctx-al ctx)
                        0 0 0 tot 0 (scanctx-dri ctx) 0 0 0 (make-scan-st pos) dc0 dc1 dc2 dc3))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Direct in-place 16-bit packed progressive AC scan decoder (hoisted data/end, compact pm meta, 2-coeff zero-word skip)
-  ;; pm layout (8 i64s): 0=bw, 1=cbw, 2=tot, 3=dri, 4=ss, 5=se, 6=ah, 7=al
-  ;; ---------------------------------------------------------------------------
+  ;; Direct in-place 16-bit packed progressive AC scan decoder (hoisted data/end, compact pm meta, 2-coeff zero-word skip) pm layout (8 i64s): 0=bw, 1=cbw, 2=tot, 3=dri, 4=ss, 5=se, 6=ah, 7=al
 
   ;; Inline write of signed 16-bit coefficient val (wrapped to [-32768, 32767]) at (bidx32, k) in affine coef.
   (defmacro coef16-set (coef bidx32 k val)
@@ -854,8 +838,7 @@
              ((c3 !i32-vec) (i32-vec-set c2 (fx+ tl 2) (fxand (fxshr bm 30) 1073741823))))
         (i32-vec-set c3 (fx+ tl 3) w3))))
 
-  ;; Decodes one unfused progressive AC first-scan symbol rs at k; returns (values kind nk val pos bb bc mk).
-  ;; kind: 0 = ZRL/coeff done (continue at nk; if val-flag write val at nk-1), 1 = EOBRUN (val = neb), 2 = error (val = code).
+  ;; Decodes one unfused progressive AC first-scan symbol rs at k; returns (values kind nk val pos bb bc mk). kind: 0 = ZRL/coeff done (continue at nk; if val-flag write val at nk-1), 1 = EOBRUN (val = neb), 2 = error (val = code).
   (def- pac-first-sym ((data str) (end i64) (k i64) (se i64) (al i64) (rs i64)
                        (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
     (let ((r (fxshr rs 4))
@@ -1152,9 +1135,7 @@
            (decode-prog-ac-u8-scalar ctx pos coef))))
       (t (decode-prog-ac-u8-scalar ctx pos coef))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused strip-by-strip progressive IDCT -> color conversion (zero full-frame 8-bit planes!)
-  ;; ---------------------------------------------------------------------------
 
   ;; Scatters one non-zero dequantized coefficient v at zigzag index k into st[slot] and appends slot to st[144+nw].
   (def- dequant-slot! ((st !i64-vec) (qzz i32-vec) (k i64) (v i64) (nw i64)) -> !i64-vec
@@ -1237,8 +1218,7 @@
                                        (make-scan-st 0) (i32-vec-make nwords 0))))
         (cons pl (fxshl by0 3)))))
 
-  ;; Renders one MCU-aligned pixel strip [y0 .. y1) from 16-bit progressive coefficients straight into an output u8-vec.
-  ;; Includes +/- 1 extra chroma block row around the strip boundary so vertical fancy upsampling is 100% bit-exact.
+  ;; Renders one MCU-aligned pixel strip [y0 .. y1) from 16-bit progressive coefficients straight into an output u8-vec. Includes +/- 1 extra chroma block row around the strip boundary so vertical fancy upsampling is 100% bit-exact.
   (def- render-prog-strip ((w i64) (nf i64) (coefs (vec i32-vec)) (qts (vec i64-vec))
                            (comp-bw i64-vec) (comp-bh i64-vec) (comp-v i64-vec) (max-v i64)
                            (geom i64-vec) (tabs jcol/YccTabs) (zz i64-vec) (mode i64)
@@ -1269,8 +1249,7 @@
         (render-prog-chunked w h nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode drow crows ye
                              (cons uv acc)))))
 
-  ;; Fused progressive IDCT + upsampling + color conversion returning (tuple bytes chunks chunk-rows).
-  ;; Uses R5 flt=19+10 AVX2/NEON 96 KiB streaming directly on i32-vec 4:2:0 YCbCr coefs (incl. DRI>0) when eligible.
+  ;; Fused progressive IDCT + upsampling + color conversion returning (tuple bytes chunks chunk-rows). Uses R5 flt=19+10 AVX2/NEON 96 KiB streaming directly on i32-vec 4:2:0 YCbCr coefs (incl. DRI>0) when eligible.
   (def assemble-prog-image ((w i64) (h i64) (nf i64) (cs sym) (coefs (vec i32-vec)) (qts (vec i64-vec))
                             (comp-bw i64-vec) (comp-bh i64-vec) (comp-v i64-vec) (max-v i64)
                             (geom i64-vec)) -> (tuple u8-vec (vec u8-vec) i64)
@@ -1293,16 +1272,13 @@
                    (render-prog-chunked w h nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode drow crows 0 nil)
                    crows)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Resumable work-budgeted baseline MCU-row decoder (reuses base-decode-blk-lim & consume-rst-st)
-  ;; ---------------------------------------------------------------------------
 
   ;; Stores bit-reader state (pos, masked bb, bc, mk), rem-work (slot 4), and error code err (slot 5) into st.
   (def- save-bits-rw ((st !i64-vec) (pos i64) (bb i64) (bc i64) (mk i64) (err i64) (rw i64)) -> !i64-vec
     (i64-vec-set (save-bits-err st pos bb bc mk err) 4 rw))
 
-  ;; Debits consumed bytes (pos1 - pos0) from rw0 and promotes budget-clamped truncation/missing-RST (err 1 or 3 with
-  ;; mk == -1 at end-lim < real-end) to err=5 while preserving completed blocks (err=0) and invalid Huffman errors (err=2).
+  ;; Debits consumed bytes (pos1 - pos0) from rw0 and promotes budget-clamped truncation/missing-RST (err 1 or 3 with mk == -1 at end-lim < real-end) to err=5 while preserving completed blocks (err=0) and invalid Huffman errors (err=2).
   (def- finish-budget-step ((s1 !i64-vec) (pos0 i64) (rw0 i64) (end-lim i64) (real-end i64)) -> !i64-vec
     (let* ((pos1 (i64-vec-ref s1 0))
            (mk1 (i64-vec-ref s1 3))
@@ -1409,8 +1385,7 @@
                   (res/Ok (finish-mcu-row st nrl rst-next nil p0 p1 p2))
                   (row-mcu-comps ctx bds mcu-y mcu-w mcu-h mcu-work skip-idct? nmx nrl rst-next 0 0 0 st p0 p1 p2))))))))))
 
-  ;; Decodes one baseline MCU row mcu-y from resumable McuRowState into 1-MCU-row planes p0..p2 (or Huffman-only if skip-idct?).
-  ;; Preserves pending-mk across row boundaries and into EOI validation; consumes boundary RSTm iff not scan-done.
+  ;; Decodes one baseline MCU row mcu-y from resumable McuRowState into 1-MCU-row planes p0..p2 (or Huffman-only if skip-idct?). Preserves pending-mk across row boundaries and into EOI validation; consumes boundary RSTm iff not scan-done.
   (def decode-base-mcu-row! ((ctx ScanCtx) (mcu-y i64) (rstate McuRowState) (skip-idct? bool)
                              (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec)) -> (res/Result McuRowOut str)
     (if (mcurowstate-scan-done rstate)

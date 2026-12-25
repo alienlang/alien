@@ -29,9 +29,7 @@
           moe-v2-kernels-for moe-v2-kernels moe-v2-all-kernels-for
           moe-v2-plan-build moe-v2-plan-compile!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Config validation & shared guard helper
-  ;; ---------------------------------------------------------------------------
 
   ;; True when c is a valid Sparse MoE v2 config (supports f32/bf16/f16, swiglu/relu, cap>=0).
   (def moe-v2-cfg-ok-p ((c mr/MoeRouteCfg)) -> bool
@@ -60,9 +58,7 @@
     (if (moe-v2-cfg-ok-p c) t
       (error (cat who ": invalid MoE v2 MoeRouteCfg"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 1: moe-v2-scan-slots-ptx (match.any.sync.b32 warp-histogram prefix scan)
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of moe-v2-scan-slots.
   (def moe-v2-scan-slots-name () -> str "moe_v2_scan_slots")
@@ -73,8 +69,7 @@
   ;; Grid dims (1 1 1) for moe-v2-scan-slots.
   (def moe-v2-scan-slots-grid () -> (list i64) (list 1 1 1))
 
-  ;; Emits 5-step warp-shuffle exclusive prefix scan over 32 warps for expert reg e-reg in cur bank %r30.
-  ;; Stride is 65 u32 (260 B) per warp so all 32 lanes hit 32 distinct SMEM banks (zero bank conflicts).
+  ;; Emits 5-step warp-shuffle exclusive prefix scan over 32 warps for expert reg e-reg in cur bank %r30. Stride is 65 u32 (260 B) per warp so all 32 lanes hit 32 distinct SMEM banks (zero bank conflicts).
   (def- scan-32-warps-for ((e-reg str) (skip-lbl str)) -> (list str)
     (mr/cat-lines
       (list
@@ -82,8 +77,7 @@
                           "  shfl.sync.up.b32 %r28|%p11, %r27, 4, 0, 0xffffffff;\n  @%p11 add.u32 %r27, %r27, %r28;\n  shfl.sync.up.b32 %r28|%p11, %r27, 8, 0, 0xffffffff;\n  @%p11 add.u32 %r27, %r27, %r28;\n  shfl.sync.up.b32 %r28|%p11, %r27, 16, 0, 0xffffffff;\n  @%p11 add.u32 %r27, %r27, %r28;\n  sub.u32 %r35, %r27, %r26;\n  add.u32 %r35, %r35, %r29;\n  st.shared.u32 [%r25], %r35;\n  setp.eq.u32 %p11, %r33, 31;\n  add.u32 %r28, %r94, %r24;\n  add.u32 %r35, %r29, %r27;\n  @%p11 st.shared.u32 [%r28+512], %r35;")
         (list (cat skip-lbl ":")))))
 
-  ;; Emits PTX entry for moe-v2-scan-slots (counts [E], topk_ids [TK] -> offsets [E+1], scatter [TK]).
-  ;; SMEM (17536 B): +0 counts[64], +256 base_off[64], +512 running[64],
+  ;; Emits PTX entry for moe-v2-scan-slots (counts [E], topk_ids [TK] -> offsets [E+1], scatter [TK]). SMEM (17536 B): +0 counts[64], +256 base_off[64], +512 running[64],
   (def- scan-slots-tile-lines () -> (list (list str))
     (list
           ;; Tile loop: 2048 items/tile (2 x 32-item chunks/warp), 2 barriers/tile
@@ -138,8 +132,7 @@
           (list "  mov.u32 %r30, %r31;\n  add.u32 %r14, %r14, 2048;\n  bra Lv2s_tlp;")
           (list "Lv2s_end:" (mr/ins "ret") "}")))
 
-  ;;   +768 wcnt0[32][65] (8320 B), +9216 wcnt1[32][65] (8320 B). Bank stride = 8448 B.
-  ;; 1024 threads (32 warps) process 2048 items/tile with 2 barriers and zero-conflict warp-shuffle scan.
+  ;; +768 wcnt0[32][65] (8320 B), +9216 wcnt1[32][65] (8320 B). Bank stride = 8448 B. 1024 threads (32 warps) process 2048 items/tile with 2 barriers and zero-conflict warp-shuffle scan.
   (def- scan-slots-entry () -> (list str)
     (let* ((ps (list '(s . "counts") '(s . "topk_ids") '(s . "expert_offsets") '(s . "scatter_idx")
                      '(u32 . "TK") '(u32 . "E") '(u32 . "cap")))
@@ -210,9 +203,7 @@
   ;; Portable sm_80 PTX module for moe-v2-scan-slots.
   (def moe-v2-scan-slots-ptx () -> str (moe-v2-scan-slots-ptx-for "sm_80"))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 2: moe-v2-permute-ptx (zero-div 2D token-centric 128-bit coalesced scatter)
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of moe-v2-permute for dtype dt.
   (def moe-v2-permute-name ((dt sym)) -> str
@@ -230,8 +221,7 @@
            (gy (if (fx= (fxmod dd vw) 0) (mr/ceil-div dd (fx* 128 vw)) (mr/ceil-div dd 128))))
       (list tt gy 1)))
 
-  ;; Emits PTX entry for moe-v2-permute (x [T, D], scatter_idx [T*K] -> x_perm [erows, D]).
-  ;; Token-centric: CTA (t, gy) reads X[t, col] ONCE and scatters to all K expert slots (0 div.u32!).
+  ;; Emits PTX entry for moe-v2-permute (x [T, D], scatter_idx [T*K] -> x_perm [erows, D]). Token-centric: CTA (t, gy) reads X[t, col] ONCE and scatters to all K expert slots (0 div.u32!).
   (def- permute-v2-entry ((dt sym)) -> (list str)
     (let* ((esz (if (eq dt 'f32) 4 2))
            (vw (mr/dt-vec-w dt))
@@ -325,9 +315,7 @@
   ;; Portable sm_80 PTX module for moe-v2-permute.
   (def moe-v2-permute-ptx ((dt sym)) -> str (moe-v2-permute-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure CUDA-Graph PLAN_CREATE builder & effect-polymorphic compiler
-  ;; ---------------------------------------------------------------------------
 
   ;; Ordered input keys for MoE v2 forward plans (w_gate_up [E, D, 2*H] or [E, D, H] for relu, w_down [E, H, D]).
   (def moe-v2-input-keys () -> (list str)

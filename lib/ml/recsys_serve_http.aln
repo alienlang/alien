@@ -22,7 +22,6 @@
     handle-readyz handle-workers handle-bench-rpc handle-metrics
     handle-shutdown handle-recommend await-http-reply any-ge-loop)
 
-  ;; ---------------------------------------------------------------------------
 
   ;; Ready micro-batch awaiting a worker. Delay CSR construction until dispatch so ready work stays cancellable.
   (struct ReadyBatch
@@ -94,8 +93,7 @@
     (restart-p bool)
     (shutdown-timeout-ms i64))
 
-  ;; Internal loop state extending CoordState with an O(1) amortized Okasaki ready-queue back list,
-  ;; cached minimum deadline lower bound across pending/ready/held queues, and O(1) pending wire bytes.
+  ;; Internal loop state extending CoordState with an O(1) amortized Okasaki ready-queue back list, cached minimum deadline lower bound across pending/ready/held queues, and O(1) pending wire bytes.
   (struct CoordRun
     (st CoordState)
     (ready-back (list ReadyBatch))
@@ -276,8 +274,7 @@
   (def- wire-placeholder-req () -> rs/PredictRequest
     (rs/make-predictrequest nil ""))
 
-  ;; Validates and admits one prediction request against the active model configuration. Non-HSTU binary bodies
-  ;; are only scanned (same checks and 400 messages as a full decode, zero allocation) and passed through.
+  ;; Validates and admits one prediction request against the active model configuration. Non-HSTU binary bodies are only scanned (same checks and 400 messages as a full decode, zero allocation) and passed through.
   (def- admit-predict-req! ((cr CoordRun) (reply rsc/HttpReply) (body str) (is-bin bool)
                            (enq-ns i64) (dl-ns i64)) -> CoordRun (!io !actors !try)
     (let* ((st (coordrun-st cr))
@@ -290,8 +287,7 @@
                  (t (rs/parse-predict-request-schema body schema mb)))))
       (admit-parsed-req! cr reply rp (len body) is-bin enq-ns dl-ns (if pass body ""))))
 
-  ;; Admits a validated request into the open micro-batch window: rp is (ok . PredictRequest), or (ok . item-count)
-  ;; when raw holds the passed-through binary body, or (err . msg) which is answered 400.
+  ;; Admits a validated request into the open micro-batch window: rp is (ok . PredictRequest), or (ok . item-count) when raw holds the passed-through binary body, or (err . msg) which is answered 400.
   (def- admit-parsed-req! ((cr CoordRun) (reply rsc/HttpReply) (rp (pair sym any)) (wire i64) (is-bin bool)
                            (enq-ns i64) (dl-ns i64) (raw str)) -> CoordRun (!io !actors !try)
     (let* ((st (coordrun-st cr))
@@ -309,8 +305,7 @@
                (mw (coordstate-max-wait-ms st))
                (pwire (coordrun-pending-wire cr)))
           (cond
-            ;; Keep aggregate bodies within 4 MiB. Even small JSON IDs expanded to tagged
-            ;; cons cells and 10-byte integers then fit below the 64 MiB ACR encoder cap.
+            ;; Keep aggregate bodies within 4 MiB. Even small JSON IDs expanded to tagged cons cells and 10-byte integers then fit below the 64 MiB ACR encoder cap.
             ((and (fx> pi 0) (or (fx> (fx+ pi n-items) mb)
                                  (fx> (fx+ pwire wire) 4194304)))
              (let* ((cr1 (flush-pending-to-pool! cr))
@@ -433,8 +428,7 @@
           (pvec-set (coordstate-proc-hs st) wid ph))
         (pvec-set (coordstate-sess-dirs st) wid dir))))
 
-  ;; SIGKILLs one worker's daemon (and a distinct inner daemon) and removes its session dir; the owning worker
-  ;; still reaps the process handle, so the coordinator never waits on a child it does not own.
+  ;; SIGKILLs one worker's daemon (and a distinct inner daemon) and removes its session dir; the owning worker still reaps the process handle, so the coordinator never waits on a child it does not own.
   (def- kill-worker-daemon! ((st CoordState) (wid i64)) -> bool (!fs !fs-ro !exec !try)
     (let ((dp (pvec-ref (coordstate-daemon-pids st) wid))
           (ip (pvec-ref (coordstate-inner-pids st) wid)))
@@ -451,8 +445,7 @@
         (if (fx> (pvec-ref (coordstate-daemon-pids st) i) 0) (kill-worker-daemon! st i) t)
         (kill-all-daemons! st (fx+ i 1)))))
 
-  ;; Fail-closed shutdown nudge: SIGKILLs daemons of stalled slots so workers blocked on a held reply wake up,
-  ;; reap the daemon and report unverifiable teardown instead of waiting for the shutdown timeout.
+  ;; Fail-closed shutdown nudge: SIGKILLs daemons of stalled slots so workers blocked on a held reply wake up, reap the daemon and report unverifiable teardown instead of waiting for the shutdown timeout.
   (def- nudge-stalled-daemons! ((st CoordState) (i i64)) -> bool (!fs !fs-ro !exec !try)
     (let ((ps (coordstate-pool st)))
       (if (fx>= i (sp/pool-size ps))
@@ -577,8 +570,7 @@
                               (list 'bad-request (cat "model config changed during reload: " (str (cdr rv)))))
             (revalidate-queued-loop (cdr xs) schema mb acc items (fx+ n-bad 1) wire))))))
 
-  ;; Re-validates every undispatched queued request (pending window and Okasaki ready batches) after a reload commit
-  ;; (#230 validate-predict-request-for-cfg semantics: a schema mismatch answers 400, never a padded 200).
+  ;; Re-validates every undispatched queued request (pending window and Okasaki ready batches) after a reload commit (#230 validate-predict-request-for-cfg semantics: a schema mismatch answers 400, never a padded 200).
   (def- revalidate-queued! ((cr CoordRun)) -> CoordRun (!io !actors)
     (let ((st (coordrun-st cr)))
       (if (fx= 0 (fx+ (coordstate-pending-reqs st) (coordstate-ready-reqs st)))
@@ -672,8 +664,7 @@
          (or (eq (sp/workerslot-status (sp/pool-get-worker ps i)) 'restarting)
              (pool-recovering-p ps (fx+ i 1)))))
 
-  ;; Restart mode queues new work while a worker respawns (deadline pruning still answers 504); otherwise a
-  ;; pool with no healthy worker fails new work immediately with 503.
+  ;; Restart mode queues new work while a worker respawns (deadline pruning still answers 504); otherwise a pool with no healthy worker fails new work immediately with 503.
   (def- pool-admits-p ((st CoordState) (ps sp/PoolState)) -> bool
     (or (fx> (sp/pool-healthy-count ps) 0)
         (and (coordstate-restart-p st) (pool-recovering-p ps 0))))
@@ -963,14 +954,12 @@
                          (equal (nth 6 msg) (coordstate-active-digest st)))))
       (cond
         ((and matches (eq (sp/workerslot-status slot) 'healthy) (fx= (sp/workerslot-version slot) ver)) st1)
-        ;; The reload barrier itself blocks dispatch. On commit, nonparticipants are fenced again
-        ;; before the new schema is published; on abort this exact-match slot is already usable.
+        ;; The reload barrier itself blocks dispatch. On commit, nonparticipants are fenced again before the new schema is published; on abort this exact-match slot is already usable.
         (matches (coordstate-with-pool st1 (sp/pool-mark-recovered ps wid tr ver)))
         ((and (fx= ver (coordstate-active-ver st)) (equal dir (coordstate-active-dir st)))
          (coordstate-with-pool st1 (sp/pool-mark-unhealthy ps wid)))
         (t
-         ;; A directory can be replaced without changing the version. Keep it offline until a health retry
-         ;; can verify the exact active manifest, rather than accepting a different model under the same label.
+         ;; A directory can be replaced without changing the version. Keep it offline until a health retry can verify the exact active manifest, rather than accepting a different model under the same label.
          (send (pvec-ref (coordstate-worker-pids st1) wid)
                (list 'sync-bundle (coordstate-active-dir st1) (coordstate-active-ver st1) (coordstate-active-digest st1)))
          (coordstate-with-pool st1 (sp/pool-mark-syncing ps wid tr ver))))))
@@ -1084,8 +1073,7 @@
                      (why (pool-unavailable-reason pool))
                      (st0 (if (and (not (eq link 'ok)) (fx= wid (coordstate-probe-wid next)))
                             (finish-probe! next (list 'unavailable why)) next))
-                     ;; A dead link can never answer its control job (e.g. a failed fail-closed health ping): release
-                     ;; the reservation so reloads, probes and bench requests keep using the surviving workers.
+                     ;; A dead link can never answer its control job (e.g. a failed fail-closed health ping): release the reservation so reloads, probes and bench requests keep using the surviving workers.
                      (st1 (if (eq link 'dead) (release-control st0 wid) st0))
                      (cr1 (cr-with-st cr st1)))
                 ;; Best-effort cleanup or an INFO probe can discover death outside the batch error path.
@@ -1234,9 +1222,7 @@
           (send coord (list 'health-tick))
           (health-timer-loop coord interval-ms)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; HTTP/1.1 Route Handlers (JSON default + application/x-alien-recsys binary)
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks whether any '&'-delimited query parameter equals "format=prom".
   (def- query-prom-parts-p ((parts (list str))) -> bool
@@ -1290,8 +1276,7 @@
           (if (stringp val) val ""))
         "")))
 
-  ;; Computes the effective per-request predict timeout: X-Request-Timeout-Ms tightens default-ms when it is a
-  ;; strict integer in [1, default-ms - 1]; BigInt-safe bounds so arbitrarily large header values never throw.
+  ;; Computes the effective per-request predict timeout: X-Request-Timeout-Ms tightens default-ms when it is a strict integer in [1, default-ms - 1]; BigInt-safe bounds so arbitrarily large header values never throw.
   (def- effective-predict-timeout-ms ((req map) (default-ms i64)) -> i64
     (let ((raw (strx/trim (req-hdr req "x-request-timeout-ms"))))
       (if (fx= (len raw) 0)
@@ -1544,9 +1529,7 @@
              (method-not-allowed "POST")))
           (t (http/http1-json 404 (rs/format-error-response "not found")))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Live two-stage /v1/recommend: retrieval actor (feature preparation + ANN) and ranking
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff any id in xs is >= hi.
   ;; @opt-hot
@@ -1563,8 +1546,7 @@
       ((list 'retrieved r res) :when (fx= r ref) res)
       ((:after tmo-ms) nil)))
 
-  ;; True iff the recommend config's candidate slot and featprep sparse slots all index sparse features of a
-  ;; ranking model with num-sparse tables (a reload may change the active model's table count).
+  ;; True iff the recommend config's candidate slot and featprep sparse slots all index sparse features of a ranking model with num-sparse tables (a reload may change the active model's table count).
   (def- recommend-slots-fit-p ((rcfg rs/RecommendCfg) (num-sparse i64)) -> bool
     (and (fx< (rs/recommendcfg-cand-slot rcfg) num-sparse)
          (not (any-ge-loop (rs/recommendcfg-fp-sparse-slots rcfg) num-sparse))))
@@ -1651,6 +1633,5 @@
                                                        (/ (- t1 t0) 1000) (/ (- (sys-time-ns) t1) 1000)))))
                     (t (predict-answer-response ans))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Startup pool initialization & CLI entrypoint
 )

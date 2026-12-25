@@ -30,8 +30,7 @@
 
   ;; ---- Shared Pure-IR Math Helpers (section 4.2) ----
 
-  ;; Exact TF64-widened half-away-from-zero rounding to TI32:
-  ;; `CvtFI32(CvtF32F64(u) + ((u >= 0.0f) ? 0.5 : -0.5))`.
+  ;; Exact TF64-widened half-away-from-zero rounding to TI32: `CvtFI32(CvtF32F64(u) + ((u >= 0.0f) ? 0.5 : -0.5))`.
   (def round-half-away-i32-expr ((u ir/Expr)) -> ir/Expr
     (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32))
            (ge0 (ir/XFCmp (ir/FLe) f32 (fc/kf32 0.0) u))
@@ -161,8 +160,7 @@
         (ir/SSet vp (fc/fmac fused f32 nil (ir/XVar vx2) (ir/XVar vp) (fc/kf32 1.0)))
         (ir/SLet out-var f32 (ir/XFBin (ir/FMul) f32 (ir/XVar xs-var) (ir/XVar vp))))))
 
-  ;; Shared pure-IR quarter-wave 11th-order odd Taylor `(cos(x), sin(x))` (`< 3e-7` error), binding
-  ;; `cos-var` and `sin-var`.
+  ;; Shared pure-IR quarter-wave 11th-order odd Taylor `(cos(x), sin(x))` (`< 3e-7` error), binding `cos-var` and `sin-var`.
   (def eval-sincos-approx ((fused bool) (pfx str) (x-e ir/Expr) (cos-var str) (sin-var str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32))
            (pi-e (ir/XF32 (PI-F32-BITS)))
@@ -193,8 +191,7 @@
     (if (fx>= i 128) (reverse acc)
       (ramp128-vals (fx+ i 1) (cons (ev/VF (fe/f32-round (f64/ (f64 i) 128.0))) acc))))
 
-  ;; Emit one direction's `P`-partition stereo complex MAC from mono FDL + `hrtf_atlas[dir-var]` into
-  ;; `(yl-r, yl-m, yr-r, yr-m)`.
+  ;; Emit one direction's `P`-partition stereo complex MAC from mono FDL + `hrtf_atlas[dir-var]` into `(yl-r, yl-m, yr-r, yr-m)`.
   (def- emit-hrtf-dir-mac ((n-dirs i64) (n-parts i64) (fdl-cap i64) (fused bool) (dir-var str)
                            (yl-r str) (yl-m str) (yr-r str) (yr-m str)) -> (list ir/Stmt)
     (let* ((i32 (ir/TI32)) (v4 (ir/TF32x4))
@@ -376,8 +373,7 @@
                (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0)))))
       (append pre-init (append fft-push (append old-eval tail)))))
 
-  ;; Build certified `NBinauralHrtf` Program (`1 in -> 2 out`, `B = 128`, `latency_frames = 128`,
-  ;; `sr in {44100, 48000}`, `n-dirs >= 1`, `n-parts in {1, 2, 4}`, setup-loaded `M * P * 528` `KTable` atlas).
+  ;; Build certified `NBinauralHrtf` Program (`1 in -> 2 out`, `B = 128`, `latency_frames = 128`, `sr in {44100, 48000}`, `n-dirs >= 1`, `n-parts in {1, 2, 4}`, setup-loaded `M * P * 528` `KTable` atlas).
   (def binaural-hrtf-program ((sr i64) (n-dirs i64) (n-parts i64) (fused bool)) -> sc/Program
     (cond
       ((not (or (fx= sr 44100) (fx= sr 48000)))
@@ -531,8 +527,7 @@
                   (ir/SStore f32 (cat "phi_" s) k (ir/XVar "ph"))
                   (ir/SSet "pv_fpeak" (ir/XFBin (ir/FPmax) f32 (ir/XVar "pv_fpeak") (ir/XVar "mg")))))))))))
 
-  ;; Pass 1b: compute `mv_c`, `h2_c`, `dphi`, and `tf_c` using `pv_fpeak` and exact `pv_nom_adv[k & 3]`
-  ;; (prior `prev_phi_c` / `prev_mv_c` remain read-only until Step 3 commit!).
+  ;; Pass 1b: compute `mv_c`, `h2_c`, `dphi`, and `tf_c` using `pv_fpeak` and exact `pv_nom_adv[k & 3]` (prior `prev_phi_c` / `prev_mv_c` remain read-only until Step 3 commit!).
   (def- emit-pv-freq-chan ((c i64)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (s (str c)) (k (ir/IVar "k")))
       (list
@@ -683,8 +678,7 @@
                         (list (ir/SStore i32 "cur_pk" kp (ir/XVar "last_r"))) nil))))
                 nil)))))))
 
-  ;; Shared reference frequency `ref(p)` and peak collision resolution over `p = 1..511` ascending
-  ;; (exact energy ties preserve lower source bin `p` via strict `>`).
+  ;; Shared reference frequency `ref(p)` and peak collision resolution over `p = 1..511` ascending (exact energy ties preserve lower source bin `p` via strict `>`).
   (def- emit-pv-peak-resolve ((chans i64)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (p (ir/IAdd (ir/IVar "p0") (ir/IConst 1)))
@@ -774,8 +768,7 @@
             (ir/SStore f32 (cat "syn_im_" s) mir-ix (ir/XFUn (ir/FNeg) f32 (ir/XVar (cat "sm" s)))))
           nil))))
 
-  ;; Tier 1: compute channel-independent `dtheta` and `(cos_r, sin_r)` for every winning peak `p = best_pk[p']`,
-  ;; write peak centers unconditionally, and record `nxt_rot[p] = dtheta, nxt_rv[p] = 1`.
+  ;; Tier 1: compute channel-independent `dtheta` and `(cos_r, sin_r)` for every winning peak `p = best_pk[p']`, write peak centers unconditionally, and record `nxt_rot[p] = dtheta, nxt_rv[p] = 1`.
   (def- emit-pv-tier1-peaks ((chans i64) (fused bool)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (tp (ir/IAdd (ir/IVar "tp0") (ir/IConst 1)))
@@ -814,8 +807,7 @@
                                 (if (fx= chans 2) (emit-pv-write-rot-chan 1 chans fused sp-ix tp mtp "cr" "sr") nil)))))))
               nil))))))
 
-  ;; Tier 2: evaluate non-peak skirt bins `k in 1..511` of winning peaks (skipping `best_pk[k'] != -1`,
-  ;; strict `>` energy tie-break preferring lower source bin `k`, recording `sk_src[k']` and `sk_rot[k']`).
+  ;; Tier 2: evaluate non-peak skirt bins `k in 1..511` of winning peaks (skipping `best_pk[k'] != -1`, strict `>` energy tie-break preferring lower source bin `k`, recording `sk_src[k']` and `sk_rot[k']`).
   (def- emit-pv-tier2-skirts ((chans i64) (fused bool)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (k (ir/IAdd (ir/IVar "k0") (ir/IConst 1)))
@@ -863,8 +855,7 @@
                   nil))
               nil))))))
 
-  ;; Tier 3 + state commit: commit winning skirt rotations from `sk_src[1..511]`, then commit
-  ;; `prev_phi_c`, `prev_mv_c`, `prev_rot`, and `prev_rv` across `0..512`.
+  ;; Tier 3 + state commit: commit winning skirt rotations from `sk_src[1..511]`, then commit `prev_phi_c`, `prev_mv_c`, `prev_rot`, and `prev_rv` across `0..512`.
   (def- emit-pv-tier3-and-commit ((chans i64)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (kp (ir/IAdd (ir/IVar "k0") (ir/IConst 1)))
@@ -971,8 +962,7 @@
                 (list (ir/SStore v4 "an_re_0" ix (ir/XLoad v4 "re" ix))
                       (ir/SStore v4 "an_im_0" ix (ir/XLoad v4 "im" ix))))))))))
 
-  ;; Emit single 2-in-1 forward circular-`fftshift` Hann analysis FFT for stereo (`in_0 + i*in_1`), preserving
-  ;; 0-ULP exact `L+R==0` anti-phase symmetry via `pv_anti`.
+  ;; Emit single 2-in-1 forward circular-`fftshift` Hann analysis FFT for stereo (`in_0 + i*in_1`), preserving 0-ULP exact `L+R==0` anti-phase symmetry via `pv_anti`.
   (def- emit-pv-fwd-fft-stereo ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (z4 (fc/kf32x4 0.0)))
       (append
@@ -1130,8 +1120,7 @@
           (list (ir/SStore f32 (cat "in_" s) (ir/IAdd (ir/IVar "i") (ir/IConst 768))
                            (fc/safe-f (ir/XBlockIn c (ir/IVar "i")))))))))
 
-  ;; Build certified `NPitchShift` Program (`sr in {44100, 48000}`, `chans in {1, 2}`, `N = 1024`,
-  ;; `hop = 256`, `latency_frames = 1024`).
+  ;; Build certified `NPitchShift` Program (`sr in {44100, 48000}`, `chans in {1, 2}`, `N = 1024`, `hop = 256`, `latency_frames = 1024`).
   (def pitch-shift-program ((sr i64) (chans i64) (fused bool)) -> sc/Program
     (cond
       ((not (or (fx= sr 44100) (fx= sr 48000)))

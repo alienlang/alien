@@ -67,9 +67,7 @@
       (rpc! sess (cat "CGRAPH_RUN " (str gid) " " (_cu/bool-s do-sync) " " (str repeat)))
       (cons 'err "CGRAPH_RUN requires positive graph id and repeat within int32")))
 
-  ;; CGRAPH_RUN_ASYNC: queue repeat replays on the session stream and return without joining. Overlapped
-  ;; uploads fence on the replays, async downloads and SYNC order behind them, and a fault surfaces at the
-  ;; next join.
+  ;; CGRAPH_RUN_ASYNC: queue repeat replays on the session stream and return without joining. Overlapped uploads fence on the replays, async downloads and SYNC order behind them, and a fault surfaces at the next join.
   (def cg-run-async! ((sess rt/RtSession) (gid i64) (repeat i64)) -> (pair sym any) (!io !net !try)
     (cg-run! sess gid nil repeat))
 
@@ -175,8 +173,7 @@
   (def cg-adam-advance! ((sess rt/RtSession) (step-buf i64) (beta1 f64) (beta2 f64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "ADAM_ADVANCE" " " (str step-buf) " " (str beta1) " " (str beta2))))
 
-  ;; Fused in-place Adam (coupled=t) or AdamW (coupled=nil) step (CUDA-Graph-safe): param, grad, m, v and
-  ;; step-buf are distinct buffers (the first four of one size), and lr, eps and wd are finite.
+  ;; Fused in-place Adam (coupled=t) or AdamW (coupled=nil) step (CUDA-Graph-safe): param, grad, m, v and step-buf are distinct buffers (the first four of one size), and lr, eps and wd are finite.
   (def cg-adam-step! ((sess rt/RtSession) (param i64) (grad i64) (m i64) (v i64) (step-buf i64)
                       (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64) (coupled bool))
     -> (pair sym any) (!io !net !try)
@@ -193,8 +190,7 @@
     -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "COPY_3D_TO_2D" " " (str src) " " (str dst) " " (str b) " " (str f-cnt) " " (str d) " " (str fidx))))
 
-  ;; Copies 2D column slice: dst[b, doff..doff+w) = src[b, soff..soff+w). src and dst are distinct buffers,
-  ;; and destination rows may overlap (ds < w) only when ss == ds.
+  ;; Copies 2D column slice: dst[b, doff..doff+w) = src[b, soff..soff+w). src and dst are distinct buffers, and destination rows may overlap (ds < w) only when ss == ds.
   (def cg-copy-2d-slice! ((sess rt/RtSession) (src i64) (dst i64)
                           (b i64) (ss i64) (soff i64) (ds i64) (doff i64) (w i64))
     -> (pair sym any) (!io !net !try)

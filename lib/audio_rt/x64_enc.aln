@@ -243,8 +243,7 @@
     (let* ((pr (modrm-rip b reg)) (doff (car pr)) (b1a (b1 (cdr pr) imm8)))
       (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
 
-  ;; Emit compact 2-byte VEX (`0xC5`) when eligible, else 3-byte VEX (`0xC4`), with explicit length `vl` (`0=128b, 1=256b`).
-  ;; `mp`: `1=0F, 2=0F38, 3=0F3A`; `pp`: `0=none, 1=66, 2=F3, 3=F2`; `w`: `0/1`.
+  ;; Emit compact 2-byte VEX (`0xC5`) when eligible, else 3-byte VEX (`0xC4`), with explicit length `vl` (`0=128b, 1=256b`). `mp`: `1=0F, 2=0F38, 3=0F3A`; `pp`: `0=none, 1=66, 2=F3, 3=F2`; `w`: `0/1`.
   (def- emit-vex-l ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vvvv i64) (idx i64) (rm i64)) -> X64Buf
     (let ((r-bit (if (fx>= reg 8) 0 1))
           (x-bit (if (fx>= idx 8) 0 1))
@@ -452,8 +451,7 @@
   (def x-vldmxcsr-rip ((b X64Buf) (sym str)) -> X64Buf
     (rip-rel (b1 (emit-vex b 1 0 0 0 0 0 0) 174) 2 sym))
 
-  ;; VEX move prefix/opcode selector by width: `4=vmovss(F3,10/11)`, `8=vmovsd(F2,10/11)`,
-  ;; `16=vmovups(none,10/11)`, `17=vmovaps(none,28/29)`, `18=vmovdqa(66,6F/7F)`, `19=vmovdqu(F3,6F/7F)`.
+  ;; VEX move prefix/opcode selector by width: `4=vmovss(F3,10/11)`, `8=vmovsd(F2,10/11)`, `16=vmovups(none,10/11)`, `17=vmovaps(none,28/29)`, `18=vmovdqa(66,6F/7F)`, `19=vmovdqu(F3,6F/7F)`.
   (def- vmov-pp ((kind i64)) -> i64
     (cond ((fx= kind 4) 2) ((fx= kind 8) 3) ((fx= kind 18) 1) ((fx= kind 19) 2) (t 0)))
 
@@ -512,8 +510,7 @@
   (def x-vmovq-rx ((b X64Buf) (gpr i64) (xmm i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b 1 1 1 xmm 0 0 gpr) 126) xmm gpr))
 
-  ;; Emit 3-operand VEX FP binary op (`pp`: `0=ps, 1=pd, 2=ss, 3=sd`;
-  ;; `opc`: `0x58=add, 0x5C=sub, 0x59=mul, 0x5E=div, 0x5D=min, 0x5F=max, 0x54=and, 0x57=xor`).
+  ;; Emit 3-operand VEX FP binary op (`pp`: `0=ps, 1=pd, 2=ss, 3=sd`; `opc`: `0x58=add, 0x5C=sub, 0x59=mul, 0x5E=div, 0x5D=min, 0x5F=max, 0x54=and, 0x57=xor`).
   (def x-vfp-rr ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b 1 0 pp dst s1 0 s2) opc) dst s2))
 
@@ -1002,8 +999,7 @@
     (let ((pr (u64-halves (fe/f64-bits-u v))))
       (cat "Lx64_c64_" (cat (hex32-lc (cdr pr)) (hex32-lc (car pr))))))
 
-  ;; Pack standard certified x86-64 `.rodata` scalar/vector constants used by direct AVX2/FMA codegen & auditor.
-  ;; 32-bit float/int vector constants are 32-byte (8-lane) 32B-aligned for both 128-bit XMM and 256-bit YMM loads.
+  ;; Pack standard certified x86-64 `.rodata` scalar/vector constants used by direct AVX2/FMA codegen & auditor. 32-bit float/int vector constants are 32-byte (8-lane) 32B-aligned for both 128-bit XMM and 256-bit YMM loads.
   (def ro-pack-x64-consts ((rp RoPool)) -> RoPool
     (let* ((r0 (ro-add rp "Lx64_mxcsr_1f80" 16 (strbuf-to-str (oc/push-u32! (strbuf-new 4) 8064))))
            (r1 (ro-add r0 "Lx64_abs_f32" 32 (pack-u32x8 2147483647)))      ;; 0x7FFFFFFF x8

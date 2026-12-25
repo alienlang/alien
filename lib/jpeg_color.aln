@@ -17,9 +17,7 @@
   (import image_ops :as ops)
   (import media_exif_tiff :as mex)
 
-  ;; ---------------------------------------------------------------------------
   ;; EXIF APP1 TIFF IFD0 orientation parser (delegates to canonical lib/media_exif_tiff.aln)
-  ;; ---------------------------------------------------------------------------
 
   ;; Parses EXIF APP1 payload s[off..end) and returns orientation 1..8, or 0 if absent or malformed.
   (def parse-exif-orientation ((s str) (off i64) (end i64)) -> i64
@@ -31,9 +29,7 @@
           ((res/Ok o) o)
           ((res/Err _) 0)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Static RO-data clamp768 + packed 2-table YCbCr->RGB lookup tables
-  ;; ---------------------------------------------------------------------------
 
   ;; Compile-time 768-byte static RO-data clamp table mapping (v + 256) in [0..767] -> [0..255].
   (defmacro make-clamp768 ()
@@ -108,8 +104,7 @@
       ((fx< (fx+ cy 1) ch) (fx+ cy 1))
       (t cy)))
 
-  ;; Samples one upsampled component value at global pixel (x, y) matching libjpeg fancy upsampling (h2v1, h1v2, h2v2).
-  ;; Note: h1v2 (4:4:0) always applies vertical smoothing regardless of ch (matching libjpeg jdsample.c).
+  ;; Samples one upsampled component value at global pixel (x, y) matching libjpeg fancy upsampling (h2v1, h1v2, h2v2). Note: h1v2 (4:4:0) always applies vertical smoothing regardless of ch (matching libjpeg jdsample.c).
   (def- upsample-px ((plane i32-vec) (stride4 i64) (cw i64) (ch i64) (hs i64) (vs i64)
                      (ybase i64) (x i64) (y i64)) -> i64
     (cond
@@ -151,9 +146,7 @@
                          (if (fx> vs 0) (fx/ y vs) (let ((c (fx- 0 vs))) (fx/ (fx* y (fxshr c 3)) (fxand c 7)))))))
            (px-at plane stride4 ybase cx cy)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; General scalar fallback color kernels + R5 SIMD strip kernels (4:2:0, 4:4:4, 4:2:2, gray)
-  ;; ---------------------------------------------------------------------------
 
   ;; Pushes one YCbCr pixel (yv, cb, cr) into affine strbuf sb using packed tables + static clamp768.
   (def- push-ycc1 ((sb !strbuf) (yv i64) (cb i64) (cr i64) (cbt i64-vec) (crt i64-vec) (ctab str)) -> !strbuf
@@ -219,9 +212,7 @@
              (sl (u8-vec-len st)))
         (concat-u8-strips (u8-vec-copy dst off st 0 sl) strips (fx+ i 1) n (fx+ off sl)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Direct-to-!u8-vec color kernels (Gray8 + fused R5 SIMD 4:4:4, 4:2:2, 4:2:0)
-  ;; ---------------------------------------------------------------------------
 
   ;; @opt-hot Fast 4px/step Gray8 scanline writer directly into affine !u8-vec (zero strbuf overhead).
   (def- row-gray-u8 ((p0 i32-vec) (o0w i64) (dst !u8-vec) (doff i64) (x i64) (w i64)) -> !u8-vec
@@ -379,8 +370,7 @@
       (dispatch-fast-u8 p0 (if has3 (vec-ref planes 1) p0) (if has3 (vec-ref planes 2) p0)
                         geom ybases mode w drow y0 y1 (u8-vec-make nb 0))))
 
-  ;; Renders rows [y .. ye) from packed i32-vec planes into str (delegates to render-color-strip-u8).
-  ;; Modes: 0=gray, 1=ycc444, 2=ycc420, 3=ycc-gen, 4=rgb, 5=cmyk-adobe, 6=ycck, 7=ycc422, 8=cmyk-raw.
+  ;; Renders rows [y .. ye) from packed i32-vec planes into str (delegates to render-color-strip-u8). Modes: 0=gray, 1=ycc444, 2=ycc420, 3=ycc-gen, 4=rgb, 5=cmyk-adobe, 6=ycck, 7=ycc422, 8=cmyk-raw.
   (def render-color-strip-window ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
                                   (mode i64) (w i64) (y i64) (ye i64) (sb !strbuf)) -> str
     (if (fx>= y ye)
@@ -443,12 +433,9 @@
         (vec (render-color-strip-u8 planes geom yb0 tabs mode w drow 0 h) (vec) 0)
         (vec (u8-vec-make 0 0) (render-chunked planes geom yb0 tabs mode w h drow max-srows 0 nil) max-srows))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused R5 flt=16 (Huffman + Pure-VEX AVX2 IDCT) + flt=10 (4:2:0 YCbCr->RGB24) streaming decoder
-  ;; ---------------------------------------------------------------------------
 
-  ;; Writes 1024 fused 10-bit JPEG Huffman i32 entries from tab[1312..2336) into dst[off..off+4096) via 4x-unrolled u64 stores.
-  ;; Every fused entry is in [0, 2^22), so (v0 | (v1 << 32)) fits safely in a positive 54-bit fixnum.
+  ;; Writes 1024 fused 10-bit JPEG Huffman i32 entries from tab[1312..2336) into dst[off..off+4096) via 4x-unrolled u64 stores. Every fused entry is in [0, 2^22), so (v0 | (v1 << 32)) fits safely in a positive 54-bit fixnum.
   (def- pack-jh-fused! ((tab i64-vec) (i i64) (off i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i 1024)
       dst
@@ -542,8 +529,7 @@
             (hi# (u8-vec-u32-at ,v (fx+ o# 4))))
        (fxor lo# (fxshl hi# 32))))
 
-  ;; Renders one RGB24 row at y using luma ys[yoff..] and 2 chroma pairs packed into reusable cpack[0..4*cw).
-  ;; Borrows ys/cb/cr (&u8-vec) and cpack (&u8-vec -> written via u8-vec-copy) with zero per-row allocation.
+  ;; Renders one RGB24 row at y using luma ys[yoff..] and 2 chroma pairs packed into reusable cpack[0..4*cw). Borrows ys/cb/cr (&u8-vec) and cpack (&u8-vec -> written via u8-vec-copy) with zero per-row allocation.
   (def- pack-420-cpack! ((cpack !u8-vec) (cw i64) (cb0s &u8-vec) (cb0o i64) (cb1s &u8-vec) (cb1o i64)
                          (cr0s &u8-vec) (cr0o i64) (cr1s &u8-vec) (cr1o i64)) -> !u8-vec
     (let* (((p1 !u8-vec) (u8-vec-copy cpack 0 cb0s cb0o cw))
@@ -561,8 +547,7 @@
     (let ((roff (fxor r0 (fxor (fxshl r1 8) (fxor (fxshl hprev 16) (fxshl pw 24))))))
       (u8-vec-png-unfilter-row 10 11 dst (fx* y0 (fx* w 3)) cur-s roff prev-seam cw w)))
 
-  ;; Renders rows r = 0..rend-1 of cur-s (inside MCU row my) into dst via single-call direct-strip AVX2 flt=10 bpp=11!
-  ;; prev-seam holds [Y_row15(pw) | Cb_row7(cw) | Cr_row7(cw)] from MCU row my-1; cpack is pre-packed for row 0 when hprev==1.
+  ;; Renders rows r = 0..rend-1 of cur-s (inside MCU row my) into dst via single-call direct-strip AVX2 flt=10 bpp=11! prev-seam holds [Y_row15(pw) | Cb_row7(cw) | Cr_row7(cw)] from MCU row my-1; cpack is pre-packed for row 0 when hprev==1.
   (def- render-420-cur-rows! ((dst !u8-vec) (prev-seam &u8-vec) (cur-s &u8-vec) (my i64) (r i64) (rend i64)
                               (w i64) (h i64) (pw i64) (cw i64) (ch i64) (cpack &u8-vec)) -> !u8-vec
     (if (fx>= r rend)
@@ -639,8 +624,7 @@
   (def- init-r5-cur ((st-off i64) (pos i64)) -> !u8-vec
     (put-s64-le! (u8-vec-make (fx+ st-off 64) 0) st-off pos))
 
-  ;; SIMD scans data[pos..end) for the next non-stuffed marker, returning p_after if it equals want (0xD0..0xD7), else -1.
-  ;; Pass pff>=0 while skipping repeated 0xFF fill bytes; pass pff=-1 to start a fresh SIMD search from pos.
+  ;; SIMD scans data[pos..end) for the next non-stuffed marker, returning p_after if it equals want (0xD0..0xD7), else -1. Pass pff>=0 while skipping repeated 0xFF fill bytes; pass pff=-1 to start a fresh SIMD search from pos.
   (def- find-rst-r5 ((data str) (pos i64) (end i64) (want i64) (pff i64)) -> i64
     (if (fx>= pff 0)
       (cond
@@ -737,8 +721,7 @@
                                 (u8-vec-make 0 0))
               pos))))))
 
-  ;; Direct single-pass streaming Baseline 4:2:0 YCbCr->RGB24 decoder (zero intermediate full-frame planes).
-  ;; Returns (Ok rgb-u8-vec) on complete EOI-verified decode, or (Err "") to fall back to generic jpeg_scan.
+  ;; Direct single-pass streaming Baseline 4:2:0 YCbCr->RGB24 decoder (zero intermediate full-frame planes). Returns (Ok rgb-u8-vec) on complete EOI-verified decode, or (Err "") to fall back to generic jpeg_scan.
   (def decode-420-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64)
                              (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                              (qy i64-vec) (qc i64-vec)) -> (res/Result u8-vec str)
@@ -814,8 +797,7 @@
                                    (dc0 i64-vec) (ac0 i64-vec) (qy i64-vec)) -> (res/Result (pair u8-vec i64) str)
     (decode-r5-direct-core 6 data pos end w h 1 max-bytes dc0 ac0 dc0 ac0 qy qy))
 
-  ;; Unified single-pass streaming R5 flt=16 core: kind 0=4:2:0 scaled, 4=4:4:4 (scale 1/2/4/8), 5=4:2:2, 6=Gray8.
-  ;; Enforces max-bytes before allocating and returns (Ok (cons pixels eoi-cost)), or (Err "") to fall back to scalar path.
+  ;; Unified single-pass streaming R5 flt=16 core: kind 0=4:2:0 scaled, 4=4:4:4 (scale 1/2/4/8), 5=4:2:2, 6=Gray8. Enforces max-bytes before allocating and returns (Ok (cons pixels eoi-cost)), or (Err "") to fall back to scalar path.
   (def- decode-r5-direct-core ((kind i64) (data str) (pos i64) (end i64) (w i64) (h i64) (scale i64)
                                (max-bytes i64) (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
@@ -858,9 +840,7 @@
                                     (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
     (decode-r5-direct-core 4 data pos end w h scale max-bytes dc0 ac0 dc1 ac1 qy qc))
 
-  ;; ---------------------------------------------------------------------------
   ;; Wave 20: R5 flt=19 Progressive JPEG AC First/Refine + Batched Strip AVX2 IDCT
-  ;; ---------------------------------------------------------------------------
 
   ;; Packs unfused 10-bit fast table tab[0..1023] ((sym<<5)|len -> (sym<<6)|len) into dst[0..4095] via 4x-unrolled u64 stores.
   ;; Branchless conversion maps 0 -> 0 and every entry lies in [0, 16384), so (v0 | (v1 << 32)) fits in 46 positive bits.
@@ -968,8 +948,7 @@
            ((cp !u8-vec) (u8-vec-make (fxshl cw 2) 0)))
       (ops/freeze-u8-local (prog-render-420-direct! dst w h c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 bh1 0 mrows ps cs cp))))
 
-  ;; Renders full 4:2:0 progressive YCbCr image directly into caller-provided !u8-vec dst via L2-resident 96 KiB streaming!
-  ;; Returns frozen u8-vec on success, or empty (len 0) u8-vec on fallback.
+  ;; Renders full 4:2:0 progressive YCbCr image directly into caller-provided !u8-vec dst via L2-resident 96 KiB streaming! Returns frozen u8-vec on success, or empty (len 0) u8-vec on fallback.
   (def prog-render-420-r5-into! ((dst !u8-vec) (w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
                                  (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
                                  (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
@@ -979,8 +958,7 @@
       (u8-vec-make 0 0)
       (prog-render-420-r5-core! dst w h c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1)))
 
-  ;; Probes whether R5 flt=19 mode=2 AVX2/NEON batched IDCT is active on this host (returns nil on Wasm32/scalar).
-  ;; Uses the exact production call shape of prog-render-420-strip (bw=1, ny=1, 64B dst, 128B coef, 192B qzz).
+  ;; Probes whether R5 flt=19 mode=2 AVX2/NEON batched IDCT is active on this host (returns nil on Wasm32/scalar). Uses the exact production call shape of prog-render-420-strip (bw=1, ny=1, 64B dst, 128B coef, 192B qzz).
   (def prog-idct-r5-hw-ok? () -> bool
     (let* ((c (ops/freeze-u8-local (u8-vec-set (u8-vec-make 128 0) 0 8)))
            (q (build-prog-qzz-u8 (i64-vec-make 64 1)))
@@ -1027,8 +1005,7 @@
            (prog-plane-safe? c qt (fx+ bi 1) nblks))
           (t nil)))))
 
-  ;; Verifies every non-DC-only block in coefficient plane c[0..nblks) fits exact AVX2 16-bit dequant+IDCT bounds.
-  ;; Dispatches to R5 flt=19 mode=5 AVX2 wrap-free checker (0.6 ms vs 42 ms in Alien!), falling back on non-AVX2 targets.
+  ;; Verifies every non-DC-only block in coefficient plane c[0..nblks) fits exact AVX2 16-bit dequant+IDCT bounds. Dispatches to R5 flt=19 mode=5 AVX2 wrap-free checker (0.6 ms vs 42 ms in Alien!), falling back on non-AVX2 targets.
   (def- prog-plane-safe-r5? ((c u8-vec) (qt i64-vec) (nblks i64)) -> bool
     (let* ((qzz (build-prog-qzz-u8 qt))
            (r (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 c 0 qzz 0 nblks))

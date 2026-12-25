@@ -35,24 +35,20 @@
     (fxor (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))
           (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
 
-  ;; Return exact byte length of an AGDL v1 command record from its 32-bit header word, or 0 if invalid.
-  ;; Delegates to Lean-verified lib/game/agdl_frame.aln (G-P2).
+  ;; Return exact byte length of an AGDL v1 command record from its 32-bit header word, or 0 if invalid. Delegates to Lean-verified lib/game/agdl_frame.aln (G-P2).
   (def wc-agdl-rec-bytes ((hdr i64)) -> i64
     (let* ((op (fxand hdr 255))
            (b (fxand (fxshr hdr 16) 65535))
            (sz (af/agdl-record-bytes op b)))
       (if (fx> sz 0) sz 0)))
 
-  ;; Single source of truth for AGDL v1 header invariants shared by native and Wasm32 validators.
-  ;; Delegates bounds and alignment checks (including cc >= 0 and alpha >= 0) to Lean-verified agdl_frame.
+  ;; Single source of truth for AGDL v1 header invariants shared by native and Wasm32 validators. Delegates bounds and alignment checks (including cc >= 0 and alpha >= 0) to Lean-verified agdl_frame.
   (def wc-agdl-hdr-ok? ((n i64) (magic i64) (ver i64) (flags i64) (cc i64)
                         (total i64) (vw i64) (vh i64) (alpha i64)) -> bool
     (and (fx= magic 1279543105) (fx= flags 0) (fx= total n)
          (af/agdl-valid-header? ver cc total vw vh alpha)))
 
-  ;; Packed bitmask of float payload slots (k=1..6 at off+4*k) for AGDL v1 op:
-  ;; bits 1..6 = must be finite; bits 9..14 = must also be >= 0.0 (not negative non-zero).
-  ;; Returns -1 for unknown opcodes.
+  ;; Packed bitmask of float payload slots (k=1..6 at off+4*k) for AGDL v1 op: bits 1..6 = must be finite; bits 9..14 = must also be >= 0.0 (not negative non-zero). Returns -1 for unknown opcodes.
   (def wc-agdl-cmd-mask ((op i64)) -> i64
     (cond
       ((fx= op 1) 0)

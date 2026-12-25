@@ -25,9 +25,7 @@
   (import pdf_filter :as pf)
   (import pdf_enc :as pe) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Document model
-  ;; ---------------------------------------------------------------------------
 
   ;; One cross-reference entry: free, at a byte offset (with generation), or inside an object stream at an index.
   (data XRef (XFree) (XAt (off i64) (gen i64)) (XIn (stm i64) (idx i64)))
@@ -47,9 +45,7 @@
   ;; A failed load or parse as a PErr object.
   (def- perr ((m str)) -> po/Obj (po/PErr m))
 
-  ;; ---------------------------------------------------------------------------
   ;; Object loading
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads an unsigned integer token at i; returns its value (-1 when absent) and the token end.
   (def- uint-tok ((s str) (i i64) (n i64)) -> (values i64 i64)
@@ -82,8 +78,7 @@
             ((and (fx< q n) (or (fx= (byte s q) 10) (fx= (byte s q) 13))) (fx+ q 1))
             (t q))))
 
-  ;; True when "endstream" follows offset e after optional whitespace and comments within 64 bytes (the scan stops
-  ;; there, so a long run of spaces after a /Length costs 64 bytes, not the rest of the file).
+  ;; True when "endstream" follows offset e after optional whitespace and comments within 64 bytes (the scan stops there, so a long run of spaces after a /Length costs 64 bytes, not the rest of the file).
   (def- endstream-at? ((s str) (e i64) (n i64)) -> bool
     (and (fx>= e 0) (fx<= e n)
          (let* ((w (if (fx< (fx- n e) 64) n (fx+ e 64))) (k (po/skip-ws s e w))) (and (fx< k w) (string-eq-at s k "endstream")))))
@@ -132,15 +127,13 @@
   ;; The value of an integer object, else -1.
   (def- int-or ((o po/Obj)) -> i64 (match o ((po/PInt x) x) (_ -1)))
 
-  ;; End of the data of a stream with dictionary kv starting at q: the declared length when "endstream" follows it,
-  ;; else the searched end (-1 when none); plus the parse cost of an indirect /Length.
+  ;; End of the data of a stream with dictionary kv starting at q: the declared length when "endstream" follows it, else the searched end (-1 when none); plus the parse cost of an indirect /Length.
   (def- stream-end ((d Doc) (kv (list (pair str po/Obj))) (q i64)) -> (values i64 i64)
     (let ((s (doc-src d)))
       (bind ((l i64) (cost i64)) (length-of d (po/dict-get (po/PDict kv) "Length"))
         (values (if (and (fx>= l 0) (fx<= l (fx- (len s) q)) (endstream-at? s (fx+ q l) (len s))) (fx+ q l) (search-end d q)) cost))))
 
-  ;; Builds the stream object for dictionary kv whose data starts at q (see stream-end). Raw data is capped by the
-  ;; per-stream limit.
+  ;; Builds the stream object for dictionary kv whose data starts at q (see stream-end). Raw data is capped by the per-stream limit.
   (def- make-stream ((d Doc) (kv (list (pair str po/Obj))) (q i64)) -> po/Obj
     (bind ((e i64) (_c i64)) (stream-end d kv q)
       (cond ((fx< e q) (perr "pdf: unterminated stream"))
@@ -160,8 +153,7 @@
                 ((po/POp w) (if (se? w "endobj") (po/PNull) (perr "pdf: unexpected keyword in object")))
                 (_ o))))))))
 
-  ;; Loads an indirect object by number through the cross-reference data (PNull for free or unknown objects, PErr
-  ;; on failure).
+  ;; Loads an indirect object by number through the cross-reference data (PNull for free or unknown objects, PErr on failure).
   (def load ((d Doc) (num i64)) -> po/Obj
     (let ((e (get (doc-xref d) num)))
       (if (null e) (get-or (doc-objstm d) num (po/PNull))
@@ -179,8 +171,7 @@
       ((po/PRef num _) (if (fx> k 32) (perr "pdf: reference chain too long") (resolve-n d (load d num) (fx+ k 1))))
       (_ o)))
 
-  ;; Like resolve, but a stream object yields only its dictionary (as a PDict) with no extent search and no data
-  ;; copy, for callers that just read keys (an XObject's /Subtype on every Do).
+  ;; Like resolve, but a stream object yields only its dictionary (as a PDict) with no extent search and no data copy, for callers that just read keys (an XObject's /Subtype on every Do).
   (def resolve-dict ((d Doc) (o po/Obj)) -> po/Obj (rdict-n d o 0))
 
   ;; Reference-chain loop of resolve-dict.
@@ -196,8 +187,7 @@
       ((XAt off _) (bind ((o po/Obj) (_stm bool) (_e i64)) (head-at d num off) o))
       (_ (load d num))))
 
-  ;; The value of object num at offset off without its stream body, whether "stream" follows a dictionary value,
-  ;; and the offset just past the value (and the keyword probe). PErr when the header does not match.
+  ;; The value of object num at offset off without its stream body, whether "stream" follows a dictionary value, and the offset just past the value (and the keyword probe). PErr when the header does not match.
   (def- head-at ((d Doc) (num i64) (off i64)) -> (values po/Obj bool i64)
     (let* ((s (doc-src d)) (n (len s)))
       (if (or (fx< off 0) (fx>= off n)) (values (perr "pdf: object offset out of range") nil off)
@@ -232,12 +222,9 @@
   (def- rd-kv ((d Doc) (kv (list (pair str po/Obj))) (acc (list (pair str po/Obj)))) -> (list (pair str po/Obj))
     (if (null kv) (reverse acc) (rd-kv d (cdr kv) (cons (cons (car (car kv)) (resolve-dict d (cdr (car kv)))) acc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Stream decoding
-  ;; ---------------------------------------------------------------------------
 
-  ;; The (filter . parms) steps of a stream dictionary; resolves at most 17 steps (one past the 16-filter cap)
-  ;; via resolve-dict so crafted /Filter or /DecodeParms arrays referencing large streams cannot amplify memory.
+  ;; The (filter . parms) steps of a stream dictionary; resolves at most 17 steps (one past the 16-filter cap) via resolve-dict so crafted /Filter or /DecodeParms arrays referencing large streams cannot amplify memory.
   (def- filter-steps ((d Doc) (o po/Obj)) -> (list (pair str po/Obj))
     (let* ((f (resolve-dict d (po/dict-get-or-null o "Filter")))
            (p (resolve-dict d (po/dict-get-or-null o "DecodeParms"))))
@@ -267,13 +254,11 @@
         ((po/PErr m) (values (r/Err m) 0))
         (_ (values (r/Err "pdf: not a stream") 0)))))
 
-  ;; stream-data plus the work of the decode (pf/decode-chain-cost: at least the raw length), which callers that
-  ;; keep a decoded-bytes budget charge whether or not the decode succeeds; 0 when no stream was decoded.
+  ;; stream-data plus the work of the decode (pf/decode-chain-cost: at least the raw length), which callers that keep a decoded-bytes budget charge whether or not the decode succeeds; 0 when no stream was decoded.
   (def stream-data-cost ((d Doc) (o po/Obj)) -> (values (r/Result str str) i64)
     (stream-data-cost-cap d o (po/limits-max-stream (doc-limits d))))
 
-  ;; Decodes a stream up to (not including) a trailing image codec; returns the bytes and the codec name ("" when
-  ;; fully decoded).
+  ;; Decodes a stream up to (not including) a trailing image codec; returns the bytes and the codec name ("" when fully decoded).
   (def- stream-data-image ((d Doc) (o po/Obj)) -> (r/Result (pair str str) str)
     (match (resolve d o)
       ((po/PStream kv raw)
@@ -286,9 +271,7 @@
       ((po/PErr m) (r/Err m))
       (_ (r/Err "pdf: not a stream"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Cross-reference tables
-  ;; ---------------------------------------------------------------------------
 
   ;; Adds an entry unless a newer section already defined the object; enforces the object-number limit.
   (def- add-entry ((m (map i64 XRef)) (num i64) (e XRef) (lim po/Limits)) -> (map i64 XRef)
@@ -317,12 +300,10 @@
               (t (bind ((m2 (map i64 XRef)) (p3 i64)) (table-entries s p2 n start 0 count m lim)
                    (if (fx< p3 0) (values m2 -1) (table-subsections s p3 n m2 (fx+ total count) lim))))))))))
 
-  ;; One cross-reference section: its entries, trailer dictionary, the /Prev offset (-1 when absent), the bytes its
-  ;; cross-reference stream decoding cost (charged to the total limit) and the /XRefStm offset it read (-1 if none).
+  ;; One cross-reference section: its entries, trailer dictionary, the /Prev offset (-1 when absent), the bytes its cross-reference stream decoding cost (charged to the total limit) and the /XRefStm offset it read (-1 if none).
   (struct Section (entries (map i64 XRef)) (trailer po/Obj) (prev i64) (decoded i64) (xstm i64))
 
-  ;; Parses a classic "xref" section at offset p (just after the keyword); a /XRefStm entry is merged under it, unless
-  ;; a newer section already read that stream (done): its entries are then all merged already.
+  ;; Parses a classic "xref" section at offset p (just after the keyword); a /XRefStm entry is merged under it, unless a newer section already read that stream (done): its entries are then all merged already.
   (def- classic-section ((d Doc) (p i64) (done (map i64 bool))) -> (r/Result Section str)
     (let* ((s (doc-src d)) (n (len s)) (lim (doc-limits d)))
       (bind ((m (map i64 XRef)) (tp i64)) (table-subsections s p n (map) 0 lim)
@@ -390,8 +371,7 @@
   (def- iv-loop ((xs (vec po/Obj)) (i i64) (acc (list i64))) -> (list i64)
     (if (fx>= i (len xs)) (reverse acc) (iv-loop xs (fx+ i 1) (cons (po/obj-int (at xs i) -1) acc))))
 
-  ;; Parses a cross-reference stream object at offset off; also returns its decoding work (failed decodes included),
-  ;; which the section chain charges to the total limit.
+  ;; Parses a cross-reference stream object at offset off; also returns its decoding work (failed decodes included), which the section chain charges to the total limit.
   (def- stream-section ((d Doc) (off i64)) -> (values (r/Result Section str) i64)
     (let* ((s (doc-src d)) (n (len s)) (lim (doc-limits d)))
       (bind ((num i64) (_p i64)) (if (and (fx>= off 0) (fx< off n)) (obj-header s off n) (values -1 0))
@@ -485,9 +465,7 @@
   (def- fold-entries ((ks (list i64)) (sec (map i64 XRef)) (m (map i64 XRef)) (lim po/Limits)) -> (map i64 XRef)
     (if (null ks) m (fold-entries (cdr ks) sec (add-entry m (car ks) (get-or sec (car ks) (XFree)) lim) lim)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Repair scan
-  ;; ---------------------------------------------------------------------------
 
   ;; Start of the "N G" header before an "obj" keyword at q, or -1.
   (def- header-before ((s str) (q i64)) -> i64
@@ -525,8 +503,7 @@
         (bind ((tr po/Obj) (e i64)) (po/parse-value s (fx+ q 7) (len s) 0 (doc-limits d))
           (scan-trailers d (fx+ q 7) (if (po/dict-has? tr "Root") tr best) (fx- budget (fx+ (fx- e q) 64)))))))
 
-  ;; A trailer synthesized from the newest xref-stream or catalog object when no trailer keyword exists. Objects are
-  ;; probed without their stream bodies under the repair budget, which also pays for the extent checks of synth-pick.
+  ;; A trailer synthesized from the newest xref-stream or catalog object when no trailer keyword exists. Objects are probed without their stream bodies under the repair budget, which also pays for the extent checks of synth-pick.
   (def- synth-trailer ((d Doc) (ks (list i64)) (best po/Obj) (budget i64)) -> po/Obj
     (if (or (null ks) (fx<= budget 0)) best
       (match (get (doc-xref d) (car ks))
@@ -565,9 +542,7 @@
         ((po/dict-has? tr2 "Root") (r/Ok (doc-with-trailer d2 tr2)))
         (t (r/Err "pdf: no document catalog found")))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Object streams
-  ;; ---------------------------------------------------------------------------
 
   ;; Distinct object-stream numbers referenced by XIn entries.
   (def- objstm-nums ((m (map i64 XRef)) (ks (list i64)) (acc (map i64 bool))) -> (list i64)
@@ -581,8 +556,7 @@
         (bind ((off i64) (p2 i64)) (uint-tok s p1 n)
           (if (or (fx< num 0) (fx<= off prev)) (reverse acc) (objstm-pairs s p2 n (fx+ k 1) count off (cons (cons num off) acc)))))))
 
-  ;; Parses the objects of one object stream; only objects the xref places in this stream are kept (the repair
-  ;; path keeps every object not defined directly).
+  ;; Parses the objects of one object stream; only objects the xref places in this stream are kept (the repair path keeps every object not defined directly).
   (def- objstm-objects ((d Doc) (stm i64) (data str) (first i64) (ps (list (pair i64 i64))) (m (map i64 po/Obj))) -> (map i64 po/Obj)
     (if (or (null ps) (fx>= (len m) (po/limits-max-objects (doc-limits d)))) m
       (let* ((num (car (car ps))) (off (fx+ first (cdr (car ps)))) (e (get (doc-xref d) num))
@@ -593,13 +567,11 @@
             (objstm-objects d stm data first (cdr ps) (match o ((po/PErr _) m) ((po/POp _) m) (_ (put m num o)))))
           (objstm-objects d stm data first (cdr ps) m)))))
 
-  ;; End of an object's region inside an object stream: the next object's offset (offsets strictly increase), else
-  ;; the end of the data.
+  ;; End of an object's region inside an object stream: the next object's offset (offsets strictly increase), else the end of the data.
   (def- region-end ((data str) (first i64) (rest (list (pair i64 i64)))) -> i64
     (if (null rest) (len data) (let ((e (fx+ first (cdr (car rest))))) (if (fx> e (len data)) (len data) e))))
 
-  ;; Decodes the given object streams into the document's object map; streams that fail to decode are skipped, and
-  ;; decoding stops once the object streams' decoding work (failed decodes included) passes the total limit.
+  ;; Decodes the given object streams into the document's object map; streams that fail to decode are skipped, and decoding stops once the object streams' decoding work (failed decodes included) passes the total limit.
   (def- load-objstms ((d Doc) (stms (list i64)) (m (map i64 po/Obj))) -> (map i64 po/Obj) (los-loop d stms m 0))
 
   ;; Loop of load-objstms charging decoded bytes.
@@ -629,9 +601,7 @@
                                              (cons (car ks) acc) acc)))
                             (_ acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Opening
-  ;; ---------------------------------------------------------------------------
 
   ;; Offset of the last "startxref" in the final 4 KiB, or -1.
   (def- find-startxref ((s str)) -> i64
@@ -647,8 +617,7 @@
     (let ((p (string-find (sub s 0 (if (fx< (len s) 1024) (len s) 1024)) "%PDF-" 0)))
       (if (fx< p 0) "" (let ((e (po/scan-regular s (fx+ p 5) (len s)))) (sub s (fx+ p 5) (if (fx> (fx- e p) 16) (fx+ p 16) e))))))
 
-  ;; Opens a document under the given limits; with repair, broken or missing cross-reference data falls back to the
-  ;; rebuild scan and a cyclic or broken /Prev chain keeps the sections read so far.
+  ;; Opens a document under the given limits; with repair, broken or missing cross-reference data falls back to the rebuild scan and a cyclic or broken /Prev chain keeps the sections read so far.
   (def- open-with ((s str) (lim po/Limits) (repair? bool)) -> (r/Result Doc str)
     (let ((ver (header-version s)))
       (if (fx= (len ver) 0) (r/Err "pdf: missing %PDF header")
@@ -669,8 +638,7 @@
   ;; Opens a document from its bytes under the given limits, repairing broken cross-reference data when needed.
   (def open-limited ((s str) (lim po/Limits)) -> (r/Result Doc str) (open-with s lim t))
 
-  ;; Opens a document without any repair: a missing or malformed cross-reference section, a cyclic /Prev chain or a
-  ;; trailer without /Root is an error.
+  ;; Opens a document without any repair: a missing or malformed cross-reference section, a cyclic /Prev chain or a trailer without /Root is an error.
   (def open-strict ((s str) (lim po/Limits)) -> (r/Result Doc str) (open-with s lim nil))
 
   ;; Decodes object streams, rejects encrypted files and checks that the catalog resolves to a dictionary.
@@ -691,12 +659,9 @@
   ;; The resolved document catalog (/Root).
   (def catalog ((d Doc)) -> po/Obj (dict-res d (doc-trailer d) "Root"))
 
-  ;; ---------------------------------------------------------------------------
   ;; Page tree
-  ;; ---------------------------------------------------------------------------
 
-  ;; One page: its index, object number (-1 for a direct dictionary), dictionary, media and crop boxes (llx lly urx
-  ;; ury), rotation and resources, with inherited attributes applied.
+  ;; One page: its index, object number (-1 for a direct dictionary), dictionary, media and crop boxes (llx lly urx ury), rotation and resources, with inherited attributes applied.
   (struct Page (index i64) (num i64) (dict po/Obj) (media (vec f64)) (crop (vec f64)) (rotate i64) (resources po/Obj))
 
   ;; Inheritable attributes carried down the tree: resources, media box, crop box, rotation.
@@ -723,8 +688,7 @@
     (let* ((media (rect-of d (inh-media h) (vec 0.0 0.0 612.0 792.0))) (crop (rect-of d (inh-crop h) media)))
       (make-page idx num node media crop (po/obj-int (resolve-dict d (inh-rot h)) 0) (resolve-dict d (inh-res h)))))
 
-  ;; One pending /Kids vector cursor: the array of references (or direct objects), the next index to visit, inherited
-  ;; attributes and depth. Storing the cursor avoids eagerly pushing thousands of Work structs onto the list.
+  ;; One pending /Kids vector cursor: the array of references (or direct objects), the next index to visit, inherited attributes and depth. Storing the cursor avoids eagerly pushing thousands of Work structs onto the list.
   (struct Work (xs (vec po/Obj)) (idx i64) (inh Inh) (depth i64))
 
   ;; Iterative depth-first walk of the page tree (no recursion, so depth is bounded only by the limits); a node or
@@ -860,8 +824,7 @@
   ;; The most decoded content one page may produce: the total limit, at most the 64 MiB runtime string cap.
   (def content-cap ((lim po/Limits)) -> i64 (let ((t1 (po/limits-max-total lim))) (if (fx< t1 67108863) t1 67108863)))
 
-  ;; Concatenates decoded content streams (each followed by "\n" unless it already ends with one) within the content
-  ;; cap (total bounds the joined length) and room (spent is the decoding work so far).
+  ;; Concatenates decoded content streams (each followed by "\n" unless it already ends with one) within the content cap (total bounds the joined length) and room (spent is the decoding work so far).
   (def- contents-join ((d Doc) (xs (vec po/Obj)) (i i64) (sb !strbuf) (total i64) (room i64) (spent i64)) -> (values (r/Result str str) i64)
     (if (fx>= i (len xs)) (values (r/Ok (strbuf-to-str sb)) spent)
       (let* ((rem-out (fx- (content-cap (doc-limits d)) total))
@@ -882,12 +845,9 @@
                   (values (r/Err "pdf: decoded content exceeds limit") (fx+ spent w)))
                  (t (values (r/Err e) (fx+ spent w)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Metadata
-  ;; ---------------------------------------------------------------------------
 
-  ;; A decoded Info field (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) as UTF-8, or
-  ;; nil when absent or not a string. Undecodable byte strings come back as "<hex>".
+  ;; A decoded Info field (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) as UTF-8, or nil when absent or not a string. Undecodable byte strings come back as "<hex>".
   (def info-field ((d Doc) (key str)) -> (? str)
     (match (dict-res d (dict-res d (doc-trailer d) "Info") key)
       ((po/PStr v) (bind ((txt str) (ok bool)) (pe/decode-text-string v) (if ok txt (po/hex-encode v))))
@@ -902,12 +862,9 @@
     (if (null ks) (reverse acc)
       (let ((v (info-field d (car ks)))) (md-loop d (cdr ks) (if (null v) acc (cons (cons (car ks) v) acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Images
-  ;; ---------------------------------------------------------------------------
 
-  ;; One image XObject: resource name, width, height, color space name (or array kind), bits per component, the
-  ;; trailing image codec ("" when the data decodes fully), whether it has a soft mask, and the object.
+  ;; One image XObject: resource name, width, height, color space name (or array kind), bits per component, the trailing image codec ("" when the data decodes fully), whether it has a soft mask, and the object.
   (struct Image (name str) (width i64) (height i64) (cs str) (bpc i64) (filter str) (smask bool) (obj po/Obj))
 
   ;; Color-space label: a name, or the first name of an array color space.
@@ -920,8 +877,7 @@
   ;; Global cap on XObject entries inspected per page-images call so Form XObject DAGs cannot blow up exponentially.
   (def- max-page-image-visits () -> i64 1000)
 
-  ;; Collects the image XObjects of a resource dictionary, descending into form XObjects (cycle-guarded by object
-  ;; number, at most 8 levels, and bounded by the shared per-page visit budget rem).
+  ;; Collects the image XObjects of a resource dictionary, descending into form XObjects (cycle-guarded by object number, at most 8 levels, and bounded by the shared per-page visit budget rem).
   (def- images-in ((d Doc) (res po/Obj) (prefix str) (seen (list i64)) (depth i64) (acc (list Image)) (rem i64))
     -> (values (list Image) i64)
     (if (or (fx> depth 8) (fx<= rem 0))
@@ -973,9 +929,7 @@
   (def image-decoded ((d Doc) (img Image)) -> (r/Result str str)
     (if (fx> (len (image-filter img)) 0) (r/Err (cat "pdf: image codec " (image-filter img) " is not decoded")) (image-data d img)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Annotations and outlines
-  ;; ---------------------------------------------------------------------------
 
   ;; One annotation: subtype, rectangle, URI of a /URI action ("" when none) and destination page index (-1).
   (struct Annot (subtype str) (rect (vec f64)) (uri str) (dest-page i64))
@@ -1007,8 +961,7 @@
   (def page-annots ((d Doc) (ps (vec Page)) (p Page)) -> (list Annot)
     (page-annots-limit d ps p 100000))
 
-  ;; A page annotation scan: the records, the /Annots entries visited (every kind), the document's resolution memo,
-  ;; and a pointer-keyed lazy O(1) page-number -> page-index lookup state reused across pages of the same document.
+  ;; A page annotation scan: the records, the /Annots entries visited (every kind), the document's resolution memo, and a pointer-keyed lazy O(1) page-number -> page-index lookup state reused across pages of the same document.
   (struct AnnotScan (annots (list Annot)) (used i64) (memo (map i64 po/Obj)) (pidx PageIdx))
 
   ;; The starting scan state of a document (no records, empty memo).
@@ -1062,8 +1015,7 @@
           ((se? (po/dict-name act "S" "") "GoTo") (dest-m d ps pi m (po/dict-get-or-null act "D") 0))
           (t (values -1 pi m))))
 
-  ;; Scans a page's /Annots under budget n: every visited entry is charged, an entry reference already resolved is
-  ;; skipped, and every indirect object resolves at most once per document through the memo carried by prev.
+  ;; Scans a page's /Annots under budget n: every visited entry is charged, an entry reference already resolved is skipped, and every indirect object resolves at most once per document through the memo carried by prev.
   (def page-annots-scan ((d Doc) (ps (vec Page)) (p Page) (n i64) (prev AnnotScan)) -> AnnotScan
     (let ((m (annotscan-memo prev))
           (pi0 (annotscan-pidx prev)))
@@ -1094,15 +1046,13 @@
                                   (cons (make-annot (po/dict-name a "Subtype" "") rc (po/obj-str uri "") dp) acc)))))))
               (_ (scan-loop d ps pi xs (fx+ i 1) stop m1 acc))))))))
 
-  ;; A page link-URI scan: non-empty /URI strings, /Annots entries visited (every kind), the document's resolution memo
-  ;; and the /URI string of every indirect action already read (a shared action dictionary is scanned once).
+  ;; A page link-URI scan: non-empty /URI strings, /Annots entries visited (every kind), the document's resolution memo and the /URI string of every indirect action already read (a shared action dictionary is scanned once).
   (struct LinkUriScan (uris (list str)) (used i64) (memo (map i64 po/Obj)) (amemo (map i64 str)))
 
   ;; The starting link-URI scan state of a document (no URIs, empty memos).
   (def linkuriscan-empty () -> LinkUriScan (make-linkuriscan nil 0 (map) (map)))
 
-  ;; Scans a page's /Annots for non-empty /URI action strings under separate visited-entry (max-visited) and
-  ;; link-record (max-links) budgets; non-URI entries charge visited without spending link budget or resolving /Rect.
+  ;; Scans a page's /Annots for non-empty /URI action strings under separate visited-entry (max-visited) and link-record (max-links) budgets; non-URI entries charge visited without spending link budget or resolving /Rect.
   (def page-link-uris-scan ((d Doc) (p Page) (max-visited i64) (max-links i64) (prev LinkUriScan)) -> LinkUriScan
     (let ((m (linkuriscan-memo prev)) (am (linkuriscan-amemo prev)))
       (if (or (fx<= max-visited 0) (fx<= max-links 0)) (make-linkuriscan nil 0 m am)
@@ -1176,8 +1126,7 @@
   ;; Pending outline traversal item: a node reference and its level.
   (struct OWork (ref po/Obj) (level i64))
 
-  ;; Iterative pre-order walk of the outline tree (siblings via /Next, children via /First); revisits and more
-  ;; than 100000 items stop the walk. Uses lazy O(1) page-index state pi so P-page outlines resolve in O(P + B).
+  ;; Iterative pre-order walk of the outline tree (siblings via /Next, children via /First); revisits and more than 100000 items stop the walk. Uses lazy O(1) page-index state pi so P-page outlines resolve in O(P + B).
   (def- outline-walk ((d Doc) (ps (vec Page)) (pi PageIdx) (ws (list OWork)) (seen (map i64 bool))
                       (acc (list Outline)) (cnt i64)) -> (list Outline)
     (if (or (null ws) (fx> cnt 100000)) (reverse acc)

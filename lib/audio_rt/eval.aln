@@ -26,8 +26,7 @@
   ;; The slab model: each region's elements by region name.
   (type Slab (map str (vec Val)))
 
-  ;; Scheduler state for one invocation: frame inputs by port, block buffers by port (oldest frame first), and
-  ;; each delay line's write cursor (the slot the next `delay_write` fills).
+  ;; Scheduler state for one invocation: frame inputs by port, block buffers by port (oldest frame first), and each delay line's write cursor (the slot the next `delay_write` fills).
   (struct Prims (inputs (list Val)) (blocks (list (list Val))) (cursors (map str i64)))
 
   ;; The result of one invocation: the slab after it and the frame outputs written, by port.
@@ -163,8 +162,7 @@
   ;; The lanes of a vector value.
   (def- lanes-of ((v Val)) -> (list Val) (match v ((VV ls) ls) (_ (error "audio_rt.eval: expected a vector"))))
 
-  ;; An index expression evaluated as in 32-bit words: exact nodes (proven in range) evaluate exactly, and
-  ;; modular nodes wrap their operand first.
+  ;; An index expression evaluated as in 32-bit words: exact nodes (proven in range) evaluate exactly, and modular nodes wrap their operand first.
   (def- ix ((s St) (e ir/IExpr)) -> int
     (match e
       ((ir/IConst c) c)
@@ -174,8 +172,7 @@
       ((ir/IMask k a) (mod (wrap32 (ix s a)) (pow2 k)))
       ((ir/IClamp lo hi a) (clamp (wrap32 (ix s a)) lo hi))))
 
-  ;; The element at index i of region rn, checked against the region's storage (whose length eval-step has
-  ;; checked against the declaration).
+  ;; The element at index i of region rn, checked against the region's storage (whose length eval-step has checked against the declaration).
   (def- elem ((s St) (rn str) (i int)) -> Val
     (let ((v (slab-get (st-slab s) rn)))
       (cond ((null v) (fail (cat "unknown region '" rn "'")))
@@ -373,8 +370,7 @@
           ((fx= p 0) (car bs))
           (t (nth-blocks (cdr bs) (fx- p 1)))))
 
-  ;; The exact sum of integer lanes (an integer horizontal add is the exact sum wrapped to its i32 result, which
-  ;; for i16x8 lanes is the exact sum and for i32x4 lanes equals pairwise wrapping additions).
+  ;; The exact sum of integer lanes (an integer horizontal add is the exact sum wrapped to its i32 result, which for i16x8 lanes is the exact sum and for i32x4 lanes equals pairwise wrapping additions).
   (def- int-sum ((ls (list Val)) (acc int)) -> int (if (null ls) acc (int-sum (cdr ls) (+ acc (int-of (car ls))))))
 
   ;; Lane-wise select.
@@ -474,8 +470,7 @@
         (if (bool-of (ev c s1 ex)) s
           (let ((r (block c s1 body))) (loop-exit c (st-with-env r (cdr (st-env r))) v (fx+ i 1) m ex body))))))
 
-  ;; True when v is a canonical value of element type el: an f32 element holds an f64 equal to an f32 (or a NaN),
-  ;; and integer elements hold exact integers in their signed range.
+  ;; True when v is a canonical value of element type el: an f32 element holds an f64 equal to an f32 (or a NaN), and integer elements hold exact integers in their signed range.
   (def- canonical-p ((el ir/Elem) (v Val)) -> bool
     (match v
       ((VF x) (match el ((ir/EF32) (or (not (f64= x x)) (f64= (fe/f32-round x) x))) ((ir/EF64) t) (_ nil)))
@@ -602,8 +597,7 @@
       ((ir/SStore _ _ _ v) (make-ord w (order-expr w v)))
       ((ir/SOut _ e) (make-ord w (order-expr w e)))))
 
-  ;; A loop of the order walk: when it can repeat, its body and exit test see the body's writes as possible; a
-  ;; counted loop (runs-once) adds the body's must writes afterwards, an early-exit loop only its may writes.
+  ;; A loop of the order walk: when it can repeat, its body and exit test see the body's writes as possible; a counted loop (runs-once) adds the body's must writes afterwards, an early-exit loop only its may writes.
   (def- order-loop ((w Wsets) (body (list ir/Stmt)) (exits (list ir/Expr)) (repeats bool) (runs-once bool)) -> Ord
     (let* ((first (order-stmts w body))
            (may-body (wsets-may (ord-w first)))
@@ -615,8 +609,7 @@
             ((not (equal e "")) (make-ord w e))
             (t (make-ord (make-wsets (if runs-once (wsets-must (ord-w first)) (wsets-must w)) (union may-body (wsets-may w))) "")))))
 
-  ;; Why the frame inputs or block buffers do not fit the step, or "": a frame step gets one input per declared
-  ;; port, and a block step one buffer of exactly B frames per declared port.
+  ;; Why the frame inputs or block buffers do not fit the step, or "": a frame step gets one input per declared port, and a block step one buffer of exactly B frames per declared port.
   (def- shape-error ((st ir/Step) (p Prims)) -> str
     (match (ir/step-kind st)
       ((ir/SKFrame) (if (fx>= (len (prims-inputs p)) (ir/step-ins st)) "" "fewer frame inputs than the step's ports"))

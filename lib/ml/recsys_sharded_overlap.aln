@@ -61,9 +61,7 @@
     (steps i64)
     (overlapped bool))
 
-  ;; ---------------------------------------------------------------------------
   ;; Config & Schedule Projection
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds an OverlapExecCfg from a ShardedDlrmCfg and overlap/wire options.
   (def overlap-exec-cfg-from-dlrm ((dlrm-cfg rs4/ShardedDlrmCfg) (wire-prec sym)
@@ -135,9 +133,7 @@
              "overlap-exec: schedule dense param count disagrees with live ShardedDlrm")
             (t ""))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Runtime Lifecycle & Execution
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates the 2-stream schedule first (fail-closed) and initializes the sharded DLRM executor.
   (def overlap-exec-init! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
@@ -318,9 +314,7 @@
     (let ((tr (xa-try (lambda () (rs4/sharded-dlrm-free! (overlapexec-dlrm ex))))))
       (if (eq (at tr 0) 'ok) (cons 'ok t) (cons 'err (str (at tr 1))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Independent Pure FP64 CPU Forward Reference (matches ShardedDlrmCfg seeding)
-  ;; ---------------------------------------------------------------------------
 
   ;; Deterministic hash -> [-scale, scale] matching ShardedDlrm seeding.
   (def- ref-hash-f64 ((key i64) (scale f64)) -> f64
@@ -459,9 +453,7 @@
   (def dlrm-cpu-fp64-fwd-loss ((cfg rs4/ShardedDlrmCfg)) -> f64
     (ref-samples-loop cfg 0 (rs4/shardeddlrmcfg-b-global cfg) 0.0))
 
-  ;; ---------------------------------------------------------------------------
   ;; Independent Pure FP64 CPU Forward + 1-Step Backward + Coupled Adam Reference
-  ;; ---------------------------------------------------------------------------
 
   ;; One FP64 Linear layer state with weights, biases, and gradient accumulators.
   (struct RefLin

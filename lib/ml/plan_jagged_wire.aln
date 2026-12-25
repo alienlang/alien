@@ -39,9 +39,7 @@
           jagged-hstu-o-res-n-inputs jagged-hstu-o-res-plan-lines
           jagged-hstu-fwd-opts jagged-hstu-bwd-opts)
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared pure helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Parses and statically verifies a GPU-IR kernel AST, returning (ok . unchecked GirKernel) or (err . msg).
   (def jagged-wired-gir ((ast any)) -> (pair sym any)
@@ -91,8 +89,7 @@
            (cat "sequence length " (str (fx- e a)) " at batch " (str i) " exceeds max-seq-len " (str max-seq-len)))
           (t (check-offs-loop offs (fx+ i 1) b-cnt total-l max-seq-len e))))))
 
-  ;; Pure host-side CSR offsets validator: checks length B+1, offsets[0]==0, monotonic,
-  ;; offsets[B]==total-l, and optional max sequence length <= max-seq-len (pass 0 to skip max check).
+  ;; Pure host-side CSR offsets validator: checks length B+1, offsets[0]==0, monotonic, offsets[B]==total-l, and optional max sequence length <= max-seq-len (pass 0 to skip max check).
   (def jagged-offsets-error ((offs i64-vec) (b-cnt i64) (total-l i64) (max-seq-len i64)) -> str
     (cond
       ((fx< b-cnt 1) "b-cnt must be >= 1")
@@ -157,9 +154,7 @@
       ((fx< max-seq-len 0) "max-seq-len must be >= 0")
       (t (check-lens-loop lens 0 0 total-l max-seq-len))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Jagged-Dense BMM + Broadcast Add Compiled Plan
-  ;; ---------------------------------------------------------------------------
 
   ;; Static shape/dtype specification for a compiled jagged_dense_bmm_broadcast_add plan.
   (struct JaggedDenseBmmCfg
@@ -206,8 +201,7 @@
   (def jagged-dense-bmm-out-shape ((cfg JaggedDenseBmmCfg)) -> (list i64)
     (list (jaggeddensebmmcfg-total-l cfg) (jaggeddensebmmcfg-n-dim cfg)))
 
-  ;; Builds PLAN_CREATE op lines for jagged_dense_bmm_broadcast_add using loaded kernel kid.
-  ;; Output lands in register r:0. When total-l == 0, emits only ALLOC <dt> 0.
+  ;; Builds PLAN_CREATE op lines for jagged_dense_bmm_broadcast_add using loaded kernel kid. Output lands in register r:0. When total-l == 0, emits only ALLOC <dt> 0.
   (def jagged-dense-bmm-plan-lines ((cfg JaggedDenseBmmCfg) (kid i64)) -> (list str)
     (let* ((dt (jaggeddensebmmcfg-dt cfg))
            (ds (str dt))
@@ -233,9 +227,7 @@
                            (cat "s:i32:" (if hb "1" "0")))))
           (list alloc-line (fmt-klaunch kid g bx args))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Jagged-Jagged BMM Reduce-Sum Compiled Plan
-  ;; ---------------------------------------------------------------------------
 
   ;; Static shape/dtype specification for a compiled jagged_jagged_bmm_reduce_sum plan.
   (struct JaggedJaggedBmmCfg
@@ -277,8 +269,7 @@
   (def jagged-jagged-bmm-out-shape ((cfg JaggedJaggedBmmCfg)) -> (list i64)
     (list (jaggedjaggedbmmcfg-b-cnt cfg) (jaggedjaggedbmmcfg-d1-dim cfg) (jaggedjaggedbmmcfg-d2-dim cfg)))
 
-  ;; Builds PLAN_CREATE op lines for jagged_jagged_bmm_reduce_sum using loaded kernel kid.
-  ;; Inputs: p:0 = a [total_l, d1], p:1 = b [total_l, d2], p:2 = offsets [b+1]. Output lands in r:0.
+  ;; Builds PLAN_CREATE op lines for jagged_jagged_bmm_reduce_sum using loaded kernel kid. Inputs: p:0 = a [total_l, d1], p:1 = b [total_l, d2], p:2 = offsets [b+1]. Output lands in r:0.
   (def jagged-jagged-bmm-plan-lines ((cfg JaggedJaggedBmmCfg) (kid i64)) -> (list str)
     (let* ((dt (jaggedjaggedbmmcfg-dt cfg))
            (ds (str dt))
@@ -298,9 +289,7 @@
                        (cat "s:i64:" (str d1)) (cat "s:i64:" (str d2)))))
       (list alloc-line (fmt-klaunch kid g bx args))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Compiled Multi-Layer Jagged HSTU Stack (Pure Specs & Helpers)
-  ;; ---------------------------------------------------------------------------
 
   ;; Configuration for a CUDA-Graph-captured multi-layer Jagged HSTU stack (f32 or bf16, D in {64, 128}).
   (struct JaggedHstuCfg
@@ -408,8 +397,7 @@
   (def jagged-hstu-o-res-n-inputs ((cfg JaggedHstuCfg)) -> i64
     (if (jaggedhstucfg-has-o-bias cfg) 4 3))
 
-  ;; Builds the 1-op LT_GEMM_ACC plan line: x_next = x_res + gated @ w_o^T [+ b_o].
-  ;; Inputs: p:0 = gated, p:1 = w_o [D_model, D_model], p:2 = x_res, optional p:3 = b_o [D_model].
+  ;; Builds the 1-op LT_GEMM_ACC plan line: x_next = x_res + gated @ w_o^T [+ b_o]. Inputs: p:0 = gated, p:1 = w_o [D_model, D_model], p:2 = x_res, optional p:3 = b_o [D_model].
   (def jagged-hstu-o-res-plan-lines ((cfg JaggedHstuCfg)) -> (list str)
     (let* ((tl (str (jaggedhstucfg-total-l cfg)))
            (dm (str (jagged-hstu-d-model cfg)))

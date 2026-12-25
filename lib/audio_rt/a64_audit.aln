@@ -141,8 +141,7 @@
   (def- find-want-ro ((ws (list oe/ObjSym)) (nm str)) -> (? oe/ObjSym)
     (cond ((null ws) nil) ((equal (oe/objsym-name (car ws)) nm) (car ws)) (t (find-want-ro (cdr ws) nm))))
 
-  ;; Audit `.rodata`/`__TEXT,__const` bytes, alignment, and local constant-table symbols against `rt/ro-pack-runtime-tables`.
-  ;; Returns `(pair ro-sym-size-map (pair ro-sym-idx-map errs))`.
+  ;; Audit `.rodata`/`__TEXT,__const` bytes, alignment, and local constant-table symbols against `rt/ro-pack-runtime-tables`. Returns `(pair ro-sym-size-map (pair ro-sym-idx-map errs))`.
   (def- audit-rodata ((p sc/Program) (obj od/DecObj) (is-elf bool))
       -> (pair (map str i64) (pair (map i64 str) (list str)))
     (let* ((rp (rt/ro-pack-runtime-tables p))
@@ -177,8 +176,7 @@
                                         (cons (cat "a64_audit: non-rodata symbol collides with .rodata symbol name: " nm) errs))
               (check-ro-name-collisions (cdr syms) ro-sec is-elf ro-syms errs)))))))
 
-  ;; Check every decoded `.rodata` symbol is local, matches certified offset/size, and satisfies guaranteed alignment.
-  ;; Returns `(pair ro-sym-size-map (pair ro-sym-idx-map errs))`.
+  ;; Check every decoded `.rodata` symbol is local, matches certified offset/size, and satisfies guaranteed alignment. Returns `(pair ro-sym-size-map (pair ro-sym-idx-map errs))`.
   (def- audit-ro-syms ((p sc/Program) (syms (list od/DecSym)) (ro-sec str) (is-elf bool) (sec-al i64)
                        (want (list oe/ObjSym)) (seen (map str i64)) (ro-idx (map i64 str)) (errs (list str)))
       -> (pair (map str i64) (pair (map i64 str) (list str)))
@@ -242,8 +240,7 @@
              (h1 (if (or (fx= i 0) (fx> v hi)) v hi)))
         (scan-ro-i32-range bs off cnt (fx+ i 1) l1 h1))))
 
-  ;; Derive certified non-negative `[min, max]` ranges directly from the audited object's `.rodata` bytes
-  ;; strictly for `KConst` `EI32` `Lconst_<name>` symbols (never `EI16`; missing/truncated/negative omitted).
+  ;; Derive certified non-negative `[min, max]` ranges directly from the audited object's `.rodata` bytes strictly for `KConst` `EI32` `Lconst_<name>` symbols (never `EI16`; missing/truncated/negative omitted).
   (def decode-ro-i32-ranges ((p sc/Program) (syms (list od/DecSym)) (ro-sec str) (is-elf bool)
                              (got-bs str) (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
     (if (null syms) acc
@@ -409,8 +406,7 @@
 
   ;; ---- Exact Getter Constant-Return Verification ----
 
-  ;; Evaluate a pure getter body (`movz`/`movk` into `r0` with strictly ascending `hw` followed by `ret x30`),
-  ;; rejecting 61-bit fixnum wraparound when `hw == 3` and `imm16 >= 4096`. Returns `(pair ok val)`.
+  ;; Evaluate a pure getter body (`movz`/`movk` into `r0` with strictly ascending `hw` followed by `ret x30`), rejecting 61-bit fixnum wraparound when `hw == 3` and `imm16 >= 4096`. Returns `(pair ok val)`.
   (def- eval-getter-insns ((v (vec dec/A64Insn)) (i i64) (n i64) (is-u64 bool) (last-hw i64) (acc i64))
       -> (pair bool i64)
     (if (fx>= i n) (cons nil 0)

@@ -16,9 +16,7 @@
           mp-shm-cap-ok mp-expiry-clamp
           mp-reuse-ops-ok mp-pingpong-save)
 
-  ;; ---------------------------------------------------------------------------
   ;; Liveness interval disjointness and slot reuse safety
-  ;; ---------------------------------------------------------------------------
 
   ;; Return 1 iff two closed live intervals [a0, a1] and [b0, b1] are strictly disjoint.
   (def mp-disjoint-p ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> i64
@@ -57,9 +55,7 @@
     (ensures (and (= result 0) (> batch-len (+ alloc-i 1))))
     (if (= batch-len (+ alloc-i 1)) 1 0))
 
-  ;; ---------------------------------------------------------------------------
   ;; Layout compatibility, unified dtype widths, and checked buffer footprints
-  ;; ---------------------------------------------------------------------------
 
   ;; Return 1 iff source and target layouts have positive equal extents and compatible dtype tags (0 = opaque, 1..7 concrete).
   (def mp-layout-match ((src-dt i64) (src-n i64) (dst-dt i64) (dst-n i64)) -> i64
@@ -95,9 +91,7 @@
       ((= elem-bytes 4) (* numel 4))
       (t (* numel 8))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Physical slot monotonicity, VRAM peak accounting, and wire safety
-  ;; ---------------------------------------------------------------------------
 
   ;; Advance physical register counter next by 0 on slot reuse or 1 on fresh allocation, preserving next' <= op-idx + 1.
   (def mp-phys-cnt-ok ((next i64) (op-idx i64) (reused i64)) -> i64

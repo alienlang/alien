@@ -28,9 +28,7 @@
   (import json_scan :as scan)
   (import common_util :as _cu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Object model
-  ;; ---------------------------------------------------------------------------
 
   ;; One PDF object. PName holds the decoded name bytes without the slash; PStr holds decoded string bytes; PDict
   ;; keeps keys in file order (lookups take the first occurrence, as pypdf does); PStream holds the dictionary and
@@ -56,20 +54,16 @@
   (struct Limits (max-objects i64) (max-depth i64) (max-stream i64) (max-xref i64) (max-pages i64) (max-output i64)
                  (max-total i64) (max-ops i64))
 
-  ;; Defaults: 4M objects, 64 levels, 32 MiB per stream, 1M xref entries, 100k pages, 64 MiB output, 256 MiB total
-  ;; decoded bytes and 20M operators per content stream.
+  ;; Defaults: 4M objects, 64 levels, 32 MiB per stream, 1M xref entries, 100k pages, 64 MiB output, 256 MiB total decoded bytes and 20M operators per content stream.
   (def default-limits () -> Limits
     (make-limits 4000000 64 33554432 1000000 100000 67108864 268435456 20000000))
 
   ;; True for an internal parse failure.
   (def err? ((o Obj)) -> bool (match o ((PErr _) t) (_ nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Character classes (ISO 32000-1 7.2.2)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Byte classes indexed by byte value: w (whitespace: NUL, HT, LF, FF, CR, SP), d (delimiter: ( ) < > [ ] { } / %) and
-  ;; r (regular).
+  ;; Byte classes indexed by byte value: w (whitespace: NUL, HT, LF, FF, CR, SP), d (delimiter: ( ) < > [ ] { } / %) and r (regular).
   (def- classes () -> str "wrrrrrrrrwwrwwrrrrrrrrrrrrrrrrrrwrrrrdrrddrrrrrdrrrrrrrrrrrrdrdrrrrrrrrrrrrrrrrrrrrrrrrrrrrdrdrrrrrrrrrrrrrrrrrrrrrrrrrrrrrdrdrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr")
 
   ;; PDF whitespace: NUL, HT, LF, FF, CR and SP.
@@ -97,8 +91,7 @@
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
       (if (fx< i 0) 0 (skip-cls s i lim-n (classes)))))
 
-  ;; Loop of skip-ws with 1-byte fast path and strictly bounded 8-byte u64 SWAR for PDF whitespace runs
-  ;; (NUL, HT, LF, FF, CR, SP) + comment delegation; strictly self-tail-recursive (O(1) Wasm32 stack).
+  ;; Loop of skip-ws with 1-byte fast path and strictly bounded 8-byte u64 SWAR for PDF whitespace runs (NUL, HT, LF, FF, CR, SP) + comment delegation; strictly self-tail-recursive (O(1) Wasm32 stack).
   (def- skip-cls ((s str) (i i64) (n i64) (cls str)) -> i64
     (if (fx>= i n)
       n
@@ -128,8 +121,7 @@
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
       (if (fx< i 0) 0 (scan-cls s i lim-n (classes)))))
 
-  ;; Loop of scan-regular using strictly bounded 8-byte u64 SWAR over guaranteed-regular ASCII [A-Za-z0-9:;._-]
-  ;; with exact 256-byte class-table fallback at any other byte (O(1) stack under --wasm-no-tail-call).
+  ;; Loop of scan-regular using strictly bounded 8-byte u64 SWAR over guaranteed-regular ASCII [A-Za-z0-9:;._-] with exact 256-byte class-table fallback at any other byte (O(1) stack under --wasm-no-tail-call).
   (def- scan-cls ((s str) (i i64) (n i64) (cls str)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
@@ -153,17 +145,14 @@
           ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
           (t -1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Numbers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when the token [i, j) starts like a PDF number (sign, digit or point); false when out of bounds.
   (def number-token ((s str) (i i64) (j i64)) -> bool
     (and (fx>= i 0) (fx< i j) (fx<= j (len s))
          (let ((c (byte s i))) (or (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46)))))
 
-  ;; Single-pass parser for a number body [i, j) after an optional sign: validates digits/dots and accumulates integer
-  ;; value (saturated at 10^18 - 1) and decimal scale simultaneously (zero extra passes, zero multi-value closures).
+  ;; Single-pass parser for a number body [i, j) after an optional sign: validates digits/dots and accumulates integer value (saturated at 10^18 - 1) and decimal scale simultaneously (zero extra passes, zero multi-value closures).
   (def- parse-num-loop ((s str) (k i64) (i i64) (j i64) (neg bool) (short bool) (digits i64) (dots i64)
                         (val i64) (scale i64)) -> Obj
     (if (fx>= i j)
@@ -188,16 +177,14 @@
              (parse-num-loop s k (fx+ i 1) j neg nil digits (fx+ dots 1) val scale)))
           (t (if (fx= dots 0) (PInt 0) (PReal 0.0)))))))
 
-  ;; Parses a number token [i, j): PInt for integers, PReal for decimals. A malformed or out-of-bounds token (several
-  ;; signs or points, no digits) yields 0, as pypdf does, rather than an error.
+  ;; Parses a number token [i, j): PInt for integers, PReal for decimals. A malformed or out-of-bounds token (several signs or points, no digits) yields 0, as pypdf does, rather than an error.
   (def parse-number ((s str) (i i64) (j i64)) -> Obj
     (if (or (fx< i 0) (fx>= i j) (fx> j (len s)))
       (PInt 0)
       (let* ((c (byte s i)) (neg (fx= c 45)) (k (if (or (fx= c 43) (fx= c 45)) (fx+ i 1) i)))
         (parse-num-loop s k k j neg (fx<= (fx- j k) 15) 0 0 0 0))))
 
-  ;; Scans a validated long decimal token s[i, j) (exact 1 dot, >= 1 digit) into up to 24 significant digits in sb,
-  ;; returning (values sig-str sig-count exp10) where the value is 0.<sig> * 10^exp10 (exp10 clamped to [-400, 400]).
+  ;; Scans a validated long decimal token s[i, j) (exact 1 dot, >= 1 digit) into up to 24 significant digits in sb, returning (values sig-str sig-count exp10) where the value is 0.<sig> * 10^exp10 (exp10 clamped to [-400, 400]).
   (def- long-real-scan ((s str) (i i64) (j i64) (dot bool) (sig i64) (exp i64) (sb !strbuf)) -> (values str i64 i64)
     (if (fx>= i j)
       (values (strbuf-to-str sb) sig exp)
@@ -226,9 +213,7 @@
                     (cat ds ".0e" (str e10))
                     (cat (sub ds 0 1) "." (sub ds 1 sig) "e" (str e10)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Names and strings
-  ;; ---------------------------------------------------------------------------
 
   ;; Decodes #XX escapes in a name body; an invalid escape keeps the '#' literally.
   (def- name-decode ((s str) (i i64) (j i64) (sb !strbuf)) -> str
@@ -267,8 +252,7 @@
       (t (let ((c (byte s i)))
            (if (or (fx= c 92) (fx= c 40) (fx= c 41) (fx= c 13)) i (lit-plain-end s (fx+ i 1) n))))))
 
-  ;; Slow literal-string path: balanced parentheses, escapes, and CR / CRLF end-of-line normalized to LF.
-  ;; Bulk-copies plain runs via 8-byte SWAR lit-plain-end + strbuf-push-slice!; strictly self-tail-recursive (O(1) stack).
+  ;; Slow literal-string path: balanced parentheses, escapes, and CR / CRLF end-of-line normalized to LF. Bulk-copies plain runs via 8-byte SWAR lit-plain-end + strbuf-push-slice!; strictly self-tail-recursive (O(1) stack).
   (def- lit-slow ((s str) (i0 i64) (n i64) (depth i64) (sb !strbuf)) -> (values Obj i64)
     (let ((i (lit-plain-end s i0 n)))
       (cond
@@ -299,8 +283,7 @@
                              (strbuf-push-byte! sb 10)))
              (else (lit-slow s (fx+ i 1) n depth (strbuf-push-byte! sb c)))))))))
 
-  ;; Parses a literal string whose body starts at i (just after the opening parenthesis). The common case, no
-  ;; backslash, nested parenthesis or CR before the closing parenthesis, is a single substring copy.
+  ;; Parses a literal string whose body starts at i (just after the opening parenthesis). The common case, no backslash, nested parenthesis or CR before the closing parenthesis, is a single substring copy.
   (def parse-literal-at ((s str) (i i64) (n i64)) -> (values Obj i64)
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
       (if (or (fx< i 0) (fx>= i lim-n))
@@ -322,8 +305,7 @@
           ((fx< hi 0) (hex-loop s (fx+ i 1) n v sb))
           (t (hex-loop s (fx+ i 1) n -1 (strbuf-push-byte! sb (fx+ (fx* hi 16) v))))))))
 
-  ;; Parses a hex string whose body starts at i (just after '<'). The buffer is presized from a '>' found within the
-  ;; next 256 bytes only, so a parse that fails at its first bad digit never searches the rest of the input.
+  ;; Parses a hex string whose body starts at i (just after '<'). The buffer is presized from a '>' found within the next 256 bytes only, so a parse that fails at its first bad digit never searches the rest of the input.
   (def parse-hex-at ((s str) (i i64) (n i64)) -> (values Obj i64)
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
       (if (or (fx< i 0) (fx>= i lim-n))
@@ -331,9 +313,7 @@
         (let ((close (bytes-find-byte-in s i (if (fx< (fx- lim-n i) 256) lim-n (fx+ i 256)) 62)))
           (hex-loop s i lim-n -1 (strbuf-new (if (fx> close i) (fx+ (fxshr (fx- close i) 1) 1) 128)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Values
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads an unsigned integer token of at most 10 digits at i (after whitespace); returns its value and end, or -1.
   (def- uint-at ((s str) (i i64) (n i64)) -> (values i64 i64)
@@ -459,8 +439,7 @@
                    (parse-val-loop s q n depth max-d (fx- rem 1) (cons (PFDictVal (obj-name k) acc) (cdr st)) 0 val allow-ref)))))
            ((PFDictVal _ _) (values (PErr "pdf: internal parser state") p)))))))
 
-  ;; Parses one object at i: nested containers are bounded by depth and element caps. Returns PErr on malformed input.
-  ;; Scalars take the direct path; containers use O(1)-stack explicit frames.
+  ;; Parses one object at i: nested containers are bounded by depth and element caps. Returns PErr on malformed input. Scalars take the direct path; containers use O(1)-stack explicit frames.
   (def parse-value ((s str) (i i64) (n i64) (depth i64) (lim Limits)) -> (values Obj i64)
     (parse-value-mode s i n depth lim t))
 
@@ -496,9 +475,7 @@
   ;; Shortens a token for an error message.
   (def- clip ((w str)) -> str (if (fx> (len w) 32) (cat (sub w 0 32) "...") w))
 
-  ;; ---------------------------------------------------------------------------
   ;; Accessors (total: wrong kinds yield the fallback)
-  ;; ---------------------------------------------------------------------------
 
   ;; First value for key in an association list, or nil.
   (def- kv-find ((kv (list (pair str Obj))) (key str)) -> (? Obj)
@@ -573,9 +550,7 @@
           ((equal (car (car kv)) key) (kv-del-loop (cdr kv) key acc))
           (t (kv-del-loop (cdr kv) key (cons (car kv) acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Serializer
-  ;; ---------------------------------------------------------------------------
 
   ;; Appends up to 4 fractional decimal digits of fp (1..9999) without trailing zeros.
   (def- push-frac! ((sb !strbuf) (fp i64) (div i64)) -> !strbuf
@@ -615,8 +590,7 @@
   ;; The escaped form of a name, including the leading slash.
   (def escape-name ((s str)) -> str (strbuf-to-str (name-into (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 47) s 0)))
 
-  ;; End of the run of bytes at or after i that need no escape (anything >= 32 except '(', ')', '\\'; bytes 128..255
-  ;; stay plain). Uses strictly bounded 8-byte u64 SWAR (borrow/carry-free across all 256 byte values; O(1) stack).
+  ;; End of the run of bytes at or after i that need no escape (anything >= 32 except '(', ')', '\\'; bytes 128..255 stay plain). Uses strictly bounded 8-byte u64 SWAR (borrow/carry-free across all 256 byte values; O(1) stack).
   (def- plain-end ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
@@ -629,8 +603,7 @@
        (plain-end s (fx+ i 1) n))
       (t i)))
 
-  ;; Writes one byte that needs an escape: parentheses and backslash with a backslash, CR/LF/TAB/BS/FF as letter
-  ;; escapes, other control bytes as three-digit octal.
+  ;; Writes one byte that needs an escape: parentheses and backslash with a backslash, CR/LF/TAB/BS/FF as letter escapes, other control bytes as three-digit octal.
   (def- esc-byte ((sb !strbuf) (b i64)) -> !strbuf
     (case b
       ((40 41 92) (strbuf-push-byte! (strbuf-push-byte! sb 92) b))
@@ -649,8 +622,7 @@
             ((fx> j i) (lit-into (strbuf-push-slice! sb s i j) s j))
             (t (lit-into (esc-byte sb (byte s i)) s (fx+ i 1))))))
 
-  ;; Bytes escape-literal writes for byte b: 1 for bytes that need no escape, 2 for letter and backslash escapes, 4 for
-  ;; octal ones (the cases of plain-end and esc-byte).
+  ;; Bytes escape-literal writes for byte b: 1 for bytes that need no escape, 2 for letter and backslash escapes, 4 for octal ones (the cases of plain-end and esc-byte).
   (def literal-byte-len ((b i64)) -> i64
     (cond ((or (fx= b 40) (fx= b 41) (fx= b 92) (fx= b 10) (fx= b 13) (fx= b 9) (fx= b 8) (fx= b 12)) 2)
           ((fx< b 32) 4)
@@ -726,8 +698,7 @@
              ((POp v) (ser-loop (strbuf-push-str! sb v) rest))
              ((PErr _) (ser-loop (strbuf-push-str! sb "null") rest))))))))
 
-  ;; Appends the serialized form of an object in O(1) call stack. Streams write their dictionary with /Length set to
-  ;; the raw byte count, then the data framed by "stream\n" and "\nendstream".
+  ;; Appends the serialized form of an object in O(1) call stack. Streams write their dictionary with /Length set to the raw byte count, then the data framed by "stream\n" and "\nendstream".
   (def serialize-into ((sb !strbuf) (o Obj)) -> !strbuf
     (ser-loop sb (list (SObj o))))
 

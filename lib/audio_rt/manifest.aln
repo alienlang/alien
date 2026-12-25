@@ -364,8 +364,7 @@
   (def- contains-p ((hay str) (needle str)) -> bool
     (fx>= (string-find hay needle 0) 0))
 
-  ;; Verify that an ArtBundle's recorded hashes match its artifact bytes and are bound to the exact matching
-  ;; artifact keys and filenames in its manifest.
+  ;; Verify that an ArtBundle's recorded hashes match its artifact bytes and are bound to the exact matching artifact keys and filenames in its manifest.
   (def verify-bundle ((b ArtBundle)) -> bool
     (let ((stem (ArtBundle-stem b)))
       (verify-artifacts (ArtBundle-manifest b)
@@ -444,8 +443,7 @@
                          ", \"log_to_phys\": " (json-ints (sc/bankspec-log-to-phys b) t "") " }")))
         (json-banks (cdr bs) nil (cat acc (if first "" ", ") entry)))))
 
-  ;; Ordered bus descriptor declared in `adsp-wasm32-bundle-v1` manifests (sections 5.6 and 8.5).
-  ;; Input kinds: "audio", "capture", "validity" (width 1); output kind: "audio".
+  ;; Ordered bus descriptor declared in `adsp-wasm32-bundle-v1` manifests (sections 5.6 and 8.5). Input kinds: "audio", "capture", "validity" (width 1); output kind: "audio".
   (struct BusSpec (kind str) (width i64))
 
   ;; Default single-bus descriptor list when no explicit bus layout is supplied.
@@ -526,8 +524,7 @@
               (list "wasm_shared" (cat stem ".shared.wasm") s-sha)
               (list "certificate" (cat stem ".cert.lean") c-sha)))))
 
-  ;; Validate `p` (must be unfused), explicit bus descriptors, and `model-text`, emit and audit both unshared
-  ;; and shared wasm32 binaries plus standalone Lean 4 certificate, and package with a deterministic manifest.
+  ;; Validate `p` (must be unfused), explicit bus descriptors, and `model-text`, emit and audit both unshared and shared wasm32 binaries plus standalone Lean 4 certificate, and package with a deterministic manifest.
   (def build-wasm-bundle-buses ((p sc/Program) (model-text str)
                                 (in-buses (list BusSpec)) (out-buses (list BusSpec)))
       -> (res/Result WasmBundle str)
@@ -563,8 +560,7 @@
                               (m-txt (render-wasm-manifest p wml stem in-buses out-buses u-sha s-sha c-sha)))
                          (res/Ok (make-WasmBundle pfx stem bu bs full-cert m-txt u-sha s-sha c-sha))))))))))))))))
 
-  ;; Validate `p` (must be unfused) and `model-text`, emit and audit both unshared and shared wasm32 binaries
-  ;; with default single-bus descriptors derived from `channels_in`/`channels_out`.
+  ;; Validate `p` (must be unfused) and `model-text`, emit and audit both unshared and shared wasm32 binaries with default single-bus descriptors derived from `channels_in`/`channels_out`.
   (def build-wasm-bundle ((p sc/Program) (model-text str)) -> (res/Result WasmBundle str)
     (let ((k (sc/program-kernel p)))
       (build-wasm-bundle-buses p model-text
@@ -616,8 +612,7 @@
   ;; Return the SHA-256 hex digest of the standalone Lean 4 certificate.
   (def abundle-cert-sha ((b A64Bundle)) -> str (A64Bundle-cert-sha b))
 
-  ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects
-  ;; (Android ELF64 + macOS/iOS/iOS-Sim Mach-O with optional per-platform `minos` overrides), header, and Lean 4 cert.
+  ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects (Android ELF64 + macOS/iOS/iOS-Sim Mach-O with optional per-platform `minos` overrides), header, and Lean 4 cert.
   (def build-a64-bundle-minos ((p sc/Program) (model-text str)
                                (minos-mac (? i64)) (minos-ios (? i64)) (minos-sim (? i64))) -> (res/Result A64Bundle str)
     (let* ((k (sc/program-kernel p))
@@ -654,8 +649,7 @@
                          ((not (null as)) (res/Err (cat "a64_audit (iossim) failed: " (car as))))
                          (t (finish-a64-bundle p model-text b-elf b-mac b-ios b-sim))))))))))))))))
 
-  ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects
-  ;; using freestanding Mach-O deployment-target defaults (`macOS 11.0`, `iOS 12.0`, `iOS-Sim 14.0`).
+  ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects using freestanding Mach-O deployment-target defaults (`macOS 11.0`, `iOS 12.0`, `iOS-Sim 14.0`).
   (def build-a64-bundle ((p sc/Program) (model-text str)) -> (res/Result A64Bundle str)
     (build-a64-bundle-minos p model-text nil nil nil))
 
@@ -757,16 +751,14 @@
               (list "header" (cat stem ".h") (X64Bundle-header b) (X64Bundle-header-sha b))
               (list "certificate" (cat stem ".cert.lean") (X64Bundle-cert b) (X64Bundle-cert-sha b))))))
 
-  ;; Validate `p` (must be fused) and `model-text`, emit and fail-closed audit the direct x86-64 AVX2/FMA ELF64
-  ;; object via `audio_rt.emit_x64` + `audio_rt.x64_audit`, header, and standalone Lean 4 certificate with SHA-256.
+  ;; Validate `p` (must be fused) and `model-text`, emit and fail-closed audit the direct x86-64 AVX2/FMA ELF64 object via `audio_rt.emit_x64` + `audio_rt.x64_audit`, header, and standalone Lean 4 certificate with SHA-256.
   (def build-x64-bundle ((p sc/Program) (model-text str)) -> (res/Result X64Bundle str)
     (build-x64-one-bundle p model-text nil))
 
   ;; Verify that an `X64Bundle`'s recorded hashes match all 3 artifact byte payloads and manifest entries.
   (def verify-x64-bundle ((b X64Bundle)) -> bool (verify-x64-one b "elf_x64" ".x86_64.o"))
 
-  ;; Validate `p` (must be fused) and `model-text`, emit and fail-closed audit the Win64 COFF object via
-  ;; `audio_rt.emit_x64/emit-x64-coff` + `audio_rt.x64_audit/audit-x64-coff`, header, and Lean 4 certificate.
+  ;; Validate `p` (must be fused) and `model-text`, emit and fail-closed audit the Win64 COFF object via `audio_rt.emit_x64/emit-x64-coff` + `audio_rt.x64_audit/audit-x64-coff`, header, and Lean 4 certificate.
   (def build-x64-coff-bundle ((p sc/Program) (model-text str)) -> (res/Result X64Bundle str)
     (build-x64-one-bundle p model-text t))
 

@@ -39,9 +39,7 @@
     (alpha f64)
     (target-suffixes (list str)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates LoraConfig rank and alpha hyperparameters.
   (def- validate-lora-cfg ((cfg LoraConfig)) -> bool
@@ -67,8 +65,7 @@
   (def lora-target-key-p ((k str) (lora-cfg LoraConfig)) -> bool
     (matches-any-suffix-p k (loraconfig-target-suffixes lora-cfg)))
 
-  ;; Returns t iff w is a 2D weight with positive dimensions (a zero-size target needs
-  ;; no adapters, and d0 > 0 keeps the 1/sqrt(d0) init scale finite).
+  ;; Returns t iff w is a 2D weight with positive dimensions (a zero-size target needs no adapters, and d0 > 0 keeps the 1/sqrt(d0) init scale finite).
   (def- adaptable-weight-p ((w ten/Tensor)) -> bool
     (and (fx= (ten/tensor-rank w) 2)
          (let ((sh (ten/tensor-shape w))) (and (fx> (car sh) 0) (fx> (cadr sh) 0)))))
@@ -236,9 +233,7 @@
         (apply-or-merge-loop (cdr ks) base-params adapters lora-cfg scale scale-f32 scale-t-f32 materialize-p
                              (put acc k out-w)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public LoRA API
-  ;; ---------------------------------------------------------------------------
 
   ;; Creates trainable LoRA adapter map (<key>.lora_A Gaussian [d0, r], <key>.lora_B exact zeros [r, d1]).
   (def lora-init-adapters ((base-params (map str ten/Tensor)) (lora-cfg LoraConfig) (seed any))
@@ -249,8 +244,7 @@
            ((acc (!map str ten/Tensor)) (make-map)))
       (init-adapters-loop sorted-ks base-params lora-cfg key 0 acc)))
 
-  ;; Returns lazy effective parameter map where targeted weights equal W + (alpha / r) * (lora_A @ lora_B);
-  ;; matmuls consuming them use the low-rank activation projection instead of the dense delta.
+  ;; Returns lazy effective parameter map where targeted weights equal W + (alpha / r) * (lora_A @ lora_B); matmuls consuming them use the low-rank activation projection instead of the dense delta.
   (def lora-apply-params ((base-params (map str ten/Tensor))
                           (adapters (map str ten/Tensor))
                           (lora-cfg LoraConfig)) -> (map str ten/Tensor)
@@ -280,12 +274,9 @@
   (def lora-base-param-count ((base-params (map str ten/Tensor))) -> i64
     (ag/tree-count-params base-params))
 
-  ;; ---------------------------------------------------------------------------
   ;; HF PEFT interop (pure key swap; no transposes are needed)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Converts PEFT <module>.lora_A.weight (r, in) / <module>.lora_B.weight (out, r) entries
-  ;; into this module's <module>.weight.lora_A (out, r) / .lora_B (r, in) pairs, accumulating.
+  ;; Converts PEFT <module>.lora_A.weight (r, in) / <module>.lora_B.weight (out, r) entries into this module's <module>.weight.lora_A (out, r) / .lora_B (r, in) pairs, accumulating.
   ;; @opt-hot
   (def- from-peft-loop ((ks (list str)) (peft (map str ten/Tensor)) (acc (!map str ten/Tensor))) -> (!map str ten/Tensor)
     (if (null ks)
@@ -336,7 +327,6 @@
                (to-peft-loop (cdr ks) adapters acc))))
           (t (to-peft-loop (cdr ks) adapters acc))))))
 
-  ;; Converts adapters for HF-style <module>.weight base keys into a PEFT adapter state dict
-  ;; (<module>.lora_A.weight = this B (r, in), <module>.lora_B.weight = this A (out, r)).
+  ;; Converts adapters for HF-style <module>.weight base keys into a PEFT adapter state dict (<module>.lora_A.weight = this B (r, in), <module>.lora_B.weight = this A (out, r)).
   (def lora-adapters-to-peft ((adapters (map str ten/Tensor))) -> (map str ten/Tensor)
     (let (((acc (!map str ten/Tensor)) (make-map))) (to-peft-loop (map-keys adapters) adapters acc))))

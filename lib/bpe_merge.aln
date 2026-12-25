@@ -71,8 +71,7 @@
            ((c !i32-vec) (i32-vec-set b right-next -1)))
       (if (fx< after 0) c (i32-vec-set c (fx* after 3) i))))
 
-  ;; Pops candidates lazily; only merges whose priority still describes the same pair remain live.
-  ;; Each merge consumes one entry and creates at most two, so peak heap size is below 2*n.
+  ;; Pops candidates lazily; only merges whose priority still describes the same pair remain live. Each merge consumes one entry and creates at most two, so peak heap size is below 2*n.
   (def- merge-loop ((model m/BpeModel) (s str) (off i64) (n i64) (nodes !i32-vec)
                     (h !i64-vec)) -> i32-vec
     (let ((size (i64-vec-ref h 0)))
@@ -182,8 +181,7 @@
                     (t (flat-rank-inf ,fc ,s ,slen lo# hi#)))))))
          (flat-rank-inf ,fc ,s ,slen lo# hi#))))
 
-  ;; 6-param zero-spill param-0 PTW linked-list seeder for flat-merge (n <= 48, zero ends array, zero shift loop).
-  ;; scr (196 lanes): [0..47] prev, [48..95] next, [96..143] id, [144..191] pair-rank, [192]=best, [193]=best-i.
+  ;; 6-param zero-spill param-0 PTW linked-list seeder for flat-merge (n <= 48, zero ends array, zero shift loop). scr (196 lanes): [0..47] prev, [48..95] next, [96..143] id, [144..191] pair-rank, [192]=best, [193]=best-i.
   (def- flat-seed-p2 ((scr !i32-vec) (s str) (oni i64) (initial i32-vec) (p2 i32-vec) (best-pk i64)) -> !i32-vec
     (let ((i (fxand oni 63)) (n (fxand (fxshr oni 6) 63)) (off (fxshr oni 12)))
       (if (fx>= i n)
@@ -242,8 +240,7 @@
       (let ((id (i32-vec-ref scr (fx+ 96 k))) (nk (i32-vec-ref scr (fx+ 48 k))))
         (flat-pack-out (i32-vec-set scr cnt id) nk n (fx+ cnt 1)))))
 
-  ;; 6-param O(1)-splice zero-shift linked-list rank-BPE merge loop (3 <= n <= 48) with inline short35 probes!
-  ;; meta packs (off << 14) | (n << 8) | (used << 2) | stop-at; pk holds (best << 8) | left or -1 when done.
+  ;; 6-param O(1)-splice zero-shift linked-list rank-BPE merge loop (3 <= n <= 48) with inline short35 probes! meta packs (off << 14) | (n << 8) | (used << 2) | stop-at; pk holds (best << 8) | left or -1 when done.
   (def- flat-merge ((scr !i32-vec) (s35 i64-vec) (s str) (fc FlatCtx) (meta i64) (pk i64)) -> !i32-vec
     (let ((stop-at (fxand meta 3)) (used (fxand (fxshr meta 2) 63)) (n (fxand (fxshr meta 8) 63)))
       (if (or (fx<= used stop-at) (fx< pk 0))
@@ -339,13 +336,11 @@
                (fxor (fxshl off 14) (fxor (fxshl n 8) (fxor (fxshl n 2) stop-at)))
                (fxor (fxshl b0 8) bi0))))))))
 
-  ;; Solves a 3..48-byte mode-0 piece whose whole span already missed the rank dictionary (zero per-piece struct alloc).
-  ;; Expects a caller-owned scratch vector scr with >= 196 lanes (grows to 196 if undersized); count stored at lane 191.
+  ;; Solves a 3..48-byte mode-0 piece whose whole span already missed the rank dictionary (zero per-piece struct alloc). Expects a caller-owned scratch vector scr with >= 196 lanes (grows to 196 if undersized); count stored at lane 191.
   (def flat-solve-ctx! ((fc FlatCtx) (s str) (slen i64) (off i64) (end i64) (scr !i32-vec)) -> !i32-vec
     (flat-solve-core! fc s slen off end (if (fx>= (i32-vec-len scr) 196) scr (i32-vec-make 196 0)) 2))
 
-  ;; Solves a 3..48-byte mode-0 piece in place inside caller-owned scratch vector scr (>= 196 lanes; count at lane 191).
-  ;; Automatically allocates a 196-lane scratch vector if a caller passes a smaller legacy buffer.
+  ;; Solves a 3..48-byte mode-0 piece in place inside caller-owned scratch vector scr (>= 196 lanes; count at lane 191). Automatically allocates a 196-lane scratch vector if a caller passes a smaller legacy buffer.
   (def flat-solve! ((model m/BpeModel) (s str) (slen i64) (off i64) (end i64) (scr !i32-vec)) -> !i32-vec
     (let* ((s35 (m/bpemodel-hot35 model)) (stab (m/bpemodel-short model))
            (fc (make-flatctx model s35 (fx- (i64-vec-len s35) 1) stab (fx- (fxshr (i64-vec-len stab) 1) 1)

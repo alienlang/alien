@@ -56,8 +56,7 @@
   (def midi2-u32-norm ((u i64)) -> f64
     (f64/ (f64 (fxand u 4294967295)) 4294967295.0))
 
-  ;; Exact piecewise 32-bit MIDI 2.0 pitch-bend normalization around `0x80000000` (`2^31`) into `[-1.0, 1.0]`:
-  ;; `u = 0 -> -1.0`, `u = 2^31 -> 0.0`, `u = 2^32 - 1 -> +1.0`.
+  ;; Exact piecewise 32-bit MIDI 2.0 pitch-bend normalization around `0x80000000` (`2^31`) into `[-1.0, 1.0]`: `u = 0 -> -1.0`, `u = 2^31 -> 0.0`, `u = 2^32 - 1 -> +1.0`.
   (def midi2-pb32-norm ((w i64)) -> f64
     (let ((u (fxand w 4294967295)))
       (if (fx< u 2147483648)
@@ -570,8 +569,7 @@
                         z256 z256 z256 (fx+ (mpeallocrep-rollovers st) 1) (map)
                         (init-free0 nv) (init-free1 nv) (init-free2 nv) nil nil 0 t)))
 
-  ;; Allocate or steal a slot for `(group, ch, note, vel)` with monotonic generation increment, finite velocity clamp,
-  ;; and `2^50` rollover guard on both slot generation and allocator clock.
+  ;; Allocate or steal a slot for `(group, ch, note, vel)` with monotonic generation increment, finite velocity clamp, and `2^50` rollover guard on both slot generation and allocator clock.
   (def mpe-note-on ((st MpeAlloc) (group i64) (ch i64) (note i64) (vel f64)) -> (pair MpeAlloc (list VoiceCmd))
     (let* ((g (fxand group 15)) (c (fxand ch 15)) (n (fxand note 127))
            (v (clamp-f64 vel 0.0 1.0 0.0)))
@@ -617,8 +615,7 @@
                     (cons st2 (list (VoiceTrigger slot-i ng n v b tm pr))))))))
           (cons st nil)))))
 
-  ;; Translate an incoming Note Off for `(group, ch, note)` into a generation-stamped `VoiceRelease(slot, slot.gen)`
-  ;; command BEFORE enqueueing to the audio pipeline (returns `nil` when no matching voice is active).
+  ;; Translate an incoming Note Off for `(group, ch, note)` into a generation-stamped `VoiceRelease(slot, slot.gen)` command BEFORE enqueueing to the audio pipeline (returns `nil` when no matching voice is active).
   (def mpe-translate-note-off ((st MpeAlloc) (group i64) (ch i64) (note i64)) -> (? VoiceCmd)
     (let ((idx (mpe-find-voice st (fxand group 15) (fxand ch 15) (fxand note 127))))
       (if (fx< idx 0) nil
@@ -626,8 +623,7 @@
           (VoiceRelease idx (mpeslot-gen s))
           nil))))
 
-  ;; Apply a stamped `VoiceRelease(slot, stamped_gen)`: releases ONLY when `slot.active && slot.gen == stamped_gen`.
-  ;; Returns `(next-state . applied-p)`; drops stale releases if a subsequent steal incremented `slot.gen`!
+  ;; Apply a stamped `VoiceRelease(slot, stamped_gen)`: releases ONLY when `slot.active && slot.gen == stamped_gen`. Returns `(next-state . applied-p)`; drops stale releases if a subsequent steal incremented `slot.gen`!
   (def mpe-apply-release ((st MpeAlloc) (cmd VoiceCmd)) -> (pair MpeAlloc bool)
     (match cmd
       ((VoiceRelease idx sgen)
@@ -733,8 +729,7 @@
                                   (mpeallocrep-age-qlen st) fast)))
       (cons st2 (cdr upd))))
 
-  ;; Process one parsed `MidiEvent` through the MPE/UMP allocator, handling Note On/Off, MPE pitch/timbre/pressure,
-  ;; MIDI 2.0 per-note bend/pressure/CC74/mgmt, `CC123` All Notes Off, and `CC121` Reset All Controllers.
+  ;; Process one parsed `MidiEvent` through the MPE/UMP allocator, handling Note On/Off, MPE pitch/timbre/pressure, MIDI 2.0 per-note bend/pressure/CC74/mgmt, `CC123` All Notes Off, and `CC121` Reset All Controllers.
   (def mpe-process-event ((st MpeAlloc) (ev MidiEvent)) -> (pair MpeAlloc (list VoiceCmd))
     (match ev
       ((MidiNoteOn g ch note vel _) (mpe-note-on st g ch note vel))
@@ -777,8 +772,7 @@
          (t (cons st nil))))
       (_ (cons st nil))))
 
-  ;; Convert MIDI note (`0..127`) plus normalized pitch bend `bend in [-1, 1]` and semitone `bend-range` (`[0, 96]`) to Hz.
-  ;; Clamps out-of-range/non-finite inputs so returned frequency is strictly finite and positive.
+  ;; Convert MIDI note (`0..127`) plus normalized pitch bend `bend in [-1, 1]` and semitone `bend-range` (`[0, 96]`) to Hz. Clamps out-of-range/non-finite inputs so returned frequency is strictly finite and positive.
   (def mpe-note-freq-hz ((note i64) (bend f64) (bend-range f64)) -> f64
     (let* ((n (cond ((fx< note 0) 0) ((fx> note 127) 127) (t note)))
            (b (clamp-f64 bend -1.0 1.0 0.0))

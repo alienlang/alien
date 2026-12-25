@@ -43,8 +43,7 @@
 
   ;; ---- Initial Entry State ----
 
-  ;; Build initial entry `BState` for ABI entry `role`.
-  ;; Incoming 32-bit C ABI arguments start as `AVDirty32` (upper 32 bits unspecified under AAPCS64 until zero-extended).
+  ;; Build initial entry `BState` for ABI entry `role`. Incoming 32-bit C ABI arguments start as `AVDirty32` (upper 32 bits unspecified under AAPCS64 until zero-extended).
   (def- init-entry-state ((role str)) -> av/BState
     (let* ((r0 (vec-make 31 (av/AVTop)))
            (r1 (cond
@@ -96,8 +95,7 @@
   (def- dirty32-p ((v av/AVal)) -> bool
     (match v ((av/AVDirty32) t) (_ nil)))
 
-  ;; True when the upper 32 bits of a register holding `v` are proven zero (so its 32-bit view equals `v`). Symbols
-  ;; that 64-bit sums produce (`drain_cur + sz`, `pos + frames`, `prod + n`) and the raw `frames` argument are not.
+  ;; True when the upper 32 bits of a register holding `v` are proven zero (so its 32-bit view equals `v`). Symbols that 64-bit sums produce (`drain_cur + sz`, `pos + frames`, `prod + n`) and the raw `frames` argument are not.
   (def- w32-exact-p ((v av/AVal)) -> bool
     (match v
       ((av/AVConst c) (and (fx>= c 0) (fx<= c 4294967295)))
@@ -107,8 +105,7 @@
                                (fx= tag (av/S-FRAMES)))))
       (_ nil)))
 
-  ;; Abstract result of a 32-bit (`sf=0`) write computed as `v` on 64-bit values: truncate to the zero-extended
-  ;; low 32 bits (exact for constants, `AVU32` for ranges that may leave `[0, 2^32)`).
+  ;; Abstract result of a 32-bit (`sf=0`) write computed as `v` on 64-bit values: truncate to the zero-extended low 32 bits (exact for constants, `AVU32` for ranges that may leave `[0, 2^32)`).
   (def- w32-of ((v av/AVal)) -> av/AVal
     (match v
       ((av/AVConst c) (if (and (fx>= c 0) (fx<= c 4294967295)) v (av/AVConst (fxand c 4294967295))))
@@ -479,8 +476,7 @@
               (cons v o1)))
            (_ (cons (av/AVTop) o)))))))
 
-  ;; Certified non-negative `[min, max]` range for a verified `.rodata` `Lconst_<rn>` `EI32` table load, or `nil`.
-  ;; Ranges are derived strictly from the audited object's `.rodata` bytes for `EI32` tables (never `EI16`).
+  ;; Certified non-negative `[min, max]` range for a verified `.rodata` `Lconst_<rn>` `EI32` table load, or `nil`. Ranges are derived strictly from the audited object's `.rodata` bytes for `EI32` tables (never `EI16`).
   (def- ro-const-aval ((ctx av/AuditCtx) (sym str) (w i64)) -> (? av/AVal)
     (if (fx= w 4)
       (let ((rg (map-get (av/auditctx-ro-i32-ranges ctx) sym)))
@@ -700,8 +696,7 @@
                       (av/bstate-saw-ring-wr st1) (av/bstate-saw-prod-pub st1) (av/bstate-saw-evs-wr st1)
                       (av/bstate-saw-cons-pub st1) (av/bstate-saw-pos-pub st1) (av/bstate-saw-init-pub st1))))
 
-  ;; Step logical register instruction (`orr`/`and`/`bic`), handling 32-bit zero-extension (`AVRange32` -> `AVRange`),
-  ;; FPCR mask/clear provenance, and `ev_idx` -> `head_idx` copies.
+  ;; Step logical register instruction (`orr`/`and`/`bic`), handling 32-bit zero-extension (`AVRange32` -> `AVRange`), FPCR mask/clear provenance, and `ev_idx` -> `head_idx` copies.
   (def- step-log-reg ((st av/BState) (sf i64) (opc i64) (nb i64) (rd i64) (rn i64) (rm i64)) -> av/BState
     (let* ((regs (av/bstate-regs st))
            (vn (av/reg-get regs rn))
@@ -1015,8 +1010,7 @@
       ((av/AVRange lo hi _ _) (if (and (fx>= lo 0) (fx<= lo hi) (fx< hi 1073741824)) (cons lo hi) nil))
       (_ nil)))
 
-  ;; Refine `vl` under equality `vl == vr`: only produces `AVConst k` when the intersection is a singleton `[k, k]`,
-  ;; and keeps `AVRange32` whenever `sf = 0` on a dirty-upper-32-bit `vl`.
+  ;; Refine `vl` under equality `vl == vr`: only produces `AVConst k` when the intersection is a singleton `[k, k]`, and keeps `AVRange32` whenever `sf = 0` on a dirty-upper-32-bit `vl`.
   (def- refine-eq-val ((sf i64) (vl av/AVal) (vr av/AVal)) -> av/AVal
     (if-some (rb (aval-eq-bounds vr))
       (let* ((rlo (car rb))
@@ -1070,8 +1064,7 @@
                     (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st) (av/bstate-saw-evs-wr st)
                     (av/bstate-saw-cons-pub st) (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st)))
 
-  ;; Refine `BState` along edge `taken-p` (`t` = branch taken, `nil` = fallthrough) of block terminator `ins`.
-  ;; Returns `(pair (? BState) Obs)` where `nil` marks a provably infeasible edge (e.g. `4096 < 64`).
+  ;; Refine `BState` along edge `taken-p` (`t` = branch taken, `nil` = fallthrough) of block terminator `ins`. Returns `(pair (? BState) Obs)` where `nil` marks a provably infeasible edge (e.g. `4096 < 64`).
   (def- refine-edge ((ctx av/AuditCtx) (v (vec dec/A64Insn)) (last-pc i64) (ins dec/A64Insn)
                      (st av/BState) (taken-p bool) (o Obs)) -> (pair (? av/BState) Obs)
     (let* ((regs (av/bstate-regs st))
@@ -1169,8 +1162,7 @@
                    (if-some (nr (refine-le sf regs lreg lval hb))
                      (cons (apply-refined st nr lreg) o)
                      (cons nil o)))
-                  ;; Strict `< hb` refinement: unsigned (`b.cs` fallthrough, `b.cc` taken) or signed `b.ge` fallthrough
-                  ;; ONLY when `lval` is already proven non-negative below the signed width limit!
+                  ;; Strict `< hb` refinement: unsigned (`b.cs` fallthrough, `b.cc` taken) or signed `b.ge` fallthrough ONLY when `lval` is already proven non-negative below the signed width limit!
                   ((and (fx>= lreg 0) (fx> hb 0)
                         (or (and (not taken-p) (fx= cc (enc/CC-CS)))
                             (and (not taken-p) (fx= cc (enc/CC-GE)) (signed-nonneg-p sf lval))

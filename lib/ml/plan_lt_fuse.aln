@@ -22,9 +22,7 @@
           LtMatch ltmatch-p ltmatch-root ltmatch-a ltmatch-b ltmatch-bias ltmatch-ep ltmatch-m ltmatch-n
           ltmatch-k ltmatch-odt ltmatch-flat lt-collect lt-ep-name lt-line)
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; The LT_GEMM epilogue for an activation name ("" = none) with or without a bias operand.
   (def lt-ep-name ((act str) (has-bias bool)) -> str
@@ -51,9 +49,7 @@
   (def lt-small-f32-fma-p ((m i64) (n i64) (k i64)) -> bool
     (fma-le-p m n k 134217727))
 
-  ;; ---------------------------------------------------------------------------
   ;; Plan-line pass
-  ;; ---------------------------------------------------------------------------
 
   ;; Result of fuse-plan-lines: rewritten lines, remapped output registers, LT_GEMM ops formed.
   (struct LtFused (lines (list str)) (out-regs (list i64)) (n-fused i64))
@@ -264,8 +260,7 @@
     (_cu/str-in-list? ep '("bias" "relu_bias" "gelu_bias" "silu_bias"
                    "bias_tf32" "relu_bias_tf32" "gelu_bias_tf32" "silu_bias_tf32")))
 
-  ;; GEMM g -> FILL f -> declared bias + activation KERNEL_LAUNCH k (args x = r:g, bias, y = w:r:f), or nil. The
-  ;; LT_GEMM takes line f (later readers of r:f see the same values); nothing may read r:f before or inside the kernel.
+  ;; GEMM g -> FILL f -> declared bias + activation KERNEL_LAUNCH k (args x = r:g, bias, y = w:r:f), or nil. The LT_GEMM takes line f (later readers of r:f see the same values); nothing may read r:f before or inside the kernel.
   (def- match-hint ((c Lc) (g i64) (gp (list any))) -> (? Lf)
     (let* ((k (sole c g))
            (tk (if (fx>= k 0) (ln c k) nil))
@@ -410,12 +405,9 @@
   (def fuse-plan-lines ((lines (list str)) (out-regs (list i64)) (hints (list any))) -> LtFused
     (fuse-plan-lines-typed lines out-regs hints nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tensor-DAG matcher
-  ;; ---------------------------------------------------------------------------
 
-  ;; One DAG chain lowered as a single LT_GEMM: the chain's last node, the matmul operands, the [N] bias
-  ;; (or nil), the epilogue, GEMM dims (M flattened over leading batch dims when flat) and the result dtype.
+  ;; One DAG chain lowered as a single LT_GEMM: the chain's last node, the matmul operands, the [N] bias (or nil), the epilogue, GEMM dims (M flattened over leading batch dims when flat) and the result dtype.
   (struct LtMatch (root ten/Tensor) (a ten/Tensor) (b ten/Tensor) (bias any) (ep str)
     (m i64) (n i64) (k i64) (odt sym) (flat bool))
 
@@ -506,8 +498,7 @@
   (def- enter-frames ((ts (list ten/Tensor)) (rest (list any))) -> (list any)
     (if (null ts) rest (cons (cons 'enter (car ts)) (enter-frames (cdr ts) rest))))
 
-  ;; Post-order DFS with explicit (enter . node) / (exit . match) frames: a match is recorded after every
-  ;; match its operands depend on, so lowering in that order never lowers a fusable chain op by op first.
+  ;; Post-order DFS with explicit (enter . node) / (exit . match) frames: a match is recorded after every match its operands depend on, so lowering in that order never lowers a fusable chain op by op first.
   (def- collect-walk ((stack (list any)) (seen any) (ctx any) (memo any) (acc (list LtMatch))) -> (list LtMatch)
     (if (null stack)
       (reverse acc)
@@ -523,7 +514,6 @@
                   (collect-walk (enter-frames (match-operands mt) (cons (cons 'exit mt) (cdr stack)))
                                 (put seen id t) ctx memo acc)))))))))
 
-  ;; Every fusable chain reachable from outputs, inner chains first (the order exec_rt lowers them in).
-  ;; ctx is cuda_fuse_lower's (use-counts . output-counts) context and memo the lowering memo.
+  ;; Every fusable chain reachable from outputs, inner chains first (the order exec_rt lowers them in). ctx is cuda_fuse_lower's (use-counts . output-counts) context and memo the lowering memo.
   (def lt-collect ((outputs (list ten/Tensor)) (ctx any) (memo any)) -> (list LtMatch)
     (collect-walk (enter-frames outputs nil) (map) ctx memo nil)))

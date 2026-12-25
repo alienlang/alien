@@ -97,9 +97,7 @@
   (def- describe-all ((ps (list Placed)) (acc str)) -> str
     (if (null ps) acc (describe-all (cdr ps) (cat acc (describe-one (car ps))))))
 
-  ;; The canonical text the layout hash covers: the format, every header offset, the sizes and alignments, and
-  ;; every region. Region names and owners are C identifiers (or an empty owner), so the separators are
-  ;; unambiguous.
+  ;; The canonical text the layout hash covers: the format, every header offset, the sizes and alignments, and every region. Region names and owners are C identifiers (or an empty owner), so the separators are unambiguous.
   (def layout-description ((ps (list Placed)) (slab-bytes i64) (slab-align i64) (const-bytes i64) (const-align i64))
       -> str
     (cat "adsp-layout-v1\nheader:" (str (HDR-MAGIC)) ":" (str (HDR-MAGIC-OFF)) ":" (str (HDR-INIT-OFF)) ":"
@@ -120,8 +118,7 @@
   (def- bytes-be ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx<= n 0) acc (bytes-be s (fx+ i 1) (fx- n 1) (fx+ (fx* acc 256) (byte s i)))))
 
-  ;; The layout of a list of regions: slab regions after the header in declaration order, constant tables in
-  ;; their own area. The result is not checked; see layout-violations.
+  ;; The layout of a list of regions: slab regions after the header in declaration order, constant tables in their own area. The result is not checked; see layout-violations.
   (def layout-of ((rs (list ir/Region))) -> Layout
     (let* ((slab-rs (slab-only rs nil t))
            (const-rs (slab-only rs nil nil))
@@ -198,8 +195,7 @@
            (placed-violations (cdr ps) const-p (if (equal v "") (fx+ o (ir/region-bytes r)) prev-end) limit
                               (if (equal v "") acc (append acc (list (cat "region '" (ir/region-name r) "' " v)))))))))
 
-  ;; The violations of the correspondence between declarations and placements: every declared region is placed
-  ;; exactly once, with its declaration unchanged, in the area its kind selects, and nothing else is placed.
+  ;; The violations of the correspondence between declarations and placements: every declared region is placed exactly once, with its declaration unchanged, in the area its kind selects, and nothing else is placed.
   (def- match-violations ((rs (list ir/Region)) (ps (list Placed))) -> (list str)
     (append (declared-placed rs ps nil) (placed-declared ps rs nil)))
 

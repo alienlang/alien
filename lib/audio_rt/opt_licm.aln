@@ -98,8 +98,7 @@
       ((ir/XBlockIn pt j) (ir/XBlockIn pt (ren-ix j has-iv vn k ren)))
       (_ e)))
 
-  ;; Alpha-rename `SLet`s inside `ss` using globally unique monotonic id `nid` and prefix `bpfx` (`"%l_"`).
-  ;; Returns `(pair renamed-stmts (pair next-nid updated-ren))`.
+  ;; Alpha-rename `SLet`s inside `ss` using globally unique monotonic id `nid` and prefix `bpfx` (`"%l_"`). Returns `(pair renamed-stmts (pair next-nid updated-ren))`.
   (def- ren-stmts ((ss (list ir/Stmt)) (has-iv bool) (vn str) (k i64) (bpfx str) (nid i64)
                    (ren (map str str)) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (pair i64 (map str str)))
     (if (null ss)
@@ -133,8 +132,7 @@
   (def- rev-prepend-stmts ((xs (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
     (if (null xs) acc (rev-prepend-stmts (cdr xs) (cons (car xs) acc))))
 
-  ;; Expand iterations `k .. n - 1` of an eligible `SFor` threading monotonic `nid`.
-  ;; Returns `(pair expanded-stmts next-nid)`.
+  ;; Expand iterations `k .. n - 1` of an eligible `SFor` threading monotonic `nid`. Returns `(pair expanded-stmts next-nid)`.
   (def- unroll-iters ((vn str) (k i64) (n i64) (body (list ir/Stmt)) (bpfx str) (nid i64) (acc (list ir/Stmt)))
       -> (pair (list ir/Stmt) i64)
     (if (fx>= k n)
@@ -322,8 +320,7 @@
   (def subst-ren-ix ((ix ir/IExpr) (ren (map str str))) -> ir/IExpr
     (if (fx= (len ren) 0) ix (ren-ix ix nil "" 0 ren)))
 
-  ;; Apply lexical rename map `ren` to `ss` respecting source shadowing on `SLet`/`SFor`/`SLoopExit`/`SIf`.
-  ;; Precondition: caller guarantees no target name in `(values ren)` is bound anywhere inside `ss` (no capture).
+  ;; Apply lexical rename map `ren` to `ss` respecting source shadowing on `SLet`/`SFor`/`SLoopExit`/`SIf`. Precondition: caller guarantees no target name in `(values ren)` is bound anywhere inside `ss` (no capture).
   (def subst-ren-stmts ((ss (list ir/Stmt)) (ren (map str str)) (acc (list ir/Stmt))) -> (list ir/Stmt)
     (if (or (null ss) (fx= (len ren) 0))
       (append (reverse acc) ss)
@@ -405,8 +402,7 @@
   (def- commit-child ((hpfx str) (sr SubRes) (st SubHState)) -> (pair ir/Expr SubHState)
     (commit-sub hpfx (make-SubRes (SubRes-expr sr) (SubRes-inv sr) (SubRes-has-vl sr) st)))
 
-  ;; Single-pass bottom-up subexpression LICM with O(1) invariant-var & region maps: defers hoisting while
-  ;; ancestors remain invariant so only maximal invariant subtrees are committed once at a variant parent.
+  ;; Single-pass bottom-up subexpression LICM with O(1) invariant-var & region maps: defers hoisting while ancestors remain invariant so only maximal invariant subtrees are committed once at a variant parent.
   (def- hoist-sub-expr ((irm (map str bool)) (inv (map str bool)) (hpfx str) (e ir/Expr) (st SubHState)) -> SubRes
     (match e
       ((ir/XF32 _) (make-SubRes e t nil st))
@@ -545,8 +541,7 @@
     (if (null hs) acc
       (match (car hs) ((ir/SLet nm _ _) (hoist-names (cdr hs) (map-put acc nm t))) (_ (hoist-names (cdr hs) acc)))))
 
-  ;; Hygienically unroll eligible small loops within function-wide remaining statement budget `rem-budget`,
-  ;; partition into hoisted/body, deduplicate hoisted `SLet`s (CSE), and hoist compound invariant subexpressions.
+  ;; Hygienically unroll eligible small loops within function-wide remaining statement budget `rem-budget`, partition into hoisted/body, deduplicate hoisted `SLet`s (CSE), and hoist compound invariant subexpressions.
   (def step-split-licm-budget ((k ir/Kernel) (st ir/Step) (rem-budget i64))
       -> (pair (pair (list ir/Stmt) (list ir/Stmt)) i64)
     (let* ((raw (ir/step-body st))
@@ -726,8 +721,7 @@
                    ((ir/SDelayWrite _ v) (scan-ks-expr k excl sc v)))))
         (scan-ks-stmts k excl sc1 (cdr ss)))))
 
-  ;; Build promotion map `slot-key -> local-name`, pre-loop `SLet`s, and post-loop `SStore`s (up to `max-slots`).
-  ;; When `prom-ro` is true, read-only `KState` slots are also promoted (with no post-loop flush).
+  ;; Build promotion map `slot-key -> local-name`, pre-loop `SLet`s, and post-loop `SStore`s (up to `max-slots`). When `prom-ro` is true, read-only `KState` slots are also promoted (with no post-loop flush).
   (def- build-promos ((slots (list (pair (pair str i64) ir/Ty))) (bad (list str)) (dirty (list str))
                       (prom-ro bool) (pfx str) (id i64) (max-slots i64)
                       (pmap (map str str)) (pre (list ir/Stmt)) (post (list ir/Stmt)))
@@ -985,8 +979,7 @@
                (cons (make-VgSlot rn s o ty (or wr (VgSlot-dirty (car slots)))) (cdr slots))))
       (t (add-vg-slot (cdr slots) rn s o ty wr (cons (car slots) acc)))))
 
-  ;; Scan expression `e` inside `SFor vn n` verifying zero forbidden ops/regions and recording disjoint `KState[vn]` slots.
-  ;; Returns `(ok . slots)`.
+  ;; Scan expression `e` inside `SFor vn n` verifying zero forbidden ops/regions and recording disjoint `KState[vn]` slots. Returns `(ok . slots)`.
   (def- scan-vg-expr ((k ir/Kernel) (vn str) (n i64) (acc-nms (list str)) (e ir/Expr) (slots (list VgSlot)))
       -> (pair bool (list VgSlot))
     (match e
@@ -1044,9 +1037,7 @@
       ((ir/XHadd _ a) (scan-vg-expr k vn n acc-nms a slots))
       (_ (cons t slots))))
 
-  ;; Scan top-level statements inside `SFor vn n`: enforce flat structure, disjoint `KState[vn]`, and exact
-  ;; once-per-group `(SSet acc (FAdd (XVar acc) delta))` left-fold updates.
-  ;; Returns `(ok . (slots . seen-accs))`.
+  ;; Scan top-level statements inside `SFor vn n`: enforce flat structure, disjoint `KState[vn]`, and exact once-per-group `(SSet acc (FAdd (XVar acc) delta))` left-fold updates. Returns `(ok . (slots . seen-accs))`.
   (def- scan-vg-stmts ((k ir/Kernel) (vn str) (n i64) (acc-nms (list str)) (ss (list ir/Stmt))
                        (slots (list VgSlot)) (seen-accs (list str))) -> (pair bool (pair (list VgSlot) (list str)))
     (if (null ss)
@@ -1132,8 +1123,7 @@
       ((equal (car (car accs)) nm) (cdr (car accs)))
       (t (find-acc-port (cdr accs) nm))))
 
-  ;; Partition `lbody` into `vg`-invariant hoisted `SLet`s + rewritten inner per-frame statements
-  ;; (tracking `seen` binders defensively so shadowed names are never hoisted out of order).
+  ;; Partition `lbody` into `vg`-invariant hoisted `SLet`s + rewritten inner per-frame statements (tracking `seen` binders defensively so shadowed names are never hoisted out of order).
   (def- split-vg-body ((k ir/Kernel) (vn str) (pmap (map str str)) (accs (list (pair str i64)))
                        (inv-vars (list str)) (seen (list str)) (ss (list ir/Stmt))
                        (vgh (list ir/Stmt)) (frb (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
@@ -1185,8 +1175,7 @@
   (def- acc-names ((xs (list (pair str i64))) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (acc-names (cdr xs) (cons (car (car xs)) acc))))
 
-  ;; Closed structural matcher for exact 0-ULP independent-group `SFor` segment interchange (e.g., W3 `synth64`).
-  ;; Returns `SForInterPlan` when all legality preconditions hold, else `nil`.
+  ;; Closed structural matcher for exact 0-ULP independent-group `SFor` segment interchange (e.g., W3 `synth64`). Returns `SForInterPlan` when all legality preconditions hold, else `nil`.
   (def step-match-sfor-interchange ((k ir/Kernel) (co i64) (hoist (list ir/Stmt)) (body (list ir/Stmt)))
       -> (? SForInterPlan)
     (let* ((pa (parse-zero-accs body 0 nil))
@@ -1237,8 +1226,7 @@
         ((ir/IClamp lo1 hi1 x1)
          (match b ((ir/IClamp lo2 hi2 x2) (and (fx= lo1 lo2) (fx= hi1 hi2) (iexpr-bit-eq-p x1 x2))) (_ nil))))))
 
-  ;; Bit-exact structural equality on `ir/Expr` trees with O(1) pointer-identity fast path (`eq`) at every step
-  ;; (compares `XF64` via `f64->bits` so `-0.0 != +0.0` and `XF32` via 32-bit masked payload, with no node cap).
+  ;; Bit-exact structural equality on `ir/Expr` trees with O(1) pointer-identity fast path (`eq`) at every step (compares `XF64` via `f64->bits` so `-0.0 != +0.0` and `XF32` via 32-bit masked payload, with no node cap).
   (def expr-bit-eq-p ((a ir/Expr) (b ir/Expr)) -> bool
     (if (eq a b) t
       (match a
@@ -1362,8 +1350,7 @@
   (def step-out-safe-p ((st ir/Step) (pt i64)) -> bool
     (or (map-get (step-safe-out-ports st) pt) nil))
 
-  ;; True when `e` is `(IOr (IAnd _ m) c)` whose exponent bits are cleared by `m` and set non-0xFF by `c`
-  ;; (so `BitsIF(e)` is strictly finite and non-NaN for all 2^32 inputs).
+  ;; True when `e` is `(IOr (IAnd _ m) c)` whose exponent bits are cleared by `m` and set non-0xFF by `c` (so `BitsIF(e)` is strictly finite and non-NaN for all 2^32 inputs).
   (def bits-if-finite-p ((e ir/Expr)) -> bool
     (match e
       ((ir/XIBin (ir/IOr) (ir/TI32) (ir/XIBin (ir/IAnd) (ir/TI32) _ (ir/XInt (ir/TI32) m)) (ir/XInt (ir/TI32) c))
@@ -1410,8 +1397,7 @@
   (def cas-hoist ((p CascadePlan)) -> (list ir/Stmt) (CascadePlan-hoist p))
   (def cas-chans ((p CascadePlan)) -> (list CascadeChan) (CascadePlan-chans p))
 
-  ;; True when two affine `KState` ranges `s1*i+o1+[0..l1)` (`0<=i<n1`) and `s2*j+o2+[0..l2)` (`0<=j<n2`)
-  ;; are strictly disjoint across all `(i, j)` (either non-overlapping bounding intervals or disjoint mod-stride).
+  ;; True when two affine `KState` ranges `s1*i+o1+[0..l1)` (`0<=i<n1`) and `s2*j+o2+[0..l2)` (`0<=j<n2`) are strictly disjoint across all `(i, j)` (either non-overlapping bounding intervals or disjoint mod-stride).
   (def- cas-pair-disjoint-p ((s1 i64) (o1 i64) (l1 i64) (n1 i64) (s2 i64) (o2 i64) (l2 i64) (n2 i64)) -> bool
     (or (fx<= (fx+ o1 (fx+ (fx* (fx- n1 1) s1) l1)) o2)
         (fx<= (fx+ o2 (fx+ (fx* (fx- n2 1) s2) l2)) o1)
@@ -1421,8 +1407,7 @@
                     (fx<= (fx+ r2 l2) s1)
                     (or (fx<= (fx+ r1 l1) r2) (fx<= (fx+ r2 l2) r1)))))))
 
-  ;; Check slot `(rn, s, o, ty)` against same-channel slots (same slot allowed if identical type) and
-  ;; prior-channel slots (strictly disjoint required for zero cross-channel `KState` dependency).
+  ;; Check slot `(rn, s, o, ty)` against same-channel slots (same slot allowed if identical type) and prior-channel slots (strictly disjoint required for zero cross-channel `KState` dependency).
   (def- cas-slot-same-ok-p ((rn str) (s i64) (o i64) (ty ir/Ty) (n i64) (slots (list VgSlot))) -> bool
     (if (null slots) t
       (let* ((it (car slots))
@@ -1452,8 +1437,7 @@
       ((ir/IClamp _ _ a) (ix-vars-allowed-p allowed a))
       (_ t)))
 
-  ;; Scan expression `e` inside a cascade channel's `SFor vn n` enforcing strict lexical isolation (`allowed`),
-  ;; zero I/O/delay ops, and disjoint affine `KState[vn]` slots. Returns `(ok . slots)`.
+  ;; Scan expression `e` inside a cascade channel's `SFor vn n` enforcing strict lexical isolation (`allowed`), zero I/O/delay ops, and disjoint affine `KState[vn]` slots. Returns `(ok . slots)`.
   (def- scan-cas-expr ((k ir/Kernel) (vn str) (n i64) (allowed (list str)) (prev (list (pair i64 VgSlot)))
                        (e ir/Expr) (slots (list VgSlot))) -> (pair bool (list VgSlot))
     (match e
@@ -1513,8 +1497,7 @@
       ((ir/XHadd _ a) (scan-cas-expr k vn n allowed prev a slots))
       (_ (cons t slots))))
 
-  ;; Scan flat statements inside a cascade channel's `SFor vn n`: only `x-var` may be `SSet`, only affine
-  ;; disjoint `KState[vn]` may be read/written, and zero cross-channel/delay/control hazards.
+  ;; Scan flat statements inside a cascade channel's `SFor vn n`: only `x-var` may be `SSet`, only affine disjoint `KState[vn]` may be read/written, and zero cross-channel/delay/control hazards.
   (def- scan-cas-stmts ((k ir/Kernel) (x-var str) (vn str) (n i64) (hnms (list str)) (allowed (list str))
                         (prev (list (pair i64 VgSlot))) (ss (list ir/Stmt)) (slots (list VgSlot)))
       -> (pair bool (list VgSlot))
@@ -1552,8 +1535,7 @@
                (cons nil slots)))))
         (_ (cons nil slots)))))
 
-  ;; Partition cascade channel loop body `ss` into `(st-hoist . fr-body)`, rewriting promoted `KState[vn]`
-  ;; accesses to `XVar`/`SSet` while leaving `x-var` updates and dependent computations in `fr-body`.
+  ;; Partition cascade channel loop body `ss` into `(st-hoist . fr-body)`, rewriting promoted `KState[vn]` accesses to `XVar`/`SSet` while leaving `x-var` updates and dependent computations in `fr-body`.
   (def- split-cas-body ((k ir/Kernel) (vn str) (pmap (map str str)) (inv-vars (list str)) (seen (list str))
                         (ss (list ir/Stmt)) (sth (list ir/Stmt)) (frb (list ir/Stmt)))
       -> (pair (list ir/Stmt) (list ir/Stmt))
@@ -1670,8 +1652,7 @@
                           (cons (ir/SStore ty rn (subst-var-ix old src ix) (subst-var-expr old src v)) acc)))
         (other (subst-var-stmts old src (cdr ss) (cons other acc))))))
 
-  ;; Try fusing `(SLet tmp ty e)` into a later `(SSet tgt (XVar tmp))` if `tmp` is unused elsewhere and `tgt`
-  ;; is untouched and unshadowed in between; returns updated tail or `nil`.
+  ;; Try fusing `(SLet tmp ty e)` into a later `(SSet tgt (XVar tmp))` if `tmp` is unused elsewhere and `tgt` is untouched and unshadowed in between; returns updated tail or `nil`.
   (def- try-fuse-slet-sset ((tmp str) (e ir/Expr) (ss (list ir/Stmt)) (mid (list ir/Stmt))) -> (? (list ir/Stmt))
     (if (null ss)
       nil
@@ -1746,8 +1727,7 @@
               (_ nil)))
            (_ nil))))))
 
-  ;; Closed structural matcher for exact 0-ULP multi-channel cascade-stage interchange (e.g., W1 `biquad8`).
-  ;; Matches RAW (un-unrolled) step body `raw-body`; returns `CascadePlan` when all legality preconditions hold.
+  ;; Closed structural matcher for exact 0-ULP multi-channel cascade-stage interchange (e.g., W1 `biquad8`). Matches RAW (un-unrolled) step body `raw-body`; returns `CascadePlan` when all legality preconditions hold.
   (def step-match-cascade-interchange ((k ir/Kernel) (ci i64) (co i64) (raw-body (list ir/Stmt)))
       -> (? CascadePlan)
     (if (or (fx<= ci 0) (fx<= co 0) (null raw-body))

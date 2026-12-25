@@ -28,9 +28,7 @@
           dw-gpu-plan-run-ptrs! dw-gpu-plan-telemetry dw-gpu-verify-zero-copy-deltas
           dw-gpu-read-u32 dw-gpu-check-u32-status dw-gpu-launch-line dw-gpu-launch! dw-gpu-launch2d!)
 
-  ;; ---------------------------------------------------------------------------
   ;; C ABI bindings: libc, ext/ml/rt_dlpack.h (libalien_ml_rt.so), and libcuda.so
-  ;; ---------------------------------------------------------------------------
 
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -56,9 +54,7 @@
   (extern-c c-cu-memcpy-dtoh "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (nbytes u64)) -> i32)
   (extern-c c-rt-ffi-tview "alien_ml_ffi_tensor_view" ((st c-ptr) (h i64) (out c-ptr)) -> i32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Public data structures and ABI constants (ext/ml/rt_dlpack.h:27-29)
-  ;; ---------------------------------------------------------------------------
 
   (struct DwGpuDeviceInfo (device-id i64) (device-name str) (sm-arch sym) (sm-count i64) (l2-bytes i64))
 
@@ -105,9 +101,7 @@
   ;; Validates R2 Onesweep row count stays strictly within 30-bit lookback range [0, 2^30 - 1].
   (def dw-gpu-check-r2-rows ((n i64)) -> (res/Result i64 str) (gp/dw-gpu-check-r2-rows n))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure SKU / wave / telemetry helpers (--caps none compatible)
-  ;; ---------------------------------------------------------------------------
 
   ;; Underscore-normalized device_name substring fallback (ext/ml/rt_cuda_kernels.h:92).
   (def dw-gpu-sku-sm-count ((device-name str)) -> i64
@@ -158,8 +152,7 @@
     (let ((raw (bytes-u32 (fxand v 4294967295))))
       (ffi-write-bytes ptr 4 raw)))
 
-  ;; Queries live device SM count directly from INFO.device_id via cuDeviceGet + cuDeviceGetAttribute(16),
-  ;; never depending on the calling thread's current CUDA context, with deterministic SKU fallback.
+  ;; Queries live device SM count directly from INFO.device_id via cuDeviceGet + cuDeviceGetAttribute(16), never depending on the calling thread's current CUDA context, with deterministic SKU fallback.
   (def dw-gpu-query-device-info ((sess rtf/RtFfiSession)) -> (pair sym any) !ffi
     (let ((ri (rtf/rtf-info sess)))
       (if (eq (car ri) 'err)

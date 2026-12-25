@@ -5,9 +5,7 @@
 ;;; Verify native: build/alien --verify-native --file lib/ml/verify_paged_kv.aln --json
 ;;; Verify Lean 4: build/alien --verify --file lib/ml/verify_paged_kv.aln --json
 
-;; ---------------------------------------------------------------------------
 ;; Logical token slot decomposition and reconstruction
-;; ---------------------------------------------------------------------------
 
 ;; Map token position pos < nblk * bsz to its logical block index pos / bsz in [0, nblk).
 (def kv-slot-block-idx-in-bounds ((pos i64) (nblk i64) (bsz i64)) -> i64
@@ -56,9 +54,7 @@
     ((= bsz 32) (+ (* (/ pos 32) 32) (mod pos 32)))
     (t (+ (* (/ pos 64) 64) (mod pos 64)))))
 
-;; ---------------------------------------------------------------------------
 ;; 4D physical KV pool addressing and GQA head mapping
-;; ---------------------------------------------------------------------------
 
 ;; Compute 4D KV pool flat element offset p*(H*S*D) + h*(S*D) + s*D + d strictly below total pool size.
 (def kv-phys-offset-in-bounds ((p i64) (h i64) (s i64) (d i64)
@@ -101,9 +97,7 @@
     ((= group-ratio 32) (/ qh 32))
     (t 0)))
 
-;; ---------------------------------------------------------------------------
 ;; Block-count ceiling division, prefix remainder, and causal window invariants
-;; ---------------------------------------------------------------------------
 
 ;; Compute ceiling block count ceil(seq-len / bsz) and prove non-negativity for all seq-len >= 0.
 (def kv-ceil-blocks-nonneg ((seq-len i64) (bsz i64)) -> i64
@@ -180,9 +174,7 @@
   (ensures (and (>= result 1) (<= result seq-len)))
   (+ (+ (- seq-len q-len) q-off) 1))
 
-;; ---------------------------------------------------------------------------
 ;; Copy-on-Write exclusivity, block conservation, truncation, and fork refcounts
-;; ---------------------------------------------------------------------------
 
 ;; CoW drops one sequence reference but leaves the original shared or Radix-owned.
 (def kv-cow-exclusivity ((old-seq-refs i64) (radix-ref i64)) -> i64

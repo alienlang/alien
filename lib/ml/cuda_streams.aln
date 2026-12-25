@@ -85,9 +85,7 @@
   (def- join-handles-csv ((xs (list i64))) -> str
     (string-join (_cu/join-ints-loop xs nil) ","))
 
-  ;; ---------------------------------------------------------------------------
   ;; Multi-Stream Primitives
-  ;; ---------------------------------------------------------------------------
 
   ;; Creates a non-blocking CUDA stream with CUDA priority prio (0 = default, <0 = higher priority).
   (def stream-create! ((sess rt/RtSession) (prio i64)) -> (pair sym any) (!io !net !try)
@@ -109,9 +107,7 @@
   (def stream-free! ((sess rt/RtSession) (sid i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "STREAM_FREE " (str sid))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Cross-Stream Event Primitives
-  ;; ---------------------------------------------------------------------------
 
   ;; Creates a timing-capable CUDA event and returns (ok . eid).
   (def event-create! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
@@ -141,12 +137,9 @@
   (def event-free! ((sess rt/RtSession) (eid i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "EVENT_FREE " (str eid))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Async Non-Blocking NCCL Collectives (Dedicated High-Priority Comm Stream)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Launches async ncclAllReduce on comm_stream: waits on wait-eid (0 = none), records done-eid (0 = none).
-  ;; in-h and out-h may be equal for in-place reduction.
+  ;; Launches async ncclAllReduce on comm_stream: waits on wait-eid (0 = none), records done-eid (0 = none). in-h and out-h may be equal for in-place reduction.
   (def nccl-allreduce-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
                               (op any) (wait-eid i64) (done-eid i64)) -> (pair sym any) (!io !net !try)
     (let ((op-s (op-str op)))

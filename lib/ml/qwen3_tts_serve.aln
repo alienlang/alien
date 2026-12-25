@@ -32,9 +32,7 @@
           tts-x! tts-call! tts-alloc! tts-zalloc! tts-free-all! tts-set-i32! tts-download-i32 tts-vram-used!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
   ;; Talker (t*), code predictor (c*) and codec decoder (d*) hyper-parameters plus prompt token ids.
   (struct TtsConfig
@@ -154,9 +152,7 @@
                       (put (make-map) "tiny" 1010) (put (make-map) "english" 1020) (make-map)
                       2 128 256 2 72 128 192 512 512 16 (list 8 5 4 3) (list 2 2) 0.00001 10000.0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; RPC transport helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Positive per-RPC request id from the monotonic clock.
   (def- next-id () -> i64 !io
@@ -241,9 +237,7 @@
            (let ((v (s/parse-int-strict (sub (car toks) (len pfx) (len (car toks)))))) (if (null v) 0 v)))
           (t (kv-int (cdr toks) pfx))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Qwen2 byte-level BPE tokenizer (vocab.json + merges.txt)
-  ;; ---------------------------------------------------------------------------
 
   ;; Byte-level BPE state: vocab, merge ranks keyed "a b", byte -> unicode-symbol strings.
   (struct TtsTok (vocab (map str i64)) (ranks (map str i64)) (b2u (map i64 str)))
@@ -389,9 +383,7 @@
               (append (rep -1 3 nil) (take-n cl (fx- n 1) nil) (rep (get ids-m "codec_pad") (fx+ nt 1) nil)
                       (list (get ids-m "codec_bos")))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Model weights (talker/code predictor BF16, codec decoder FP32)
-  ;; ---------------------------------------------------------------------------
 
   ;; Loaded weights addressed by name ("tl.<l>.qkv", "d.blk.<i>.tconv", ...).
   (struct TtsModel (cfg TtsConfig) (w (map str i64)) (handles (list i64)) (load-ms f64) (weight-bytes i64))
@@ -703,12 +695,9 @@
   (def tts-model-free! ((sess rt/RtSession) (m TtsModel)) -> bool (!io !net !try)
     (tts-free-all! sess (ttsmodel-handles m)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine: buffers, KV caches, captured per-frame CUDA Graph
-  ;; ---------------------------------------------------------------------------
 
-  ;; Generation options baked into the captured frame graph: sampling, EOS early exit, fused persistent frame
-  ;; kernel (B = 1), and opt-in TF32 tensor cores for the FP32 codec decoder GEMMs (default: exact FP32).
+  ;; Generation options baked into the captured frame graph: sampling, EOS early exit, fused persistent frame kernel (B = 1), and opt-in TF32 tensor cores for the FP32 codec decoder GEMMs (default: exact FP32).
   (struct TtsSampling (temp f64) (top-k i64) (rep f64) (seed i64) (cp-temp f64) (early-exit bool) (fused bool) (tf32 bool))
 
   ;; Per-batch execution state: named device buffers, caches and the captured frame graph.
@@ -813,9 +802,7 @@
     (if (fx> (ttsengine-gid e) 0) (cg/cg-free! sess (ttsengine-gid e)) nil)
     (tts-free-all! sess (ttsengine-handles e)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Decode-step emission (BF16 GEMV + fused attention + device sampling)
-  ;; ---------------------------------------------------------------------------
 
   ;; TTS_GEMV with ldy = N.
   (def- gemv! ((sess rt/RtSession) (y i64) (x i64) (xoff i64) (idx i64) (ioff i64) (irows i64) (wt i64) (bias i64)
@@ -844,8 +831,7 @@
   (def- emit-layers! ((sess rt/RtSession) (e TtsEngine) (talker bool) (l i64) (n i64) (p0 i64)) -> bool (!io !net !try)
     (if (fx>= l n) t (let ((_x (emit-layer! sess e talker l p0))) (emit-layers! sess e talker (fx+ l 1) n p0))))
 
-  ;; Code-predictor pass at position p: projected input (p=0 talker hidden, p=1 codebook-0 embedding,
-  ;; p>=2 codebook p-1 embedding) -> 5 layers -> (p>=1) final norm + head p-1 -> sample codebook p.
+  ;; Code-predictor pass at position p: projected input (p=0 talker hidden, p=1 codebook-0 embedding, p>=2 codebook p-1 embedding) -> 5 layers -> (p>=1) final norm + head p-1 -> sample codebook p.
   (def tts-cp-pass! ((sess rt/RtSession) (e TtsEngine) (p i64) (sample bool)) -> bool (!io !net !try)
     (let* ((m (ttsengine-model e)) (c (ttsmodel-cfg m)) (b (ttsengine-batch e)) (ctl (tts-buf e "ctl"))
            (td (ttsconfig-td c)) (cd (ttsconfig-cd c)) (cv (ttsconfig-cv c)) (sp (ttsengine-samp e))
@@ -885,8 +871,7 @@
                      step-add 0 1 (ttssampling-rep sp) (tts-buf e "seen") (fx- tv 1024) tv eos 2 (tts-buf e "fcodes") 16
                      (tts-buf e "ctl") (ttsengine-batch e)))))
 
-  ;; One full frame: 16 code-predictor passes, talker step, sampling and position advance
-  ;; (a single persistent-kernel launch when the engine has a fused frame table).
+  ;; One full frame: 16 code-predictor passes, talker step, sampling and position advance (a single persistent-kernel launch when the engine has a fused frame table).
   (def- emit-frame! ((sess rt/RtSession) (e TtsEngine)) -> bool (!io !net !try)
     (if (has (ttsengine-b e) "mtab")
       (let ((_m (emit-mega! sess e))) t)
@@ -959,9 +944,7 @@
       ((fx> (ttsengine-gid e) 0) (ok! "frames" (cg/cg-run-many! sess (ttsengine-gid e) do-sync n)) t)
       (t (let ((_f (emit-frame! sess e))) (tts-run-frames! sess e (fx- n 1) do-sync)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Prefill (cuBLASLt BF16 GEMMs + two-phase causal attention)
-  ;; ---------------------------------------------------------------------------
 
   ;; One talker layer over P prefill rows of sequence seq (residual "ph", normed input "pxn").
   (def- prefill-layer! ((sess rt/RtSession) (e TtsEngine) (l i64) (np i64) (seq i64) (next-ln i64)) -> bool (!io !net !try)
@@ -1049,9 +1032,7 @@
         (tts-frame-counts! sess e)
         (gen-loop! sess e (fx+ done n) mx chunk))))
 
-  ;; ---------------------------------------------------------------------------
   ;; FP32 12 Hz codec decoder
-  ;; ---------------------------------------------------------------------------
 
   ;; GEMM y[M,N] = x[M,K] W[N,K]^T (+ bias); tf32 selects the TF32 tensor-core compute mode.
   (def- dg! ((sess rt/RtSession) (e TtsEngine) (x i64) (wt i64) (y i64) (m i64) (n i64) (k i64) (bias i64)) -> bool

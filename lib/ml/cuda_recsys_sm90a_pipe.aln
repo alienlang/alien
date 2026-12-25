@@ -33,9 +33,7 @@
           dcn-sm90a-pipe-fwd-ptx moe-sm90a-pipe-gemm-ptx dcn-sm90a-ws-fwd-ptx
           recsys-sm90a-pipe-all-kernels)
 
-  ;; ---------------------------------------------------------------------------
   ;; 128B Swizzle (Layout_K_SW128_Atom) Constants & Descriptor Math
-  ;; ---------------------------------------------------------------------------
 
   ;; Number of circular SMEM pipeline stages (4 x 32B = 128B/row inside one 8 KiB SW128 block).
   (def wgmma-pipe-num-stages () -> i64 4)
@@ -85,9 +83,7 @@
   (def wgmma-sw128-tid-to-rc ((tid i64)) -> (pair i64 i64)
     (cons (fx+ (fxshl (fxshr tid 4) 3) (fxand tid 7)) (fxand (fxshr tid 3) 1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure Formal Verifiers: SW128 Bijection, 0-Way Bank Conflicts, Pipeline Safety
-  ;; ---------------------------------------------------------------------------
 
   ;; Marks and verifies store==fetch bijection for every (r, k-byte) across stages 0..n-stages-1.
   (def- verify-sw128-bij-loop ((n-stages i64) (st i64) (r i64) (kb i64) (seen !i32-vec)) -> !i32-vec
@@ -211,9 +207,7 @@
   (def wgmma-ws-mbarrier-verify-state-machine ((max-k-tiles i64)) -> bool
     (and (fx>= max-k-tiles 1) (verify-ws-mbar-range 1 max-k-tiles)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Canonical Entry Names & Shared PTX Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when mode is a supported pipelined MoE GEMM mode ('swiglu, 'relu, or 'down).
   (def recsys-sm90a-pipe-mode-ok-p ((mode sym)) -> bool
@@ -346,9 +340,7 @@
           (if (equal pfx "DCN") (list (cat "  bra " lp ";")) nil))
         nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared DCN-V2 Guards, Epilogue & Scalar Fallback
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits 719 guards (blockDim, gridDim upper-bounds, n==k, 64-bit buffer lengths, alignment) for DCN-V2.
   (def- emit-dcn-guards ((prec sym) (ntid i64)) -> (list str)
@@ -420,9 +412,7 @@
           '("DCN_DONE:" "  ret;" "}"))
         nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. 4-Stage SW128 Pipelined & Warp-Specialized DCN-V2 Cross Layer
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits common DCN-V2 PTX header, params, guards, and fast-path tile check for pipe (128t) or ws (256t).
   (def- emit-dcn-prologue ((nm str) (prec sym) (ws bool)) -> (list str)
@@ -464,9 +454,7 @@
             (emit-dcn-epi-and-scalar prec 128 "%r_tid"))
           nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. 4-Stage SW128 Pipelined Count-Skipping Sparse MoE GEMM (SwiGLU/ReLU/Down)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits 64-bit overflow-checked mul.lo (%g_need = %g_tmp * dim) + 60-bit cap trap.
   (def- emit-moe-mul60 ((dim str)) -> (list str)
@@ -584,9 +572,7 @@
             '("MOE_DONE:" "  ret;" "}"))
           nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Warp-Specialized Async mbarrier Producer/Consumer DCN-V2 (256 threads)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits circular 3-stage index + phase advance for warp-specialized producer/consumer loops.
   (def- emit-ws-stage-step ((bk i64) (extra (list str)) (loop-lbl str)) -> (list str)
@@ -617,9 +603,7 @@
             (emit-dcn-epi-and-scalar prec 256 "%r_wtid"))
           nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel Specification Catalog
-  ;; ---------------------------------------------------------------------------
 
   ;; Helper building a sm_90a kernel spec with block size blk.
   (def- pipe-spec ((nm str) (ptx str) (blk i64)) -> s90/RecsysSm90aKSpec

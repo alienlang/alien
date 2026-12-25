@@ -116,16 +116,13 @@
   (def with-pw6 ((ext any) (members any)) -> any
     (put ext "pw6" members))
 
-  ;; The rt-op kernel's expression for a node the CR6 plan ran as an rt-op, or nil to use the
-  ;; cluster expression. Keeps a CR7 plan bitwise equal to the CR6 plan node by node.
+  ;; The rt-op kernel's expression for a node the CR6 plan ran as an rt-op, or nil to use the cluster expression. Keeps a CR7 plan bitwise equal to the CR6 plan node by node.
   (def ext-rt-expr ((ext any) (idx i64) (op sym) (args (list any))) -> any
     (if (and (ext-cuda-p ext) (approx-unary-p op) (not (has (get-or ext "pw6" (map)) idx)))
       (cops/unary-body-expr op 'f32 (car args))
       nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small list helpers shared with fuse.aln
-  ;; ---------------------------------------------------------------------------
 
   ;; Inserts idx into an ascending list, keeping cluster bindings in topological order.
   ;; @opt-hot
@@ -141,9 +138,7 @@
   (def push-entries ((es (list any)) (k i64) (acc any)) -> any
     (if (null es) acc (push-entries (cdr es) k (cons (nth k (car es)) acc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Context construction: exclusive axis sums
-  ;; ---------------------------------------------------------------------------
 
   ;; Unwraps a shape-module (ok . info) result, or returns nil on any error.
   (def- ok-info ((r any)) -> any
@@ -153,14 +148,11 @@
   (def- materialized-p ((n gr/MlNode)) -> bool
     (let ((k (gr/mlnode-kind n))) (or (eq k 'op) (eq k 'input) (eq k 'const))))
 
-  ;; The daemon reroutes a generic axis sum to its tiled column reduction (rt_cuda_colred.h
-  ;; rt_colred_try_route) for these extents; a fused serial loop would be slower and could round
-  ;; differently, so such sums stay rt-ops.
+  ;; The daemon reroutes a generic axis sum to its tiled column reduction (rt_cuda_colred.h rt_colred_try_route) for these extents; a fused serial loop would be slower and could round differently, so such sums stay rt-ops.
   (def- colred-routed-p ((outer i64) (alen i64) (inner i64)) -> bool
     (and (fx>= alen 8) (fx>= inner 2) (not (and (fx< inner 32) (fx< alen 64))) (fx<= outer 65535)))
 
-  ;; Accepts reduce-axis extents that the daemon runs serially per output, else nil. rsum-loop emits
-  ;; alen, inner and alen*inner as i32 literals, so larger extents stay rt-ops.
+  ;; Accepts reduce-axis extents that the daemon runs serially per output, else nil. rsum-loop emits alen, inner and alen*inner as i32 literals, so larger extents stay rt-ops.
   (def- serial-dims ((d any)) -> any
     (if (and (pairp d) (fx<= (cadr d) (i32-max)) (fx<= (at d 2) (i32-max))
              (fx<= (fx* (cadr d) (at d 2)) (i32-max)) (not (colred-routed-p (car d) (cadr d) (at d 2))))
@@ -203,9 +195,7 @@
   (def make-ext ((nodes (list gr/MlNode)) (nmap vec) (counts i64-vec) (out-set u8-vec)) -> any
     (collect-rsums nodes nmap counts out-set (put (map) "cuda" t)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Read-through input classification
-  ;; ---------------------------------------------------------------------------
 
   ;; Drops unit dimensions and merges dimension pairs that are contiguous with each other.
   ;; @opt-hot
@@ -308,8 +298,7 @@
       ((fx< k -1) (prod-n (fx+ k 1) (cdr xs) acc))
       (t (prod-n (if (fx< k 0) k (fx- k 1)) (cdr xs) (fx* acc (car xs))))))
 
-  ;; Classifies an outside cluster input as a strided view, concat or exclusive axis sum read in place.
-  ;; A slice stored by its source's kernel is read from its own buffer.
+  ;; Classifies an outside cluster input as a strided view, concat or exclusive axis sum read in place. A slice stored by its source's kernel is read from its own buffer.
   (def ext-input-class ((ext any) (nmap vec) (idx i64) (target-sh (list i64))) -> any
     (let ((n (at nmap idx)))
       (cond
@@ -323,9 +312,7 @@
            (if (pairp d) (list src (list 'rsum idx (cadr d) (at d 2))) nil)))
         (t nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Slice stores: a kernel computing a source also writes its slices
-  ;; ---------------------------------------------------------------------------
 
   ;; Records the slices (node -> store info) that their source's pointwise kernel writes directly.
   (def with-stores ((ext any) (stores any)) -> any
@@ -348,8 +335,7 @@
               (prod-n (fx- -2 ax) ssh 1) (cadr a) (at a 2))
         nil)))
 
-  ;; Writes a store member's value(s) into its output parameter p: the source value (first of syms) into a
-  ;; slice when in range, or each concat part value (syms in part order) at its offset in the concat.
+  ;; Writes a store member's value(s) into its output parameter p: the source value (first of syms) into a slice when in range, or each concat part value (syms in part order) at its offset in the concat.
   (def ext-store ((ext any) (idx i64) (p sym) (syms (list any))) -> any
     (let ((info (get (get ext "stored") idx)))
       (if (eq (car info) 'concat) (concat-store info p syms) (slice-store info p (car syms)))))
@@ -365,9 +351,7 @@
       (list 'let* (list '(li32 i32 (cast i32 idx64)) (list 'sa 'i32 (if (fx= outer 1) q (list '% q alen))))
             (list 'if (list '>= 'sa s0) (list 'if (list '< 'sa e0) (list 'put! p (list 'cast 'i64 dst) vsym))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel code generation for read-through inputs
-  ;; ---------------------------------------------------------------------------
 
   ;; Kernel variable bound to a read-through input's value.
   (def ext-var ((mode any)) -> sym
@@ -479,17 +463,13 @@
       (let ((m (car modes)) (rest (ext-wrap (cdr modes) (fx+ i 1) body)))
         (if (and (pairp m) (eq (car m) 'rsum)) (rsum-loop m (sym (cat "in" (str i))) rest) rest))))
 
-  ;; ---------------------------------------------------------------------------
   ;; CR8: graph-level top-K as a fusion boundary
-  ;; ---------------------------------------------------------------------------
 
-  ;; True for the paired outputs of gr/op-topk. Pointwise clusters never absorb them (they stay rt-ops that
-  ;; read one materialized score buffer), and lowering emits one TOPK_F32 shared by both siblings.
+  ;; True for the paired outputs of gr/op-topk. Pointwise clusters never absorb them (they stay rt-ops that read one materialized score buffer), and lowering emits one TOPK_F32 shared by both siblings.
   (def topk-op-p ((op sym)) -> bool
     (or (eq op 'topk-values) (eq op 'topk-indices)))
 
-  ;; Returns (ok b . n) for a top-K of k over f32 scores of shape (rows flattened, last dim n), or (err . msg)
-  ;; when the scores are not f32, rank 0, or k is outside 0 <= k <= n < 2^31 (the TOPK_F32 contract).
+  ;; Returns (ok b . n) for a top-K of k over f32 scores of shape (rows flattened, last dim n), or (err . msg) when the scores are not f32, rank 0, or k is outside 0 <= k <= n < 2^31 (the TOPK_F32 contract).
   (def topk-dims ((dt sym) (shape (list i64)) (k any)) -> (pair sym any)
     (cond
       ((not (eq dt 'f32)) (cons 'err "ml-exec-compiled!: op-topk requires f32 scores"))
@@ -500,8 +480,7 @@
            (cons 'err "ml-exec-compiled!: op-topk requires 0 <= k <= last_dim < 2^31")
            (cons 'ok (cons (if (fx= n 0) 0 (fx/ total n)) n)))))))
 
-  ;; Lowering memo key of the TOPK_F32 that serves every topk-values / topk-indices node over the same
-  ;; score ref and k, so a plan consuming both outputs (in any order) runs the selection exactly once.
+  ;; Lowering memo key of the TOPK_F32 that serves every topk-values / topk-indices node over the same score ref and k, so a plan consuming both outputs (in any order) runs the selection exactly once.
   (def topk-memo-key ((sref str) (k i64)) -> str
     (cat "__topk:" sref ":" (str k)))
 
@@ -523,9 +502,7 @@
       ((fx= (byte line i) b) i)
       (t (index-from line b (fx+ i 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; CR8: gather read-through and concat stores
-  ;; ---------------------------------------------------------------------------
 
   ;; Kernel slice element type of a cluster input of dtype dt (gather index buffers are integer slices).
   (def param-elem-ty ((dt sym)) -> sym
@@ -570,8 +547,7 @@
         (and (eq (gr/mlnode-dtype (at nmap (car ns))) 'f32) (equal (gr/mlnode-shape (at nmap (car ns))) psh)
              (same-parts-p (cdr ns) nmap psh))))
 
-  ;; Returns (concat outer alen inner total-alen) for an f32 concat of two or more nonempty parts of one
-  ;; shape, which the kernel computing those parts can write directly (no concat launch), else nil.
+  ;; Returns (concat outer alen inner total-alen) for an f32 concat of two or more nonempty parts of one shape, which the kernel computing those parts can write directly (no concat launch), else nil.
   (def concat-store-info ((n gr/MlNode) (nmap vec)) -> any
     (let* ((ins (gr/mlnode-input-idxs n)) (shape (gr/mlnode-shape n)) (rank (length shape)) (a (gr/mlnode-attrs n))
            (ax (if (and (pairp a) (fixnump (car a))) (if (fx< (car a) 0) (fx+ (car a) rank) (car a)) -1))
@@ -582,8 +558,7 @@
         (list 'concat (prod-n ax psh 1) (nth ax psh) (prod-n (fx- -2 ax) psh 1) (nth ax shape))
         nil)))
 
-  ;; Writes part value j of syms at its concat offset: part element e lands at
-  ;; (e / blk) * total + j * blk + e % blk, blk = alen * inner, total = total-alen * inner.
+  ;; Writes part value j of syms at its concat offset: part element e lands at (e / blk) * total + j * blk + e % blk, blk = alen * inner, total = total-alen * inner.
   (def- concat-store ((info any) (p sym) (syms (list any))) -> any
     (let* ((outer (at info 1)) (blk (fx* (at info 2) (at info 3))) (total (fx* (at info 4) (at info 3)))
            (base (if (fx= outer 1) 'li32 (list '+ (list '* (list '/ 'li32 blk) total) (list '% 'li32 blk)))))

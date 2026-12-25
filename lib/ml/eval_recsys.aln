@@ -60,9 +60,7 @@
   ;; Paired cluster-bootstrap confidence interval for normalized-entropy delta.
   (struct BootstrapCi (mean-delta f64) (ci-lo f64) (ci-hi f64) (p-improve f64) (n-boot i64) (n-clusters i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Scalar primitives
-  ;; ---------------------------------------------------------------------------
 
   ;; Unboxed module-private logit clamp into [-50.0, 50.0], preserving NaN/sNaN bits unchanged.
   (defmacro clamp-logit-u (z)
@@ -135,9 +133,7 @@
       (let ((w (scale-w (f64-vec-ref weights i) sc)) (y (f64-vec-ref labels i)))
         (prev-loop-rescaled labels weights sc (fx+ i 1) n (f64+ wsum w) (f64+ wysum (f64* w y))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Weighted prevalence, BCE, NE, calibration ratio, and ECE
-  ;; ---------------------------------------------------------------------------
 
   ;; Accumulates unscaled weighted positive rate numerator and denominator with weight validation.
   ;; @opt-hot
@@ -290,10 +286,7 @@
               (if (num/f64-le wsum 0.0) (num/f64-nan)
                 (f64/ (ece-sum-loop (at st 0) (at st 1) (at st 2) 0 nb 0.0) wsum))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Exact weighted ROC-AUC via zero-alloc-per-pass ping-pong threaded mergesort
-  ;; (with zero-alloc sorted fast path and L1-hot 8-element insertion runs)
-  ;; ---------------------------------------------------------------------------
+  ;; Exact weighted ROC-AUC via zero-alloc-per-pass ping-pong threaded mergesort (with zero-alloc sorted fast path and L1-hot 8-element insertion runs)
 
   ;; Initializes affine permutation vector out[i..n) = i.
   ;; @opt-hot
@@ -457,9 +450,7 @@
       (make-evalsummary n (at st0 0) pw h0 wbce ne (weighted-roc-auc logits labels weights) cal
         (weighted-ece-from-logits logits labels weights n-bins))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Stratified slice-level NE diagnostics
-  ;; ---------------------------------------------------------------------------
 
   ;; Accumulates per-group counts, weights, labels, predicted probs, and BCE losses across rows [i, n).
   (def- slice-acc-loop ((logits f64-vec) (labels f64-vec) (weights f64-vec) (gids i64-vec)
@@ -548,9 +539,7 @@
                           (f64-vec-make n-groups 0.0) (f64-vec-make n-groups 0.0) (f64-vec-make n-groups 0.0) 0 n)))
                (slice-build-loop (at st 0) raw-ws (at sc 0) (at sc 1) (at sc 2) (at sc 3) 0 n-groups nil))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact damped-Newton 2-parameter Platt / temperature+bias logit calibration
-  ;; ---------------------------------------------------------------------------
 
   ;; Clamps f64 x into [lo, hi] for projected Newton calibration bounds.
   (def- clamp-box ((x f64) (lo f64) (hi f64)) -> f64 (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
@@ -653,9 +642,7 @@
            (post-logits (apply-platt-calibration logits (make-plattcal a b it-used pre-ne pre-ne))))
       (make-plattcal a b it-used pre-ne (weighted-ne-from-logits post-logits labels weights))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Request/cluster-level paired bootstrap CI for NE(B) - NE(A)
-  ;; ---------------------------------------------------------------------------
 
   ;; Overflow- and subnormal-safe rescaled cluster aggregation loop for paired-bootstrap-ne-delta.
   (def- boot-agg-loop-rescaled ((la f64-vec) (lb f64-vec) (labels f64-vec) (weights f64-vec)
@@ -880,9 +867,7 @@
          ",\"base_entropy\":" (json-f64 (evalsummary-base-entropy s)) ",\"bce\":" (json-f64 (evalsummary-weighted-bce s))
          ",\"ne\":" (json-f64 (evalsummary-ne s)) ",\"roc_auc\":" (json-f64 (evalsummary-roc-auc s))
          ",\"cal_ratio\":" (json-f64 (evalsummary-cal-ratio s)) ",\"ece\":" (json-f64 (evalsummary-ece s)) "}"))
-  ;; ---------------------------------------------------------------------------
   ;; Causal Streaming / Online Calibration & Windowed Drift Evaluation
-  ;; ---------------------------------------------------------------------------
 
   ;; Per-window causal streaming calibration and normalized-entropy metrics.
   (struct StreamingWindowMetric (window-idx i64) (count i64) (weight-sum f64) (weighted-pos-rate f64)

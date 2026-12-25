@@ -51,12 +51,9 @@
           fln-train-plan-compile-for! fln-train-plan-compile!
           fln-plan-run! fln-plan-free!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configs, Validation, Geometry, and Naming
-  ;; ---------------------------------------------------------------------------
 
-  ;; Fused LayerNorm/RMSNorm config: dt ('bf16/'f16/'f32), norm ('ln/'rms), act ('none/'silu),
-  ;; optional resid/bias/save-h/dh-skip flags, shape [m, d], and variance floor eps > 0.
+  ;; Fused LayerNorm/RMSNorm config: dt ('bf16/'f16/'f32), norm ('ln/'rms), act ('none/'silu), optional resid/bias/save-h/dh-skip flags, shape [m, d], and variance floor eps > 0.
   (struct FusedLnCfg
     (dt sym) (norm sym) (act sym) (has-resid bool) (has-bias bool)
     (save-h bool) (has-dh-skip bool) (m i64) (d i64) (eps f64))
@@ -183,9 +180,7 @@
   (def fln-bwd-s1-name ((dt sym) (d i64)) -> str (cat "fln_bwd_s1_" (_cu/dt-tag dt) "_d" (str d)))
   (def fln-param-s2-name ((dt sym)) -> str (cat "fln_param_s2_" (_cu/dt-tag dt)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-Level PTX Helpers (128-bit v4 loads/stores, scalar fallback, warp/CTA reduce)
-  ;; ---------------------------------------------------------------------------
 
   (def- join-nl ((xs (list str))) -> str
     (cond
@@ -248,8 +243,7 @@
       (list (cat "  cvt.rn.bf16x2.f32 " dst ", " fhi ", " flo ";"))
       (list (cat "  cvt.rn.f16x2.f32 " dst ", " fhi ", " flo ";"))))
 
-  ;; Load vw elements (8 halfs or 4 f32) from [%rd_addr] into f32 regs f[base..base+vw-1].
-  ;; Uses fast 128-bit ld.global.nc.v4.b32 when %p20 is true, else elementwise scalar fallback!
+  ;; Load vw elements (8 halfs or 4 f32) from [%rd_addr] into f32 regs f[base..base+vw-1]. Uses fast 128-bit ld.global.nc.v4.b32 when %p20 is true, else elementwise scalar fallback!
   (def- ld-vec-f32 ((tag str) (dt sym) (addr str) (fbase i64)) -> (list str)
     (let ((vw (_cu/vec-w dt)) (es (if (eq dt 'f32) 4 2))
           (lb-s (cat "L_LDS_" tag)) (lb-d (cat "L_LDD_" tag)))
@@ -327,13 +321,11 @@
           (cat "  add.rn.f32 " tmp ", " tmp ", 0f3f800000;")
           (cat "  rcp.rn.f32 " dst ", " tmp ";")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 1: Single-Pass Register-Resident Fused Forward
   ;;   h = x + (resid?) + (bias?) -> LN/RMSNorm -> (SiLU?) -> out (+ h_out?, rstd, mean?)
   ;;   Params: x[M,D], resid[M,D], bias[D], gamma[D], beta[D], out[M,D], h_out[M,D],
   ;;           rstd[M], mean[M], u32 M, f32 eps, u32 flags
   ;;   Unused optional pointers pass any valid non-aliasing dummy (e.g. x/gamma) when bit=0.
-  ;; ---------------------------------------------------------------------------
 
   ;; Emit single-f32 warp/group sum reduction across `tpr` threads using scratch t0 (0 SMEM for tpr<=32).
   (def- reduce-sum1 ((tag str) (tpr i64) (s0 str) (t0 str)) -> (list str)
@@ -372,8 +364,7 @@
           (_cu/lfor 0 vw (lambda ((j i64))
             (list (cat "  add.rn.f32 %f50, %f50, %f" (str (fx+ fb-h j)) ";")))))))))
 
-  ;; Forward helper: 2-pass register-resident centered variance sum((h - mean)^2) into %f51 (0 extra HBM!).
-  ;; Leaves centered (h - mean) in %f0.. so fwd-norm-store multiplies directly by rstd.
+  ;; Forward helper: 2-pass register-resident centered variance sum((h - mean)^2) into %f51 (0 extra HBM!). Leaves centered (h - mean) in %f0.. so fwd-norm-store multiplies directly by rstd.
   (def- fwd-center-var ((ept i64)) -> (list str)
     (_cu/lfor 0 ept (lambda ((j i64))
       (let ((fh (cat "%f" (str j))))
@@ -467,14 +458,12 @@
   ;; Default sm_80 PTX for fused forward.
   (def fln-fwd-ptx ((dt sym) (d i64)) -> str (fln-fwd-ptx-for "sm_80" dt d))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 2: Deterministic 0-Atomic Register-Resident Backward Stage 1
   ;;   1 CTA = 1 split sp in [0, S), grid-striding rows m = sp, sp+S, ... < M.
   ;;   Hoists gamma, beta, and FP32 dgamma/dbeta/dbias accumulators in registers!
   ;;   Params: d_out[M,D], h[M,D], gamma[D], beta[D], rstd[M], mean[M], dh_skip[M,D],
   ;;           dx[M,D], dg_part[S,D], db_part[S,D], dbias_part[S,D], u32 M, u32 S, u32 flags
   ;;   flags: bit0=rms, bit1=silu, bit2=has_bias, bit3=has_dh_skip.
-  ;; ---------------------------------------------------------------------------
 
   ;; Emit deterministic multi-row CTA param store (when rpc > 1, reduces rpc row-groups via 8 KiB sm_p).
   (def- bwd-store-param ((tag str) (rpc i64) (d i64) (tpr i64) (vw i64) (nvec i64)
@@ -629,11 +618,7 @@
   ;; Default sm_80 PTX for backward stage 1.
   (def fln-bwd-s1-ptx ((dt sym) (d i64)) -> str (fln-bwd-s1-ptx-for "sm_80" dt d))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Kernel 3: Deterministic Backward Stage 2 Param Gradient Reduction
-  ;;   Reduces dg_part[S,D] -> dgamma[D], (db_part -> dbeta), (dbias_part -> dbias)
-  ;;   256 threads, grid = (ceil(D/256), 1, 1). flags: bit0=rms, bit2=has_bias.
-  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: Deterministic Backward Stage 2 Param Gradient Reduction Reduces dg_part[S,D] -> dgamma[D], (db_part -> dbeta), (dbias_part -> dbias) 256 threads, grid = (ceil(D/256), 1, 1). flags: bit0=rms, bit2=has_bias.
 
   (def- st-f32-as-dt ((dt sym) (addr str) (freg str) (pred str)) -> (list str)
     (let ((p (if (fx= (len pred) 0) "  " (cat "  @" pred " "))))
@@ -682,9 +667,7 @@
   ;; Default sm_80 PTX for stage-2 parameter reduction.
   (def fln-param-s2-ptx ((dt sym)) -> str (fln-param-s2-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; 45-Kernel Catalog & CUDA-Graph PLAN_CREATE Builders / Lifecycles
-  ;; ---------------------------------------------------------------------------
 
   (def- dim-kernels ((arch str) (dt sym) (ds (list i64))) -> (list FlnKSpec)
     (if (null ds) nil

@@ -43,9 +43,7 @@
           gpu-transport-close!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h)
-  ;; ---------------------------------------------------------------------------
 
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -100,9 +98,7 @@
   (extern-c c-stats "alien_ml_ffi_stats" ((st c-ptr) (hs c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
   (extern-c c-scratch-cas "alien_ml_ffi_scratch_cas" ((word c-ptr) (expected u32) (desired u32)) -> u32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Context and transport structs
-  ;; ---------------------------------------------------------------------------
 
   ;; Per-context in-process GPU FFI session with CAS-gated reusable C scratch buffers.
   (struct FfiGpuCtx
@@ -147,9 +143,7 @@
 
   (def- cell-inline-cap () -> i64 192)
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when s contains NUL, LF, or CR framing bytes.
   (def- has-ctl-p ((s str)) -> bool
@@ -183,9 +177,7 @@
           (cons 'err (cat ctx ": expected integer, got '" (car toks) "'"))
           (parse-i64-tokens (cdr toks) ctx (cons v acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; FFI error reporting and scratch CAS gate
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads this thread's last error message from libalien_ml_rt.so.
   (def- last-error () -> str !ffi
@@ -267,9 +259,7 @@
   (def- bulk-done ((b (pair i64 bool))) -> bool !ffi
     (if (and (cdr b) (not (fx= (car b) 0))) (progn (c-free (car b)) t) nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Lifecycle and status
-  ;; ---------------------------------------------------------------------------
 
   ;; Opens an independent per-context in-process GPU/CPU runtime (device-id < 0 uses default/env).
   (def ffi-gpu-open ((backend str) (device-id i64) (threads i64)) -> (pair sym any) !ffi
@@ -329,9 +319,7 @@
     (let ((r (ffi-gpu-stats ctx)))
       (if (eq (car r) 'ok) (car (cdr r)) -1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zero-IPC raw command dispatch and CUDA sync
-  ;; ---------------------------------------------------------------------------
 
   ;; Executes one raw command (either bare "VERB ..." or full "V1 <id> VERB ...") via alien_ml_ffi_exec_cmd.
   (def ffi-gpu-raw-cmd ((ctx FfiGpuCtx) (line str)) -> (pair sym any) !ffi
@@ -431,9 +419,7 @@
       (let ((rc (c-cuda-sync (ffigpuctx-st ctx))))
         (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-sync!" rc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Direct CUDA Graph fast paths (zero string parsing)
-  ;; ---------------------------------------------------------------------------
 
   ;; Begins CUDA Graph stream capture via alien_ml_ffi_cgraph_begin.
   (def ffi-gpu-cgraph-begin! ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
@@ -486,9 +472,7 @@
        (let ((rc (c-cgraph-free (ffigpuctx-st ctx) gid)))
          (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-cgraph-free!" rc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Direct single & batched multi-tensor transfers, EXT_MULTI, and PLAN_RUN
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates and uploads a new tensor from raw little-endian bytes, returning (ok . handle).
   (def ffi-gpu-upload-new! ((ctx FfiGpuCtx) (dtype str) (numel i64) (raw str)) -> (pair sym any) !ffi
@@ -572,8 +556,7 @@
        (let ((rc (c-upload-direct (ffigpuctx-st ctx) h ptr nbytes)))
          (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-upload-ptr!" rc))))))
 
-  ;; Stream-ordered async H2D upload from host pointer ptr into GPU handle h (prefer pinned memory; keep ptr live
-  ;; and unmodified until ffi-gpu-sync! completes; rejected during capture or an adopted DLPack stream).
+  ;; Stream-ordered async H2D upload from host pointer ptr into GPU handle h (prefer pinned memory; keep ptr live and unmodified until ffi-gpu-sync! completes; rejected during capture or an adopted DLPack stream).
   (def ffi-gpu-upload-ptr-async! ((ctx FfiGpuCtx) (h i64) (ptr i64) (nbytes i64)) -> (pair sym any) !ffi
     (cond
       ((dead-p ctx) (dead-err "ffi-gpu-upload-ptr-async!"))
@@ -598,8 +581,7 @@
          (close-cell ctx oc)
          res))))
 
-  ;; Stream-ordered async D2H download from GPU handle h into host pointer dst (prefer pinned memory; keep dst live
-  ;; and untouched until ffi-gpu-sync! completes; rejected during capture or an adopted DLPack stream).
+  ;; Stream-ordered async D2H download from GPU handle h into host pointer dst (prefer pinned memory; keep dst live and untouched until ffi-gpu-sync! completes; rejected during capture or an adopted DLPack stream).
   (def ffi-gpu-download-ptr-async! ((ctx FfiGpuCtx) (h i64) (dst i64) (cap i64)) -> (pair sym any) !ffi
     (cond
       ((dead-p ctx) (dead-err "ffi-gpu-download-ptr-async!"))
@@ -993,9 +975,7 @@
           (cons 'ok (cons (read-u64-arr oh-p (fx- nout 1) nil) (read-u64-arr onb-p (fx- nout 1) nil))))
         (ffi-err "ffi-gpu-plan-sync-io!" rc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unified Dual-Transport Facade ('ffi in-process vs 'daemon POSIX SHM SPSC)
-  ;; ---------------------------------------------------------------------------
 
   ;; True when tr uses the in-process zero-IPC FFI transport.
   (def gpu-transport-is-ffi ((tr GpuTransport)) -> bool

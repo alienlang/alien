@@ -505,8 +505,7 @@
   (def- f32-or-v4-ty-p ((ty ir/Ty)) -> bool
     (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
 
-  ;; Close monotonicity implications among `expr-facts-mask` bits in O(1):
-  ;; bits: 0=NN 1=FIN 2=I32 3=S14 4=S12 5=E125 6=NPE 7=UNIT 8=U12 9=GE1 10=POS 11=S12S2; 13..21=LO-CLAMP 23..31=HI-CLAMP.
+  ;; Close monotonicity implications among `expr-facts-mask` bits in O(1): bits: 0=NN 1=FIN 2=I32 3=S14 4=S12 5=E125 6=NPE 7=UNIT 8=U12 9=GE1 10=POS 11=S12S2; 13..21=LO-CLAMP 23..31=HI-CLAMP.
   (def- facts-close ((m i64)) -> i64
     (let* ((m1 (if (not (fx= (fxand m 256) 0)) (fxor m 544) m))
            (m2 (if (not (fx= (fxand m1 192) 0)) (fxor m1 32) m1))
@@ -556,8 +555,7 @@
             (let ((ce (fxand c 4286578688))) (and (fx>= ce 1065353216) (fx<= ce 1166016512)))))
       (_ nil)))
 
-  ;; `(cons head kids)` view of index `i` as an `XIdx` node: index children become dummies in
-  ;; `head` and are returned as `XIdx` kids, so index nodes share the expression node budget.
+  ;; `(cons head kids)` view of index `i` as an `XIdx` node: index children become dummies in `head` and are returned as `XIdx` kids, so index nodes share the expression node budget.
   (def- iexpr-split ((i ir/IExpr)) -> (pair ir/Expr (list ir/Expr))
     (let ((d (ir/IConst 0)))
       (match i
@@ -568,8 +566,7 @@
         ((ir/IMask k x) (cons (ir/XIdx (ir/IMask k d)) (list (ir/XIdx x))))
         ((ir/IClamp lo hi x) (cons (ir/XIdx (ir/IClamp lo hi d)) (list (ir/XIdx x)))))))
 
-  ;; `(cons head kids)` view of `e`: `head` keeps the constructor and bit-exact scalar fields
-  ;; (as `opt/expr-bit-eq-p`) with children as dummies, so `equal` heads mean equal nodes.
+  ;; `(cons head kids)` view of `e`: `head` keeps the constructor and bit-exact scalar fields (as `opt/expr-bit-eq-p`) with children as dummies, so `equal` heads mean equal nodes.
   (def- expr-split ((e ir/Expr)) -> (pair ir/Expr (list ir/Expr))
     (let ((d (ir/XIn 0)) (z (ir/IConst 0)))
       (match e
@@ -632,8 +629,7 @@
                            (if (not (fx= (fxand ma 64) 0)) 2 0)) r2)))
           (_ (values 0 r1))))))
 
-  ;; Budgeted bitmask for `i32` exponent-range facts (`1` = trunc `[-125,125]`, `2` = trunc `[-125,0]`,
-  ;; `4` = floor-or-trunc `[-126,125]`, `8` = floor-or-trunc `[-126,0]`).
+  ;; Budgeted bitmask for `i32` exponent-range facts (`1` = trunc `[-125,125]`, `2` = trunc `[-125,0]`, `4` = floor-or-trunc `[-126,125]`, `8` = floor-or-trunc `[-126,0]`).
   (def- i32-e125-mask-b ((nn (map str bool)) (e ir/Expr) (rem i64)) -> (values i64 i64)
     (if (fx<= rem 0) (values 0 0)
       (let ((r1 (fx- rem 1)))
@@ -1234,8 +1230,7 @@
         ((ir/SOut _ e) (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses e idx um) sp lc))
         ((ir/SDelayWrite _ v) (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses v idx um) sp lc)))))
 
-  ;; Single-pass O(|ss| log |ss|) copy propagation applying active rename map `ren` (incl. pre-SSet KState reads).
-  ;; Pre-SSet renames require `nm-lu <= w-pos`, so no read after `SSet nm` can ever reference a renamed copy of `nm`.
+  ;; Single-pass O(|ss| log |ss|) copy propagation applying active rename map `ren` (incl. pre-SSet KState reads). Pre-SSet renames require `nm-lu <= w-pos`, so no read after `SSet nm` can ever reference a renamed copy of `nm`.
   (def- cp-walk ((ss (list ir/Stmt)) (wc (map str i64)) (seen (map str bool)) (ren (map str str))
                  (top-p bool) (idx i64) (um (map str i64)) (sp (map str i64)) (lc (map str i64))
                  (acc (list ir/Stmt))) -> (list ir/Stmt)

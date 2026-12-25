@@ -29,9 +29,7 @@
   (def- (ok-get a) ((r (res/Result a str))) -> a
     (match r ((res/Ok v) v) ((res/Err _) (ok-get r))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public data types and defaults
-  ;; ---------------------------------------------------------------------------
 
   ;; Resource and payload caps for metadata extraction and injection.
   (struct MetaLimits
@@ -53,9 +51,7 @@
   (def meta-default-limits () -> MetaLimits
     (make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 2147483648))
 
-  ;; ---------------------------------------------------------------------------
   ;; Binary helpers and protocol constants
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads unsigned 16-bit big-endian integer from s at offset p.
   (def- u16be-at ((s str) (p i64)) -> i64
@@ -167,9 +163,7 @@
         (err-r "meta: output exceeds max-output-bytes")
         (res/Ok (strbuf-to-str (push-pieces! pieces (strbuf-new total)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Limits validation and strict NUL-free RFC 3629 UTF-8 validation
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates MetaLimits field bounds before starting extraction or injection.
   (def- limits-ok? ((lim MetaLimits)) -> bool
@@ -226,12 +220,9 @@
   (def- valid-xmp-utf8? ((s str)) -> bool
     (utf8-loop s 0 (len s)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Private bounded IFD0 tag 0x0112 locator for 'normalize-to-1
-  ;; ---------------------------------------------------------------------------
 
-  ;; Scans all IFD0 entries for tag 0x0112, rejecting duplicates or non-SHORT/non-1 count.
-  ;; Returns Ok -1 when absent, Ok value-offset when unique and valid, or Err on malformed tag.
+  ;; Scans all IFD0 entries for tag 0x0112, rejecting duplicates or non-SHORT/non-1 count. Returns Ok -1 when absent, Ok value-offset when unique and valid, or Err on malformed tag.
   (def- locate-orient-ifd0 ((exif str) (base i64) (i i64) (cnt i64) (is-le bool) (found i64)) -> (res/Result i64 str)
     (if (fx>= i cnt)
       (res/Ok found)
@@ -287,9 +278,7 @@
            (if (res/err-p nr) (re-err nr) (res/Ok (ok-get nr))))))
       (t (err-r "meta: invalid orient-policy"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared bounded zlib inflation for PNG iCCP and compressed iTXt
-  ;; ---------------------------------------------------------------------------
 
   ;; Inflates a PNG metadata zlib payload with upfront scratch and joint work budget admission.
   (def- inflate-meta ((zdata str) (chunk-len i64) (cap i64) (already i64)
@@ -310,9 +299,7 @@
                ((fx= code -4) (err-r "meta: trailing bytes after zlib stream"))
                (t (err-r (cat "meta: corrupt zlib stream: " msg)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; JPEG metadata extraction and injection
-  ;; ---------------------------------------------------------------------------
 
   ;; State carried across pre-SOS JPEG marker segments during extraction.
   (struct JpegExtSt
@@ -561,9 +548,7 @@
                        (pieces (if (null lead) (cons soi after-lead) (cons soi (cons lead after-lead)))))
                   (join-checked pieces lim)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; PNG metadata extraction and injection
-  ;; ---------------------------------------------------------------------------
 
   ;; State carried while walking PNG chunks during extraction.
   (struct PngExtSt
@@ -819,9 +804,7 @@
           (if (res/err-p mr) (re-err mr)
             (join-checked (cons (png-sig) (cons ihdr (append (ok-get mr) rest))) lim))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; WebP independent RIFF metadata extraction and injection
-  ;; ---------------------------------------------------------------------------
 
   ;; Walks WebP RIFF chunks bounded by <= 65,536 chunks and extracts ICCP, EXIF, and XMP.
   (def- webp-ext-walk ((data str) (pos i64) (rend i64) (cnt i64) (lim MetaLimits)
@@ -1027,9 +1010,7 @@
                          (riff-hdr (cat "RIFF" (cat (enc-u32le (fx+ 4 body-len)) "WEBP"))))
                     (join-checked (cons riff-hdr body) lim)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public unified entrypoints
-  ;; ---------------------------------------------------------------------------
 
   ;; Classifies container magic: 1=JPEG, 2=PNG, 3=WebP, 0=unsupported.
   (def- meta-fmt ((data str) (n i64)) -> i64

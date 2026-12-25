@@ -160,8 +160,7 @@
     (strbuf-push-byte! (strbuf-push-byte! sb (fxand coff 255))
                        (fxor (fxshl (fxand info 15) 4) (fxand op 15))))
 
-  ;; Emit 10 `UWOP_SAVE_XMM128` records for `xmm15` down to `xmm6` in descending prologue offset order.
-  ;; Exact end offsets from `off-sub`: `k=0..3` take 6 B each, `k=4..9` take 9 B each.
+  ;; Emit 10 `UWOP_SAVE_XMM128` records for `xmm15` down to `xmm6` in descending prologue offset order. Exact end offsets from `off-sub`: `k=0..3` take 6 B each, `k=4..9` take 9 B each.
   (def- push-xmm-saves! ((sb !strbuf) (k i64) (off-sub i64)) -> !strbuf
     (if (fx< k 0) sb
       (let* ((end-off (if (fx<= k 3)
@@ -207,8 +206,7 @@
       ;; Pad to 4-byte boundary when `n-codes` is odd.
       (if (fx= (fxand n-codes 1) 1) (oc/push-u16! s4 0) s4)))
 
-  ;; Build `.pdata` bytes, `.xdata` bytes, and `.pdata` `ADDR32NB` relocations for all unwind entries.
-  ;; Section symbols: `0 = .text`, `3 = .xdata`.
+  ;; Build `.pdata` bytes, `.xdata` bytes, and `.pdata` `ADDR32NB` relocations for all unwind entries. Section symbols: `0 = .text`, `3 = .xdata`.
   (def- build-pdata-xdata ((uws (list CoffUnwind)) (psb !strbuf) (xsb !strbuf) (prels (list CoffRel)))
       -> (pair str (pair str (list CoffRel)))
     (if (null uws)
@@ -239,8 +237,7 @@
   (def- index-coff-syms ((syms (list CoffSym)) (idx i64) (acc (map str i64))) -> (map str i64)
     (if (null syms) acc (index-coff-syms (cdr syms) (fx+ idx 1) (map-put acc (CoffSym-name (car syms)) idx))))
 
-  ;; Convert `ObjReloc`s to COFF `.text` relocations (`REL32` for addend `-4`, `REL32_1` for addend `-5`),
-  ;; verifying zero in-section PC bias (`disp32 == 0`) at every relocation site!
+  ;; Convert `ObjReloc`s to COFF `.text` relocations (`REL32` for addend `-4`, `REL32_1` for addend `-5`), verifying zero in-section PC bias (`disp32 == 0`) at every relocation site!
   (def- convert-text-relocs ((rels (list oe/ObjReloc)) (text str) (smap (map str i64))
                              (seen (list i64)) (acc (list CoffRel))) -> (res/Result (list CoffRel) str)
     (if (null rels) (res/Ok (reverse acc))
@@ -266,8 +263,7 @@
                                 (cons (make-CoffRel off sidx (IMAGE-REL-AMD64-REL32-1)) acc)))
           (t (res/Err (cat "x64_obj_coff: unsupported relocation addend " (str ad) " at " (str off))))))))
 
-  ;; Build COFF string table for symbols with `len(name) > 8`, returning `(strtab-bytes . (name -> offset))`.
-  ;; Note: string table offsets start at `4` (bytes `0..3` hold total u32 length including the 4-byte header).
+  ;; Build COFF string table for symbols with `len(name) > 8`, returning `(strtab-bytes . (name -> offset))`. Note: string table offsets start at `4` (bytes `0..3` hold total u32 length including the 4-byte header).
   (def- build-strtab-loop ((syms (list CoffSym)) (sb !strbuf) (off i64) (acc (map str i64)))
       -> (pair str (map str i64))
     (if (null syms)

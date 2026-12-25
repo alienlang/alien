@@ -32,9 +32,7 @@
   (def bf16-any-half-out-p ((out-dt sym) (stored (list any))) -> bool
     (or (bf16-half-dt-p out-dt) (any-stored-half-p stored)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Symbol and 16-bit conversion AST builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Keep the stride parameter and its references identical without a temporary list.
   (def- stride-sym ((j i64) (k i64)) -> sym (sym (cat "s" (str j) "_" (str k))))
@@ -67,9 +65,7 @@
   (def- half-pack-u32 ((dt sym) (lo any) (hi any)) -> any
     (list 'bit-or (half-narrow dt lo) (list 'shl (half-narrow dt hi) '(cast u32 16))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel parameter list
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds (l<j> (slice dt global)) leaf params with u32 storage for 16-bit leaves.
   (def- leaf-params ((dts (list sym)) (j i64) (acc (list any))) -> (list any)
@@ -123,9 +119,7 @@
            (dps (dim-params rank (if (fx> kmin 0) kmin 1) ity ops)))
       (const-params consts 0 (leaf-val-params leaf-modes 0 ity dps))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Per-lane coordinate, leaf-load, and member expression builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits c<k><sfx> = q % d<k> and q' = q / d<k> from dim k down to kmin.
   (def- coord-chain-lane ((k i64) (kmin i64) (ity sym) (q sym) (sfx str) (acc (list any))) -> (list any)
@@ -266,9 +260,7 @@
                                      (bf16-member-expr-lane (car ms) sfx))
                                acc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Output store builders and complete paired-u32 kernel AST
-  ;; ---------------------------------------------------------------------------
 
   ;; Emit both paths in one walk. The odd tail shares lane zero with the full pair for scalar stores.
   ;; @opt-hot

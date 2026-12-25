@@ -99,9 +99,7 @@
     (comm-hidden-us f64)
     (comm-total-us f64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small pure list, numeric, and symbol helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff x is a finite non-negative f64.
   (def- nonneg-f64-p ((x f64)) -> bool
@@ -167,9 +165,7 @@
       ((not (nonneg-f64-p (costmodel-nccl-lat-us cm))) "cost-model: nccl-lat-us must be finite >= 0")
       (t "")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Spec validation, table sharding, and deterministic gradient bucketing
-  ;; ---------------------------------------------------------------------------
 
   ;; Maximum signed 61-bit fixnum (2^60 - 1) used for overflow-safe element and byte arithmetic.
   (def- max-fixnum () -> i64 1152921504606846975)
@@ -352,9 +348,7 @@
       (f64+ (costmodel-nccl-lat-us cm)
             (f64/ (f64 nbytes) (f64* (costmodel-nccl-bw-gbps cm) 1000.0)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2-stream overlapped & 1-stream serialized DAG builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes ring AllReduce bytes transferred per rank for one GradBucket.
   (def- bucket-ring-bytes ((bk GradBucket) (w i64)) -> i64
@@ -493,9 +487,7 @@
                (evs '(ev-tbe-done ev-a2a-done ev-grad-emb-ready ev-a2a-bwd-done ev-bottom-bwd-done ev-ar-done)))
           (cons (append s12 (append s3-pre (append ar-ops s3-post))) evs)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Critical-path solver & fail-closed DAG validator
-  ;; ---------------------------------------------------------------------------
 
   ;; Sums cost-us across all ops (upper bound = fully serialized time).
   (def- sum-op-costs ((ops (list SchedOp)) (acc f64)) -> f64
@@ -945,9 +937,7 @@
                                        de
                                        (validate-metrics-and-events sched done calc-evs)))))))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Top-level schedule builder & speedup estimator
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds and validates an OverlapSchedule for spec and cm, returning (ok . sched) or (err . msg).
   (def overlap-schedule-build ((spec OverlapSpec) (cm CostModel)) -> (pair sym any)

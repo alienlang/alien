@@ -192,8 +192,7 @@
   (def- find-pdata-begin ((recs (list cd/CoffPdataRec)) (bg i64)) -> (? cd/CoffPdataRec)
     (cond ((null recs) nil) ((fx= (cd/coffpdatarec-begin (car recs)) bg) (car recs)) (t (find-pdata-begin (cdr recs) bg))))
 
-  ;; Build exact `(name -> (start . end))` function spans from sorted external `.text` symbols + `.pdata` ends,
-  ;; verifying zero non-NOP/INT3 gaps across the entire `.text` section!
+  ;; Build exact `(name -> (start . end))` function spans from sorted external `.text` symbols + `.pdata` ends, verifying zero non-NOP/INT3 gaps across the entire `.text` section!
   (def- build-fn-spans ((text str) (sorted (list (pair i64 str))) (precs (list cd/CoffPdataRec))
                         (prev-end i64) (smap (map str (pair i64 i64))) (errs (list str)))
       -> (pair (map str (pair i64 i64)) (list str))
@@ -298,9 +297,7 @@
                   (cat "x64_audit_coff: forbidden .pdata reloc type " (str (cd/coffdecrel-rtype r))))))
         (audit-pdata-rels-loop (cdr rels) (ac/add-err errs e)))))
 
-  ;; Build expected descending `UNWIND_CODE` list directly from decoded Win64 prologue instructions!
-  ;; `insns[0]` = `push rbp`, `insns[1]` = `sub rsp, fbytes`, `insns[2..8]` = 7 GPR saves,
-  ;; `insns[9..18]` (if `is-fp`) = 10 `vmovdqa` saves.
+  ;; Build expected descending `UNWIND_CODE` list directly from decoded Win64 prologue instructions! `insns[0]` = `push rbp`, `insns[1]` = `sub rsp, fbytes`, `insns[2..8]` = 7 GPR saves, `insns[9..18]` (if `is-fp`) = 10 `vmovdqa` saves.
   (def- expected-unwind-ops ((fn-start i64) (insns (list dec/DecInsn)) (fbytes i64) (is-fp bool)) -> (list cd/CoffUnwindOp)
     (let* ((end-at (lambda ((idx i64)) -> i64
                      (let ((ins (nth idx insns))) (fx- (fx+ (dec/decinsn-off ins) (dec/decinsn-len ins)) fn-start))))
@@ -468,8 +465,7 @@
                 (fx= (dec/decinsn-dst iad) 4) (fx= (dec/decinsn-imm iad) fbytes)
                 (fx= (dec/decinsn-op ipop) (dec/OP-POP)) (fx= (dec/decinsn-dst ipop) 5)))))
 
-  ;; Audit Win64 FP entry MXCSR setup (`iv[19..24]`), zero mid-body `vldmxcsr`, and full 21-insn FP epilogue
-  ;; (`10x vmovdqa xmm6..15 -> vzeroupper -> vldmxcsr [rsp+56] -> 7 GPRs -> add rsp -> pop rbp -> ret`).
+  ;; Audit Win64 FP entry MXCSR setup (`iv[19..24]`), zero mid-body `vldmxcsr`, and full 21-insn FP epilogue (`10x vmovdqa xmm6..15 -> vzeroupper -> vldmxcsr [rsp+56] -> 7 GPRs -> add rsp -> pop rbp -> ret`).
   (def- audit-win64-fp-mxcsr-exits ((nm str) (insns (list dec/DecInsn)) (iv (vec dec/DecInsn))
                                     (rel-syms (map i64 str)) (fbytes i64) (ret-idxs (list i64))) -> (list str)
     (let* ((i19 (at iv 19)) (i20 (at iv 20)) (i21 (at iv 21))
@@ -533,8 +529,7 @@
                   (t ""))))
         (audit-win64-nonfp-exits nm insns iv (fx+ idx 1) n fbytes ret-idxs (ac/add-err errs e)))))
 
-  ;; Win64 full stack safety audit: protects `[0..223]` (FP) or `[0..55]` (non-FP), forbids red-zone,
-  ;; `lea [rsp]`, SIB `[rsp+idx]`, `[rbp+k]`, mid-body push/pop, and `rsp`/`rbp`/`rbx` corruption!
+  ;; Win64 full stack safety audit: protects `[0..223]` (FP) or `[0..55]` (non-FP), forbids red-zone, `lea [rsp]`, SIB `[rsp+idx]`, `[rbp+k]`, mid-body push/pop, and `rsp`/`rbp`/`rbx` corruption!
   (def- audit-win64-stack ((nm str) (insns (list dec/DecInsn)) (idx i64) (fbytes i64) (is-fp bool)
                            (ret-set (map i64 bool)) (rcx-mod bool) (rbx-init bool) (errs (list str))) -> (list str)
     (if (null insns) errs
@@ -632,8 +627,7 @@
            (e0 (if ok-args nil (list "x64_audit_coff: bad Win64 arg binding in _ring_push_n"))))
       (append e0 (ac/audit-ring-push-order "x64_audit_coff: " "_ring_push_n duplicate prod @ 128 store" "_ring_push_n publishes prod @ 128 before copy" insns -1 -1 0))))
 
-  ;; Verify Win64 `_process`/`_process_interleaved` arg binding (`rbx=rcx, r12=rdx, r13=r8, r14d=r9d` at `insns[25..28]`),
-  ;; immutable ABI base registers, host guards, base-register role checking, and `cons@256`/`pos@260` publication!
+  ;; Verify Win64 `_process`/`_process_interleaved` arg binding (`rbx=rcx, r12=rdx, r13=r8, r14d=r9d` at `insns[25..28]`), immutable ABI base registers, host guards, base-register role checking, and `cons@256`/`pos@260` publication!
   (def- audit-win64-proc ((nm str) (p sc/Program) (insns (list dec/DecInsn))
                           (rel-syms (map i64 str)) (ret-set (map i64 bool))
                           (interleaved bool)) -> (list str)
@@ -768,8 +762,7 @@
            (if (or (fx= op (dec/OP-DIV)) (fx= op (dec/OP-IDIV))) (map-put s1 2 -1) s1)))
         (t sp))))
 
-  ;; Reject forbidden `[rbx]` stores, indexed SIB `[rbx]` stores, OOB slab-ptr stores, and join-point leaks.
-  ;; Tracks proven `reg -> off` (`264 <= off < slab-sz`) with CFG meet at joins and back-edge checks.
+  ;; Reject forbidden `[rbx]` stores, indexed SIB `[rbx]` stores, OOB slab-ptr stores, and join-point leaks. Tracks proven `reg -> off` (`264 <= off < slab-sz`) with CFG meet at joins and back-edge checks.
   (def- audit-nonproc-slab-writes ((nm str) (sfx str) (insns (list dec/DecInsn)) (slab-sz i64)
                                    (sp (map i64 i64)) (prev-imul24 bool) (live bool)
                                    (jt (map i64 (map i64 i64))) (hd (map i64 (map i64 i64)))
@@ -835,8 +828,7 @@
 
   ;; ---- CFG Back-Edges, IR Loop Cap, EFLAGS Provenance & `#DE` Guard Audits ----
 
-  ;; Precompute per-instruction basic-block EFLAGS state in ONE O(N) forward pass:
-  ;; `0` = clobbered/barrier/target entry, `1` = `OP-CMP`, `2` = `OP-VUCOMI`.
+  ;; Precompute per-instruction basic-block EFLAGS state in ONE O(N) forward pass: `0` = clobbered/barrier/target entry, `1` = `OP-CMP`, `2` = `OP-VUCOMI`.
   (def- build-eflags-ok ((iv (vec dec/DecInsn)) (tcnt (map i64 i64)) (i i64) (n i64) (cur i64)
                          (out !u8-vec)) -> u8-vec
     (if (fx>= i n) out
@@ -996,8 +988,7 @@
 
   ;; ---- Top-Level Fail-Closed Windows x64 COFF Auditor ----
 
-  ;; Fail-closed decoded Windows x64 COFF auditor (`audit-x64-coff`).
-  ;; Returns `nil` when all checks pass, or a non-empty list of failure reasons.
+  ;; Fail-closed decoded Windows x64 COFF auditor (`audit-x64-coff`). Returns `nil` when all checks pass, or a non-empty list of failure reasons.
   (def audit-x64-coff ((p sc/Program) (bs str)) -> (list str)
     (match (cd/decode-x64-coff bs)
       ((res/Err m) (list m))

@@ -70,8 +70,7 @@
   (def- sub-dests ((xs any) (acc (list any))) -> (list any)
     (cond ((not (pairp xs)) acc) ((stringp (car xs)) (sub-dests (cdr xs) (cons (car xs) acc)))
           ((and (pairp (car xs)) (all-str-p (car xs))) (sub-dests (cdr xs) (append (car xs) acc))) (t (sub-dests (cdr xs) acc))))
-  ;; Returns immediate child expressions of a GIR v1/v2 expression node (required operand slots kept intact
-  ;; so nil fails closed; only e-cvt-fp8x2 slot 4 is optional).
+  ;; Returns immediate child expressions of a GIR v1/v2 expression node (required operand slots kept intact so nil fails closed; only e-cvt-fp8x2 slot 4 is optional).
   (def- expr-kids ((e any)) -> (list any)
     (let ((tag (car e)) (n (length e)))
       (cond ((mem-sym-p tag '(e-lit e-var e-coord e-slice-len e-slice-aligned)) nil)
@@ -128,8 +127,7 @@
           ((eq ty 'i64) (if (and (>= v -9223372036854775808) (<= v 9223372036854775807)) v nil))
           ((mem-sym-p ty '(u64 b64)) (if (and (>= v 0) (<= v 18446744073709551615)) v nil))
           (t nil)))
-  ;; Decodes a canonical GIR integer literal (fixnum/BigInt or (lo . hi) 32-bit limb pair for 64-bit types)
-  ;; matching ptx_emit_sm80:to-u64-val; returns (ok . exact-int) or (bad . nil) for invalid/out-of-range values.
+  ;; Decodes a canonical GIR integer literal (fixnum/BigInt or (lo . hi) 32-bit limb pair for 64-bit types) matching ptx_emit_sm80:to-u64-val; returns (ok . exact-int) or (bad . nil) for invalid/out-of-range values.
   (def- decode-int-lit ((ty any) (raw any)) -> (pair sym any)
     (cond
       ((and (mem-sym-p ty '(i64 u64 b64)) (pairp raw))
@@ -174,8 +172,7 @@
   (def- all-uniform-p ((es (list any)) (uv any)) -> bool
     (cond ((null es) t) ((expr-uniform-p (car es) uv) (all-uniform-p (cdr es) uv)) (t nil)))
 
-  ;; Immutable per-kernel context: target SM number, PTX ISA, target symbol, params, warp alignment,
-  ;; O(I)-precomputed per-loop fixpoint fuel ceiling, CTA block dims (bx, by, bz, warps), and remaining dyn SMEM budget.
+  ;; Immutable per-kernel context: target SM number, PTX ISA, target symbol, params, warp alignment, O(I)-precomputed per-loop fixpoint fuel ceiling, CTA block dims (bx, by, bz, warps), and remaining dyn SMEM budget.
   (struct V2Ctx (sm i64) (isa i64) (target sym) (pmap any) (warp-ok bool) (max-fuel i64)
                 (bx i64) (by i64) (bz i64) (warps i64) (max-dyn-smem i64) (checked bool))
   ;; Threaded walk state: reg-arrays, SMEM (name -> (elem-ty elem-bytes count)), emitted SMEM PTX symbols,
@@ -301,8 +298,7 @@
         (if (null iv) st
           (let ((end (+ (cdr iv) bw)))
             (if (> end (v2state-ext-smem-req st)) (v2state-with-ext-smem-req st end) st))))))
-  ;; Records a write to local name: fresh s-let pushes onto blocs (deleted on branch exit) without polluting wset/amod;
-  ;; existing-var writes cap uniformity by ucap0 and mark wset & amod. Invalidates prior const/alignment/interval facts.
+  ;; Records a write to local name: fresh s-let pushes onto blocs (deleted on branch exit) without polluting wset/amod; existing-var writes cap uniformity by ucap0 and mark wset & amod. Invalidates prior const/alignment/interval facts.
   (def- v2-def-var ((st V2State) (name any) (u bool) (fresh-p bool)) -> V2State
     (let* ((u1 (and u (not (v2-in-div-p st)))) (c0 (v2state-ucap0 st))
            (cap (if fresh-p u1 (and u1 (or (null c0) (eq (get-or c0 name nil) t)))))
@@ -399,8 +395,7 @@
   (def- smem-ty ((st V2State) (name any)) -> any (let ((d (get-or (v2state-smap st) name nil))) (if (null d) nil (nth 0 d))))
   ;; Returns the static element count of shared array name (0 for extern or undeclared smem).
   (def- smem-len ((st V2State) (name any)) -> i64 (let ((d (get-or (v2state-smap st) name nil))) (if (null d) 0 (nth 2 d))))
-  ;; Typed access check: access type ty equals the declared element type et ('untyped extern smem admits any
-  ;; sized scalar), the index has an integer type, and a stored/atomic value vl (when present) has type ty.
+  ;; Typed access check: access type ty equals the declared element type et ('untyped extern smem admits any sized scalar), the index has an integer type, and a stored/atomic value vl (when present) has type ty.
   (def- typed-acc-err ((what str) (et any) (ty any) (ix any) (vl any) (has-vl bool)) -> any
     (cond ((null et) (cat "T1: " what " target has no declared element type"))
           ((if (eq et 'untyped) (not (and (symbolp ty) (fx> (ir/ty-bytes ty) 0))) (not (eq ty et)))
@@ -408,13 +403,11 @@
           ((not (idx-ty-p (ety ix))) (cat "T1: " what " index must have an integer type"))
           ((and has-vl (not (eq (ety vl) ty))) (cat "T1: " what " value type does not match the element type " (str ty)))
           (t nil)))
-  ;; Typed slice access check for parameter sname (nil element type when sname is not a slice); when
-  ;; allow-u16-carrier is t (plain e-load-global / s-store-global only), u16 slices admit u32 register-carrier accesses.
+  ;; Typed slice access check for parameter sname (nil element type when sname is not a slice); when allow-u16-carrier is t (plain e-load-global / s-store-global only), u16 slices admit u32 register-carrier accesses.
   (def- slice-acc-err ((cx V2Ctx) (what str) (sname any) (ty any) (ix any) (vl any) (has-vl bool) (allow-u16-carrier bool)) -> any
     (let* ((p (slice-of cx sname)) (et (if (null p) nil (cdr p))))
       (typed-acc-err what (if (and allow-u16-carrier (eq et 'u16) (eq ty 'u32)) 'u32 et) ty ix vl has-vl)))
-  ;; Warp-collective convergence: CTA-uniform control (no divergence or divergent return) and a non-empty
-  ;; warp-aligned block. Returns nil when legal or an error string.
+  ;; Warp-collective convergence: CTA-uniform control (no divergence or divergent return) and a non-empty warp-aligned block. Returns nil when legal or an error string.
   (def- warp-conv-err ((cx V2Ctx) (st V2State) (what str)) -> any
     (cond ((v2-in-div-p st) (cat "T1: " what " inside divergent control flow"))
           ((not (v2ctx-warp-ok cx)) (cat "T1: " what " requires a non-empty warp-aligned block size")) (t nil)))
@@ -814,8 +807,7 @@
           ((and is-smem (fx<= slen 0) (> (+ (* (cdr iv) eb) bw) (v2ctx-max-dyn-smem cx)))
            (cat "T1: " who " extern SMEM byte span exceeds target dynamic SMEM capacity"))
           (t nil)))))
-  ;; Checks a v1 s-cp-async or v2 s-cp-async-v2 issue using alignment, exact SMEM bounds, destination span
-  ;; disjointness across all pending copies, and CTA-wide source-slice tracking.
+  ;; Checks a v1 s-cp-async or v2 s-cp-async-v2 issue using alignment, exact SMEM bounds, destination span disjointness across all pending copies, and CTA-wide source-slice tracking.
   (def- v2-check-cp-issue ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
     (let* ((v2 (eq (car s) 's-cp-async-v2)) (op (if v2 (nth 1 s) 'ca)) (bw (if v2 (nth 2 s) 4))
            (sname (if v2 (nth 3 s) (nth 1 s))) (sidx (if v2 (nth 4 s) (nth 3 s))) (seb (smem-eb st sname))
@@ -841,8 +833,7 @@
                    (s1 (cp-set s0 (fx+ (v2state-cp-u s0) 1) (v2state-cp-in s0) 0 ud1 (v2state-cp-gdsts s0) nil))
                    (s2 (v2state-with-cp-srcs s1 (put (v2state-cp-srcs s1) gname t))))
               (cons 'ok (v2-bump-ext s2 sname sidx bw cx))))))))
-  ;; Applies commit_group / wait_group N / wait_all: single-thread CTAs drain per-group cp-gdsts on wait N;
-  ;; multi-thread CTAs retain all pending destination spans & cp-srcs until CTA-wide s-sync.
+  ;; Applies commit_group / wait_group N / wait_all: single-thread CTAs drain per-group cp-gdsts on wait N; multi-thread CTAs retain all pending destination spans & cp-srcs until CTA-wide s-sync.
   (def- v2-check-cp-sync ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
     (let* ((tag (car s)) (n (length s)) (u (v2state-cp-u st)) (in (v2state-cp-in st)) (tl (v2state-cp-tail st))
            (ud (v2state-cp-udsts st)) (gd (v2state-cp-gdsts st))
@@ -932,8 +923,7 @@
   (def- ldm-num ((w any)) -> i64
     (cond ((mem-sym-p w '(x1 m8n8.x1)) 1) ((mem-sym-p w '(x2 m8n8.x2)) 2) ((mem-sym-p w '(x4 m8n8.x4)) 4)
           ((and (int-p w) (or (= w 1) (= w 2) (= w 4))) w) (t 0)))
-  ;; Checks s-ldmatrix: warp convergence, distinct declared b32/u32/f16x2/bf16x2 destinations, declared SMEM,
-  ;; unified single-pass 16-byte alignment & span check, and cp.async drain.
+  ;; Checks s-ldmatrix: warp convergence, distinct declared b32/u32/f16x2/bf16x2 destinations, declared SMEM, unified single-pass 16-byte alignment & span check, and cp.async drain.
   (def- v2-check-ldmatrix ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
     (let* ((ok-n (fx= (length s) 6)) (wc (warp-conv-err cx st "ldmatrix")) (num (if ok-n (ldm-num (nth 1 s)) 0))
            (seb (if ok-n (smem-eb st (nth 3 s)) 0))
@@ -945,8 +935,7 @@
                             (idx-check-align-span (nth 4 s) seb (smem-len st (nth 3 s)) 16 t cx st "ldmatrix SMEM")))))
            (re (if (null er) (v2-check-expr (nth 4 s) cx st) (cons 'err er))))
       (if (eq (car re) 'ok) (cons 'ok (v2-bump-ext (v2-def-vars (cdr re) (nth 5 s)) (nth 3 s) (nth 4 s) 16 cx)) re)))
-  ;; Checks global/shared stores and void atomics: declared writable targets, legal qualifiers, exact element,
-  ;; index, and value types, static/extern SMEM bounds & alignment, cp.async source hazards, and the T2 drain.
+  ;; Checks global/shared stores and void atomics: declared writable targets, legal qualifiers, exact element, index, and value types, static/extern SMEM bounds & alignment, cp.async source hazards, and the T2 drain.
   (def- v2-check-store ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
     (let* ((tag (car s)) (n (length s)) (stm (eq tag 's-st-mem)) (w (str tag))
            (er (cond ((not (fx= n (if stm 7 5))) (cat "malformed " w))
@@ -1000,8 +989,7 @@
                    (v2-check-stmts (nth 3 s) cx b-else))
                  r1)))
       (if (eq (car r2) 'ok) (cons 'ok (v2-join (cdr r1) (cdr r2) (car (cdr re)))) r2)))
-  ;; One loop pass from head h: re-validates non-uniform condition under bumped div-depth, narrows loop-body intervals,
-  ;; and returns (ok joined-head . outer-modified-keys) or an error.
+  ;; One loop pass from head h: re-validates non-uniform condition under bumped div-depth, narrows loop-body intervals, and returns (ok joined-head . outer-modified-keys) or an error.
   (def- v2-loop-pass ((s any) (cx V2Ctx) (h V2State)) -> (pair sym any)
     (let* ((re (ctrl-entry (nth 1 s) (nth 3 s) cx h))
            (rc2
@@ -1089,8 +1077,7 @@
                        ((and (eq tag 's-while) (fx= n 4)) (v2-count-muts (nth 2 s) acc))
                        (t acc))))
         (v2-count-muts (cdr ss) a1))))
-  ;; Re-checks an s-while body from the joined loop head until a fixpoint (widening growing cp-in, shrinking alignment,
-  ;; and growing intervals after 2 passes, while capping total kernel-wide re-iterations via fp-rem).
+  ;; Re-checks an s-while body from the joined loop head until a fixpoint (widening growing cp-in, shrinking alignment, and growing intervals after 2 passes, while capping total kernel-wide re-iterations via fp-rem).
   (def- v2-loop-fp ((s any) (cx V2Ctx) (h V2State) (fuel i64) (iter i64)) -> (pair sym any)
     (let ((r (v2-loop-pass s cx h)))
       (cond ((not (eq (car r) 'ok)) r)
@@ -1206,8 +1193,7 @@
         (if (not (null er)) (cons 'err er)
           (let ((re (v2-check-expr pk cx st)))
             (if (eq (car re) 'ok) (cons 'ok (v2-def-vars (cdr re) ds)) re))))))
-  ;; Validates one GIR statement under T1 (PAG-1a, v2 ISA, uniformity, v1 slice safety) and T2_sm80 rules;
-  ;; malformed nodes and unknown statement tags fail closed.
+  ;; Validates one GIR statement under T1 (PAG-1a, v2 ISA, uniformity, v1 slice safety) and T2_sm80 rules; malformed nodes and unknown statement tags fail closed.
   (def- v2-check-stmt ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
     (if (not (node-p s)) (cons 'err "malformed GIR statement")
       (let ((tag (car s)) (n (length s)) (t2 (v2state-check-t2 st)))
@@ -1404,8 +1390,7 @@
   (def cache-record-valid-p ((req-key-eq bool) (kind-eq bool) (route-meta-eq bool)
                              (hash-ok bool) (eof-exact bool) (no-nul-ptx bool)) -> bool
     (and req-key-eq kind-eq route-meta-eq hash-ok eof-exact no-nul-ptx))
-  ;; Authenticates a cache record against the request: exact key, route, and kind equality (non-empty key)
-  ;; plus a non-empty payload; callers never pass pre-computed equality flags.
+  ;; Authenticates a cache record against the request: exact key, route, and kind equality (non-empty key) plus a non-empty payload; callers never pass pre-computed equality flags.
   (def cache-record-auth-valid-p ((rec-key any) (req-key any) (rec-route any) (req-route any)
                                   (rec-kind any) (req-kind any) (payload-nonempty bool)) -> bool
     (and (not (null rec-key)) (not (equal rec-key "")) (equal rec-key req-key)
@@ -1430,8 +1415,7 @@
                                (col-k-cleared bool) (row-k-all-zero bool) (stream-id-match bool)) -> bool
     (and (fx= wait-state 3) (fx= draining 1) (fx= active-syncs 0) (fx>= drain-seq 0) (fx>= reset-seq 0)
          (fx= drain-seq reset-seq) col-k-cleared row-k-all-zero stream-id-match))
-  ;; Scans one matrix row i from column j: exactly n non-negative integer entries, zero column-k entry when
-  ;; i != k, and all-zero entries when i == k. O(n) per row.
+  ;; Scans one matrix row i from column j: exactly n non-negative integer entries, zero column-k entry when i != k, and all-zero entries when i == k. O(n) per row.
   ;; @opt-hot
   (def- vc-row-ok-p ((row any) (i i64) (j i64) (k i64) (n i64)) -> bool
     (cond ((null row) (fx= j n))
@@ -1448,8 +1432,7 @@
     (cond ((null sids) (and (fx= i n) matched))
           ((or (fx>= i n) (not (pairp sids)) (not (int-p (car sids))) (< (car sids) 0)) nil)
           (t (sids-ok-p (cdr sids) (fx+ i 1) k n exp-sid (or matched (and (fx= i k) (= (car sids) exp-sid)))))))
-  ;; Returns t iff hs is a proper list of (coord gen) 2-element non-negative integer pairs with no live handle
-  ;; matching (k, gen-before).
+  ;; Returns t iff hs is a proper list of (coord gen) 2-element non-negative integer pairs with no live handle matching (k, gen-before).
   (def- handles-ok-p ((hs any) (k i64) (gen-before any)) -> bool
     (cond ((null hs) t)
           ((not (pairp hs)) nil)
@@ -1515,8 +1498,7 @@
           ((and (binop-p e 'sub) (idx-ty-p (nth 1 e))) (and (small-off-p (lit-val (nth 4 e))) (ip-gid-p (nth 3 e) cx st)))
           ((and (eq (car e) 'e-cast) (fx= (length e) 4)) (and (mem-sym-p (nth 1 e) '(i64 u64)) (ip-gid-p (nth 3 e) cx st)))
           (t nil)))
-  ;; Proves ix statically bijective across all threads of all CTAs: a 1-D block and a global linear index
-  ;; (bare tid-x collides across CTAs; constants, scales, shifts, masks, squares, and loads are rejected).
+  ;; Proves ix statically bijective across all threads of all CTAs: a 1-D block and a global linear index (bare tid-x collides across CTAs; constants, scales, shifts, masks, squares, and loads are rejected).
   (def- ip-index-injective-p ((ix any) (cx IpCx) (st IpState)) -> bool
     (and (ipcx-oned cx) (node-p ix) (ir/expr-pure-non-trapping-p ix) (ip-gid-p ix cx st)))
   ;; Scans expressions for in-slice reads and cross-thread ops while tracking IpState.
@@ -1570,8 +1552,7 @@
   ;; Gives every name of ks (the smaller branch's write set) a fresh version and a non-linear binding.
   (def- ip-join-ver ((ks (list any)) (vv any) (lin any) (vc i64)) -> (list any)
     (if (null ks) (list vv lin vc) (ip-join-ver (cdr ks) (put vv (car ks) (fx+ vc 1)) (put lin (car ks) nil) (fx+ vc 1))))
-  ;; Scans an s-if: merges any-read across both branches (even non-writing or nested s-if branches) so any
-  ;; kernel-wide index disagreement fails closed, while clearing cur-read whenever only one branch read.
+  ;; Scans an s-if: merges any-read across both branches (even non-writing or nested s-if branches) so any kernel-wide index disagreement fails closed, while clearing cur-read whenever only one branch read.
   (def- ip-scan-if ((s any) (cx IpCx) (st IpState)) -> IpState
     (let* ((s0 (ip-scan-expr (nth 1 s) cx st)) (bt (ip-scan-stmts (nth 2 s) cx (ip-open-body s0)))
            (be (ip-scan-stmts (nth 3 s) cx (ip-open-body (ipstate-with-ver-cnt s0 (ipstate-ver-cnt bt)))))
@@ -1591,8 +1572,7 @@
                     (or (ipstate-unsafe s0) (ipstate-unsafe bt) (ipstate-unsafe be) bad-ar)
                     (nth 1 jv) (ipstate-open s0) (ipstate-bid s0)
                     (set-union (ipstate-dirty s0) (set-union (ipstate-dirty bt) (ipstate-dirty be))))))
-  ;; Scans an s-while: neither the condition nor the body may touch either slice; loop-written names keep
-  ;; their unique body versions and are non-linear after the loop because the loop body is closed.
+  ;; Scans an s-while: neither the condition nor the body may touch either slice; loop-written names keep their unique body versions and are non-linear after the loop because the loop body is closed.
   (def- ip-scan-while ((s any) (cx IpCx) (st IpState)) -> IpState
     (let* ((s0 (ip-scan-expr (nth 1 s) cx (ipstate-with-any-read (ipstate-with-cur-read st nil) nil)))
            (b0 (ip-open-body (make-ipstate (ipstate-var-ver s0) (ipstate-ver-cnt s0) nil nil nil nil nil
@@ -1661,8 +1641,7 @@
             (staged t)
             ((phys-intervals-disjoint-p dom1 id1 off1 s1 dom2 id2 off2 s2) t)
             (t (and in-place-safe (= dom1 dom2) (= id1 id2) (= off1 off2) (= len1 len2) (= stride1 stride2) (= eb1 eb2))))))
-  ;; Converts VMM backing segments ((dom backing-id byte-off elem-len) ...) into byte extents (dom id start end),
-  ;; or 'bad on a malformed segment, unknown provenance (dom outside {0, 1}), empty length, or i64 overflow.
+  ;; Converts VMM backing segments ((dom backing-id byte-off elem-len) ...) into byte extents (dom id start end), or 'bad on a malformed segment, unknown provenance (dom outside {0, 1}), empty length, or i64 overflow.
   (def- seg-extents ((ss any) (eb any) (acc (list any))) -> any
     (cond ((null ss) acc)
           ((let ((g (if (pairp ss) (car ss) nil)))
@@ -1691,8 +1670,7 @@
     (cond ((or (null xs) (null (cdr xs))) t)
           ((let ((a (car xs)) (b (car (cdr xs)))) (and (= (nth 0 a) (nth 0 b)) (= (nth 1 a) (nth 1 b)) (> (nth 3 a) (nth 2 b)))) nil)
           (t (ext-disjoint-p (cdr xs)))))
-  ;; PAG-6 multi-interval VMM view check: every segment must have known provenance and no overflow; admitted when
-  ;; all segments are pairwise disjoint, as a single-interval exact in-place alias, or with an explicit staged proof.
+  ;; PAG-6 multi-interval VMM view check: every segment must have known provenance and no overflow; admitted when all segments are pairwise disjoint, as a single-interval exact in-place alias, or with an explicit staged proof.
   (def verify-phys-views-p ((v1-segs any) (v2-segs any) (v1-eb any) (v2-eb any) (in-place-safe-p any) (staged-proof-p any)) -> bool
     (let ((x1 (seg-extents v1-segs v1-eb nil)) (x2 (seg-extents v2-segs v2-eb nil)))
       (cond ((or (eq x1 'bad) (eq x2 'bad) (null x1) (null x2)) nil)

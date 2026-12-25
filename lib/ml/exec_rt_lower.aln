@@ -43,9 +43,7 @@
   ;; True iff LowerState targets PLAN_CREATE lowering.
   (def lowerstate-plan-p ((st LowerState)) -> bool
     (eq (lowerstate-plan-memory st) 'plan))
-  ;; Bottom-up O(N) structural CSE over unrealized lazy Tensor DAG nodes (eliminates duplicate
-  ;; forward subgraphs when callers build loss and ag/grad separately). Leaves and materialized
-  ;; tensors keep their own identity.
+  ;; Bottom-up O(N) structural CSE over unrealized lazy Tensor DAG nodes (eliminates duplicate forward subgraphs when callers build loss and ag/grad separately). Leaves and materialized tensors keep their own identity.
   (def- cse-ids ((ts (list ten/Tensor)) (acc (list any))) -> (list any)
     (if (null ts) (reverse acc) (cse-ids (cdr ts) (cons (ten/tensor-id (car ts)) acc))))
   (def- cse-list ((ts (list ten/Tensor)) (in-ids any) (visited any) (seen any) (acc (list ten/Tensor)))
@@ -107,8 +105,7 @@
                                  (lowerstate-plan-memory st)
                                  (lowerstate-ln-warp-row st))))
       (cons ref st1)))
-  ;; Looks up the ref lowered for content ID (lo . hi). CUDA keys memo by the ID pair, which
-  ;; cuda_fuse_lower probes with `has`; CPU keys it by lo so a probe never hashes a pair.
+  ;; Looks up the ref lowered for content ID (lo . hi). CUDA keys memo by the ID pair, which cuda_fuse_lower probes with `has`; CPU keys it by lo so a probe never hashes a pair.
   (def memo-get ((memo any) (is-cuda bool) (lo i64) (hi i64)) -> (? str)
     (if is-cuda
       (get-or memo (cons lo hi) nil)
@@ -215,8 +212,7 @@
                      (lowerstate-fz st)
                      (lowerstate-plan-memory st)
                      (lowerstate-ln-warp-row st)))
-  ;; Per-op CPU lowering helpers
-  ;; Emits a COPY_STRIDED to broadcast a contiguous matmul operand to target batch-shape if needed.
+  ;; Per-op CPU lowering helpers Emits a COPY_STRIDED to broadcast a contiguous matmul operand to target batch-shape if needed.
   (def- maybe-bcast-matmul-op ((ref str) (src-shape (list i64)) (batch-shape (list i64))
                                (rows i64) (cols i64) (st LowerState)) -> (pair sym any)
     (let* ((rank (sh/shape-rank src-shape))
@@ -308,8 +304,7 @@
                (nst (car (cdr info)))
                (noff (if (eq op 'slice) (car (cdr (cdr info))) 0))
                (out-n (sh/shape-numel ns)))
-          ;; A view that keeps every element of the packed source in place (an expand or
-          ;; slice that only adds or keeps size-1 axes) is the source buffer itself.
+          ;; A view that keeps every element of the packed source in place (an expand or slice that only adds or keeps size-1 axes) is the source buffer itself.
           (if (and (fx= noff 0) (fx= out-n (sh/shape-numel src-sh)) (sh/shape-is-contiguous-p ns nst))
             (cons 'ok (cons (car in-refs) st))
             (let ((line (ew/fmt-copy-strided (car in-refs) noff ns nst out-n 0
@@ -328,8 +323,7 @@
                (k (car (cdr (cdr (cdr info)))))
                (n (car (cdr (cdr (cdr (cdr info)))))))
           (if (or (null bsh) (fx= (ten/tensor-rank b) 2))
-            ;; A shared rank-2 weight applies to every consecutive row of A. Flatten
-            ;; the batch into M rather than copying that weight for each batch member.
+            ;; A shared rank-2 weight applies to every consecutive row of A. Flatten the batch into M rather than copying that weight for each batch member.
             (cons 'ok (emit-op st (cat "GEMM " (car in-refs) " " (car (cdr in-refs)) " "
                                        (str (* (sh/shape-numel bsh) m)) " " (str n) " " (str k) " 0 0")))
             (let ((ra (maybe-bcast-matmul-op (car in-refs) (ten/tensor-shape a) bsh m k st)))
@@ -389,8 +383,7 @@
                 (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none"))
                 (half-p (or (eq dt 'f16) (eq dt 'bf16))))
            (if (and half-p (lowerstate-is-cuda st) (lowerstate-plan-p st))
-             ;; CUDA compiled plans lower half EmbeddingBag via EMB_BAG_MULTI 1 in O(L*D + B*D)
-             ;; (reads f16/bf16 directly, accumulates in f32, narrows once; never casts the [V, D] table).
+             ;; CUDA compiled plans lower half EmbeddingBag via EMB_BAG_MULTI 1 in O(L*D + B*D) (reads f16/bf16 directly, accumulates in f32, narrows once; never casts the [V, D] table).
              (let* ((ea (emit-op st (cat "ALLOC " (str dt) " " (str (fx* b d)) " UNINIT")))
                     (ms (if (fx= mode-code 1) "mean" "sum"))
                     (el (emit-op (cdr ea) (cat "EMB_BAG_MULTI 1 " ms " " (car in-refs) " " (car (cdr in-refs)) " "
@@ -675,8 +668,7 @@
            (cons 'ok (emit-op st line))))
         ((or (eq op 'contiguous) (eq op 'reshape))
          (cons 'ok (cons (car in-refs) st)))
-        ;; Operands are packed by lower-node!. A permutation between contiguous layouts
-        ;; preserves that packed order, including when it moves only singleton axes.
+        ;; Operands are packed by lower-node!. A permutation between contiguous layouts preserves that packed order, including when it moves only singleton axes.
         ((and (or (eq op 'transpose) (eq op 'permute))
               (ten/tensor-contiguous-p (car ins)) (ten/tensor-contiguous-p tn))
          (cons 'ok (cons (car in-refs) st)))

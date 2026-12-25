@@ -43,8 +43,7 @@
           wukong-plan-compile! wukong-train-plan-compile!
           wukong-plan-run! wukong-plan-free!)
 
-  ;; Wukong-FM layer stack config: dtype ('f32/'bf16/'f16), activation ('silu/'relu), batch B,
-  ;; input tokens N, hidden dim D, FMB low-rank K, N_fmb + N_lcb == N, layers L >= 1, LN eps > 0.
+  ;; Wukong-FM layer stack config: dtype ('f32/'bf16/'f16), activation ('silu/'relu), batch B, input tokens N, hidden dim D, FMB low-rank K, N_fmb + N_lcb == N, layers L >= 1, LN eps > 0.
   (struct WukongCfg
     (dt sym) (act sym) (b-sz i64) (n-tok i64) (d-dim i64)
     (k-rank i64) (n-fmb i64) (n-lcb i64) (layers i64) (eps f64))
@@ -163,8 +162,7 @@
   ;; Grid dims (B 1 1) for wukong-fmb-ln-act.
   (def wukong-fmb-ln-act-grid ((b-sz i64)) -> (list i64) (list b-sz 1 1))
 
-  ;; Emits PTX entry lines for wukong-fmb-ln-act.
-  ;; Params: z [B*NK] dt, w [NK] f32, b [NK] f32, out [B*NK] dt, mean [B] f32, rstd [B] f32, B, NK, eps.
+  ;; Emits PTX entry lines for wukong-fmb-ln-act. Params: z [B*NK] dt, w [NK] f32, b [NK] f32, out [B*NK] dt, mean [B] f32, rstd [B] f32, B, NK, eps.
   (def- fmb-ln-act-entry ((dt sym) (act sym)) -> (list str)
     (let* ((ps (u/ps "s:z|s:w|s:b|s:out|s:mean|s:rstd|u32:B|u32:NK|f32:eps"))
            ;; %rd1=z, %rd2=w, %rd3=b, %rd4=out, %rd5=mean, %rd6=rstd; %r80=B, %r81=NK; %f40=eps
@@ -247,13 +245,10 @@
                  pre ", 0fC2B00000|selp.f32 %f44, 0f00000000, %f44, %p24|setp.gt.f32 %p24, " pre
                  ", 0f42B00000|selp.f32 %f44, 0f3F800000, %f44, %p24|mul.rn.f32 " dst ", " dh ", %f44"))
       (u/il (cat "setp.gt.f32 %p24, " pre ", 0f00000000|selp.f32 " dst ", " dh ", 0f00000000, %p24|setp.nan.f32 %p24, " pre ", " pre "|selp.f32 " dst ", " pre ", " dst ", %p24"))))
-  ;; Emits PTX entry lines for wukong-fmb-ln-act-bwd (Stage 1: dZ + split partials, 0 atomics).
-  ;; Params: dh [B*NK], z [B*NK], w [NK] f32, b [NK] f32, mean [B] f32, rstd [B] f32,
-  ;;         dz [B*NK], pdw [S*NK] f32, pdb [S*NK] f32, B, NK, S.
+  ;; Emits PTX entry lines for wukong-fmb-ln-act-bwd (Stage 1: dZ + split partials, 0 atomics). Params: dh [B*NK], z [B*NK], w [NK] f32, b [NK] f32, mean [B] f32, rstd [B] f32, dz [B*NK], pdw [S*NK] f32, pdb [S*NK] f32, B, NK, S.
   (def- fmb-ln-act-bwd-entry ((dt sym) (act sym)) -> (list str)
     (let* ((ps (u/ps "s:dh|s:z|s:w|s:b|s:mean|s:rstd|s:dz|s:pdw|s:pdb|u32:B|u32:NK|u32:S"))
-           ;; %rd1=dh %rd2=z %rd3=w %rd4=b %rd5=mean %rd6=rstd %rd7=dz %rd8=pdw %rd9=pdb
-           ;; %r80=B %r81=NK %r82=S
+           ;; %rd1=dh %rd2=z %rd3=w %rd4=b %rd5=mean %rd6=rstd %rd7=dz %rd8=pdw %rd9=pdb %r80=B %r81=NK %r82=S
            (am (fx- (_cu/dt-esz dt) 1))
            (needs (u/nds (cat "%rd20:%r80,%r81|%rd21:%r80,%r81|%rd22:%r81|%rd23:%r81|%rd24:%r80|%rd25:%r80|%rd26:%r80,%r81|%rd27:%r82,%r81|%rd28:%r82,%r81")))
            (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, %r80|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, %r82"))

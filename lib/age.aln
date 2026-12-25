@@ -75,9 +75,7 @@
   (def- zero-nonce12 () -> str
     (cat (bytes-u64 0) (bytes-u32 0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Bech32 X25519 Recipients (age1...) and Identities (AGE-SECRET-KEY-1...)
-  ;; ---------------------------------------------------------------------------
 
   ;; Derive a full AgeIdentity (public key, age1... recipient, AGE-SECRET-KEY-1... string) from a 32-byte scalar.
   (def age-identity-from-secret ((secret32 str)) -> (res/Result AgeIdentity str)
@@ -126,9 +124,7 @@
                (res/Err "age: recipient public key must decode to 32 bytes"))
               (t (res/Ok pub)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Strict C2SP age v1 Header Parser & Serializer
-  ;; ---------------------------------------------------------------------------
 
   ;; Find the next LF (0x0A) byte in s[i..end), returning its index or -1 if absent.
   (def- find-lf ((s str) (i i64) (end i64)) -> i64
@@ -293,9 +289,7 @@
             ((res/Err e) (res/Err (cat "age: " e)))
             ((res/Ok mac-b64) (res/Ok (cat no-mac " " mac-b64 "\n")))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. X25519 Key Wrapping and Unwrapping (C2SP age v1)
-  ;; ---------------------------------------------------------------------------
 
   ;; Wrap a 16-byte file key into an X25519 recipient stanza using recipient-pub and ephemeral-secret.
   (def- wrap-x25519 ((recipient-str str) (eph-secret str) (file-key str)) -> (res/Result AgeStanza str)
@@ -396,9 +390,7 @@
         ((res/Err e) (res/Err e))
         ((res/Ok id) (parse-identities-loop (cdr strs) (cons id acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. STREAM 64 KiB Chunked ChaCha20-Poly1305 Payload
-  ;; ---------------------------------------------------------------------------
 
   ;; Build a 12-byte STREAM chunk nonce: 11-byte big-endian chunk counter + 1-byte final flag (0x00 or 0x01).
   (def- stream-nonce ((ctr i64) (final bool)) -> str
@@ -447,9 +439,7 @@
            ((res/Err _e) (res/Err "age: final payload chunk authentication failed"))
            ((res/Ok pt) (res/Ok (strbuf-to-str (strbuf-push-str! sb pt)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. High-Level Encrypt & Decrypt Entrypoints
-  ;; ---------------------------------------------------------------------------
 
   ;; Measure the fixed-width X25519 header before wrapping so the default reader can always parse it.
   (def- x25519-header-fits? ((recipients (list str)) (fuel i64)) -> bool

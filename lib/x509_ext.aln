@@ -62,9 +62,7 @@
           x509-match-hostname x509-match-ip x509-verify-host
           x509-check-name-constraints)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Shared X.509 Core Data Types and Constants
-  ;; ---------------------------------------------------------------------------
 
   ;; Resource limits enforced before allocating parse trees or verification state.
   (struct X509Limits
@@ -299,9 +297,7 @@
   (def x509-name-cn ((nm X509Name)) -> (? str)
     (find-attr-last (x509name-attrs nm) "CN" nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Bounded Raw DER TLV Scanner Helpers for Extension Decoding
-  ;; ---------------------------------------------------------------------------
 
   ;; Decoded single DER TLV slice pointing into an immutable byte string.
   (struct Tlv (class i64) (constructed bool) (tag i64) (val-start i64) (val-end i64) (next i64))
@@ -879,9 +875,7 @@
          (parse-exts-loop raw (tlv-val-start seq) (tlv-val-end seq) (x509limits-max-extensions lim)
            lim reject-unknown-crit (map) (x509-empty-extensions))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. RFC 6125 Hostname & IP Verification
-  ;; ---------------------------------------------------------------------------
 
   ;; Check whether a single DNS label byte range s[i..end) contains valid hostname label chars (letters, digits, '-').
   (def- valid-label-chars? ((s str) (i i64) (end i64) (start i64) (allow-underscore bool)) -> bool
@@ -910,8 +904,7 @@
     (let ((n (len s)))
       (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 46)) (sub s 0 (fx- n 1)) s)))
 
-  ;; Match one RFC 6125 DNS pattern (exact or left-most single-label wildcard) against a hostname,
-  ;; rejecting IPv4/IPv6 address literals in either pattern or host.
+  ;; Match one RFC 6125 DNS pattern (exact or left-most single-label wildcard) against a hostname, rejecting IPv4/IPv6 address literals in either pattern or host.
   (def x509-match-hostname ((pattern str) (host str)) -> bool
     (if (or (fx= (len pattern) 0) (fx= (len host) 0)
             (fx> (len pattern) 253) (fx> (len host) 253)
@@ -953,8 +946,7 @@
       ((x509-match-hostname (car pats) host) t)
       (t (match-any-dns? (cdr pats) host))))
 
-  ;; Verify that cert authorizes target host (IPv4/IPv6 literal or DNS name) per RFC 6125.
-  ;; Any present SAN extension (DNS, IP, URI, email, or other) suppresses Common Name fallback.
+  ;; Verify that cert authorizes target host (IPv4/IPv6 literal or DNS name) per RFC 6125. Any present SAN extension (DNS, IP, URI, email, or other) suppresses Common Name fallback.
   (def x509-verify-host ((cert X509Cert) (host str) (strict-san-only bool)) -> (r/Result bool str)
     (if (or (fx= (len host) 0) (fx>= (bytes-find-byte host 0 0) 0))
       (r/Err "x509: empty or NUL-containing target host")
@@ -970,13 +962,9 @@
                 (let ((cn (x509-name-cn (x509cert-subject cert))))
                   (if (null cn) (r/Ok nil) (r/Ok (x509-match-hostname cn host))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. RFC 5280 Section 4.2.1.10 NameConstraints Enforcement
-  ;; ---------------------------------------------------------------------------
 
-  ;; Check whether a lowercased DNS/host name falls within an RFC 5280 constraint subtree.
-  ;; When strict-host is true (rfc822Name / URI per RFC 5280 4.2.1.10), a constraint without a leading dot
-  ;; matches only that exact host, not subdomains.
+  ;; Check whether a lowercased DNS/host name falls within an RFC 5280 constraint subtree. When strict-host is true (rfc822Name / URI per RFC 5280 4.2.1.10), a constraint without a leading dot matches only that exact host, not subdomains.
   (def- dns-in-subtree? ((name str) (constraint str) (for-excluded bool) (strict-host bool)) -> bool
     (let* ((n (strip-fqdn-dot (bytes-ascii-downcase name)))
            (c (strip-fqdn-dot (bytes-ascii-downcase constraint)))
@@ -1045,8 +1033,7 @@
       ((fx= (byte s (fx- i 1)) b) (fx- i 1))
       (t (last-byte-index s (fx- i 1) b))))
 
-  ;; Check whether an RFC 822 email matches a NameConstraints email subtree (exact mailbox or strict host/domain).
-  ;; Exact mailbox constraints keep local-part case-sensitive (RFC 5280 4.2.1.10) and fold only the domain after the last '@'.
+  ;; Check whether an RFC 822 email matches a NameConstraints email subtree (exact mailbox or strict host/domain). Exact mailbox constraints keep local-part case-sensitive (RFC 5280 4.2.1.10) and fold only the domain after the last '@'.
   (def- email-in-subtree? ((email str) (constraint str)) -> bool
     (let ((at-c (last-byte-index constraint (len constraint) 64))
           (at-e (last-byte-index email (len email) 64)))
@@ -1065,8 +1052,7 @@
       ((email-in-subtree? email (car cs)) t)
       (t (any-email-sub? email (cdr cs)))))
 
-  ;; Extract DNS hostname from an absolute URI for RFC 5280 4.2.1.10 NameConstraints URI checking.
-  ;; Rejects relative URIs, percent-encoded host spellings, and IP literals.
+  ;; Extract DNS hostname from an absolute URI for RFC 5280 4.2.1.10 NameConstraints URI checking. Rejects relative URIs, percent-encoded host spellings, and IP literals.
   (def- uri-host-only ((u str)) -> (? str)
     (match (uri/uri-parse u)
       ((r/Err _) nil)
@@ -1106,8 +1092,7 @@
            (r/Err "x509: IP address not permitted by NameConstraints"))
           (t (check-nc-ips (cdr ips) perm excl))))))
 
-  ;; Check all email addresses against one NameConstraints record.
-  ;; Reject oversized DN/SAN emails (> 320 B) and quoted/escaped local-parts (" / \) when email constraints apply.
+  ;; Check all email addresses against one NameConstraints record. Reject oversized DN/SAN emails (> 320 B) and quoted/escaped local-parts (" / \) when email constraints apply.
   (def- check-nc-emails ((emails (list str)) (perm (list str)) (excl (list str))) -> (r/Result bool str)
     (if (or (null emails) (and (null perm) (null excl)))
       (r/Ok t)
@@ -1144,8 +1129,7 @@
        (dn-email-attrs (cdr attrs) (cons (rdnattr-value (car attrs)) acc)))
       (t (dn-email-attrs (cdr attrs) acc))))
 
-  ;; True iff a subject CN could be accepted by the x509-verify-host CN fallback (dotted, or a valid single label),
-  ;; so NameConstraints must also cover it.
+  ;; True iff a subject CN could be accepted by the x509-verify-host CN fallback (dotted, or a valid single label), so NameConstraints must also cover it.
   (def- cn-hostname-like? ((cn str)) -> bool
     (let ((n (len cn)))
       (if (fx> n 253)
@@ -1154,8 +1138,7 @@
           (or (fx> (bytes-find-byte cn 0 46) 0)
               (and (fx> (len c) 0) (fx>= (count-valid-labels c 0 (len c) 0 0 t) 1)))))))
 
-  ;; Enforce one CA's NameConstraints against a certificate's SANs (and CN / emailAddress DN fallback when absent).
-  ;; Unsupported subtree types (directoryName, otherName, ...) in either permitted or excluded fail closed.
+  ;; Enforce one CA's NameConstraints against a certificate's SANs (and CN / emailAddress DN fallback when absent). Unsupported subtree types (directoryName, otherName, ...) in either permitted or excluded fail closed.
   (def x509-check-name-constraints ((nc NameConstraints) (leaf X509Cert)) -> (r/Result bool str)
     (cond
       ((not (nameconstraints-present? nc)) (r/Ok t))

@@ -106,8 +106,7 @@
       (put off d-in acc)
       (col-off-prefix-loop cnt (put off c acc) (fx+ c 1) d-in (fx+ acc (at cnt c)))))
 
-  ;; Builds CSR column offsets [d-in + 1] (i32-vec) from a non-decreasing col-idx [d-ple] vector
-  ;; (matching ml.tabular_layers/ple-fit-quantiles output order). Fails closed if unsorted or OOB.
+  ;; Builds CSR column offsets [d-in + 1] (i32-vec) from a non-decreasing col-idx [d-ple] vector (matching ml.tabular_layers/ple-fit-quantiles output order). Fails closed if unsorted or OOB.
   (def ple-spec-col-offsets ((col-idx i32-vec) (d-in i64)) -> i32-vec
     (if (fx< d-in 1)
       (error "ple-spec-col-offsets: d-in must be >= 1")
@@ -117,8 +116,7 @@
              ((o0 !i32-vec) (i32-vec-make (fx+ d-in 1) 0)))
         (col-off-prefix-loop cnt o0 0 d-in 0))))
 
-  ;; Caps grid.y so total CTAs target ~512 (saturating A100/H100 SMs while keeping per-bin
-  ;; metadata resident in registers across multiple batch rows via grid-stride over B).
+  ;; Caps grid.y so total CTAs target ~512 (saturating A100/H100 SMs while keeping per-bin metadata resident in registers across multiple batch rows via grid-stride over B).
   (def- cap-gy-for ((b i64) (gx i64)) -> i64
     (let* ((tgt0 (fx/ (fx+ 512 (fx- gx 1)) (if (fx> gx 0) gx 1)))
            (tgt
@@ -128,8 +126,7 @@
                (t tgt0))))
       (if (fx> b tgt) tgt b)))
 
-  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim == (256, 1, 1), gridDim.z == 1,
-  ;; all slice lengths satisfy required element counts, all products < 2^32, and extra bounds hold.
+  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim == (256, 1, 1), gridDim.z == 1, all slice lengths satisfy required element counts, all products < 2^32, and extra bounds hold.
   (def- ple-guard ((needs (list any)) (extra (list (list str)))) -> (list str)
     (append
       (u/il (cat "mov.u32 %r92, %ntid.x|setp.ne.u32 %p28, %r92, 256|mov.u32 %r92, %ntid.y|setp.ne.u32 %p29, %r92, 1|"
@@ -151,8 +148,7 @@
   (def- ple-clamp-center-r ((x str) (lo str) (iw str) (out str)) -> (list str)
     (u/il (cat "sub.rn.f32 " out ", " x ", " lo "|mul.rn.f32 " out ", " out ", " iw "|max.NaN.f32 " out ", " out
                ", 0f00000000|min.NaN.f32 " out ", " out ", 0f3F800000|sub.rn.f32 " out ", " out ", 0f3F000000")))
-  ;; Emits centered PLE scalar math: %f3 = clamp_NaN((%f0 - %f1) * %f2, 0.0, 1.0) - 0.5.
-  ;; %f0 = x, %f1 = lo, %f2 = inv_w -> %f3 = output (preserves NaN via max.NaN / min.NaN).
+  ;; Emits centered PLE scalar math: %f3 = clamp_NaN((%f0 - %f1) * %f2, 0.0, 1.0) - 0.5. %f0 = x, %f1 = lo, %f2 = inv_w -> %f3 = output (preserves NaN via max.NaN / min.NaN).
   (def- ple-clamp-center () -> (list str)
     (ple-clamp-center-r "%f0" "%f1" "%f2" "%f3"))
 
@@ -227,8 +223,7 @@
 
   (def- ple-fwd-entry ((dt sym)) -> (list str)
     (let* ((ps (u/ps "ptr:x|ptr:col_idx|ptr:bin_lo|ptr:bin_inv_w|ptr:out|u32:b|u32:d_in|u32:d_ple"))
-           ;; %rd1=x, %rd2=col_idx, %rd3=bin_lo, %rd4=bin_inv_w, %rd5=out
-           ;; %rd20..24=lens, %r80=B, %r81=D_in, %r82=D_ple
+           ;; %rd1=x, %rd2=col_idx, %rd3=bin_lo, %rd4=bin_inv_w, %rd5=out %rd20..24=lens, %r80=B, %r81=D_in, %r82=D_ple
            (needs (u/nds "%rd20:%r80,%r81|%rd21:%r82|%rd22:%r82|%rd23:%r82|%rd24:%r80,%r82"))
            (extra (append
                     (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.gt.u32 %p29, %r80, 2147483647|setp.eq.u32 %p29, %r81, 0|"
@@ -322,8 +317,7 @@
 
   (def- ple-bwd-x-entry ((dt sym)) -> (list str)
     (let* ((ps (u/ps "ptr:grad_out|ptr:x|ptr:col_off|ptr:bin_lo|ptr:bin_inv_w|ptr:grad_x|u32:b|u32:d_in|u32:d_ple|u32:d_out"))
-           ;; %rd1=grad_out, %rd2=x, %rd3=col_off, %rd4=bin_lo, %rd5=bin_inv_w, %rd6=grad_x
-           ;; %rd20..25=lens, %r80=B, %r81=D_in, %r82=D_ple, %r83=D_out, %r84=D_in+1
+           ;; %rd1=grad_out, %rd2=x, %rd3=col_off, %rd4=bin_lo, %rd5=bin_inv_w, %rd6=grad_x %rd20..25=lens, %r80=B, %r81=D_in, %r82=D_ple, %r83=D_out, %r84=D_in+1
            (needs (u/nds "%rd20:%r80,%r83|%rd21:%r80,%r81|%rd22:%r84|%rd23:%r82|%rd24:%r82|%rd25:%r80,%r81"))
            (extra (append
                     (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.gt.u32 %p29, %r80, 2147483647|setp.eq.u32 %p29, %r81, 0|"
@@ -365,13 +359,11 @@
   (def ple-bwd-params-name ((dt sym)) -> str
     (let ((_d (mr/check-dt! "ple-bwd-params-name" dt)))
       (cat "alien_ple_bwd_params_" (str dt))))
-  ;; 8 contiguous bins x 32 row workers per 256-thread CTA (32-byte coalesced L2 sectors,
-  ;; 128 CTAs at D_ple=1024 saturating A100/H100 SMs with zero-atomic 5-step SMEM tree).
+  ;; 8 contiguous bins x 32 row workers per 256-thread CTA (32-byte coalesced L2 sectors, 128 CTAs at D_ple=1024 saturating A100/H100 SMs with zero-atomic 5-step SMEM tree).
   (def ple-bwd-params-grid ((d-ple i64)) -> (list i64)
     (list (mr/ceil-div d-ple 8) 1 1))
 
-  ;; Shared-memory tree halving over 32 row workers per bin (8 bins interleaved at stride 8).
-  ;; Slot index = row * 8 + lane (0..255). d_lo at byte offset 0..1020, d_inv_w at 1024..2044.
+  ;; Shared-memory tree halving over 32 row workers per bin (8 bins interleaved at stride 8). Slot index = row * 8 + lane (0..255). d_lo at byte offset 0..1020, d_inv_w at 1024..2044.
   (def- red-tree-steps ((s i64)) -> (list str)
     (if (fx< s 1) nil
       (let ((lbl (cat "L_BP_S" (str s)))
@@ -398,8 +390,7 @@
         (list (mr/head (ple-bwd-params-name dt) (mr/decl-params ps) 256 2048)
               (mr/load-params ps 1 80)
               (ple-guard needs extra)
-              ;; %r2 = tid.x (0..255), %r17 = lane = tid & 7 (bin offset 0..7),
-              ;; %r18 = row_w = tid >> 3 (row worker 0..31), %r3 = j = ctaid.x * 8 + lane.
+              ;; %r2 = tid.x (0..255), %r17 = lane = tid & 7 (bin offset 0..7), %r18 = row_w = tid >> 3 (row worker 0..31), %r3 = j = ctaid.x * 8 + lane.
               (u/il (cat "mov.u32 %r2, %tid.x|and.b32 %r17, %r2, 7|shr.u32 %r18, %r2, 3|mov.u32 %r1, %ctaid.x|mad.lo.u32 %r3, %r1, 8, %r17|"
                          "mov.f32 %f10, 0f00000000|mov.f32 %f11, 0f00000000|setp.ge.u32 %p1, %r3, %r82|@%p1 bra L_BP_RED"))
               (mr/addr "%rd30" "%rd3" "%r3" 4)
@@ -428,8 +419,7 @@
       (mr/moe-ptx-module-for arch (list (ple-bwd-params-entry dt)))))
   (def ple-bwd-params-ptx ((dt sym)) -> str (ple-bwd-params-ptx-for "sm_80" dt))
 
-  ;; Plan emitter shorthands delegating to ml.cuda_ptx_util.
-  ;; Creates a PLE PLAN_CREATE emitter state.
+  ;; Plan emitter shorthands delegating to ml.cuda_ptx_util. Creates a PLE PLAN_CREATE emitter state.
   (def- make-plenv ((rev (list str)) (n i64)) -> u/Pe (u/make-pe rev n))
   ;; Returns reversed emitted PLE PLAN_CREATE op lines.
   (def- plenv-rev ((p u/Pe)) -> (list str) (u/pe-rev p))

@@ -37,9 +37,7 @@
           fx-capture! fx-capture-part! fx-replay! fx-replay-gid! fx-save-png! fx-compare! fx-compare-buf! fx-sigma fx-steps)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
   ;; MMDiT + VAE decoder hyper-parameters (head_dim is fixed at 128 = RoPE axes 16+56+56).
   (struct FxConfig
@@ -76,9 +74,7 @@
   (def- modb-width ((c FxConfig)) -> i64
     (fx+ (fx* (fxconfig-single c) (fx* 3 (fxconfig-dim c))) (fx* 2 (fxconfig-dim c))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Issues one runtime verb and raises on error.
   (def- call! ((sess rt/RtSession) (xs (list any))) -> str (!io !net !try)
@@ -110,9 +106,7 @@
   ;; Product of i64s.
   (def- sq ((x i64)) -> i64 (fx* x x))
 
-  ;; ---------------------------------------------------------------------------
   ;; Model and weight loading
-  ;; ---------------------------------------------------------------------------
 
   ;; Loaded weights: mode 'bf16 or 'w4; w maps keys to slot handles.
   (struct FxModel
@@ -372,9 +366,7 @@
   (def fx-model-free! ((sess rt/RtSession) (md FxModel)) -> bool (!io !net !try)
     (l3/l3-free-all! sess (fxmodel-handles md)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine (per-resolution activations, RoPE tables, timestep sinusoids, CUDA Graph)
-  ;; ---------------------------------------------------------------------------
 
   ;; One resolution's buffers (b) and its captured graph id (0 = none).
   (struct FxEngine
@@ -449,8 +441,7 @@
           (cons 'ok (make-fxengine c md size b hs 0)))
         (let ((_k (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
 
-  ;; W4 scratch: dequantized-weight buffer and L3_W4_GEMM split-K workspaces (default splits) for the M=4
-  ;; modulation GEMMs.
+  ;; W4 scratch: dequantized-weight buffer and L3_W4_GEMM split-K workspaces (default splits) for the M=4 modulation GEMMs.
   (def- w4-buffers ((sess rt/RtSession) (c FxConfig) (m (map str i64))) -> (map str i64) (!io !net !try)
     (let* ((pa (s/split-ws (call! sess (list "L3_PLAN" (fx-steps) (moda-width c) (fxconfig-dim c)))))
            (pb (s/split-ws (call! sess (list "L3_PLAN" (fx-steps) (modb-width c) (fxconfig-dim c)))))
@@ -481,9 +472,7 @@
       (ok! "close" (st/st-close! sess fid))
       t))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pipeline building blocks
-  ;; ---------------------------------------------------------------------------
 
   ;; Model weight map of an engine.
   (def- wmap ((e FxEngine)) -> (map str i64)
@@ -563,9 +552,7 @@
                         (fxengine-buf e "CAT") ldo H S "0.08838834764831845"))
       t))
 
-  ;; ---------------------------------------------------------------------------
   ;; MMDiT blocks
-  ;; ---------------------------------------------------------------------------
 
   ;; Double-stream block d at step k (N holds the modulated txt rows then img rows on entry).
   ;; In BF16 mode, the independent text branch runs concurrently on the auxiliary graph stream.
@@ -602,8 +589,7 @@
       (if par (call! sess (list "FX_STREAM_JOIN")) nil)
       t))
 
-  ;; Single-stream block i at step k over the joint sequence; the last block applies norm_out to image rows.
-  ;; In BF16 mode, mlp runs on the auxiliary graph stream concurrently with qkv -> qkrope -> attn into disjoint CAT cols.
+  ;; Single-stream block i at step k over the joint sequence; the last block applies norm_out to image rows. In BF16 mode, mlp runs on the auxiliary graph stream concurrently with qkv -> qkrope -> attn into disjoint CAT cols.
   (def- single! ((sess rt/RtSession) (e FxEngine) (k i64) (i i64)) -> bool (!io !net !try)
     (let* ((c (fxengine-cfg e)) (dm (fxconfig-dim c)) (nt (fxconfig-ntxt c)) (ni (fxengine-nimg e))
            (S (fxengine-seq e)) (mlp (fxconfig-mlp c)) (wc (fx+ dm mlp)) (p (cat "s" (str i) ".")) (w (wmap e))
@@ -664,9 +650,7 @@
       (call! sess (list "FX_EULER" LAT VEL (fx* ni 64) (fx-sigma k) (fx-sigma (fx+ k 1))))
       t))
 
-  ;; ---------------------------------------------------------------------------
   ;; VAE decoder
-  ;; ---------------------------------------------------------------------------
 
   ;; Implicit-GEMM convolution with weight key wk (res "0" = no residual).
   (def- conv! ((sess rt/RtSession) (e FxEngine) (wk str) (in i64) (res any) (out i64) (r i64) (cin i64) (cout i64)
@@ -761,12 +745,9 @@
   (def- steps! ((sess rt/RtSession) (e FxEngine) (k i64)) -> bool (!io !net !try)
     (if (fx>= k (fx-steps)) t (progn (fx-run-step! sess e k) (steps! sess e (fx+ k 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; CUDA Graph, outputs and parity
-  ;; ---------------------------------------------------------------------------
 
-  ;; Captures one part ('prep, 'step k, 'den = prep + all steps, 'vae or 'all = the whole image) as its own CUDA Graph (plans, scratch and
-  ;; modules must be warm): (ok . gid).
+  ;; Captures one part ('prep, 'step k, 'den = prep + all steps, 'vae or 'all = the whole image) as its own CUDA Graph (plans, scratch and modules must be warm): (ok . gid).
   (def fx-capture-part! ((sess rt/RtSession) (e FxEngine) (part sym) (k i64)) -> (pair sym any) (!io !net !try)
     (let ((b (cg/cg-begin! sess)))
       (if (eq (car b) 'err)
@@ -807,8 +788,7 @@
     (call! sess (list "FX_SAVE_PNG" (fxengine-buf e "RGB") (fxengine-size e) (fxengine-size e) path))
     t)
 
-  ;; Parity statistics between two device tensors of n elements: (map key value) (rel_l2, cos, mean_abs,
-  ;; max_abs, psnr255 and their integer-scaled *_e9 / psnr255_e6 copies).
+  ;; Parity statistics between two device tensors of n elements: (map key value) (rel_l2, cos, mean_abs, max_abs, psnr255 and their integer-scaled *_e9 / psnr255_e6 copies).
   (def fx-compare! ((sess rt/RtSession) (a str) (b str) (n i64)) -> (map str str) (!io !net !try)
     (kv-parse (s/split-ws (call! sess (list "FX_COMPARE" a b n))) (map)))
 

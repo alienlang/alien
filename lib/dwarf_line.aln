@@ -21,9 +21,7 @@
           dwarflinetable-rows dwarflinetable-ranges dwarflinetable-max-ends dwarflinetable-unit-count
           dwarf-line-parse dwarf-line-parse-with-strs dwarf-line-lookup dwarf-addr2line)
 
-  ;; ---------------------------------------------------------------------------
   ;; Public data structures
-  ;; ---------------------------------------------------------------------------
 
   ;; One row emitted by the DWARF line-number state machine.
   (struct DwarfLineEntry
@@ -49,8 +47,7 @@
     (column i64)
     (is-stmt bool))
 
-  ;; Decoded .debug_line table with raw rows, sorted ranges, and a max segment tree over their ends (heap order,
-  ;; root at index 1) for O(log N) lookup.
+  ;; Decoded .debug_line table with raw rows, sorted ranges, and a max segment tree over their ends (heap order, root at index 1) for O(log N) lookup.
   (struct DwarfLineTable
     (rows (vec DwarfLineEntry))
     (ranges (vec DwarfLineRange))
@@ -110,9 +107,7 @@
     (ranges (list DwarfLineRange))
     (units i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Budgeted string readers and path pre-resolution with interning
-  ;; ---------------------------------------------------------------------------
 
   ;; Charge nbytes against DwBudget's remaining decoded string budget.
   (def- charge-str ((bud DwBudget) (nbytes i64)) -> (r/Result DwBudget str)
@@ -278,9 +273,7 @@
   (def- read-std-lens ((s str) (off i64) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
     (if (fx>= i n) out (read-std-lens s off (fx+ i 1) n (i64-vec-set out i (byte s (fx+ off i))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; DWARF 2 / 3 / 4 directory and file table parsers
-  ;; ---------------------------------------------------------------------------
 
   ;; Parse NUL-terminated include directory list (ended by an empty string) in DWARF 2-4.
   (def- parse-dirs-v4 ((s str) (p i64) (end i64) (max-str i64) (max-ent i64) (cnt i64)
@@ -322,9 +315,7 @@
          ((r/Err e) (r/Err e))
          ((r/Ok t3) (parse-files-v4 s (at t3 1) end max-str max-ent (fx+ cnt 1) (at t3 2) (cons (at t3 0) acc)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; DWARF 5 entry format and directory/file table parsers (interned + work-budgeted)
-  ;; ---------------------------------------------------------------------------
 
   ;; Parse count (content_type, form) ULEB128 pairs describing a DWARF 5 directory or file entry.
   (def- parse-v5-fmt ((s str) (p i64) (end i64) (rem i64) (acc (list (pair i64 i64))))
@@ -494,9 +485,7 @@
            ((r/Err e) (r/Err e))
            ((r/Ok ft) (r/Ok (make-v5tables (filerecs-to-strs (at dt 0) nil) (w/list-to-vec (at ft 0)) (at ft 2)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unit header parser (DWARF 2, 3, 4, and 5)
-  ;; ---------------------------------------------------------------------------
 
   ;; Construct LineHdr with cached pre-resolved file paths and empty dynamic pvec tables.
   (def- make-resolved-hdr ((ver i64) (is64 bool) (be bool) (addr-sz i64) (min-inst i64) (max-ops i64)
@@ -598,9 +587,7 @@
                            (t (parse-hdr-body ctx (fx+ body-off 4) unit-end ver is64 asz bud))))))
                     (t (parse-hdr-body ctx (fx+ body-off 2) unit-end ver is64 (linectx-addr-size ctx) bud)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Register-carried line-number program interpreter (O(1) DW_LNE_define_file)
-  ;; ---------------------------------------------------------------------------
 
   ;; Skip k ULEB128 operands for an unknown standard opcode.
   (def- skip-ulebs ((s str) (p i64) (end i64) (k i64)) -> (r/Result i64 str)
@@ -844,9 +831,7 @@
                 (progstep-pro-end st) (progstep-epi-beg st) (progstep-isa st) (progstep-disc st)
                 (progstep-rows st) (progstep-rcnt st) (progstep-bud st)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Multi-unit driver, per-CU range construction, and max-segment-tree O(log N) search
-  ;; ---------------------------------------------------------------------------
 
   ;; True when every byte in s[p..end) is 0x00 (used to tolerate trailing zero padding after valid CUs).
   (def- all-zeros? ((s str) (p i64) (end i64)) -> bool
@@ -931,8 +916,7 @@
   (def- seg-levels ((level (list int)) (acc (list (list int)))) -> (list (list int))
     (if (null (cdr level)) (cons level acc) (seg-levels (seg-parent-level level nil) (cons level acc))))
 
-  ;; Builds a max segment tree over the sorted ranges' ends in heap order (root at 1, leaves at [cap, 2 cap)), so
-  ;; a lookup finds the rightmost covering range in O(log N) even when one wide range spans many short ones.
+  ;; Builds a max segment tree over the sorted ranges' ends in heap order (root at 1, leaves at [cap, 2 cap)), so a lookup finds the rightmost covering range in O(log N) even when one wide range spans many short ones.
   (def- build-range-seg-tree ((ranges (vec DwarfLineRange))) -> (vec int)
     (let ((cap (_cu/next-pow2-3 (len ranges) 1)))
       (w/list-to-vec (cons -1 (apply append (seg-levels (seg-leaves ranges (fx- cap 1) cap nil) nil))))))
@@ -970,8 +954,7 @@
           (bsearch-range ranges addr (fx+ mid 1) hi mid)
           (bsearch-range ranges addr lo mid best)))))
 
-  ;; Returns the rightmost leaf j <= idx under tree node k (spanning leaves [lo, hi)) whose end exceeds addr, or -1.
-  ;; Only O(log N) nodes are visited: the boundary path to idx plus one successful descent.
+  ;; Returns the rightmost leaf j <= idx under tree node k (spanning leaves [lo, hi)) whose end exceeds addr, or -1. Only O(log N) nodes are visited: the boundary path to idx plus one successful descent.
   (def- seg-rightmost ((tree (vec int)) (k i64) (lo i64) (hi i64) (idx i64) (addr int)) -> i64
     (cond
       ((or (fx< k 1) (fx>= k (len tree)) (fx>= lo hi) (fx> lo idx) (<= (at tree k) addr)) -1)
@@ -980,8 +963,7 @@
                 (r (seg-rightmost tree (fx+ (fx* 2 k) 1) mid hi idx addr)))
            (if (fx>= r 0) r (seg-rightmost tree (fx* 2 k) lo mid idx addr))))))
 
-  ;; Resolve address addr to its covering DwarfLineRange in O(log N), or None if unmapped. Among ranges starting at
-  ;; or below addr, the covering one with the latest (start, end) sort position wins.
+  ;; Resolve address addr to its covering DwarfLineRange in O(log N), or None if unmapped. Among ranges starting at or below addr, the covering one with the latest (start, end) sort position wins.
   (def dwarf-line-lookup ((tbl DwarfLineTable) (addr int)) -> (r/Option DwarfLineRange)
     (let* ((ranges (dwarflinetable-ranges tbl))
            (tree (dwarflinetable-max-ends tbl))

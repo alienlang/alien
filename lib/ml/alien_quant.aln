@@ -49,9 +49,7 @@
           aq-forward-logits! aq-eval-against-ref! aq-bench-model!
           aq-save-safetensors! aq-verify-safetensors-roundtrip!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level wire helpers & typed RPC wrappers
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
   (def- next-id () -> i64 !io
@@ -191,9 +189,7 @@
                     (ws i64) (sem i64) (m i64) (n i64) (k i64) (splits i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "L3_W4_GEMM" x packed scales res out ws sem m n k splits))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unified 7-Format Llama-3 Data Structures
-  ;; ---------------------------------------------------------------------------
 
   ;; One quantized or dense linear projection weight [N, K].
   (struct AqProj (fmt sym) (n i64) (k i64) (h0 i64) (h1 i64) (h2 i64))
@@ -294,9 +290,7 @@
                                    (l3/l3ropescaling-high-freq rs) (l3/l3ropescaling-orig-max-pos rs))))))
       (cons cos-h sin-h)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Loading BF16 Checkpoints (Real HF Sharded Safetensors or Synthetic)
-  ;; ---------------------------------------------------------------------------
 
   ;; Loads one BF16 layer from an open safetensors index handle.
   (def- load-bf16-layer! ((sess rt/RtSession) (fid i64) (c l3/L3Config) (idx i64)) -> AqLayer (!io !net !try)
@@ -383,9 +377,7 @@
            (layers (synth-layers! sess c 0 (l3/l3config-n-layers c) (fx+ seed 1000) nil)))
       (make-aqmodel c nil 'bf16 emb fnorm lmh layers (model-weight-bytes c 'bf16) 0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unified Linear Forward Dispatch Across All 7 Formats
-  ;; ---------------------------------------------------------------------------
 
   ;; Executes y[M, N] = x[M, K] @ W^T for any AqProj format using its native GPU kernels.
   (def- proj-forward! ((sess rt/RtSession) (p AqProj) (x i64) (y i64) (m i64) (sc (map str i64)))
@@ -554,9 +546,7 @@
   (def- flatten-seqs ((seqs (list (list i64))) (acc (list i64))) -> (list i64)
     (if (null seqs) (reverse acc) (flatten-seqs (cdr seqs) (_cu/rev-onto (car seqs) acc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Calibration L2 Norm Collector (Wanda 2:4 & AWQ-Scale)
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates nl zero-initialized f32[dim] handles.
   (def- alloc-norm-list! ((sess rt/RtSession) (nl i64) (dim i64) (acc (list i64))) -> (list i64) (!io !net !try)
@@ -598,9 +588,7 @@
         (rt/rt-free sess ids)
         (calib-seq-loop! sess md (cdr seqs) sc cos-h sin-h sl d v cs))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Format Compressors: Magnitude 2:4, Wanda 2:4, W4 RTN, W4 GPTQ, AWQ, NVFP4, MXFP4, W8A8
-  ;; ---------------------------------------------------------------------------
 
   ;; Clones shared embed/final-norm/lm-head handles for a newly compressed AqModel.
   (def- clone-shell! ((sess rt/RtSession) (src AqModel)) -> (list i64) (!io !net !try)
@@ -955,9 +943,7 @@
       ((and (null ls) (null ca) (null cm)) (reverse acc))
       (t (error "aq cal mismatch"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Support-Masked Sparse-LoRA Recovery (50 Steps, KL Distillation + CE, 0 Overhead!)
-  ;; ---------------------------------------------------------------------------
 
   ;; Per-projection Sparse-LoRA training state (frozen 2:4 base + active 2:4 eff + LoRA A/B + AdamW).
   (struct SpLoraProj
@@ -1296,9 +1282,7 @@
   (def- sum-f32-vec ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc (sum-f32-vec v (fx+ i 1) n (f64+ acc (f32-vec-ref v i)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Quality Evaluation (Held-Out PPL, KL, Top-1, Top-5) & End-to-End Benchmarks
-  ;; ---------------------------------------------------------------------------
 
   ;; Evaluates cand-logits against ref-logits on targets (excluding -1) via QS_EVAL_LOGITS.
   (def aq-eval-against-ref! ((sess rt/RtSession) (ref-logits i64) (cand-logits i64)
@@ -1405,9 +1389,7 @@
               (safe-tok-s 1.0 ms-b1)
               (safe-tok-s 64.0 ms-b64)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Safetensors Save & Bit-Exact Round-Trip Verification (All 7 Formats)
-  ;; ---------------------------------------------------------------------------
 
   ;; Registers one AqProj's tensor handles into an open safetensors writer.
   (def- save-proj! ((sess rt/RtSession) (wid i64) (pfx str) (p AqProj)) -> bool (!io !net !try)

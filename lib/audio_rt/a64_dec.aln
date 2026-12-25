@@ -18,8 +18,7 @@
   (import audio_rt.a64_enc :as enc)
   (import common_util :as _cu)
 
-  ;; Closed decoded instruction ADT for direct AArch64 NEON release objects.
-  ;; Register fields use `0..30`, `31 = REG-ZR`, and `32 = REG-SP` per architectural operand role.
+  ;; Closed decoded instruction ADT for direct AArch64 NEON release objects. Register fields use `0..30`, `31 = REG-ZR`, and `32 = REG-SP` per architectural operand role.
   (data A64Insn
     (AINop)
     (AIMovImm (kind i64) (sf i64) (rd i64) (imm16 i64) (hw i64))
@@ -357,8 +356,7 @@
              (fx= m22 505544704) (fx= m22 2653028352) (fx= m22 509739008) (fx= m22 2657222656)
              (fx= m22 505610240) (fx= m22 2653093888) (fx= m22 509804544) (fx= m22 2657288192))
          (if (fx= rn 18) (AIUnknown u "gpr-to-fp forbids x18") (AIVecPure rd)))
-        ;; Scalar FP 2-op (`fmul/fdiv/fadd/fsub` S/D), 1-op (`fmov/fabs/fneg/fsqrt` S/D), `fmadd` S/D, `fcvt` S<->D,
-        ;; and FP immediates (`fmov sd, #imm8` & `fmov vd.4s, #imm8`)
+        ;; Scalar FP 2-op (`fmul/fdiv/fadd/fsub` S/D), 1-op (`fmov/fabs/fneg/fsqrt` S/D), `fmadd` S/D, `fcvt` S<->D, and FP immediates (`fmov sd, #imm8` & `fmov vd.4s, #imm8`)
         ((or (fx= (fxand u 4288728064) 505415680) ;; fmul/fdiv/fadd/fsub S/D (0xFFA0CC00 -> 0x1E200800)
              (fx= (fxand u 4290673664) 505430016) ;; fmov/fabs/fneg/fsqrt S/D (0xFFBE7C00 -> 0x1E204000)
              (fx= (fxand u 4288708608) 520093696) ;; fmadd S/D (0xFFA08000 -> 0x1F000000)
@@ -445,8 +443,7 @@
           (rn (fxand (fxshr u 5) 31))
           (rm (fxand (fxshr u 16) 31)))
       (cond
-        ;; Data processing immediate (`op0` in 8..9): `adr`/`adrp` (bits[28:24] 10000), `add/sub imm`, `logical imm`,
-        ;; `mov wide`, `bitfield`, `extract`. Note `adr`/`adrp` & `mov wide` have no `rn`!
+        ;; Data processing immediate (`op0` in 8..9): `adr`/`adrp` (bits[28:24] 10000), `add/sub imm`, `logical imm`, `mov wide`, `bitfield`, `extract`. Note `adr`/`adrp` & `mov wide` have no `rn`!
         ((or (fx= op0 8) (fx= op0 9))
          (let ((k (fxand (fxshr u 23) 7)))
            (cond
@@ -496,8 +493,7 @@
         ;; FP/SIMD GPR transfers (`op0` in {7, 15}): full ARMv8 FP<->int conversions/fmov + AdvSIMD dup/ins/umov/smov
         ((or (fx= op0 7) (fx= op0 15))
          (cond
-           ;; Conversion between FP and integer (including `fcvtzs/u`, `fcvtas/u`, `fcvtns/u`, `scvtf`, `ucvtf`, `fmov` & `v.d[1]`):
-           ;; `(u & 0x5F20FC00) == 0x1E200000`
+           ;; Conversion between FP and integer (including `fcvtzs/u`, `fcvtas/u`, `fcvtns/u`, `scvtf`, `ucvtf`, `fmov` & `v.d[1]`): `(u & 0x5F20FC00) == 0x1E200000`
            ((fx= (fxand u 1595997184) 505413632)
             (let ((opc (fxand (fxshr u 16) 7)))
               (if (or (fx= opc 2) (fx= opc 3) (fx= opc 7)) (fx= rn 18) (fx= rd 18))))

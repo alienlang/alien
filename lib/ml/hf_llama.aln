@@ -44,17 +44,14 @@
     (rope-theta f64)
     (tie-word-embeddings bool))
 
-  ;; Pre-allocated per-layer KV cache storing (n_kv_heads, max_seq, head_dim) for batch 1
-  ;; or (B, n_kv_heads, max_seq, head_dim) for batch > 1, plus filled length and capacity.
+  ;; Pre-allocated per-layer KV cache storing (n_kv_heads, max_seq, head_dim) for batch 1 or (B, n_kv_heads, max_seq, head_dim) for batch > 1, plus filled length and capacity.
   (struct LlamaKvCache
     (layers (list (pair ten/Tensor ten/Tensor)))
     (seq-len i64)
     (max-seq i64)
     (batch-size i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal validation and tensor helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates all LlamaConfig hyperparameters and raises a descriptive error on invalid values.
   (def- validate-llama-cfg ((cfg LlamaConfig)) -> bool
@@ -176,9 +173,7 @@
            (t (error "llama-generate: prompt tensor must have shape (T,) or (1, T)")))))
       (t (error "llama-generate: prompt-ids must be a non-empty list of i64 or Tensor"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Core Llama architectural primitives: GQA KV-repeat and SwiGLU
-  ;; ---------------------------------------------------------------------------
 
   ;; Repeats KV heads n-rep times along axis 1: (B, n_kv_heads, S, D) -> (B, n_kv_heads * n_rep, S, D).
   (def llama-repeat-kv ((kv ten/Tensor) (n-rep i64)) -> ten/Tensor
@@ -204,9 +199,7 @@
            (up (ops/t-linear x w-up nil)))
       (ops/t-linear (ops/t-mul gate up) w-down nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; HuggingFace Llama parameter initialization and LoRA helper
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes one Llama transformer layer's HuggingFace-keyed weights into params.
   (def- init-llama-layers-loop ((cfg LlamaConfig) (key (pair i64 i64))
@@ -272,9 +265,7 @@
            (list ".self_attn.q_proj.weight" ".self_attn.v_proj.weight" ".mlp.gate_proj.weight")
            (list ".self_attn.q_proj.weight" ".self_attn.v_proj.weight"))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; HuggingFace Llama .safetensors save and load round-trip
-  ;; ---------------------------------------------------------------------------
 
   ;; Normalizes bare LlamaModel keys (embed_tokens/layers/norm) to canonical model.* keys.
   (def- normalize-hf-key ((k str)) -> str
@@ -422,12 +413,9 @@
         (load-llama-layers-loop cfg params 0 (llamaconfig-n-layers cfg)
           (if tied (del (cdr top-res) "lm_head.weight") (cdr top-res))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pre-allocated KV-cache helpers
-  ;; ---------------------------------------------------------------------------
 
-  ;; Returns the stored per-layer KV tensor shape: (n_kv_heads, max_seq, head_dim) for batch 1,
-  ;; or (batch_size, n_kv_heads, max_seq, head_dim) for batch > 1.
+  ;; Returns the stored per-layer KV tensor shape: (n_kv_heads, max_seq, head_dim) for batch 1, or (batch_size, n_kv_heads, max_seq, head_dim) for batch > 1.
   (def- kv-layer-shape ((cfg LlamaConfig) (batch-size i64) (max-seq i64)) -> (list i64)
     (let* ((nkv (llamaconfig-n-kv-heads cfg))
            (dh (fx/ (llamaconfig-hidden-size cfg) (llamaconfig-n-heads cfg))))
@@ -460,8 +448,7 @@
         (let ((pad (ten/tensor-zeros (list b nkv (fx- max-seq tlen) dh) dt)))
           (ops/t-concat (list kv-4d pad) 2)))))
 
-  ;; Replaces one position with a single concat and takes the active prefix as a view.
-  ;; Both outputs share the replacement node, and the input cache remains immutable.
+  ;; Replaces one position with a single concat and takes the active prefix as a view. Both outputs share the replacement node, and the input cache remains immutable.
   (def- kv-step-update ((buf-4d ten/Tensor) (new-4d ten/Tensor) (past-len i64) (max-seq i64))
     -> (pair ten/Tensor ten/Tensor)
     (let* ((end-pos (fx+ past-len 1))
@@ -501,12 +488,9 @@
                 (layers (init-kv-layers-loop (llamaconfig-n-layers cfg) sh dtype nil)))
            (make-llamakvcache layers 0 max-seq batch-size))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Full-sequence Llama forward pass and cross-entropy loss
-  ;; ---------------------------------------------------------------------------
 
-  ;; Packs the query heads sharing a KV head into rows of the same matmul.
-  ;; Keeps the original dot-product order without replicating the K/V buffers.
+  ;; Packs the query heads sharing a KV head into rows of the same matmul. Keeps the original dot-product order without replicating the K/V buffers.
   (def- llama-attend ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor) (causal-p bool)) -> ten/Tensor
     (let* ((qsh (ten/tensor-shape q))
            (ksh (ten/tensor-shape k))
@@ -633,8 +617,7 @@
               (flat-targets (ten/t-reshape target-ids (list bt))))
          (ops/t-cross-entropy flat-logits flat-targets ignore-index)))))
 
-  ;; Greedy generation needs only the last prompt logits and unpadded K/V prefixes.
-  ;; The compact cache never escapes the private generation path.
+  ;; Greedy generation needs only the last prompt logits and unpadded K/V prefixes. The compact cache never escapes the private generation path.
   (def- llama-prefill-impl ((cfg LlamaConfig) (params (map str ten/Tensor)) (prompt-ids any) (last-only bool))
     -> (pair ten/Tensor LlamaKvCache)
     (let* ((_ (validate-llama-cfg cfg))
@@ -667,9 +650,7 @@
     -> (pair ten/Tensor LlamaKvCache)
     (llama-prefill-impl cfg params prompt-ids nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Incremental KV-cached single-token decoding and greedy generation
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs one Llama Transformer layer for 1 token at pos-offset past-len updating pre-allocated KV buffers.
   (def- llama-block-decode-step ((cfg LlamaConfig) (params (map str ten/Tensor))

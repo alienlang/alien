@@ -100,8 +100,7 @@
         (eq op-sym 'broadcast)
         (eq op-sym 'all-to-all)))
 
-  ;; Recursively unwraps any nested 'tag-leaf autograd wrappers around a Tensor. A wrapper
-  ;; carrying an rt handle stops the unwrap, so the DFS rejects the handle instead of losing it.
+  ;; Recursively unwraps any nested 'tag-leaf autograd wrappers around a Tensor. A wrapper carrying an rt handle stops the unwrap, so the DFS rejects the handle instead of losing it.
   (def- unwrap-tag-leaf ((t ten/Tensor)) -> ten/Tensor
     (let ((nd (ten/tensor-node t)))
       (if (and (not (ten/tensor-is-rt-p t)) (pairp nd) (eq (car nd) 'tag-leaf))
@@ -145,8 +144,7 @@
       (cons acc vals)
       (pop-n-idxs (cdr vals) (fx- n 1) (cons (car vals) acc))))
 
-  ;; Rejects a node whose flat hint isn't exactly what the node re-derives. Capture keeps only the
-  ;; primitive node, so without this a forged cmp or where-cmp hint would sail through unread.
+  ;; Rejects a node whose flat hint isn't exactly what the node re-derives. Capture keeps only the primitive node, so without this a forged cmp or where-cmp hint would sail through unread.
   (def- check-flat-node ((x ten/Tensor) (nd any)) -> bool
     (let ((t4 (cddr (cddr nd))))
       (if (and (pairp t4) (pairp (cdr t4)) (pairp (cadr t4)) (eq (car (cadr t4)) 'pure-fuse)
@@ -172,8 +170,7 @@
   (def- node-seen-p ((node any) (twins any)) -> bool
     (and (pairp twins) (or (eq node (car twins)) (node-seen-p node (cdr twins)))))
 
-  ;; Structural equality for attrs and hint arguments. Tensors compare by ID and descriptor, pairs
-  ;; recurse, and NaN equals NaN, so nothing here ever deep-compares a DAG the way equal would.
+  ;; Structural equality for attrs and hint arguments. Tensors compare by ID and descriptor, pairs recurse, and NaN equals NaN, so nothing here ever deep-compares a DAG the way equal would.
   (def- data-eq-p ((a any) (b any)) -> bool
     (cond ((eq a b) t)
           ((and (pairp a) (pairp b)) (and (data-eq-p (car a) (car b)) (data-eq-p (cdr a) (cdr b))))
@@ -185,8 +182,7 @@
           ((and (f64p a) (f64p b)) (or (f64= a b) (and (not (f64= a a)) (not (f64= b b)))))
           (t (equal a b))))
 
-  ;; True iff shape and strides address only indices inside a buffer of n elements. A -1 n records
-  ;; a zero dimension, which addresses nothing but still has to carry well-formed lists.
+  ;; True iff shape and strides address only indices inside a buffer of n elements. A -1 n records a zero dimension, which addresses nothing but still has to carry well-formed lists.
   (def- buf-span-ok-p ((sh any) (st any) (lo i64) (hi i64) (n i64)) -> bool
     (cond ((null sh) (and (null st) (or (fx< n 0) (and (fx>= lo 0) (fx< hi n)))))
           ((not (and (pairp sh) (pairp st) (fixnump (car sh)) (fixnump (car st)) (fx>= (car sh) 0))) nil)
@@ -194,8 +190,7 @@
                (buf-span-ok-p (cdr sh) (cdr st) (if (and (fx> d 0) (fx< s 0)) (fx+ lo e) lo)
                               (if (and (fx> d 0) (fx>= s 0)) (fx+ hi e) hi) (if (fx= d 0) -1 n))))))
 
-  ;; True iff a realized Tensor carries exactly one real buffer that covers every addressed element.
-  ;; Views may share a longer buffer, so this checks the addressed span rather than an exact length.
+  ;; True iff a realized Tensor carries exactly one real buffer that covers every addressed element. Views may share a longer buffer, so this checks the addressed span rather than an exact length.
   (def- pure-buf-ok-p ((t ten/Tensor)) -> bool
     (let ((st (ten/tensor-storage t)))
       (and (pairp st) (eq (car st) 'pure-buf) (pairp (cdr st)) (null (cddr st))
@@ -244,8 +239,7 @@
                     (eq (ten/tensor-dtype raw) (ten/tensor-dtype raw-canon))
                     (equal (ten/tensor-shape raw) (ten/tensor-shape raw-canon))))
            (or (eq c canon)
-               ;; Inputs come first, so a dense child that can't end in identity within the depth
-               ;; fails down one spine without paying for a CSE lookup or descriptor check.
+               ;; Inputs come first, so a dense child that can't end in identity within the depth fails down one spine without paying for a CSE lookup or descriptor check.
                (and (fx> depth 0) (null (ten/tensor-storage c))
                     (let ((nd (ten/tensor-node c)) (pnd (ten/tensor-node canon)))
                       (and (op-node-p nd) (op-node-p pnd) (eq (cadr nd) (cadr pnd))
@@ -327,9 +321,7 @@
                   (in-idxs (car popped))
                   (vals2 (cdr popped)))
              (if (has id->entry tid)
-               ;; Only a descendant can have taken this ID while x was open. Capture already
-               ;; checked x itself before descending, so a matching descriptor is the same hit
-               ;; the reverse order produces, and a different one fails in both orders.
+               ;; Only a descendant can have taken this ID while x was open. Capture already checked x itself before descending, so a matching descriptor is the same hit the reverse order produces, and a different one fails in both orders.
                (let ((prev (cadr (get id->entry tid))))
                  (if (and (eq (ten/tensor-dtype x) (ten/tensor-dtype prev))
                           (equal (ten/tensor-shape x) (ten/tensor-shape prev)))
@@ -781,8 +773,7 @@
       (list k)
       (cons (car dims) (replace-last-dim (cdr dims) k))))
 
-  ;; Builds a lazy Top-K pair (values . indices) over the last dimension of an f32 Tensor.
-  ;; Lowers directly to a single ALLOC + TOPK_F32 pair inside plans and CUDA Graphs.
+  ;; Builds a lazy Top-K pair (values . indices) over the last dimension of an f32 Tensor. Lowers directly to a single ALLOC + TOPK_F32 pair inside plans and CUDA Graphs.
   (def op-topk ((scores ten/Tensor) (k i64)) -> (pair ten/Tensor ten/Tensor)
     (let* ((dt (ten/tensor-dtype scores))
            (sh (ten/tensor-shape scores)))
@@ -940,8 +931,7 @@
            (topk-eval-list-go (cdr xs) row b (fx+ i 1) n k (topk-sift-down hp 0 k v (f64 i)) vs-rev is-rev)
            (topk-eval-list-go (cdr xs) row b (fx+ i 1) n k hp vs-rev is-rev))))))
 
-  ;; Pure eager evaluator for Top-K matching TOPK_F32 ordering, tie-breaking, and NaN precedence in O(n log k).
-  ;; Values round-trip through f64 lists, so raw f32 NaN sign/payload bits are not preserved bit-for-bit.
+  ;; Pure eager evaluator for Top-K matching TOPK_F32 ordering, tie-breaking, and NaN precedence in O(n log k). Values round-trip through f64 lists, so raw f32 NaN sign/payload bits are not preserved bit-for-bit.
   (def topk-eval-pure ((scores ten/Tensor) (k i64)) -> (pair ten/Tensor ten/Tensor)
     (let* ((ev (ops/ml-eval-pure scores))
            (sh (ten/tensor-shape ev)))

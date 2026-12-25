@@ -394,8 +394,7 @@
       (emit-simd-stages n (fx* 4 q) (fx+ tw-off (fx* 6 q)) inv fused re-rn im-rn tw-rn
                         (cons (emit-r4-simd-stage n q tw-off inv fused re-rn im-rn tw-rn) acc))))
 
-  ;; Fused bit-reversal gather + `q = 1` radix-2 stage + `q = 2` radix-4 stage for odd `log2(n)` real finite inputs
-  ;; (eliminates intermediate `re`/`im` round-trip, `im` loads, and redundant `XGuard`s on `KScratch`/`KState` inputs).
+  ;; Fused bit-reversal gather + `q = 1` radix-2 stage + `q = 2` radix-4 stage for odd `log2(n)` real finite inputs (eliminates intermediate `re`/`im` round-trip, `im` loads, and redundant `XGuard`s on `KScratch`/`KState` inputs).
   (def emit-fft-perm-r2-real ((n i64) (inv bool) (perm-rn str) (src-re str)
                               (re-rn str) (im-rn str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
@@ -417,8 +416,7 @@
             (ir/SStore f32 im-rn i1 (fc/kf32 0.0))))
         (emit-r4-q2 n inv re-rn im-rn))))
 
-  ;; Fused bit-reversal gather + `q = 1` radix-4 stage for even `log2(n)` (eliminates intermediate `re`/`im`
-  ;; round-trip and, when `src-im` is `""`, cuts butterfly adds from 16 to 6 with zero `im` loads).
+  ;; Fused bit-reversal gather + `q = 1` radix-4 stage for even `log2(n)` (eliminates intermediate `re`/`im` round-trip and, when `src-im` is `""`, cuts butterfly adds from 16 to 6 with zero `im` loads).
   (def emit-fft-perm-r4-q1 ((n i64) (inv bool) (perm-rn str) (src-re str) (src-im str)
                             (re-rn str) (im-rn str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
@@ -487,8 +485,7 @@
               (ir/SStore v4 re-rn ix (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 re-rn ix) sc))
               (ir/SStore v4 im-rn ix (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 im-rn ix) sc))))))))
 
-  ;; Unpack 2-in-1 stereo FFT (`Z = FFT(xL + i xR)`) into `(N/2 + 4)`-element spectra (`im[0] = im[N/2] = 0`,
-  ;; pad lanes `N/2 + 1 .. N/2 + 3 = 0`) so all `(N/8 + 1)` SIMD `TF32x4` vectors use uniform complex MAC!
+  ;; Unpack 2-in-1 stereo FFT (`Z = FFT(xL + i xR)`) into `(N/2 + 4)`-element spectra (`im[0] = im[N/2] = 0`, pad lanes `N/2 + 1 .. N/2 + 3 = 0`) so all `(N/8 + 1)` SIMD `TF32x4` vectors use uniform complex MAC!
   (def emit-stereo-fft-unpack ((n i64) (zr str) (zm str) (lr str) (lm str) (rr str) (rm str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32))
            (half (fxshr n 1))
@@ -544,8 +541,7 @@
             (ir/SStore f32 wr nk (ir/XFBin (ir/FAdd) f32 (ir/XVar "alr") (ir/XVar "arm")))
             (ir/SStore f32 wm nk (ir/XFBin (ir/FSub) f32 (ir/XVar "arr") (ir/XVar "alm"))))))))
 
-  ;; Build a standalone certified complex FFT (`inv = nil`) or scaled IFFT (`inv = t`) test Program of length `n`
-  ;; (2 in = re, im -> 2 out = re, im, latency `n` frames).
+  ;; Build a standalone certified complex FFT (`inv = nil`) or scaled IFFT (`inv = t`) test Program of length `n` (2 in = re, im -> 2 out = re, im, latency `n` frames).
   (def fft-test-program ((n i64) (inv bool) (fused bool)) -> sc/Program
     (if (fx= (fft-size-log2 n) 0)
       (error "audio_rt.nodes_fft: fft-test-program requires n in {64, 128, 256, 512, 1024, 2048, 4096}")

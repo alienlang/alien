@@ -42,16 +42,12 @@
           listnet-ce-cpu-fp64-ref lambdarank-cpu-fp64-ref
           listnet-ce-fd-grad-max-err lambdarank-fd-grad-max-err)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configs, structs, and fail-closed validation
-  ;; ---------------------------------------------------------------------------
 
-  ;; ListNet masked listwise softmax-CE config: dtype ('f32/'bf16/'f16), batch B (1..65535),
-  ;; padded slate length L (1..4096), and finite non-negative f32 bit pattern for grad scale.
+  ;; ListNet masked listwise softmax-CE config: dtype ('f32/'bf16/'f16), batch B (1..65535), padded slate length L (1..4096), and finite non-negative f32 bit pattern for grad scale.
   (struct ListnetCfg (dt sym) (b-size i64) (slate-l i64) (scale-bits i64))
 
-  ;; Pairwise LambdaRank/RankNet config: dtype ('f32/'bf16/'f16), batch B (1..65535),
-  ;; padded slate length L (1..256), finite positive f32 bits for sigma, and finite >=0 scale.
+  ;; Pairwise LambdaRank/RankNet config: dtype ('f32/'bf16/'f16), batch B (1..65535), padded slate length L (1..256), finite positive f32 bits for sigma, and finite >=0 scale.
   (struct LambdarankCfg (dt sym) (b-size i64) (slate-l i64) (sigma-bits i64) (scale-bits i64))
 
   ;; One PTX kernel spec: entry symbol, PTX source text, and threads per CTA.
@@ -102,16 +98,13 @@
       (error (cat who ": invalid LambdarankCfg dt=" (str (lambdarankcfg-dt c))
                   " B=" (str (lambdarankcfg-b-size c)) " L=" (str (lambdarankcfg-slate-l c))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared PTX safety prologue (two-stage trap before any mul.wide.u32 product)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits non-overlap check between byte ranges [a, a+na) and [b, b+nb), OR-ing into %p28.
   (def- emit-no-alias ((a str) (na str) (b str) (nb str)) -> (list str)
     (list (cat "  add.u64 %rd34, " a ", " na ";\n  add.u64 %rd35, " b ", " nb ";\n  setp.lt.u64 %p29, " a ", %rd35;\n  setp.lt.u64 %p30, " b ", %rd34;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;")))
 
-  ;; Stage A (scalar/grid/block/sigma/scale traps BEFORE any 64-bit mul.wide.u32 product)
-  ;; + Stage B (64-bit mul.wide.u32 slice lengths, element alignments, and non-aliasing checks).
+  ;; Stage A (scalar/grid/block/sigma/scale traps BEFORE any 64-bit mul.wide.u32 product) + Stage B (64-bit mul.wide.u32 slice lengths, element alignments, and non-aliasing checks).
   (def- lw-guard ((dt sym) (max-l i64) (has-sigma bool)) -> (list str)
     (let* ((scale-reg (if has-sigma "%r83" "%r82"))
            (esz (_cu/dt-esz dt))
@@ -145,8 +138,7 @@
                  (list (mr/ins "@%p28 trap"))))))
       (append stage-a stage-b)))
 
-  ;; Emits 256-thread SMEM halving-tree reduction over two f32 values (%f20 at off=0, %f21 at off=1024).
-  ;; op-a is the PTX binary op for %f20 (e.g. "max.NaN.f32" or "add.rn.f32"); %f21 always uses add.rn.f32.
+  ;; Emits 256-thread SMEM halving-tree reduction over two f32 values (%f20 at off=0, %f21 at off=1024). op-a is the PTX binary op for %f20 (e.g. "max.NaN.f32" or "add.rn.f32"); %f21 always uses add.rn.f32.
   (def- emit-smem-red2 ((tag str) (op-a str)) -> (list str)
     (let ((l-step (cat "L_" tag "_STEP")) (l-sync (cat "L_" tag "_SYNC")))
       (mr/cat-lines
@@ -157,10 +149,7 @@
           (list (cat l-sync ":"))
           (list (cat "  bar.sync 0;\n  shr.u32 %r23, %r23, 1;\n  setp.gt.u32 %p13, %r23, 0;\n  @%p13 bra " l-step ";"))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Kernel 1: alien_listnet_ce_fwd_bwd_{f32,bf16,f16}
-  ;; 1 CTA per slate (grid=(B,1,1), block=(256,1,1), 2048B SMEM), 1 <= L <= 4096.
-  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: alien_listnet_ce_fwd_bwd_{f32,bf16,f16} 1 CTA per slate (grid=(B,1,1), block=(256,1,1), 2048B SMEM), 1 <= L <= 4096.
 
   ;; Entry symbol name for the fused ListNet masked softmax-CE kernel.
   (def listnet-ce-name ((dt sym)) -> str
@@ -249,11 +238,7 @@
   ;; Default sm_80 PTX module for ListNet masked softmax-CE forward + backward.
   (def listnet-ce-ptx ((dt sym)) -> str (listnet-ce-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Kernel 2: alien_lambdarank_fwd_bwd_{f32,bf16,f16}
-  ;; 1 CTA per slate (grid=(B,1,1), block=(256,1,1), 3072B SMEM), 1 <= L <= 256.
-  ;; Zero-atomic: thread i owns d_scores[b, i] and accumulates pairwise loss for all j with y_i > y_j.
-  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: alien_lambdarank_fwd_bwd_{f32,bf16,f16} 1 CTA per slate (grid=(B,1,1), block=(256,1,1), 3072B SMEM), 1 <= L <= 256. Zero-atomic: thread i owns d_scores[b, i] and accumulates pairwise loss for all j with y_i > y_j.
 
   ;; Entry symbol name for the fused pairwise LambdaRank/RankNet kernel.
   (def lambdarank-name ((dt sym)) -> str
@@ -317,9 +302,7 @@
   ;; Default sm_80 PTX module for pairwise LambdaRank/RankNet forward + backward.
   (def lambdarank-ptx ((dt sym)) -> str (lambdarank-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; CUDA-Graph PLAN_CREATE Builders & Effect-Polymorphic Lifecycles
-  ;; ---------------------------------------------------------------------------
 
   ;; Ordered input tensor names for both listwise loss plans.
   (def lw-input-keys () -> (list str) (list "scores" "labels" "slate_lens"))
@@ -443,9 +426,7 @@
     ((free-p (fn (i64) (pair sym any) !e)) (h LwHandle)) -> (pair sym any) !e
     (funcall free-p (lwhandle-pid h)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure CPU FP64 Forward + Analytic Backward + Finite-Difference References
-  ;; ---------------------------------------------------------------------------
 
   ;; True when x is a finite f64 value (neither NaN nor +/-Inf).
   (def- finite-f64-p ((x f64)) -> bool

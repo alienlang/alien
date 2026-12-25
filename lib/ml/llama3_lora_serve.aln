@@ -29,9 +29,7 @@
           lr-set-target! lr-clear-slot! lr-load-synthetic! lr-load-peft!
           lr-scratch! lr-plan! lr-proj! lr-seg-adapter lr-step-lora-p lr-step-ids lr-upload-ids! lr-root lr-check-adapter)
 
-  ;; ---------------------------------------------------------------------------
   ;; Transport helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Raw command that raises on error, returning the payload.
   (def- call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
@@ -63,9 +61,7 @@
   (def- rep ((v any) (n i64) (acc (list any))) -> (list any)
     (if (fx<= n 0) acc (rep v (fx- n 1) (cons v acc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Adapter pool
-  ;; ---------------------------------------------------------------------------
 
   ;; LoRA target modules in HF/PEFT order.
   (def lr-targets () -> (list sym)
@@ -205,8 +201,7 @@
   (def- note-slot ((pool any) (slot i64) (r i64) (alpha f64) (src str)) -> any
     (put pool 'slots (put (get pool 'slots) slot (list r alpha src))))
 
-  ;; Loads a deterministic random adapter of rank r and scaling alpha into a slot (A ~ N(0, 1/K), B ~ N(0, bstd)):
-  ;; (ok . pool).
+  ;; Loads a deterministic random adapter of rank r and scaling alpha into a slot (A ~ N(0, 1/K), B ~ N(0, bstd)): (ok . pool).
   (def lr-load-synthetic! ((sess rt/RtSession) (pool any) (slot i64) (r i64) (alpha f64) (seed i64) (bstd f64))
     -> (pair sym any) (!io !net !try)
     (let* ((_e (rt/rt-epoch-push sess))
@@ -251,8 +246,7 @@
              (let ((ch (byte txt i))) (not (or (fx= ch 44) (fx= ch 125) (fx= ch 93) (fx= ch 32) (fx= ch 10) (fx= ch 13)))))
       (scan-tok txt (fx+ i 1)) i))
 
-  ;; Loads a HF PEFT LoRA adapter directory (adapter_config.json + adapter_model.safetensors; lora_alpha / r scaling,
-  ;; or lora_alpha / sqrt(r) with use_rslora) into a slot. Targets absent from the file stay zero: (ok . pool).
+  ;; Loads a HF PEFT LoRA adapter directory (adapter_config.json + adapter_model.safetensors; lora_alpha / r scaling, or lora_alpha / sqrt(r) with use_rslora) into a slot. Targets absent from the file stay zero: (ok . pool).
   (def lr-load-peft! ((sess rt/RtSession) (pool any) (slot i64) (dir str)) -> (pair sym any) (!io !fs-ro !net !try)
     (let* ((txt (read-file (cat dir "/adapter_config.json")))
            (r (s/parse-int-strict (json-raw txt "r"))))
@@ -303,15 +297,12 @@
     (let ((r (st/st-load! sess fid n dt)))
       (if (eq (car r) 'ok) (cdr r) (error (cat "llama3_lora_serve: load " n ": " (str (cdr r)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine integration
-  ;; ---------------------------------------------------------------------------
 
   ;; Chunk bound of a step of tt rows (SV_LORA_PLAN's table size for the pool's slot count).
   (def- maxch ((pool any) (tt i64)) -> i64
     (fx+ (fx+ (fx/ tt 16) (if (fx< (fx+ (get pool 'n) 1) tt) (fx+ (get pool 'n) 1) tt)) 1))
-  ;; f32 workspace elements per row of SV_LORA_SGMV for a K-wide input and nseg fused parts:
-  ;; (min(32, ceil(K/128)) + 1) nseg R.
+  ;; f32 workspace elements per row of SV_LORA_SGMV for a K-wide input and nseg fused parts: (min(32, ceil(K/128)) + 1) nseg R.
   (def- ws-row ((rr i64) (k i64) (nseg i64)) -> i64
     (fx* (fx+ (_cu/imin 32 (fx/ (fx+ k 127) 128)) 1) (fx* nseg rr)))
 

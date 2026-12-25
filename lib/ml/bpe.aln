@@ -22,9 +22,7 @@
     (eos-id i64)
     (bos-id i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal byte and merge helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Populates the initial 256 single-byte vocabulary entries (IDs 0..255) into affine maps, then applies merges and specials.
   (def- init-byte-vocab-loop ((b i64) (vocab (!map str i64)) (inv (!map i64 str))
@@ -144,9 +142,7 @@
           ids
           (encode-reference (replace-pair-loop ids (car bp) (cdr bp) (merge-token-id br) nil) merges-map)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zero-GC affine binary min-heaps (1-word for encoder, 2-word for trainer)
-  ;; ---------------------------------------------------------------------------
 
   ;; Copies n i64 lanes from src[i..n) into dst[i..n) when growing dynamic heap storage.
   (def- copy-i64v ((src &i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -208,9 +204,7 @@
             (hp2-sift-down (i64-vec-set (i64-vec-set hp io c1) (fx+ io 1) c2) sz ci k1 k2)
             (i64-vec-set (i64-vec-set hp io k1) (fx+ io 1) k2))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Rank-bucketed flat-vector encoder
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff bucket bk (nil when absent) cannot take pair (x, y) at node i.
   (def- bucket-clash-p ((bk any) (x i64) (y i64) (i i64)) -> bool
@@ -333,9 +327,7 @@
                 (res (enc-init-buckets s merges b0 hp0 0 (fx+ fm 1) n)))
            (if (null res) (encode-reference (str-to-byte-ids s) merges) res))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; O(N log N) incremental flat-vector merge trainer
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the non-empty (start . end) byte spans of s between occurrences of sep.
   (def- corpus-spans ((s str) (sep str) (pos i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
@@ -495,9 +487,7 @@
           (error (cat "bpe-decode: unknown token id " (str tid)))
           (decode-chunks-loop (cdr ids) inv (cons chunk acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public BPE tokenizer API
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the total number of token IDs without materializing the vocabulary keys.
   (def bpe-vocab-size ((tok BpeTokenizer)) -> i64

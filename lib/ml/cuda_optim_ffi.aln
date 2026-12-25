@@ -40,9 +40,7 @@
           optim-shampoo-step! optim-shampoo-destroy! optim-rowwise-adagrad-step!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_shampoo.h)
-  ;; ---------------------------------------------------------------------------
 
   (extern-c c-opt-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-opt-free "free" ((p c-ptr)) -> void)
@@ -57,8 +55,7 @@
   (extern-c c-opt-free-tensor "alien_ml_ffi_free" ((st c-ptr) (h i64)) -> i32)
   (extern-c c-opt-stats "alien_ml_ffi_stats"
             ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
-  ;; Tensor and Shampoo handles cross as i64 bit patterns so negative values reach
-  ;; the C handle validator and return RT_FFI_E_STALE instead of raising on u64.
+  ;; Tensor and Shampoo handles cross as i64 bit patterns so negative values reach the C handle validator and return RT_FFI_E_STALE instead of raising on u64.
   (extern-c c-adam-clippy-step "alien_ml_ffi_adam_clippy_step"
             ((st c-ptr) (weights-h i64) (shadow-h i64) (grad-h i64) (m-h i64) (v-h i64) (v-max-h i64)
              (opts c-ptr)) -> i32)
@@ -75,9 +72,7 @@
             ((st c-ptr) (weights-h i64) (acc-h i64) (indices-h i64) (grad-h i64)
              (rows u32) (cols u32) (count u32) (lr f32) (eps f32) (wd f32)) -> i32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Session, options, and state handle structs
-  ;; ---------------------------------------------------------------------------
 
   ;; Live in-process runtime session handle with never-reused session id and ownership flag.
   (struct OptimFfiCtx
@@ -164,9 +159,7 @@
   (def rowwise-adagrad-opts ((rows i64) (cols i64) (count i64) (lr f64) (eps f64) (wd f64)) -> RowwiseAdagradOpts
     (make-rowwiseadagradopts rows cols count lr eps wd))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure validation helpers (binary32 range & bounds matching rt_cuda_shampoo.h)
-  ;; ---------------------------------------------------------------------------
 
   ;; True when x is finite both as f64 and after rounding to IEEE binary32.
   (def- finite-f32-p ((x f64)) -> bool
@@ -298,9 +291,7 @@
       ((fx> v 2147483647) 2147483647)
       (t v)))
 
-  ;; ---------------------------------------------------------------------------
   ;; FFI error helpers and session lifecycle
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads this thread's alien_ml_ffi_last_error() string.
   (def- last-error () -> str !ffi
@@ -432,9 +423,7 @@
         (if (not (fx= cell 0)) (c-opt-free cell) nil)
         res)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. AdamClippy V3 typed FFI
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs one AdamClippy V3 step on session tensor handles (shadow-h / v-max-h may be 0).
   (def optim-adam-clippy-step! ((ctx OptimFfiCtx) (weights-h i64) (shadow-h i64) (grad-h i64)
@@ -496,9 +485,7 @@
            (if (not (fx= buf 0)) (c-opt-free buf) nil)
            res)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Distributed Shampoo state create / step / destroy typed FFI
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates a session-owned distributed Shampoo state for a [rows, cols] f32 weight matrix.
   (def optim-shampoo-create! ((ctx OptimFfiCtx) (rows i64) (cols i64) (block i64) (rank i64) (world i64))
@@ -559,9 +546,7 @@
        (let ((rc (c-shampoo-destroy (optimffictx-st ctx) (shampoohandle-hid sh))))
          (if (fx= rc 0) (cons 'ok t) (ffi-err "optim-shampoo-destroy!" rc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Indexed RowwiseAdagrad typed FFI
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs one indexed RowwiseAdagrad update on session tensor handles (weights, acc, indices, grad).
   (def optim-rowwise-adagrad-step! ((ctx OptimFfiCtx) (weights-h i64) (acc-h i64) (indices-h i64)

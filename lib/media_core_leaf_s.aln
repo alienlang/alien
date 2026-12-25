@@ -56,8 +56,7 @@
   (put! out 44 1)
   (return 1))
 
-;; Validate AmmLimits (or apply defaults when len(lim)==0) and pack 56-byte LE wire buffer.
-;; Returns effective input cap min(max_input_bytes, 64 MiB) (>= 1) on success, or 0 on invalid limits.
+;; Validate AmmLimits (or apply defaults when len(lim)==0) and pack 56-byte LE wire buffer. Returns effective input cap min(max_input_bytes, 64 MiB) (>= 1) on success, or 0 on invalid limits.
 (def amm_s_load_pack_limits ((lim (slice u8)) (wire (slice u8 mut))) -> i64
   (if (< (len wire) 56) (return 0))
   (let ((llen i64 (len lim)))
@@ -191,9 +190,7 @@
       (set! i (+ i 1)))
     (return 1)))
 
-;; Validate image decode/region/thumbnail args and pack limits_wire[56].
-;; args[7] = {in_addr, in_len, lim_addr, out_addr, w, h, flags}.
-;; Returns 0=OK, 1=overlap, 2=bad limits, 3=bad region dims, 4=bad input span, 5=exceeds max_input_bytes.
+;; Validate image decode/region/thumbnail args and pack limits_wire[56]. args[7] = {in_addr, in_len, lim_addr, out_addr, w, h, flags}. Returns 0=OK, 1=overlap, 2=bad limits, 3=bad region dims, 4=bad input span, 5=exceeds max_input_bytes.
 (def amm_s_validate_image_op ((args (ptr i64)) (lim (slice u8)) (wire (slice u8 mut))) -> i64
   (if (ptr-null? args) (return 4))
   (let* ((in_addr i64 (ptr-load-i64 args 0))
@@ -367,8 +364,7 @@
 8amm: internal encode output length mismatch
 8amm: internal extract_meta output length mismatch")
 
-;; Resolve a one-based diagnostic index on the cold path and terminate even a truncated TLS message.
-;; Negative AmmError distinguishes failure from a valid span. No string pointers escape the leaf.
+;; Resolve a one-based diagnostic index on the cold path and terminate even a truncated TLS message. Negative AmmError distinguishes failure from a valid span. No string pointers escape the leaf.
 (def- amm_s_reject ((err (slice u8 mut)) (rows (slice u8)) (index i64)) -> i64
   (let ((i i64 0) (row i64 1) (n i64 0))
     (while (and (< row index) (< i (len rows)))
@@ -394,8 +390,7 @@
 (def- amm_s_is_image ((kind i64)) -> i64
   (return (if (or (= kind 2) (= kind 7) (= kind 9)) 1 0)))
 
-;; Check output ownership and disabled profiles before reading even the limits size word.
-;; In particular, an overlapping image must reject without touching inaccessible limits.
+;; Check output ownership and disabled profiles before reading even the limits size word. In particular, an overlapping image must reject without touching inaccessible limits.
 (def amm_s_gate ((kind i64) (profile i64) (args (ptr i64)) (out (slice u8)) (lim (ptr u32)) (err (slice u8 mut))) -> i64
   (if (ptr-null? args) (return -1))
   (if (!= (call-leaf amm_s_is_image kind) 0)
@@ -458,8 +453,7 @@
 (def- amm_s_output_error ((err (slice u8 mut)) (v i64)) -> i64
   (return (call-leaf amm_s_reject err AMM_OUTPUT_ERRORS v)))
 
-;; After gate succeeds, validate the command-specific argument vector and prepare disjoint outputs.
-;; Return negative AmmError or the required camera extent (zero for other commands).
+;; After gate succeeds, validate the command-specific argument vector and prepare disjoint outputs. Return negative AmmError or the required camera extent (zero for other commands).
 (def amm_s_admit ((kind i64) (args (ptr i64)) (lim (slice u8)) (wire (slice u8 mut))
                   (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
   (if (ptr-null? args) (return -1))
@@ -482,8 +476,7 @@
   (if (= kind 8) (return (call-leaf amm_s_classify_raw_rc raw (call-leaf amm_s_check_meta_contract ctx wire))))
   (return (call-leaf amm_s_classify_raw_rc raw (call-leaf amm_s_out_contract_ok ctx wire))))
 
-;; Publish ownership on the submitting thread, rechecking lengths before transferring any pointers.
-;; Failed submissions reset image, probe and metadata records; negative status requires host cleanup.
+;; Publish ownership on the submitting thread, rechecking lengths before transferring any pointers. Failed submissions reset image, probe and metadata records; negative status requires host cleanup.
 (def amm_s_publish ((kind i64) (rc i64) (raw i64) (ctx (slice u8)) (wire (slice u8))
                     (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
   (if (= kind 4) (return rc))

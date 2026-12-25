@@ -62,8 +62,7 @@
       (0 35733) (1 38967) (2 42495) (3 46340)
       (4 50535) (5 55109) (6 60097) (else 65535)))
 
-  ;; Shared `ec_tell_frac` helper over `(nbits-total, rng)` returning 1/8-bit count.
-  ;; Guards degenerate `rng <= 0` or `l < 16` so shift counts stay non-negative across all targets.
+  ;; Shared `ec_tell_frac` helper over `(nbits-total, rng)` returning 1/8-bit count. Guards degenerate `rng <= 0` or `l < 16` so shift counts stay non-negative across all targets.
   (def- tell-frac-core ((nbits-total i64) (rng i64)) -> i64
     (let ((nbits (fxshl nbits-total 3)))
       (if (fx<= rng 0)
@@ -74,9 +73,7 @@
                (b (if (fx> r (tell-frac-corr b0)) (fx+ b0 1) b0)))
           (fx- nbits (fx+ (fxshl l 3) b))))))
 
-  ;; ===========================================================================
   ;; Range Decoder (`EcDec`) -- RFC 6716 section 4.1 / `celt/entdec.c`
-  ;; ===========================================================================
 
   ;; Immutable RFC 6716 range decoder state over slice `[base, base + storage)` of `buf`.
   (struct EcDec
@@ -237,8 +234,7 @@
              (nrng (if (fx= ret 1) s (fx- r s))))
         (values ret (dec-set-vr d nrng nval)))))
 
-  ;; Walk an inverse CDF vector starting at `base-idx` until `dval >= r * icdf[base-idx + ret]`.
-  ;; Bounds-checked against `n = (i64-vec-len icdf)` so unterminated tables fail closed instead of trapping OOB.
+  ;; Walk an inverse CDF vector starting at `base-idx` until `dval >= r * icdf[base-idx + ret]`. Bounds-checked against `n = (i64-vec-len icdf)` so unterminated tables fail closed instead of trapping OOB.
   (def- dec-icdf-loop ((icdf i64-vec) (base-idx i64) (n i64) (r i64) (dval i64) (s i64) (ret i64))
     -> (values i64 i64 i64 bool)
     (let* ((nret (fx+ ret 1))
@@ -321,9 +317,7 @@
           (bind (s d1) (ec-decode d ft-in)
             (values s (ec-dec-update d1 s (fx+ s 1) ft-in)))))))
 
-  ;; ===========================================================================
   ;; Range Encoder (`EcEnc`) -- RFC 6716 section 4.1 / `celt/entenc.c`
-  ;; ===========================================================================
 
   ;; Immutable RFC 6716 range encoder state using O(1) front/tail byte accumulators.
   (struct EcEnc
@@ -663,9 +657,7 @@
                                         (ecenc-val e3) (ecenc-ext e3) (ecenc-rem e3) busted)))
                    (values (materialize-buf e4 (fx- (fx- stor eo) 1) w-final) e4))))))))))
 
-  ;; ===========================================================================
   ;; Laplace Coding (`celt/laplace.c`) -- used by CELT coarse energy
-  ;; ===========================================================================
 
   ;; First non-zero frequency for Laplace coding (`ec_laplace_get_freq1`).
   (def- laplace-freq1 ((fs0 i64) (decay i64)) -> i64
@@ -731,10 +723,7 @@
                    (fh (if (fx< fh0 32768) fh0 32768)))
               (values val3 (ec-dec-update d1 fl3 fh 32768))))))))
 
-  ;; ===========================================================================
-  ;; Zero-Alloc Mutable `!i64-vec` Fast Range Encoder (`EcEncFast`)
-  ;; Layout: `[0=stor, 1=eo, 2=ewin, 3=nebits, 4=nbits, 5=offs, 6=rng, 7=val, 8=ext, 9=rem, 10=err, 11=0, 12..12+stor=bytes]`
-  ;; ===========================================================================
+  ;; Zero-Alloc Mutable `!i64-vec` Fast Range Encoder (`EcEncFast`) Layout: `[0=stor, 1=eo, 2=ewin, 3=nebits, 4=nbits, 5=offs, 6=rng, 7=val, 8=ext, 9=rem, 10=err, 11=0, 12..12+stor=bytes]`
 
   ;; Maximum safe storage size accepted by fast encoder/decoder conversion wrappers.
   (def- EC-FAST-MAX-STOR () -> i64 65536)
@@ -960,10 +949,7 @@
              (ec-encf-bits (ec-encf-encode st hi (fx+ hi 1) ft) (fxand fl mask) ftb))
            (ec-encf-encode st fl (fx+ fl 1) ft-in))))))
 
-  ;; ===========================================================================
-  ;; Zero-Alloc Mutable `!i64-vec` Fast Range Decoder (`EcDecFast`)
-  ;; Layout: `[0=base, 1=stor, 2=eo, 3=ewin, 4=nebits, 5=nbits, 6=offs, 7=rng, 8=val, 9=ext, 10=rem, 11=sym, 12=err, 13..=user]`
-  ;; ===========================================================================
+  ;; Zero-Alloc Mutable `!i64-vec` Fast Range Decoder (`EcDecFast`) Layout: `[0=base, 1=stor, 2=eo, 3=ewin, 4=nebits, 5=nbits, 6=offs, 7=rng, 8=val, 9=ext, 10=rem, 11=sym, 12=err, 13..=user]`
 
   ;; Convert immutable `EcDec` into a unique `!i64-vec` of length `13 + extra` for zero-alloc decoding (clamps forged extra).
   (def ec-decf-from-dec ((d EcDec) (extra i64)) -> !i64-vec
@@ -1013,8 +999,7 @@
                (nb (i64-vec-ref s1 5)) (offs (i64-vec-ref s1 6)) (rem (i64-vec-ref s1 10)))
            (decf-norm buf s1 base stor nb offs nrng nval rem))))))
 
-  ;; Inner search loop for `ec-decf-icdf` returning updated `EcDecFast` with decoded symbol in slot `11`.
-  ;; Bounds-checked against `n = (i64-vec-len icdf)` so unterminated tables fail closed instead of trapping OOB.
+  ;; Inner search loop for `ec-decf-icdf` returning updated `EcDecFast` with decoded symbol in slot `11`. Bounds-checked against `n = (i64-vec-len icdf)` so unterminated tables fail closed instead of trapping OOB.
   (def- decf-icdf-loop ((buf str) (st !i64-vec) (icdf i64-vec) (base-idx i64) (n i64) (s i64) (r i64)
                         (rng i64) (val i64) (u i64)) -> !i64-vec
     (let ((idx (fx+ base-idx s)))

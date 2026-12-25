@@ -46,8 +46,7 @@
                           (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IAnd) i32 b (fc/ki32 65535)) (fc/ki32 a-const))
                           (fc/ki32 16)))))
 
-  ;; Emit one fused 3-stage QMF allpass chain inside a loop (`in-e` -> local `out-nm`, mutating locals
-  ;; `px0..2` / `py0..2`, prefix `p` to keep local names distinct across the two parallel branches).
+  ;; Emit one fused 3-stage QMF allpass chain inside a loop (`in-e` -> local `out-nm`, mutating locals `px0..2` / `py0..2`, prefix `p` to keep local names distinct across the two parallel branches).
   (def- emit-qmf3-inline ((p str) (in-e ir/Expr) (c0 i64) (c1 i64) (c2 i64)) -> (list ir/Stmt)
     (let ((i32 (ir/TI32))
           (x0 (cat p "x0")) (y0 (cat p "y0")) (x1 (cat p "x1"))
@@ -84,8 +83,7 @@
         (ir/SStore i32 st-rn (ir/IConst (fx+ off 4)) (ir/XVar (cat p "x2")))
         (ir/SStore i32 st-rn (ir/IConst (fx+ off 5)) (ir/XVar (cat p "y2"))))))
 
-  ;; Emit fused 32 kHz 2-band QMF Analysis: `full[0..319]` -> `b0[0..159]`, `b1[0..159]` in ONE 160-iter pass.
-  ;; Requires `full-rn`, `b0-rn`, and `b1-rn` to name distinct regions (fails closed at lowering time if aliased).
+  ;; Emit fused 32 kHz 2-band QMF Analysis: `full[0..319]` -> `b0[0..159]`, `b1[0..159]` in ONE 160-iter pass. Requires `full-rn`, `b0-rn`, and `b1-rn` to name distinct regions (fails closed at lowering time if aliased).
   (def emit-split-analysis-32k ((full-rn str) (b0-rn str) (b1-rn str) (st-rn str) (tmp-pfx str)) -> (list ir/Stmt)
     (if (or (equal full-rn b0-rn) (equal full-rn b1-rn) (equal b0-rn b1-rn))
       (error "audio_rt.nodes_ns_bands: emit-split-analysis-32k requires distinct full/b0/b1 regions")
@@ -118,8 +116,7 @@
                 (append (list (ir/SFor "i" 160 body))
                   (append (qmf-store-st "a" st-rn 0) (qmf-store-st "b" st-rn 6))))))))))
 
-  ;; Emit fused 32 kHz 2-band QMF Synthesis: `b0[0..159]`, `b1[0..159]` -> `full[0..319]` in ONE 160-iter pass.
-  ;; Requires `b0-rn`, `b1-rn`, and `full-rn` to name distinct regions (fails closed at lowering time if aliased).
+  ;; Emit fused 32 kHz 2-band QMF Synthesis: `b0[0..159]`, `b1[0..159]` -> `full[0..319]` in ONE 160-iter pass. Requires `b0-rn`, `b1-rn`, and `full-rn` to name distinct regions (fails closed at lowering time if aliased).
   (def emit-split-synthesis-32k ((b0-rn str) (b1-rn str) (full-rn str) (st-rn str) (tmp-pfx str)) -> (list ir/Stmt)
     (if (or (equal full-rn b0-rn) (equal full-rn b1-rn) (equal b0-rn b1-rn))
       (error "audio_rt.nodes_ns_bands: emit-split-synthesis-32k requires distinct b0/b1/full regions")
@@ -190,8 +187,7 @@
               (ir/make-region (cat tmp-pfx "_ext") (ir/EF32) 528 16 (ir/KScratch) owner)))
       (else nil)))
 
-  ;; Build 4-wide `TF32x4` `FilterCore` FIR output for filter `fi` (`0..9`) at shift `sh` (`0..3`) directly from
-  ;; `ext-rn[base .. base+175]` (`ext[0..15]` = state, `ext[16..175]` = 160 samples; zero staging shift copies!).
+  ;; Build 4-wide `TF32x4` `FilterCore` FIR output for filter `fi` (`0..9`) at shift `sh` (`0..3`) directly from `ext-rn[base .. base+175]` (`ext[0..15]` = state, `ext[16..175]` = 160 samples; zero staging shift copies!).
   (def- tb-fir-v4 ((fused bool) (fi i64) (sh i64) (ext-rn str) (base i64)) -> ir/Expr
     (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
            (q4 (ir/IMulc 4 (ir/IVar "q")))
@@ -227,8 +223,7 @@
           (ir/SStore v4 st-rn (ir/IAdd (ir/IConst 16) k4) (fc/safe-v4 (ir/XLoad v4 ext-rn (ir/IAdd (ir/IConst 336) k4))))
           (ir/SStore v4 st-rn (ir/IAdd (ir/IConst 32) k4) (fc/safe-v4 (ir/XLoad v4 ext-rn (ir/IAdd (ir/IConst 512) k4))))))))
 
-  ;; Emit 48 kHz `ThreeBandFilterBank::Analysis`: `full[0..479]` -> `b0`, `b1`, `b2` (`[0..159]` each).
-  ;; Single-pass deinterleave + 1 fused 4-wide SIMD DCT-factored loop (120 safe-v4 ops vs 1,640; zero staging copies).
+  ;; Emit 48 kHz `ThreeBandFilterBank::Analysis`: `full[0..479]` -> `b0`, `b1`, `b2` (`[0..159]` each). Single-pass deinterleave + 1 fused 4-wide SIMD DCT-factored loop (120 safe-v4 ops vs 1,640; zero staging copies).
   (def emit-split-analysis-48k ((fused bool) (full-rn str) (b0-rn str) (b1-rn str) (b2-rn str) (tmp-pfx str))
       -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
@@ -260,8 +255,7 @@
             (ir/SStore v4 b1-rn q4 (fc/safe-v4 (fmac-t fused v4 (fc/kf32x4 -2.0) (ir/XVar "tc") (ir/XVar "a0"))))
             (ir/SStore v4 b2-rn q4 (fc/safe-v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "ac") (ir/XVar "ts")))))))))
 
-  ;; Emit 48 kHz `ThreeBandFilterBank::Synthesis`: `b0`, `b1`, `b2` (`[0..159]`) -> `full[0..479]`.
-  ;; Exploits 3-signal DCT modulation symmetry (`extA/B/C`, `safe-v4` isolated) + 1 fused 4-wide SIMD scatter loop.
+  ;; Emit 48 kHz `ThreeBandFilterBank::Synthesis`: `b0`, `b1`, `b2` (`[0..159]`) -> `full[0..479]`. Exploits 3-signal DCT modulation symmetry (`extA/B/C`, `safe-v4` isolated) + 1 fused 4-wide SIMD scatter loop.
   (def emit-split-synthesis-48k ((fused bool) (b0-rn str) (b1-rn str) (b2-rn str) (full-rn str) (tmp-pfx str))
       -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))

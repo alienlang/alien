@@ -69,9 +69,7 @@
   ;; Result of one incoming PQ Noise handshake message: updated state, payload, and optional transport.
   (struct PqReadResult (state PqHandshakeState) (payload str) (transport (? ns/TransportState)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. ML-KEM parameter sizes and validated keypair helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Return the FIPS 203 encapsulation key length (800, 1184, or 1568 bytes; 0 if unsupported).
   (def noise-pq-kem-ek-len ((level i64)) -> i64
@@ -153,9 +151,7 @@
                ((res/Err e) (res/Err (cat "noise_pq: " e)))
                ((res/Ok dkey) (res/Ok (make-noisepqkemkeypair level ek dk dkey))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Protocol name parsing and token schedules (all 36 hybrid suites)
-  ;; ---------------------------------------------------------------------------
 
   ;; Split s on ASCII '_' into a list of non-empty/empty segments in O(n) single pass.
   (def- split-underscore ((s str) (pos i64) (start i64) (n i64) (acc (list str))) -> (list str)
@@ -230,9 +226,7 @@
       ((eq (car toks) tok) t)
       (t (has-tok? tok (cdr toks)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Handshake initialization and pre-message binding
-  ;; ---------------------------------------------------------------------------
 
   ;; Fixed clamped X25519 scalar 2^254 + 8 (coprime to curve and twist prime orders; zero iff order(P) | 8).
   (def- x25519-probe-scalar () -> str
@@ -328,9 +322,7 @@
              (t (init-known-responder-resp ss0 pat lvl local-static remote-static local-pq-static
                                            remote-pq-static))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Token execution (DH, PQ ephemeral keygen, and PQ KEM encaps/decaps)
-  ;; ---------------------------------------------------------------------------
 
   ;; Return a copy of hs with updated SymmetricState ss.
   (def- with-ss ((hs PqHandshakeState) (ss ns/SymmetricState)) -> PqHandshakeState

@@ -84,9 +84,7 @@
       (lambda () (car (require-ok (xrt/ml-run! sess (list (build)) nil))))
       tree-handles))
 
-  ;; Realizes just the forward output and borrows input and parameter handles.
-  ;; Capture with device-resident inputs and a warmed, capture-compatible graph.
-  ;; Keep all referenced handles live until the CUDA Graph is freed.
+  ;; Realizes just the forward output and borrows input and parameter handles. Capture with device-resident inputs and a warmed, capture-compatible graph. Keep all referenced handles live until the CUDA Graph is freed.
   (def (checkpoint-forward! !e) ((sess rt/RtSession) (layer (CheckpointLayerOf !e)) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try !e)
     (realize-activation! sess
       (lambda ()
@@ -103,8 +101,7 @@
           (realize-tree! sess (cdr vg) donate)))
       tree-handles))
 
-  ;; Returns (ok . (dx dparams)) and borrows input, parameters and output cotangent.
-  ;; Keep all referenced handles live until the CUDA Graph is freed.
+  ;; Returns (ok . (dx dparams)) and borrows input, parameters and output cotangent. Keep all referenced handles live until the CUDA Graph is freed.
   (def (checkpoint-backward! !e) ((sess rt/RtSession) (layer (CheckpointLayerOf !e)) (x ten/Tensor) (dy ten/Tensor)) -> (pair sym any) (!io !fs !net !try !e)
     (run-backward! sess layer x dy nil))
 
@@ -235,9 +232,7 @@
                  (_free (if (null next) nil (xrt/ml-run! sess nil (ag/tree-leaves mean)))))
             (accum-loop! sess n step (fx+ idx 1) (if (null next) mean next) next-total))))))
 
-  ;; Calls step with zero-based indices. It returns (ok . (mean-loss grads weight)).
-  ;; Allocate each batch in its callback epoch and keep borrowed tensors alive.
-  ;; Returns the weighted mean and accumulated gradient tree as owned device tensors.
+  ;; Calls step with zero-based indices. It returns (ok . (mean-loss grads weight)). Allocate each batch in its callback epoch and keep borrowed tensors alive. Returns the weighted mean and accumulated gradient tree as owned device tensors.
   (def (accum-microbatches! !e) ((sess rt/RtSession) (n i64) (step (fn (i64) (pair sym any) !e))) -> (pair sym any) (!io !fs !net !try !e)
     (if (fx> n 0)
       (accum-loop! sess n step 0 nil 0.0)

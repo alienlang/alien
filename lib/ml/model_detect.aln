@@ -27,9 +27,7 @@
   (export md-detect md-detect-hf md-detect-dir md-arch-family md-quant-format md-select-shards
           md-estimate-params md-weight-bytes md-recommend-tp md-recommend-engine md-engine-gpus md-summary)
 
-  ;; ---------------------------------------------------------------------------
   ;; Small pure helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Bytes in one GiB.
   (def- gib () -> i64 1073741824)
@@ -86,9 +84,7 @@
     (let ((v (j/jget-vec m "architectures" nil)))
       (if (and (vecp v) (fx> (len v) 0) (stringp (at v 0))) (string-downcase (at v 0)) "")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Architecture family
-  ;; ---------------------------------------------------------------------------
 
   ;; Maps a lowercased HF model_type to a supported family, or "".
   (def- family-of-type ((mt str)) -> str
@@ -114,8 +110,7 @@
       ((s/starts-with a "flux") "flux")
       (t "")))
 
-  ;; Detects the architecture family of a decoded config map (model_type, then architectures, then
-  ;; _class_name); "" when unsupported.
+  ;; Detects the architecture family of a decoded config map (model_type, then architectures, then _class_name); "" when unsupported.
   (def md-arch-family ((m any)) -> str
     (let ((f1 (family-of-type (jstr-lc m "model_type"))))
       (if (fx> (len f1) 0)
@@ -123,9 +118,7 @@
         (let ((f2 (family-of-class (first-arch m))))
           (if (fx> (len f2) 0) f2 (family-of-class (jstr-lc m "_class_name")))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Weight and quantization format
-  ;; ---------------------------------------------------------------------------
 
   ;; Format of an AWQ / GPTQ config: 4-bit only (rejects non-integer, BigInt or float bits).
   (def- int4-format ((qc any) (name str)) -> (pair bool str)
@@ -208,8 +201,7 @@
     (if (null fs) acc
       (count-ext (cdr fs) ext (if (weight-cand-p (string-downcase (car (car fs))) ext) (fx+ acc 1) acc))))
 
-  ;; Detects the weight format from the config, hf_quant_config.json (hfq, may be nil) and file list:
-  ;; (t . format) or (nil . message). Rejects non-object quantization_config / text_config / hfq.
+  ;; Detects the weight format from the config, hf_quant_config.json (hfq, may be nil) and file list: (t . format) or (nil . message). Rejects non-object quantization_config / text_config / hfq.
   (def md-quant-format ((m any) (hfq any) (fs (list (pair str i64)))) -> (pair bool str)
     (let ((bad-qc (and (present-nonnull-p m "quantization_config") (not (mapp (get m "quantization_config")))))
           (bad-tc (and (present-nonnull-p m "text_config") (not (mapp (get m "text_config")))))
@@ -224,9 +216,7 @@
         ((not (null hq)) (algo-format (jstr-lc hq "quant_algo")))
         (t (dtype-format m)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shards and sizes
-  ;; ---------------------------------------------------------------------------
 
   ;; Weight shard extension for a format.
   (def- shard-ext ((fmt str)) -> str
@@ -358,8 +348,7 @@
                  (cons nil (cat "incomplete -of-N shard set (need indices 1.." (str (nth 4 (car ix))) ")")))
                 (t (cons t (ix-files ix nil))))))))))
 
-  ;; Sum of selected shard sizes: >0 when all sizes are positive and sum <= 2^56, 0 when all sizes are 0
-  ;; (synthetic unknown), or -2 when any size is negative, mixed with 0, or exceeds 2^56 (must fail closed).
+  ;; Sum of selected shard sizes: >0 when all sizes are positive and sum <= 2^56, 0 when all sizes are 0 (synthetic unknown), or -2 when any size is negative, mixed with 0, or exceeds 2^56 (must fail closed).
   ;; @opt-hot
   (def- shard-bytes ((fs (list (pair str i64))) (acc i64) (seen-pos bool) (seen-zero bool)) -> i64
     (if (null fs)
@@ -421,8 +410,7 @@
       ((equal fmt "gguf") 0)
       (t 64)))
 
-  ;; Weight bytes: exact selected-shard sizes when positive, else BigInt-safe params x storage cost when all
-  ;; shard sizes are 0 (unknown); -1 on negative, mixed-zero, oversized (> 2^56) or unknown sizes.
+  ;; Weight bytes: exact selected-shard sizes when positive, else BigInt-safe params x storage cost when all shard sizes are 0 (unknown); -1 on negative, mixed-zero, oversized (> 2^56) or unknown sizes.
   (def- weight-bytes-of ((exact i64) (fmt str) (params i64)) -> i64
     (cond
       ((fx> exact 0) exact) ((fx< exact 0) -1)
@@ -438,9 +426,7 @@
   (def md-weight-bytes ((shards (list (pair str i64))) (fmt str) (params i64)) -> i64
     (weight-bytes-of (shard-bytes shards 0 nil nil) fmt params))
 
-  ;; ---------------------------------------------------------------------------
   ;; Recommendations
-  ;; ---------------------------------------------------------------------------
 
   ;; Smallest tp in tps whose per-GPU weight share fits 90% of vram-gib (BigInt-safe) and divides nheads.
   (def- first-fit-tp ((tps (list i64)) (bytes i64) (vram-gib i64) (nheads i64)) -> i64
@@ -495,9 +481,7 @@
       ((s/starts-with engine "tp4-") 4)
       (t 1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Detection pipeline
-  ;; ---------------------------------------------------------------------------
 
   ;; Why no engine was found for arch/fmt at mem-tp.
   (def- no-engine-msg ((arch str) (fmt str) (mem-tp i64)) -> str
@@ -543,8 +527,7 @@
         (finish-detect m arch fmt (cdr sel) vram-gib)
         (res/Err (cat "model_detect: " (cdr sel))))))
 
-  ;; Detects from config.json text, hf_quant_config.json text ("" when absent), (name . bytes) weight files
-  ;; and the per-GPU VRAM in GiB: res/Ok info map or res/Err message.
+  ;; Detects from config.json text, hf_quant_config.json text ("" when absent), (name . bytes) weight files and the per-GPU VRAM in GiB: res/Ok info map or res/Err message.
   (def md-detect-hf ((cfg-src str) (hfq-src str) (fs (list (pair str i64))) (vram-gib i64)) -> any
     (let ((dc (decode-obj cfg-src "config.json"))
           (dq (if (fx= (len hfq-src) 0) (cons t nil) (decode-obj hfq-src "hf_quant_config.json"))))
@@ -576,8 +559,7 @@
     (let ((lc (string-downcase name)))
       (and (not (adapter-p lc)) (or (s/ends-with lc ".safetensors") (s/ends-with lc ".gguf")))))
 
-  ;; Lists (name . bytes) for regular files in dir; maps 0-byte files to -1 so truncated on-disk shards
-  ;; fail closed instead of falling back to config estimates, and rejects non-regular files (FIFOs, sockets).
+  ;; Lists (name . bytes) for regular files in dir; maps 0-byte files to -1 so truncated on-disk shards fail closed instead of falling back to config estimates, and rejects non-regular files (FIFOs, sockets).
   (def- list-files ((dir str) (names (list str)) (acc (list (pair str i64)))) -> (list (pair str i64)) (!fs-ro !try)
     (if (null names)
       (reverse acc)
@@ -607,8 +589,7 @@
         (t (let ((src (read-file path)))
              (if (fx= (len src) 0) " " src))))))
 
-  ;; Reads config.json, optional hf_quant_config.json (fail-closed if present as a broken symlink/dir/empty)
-  ;; and regular top-level file sizes of dir, then detects (may raise on I/O errors).
+  ;; Reads config.json, optional hf_quant_config.json (fail-closed if present as a broken symlink/dir/empty) and regular top-level file sizes of dir, then detects (may raise on I/O errors).
   (def- detect-dir-raw ((dir str) (cfg str) (hfq str) (vram-gib i64)) -> any (!fs-ro !try)
     (cond
       ((not (sh/dir-p dir)) (res/Err (cat "model_detect: not a directory: " dir)))
@@ -619,8 +600,7 @@
               (hfq-src (if hfq-present (read-bounded-json hfq "hf_quant_config.json") "")))
          (md-detect-hf cfg-src hfq-src (list-files dir (s/sort-strings (sys-readdir dir)) nil) vram-gib)))))
 
-  ;; Detects a model directory: reads config.json (required), hf_quant_config.json (optional) and the
-  ;; top-level regular file sizes (symlinks followed); unreadable files, symlink loops and stat errors become res/Err.
+  ;; Detects a model directory: reads config.json (required), hf_quant_config.json (optional) and the top-level regular file sizes (symlinks followed); unreadable files, symlink loops and stat errors become res/Err.
   (def md-detect-dir ((dir str) (vram-gib i64)) -> any (!fs-ro !try)
     (let* ((cfg (sh/path-join dir "config.json"))
            (hfq (sh/path-join dir "hf_quant_config.json"))

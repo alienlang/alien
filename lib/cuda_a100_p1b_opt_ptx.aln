@@ -19,9 +19,7 @@
           rse-bwd-w32-name rse-bwd-w32-block rse-bwd-w32-grid-x
           rse-bwd-w32-ptx rse-bwd-w32-plan-compile!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared PTX formatting helpers
-  ;; ---------------------------------------------------------------------------
 
   (def- rev-push ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) acc (rev-push (cdr xs) (cons (car xs) acc))))
@@ -65,9 +63,7 @@
 
   (def- ceil-div ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. pr1_sdpa_full_bf16_d128_opt (Br=128, Bc=64, 4 warps, 80 KiB 3-slot K/V ring, cold OOL safe path)
-  ;; ---------------------------------------------------------------------------
 
   (def pr1-sdpa-full-bf16-d128-opt-name () -> str "pr1_sdpa_full_bf16_d128_opt")
   (def pr1-sdpa-full-bf16-d128-opt-smem () -> i64 81920)
@@ -390,9 +386,7 @@
              (list (list 'r 'bf16 q) (list 'r 'bf16 k) (list 'r 'bf16 v) (list 'w 'bf16 o)
                    (list 's 'u32 sq) (list 's 'u32 sk) (list 's 'f32 scale-log2))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. rse_bwd_scatter_bf16_d64_w32 (32-lane full-warp-per-bag coalesced scatter)
-  ;; ---------------------------------------------------------------------------
 
   (def rse-bwd-w32-name ((mode sym)) -> str
     (if (eq mode 'mean) "rse_bwd_scatter_bf16_mean_d64_w32" "rse_bwd_scatter_bf16_sum_d64_w32"))

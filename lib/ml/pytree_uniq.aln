@@ -42,9 +42,7 @@
     (live-keys any)
     (consumed-keys any))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal result, list, and canonical key-sorting helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Wraps value v in an ok result pair.
   (def- mk-ok ((v any)) -> (pair sym any)
@@ -60,9 +58,7 @@
       seg
       (cat prefix (cat "/" seg))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Nested PyTree flatten and unflatten
-  ;; ---------------------------------------------------------------------------
 
   ;; Pops n completed PyTreeDefs from vals into left-to-right order, returning (list cdefs leaf-count rest-vals).
   (def- pop-cdefs ((vals (list PyTreeDef)) (n i64) (acc (list PyTreeDef)) (cnt i64)) -> (list any)
@@ -305,9 +301,7 @@
   (def pytree-treedef-eq-p ((a PyTreeDef) (b PyTreeDef)) -> bool
     (treedef-eq-worklist (list (cons a b))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Linear !T donation plan analyzer (dynamic handle & identity aliasing)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns a canonical buffer/identity key for tensor tx ("rt:<handle>" or "id:<lo>:<hi>").
   (def tensor-identity-key ((tx ten/Tensor)) -> str
@@ -360,8 +354,7 @@
                                         (cons tx leaves-acc) (cons path paths-acc)
                                         (cons k keys-acc) hs1)))))))
 
-  ;; Analyzes donate-tree against live-tree and returns (ok . DonationPlan) or (err (code . msg)).
-  ;; Rejects duplicate donated handles/IDs (ERR_DOUBLE_DONATE) and live aliasing (ERR_ALIAS_LIVE_INPUT).
+  ;; Analyzes donate-tree against live-tree and returns (ok . DonationPlan) or (err (code . msg)). Rejects duplicate donated handles/IDs (ERR_DOUBLE_DONATE) and live aliasing (ERR_ALIAS_LIVE_INPUT).
   (def plan-pytree-donation ((donate-tree any) (live-tree any)) -> (pair sym any)
     (let* ((d-flat (pytree-flatten-with-paths donate-tree))
            (d-ps (car d-flat))
@@ -431,9 +424,7 @@
     (let ((flat (pytree-flatten-with-paths tree)))
       (check-use-leaves-loop plan (car flat))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Static lexical AST donation analyzer (shared by API and staged defmacro)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff xs is a proper nil-terminated list (sandbox-compact macro helper).
   (def- pu-proper-list-p (xs)
@@ -476,8 +467,7 @@
       ((and (pairp (car b)) (symbolp (car (car b)))) (car (car b)))
       (t nil)))
 
-  ;; Walks parallel let bindings, checking init forms under outer bound set and collecting new names.
-  ;; A binding of unknown shape is scanned whole, so a donated symbol inside it still counts as a use.
+  ;; Walks parallel let bindings, checking init forms under outer bound set and collecting new names. A binding of unknown shape is scanned whole, so a donated symbol inside it still counts as a use.
   (def- pu-find-let-inits (bnds target bound acc-names)
     (if (null bnds)
       (cons nil acc-names)
@@ -491,8 +481,7 @@
           ((pu-expr-uses-sym b target bound) (cons t acc-names))
           (t (pu-find-let-inits (cdr bnds) target bound acc-names))))))
 
-  ;; Walks sequential let* bindings, extending bound set as each binding is introduced.
-  ;; A binding of unknown shape is scanned whole, so a donated symbol inside it still counts as a use.
+  ;; Walks sequential let* bindings, extending bound set as each binding is introduced. A binding of unknown shape is scanned whole, so a donated symbol inside it still counts as a use.
   (def- pu-find-let*-inits (bnds target bound)
     (if (null bnds)
       (cons nil bound)
@@ -607,8 +596,7 @@
                r2
                (pu-check-after-uses donate-syms after-forms))))))))
 
-  ;; Collects the :donate or :live trees of a with-donated-pytree expansion into one list. The macro
-  ;; emits this module-qualified call because a raw (list ...) would call any local binding named list.
+  ;; Collects the :donate or :live trees of a with-donated-pytree expansion into one list. The macro emits this module-qualified call because a raw (list ...) would call any local binding named list.
   (def pytree-list (&rest (trees (list any))) -> (list any)
     trees)
 
@@ -640,8 +628,7 @@
               (pu-parse-opts rest don live v has-don has-live t)))
            (t (error (cat "with-donated-pytree: unknown option " (format-sexp k)))))))))
 
-  ;; Staged hygienic macro enforcing static and runtime linear !T PyTree donation invariants.
-  ;; Syntax: (with-donated-pytree (plan-var leaves-var treedef-var :donate (d ...) [:live (l ...)] [:after (f ...)]) body ...)
+  ;; Staged hygienic macro enforcing static and runtime linear !T PyTree donation invariants. Syntax: (with-donated-pytree (plan-var leaves-var treedef-var :donate (d ...) [:live (l ...)] [:after (f ...)]) body ...)
   (defmacro with-donated-pytree (spec &rest body)
     (if (or (null (pu-proper-list-p spec)) (< (length spec) 5))
       (error "with-donated-pytree: expected (plan-var leaves-var treedef-var :donate (d ...) ...)")

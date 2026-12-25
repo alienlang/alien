@@ -214,8 +214,7 @@
         (if (not (null e)) e
           (check-relocs-pass1 (cdr rels) sym-map text (map-put seen off t))))))
 
-  ;; Pass 2: after all offsets are validated, require every `PAGEOFF12` at `off` to follow an adjacent
-  ;; `PAGE21` at `off - 4` in the same `__text` atom targeting the same symbol and register `rn` in O(R).
+  ;; Pass 2: after all offsets are validated, require every `PAGEOFF12` at `off` to follow an adjacent `PAGE21` at `off - 4` in the same `__text` atom targeting the same symbol and register `rn` in O(R).
   (def- check-relocs-pass2 ((rels (list oe/ObjReloc)) (adrp-map (map i64 str))
                             (text-offs (map i64 bool)) (text str)) -> (? str)
     (if (null rels) nil
@@ -348,8 +347,7 @@
     (if (null ordered) sb
       (let* ((s (car ordered))
              (strx (or (map-get offs (oe/objsym-name s)) 0))
-             ;; Exported ABI entries: N_SECT (0x0E) | N_EXT (0x01) | N_PEXT (0x10) = 0x1F (31).
-             ;; Constant-table local symbols: N_SECT = 0x0E (14).
+             ;; Exported ABI entries: N_SECT (0x0E) | N_EXT (0x01) | N_PEXT (0x10) = 0x1F (31). Constant-table local symbols: N_SECT = 0x0E (14).
              (ntype (if (oe/objsym-exported s) 31 14))
              (nsect (if (fx= (oe/objsym-sec s) (oe/SEC-TEXT)) 1 2))
              (nval (if (fx= (oe/objsym-sec s) (oe/SEC-TEXT))
@@ -397,9 +395,7 @@
         0)
       0))
 
-  ;; Emit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) for `platform` (`PLAT-MACOS`,
-  ;; `PLAT-IOS`, or `PLAT-IOSSIM`) with explicit packed `minos` version word. `const-align` must be a
-  ;; power of two in `[16, 4096]`.
+  ;; Emit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) for `platform` (`PLAT-MACOS`, `PLAT-IOS`, or `PLAT-IOSSIM`) with explicit packed `minos` version word. `const-align` must be a power of two in `[16, 4096]`.
   (def emit-macho64-reloc-minos ((platform i64) (minos i64) (text str) (rodata str) (const-align i64)
                                  (syms (list oe/ObjSym)) (rels (list oe/ObjReloc))) -> (res/Result str str)
     (let* ((dflt (default-minos platform))
@@ -465,8 +461,7 @@
                    ((p5 !strbuf) (strbuf-push-str! p4 strtab)))
               (res/Ok (strbuf-to-str p5))))))))
 
-  ;; Emit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) for `platform` using freestanding
-  ;; defaults (`macOS 11.0`, `iOS 12.0`, `iOS Simulator 14.0`).
+  ;; Emit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) for `platform` using freestanding defaults (`macOS 11.0`, `iOS 12.0`, `iOS Simulator 14.0`).
   (def emit-macho64-reloc ((platform i64) (text str) (rodata str) (const-align i64)
                            (syms (list oe/ObjSym)) (rels (list oe/ObjReloc))) -> (res/Result str str)
     (emit-macho64-reloc-minos platform (default-minos platform) text rodata const-align syms rels)))

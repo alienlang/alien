@@ -69,9 +69,7 @@
 
   (def- b01 ((b bool)) -> i64 (if b 1 0))
 
-  ;; ---------------------------------------------------------------------------
   ;; RPC wrappers (stream-ordered; CUDA-Graph-capturable after JAGGED_ATTN_PREPARE + one eager call)
-  ;; ---------------------------------------------------------------------------
 
   ;; JITs every jagged module group (call before CGRAPH_BEGIN).
   (def ja-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
@@ -132,9 +130,7 @@
     -> (pair sym any) (!io !net !try)
     (ja-call! sess "PADDED_TO_JAGGED" (list padded cu values max-len f)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tensor Core RPCs (eager-only; returns after the selected runtime stream finishes)
-  ;; ---------------------------------------------------------------------------
 
   ;; Whitelists format tokens before they enter the RPC command line.
   (def- tc-format? ((fmt sym)) -> bool
@@ -230,9 +226,7 @@
               (rt/rt-free sess (cdr up))
               cp))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure helpers
-  ;; ---------------------------------------------------------------------------
 
   (def- cu-go ((lens (list i64)) (acc i64) (out (list i64))) -> (list i64)
     (if (null lens) (reverse (cons acc out)) (cu-go (cdr lens) (fx+ acc (car lens)) (cons acc out))))
@@ -286,8 +280,7 @@
          (zipf-fit b seed a avg max-len mid hi (fx- it 1)))
         (t (zipf-fit b seed a avg max-len lo mid (fx- it 1))))))
 
-  ;; Deterministic Zipfian user-history lengths: B values in [1, max-len] with mean ~avg; the first
-  ;; sequence is pinned to max-len so every batch exercises the longest tile chain.
+  ;; Deterministic Zipfian user-history lengths: B values in [1, max-len] with mean ~avg; the first sequence is pinned to max-len so every batch exercises the longest tile chain.
   (def ja-zipf-lens ((b i64) (avg i64) (max-len i64) (seed i64)) -> (list i64)
     (zipf-fit b (fx+ seed 1) 1.1 (f64 avg) max-len 0.01 (f64 max-len) 40))
 

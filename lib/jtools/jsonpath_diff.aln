@@ -22,8 +22,7 @@
   (def- (vec-range a) ((xs (vec a)) (lo i64) (hi i64) (tail (list a))) -> (list a)
     (if (fx<= hi lo) tail (vec-range xs lo (fx- hi 1) (cons (at xs (fx- hi 1)) tail))))
 
-  ;; How the diff sees one value, as the caller's view function builds it: an array by its elements, an object by its
-  ;; members, anything else as a scalar.
+  ;; How the diff sees one value, as the caller's view function builds it: an array by its elements, an object by its members, anything else as a scalar.
   (data (DV a)
     (DArr (xs (vec a)))
     (DObj (m (map str a)))
@@ -40,8 +39,7 @@
   (def- max-nesting () -> i64
     1024)
 
-  ;; Total pointer bytes one diff may emit (64 MiB); deep paths under long member names fail instead of growing
-  ;; quadratically.
+  ;; Total pointer bytes one diff may emit (64 MiB); deep paths under long member names fail instead of growing quadratically.
   (def- diff-max-bytes () -> i64
     67108864)
 
@@ -49,8 +47,7 @@
   (def- diff-bytes-msg () -> str
     "jsonpath: diff exceeds 64 MiB of pointers")
 
-  ;; Hash-consing table of one diff: strings, JBig digits and structural keys map to dense ids, so identical values
-  ;; share an id and no value's text is ever built (a container key lists only the ids of its children).
+  ;; Hash-consing table of one diff: strings, JBig digits and structural keys map to dense ids, so identical values share an id and no value's text is ever built (a container key lists only the ids of its children).
   (struct Intern (strs (map str i64)) (bigs (map str i64)) (keys (map str i64)) (next i64))
 
   ;; Interned id tree of a value: its id and, for an array or object, the trees of its elements or members (IdNone: not
@@ -71,8 +68,7 @@
     (DEnv (view (fn (a) (DV a) !pure)) (same (fn (a a) bool !pure)) (id (fn (a Intern) (pair i64 Intern) !pure))
           (tree (fn (a Intern) (pair IdT Intern) !pure))))
 
-  ;; Operations of a diff under construction (reversed), the pointer bytes still available, the interning table shared
-  ;; by the whole diff (so ids taken anywhere in it compare) and the caller's value model.
+  ;; Operations of a diff under construction (reversed), the pointer bytes still available, the interning table shared by the whole diff (so ids taken anywhere in it compare) and the caller's value model.
   (struct (DAcc a) (ops (list (DOp a))) (room i64) (tab Intern) (env (DEnv a)))
 
   ;; Explicit continuation frames for iterative structural diff (O(1) Wasm32 call stack up to 1024 levels).
@@ -262,8 +258,7 @@
       ((has m (car ks)) (keys-missing (cdr ks) m acc))
       (t (keys-missing (cdr ks) m (cons (car ks) acc)))))
 
-  ;; Maps the interned id of each added member value to the added names carrying it, in name order: ks lists the names
-  ;; in reverse name order, so consing each one in front keeps the work linear however many names share an id.
+  ;; Maps the interned id of each added member value to the added names carrying it, in name order: ks lists the names in reverse name order, so consing each one in front keeps the work linear however many names share an id.
   (def- (fp-index a) ((mb (map str a)) (ib IdT) (ks (list str)) (acc (DAcc a)) (idx (map i64 (list str))))
                      -> (res/Result (pair (DAcc a) (map i64 (list str))) str)
     (if (null ks)
@@ -272,8 +267,7 @@
         ((res/Err e) (res/Err e))
         ((res/Ok r) (fp-index mb ib (cdr ks) (cdr r) (put idx (car r) (cons (car ks) (get-or idx (car r) nil))))))))
 
-  ;; Emits a move for each removed member whose value is identical to an unused added member; returns
-  ;; ((acc . unmatched-removed) . used-added-names).
+  ;; Emits a move for each removed member whose value is identical to an unused added member; returns ((acc . unmatched-removed) . used-added-names).
   (def- (diff-renames a) ((ma (map str a)) (ia IdT) (removed (list str)) (idx (map i64 (list str))) (loc (list str))
                           (acc (DAcc a)) (gone (list str)) (used (map str bool)))
                          -> (res/Result (pair (pair (DAcc a) (list str)) (map str bool)) str)
@@ -330,8 +324,7 @@
   (def- diff-nest-msg () -> str
     "jsonpath: diff nesting exceeds 1024 levels")
 
-  ;; Ids of the elements of xs: read from the array's tree it when that is built, else interned now (each element from
-  ;; level 0, without building trees).
+  ;; Ids of the elements of xs: read from the array's tree it when that is built, else interned now (each element from level 0, without building trees).
   (def- (elem-ids a) ((xs (vec a)) (it IdT) (acc (DAcc a))) -> (res/Result (pair i64-vec (DAcc a)) str)
     (match it
       ((IdArr _ kids) (res/Ok (cons (ids-vec kids 0 (len kids) (i64-vec-make (len kids) 0)) acc)))
@@ -360,8 +353,7 @@
             (let ((r (funcall tree (at xs i) (dacc-tab acc))))
               (if (fx< (idt-id (car r)) 0) (res/Err (diff-nest-msg)) (res/Ok (cons (car r) (dacc-with-tab acc (cdr r)))))))))))
 
-  ;; Diffs two arrays: common prefix and suffix are kept, the middle follows an LCS edit script when its table fits
-  ;; (otherwise it is one changed region, see array-edits), and changed regions pair removals with additions.
+  ;; Diffs two arrays: common prefix and suffix are kept, the middle follows an LCS edit script when its table fits (otherwise it is one changed region, see array-edits), and changed regions pair removals with additions.
   (def- (diff-arr a) ((xa (vec a)) (xb (vec a)) (ia IdT) (ib IdT) (loc (list str)) (depth i64)
                       (acc (DAcc a)) (ks (list (DiffK a)))) -> (values (DS a) (DAcc a) (list (DiffK a)))
     (match (elem-ids xa ia acc)
@@ -427,14 +419,11 @@
        (lcs-walk a b off n m tab (fx+ i 1) j (cons 1 acc)))
       (t (lcs-walk a b off n m tab i (fx+ j 1) (cons 2 acc)))))
 
-  ;; The two arrays of one array diff: their elements, element ids and id trees (IdNone, or the IdLeaf of an array too
-  ;; wide to key, when they carry no element trees).
+  ;; The two arrays of one array diff: their elements, element ids and id trees (IdNone, or the IdLeaf of an array too wide to key, when they carry no element trees).
   (data (EdArrs a)
     (EdArrs (xa (vec a)) (xb (vec a)) (va i64-vec) (vb i64-vec) (ta IdT) (tb IdT)))
 
-  ;; Turns edit codes into operations. i and j index the next unconsumed elements of the two arrays, pos is the index
-  ;; in the partially patched array, and dels/adds collect the element indices of the current changed region in
-  ;; reverse.
+  ;; Turns edit codes into operations. i and j index the next unconsumed elements of the two arrays, pos is the index in the partially patched array, and dels/adds collect the element indices of the current changed region in reverse.
   (def- (gen-edits a) ((codes (list i64)) (ar (EdArrs a)) (i i64) (j i64) (pos i64) (dels (list i64)) (adds (list i64))
                        (loc (list str)) (depth i64) (acc (DAcc a)) (ks (list (DiffK a))))
                       -> (values (DS a) (DAcc a) (list (DiffK a)))

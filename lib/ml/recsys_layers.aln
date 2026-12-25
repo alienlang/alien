@@ -139,9 +139,7 @@
     (first-bwd-index i64)
     (last-bwd-index i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal validation and tensor helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when eps is finite and strictly positive.
   (def- valid-eps-p ((eps f64)) -> bool
@@ -180,9 +178,7 @@
          (error (cat where ": input last dimension mismatch")))
         (t t))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Normalization layers (LayerNorm and RMSNorm)
-  ;; ---------------------------------------------------------------------------
 
   ;; Constructs and validates a NormCfg.
   (def norm-cfg ((dim i64) (eps f64) (affine-p bool) (bias-p bool)) -> NormCfg
@@ -238,9 +234,7 @@
                (normed (ops/t-mul a (ops/t-rsqrt (ops/t-add ms (ten/tensor-full '() 'f64 eps))))))
           (cast-like normed dt)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Gated feed-forward and SwishLN blocks (SwiGLU, SwishLN)
-  ;; ---------------------------------------------------------------------------
 
   ;; Constructs and validates a SwiGluCfg.
   (def swiglu-cfg ((in-dim i64) (hidden-dim i64) (out-dim i64) (bias-p bool)) -> SwiGluCfg
@@ -320,9 +314,7 @@
            (h (ops/t-linear x w b)))
       (ops/t-silu (ops/t-layernorm h lw lb (swishlncfg-eps cfg)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Feature interaction and compression (FM, LowRankCross, LinearCompression)
-  ;; ---------------------------------------------------------------------------
 
   ;; Constructs and validates an FmCfg.
   (def fm-cfg ((num-fields i64) (emb-dim i64) (reduce-sum-p bool)) -> FmCfg
@@ -358,13 +350,11 @@
                     (sq-sum (ops/t-sum (ops/t-mul a a) 1 nil)))
                (ops/t-mul (ten/tensor-full '() 'f64 0.5) (ops/t-sub sum-sq sq-sum)))))))))
 
-  ;; Computes O(F * D) forward and backward second-order FM interaction vector over [B, F, D] -> [B, D]
-  ;; for f32, bf16, or f16 inputs, accumulated in f64 (cancellation error O(eps_f64 * (sum_f |x_f|)^2)).
+  ;; Computes O(F * D) forward and backward second-order FM interaction vector over [B, F, D] -> [B, D] for f32, bf16, or f16 inputs, accumulated in f64 (cancellation error O(eps_f64 * (sum_f |x_f|)^2)).
   (def fm-order2-vec-fwd ((x ten/Tensor)) -> ten/Tensor
     (cast-like (fm-order2-vec-f64 x) (ten/tensor-dtype x)))
 
-  ;; Applies a configured second-order Factorization Machine over f32/bf16/f16 [B, F, D], reducing in f64
-  ;; before casting back to the input dtype and returning [B, 1] when reduce-sum-p is true else [B, D].
+  ;; Applies a configured second-order Factorization Machine over f32/bf16/f16 [B, F, D], reducing in f64 before casting back to the input dtype and returning [B, 1] when reduce-sum-p is true else [B, D].
   (def fm-order2-fwd ((cfg FmCfg) (x ten/Tensor)) -> ten/Tensor
     (let ((shx (ten/tensor-shape x)))
       (cond
@@ -568,9 +558,7 @@
         (ten/t-reshape normed (list bsz nh (fx/ dout nh)))
         normed)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Reverse-Backward Gradient Bucket Planner
-  ;; ---------------------------------------------------------------------------
 
   ;; Maximum safe per-tensor byte count (1 TiB) to prevent fixnum overflow.
   (def- max-plan-bytes () -> i64 1099511627776)
@@ -673,8 +661,7 @@
                                                   (gradbucket-last-bwd-index b))
                                  acc)))))
 
-  ;; Packs reverse-order parameters per group (each group's first bucket uses first-cap, subsequent use cap),
-  ;; then orders all finalized buckets by ascending last-bwd-index (exact backward readiness order).
+  ;; Packs reverse-order parameters per group (each group's first bucket uses first-cap, subsequent use cap), then orders all finalized buckets by ascending last-bwd-index (exact backward readiness order).
   (def- pack-buckets-loop ((rev-specs (list GradParamSpec)) (bwd-idx i64)
                            (first-cap i64) (cap i64) (align i64)
                            (seen-grp (map str bool)) (open-map (map str OpenBucket))

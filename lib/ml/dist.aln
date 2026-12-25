@@ -193,8 +193,7 @@
 
   ;; Collective communication primitives
 
-  ;; Emit the RPC and handle cleanup after materialization into rh.
-  ;; The RPC uses local in-h; only a successful result computes the output shape.
+  ;; Emit the RPC and handle cleanup after materialization into rh. The RPC uses local in-h; only a successful result computes the output shape.
   (defmacro collective-result (rpc out-shape cleanup)
     `(if (eq (car rh) 'err)
        rh
@@ -1259,8 +1258,7 @@
                                     rank-counts local-b emb-dim mode qdt))
         (t (cons 'err (cat who ": strategy must be 'table-wise, 'row-wise, or 'column-wise"))))))
 
-  ;; Unified multi-rank sharded EmbeddingBag forward + backward supporting 'table-wise, 'row-wise, and 'column-wise.
-  ;; Returns (ok . (list out-tensor local-grads-list next-seq)).
+  ;; Unified multi-rank sharded EmbeddingBag forward + backward supporting 'table-wise, 'row-wise, and 'column-wise. Returns (ok . (list out-tensor local-grads-list next-seq)).
   (def sharded-embedding-bag-fwd-bwd! ((pg DistGroup) (seq i64) (strategy sym)
                                        (local-tables (list ten/Tensor)) (global-vals (list ten/Tensor))
                                        (global-offs (list ten/Tensor)) (local-dout ten/Tensor)
@@ -1307,8 +1305,7 @@
                   (ddp-sync-buckets-loop! pg seq1 (cdr buckets) local-grads scale
                                           (train/zip-to-map bks (cdr r-unp) acc))))))))))
 
-  ;; Coalesced bucketed DDP gradient sync: 1 AllReduce per bucket up to bucket-cap-bytes,
-  ;; numerically matching ddp-sync-grads! while reducing collective RPCs from P to ceil(bytes/cap).
+  ;; Coalesced bucketed DDP gradient sync: 1 AllReduce per bucket up to bucket-cap-bytes, numerically matching ddp-sync-grads! while reducing collective RPCs from P to ceil(bytes/cap).
   (def ddp-sync-grads-bucketed! ((pg DistGroup) (seq i64) (param-keys (list str))
                                  (local-grads any) (local-valid-tokens any)
                                  (bucket-cap-bytes i64)) -> (pair sym any) (!io !fs !net !try)
@@ -1368,8 +1365,7 @@
                                          (mode sym) (quant-dtype sym)) -> (pair sym any) (!io !fs !net !try)
     (sharded-eb-fwd-impl! "sharded-embedding-bag-fwd-quant!" pg seq local-tables global-vals global-offs rank-table-counts local-b emb-dim mode 'f32 quant-dtype))
 
-  ;; Unified multi-rank sharded EmbeddingBag forward + backward with QComms wire compression
-  ;; (quant-dtype in 'bf16, 'f16, 'int8, 'f32) supporting 'table-wise, 'row-wise, and 'column-wise.
+  ;; Unified multi-rank sharded EmbeddingBag forward + backward with QComms wire compression (quant-dtype in 'bf16, 'f16, 'int8, 'f32) supporting 'table-wise, 'row-wise, and 'column-wise.
   (def sharded-embedding-bag-fwd-bwd-quant! ((pg DistGroup) (seq i64) (strategy sym) (local-tables (list ten/Tensor))
                                              (global-vals (list ten/Tensor)) (global-offs (list ten/Tensor)) (local-dout ten/Tensor)
                                              (rank-counts (list i64)) (local-b i64) (emb-dim i64) (mode sym) (quant-dtype sym))

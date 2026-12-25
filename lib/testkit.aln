@@ -40,9 +40,7 @@
   ;; nullable payload would reject until every one of them narrows first.
   (type AsmCheckResult (pair bool any))
 
-  ;; -------------------------------------------------------------------------
   ;; Internal string and filesystem helpers (sorting delegates to the shared str Ord merge sort)
-  ;; -------------------------------------------------------------------------
 
   ;; Check whether a byte is horizontal/vertical ASCII whitespace (excluding LF).
   (def- hws-byte-p ((c i64)) -> bool
@@ -130,8 +128,7 @@
         (let ((ed (scan-word-end s st n)))
           (split-words-loop s ed n (cons (sub s st ed) acc))))))
 
-  ;; Sort and deduplicate a list of strings in ascending ASCII byte order. Uses the monomorphic sort-strings:
-  ;; the trait-generic sort-ord leaves no linkable symbol in a separately compiled str unit.
+  ;; Sort and deduplicate a list of strings in ascending ASCII byte order. Uses the monomorphic sort-strings: the trait-generic sort-ord leaves no linkable symbol in a separately compiled str unit.
   (def- sort-uniq-strs ((xs StrList)) -> StrList
     (s/uniq-sorted (s/sort-strings xs)))
 
@@ -139,8 +136,7 @@
   (def- trunc-str ((s str) (max-n i64)) -> str
     (if (fx<= (len s) max-n) s (cat (sub s 0 max-n) "...")))
 
-  ;; Check via sys-stat that path is a readable regular file before invoking read-file; the stat runs under xa-try
-  ;; because sys-stat raises on ELOOP/EACCES, which check-assembled must report as unreadable instead.
+  ;; Check via sys-stat that path is a readable regular file before invoking read-file; the stat runs under xa-try because sys-stat raises on ELOOP/EACCES, which check-assembled must report as unreadable instead.
   (def- readable-file-p ((path (? str))) -> bool (!fs-ro !try)
     (if (not (valid-nonempty-str-p path))
       nil
@@ -158,9 +154,7 @@
         (cons t (at tr 1))
         (cons nil (str (at tr 1))))))
 
-  ;; -------------------------------------------------------------------------
   ;; Zero-fork Makefile COMPILER_MODULES parser & assembly freshness verifier
-  ;; -------------------------------------------------------------------------
 
   ;; Find the byte offset of the first unescaped '#' in a Makefile line, or -1 if none.
   (def- find-mk-comment-idx ((s str) (i i64) (n i64)) -> i64
@@ -248,8 +242,7 @@
   (def- parse-compiler-modules ((rhs str)) -> StrList
     (parse-compiler-modules-loop rhs 0 (len rhs) nil))
 
-  ;; Read each module file under repo-root with xa-try and build the newline-separated bytes-concat piece list,
-  ;; returning `(nil . pieces)` or the first failure as `(err-msg . nil)`.
+  ;; Read each module file under repo-root with xa-try and build the newline-separated bytes-concat piece list, returning `(nil . pieces)` or the first failure as `(err-msg . nil)`.
   (def- read-modules-loop ((repo-root (? str)) (mods StrList) (first-p bool) (acc StrList)) -> ModulesResult (!fs-ro !try)
     (if (null mods)
       (cons nil (reverse acc))
@@ -303,9 +296,7 @@
                                    (cons nil (cat "check-assembled: build/xa_compiler_all.aln is stale (expected "
                                                   (str (len expected)) " B, actual " (str (len actual)) " B)")))))))))))))))))))
 
-  ;; -------------------------------------------------------------------------
   ;; Backend entrypoint selection & compiler invocation
-  ;; -------------------------------------------------------------------------
 
   ;; Map a target name ("x86-64" or "aarch64") and o2-p flag to its AIR compiler entrypoint, or nil.
   (def backend-entry ((backend (? str)) (o2-p bool)) -> (? str)
@@ -330,9 +321,7 @@
          (let ((ex (sys-exec (list compiler "--call" entry "--aln-file-arg" src-path "--out-elf" out-elf) "")))
            (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex)))))))
 
-  ;; -------------------------------------------------------------------------
   ;; [SKIP] log scanning & missing-tool extraction (parity with tools/xa_run_tests.aln)
-  ;; -------------------------------------------------------------------------
 
   ;; Scan past one `/tmp/<seg>/` prefix starting at pos+5, returning index after trailing '/' or -1.
   (def- match-tmp-dir-end ((s str) (i i64) (n i64)) -> i64
@@ -342,8 +331,7 @@
       ((fx= (at s i) 47) (fx+ i 1))
       (t (match-tmp-dir-end s (fx+ i 1) n))))
 
-  ;; Strip every `/tmp/[^ /]+/` scratch-directory prefix from a `[SKIP]` line for stable deduplication.
-  ;; Return the original line if no prefix was found or copied.
+  ;; Strip every `/tmp/[^ /]+/` scratch-directory prefix from a `[SKIP]` line for stable deduplication. Return the original line if no prefix was found or copied.
   (def- strip-tmp-prefixes-loop ((s str) (pos i64) (n i64) (acc StrList)) -> str
     (let ((hit (string-find s "/tmp/" pos)))
       (if (fx< hit 0)
@@ -367,8 +355,7 @@
            (line-leading-hws-p text (fx- i 1)))
           (t nil)))))
 
-  ;; Collects unique normalized `[SKIP]` lines by jumping directly to "[SKIP]" markers via SIMD string-find.
-  ;; Inlines the 0- and 1-space line-start fast paths and skips LF scanning and normalization on repeated records.
+  ;; Collects unique normalized `[SKIP]` lines by jumping directly to "[SKIP]" markers via SIMD string-find. Inlines the 0- and 1-space line-start fast paths and skips LF scanning and normalization on repeated records.
   (def- collect-explicit-skips ((text str) (pos i64) (n i64) (prev str) (prev-len i64) (seen (map str bool)) (acc StrList)) -> StrList
     (if (fx>= pos n)
       acc
@@ -437,8 +424,7 @@
                             (cons (cat "[SKIP] elf_vs_gas cross-check: " reason) acc))))
                (collect-gas-skips-loop text (fx+ end 1) explicit next))))))))
 
-  ;; Extracts sorted, unique skips, combining explicit lines and legacy GAS summaries without double counting.
-  ;; Raises on a non-string (e.g. a whole exec result vector) instead of silently reporting "no skips".
+  ;; Extracts sorted, unique skips, combining explicit lines and legacy GAS summaries without double counting. Raises on a non-string (e.g. a whole exec result vector) instead of silently reporting "no skips".
   (def skip-scan ((text CheckValue)) -> StrList
     (if (not (stringp text))
       (error "testkit/skip-scan: text must be a string (pass the captured output, not the result vector)")
@@ -490,9 +476,7 @@
       (let ((tools (sort-uniq-strs (collect-skip-tools-loop skip-lines nil))))
         (if (null tools) "" (string-join tools ", ")))))
 
-  ;; -------------------------------------------------------------------------
   ;; Fail-closed exits, canonical skips, and runner-side failure / whole-suite skip detection
-  ;; -------------------------------------------------------------------------
 
   ;; Result of a helper that never returns because it always raises; gradual so a call fits any return position.
   (type NoReturn any)
@@ -532,8 +516,7 @@
            (w2 (if (and (fx> n 0) (fx= (at w (fx- n 1)) 58)) (sub w 0 (fx- n 1)) w)))
       (s/ends-with w2 "_FAILED")))
 
-  ;; Tests one output line, ignoring surrounding whitespace, for a failure report: `[FAIL]`, `FAIL:`, `FAIL `, `ERROR`
-  ;; or `LispError` at its start, or a leading `*_FAILED` banner word.
+  ;; Tests one output line, ignoring surrounding whitespace, for a failure report: `[FAIL]`, `FAIL:`, `FAIL `, `ERROR` or `LispError` at its start, or a leading `*_FAILED` banner word.
   (def- fail-line-p ((raw str)) -> bool
     (let ((ln (trim-str raw)))
       (or (s/starts-with ln "[FAIL]") (s/starts-with ln "FAIL:") (s/starts-with ln "FAIL ") (s/starts-with ln "ERROR")
@@ -561,8 +544,7 @@
       ((s/starts-with (trim-str (car lines)) "[SKIP-SUITE]") t)
       (t (skip-suite-loop (cdr lines)))))
 
-  ;; Tests whether a captured output carries the whole-suite skip sentinel that skip-suite! prints; nil for a
-  ;; non-string.
+  ;; Tests whether a captured output carries the whole-suite skip sentinel that skip-suite! prints; nil for a non-string.
   (def has-skip-suite ((text CheckValue)) -> bool
     (and (stringp text) (skip-suite-loop (split-lines-loop text 0 (len text) nil))))
 
@@ -573,16 +555,13 @@
       ((let ((ln (trim-str (car lines)))) (or (equal ln m) (equal ln qm))) t)
       (t (output-line-loop (cdr lines) m qm))))
 
-  ;; Tests whether marker is a whole trimmed line of text, bare or in the quoted form a returned string prints, so a
-  ;; short marker such as t or 42 never matches inside an unrelated line; nil for a non-string or empty marker.
+  ;; Tests whether marker is a whole trimmed line of text, bare or in the quoted form a returned string prints, so a short marker such as t or 42 never matches inside an unrelated line; nil for a non-string or empty marker.
   (def has-output-line ((text CheckValue) (marker CheckValue)) -> bool
     (and (stringp text) (stringp marker) (fx> (len marker) 0)
          (output-line-loop (split-lines-loop text 0 (len text) nil) marker (cat "\"" marker "\""))))
 
 
-  ;; -------------------------------------------------------------------------
   ;; Structured Pass / Fail Assertion Helpers
-  ;; -------------------------------------------------------------------------
 
   ;; Assert deep equality (equal actual expected), returning #(t label "") or #(nil label diagnostic).
   (def expect-eq ((label str) (actual CheckValue) (expected CheckValue)) -> CheckRes
@@ -590,8 +569,7 @@
       (vec t label "")
       (vec nil label (cat label ": expected " (format-sexp expected) ", got " (format-sexp actual)))))
 
-  ;; Assert haystack contains needle as a substring, returning #(t label "") or #(nil label diagnostic); an empty
-  ;; needle fails, since it would match any output (e.g. an unset expected-banner variable).
+  ;; Assert haystack contains needle as a substring, returning #(t label "") or #(nil label diagnostic); an empty needle fails, since it would match any output (e.g. an unset expected-banner variable).
   (def expect-contains ((label str) (haystack CheckValue) (needle CheckValue)) -> CheckRes
     (if (and (stringp haystack) (stringp needle) (fx> (len needle) 0) (fx>= (string-find haystack needle 0) 0))
       (vec t label "")
@@ -634,9 +612,7 @@
                                (cat " stdout=" (trunc-str out 120))
                                "")))))))
 
-  ;; -------------------------------------------------------------------------
   ;; On-Demand Selftest Compiler Resolution & Freshness Check
-  ;; -------------------------------------------------------------------------
 
   ;; Ordered inputs whose mtime invalidates build/alien-compiler-selftest.
   (def- selftest-inputs () -> StrList

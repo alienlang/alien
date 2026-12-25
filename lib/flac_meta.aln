@@ -30,8 +30,7 @@
 
   (import result :as res)
 
-  ;; STREAMINFO: block size and frame size bounds (frame sizes 0 when unknown), sample rate, channel count, bits
-  ;; per sample, total interchannel samples (0 when unknown) and the 16-byte MD5 of the decoded audio.
+  ;; STREAMINFO: block size and frame size bounds (frame sizes 0 when unknown), sample rate, channel count, bits per sample, total interchannel samples (0 when unknown) and the 16-byte MD5 of the decoded audio.
   (struct StreamInfo
     (min-block i64)
     (max-block i64)
@@ -43,8 +42,7 @@
     (total i64)
     (md5 str))
 
-  ;; One seek point: first sample of the target frame (-1 for a placeholder), byte offset from the first frame
-  ;; and the target frame's sample count.
+  ;; One seek point: first sample of the target frame (-1 for a placeholder), byte offset from the first frame and the target frame's sample count.
   (struct SeekPoint (sample i64) (offset i64) (samples i64))
 
   ;; A PICTURE block.
@@ -53,8 +51,7 @@
   ;; A cuesheet index point: offset in samples relative to its track, and its number.
   (struct CueIndex (offset i64) (number i64))
 
-  ;; A cuesheet track: offset in samples, number (255 is the lead-out), 12-byte ISRC, audio flag (clear for
-  ;; data tracks), pre-emphasis flag and index points.
+  ;; A cuesheet track: offset in samples, number (255 is the lead-out), 12-byte ISRC, audio flag (clear for data tracks), pre-emphasis flag and index points.
   (struct CueTrack (offset i64) (number i64) (isrc str) (audio bool) (pre-emphasis bool) (indexes (list CueIndex)))
 
   ;; A CUESHEET block: 128-byte media catalog number, lead-in samples, CD-DA flag and tracks.
@@ -63,8 +60,7 @@
   ;; An APPLICATION block: registered 32-bit id and payload.
   (struct Application (id i64) (data str))
 
-  ;; Every metadata block of a stream. start is the offset of the fLaC marker (after any ID3v2 tag),
-  ;; padding the total PADDING bytes, unknown the reserved block types skipped, frames-offset the first frame byte.
+  ;; Every metadata block of a stream. start is the offset of the fLaC marker (after any ID3v2 tag), padding the total PADDING bytes, unknown the reserved block types skipped, frames-offset the first frame byte.
   (struct FlacMeta
     (info StreamInfo)
     (vendor str)
@@ -124,8 +120,7 @@
   (struct MSt (info StreamInfo) (vendor str) (comments (list str)) (seeks (list SeekPoint)) (pics (list Picture))
               (cues (list CueSheet)) (apps (list Application)) (padding i64) (unknown (list i64)))
 
-  ;; Reads count little-endian length-prefixed comment strings from s[p .. end), pushing each onto acc (newest
-  ;; first, like every list of the walk state).
+  ;; Reads count little-endian length-prefixed comment strings from s[p .. end), pushing each onto acc (newest first, like every list of the walk state).
   (def- read-comments ((s str) (p i64) (end i64) (count i64) (acc (list str))) -> (res/Result (list str) str)
     (cond
       ((fx= count 0) (res/Ok acc))
@@ -196,8 +191,7 @@
         ((res/Err e) (res/Err e))
         ((res/Ok ts) (res/Ok (make-cuesheet (sub s p (fx+ p 128)) (u64be-at s (fx+ p 128)) (fx= (fxand (byte s (fx+ p 136)) 128) 128) ts))))))
 
-  ;; Copy of st with one more picture, cuesheet, application, padding amount or unknown type. The walk keeps every
-  ;; list newest first (one cons per item, linear in the block count) and parse-meta reverses them once.
+  ;; Copy of st with one more picture, cuesheet, application, padding amount or unknown type. The walk keeps every list newest first (one cons per item, linear in the block count) and parse-meta reverses them once.
   (def- st-add ((st MSt) (pic (list Picture)) (cue (list CueSheet)) (app (list Application)) (pad i64) (unk (list i64))) -> MSt
     (make-mst (mst-info st) (mst-vendor st) (mst-comments st) (mst-seeks st) (push1 pic (mst-pics st))
               (push1 cue (mst-cues st)) (push1 app (mst-apps st)) (fx+ (mst-padding st) pad) (push1 unk (mst-unknown st))))
@@ -284,9 +278,7 @@
     (let ((v (comment-value cs "WAVEFORMATEXTENSIBLE_CHANNEL_MASK")))
       (if (and (stringp v) (fx> (len v) 2) (string-eq-at v 0 "0x")) (hex-val v 2 0) -1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Serialization
-  ;; ---------------------------------------------------------------------------
 
   ;; Appends a big-endian u32.
   (def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf

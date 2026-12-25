@@ -126,9 +126,7 @@
            (if (equal algorithm "EdDSA") (fx= n 32)
              (and (fx>= n width) (fx<= n (byte-limit)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zero-allocation streaming JWT claims validator (sound subset of json/parse-unique)
-  ;; ---------------------------------------------------------------------------
 
   ;; Skips RFC 8259 whitespace inside s[i..end).
   (def- jwt-skip-ws-slow ((s str) (i i64) (end i64)) -> i64
@@ -371,8 +369,7 @@
            (jwt-check-aud-arr s p1 end expected (null expected)))))
       (t -1)))
 
-  ;; 5-register fast loop for jwt-sign (now <= -1e18) and default jwt-verify-hs256/hs512/ed25519 (zero stack spills).
-  ;; Recognizes all 6 registered 3-byte claim keys via one inline bytes-u32-at load (including the closing '"').
+  ;; 5-register fast loop for jwt-sign (now <= -1e18) and default jwt-verify-hs256/hs512/ed25519 (zero stack spills). Recognizes all 6 registered 3-byte claim keys via one inline bytes-u32-at load (including the closing '"').
   (def- jwt-scan-basic ((s str) (i i64) (end i64) (prev i64) (now i64)) -> bool
     (let ((p (jwt-skip-ws s i end)))
       (if (or (fx>= p end) (not (fx= (byte s p) 34)))
@@ -502,9 +499,7 @@
             (simple (jwt-scan-basic s p1 end 0 (jwtverifyopts-now-unix opts)))
             (t (jwt-scan-opts s p1 end 0 0 opts)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fallback claims validation (exact error precedence for all invalid/exotic inputs)
-  ;; ---------------------------------------------------------------------------
 
   ;; Require a unique-key claims object with valid registered claim shapes before signing.
   (def- jwt-object-p ((text str)) -> bool
@@ -612,8 +607,7 @@
          ((res/Err _e) (bad "JWT signing failed"))
          ((res/Ok sig) (res/Ok (cat input "." (crypto/base64url-nopad-encode sig))))))))
 
-  ;; Require strict JOSE header JSON and reject unsupported critical extensions. The header this module signs is
-  ;; accepted by in-place prefix comparison without allocating a header slice.
+  ;; Require strict JOSE header JSON and reject unsupported critical extensions. The header this module signs is accepted by in-place prefix comparison without allocating a header slice.
   (def- jwt-header-slice-p ((token str) (d1 i64) (algorithm str)) -> bool
     (let ((expected (jwt-header-b64 algorithm)))
       (or (and (fx= d1 (len expected)) (string-eq-at token 0 expected))
@@ -636,8 +630,7 @@
              (let ((failure (claim-error claims opts))) (if failure (bad failure) (res/Ok text)))
              (bad "invalid JWT claims object")))))))
 
-  ;; Enforce three nonempty compact segments, pinned JOSE header, and base64url signature syntax.
-  ;; Returns (values d1 d2 sig) when d1 > 0, or (values -1 0 error-message) on failure.
+  ;; Enforce three nonempty compact segments, pinned JOSE header, and base64url signature syntax. Returns (values d1 d2 sig) when d1 > 0, or (values -1 0 error-message) on failure.
   (def- jwt-compact-check ((algorithm str) (token str)) -> (values i64 i64 str)
     (let* ((end (len token))
            (d1 (bytes-find-byte token 0 46))
@@ -756,8 +749,7 @@
   (def- alg-in-list-p ((xs (list str)) (x str)) -> bool
     (cond ((null xs) nil) ((equal (car xs) x) t) (t (alg-in-list-p (cdr xs) x))))
 
-  ;; Decode and police an asymmetric JOSE header: requires alg in allowed-algs, valid optional kid/typ,
-  ;; and forbids crit, b64, jku, jwk, x5u, x5c. Returns (alg . kid).
+  ;; Decode and police an asymmetric JOSE header: requires alg in allowed-algs, valid optional kid/typ, and forbids crit, b64, jku, jwk, x5u, x5c. Returns (alg . kid).
   (def- jwt-asym-header ((encoded str) (allowed-algs (list str))) -> (res/Result (pair str (? str)) str)
     (match (crypto/base64url-nopad-decode encoded)
       ((res/Err _) (bad "invalid JOSE header encoding"))
@@ -782,8 +774,7 @@
                     ((and (not (null kid)) (not (jwks/jwks-kid-valid-p kid))) (bad "malformed JOSE kid"))
                     (t (res/Ok (cons alg kid)))))))))))))
 
-  ;; Verify a compact JWT against a parsed JWKS and caller-pinned asymmetric algorithm allow-list.
-  ;; Enforces strict JOSE header checks, authenticates signature before reading claims, and checks opts.
+  ;; Verify a compact JWT against a parsed JWKS and caller-pinned asymmetric algorithm allow-list. Enforces strict JOSE header checks, authenticates signature before reading claims, and checks opts.
   (def jwt-verify-jwks ((ks Jwks) (allowed-algs (list str)) (token str) (opts JwtVerifyOpts)) -> (res/Result str str)
     (let ((ae (jwks/jwks-algs-error allowed-algs))
           (raw-opts (wa-narrow opts)))
@@ -886,9 +877,7 @@
            (lambda ((input str) (sig str)) -> (res/Result bool str)
              (jwks/jws-verify-ec-key "ES256" pub-sec1 input sig))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Base32 (RFC 4648) & HOTP/TOTP (RFC 4226 / RFC 6238)
-  ;; ---------------------------------------------------------------------------
 
   ;; Map a 5-bit group into the RFC 4648 uppercase alphabet ASCII byte.
   (def- base32-byte ((b i64)) -> i64 (if (fx< b 26) (fx+ b 65) (fx+ b 24)))
@@ -1088,9 +1077,7 @@
   (def (totp-verify-sha512 a b c d e f) ((key a) (now b) (period c) (digits d) (skew e) (code f)) -> (res/Result bool str)
     (totp-verify key now period digits skew code (lambda ((k str) (m str)) -> str (crypto/hmac-sha512 k m))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Strict RFC 3986 URI, percent-encoding, and query primitives
-  ;; ---------------------------------------------------------------------------
 
   ;; Common URI characters may pass through percent encoding unchanged.
   (def- unreserved-p ((b i64)) -> bool
@@ -1223,8 +1210,7 @@
       (all-hex-p s (fx+ i 2) end)
       (and (fx< i end) (decimal-dots-p s i end))))
 
-  ;; UTS46 maps fullwidth digits, superscripts, and ideographic full stops to ASCII, so treat decoded
-  ;; non-ASCII text as a possible digit or dot when the rest of the label is only hex digits and x.
+  ;; UTS46 maps fullwidth digits, superscripts, and ideographic full stops to ASCII, so treat decoded non-ASCII text as a possible digit or dot when the rest of the label is only hex digits and x.
   (def- mapped-number-p ((s str) (i i64) (end i64) (wide bool)) -> bool
     (if (fx= i end) wide
       (let ((b (byte s i)))

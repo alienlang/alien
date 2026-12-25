@@ -49,9 +49,7 @@
           l3-download-logits l3-gemm! l3-step-weight-bytes l3-step-weight-bytes-kv)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
   ;; Llama-3 architecture hyper-parameters (HF config names in comments).
   (struct L3Config
@@ -163,8 +161,7 @@
   (def- q-width ((c L3Config)) -> i64
     (fx* (l3config-n-heads c) (l3config-head-dim c)))
 
-  ;; Accumulates (name shape mean std) for every parameter of layers l..n-1 (reversed). Residual output
-  ;; projections use the Megatron / GPT-2 scaled init 0.02 / sqrt(2 * n-layers).
+  ;; Accumulates (name shape mean std) for every parameter of layers l..n-1 (reversed). Residual output projections use the Megatron / GPT-2 scaled init 0.02 / sqrt(2 * n-layers).
   (def- layer-params ((c L3Config) (l i64) (acc (list any))) -> (list any)
     (if (fx>= l (l3config-n-layers c))
       acc
@@ -197,9 +194,7 @@
   (def- sum-params ((ps (list any)) (acc i64)) -> i64
     (if (null ps) acc (sum-params (cdr ps) (fx+ acc (_cu/prod (nth 1 (car ps)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Transport: S1 shared-ring RPCs (socket fallback) that raise on error
-  ;; ---------------------------------------------------------------------------
 
   ;; Positive request id from the monotonic clock.
   (def- next-id () -> i64 !io
@@ -257,9 +252,7 @@
         (let ((r (ok! "download i32" (rt/rt-download-i32 sess h))))
           (_cu/i32-list r 0 n nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Synthetic checkpoints (deterministic Philox weights written by the C writer)
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates and saves params [index..] into writer wid; returns the handles to free (reversed).
   (def- gen-params ((sess rt/RtSession) (wid i64) (ps (list any)) (seed i64) (idx i64) (acc (list i64)))
@@ -272,8 +265,7 @@
         (ok! "save add" (st/st-save-add! sess wid (nth 0 p) (nth 1 p) h))
         (gen-params sess wid (cdr ps) seed (fx+ idx 1) (cons h acc)))))
 
-  ;; Writes a bf16 HF-layout Llama-3 checkpoint with deterministic N(mean, std) weights to path (LM head
-  ;; init std lm-std): (ok . bytes).
+  ;; Writes a bf16 HF-layout Llama-3 checkpoint with deterministic N(mean, std) weights to path (LM head init std lm-std): (ok . bytes).
   (def l3-make-random-checkpoint! ((sess rt/RtSession) (c L3Config) (path str) (seed i64) (lm-std f64)) -> (pair sym any)
     (!io !net !try)
     (let ((b (st/st-save-begin! sess path)))
@@ -289,9 +281,7 @@
             (cons 'ok (at r 1))
             (let ((_a (st/st-save-abort! sess wid))) (cons 'err (str (at r 1)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Model loading
-  ;; ---------------------------------------------------------------------------
 
   ;; Per-layer device handles: bf16 norms and W4T packed weights + f32 group scales.
   (struct L3Layer
@@ -438,8 +428,7 @@
                                        (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0) (model-bytes c lm-mode)))))))
       (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
 
-  ;; Re-quantizes every projection of a checkpoint keeping the INT4 codes and writes them with their scales to
-  ;; out-path as l<i>.<qkv|o|gu|down>.codes (u32 [N, K/8]) / .scales (f32 [N, K/128]) for reference checks.
+  ;; Re-quantizes every projection of a checkpoint keeping the INT4 codes and writes them with their scales to out-path as l<i>.<qkv|o|gu|down>.codes (u32 [N, K/8]) / .scales (f32 [N, K/128]) for reference checks.
   (def l3-export-w4-codes! ((sess rt/RtSession) (c L3Config) (ckpt str) (out-path str)) -> (pair sym any) (!io !net !try)
     (let ((o (open-ckpt! sess ckpt)))
       (if (eq (car o) 'err)
@@ -488,9 +477,7 @@
   (def l3-model-free! ((sess rt/RtSession) (m L3Model)) -> bool (!io !net !try)
     (l3-free-all! sess (l3model-handles m)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine (static decode batch, paged KV cache, captured decode graph)
-  ;; ---------------------------------------------------------------------------
 
   ;; Decode-time device state. Index buffers keep stable addresses so the graph replays them.
   (struct L3Engine
@@ -518,8 +505,7 @@
              (w (s/parse-int-strict (nth 1 p))))
         (ws-need sess m (cdr shapes) (if (fx> w acc) w acc)))))
 
-  ;; True when explicit 'w4t mode requests the W4T_GEMV path (M <= 8); 'auto and 'l3 use L3_W4_GEMM
-  ;; (specialized l3_w4_gemv_m1 for M=1 and N=128 batched TC GEMM for M=2..64).
+  ;; True when explicit 'w4t mode requests the W4T_GEMV path (M <= 8); 'auto and 'l3 use L3_W4_GEMM (specialized l3_w4_gemv_m1 for M=1 and N=128 batched TC GEMM for M=2..64).
   (def- use-w4t ((e L3Engine) (m i64)) -> bool
     (and (fx<= m 8) (eq (l3engine-gemm e) 'w4t)))
 
@@ -548,8 +534,7 @@
                                  (l3engine-slots e) (l3engine-q e) kc vc ks vs b hq hkv hd 16)))))
       t))
 
-  ;; Emits one decoder layer of the decode step (h holds residual stream, xn holds pre-normed input;
-  ;; fuses residual add + next-norm RMSNorm, QKV split + RoPE + PagedKV write, and SwiGLU).
+  ;; Emits one decoder layer of the decode step (h holds residual stream, xn holds pre-normed input; fuses residual add + next-norm RMSNorm, QKV split + RoPE + PagedKV write, and SwiGLU).
   (def- decode-layer! ((sess rt/RtSession) (e L3Engine) (ly L3Layer) (next-norm i64) (kc i64) (vc i64) (ks i64) (vs i64))
     -> bool (!io !net !try)
     (let* ((c (l3model-cfg (l3engine-model e)))
@@ -654,14 +639,12 @@
   (def- rep ((v i64) (n i64)) -> (list i64)
     (_cu/rep-go v n nil))
 
-  ;; Builds an engine for up to max-batch concurrent sequences of max-ctx tokens with BF16 KV cache and
-  ;; captures its decode graph (use-graph nil keeps eager decode). gemm is 'auto, 'w4t or 'l3.
+  ;; Builds an engine for up to max-batch concurrent sequences of max-ctx tokens with BF16 KV cache and captures its decode graph (use-graph nil keeps eager decode). gemm is 'auto, 'w4t or 'l3.
   (def l3-engine-new! ((sess rt/RtSession) (md L3Model) (max-batch i64) (max-ctx i64) (sp L3Sampling)
                        (gemm sym) (use-graph bool)) -> (pair sym any) (!io !fs !net !try)
     (l3-engine-new-kv! sess md max-batch max-ctx sp gemm use-graph 'bf16))
 
-  ;; Builds an engine with an explicit KV-cache dtype ('bf16, 'int8, or 'fp8) and captures its decode graph.
-  ;; Quantized modes store u8 K/V blocks with f16 per-token per-head scales, halving KV VRAM and bandwidth.
+  ;; Builds an engine with an explicit KV-cache dtype ('bf16, 'int8, or 'fp8) and captures its decode graph. Quantized modes store u8 K/V blocks with f16 per-token per-head scales, halving KV VRAM and bandwidth.
   (def l3-engine-new-kv! ((sess rt/RtSession) (md L3Model) (max-batch i64) (max-ctx i64) (sp L3Sampling)
                           (gemm sym) (use-graph bool) (kv-dtype sym)) -> (pair sym any) (!io !fs !net !try)
     (let* ((_e (rt/rt-epoch-push sess))
@@ -764,8 +747,7 @@
     (if (fx> (l3engine-gid e) 0) (ok! "graph free" (cg/cg-free! sess (l3engine-gid e))) nil)
     (l3-free-all! sess (l3engine-handles e)))
 
-  ;; Low-level decode step for every slot: graph replay (or eager ops) and token readback (list of B ids). It does not
-  ;; update any host scheduler state; see l3-step-sched!.
+  ;; Low-level decode step for every slot: graph replay (or eager ops) and token readback (list of B ids). It does not update any host scheduler state; see l3-step-sched!.
   (def l3-decode-step! ((sess rt/RtSession) (e L3Engine)) -> (list i64) (!io !fs-ro !net !try)
     (if (fx> (l3engine-gid e) 0)
       (ok! "graph run" (cg/cg-run! sess (l3engine-gid e) nil 1))
@@ -819,9 +801,7 @@
       (fx+ (fx- (l3model-weight-bytes md) (fx* 2 (fx* (l3config-vocab c) (l3config-dim c))))
            (fx* ctx-tokens (fx* (l3config-n-layers c) kv-per-tok)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Prefill
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits one prefill layer over T = bp * s tokens (h holds the residual stream, xn the normed input).
   (def- prefill-layer! ((sess rt/RtSession) (e L3Engine) (ly L3Layer) (next-norm i64) (kc i64) (vc i64)
@@ -933,9 +913,7 @@
              (_p (ok! "epoch pop" (rt/rt-epoch-pop sess (if keep-logits (list logits) nil)))))
         (cons toks (if keep-logits logits 0)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Continuous batching scheduler
-  ;; ---------------------------------------------------------------------------
 
   ;; Replaces element i of xs with v.
   (def- set-nth ((xs (list any)) (i i64) (v any)) -> (list any)
@@ -1037,8 +1015,7 @@
                        (gen-loop sess e requests stop-token (sched-init e) (rep-nil (l3engine-max-batch e) nil) nil)))))
       (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
 
-  ;; Rejects the whole queue before any work when a request cannot fit (prompt >= 1 token, max-new >= 1,
-  ;; prompt + max-new <= max-ctx).
+  ;; Rejects the whole queue before any work when a request cannot fit (prompt >= 1 token, max-new >= 1, prompt + max-new <= max-ctx).
   (def- validate-requests ((e L3Engine) (rs (list any))) -> bool
     (cond ((null rs) t)
           ((let ((r (car rs)))
@@ -1099,8 +1076,7 @@
                (state3 (release-all sess e (cdr stp) (nth 1 ab))))
           (gen-loop sess e queue2 stop state3 (nth 0 ab) (nth 2 ab))))))
 
-  ;; Mirrors a decode step on the host: active slots advance ctx by one and their next token becomes the sampled id
-  ;; (republishing stale tokens on a later admission would otherwise rewind in-flight sequences).
+  ;; Mirrors a decode step on the host: active slots advance ctx by one and their next token becomes the sampled id (republishing stale tokens on a later admission would otherwise rewind in-flight sequences).
   (def- state-advance ((state (list any)) (toks (list i64))) -> (list any)
     (list (nth 0 state) (ctx-advance (nth 1 state) nil) toks (nth 3 state)))
   ;; Advances every active (ctx >= 0) context length by one.

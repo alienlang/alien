@@ -46,9 +46,7 @@
           x509-crl-verify x509-crl-lookup-serial x509-crl-check-cert
           x509-crl-build-ed25519 x509-crl-to-pem)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Limits, Data Structures & Reason Code Names
-  ;; ---------------------------------------------------------------------------
 
   ;; Resource bounds enforced before allocating CRL parse trees or entry maps.
   (struct CrlLimits
@@ -129,9 +127,7 @@
       (6 "certificateHold") (8 "removeFromCRL") (9 "privilegeWithdrawn")
       (10 "aACompromise") (else "unknown")))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Strict Canonical DER TLV & Primitive Decoders
-  ;; ---------------------------------------------------------------------------
 
   ;; Decoded DER TLV span referencing raw DER bytes.
   (struct Tlv (class i64) (constructed bool) (tag i64) (tlv-start i64) (val-start i64) (val-end i64) (next i64))
@@ -283,8 +279,7 @@
   (def- fmt-4dig ((y i64)) -> str
     (cat (fmt-2dig (fx/ y 100)) (fmt-2dig (fxmod y 100))))
 
-  ;; Decode RFC 5280 UTCTime (1950..2049) or GeneralizedTime (YYYYMMDDHHMMSSZ, year >= 2050 unless
-  ;; allow-pre2050-gentime? is true for invalidityDate) to (unix . text).
+  ;; Decode RFC 5280 UTCTime (1950..2049) or GeneralizedTime (YYYYMMDDHHMMSSZ, year >= 2050 unless allow-pre2050-gentime? is true for invalidityDate) to (unix . text).
   (def- parse-time ((s str) (tlv Tlv) (allow-pre2050-gentime? bool)) -> (r/Result (pair i64 str) str)
     (if (or (not (fx= (tlv-class tlv) 0)) (tlv-constructed tlv))
       (r/Err "x509_crl: time must be primitive UTCTime or GeneralizedTime")
@@ -322,9 +317,7 @@
                                   (sub s vs ve))))))))))
           (t (r/Err "x509_crl: malformed UTCTime or GeneralizedTime"))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. AlgorithmIdentifier (RSA, RSA-PSS, ECDSA, Ed25519, ML-DSA) & Issuer Name
-  ;; ---------------------------------------------------------------------------
 
   ;; Map hash OID to symbol for RSA-PSS parsing.
   (def- hash-oid->sym ((oid str)) -> sym
@@ -519,9 +512,7 @@
          (r/Ok (xext/make-x509name attrs (sub s (tlv-tlv-start tlv) (tlv-next tlv))
                  (format-dn attrs t (strbuf-new 64))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. CRL Entry & CRL-Level Extension Parsers (RFC 5280 Sections 5.2 & 5.3)
-  ;; ---------------------------------------------------------------------------
 
   ;; Internal single decoded Extension record (OID, critical flag, extnValue bytes).
   (struct OneExt (oid str) (crit bool) (val str))
@@ -595,8 +586,7 @@
                  (crit (r/Err (cat "x509_crl: unsupported critical CRL entry extension: " oid)))
                  (t (parse-entry-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t) reason inv)))))))))))
 
-  ;; Parse IssuingDistributionPoint (2.5.29.28) fields in ascending context tag order (0..5),
-  ;; validating tag construction, BIT STRING bounds, and RFC 5280 Section 5.2.5 mutual exclusion.
+  ;; Parse IssuingDistributionPoint (2.5.29.28) fields in ascending context tag order (0..5), validating tag construction, BIT STRING bounds, and RFC 5280 Section 5.2.5 mutual exclusion.
   (def- parse-idp-loop ((s str) (p i64) (end i64) (prev i64) (hdp bool) (ou bool) (oc bool)
                         (hosr bool) (ind bool) (oa bool)) -> (r/Result CrlIdp str)
     (if (fx= p end)
@@ -731,9 +721,7 @@
                  (crit (r/Err (cat "x509_crl: unsupported critical CRL extension: " oid)))
                  (t (parse-crl-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t) acc)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. Revoked Certificates List & Top-Level CertificateList Parser
-  ;; ---------------------------------------------------------------------------
 
   ;; Parse one RevokedCertificate SEQUENCE entry.
   (def- parse-one-revoked ((s str) (tlv Tlv) (ver i64) (max-ext i64)) -> (r/Result CrlEntry str)
@@ -969,12 +957,9 @@
   (def x509-crl-parse-pem ((pem-text str)) -> (r/Result X509Crl str)
     (x509-crl-parse-pem-opts pem-text (x509-crl-default-limits)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 6. Cryptographic & Policy CRL Verification & Serial Revocation Check
-  ;; ---------------------------------------------------------------------------
 
-  ;; Verify CRL issuer binding, CA/cRLSign authority, scope (no delta/indirect/partitioned IDP unless allowed),
-  ;; freshness, AKI/SKI binding, and cryptographic signature.
+  ;; Verify CRL issuer binding, CA/cRLSign authority, scope (no delta/indirect/partitioned IDP unless allowed), freshness, AKI/SKI binding, and cryptographic signature.
   (def x509-crl-verify ((crl X509Crl) (issuer xext/X509Cert) (opts CrlVerifyOpts)) -> (r/Result bool str)
     (let* ((iss-exts (xext/x509cert-extensions issuer))
            (bc (xext/x509extensions-basic-constraints iss-exts))
@@ -1045,9 +1030,7 @@
             (let ((hit (x509-crl-lookup-serial crl (xext/x509cert-serial cert))))
               (if (null hit) (r/Ok (CrlGood)) (r/Ok (CrlRevoked hit)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 7. Canonical DER v2 CRL Builder (Ed25519) & PEM Encoder
-  ;; ---------------------------------------------------------------------------
 
   ;; Encode canonical DER length octets for n.
   (def- der-len ((n i64)) -> str

@@ -24,9 +24,7 @@
   ;; 2 * pi in f64.
   (def- two-pi () -> f64 6.283185307179586476925286766559)
 
-  ;; ===========================================================================
   ;; Parameterized Mixed-Radix DIT Complex FFT (`60, 120, 240, 480`) in ADSP IR
-  ;; ===========================================================================
 
   ;; Radix factorization list for `n4 in {60, 120, 240, 480}` (always starts with 4; all later stages q >= 4).
   (def- fft-radices ((n4 i64)) -> (list i64)
@@ -107,8 +105,7 @@
                   (ir/SStore v4 re-rn i1 (ir/XFBin (ir/FSub) v4 (ir/XVar "t0r") (ir/XVar "t1r")))
                   (ir/SStore v4 im-rn i1 (ir/XFBin (ir/FSub) v4 (ir/XVar "t0m") (ir/XVar "t1m")))))))))))
 
-  ;; Emit 4-wide `TF32x4` radix-4 stage (`q >= 4`, `tw-off` offset into `tw-rn`).
-  ;; Loads `t0r/t0m` after `cmul 1..3` to cut peak XMM pressure by 2 regs, and omits trivial `j` loop when `q == 4`.
+  ;; Emit 4-wide `TF32x4` radix-4 stage (`q >= 4`, `tw-off` offset into `tw-rn`). Loads `t0r/t0m` after `cmul 1..3` to cut peak XMM pressure by 2 regs, and omits trivial `j` loop when `q == 4`.
   (def- emit-stage-r4-v4 ((fused bool) (n4 i64) (q i64) (tw-off i64) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
     (let* ((v4 (ir/TF32x4))
            (nb (fx/ n4 (fxshl q 2)))
@@ -166,8 +163,7 @@
                   (ir/SStore v4 re-rn i2 (rfft/fmac fused v4 t s3 (ir/XVar "u2m") (ir/XVar "mr")))
                   (ir/SStore v4 im-rn i2 (rfft/fmac fused v4 nil s3 (ir/XVar "u2r") (ir/XVar "mm")))))))))))
 
-  ;; Emit 4-wide `TF32x4` radix-5 final stage (`nb = 1`, `q = n4 / 5 >= 12`).
-  ;; Loads `t0r/t0m` after `u1..u4` (when `t1..t4` die) so all 10 live `TF32x4` values fit in `xmm4..xmm15` with zero spills!
+  ;; Emit 4-wide `TF32x4` radix-5 final stage (`nb = 1`, `q = n4 / 5 >= 12`). Loads `t0r/t0m` after `u1..u4` (when `t1..t4` die) so all 10 live `TF32x4` values fit in `xmm4..xmm15` with zero spills!
   (def- emit-stage-r5-v4 ((fused bool) (q i64) (tw-off i64) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
     (let* ((v4 (ir/TF32x4))
            (j4 (ir/IMulc 4 (ir/IVar "j")))
@@ -238,9 +234,7 @@
              (next-off (if (fx= q 1) tw-off (fx+ tw-off (fx* (fx* 2 (fx- r 1)) q)))))
         (emit-fft-stages-loop fused n4 (cdr rads) (fx* q r) next-off re-rn im-rn tw-rn (cons st acc)))))
 
-  ;; ===========================================================================
   ;; CELT Window & Trig Constant Tables (`KConst`)
-  ;; ===========================================================================
 
   ;; Build exact 120-float CELT Vorbis sine window `KConst` values.
   (def- win120-vals ((i i64) (acc (list ev/Val))) -> (list ev/Val)
@@ -359,9 +353,7 @@
                      (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ir/XInt i32 blk-sz))
                                  (ir/XVar "rn") (ir/XInt i32 0)))))))
 
-  ;; ===========================================================================
   ;; Audited CELT IMDCT Kernels (`120, 240, 480, 960`)
-  ;; ===========================================================================
 
   ;; Emit 4x4 transpose of 4 `TF32x4` vars `(v0..v3)` into `(u0..u3)` (8 single-cycle `vshufps` on x64).
   (def- emit-t4x4 ((v0 str) (v1 str) (v2 str) (v3 str) (sfx str)) -> (list ir/Stmt)
@@ -435,8 +427,7 @@
               (append (emit-t4x4 "z0r" "w1r" "w2r" "w3r" "r")
                 (append (emit-t4x4 "z0m" "w1m" "w2m" "w3m" "m") s1))))))))
 
-  ;; Emit 4-wide SIMD pre-rotation slice `k in 0..3` for fused 16-point IMDCT (`is-imdct=t`) or MDCT (`nil`).
-  ;; Loads one `perm` index at a time (`peak GPR = 1`) so x64 hoists `Lconst_perm`, `Lconst_tp`, and `16 * g`!
+  ;; Emit 4-wide SIMD pre-rotation slice `k in 0..3` for fused 16-point IMDCT (`is-imdct=t`) or MDCT (`nil`). Loads one `perm` index at a time (`peak GPR = 1`) so x64 hoists `Lconst_perm`, `Lconst_tp`, and `16 * g`!
   (def- emit-pre-r16-slice ((fused bool) (is-imdct bool) (blk-sz i64) (n4 i64) (g16 ir/IExpr) (k i64)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (ks (str k))
@@ -677,9 +668,7 @@
   ;; Certified 960-point CELT IMDCT ADSP IR Program.
   (def adsp-opus-celt-imdct-960 ((fused bool)) -> sc/Program (build-celt-imdct 960 fused))
 
-  ;; ===========================================================================
   ;; Audited CELT Forward MDCT Kernels (`120, 240, 480, 960`)
-  ;; ===========================================================================
 
   ;; Emit window + fold directly from `in_mem[0..120)` and `in_b[0..blk-sz)` into `f_re[0..n4)`, `f_im[0..n4)`.
   (def- emit-mdct-fold ((fused bool) (blk-sz i64) (n4 i64)) -> (list ir/Stmt)
@@ -870,9 +859,7 @@
   ;; Certified 960-point CELT forward MDCT ADSP IR Program.
   (def adsp-opus-celt-mdct-960 ((fused bool)) -> sc/Program (build-celt-mdct 960 fused))
 
-  ;; ===========================================================================
   ;; Audited SIMD128 4-Lag Parallel Pitch Autocorrelation (`adsp_opus_pitch_xcorr`)
-  ;; ===========================================================================
 
   ;; Certified `adsp_opus_pitch_xcorr` (`2 in -> 1 out`, 256 fr): computes 128 lags of length-128 dot product
   ;; `sum_{k=0}^{127} x[k] * y[k + lag]` via 4x-`y`-reuse sliding-`x` 8-lane partial sums + pairwise `XHadd` reduction
@@ -902,9 +889,7 @@
       (sc/program-build kern 256 nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)) nil)
                         (list (sc/WireOut 1 0)) nil nil nil)))
 
-  ;; ===========================================================================
   ;; Audited Integer 6x / 4x / 3x SILK Polyphase FIR Synthesis Resamplers
-  ;; ===========================================================================
 
   ;; Sinc with Hann window for 8-tap polyphase FIR phase `ph` of `ratio` (`t = k - 3.5 - ph / ratio`).
   (def- poly-tap ((k i64) (ph i64) (ratio i64)) -> f64

@@ -35,9 +35,7 @@
     (cols i64)
     (pre-silu bool))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small DAG inspection helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Op symbol of a lazy op node, or nil.
   (def- node-op ((tn ten/Tensor)) -> any
@@ -161,9 +159,7 @@
                 (unwrap-half-cast a dt) nil)))
       (if (and (not (null u)) (equal (ten/tensor-shape u) sh)) u nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; LayerNorm backward dx matcher (autograd VJP over ops/t-layernorm)
-  ;; ---------------------------------------------------------------------------
 
   ;; Matches da = add(dxc, expand(mean(neg(dxc)))) in either operand order, returning dxc or nil.
   (def- match-da-dxc ((da ten/Tensor) (cols i64)) -> any
@@ -302,9 +298,7 @@
             (list tn (car dy-w) u (cdr dy-w) (f64 (f32-round (cdr xe))) rows cols)
             nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; SiLU derivative matcher for fused Swish-LayerNorm backward
-  ;; ---------------------------------------------------------------------------
 
   ;; True when node s1ms equals mul(sig, sub(1.0, sig)) (either mul order).
   (def- match-s1ms-p ((s1ms ten/Tensor) (sig-id any)) -> bool
@@ -355,8 +349,7 @@
               (and (eq (node-op b) 'sigmoid) (equal (ten/tensor-id (car (node-ins b))) xid)
                    (match-silu-xterm-p a xid (ten/tensor-id b))))))))
 
-  ;; Tries cand-ln as dx_ln and cand-ds as dsilu(x), enforcing single-consumer safety on both dx_ln and u=silu(x).
-  ;; Returns (LnBwdPkMatch dx_ln u) or nil.
+  ;; Tries cand-ln as dx_ln and cand-ds as dsilu(x), enforcing single-consumer safety on both dx_ln and u=silu(x). Returns (LnBwdPkMatch dx_ln u) or nil.
   (def- try-swish-pair-ex ((root ten/Tensor) (cand-ln ten/Tensor) (cand-ds ten/Tensor) (ctx any) (memo any)) -> any
     (let ((m (if (inner-n-p cand-ln 1 ctx memo) (match-dx-ln cand-ln) nil)))
       (if (null m)
@@ -390,9 +383,7 @@
             (make-lnbwdpkmatch tn nil nil (at m 1) (at m 2) (at m 3) (ten/tensor-dtype tn)
                                (at m 4) (at m 5) (at m 6) nil))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pairing dx with dw and db across reachable DAG nodes
-  ;; ---------------------------------------------------------------------------
 
   ;; Strips leading axis=0 sums (1 for 2D [R,D], k for (k+1)D [B1..Bk,D]) returning the pre-sum tensor, or nil.
   (def- strip-leading-sums ((tn ten/Tensor)) -> any
@@ -485,8 +476,7 @@
       ((has seen (ten/tensor-id (car cands))) (pick-unseen (cdr cands) seen))
       (t (car cands))))
 
-  ;; Collects all 1-pass (Swish-)LayerNorm backward groups (dx + paired dw, db) reachable from outputs
-  ;; in exact topological post-order so downstream matches never force-lower upstream matches unfused.
+  ;; Collects all 1-pass (Swish-)LayerNorm backward groups (dx + paired dw, db) reachable from outputs in exact topological post-order so downstream matches never force-lower upstream matches unfused.
   (def ln-bwd-pk-groups ((outputs (list ten/Tensor)) (ctx any) (memo any)) -> (list LnBwdPkMatch)
     (if (null ctx)
       nil
@@ -556,9 +546,7 @@
                      (groups-pass-topo (cdr rest) dw-m db-m sw-m claimed memo seen3 (cons m2 acc))))))))
           (t (groups-pass-topo (cdr rest) dw-m db-m sw-m claimed memo seen acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Launch spec helpers for ml.cuda_ln_bwd_warp Stage 1 + Stage 2
-  ;; ---------------------------------------------------------------------------
 
   ;; Split CTA count S for m.
   (def ln-bwd-pk-splits ((m LnBwdPkMatch)) -> i64

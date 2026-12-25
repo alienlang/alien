@@ -340,9 +340,7 @@
   ;; SILK fractional FIR-12 resampler table (12 x 4 = 48).
   (def silk-resamp-fir12 () -> i64-vec
     (hex->i16-vec "00bdfda8026977670075ff61fbd27408003400ddf6a86e74fffc0211f2ea66e5ffd002f6f08c5da5ffb00389ef755306ff9d03ccef824766ff9503c7f08b3b27ff990380f2612eaeffa50305f4cf225effb90263f7a11698ffd201a9faa10bb4"))
-  ;; ===========================================================================
   ;; Bit-Exact SILK Fixed-Point Arithmetic Helpers
-  ;; ===========================================================================
 
   ;; Wrap integer `x` into signed 16-bit two's complement `[-32768, 32767]` (branchless).
   (def- s16 ((x i64)) -> i64
@@ -485,9 +483,7 @@
       (i64-vec-make 0 0)
       (bwe32-loop (clone-i64 a (i64-vec-make d 0) 0 d) 0 d chirp-q16 (fx- chirp-q16 65536))))
 
-  ;; ===========================================================================
   ;; SILK NLSF Unpack, Residual Decode, Stabilization & NLSF2A
-  ;; ===========================================================================
 
   ;; Unpack `ec_ix[0..order)` and `pred_Q8[0..order)` from NLSF codebook (`silk_NLSF_unpack`).
   (def- nlsf-unpack-loop ((sel i64-vec) (pred i64-vec) (base i64) (order i64) (i i64)
@@ -749,9 +745,7 @@
       (bind (a12 a32-fit) (lpc-fit-loop a32 d 0)
         (lpc-stabilize-loop a12 a32-fit d 0))))
 
-  ;; ===========================================================================
   ;; SILK Gain Dequantization / Quantization & Pitch Lag Decoding
-  ;; ===========================================================================
 
   ;; Dequantize `nb-subfr` SILK subframe gains (`silk_gains_dequant`), returning `(values gains-q16 new-last-idx)`.
   (def- gains-deq-loop ((ind i64-vec) (k i64) (nb i64) (cond-p bool) (prev i64) (dst !i64-vec))
@@ -827,9 +821,7 @@
                (t 12))))
       (pitch-dec-loop cb stride lag contour lo hi 0 nb-subfr (i64-vec-make nb-subfr 0))))
 
-  ;; ===========================================================================
   ;; Exact SILK `8/12/16 -> 48 kHz` IIR/FIR Resampler (`up2_HQ` + `frac_FIR_12`)
-  ;; ===========================================================================
 
   ;; Persistent SILK upsampler state (`sIIR[6]` + `sFIR[8]` + `delayBuf[16]` history).
   (struct SilkResampState
@@ -887,8 +879,7 @@
         (up2-hq-loop (i64-vec-set (i64-vec-set buf p ev16) (fx+ p 1) od16)
                      in (fx+ k 1) in-end (fx+ p 2) ns0 ns1 ns2 ns3 ns4 ns5))))
 
-  ;; Fractional 8-tap polyphase FIR interpolator (`silk_resampler_private_IIR_FIR_INTERPOL`), 7 params with `out` at
-  ;; param #0, hoisted `len(fir)>=48` & `len(buf)` proofs, balanced 8-tap u64 MAC, and single loop exit.
+  ;; Fractional 8-tap polyphase FIR interpolator (`silk_resampler_private_IIR_FIR_INTERPOL`), 7 params with `out` at param #0, hoisted `len(fir)>=48` & `len(buf)` proofs, balanced 8-tap u64 MAC, and single loop exit.
   (def- fir12-loop ((out !i64-vec) (buf i64-vec) (fir i64-vec) (idx-q16 i64) (inc-q16 i64)
                     (oi i64) (out-end i64)) -> !i64-vec
     (if (or (fx>= oi out-end) (fx< (i64-vec-len fir) 48))
@@ -955,15 +946,12 @@
                             si1 sf1 out0 48)
             (values out2 (make-silkresampstate si2 sf2 db-next)))))))
 
-  ;; Upsample SILK int16 PCM from `fs-khz` (`8`, `12`, or `16`) to 48 kHz (`6x`, `4x`, or `3x`) bit-exact
-  ;; with `silk_resampler` + `silk_resampler_private_IIR_FIR`, returning `(values out-48k-int16 new-resamp-state)`.
+  ;; Upsample SILK int16 PCM from `fs-khz` (`8`, `12`, or `16`) to 48 kHz (`6x`, `4x`, or `3x`) bit-exact with `silk_resampler` + `silk_resampler_private_IIR_FIR`, returning `(values out-48k-int16 new-resamp-state)`.
   (def silk-resamp-up ((st SilkResampState) (in i64-vec) (in-off i64) (in-len i64) (fs-khz i64))
     -> (values i64-vec SilkResampState)
     (resamp-up-with-fir st in in-off in-len fs-khz (silk-resamp-fir12)))
 
-  ;; ===========================================================================
   ;; Cached SILK Table Bundle & Zero-Rebuild Fast Helpers
-  ;; ===========================================================================
 
   ;; Precomputed SILK static ROM tables (allocated once per SILK encoder or decoder instance).
   (struct SilkTables

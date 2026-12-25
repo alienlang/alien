@@ -134,9 +134,7 @@
   ;; Decodes an HNSW snapshot under explicit SearchLimits.
   (def hnsw-decode-limits ((s str) (l SearchLimits)) -> (res/Result HnswIndex str) (core/hnsw-decode-limits s l))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared distance, exact final hit materialization, and scratch helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Converts minimized distance to higher-is-better similarity score.
   (def- to-score ((mcode i64) (d f64)) -> f64
@@ -178,9 +176,7 @@
            ((ns !f64-vec) (copy-f64-span! (lim/f64-vec-zeros new-len) s 0 copy-end)))
       (f64-vec-set ns (fx+ beam 2) (f64 new-cap))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Slab Fast Path: native f32-vec-dot-batch greedy descent + f32-beam-search
-  ;; ---------------------------------------------------------------------------
 
   ;; Immutable batch query context bundle.
   (struct BatchCtx
@@ -246,9 +242,7 @@
            ((s3 !f64-vec) (f32-beam-search s2 520 qf slab st (batchctx-l0 bx) 0 (batchctx-m01 bx) (batchctx-eu bx) sl)))
       s3))
 
-  ;; ---------------------------------------------------------------------------
   ;; Filtered & Extreme-Scale Fallback Query Path (lazy filt + exact f32-vec-dot)
-  ;; ---------------------------------------------------------------------------
 
   ;; Scans upper-layer neighbors up[p..end] using exact f32-vec-dot.
   (def- qgreedy-hop-exact ((idx HnswIndex) (qv f32-vec) (qn2 f64) (qinv f64) (up i32-vec)
@@ -422,9 +416,7 @@
            (cnt (lim/min-i64 rlen (batchctx-k bx))))
       (collect-hits-keyed (batchctx-mcode bx) s4 524 (fx- cnt 1) nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Strictly self-tail-recursive batch query driver (zero per-query scratch alloc)
-  ;; ---------------------------------------------------------------------------
 
   ;; Overwrites the keys of the rn pool pairs at lane r0 with exact f32-vec-dot distances (payloads kept).
   (def- rescore-pool! ((idx HnswIndex) (qv f32-vec) (qn2 f64) (qinv f64) (r0 i64) (i i64) (rn i64) (s !f64-vec)) -> !f64-vec
@@ -575,8 +567,7 @@
   (def- rev-prepend ((xs (list (list HnswHit))) (acc (list (list HnswHit)))) -> (list (list HnswHit))
     (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
 
-  ;; Parallel pmap-vec batch HNSW search: each worker chunk reuses its own beam+visited scratch.
-  ;; Produces 100% bit-exact results identical to single-core hnsw-search-batch.
+  ;; Parallel pmap-vec batch HNSW search: each worker chunk reuses its own beam+visited scratch. Produces 100% bit-exact results identical to single-core hnsw-search-batch.
   (def hnsw-search-batch-par ((idx HnswIndex) (queries (vec f32-vec)) (k i64) (ef i64) (chunks i64))
                              -> (res/Result (vec (list HnswHit)) str)
     (match (validate-ef idx ef)
@@ -595,9 +586,7 @@
                                         ranges)))
                   (res/Ok (flatten-chunks parts 0 (vec-len parts) nil)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact Brute-Force SIMD Flat Search (512-row f32-vec-dot-rows + fallback)
-  ;; ---------------------------------------------------------------------------
 
   ;; Exact linear brute-force scan maintaining a (dist desc, id desc) top-k max-heap at rheap[0..2*rlen).
   (def- flat-exact-loop ((idx HnswIndex) (qv f32-vec) (qn2 f64) (qinv f64) (i i64) (n i64)
@@ -668,9 +657,7 @@
                                      ranges)))
                (res/Ok (flatten-chunks parts 0 (vec-len parts) nil)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Recall@k evaluation utility
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff id occurs in hits.
   (def- hit-id-in? ((id i64) (hits (list HnswHit))) -> bool

@@ -95,9 +95,7 @@
              (a (f64/ num den)))
         (if swap (f64- 1.5707963267948966 a) a))))
 
-  ;; ===========================================================================
   ;; Pre-emphasis, Transient Detection, Forward MDCT & Band Energies
-  ;; ===========================================================================
 
   ;; Apply CELT pre-emphasis (`(x - 0.85000610 * m) * 32768`) for channel `c` into `dst[120 .. 120 + n)`.
   (def- preemph-ch ((pcm f64-vec) (dst !f64-vec) (i i64) (n i64) (ch i64) (c i64) (mem f64))
@@ -163,9 +161,7 @@
                            (f64-vec-set be ei amp) (f64-vec-set ble ei lg)
                            (norm-band-bins freq (fx* c n) x j0 j1 inv-e) ch))))
 
-  ;; ===========================================================================
   ;; Coarse, Fine, and Finalise Energy Encoding (`celt/quant_bands.c`)
-  ;; ===========================================================================
 
   ;; Encode one channel of coarse energy for band `i` (with `max_decay` clamp matching `celt/quant_bands.c`).
   (def- quant-coarse-ch ((enc rc/EcEnc) (budget i64) (pm i64-vec) (pm-base i64) (s-icdf i64-vec)
@@ -301,9 +297,7 @@
     (quant-fin-pass start start end ch 0 0 fq fp bits-left (clone-f64 obe (f64-vec-make 42 0.0) 0 42)
                     (clone-f64 err (f64-vec-make 42 0.0) 0 42) enc))
 
-  ;; ===========================================================================
   ;; TF Encoding, Dynalloc, and Exact Bit Allocation (Encode Mode)
-  ;; ===========================================================================
 
   ;; Encode zero TF-change flags matching `tf_decode` bit-for-bit.
   (def- tf-enc-loop ((i i64) (end i64) (is-tr bool) (budget i64) (logp i64) (enc rc/EcEnc)) -> rc/EcEnc
@@ -387,12 +381,9 @@
               (cc/alloc-post-skip eb logn cap start cb end ch lm 0 intens tot5 psum1 bits1)
               (values cb intens bal pulses ebits fprio e3)))))))
 
-  ;; ===========================================================================
   ;; PVQ Search, Algebraic Encoding, Theta Split & Stereo Encoding
-  ;; ===========================================================================
 
-  ;; Read-only inner scan finding best `j2 = 2*j in [0..n2)` maximizing `(xy + ax[j2])^2 / (yy + ax[j2+1])` on interleaved
-  ;; `[a0, d0, a1, d1, ...]` (1 cache stream, high-offset-first collapses 2->1 bounds check, 0-ULP bit-exact!).
+  ;; Read-only inner scan finding best `j2 = 2*j in [0..n2)` maximizing `(xy + ax[j2])^2 / (yy + ax[j2+1])` on interleaved `[a0, d0, a1, d1, ...]` (1 cache stream, high-offset-first collapses 2->1 bounds check, 0-ULP bit-exact!).
   (def- pvq-find-best ((ax &f64-vec) (j2 i64) (n2 i64) (xy f64) (yy f64)
                        (best-j2 i64) (best-num f64) (best-den f64)) -> i64
     (if (fx>= j2 n2)
@@ -751,8 +742,7 @@
           (let ((r (f64/ (spread-band-ratio x 0 j0 j1 0.0) (f64sqrt (f64 bn)))))
             (choose-spread (fx+ i 1) end m eb be x (f64+ sum-r (f64* r amp)) (f64+ wt amp)))))))
 
-  ;; Encode one CELT frame onto an existing `EcEnc` (`start = 0` CELT-only, `start = 17` Hybrid).
-  ;; Fails closed without mutating state or encoder on out-of-range `lm`, `nb-bytes`, `start`/`end`, or short `pcm`.
+  ;; Encode one CELT frame onto an existing `EcEnc` (`start = 0` CELT-only, `start = 17` Hybrid). Fails closed without mutating state or encoder on out-of-range `lm`, `nb-bytes`, `start`/`end`, or short `pcm`.
   (def celt-encode-with-ec ((st CeltEncState) (pcm f64-vec) (lm i64) (nb-bytes i64)
                             (start i64) (end i64) (enc rc/EcEnc)) -> (values CeltEncState rc/EcEnc)
     (let ((ch (celtencstate-channels st)))
@@ -807,8 +797,7 @@
                             (values (make-celtencstate ch new-pm new-im obe3 (fx+ (celtencstate-frame-count st) 1) tbl)
                                     e13))))))))))))))
 
-  ;; Encode one standalone CELT frame (`start = 0`), returning `(values frame-bytes new-state)`.
-  ;; Fails closed with empty bytes on invalid `lm`, `nb-bytes`, `end`, or short `pcm`.
+  ;; Encode one standalone CELT frame (`start = 0`), returning `(values frame-bytes new-state)`. Fails closed with empty bytes on invalid `lm`, `nb-bytes`, `end`, or short `pcm`.
   (def celt-encode-frame ((st CeltEncState) (pcm f64-vec) (lm i64) (nb-bytes i64) (end i64))
     -> (values str CeltEncState)
     (if (or (not (valid-celt-enc-state? st))

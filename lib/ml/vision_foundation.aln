@@ -42,9 +42,7 @@
           vitf-e2e-text-search-bench! vitf-bicubic-interp!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal RPC and allocation helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Unwraps an (ok . v) pair or raises with module context.
   (def- ok! ((what str) (r (pair sym any))) -> any
@@ -93,9 +91,7 @@
         (if (fx> (car hs) 0) (l3/l3-call! sess (cat "FREE " (str (car hs)))) nil)
         (free-handles! sess (cdr hs)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Model Configuration & Weight Structs
-  ;; ---------------------------------------------------------------------------
 
   ;; Configuration for a CLIP Vision Transformer encoder.
   (struct ClipVisCfg
@@ -153,9 +149,7 @@
     (pos-f32 i64) (norm-w i64) (norm-b i64)
     (layers (list VitLayer)) (handles (list i64)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Checkpoint Loaders (CLIP Vision, CLIP Text, DINOv2-reg4)
-  ;; ---------------------------------------------------------------------------
 
   ;; Filters a handle list to strictly positive handles (for rt-epoch-pop keep lists).
   (def- pos-handles ((hs (list i64)) (acc (list i64))) -> (list i64)
@@ -353,9 +347,7 @@
         nil)
       out))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused Transformer Forward Emitter & CUDA Graph Runner
-  ;; ---------------------------------------------------------------------------
 
   ;; Reusable batched inference runner (eager + CUDA Graph capture/replay).
   (struct VitRunner
@@ -637,9 +629,7 @@
     (if (fx> (vitrunner-gid rn) 0) (ok! "cg free" (cg/cg-free! sess (vitrunner-gid rn))) nil)
     (free-handles! sess (vitrunner-handles rn)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1,000,000-Image GPU IVF-SQ8 Multimodal Text-to-Image Retrieval (W5-14 ANN)
-  ;; ---------------------------------------------------------------------------
 
   ;; GPU IVF-SQ8 1M-image index (1,000,000 x 1024-d SQ8 = ~1.03 GB VRAM).
   (struct VisIvfIndex

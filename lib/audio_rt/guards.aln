@@ -24,20 +24,17 @@
   ;; Precomputed metadata for user persistent (`KState`, non-`_sched`) and `KScratch` regions.
   (struct RegMeta (name str) (is-persist bool) (is-float bool) (count i64))
 
-  ;; Per-local tracking during statement walk: persistent regions the local depends on, whether it holds a guarded
-  ;; finite float value, and whether it may carry unguarded float bit patterns from `BitsFI`.
+  ;; Per-local tracking during statement walk: persistent regions the local depends on, whether it holds a guarded finite float value, and whether it may carry unguarded float bit patterns from `BitsFI`.
   (struct LocInfo (name str) (deps (list str)) (guarded bool) (raw-fbits bool))
 
-  ;; Per-scratch-region tracking within a step invocation: persistent regions stored into the scratch region and
-  ;; whether it may carry unguarded float bit patterns from `BitsFI`.
+  ;; Per-scratch-region tracking within a step invocation: persistent regions stored into the scratch region and whether it may carry unguarded float bit patterns from `BitsFI`.
   (struct ScratchInfo (name str) (deps (list str)) (raw-fbits bool))
 
   ;; Read-only step context shared across statement and expression walks.
   (struct Ctx (rmeta (list RegMeta)) (port-deps (list (list str))) (step-idx i64) (step-node str) (has-bitsif bool)
     (has-bitsfi bool) (nr i64))
 
-  ;; Result returned by walking a statement list: updated env, scratch deps, persistent raw-fbits set, edges,
-  ;; recorded writes `(region . guarded-p)`, `BitsIF` errors (reversed), and output-port dependencies.
+  ;; Result returned by walking a statement list: updated env, scratch deps, persistent raw-fbits set, edges, recorded writes `(region . guarded-p)`, `BitsIF` errors (reversed), and output-port dependencies.
   (struct Walk (env (list LocInfo)) (sdeps (list ScratchInfo)) (rpers (list str)) (edges (list Edge))
     (writes (list (pair str bool))) (errs (list str)) (out-deps (list (pair i64 (list str)))))
 
@@ -193,8 +190,7 @@
       ((ir/XSplat _ a) (finite-const-p a))
       (_ nil)))
 
-  ;; True when expression `e` is a guarded finite float value (section 5.3): `XGuard` with a finite reset,
-  ;; optionally followed by `FFlush` or `FPmax` with a finite floor, or a local holding such a value.
+  ;; True when expression `e` is a guarded finite float value (section 5.3): `XGuard` with a finite reset, optionally followed by `FFlush` or `FPmax` with a finite floor, or a local holding such a value.
   (def- guarded-expr-p ((env (list LocInfo)) (e ir/Expr)) -> bool
     (match e
       ((ir/XF32 b) (finite-f32-bits-p b))
@@ -221,8 +217,7 @@
       ((ir/IMask _ a) (iexpr-raw-fbits-p env a))
       ((ir/IClamp _ _ a) (iexpr-raw-fbits-p env a))))
 
-  ;; True when expression `e` may carry unguarded float bit patterns encoded via `BitsFI` (directly or through
-  ;; locals, scratch regions, persistent integer words, index expressions, selects, integer ops, or lane ops).
+  ;; True when expression `e` may carry unguarded float bit patterns encoded via `BitsFI` (directly or through locals, scratch regions, persistent integer words, index expressions, selects, integer ops, or lane ops).
   (def- expr-raw-fbits-p ((env (list LocInfo)) (sdeps (list ScratchInfo)) (rp (list str)) (e ir/Expr)) -> bool
     (match e
       ((ir/XCvt (ir/BitsFI) _ _ (ir/XFUn (ir/FCanon) _ inner)) (not (guarded-expr-p env inner)))
@@ -336,8 +331,7 @@
   ;; True when an index expression is the literal constant zero.
   (def- iconst0-p ((ix ir/IExpr)) -> bool (match ix ((ir/IConst c) (fx= c 0)) (_ nil)))
 
-  ;; True when an unconditional `SStore` to a region of `cnt` elements at `ix` inside constant-trip loops
-  ;; `for-loops` rewrites the entire region (exempt from partial-write self-edge).
+  ;; True when an unconditional `SStore` to a region of `cnt` elements at `ix` inside constant-trip loops `for-loops` rewrites the entire region (exempt from partial-write self-edge).
   (def- full-rewrite-p ((cnt i64) (ty ir/Ty) (ix ir/IExpr) (for-loops (list (pair str i64)))) -> bool
     (let ((w (ir/ty-lanes ty)))
       (match ix
@@ -356,8 +350,7 @@
   (def- subset-p ((xs (list str)) (ys (list str))) -> bool
     (or (null xs) (and (not (null (member (car xs) ys))) (subset-p (cdr xs) ys))))
 
-  ;; True when every entry in `out-env` is subsumed by the matching entry in `env-in` (so joining leaves `env-in`
-  ;; unchanged: `out.deps <= in.deps`, `in.guarded => out.guarded`, `out.raw-fbits => in.raw-fbits`).
+  ;; True when every entry in `out-env` is subsumed by the matching entry in `env-in` (so joining leaves `env-in` unchanged: `out.deps <= in.deps`, `in.guarded => out.guarded`, `out.raw-fbits => in.raw-fbits`).
   (def- env-subsumed-p ((out-env (list LocInfo)) (env-in (list LocInfo))) -> bool
     (cond ((and (null out-env) (null env-in)) t)
           ((or (null out-env) (null env-in)) nil)
@@ -577,8 +570,7 @@
             (cons (cat "unguarded write to cyclic float state '" rn "' (section 5.3)") acc)
             acc)))))
 
-  ;; Return every recurrence-guard and state-dependent BitsIF violation of `k` given step wire links (`wire-refs`,
-  ;; one list per step where each element is `nil` for a kernel input or `(step-idx . port)` for a frame step).
+  ;; Return every recurrence-guard and state-dependent BitsIF violation of `k` given step wire links (`wire-refs`, one list per step where each element is `nil` for a kernel input or `(step-idx . port)` for a frame step).
   (def guard-violations ((k ir/Kernel) (wire-refs (list (list (? (pair i64 i64)))))) -> (list str)
     (let* ((rs (ir/kernel-regions k))
            (sts (ir/kernel-steps k))

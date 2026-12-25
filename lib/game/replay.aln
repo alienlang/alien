@@ -185,9 +185,7 @@
   (def replay-total-ticks ((spans (vec RleSpan))) -> i64
     (if (fx> (len spans) (REPLAY-MAX-SPANS-DEFAULT)) -1 (total-ticks-loop spans 0 (len spans) 0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 6-Byte RLE Binary & Lowercase Hex Wire Codec (O(n) via !strbuf)
-  ;; ---------------------------------------------------------------------------
 
   ;; Append encoded 6-byte records for spans[i..n) into sb.
   (def- encode-bytes-loop ((spans (vec RleSpan)) (i i64) (n i64) (sb !strbuf)) -> (res/Result str ReplayErr)
@@ -287,16 +285,13 @@
            ((res/Err e) (res/Err e))
            ((res/Ok raw) (replay-decode-bytes raw)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Cross-ISA Deterministic 60-Bit State Hashing & 16-Hex Checksum
-  ;; ---------------------------------------------------------------------------
 
   ;; Mask a signed fixnum into an exact 60-bit non-negative unsigned lane [0, 2^60-1].
   (def- u60-mask ((x i64)) -> i64
     (fxand x 1152921504606846975))
 
-  ;; Fold bit 60 into alternating low bits before fx* wraps modulo 2^61. Otherwise a
-  ;; sign-only change to a seed, config, score or digest would vanish under the mask.
+  ;; Fold bit 60 into alternating low bits before fx* wraps modulo 2^61. Otherwise a sign-only change to a seed, config, score or digest would vanish under the mask.
   (def replay-mix-u60 ((acc i64) (v i64)) -> i64
     (let* ((x (fxxor acc v))
            (folded (if (fx< x 0) (fxxor x 384307168202282325) x))
@@ -339,9 +334,7 @@
         ((equal actual expected) (res/Ok t))
         (t (res/Err (ReplayHashMismatch expected actual))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Ghost Playback Cursor & Generic Deterministic Replay Verifier
-  ;; ---------------------------------------------------------------------------
 
   ;; Start at tick zero. Empty or invalid logs yield a finished cursor.
   (def ghost-cursor-new ((spans (vec RleSpan))) -> GhostCursor
