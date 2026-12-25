@@ -132,7 +132,7 @@
         t (let ((lc (bytes-ascii-downcase name))) (or (se? lc "accept-encoding") (se? lc "host") (se? lc "content-length")
               (se? lc "transfer-encoding") (se? lc "connection") (se? lc "keep-alive") (se? lc "te") (se? lc "trailer")
               (se? lc "upgrade") (se? lc "expect") (se? lc "via") (se? lc "max-forwards") (se? lc "idempotency-key")
-              (se? lc "forwarded") (se? lc "x-forwarded-for") (and (fx>= (len lc) 6) (se? (sub lc 0 6) "proxy-")))))))
+              (se? lc "forwarded") (se? lc "x-forwarded-for") (string-eq-at lc 0 "proxy-"))))))
   ;; Case-insensitively strip AlienNet Section 6.4 broker-owned headers from outgoing request pair-lists.
   (def- anet5-strip-hdr-pairs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str)) (if (null hs)
       (reverse acc) (let ((p (car hs))) (if (anet5-broker-owned-hdr-p (car p)) (anet5-strip-hdr-pairs (cdr hs) acc)
@@ -150,11 +150,11 @@
         (normalize-resp-hdrs hm (cdr ks) (put acc (bytes-ascii-downcase k) v)))))
   ;; Build request path including optional query string.
   (def- req-path-of ((su u/SafeUrl)) -> str (let ((p (u/safeurl-path su)) (q (u/safeurl-query su)))
-      (let ((p0 (if (= (len p) 0) "/" p))) (if (= (len q) 0) p0 (cat (cat p0 "?") q)))))
+      (let ((p0 (if (= (len p) 0) "/" p))) (if (= (len q) 0) p0 (cat p0 "?" q)))))
   ;; Format canonical Host header preserving non-default port.
   (def- host-hdr-of ((orig u/Origin)) -> str
     (let ((h (u/origin-host orig)) (s (u/origin-scheme orig)) (p (u/origin-port orig)))
-      (if (or (and (se? s "http") (= p 80)) (and (se? s "https") (= p 443))) h (cat (cat h ":") (str p)))))
+      (if (or (and (se? s "http") (= p 80)) (and (se? s "https") (= p 443))) h (cat h ":" (str p)))))
   ;; True for HTTP 301/302/303/307/308 redirect status codes.
   (def- is-redirect-status? ((st i64)) -> bool (or (= st 301) (= st 302) (= st 303) (= st 307) (= st 308)))
   ;; Canonical AlienBrowser live Accept header requesting .amlb binary first, then .aml text, then HTML fallback.

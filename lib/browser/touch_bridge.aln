@@ -43,16 +43,15 @@
   (struct LowerKidsRes (nodes (list tui/VNode)) (next-key i64) (rem i64))
   ;; Convert an AML Q4 ComputedStyle into an AlienTouch Style (preserving exact Q4 geometry & padding).
   (def- aml-style-to-touch ((cs ast/ComputedStyle)) -> tui/Style
-    (let* ((w (ast/computedstyle-w-q4 cs)) (h (ast/computedstyle-h-q4 cs))
-           (s1 (if (or (fx>= w 0) (fx>= h 0)) (tui/style-with-size (tui/default-style) w h) (tui/default-style)))
-           (s4 (tui/style-with-pad
-                 (tui/style-with-max
-                   (tui/style-with-min s1 (ast/computedstyle-min-w-q4 cs) (ast/computedstyle-min-h-q4 cs))
-                   (ast/computedstyle-max-w-q4 cs) (ast/computedstyle-max-h-q4 cs))
-                 (ast/computedstyle-pad-t-q4 cs) (ast/computedstyle-pad-r-q4 cs)
-                 (ast/computedstyle-pad-b-q4 cs) (ast/computedstyle-pad-l-q4 cs)))
+    (let* ((w (ast/computedstyle-w-q4 cs)) (h (ast/computedstyle-h-q4 cs)) (explicit (or (fx>= w 0) (fx>= h 0)))
            (g (ast/computedstyle-gap-q4 cs)))
-      (if (fx> g 0) (tui/style-with-gap s4 g) s4)))
+      ;; Set the geometry once, keeping the default flex, alignment and auto-size sentinels.
+      (tui/make-style (if explicit w -1) (if explicit h -1)
+        (ast/computedstyle-min-w-q4 cs) (ast/computedstyle-min-h-q4 cs)
+        (ast/computedstyle-max-w-q4 cs) (ast/computedstyle-max-h-q4 cs) 0 1 -1 (if (fx> g 0) g 0)
+        (ast/computedstyle-pad-t-q4 cs) (ast/computedstyle-pad-r-q4 cs)
+        (ast/computedstyle-pad-b-q4 cs) (ast/computedstyle-pad-l-q4 cs)
+        (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START) 255)))
   ;; Resolve dynamic text for NK-BIND-TEXT against AMLV1 VmState, or fall back to static text.
   (def- resolve-bind-text ((nd ast/AmlNode) (actn (? ast/AmlActn)) (vst (? vm/VmState))
                            (lims lim/BrowserLimits)) -> str
@@ -91,9 +90,7 @@
     (parent-acc (list tui/VNode)))
   ;; True when node kind `k` is a text/inline leaf tag that lowers to `v-text` when childless.
   (def- text-leaf-kind? ((k i64)) -> bool
-    (or (fx= k (ast/NK-TEXT)) (fx= k (ast/NK-P)) (fx= k (ast/NK-SPAN)) (fx= k (ast/NK-STRONG))
-        (fx= k (ast/NK-EM)) (fx= k (ast/NK-CODE)) (fx= k (ast/NK-PRE)) (fx= k (ast/NK-LINK))
-        (and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-H6)))))
+    (or (fx= k (ast/NK-TEXT)) (fx= k (ast/NK-LINK)) (and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-PRE)))))
   ;; Finalize one lowered container frame from its completed children list.
   (def- finish-lower-container ((fr LnFrame) (kids (list tui/VNode)) (nk i64) (rem i64)) -> LowerNodeRes
     (let ((k (lnframe-kind fr)) (key (lnframe-key fr)) (st (lnframe-st fr)))
@@ -117,7 +114,7 @@
       (if (null stk)
         (make-lowernoderes (car acc) next-key rem)
         (let* ((fr (car stk))
-               (r (finish-lower-container fr (reverse acc) next-key rem)))
+               (r (finish-lower-container fr (if (or (null acc) (null (cdr acc))) acc (reverse acc)) next-key rem)))
           (lower-iter (lnframe-rest fr) styles actn vst lims (lowernoderes-next-key r) (fx- depth 1)
             max-d (lowernoderes-rem r) (cons (lowernoderes-node r) (lnframe-parent-acc fr)) (cdr stk))))
       (let* ((nd (car xs)) (rst (cdr xs))

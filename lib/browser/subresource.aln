@@ -848,13 +848,20 @@
           (if (html-cap-ok? kind su cap-net cap-img)
             (html-admit kind raw su st ok bad)
             (cons st (cons ok (cons (cons raw "ERR_CAP_SUBRESOURCE: missing CAP_NET/CAP_IMG capability") bad)))))))))
+  ;; An identical descriptor immediately following an admission resolves to the same canonical URL.
+  ;; Skip only those duplicates: repeated failures must each appear in the blocked report.
+  (def- skip-admitted ((items (list (pair i64 str))) (kind i64) (raw str)) -> (list (pair i64 str))
+    (if (and (not (null items)) (fx= kind (car (car items))) (lim/lim-se? raw (cdr (car items))))
+      (skip-admitted (cdr items) kind raw) items))
   ;; Fold every extracted descriptor through `html-plan-one` and build the final SubReport.
   (def- html-plan-loop ((items (list (pair i64 str))) (base u/SafeUrl) (pol u/UrlPolicy) (cap-net bool) (cap-img bool)
                         (st HPlanSt) (ok (list SubPlan)) (bad (list (pair str str)))) -> SubReport
     (if (null items)
       (make-subreport (reverse ok) (reverse bad))
-      (let ((r (html-plan-one (car (car items)) (cdr (car items)) base pol cap-net cap-img st ok bad)))
-        (html-plan-loop (cdr items) base pol cap-net cap-img (car r) (car (cdr r)) (cdr (cdr r))))))
+      (let* ((kind (car (car items))) (raw (cdr (car items)))
+             (r (html-plan-one kind raw base pol cap-net cap-img st ok bad))
+             (rest (if (eq bad (cdr (cdr r))) (skip-admitted (cdr items) kind raw) (cdr items))))
+        (html-plan-loop rest base pol cap-net cap-img (car r) (car (cdr r)) (cdr (cdr r))))))
   ;; Plan stylesheet and image fetches from raw HTML loaded at `base-url`: resolves relative URLs, applies
   ;; SSRF/mixed-content policy and CAP_NET/CAP_IMG gating, deduplicates, and caps at 8 stylesheets / 24 images.
   (def subresource-plan-html ((base-url str) (raw-html str) (pol u/UrlPolicy) (cap-net bool) (cap-img bool)

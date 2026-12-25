@@ -503,7 +503,7 @@
         (match (canonical-origin target-origin)
           ((res/Err e) (res/Err e))
           ((res/Ok ctgt)
-           (match (canonical-origin page-origin)
+           (match (if (se? target-origin page-origin) (res/Ok ctgt) (canonical-origin page-origin))
              ((res/Err e) (res/Err e))
              ((res/Ok cpage)
               (let* ((eol (string-find raw "\r\n" 0))
@@ -549,9 +549,9 @@
            (cr (bytes-find-byte-in s i (if (fx< lf 0) end lf) 13)))
       (cond ((fx>= cr 0) cr) ((fx>= lf 0) lf) ((fx= end n) n) (t (sse-line-end s end n)))))
 
+  ;; Scan the nonempty, at-most-eight-byte retry field in place, using absolute offsets.
   (def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
     (cond
-      ((or (fx= n 0) (fx> n 8)) -1)
       ((fx>= i n) (if (fx<= acc (V18-SSE-MAX-RETRY-MS)) acc -1))
       (t
        (let ((b (byte s i)))
@@ -601,8 +601,8 @@
                 (if (fx> size 256)
                   (sse-lines-go s ni n eid ev dsb has-data ret t left acc)
                   (sse-lines-go s ni n (sub s v e) ev dsb has-data ret nil left acc)))
-               ((and (fx= flen 5) (string-eq-at s i "retry") (fx<= size 8))
-                (let ((rv (parse-uint (sub s v e) 0 size 0)))
+               ((and (fx= flen 5) (string-eq-at s i "retry") (fx> size 0) (fx<= size 8))
+                (let ((rv (parse-uint s v e 0)))
                   (sse-lines-go s ni n eid ev dsb has-data (if (fx>= rv 0) rv ret) nil left acc)))
                (t (sse-lines-go s ni n eid ev dsb has-data ret nil left acc)))))))))
 

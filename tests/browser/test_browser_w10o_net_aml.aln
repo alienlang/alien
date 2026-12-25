@@ -1,0 +1,99 @@
+;;; Browser wire, layout and rendering pins. Return the first failing group; zero means success.
+(import result :as res)
+(import browser.aml_parse :as ap)
+(import browser.touch_bridge :as touch)
+(import touch.ui :as ui)
+(import browser.glyph_atlas :as ga)
+(import browser.limits :as lim)
+(import browser.layout :as lay)
+(import browser.net_tab :as nt)
+(import browser.net_ws_sse :as ws)
+(import browser.sec_url :as url)
+(import browser.subresource :as subr)
+(import browser.web_canvas2d :as cv)
+(import browser.web_audio_dsp :as dsp)
+
+;; Force soft breaks, hard breaks and the 256-line cap with a narrow viewport.
+(def- wrap-lines ((s str) (w i64)) -> (list str)
+  (let* ((src (cat "(aml 1 (head (title \"T\") (caps none)) (view (page \"" s "\")))"))
+         (box (lay/layout-aml-doc (res/ok-val (ap/aml-parse src)) (lay/default-layout-env w 480))))
+    (lay/layoutbox-lines (car (lay/layoutbox-children box)))))
+
+;; Build the over-limit paragraph without relying on host string helpers.
+(def- double-text ((s str) (k i64)) -> str
+  (if (fx= k 0) s (double-text (cat s s) (fx- k 1))))
+
+;; Check actual wrapped lines as well as the limit, not only their total height.
+(def- wrap-ok? () -> bool
+  (and (equal (wrap-lines "ab cd ef" 32) (list "ab" "cd" "ef"))
+       (equal (wrap-lines "abcdefg" 32) (list "abc" "def" "g"))
+       (fx= (len (wrap-lines (double-text "x" 9) 10)) 256)))
+
+;; Touch lowering must preserve style sentinels and node keys on a single child.
+(def- touch-ok? () -> bool
+  (let* ((doc (res/ok-val (ap/aml-parse "(aml 1 (head (caps none)) (view (page (box :w 8px :gap 2px))))")))
+         (v (res/ok-val (touch/aml-doc-to-touch-vnode doc (lim/browser-default-limits))))
+         (child (car (ui/vnode-children v))) (st (ui/vnode-style child)))
+    (and (fx= (ui/vnode-key child) 2) (fx= (ui/style-w-q4 st) 128) (fx= (ui/style-h-q4 st) -1)
+         (fx= (ui/style-gap-q4 st) 32) (fx= (ui/style-flex-shrink st) 1))))
+
+;; Pin every byte of the emitted audio program.
+(def- crc ((s str)) -> i64 (crc32-ieee-str 0 s 0 (len s)))
+
+;; Exercise both explicit stack frame kinds and missing glyphs, including a wrapped pixel size.
+(def- layout-ok? () -> bool
+  (let* ((src "(aml 1 (head (title \"Title\") (caps none)) (view (page (hstack (p \"a\") (p \"b\")) (grid :cols 2 (p \"b\") (p \"a\")))))")
+         (d (res/ok-val (ap/aml-parse src))) (box (lay/layout-aml-doc d (lay/default-layout-env 640 480))))
+    (and (fx= (lay/layoutbox-content-h-q4 box) 682) (fx= (len (lay/layoutbox-children box)) 2)
+         (null (ga/glyph-atlas-lookup (ga/glyph-atlas-new) 1 16))
+         (null (ga/glyph-atlas-lookup (ga/glyph-atlas-new) 1 65552)))))
+
+;; High ticket bits and a nontrivial generation must round-trip independently of the payload.
+(def- ipc-ok? () -> bool
+  (let* ((raw (res/ok-val (nt/tab-encode-ipc-frame 4503599627370495 4294967295 2 1 4294967297 "abc")))
+         (fr (res/ok-val (nt/tab-decode-ipc-frame raw))))
+    (and (fx= (bytes-u32-at raw 4) 1048575) (fx= (nt/tabipcframe-ticket-id fr) 4503599627370495)
+         (fx= (nt/tabipcframe-tab-gen fr) 4294967297) (fx= (nt/tabipcframe-seq fr) 4294967295)
+         (equal (nt/tabipcframe-payload fr) "abc") (res/err-p (nt/tab-decode-ipc-frame (sub raw 0 26)))
+         (nt/tab-header-restricted-p "PrOxY-Test") (nt/tab-header-restricted-p "COOKIE")
+         (nt/tab-header-restricted-p "Authorization") (not (nt/tab-header-restricted-p "X-Request-Id")))))
+
+;; An empty, oversized or invalid retry field must leave the last accepted retry unchanged.
+(def- events-ok? () -> bool
+  (let ((evs (ws/v18-sse-parse-chunk "id: x\r\nretry: 1234\ndata: a\n\nretry:\nretry: 000000001\rretry: 1x\ndata: b\n\n")))
+    (and (fx= (len evs) 2) (fx= (ws/sseeventv18-retry-ms (car evs)) 1234)
+         (fx= (ws/sseeventv18-retry-ms (car (cdr evs))) 1234) (equal (ws/sseeventv18-id (car (cdr evs))) "x"))))
+
+;; Only successful duplicates disappear. A failed admission still records each blocked descriptor.
+(def- plan-ok? () -> bool
+  (let* ((s "<img src='/a'><img src='/a'><img src='/b'><img src='/b'>")
+         (p (subr/subresource-plan-html "https://app.example/" s (url/url-default-policy) t t 1 1)))
+    (and (fx= (len (subr/subreport-allowed p)) 1) (fx= (len (subr/subreport-blocked p)) 2))))
+
+;; The eight dyadic samples of (-8,0), (0,16), (8,0) after truncation.
+(def- lines ((c cv/CanvasStateV16) (x i64) (ys (list i64))) -> cv/CanvasStateV16
+  (if (null ys) c (lines (res/ok-val (cv/canvas2d-line-to c x (car ys))) (fx+ x 2) (cdr ys))))
+
+;; Compare the entire path and an odd-width span that ends in a single pixel.
+(def- canvas-ok? () -> bool
+  (let* ((c (res/ok-val (cv/canvas2d-new 1 1 5 3 "https://app.example" 1 0)))
+         (p (cv/canvas2d-move-to c -8 0)) (q (res/ok-val (cv/canvas2d-quad-to p 0 16 8 0)))
+         (f (res/ok-val (cv/canvas2d-fill-rect (cv/canvas2d-set-fill c 305419905) 0 -1 5 4 1))))
+    (and (equal q (lines p -6 (list 3 6 7 8 7 6 3 0))) (fx= (cv/canvasstatev16-raster-px f) 30)
+         (fx= (u8-vec-u32-at (cv/canvasstatev16-rgba f) 56) 2169910290)
+         (fx= (u8-vec-u32-at (cv/canvasstatev16-rgba c) 0) 0))))
+
+;; The sink is declared before two filters. The original emitted callback pins coefficient order and repeated fan-in.
+(def- audio-ok? () -> bool
+  (let* ((g (dsp/make-webaudiograph "mix" 48000 128 nil
+              (list (dsp/make-webaudionode 2 "sum" (dsp/WAGain 1.0) (list 0 1 0 1))
+                    (dsp/make-webaudionode 0 "a" (dsp/WABiquad "lowpass" 500.0 0.7 0.0) (list -1))
+                    (dsp/make-webaudionode 1 "b" (dsp/WAIir (list 0.5) (list 1.0 -0.2)) (list -1))) 2))
+         (sched (res/ok-val (dsp/web-audio-lower-graph g)))
+         (stages (res/ok-val (dsp/web-audio-compile-wasm sched nil))))
+    (and (fx= (len stages) 1) (fx= (crc (dsp/webaudiowasmstage-wasm-bytes (car stages))) 3201870237))))
+
+;; Same entry for native and compact Wasm32, without host imports.
+(def main () -> i64
+  (cond ((not (wrap-ok?)) 1) ((not (touch-ok?)) 2) ((not (layout-ok?)) 3) ((not (ipc-ok?)) 4)
+        ((not (events-ok?)) 5) ((not (plan-ok?)) 6) ((not (canvas-ok?)) 7) ((not (audio-ok?)) 8) (t 0)))
