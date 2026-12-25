@@ -1,0 +1,246 @@
+#!/usr/bin/env alien-run
+;;; Exact host records, not calls to the geometry functions under test. Launches can only use
+;;; kernels listed by the production registry for the same configuration. Every name, block,
+;;; shared memory size, grid and buffer slot below is written out independently.
+(import ml.cuda_dcn_tc_dyn :as y)
+(import str :as s)
+
+;; Entry name, block threads and dynamic shared memory bytes. The kernel ID is the 1-based position.
+(def- kernels () -> (list str)
+  (list "alien_dcn_tc_wide_fwd_bf16_nk_bf32 128 0" "alien_dcn_tc_dyn_fwd_bf16_nk_bf32 128 65536"
+        "alien_dcn_tc_wide_zero_db1 128 0" "alien_dcn_tc_dyn_bwd_prep8w_bf16_nodx0 256 0"
+        "alien_dcn_tc_wide_bwd_dw_bf16 128 73728" "alien_dcn_tc_wide_bwd_dw_red_bf16 128 0"
+        "alien_dcn_tc_wide_zero_db4 128 0" "alien_dcn_tc_wide_bwd_dw4_bf16 128 73728"
+        "alien_dcn_tc_wide_bwd_dw_red4_bf16 128 0" "alien_dcn_tc_wide_bwd_dx_prep_bf16_kn 128 0"
+        "alien_dcn_tc_wide_bwd_dx_prep_bf16_kn_nog 128 0" "alien_dcn_tc_wide_fwd_train_bf16_nk_bf32 128 0"
+        "alien_dcn_tc_dyn_bwd_prep8w_bf16_set 256 0" "alien_dcn_tc_dyn_bwd_dx_bf16_kn_add2 128 65536"
+        "alien_dcn_tc_dyn_bwd_prep8w_bf16_acc 256 0" "alien_dcn_tc_dyn_bwd_dx_bf16_kn 128 65536"
+        "alien_dcn_tc_wide_fwd_bf16_kn_bbf16 128 0" "alien_dcn_tc_wide_bwd_dx_prep_bf16_nk 128 0"
+        "alien_dcn_tc_wide_bwd_dx_prep_bf16_nk_nog 128 0" "alien_dcn_tc_wide_fwd_train_bf16_kn_bbf16 128 0"
+        "alien_dcn_tc_dyn_bwd_dx_bf16_nk_add2 128 65536"))
+
+;; Serialize the live metadata. A PTX body that does not define its registered entry gets a marker.
+(def- registered ((ks (list y/DcnTcDynKSpec))) -> (list str)
+  (if (null ks) nil
+    (let* ((k (car ks)) (name (y/dcntcdynkspec-name k)))
+      (cons (cat name " " (str (y/dcntcdynkspec-block k)) " " (str (y/dcntcdynkspec-dyn-smem k))
+                 (if (s/contains (y/dcntcdynkspec-ptx k) (cat ".entry " name "(")) "" " no-entry"))
+            (registered (cdr ks))))))
+
+;; Expected registry rows for the listed kernel IDs.
+(def- rows ((ids (list i64))) -> (list str)
+  (if (null ids) nil (cons (nth (fx- (car ids) 1) (kernels)) (rows (cdr ids)))))
+
+;; Load only what production registered. An omitted kernel stays absent, as it would at run time.
+(def- loaded ((ks (list y/DcnTcDynKSpec)) (all (list str)) (id i64)) -> (map str i64)
+  (if (null all) (map)
+    (let* ((name (car (s/split-ws (car all)))) (rest (loaded ks (cdr all) (fx+ id 1))))
+      (if (registered-p ks name) (put rest name id) rest))))
+
+;; True when the production registry lists this entry.
+(def- registered-p ((ks (list y/DcnTcDynKSpec)) (name str)) -> bool
+  (and (not (null ks)) (or (equal (y/dcntcdynkspec-name (car ks)) name) (registered-p (cdr ks) name))))
+
+;; Bind x0, d_out and distinct weight and bias slots i2 through i17 for up to eight layers.
+(def- refs ((l i64)) -> (map str str)
+  (if (fx= l 0) (map "x0" "i0" "d_out" "i1")
+    (let ((i (fx- l 1)))
+      (put (put (refs i) (cat "w." (str i)) (cat "i" (str (fx+ 2 (fx* 2 i))))) (cat "b." (str i)) (cat "i" (str (fx+ 3 (fx* 2 i))))))))
+
+;; Report wrong metadata, an unregistered kernel, a wrong record and any other planner error separately.
+;; Expected records are evaluated before the call, so an error here comes from the live planner.
+(def- check ((label str) (c y/DcnTcDynCfg) (ids (list i64)) (ks (list y/DcnTcDynKSpec))
+             (compile (fn (y/DcnTcDynCfg (map str i64) (map str str)) y/DcnTcDynPlan)) (ops (list str)) (regs (list i64))) -> str !try
+  (let* ((reg (if (equal (registered ks) (rows ids)) "" (cat " " label "/registry")))
+         (r (xa-try (lambda () -> bool
+              (let ((p (compile c (loaded ks (kernels) 1) (refs 8))))
+                (and (equal (y/dcntcdynplan-lines p) ops) (equal (y/dcntcdynplan-out-regs p) regs)
+                     (fx= (y/dcntcdynplan-n-ops p) (len ops))))))))
+    (cat reg (cond ((equal r (vec 'ok t)) "") ((eq (at r 0) 'ok) (cat " " label "/plan"))
+                   ((s/contains (str (at r 1)) "missing kernel") (cat " " label "/kernel"))
+                   (t (cat " " label "/trap"))))))
+
+;; Parameter-only registry and compiler for one training configuration.
+(def- params ((label str) (c y/DcnTcDynCfg) (ids (list i64)) (ops (list str)) (regs (list i64))) -> str !try
+  (check label c ids (y/dcn-tc-dyn-kernels-params-only c) y/dcn-tc-dyn-plan-compile-params-only! ops regs))
+
+;; Compare the whole serialized operation, including buffer slots and trailing options.
+(def- launch ((id i64) (x i64) (y i64) (z i64) (threads i64) (argc i64) (args str)) -> str
+  (cat "KERNEL_LAUNCH " (str id) " " (str x) " " (str y) " " (str z) " " (str threads) " 1 1 0 " (str argc) " " args))
+
+;; Shape tokens include their separator so no extra slot can hide in the suffix.
+(def- u ((x i64)) -> str (cat " s:u32:" (str x)))
+
+;; Uninitialized allocation with an explicit element count.
+(def- alloc ((dt str) (n i64)) -> str (cat "ALLOC " dt " " (str n) " UNINIT"))
+
+;; Concatenate the records generated for indices i through n - 1.
+(def- each ((i i64) (n i64) (f (fn (i64) (list str)))) -> (list str)
+  (if (fx>= i n) nil (append (f i) (each (fx+ i 1) n f))))
+
+;; Four consecutive buffer operands: mode and type prefix, then slots selected by f.
+(def- four ((pre str) (i i64) (f (fn (i64) str))) -> str
+  (cat pre (f i) " " pre (f (fx+ i 1)) " " pre (f (fx+ i 2)) " " pre (f (fx+ i 3))))
+
+;; The first forward uses x0 in all three data positions.
+(def- fwd ((b i64) (d i64) (g i64)) -> str
+  (launch (if (fx> g 0) 1 2) (if (fx> g 0) g (fx- 0 g)) 1 1 128 9
+    (cat "r:bf16:i0 r:bf16:i2 r:f32:i3 r:bf16:i0 r:bf16:i0 w:bf16:r:0" (u b) (u d) (u d) (if (fx> g 0) "" " smem=65536"))))
+
+;; A single layer covers LT fallback, direct stores, and the two-launch reduction.
+(def- one ((b i64) (d i64) (g i64) (zero i64) (px i64) (py i64) (x i64) (split i64) (ws i64) (red i64)) -> str !try
+  (let* ((a (alloc "bf16" (fx* b d))) (lt (fx= x 0))
+         (ops (append (list a (fwd b d g) (alloc "f32" d) (launch 3 zero 1 1 128 2 (cat "w:f32:r:2" (u d))))
+                (if lt nil (list (alloc "f32" ws)))
+                (list a (launch 4 px py 1 256 6 (cat "r:bf16:i1 r:bf16:i0 w:bf16:r:" (if lt "4" "5") " w:f32:r:2" (u b) (u d))))
+                (if lt (list (cat "LT_GEMM none r:4 i0 none " (str d) " " (str d) " " (str b) " 1 0 bf16"))
+                  (list (alloc "bf16" (fx* d d)) (launch 5 x split 1 128 7 (cat "r:bf16:r:5 r:bf16:i0 w:bf16:r:7 w:f32:r:4" (u d) (u d) (u b) " smem=73728"))))
+                (if (fx> split 1) (list (launch 6 red 1 1 128 5 (cat "r:f32:r:4 w:bf16:r:7" (u d) (u d) (u split)))) nil))))
+    (params (cat (str b) "x" (str d)) (y/make-dcntcdyncfg b d 1 'bf16 t t 'f32)
+            (append (list (if (fx> g 0) 1 2) 4) (if lt nil (list 5)) (if (fx> split 1) (list 6) nil) (list 3))
+            ops (list 0 (if lt 6 7) 2))))
+
+;; Two layers share one scratch buffer and interleave dW with the fused backward launch.
+;; The kn layout transposes both dW operands, and its bias matches the matrix type.
+(def- two ((label str) (tb bool)) -> str !try
+  (let* ((a (alloc "bf16" 557056)) (db (alloc "f32" 512)) (dw (alloc "bf16" 262144)) (bias (if tb "f32" "bf16"))
+         (k (cat (u 512) (u 512) (u 1088) " smem=73728")) (r (cat (u 512) (u 512) (u 3))) (shape (cat (u 1088) (u 512) (u 512)))
+         (pair (lambda ((dy str) (x str)) -> str (if tb (cat "r:bf16:" dy " r:bf16:" x) (cat "r:bf16:" x " r:bf16:" dy))))
+         (ops (list a (launch (if tb 1 17) 68 1 1 128 9 (cat "r:bf16:i0 r:bf16:i2 r:" bias ":i3 r:bf16:i0 r:bf16:i0 w:bf16:r:0" shape))
+                a (launch (if tb 1 17) 68 1 1 128 9 (cat "r:bf16:r:0 r:bf16:i4 r:" bias ":i5 r:bf16:i0 r:bf16:r:0 w:bf16:r:2" shape))
+                db db (launch 3 1 1 1 128 2 (cat "w:f32:r:4" (u 512))) (launch 3 1 1 1 128 2 (cat "w:f32:r:5" (u 512)))
+                (alloc "f32" 786432) a (launch 4 2 16 1 256 6 (cat "r:bf16:i1 r:bf16:i0 w:bf16:r:9 w:f32:r:4" (u 1088) (u 512)))
+                dw (launch 5 32 3 1 128 7 (cat (pair "r:9" "r:0") " w:bf16:r:11 w:f32:r:8" k))
+                (launch 6 256 1 1 128 5 (cat "r:f32:r:8 w:bf16:r:11" r))
+                a (launch (if tb 11 19) 68 1 1 128 9 (cat "r:bf16:r:9 r:bf16:i4 r:bf16:i1 r:bf16:i0 w:bf16:r:14 w:f32:r:5" shape))
+                dw (launch 5 32 3 1 128 7 (cat (pair "r:14" "i0") " w:bf16:r:16 w:f32:r:8" k))
+                (launch 6 256 1 1 128 5 (cat "r:f32:r:8 w:bf16:r:16" r)))))
+    (params label (y/make-dcntcdyncfg 1088 512 2 'bf16 t tb (if tb 'f32 'bf16)) (list (if tb 1 17) (if tb 11 19) 4 5 6 3) ops (list 2 16 5 11 4))))
+
+;; Literal five-layer record. The four-layer group and remainder must not alias output or scratch.
+(def- five () -> str !try
+  (let* ((a "ALLOC bf16 524288 UNINIT") (db "ALLOC f32 512 UNINIT") (dw "ALLOC bf16 262144 UNINIT") (ws "ALLOC f32 786432 UNINIT")
+         (shape (cat (u 1024) (u 512) (u 512))) (k (cat (u 512) (u 512) (u 1024) " smem=73728")) (r (cat (u 512) (u 512) (u 3)))
+         (ops (list a (fwd 1024 512 64)
+                a (launch 1 64 1 1 128 9 (cat "r:bf16:r:0 r:bf16:i4 r:f32:i5 r:bf16:i0 r:bf16:r:0 w:bf16:r:2" shape))
+                a (launch 1 64 1 1 128 9 (cat "r:bf16:r:2 r:bf16:i6 r:f32:i7 r:bf16:i0 r:bf16:r:2 w:bf16:r:4" shape))
+                a (launch 1 64 1 1 128 9 (cat "r:bf16:r:4 r:bf16:i8 r:f32:i9 r:bf16:i0 r:bf16:r:4 w:bf16:r:6" shape))
+                a (launch 1 64 1 1 128 9 (cat "r:bf16:r:6 r:bf16:i10 r:f32:i11 r:bf16:i0 r:bf16:r:6 w:bf16:r:8" shape))
+                db db db db db (launch 7 1 1 1 128 5 (cat "w:f32:r:10 w:f32:r:11 w:f32:r:12 w:f32:r:13" (u 512)))
+                (launch 3 1 1 1 128 2 (cat "w:f32:r:14" (u 512))) a
+                (launch 4 2 16 1 256 6 (cat "r:bf16:i1 r:bf16:i0 w:bf16:r:17 w:f32:r:10" (u 1024) (u 512)))
+                a a (launch 10 64 1 1 128 10 (cat "r:bf16:r:17 r:bf16:i10 r:bf16:i1 r:bf16:i0 w:bf16:r:19 w:bf16:r:20 w:f32:r:11" shape))
+                a a (launch 10 64 1 1 128 10 (cat "r:bf16:r:20 r:bf16:i8 r:bf16:r:19 r:bf16:i0 w:bf16:r:22 w:bf16:r:23 w:f32:r:12" shape))
+                a a (launch 10 64 1 1 128 10 (cat "r:bf16:r:23 r:bf16:i6 r:bf16:r:22 r:bf16:i0 w:bf16:r:25 w:bf16:r:26 w:f32:r:13" shape))
+                a (launch 11 64 1 1 128 9 (cat "r:bf16:r:26 r:bf16:i4 r:bf16:r:25 r:bf16:i0 w:bf16:r:28 w:f32:r:14" shape))
+                dw dw dw dw dw ws ws ws ws ws
+                (launch 8 32 3 4 128 19 (cat "r:bf16:r:28 r:bf16:r:26 r:bf16:r:23 r:bf16:r:20 r:bf16:i0 r:bf16:r:0 r:bf16:r:2 r:bf16:r:4 "
+                                             "w:bf16:r:30 w:bf16:r:31 w:bf16:r:32 w:bf16:r:33 w:f32:r:35 w:f32:r:36 w:f32:r:37 w:f32:r:38" k))
+                (launch 9 256 4 1 128 11 (cat "r:f32:r:35 r:f32:r:36 r:f32:r:37 r:f32:r:38 w:bf16:r:30 w:bf16:r:31 w:bf16:r:32 w:bf16:r:33" r))
+                (launch 5 32 3 1 128 7 (cat "r:bf16:r:17 r:bf16:r:6 w:bf16:r:34 w:f32:r:39" k))
+                (launch 6 256 1 1 128 5 (cat "r:f32:r:39 w:bf16:r:34" r)))))
+    (params "1024x512x5" (y/make-dcntcdyncfg 1024 512 5 'bf16 t t 'f32) (list 1 10 11 4 8 5 9 6 7 3) ops (list 8 30 14 31 13 32 12 33 11 34 10))))
+
+;; Batched records with closed-form slots. Forward outputs are 2i, bias gradients follow from
+;; 2L in reverse layer order, and z and e start the backward chain and the dW outputs. Workspaces
+;; follow the dW outputs, one per layer. Layer i reads dy at (dy i) and its gradient at (gr i).
+(def- many ((label str) (b i64) (d i64) (l i64) (tb bool) (g i64) (zero i64) (px i64) (py i64) (x i64) (split i64) (ws i64) (red i64)) -> str !try
+  (let* ((m (fx/ l 4)) (rem (fxmod l 4)) (last (fx- l 1)) (z (fx+ (fx* 3 l) (fx+ m rem))) (e (fx+ z (fx- (fx* 3 l) 2)))
+         (dt "r:bf16:") (bias (if tb "f32" "bf16")) (a (alloc "bf16" (fx* b d))) (shape (cat (u b) (u d) (u d)))
+         (r (lambda ((i i64)) -> str (cat "r:" (str i)))) (w (lambda ((i i64)) -> str (cat "i" (str (fx+ 2 (fx* 2 i))))))
+         (xs (lambda ((i i64)) -> str (if (fx= i 0) "i0" (cat "r:" (str (fx* 2 (fx- i 1)))))))
+         (db (lambda ((i i64)) -> str (cat "r:" (str (fx+ (fx* 2 l) (fx- last i))))))
+         (dy (lambda ((i i64)) -> str
+               (cat "r:" (str (cond ((fx= i last) z) ((fx= i 0) (fx- e 2)) (t (fx+ z (fx+ 3 (fx* 3 (fx- (fx- l 2) i))))))))))
+         (gr (lambda ((i i64)) -> str (if (fx= i last) "i1" (cat "r:" (str (fx+ z (fx+ 2 (fx* 3 (fx- (fx- l 2) i)))))))))
+         (dws (lambda ((i i64)) -> str (cat "r:" (str (fx+ e i))))) (wss (lambda ((i i64)) -> str (cat "r:" (str (fx+ e (fx+ l i))))))
+         (k (cat (u d) (u d) (u b) " smem=73728")) (rs (cat (u d) (u d) (u split)))
+         (ops (append
+                (each 0 l (lambda ((i i64)) -> (list str)
+                  (list a (launch (if tb 1 17) g 1 1 128 9
+                            (cat dt (xs i) " " dt (w i) " r:" bias ":i" (str (fx+ 3 (fx* 2 i))) " r:bf16:i0 " dt (xs i) " w:bf16:" (r (fx* 2 i)) shape)))))
+                (each 0 l (lambda ((i i64)) -> (list str) (list (alloc "f32" d))))
+                (each 0 m (lambda ((i i64)) -> (list str) (list (launch 7 zero 1 1 128 5 (cat (four "w:f32:" (fx+ (fx* 2 l) (fx* 4 i)) r) (u d))))))
+                (each (fx* 4 m) l (lambda ((i i64)) -> (list str) (list (launch 3 zero 1 1 128 2 (cat "w:f32:" (r (fx+ (fx* 2 l) i)) (u d))))))
+                (list a (launch 4 px py 1 256 6 (cat "r:bf16:i1 r:bf16:i0 w:bf16:" (dy last) " w:f32:" (db last) (u b) (u d))))
+                (each 0 last (lambda ((j i64)) -> (list str)
+                  (let* ((i (fx- last j)) (n (fx- i 1)) (more (fx> i 1)))
+                    (append (if more (list a) nil)
+                      (list a (launch (cond (more (if tb 10 18)) (tb 11) (t 19)) g 1 1 128 (if more 10 9)
+                                (cat dt (dy i) " " dt (w i) " " dt (gr i) " r:bf16:i0 " (if more (cat "w:bf16:" (gr n) " ") "")
+                                     "w:bf16:" (dy n) " w:f32:" (db n) shape)))))))
+                (each 0 l (lambda ((i i64)) -> (list str) (list (alloc "bf16" (fx* d d)))))
+                (each 0 l (lambda ((i i64)) -> (list str) (list (alloc "f32" ws))))
+                (each 0 m (lambda ((q i64)) -> (list str)
+                  (let ((i (fx* 4 q)))
+                    (cons (launch 8 x split 4 128 19
+                            (cat (four dt i (if tb dy xs)) " " (four dt i (if tb xs dy)) " " (four "w:bf16:" i dws) " " (four "w:f32:" i wss) k))
+                      (if (fx= split 1) nil (list (launch 9 red 4 1 128 11 (cat (four "r:f32:" i wss) " " (four "w:bf16:" i dws) rs))))))))
+                (each (fx* 4 m) l (lambda ((i i64)) -> (list str)
+                  (cons (launch 5 x split 1 128 7 (cat dt (if tb (dy i) (xs i)) " " dt (if tb (xs i) (dy i)) " w:bf16:" (dws i) " w:f32:" (wss i) k))
+                    (if (fx= split 1) nil (list (launch 6 red 1 1 128 5 (cat "r:f32:" (wss i) " w:bf16:" (dws i) rs)))))))))
+         (ids (append (list (if tb 1 17) (if tb 10 18) (if tb 11 19) 4 8) (if (fx> rem 0) (list 5) nil)
+                      (if (fx> split 1) (list 9) nil) (if (and (fx> split 1) (fx> rem 0)) (list 6) nil) (list 7) (if (fx> rem 0) (list 3) nil))))
+    (params label (y/make-dcntcdyncfg b d l 'bf16 t tb (if tb 'f32 'bf16)) ids ops (cons (fx* 2 last) (outs 0 l e)))))
+
+;; Pair each dW slot with its layer's bias gradient slot, which was allocated in reverse order.
+(def- outs ((i i64) (l i64) (e i64)) -> (list i64)
+  (if (fx= i l) nil (cons (fx+ e i) (cons (fx+ (fx* 2 l) (fx- (fx- l 1) i)) (outs (fx+ i 1) l e)))))
+
+;; The default inference caller registers and launches only its forward kernel.
+(def- infer () -> str !try
+  (let ((c (y/make-dcntcdyncfg 1024 512 1 'bf16 nil t 'f32)))
+    (check "infer" c (list 1) (y/dcn-tc-dyn-kernels c) y/dcn-tc-dyn-plan-compile! (list "ALLOC bf16 524288 UNINIT" (fwd 1024 512 64)) (list 0))))
+
+;; Deterministic single-layer training over 1024 rows, including a partial prep X tile.
+(def- det1 ((label str) (d i64) (g i64) (px i64) (dx i64)) -> str !try
+  (let* ((c (y/make-dcntcdyncfg 1024 d 1 'bf16 t t 'f32)) (a (alloc "bf16" (fx* 1024 d))) (shape (cat (u 1024) (u d) (u d))))
+    (check label c (list 12 14 13) (y/dcn-tc-dyn-kernels-ex c t)
+      (lambda ((c y/DcnTcDynCfg) (k (map str i64)) (r (map str str))) -> y/DcnTcDynPlan (y/dcn-tc-dyn-plan-compile-ex! c k r t))
+      (list a a (launch 12 g 1 1 128 10 (cat "r:bf16:i0 r:bf16:i2 r:f32:i3 r:bf16:i0 r:bf16:i0 w:bf16:r:0 w:bf16:r:1" shape))
+            a a (cat "ALLOC f32 " (str d)) (launch 13 px 16 1 256 8 (cat "r:bf16:i1 r:bf16:i0 r:bf16:r:1 w:bf16:r:3 w:bf16:r:4 w:f32:r:5" (u 1024) (u d)))
+            (cat "LT_GEMM none r:3 i0 none " (str d) " " (str d) " 1024 1 0 bf16") a
+            (launch 14 dx 1 1 128 8 (cat "r:bf16:r:3 r:bf16:i2 r:bf16:i1 r:bf16:r:4 w:bf16:r:8" shape " smem=65536")))
+      (list 0 8 7 5))))
+
+;; Two auto-lowered layers use set then accumulating prep. The nk case launches a deterministic
+;; dX kernel. The default kn case uses LT_GEMM_ACC, which allocates its result in the same record.
+(def- auto2 ((label str) (tb bool)) -> str !try
+  (let* ((c (y/make-dcntcdyncfg 1088 544 2 'bf16 t tb (if tb 'f32 'bf16))) (a (alloc "bf16" 591872)) (shape (cat (u 1088) (u 544) (u 544)))
+         (bias (if tb "f32" "bf16")) (f (if tb 12 20)) (n (if tb 12 11)) (r (lambda ((i i64)) -> str (cat "r:" (str (fx+ n i)))))
+         (lt (lambda ((dy str) (x str)) -> str (cat "LT_GEMM none " (if tb dy x) " " (if tb x dy) " none 544 544 1088 1 0 bf16")))
+         (ops (append
+                (list a a (launch f 85 1 1 128 10 (cat "r:bf16:i0 r:bf16:i2 r:" bias ":i3 r:bf16:i0 r:bf16:i0 w:bf16:r:0 w:bf16:r:1" shape))
+                      a a (launch f 85 1 1 128 10 (cat "r:bf16:r:0 r:bf16:i4 r:" bias ":i5 r:bf16:i0 r:bf16:r:0 w:bf16:r:3 w:bf16:r:4" shape))
+                      a a "ALLOC f32 544" (launch 13 3 16 1 256 8 (cat "r:bf16:i1 r:bf16:i0 r:bf16:r:4 w:bf16:r:6 w:bf16:r:7 w:f32:r:8" (u 1088) (u 544)))
+                      (lt "r:6" "r:0"))
+                (if tb (list a (launch 16 45 1 1 128 7 (cat "r:bf16:r:6 r:bf16:i4 r:bf16:i1 w:bf16:r:11" shape " smem=65536")))
+                  (list "LT_GEMM_ACC none r:6 i4 none i1 1088 544 544 0 1 bf16"))
+                (list a "ALLOC f32 544"
+                      (launch 15 3 16 1 256 8 (cat "r:bf16:r:11 r:bf16:i0 r:bf16:r:1 w:bf16:" (r 1) " w:bf16:r:7 w:f32:" (r 2) (u 1088) (u 544)))
+                      (lt (r 1) "i0") a
+                      (launch (if tb 14 21) 45 1 1 128 8 (cat "r:bf16:" (r 1) " r:bf16:i2 r:bf16:r:11 r:bf16:r:7 w:bf16:" (r 5) shape " smem=65536"))))))
+    (check label c (if tb (list 12 16 14 13 15) (list 20 21 13 15)) (y/dcn-tc-dyn-kernels-ex c tb)
+      (lambda ((c y/DcnTcDynCfg) (k (map str i64)) (r (map str str))) -> y/DcnTcDynPlan
+        (if tb (y/dcn-tc-dyn-plan-compile-ex! c k r t) (y/dcn-tc-dyn-plan-compile! c k r)))
+      ops (list 3 (fx+ n 5) (fx+ n 4) (fx+ n 2) 10 8))))
+
+;; Independent boundary fixtures. Single rows give B D forward zero prepX prepY dW-X splits
+;; workspace reduction. Batched rows also give the layer count and layout.
+(def- results () -> (list str) !try
+  (list (one 257 136 -6 1 1 9 0 0 0 0) (one 257 160 10 1 1 9 0 0 0 0) (one 257 128 5 1 1 9 2 1 1 0)
+        (one 448 128 7 1 1 14 2 1 1 0) (one 449 128 8 1 1 15 2 2 32768 16) (one 1024 512 64 1 2 16 32 3 786432 256)
+        (one 2049 384 99 1 2 16 18 6 884736 144) (one 4289 128 68 1 1 16 2 16 262144 16) (one 14081 128 221 1 1 16 2 16 262144 16)
+        (one 4096 512 256 1 2 54 32 3 786432 256) (one 1793 1024 232 2 4 14 0 0 0 0) (one 4096 1024 -256 2 4 28 0 0 0 0)
+        (one 129 2048 48 4 8 3 0 0 0 0) (one 17 32760 -256 64 128 1 0 0 0 0)
+        (two "1088x512x2" t) (two "1088x512x2-kn" nil) (five)
+        (many "257x128x4" 257 128 4 t 5 1 1 9 2 1 1 0) (many "448x128x4" 448 128 4 t 7 1 1 14 2 1 1 0)
+        (many "449x128x4" 449 128 4 t 8 1 1 15 2 2 32768 16) (many "513x128x5" 513 128 5 t 9 1 1 16 2 2 32768 16)
+        (many "513x128x5-kn" 513 128 5 nil 9 1 1 16 2 2 32768 16) (many "1153x576x5" 1153 576 5 t 95 2 3 16 45 3 1105920 360)
+        (many "1024x512x6" 1024 512 6 t 64 1 2 16 32 3 786432 256) (many "1024x512x8" 1024 512 8 t 64 1 2 16 32 3 786432 256)
+        (infer) (det1 "1024x512-det" 512 64 2 32) (det1 "1024x544-det" 544 80 3 40) (auto2 "1088x544x2-det" t) (auto2 "1088x544x2-kn" nil)))
+
+;; List every failed fixture so the fault gate can require the exact set.
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((rs (results)) (bad (string-join rs "")))
+    (if (equal bad "") (progn (print (cat "[PASS] DCN wide: " (str (len rs)) " plans")) 0) (progn (print (cat "[MISMATCH]" bad)) 1))))
