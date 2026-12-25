@@ -319,9 +319,10 @@
     (let ((x (car ps)))
       (next-pos p (cdr ps) (if (and (fx> x p) (fx< x hi)) x hi)))))
 
-;; True when one OS arm segment of `rt_lib_stop_pool` contains each of the 4 `$x48` resets once.
+;; True when one OS arm segment of `rt_lib_stop_pool` contains each of the 5 `$x48` resets once.
 (def- arm-has-all-resets-p ((seg str)) -> bool
   (and (fx= (count-sub seg "($x48 (sym-addr \"rt_mon_freelist\") 0 0)") 1)
+       (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_hot\") 0 0)") 1)
        (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_fut_ring\") 0 0)") 1)
        (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_fut_head\") 0 0)") 1)
        (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_fut_tail\") 0 0)") 1)))

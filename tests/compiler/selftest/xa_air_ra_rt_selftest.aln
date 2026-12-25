@@ -978,13 +978,24 @@
          (not (xa-air-rt-st-log-has-p xs '(call "rt_w2p_pool_copy_one" 9000 5)))
          (xa-air-rt-st-log-has-p xs '(call "rt_w2p_pool_l0_retire" 1)))))
 
+;; True when the pool hot block sits on 128 B lines on every target: rt_w2p_pool_ensure_init_n places it at a multiple
+;; of 128 inside worker 1's page-aligned 2228224 B mapping, and publish (block at 16384) writes the
+;; generation and job into line 0 and the done word into its own line.
+(def- xa-air-rt-st-hot-block-ok-p (rmap syms pm arms)
+  (let* ((s (xa-air-rt-st-run-rt rmap "rt_w2p_pool_l0_publish" (put (put (map) 'job 9000) 'nw 1)
+              (put (put (put pm 8040 16384) 16400 6) 16768 3) syms (map) 40 arms))
+         (m (vec-ref s 1)))
+    (and (equal (fxand 2226176 127) 0) (<= (+ 2226176 1024) 2228224)
+         (>= (string-find (format-sexp (xa-air-rt-st-rt-body (xa-air-rt-st-get-rt rmap "rt_w2p_pool_ensure_init_n"))) "2226176" 0) 0)
+         (equal (get m 16400) 7) (equal (get m 16408) 9000) (equal (get m 16768) 0))))
+
 ;; Behavioral verification of map-cache epoch wraparound parity (Bug 1), JIT teardown epoch bumps (Bug 3),
 ;; future/deep-L0 pool growth + zero-worker fast path (Bug 4 / LOW-2), and idle nursery trim (Bug 5).
 (def- xa-air-rt-selftest-cache-pool-invariants (e13)
   (let* ((rm (xa-air-rt-st-index-routines (xa-air-rt-full-merged-forms-lazy) (map)))
          (tc 1048576) (bp 2097152) (mk 4064)
          (arms '(static linux portable))
-         (syms (put (put (put (put (put (map) "rt_pool_inited" 8000) "rt_pool_nworkers" 8008) "rt_pool_l0_lock" 8016)
+         (syms (put (put (put (put (put (map) "rt_pool_inited" 8000) "rt_pool_nworkers" 8008) "rt_pool_hot" 8040)
                          "rt_opt_sbworker" 8024) "rt_multicore_active" 8032))
          ;; Bug 1: execute `rt_w1d_map_cache_init` + `rt_w1d_map_get_id_sub_miss` at ep = 2^62-1, 2^62, 2^62-2.
          (run-ep (lambda (ep0)
@@ -1019,7 +1030,7 @@
          ;; skips grow_fut on zero-worker lazy path and calls it when nworkers > 0; `rt_w2p_pool_run_l0` tail-calls
          ;; `rt_w2p_pool_run_l0_opt` without deferral, which grows one extra worker on can_steal==0. The kind-5 runner
          ;; `rt_w2p_pool_run_copy` stays noguard (a trap after publish would strand workers) and always joins the copy.
-         (pm0 (put (put (put (map) 8000 (fxor (fxshl 7 8) 1)) 8008 1) 8016 0))
+         (pm0 (put (put (put (put (map) 8000 (fxor (fxshl 7 8) 1)) 8008 1) 8040 8016) 8016 0))
          (sgf1 (xa-air-rt-st-run-rt rm "rt_w2p_pool_grow_fut" (map) pm0 syms (put (map) 'non-main 0) 80 arms))
          (sgf2 (xa-air-rt-st-run-rt rm "rt_w2p_pool_grow_fut" (map) pm0 syms (put (map) 'non-main 2) 80 arms))
          (sgf3 (xa-air-rt-st-run-rt rm "rt_w2p_pool_grow_fut" (map) (put pm0 8016 1) syms (put (map) 'non-main 0) 80 arms))
@@ -1039,7 +1050,7 @@
                        (xa-air-rt-st-log-has-p (vec-ref sl0-a 4) '(call "rt_w2p_pool_grow" 5))
                        (xa-air-rt-st-log-has-p (vec-ref sl0-b 4) '(call "rt_w2p_pool_grow" 4))
                        (xa-air-rt-st-log-has-p (vec-ref sl0-w 4) '(tailcall "rt_w2p_pool_run_l0_opt" 9000 0))
-                       (xa-air-rt-st-l0-copy-ok-p rm (vec-ref sl0-c 4))))
+                       (xa-air-rt-st-l0-copy-ok-p rm (vec-ref sl0-c 4)) (xa-air-rt-st-hot-block-ok-p rm syms pm0 arms)))
          ;; Bug 5: `rt_w2p_pool_park_trim` calls `sys madvise ks nlen 4` up to mapping end (including soft-ended nurseries
          ;; after temporary lifts) when os==0 and skips on 64 KiB GC64K nursery.
          (tct1 (put (put (put (put (put (put (map) 'base tc) 'nursery-start 268435456) 'nursery-end 285212672)

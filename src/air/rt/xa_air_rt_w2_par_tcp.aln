@@ -708,7 +708,7 @@
   (load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))0))(ret))(progn(call-void\"rt_w2p_pool_lk\")(let-mv((wsz0 i64)(mfl0 i64))
   (call\"rt_w2p_pool_nursery_sz\")($x9(nw(load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))
   0)nid(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)gen0(shl(load-acq i64(i64->ptr
-  (sym-addr\"rt_pool_l0_gen\"))0)8)failed 0)(while(< nw tgt)($x8(blk
+  (+($x6(sym-addr\"rt_pool_hot\")0)16))0)8)failed 0)(while(< nw tgt)($x8(blk
   (call\"rt_w2p_pool_alloc_worker\"wsz0 mfl0 131072 nid))(if(== blk 0)(progn(set! failed 1)
   (break)))($x8(tc(+ blk 2097152)ns($x6 tc 16)wsz($x6 tc 32))($x9(tid 0)(impl(apple($x8(hout
   (ptr->i64(alloca 8))rc(call\"rt_pal_thread_spawn_tc_lib\"(sym-addr\"rt_pool_worker_entry\")

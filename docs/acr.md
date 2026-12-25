@@ -360,7 +360,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
   - **Range:** `0..1073741824`
   - **Default:** `67108864` (64 MiB at `<= 8` workers; `8 MiB * nw` up to `512 MiB` at `64..256` workers)
   - **Purpose:** Byte cap for the power-of-2 old-gen slab pool (`64K`/`128K`/`256K`/`512K`/`1M`/`2M`; `0` disables pooling; `--acr --lib` uses the 64 MiB default and drains on shutdown).
-  - **Trimming & warm budget:** Per-worker magazines cache up to two 64 KiB slabs plus one slab of each larger bucket (`128K`/`256K`/`512K`/`1M`/`2M`). Idle buckets trim to a 4 MiB warm floor after 250 ms unused (10 ms above the 256 KiB/worker warm budget, 1 MiB floor to 32 MiB ceiling, where `rt_acr_old_zero` drops freed pages via `MADV_DONTNEED` or zeroes manually); minor GCs cap promotion at `rt_acr_old_soft_end`.
+  - **Trimming & warm budget:** Per-worker magazines cache up to three 64 KiB slabs plus one slab of each larger bucket (`128K`/`256K`/`512K`/`1M`/`2M`). A bucket is idle once it serves no allocation for 250 ms (10 ms while the pool exceeds its warm budget of 256 KiB/worker, 1 MiB floor to 32 MiB ceiling). For idle buckets, a worker with no work trims its own magazine to one 64 KiB slab and zero larger slabs, even when the pool is below its warm floor, then trims the shared lists while the pool holds more than that floor (4 MiB, or 1 MiB when the cap is below 4 MiB). A cap `<= 1 MiB` or `ALIEN_ACR_POOL_CAP <= 16` keeps no warm floor and trims both without the idle delay. Above the warm budget, `rt_acr_old_zero` drops freed pages via `MADV_DONTNEED` where it can instead of zeroing them; minor GCs cap promotion at `rt_acr_old_soft_end`.
 - **`ALIEN_ACR_SIM_SEED`:**
   - **Range:** `0..2^60`
   - **Default:** `0` (off)
@@ -446,11 +446,12 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 
 - Slab actors start at `ALIEN_ACR_NURSERY_KB` (default 16 KiB). Under pressure, minor GC doubles the empty nursery.
 - When a medium allocation (`<= 128 KiB`) exceeds half the nursery on an unsandboxed green actor (modes `0`/`3`; Tier-1 sandboxes never grow external nurseries), `rt_alloc_slow` jumps to the smallest power-of-two `>= 2 * sz` within the active cap and `acr_nur_grown` budget.
-- Automatic growth scales up to 64 KiB for small-object churn and up to 256 KiB when medium requests,
+- Automatic growth scales up to 64 KiB for small-object churn (stepping 16 KiB base nurseries at `2x` allocated bytes while `<= 128` live actors, `4x` above `128` live actors or larger nurseries, and skipping in-slot `MADV_DONTNEED` only while base nursery `<= 16 KiB`, live actors `<= 128`, and `acr_pool_cap > 16`) and up to 256 KiB when medium requests,
   live-actor estimates (`4 MiB`), or `>= 1/6` promotion rates fit the `acr_nur_grown` budget (32 MiB, or 4
   MiB/worker from 8 workers up). An explicit `ALIEN_ACR_NURSERY_MAX` replaces this policy (honoring smaller
-  `--gc-size`, rounded to 16 KiB). Freed grown nurseries beyond per-worker magazines (two 32 KiB slabs plus
-  one per larger bucket) and a 1 MiB global warm floor drop their tail pages (`[p + pg, p + sz)`) via
+  `--gc-size`, rounded to 16 KiB). Freed grown nurseries beyond per-worker magazines (three 32 KiB and three
+  64 KiB slabs plus one per larger bucket, trimming idle worker magazines to one 32 KiB slab and zero larger
+  slabs after 250 ms) and a 2 MiB global warm floor drop their tail pages (`[p + pg, p + sz)`) via
   `MADV_DONTNEED` while keeping page 0 mapped for the freelist link.
 - Oversubscription-aware spin: on Linux, `rt_acr_ensure_sched` records `min(allowed, online)` CPUs from `/proc/thread-self/status` (`0` when unavailable). While awake workers (`nw - acr_w_asleep`) saturate all allowed CPUs, native main parks immediately on `futex` (and caps spin at 128 probes when `nw >= allowed` with sleeping workers to bound spin latency while workers wake), and idle workers skip post-run spinning whenever native main is awake or has pending mail.
 - Detaching `recv` parks keep grown nurseries warm while within budget and shrink back to slab size past budget so 10k..100k idle actors still compact. Actor exit releases any external nursery.

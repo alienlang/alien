@@ -286,14 +286,16 @@ i64->ptr tc)16 cns 24(+ cns nsz)32 nsz0 40 0 48 0 56 0 144 g0 152 g1 160 g2 168 
 "(routine\"rt_acr_nursery_grow\"(($x7 ns size want surv))i64($x8(tc(tc-load base)policy(load-acq i64(
 i64->ptr(sym-addr\"acr_nursery_max\"))0)cap(if(< policy 0)(- 0 policy)policy)base_size(load-acq i64(
 i64->ptr(sym-addr\"acr_nursery_bytes\"))0)sb(tc-load sandbox))($x14(or(!=($x6 tc 122904)0)(== ns 0)(u<
-size base_size)(u>= size cap)(and(== want 0)(u<(tc-load gc-bytes-alloc)(shl size 2)))(and(!= sb 0)(!= sb 3
-))(==($x6 tc 122896)0))0)($x8(need2(shl want 1)target(shl size 1))(while(and(u< target need2)(u< target
-cap))(set! target(shl target 1)))($x15(u> target cap)target cap)($x8(act($x6 tc 122888)stk(if(== act 0)0(
-$x6 act 40)))($x14(== stk 0)0)($x8(cns(+(+ stk($x6 act 48))3456)held(if(== ns cns)0 size)next(if(< policy
-0)(if(!= want 0)(call\"rt_acr_nursery_auto_want\"target held)(if(u> target 65536)(call
-\"rt_acr_nursery_auto\"target held surv size)target))target))($x14(u>= size next)0)($x9(mem(call
-\"rt_acr_nur_alloc\"next))($x14(or(<= mem 0)(u> mem -4096))0)(if(== ns cns)(call-void
-\"rt_acr_madvise_inward\"ns(+ ns size))(call-void\"rt_acr_nur_free\"ns size))(xadd i64(i64->ptr(sym-addr
+size base_size)(u>= size cap)(and(== want 0)(u<(tc-load gc-bytes-alloc)(if(and(== size 16384)(<=(load-acq
+i64(i64->ptr(sym-addr\"acr_live_actors\"))0)128))(shl size 1)(shl size 2))))(and(!= sb 0)(!= sb 3))(==(
+$x6 tc 122896)0))0)($x8(need2(shl want 1)target(shl size 1))(while(and(u< target need2)(u< target cap))(
+set! target(shl target 1)))($x15(u> target cap)target cap)($x8(act($x6 tc 122888)stk(if(== act 0)0($x6 act
+40)))($x14(== stk 0)0)($x8(cns(+(+ stk($x6 act 48))3456)held(if(== ns cns)0 size)next(if(< policy 0)(if(!=
+want 0)(call\"rt_acr_nursery_auto_want\"target held)(if(u> target 65536)(call\"rt_acr_nursery_auto\"target
+held surv size)target))target))($x14(u>= size next)0)($x9(mem(call\"rt_acr_nur_alloc\"next))($x14(or(<=
+mem 0)(u> mem -4096))0)(if(== ns cns)(if(or(u> size 16384)(>(load-acq i64(i64->ptr(sym-addr
+\"acr_live_actors\"))0)128)(<=(load-acq i64(i64->ptr(sym-addr\"acr_pool_cap\"))0)16))(call-void
+\"rt_acr_madvise_inward\"ns(+ ns size)))(call-void\"rt_acr_nur_free\"ns size))(xadd i64(i64->ptr(sym-addr
 \"acr_nur_grown\"))0(- next held))(tc-store nursery-start mem)(tc-store nursery-end(+ mem next))(tc-store
 nursery-size next)(ret mem)))))))(routine\"rt_acr_nursery_auto_want\"(($x7 target held))i64($x9(live(
 load-acq i64(i64->ptr(sym-addr\"acr_live_actors\"))0)grown(load-acq i64(i64->ptr(sym-addr\"acr_nur_grown\"
@@ -312,58 +314,63 @@ nursery-start cns)(tc-store nursery-end(+ cns base_size))(tc-store nursery-size 
 hl-set(+ cns base_size))))"))
 ;; Emit ACR old-gen slab pool idle trimmer and its per-bucket hysteresis; listed with the pool itself in
 ;; xa-acr-rt-core-routines. Global warm floor kept by idle old-gen pool trimming: 4 MiB normally, 1 MiB when 1 MiB <
-;; cap < 4 MiB, 0 under low slab pool cap (<= 16) or low old-gen pool cap (<= 1 MiB). Trim excess idle slabs from
-;; acr_old_pool_free down to rt_acr_old_keep_floor (4 MiB normally, 1 MiB when cap < 4 MiB, 0 under low cap), evicting
-;; largest buckets first while yielding to worker wakes, timers, or ready epoll events. Above a low cap a bucket is
-;; trimmed only once it has served no allocation for 250 ms
-;; (rt_acr_old_bkt_idle): the brief idle gaps of a busy server never unmap the slabs its next major GCs recycle,
-;; while slabs of a size nobody allocates any more still go even under load, so they never squat on the pool's warm
-;; budget. 1 when old-pool bucket b may be trimmed at CLOCK_MONOTONIC time now: its allocation count
-;; (acr_old_bkt_act[b], hits and misses) has not moved for 250 ms (10 ms while the pool is over its warm budget,
-;; rt_acr_old_warm_cap, so slabs of a size nobody allocates any more go early instead of pushing the hot buckets'
-;; frees cold), or the clock read failed. Otherwise restamp [count seen, now] for b and return 0. Racing workers store
-;; the same kind of stamp, so a lost update only delays a trim. Warm budget of the old-gen pool: 256 KiB per worker, 1
-;; MiB floor to 32 MiB ceiling (excess slabs use MADV_DONTNEED). Absolute CLOCK_MONOTONIC time the next deferred
-;; bucket trim becomes due (the oldest stamp of a bucket holding global slabs + 11 ms while over rt_acr_old_warm_cap
-;; or + 251 ms otherwise), or 0 when the pool trims immediately (keep floor 0), is within rt_acr_old_keep_floor, or
-;; has no stamped bucket; idle workers bound their sleep by it so an idle process still unmaps its excess slabs. A
-;; trim that yielded to work leaves a past due time: retry at most every 10 ms, never as a busy wake.
+;; cap < 4 MiB, 0 under low slab pool cap (<= 16) or low old-gen pool cap (<= 1 MiB). First trim worker w's own
+;; magazines to one 64 KiB slab and zero larger slabs (all of them under low cap), even while the pool is within its
+;; floor. Then trim excess slabs from acr_old_pool_free down to rt_acr_old_keep_floor, evicting largest buckets first.
+;; Both steps yield to worker wakes, timers, or ready epoll events. Above a low cap a bucket is trimmed only once it
+;; has served no allocation for 250 ms, or 10 ms over the warm budget (rt_acr_old_bkt_idle): the brief idle gaps of a
+;; busy server never unmap the slabs its next major GCs recycle, while slabs of a size nobody allocates any more still
+;; go even under load, so they never squat on the pool's warm budget. 1 when old-pool bucket b may be trimmed at
+;; CLOCK_MONOTONIC time now: its allocation count (acr_old_bkt_act[b], hits and misses) has not moved for 250 ms (10
+;; ms while the pool is over its warm budget, rt_acr_old_warm_cap, so slabs of a size nobody allocates any more go
+;; early instead of pushing the hot buckets' frees cold), or the clock read failed. Otherwise restamp [count seen,
+;; now] for b and return 0. Racing workers store the same kind of stamp, so a lost update only delays a trim. Warm
+;; budget of the old-gen pool: 256 KiB per worker, 1 MiB floor to 32 MiB ceiling (excess slabs use MADV_DONTNEED).
+;; Absolute CLOCK_MONOTONIC time the next deferred bucket trim becomes due: the oldest stamp of a bucket with excess
+;; slabs, + 11 ms while over rt_acr_old_warm_cap or + 251 ms otherwise. Excess means global slabs while the pool is
+;; above rt_acr_old_keep_floor, or more than one 64 KiB slab (any larger slab) in the calling worker's magazine. 0
+;; when the pool trims immediately (keep floor 0) or no stamped bucket has excess; idle workers bound their sleep by
+;; it so an idle process still unmaps its excess slabs. A trim that yielded to work leaves a past due time: retry at
+;; most every 10 ms, never as a busy wake.
 (def xa-acr-rt-old-pool-maint ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_old_keep_floor\"()->(i64)(attrs noguard)(let((pcap i64(load-acq i64(i64->ptr(sym-addr
 \"acr_pool_cap\"))0))(cap i64(call\"rt_acr_old_pool_cap\")))(ret(if(<= pcap 16)0(if(<= cap 1048576)0(if(<
 cap 4194304)1048576 4194304))))))(routine\"rt_acr_old_pool_trim_idle\"((w i64)(wseq_s i64)(dl i64)(epfd
 i64))->()(attrs noguard)(let*((keep_b i64(call\"rt_acr_old_keep_floor\"))(ba i64(sym-addr
-\"acr_old_pool_bytes\"))(lk i64(sym-addr\"acr_old_pool_lock\"))(now i64 0)(done i64 0))(if(and(!= keep_b 0
-)(<=(load-acq i64(i64->ptr ba)0)keep_b))(ret))($x15(!= keep_b 0)now(call\"rt_acr_now_ns\"))(if(and(!= w 0)
-(== keep_b 0))(let((b i64 0))(while(< b 6)(let((mslot i64(+($x6 w 48)(+ 127792(shl b 4))))(sz i64(shl
-65536 b)))(while(and(!=($x6 mslot 0)0)(==(call\"rt_acr_slab_reclaim_yield\"w wseq_s dl epfd)0))(let*((hd
-i64($x6 mslot 0))(nx i64($x6 hd 0)))($x45 mslot 0 nx)($x45 mslot 8(-($x6 mslot 8)1))(xadd i64(i64->ptr ba)
-0(- 0 sz))(sys-void munmap hd sz))))($x23 b 1))))(while(>(load-acq i64(i64->ptr ba)0)keep_b)(if(and(== w 0
-)(>= done 16))(ret))(if(and(!= w 0)(!=(call\"rt_acr_slab_reclaim_yield\"w wseq_s dl epfd)0))(ret))(let((b
-i64 5)(popped i64 0))(while(>= b 0)(let*((sz i64(shl 65536 b))(fp i64(+(sym-addr\"acr_old_pool_free\")(shl
-b 3)))(cp i64(+(sym-addr\"acr_old_pool_cnt\")(shl b 3)))(batch i64 0)(n i64 0))(if(and(!=(load-acq i64(
-i64->ptr fp)0)0)(or(== keep_b 0)(!=(call\"rt_acr_old_bkt_idle\"b now)0)))(progn(if(!=(xchg i64(i64->ptr lk
-)0 1)0)(call-void\"rt_spin_lock\"lk))(let((cur_b i64(load-acq i64(i64->ptr ba)0))(cur i64($x6 fp 0))(cnt
-i64($x6 cp 0)))(if(or(== w 0)(==(load-acq i64(i64->ptr w)32)wseq_s))(while(and(> cur_b keep_b)(!= cur 0)(<
-n 4))(let((nx i64($x6 cur 0)))($x45 cur 0 batch)(set! batch cur)(set! cur nx)($x24 cnt 1)($x24 cur_b sz)(
-$x23 n 1))))($x45 fp 0 cur)($x45 cp 0 cnt))($x48 lk 0 0)(if(> n 0)(progn(xadd i64(i64->ptr ba)0(- 0(* n sz
-)))($x23 done n)($x23 popped n)(while(!= batch 0)(let((nx i64($x6 batch 0)))(sys-void munmap batch sz)(
-set! batch nx))))))))($x24 b 1))(if(== popped 0)(ret))))))(routine\"rt_acr_old_bkt_idle\"((b i64)(now i64)
-)->(i64)(attrs noguard)(let*((o i64(shl b 3))(act i64(load-acq i64(i64->ptr(+(sym-addr\"acr_old_bkt_act\")
-o))0))(sp i64(+(sym-addr\"acr_old_bkt_seen\")o))(tp i64(+(sym-addr\"acr_old_bkt_ns\")o))(ts i64(load-acq
-i64(i64->ptr tp)0)))($x14(<= now 0)1)(if(or(== ts 0)(!= act(load-acq i64(i64->ptr sp)0)))(progn($x48 sp 0
-act)($x48 tp 0 now)(ret 0)))(ret(if(>=(- now ts)(if(u>(load-acq i64(i64->ptr(sym-addr
-\"acr_old_pool_bytes\"))0)(call\"rt_acr_old_warm_cap\"))10000000 250000000))1 0))))(routine
-\"rt_acr_old_warm_cap\"()->(i64)(attrs noguard)(let((nw i64(load-acq i64(i64->ptr(sym-addr\"acr_nworkers\"
-))0)))(ret(if(< nw 4)1048576(if(> nw 128)33554432(shl nw 18))))))(routine\"rt_acr_old_trim_due\"()->(i64)(
-attrs noguard)(let((keep_b i64(call\"rt_acr_old_keep_floor\"))(bytes i64(load-acq i64(i64->ptr(sym-addr
-\"acr_old_pool_bytes\"))0)))($x14(or(== keep_b 0)(<= bytes keep_b))0)(let((b i64 0)(ts i64 0))(while(< b 6
-)(let((bt i64(load-acq i64(i64->ptr(+(sym-addr\"acr_old_bkt_ns\")(shl b 3)))0)))($x15(and(!= bt 0)(!=(
-load-acq i64(i64->ptr(+(sym-addr\"acr_old_pool_cnt\")(shl b 3)))0)0)(or(== ts 0)(< bt ts)))ts bt))($x23 b
-1))($x14(== ts 0)0)(let((now i64(call\"rt_acr_now_ns\"))(due i64(+ ts(if(u> bytes(call
-\"rt_acr_old_warm_cap\"))11000000 251000000))))($x14(<= now 0)0)(ret(if(> due now)due(+ now 10000000))))))
-)"))
+\"acr_old_pool_bytes\"))(lk i64(sym-addr\"acr_old_pool_lock\"))(now i64 0)(done i64 0))($x11(and(!= keep_b
+0)(<=(load-acq i64(i64->ptr ba)0)keep_b))($x12 w($x9(has_m 0 bm 0)(while(< bm 6)($x15(>($x6(+($x6 w 48)(+
+127792(shl bm 4)))8)(if(== bm 0)1 0))has_m 1)($x23 bm 1))($x13 has_m(ret)))(ret)))($x15(!= keep_b 0)now(
+call\"rt_acr_now_ns\"))(if(and(!= w 0)(or(== keep_b 0)(!= now 0)))(let((b i64 0))(while(< b 6)(let((mslot
+i64(+($x6 w 48)(+ 127792(shl b 4))))(sz i64(shl 65536 b))(mkeep i64(if(or(== keep_b 0)(> b 0))0 1)))(if(
+and(>($x6 mslot 8)mkeep)(or(== keep_b 0)(!=(call\"rt_acr_old_bkt_idle\"b now)0)))(while(and(>($x6 mslot 8)
+mkeep)(!=($x6 mslot 0)0)(==(call\"rt_acr_slab_reclaim_yield\"w wseq_s dl epfd)0))(let*((hd i64($x6 mslot 0
+))(nx i64($x6 hd 0)))($x45 mslot 0 nx)($x45 mslot 8(-($x6 mslot 8)1))(xadd i64(i64->ptr ba)0(- 0 sz))(
+sys-void munmap hd sz)))))($x23 b 1))))(while(>(load-acq i64(i64->ptr ba)0)keep_b)(if(and(== w 0)(>= done
+16))(ret))(if(and(!= w 0)(!=(call\"rt_acr_slab_reclaim_yield\"w wseq_s dl epfd)0))(ret))(let((b i64 5)(
+popped i64 0))(while(>= b 0)(let*((sz i64(shl 65536 b))(fp i64(+(sym-addr\"acr_old_pool_free\")(shl b 3)))
+(cp i64(+(sym-addr\"acr_old_pool_cnt\")(shl b 3)))(batch i64 0)(n i64 0))(if(and(!=(load-acq i64(i64->ptr
+fp)0)0)(or(== keep_b 0)(!=(call\"rt_acr_old_bkt_idle\"b now)0)))(progn(if(!=(xchg i64(i64->ptr lk)0 1)0)(
+call-void\"rt_spin_lock\"lk))(let((cur_b i64(load-acq i64(i64->ptr ba)0))(cur i64($x6 fp 0))(cnt i64($x6
+cp 0)))(if(or(== w 0)(==(load-acq i64(i64->ptr w)32)wseq_s))(while(and(> cur_b keep_b)(!= cur 0)(< n 4))(
+let((nx i64($x6 cur 0)))($x45 cur 0 batch)(set! batch cur)(set! cur nx)($x24 cnt 1)($x24 cur_b sz)($x23 n
+1))))($x45 fp 0 cur)($x45 cp 0 cnt))($x48 lk 0 0)(if(> n 0)(progn(xadd i64(i64->ptr ba)0(- 0(* n sz)))(
+$x23 done n)($x23 popped n)(while(!= batch 0)(let((nx i64($x6 batch 0)))(sys-void munmap batch sz)(set!
+batch nx))))))))($x24 b 1))(if(== popped 0)(ret))))))(routine\"rt_acr_old_bkt_idle\"((b i64)(now i64))->(
+i64)(attrs noguard)(let*((o i64(shl b 3))(act i64(load-acq i64(i64->ptr(+(sym-addr\"acr_old_bkt_act\")o))0
+))(sp i64(+(sym-addr\"acr_old_bkt_seen\")o))(tp i64(+(sym-addr\"acr_old_bkt_ns\")o))(ts i64(load-acq i64(
+i64->ptr tp)0)))($x14(<= now 0)1)(if(or(== ts 0)(!= act(load-acq i64(i64->ptr sp)0)))(progn($x48 sp 0 act)
+($x48 tp 0 now)(ret 0)))(ret(if(>=(- now ts)(if(u>(load-acq i64(i64->ptr(sym-addr\"acr_old_pool_bytes\"))0
+)(call\"rt_acr_old_warm_cap\"))10000000 250000000))1 0))))(routine\"rt_acr_old_warm_cap\"()->(i64)(attrs
+noguard)(let((nw i64(load-acq i64(i64->ptr(sym-addr\"acr_nworkers\"))0)))(ret(if(< nw 4)1048576(if(> nw 128
+)33554432(shl nw 18))))))(routine\"rt_acr_old_trim_due\"()->(i64)(attrs noguard)(let((keep_b i64(call
+\"rt_acr_old_keep_floor\"))(bytes i64(load-acq i64(i64->ptr(sym-addr\"acr_old_pool_bytes\"))0)))($x14(==
+keep_b 0)0)(let((b i64 0)(ts i64 0))(while(< b 6)(let((bt i64(load-acq i64(i64->ptr(+(sym-addr
+\"acr_old_bkt_ns\")(shl b 3)))0))(ms i64(call\"rt_acr_mag_slot\"(+ 127792(shl b 4)))))($x15(and(!= bt 0)(
+or(== ts 0)(< bt ts))(or(and(> bytes keep_b)(!=(load-acq i64(i64->ptr(+(sym-addr\"acr_old_pool_cnt\")(shl
+b 3)))0)0))(and(!= ms 0)(>($x6 ms 8)(if(== b 0)1 0)))))ts bt))($x23 b 1))($x14(== ts 0)0)(let((now i64(
+call\"rt_acr_now_ns\"))(due i64(+ ts(if(u> bytes(call\"rt_acr_old_warm_cap\"))11000000 251000000))))($x14(
+<= now 0)0)(ret(if(> due now)due(+ now 10000000)))))))"))
 ;; Emit the no-TC shutdown drain of the old-gen slab pool (for --acr --lib 0-byte teardown). Drain every global bucket
 ;; of acr_old_pool_free on --acr --lib shutdown and reset all pool counters and trim stamps. No-TC. Mark pool disabled
 ;; (-1) after --lib shutdown so any late rt_acr_old_free unmaps directly until re-init.

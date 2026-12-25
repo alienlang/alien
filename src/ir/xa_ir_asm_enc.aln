@@ -2115,7 +2115,7 @@
 ;; initialized records, or members of a range traversed through start/end labels.
 (def- xa-rt-bss-buffer-p (lbl)
   (xa-set-has lbl
-    " rt_actor_buckets rt_pool_l0_done rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_leaf_gate rt_lib_pool_thr rt_slab_pool rt_otel_bss xa_qs_cells "))
+    " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_leaf_gate rt_lib_pool_thr rt_slab_pool rt_otel_bss xa_qs_cells "))
 ;; Recognize an optional alignment before the next object in either target's data IR.
 (def- xa-rt-bss-next-label-p (forms label-op)
   (let ((op (caar forms)))
@@ -2171,8 +2171,7 @@
          (bssend (fx+ bssbase bsssize))
          (rt-bss-size (cadr rt-split))
          (rt-bss-base (if (fx= rt-bss-size 0) bssend
-                        (fx+ bssend (if (not (null (assoc "rt_pool_l0_done" (cddr rt-split))))
-                                      (xa-align64-pad bssend) (xa-align16-pad bssend)))))
+                        (fx+ bssend (xa-align16-pad bssend))))
          (u-bss-size (cadr u-split))
          (u-bss-4k-p (and (fx> u-bss-size 0) (not (null (xa-lbl-get-val "xa_qs_st_0" tbl2)))))
          (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size)))

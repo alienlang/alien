@@ -170,17 +170,18 @@
 ;; Pick the extra population/cap case for the RSS fixture without altering the ordinary matrix.
 (def- rss-fixture-mode ((tier str)) -> str
   (cond ((equal tier "O2 explicit nursery") "wide")
+        ((equal tier "O2 base128 nursery") "base128")
         ((equal tier "O2 odd nursery") "odd")
         ((equal tier "O2 sparse nursery") "sparse")
         (t "")))
 
 ;; Pin slab geometry and distinguish absent, empty, malformed, and numeric nursery caps.
 (def- rss-fixture-env ((tier str) (mode str)) -> (list (pair str (? str)))
-  (list (cons "ALIEN_ACR_NURSERY_MAX" (cond ((equal mode "wide") "262144")
+  (list (cons "ALIEN_ACR_NURSERY_MAX" (cond ((or (equal mode "wide") (equal mode "base128")) "262144")
                                      ((equal tier "O2 empty nursery cap") "")
                                      ((equal tier "O2 malformed nursery cap") "auto")
                                      (t nil)))
-        (cons "ALIEN_ACR_NURSERY_KB" (if (equal mode "odd") "63" "16"))
+        (cons "ALIEN_ACR_NURSERY_KB" (cond ((equal mode "odd") "63") ((equal mode "base128") "128") (t "16")))
         (cons "ALIEN_ACR_TC_CACHE" "1024") (cons "ALIEN_ACR_SLAB" "1") (cons "ALIEN_ACR_GUARD_PAGES" "0")))
 
 ;; Run one compiled ACR fixture under a worker count (stress flags when budget1-p: every t03 cell and the W=4 cells
@@ -388,8 +389,8 @@
     ((equal name "t67_acr_msg_mag_uring_send")
      (list (cons "O2 uring send" 1) (cons "O2 uring send" 4) (cons "O2 uring pool=0" 4) (cons "O2 epoll" 4)))
     ((equal name "t_w14a_rss_scale")
-     (list (cons "O2 explicit nursery" 4) (cons "O2 odd nursery" 4) (cons "O2 sparse nursery" 4)
-           (cons "O2 empty nursery cap" 4) (cons "O2 malformed nursery cap" 4)))
+     (list (cons "O2 explicit nursery" 4) (cons "O2 base128 nursery" 4) (cons "O2 odd nursery" 4)
+           (cons "O2 sparse nursery" 4) (cons "O2 empty nursery cap" 4) (cons "O2 malformed nursery cap" 4)))
     ((equal name "t65_acr_oldgen_pool_inline_poll") (list (cons "O2 old-pool=0" 4) (cons "O2 old-pool=3M" 1)))
     ;; t68/t69: every recv park detaching its TC (grown nurseries must stay warm) or the medium strbuf nursery jump and
     ;; scan loop, under tc-cache=0, GC64K, and 8 workers.

@@ -12,6 +12,8 @@
 ;;;      in steady state (minor faults) and bounded resident growth
 ;;;   9. Deferred idle trim wake under 1 MiB < ALIEN_ACR_OLD_POOL_CAP < 4 MiB (3 MiB cap trims pooled 1 MiB slabs to
 ;;;      the 1 MiB floor during a single unbounded 600 ms idle wait with no intermediate wake)
+;;;  10. Idle worker magazine trim: one worker's 3-slab 64 KiB magazine drops to 1 slab after 250 ms idle although the
+;;;      pool stays within its global keep floor
 
 (import acr_test_helpers :as th)
 
@@ -658,7 +660,53 @@
     "--idle-trim-cap3m" "60" "idle-trim-cap3m")
   29)
 
-;; Run all nine phases (or a Phase 7 / Phase 9 child mode) and print the canonical PASS line.
+;; Actor for Phase 10: promote ~36 KiB into a 64 KiB old-gen slab, wait for 'go, then exit so the slab enters a magazine.
+(def- mag-trim-worker ((parent pid) (seed i64)) -> i64 !actors
+  (let ((live (build-live 9 4096 seed nil)))
+    (send parent (list 'ready 20000))
+    (recv-match ('go (if (fx> (verify-live live (fx+ seed 8) 4096 0) 0) 0 (fail "mag-trim bad live"))))))
+
+;; Spawn n monitored Phase 10 workers.
+(def- spawn-mag-trim ((parent pid) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx<= n 0)
+    acc
+    (let ((p (spawn mag-trim-worker (list parent (fx+ 500 n)))))
+      (monitor p)
+      (spawn-mag-trim parent (fx- n 1) (cons p acc)))))
+
+;; Idle in 500 ms waits (n at most) until anonymous rw-p VA falls 128 KiB below va0, and return the drop. More than one
+;; wait is only needed when a starved host wakes the worker so late that its due timer preempts the trim.
+(def- mag-idle-drop ((va0 i64) (n i64)) -> i64 (!fs-ro !actors)
+  (recv-match ((:after 500) 0))
+  (let ((drop (fx- va0 (anon-rwp-bytes))))
+    (if (or (fx>= drop 131072) (fx<= n 1)) drop (mag-idle-drop va0 (fx- n 1)))))
+
+;; Child mode --idle-trim-mag (ALIEN_ACR_WORKERS=1 ALIEN_ACR_NURSERY_MAX=0): 12 exits on the only worker fill its
+;; 3-slab 64 KiB magazine whatever the schedule, with the rest far below the 4 MiB global keep floor. Idling
+;; must then unmap two slabs (128 KiB anonymous VA) as rt_acr_old_pool_trim_idle leaves the magazine at one.
+(def- run-idle-trim-mag-mode () -> i64 (!io !fs-ro !actors)
+  (let* ((ws (spawn-mag-trim (self) 12 nil))
+         (_r (await-ready-cap3m 12)))
+    (send-all ws 'go)
+    (await-down-cap3m 12)
+    (let* ((_warm (anon-rwp-bytes))
+           (va0 (anon-rwp-bytes))
+           (drop (mag-idle-drop va0 4)))
+      (if (fx< drop 131072)
+        (fail (cat "idle-trim-mag failed to trim the idle 64 KiB worker magazine: va0="
+                   (str va0) " drop=" (str drop)))
+        (progn
+          (print (cat "PASS t65_acr_oldgen_pool_inline_poll idle-trim-mag va0=" (str va0) " drop=" (str drop)))
+          0)))))
+
+;; Phase 10: re-exec self under W=1, 64 MiB old-gen cap, and ALIEN_ACR_NURSERY_MAX=0 to verify idle magazine trimming.
+(def- phase10-idle-trim-mag () -> i64 (!io !fs-ro !exec)
+  (check-child "phase10 idle-trim-mag"
+    (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_OLD_POOL_CAP=67108864" "ALIEN_ACR_NURSERY_MAX=0")
+    "--idle-trim-mag" "60" "idle-trim-mag")
+  31)
+
+;; Run all ten phases (or a Phase 7 / Phase 9 / Phase 10 child mode) and print the canonical PASS line.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)
   (let ((args (cli-args)))
     (cond
@@ -666,6 +714,7 @@
       ((and (pairp args) (equal (car args) "--split-reattach")) (run-split-reattach-mode))
       ((and (pairp args) (equal (car args) "--cold-detach")) (run-cold-detach-mode))
       ((and (pairp args) (equal (car args) "--idle-trim-cap3m")) (run-idle-trim-cap3m-mode))
+      ((and (pairp args) (equal (car args) "--idle-trim-mag")) (run-idle-trim-mag-mode))
       (t
        (let* ((p1 (phase1-slab-buckets))
               (p2 (phase2-large-old-alloc))
@@ -675,9 +724,10 @@
               (p6 (phase6-inline-poll-fairness))
               (p7 (phase7-m2-detach-regress))
               (p8 (phase8-big-buckets))
-              (p9 (phase9-idle-trim-cap3m)))
+              (p9 (phase9-idle-trim-cap3m))
+              (p10 (phase10-idle-trim-mag)))
          (print (cat "PASS t65_acr_oldgen_pool_inline_poll p1=" (str p1)
                      " p2=" (str p2) " p3=" (str p3) " p4=" (str p4)
                      " p5=" (str p5) " p6=" (str p6) " p7=" (str p7)
-                     " p8=" (str p8) " p9=" (str p9)))
+                     " p8=" (str p8) " p9=" (str p9) " p10=" (str p10)))
          0)))))

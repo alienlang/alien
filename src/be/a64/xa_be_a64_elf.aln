@@ -2622,9 +2622,8 @@
          (data-sz0 (car dlay0))
          (bss-pad0 (xa-be-a64-align-pad data-sz0 8))
          (bss-end0 (fx+ (fx+ data-sz0 bss-pad0) bss-size))
-         (rt-bss-al (if (not (null (assoc "rt_pool_l0_done" rt-bss-labels))) 64 16))
          (rt-bss-off0 (if (fx= rt-bss-size 0) bss-end0
-                        (fx+ bss-end0 (xa-be-a64-align-pad (fx+ (cdr dseg0) bss-end0) rt-bss-al))))
+                        (fx+ bss-end0 (xa-be-a64-align-pad (fx+ (cdr dseg0) bss-end0) 16))))
          (dmemsz0 (fx+ rt-bss-off0 rt-bss-size))
          (dseg (xa-be-a64-data-seg-layout-pg code-end vbase dmemsz0))
          (data-off (car dseg))
@@ -2636,7 +2635,7 @@
          (bss-vaddr (fx+ (fx+ data-vaddr data-sz) bss-pad))
          (bss-end (fx+ (fx+ data-sz bss-pad) bss-size))
          (rt-bss-off (if (fx= rt-bss-size 0) bss-end
-                       (fx+ bss-end (xa-be-a64-align-pad (fx+ data-vaddr bss-end) rt-bss-al))))
+                       (fx+ bss-end (xa-be-a64-align-pad (fx+ data-vaddr bss-end) 16))))
          (dmemsz (fx+ rt-bss-off rt-bss-size))
          (tbl3 (xa-be-a64-bind-bss-labels rt-bss-labels (+ data-vaddr rt-bss-off)
                  (put tbl2 "xa_bss_base" (cons bss-vaddr nil))))

@@ -6,7 +6,8 @@
 ;;;       only a regular thread arms the inline fast path, which cannot see that word.
 ;;;   (b) Pool start with the address space used up raises a catchable error, never leaves
 ;;;       rt_pool_lock held, and the pool starts once memory is back.
-;;;   (c) Concurrent first use and growth of the pool from several actors.
+;;;   (c) Concurrent first use and growth of the pool from several actors. An actor that dies with a
+;;;       pmap of its own in flight never cancels a nested par-let that runs in another worker.
 ;;;   (d) A second node-listen fails and keeps the first listener and node id; a failed bind
 ;;;       can be retried. After 300 closed connections with unread messages (over the 255
 ;;;       static slots) none is lost, a fresh connection may still send a 16 MB first frame,
@@ -20,7 +21,8 @@
 ;;;       node-listen never sees a node id, and a frame sent before node-listen returns from a
 ;;;       good pthread_create is delivered. alien_lib_shutdown stops an accept thread whose
 ;;;       node-listen is still running in a spawned actor, and a connection reader that waits
-;;;       because 4096 unread one-byte frames already fill its 16 MiB cap.
+;;;       because 4096 unread one-byte frames already fill its 16 MiB cap, and it frees worker 1,
+;;;       whose mapping holds the shared pool words, only after every other worker has exited.
 ;;;   (f) AArch64 build and IR verification of the same runtime paths.
 ;;; (b) to (f) run at -O1, at -O2 and at -O2 with a 64 KiB nursery. Build flags given on the
 ;;; command line (for example -O1 --gc-size 65536) replace that matrix.
@@ -189,6 +191,52 @@
     (let ((out (run-ok (list "timeout" "60" bin "--call" "main") "pool start race")))
       (if (equal (first-line out) "360") (check-pool-race bin (fx- left 1))
         (error (cat "pool start race: " out))))))
+
+;; Actors die between a pmap task and its result while futures run nested par-lets. A task whose list
+;; fills the heap cap exactly makes the result vector collect with the task guard already down, so the
+;; error unwinds the actor through its live steal frame. cut finds that length: a task that only
+;; returns the list's length first fails one element later. The queue keeps workers in new nested
+;; jobs while the unwind waits for the L0 job; canceling one of those hangs its owner.
+(def- src-pmap-trap () -> str
+  (cat "(def- mk ((n i64) (acc (list i64))) -> (list i64)\n"
+       "  (if (fx<= n 0) acc (mk (fx- n 1) (cons n acc))))\n"
+       "(def- fill ((n i64) (keep bool)) -> i64 !actors\n"
+       "  (len (pmap (lambda ((i i64)) -> any\n"
+       "               (let ((l (mk (if (fx= i 0) n 1) nil))) (if keep l (len l)))) (list 0 1))))\n"
+       "(def- dies ((n i64) (keep bool)) -> bool !actors\n"
+       "  (progn (monitor (spawn fill (list n keep))) (eq (nth 2 (recv)) 'error)))\n"
+       "(def- cut ((lo i64) (hi i64)) -> i64 !actors\n"
+       "  (let ((m (fxshr (fx+ lo hi) 1)))\n"
+       "    (cond ((fx<= (fx- hi lo) 1) lo) ((dies m nil) (cut lo m)) (t (cut m hi)))))\n"
+       "(def- burn ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (burn (fx- n 1) (fx+ acc 1))))\n"
+       "(def- nest ((k i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (nest (fx- k 1) (fx+ acc (par-let ((a (burn 900 0)) (b (burn 700 0)) (c (burn 400 0)))\n"
+       "                               (fx+ a (fx+ b c)))))))\n"
+       "(def- queue ((n i64) (acc (list any))) -> (list any) !actors\n"
+       "  (if (fx<= n 0) acc (queue (fx- n 1) (cons (future (nest 60 0)) acc))))\n"
+       "(def- total ((fs (list any)) (acc i64)) -> i64 !actors\n"
+       "  (if (null fs) acc (total (cdr fs) (fx+ acc (force (car fs))))))\n"
+       "(def- rounds ((n i64) (top i64) (acc i64)) -> i64 !actors\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (let* ((fs (queue 100 nil)) (d (if (dies (fx- (fx+ top 1) (fxand n 3)) t) 1 0)))\n"
+       "      (rounds (fx- n 1) top (fx+ acc (fx+ d (total fs 0)))))))\n"
+       "(def main () -> i64 (!actors !io)\n"
+       "  (let ((c (cut 1000 200000)))\n"
+       "    (print (list (and (fx> c 1000) (fx< c 199999)) (rounds 40 c 0))) 0))\n"))
+
+;; Repeat the pmap trap race in fresh processes with a 64 KiB nursery under a 1 MiB heap cap.
+(def- check-pmap-trap ((bin str) (left i64)) -> i64 (!io !fs-ro !exec)
+  (cond
+    ((fx< (sh/nproc) 3)
+     (print "[SKIP] par_actor_lifecycle pmap trap race: fewer than 3 CPUs available") 0)
+    ((fx= left 0)
+     (print "PASS actor dying in pmap leaves nested par-lets alone (40 deaths, 10 processes)") 0)
+    (t (let ((out (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_MAX_HEAP=1048576"
+                                "timeout" "20" bin "--gc-size" "65536" "--call" "main")
+                          "pmap trap race")))
+         (if (equal (first-line out) "(t 480000040)") (check-pmap-trap bin (fx- left 1))
+           (error (cat "pmap trap race: " out)))))))
 
 ;;; (d) node-listen and connection slots.
 
@@ -416,6 +464,9 @@
        "(def- listen-actor ((port i64)) -> i64 (!net !actors !try) (node-up port))\n"
        "(def- spawn-listen ((port i64)) -> i64 (!net !actors !try)\n"
        "  (progn (spawn listen-actor (list port)) 1))\n"
+       "(def- pool-len () -> i64 !actors\n"
+       "  (length (pmap (lambda (x) (* x x)) (list 1 2 3 4 5 6 7 8))))\n"
+       "(export-c \"pool_len\" pool-len () -> i64)\n"
        "(export-c \"spawn_listen\" spawn-listen ((port i64)) -> i64)\n"
        "(export-c \"self_on\" self-on ((node i64) (lid i64)) -> i64)\n"
        "(export-c \"node_up\" node-up ((port i64)) -> i64)\n"
@@ -432,7 +483,8 @@
 
 ;; Minimal C-ABI caller, part 1: declarations and the detach/exit DOWN check.
 (def- src-host-a () -> str
-  (cat "#include <errno.h>\n#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
+  (cat "#define _GNU_SOURCE\n#include <dirent.h>\n#include <sys/wait.h>\n"
+       "#include <errno.h>\n#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
        "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
        "#include <sys/resource.h>\n#include <time.h>\n#include <unistd.h>\n"
        "extern int32_t alien_lib_init(void), alien_lib_thread_detach(void), "
@@ -441,7 +493,7 @@
        "extern int64_t spawn_oks(int64_t, int64_t), watch_ids(int64_t, int64_t), "
        "count_downs(int64_t, int64_t);\n"
        "extern int64_t self_on(int64_t, int64_t), node_up(int64_t), take_num(int64_t);\n"
-       "extern int64_t spawn_listen(int64_t);\n"
+       "extern int64_t spawn_listen(int64_t), pool_len(void);\n"
        "extern int64_t h_new(void), h_take(int64_t), h_put(int64_t), h_free(int64_t);\n"
        "static pthread_barrier_t up, go;\n"
        "static void *watched(void *exits) {  /* second lib thread: actor id 3 */\n"
@@ -563,7 +615,9 @@
 ;; Minimal C-ABI caller, part 5: shut down while a runtime thread is busy: an actor's node-listen
 ;; that has started its accept thread but not returned (stoplisten), or a connection reader that
 ;; cannot queue the 4097th frame (stopflood; rt_remote_pend counts the bytes queued so far). Both
-;; must succeed well before the 5 s limit of a stuck thread.
+;; must succeed well before the 5 s limit of a stuck thread. stoppool shuts down 60 processes with a
+;; pool that has just run, all threads on one CPU: a worker often leaves its spin or futex wait only
+;; after others were joined, and then still reads the hot words in worker 1's mapping.
 (def- src-host-e () -> str
   (cat "extern _Atomic long rt_remote_pend;\n"
        "static int timed_shutdown(void) {\n"
@@ -596,12 +650,35 @@
        "    spawn_listen(port++);\n"
        "    for (int j = 0; j < 200 && !held; j++) usleep(1000);\n  }\n"
        "  return held ? timed_shutdown() : 2;\n}\n"
+       "static int stop_child(void) {\n"
+       "  cpu_set_t one; struct dirent *e; DIR *d; int helpers = 0;\n"
+       "  if (alien_lib_init() != 0 || pool_len() != 8 || alien_lib_thread_detach() != 0) return 1;\n"
+       "  CPU_ZERO(&one); CPU_SET(sched_getcpu(), &one);\n"
+       "  if (!(d = opendir(\"/proc/self/task\"))) return 2;\n"
+       "  while ((e = readdir(d)))\n"
+       "    if (e->d_name[0] != '.') {\n"
+       "      if (sched_setaffinity(atoi(e->d_name), sizeof one, &one) != 0) return 4;\n"
+       "      helpers += atoi(e->d_name) != getpid();\n    }\n"
+       "  closedir(d);\n"
+       "  if (alien_lib_shutdown() != 0) return 3;\n"
+       "  return helpers >= 2 ? 0 : 77;  /* one worker cannot outlive another */\n}\n"
+       "static int stoppool(void) {\n"
+       "  int bad = 0, few = 0, st, last = 0;\n"
+       "  for (int i = 0; i < 60; i++) {\n"
+       "    pid_t p = fork();\n"
+       "    if (p == 0) _exit(stop_child());\n"
+       "    if (p < 0 || waitpid(p, &st, 0) != p) return 2;\n"
+       "    if (WIFEXITED(st) && WEXITSTATUS(st) == 77) few++;\n"
+       "    else if (st) { bad++; last = st; }\n  }\n"
+       "  if (bad) printf(\"%d of 60 shutdowns failed, last status %#x\\n\", bad, last);\n"
+       "  return bad ? 1 : few ? 77 : 0;\n}\n"
        "int main(int argc, char **argv) {\n"
        "  const char *m = argc > 1 ? argv[1] : \"\";\n"
        "  cli = argc > 2 ? argv[2] : \"\";\n"
        "  if (!strcmp(m, \"listenrace\")) return listenrace();\n"
        "  if (!strcmp(m, \"stoplisten\")) return stoplisten();\n"
        "  if (!strcmp(m, \"stopflood\")) return stopflood();\n"
+       "  if (!strcmp(m, \"stoppool\")) return stoppool();\n"
        "  return !strcmp(m, \"detach\") ? down(0) : !strcmp(m, \"exit\") ? down(&up)\n"
        "       : !strcmp(m, \"trim\") ? trim() : !strcmp(m, \"spawnfail\") ? spawnfail()\n"
        "       : !strcmp(m, \"downoom\") ? downoom() : 99;\n}\n"))
@@ -644,7 +721,9 @@
       (cond
         ((fx= rc 0) (print (cat "PASS --lib host thread: " (car modes))))
         ((and (fx= rc 77) (not (strict-no-skip-p)))
-         (print (cat "[SKIP] --lib host thread: " (car modes) ": needs a non-root user")))
+         (print (cat "[SKIP] --lib host thread: " (car modes)
+                     (if (equal (car modes) "stoppool") ": needs at least 2 pool workers"
+                       ": needs a non-root user"))))
         (t (error (cat "--lib host thread " (car modes) ": rc=" (str rc) " "
                        (nth 1 r) (nth 2 r)))))
       (run-host-modes exe cli (cdr modes)))))
@@ -676,7 +755,8 @@
         (build-lib alien flags td cc (list "-Wl,--wrap=pthread_create") (car tcs) (src-lib)
                    (cat (src-host-a) (src-host-b) (src-host-c) (src-host-d) (src-host-e)))
         (sh/path-join td "client")
-        (list "detach" "exit" "trim" "spawnfail" "downoom" "listenrace" "stoplisten" "stopflood"))
+        (list "detach" "exit" "trim" "spawnfail" "downoom" "listenrace" "stoplisten" "stopflood"
+              "stoppool"))
       (run-host-modes
         (build-lib alien flags td cc nil (car tcs) (src-retry-lib) (src-retry-host))
         ""
@@ -710,6 +790,7 @@
       (print (cat "== " (str fl)))
       (check-pool-oom (build-elf alien fl td "oom" (src-pool-oom)) 130000 400000 0)
       (check-pool-race (build-elf alien fl td "race" (src-pool-race)) 20)
+      (check-pmap-trap (build-elf alien fl td "pmap-trap" (src-pmap-trap)) 10)
       (check-listen alien fl td)
       (let ((lf (build-elf alien fl td "listenfail" (src-listen-fail))))
         (check-listen-nomem lf 130000 142000 0)
