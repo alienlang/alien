@@ -1908,7 +1908,7 @@
       (t
        (progn (print "[PASS] A/B parity ml-mobile-cpu-tiers: 0-ULP scalar == x86-64/AArch64/Wasm128 verified") "pass")))))
 
-;; Verify the audited `rt-bin` (`ext/ml/build/alien-ml-rt`) contains compiled SIMD kernels matching host CPU flags.
+;; Verify the audited `rt-bin` (`ext/ml/build/alien-ml-rt-native`) contains compiled SIMD kernels matching host CPU flags.
 ;; Returns `(res/Ok "skip-nm")` when optional `nm` is unavailable in `PATH`.
 (def- verify-ml-rt-compiled-tiers ((root str) (rt-bin str) (cpu-flags str)) -> (res/Result str str) (!fs-ro !exec)
   (let ((nm-bin (sh/which "nm")))

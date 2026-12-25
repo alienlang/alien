@@ -3083,7 +3083,12 @@ All major subsystem and formal-verification runners support parallel execution a
     library path, and an artifact that is not built is a `[SKIP]`), and
     `tools/scripts/check-pure-aln-gpu.aln --check` (Pure-Alien GPU PTX retirement freeze & anti-smuggling
     lint gate; standalone `make check-pure-aln-gpu`)
-  - **Parallelism & Tier Knobs:** `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'`
+  - **Parallelism & Tier Knobs:** `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'`,
+    `ML_TEST_SUITE=cpu` (`cpu_a` .. `cpu_e` runs one balanced fifth of the workers, while the default runs them all; any
+    other `run_ml_tests.aln` section name works too)
+  - **Runtime binaries:** builds `make ml-runtime` first (when a C compiler is present). Tests that need a daemon tuned
+    to the host get `ext/ml/build/alien-ml-rt-native` from `rt-build-daemon`, which leaves the packed
+    `ext/ml/build/alien-ml-rt` alone
 - **`make test-ml-mobile`:**
   - **Runner / Behavior:** `tests/ml_mobile/run_ml_mobile_tests.aln --full --jobs 4 SCRATCH_DIR`
     or `--suite manifest,pure,fmt,size --jobs 2` for a subset with private temporary directories.
