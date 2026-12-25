@@ -60,9 +60,12 @@
   ;; Doubling self-copy tiling an initial filled prefix across a 32 KiB u8-vec.
   (def- tile-32k ((buf !u8-vec) (done i64)) -> !u8-vec
     (if (fx>= done 32768) buf (tile-32k (u8-vec-copy buf done buf 0 done) (fxshl done 1))))
+  ;; Compute RFC 4648 ASCII byte for 6-bit Base64 index v (0..63), standard (url?=nil) or base64url (url?=t).
+  (def- b64-ch ((v i64) (url? bool)) -> i64
+    (cond ((fx< v 26) (fx+ v 65)) ((fx< v 52) (fx+ v 71)) ((fx< v 62) (fx- v 4)) ((fx= v 62) (if url? 45 43)) (t (if url? 95 47))))
   ;; Populate temporary row0 (offsets 0..255) with (v0 << 6) at valid c0 indices (invalid entries stay 0x8000).
-  (def- build-dec14-r0 ((a str) (v0 i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= v0 64) out (build-dec14-r0 a (fx+ v0 1) (u8-vec-set-u16 out (fxshl (byte a v0) 1) (fxshl v0 6)))))
+  (def- build-dec14-r0 ((url? bool) (v0 i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= v0 64) out (build-dec14-r0 url? (fx+ v0 1) (u8-vec-set-u16 out (fxshl (b64-ch v0 url?) 1) (fxshl v0 6)))))
   ;; Copy valid range [80..248) (21 u64 words covering ASCII 43..122) from row0 into row-off adding v1 in all 4 u16 lanes.
   (def- build-dec14-copy ((out !u8-vec) (row-off i64) (v1-rep i64) (k i64)) -> !u8-vec
     (if (fx>= k 240)
@@ -73,17 +76,17 @@
              ((out !u8-vec) (u8-vec-set-u64 out (fxor row-off (fx+ k 24)) (u64+ (u8-vec-u64-at out (fx+ k 24)) v1-rep))))
         (build-dec14-copy out row-off v1-rep (fx+ k 32)))))
   ;; Populate all 64 valid rows of a runtime 32 KiB 14-bit u16 decode LUT, then restore invalid row 0 from row 1.
-  (def- build-dec14-rows ((a str) (v1 i64) (out !u8-vec)) -> u8-vec
+  (def- build-dec14-rows ((url? bool) (v1 i64) (out !u8-vec)) -> u8-vec
     (if (fx>= v1 64)
       (u8-vec-copy out 0 out 256 256)
       (let ((v2 (fxor v1 (fxshl v1 16))))
-        (build-dec14-rows a (fx+ v1 1)
-          (build-dec14-copy out (fxshl (byte a v1) 8) (fxor v2 (fxshl v2 32)) 80)))))
+        (build-dec14-rows url? (fx+ v1 1)
+          (build-dec14-copy out (fxshl (b64-ch v1 url?) 8) (fxor v2 (fxshl v2 32)) 80)))))
   ;; Build an exact 32768-byte runtime 14-bit u16 decode LUT (bit 15 flags invalid ASCII pairs, zero static footprint).
-  (def- build-dec14 ((a str)) -> u8-vec
+  (def- build-dec14 ((url? bool)) -> u8-vec
     (let* ((bad4 (u64-or 2147516416 (u64-shl 2147516416 32)))
            ((b0 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-make 32768 0) 0 bad4) 8 bad4) 16 bad4) 24 bad4)))
-      (build-dec14-rows a 0 (build-dec14-r0 a 0 (tile-32k b0 32)))))
+      (build-dec14-rows url? 0 (build-dec14-r0 url? 0 (tile-32k b0 32)))))
   ;; Encode 6 input bytes into 8 Base64 bytes via one bytes-u64-at + u64-bswap and eight literal 64-byte alphabet lookups.
   (defmacro enc-step6-alpha (s a out i)
     `(let* ((__w (u64-bswap (bytes-u64-at ,s ,i)))
@@ -407,7 +410,7 @@
                ((fx< end 32) (decode-loop s tbl 0 end t (strbuf-new size)))
                ((not (valid-4? s tbl 0)) (res/Err "base64: invalid base64 character"))
                (t (let* ((lim (fxand end -32)) (want (fxshr (fx* lim 3) 2))
-                         ((out !strbuf) (if (fx>= end 65536) (dec14-fill32 s (cast (build-dec14 (std-alpha))) (strbuf-new size) 0 lim)
+                         ((out !strbuf) (if (fx>= end 65536) (dec14-fill32 s (cast (build-dec14 nil)) (strbuf-new size) 0 lim)
                                           (base64-dec-std-fill32 s (strbuf-new size) 0 lim))))
                     (if (fx< (strbuf-len out) want) (res/Err "base64: invalid base64 character") (decode-loop s tbl lim end t out))))))))))
   ;; Validate and decode Base64url (padded or unpadded) directly into one exact-sized strbuf (keeps std tables DCE-able).
@@ -423,7 +426,7 @@
                ((fx< end 32) (decode-loop s tbl 0 end pad (strbuf-new size)))
                ((not (valid-4? s tbl 0)) (res/Err "base64: invalid base64 character"))
                (t (let* ((lim (fxand end -32)) (want (fxshr (fx* lim 3) 2))
-                         ((out !strbuf) (if (fx>= end 65536) (dec14-fill32 s (cast (build-dec14 (url-alpha))) (strbuf-new size) 0 lim)
+                         ((out !strbuf) (if (fx>= end 65536) (dec14-fill32 s (cast (build-dec14 t)) (strbuf-new size) 0 lim)
                                           (base64-dec-url-fill32 s (strbuf-new size) 0 lim))))
                     (if (fx< (strbuf-len out) want) (res/Err "base64: invalid base64 character") (decode-loop s tbl lim end pad out))))))))))
   ;; Encode raw bytes as canonical padded RFC 4648 Section 4 Base64.
