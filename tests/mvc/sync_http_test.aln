@@ -1,0 +1,438 @@
+;;; Pure HTTP sync regression suite. Like the other MVC suites, main returns 42 on success.
+
+(import result :as res)
+(import json :as json)
+(import mvc.sync :as msync)
+(import web.types :as wt)
+(import mvc.sync_http :as sh)
+(import mvc_test_kit :only (rep))
+
+;; Minimal domain state for testing idempotent batch execution.
+(struct TestStore (balance i64) (levels (map str i64)))
+
+;; Credit adds value, level sets a monotonic maximum, and unknown kinds reject.
+(def- apply-test-op ((st TestStore) (op sh/SyncPushOp) (_seq i64)) -> (res/Result TestStore str)
+  (let ((k (sh/syncpushop-kind op)) (tgt (sh/syncpushop-target op)) (val (sh/syncpushop-value op)))
+    (cond
+      ((equal k "credit")
+       (res/Ok (make-teststore (fx+ (teststore-balance st) val) (teststore-levels st))))
+      ((equal k "level")
+       (let* ((cur (get-or (teststore-levels st) tgt 0))
+              (nxt (if (fx> val cur) val cur)))
+         (res/Ok (make-teststore (teststore-balance st) (put (teststore-levels st) tgt nxt)))))
+      (t (res/Err (cat "unsupported kind: " k))))))
+
+;; Extract raw body bytes from a WebResp.
+(def- resp-body-str ((r wt/WebResp)) -> str
+  (match (wt/webresp-body r) ((wt/RespBytes s) s) (_ "")))
+
+;; Test 1: Strict request validation (valid batch, bad JSON, invalid op_id, NUL rejection).
+(def- test-parse-push () -> bool
+  (let ((good "{\"device_id\":\"dev-1\",\"actor_id\":7,\"ops\":[{\"op_id\":\"op-alpha-001\",\"kind\":\"credit\",\"target\":\"wallet\",\"value\":100,\"payload\":\"\"}]}")
+        (bad-json "{broken")
+        (bad-id "{\"device_id\":\"dev-1\",\"actor_id\":7,\"ops\":[{\"op_id\":\"short\",\"kind\":\"credit\",\"target\":\"w\",\"value\":1,\"payload\":\"\"}]}")
+        (nul-json "{\"device_id\":\"dev-1\",\"actor_id\":7,\"ops\":[{\"op_id\":\"op-alpha-002\",\"kind\":\"credit\",\"target\":\"\\u0000\",\"value\":1,\"payload\":\"\"}]}"))
+    (and (match (sh/sync-http-parse-push good)
+           ((res/Ok req)
+            (and (equal (sh/syncpushreq-device-id req) "dev-1")
+                 (fx= (sh/syncpushreq-actor-id req) 7)
+                 (fx= (len (sh/syncpushreq-ops req)) 1)))
+           ((res/Err _) nil))
+         (match (sh/sync-http-parse-push bad-json)
+           ((res/Err e) (fx= (sh/sync-http-err-status e) 400))
+           ((res/Ok _) nil))
+         (match (sh/sync-http-parse-push bad-id)
+           ((res/Err e) (fx= (sh/sync-http-err-status e) 422))
+           ((res/Ok _) nil))
+         (res/err-p (sh/sync-http-parse-push nul-json)))))
+
+;; Test 2: Idempotent batch execution, intra-batch dedup, retry storm, and partial rejection.
+(def- test-idempotent-push () -> bool
+  (let* ((st0 (make-teststore 0 (map)))
+         (credit "{\"op_id\":\"op-batch-0001\",\"kind\":\"credit\",\"target\":\"coins\",\"value\":50}")
+         (body (cat "{\"device_id\":\"dev-2\",\"actor_id\":1,\"ops\":[" credit "," credit ","
+                    "{\"op_id\":\"op-batch-0002\",\"kind\":\"level\",\"target\":\"armor\",\"value\":3},"
+                    "{\"op_id\":\"op-batch-0003\",\"kind\":\"badop\"}]}"))
+         (r1 (sh/sync-http-handle-push body st0 (map) 10 apply-test-op (lambda ((_ TestStore)) -> str "")))
+         (o1 (car r1)))
+    (if (null o1)
+      nil
+      (let* ((st1 (sh/syncpushoutcome-state o1))
+             (seen1 (sh/syncpushoutcome-seen-ops o1))
+             (seq1 (sh/syncpushoutcome-server-seq o1))
+             ;; Both credit occurrences and the level update replay; the rejection is retried.
+             (r2 (sh/sync-http-handle-push body st1 seen1 seq1 apply-test-op (lambda ((_ TestStore)) -> str "")))
+             (o2 (car r2)))
+        (if (null o2)
+          nil
+          (let* ((st2 (sh/syncpushoutcome-state o2))
+                 (j1 (json/parse (resp-body-str (cdr r1)))))
+            (and (fx= (wt/webresp-status (cdr r1)) 200)
+                 (car j1)
+                 (fx= (teststore-balance st1) 50)
+                 (fx= (get-or (teststore-levels st1) "armor" 0) 3)
+                 (fx= (len (sh/syncpushoutcome-acked o1)) 2)
+                 (fx= (len (sh/syncpushoutcome-replayed o1)) 1)
+                 (fx= (len (sh/syncpushoutcome-rejected o1)) 1)
+                 (fx= seq1 12)
+                 (equal (sh/syncpushoutcome-acked o1) (list "op-batch-0001" "op-batch-0002"))
+                 (fx= (len (sh/syncpushoutcome-deltas o1)) 2)
+                 (fx= (len (sh/syncpushoutcome-deltas o2)) 0)
+                 (fx= (len (sh/syncpushoutcome-rejected o2)) 1)
+                 (fx= (teststore-balance st2) 50)
+                 (fx= (len (sh/syncpushoutcome-acked o2)) 0)
+                 (fx= (len (sh/syncpushoutcome-replayed o2)) 3)
+                 (fx= (sh/syncpushoutcome-server-seq o2) 12))))))))
+
+;; Test 3: Atomic push rolls back on any rejected op, and SYNC-MAX-SEQ ceiling rejects safely.
+(def- test-atomic-push () -> bool
+  (let ((body "{\"device_id\":\"dev-3\",\"actor_id\":1,\"ops\":[{\"op_id\":\"op-atom-0001\",\"kind\":\"credit\",\"target\":\"c\",\"value\":99,\"payload\":\"\"},{\"op_id\":\"op-atom-0002\",\"kind\":\"unknown\",\"target\":\"c\",\"value\":1,\"payload\":\"\"}]}")
+        (ceil-body "{\"device_id\":\"dev-3\",\"actor_id\":1,\"ops\":[{\"op_id\":\"op-ceil-0001\",\"kind\":\"credit\",\"target\":\"c\",\"value\":1,\"payload\":\"\"}]}"))
+    (match (sh/sync-http-parse-push body)
+      ((res/Err _) nil)
+      ((res/Ok req)
+       (match (sh/sync-http-parse-push ceil-body)
+         ((res/Err _) nil)
+         ((res/Ok creq)
+          (let ((cout (sh/sync-http-exec-push creq (make-teststore 0 (map)) (map) (msync/SYNC-MAX-SEQ) apply-test-op)))
+            (and (res/err-p (sh/sync-http-exec-push-atomic req (make-teststore 0 (map)) (map) 0 apply-test-op))
+                 (fx= (len (sh/syncpushoutcome-acked cout)) 0)
+                 (fx= (len (sh/syncpushoutcome-rejected cout)) 1)
+                 (fx= (sh/syncpushoutcome-server-seq cout) (msync/SYNC-MAX-SEQ))))))))))
+
+;; Test 4: GET /sync/pull query parsing, cursor slicing, pagination has_more, and WebResp JSON.
+(def- test-pull-pagination () -> bool
+  (let* ((d1 (pvec-push (pvec-empty) (sh/make-syncpulldelta 1 "op-pull-0001" "credit" "a" 10 "")))
+         (d2 (pvec-push d1 (sh/make-syncpulldelta 2 "op-pull-0002" "credit" "b" 20 "")))
+         (deltas (pvec-push d2 (sh/make-syncpulldelta 3 "op-pull-0003" "level" "c" 4 "")))
+         (w1 (sh/sync-http-handle-pull "actor_id=1&since_seq=1&limit=1" deltas 3 ""))
+         (w2 (sh/sync-http-handle-pull "actor_id=1&since_seq=2&limit=10" deltas 3 ",\"extra\":1"))
+         (wbad (sh/sync-http-handle-pull "since_seq=abc" deltas 3 ""))
+         (p1 (json/parse (resp-body-str w1)))
+         (p2 (json/parse (resp-body-str w2))))
+    (and (fx= (wt/webresp-status w1) 200)
+         (fx= (wt/webresp-status w2) 200)
+         (fx= (wt/webresp-status wbad) 400)
+         (car p1)
+         (car p2)
+         (fx= (len (get (cdr p1) "deltas")) 1)
+         (fx= (json/get-int (at (get (cdr p1) "deltas") 0) "seq" -1) 2)
+         (fx= (json/get-int (cdr p1) "next_seq" -1) 2)
+         (fx= (len (get (cdr p2) "deltas")) 1)
+         (fx= (json/get-int (at (get (cdr p2) "deltas") 0) "seq" -1) 3)
+         (json/get-bool (cdr p1) "has_more" nil)
+         (not (json/get-bool (cdr p2) "has_more" t))
+         (fx= (json/get-int (cdr p2) "extra" 0) 1))))
+
+;; Form a bounded batch fixture without a large literal.
+(def- batch-ops ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (bytes-concat acc)
+    (batch-ops (fx- n 1) (cons (cat "{\"op_id\":\"test-key\",\"kind\":\"credit\"}" (if (null acc) "" ",")) acc))))
+
+;; Check duplicate keys, container types, and the exact batch limit before running a reducer.
+(def- test-bounds () -> bool
+  (let ((prefix "{\"device_id\":\"ok\",\"actor_id\":1,\"ops\":"))
+    (and (res/err-p (sh/sync-http-parse-push (cat prefix "[],\"ops\":[]}")))
+         (res/err-p (sh/sync-http-parse-push (cat prefix "{}}")))
+         (res/err-p (sh/sync-http-parse-push (cat prefix "[1]}")))
+         (res/err-p (sh/sync-http-parse-push (cat prefix "[],\"actor_id\":2}")))
+         (match (sh/sync-http-parse-push (cat prefix "[" (batch-ops 64 nil) "]}"))
+           ((res/Ok req) (fx= (len (sh/syncpushreq-ops req)) 64))
+           ((res/Err _) nil))
+         (match (sh/sync-http-parse-push (cat prefix "[" (batch-ops 65 nil) "]}"))
+           ((res/Err e) (fx= (sh/sync-http-err-status e) 413))
+           ((res/Ok _) nil)))))
+
+;; Decimal overflow must not wrap to a valid cursor. Verify exact page contents and JSON escaping.
+(def- test-query () -> bool
+  (let* ((delta (sh/make-syncpulldelta 2 "test-key" "credit" "a" 3 "\""))
+         (resp (sh/sync-http-handle-pull "?since_seq=1&limit=500" (pvec-push (pvec-empty) delta) 2 "")))
+    (and (res/err-p (sh/sync-http-parse-pull-query "limit=0"))
+         (res/err-p (sh/sync-http-parse-pull-query "limit=501"))
+         (res/err-p (sh/sync-http-parse-pull-query "actor_id=-1"))
+         (res/err-p (sh/sync-http-parse-pull-query "since_seq=4503599627370496"))
+         (match (sh/sync-http-parse-pull-query "?actor_id=1&since_seq=4503599627370495")
+           ((res/Err _) nil)
+           ((res/Ok q) (and (fx= (sh/syncpullquery-actor-id q) 1)
+                            (fx= (sh/syncpullquery-since-seq q) (msync/SYNC-MAX-SEQ))
+                            (fx= (sh/syncpullquery-limit q) 100))))
+         (equal (resp-body-str resp)
+           (cat "{\"ok\":true,\"server_seq\":2,\"next_seq\":2,\"has_more\":false,\"deltas\":[{\"seq\":2,\"op_id\":\"test-key\","
+                "\"kind\":\"credit\",\"target\":\"a\",\"value\":3,\"payload\":\"\\\"\"}]}")))))
+
+;; Keep all wire values explicit, including intentionally ill-typed fragments.
+(def- push-body ((device str) (actor str) (kind str) (extra str)) -> str
+  (cat "{\"device_id\":\"" device "\",\"actor_id\":" actor ",\"ops\":[{\"op_id\":\"test-key\",\"kind\":\"" kind "\"" extra "}]}"))
+
+;; One reusable operation with optional fields omitted unless supplied.
+(def- credit-body ((extra str)) -> str (push-body "d" "0" "credit" extra))
+
+;; Return the wire status for a parser result without invoking a reducer.
+(def- parse-status ((body str)) -> i64
+  (match (sh/sync-http-parse-push body) ((res/Ok _) 200) ((res/Err e) (sh/sync-http-err-status e))))
+
+;; Root object contributes one level; delimiters inside strings must not change depth.
+(def- nested ((n i64)) -> str
+  (cat "{\"device_id\":\"d\",\"actor_id\":0,\"ops\":[],\"extra\":" (rep "[" n) "\"[\"" (rep "]" n) "}"))
+
+;; Guard the inclusive byte, depth and metadata boundaries independently of the library constants.
+(def- test-wire-bounds () -> bool
+  (let* ((body (credit-body "")) (full (cat body (rep " " (fx- 262144 (len body)))))
+         (p (rep "x" 65536)) (target (rep "x" 128)) (device (rep "d" 64)) (kind (rep "k" 32)))
+    (and (fx= (parse-status (nested 15)) 200) (fx= (parse-status (nested 16)) 400)
+         (fx= (parse-status full) 200) (fx= (parse-status (cat full " ")) 413)
+         (fx= (parse-status (credit-body (cat ",\"payload\":\"" p "\""))) 200)
+         (fx= (parse-status (credit-body (cat ",\"payload\":\"" p "x\""))) 413)
+         (fx= (parse-status (credit-body (cat ",\"payload\":\"" (rep "\\u0001" 42000) "\""))) 413)
+         (fx= (parse-status (push-body device "4503599627370495" kind (cat ",\"target\":\"" target "\""))) 200)
+         (fx= (parse-status (credit-body (cat ",\"target\":\"" target "x\""))) 422)
+         (fx= (parse-status (push-body "d" "0" "" "")) 422)
+         (fx= (parse-status (push-body "d" "0" (cat kind "k") "")) 422)
+         (fx= (parse-status (push-body "" "0" "k" "")) 422)
+         (fx= (parse-status (push-body "d d" "0" "k" "")) 422)
+         (fx= (parse-status (push-body (cat device "d") "0" "k" "")) 422)
+         (fx= (parse-status (push-body "d" "-1" "k" "")) 422)
+         (fx= (parse-status (push-body "d" "4503599627370496" "k" "")) 422)
+         (fx= (parse-status (push-body "d" "1.0" "k" "")) 422)
+         (fx= (parse-status (push-body "d" "\"0\"" "k" "")) 422))))
+
+;; A malformed operation must never reach the reducer, even if a caller ignores the outcome.
+(def- forbidden-apply ((_st TestStore) (_op sh/SyncPushOp) (_seq i64)) -> (res/Result TestStore str)
+  (error "invalid operation reached reducer"))
+
+;; Correcting an invalid request with the same ID must still apply once.
+(def- invalid-fields ((k str) (xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((bad (credit-body (cat ",\"" k "\":" (car xs)))) (st (make-teststore 0 (map))) (seen (map))
+           (extra (lambda ((_ TestStore)) -> str ""))
+           (r (sh/sync-http-handle-push bad st seen 7 forbidden-apply extra))
+           (ok (car (sh/sync-http-handle-push (credit-body ",\"value\":17") st seen 7 apply-test-op extra))))
+      (and (null (car r)) (fx= (wt/webresp-status (cdr r)) 422) (not (has seen "test-key"))
+           (not (null ok)) (equal (sh/syncpushoutcome-acked ok) (list "test-key"))
+           (fx= (sh/syncpushoutcome-server-seq ok) 8) (fx= (teststore-balance (sh/syncpushoutcome-state ok)) 17)
+           (invalid-fields k (cdr xs))))))
+
+;; Verify the actual numeric endpoints, not just acceptance of the body.
+(def- value-is ((extra str) (n i64)) -> bool
+  (match (sh/sync-http-parse-push (credit-body extra))
+    ((res/Err _) nil)
+    ((res/Ok req)
+     (let ((op (car (sh/syncpushreq-ops req))))
+       (and (equal (sh/syncpushop-target op) "") (equal (sh/syncpushop-payload op) "") (fx= (sh/syncpushop-value op) n))))))
+
+;; Only absence supplies defaults; explicit null, booleans, containers and inexact numbers fail.
+(def- test-optional () -> bool
+  (let ((bad (list "null" "true" "false" "[]" "{}")))
+    (and (value-is "" 0) (value-is ",\"value\":-1152921504606846976" -1152921504606846976)
+         (value-is ",\"value\":1152921504606846975" 1152921504606846975)
+         (invalid-fields "target" (cons "123" bad)) (invalid-fields "payload" (cons "123" bad))
+         (invalid-fields "value" (append bad (list "\"17\"" "1.5" "1.0" "1e2" "99999999999999999999"
+                                                   "1152921504606846976" "-1152921504606846977"))))))
+
+;; Every content field participates in identity. Delimiter-like strings cannot shift field boundaries.
+(def- test-conflicts () -> bool
+  (let* ((id "test-key") (original (sh/make-syncpushop id "credit" "a" 12 "3:4"))
+         (changed (sh/make-syncpushop id "credit" "a" 13 "3:4"))
+         (fresh (sh/make-syncpushop "next-key" "credit" "" 1 ""))
+         (req (sh/make-syncpushreq "d" 0 (list original changed original)))
+         (st (make-teststore 0 (map))) (empty (map))
+         (out (sh/sync-http-exec-push req st empty 6 apply-test-op))
+         (seen (sh/syncpushoutcome-seen-ops out)) (st1 (sh/syncpushoutcome-state out))
+         (other (sh/make-syncpushreq "d" 0
+                  (list changed (sh/make-syncpushop id "level" "a" 12 "3:4") (sh/make-syncpushop id "credit" "b" 12 "3:4")
+                        (sh/make-syncpushop id "credit" "a1" 2 "3:4") (sh/make-syncpushop id "credit" "a" 12 "4") original)))
+         (again (sh/sync-http-exec-push other st1 seen 7 forbidden-apply))
+         (mixed (sh/make-syncpushreq "d" 0 (list fresh changed)))
+         (atomic (sh/sync-http-exec-push-atomic mixed st1 seen 7 apply-test-op))
+         (retry (sh/sync-http-exec-push (sh/make-syncpushreq "d" 0 (list fresh original)) st1 seen 7 apply-test-op)))
+    (and (res/err-p (sh/sync-http-exec-push-atomic req st empty 6 apply-test-op))
+         (not (has empty id)) (fx= (teststore-balance st) 0)
+         (equal (sh/syncpushoutcome-acked out) (list id)) (equal (sh/syncpushoutcome-replayed out) (list id))
+         (fx= (len (sh/syncpushoutcome-rejected out)) 1) (fx= (sh/syncpushoutcome-server-seq out) 7)
+         (fx= (teststore-balance st1) 12) (fx= (len (sh/syncpushoutcome-rejected again)) 5)
+         (equal (sh/syncpushoutcome-replayed again) (list id)) (null (sh/syncpushoutcome-deltas again))
+         (fx= (sh/syncpushoutcome-server-seq again) 7) (equal seen (sh/syncpushoutcome-seen-ops again))
+         (match atomic ((res/Err e) (fx= (sh/sync-http-err-status e) 422)) ((res/Ok _) nil))
+         (not (has seen "next-key")) (equal (sh/syncpushoutcome-acked retry) (list "next-key"))
+         (equal (sh/syncpushoutcome-replayed retry) (list id)) (fx= (sh/syncpushoutcome-server-seq retry) 8)
+         (fx= (teststore-balance (sh/syncpushoutcome-state retry)) 13))))
+
+;; Exercise the public HTTP status, including bare fields at both ends of a query.
+(def- bad-queries ((qs (list str))) -> bool
+  (if (null qs) t
+    (and (fx= (wt/webresp-status (sh/sync-http-handle-pull (car qs) (pvec-empty) 0 "")) 400)
+         (bad-queries (cdr qs)))))
+
+;; Zero and default values count as present; unrelated keys are still ignored.
+(def- test-query-bounds () -> bool
+  (and (bad-queries (list "actor_id=7&actor_id=8" "since_seq=9&since_seq=0" "limit=1&limit=500"
+                          "?actor_id=0&actor_id=0" "since_seq=0&x&since_seq=0" "limit=100&limit=100"
+                          "actor_id" "since_seq" "limit" "x&limit" "actor_id&x" "since_seq=" (rep "x" 4097)))
+       (res/ok-p (sh/sync-http-parse-pull-query (cat "?" (rep "x" 4095))))))
+
+;; Ascending history with selectable stride, shared payload and distinct op IDs.
+(def- history ((n i64) (stride i64) (payload str) (ds (pvec sh/SyncPullDelta))) -> (pvec sh/SyncPullDelta)
+  (let ((i (fx+ (pvec-len ds) 1)))
+    (if (fx> i n) ds
+      (history n stride payload (pvec-push ds (sh/make-syncpulldelta (fx* stride i) (cat "history-" (str i)) "credit" "" i payload))))))
+
+;; Validate every encoded delta, not just the reported high-water mark.
+(def- (check-deltas a) ((xs (vec a)) (i i64) (start i64) (payload str)) -> bool
+  (if (fx= i (len xs)) t
+    (and (fx= (json/get-int (at xs i) "seq" -1) (fx+ start i))
+         (equal (json/get-str (at xs i) "payload" "") payload) (check-deltas xs (fx+ i 1) start payload))))
+
+;; Require bounded JSON, an exact contiguous range and a cursor the client can feed back verbatim.
+(def- check-page ((r wt/WebResp) (start i64) (end i64) (payload str)) -> bool
+  (let* ((body (resp-body-str r)) (j (json/parse body)) (obj (cdr j)) (xs (get obj "deltas")))
+    (and (fx= (wt/webresp-status r) 200) (fx<= (len body) 245760) (car j)
+         (fx= (json/get-int obj "server_seq" -1) 4) (fx= (json/get-int obj "next_seq" -1) end)
+         (equal (json/get-bool obj "has_more" (fx= end 4)) (fx< end 4))
+         (fx= (len xs) (fx+ 1 (fx- end start))) (check-deltas xs 0 start payload))))
+
+;; Return next_seq, or the negated error status. Any page that claims more data must have advanced.
+(def- page-cursor ((ds (pvec sh/SyncPullDelta)) (seq i64) (since i64) (lim i64) (extra i64)) -> i64
+  (match (sh/sync-http-slice-deltas ds seq (sh/make-syncpullquery 0 since lim) extra)
+    ((res/Err e) (fx- 0 (sh/sync-http-err-status e)))
+    ((res/Ok page)
+     (let ((next (sh/syncpullpage-next-seq page)))
+       (if (and (sh/syncpullpage-has-more page) (or (null (sh/syncpullpage-deltas page)) (fx<= next since))) -1 next)))))
+
+;; Flatten delta sequence numbers and IDs for exact order checks.
+(def- delta-ids ((ds (list sh/SyncPullDelta))) -> (list str)
+  (if (null ds) nil
+    (cons (cat (str (sh/syncpulldelta-seq (car ds))) ":" (sh/syncpulldelta-op-id (car ds))) (delta-ids (cdr ds)))))
+
+;; Three plain payloads fit, but two quote-heavy payloads do not. Include trusted extensions in the budget.
+(def- test-byte-pages () -> bool
+  (let* ((p (rep "x" 65536)) (ds (history 4 1 p (pvec-empty)))
+         (r1 (sh/sync-http-handle-pull "" ds 4 ""))
+         (cursor (json/get-int (cdr (json/parse (resp-body-str r1))) "next_seq" -1))
+         (r2 (sh/sync-http-handle-pull (cat "since_seq=" (str cursor)) ds 4 ""))
+         (escaped (rep "\"" 65536)) (ed (history 4 1 escaped (pvec-empty)))
+         (ext (cat ",\"padding\":\"" (rep "x" 50000) "\"")))
+    (and (check-page r1 1 3 p) (check-page r2 4 4 p)
+         (fx= (page-cursor ds 4 0 100 0) 3)
+         (check-page (sh/sync-http-handle-pull "" ed 4 "") 1 1 escaped)
+         (check-page (sh/sync-http-handle-pull "" ds 4 ext) 1 2 p)
+         (fx= (wt/webresp-status (sh/sync-http-handle-pull "" ds 4 (rep " " 245760))) 413))))
+
+;; Traverse sparse history one entry at a time, including the empty terminal page.
+(def- walk ((ds (pvec sh/SyncPullDelta)) (since i64) (end i64)) -> bool
+  (match (sh/sync-http-slice-deltas ds end (sh/make-syncpullquery 0 since 1) 0)
+    ((res/Err _) nil)
+    ((res/Ok page)
+     (let ((xs (sh/syncpullpage-deltas page)) (cursor (sh/syncpullpage-next-seq page)))
+       (if (fx= since end)
+         (and (null xs) (not (sh/syncpullpage-has-more page)) (fx= cursor since))
+         (and (fx= (len xs) 1) (fx= cursor (fx+ since 3)) (fx= (sh/syncpulldelta-seq (car xs)) cursor)
+              (equal (sh/syncpullpage-has-more page) (fx< cursor end)) (walk ds cursor end)))))))
+
+;; A stored 64 KiB control-byte payload expands sixfold. Neither API may report a page that cannot advance,
+;; whether that delta comes first or follows one that fits. Direct callers can also supply a bad limit.
+(def- test-unpageable () -> bool
+  (let* ((big (history 1 1 (rep (bytes-byte 1) 65536) (pvec-empty)))
+         (mixed (pvec-push (history 1 1 "" (pvec-empty)) (sh/make-syncpulldelta 2 "history-2" "credit" "" 2 (rep (bytes-byte 1) 65536)))))
+    (and (fx= (page-cursor big 1 0 100 0) -413) (fx= (page-cursor big 1 0 1 0) -413)
+         (fx= (wt/webresp-status (sh/sync-http-handle-pull "" big 1 "")) 413)
+         (fx= (page-cursor mixed 2 0 100 0) 1) (fx= (page-cursor mixed 2 1 100 0) -413)
+         (fx= (wt/webresp-status (sh/sync-http-handle-pull "since_seq=0" mixed 2 "")) 200)
+         (fx= (wt/webresp-status (sh/sync-http-handle-pull "since_seq=1" mixed 2 "")) 413)
+         (fx= (page-cursor big 1 1 100 0) 1) (fx= (page-cursor mixed 2 0 0 0) -400)
+         (fx= (page-cursor mixed 2 0 -1 0) -400) (fx= (page-cursor mixed 2 0 1 -1) -400))))
+
+;; Pad the body to exactly 245,760 bytes, then one byte over, where the slicer must return `over`: the
+;; previous cursor if an earlier delta still fits, else -413. The handler must agree.
+(def- exact-budget ((ds (pvec sh/SyncPullDelta)) (end i64) (over i64)) -> bool
+  (let* ((room (fx- 245760 (len (resp-body-str (sh/sync-http-handle-pull "" ds end "")))))
+         (full (sh/sync-http-handle-pull "" ds end (rep " " room))))
+    (and (fx= (wt/webresp-status full) 200) (fx= (len (resp-body-str full)) 245760)
+         (fx= (page-cursor ds end 0 100 room) end) (fx= (page-cursor ds end 0 100 (fx+ room 1)) over)
+         (fx= (wt/webresp-status (sh/sync-http-handle-pull "" ds end (rep " " (fx+ room 1)))) (if (fx< over 0) 413 200)))))
+
+;; Composing the exported slicer and serializer must reserve extension bytes exactly as the handler does.
+(def- test-extension-budget () -> bool
+  (let* ((p (rep "x" 65536)) (ds (history 4 1 p (pvec-empty)))
+         (ext (cat ",\"p\":\"" (rep "x" 65529) "\"")) (r (sh/sync-http-handle-pull "" ds 4 ext)))
+    (and (fx= (len ext) 65536) (check-page r 1 2 p) (exact-budget (pvec-empty) 0 -413)
+         (exact-budget (history 1 1 "" (pvec-empty)) 1 -413) (exact-budget (history 2 1 "" (pvec-empty)) 2 1)
+         (check-page (sh/sync-http-handle-pull "" (history 4 1 "" (pvec-empty)) 4 "") 1 4 "")
+         (match (sh/sync-http-slice-deltas ds 4 (sh/make-syncpullquery 0 0 100) (len ext))
+           ((res/Err _) nil)
+           ((res/Ok page)
+            (let ((body (sh/sync-http-pull-resp-json page ext)))
+              (and (equal body (resp-body-str r)) (fx<= (len body) 262144))))))))
+
+;; Accept any operation so storage and pull limits can be checked independently of a domain.
+(def- accept-any ((n i64) (_op sh/SyncPushOp) (_seq i64)) -> (res/Result i64 str) (res/Ok (fx+ n 1)))
+
+;; The largest encoded operation accepted by push must remain pageable with the documented 800 extra bytes.
+;; One more payload byte must be rejected at push time, before it can be stored.
+(def- test-headroom () -> bool
+  (let* ((e "\\u0001") (last (msync/SYNC-MAX-SEQ))
+         (body (lambda ((tail str)) -> str
+                 (cat "{\"device_id\":\"d\",\"actor_id\":0,\"ops\":[{\"op_id\":\"" (rep "o" 64) "\",\"kind\":\"" (rep e 32)
+                      "\",\"target\":\"" (rep e 128) "\",\"value\":-1152921504606846976,\"payload\":\""
+                      (rep e 40618) tail "\"}]}")))
+         (out (car (sh/sync-http-handle-push (body "xxxx") 0 (map) (fx- last 1) accept-any (lambda ((_ i64)) -> str "")))))
+    (if (or (null out) (not (fx= (parse-status (body "xxxxx")) 413))) nil
+      (match (sh/syncpushoutcome-deltas out)
+        ((cons d _)
+         (fx= (page-cursor (pvec-push (pvec-empty) d) last (fx- last 1) 1 800) last))
+        (_ nil)))))
+
+;; Pin every push response key and the request order of all three result lists, plus delta order.
+(def- test-push-wire () -> bool
+  (let* ((op (lambda ((id str) (kind str)) -> sh/SyncPushOp (sh/make-syncpushop id kind "a" 1 "")))
+         (req (sh/make-syncpushreq "d" 0
+                (list (op "op-one-1" "credit") (op "op-two-2" "credit") (op "op-bad-1" "x") (op "op-two-2" "credit")
+                      (op "op-one-1" "credit") (op "op-bad-2" "\""))))
+         (out (sh/sync-http-exec-push req (make-teststore 0 (map)) (map) 4 apply-test-op)))
+    (and (equal (sh/sync-http-push-resp-json out ",\"extra\":1")
+           (cat "{\"ok\":true,\"server_seq\":6,\"acked\":[\"op-one-1\",\"op-two-2\"],\"replayed\":[\"op-two-2\",\"op-one-1\"],"
+                "\"rejected\":[{\"op_id\":\"op-bad-1\",\"reason\":\"unsupported kind: x\"},"
+                "{\"op_id\":\"op-bad-2\",\"reason\":\"unsupported kind: \\\"\"}],\"extra\":1}"))
+         (equal (delta-ids (sh/syncpushoutcome-deltas out)) (list "5:op-one-1" "6:op-two-2")))))
+
+;; Reusing an ID for different content must conflict. Each pair collides if one length or delimiter is dropped.
+(def- distinct ((a sh/SyncPushOp) (b sh/SyncPushOp)) -> bool
+  (let ((out (sh/sync-http-exec-push (sh/make-syncpushreq "d" 0 (list a b a)) 0 (map) 0 accept-any)))
+    (and (fx= (sh/syncpushoutcome-state out) 1) (null (cdr (sh/syncpushoutcome-acked out)))
+         (fx= (len (sh/syncpushoutcome-replayed out)) 1)
+         (equal (sh/sync-http-push-resp-json out "")
+           (cat "{\"ok\":true,\"server_seq\":1,\"acked\":[\"test-key\"],\"replayed\":[\"test-key\"],"
+                "\"rejected\":[{\"op_id\":\"test-key\",\"reason\":\"op_id content conflict\"}]}")))))
+
+;; Cover naive joins, each length prefix, both length delimiters and the value delimiter.
+(def- test-fingerprint () -> bool
+  (let ((op (lambda ((kind str) (target str) (value i64) (payload str)) -> sh/SyncPushOp
+              (sh/make-syncpushop "test-key" kind target value payload)))
+        (y16 (rep "y" 16)) (y18 (rep "y" 18)))
+    (and (distinct (op "a|b" "c" 0 "") (op "a" "b|c" 0 ""))
+         (distinct (op "a" "" 0 "1:b0:") (op "a0:0:" "b" 0 ""))
+         (distinct (op "a" "b" 12 "") (op "a" "b1" 2 ""))
+         (distinct (op "1x" "" 0 (cat y16 "0:0:")) (op (cat "x0:0:" y16) "" 0 ""))
+         (distinct (op "k" "1x" 0 (cat y18 "0:")) (op "k" (cat "x0:" y18) 0 ""))
+         (distinct (op "a" "b" 1 "2") (op "a" "b" 12 "")))))
+
+;; Return the failing group index, or the MVC runner's success sentinel.
+(def main () -> i64
+  (cond
+    ((not (test-parse-push)) 1)
+    ((not (test-idempotent-push)) 2)
+    ((not (test-atomic-push)) 3)
+    ((not (test-pull-pagination)) 4)
+    ((not (test-bounds)) 5)
+    ((not (test-query)) 6)
+    ((not (test-wire-bounds)) 7)
+    ((not (test-optional)) 8)
+    ((not (test-conflicts)) 9)
+    ((not (test-query-bounds)) 10)
+    ((not (test-byte-pages)) 11)
+    ((not (walk (history 3000 3 "" (pvec-empty)) 0 9000)) 12)
+    ((not (test-unpageable)) 13)
+    ((not (test-extension-budget)) 14)
+    ((not (test-headroom)) 15)
+    ((not (test-push-wire)) 16)
+    ((not (test-fingerprint)) 17)
+    (t 42)))

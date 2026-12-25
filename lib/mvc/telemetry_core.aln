@@ -1,72 +1,64 @@
-;;; lib/mvc/telemetry_core.aln -- Pure bounded-cardinality observability & SafeHtml dev inspector core
-;;; 100% pure (--caps none --strict-types). Zero imports of web.proxy, mvc.app, mvc.model,
-;;; mvc.stream, or acr_*. Enforces pre-otel closed-domain normalization (10 HTTP methods, 6 status
-;;; classes, registered RouteDoc patterns), strict <= 2,312 series across 16 Prometheus 0.0.4 families
-;;; (including mvc_telemetry_dropped_events_total), fail-closed boot validation, peer/forwarding checks,
-;;; W3C traceparent without tracestate reflection, bounded 64 KiB producer rings, and SafeHtml /mvc/_dev.
+;;; Pure MVC telemetry and SafeHtml dev inspector. Normalize methods, status classes and registered routes
+;;; before recording events so even overflow labels fit the global Prometheus series budget.
 
 (module mvc.telemetry_core
   (export
-    TEL-MAX-REGISTERED-QUEUES TEL-MAX-TRACE-RING TEL-MAX-EVENT-BYTES
-    PRODUCER-RING-MAX-BYTES TEL-DEFAULT-PRODUCER-BATCH-CAP TEL-DEFAULT-PRODUCER-BATCH-BYTES
-    TEL-DEFAULT-MAX-PENDING-EVENTS TEL-DEFAULT-MAX-PENDING-BYTES TEL-MAX-INFLIGHT-BATCHES
-    TEL-DEFAULT-MAX-CONCURRENT-SCRAPES TEL-MIN-MBOX-CAP TEL-DEFAULT-STATS-POLL-MS
-    TEL-HTTP-MAX-SERIES TEL-GLOBAL-MAX-SERIES TEL-MIN-BEARER-TOKEN-BYTES
+    TEL-MAX-REGISTERED-QUEUES TEL-MAX-TRACE-RING TEL-MAX-EVENT-BYTES PRODUCER-RING-MAX-BYTES
+    TEL-DEFAULT-PRODUCER-BATCH-CAP TEL-DEFAULT-PRODUCER-BATCH-BYTES TEL-DEFAULT-MAX-PENDING-EVENTS
+    TEL-DEFAULT-MAX-PENDING-BYTES TEL-MAX-INFLIGHT-BATCHES TEL-DEFAULT-MAX-CONCURRENT-SCRAPES TEL-MIN-MBOX-CAP
+    TEL-DEFAULT-STATS-POLL-MS TEL-HTTP-MAX-SERIES TEL-GLOBAL-MAX-SERIES TEL-MIN-BEARER-TOKEN-BYTES
     TEL-DEV-MAILBOX-MAX-ITEMS TEL-DEV-MAILBOX-MAX-PREVIEW-BYTES
-    ReaderTotals make-readertotals readertotals-p readertotals-lease-hits
-    readertotals-lease-refreshes readertotals-deltas readertotals-full-snaps reader-totals-zero
+    ReaderTotals make-readertotals readertotals-p readertotals-lease-hits readertotals-lease-refreshes
+    readertotals-deltas readertotals-full-snaps reader-totals-zero
     MigrationSnap make-migrationsnap migrationsnap-p migrationsnap-version migrationsnap-name
     migrationsnap-applied-at-unix
     MailPreviewItem make-mailpreviewitem mailpreviewitem-p mailpreviewitem-id mailpreviewitem-to
     mailpreviewitem-subject mailpreviewitem-text-preview mailpreviewitem-html-source-preview
     mailpreviewitem-created-unix
     MailPreviewHandle make-mailpreviewhandle mailpreviewhandle-p mailpreviewhandle-items
-    MetricsAuthCfg MetricsAuthDisabled MetricsAuthBearer MetricsAuthCidrs MetricsAuthBoth
-    MetricsAuthLoopbackOnly
+    MetricsAuthCfg MetricsAuthDisabled MetricsAuthBearer MetricsAuthCidrs MetricsAuthBoth MetricsAuthLoopbackOnly
     TelemetryCfg make-telemetrycfg telemetrycfg-p telemetrycfg-service-name telemetrycfg-trace-seed
     telemetrycfg-metrics-path telemetrycfg-metrics-auth telemetrycfg-metrics-allowed-hosts
     telemetrycfg-emit-response-traceparent telemetrycfg-dev-mode telemetrycfg-registered-queues
     telemetrycfg-trace-ring-cap telemetrycfg-max-pending-events telemetrycfg-max-pending-bytes
-    telemetrycfg-producer-ring-max-bytes telemetrycfg-producer-batch-cap
-    telemetrycfg-max-concurrent-scrapes telemetrycfg-stats-poll-interval-ms
-    telemetrycfg-with-service-name telemetrycfg-with-trace-seed telemetrycfg-with-metrics-path
-    telemetrycfg-with-metrics-auth telemetrycfg-with-metrics-allowed-hosts
-    telemetrycfg-with-emit-response-traceparent telemetrycfg-with-dev-mode
-    telemetrycfg-with-registered-queues telemetrycfg-with-trace-ring-cap
-    telemetrycfg-with-max-pending-events telemetrycfg-with-max-pending-bytes
+    telemetrycfg-producer-ring-max-bytes telemetrycfg-producer-batch-cap telemetrycfg-max-concurrent-scrapes
+    telemetrycfg-stats-poll-interval-ms telemetrycfg-with-service-name telemetrycfg-with-trace-seed
+    telemetrycfg-with-metrics-path telemetrycfg-with-metrics-auth telemetrycfg-with-metrics-allowed-hosts
+    telemetrycfg-with-emit-response-traceparent telemetrycfg-with-dev-mode telemetrycfg-with-registered-queues
+    telemetrycfg-with-trace-ring-cap telemetrycfg-with-max-pending-events telemetrycfg-with-max-pending-bytes
     telemetrycfg-with-producer-ring-max-bytes telemetrycfg-with-producer-batch-cap
-    telemetrycfg-with-max-concurrent-scrapes telemetrycfg-with-stats-poll-interval-ms
-    telemetry-default-cfg telemetry-dev-cfg telemetry-cfg-validate
+    telemetrycfg-with-max-concurrent-scrapes telemetrycfg-with-stats-poll-interval-ms telemetry-default-cfg
+    telemetry-dev-cfg telemetry-cfg-validate
     TraceRingEntry make-traceringentry traceringentry-p traceringentry-trace-id traceringentry-span-id
     traceringentry-method traceringentry-route traceringentry-status-class traceringentry-duration-us
-    LatencyQuantiles make-latencyquantiles latencyquantiles-p latencyquantiles-count
-    latencyquantiles-p50-us latencyquantiles-p95-us latencyquantiles-p99-us
-    TelemetryEvent EvHttp EvActiveConnsDelta EvActiveConnsSet EvSecReject EvRepoOp
-    EvRevokeBarrier EvJobDepth EvJobRun EvJobDlq EvStreamEvent
-    telemetry-cap-event telemetry-event-bytes
-    ProducerRing make-producerring producerring-p producerring-event-count producerring-bytes
-    producerring-max-bytes producerring-dropped-local
-    ProducerBatch make-producerbatch producerbatch-events producerbatch-event-count
-    producerbatch-bytes producerbatch-dropped producerbatch-rest
-    producer-ring-new producer-ring-push producer-ring-take-batch producer-ring-drain-dropped
-    TelemetryState make-telemetrystate telemetrystate-p telemetrystate-service-name
-    telemetrystate-otel telemetrystate-reader-totals telemetrystate-stream-active-subs
-    telemetrystate-trace-ring telemetrystate-dropped-events telemetrystate-stats-updated-unix
-    telemetry-norm-method telemetry-norm-status-class telemetry-status-to-class
-    telemetry-route-pattern telemetry-norm-route telemetry-norm-sec-reason telemetry-norm-queue
-    telemetry-state-new telemetry-state-with-poller-stats telemetry-apply-event telemetry-apply-batch
-    telemetry-record-http telemetry-record-sec-reject telemetry-record-repo-op
-    telemetry-record-revoke-barrier telemetry-set-job-depth telemetry-record-job-run
-    telemetry-record-job-dlq telemetry-record-stream-event telemetry-add-dropped
-    telemetry-series-count telemetry-hist-quantile-us telemetry-latency-quantiles
-    telemetry-render-prometheus telemetry-metrics-resp
-    mvc-strip-peer-port mvc-peer-str-is-loopback-p mvc-peer-is-loopback-p
-    mvc-origin-is-loopback-http-p mvc-has-forwarding-headers-p
-    telemetry-single-auth-header telemetry-metrics-auth-ok-p telemetry-metrics-host-ok-p
-    telemetry-extract-trace telemetry-decorate-resp
-    telemetry-dev-allowed-p telemetry-dev-host-ok-p telemetry-dev-origin-ok-p telemetry-dev-cookie-extract
-    telemetry-dev-token-valid-p telemetry-dev-auth-cookie-header telemetry-dev-security-headers
-    telemetry-render-dev-page telemetry-render-dev-mailbox telemetry-dev-resp)
+    LatencyQuantiles make-latencyquantiles latencyquantiles-p latencyquantiles-count latencyquantiles-p50-us
+    latencyquantiles-p95-us latencyquantiles-p99-us
+    TelemetryEvent
+    EvHttp
+    EvActiveConnsDelta EvActiveConnsSet
+    EvSecReject
+    EvRepoOp EvRevokeBarrier
+    EvJobDepth EvJobRun EvJobDlq
+    EvStreamEvent telemetry-cap-event telemetry-event-bytes
+    ProducerRing make-producerring producerring-p producerring-event-count producerring-bytes producerring-max-bytes
+    producerring-dropped-local
+    ProducerBatch make-producerbatch producerbatch-events producerbatch-event-count producerbatch-bytes
+    producerbatch-dropped producerbatch-rest producer-ring-new producer-ring-push producer-ring-take-batch
+    producer-ring-drain-dropped
+    TelemetryState make-telemetrystate telemetrystate-p telemetrystate-service-name telemetrystate-otel
+    telemetrystate-reader-totals telemetrystate-stream-active-subs telemetrystate-trace-ring
+    telemetrystate-dropped-events telemetrystate-stats-updated-unix telemetry-norm-method telemetry-norm-status-class
+    telemetry-status-to-class telemetry-route-pattern telemetry-norm-route telemetry-norm-sec-reason
+    telemetry-norm-queue telemetry-state-new telemetry-state-with-poller-stats telemetry-apply-event
+    telemetry-apply-batch telemetry-record-http telemetry-record-sec-reject telemetry-record-repo-op
+    telemetry-record-revoke-barrier telemetry-set-job-depth telemetry-record-job-run telemetry-record-job-dlq
+    telemetry-record-stream-event telemetry-add-dropped telemetry-series-count telemetry-hist-quantile-us
+    telemetry-latency-quantiles telemetry-render-prometheus telemetry-metrics-resp mvc-strip-peer-port
+    mvc-peer-str-is-loopback-p mvc-peer-is-loopback-p mvc-origin-is-loopback-http-p mvc-has-forwarding-headers-p
+    telemetry-single-auth-header telemetry-metrics-auth-ok-p telemetry-metrics-host-ok-p telemetry-extract-trace
+    telemetry-decorate-resp telemetry-dev-allowed-p telemetry-dev-host-ok-p telemetry-dev-origin-ok-p
+    telemetry-dev-cookie-extract telemetry-dev-token-valid-p telemetry-dev-auth-cookie-header
+    telemetry-dev-security-headers telemetry-render-dev-page telemetry-render-dev-mailbox telemetry-dev-resp)
 
   (import result :as res)
   (import cidr :as cidr)
@@ -77,105 +69,63 @@
   (import mvc.core :as core)
 
   ;; == 1. Constants ==
-
   ;; Maximum registered job queue labels before collapsing to "__other__".
   (def TEL-MAX-REGISTERED-QUEUES () -> i64 32)
-
   ;; Hard ceiling on recent trace entries retained for /mvc/_dev.
   (def TEL-MAX-TRACE-RING () -> i64 512)
-
   ;; Maximum byte footprint accounted per individual telemetry event.
   (def TEL-MAX-EVENT-BYTES () -> i64 256)
-
   ;; Per-worker local producer ring byte ceiling (64 KiB) enforcing local drop-before-flush.
   (def PRODUCER-RING-MAX-BYTES () -> i64 65536)
-
   ;; Default maximum number of events flushed in one batch to TelemetryIngest.
   (def TEL-DEFAULT-PRODUCER-BATCH-CAP () -> i64 64)
-
   ;; Default maximum bytes flushed in one batch to TelemetryIngest (16 KiB).
   (def TEL-DEFAULT-PRODUCER-BATCH-BYTES () -> i64 16384)
-
   ;; Default global in-flight event credit cap across all workers.
   (def TEL-DEFAULT-MAX-PENDING-EVENTS () -> i64 4096)
-
   ;; Default global in-flight byte credit cap across all workers (1 MiB).
   (def TEL-DEFAULT-MAX-PENDING-BYTES () -> i64 1048576)
-
   ;; Hard ceiling on concurrent in-flight batch credits below ACR mailbox limits.
   (def TEL-MAX-INFLIGHT-BATCHES () -> i64 64)
-
   ;; Default bounded concurrency limit on simultaneous /metrics scrapes.
   (def TEL-DEFAULT-MAX-CONCURRENT-SCRAPES () -> i64 4)
-
   ;; Minimum supported ALIEN_ACR_MAX_MBOX runtime precondition for safe telemetry control.
   (def TEL-MIN-MBOX-CAP () -> i64 64)
-
   ;; Default cadence in milliseconds for the single background stats poller.
   (def TEL-DEFAULT-STATS-POLL-MS () -> i64 1000)
-
   ;; Maximum http_requests_total series (2,048 active + 10 methods x 6 status classes overflow).
   (def TEL-HTTP-MAX-SERIES () -> i64 2108)
-
   ;; Global upper bound on Prometheus series across all 16 metric families (incl. dropped events).
   (def TEL-GLOBAL-MAX-SERIES () -> i64 2312)
-
   ;; Minimum byte length required for MetricsAuthBearer and per-boot dev tokens.
   (def TEL-MIN-BEARER-TOKEN-BYTES () -> i64 32)
-
   ;; Maximum email preview items rendered by /mvc/_dev/mailbox.
   (def TEL-DEV-MAILBOX-MAX-ITEMS () -> i64 100)
-
   ;; Maximum text/HTML-source preview bytes rendered per email item on /mvc/_dev/mailbox (8 KiB).
   (def TEL-DEV-MAILBOX-MAX-PREVIEW-BYTES () -> i64 8192)
 
   ;; == 2. Pure Configuration, Snapshot, Event & Ring Types ==
-
   ;; Plain numeric reader totals aggregated from MvcRepo readers without importing mvc.model.
   (struct ReaderTotals (lease-hits i64) (lease-refreshes i64) (deltas i64) (full-snaps i64))
-
   ;; Construct zeroed ReaderTotals for startup before the first background poll completes.
   (def reader-totals-zero () -> ReaderTotals (make-readertotals 0 0 0 0))
-
   ;; Allowlisted migration record rendered by the /mvc/_dev inspector.
   (struct MigrationSnap (version i64) (name str) (applied-at-unix i64))
-
   ;; Allowlisted email preview item for /mvc/_dev/mailbox (HTML rendered strictly as escaped text).
   (struct MailPreviewItem
-    (id str)
-    (to str)
-    (subject str)
-    (text-preview str)
-    (html-source-preview str)
-    (created-unix i64))
-
+    (id str) (to str) (subject str) (text-preview str) (html-source-preview str) (created-unix i64))
   ;; Pure handle carrying allowlisted mail preview items for /mvc/_dev/mailbox without mail.aln import.
   (struct MailPreviewHandle (items (list MailPreviewItem)))
-
   ;; Closed authentication policy for GET/HEAD /metrics, unified on cidr/Cidr.
   (data MetricsAuthCfg
-    (MetricsAuthDisabled)
-    (MetricsAuthBearer (token str))
-    (MetricsAuthCidrs (cidrs (list cidr/Cidr)))
-    (MetricsAuthBoth (token str) (cidrs (list cidr/Cidr)))
-    (MetricsAuthLoopbackOnly))
-
+    (MetricsAuthDisabled) (MetricsAuthBearer (token str)) (MetricsAuthCidrs (cidrs (list cidr/Cidr)))
+    (MetricsAuthBoth (token str) (cidrs (list cidr/Cidr))) (MetricsAuthLoopbackOnly))
   ;; Telemetry runtime configuration validated fail-closed at boot before starting actors.
   (struct TelemetryCfg
-    (service-name str)
-    (trace-seed str)
-    (metrics-path str)
-    (metrics-auth MetricsAuthCfg)
-    (metrics-allowed-hosts (list str))
-    (emit-response-traceparent bool)
-    (dev-mode bool)
-    (registered-queues (list str))
-    (trace-ring-cap i64)
-    (max-pending-events i64)
-    (max-pending-bytes i64)
-    (producer-ring-max-bytes i64)
-    (producer-batch-cap i64)
-    (max-concurrent-scrapes i64)
+    (service-name str) (trace-seed str) (metrics-path str) (metrics-auth MetricsAuthCfg)
+    (metrics-allowed-hosts (list str)) (emit-response-traceparent bool) (dev-mode bool)
+    (registered-queues (list str)) (trace-ring-cap i64) (max-pending-events i64) (max-pending-bytes i64)
+    (producer-ring-max-bytes i64) (producer-batch-cap i64) (max-concurrent-scrapes i64)
     (stats-poll-interval-ms i64))
 
   ;; Construct a production-safe TelemetryCfg with dev-mode disabled and bounded defaults.
@@ -195,62 +145,30 @@
 
   ;; Bounded trace summary retained in the /mvc/_dev recent-trace ring (<= 256 bytes).
   (struct TraceRingEntry (trace-id str) (span-id str) (method str) (route str) (status-class str) (duration-us i64))
-
   ;; Bucket-derived latency quantile summary (in microseconds) over the fixed histogram.
   (struct LatencyQuantiles (count i64) (p50-us i64) (p95-us i64) (p99-us i64))
-
   ;; Closed data-only telemetry event variants admitted into producer rings and TelemetryIngest.
   (data TelemetryEvent
     (EvHttp (method str) (route str) (status-code i64) (duration-us i64) (trace-id str) (span-id str))
-    (EvActiveConnsDelta (delta i64))
-    (EvActiveConnsSet (count i64))
-    (EvSecReject (reason str))
-    (EvRepoOp (kind str))
-    (EvRevokeBarrier (outcome str))
-    (EvJobDepth (queue str) (depth i64))
-    (EvJobRun (queue str) (outcome str))
-    (EvJobDlq (queue str))
-    (EvStreamEvent (kind str)))
-
+    (EvActiveConnsDelta (delta i64)) (EvActiveConnsSet (count i64)) (EvSecReject (reason str)) (EvRepoOp (kind str))
+    (EvRevokeBarrier (outcome str)) (EvJobDepth (queue str) (depth i64)) (EvJobRun (queue str) (outcome str))
+    (EvJobDlq (queue str)) (EvStreamEvent (kind str)))
   ;; Per-worker pure bounded FIFO ring buffer that drops excess events locally before flush.
   (struct ProducerRing
-    (front (list TelemetryEvent))
-    (back (list TelemetryEvent))
-    (event-count i64)
-    (bytes i64)
-    (max-bytes i64)
+    (front (list TelemetryEvent)) (back (list TelemetryEvent)) (event-count i64) (bytes i64) (max-bytes i64)
     (dropped-local i64))
-
   ;; Result of popping one credit-bounded batch from a ProducerRing.
   (struct ProducerBatch
-    (events (list TelemetryEvent))
-    (event-count i64)
-    (bytes i64)
-    (dropped i64)
-    (rest ProducerRing))
-
+    (events (list TelemetryEvent)) (event-count i64) (bytes i64) (dropped i64) (rest ProducerRing))
   ;; Immutable telemetry snapshot covering all 16 Prometheus families, trace ring, and poller stats.
   (struct TelemetryState
-    (service-name str)
-    (otel otel/OtelRegistry)
-    (known-routes (map str bool))
-    (registered-queues (map str bool))
-    (sec-rejections (map str i64))
-    (repo-ops (map str i64))
-    (reader-totals ReaderTotals)
-    (revoke-barriers (map str i64))
-    (job-queue-depth (map str i64))
-    (job-runs (map str i64))
-    (job-dlq (map str i64))
-    (stream-active-subs i64)
-    (stream-events (map str i64))
-    (trace-ring (list TraceRingEntry))
-    (trace-ring-cap i64)
-    (dropped-events i64)
-    (stats-updated-unix i64))
+    (service-name str) (otel otel/OtelRegistry) (known-routes (map str bool)) (registered-queues (map str bool))
+    (sec-rejections (map str i64)) (repo-ops (map str i64)) (reader-totals ReaderTotals)
+    (revoke-barriers (map str i64)) (job-queue-depth (map str i64)) (job-runs (map str i64)) (job-dlq (map str i64))
+    (stream-active-subs i64) (stream-events (map str i64)) (trace-ring (list TraceRingEntry)) (trace-ring-cap i64)
+    (dropped-events i64) (stats-updated-unix i64))
 
   ;; == 3. Peer-IP Parsing, Loopback, Origin & Forwarding-Header Checks ==
-
   ;; True iff s[lo..hi) is a canonical decimal port in 1..65535 with no leading zero.
   (def- valid-port-digits ((s str) (i i64) (hi i64) (acc i64)) -> bool
     (if (fx>= i hi)
@@ -367,12 +285,10 @@
 
   ;; True iff req carries any x-forwarded-* header, Forwarded, X-Real-IP, or Via.
   (def mvc-has-forwarding-headers-p ((req wt/WebReq)) -> bool (has-fwd-hdrs-loop (webreq-headers-ref req)))
-
   ;; Local alias for webreq-headers to keep helper calls concise.
   (def- webreq-headers-ref ((req wt/WebReq)) -> (list (pair str str)) (wt/webreq-headers req))
 
   ;; == 4. Fail-Closed Boot Configuration Validation ==
-
   ;; True iff string s is non-empty, <= max-len, and contains only printable ASCII without controls.
   (def- safe-ascii-str-p ((s str) (max-len i64) (allow-space bool)) -> bool
     (let ((n (len s)))
@@ -474,7 +390,6 @@
                        has-transport-peer-p tls-or-mgmt-listener-p)))))))))))
 
   ;; == 5. Pre-Otel Closed-Domain Label Normalization & Bounded Events ==
-
   ;; Normalize HTTP method BEFORE otel-record-req to the 9 RFC methods plus "__other__" (10 total).
   (def telemetry-norm-method ((m str)) -> str
     (cond
@@ -587,7 +502,6 @@
       (cond ((fx< raw 32) 32) ((fx> raw (TEL-MAX-EVENT-BYTES)) (TEL-MAX-EVENT-BYTES)) (t raw))))
 
   ;; == 6. Pure Per-Worker Bounded 64 KiB Producer Ring ==
-
   ;; Construct an empty ProducerRing with max-bytes clamped to 1024..PRODUCER-RING-MAX-BYTES (64 KiB).
   (def producer-ring-new ((max-bytes i64)) -> ProducerRing
     (let ((cap (cond
@@ -634,7 +548,6 @@
     (cons (producerring-dropped-local ring) (producerring-with-dropped-local ring 0)))
 
   ;; == 7. TelemetryState Construction, Recording, Series Bound & Quantiles ==
-
   ;; Build a lookup map of compiled RouteDoc patterns from routes vector.
   (def- build-known-routes ((docs (vec core/RouteDoc)) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
     (if (fx>= i n) acc (build-known-routes docs (fx+ i 1) n (put acc (core/routedoc-pattern (at docs i)) t))))
@@ -814,7 +727,6 @@
         (telemetry-hist-quantile-us reg 99))))
 
   ;; == 8. Deterministic Prometheus 0.0.4 Exposition (16 Metric Families) ==
-
   ;; Render a single-label metric family into sb in sorted key order.
   (def- render-labeled-1 ((metric str) (lname str) (ks (list str)) (m (map str i64)) (sb !strbuf)) -> !strbuf
     (if (null ks)
@@ -881,7 +793,6 @@
       (wt/resp-with-header r1 "x-content-type-options" "nosniff")))
 
   ;; == 9. /metrics Authentication, Duplicate-Header & Host Allowlist Checks ==
-
   ;; Extract at most one Authorization header from req, failing closed on duplicates.
   (def telemetry-single-auth-header ((req wt/WebReq)) -> (res/Result (? str) str)
     (let ((hs (wt/req-headers-all req "authorization")))
@@ -956,7 +867,6 @@
                (or (not has-h) (not has-a) (equal h-lo a-lo)))))))
 
   ;; == 10. W3C Trace Propagation (Zero Untrusted tracestate Reflection) ==
-
   ;; Extract or mint W3C traceparent with a fresh child span-id; rejects duplicates and never copies tracestate.
   (def telemetry-extract-trace ((req wt/WebReq) (seed str) (seq i64)) -> otel/TraceContext
     (let ((in-tps (wt/req-headers-all req "traceparent")) (child-span (otel/otel-new-span-id seed seq)))
@@ -975,7 +885,6 @@
       resp))
 
   ;; == 11. Hardened /mvc/_dev Checks & Allowlisted SafeHtml Renderers ==
-
   ;; Layers 1, 3, and 4 for /mvc/_dev: requires dev-mode, zero forwarding headers, and loopback peer when populated.
   (def telemetry-dev-allowed-p ((cfg TelemetryCfg) (req wt/WebReq)) -> bool
     (and (telemetrycfg-dev-mode cfg)

@@ -1,39 +1,30 @@
-;;; lib/mvc/changeset.aln -- AlienMVC pure validation pipeline over mvc.core Changesets
-;;; 100% pure (--caps none --strict-types). Constructors tag provenance (model, create/update, expected row-ver),
-;;; every validator appends FieldErrs (which always clears valid), format checks run on regex (linear time,
-;;; bounded pattern and input), and cs-errors->json renders canonical RFC 8259 {"errors":{"field":["msg"]}}.
+;;; Pure changeset validation. Preserve model, operation and version across checks; appending a
+;;; field error always clears validity. Bound both pattern and input for linear-time format checks.
 
 (module mvc.changeset
   (export
-    MVC-MAX-FORMAT-PATTERN-BYTES MVC-MAX-FORMAT-INPUT-BYTES
-    cs-new cs-for-create cs-for-update cs-add-error cs-valid-p cs-errors-for cs-has-error-p
-    cs-data cs-errors cs-model-tag cs-op-kind cs-expected-ver
-    validate-required validate-length validate-utf8-length validate-range-i64 validate-inclusion
-    validate-format validate-custom utf8-length cs-errors->json cs-errors->json-redacted)
+    MVC-MAX-FORMAT-PATTERN-BYTES MVC-MAX-FORMAT-INPUT-BYTES cs-new cs-for-create cs-for-update cs-add-error cs-valid-p
+    cs-errors-for cs-has-error-p cs-data cs-errors cs-model-tag cs-op-kind cs-expected-ver validate-required
+    validate-length validate-utf8-length validate-range-i64 validate-inclusion validate-format validate-custom
+    utf8-length cs-errors->json cs-errors->json-redacted)
 
   (import result :as res)
   (import common_util :as _cu)
   (import mvc.core :as core)
   (import json :as json)
   (import regex :as rx)
-
   ;; Longest accepted validate-format pattern in bytes.
   (def MVC-MAX-FORMAT-PATTERN-BYTES () -> i64 256)
-
   ;; Longest input validate-format matches (longer inputs fail validation without running the regex).
   (def MVC-MAX-FORMAT-INPUT-BYTES () -> i64 16384)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Constructors & accessors
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 1. Constructors & accessors ==
   ;; Fresh error-free changeset for model-tag, op-kind and expected row version.
   (def (cs-new a) ((model-tag sym) (op-kind sym) (expected-ver i64) (data a)) -> (core/Changeset a)
     (core/changeset-new model-tag op-kind expected-ver data nil))
 
   ;; Create changeset (op-kind 'create, expected-ver 0: the row must not exist yet).
-  (def (cs-for-create a) ((model-tag sym) (data a)) -> (core/Changeset a)
-    (cs-new model-tag 'create 0 data))
+  (def (cs-for-create a) ((model-tag sym) (data a)) -> (core/Changeset a) (cs-new model-tag 'create 0 data))
 
   ;; Update changeset recording the row-ver the stored row must still carry when the write commits.
   (def (cs-for-update a) ((model-tag sym) (expected-ver i64) (data a)) -> (core/Changeset a)
@@ -48,24 +39,15 @@
     (and (core/changeset-valid cs) (null (core/changeset-errors cs))))
 
   ;; Candidate model value.
-  (def (cs-data a) ((cs (core/Changeset a))) -> a
-    (core/changeset-data cs))
-
+  (def (cs-data a) ((cs (core/Changeset a))) -> a (core/changeset-data cs))
   ;; All errors in insertion order.
-  (def (cs-errors a) ((cs (core/Changeset a))) -> (list core/FieldErr)
-    (core/changeset-errors cs))
-
+  (def (cs-errors a) ((cs (core/Changeset a))) -> (list core/FieldErr) (core/changeset-errors cs))
   ;; Model tag symbol.
-  (def (cs-model-tag a) ((cs (core/Changeset a))) -> sym
-    (core/changeset-model-tag cs))
-
+  (def (cs-model-tag a) ((cs (core/Changeset a))) -> sym (core/changeset-model-tag cs))
   ;; Operation kind ('create or 'update).
-  (def (cs-op-kind a) ((cs (core/Changeset a))) -> sym
-    (core/changeset-op-kind cs))
-
+  (def (cs-op-kind a) ((cs (core/Changeset a))) -> sym (core/changeset-op-kind cs))
   ;; Expected stored row version (0 for creates).
-  (def (cs-expected-ver a) ((cs (core/Changeset a))) -> i64
-    (core/changeset-expected-ver cs))
+  (def (cs-expected-ver a) ((cs (core/Changeset a))) -> i64 (core/changeset-expected-ver cs))
 
   ;; Messages recorded for field, in order.
   (def- errs-for-loop ((es (list core/FieldErr)) (field str) (acc (list str))) -> (list str)
@@ -90,10 +72,7 @@
   (def (cs-has-error-p a) ((cs (core/Changeset a)) (field str) (code str)) -> bool
     (has-error-loop (core/changeset-errors cs) field code))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Validators
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 2. Validators ==
   ;; True iff s[i..n) is all ASCII whitespace (1-compare fast reject for >32).
   (def- blank-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
@@ -146,8 +125,7 @@
          (if (fx= k 0) -1 (utf8-count-loop s (fx+ i k) n (fx+ acc 1)))))))
 
   ;; Number of Unicode scalar values in s, or -1 if s is not well-formed UTF-8.
-  (def utf8-length ((s str)) -> i64
-    (utf8-count-loop s 0 (len s) 0))
+  (def utf8-length ((s str)) -> i64 (utf8-count-loop s 0 (len s) 0))
 
   ;; Code point length lo <= n <= hi; ill-formed UTF-8 records error "utf8".
   (def (validate-utf8-length a) ((cs (core/Changeset a)) (field str) (v str) (lo i64) (hi i64)) -> (core/Changeset a)
@@ -190,10 +168,7 @@
       -> (core/Changeset a) !e
     (if (funcall pred (core/changeset-data cs)) cs (cs-add-error cs field code msg)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Canonical JSON error rendering
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 3. Canonical JSON error rendering ==
   ;; Group messages by field in O(N) (stored reversed per field and reversed once on emission to preserve insertion order).
   (def- group-errors ((es (list core/FieldErr)) (acc (map str (list str)))) -> (map str (list str))
     (if (null es)
@@ -232,8 +207,7 @@
       (strbuf-to-str (strbuf-push-str! sb1 "}}"))))
 
   ;; Render the original validation messages for callers without secret inputs.
-  (def (cs-errors->json a) ((cs (core/Changeset a))) -> str
-    (errors-json (core/changeset-errors cs)))
+  (def (cs-errors->json a) ((cs (core/Changeset a))) -> str (errors-json (core/changeset-errors cs)))
 
   ;; Normalize a field name for secret matching (ASCII lowercase, mapping '-' to '_').
   (def- norm-secret-key ((s str) (i i64) (n i64) (sb !strbuf)) -> str
