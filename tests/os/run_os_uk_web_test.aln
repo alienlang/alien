@@ -110,7 +110,7 @@
 (def- suite-job ((work str) (mode str) (cpus i64) (off i64)) -> any !fs-ro
   (let ((id (cat (if (= off 1) "" "nooff-") mode "-" (str cpus) "v")))
     (vec id
-         (list "unshare" "-n" "/bin/sh" "-c" (suite-script) "sh" (cat work "/uk_vmm") (cat work "/uk_guest.bin")
+         (list "unshare" "-n" "/bin/sh" "-c" (suite-script) "sh" (cat work "/uk_vmm_run") (cat work "/uk_guest.bin")
                (s/trim (read-file (cat work "/uk_guest.entry"))) (str cpus) mode (cat work "/uk_wire_probe")
                (cat work "/vmm-" id ".out") (cat work "/loadgen") (str off) (cat work "/uk_http_probe"))
          nil nil 300)))
@@ -901,14 +901,13 @@
 ;; UK_HEAP lines (owner exits on its first queue only, mincore residency count); KVM_PRE_FAULT_MEMORY progress, retry
 ;; budgets, ENOSYS / errno and malformed-progress verdicts; MMIO routing, halt kick plan, abstract TAP claim address,
 ;; guest layout (incl. flat --entry-off rejection), vCPU registers, boot block, MMIO exit with BCFG status mirror,
-;; bpf_attr / vhost_vring_addr records, TAP queue-count, port I/O, TSC sample brackets, PAL_META TSC verdicts and the
-;; usage text.
+;; bpf_attr / vhost_vring_addr records, TAP queue-count, port I/O, TSC sample brackets and PAL_META TSC verdicts.
 (def- check-vmm-leaves-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
   (check-unit "w5/vmm-leaves-unit"
     (host-unit work "vmm_leaves_unit"
       (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
-           "(extern-c fmt-ready \"vmm_fmt_ready\" ((o i64) (ol i64) (v i64) (vl i64) (vh i64) (vhl i64) (tb i64) (tbl i64) (khz i64)) -> i64)\n"
-           "(extern-c fmt-boot \"vmm_fmt_boot\" ((o i64) (ol i64) (v i64) (vl i64) (vj i64) (vjl i64) (tb i64) (tbl i64) (khz i64)) -> i64)\n"
+           "(extern-c fmt-ready \"vmm_fmt_ready\" ((o i64) (ol i64) (v i64) (vl i64) (vh i64) (vhl i64) (tb i64) (tbl i64) (khz i64) (vn i64)) -> i64)\n"
+           "(extern-c fmt-boot \"vmm_fmt_boot\" ((o i64) (ol i64) (v i64) (vl i64) (vj i64) (vjl i64) (tb i64) (tbl i64) (khz i64) (vn i64)) -> i64)\n"
            "(extern-c lazy-bounds \"vmm_lazy_bounds\" ((c i64) (cl i64) (v i64) (o i64) (ol i64)) -> i64)\n"
            "(extern-c fmt-stats \"vmm_fmt_stats\" ((o i64) (ol i64) (sc i64) (scl i64) (cli i64) (cl i64) (m i64)\n"
            "  (ml i64) (r i64) (rl i64) (lay i64) (ll i64) (ctr i64) (ctl i64) (hwm i64) (huge i64)) -> i64)\n"
@@ -927,7 +926,6 @@
            "(extern-c tap-queues \"vmm_tap_queues\" ((li i64) (ll i64) (nq i64)) -> i64)\n"
            "(extern-c io-kind \"vmm_io_kind\" ((d i64) (p i64) (s i64) (c i64)) -> i64)\n"
            "(extern-c pal-meta \"vmm_fill_pal_meta\" ((pm i64) (pl i64) (ts i64) (tl i64) (cfg i64) (cl i64) (s i64) (sl i64)) -> i64)\n"
-           "(extern-c cli-usage \"vmm_cli_usage\" ((o i64) (ol i64)) -> i64)\n"
            "(extern-c tsc-bracket \"vmm_tsc_bracket\" ((ts i64) (tl i64) (w i64) (wl i64) (s i64) (sl i64) (first i64)) -> i64)\n"
            "(extern-c tsc-check \"vmm_tsc_check\" ((ts i64) (tl i64)) -> i64)\n"
            "(extern-c tsc-bound \"vmm_tsc_bound\" ((ts i64) (tl i64) (o i64) (khz i64) (lo i64)) -> i64)\n"
@@ -951,33 +949,33 @@
            "         (_a (progn (w64 v 0 3) (w64 v 8 1234567) (w64 v 16 1000000) (w64 v 24 2000049) (w64 v 64 4096)\n"
            "                    (w64 v 72 4096) (w64 v 80 50) (w64 vh 0 5000) (w64 vh 8 7000449)\n"
            "                    (w64 tb 0 1000) (w64 tb 8 3000) (w64 tb 16 3000) (w64 tb 24 9000)))\n"
-           "         (n (fmt-ready o 512 v 88 vh 16 tb 32 2000))\n"
+           "         (n (fmt-ready o 512 v 88 vh 16 tb 32 2000 0))\n"
            "         (got (if (> n 0) (ffi-read-str o n) \"\"))\n"
            "         (want (cat \"UK_READY vcpu=3 boot_us=1234.6 kvm_vm_us=1000.0 vcpu_created_us=2000.0 vhost_ready_us=7000.4\"\n"
            "                    \" guest_kv_us=1000.0 guest_vnet_us=0.0 guest_net_us=3000.0 prefault_req=4096 prefault_done=4096\"\n"
            "                    \" prefault_us=0.1\\n\"))\n"
            "         (tb64 (c-calloc 1 64))\n"
            "         (_t64 (progn (w64 tb64 0 1000) (w64 tb64 8 3000) (w64 tb64 16 3000) (w64 tb64 24 9000) (w64 tb64 56 5000)))\n"
-           "         (n64 (fmt-ready o 512 v 88 vh 16 tb64 64 2000))\n"
+           "         (n64 (fmt-ready o 512 v 88 vh 16 tb64 64 2000 0))\n"
            "         (s64 (if (> n64 0) (ffi-read-str o n64) \"\"))\n"
            "         (_z (w64 tb 0 0))\n"
-           "         (n2 (fmt-ready o 512 v 88 vh 0 tb 32 2000)))\n"
+           "         (n2 (fmt-ready o 512 v 88 vh 0 tb 32 2000 0)))\n"
            "    (cond ((not (equal got want)) 10)\n"
            "          ((not (and (> n64 0) (has s64 \" guest_kv_us=1000.0 guest_vnet_us=0.0 guest_net_us=1000.0 \"))) 16)\n"
            "          ((not (and (> n2 0) (has (ffi-read-str o n2) \" vhost_ready_us=0.0 guest_kv_us=-1.0 guest_vnet_us=-1.0 guest_net_us=-1.0 \"))) 11)\n"
-           "          ((not (fx= (fmt-ready o 511 v 88 vh 16 tb 32 2000) -1)) 12)\n"
+           "          ((not (fx= (fmt-ready o 511 v 88 vh 16 tb 32 2000 0) -1)) 12)\n"
            "          (t (t-ready-ovf o v tb)))))\n"
            ";; vmm_fmt_ready phase conversion never wraps (Sol #5): a = 1, b = 2^64 - 1 at 10^6 kHz prints -1.0, not -0.0;\n"
            ";; the largest convertible phase (2^63 - 1 - 999999 ns, quotient 9223372036853) prints exactly, one more is -1.0.\n"
            "(def t-ready-ovf ((o i64) (v i64) (tb i64)) -> i64 (!io !ffi)\n"
            "  (let* ((_a (progn (w64 tb 0 1) (wq tb 8 4294967295 4294967295) (wq tb 16 4294967295 4294967295)\n"
            "                    (wq tb 24 4294967295 4294967295)))\n"
-           "         (n (fmt-ready o 512 v 88 v 0 tb 32 1000000))\n"
+           "         (n (fmt-ready o 512 v 88 v 0 tb 32 1000000 0))\n"
            "         (s1 (if (> n 0) (ffi-read-str o n) \"\"))\n"
            "         (_b (progn (wq tb 8 2147483647 4294191488) (wq tb 16 2147483647 4294191489) (wq tb 24 4294967295 4293415681)))\n"
-           "         (n2 (fmt-ready o 512 v 88 v 0 tb 32 1000000))\n"
+           "         (n2 (fmt-ready o 512 v 88 v 0 tb 32 1000000 0))\n"
            "         (s2 (if (> n2 0) (ffi-read-str o n2) \"\"))\n"
-           "         (n3 (fmt-ready o 512 v 88 v 0 tb 32 1000000001)))\n"
+           "         (n3 (fmt-ready o 512 v 88 v 0 tb 32 1000000001 0)))\n"
            "    (cond ((not (has s1 \" guest_kv_us=-1.0 guest_vnet_us=0.0 guest_net_us=0.0 \")) 13)\n"
            "          ((not (has s2 \" guest_kv_us=9223372036854000.0 guest_vnet_us=0.0 guest_net_us=-1.0 \")) 14)\n"
            "          ((not (and (> n3 0) (has (ffi-read-str o n3) \" guest_kv_us=-1.0 guest_vnet_us=-1.0 guest_net_us=-1.0 \")))\n"
@@ -1037,7 +1035,7 @@
            "  (let* ((q (c-calloc 1 24578)) (sa (c-calloc 1 110)) (cli (c-calloc 1 608)) (lay (c-calloc 1 56))\n"
            "         (meta (c-calloc 1 640)) (r (c-calloc 1 144)) (bp (c-calloc 1 4096)) (vr (c-calloc 1 96)) (d (c-calloc 1 8))\n"
            "         (at (c-calloc 1 128)) (li (c-calloc 1 48)) (pm (c-calloc 1 65536)) (ts (c-calloc 1 64)) (cfg (c-calloc 1 24))\n"
-           "         (seeds (c-calloc 1 256)) (u (c-calloc 1 1024)) (sm (c-calloc 1 40)) (wall (c-calloc 1 8))\n"
+           "         (seeds (c-calloc 1 256)) (sm (c-calloc 1 40)) (wall (c-calloc 1 8))\n"
            "         (_q (progn (w64 q 720 1) (w64 q 728 1) (ffi-write-u16 q 12288 1) (w64 q 1544 1)))\n"
            "         (hq (halt-queue q 24578))\n"
            "         (alen (claim-addr sa 110 42))\n"
@@ -1078,7 +1076,6 @@
            "                     (fx= (r64 pm 8) 2) (fx= (r64 pm 40) 524288) (fx= (r64 pm 72) 12582912)\n"
            "                     (progn (w64 ts 32 1000000) (fx= (pal-meta pm 65536 ts 64 cfg 24 seeds 256) -2))\n"
            "                     (progn (w64 ts 32 2000000) (w64 ts 40 300000) (fx= (pal-meta pm 65536 ts 64 cfg 24 seeds 256) -3)))) 51)\n"
-           "          ((not (let ((n (cli-usage u 1024))) (and (> n 0) (starts (ffi-read-str u n) \"Usage: uk_vmm --kernel\")))) 52)\n"
            "          ((not (and (progn (w64 ts 16 0) (w64 sm 0 100) (w64 sm 8 300) (w64 sm 16 1000) (w64 sm 24 1100)\n"
            "                            (w64 sm 32 777) (fx= (tsc-bracket ts 32 wall 8 sm 40 1) 1))\n"
            "                     (fx= (r64 ts 8) 777) (fx= (r64 ts 16) 200) (fx= (r64 ts 24) 100) (fx= (r64 wall 0) 1050)\n"
@@ -1260,19 +1257,19 @@
            "                    (w64 v 48 1000) (w64 v 80 6200000) (w64 vj 0 12000) (w64 vj 8 8000)\n"
            "                    (w64 tb 0 4000) (w64 tb 8 4100) (w64 tb 16 5100) (w64 tb 24 12000)\n"
            "                    (w64 tb 48 750000) (w64 tb 56 6100)))\n"
-           "         (n1 (fmt-boot o 512 v 88 vj 16 tb 64 2000))\n"
+           "         (n1 (fmt-boot o 512 v 88 vj 16 tb 64 2000 0))\n"
            "         (s1 (if (> n1 0) (ffi-read-str o n1) \"\"))\n"
            "         (w1 (cat \"UK_BOOT vcpu=1 elf_load_us=410.0 kvm_vm_us=520.0 vcpu_create_us=95.0 prefault_us=610.0\"\n"
            "                  \" vhost_join_us=20.0 first_kvm_run_to_entry_us=1500.0 guest_vnet_us=500.0\"\n"
            "                  \" guest_net_us=500.0 guest_app_init_us=750.0 boot_us=6200.0\\n\"))\n"
            "         (_dly (progn (w64 v 48 1000) (w64 v 80 106200000)))\n"
-           "         (nd (fmt-boot o 512 v 88 vj 16 tb 64 2000))\n"
+           "         (nd (fmt-boot o 512 v 88 vj 16 tb 64 2000 0))\n"
            "         (sd (if (> nd 0) (ffi-read-str o nd) \"\"))\n"
            "         (_b (progn (w64 v 48 1000) (w64 v 80 6200000)))\n"
-           "         (n2 (fmt-boot o 512 v 88 vj 0 tb 0 2000))\n"
+           "         (n2 (fmt-boot o 512 v 88 vj 0 tb 0 2000 0))\n"
            "         (s2 (if (> n2 0) (ffi-read-str o n2) \"\"))\n"
            "         (_c (progn (w64 tb 0 0) (w64 v 48 1000)))\n"
-           "         (n3 (fmt-boot o 512 v 88 vj 0 tb 64 2000))\n"
+           "         (n3 (fmt-boot o 512 v 88 vj 0 tb 64 2000 0))\n"
            "         (s3 (if (> n3 0) (ffi-read-str o n3) \"\")))\n"
            "    (ffi-write-u64 c 0 1) (ffi-write-u64 c 8 4) (ffi-write-u64 c 16 4) (ffi-write-u64 c 24 12582912)\n"
            "    (ffi-write-u64 c 48 0)\n"
@@ -1289,7 +1286,7 @@
            "            ((not (and (> nd 0) (has sd \" first_kvm_run_to_entry_us=1500.0 \") (has sd \" boot_us=106200.0\\n\"))) 99)\n"
            "            ((not (and (> n2 0) (has s2 \" vhost_join_us=0.0 first_kvm_run_to_entry_us=0.0 guest_vnet_us=0.0 guest_net_us=0.0 guest_app_init_us=0.0 \"))) 91)\n"
            "            ((not (and (> n3 0) (has s3 \" first_kvm_run_to_entry_us=-1.0 guest_vnet_us=-1.0 guest_net_us=-1.0 \"))) 92)\n"
-           "            ((not (fx= (fmt-boot o 511 v 88 vj 16 tb 64 2000) -1)) 93)\n"
+           "            ((not (fx= (fmt-boot o 511 v 88 vj 16 tb 64 2000 0) -1)) 93)\n"
            "            ((not (and (fx= l0 0) (fx= p0s (fx+ hb0 6291456)) (fx= p0e (fx+ hb0 6291456)) (fx= p0c 65536))) 94)\n"
            "            ((not (and (fx= l1 0) (fx= p1s (fx+ hb1 6291456)) (fx= p1e (fx+ hb1 6291456))\n"
            "                       (fx= l1v 0) (fx= s1v (fx+ hb1v 1048576)) (fx= e1v (fx+ hb1v 4194304)))) 95)\n"
@@ -1320,7 +1317,6 @@
            "(extern-c link-plan \"vmm_link_plan\" ((li i64) (ll i64) (nq i64)) -> i64)\n"
            "(extern-c steer \"vmm_steering_step\" ((a i64) (al i64) (p i64) (pl i64) (addr i64) (lic i64)\n"
            "  (n i64) (rr i64) (f i64) (g i64) (h i64)) -> i64)\n"
-           "(extern-c plan-vhost \"vmm_plan_vhost\" ((c i64) (cl i64)) -> i64)\n"
            "(extern-c offload \"vmm_tap_offload\" ((n i64) (features i64) (cur i64)) -> i64)\n"
            "(extern-c backfill \"vmm_poll_backfill\" ((l i64) (ll i64) (d i64) (dl i64) (av i64)) -> i64)\n"
            "(extern-c port-exit \"vmm_port_exit\" ((d i64) (dl i64) (dir i64) (port i64) (size i64) (count i64)\n"
@@ -1438,19 +1434,9 @@
            "                     (has a1 \"guest_vnet_us=1000.0 guest_net_us=500.0 guest_app_init_us=320.0\"))) 42)\n"
            "          ((not (and (has b \"UK_BOOT vcpu=2\") (has b \"vhost_join_us=0.0 first_kvm_run_to_entry_us=0.0 guest_vnet_us=0.0 guest_net_us=0.0 guest_app_init_us=0.0\"))) 41)\n"
            "          (t 0))))\n"
-           ";; K-H-KICKMODE pair (kick0 * 10 + kick1) planned for 2 halt-mode vCPUs pinned to cores 4 and 5, vhost on 4 and vh1.\n"
-           "(def kicks ((cal i64) (seen i64) (vh1 i64)) -> i64 !ffi\n"
-           "  (let ((c (alloc 1 608)))\n"
-           "    (w c 0 seen) (w c 24 2) (w c 32 2) (w c 48 1) (w c 72 cal) (w c 144 2) (w c 152 2) (w c 160 4) (w c 168 5)\n"
-           "    (w c 224 4) (w c 232 vh1) (w c 296 1) (w c 352 1) (w c 360 2) (w c 424 1)\n"
-           "    (if (fx= (plan-vhost c 608) 0) (fx+ (fx* 10 (r c 480)) (r c 488)) -1)))\n"
-           ";; Inline backend (3) only when every queue shares its vCPU's core, without --calibrate 1 or --inline-net 0 (bit 22).\n"
-           "(def inline-plan () -> i64 !ffi\n"
-           "  (cond ((not (fx= (kicks 0 0 5) 33)) 50) ((not (fx= (kicks 1 0 5) 11)) 51)\n"
-           "        ((not (fx= (kicks 0 4194304 5) 11)) 52) ((not (fx= (kicks 0 0 6) 10)) 53) (t 0)))\n"
            "(def main () -> i64 !ffi\n"
-           "  (let ((a (images)) (b (templates)) (c (network)) (d (exits)) (e (inline-plan)))\n"
-           "    (cond ((> a 0) a) ((> b 0) b) ((> c 0) c) ((> d 0) d) ((> e 0) e) (t (milestones)))))\n")
+           "  (let ((a (images)) (b (templates)) (c (network)) (d (exits)))\n"
+           "    (cond ((> a 0) a) ((> b 0) b) ((> c 0) c) ((> d 0) d) (t (milestones)))))\n")
       (list (cat work "/uk_vmm_leaves.o")))))
 
 ;; Prepare can run with an unattached TAP. Start must reject that sentinel, then snapshot the attached fd for both rings.
@@ -1480,7 +1466,7 @@
 ;; Host-linked per-vCPU boot prefault partition unit test (uk_vmm_leaves.o): sweeps ALL 1 <= nv <= 8 and 1 <= nq <= 8
 ;; (including all SPSC 1 <= nq < nv <= 8 layouts), http/kv and halt/poll, verifying complete [lo, hi) interval
 ;; disjointness across vCPUs, exact range counts (+ 1 + (nv - nq) SPSC ranges when nq < nv), per-vCPU heap shard GPA,
-;; contiguous owned queue block matching vmm_partition_devs, SPSC control/meta + per-worker slab GPA ownership, and
+;; contiguous owned queue block of the configuration, SPSC control/meta + per-worker slab GPA ownership, and
 ;; out-of-range vCPU indexes (nv, -1) getting 0 ranges.
 (def- check-prefault-partition-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
   (check-unit "w6/prefault-per-vcpu-partition"
@@ -3945,7 +3931,7 @@
          (bin (cat work "/w7h_state_test"))
          (_w (write-file cfile
                (cat "#define _GNU_SOURCE\n"
-                    "#include <pthread.h>\n#include <stdint.h>\n#include <string.h>\n#include \"uk_vmm_leaves.h\"\n"
+                    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include \"uk_vmm_leaves.h\"\n"
                     "static uint8_t io0[454656], io1[450560];\n"
                     "#define IO0 io0, (int64_t)sizeof(io0), (int64_t)(uintptr_t)io0\n"
                     "static volatile int64_t g_cnt = 0;\n"
@@ -3965,6 +3951,18 @@
                     "  }\n"
                     "  return NULL;\n"
                     "}\n"
+                    "#define CFG \"" (cfg-2v2q) "\"\n"
+                    "#define ARG(w, s) vmm_g_arg(w, (const uint8_t *)(s), (int64_t)strlen(s), (int64_t)(uintptr_t)(s))\n"
+                    "/* Applies CFG with slot `slot` replaced by v (0: unchanged). */\n"
+                    "static int64_t cfg_with(int slot, const char *v) {\n"
+                    "  char t[1200], *p = t;\n"
+                    "  for (const char *b = CFG; *b; b += strspn(b, \",\")) {\n"
+                    "    int n = (int)strcspn(b, \",\"), hit = --slot == 0;\n"
+                    "    p += sprintf(p, \"%s%.*s\", p > t ? \",\" : \"\", hit ? 99 : n, hit ? v : b);\n"
+                    "    b += n;\n"
+                    "  }\n"
+                    "  return ARG(3, t);\n"
+                    "}\n"
                     "int main(void) {\n"
                     "  /* 1) Bounds/null rejection on vmm_g_init, vmm_g_lock, vmm_g_barrier, vmm_g_info */\n"
                     "  if (vmm_g_init(io0, 100, (int64_t)(uintptr_t)io0) >= 0) return 1;\n"
@@ -3983,19 +3981,17 @@
                     "  if (n2 != 24 || memcmp(cb, \"UK_HOST syscall_ns=57.5\\n\", 24) != 0) return 13;\n"
                     "  int64_t n3 = vmm_g_fmt_cal((uint8_t *)cb, 64, -50);\n"
                     "  if (n3 != 23 || memcmp(cb, \"UK_HOST syscall_ns=0.0\\n\", 23) != 0) return 14;\n"
-                    "  /* 4) CLI parse round-trip + invalid/overlong --tap rejection */\n"
+                    "  /* 4) arguments: overlong TAP name, null or surplus argument, malformed or out-of-range configuration slots */\n"
                     "  char longtap[130]; memset(longtap, 'a', 129); longtap[129] = 0;\n"
-                    "  if (vmm_g_cli_opt((const uint8_t *)\"--tap\", 5, (const uint8_t *)longtap, 129, (int64_t)(uintptr_t)longtap) >= 0) return 15;\n"
-                    "  if (vmm_g_cli_opt((const uint8_t *)\"--kernel\", 8, (const uint8_t *)\"/nonexistent\", 12, 0) >= 0) return 16;\n"
+                    "  if (ARG(2, longtap) >= 0 || ARG(1, \"\") >= 0 || ARG(4, \"x\") >= 0 || vmm_g_arg(1, (const uint8_t *)\"/k\", 2, 0) >= 0) return 15;\n"
+                    "  static const struct { int slot; const char *v; } bad[] = {{1, \"x\"}, {1, \"\"}, {75, \"\"}, {75, \"0,0\"}, {5, \"4294967300\"},\n"
+                    "    {3, \"0\"}, {3, \"9\"}, {4, \"0\"}, {4, \"9\"}, {20, \"1024\"}, {28, \"1024\"}, {36, \"2\"}, {44, \"3\"}, {52, \"2\"}, {60, \"4\"},\n"
+                    "    {60, \"1\"}, {61, \"3\"}, {5, \"4294967296\"}, {37, \"0\"}, {36, \"1\"}, {44, \"0\"}, {44, \"2\"}, {45, \"1\"}, {45, \"0\"}, {46, \"2\"}, {52, \"1\"}, {53, \"0\"}};\n"
+                    "  for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) if (cfg_with(bad[i].slot, bad[i].v) >= 0) return 16;\n"
                     "  if (vmm_g_init(IO0) != 0) return 17;\n"
-                    "  const char *kpath = \"/nonexistent_w7h_kern\";\n"
-                    "  if (vmm_g_cli_opt((const uint8_t *)\"--kernel\", 8, (const uint8_t *)kpath, (int64_t)strlen(kpath), (int64_t)(uintptr_t)kpath) != 0) return 18;\n"
-                    "  if (vmm_g_cli_opt((const uint8_t *)\"--tap\", 5, (const uint8_t *)\"tap0\", 4, (int64_t)(uintptr_t)\"tap0\") != 0) return 19;\n"
-                    "  if (vmm_g_cli_opt((const uint8_t *)\"--cpus\", 6, (const uint8_t *)\"2\", 1, (int64_t)(uintptr_t)\"2\") != 0) return 20;\n"
-                    "  if (vmm_g_cli_opt((const uint8_t *)\"--queues\", 8, (const uint8_t *)\"2\", 1, (int64_t)(uintptr_t)\"2\") != 0) return 21;\n"
-                    "  if (vmm_g_cli_opt((const uint8_t *)\"--ip\", 4, (const uint8_t *)\"10.0.0.22\", 9, (int64_t)(uintptr_t)\"10.0.0.22\") != 0) return 33;\n"
-                    "  if (vmm_g_cli_opt((const uint8_t *)\"--mode\", 6, (const uint8_t *)\"poll\", 4, (int64_t)(uintptr_t)\"poll\") != 0) return 34;\n"
-                    "  if (vmm_g_cli_finish(IO0) != 0) return 22;\n"
+                    "  if (ARG(1, \"/nonexistent_w7h_kern\") != 0) return 18;\n"
+                    "  if (ARG(2, \"tap0\") != 0) return 19;\n"
+                    "  if (cfg_with(0, \"\") != 0 || vmm_g_calibrate(IO0) != 0) return 22;\n"
                     "  if (vmm_g_info(0) != 2 || vmm_g_info(1) != 2) return 23;\n"
                     "  /* 5) Error paths: elf_open bad path returns encoded open error (id=1), restore_link no-op, plan_err -1 */\n"
                     "  uint8_t hdr[4096];\n"
@@ -4053,7 +4049,7 @@
                     "  if (vmm_g_init(IO0) != 0) return -99;\n"
                     "  return vmm_x_cli((const uint8_t *)s, n, (int64_t)(uintptr_t)s);\n"
                     "}\n"
-                    "#define CLI(s) cli(s, (int64_t)sizeof(s))\n"
+                    "#define CLI(s) cli(s, (int64_t)sizeof(s))\n#define CFG \"" (cfg-2v2q) "\"\n"
                     "static int line_is(int64_t r, int64_t k, const char *want) {\n"
                     "  char b[256] = {0};\n"
                     "  int64_t n = vmm_x_fmt_err((uint8_t *)b, 256, r, k);\n"
@@ -4102,12 +4098,11 @@
                     "  if (!line_is(-2, -1, \"\")) return 5;\n"
                     "  if (!line_is(-((78LL << 12) | 11), -1, \"uk_vmm: pthread_create vcpu: Resource temporarily unavailable\\n\")) return 6;\n"
                     "  /* 3) command lines (sizeof includes the final NUL, as in /proc/self/cmdline) */\n"
-                    "  if (cli(\"\", 0) != 0 || CLI(\"vmm\") != 0) return 10;\n"
-                    "  if (CLI(\"vmm\\0--cpus\\0\" \"3\\0--queues\\0\" \"2\") != 0 || vmm_g_info(0) != 3 || vmm_g_info(1) != 2) return 11;\n"
-                    "  if (CLI(\"vmm\\0--cpus\") != -1 || CLI(\"vmm\\0--cpus\\0\" \"3\\0--queues\") != -1) return 12;\n"
-                    "  if (CLI(\"vmm\\0--cpus\\0\") != -1 || CLI(\"vmm\\0\\0\") != -1 || CLI(\"vmm\\0--bogus\\0\" \"1\") != -1) return 13;\n"
-                    "  if (CLI(\"\\0--cpus\\0\" \"4\") != 0 || vmm_g_info(0) != 4) return 14;\n"
-                    "  static const char s[] = \"vmm\\0--cpus\\0\" \"3\";\n"
+                    "  if (cli(\"\", 0) != -1 || CLI(\"vmm\") != -1 || CLI(\"vmm\\0/k\\0tap0\") != -1) return 10;\n"
+                    "  if (CLI(\"vmm\\0/k\\0tap0\\0\" CFG) != 0 || vmm_g_info(0) != 2 || vmm_g_info(1) != 2) return 11;\n"
+                    "  if (CLI(\"vmm\\0/k\\0tap0\\0\" CFG \"\\0x\") != -1 || CLI(\"vmm\\0\\0tap0\\0\" CFG) != -1) return 12;\n"
+                    "  if (CLI(\"vmm\\0/k\\0\\0\" CFG) != -1 || CLI(\"vmm\\0/k\\0tap0\\0\" CFG \",0\") != -1) return 13;\n"
+                    "  static const char s[] = \"vmm\\0/k\\0tap0\\0\" CFG;\n"
                     "  if (cli(s, sizeof(s) - 1) != -1) return 15;\n"
                     "  /* 4) spawn order */\n"
                     "  static const int8_t want[] = {16, 17, 8, 9, 10, -1};\n"
@@ -4304,10 +4299,7 @@
                "(extern-c w-sigh \"w7e_sigalrm_handler\" () -> i64)\n"
                "(extern-c w-hits \"w7e_sigalrm_hits\" () -> i64)\n"
                "(extern-c s-clk \"vmm_sys_clk_ns\" ((clk i64) (ts i64)) -> i64)\n"
-               "(extern-c s-cal \"vmm_sys_cal_getppid\" ((ts i64) (it i64)) -> i64)\n"
                "(extern-c s-ioctl \"vmm_sys_ioctl\" ((fd i64) (req i64) (arg i64)) -> i64)\n"
-               "(extern-c s-mincore \"vmm_sys_mincore\" ((a i64) (sz i64) (r i64)) -> i64)\n"
-               "(extern-c s-yield \"vmm_sys_sched_yield\" () -> i64)\n"
                "(extern-c s-rand \"vmm_sys_getrandom\" ((b i64) (n i64) (a i64)) -> i64)\n"
                "(extern-c s-pread \"vmm_sys_pread_exact\" ((fd i64) (d i64) (n i64) (o i64) (m i64)) -> i64)\n"
                "(extern-c s-write \"vmm_sys_write_all\" ((fd i64) (b i64) (bl i64) (a i64) (n i64)) -> i64)\n"
@@ -4354,10 +4346,9 @@
                "(def main () -> i64 (!io !ffi)\n"
                "  (let* ((ts (c-calloc 1 16)) (buf (c-calloc 1 16384)) (scr (c-calloc 1 20000))\n"
                "         (dnp (mk-str \"/dev/null\"))\n"
-               "         (t0 (s-clk 1 ts)) (t1 (s-clk 1 ts)) (tr (s-clk 4 ts)) (tbad (s-clk 999 ts))\n"
-               "         (cal-ok (s-cal ts 200)) (cal-bad (s-cal ts 0)) (cal-neg (s-cal ts -5)))\n"
-               "    ;; 1. clock_gettime + cal_getppid + negative clock/iters.\n"
-               "    (if (not (and (> t0 0) (>= t1 t0) (> tr 0) (fx= tbad -22) (>= cal-ok 0) (fx= cal-bad -22) (fx= cal-neg -22))) 1\n"
+               "         (t0 (s-clk 1 ts)) (t1 (s-clk 1 ts)) (tr (s-clk 4 ts)) (tbad (s-clk 999 ts)))\n"
+               "    ;; 1. clock_gettime + invalid clock.\n"
+               "    (if (not (and (> t0 0) (>= t1 t0) (> tr 0) (fx= tbad -22))) 1\n"
                "      ;; 2. getrandom + bounds/null checks.\n"
                "      (let* ((r0 (s-rand buf 64 buf)) (r1 (s-rand buf 0 0)) (r2 (s-rand buf 16 0)))\n"
                "        (if (not (and (fx= r0 0) (any-nz buf 0 64) (fx= r1 0) (fx= r2 -22))) 2\n"
@@ -4407,7 +4398,7 @@
                "                              (fx= pbad -9) (fx= ec0 0) (fx= paft -9) (fx= ec1 1)\n"
                "                              (fx= cf0 0) (fx= (ffi-read-u32 fds 0) 4294967295)\n"
                "                              (fx= cfbad -22) (fx= cfovf -22) (fx= pcls -9))) 4\n"
-               "                  ;; 5. proc_kib, ioctl, mincore, sched_yield.\n"
+               "                  ;; 5. proc_kib, ioctl.\n"
                "                  (let* ((st-p (mk-str \"/proc/self/status\"))\n"
                "                         (no-p (mk-str \"/proc/self/does_not_exist_w7e\"))\n"
                "                         (k-hwm (mk-str \"VmHWM:\"))\n"
@@ -4415,14 +4406,8 @@
                "                         (hwm0 (s-prockib no-p buf 16384 buf k-hwm 6))\n"
                "                         (hwm-n (s-prockib 0 buf 16384 buf k-hwm 6))\n"
                "                         (io-n (s-ioctl -1 44544 0))\n"
-               "                         (io-b (s-ioctl 99999 44544 0))\n"
-               "                         (pg (c-mmap 0 4096 3 34 -1 0))\n"
-               "                         (mc0 (s-mincore pg 4096 scr))\n"
-               "                         (mcb (s-mincore 0 4096 scr))\n"
-               "                         (_um (c-munmap pg 4096))\n"
-               "                         (sy (s-yield)))\n"
-               "                    (if (not (and (> hwm 0) (fx= hwm0 0) (fx= hwm-n 0) (fx= io-n -9) (fx= io-b -9)\n"
-               "                                  (fx= mc0 0) (fx= mcb -22) (fx= sy 0))) 5\n"
+               "                         (io-b (s-ioctl 99999 44544 0)))\n"
+               "                    (if (not (and (> hwm 0) (fx= hwm0 0) (fx= hwm-n 0) (fx= io-n -9) (fx= io-b -9))) 5\n"
                "                      ;; 6. pin_cpu: invalid CPUs return -EINVAL (-22), 0xa5-filled orig returns 0 when pinned.\n"
                "                      (let* ((orig (c-calloc 1 128)) (want (c-calloc 1 128)) (sav (c-calloc 1 128))\n"
                "                             (p-neg (s-pin -1 orig 128 orig want 128 want))\n"
@@ -5637,7 +5622,7 @@
 
 (def- check-w7h-vmm-live ((work str)) -> bool (!fs-ro !exec !io)
   (let* ((r (sh/exec-timeout 120 nil (list "unshare" "-n" "/bin/sh" "-c" (w7h-live-script) "sh"
-                                           (cat work "/uk_vmm") (cat work "/w7e_bigtail.elf")
+                                           (cat work "/uk_vmm_run") (cat work "/w7e_bigtail.elf")
                                            (cat work "/w7h_live")) nil))
          (out (cat (at r 1) (at r 2)))
          (ls (s/split-lines out))
@@ -5660,6 +5645,46 @@
                      " s0=" (str s0) " s1=" (str s1) " " out)))))
 
 ;; Build everything, run static & unit gates, then run all 13 isolated KVM suites, four at a time.
+;; What the bench script's --vmm-args prints for options xs, or "rc=N" with the usage text on stderr.
+(def- vmm-args-of ((xs str)) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil (append (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/run_uk_web_bench.aln"
+                                                 "--vmm-args") (s/split-ws xs)) nil)))
+    (if (= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) (if (s/starts-with (at r 2) "Usage: ") "" " no usage")))))
+
+;; Kick modes (slots 60 and 61) planned for 2 vCPUs on cores 4 and 5 with their vhost workers on 4 and `vh1`.
+(def- kicks-of ((mode str) (vh1 str) (more str)) -> str (!fs-ro !exec)
+  (let* ((a (vmm-args-of (cat "--kernel /k --tap t --cpus 2 --ip 1.2.3.4 --pin 4,5 --mode " mode " --vhost-pin " vh1 " " more)))
+         (w (s/split-char a ",")))
+    (if (= (length w) 75) (cat (nth 59 w) (nth 60 w)) a)))
+
+;; True when every option list of xs is refused with exit 2 and the usage text.
+(def- vmm-args-reject-p ((xs (list str))) -> bool (!fs-ro !exec)
+  (or (null xs) (and (equal (vmm-args-of (car xs)) "rc=2") (vmm-args-reject-p (cdr xs)))))
+
+;; Configuration block of the bench script: a golden one, the kick plan (inline backend 3 only when every queue shares its
+;; vCPU's core, without --calibrate 1 or --inline-net 0; 2 only on vhost cores of their own) and refused options.
+(def- check-vmm-args () -> bool (!fs-ro !exec !io)
+  (let ((ok "--kernel /k --tap tap0 --cpus 2 --ip 10.0.0.22 --mode poll"))
+    (and (check "w8/vmm-args-golden" (equal (vmm-args-of ok) (cat "'/k' 'tap0' '" (cfg-2v2q) "'")) (vmm-args-of ok))
+         (check "w8/vmm-args-quoting" (s/starts-with (vmm-args-of (s/replace-all ok "tap0" "t'0")) "'/k' 't'\\''0' '") "")
+         (check "w8/vmm-args-kick-plan"
+                (and (equal (kicks-of "halt" "4,5" "") "33") (equal (kicks-of "halt" "4,5" "--calibrate 1") "11")
+                     (equal (kicks-of "halt" "4,5" "--inline-net 0") "11") (equal (kicks-of "halt" "4,6" "") "10")
+                     (equal (kicks-of "poll" "6,7" "--busyloop-us 50") "22") (equal (kicks-of "poll" "6,6" "--busyloop-us 50") "00"))
+                (kicks-of "halt" "4,5" ""))
+         (check "w8/vmm-args-rejects"
+                (vmm-args-reject-p
+                  (list "" "--bogus 1" "--kernel /k --tap t --cpus 2 --ip 1.2.3.4" (cat ok " --cpus 3") (cat ok " --port")
+                        (cat ok " --port 65536") (cat ok " --port -1") (cat ok " --queues 9") (cat ok " --pin 1")
+                        (cat ok " --pin 1,1024") (cat ok " --pin 1,") (cat ok " --vhost-pin 1,2,3") (cat ok " --steer x")
+                        "--kernel /k --tap t --cpus 2 --mode poll --ip 1.2.3" "--kernel /k --tap t --cpus 2 --mode poll --ip 1.2.3.256"))
+                "accepted"))))
+
+;; Configuration block of 2 vCPUs with 2 queues in poll mode at 10.0.0.22, all other options at their defaults.
+(def- cfg-2v2q () -> str
+  (cat "0,0,2,2,369098762,0,80,0,0,0,0,1,0,1,0,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,"
+       "0,1,0,0,0,0,0,0,1,2,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"))
+
 ;; Hex `--cpu-mask` the bench script's pure-Alien converter prints for CPU list cl: (rc stdout stderr).
 (def- mask-of ((cl str)) -> any (!fs-ro !exec)
   (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/run_uk_web_bench.aln"
@@ -5780,6 +5805,7 @@
          (check-uk-h1-fast)
          (check-gen-readme work)
          (check-cpu-mask-converter)
+         (check-vmm-args)
          (check-loadgen-cpu-mask work)
          (check "w3/prep-security-fixtures" (prep-security-fixtures work) "fixture build failed")
          (check "w4/prep-udp-burst" (prep-udp-burst work) "udp_burst build failed")
@@ -5788,37 +5814,37 @@
                             (suite-job work "poll" 4 1) (suite-job work "halt" 4 1)
                             (suite-job work "halt" 1 0)
                             (vec "w3-diff" (list "unshare" "-n" "/bin/sh" "-c" (aw-diff-script) "sh"
-                                                 (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                 (cat work "/uk_vmm_run") (cat work "/uk_alienweb.elf")
                                                  (cat work "/uk_http_probe") (cat work "/w3-diff")
                                                  (cat work "/bench_web_alien"))
                                  nil nil 300)
                             (vec "w3-scale" (list "unshare" "-n" "/bin/sh" "-c" (aw-scale-simd-script) "sh"
-                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                  (cat work "/uk_vmm_run") (cat work "/uk_alienweb.elf")
                                                   (cat work "/loadgen") (cat work "/w3-scale"))
                                  nil nil 300)
                             (vec "w3-sec" (list "unshare" "-n" "/bin/sh" "-c" (w3-security-script) "sh"
-                                                (cat work "/uk_vmm") (cat work "/uk_alienweb.elf") work)
+                                                (cat work "/uk_vmm_run") (cat work "/uk_alienweb.elf") work)
                                  nil nil 300)
                             (vec "w4-burst" (list "unshare" "-n" "/bin/sh" "-c" (aw-burst-script) "sh"
-                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                  (cat work "/uk_vmm_run") (cat work "/uk_alienweb.elf")
                                                   (cat work "/loadgen") (cat work "/udp_burst") (cat work "/w4-burst"))
                                  nil nil 300)
                             (vec "w6-spsc" (list "unshare" "-n" "/bin/sh" "-c" (aw-spsc-script) "sh"
-                                                 (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                 (cat work "/uk_vmm_run") (cat work "/uk_alienweb.elf")
                                                  (cat work "/loadgen") (cat work "/bench_web_alien")
                                                  (cat work "/w6-spsc") (cat work "/pipe_slow"))
                                  nil nil 300)
                             (vec "w7-overload" (list "unshare" "-n" "/bin/sh" "-c" (aw-overload-script) "sh"
-                                                     (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                     (cat work "/uk_vmm_run") (cat work "/uk_alienweb.elf")
                                                      (cat work "/uk_http_probe") (cat work "/w7-overload"))
                                  nil nil 300)
                             (vec "w7r-live" (list "unshare" "-n" "/bin/sh" "-c" (w7r-live-script) "sh"
-                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                  (cat work "/uk_vmm_run") (cat work "/uk_alienweb.elf")
                                                   (cat work "/loadgen") (cat work "/bench_web_alien")
                                                   (cat work "/w7r-live") (cat work "/pipe_slow"))
                                  nil nil 300)
                             (vec "w7r-path" (list "unshare" "-n" "/bin/sh" "-c" (w7r-path-script) "sh"
-                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                  (cat work "/uk_vmm_run") (cat work "/uk_alienweb.elf")
                                                   (cat work "/bench_web_alien") (cat work "/w7r-path"))
                                  nil nil 300)))
                 (rs (sh/run-parallel 4 jobs)))

@@ -763,14 +763,14 @@
     (call-leaf must io r (msg "KVM_GET_SUPPORTED_CPUID"))
     (return 0)))
 
-;; Records what CPUID entry o (subleaf 0) says, after KMD_NO_PCID (env bit 9) hid PCID. Returns 1 for long mode, NX and
+;; Records what CPUID entry o (subleaf 0) says, after KMD_NO_PCID hid PCID. Returns 1 for long mode, NX and
 ;; SYSCALL, 2 for XSAVE, else 0.
 (def- cpuid_entry ((io (slice u8 mut)) (o i64)) -> i64
   (let ((leaf i64 (field-get Cpuid leaf io o)) (ebx i64 (field-get Cpuid ebx io o))
         (ecx i64 (field-get Cpuid ecx io o)))
     (cond
       ((= leaf 1)
-       (if (!= (bit-and (field-get K3 env io 0) 0x200) 0) (set! ecx (bit-and ecx 0xfffdffff)))
+       (if (= (call-leaf env_one io $env-no-pcid) 1) (set! ecx (bit-and ecx 0xfffdffff)))
        (field-put! Cpuid ecx io o ecx)
        (field-put! K3 pcid io 0 (bit-and (shr ecx 17) 1))
        (return (bit-and (shr ecx 25) 2)))
@@ -784,7 +784,7 @@
     (return 0)))
 
 ;; Reads the guest's CPU features from the CPUID table, before any IDT gate with clac exists. INVPCID is hidden without
-;; PCID and by KMD_NO_INVPCID (env bit 10). Returns 1 when the guest can run, else 0.
+;; PCID and by KMD_NO_INVPCID. Returns 1 when the guest can run, else 0.
 (def- cpu_features ((io (slice u8 mut))) -> i64
   (let ((n i64 (load-u32 io $cpuid)) (i i64 0) (got i64 0))
     (if (> n 4096) (return 0))
@@ -797,7 +797,7 @@
       (let* ((o i64 (+ (+ $cpuid 8) (* i (sizeof Cpuid)))) (ebx i64 (field-get Cpuid ebx io o)))
         (if (and (= (field-get Cpuid leaf io o) 7) (= (field-get Cpuid subleaf io o) 0))
           (progn
-            (if (or (= (field-get K3 pcid io 0) 0) (!= (bit-and (field-get K3 env io 0) 0x400) 0))
+            (if (or (= (field-get K3 pcid io 0) 0) (= (call-leaf env_one io $env-no-invpcid) 1))
               (set! ebx (bit-and ebx 0xfffffbff)))
             (field-put! Cpuid ebx io o ebx)
             (field-put! K3 invpcid io 0 (bit-and (shr ebx 10) 1)))))

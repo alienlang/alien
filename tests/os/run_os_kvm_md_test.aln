@@ -283,12 +283,12 @@
     (cons (sub raw 0 32) "not a regular file of a plausible size")
     (cons (sub raw 0 4096) "phdr file span out of bounds")))
 
-;; Run kvm_md_bench with --kvm-dev /nonexistent so any rejection proves validation ran BEFORE /dev/kvm open.
+;; Run the VMM with --kvm-dev /nonexistent so any rejection proves validation ran BEFORE /dev/kvm open.
 (def- run-bad-elf-case ((work str) (idx i64) (img str) (want str)) -> str (!fs-ro !fs !exec)
   (let* ((path (cat work "/bad-k3-" (str idx) ".elf"))
          (_ (write-file path img))
          (r (sh/exec-timeout 15 nil
-              (list (cat work "/kvm_md_bench") "--kvm-dev" "/nonexistent/w18-no-kvm"
+              (list (cat work "/kvm_md") "--kvm-dev" "/nonexistent/w18-no-kvm"
                     "--kernel" path "--offsets" (cat work "/offsets.txt")
                     "--layout" (cat work "/aos_layout.bin") "witness") nil))
          (err (at r 2)))
@@ -306,14 +306,16 @@
 ;; VMM. The cases of elf-phdr-cases cover --kernel.
 (def- check-rw-align ((work str) (raw str) (p1 i64)) -> str (!fs-ro !fs !exec)
   (let* ((exe (cat work "/kvm_md_bench")) (img (cat work "/bad-k3-align.elf")) (linked (cat work "/bad-k3-align-vmm"))
+         (run (cat work "/kvm_md"))
          (bytes (read-file exe)) (at-img (string-find bytes (sub raw 0 (fx+ p1 56)) 0))
          (_ (write-file img (patch-bytes raw (fx+ p1 48) (bytes-u64 8192))))
          (cp (sh/exec-timeout 10 nil (list "cp" exe linked) nil))
          (_ (write-file linked (patch-bytes bytes (fx+ (if (fx< at-img 0) 0 at-img) (fx+ p1 48)) (bytes-u64 8192))))
          (pos (sh/exec-timeout 15 nil
-                (append (list "env" (single-var) exe "--kvm-dev" "/nonexistent/w18-no-kvm" img
+                (append (list "env" (single-var) run "--kvm-dev" "/nonexistent/w18-no-kvm" img
                               (cat work "/offsets.txt") "1" "1000") (test-cpus)) nil))
-         (emb (sh/exec-timeout 15 nil (list linked "--kvm-dev" "/nonexistent/w18-no-kvm" "witness") nil))
+         (emb (sh/exec-timeout 15 (env-pairs (list (cat "KMD_VMM=" linked)))
+                (list run "--kvm-dev" "/nonexistent/w18-no-kvm" "witness") nil))
          (want (cat "kvm_md_bench: cannot load ELF64 guest kernel: PT_LOAD p_align is not the 4 KiB guest page size\n")))
     (if (and (fx>= at-img 0) (fx= (at cp 0) 0) (fx= (at pos 0) 1) (equal (at pos 2) want) (fx= (at emb 0) 1)
              (equal (at emb 2) want))
@@ -328,7 +330,7 @@
          (path (cat work "/bad-k3-layout.bin"))
          (_ (write-file path bad))
          (r (sh/exec-timeout 15 nil
-              (list (cat work "/kvm_md_bench") "--kvm-dev" "/nonexistent/w18-no-kvm"
+              (list (cat work "/kvm_md") "--kvm-dev" "/nonexistent/w18-no-kvm"
                     "--kernel" (cat work "/aos.elf") "--offsets" (cat work "/offsets.txt")
                     "--layout" path "witness") nil))
          (err (at r 2)))
@@ -347,7 +349,7 @@
        (let ((m (sh/exec-timeout 10 nil (list mk path) "")))
          (if (not (fx= (at m 0) 0)) (cat "mkfifo failed: " (s/trim (at m 2)))
            (let* ((r (sh/exec-timeout 10 nil
-                       (list (cat work "/kvm_md_bench") "--kvm-dev" "/nonexistent/w18-no-kvm"
+                       (list (cat work "/kvm_md") "--kvm-dev" "/nonexistent/w18-no-kvm"
                              "--kernel" path "--offsets" (cat work "/offsets.txt")
                              "--layout" (cat work "/aos_layout.bin") "witness") nil))
                   (err (at r 2)))
@@ -425,8 +427,19 @@
 ;; Verify all 26 invalid CLI invocations exit 2 with Usage: on stderr.
 (def- check-cli-args ((work str)) -> sym (!fs-ro !exec !io)
   (let* ((cases (bad-cli-cases))
-         (why (run-bad-cli (cat work "/kvm_md_bench") cases 0)))
-    (report (fx= (len why) 0) "kvm_md_bench strict CLI parsing (exit 2 with Usage:)"
+         (raw (s/split-ws "- - - - 1 0 0 0 1 0 0 1 9"))
+         (why (cat (run-bad-cli (cat work "/kvm_md") cases 0)
+                   ;; The VMM itself: too few and too many arguments, junk, and numbers out of range.
+                   (run-bad-cli (cat work "/kvm_md_bench")
+                     (list nil raw (append raw (list "0" "0")) (append raw (list "x")) (append raw (list "3601"))
+                           (append (s/split-ws "- - - - 5 0 0 0 1 0 0 1 9") (list "0"))
+                           ;; A kernel without offsets and layout, a probe with two vCPUs or without KVM, too few
+                           ;; iterations, equal CPUs.
+                           (s/split-ws "- k - - 1 0 0 0 1 0 0 1 9 0") (s/split-ws "- - - - 1 0 0 0 1 0 0 0 9 0")
+                           (s/split-ws "- - - - 1 0 0 0 1 0 0 33 9 0")
+                           (s/split-ws "- k o - 0 0 0 0 1 1 999 0 9 0") (s/split-ws "- k o - 0 0 0 1 1 1 1000 0 9 0")
+                           (append (s/split-ws "- - - - 1 0 0 0 1024 0 0 1 9") (list "0"))) 0))))
+    (report (fx= (len why) 0) "kvm_md strict CLI parsing (exit 2 with Usage:)"
             (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " bad CLI cases exit 2") why))))
 
 ;; Put the same words in front of every argument vector.
@@ -435,7 +448,7 @@
 
 ;; Verify EXIT_NO_KVM (77) propagation for missing, /dev/null, directory, and FIFO KVM devices, plus rc=1 under KMD_REQUIRE_KVM=1.
 (def- check-no-kvm-77 ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
-  (let* ((exe (cat work "/kvm_md_bench"))
+  (let* ((exe (cat work "/kvm_md"))
          (bench (append (list "--kvm-dev" "/nonexistent/w18-no-kvm" (cat work "/aos.elf") (cat work "/offsets.txt") "1"
                               "1000") (test-cpus)))
          (kfifo (cat work "/no-kvm-fifo"))
@@ -448,6 +461,7 @@
                     (list "--kvm-dev" "/nonexistent/w18-no-kvm" "probe")
                     (list "--kvm-dev" "/nonexistent/w18-no-kvm" "verify")
                     (list "--kvm-dev" "/nonexistent/w18-no-kvm" "--io-case" "0" "io_test")
+                    (list "--kvm-dev" "/nonexistent/it's * two\nlines\n" "witness")
                     (list "--kvm-dev" "/dev/null" "witness")
                     (list "--kvm-dev" work "witness")
                     bench)
@@ -484,7 +498,7 @@
 
 ;; Verify live KVM_EXIT_IO fail-closed policy across unmodeled port, bad widths, and IN direction.
 (def- check-live-io-policy ((work str)) -> sym (!fs-ro !exec !io)
-  (let* ((exe (cat work "/kvm_md_bench"))
+  (let* ((exe (cat work "/kvm_md"))
          (cases (list
                   (cons "0" "access to an unmodeled I/O port")
                   (cons "1" "disallowed I/O access width or count")
@@ -496,7 +510,7 @@
 
 ;; Verify live KVM probe, 32-vector IDT, exact 3/3 Ring-3 AC/DF flag-leak witness, UMIP witness, and --kernel boot.
 (def- check-live-witnesses ((work str)) -> (list sym) (!fs-ro !exec !io)
-  (let* ((exe (cat work "/kvm_md_bench"))
+  (let* ((exe (cat work "/kvm_md"))
          (rp (sh/exec-timeout 30 nil (list exe "--timeout" "20" "probe") nil))
          (rw (sh/exec-timeout 30 nil (list exe "--timeout" "20" "witness") nil))
          (rk (sh/exec-timeout 30 nil (list exe "--timeout" "20" "--kernel" (cat work "/aos.elf")
@@ -533,7 +547,7 @@
 ;; Verify live K3 probes and functional parity across all 8/8 K3 workloads (both Alien-S and C -O3 arms), or across the
 ;; five without vCPU 1 when only one CPU is available.
 (def- check-live-k3-parity ((work str)) -> sym (!fs-ro !exec !io)
-  (let* ((exe (cat work "/kvm_md_bench"))
+  (let* ((exe (cat work "/kvm_md"))
          (rv (sh/exec-timeout 120 nil (list exe "--timeout" "90" "verify") nil))
          (vline (line-with (at rv 1) "verify ok "))
          (got-wl (ifield vline "workloads"))
@@ -619,8 +633,8 @@
              (l (sh/exec-in-dir work nil
                   (list "gcc" "-std=gnu11" "-O2" "-no-pie" "-pthread" "-I" src "shim-test.o" (cat src "/kvm_md_linux.c")
                         (cat src "/kvm_md_stubs.S") "kvm_md_host.o" "kvm_md_embedded.S" "-o" exe) nil))
-             (r (sh/exec-in-dir work (env-pairs (list "KMD_NO_LINUX=1" (single-var)))
-                  (append (list exe "--no-kvm" (cat work "/aos.elf") (cat work "/offsets.txt") "1" "2000") (test-cpus))
+             (r (sh/exec-in-dir work (env-pairs (list "KMD_NO_LINUX=1" (single-var) (cat "KMD_VMM=" exe)))
+                  (append (list (cat work "/kvm_md") "--no-kvm" (cat work "/aos.elf") (cat work "/offsets.txt") "1" "2000") (test-cpus))
                   nil))
              (ok (and (equal why "") (fx= (at l 0) 0) (fx= (at r 0) 0) (s/contains (at r 1) "META fuzz_hash ")
                       (s/contains (at r 1) "SAMPLE sip fault_respawn c_sip "))))
@@ -698,7 +712,7 @@
        "#include <linux/virtio_config.h>\n#include <linux/virtio_blk.h>\n#include <linux/virtio_mmio.h>\n#include "
        "<sched.h>\n"
        "#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n"
-       "#include <sys/syscall.h>\n#include <sys/time.h>\n#include <sys/uio.h>\n#include <sys/utsname.h>\n#include "
+       "#include <sys/syscall.h>\n#include <sys/time.h>\n#include "
        "<time.h>\n"
        "#include <asm/processor-flags.h>\n#include \"kvm_md_policy.h\"\n#include \"kvm_md_host_abi.h\"\n"
        "#include \"kvm_md_host_gen.h\"\n"))
@@ -710,9 +724,7 @@
        "EQ(sizeof(struct kvm_msr_entry), 16) EQ(offsetof(struct kvm_msr_entry, data), 8)\n"
        "EQ(sizeof(struct kvm_xcrs), 392) EQ(offsetof(struct kvm_xcrs, xcrs[0].value), 16) EQ(offsetof(struct "
        "kvm_xcrs, nr_xcrs), 0)\n"
-       "EQ(offsetof(struct kvm_cpuid2, entries), 8) EQ(sizeof(struct kvm_mp_state), 4) EQ(sizeof(struct iovec), 16)\n"
-       "EQ(sizeof(((struct utsname *)0)->sysname), 65) EQ(offsetof(struct utsname, release), 130) "
-       "EQ(sizeof(cpu_set_t), 128)\n"
+       "EQ(offsetof(struct kvm_cpuid2, entries), 8) EQ(sizeof(struct kvm_mp_state), 4) EQ(sizeof(cpu_set_t), 128)\n"
        "#define GEO(c) _Static_assert(c, #c);\n"
        "GEO(G_KPT + 7 * 4096 <= G_IST0_LO) GEO(G_KPT >= G_VQ + LEN_VQ) GEO(G_POOL % 0x200000 == 0) GEO(G_AOS_HI <= "
        "G_POOL)\n"
@@ -756,7 +768,6 @@
        "\"50000000\"};\n"
        "  for (unsigned i = 0; i < sizeof text / sizeof *text; ++i) {\n    uint64_t v; const char *s = text[i];\n"
        "    const uint64_t r[][2] = {{0, 3}, {1, 3600}, {1000, 50000000}, {0, 1023}};\n"
-       "    CHECK(k3_path_ok(S(s)) == kmd_path_arg_valid(s));\n"
        "    CHECK((uint64_t)k3_fnv(S(s), (int64_t)14695981039346656037ull) == kmd_fnv1a64((const uint8_t *)s, "
        "strlen(s)));\n"
        "    for (int j = 0; j < 4; ++j) CHECK(k3_parse_dec(S(s), (int64_t)r[j][0], (int64_t)r[j][1]) ==\n"
@@ -928,7 +939,7 @@
 ;; Run every scripted case and return "" or the first one whose stderr or stdout differs.
 (def- run-trap-cases ((work str) (cases (list (list str)))) -> str (!fs-ro !exec)
   (if (null cases) ""
-    (let* ((c (car cases)) (exe (cat work "/kvm_md_bench"))
+    (let* ((c (car cases)) (exe (cat work "/kvm_md"))
            (files (cat "--kernel " work "/aos.elf --offsets " work "/offsets.txt --layout " work "/aos_layout.bin"))
            (args (s/split-ws (s/replace-all (nth 1 c) "FILES" files)))
            (vars (cons (cons "LD_PRELOAD" (cat work "/trap.so")) (env-pairs (s/split-char (nth 0 c) ";"))))
@@ -981,7 +992,7 @@
            (own (append (s/split-char (nth 0 c) ";") (list "KMD_ONLY=cr3_pcid_ipc" (single-var))))
            (vars (if (s/contains (nth 0 c) "T_DENY") own (cons "T_DENY=38 0" own)))
            (r (sh/exec-in-dir work (cons (cons "LD_PRELOAD" (cat work "/trap.so")) (env-pairs vars))
-                (append (list "timeout" "60" (cat work "/kvm_md_bench")) (s/split-ws line)) nil)))
+                (append (list "timeout" "60" (cat work "/kvm_md")) (s/split-ws line)) nil)))
       (if (and (equal (str (at r 0)) code) (equal (sample-arms (s/split-lines (at r 1)) nil) (nth 3 c))
                (fx= (occurrences (at r 2) "guest run timed out") (if late 1 0))
                (not (and late (s/starts-with (at r 1) "skip: "))))
@@ -1017,10 +1028,11 @@
 ;; Verify on the live guest that --timeout ends a long run with 124 and one message, that SIGALRM and SIGUSR1 from other
 ;; processes neither end nor fail a run, and that a full stdout does not change the exit code of a finished mode.
 (def- check-live-signals ((work str)) -> sym (!fs-ro !exec !io)
-  (let* ((exe (cat work "/kvm_md_bench")) (files (cat work "/aos.elf " work "/offsets.txt"))
+  (let* ((exe (cat work "/kvm_md")) (files (cat work "/aos.elf " work "/offsets.txt"))
          (late (run-sh (cat (single-var) " " exe " --timeout 1 " files " 9 5000000 " (string-join (test-cpus) " "))))
          (kicked (run-sh
-                   (cat exe " verify & p=$!; for s in ALRM USR1 ALRM USR1 ALRM; do sleep 0.05; kill -$s $p; done; "
+                   (cat "A=$(./build/alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_md_bench.aln --vmm-args verify); "
+                        "eval \"exec " exe "_bench $A\" & p=$!; for s in ALRM USR1 ALRM USR1 ALRM; do sleep 0.05; kill -$s $p; done; "
                         "wait $p")))
          (full (run-sh (cat exe " probe > /dev/full; echo rc=$?; " exe " witness 2> /dev/full; echo rc=$?")))
          (ok (and (fx= (at late 0) 124) (fx= (occurrences (at late 2) "guest run timed out") 1)

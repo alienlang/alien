@@ -103,7 +103,7 @@ that own none, so most of the core budget renders HTML while only the I/O queues
   `aw-5v3q-spsc-8c` (3 + 2 + 3), selectable in
   [`run_uk_web_bench.aln`](../../../bench/alien_os/uk_web/run_uk_web_bench.aln). Every vCPU polls, so none of them
   takes the nested `HLT` exit, `poll()` sleep and eventfd wake that cap halt-mode W4 at low connections per vCPU.
-- Partitioning: `vmm_partition_devs` in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln)
+- Partitioning: `vmm-config` in [`run_uk_web_bench.aln`](../../../bench/alien_os/uk_web/run_uk_web_bench.aln)
   accepts `nqueues < ncpu`: vCPUs `0..nqueues-1` own one queue each and the helper vCPUs own zero (while `uk_vmm.c`
   stays at `898` LOC, net `-85` LOC from `983`, including zero-queue helper telemetry). `vmm_build_prefault_list`
   prefaults the SPSC control page and each helper's slabs on its own vCPU thread.

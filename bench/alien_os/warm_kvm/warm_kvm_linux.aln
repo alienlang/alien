@@ -93,7 +93,7 @@
   (let ((arm i64 (static-get rival)) (r i64 (static-get linuxRound)))
     (if (!= (call-leaf collect_child pid) 0)
       (progn
-        (if (or (!= arm 12) (!= r 0)) (return (call-leaf error_code 17)))
+        (if (or (!= arm 12) (!= r 0)) (return (call-leaf error_code 1)))
         (static-set! unsharePath 0))
       (call-leaf sample arm r (static-get launchNs)))
     (if (= arm 12) (return (call-leaf next_round)))
@@ -104,10 +104,10 @@
 (def- linux_step () -> i64
   (if (= (static-get rival) 11)
     (progn
-      (if (!= (call-leaf fork_exec) 0) (return (call-leaf error_code 17)))
+      (if (!= (call-leaf fork_exec) 0) (return (call-leaf error_code 1)))
       (call-leaf sample 11 (static-get linuxRound) (static-get launchNs))
       (if (= (static-get unsharePath) 0) (return (call-leaf next_round)))
       (static-set! rival 12)))
-  (if (!= (call-leaf begin_child) 0) (return (call-leaf error_code 17)))
+  (if (!= (call-leaf begin_child) 0) (return (call-leaf error_code 1)))
   (if (and (= (load-u32 wk_io 516) 1) (!= (linux-syscall 72 1 2 0) 0)) (return (call-leaf warm_spawn_done -1)))
   (return 101))

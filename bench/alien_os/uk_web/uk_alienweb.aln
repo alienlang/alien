@@ -942,7 +942,7 @@
                 (PH-POLL) 0 rr-dev 0 0 0 0 0 nil handler w4-fn write-fn write3-fn))))))))
 
   ;; Per-vCPU guest entrypoint exported as C symbol `uk_main` (called by uk_vmm with q/s/mmio slices in rdi..r9).
-  ;; Helper render-worker vCPUs receive q-len == 0 (assigned by vmm_partition_devs when nqueues < ncpu) and enter the
+  ;; Helper render-worker vCPUs receive q-len == 0 (set by the launch configuration when nqueues < ncpu) and enter the
   ;; pure-Alien guest-RAM SPSC worker loop; I/O vCPUs bring up their TAP devices first and overlap app setup with ARP/TCP.
   (def uk-main ((q-ptr i64) (q-len i64) (s-ptr i64) (s-len i64) (m-ptr i64) (m-len i64)) -> i64 (!io !ffi !try)
     (if (fx= q-len 0)

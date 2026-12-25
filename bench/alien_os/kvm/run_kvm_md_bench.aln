@@ -6,6 +6,8 @@
 ;;; runs the AlienOS Layer-2 ACR actor arms on the same CPUs, checks that every arm of a workload agrees on its
 ;;; checksum, prints the tables and optionally writes OUT_JSON and OUT_SVG. Without /dev/kvm (or with
 ;;; ALIEN_KVM_MD_NO_KVM=1) the guest arms report [SKIP]; the single-address-space and host arms still run.
+;;; `run_kvm_md_bench.aln --vmm-args OPTIONS` prints the VMM's arguments (vmm-usage). The builder's launcher WORK/kvm_md
+;;; takes the same OPTIONS and KMD_* variables and starts the VMM with them.
 
 (import sh :as sh)
 (import str :as s)
@@ -57,6 +59,136 @@
     ((equal wl "smp_tlb_shootdown") "mprotect_ro_xcore")
     ((equal wl "smp_ipc") "futex_2core")
     (t "shm_spin_2core")))
+
+;; Options of the VMM launcher.
+(def- vmm-usage () -> str
+  (cat "Usage: kvm_md AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU0 CPU1 [--no-kvm]\n"
+       "       kvm_md [--kernel ELF --offsets FILE --layout FILE] [--kvm-dev PATH]\n"
+       "          [--timeout 1..3600] [--io-case 0..3] [--cpu0 N] [--cpu1 N]\n"
+       "          probe|witness|verify|io_test"))
+
+;; Strict unsigned decimal v in lo..hi, or nil.
+(def- dec ((v str) (lo i64) (hi i64)) -> (? i64)
+  (let ((n (if (s/digits-p v) (s/parse-uint v) nil))) (if (or (null n) (< n lo) (> n hi)) nil n)))
+
+;; Path argument v, or nil when it is empty or looks like an option.
+(def- path-arg ((v str)) -> (? str) (if (or (equal v "") (s/starts-with v "-")) nil v))
+
+;; Checked value v of VMM option k, or nil.
+(def- opt-value ((k str) (v str)) -> any
+  (cond
+    ((member k (list "--kernel" "--offsets" "--layout" "--kvm-dev")) (path-arg v))
+    ((equal k "--timeout") (dec v 1 3600))
+    ((equal k "--io-case") (dec v 0 3))
+    ((member k (list "--cpu0" "--cpu1")) (dec v 0 1023))
+    (t nil)))
+
+;; Collects option values and, under "", the positional words in reverse. Nil for an unknown, repeated or bad option.
+(def- vmm-opts ((xs (list str)) (m map)) -> (? map)
+  (cond
+    ((null xs) m)
+    ((not (s/starts-with (car xs) "-")) (vmm-opts (cdr xs) (put m "" (cons (car xs) (get-or m "" nil)))))
+    ((has m (car xs)) nil)
+    ((equal (car xs) "--no-kvm") (vmm-opts (cdr xs) (put m "--no-kvm" t)))
+    ((or (null (cdr xs)) (null (opt-value (car xs) (cadr xs)))) nil)
+    (t (vmm-opts (cddr xs) (put m (car xs) (opt-value (car xs) (cadr xs)))))))
+
+;; The first two CPUs of this process's affinity mask, the same one twice if there is only one.
+(def- default-cpus () -> (list i64) (!fs-ro !try)
+  (let* ((m (sh/read-file-or "/proc/self/status" "")) (i (string-find m "Cpus_allowed_list:" 0))
+         (ranges (if (< i 0) nil (s/split-char (s/trim (car (s/split-lines (sub m (+ i 18) (len m))))) ",")))
+         (ends (lambda (r) (map-uint (s/split-char r "-"))))
+         (a (if (null ranges) (list 0 1) (funcall ends (car ranges)))))
+    (cond
+      ((pairp (cdr a)) (list (car a) (+ (car a) 1)))
+      ((pairp (cdr ranges)) (list (car a) (car (funcall ends (cadr ranges)))))
+      (t (list (car a) (car a))))))
+
+(def- map-uint ((xs (list str))) -> (list i64)
+  (if (null xs) nil (cons (or (s/parse-uint (car xs)) 0) (map-uint (cdr xs)))))
+
+;; Position of x in xs, or `none`.
+(def- index-of ((x str) (xs (list str)) (i i64) (none i64)) -> i64
+  (cond ((null xs) none) ((equal x (car xs)) i) (t (index-of x (cdr xs) (+ i 1) none))))
+
+;; "MODE" run: (mode rounds iters cpu0 cpu1), or nil. The three image files are given together or not at all, so that an
+;; external kernel never mixes with linked offsets or skips the layout check. --cpu0 alone means a single vCPU.
+(def- mode-run ((m map) (name str)) -> (? list) (!fs-ro !try)
+  (let* ((mode (index-of name (list "probe" "witness" "verify" "io_test") 1 0)) (c0 (get-or m "--cpu0" nil))
+         (c1 (get-or m "--cpu1" nil)) (files (list (has m "--kernel") (has m "--offsets") (has m "--layout"))))
+    (if (or (= mode 0) (has m "--no-kvm") (not (eq (= mode 4) (has m "--io-case"))) (and c1 (null c0))
+            (and (member t files) (member nil files)))
+      nil
+      (append (list mode 0 0) (cond (c1 (list c0 c1)) (c0 (list c0 c0)) (t (default-cpus)))))))
+
+;; "AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU0 CPU1" run in the same form, or nil.
+(def- bench-run ((m map) (pos (list str))) -> (? list)
+  (let ((nums (list (dec (nth 2 pos) 1 99) (dec (nth 3 pos) 1000 50000000) (dec (nth 4 pos) 0 1023)
+                    (dec (nth 5 pos) 0 1023))))
+    (if (or (member nil nums) (null (path-arg (car pos))) (null (path-arg (cadr pos))) (has m "--kernel")
+            (has m "--offsets") (has m "--io-case") (has m "--cpu0") (has m "--cpu1"))
+      nil (cons 0 nums))))
+
+;; The VMM's 14 arguments for a run with paths `files` (vmm-args), or a usage error. Without a second CPU, and in every
+;; mode but verify and the benchmark, there is a single vCPU.
+(def- run-words ((m map) (run list) (files (list str)) (env (map str (? str)))) -> (pair bool (list str))
+  (let* ((one (lambda (name bit) (if (equal (get-or env name nil) "1") bit 0)))
+         (mode (car run)) (same (= (nth 3 run) (nth 4 run))) (asked (> (funcall one "KMD_SINGLE_VCPU" 1) 0))
+         (single (or asked (and (> mode 0) (or same (not (= mode 3))))))
+         (wl (or (get-or env "KMD_ONLY" nil) "")) (wd (or (get-or env "KMD_WATCHDOG_SECS" nil) ""))
+         (secs (if (equal wd "") 0 (dec wd 1 3600)))
+         (bits (+ (if single 1 0) (funcall one "KMD_NO_PCID" 2) (funcall one "KMD_NO_INVPCID" 4)
+                  (funcall one "KMD_REQUIRE_KVM" 8) (if (get-or env "KMD_NO_LINUX" nil) 16 0)
+                  (if (has m "--no-kvm") 32 0))))
+    (cond
+      ((and (= mode 0) (not (eq single same)))
+       (cons nil (list "Usage: kvm_md: CPU0 and CPU1 must differ unless KMD_SINGLE_VCPU=1")))
+      ((null secs) (cons nil (list (cat "Usage: kvm_md: bad KMD_WATCHDOG_SECS '" wd "'"))))
+      (t (cons t (cons (get-or m "--kvm-dev" "-")
+                       (append files
+                         (map-str (list mode (get-or m "--timeout" 0) (get-or m "--io-case" 0) (nth 3 run) (nth 4 run)
+                                        (nth 1 run) (nth 2 run) bits (if (equal wl "") 9 (index-of wl (workloads) 0 8))
+                                        secs)))))))))
+
+(def- map-str ((xs list)) -> (list str) (if (null xs) nil (cons (str (car xs)) (map-str (cdr xs)))))
+
+;; x as one word of sh.
+(def- quoted-word ((x str)) -> str (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+(def- quoted-words ((xs (list str))) -> str
+  (if (null xs) "" (cat (quoted-word (car xs)) (if (null (cdr xs)) "" " ") (quoted-words (cdr xs)))))
+
+;; Turns the options of a run and the KMD_* environment into (t . VMM arguments) or (nil . usage lines). A bad
+;; KMD_WATCHDOG_SECS is a usage error in every mode, before the VMM looks for /dev/kvm.
+(def- vmm-args ((xs (list str))) -> (pair bool (list str)) (!fs-ro !exec !try)
+  (let* ((m (or (vmm-opts xs (map)) (map))) (pos (reverse (get-or m "" nil))) (n (length pos))
+         (run (cond ((= n 1) (mode-run m (car pos))) ((= n 6) (bench-run m pos)) (t nil))))
+    (if (null run) (cons nil (list (vmm-usage)))
+      (run-words m run
+        (if (= n 6) (list (car pos) (cadr pos) (get-or m "--layout" "-"))
+          (list (get-or m "--kernel" "-") (get-or m "--offsets" "-") (get-or m "--layout" "-")))
+        (sh/getenv-many (list "KMD_SINGLE_VCPU" "KMD_NO_PCID" "KMD_NO_INVPCID" "KMD_REQUIRE_KVM" "KMD_NO_LINUX"
+                              "KMD_ONLY" "KMD_WATCHDOG_SECS"))))))
+
+;; Value of the first "key : value" line of text, or "".
+(def- colon-field ((text str) (key str)) -> str
+  (let* ((i (string-find (cat "\n" text) (cat "\n" key) 0)) (e (if (< i 0) -1 (string-find text "\n" i)))
+         (c (if (< i 0) -1 (string-find text ":" i))))
+    (if (or (< c 0) (and (>= e 0) (> c e))) "" (s/trim (sub text (+ c 1) (if (< e 0) (len text) e))))))
+
+;; Adds the kernel's reports about the CPU vulnerabilities `names`.
+(def- put-vulns ((m map) (names (list str))) -> map (!fs-ro !try)
+  (if (null names) m
+    (let ((v (s/trim (sh/read-file-or (cat "/sys/devices/system/cpu/vulnerabilities/" (car names)) ""))))
+      (put-vulns (if (equal v "") m (put m (cat "vuln_" (car names)) v)) (cdr names)))))
+
+;; Host facts for the results: kernel, CPU model, vulnerability reports, the CPUs of the run, and whether it is a VM.
+(def- host-meta ((cpu0 i64) (cpu1 i64)) -> map (!fs-ro !try)
+  (let ((info (sh/read-file-or "/proc/cpuinfo" "")) (rel (s/trim (sh/read-file-or "/proc/sys/kernel/osrelease" ""))))
+    (samples/jobj (list "kernel" (cat "Linux " (car (s/split-char rel "-"))) "cpu_model" (colon-field info "model name")
+                        "cpu0" (str cpu0) "cpu1" (str cpu1)
+                        "host_is_vm" (if (member "hypervisor" (s/split-ws (colon-field info "flags"))) "1" "0"))
+      (put-vulns (map) (list "spectre_v2" "meltdown" "spec_rstack_overflow")))))
 
 ;; Runs a bounded subprocess, returning stdout or raising with its diagnostics.
 (def- run ((secs i64) (argv (list str))) -> str (!fs-ro !exec !io)
@@ -535,11 +667,13 @@
          (acr (build-acr work))
          (taskset (sh/which "taskset"))
          (no-kvm (if (equal (sh/getenv-or "ALIEN_KVM_MD_NO_KVM" "") "1") (list "--no-kvm") nil))
-         (argv (append (list vmm aos (cat work "/offsets.txt") (str rounds) (str iters) (str cpu0) (str cpu1)) no-kvm))
+         (args (vmm-args (append (list aos (cat work "/offsets.txt") (str rounds) (str iters) (str cpu0) (str cpu1))
+                                 no-kvm)))
+         (argv (if (car args) (cons vmm (cdr args)) (error (cadr args))))
          (procs (or (s/parse-pos-int (sh/getenv-or "ALIEN_KVM_MD_PROCS" "3")) 3))
          (_ (if (and acr (null taskset)) (print "[SKIP] AlienOS Layer-2 ACR arms: taskset not found")))
          (plan (if (and acr taskset) (make-acrplan acr taskset (acr-arms iters cpu0 cpu1) rounds) nil))
-         (p1 (run-procs argv procs 0 plan (samples/make-parsed (map) nil nil (map))))
+         (p1 (run-procs argv procs 0 plan (samples/make-parsed (host-meta cpu0 cpu1) nil nil (map))))
          (gkhz (s/parse-pos-int (get-or (samples/parsed-meta p1) "tsc_khz" "")))
          (hcal (s/parse-pos-int (get-or (samples/parsed-meta p1) "host_tsc_khz" "")))
          (_ (if (or (null gkhz) (null hcal)) (error "VMM did not report its TSC rates")))
@@ -574,6 +708,9 @@
          (out (if (> count 5) (nth 5 args) nil))
          (svg (if (> count 6) (nth 6 args) nil)))
     (cond
+      ((and (> count 0) (equal (car args) "--vmm-args"))
+       (let ((r (vmm-args (cdr args))))
+         (if (car r) (progn (print (quoted-words (cdr r))) 0) (progn (print-err (cadr r)) 2))))
       ((or (< count 1) (> count 7) (null rounds) (< rounds 1) (> rounds 99) (null iters) (< iters 1000)
            (> iters 50000000) (null cpu0) (null cpu1) (= cpu0 cpu1))
        (print-err "Usage: alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_md_bench.aln WORK [ROUNDS [ITERS [CPU0 [CPU1 [OUT_JSON [OUT_SVG]]]]]]")

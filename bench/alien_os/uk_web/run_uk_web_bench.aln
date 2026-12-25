@@ -11,6 +11,7 @@
 ;;;   run_uk_web_bench.aln [--rounds N] [--quick] [--srv-cpus A,B,C,D] [--vhost-cpus E,F,G,H]
 ;;;                        [--lg-cpus I,J,...] [--arms a,b,...] [--out-json PATH]
 ;;;   run_uk_web_bench.aln --cpu-mask LIST    (prints the load generator's hex `--cpu-mask` for a CPU list)
+;;;   run_uk_web_bench.aln --vmm-args OPTIONS (prints uk_vmm's three arguments as words of sh; see vmm-usage)
 
 (import sh :as sh)
 (import str :as s)
@@ -352,6 +353,146 @@
 ;; ---------------------------------------------------------------------------------------------------------
 ;; Arms.
 
+;; Options of --vmm-args.
+(def- vmm-usage () -> str
+  (cat "Usage: --vmm-args --kernel BIN|ELF [--entry-off N] --cpus V [--queues M] --tap NAME --ip A.B.C.D\n"
+       "  --mode poll|halt [--port N] [--busyloop-us N] [--pin C0,...] [--vhost-pin C0,...] [--mac-last N]\n"
+       "  [--calibrate 0|1] [--idle-ms N] [--offload 0|1] [--spin-us N] [--steer rr|hash] [--app-mode http|kv]\n"
+       "  [--simd sse2|avx2|max] [--prefault 0|1] [--inline-net 0|1]"))
+
+;; Values of the numeric (lo hi) and enumerated options. An enumerated value stands for its position.
+(def- vmm-specs () -> list
+  '(("--entry-off" 0 1048575) ("--cpus" 1 8) ("--queues" 1 8) ("--port" 1 65535) ("--busyloop-us" 0 1000000)
+    ("--calibrate" 0 1) ("--idle-ms" 1000 3600000) ("--mac-last" 0 255) ("--offload" 0 1) ("--spin-us" 0 1000)
+    ("--prefault" 0 1) ("--inline-net" 0 1) ("--mode" "poll" "halt") ("--steer" "hash" "rr")
+    ("--app-mode" "http" "kv") ("--simd" "sse2" "avx2" "max")))
+
+;; Strict unsigned decimal v of at most `digits` digits in lo..hi, or nil.
+(def- dec ((v str) (digits i64) (lo i64) (hi i64)) -> (? i64)
+  (let ((n (if (and (<= (len v) digits) (s/digits-p v)) (s/parse-uint v) nil)))
+    (if (or (null n) (< n lo) (> n hi)) nil n)))
+
+;; Values of all strings of xs, or nil if one is bad.
+(def- decs ((xs (list str)) (digits i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc)
+    (let ((n (dec (car xs) digits 0 hi))) (if (null n) nil (decs (cdr xs) digits hi (cons n acc))))))
+
+;; Position of v in the words xs, or nil.
+(def- word-pos ((v str) (xs list) (i i64)) -> (? i64)
+  (cond ((null xs) nil) ((equal v (car xs)) i) (t (word-pos v (cdr xs) (+ i 1)))))
+
+;; Value v of an option with spec row `specs` (see vmm-specs), or nil.
+(def- spec-value ((k str) (v str) (specs list)) -> (? i64)
+  (cond
+    ((null specs) nil)
+    ((not (equal (car (car specs)) k)) (spec-value k v (cdr specs)))
+    ((stringp (cadr (car specs))) (word-pos v (cdr (car specs)) 0))
+    (t (dec v 19 (cadr (car specs)) (nth 2 (car specs))))))
+
+;; Checked value v of option k: text, a little-endian IPv4 address, a CPU list, or a number. Nil when it is bad.
+(def- vmm-value ((k str) (v str)) -> any
+  (cond
+    ((equal k "--kernel") (if (equal v "") nil v))
+    ((equal k "--tap") (if (or (equal v "") (> (len v) 127)) nil v))
+    ((equal k "--ip")
+     (let* ((o (decs (s/split-char v ".") 3 255 nil))
+            (ip (if (= (length o) 4) (+ (nth 0 o) (* 256 (+ (nth 1 o) (* 256 (+ (nth 2 o) (* 256 (nth 3 o))))))) 0)))
+       (if (= ip 0) nil ip)))
+    ((member k (list "--pin" "--vhost-pin"))
+     (let ((c (decs (s/split-char v ",") 6 (max-cpu) nil))) (if (or (null c) (> (length c) 8)) nil c)))
+    (t (spec-value k v (vmm-specs)))))
+
+;; Option values by name, or nil for an unknown or bad one. Only the tuning options may repeat; the last one counts.
+(def- vmm-opts ((xs (list str)) (m map)) -> (? map)
+  (if (null xs) m
+    (let ((v (if (null (cdr xs)) nil (vmm-value (car xs) (cadr xs)))))
+      (if (or (null v)
+              (and (has m (car xs))
+                   (member (car xs) (list "--kernel" "--tap" "--entry-off" "--cpus" "--queues" "--ip" "--mode" "--pin"
+                                          "--vhost-pin"))))
+        nil (vmm-opts (cddr xs) (put m (car xs) v))))))
+
+;; The numbers f(0)..f(7).
+(def- eight ((f (fn (i64) i64)) (i i64)) -> (list i64)
+  (if (>= i 8) nil (cons (funcall f i) (eight f (+ i 1)))))
+
+;; Element i of xs, or 0 past its end.
+(def- nth0 ((xs (list i64)) (i i64)) -> i64
+  (cond ((null xs) 0) ((= i 0) (car xs)) (t (nth0 (cdr xs) (- i 1)))))
+
+;; Number of elements of xs equal to v.
+(def- count-of ((xs (list i64)) (v i64)) -> i64
+  (if (null xs) 0 (+ (if (= (car xs) v) 1 0) (count-of (cdr xs) v))))
+
+;; First queue of vCPU v when nc vCPUs share nq queues evenly. With fewer queues than vCPUs the last ones own none.
+(def- first-queue ((v i64) (nc i64) (nq i64)) -> i64
+  (if (>= v nq) 0 (+ (* v (/ nq nc)) (if (< v (mod nq nc)) v (mod nq nc)))))
+
+;; One past the last queue of vCPU v.
+(def- end-queue ((v i64) (nc i64) (nq i64)) -> i64
+  (if (or (>= v nc) (>= v nq)) 0 (+ (first-queue v nc nq) (/ nq nc) (if (< v (mod nq nc)) 1 0))))
+
+;; vCPU from v on that owns queue k.
+(def- queue-owner ((k i64) (v i64) (nc i64) (nq i64)) -> i64
+  (cond ((>= k nq) 0) ((< k (end-queue v nc nq)) v) (t (queue-owner k (+ v 1) nc nq))))
+
+;; Kick mode of queue k (K-H-KICKMODE) when vCPUs and vhost workers are pinned: 2 (dedicated vhost core) in poll mode
+;; with busy polling when no other worker and no vCPU shares the queue's vhost core; 1 (shared-core halt coalescing) in
+;; halt mode without adaptive spin when the owning vCPU drives only this queue and shares its core. Otherwise 0.
+(def- kick-mode ((m map) (k i64) (nc i64) (nq i64)) -> i64
+  (let* ((pins (get-or m "--pin" nil)) (vpins (get-or m "--vhost-pin" nil)) (vc (nth0 vpins k))
+         (v (queue-owner k 0 nc nq)) (poll (= (get m "--mode") 0)))
+    (cond
+      ((or (null pins) (null vpins)) 0)
+      (poll (if (and (> (get-or m "--busyloop-us" 0) 0) (= (count-of vpins vc) 1) (= (count-of pins vc) 0)) 2 0))
+      ((and (= (get-or m "--spin-us" 0) 0) (= (nth0 pins v) vc) (= (- (end-queue v nc nq) (first-queue v nc nq)) 1)) 1)
+      (t 0))))
+
+;; The kick modes of all queues. When every one is 1, without --inline-net 0 and --calibrate 1, all become 3: no vhost
+;; worker at all, the vCPU thread serves its queues at each HLT exit. A dedicated vhost core (2) polls for at least
+;; 5000 us, so that the guest may wait for TX completions instead of kicking (see vmm-config).
+(def- kick-plan ((m map) (nc i64) (nq i64)) -> (list i64)
+  (let ((ks (eight (lambda (k) (if (< k nq) (kick-mode m k nc nq) 0)) 0)))
+    (if (and (= (count-of ks 1) nq) (= (get-or m "--inline-net" 1) 1) (= (get-or m "--calibrate" 0) 0))
+      (eight (lambda (k) (if (< k nq) 3 0)) 0)
+      ks)))
+
+;; uk_vmm's configuration block, slots 1..75 (vmm_config in uk_vmm_leaves.aln), or nil when the options do not fit.
+(def- vmm-config ((m map)) -> (list i64)
+  (if (not (and (has m "--kernel") (has m "--tap") (has m "--cpus") (has m "--ip") (has m "--mode")))
+    nil
+    (let* ((nc (get m "--cpus")) (nq (get-or m "--queues" nc)) (pins (get-or m "--pin" nil))
+           (vpins (get-or m "--vhost-pin" nil)) (ks (kick-plan m nc nq)) (bl (get-or m "--busyloop-us" 0)))
+      (if (or (and pins (not (= (length pins) nc))) (and vpins (not (= (length vpins) nq)))) nil
+        (append
+          (list (get-or m "--entry-off" 0) (if (has m "--entry-off") 1 0) nc nq (get m "--ip") (get m "--mode")
+                (get-or m "--port" 80) bl (get-or m "--calibrate" 0) (get-or m "--idle-ms" 0) (get-or m "--mac-last" 0)
+                (get-or m "--offload" 1) (get-or m "--spin-us" 0) (get-or m "--steer" 1) (get-or m "--app-mode" 0)
+                (get-or m "--simd" 2) (get-or m "--prefault" 1) (length pins) (length vpins))
+          (eight (lambda (i) (nth0 pins i)) 0) (eight (lambda (i) (nth0 vpins i)) 0)
+          (eight (lambda (v) (if (< v nc) (first-queue v nc nq) 0)) 0) (eight (lambda (v) (end-queue v nc nq)) 0)
+          (eight (lambda (k) (queue-owner k 0 nc nq)) 0) ks
+          (eight (lambda (k) (cond ((>= k nq) 0) ((and (= (nth0 ks k) 2) (< bl 5000)) 5000) (t bl))) 0))))))
+
+;; Decimal texts of xs.
+(def- texts ((xs (list i64))) -> (list str) (if (null xs) nil (cons (str (car xs)) (texts (cdr xs)))))
+
+;; uk_vmm's arguments for launcher options xs: kernel path, TAP name and configuration block. Nil when they are bad.
+(def- vmm-args ((xs (list str))) -> (list str)
+  (let* ((m (or (vmm-opts xs (map)) (map))) (c (vmm-config m)))
+    (if (null c) nil (list (get m "--kernel") (get m "--tap") (string-join (texts c) ",")))))
+
+;; x as one word of sh.
+(def- quoted-word ((x str)) -> str (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+(def- quoted-words ((xs (list str))) -> str
+  (if (null xs) "" (cat (quoted-word (car xs)) (if (null (cdr xs)) "" " ") (quoted-words (cdr xs)))))
+
+;; Command (pin-arg uk_vmm OPTIONS...) with the options replaced by uk_vmm's arguments, before any clock starts.
+(def- vmm-cmd ((cmd list)) -> list
+  (let ((a (vmm-args (cddr cmd))))
+    (if (null a) (error (cat "bad uk_vmm options: " (str cmd))) (cons (car cmd) (cons (cadr cmd) a)))))
+
 ;; vhost busy-poll window (us) of the poll arms ($UK_WEB_BUSYLOOP_US, default 50).
 (def- busyloop-us () -> str !exec
   (let ((v (sh/getenv "UK_WEB_BUSYLOOP_US"))) (if (and v (s/digits-p v)) v "50")))
@@ -539,7 +680,7 @@
                     (cons "GOMAXPROCS" (str (length lc)))))
          (argv (append (list "taskset" "-c" (string-join lc ",") (cat work "/loadgen") "bench" wl (str (port))
                              (str (nth 0 spec)) (str (nth 1 spec)) (nth 2 spec))
-                       (arm-cmd arm wl work sc vc nsp)))
+                       (if uk (vmm-cmd (arm-cmd arm wl work sc vc nsp)) (arm-cmd arm wl work sc vc nsp))))
          (r (sh/exec-timeout 600 env argv nil))
          (vcpus (if uk (arm-vcpus arm) 0))
          (nqs (if uk (arm-queues arm) 0)))
@@ -720,7 +861,7 @@
 
 ;; Single exit-cost calibration boot: returns (list syscall-ns khz kexit-cyc uexit-cyc kexit-ns uexit-ns).
 (def- calibrate-once ((work str) (sc (list str)) (vc (list str)) (lc (list str)) (nsp str)) -> (list f64) (!fs-ro !exec)
-  (let* ((cmd (append (arm-cmd "uk-1v-poll" "w8" work sc vc nsp) (list "--calibrate" "1")))
+  (let* ((cmd (vmm-cmd (append (arm-cmd "uk-1v-poll" "w8" work sc vc nsp) (list "--calibrate" "1"))))
          (out (run! (append (list "env" (cat "LOADGEN_HOST=" (guest-ip)) "taskset" "-c" (string-join lc ",")
                                   (cat work "/loadgen") "bench" "w8" (str (port)) "1" "64" "/kv/1")
                             cmd)
@@ -767,11 +908,11 @@
   (let* ((p (str (port)))
          (c0 (nth 0 sc))
          (l0 (string-join lc ","))
+         (args (vmm-args (list "--kernel" (cat work "/uk_alienweb.elf") "--cpus" "1" "--tap" "tap0" "--ip" (guest-ip)
+                               "--port" p "--mode" "halt" "--pin" c0 "--vhost-pin" c0)))
          (sh-cmd
            (cat "OUT=\"" work "/warm_wake.log\"; "
-                "taskset -c " c0 " \"" work "/uk_vmm\" --kernel \"" work "/uk_alienweb.elf\" --cpus 1 --queues 1 "
-                "--tap tap0 --ip " (guest-ip) " --port " p " --mode halt --app-mode http --prefault 1 "
-                "--pin " c0 " --vhost-pin " c0 " > \"$OUT\" 2>&1 & VP=$!; "
+                "taskset -c " c0 " \"" work "/uk_vmm\" " (quoted-words args) " > \"$OUT\" 2>&1 & VP=$!; "
                 "i=0; while ! grep -q UK_READY \"$OUT\" 2>/dev/null; do i=$((i+1)); [ $i -gt 400 ] && { kill $VP; exit 8; }; sleep 0.01; done; "
                 "taskset -c " l0 " \"" work "/uk_http_probe\" -- wake " (guest-ip) " " p " 2>&1 || { kill $VP; exit 10; }; "
                 "kill -TERM $VP; wait $VP 2>/dev/null || true"))
@@ -941,6 +1082,9 @@
   (let ((args (cdr (sys-argv))))
     (cond
       ((and (pairp args) (equal (car args) "--cpu-mask")) (print (cpu-mask-hex (opt args "--cpu-mask" ""))) 0)
+      ((and (pairp args) (equal (car args) "--vmm-args"))
+       (let ((a (vmm-args (cdr args))))
+         (if (null a) (progn (print-err (vmm-usage)) 2) (progn (print (quoted-words a)) 0))))
       ((not (and (sh/exists-p "/dev/kvm") (sh/exists-p "/dev/vhost-net") (sh/exists-p "/dev/net/tun")))
        (print "[SKIP] uk_web bench: /dev/kvm, /dev/vhost-net or /dev/net/tun missing") 0)
       ((not (and (sh/which "go") (sh/which "gcc") (sh/which "unshare") (sh/which "ip") (sh/which "tc")

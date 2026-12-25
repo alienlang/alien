@@ -31,142 +31,6 @@
 ;;;   io3[0..40)           TAP role: descriptors, plan     io3[64..704)      image role: segment table
 ;;;   io3[0..1152)         main: finish state copy, after every join
 
-;; Linux errno texts, one line per errno (an empty line has no text), as printed by glibc strerror in the C locale.
-(const-bytes VMM_ERRNO "Success
-Operation not permitted
-No such file or directory
-No such process
-Interrupted system call
-Input/output error
-No such device or address
-Argument list too long
-Exec format error
-Bad file descriptor
-No child processes
-Resource temporarily unavailable
-Cannot allocate memory
-Permission denied
-Bad address
-Block device required
-Device or resource busy
-File exists
-Invalid cross-device link
-No such device
-Not a directory
-Is a directory
-Invalid argument
-Too many open files in system
-Too many open files
-Inappropriate ioctl for device
-Text file busy
-File too large
-No space left on device
-Illegal seek
-Read-only file system
-Too many links
-Broken pipe
-Numerical argument out of domain
-Numerical result out of range
-Resource deadlock avoided
-File name too long
-No locks available
-Function not implemented
-Directory not empty
-Too many levels of symbolic links
-
-No message of desired type
-Identifier removed
-Channel number out of range
-Level 2 not synchronized
-Level 3 halted
-Level 3 reset
-Link number out of range
-Protocol driver not attached
-No CSI structure available
-Level 2 halted
-Invalid exchange
-Invalid request descriptor
-Exchange full
-No anode
-Invalid request code
-Invalid slot
-
-Bad font file format
-Device not a stream
-No data available
-Timer expired
-Out of streams resources
-Machine is not on the network
-Package not installed
-Object is remote
-Link has been severed
-Advertise error
-Srmount error
-Communication error on send
-Protocol error
-Multihop attempted
-RFS specific error
-Bad message
-Value too large for defined data type
-Name not unique on network
-File descriptor in bad state
-Remote address changed
-Can not access a needed shared library
-Accessing a corrupted shared library
-.lib section in a.out corrupted
-Attempting to link in too many shared libraries
-Cannot exec a shared library directly
-Invalid or incomplete multibyte or wide character
-Interrupted system call should be restarted
-Streams pipe error
-Too many users
-Socket operation on non-socket
-Destination address required
-Message too long
-Protocol wrong type for socket
-Protocol not available
-Protocol not supported
-Socket type not supported
-Operation not supported
-Protocol family not supported
-Address family not supported by protocol
-Address already in use
-Cannot assign requested address
-Network is down
-Network is unreachable
-Network dropped connection on reset
-Software caused connection abort
-Connection reset by peer
-No buffer space available
-Transport endpoint is already connected
-Transport endpoint is not connected
-Cannot send after transport endpoint shutdown
-Too many references: cannot splice
-Connection timed out
-Connection refused
-Host is down
-No route to host
-Operation already in progress
-Operation now in progress
-Stale file handle
-Structure needs cleaning
-Not a XENIX named type file
-No XENIX semaphores available
-Is a named type file
-Remote I/O error
-Disk quota exceeded
-No medium found
-Wrong medium type
-Operation canceled
-Required key not available
-Key has expired
-Key has been revoked
-Key was rejected by service
-Owner died
-State not recoverable
-Operation not possible due to RF-kill
-Memory page has hardware error")
-
 ;; g_x: id of the last spawned role @0, vCPU whose kvm_run page main maps @8, {address, length} of the image role's
 ;; window @16, and @32.. per vCPU the device it must start (vmm_x_vhost). g_tid: Linux thread id of each vCPU.
 (static-buf g_x 96 :align 64)
@@ -188,7 +52,7 @@ Memory page has hardware error")
 (def vmm_put_strerror ((out (slice u8 mut)) (pos i64) (e i64)) -> i64
   (if (or (< pos 0) (> pos (len out))) (return pos))
   (slice-sub dst out pos (- (len out) pos))
-  (let ((n i64 (call-leaf vmm_copy_line dst VMM_ERRNO e)))
+  (let ((n i64 (call-leaf vmm_copy_line dst ERRNO_TEXT e)))
     (if (> n 0) (return (+ pos n)))
     (return (call-leaf vmm_put_dec out (call-leaf vmm_x_put_unknown out pos) e))))
 
@@ -279,25 +143,19 @@ Memory page has hardware error")
   (if (>= (len run) 2) (put! run 1 1))
   (return 0))
 
-;; Applies the "key value" argument pairs of cmdline text c (NUL-terminated words, the first is the program name)
-;; located at c_addr. Returns 0, or -1 for an unterminated word, bad option or missing value.
+;; Takes the three arguments after the program name in cmdline text c (NUL-terminated words) located at c_addr.
+;; Returns 0, or -1 for an unterminated word, a bad argument or another number of them.
 (def vmm_x_cli ((c (slice u8)) (c_addr i64)) -> i64
-  (let ((p i64 0) (n i64 (len c)) (k i64 0) (kn i64 0) (word i64 0))
-    (if (and (> n 0) (!= (at c (- n 1)) 0)) (return -1))
-    (while (< p n)
+  (let ((p i64 0) (word i64 0))
+    (while (< p (len c))
       (let ((b i64 p))
-        (while (and (< p n) (!= (at c p) 0)) (set! p (+ p 1)))
-        (if (and (> word 0) (= (bit-and word 1) 0))
-          (progn
-            (slice-sub ks c k kn)
-            (slice-sub vs c b (- p b))
-            (if (< (call-leaf vmm_g_cli_opt ks vs (+ c_addr b)) 0) (return -1))))
-        (set! k b)
-        (set! kn (- p b)))
+        (while (and (< p (len c)) (!= (at c p) 0)) (set! p (+ p 1)))
+        (if (= p (len c)) (return -1))
+        (slice-sub v c b (- p b))
+        (if (and (> word 0) (< (call-leaf vmm_g_arg word v (+ c_addr b)) 0)) (return -1)))
       (set! word (+ word 1))
       (set! p (+ p 1)))
-    ;; After the program name and whole pairs the word count is odd.
-    (return (if (and (> word 0) (= (bit-and word 1) 0)) -1 0))))
+    (return (if (= word 4) 0 -1))))
 
 ;; Reads /proc/self/cmdline (the unmodified argv strings) into io0 and applies it. Returns 0, -1 for a usage error (also
 ;; for a command line of 16 KiB or more), or vmm_err.
@@ -355,8 +213,7 @@ Memory page has hardware error")
     (if (= a -1)
       (progn (call-leaf vmm_g_usage io0 io0_addr) (return (call-leaf vmm_x_quit 2))))
     (if (< a 0) (return a)))
-  (let ((f i64 (call-leaf vmm_g_cli_finish io0 io0_addr)))
-    (if (= f -1) (return (call-leaf vmm_x_quit 2)))
+  (let ((f i64 (call-leaf vmm_g_calibrate io0 io0_addr)))
     (if (< f 0) (return f)))
   (let ((s i64 (call-leaf vmm_g_sigctl io0 io0_addr 0)))
     (if (< s 0) (return s)))

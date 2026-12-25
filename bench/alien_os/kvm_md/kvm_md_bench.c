@@ -113,7 +113,7 @@ static inline __attribute__((always_inline)) uint64_t sip(const k3 *k, uint64_t 
     return (uint64_t)sum;
 }
 
-int main(int argc, char **argv, char **envp) {
+int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--segv-child")) linux_segv_child();
     const struct sigaction alarm_sa = {.sa_handler = on_alarm}, kick_sa = {.sa_handler = on_kick};
     k3 *const k = &io.k;
@@ -128,7 +128,6 @@ int main(int argc, char **argv, char **envp) {
     for (const LinuxArm *a = linux_arms; a < linux_arms + linux_arm_count; ++a)
         (void)k3_arm(BUF(io), a - linux_arms, TEXT(a->workload), TEXT(a->name), a->ops, a->div);
     for (int i = 0; i < argc; ++i) (void)k3_arg(BUF(io), i, TEXT(argv[i]), (int64_t)ADDR(argv[i]));
-    for (; *envp; ++envp) (void)k3_env(BUF(io), TEXT(*envp), (int64_t)ADDR(*envp));
     if (sigaction(SIGALRM, &alarm_sa, NULL) || sigaction(SIGUSR1, &kick_sa, NULL)) die("sigaction");
     (void)k3_ready(BUF(io));
     for (;;) { /* k3_step ends the process itself. */

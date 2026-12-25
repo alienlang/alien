@@ -79,11 +79,12 @@ EL1/EL0 AArch64 capstone design see
   [`uk_vmm.c`](../../../bench/alien_os/uk_web/uk_vmm.c) runs the step leaves of
   [`uk_vmm_main.aln`](../../../bench/alien_os/uk_web/uk_vmm_main.aln) and performs their requests:
   `pthread_create`, `sigaction`, CPUID, and slices over mapped memory. Those are the only operations
-  Typed Alien-S cannot express yet. The step leaves own argument parsing, boot order, thread roles,
+  Typed Alien-S cannot express yet. The runner parses options and plans queues before the
+  VMM starts, so `boot_us` and `first200_ms` of captures taken since then exclude that work. The step leaves own boot order, thread roles,
   shutdown, and error exits. Linux system calls live in
   [`uk_vmm_sys.aln`](../../../bench/alien_os/uk_web/uk_vmm_sys.aln), and the test suite pins their
-  structure layouts and constants with `_Static_assert`. All pure VMM logic lives in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln)
-  (`2,449` LOC): CLI/IP parsing, guest memory layout (rejecting flat `nqueues < ncpu` while
+  structure layouts and constants with `_Static_assert`. All pure VMM logic lives in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln):
+  guest memory layout (rejecting flat `nqueues < ncpu` while
   supporting ELF SPSC worker layouts), linear-time ELF64 validation (the full-read fallback copies
   `PT_LOAD` bytes from the already-validated image buffer so post-validation file swaps cannot reach
   guest RAM), 4-level W^X page tables, `vmm_plan_vhost_prepare`/`vmm_plan_vhost_start` ioctl plans,

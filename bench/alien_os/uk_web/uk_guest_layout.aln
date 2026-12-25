@@ -20,7 +20,7 @@
     (K-BP-APPMODE 608) (K-BP-NDEV 616) (K-BP-MDEV 624) (K-BP-LMTU 632)
     (K-RXSTAGE 768) (K-P-HEAD 528) (K-P-V10 536) (K-P-KA 544) (K-P-CL 552)
     (K-TXINFL 640) (K-RXPOST 672) (K-H-TXPUBAV 704)
-    ;; Kick policy written by the VMM (vmm_plan_vhost: 0 = always kick, 1 = shared-core halt coalescing, 2 =
+    ;; Kick policy written by the VMM (kick-plan of the runner: 0 = always kick, 1 = shared-core halt coalescing, 2 =
     ;; dedicated busy-polling vhost core) and the TX / RX kicks deferred to the next HLT exit (KICKMODE 1 only).
     (K-H-KICKMODE 712) (K-H-TXDEFER 720) (K-H-RXDEFER 728)
     ;; Negotiated features, large-slot free count, live-connection bitmap (4 words), adaptive idle spin, and the

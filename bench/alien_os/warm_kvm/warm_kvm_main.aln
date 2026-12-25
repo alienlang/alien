@@ -3,7 +3,7 @@
 (static-i64 modeId -1)
 (static-i64 coldRound 0)
 (static-i64 coldStart 0)
-(const-bytes Errors "warm_kvm_bench: report path aliases a benchmark input
+(const-bytes Errors "warm_kvm_bench: Linux baseline launch failed
 warm_kvm_bench: failed to load ELF
 [SKIP] warm_kvm_bench: failed to pin 2 CPUs
 warm_kvm_bench: failed to load disk
@@ -15,11 +15,10 @@ warm_kvm_bench: snapshot capture failed
 warm_kvm_bench: checkpoint restore failed
 warm_kvm_bench: unexpected guest exit or invalid I/O
 warm_kvm_bench: FAIL: one or more isolation witness invariants did not hold
-warm_kvm_bench: cannot publish benchmark report
+warm_kvm_bench: cannot write the raw report
 warm_kvm_bench: cannot open a zero source or map the clean checkpoint
 warm_kvm_bench: timing sample out of order
-warm_kvm_bench: VM teardown failed
-warm_kvm_bench: Linux baseline launch failed")
+warm_kvm_bench: VM teardown failed")
 
 ;; Only unavailable KVM or affinity use the conventional skip status.
 (def- error_code ((id i64)) -> i64
@@ -59,24 +58,14 @@ warm_kvm_bench: Linux baseline launch failed")
           (return (call-leaf error_code 14)))))
     (return 100)))
 
-;; Emit the original usage and preserve the strict exit-2 CLI contract.
-(def- usage () -> i64
-  (call-leaf write_all 2 (call-leaf cstr 1024 (bytes "usage: ")) 7)
-  (call-leaf write_all 2 (call-leaf addr 1048576) (load-u64 argLens 0))
-  (call-leaf usage_tail)
-  (return 2))
-(def- usage_tail () -> i64
-  (return (call-leaf fail (bytes " --kernel ELF --disk FILE --baseline PROBE --json OUT [--cpus A,B]"))))
-
 ;; Complete all input checks before opening the first KVM descriptor.
 (def warm_start ((argc i64) (p i64) (io (slice u8 mut))) -> i64
   (static-set! base p)
-  (if (and (= argc 2) (!= (static-get testBuild) 0))
-    (progn
-      (slice-sub key io 1179648 (load-u64 argLens 8))
-      (if (= (call-leaf option key) 6) (return (call-leaf boundary_test io)))))
-  (if (!= (call-leaf parse_cli io argc) 0) (return (call-leaf usage)))
-  (if (!= (call-leaf report_alias io) 0) (return (call-leaf error_code 1)))
+  ;; With one word (--test-com1-checkpoint) a fault-test build runs only that test.
+  (if (and (= argc 2) (!= (static-get testBuild) 0)) (return (call-leaf boundary_test io)))
+  (if (!= (call-leaf parse_cli io argc) 0)
+    (progn (call-leaf fail (bytes "usage: warm_kvm_bench KERNEL DISK BASELINE CPU CPU, see run_warm_kvm_bench.aln --vmm"))
+           (return 2)))
   (if (!= (call-leaf load_elf io) 0) (return (call-leaf error_code 2)))
   (if (!= (call-leaf pin) 0) (return (call-leaf error_code 3)))
   (if (!= (call-leaf load_disk) 0) (return (call-leaf error_code 4)))
@@ -197,15 +186,30 @@ warm_kvm_bench: Linux baseline launch failed")
                    (>= (static-get msrCount) 13) (= (static-get pvMasked) 1) (= (static-get diskRO) 1)
                    (!= (slice-memcmp digests 160 digests 192 32) 0)) 1 0)))
 
-;; 107: never publish a partial report, including on the negative control.
+;; Raw report for run_warm_kvm_bench.aln (raw-report), all u64: 13 series of 32 samples, the Metrics of modes 2..4, the
+;; writable ELF span, 8 digests, then 19 scalars.
+(def- write_report () -> i64
+  (slice-memcpy! wk_io 500000 samples 0 3328)
+  (slice-memcpy! wk_io 503328 counts 0 96)
+  (slice-memcpy! wk_io 503424 elfSpan 8 16)
+  (slice-memcpy! wk_io 503440 digests 0 256)
+  (put-u64! wk_io 503696 (static-get cpuA)) (put-u64! wk_io 503704 (static-get cpuB))
+  (put-u64! wk_io 503712 (static-get fallback)) (put-u64! wk_io 503720 (if (= (static-get unsharePath) 0) 0 1))
+  (put-u64! wk_io 503728 (static-get msrCount)) (put-u64! wk_io 503736 (static-get pvMasked))
+  (put-u64! wk_io 503744 (static-get diskRO)) (put-u64! wk_io 503752 (static-get verifiedDisk))
+  (put-u64! wk_io 503760 (static-get diskErrors)) (put-u64! wk_io 503768 (static-get preSecret))
+  (put-u64! wk_io 503776 (static-get preDirty)) (put-u64! wk_io 503784 (static-get preCanary))
+  (put-u64! wk_io 503792 (static-get verifiedRAM)) (put-u64! wk_io 503800 (static-get total))
+  (put-u64! wk_io 503808 (static-get byteErrors)) (put-u64! wk_io 503816 (static-get leaks))
+  (put-u64! wk_io 503824 (static-get verifiedCPU)) (put-u64! wk_io 503832 (static-get cpuErrors))
+  (put-u64! wk_io 503840 (static-get verifiedGuest))
+  (return (call-leaf write_all 1 (call-leaf addr 500000) 3848)))
+
+;; 107: never write a partial report, including on the negative control.
 (def warm_report ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
                   (run (slice u8 mut)) (clean (slice u8 mut)) (disk (slice u8 mut))) -> i64
   (if (= (call-leaf audited) 0) (return (call-leaf error_code 12)))
-  (call-leaf pack_report io)
-  (return 109))
-
-;; Keep the error path in the VMM's normal diagnostic catalog.
-(def warm_publish_failed () -> i64 (return (call-leaf error_code 13)))
+  (return (if (= (call-leaf write_report) 0) 0 (call-leaf error_code 13))))
 
 ;; 100: initialize a fresh VM or start the next Linux child.
 (def warm_step ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
