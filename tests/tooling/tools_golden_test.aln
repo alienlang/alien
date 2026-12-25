@@ -1,0 +1,567 @@
+#!/usr/bin/env alien-run
+;;; Golden regressions for the shared dispatch code in alien-render, alien-verify, alien-eval,
+;;; update-bench-docs.aln and check-oss-hygiene.aln, run from tooling_harness_check.aln.
+
+(import crypto :as crypto)
+(import sh :as sh)
+(import str :as s)
+
+;; Report a failed check and return its failure count.
+(def- tg-check (ok label detail) !io
+  (if ok 0 (progn (print-err (cat "[FAIL] " label ": " detail)) 1)))
+
+;; ---- Corpus cases: program text whose tool output is pinned by digest ----
+
+;; Drop each ` ms=<n>` timing field, which ends its line.
+(def- tg-strip-ms (text acc)
+  (let ((i (s/index-of text " ms=")))
+    (if (< i 0)
+      (string-join (reverse (cons text acc)) "")
+      (let* ((rest (sub text i (len text))) (nl (s/index-of rest "\n")))
+        (tg-strip-ms (if (< nl 0) "" (sub rest nl (len rest))) (cons (sub text 0 i) acc))))))
+
+;; Expand one `<<HH>>` or `<<pN>>` escape body.
+(def- tg-escape (body)
+  (if (s/starts-with body "p")
+    (string-join (tg-repeat (s/parse-int-strict (sub body 1 (len body))) nil) "")
+    (s/hex-to-bytes body)))
+
+;; Build a list of n letters p.
+(def- tg-repeat (n acc) (if (<= n 0) acc (tg-repeat (- n 1) (cons "p" acc))))
+
+;; Expand every `<<...>>` escape in corpus text.
+(def- tg-expand (text acc)
+  (let ((i (s/index-of text "<<")))
+    (if (< i 0)
+      (string-join (reverse (cons text acc)) "")
+      (let* ((rest (sub text (+ i 2) (len text))) (j (s/index-of rest ">>")))
+        (tg-expand (sub rest (+ j 2) (len rest))
+          (cons (tg-escape (sub rest 0 j)) (cons (sub text 0 i) acc)))))))
+
+;; Split corpus lines into #(marker-words program) entries.
+(def- tg-parse (lines words body acc)
+  (let ((flush (lambda ()
+                 (if (null words) acc
+                   (cons (vec words (tg-expand (string-join (reverse (cons "" body)) "\n")
+                                      nil))
+                         acc)))))
+    (cond
+      ((null lines) (reverse (flush)))
+      ((s/starts-with (car lines) ";;; @")
+       (tg-parse (cdr lines) (s/split-char (sub (car lines) 5 (len (car lines))) 32) nil
+         (flush)))
+      (t (tg-parse (cdr lines) words (cons (car lines) body) acc)))))
+
+;; One render command per language; langs is in reverse output order.
+(def- tg-render-cmds (bin f langs acc)
+  (if (null langs)
+    acc
+    (tg-render-cmds bin f (cdr langs) (cons (list bin "--lang" (car langs) f) acc))))
+
+;; Drop the first n elements of xs.
+(def- tg-drop (n xs) (if (<= n 0) xs (tg-drop (- n 1) (cdr xs))))
+
+;; Command lines that a case of the given kind runs on file f.
+(def- tg-commands (root kind f)
+  (let ((bin (lambda (name) (sh/path-join root (cat "build/alien-" name)))))
+    (cond
+      ((equal kind "render")
+       (tg-render-cmds (bin "render") f '("erlang" "cpp" "go" "kotlin" "swift") nil))
+      ((equal kind "verify") (list (list (bin "verify") "--file" f)))
+      (t (list (list (bin "eval") "--eval-file" f "--call" "demo"))))))
+
+;; Digest the exit code and output of each command, with the scratch directory masked.
+(def- tg-digests (cmds work acc) !exec
+  (if (null cmds)
+    (reverse acc)
+    (let* ((r (sh/exec-cmd (car cmds) ""))
+           (text (cat (str (at r 0)) "\n" (tg-strip-ms (cat (at r 1) "\n" (at r 2)) nil))))
+      (tg-digests (cdr cmds) work
+        (cons (sub (crypto/sha256-hex (s/replace-all text work "WORK")) 0 12) acc)))))
+
+;; Run every case; print fresh markers when regen is set, else count digest mismatches.
+(def- tg-run-cases (root work cases preludes regen fails) (!io !fs !exec)
+  (if (null cases)
+    fails
+    (let* ((words (at (car cases) 0)) (body (at (car cases) 1)) (name (cadr words)))
+      (if (equal (car words) "prelude")
+        (tg-run-cases root work (cdr cases) (put preludes name body) regen fails)
+        (let* ((kind (nth 2 words))
+               (render (equal kind "render"))
+               (head (if render (list "case" name kind) (list "case" name kind (nth 3 words))))
+               (want (tg-drop (length head) words))
+               (f (sh/path-join work "case.aln"))
+               (pre (if render "" (get-or preludes (nth 3 words) "")))
+               (_w (write-file f (cat pre body)))
+               (got (tg-digests (tg-commands root kind f) work nil)))
+          (if regen (print (cat ";;; @" (string-join (append head got) " "))) nil)
+          (tg-run-cases root work (cdr cases) preludes regen
+            (+ fails (tg-check (or regen (equal want got)) (cat kind " case " name)
+                               (cat "digests " (string-join got " ")
+                                    "; if intended, update the marker (--regen)")))))))))
+
+;; Run all cases of one corpus file.
+(def- tg-corpus (root work rel regen) (!io !fs !exec)
+  (let ((lines (s/split-lines (read-file (sh/path-join root rel)))))
+    (tg-run-cases root work (tg-parse lines nil nil nil) (map) regen 0)))
+
+;; ---- update-bench-docs.aln chart dispatch, driven by a stub build/alien-run ----
+
+;; Chart scripts and result files whose presence selects a dispatch branch.
+(def- tg-chart-files ()
+  (list "tools/scripts/gen-recsys-svgs.aln" "bench/ml/results_msl_4xgb300_blackwell_oss.json"
+        "bench/audio_rt/gen_charts.aln" "bench/audio_rt/results_mac_a64.json"
+        "bench/audio_rt/results_w45.json" "bench/embedded/gen_charts.aln"
+        "bench/embedded/results.json" "bench/awfy/gen_charts.aln" "bench/awfy/results.json"
+        "bench/touch/gen_clean_aot_chart.aln" "bench/touch/results_clean_aot_compile.json"
+        "bench/gen_stdlib_verif_charts.aln" "bench/stdlib_summary.json"
+        "bench/ml/train/gen_charts.aln" "bench/ml/train/results_h100.json"
+        "bench/otel/gen_charts.aln" "bench/otel/results.json" "bench/rattle/gen_charts.aln"
+        "bench/rattle/results.json"))
+
+;; The recsys result files, any one of which enables gen-recsys-svgs.aln.
+(def- tg-recsys-jsons ()
+  (list "results/results_a100_recsys" "results/results_a100_tabular"
+        "results/results_a100_recsys_cross" "results_a100_gbdt_oblivious"
+        "results/results_a100_gbdt_hist_leafwise" "results/results_a100_gbdt_multitask"
+        "results/results_a100_recsys_loss" "results/results_a100_listwise_attn"
+        "results/results_a100_recsys_e2e" "results/results_a100_recsys_sparse_emb"
+        "results/results_a100_recsys_mmoe" "results_a100_recsys_fullstack"
+        "results_a100_recsys_fullstack_v2" "results/results_a100_fp8_quant_fused"
+        "results/results_a100_recsys_fused_ln" "results/results_a100_recsys_hstu"
+        "results/results_a100_recsys_adamw_fused" "results/results_a100_fused_swiglu"
+        "results/results_a100_fused_qkv_rope" "results_msl_2xh100_sm90a_oss"
+        "results_msl_4xgb300_blackwell_oss"))
+
+;; Create the fixture root: real inputs and Markdown, one directory per chart, and a stub
+;; runner that logs its arguments and replays stub/<script>.{out,err} (an .err file exits 3).
+(def- tg-ubd-setup (root f) !exec
+  (at (sh/exec-cmd
+        (list "/bin/sh" "-c"
+              (string-join
+                (list "set -eu; root=$1; f=$2; cd \"$f\""
+                      "mkdir -p docs/assets/charts build stub tools/scripts bench/verify"
+                      "mkdir -p bench/ml/results bench/ml/train"
+                      "(cd bench; mkdir audio_rt embedded awfy touch otel rattle)"
+                      "cp \"$root/bench/results.json\" bench/; cp \"$root/README.md\" ."
+                      "cp \"$root/bench/verify/verif_results.json\" bench/verify/"
+                      "for m in benchmarks concurrency-guide ml; do"
+                      "  cp \"$root/docs/$m.md\" docs/"
+                      "done"
+                      "cat > build/alien-run <<'EOF'"
+                      "#!/bin/sh"
+                      "s=${3#$TG_ROOT/}; n=$TG_ROOT/stub/$(echo \"$s\" | tr / _)"
+                      "echo \"${0##*/} $1 ${2#$TG_ROOT/} $s $4 ${5#$TG_ROOT}. ${6-}\" \\"
+                      "  >> \"$TG_ROOT/calls\""
+                      "[ ! -f \"$n.out\" ] || cat \"$n.out\""
+                      "[ ! -f \"$n.err\" ] || { cat \"$n.err\" >&2; exit 3; }"
+                      "EOF"
+                      "chmod 755 build/alien-run")
+                "\n") "sh" root f) "")
+      0))
+
+;; Create each path below f as an empty file, or remove it when present is nil.
+(def- tg-touch (f rels present) !fs
+  (if (null rels)
+    nil
+    (let ((p (sh/path-join f (car rels))))
+      (cond
+        (present (write-file p ""))
+        ((sh/file-p p) (sys-unlink p))
+        (t nil))
+      (tg-touch f (cdr rels) present))))
+
+;; Write (name . text) stub outputs.
+(def- tg-stubs (f stubs) !fs
+  (if (null stubs)
+    nil
+    (progn
+      (write-file (sh/path-join f (cat "stub/" (car (car stubs)))) (cdr (car stubs)))
+      (tg-stubs f (cdr stubs)))))
+
+;; Drop the output lines up to the summary of the pinned benchmark outputs.
+(def- tg-after-summary (lines)
+  (cond
+    ((null lines) nil)
+    ((or (s/starts-with (car lines) "[OK] All ")
+         (s/starts-with (car lines) "[PASS] Benchmark docs updated"))
+     (cdr lines))
+    (t (tg-after-summary (cdr lines)))))
+
+;; Run update-bench-docs with the files in missing removed; return exit code, output and calls.
+(def- tg-ubd-run (bin f missing stubs args) (!io !fs !exec)
+  (tg-touch f (tg-chart-files) t)
+  (tg-touch f missing nil)
+  (sh/exec-cmd (list "/bin/sh" "-c" "rm -f \"$1\"/stub/*; : > \"$1/calls\"" "sh" f) "")
+  (tg-stubs f stubs)
+  (let* ((r (sh/exec-cmd
+              (append (list "/usr/bin/env" (cat "TG_ROOT=" f)
+                            bin "--root" f) args) ""))
+         (out (if (member "--quiet" args) (at r 1)
+                (string-join (tg-after-summary (s/split-lines (cat (at r 1) "."))) "\n"))))
+    (s/replace-all (cat (str (at r 0)) "\n" out "\n" (at r 2) "\n"
+                        (read-file (sh/path-join f "calls")))
+      f "ROOT")))
+
+;; Check one dispatch scenario against its exact transcript.
+(def- tg-ubd-case (bin f label missing stubs args want) (!io !fs !exec)
+  (let ((got (tg-ubd-run bin f missing stubs args)))
+    (tg-check (equal got want) (cat "update-bench-docs " label)
+              (cat "expected:\n" want "\ngot:\n" got))))
+
+;; One logged stub call in check mode.
+(def- tg-call (script)
+  (cat "alien-run --lib-dir lib " script " --root . --check\n"))
+
+;; Logged calls of the first n chart scripts, in dispatch order.
+(def- tg-calls (n scripts acc)
+  (if (or (null scripts) (<= n 0))
+    (string-join (reverse acc) "")
+    (tg-calls (- n 1) (cdr scripts) (cons (tg-call (car scripts)) acc))))
+
+;; Chart scripts in dispatch order.
+(def- tg-scripts ()
+  (list "tools/scripts/gen-recsys-svgs.aln" "bench/audio_rt/gen_charts.aln"
+        "bench/embedded/gen_charts.aln" "bench/awfy/gen_charts.aln"
+        "bench/touch/gen_clean_aot_chart.aln" "bench/gen_stdlib_verif_charts.aln"
+        "bench/ml/train/gen_charts.aln" "bench/otel/gen_charts.aln"
+        "bench/rattle/gen_charts.aln"))
+
+;; Each failing script stops the dispatch: (stub-name error-label stdout-lines-before).
+(def- tg-ubd-failures (bin f specs n fails) (!io !fs !exec)
+  (if (null specs)
+    fails
+    (let* ((sp (car specs))
+           (bad (tg-ubd-case bin f (cat (cadr sp) " failure") nil
+                  (list (cons (cat (car sp) ".err") "boom")) '("--check")
+                  (cat "1\n" (nth 2 sp) "\nERROR: " (cadr sp)
+                       " SVG check/update failed: boom\n\n" (tg-calls n (tg-scripts) nil)))))
+      (tg-ubd-failures bin f (cdr specs) (+ n 1) (+ fails bad)))))
+
+;; Any single recsys result file enables its generator; none of them skips it silently.
+(def- tg-ubd-recsys (bin f jsons fails) (!io !fs !exec)
+  (if (null jsons)
+    fails
+    (let ((p (cat "bench/ml/" (car jsons) ".json")))
+      (tg-touch f (list p) t)
+      (let ((bad (tg-ubd-case bin f (car jsons)
+                   (tg-drop (if (null (cdr jsons)) 2 1) (tg-chart-files))
+                   nil '("--check" "--quiet") (cat "0\n\n\n" (tg-calls 1 (tg-scripts) nil)))))
+        (tg-touch f (list p) nil)
+        (tg-ubd-recsys bin f (cdr jsons) (+ fails bad))))))
+
+;; Every skip notice, in dispatch order.
+(def- tg-skips ()
+  (string-join
+    (list (cat "[SKIP] audio_rt SVG sync: missing gen_charts.aln or "
+               "results_{mac_a64,w45}.json under --root")
+          "[SKIP] embedded SVG sync: missing gen_charts.aln or results.json under --root"
+          "[SKIP] awfy SVG sync: missing gen_charts.aln or results.json under --root"
+          (cat "[SKIP] touch clean AOT SVG sync: missing gen_clean_aot_chart.aln and "
+               "results_clean_aot_compile.json under --root")
+          (cat "[SKIP] stdlib/verif SVG sync: missing gen_stdlib_verif_charts.aln and "
+               "stdlib_summary.json under --root")
+          "[SKIP] AlienTrain-GPU SVG sync: missing gen_charts.aln or results.json under --root"
+          "[SKIP] Alien OTel SVG sync: missing gen_charts.aln or results.json under --root"
+          (cat "[SKIP] Alien vs Rattle SVG sync: missing gen_charts.aln or results.json "
+               "under --root")
+          ".") "\n"))
+
+;; Dispatch order, stdout trimming, skip notices, failures and fail-closed partial states.
+(def- tg-ubd-main (bin f) (!io !fs !exec)
+  (let* ((touch "[OK] both Touch clean AOT size SVGs are up to date\n")
+         (stdlib "[OK] all 6 stdlib & verifiability SVG charts are up to date\n")
+         (all (tg-calls 9 (tg-scripts) nil))
+         (gens (tg-drop 1 (tg-scripts)))
+         (fatal (lambda (label missing msg)
+                  (tg-ubd-case bin f label missing nil '("--check" "--quiet")
+                    (cat "1\n\nERROR: " msg "\n\n"
+                         (tg-calls (if (s/starts-with label "touch") 4 5)
+                           (tg-scripts) nil))))))
+    (+ (tg-ubd-case bin f "stdout" nil
+         ;; A whitespace-only chart prints an empty line; an empty one prints nothing.
+         (list (cons "tools_scripts_gen-recsys-svgs.aln.out" " \n\n")
+               (cons "bench_audio_rt_gen_charts.aln.out" "\n audio\n 2 \n")
+               (cons "bench_awfy_gen_charts.aln.out" "awfy")
+               (cons "bench_touch_gen_clean_aot_chart.aln.out" "ignored")
+               (cons "bench_gen_stdlib_verif_charts.aln.out" " \n")
+               (cons "bench_rattle_gen_charts.aln.out" "rattle\n"))
+         '("--check") (cat "0\n\naudio\n 2\nawfy\n" touch stdlib "rattle\n.\n\n" all))
+       (tg-ubd-case bin f "stdlib stdout" nil
+         (list (cons "bench_gen_stdlib_verif_charts.aln.out" " custom \n")) '("--check")
+         (cat "0\n" touch "custom\n.\n\n" all))
+       (tg-ubd-case bin f "quiet" nil
+         (list (cons "bench_audio_rt_gen_charts.aln.out" "audio")) '("--check" "--quiet")
+         (cat "0\n\n\n" all))
+       (tg-ubd-case bin f "write mode" nil nil nil
+         (cat "0\n" touch stdlib ".\n\n" (s/replace-all all " --check" " ")))
+       (tg-ubd-case bin f "no generators" (append (tg-scripts) (tg-chart-files)) nil
+         '("--check") (cat "0\n" (tg-skips) "\n\n"))
+       (tg-ubd-case bin f "no results"
+         (list "bench/audio_rt/results_w45.json" "bench/embedded/results.json"
+               "bench/awfy/results.json" "bench/ml/train/results_h100.json"
+               "bench/otel/results.json" "bench/rattle/results.json") nil
+         '("--check" "--quiet")
+         (cat "0\n\n\n" (cat (tg-calls 1 (tg-scripts) nil) (tg-call (nth 3 gens))
+              (tg-call (nth 4 gens)))))
+       (tg-ubd-case bin f "no generator but results"
+         (append (tg-drop 6 (tg-scripts))
+                 (list (car (tg-scripts)) (car gens) (nth 1 gens) (nth 2 gens)))
+         nil '("--check" "--quiet")
+         (cat "0\n\n\n" (tg-call (nth 3 gens)) (tg-call (nth 4 gens))))
+       (tg-ubd-case bin f "no recsys results, one-byte stdout"
+         '("bench/ml/results_msl_4xgb300_blackwell_oss.json")
+         (list (cons "bench_embedded_gen_charts.aln.out" "x")
+               (cons "bench_otel_gen_charts.aln.out" "\n"))
+         '("--check")
+         (cat "0\nx\n" touch stdlib "\n.\n\n"
+              (s/replace-all all (tg-calls 1 (tg-scripts) nil) "")))
+       (tg-ubd-case bin f "quiet skips" (tg-chart-files) nil '("--check" "--quiet") "0\n\n\n")
+       (tg-ubd-failures bin f
+         (list (list "tools_scripts_gen-recsys-svgs.aln"
+                     "A100/H100/B300 ML/RecSys/Tabular" ".")
+               (list "bench_audio_rt_gen_charts.aln" "audio_rt" ".")
+               (list "bench_embedded_gen_charts.aln" "embedded" ".")
+               (list "bench_awfy_gen_charts.aln" "awfy" ".")
+               (list "bench_touch_gen_clean_aot_chart.aln" "Touch clean AOT" ".")
+               (list "bench_gen_stdlib_verif_charts.aln" "stdlib/verif" (cat touch "."))
+               (list "bench_ml_train_gen_charts.aln" "AlienTrain-GPU" (cat touch stdlib "."))
+               (list "bench_otel_gen_charts.aln" "Alien OTel" (cat touch stdlib "."))
+               (list "bench_rattle_gen_charts.aln" "Alien vs Rattle" (cat touch stdlib "."))) 1
+         0)
+       (fatal "touch generator missing" (list (nth 3 gens))
+         (cat "Touch clean AOT chart generator missing: ROOT/" (nth 3 gens)))
+       (fatal "touch results missing" '("bench/touch/results_clean_aot_compile.json")
+         "Touch clean AOT results missing: ROOT/bench/touch/results_clean_aot_compile.json")
+       (fatal "stdlib generator missing" (list (nth 4 gens))
+         (cat "stdlib/verif chart generator missing: ROOT/" (nth 4 gens)))
+       (fatal "stdlib summary missing" '("bench/stdlib_summary.json")
+         "stdlib summary results missing: ROOT/bench/stdlib_summary.json")
+       (tg-ubd-recsys bin f (tg-recsys-jsons) 0))))
+
+;; Fail closed without verification results, then without any alien-run to execute. The bare
+;; name is resolved in fixed system directories, so skip only when it ran an installed one.
+(def- tg-ubd-last (bin f) (!io !fs !exec)
+  (sys-unlink (sh/path-join f "bench/verify/verif_results.json"))
+  (let ((verif (tg-ubd-case bin f "verifiability results missing" nil nil '("--quiet")
+                 (cat "1\n\nERROR: verifiability results missing: "
+                      "ROOT/bench/verify/verif_results.json\n\n"
+                      (s/replace-all (tg-calls 5 (tg-scripts) nil) " --check" " ")))))
+    (sys-unlink (sh/path-join f "build/alien-run"))
+    (let* ((got (tg-ubd-run bin f nil nil '("--check" "--quiet")))
+           (absent (s/contains got "cannot execute 'alien-run'")))
+      (if (and (not absent) (sh/which "alien-run"))
+        (progn (print "[SKIP] update-bench-docs without alien-run: one is installed") verif)
+        (+ verif (tg-check absent "update-bench-docs without alien-run" got))))))
+
+;; ---- A100 badge text for every win, loss and tie mix ----
+
+;; The n-th (alien . pytorch) latency pair as two JSON fields, or no fields when absent.
+(def- tg-cell (pairs n al pt)
+  (let ((p (nth n pairs)))
+    (if (null p) "{}" (cat "{\"" al "\":" (car p) ",\"" pt "\":" (cdr p) "}"))))
+
+;; One A100 model entry holding pairs n (bf16) and n+1 (w4a16) as both B=1 and B=8 decode.
+(def- tg-a100-model (pairs name n)
+  (let ((dt (lambda (dtype i)
+              (let ((c (tg-cell pairs i "aln_step_ms" "pt_best_step_ms")))
+                (cat "\"" dtype "\":{\"decode\":{\"b1\":" c ",\"b8\":" c "}}")))))
+    (cat "\"llama3_" name "\":{" (dt "bf16" n) "," (dt "w4a16" (+ n 1)) "}")))
+
+;; One multi-GPU entry holding pair n.
+(def- tg-mgpu-cell (pairs key n)
+  (let ((p (nth n pairs)))
+    (cat "\"" key "\":"
+         (if (null p) "{}"
+           (cat "{\"alien\":{\"median_ms\":" (car p) "},\"pytorch\":{\"median_ms\":" (cdr p)
+                "}}")))))
+
+;; Join the content of the SVG text elements whose opening tag ends with mark.
+(def- tg-svg-text (svg mark acc)
+  (let ((i (s/index-of svg mark)))
+    (if (< i 0)
+      (string-join (reverse (cons "" acc)) " ")
+      (let* ((rest (sub svg (+ i (len mark)) (len svg))) (e (s/index-of rest "</text>")))
+        (if (< e 0)
+          (tg-svg-text "" mark acc)
+          (tg-svg-text rest mark (cons (sub rest 0 e) acc)))))))
+
+;; Check the badge of chart stem, ignoring where its lines wrap. Only ratio badges that report
+;; no loss (they start with a digit) are teal; others are gray.
+(def- tg-badge (f stem label want) (!io !fs)
+  (let* ((svg (read-file (sh/path-join f (cat "docs/assets/bench/" stem "-light.svg"))))
+         (color (cond ((equal stem "ml-a100-1") "") ((fx<= (at want 0) 57) "#0f766e")
+                  (t "#57606a")))
+         (text (cat " " (tg-svg-text svg (cat color "\">") nil))))
+    (tg-check (s/contains text (cat " " want " ")) (cat "badge " stem " " label)
+              (cat want ", got" text))))
+
+;; Render the A100 charts for each (label pairs b1-text b8-text multi-gpu-text) case.
+(def- tg-badges (bin f cases fails) (!io !fs !exec)
+  (if (null cases)
+    fails
+    (let* ((c (car cases)) (pairs (nth 1 c)) (a (sh/path-join f "a100.json"))
+           (m (sh/path-join f "mgpu.json")))
+      (write-file a (cat "{\"head_to_head\":{" (tg-a100-model pairs "1b" 0) ","
+                         (tg-a100-model pairs "3b" 2) "," (tg-a100-model pairs "8b" 4) "}}"))
+      (write-file m (cat "{\"tp_llama3_8b_bf16\":{\"tp2\":{" (tg-mgpu-cell pairs "decode_b1" 0)
+                         "," (tg-mgpu-cell pairs "decode_b8" 1) "},\"tp4\":{"
+                         (tg-mgpu-cell pairs "decode_b1" 2) ","
+                         (tg-mgpu-cell pairs "decode_b8" 3) ","
+                         (tg-mgpu-cell pairs "decode_b32" 4) "}},"
+                         (tg-mgpu-cell pairs "dp4_overlapped_fsdp_llama3_1b_bf16" 5) "}"))
+      (let ((r (sh/exec-cmd (list bin "--root" f "--quiet" "--ml-a100-results" a
+                                  "--ml-multigpu-results" m) "")))
+        (tg-badges bin f (cdr cases)
+          (+ fails (tg-check (fx= (at r 0) 0) (cat "badge run " (car c)) (at r 2))
+             (tg-badge f "ml-a100-1" (car c) (nth 2 c))
+             (tg-badge f "ml-a100-3" (car c) (nth 3 c))
+             (tg-badge f "ml-a100-4" (car c) (nth 4 c))))))))
+
+;; Badge cases: w, l and x are a win, a loss and a tie; big ratios overflow to infinity; band
+;; is
+;; a win at the 0.5% threshold of the inference charts and a tie at the 3% one of the others.
+(def- tg-badge-cases ()
+  (let ((w '("1.0" . "2.0")) (l '("2.0" . "1.0")) (x '("1.0" . "1.0"))
+        (inf-w '("1e-300" . "1e300")) (inf-l '("1e300" . "1e-300")) (band '("1.0" . "1.02")))
+    (list
+      (list "one win" (list w) "Alien faster on 1 of 1 (2.00x)"
+            "2.00x faster, 1 of 1 B=8 wins"
+            "2.00x faster, 1 of 1 win")
+      (list "one tie" (list x) "Parity on 1 of 1" "Parity on 1 of 1 B=8 cells"
+            "Parity on 1 of 1 workload")
+      (list "two ties" (list x x) "Parity on 2 of 2" "Parity on 2 of 2 B=8 cells"
+            "Parity on 2 of 2 workloads")
+      (list "losses" (list l l) "PyTorch faster on 2 of 2" "PyTorch faster on 2 of 2"
+            "PyTorch faster on 2 of 2")
+      (list "losses and tie" (list l l x) "Parity on 1 of 3" "PyTorch faster on 2 of 3 (1 tie)"
+            "PyTorch faster on 2 of 3 (1 tie)")
+      (list "more losses" (list w l l x x) "Alien faster on 1 of 5 (2.00x)"
+            "PyTorch faster on 2 of 5 (2 ties), Alien 1 of 5 (2.00x)"
+            "PyTorch faster on 2 of 5 (2 ties), Alien 1 of 5 (2.00x)")
+      (list "more wins" (list w w l x) "Alien faster on 2 of 4 (2.00x)"
+            "Alien faster on 2 of 4 (2.00x), PyTorch 1 of 4 (1 tie)"
+            "Alien faster on 2 of 4 (2.00x), PyTorch 1 of 4 (1 tie)")
+      (list "even" (list w l) "Alien faster on 1 of 2 (2.00x)"
+            "Alien 1 of 2 (2.00x), PyTorch 1 of 2" "Alien 1 of 2 (2.00x), PyTorch 1 of 2")
+      (list "infinite win" (list inf-w) "Alien faster on 1 of 1" "1 of 1 B=8 wins"
+            "1 of 1 win")
+      (list "infinite loss" (list inf-l inf-w l) "Alien faster on 1 of 3"
+            "PyTorch faster on 2 of 3, Alien 1 of 3"
+            "PyTorch faster on 2 of 3, Alien 1 of 3")
+      (list "tie band" (list band x) "Alien faster on 1 of 2 (1.02x)"
+            "1.02x faster, 1 of 2 B=8 wins (1 tie)" "Parity on 2 of 2 workloads"))))
+
+;; Build script rel once and return its cached binary path.
+(def- tg-build (root lib script) !exec
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" lib
+                              "--build-only" script) "")))
+    (if (fx= (at r 0) 0)
+      (s/trim (at r 1))
+      (error (cat "cannot build " script ": " (at r 2))))))
+
+;; ---- alien-render Kotlin newtype field ----
+
+;; A newtype field spelled `kt-on` is an ordinary Kotlin property name, without backticks.
+(def- tg-kt-field (root work) (!io !fs !exec)
+  (let ((f (sh/path-join work "kt_field.aln")))
+    (write-file f (cat "(newtype Foo i64 kt-on)\n"
+                       "(def f ((x Foo)) -> i64 (foo-kt-on x))\n"))
+    (let* ((bin (sh/path-join root "build/alien-render"))
+           (r (sh/exec-cmd (list bin "--lang" "kotlin" f) ""))
+           (out (at r 1)))
+      (tg-check (and (fx= (at r 0) 0)
+                     (s/contains out "@JvmInline value class Foo(val ktOn: Long)")
+                     (s/contains out "return x.ktOn"))
+                "kotlin newtype field kt-on" (cat out (at r 2))))))
+
+;; ---- check-oss-hygiene.aln HTML5 table scanner ----
+
+;; HTML documents paired with the raw tables the scanner must extract, joined by `|`.
+(def- tg-html-cases ()
+  '(("</>xa/b<table>" . "<table>") ("<math><?p><<table/>" . "<table/>")
+    ("</math><table><?<table>1</table><table>/" . "<table><?<table>1</table>|<table>/")
+    ("<option></<style><!<table><table>x</xmp>" . "<table>x</xmp>")
+    ("x<svg><th></p><xmp>x<?p></mi><!--</xmp></button><table>1</table>"
+      . "<table>1</table>")
+    ("<!-->a?<table>" . "<table>") ("x<![CDATA[a><table>" . "<table>")
+    ("<tablex><TABLE a=\"1>\">" . "<TABLE a=\"1>\">") ("<svg>x<![CDATA[a><table>" . "")
+    ("<svg/><style> <table>1</table>" . "") ("<table a=\"><a" . "") ("<!--<svg><table>" . "")
+    ("</b c=\"<th><table>" . "") ("<svg><![CDATA[<table>]]><table>" . "<table>")
+    ("<svg><![CDATA[]]><table>" . "<table>")
+    ("<svg><font x><table>a</table>" . "<table>a</table>")
+    ("<h1>=<textarea></textarea></desc><table>" . "<table>")
+    ("<table></><!></table><table>z</table>" . "<table></><!></table>|<table>z</table>")
+    ("<![CDATA[><table>]]><div a=\">\"><<table>1</table><!"
+      . "<table>]]><div a=\">\"><<table>1</table><!")
+    ("<table>1<" . "<table>1<") ("<table>1</" . "<table>1</") ("<table>1<!" . "<table>1<!")
+    ("<table>1</a" . "<table>1</a") ("<table>1<a" . "<table>1<a")
+    ("<table>1<!--" . "<table>1<!--")
+    ("<table>1<![CDATA[" . "<table>1<![CDATA[") ("<table>1<xmp" . "<table>1<xmp")
+    ("<table>1<!-- </table>" . "<table>1<!-- </table>") ("<table>1<plaintext></table>"
+      . "<table>1<plaintext></table>")
+    ("<table><math><mi><td><mglyph><![CDATA[a></table>]]><table>x</table>"
+      . "<table><math><mi><td><mglyph><![CDATA[a></table>|<table>x</table>")))
+
+;; Compare scanner output lines with the expected tables.
+(def- tg-html-check (cases lines fails) !io
+  (if (null cases)
+    fails
+    (let ((got (if (null lines) "(no output)" (car lines))))
+      (tg-html-check (cdr cases) (if (null lines) nil (cdr lines))
+        (+ fails (tg-check (equal got (cdr (car cases))) (cat "html5 " (car (car cases)))
+                           (cat "expected " (cdr (car cases)) ", got " got)))))))
+
+;; Collect the documents of cases, one per line.
+(def- tg-html-docs (cases acc)
+  (if (null cases) (string-join (reverse (cons "" acc)) "\n")
+    (tg-html-docs (cdr cases) (cons (car (car cases)) acc))))
+
+;; Build the scanner with a line-by-line entry point in place of its own, and run the cases.
+(def- tg-html (root work) (!io !fs !exec)
+  (let* ((src (read-file (sh/path-join root "tools/scripts/check-oss-hygiene.aln")))
+         (drv (sh/path-join work "html5_probe.aln"))
+         (docs (sh/path-join work "html5_docs.txt"))
+         (main (string-join
+                 (list "(def- probe-lines (ls acc)"
+                       "  (if (null ls) (string-join (reverse acc) \"\\n\")"
+                       "    (probe-lines (cdr ls)"
+                       "      (cons (string-join (extract-raw-html-tables (car ls)) \"|\")"
+                       "        acc))))"
+                       "(def xa-cli-main () (!io !fs)"
+                       "  (print (probe-lines (str/split-lines (read-file (cadr (sys-argv))))"
+                       "           nil))"
+                       "  0)\n") "\n")))
+    (write-file drv
+      (cat (s/replace-all src "(def xa-cli-main" "(def probe-old-main") "\n" main))
+    (write-file docs (tg-html-docs (tg-html-cases) nil))
+    (let ((r (sh/exec-cmd (list (tg-build root (sh/path-join root "lib") drv) docs) "")))
+      (+ (tg-check (fx= (at r 0) 0) "html5 probe" (at r 2))
+         (tg-html-check (tg-html-cases) (s/split-lines (at r 1)) 0)))))
+
+;; Run every golden check from the checkout root, or print fresh corpus markers with --regen.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((root (sys-getcwd))
+         (regen (member "--regen" (sys-argv)))
+         (work (sh/mktemp-dir "alien-tools-golden"))
+         (f (sh/path-join work "ubd")))
+    (if (null work)
+      (progn (print-err "[FAIL] could not allocate golden test scratch") 1)
+      (let* ((corpus (+ (tg-corpus root work "tests/tooling/render_cases.aln" regen)
+                        (tg-corpus root work "tests/tooling/trait_cases.aln" regen)))
+             (fails (if regen 0
+                      (progn
+                        (sys-mkdir f)
+                        (let ((rc (tg-ubd-setup root f))
+                              (bin (tg-build root (sh/path-join root "lib")
+                                     (sh/path-join root
+                                       "tools/scripts/update-bench-docs.aln"))))
+                          (+ corpus (tg-check (fx= rc 0) "fixture setup" (str rc))
+                             (progn (sh/exec-cmd (list bin "--root" f "--quiet") "") 0)
+                             (tg-ubd-main bin f) (tg-badges bin f (tg-badge-cases) 0)
+                             (tg-ubd-last bin f) (tg-kt-field root work)
+                             (tg-html root work)))))))
+        (cond
+          ((not (sh/rm-rf work)) (progn (print-err (cat "[FAIL] could not remove " work)) 1))
+          ((fx= fails 0) (progn (if regen nil (print "tools golden regressions OK")) 0))
+          (t 1))))))

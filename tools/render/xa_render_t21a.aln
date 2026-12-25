@@ -309,7 +309,7 @@
 (def- xar-t21a-kt-field-ident ((fraw str) kw) -> str
   (if (or (equal fraw "val") (has kw fraw))
     (cat "`" fraw "`")
-    (xar-kt-sanitize-ident fraw kw)))
+    (xar-sw-sanitize-ident fraw kw)))
 
 ;; Render `(newtype Hdr Base [field])` in Kotlin (`@JvmInline value class UserId(val \`val\`: Long)`).
 (def xar-t21a-render-kt-decl (form (lvl i64) env stbl) -> str
@@ -317,12 +317,12 @@
     (bind (bclean _aff) (xar-t21a-unwrap-base (nth 2 form) stbl (xar-env-to-mod-ctx env))
       (let* ((kw (xar-env-kw env))
              (pad (xar-kt-indent lvl))
-             (cname (xar-kt-lookup-pascal nraw env stbl kw))
+             (cname (xar-sw-lookup-pascal nraw env stbl kw))
              (fraw (xar-t21a-field-name form))
              (fnm (xar-t21a-kt-field-ident fraw kw)))
         (bind (tvars tpset) (xar-disambig-tparams tparams kw nil)
           (let* ((stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
-                 (rhs (xar-strip-blk-cmts (xar-kt-render-type-tp bclean kw env stbl-tp tpset)))
+                 (rhs (xar-strip-blk-cmts (xar-sw-render-type-tp bclean kw env stbl-tp tpset)))
                  (tgen (if (null tvars) "" (cat "<" (string-join tvars ", ") ">"))))
             (cat pad "@JvmInline value class " cname tgen "(val " fnm ": " rhs ")\n\n")))))))
 
@@ -465,42 +465,25 @@
       ((eq kind 'acc) (cat (xar-cpp-wrap-recv a0) "." fnm))
       (t "true"))))
 
-;; Render a newtype helper call in Swift (`UserId(val: x)` / `u.val`).
-(def xar-t21a-sw-call ((hn str) args env stbl) -> str
+;; Render a newtype helper call in Swift or Kotlin.
+(def- xar-t21a-sk-call ((hn str) args env stbl (kt bool)) -> str
   (let* ((hit (xar-t21a-resolve-call hn env stbl))
          (kind (at hit 0))
          (nkey (at hit 1))
          (rec (at hit 2))
          (kw (xar-env-kw env))
          (cname (xar-sw-lookup-pascal nkey env stbl kw))
-         (fnm (xar-sw-sanitize-ident (at rec 3) kw))
+         (fnm (if kt
+                (xar-t21a-kt-field-ident (at rec 3) kw)
+                (xar-sw-sanitize-ident (at rec 3) kw)))
          (vals (xar-sw-render-expr-list args env stbl nil))
          (a0 (if (pairp vals) (car vals) ""))
          (a1 (if (and (pairp vals) (pairp (cdr vals))) (cadr vals) a0)))
     (cond
       ((or (eq kind 'make) (eq kind 'with))
        (let ((v (if (eq kind 'make) a0 a1)))
-         (cat cname "(" fnm ": " v ")")))
-      ((eq kind 'acc) (cat (xar-sw-wrap-recv a0) "." fnm))
-      (t "true"))))
-
-;; Render a newtype helper call in Kotlin (`UserId(x)` / ``u.`val` ``).
-(def xar-t21a-kt-call ((hn str) args env stbl) -> str
-  (let* ((hit (xar-t21a-resolve-call hn env stbl))
-         (kind (at hit 0))
-         (nkey (at hit 1))
-         (rec (at hit 2))
-         (kw (xar-env-kw env))
-         (cname (xar-kt-lookup-pascal nkey env stbl kw))
-         (fnm (xar-t21a-kt-field-ident (at rec 3) kw))
-         (vals (xar-kt-render-expr-list args env stbl nil))
-         (a0 (if (pairp vals) (car vals) ""))
-         (a1 (if (and (pairp vals) (pairp (cdr vals))) (cadr vals) a0)))
-    (cond
-      ((or (eq kind 'make) (eq kind 'with))
-       (let ((v (if (eq kind 'make) a0 a1)))
-         (cat cname "(" v ")")))
-      ((eq kind 'acc) (cat (xar-kt-wrap-recv a0) "." fnm))
+         (if kt (cat cname "(" v ")") (cat cname "(" fnm ": " v ")"))))
+      ((eq kind 'acc) (cat (xar-sk-wrap-recv a0 kt) "." fnm))
       (t "true"))))
 
 ;; Render a newtype helper call in Erlang (`make`/`acc`/`with` erase to identity, `pred` to base guard).

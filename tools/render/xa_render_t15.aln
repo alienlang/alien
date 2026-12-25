@@ -98,8 +98,7 @@
   (cond ((equal lang "go") (xar-go-render-type-tp ty kw env stbl tpset))
     ((equal lang "cpp") (xar-cpp-render-type-tp ty kw env stbl tpset))
     ((equal lang "erl") (xar-erl-render-type ty env stbl tpset))
-    ((equal lang "swift") (xar-sw-render-type-tp ty kw env stbl tpset))
-    ((equal lang "kotlin") (xar-kt-render-type-tp ty kw env stbl tpset))
+    ((xar-str-eq2 lang "swift" "kotlin") (xar-sw-render-type-tp ty kw env stbl tpset))
     (t (xar-render-type-in ty lang kw env stbl))))
 ;; Keep embedded comment terminators, newlines and nested comments out of type comments.
 (def- xar-t15-comment-safe ((s str)) -> str (xar-cpp-sanitize-comment (xar-strip-blk-cmts s) t))
@@ -1716,13 +1715,13 @@
 (def- xar-t15-sk-str-set (xs acc) -> map
   (if (not (pairp xs)) acc (xar-t15-sk-str-set (cdr xs) (put acc (car xs) t))))
 ;; Extract a module qualifier prefix from a method symbol like `m/convert` when the trait name lacked one.
-(def- xar-t15-sk-method-mod-pfx (method (lang str) env kw) -> str
+(def- xar-t15-sk-method-mod-pfx (method env kw) -> str
   (if (not (symbolp method)) ""
     (let* ((ms (str method)) (sl (xar-last-slash-loop ms 0 (len ms) -1)))
       (if (fx<= sl 0) ""
         (let ((mlow (string-downcase (sub ms 0 sl))) (cm (xar-env-curmod env)))
           (if (and (not (null cm)) (equal cm mlow)) ""
-            (cat (if (equal lang "swift") (xar-sw-mod-ns mlow kw) (xar-kt-mod-ns mlow kw)) ".")))))))
+            (cat (xar-sw-mod-ns mlow kw) ".")))))))
 ;; Extract the base symbol name from a raw `impl` constraint entry (`a` or `(a Show ...)`).
 (def- xar-t15-sk-cons-sym (c) (if (pairp c) (car c) c))
 ;; Format a `// requires: ...` note for parameterized impl shorthand bounds, or `""` when unconstrained.
@@ -1738,43 +1737,45 @@
                (bs (string-join (xar-map-list (cdr c) (lambda (b) (str b))) " & ")))
           (xar-t15-sk-req-parts (cdr cs) tpset (cons (cat tv ": " bs) acc)))
         (xar-t15-sk-req-parts (cdr cs) tpset acc)))))
-;; ---- Swift Wave-T15 Support ----
-;; Render a typed Swift record field read (`(c[":host"] as! String)` or `(c[":timeout"] as? Int64)`), or `nil`.
-(def xar-t15-sw-record-get (m-expr k-expr env stbl)
+;; ---- Swift & Kotlin Shared Wave-T15 Support ----
+;; Render a typed Swift or Kotlin record field read (`as!`/`as` or `as?`), or `nil`.
+(def- xar-t15-sk-record-get (m-expr k-expr env stbl (kt bool))
   (let ((fld (xar-t15-sk-record-field-for m-expr k-expr env stbl)))
     (if (null fld) nil
       (let* ((opt (xar-t15-record-optional-p fld)) (fty (xar-t15-record-field-type fld))
-             (is-opt-ty (xar-ty-opt-p fty))
-             (bty (if is-opt-ty (cadr fty) fty))
+             (is-opt-ty (xar-ty-opt-p fty)) (bty (if is-opt-ty (cadr fty) fty))
              (rty (xar-strip-blk-cmts (xar-sw-render-type-tp bty (xar-env-kw env) env stbl nil)))
-             (recv (xar-sw-wrap-recv (xar-sw-render-expr m-expr env stbl)))
-             (ks (xar-sw-render-expr k-expr env stbl))
-             (base (cat recv "[" ks "]")))
+             (recv (xar-sk-wrap-recv (xar-sw-render-expr m-expr env stbl) kt))
+             (base (cat recv "[" (xar-sw-render-expr k-expr env stbl) "]")))
         (cond ((or (equal rty "Any") (equal rty "Any?")) base)
           ((or opt is-opt-ty) (cat "(" base " as? " rty ")"))
-          (t (cat "(" base " as! " rty ")")))))))
-;; Render a typed Swift record `get-or` read preserving presence semantics for optional nullable fields, or `nil`.
-(def xar-t15-sw-record-get-or (m-expr k-expr d-expr env stbl)
+          (t (cat "(" base (if kt " as " " as! ") rty ")")))))))
+;; Render a typed Swift/Kotlin record `get-or` read keeping optional-field presence, or `nil`.
+(def- xar-t15-sk-record-get-or (m-expr k-expr d-expr env stbl (kt bool))
   (let ((fld (xar-t15-sk-record-field-for m-expr k-expr env stbl)))
     (if (null fld) nil
       (let* ((fty (xar-t15-record-field-type fld)) (is-opt-ty (xar-ty-opt-p fty))
              (bty (if is-opt-ty (cadr fty) fty))
              (rty (xar-strip-blk-cmts (xar-sw-render-type-tp bty (xar-env-kw env) env stbl nil)))
-             (recv (xar-sw-wrap-recv (xar-sw-render-expr m-expr env stbl)))
+             (recv (xar-sk-wrap-recv (xar-sw-render-expr m-expr env stbl) kt))
              (ks (xar-sw-render-expr k-expr env stbl))
              (ds (xar-sw-render-expr d-expr env stbl)))
-        (cond ((or (equal rty "Any") (equal rty "Any?")) nil) (is-opt-ty
-           (cat "(" recv ".index(forKey: " ks ") != nil ? (" recv "[" ks "] as? " rty ") : " ds ")"))
+        (cond ((or (equal rty "Any") (equal rty "Any?")) nil)
+          (kt (cat "(if (" recv ".containsKey(" ks ")) (" recv "[" ks "]"
+                   (if is-opt-ty " as? " " as ") rty ") else " ds ")"))
+          (is-opt-ty (cat "(" recv ".index(forKey: " ks ") != nil ? (" recv "[" ks "] as? " rty
+                          ") : " ds ")"))
           (t (cat "(" recv "[" ks "] as? " rty " ?? " ds ")")))))))
-;; Build the Swift witness type name (`Convert_i64_str` concrete, `ConvertPairStr` parameterized) with optional module prefix.
+;; Build a Swift or Kotlin witness type name with optional module prefix.
 (def- xar-t15-sw-witness-name (trait patterns (is-param bool) (decl-p bool) method env stbl) -> str
-  (let* ((kw (xar-env-kw env)) (bare-tr (sym (xar-key-base (str trait))))
+  (let* ((kw (xar-env-kw env)) (kt (xar-sk-kw-kt-p kw))
+         (bare-tr (sym (xar-key-base (str trait))))
          (tqual (xar-sw-lookup-pascal (str trait) env stbl kw))
          (raw (xar-t15-witness-raw bare-tr patterns)))
     (bind (mpfx0 bare) (xar-t15-sk-split-qual tqual)
       (let ((mpfx (cond (decl-p "") ((fx> (len mpfx0) 0) mpfx0)
-                    (t (xar-t15-sk-method-mod-pfx method "swift" env kw)))))
-        (if is-param (cat mpfx (xar-sw-pascal-ident raw kw))
+                    (t (xar-t15-sk-method-mod-pfx method env kw)))))
+        (if (or kt is-param) (cat mpfx (xar-sw-pascal-ident raw kw))
           (let* ((plen (len (xar-label-ident (str bare-tr))))
                  (suf (if (fx< plen (len raw)) (sub raw plen (len raw)) "")))
             (cat mpfx bare suf)))))))
@@ -1828,7 +1829,8 @@
         (let ((rty (if has-ret (xar-sw-render-type-tp ret kw env stbl tpset) "Any")))
           (xar-t15-sw-trait-methods (cdr ms) lvl env stbl kw tpset
             (cons (cat (xar-sw-indent lvl) "static func " (xar-sw-sanitize-ident mraw kw)
-                       "(" (xar-sw-fmt-fn-params pn pt nil nil) ") -> " rty "\n") acc)))))))
+                       "(" (xar-sk-fmt-fn-params pn pt nil nil nil) ") -> " rty "\n")
+                  acc)))))))
 ;; Render a multi-parameter or associated-type `(trait ...)` as a Swift witness `protocol`.
 (def xar-t15-sw-render-trait (f (lvl i64) env stbl) -> str
   (bind (traw _tv) (xar-trait-hdr f)
@@ -1987,51 +1989,16 @@
              (equal hn "map-len") (equal hn "length")
              (equal hn "i64-vec-len") (equal hn "f64-vec-len") (equal hn "i32-vec-len")
              (equal hn "f32-vec-len") (equal hn "u8-vec-len")))))
-;; Render a typed Kotlin record field read (`(c[":host"] as String)` or `(c[":timeout"] as? Long)`), or `nil`.
-(def xar-t15-kt-record-get (m-expr k-expr env stbl)
-  (let ((fld (xar-t15-sk-record-field-for m-expr k-expr env stbl)))
-    (if (null fld) nil
-      (let* ((opt (xar-t15-record-optional-p fld)) (fty (xar-t15-record-field-type fld))
-             (is-opt-ty (xar-ty-opt-p fty))
-             (bty (if is-opt-ty (cadr fty) fty))
-             (rty (xar-strip-blk-cmts (xar-kt-render-type-tp bty (xar-env-kw env) env stbl nil)))
-             (recv (xar-kt-wrap-recv (xar-kt-render-expr m-expr env stbl)))
-             (ks (xar-kt-render-expr k-expr env stbl))
-             (base (cat recv "[" ks "]")))
-        (cond ((or (equal rty "Any") (equal rty "Any?")) base)
-          ((or opt is-opt-ty) (cat "(" base " as? " rty ")"))
-          (t (cat "(" base " as " rty ")")))))))
-;; Render a typed Kotlin record `get-or` read preserving presence semantics for optional fields, or `nil`.
-(def xar-t15-kt-record-get-or (m-expr k-expr d-expr env stbl)
-  (let ((fld (xar-t15-sk-record-field-for m-expr k-expr env stbl)))
-    (if (null fld) nil
-      (let* ((fty (xar-t15-record-field-type fld)) (is-opt-ty (xar-ty-opt-p fty))
-             (bty (if is-opt-ty (cadr fty) fty))
-             (rty (xar-strip-blk-cmts (xar-kt-render-type-tp bty (xar-env-kw env) env stbl nil)))
-             (recv (xar-kt-wrap-recv (xar-kt-render-expr m-expr env stbl)))
-             (ks (xar-kt-render-expr k-expr env stbl))
-             (ds (xar-kt-render-expr d-expr env stbl)))
-        (cond ((or (equal rty "Any") (equal rty "Any?")) nil) (is-opt-ty
-           (cat "(if (" recv ".containsKey(" ks ")) (" recv "[" ks "] as? " rty ") else " ds ")"))
-          (t (cat "(if (" recv ".containsKey(" ks ")) (" recv "[" ks "] as " rty ") else " ds ")")))))))
-;; Build the Kotlin witness type name (`ConvertI64Str`, `ConvertPairStr`, `SeqList`) with optional module prefix.
-(def- xar-t15-kt-witness-name (trait patterns (decl-p bool) method env stbl) -> str
-  (let* ((kw (xar-env-kw env)) (bare-tr (sym (xar-key-base (str trait))))
-         (tqual (xar-kt-lookup-pascal (str trait) env stbl kw))
-         (raw (xar-t15-witness-raw bare-tr patterns)))
-    (bind (mpfx0 _bare) (xar-t15-sk-split-qual tqual)
-      (let ((mpfx (cond (decl-p "") ((fx> (len mpfx0) 0) mpfx0)
-                    (t (xar-t15-sk-method-mod-pfx method "kotlin" env kw)))))
-        (cat mpfx (xar-kt-pascal-ident raw kw))))))
 ;; Render a Kotlin witness expression (`ConvertI64Str`, `SeqList<Long>()`, or scoped `w`).
 (def- xar-t15-kt-witness-expr (wi method env stbl) -> str
   (let* ((dict (nth 4 wi)) (kw (xar-env-kw env)) (dmap (if (null stbl) nil (get stbl "__kt_t15_dict_map"))))
     (if (not (null dict))
       (let ((hit (if (null dmap) nil (get dmap (str dict)))))
-        (if (not (null hit)) hit (xar-kt-sanitize-ident (str dict) kw)))
-      (let ((base (xar-t15-kt-witness-name (nth 0 wi) (nth 1 wi) nil method env stbl)) (ity (nth 3 wi)))
+        (if (not (null hit)) hit (xar-sw-sanitize-ident (str dict) kw)))
+      (let ((base (xar-t15-sw-witness-name (nth 0 wi) (nth 1 wi) t nil method env stbl))
+            (ity (nth 3 wi)))
         (if (pairp ity)
-          (let ((targs (xar-kt-render-type-list ity kw env stbl nil nil)))
+          (let ((targs (xar-sw-render-type-list ity kw env stbl nil nil)))
             (cat base "<" (string-join targs ", ") ">()"))
           base)))))
 ;; Render a Wave-T15 associated type projection in Kotlin (`Elem` inside interface, target on `=`, else `ElemC`).
@@ -2040,7 +2007,9 @@
     (if (and (not (null eff-tp)) (has eff-tp alow)) (get eff-tp alow)
       (let* ((eqs (if (null stbl) nil (get stbl "__kt_t15_eqs")))
              (hit (if (null eqs) nil (xar-t15-sk-find-eq ty eqs))))
-        (if (not (null hit)) (xar-kt-render-type-tp hit kw env stbl eff-tp) (xar-t15-projection-param ty))))))
+        (if (not (null hit))
+          (xar-sw-render-type-tp hit kw env stbl eff-tp)
+          (xar-t15-projection-param ty))))))
 ;; Format a comment noting any bounds declared on a trait's `(:type ...)` entries for Kotlin.
 (def- xar-t15-kt-assoc-bounds-cmt (assocs (pad str) acc) -> str
   (if (not (pairp assocs)) (bytes-concat (reverse acc))
@@ -2051,7 +2020,8 @@
 ;; Render a multi-parameter or associated-type `(trait ...)` as a Kotlin `interface<A, B, Elem>`.
 (def xar-t15-kt-render-trait (f (lvl i64) env stbl) -> str
   (bind (traw _tv) (xar-trait-hdr f)
-    (let* ((kw (xar-env-kw env)) (pad (xar-kt-indent lvl)) (tname (xar-kt-lookup-pascal traw env stbl kw))
+    (let* ((kw (xar-env-kw env)) (pad (xar-kt-indent lvl))
+           (tname (xar-sw-lookup-pascal traw env stbl kw))
            (tps (xar-tparam-strs (xar-t15-trait-params f) nil))
            (assocs (xar-t15-assocs f))
            (atps (xar-map-list assocs (lambda (a) (string-downcase (str (cadr a))))))
@@ -2061,28 +2031,29 @@
         (let* ((stbl-tp (xar-stbl-with-tpset stbl tpset))
                (tdecl (if (null tvars) "" (cat "<" (string-join tvars ", ") ">"))))
           (cat scmt acmt pad "interface " tname tdecl " {\n"
-            (xar-kt-trait-methods (xar-trait-methods f) (fx+ lvl 1) env stbl-tp kw tpset nil)
+            (xar-sw-trait-methods (xar-trait-methods f) (fx+ lvl 1) env stbl-tp kw tpset nil)
             pad "}\n\n"))))))
 ;; Render each method of a Kotlin T15 witness `object`/`class` as an `override fun`.
 (def- xar-t15-kt-impl-methods (ds (lvl i64) env stbl acc) -> str
   (if (not (pairp ds)) (xar-t15-sk-trim-trail-nl (bytes-concat (reverse acc)))
     (xar-t15-kt-impl-methods (cdr ds) lvl env stbl
-      (cons (xar-kt-render-defun-env (car ds) "override" lvl env stbl) acc))))
+      (cons (xar-sw-render-defun-env (car ds) "override" lvl nil env stbl) acc))))
 ;; Render a Wave-T15 `(impl ...)` as a Kotlin `object` (concrete) or generic `class` (parameterized).
 (def xar-t15-kt-render-impl (f (lvl i64) env stbl) -> str
   (let* ((kw (xar-env-kw env)) (pad (xar-kt-indent lvl)) (trait-sym (xar-t15-impl-trait f))
-         (tname (xar-kt-lookup-pascal (str trait-sym) env stbl kw))
+         (tname (xar-sw-lookup-pascal (str trait-sym) env stbl kw))
          (tf (xar-trait-form-of (xar-resolve-trait-key-env (str trait-sym) env stbl) stbl))
          (impl-tys (xar-t15-impl-types f))
          (cons-list (xar-impl-cons f))
          (is-param (pairp cons-list))
-         (wname (xar-t15-kt-witness-name trait-sym impl-tys t nil env stbl))
+         (wname (xar-t15-sw-witness-name trait-sym impl-tys t t nil env stbl))
          (assocs (xar-t15-sk-ordered-assocs tf (xar-t15-assocs f)))
          (atys (xar-map-list assocs (lambda (a) (nth 2 a))))
          (raw-tps (if is-param (xar-tparam-strs (xar-map-list cons-list xar-t15-sk-cons-sym) nil) nil)))
     (bind (tvars impl-tp) (xar-disambig-tparams raw-tps kw t)
       (let* ((stbl-im (xar-stbl-with-tpset stbl impl-tp))
-             (iargs (xar-kt-render-type-list (xar-append-fast impl-tys atys) kw env stbl-im impl-tp nil))
+             (iargs (xar-sw-render-type-list (xar-append-fast impl-tys atys) kw env stbl-im
+                      impl-tp nil))
              (tdecl (if (null tvars) "" (cat "<" (string-join tvars ", ") ">")))
              (rcmt (if is-param (xar-t15-sk-requires-cmt cons-list (if (null impl-tp) (map) impl-tp) pad) ""))
              (kw-decl (if is-param "class " "object ")))
@@ -2094,7 +2065,7 @@
   (if (not (pairp assocs)) (values (reverse acc-args) (reverse acc-extra) taken-t)
     (let* ((asym (cadr (car assocs))) (proj (cons asym cargs)) (eq-hit (xar-t15-sk-find-eq proj eqs)))
       (if (not (null eq-hit))
-        (let ((ts (xar-kt-render-type-tp eq-hit kw env stbl tpset)))
+        (let ((ts (xar-sw-render-type-tp eq-hit kw env stbl tpset)))
           (xar-t15-kt-constraint-assocs (cdr assocs) cargs eqs taken-t kw env stbl tpset
             (cons ts acc-args) acc-extra))
         (let* ((sp (xar-t15-projection-param proj)) (add-p (not (has taken-t sp))))
@@ -2106,11 +2077,12 @@
     (let ((c (car cs)))
       (if (eq (car c) '=)
         (xar-t15-kt-prep-where-loop (cdr cs) wi nw eqs taken-t taken-v tpset env stbl extra-t wps dmap)
-        (let* ((kw (xar-env-kw env)) (traw (str (car c))) (tname (xar-kt-lookup-pascal traw env stbl kw))
+        (let* ((kw (xar-env-kw env)) (traw (str (car c)))
+               (tname (xar-sw-lookup-pascal traw env stbl kw))
                (tf (xar-trait-form-of (xar-resolve-trait-key-env traw env stbl) stbl))
                (assocs (if (null tf) nil (xar-t15-assocs tf)))
                (wval (xar-t15-sk-fresh-w "w" wi nw taken-v))
-               (rargs (xar-kt-render-type-list (cdr c) kw env stbl tpset nil)))
+               (rargs (xar-sw-render-type-list (cdr c) kw env stbl tpset nil)))
           (bind (aargs ex2 taken-t2)
             (xar-t15-kt-constraint-assocs assocs (cdr c) eqs taken-t kw env stbl tpset nil nil)
             (let* ((all-args (xar-append-fast rargs aargs))
@@ -2131,8 +2103,9 @@
 ;; Render a Wave-T15 static or scoped witness method call in Kotlin (`ConvertI64Str.convert(x)` or `w.convert(x)`).
 (def xar-t15-kt-render-call (args env stbl) -> str
   (if (not (and (pairp args) (pairp (cdr args)))) "null"
-    (let* ((info (car args)) (method (cadr args)) (cargs (xar-kt-render-expr-list (cddr args) env stbl nil))
-           (mname (xar-kt-sanitize-ident (xar-key-base (str method)) (xar-env-kw env)))
+    (let* ((info (car args)) (method (cadr args))
+           (cargs (xar-sw-render-expr-list (cddr args) env stbl nil))
+           (mname (xar-sw-sanitize-ident (xar-key-base (str method)) (xar-env-kw env)))
            (recv (xar-t15-kt-witness-expr info method env stbl)))
       (xar-fmt-delim (cat recv "." mname "(") ")" cargs "    " nil 96))))
 ;; Render a call to a Kotlin constrained generic injecting witness arguments before user arguments.
@@ -2140,8 +2113,8 @@
   (if (not (and (pairp args) (pairp (cdr args)))) "null"
     (let* ((fn (car args)) (infos (cadr args))
            (wargs (xar-map-list infos (lambda (wi) (xar-t15-kt-witness-expr wi fn env stbl))))
-           (uargs (xar-kt-render-expr-list (cddr args) env stbl nil))
-           (fname (xar-kt-env-lookup (str fn) env stbl)))
+           (uargs (xar-sw-render-expr-list (cddr args) env stbl nil))
+           (fname (xar-sw-env-lookup (str fn) env stbl)))
       (xar-fmt-delim (cat fname "(") ")" (xar-append-fast wargs uargs) "    " nil 96))))
 ;;; Section 1: Witness Naming, Supertraits and Impl Parameter Helpers
 ;;; ============================================================================

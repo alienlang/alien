@@ -89,11 +89,7 @@
   (cond
     ((null eff) nil)
     ((null (cdr eff)) (sym (car eff)))
-    (t (xan-t18b-syms eff))))
-
-;; Convert a list of strings into symbols.
-(def- xan-t18b-syms (xs)
-  (if (not (pairp xs)) nil (cons (sym (car xs)) (xan-t18b-syms (cdr xs)))))
+    (t (xan-t15-syms eff))))
 
 ;; True when single capability string `c` is covered by normalized effect list `b` (`!fs` subsumes `!fs-ro`/`!fs-rw`).
 (def- xan-t18b-cap-in-p ((c str) b) -> bool
@@ -134,10 +130,6 @@
 ;;; Section 2: Presence check, dyn/pack-dyn scanning, and reserved namespace
 ;;; ============================================================================
 
-;; True when symbol `x` spells `name` case-insensitively.
-(def- xan-t18b-is (x (name str)) -> bool
-  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) name)))
-
 ;; True when any symbol in `xs` starts with `!` or is a `(!e ...)` list.
 (def- xan-t18b-hdr-has-bang-p (xs) -> bool
   (cond
@@ -152,7 +144,7 @@
     ((null stk) nil)
     ((not (pairp (car stk))) (xan-t18b-has-dyn-p (cdr stk)))
     ((eq (car (car stk)) 'quote) (xan-t18b-has-dyn-p (cdr stk)))
-    ((or (xan-t18b-is (car (car stk)) "dyn") (xan-t18b-is (car (car stk)) "pack-dyn")) t)
+    ((or (xan-t15-is (car (car stk)) "dyn") (xan-t15-is (car (car stk)) "pack-dyn")) t)
     (t (xan-t18b-has-dyn-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))))
 
 ;; True when any trait method (in any trait) carries an effect variable `!e` in its signature.
@@ -207,7 +199,7 @@
     ((symbolp ty) (get-or dyn-types (string-downcase (str ty)) nil))
     ((not (pairp ty)) nil)
     ((eq (car ty) 'quote) nil)
-    ((and (xan-t18b-is (car ty) "dyn") (pairp (cdr ty))) (xan-t18b-dyn-trait-of (cadr ty)))
+    ((and (xan-t15-is (car ty) "dyn") (pairp (cdr ty))) (xan-t18b-dyn-trait-of (cadr ty)))
     ((and (symbolp (car ty)) (has dyn-types (string-downcase (str (car ty))))) (get dyn-types (string-downcase (str (car ty)))))
     (t (let ((a (xan-t18b-dyn-in-type (car ty) dyn-types))) (if (null a) (xan-t18b-dyn-in-type (cdr ty) dyn-types) a)))))
 
@@ -246,7 +238,8 @@
      (get dts (string-downcase (str (car stk)))))
     ((not (pairp (car stk))) (xan-t18b-find-dyn-work (cdr stk) dts))
     ((eq (car (car stk)) 'quote) (xan-t18b-find-dyn-work (cdr stk) dts))
-    ((and (or (xan-t18b-is (car (car stk)) "dyn") (xan-t18b-is (car (car stk)) "pack-dyn")) (pairp (cdr (car stk))))
+    ((and (or (xan-t15-is (car (car stk)) "dyn") (xan-t15-is (car (car stk)) "pack-dyn"))
+          (pairp (cdr (car stk))))
      (xan-t18b-dyn-trait-of (cadr (car stk))))
     (t (xan-t18b-find-dyn-work (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) dts))))
 
@@ -290,7 +283,7 @@
   (cond
     ((not (pairp ty)) nil)
     ((eq (car ty) 'quote) nil)
-    ((and (or (xan-t18b-is (car ty) "fn") (xan-t18b-is (car ty) "function"))
+    ((and (or (xan-t15-is (car ty) "fn") (xan-t15-is (car ty) "function"))
           (xan-proper-list-p ty) (fx= (xan-proper-list-len ty) 4))
      (let ((ev (xan-t18b-first-undecl-eff (nth 3 ty) eps)))
        (if (not (null ev)) ev
@@ -363,7 +356,7 @@
   (cond
     ((not (pairp ty)) pmap)
     ((eq (car ty) 'quote) pmap)
-    ((and (or (xan-t18b-is (car ty) "fn") (xan-t18b-is (car ty) "function"))
+    ((and (or (xan-t15-is (car ty) "fn") (xan-t15-is (car ty) "function"))
           (xan-proper-list-p ty) (fx>= (xan-proper-list-len ty) 3))
      (let* ((m1 (xan-t18b-pol-list (cadr ty) (not pos) eps pmap))
             (m2 (xan-t18b-pol-type (nth 2 ty) pos eps m1)))
@@ -402,13 +395,13 @@
 (def- xan-t18b-trait-body (ms assocs methods supers)
   (cond
     ((not (pairp ms)) (cons t (vec assocs (reverse methods) supers)))
-    ((xan-t18b-is (car ms) ":super")
+    ((xan-t15-is (car ms) ":super")
      (if (not (pairp (cdr ms)))
        (cons nil "Trait error: :super needs a supertrait")
        (let ((sv (cadr ms)))
          (xan-t18b-trait-body (cddr ms) assocs methods
            (cond ((and (pairp sv) (pairp (car sv))) sv) ((pairp sv) (list sv)) (t (list (list sv))))))))
-    ((and (pairp (car ms)) (xan-t18b-is (car (car ms)) ":type"))
+    ((and (pairp (car ms)) (xan-t15-is (car (car ms)) ":type"))
      (let ((d (car ms)))
        (cond
          ((not (and (pairp (cdr d)) (symbolp (cadr d)) (not (null (cadr d)))))
@@ -416,14 +409,11 @@
          ((xan-t15-space-sym-p (cadr d))
           (cons nil (cat "Type error: type name |" (str (cadr d)) "| is reserved: names may not start with a space")))
          ((has assocs (str (cadr d))) (cons nil (cat "Trait error: associated type " (str (cadr d)) " declared twice")))
-         (t (xan-t18b-trait-body (cdr ms) (put assocs (str (cadr d)) (xan-t18b-strs (cddr d))) methods supers)))))
+         (t (xan-t18b-trait-body (cdr ms) (put assocs (str (cadr d)) (xan-t15-strs (cddr d)))
+              methods supers)))))
     ((and (pairp (car ms)) (symbolp (car (car ms))) (xan-proper-list-p (car ms)))
      (xan-t18b-trait-body (cdr ms) assocs (cons (xan-t18b-parse-method (car ms)) methods) supers))
     (t (cons nil "Trait error: malformed trait entry"))))
-
-;; Convert a list of symbols into strings.
-(def- xan-t18b-strs (xs)
-  (if (not (pairp xs)) nil (cons (str (car xs)) (xan-t18b-strs (cdr xs)))))
 
 ;; True when symbol string `v` occurs in type `ty` outside associated-type projections.
 (def- xan-t18b-mentions-p (ty (v str) assocs) -> bool
@@ -495,7 +485,7 @@
             ((null tps)
              (cons nil (cat "Trait error: trait " tn " needs at least one type parameter")))
             (t
-             (let ((tp-strs (xan-t18b-strs tps)))
+             (let ((tp-strs (xan-t15-strs tps)))
                (xan-let-ok ((_dup (if (has (at st 0) tn) (cons nil (cat "Trait error: duplicate trait " tn)) (cons t nil)))
                             (_ms (xan-t18b-chk-methods methods tp-strs assocs tn))
                             (vm (xan-t18b-build-varmap eps (xan-t18b-pol-methods methods eps (map)) tn (map)))
@@ -635,7 +625,7 @@
   (cond
     ((not (pairp ty)) ty)
     ((eq (car ty) 'quote) ty)
-    ((and (or (xan-t18b-is (car ty) "fn") (xan-t18b-is (car ty) "function"))
+    ((and (or (xan-t15-is (car ty) "fn") (xan-t15-is (car ty) "function"))
           (xan-proper-list-p ty) (fx= (xan-proper-list-len ty) 4))
      (let* ((ps (xan-t18b-subst-eff-ty-list (cadr ty) em))
             (rt (xan-t18b-subst-eff-ty (nth 2 ty) em))
@@ -662,28 +652,12 @@
          (tail2 (if has-ret (cons (car rest0) (cons (cadr rest0) tail1)) tail1)))
     (cons (car d1) (cons (cadr d1) (cons (nth 2 d1) tail2)))))
 
-;; Split impl member forms into `#(defs binds)`.
-(def- xan-t18b-impl-members (ms defs binds (tn str))
-  (cond
-    ((not (pairp ms)) (cons t (vec defs binds)))
-    ((and (pairp (car ms)) (xan-def-head-p (car (car ms))) (pairp (cdr (car ms))) (symbolp (cadr (car ms))))
-     (let ((mn (string-downcase (str (cadr (car ms))))))
-       (if (has defs mn)
-         (cons nil (cat "Impl error: method " mn " defined twice in an impl of " tn))
-         (xan-t18b-impl-members (cdr ms) (put defs mn (car ms)) binds tn))))
-    ((and (pairp (car ms)) (xan-t18b-is (car (car ms)) ":type") (fx= (xan-proper-list-len (car ms)) 3) (symbolp (cadr (car ms))))
-     (let ((an (str (cadr (car ms)))))
-       (if (has binds an)
-         (cons nil (cat "Impl error: associated type " an " bound twice in an impl of " tn))
-         (xan-t18b-impl-members (cdr ms) defs (put binds an (nth 2 (car ms))) tn))))
-    (t (cons nil (cat "Impl error: malformed impl member in an impl of " tn)))))
-
 ;; Check impl completeness: all methods defined or defaulted, no unknown methods, all associated types bound.
 (def- xan-t18b-chk-impl-complete (tr defs binds (what str))
   (let ((miss (xan-t18b-missing-method (at tr 5) defs))
-        (unk (xan-t18b-unknown-key (map-keys defs) (xan-t18b-mset (at tr 5) (map))))
-        (unb (xan-t18b-unknown-key (map-keys (at tr 4)) binds))
-        (stray (xan-t18b-unknown-key (map-keys binds) (at tr 4))))
+        (unk (xan-t15-unknown-key (map-keys defs) (xan-t18b-mset (at tr 5) (map))))
+        (unb (xan-t15-unknown-key (map-keys (at tr 4)) binds))
+        (stray (xan-t15-unknown-key (map-keys binds) (at tr 4))))
     (cond
       ((not (null miss)) (cons nil (cat "Impl error: impl of trait " (at tr 0) " for " what " does not define method " miss)))
       ((not (null unk)) (cons nil (cat "Impl error: " unk " is not a method of trait " (at tr 0))))
@@ -698,9 +672,6 @@
 ;; Method names as a lookup map.
 (def- xan-t18b-mset (ms acc) (if (null ms) acc (xan-t18b-mset (cdr ms) (put acc (at (car ms) 0) t))))
 
-;; First key in `ks` absent from map `m`.
-(def- xan-t18b-unknown-key (ks m) (cond ((null ks) nil) ((has m (car ks)) (xan-t18b-unknown-key (cdr ks) m)) (t (car ks))))
-
 ;; Parse and register one concrete impl of an effect-parameterized trait.
 (def- xan-t18b-add-cimpl (f st)
   (let* ((head (cadr f))
@@ -714,7 +685,7 @@
         (if (not (null ev))
           (cons nil (cat "Impl error: concrete impl of trait " tn " for " ty " cannot use effect variable " ev))
           (xan-let-ok ((ne (xan-t18b-norm-eff-list eff-raw (map) nil nil))
-                       (mb (xan-t18b-impl-members (cddr f) (map) (map) tn))
+                       (mb (xan-t15-impl-members (cddr f) (map) (map) tn))
                        (_c (xan-t18b-chk-impl-complete tr (at mb 0) (at mb 1) ty))
                        (_e (xan-t18b-chk-impl-effs (at tr 5) (at mb 0) (xan-t15-zip-map (at tr 2) ne (map)) nil tn ty)))
             (let* ((imp (xan-t18b-impure-info tr ty ne))
@@ -734,7 +705,8 @@
      (if (xan-eff-var-p (car ps))
        (xan-t18b-parse-pimpl-hdr (cdr ps) tdecls (cons (string-downcase (str (car ps))) ieps))
        (cons nil (cat "Impl error: invalid effect parameter " (string-downcase (str (car ps)))))))
-    ((pairp (car ps)) (xan-t18b-parse-pimpl-hdr (cdr ps) (cons (xan-t18b-strs (car ps)) tdecls) ieps))
+    ((pairp (car ps))
+     (xan-t18b-parse-pimpl-hdr (cdr ps) (cons (xan-t15-strs (car ps)) tdecls) ieps))
     (t (xan-t18b-parse-pimpl-hdr (cdr ps) (cons (list (str (car ps))) tdecls) ieps))))
 
 ;; First impl effect parameter in `ieps` not occurring in effect position of any `:where` constraint in `wcs`.
@@ -770,7 +742,7 @@
          (tr (get (at st 0) tn)))
     (xan-let-ok ((ph (xan-t18b-parse-pimpl-hdr (cadr f) nil nil))
                  (sp (xan-t18b-split-impl-args (cdr head) (xan-proper-list-len (at tr 1)) (xan-proper-list-len (at tr 2)) tn))
-                 (mb (xan-t18b-impl-members (xan-t15-dropn f 3) (map) (map) tn)))
+                 (mb (xan-t15-impl-members (xan-t15-dropn f 3) (map) (map) tn)))
       (let* ((tdecls (at ph 0)) (ieps (at ph 1)) (wcs (at ph 2))
              (pats (car sp)) (peffs (cdr sp))
              (undet (xan-t18b-undetermined-iep ieps wcs (at st 0))))
@@ -807,9 +779,6 @@
               (put (at st 5) tn (cons k (get-or (at st 5) tn nil))) (at st 6) (at st 7)))))
     (t (xan-t18b-collect-impls (cdr forms) st))))
 
-;; First elements of a list of lists.
-(def- xan-t18b-map-car (xs) (if (not (pairp xs)) nil (cons (car (car xs)) (xan-t18b-map-car (cdr xs)))))
-
 ;; Two impl target patterns unify (ignoring effect arguments, per Rule 11).
 (def- xan-t18b-unify-pos (p q vp vq) -> bool
   (cond
@@ -843,7 +812,8 @@
 
 ;; Extract `(pats . vars)` pairs for parameterized impls.
 (def- xan-t18b-pimpl-pats (pis acc)
-  (if (null pis) acc (xan-t18b-pimpl-pats (cdr pis) (cons (cons (at (car pis) 4) (xan-t18b-map-car (at (car pis) 1))) acc))))
+  (if (null pis) acc (xan-t18b-pimpl-pats (cdr pis)
+                       (cons (cons (at (car pis) 4) (xan-t15-map-car (at (car pis) 1))) acc))))
 
 ;; First overlapping pair of `(pats . vars)` entries, formatted as `(<t1>) and (<t2>)`.
 (def- xan-t18b-first-overlap (pats)
@@ -875,14 +845,6 @@
 (def- xan-t18b-other-impl-p ((tn str) tup st) -> bool
   (not (null (member (format-sexp tup) (get-or (at st 5) tn nil)))))
 
-;; True when every variable in `vars` is bound in `bm`.
-(def- xan-t18b-all-bound (vars bm) -> bool
-  (cond ((null vars) t) ((has bm (car vars)) (xan-t18b-all-bound (cdr vars) bm)) (t nil)))
-
-;; Substitute `bm` across a list of types.
-(def- xan-t18b-tsubst-list (xs bm)
-  (if (not (pairp xs)) xs (cons (xan-t15-tsubst (car xs) bm) (xan-t18b-tsubst-list (cdr xs) bm))))
-
 ;; Bind or variance-check effect arguments `eas` against concrete instance effects `ieffs` of trait `tr`.
 ;; Returns `(cons ok updated-em)` or `(cons nil (vec tn ty-text ep actual-str req-str var-name))`.
 (def- xan-t18b-match-eff-args (eas ieffs eps varmap em iep-set (tn str) (ty str))
@@ -913,7 +875,7 @@
                 (tr2 (get (at st 0) tn2))
                 (n2 (xan-proper-list-len (at tr2 1)))
                 (m2 (xan-proper-list-len (at tr2 2)))
-                (tup2 (xan-t18b-tsubst-list (xan-t15-taken (cdr c) n2) bm))
+                (tup2 (xan-t15-tsubst-list (xan-t15-taken (cdr c) n2) bm))
                 (ea2 (xan-t18b-pad-effs (xan-t15-dropn (cdr c) n2) m2))
                 (inst2 (xan-t18b-find-inst tn2 tup2 st)))
            (if (null inst2)
@@ -922,7 +884,7 @@
                (if (null (car mr)) (cons nil nil) (xan-t18b-pimpl-check-cs (cdr wcs) bm (cdr mr) ieps st))))))
         (t
          (let ((tn2 (string-downcase (str (car c))))
-               (tup2 (xan-t18b-tsubst-list (cdr c) bm)))
+               (tup2 (xan-t15-tsubst-list (cdr c) bm)))
            (if (xan-t18b-other-impl-p tn2 tup2 st)
              (xan-t18b-pimpl-check-cs (cdr wcs) bm em ieps st)
              (cons nil nil))))))))
@@ -941,9 +903,9 @@
 
 ;; Try instantiating parameterized impl `pi` at concrete tuple `tup`; returns concrete instance vec or nil.
 (def- xan-t18b-pimpl-try (pi tup st)
-  (let* ((vars (xan-t18b-map-car (at pi 1)))
+  (let* ((vars (xan-t15-map-car (at pi 1)))
          (m (xan-t15-match-list (at pi 4) tup vars (map) (map))))
-    (if (or (null (car m)) (not (xan-t18b-all-bound vars (cdr m)))
+    (if (or (null (car m)) (not (xan-t15-all-bound vars (cdr m)))
             (not (xan-t18b-pimpl-shorthand-ok (at pi 1) (cdr m) st)))
       nil
       (let ((cr (xan-t18b-pimpl-check-cs (at pi 3) (cdr m) (map) (at pi 2) st)))
@@ -956,17 +918,14 @@
               (let* ((tr (get (at st 0) (at pi 0)))
                      (ty (xan-t18b-tuple-text tup))
                      (sdefs (xan-t18b-subst-defs (map-keys (at pi 6)) (at pi 6) (cdr m) em (map)))
-                     (sbinds (xan-t18b-subst-binds (map-keys (at pi 7)) (at pi 7) (cdr m) (map)))
+                     (sbinds (xan-t15-subst-binds (map-keys (at pi 7)) (at pi 7)
+                               (cdr m) (map)))
                      (imp (xan-t18b-impure-info tr ty (cdr nr))))
                 (vec (at pi 0) tup (cdr nr) sdefs sbinds 'param (null imp) imp)))))))))
 
 ;; Substitute type bindings `bm` and effect bindings `em` into every member def map entry.
 (def- xan-t18b-subst-defs (ks defs bm em acc)
   (if (null ks) acc (xan-t18b-subst-defs (cdr ks) defs bm em (put acc (car ks) (xan-t18b-subst-def (get defs (car ks)) bm em)))))
-
-;; Substitute type bindings `bm` into associated-type binding map entries.
-(def- xan-t18b-subst-binds (ks binds bm acc)
-  (if (null ks) acc (xan-t18b-subst-binds (cdr ks) binds bm (put acc (car ks) (xan-t15-tsubst (get binds (car ks)) bm)))))
 
 ;; Add instance `inst` to `st` if not already present.
 (def- xan-t18b-add-inst (inst st)
@@ -1036,26 +995,20 @@
 (def- xan-t18b-inst-pimpls (pis dem st)
   (if (null pis) st
     (xan-t18b-inst-pimpls (cdr pis) dem
-      (xan-t18b-inst-tuples (car pis) (xan-t18b-pimpl-cands (at (car pis) 4) (xan-t18b-map-car (at (car pis) 1)) dem) st))))
+      (xan-t18b-inst-tuples (car pis)
+        (xan-t18b-pimpl-cands (at (car pis) 4) (xan-t15-map-car (at (car pis) 1)) dem) st))))
 
 ;; Candidate tuples for parameterized impl patterns from demanded types.
 (def- xan-t18b-pimpl-cands (pats vars dem)
   (if (null pats) (list nil)
-    (xan-t18b-cross (xan-t18b-pos-cands (car pats) vars dem nil) (xan-t18b-pimpl-cands (cdr pats) vars dem) nil)))
-
-;; Demanded types matching one pattern position.
-(def- xan-t18b-pos-cands (p vars dem acc)
-  (cond ((null dem) acc)
-        ((car (xan-t15-match p (car dem) vars (map) (map))) (xan-t18b-pos-cands p vars (cdr dem) (cons (car dem) acc)))
-        (t (xan-t18b-pos-cands p vars (cdr dem) acc))))
+    (xan-t18b-cross (xan-t15-pos-cands (car pats) vars dem nil)
+      (xan-t18b-pimpl-cands (cdr pats) vars dem) nil)))
 
 ;; Bounded Cartesian product.
 (def- xan-t18b-cross (xs rest acc)
   (if (or (null xs) (fx> (xan-proper-list-len acc) 256)) acc
-    (xan-t18b-cross (cdr xs) rest (xan-append-fast (xan-t18b-cons-each (car xs) rest nil) acc))))
-
-;; Prefix `x` onto each tuple in `ts`.
-(def- xan-t18b-cons-each (x ts acc) (if (null ts) acc (xan-t18b-cons-each x (cdr ts) (cons (cons x (car ts)) acc))))
+    (xan-t18b-cross (cdr xs) rest
+      (xan-append-fast (xan-t15-cons-each (car xs) rest nil) acc))))
 
 ;; Try `pi` on every candidate tuple in `tuples`.
 (def- xan-t18b-inst-tuples (pi tuples st)
@@ -1160,7 +1113,7 @@
               (eargs (xan-t18b-pad-effs (xan-t15-dropn (cdr c) n) m)))
          (xan-t18b-ext-etrait tr targs eargs tvars geps tm em imp (get-or (at st 2) tn nil) nil)))
       (t
-       (let ((tup (xan-t18b-tsubst-list (cdr c) tm)))
+       (let ((tup (xan-t15-tsubst-list (cdr c) tm)))
          (if (xan-t18b-other-impl-p tn tup st) (list sol) nil))))))
 
 ;; Extend a solution over every instance of effect trait `tr` matching `targs` and `eargs`.
@@ -1210,7 +1163,7 @@
   (if (null sols)
     (reverse acc)
     (let* ((s (car sols)) (tm (at s 0)) (em (at s 1)) (imp (at s 2)))
-      (if (not (xan-t18b-all-bound cvars tm))
+      (if (not (xan-t15-all-bound cvars tm))
         (xan-t18b-finish-sols (cdr sols) cvars f geps acc seen)
         (let ((k (format-sexp (xan-t18b-sol-tuple tm cvars))))
           (if (has seen k)
@@ -1420,10 +1373,6 @@
   (cat "Impure trait instance: " (at info 0) " for " (at info 1) " binds " (at info 2) " to " (at info 3)
        "; only pure instances are verified"))
 
-;; Walker success/failure records: `#(ok expr ty need)`.
-(def- xan-t18b-wok (e ty) (vec t e ty nil))
-(def- xan-t18b-wbad ((msg str) need) (vec nil msg nil need))
-
 ;; Resolve a trait method call to a pure monomorphic impl, failing closed with Section 3.3 text on impure instances.
 (def- xan-t18b-res-method (tr mrec atys want st)
   (let* ((tps (at tr 1))
@@ -1431,24 +1380,31 @@
          (m1 (xan-t15-match-list ptys atys tps (map) (at st 6)))
          (m2 (if (and (car m1) (not (null want)) (not (null (at mrec 2)))) (xan-t15-match (at mrec 2) want tps (cdr m1) (at st 6)) m1)))
     (cond
-      ((null (car m1)) (xan-t18b-wbad (cat "Type error: arguments of trait method " (at mrec 0) " do not match its declared types") nil))
-      ((null (car m2)) (xan-t18b-wbad (cat "Type error: result of trait method " (at mrec 0) " does not match the expected type") nil))
-      ((not (xan-t18b-all-bound tps (cdr m2)))
-       (xan-t18b-wbad (cat "Type error: cannot determine type parameter of trait " (at tr 0) " at call to " (at mrec 0)) nil))
+      ((null (car m1))
+       (xan-t15-wbad (cat "Type error: arguments of trait method " (at mrec 0)
+                          " do not match its declared types") nil))
+      ((null (car m2))
+       (xan-t15-wbad (cat "Type error: result of trait method " (at mrec 0)
+                          " does not match the expected type") nil))
+      ((not (xan-t15-all-bound tps (cdr m2)))
+       (xan-t15-wbad (cat "Type error: cannot determine type parameter of trait " (at tr 0)
+                          " at call to " (at mrec 0)) nil))
       (t
        (let* ((tup (xan-t18b-sol-tuple (cdr m2) tps))
               (inst (xan-t18b-find-inst (at tr 0) tup st)))
          (cond
            ((null inst)
-            (xan-t18b-wbad (cat "Type error: types (" (xan-t18b-tuple-text tup) ") do not implement trait " (at tr 0))
+            (xan-t15-wbad (cat "Type error: types (" (xan-t18b-tuple-text tup)
+                               ") do not implement trait " (at tr 0))
                            (cons (at tr 0) tup)))
            ((not (at inst 6))
-            (xan-t18b-wbad (xan-t18b-impure-err (at inst 7)) nil))
+            (xan-t15-wbad (xan-t18b-impure-err (at inst 7)) nil))
            (t
             (let* ((bm (xan-t15-zip-map tps tup (map)))
                    (rt0 (xan-t15-tsubst (at mrec 2) bm))
                    (nr (xan-t18b-norm-proj rt0 st)))
-              (xan-t18b-wok (xan-t18b-impl-name (at tr 0) tup (at mrec 0)) (if (car nr) (cdr nr) nil))))))))))
+              (xan-t15-wok (xan-t18b-impl-name (at tr 0) tup (at mrec 0))
+                (if (car nr) (cdr nr) nil))))))))))
 
 ;; Diagnose why concrete binding `bm` failed a constrained generic `gr`: check Rule 12 effect variance first.
 (def- xan-t18b-gen-miss-msg (gr bm st) -> str
@@ -1467,7 +1423,7 @@
                (tr (get (at st 0) tn))
                (n (xan-proper-list-len (at tr 1)))
                (m (xan-proper-list-len (at tr 2)))
-               (tup (xan-t18b-tsubst-list (xan-t15-taken (cdr c) n) bm))
+               (tup (xan-t15-tsubst-list (xan-t15-taken (cdr c) n) bm))
                (ea (xan-t18b-pad-effs (xan-t15-dropn (cdr c) n) m))
                (inst (xan-t18b-find-inst tn tup st)))
           (if (null inst)
@@ -1497,57 +1453,32 @@
          (m2 (if (and (car m1) (not (null want)) (not (null rt))) (xan-t15-match rt want (at gr 1) (cdr m1) (at st 6)) m1)))
     (cond
       ((not (and (car m1) (car m2)))
-       (xan-t18b-wbad (cat "Type error: arguments of " (at gr 0) " do not match its declared types") nil))
-      ((not (xan-t18b-all-bound (at gr 3) (cdr m2)))
-       (xan-t18b-wbad (cat "Type error: cannot determine type parameter of " (at gr 0) " at this call") nil))
+       (xan-t15-wbad (cat "Type error: arguments of " (at gr 0)
+                          " do not match its declared types") nil))
+      ((not (xan-t15-all-bound (at gr 3) (cdr m2)))
+       (xan-t15-wbad (cat "Type error: cannot determine type parameter of " (at gr 0)
+                          " at this call") nil))
       (t
        (let* ((tup (xan-t18b-sol-tuple (cdr m2) (at gr 3)))
               (sol (xan-t18b-find-sol (at gr 6) (format-sexp tup) (at gr 3))))
          (cond
-           ((null sol) (xan-t18b-wbad (xan-t18b-gen-miss-msg gr (cdr m2) st) nil))
+           ((null sol) (xan-t15-wbad (xan-t18b-gen-miss-msg gr (cdr m2) st) nil))
            ((not (at sol 2))
-            (xan-t18b-wbad (if (null (at sol 3))
+            (xan-t15-wbad (if (null (at sol 3))
                              (cat "Impure trait instance: " (at gr 0) " for " (xan-t18b-tuple-text tup) " is effectful; only pure instances are verified")
                              (xan-t18b-impure-err (at sol 3)))
                            nil))
            (t
             (let ((nr (xan-t18b-norm-proj (xan-t15-tsubst rt (cdr m2)) st)))
-              (xan-t18b-wok (xan-t18b-gen-inst-name (at gr 0) tup) (if (car nr) (cdr nr) nil))))))))))
+              (xan-t15-wok (xan-t18b-gen-inst-name (at gr 0) tup)
+                (if (car nr) (cdr nr) nil))))))))))
 
-;; Rewrite an expression, resolving effect-trait method and generic calls while threading local types.
+;; Rewrite an expression via the shared `xan-t15-tw` walker in Wave-T18b mode.
 (def- xan-t18b-tw (e env want st)
-  (cond
-    ((numberp e) (xan-t18b-wok e (if (xan-bigint-lit-p e) 'int 'i64)))
-    ((stringp e) (xan-t18b-wok e 'str))
-    ((eq e t) (xan-t18b-wok e 'bool))
-    ((symbolp e) (xan-t18b-wok e (if (and (not (null e)) (has env e) (not (eq (get env e) 'none))) (get env e) nil)))
-    ((not (and (pairp e) (xan-proper-list-p e))) (xan-t18b-wok e nil))
-    ((eq (car e) 'quote) (xan-t18b-wok e (if (and (pairp (cdr e)) (symbolp (cadr e))) 'sym nil)))
-    ((not (symbolp (car e))) (let ((r (xan-t18b-tw-args e env st nil nil))) (if (null (at r 0)) r (xan-t18b-wok (at r 1) nil))))
-    ((has env (car e)) (xan-t18b-tw-plain e env st))
-    ((member (car e) '(let let* par-let)) (xan-t18b-tw-let e env want st))
-    ((member (car e) '(bind mv-let match case)) (xan-t18b-tw-scoped e env st))
-    ((eq (car e) 'lambda) (xan-t18b-tw-lambda e env st))
-    ((member (car e) '(if progn when unless)) (xan-t18b-tw-ctl e env want st))
-    ((eq (car e) 'cond) (xan-t18b-tw-cond e env want st))
-    (t (xan-t18b-tw-call e env want st))))
-
-;; Rewrite an argument list, returning `#(ok exprs types need)`.
-(def- xan-t18b-tw-args (xs env st acc tacc)
-  (if (not (pairp xs))
-    (vec t (reverse acc) (reverse tacc) nil)
-    (let ((r (xan-t18b-tw (car xs) env nil st)))
-      (if (null (at r 0)) r (xan-t18b-tw-args (cdr xs) env st (cons (at r 1) acc) (cons (at r 2) tacc))))))
-
-;; Rewrite a non-trait call and infer builtin return types where known.
-(def- xan-t18b-tw-plain (e env st)
-  (let ((r (xan-t18b-tw-args (cdr e) env st nil nil)))
-    (if (null (at r 0)) r
-      (xan-t18b-wok (cons (car e) (at r 1))
-        (if (has env (car e)) nil (xan-t18b-plain-ret (car e) (at r 2) st))))))
+  (xan-t15-tw e env want (cons 't18b st)))
 
 ;; Return type of a builtin or known plain def / struct constructor or field accessor (instantiating type vars).
-(def- xan-t18b-plain-ret (hd atys st)
+(def xan-t18b-plain-ret (hd atys st)
   (let ((s (string-downcase (str hd))))
     (cond
       ((xan-t9c-bool-op-p s) 'bool)
@@ -1566,129 +1497,24 @@
       (t nil))))
 
 ;; Rewrite a call form: dispatch effect-trait methods, effect-trait generics, or plain calls.
-(def- xan-t18b-tw-call (e env want st)
-  (let ((h (string-downcase (str (car e)))))
+(def xan-t18b-tw-call (e env want st)
+  (let ((h (string-downcase (str (car e))))
+        (gt (cons 't18b st)))
     (cond
       ((has (at st 1) h)
        (let* ((tr (get (at st 0) (get (at st 1) h)))
-              (mrec (xan-t18b-find-mrec (at tr 5) h))
-              (r (xan-t18b-tw-args (cdr e) env st nil nil)))
+              (mrec (xan-t15-find-mrec (at tr 5) h))
+              (r (xan-t15-tw-args (cdr e) nil env gt nil nil)))
          (if (null (at r 0)) r
            (let ((rr (xan-t18b-res-method tr mrec (at r 2) want st)))
-             (if (null (at rr 0)) rr (xan-t18b-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
+             (if (null (at rr 0)) rr (xan-t15-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
       ((has (at st 4) h)
        (let* ((gr (get (at st 4) h))
-              (r (xan-t18b-tw-args (cdr e) env st nil nil)))
+              (r (xan-t15-tw-args (cdr e) nil env gt nil nil)))
          (if (null (at r 0)) r
            (let ((rr (xan-t18b-res-gen gr (at r 2) want st)))
-             (if (null (at rr 0)) rr (xan-t18b-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
-      (t (xan-t18b-tw-plain e env st)))))
-
-;; Look up method record `h` in trait method list `ms`.
-(def- xan-t18b-find-mrec (ms (h str))
-  (cond ((null ms) nil) ((equal (at (car ms) 0) h) (car ms)) (t (xan-t18b-find-mrec (cdr ms) h))))
-
-;; Rewrite `let`/`let*`/`par-let`, extending `env` with annotated or inferred binder types.
-(def- xan-t18b-tw-let (e env want st)
-  (if (not (and (pairp (cdr e)) (xan-proper-list-p (cadr e))))
-    (xan-t18b-tw-plain e env st)
-    (let ((br (xan-t18b-tw-binds (cadr e) env (eq (car e) 'let*) env st nil)))
-      (if (null (at br 0)) br
-        (let ((r (xan-t18b-tw-tails (cddr e) (at br 2) want st nil nil)))
-          (if (null (at r 0)) r (xan-t18b-wok (cons (car e) (cons (at br 1) (at r 1))) (at r 2))))))))
-
-;; Rewrite let bindings sequentially or in parallel.
-(def- xan-t18b-tw-binds (bs env (seq bool) outer st acc)
-  (if (not (pairp bs))
-    (vec t (reverse acc) env nil)
-    (let ((b (car bs)))
-      (if (not (and (pairp b) (pairp (cdr b)) (null (cddr b))))
-        (xan-t18b-tw-binds (cdr bs) env seq outer st (cons b acc))
-        (let* ((typed (pairp (car b)))
-               (nm (if typed (car (car b)) (car b)))
-               (ty (if typed (cadr (car b)) nil))
-               (r (xan-t18b-tw (cadr b) (if seq env outer) ty st)))
-          (if (null (at r 0)) r
-            (xan-t18b-tw-binds (cdr bs)
-              (if (symbolp nm) (put env nm (cond (typed ty) ((null (at r 2)) 'none) (t (at r 2)))) env)
-              seq outer st (cons (list (car b) (at r 1)) acc))))))))
-
-;; Rewrite body forms, passing `want` to the tail expression.
-(def- xan-t18b-tw-tails (xs env want st acc ty)
-  (if (not (pairp xs))
-    (vec t (reverse acc) ty nil)
-    (let ((r (xan-t18b-tw (car xs) env (if (null (cdr xs)) want nil) st)))
-      (if (null (at r 0)) r (xan-t18b-tw-tails (cdr xs) env want st (cons (at r 1) acc) (at r 2))))))
-
-;; Rewrite `bind`/`mv-let`/`match`/`case`, shadowing pattern variables.
-(def- xan-t18b-tw-scoped (e env st)
-  (if (not (and (pairp (cdr e)) (pairp (cddr e))))
-    (xan-t18b-tw-plain e env st)
-    (let* ((bind-p (member (car e) '(bind mv-let)))
-           (pr (xan-t18b-tw (if bind-p (nth 2 e) (cadr e)) env nil st)))
-      (cond
-        ((null (at pr 0)) pr)
-        (bind-p
-         (let ((r (xan-t18b-tw-tails (cdr (cddr e)) (xan-t15-env-none (xan-t15-pat-syms (cadr e) nil) env) nil st nil nil)))
-           (if (null (at r 0)) r (xan-t18b-wok (cons (car e) (cons (cadr e) (cons (at pr 1) (at r 1)))) nil))))
-        (t
-         (let ((r (xan-t18b-tw-arms (cddr e) env (eq (car e) 'match) st nil)))
-           (if (null (at r 0)) r (xan-t18b-wok (cons (car e) (cons (at pr 1) (at r 1))) nil))))))))
-
-;; Rewrite `match`/`case` arms.
-(def- xan-t18b-tw-arms (cls env (pat bool) st acc)
-  (if (not (pairp cls))
-    (vec t (reverse acc) nil nil)
-    (let ((cl (car cls)))
-      (if (not (and (pairp cl) (xan-proper-list-p cl)))
-        (xan-t18b-wbad "Trait error: malformed match or case clause" nil)
-        (let ((r (xan-t18b-tw-tails (cdr cl) (if pat (xan-t15-env-none (xan-t15-pat-syms (car cl) nil) env) env) nil st nil nil)))
-          (if (null (at r 0)) r (xan-t18b-tw-arms (cdr cls) env pat st (cons (cons (car cl) (at r 1)) acc))))))))
-
-;; Rewrite `lambda` bodies under parameter types.
-(def- xan-t18b-tw-lambda (e env st)
-  (if (not (and (pairp (cdr e)) (xan-proper-list-p (cadr e))))
-    (xan-t18b-tw-plain e env st)
-    (let* ((has-ret (and (pairp (cddr e)) (xan-arrow-sym-p (nth 2 e)) (pairp (cdr (cddr e)))))
-           (head (if has-ret (list 'lambda (cadr e) (nth 2 e) (nth 3 e)) (list 'lambda (cadr e))))
-           (body (if has-ret (cdr (cdr (cddr e))) (cddr e)))
-           (r (xan-t18b-tw-tails body (xan-t15-param-env (cadr e) env) (if has-ret (nth 3 e) nil) st nil nil)))
-      (if (null (at r 0)) r (xan-t18b-wok (xan-append-fast head (at r 1)) nil)))))
-
-;; Rewrite `if`/`progn`/`when`/`unless`.
-(def- xan-t18b-tw-ctl (e env want st)
-  (cond
-    ((eq (car e) 'progn)
-     (let ((r (xan-t18b-tw-tails (cdr e) env want st nil nil)))
-       (if (null (at r 0)) r (xan-t18b-wok (cons 'progn (at r 1)) (at r 2)))))
-    ((not (pairp (cdr e))) (xan-t18b-wok e nil))
-    (t
-     (let ((c (xan-t18b-tw (cadr e) env nil st)))
-       (if (null (at c 0)) c
-         (let ((r (xan-t18b-tw-branches (cddr e) env want st nil nil (eq (car e) 'if))))
-           (if (null (at r 0)) r (xan-t18b-wok (cons (car e) (cons (at c 1) (at r 1))) (at r 2)))))))))
-
-;; Rewrite `if`/`when`/`unless` branches.
-(def- xan-t18b-tw-branches (xs env want st acc tys (all bool))
-  (if (not (pairp xs))
-    (vec t (reverse acc) (if (and all (pairp tys) (not (null (car tys)))) (car tys) nil) nil)
-    (let ((r (xan-t18b-tw (car xs) env (if (or all (null (cdr xs))) want nil) st)))
-      (if (null (at r 0)) r (xan-t18b-tw-branches (cdr xs) env want st (cons (at r 1) acc) (cons (at r 2) tys) all)))))
-
-;; Rewrite `cond` clauses.
-(def- xan-t18b-tw-cond (e env want st)
-  (let ((r (xan-t18b-tw-cls (cdr e) env want st nil)))
-    (if (null (at r 0)) r (xan-t18b-wok (cons 'cond (at r 1)) nil))))
-
-;; Loop helper for `cond` clauses.
-(def- xan-t18b-tw-cls (cls env want st acc)
-  (if (not (pairp cls))
-    (vec t (reverse acc) nil nil)
-    (let ((cl (car cls)))
-      (if (not (and (pairp cl) (xan-proper-list-p cl)))
-        (xan-t18b-tw-cls (cdr cls) env want st (cons cl acc))
-        (let ((r (xan-t18b-tw-tails cl env want st nil nil)))
-          (if (null (at r 0)) r (xan-t18b-tw-cls (cdr cls) env want st (cons (at r 1) acc))))))))
+             (if (null (at rr 0)) rr (xan-t15-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
+      (t (xan-t15-tw-plain e env gt)))))
 
 ;; Expected tail type of a declared return: an inline refined scalar return `(T pred)` over a builtin scalar
 ;; contributes its base `T`, since the predicate is a contract and never part of the type a trait method's
@@ -1709,18 +1535,19 @@
 ;; Rewrite one `def` form under its parameter types.
 (def- xan-t18b-tw-def (d st)
   (if (not (and (xan-proper-list-p d) (fx>= (xan-proper-list-len d) 4) (xan-proper-list-p (nth 2 d))))
-    (xan-t18b-wok d nil)
+    (xan-t15-wok d nil)
     (let* ((rest0 (cdr (cddr d)))
            (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0))))
            (rt (if has-ret (cadr rest0) nil))
            (rest1 (if has-ret (cddr rest0) rest0))
            (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
            (body (if has-cap (cdr rest1) rest1))
-           (r (xan-t18b-tw-tails body (xan-t15-param-env (nth 2 d) (map)) (xan-t18b-want-ret rt) st nil nil)))
+           (r (xan-t15-tw-tails body (xan-t15-param-env (nth 2 d) (map)) (xan-t18b-want-ret rt)
+                (cons 't18b st) nil nil)))
       (if (null (at r 0)) r
         (let* ((t1 (if has-cap (cons (car rest1) (at r 1)) (at r 1)))
                (t2 (if has-ret (cons (car rest0) (cons rt t1)) t1)))
-          (xan-t18b-wok (cons (car d) (cons (cadr d) (cons (nth 2 d) t2))) nil))))))
+          (xan-t15-wok (cons (car d) (cons (cadr d) (cons (nth 2 d) t2))) nil))))))
 
 ;; Scrub `(dyn ...)` annotations to `any` and `(pack-dyn ...)` / effect-trait calls in an unreached effectful def.
 (def- xan-t18b-scrub-ty (ty dts)
@@ -1729,7 +1556,7 @@
     ((symbolp ty) (if (has dts (string-downcase (str ty))) 'any ty))
     ((not (pairp ty)) ty)
     ((eq (car ty) 'quote) ty)
-    ((xan-t18b-is (car ty) "dyn") 'any)
+    ((xan-t15-is (car ty) "dyn") 'any)
     ((and (symbolp (car ty)) (has dts (string-downcase (str (car ty))))) 'any)
     (t (cons (xan-t18b-scrub-ty (car ty) dts) (xan-t18b-scrub-ty-list (cdr ty) dts)))))
 
@@ -1742,7 +1569,7 @@
   (cond
     ((not (and (pairp e) (xan-proper-list-p e))) e)
     ((eq (car e) 'quote) e)
-    ((and (xan-t18b-is (car e) "pack-dyn") (fx= (xan-proper-list-len e) 3))
+    ((and (xan-t15-is (car e) "pack-dyn") (fx= (xan-proper-list-len e) 3))
      (list 'progn (xan-t18b-scrub-expr (nth 2 e) st dts) 0))
     ((and (symbolp (car e)) (or (has (at st 1) (string-downcase (str (car e)))) (has (at st 4) (string-downcase (str (car e))))))
      (cons 'progn (xan-append-fast (xan-t18b-scrub-expr-list (cdr e) st dts) (list 0))))
@@ -1927,7 +1754,7 @@
         (let* ((str0 (get (at st 0) sup))
                (n (xan-proper-list-len (at str0 1)))
                (m (xan-proper-list-len (at str0 2)))
-               (tup (xan-t18b-tsubst-list (xan-t15-taken (cdr (car ss)) n) bm))
+               (tup (xan-t15-tsubst-list (xan-t15-taken (cdr (car ss)) n) bm))
                (ea (xan-t18b-pad-effs (xan-t15-dropn (cdr (car ss)) n) m))
                (sinst (xan-t18b-find-inst sup tup st)))
           (if (null sinst)
@@ -1939,7 +1766,7 @@
                 (xan-t18b-chk-inst-supers (cdr ss) tr inst st)
                 (cons nil (cat "Type error: supertrait " sup " for (" (xan-t18b-tuple-text tup)
                                ") has incompatible effects for impl of " (at tr 0)))))))
-        (let ((tup (xan-t18b-tsubst-list (cdr (car ss)) bm)))
+        (let ((tup (xan-t15-tsubst-list (cdr (car ss)) bm)))
           (if (xan-t18b-other-impl-p sup tup st)
             (xan-t18b-chk-inst-supers (cdr ss) tr inst st)
             (cons nil (cat "Type error: types (" (xan-t18b-tuple-text tup) ") do not implement trait " sup
@@ -1978,7 +1805,8 @@
   (cond
     ((null is) nil)
     ((and (eq (at (car is) 5) 'param)
-          (car (xan-t15-match-list (at pi 4) (at (car is) 1) (xan-t18b-map-car (at pi 1)) (map) (map))))
+          (car (xan-t15-match-list (at pi 4) (at (car is) 1)
+                 (xan-t15-map-car (at pi 1)) (map) (map))))
      t)
     (t (xan-t18b-pimpl-has-inst-p pi (cdr is)))))
 

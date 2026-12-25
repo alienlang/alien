@@ -861,8 +861,7 @@
   (cond
     ((equal lang "go") (xar-go-render-expr expr env stbl))
     ((equal lang "cpp") (xar-cpp-render-expr expr env stbl))
-    ((equal lang "swift") (xar-sw-render-expr expr env stbl))
-    ((equal lang "kotlin") (xar-kt-render-expr expr env stbl))
+    ((xar-str-eq2 lang "swift" "kotlin") (xar-sw-render-expr expr env stbl))
     ((equal lang "erl") (bind (s _used) (xar-erl-expr expr env stbl nil 0) s))
     (t (xar-render-expr expr env stbl lang))))
 
@@ -1585,7 +1584,8 @@
       ((equal nm "fn") (cat "((" v " as Any?) is Function<*>)"))
       ((not (null pv)) (cat "((" v " as Any?) is " pv ")"))
       ((not (null nom))
-       (cat "((" v " as Any?) is " (xar-kt-lookup-pascal (str ty) env stbl (xar-kt-stbl-kw stbl)) ")"))
+       (cat "((" v " as Any?) is "
+            (xar-sw-lookup-pascal (str ty) env stbl (xar-kt-stbl-kw stbl)) ")"))
       (t (xar-t18-unsupported (cat "type pattern " (format-sexp ty0)) "kotlin")))))
 
 ;; Emit a Kotlin narrowing cast after a successful type guard, widening `Int` to `Long` when needed.
@@ -1607,7 +1607,8 @@
       ((equal nm "pair") (cat "((" v " as Any?) as Pair<Any?, Any?>)"))
       ((not (null pv)) (cat "((" v " as Any?) as " pv ")"))
       ((not (null nom))
-       (cat "((" v " as Any?) as " (xar-kt-lookup-pascal (str ty) env stbl (xar-kt-stbl-kw stbl)) ")"))
+       (cat "((" v " as Any?) as "
+            (xar-sw-lookup-pascal (str ty) env stbl (xar-kt-stbl-kw stbl)) ")"))
       (t (xar-t18-unsupported (cat "type narrow " (format-sexp ty0)) "kotlin")))))
 
 ;; Dispatch all Wave-T18 internal markers for Kotlin.

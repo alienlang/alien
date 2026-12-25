@@ -271,21 +271,6 @@
                (t s1))))
     (if (has kw s2) (cat s2 "_") s2)))
 
-;; Compute the base snake_case C++ identifier for a raw symbol, preserving qualified `mod/member` as `mod::member`.
-(def xar-cpp-sanitize-ident-base (raw kw)
-  (if (equal raw "_")
-    "_"
-    (let* ((n (len raw))
-           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/") (equal raw "/=")
-                       (fx< (bytes-find-byte raw 0 47) 0))
-                 -1
-                 (xar-last-slash-loop raw 0 n -1))))
-      (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
-        (let ((pfx (sub raw 0 sl))
-              (mem (sub raw (fx+ sl 1) n)))
-          (cat (xar-cpp-fmt-mod-path pfx kw) "::" (xar-cpp-sanitize-ident mem kw)))
-        (xar-cpp-fix-head (xar-san-loop raw 0 n 0 nil nil nil) kw)))))
-
 ;; Look up the scanned original PascalCase declaration name for `raw` in `curmod` (preserving `IntList`, `GirKernel`, etc.).
 (def xar-cpp-decl-pascal (raw curmod stbl kw)
   (let* ((low (string-downcase raw))
@@ -1156,40 +1141,6 @@
      (cat "int64_t{" (str q) "LL}"))
     (t (cat "int64_t{" (str q) "}"))))
 
-;; Render a quoted list as a readable C++20 `sexp(...)` AST builder expression, or `al_cons` for dotted tails.
-(def xar-cpp-render-quote-list (xs acc)
-  (cond
-    ((null xs)
-     (xar-fmt-delim "sexp(" ")" (reverse acc) "  " nil 88))
-    ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
-     (xar-cpp-render-quote-list (cdr xs) (cons (xar-cpp-render-quote (car xs)) acc)))
-    (t
-     (xar-cpp-fold-cons acc (xar-cpp-render-quote xs)))))
-
-;; Render a quasiquoted list via `sexp(...)` or `al_cons` chains while threading quasiquote nesting depth.
-(def xar-cpp-render-qq-list (xs env stbl depth acc)
-  (cond
-    ((null xs)
-     (xar-fmt-delim "sexp(" ")" (reverse acc) "  " nil 88))
-    ((pairp xs)
-     (xar-cpp-render-qq-list (cdr xs) env stbl depth
-       (cons (xar-cpp-render-qq (car xs) env stbl depth) acc)))
-    (t
-     (xar-cpp-fold-cons acc (xar-cpp-render-qq xs env stbl depth)))))
-
-;; Parenthesize a C++20 subexpression when needed so unary operators, member access, or calls bind safely.
-(def xar-cpp-wrap-recv (s)
-  (let ((n (len s)))
-    (if (fx= n 0)
-      "nullptr"
-      (let ((c0 (at s 0)))
-        (if (or (fx= c0 45) (fx= c0 33) (fx= c0 126)
-                (and (xar-str-contains-p s " ")
-                     (not (xar-balanced-wrap-p s 40 41))
-                     (not (xar-balanced-wrap-p s 91 93))))
-          (cat "(" s ")")
-          s)))))
-
 ;; Check whether an expression statically yields C++20 `bool` (including `string-eq-at`, `mapp`, `futurep`, and prescanned `-> bool` calls).
 (def xar-cpp-static-bool-p (expr env stbl)
   (cond
@@ -1296,60 +1247,12 @@
             (cat "(!al_list_empty(" s "))"))
            (t (cat "al_truthy(" s ")"))))))))
 
-;; Return capped C++20 2-space indentation (<= 200 levels) for chained `al_and`/`al_or` assembly.
-(def- xar-cpp-andor-pad ((depth i64)) -> str
-  (xar-cpp-indent (if (fx> depth 200) 200 depth)))
-
 ;; Find the index right after the last non-static-bool operand for C++20 `and`/`or` (O(N), tail-recursive).
 (def- xar-cpp-andor-bt-start (xs env stbl (idx i64) (last-nb i64)) -> i64
   (if (not (pairp xs))
     (fx+ last-nb 1)
     (let ((nxt (if (xar-cpp-static-bool-p (car xs) env stbl) last-nb idx)))
       (xar-cpp-andor-bt-start (cdr xs) env stbl (fx+ idx 1) nxt))))
-
-;; Assemble outer multiline C++20 `al_and`/`al_or` frames in O(N) with a single `bytes-concat`.
-(def- xar-cpp-andor-ml ((fn str) frames (acc str) (depth i64) (rev-pfxs xar-StrList) (sfxs xar-StrList)) -> str
-  (if (null frames)
-    (let ((mid (xar-indent-cont acc (xar-cpp-andor-pad depth))))
-      (bytes-concat (xar-chain-rev-append rev-pfxs (cons mid sfxs))))
-    (let* ((fr (car frames))
-           (first-s (vec-ref fr 0))
-           (cap (vec-ref fr 1))
-           (p0 (xar-cpp-andor-pad depth))
-           (p1 (xar-cpp-andor-pad (fx+ depth 1)))
-           (p2 (xar-cpp-andor-pad (fx+ depth 2)))
-           (pfx (cat fn "(\n" p1 (xar-indent-cont first-s p1) ",\n" p1 cap "() -> AlVal {\n" p2 "return "))
-           (sfx (cat ";\n" p1 "}\n" p0 ")")))
-      (xar-cpp-andor-ml fn (cdr frames) acc (fx+ depth 2) (cons pfx rev-pfxs) (cons sfx sfxs)))))
-
-;; Fold inner C++20 `al_and`/`al_or` frames inline while <= 92 chars with no newline, then assemble in O(N).
-(def- xar-cpp-andor-fold ((fn str) frames (acc str)) -> str
-  (if (null frames)
-    acc
-    (let* ((fr (car frames))
-           (first-s (vec-ref fr 0))
-           (cap (vec-ref fr 1))
-           (can-in (and (fx<= (len acc) 92) (fx< (string-find acc "\n" 0) 0)))
-           (inline (if can-in (cat fn "(" first-s ", " cap "() -> AlVal { return " acc "; })") "")))
-      (if (and can-in (fx<= (len inline) 92) (fx< (string-find inline "\n" 0) 0))
-        (xar-cpp-andor-fold fn (cdr frames) inline)
-        (xar-cpp-andor-ml fn (reverse frames) acc 0 nil nil)))))
-
-;; Tail-recursively collect C++20 `al_and`/`al_or` operand frames left-to-right up to any static-bool suffix.
-(def- xar-cpp-andor-collect (hn (fn str) args env stbl (idx i64) (bt-start i64) frames) -> str
-  (cond
-    ((not (pairp (cdr args)))
-     (xar-cpp-andor-fold fn frames (xar-cpp-render-expr (car args) env stbl)))
-    ((fx>= idx bt-start)
-     (let* ((vals (xar-cpp-render-expr-list args env stbl nil))
-            (tail-s (xar-fmt-bin-chain vals (if (equal hn "and") "&&" "||") "  " 92)))
-       (xar-cpp-andor-fold fn frames tail-s)))
-    (t
-     (let* ((cap (xar-cpp-cap-ref stbl))
-            (stbl-in (xar-cpp-stbl-in-fn stbl))
-            (first-s (xar-cpp-render-expr (car args) env stbl)))
-       (xar-cpp-andor-collect hn fn (cdr args) env stbl-in (fx+ idx 1) bt-start
-         (cons (vec first-s cap) frames))))))
 
 ;; Render value-producing `and`/`or` in C++20, using native `&&`/`||` when statically boolean and lazy `al_and`/`al_or` otherwise.
 (def xar-cpp-render-andor (hn args env stbl)
@@ -1465,23 +1368,6 @@
       (t
        (let ((vals (xar-cpp-render-expr-list args env stbl nil)))
          (cat "(" (string-join vals (cat " " op " ")) ")"))))))
-
-;; Pair alternating key/value C++20 expressions into `{k, v}` entries for a map initializer list.
-(def xar-cpp-render-map-pairs ((vals xar-StrList) (acc xar-StrList)) -> xar-StrList
-  (if (null vals)
-    (reverse acc)
-    (let* ((k (car vals))
-           (v (list-head-or (cdr vals) "nullptr"))
-           (rem (if (pairp (cdr vals)) (cddr vals) nil)))
-      (xar-cpp-render-map-pairs rem (cons (cat "{" k ", " v "}") acc)))))
-
-;; Render `(map k1 v1 ...)` as a C++20 `AlMap{{k1, v1}, ...}` initializer expression.
-(def xar-cpp-render-map-expr (args env stbl)
-  (if (null args)
-    "AlMap{}"
-    (let* ((vals (xar-cpp-render-expr-list args env stbl nil))
-           (pairs (xar-cpp-render-map-pairs vals nil)))
-      (xar-fmt-delim "AlMap{" "}" pairs "  " t 88))))
 
 ;; Return the unqualified trailing identifier after the last `::` in a C++20 qualified name.
 (def xar-cpp-short-type-name (s)

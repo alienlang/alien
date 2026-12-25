@@ -176,7 +176,9 @@
       (bresp/emit-pair bench-dir "os-3"
         (bresp/resp-wrap-card title desc
           (lambda (acc)
-            (let* ((head (bresp/resp-emit-header title "us/restart, lower is better · Isolation differs" acc))
+            (let* ((head (bresp/resp-emit-header title
+                           (cat "us/restart, lower is better " (u-mdot) " Isolation differs")
+                           acc))
                    (a (restart-row (car head) "Alien ACR supervisor" acr scale (arm-color "alien_pure") t (cdr head)))
                    (c (restart-row (car a) "Linux fork + waitpid" fork scale (arm-color "rust_o") nil (cdr a)))
                    (n (bresp/resp-emit-verbal-row (car c) "Node Worker" (fmt-us node)
@@ -284,24 +286,24 @@
                    (os-row "cc" "CapSlot / C -O3" l-cc c-c nil)))
              (b4 (layer-zero-badge (latency-gap l-ra l-rc) (latency-gap l-fa l-fc) (latency-gap l-ca l-cc) mdot-sep)))
         (append
-          (bresp/stack-panel-pair bench-dir "os-1" 282.0 56.0 28.0 9.5
-            "AlienOS: Scheduled IPC Ping-Pong"
-            (cat "ns/round-trip (" (str rounds) " pinned " (if (= rounds 1) "round" "rounds") ")" mdot-sep "Lower is better")
-            "AlienOS ACR scheduled IPC ping-pong latency vs Go, Linux, C, and Node."
-            r1 nil fmt-ns b1)
+          (bresp/stack-panel-pairs bench-dir
+            (list
+              (vec "os-1" "AlienOS: Scheduled IPC Ping-Pong"
+                   (cat "ns/round-trip (" (str rounds) " pinned "
+                        (if (= rounds 1) "round" "rounds") ")" mdot-sep "Lower is better")
+                   "AlienOS ACR scheduled IPC ping-pong latency vs Go, Linux, C, and Node."
+                   r1 nil fmt-ns b1)
+              (vec "os-2" "AlienOS: 4-Worker Fan-Out / Fan-In"
+                   (cat "M completed requests/s" mdot-sep "Higher is better")
+                   "AlienOS ACR 4-worker fan-out throughput vs Go, C pthreads, and Node."
+                   r2 t fmt-mrps b2)))
           (append
-            (bresp/stack-panel-pair bench-dir "os-2" 282.0 64.0 44.0 11.0
-              "AlienOS: 4-Worker Fan-Out / Fan-In"
-              (cat "M completed requests/s" mdot-sep "Higher is better")
-              "AlienOS ACR 4-worker fan-out throughput vs Go, C pthreads, and Node."
-              r2 t fmt-mrps b2)
-            (append
-              (build-recover-panel bench-dir os-map)
-              (bresp/stack-panel-pair bench-dir "os-4" 256.0 56.0 28.0 9.5
-                "AlienOS: Layer-0 vs C -O3 (ns/op)"
-                (cat "Same-work ring, CapSlot & Frame" mdot-sep "Lower is better")
-                "Alien-S latency relative to same-work C -O3 controls. Parity means within 0.3%."
-                r4 nil fmt-ns b4)))))))
+            (build-recover-panel bench-dir os-map)
+            (bresp/stack-panel-pair bench-dir "os-4" 256.0 56.0 28.0 9.5
+              "AlienOS: Layer-0 vs C -O3 (ns/op)"
+              (cat "Same-work ring, CapSlot & Frame" mdot-sep "Lower is better")
+              "Alien-S latency relative to same-work C -O3 controls. Parity means within 0.3%."
+              r4 nil fmt-ns b4))))))
 
   ;; ===========================================================================
   ;; Grid 2: AlienOS /dev/kvm Hardware-MMU Microkernel vs C & Linux (os-kvm-1..4)
@@ -373,29 +375,24 @@
                    (os-row "pi" "Linux pipe2 (2-core)" k4-pi rs-c nil)))
              (b4 (cat (fmt-x k4-c k4-al) " faster vs C -O3" mdot-sep (fmt-x k4-fu k4-al) " vs futex"
                       mdot-sep (fmt-x k4-pi k4-al) " vs pipe2")))
-        (append
-          (bresp/stack-panel-pair bench-dir "os-kvm-1" 256.0 56.0 28.0 9.5
-            "KVM HW-MMU: CR3+PCID IPC"
-            (cat "2 SYSCALL + CR3 switch" mdot-sep "Lower is better")
-            "AlienOS Ring 0 CR3+PCID IPC vs bare-metal C -O3 and Linux."
-            r1 nil fmt-ns b1)
-          (append
-            (bresp/stack-panel-pair bench-dir "os-kvm-2" 256.0 56.0 32.0 10.0
-              "KVM HW-MMU: Demand Page Fault"
-              (cat "Ring-3 #PF -> alloc+PTE -> IRETQ" mdot-sep "Lower is better")
-              "AlienOS Ring 0 demand page fault latency vs C -O3 and Linux."
-              r2 nil fmt-ns b2)
-            (append
-              (bresp/stack-panel-pair bench-dir "os-kvm-3" 256.0 56.0 31.0 9.5
-                "KVM HW-MMU: Fault & Respawn"
-                (cat "Revoke, reclaim, rebuild domain" mdot-sep "Lower is better")
-                "AlienOS Ring 0 fault recovery and domain respawn vs C -O3 and Linux."
-                r3 nil fmt-ns b3)
-              (bresp/stack-panel-pair bench-dir "os-kvm-4" 256.0 56.0 28.0 9.5
-                "KVM HW-MMU: Cross-Core Poll IPC"
-                (cat "2 pinned cores, shared rings" mdot-sep "Lower is better")
-                "AlienOS Ring 0 2-core polling IPC vs bare-metal C -O3 and Linux."
-                r4 nil fmt-ns b4)))))))
+        (bresp/stack-panel-pairs bench-dir
+          (list
+            (vec "os-kvm-1" "KVM HW-MMU: CR3+PCID IPC"
+                 (cat "2 SYSCALL + CR3 switch" mdot-sep "Lower is better")
+                 "AlienOS Ring 0 CR3+PCID IPC vs bare-metal C -O3 and Linux."
+                 r1 nil fmt-ns b1)
+            (vec "os-kvm-2" "KVM HW-MMU: Demand Page Fault"
+                 (cat "Ring-3 #PF -> alloc+PTE -> IRETQ" mdot-sep "Lower is better")
+                 "AlienOS Ring 0 demand page fault latency vs C -O3 and Linux."
+                 r2 nil fmt-ns b2)
+            (vec "os-kvm-3" "KVM HW-MMU: Fault & Respawn"
+                 (cat "Revoke, reclaim, rebuild domain" mdot-sep "Lower is better")
+                 "AlienOS Ring 0 fault recovery and domain respawn vs C -O3 and Linux."
+                 r3 nil fmt-ns b3)
+            (vec "os-kvm-4" "KVM HW-MMU: Cross-Core Poll IPC"
+                 (cat "2 pinned cores, shared rings" mdot-sep "Lower is better")
+                 "AlienOS Ring 0 2-core polling IPC vs bare-metal C -O3 and Linux."
+                 r4 nil fmt-ns b4))))))
 
   ;; ===========================================================================
   ;; Grid 3: AlienOS 1,000-Domain Density, 4-Stage RPC & Fault Storm (os-den-1..4)
@@ -465,29 +462,29 @@
              (rounds (get den "rounds")))
         (if (or (not (numberp rounds)) (<= rounds 0))
           (error "bench_docs_os_svg: density_results.json missing positive rounds"))
-        (append
-          (bresp/stack-panel-pair bench-dir "os-den-1" 236.0 56.0 28.0 9.5
-            "1,000 Domains: Launch Time (ms)"
-            (cat (str rounds) " pinned rounds, median" mdot-sep "Lower is better")
-            "Time to launch 1,000 endpoints across AlienOS L2/L1, Go, C, and Linux."
-            r1 nil fmt-ms2 b1)
-          (append
-            (bresp/stack-panel-pair bench-dir "os-den-2" 236.0 56.0 28.0 9.5
-              "1,000 Domains: Live PSS Footprint"
-              (cat "Resident memory (MiB)" mdot-sep "Lower is better")
-              "Live PSS for 1,000 endpoints. Linux PSS omits VmPTE and host kernel stacks; KVM PSS includes guest page tables."
-              r2 nil fmt-mib b2)
-            (append
-              (bresp/stack-panel-pair bench-dir "os-den-3" 236.0 56.0 28.0 9.5
-                "50k 4-Stage RPC Throughput"
-                (cat "1 req in flight (req/s)" mdot-sep "Higher is better")
-                "4-stage RPC throughput across AlienOS, Go, Linux, and C. ACR verifies the pure RPC payload MIR, not an end-to-end Verified-MIR SIP."
-                r3 t fmt-rps b3)
-              (bresp/stack-panel-pair bench-dir "os-den-4" 236.0 66.0 44.0 11.0
-                "100-Domain Fault Storm Recovery"
-                (cat "Recover + check w/ 900 healthy" mdot-sep "Lower is better")
-                "Recovery time for 100 simultaneous faults with 900 healthy peers."
-                r4 nil fmt-ms2 b4)))))))
+        (bresp/stack-panel-pairs bench-dir
+          (list
+            (vec "os-den-1" "1,000 Domains: Launch Time (ms)"
+                 (cat (str rounds) " pinned rounds, median" mdot-sep "Lower is better")
+                 "Time to launch 1,000 endpoints across AlienOS L2/L1, Go, C, and Linux."
+                 r1 nil fmt-ms2 b1)
+            (vec "os-den-2" "1,000 Domains: Live PSS Footprint"
+                 (cat "Resident memory (MiB)" mdot-sep "Lower is better")
+                 (cat
+                   "Live PSS for 1,000 endpoints. "
+                   "Linux PSS omits VmPTE and host kernel stacks; "
+                      "KVM PSS includes guest page tables.")
+                 r2 nil fmt-mib b2)
+            (vec "os-den-3" "50k 4-Stage RPC Throughput"
+                 (cat "1 req in flight (req/s)" mdot-sep "Higher is better")
+                 (cat "4-stage RPC throughput across AlienOS, Go, Linux, and C. "
+                      "ACR verifies the pure RPC payload MIR, "
+                      "not an end-to-end Verified-MIR SIP.")
+                 r3 t fmt-rps b3)
+            (vec "os-den-4" "100-Domain Fault Storm Recovery"
+                 (cat "Recover + check w/ 900 healthy" mdot-sep "Lower is better")
+                 "Recovery time for 100 simultaneous faults with 900 healthy peers."
+                 r4 nil fmt-ms2 b4))))))
 
   ;; Builds all 24 responsive Light/Dark AlienOS benchmark panel SVGs under <assets-dir>/bench/.
   (def build-os-responsive-svgs (assets-dir opt-maps)

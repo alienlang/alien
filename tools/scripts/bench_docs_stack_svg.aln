@@ -4,7 +4,7 @@
   (export build-svg-db build-svg-web build-svg-dw build-svg-ml-a100
           emit-stack-panel db-collect-rows db-fmt-ms db-panel-badge
           web-collect-rows-key web-fmt-rate web-panel-badge
-          a100-collect-rows a100-row-pairs a100-panel-badge)
+          a100-collect-rows a100-row-pairs a100-tally-pairs a100-panel-badge)
   (import str :as s)
   (import sjson :as j)
   (import bench_docs_common)
@@ -609,8 +609,9 @@
       ((or (pos-f64-p (at (car rows) 1)) (pos-f64-p (at (car rows) 2))) t)
       (t (a100-rows-any-p (cdr rows)))))
 
-  ;; Tallies paired A100 latency rows (aln . pt) into #(total wins losses ties win-pairs) using stack-beats-p.
-  (def- a100-tally-loop (pairs total wins losses ties win-rev)
+  ;; Tallies paired A100 latency rows (aln . pt) into #(total wins losses ties win-pairs) using
+  ;; beats-fn.
+  (def a100-tally-pairs (pairs beats-fn total wins losses ties win-rev)
     (if (null pairs)
       (vec total wins losses ties (reverse win-rev))
       (let* ((pr (car pairs))
@@ -618,21 +619,26 @@
              (pt (cdr pr)))
         (if (and (pos-f64-p al) (pos-f64-p pt))
           (cond
-            ((stack-beats-p pt al)
-             (a100-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties (cons pr win-rev)))
-            ((stack-beats-p al pt)
-             (a100-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            ((funcall beats-fn pt al)
+             (a100-tally-pairs (cdr pairs) beats-fn (fx+ total 1) (fx+ wins 1) losses ties
+               (cons pr win-rev)))
+            ((funcall beats-fn al pt)
+             (a100-tally-pairs (cdr pairs) beats-fn (fx+ total 1) wins (fx+ losses 1)
+               ties win-rev))
             ((not (f64-finite-p (f64/ pt al)))
-             (a100-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties win-rev))
+             (a100-tally-pairs (cdr pairs) beats-fn (fx+ total 1) (fx+ wins 1) losses
+               ties win-rev))
             ((not (f64-finite-p (f64/ al pt)))
-             (a100-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+             (a100-tally-pairs (cdr pairs) beats-fn (fx+ total 1) wins (fx+ losses 1)
+               ties win-rev))
             (t
-             (a100-tally-loop (cdr pairs) (fx+ total 1) wins losses (fx+ ties 1) win-rev)))
-          (a100-tally-loop (cdr pairs) total wins losses ties win-rev)))))
+             (a100-tally-pairs (cdr pairs) beats-fn (fx+ total 1) wins losses
+               (fx+ ties 1) win-rev)))
+          (a100-tally-pairs (cdr pairs) beats-fn total wins losses ties win-rev)))))
 
   ;; Builds the dynamic A100 badge combining chart speedup range with verified full-sweep win counts.
   (def a100-panel-badge (pairs a100 kind win-key pt-key tie-key show-pt-zero)
-    (let* ((res (a100-tally-loop pairs 0 0 0 0 nil))
+    (let* ((res (a100-tally-pairs pairs stack-beats-p 0 0 0 0 nil))
            (total (at res 0))
            (wins (at res 1))
            (losses (at res 2))

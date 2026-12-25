@@ -291,6 +291,13 @@
        (tr-expect-no-bt (sh/exec-cmd (list ln "--file" p-ifm) "") 0
          "namespace AlienExtracted" "alien-lean handles dotted if-match without host crash"))))
 
+;; Run the golden corpora and dispatch fixtures for shared render, verify, eval and docs code.
+(def- tr-tools-golden (root runner) (!io !exec)
+  (tr-expect (sh/exec-in-dir root nil
+               (list runner "--lib-dir" (sh/path-join root "lib")
+                     (sh/path-join root "tests/tooling/tools_golden_test.aln")) "")
+             0 "tools golden regressions OK" "tools golden regressions"))
+
 ;; Execute fast CLI/build regressions from the checkout, cleaning the private fixtures on completion.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((root (sys-getcwd))
@@ -300,6 +307,7 @@
       (progn (print-err "[FAIL] could not allocate tooling self-test scratch") 1)
       (let ((fails (+ (tr-clauses root work runner) (+ (tr-build root work) (tr-derived root work))
                       (+ (tr-split-file root runner) (tr-size-lint root work))
+                      (tr-tools-golden root runner)
                       (tr-eval-lean-dotted root work))))
         (cond
           ((not (sh/rm-rf work))

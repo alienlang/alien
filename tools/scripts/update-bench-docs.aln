@@ -571,220 +571,85 @@
                   nil)
                 0))))))))
 
-;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when any A100/H100/B300 ML/RecSys/Tabular JSON exists.
+;; Returns t when every relative path in rels exists under root.
+(def- all-files-exist-p (root rels) (!fs-ro !try)
+  (cond
+    ((null rels) t)
+    ((try-file-p (sh/path-join root (car rels))) (all-files-exist-p root (cdr rels)))
+    (t nil)))
+
+;; Returns t when at least one relative path in rels exists under root.
+(def- any-file-exist-p (root rels) (!fs-ro !try)
+  (cond
+    ((null rels) nil)
+    ((try-file-p (sh/path-join root (car rels))) t)
+    (t (any-file-exist-p root (cdr rels)))))
+
+;; Runs an Alien chart-generator script under root (with --check when check-mode is true).
+(def- run-chart-script (root scr-p err-label ok-fallback quiet check-mode)
+  (!io !fs-ro !exec !try)
+  (let* ((local-ar (sh/path-join root "build/alien-run"))
+         (ar (if (try-file-p local-ar) local-ar "alien-run"))
+         (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
+         (cmd (if check-mode (append base (list "--check")) base))
+         (res (sh/exec-cmd cmd ""))
+         (rc (at res 0)))
+    (if (not (fx= rc 0))
+      (progn (print-err (cat "ERROR: " err-label " SVG check/update failed: "
+                             (str (at res 2)))) 1)
+      (progn
+        (if (not quiet)
+          (let* ((raw (str (at res 1)))
+                 (out (s/trim raw)))
+            (cond
+              ((pairp ok-fallback) (print (cdr ok-fallback)))
+              ((and (stringp ok-fallback) (fx= (len out) 0)) (print ok-fallback))
+              ((fx> (len raw) 0) (print out))
+              (t nil)))
+          nil)
+        0))))
+
+;; Runs <dir>/gen_charts.aln when it and its result files exist, or prints a skip notice.
+(def- sync-simple-chart (root dir reqs label req-text check-mode quiet) (!io !fs-ro !exec !try)
+  (let* ((dir-p (sh/path-join root dir))
+         (scr-p (sh/path-join dir-p "gen_charts.aln")))
+    (if (and (try-file-p scr-p) (all-files-exist-p dir-p reqs))
+      (run-chart-script root scr-p label nil quiet check-mode)
+      (progn
+        (if (not quiet)
+          (print (cat "[SKIP] " label " SVG sync: missing gen_charts.aln or " req-text
+                      " under --root")))
+        0))))
+
+;; Runs tools/scripts/gen-recsys-svgs.aln when any of its source JSONs exists.
 (def- sync-recsys-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((rec-p (sh/path-join root "bench/ml/results/results_a100_recsys.json"))
-        (tab-p (sh/path-join root "bench/ml/results/results_a100_tabular.json"))
-        (crs-p (sh/path-join root "bench/ml/results/results_a100_recsys_cross.json"))
-        (gbd-p (sh/path-join root "bench/ml/results_a100_gbdt_oblivious.json"))
-        (glw-p (sh/path-join root "bench/ml/results/results_a100_gbdt_hist_leafwise.json"))
-        (gmt-p (sh/path-join root "bench/ml/results/results_a100_gbdt_multitask.json"))
-        (los-p (sh/path-join root "bench/ml/results/results_a100_recsys_loss.json"))
-        (att-p (sh/path-join root "bench/ml/results/results_a100_listwise_attn.json"))
-        (e2e-p (sh/path-join root "bench/ml/results/results_a100_recsys_e2e.json"))
-        (emb-p (sh/path-join root "bench/ml/results/results_a100_recsys_sparse_emb.json"))
-        (mmo-p (sh/path-join root "bench/ml/results/results_a100_recsys_mmoe.json"))
-        (fsk-p (sh/path-join root "bench/ml/results_a100_recsys_fullstack.json"))
-        (fs2-p (sh/path-join root "bench/ml/results_a100_recsys_fullstack_v2.json"))
-        (fp8-p (sh/path-join root "bench/ml/results/results_a100_fp8_quant_fused.json"))
-        (fln-p (sh/path-join root "bench/ml/results/results_a100_recsys_fused_ln.json"))
-        (hst-p (sh/path-join root "bench/ml/results/results_a100_recsys_hstu.json"))
-        (adw-p (sh/path-join root "bench/ml/results/results_a100_recsys_adamw_fused.json"))
-        (swg-p (sh/path-join root "bench/ml/results/results_a100_fused_swiglu.json"))
-        (qkv-p (sh/path-join root "bench/ml/results/results_a100_fused_qkv_rope.json"))
-        (h10-p (sh/path-join root "bench/ml/results_msl_2xh100_sm90a_oss.json"))
-        (b30-p (sh/path-join root "bench/ml/results_msl_4xgb300_blackwell_oss.json"))
-        (scr-p (sh/path-join root "tools/scripts/gen-recsys-svgs.aln")))
-    (if (not (and (or (try-file-p rec-p) (try-file-p tab-p) (try-file-p crs-p)
-                      (try-file-p gbd-p) (try-file-p glw-p) (try-file-p gmt-p)
-                      (try-file-p los-p) (try-file-p att-p) (try-file-p e2e-p)
-                      (try-file-p emb-p) (try-file-p mmo-p) (try-file-p fsk-p)
-                      (try-file-p fs2-p) (try-file-p fp8-p) (try-file-p fln-p)
-                      (try-file-p hst-p) (try-file-p adw-p) (try-file-p swg-p)
-                      (try-file-p qkv-p) (try-file-p h10-p) (try-file-p b30-p))
-                  (try-file-p scr-p)))
+  (let ((scr-p (sh/path-join root "tools/scripts/gen-recsys-svgs.aln"))
+        (jsons (list "bench/ml/results/results_a100_recsys.json"
+                     "bench/ml/results/results_a100_tabular.json"
+                     "bench/ml/results/results_a100_recsys_cross.json"
+                     "bench/ml/results_a100_gbdt_oblivious.json"
+                     "bench/ml/results/results_a100_gbdt_hist_leafwise.json"
+                     "bench/ml/results/results_a100_gbdt_multitask.json"
+                     "bench/ml/results/results_a100_recsys_loss.json"
+                     "bench/ml/results/results_a100_listwise_attn.json"
+                     "bench/ml/results/results_a100_recsys_e2e.json"
+                     "bench/ml/results/results_a100_recsys_sparse_emb.json"
+                     "bench/ml/results/results_a100_recsys_mmoe.json"
+                     "bench/ml/results_a100_recsys_fullstack.json"
+                     "bench/ml/results_a100_recsys_fullstack_v2.json"
+                     "bench/ml/results/results_a100_fp8_quant_fused.json"
+                     "bench/ml/results/results_a100_recsys_fused_ln.json"
+                     "bench/ml/results/results_a100_recsys_hstu.json"
+                     "bench/ml/results/results_a100_recsys_adamw_fused.json"
+                     "bench/ml/results/results_a100_fused_swiglu.json"
+                     "bench/ml/results/results_a100_fused_qkv_rope.json"
+                     "bench/ml/results_msl_2xh100_sm90a_oss.json"
+                     "bench/ml/results_msl_4xgb300_blackwell_oss.json")))
+    (if (not (and (any-file-exist-p root jsons) (try-file-p scr-p)))
       0
-      (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (try-file-p local-ar) local-ar "alien-run"))
-             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
-             (cmd (if check-mode (append base (list "--check")) base))
-             (res (sh/exec-cmd cmd ""))
-             (rc (at res 0)))
-        (if (not (fx= rc 0))
-          (progn
-            (print-err (cat "ERROR: A100/H100/B300 ML/RecSys/Tabular SVG check/update failed: " (str (at res 2))))
-            1)
-          (progn
-            (if (not quiet)
-              (let ((out (str (at res 1))))
-                (if (fx> (len out) 0) (print (s/trim out)) nil))
-              nil)
-            0))))))
+      (run-chart-script root scr-p "A100/H100/B300 ML/RecSys/Tabular" nil quiet check-mode))))
 
-;; Runs bench/audio_rt/gen_charts.aln --root <root> (with --check in check-mode) to keep audio_rt Light/Dark SVGs synced.
-(def- sync-audio-rt-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((scr-p (sh/path-join root "bench/audio_rt/gen_charts.aln"))
-        (mac-p (sh/path-join root "bench/audio_rt/results_mac_a64.json"))
-        (w45-p (sh/path-join root "bench/audio_rt/results_w45.json")))
-    (if (not (and (try-file-p scr-p) (try-file-p mac-p) (try-file-p w45-p)))
-      (progn
-        (if (not quiet)
-          (print "[SKIP] audio_rt SVG sync: missing gen_charts.aln or results_{mac_a64,w45}.json under --root")
-          nil)
-        0)
-      (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (try-file-p local-ar) local-ar "alien-run"))
-             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
-             (cmd (if check-mode (append base (list "--check")) base))
-             (res (sh/exec-cmd cmd ""))
-             (rc (at res 0)))
-        (if (not (fx= rc 0))
-          (progn
-            (print-err (cat "ERROR: audio_rt SVG check/update failed: " (str (at res 2))))
-            1)
-          (progn
-            (if (not quiet)
-              (let ((out (str (at res 1))))
-                (if (fx> (len out) 0) (print (s/trim out)) nil))
-              nil)
-            0))))))
-
-;; Runs bench/awfy/gen_charts.aln --root <root> (with --check in check-mode) to keep AWFY Light/Dark SVGs synced.
-(def- sync-awfy-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((scr-p (sh/path-join root "bench/awfy/gen_charts.aln"))
-        (res-p (sh/path-join root "bench/awfy/results.json")))
-    (if (not (and (try-file-p scr-p) (try-file-p res-p)))
-      (progn
-        (if (not quiet)
-          (print "[SKIP] awfy SVG sync: missing gen_charts.aln or results.json under --root")
-          nil)
-        0)
-      (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (try-file-p local-ar) local-ar "alien-run"))
-             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
-             (cmd (if check-mode (append base (list "--check")) base))
-             (res (sh/exec-cmd cmd ""))
-             (rc (at res 0)))
-        (if (not (fx= rc 0))
-          (progn
-            (print-err (cat "ERROR: awfy SVG check/update failed: " (str (at res 2))))
-            1)
-          (progn
-            (if (not quiet)
-              (let ((out (str (at res 1))))
-                (if (fx> (len out) 0) (print (s/trim out)) nil))
-              nil)
-            0))))))
-
-;; Runs bench/ml/train/gen_charts.aln --root <root> (with --check in check-mode) to keep AlienTrain-GPU Light/Dark SVGs synced.
-(def- sync-train-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((scr-p (sh/path-join root "bench/ml/train/gen_charts.aln"))
-        (res-p (sh/path-join root "bench/ml/train/results_h100.json")))
-    (if (not (and (try-file-p scr-p) (try-file-p res-p)))
-      (progn
-        (if (not quiet)
-          (print "[SKIP] AlienTrain-GPU SVG sync: missing gen_charts.aln or results.json under --root")
-          nil)
-        0)
-      (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (try-file-p local-ar) local-ar "alien-run"))
-             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
-             (cmd (if check-mode (append base (list "--check")) base))
-             (res (sh/exec-cmd cmd ""))
-             (rc (at res 0)))
-        (if (not (fx= rc 0))
-          (progn
-            (print-err (cat "ERROR: AlienTrain-GPU SVG check/update failed: " (str (at res 2))))
-            1)
-          (progn
-            (if (not quiet)
-              (let ((out (str (at res 1))))
-                (if (fx> (len out) 0) (print (s/trim out)) nil))
-              nil)
-            0))))))
-
-;; Runs bench/otel/gen_charts.aln --root <root> (with --check in check-mode) to keep Alien OTel Light/Dark SVGs synced.
-(def- sync-otel-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((scr-p (sh/path-join root "bench/otel/gen_charts.aln"))
-        (res-p (sh/path-join root "bench/otel/results.json")))
-    (if (not (and (try-file-p scr-p) (try-file-p res-p)))
-      (progn
-        (if (not quiet)
-          (print "[SKIP] Alien OTel SVG sync: missing gen_charts.aln or results.json under --root")
-          nil)
-        0)
-      (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (try-file-p local-ar) local-ar "alien-run"))
-             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
-             (cmd (if check-mode (append base (list "--check")) base))
-             (res (sh/exec-cmd cmd ""))
-             (rc (at res 0)))
-        (if (not (fx= rc 0))
-          (progn
-            (print-err (cat "ERROR: Alien OTel SVG check/update failed: " (str (at res 2))))
-            1)
-          (progn
-            (if (not quiet)
-              (let ((out (str (at res 1))))
-                (if (fx> (len out) 0) (print (s/trim out)) nil))
-              nil)
-            0))))))
-
-;; Runs bench/rattle/gen_charts.aln --root <root> (with --check in check-mode) to keep Alien vs Rattle Light/Dark SVGs synced.
-(def- sync-rattle-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((scr-p (sh/path-join root "bench/rattle/gen_charts.aln"))
-        (res-p (sh/path-join root "bench/rattle/results.json")))
-    (if (not (and (try-file-p scr-p) (try-file-p res-p)))
-      (progn
-        (if (not quiet)
-          (print "[SKIP] Alien vs Rattle SVG sync: missing gen_charts.aln or results.json under --root")
-          nil)
-        0)
-      (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (try-file-p local-ar) local-ar "alien-run"))
-             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
-             (cmd (if check-mode (append base (list "--check")) base))
-             (res (sh/exec-cmd cmd ""))
-             (rc (at res 0)))
-        (if (not (fx= rc 0))
-          (progn
-            (print-err (cat "ERROR: Alien vs Rattle SVG check/update failed: " (str (at res 2))))
-            1)
-          (progn
-            (if (not quiet)
-              (let ((out (str (at res 1))))
-                (if (fx> (len out) 0) (print (s/trim out)) nil))
-              nil)
-            0))))))
-
-;; Runs bench/embedded/gen_charts.aln --root <root> (with --check in check-mode) to keep embedded Light/Dark SVGs synced.
-(def- sync-embedded-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((scr-p (sh/path-join root "bench/embedded/gen_charts.aln"))
-        (res-p (sh/path-join root "bench/embedded/results.json")))
-    (if (not (and (try-file-p scr-p) (try-file-p res-p)))
-      (progn
-        (if (not quiet)
-          (print "[SKIP] embedded SVG sync: missing gen_charts.aln or results.json under --root")
-          nil)
-        0)
-      (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (try-file-p local-ar) local-ar "alien-run"))
-             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
-             (cmd (if check-mode (append base (list "--check")) base))
-             (res (sh/exec-cmd cmd ""))
-             (rc (at res 0)))
-        (if (not (fx= rc 0))
-          (progn
-            (print-err (cat "ERROR: embedded SVG check/update failed: " (str (at res 2))))
-            1)
-          (progn
-            (if (not quiet)
-              (let ((out (str (at res 1))))
-                (if (fx> (len out) 0) (print (s/trim out)) nil))
-              nil)
-            0))))))
-
-;; Sync the 6 aggregated stdlib & Lean verifiability Light/Dark charts, skipping only when neither generator nor stdlib summary exists under --root, and failing closed on partial state.
+;; Sync the 6 stdlib & Lean verifiability charts, failing closed on partial state.
 (def- sync-stdlib-verif-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let* ((script (sh/path-join root "bench/gen_stdlib_verif_charts.aln"))
          (st-p (sh/path-join root "bench/stdlib_summary.json"))
@@ -801,26 +666,13 @@
          0))
       ((not has-s)
        (progn (print-err (cat "ERROR: stdlib/verif chart generator missing: " script)) 1))
-      ((not has-st)
-       (progn (print-err (cat "ERROR: stdlib summary results missing: " st-p)) 1))
-      ((not has-vr)
-       (progn (print-err (cat "ERROR: verifiability results missing: " vr-p)) 1))
+      ((not has-st) (progn (print-err (cat "ERROR: stdlib summary results missing: " st-p)) 1))
+      ((not has-vr) (progn (print-err (cat "ERROR: verifiability results missing: " vr-p)) 1))
       (t
-       (let* ((local-ar (sh/path-join root "build/alien-run"))
-              (ar (if (try-file-p local-ar) local-ar "alien-run"))
-              (base (list ar "--lib-dir" (sh/path-join root "lib") script "--root" root))
-              (cmd (if check-mode (append base (list "--check")) base))
-              (res (sh/exec-cmd cmd "")))
-         (if (fx= (at res 0) 0)
-           (progn
-             (if (not quiet)
-               (let ((out (s/trim (str (at res 1)))))
-                 (print (if (fx> (len out) 0) out "[OK] all 6 stdlib & verifiability SVG charts are up to date")))
-               nil)
-             0)
-           (progn (print-err (cat "ERROR: stdlib/verif SVG check/update failed: " (str (at res 2)))) 1)))))))
+       (run-chart-script root script "stdlib/verif"
+         "[OK] all 6 stdlib & verifiability SVG charts are up to date" quiet check-mode)))))
 
-;; Sync the two Touch clean AOT size charts, skipping only when neither generator nor results exist under --root, and failing closed when one is missing.
+;; Sync the two Touch clean AOT size charts, failing closed on partial state.
 (def- sync-touch-clean-aot-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let* ((script (sh/path-join root "bench/touch/gen_clean_aot_chart.aln"))
          (res-p (sh/path-join root "bench/touch/results_clean_aot_compile.json"))
@@ -838,14 +690,18 @@
       ((not has-r)
        (progn (print-err (cat "ERROR: Touch clean AOT results missing: " res-p)) 1))
       (t
-       (let* ((local-ar (sh/path-join root "build/alien-run"))
-              (ar (if (try-file-p local-ar) local-ar "alien-run"))
-              (base (list ar "--lib-dir" (sh/path-join root "lib") script "--root" root))
-              (cmd (if check-mode (append base (list "--check")) base))
-              (res (sh/exec-cmd cmd "")))
-         (if (fx= (at res 0) 0)
-           (progn (if (not quiet) (print "[OK] both Touch clean AOT size SVGs are up to date") nil) 0)
-           (progn (print-err (cat "ERROR: Touch clean AOT SVG check/update failed: " (str (at res 2)))) 1)))))))
+       (run-chart-script root script "Touch clean AOT"
+         (cons 'fixed "[OK] both Touch clean AOT size SVGs are up to date") quiet
+         check-mode)))))
+
+;; Runs a sequence of simple chart-sync specs, stopping at the first non-zero exit code.
+(def- sync-simple-charts (root specs check-mode quiet) (!io !fs-ro !exec !try)
+  (if (null specs)
+    0
+    (let* ((sp (car specs))
+           (rc (sync-simple-chart root (at sp 0) (at sp 1) (at sp 2) (at sp 3)
+                 check-mode quiet)))
+      (if (fx= rc 0) (sync-simple-charts root (cdr specs) check-mode quiet) rc))))
 
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
 (def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
@@ -893,14 +749,32 @@
                         (progn (print-err (cdr md-r)) 1)
                         (let* ((rc (finish-outputs (append svg-outputs (cdr md-r)) root check-mode quiet))
                                (rc2 (if (fx= rc 0) (sync-recsys-svgs root check-mode quiet) rc))
-                               (rc3 (if (fx= rc2 0) (sync-audio-rt-svgs root check-mode quiet) rc2))
-                               (rc4 (if (fx= rc3 0) (sync-embedded-svgs root check-mode quiet) rc3))
-                               (rc5 (if (fx= rc4 0) (sync-awfy-svgs root check-mode quiet) rc4))
-                               (rc6 (if (fx= rc5 0) (sync-touch-clean-aot-svgs root check-mode quiet) rc5))
-                               (rc7 (if (fx= rc6 0) (sync-stdlib-verif-svgs root check-mode quiet) rc6))
-                               (rc8 (if (fx= rc7 0) (sync-train-svgs root check-mode quiet) rc7))
-                               (rc9 (if (fx= rc8 0) (sync-otel-svgs root check-mode quiet) rc8)))
-                          (if (fx= rc9 0) (sync-rattle-svgs root check-mode quiet) rc9))))))))))))))
+                               (pre-charts
+                                 (list
+                                   (vec "bench/audio_rt"
+                                        (list "results_mac_a64.json" "results_w45.json")
+                                        "audio_rt" "results_{mac_a64,w45}.json")
+                                   (vec "bench/embedded" (list "results.json") "embedded"
+                                        "results.json")
+                                   (vec "bench/awfy" (list "results.json") "awfy"
+                                        "results.json")))
+                               (post-charts
+                                 (list
+                                   (vec "bench/ml/train" (list "results_h100.json")
+                                        "AlienTrain-GPU"
+                                        "results.json")
+                                   (vec "bench/otel" (list "results.json") "Alien OTel"
+                                        "results.json")
+                                   (vec "bench/rattle" (list "results.json") "Alien vs Rattle"
+                                        "results.json")))
+                               (rc3 (if (fx= rc2 0) (sync-simple-charts root pre-charts
+                                                      check-mode quiet) rc2))
+                               (rc4 (if (fx= rc3 0)
+                                      (sync-touch-clean-aot-svgs root check-mode quiet) rc3))
+                               (rc5 (if (fx= rc4 0)
+                                      (sync-stdlib-verif-svgs root check-mode quiet) rc4)))
+                          (if (fx= rc5 0) (sync-simple-charts root post-charts check-mode
+                                            quiet) rc5))))))))))))))
 
 ;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
 (def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)

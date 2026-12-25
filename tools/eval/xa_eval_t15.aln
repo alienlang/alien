@@ -657,8 +657,8 @@
              (xae-raise (cat "Trait error: trait " tname " declares type parameter " low " twice")))
             (t (xae-t15-parse-trait-tparams (cdr ps) tname (put seen low t) (cons low acc)))))))))
 
-;; Parses a multi-parameter trait header `(Name tp1 tp2 ...)` into `(values tname tps)`.
-(def- xae-t15-parse-trait-hdr (hdr smap)
+;; Validates a trait header `(Name ...)` and returns the lowercased trait name.
+(def xae-t15-validate-trait-name (hdr smap) -> str
   (if (or (not (pairp hdr)) (not (xae-case-proper-p hdr))
           (not (symbolp (car hdr))) (null (car hdr))
           (not (pairp (cdr hdr))))
@@ -676,7 +676,12 @@
              (not (null (get smap (sym (cat "__dtype:" low)))))
              (not (null (xae-lookup-alias low smap))))
          (xae-raise (cat "Trait error: trait " low " conflicts with an existing type")))
-        (t (values low (xae-t15-parse-trait-tparams (cdr hdr) low (map) nil)))))))
+        (t low)))))
+
+;; Parses a multi-parameter trait header `(Name tp1 tp2 ...)` into `(values tname tps)`.
+(def- xae-t15-parse-trait-hdr (hdr smap)
+  (let ((low (xae-t15-validate-trait-name hdr smap)))
+    (values low (xae-t15-parse-trait-tparams (cdr hdr) low (map) nil))))
 
 ;; Maps each argument symbol of a supertrait entry `(Super tp1 ...)` to its 0-based index in `tps`.
 (def- xae-t15-super-arg-idxs (args tps (sn str) (tname str) acc)
@@ -848,8 +853,10 @@
                 p)
               acc)))))
 
-;; Parses one Wave-T15 trait method (signature or default body) under N >= 1 type parameters and associated types.
-(def- xae-t15-parse-trait-method (item (tname str) tps tpset amap seen smap)
+;; Parses one Wave-T15 (`is-18b = nil`) or Wave-T18b (`is-18b = t`) trait method (signature or
+;; default body).
+(def xae-t15-parse-trait-method-ex (item (tname str) tps tpset effset amap seen smap
+                                    (is-18b bool))
   (let* ((is-def (and (pairp item) (xae-impl-def-head-p (car item))))
          (msig (if is-def (cdr item) item))
          (n (if (pairp msig) (xae-proper-list-len-loop msig 0) -1)))
@@ -878,30 +885,51 @@
            (xae-raise (cat "Trait error: method " mlow " of trait " tname " may not name a parameter result")))
           (t
            (let* ((_rn (xae-chk-reserved-name (sym mlow)))
-                  (_ef (xae-t18b-chk-method-eff eff (map) mlow tname))
+                  (_ef (xae-t18b-chk-method-eff eff effset mlow tname))
                   (params (xae-t15-expand-params-assoc params0 amap tps nil))
                   (ret (xae-t15-expand-bare-assoc ret0 amap tps))
-                  (_pc (xae-trait-chk-params params mlow tname smap tpset))
-                  (_rc (xae-validate-and-expand-ret-type ret smap tpset (map)))
-                  (_uq (xae-trait-chk-unique params ret mlow tname))
+                  (_pc (if is-18b
+                         (progn
+                           (xae-trait-chk-unique params ret mlow tname)
+                           (xae-t18b-chk-method-params params mlow tname smap tpset effset))
+                         (xae-trait-chk-params params mlow tname smap tpset)))
+                  (_rc (if is-18b
+                         (xae-validate-and-expand-ret-type
+                           (car (xae-split-ret-refinement ret smap tpset)) smap tpset effset)
+                         (xae-validate-and-expand-ret-type ret smap tpset (map))))
+                  (_uq (if is-18b nil (xae-trait-chk-unique params ret mlow tname)))
                   (_mn (xae-t15-chk-method-mentions-all tps params ret mlow tname smap))
                   (self (let ((si (xae-trait-self-idx params (car tps) 0))) (if (fx< si 0) 0 si)))
                   (ar (xae-proper-list-len-loop params 0)))
              (if is-def
                (bind (ctrs body) (xae-trait-split-ctrs rest nil)
-                 (if (not (pairp body))
-                   (xae-raise (cat "Trait error: default method " mlow " of trait " tname " has an empty body"))
-                   (vec mlow params ret eff self ar ctrs (vec (car item) body))))
+                 (cond
+                   ((not (pairp body))
+                    (xae-raise (cat "Trait error: default method " mlow " of trait " tname
+                                    (if is-18b " has no body" " has an empty body"))))
+                   (is-18b
+                    (let ((_bv (xae-validate-exprs-types body smap tpset effset)))
+                      (vec mlow params ret eff self ar ctrs
+                           (vec (if has-eff (list eff) nil) body))))
+                   (t
+                    (vec mlow params ret eff self ar ctrs (vec (car item) body)))))
                (progn
                  (xae-trait-chk-contracts rest mlow tname)
                  (vec mlow params ret eff self ar rest))))))))))
 
-;; Parses all method entries of a Wave-T15 trait.
-(def- xae-t15-parse-trait-methods (ms (tname str) tps tpset amap seen smap acc)
+;; Parses all method entries of a Wave-T15 or Wave-T18b trait.
+(def xae-t15-parse-trait-methods-ex (ms (tname str) tps tpset effset amap seen smap
+                                     (is-18b bool) acc)
   (if (not (pairp ms))
     (reverse acc)
-    (let ((rec (xae-t15-parse-trait-method (car ms) tname tps tpset amap seen smap)))
-      (xae-t15-parse-trait-methods (cdr ms) tname tps tpset amap (put seen (at rec 0) t) smap (cons rec acc)))))
+    (let ((rec (xae-t15-parse-trait-method-ex (car ms) tname tps tpset effset amap
+                 seen smap is-18b)))
+      (xae-t15-parse-trait-methods-ex (cdr ms) tname tps tpset effset amap
+        (put seen (at rec 0) t) smap is-18b (cons rec acc)))))
+
+;; Parses all method entries of a Wave-T15 trait.
+(def- xae-t15-parse-trait-methods (ms (tname str) tps tpset amap seen smap acc)
+  (xae-t15-parse-trait-methods-ex ms tname tps tpset (map) amap seen smap nil acc))
 
 ;; Registers each associated type of a trait in `smap` under `__trait_at:<name>`.
 (def- xae-t15-reg-assocs (assocs (tname str) (ar i64) smap)
