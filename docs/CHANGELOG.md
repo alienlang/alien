@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed an AlienDB [two-phase commit](db.md#multi-process-distributed-alnr-cluster-dbacr_dist_alnr) bug that could
+  commit half of an abandoned transfer. When the primary shard's write-ahead log was full, it refused an abort with
+  the same status as "already committed", and the online reaper then committed the other shard's half. The refusal is
+  now an I/O error, so the transfer stays in doubt until the primary can write again.
+
 - Fixed races in the [multicore runtime](concurrency-guide.md):
   - Actors: a detached `--lib` thread or failed `spawn` answers every monitor. Monitor nodes become
     the `down` messages, so delivery allocates nothing.

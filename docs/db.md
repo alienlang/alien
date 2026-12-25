@@ -508,7 +508,7 @@ Every shard replica is an independent OS process (the same binary started with `
 - **Last-agent 2PC**: `COMMIT_LA` certifies, applies and records the decision at the primary participant in one durable transaction; delta writes need no read round, and abort tombstones fence a late `PREPARE` or `COMMIT_LA` against recovery and the reaper.
 - **Online moves and rejoin**:
   - `da/dist-alnr-move-paged` copies a range in 256 KiB cursor pages with dirty-key tracking and delta sync, verified by `(rows, KV sum)` checksums.
-  - `da/dist-alnr-rejoin` pins a primary snapshot, installs it on a restarted follower, and replays the WAL tail (`da/dist-alnr-wait-followers` awaits attach); `da/dist-alnr-reap-online` resolves aged in-doubt prepares under live 2PC traffic.
+  - `da/dist-alnr-rejoin` pins a primary snapshot, installs it on a restarted follower, and replays the WAL tail (`da/dist-alnr-wait-followers` awaits attach); `da/dist-alnr-reap-online` resolves aged in-doubt prepares under live 2PC traffic. A primary whose WAL is full refuses writes with status 4, so its prepares stay in doubt until it can write again.
 - **Keep-alive mTLS pool ([`db.acr_alnr_client`](../lib/db/acr_alnr_client.aln))**:
   - `alnr-pool-open` with `alnr-pool-mtls-cfg` holds one TLS 1.3 session per slot (pinned Ed25519 key, PSK proof once per connection) for `alnr-pool-call` and `alnr-pool-pipeline`; `alnr-mtls-srv-start` is the matching keep-alive server adapter.
   - Requests that provably did not execute reconnect automatically; uncertain outcomes are reported without blind retry (20 connect/`PING`/close cycles verified with zero descriptor growth).

@@ -82,11 +82,10 @@
       (dtx-fenced-guard ddb msg)
       (dtx-err ddb (if (fx< (len msg) 0) (dbt/DbErrIo msg) (dbt/DbErrUncertainWrite msg)) msg)))
 
-  ;; Shared non-acyclic DiskTxnErr constructor for DbErrRange (hides concrete variant witness).
-  (def- (dtx-range-err a) ((ddb DiskDb) (msg str)) -> (DiskTxnOut a)
-    (if (fx< (len msg) 0)
-      (dtx-range-err ddb msg)
-      (dtx-err ddb (if (fx< (len msg) 0) (dbt/DbErrIo msg) (dbt/DbErrRange msg)) msg)))
+  ;; Non-fencing refusal, nothing written: DbErrIo when the WAL is full, else DbErrRange.
+  (def- (dtx-refuse a) ((ddb DiskDb) (msg str) (full bool)) -> (DiskTxnOut a)
+    (if (fx< (len msg) 0) (dtx-refuse ddb msg full)
+      (dtx-err ddb (if full (dbt/DbErrIo msg) (dbt/DbErrRange msg)) msg)))
 
   ;; Shared non-acyclic DiskDb updater consolidating all 12-field make-diskdb sites into one copy.
   (def- ddb-upd ((ddb DiskDb) (eng st/DbEngine) (ep i64) (wb i64) (wfd i64) (aend i64) (cerr str)) -> DiskDb
@@ -571,7 +570,7 @@
       (cond
         ((or (fx< wfd 0) (fx<= total 0)) (wal-commit-single ddb eng1 t (list (st/TxnPut tid pk row)) t))
         ((fx> (fx+ (diskdb-wal-bytes ddb) total) (wal/WAL-HARD-CEILING))
-         (dtx-range-err ddb "WAL size exceeds hard ceiling; checkpoint required"))
+         (dtx-refuse ddb "WAL size exceeds hard ceiling; checkpoint required" t))
         (t
          (let* ((foff (diskdb-wal-bytes ddb)) (lsn (st/dbsnap-lsn pub)) (txid (st/dbsnap-tx-id pub))
                 (tbl (diskdb-crc-tbl ddb))
@@ -608,7 +607,7 @@
          (let ((blen (len fbs)))
            (cond
              ((fx> (fx+ foff blen) (wal/WAL-HARD-CEILING))
-              (dtx-range-err ddb "WAL size exceeds hard ceiling; checkpoint required"))
+              (dtx-refuse ddb "WAL size exceeds hard ceiling; checkpoint required" t))
              ((or (not use-fd) (fx< wfd 0)) (wal-commit-append-fbs ddb eng1 ret fbs))
              (t
               (let ((rc (fd-pwrite wfd fbs foff)))
@@ -746,7 +745,7 @@
          (let ((frames (car pr)) (tot (cdr pr)))
            (cond
              ((fx> (fx+ (diskdb-wal-bytes ddb) tot) (wal/WAL-HARD-CEILING))
-              (dtx-range-err ddb "WAL size exceeds hard ceiling; checkpoint required"))
+              (dtx-refuse ddb "WAL size exceeds hard ceiling; checkpoint required" t))
              ((tier2-p (diskdb-mode ddb))
               (dtx-err (fenced-ddb ddb)
                        (if (fx< (len (diskdb-dir ddb)) 0) (dbt/DbErrRange "") (dbt/DbErrIo "Tier 2 requires open WAL fd"))
@@ -770,8 +769,9 @@
                        (batch-encode-str-arena (diskdb-crc-tbl ddb) recs nil 0 (diskdb-wal-bytes ddb) wfd sync-p))))
             (cond
               ((fx>= rc 0) (finish-wal-commit ddb eng (reverse acc) rc))
-              ((fx= rc -3) (dtx-range-err ddb "WAL size exceeds hard ceiling; checkpoint required"))
-              ((fx= rc -1) (dtx-range-err ddb "batch wal encode failed"))
+              ((fx= rc -3)
+               (dtx-refuse ddb "WAL size exceeds hard ceiling; checkpoint required" t))
+              ((fx= rc -1) (dtx-refuse ddb "batch wal encode failed" nil))
               (t (dtx-fence-err ddb "batch fd-write-append or fdatasync failed"))))))
       (let* ((lsn (fx+ (st/dbsnap-lsn snap) 1)) (txid (fx+ (st/dbsnap-tx-id snap) 1)))
         (match (st/db-exec-txn eng (car bs))
@@ -829,7 +829,7 @@
          (cond
            ((fx< wal-fd 0) (dtx-err ddb (if (fx< (len (diskdb-dir ddb)) 0) (dbt/DbErrRange "") (dbt/DbErrIo "no open WAL fd for uring batch")) "i"))
            ((fx> (fx+ (diskdb-wal-bytes ddb) tot) (wal/WAL-HARD-CEILING))
-            (dtx-range-err ddb "WAL size exceeds hard ceiling; checkpoint required"))
+            (dtx-refuse ddb "WAL size exceeds hard ceiling; checkpoint required" nil))
            (t (disk-db-exec-batch-uring-loop ddb frames wal-fd do-sync (diskdb-wal-bytes ddb) 0)))))))
 
   ;; Build sequential offsets for batch write starting at base-off.

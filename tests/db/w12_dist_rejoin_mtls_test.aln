@@ -2,7 +2,9 @@
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w12_dist_rejoin_mtls_test.aln --run main
 ;;; Phases: (1) cursor-paginated online split + merge of > 2 MiB under concurrent writers, (2) double failover with
-;;; automatic follower rejoin (rf 3 -> 2 -> 3 -> 2), (3) online 2PC reaper under live 2PC traffic, (4) group-commit
+;;; automatic follower rejoin (rf 3 -> 2 -> 3 -> 2), (3) online 2PC reaper under live 2PC
+;;; traffic, plus its deterministic commit-vs-abort interleavings, a COMMIT_LA-vs-reaper race
+;;; and a full primary WAL, (4) group-commit
 ;;; crash recovery of a shard under 16 concurrent writers, (5) keep-alive mTLS ALNR client pool (bad keys rejected,
 ;;; no descriptor leak across connect/close cycles, reconnect after a server restart). Every shard is a separate
 ;;; OS process of this binary under one mktemp -d root; the root and every process are removed on exit (graceful
@@ -13,6 +15,7 @@
 (import db.types :as dbt)
 (import db.store :as st)
 (import db.storage :as disk)
+(import db.wal :as wal)
 (import db.acr_alnr_srv :as rpc)
 (import db.acr_alnr_client :as cli)
 (import db.acr_dist_alnr :as da)
@@ -49,7 +52,10 @@
 ;; Messages from client actors: acknowledged / uncertain (key . value) writes, bank outcomes, failures.
 (data CMsg
   (CPuts (docs bool) (acked (list (pair i64 i64))) (unsure (list (pair i64 i64))))
-  (CBank (commits (list (tuple i64 i64 i64))) (doubts (list (pair i64 i64))) (recovered i64) (aborts i64))
+  (CBank (commits (list (tuple i64 i64 i64))) (doubts (list (pair i64 i64)))
+    (recovered i64) (aborts i64) (slow i64))
+  (CLa (status i64))
+  (CLane (outs (list (pair i64 i64))))
   (CReap (committed i64) (aborted i64))
   (CInject (txns i64))
   (CFail (why str)))
@@ -267,24 +273,45 @@
 ;; Spare account j < 16 (4 per group, never touched by the bank).
 (def- spare ((j i64)) -> i64 (acct (fx+ (fx* 16 (fx/ j 4)) (fx+ 12 (fxmod j 4)))))
 
-;; Bank loop over bank accounts 0..n-1: delta transfers, classifying commits, in-doubt and recovery aborts.
-(def- bank-loop ((s da/DanSess) (x i64) (left i64) (n i64) (cs (list (tuple i64 i64 i64))) (ds (list (pair i64 i64))) (rec i64) (ab i64))
-    -> (tuple (list (tuple i64 i64 i64)) (list (pair i64 i64)) i64 i64) (!io !actors)
-  (if (fx= left 0) (let ((_ (da/dist-alnr-close s))) (vec cs ds rec ab))
-    (let* ((x1 (rng x)) (x2 (rng x1)) (a (bacct (fxmod x1 n))) (b0 (bacct (fxmod x2 n))) (b (if (fx= a b0) (bacct (fxmod (fx+ (fxmod x2 n) 1) n)) b0))
-           (amt (fx+ 1 (fxmod (fx/ x2 7) 40))) (r (da/dist-alnr-transfer s a b amt)))
+;; Age in milliseconds from which the online reaper may resolve a prepare.
+(def- REAP-MS () -> i64 300)
+
+;; Bank loop over bank accounts 0..n-1: delta transfers, classifying commits, in-doubt and
+;; aborts. A prepare is never older than its transfer, so rec counts recovery aborts of
+;; transfers that took less than REAP-MS (always a violation) and slow the transfers that took
+;; longer, which the reaper may resolve on a stalled host.
+(def- bank-loop ((s da/DanSess) (x i64) (left i64) (n i64) (cs (list (tuple i64 i64 i64)))
+                 (ds (list (pair i64 i64))) (rec i64) (ab i64) (slow i64))
+    -> (tuple (list (tuple i64 i64 i64)) (list (pair i64 i64)) i64 i64 i64) (!io !actors)
+  (if (fx= left 0) (let ((_ (da/dist-alnr-close s))) (vec cs ds rec ab slow))
+    (let* ((x1 (rng x)) (x2 (rng x1)) (a (bacct (fxmod x1 n))) (b0 (bacct (fxmod x2 n)))
+           (b (if (fx= a b0) (bacct (fxmod (fx+ (fxmod x2 n) 1) n)) b0))
+           (amt (fx+ 1 (fxmod (fx/ x2 7) 40))) (t0 (net/acr-monotonic-ns))
+           (r (da/dist-alnr-transfer s a b amt))
+           (late (fx>= (fx- (net/acr-monotonic-ns) t0) (fx* (REAP-MS) 1000000)))
+           (sl (if late (fx+ slow 1) slow))
+           (s1 (car r)) (k (fx- left 1)))
       (match (cdr r)
-        ((da/TxCommitted _) (bank-loop (car r) x2 (fx- left 1) n (cons (vec a b amt) cs) ds rec ab))
-        ((da/TxInDoubt txid prim) (bank-loop (car r) x2 (fx- left 1) n cs (cons (cons txid prim) ds) rec ab))
-        ((da/TxAborted _ why) (bank-loop (car r) x2 (fx- left 1) n cs ds (if (equal why "aborted by recovery") (fx+ rec 1) rec) (fx+ ab 1)))))))
+        ((da/TxCommitted _) (bank-loop s1 x2 k n (cons (vec a b amt) cs) ds rec ab sl))
+        ((da/TxInDoubt txid prim)
+         (bank-loop s1 x2 k n cs (cons (cons txid prim) ds) rec ab sl))
+        ((da/TxAborted _ why)
+         (bank-loop s1 x2 k n cs ds
+           (if (and (not late) (equal why "aborted by recovery")) (fx+ rec 1) rec)
+           (fx+ ab 1) sl))))))
 
 ;; Spawn c bank clients of m transfers each.
 (def- spawn-bank ((seeds (list i64)) (i i64) (c i64) (m i64) (n i64)) -> bool (!io !actors !try)
   (if (fx= i c) t
     (let ((_ (spawn (lambda ((sd (list i64)) (id i64) (mm i64) (nn i64) (par (pid CMsg))) -> i64
-                      (match (res/from-try (xa-try (lambda () -> (tuple (list (tuple i64 i64 i64)) (list (pair i64 i64)) i64 i64)
-                                                     (bank-loop (da/dist-alnr-session sd nil id) (fx+ 17 (fx* id 7919)) mm nn nil nil 0 0))))
-                        ((res/Ok v) (let ((_ (send par (CBank (at v 0) (at v 1) (at v 2) (at v 3))))) 0))
+                      (match (res/from-try
+                               (xa-try (lambda () -> (tuple (list (tuple i64 i64 i64))
+                                                       (list (pair i64 i64)) i64 i64 i64)
+                                         (bank-loop (da/dist-alnr-session sd nil id)
+                                           (fx+ 17 (fx* id 7919)) mm nn nil nil 0 0 0))))
+                        ((res/Ok v)
+                         (let* ((b (CBank (at v 0) (at v 1) (at v 2) (at v 3) (at v 4)))
+                                (_ (send par b))) 0))
                         ((res/Err e) (let ((_ (send par (CFail e)))) 1))))
                (list seeds (fx+ 1400 i) m n (self)))))
       (spawn-bank seeds (fx+ i 1) c m n))))
@@ -314,10 +341,10 @@
   (if (fx= j n) (let ((_ (da/dist-alnr-close s))) got)
     (let* ((r (abandon s j)) (_ (nap 40))) (inject (car r) (fx+ j 1) n (fx+ got (cdr r))))))
 
-;; Reaper loop: dist-alnr-reap-online with a 300 ms age threshold every 100 ms, n rounds.
+;; Reaper loop: dist-alnr-reap-online with the REAP-MS age threshold every 100 ms, n rounds.
 (def- reap-loop ((s da/DanSess) (n i64) (acc (pair i64 i64))) -> (pair i64 i64) (!io !actors)
   (if (fx= n 0) (let ((_ (da/dist-alnr-close s))) acc)
-    (let* ((r (da/dist-alnr-reap-online s 300)) (_ (nap 100)))
+    (let* ((r (da/dist-alnr-reap-online s (REAP-MS))) (_ (nap 100)))
       (reap-loop (car r) (fx- n 1) (cons (fx+ (car acc) (car (cdr r))) (fx+ (cdr acc) (cdr (cdr r))))))))
 
 ;; Expected balances after applying committed transfers to accounts of 1000.
@@ -331,14 +358,20 @@
     (let* ((g (da/dist-alnr-get s (acct i))) (v (cdr g)))
       (and (not (null v)) (fx= (car v) (get-or m (acct i) 1000)) (balances-ok (car g) m (fx+ i 1) n)))))
 
-;; Collect n client reports of any kind into (commits, doubts, recovery aborts, aborts, reaped, injected).
-(def- join-all ((n i64) (cs (list (tuple i64 i64 i64))) (ds (list (pair i64 i64))) (rec i64) (ab i64) (rp (pair i64 i64)) (inj i64))
-    -> (tuple (list (tuple i64 i64 i64)) (list (pair i64 i64)) i64 i64 (pair i64 i64) i64) (!actors !io)
-  (if (fx= n 0) (vec cs ds rec ab rp inj)
+;; Collect n client reports of any kind into (commits, doubts, recovery aborts, aborts, reaped,
+;; injected, slow).
+(def- join-all ((n i64) (cs (list (tuple i64 i64 i64))) (ds (list (pair i64 i64))) (rec i64)
+                (ab i64) (rp (pair i64 i64)) (inj i64) (slow i64))
+    -> (tuple (list (tuple i64 i64 i64)) (list (pair i64 i64)) i64 i64 (pair i64 i64) i64 i64)
+       (!actors !io)
+  (if (fx= n 0) (vec cs ds rec ab rp inj slow)
     (recv-match
-      ((CBank c d r a) (join-all (fx- n 1) (append c cs) (append d ds) (fx+ rec r) (fx+ ab a) rp inj))
-      ((CReap c a) (join-all (fx- n 1) cs ds rec ab (cons (fx+ (car rp) c) (fx+ (cdr rp) a)) inj))
-      ((CInject k) (join-all (fx- n 1) cs ds rec ab rp (fx+ inj k)))
+      ((CBank c d r a sl)
+       (join-all (fx- n 1) (append c cs) (append d ds) (fx+ rec r) (fx+ ab a) rp inj
+         (fx+ slow sl)))
+      ((CReap c a)
+       (join-all (fx- n 1) cs ds rec ab (cons (fx+ (car rp) c) (fx+ (cdr rp) a)) inj slow))
+      ((CInject k) (join-all (fx- n 1) cs ds rec ab rp (fx+ inj k) slow))
       ((CFail why) (error (cat "client failed: " why)))
       ((:after 240000) (error "reaper phase join timed out")))))
 
@@ -346,25 +379,57 @@
 (def- settle ((s da/DanSess) (ds (list (pair i64 i64)))) -> i64 !io
   (if (null ds) 0 (let ((st (da/dist-alnr-txstatus s (car (car ds)) (cdr (car ds))))) (fx+ (if (fx= (cdr st) 0) 1 0) (settle (car st) (cdr ds))))))
 
-;; Phase 3: six live 2PC bank clients plus an injector of abandoned prepares, while the online reaper resolves
-;; every prepare older than 300 ms; live transfers must never be aborted by it.
+;; TXSTATUS of txid at group gid: 0 committed, 1 prepared, 2 undecided or aborted.
+(def- st-at ((s da/DanSess) (txid i64) (gid i64)) -> i64 !io
+  (cdr (da/dist-alnr-txstatus s txid gid)))
+
+;; True when the status of txid is st at groups 0 and 1.
+(def- both-st ((s da/DanSess) (txid i64) (st i64)) -> bool !io
+  (and (fx= (st-at s txid 0) st) (fx= (st-at s txid 1) st)))
+
+;; (committed . aborted) counts of one online reaper pass with age threshold ms.
+(def- reap-aged ((s da/DanSess) (ms i64)) -> (pair i64 i64) !io
+  (cdr (da/dist-alnr-reap-online s ms)))
+
+;; True when no abandoned prepare j..n-1 is committed or still staged at its primary or
+;; secondary participant.
+(def- none-committed ((s da/DanSess) (j i64) (n i64)) -> bool !io
+  (or (fx= j n)
+      (let* ((txid (fx+ 990000 j)) (ga (da/dist-alnr-shard-of s (spare (fxmod j 8))))
+             (gb (da/dist-alnr-shard-of s (spare (fx+ 8 (fxmod j 8))))))
+        (and (fx= (st-at s txid ga) 2) (fx= (st-at s txid gb) 2)
+             (none-committed s (fx+ j 1) n)))))
+
+;; Phase 3: six live 2PC bank clients plus an injector of abandoned prepares, while the online
+;; reaper resolves every prepare older than REAP-MS. Its counts also cover live transfers whose
+;; participants stalled that long (a decided one is finished as a commit), so abandoned
+;; prepares are judged by their own durable status.
 (def- reaper-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/p") 4 0 1 0 nil 1048575)))
-         (seeds (da/dancluster-seeds cl)) (s (seed (da/dist-alnr-session seeds nil 1501) 0 64)) (_c (da/dist-alnr-close s))
-         (_b (spawn-bank seeds 0 6 250 48))
-         (_i (spawn (lambda ((sd (list i64)) (par (pid CMsg))) -> i64 (let ((_ (send par (CInject (inject (da/dist-alnr-session sd nil 1502) 0 24 0))))) 0))
+         (seeds (da/dancluster-seeds cl)) (s (seed (da/dist-alnr-session seeds nil 1501) 0 64))
+         (_c (da/dist-alnr-close s)) (_b (spawn-bank seeds 0 6 250 48))
+         (_i (spawn (lambda ((sd (list i64)) (par (pid CMsg))) -> i64
+                      (let* ((n (inject (da/dist-alnr-session sd nil 1502) 0 24 0))
+                             (_ (send par (CInject n)))) 0))
                (list seeds (self))))
          (_r (spawn (lambda ((sd (list i64)) (par (pid CMsg))) -> i64
-                      (let* ((v (reap-loop (da/dist-alnr-session sd nil 1503) 20 (cons 0 0))) (_ (send par (CReap (car v) (cdr v))))) 0))
+                      (let* ((v (reap-loop (da/dist-alnr-session sd nil 1503) 20 (cons 0 0)))
+                             (_ (send par (CReap (car v) (cdr v))))) 0))
                (list seeds (self))))
-         (o (join-all 8 nil nil 0 0 (cons 0 0) 0)) (_n (nap 400))
-         (s2 (da/dist-alnr-session seeds nil 1504)) (fin (da/dist-alnr-reap-online s2 300))
+         (o (join-all 8 nil nil 0 0 (cons 0 0) 0 0)) (_n (nap 400))
+         (s2 (da/dist-alnr-session seeds nil 1504))
+         (fin (da/dist-alnr-reap-online s2 (REAP-MS)))
          (reaped (cons (fx+ (car (at o 4)) (car (cdr fin))) (fx+ (cdr (at o 4)) (cdr (cdr fin)))))
-         (_p (print (cat "  reaper: " (str (at o 5)) " abandoned participant prepares injected; online reaped (commit . abort) " (str (at o 4))
-                     ", final pass " (str (cdr fin)) "; bank commits " (str (len (at o 0))) ", aborts " (str (at o 3)))))
-         (_l (check "online reaper never aborted a live 2PC transfer (0 'aborted by recovery')" (fx= (at o 2) 0)))
+         (_p (print (cat "  reaper: " (str (at o 5)) " abandoned participant prepares "
+                     "injected; online reaped (commit . abort) " (str (at o 4)) ", final pass "
+                     (str (cdr fin)) "; bank commits " (str (len (at o 0))) ", aborts "
+                     (str (at o 3)) ", slow " (str (at o 6)))))
+         (_l (check "online reaper never aborted a live 2PC transfer below its age threshold"
+               (fx= (at o 2) 0)))
          (_k (check "abandoned prepares were reaped as aborts only (none committed, at most one resolution per participant)"
-               (and (fx> (at o 5) 0) (fx= (car reaped) 0) (fx> (cdr reaped) 0) (fx<= (cdr reaped) (at o 5)))))
+               (and (fx> (at o 5) 0) (none-committed (car fin) 0 24) (fx> (cdr reaped) 0)
+                    (fx<= (cdr reaped) (fx+ (at o 5) (at o 6)))
+                    (fx<= (car reaped) (fx+ (len (at o 0)) (len (at o 1)))))))
          (_z (check "zero in-doubt intents left after reaping" (fx= (da/dist-alnr-in-doubt (car fin)) 0)))
          (_d (check "live transfers left no unresolved doubt" (fx= (settle (car fin) (at o 1)) 0)))
          (_m (check "exact per-account balances of live transfers; abandoned accounts untouched"
@@ -373,6 +438,216 @@
          (_s (check "global balance conserved under concurrent reaping" (equal (cdr agg) (cons 64000 64))))
          (_x (da/dist-alnr-close (car agg))))
     (check "reaper cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 4))))
+
+;; ---------------------------------------------------------------------------
+;; 3b. Deterministic Reaper Interleavings, COMMIT_LA Race & Full Primary WAL
+;; ---------------------------------------------------------------------------
+
+;; Status of a raw COMMIT_LA adding d to account key k for txid at port, whose group is the
+;; primary participant 0.
+(def- la-raw ((port i64) (txid i64) (k i64) (d i64)) -> i64 !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) -1
+      (let* ((ws (cat (bytes-u32 1) (dn/dan-i61 k) (dn/dan-i61 -1) (dn/dan-i61 d)))
+             (r (rpc/alnr-client-call fd 37 1 (cat (dn/dan-i61 txid) (dn/dan-i61 0) ws)))
+             (_ (net/acr-tcp-close fd)))
+        (if (or (null r) (fx= (len r) 0)) -1 (byte r 0))))))
+
+;; Status of a raw PREPARE adding d to account key k for txid on group gid (primary participant
+;; 0).
+(def- prep-raw ((s da/DanSess) (gid i64) (txid i64) (k i64) (d i64)) -> i64 !io
+  (cdr (da/dist-alnr-prepare-raw s gid txid 0 (list (vec k -1 d)))))
+
+;; Port of the only replica of group gid.
+(def- port-of ((cl da/DanCluster) (gid i64)) -> i64
+  (da/danproc-port (must-proc (da/dist-alnr-proc cl gid 0))))
+
+;; Value of account i (-1 when unavailable).
+(def- bal ((s da/DanSess) (i i64)) -> i64 (!io !actors)
+  (let ((g (cdr (da/dist-alnr-get s (acct i))))) (if (null g) -1 (car g))))
+
+;; Fixed interleavings on group 0 (primary participant) and group 1: 880001 is decided but its
+;; secondary COMMIT lags, 880002 is abandoned after both prepares, 880003 stalls between its
+;; PREPARE and its COMMIT_LA.
+(def- decide-cases ((cl da/DanCluster) (s da/DanSess)) -> bool (!io !actors)
+  (let* ((p0 (port-of cl 0))
+         (st (list (prep-raw s 1 880001 (acct 40) 5) (la-raw p0 880001 (acct 0) -5)
+               (prep-raw s 0 880002 (acct 1) -7) (prep-raw s 1 880002 (acct 41) 7)
+               (prep-raw s 1 880003 (acct 42) 9)))
+         (_a (check "2PC interleavings staged" (equal st (list 0 0 0 0 0))))
+         (y (reap-aged s 600000))
+         (_y (check "prepares younger than the threshold are never resolved"
+               (and (equal y (cons 0 0)) (fx= (da/dist-alnr-in-doubt s) 4))))
+         (_n (nap (fx+ (REAP-MS) 50))) (r (reap-aged s (REAP-MS)))
+         (_r (check (cat "aged reaping finishes the one decided transfer and aborts the rest "
+                      "(commit . abort) " (str r))
+               (equal r (cons 1 3))))
+         (_t (check "only the decided transfer is committed, at both participants"
+               (and (both-st s 880001 0) (both-st s 880002 2) (both-st s 880003 2))))
+         (late (list (cdr (da/dist-alnr-commit-raw s 1 880001))
+                 (cdr (da/dist-alnr-commit-raw s 0 880002))
+                 (cdr (da/dist-alnr-commit-raw s 1 880002))
+                 (la-raw p0 880002 (acct 1) -7) (la-raw p0 880003 (acct 3) -9)
+                 (prep-raw s 0 880002 (acct 1) -7) (prep-raw s 1 880003 (acct 42) 9)))
+         (_l (check (cat "late COMMIT, COMMIT_LA and PREPARE frames cannot revive "
+                      "an aborted txid " (str late))
+               (equal late (list 0 1 1 1 1 3 0))))
+         (_2 (check "a PREPARE re-staged after its abort is aborted again"
+               (and (equal (reap-aged s 0) (cons 0 1)) (both-st s 880003 2)))))
+    (check "exact balances after the fixed interleavings"
+      (balances-ok s (put (put (map) (acct 0) 995) (acct 40) 1005) 0 64))))
+
+;; One lane of the race: per round, prepare a credit on group 1, then let COMMIT_LA of the
+;; debit on group 0 race an age-0 reaper (every fourth round runs one side first). Returns
+;; (txid . COMMIT_LA status), newest first.
+(def- race-loop ((s da/DanSess) (p0 i64) (lane i64) (i i64) (n i64)
+                 (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64)) (!io !actors)
+  (if (fx= i n) (let ((_ (da/dist-alnr-close s))) acc)
+    (let* ((txid (fx+ 890000 (fx+ (fx* lane 1000) i))) (m (fxmod i 4)) (ka (acct (fx+ 8 lane)))
+           (_p (check-quiet "race prepare" (fx= (prep-raw s 1 txid (acct (fx+ 48 lane)) 1) 0)))
+           (_f (if (fx= m 1) (reap-aged s 0) (cons 0 0)))
+           (_l (spawn (lambda ((p i64) (x i64) (k i64) (par (pid CMsg))) -> i64
+                        (let ((_ (send par (CLa (la-raw p x k -1))))) 0))
+                 (list p0 txid ka (self))))
+           (_w (if (fx= m 0) (nap 5) t))
+           (_r (reap-aged s 0))
+           (st (recv-match ((CLa v) v) ((:after 60000) -1))))
+      (race-loop s p0 lane (fx+ i 1) n (cons (cons txid st) acc)))))
+
+;; Abort on a failed assertion without printing a pass line.
+(def- check-quiet ((label str) (ok bool)) -> bool (if ok t (error (cat "[FAIL] " label))))
+
+;; Spawn lanes i..n-1 of m race rounds each.
+(def- spawn-lanes ((seeds (list i64)) (p0 i64) (i i64) (n i64) (m i64)) -> bool
+    (!io !actors !try)
+  (if (fx= i n) t
+    (let ((_ (spawn (lambda ((sd (list i64)) (p i64) (ln i64) (k i64) (par (pid CMsg))) -> i64
+                      (match (res/from-try
+                               (xa-try (lambda () -> (list (pair i64 i64))
+                                         (race-loop (da/dist-alnr-session sd nil (fx+ 1520 ln))
+                                           p ln 0 k nil))))
+                        ((res/Ok v) (let ((_ (send par (CLane v)))) 0))
+                        ((res/Err e) (let ((_ (send par (CFail e)))) 1))))
+               (list seeds p0 i m (self)))))
+      (spawn-lanes seeds p0 (fx+ i 1) n m))))
+
+;; Join n lanes into one outcome list.
+(def- join-lanes ((n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) (!actors !io)
+  (if (fx= n 0) acc
+    (recv-match ((CLane v) (join-lanes (fx- n 1) (append v acc)))
+      ((CFail why) (error (cat "race lane failed: " why)))
+      ((:after 240000) (error "race join timed out")))))
+
+;; Number of outcomes with COMMIT_LA status st.
+(def- count-st ((xs (list (pair i64 i64))) (st i64) (n i64)) -> i64
+  (if (null xs) n (count-st (cdr xs) st (if (fx= (cdr (car xs)) st) (fx+ n 1) n))))
+
+;; True when every outcome is atomic: COMMIT_LA 0 is committed and 1 (aborted by recovery)
+;; undecided at both groups.
+(def- atomic-p ((s da/DanSess) (xs (list (pair i64 i64)))) -> bool !io
+  (or (null xs)
+      (let ((st (cdr (car xs))))
+        (and (or (fx= st 0) (fx= st 1)) (both-st s (car (car xs)) (fx* 2 st))
+             (atomic-p s (cdr xs))))))
+
+;; Sum of the balances of accounts i..n-1.
+(def- bal-sum ((s da/DanSess) (i i64) (n i64) (acc i64)) -> i64 (!io !actors)
+  (if (fx= i n) acc (bal-sum s (fx+ i 1) n (fx+ acc (bal s i)))))
+
+;; Phase 3b: fixed interleavings, then 6 lanes x 40 rounds of COMMIT_LA racing concurrent age-0
+;; reapers.
+(def- decide-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/d") 2 0 1 0 nil 1048575)))
+         (seeds (da/dancluster-seeds cl))
+         (s (seed (da/dist-alnr-session seeds nil 1505) 0 64)) (_d (decide-cases cl s))
+         (_l (spawn-lanes seeds (port-of cl 0) 0 6 40)) (xs (join-lanes 6 nil))
+         (_f (reap-aged s 0))
+         (n0 (count-st xs 0 0)) (n1 (count-st xs 1 0))
+         (_a (check (cat "every COMMIT_LA raced by the reaper is atomic (" (str n0)
+                      " committed, " (str n1) " aborted)")
+               (and (fx= (len xs) 240) (fx>= n1 60) (atomic-p s xs)
+                    (fx= (da/dist-alnr-in-doubt s) 0))))
+         (_b (check "raced debits and credits match the committed count exactly"
+               (and (fx= (bal-sum s 8 14 0) (fx- 6000 n0))
+                    (fx= (bal-sum s 48 54 0) (fx+ 6000 n0)))))
+         (_x (da/dist-alnr-close s)))
+    (check "interleaving cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2))))
+
+;; s repeated up to n bytes.
+(def- fill-text ((s str) (n i64)) -> str
+  (let ((k (len s)))
+    (if (fx>= k n) (sub s 0 n)
+      (fill-text (cat s (if (fx> (fx+ k k) n) (sub s 0 (fx- n k)) s)) n))))
+
+;; Commit one document of n text bytes at key k directly into a stopped node's database.
+(def- fill-doc ((d disk/DiskDb) (k i64) (n i64)) -> disk/DiskDb (!fs !try)
+  (let* ((txt (dbt/DbText (fill-text "a" n)))
+         (row (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbBytes "") txt))))
+    (car (db-ok (disk/disk-db-exec-txn d
+                  (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                    (match (st/db-txn-put tx 3 row)
+                      ((res/Ok x) (res/Ok (cons x t))) ((res/Err e) (res/Err e)))))))))
+
+;; Bytes left before the hard ceiling of d's WAL.
+(def- wal-left ((d disk/DiskDb)) -> i64 (fx- (wal/WAL-HARD-CEILING) (disk/diskdb-wal-bytes d)))
+
+;; Commit 2 MB documents at keys k.. while more than 4 MB of WAL is left, then one that leaves
+;; 8 bytes (over is the WAL overhead of one document commit).
+(def- fill-docs ((d disk/DiskDb) (k i64) (over i64)) -> disk/DiskDb (!fs !try)
+  (if (fx> (wal-left d) 4000000) (fill-docs (fill-doc d k 2000000) (fx+ k 1) over)
+    (fill-doc d k (fx- (wal-left d) (fx+ over 8)))))
+
+;; Fill the WAL of a stopped node to 8 bytes below its hard ceiling. The documents exceed the
+;; 64 MiB checkpoint cap, so the node cannot checkpoint its way out; returns the free bytes.
+(def- fill-wal ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((d0 (db-ok (disk/disk-db-open-mode dir 0 0 (disk/DurableWalBuffered))))
+         (d1 (fill-doc d0 3000 1000))
+         (d2 (fill-docs d1 3001 (fx- (fx- (wal-left d0) (wal-left d1)) 1000)))
+         (_ (disk/disk-db-close d2)))
+    (wal-left d2)))
+
+;; Phase 3c: the primary participant has a full WAL and cannot record an abort. Its refusal
+;; must leave the abandoned secondary prepare in doubt (a reaper that reads it as "already
+;; committed" creates money); once the primary can write again the same prepare is aborted.
+(def- full-phase ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/f") 2 0 1 1 nil 1048575)))
+         (s0 (seed (da/dist-alnr-session (da/dancluster-seeds cl) nil 1506) 0 64))
+         (_p (check "abandoned secondary prepare staged"
+               (fx= (prep-raw s0 1 870001 (acct 40) 5) 0)))
+         (_x0 (da/dist-alnr-close s0))
+         (dir (cat base "/f/g0r0")) (old (must-proc (da/dist-alnr-proc cl 0 0)))
+         (k (da/dist-alnr-kill9 cl 0 0))
+         (_c (check "primary directory saved"
+               (fx= (at (sys-exec (list "cp" "-a" dir (cat dir ".ok")) "") 0) 0)))
+         (free (fill-wal dir)) (cl2 (must (da/dist-alnr-restart (car k) old)))
+         (s (da/dist-alnr-session (da/dancluster-seeds cl2) nil 1507))
+         (r (reap-aged s 0))
+         (_r (check (cat "an abandoned prepare stays in doubt while its full primary cannot "
+                      "abort (commit . abort) " (str r))
+               (and (equal r (cons 0 0)) (fx= free 8) (fx= (bal s 40) 1000)
+                    (fx= (st-at s 870001 0) 2) (fx= (st-at s 870001 1) 1))))
+         (_w (check "the full primary refuses writes as uncertain"
+               (fx= (cdr (da/dist-alnr-put s (acct 2) 1000)) 4)))
+         (tr (cdr (da/dist-alnr-transfer s (acct 3) (acct 43) 9)))
+         (_t (check "a transfer whose primary cannot record the decision is in doubt"
+               (match tr ((da/TxInDoubt _ g) (fx= g 0)) (_ nil))))
+         (_i (check "that transfer stays in doubt under the reaper"
+               (and (equal (reap-aged s 0) (cons 0 0)) (fx= (da/dist-alnr-in-doubt s) 2)
+                    (fx= (bal s 43) 1000))))
+         (_x (da/dist-alnr-close s)) (k2 (da/dist-alnr-kill9 cl2 0 0))
+         (_v (check "primary directory restored"
+               (and (fx= (at (sys-exec (list "rm" "-rf" "--" dir) "") 0) 0)
+                    (fx= (at (sys-exec (list "mv" (cat dir ".ok") dir) "") 0) 0))))
+         (cl3 (must (da/dist-alnr-restart (car k2) old)))
+         (s2 (da/dist-alnr-session (da/dancluster-seeds cl3) nil 1508))
+         (r2 (reap-aged s2 0))
+         (_2 (check "once the primary can write, the abandoned prepares abort"
+               (and (equal r2 (cons 0 2)) (both-st s2 870001 2)
+                    (fx= (da/dist-alnr-in-doubt s2) 0))))
+         (_b (check "exact balances after the full-WAL primary" (balances-ok s2 (map) 0 64)))
+         (_x2 (da/dist-alnr-close s2)))
+    (check "full-WAL cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl3) 2))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Group-Commit Crash Recovery
@@ -543,14 +818,15 @@
 
 ;; Run every phase.
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
-  (and (move-phase exe base) (rejoin-phase exe base) (reaper-phase exe base) (crash-phase exe base) (mtls-phase base)))
+  (and (move-phase exe base) (rejoin-phase exe base) (reaper-phase exe base)
+       (decide-phase exe base) (full-phase exe base) (crash-phase exe base) (mtls-phase base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "dalnr-w12-test.XXXXXXXX") "")) ((out str) (at mk 1)))
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2)) (error "mktemp -d failed")
       (let* ((base (sub out 0 (fx- (len out) 1)))
-             (r (res/from-try (xa-try (lambda () -> bool (run-all (sys-readlink "/proc/self/exe") base)))))
+             (r (res/from-try (xa-try (lambda () -> bool (run-all (car (sys-argv)) base)))))
              (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) "")))) (_n (nap 200))
              (left (da/dist-alnr-lingering base)) (rm (sys-exec (list "rm" "-rf" "--" base) "")))
         (match r
