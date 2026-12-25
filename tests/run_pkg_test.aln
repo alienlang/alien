@@ -4341,6 +4341,7 @@
       (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")))
     (sec (list "dw" "dw_suite") '((ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 34 / 34 PASS" all)))
     (sec (list "dw" "dw_core") '((ra run-modes "dw_par_q3 parity & edge --strict-types" "tests/dw/dw_par_q3_test.aln" ("--strict-types") "DW_PAR_Q3_OK ALL_TESTS_PASSED" all)
+      (ra run-modes "dw_q4_lut adversarial stress --strict-types" "tests/dw/dw_q4_lut_stress_test.aln" ("--strict-types") "DW_Q4_LUT_STRESS_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln" strict "DW_R54_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_r54" "tests/dw/dw_r54_regress_test.aln")
       (ra run-modes "dw GPU slab --strict-types --caps none" "tests/dw/dw_gpu_dlpack_slab_test.aln" strict "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED" all)
