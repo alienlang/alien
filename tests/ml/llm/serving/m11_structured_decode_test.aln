@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/serving/m11_structured_decode_test.aln -- Wave 5 stream 16: GPU Constrained Structured Decoding test suite
 ;;;
 ;;; Run on a CUDA host (sm_80+):
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m11_structured_decode_test.aln --run main -- [--require-gpu] [--ckpt-dir DIR]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m11_structured_decode_test.aln --run main -- [--require-gpu] [--ckpt-dir DIR]
 ;;; Sections:
 ;;;   A. Pure-Alien Regex -> DFA & JSON-Schema -> DFA compiler, minimization, token indexing, Jump-Forward, multi-schema packing.
 ;;;   B. GPU GRAMMAR_APPLY_MASK_F32 / _BF16 bit-exact parity (V=128256 vectorized uint4 + V=37 scalar tail + indirect row_map

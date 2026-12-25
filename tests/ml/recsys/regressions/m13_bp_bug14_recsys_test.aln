@@ -2,7 +2,7 @@
 ;;; BUCKETIZE, ROWWISE_ADAGRAD_PARAM).
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug14_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug14_recsys_test.aln --run main
 ;;;
 ;;; Each probe raised an FP exception where no result needs one, killing a host that traps FE_INVALID |
 ;;; FE_OVERFLOW (the FFI library runs inside the caller's process). Every pre-fix driver build fails:

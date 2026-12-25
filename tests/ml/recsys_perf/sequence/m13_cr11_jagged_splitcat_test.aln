@@ -14,7 +14,7 @@
 ;;;     --tool memcheck 0 errors.
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/sequence/m13_cr11_jagged_splitcat_test.aln --bin /tmp/t
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/sequence/m13_cr11_jagged_splitcat_test.aln --bin /tmp/t
 ;;;   /tmp/t --call main
 
 (import ml.runtime :as rt)

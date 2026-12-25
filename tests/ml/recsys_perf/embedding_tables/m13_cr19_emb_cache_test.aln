@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W11: Pure-.aln 100M+ Row Hierarchical CPU-DRAM / GPU-HBM Cached
 ;;; Embedding Table Engine Verification Suite (lib/ml/recsys_emb_cache.aln).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/embedding_tables/m13_cr19_emb_cache_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/embedding_tables/m13_cr19_emb_cache_test.aln
 
 (import ml.recsys_emb_cache :as ec)
 (import ml.cuda_recsys_sparse_emb :as rse)

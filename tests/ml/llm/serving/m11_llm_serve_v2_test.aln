@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/serving/m11_serve_v2_test.aln -- Wave 5 stream 1: serving engine v2 (tiled prefill GEMM + live multi-LoRA)
 ;;;
 ;;; Run on a CUDA host (sm_80+):
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m11_serve_v2_test.aln --run main -- [--require-gpu]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m11_serve_v2_test.aln --run main -- [--require-gpu]
 ;;; A. batch-invariant W4A16 GEMM: the tiled prefill kernels (sv_w4_gemm_tc / _tcf, forced for every M with
 ;;;    SV_W4_MODE tcall) are bit-identical to the decode-path kernels (64-row slices of the W3 kernels) on all 10
 ;;;    Llama-3 8B / 1B projection shapes: every M = 1..512 on the five shapes of width <= 4096, a 23-value M sweep on

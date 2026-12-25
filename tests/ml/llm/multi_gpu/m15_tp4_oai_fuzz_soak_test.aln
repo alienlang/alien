@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m15_tp4_oai_fuzz_soak_test.aln -- Adversarial fuzz, staggered-arrival soak & live multi-row
 ;;; dec-DMA parity for the 4-GPU TP4 OpenAI server (ml.tp4_oai_server) and engines (ml.tp4_awq_engine).
 ;;;

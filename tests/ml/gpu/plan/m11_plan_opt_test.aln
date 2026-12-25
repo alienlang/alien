@@ -1,8 +1,8 @@
 ;;; tests/ml/gpu/plan/m11_plan_opt_test.aln -- CR1-W3 CPU PLAN_RUN arena, GEMM_EPI, POP_QGEMM, LayerNorm, EW_CHAIN tests
 ;;;
 ;;; Run:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/gpu/plan/m11_plan_opt_test.aln --run main
-;;;   ALIEN_M11_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --file tests/ml/gpu/plan/m11_plan_opt_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/gpu --file tests/ml/gpu/plan/m11_plan_opt_test.aln --run main
+;;;   ALIEN_M11_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --lib-dir tests/ml/gpu --file tests/ml/gpu/plan/m11_plan_opt_test.aln --run main
 
 (import str :as s)
 (import sh :as sh)

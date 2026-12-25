@@ -11,7 +11,7 @@
 ;;;           and ERR_PARSE pre-0x03 daemon fallback produces bit-exact results.
 ;;;
 ;;; Run:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug22_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug22_recsys_test.aln --run main
 
 (import ml.ckpt :as ck)
 (import ml.pt_import :as pt)

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; W7 R2 regression test for the Llama-3 TP engine's micro-batched compute / all-reduce overlap (INIT option mb=2,
 ;;; scaled fixture, 4 ranks). Invariants checked on every rank:
 ;;;   1. decode B = 8 (bf16 KV) and B = 6 (fp8 KV, odd halves of 3 rows): an mb=2 engine emits the same tokens on every
@@ -11,7 +11,7 @@
 ;;;   4. mb=2 is refused at B = 2 (halves would take the M = 1 GEMV) and without the whole-step graph (eager mode).
 ;;;   5. no handles or graphs leak; all ranks agree on every token.
 ;;; Compile from the repository root, then run under four GPU locks:
-;;;   build/alien --lib-dir lib --file tests/ml/llm/multi_gpu/m11_llama3_overlap_test.aln --out-elf /path/to/overlap
+;;;   build/alien --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_llama3_overlap_test.aln --out-elf /path/to/overlap
 ;;;   /path/to/overlap --call main
 
 (import str :as s)

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m15_msl_2xh100_sm90a_oss_parity_test.aln -- MSL-14 2x H100 NV18 (sm_90a) Parity & Artifact Gate
 ;;;
 ;;; Certifies the MSL-14 2x H100 NV18 Hopper benchmark and runtime kernels:

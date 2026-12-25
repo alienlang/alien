@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_llama4_maverick_test.aln -- Wave 6: Llama-4 (Maverick) iRoPE attention + sigmoid top-1 MoE certification.
 ;;;
 ;;; Single GPU (skips cleanly without a CUDA device; the reference checks skip when $PYTHON3 lacks numpy, the
@@ -27,7 +27,7 @@
 ;;; Optional live checkpoint: --ckpt-dir DIR (Llama-4-Maverick-17B-128E-Instruct W4A16, TP = 8): rank 0's real-shard
 ;;; repack of an expert and of the shared expert equals the reference dequantization exactly, and the greedy answer to
 ;;; "What is the capital of France?" contains "Paris".
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/models/m11_llama4_maverick_test.aln --out-elf /tmp/m11_l4
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_llama4_maverick_test.aln --out-elf /tmp/m11_l4
 ;;;   PYTHON3=/path/to/python-with-numpy /tmp/m11_l4 --call main -- [--ckpt-dir DIR]
 ;;; Prints M11_LLAMA4_MAVERICK_PASSED (or M11_LLAMA4_MAVERICK_SKIPPED without a CUDA device).
 

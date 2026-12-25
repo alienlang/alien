@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_moe_w4_tc_test.aln -- zero-repack tensor-core W4A16 grouped MoE certification (ext/ml/rt_cuda_moe_w4_tc.h;
 ;;; the tcmoe engine mode of deepseek_r1_tp8 / kimi_k2_1t_tp8).
 ;;;
@@ -18,7 +18,7 @@
 ;;; Eight GPUs (skipped below 8):
 ;;;   TP8      the fixture at TP = 8 with tcmoe (eager prefill, turbo prefill, B = 16 graph decode): 8-rank bit-exact
 ;;;            consensus, prefill traces vs the float64 reference; every rank ends with zero live handles, blobs, graphs.
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/models/m11_moe_w4_tc_test.aln --out-elf /tmp/m11_tcmoe
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_moe_w4_tc_test.aln --out-elf /tmp/m11_tcmoe
 ;;;   /tmp/m11_tcmoe --call main
 ;;; Prints M11_MOE_W4_TC_PASSED (or M11_MOE_W4_TC_SKIPPED without a CUDA device).
 

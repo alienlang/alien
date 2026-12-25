@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m15_8gpu_70b_oss_parity_test.aln -- 8-GPU TP8 BF16 Llama-3 70B Parity Suite
 ;;;
 ;;; Certifies TP8 BF16 Llama-3 70B inference on 8x A100-40GB GPUs:

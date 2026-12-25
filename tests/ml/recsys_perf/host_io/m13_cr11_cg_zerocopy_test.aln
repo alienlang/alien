@@ -31,7 +31,7 @@
 ;;; ALIEN_ML_CR11_FFI_ASAN_LIB + ALIEN_ML_CR11_FFI_ASAN_CC (ASan + UBSan library and the compiler for the
 ;;; matching harness).
 ;;;
-;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/host_io/m13_cr11_cg_zerocopy_test.aln --bin /tmp/t
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/host_io/m13_cr11_cg_zerocopy_test.aln --bin /tmp/t
 ;;; then /tmp/t --call main.
 
 (import ml.runtime :as rt)

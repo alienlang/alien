@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/serving/m11_serve_runtime_test.aln -- Production serving runtime tests (ml.llama3_scheduler)
 ;;;
 ;;; Run on a CUDA host (sm_80+):
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m11_serve_runtime_test.aln --run main -- [--require-gpu]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m11_serve_runtime_test.aln --run main -- [--require-gpu]
 ;;; A. kernels: SV_W4_GEMM bit-identical rows for every M (1..300, 64-row slicing), SV_ATTN ragged paged attention
 ;;;    (bf16 / int8 / fp8 KV, head_dim 64 / 128, 1- and multi-chunk key ranges) vs an f64 host reference plus
 ;;;    batch invariance, SV_SAMPLE top-p distribution (exact probabilities + chi-squared), SV_SPEC_ACCEPT greedy

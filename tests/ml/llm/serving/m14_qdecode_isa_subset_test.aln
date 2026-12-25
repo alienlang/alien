@@ -10,7 +10,7 @@
 ;;; execute, a missing compiler, or a non-x86-64 host print [SKIP].
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/llm/serving/m14_qdecode_isa_subset_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m14_qdecode_isa_subset_test.aln --run main
 
 (import str :as s)
 (import sh :as sh)

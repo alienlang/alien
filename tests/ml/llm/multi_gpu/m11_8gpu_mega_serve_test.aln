@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m11_8gpu_mega_serve_test.aln -- Wave 6: 8-GPU serving certification (skips cleanly on < 8 GPUs).
 ;;;
 ;;; Eight rank processes (one CUDA daemon each, one NCCL group) check:
@@ -14,7 +14,7 @@
 ;;;   every rank ends with zero live handles, blobs and graphs.
 ;;; Optional live checkpoints: --ckpt-70b DIR (Llama-3.3-70B-Instruct, TP = 8: "Paris") and --ckpt-235b DIR
 ;;; (Qwen3-235B-A22B, TP = 8 / EP 2 x TP 4: "Paris").
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/multi_gpu/m11_8gpu_mega_serve_test.aln --out-elf /tmp/m11_8gpu
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_8gpu_mega_serve_test.aln --out-elf /tmp/m11_8gpu
 ;;;   /tmp/m11_8gpu --call main -- [--ckpt-70b DIR] [--ckpt-235b DIR]
 ;;; Prints M11_8GPU_MEGA_SERVE_PASSED (or M11_8GPU_MEGA_SERVE_SKIPPED with "8 CUDA GPUs required").
 

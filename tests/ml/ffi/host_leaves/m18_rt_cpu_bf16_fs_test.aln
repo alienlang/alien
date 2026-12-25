@@ -1,6 +1,6 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; Standalone CPU BF16 C-ABI differentials. Run from the repository root:
-;;; build/alien-run --lib-dir lib tests/ml/ffi/host_leaves/m18_rt_cpu_bf16_fs_test.aln
+;;; build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_rt_cpu_bf16_fs_test.aln
 ;;; Exercise both the standalone object and the portable production wrappers.
 
 (import sh :as sh)

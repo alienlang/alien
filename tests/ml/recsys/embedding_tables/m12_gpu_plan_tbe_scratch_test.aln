@@ -1,11 +1,11 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys
 ;;; Standalone regression: CUDA PLAN_RUN reuses TBE_BWD_ADAGRAD's plan-owned device scratch across runs whose index
 ;;; count L changes. The hash capacity and the row budget min(L, R) set the scratch layout, and the update kernel
 ;;; only re-zeroes the gradient rows it used, so a run with a smaller L found its gradient rows on top of the
 ;;; previous run's hash keys (0xFF... = NaN) and wrote NaN rows into the caller's table. Runs the same plan on the
 ;;; CPU daemon and on mock CUDA (eager: weights are plan input p:0; auto-captured: weights are resident) with
 ;;; L = 64, 4, 64, 2 and requires every updated table and accumulator to match the CPU within 1e-4.
-;;; Run from the repository root: build/alien-run --lib-dir lib tests/ml/recsys/embedding_tables/m12_gpu_plan_tbe_scratch_test.aln [--rt <bin>]
+;;; Run from the repository root: build/alien-run --lib-dir lib --lib-dir tests/ml/recsys tests/ml/recsys/embedding_tables/m12_gpu_plan_tbe_scratch_test.aln [--rt <bin>]
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)

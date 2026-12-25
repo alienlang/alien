@@ -972,7 +972,8 @@
   (let ((ld (rt-lib-dir)))
     (if (null ld) (progn (print "[SKIP] Gate 2c in-process Micro 3: no C compiler for libalien_ml_rt.so") t)
       (let* ((bin (sh/path-join dir "cr14_inproc"))
-             (rb (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "tests/ml/ffi/inproc/m13_cr14_optim_guard_fused_inproc.aln"
+             (rb (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+                                    "--file" "tests/ml/ffi/inproc/m13_cr14_optim_guard_fused_inproc.aln"
                                     "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" ld) ""))
              (_b (check (cat "link in-process driver: " (at rb 1) (at rb 2)) (fx= (at rb 0) 0)))
              (rr (sh/exec-cmd (list "env" (cat "LD_LIBRARY_PATH=" ld ":" (sh/getenv-or "LD_LIBRARY_PATH" "")) "ALIEN_ML_PLAN_CGRAPH=1"

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/serving/m13_serve_gpu_r68_test.aln -- GPU RecSys Serving v3 engine fault isolation (Neon-4 R68).
 ;;;
 ;;;   1. Per-request non-finite isolation: a request whose admissible dense features (3e38, inside the finite f32
@@ -12,7 +12,7 @@
 ;;;      Gate 3 repeats gate 2 over the AF_UNIX transport (ALIEN_ML_SHM=0).
 ;;;
 ;;; Run from the repo root (CPU daemon, no GPU needed):
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m13_serve_gpu_r68_test.aln --run xa-cli-main [-- --rt <alien-ml-rt>]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m13_serve_gpu_r68_test.aln --run xa-cli-main [-- --rt <alien-ml-rt>]
 
 (import str :as strx)
 (import sh :as sh)

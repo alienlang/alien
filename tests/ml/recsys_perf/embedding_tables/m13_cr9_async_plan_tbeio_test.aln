@@ -13,7 +13,7 @@
 ;;; Gate 5 (CUDA): cross-stream STREAM_SET s1/s2 PLAN_RUN (ASYNC) rounds and PLAN_FREE stay exact, and
 ;;;   (fresh session, no STREAM_CREATE) STREAM_SET -1 + SYNC joins unjoined default-stream ASYNC replays.
 ;;; CPU by default; ALIEN_ML_BULK_TEST_BACKEND=cuda for CUDA and ALIEN_ML_SHM=0 for AF_UNIX.
-;;; Run from repo root: build/alien -O2 --lib-dir lib --file tests/ml/recsys_perf/embedding_tables/m13_cr9_async_plan_tbeio_test.aln --run main
+;;; Run from repo root: build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/embedding_tables/m13_cr9_async_plan_tbeio_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.runtime_bulk :as bulk)

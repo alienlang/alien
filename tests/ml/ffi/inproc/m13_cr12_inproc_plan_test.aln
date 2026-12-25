@@ -1,8 +1,8 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; M13 CR12-W4: Zero-RPC in-process compiled plan execution, repeat replay & pinned sync I/O.
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/ffi/inproc/m13_cr12_inproc_plan_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/inproc/m13_cr12_inproc_plan_test.aln
 ;;;
 ;;; Gates:
 ;;;   1. CPU + 5 C build tiers (GCC native without -D_GNU_SOURCE, GCC scalar -mno-avx512f -mno-avx2,

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m15_tp4_serve_ux_preempt_test.aln -- Serving UX, OpenAI stop / max_completion_tokens / multi-part chat,
 ;;; and KV-exhaustion LIFO preemption tests for tools/scripts/alien-ml-serve.aln and ml.tp4_oai_server.
 ;;;

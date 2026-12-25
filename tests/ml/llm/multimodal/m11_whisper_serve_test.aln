@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multimodal/m11_whisper_serve_test.aln -- Whisper-Large-v3 serving engine test & parity suite
 ;;;
 ;;; Tests:

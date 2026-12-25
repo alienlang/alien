@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; M11: Unified libalien_ml_rt.so in-process zero-IPC GPU FFI transport test suite.
 ;;;
 ;;; Verifies:
@@ -230,7 +230,7 @@
 ;; Compiles one Pure-Alien C-ABI source file to an object file into tmp.
 (def- build-aln-obj! ((label str) (src str) (obj str)) -> (pair bool str) (!io !fs-ro !exec)
   (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
-         (ok (run-step! label (list alien "-O2" "--lib-dir" "lib" "--file" src "--out-obj" obj) nil "" nil)))
+         (ok (run-step! label (list alien "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--file" src "--out-obj" obj) nil "" nil)))
     (cons ok obj)))
 
 ;; Builds the daemon, shared library, M11 C-ABI harness, and W7 Audit-1 harness with strict -Wshadow checks.

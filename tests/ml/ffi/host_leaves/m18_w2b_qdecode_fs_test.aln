@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w2b_qdecode_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, bit-exact IEEE-754 parity, adversarial edge-case,
 ;;; nm -u / portable .so/.dylib symbol-leak, negative #error, and Clang UBSan

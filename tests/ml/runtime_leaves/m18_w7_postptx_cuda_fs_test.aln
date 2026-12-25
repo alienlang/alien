@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w7_postptx_cuda_fs_test.aln -- Wave 7-PostPTX-CUDA verification gate:
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES -> #error across all 3 headers
 ;;;           (rt_cuda_elastic_tbe.h, rt_cuda_optim.h, rt_cuda_plan_ops.h) + alien_ml_rt.c, plus

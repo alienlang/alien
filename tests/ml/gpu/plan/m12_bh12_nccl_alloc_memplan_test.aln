@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/gpu
 ;;; Fault-injects NCCL P2P recovery, the CUDA device pool, stream release and the paged
 ;;; attention workspace without a CUDA device, NCCL or a driver installation.
 

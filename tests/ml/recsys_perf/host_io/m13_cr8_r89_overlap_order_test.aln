@@ -7,7 +7,7 @@
 ;;; the overlap verb refuses a staged "<upto>" part instead of publishing bytes the client declared unwritten;
 ;;; S6 that the first user stream still sees a small upload queued while only the bulk copy streams existed.
 ;;; ALIEN_ML_RT_BIN picks a prebuilt daemon. Run from repo root:
-;;; build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/host_io/m13_cr8_r89_overlap_order_test.aln --run main
+;;; build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/host_io/m13_cr8_r89_overlap_order_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.runtime_bulk :as bulk)

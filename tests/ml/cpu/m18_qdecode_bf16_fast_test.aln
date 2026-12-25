@@ -16,7 +16,7 @@
 ;;;      OOB metadata error + PRE-call KV untouched, non-finite probe (status=2, hits+=1) + exact KV bits, 0 leaks.
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/cpu/m18_qdecode_bf16_fast_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml --file tests/ml/cpu/m18_qdecode_bf16_fast_test.aln --run main
 
 (import str :as strx)
 (import sh :as sh)

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/gpu
 ;;; tests/ml/gpu/plan/m15_tf32_plan_adamw_test.aln -- Live GPU parity & regression test for:
 ;;;   1. SET_TF32 0/1 & ALIEN_ML_TF32=1 across cuBLASLt, plain GEMM, and captured RtPlans
 ;;;      (strict IEEE FP32 vs TF32 rounding contract, graph invalidation on toggle, speedup)

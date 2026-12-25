@@ -1,10 +1,10 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/training/m15_quant_dist_ffi_test.aln -- End-to-end C + Alien FFI tests for
 ;;; ext/ml/rt_quant_matmul.h, ext/ml/rt_ffi_quant.h, ext/ml/rt_ffi_dist.h,
 ;;; lib/ml/runtime_ffi.aln (rtf-quant-matmul), and lib/ml/cuda_dist_ffi.aln.
 ;;;
 ;;; Run from the repository root:
-;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/ffi/training/m15_quant_dist_ffi_test.aln
+;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/training/m15_quant_dist_ffi_test.aln
 
 (import sh :as sh)
 (import testkit :as tk)
@@ -164,7 +164,7 @@
                                 "-fPIC" "-shared" hlp-c "-o" hlp-so "-ldl")
                           nil nil))
          (ok4a (run-step! "compile Pure-Alien m15_quant_dist_cabi_test.aln"
-                          (list alien-bin "--target" target "-O2" "--lib-dir" "lib"
+                          (list alien-bin "--target" target "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
                                 "--file" "tests/ml/ffi/training/m15_quant_dist_cabi_test.aln"
                                 "--out-obj" test-obj)
                           nil nil))

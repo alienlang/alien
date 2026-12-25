@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys/regressions/m13_bp_bug13_recsys_test.aln -- BP-Bug13 SHM binary frames vs. staged in-place bulk updates.
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug13_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug13_recsys_test.aln --run main
 ;;;
 ;;; A staged UPLOAD_MULTI_INTO_ARENA copies each part straight into its target tensors, so between parts the
 ;;; targets hold a torn mix of old and new bytes. handle_line calls rt_bulk_stage_guard on every other verb,

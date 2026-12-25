@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w3c_nccl_oneshot_8gpu_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, bit-exact parity, adversarial edge-case, nm -u / .so symbol-leak,
 ;;; and Clang trapping UBSan host-integration suite for Wave 3 Lane C freestanding Typed Alien-S leaves:

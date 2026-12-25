@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_frontier_2t_turbo_test.aln -- Wave 6 frontier turbo certification: FP8-E4M3 latent MLA KV cache,
 ;;; materialized-KV MLA prefill attention, tensor-core grouped W4A16 MoE, graph-captured chunked prefill with tiled
 ;;; host-SHM all-reduces (ext/ml/rt_cuda_mla_fp8.h; engine modes of deepseek_r1_tp8 / kimi_k2_1t_tp8 / llama4).
@@ -19,7 +19,7 @@
 ;;;   AR       MLA_AR_TILED inside a captured graph (bf16, 3.4 MiB in 1 MiB tiles) == the exact integer sums.
 ;;;   TP8      DeepSeek fixture at TP = 8: turbo graph prefill == eager prefill tokens, FP8 graph decode == eager, 8-rank
 ;;;            bit-exact consensus; every rank ends with zero live handles, blobs and graphs.
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/models/m11_frontier_2t_turbo_test.aln --out-elf /tmp/m11_turbo
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_frontier_2t_turbo_test.aln --out-elf /tmp/m11_turbo
 ;;;   /tmp/m11_turbo --call main
 ;;; Prints M11_FRONTIER_2T_TURBO_PASSED (or M11_FRONTIER_2T_TURBO_SKIPPED without a CUDA device).
 

@@ -18,7 +18,7 @@
 ;;;   and no step more than 1 ms slower than the same M warm.
 ;;; CUDA gates [SKIP] when CUDA_VISIBLE_DEVICES="" or no GPU is present, and fail closed with ALIEN_ML_REQUIRE_CUDA=1.
 ;;; The daemon comes from ALIEN_ML_RT_BIN or rt/rt-build-daemon.
-;;; Run from repo root: build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/embedding_tables/m13_cr15_tbe_i32_lt_nostall_test.aln --run main
+;;; Run from repo root: build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/embedding_tables/m13_cr15_tbe_i32_lt_nostall_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)

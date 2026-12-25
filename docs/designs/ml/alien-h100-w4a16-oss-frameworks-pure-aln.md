@@ -47,7 +47,7 @@ Every kernel is emitted by `lib/ptx_emit_cabi.aln` (`emit-cabi-module-ver 'sm_90
   1. Exact CTA shape check: `ntid.x == REQ_NTID && ntid.y == 1 && ntid.z == 1 && nctaid.z == 1`.
   2. Scalar domain checks: `M > 0`, `N > 0`, `K > 0`, `K % 128 == 0` (W4) / `K % 16 == 0` (W8/BF16), `D > 0`, `Hq > 0`, `Hkv > 0`, `Hq % Hkv == 0`, `Dh in {64, 128}`, `S > 0`, `pos >= 0`.
   3. Overflow-safe extent and pointer-wrap checks for EVERY `(ptr, len)` slice using emitter-supported `div.u64` / `mul.lo.u64` (`lib/ptx_emit_cabi_sm100.aln`, zero raw PTX): `ptr != 0`, `len >= 0`, for every element product `a * b` check `b <= U64_MAX / a` before multiplying (`div.u64`), check `u64(len) >= required_elems`, check `required_elems <= U64_MAX / elem_bytes` before computing `required_bytes = required_elems * elem_bytes`, and check `(ptr + required_bytes) >= ptr` (no 64-bit address wrap).
-  4. Separate host-rejection vs device-trap verification (in `tests/ml/test_h100_*_pure_aln_cert.aln`):
+  4. Separate host-rejection vs device-trap verification (in `tests/ml/gpu/hopper/test_h100_*_pure_aln_cert.aln`):
      - Host rejection: launching a registered kernel with mismatched CTA block dimensions (`bdx != req_ntid`) is verified to fail closed at the `alien-ml-rt` launcher before GPU dispatch.
      - Device `trap;` (`CUDA launch/sync failed: 719`): isolated `compute-sanitizer --tool memcheck` trap tests verify that bad scalar dims, out-of-range `pos`, undersized slice `len`, division-bound overflow, pointer wrap, and (using a dedicated test variant emitted with `reqntid = nil` so `.reqntid` is omitted, registered and launched with a positive mismatched block size such as `bdx = 64 != REQ_NTID`) mismatched CTA shape each fire the on-device PTX `trap` on both A100 and H100.
 

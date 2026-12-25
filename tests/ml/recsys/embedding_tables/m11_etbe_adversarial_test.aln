@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys
 ;;; M11: Elastic Giant-TBE (ETBE_*) adversarial regression suite for the in-process GPU FFI runtime.
 ;;;
 ;;; Builds libalien_ml_rt.so and Pure-Alien tests/ml/ffi/inproc/m11_etbe_adversarial_cabi_test.aln with strict C11 flags
@@ -138,7 +138,7 @@
                                     w2f (list "-o" (cat lib-dir "/libalien_ml_rt.so") "-pthread" "-ldl" "-lm")))))
                     nil nil)
          (run-step! (cat tag " compile m11_etbe_adversarial_cabi_test.aln")
-                    (list alien "-O2" "--lib-dir" "lib" "--file"
+                    (list alien "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--file"
                           "tests/ml/ffi/inproc/m11_etbe_adversarial_cabi_test.aln" "--out-obj" cabi-o)
                     nil nil)
          (run-step! (cat tag " etbe_shim.c")

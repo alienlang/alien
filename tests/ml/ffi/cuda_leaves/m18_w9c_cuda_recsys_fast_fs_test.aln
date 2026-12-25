@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w9c_cuda_recsys_fast_fs_test.aln
 ;;; Certification suite for Wave 9C freestanding Typed Alien-S CUDA RecSys/HSTU/TBE/Top-K fast leaves:
 ;;;   - ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln (10 GLOBAL HIDDEN rcf_as_* symbols)

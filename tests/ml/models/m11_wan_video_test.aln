@@ -2,7 +2,7 @@
 ;;; ml.wan_video_serve)
 ;;;
 ;;; Run on a CUDA host (PYTHON3 = a Python with PyTorch enables the parity sections):
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/models/m11_wan_video_test.aln --run main -- [--require-gpu]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_wan_video_test.aln --run main -- [--require-gpu]
 ;;;       [--ckpt-dir DIR --cond COND.safetensors [--ref PT_DUMP.safetensors] [--frames F --height H --width W
 ;;;        --steps N] [--gif OUT.gif]]
 ;;; Tests:

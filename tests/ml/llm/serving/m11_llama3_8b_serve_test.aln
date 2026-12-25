@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/serving/m11_llama3_8b_serve_test.aln -- Safetensors loader + W4A16 Llama-3 serving engine tests
 ;;;
 ;;; Run on a CUDA host (needs /tmp/torch_python or $PYTHON3 with PyTorch for section C):
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m11_llama3_8b_serve_test.aln --run main -- [--require-gpu]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m11_llama3_8b_serve_test.aln --run main -- [--require-gpu]
 ;;; A. safetensors: pure-Alien writer round trip (CPU and CUDA daemons), 40 malformed headers rejected
 ;;;    without killing the daemon, truncation after open, GPU save/load bit-exact round trips, dtype
 ;;;    conversions, LOAD_INTO bounds, writer validation.

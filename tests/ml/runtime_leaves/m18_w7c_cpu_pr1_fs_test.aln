@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w7c_cpu_pr1_fs_test.aln
 ;;; Certification suite for Wave 7C freestanding Typed Alien-S CPU PR #1 leaves:
 ;;;   - ext/ml/kernels/rt_cpu_pr1_leaves.aln (17 GLOBAL HIDDEN pr1_as_* symbols)

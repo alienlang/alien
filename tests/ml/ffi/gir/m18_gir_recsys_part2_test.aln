@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_gir_recsys_part2_test.aln -- Parity, Oracle-2 ISA, C-ABI, and PTX interpreter
 ;;; verification suite for the Pure-Alien GIR recsys part-2 and D=64 TBE emitters
 ;;; (ext/ml/kernels/emit_recsys_part2.aln + ext/ml/kernels/emit_recsys_part2_ops.aln).

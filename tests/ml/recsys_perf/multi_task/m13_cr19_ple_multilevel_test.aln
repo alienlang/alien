@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W21: Pure-.aln Multi-Level PLE (Progressive Layered Extraction, L=1..4)
 ;;; Verification Suite (lib/ml/cuda_ple_multilevel.aln).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/multi_task/m13_cr19_ple_multilevel_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/multi_task/m13_cr19_ple_multilevel_test.aln
 
 (import ml.cuda_mmoe_ple_packed :as mp)
 (import ml.cuda_ple_multilevel :as pm)

@@ -1,7 +1,7 @@
 ;;; CR6 bulk DMA lanes: septet request-line uploads, inline SHM downloads, async pinned-slot
 ;;; uploads, kernel-parameter scatter and staged arena uploads. CPU by default; set
 ;;; ALIEN_ML_BULK_TEST_BACKEND=cuda for the CUDA suite and ALIEN_ML_SHM=0 for AF_UNIX.
-;;; Run from repo root: build/alien -O2 --lib-dir lib --file tests/ml/recsys_perf/host_io/m13_cr6_bulk_dma_test.aln --run main
+;;; Run from repo root: build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/host_io/m13_cr6_bulk_dma_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.runtime_bulk :as bulk)

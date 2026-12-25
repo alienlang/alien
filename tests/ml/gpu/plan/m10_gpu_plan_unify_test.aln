@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/gpu
 ;;; M10 GPU plan-op unification and CUDA Graph auto-capture diagnostics.
 ;;;
 ;;; Four gates, all end-to-end against a daemon built from this tree's ext/ml

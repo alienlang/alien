@@ -10,7 +10,7 @@
 ;;; Gate 4: error paths (invalid reserve cap, unknown plan, stale handle) leave zero leaks and keep
 ;;;   the session healthy for subsequent bit-exact direct CG sync calls.
 ;;; CPU by default; ALIEN_ML_BULK_TEST_BACKEND=cuda for CUDA and ALIEN_ML_SHM=0 for AF_UNIX.
-;;; Run from repo root: build/alien -O2 --lib-dir lib --file tests/ml/recsys_perf/host_io/m13_cr10_dlbuf_pcie_peak_test.aln --run main
+;;; Run from repo root: build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/host_io/m13_cr10_dlbuf_pcie_peak_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.runtime_bulk :as bulk)

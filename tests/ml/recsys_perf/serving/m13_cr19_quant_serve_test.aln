@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W15: Pure-.aln End-to-End Quantized DLRM-V2 Serving Engine
 ;;; Verification Suite (lib/ml/recsys_quant_serve.aln).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/serving/m13_cr19_quant_serve_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/serving/m13_cr19_quant_serve_test.aln
 
 (import ml.recsys_quant_serve :as qs)
 (import ml.recsys_metrics :as rm)

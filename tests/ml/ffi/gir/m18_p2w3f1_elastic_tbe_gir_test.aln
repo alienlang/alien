@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_p2w3f1_elastic_tbe_gir_test.aln -- Wave P2-W3F-1 Pure-Alien Structured GIR
 ;;; verification suite for ext/ml/kernels/emit_elastic_tbe.aln & ext/ml/rt_cuda_elastic_tbe.h (25 kernels).
 ;;;

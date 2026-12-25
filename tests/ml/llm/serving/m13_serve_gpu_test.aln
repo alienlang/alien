@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/serving/m13_serve_gpu_test.aln -- GPU RecSys Serving v3 (lib/ml/serve_gpu.aln) gates.
 ;;;
 ;;;   0. Pure: bucket routing, fused-CSR packing (wire == parsed bytes, shifted offsets, empty padded bags),
@@ -23,7 +23,7 @@
 ;;;      created 0600 before the secret is written and published by rename (strace-checked when available).
 ;;;
 ;;; Run from the repo root (lock the GPU on shared hosts):
-;;;   build/alien-run tests/ml/llm/serving/m13_serve_gpu_test.aln [--rt <alien-ml-rt>] [--skip-mock] [--skip-http] [--no-gpu]
+;;;   build/alien-run --lib-dir lib --lib-dir tests/ml/llm tests/ml/llm/serving/m13_serve_gpu_test.aln [--rt <alien-ml-rt>] [--skip-mock] [--skip-http] [--no-gpu]
 ;;;       [--require-gpu]   (flags may also come from $M13_SG_ARGS, as tests/ml/run_ml_tests.aln passes them)
 ;;; A daemon that fails to start (CPU, mock, or physical CUDA on a host with a visible device) is a FAIL, never a
 ;;; SKIP; the physical gate is skipped only without a visible device (or with --no-gpu) and --require-gpu makes the

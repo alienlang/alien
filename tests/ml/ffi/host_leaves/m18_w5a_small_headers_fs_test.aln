@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w5a_small_headers_fs_test.aln
 ;;; Wave 5A freestanding Typed Alien-S C-ABI leaf certification suite:
 ;;;   Gate 1a: Fail-closed #error compile-fail check on all 6 retained ext/ml/*.h headers

@@ -1151,11 +1151,11 @@
       ((not (null w-al)) (str w-al))
       (t "alien"))))
 
-;; Compiles one freestanding Typed Alien-S policy module from tests/ml into dir and returns its object path.
+;; Compiles one freestanding Typed Alien-S policy module from tests/ml/runtime_leaves into dir and returns its object path.
 (def- compile-policy! ((dir str) (name str)) -> str (!io !fs !fs-ro !exec)
   (let* ((obj (sh/path-join dir (cat name ".o")))
          (r (sh/exec-cmd (list (find-alien-bin) "--alien-s" "--hidden" "-O2" "--verify-ir"
-                               "--file" (cat "tests/ml/" name ".aln") "--out-obj" obj) "")))
+                               "--file" (cat "tests/ml/runtime_leaves/" name ".aln") "--out-obj" obj) "")))
     (check! (cat "compile " name ".aln failed: " (at r 2)) (fx= (at r 0) 0))
     obj))
 

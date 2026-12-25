@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W7: Pure-.aln Fused INT4 & INT8 Rowwise-Dequantizing TBE Lookup Engine
 ;;; Verification Suite (lib/ml/cuda_tbe_quant.aln).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/embedding_tables/m13_cr19_tbe_quant_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/embedding_tables/m13_cr19_tbe_quant_test.aln
 
 (import ml.cuda_tbe_quant :as q)
 (import ml.cuda_recsys_sparse_emb :as rse)

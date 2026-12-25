@@ -9,7 +9,7 @@
 ;;;      TBE_MMAP_OPEN slots and failed to invalidate live CPU_WPACK entries when overwriting a CPU weight slot.
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug24_recsys_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug24_recsys_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.safetensors :as st)

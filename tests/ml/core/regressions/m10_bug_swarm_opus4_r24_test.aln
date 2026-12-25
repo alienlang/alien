@@ -6,9 +6,9 @@
 ;;; elsewhere, and an infinite up or dout gave NaN instead of -Inf.
 ;;; Run from repo root (ALIEN_ML_FUSED_RT=<path> tests a prebuilt daemon such as a -mno-avx512f build,
 ;;; ALIEN_ML_FUSED_ASAN=1 the ASan+UBSan daemon):
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_opus4_r24_test.aln --run main
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_opus4_r24_test.aln --run main
-;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_opus4_r24_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_opus4_r24_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_opus4_r24_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_opus4_r24_test.aln --run main
 ;;;
 ;;; S1 CPU_SWIGLU_FWD, _BWD_GATE and _BWD_UP on gates in [-91, -87) match the portable formula (silu
 ;;;    or dsilu in f64, one f32 rounding, then the f32 products) within 1e-6, in a batch and

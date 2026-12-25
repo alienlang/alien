@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/training/m15_tf32_adamw_dlpack_test.aln
 ;;; Wrapper test building and executing Pure-Alien tests/ml/ffi/training/m15_tf32_adamw_dlpack_cabi_test.aln
 ;;; against libalien_ml_rt.so (live CUDA FFI + DLPack regression suite for TF32,
@@ -83,7 +83,7 @@
          (ok-obj
            (if ok-lib
              (run-cmd! "compile m15_tf32_adamw_dlpack_cabi_test.aln"
-                       (list alien "-O2" "--lib-dir" "lib"
+                       (list alien "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
                              "--file" "tests/ml/ffi/training/m15_tf32_adamw_dlpack_cabi_test.aln"
                              "--out-obj" obj)
                        nil)

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w8f_shampoo_pretrain_fs_test.aln -- Wave 8F freestanding Alien-S leaf certification suite.
 ;;;
 ;;; Verifies all Wave 8F invariants end-to-end across all 5 disjoint target headers

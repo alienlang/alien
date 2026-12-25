@@ -7,7 +7,7 @@
 ;;;   3. ml.triton_emit: map-list / map-list-loop (also breaking ml.triton and ml.triton_autotune).
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug17_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug17_recsys_test.aln --run main
 
 (import sh :as sh)
 (import str :as s)

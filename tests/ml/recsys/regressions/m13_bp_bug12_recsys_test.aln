@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys/regressions/m13_bp_bug12_recsys_test.aln -- BP-Bug12 daemon stack-overflow regression (SHM GEMM at 256 KiB).
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug12_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug12_recsys_test.aln --run main
 ;;;
 ;;; handle_line kept the 64 KiB serving-verb reply buffer (RT_ST_PAYLOAD) inline, so every request frame cost
 ;;; ~90 KiB under gcc -O3. SHM_ENTER runs the SHM serve loop inside handle_line, so each SHM request nests a

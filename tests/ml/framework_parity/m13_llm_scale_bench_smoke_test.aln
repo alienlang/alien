@@ -11,7 +11,7 @@
 ;;;   - Scale benchmark clock/accounting checks on chunked B=1 and B=4, plus rejected CLI workloads.
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/framework_parity/m13_llm_scale_bench_smoke_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/framework_parity/m13_llm_scale_bench_smoke_test.aln --run main
 ;;; Optional env:
 ;;;   ALIEN_BENCH_PY: required interpreter override when set; a broken override fails the test.
 ;;;   PYTHON3: optional interpreter hint for automatic discovery.

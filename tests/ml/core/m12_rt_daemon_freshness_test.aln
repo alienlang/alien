@@ -79,7 +79,18 @@
            (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-asan" q ")")))
     (check "ignores rt-build-daemon itself" (not (offending-line-p (cat "(rt/rt-build-daemon " q "." q " nil)"))))
     (let ((bad (reverse (scan-dirs (list "tests/ml" "tests/ml/core" "tests/ml/cpu" "tests/ml/ffi" "tests/ml/gpu" "tests/ml/llm"
-                                           "tests/ml/recsys" "tests/ml/recsys_perf")
+                                           "tests/ml/recsys" "tests/ml/recsys_perf" "tests/ml/core/regressions"
+                                           "tests/ml/cpu/hot_kernels" "tests/ml/ffi/cuda_leaves" "tests/ml/ffi/gir"
+                                           "tests/ml/ffi/host_leaves" "tests/ml/ffi/inproc"
+                                           "tests/ml/ffi/shared_callers" "tests/ml/ffi/training"
+                                           "tests/ml/framework_parity" "tests/ml/gpu/hopper" "tests/ml/gpu/plan"
+                                           "tests/ml/llm/multi_gpu" "tests/ml/llm/multimodal" "tests/ml/llm/serving"
+                                           "tests/ml/models" "tests/ml/recsys/cuda_layers"
+                                           "tests/ml/recsys/embedding_tables" "tests/ml/recsys/regressions"
+                                           "tests/ml/recsys_perf/dcn_dlrm" "tests/ml/recsys_perf/embedding_tables"
+                                           "tests/ml/recsys_perf/host_io" "tests/ml/recsys_perf/multi_task"
+                                           "tests/ml/recsys_perf/sequence" "tests/ml/recsys_perf/serving"
+                                           "tests/ml/rt_cuda" "tests/ml/runtime_leaves")
                                      nil))))
       (check (cat "CPU ML tests resolve the daemon from an unverified build/ path: " (string-join bad ", ")) (null bad))
       (print "M12_RT_DAEMON_FRESHNESS_OK")

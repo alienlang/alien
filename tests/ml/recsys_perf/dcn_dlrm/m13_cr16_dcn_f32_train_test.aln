@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys_perf/dcn_dlrm/m13_cr16_dcn_f32_train_test.aln -- CR16-W3 strict-FP32 DCN-V2 train/infer optimization tests.
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/dcn_dlrm/m13_cr16_dcn_f32_train_test.aln --run main
+;;;   ./build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/dcn_dlrm/m13_cr16_dcn_f32_train_test.aln --run main
 ;;;
 ;;; Gate 1 (CPU only):
 ;;;   * ml.plan_dcn_fuse and ml.cuda_dcn_fused pass --caps none (0 !dyn);

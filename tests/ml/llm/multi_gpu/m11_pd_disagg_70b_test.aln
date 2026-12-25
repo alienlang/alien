@@ -2,7 +2,7 @@
 ;;; (4P + 4D) certification test for Llama-3 70B over alien-ml-rt.
 ;;;
 ;;; Synthetic 8-GPU certification (scaled 4-layer fixture, zero external checkpoint):
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/llm/multi_gpu/m11_pd_disagg_70b_test.aln --out-elf /tmp/m11_pd
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_pd_disagg_70b_test.aln --out-elf /tmp/m11_pd
 ;;;   /tmp/m11_pd --call main -- [--rt build/alien-ml-rt] [--require-gpu]
 ;;;
 ;;; Live real 80-layer Llama-3.3-70B-Instruct bit-exact PD parity certification:

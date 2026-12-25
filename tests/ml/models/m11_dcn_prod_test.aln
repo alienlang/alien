@@ -1,7 +1,7 @@
 ;;; tests/ml/models/m11_dcn_prod_test.aln -- Live-GPU test of ml.cuda_dcn_prod (fused DCNv2 / DIN / multi-task)
 ;;;
 ;;; Compile and run on a CUDA host:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/models/m11_dcn_prod_test.aln --out-elf /tmp/m11 && \
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_dcn_prod_test.aln --out-elf /tmp/m11 && \
 ;;;   PYTHON3=/tmp/torch_python /tmp/m11 --call main -- [--require-gpu] [--rt <alien-ml-rt path>]
 ;;; Every kernel (f32 and bf16, vector and scalar paths) is checked against a host f64 reference and,
 ;;; when $PYTHON3 imports torch, against PyTorch with TF32 disabled (tests/ml/m11_dcn_prod_ref.py

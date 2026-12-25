@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/gpu
 ;;; tests/ml/gpu/hopper/m31_hopper_batch2_pure_aln_test.aln -- Pure-Alien Hopper Batch 2 PTX & host ABI suite.
 ;;;
 ;;; Verifies ext/ml/hopper/{h100_b2_*,emit_h100_b2_ptx}.aln and h100_cu_driver.c:

@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys
 ;;; tests/ml/recsys/embedding_tables/m13_hybrid_tbe_test.aln -- M13 hybrid (HBM cache + host backing) TBE tests.
 ;;;
 ;;; Run from the repo root, CPU or CUDA, against the hybrid runtime daemon:
-;;;   build/alien-run --lib-dir lib tests/ml/recsys/embedding_tables/m13_hybrid_tbe_test.aln -- --backend cpu --daemon build/cr3-hybrid-rt
-;;;   build/alien-run --lib-dir lib tests/ml/recsys/embedding_tables/m13_hybrid_tbe_test.aln -- --backend cuda --daemon build/cr3-hybrid-rt [--device 0]
+;;;   build/alien-run --lib-dir lib --lib-dir tests/ml/recsys tests/ml/recsys/embedding_tables/m13_hybrid_tbe_test.aln -- --backend cpu --daemon build/cr3-hybrid-rt
+;;;   build/alien-run --lib-dir lib --lib-dir tests/ml/recsys tests/ml/recsys/embedding_tables/m13_hybrid_tbe_test.aln -- --backend cuda --daemon build/cr3-hybrid-rt [--device 0]
 ;;;
 ;;; Reserve the GPU and set CUDA_VISIBLE_DEVICES externally before a CUDA run.
 ;;; The device argument is the visible CUDA ordinal. The daemon binary is never
@@ -1250,7 +1250,7 @@
          (daemon (if (cli-has-flag argv "--help") "" (resolve-daemon argv))))
     (cond
       ((cli-has-flag argv "--help")
-       (print "usage: alien-run --lib-dir lib tests/ml/recsys/embedding_tables/m13_hybrid_tbe_test.aln -- --backend cpu|cuda [--daemon PATH] [--device 0]")
+       (print "usage: alien-run --lib-dir lib --lib-dir tests/ml/recsys tests/ml/recsys/embedding_tables/m13_hybrid_tbe_test.aln -- --backend cpu|cuda [--daemon PATH] [--device 0]")
        0)
       ((and (not (equal backend "cpu")) (not (equal backend "cuda")))
        (error (cat "invalid --backend: " backend " (expected cpu or cuda)")))

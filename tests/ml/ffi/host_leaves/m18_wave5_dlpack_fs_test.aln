@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln
 ;;; Comprehensive Pure-Alien C-ABI unit and integration suite for ext/ml/kernels/rt_dlpack_leaves.aln
 ;;; (zero-UND --lib --freestanding Typed Alien-S leaves for ext/ml/alien_ml_dlpack.c).

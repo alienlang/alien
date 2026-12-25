@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w3d_streams_tp4_ep8_skinny_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, bit-exact parity, adversarial overflow/bounds, nm -u,
 ;;; required libalien_ml_rt.{so,dylib} defined-leaf-global leak check, fail-closed #error check,

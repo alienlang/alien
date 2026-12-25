@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_w5b3_gir_jagged_bmm_test.aln -- Wave 5B-3 Pure-Alien GIR parity,
 ;;; C-ABI, ISA, zero-raw-PTX hygiene, and ptxas 0-spill/0-stack gate for the 63
 ;;; jagged BMM and jagged multi-head attention kernels (sm_80 + sm_89).

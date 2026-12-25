@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/gpu
 ;;; tests/ml/gpu/hopper/m32_hopper_batch1_pure_aln_test.aln -- Pure-Alien Hopper sm_90a Batch 1 verification.
 ;;;
 ;;; Verifies all 44 Pure-Alien Batch 1 Hopper sm_90a kernels and all 16 alien_h100_* C-ABI exports:

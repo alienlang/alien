@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_frontier_2t_turbo_ref.aln -- Pure-Alien reference for m11_frontier_2t_turbo_test.aln
 ;;; Subcommands: make OUT | kv-check IN GOT | attn-check IN GOT H | pf-check IN GOT | moe-check IN GOT
 

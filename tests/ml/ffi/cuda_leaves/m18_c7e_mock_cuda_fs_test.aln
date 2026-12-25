@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_c7e_mock_cuda_fs_test.aln
 ;;; Wave C7E Pure-Alien C-ABI differential + trapping-UBSan + GCC/Clang NCCL regression suite
 ;;; for freestanding zero-UND Typed Alien-S mock driver leaves:

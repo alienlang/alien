@@ -1,8 +1,8 @@
 ;;; tests/ml/core/regressions/m9_bug_swarm_r4_test.aln -- Persistent ML Bug Swarm Round 4 adversarial & regression suite
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m9_bug_swarm_r4_test.aln --run main
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/core/regressions/m9_bug_swarm_r4_test.aln --run main
-;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/core/regressions/m9_bug_swarm_r4_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m9_bug_swarm_r4_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m9_bug_swarm_r4_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m9_bug_swarm_r4_test.aln --run main
 
 (import str :as strx)
 (import sh :as sh)

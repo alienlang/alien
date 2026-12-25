@@ -28,7 +28,7 @@
 ;;;      plus alien-ml-serve.aln CLI ITL-guard flag validation & env precedence checks.
 ;;;
 ;;; Run:
-;;;   build/alien --acr -O1 --lib-dir lib --file tests/ml/llm/multi_gpu/m15_tp4_itl_p99_sched_test.aln --run main
+;;;   build/alien --acr -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m15_tp4_itl_p99_sched_test.aln --run main
 
 (import acr_http :as http)
 (import acr_net :as net)

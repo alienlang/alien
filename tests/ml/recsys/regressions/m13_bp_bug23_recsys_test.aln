@@ -17,7 +17,7 @@
 ;;; with that compiler under ASan+UBSan.
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug23_recsys_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug23_recsys_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)

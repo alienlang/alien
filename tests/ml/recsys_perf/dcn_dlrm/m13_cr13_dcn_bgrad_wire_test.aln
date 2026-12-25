@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys_perf/dcn_dlrm/m13_cr13_dcn_bgrad_wire_test.aln -- CR13-W1 DCN-V2 fusion, LT_GEMM_ACC and bgradb plan wiring.
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/dcn_dlrm/m13_cr13_dcn_bgrad_wire_test.aln --run main
+;;;   ./build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/dcn_dlrm/m13_cr13_dcn_bgrad_wire_test.aln --run main
 ;;;
 ;;; Gate 1 (CPU only):
 ;;;   * ml.plan_dcn_fuse compiles and runs under --caps none (0 !dyn);

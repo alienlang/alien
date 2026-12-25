@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_w5b4_gir_plan_nccl_paged_dma_test.aln -- Wave 5B-4 Pure-Alien GIR
 ;;; parity, C-ABI, Oracle 2, live PTX-interp numerical execution, zero-raw-PTX hygiene,
 ;;; and ptxas 0-spill/0-stack gate for all 46 converted kernels across:

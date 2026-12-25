@@ -2,9 +2,9 @@
 ;;; draft Radix parity (prefill + d-feed generated blocks), engine aliasing, and context-cap regressions
 ;;; in the ml-infer fast path: batched multi-query verification, live speculative decoding, and daemon argmax.
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_sol2_r63_test.aln --run main
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_sol2_r63_test.aln --run main
-;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_sol2_r63_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_sol2_r63_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_sol2_r63_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_sol2_r63_test.aln --run main
 ;;; ALIEN_R63_RT_BIN runs every case on a prebuilt daemon (an ASan+UBSan, TSan, AVX2-only or scalar build).
 ;;;
 ;;; R1 A rows forward (one single-token query per position, the target's speculative verify) must equal

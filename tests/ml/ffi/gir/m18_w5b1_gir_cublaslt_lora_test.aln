@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_w5b1_gir_cublaslt_lora_test.aln -- Wave 5B-1 Pure-Alien GIR parity & PTX gate suite.
 ;;;
 ;;; Verifies all 3 converted Wave 5B-1 emitters (emit_cublaslt_fp8_ptx.aln, emit_lora.aln,

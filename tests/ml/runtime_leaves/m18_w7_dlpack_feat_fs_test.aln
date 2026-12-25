@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w7_dlpack_feat_fs_test.aln
 ;;; Wave 7-DLPack-FeatPrep certification suite (Gates 1-4):
 ;;;   Gate 1: Fail-closed #error guards on alien_ml_dlpack.c, rt_featprep_ops.h, rt_interact_ops.h

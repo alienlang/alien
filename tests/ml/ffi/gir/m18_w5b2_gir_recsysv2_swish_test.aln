@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_w5b2_gir_recsysv2_swish_test.aln -- Wave 5B-2 Pure-Alien GIR parity & PTX gate suite
 ;;; for RecSys v2 (26 entries) and SwishLN/RMSNorm (20 sm_80 + 16 sm_89 entries).
 ;;;

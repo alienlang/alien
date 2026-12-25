@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; CR9-W4 serving tests: exact B=64 bucket (zero padding), single-shot 0x03 dense packing,
 ;;; FBIP !vec single-pass checked output slicing, sg-predict-batch-fast!, sg-predict-wave!
 ;;; (including M1 zero-leak partial-wave failure), M2 dense custom-writer fallback, and

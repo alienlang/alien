@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w4b_sampling_ann_whisper_fs_test.aln
 ;;; Wave 4B comprehensive Pure-Alien C-ABI direct unit, parity, symbol-visibility,
 ;;; AArch64 Mach-O cross-compile, and Clang trapping-UBSan integration suite for all 6

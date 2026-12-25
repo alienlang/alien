@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w9d_dist_llm_fs_test.aln
 ;;; Certification suite for Wave 9D freestanding Typed Alien-S dist+LLM leaves:
 ;;;   - ext/ml/kernels/rt_dist_llm_leaves.aln (25 GLOBAL HIDDEN dllm_as_* symbols)

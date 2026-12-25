@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w4c_mla_omni_mamba2_fs_test.aln
 ;;; Comprehensive Pure-Alien C-ABI direct boundary, adversarial overflow/aliasing,
 ;;; runtime_build overlay, zero-UND / zero-leak symbol audit, and Clang trapping UBSan

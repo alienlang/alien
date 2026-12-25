@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_kimi_k2_1t_test.aln -- Wave 6: Kimi-K2 (1.03T, blockwise FP8, 384-expert MoE) serving certification.
 ;;;
 ;;; Single GPU (skips cleanly without a CUDA device):
@@ -27,7 +27,7 @@
 ;;; (KIMI_LOAD_WINDOW) and a real expert's W4 quantization against NumPy exactly, then every rank loads the full model
 ;;; and the greedy answer to "What is the capital of France?" (the checkpoint's chat template, bench/ml/w6/w6_tok.py
 ;; --family kimi) contains " Paris" (17374) or "Paris" (113476).
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/models/m11_kimi_k2_1t_test.aln --out-elf /tmp/m11_kimi
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_kimi_k2_1t_test.aln --out-elf /tmp/m11_kimi
 ;;;   /tmp/m11_kimi --call main -- [--ckpt-dir DIR]
 ;;; Prints M11_KIMI_K2_1T_PASSED (or M11_KIMI_K2_1T_SKIPPED without a CUDA device).
 

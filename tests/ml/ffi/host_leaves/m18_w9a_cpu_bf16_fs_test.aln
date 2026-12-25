@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w9a_cpu_bf16_fs_test.aln
 ;;; Certification suite for Wave 9A freestanding Typed Alien-S CPU BF16 + FFI leaves:
 ;;;   - ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln (15 GLOBAL HIDDEN bf16ffi_as_* symbols)

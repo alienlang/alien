@@ -23,7 +23,7 @@
 ;;; Gate 3 (ALIEN_CR12_SANITIZE=1, which runs Gate 1 + Gate 3 only): compute-sanitizer memcheck (0 errors) and
 ;;;   racecheck (0 hazards) over every attention kernel mode and the fused session plans on small shapes.
 ;;;
-;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/sequence/m13_cr12_session_flash_test.aln --run main.
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/sequence/m13_cr12_session_flash_test.aln --run main.
 ;;; ALIEN_ML_RT_BIN selects a prebuilt daemon (else rt-build-daemon builds one).
 
 (import ml.runtime :as rt)
