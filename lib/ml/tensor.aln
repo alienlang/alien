@@ -27,7 +27,7 @@
           tensor-from-rt-handle tensor-symbolic
           tensor-zeros tensor-ones tensor-full tensor-arange
           t-reshape t-transpose t-permute t-slice t-unsqueeze t-squeeze t-expand t-contiguous
-          tensor-to-list
+          tensor-to-list tensor-to-list-pointwise
           ml-eval-pure ml-eval-with ml-eval-bufs check-flat-hint where-cmp-op)
   ;; 120-bit deterministic tensor identity pair (lo . hi).
   (type Id120 (pair i64 i64))
@@ -786,12 +786,11 @@
                    (t t))
                  raw)))
         (extract-to-list-loop pv dt (fx- i 1) (cons val acc)))))
-  ;; Evaluates a Tensor purely if lazy and returns its elements as a flat row-major list.
-  (def tensor-to-list ((t Tensor)) -> (list any)
-    (let* ((real (if (tensor-is-pure-p t) t (ml-eval-pure t)))
-           (pv (ensure-pure-contiguous-vec real)))
-      (extract-to-list-loop pv (tensor-dtype real) (fx- (kern/pure-buf-len pv) 1) nil)))
-  ;; Pure op kernels for ml-eval-pure
+  ;; Materialize strided views only at the row-major list boundary.
+  (def- realized-list ((x Tensor)) -> (list any)
+    (let ((pv (ensure-pure-contiguous-vec x))) (extract-to-list-loop pv (tensor-dtype x) (fx- (kern/pure-buf-len pv) 1) nil)))
+  ;; Evaluate all primitive operations before extracting a flat row-major list.
+  (def tensor-to-list ((t Tensor)) -> (list any) (realized-list (if (tensor-is-pure-p t) t (ml-eval-pure t))))
   ;; Builds a pvec containing [0, 1, ..., n-1] normalized to dtype (u8 wraps, bool is 0/1).
   (def- arange-pvec-loop ((i i64) (n i64) (dt sym) (pv any)) -> any
     (if (fx>= i n)
@@ -1393,14 +1392,12 @@
           acc))))
   ;; Tail-recursively extracts contiguous pure-bufs (or persistent vectors when as-pvec is t) for realized Tensors.
   (def- collect-pvecs-loop ((ts (list Tensor)) (as-pvec bool) (acc (list any))) -> (list any)
-    (if (null ts)
-      (reverse acc)
+    (if (null ts) (reverse acc)
       (let ((pv (ensure-pure-contiguous-vec (car ts))))
         (collect-pvecs-loop (cdr ts) as-pvec (cons (if as-pvec (kern/pure-buf->pvec pv) pv) acc)))))
   ;; Tail-recursively extracts the size of dimension ax for each Tensor in a list (O(1) Wasm32 stack).
   (def- collect-axis-lens-loop ((ts (list Tensor)) (ax i64) (acc (list i64))) -> (list i64)
-    (if (null ts)
-      (reverse acc)
+    (if (null ts) (reverse acc)
       (collect-axis-lens-loop (cdr ts) ax (cons (list-nth-i64 (tensor-shape (car ts)) ax) acc))))
   ;; Evaluates concat along axis for a non-empty list of realized pure Tensors (non-acyclic).
   (def- eval-concat ((inputs (list Tensor)) (axis i64) (tag str)) -> any
@@ -1421,42 +1418,30 @@
   ;; Tail-recursively collects dtypes of realized pure input tensors for opt-in pure evaluators.
   (def- collect-dtypes-loop ((ts (list Tensor)) (acc (list sym))) -> (list sym)
     (if (null ts) (reverse acc) (collect-dtypes-loop (cdr ts) (cons (tensor-dtype (car ts)) acc))))
-  ;; Pure DAG evaluator with 120-bit ID memoization
   ;; Pushes (nil . t) entries for inputs in reverse so left-to-right input evaluation order is preserved.
   (def- eval-push-ins ((ins (list Tensor)) (st (list (pair any Tensor)))) -> (list (pair any Tensor))
     (if (null ins) st (eval-push-ins (cdr ins) (cons (cons nil (car ins)) st))))
-  ;; Collects already-memoized realized tensors for an op's input list in original order. Each memo
-  ;; entry is (realized validated . validated-twin-nodes), so lookups take its car.
+  ;; Collect the realized tensor at the head of each memo entry in original input order.
   (def- eval-lookup-ins ((ins (list Tensor)) (memo any) (acc (list Tensor))) -> (list Tensor)
-    (if (null ins)
-      (reverse acc)
-      (let* ((t0 (car ins)) (k (cons (tensor-id-lo t0) (tensor-id-hi t0))))
-        (eval-lookup-ins (cdr ins) memo (cons (car (get memo k)) acc)))))
-  ;; Recomputes view metadata against the realized source, whose strides may have changed (non-acyclic).
-  (def- eval-node-view ((x Tensor) (op sym) (src Tensor) (attrs any) (dt sym) (tag str)) -> Tensor
-    (if (fx< (len tag) 0)
-      (eval-node-view x op src attrs dt tag)
-      (let* ((shape (tensor-shape src))
-             (strides (tensor-strides src))
-             (offset (tensor-offset src))
-             (res (case op
-                    (transpose (unwrap-shape-res "eval-transpose"
-                                 (sh/shape-transpose shape strides (car attrs) (cadr attrs))))
-                    (permute (unwrap-shape-res "eval-permute" (sh/shape-permute shape strides (car attrs))))
-                    (slice (unwrap-shape-res "eval-slice"
-                             (sh/shape-slice shape strides offset (car attrs) (cadr attrs) (car (cddr attrs)))))
-                    (else (unwrap-shape-res "eval-expand" (sh/shape-expand shape strides (car attrs))))))
-             (out-offset (if (eq op 'slice) (car (cddr res)) offset)))
-        (make-tensor (tensor-id-lo x) (tensor-id-hi x) dt (car res) (cadr res) out-offset
-                     (tensor-storage src) (tensor-node x)))))
+    (if (null ins) (reverse acc)
+      (eval-lookup-ins (cdr ins) memo (cons (car (get memo (tensor-id (car ins)))) acc))))
+  ;; Attach recomputed view metadata to the realized source, whose strides may have changed.
+  (def- realized-view ((x Tensor) (src Tensor) (res any) (offset i64)) -> Tensor
+    (make-tensor (tensor-id-lo x) (tensor-id-hi x) (tensor-dtype x) (car res) (cadr res) offset
+                 (tensor-storage src) (tensor-node x)))
+  ;; Reindexing is not pointwise. Only the general evaluator needs these shape operations.
+  (def- reindex-view ((x Tensor) (op sym) (src Tensor) (attrs any)) -> Tensor
+    (let* ((shape (tensor-shape src)) (strides (tensor-strides src)) (offset (tensor-offset src))
+           (res (case op
+                  (transpose (unwrap-shape-res "eval-transpose" (sh/shape-transpose shape strides (car attrs) (cadr attrs))))
+                  (permute (unwrap-shape-res "eval-permute" (sh/shape-permute shape strides (car attrs))))
+                  (else (unwrap-shape-res "eval-slice"
+                          (sh/shape-slice shape strides offset (car attrs) (cadr attrs) (car (cddr attrs))))))))
+      (realized-view x src res (if (eq op 'slice) (car (cddr res)) offset))))
   ;; Evaluates binary nodes, keeping scalar broadcasts compact and comparisons in input dtype (non-acyclic).
   (def- eval-node-binary ((x Tensor) (ins (list Tensor)) (op sym) (dt sym) (tag str)) -> any
-    (if (fx< (len tag) 0)
-      (eval-node-binary x ins op dt tag)
-      (let* ((a (car ins))
-             (b (cadr ins))
-             (in-dt (tensor-dtype a))
-             (n (tensor-numel x)))
+    (if (fx< (len tag) 0) (eval-node-binary x ins op dt tag)
+      (let* ((a (car ins)) (b (cadr ins)) (in-dt (tensor-dtype a)) (n (tensor-numel x)))
         (bind (apv ast) (binary-operand a n)
           (bind (bpv bst) (binary-operand b n)
             (let ((fast (cond
@@ -1474,12 +1459,14 @@
       (let* ((v (kern/to-f64 (kern/pure-buf-ref src i)))
              (rv (if bf16-p (round-bf16-fast v) (num/f32-round v))))
         (eval-cast-f32v src (fx+ i 1) n bf16-p (ten-f32v-set dst i rv "")))))
-  ;; Dispatches operations that produce a new flat buffer from realized inputs.
-  (def- eval-op-buffer ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (dt sym)) -> any
+  ;; Only the evaluator supplies these pure functions, never the tensor or its hints.
+  (type NonPointwise (fn (Tensor sym (list Tensor) any sym) Tensor !pure))
+  (type ExtraHint (fn (Tensor any any any i64) any !pure))
+  ;; Compute a contiguous pointwise buffer, or nil if the op requires the general evaluator.
+  (def- pointwise-buffer ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (dt sym)) -> any
     (case op
       (fill
-       (let ((n (tensor-numel x))
-             (v (car attrs)))
+       (let ((n (tensor-numel x)) (v (car attrs)))
          (cond
            ((and (or (eq dt 'f32) (eq dt 'bf16)) (fx<= n 33554432)) (f32-vec-make n (kern/to-f64 v)))
            ((and (eq dt 'bool) (fx<= n 33554432)) (f32-vec-make n (if (= (kern/to-int v) 0) 0.0 1.0)))
@@ -1488,8 +1475,7 @@
       (arange (arange-pvec-loop 0 (car attrs) dt (empty-pv "")))
       (contiguous (ensure-pure-contiguous-vec (car ins)))
       ((neg abs exp log sqrt rsqrt tanh sigmoid relu silu gelu sin cos cast)
-       (let* ((pv (ensure-pure-contiguous-vec (car ins)))
-              (n (kern/pure-buf-len pv)))
+       (let* ((pv (ensure-pure-contiguous-vec (car ins))) (n (kern/pure-buf-len pv)))
          (cond
            ((and (eq op 'sqrt) (eq dt 'f32) (f32-vecp pv) (fx<= n 33554432))
             (un-f32-sqrt pv 0 n (f32-vec-make n 0.0)))
@@ -1503,6 +1489,16 @@
        (let ((cpv (ensure-pure-contiguous-vec (car ins))))
          (eval-where-loop cpv (ensure-pure-contiguous-vec (car (cdr ins)))
                           (ensure-pure-contiguous-vec (car (cddr ins))) 0 (kern/pure-buf-len cpv) (empty-pv ""))))
+      (else nil)))
+  ;; Full primitive evaluator, including the original diagnostics for unsupported raw nodes.
+  (def- eval-nonpointwise ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (dt sym)) -> Tensor
+    (case op
+      ((transpose permute slice) (reindex-view x op (car ins) attrs))
+      (else (realize-with-pvec x (eval-op-buffer x op ins attrs dt)))))
+  ;; Compute a non-pointwise buffer from realized inputs.
+  (def- eval-op-buffer ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (dt sym)) -> any
+    (case op
+      ((layer-norm tbe-fwd) (kern/eval-fused-op-node op nil (collect-shapes-loop (at (tensor-node x) 2) nil) nil attrs dt ""))
       ((matmul bmm) (eval-matmul (car ins) (car (cdr ins)) dt ""))
       ((sum reduce-max)
        (if (and (or (null attrs) (and (pairp attrs) (or (null (cdr attrs)) (pairp (cdr attrs)))))
@@ -1521,12 +1517,14 @@
        (kern/eval-fused-op-node op (collect-pvecs-loop ins nil nil) (collect-shapes-loop ins nil)
                                 (collect-dtypes-loop ins nil) attrs dt ""))))
   ;; Keeps view metadata separate from operations that produce a new storage buffer (non-acyclic).
-  (def- eval-op-node ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (tag str)) -> Tensor
-    (if (fx< (len tag) 0)
-      (eval-op-node x op ins attrs tag)
+  (def- eval-op-node ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (other NonPointwise) (tag str)) -> Tensor
+    (if (fx< (len tag) 0) (eval-op-node x op ins attrs other tag)
       (let ((dt (tensor-dtype x)))
         (case op
-          ((transpose permute slice expand) (eval-node-view x op (car ins) attrs dt ""))
+          (expand
+           (let* ((src (car ins)) (res (unwrap-shape-res "eval-expand"
+                          (sh/shape-expand (tensor-shape src) (tensor-strides src) (car attrs)))))
+             (realized-view x src res (tensor-offset src))))
           (reshape
            (let ((src (car ins)))
              (if (tensor-contiguous-p src)
@@ -1534,20 +1532,17 @@
                             (sh/shape-contiguous-strides (tensor-shape x)) (tensor-offset src)
                             (tensor-storage src) (tensor-node x))
                (realize-with-pvec x (ensure-pure-contiguous-vec src)))))
-          (else (realize-with-pvec x (eval-op-buffer x op ins attrs dt)))))))
+          (else (let ((buf (pointwise-buffer x op ins attrs dt)))
+                  (if (null buf) (other x op ins attrs dt) (realize-with-pvec x buf))))))))
   ;; Reads an optional tagged ('pure-fuse verb ins args) spec from index 5 of an 'op node (non-acyclic).
   (def- node-pure-fuse ((node any) (tag str)) -> any
-    (if (fx< (len tag) 0)
-      (node-pure-fuse node tag)
+    (if (fx< (len tag) 0) (node-pure-fuse node tag)
       (let ((t4 (cddr (cddr node))))
-        (if (and (pairp t4) (pairp (cdr t4)) (pairp (cadr t4)) (eq (car (cadr t4)) 'pure-fuse))
-          (cdr (cadr t4))
-          nil))))
+        (if (and (pairp t4) (pairp (cdr t4)) (pairp (cadr t4)) (eq (car (cadr t4)) 'pure-fuse)) (cdr (cadr t4)) nil))))
   ;; True iff xs is a proper list of exactly n Tensors.
   (def- tensor-list-n-p ((xs any) (n i64)) -> bool
     (if (fx= n 0) (null xs) (and (pairp xs) (tensor-p (car xs)) (tensor-list-n-p (cdr xs) (fx- n 1)))))
-  ;; True iff a realized Tensor's buffer type fits its dtype. Lazy Tensors have no buffer to check,
-  ;; and the evaluator that realizes one checks the buffer it actually hands a kernel.
+  ;; Check stored buffer types now; lazy tensors are checked when realized.
   (def- pure-type-ok-p ((t Tensor)) -> bool
     (or (not (tensor-is-pure-p t))
         (and (pairp (cdr (tensor-storage t))) (kern/flat-buf-p (tensor-pure-vec t) (tensor-dtype t)))))
@@ -1589,16 +1584,13 @@
                    (equal (tensor-shape (at hins 3)) (tensor-shape x)) (pure-types-ok-p hins)
                    (let ((f (node-pure-fuse cnd "")))
                      (or (null f)
-                         (and (pairp f) (eq (car f) 'flat) (pairp (cdr f)) (pairp (cddr f))
-                              (null (cdr (cddr f))) (eq (cadr f) (at cnd 2))
+                         (and (fuse-spec-p f) (eq (car f) 'flat) (eq (cadr f) (at cnd 2))
                               (equal (at f 2) (list 'cmp cop dt))))))
             cop nil))
         nil)))
   ;; Returns a flat spec's arguments when the spec has exactly a tag, inputs, and arguments.
   (def- flat-args ((fused any)) -> any
-    (if (and (pairp fused) (eq (car fused) 'flat) (pairp (cdr fused)) (pairp (cddr fused))
-             (null (cdr (cddr fused))))
-      (at fused 2) nil))
+    (if (and (fuse-spec-p fused) (eq (car fused) 'flat)) (at fused 2) nil))
   ;; Only a checked where-cmp may replace (cond x y) with (a b x y) to avoid building the mask.
   ;; Other flat hints walk the original inputs; domain fusions name their own.
   (def- eval-node-ins ((x Tensor) (node any) (fused any)) -> any
@@ -1663,14 +1655,14 @@
                 (or (not (or (eq op 'sum) (eq op 'reduce-max))) (reduction-shape-p x (at node 2) (at node 3)))))))
   ;; Rejects an unhinted node the dispatcher won't run, keeping the reduction-shape message exact.
   ;; The cold path and memo twins both call this, so an extra input is as wrong as a missing one.
-  (def- check-primitive-node ((x Tensor) (node any)) -> bool
+  (def- check-primitive-node ((x Tensor) (node any) (other NonPointwise)) -> bool
     (cond ((primitive-node-p x node) t)
           ((and (op-node-p node) (or (eq (cadr node) 'sum) (eq (cadr node) 'reduce-max))
                 (fx= (tensor-list-len (at node 2) 0) 1))
            (error "ml-eval-pure: invalid reduction shape"))
           ;; Preserve raw fused-op diagnostics without admitting either op as a primitive.
           ((and (op-node-p node) (case (cadr node) ((layer-norm tbe-fwd) t) (else nil)))
-           (kern/eval-fused-op-node (cadr node) nil (collect-shapes-loop (at node 2) nil) nil (at node 3) (tensor-dtype x) "")
+           (other x (cadr node) nil (at node 3) (tensor-dtype x))
            (error "ml-eval-pure: unsupported op"))
           (t (error "ml-eval-pure: unsupported op"))))
   ;; True iff two Tensors share an ID and the whole descriptor, strides and offset included.
@@ -1755,11 +1747,10 @@
       (and (tensor-list-n-p ins 1) (pairp a) (null (cdr a)) (equal (car a) (tensor-shape x))
            (shf/fast-shape-valid-p (tensor-shape x)) (shf/fast-shape-valid-p (tensor-shape (car ins)))
            (fx= (tensor-numel x) (tensor-numel (car ins))))))
-  ;; Explicit-stack postorder walk with a caller-supplied kernel and 120-bit ID memo (realized validated . twins).
-  ;; A buffer cannot validate its lazy history. Walk an unvalidated twin cold, re-run differing nodes and views,
-  ;; and reuse congruent results. Remember branching and deep twins to avoid exponential DAG walks, and wide
-  ;; twins while checking the list costs less than rechecking the inputs.
-  (def- (eval-dag-loop !e) ((stack (list (pair any Tensor))) (memo any) (kernel (fn (Tensor any any) any !e))) -> any !e
+  ;; Postorder walk with 120-bit ID memo (realized validated . twins). Walk unvalidated twins cold,
+  ;; re-run differing nodes and views, and remember deep or branching twins to avoid exponential work.
+  (def- (eval-dag-loop !e) ((stack (list (pair any Tensor))) (memo any) (kernel (fn (Tensor any any) any !e))
+                            (other NonPointwise)) -> any !e
     (if (null stack)
       memo
       (let* ((top (car stack)) (done-p (car top)) (x (cdr top)) (rest (cdr stack))
@@ -1769,7 +1760,7 @@
            (if (and done-p (not (eq done-p 'twin)) (eq (car node) 'tag-leaf))
              (let ((e (get memo (tensor-id (cadr node)))))
                (if (and (eq (tensor-dtype x) (tensor-dtype (car e))) (equal (tensor-shape x) (tensor-shape (car e))))
-                 (eval-dag-loop rest (put memo key e) kernel)
+                 (eval-dag-loop rest (put memo key e) kernel other)
                  (error "ml-eval-pure: tensor descriptor mismatch")))
              (let* ((op (cadr node)) (fused (node-pure-fuse node ""))
                     (eins (eval-node-ins x node fused))
@@ -1782,10 +1773,10 @@
                     ;; (cond x y). One sub-walk over the node's own inputs builds just the cond,
                     ;; since a, b, x, and y are memo hits, and it's one level deep by construction.
                     (memo2 (if (and (eq r 'primitive) (not (eq eins (at node 2))))
-                             (eval-dag-loop (eval-push-ins (reverse (at node 2)) '()) memo kernel)
+                             (eval-dag-loop (eval-push-ins (reverse (at node 2)) '()) memo kernel other)
                              memo))
                     (out (if (eq r 'primitive)
-                           (eval-op-node x op (if (eq eins (at node 2)) ins (eval-lookup-ins (at node 2) memo2 '())) (at node 3) "")
+                           (eval-op-node x op (if (eq eins (at node 2)) ins (eval-lookup-ins (at node 2) memo2 '())) (at node 3) other "")
                            (realize-with-pvec x r))))
                ;; A twin's declaration already matched its entry; views and contiguous take the source dtype.
                ;; pure-buf-ok-p also makes the buffer cover the declaration, in a type the dtype
@@ -1794,7 +1785,7 @@
                         (pure-buf-ok-p out)
                         (or (not (case op ((transpose permute slice expand reshape contiguous) t) (else nil)))
                             (eq (tensor-dtype (car ins)) (tensor-dtype x))))
-                 (eval-dag-loop rest (if (eq done-p 'twin) memo2 (put memo2 key (list out t))) kernel)
+                 (eval-dag-loop rest (if (eq done-p 'twin) memo2 (put memo2 key (list out t))) kernel other)
                  (error "ml-eval-pure: tensor descriptor mismatch")))))
           ((has memo key)
            (let* ((entry (get memo key)) (prev (car entry)) (twins (cdr (cdr entry)))
@@ -1819,9 +1810,9 @@
                ((not (and twin op-p)) nil)
                ((or (eq (cadr node) 'istft-f64) (eq (cadr node) 'conv-transpose2d)) (kernel x fused nil))
                ((not (null fused)) (kernel x fused 'validate))
-               (t (check-primitive-node x node)))
+               (t (check-primitive-node x node other)))
              (if (not twin)
-               (eval-dag-loop rest memo kernel)
+               (eval-dag-loop rest memo kernel other)
                (let* ((ins (if op-p (eval-node-ins x node fused) (list (cadr node)))) (n (length ins))
                       (kids (twin-kids ins memo (fx> n 4) nil)) (branching (and (pairp kids) (pairp (cdr kids))))
                       (deep (and (pairp kids) (null (cdr kids)) (kid-expands-p (car kids) memo)))
@@ -1835,30 +1826,30 @@
                                prev)))
                  (eval-dag-loop (eval-push-ins kids (if rerun (cons (cons 'twin x) rest) rest))
                                 (if (or keep unval) (put memo key (cons prev2 (cons t (if keep (cons node twins) twins)))) memo)
-                                kernel)))))
+                                kernel other)))))
           ((tensor-is-pure-p x)
            (if (pure-buf-ok-p x)
              (eval-dag-loop rest (put memo key (list x (not (and (pairp node)
-                                                                 (or (eq (car node) 'op) (eq (car node) 'tag-leaf)))))) kernel)
+                                                                 (or (eq (car node) 'op) (eq (car node) 'tag-leaf)))))) kernel other)
              (error "ml-eval-pure: malformed pure buffer")))
           ((tensor-is-symbolic-p x) (error "ml-eval-pure: cannot evaluate symbolic tensor"))
           ((tensor-is-rt-p x) (error "ml-eval-pure: cannot evaluate rt-handle tensor purely"))
           ((and (pairp node) (eq (car node) 'tag-leaf))
-           (eval-dag-loop (cons (cons nil (cadr node)) (cons (cons t x) rest)) memo kernel))
+           (eval-dag-loop (cons (cons nil (cadr node)) (cons (cons t x) rest)) memo kernel other))
           ((and (pairp node) (eq (car node) 'op))
            (let* ((op (cadr node)) (fused (node-pure-fuse node "")) (ins (eval-node-ins x node fused)))
              (cond ((or (eq op 'istft-f64) (eq op 'conv-transpose2d)) (kernel x fused nil))
-                   ((null fused) (check-primitive-node x node))
+                   ((null fused) (check-primitive-node x node other))
                    ;; Reject forged over-cap matrix hints before materializing either operand.
                    ((or (eq op 'matmul) (eq op 'bmm)) (kernel x fused 'validate))
                    (t nil))
-             (eval-dag-loop (eval-push-ins (reverse ins) (cons (cons t x) rest)) memo kernel)))
+             (eval-dag-loop (eval-push-ins (reverse ins) (cons (cons t x) rest)) memo kernel other)))
           (t (error "ml-eval-pure: unknown tensor node"))))))
   ;; Shares one traversal and memo across primitive and opt-in evaluators, preserving original nodes even for views.
   (def (ml-eval-with !e) ((target any) (kernel (fn (Tensor any any) any !e))) -> any !e
     (if (tensor-p target)
-      (car (get (eval-dag-loop (list (cons nil target)) (map) kernel) (tensor-id target)))
-      (eval-lookup-ins target (eval-dag-loop (eval-push-ins (reverse target) '()) (map) kernel) '())))
+      (car (get (eval-dag-loop (list (cons nil target)) (map) kernel eval-nonpointwise) (tensor-id target)))
+      (eval-lookup-ins target (eval-dag-loop (eval-push-ins (reverse target) '()) (map) kernel eval-nonpointwise) '())))
   ;; Derives a reduction's exact output shape; ax -1 reduces every axis.
   (def- reduce-out-shape ((sh any) (ax i64) (keep bool) (i i64)) -> any
     (cond ((null sh) nil)
@@ -1902,18 +1893,33 @@
   (def- flat-shapes-p ((shapes any)) -> bool (or (null shapes) (and (flat-dims-p (car shapes)) (flat-shapes-p (cdr shapes)))))
   ;; Sums validated concat axis lengths.
   (def- flat-sum ((xs any) (acc i64)) -> i64 (if (null xs) acc (flat-sum (cdr xs) (fx+ acc (car xs)))))
-  ;; Re-derive the only permissible hint once for all evaluators and capture. Keeping this here
-  ;; lets primitive-only programs check the entire schema without importing the opt-in kernels.
-  (def- flat-expected ((x Tensor) (eins any)) -> any
+  ;; Derive pointwise hints here; only full evaluators and capture need the other schemas.
+  (def- flat-expected ((x Tensor) (eins any) (extra ExtraHint)) -> any
     (let* ((nd (tensor-node x)) (op (cadr nd)) (attrs (at nd 3)) (odt (tensor-dtype x)) (osh (tensor-shape x))
-           (shapes (collect-shapes-loop eins nil)) (dts (collect-dtypes-loop eins nil)) (out-n (flat-numel osh)) (n (length shapes)))
+           (shapes (collect-shapes-loop eins nil)) (dts (collect-dtypes-loop eins nil)) (out-n (flat-numel osh)))
       (if (not (and (flat-cap-p out-n) (pairp shapes) (flat-shapes-p shapes)
                     (or (eq odt 'f32) (eq odt 'f64) (and (eq odt 'bool) (case op ((eq ne lt le gt ge) t) (else nil))))))
         nil
         (case op
           ((neg abs exp log rsqrt tanh sigmoid relu silu gelu sin cos)
-           (if (and (null attrs) (fx= n 1) (eq (car dts) odt) (fx= (flat-numel (car shapes)) out-n))
+           (if (and (null attrs) (null (cdr shapes)) (eq (car dts) odt) (fx= (flat-numel (car shapes)) out-n))
              (if (or (eq op 'relu) (eq op 'silu)) (list op odt) (list 'unary odt op)) nil))
+          ((eq ne lt le gt ge)
+           (if (and (null attrs) (eq odt 'bool) (equal shapes (list osh osh))
+                    (or (eq (car dts) 'f32) (eq (car dts) 'f64)) (eq (cadr dts) (car dts)))
+             (list 'cmp op (car dts)) nil))
+          (where
+           (let ((cop (where-cmp-op x eins)))
+             (cond ((and (not (null cop)) (null attrs) (equal shapes (list osh osh osh osh)) (equal dts (list odt odt odt odt)))
+                    (list 'where-cmp cop odt))
+                   ((and (null attrs) (equal shapes (list osh osh osh)) (eq (car dts) 'bool)
+                         (eq (cadr dts) odt) (eq (at dts 2) odt)) (list 'where odt out-n))
+                   (t nil))))
+          (else (extra x eins shapes dts out-n))))))
+  ;; Non-pointwise schemas receive only bounded output counts and checked input dimensions.
+  (def- extra-hint ((x Tensor) (eins any) (shapes any) (dts any) (out-n i64)) -> any
+    (let* ((nd (tensor-node x)) (op (cadr nd)) (attrs (at nd 3)) (odt (tensor-dtype x)) (osh (tensor-shape x)) (n (length shapes)))
+      (case op
           ((sum reduce-max)
            (if (and (fx= n 1) (eq (car dts) odt) (flat-list-p attrs 2) (or (null (car attrs)) (fixnump (car attrs)))
                     (or (eq (cadr attrs) t) (null (cadr attrs))))
@@ -1926,17 +1932,6 @@
                         (equal osh (reduce-out-shape sh (if (null ax) -1 ax) (cadr attrs) 0))
                         (fx= out-n (flat-prod (list (car dims) (at dims 2)) 2 1)) (or (eq op 'sum) (fx> (cadr dims) 0)))
                  (cons op (cons odt dims)) nil)) nil))
-          ((eq ne lt le gt ge)
-           (if (and (null attrs) (eq odt 'bool) (equal shapes (list osh osh))
-                    (or (eq (car dts) 'f32) (eq (car dts) 'f64)) (eq (cadr dts) (car dts)))
-             (list 'cmp op (car dts)) nil))
-          (where
-           (let ((cop (where-cmp-op x eins)))
-             (cond ((and (not (null cop)) (null attrs) (equal shapes (list osh osh osh osh)) (equal dts (list odt odt odt odt)))
-                    (list 'where-cmp cop odt))
-                   ((and (null attrs) (equal shapes (list osh osh osh)) (eq (car dts) 'bool)
-                         (eq (cadr dts) odt) (eq (at dts 2) odt)) (list 'where odt out-n))
-                   (t nil))))
           ((matmul bmm)
            (if (and (null attrs) (fx= n 2) (eq (car dts) odt) (eq (cadr dts) odt))
              (kern/flat-mm-args op odt (car shapes) (cadr shapes) osh) nil))
@@ -1961,10 +1956,8 @@
                     (inner (flat-range ref (fx+ ax 1) (length ref))) (lens (collect-axis-lens-loop eins ax nil)))
                (if (and (fx>= outer 0) (fx>= inner 0) (fx= out-n (flat-prod (list outer inner (flat-sum lens 0)) 3 1)))
                  (list 'concat odt outer inner lens out-n) nil)) nil))
-          (else nil)))))
-  ;; True iff realized inputs hand a flat kernel buffers their dtypes allow. Materializing a strided
-  ;; or offset input always yields a pvec of the declared count, so only a contiguous exact buffer,
-  ;; which a kernel would read as it is, can carry the wrong type (an f32-vec of i64 indices, say).
+          (else nil))))
+  ;; Only exact contiguous buffers are used as-is. Materializing a view yields a pvec.
   (def- flat-bufs-ok-p ((ts any)) -> bool
     (or (null ts) (and (let ((t (car ts)))
                          (or (not (and (tensor-contiguous-p t) (fx= (tensor-offset t) 0)
@@ -1972,21 +1965,28 @@
                              (pure-type-ok-p t))) (flat-bufs-ok-p (cdr ts)))))
   ;; Only where-cmp may name a different input list. Its derivation ties all four inputs to
   ;; the comparison and branches by identity. Never trust an earlier check of a same-ID twin.
-  (def check-flat-hint ((x Tensor) (fused any)) -> bool
+  (def- check-hint-with ((x Tensor) (fused any) (extra ExtraHint)) -> bool
     (let* ((nd (tensor-node x)) (args (flat-args fused)) (hins (if (pairp args) (cadr fused) nil)))
       (if (and (pairp hins) (primitive-node-p x nd)
                (if (eq (car args) 'where-cmp) (tensor-list-n-p hins 4) (eq (at nd 2) hins))
-               (pure-types-ok-p hins) (equal args (flat-expected x hins)))
+               (pure-types-ok-p hins) (equal args (flat-expected x hins extra)))
         t (error "ml-eval-pure: invalid flat hint"))))
+  ;; Validate the complete flat schema for graph capture and opt-in kernels.
+  (def check-flat-hint ((x Tensor) (fused any)) -> bool (check-hint-with x fused extra-hint))
   ;; Validate data-only hints but execute the primitive itself, without linking opt-in kernels.
-  (def- require-ops ((x Tensor) (fused any) (ins any)) -> any
+  (def- require-ops ((x Tensor) (fused any) (ins any) (extra ExtraHint)) -> any
     (if (and (pairp fused) (eq (car fused) 'flat))
-      (if (and (check-flat-hint x fused) (or (not (pairp ins)) (flat-bufs-ok-p ins)))
+      (if (and (check-hint-with x fused extra) (or (not (pairp ins)) (flat-bufs-ok-p ins)))
         'primitive (error "ml-eval-pure: invalid flat buffer"))
       (error "ml-eval-pure: op requires ml.ops/ml-eval-pure")))
+  ;; Read realized views or pointwise DAGs (including reshape and broadcast). Validate hints
+  ;; as usual, but reject lazy reindexing and non-pointwise kernels instead of linking them.
+  (def tensor-to-list-pointwise ((x Tensor)) -> (list any)
+    (let ((memo (eval-dag-loop (list (cons nil x)) (map)
+                  (lambda (y f ins) (require-ops y f ins (lambda (_x _inputs _shapes _dts _n) nil)))
+                  (lambda (_out op _ins _attrs _dt) (error (cat "tensor-to-list-pointwise: unsupported op " (str op)))))))
+      (realized-list (car (get memo (tensor-id x))))))
   ;; Collects contiguous buffers for realized inputs, as pvecs when a deferred kernel needs them.
-  ;; Kernels call this themselves, so the primitive evaluator never materializes a hint's inputs.
   (def ml-eval-bufs ((ins (list Tensor)) (as-pvec bool)) -> (list any) (collect-pvecs-loop ins as-pvec nil))
-  ;; Evaluates primitive Tensor DAGs or lists of them, validating flat hints before running
-  ;; each node itself. Fused and deferred ops still require ml.ops/ml-eval-pure.
-  (def ml-eval-pure ((target any)) -> any (ml-eval-with target require-ops)))
+  ;; Evaluate primitive DAGs with all flat hints checked. Domain fusions still require ml.ops.
+  (def ml-eval-pure ((target any)) -> any (ml-eval-with target (lambda (x f ins) (require-ops x f ins extra-hint)))))

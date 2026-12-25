@@ -441,6 +441,13 @@
 (def- hint-on ((t ten/Tensor) (args any)) -> ten/Tensor
   (with-flat-hint t (at (ten/tensor-node t) 2) args))
 
+;; Like hint-on, but leaves junk after the spec's arguments, which no argument list can express.
+(def- with-spec-junk ((t ten/Tensor) (args any)) -> ten/Tensor
+  (let ((nd (ten/tensor-node t)))
+    (ten/make-tensor (ten/tensor-id-lo t) (ten/tensor-id-hi t) (ten/tensor-dtype t) (ten/tensor-shape t)
+                     (ten/tensor-strides t) (ten/tensor-offset t) (ten/tensor-storage t)
+                     (list 'op (cadr nd) (at nd 2) (at nd 3) nil (list 'pure-fuse 'flat (at nd 2) args 'junk)))))
+
 ;; True iff both ml.ops evaluators reject t rather than running a kernel for it.
 (def- flat-ops-rejected-p ((t ten/Tensor)) -> bool !try
   (and (eq (at (xa-try (lambda () (ops/ml-eval-core t))) 0) 'err)
@@ -449,7 +456,8 @@
 ;; Rejects a crafted hint in every evaluator, the primitive one included.
 (def- reject-flat ((label str) (t ten/Tensor)) -> bool !try
   (check (cat "an evaluator accepted " label)
-         (and (eq (at (xa-try (lambda () (ten/ml-eval-pure t))) 0) 'err) (flat-ops-rejected-p t))))
+         (and (eq (at (xa-try (lambda () (ten/ml-eval-pure t))) 0) 'err)
+              (eq (at (xa-try (lambda () (ten/tensor-to-list-pointwise t))) 0) 'err) (flat-ops-rejected-p t))))
 
 ;; Rejects a deferred node carrying a hint in every evaluator and in graph capture.
 (def- reject-flat-capture ((label str) (t ten/Tensor)) -> bool !try
@@ -620,6 +628,44 @@
   (ten/make-tensor (ten/tensor-id-lo t) (ten/tensor-id-hi t) (ten/tensor-dtype t) (ten/tensor-shape t)
                    (ten/tensor-strides t) (ten/tensor-offset t) (list 'pure-buf buf) (ten/tensor-node t)))
 
+;; The small list reader shares the validated walk, but cannot silently pull in a general kernel.
+(def- test-pointwise-list () -> bool !try
+  (let* ((a (ten/tensor-from-f64-list '(2 2) '(1.0 2.0 3.0 4.0))) (b (ten/t-transpose a 0 1))
+         (c (ops/t-lt a b)) (w (ops/t-where c (ops/t-neg b) a))
+         (out (ops/t-add w (ten/tensor-scalar-f64 0.5))) (mm (ops/t-matmul a b))
+         (bad (hint-on c '(cmp gt f64))) (good-first (ops/t-where c bad c)) (bad-first (ops/t-where bad c bad))
+         (bm (ops/t-bmm (ten/tensor-from-f64-list '(1 2 2) '(1.0 2.0 3.0 4.0))
+                        (ten/tensor-from-f64-list '(1 2 2) '(5.0 6.0 7.0 8.0))))
+         (rs (ten/make-op-tensor-raw 'sum 'f64 '(2) (list a) '(1 nil))))
+    (check "pointwise reader handles views, broadcast, unary and fused where-cmp"
+           (and (equal (ten/tensor-to-list-pointwise b) '(1.0 3.0 2.0 4.0))
+                (equal (ten/tensor-to-list-pointwise out) (ten/tensor-to-list out))
+                (equal (ten/tensor-to-list-pointwise out) '(1.5 -2.5 3.5 4.5))))
+    (check "pointwise reader distinguishes an empty result from an unsupported lazy reindex"
+           (and (null (ten/tensor-to-list-pointwise (ops/t-neg (ten/tensor-from-f64-list '(0) nil))))
+                (eq (at (xa-try (lambda () (ten/tensor-to-list-pointwise (ten/t-transpose out 0 1)))) 0) 'err)
+                (equal (ten/tensor-to-list (ten/t-transpose out 0 1)) '(1.5 3.5 -2.5 4.5))))
+    (check "pointwise reader rejects an unhinted matrix op, but can read its realized buffer"
+           (and (eq (at (xa-try (lambda () (ten/tensor-to-list-pointwise mm))) 0) 'err)
+                (equal (ten/tensor-to-list-pointwise (ten/ml-eval-pure mm)) (ten/tensor-to-list mm))))
+    (check "pointwise reader rejects a lazy unhinted bmm"
+           (let ((r (xa-try (lambda () (ten/tensor-to-list-pointwise bm)))))
+             (and (null (ten/tensor-storage bm)) (null (cddr (cddr (ten/tensor-node bm)))) (eq (at r 0) 'err)
+                  (equal (str (at r 1)) "tensor-to-list-pointwise: unsupported op bmm"))))
+    (check "pointwise reader rejects a raw unhinted sum"
+           (let ((r (xa-try (lambda () (ten/tensor-to-list-pointwise rs)))))
+             (and (null (ten/tensor-storage rs)) (null (cddr (cddr (ten/tensor-node rs)))) (eq (at r 0) 'err)
+                  (equal (str (at r 1)) "tensor-to-list-pointwise: unsupported op sum"))))
+    (check "pointwise reader reads a realized bmm"
+           (and (equal (ten/tensor-to-list-pointwise (ten/ml-eval-pure bm)) (ten/tensor-to-list bm))
+                (equal (ten/tensor-to-list bm) '(19.0 22.0 43.0 50.0))))
+    (check "pointwise reader reads a realized sum"
+           (and (equal (ten/tensor-to-list-pointwise (ten/ml-eval-pure rs)) (ten/tensor-to-list rs))
+                (equal (ten/tensor-to-list rs) '(3.0 7.0))))
+    (check "pointwise reader checks same-ID comparison twins in either order"
+           (and (eq (at (xa-try (lambda () (ten/tensor-to-list-pointwise good-first))) 0) 'err)
+                (eq (at (xa-try (lambda () (ten/tensor-to-list-pointwise bad-first))) 0) 'err)))))
+
 ;; Checks the packed bool storage, cmp hints, and the fused where-cmp hint against the primitive
 ;; loops. The ml.ops evaluators run the SIMD kernels, while ml.tensor runs the node itself, and for
 ;; where-cmp that means building the cond nobody else needed, so exact agreement is the whole point.
@@ -755,6 +801,10 @@
     (reject-flat-capture "where-cmp with a rebuilt a"
                          (with-flat-hint w (list (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)) b x y)
                                          '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp with a rebuilt b"
+                         (with-flat-hint w (list a (with-shape b '(2 3)) x y) '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp with a rebuilt x"
+                         (with-flat-hint w (list a b (with-shape x '(2 3)) y) '(where-cmp lt f32)))
     (reject-flat-capture "where-cmp with swapped branches" (with-flat-hint w (list a b y x) '(where-cmp lt f32)))
     (reject-flat-capture "where-cmp with a stranger for y" (with-flat-hint w (list a b x o) '(where-cmp lt f32)))
     (reject-flat-capture "where-cmp naming the node's own inputs" (hint-on w '(where-cmp lt f32)))
@@ -795,6 +845,19 @@
                                   '(where f32 3)))
     (reject-flat-capture "where with trailing hint arguments"
                          (hint-on (ops/t-where mask x y) '(where f32 6 9)))
+    ;; Raw nodes skip the constructor checks, so the hint schema alone must refuse these input dtypes.
+    (reject-flat "raw lt over f32 and f64 inputs"
+                 (hint-on (ten/make-op-tensor-raw 'lt 'bool '(2 3) (list a b64) nil) '(cmp lt f32)))
+    (reject-flat "raw where with an f32 condition"
+                 (hint-on (ten/make-op-tensor-raw 'where 'f32 '(2 3) (list a x y) nil) '(where f32 6)))
+    (reject-flat "raw where with an i64 condition"
+                 (hint-on (ten/make-op-tensor-raw 'where 'f32 '(2 3)
+                                                  (list (ten/tensor-from-i64-list '(2 3) '(1 0 1 0 1 0)) x y) nil)
+                          '(where f32 6)))
+    (reject-flat "raw f32 where with an f64 y"
+                 (hint-on (ten/make-op-tensor-raw 'where 'f32 '(2 3) (list mask x b64) nil) '(where f32 6)))
+    (reject-flat "lt with junk after the flat spec arguments"
+                 (with-spec-junk c '(cmp lt f32)))
     t))
 
 ;; Builds a shared DAG n levels deep, doubling the previous level at each step.
@@ -1376,6 +1439,7 @@
                 (matrix-rejected-p small (hint-on small '(matmul f32 4 4 7)))
                 (matrix-rejected-p mm (with-shape mm '(8 4)))
                 (matrix-rejected-p mm (flat-node mm 'matmul (list a b) '(1) args))
+                (matrix-rejected-p mm (flat-node mm 'matmul (list a (with-shape b '(4 8 1))) nil args))
                 (matrix-rejected-p mm (flat-node mm 'matmul (list a (with-dtype b 'f64)) nil args))
                 (matrix-rejected-p mm (flat-node mm 'matmul (list (with-buf a (f64-vec-make 16 0.0)) b) nil args))))
     (check "bmm eligibility and numerical parity in both precisions"
@@ -1728,6 +1792,7 @@
   (test-grad-and-capture)
   (test-flat-primitives)
   (test-matrix-hints)
+  (test-pointwise-list)
   (test-invalid-flat-hints)
   (test-cmp-and-where-cmp)
   (test-invalid-cmp-hints)

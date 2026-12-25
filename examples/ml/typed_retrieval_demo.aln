@@ -69,7 +69,7 @@
   (let* ((p (ten/tensor-from-f64-list '(2) '(1.0 -1.0)))
          (g (ten/tensor-from-f64-list '(2) '(0.5 -0.25)))
          (cfg (opt/make-adamwcfg 0.01 0.9 0.999 1e-8 0.1)))
-    (ten/tensor-to-list (car (opt/adamw-step-cfg p g (opt/adamw-init p) cfg)))))
+    (ten/tensor-to-list-pointwise (car (opt/adamw-step-cfg p g (opt/adamw-init p) cfg)))))
 
 ;; Prints each section of the demo.
 (def xa-cli-main () -> i64 !io
