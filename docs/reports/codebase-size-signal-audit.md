@@ -119,7 +119,7 @@ Low-value, duplicate, and over-verbose pockets found:
   - tests/ml/pure_aln_gpu_sm90a_bridge_test.aln (4,356 LOC), m40_serve_cuda_pure_aln_test.aln (3,688 LOC), and ptx_emit_cabi_test.aln (3,540 LOC).
 - Manually unrolled giant synthetic functions: 102 test functions exceed 200 LOC (46,405 LOC combined).
   The worst cases are literal unrolled local-variable sequences written out line-by-line to force large
-  stack frames: tests/acr/t27_large_frame_stack_guard.aln (6,115 LOC with two 3,000-line functions big-rec
+  stack frames: tests/acr/memory/t27_large_frame_stack_guard.aln (6,115 LOC with two 3,000-line functions big-rec
   and big-leaf), tests/regress/opus_r5-r15/codegen/opus_r15_bex64_backend_tables.aln (2,245 LOC, 2,103-line function
   huge), tests/regress/neon1-4/backend_and_runtime/neon1_r15_a64_sb_guard.aln (2,007-line function big-frame-rec),
   tests/regress/neon1-4/backend_and_runtime/neon1_r15_a64_frame_abi_edge.aln (2,305 LOC with two 1,125-line functions), and

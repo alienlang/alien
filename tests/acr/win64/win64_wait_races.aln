@@ -1,0 +1,302 @@
+;;; tests/acr/win64/win64_wait_races.aln -- Wave 2 lost-wake, timer and scheduling checks for the Windows ACR port.
+;;; Usage: win64_wait_races.exe -- <workers>
+;;;   <workers> repeats ALIEN_ACR_WORKERS. One worker selects the CPU-hog timing check, more require
+;;;   measured parallel speedup. The runner also compares child CPU time with wall time.
+;;; Spurious returns, low-word rollover, clock failure, startup rollback and stop need fault injection inside
+;;; the runtime. A user program cannot force them, so the runner reports them as skipped.
+
+(import acr_supervisor :as sup)
+
+;; Abort with a label that names the failed check.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "win64_wait_races FAIL: " label))))
+
+;; Whole milliseconds since t0, rounded down.
+(def- ms-since ((t0 i64)) -> i64 !io
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Deterministic work whose result depends on every iteration.
+(def- work ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (work (fx- n 1) (fxxor (fxand (fx+ (fx* acc 1103515245) 12345) 2147483647) (fxand n 65535)))))
+
+;; Advance a small generator. Runs are reproducible for a given pair and round.
+(def- next-rand ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;;; Wake races ---------------------------------------------------------------------------------------------
+
+;; Reply after a varying delay. Zero lands before the asker has handed back its stack, longer ones sweep
+;; through the park and into the time after it.
+(def- racer ((x i64)) !actors
+  (let ((m (recv)))
+    (if (eq m 'stop) nil
+      (let ((delay (fxmod x (nth 2 m))))
+        (check "racer work" (fx>= (work delay 1) 0))
+        (send (nth 0 m) (nth 1 m))
+        (racer (next-rand x))))))
+
+;; Each round has exactly one reply. A lost wake times out, a duplicate one shifts the sequence.
+(def- ask-loop ((me pid) (peer pid) (i i64) (n i64) (spread i64)) -> i64 !actors
+  (if (fx>= i n) i
+    (let ((_s (send peer (list me i spread))) (r (recv-timeout 20000)))
+      (check (cat "wake " (str i) " of spread " (str spread)) (and (pairp r) (equal (cdr r) i)))
+      (ask-loop me peer (fx+ i 1) n spread))))
+
+;; Sweep three delay ranges with one peer.
+(def- race-actor ((parent pid) (id i64) (n i64)) !actors
+  (let* ((me (self)) (peer (spawn racer (list (fx+ id 1))))
+         (a (ask-loop me peer 0 n 1)) (b (ask-loop me peer 0 n 60)) (c (ask-loop me peer 0 n 3000)))
+    (send peer 'stop)
+    (check "no message left over" (null (recv-timeout 0)))
+    (send parent (list 'raced id (fx+ a (fx+ b c))))))
+
+;; Send i..n-1, alternating bursts with pauses close to the consumer's own deadline.
+(def- edge-producer ((to pid) (i i64) (n i64)) !actors
+  (if (fx>= i n) nil
+    (progn (send to i)
+      (if (fx= (fxand i 3) 3) (recv-timeout (fxand (fxshr i 2) 3)) nil)
+      (edge-producer to (fx+ i 1) n))))
+
+;; Timeouts and arrivals compete. Whatever wins, each message must arrive once and in order.
+(def- edge-consumer ((want i64) (n i64) (t0 i64)) -> i64 (!io !actors)
+  (if (fx>= want n) want
+    (let ((r (recv-timeout (fxand want 1))))
+      (if (null r)
+        (progn (check (cat "arrivals stopped at " (str want)) (fx< (ms-since t0) 20000)) (edge-consumer want n t0))
+        (progn (check (cat "arrival order at " (str want)) (equal (cdr r) want))
+          (edge-consumer (fx+ want 1) n (sys-time-ns)))))))
+
+;; Run one producer against one deadline-bound consumer and report the delivered count.
+(def- edge-actor ((parent pid) (id i64) (n i64)) (!io !actors)
+  (spawn edge-producer (list (self) 0 n))
+  (send parent (list 'raced id (edge-consumer 0 n (sys-time-ns)))))
+
+;; Next report from a monitored child. A crash names itself here instead of turning into a timeout.
+(def- report ((ms i64)) -> (list any) !actors
+  (let* ((r (recv-timeout ms)) (m (if (pairp r) (cdr r) (list 'timeout))))
+    (if (not (eq (nth 0 m) 'down)) m
+      (progn (check (cat "child ended with " (format-sexp m)) (eq (nth 2 m) 'normal)) (report ms)))))
+
+;; Normal exit notices may trail the reports. Drain exactly the ones still owed before the next phase.
+(def- settle ((left i64)) -> bool !actors
+  (or (fx<= left 0)
+      (let ((r (recv-timeout 2000)))
+        (check "mailbox holds only normal exits"
+          (or (null r) (and (pairp (cdr r)) (eq (nth 0 (cdr r)) 'down) (eq (nth 2 (cdr r)) 'normal))))
+        (or (null r) (settle (fx- left 1))))))
+
+;; Await n reports of the expected total, each id once.
+(def- await-raced ((left i64) (want i64) (mask i64)) -> i64 !actors
+  (if (fx<= left 0) mask
+    (let ((m (report 60000)))
+      (check (cat "race report, got " (format-sexp m)) (and (eq (nth 0 m) 'raced) (fx= (nth 2 m) want)))
+      (let ((bit (fxshl 1 (nth 1 m))))
+        (check "duplicate race report" (fx= (fxand mask bit) 0))
+        (await-raced (fx- left 1) want (fxor mask bit))))))
+
+;; Start n monitored actors from a constructor that receives each id.
+(def- (spawn-ids !e) ((i i64) (n i64) (start (fn (i64) pid !e))) -> bool (!actors !e)
+  (if (fx>= i n) t
+    (progn (monitor (start i))
+      (spawn-ids (fx+ i 1) n start))))
+
+;; Eight pairs of request races and eight of deadline races.
+(def- wake-phase ((me pid)) -> i64 (!io !actors)
+  (spawn-ids 0 8 (lambda ((i i64)) (spawn race-actor (list me i 1500))))
+  (check "request races" (fx= (await-raced 8 4500 0) 255))
+  (spawn-ids 0 8 (lambda ((i i64)) (spawn edge-actor (list me i 2000))))
+  (check "deadline races" (fx= (await-raced 8 2000 0) 255))
+  (settle 16)
+  16)
+
+;;; Timers -------------------------------------------------------------------------------------------------
+
+;; Sleep in an empty receive and report the elapsed time. The deadline must never be early.
+(def- sleeper ((parent pid) (ms i64)) (!io !actors)
+  (let* ((t0 (sys-time-ns)) (r (recv-timeout ms)) (ns (fx- (sys-time-ns) t0)))
+    (check "empty receive" (null r))
+    (check (cat (str ms) " ms receive returned early") (fx>= ns (fx* ms 1000000)))
+    (send parent (list 'slept ms (fx/ ns 1000000)))))
+
+;; Timers must fire by deadline, not by insertion order.
+(def- await-slept ((want (list i64)) (slack i64)) -> bool !actors
+  (if (null want) t
+    (let ((m (report 20000)))
+      (check (cat "timer order, want " (str (car want)) " got " (format-sexp m))
+        (and (eq (nth 0 m) 'slept) (fx= (nth 1 m) (car want)) (fx<= (nth 2 m) (fx+ (car want) slack))))
+      (await-slept (cdr want) slack))))
+
+;; Park the longest timer first and let the worker go idle on it. Each later one must cut that wait short.
+(def- timer-phase ((me pid)) -> i64 (!io !actors)
+  (spawn sleeper (list me 2500))
+  (recv-timeout 50)
+  (spawn sleeper (list me 1200))
+  (recv-timeout 50)
+  (spawn sleeper (list me 700))
+  (recv-timeout 50)
+  (spawn sleeper (list me 40))
+  (await-slept '(40 700 1200 2500) 250)
+  4)
+
+;;; One worker ---------------------------------------------------------------------------------------------
+
+;; Occupy the worker without receiving, then report. The answer proves that it was still running.
+(def- hog ((parent pid) (n i64)) !actors
+  (send parent 'hog-up)
+  (send parent (list 'hog-done (work n 1))))
+
+;; A 20 ms empty receive beside a CPU hog: never early, and back within 250 ms.
+(def- hog-samples ((i i64) (n i64)) -> i64 (!io !actors)
+  (if (fx>= i n) i
+    (let* ((t0 (sys-time-ns)) (r (recv-timeout 20)) (ns (fx- (sys-time-ns) t0)))
+      (check "hog ended before the samples" (null r))
+      (check "20 ms receive returned early beside a hog" (fx>= ns 20000000))
+      (check (cat "20 ms receive took " (str (fx/ ns 1000000)) " ms beside a hog") (fx<= ns 250000000))
+      (hog-samples (fx+ i 1) n))))
+
+;; The hog has far more work than twenty samples can take, but still ends before the case deadline.
+(def- hog-phase ((me pid)) -> i64 (!io !actors)
+  (spawn hog (list me 1500000000))
+  (check "hog started" (equal (recv-timeout 20000) (cons 'ok 'hog-up)))
+  (let ((n (hog-samples 0 20)) (r (recv-timeout 120000)))
+    (check "hog finished" (and (pairp r) (eq (nth 0 (cdr r)) 'hog-done)))
+    n))
+
+;;; Several workers ----------------------------------------------------------------------------------------
+
+;; Uneven units: a fixed split between workers would leave some idle, so finishing early needs stealing.
+(def- units ((id i64)) -> i64
+  (if (fx= (fxand id 7) 0) 6 1))
+
+;; Work split into units. The id is mixed in so that no two actors have the same answer.
+(def- unit-sum ((left i64) (iters i64) (acc i64)) -> i64
+  (if (fx<= left 0) acc
+    (unit-sum (fx- left 1) iters (fxxor (fx* (fxand acc 1048575) 31) (work iters (fx+ left acc))))))
+
+;; Compute one share and report its checksum.
+(def- share-actor ((parent pid) (id i64) (iters i64)) !actors
+  (send parent (list 'share id (unit-sum (units id) iters (fx+ id 1)))))
+
+;; Serial reference on main, computed by the same function.
+(def- reference ((i i64) (n i64) (iters i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (reference (fx+ i 1) n iters (cons (unit-sum (units i) iters (fx+ i 1)) acc))))
+
+;; Each share must arrive once with the right checksum.
+(def- await-shares ((left i64) (want (list i64)) (mask i64)) -> i64 !actors
+  (if (fx<= left 0) mask
+    (let ((m (report 60000)))
+      (check (cat "share report, got " (format-sexp m)) (eq (nth 0 m) 'share))
+      (let ((id (nth 1 m)))
+        (check (cat "share checksum " (str id)) (fx= (nth 2 m) (nth id want)))
+        (check (cat "share " (str id) " ran twice") (fx= (fxand mask (fxshl 1 id)) 0))
+        (await-shares (fx- left 1) want (fxor mask (fxshl 1 id)))))))
+
+;; Publish every share from one actor, so another worker can get one only by stealing or overflow.
+(def- burst-actor ((parent pid) (i i64) (n i64) (iters i64)) !actors
+  (if (fx>= i n) nil
+    (progn (spawn share-actor (list parent i iters))
+      (burst-actor parent (fx+ i 1) n iters))))
+
+;; Every share is published by one worker, so finishing clearly faster than serial needs another to take some.
+(def- steal-phase ((me pid) (workers i64)) -> i64 (!io !actors)
+  (let* ((iters 12000000) (t0 (sys-time-ns)) (want (reference 0 24 iters nil)) (serial (ms-since t0))
+         (t1 (sys-time-ns)) (_b (spawn burst-actor (list me 0 24 iters))) (mask (await-shares 24 want 0))
+         (elapsed (ms-since t1)))
+    (check "every share" (fx= mask 16777215))
+    (check (cat "no parallel execution: serial " (str serial) " ms, " (str workers) " workers " (str elapsed) " ms")
+      (or (fx= workers 1) (fx< (fx* elapsed 100) (fx* serial 80))))
+    24))
+
+;; Wait for one message with a hard timeout, failing with `label` if timed out.
+(def- wait-msg ((label str) (ms i64)) (!io !actors)
+  (let ((r (recv-timeout ms)))
+    (check (cat label " timed out") (pairp r))
+    (cdr r)))
+
+;; Concurrent multi-argument prints must stay line-atomic (one dirty-I/O write per line).
+(def- print-worker ((me pid) (id i64) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n) (progn (send me (list 'p-done id)) t)
+    (progn (print "ATOM" id i "PAYLOAD_WIN64_LINE_CHECK")
+      (print-worker me id (fx+ i 1) n))))
+
+;; Run two concurrent printing actors and await completion.
+(def- print-phase ((me pid)) -> i64 (!io !actors)
+  (let ((_a (spawn print-worker (list me 1 0 30))) (_b (spawn print-worker (list me 2 0 30))))
+    (let ((m1 (wait-msg "print 1" 15000)) (m2 (wait-msg "print 2" 15000)))
+      (check "print workers" (and (eq (car m1) 'p-done) (eq (car m2) 'p-done))) 60)))
+
+;; Build a non-trivial list to exercise wire encoding during spawn cancellation.
+(def- big-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (big-list (fx- n 1) (cons n acc))))
+
+;; Kill actors repeatedly while they encode large spawn argument lists.
+(def- spawn-kill-phase ((me pid) (i i64) (n i64)) -> i64 (!io !actors)
+  (if (fx>= i n) n
+    (let* ((payload (big-list 64 nil))
+           (v (spawn (lambda ()
+                       (send me 'sp-ready)
+                       (let ((c (spawn (lambda ((_xs (list i64))) nil) (list payload))))
+                         (send me (list 'sp-child c)))) nil))
+           (_m (monitor v)) (_r (wait-msg "sp-ready" 15000)))
+      (sup/exit-actor v 'kill)
+      (let ((d (wait-msg "sp-down" 15000)))
+        (if (eq (car d) 'sp-child) (wait-msg "sp-down2" 15000) d))
+      (spawn-kill-phase me (fx+ i 1) n))))
+
+;; Repeat `s` by doubling until length >= `n`, then slice to exact `n` bytes.
+(def- repeat-fill ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (repeat-fill (cat s s) n)))
+
+;; Emit 15 8 KiB lines per worker over a pipe to stress concurrent large line-atomic stdout writes.
+;; Deterministic short WriteFile retry serialization is separately verified in win64_acr_coff_test.aln.
+(def- big-print-worker ((parent pid) (id i64) (body str) (i i64) (n i64)) (!io !actors)
+  (if (fx>= i n) (send parent (list 'bp-done id))
+    (progn
+      (print "BIG" id i body "PAYLOAD_WIN64_BIG_CHECK")
+      (big-print-worker parent id body (fx+ i 1) n))))
+
+(def- wait-bp-done ((k i64)) -> bool (!io !actors)
+  (if (fx<= k 0) t
+    (let ((m (wait-msg "big print worker" 30000)))
+      (check "big print worker done" (eq (car m) 'bp-done))
+      (wait-bp-done (fx- k 1)))))
+
+(def- big-print-phase ((me pid)) -> i64 (!io !actors)
+  (let ((b1 (repeat-fill "A" 8192)) (b2 (repeat-fill "B" 8192))
+        (b3 (repeat-fill "C" 8192)) (b4 (repeat-fill "D" 8192)))
+    (spawn big-print-worker (list me 1 b1 0 15))
+    (spawn big-print-worker (list me 2 b2 0 15))
+    (spawn big-print-worker (list me 3 b3 0 15))
+    (spawn big-print-worker (list me 4 b4 0 15))
+    (wait-bp-done 4)
+    60))
+
+;; The worker count is an argument because the runtime does not expose it to user code.
+;; Mode "print" exercises concurrent multi-argument line-atomic stdout under 1 worker.
+;; Mode "print-big" exercises 4 concurrent actors writing 8 KiB lines through an anonymous pipe.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((arg0 (list-head-or (cli-args) "0")) (me (self)))
+    (cond
+      ((equal arg0 "print")
+       (let ((n (print-phase me)))
+         (check "mailbox empty at the end" (null (recv-timeout 0)))
+         (print (cat "PASS win64_wait_races: mode=print lines=" (str n)))
+         0))
+      ((equal arg0 "print-big")
+       (let ((n (big-print-phase me)))
+         (check "mailbox empty at the end" (null (recv-timeout 0)))
+         (print (cat "PASS win64_wait_races: mode=print-big lines=" (str n)))
+         0))
+      (t
+       (let ((workers (int arg0)))
+         (check "expected -- <workers>" (and (fx>= workers 1) (fx<= workers 64)))
+         (let* ((races (wake-phase me)) (timers (timer-phase me))
+                (hogs (if (fx= workers 1) (hog-phase me) 0))
+                (_kills (if (fx= workers 1) (spawn-kill-phase me 0 25) 0))
+                (shares (steal-phase me workers)))
+           (check "mailbox empty at the end" (null (recv-timeout 0)))
+           (print (cat "PASS win64_wait_races: workers=" (str workers) " races=" (str races) " timers=" (str timers)
+                       " hog_samples=" (str hogs) " shares=" (str shares)))
+           0))))))

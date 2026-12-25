@@ -169,7 +169,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 - Messages sent via `(send pid val)` are copied into the recipient's isolated heap, **except** immutable strings/binaries `>= 4 KB`, which are promoted once to off-heap atomic reference-counted `SHARED_BIN` buffers and shared across actors with zero copying.
 - **Zero-copy linear vector moves (`--acr`):**
   - Sending a uniquely owned `!i64-vec` or `!f64-vec` (`>= 64 KiB`) to a local actor remaps its pages into the receiver's heap (tens of microseconds for 8 MiB on x86-64), leaving the sender's vector empty and rejecting later uses at compile time.
-  - Use `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) to receive the vector as a fresh unique binding for in-place updates and forwarding ([details](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), [`tests/acr/t44_acr_linear_send.aln`](../tests/acr/t44_acr_linear_send.aln)).
+  - Use `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) to receive the vector as a fresh unique binding for in-place updates and forwarding ([details](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), [`tests/acr/memory/t44_acr_linear_send.aln`](../tests/acr/memory/t44_acr_linear_send.aln)).
 - Closures are rejected in actor messages on every backend (both stock and ACR) to preserve strict heap isolation.
 - Local messages and `spawn` arguments obey the same 256-level nesting cap as remote TCP messages: a deeper value fails cleanly in the sender with a catchable `Unserializable message value`, so every receiver, down to a 256 KB ACR green-actor stack, can decode what it is sent.
 
@@ -834,7 +834,7 @@ printf 'hello-acr\n' | ALIEN_ACR_WORKERS=1 ./proc_input --call main
 # => (0 "hello-acr" "")
 ```
 
-See the [subprocess and stdin fixture](../tests/acr/t18_acr_proc_readline.aln) for an interactive `proc-*` round-trip and a single-scheduler-worker progress check.
+See the [subprocess and stdin fixture](../tests/acr/dirty_io/t18_acr_proc_readline.aln) for an interactive `proc-*` round-trip and a single-scheduler-worker progress check.
 
 ---
 

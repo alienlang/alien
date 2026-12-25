@@ -48,7 +48,7 @@
 (def- run-fixture-bin ((bin str) (extra-args StrList) env-pairs (tsecs i64)) (!io !fs-ro !exec)
   (timed-exec tsecs env-pairs (cons bin extra-args)))
 
-;; Compile tests/acr/t_r98_acr_jtbl_restore.aln into an --acr -O2 x86-64 Android object (ACR objects take no
+;; Compile tests/acr/codegen/t_r98_acr_jtbl_restore.aln into an --acr -O2 x86-64 Android object (ACR objects take no
 ;; --strict-types), whose compile runs the same post-RA CFG verifier that once rejected its constant-forwarded
 ;; jump-table temp restores.
 (def- run-jtbl-android-obj ((tly Tally) (acr-comp str) (alien-cli (? str)) (work-dir str)) -> Tally (!io !fs-ro !exec)
@@ -697,7 +697,7 @@
         (record-pass tly "alien --acr fails closed on --trace/--profile(-json) (rc!=0, no ELF)")
         (record-fail tly "alien --acr fail-closed flags" e2)))))
 
-;; Stage 6d: Run tests/acr/t64_acr_dwarf_caps.aln (x86-64 part) under alien-run: `--acr -g` DWARF 4 / CFI / .symtab with
+;; Stage 6d: Run tests/acr/codegen/t64_acr_dwarf_caps.aln (x86-64 part) under alien-run: `--acr -g` DWARF 4 / CFI / .symtab with
 ;; a live gdb backtrace inside a green actor, the static --caps allow/reject matrix and --check-contracts in actors.
 (def- run-stage-dwarf-caps ((tly Tally) (alien-run any) (acr-comp str) (alien-cli any)) -> Tally (!io !fs-ro !exec)
   (if (or (null alien-run) (null alien-cli) (not (sh/exec-p alien-cli)))

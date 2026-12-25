@@ -198,7 +198,7 @@
       (record-skip tly (cat name " [aarch64 no binfmt_misc]: unshare -Urm with a private binfmt_misc mount not available"))
       (run-a64-lib-case tly acr-comp alien-cli qemu name "4" tsecs verbose nil nil " no binfmt_misc" pre))))
 
-;; Run tests/acr/t64_acr_dwarf_caps.aln --a64-only under alien-run with this suite's qemu-aarch64: `--acr -g` DWARF 4 /
+;; Run tests/acr/codegen/t64_acr_dwarf_caps.aln --a64-only under alien-run with this suite's qemu-aarch64: `--acr -g` DWARF 4 /
 ;; CFI / .symtab, the static --caps matrix and --check-contracts traps inside green actors on AArch64.
 (def- run-a64-dwarf-caps ((tly Tally) (acr-comp str) (alien-cli any) (qemu str)) -> Tally (!io !fs-ro !exec)
   (if (not (shard-own-p tly))

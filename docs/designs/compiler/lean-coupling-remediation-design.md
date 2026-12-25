@@ -428,7 +428,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (1,860 lines). Anchor: `diamond_preserves_callee_saved` at line 619.
 
 - Target: `src/acr/xa_acr_a64_switch.aln`.
-- Existing check: `tests/acr/t_hunta64_guard_frame.aln`.
+- Existing check: `tests/acr/memory/t_hunta64_guard_frame.aln`.
 - Guard margin only; the register model does not see post-allocation spills. Force polls with live integer
   and FP sentinels on AArch64 and compare with a non-preempted checksum and stack alignment.
 - References: `verify-acr`; `docs/acr.md:473`; `docs/designs/compiler/lean-provenance-audit.md:153`;
@@ -439,7 +439,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (1,208 lines). Anchor: `io_no_lost_wakeup` at line 294.
 
 - Target: `src/acr/xa_acr_runtime_sched.aln`.
-- Existing check: `tests/acr/t25_reactor_dio_handoff.aln`.
+- Existing check: `tests/acr/dirty_io/t25_reactor_dio_handoff.aln`.
 - Park/completion races, not the whole sequentially consistent protocol. Permute close, wake and
   cancellation; assert one terminal reply per request and no delivery to a recycled handle.
 - References: `verify-acr`; `R1654,1927`; `docs/acr.md:474`; `docs/designs/compiler/lean-provenance-audit.md:161`;
@@ -450,7 +450,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (4,289 lines). Anchor: `trace_zero_lost_wakeup` at line 2065.
 
 - Target: `src/acr/xa_acr_reactor_net.aln`.
-- Existing check: `tests/acr/t32_acr_sharded_epoll.aln`.
+- Existing check: `tests/acr/net/t32_acr_sharded_epoll.aln`.
 - Sharded reactor and keepalive only. Combine nursery pressure with close/reopen on the same descriptor and
   H3 reconnect; reject stale epoch delivery and verify pool credits return to baseline.
 - References: `verify-acr`; `docs/acr.md:475,493`; `docs/designs/compiler/lean-provenance-audit.md:153`;
@@ -484,7 +484,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (1,927 lines). Anchor: `dest_cache_refcount_conservation` at line 1128.
 
 - Target: `src/acr/xa_acr_runtime_sched.aln`.
-- Existing check: `tests/acr/t25_reactor_dio_handoff.aln`.
+- Existing check: `tests/acr/dirty_io/t25_reactor_dio_handoff.aln`.
 - Existing waiter handoff does not establish immediate-slot exclusivity. Race timer, kill and completion
   across worker migration; require at most one resume and no lost live waiter.
 - References: `verify-acr`; `docs/acr.md:473`; `docs/changelog/2026-12-05.md:66`;
@@ -495,7 +495,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (2,376 lines). Anchor: `trace_kill_cancellation` at line 2237.
 
 - Target: `src/acr/xa_acr_dirty_io_pool.aln`.
-- Existing check: `tests/acr/t14_kill_during_io.aln`.
+- Existing check: `tests/acr/lifecycle/t14_kill_during_io.aln`.
 - Kill during I/O is covered, not every pinned job state. Saturate the queue, cancel before and after pickup,
   then drain; require no stale reply, no stuck actor and reusable capacity.
 - References: `verify-acr`; `docs/acr.md:473`; `docs/designs/compiler/lean-provenance-audit.md:154`;
@@ -506,7 +506,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (1,155 lines). Anchor: `recycle_split_cycle_reachable` at line 1100.
 
 - Target: `src/acr/xa_acr_runtime_core.aln`.
-- Existing check: `tests/acr/t65_acr_oldgen_pool_inline_poll.aln`.
+- Existing check: `tests/acr/memory/t65_acr_oldgen_pool_inline_poll.aln`.
 - Pool churn tests exercise recycling. Keep aliases across minor and major collections at each slab-size
   transition; compare reachable graphs and assert bounded retained bytes after reap.
 - References: `verify-acr`; `docs/acr.md:473`; `docs/designs/compiler/lean-provenance-audit.md:154`;
@@ -517,7 +517,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (805 lines). Anchor: `stale_pid_never_delivered` at line 394.
 
 - Target: `src/acr/xa_acr_links.aln`.
-- Existing check: `tests/acr/t76_acr_wave2_lifecycle.aln`.
+- Existing check: `tests/acr/lifecycle/t76_acr_wave2_lifecycle.aln`.
 - Lifecycle regressions exist; epoch allocation is not the Lean transition relation. Replay immediate exit
   during spawn-link, unlink and node restart; check exact exit reason once and reject old destinations.
 - References: `verify-acr`; `docs/acr.md:117,473,484`; `docs/designs/compiler/lean-provenance-audit.md:143`;
@@ -539,7 +539,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (2,923 lines). Anchor: `hpack_reachable_witness` at line 2831.
 
 - Target: `lib/acr_quic_cc.aln`.
-- Existing check: `tests/acr/net/t38_acr_quic_h3.aln`.
+- Existing check: `tests/acr/net/quic/t38_acr_quic_h3.aln`.
 - H3 exchanges plus `t36_acr_h2.aln` cover protocols, not model transitions. Replay duplicate ACK/loss
   against a sent-packet ledger; drive `lib/acr_h2_hpack.aln` through evict/reinsert and compare decoded
   fields, beyond wire parsing.
@@ -552,7 +552,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (915 lines). Anchor: `twiceMajorities` at line 55.
 
 - Target: `lib/acr_raft.aln`.
-- Existing check: `tests/acr/net/t35_acr_raft_kv.aln`.
+- Existing check: `tests/acr/net/distribution/t35_acr_raft_kv.aln`.
 - The one-line `raft-majority` guard is not voter identity. Extend tie and large-tally tests across odd/even
   membership sizes, repeated votes, outsiders and configuration changes. Compare decisions to a distinct-voter
   set and reject a tie-accepting implementation. Reopen only for extraction of full distinct-voter quorum
@@ -564,7 +564,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (3,477 lines). Anchor: `recoverWal_chain` at line 573.
 
 - Target: `lib/acr_raft_store.aln`.
-- Existing check: `tests/acr/net/t_w11e_raft_wal_membership.aln`.
+- Existing check: `tests/acr/net/distribution/t_w11e_raft_wal_membership.aln`.
 - Snapshot, torn tail and membership tests exist. Cut each byte of a joint-configuration record and restart
   with and without a snapshot; compare committed prefix and active voters to a serial replay log.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/designs/compiler/lean-provenance-audit.md:151`;
@@ -575,7 +575,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (1,214 lines). Anchor: `graph_progress_or_cleanup` at line 453.
 
 - Target: `lib/acr_session.aln`.
-- Existing check: `tests/acr/t42_acr_sessions.aln`.
+- Existing check: `tests/acr/lifecycle/t42_acr_sessions.aln`.
 - Session exchanges do not implement the abstract dual graph verbatim. Generate bounded send/receive/cancel
   traces with peer exit and a full queue; require exactly one result or close and no subsequent successful
   send.
@@ -588,7 +588,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (859 lines). Anchor: `reserve_returned_on_reap` at line 422.
 
 - Target: `src/acr/xa_acr_runtime.aln`.
-- Existing check: `tests/acr/t31_acr_slab_sim.aln`.
+- Existing check: `tests/acr/memory/t31_acr_slab_sim.aln`.
 - Detach and reap stress is real. Combine with `t44_acr_linear_send.aln`: transfer, park, force GC, kill
   either side and verify one owner, exact bytes and one credit release.
 - References: `verify-acr`; `docs/acr.md:470,473`; `docs/designs/compiler/lean-provenance-audit.md:155`;
@@ -599,7 +599,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (4,173 lines). Anchor: `mut_deliver_without_spill_reorders` at line 2564.
 
 - Target: `src/acr/xa_acr_runtime_sched.aln`.
-- Existing check: `tests/acr/t71_acr_fanout_glane_stress.aln`.
+- Existing check: `tests/acr/scheduler/t71_acr_fanout_glane_stress.aln`.
 - Fan-in FIFO and kill storms exist. Alternate template hits and misses with different heap tails; compare
   restored payload hashes and live-credit counts against uncompressed message histories.
 - References: `verify-acr`; `docs/acr.md:475,491`; `docs/designs/compiler/lean-provenance-audit.md:155`;
@@ -610,7 +610,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (4,244 lines). Anchor: `feature_le_trans` at line 158.
 
 - Target: `src/acr/xa_acr_driver.aln`.
-- Existing check: `tests/acr/t_w13b_tree_shake.aln`.
+- Existing check: `tests/acr/codegen/t_w13b_tree_shake.aln`.
 - Feature-pruning cases cover several binary variants. Generate combinations of links, reactor and dirty I/O;
   compare minimal and full images for identical replies and absence of unused subsystem symbols.
 - References: `verify-acr`; `docs/acr.md:475,492`; `docs/changelog/2026-12-07.md:52`;
@@ -621,7 +621,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (1,713 lines). Anchor: `retire_ok_preserves_exact_stream` at line 839.
 
 - Target: `src/acr/xa_acr_uring_pbuf.aln`.
-- Existing check: `tests/acr/t60_acr_uring_pbuf.aln`.
+- Existing check: `tests/acr/io_uring/t60_acr_uring_pbuf.aln`.
 - Provided buffers are exercised. Force ring wrap with delayed completion after close, exhaust and refill the
   pool; require exact payloads, unique outstanding IDs and full recovery.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/changelog/2026-12-05.md:66`;
@@ -632,7 +632,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (2,379 lines). Anchor: `wit_result_then_notif` at line 1564.
 
 - Target: `src/acr/xa_acr_reactor_uring.aln`.
-- Existing check: `tests/acr/t_w11c_uring_p3_udp_sendzc.aln`.
+- Existing check: `tests/acr/io_uring/t_w11c_uring_p3_udp_sendzc.aln`.
 - UDP and zero-copy paths exist. Delay notification relative to the send completion, close and reuse the
   socket; compare peer bytes and ensure no early reuse or double credit. Require an actual zero-copy run.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/designs/compiler/lean-provenance-audit.md:156`;
@@ -805,7 +805,7 @@ known-answer and interoperability gates. Restrict claims to implementation corre
 - Target: `lib/acr_quic_tx.aln`.
 - Production caller: `build-packet` at `lib/acr_quic.aln:1192` calls `qtx/sku-can-initiate`.
 - Production caller: `api-key-update` at `lib/acr_quic.aln:1526` calls `qtx/sku-can-initiate`.
-- Existing check: `tests/acr/net/t_w11d_quic_gso_qpack_ku.aln`.
+- Existing check: `tests/acr/net/quic/t_w11d_quic_gso_qpack_ku.aln`.
 - The extracted schedule covers initialization and clearing, not reinitiation. Split the phase, first-packet
   and ACK predicate from `sku-can-initiate` (float parse blocker). Keep the live secret and slot checks.
   Prove no advance before acknowledgement. Kill a removed phase comparison. Exclude `ku-can-initiate`:

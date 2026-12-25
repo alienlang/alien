@@ -1,0 +1,49 @@
+;;; tests/acr/net/t_w5_acr_dns_kill_close.aln -- acr-dns-query-server releases its private UDP socket:
+;;;   a) on a plain receive timeout;
+;;;   b) when the querying actor is force-killed while it waits for the reply. A forced exit traps at the
+;;;      first poll after the cancelled wait, so the close has to run before that poll (one socket per kill
+;;;      leaked before). A kill that lands while the reply is being parsed is not covered: it needs a runtime
+;;;      release obligation.
+;;; Counts /proc/self/fd, so the runner builds it on Linux only.
+;;; Build: build/alien --acr --lib-dir lib --file tests/acr/net/t_w5_acr_dns_kill_close.aln --bin <out>
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+
+;; Abort with a diagnostic unless ok is truthy.
+(def- assert-ok ((label str) ok)
+  (if ok t (error (cat "t_w5_acr_dns_kill_close FAIL: " label))))
+
+;; Count this process's open descriptors (the directory handle itself adds a constant).
+(def- nfds () -> i64 (!io !fs-ro)
+  (len (sys-readdir "/proc/self/fd")))
+
+;; Query a server that never replies.
+(def- victim ((port i64) (timeout-ms i64)) -> i64 !io
+  (len (net/acr-dns-query-server "svc.alien.test" "127.0.0.1" port 1 timeout-ms)))
+
+;; Kill n queries, each after the silent server saw its datagram and the actor had time to park.
+(def- kill-parked ((sfd i64) (port i64) (n i64)) -> bool (!io !actors)
+  (if (fx= n 0) t
+    (let ((p (spawn victim (list port 60000))))
+      (monitor p)
+      (assert-ok "query reached the server" (pairp (net/acr-udp-recv-from sfd 512 5000)))
+      (recv-timeout 20)
+      (sup/exit-actor p 'kill)
+      (assert-ok "victim went down" (pairp (recv-timeout 5000)))
+      (kill-parked sfd port (fx- n 1)))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (let* ((sp (net/acr-udp-bind "127.0.0.1" 0))
+         (sfd (car sp))
+         (port (cdr sp))
+         (_warm (kill-parked sfd port 1))
+         (before (nfds)))
+    (assert-ok "timeout returns nil" (fx= (victim port 20) 0))
+    (assert-ok "timeout closes the socket" (fx= (nfds) before))
+    (net/acr-udp-recv-from sfd 512 5000)
+    (kill-parked sfd port 24)
+    (assert-ok "killed receives close their sockets" (fx= (nfds) before))
+    (net/acr-udp-close sfd)
+    (print "PASS t_w5_acr_dns_kill_close: kills=25 timeout=1 leaked=0")
+    0))

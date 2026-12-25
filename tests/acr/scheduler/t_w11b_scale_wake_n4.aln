@@ -1,0 +1,863 @@
+;;; tests/acr/scheduler/t_w11b_scale_wake_n4.aln
+;;; End-to-end ACR regression for Wave 11B:
+;;;   1. N4: a native-main Path-C GC before the first spawn honours ALIEN_ACR_OLD_POOL_CAP=0 (the slab it frees is
+;;;      unmapped, never pooled under the 64 MiB default), while an explicit 64 MiB cap still pools it.
+;;;   2. Barrier wake of stack-detached receivers (ALIEN_ACR_TC_CACHE=0) whose parked heap is only pid boxes and pairs:
+;;;      the zero-GC direct restore rebases every root (counted slots, root registers, TC ranges) across repeated
+;;;      park/wake rounds, verified by pid identity, sends to the restored pids and GC churn after each wake. Each
+;;;      receiver also waits for a token with a skipped (early . pid) envelope list checked after the wake.
+;;;      ALIEN_ACR_WAKE_STATS=1 must report
+;;;      direct_ok, direct_pair and direct_root, so the phase fails if rt_acr_park_heap_direct never restores.
+;;;   3. The same barrier with parked heaps that take the minor-GC restore (vectors on odd ids, nested lists, deep live
+;;;      sets; even ids hold plain heap strings + pairs and now take direct_ok), verifying both direct_ok and fallback_gc.
+;;;   4. Direct-string zero-GC restore (0B/7B/26B/96B strings + pairs, zero fallback_gc), per-worker SPSC mlane rings
+;;;      (same-sender mixed immediate/heap FIFO, detach-migration FIFO via --parkw-fifo, C1 link/unlink handoff deadlock
+;;;      regression, C2 varied-depth detach direct-slot regression, H1 immediate visibility, M1 exact MAX_MBOX=131072,
+;;;      and MAX_LIVE=1200 reclaim).
+;;;   Children re-exec this binary with environment overrides, plain and with --gc-size 65536 (GC64K).
+
+(import acr_supervisor :as sup)
+(import acr_test_helpers :as th)
+(import acr_pure_helpers :only (sum-list))
+
+;; Fail immediately with a phase-specific diagnostic message.
+(def- fail ((msg str)) -> i64
+  (error (cat "FAIL t_w11b_scale_wake_n4: " msg)))
+
+;; Integer following marker in s (e.g. "N4-VMSIZE="), or -1 when the marker is absent.
+(def- marker-int ((s str) (marker str)) -> i64
+  (let ((i (string-find s marker 0)))
+    (if (fx< i 0) -1 (th/first-int s (fx+ i (len marker)) (len s) 0 nil))))
+
+;; Re-exec self with extra env bindings, runtime flags and a CLI mode flag, supporting qemu-aarch64 transparently.
+(def- reexec-self ((env-kvs (list str)) (rt-flags (list str)) (mode-flag str)) -> (list any) (!io !fs-ro !exec)
+  (let* ((exe (nth 0 (sys-argv)))
+         (pre (append (list "/usr/bin/timeout" "120" "/usr/bin/env") env-kvs))
+         (tail (append rt-flags (list "--" mode-flag)))
+         (r0 (sys-exec (append pre (cons exe tail)) ""))
+         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (th/find-qemu) nil)))
+    (if (null q) r0 (sys-exec (append pre (cons q (cons exe tail))) ""))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: N4 pre-init old-gen pool cap
+;; ---------------------------------------------------------------------------
+
+;; Build a list of n fresh strings so native main's nursery overflows into old-gen Path-C collections.
+(def- build-strs ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (build-strs (fx- n 1) (cons (cat "n4-" (str n)) acc))))
+
+;; Trivial child proving the scheduler still works once started after the pre-spawn collections.
+(def- n4-kid ((parent pid) (v i64)) -> i64 !actors
+  (send parent (fx+ v 1))
+  0)
+
+;; Child mode --n4 (run with --gc-size 65536): native main collects (the first old-gen slab is a 64 KiB pool
+;; bucket that Path C releases) before any spawn, self or send, reports VmSize, then starts the scheduler.
+(def- run-n4-mode () -> i64 (!io !fs-ro !actors)
+  (let* ((a (len (build-strs 20000 nil)))
+         (b (len (build-strs 4000 nil)))
+         (vm (th/read-status-kb "VmSize:")))
+    (print (cat "N4-VMSIZE=" (str vm)))
+    (spawn n4-kid (list (self) (fx+ a b)))
+    (recv-match
+      (v (print (cat "N4-KID=" (str (int v)))))
+      ((:after 20000) (fail "n4 kid timeout")))
+    0))
+
+;; Run --n4 under ALIEN_ACR_OLD_POOL_CAP=cap and return its reported VmSize (KiB), failing on any child error.
+(def- n4-vmsize ((cap str)) -> i64 (!io !fs-ro !exec)
+  ;; Set the host environment before exec, including when binfmt starts QEMU. Its glibc arenas otherwise add
+  ;; 64 MiB apiece and default 128 KiB top-pad brk steps add +/-64 KiB noise to /proc/self/status, swamping
+  ;; the guest's 64 KiB slab delta. Pin both spellings of the glibc arena_max and top_pad settings.
+  (let* ((env (list (cat "ALIEN_ACR_OLD_POOL_CAP=" cap)
+                    "MALLOC_ARENA_MAX=1" "MALLOC_TOP_PAD_=0"
+                    "GLIBC_TUNABLES=glibc.malloc.arena_max=1:glibc.malloc.top_pad=0"))
+         (r (reexec-self env (list "--gc-size" "65536") "--n4"))
+         (out (nth 1 r))
+         (vm (marker-int out "N4-VMSIZE=")))
+    (if (not (and (fx= (nth 0 r) 0) (fx> vm 0) (fx= (marker-int out "N4-KID=") 24001)))
+      (fail (cat "n4 child cap=" cap " rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r)))
+      vm)))
+
+;; Phase 1: the pooling child keeps the freed slabs mapped; cap=0 unmaps them before the first spawn.
+;; Expect at least one 64 KiB slab's worth of difference, allowing 16 KiB for page-level noise.
+(def- phase1-n4 () -> i64 (!io !fs-ro !exec)
+  (let* ((pooled (n4-vmsize "67108864"))
+         (capped (n4-vmsize "0"))
+         (d (fx- pooled capped)))
+    (if (fx< d 48)
+      (fail (cat "N4: ALIEN_ACR_OLD_POOL_CAP=0 still pooled a pre-spawn main-thread slab (VmSize pooled="
+                 (str pooled) " cap0=" (str capped) " KiB)"))
+      d)))
+
+;; ---------------------------------------------------------------------------
+;; Phases 2-3: barrier wake of stack-detached receivers
+;; ---------------------------------------------------------------------------
+
+;; Allocate transient garbage to force minor collections while the restored heap is live.
+(def- churn ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc
+    (let ((s (cat "g" (str k) "-" (str acc))))
+      (churn (fx- k 1) (fx+ acc (len s))))))
+
+;; Pid-only receiver (two inline pid args, so its first parked heap is just two pid boxes): learns its id from the
+;; first release, then keeps only a 3-pair list (peer parent id) whose cars and cdrs point at pid boxes and pairs.
+(def- pid-worker ((parent pid) (peer pid)) -> i64 !actors
+  (send parent 'ready)
+  (recv-match
+    ((cons 'go id)
+     (send parent (list 'r1 id peer))
+     (pid-worker-2 (list peer parent id)))
+    ((:after 30000) (fail "pid-worker go1 timeout"))))
+
+;; Isolate the selective token wait from the other matches to reduce register pressure. The nested form spilled
+;; the skipped envelope into counted stack slots at O1 and O2, which direct_root deliberately excludes.
+(def- await-token () -> i64 !actors
+  (recv-match
+    ((cons 'tok _from) 0)
+    ((:after 30000) (fail "pid-worker token timeout"))))
+
+;; Forward the token through the restored peer pid, then churn before taking the skipped envelope to check
+;; that the rebased envelope and its pid remain live across allocations.
+(def- pid-worker-2 ((ring (list any))) -> i64 !actors
+  (recv-match
+    ('go
+     (send (nth 1 ring) (cons 'armed (nth 2 ring)))
+     (await-token)
+     (send (car ring) (cons 'tok (nth 2 ring)))
+     (let* ((id (int (nth 2 ring)))
+            (c (churn 40 id))
+            (parent (nth 1 ring)))
+       (recv-match
+         ((cons 'early ep)
+          (send parent (list 'r2 (fx+ id (fxand c 0)) (car ring) ep))
+          0)
+         ((:after 30000) (fail "pid-worker stashed message lost")))))
+    ((:after 30000) (fail "pid-worker go2 timeout"))))
+
+;; Build a depth-level nested list whose leaves sum to depth * v.
+(def- nest ((d i64) (v i64) (acc (list any))) -> (list any)
+  (if (fx<= d 0) acc (nest (fx- d 1) v (list v acc))))
+
+;; Sum the leaves of a nest list.
+(def- nest-sum ((xs (list any)) (acc i64)) -> i64
+  (if (null xs) acc (nest-sum (nth 1 xs) (fx+ acc (int (nth 0 xs))))))
+
+;; Heap receiver: parks holding a string, a list and a nested list besides its parent pid (minor-GC restore path).
+(def- heap-worker ((parent pid) (id i64) (depth i64)) -> i64 !actors
+  (let* ((s (cat "hw-" (str id) "-" (str (fx* id 7))))
+         (xs (list id (fx+ id 1) (fx+ id 2)))
+         (deep (nest depth id nil))
+         (v (if (fx= (fxand id 3) 2) (vec id (fx+ id 1)) nil)))
+    (send parent 'ready)
+    (recv-match
+      ('go
+       (let* ((c (churn 60 id))
+              (vv (if (null v) 0 (fx+ (vec-ref v 0) (vec-ref v 1)))))
+         (send parent (list 'h id (fx+ (len s) (fx+ (sum-list xs 0) (fx+ (nest-sum deep 0) (fx+ vv (fxand c 0)))))))
+         0))
+      ((:after 30000) (fail "heap-worker go timeout")))))
+
+;; Nesting depth of heap-worker id: a small live set for even ids, a larger one for odd ids.
+(def- heap-depth ((id i64)) -> i64
+  (if (fx= (fxand id 1) 0) 4 40))
+
+;; Expected heap-worker reply value for id.
+(def- heap-expect ((id i64)) -> i64
+  (let ((vv (if (fx= (fxand id 3) 2) (fx+ (fx* 2 id) 1) 0)))
+    (fx+ (len (cat "hw-" (str id) "-" (str (fx* id 7))))
+      (fx+ (fx+ (fx* 3 id) 3) (fx+ (fx* (heap-depth id) id) vv)))))
+
+;; Spawn n pid-workers; each one's peer is the previous one (the first one's peer is the parent). Returns the pids
+;; newest first.
+(def- spawn-pid-workers ((me pid) (i i64) (n i64) (prev pid) (acc (list pid))) -> (list pid) !actors
+  (if (fx> i n) acc
+    (let ((p (spawn pid-worker (list me prev))))
+      (spawn-pid-workers me (fx+ i 1) n p (cons p acc)))))
+
+;; Spawn heap-workers with ids i..hi.
+(def- spawn-heap-workers ((me pid) (i i64) (hi i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx> i hi) acc
+    (spawn-heap-workers me (fx+ i 1) hi (cons (spawn heap-worker (list me i (heap-depth i))) acc))))
+
+;; Consume n 'ready messages.
+(def- await-ready ((n i64)) -> i64 !actors
+  (if (fx<= n 0) 0
+    (recv-match
+      ('ready (await-ready (fx- n 1)))
+      ((:after 30000) (fail (cat "ready timeout with " (str n) " pending"))))))
+
+;; Send msg to every pid ('go releases a barrier; fixnum 1 hits rt_acr_deliver_imm_drop + the detached direct
+;; slot act+136; each pid-worker stashes (early . me) unmatched while it waits for 'go and the token).
+(def- send-all ((ps (list pid)) msg) -> i64 !actors
+  (if (null ps) 0 (progn (send (car ps) msg) (send-all (cdr ps) msg))))
+
+;; Send (go . id) to pid-workers listed newest first, numbering them id down to 1 (spawn order).
+(def- release-ids ((ps (list pid)) (id i64)) -> i64 !actors
+  (if (null ps) 0 (progn (send (car ps) (cons 'go id)) (release-ids (cdr ps) (fx- id 1)))))
+
+;; Collect n round-1 replies, checking that each restored peer pid equals the pid spawned just before worker id.
+(def- collect-r1 ((n i64) (pv (vec pid)) (me pid) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (recv-match
+      ((list 'r1 id peer)
+       (if (equal peer (if (fx= id 1) me (vec-ref pv (fx- id 2))))
+         (collect-r1 (fx- n 1) pv me (fx+ acc id))
+         (fail (cat "restored peer pid mismatch for worker " (str id)))))
+      ((:after 30000) (fail (cat "r1 timeout with " (str n) " pending"))))))
+
+;; Consume n (armed . id) messages.
+(def- await-armed ((n i64)) -> i64 !actors
+  (if (fx<= n 0) 0
+    (recv-match
+      ((cons 'armed _id) (await-armed (fx- n 1)))
+      ((:after 30000) (fail (cat "armed timeout with " (str n) " pending"))))))
+
+;; Collect n round-2 replies (summing ids, rechecking each restored peer pid and the stashed parent pid); the token
+;; the parent passed to the newest worker comes back from the first worker (whose peer is the parent) and is dropped.
+(def- collect-r2 ((n i64) (pv (vec pid)) (me pid) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (recv-match
+      ((cons 'tok _id) (collect-r2 n pv me acc))
+      ((list 'r2 id peer ep)
+       (cond
+         ((not (equal peer (if (fx= id 1) me (vec-ref pv (fx- id 2)))))
+          (fail (cat "round-2 restored peer pid mismatch for worker " (str id))))
+         ((not (equal ep me)) (fail (cat "stashed parent pid mismatch for worker " (str id))))
+         (t (collect-r2 (fx- n 1) pv me (fx+ acc id)))))
+      ((:after 30000) (fail (cat "r2 timeout with " (str n) " pending"))))))
+
+;; Collect n heap-worker replies and compare each to its expected value.
+(def- collect-heap ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (recv-match
+      ((list 'h id v)
+       (if (fx= v (heap-expect id))
+         (collect-heap (fx- n 1) (fx+ acc v))
+         (fail (cat "heap-worker " (str id) " restored heap mismatch v=" (str v)))))
+      ((:after 30000) (fail (cat "heap timeout with " (str n) " pending"))))))
+
+;; Let the armed receivers reach their token waits before starting the ring. This settle window is not proof
+;; of a park: the parent also requires direct_root from an actual direct restore in this child.
+(def- settle-token-waits () -> bool !actors
+  (recv-match
+    ((:after 50) t)))
+
+;; Child mode --wake-pid: run three wake rounds and print the id sums. Arm all token receivers before releasing
+;; the first token; only one receiver at a time can continue around the ring.
+(def- run-wake-pid-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (n 3000)
+         (ps (spawn-pid-workers me 1 n me nil))
+         (pv (apply vec (reverse ps)))
+         (_r (await-ready n))
+         (_g1 (release-ids ps n))
+         (s1 (collect-r1 n pv me 0))
+         (_e (send-all ps (cons 'early me)))
+         (_g2 (send-all ps 'go))
+         (_a (await-armed n))
+         (_z (settle-token-waits))
+         (_t (send (car ps) (cons 'tok 0)))
+         (s2 (collect-r2 n pv me 0))
+         (want (fx/ (fx* n (fx+ n 1)) 2)))
+    (if (and (fx= s1 want) (fx= s2 want))
+      (progn (print (cat "WAKE-OK=" (str (fx+ s1 s2)))) 0)
+      (fail (cat "wake sums s1=" (str s1) " s2=" (str s2))))))
+
+;; Child mode --wake-heap: barrier-release heap receivers whose parked images hold strings and nested lists.
+(def- run-wake-heap-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (hs (spawn-heap-workers me 1 1000 nil))
+         (_h (await-ready 1000))
+         (_g3 (send-all hs 'go))
+         (s3 (collect-heap 1000 0)))
+    (if (fx> s3 0)
+      (progn (print (cat "HEAP=" (str s3))) 0)
+      (fail (cat "heap sum s3=" (str s3))))))
+
+;; Fail unless every named ALIEN_ACR_WAKE_STATS counter's first-event line is on the child's stderr (want) or,
+;; for forbidden counters (not want), absent from it.
+(def- check-stats ((err str) (names (list str)) (want bool) (label str)) -> i64
+  (cond
+    ((null names) 0)
+    ((not (eq want (fx>= (string-find err (cat "ACR-WAKE-STAT " (car names)) 0) 0)))
+     (fail (cat label (if want ": wake restore counter " ": forbidden counter ") (car names)
+                (if want " stayed 0" " fired") " (stderr: " err ")")))
+    (t (check-stats err (cdr names) want label))))
+
+;; Run one wake child mode under env plus every parked receiver forced to detach and wake counters on, plain or
+;; under --gc-size 65536; checks its marker and required/forbidden counters and returns the marker's integer.
+(def- run-wake-child ((env (list str)) (rt-flags (list str)) (mode str) (marker str) (names (list str))
+                      (forbid (list str)) (label str)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (reexec-self (append env (list "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_WAKE_STATS=1")) rt-flags mode))
+         (out (nth 1 r))
+         (v (marker-int out marker)))
+    (if (not (and (fx= (nth 0 r) 0) (fx> v 0)))
+      (fail (cat label " " mode " rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r)))
+      (progn
+        (check-stats (nth 2 r) names t (cat label " " mode))
+        (check-stats (nth 2 r) forbid nil (cat label " " mode))
+        v))))
+
+;; Phases 2-3 under one runtime setting: the pid/pair phase must directly restore at least one saved-register
+;; or TC-range root, and the mixed-heap phase must fall back to the minor GC. Return the heap checksum.
+(def- phase2-wake ((rt-flags (list str)) (label str)) -> i64 (!io !fs-ro !exec)
+  (let ((p (run-wake-child nil rt-flags "--wake-pid" "WAKE-OK=" (list "direct_ok" "direct_pair" "direct_root") nil
+             label)))
+    (if (not (fx= p 9003000))
+      (fail (cat "wake " label " pid sums " (str p)))
+      (run-wake-child nil rt-flags "--wake-heap" "HEAP=" (list "fallback_gc") nil label))))
+
+;; String-only parked worker proving plain heap strings + pairs take zero-GC direct restore without fallback_gc.
+(def- str-direct-worker ((parent pid) (s0 str) (s1 str) (id i64)) -> i64 !actors
+  (let ((pair-s (cons s0 s1)))
+    (send parent 'ready)
+    (let ((tok (recv)))
+      (if (and (fixnump tok) (equal (car pair-s) s0) (equal (cdr pair-s) s1))
+        (send parent (fx+ (int tok) (fx+ id (fx+ (len (car pair-s)) (len (cdr pair-s))))))
+        (send parent -1))
+      0)))
+
+;; Spawn n string-direct workers carrying varied plain heap strings (0B, 7B, 26B OTel-ctx size, 48B).
+(def- spawn-str-workers ((me pid) (i i64) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx> i n) acc
+    (let* ((a (if (fx= (fxand i 3) 0) "" (cat "ctx-" (str i))))
+           (b (cat "0123456789abcdef0123456789-" (str (fxand i 7))))
+           (p (spawn str-direct-worker (list me a b i))))
+      (spawn-str-workers me (fx+ i 1) n (cons p acc)))))
+
+;; Collect n integer replies from main's lane (exercises 4 KiB bit-2 chunks + 16B nodes + native-main fast recv).
+(def- sum-int-replies ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (let ((m (recv)))
+      (if (and (fixnump m) (fx>= (int m) 0))
+        (sum-int-replies (fx- n 1) (fx+ acc (int m)))
+        (fail (cat "bad str-direct reply " (str m)))))))
+
+;; Send seq 1..k tagged as (sid*100000 + seq) where every 4th message is a heap list and the rest are immediates.
+(def- same-sender-mixed ((parent pid) (sid i64) (i i64) (k i64)) -> i64 !actors
+  (if (fx> i k) 0
+    (let ((tag (fx+ (fx* sid 100000) i)))
+      (if (fx= (fxand i 3) 0) (send parent (list tag)) (send parent tag))
+      (same-sender-mixed parent sid (fx+ i 1) k))))
+
+;; Spawn p lagging-main mixed immediate/heap FIFO senders.
+(def- spawn-mixed-senders ((me pid) (s i64) (p i64) (k i64)) -> i64 !actors
+  (if (fx>= s p) 0 (progn (spawn same-sender-mixed (list me s 1 k)) (spawn-mixed-senders me (fx+ s 1) p k))))
+
+;; Verify strict per-sender monotonic FIFO over rem messages tagged sid*base + seq (with heap-p a heap list carries its
+;; tag in its car), burning burn iterations after each receive so main lags its senders; last holds each sender's seq.
+(def- verify-fifo ((rem i64) (last (vec i64)) (base i64) (burn i64) (heap-p bool) (label str)) -> i64 !actors
+  (if (fx<= rem 0) 1
+    (let* ((m (recv))
+           (v (if (and heap-p (pairp m)) (int (car m)) (int m)))
+           (sid (fx/ v base))
+           (seq (fxmod v base))
+           (_b (mig-burn burn seq)))
+      (cond
+        ((not (and (fx>= sid 0) (fx< sid (len last)))) (fail (cat label " bad sid=" (str sid))))
+        ((fx= seq (fx+ (vec-ref last sid) 1)) (verify-fifo (fx- rem 1) (put last sid seq) base burn heap-p label))
+        (t (fail (cat label " sid=" (str sid) " prev=" (str (vec-ref last sid)) " got=" (str seq))))))))
+
+;; Parkw kill probe (load-bearing detach/migration FIFO): X sends tagged seq to main then parks in untimed recv.
+(def- parkw-xs ((main pid) (sid i64) (i i64)) -> i64 !actors
+  (send main (fx+ (fx* sid 100000) i))
+  (let ((tok (recv)))
+    (if (fx< (int tok) 0) 0 (parkw-xs main sid (fx+ i 1)))))
+
+;; Parkw driver Y: burns bn iterations then wakes detached X with a token so X reattaches on another worker.
+(def- parkw-yd ((x pid) (i i64) (k i64) (bn i64)) -> i64 !actors
+  (if (fx>= i k) (progn (send x -1) 0)
+    (let ((_b (mig-burn bn i)))
+      (send x i)
+      (parkw-yd x (fx+ i 1) k bn))))
+
+;; Spawn n parkw (X, Y) pairs.
+(def- spawn-parkw-pairs ((me pid) (p i64) (n i64) (k i64) (bn i64)) -> i64 !actors
+  (if (fx>= p n) 0
+    (let* ((x (spawn parkw-xs (list me p 1)))
+           (_y (spawn parkw-yd (list x 1 k bn))))
+      (spawn-parkw-pairs me (fx+ p 1) n k bn))))
+
+;; Child mode --parkw-fifo (ALIEN_ACR_WORKERS=16 ALIEN_ACR_TC_CACHE=0): load-bearing detach-migration FIFO probe.
+(def- run-parkw-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (np 16)
+         (nw 80)
+         (last (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+         (_sp (spawn-parkw-pairs me 0 np nw 2000))
+         ;; Main burns 200 per recv across all detached/migrating parkw senders.
+         (_ok (verify-fifo (fx* np nw) last 100000 200 nil "parkw-fifo")))
+    (print (cat "PARKW-OK=" (str (fx* np nw))))
+    0))
+
+;; Non-multiple-of-8 worker count 1:1 RPC echo worker (regression for take_locked 8-bit skip wraparound).
+(def- oddw-echo ((main pid)) -> i64 !actors
+  (let ((m (recv)))
+    (if (fx< (int m) 0) 0 (progn (send main m) (oddw-echo main)))))
+
+;; Run n sequential 1:1 immediate RPC rounds with a 5 s timeout so any skipped ring fails fast.
+(def- oddw-rpc-loop ((w pid) (i i64) (n i64) (acc i64)) -> i64 !actors
+  (if (fx>= i n) acc
+    (progn
+      (send w i)
+      (recv-match
+        (v (if (and (fixnump v) (fx= (int v) i))
+             (oddw-rpc-loop w (fx+ i 1) n (fx+ acc 1))
+             (fail (cat "oddw-rpc bad val=" (str v)))))
+        ((:after 5000) (fail (cat "oddw-rpc timeout at round=" (str i))))))))
+
+;; Child mode --rpc-oddw: 200 rounds of 1:1 immediate RPC to main under non-multiple-of-8 worker counts (W=1/9/12/20).
+(def- run-rpc-oddw-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (w (spawn oddw-echo (list me)))
+         (got (oddw-rpc-loop w 0 200 0)))
+    (send w -1)
+    (print (cat "ODDW-OK=" (str got)))
+    0))
+
+;; Spawn-arg worker: receives one delta, adds inline spawn arg (stored at act+224 while act+112!=0), replies to me.
+(def- spawn-arg-echo ((arg i64) (me pid)) -> i64 !actors
+  (let ((v (recv)))
+    (send me (fx+ arg (int v)))
+    0))
+
+;; Run n rounds of spawning an actor with large inline arg (9000000 > MAX_MBOX=2) and immediately sending 1.
+(def- spawn-arg-mbox-loop ((me pid) (i i64) (n i64) (ok i64)) -> i64 !actors
+  (if (fx>= i n) ok
+    (let ((ch (spawn spawn-arg-echo (list 9000000 me))))
+      (send ch 1)
+      (recv-match
+        (v (if (and (fixnump v) (fx= (int v) 9000001))
+             (spawn-arg-mbox-loop me (fx+ i 1) n (fx+ ok 1))
+             (fail (cat "spawn-arg-mbox bad val=" (str v)))))
+        ((:after 5000) (fail (cat "spawn-arg-mbox timeout at i=" (str i))))))))
+
+;; Child mode --spawn-arg-mbox: guards act+112-before-act+224 acquire ordering under W=2 ALIEN_ACR_MAX_MBOX=2.
+(def- run-spawn-arg-mbox-mode () -> i64 (!io !actors)
+  (let ((got (spawn-arg-mbox-loop (self) 0 400 0)))
+    (print (cat "SPARG-OK=" (str got)))
+    0))
+
+;; Fan-in worker for W=65 bitmap alias coverage: sends immediate token to main so worker 64's SPSC ring is exercised.
+(def- w65-fanin-worker ((me pid) (id i64)) -> i64 !actors
+  (send me id)
+  0)
+
+;; Spawn n fan-in workers sequentially so round-robin placement distributes actors across all 65 workers incl. worker 64.
+(def- w65-fanin-spawn ((me pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n) 0
+    (progn
+      (spawn w65-fanin-worker (list me i))
+      (w65-fanin-spawn me (fx+ i 1) n))))
+
+;; Collect n immediate tokens from the W=65 fan-in workers with a 5 s per-message timeout.
+(def- w65-fanin-collect ((i i64) (n i64) (acc i64)) -> i64 !actors
+  (if (fx>= i n) acc
+    (recv-match
+      (v (if (fixnump v) (w65-fanin-collect (fx+ i 1) n (fx+ acc (int v)))
+           (fail (cat "w65-fanin bad val=" (str v)))))
+      ((:after 5000) (fail (cat "w65-fanin timeout at i=" (str i)))))))
+
+;; Child mode --w65-fanin: 130 actors across W=65 workers (hitting worker 64 -> bitmap alias bit 0 = 64 & 63).
+(def- run-w65-fanin-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (_ (w65-fanin-spawn me 0 130))
+         (sum (w65-fanin-collect 0 130 0)))
+    (print (cat "W65-OK=" (str sum)))
+    0))
+
+;; Detached-DOWN cap=1 receiver: monitors ch, parks detached, then receives both cap-exempt 'down and ordinary 42.
+(def- det-down-rx ((me pid) (ch pid)) -> i64 !actors
+  (monitor ch)
+  (send me 'rx-mon)
+  (let* ((m1 (recv))
+         (m2 (recv)))
+    (if (and (pairp m1) (eq (nth 0 m1) 'down) (equal (nth 1 m1) ch) (eq (nth 2 m1) 'normal) (equal m2 42))
+      (send me 'det-ok)
+      (send me (list 'det-bad m1 m2)))
+    0))
+
+;; Detached-DOWN cap=1 sender: monitors ch second (LIFO on W=1 so sender runs while rx is detached with act+136 DOWN).
+(def- det-down-snd ((me pid) (ch pid) (rx pid)) -> i64 !actors
+  (monitor ch)
+  (send me 'snd-mon)
+  (let ((_dn (recv)))
+    (send rx 42)
+    0))
+
+;; Minimal child that exits once told 'go so its DOWN populates rx's detached act+136 direct slot.
+(def- det-down-ch () -> i64 !actors
+  (let ((_ (recv))) 0))
+
+;; Run n rounds of detached tag-2 local_down in act+136 + ordinary send under ALIEN_ACR_TC_CACHE=0 ALIEN_ACR_MAX_MBOX=1.
+(def- det-down-rounds ((me pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n) n
+    (let* ((ch (spawn det-down-ch nil))
+           (rx (spawn det-down-rx (list me ch)))
+           (_r1 (if (eq (recv) 'rx-mon) 0 (fail "det-down rx-mon")))
+           (snd (spawn det-down-snd (list me ch rx)))
+           (_r2 (if (eq (recv) 'snd-mon) 0 (fail "det-down snd-mon")))
+           (_st (settle-token-waits))
+           (_go (send ch 'go))
+           (res (recv-match
+                  (v v)
+                  ((:after 5000) (fail (cat "det-down timeout round=" (str i)))))))
+      (if (eq res 'det-ok)
+        (det-down-rounds me (fx+ i 1) n)
+        (fail (cat "det-down round=" (str i) " res=" (str res)))))))
+
+;; Child mode --det-down-cap1 (W=1, TC_CACHE=0, MAX_MBOX=1): verifies tag-2 DOWN in act+136 is cap-exempt.
+(def- run-det-down-mode () -> i64 (!io !actors)
+  (let ((got (det-down-rounds (self) 0 40)))
+    (print (cat "DETDOWN-OK=" (str got)))
+    0))
+
+;; C1 regression: partner B receives A's pid, then continuously pongs A so B becomes runnext while main links/unlinks A.
+(def- c1-partner () -> i64 !actors
+  (let ((a (recv)))
+    (if (pidp a) (c1-partner-loop a) 0)))
+
+;; C1 partner loop: bounce 'pong back to A until 'stop.
+(def- c1-partner-loop ((a pid)) -> i64 !actors
+  (let ((m (recv)))
+    (if (eq m 'stop) 0 (progn (send a 'pong) (c1-partner-loop a)))))
+
+;; C1 regression: wait for 'go once, then continuously ping B, send main 1 (ring[k]), and recv 'pong (handoff!).
+(def- c1-sender ((main pid) (b pid)) -> i64 !actors
+  (let ((m (recv)))
+    (if (eq m 'stop) 0 (c1-sender-loop main b))))
+
+;; C1 sender loop: one send-to-B + send-to-main + recv per iteration so handoff races main's link/unlink.
+(def- c1-sender-loop ((main pid) (b pid)) -> i64 !actors
+  (send b 'ping)
+  (send main 1)
+  (let ((r (recv)))
+    (if (eq r 'stop) 0 (c1-sender-loop main b))))
+
+;; Repeatedly link and unlink target from native main to stress lock-order against handoff.
+(def- c1-link-loop ((a pid) (n i64)) -> i64 !actors
+  (if (fx<= n 0) 0
+    (progn (sup/link a) (sup/unlink a) (c1-link-loop a (fx- n 1)))))
+
+;; Drain all queued messages from main until idle (0 ms timeout).
+(def- drain-all-now ((acc i64)) -> i64 !actors
+  (recv-match
+    (v (drain-all-now (if (fixnump v) (fx+ acc (int v)) acc)))
+    ((:after 0) acc)))
+
+;; Drain at most `rem` queued messages from main until `acc > 10` or idle (0 ms timeout),
+;; bounding pre-stop drains while `c1-sender` is still actively producing.
+(def- drain-c1-bounded ((acc i64) (rem i64)) -> i64 !actors
+  (if (or (fx> acc 10) (fx<= rem 0))
+    acc
+    (recv-match
+      (v (drain-c1-bounded (if (fixnump v) (fx+ acc (int v)) acc) (fx- rem 1)))
+      ((:after 0) acc))))
+
+;; Drive link/unlink bursts against active A<->B handoffs until > 10 rounds complete (or wave cap hits),
+;; letting ring[k] refill unread during each burst before sampling up to 16 messages.
+(def- c1-drive-handoff ((a pid) (got i64) (waves-left i64)) -> i64 !actors
+  (if (or (fx> got 10) (fx<= waves-left 0))
+    got
+    (let ((g1 (recv-match
+                (v (fx+ got (if (fixnump v) (int v) 0)))
+                ((:after 5) got))))
+      (c1-link-loop a 500)
+      (c1-drive-handoff a (drain-c1-bounded g1 16) (fx- waves-left 1)))))
+
+;; Child mode --c1-handoff: verifies zero deadlock between main link/unlink and green handoff with unread ring[k].
+(def- run-c1-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (b (spawn c1-partner nil))
+         (a (spawn c1-sender (list me b)))
+         (_wire (send b a))
+         (_go (send a 'go))
+         (_lk (c1-link-loop a 4000))
+         (got0 (c1-drive-handoff a (drain-c1-bounded 0 16) 400))
+         (_s1 (send a 'stop))
+         (_s2 (send b 'stop))
+         (_z (settle-token-waits))
+         (got (drain-all-now got0)))
+    (if (fx> got 10)
+      (progn (print (cat "C1-OK=" (str got))) 0)
+      (fail (cat "c1 too few handoff rounds got=" (str got))))))
+
+;; C2 regression: recursively descend d frames before parking in (recv) so each wave varies stack depth (0..39).
+(def- c2-park-depth ((parent pid) (d i64) (acc i64)) -> i64 !actors
+  (if (fx<= d 0)
+    (let ((tok (recv)))
+      (if (eq tok 'stop) -1 (fx+ (int tok) acc)))
+    (let ((r (c2-park-depth parent (fx- d 1) (fx+ acc 1))))
+      (if (fx< r 0) -1 (fx+ r 0)))))
+
+;; C2 receiver: parks for waves rounds at rotating stack depths (fills 4 MiB template arena -> stk_detach failures).
+(def- c2-worker ((parent pid) (id i64) (wave i64) (waves i64)) -> i64 !actors
+  (if (fx>= wave waves) 0
+    (let* ((d (fx+ 1 (fxmod (fx+ id (fx* wave 7)) 40)))
+           (_r (send parent 'ready))
+           (v (c2-park-depth parent d 0)))
+      (if (fx< v 0) 0
+        (progn
+          (send parent (fx- v d))
+          (c2-worker parent id (fx+ wave 1) waves))))))
+
+;; Spawn n C2 workers.
+(def- spawn-c2 ((me pid) (i i64) (n i64) (waves i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx> i n) acc (spawn-c2 me (fx+ i 1) n waves (cons (spawn c2-worker (list me i 0 waves)) acc))))
+
+;; Collect n integer replies equal to 1 using recv-match so early 'ready from wave+1 stays stashed cleanly.
+(def- await-c2-ones ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (recv-match
+      (1 (await-c2-ones (fx- n 1) (fx+ acc 1)))
+      ((:after 15000) (fail (cat "c2 reply timeout pending=" (str n)))))))
+
+;; Run waves rounds of 50-worker varied-depth detached wake (must deliver 50/50 every wave, zero silent loss).
+(def- c2-waves ((ps (list pid)) (n i64) (w i64) (waves i64) (acc i64)) -> i64 !actors
+  (if (fx>= w waves) acc
+    (let* ((_r (await-ready n))
+           (_b (send-all ps 1))
+           (got (await-c2-ones n 0)))
+      (if (not (fx= got n)) (fail (cat "c2 wave=" (str w) " got=" (str got)))
+        (c2-waves ps n (fx+ w 1) waves (fx+ acc got))))))
+
+;; Child mode --c2-detach: 50 receivers x 105 varied-depth waves under TC_CACHE=0 (verifies act+40 == 0 guard).
+(def- run-c2-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (ps (spawn-c2 me 1 50 105 nil))
+         (tot (c2-waves ps 50 0 105 0)))
+    (print (cat "C2-OK=" (str tot)))
+    0))
+
+;; H1 regression: busy-spin until deadline ns without yielding so the worker stays occupied after A exits.
+(def- h1-spin-until ((dl i64)) -> i64 !io
+  (if (fx>= (sys-time-ns) dl) 0 (h1-spin-until dl)))
+
+;; H1 regression: sends 42 to main and exits immediately (yk == 3).
+(def- h1-sender ((main pid)) -> i64 !actors
+  (send main 42)
+  0)
+
+;; H1 regression: starts spinning for 500 ms on the sole worker right after h1-sender exits.
+(def- h1-spinner () -> i64 !io
+  (h1-spin-until (fx+ (sys-time-ns) 500000000)))
+
+;; Child mode --h1-vis (ALIEN_ACR_WORKERS=1): main stays busy 40 ms while A sends & exits and B spins, then recvs 42.
+(def- run-h1-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (_a (spawn h1-sender (list me)))
+         (b (spawn h1-spinner nil))
+         (_busy (h1-spin-until (fx+ (sys-time-ns) 40000000))))
+    (recv-match
+      (v
+       (sup/exit-actor b 'kill)
+       (if (and (fixnump v) (fx= (int v) 42))
+         (progn (print "H1-OK=42") 0)
+         (fail (cat "h1 got=" (str v)))))
+      ((:after 250)
+       (sup/exit-actor b 'kill)
+       (fail "h1 immediate visibility timeout while peer spins")))))
+
+;; M1 regression: send n immediate ints to target inside xa-try, counting successes and cap-exceeded errors.
+;; xa-try returns a 2-element vector #(ok val) on success or #(err msg) on error.
+(def- m1-flood ((target pid) (i i64) (n i64) (ok i64) (err i64)) -> (pair i64 i64) (!actors !try)
+  (if (fx>= i n) (cons ok err)
+    (let ((r (xa-try (lambda () (send target 1)))))
+      (if (and (vecp r) (eq (vec-ref r 0) 'ok))
+        (m1-flood target (fx+ i 1) n (fx+ ok 1) err)
+        (m1-flood target (fx+ i 1) n ok (fx+ err 1))))))
+
+;; M1 worker: floods main with n sends then reports (ok . err) to green collector (never touches main).
+(def- m1-sender ((main pid) (col pid) (n i64)) -> i64 (!actors !try)
+  (send col (m1-flood main 0 n 0 0))
+  0)
+
+;; M1 collector: collects 4 flood reports and exits normally iff ok == 131072 and err == 928.
+(def- m1-collector ((k i64) (ok i64) (err i64) (main pid)) -> i64 !actors
+  (if (fx<= k 0)
+    (if (and (fx= ok 131072) (fx= err 928))
+      0
+      (fail (cat "m1 counts ok=" (str ok) " err=" (str err))))
+    (let ((p (recv)))
+      (m1-collector (fx- k 1) (fx+ ok (int (car p))) (fx+ err (int (cdr p))) main))))
+
+;; Drain main's mailbox until collector's cap-exempt 'down arrives (asserting normal exit), counting ordinary ints.
+(def- m1-drain-until-down ((cnt i64) (saw-down bool)) -> i64 !actors
+  (if saw-down
+    (fx+ cnt (drain-all-now 0))
+    (let ((m (recv)))
+      (cond
+        ((and (pairp m) (eq (car m) 'down))
+         (if (eq (nth 2 m) 'normal)
+           (m1-drain-until-down cnt t)
+           (fail (cat "m1 collector exited abnormally: " (str m)))))
+        ((fixnump m) (m1-drain-until-down (fx+ cnt (int m)) nil))
+        (t (m1-drain-until-down cnt nil))))))
+
+;; Child mode --m1-cap (ALIEN_ACR_MAX_MBOX=131072): proves exact 131072 cap on main with 0 overshoot.
+(def- run-m1-mode () -> i64 (!io !actors !try)
+  (let* ((me (self))
+         (col (spawn m1-collector (list 4 0 0 me)))
+         (_mon (monitor col))
+         (_s1 (spawn m1-sender (list me col 33000)))
+         (_s2 (spawn m1-sender (list me col 33000)))
+         (_s3 (spawn m1-sender (list me col 33000)))
+         (_s4 (spawn m1-sender (list me col 33000)))
+         ;; Hold main busy briefly so all 4 workers saturate main to cap before main drains!
+         (_wait (h1-spin-until (fx+ (sys-time-ns) 150000000)))
+         (got (m1-drain-until-down 0 nil)))
+    (if (fx= got 131072)
+      (progn (print (cat "M1-OK=" (str got))) 0)
+      (fail (cat "m1 drained=" (str got) " want=131072")))))
+
+;; Detached worker parked waiting for kill: exercises reaping a detached actor with act+136 populated.
+(def- kill-target ((parent pid)) -> i64 !actors
+  (send parent 'ready)
+  (let ((_ (recv))) (recv) 0))
+
+;; Spawn n kill-targets, deliver immediate 1 (populates detached direct slot), kill them, and verify DOWN delivery.
+(def- verify-detached-kill ((me pid) (n i64)) -> i64 !actors
+  (let* ((ps (spawn-kill-targets me n nil))
+         (_r (await-ready n))
+         (_z (settle-token-waits))
+         (_m (monitor-all ps))
+         (_b (send-all ps 1))
+         (_k (kill-all ps)))
+    (await-downs n)))
+
+;; Spawn n kill-target actors.
+(def- spawn-kill-targets ((me pid) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx<= n 0) acc (spawn-kill-targets me (fx- n 1) (cons (spawn kill-target (list me)) acc))))
+
+;; Monitor every pid in ps.
+(def- monitor-all ((ps (list pid))) -> i64 !actors
+  (if (null ps) 0 (progn (monitor (car ps)) (monitor-all (cdr ps)))))
+
+;; Send kill exit-signal to every pid in ps.
+(def- kill-all ((ps (list pid))) -> i64 !actors
+  (if (null ps) 0 (progn (sup/exit-actor (car ps) 'kill) (kill-all (cdr ps)))))
+
+;; Wait for n down messages.
+(def- await-downs ((n i64)) -> i64 !actors
+  (if (fx<= n 0) 1
+    (recv-match
+      ((list 'down _p _r) (await-downs (fx- n 1)))
+      ((:after 30000) (fail (cat "detached-kill DOWN timeout pending=" (str n)))))))
+
+;; Burn n loop iterations to force preemptive yields and cross-worker actor migration between sends.
+(def- mig-burn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (mig-burn (fx- n 1) (fx+ acc (fxand n 3)))))
+
+;; Send seq 1..k tagged as (sid*1000 + seq) to main with preemptive CPU burns between sends (tests migration FIFO).
+(def- mig-fifo-sender ((main pid) (sid i64) (i i64) (k i64)) -> i64 !actors
+  (if (fx> i k) 0
+    (progn
+      (send main (fx+ (fx* sid 1000) i))
+      (let ((_b (mig-burn 2500 i)))
+        (mig-fifo-sender main sid (fx+ i 1) k)))))
+
+;; Child mode --wake-chunk: tests string direct-restore (zero fallback_gc), mixed same-sender FIFO, migration FIFO, kill.
+(def- run-wake-chunk-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (n 600)
+         (ps (spawn-str-workers me 1 n nil))
+         (_r (await-ready n))
+         (_z (settle-token-waits))
+         (_b (send-all ps 1))
+         (s (sum-int-replies n 0))
+         (_mx (spawn-mixed-senders me 0 8 200))
+         ;; Mixed immediate (ring) + heap-list (locked spill) FIFO with a lagging main (200 burns per recv).
+         (_c (verify-fifo 1600 (vec 0 0 0 0 0 0 0 0) 100000 200 t "mixed-fifo"))
+         (_m0 (spawn mig-fifo-sender (list me 0 1 120)))
+         (_m1 (spawn mig-fifo-sender (list me 1 1 120)))
+         (_m2 (spawn mig-fifo-sender (list me 2 1 120)))
+         (_m3 (spawn mig-fifo-sender (list me 3 1 120)))
+         ;; Strict 1..120 FIFO for the 4 migrating senders (480 messages, no main burn).
+         (_mf (verify-fifo 480 (vec 0 0 0 0) 1000 0 nil "mig-fifo"))
+         (_k (verify-detached-kill me 40)))
+    (print (cat "CHUNK-OK=" (str s)))
+    0))
+
+;; Child mode --live-reclaim: runs under ALIEN_ACR_MAX_LIVE=1200 (>=1024 so w_ret batches!) forcing live_reclaim_all.
+(def- run-live-reclaim-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (tot (live-reclaim-waves me 4 1150 0)))
+    (print (cat "LIVE-OK=" (str tot)))
+    0))
+
+;; Spawn w waves of k exiting actors under ALIEN_ACR_MAX_LIVE=1200 so worker w_ret credits must be reclaimed.
+(def- live-reclaim-waves ((me pid) (w i64) (k i64) (acc i64)) -> i64 !actors
+  (if (fx<= w 0) acc
+    (let* ((_sp (spawn-exit-batch me k))
+           (got (sum-int-replies k 0)))
+      (live-reclaim-waves me (fx- w 1) k (fx+ acc got)))))
+
+;; Spawn k minimal exiting actors that send 1 to parent.
+(def- spawn-exit-batch ((me pid) (k i64)) -> i64 !actors
+  (if (fx<= k 0) 0 (progn (spawn n4-kid (list me 0)) (spawn-exit-batch me (fx- k 1)))))
+
+;; Phase 4 child cases (label mode marker want env): each must exit 0 and print marker's integer equal to want,
+;; where want 0 accepts any positive value.
+(def- phase4-cases () -> (list (list any))
+  (list (list "live-reclaim" "--live-reclaim" "LIVE-OK=" 4600 (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_MAX_LIVE=1200"))
+        (list "c1-handoff" "--c1-handoff" "C1-OK=" 0 (list "ALIEN_ACR_WORKERS=4"))
+        (list "c2-detach" "--c2-detach" "C2-OK=" 5250 (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=0"))
+        (list "h1-vis" "--h1-vis" "H1-OK=" 42 (list "ALIEN_ACR_WORKERS=1"))
+        (list "m1-cap" "--m1-cap" "M1-OK=" 131072 (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_MAX_MBOX=131072"))
+        (list "parkw-fifo" "--parkw-fifo" "PARKW-OK=" 1280 (list "ALIEN_ACR_WORKERS=16" "ALIEN_ACR_TC_CACHE=0"))
+        (list "rpc-oddw W=1" "--rpc-oddw" "ODDW-OK=" 200 (list "ALIEN_ACR_WORKERS=1"))
+        (list "rpc-oddw W=9" "--rpc-oddw" "ODDW-OK=" 200 (list "ALIEN_ACR_WORKERS=9"))
+        (list "rpc-oddw W=12" "--rpc-oddw" "ODDW-OK=" 200 (list "ALIEN_ACR_WORKERS=12"))
+        (list "rpc-oddw W=20" "--rpc-oddw" "ODDW-OK=" 200 (list "ALIEN_ACR_WORKERS=20"))
+        (list "w65-fanin W=65" "--w65-fanin" "W65-OK=" 8385 (list "ALIEN_ACR_WORKERS=65"))
+        (list "spawn-arg-mbox W=2" "--spawn-arg-mbox" "SPARG-OK=" 400
+              (list "ALIEN_ACR_WORKERS=2" "ALIEN_ACR_MAX_MBOX=2"))
+        (list "det-down-cap1" "--det-down-cap1" "DETDOWN-OK=" 40
+              (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_MAX_MBOX=1"))))
+
+;; Run each phase 4 child case in order under its env, failing on the first exit or marker mismatch.
+(def- run-child-cases ((cases (list (list any)))) -> i64 (!io !fs-ro !exec)
+  (if (null cases)
+    0
+    (let* ((c (car cases))
+           (want (int (nth 3 c)))
+           (r (reexec-self (nth 4 c) nil (nth 1 c)))
+           (v (marker-int (nth 1 r) (nth 2 c))))
+      (if (and (fx= (nth 0 r) 0) (if (fx= want 0) (fx> v 0) (fx= v want)))
+        (run-child-cases (cdr cases))
+        (fail (cat (nth 0 c) " rc=" (str (nth 0 r)) " v=" (str v) " err=" (nth 2 r)))))))
+
+;; Phase 4: run string direct-restore, live-reclaim (>=1024 cap), and C1/C2/H1/M1 adversarial regressions.
+(def- phase4-chunk-and-reclaim () -> i64 (!io !fs-ro !exec)
+  (let ((v1 (run-wake-child (list "ALIEN_ACR_WORKERS=4") nil "--wake-chunk" "CHUNK-OK="
+              (list "direct_ok" "direct_pair" "lane_push") (list "fallback_gc") "wake-chunk")))
+    (run-child-cases (phase4-cases))
+    v1))
+
+;; Run every phase (or a child mode) and print the canonical PASS line.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((args (cli-args)))
+    (cond
+      ((and (pairp args) (equal (car args) "--n4")) (run-n4-mode))
+      ((and (pairp args) (equal (car args) "--wake-pid")) (run-wake-pid-mode))
+      ((and (pairp args) (equal (car args) "--wake-heap")) (run-wake-heap-mode))
+      ((and (pairp args) (equal (car args) "--wake-chunk")) (run-wake-chunk-mode))
+      ((and (pairp args) (equal (car args) "--live-reclaim")) (run-live-reclaim-mode))
+      ((and (pairp args) (equal (car args) "--c1-handoff")) (run-c1-mode))
+      ((and (pairp args) (equal (car args) "--c2-detach")) (run-c2-mode))
+      ((and (pairp args) (equal (car args) "--h1-vis")) (run-h1-mode))
+      ((and (pairp args) (equal (car args) "--m1-cap")) (run-m1-mode))
+      ((and (pairp args) (equal (car args) "--parkw-fifo")) (run-parkw-mode))
+      ((and (pairp args) (equal (car args) "--rpc-oddw")) (run-rpc-oddw-mode))
+      ((and (pairp args) (equal (car args) "--w65-fanin")) (run-w65-fanin-mode))
+      ((and (pairp args) (equal (car args) "--spawn-arg-mbox")) (run-spawn-arg-mbox-mode))
+      ((and (pairp args) (equal (car args) "--det-down-cap1")) (run-det-down-mode))
+      (t
+       (let* ((p1 (phase1-n4))
+              (p2 (phase2-wake nil "default"))
+              (p3 (phase2-wake (list "--gc-size" "65536") "GC64K"))
+              (p4 (phase4-chunk-and-reclaim)))
+         (if (not (fx= p2 p3)) (fail "heap checksums differ between default and GC64K") 0)
+         (print (cat "PASS t_w11b_scale_wake_n4 n4_kb=" (str p1) " heap=" (str p2) " chunk=" (str p4)))
+         0)))))
