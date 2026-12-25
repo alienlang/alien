@@ -313,37 +313,40 @@
                (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (u8-vec-make 0 0)
                  (replay-u8-tail s (fx+ p 5) end (copy-match-slow out o d k) (fx+ o k) n)))))))))
 
-  ;; 5-param 0-BCE uiv2-unboxed Snappy tag validator for full & embedded (Parquet) ranges (limp <= len(s)-65) with 2x Copy2-64B peek.
+  ;; 5-param 0-BCE LUT-free Snappy tag validator for full & embedded (Parquet) ranges (limp <= len(s)-65) with 3x Copy2 peek.
   (def- check-fast ((s str) (p i64) (limp i64) (o i64) (limo i64)) -> i64
     (if (or (fx< p 0) (fx> p limp) (fx< o 0) (fx> o limo))
       (fxor p (fxshl o 28))
-      (let* ((w (bytes-u32-at s p))
-             (tag (fxand w 255)))
-        (if (fx= tag 254)
-          (let ((d0 (fxand (fxshr w 8) 65535)))
-            (if (or (fx= d0 0) (fx> d0 o))
-              -2
-              (let* ((w1 (bytes-u32-at s (fx+ p 3)))
-                     (d1 (fxand (fxshr w1 8) 65535)))
-                (if (and (fx= (fxand w1 255) 254) (fx> d1 0) (fx<= d1 (fx+ o 64)))
-                  (check-fast s (fx+ p 6) limp (fx+ o 128) limo)
-                  (check-fast s (fx+ p 3) limp (fx+ o 64) limo)))))
-          (let ((e (bytes-u32-at (snap-tag-lut) (fxshl tag 2))))
-            (if (fx= e 0)
-              (fxor p (fxshl o 28))
-              (let* ((d (fxor (fxand e 1792) (fxand (fxshr w 8) (fxshr e 16))))
-                     (isc (fxand (fxshr e 15) 1)))
-                (if (fx< (fxor (fx- d isc) (fx- o d)) 0)
-                  -2
-                  (let* ((kind (fxand tag 3))
-                         (np (fx+ p (fx+ (fx+ (fxand (fxshr tag 2) (fxshr (fx- kind 1) 59)) 2) (fxshr kind 1)))))
-                    (check-fast s np limp (fx+ o (fxand e 127)) limo))))))))))
+      (let* ((w (bytes-u32-at s p)) (tag (fxand w 255)) (kind (fxand tag 3)))
+        (cond
+          ((fx= kind 2)
+           (let ((d0 (fxand (fxshr w 8) 65535)) (k0 (fx+ (fxshr tag 2) 1)))
+             (if (or (fx= d0 0) (fx> d0 o))
+               -2
+               (let* ((w1 (bytes-u32-at s (fx+ p 3))) (t1 (fxand w1 255))
+                      (d1 (fxand (fxshr w1 8) 65535)) (o1 (fx+ o k0)))
+                 (if (and (fx= (fxand t1 3) 2) (fx> d1 0) (fx<= d1 o1))
+                   (let* ((o2 (fx+ o1 (fx+ (fxshr t1 2) 1))) (w2 (bytes-u32-at s (fx+ p 6)))
+                          (t2 (fxand w2 255)) (d2 (fxand (fxshr w2 8) 65535)))
+                     (if (and (fx= (fxand t2 3) 2) (fx> d2 0) (fx<= d2 o2))
+                       (check-fast s (fx+ p 9) limp (fx+ o2 (fx+ (fxshr t2 2) 1)) limo)
+                       (check-fast s (fx+ p 6) limp o2 limo)))
+                   (check-fast s (fx+ p 3) limp o1 limo))))))
+          ((fx= kind 0)
+           (if (fx< tag 240)
+             (let ((k0 (fxshr tag 2)))
+               (check-fast s (fx+ (fx+ p 2) k0) limp (fx+ (fx+ o 1) k0) limo))
+             (fxor p (fxshl o 28))))
+          ((fx= kind 1)
+           (let ((d (fxor (fxshl (fxand tag 224) 3) (fxand (fxshr w 8) 255))) (k (fx+ 4 (fxand (fxshr tag 2) 7))))
+             (if (or (fx= d 0) (fx> d o)) -2 (check-fast s (fx+ p 2) limp (fx+ o k) limo))))
+          (t (fxor p (fxshl o 28)))))))
 
   ;; Re-walks a block (or pre-validates >1 MiB >4x blocks before allocation) to name the first violation:
   ;; returns 0 when valid, or -1 invalid literal, -2 invalid copy, -3 short output, -4 trailing bytes.
   (def- check ((s str) (p i64) (end i64) (o i64) (n i64)) -> i64
     (let ((limp (fx- end 65))
-          (limo (fx- n 128)))
+          (limo (fx- n 192)))
       (cond
         ((and (fx<= end (len s)) (fx>= limp 0) (fx<= limp (fx- (len s) 65)) (fx< limp 134217728)
               (fx>= limo 0) (fx< limo 134217728) (fx>= p 0) (fx<= p limp) (fx>= o 0) (fx<= o limo)

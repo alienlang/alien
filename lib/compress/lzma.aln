@@ -179,9 +179,7 @@
             (db-np (fx+ db-pr (fxshr (fx- (fx+ 31 (fxand 2017 db-m)) db-pr) 5)))
             ((,kv !i32-vec) (i32-vec-set ,v db-idx (fxand db-np 2047)))
             (,kb (fx+ db-m 1))
-            (db-c0 (fx+ db-df (fxand db-sp db-m)))
-            (db-r1 (fx- ,range db-sp))
-            (db-r0 (fxxor db-r1 (fxand (fxxor db-r1 db-sp) db-m))))
+            (db-c0 (if (fx< db-df 0) ,code db-df)) (db-r1 (fx- ,range db-sp)) (db-r0 (if (fx< db-df 0) db-sp db-r1)))
        (bind ((,kp i64) (,kr i64) (,kc i64))
              (if (fx>= db-r0 16777216)
                (values ,p db-r0 db-c0)
@@ -225,9 +223,7 @@
             (db-np (fxand (fx+ db-pr (fxshr (fx- (fx+ 31 (fxand 2017 db-m)) db-pr) 5)) 2047))
             ((,kv !i32-vec) (i32-vec-set ,v db-idx db-np))
             (,kb (fx+ db-m 1))
-            (db-c0 (fx+ db-df (fxand db-sp db-m)))
-            (db-r1 (fx- ,range db-sp))
-            (db-r0 (fxxor db-r1 (fxand (fxxor db-r1 db-sp) db-m)))
+            (db-c0 (if (fx< db-df 0) ,code db-df)) (db-r1 (fx- ,range db-sp)) (db-r0 (if (fx< db-df 0) db-sp db-r1))
             (db-rm (fxshr (fx- db-r0 16777216) 40))
             (db-sh (fxand db-rm 8))
             (,kp (fx- ,p db-rm))
@@ -258,7 +254,7 @@
                 (,kc (fxor (fxshl di-c0 di-sh) (fxand (byte ,s ,p) di-rm))))
            ,body1))))
 
-  ;; Zero-load, zero-bounds-check adaptive bit decoder consuming next normalize byte from preloaded LE word w.
+  ;; Zero-load, zero-bounds-check adaptive bit decoder consuming next normalize byte from preloaded LE word w (cmov critical path!).
   (defmacro dec-bit-w (w p range code v idx mask kp kr kc kb kw kv body)
     `(let* ((db-idx (fxand ,idx ,mask))
             (db-pr (i32-vec-ref ,v db-idx))
@@ -268,9 +264,7 @@
             (db-np (fxand (fx+ db-pr (fxshr (fx- (fx+ 31 (fxand 2017 db-m)) db-pr) 5)) 2047))
             ((,kv !i32-vec) (i32-vec-set ,v db-idx db-np))
             (,kb (fx+ db-m 1))
-            (db-c0 (fx+ db-df (fxand db-sp db-m)))
-            (db-r1 (fx- ,range db-sp))
-            (db-r0 (fxxor db-r1 (fxand (fxxor db-r1 db-sp) db-m)))
+            (db-c0 (if (fx< db-df 0) ,code db-df)) (db-r1 (fx- ,range db-sp)) (db-r0 (if (fx< db-df 0) db-sp db-r1))
             (db-rm (fxshr (fx- db-r0 16777216) 40))
             (db-sh (fxand db-rm 8))
             (,kp (fx- ,p db-rm))
@@ -583,12 +577,12 @@
                 (dec-tree4-from-f s p6 r6 c6 v6 tb q4 2047 p7 r7 c7 q8 v7
                   (save-rc-f v7 p7 r7 c7 (fx+ 18 (fx- q8 256)))))))))))
 
-  ;; One branchless BMI2-shlx direct-bit step over preloaded LE u32 word w (0 range branch misses, 0 memory loads!).
+  ;; One branchless cmov + BMI2-shlx direct-bit step over preloaded LE u32 word w (0 range branch misses, 0 memory loads!).
   (defmacro direct-step-w (w p range code acc kw kp kr kc kacc body)
     `(let* ((ds-r0 (fxshr ,range 1))
             (ds-c1 (fx- ,code ds-r0))
             (ds-m (fxshr ds-c1 40))
-            (ds-c0 (fx+ ds-c1 (fxand ds-r0 ds-m)))
+            (ds-c0 (if (fx< ds-c1 0) ,code ds-c1))
             (,kacc (fx+ (fx+ (fxshl ,acc 1) 1) ds-m))
             (ds-rm (fxshr (fx- ds-r0 16777216) 40))
             (ds-sh (fxand ds-rm 8))
@@ -598,12 +592,14 @@
             (,kc (fxor (fxshl ds-c0 ds-sh) (fxand ,w (fxand ds-rm 255)))))
        ,body))
 
-  ;; Branchless 2-bit zero-normalize direct-bit step (safe when range >= 2^26 -> r2 >= 2^24!).
+  ;; Branchless cmov 2-bit zero-normalize direct-bit step (2 cyc/bit critical path, safe when range >= 2^26!).
   (defmacro direct-zn2! (range code acc kr kc kacc body)
-    `(let* ((zn-r1 (fxshr ,range 1)) (zn-d0 (fx- ,code zn-r1)) (zn-m0 (fxshr zn-d0 40))
-            (zn-c1 (fx+ zn-d0 (fxand zn-r1 zn-m0))) (zn-a1 (fx+ (fx+ (fxshl ,acc 1) 1) zn-m0))
-            (,kr (fxshr ,range 2)) (zn-d1 (fx- zn-c1 ,kr)) (zn-m1 (fxshr zn-d1 40))
-            (,kc (fx+ zn-d1 (fxand ,kr zn-m1))) (,kacc (fx+ (fx+ (fxshl zn-a1 1) 1) zn-m1)))
+    `(let* ((zn-r1 (fxshr ,range 1)) (zn-d0 (fx- ,code zn-r1))
+            (zn-c1 (if (fx< zn-d0 0) ,code zn-d0))
+            (zn-a1 (fx+ (fx+ (fxshl ,acc 1) 1) (fxshr zn-d0 40)))
+            (,kr (fxshr ,range 2)) (zn-d1 (fx- zn-c1 ,kr))
+            (,kc (if (fx< zn-d1 0) zn-c1 zn-d1))
+            (,kacc (fx+ (fx+ (fxshl zn-a1 1) 1) (fxshr zn-d1 40))))
        ,body))
 
   ;; Fast-path 4x/2x-unrolled 100% branchless direct-bit + rev4 tail-loop (0 non-tail calls, spliced into dec-dist-far-f!).
