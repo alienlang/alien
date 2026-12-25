@@ -69,12 +69,12 @@
       (emit-skip-cmt-local (cdr ens))
       ens))
 
-  ;; Module-local zero-cross-module-call SNode<->EmitNode list verifier (inline `SNodeRec` field loads, `d <= 64`).
+  ;; Module-local zero-cross-module-call SNode<->EmitNode list verifier (typed `en0`, `d <= 64`).
   ;; Calls `sub-oracle` ONLY on individual exotic/differing leaf subtrees (`raw`, `dotted`, `d > 64`), never re-walking the module.
   (def- snode-emit-list-fast ((sns list) (ens list) (d i64) (sub-oracle (fn (SNodeRec any i64) bool))) -> bool
     (if (null ens)
       (null sns)
-      (let* ((en0 (car ens))
+      (let* (((en0 (vec any)) (car ens))
              (ek0 (vec-ref en0 0)))
         (cond
           ((eq ek0 'atom)
@@ -464,12 +464,17 @@
            ((fx= (fxand (fxshr 576482214255011328 cc) 1) 0) (scan-atom-pk s (fx+ idx 1) n up))
            (t (fxor idx up)))))))
 
-  ;; Scans a string or |symbol| body up to its closing delimiter or backslash.
+  ;; Scans a string or |symbol| body up to its closing delimiter or backslash (SIMD `bytes-find-json-special` for `"`).
   (def- scan-delim-run ((s str) (idx i64) (n i64) (term i64)) -> i64
-    (if (fx>= idx n)
-      idx
-      (let ((cc (byte s idx)))
-        (if (or (fx= cc term) (fx= cc 92)) idx (scan-delim-run s (fx+ idx 1) n term)))))
+    (cond
+      ((fx>= idx n) idx)
+      ((fx= term 34)
+       (let ((j (bytes-find-json-special s idx n)))
+         (if (fx>= j n) n
+           (let ((cc (byte s j)))
+             (if (or (fx= cc 34) (fx= cc 92)) j (scan-delim-run s (fx+ j 1) n 34))))))
+      (t (let ((cc (byte s idx)))
+           (if (or (fx= cc term) (fx= cc 92)) idx (scan-delim-run s (fx+ idx 1) n term))))))
 
   ;; Decodes one backslash escape byte using One-Reader xa-std-unesc rules.
   (def- unesc-byte ((cc i64)) -> i64
@@ -729,35 +734,33 @@
     (flead list)
     (pfdepth i64))
 
-  ;; Attaches a trailing comment onto a finished wrapped node with zero-alloc same-line/newline fast paths,
-  ;; folding child comment-presence bit 30 directly into `kind` to avoid a second O(N) walk on frame close.
+  ;; Attaches a trailing comment onto a finished wrapped node (drops dead `shebang` TLS spill on every token).
   (def- attach-and-continue ((s str) (idx i64) (n i64) (line i64) (col i64) (node SNodeRec)
-                             (items list) (kind i64) (parents list) (shebang any) (fdepth i64))
-    -> (tuple sym any)
+                             (items list) (kind i64) (parents list) (fdepth i64)) -> (tuple sym any)
     (let* ((j (scan-horiz-ws s idx n))
            (jcol (fx+ col (fx- j idx))))
       (if (fx>= j n)
-        (parse-loop s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents shebang fdepth 0)
+        (parse-loop s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents fdepth 0)
         (let ((cj (byte s j)))
           (cond
             ((fx= cj 59)
              (bind ((eol i64) c) (read-line-comment s j n line jcol)
                (let ((node2 (snode-with-trail node (list-cat (snoderec-trail node) (list c)))))
-                 (parse-loop s eol n line (fx+ jcol (fx- eol j)) nil (cons node2 items) nil (fxor kind 1073741824) parents shebang fdepth 0))))
+                 (parse-loop s eol n line (fx+ jcol (fx- eol j)) nil (cons node2 items) nil (fxor kind 1073741824) parents fdepth 0))))
             ((fx> cj 32)
-             (parse-tok s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents shebang fdepth 0))
+             (parse-tok s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents fdepth 0))
             ((fx= cj 10)
              (let* ((j1 (fx+ j 1)) (k (scan-horiz-ws s j1 n)) (k1 (fxor kind (snode-child-cmt-bit node))))
                (if (and (fx< k n)
                         (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 59)))))
-                 (parse-tok s k n (fx+ line 1) (fx+ 1 (fx- k j1)) nil (cons node items) nil k1 parents shebang fdepth 0)
-                 (parse-loop s j1 n (fx+ line 1) 1 t (cons node items) nil k1 parents shebang fdepth 0))))
+                 (parse-tok s k n (fx+ line 1) (fx+ 1 (fx- k j1)) nil (cons node items) nil k1 parents fdepth 0)
+                 (parse-loop s j1 n (fx+ line 1) 1 t (cons node items) nil k1 parents fdepth 0))))
             (t
-             (parse-loop s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents shebang fdepth 0)))))))
+             (parse-loop s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents fdepth 0)))))))
 
   ;; Handles ')' closure inside parse-loop, validating balance, quotes, and vector dotted pairs.
   (def- handle-rparen ((s str) (next i64) (n i64) (line i64) (ncol i64) (lead list)
-                       (items list) (pfx list) (kind i64) (parents list) (shebang any)) -> (tuple sym any)
+                       (items list) (pfx list) (kind i64) (parents list)) -> (tuple sym any)
     (cond
       ((null parents) (suffix-lex-check s next n "Unexpected ')'"))
       ((not (null pfx)) (suffix-lex-check s next n "Dangling quote before ')'"))
@@ -775,12 +778,11 @@
               (pfdepth (parseframe-pfdepth fr))
               (raw-node (close-frame-node kind items fstart next fline fcol flead lead))
               (node (if (null ppfx) raw-node (wrap-prefixes raw-node ppfx))))
-         (attach-and-continue s next n line ncol node pitems pkind (cdr parents) shebang pfdepth)))))
+         (attach-and-continue s next n line ncol node pitems pkind (cdr parents) pfdepth)))))
 
   ;; Handles delimited "..." strings and |...| bar symbols inside parse-loop.
   (def- handle-delimited ((s str) (idx i64) (next i64) (n i64) (line i64) (col i64) (cc i64)
-                          (lead list) (items list) (pfx list) (kind i64) (parents list)
-                          (shebang any) (fdepth i64)) -> (tuple sym any)
+                          (lead list) (items list) (pfx list) (kind i64) (parents list) (fdepth i64)) -> (tuple sym any)
     (bind ((nidx (? i64)) (sv str)) (read-delimited s next n cc)
       (if (null nidx)
         (vec 'err sv)
@@ -790,12 +792,11 @@
                          (make-snode 'sym (sym-ascii-fold sv) raw idx nidx line col lead nil)
                          (make-snode 'str sv raw idx nidx line col lead nil)))
                  (node (if (null pfx) atom (wrap-prefixes atom pfx))))
-            (attach-and-continue s nidx n eline ecol node items kind parents shebang fdepth))))))
+            (attach-and-continue s nidx n eline ecol node items kind parents fdepth))))))
 
   ;; Handles bare atoms and bare '.' dotted-pair markers inside parse-loop.
   (def- handle-atom ((s str) (idx i64) (next i64) (n i64) (line i64) (col i64) (cc i64)
-                     (lead list) (items list) (pfx list) (kind i64) (parents list)
-                     (shebang any) (fdepth i64)) -> (tuple sym any)
+                     (lead list) (items list) (pfx list) (kind i64) (parents list) (fdepth i64)) -> (tuple sym any)
     (let* ((up0 (if (and (fx>= cc 65) (fx<= cc 90)) 1099511627776 0))
            (pk (scan-atom-pk s next n up0))
            (end (fxand pk 1099511627775))
@@ -804,27 +805,25 @@
       (if (and (fx= end next) (fx= cc 46) (null pfx))
         (bind ((idx2 i64) (line2 i64) (col2 i64) (trail list)) (read-trail-comment s end n line ecol)
           (let ((dm (vec 'dot-marker "." idx end line col lead trail)))
-            (parse-loop s idx2 n line2 col2 nil (cons dm items) nil (fxor kind 4) parents shebang fdepth 0)))
+            (parse-loop s idx2 n line2 col2 nil (cons dm items) nil (fxor kind 4) parents fdepth 0)))
         (let* ((atom (make-atom-node s idx end cc has-up line col lead))
                (node (if (null pfx) atom (wrap-prefixes atom pfx))))
-          (attach-and-continue s end n line ecol node items kind parents shebang fdepth)))))
+          (attach-and-continue s end n line ecol node items kind parents fdepth)))))
 
   ;; Pushes a reader quote prefix onto pfx after enforcing the 512 nesting-depth cap.
   (def- push-prefix ((s str) (next i64) (n i64) (line i64) (ncol i64) (qtag sym)
                      (qstart i64) (qline i64) (qcol i64) (lead list)
-                     (items list) (pfx list) (kind i64) (parents list)
-                     (shebang any) (fdepth i64) (pdepth i64)) -> (tuple sym any)
+                     (items list) (pfx list) (kind i64) (parents list) (fdepth i64) (pdepth i64)) -> (tuple sym any)
     (let ((np (fx+ pdepth 1)))
       (if (fx> (fx+ fdepth np) 512)
         (vec 'err "nesting depth exceeds maximum (512)")
         (parse-loop s next n line ncol nil items
                     (cons (vec qtag qstart qline qcol lead) pfx)
-                    kind parents shebang fdepth np))))
+                    kind parents fdepth np))))
 
   ;; Dispatches one non-trivia S-expression token at idx1 (shared by parse-loop and attach-and-continue fast path).
   (def- parse-tok ((s str) (idx1 i64) (n i64) (line1 i64) (col1 i64) (lead list)
-                   (items list) (pfx list) (kind i64) (parents list)
-                   (shebang any) (fdepth i64) (pdepth i64)) -> (tuple sym any)
+                   (items list) (pfx list) (kind i64) (parents list) (fdepth i64) (pdepth i64)) -> (tuple sym any)
     (let ((cc (byte s idx1))
           (next (fx+ idx1 1))
           (ncol (fx+ col1 1)))
@@ -834,40 +833,37 @@
            (if (fx> nd 512)
              (vec 'err "nesting depth exceeds maximum (512)")
              (let ((fr (make-parseframe kind items pfx idx1 line1 col1 lead fdepth)))
-               (parse-loop s next n line1 ncol nil nil nil 1 (cons fr parents) shebang nd 0)))))
+               (parse-loop s next n line1 ncol nil nil nil 1 (cons fr parents) nd 0)))))
         ((fx= cc 41)
-         (handle-rparen s next n line1 ncol lead items pfx kind parents shebang))
+         (handle-rparen s next n line1 ncol lead items pfx kind parents))
         ((and (fx= cc 35) (fx< next n) (fx= (byte s next) 40))
          (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
            (if (fx> nd 512)
              (vec 'err "nesting depth exceeds maximum (512)")
              (let ((fr (make-parseframe kind items pfx idx1 line1 col1 lead fdepth)))
-               (parse-loop s (fx+ next 1) n line1 (fx+ ncol 1) nil nil nil 2 (cons fr parents) shebang nd 0)))))
+               (parse-loop s (fx+ next 1) n line1 (fx+ ncol 1) nil nil nil 2 (cons fr parents) nd 0)))))
         ((fx= cc 39)
-         (push-prefix s next n line1 ncol 'quote idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth))
+         (push-prefix s next n line1 ncol 'quote idx1 line1 col1 lead items pfx kind parents fdepth pdepth))
         ((fx= cc 96)
-         (push-prefix s next n line1 ncol 'quasiquote idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth))
+         (push-prefix s next n line1 ncol 'quasiquote idx1 line1 col1 lead items pfx kind parents fdepth pdepth))
         ((fx= cc 44)
          (if (and (fx< next n) (fx= (byte s next) 64))
-           (push-prefix s (fx+ next 1) n line1 (fx+ ncol 1) 'unquote-splicing
-                        idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth)
-           (push-prefix s next n line1 ncol 'unquote
-                        idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth)))
+           (push-prefix s (fx+ next 1) n line1 (fx+ ncol 1) 'unquote-splicing idx1 line1 col1 lead items pfx kind parents fdepth pdepth)
+           (push-prefix s next n line1 ncol 'unquote idx1 line1 col1 lead items pfx kind parents fdepth pdepth)))
         ((or (fx= cc 34) (fx= cc 124))
-         (handle-delimited s idx1 next n line1 col1 cc lead items pfx kind parents shebang fdepth))
+         (handle-delimited s idx1 next n line1 col1 cc lead items pfx kind parents fdepth))
         (t
-         (handle-atom s idx1 next n line1 col1 cc lead items pfx kind parents shebang fdepth)))))
+         (handle-atom s idx1 next n line1 col1 cc lead items pfx kind parents fdepth)))))
 
   ;; Main iterative tail-recursive S-expression parser matching src/stdlib/xa_stdlib.aln xa-std-parse-loop.
   (def- parse-loop ((s str) (idx i64) (n i64) (line i64) (col i64) (saw-nl bool)
-                    (items list) (pfx list) (kind i64) (parents list)
-                    (shebang any) (fdepth i64) (pdepth i64)) -> (tuple sym any)
+                    (items list) (pfx list) (kind i64) (parents list) (fdepth i64) (pdepth i64)) -> (tuple sym any)
     (bind ((idx1 i64) (line1 i64) (col1 i64) (lead list)) (skip-trivia s idx n line col saw-nl nil)
       (if (fx>= idx1 n)
         (if (or (not (null parents)) (not (null pfx)))
           (vec 'err "Unclosed '(' or '#(' or dangling quote")
-          (vec 'ok (vec shebang (undot-rev items nil) lead)))
-        (parse-tok s idx1 n line1 col1 lead items pfx kind parents shebang fdepth pdepth))))
+          (vec 'ok (cons (undot-rev items nil) lead)))
+        (parse-tok s idx1 n line1 col1 lead items pfx kind parents fdepth pdepth))))
 
   ;; Parses a complete .aln file (honoring a byte-0 #! shebang) into #(ok #(shebang nodes eof-comments)).
   (def parse-file ((src str)) -> (tuple sym any)
@@ -878,9 +874,11 @@
                (sheb-end (if (and (fx> eol 2) (fx= (byte src (fx- eol 1)) 13)) (fx- eol 1) eol))
                (sheb (sub src 0 sheb-end)))
           (if (fx< eol n)
-            (parse-loop src (fx+ eol 1) n 2 1 t nil nil 0 nil sheb 0 0)
+            (let ((r (parse-loop src (fx+ eol 1) n 2 1 t nil nil 0 nil 0 0)))
+              (if (eq (at r 0) 'ok) (let ((p (at r 1))) (vec 'ok (vec sheb (car p) (cdr p)))) r))
             (vec 'ok (vec sheb nil nil))))
-        (parse-loop src 0 n 1 1 nil nil nil 0 nil nil 0 0))))
+        (let ((r (parse-loop src 0 n 1 1 nil nil nil 0 nil 0 0)))
+          (if (eq (at r 0) 'ok) (let ((p (at r 1))) (vec 'ok (vec nil (car p) (cdr p)))) r)))))
 
   ;; Zero-alloc end-scanner for "..." or |...| literals matching read-delimited; returns next index or -1 on EOF.
   (def- scan-delim-end ((s str) (idx i64) (n i64) (term i64)) -> i64
@@ -968,10 +966,10 @@
 
   ;; Parses a single S-expression datum in fragment mode (byte-0 #! is NOT a shebang; requires exactly 1 datum).
   (def parse-fragment ((src str)) -> (tuple sym any)
-    (let ((res (parse-loop src 0 (len src) 1 1 nil nil nil 0 nil nil 0 0)))
+    (let ((res (parse-loop src 0 (len src) 1 1 nil nil nil 0 nil 0 0)))
       (if (not (eq (at res 0) 'ok))
         res
-        (let ((nodes (at (at res 1) 1)))
+        (let ((nodes (car (at res 1))))
           (cond
             ((null nodes) (vec 'err "Empty S-expression fragment"))
             ((not (null (cdr nodes))) (vec 'err "Expected exactly one S-expression datum in fragment"))
