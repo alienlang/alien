@@ -453,6 +453,7 @@
                       (null (get opts "no-actor-fastpath"))
                       (not (xac-a64-target-p opts))
                       (not (xac-apple-target-p opts))
+                      (not (xac-windows-target-p opts))
                       (xac-acr-source-actor-free-p file-p)))
          (opts0 (if acr-fp
                   (put opts "acr-fastpath" t)

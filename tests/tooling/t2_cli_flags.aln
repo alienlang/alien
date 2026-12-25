@@ -2740,8 +2740,8 @@
       (hyg-yml-fault "Windows test only mentioned in the workflow"
         "/win64_fiber_abi.aln/d; s|ls -lR stage|echo tests/acr/win64/win64_fiber_abi.aln; &|"
         "'win64_fiber_abi' not built by .github/workflows/windows-acr.yml")
-      (hyg-yml-fault "Windows object builder not built" "/^ *cat build.xa_compiler_all.aln/d"
-        "windows-acr.yml: must build win64_acr_build exactly once as the object builder")
+      (hyg-yml-fault "Windows public CLI build step missing" "/^ *build.alien --acr --target x86-64-pc-windows-msvc/d"
+        "windows-acr.yml: must build Windows ACR objects exactly once via build/alien --acr --target x86-64-pc-windows-msvc")
       (hyg-yml-fault "live runner built as a test instead"
         "s|--file tests/acr/win64/win64_acr_live|--file tests/acr/t01_basic_ping_pong|; s|tests/acr/win64/win64_fiber_abi.aln$|&\\ntests/acr/win64/win64_acr_live.aln|"
         "windows-acr.yml: must build win64_acr_live exactly once as the live runner")

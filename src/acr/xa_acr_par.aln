@@ -405,197 +405,119 @@ loadx val(i64->ptr(-(val->i64 subres)5))si 8 16)))(call-void\"rt_rem_slot\"(+(-(
 ;; Build the failure before publication, on the creator. A flat packed string needs no relocation,
 ;; so any TC can decode it, and nothing remains to allocate when a worker dies unentered.
 (def- xa-acr-win-par-reserve ()
-  '((data "acr_win_d_fut_dead" "string" "future worker exited before completion\n")
-    (routine "rt_acr_win_fut_enc_free" ((enc i64)) -> () (attrs noguard)
-      (if (and (!= (and enc 7) 0) (!= enc 7)) (call-void "rt_w2p_msg_free" (and enc -8))))
-    (routine "rt_acr_win_fut_reserve" () -> (i64) (attrs noguard)
-      (let ((m i64 (call "rt_w2p_msg_alloc" 0)))
-        (if (== m 0) (ret 0))
-        (let* ((src i64 (- (val->i64 (data "acr_win_d_fut_dead")) 2)) (hdr i64 (and (@l src 0) -1800)) (n i64 (shr hdr 8)))
-          (memcpy (i64->ptr (+ m 48)) (i64->ptr src) n)
-          (@s m 48 hdr) (@s m 16 (or (+ n 24) (shl 1 59))) (@s m 24 (or 2 (shl 1 63))) (@s m 32 n) (@s m 40 0)
-          (ret (or m 3)))))
-    ;; The cell already counts the worker. Bind after its TC exists and before it is published.
-    (routine "rt_acr_win_fut_bind" ((act i64) (cell i64)) -> (i64) (attrs noguard)
-      (let ((tc i64 (@l act 32)))
-        (if (or (== tc 0) (== cell 0)) (ret 0))
-        (if (or (!= (@l tc 130976) 0) (!= (@l cell 48) 0)) (ret 0))
-        (let ((enc i64 (call "rt_acr_win_fut_reserve")))
-          (if (== enc 0) (ret 0)) (@s cell 48 enc) (@s tc 130976 cell) (ret 1))))
-    ;; Failed publication returns the untouched cell, and both of its references, to the creator.
-    (routine "rt_acr_win_fut_unbind" ((act i64)) -> () (attrs noguard)
-      (let* ((tc i64 (@l act 32)) (cell i64 (if (== tc 0) 0 (@l tc 130976))))
-        (if (== cell 0) (ret))
-        (@s tc 130976 0)
-        (let ((enc i64 (@l cell 48))) (@s cell 48 0) (call-void "rt_acr_win_fut_enc_free" enc))))))
+  (xa-std-parse-lisp
+"(data \"acr_win_d_fut_dead\" \"string\" \"future worker exited before completion\\n\") (routine
+\"rt_acr_win_fut_enc_free\" ((enc i64)) -> () (attrs noguard) (if (and (!= (and enc 7) 0) (!= enc 7)) (
+call-void \"rt_w2p_msg_free\" (and enc -8)))) (routine \"rt_acr_win_fut_reserve\" () -> (i64) (attrs
+noguard) (let ((m i64 (call \"rt_w2p_msg_alloc\" 0))) (if (== m 0) (ret 0)) (let* ((src i64 (- (val->i64 (
+data \"acr_win_d_fut_dead\")) 2)) (hdr i64 (and (@l src 0) -1800)) (n i64 (shr hdr 8))) (memcpy (i64->ptr
+(+ m 48)) (i64->ptr src) n) (@s m 48 hdr) (@s m 16 (or (+ n 24) (shl 1 59))) (@s m 24 (or 2 (shl 1 63))) (
+@s m 32 n) (@s m 40 0) (ret (or m 3))))) (routine \"rt_acr_win_fut_bind\" ((act i64) (cell i64)) -> (i64)
+(attrs noguard) (let ((tc i64 (@l act 32))) (if (or (== tc 0) (== cell 0)) (ret 0)) (if (or (!= (@l tc
+130976) 0) (!= (@l cell 48) 0)) (ret 0)) (let ((enc i64 (call \"rt_acr_win_fut_reserve\"))) (if (== enc 0)
+(ret 0)) (@s cell 48 enc) (@s tc 130976 cell) (ret 1)))) (routine \"rt_acr_win_fut_unbind\" ((act i64)) ->
+() (attrs noguard) (let* ((tc i64 (@l act 32)) (cell i64 (if (== tc 0) 0 (@l tc 130976)))) (if (== cell 0)
+(ret)) (@s tc 130976 0) (let ((enc i64 (@l cell 48))) (@s cell 48 0) (call-void
+\"rt_acr_win_fut_enc_free\" enc))))"))
 
 ;; Normal completion, error, kill and failed entry share one transition. After state is nonzero no
 ;; canceller can unlink, so the detached chain belongs to this caller until each done store.
 ;; State zero selects the reserved failure inside the same critical section, never from a snapshot.
 (def- xa-acr-win-par-settle ()
-  '((routine "rt_acr_win_fut_drop" ((node i64)) -> () (attrs noguard)
-      (if (!= (xadd i64 (i64->ptr node) 40 -1) 1) (ret))
-      (call-void "rt_w2p_fut_release_blk" (@l node 32))
-      (if (== (zext i64 (trunc i32 (call-ext-raw "HeapFree" 0 (call-ext-raw "GetProcessHeap" 0) 0 node))) 0)
-        (call "rt_acr_win_wait_fatal")))
-    ;; Read the actor before done. The list pin keeps the record, and its actor pin keeps the actor.
-    (routine "rt_acr_win_fut_wake" ((node i64)) -> () (attrs noguard)
-      (let ((act i64 (@l node 0)))
-        (@sr node 16 1) (call-void "rt_acr_wake_from_io" act)
-        (call-void "rt_acr_desc_release" act) (call-void "rt_acr_win_fut_drop" node)))
-    (routine "rt_acr_win_fut_settle" ((cell i64) (enc i64) (state i64)) -> (i64) (attrs noguard)
-      (let ((lk i64 (+ cell 8)) (cur i64 0) (spare i64 0))
-        (@spin lk)
-        (if (!= (@la cell 0) 0) (progn (@unspin lk) (call-void "rt_acr_win_fut_enc_free" enc) (ret 0)))
-        (set! spare (@l cell 48)) (@s cell 48 0)
-        (if (== state 0) (progn (set! enc spare) (set! state 2)))
-        (@sr cell 40 enc) (set! cur (@l cell 16)) (@s cell 16 0) (@sr cell 0 state)
-        (@unspin lk)
-        (if (!= spare enc) (call-void "rt_acr_win_fut_enc_free" spare))
-        (while (!= cur 0)
-          (let ((next i64 (@l cur 8))) (call-void "rt_acr_win_fut_wake" cur) (set! cur next)))
-        (ret 1)))
-    ;; Reaper entry, once per actor. A worker that already published only gives up its cell pin;
-    ;; a silent normal exit is a failure too, or its waiters would depend on a dead producer.
-    (routine "rt_acr_win_settle_future" ((act i64) (err i64)) -> () (attrs noguard)
-      (let* ((tc i64 (@l act 32)) (cell i64 (if (== tc 0) 0 (@l tc 130976))))
-        (if (== cell 0) (ret))
-        (@s tc 130976 0)
-        (call "rt_acr_win_fut_settle" cell 0 0)
-        (call-void "rt_w2p_fut_release_blk" cell)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_fut_drop\" ((node i64)) -> () (attrs noguard) (if (!= (xadd i64 (i64->ptr node) 40
+-1) 1) (ret)) (call-void \"rt_w2p_fut_release_blk\" (@l node 32)) (if (== (zext i64 (trunc i32 (
+call-ext-raw \"HeapFree\" 0 (call-ext-raw \"GetProcessHeap\" 0) 0 node))) 0) (call
+\"rt_acr_win_wait_fatal\"))) (routine \"rt_acr_win_fut_wake\" ((node i64)) -> () (attrs noguard) (let ((
+act i64 (@l node 0))) (@sr node 16 1) (call-void \"rt_acr_wake_from_io\" act) (call-void
+\"rt_acr_desc_release\" act) (call-void \"rt_acr_win_fut_drop\" node))) (routine \"rt_acr_win_fut_settle\"
+((cell i64) (enc i64) (state i64)) -> (i64) (attrs noguard) (let ((lk i64 (+ cell 8)) (cur i64 0) (spare
+i64 0)) (@spin lk) (if (!= (@la cell 0) 0) (progn (@unspin lk) (call-void \"rt_acr_win_fut_enc_free\" enc)
+(ret 0))) (set! spare (@l cell 48)) (@s cell 48 0) (if (== state 0) (progn (set! enc spare) (set! state 2)
+)) (@sr cell 40 enc) (set! cur (@l cell 16)) (@s cell 16 0) (@sr cell 0 state) (@unspin lk) (if (!= spare
+enc) (call-void \"rt_acr_win_fut_enc_free\" spare)) (while (!= cur 0) (let ((next i64 (@l cur 8))) (
+call-void \"rt_acr_win_fut_wake\" cur) (set! cur next))) (ret 1))) (routine \"rt_acr_win_settle_future\" (
+(act i64) (err i64)) -> () (attrs noguard) (let* ((tc i64 (@l act 32)) (cell i64 (if (== tc 0) 0 (@l tc
+130976)))) (if (== cell 0) (ret)) (@s tc 130976 0) (call \"rt_acr_win_fut_settle\" cell 0 0) (call-void
+\"rt_w2p_fut_release_blk\" cell)))"))
 
 ;; Attach before registration: a kill either refuses the slot, cancels an unlinked record that
 ;; registration then sees, or unlinks it. Losing any of these races means a done store is coming.
 (def- xa-acr-win-par-wait ()
-  '((routine "rt_acr_win_fut_cancel" ((node i64)) -> () (attrs noguard)
-      (let* ((cell i64 (@l node 32)) (lk i64 (+ cell 8)) (won i64 0))
-        (@spin lk) (@s node 56 1)
-        (if (and (== (@la cell 0) 0) (!= (@l node 48) 0))
-          (let ((next i64 (@l node 8)) (prev i64 (@l node 24)))
-            (if (== prev 0) (@s cell 16 next) (@s prev 8 next))
-            (if (!= next 0) (@s next 24 prev))
-            (@s node 48 0) (set! won 1)))
-        (@unspin lk)
-        (if (!= won 0) (call-void "rt_acr_win_fut_wake" node))
-        (call-void "rt_acr_win_fut_drop" node)))
-    (routine "rt_acr_win_fut_register" ((node i64)) -> () (attrs noguard)
-      (let* ((cell i64 (@l node 32)) (lk i64 (+ cell 8)))
-        (@spin lk)
-        (if (or (!= (@la cell 0) 0) (!= (@l node 56) 0)) (@sr node 16 1)
-          (let ((head i64 (@l cell 16)))
-            (xadd i64 (i64->ptr (@l node 0)) 208 1) (xadd i64 (i64->ptr node) 40 1)
-            (@s node 8 head) (@s node 48 1) (if (!= head 0) (@s head 24 node)) (@s cell 16 node)))
-        (@unspin lk)))
-    ;; Return the terminal state, or zero if a kill ended the wait. The caller holds its own cell
-    ;; reference. A zero result has already raised, so it must return without decoding the cell.
-    (routine "rt_acr_win_fut_wait" ((act i64) (cell i64)) -> (i64) (attrs noguard)
-      (let ((state i64 (@la cell 0)))
-        (if (!= state 0) (ret state))
-        (let ((node i64 (call-ext-raw "HeapAlloc" 0 (call-ext-raw "GetProcessHeap" 0) 8 64)))
-          (if (== node 0) (progn (call-void "rt_gc_oom") (ret 0)))
-          (xadd i64 (i64->ptr cell) 56 1)
-          (@s node 0 act) (@s node 32 cell) (@s node 40 1)
-          (if (!= (call "rt_acr_win_active_attach" act (+ node 3) 0) 0)
-            (progn
-              (call-void "rt_acr_win_fut_register" node) (call-void "rt_acr_park_wait_io" act)
-              (call-void "rt_acr_win_active_detach" act (+ node 3)) (set! state (@la cell 0))))
-          (call-void "rt_acr_win_fut_drop" node)
-          (if (== state 0) (if (== (call "rt_acr_win_force_refuse") 0) (call "rt_acr_win_wait_fatal")))
-          (ret state))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_fut_cancel\" ((node i64)) -> () (attrs noguard) (let* ((cell i64 (@l node 32)) (lk
+i64 (+ cell 8)) (won i64 0)) (@spin lk) (@s node 56 1) (if (and (== (@la cell 0) 0) (!= (@l node 48) 0)) (
+let ((next i64 (@l node 8)) (prev i64 (@l node 24))) (if (== prev 0) (@s cell 16 next) (@s prev 8 next)) (
+if (!= next 0) (@s next 24 prev)) (@s node 48 0) (set! won 1))) (@unspin lk) (if (!= won 0) (call-void
+\"rt_acr_win_fut_wake\" node)) (call-void \"rt_acr_win_fut_drop\" node))) (routine
+\"rt_acr_win_fut_register\" ((node i64)) -> () (attrs noguard) (let* ((cell i64 (@l node 32)) (lk i64 (+
+cell 8))) (@spin lk) (if (or (!= (@la cell 0) 0) (!= (@l node 56) 0)) (@sr node 16 1) (let ((head i64 (@l
+cell 16))) (xadd i64 (i64->ptr (@l node 0)) 208 1) (xadd i64 (i64->ptr node) 40 1) (@s node 8 head) (@s
+node 48 1) (if (!= head 0) (@s head 24 node)) (@s cell 16 node))) (@unspin lk))) (routine
+\"rt_acr_win_fut_wait\" ((act i64) (cell i64)) -> (i64) (attrs noguard) (let ((state i64 (@la cell 0))) (
+if (!= state 0) (ret state)) (let ((node i64 (call-ext-raw \"HeapAlloc\" 0 (call-ext-raw
+\"GetProcessHeap\" 0) 8 64))) (if (== node 0) (progn (call-void \"rt_gc_oom\") (ret 0))) (xadd i64 (
+i64->ptr cell) 56 1) (@s node 0 act) (@s node 32 cell) (@s node 40 1) (if (!= (call
+\"rt_acr_win_active_attach\" act (+ node 3) 0) 0) (progn (call-void \"rt_acr_win_fut_register\" node) (
+call-void \"rt_acr_park_wait_io\" act) (call-void \"rt_acr_win_active_detach\" act (+ node 3)) (set! state
+(@la cell 0)))) (call-void \"rt_acr_win_fut_drop\" node) (if (== state 0) (if (== (call
+\"rt_acr_win_force_refuse\") 0) (call \"rt_acr_win_wait_fatal\"))) (ret state))))"))
 
 ;; A worker only settles its cell. The reaper releases the worker's cell reference, on every exit.
 (def- xa-acr-win-par-worker ()
-  '((routine "rt_acr_par_fut_worker" () -> (val)
-      (let* ((self val (clo-self)) (sp ptr (i64->ptr (- (val->i64 self) 4))) (thunk val (load val sp 40))
-             (lo i64 (shr (val->i64 (load val sp 48)) 3)) (hi i64 (shr (val->i64 (load val sp 56)) 3))
-             (cell i64 (or (and lo 4294967295) (shl hi 32))) (res val (call-rt "rt_b_xa_try" thunk))
-             (rp ptr (i64->ptr (- (val->i64 res) 5))) (payload val (load val rp 24))
-             (failed i64 (if (!= (call "rt_w2p_is_ok_sym" (load val rp 16)) 0) 0 1)))
-        (let-mv ((enc i64) (ok i64)) (call "rt_w2p_pool_try_enc" payload failed)
-          (call "rt_acr_win_fut_settle" cell enc (if (and (== failed 0) (!= ok 0)) 1 2)))
-        (ret (nil))))
-    ;; Return 1 once the worker owns its cell reference, 0 for lack of capacity, -2 for a capture that
-    ;; cannot be copied. On failure the untouched cell and both of its references stay with the caller.
-    (routine "rt_acr_win_par_spawn" ((fn val) (cell i64)) -> (i64)
-      (let ((lid i64 (call "rt_acr_lid_next")))
-        (if (or (<= lid 0) (u>= lid 4294967295)) (ret 0))
-        (let ((raw i64 (call "rt_alloc" 16)))
-          (if (== raw 0) (ret 0))
-          (@s raw 0 4168) (@s raw 8 (or (shl (@gla "rt_node_id") 32) lid))
-          (let ((rc i64 (call "rt_acr_win_admit_spawn" fn (i64->val (or raw 5)) 0 0 cell)))
-            (ret (if (== rc 0) 1 (if (== rc -2) -2 0)))))))
-    (routine "rt_acr_win_cell_new" ((fut val)) -> (i64)
-      (let ((cell i64 (call "rt_w2p_msg_alloc" 0)))
-        (if (== cell 0) (progn (call-void "rt_gc_oom") (ret 0)))
-        (memset (i64->ptr cell) 0 72)
-        (@s cell 24 (call "rt_acr_par_owner_key")) (@s cell 56 2)
-        (if (!= (call "rt_w1s_fut_weak_reg" (- (val->i64 fut) 5) cell 0) 0) (ret cell))
-        (call-void "rt_acr_win_cell_free" cell) (ret 0)))
-    (routine "rt_acr_win_cell_free" ((cell i64)) -> () (attrs noguard)
-      (@s cell 8 4096) (@s cell 16 0) (call-void "rt_w2p_msg_free" cell))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_par_fut_worker\" () -> (val) (let* ((self val (clo-self)) (sp ptr (i64->ptr (- (val->i64
+self) 4))) (thunk val (load val sp 40)) (lo i64 (shr (val->i64 (load val sp 48)) 3)) (hi i64 (shr (
+val->i64 (load val sp 56)) 3)) (cell i64 (or (and lo 4294967295) (shl hi 32))) (res val (call-rt
+\"rt_b_xa_try\" thunk)) (rp ptr (i64->ptr (- (val->i64 res) 5))) (payload val (load val rp 24)) (failed
+i64 (if (!= (call \"rt_w2p_is_ok_sym\" (load val rp 16)) 0) 0 1))) (let-mv ((enc i64) (ok i64)) (call
+\"rt_w2p_pool_try_enc\" payload failed) (call \"rt_acr_win_fut_settle\" cell enc (if (and (== failed 0) (
+!= ok 0)) 1 2))) (ret (nil)))) (routine \"rt_acr_win_par_spawn\" ((fn val) (cell i64)) -> (i64) (let ((lid
+i64 (call \"rt_acr_lid_next\"))) (if (or (<= lid 0) (u>= lid 4294967295)) (ret 0)) (let ((raw i64 (call
+\"rt_alloc\" 16))) (if (== raw 0) (ret 0)) (@s raw 0 4168) (@s raw 8 (or (shl (@gla \"rt_node_id\") 32)
+lid)) (let ((rc i64 (call \"rt_acr_win_admit_spawn\" fn (i64->val (or raw 5)) 0 0 cell))) (ret (if (== rc
+0) 1 (if (== rc -2) -2 0))))))) (routine \"rt_acr_win_cell_new\" ((fut val)) -> (i64) (let ((cell i64 (
+call \"rt_w2p_msg_alloc\" 0))) (if (== cell 0) (progn (call-void \"rt_gc_oom\") (ret 0))) (memset (
+i64->ptr cell) 0 72) (@s cell 24 (call \"rt_acr_par_owner_key\")) (@s cell 56 2) (if (!= (call
+\"rt_w1s_fut_weak_reg\" (- (val->i64 fut) 5) cell 0) 0) (ret cell)) (call-void \"rt_acr_win_cell_free\"
+cell) (ret 0))) (routine \"rt_acr_win_cell_free\" ((cell i64)) -> () (attrs noguard) (@s cell 8 4096) (@s
+cell 16 0) (call-void \"rt_w2p_msg_free\" cell))"))
 
 ;; Force either runs a local thunk, or waits through a cancellable record instead of a stack node.
 ;; pmap, pmap-vec, pfold and par-run keep their portable bodies and reach the cell only through these.
 (def- xa-acr-win-par-force ()
-  '((routine "rt_acr_future" ((thunk val)) -> (val)
-      (if (!= (and (val->i64 thunk) 7) 4) (progn (call-void "rt_err_notfn") (ret (nil))))
-      (call-void "rt_ext_bytes_prescan_no_host" (val->i64 thunk))
-      (if (!= (tc-load sandbox) 2)
-        (progn
-          (if (!= (call "rt_acr_win_force_refuse") 0) (ret (nil)))
-          (call-void "rt_acr_ensure_sched") (call-void "rt_w2p_fut_gc_pressure")))
-      ;; State 1 is a thunk to run on demand, which is also what a refused spawn leaves behind.
-      (let* ((raw i64 (call "rt_alloc" 24)) (fut val (i64->val (or raw 5))))
-        (@s raw 0 6320) (store val (i64->ptr raw) 8 (nil)) (@s raw 16 1)
-        (call-void "rt_rem_slot" (+ raw 8) (val->i64 thunk))
-        (if (== (tc-load sandbox) 2) (ret fut))
-        (let* ((clo val (call "rt_alloc_clo" (sym-addr "rt_acr_par_fut_worker") 0 3 (nil)))
-               (cell i64 (call "rt_acr_win_cell_new" fut)))
-          (if (== cell 0) (ret fut))
-          (call-void "rt_rem_slot" (+ (- (val->i64 clo) 4) 40) (val->i64 thunk))
-          (store val (i64->ptr (- (val->i64 clo) 4)) 48 (fix-word (shl (and cell 4294967295) 3)))
-          (store val (i64->ptr (- (val->i64 clo) 4)) 56 (fix-word (shl (shr cell 32) 3)))
-          (let ((rc i64 (call "rt_acr_win_par_spawn" clo cell)))
-            (if (== rc 1)
-              (progn
-                (call-void "rt_rem_slot" (+ (- (val->i64 fut) 5) 8) (val->i64 (nil)))
-                (@sr (- (val->i64 fut) 5) 16 cell) (ret fut)))
-            (call-void "rt_w1s_fut_weak_unreg" cell) (call-void "rt_acr_win_cell_free" cell)
-            (if (== rc -2) (progn (call-void "rt_fatal_str" (data "acr_d_par_msg_xfer_cell")) (ret (nil))))
-            (ret fut)))))
-    (routine "rt_acr_win_force_thunk" ((fut val)) -> (val)
-      (let* ((thunk val (load val (i64->ptr (- (val->i64 fut) 5)) 8)) (out val (call "rt_call_clo_task" thunk 0 0))
-             (lk i64 (sym-addr "rt_pool_fut_lock")))
-        (if (== (call "rt_acr_par_can_cache" (- (val->i64 fut) 5) 0) 0) (ret out))
-        (@spin lk) (call-void "rt_w2p_tc_lock_set" 32)
-        (let ((obj i64 (- (val->i64 fut) 5)))
-          (if (== (@la obj 16) 1) (progn (call-void "rt_rem_slot" (+ obj 8) (val->i64 out)) (@sr obj 16 0))))
-        (call-void "rt_w2p_tc_lock_clr" 32) (@unspin lk)
-        (ret out)))
-    (routine "rt_acr_force" ((fut val)) -> (val)
-      (call-void "rt_w2p_fut_drain_dead" (tc-load base))
-      (let ((obj i64 (- (val->i64 fut) 5)))
-        (if (or (!= (and obj 7) 0) (!= (and (@l obj 0) 248) 176))
-          (progn (call-void "rt_fatal_str" (data "acr_d_par_msg_not_fut")) (ret (nil))))
-        (let ((cell i64 (@la obj 16)) (state i64 0))
-          (if (== cell 0) (ret (load val (i64->ptr obj) 8)))
-          (if (== cell 1) (tailcall "rt_acr_win_force_thunk" fut))
-          (if (== cell 2) (progn (call-void "rt_fatal_str" (load val (i64->ptr obj) 8)) (ret (nil))))
-          (set! state (@la cell 0))
-          (if (== state 0)
-            (progn
-              (if (== (tc-load sandbox) 2)
-                (progn (call-void "rt_fatal_str" (data "acr_d_par_msg_sb_fut")) (ret (nil))))
-              (let ((act i64 (call "rt_acr_current_actor")))
-                (if (== act 0) (ret (nil)))
-                (set! state (call "rt_acr_win_fut_wait" act cell)))
-              ;; The wait already raised, so there is no result to decode.
-              (if (== state 0) (ret (nil)))))
-          (let ((out val (call "rt_w2p_pool_dec_out" (@la cell 40) 1)))
-            (if (== state 1) (tailcall "rt_acr_par_cache_and_free" fut out cell 0))
-            (if (!= (and (val->i64 out) 7) 2) (set! out (call "rt_b_format_sexp" out)))
-            (call "rt_acr_par_cache_and_free" fut out cell 1)
-            (call-void "rt_fatal_str" out) (ret (nil))))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_future\" ((thunk val)) -> (val) (if (!= (and (val->i64 thunk) 7) 4) (progn (call-void
+\"rt_err_notfn\") (ret (nil)))) (call-void \"rt_ext_bytes_prescan_no_host\" (val->i64 thunk)) (if (!= (
+tc-load sandbox) 2) (progn (if (!= (call \"rt_acr_win_force_refuse\") 0) (ret (nil))) (call-void
+\"rt_acr_ensure_sched\") (call-void \"rt_w2p_fut_gc_pressure\"))) (let* ((raw i64 (call \"rt_alloc\" 24))
+(fut val (i64->val (or raw 5)))) (@s raw 0 6320) (store val (i64->ptr raw) 8 (nil)) (@s raw 16 1) (
+call-void \"rt_rem_slot\" (+ raw 8) (val->i64 thunk)) (if (== (tc-load sandbox) 2) (ret fut)) (let* ((clo
+val (call \"rt_alloc_clo\" (sym-addr \"rt_acr_par_fut_worker\") 0 3 (nil))) (cell i64 (call
+\"rt_acr_win_cell_new\" fut))) (if (== cell 0) (ret fut)) (call-void \"rt_rem_slot\" (+ (- (val->i64 clo)
+4) 40) (val->i64 thunk)) (store val (i64->ptr (- (val->i64 clo) 4)) 48 (fix-word (shl (and cell 4294967295
+) 3))) (store val (i64->ptr (- (val->i64 clo) 4)) 56 (fix-word (shl (shr cell 32) 3))) (let ((rc i64 (call
+\"rt_acr_win_par_spawn\" clo cell))) (if (== rc 1) (progn (call-void \"rt_rem_slot\" (+ (- (val->i64 fut)
+5) 8) (val->i64 (nil))) (@sr (- (val->i64 fut) 5) 16 cell) (ret fut))) (call-void
+\"rt_w1s_fut_weak_unreg\" cell) (call-void \"rt_acr_win_cell_free\" cell) (if (== rc -2) (progn (call-void
+\"rt_fatal_str\" (data \"acr_d_par_msg_xfer_cell\")) (ret (nil)))) (ret fut))))) (routine
+\"rt_acr_win_force_thunk\" ((fut val)) -> (val) (let* ((thunk val (load val (i64->ptr (- (val->i64 fut) 5)
+) 8)) (out val (call \"rt_call_clo_task\" thunk 0 0)) (lk i64 (sym-addr \"rt_pool_fut_lock\"))) (if (== (
+call \"rt_acr_par_can_cache\" (- (val->i64 fut) 5) 0) 0) (ret out)) (@spin lk) (call-void
+\"rt_w2p_tc_lock_set\" 32) (let ((obj i64 (- (val->i64 fut) 5))) (if (== (@la obj 16) 1) (progn (call-void
+\"rt_rem_slot\" (+ obj 8) (val->i64 out)) (@sr obj 16 0)))) (call-void \"rt_w2p_tc_lock_clr\" 32) (@unspin
+lk) (ret out))) (routine \"rt_acr_force\" ((fut val)) -> (val) (call-void \"rt_w2p_fut_drain_dead\" (
+tc-load base)) (let ((obj i64 (- (val->i64 fut) 5))) (if (or (!= (and obj 7) 0) (!= (and (@l obj 0) 248)
+176)) (progn (call-void \"rt_fatal_str\" (data \"acr_d_par_msg_not_fut\")) (ret (nil)))) (let ((cell i64 (
+@la obj 16)) (state i64 0)) (if (== cell 0) (ret (load val (i64->ptr obj) 8))) (if (== cell 1) (tailcall
+\"rt_acr_win_force_thunk\" fut)) (if (== cell 2) (progn (call-void \"rt_fatal_str\" (load val (i64->ptr
+obj) 8)) (ret (nil)))) (set! state (@la cell 0)) (if (== state 0) (progn (if (== (tc-load sandbox) 2) (
+progn (call-void \"rt_fatal_str\" (data \"acr_d_par_msg_sb_fut\")) (ret (nil)))) (let ((act i64 (call
+\"rt_acr_current_actor\"))) (if (== act 0) (ret (nil))) (set! state (call \"rt_acr_win_fut_wait\" act cell
+))) (if (== state 0) (ret (nil))))) (let ((out val (call \"rt_w2p_pool_dec_out\" (@la cell 40) 1))) (if (
+== state 1) (tailcall \"rt_acr_par_cache_and_free\" fut out cell 0)) (if (!= (and (val->i64 out) 7) 2) (
+set! out (call \"rt_b_format_sexp\" out))) (call \"rt_acr_par_cache_and_free\" fut out cell 1) (call-void
+\"rt_fatal_str\" out) (ret (nil))))))"))
 
 ;; Portable chunking, ownership and map-reduce bodies. None of them touches a cell or a waiter.
 (def- xa-acr-win-par-shared-names ()

@@ -1552,269 +1552,156 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
 ;; Bit zero closes admission permanently. Each outstanding publisher owns two units until its
 ;; commit or rollback is complete. Main closes without waiting; the coordinator alone drains.
 (def- xa-acr-win-sched-admission ()
-  '((routine "rt_acr_win_admit" () -> (i64) (attrs noguard no-tc)
-      (let ((p ptr (i64->ptr (sym-addr "acr_win_admission"))))
-        (while (== 1 1)
-          (let ((n i64 (load-acq i64 p 0)))
-            (if (or (!= (and n 1) 0) (u>= n 9223372036854775806)) (ret 0))
-            (let-mv ((_old i64) (ok b1)) (cas i64 p 0 n (+ n 2)) (if ok (ret 1)))))
-        (ret 0)))
-    (routine "rt_acr_win_admit_done" () -> () (attrs noguard no-tc)
-      (let* ((a i64 (sym-addr "acr_win_admission")) (old i64 (xadd i64 (i64->ptr a) 0 -2)))
-        (if (< old 2) (call "rt_acr_win_wait_fatal"))
-        (if (== old 3) (call "rt_pal_futex_wake" a 2))))
-    (routine "rt_acr_win_close_admission" () -> () (attrs noguard no-tc)
-      (let ((p ptr (i64->ptr (sym-addr "acr_win_admission"))))
-        (while (== 1 1)
-          (let ((n i64 (load-acq i64 p 0)))
-            (if (!= (and n 1) 0) (ret))
-            (let-mv ((_old i64) (ok b1)) (cas i64 p 0 n (+ n 1)) (if ok (ret)))))))
-    (routine "rt_acr_win_drain_admission" () -> () (attrs noguard no-tc)
-      (let ((a i64 (sym-addr "acr_win_admission")))
-        (while (== 1 1)
-          (let ((n i64 (@la a 0)))
-            ;; Main may return without a blocking wait. Do not strand a seeded initial batch.
-            (if (== n 1) (progn (call-void "rt_acr_sim_release") (ret)))
-            (if (== (and n 1) 0) (progn (call "rt_acr_win_wait_fatal") (ret)))
-            (call "rt_acr_win_wait_until" a n -1 8)))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_admit\" () -> (i64) (attrs noguard no-tc) (let ((p ptr (i64->ptr (sym-addr
+\"acr_win_admission\")))) (while (== 1 1) (let ((n i64 (load-acq i64 p 0))) (if (or (!= (and n 1) 0) (u>=
+n 9223372036854775806)) (ret 0)) (let-mv ((_old i64) (ok b1)) (cas i64 p 0 n (+ n 2)) (if ok (ret 1))))) (
+ret 0))) (routine \"rt_acr_win_admit_done\" () -> () (attrs noguard no-tc) (let* ((a i64 (sym-addr
+\"acr_win_admission\")) (old i64 (xadd i64 (i64->ptr a) 0 -2))) (if (< old 2) (call
+\"rt_acr_win_wait_fatal\")) (if (== old 3) (call \"rt_pal_futex_wake\" a 2)))) (routine
+\"rt_acr_win_close_admission\" () -> () (attrs noguard no-tc) (let ((p ptr (i64->ptr (sym-addr
+\"acr_win_admission\")))) (while (== 1 1) (let ((n i64 (load-acq i64 p 0))) (if (!= (and n 1) 0) (ret)) (
+let-mv ((_old i64) (ok b1)) (cas i64 p 0 n (+ n 1)) (if ok (ret))))))) (routine
+\"rt_acr_win_drain_admission\" () -> () (attrs noguard no-tc) (let ((a i64 (sym-addr \"acr_win_admission\"
+))) (while (== 1 1) (let ((n i64 (@la a 0))) (if (== n 1) (progn (call-void \"rt_acr_sim_release\") (ret))
+) (if (== (and n 1) 0) (progn (call \"rt_acr_win_wait_fatal\") (ret))) (call \"rt_acr_win_wait_until\" a n
+-1 8)))))"))
 
 ;; A failed launch can leave a prefix of children waiting at the gate, one unstarted TC and
 ;; zero-filled trailing slots. Stop both startup and idle waits. Join ALL before freeing ANY TC.
 (def- xa-acr-win-sched-stop ()
-  '((routine "rt_acr_win_join_array" ((base i64) (nw i64)) -> () (attrs noguard)
-      (let ((i i64 nw))
-        (while (> i 0)
-          (set! i (- i 1))
-          (let ((w i64 (+ base (* i 192))))
-            (if (!= (@l w 128) 0)
-              (progn
-                (@sr w 120 -1) (xadd i64 (i64->ptr w) 32 1)
-                (call "rt_pal_futex_wake" (+ w 120) 2) (call "rt_pal_futex_wake" (+ w 32) 2)))))
-        (set! i nw)
-        (while (> i 0)
-          (set! i (- i 1))
-          (let* ((w i64 (+ base (* i 192))) (h i64 (@l w 128)))
-            (if (!= h 0)
-              (progn
-                (if (!= (zext i64 (trunc i32 (call-ext-raw "WaitForSingleObject" 0 h 4294967295))) 0)
-                  (progn (call "rt_acr_win_wait_fatal") (ret)))
-                (if (== (zext i64 (trunc i32 (call-ext-raw "CloseHandle" 0 h))) 0)
-                  (progn (call "rt_acr_win_wait_fatal") (ret)))
-                (@s w 128 0)))))
-        (if (== (@gla "acr_workers_ptr") base)
-          (progn (@gsr "acr_inited" 0) (@gsr "acr_workers_ptr" 0) (@gsr "acr_nworkers" 0)))
-        (set! i nw)
-        (while (> i 0)
-          (set! i (- i 1))
-          (let* ((w i64 (+ base (* i 192))) (th i64 (@l w 24)) (tc i64 (@l w 48)))
-            (if (!= th 0)
-              (progn
-                (if (!= (@l th 0) 0) (progn (call "rt_acr_win_wait_fatal") (ret)))
-                (if (!= (call "rt_pal_munmap_raw" th (+ 16 (shl (@l th 8) 4))) 0)
-                  (progn (call "rt_acr_win_wait_fatal") (ret)))))
-            (if (!= tc 0) (call-void "rt_acr_win_free_tc" tc))))
-        (if (!= (call "rt_pal_munmap_raw" base (* nw 192)) 0) (call "rt_acr_win_wait_fatal"))))
-    (routine "rt_acr_win_stop_workers" () -> () (attrs noguard)
-      ;; Coordinator only, after admission, actors and all native producers have drained.
-      (let ((lk i64 (sym-addr "acr_sched_lock")))
-        (@spin lk)
-        (if (!= (@gla "acr_live_actors") 0) (progn (@unspin lk) (call "rt_acr_win_wait_fatal") (ret)))
-        (let ((base i64 (@gla "acr_workers_ptr")))
-          (if (!= base 0) (call-void "rt_acr_win_join_array" base (@gla "acr_nworkers"))))
-        (@unspin lk)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_join_array\" ((base i64) (nw i64)) -> () (attrs noguard) (let ((i i64 nw)) (while (>
+i 0) (set! i (- i 1)) (let ((w i64 (+ base (* i 192)))) (if (!= (@l w 128) 0) (progn (@sr w 120 -1) (xadd
+i64 (i64->ptr w) 32 1) (call \"rt_pal_futex_wake\" (+ w 120) 2) (call \"rt_pal_futex_wake\" (+ w 32) 2))))
+) (set! i nw) (while (> i 0) (set! i (- i 1)) (let* ((w i64 (+ base (* i 192))) (h i64 (@l w 128))) (if (
+!= h 0) (progn (if (!= (zext i64 (trunc i32 (call-ext-raw \"WaitForSingleObject\" 0 h 4294967295))) 0) (
+progn (call \"rt_acr_win_wait_fatal\") (ret))) (if (== (zext i64 (trunc i32 (call-ext-raw \"CloseHandle\"
+0 h))) 0) (progn (call \"rt_acr_win_wait_fatal\") (ret))) (@s w 128 0))))) (if (== (@gla
+\"acr_workers_ptr\") base) (progn (@gsr \"acr_inited\" 0) (@gsr \"acr_workers_ptr\" 0) (@gsr
+\"acr_nworkers\" 0))) (set! i nw) (while (> i 0) (set! i (- i 1)) (let* ((w i64 (+ base (* i 192))) (th
+i64 (@l w 24)) (tc i64 (@l w 48))) (if (!= th 0) (progn (if (!= (@l th 0) 0) (progn (call
+\"rt_acr_win_wait_fatal\") (ret))) (if (!= (call \"rt_pal_munmap_raw\" th (+ 16 (shl (@l th 8) 4))) 0) (
+progn (call \"rt_acr_win_wait_fatal\") (ret))))) (if (!= tc 0) (call-void \"rt_acr_win_free_tc\" tc)))) (
+if (!= (call \"rt_pal_munmap_raw\" base (* nw 192)) 0) (call \"rt_acr_win_wait_fatal\")))) (routine
+\"rt_acr_win_stop_workers\" () -> () (attrs noguard) (let ((lk i64 (sym-addr \"acr_sched_lock\"))) (@spin
+lk) (if (!= (@gla \"acr_live_actors\") 0) (progn (@unspin lk) (call \"rt_acr_win_wait_fatal\") (ret))) (
+let ((base i64 (@gla \"acr_workers_ptr\"))) (if (!= base 0) (call-void \"rt_acr_win_join_array\" base (
+@gla \"acr_nworkers\")))) (@unspin lk)))"))
 
 ;; Caller holds acr_sched_lock. Direct starts acquire admission; lazy initialization already owns it.
 ;; A child can finish conversion before CreateThread returns, but cannot look at an unpublished peer.
 (def- xa-acr-win-sched-start ()
-  '((routine "rt_acr_win_start_workers" ((nw i64) (seed i64)) -> (i64) (attrs noguard)
-      (if (== (call "rt_acr_win_admit") 0) (ret 0))
-      (let ((ok i64 (call "rt_acr_win_start_admitted" nw seed)))
-        (call-void "rt_acr_win_admit_done") (ret ok)))
-    (routine "rt_acr_win_start_admitted" ((nw i64) (seed i64)) -> (i64) (attrs noguard)
-      (if (or (< nw 1) (> nw 256) (and (!= seed 0) (!= nw 1)) (!= (@gla "acr_workers_ptr") 0)) (ret 0))
-      (if (!= (call "rt_acr_win_clock_init") 0) (ret 0))
-      (if (== (call "rt_acr_win_ensure_coordinator") 0) (ret 0))
-      (let ((base i64 (call "rt_pal_mmap_anon_raw" (* nw 192))) (i i64 0))
-        (if (<= base 0) (ret 0))
-        (while (< i nw)
-          (let ((w i64 (+ base (* i 192))) (tc i64 (call "rt_acr_win_alloc_tc")))
-            (if (== tc 0) (break))
-            (@s w 48 tc) (@s w 64 0) (@s w 72 i) (@s w 184 seed)
-            (@s (+ tc 122880) 0 1125899906842624) (@s (+ tc 122896) 0 w)
-            (let ((h i64 (call-ext-raw "CreateThread" 0 0 2097152 (sym-addr "rt_acr_win_scheduler_start") w 0 0)))
-              (if (== h 0) (break)) (@s w 128 h))
-            (set! i (+ i 1))))
-        (if (!= i nw) (progn (call-void "rt_acr_win_join_array" base nw) (ret 0)))
-        (set! i 0)
-        (while (< i nw)
-          (let ((w i64 (+ base (* i 192))))
-            (while (== (@la w 64) 0) (call "rt_acr_win_wait_until" (+ w 64) 0 -1 8))
-            (if (!= (@la w 64) 1) (progn (call-void "rt_acr_win_join_array" base nw) (ret 0))))
-          (set! i (+ i 1)))
-        (@gs "acr_sim_rng" seed) (@gs "acr_sim_started" 0) (@gsr "acr_sim_seed" seed)
-        (@gsr "acr_nworkers" nw) (@gsr "acr_workers_ptr" base)
-        (set! i 0)
-        (while (< i nw)
-          (let ((w i64 (+ base (* i 192)))) (@sr w 120 1) (call "rt_pal_futex_wake" (+ w 120) 2))
-          (set! i (+ i 1)))
-        (@gsr "acr_inited" 1) (ret 1)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_start_workers\" ((nw i64) (seed i64)) -> (i64) (attrs noguard) (if (== (call
+\"rt_acr_win_admit\") 0) (ret 0)) (let ((ok i64 (call \"rt_acr_win_start_admitted\" nw seed))) (call-void
+\"rt_acr_win_admit_done\") (ret ok))) (routine \"rt_acr_win_start_admitted\" ((nw i64) (seed i64)) -> (i64
+) (attrs noguard) (if (or (< nw 1) (> nw 256) (and (!= seed 0) (!= nw 1)) (!= (@gla \"acr_workers_ptr\") 0
+)) (ret 0)) (if (!= (call \"rt_acr_win_clock_init\") 0) (ret 0)) (if (== (call
+\"rt_acr_win_ensure_coordinator\") 0) (ret 0)) (let ((base i64 (call \"rt_pal_mmap_anon_raw\" (* nw 192)))
+(i i64 0)) (if (<= base 0) (ret 0)) (while (< i nw) (let ((w i64 (+ base (* i 192))) (tc i64 (call
+\"rt_acr_win_alloc_tc\"))) (if (== tc 0) (break)) (@s w 48 tc) (@s w 64 0) (@s w 72 i) (@s w 184 seed) (@s
+(+ tc 122880) 0 1125899906842624) (@s (+ tc 122896) 0 w) (let ((h i64 (call-ext-raw \"CreateThread\" 0 0
+2097152 (sym-addr \"rt_acr_win_scheduler_start\") w 0 0))) (if (== h 0) (break)) (@s w 128 h)) (set! i (+
+i 1)))) (if (!= i nw) (progn (call-void \"rt_acr_win_join_array\" base nw) (ret 0))) (set! i 0) (while (<
+i nw) (let ((w i64 (+ base (* i 192)))) (while (== (@la w 64) 0) (call \"rt_acr_win_wait_until\" (+ w 64)
+0 -1 8)) (if (!= (@la w 64) 1) (progn (call-void \"rt_acr_win_join_array\" base nw) (ret 0)))) (set! i (+
+i 1))) (@gs \"acr_sim_rng\" seed) (@gs \"acr_sim_started\" 0) (@gsr \"acr_sim_seed\" seed) (@gsr
+\"acr_nworkers\" nw) (@gsr \"acr_workers_ptr\" base) (set! i 0) (while (< i nw) (let ((w i64 (+ base (* i
+192)))) (@sr w 120 1) (call \"rt_pal_futex_wake\" (+ w 120) 2)) (set! i (+ i 1))) (@gsr \"acr_inited\" 1)
+(ret 1)))"))
 
 ;; Intent only on the actor stack. Never requeue, transfer a lock or change worker ownership here.
 ;; A migrated fiber resumes with its own r15, but the scheduler it returned to may be gone.
 (def- xa-acr-win-sched-yield ()
-  '((routine "rt_acr_win_handback" ((reason i64) (deadline i64)) -> () (attrs noguard)
-      (let* ((tc i64 (tc-load base)) (act i64 (@l tc 122888)) (w i64 (@l tc 122896)))
-        (if (or (== act 0) (== w 0) (< reason 1) (> reason 6)) (progn (call-void "rt_pal_exit" 125) (ret)))
-        ;; Resolve the portable relative encoding once, before scheduling delays can extend it.
-        (let ((dl i64 (if (and (or (== reason 2) (== reason 6)) (<= deadline -2))
-                       (call "rt_acr_dl_after" (call "rt_acr_now_ns") (- -2 deadline)) deadline)))
-          (@s tc 122936 dl) (@s tc 122928 reason))
-        (call-void "rt_acr_ctx_switch" (+ act 24) (@l w 40) (@l w 48))
-        (if (or (== reason 3) (== reason 4)) (progn (call-void "rt_pal_exit" 124) (ret)))
-        (let ((current i64 (@la (tc-load base) 122896)))
-          (if (or (== current 0) (!= (@l current 88) act) (!= (@l act 16) 1))
-            (progn (call-void "rt_pal_exit" 125) (ret))))
-        ;; An active I/O waiter must consume its own done word and detach before any escape.
-        (if (and (!= reason 5) (== (@la act 192) 2)) (call-void "rt_acr_win_force_poll" act))))
-    ;; Terminal handback for rt_acr_actor_entry (reason 3 normal, 4 failed). Never calls force_poll so
-    ;; rt_acr_actor_entry hands back cleanly after rt_acr_win_actor_catch has consumed any pending escape.
-    (routine "rt_acr_win_handback_exit" ((reason i64)) -> () (attrs noguard)
-      (let* ((tc i64 (tc-load base)) (act i64 (@l tc 122888)) (w i64 (@l tc 122896)))
-        (if (or (== act 0) (== w 0) (and (!= reason 3) (!= reason 4))) (progn (call-void "rt_pal_exit" 125) (ret)))
-        (@s tc 122936 0) (@s tc 122928 reason)
-        (call-void "rt_acr_ctx_switch" (+ act 24) (@l w 40) (@l w 48))
-        (call-void "rt_pal_exit" 124)))
-    (routine "rt_acr_poll_slow" () -> () (attrs noguard)
-      (let* ((tc i64 (tc-load base)) (act i64 (@l tc 122888)))
-        (if (== act 0) (progn (@s tc 122880 1125899906842624) (ret)))
-        (if (> (@l tc 122904) 0) (progn (@s tc 122912 1) (ret)))
-        (if (== (@la act 192) 2) (progn (call-void "rt_acr_win_force_poll" act) (ret)))
-        (@s tc 122912 0) (call-void "rt_acr_win_handback" 1 0)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_handback\" ((reason i64) (deadline i64)) -> () (attrs noguard) (let* ((tc i64 (
+tc-load base)) (act i64 (@l tc 122888)) (w i64 (@l tc 122896))) (if (or (== act 0) (== w 0) (< reason 1) (
+> reason 6)) (progn (call-void \"rt_pal_exit\" 125) (ret))) (let ((dl i64 (if (and (or (== reason 2) (==
+reason 6)) (<= deadline -2)) (call \"rt_acr_dl_after\" (call \"rt_acr_now_ns\") (- -2 deadline)) deadline)
+)) (@s tc 122936 dl) (@s tc 122928 reason)) (call-void \"rt_acr_ctx_switch\" (+ act 24) (@l w 40) (@l w 48
+)) (if (or (== reason 3) (== reason 4)) (progn (call-void \"rt_pal_exit\" 124) (ret))) (let ((current i64
+(@la (tc-load base) 122896))) (if (or (== current 0) (!= (@l current 88) act) (!= (@l act 16) 1)) (progn (
+call-void \"rt_pal_exit\" 125) (ret)))) (if (and (!= reason 5) (== (@la act 192) 2)) (call-void
+\"rt_acr_win_force_poll\" act)))) (routine \"rt_acr_win_handback_exit\" ((reason i64)) -> () (attrs
+noguard) (let* ((tc i64 (tc-load base)) (act i64 (@l tc 122888)) (w i64 (@l tc 122896))) (if (or (== act 0
+) (== w 0) (and (!= reason 3) (!= reason 4))) (progn (call-void \"rt_pal_exit\" 125) (ret))) (@s tc 122936
+0) (@s tc 122928 reason) (call-void \"rt_acr_ctx_switch\" (+ act 24) (@l w 40) (@l w 48)) (call-void
+\"rt_pal_exit\" 124))) (routine \"rt_acr_poll_slow\" () -> () (attrs noguard) (let* ((tc i64 (tc-load base
+)) (act i64 (@l tc 122888))) (if (== act 0) (progn (@s tc 122880 1125899906842624) (ret))) (if (> (@l tc
+122904) 0) (progn (@s tc 122912 1) (ret))) (if (== (@la act 192) 2) (progn (call-void
+\"rt_acr_win_force_poll\" act) (ret))) (@s tc 122912 0) (call-void \"rt_acr_win_handback\" 1 0)))"))
 
 ;; Once control is back on the scheduler, serialize the park with mail, force and completion.
 ;; No direct slot or sticky hint can substitute for observing the active operation's done word.
 (def- xa-acr-win-sched-park ()
-  '((routine "rt_acr_win_commit_park" ((w i64) (act i64) (reason i64) (deadline i64)) -> () (attrs noguard)
-      (let ((mlk i64 (+ act 64)) (ready i64 0))
-        (@spin mlk) (@spin w)
-        (call-void "rt_acr_timer_remove_locked" w act) (@s act 128 0)
-        (if (== reason 5)
-          (progn
-            (set! ready (call "rt_acr_win_io_done_locked" act))
-            ;; A positive deadline bounds a forced-cleanup job. Its waiter rechecks and detaches.
-            (if (and (== ready 0) (> deadline 0))
-              (if (or (<= deadline (call "rt_acr_now_ns")) (== (call "rt_acr_timer_insert_locked" w act deadline) 0))
-                (set! ready 1) (@s act 128 deadline)))
-            (if (== ready 0) (@sr act 16 5)))
-          (if (== reason 1) (set! ready 1)
-            (progn
-              (if (or (!= (@l act 168) 0) (!= (@l act 224) 0) (!= (shr (@la act 152) 48) 0)
-                      (== (@la act 192) 2)) (set! ready 1))
-              (if (and (== ready 0) (> deadline 0))
-                (if (<= deadline (call "rt_acr_now_ns"))
-                  (progn (@s act 128 -1) (set! ready 1))
-                  (if (== (call "rt_acr_timer_insert_locked" w act deadline) 0)
-                    (set! ready 1) (@s act 128 deadline))))
-              (if (== ready 0)
-                (progn
-                  ;; Bump park generation before publishing state 4 so lock-free readers see it.
-                  (@s act 120 (+ (@l act 120) 1))
-                  ;; Pair even a lane publisher's lock-free push with a StoreLoad recheck.
-                  (xchg i64 (i64->ptr act) 16 4)
-                  (if (!= (shr (@la act 152) 48) 0)
-                    (progn (call-void "rt_acr_timer_remove_locked" w act) (@s act 128 0) (set! ready 1))))))))
-        (@s w 88 0)
-        (if (!= ready 0)
-          (progn (@sr act 16 0) (call-void "rt_acr_runq_push_locked" w act)))
-        (@unspin w) (@unspin mlk)
-        (if (!= ready 0) (call-void "rt_acr_wake_sleeping_peer" w))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_commit_park\" ((w i64) (act i64) (reason i64) (deadline i64)) -> () (attrs noguard)
+(let ((mlk i64 (+ act 64)) (ready i64 0)) (@spin mlk) (@spin w) (call-void \"rt_acr_timer_remove_locked\"
+w act) (@s act 128 0) (if (== reason 5) (progn (set! ready (call \"rt_acr_win_io_done_locked\" act)) (if (
+and (== ready 0) (> deadline 0)) (if (or (<= deadline (call \"rt_acr_now_ns\")) (== (call
+\"rt_acr_timer_insert_locked\" w act deadline) 0)) (set! ready 1) (@s act 128 deadline))) (if (== ready 0)
+(@sr act 16 5))) (if (== reason 1) (set! ready 1) (progn (if (or (!= (@l act 168) 0) (!= (@l act 224) 0) (
+!= (shr (@la act 152) 48) 0) (== (@la act 192) 2)) (set! ready 1)) (if (and (== ready 0) (> deadline 0)) (
+if (<= deadline (call \"rt_acr_now_ns\")) (progn (@s act 128 -1) (set! ready 1)) (if (== (call
+\"rt_acr_timer_insert_locked\" w act deadline) 0) (set! ready 1) (@s act 128 deadline)))) (if (== ready 0)
+(progn (@s act 120 (+ (@l act 120) 1)) (xchg i64 (i64->ptr act) 16 4) (if (!= (shr (@la act 152) 48) 0) (
+progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 0) (set! ready 1)))))))) (@s w 88 0) (
+if (!= ready 0) (progn (@sr act 16 0) (call-void \"rt_acr_runq_push_locked\" w act))) (@unspin w) (@unspin
+mlk) (if (!= ready 0) (call-void \"rt_acr_wake_sleeping_peer\" w))))"))
 
 ;; Remove lookup and notify before waiting on stack borrows, never on descriptor pins. Keep the
 ;; terminal TC, reason, actor and scheduler links intact through the heap's checked DeleteFiber.
 (def- xa-acr-win-sched-reap ()
-  '((routine "rt_acr_reap_actor" ((w i64) (act i64) (failed i64)) -> () (attrs noguard)
-      (let ((mlk i64 (+ act 64)) (tc i64 (@l act 32)) (mons i64 0) (imon i64 0) (msg i64 0)
-            (arg i64 0) (batch i64 0) (lane i64 0) (dns i64 0) (err i64 failed))
-        (@spin mlk) (@spin w)
-        (if (!= (@l act 248) 0) (call-void "rt_pal_exit" 125))
-        (if (== (@la act 192) 2) (set! err 1))
-        (@sr act 88 0) (call-void "rt_acr_timer_remove_locked" w act)
-        (@s w 56 (- (@l w 56) 1)) (@unspin w)
-        (set! mons (@l act 96)) (@s act 96 0) (set! imon (@l act 240)) (@s act 240 0)
-        (set! arg (@l act 112)) (@s act 112 0) (store val (i64->ptr act) 104 (nil))
-        (set! msg (@l act 72)) (@s act 72 0) (@s act 80 0) (@s act 168 0) (@s act 200 0)
-        (set! batch (@l act 232)) (@s act 232 0) (@s act 224 0)
-        (if (!= tc 0) (progn (set! dns (@l tc 130992)) (@s tc 130992 0)))
-        (set! lane (and (xchg i64 (i64->ptr act) 152 1) 281474976710652))
-        (@unspin mlk)
-        (if (!= dns 0) (call-void "rt_acr_win_dns_own_drain" dns))
-        (call-void "rt_acr_tbl_unlink" act)
-        (call-void "rt_acr_win_settle_future" act err)
-        (if (!= (@la act 176) 0) (call-void "rt_acr_propagate_links" act err))
-        (if (or (!= imon 0) (!= mons 0))
-          (call-void "rt_acr_mons_reap" imon mons (or (shl (@gla "rt_node_id") 32) (and (@l act 0) 4294967295)) err))
-        (if (u> arg 15) (call-void "rt_acr_sarg_free" arg))
-        (if (!= batch 0)
-          (if (!= (and batch 1) 0) (call-void "rt_acr_mlane_free_list" (- batch 1)) (call-void "rt_acr_msg_free" batch)))
-        (if (!= lane 0) (call-void "rt_acr_mlane_free_list" lane))
-        (while (!= msg 0)
-          (let ((next i64 (@l msg 0)))
-            (if (!= (and (@l msg 16) (shl 1 57)) 0) (call-void "rt_acr_mv_drop" msg) (call-void "rt_acr_msg_free" msg))
-            (set! msg next)))
-        (call-void "rt_acr_win_drain_borrows" act)
-        (let ((cached i64 (@l tc 122944)))
-          (if (!= cached 0) (progn (@s tc 122944 0) (call-void "rt_acr_desc_release" cached))))
-        (call-void "rt_acr_free_actor_region" act) (@s w 88 0)
-        (call-void "rt_acr_desc_release" act)
-        ;; The last live decrement is also the coordinator's quiescence signal. No credit cache.
-        (let* ((lp i64 (sym-addr "acr_live_actors")) (prev i64 (xadd i64 (i64->ptr lp) 0 -1)))
-          (if (<= prev 0) (call-void "rt_pal_exit" 125))
-          (if (== prev 1) (call "rt_pal_futex_wake" lp 2)))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_reap_actor\" ((w i64) (act i64) (failed i64)) -> () (attrs noguard) (let ((mlk i64 (+
+act 64)) (tc i64 (@l act 32)) (mons i64 0) (imon i64 0) (msg i64 0) (arg i64 0) (batch i64 0) (lane i64 0)
+(dns i64 0) (err i64 failed)) (@spin mlk) (@spin w) (if (!= (@l act 248) 0) (call-void \"rt_pal_exit\" 125
+)) (if (== (@la act 192) 2) (set! err 1)) (@sr act 88 0) (call-void \"rt_acr_timer_remove_locked\" w act)
+(@s w 56 (- (@l w 56) 1)) (@unspin w) (set! mons (@l act 96)) (@s act 96 0) (set! imon (@l act 240)) (@s
+act 240 0) (set! arg (@l act 112)) (@s act 112 0) (store val (i64->ptr act) 104 (nil)) (set! msg (@l act
+72)) (@s act 72 0) (@s act 80 0) (@s act 168 0) (@s act 200 0) (set! batch (@l act 232)) (@s act 232 0) (
+@s act 224 0) (if (!= tc 0) (progn (set! dns (@l tc 130992)) (@s tc 130992 0))) (set! lane (and (xchg i64
+(i64->ptr act) 152 1) 281474976710652)) (@unspin mlk) (if (!= dns 0) (call-void
+\"rt_acr_win_dns_own_drain\" dns)) (call-void \"rt_acr_tbl_unlink\" act) (call-void
+\"rt_acr_win_settle_future\" act err) (if (!= (@la act 176) 0) (call-void \"rt_acr_propagate_links\" act
+err)) (if (or (!= imon 0) (!= mons 0)) (call-void \"rt_acr_mons_reap\" imon mons (or (shl (@gla
+\"rt_node_id\") 32) (and (@l act 0) 4294967295)) err)) (if (u> arg 15) (call-void \"rt_acr_sarg_free\" arg
+)) (if (!= batch 0) (if (!= (and batch 1) 0) (call-void \"rt_acr_mlane_free_list\" (- batch 1)) (call-void
+\"rt_acr_msg_free\" batch))) (if (!= lane 0) (call-void \"rt_acr_mlane_free_list\" lane)) (while (!= msg 0
+) (let ((next i64 (@l msg 0))) (if (!= (and (@l msg 16) (shl 1 57)) 0) (call-void \"rt_acr_mv_drop\" msg)
+(call-void \"rt_acr_msg_free\" msg)) (set! msg next))) (call-void \"rt_acr_win_drain_borrows\" act) (let (
+(cached i64 (@l tc 122944))) (if (!= cached 0) (progn (@s tc 122944 0) (call-void \"rt_acr_desc_release\"
+cached)))) (call-void \"rt_acr_free_actor_region\" act) (@s w 88 0) (call-void \"rt_acr_desc_release\" act
+) (let* ((lp i64 (sym-addr \"acr_live_actors\")) (prev i64 (xadd i64 (i64->ptr lp) 0 -1))) (if (<= prev 0)
+(call-void \"rt_pal_exit\" 125)) (if (== prev 1) (call \"rt_pal_futex_wake\" lp 2)))))"))
 
 ;; Every queue consumer has already claimed exactly one actor in state 1. Install its worker
 ;; before switching, and do not touch it again once park commit or reap relinquishes ownership.
 (def- xa-acr-win-sched-dispatch ()
-  '((routine "rt_acr_win_dispatch" ((w i64) (act i64)) -> () (attrs noguard)
-      (let* ((tc i64 (@l act 32)) (budget i64 (@gla "acr_slice_budget")))
-        (if (or (== tc 0) (!= (@l act 16) 1) (!= (@l act 8) (@l w 72)) (!= (@l w 88) 0) (<= budget 0))
-          (progn (call-void "rt_pal_exit" 125) (ret)))
-        (@s tc 122896 w)
-        ;; A forced defer keeps its remaining 4,096-step allowance across an admitted cleanup park.
-        (if (== (@l tc 130952) 0)
-          (@s tc 122880 (if (== (@l w 184) 0) budget (+ 1 (urem (call "rt_acr_sim_rand") budget)))))
-        (@s tc 122912 0) (@s tc 122928 0) (@s tc 122936 0) (@s w 88 act)
-        (call-void "rt_acr_ctx_switch" (+ w 40) (@l act 24) tc)
-        (let ((reason i64 (@la tc 122928)))
-          (if (or (!= (@l w 88) act) (!= (@l tc 122896) w) (< reason 1) (> reason 6))
-            (progn (call-void "rt_pal_exit" 125) (ret)))
-          (if (or (== reason 3) (== reason 4))
-            (call-void "rt_acr_reap_actor" w act (- reason 3))
-            (call-void "rt_acr_win_commit_park" w act reason (@l tc 122936))))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_dispatch\" ((w i64) (act i64)) -> () (attrs noguard) (let* ((tc i64 (@l act 32)) (
+budget i64 (@gla \"acr_slice_budget\"))) (if (or (== tc 0) (!= (@l act 16) 1) (!= (@l act 8) (@l w 72)) (
+!= (@l w 88) 0) (<= budget 0)) (progn (call-void \"rt_pal_exit\" 125) (ret))) (@s tc 122896 w) (if (== (@l
+tc 130952) 0) (@s tc 122880 (if (== (@l w 184) 0) budget (+ 1 (urem (call \"rt_acr_sim_rand\") budget)))))
+(@s tc 122912 0) (@s tc 122928 0) (@s tc 122936 0) (@s w 88 act) (call-void \"rt_acr_ctx_switch\" (+ w 40)
+(@l act 24) tc) (let ((reason i64 (@la tc 122928))) (if (or (!= (@l w 88) act) (!= (@l tc 122896) w) (<
+reason 1) (> reason 6)) (progn (call-void \"rt_pal_exit\" 125) (ret))) (if (or (== reason 3) (== reason 4)
+) (call-void \"rt_acr_reap_actor\" w act (- reason 3)) (call-void \"rt_acr_win_commit_park\" w act reason
+(@l tc 122936))))))"))
 
 ;; Pin the minimum before dropping w.lock to acquire locks in mailbox -> worker order. Mail or
 ;; force can win in between, so validate the same heap entry and park before claiming expiry.
 (def- xa-acr-win-sched-timers ()
-  '((routine "rt_acr_win_expire" ((w i64)) -> (i64) (attrs noguard)
-      (let ((fired i64 0))
-        (while (< fired 256)
-          (@spin w)
-          (let ((h i64 (@l w 24)))
-            (if (or (== h 0) (== (@l h 0) 0)) (progn (@unspin w) (ret -1)))
-            (let ((dl i64 (@l h 16)) (act i64 (@l h 24)))
-              (if (> dl (call "rt_acr_now_ns")) (progn (@unspin w) (ret dl)))
-              (xadd i64 (i64->ptr act) 208 1) (@unspin w)
-              (let ((mlk i64 (+ act 64)))
-                (@spin mlk) (@spin w)
-                (if (and (== (@la act 8) (@l w 72)) (or (== (@l act 16) 4) (== (@l act 16) 5))
-                         (!= (@l act 144) 0) (== (@l act 128) dl))
-                  (progn
-                    (call-void "rt_acr_timer_remove_locked" w act)
-                    (@s act 128 (if (== (@l act 16) 4) -1 0)) (@sr act 16 0) (call-void "rt_acr_runq_push_locked" w act)))
-                (@unspin w) (@unspin mlk))
-              (call-void "rt_acr_desc_release" act)))
-          (set! fired (+ fired 1)))
-        ;; The batch cap bounds time away from runnable actors. Never sleep through a remaining timer.
-        (ret 0)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_expire\" ((w i64)) -> (i64) (attrs noguard) (let ((fired i64 0)) (while (< fired 256
+) (@spin w) (let ((h i64 (@l w 24))) (if (or (== h 0) (== (@l h 0) 0)) (progn (@unspin w) (ret -1))) (let
+((dl i64 (@l h 16)) (act i64 (@l h 24))) (if (> dl (call \"rt_acr_now_ns\")) (progn (@unspin w) (ret dl)))
+(xadd i64 (i64->ptr act) 208 1) (@unspin w) (let ((mlk i64 (+ act 64))) (@spin mlk) (@spin w) (if (and (==
+(@la act 8) (@l w 72)) (or (== (@l act 16) 4) (== (@l act 16) 5)) (!= (@l act 144) 0) (== (@l act 128) dl)
+) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 (if (== (@l act 16) 4) -1 0)) (@sr
+act 16 0) (call-void \"rt_acr_runq_push_locked\" w act))) (@unspin w) (@unspin mlk)) (call-void
+\"rt_acr_desc_release\" act))) (set! fired (+ fired 1))) (ret 0)))"))
 
 ;; Rotate priority among the overflow FIFO, remote inbox and owner deque, even under a continuous
 ;; stream of preemptions. Pop from the top so newer local spawns cannot starve older ones.
@@ -1838,138 +1725,93 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
 ;; One sequence for all idle transitions. A producer claims +176 and bumps +32 before waking;
 ;; stop always bumps it, even if the worker has not yet advertised. All snapshots are 64 bits.
 (def- xa-acr-win-sched-loop ()
-  '((routine "rt_acr_claim_worker_wake_ex" ((w i64)) -> (i64) (attrs noguard)
-      (let-mv ((_old i64) (ok b1)) (cas i64 (i64->ptr w) 176 1 0)
-        (if ok (progn (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1) (xadd i64 (i64->ptr w) 32 1) (ret 1)))
-        (ret 0)))
-    (routine "rt_acr_signal_worker" ((w i64) (kind i64)) -> () (attrs noguard)
-      (if (!= kind 0) (call "rt_pal_futex_wake" (+ w 32) 1)))
-    (routine "rt_acr_win_idle" ((w i64)) -> (i64) (attrs noguard)
-      (let ((seq i64 (@la w 32)) (wid i64 (@l w 72)))
-        (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 1)
-        (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 1)
-        (call-void "rt_acr_sleep_bit" wid 1) (@sr w 176 1) (fence)
-        (let-mv ((act i64) (dl i64)) (call "rt_acr_win_pick" w 1)
-          (if (and (== act 0) (== (@la w 120) 1) (== (@la w 32) seq) (!= dl 0))
-            (let ((until_ns i64 dl))
-              ;; Stealing waits for backlog persistence. Re-probe a busy peer before sleeping indefinitely.
-              (if (!= (@l w 168) 0)
-                (let ((probe i64 (call "rt_acr_dl_after" (call "rt_acr_now_ns") 2000000)))
-                  (if (or (< dl 0) (< probe dl)) (set! until_ns probe))))
-              (call "rt_acr_win_wait_until" (+ w 32) seq until_ns 8)))
-          (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
-          (call-void "rt_acr_sleep_bit" wid 0) (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
-          (ret act))))
-    (routine "rt_acr_worker_entry" ((w i64)) -> () (attrs noguard)
-      (@sr w 64 1) (call "rt_pal_futex_wake" (+ w 64) 2)
-      (while (== (@la w 120) 0) (call "rt_acr_win_wait_until" (+ w 120) 0 -1 8))
-      (while (== (@la w 120) 1)
-        (let-mv ((act i64) (_dl i64)) (call "rt_acr_win_pick" w 0)
-          (let ((next i64 (if (== act 0) (call "rt_acr_win_idle" w) act)))
-            (if (!= next 0) (call-void "rt_acr_win_dispatch" w next))))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_claim_worker_wake_ex\" ((w i64)) -> (i64) (attrs noguard) (let-mv ((_old i64) (ok b1)) (
+cas i64 (i64->ptr w) 176 1 0) (if ok (progn (xadd i64 (i64->ptr (sym-addr \"acr_w_asleep\")) 0 -1) (xadd
+i64 (i64->ptr w) 32 1) (ret 1))) (ret 0))) (routine \"rt_acr_signal_worker\" ((w i64) (kind i64)) -> () (
+attrs noguard) (if (!= kind 0) (call \"rt_pal_futex_wake\" (+ w 32) 1))) (routine \"rt_acr_win_idle\" ((w
+i64)) -> (i64) (attrs noguard) (let ((seq i64 (@la w 32)) (wid i64 (@l w 72))) (xadd i64 (i64->ptr (
+sym-addr \"acr_idle_sleepers\")) 0 1) (xadd i64 (i64->ptr (sym-addr \"acr_w_asleep\")) 0 1) (call-void
+\"rt_acr_sleep_bit\" wid 1) (@sr w 176 1) (fence) (let-mv ((act i64) (dl i64)) (call \"rt_acr_win_pick\" w
+1) (if (and (== act 0) (== (@la w 120) 1) (== (@la w 32) seq) (!= dl 0)) (let ((until_ns i64 dl)) (if (!=
+(@l w 168) 0) (let ((probe i64 (call \"rt_acr_dl_after\" (call \"rt_acr_now_ns\") 2000000))) (if (or (< dl
+0) (< probe dl)) (set! until_ns probe)))) (call \"rt_acr_win_wait_until\" (+ w 32) seq until_ns 8))) (if (
+!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr \"acr_w_asleep\")) 0 -1)) (call-void
+\"rt_acr_sleep_bit\" wid 0) (xadd i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0 -1) (ret act)))) (
+routine \"rt_acr_worker_entry\" ((w i64)) -> () (attrs noguard) (@sr w 64 1) (call \"rt_pal_futex_wake\" (
++ w 64) 2) (while (== (@la w 120) 0) (call \"rt_acr_win_wait_until\" (+ w 120) 0 -1 8)) (while (== (@la w
+120) 1) (let-mv ((act i64) (_dl i64)) (call \"rt_acr_win_pick\" w 0) (let ((next i64 (if (== act 0) (call
+\"rt_acr_win_idle\" w) act))) (if (!= next 0) (call-void \"rt_acr_win_dispatch\" w next))))))"))
 
 ;; Use the portable raw key literals, stripping their final '=' into a bounded ASCIIZ buffer.
 ;; Normal settings saturate and clamp. A seed instead accepts the full unsigned range or zero.
 (def- xa-acr-win-sched-env ()
-  '((routine "rt_acr_win_number" ((key i64) (len i64) (fallback i64) (lo i64) (hi i64)) -> (i64) (attrs noguard)
-      (if (or (< len 2) (> len 64) (!= (zext i64 (load i8 (i64->ptr key) (- len 1))) 61)) (ret fallback))
-      (let ((name ptr (alloca 64)) (buf ptr (alloca 256)))
-        (memcpy name (i64->ptr key) (- len 1)) (store i8 name (- len 1) (trunc i8 0))
-        (let ((n i64 (zext i64 (trunc i32 (call-ext-raw "GetEnvironmentVariableA" 0 (ptr->i64 name) (ptr->i64 buf) 256))))
-              (i i64 0) (value i64 0))
-          (if (or (== n 0) (>= n 256)) (ret fallback))
-          (while (< i n)
-            (let ((d i64 (- (zext i64 (load i8 buf i)) 48)))
-              (if (u> d 9) (ret fallback))
-              (if (u> value (udiv (- -1 d) 10))
-                (if (== hi -1) (ret fallback) (set! value hi))
-                (set! value (+ (* value 10) d)))
-              (if (u> value hi) (set! value hi)))
-            (set! i (+ i 1)))
-          (ret (if (u< value lo) lo value)))))
-    (routine "rt_acr_parse_env_u64" ((key i64) (len i64) (fallback i64) (lo i64) (hi i64)) -> (i64) (attrs noguard)
-      (tailcall "rt_acr_win_number" key len fallback lo hi))
-    (routine "rt_acr_parse_sim_seed" () -> (i64) (attrs noguard)
-      (tailcall "rt_acr_win_number" (val->i64 (data "acr_d_env_sim_seed")) 19 0 0 -1))
-    (routine "rt_acr_probe_pagesz" () -> (i64) (attrs noguard)
-      (let ((info ptr (alloca 48)))
-        (call-ext-raw-void "GetSystemInfo" 0 (ptr->i64 info))
-        (if (!= (zext i64 (load i32 info 4)) 4096) (progn (call-void "rt_pal_exit" 125) (ret 0)))
-        (ret 4096)))
-    (routine "rt_acr_vdso_init" () -> () (attrs noguard) (ret))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_number\" ((key i64) (len i64) (fallback i64) (lo i64) (hi i64)) -> (i64) (attrs
+noguard) (if (or (< len 2) (> len 64) (!= (zext i64 (load i8 (i64->ptr key) (- len 1))) 61)) (ret fallback
+)) (let ((name ptr (alloca 64)) (buf ptr (alloca 256))) (memcpy name (i64->ptr key) (- len 1)) (store i8
+name (- len 1) (trunc i8 0)) (let ((n i64 (zext i64 (trunc i32 (call-ext-raw \"GetEnvironmentVariableA\" 0
+(ptr->i64 name) (ptr->i64 buf) 256)))) (i i64 0) (value i64 0)) (if (or (== n 0) (>= n 256)) (ret fallback
+)) (while (< i n) (let ((d i64 (- (zext i64 (load i8 buf i)) 48))) (if (u> d 9) (ret fallback)) (if (u>
+value (udiv (- -1 d) 10)) (if (== hi -1) (ret fallback) (set! value hi)) (set! value (+ (* value 10) d)))
+(if (u> value hi) (set! value hi))) (set! i (+ i 1))) (ret (if (u< value lo) lo value))))) (routine
+\"rt_acr_parse_env_u64\" ((key i64) (len i64) (fallback i64) (lo i64) (hi i64)) -> (i64) (attrs noguard) (
+tailcall \"rt_acr_win_number\" key len fallback lo hi)) (routine \"rt_acr_parse_sim_seed\" () -> (i64) (
+attrs noguard) (tailcall \"rt_acr_win_number\" (val->i64 (data \"acr_d_env_sim_seed\")) 19 0 0 -1)) (
+routine \"rt_acr_probe_pagesz\" () -> (i64) (attrs noguard) (let ((info ptr (alloca 48))) (
+call-ext-raw-void \"GetSystemInfo\" 0 (ptr->i64 info)) (if (!= (zext i64 (load i32 info 4)) 4096) (progn (
+call-void \"rt_pal_exit\" 125) (ret 0))) (ret 4096))) (routine \"rt_acr_vdso_init\" () -> () (attrs
+noguard) (ret))"))
 
 ;; Initialize immutable policy before allocating the first scheduler TC. Only usable stack bytes
 ;; go into acr_stack_bytes; the fiber and heap builders account for guards and commit separately.
 (def- xa-acr-win-sched-config ()
-  '((routine "rt_acr_win_configure" () -> (i64) (attrs noguard)
-      (let ((info ptr (alloca 48)))
-        (call-ext-raw-void "GetSystemInfo" 0 (ptr->i64 info))
-        (if (!= (zext i64 (load i32 info 4)) 4096) (ret 0))
-        (let* ((cpus i64 (zext i64 (load i32 info 32))) (default_w i64 (if (> cpus 4) 4 (if (< cpus 1) 1 cpus)))
-               (seed i64 (call "rt_acr_parse_sim_seed"))
-               (nw i64 (if (!= seed 0) 1 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 default_w 1 256)))
-               (budget i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_budget")) 17 2000 1 100000000))
-               (stack i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_stack_kb")) 19 256 64 2048))
-               (live i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_live")) 19 100000 1 1000000))
-               (steal i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_work_steal")) 21 1 0 1))
-               (nur i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_kb")) 21 16 16 256))
-               (raw i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_max")) 22 -1 0 262144))
-               (cap i64 (if (< raw 0) 262144 raw)) (main_nur i64 (tc-load nursery-size))
-               (aligned i64 (and (if (and (> main_nur 0) (< main_nur cap)) main_nur cap) -16384)))
-          (@gsr "acr_allowed_cpus" cpus)
-          (@gsr "acr_nursery_bytes" (and (+ (* nur 1024) 4095) -4096))
-          (@gsr "acr_nursery_max" (if (< raw 0) (- 0 aligned) aligned))
-          (@gsr "acr_nur_budget" (if (< nw 8) 33554432 (* nw 4194304)))
-          (@gsr "acr_slice_budget" budget) (@gsr "acr_stack_bytes" (* stack 1024))
-          (@gsr "acr_max_live" live) (@gsr "acr_steal_enabled" (if (!= seed 0) 0 steal))
-          (ret (call "rt_acr_win_start_admitted" nw seed)))))
-    (routine "rt_acr_ensure_sched" () -> ()
-      (if (!= (@gla "acr_inited") 0) (ret))
-      ;; Close prevents a new lazy startup. Spawn and I/O must separately admit their own commits.
-      (if (== (call "rt_acr_win_admit") 0) (ret))
-      (call-void "rt_w2p_enter_multicore")
-      (call "rt_b_string_to_symbol" (data "acr_d_sym_ok")) (call "rt_b_string_to_symbol" (data "acr_d_sym_err"))
-      (call "rt_b_string_to_symbol" (data "acr_d_sym_down")) (call "rt_b_string_to_symbol" (data "acr_d_sym_normal"))
-      (call "rt_b_string_to_symbol" (data "acr_d_sym_error")) (call "rt_b_string_to_symbol" (data "acr_d_sym_noproc"))
-      (call "rt_b_string_to_symbol" (data "acr_d_sym_exit")) (call "rt_b_string_to_symbol" (data "acr_d_sym_kill"))
-      (if (or (== (call "rt_acr_tbl_ensure") 0) (== (call "rt_acr_ensure_main") 0))
-        (progn (call-void "rt_acr_win_admit_done") (call-void "rt_fatal_str" (data "acr_d_msg_sched_err")) (ret)))
-      (let ((lk i64 (sym-addr "acr_sched_lock")) (ok i64 1))
-        (@spin lk)
-        (if (== (@gla "acr_inited") 0) (set! ok (call "rt_acr_win_configure")))
-        (@unspin lk)
-        (call-void "rt_acr_win_admit_done")
-        (if (== ok 0) (call-void "rt_fatal_str" (data "acr_d_msg_sched_err")))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_configure\" () -> (i64) (attrs noguard) (let ((info ptr (alloca 48))) (
+call-ext-raw-void \"GetSystemInfo\" 0 (ptr->i64 info)) (if (!= (zext i64 (load i32 info 4)) 4096) (ret 0))
+(let* ((cpus i64 (zext i64 (load i32 info 32))) (default_w i64 (if (> cpus 4) 4 (if (< cpus 1) 1 cpus))) (
+seed i64 (call \"rt_acr_parse_sim_seed\")) (nw i64 (if (!= seed 0) 1 (call \"rt_acr_parse_env_u64\" (
+val->i64 (data \"acr_d_env_workers\")) 18 default_w 1 256))) (budget i64 (call \"rt_acr_parse_env_u64\" (
+val->i64 (data \"acr_d_env_budget\")) 17 2000 1 100000000)) (stack i64 (call \"rt_acr_parse_env_u64\" (
+val->i64 (data \"acr_d_env_stack_kb\")) 19 256 64 2048)) (live i64 (call \"rt_acr_parse_env_u64\" (
+val->i64 (data \"acr_d_env_max_live\")) 19 100000 1 1000000)) (steal i64 (call \"rt_acr_parse_env_u64\" (
+val->i64 (data \"acr_d_env_work_steal\")) 21 1 0 1)) (nur i64 (call \"rt_acr_parse_env_u64\" (val->i64 (
+data \"acr_d_env_nursery_kb\")) 21 16 16 256)) (raw i64 (call \"rt_acr_parse_env_u64\" (val->i64 (data
+\"acr_d_env_nursery_max\")) 22 -1 0 262144)) (cap i64 (if (< raw 0) 262144 raw)) (main_nur i64 (tc-load
+nursery-size)) (aligned i64 (and (if (and (> main_nur 0) (< main_nur cap)) main_nur cap) -16384))) (@gsr
+\"acr_allowed_cpus\" cpus) (@gsr \"acr_nursery_bytes\" (and (+ (* nur 1024) 4095) -4096)) (@gsr
+\"acr_nursery_max\" (if (< raw 0) (- 0 aligned) aligned)) (@gsr \"acr_nur_budget\" (if (< nw 8) 33554432 (
+* nw 4194304))) (@gsr \"acr_slice_budget\" budget) (@gsr \"acr_stack_bytes\" (* stack 1024)) (@gsr
+\"acr_max_live\" live) (@gsr \"acr_steal_enabled\" (if (!= seed 0) 0 steal)) (ret (call
+\"rt_acr_win_start_admitted\" nw seed))))) (routine \"rt_acr_ensure_sched\" () -> () (if (!= (@gla
+\"acr_inited\") 0) (ret)) (if (== (call \"rt_acr_win_admit\") 0) (ret)) (call-void
+\"rt_w2p_enter_multicore\") (call \"rt_b_string_to_symbol\" (data \"acr_d_sym_ok\")) (call
+\"rt_b_string_to_symbol\" (data \"acr_d_sym_err\")) (call \"rt_b_string_to_symbol\" (data
+\"acr_d_sym_down\")) (call \"rt_b_string_to_symbol\" (data \"acr_d_sym_normal\")) (call
+\"rt_b_string_to_symbol\" (data \"acr_d_sym_error\")) (call \"rt_b_string_to_symbol\" (data
+\"acr_d_sym_noproc\")) (call \"rt_b_string_to_symbol\" (data \"acr_d_sym_exit\")) (call
+\"rt_b_string_to_symbol\" (data \"acr_d_sym_kill\")) (if (or (== (call \"rt_acr_tbl_ensure\") 0) (== (call
+\"rt_acr_ensure_main\") 0)) (progn (call-void \"rt_acr_win_admit_done\") (call-void \"rt_fatal_str\" (data
+\"acr_d_msg_sched_err\")) (ret))) (let ((lk i64 (sym-addr \"acr_sched_lock\")) (ok i64 1)) (@spin lk) (if
+(== (@gla \"acr_inited\") 0) (set! ok (call \"rt_acr_win_configure\"))) (@unspin lk) (call-void
+\"rt_acr_win_admit_done\") (if (== ok 0) (call-void \"rt_fatal_str\" (data \"acr_d_msg_sched_err\")))))"))
 
 ;; The I/O hint only closes the main-thread wait race. Check done under the mailbox lock on every
 ;; retry. Green actors always return through the scheduler; the operation owner detaches the slot.
 (def- xa-acr-win-sched-io ()
-  '((routine "rt_acr_park_wait_io" ((act i64)) -> () (attrs noguard)
-      (let ((mlk i64 (+ act 64)))
-        (while (== 1 1)
-          (@spin mlk) (@sr act 216 0)
-          (if (!= (call "rt_acr_win_io_done_locked" act) 0) (progn (@unspin mlk) (ret)))
-          (@unspin mlk)
-          (if (< (@la act 8) 0)
-            (progn (call-void "rt_acr_sim_release") (call "rt_acr_win_wait_until" (+ act 216) 0 -1 8))
-            (call-void "rt_acr_win_handback" 5 0)))))
-    (routine "rt_acr_wake_from_io" ((act i64)) -> () (attrs noguard)
-      (let ((mlk i64 (+ act 64)) (wake i64 0) (w i64 0))
-        (@spin mlk)
-        (if (== (@la act 88) 0) (progn (@unspin mlk) (ret)))
-        (@sr act 216 1)
-        (if (< (@la act 8) 0)
-          (progn (@unspin mlk) (call "rt_pal_futex_wake" (+ act 216) 1) (ret)))
-        (if (and (== (@la act 16) 5) (!= (call "rt_acr_win_io_done_locked" act) 0))
-          (progn
-            ;; Only a ready actor can be stolen. A committed I/O wait has stable ownership under mlk.
-            (set! w (+ (@gla "acr_workers_ptr") (* (@la act 8) 192)))
-            (@spin w) (call-void "rt_acr_timer_remove_locked" w act) (@s act 128 0)
-            (@sr act 16 0) (call-void "rt_acr_runq_push_locked" w act)
-            (set! wake (call "rt_acr_claim_worker_wake_ex" w)) (@unspin w)))
-        (@unspin mlk)
-        (if (!= w 0)
-          (if (!= wake 0) (call-void "rt_acr_signal_worker" w wake) (call-void "rt_acr_wake_sleeping_peer" w)))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_park_wait_io\" ((act i64)) -> () (attrs noguard) (let ((mlk i64 (+ act 64))) (while (==
+1 1) (@spin mlk) (@sr act 216 0) (if (!= (call \"rt_acr_win_io_done_locked\" act) 0) (progn (@unspin mlk)
+(ret))) (@unspin mlk) (if (< (@la act 8) 0) (progn (call-void \"rt_acr_sim_release\") (call
+\"rt_acr_win_wait_until\" (+ act 216) 0 -1 8)) (call-void \"rt_acr_win_handback\" 5 0))))) (routine
+\"rt_acr_wake_from_io\" ((act i64)) -> () (attrs noguard) (let ((mlk i64 (+ act 64)) (wake i64 0) (w i64 0
+)) (@spin mlk) (if (== (@la act 88) 0) (progn (@unspin mlk) (ret))) (@sr act 216 1) (if (< (@la act 8) 0)
+(progn (@unspin mlk) (call \"rt_pal_futex_wake\" (+ act 216) 1) (ret))) (if (and (== (@la act 16) 5) (!= (
+call \"rt_acr_win_io_done_locked\" act) 0)) (progn (set! w (+ (@gla \"acr_workers_ptr\") (* (@la act 8)
+192))) (@spin w) (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 0) (@sr act 16 0) (call-void
+\"rt_acr_runq_push_locked\" w act) (set! wake (call \"rt_acr_claim_worker_wake_ex\" w)) (@unspin w))) (
+@unspin mlk) (if (!= w 0) (if (!= wake 0) (call-void \"rt_acr_signal_worker\" w wake) (call-void
+\"rt_acr_wake_sleeping_peer\" w)))))"))
 
 ;;; Windows lifecycle glue. Actor TC words after the heap ledger, never migrated or recycled:
 ;;; +130952 forced phase (0 none, 1 terminal, 2 inside an outer defer, 3 that defer was stopped),
@@ -1981,193 +1823,105 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
 ;; Everything a scheduler reads here is stable under the mailbox lock. The submitter cannot leave
 ;; its stack until it takes the same lock to detach, so even a stack-local job is safe to inspect.
 (def- xa-acr-win-life-active ()
-  '((routine "rt_acr_win_io_done_locked" ((act i64)) -> (i64) (attrs noguard)
-      (let* ((tag i64 (@l act 248)) (kind i64 (and tag 7)) (p i64 (- tag kind)))
-        (if (== tag 0) (ret 1))
-        (if (== kind 1)
-          (let* ((own i64 (@l act 32)) (job i64 (@la (if (== own 0) (tc-load base) own) 122984)))
-            (if (== job 0) (call "rt_acr_win_wait_fatal")) (ret (if (== (@la job 120) 1) 1 0))))
-        (if (== kind 2) (ret (if (!= (@la p 56) 0) 1 0)))
-        (if (== kind 3) (ret (if (!= (@la p 16) 0) 1 0)))
-        (call "rt_acr_win_wait_fatal") (ret 1)))
-    ;; Reactor and future waits. The caller retains the operation. Only a bounded socket close is
-    ;; admitted after the kill mark: it takes the forced deadline and ignores any later kill.
-    (routine "rt_acr_win_active_attach" ((act i64) (tag i64) (cleanup i64)) -> (i64) (attrs noguard)
-      (let ((mlk i64 (+ act 64)) (ok i64 1) (op i64 (- tag 2)))
-        (@spin mlk)
-        (if (!= (@l act 248) 0) (set! ok 0)
-          (if (== (@la act 192) 2)
-            (if (or (== cleanup 0) (!= (and tag 7) 2)) (set! ok 0)
-              (let ((limit i64 (call "rt_acr_win_cleanup_deadline_locked" act)) (dl i64 (@l op 32)))
-                (if (<= limit (call "rt_acr_now_ns")) (set! ok 0)
-                  (progn (@s op 224 1) (if (or (== dl 0) (> dl limit)) (@s op 32 limit))))))))
-        (if (!= ok 0) (progn (@sr act 216 0) (@s act 248 tag)))
-        (@unspin mlk) (ret ok)))
-    ;; Clear the matching identity before unwind or stack reuse. Make an undelivered kill prompt,
-    ;; but never disturb the remaining allowance of a defer that is already in forced mode.
-    (routine "rt_acr_win_active_detach" ((act i64) (tag i64)) -> () (attrs noguard)
-      (let ((mlk i64 (+ act 64)) (tc i64 (tc-load base)))
-        (@spin mlk)
-        (if (!= (@l act 248) tag) (call "rt_acr_win_wait_fatal"))
-        (@s act 248 0)
-        (if (and (== (@la act 192) 2) (== (@l tc 130952) 0)) (@s tc 122880 0))
-        (@unspin mlk)))
-    ;; Reactor wait storage: the 216-byte operation, a pin count at +216 and a cleanup mark at +224.
-    (routine "rt_acr_win_op_new" () -> (i64) (attrs noguard)
-      (let ((op i64 (call-ext-raw "HeapAlloc" 0 (call-ext-raw "GetProcessHeap" 0) 8 232)))
-        (if (!= op 0) (@s op 216 1)) (ret op)))
-    (routine "rt_acr_win_op_drop" ((op i64)) -> () (attrs noguard)
-      (if (!= (xadd i64 (i64->ptr op) 216 -1) 1) (ret))
-      (if (== (zext i64 (trunc i32 (call-ext-raw "HeapFree" 0 (call-ext-raw "GetProcessHeap" 0) 0 op))) 0)
-        (call "rt_acr_win_wait_fatal")))
-    ;; Private DNS socket ownership list anchored at tc+130992, protected by act+64 (mlk).
-    ;; Never touches act+184 (shared trap_exit word in xa_acr_links.aln).
-    (routine "rt_acr_win_dns_own_new" () -> (i64) (attrs noguard)
-      (ret (call-ext-raw "HeapAlloc" 0 (call-ext-raw "GetProcessHeap" 0) 8 16)))
-    (routine "rt_acr_win_dns_own_free" ((node i64)) -> () (attrs noguard)
-      (if (!= node 0) (call-ext-raw "HeapFree" 0 (call-ext-raw "GetProcessHeap" 0) 0 node)))
-    (routine "rt_acr_win_dns_own_attach" ((act i64) (key i64) (node i64)) -> (i64) (attrs noguard)
-      (let ((mlk i64 (+ act 64)) (tc i64 (tc-load base)))
-        (@spin mlk)
-        (if (== (@la act 192) 2)
-          (progn (@unspin mlk)
-            (call-ext-raw "HeapFree" 0 (call-ext-raw "GetProcessHeap" 0) 0 node) (ret 0)))
-        (@s node 0 (@l tc 130992)) (@s node 8 key) (@s tc 130992 node) (@unspin mlk) (ret 1)))
-    (routine "rt_acr_win_dns_own_claim" ((act i64) (key i64)) -> (i64) (attrs noguard)
-      (let ((mlk i64 (+ act 64)) (tc i64 (tc-load base)) (prev i64 0) (cur i64 0) (found i64 0))
-        (@spin mlk) (set! cur (@l tc 130992))
-        (while (!= cur 0)
-          (let ((nxt i64 (@l cur 0)))
-            (if (== (@l cur 8) key)
-              (progn (if (== prev 0) (@s tc 130992 nxt) (@s prev 0 nxt)) (set! found cur) (break)))
-            (set! prev cur) (set! cur nxt)))
-        (@unspin mlk)
-        (if (!= found 0)
-          (progn (call-ext-raw "HeapFree" 0 (call-ext-raw "GetProcessHeap" 0) 0 found) (ret 1)))
-        (ret 0)))
-    (routine "rt_acr_win_dns_own_drain" ((head i64)) -> () (attrs noguard)
-      (let ((cur i64 head))
-        (while (!= cur 0)
-          (let ((nxt i64 (@l cur 0)) (key i64 (@l cur 8)))
-            (call-ext-raw "HeapFree" 0 (call-ext-raw "GetProcessHeap" 0) 0 cur)
-            (call "rt_acr_win_reactor_close" key 0) (set! cur nxt)))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_io_done_locked\" ((act i64)) -> (i64) (attrs noguard) (let* ((tag i64 (@l act 248))
+(kind i64 (and tag 7)) (p i64 (- tag kind))) (if (== tag 0) (ret 1)) (if (== kind 1) (let* ((own i64 (@l
+act 32)) (job i64 (@la (if (== own 0) (tc-load base) own) 122984))) (if (== job 0) (call
+\"rt_acr_win_wait_fatal\")) (ret (if (== (@la job 120) 1) 1 0)))) (if (== kind 2) (ret (if (!= (@la p 56)
+0) 1 0))) (if (== kind 3) (ret (if (!= (@la p 16) 0) 1 0))) (call \"rt_acr_win_wait_fatal\") (ret 1))) (
+routine \"rt_acr_win_active_attach\" ((act i64) (tag i64) (cleanup i64)) -> (i64) (attrs noguard) (let ((
+mlk i64 (+ act 64)) (ok i64 1) (op i64 (- tag 2))) (@spin mlk) (if (!= (@l act 248) 0) (set! ok 0) (if (==
+(@la act 192) 2) (if (or (== cleanup 0) (!= (and tag 7) 2)) (set! ok 0) (let ((limit i64 (call
+\"rt_acr_win_cleanup_deadline_locked\" act)) (dl i64 (@l op 32))) (if (<= limit (call \"rt_acr_now_ns\"))
+(set! ok 0) (progn (@s op 224 1) (if (or (== dl 0) (> dl limit)) (@s op 32 limit)))))))) (if (!= ok 0) (
+progn (@sr act 216 0) (@s act 248 tag))) (@unspin mlk) (ret ok))) (routine \"rt_acr_win_active_detach\" ((
+act i64) (tag i64)) -> () (attrs noguard) (let ((mlk i64 (+ act 64)) (tc i64 (tc-load base))) (@spin mlk)
+(if (!= (@l act 248) tag) (call \"rt_acr_win_wait_fatal\")) (@s act 248 0) (if (and (== (@la act 192) 2) (
+== (@l tc 130952) 0)) (@s tc 122880 0)) (@unspin mlk))) (routine \"rt_acr_win_op_new\" () -> (i64) (attrs
+noguard) (let ((op i64 (call-ext-raw \"HeapAlloc\" 0 (call-ext-raw \"GetProcessHeap\" 0) 8 232))) (if (!=
+op 0) (@s op 216 1)) (ret op))) (routine \"rt_acr_win_op_drop\" ((op i64)) -> () (attrs noguard) (if (!= (
+xadd i64 (i64->ptr op) 216 -1) 1) (ret)) (if (== (zext i64 (trunc i32 (call-ext-raw \"HeapFree\" 0 (
+call-ext-raw \"GetProcessHeap\" 0) 0 op))) 0) (call \"rt_acr_win_wait_fatal\"))) (routine
+\"rt_acr_win_dns_own_new\" () -> (i64) (attrs noguard) (ret (call-ext-raw \"HeapAlloc\" 0 (call-ext-raw
+\"GetProcessHeap\" 0) 8 16))) (routine \"rt_acr_win_dns_own_free\" ((node i64)) -> () (attrs noguard) (if
+(!= node 0) (call-ext-raw \"HeapFree\" 0 (call-ext-raw \"GetProcessHeap\" 0) 0 node))) (routine
+\"rt_acr_win_dns_own_attach\" ((act i64) (key i64) (node i64)) -> (i64) (attrs noguard) (let ((mlk i64 (+
+act 64)) (tc i64 (tc-load base))) (@spin mlk) (if (== (@la act 192) 2) (progn (@unspin mlk) (call-ext-raw
+\"HeapFree\" 0 (call-ext-raw \"GetProcessHeap\" 0) 0 node) (ret 0))) (@s node 0 (@l tc 130992)) (@s node 8
+key) (@s tc 130992 node) (@unspin mlk) (ret 1))) (routine \"rt_acr_win_dns_own_claim\" ((act i64) (key i64
+)) -> (i64) (attrs noguard) (let ((mlk i64 (+ act 64)) (tc i64 (tc-load base)) (prev i64 0) (cur i64 0) (
+found i64 0)) (@spin mlk) (set! cur (@l tc 130992)) (while (!= cur 0) (let ((nxt i64 (@l cur 0))) (if (==
+(@l cur 8) key) (progn (if (== prev 0) (@s tc 130992 nxt) (@s prev 0 nxt)) (set! found cur) (break))) (
+set! prev cur) (set! cur nxt))) (@unspin mlk) (if (!= found 0) (progn (call-ext-raw \"HeapFree\" 0 (
+call-ext-raw \"GetProcessHeap\" 0) 0 found) (ret 1))) (ret 0))) (routine \"rt_acr_win_dns_own_drain\" ((
+head i64)) -> () (attrs noguard) (let ((cur i64 head)) (while (!= cur 0) (let ((nxt i64 (@l cur 0)) (key
+i64 (@l cur 8))) (call-ext-raw \"HeapFree\" 0 (call-ext-raw \"GetProcessHeap\" 0) 0 cur) (call
+\"rt_acr_win_reactor_close\" key 0) (set! cur nxt)))))"))
 
 ;; Mark first, pin second, both under +64. Drop it before touching any subsystem lock. The pin
 ;; keeps the operation and its lock owner alive after the actor has consumed and left the wait.
 (def- xa-acr-win-life-cancel ()
-  '((routine "rt_acr_win_cancel_active_locked" ((act i64)) -> (i64) (attrs noguard)
-      (let* ((tag i64 (@l act 248)) (kind i64 (and tag 7)) (p i64 (- tag kind)))
-        (if (== tag 0) (ret 0))
-        (if (== kind 1) (ret (if (== (call "rt_acr_win_dio_pin_locked" act) 0) 0 tag)))
-        (if (== kind 2) (progn (if (!= (@l p 224) 0) (ret 0)) (xadd i64 (i64->ptr p) 216 1) (ret tag)))
-        (if (== kind 3) (progn (xadd i64 (i64->ptr p) 40 1) (ret tag)))
-        (call "rt_acr_win_wait_fatal") (ret 0)))
-    (routine "rt_acr_win_cancel_active" ((tag i64)) -> () (attrs noguard)
-      (let* ((kind i64 (and tag 7)) (p i64 (- tag kind)))
-        (if (== kind 1) (call-void "rt_acr_win_dio_cancel" p))
-        (if (== kind 2) (progn (call-void "rt_acr_win_reactor_cancel" p) (call-void "rt_acr_win_op_drop" p)))
-        (if (== kind 3) (call-void "rt_acr_win_fut_cancel" p))))
-    ;; The mark is persistent. A receive park is claimed here; an I/O park leaves only through the
-    ;; done word of its cancelled operation. Native main is not a green actor and cannot be forced.
-    (routine "rt_acr_otp_force_exit" ((act i64)) -> () (attrs noguard)
-      (let ((workers i64 (@gla "acr_workers_ptr")) (mlk i64 (+ act 64)) (tag i64 0) (w i64 0) (wake i64 0))
-        (if (or (< (@la act 8) 0) (== workers 0)) (ret))
-        (@spin mlk)
-        (if (!= (@la act 88) 0)
-          (progn
-            (@sr act 192 2) (set! tag (call "rt_acr_win_cancel_active_locked" act))
-            (if (== (@la act 16) 4)
-              (progn
-                (set! w (+ workers (* (@la act 8) 192))) (@spin w)
-                (call-void "rt_acr_timer_remove_locked" w act) (@s act 128 0)
-                (@sr act 16 0) (call-void "rt_acr_runq_push_locked" w act)
-                (set! wake (call "rt_acr_claim_worker_wake_ex" w)) (@unspin w)))))
-        (@unspin mlk)
-        (if (!= w 0)
-          (if (!= wake 0) (call-void "rt_acr_signal_worker" w wake) (call-void "rt_acr_wake_sleeping_peer" w)))
-        (call-void "rt_acr_win_cancel_active" tag)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_cancel_active_locked\" ((act i64)) -> (i64) (attrs noguard) (let* ((tag i64 (@l act
+248)) (kind i64 (and tag 7)) (p i64 (- tag kind))) (if (== tag 0) (ret 0)) (if (== kind 1) (ret (if (== (
+call \"rt_acr_win_dio_pin_locked\" act) 0) 0 tag))) (if (== kind 2) (progn (if (!= (@l p 224) 0) (ret 0))
+(xadd i64 (i64->ptr p) 216 1) (ret tag))) (if (== kind 3) (progn (xadd i64 (i64->ptr p) 40 1) (ret tag)))
+(call \"rt_acr_win_wait_fatal\") (ret 0))) (routine \"rt_acr_win_cancel_active\" ((tag i64)) -> () (attrs
+noguard) (let* ((kind i64 (and tag 7)) (p i64 (- tag kind))) (if (== kind 1) (call-void
+\"rt_acr_win_dio_cancel\" p)) (if (== kind 2) (progn (call-void \"rt_acr_win_reactor_cancel\" p) (
+call-void \"rt_acr_win_op_drop\" p))) (if (== kind 3) (call-void \"rt_acr_win_fut_cancel\" p)))) (routine
+\"rt_acr_otp_force_exit\" ((act i64)) -> () (attrs noguard) (let ((workers i64 (@gla \"acr_workers_ptr\"))
+(mlk i64 (+ act 64)) (tag i64 0) (w i64 0) (wake i64 0)) (if (or (< (@la act 8) 0) (== workers 0)) (ret))
+(@spin mlk) (if (!= (@la act 88) 0) (progn (@sr act 192 2) (set! tag (call
+\"rt_acr_win_cancel_active_locked\" act)) (if (== (@la act 16) 4) (progn (set! w (+ workers (* (@la act 8)
+192))) (@spin w) (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 0) (@sr act 16 0) (call-void
+\"rt_acr_runq_push_locked\" w act) (set! wake (call \"rt_acr_claim_worker_wake_ex\" w)) (@unspin w))))) (
+@unspin mlk) (if (!= w 0) (if (!= wake 0) (call-void \"rt_acr_signal_worker\" w wake) (call-void
+\"rt_acr_wake_sleeping_peer\" w))) (call-void \"rt_acr_win_cancel_active\" tag)))"))
 
 ;; The defer drain brackets every cleanup, normal or forced. Only the outermost one receives an
 ;; allowance; nested helpers share it. A zero result skips user code, never a runtime release.
 (def- xa-acr-win-life-forced ()
-  '((routine "rt_acr_win_cleanup_begin" () -> (i64) (attrs noguard)
-      (let* ((tc i64 (tc-load base)) (depth i64 (@l tc 130968)) (phase i64 (@l tc 130952)))
-        (@s tc 130968 (+ depth 1))
-        (if (== phase 0) (ret 1))
-        (if (!= depth 0) (ret (if (== phase 2) 1 0)))
-        (@s tc 130952 2) (@s tc 122880 4096) (ret 1)))
-    (routine "rt_acr_win_cleanup_end" () -> () (attrs noguard)
-      (let* ((tc i64 (tc-load base)) (depth i64 (- (@l tc 130968) 1)))
-        (if (< depth 0) (progn (call-void "rt_pal_exit" 125) (ret)))
-        (@s tc 130968 depth)
-        (if (and (== depth 0) (!= (@l tc 130952) 0)) (progn (@s tc 130952 1) (@s tc 122880 0)))))
-    ;; Fixed once, 100 ms after forced entry. It can only shrink, to the shutdown deadline. Closed
-    ;; admission refuses the wait without renewing it. A committed close is registered regardless.
-    (routine "rt_acr_win_cleanup_deadline_locked" ((act i64)) -> (i64) (attrs noguard)
-      (let ((tc i64 (@l act 32)) (stop i64 (@gla "acr_win_exit_deadline")))
-        (if (== tc 0) (ret 0))
-        (let ((dl i64 (@l tc 130960)))
-          (if (== dl 0) (set! dl (call "rt_acr_dl_after" (call "rt_acr_now_ns") 100000000)))
-          (if (and (!= stop 0) (< stop dl)) (set! dl stop))
-          (@s tc 130960 dl)
-          (ret (if (!= (and (@gla "acr_win_admission") 1) 0) 0 dl)))))
-    ;; Deliver the mark, convert a cleanup already in progress without replay, or stop the current
-    ;; outer defer: its 4096th decrement and any refused wait arrive here alike. Escapes return.
-    (routine "rt_acr_win_force_poll" ((act i64)) -> () (attrs noguard)
-      (let* ((tc i64 (tc-load base)) (phase i64 (@l tc 130952)) (mlk i64 (+ act 64)))
-        (if (!= (@la act 192) 2) (ret))
-        (if (!= (@l tc 122888) act) (progn (call-void "rt_pal_exit" 125) (ret)))
-        (@s tc 122912 0)
-        (if (== phase 0)
-          (progn
-            (@spin mlk) (call "rt_acr_win_cleanup_deadline_locked" act) (@unspin mlk)
-            (if (!= (@l tc 130968) 0) (progn (@s tc 130952 2) (@s tc 122880 4096) (ret)))
-            (@s tc 130952 1))
-          (if (== phase 2) (@s tc 130952 3)))
-        (@s tc 122880 0) (store i64 (i64->ptr (+ tc 73984)) 0 0)
-        (call-void "rt_win_raise" 3 (data "acr_d_msg_killed")) (ret)))
-    ;; Self-directed kill from rt_acr_exit_signal: mark forced exit and raise tag 3 immediately.
-    (routine "rt_acr_win_self_kill" () -> () (attrs noguard)
-      (let* ((tc i64 (tc-load base)) (act i64 (@l tc 122888)))
-        (if (== act 0) (progn (call-void "rt_win_raise" 3 (data "acr_d_msg_killed")) (ret)))
-        (@sr act 192 2) (call-void "rt_acr_win_force_poll" act)
-        (if (== (@l tc 130952) 2) (call-void "rt_acr_win_force_poll" act))))
-    ;; A killed actor starts no actor, future or receive. Converting an ordinary cleanup resumes it,
-    ;; so stop that defer explicitly rather than let the refused operation proceed.
-    (routine "rt_acr_win_force_refuse" () -> (i64) (attrs noguard)
-      (let* ((tc i64 (tc-load base)) (act i64 (@l tc 122888)))
-        (if (== act 0) (ret 0)) (if (!= (@la act 192) 2) (ret 0))
-        (call-void "rt_acr_win_force_poll" act)
-        (if (== (@l tc 130952) 2) (call-void "rt_acr_win_force_poll" act)) (ret 1)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_cleanup_begin\" () -> (i64) (attrs noguard) (let* ((tc i64 (tc-load base)) (depth
+i64 (@l tc 130968)) (phase i64 (@l tc 130952))) (@s tc 130968 (+ depth 1)) (if (== phase 0) (ret 1)) (if (
+!= depth 0) (ret (if (== phase 2) 1 0))) (@s tc 130952 2) (@s tc 122880 4096) (ret 1))) (routine
+\"rt_acr_win_cleanup_end\" () -> () (attrs noguard) (let* ((tc i64 (tc-load base)) (depth i64 (- (@l tc
+130968) 1))) (if (< depth 0) (progn (call-void \"rt_pal_exit\" 125) (ret))) (@s tc 130968 depth) (if (and
+(== depth 0) (!= (@l tc 130952) 0)) (progn (@s tc 130952 1) (@s tc 122880 0))))) (routine
+\"rt_acr_win_cleanup_deadline_locked\" ((act i64)) -> (i64) (attrs noguard) (let ((tc i64 (@l act 32)) (
+stop i64 (@gla \"acr_win_exit_deadline\"))) (if (== tc 0) (ret 0)) (let ((dl i64 (@l tc 130960))) (if (==
+dl 0) (set! dl (call \"rt_acr_dl_after\" (call \"rt_acr_now_ns\") 100000000))) (if (and (!= stop 0) (<
+stop dl)) (set! dl stop)) (@s tc 130960 dl) (ret (if (!= (and (@gla \"acr_win_admission\") 1) 0) 0 dl)))))
+(routine \"rt_acr_win_force_poll\" ((act i64)) -> () (attrs noguard) (let* ((tc i64 (tc-load base)) (phase
+i64 (@l tc 130952)) (mlk i64 (+ act 64))) (if (!= (@la act 192) 2) (ret)) (if (!= (@l tc 122888) act) (
+progn (call-void \"rt_pal_exit\" 125) (ret))) (@s tc 122912 0) (if (== phase 0) (progn (@spin mlk) (call
+\"rt_acr_win_cleanup_deadline_locked\" act) (@unspin mlk) (if (!= (@l tc 130968) 0) (progn (@s tc 130952 2
+) (@s tc 122880 4096) (ret))) (@s tc 130952 1)) (if (== phase 2) (@s tc 130952 3))) (@s tc 122880 0) (
+store i64 (i64->ptr (+ tc 73984)) 0 0) (call-void \"rt_win_raise\" 3 (data \"acr_d_msg_killed\")) (ret)))
+(routine \"rt_acr_win_self_kill\" () -> () (attrs noguard) (let* ((tc i64 (tc-load base)) (act i64 (@l tc
+122888))) (if (== act 0) (progn (call-void \"rt_win_raise\" 3 (data \"acr_d_msg_killed\")) (ret))) (@sr
+act 192 2) (call-void \"rt_acr_win_force_poll\" act) (if (== (@l tc 130952) 2) (call-void
+\"rt_acr_win_force_poll\" act)))) (routine \"rt_acr_win_force_refuse\" () -> (i64) (attrs noguard) (let* (
+(tc i64 (tc-load base)) (act i64 (@l tc 122888))) (if (== act 0) (ret 0)) (if (!= (@la act 192) 2) (ret 0)
+) (call-void \"rt_acr_win_force_poll\" act) (if (== (@l tc 130952) 2) (call-void \"rt_acr_win_force_poll\"
+act)) (ret 1)))"))
 
 ;; A borrow is admitted only while live, under the lock that publishes death. Its descriptor pin
 ;; outlives the last decrement, so the releaser can test for a drain without touching the TC.
 (def- xa-acr-win-life-borrows ()
-  '((routine "rt_acr_win_borrow_acquire" ((act i64)) -> (i64) (attrs noguard)
-      (let ((mlk i64 (+ act 64)) (tc i64 0))
-        (@spin mlk)
-        (if (!= (@la act 88) 0) (set! tc (@la act 32)))
-        (if (!= tc 0) (progn (xadd i64 (i64->ptr act) 208 1) (xadd i64 (i64->ptr tc) 130984 1)))
-        (@unspin mlk) (ret tc)))
-    (routine "rt_acr_win_borrow_release" ((act i64)) -> () (attrs noguard)
-      (let* ((a i64 (+ (@la act 32) 130984)) (old i64 (xadd i64 (i64->ptr a) 0 -1)))
-        (if (< old 1) (progn (call-void "rt_pal_exit" 125) (ret)))
-        (if (== old 1)
-          (let ((mlk i64 (+ act 64)))
-            (@spin mlk)
-            (if (== (@la act 88) 0) (call "rt_pal_futex_wake" a 2))
-            (@unspin mlk)))
-        (call-void "rt_acr_desc_release" act)))
-    ;; Terminal scheduler only, after +88 is clear. No new borrow can appear, so zero is final.
-    (routine "rt_acr_win_drain_borrows" ((act i64)) -> () (attrs noguard)
-      (let ((tc i64 (@l act 32)) (mlk i64 (+ act 64)))
-        (if (== tc 0) (ret))
-        (if (!= (@la act 88) 0) (progn (call-void "rt_pal_exit" 125) (ret)))
-        (while (== 1 1)
-          (let ((n i64 (@la tc 130984)))
-            (if (== n 0) (progn (@spin mlk) (@unspin mlk) (ret)))
-            (if (< n 0) (progn (call-void "rt_pal_exit" 125) (ret)))
-            (call "rt_acr_win_wait_until" (+ tc 130984) n -1 8)))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_borrow_acquire\" ((act i64)) -> (i64) (attrs noguard) (let ((mlk i64 (+ act 64)) (tc
+i64 0)) (@spin mlk) (if (!= (@la act 88) 0) (set! tc (@la act 32))) (if (!= tc 0) (progn (xadd i64 (
+i64->ptr act) 208 1) (xadd i64 (i64->ptr tc) 130984 1))) (@unspin mlk) (ret tc))) (routine
+\"rt_acr_win_borrow_release\" ((act i64)) -> () (attrs noguard) (let* ((a i64 (+ (@la act 32) 130984)) (
+old i64 (xadd i64 (i64->ptr a) 0 -1))) (if (< old 1) (progn (call-void \"rt_pal_exit\" 125) (ret))) (if (
+== old 1) (let ((mlk i64 (+ act 64))) (@spin mlk) (if (== (@la act 88) 0) (call \"rt_pal_futex_wake\" a 2)
+) (@unspin mlk))) (call-void \"rt_acr_desc_release\" act))) (routine \"rt_acr_win_drain_borrows\" ((act
+i64)) -> () (attrs noguard) (let ((tc i64 (@l act 32)) (mlk i64 (+ act 64))) (if (== tc 0) (ret)) (if (!=
+(@la act 88) 0) (progn (call-void \"rt_pal_exit\" 125) (ret))) (while (== 1 1) (let ((n i64 (@la tc 130984
+))) (if (== n 0) (progn (@spin mlk) (@unspin mlk) (ret))) (if (< n 0) (progn (call-void \"rt_pal_exit\"
+125) (ret))) (call \"rt_acr_win_wait_until\" (+ tc 130984) n -1 8)))))"))
 
 ;;; Native startup record (one private page): role, argument, TC, state (0 starting, 1 ready,
 ;;; 2 finished, -1 failed), reserved, joinable HANDLE, next in the dirty join list. Roles are
@@ -2176,214 +1930,132 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
 ;; The child touches only the record until it publishes. A failed child is always joined before
 ;; its TC and record are released. Only an unjoined diagnostic writer may outlive its launcher.
 (def- xa-acr-win-life-threads ()
-  '((routine "rt_acr_win_thread_join" ((rec i64)) -> () (attrs noguard)
-      (let ((h i64 (@l rec 40)))
-        (if (!= (zext i64 (trunc i32 (call-ext-raw "WaitForSingleObject" 0 h 4294967295))) 0)
-          (progn (call "rt_acr_win_wait_fatal") (ret)))
-        (if (== (zext i64 (trunc i32 (call-ext-raw "CloseHandle" 0 h))) 0)
-          (progn (call "rt_acr_win_wait_fatal") (ret)))
-        (call-void "rt_acr_win_free_tc" (@l rec 16))
-        (if (!= (call "rt_pal_munmap_raw" rec 4096) 0) (call "rt_acr_win_wait_fatal"))))
-    (routine "rt_acr_win_thread_start" ((role i64) (arg i64) (handshake i64)) -> (i64) (attrs noguard)
-      (let ((rec i64 (call "rt_pal_mmap_anon_raw" 4096)) (tc i64 0) (h i64 0))
-        (if (<= rec 0) (ret 0))
-        (set! tc (call "rt_acr_win_alloc_tc"))
-        (if (!= tc 0)
-          (progn
-            (@s rec 0 role) (@s rec 8 arg) (@s rec 16 tc) (@s tc 122880 1125899906842624)
-            (set! h (call-ext-raw "CreateThread" 0 0 262144 (sym-addr "rt_acr_win_native_start") rec 0 0))))
-        (if (== h 0)
-          (progn
-            (if (!= tc 0) (call-void "rt_acr_win_free_tc" tc))
-            (if (!= (call "rt_pal_munmap_raw" rec 4096) 0) (call "rt_acr_win_wait_fatal")) (ret 0)))
-        (@s rec 40 h)
-        (if (== handshake 0) (ret rec))
-        (call "rt_acr_win_wait_while" (+ rec 24) 0 -1)
-        (if (== (@la rec 24) -1) (progn (call-void "rt_acr_win_thread_join" rec) (ret 0)))
-        (ret rec)))
-    (routine "rt_acr_win_thread_state" ((rec i64) (state i64)) -> () (attrs noguard)
-      (@sr rec 24 state) (call "rt_pal_futex_wake" (+ rec 24) 2))
-    (routine "rt_acr_win_thread_main" ((rec i64)) -> () (attrs noguard)
-      (let ((role i64 (@l rec 0)))
-        (if (== role 3)
-          (if (== (call "rt_acr_win_reactor_init") 0) (progn (call-void "rt_acr_win_thread_state" rec -1) (ret))))
-        (call-void "rt_acr_win_thread_state" rec 1)
-        (if (== role 1) (call-void "rt_acr_win_coordinate"))
-        (if (== role 2) (call-void "rt_acr_win_dio_worker" (@l rec 8)))
-        (if (== role 3) (call-void "rt_acr_win_reactor_loop"))
-        (if (== role 4) (call-void "rt_acr_win_diag_write" (@l rec 8)))
-        (call-void "rt_acr_win_thread_state" rec 2)))
-    ;; Return one once the word changed, zero at the absolute deadline. A late change still wins.
-    (routine "rt_acr_win_wait_while" ((addr i64) (value i64) (deadline i64)) -> (i64) (attrs noguard)
-      (while (== (@la addr 0) value)
-        (if (== (call "rt_acr_win_wait_until" addr value deadline 8) -110)
-          (ret (if (== (@la addr 0) value) 0 1))))
-      (ret 1))
-    ;; Slot: 0 none, 1 starting, otherwise the record. One winner launches; peers share its result.
-    (routine "rt_acr_win_launch_once" ((slot i64) (role i64)) -> (i64) (attrs noguard)
-      (let-mv ((old i64) (won b1)) (cas i64 (i64->ptr slot) 0 0 1)
-        (if (not won)
-          (progn (if (== old 1) (call "rt_acr_win_wait_while" slot 1 -1)) (ret (if (u> (@la slot 0) 1) 1 0))))
-        (let ((rec i64 (call "rt_acr_win_thread_start" role 0 1)))
-          (@sr slot 0 rec) (call "rt_pal_futex_wake" slot 2) (ret (if (== rec 0) 0 1)))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_thread_join\" ((rec i64)) -> () (attrs noguard) (let ((h i64 (@l rec 40))) (if (!= (
+zext i64 (trunc i32 (call-ext-raw \"WaitForSingleObject\" 0 h 4294967295))) 0) (progn (call
+\"rt_acr_win_wait_fatal\") (ret))) (if (== (zext i64 (trunc i32 (call-ext-raw \"CloseHandle\" 0 h))) 0) (
+progn (call \"rt_acr_win_wait_fatal\") (ret))) (call-void \"rt_acr_win_free_tc\" (@l rec 16)) (if (!= (
+call \"rt_pal_munmap_raw\" rec 4096) 0) (call \"rt_acr_win_wait_fatal\")))) (routine
+\"rt_acr_win_thread_start\" ((role i64) (arg i64) (handshake i64)) -> (i64) (attrs noguard) (let ((rec i64
+(call \"rt_pal_mmap_anon_raw\" 4096)) (tc i64 0) (h i64 0)) (if (<= rec 0) (ret 0)) (set! tc (call
+\"rt_acr_win_alloc_tc\")) (if (!= tc 0) (progn (@s rec 0 role) (@s rec 8 arg) (@s rec 16 tc) (@s tc 122880
+1125899906842624) (set! h (call-ext-raw \"CreateThread\" 0 0 262144 (sym-addr \"rt_acr_win_native_start\")
+rec 0 0)))) (if (== h 0) (progn (if (!= tc 0) (call-void \"rt_acr_win_free_tc\" tc)) (if (!= (call
+\"rt_pal_munmap_raw\" rec 4096) 0) (call \"rt_acr_win_wait_fatal\")) (ret 0))) (@s rec 40 h) (if (==
+handshake 0) (ret rec)) (call \"rt_acr_win_wait_while\" (+ rec 24) 0 -1) (if (== (@la rec 24) -1) (progn (
+call-void \"rt_acr_win_thread_join\" rec) (ret 0))) (ret rec))) (routine \"rt_acr_win_thread_state\" ((rec
+i64) (state i64)) -> () (attrs noguard) (@sr rec 24 state) (call \"rt_pal_futex_wake\" (+ rec 24) 2)) (
+routine \"rt_acr_win_thread_main\" ((rec i64)) -> () (attrs noguard) (let ((role i64 (@l rec 0))) (if (==
+role 3) (if (== (call \"rt_acr_win_reactor_init\") 0) (progn (call-void \"rt_acr_win_thread_state\" rec -1
+) (ret)))) (call-void \"rt_acr_win_thread_state\" rec 1) (if (== role 1) (call-void
+\"rt_acr_win_coordinate\")) (if (== role 2) (call-void \"rt_acr_win_dio_worker\" (@l rec 8))) (if (== role
+3) (call-void \"rt_acr_win_reactor_loop\")) (if (== role 4) (call-void \"rt_acr_win_diag_write\" (@l rec 8
+))) (call-void \"rt_acr_win_thread_state\" rec 2))) (routine \"rt_acr_win_wait_while\" ((addr i64) (value
+i64) (deadline i64)) -> (i64) (attrs noguard) (while (== (@la addr 0) value) (if (== (call
+\"rt_acr_win_wait_until\" addr value deadline 8) -110) (ret (if (== (@la addr 0) value) 0 1)))) (ret 1)) (
+routine \"rt_acr_win_launch_once\" ((slot i64) (role i64)) -> (i64) (attrs noguard) (let-mv ((old i64) (
+won b1)) (cas i64 (i64->ptr slot) 0 0 1) (if (not won) (progn (if (== old 1) (call
+\"rt_acr_win_wait_while\" slot 1 -1)) (ret (if (u> (@la slot 0) 1) 1 0)))) (let ((rec i64 (call
+\"rt_acr_win_thread_start\" role 0 1))) (@sr slot 0 rec) (call \"rt_pal_futex_wake\" slot 2) (ret (if (==
+rec 0) 0 1)))))"))
 
 ;; Start the coordinator before any other native runtime thread. The diagnostic buffer is part of
 ;; that reservation, so reporting a later failure never depends on allocating memory.
 (def- xa-acr-win-life-start ()
-  '((routine "rt_acr_win_diag_reserve" () -> (i64) (attrs noguard)
-      (let ((buf i64 (@gla "acr_win_diag_buf")))
-        (if (!= buf 0) (ret buf))
-        (set! buf (call "rt_pal_mmap_anon_raw" 65536))
-        (if (<= buf 0) (ret 0))
-        (let-mv ((old i64) (won b1)) (cas i64 (i64->ptr (sym-addr "acr_win_diag_buf")) 0 0 buf)
-          (if won (ret buf))
-          (if (!= (call "rt_pal_munmap_raw" buf 65536) 0) (call "rt_acr_win_wait_fatal")) (ret old))))
-    (routine "rt_acr_win_ensure_coordinator" () -> (i64) (attrs noguard)
-      (if (u> (@gla "acr_win_coord") 1) (ret 1))
-      (if (!= (call "rt_acr_win_clock_init") 0) (ret 0))
-      (if (== (call "rt_acr_win_diag_reserve") 0) (ret 0))
-      (tailcall "rt_acr_win_launch_once" (sym-addr "acr_win_coord") 1))
-    ;; Hold admission across startup. A closing process either sees the thread or refuses it.
-    (routine "rt_acr_win_start_reactor" () -> (i64) (attrs noguard)
-      (if (u> (@gla "acr_win_reactor_thr") 1) (ret 1))
-      (if (== (call "rt_acr_win_admit") 0) (ret 0))
-      (let ((ok i64 (call "rt_acr_win_ensure_coordinator")))
-        (if (!= ok 0) (set! ok (call "rt_acr_win_launch_once" (sym-addr "acr_win_reactor_thr") 3)))
-        (call-void "rt_acr_win_admit_done") (ret ok)))
-    (routine "rt_acr_win_reactor_loop" () -> () (attrs noguard)
-      (let ((done i64 0))
-        (while (== done 0)
-          (set! done (call "rt_acr_win_reactor_step" -1))
-          (while (== 1 1)
-            (let ((act i64 (call "rt_acr_win_reactor_pop_wake")))
-              (if (== act 0) (break))
-              (call-void "rt_acr_wake_from_io" act) (call-void "rt_acr_desc_release" act))))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_diag_reserve\" () -> (i64) (attrs noguard) (let ((buf i64 (@gla \"acr_win_diag_buf\"
+))) (if (!= buf 0) (ret buf)) (set! buf (call \"rt_pal_mmap_anon_raw\" 65536)) (if (<= buf 0) (ret 0)) (
+let-mv ((old i64) (won b1)) (cas i64 (i64->ptr (sym-addr \"acr_win_diag_buf\")) 0 0 buf) (if won (ret buf)
+) (if (!= (call \"rt_pal_munmap_raw\" buf 65536) 0) (call \"rt_acr_win_wait_fatal\")) (ret old)))) (
+routine \"rt_acr_win_ensure_coordinator\" () -> (i64) (attrs noguard) (if (u> (@gla \"acr_win_coord\") 1)
+(ret 1)) (if (!= (call \"rt_acr_win_clock_init\") 0) (ret 0)) (if (== (call \"rt_acr_win_diag_reserve\") 0
+) (ret 0)) (tailcall \"rt_acr_win_launch_once\" (sym-addr \"acr_win_coord\") 1)) (routine
+\"rt_acr_win_start_reactor\" () -> (i64) (attrs noguard) (if (u> (@gla \"acr_win_reactor_thr\") 1) (ret 1)
+) (if (== (call \"rt_acr_win_admit\") 0) (ret 0)) (let ((ok i64 (call \"rt_acr_win_ensure_coordinator\")))
+(if (!= ok 0) (set! ok (call \"rt_acr_win_launch_once\" (sym-addr \"acr_win_reactor_thr\") 3))) (call-void
+\"rt_acr_win_admit_done\") (ret ok))) (routine \"rt_acr_win_reactor_loop\" () -> () (attrs noguard) (let (
+(done i64 0)) (while (== done 0) (set! done (call \"rt_acr_win_reactor_step\" -1)) (while (== 1 1) (let ((
+act i64 (call \"rt_acr_win_reactor_pop_wake\"))) (if (== act 0) (break)) (call-void
+\"rt_acr_wake_from_io\" act) (call-void \"rt_acr_desc_release\" act))))))"))
 
 ;; Admission has closed and drained: no actor can appear behind the scan. Pin under the table
 ;; stripe, force outside it. A batch that fills repeats its bucket, skipping marked or dead actors.
 (def- xa-acr-win-life-coordinate ()
-  '((routine "rt_acr_win_force_bucket" ((tbl i64) (b i64) (pins i64)) -> () (attrs noguard)
-      (let ((lk i64 (+ (+ tbl 2097152) (shl (and b 255) 6))) (n i64 64) (i i64 0))
-        (while (== n 64)
-          (set! n 0) (@spin lk)
-          (let ((cur i64 (@la (+ tbl (shl b 3)) 0)))
-            (while (and (!= cur 0) (< n 64))
-              (if (and (>= (@la cur 8) 0) (!= (@la cur 88) 0) (!= (@la cur 192) 2))
-                (progn (xadd i64 (i64->ptr cur) 208 1) (@s (+ pins (shl n 3)) 0 cur) (set! n (+ n 1))))
-              (set! cur (@la cur 160))))
-          (@unspin lk) (set! i 0)
-          (while (< i n)
-            (let ((act i64 (@l (+ pins (shl i 3)) 0)))
-              (call-void "rt_acr_otp_force_exit" act) (call-void "rt_acr_desc_release" act))
-            (set! i (+ i 1))))))
-    (routine "rt_acr_win_force_all" () -> () (attrs noguard)
-      (let ((tbl i64 (@gla "acr_tbl_ptr")) (pins i64 (ptr->i64 (alloca 512))) (b i64 0))
-        (if (== tbl 0) (ret))
-        (while (< b 262144)
-          (if (!= (@la (+ tbl (shl b 3)) 0) 0) (call-void "rt_acr_win_force_bucket" tbl b pins))
-          (set! b (+ b 1)))))
-    ;; Never bounded here: main alone owns the five-second limit. An unresolved native handle is
-    ;; not quiescence. Publish that result instead of freeing state a late callback could reach.
-    (routine "rt_acr_win_coordinate" () -> () (attrs noguard)
-      (let ((e i64 (sym-addr "acr_win_exit_state")) (live i64 (sym-addr "acr_live_actors")) (ok i64 1))
-        (call "rt_acr_win_wait_while" e 0 -1)
-        (call-void "rt_acr_win_drain_admission") (call-void "rt_acr_win_dio_seal")
-        (call-void "rt_acr_win_force_all")
-        (while (== 1 1)
-          (let ((n i64 (@la live 0)))
-            (if (== n 0) (break))
-            (call "rt_acr_win_wait_while" live n -1)))
-        (let ((rec i64 (@gla "acr_win_reactor_thr")))
-          (if (!= rec 0)
-            (progn (call-void "rt_acr_win_reactor_stop") (call-void "rt_acr_win_thread_join" rec)
-              (if (== (call "rt_acr_win_reactor_finish") 0) (set! ok 0)))))
-        (call-void "rt_acr_win_dio_stop")
-        (let ((rec i64 (xchg i64 (i64->ptr (sym-addr "acr_win_dirty_thr")) 0 0)))
-          (while (!= rec 0)
-            (let ((next i64 (@l rec 48))) (call-void "rt_acr_win_thread_join" rec) (set! rec next))))
-        (if (!= (call "rt_acr_win_dio_joined") 0) (set! ok 0))
-        (call-void "rt_acr_win_stop_workers")
-        (@sr e 0 (if (== ok 0) 3 2)) (call "rt_pal_futex_wake" e 2)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_force_bucket\" ((tbl i64) (b i64) (pins i64)) -> () (attrs noguard) (let ((lk i64 (+
+(+ tbl 2097152) (shl (and b 255) 6))) (n i64 64) (i i64 0)) (while (== n 64) (set! n 0) (@spin lk) (let ((
+cur i64 (@la (+ tbl (shl b 3)) 0))) (while (and (!= cur 0) (< n 64)) (if (and (>= (@la cur 8) 0) (!= (@la
+cur 88) 0) (!= (@la cur 192) 2)) (progn (xadd i64 (i64->ptr cur) 208 1) (@s (+ pins (shl n 3)) 0 cur) (
+set! n (+ n 1)))) (set! cur (@la cur 160)))) (@unspin lk) (set! i 0) (while (< i n) (let ((act i64 (@l (+
+pins (shl i 3)) 0))) (call-void \"rt_acr_otp_force_exit\" act) (call-void \"rt_acr_desc_release\" act)) (
+set! i (+ i 1)))))) (routine \"rt_acr_win_force_all\" () -> () (attrs noguard) (let ((tbl i64 (@gla
+\"acr_tbl_ptr\")) (pins i64 (ptr->i64 (alloca 512))) (b i64 0)) (if (== tbl 0) (ret)) (while (< b 262144)
+(if (!= (@la (+ tbl (shl b 3)) 0) 0) (call-void \"rt_acr_win_force_bucket\" tbl b pins)) (set! b (+ b 1)))
+)) (routine \"rt_acr_win_coordinate\" () -> () (attrs noguard) (let ((e i64 (sym-addr
+\"acr_win_exit_state\")) (live i64 (sym-addr \"acr_live_actors\")) (ok i64 1)) (call
+\"rt_acr_win_wait_while\" e 0 -1) (call-void \"rt_acr_win_drain_admission\") (call-void
+\"rt_acr_win_dio_seal\") (call-void \"rt_acr_win_force_all\") (while (== 1 1) (let ((n i64 (@la live 0)))
+(if (== n 0) (break)) (call \"rt_acr_win_wait_while\" live n -1))) (let ((rec i64 (@gla
+\"acr_win_reactor_thr\"))) (if (!= rec 0) (progn (call-void \"rt_acr_win_reactor_stop\") (call-void
+\"rt_acr_win_thread_join\" rec) (if (== (call \"rt_acr_win_reactor_finish\") 0) (set! ok 0))))) (call-void
+\"rt_acr_win_dio_stop\") (let ((rec i64 (xchg i64 (i64->ptr (sym-addr \"acr_win_dirty_thr\")) 0 0))) (
+while (!= rec 0) (let ((next i64 (@l rec 48))) (call-void \"rt_acr_win_thread_join\" rec) (set! rec next))
+)) (if (!= (call \"rt_acr_win_dio_joined\") 0) (set! ok 0)) (call-void \"rt_acr_win_stop_workers\") (@sr e
+0 (if (== ok 0) 3 2)) (call \"rt_pal_futex_wake\" e 2)))"))
 
 ;; One process-owned buffer and writer. Formatting copies bytes only, cannot fail or allocate from
 ;; a heap, and cuts an oversized message before a UTF-8 lead byte. Losing it never changes status.
 (def- xa-acr-win-life-diag ()
-  '((routine "rt_acr_win_diag_format" ((buf i64) (src i64) (n i64)) -> (i64) (attrs noguard)
-      (let ((keep i64 n) (b ptr (i64->ptr buf)) (tail i64 0))
-        (if (< n 0) (set! keep 0))
-        (if (> n 65524)
-          (progn (set! keep 65512) (set! tail 12)
-            (while (and (> keep 0) (== (and (zext i64 (load i8 (i64->ptr src) keep)) 192) 128))
-              (set! keep (- keep 1)))))
-        (memcpy b (i64->ptr (val->i64 (data "acr_win_d_err"))) 11)
-        (if (> keep 0) (memcpy (i64->ptr (+ buf 11)) (i64->ptr src) keep))
-        (if (!= tail 0) (memcpy (i64->ptr (+ (+ buf 11) keep)) (i64->ptr (val->i64 (data "acr_win_d_cut"))) 12))
-        (let ((end i64 (+ (+ keep tail) 11)))
-          (store i8 b end (trunc i8 10)) (ret (+ end 1)))))
-    ;; Runs on its own native thread. A stalled or closed stderr can only cost the message.
-    (routine "rt_acr_win_diag_write" ((n i64)) -> () (attrs noguard)
-      (let ((h i64 (call-ext-raw "GetStdHandle" 0 -12)) (buf i64 (@gla "acr_win_diag_buf")) (off i64 0) (nw ptr (alloca 8)))
-        (if (or (== h 0) (== h -1)) (ret))
-        (while (< off n)
-          (store i64 nw 0 0)
-          (if (== (zext i64 (trunc i32 (call-ext-raw "WriteFile" 0 h (+ buf off) (- n off) (ptr->i64 nw) 0))) 0) (ret))
-          (let ((sent i64 (zext i64 (load i32 nw 0))))
-            (if (or (== sent 0) (> sent (- n off))) (ret)) (set! off (+ off sent))))))
-    (routine "rt_acr_win_diag_start" ((src i64) (n i64)) -> () (attrs noguard)
-      (let-mv ((_old i64) (won b1)) (cas i64 (i64->ptr (sym-addr "acr_win_diag_once")) 0 0 1)
-        (if (not won) (ret))
-        (let ((buf i64 (call "rt_acr_win_diag_reserve")))
-          (if (== buf 0) (ret))
-          (let ((rec i64 (call "rt_acr_win_thread_start" 4 (call "rt_acr_win_diag_format" buf src n) 0)))
-            (@gsr "acr_win_diag_thr" rec)))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_diag_format\" ((buf i64) (src i64) (n i64)) -> (i64) (attrs noguard) (let ((keep i64
+n) (b ptr (i64->ptr buf)) (tail i64 0)) (if (< n 0) (set! keep 0)) (if (> n 65524) (progn (set! keep 65512
+) (set! tail 12) (while (and (> keep 0) (== (and (zext i64 (load i8 (i64->ptr src) keep)) 192) 128)) (set!
+keep (- keep 1))))) (memcpy b (i64->ptr (val->i64 (data \"acr_win_d_err\"))) 11) (if (> keep 0) (memcpy (
+i64->ptr (+ buf 11)) (i64->ptr src) keep)) (if (!= tail 0) (memcpy (i64->ptr (+ (+ buf 11) keep)) (
+i64->ptr (val->i64 (data \"acr_win_d_cut\"))) 12)) (let ((end i64 (+ (+ keep tail) 11))) (store i8 b end (
+trunc i8 10)) (ret (+ end 1))))) (routine \"rt_acr_win_diag_write\" ((n i64)) -> () (attrs noguard) (let (
+(h i64 (call-ext-raw \"GetStdHandle\" 0 -12)) (buf i64 (@gla \"acr_win_diag_buf\")) (off i64 0) (nw ptr (
+alloca 8))) (if (or (== h 0) (== h -1)) (ret)) (while (< off n) (store i64 nw 0 0) (if (== (zext i64 (
+trunc i32 (call-ext-raw \"WriteFile\" 0 h (+ buf off) (- n off) (ptr->i64 nw) 0))) 0) (ret)) (let ((sent
+i64 (zext i64 (load i32 nw 0)))) (if (or (== sent 0) (> sent (- n off))) (ret)) (set! off (+ off sent)))))
+) (routine \"rt_acr_win_diag_start\" ((src i64) (n i64)) -> () (attrs noguard) (let-mv ((_old i64) (won b1
+)) (cas i64 (i64->ptr (sym-addr \"acr_win_diag_once\")) 0 0 1) (if (not won) (ret)) (let ((buf i64 (call
+\"rt_acr_win_diag_reserve\"))) (if (== buf 0) (ret)) (let ((rec i64 (call \"rt_acr_win_thread_start\" 4 (
+call \"rt_acr_win_diag_format\" buf src n) 0))) (@gsr \"acr_win_diag_thr\" rec)))))"))
 
 ;; Native main only, never a scheduler. The first caller fixes status and deadline for the process.
 ;; Every later wait shares that deadline, including the diagnostic. No TerminateThread, no return.
 (def- xa-acr-win-life-exit ()
-  '((routine "rt_acr_win_terminate" ((status i64)) -> () (attrs noguard)
-      ;; Skip DLL detach: a stopped thread can own any lock. Failure must not return to a host.
-      (call-ext-raw-void "TerminateProcess" 0 (call-ext-raw "GetCurrentProcess" 0) status)
-      (while (== 1 1) (call "rt_acr_win_wait_fatal")) (ret))
-    (routine "rt_acr_win_shutdown_begin" ((status i64)) -> () (attrs noguard)
-      (let-mv ((_old i64) (won b1)) (cas i64 (i64->ptr (sym-addr "acr_win_exit_once")) 0 0 1)
-        (if (not won) (progn (while (== (@gla "acr_win_exit_deadline") 0) (spin-hint)) (ret)))
-        (if (!= (call "rt_acr_win_clock_init") 0) (progn (call-void "rt_acr_win_terminate" status) (ret)))
-        (@gs "acr_win_exit_status" status)
-        (let ((dl i64 (call "rt_acr_dl_after" (call "rt_acr_now_ns") 5000000000)))
-          (@gsr "acr_win_exit_deadline" dl))
-        (call-void "rt_acr_win_close_admission")))
-    (routine "rt_acr_win_shutdown_exit" ((status i64)) -> () (attrs noguard)
-      (if (!= (@l (tc-load base) 122896) 0) (progn (call-void "rt_acr_win_terminate" status) (ret)))
-      (call-void "rt_acr_win_shutdown_begin" status)
-      (let ((code i64 (@gla "acr_win_exit_status")) (dl i64 (@gla "acr_win_exit_deadline")) (quiet i64 1)
-            (slot i64 (sym-addr "acr_win_coord")) (e i64 (sym-addr "acr_win_exit_state")) (rec i64 (@gla "acr_win_diag_thr")))
-        (if (== (@la slot 0) 1) (set! quiet (call "rt_acr_win_wait_while" slot 1 dl)))
-        (if (u> (@la slot 0) 1)
-          (progn
-            (let-mv ((_old i64) (_won b1)) (cas i64 (i64->ptr e) 0 0 1) (call "rt_pal_futex_wake" e 2))
-            (call "rt_acr_win_wait_while" e 1 dl)
-            (if (!= (@la e 0) 2) (set! quiet 0))))
-        ;; A writer still in WriteFile owns its buffer, so an expired wait must not run detach.
-        (if (!= rec 0)
-          (if (== (call "rt_acr_win_wait_while" (+ rec 24) 0 dl) 0) (set! quiet 0)
-            (if (== (call "rt_acr_win_wait_while" (+ rec 24) 1 dl) 0) (set! quiet 0))))
-        (if (!= quiet 0) (call-void "rt_pal_exit" code))
-        (call-void "rt_acr_win_terminate" code)))
-    ;; Uncaught error or stray return: status and deadline precede the diagnostic attempt.
-    (routine "rt_acr_win_fail_exit" ((status i64) (tag i64) (msg val)) -> () (attrs noguard)
-      (let ((w i64 (val->i64 msg)) (src i64 (val->i64 (data "acr_win_d_fb"))) (n i64 5))
-        (if (== (and w 7) 2)
-          (progn
-            (set! src (+ (- w 2) 16)) (set! n (@l (- w 2) 8))
-            (if (and (> n 0) (== (zext i64 (load i8 (i64->ptr src) (- n 1))) 10)) (set! n (- n 1)))))
-        (call-void "rt_acr_win_shutdown_begin" status)
-        (call-void "rt_acr_win_diag_start" src n)
-        (call-void "rt_acr_win_shutdown_exit" status)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_terminate\" ((status i64)) -> () (attrs noguard) (call-ext-raw-void
+\"TerminateProcess\" 0 (call-ext-raw \"GetCurrentProcess\" 0) status) (while (== 1 1) (call
+\"rt_acr_win_wait_fatal\")) (ret)) (routine \"rt_acr_win_shutdown_begin\" ((status i64)) -> () (attrs
+noguard) (let-mv ((_old i64) (won b1)) (cas i64 (i64->ptr (sym-addr \"acr_win_exit_once\")) 0 0 1) (if (
+not won) (progn (while (== (@gla \"acr_win_exit_deadline\") 0) (spin-hint)) (ret))) (if (!= (call
+\"rt_acr_win_clock_init\") 0) (progn (call-void \"rt_acr_win_terminate\" status) (ret))) (@gs
+\"acr_win_exit_status\" status) (let ((dl i64 (call \"rt_acr_dl_after\" (call \"rt_acr_now_ns\")
+5000000000))) (@gsr \"acr_win_exit_deadline\" dl)) (call-void \"rt_acr_win_close_admission\"))) (routine
+\"rt_acr_win_shutdown_exit\" ((status i64)) -> () (attrs noguard) (if (!= (@l (tc-load base) 122896) 0) (
+progn (call-void \"rt_acr_win_terminate\" status) (ret))) (call-void \"rt_acr_win_shutdown_begin\" status)
+(let ((code i64 (@gla \"acr_win_exit_status\")) (dl i64 (@gla \"acr_win_exit_deadline\")) (quiet i64 1) (
+slot i64 (sym-addr \"acr_win_coord\")) (e i64 (sym-addr \"acr_win_exit_state\")) (rec i64 (@gla
+\"acr_win_diag_thr\"))) (if (== (@la slot 0) 1) (set! quiet (call \"rt_acr_win_wait_while\" slot 1 dl))) (
+if (u> (@la slot 0) 1) (progn (let-mv ((_old i64) (_won b1)) (cas i64 (i64->ptr e) 0 0 1) (call
+\"rt_pal_futex_wake\" e 2)) (call \"rt_acr_win_wait_while\" e 1 dl) (if (!= (@la e 0) 2) (set! quiet 0))))
+(if (!= rec 0) (if (== (call \"rt_acr_win_wait_while\" (+ rec 24) 0 dl) 0) (set! quiet 0) (if (== (call
+\"rt_acr_win_wait_while\" (+ rec 24) 1 dl) 0) (set! quiet 0)))) (if (!= quiet 0) (call-void
+\"rt_pal_exit\" code)) (call-void \"rt_acr_win_terminate\" code))) (routine \"rt_acr_win_fail_exit\" ((
+status i64) (tag i64) (msg val)) -> () (attrs noguard) (let ((w i64 (val->i64 msg)) (src i64 (val->i64 (
+data \"acr_win_d_fb\"))) (n i64 5)) (if (== (and w 7) 2) (progn (set! src (+ (- w 2) 16)) (set! n (@l (- w
+2) 8)) (if (and (> n 0) (== (zext i64 (load i8 (i64->ptr src) (- n 1))) 10)) (set! n (- n 1))))) (
+call-void \"rt_acr_win_shutdown_begin\" status) (call-void \"rt_acr_win_diag_start\" src n) (call-void
+\"rt_acr_win_shutdown_exit\" status)))"))
 
 ;; Raw diagnostic affixes. Keep data outside the routine-only template expander.
 (def- xa-acr-win-life-data-forms ()
-  '((data "acr_win_d_err" "raw" "LispError: ") (data "acr_win_d_cut" "raw" " [truncated]")
-    (data "acr_win_d_fb" "raw" "error")))
+  (xa-std-parse-lisp
+"(data \"acr_win_d_err\" \"raw\" \"LispError: \") (data \"acr_win_d_cut\" \"raw\" \" [truncated]\") (data
+\"acr_win_d_fb\" \"raw\" \"error\")"))
 
 ;; Lifecycle glue is part of the scheduler bundle: neither side is usable without the other.
 (def- xa-acr-win-life-routines ()

@@ -1454,7 +1454,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
   (xa-acr-compile-x64-obj-td-fpc-on forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract nil))
 
 ;;; ============================================================================
-;;; Private standalone Windows ACR builder. No CLI, default manifest or ELF fallback.
+;;; Standalone Windows ACR COFF builder (used by the public --acr --target x86-64-pc-windows-msvc CLI).
 ;;; ============================================================================
 
 ;; Check the expanded definition actually called by the zero-argument Windows main bridge.
@@ -1871,7 +1871,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
   (if (and (xa-air-proper-list-p man) (equal (xa-list-len man) 9)) (nth 2 man) nil))
 
 ;;; ----------------------------------------------------------------------------
-;;; Complete Windows runtime manifest. Private and test-only: no CLI route selects it.
+;;; Complete Windows runtime manifest.
 ;;; ----------------------------------------------------------------------------
 
 ;; Collect every string atom of the given routine bodies, which is how they name static data.
@@ -1913,8 +1913,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       (xa-acr-rt-concat (list (xa-acr-win-actor-reloc-targets) (xa-acr-par-reloc-targets)
         (xa-acr-win-dio-reloc-targets) (xa-acr-win-net-reloc-targets))))))
 
-;; Internal harness only. Supply the target-selected manifest without the switch bodies, but with their
-;; asm-root signatures. The result follows the x64 object ABI, including optional inline notes.
+;; Compile a Windows x64 ACR COFF object with the given target-selected manifest and fiber switch IR.
 (def- xa-acr-compile-win64-obj (forms td o2-p nursery-bytes fp-contract on-p man switch-ir) (!jit !io !try)
   (let ((r (xa-acr-win64-units forms td o2-p nursery-bytes fp-contract on-p man switch-ir)))
     (xa-acr-coff-finish td (car r) (cadr r) (xa-acr-coff-imports) on-p (nth 2 r))))
@@ -1958,7 +1957,79 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
             (xa-append-fast (cdr rr) (cdr or1)) bclos tbl fns man (car or1))
       ur fns)))
 
-;; CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o with inline opt-notes capture.
+;; True if key `k` in `opts` is allowed (and has an accepted value) for Windows x64 ACR COFF objects.
+(def- xa-acr-win-obj-opt-ok-p (k v)
+  (cond
+    ((or (equal k "target") (equal k "out-obj") (equal k "file") (equal k "gc-size")
+         (equal k "fp-contract") (equal k "opt-notes-raw") (equal k "opt-notes-origins"))
+     t)
+    ((equal k "o2") (or (null v) (eq v t)))
+    ((equal k "caps") (or (null v) (equal v "all")))
+    ((equal k "lib-prefix") (or (null v) (equal v "")))
+    ((equal k "otel") (null v))
+    ((equal k "shake") (eq v t))
+    (t nil)))
+
+;; Fail closed via a strict allowlist on raw post-'--' argv tokens for Windows x64 ACR COFF objects.
+;; Also rejects duplicate singleton flags before xa-obj-cli-parse collapses them into an options map.
+(def- xa-acr-win-obj-check-raw-argv (av seen)
+  (if (null av)
+    t
+    (let ((a (car av)) (rest (cdr av)))
+      (cond
+        ((or (equal a "--target") (equal a "--out-obj") (equal a "--file") (equal a "--gc-size")
+             (equal a "--opt-notes-raw") (equal a "--opt-notes-origins"))
+         (cond
+           ((null rest) (error (cat "Target error: missing value for " a)))
+           ((not (null (get seen a)))
+            (error (cat "Target error: duplicate option " a " for --acr on x86-64-pc-windows-msvc")))
+           (t (xa-acr-win-obj-check-raw-argv (cdr rest) (put seen a t)))))
+        ((equal a "--caps")
+         (cond
+           ((or (null rest) (not (equal (car rest) "all")))
+            (error "Target error: --acr on x86-64-pc-windows-msvc does not support --caps (other than all)"))
+           ((not (null (get seen "caps")))
+            (error "Target error: duplicate --caps for --acr on x86-64-pc-windows-msvc"))
+           (t (xa-acr-win-obj-check-raw-argv (cdr rest) (put seen "caps" t)))))
+        ((or (equal a "-O1") (equal a "-O2"))
+         (if (not (null (get seen "opt")))
+           (error "Target error: duplicate optimization flag for --acr on x86-64-pc-windows-msvc")
+           (xa-acr-win-obj-check-raw-argv rest (put seen "opt" t))))
+        ((or (equal a "--fp-contract=fast") (equal a "--fp-contract=off"))
+         (if (not (null (get seen "fpc")))
+           (error "Target error: duplicate --fp-contract for --acr on x86-64-pc-windows-msvc")
+           (xa-acr-win-obj-check-raw-argv rest (put seen "fpc" t))))
+        ((or (equal a "--shake") (equal a "--no-otel"))
+         (xa-acr-win-obj-check-raw-argv rest seen))
+        ((or (equal a "-O0") (equal a "-Os"))
+         (error "Target error: --acr on x86-64-pc-windows-msvc supports -O1 and -O2 only"))
+        (t
+         (error (cat "Target error: --acr on x86-64-pc-windows-msvc does not support " a)))))))
+
+;; Fail closed on any object option unsupported for Windows x64 ACR COFF executables.
+(def- xa-acr-win-obj-check-loop (ks opts)
+  (if (null ks)
+    t
+    (let* ((k (car ks)) (v (get opts k)))
+      (cond
+        ((xa-acr-win-obj-opt-ok-p k v) (xa-acr-win-obj-check-loop (cdr ks) opts))
+        ((equal k "o2")
+         (error "Target error: --acr on x86-64-pc-windows-msvc supports -O1 and -O2 only"))
+        ((equal k "caps")
+         (error "Target error: --acr on x86-64-pc-windows-msvc does not support --caps (other than all)"))
+        (t
+         (error (cat "Target error: --acr on x86-64-pc-windows-msvc does not support --" k)))))))
+
+;; Enforce the Windows x64 ACR COFF option allowlist (pre-'--' --no-typecheck, raw argv, and parsed map) before source I/O.
+(def- xa-acr-win-obj-check-opts (av opts) (!io !try)
+  (let* ((_ntc (if (xa-cli-no-typecheck-p)
+                 (error "Target error: --acr on x86-64-pc-windows-msvc does not support --no-typecheck")
+                 t))
+         (_raw (xa-acr-win-obj-check-raw-argv av (map))))
+    (xa-acr-win-obj-check-loop (map-keys opts) opts)))
+
+;; CLI entrypoint compiling an x86-64 Linux, Android, or Windows ACR source file to a relocatable object
+;; (ELF64 .o on Linux/Android, COFF .obj on x86-64-pc-windows-msvc) with inline opt-notes capture.
 (def xa-acr-compile-x64-obj-cli () (!io !fs !try !jit)
   (let* ((_no-pgo (xa-cli-pgo-reject-if-present))
          (av (xa-cli-sys-argv-after-dd))
@@ -1981,14 +2052,19 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                   (error (cat "Target error: --acr cannot be combined with --lib-tc=" (get opts "lib-tc")))
                   t))
          (_chk3w (if (get opts "win64-leaf-tier2") (error "Target error: --acr cannot be combined with --win64-leaf-tier2") t))
+         (td0 (xa-tgt-lookup tgt))
+         (win-p (equal td0 (xa-tgt-lookup "x86-64-pc-windows-msvc")))
+         (_chk-win (if win-p (xa-acr-win-obj-check-opts av opts) t))
          (forms (xa-obj-read-forms-loop (list file-path) nil))
          (on-raw (get opts "opt-notes-raw"))
          (on-orig (get opts "opt-notes-origins"))
          (on-p (and (stringp on-raw) (fx> (len on-raw) 0)))
          (fpc (let ((f (get opts "fp-contract"))) (if (stringp f) f "off")))
-         (td-arg (xa-obj-apply-hidden-td (xa-tgt-lookup tgt) opts))
-         (res0 (xa-acr-compile-x64-obj-td-fpc-on forms td-arg o2 t lib-p lib-pfx
-                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") td-arg) fpc on-p))
+         (td-arg (if win-p td0 (xa-obj-apply-hidden-td td0 opts)))
+         (nur-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") td-arg))
+         (res0 (if win-p
+                 (xa-acr-compile-win64-obj forms td-arg o2 nur-bytes fpc on-p (xa-acr-win-full-manifest) (xa-acr-win-fiber-ir))
+                 (xa-acr-compile-x64-obj-td-fpc-on forms td-arg o2 t lib-p lib-pfx nur-bytes fpc on-p)))
          (res (if on-p (nth 0 res0) res0)))
     (xa-acr-obj-write-outputs opts out-obj res)
     (if on-p

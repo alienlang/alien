@@ -1,15 +1,13 @@
-# Draft: build the native Windows ACR live suite and run it on a hosted Windows machine.
-# Runs only on request or on win-acr-live-* topic branches. Do not add main before the suite passes there.
+# Build the native Windows ACR live suite through the public CLI and run it on a hosted Windows machine.
 #
-# cross-build  bootstraps the toolchain, adds the private object builder (tests/acr/win64/win64_acr_build.aln) and
-#              emits every test as COFF at -O1 and -O2, plus the runner as a stock Windows program. No release
-#              tool can select this route, so nothing built here is distributable.
+# cross-build  bootstraps the toolchain and emits every test as COFF at -O1 and -O2 through the public
+#              `build/alien --acr --target x86-64-pc-windows-msvc` CLI, plus the runner as a stock Windows program.
 # native       links with the Windows SDK and runs win64_acr_live.exe, for both optimization levels and both
 #              supported link recipes: link.exe without a CRT, and lld-link with the static console CRT.
 #
 # Hosted machines may lack hardware shadow stacks. The runner then prints a [SKIP] line, and a separate native
 # run with --require-cet is still needed. Every other [SKIP] line is repeated in the job summary as well.
-name: Windows ACR live suite (draft)
+name: Windows ACR live suite
 
 on:
   push:
@@ -31,20 +29,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Bootstrap the compiler and the private Windows ACR builder
+      - name: Bootstrap the compiler and CLI
         run: |
           set -euo pipefail
           make assemble
           cc -O3 -std=c11 -Wall -Wextra -o build/stage0_vm tools/bootstrap/stage0_vm.c -lm
           build/stage0_vm --bootstrap build/xa_compiler_all.aln build/alien-compiler
           make NO_CACHE=1 COMPILER=build/alien-compiler build/alien
-          cat build/xa_compiler_all.aln tests/acr/win64/win64_acr_build.aln > build/win64_acr_build_all.aln
-          build/alien-compiler --call xa-compile-air-m4b-elf-packed \
-            --aln-file-arg build/win64_acr_build_all.aln --out-elf build/win64-acr-build
-      - name: Emit COFF objects
+      - name: Emit COFF objects via public CLI
         run: |
           set -euo pipefail
-          mkdir -p stage/o1 stage/o2 build/expanded
+          mkdir -p stage/o1 stage/o2
           # Full literal paths: check-test-hygiene.aln fails when one of them does not exist.
           sources=(
             tests/acr/win64/win64_fiber_abi.aln
@@ -67,12 +62,9 @@ jobs:
           )
           for src in "${sources[@]}"; do
             name=$(basename "$src" .aln)
-            # The builder takes one file, so resolve imports first.
-            build/alien --lib-dir lib --lib-dir tests/acr --expand-macros \
-              --file "$src" --out "build/expanded/$name.aln"
             for opt in 1 2; do
-              build/win64-acr-build --call xa-acr-win64-live-build -- \
-                --file "build/expanded/$name.aln" --out-obj "stage/o$opt/$name.obj" "-O$opt"
+              build/alien --acr --target x86-64-pc-windows-msvc "-O$opt" --gc-size 65536 --lib-dir lib --lib-dir tests/acr \
+                --file "$src" --out-obj "stage/o$opt/$name.obj"
             done
           done
           build/alien --target win64 --lib-dir lib --lib-dir tests/acr \
@@ -138,9 +130,13 @@ jobs:
           $lines = @(Get-Content -LiteralPath live.log)
           $notes = @($lines | Where-Object { $_ -match '^(\[SKIP\]|\[FAIL\]|PASSED|FAILED|win64_acr_live:|  linker:|  sdk:)' })
           "### $env:OPT, $env:LINKER", '', '```text', $notes, '```' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          # The status alone is not enough: a run that ended early would have no totals line.
-          if ($code -ne 0 -or -not ($lines -match '^PASSED-WITH-SKIPS win64_acr_live: \d+ passed, 0 failed, ')) {
-            throw "Live suite failed with status $code"
+          # Require all 38 live cases to pass with 0 failures (allowing 37 only when the runner itself
+          # lacks active CET shadow stacks and prints the exact fiber-abi/strict-cet skip notice).
+          $cetSkipped = ($lines -contains '[SKIP] fiber-abi/strict-cet: strict shadow stacks are not active on this machine')
+          $ok38 = ($lines -match '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: 38 passed, 0 failed').Count -gt 0
+          $ok37 = $cetSkipped -and (($lines -match '^PASSED-WITH-SKIPS win64_acr_live: 37 passed, 0 failed').Count -gt 0)
+          if ($code -ne 0 -or (-not $ok38 -and -not $ok37)) {
+            throw "Live suite failed with status $code (expected 38 passed, 0 failed, or 37 with strict-cet hardware skip)"
           }
       - name: Keep child output after a failure
         if: failure()

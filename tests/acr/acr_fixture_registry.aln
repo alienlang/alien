@@ -291,11 +291,10 @@
   (def a64-only-fixtures () -> StrList
     (list))
 
-  ;; Files that only .github/workflows/windows-acr.yml builds and runs: the live suite's object builder, its runner and
-  ;; the Windows tests. No Linux or Darwin runner schedules them.
+  ;; Files that only .github/workflows/windows-acr.yml builds and runs: the live suite runner and the Windows-only
+  ;; tests. No Linux or Darwin runner schedules them.
   (def win64-fixtures () -> StrList
-    (list "win64_acr_build"
-          "win64_acr_live"
+    (list "win64_acr_live"
           "win64_dirty_cancel"
           "win64_fiber_abi"
           "win64_wait_races"

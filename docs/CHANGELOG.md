@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Native Windows x64 ACR (`build/alien --acr --target x86-64-pc-windows-msvc --out-obj|--link-exe`) is now wired into the
+  public CLI with `/cetcompat` and `synchronization.lib` link args, fail-closed flag validation, string-packed Windows
+  runtime IR, and Section 6 documentation in [docs/acr.md](acr.md).
 - The [AlienBrowser comparison with WKWebView and Mobile Safari](../bench/browser/README.md#wkwebview-and-mobile-safari-on-a-mac)
   now runs in pure Alien instead of Python. A failed Safari check exits 1, and the asset version follows the web app.
 - Accelerated AArch64 NEON 2D blits (`u8-vec-blit-2d`), long string/buffer copies (`rt_w1d_str_append_copy_long`,

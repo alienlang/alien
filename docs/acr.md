@@ -1,8 +1,8 @@
 # ACR: Alien Concurrent Runtime
 
-[Docs Index](README.md) · [Concurrency Guide](concurrency-guide.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Compiler Internals](internals.md)
+[Docs Index](README.md) | [Concurrency Guide](concurrency-guide.md) | [Language Guide](language-guide.md) | [CLI & Tooling](cli-and-tooling.md) | [Compiler Internals](internals.md)
 
-**ACR (Alien Concurrent Runtime)** is Alien's opt-in M:N preemptive green-actor runtime (`build/alien --acr` or `--runtime=acr`) for Linux (`x86-64-linux`, `aarch64-linux`), Android (`aarch64`/`x86-64` via `epoll`), and Apple Silicon (`darwin`/`ios`/`ios-sim` via `kqueue`; see [Multi-Target Guide](multi-target.md)).
+**ACR (Alien Concurrent Runtime)** is Alien's opt-in M:N preemptive green-actor runtime (`build/alien --acr` or `--runtime=acr`) for Linux (`x86-64-linux`, `aarch64-linux`), Android (`aarch64`/`x86-64` via `epoll`), Apple Silicon (`darwin`/`ios`/`ios-sim` via `kqueue`), and Windows x64 (`x86-64-pc-windows-msvc` COFF via Windows Fibers, Winsock2 `WSAEventSelect` + thread-pool wait, and `WaitOnAddress`; see [Multi-Target Guide](multi-target.md)).
 
 Its preemptive reduction scheduling, isolated per-actor heaps, and link/supervisor fault handling are inspired by BEAM while staying 100% native to Alien's compiler, AIR IR, and static zero-libc ELF64 toolchain. See the **[Concurrency Guide](concurrency-guide.md)** for tutorials and model-selection guidance.
 
@@ -278,14 +278,14 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 - **`--acr-coop`:** Omit preemption polls for fairness ablations. Requires `--acr` and cannot be combined with `-O2`.
 - **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps [`lib/acr_qos.aln`](../lib/acr_qos.aln) enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds.
-- **`--target <x86-64-linux|aarch64-linux>`:** Select x86-64 (default) or AArch64 ACR codegen and ELF64 output.
+- **`--target <x86-64-linux|aarch64-linux|x86-64-pc-windows-msvc|...>`:** Select x86-64 Linux (default), AArch64 Linux, Windows x64 COFF (`win64` / `x86-64-pc-windows-msvc`), or Apple / Android ACR object targets.
 
 **`--caps`, `--check-contracts`, and `-g` support:**
 
 - Linux `--acr` ELF builds honor `--caps <mask>`, `--check-contracts`, and `-g` (with `--debug-prefix-map`) via `xa-acr-compile-elf-opts` / `xa-acr-compile-a64-elf-opts` (builds without those flags stay byte-identical).
 - `--caps` is checked statically before codegen (`--caps actors` rejects `!io`/`!fs`/`!net`/`!exec`; `--caps none` rejects `!actors`; `--caps actors,io` adds `!io`).
 - Under `--check-contracts`, contract violations inside a green actor are catchable with `xa-try` and otherwise crash only that actor (`(down pid error)`). `-g` appends DWARF 4 info (`gdb` backtraces end at `rt_acr_ctx_trampoline`; see [DEBUG-INFO.md](debug-info.md#10-scope-limits--next-steps), [`tests/acr/codegen/t64_acr_dwarf_caps.aln`](../tests/acr/codegen/t64_acr_dwarf_caps.aln)).
-- `--acr` fails closed on `--trace`, `--profile`/`--profile-json`, `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes, `-O2 --acr-coop`, and non-`all` `--caps`/`--check-contracts`/`-g` on `--acr --lib` / Apple / Android objects.
+- `--acr` fails closed on `--trace`, `--profile`/`--profile-json`, `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes, `-O2 --acr-coop`, and non-`all` `--caps`/`--check-contracts`/`-g` on `--acr --lib`, Windows x64, Apple, and Android objects.
 
 If QEMU is installed outside `/usr/local/bin`, pass its path to the test runner and ensure `build/alien` can find it on `PATH`:
 
@@ -732,3 +732,28 @@ Every library scheduler worker, reactor, dirty-I/O, and control thread is a join
 Executables and non-library objects tree-shake this shutdown code out completely. [`tests/multi_target/lib_objects/acr_lib_mobile_test.aln`](../tests/multi_target/lib_objects/acr_lib_mobile_test.aln) verifies 3 `dlopen`/`dlclose` cycles on x86-64 Linux (zero leaked threads, fds, or bytes under `strace`), static Bionic runs on both Android ISAs, and Mach-O audits on all three Apple targets.
 
 See [Section 4](#4-cli-flags-and-runtime-configuration-knobs) for `--acr` CLI flags, fail-closed combinations, and `ALIEN_ACR_*` runtime environment variables.
+
+## 6. Native Windows x64 (`x86-64-pc-windows-msvc`)
+
+ACR supports native Windows x64 console executables via relocatable COFF object emission (`--out-obj`, cross-compiled from a supported Linux or macOS build host with zero external tools; native Windows host compiler packages are not yet shipped) and direct console linking (`--link-exe`) when `link.exe` or `lld-link`, the Windows SDK import libraries, and the MSVC static CRT (`libcmt.lib`) are available:
+
+```bash
+# Cross-compile a Windows x64 ACR COFF object (zero external tools required):
+build/alien --acr --target x86-64-pc-windows-msvc -O2 --lib-dir lib --file app.aln --out-obj app.obj
+
+# Or cross-compile and link a CET-compatible Windows console executable directly:
+build/alien --acr --target x86-64-pc-windows-msvc -O2 --lib-dir lib --file app.aln --link-exe app.exe
+```
+
+When linking a COFF object manually with `link.exe` or `lld-link`, pass `/SUBSYSTEM:CONSOLE /CETCOMPAT` and link `kernel32.lib`, `ws2_32.lib`, `bcrypt.lib`, and `synchronization.lib` (plus `libcmt.lib` for static CRT, or `/NODEFAULTLIB /ENTRY:main` for a zero-CRT executable).
+
+### Runtime Architecture & Contracts
+
+- **Scheduling & Context Switching:** Green actors run on Windows Fibers (`CreateFiberEx` / `SwitchToFiber`) managed by Win32 worker threads synchronized with `WaitOnAddress` / `WakeByAddressSingle` (`synchronization.lib`). Scheduler and actor TCs use a dedicated `VirtualAlloc` ownership ledger (`TC+130816`) and per-slab 4 KiB message/future freelists so `VirtualFree(..., 0, MEM_RELEASE)` never frees an interior sub-allocation.
+- **CET Hardware Shadow-Stack Compatibility:** Nonlocal exits (`error`, `return-val`, forced actor termination) never rewrite `RIP`/`RSP` across frames. Instead, escapes propagate through ordinary returns using a per-TC pending escape record (`TC+123008`), verified across the whole COFF image before emission (`xa-acr-win-esc-verify`).
+- **Bounded Forced Cleanup & Shutdown:** Forced actor termination runs user `unwind-protect` / `defer` cleanups within a bounded budget (4,096 reduction decrements and 100 ms wall clock), skips remaining user cleanups if exceeded, and drains runtime-owned sockets and futures before reaping. Process exit drains runtime threads within a 5-second bound.
+- **I/O & Networking:** Blocking file I/O and console output (`print`, `print-err`) run on a dedicated dirty-I/O worker pool with line-atomic console serialization. TCP/UDP networking runs on a native Winsock2 reactor driven by `WSAEventSelect` and Windows thread-pool waits. On Windows, `acr-dns-resolve` uses a local-only resolver (IPv4/IPv6 literals and `localhost`; other hostnames return `nil`).
+- **Current Builtin Limits on Windows x64 ACR:** Interactive `read-line`, subprocess execution (`sys-exec`, `proc-spawn`), symlink inspection (`sys-readlink`), `extern-c`, distributed `node-listen`, `shm-ring-call`, and hardware-accelerated `sha256` / `crc32c-str` runtime hooks are not yet wired on Windows x64 ACR (programs calling them fail to compile rather than silently misbehaving).
+- **Supported CLI Flags:** `--acr` on `x86-64-pc-windows-msvc` (`win64`) accepts `--file`, `--out-obj`, `--link-exe`, `--gc-size`, `--strict-types`, `--fp-contract=fast|off`, `--caps all` (default), `--opt-notes` (`--out-obj` only, reporting `route=acr-x64`), and `-O1`/`-O2`. Unsupported combinations (`--lib`, `--link-shared`, `--link-staticlib`, `--bin`, `--out-elf`, `--hidden`, `--freestanding`, `--otel`, `--lib-prefix`, `--emit-header`, `--emit-modulemap`, `--strict-c-abi`, `--lib-shared-rt`, `--function-sections`, `--no-shake`, `--verify-ir`, `--verify-ir-tv-dir`, `--caps` other than `all`, `--check-contracts`, `--no-typecheck`, `--acr-coop`, `--acr-rt-qos`, `--acr-workers`, `--no-actor-fastpath`, `-g`, `-O0`, `-Os`, `--run`) fail closed at argument validation.
+
+See [`docs/designs/compiler/alien-acr-win64-design.md`](designs/compiler/alien-acr-win64-design.md) for the complete Windows x64 ABI, CET verifier rules, and test matrix specification.
