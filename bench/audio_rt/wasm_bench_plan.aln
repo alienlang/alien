@@ -1,0 +1,434 @@
+;;; bench/audio_rt/wasm_bench_plan.aln -- Jobs for bench_wasm.mjs and the bit-exact check of what they return.
+;;; Pure (--caps none). A job lists memory writes, calls and reads for one engine process. The parity job runs four
+;;; blocks of 128 frames per kernel. The timing job repeats them, so that every kernel is in the same state, and then
+;;; times the arms. The bridge returns raw bytes in job order, so sizes and positions follow from the plan alone.
+
+(module wasm_bench_plan
+  (export Kernel kernel-arm Work work-title work-boundary work-unshared work-kernels works
+          Load load-calls load-warmup load-per-round load-for time-limit
+          module-files parity-job timing-job parity-size arm-size timing-size size-error check-parity)
+  (import macros)
+  (import result)
+  (import browser.js_builtins :as js)
+  (import sjson :as j)
+  (import wasm_bench_input :as in)
+
+  ;; C++ comparator: arm name, exported function, arguments as JSON, and the offset of each output channel.
+  (struct Kernel (arm str) (name str) (args str) (outs (list i64)))
+
+  ;; Kernel under test: id, report title and boundary, index of its unshared module (the shared one follows), input
+  ;; channel count, output channel names in the reference file, and comparators (scalar, then SIMD if there is one).
+  (struct Work (id str) (title str) (boundary str) (unshared i64) (inputs i64) (channels (list str))
+    (kernels (list Kernel)))
+
+  ;; Timing counts of one kernel: batches per round, calls per batch, warmup calls and rounds.
+  (struct Load (batches i64) (calls i64) (warmup i64) (rounds i64))
+
+  ;; Comparison of two output slots under a name. Slots are unshared, shared, scalar and SIMD.
+  (struct Compare (name str) (left i64) (right i64))
+
+  ;; ---- C++ linear memory ----
+
+  ;; Offsets of the output channels of the scalar comparators. All ranges in C++ memory, which are written here and in
+  ;; the argument lists below, are 64-byte aligned and do not overlap. State that starts at zero is not written.
+  (def- scalar-outs () -> (list i64) (list 2048 3072))
+
+  ;; Offsets of the output channels of the SIMD comparators.
+  (def- simd-outs () -> (list i64) (list 4096 5120))
+
+  ;; ---- Kernels ----
+
+  ;; JSON array of numbers written as text.
+  (def- args ((items (list str))) -> str (cat "[" (string-join items ",") "]"))
+
+  ;; The matched algorithms, in run and report order.
+  (def works () -> (list Work)
+    (list
+      (make-work "W1" "W1_biquad8" "full_abi_wasm_with_xfade_hist" 1 2 (list "L" "R")
+        (list (make-kernel "cpp_wasm_scalar" "cpp_w1_biquad8_scalar"
+                (args (list "6144" "6400" "64" "1024" "2048" "3072" "128")) (scalar-outs))))
+      (make-work "W2" "W2_svf16" "full_abi_wasm" 3 1 (list "O")
+        (list (make-kernel "cpp_wasm_scalar" "cpp_w2_svf16_scalar"
+                (args (list "7168" "7680" "64" "2048" "0.15" "1.4142135" "128")) (scalar-outs))
+              (make-kernel "cpp_wasm_simd128" "cpp_w2_svf16_simd"
+                (args (list "7424" "7680" "64" "4096" "0.15" "1.4142135" "128")) (simd-outs))))
+      (make-work "W3" "W3_synth64" "full_abi_wasm" 5 0 (list "L" "R")
+        (list (make-kernel "cpp_wasm_scalar" "cpp_w3_synth64_scalar"
+                (args (list "8192" "12288" "2048" "3072" "128")) (scalar-outs))
+              (make-kernel "cpp_wasm_simd128" "cpp_w3_synth64_simd"
+                (args (list "10240" "12288" "4096" "5120" "128")) (simd-outs))))
+      (make-work "W6" "W6_comp_lim" "full_abi_wasm" 7 2 (list "L" "R")
+        (list (make-kernel "cpp_wasm_scalar" "cpp_w6_comp_lim_scalar"
+                (args (list "14336" "14400" "14592" "14784" "14848" "15040" "15232" "15296" "64" "1024" "2048" "3072"
+                            "128"))
+                (scalar-outs))))))
+
+  ;; Comparisons of a kernel, in the order in which a mismatch is reported.
+  (def- compares ((w Work)) -> (list Compare)
+    (if (null (cdr (work-kernels w)))
+      (list (make-compare "u" 0 2) (make-compare "s" 1 2))
+      (list (make-compare "scalar" 0 2) (make-compare "simd" 0 3) (make-compare "shared" 1 3))))
+
+  ;; Module files of a job. Module 0 is the C++ one.
+  (def module-files () -> (list str)
+    (list "cpp.wasm" "w1_u.wasm" "w1_s.wasm" "w2_u.wasm" "w2_s.wasm" "w3_u.wasm" "w3_s.wasm" "w6_u.wasm" "w6_s.wasm"))
+
+  ;; Counts for a kernel. W3 is about ten times slower than the others and gets a quarter of the calls.
+  (def load-for ((w Work) (run in/Run)) -> Load
+    (let* ((iters (in/run-iters run))
+           (calls (if (fx< iters 1000) 10 64))
+           (wanted (fx/ iters calls))
+           (batches (if (fx< wanted 10) 10 wanted))
+           (quarter (fxshr calls 2)))
+      (if (equal (work-id w) "W3")
+        (make-load batches (if (fx< quarter 2) 2 quarter) (fx/ (in/run-warmup run) 4) (in/run-rounds run))
+        (make-load batches calls (in/run-warmup run) (in/run-rounds run)))))
+
+  ;; Timed calls per round.
+  (def load-per-round ((l Load)) -> i64 (fx* (load-batches l) (load-calls l)))
+
+  ;; Timed batches in all rounds.
+  (def- samples ((l Load)) -> i64 (fx* (load-batches l) (load-rounds l)))
+
+  ;; Seconds after which an engine process counts as hung: five minutes plus 1 ms per call of an arm.
+  (def time-limit ((run in/Run)) -> i64 (fx+ 300 (fx/ (total-calls (works) run 0) 1000)))
+
+  ;; Calls of all arms of ws, added to acc.
+  (def- total-calls ((ws (list Work)) (run in/Run) (acc i64)) -> i64
+    (if (null ws)
+      acc
+      (let* ((l (load-for (car ws) run))
+             (each (fx+ (load-warmup l) (fx* (load-per-round l) (load-rounds l)))))
+        (total-calls (cdr ws) run (fx+ acc (fx* each (fx+ 2 (len (work-kernels (car ws))))))))))
+
+  ;; ---- Input data ----
+
+  ;; Little-endian f32 words of xs as hexadecimal text.
+  (def- f32-hex ((xs (list f64))) -> str (f32-digits xs (strbuf-new (fx* 8 (len xs)))))
+
+  ;; Append each f32 to sb.
+  (def- f32-digits ((xs (list f64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (f32-digits (cdr xs) (push-word sb (f64->f32-bits (car xs)) 0))))
+
+  ;; Append the four bytes of word from byte i, two digits each.
+  (def- push-word ((sb !strbuf) (word i64) (i i64)) -> !strbuf
+    (if (fx= i 4)
+      sb
+      (let ((b (fxand (fxshr word (fx* 8 i)) 255)))
+        (push-word (strbuf-push-byte! (strbuf-push-byte! sb (hex-byte (fxshr b 4))) (hex-byte (fxand b 15)))
+                   word (fx+ i 1)))))
+
+  ;; Hexadecimal digit of n.
+  (def- hex-byte ((n i64)) -> i64 (if (fx< n 10) (fx+ n 48) (fx+ n 87)))
+
+  ;; Input channel (((i * mul + add) mod 16) - 7.5) * 0.1 of 128 frames, built from frame i down. It needs no libm,
+  ;; so bench_native.c and run_bench.aln compute the same samples.
+  (def- signal ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (signal mul add (fx- i 1)
+              (cons (f64* (f64- (f64 (mod (fx+ (fx* i mul) add) 16)) 7.5) 0.1) acc))))
+
+  ;; Eight copies of the low-pass biquad coefficients.
+  (def- biquads ((k i64) (acc (list f64))) -> (list f64)
+    (if (fx= k 0)
+      acc
+      (biquads (fx- k 1) (append (list 0.015505288 0.031010576 0.015505288 -1.6299355 0.69195665) acc))))
+
+  ;; Cutoff scale of each of the 16 filters.
+  (def- svf-scales () -> (list f64)
+    (list 0.25 0.3125 0.375 0.4375 0.5 0.5625 0.625 0.6875 0.75 0.875 1.0 1.125 1.25 1.5 1.75 2.0))
+
+  ;; Start phase of voices i down to 0.
+  (def- phases ((i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (phases (fx- i 1) (cons (f64/ (f64 i) 64.0) acc))))
+
+  ;; Phase increment of voices i down to 0: four octaves of 16 steps, slightly detuned.
+  (def- increments ((i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (let* ((octave (nth (fx/ i 16) (list 0.5 1.0 2.0 4.0)))
+             (step (f64+ 1.0 (f64* (f64 (mod i 16)) 0.0615)))
+             (detune (f64+ 1.0 (f64* (f64 i) 0.00037))))
+        (increments (fx- i 1) (cons (f64* (f64* (f64* 0.00229167 octave) step) detune) acc)))))
+
+  ;; n ones before tail.
+  (def- ones ((n i64) (tail (list f64))) -> (list f64) (if (fx= n 0) tail (ones (fx- n 1) (cons 1.0 tail))))
+
+  ;; Synth parameters: increments, gates, then the envelope and filter settings.
+  (def- synth-values () -> (list f64)
+    (append (increments 63 nil) (ones 64 (list 0.25 0.8 0.01 0.002 0.7 0.005))))
+
+  ;; ---- Job text ----
+
+  ;; Write f32 values at a fixed offset of C++ memory.
+  (def- write-cpp ((offset i64) (xs (list f64))) -> str
+    (cat "{\"kind\":\"write\",\"module\":0,\"offset\":" (str offset) ",\"length\":" (str (fx* 4 (len xs)))
+         ",\"hex\":\"" (f32-hex xs) "\"}"))
+
+  ;; Where channel i of an Alien module is, by its own pointer export.
+  (def- channel-at ((m i64) (pointer str) (i i64)) -> str
+    (cat "\"module\":" (str m) ",\"pointer\":\"" pointer "\",\"index\":" (str i) ",\"length\":512"))
+
+  ;; Call an export and keep its result.
+  (def- call ((m i64) (name str) (values str)) -> str
+    (cat "{\"kind\":\"call\",\"module\":" (str m) ",\"name\":\"" name "\",\"args\":" values "}"))
+
+  ;; Calls of a pointer export for channels i down to 0.
+  (def- pointer-calls ((m i64) (pointer str) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (pointer-calls m pointer (fx- i 1) (cons (call m pointer (args (list (str i)))) acc))))
+
+  ;; Writes of the input channels of module m, from xs.
+  (def- input-writes ((m i64) (n i64) (i i64) (xs (list (list f64)))) -> (list str)
+    (if (or (fx= i n) (null xs))
+      nil
+      (cons (cat "{\"kind\":\"write\"," (channel-at m "io_in_offset" i) ",\"hex\":\"" (f32-hex (car xs)) "\"}")
+            (input-writes m n (fx+ i 1) (cdr xs)))))
+
+  ;; Initialize module m of w, ask for its channel offsets and fill its inputs.
+  (def- setup-module ((w Work) (m i64)) -> (list str)
+    (append (cons (call m "init" "[48000]") (pointer-calls m "io_in_offset" (fx- (work-inputs w) 1) nil))
+            (append (pointer-calls m "io_out_offset" (fx- (len (work-channels w)) 1) nil)
+                    (input-writes m (work-inputs w) 0 (list (signal 5 1 127 nil) (signal 7 3 127 nil))))))
+
+  ;; Setup operations of every Alien module.
+  (def- setup-modules ((ws (list Work))) -> (list str)
+    (if (null ws)
+      nil
+      (let* ((w (car ws)) (u (work-unshared w)))
+        (append (setup-module w u) (append (setup-module w (fx+ u 1)) (setup-modules (cdr ws)))))))
+
+  ;; State and parameters of the C++ kernels, equal to what the Alien modules start with.
+  (def- setup-cpp () -> (list str)
+    (list (write-cpp 64 (signal 5 1 127 nil)) (write-cpp 1024 (signal 7 3 127 nil))
+          (write-cpp 6400 (biquads 8 nil))
+          (write-cpp 7680 (svf-scales))
+          (write-cpp 8192 (phases 63 nil)) (write-cpp 10240 (phases 63 nil))
+          (write-cpp 12288 (synth-values))
+          (write-cpp 15296 (list 0.25 4.0 0.9 0.995 1.5 0.95 0.995))))
+
+  ;; Reads of output channels i on of an Alien module.
+  (def- alien-reads ((m i64) (n i64) (i i64)) -> (list str)
+    (if (fx= i n)
+      nil
+      (cons (cat "{\"kind\":\"read\"," (channel-at m "io_out_offset" i) "}") (alien-reads m n (fx+ i 1)))))
+
+  ;; Reads of the first n output channels of a comparator.
+  (def- cpp-reads ((offsets (list i64)) (n i64)) -> (list str)
+    (if (or (fx= n 0) (null offsets))
+      nil
+      (cons (cat "{\"kind\":\"read\",\"module\":0,\"offset\":" (str (car offsets)) ",\"length\":512}")
+            (cpp-reads (cdr offsets) (fx- n 1)))))
+
+  ;; Calls of the comparators ks.
+  (def- cpp-calls ((ks (list Kernel))) -> (list str)
+    (if (null ks) nil (cons (call 0 (kernel-name (car ks)) (kernel-args (car ks))) (cpp-calls (cdr ks)))))
+
+  ;; Reads of the outputs of the comparators ks of a kernel with n output channels.
+  (def- cpp-outputs ((ks (list Kernel)) (n i64)) -> (list str)
+    (if (null ks) nil (append (cpp-reads (kernel-outs (car ks)) n) (cpp-outputs (cdr ks) n))))
+
+  ;; Run every arm of a kernel for one block, then read all outputs.
+  (def- block-ops ((w Work)) -> (list str)
+    (let ((u (work-unshared w)) (n (len (work-channels w))))
+      (append (list (call u "process" "[128]") (call (fx+ u 1) "process" "[128]"))
+              (append (cpp-calls (work-kernels w))
+                      (append (alien-reads u n 0)
+                              (append (alien-reads (fx+ u 1) n 0) (cpp-outputs (work-kernels w) n)))))))
+
+  ;; One block of every kernel in ws.
+  (def- blocks-ops ((ws (list Work))) -> (list str)
+    (if (null ws) nil (append (block-ops (car ws)) (blocks-ops (cdr ws)))))
+
+  ;; Arm of a timing operation. Only the Alien kernels return a status.
+  (def- arm ((m i64) (name str) (values str) (status bool)) -> str
+    (cat "{\"module\":" (str m) ",\"name\":\"" name "\",\"args\":" values ",\"hasStatus\":"
+         (if status "true" "false") "}"))
+
+  ;; Arms of the comparators.
+  (def- cpp-arms ((ks (list Kernel))) -> (list str)
+    (if (null ks) nil (cons (arm 0 (kernel-name (car ks)) (kernel-args (car ks)) nil) (cpp-arms (cdr ks)))))
+
+  ;; Interleaved timing of every arm of each kernel.
+  (def- time-ops ((ws (list Work)) (run in/Run)) -> (list str)
+    (if (null ws)
+      nil
+      (let* ((w (car ws)) (l (load-for w run)) (u (work-unshared w)))
+        (cons (cat "{\"kind\":\"time\",\"warmup\":" (str (load-warmup l)) ",\"batches\":" (str (samples l))
+                   ",\"calls\":" (str (load-calls l)) ",\"arms\":["
+                   (string-join (append (list (arm u "process" "[128]" t) (arm (fx+ u 1) "process" "[128]" t))
+                                        (cpp-arms (work-kernels w))) ",")
+                   "]}")
+              (time-ops (cdr ws) run)))))
+
+  ;; Module entries of a job. Only the C++ module imports its memory.
+  (def- module-entries ((files (list str)) (cpp bool)) -> (list str)
+    (if (null files)
+      nil
+      (cons (cat "{\"path\":" (j/encode (car files)) ",\"importsMemory\":" (if cpp "true" "false") "}")
+            (module-entries (cdr files) nil))))
+
+  ;; Job text: setup, four blocks of every kernel, then more operations.
+  (def- job ((more (list str))) -> str
+    (let* ((block (blocks-ops (works)))
+           (parity (append block (append block (append block block))))
+           (ops (append (setup-cpp) (append (setup-modules (works)) (append parity more)))))
+      (cat "{\"pages\":4,\"modules\":[" (string-join (module-entries (module-files) t) ",") "],\n\"operations\":[\n"
+           (string-join ops ",\n") "\n]}\n")))
+
+  ;; Job that only computes the four blocks.
+  (def parity-job () -> str (job nil))
+
+  ;; Job that computes the four blocks and then times every arm.
+  (def timing-job ((run in/Run)) -> str (job (time-ops (works) run)))
+
+  ;; ---- Result layout ----
+
+  ;; Result bytes of the setup of ws: a status and one number per channel offset, for two modules each.
+  (def- setup-size ((ws (list Work)) (acc i64)) -> i64
+    (if (null ws)
+      acc
+      (setup-size (cdr ws) (fx+ acc (fx* 16 (fx+ 1 (fx+ (work-inputs (car ws)) (len (work-channels (car ws))))))))))
+
+  ;; Arms of a kernel.
+  (def- arm-count ((w Work)) -> i64 (fx+ 2 (len (work-kernels w))))
+
+  ;; Result bytes of one block of a kernel: a number per arm, then 128 f32 per arm and channel.
+  (def- block-size ((w Work)) -> i64 (fx* (arm-count w) (fx+ 8 (fx* 512 (len (work-channels w))))))
+
+  ;; Result bytes of one block of every kernel in ws.
+  (def- blocks-size ((ws (list Work)) (acc i64)) -> i64
+    (if (null ws) acc (blocks-size (cdr ws) (fx+ acc (block-size (car ws))))))
+
+  ;; Result bytes of the parity job. The timing job returns as many and then the timings of each arm.
+  (def parity-size () -> i64 (fx+ (setup-size (works) 0) (fx* 4 (blocks-size (works) 0))))
+
+  ;; Result bytes of one timed arm of a kernel: two statuses and its samples.
+  (def arm-size ((w Work) (run in/Run)) -> i64 (fx+ 16 (fx* 8 (samples (load-for w run)))))
+
+  ;; Result bytes of the timing job.
+  (def timing-size ((run in/Run)) -> i64 (arms-size (works) run (parity-size)))
+
+  ;; Result bytes of every timed arm of ws, added to acc.
+  (def- arms-size ((ws (list Work)) (run in/Run) (acc i64)) -> i64
+    (if (null ws) acc (arms-size (cdr ws) run (fx+ acc (fx* (arm-count (car ws)) (arm-size (car ws) run))))))
+
+  ;; Error for a result of got bytes from a job that returns want bytes, or nil.
+  (def size-error ((got i64) (want i64)) -> (? str)
+    (cond
+      ((fx< got want) "engine returned too little data")
+      ((fx> got want) "engine returned too much data")
+      (t nil)))
+
+  ;; ---- Parity check ----
+
+  ;; Hexadecimal digits of a 32-bit word, without leading zeros.
+  (def- hex-text ((n i64)) -> str
+    (let ((digit (sub "0123456789abcdef" (fxand n 15) (fx+ (fxand n 15) 1))))
+      (if (fx< n 16) digit (cat (hex-text (fxshr n 4)) digit))))
+
+  ;; First of the 128 words from i at which two channels differ, or 128.
+  (def- first-difference ((out str) (a i64) (b i64) (i i64)) -> i64
+    (if (and (fx< i 128) (fx= (bytes-u32-at out (fx+ a (fx* 4 i))) (bytes-u32-at out (fx+ b (fx* 4 i)))))
+      (first-difference out a b (fx+ i 1))
+      i))
+
+  ;; Word i of a channel as bits and value.
+  (def- word-text ((out str) (at i64)) -> str
+    (cat "0x" (hex-text (bytes-u32-at out at)) " (" (js/js-num-to-str (bytes-f32-at out at)) ")"))
+
+  ;; Error for two channels that must hold the same bits, or nil.
+  (def- channel-error ((out str) (tag str) (a i64) (b i64)) -> (? str)
+    (let ((i (first-difference out a b 0)))
+      (if (fx= i 128)
+        nil
+        (cat "parity " tag "[" (str i) "]: lhs=" (word-text out (fx+ a (fx* 4 i)))
+             " rhs=" (word-text out (fx+ b (fx* 4 i)))))))
+
+  ;; Error for a channel that must hold the golden words from i on, or nil.
+  (def- golden-error ((out str) (tag str) (a i64) (i i64) (words (list i64))) -> (? str)
+    (if (null words)
+      nil
+      (let ((got (bytes-u32-at out (fx+ a (fx* 4 i)))))
+        (if (fx= got (car words))
+          (golden-error out tag a (fx+ i 1) (cdr words))
+          (cat "ref_parity " tag "[" (str i) "]: got=0x" (hex-text got) " want_sched=0x" (hex-text (car words)))))))
+
+  ;; Position of channel c of an arm's output in the block of w that starts at pos.
+  (def- output-at ((w Work) (pos i64) (slot i64) (c i64)) -> i64
+    (fx+ pos (fx+ (fx* 8 (arm-count w)) (fx* 512 (fx+ (fx* slot (len (work-channels w))) c)))))
+
+  ;; Tag suffix of a channel. The only channel of a mono kernel has none.
+  (def- suffix ((channel str)) -> str (if (equal channel "O") "" (cat "." channel)))
+
+  ;; First error of one comparison over channels c on, or nil.
+  (def- compare-error ((out str) (w Work) (pos i64) (cmp Compare) (channels (list str)) (c i64)) -> (? str)
+    (if (null channels)
+      nil
+      (or (channel-error out (cat (work-id w) "." (compare-name cmp) (suffix (car channels)))
+            (output-at w pos (compare-left cmp) c) (output-at w pos (compare-right cmp) c))
+          (compare-error out w pos cmp (cdr channels) (fx+ c 1)))))
+
+  ;; First error of the comparisons, or nil.
+  (def- compares-error ((out str) (w Work) (pos i64) (cmps (list Compare))) -> (? str)
+    (if (null cmps)
+      nil
+      (or (compare-error out w pos (car cmps) (work-channels w) 0) (compares-error out w pos (cdr cmps)))))
+
+  ;; First error of the unshared output of block t against the golden words, or nil.
+  (def- refs-error ((out str) (w Work) (pos i64) (refs in/Refs) (block i64) (channels (list str)) (c i64)) -> (? str)
+    (if (null channels)
+      nil
+      (let* ((tag (cat (work-id w) (suffix (car channels)) ".sched[" (str block) "]"))
+             (words (get refs (cat (work-id w) "_" (car channels) "_" (str block)))))
+        (if (null words)
+          (cat "missing golden ref key for " tag)
+          (or (golden-error out tag (output-at w pos 0 c) 0 words)
+              (refs-error out w pos refs block (cdr channels) (fx+ c 1)))))))
+
+  ;; True when the number at pos is zero.
+  (def- zero-at ((out str) (pos i64)) -> bool (f64= (bytes-f64-at out pos) 0.0))
+
+  ;; First error of block t of the kernels ws, whose results start at pos, or nil.
+  (def- block-error ((out str) (ws (list Work)) (pos i64) (refs (? in/Refs)) (block i64)) -> (? str)
+    (if (null ws)
+      nil
+      (let ((w (car ws)))
+        (if (not (and (zero-at out pos) (zero-at out (fx+ pos 8))))
+          (cat (work-id w) " process status != 0")
+          (or (compares-error out w pos (compares w))
+              (if (null refs) nil (refs-error out w pos refs block (work-channels w) 0))
+              (block-error out (cdr ws) (fx+ pos (block-size w)) refs block))))))
+
+  ;; First error of blocks t to 3, or nil.
+  (def- blocks-error ((out str) (pos i64) (refs (? in/Refs)) (block i64)) -> (? str)
+    (if (fx= block 4)
+      nil
+      (or (block-error out (works) pos refs block)
+          (blocks-error out (fx+ pos (blocks-size (works) 0)) refs (fx+ block 1)))))
+
+  ;; True when each of the n numbers at pos is a whole multiple of 4 in the wasm32 address range, as f32 channels need.
+  (def- aligned-p ((out str) (pos i64) (n i64)) -> bool
+    (or (fx= n 0)
+        (let ((x (bytes-f64-at out pos)))
+          (and (not (f64< x 0.0)) (f64< x 4294967296.0) (f64= (f64 (f64->int x)) x)
+               (fx= (fxand (f64->int x) 3) 0)
+               (aligned-p out (fx+ pos 8) (fx- n 1))))))
+
+  ;; First error of the setup results of modules m on, or nil. paths names the module files.
+  (def- setup-error ((out str) (ws (list Work)) (paths (list str)) (pos i64) (second bool)) -> (? str)
+    (if (or (null ws) (null paths))
+      nil
+      (let* ((w (car ws)) (n (fx+ (work-inputs w) (len (work-channels w)))))
+        (cond
+          ((not (zero-at out pos)) (cat "init failed for " (car paths)))
+          ((not (aligned-p out (fx+ pos 8) n)) (cat "misaligned channel offset in " (car paths)))
+          (t (setup-error out (if second (cdr ws) ws) (cdr paths) (fx+ pos (fx* 8 (fx+ n 1))) (not second)))))))
+
+  ;; First error of the results of a parity job, or of that part of a timing job, or nil. out must have the exact size,
+  ;; statuses must be zero, all arms of a kernel must agree bit for bit in four blocks, and the Alien output must equal
+  ;; the golden words if given.
+  (def check-parity ((out str) (paths (list str)) (refs (? in/Refs))) -> (? str)
+    (or (size-error (len out) (parity-size))
+        (setup-error out (works) paths 0 nil)
+        (blocks-error out (setup-size (works) 0) refs 0))))

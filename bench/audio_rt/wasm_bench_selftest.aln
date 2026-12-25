@@ -1,0 +1,268 @@
+;;; bench/audio_rt/wasm_bench_selftest.aln -- Controls for the pure parts of bench_wasm.aln.
+;;; Pure (--caps none). Each control feeds a small input with a known answer or one planted fault, and compares the
+;;; whole result or error text.
+
+(module wasm_bench_selftest
+  (export self-test-error)
+  (import result)
+  (import wasm_bench_input :as in)
+  (import wasm_bench_object :as obj)
+  (import wasm_bench_plan :as plan)
+  (import wasm_bench_report :as rep)
+
+  ;; Error text of a control whose result is not the wanted one, or nil.
+  (def- expect ((label str) (got str) (want str)) -> (? str)
+    (if (equal got want) nil (cat "self-test " label ": got '" got "', want '" want "'")))
+
+  ;; First error in a list, or nil.
+  (def- first-error ((es (list (? str)))) -> (? str)
+    (cond ((null es) nil) ((null (car es)) (first-error (cdr es))) (t (car es))))
+
+  ;; Error text of a failed parse, or "ok".
+  (def- (outcome a) ((r (Result a str))) -> str (match r ((Ok _) "ok") ((Err e) e)))
+
+  ;; ---- Object files ----
+
+  ;; One byte.
+  (def- b ((n i64)) -> str (sub (bytes-u32 n) 0 1))
+
+  ;; Bytes given as a list.
+  (def- bs ((ns (list i64))) -> str (if (null ns) "" (cat (b (car ns)) (bs (cdr ns)))))
+
+  ;; Length-prefixed text.
+  (def- sized ((text str)) -> str (cat (obj/leb (len text)) text))
+
+  ;; Section with a one-byte id.
+  (def- sec ((id i64) (body str)) -> str (cat (b id) (sized body)))
+
+  ;; Custom section.
+  (def- custom ((name str) (body str)) -> str (sec 0 (cat (sized name) body)))
+
+  ;; Magic number and version.
+  (def- magic () -> str (bs (list 0 97 115 109 1 0 0 0)))
+
+  ;; Type and function sections for two functions.
+  (def- types () -> str (cat (sec 1 (bs (list 1 96 0 0))) (sec 3 (bs (list 2 0 0)))))
+
+  ;; Code section of the two functions.
+  (def- code () -> str (sec 10 (bs (list 2 2 0 11 2 0 11))))
+
+  ;; Import section with one import of the given kind.
+  (def- import-of ((from str) (field str) (kind i64)) -> str
+    (sec 2 (cat (b 1) (sized from) (sized field) (bs (list kind 0 1)))))
+
+  ;; Linking section with the given subsections.
+  (def- linking ((body str)) -> str (custom "linking" (cat (b 2) body)))
+
+  ;; Symbol table with count entries.
+  (def- symtab ((count i64) (body str)) -> str (cat (b 8) (sized (cat (b count) body))))
+
+  ;; Every symbol kind: exported f, local g, data, undefined data, table, undefined global and section symbols.
+  (def- symbols () -> str
+    (symtab 7 (cat (bs (list 0 0 0)) (sized "f") (bs (list 0 2 1)) (sized "g") (bs (list 1 0)) (sized "d")
+                   (bs (list 0 0 4)) (bs (list 1 16)) (sized "e") (bs (list 5 0 0)) (sized "t")
+                   (bs (list 2 16 0)) (bs (list 3 0 1)))))
+
+  ;; Result for an object with the given bytes after the magic number: its error, or the bytes added after "ok".
+  (def- object-error ((label str) (body str) (want str)) -> (? str)
+    (expect (cat "object " label) (outcome (obj/with-exports (cat (magic) body))) want))
+
+  ;; A complete object gains exactly one export section, before its code.
+  (def- object-ok () -> (? str)
+    (let* ((mem (import-of "env" "__linear_memory" 2))
+           (whole (cat (magic) (sec 1 (bs (list 1 96 0 0))) mem (sec 3 (bs (list 2 0 0))) (code)
+                       (custom "producers" "x") (linking (symbols))))
+           (want (cat (magic) (sec 1 (bs (list 1 96 0 0))) mem (sec 3 (bs (list 2 0 0)))
+                      (sec 7 (cat (b 1) (sized "f") (bs (list 0 0)))) (code))))
+      (match (obj/with-exports whole)
+        ((Err e) (cat "self-test object: " e))
+        ((Ok got) (if (equal got want) nil "self-test object: wrong module bytes")))))
+
+  ;; Planted faults in object files.
+  (def- object-errors () -> (? str)
+    (first-error
+      (list
+        (object-ok)
+        (expect "object magic" (outcome (obj/with-exports (sub (magic) 0 4)))
+          "C++ wasm32 object has invalid Wasm magic or version")
+        (object-error "reloc" (custom "reloc.CODE" "")
+          "C++ wasm32 comparator object unexpectedly contains reloc.CODE relocations")
+        (object-error "no linking" (types) "C++ wasm32 object missing linking exports")
+        (object-error "two linking" (cat (linking (symbols)) (linking (symbols)))
+          "duplicate linking custom section in C++ wasm32 object")
+        (object-error "version" (custom "linking" (b 1)) "unsupported linking metadata version 1")
+        (object-error "constructors" (linking (bs (list 6 0)))
+          "unexpected WASM_INIT_FUNCS static constructors in C++ wasm32 object")
+        (object-error "two tables" (linking (cat (symbols) (symbols))) "duplicate WASM_SYMBOL_TABLE subsection")
+        (object-error "subsection" (linking (bs (list 5 9))) "truncated linking subsection")
+        (object-error "symbol kind" (linking (symtab 1 (bs (list 9 0)))) "unsupported wasm symbol kind 9")
+        (object-error "garbage" (linking (symtab 0 (b 0))) "trailing garbage bytes in WASM_SYMBOL_TABLE subsection")
+        (object-error "section id" (sec 5 "") "unexpected non-custom Wasm section 5 in C++ object")
+        (object-error "two sections" (cat (types) (types)) "duplicate Wasm section 1 in C++ object")
+        (object-error "import name" (import-of "env" "malloc" 2) "unexpected C++ wasm32 import env.malloc (kind 2)")
+        (object-error "import kind" (import-of "env" "__linear_memory" 0)
+          "unexpected C++ wasm32 import env.__linear_memory (kind 0)")
+        (object-error "truncated" (bs (list 1 5 0)) "truncated section 1 in C++ wasm32 object")
+        (object-error "name" (sec 0 (bs (list 9 65))) "truncated string in C++ wasm32 object")
+        (object-error "leb end" (bs (list 1 128)) "truncated C++ wasm32 object")
+        (object-error "leb range" (bs (list 1 128 128 128 128 16)) "out-of-range 5th byte in ULEB32"))))
+
+  ;; ---- Inputs ----
+
+  ;; Mode in words.
+  (def- mode-text ((args (list str))) -> str
+    (match (in/parse-args args)
+      ((Err e) e)
+      ((Ok mode)
+       (match mode
+         ((in/Help) "help")
+         ((in/SelfTest) "self-test")
+         ((in/Bench r)
+          (string-join (list (in/run-engine r) (in/run-spec r) (str (in/run-iters r)) (str (in/run-warmup r))
+                             (str (in/run-rounds r))) " "))))))
+
+  ;; Command lines, right and wrong.
+  (def- args-errors () -> (? str)
+    (first-error
+      (list
+        (expect "args" (mode-text (list "s.json")) "node s.json 15000 2000 3")
+        (expect "args all" (mode-text (list "s.json" "--engine" "bun" "00100" "0" "20")) "bun s.json 100 0 20")
+        (expect "args help" (mode-text (list "s.json" "-h")) "help")
+        (expect "args self-test" (mode-text (list "--self-test")) "self-test")
+        (expect "args none" (mode-text nil) "missing <spec.json>")
+        (expect "args option" (mode-text (list "--iters" "5")) "unknown option: --iters")
+        (expect "args engine" (mode-text (list "s.json" "--engine")) "--engine needs a value")
+        (expect "args engines" (mode-text (list "--engine" "a" "--engine" "b" "s")) "--engine given twice")
+        (expect "args fifth" (mode-text (list "s" "100" "1" "1" "9")) "unexpected argument: 9")
+        (expect "args word" (mode-text (list "s" "1e3")) "invalid iters: 1e3")
+        (expect "args empty" (mode-text (list "s" "100" "")) "invalid warmup: ")
+        (expect "args low" (mode-text (list "s" "99")) "out-of-range iters: 99 (expected 100..10000000)")
+        (expect "args high" (mode-text (list "s" "100" "0" "18446744073709551617"))
+          "out-of-range rounds: 18446744073709551617 (expected 1..20)"))))
+
+  ;; Spec text with extra members.
+  (def- spec-text ((extra str)) -> str
+    (cat "{\"cpp_wasm_obj\":\"c\",\"w1_u\":\"1\",\"w1_s\":\"2\",\"w2_u\":\"3\",\"w2_s\":\"4\",\"w3_u\":\"5\","
+         "\"w3_s\":\"6\",\"w6_u\":\"7\"" extra "}"))
+
+  ;; Spec in words.
+  (def- spec-words ((extra str)) -> str
+    (match (in/parse-spec (spec-text extra))
+      ((Err e) e)
+      ((Ok s) (cat (in/spec-object s) " " (or (in/spec-refs s) "-") " " (string-join (in/spec-modules s) "")))))
+
+  ;; Outcome of a reference line with gap instead of a space in the middle. w64 holds 64 words, each after a space.
+  (def- gap-outcome ((w64 str) (gap str)) -> str
+    (outcome (in/parse-refs (cat "W1_L_0" w64 gap (sub w64 1 (len w64))))))
+
+  ;; Specs, engine versions and reference lines, right and wrong.
+  (def- file-errors () -> (? str)
+    (let* ((word " 0000000a") (w8 (cat word word word word word word word word))
+           (w64 (cat w8 w8 w8 w8 w8 w8 w8 w8)) (line (cat "W1_L_0" w64 w64)))
+      (first-error
+        (list
+          (expect "spec" (spec-words ",\"w6_s\":\"8\",\"refs_path\":\"r\"") "c r 12345678")
+          (expect "spec no refs" (spec-words ",\"w6_s\":\"8\",\"refs_path\":null") "c - 12345678")
+          (expect "spec missing" (spec-words "") "spec: w6_s must be a non-empty string")
+          (expect "spec type" (spec-words ",\"w6_s\":8") "spec: w6_s must be a non-empty string")
+          (expect "spec refs" (spec-words ",\"w6_s\":\"8\",\"refs_path\":1") "spec: refs_path must be a string or null")
+          (expect "spec key" (spec-words ",\"w6_s\":\"8\",\"ref_path\":\"r\"") "spec: unknown key ref_path")
+          (expect "spec array" (outcome (in/parse-spec "[]")) "spec: expected a JSON object")
+          (if (equal (outcome (in/parse-spec (spec-text ",\"w6_s\":\"8\",\"w6_s\":\"9\""))) "ok")
+            "self-test spec: duplicate key accepted"
+            nil)
+          (expect "node" (result-unwrap-or (in/parse-versions "{\"node\":\"24.1.0\",\"v8\":\"1\"}") "") "node-v24.1.0")
+          (expect "bun" (result-unwrap-or (in/parse-versions "{\"node\":\"24.1.0\",\"bun\":\"1.3.1\"}") "") "bun-1.3.1")
+          (expect "engine" (outcome (in/parse-versions "{\"deno\":\"2\"}")) "engine versions: neither bun nor node")
+          (expect "refs" (outcome (in/parse-refs (cat line "\r\n"))) "ok")
+          (expect "refs no final newline" (outcome (in/parse-refs line)) "ok")
+          (expect "refs tabs" (outcome (in/parse-refs (cat " \tW1_L_0\t " w64 "\t" w64 " \r\n"))) "ok")
+          (expect "refs blank ends" (outcome (in/parse-refs (cat "\n \t\r\n" line "\n\r\n\n"))) "ok")
+          (expect "refs blank middle" (outcome (in/parse-refs (cat line "\n\nW1_R_0" w64 w64)))
+            "malformed ref line for ")
+          (expect "refs empty" (outcome (in/parse-refs "\n")) "malformed ref line for ")
+          (expect "refs NUL" (gap-outcome w64 (b 0))
+            "malformed ref line for W1_L_0")
+          (expect "refs return" (gap-outcome w64 (bs (list 13))) "ok")
+          (expect "refs vertical tab" (gap-outcome w64 (bs (list 11))) "ok")
+          (expect "refs form feed" (gap-outcome w64 (bs (list 12))) "ok")
+          (expect "refs no-break space" (gap-outcome w64 (bs (list 194 160))) "ok")
+          (expect "refs byte order mark" (outcome (in/parse-refs (cat (bs (list 239 187 191)) line "\n"))) "ok")
+          (expect "refs zero-width space" (gap-outcome w64 (bs (list 226 128 139))) "malformed ref line for W1_L_0")
+          (expect "refs cut no-break space" (gap-outcome w64 (bs (list 194))) "malformed ref line for W1_L_0")
+          (expect "refs blank middle of spaces"
+            (outcome (in/parse-refs (cat line "\n" (bs (list 11 12 194 160)) "\n" line))) "malformed ref line for ")
+          (expect "refs twice" (outcome (in/parse-refs (cat line "\n" line "\n"))) "duplicate ref line for W1_L_0")
+          (expect "refs short" (outcome (in/parse-refs "W1_L_0 00000000\n")) "malformed ref line for W1_L_0")
+          (expect "refs hex" (outcome (in/parse-refs (cat "W1_L_0" w64 (sub w64 0 (fx- (len w64) 1)) "g")))
+            "invalid hex word '0000000g' in ref line W1_L_0")))))
+
+  ;; ---- Statistics ----
+
+  ;; Little-endian doubles.
+  (def- doubles ((xs (list f64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (doubles (cdr xs) (strbuf-push-f64! sb (car xs)))))
+
+  ;; Median, p99 and maximum of elapsed milliseconds in batches of 10 calls.
+  (def- summary-text ((xs (list f64))) -> str
+    (match (rep/summarize (doubles xs (strbuf-new 64)) 0 (len xs) 10)
+      ((Err e) e)
+      ((Ok m) (string-join (list (rep/fixed (rep/summary-median m) 4) (rep/fixed (rep/summary-p99 m) 4)
+                                 (rep/fixed (rep/summary-max m) 4)) " "))))
+
+  ;; Number text and order statistics. The values of 1.00005 and 0.00015 lie just off the tie they look like.
+  (def- number-errors () -> (? str)
+    (first-error
+      (list
+        (expect "fixed" (rep/fixed 21.386 4) "21.386")
+        (expect "fixed whole" (rep/fixed 41.0 1) "41")
+        (expect "fixed tie" (rep/fixed 0.25 1) "0.3")
+        (expect "fixed below tie" (rep/fixed 1.005 2) "1")
+        (expect "fixed small" (rep/fixed 0.00004 4) "0")
+        (expect "fixed zero" (rep/fixed -0.0 4) "0")
+        (expect "fixed large" (rep/fixed 1.5e21 1) "1.5e+21")
+        (expect "fixed infinite" (rep/fixed (f64/ 1.0 0.0) 1) "null")
+        (expect "summary one" (summary-text (list 0.5)) "50 50 50")
+        (expect "summary even" (summary-text (list 0.4 0.1 0.3 0.2)) "30 30 40")
+        (expect "summary odd" (summary-text (list 0.5 0.0 0.25 0.125 1.0)) "25 50 100")
+        (expect "summary negative" (summary-text (list 0.1 -0.1)) "engine reported a negative or non-finite time")
+        (expect "summary NaN" (summary-text (list 0.1 (f64/ 0.0 0.0)))
+          "engine reported a negative or non-finite time")
+        (expect "summary infinite" (summary-text (list (f64/ 1.0 0.0) 0.1))
+          "engine reported a negative or non-finite time")
+        (expect "summary overflow" (summary-text (list 0.1 1.7976931348623157e308 0.1))
+          "engine reported a time that overflows in microseconds")
+        (expect "summary large" (summary-text (list 1.0e305)) "1e+307 1e+307 1e+307")
+        (expect "summary high bits" (summary-text (list 0.3 5.0e-324 -0.0 0.30000000000000004 0.1 0.3)) "30 30 30")
+        (expect "summary p99" (summary-text (append (list 0.9 0.8) (repeated 0.1 99 nil))) "10 80 90"))))
+
+  ;; n copies of x before tail.
+  (def- repeated ((x f64) (n i64) (tail (list f64))) -> (list f64)
+    (if (fx= n 0) tail (repeated x (fx- n 1) (cons x tail))))
+
+  ;; n zero bytes.
+  (def- zero-bytes ((n i64) (sb !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str sb) (zero-bytes (fx- n 1) (strbuf-push-byte! sb 0))))
+
+  ;; Error of a parity result that holds offset as the first channel offset, extra bytes and zeros elsewhere, or "".
+  (def- parity-error ((offset f64) (extra i64)) -> str
+    (let ((zeros (zero-bytes (fx+ (plan/parity-size) extra) (strbuf-new 65536))))
+      (or (plan/check-parity (cat (sub zeros 0 8) (doubles (list offset) (strbuf-new 8)) (sub zeros 16 (len zeros)))
+                             (list "a" "b" "c" "d" "e" "f" "g" "h") nil)
+          "")))
+
+  ;; The parity result has one exact size, and channel offsets are whole multiples of 4.
+  (def- plan-errors () -> (? str)
+    (first-error
+      (list
+        (expect "parity size" (parity-error 0.0 0) "")
+        (expect "parity short" (parity-error 0.0 -1) "engine returned too little data")
+        (expect "parity long" (parity-error 0.0 1) "engine returned too much data")
+        (expect "offset" (parity-error 4.0 0) "")
+        (expect "offset fraction" (parity-error 4.5 0) "misaligned channel offset in a")
+        (expect "offset odd" (parity-error 6.0 0) "misaligned channel offset in a")
+        (expect "offset range" (parity-error 4294967296.0 0) "misaligned channel offset in a"))))
+
+  ;; First failed control, or nil.
+  (def self-test-error () -> (? str)
+    (first-error (list (object-errors) (args-errors) (file-errors) (number-errors) (plan-errors)))))

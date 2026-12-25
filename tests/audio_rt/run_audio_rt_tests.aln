@@ -38,7 +38,7 @@
 ;; Effectful suites (toolchain audits, differential oracles, web worklet gate, bench parity, and Linux RT harness).
 (def- effect-suites () -> (list str)
   (list "c11_oracle_test.aln" "linux_rt_test.aln" "wasm_oracle_test.aln" "web_worklet_test.aln"
-        "bench_parity_test.aln" "a64_enc_clang_test.aln" "a64_oracle_test.aln" "a64_c11_audit_test.aln"
+        "bench_parity_test.aln" "bench_wasm_runner_test.aln" "a64_enc_clang_test.aln" "a64_oracle_test.aln" "a64_c11_audit_test.aln"
         "native_shim_test.aln" "native_leaf_s_test.aln" "platform_cert_test.aln" "spectral_oracle_test.aln" "vad_parity_test.aln"
         "ns_parity_test.aln" "voice2_parity_test.aln" "duplex_shim_test.aln" "fuzz_ir_test.aln"
         "spatial_studio_test.aln" "x64_oracle_test.aln" "rnn_vad_parity_test.aln" "studio_test.aln" "cross_pillar_test.aln"
@@ -46,7 +46,8 @@
 
 ;; Heavy toolchain / million-quantum / upstream-comparator parity suites skipped only under `--fast`.
 (def- heavy-suites () -> (list str)
-  (list "web_worklet_test.aln" "bench_parity_test.aln" "a64_oracle_test.aln" "x64_oracle_test.aln"
+  (list "web_worklet_test.aln" "bench_parity_test.aln" "bench_wasm_runner_test.aln" "a64_oracle_test.aln"
+        "x64_oracle_test.aln"
         "vad_parity_test.aln" "ns_parity_test.aln" "voice2_parity_test.aln" "rnn_vad_parity_test.aln"
         "rnnoise_parity_test.aln" "fuzz_ir_test.aln"))
 
@@ -86,7 +87,7 @@
 
 ;; Effectful suites invoked via `build/alien-run` (`xa-cli-main` exit code) instead of `--run main`.
 (def- cli-suites () -> (list str)
-  (list "native_leaf_s_test.aln"))
+  (list "native_leaf_s_test.aln" "bench_wasm_runner_test.aln"))
 
 ;; Build one suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made.
 (def- make-job ((root str) (tmp str) (path-env str) (home str) (idx i64) (name str)) -> (? art-job) (!fs !fs-ro)

@@ -183,11 +183,26 @@ Measured on an **Apple M4 Pro (Virtual)** macOS 27.0 arm64 VM (Apple clang 21.0.
 # Full Linux/Wasm benchmark run (prints JSON to stdout; add --write to refresh results.json):
 ./bench/audio_rt/run_bench.aln --iters 15000 --warmup 2000 --rounds 3
 
+# Wasm benchmark alone, on the spec file of a run_bench.aln run (see "Wasm benchmark" below):
+./build/alien-run --lib-dir lib bench/audio_rt/bench_wasm.aln --engine bun spec.json 15000 2000 3
+
 # Fetch pinned JUCE 8.0.6 (SHA-256 verified, never committed) and build the product comparator:
 JUCE_SRC=$(./bench/audio_rt/fetch_juce.aln /tmp/adsp_juce_cache)
 cmake -S bench/audio_rt -B /tmp/adsp_juce_build -DJUCE_DIR="$JUCE_SRC"
 # (copy or point CMakeLists.juce.txt as CMakeLists.txt in a scratch build dir)
 ```
+
+## Wasm benchmark
+
+`bench_wasm.aln [--engine node|bun|PATH] <spec.json> [iters] [warmup] [rounds]` prints one JSON report.
+
+- **Spec file:** a JSON object with the paths `cpp_wasm_obj`, `w1_u`, `w1_s`, `w2_u`, `w2_s`, `w3_u`, `w3_s`, `w6_u` and `w6_s`, and optionally `refs_path`. Unknown and duplicate keys are errors. Every path must name a regular file, not a symbolic link.
+- **Two engine processes:** the first only runs four blocks of 128 frames per kernel. All arms and the golden outputs must agree bit for bit before the second one starts. The second repeats those blocks, so that every kernel is in the same state, and then times the arms. It returns the blocks' output along with the times, and Alien checks that output too, after the process has ended and before it reports any time.
+- **Memory:** the times take 8 bytes per batch and arm, 350 MB at the largest counts. Alien reads one arm at a time, at most 25 MB, and finds median, p99 and maximum in linear time.
+- **Exit status:** 0 on success, 1 on a failed check, 2 on a bad command line.
+- **`--self-test`:** runs the controls of the pure modules, which also run before every benchmark.
+
+`tests/audio_rt/bench_wasm_runner_test.aln` compares the report with an independent JavaScript calculation under a fixed clock, plants faults in every input and in the engine's results, and runs the largest counts (`10000000` iterations in 20 rounds) on kernels that do nothing.
 
 ## Subdirectories
 
@@ -197,7 +212,10 @@ cmake -S bench/audio_rt -B /tmp/adsp_juce_build -DJUCE_DIR="$JUCE_SRC"
 
 - `cpp_matched.cc` -- matched-algorithm C++17 scalar & SIMD (`<immintrin.h>`, `<arm_neon.h>`, `<wasm_simd128.h>`) comparators for W1, W2, W3, and W6.
 - `bench_native.c` -- native parity verifier (`audio_rt.sched` 512-frame refs + C++ arms) and interleaved benchmark runner (`-DADSP_ALIEN_ARM_NAME=...` supports both `alien_c11` and `alien_a64_neon`).
-- `bench_wasm.mjs` -- fail-closed zero-relocation LLVM wasm32 `.o` exporter, parity verifier (`audio_rt.sched` 512-frame refs + C++ arms), and V8/JSC interleaved benchmark runner.
+- `bench_wasm.aln` -- wasm32 parity check (`audio_rt.sched` 512-frame refs + C++ arms) and interleaved V8/JSC benchmark. `run_bench.aln` runs the same code. See [Wasm benchmark](#wasm-benchmark).
+- `wasm_bench_input.aln`, `wasm_bench_object.aln`, `wasm_bench_plan.aln`, `wasm_bench_report.aln`, `wasm_bench_selftest.aln` -- its pure (`--caps none`) parts: command line and input files, export section for the relocation-free LLVM wasm32 `.o`, engine jobs and bit-exact checks, statistics and JSON report, and controls.
+- `wasm_bench_run.aln` -- its effects: private directory, engine processes and time limits.
+- `bench_wasm.mjs` -- its only JavaScript. Runs one job on V8 or JavaScriptCore and writes raw bytes.
 - `bench_juce.cc` -- JUCE 8.0.6 product-cohort comparator (`IIR::Filter`, `StateVariableTPTFilter`, `ADSR`, `Reverb`, `Compressor`, `Limiter`).
 - `CMakeLists.juce.txt` -- headless direct-module CMake build for `bench_juce.cc` (no `juceaide`/X11/freetype).
 - `fetch_juce.aln` -- pinned SHA-256 fetcher for JUCE 8.0.6 (never committed to the repo).

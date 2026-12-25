@@ -1,0 +1,69 @@
+#!/usr/bin/env alien-run
+;;; bench/audio_rt/bench_wasm.aln -- wasm32 parity check and benchmark of the audio_rt kernels on V8 or JavaScriptCore.
+;;;
+;;; Usage: build/alien-run --lib-dir lib bench/audio_rt/bench_wasm.aln [--engine node|bun|PATH] <spec.json>
+;;;          [iters] [warmup] [rounds] | --self-test | --help
+;;;
+;;; Compares Alien's direct wasm32 SIMD128 modules (unshared and shared memory) with clang's scalar and SIMD128 C++
+;;; on W1 (biquad8), W2 (svf16), W3 (synth64) and W6 (comp_lim) (design sections 10.2, 10.3 and 10.5). All arms and
+;;; the golden outputs of audio_rt.sched must agree bit for bit over 512 frames before anything is timed. Then the
+;;; arms run interleaved, and a JSON report goes to stdout. run_bench.aln writes the spec file and calls the same code.
+;;;
+;;; A compiled copy finds the checkout from the working directory or from its own location. Only bench_wasm.mjs is
+;;; JavaScript. It runs WebAssembly and returns raw bytes.
+
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import wasm_bench_input :as in)
+(import wasm_bench_run :as wr)
+(import wasm_bench_selftest :as st)
+
+;; Bridge in the checkout.
+(def- bridge-file () -> str "bench/audio_rt/bench_wasm.mjs")
+
+;; Nearest directory at or above dir that holds this benchmark, or nil.
+(def- climb ((dir str)) -> (? str) !fs-ro
+  (cond
+    ((and (sh/file-p (sh/path-join dir "bench/audio_rt/bench_wasm.aln")) (sh/file-p (sh/path-join dir (bridge-file))))
+     dir)
+    ((equal (sh/dirname dir) dir) nil)
+    (t (climb (sh/dirname dir)))))
+
+;; Checkout that holds file, with symbolic links resolved, or nil.
+(def- checkout-of ((file str)) -> (? str) (!fs-ro !exec)
+  (let ((real (sh/realpath-existing file))) (if (null real) nil (climb (sh/dirname real)))))
+
+;; Checkout that holds this program's file, or nil.
+(def- checkout-of-self () -> (? str) !fs-ro
+  (let ((exe (sys-readlink "/proc/self/exe"))) (if (null exe) nil (climb (sh/dirname exe)))))
+
+;; Checkout of the script that alien-run started, else the one around the working directory, else the one around this
+;; program. A script path left in the environment by another program is ignored.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let* ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") ""))
+         (dir (sh/cwd))
+         (root (or (if (equal (sh/basename script) "bench_wasm.aln") (checkout-of script) nil)
+                   (if (null dir) nil (climb dir))
+                   (checkout-of-self))))
+    (if (null root) (error "no Alien checkout around the working directory or this program") root)))
+
+;; Run the requested mode after the controls of the pure modules.
+(def- dispatch ((mode in/Mode)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((failed (st/self-test-error)))
+    (if (not (null failed)) (error failed))
+    (match mode
+      ((in/Help) (print (in/usage)))
+      ((in/SelfTest) (print "[PASS] bench_wasm self-test"))
+      ((in/Bench run)
+       (print (wr/bench (wr/find-engine (in/run-engine run)) (sh/path-join (repo-root) (bridge-file)) run))))
+    0))
+
+;; Exit status 0 on success, 1 on any failed check and 2 on a bad command line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (in/parse-args (cdr (sys-argv)))
+    ((res/Err e) (progn (print-err (cat "bench_wasm: " e "\n" (in/usage))) 2))
+    ((res/Ok mode)
+     (match (rio/try-result (lambda () -> i64 (dispatch mode)))
+       ((res/Ok status) status)
+       ((res/Err e) (progn (print-err (cat "[FAIL] bench_wasm: " e)) 1))))))
