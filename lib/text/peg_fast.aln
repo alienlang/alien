@@ -1645,16 +1645,12 @@
 
   ;; Copies count PegNode references from src[soff..] into dst[doff..].
   (def- copy-node-slice ((dst (!vec syn/PegNode)) (doff i64) (src (&vec syn/PegNode)) (soff i64) (cnt i64)) -> (!vec syn/PegNode)
-    (if (fx<= cnt 0) dst
-      (copy-node-slice (vec-set dst doff (vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- cnt 1))))
-
+    (if (fx<= cnt 0) dst (copy-node-slice (vec-set dst doff (vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- cnt 1))))
   ;; Cold kpool growth + write helper keeping kput! inline path tiny.
   (def- kput-grow ((kp (!vec syn/PegNode)) (idx i64) (nd syn/PegNode) (emp (vec syn/PegNode))) -> (!vec syn/PegNode)
-    (let* ((cur (vec-len kp))
-           (nc (syn/max-i64 (if (fx> cur 0) (fxshl cur 1) 256) (fx+ idx 1)))
+    (let* ((cur (vec-len kp)) (nc (syn/max-i64 (if (fx> cur 0) (fxshl cur 1) 256) (fx+ idx 1)))
            ((np (!vec syn/PegNode)) (copy-node-slice (vec-make nc (syn/make-pegnode "" 0 0 "" emp)) 0 kp 0 (syn/min-i64 idx cur))))
       (vec-set np idx nd)))
-
   ;; Extracts children kpool[kbase..kbase+nkids) for nkids >= 3 into a fresh immutable child vector (inline up to 8 kids).
   (def- take-kids-3p ((kp (&vec syn/PegNode)) (kbase i64) (nkids i64)) -> (vec syn/PegNode)
     (case nkids
@@ -1665,17 +1661,13 @@
       (7 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3)) (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5)) (vec-ref kp (fx+ kbase 6))))
       (8 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3)) (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5)) (vec-ref kp (fx+ kbase 6)) (vec-ref kp (fx+ kbase 7))))
       (else (vec-sub kp kbase (fx+ kbase nkids)))))
-
   ;; Inline kpool write macro avoiding helper call overhead on every AST node.
-  (defmacro kput! (kp idx nd emp)
-    `(let ((kp-i ,idx) (kp-n ,nd)) (if (fx< kp-i (vec-len ,kp)) (vec-set ,kp kp-i kp-n) (kput-grow ,kp kp-i kp-n ,emp))))
-
+  (defmacro kput! (kp idx nd emp) `(let ((kp-i ,idx) (kp-n ,nd)) (if (fx< kp-i (vec-len ,kp)) (vec-set ,kp kp-i kp-n) (kput-grow ,kp kp-i kp-n ,emp))))
   ;; Inline child-vector extraction macro specializing the dominant 0, 1, and 2 child cases.
   (defmacro take-kids! (kp kbase nkids emp)
     `(let ((tk-b ,kbase) (tk-n ,nkids))
        (cond ((fx= tk-n 0) ,emp) ((fx= tk-n 2) (vec (vec-ref ,kp tk-b) (vec-ref ,kp (fx+ tk-b 1))))
              ((fx= tk-n 1) (vec (vec-ref ,kp tk-b))) (t (take-kids-3p ,kp tk-b tk-n)))))
-
   ;; Direct-mapped 4096-entry write-once 16B-aligned AoS intern table probe (k0 at 2*h, w1 at 2*h+1; 1 cache line & 1 4K page!).
   (def- intern-probe-slow ((inp str) (a i64) (span i64) (sck !i64-vec) (sc (&vec str))) -> !i64-vec
     (let ((n (string-length inp)))
@@ -1699,22 +1691,17 @@
                        (or (fx<= span 21) (string-eq-at inp a (vec-ref sc h)))) (i64-vec-set sck 12288 h))
                  ((fx= cur 0) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set sck h2 k0) (fx+ h2 1) w1) (fx+ 8192 h) w2) 12288 (fx- -11 h)))
                  (t (i64-vec-set sck 12288 -2))))))))
-
   ;; Computes maximum child subtree height across hpool[i..end) for exact max-ast-depth enforcement under LR wraps.
   (def- max-hpool-loop ((hp &i32-vec) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end) acc (let ((h (i32-vec-ref hp i))) (max-hpool-loop hp (fx+ i 1) end (if (fx> h acc) h acc)))))
-
   ;; Inline subtree-height pool write macro growing hp dynamically alongside kpool.
-  (defmacro hput! (hp idx val)
-    `(let ((hp-i ,idx) (hp-v ,val)) (if (fx< hp-i (i32-vec-len ,hp)) (i32-vec-set ,hp hp-i hp-v) (i32-vec-set (fgrow-i32 ,hp hp-i (fx+ hp-i 1) 16777215) hp-i hp-v))))
-
+  (defmacro hput! (hp idx val) `(let ((hp-i ,idx) (hp-v ,val)) (if (fx< hp-i (i32-vec-len ,hp)) (i32-vec-set ,hp hp-i hp-v) (i32-vec-set (fgrow-i32 ,hp hp-i (fx+ hp-i 1) 16777215) hp-i hp-v))))
   ;; Inline child max-height extraction specializing dominant 0, 1, and 2 child cases.
   (defmacro max-kid-h! (hp kbase nkids)
     `(let ((mh-b ,kbase) (mh-n ,nkids))
        (cond ((fx<= mh-n 0) 0) ((fx= mh-n 1) (i32-vec-ref ,hp mh-b))
              ((fx= mh-n 2) (let ((mh-0 (i32-vec-ref ,hp mh-b)) (mh-1 (i32-vec-ref ,hp (fx+ mh-b 1)))) (if (fx> mh-0 mh-1) mh-0 mh-1)))
              (t (max-hpool-loop ,hp mh-b (fx+ mh-b mh-n) 0)))))
-
   ;; Fast 16B-aligned AoS write-once leaf-string lookup for span in 8..21 (skips span<=7 checks already done by intern-hit-in-fb!).
   (def- intern-hit-long ((inp str) (n i64) (a i64) (span i64) (sck &i64-vec)) -> i64
     (cond
@@ -1725,15 +1712,32 @@
                      (or (fx<= span 14) (fx= (i64-vec-ref sck (fx+ 8192 h)) (fxor (bytes-u56-at inp (fx+ a 7)) (fxshl (fx- span 14) 56))))) h)
                ((fx= c 0) -3) (t -2))))
       ((fx<= span 0) -1) (t (if (or (fx> span 24) (fx> (fx+ a 7) n)) -2 -3))))
-
-  ;; Non-acyclic 1-copy wrapper around intern-hit-long keeping span>=8 code out of build-leaf-lr's L1i!
-  (def- intern-hit-cold ((inp str) (n i64) (a i64) (span i64) (sck &i64-vec)) -> i64 (if (fx< n 0) (intern-hit-cold inp n a span sck) (intern-hit-long inp n a span sck)))
-
+  ;; Direct-mapped 4096-entry write-once 32-bit key intern probe for build-leaf-lr (16 KiB L1D i32-vec, 0 imul $8/jo!).
+  (def- intern-probe32-slow ((inp str) (a i64) (span i64) (sck !i32-vec)) -> !i32-vec
+    (let ((n (string-length inp)))
+      (cond
+        ((fx<= span 0) (i32-vec-set sck 4096 -1))
+        ((or (fx> span 4) (fx> (fx+ a 4) n)) (i32-vec-set sck 4096 -2))
+        (t (let ((w (bytes-u32-at inp a)))
+             (if (and (fx= span 4) (fx>= w 2147483648)) (i32-vec-set sck 4096 -2)
+               (let* ((k (fxor (fxand w (fx- (fxshl 1 (fxshl span 3)) 1)) (if (fx= span 4) -2147483648 (fxshl span 24))))
+                      (h (fxand (fxshr (fx* k 2654435761) 20) 4095)) (cur (i32-vec-ref sck h)))
+                 (cond ((fx= cur k) (i32-vec-set sck 4096 h)) ((fx= cur 0) (i32-vec-set (i32-vec-set sck h k) 4096 (fx- -11 h))) (t (i32-vec-set sck 4096 -2))))))))))
+  ;; Inline zero-call fast 16 KiB L1D-resident i32-vec intern lookup for 1..4B leaves in build-leaf-lr (0 imul $8/jo!).
+  (defmacro intern-hit32! (inp n a span sck)
+    `(let ((ih-a ,a) (ih-s ,span))
+       (cond
+         ((and (fx> ih-s 0) (fx<= ih-s 4) (fx<= (fx+ ih-a 4) ,n))
+          (let ((ih-w (bytes-u32-at ,inp ih-a)))
+            (if (and (fx= ih-s 4) (fx>= ih-w 2147483648)) -2
+              (let* ((ih-k (fxor (fxand ih-w (fx- (fxshl 1 (fxshl ih-s 3)) 1)) (if (fx= ih-s 4) -2147483648 (fxshl ih-s 24))))
+                     (ih-h (fxand (fxshr (fx* ih-k 2654435761) 20) 4095)) (ih-c (i32-vec-ref ,sck ih-h)))
+                (cond ((fx= ih-c ih-k) ih-h) ((fx= ih-c 0) -3) (t -2))))))
+         ((fx<= ih-s 0) -1) (t -2))))
   ;; Shared open-frame push helper keeping build-leaf-nolr and build-leaf-lr compact.
   (def- push-fstk! ((fstk !i32-vec) (fsp i64) (cid i64) (a i64) (kdep i64)) -> !i32-vec
     (let (((f1 !i32-vec) (if (fx> (fx+ fsp 4) (i32-vec-len fstk)) (fgrow-i32 fstk fsp (fx+ fsp 4) 2097152) fstk)))
       (i32-vec-set (i32-vec-set (i32-vec-set f1 fsp cid) (fx+ fsp 1) a) (fx+ fsp 2) kdep)))
-
   ;; Inline zero-call fast 16B-aligned AoS intern lookup for span in 1..7; falls back to fb.
   (defmacro intern-hit-in-fb! (inp n a span sck fb)
     `(let ((ih-a ,a) (ih-s ,span))
@@ -1741,19 +1745,15 @@
          (let* ((ih-k (fxor (fxand (bytes-u56-at ,inp ih-a) (fx- (fxshl 1 (fxshl ih-s 3)) 1)) (fxshl ih-s 56)))
                 (ih-h (fxand (fxshr (fx* ih-k 704602925438635313) 48) 4095)) (ih-c (i64-vec-ref ,sck (fxshl ih-h 1))))
            (cond ((fx= ih-c ih-k) ih-h) ((fx= ih-c 0) -3) (t -2))) (,fb ,inp ,n ih-a ih-s ,sck))))
-
   ;; Fast leaf text lookup returning a resolved string for a fast-path hit/empty/occupied-miss (h >= -2).
   (defmacro leaf-txt-fast! (inp a sp h sc) `(cond ((fx>= ,h 0) (vec-ref ,sc ,h)) ((fx= ,h -1) "") (t (sub ,inp ,a (fx+ ,a ,sp)))))
-
   ;; Inline leaf node constructor for intern-hit results (h >= -2) eliminating 200k+ out-of-line mk-fleaf calls in 3/4-leaf arrays.
   (defmacro mk-fleaf! (cnames inp ev h sc emp)
     `(let* ((mf-e ,ev) (mf-a (fxand mf-e 134217727)) (mf-s (fxand (fxshr mf-e 27) 65535)))
        (syn/make-pegnode (vec-ref ,cnames (fxshr mf-e 43)) mf-a (fx+ mf-a mf-s) (leaf-txt-fast! ,inp mf-a mf-s ,h ,sc) ,emp)))
-
   ;; Shared EV_CLOSE node materializer keeping build-leaf-nolr & build-leaf-lr compact.
   (def- mk-close-nd ((cnames (vec str)) (emp (vec syn/PegNode)) (inp str) (kpool (&vec syn/PegNode)) (rid i64) (fstart i64) (a i64) (kbase i64) (nkids i64)) -> syn/PegNode
     (syn/make-pegnode (vec-ref cnames rid) fstart a (if (and (fx= nkids 0) (fx> a fstart)) (sub inp fstart a) "") (take-kids! kpool kbase nkids emp)))
-
   ;; Cold non-acyclic EV_PAIR2 node constructor for hybrid has-lr grammars keeping build-leaf-lr compact & SROA-eligible.
   (def- mk-lr-pair2 ((cnames (vec str)) (emp (vec syn/PegNode)) (inp str) (ev i64) (w1 i64)) -> syn/PegNode
     (if (fx< ev -1) (mk-lr-pair2 cnames emp inp ev w1)
@@ -1855,26 +1855,18 @@
                  (build-leaf-nolr (kput! kpool kbase nd emp) cnames emp cap inp cd nx (fxor (fx+ kbase 1) (fxshl nfsp 24)) fstk sck sc (fx- dn 67108864)))))
             (t (r/Err "")))))))
 
-  ;; Specialized LR AST builder (single-load 2x EV_WRAP2 lookahead, non-acyclic span>=8 fallback, zero hot-path rt_b_i64_vec_ref).
+  ;; Specialized LR AST builder (single-load 2x EV_WRAP2 lookahead, 16 KiB L1D i32-vec interning, zero hot-path imul $8/jo).
   (def- build-leaf-lr ((kpool (!vec syn/PegNode)) (cnames (vec str)) (emp (vec syn/PegNode)) (cap i64-vec)
                        (inp str) (cd i64) (idx i64) (fk i64) (fstk !i32-vec)
-                       (hpool !i32-vec) (sck !i64-vec) (sc (!vec str)) (dn i64)) -> (r/Result (tuple (vec syn/PegNode) i64 i64) str)
-    (let ((clen (fxand cd 268435455))
-          (max-d (fxshr cd 28))
-          (kdep (fxand fk 16777215))
-          (fsp (fxshr fk 24))
-          (inplen (string-length inp)))
-      (if (fx>= idx clen)
-        (r/Ok (vec (take-kids! kpool 0 kdep emp) (fxand dn 67108863) 0))
-        (let* ((ev (i64-vec-ref cap idx))
-               (tag (fxshr ev 57))
-               (nx (fx+ idx 1))
-               (open-d (fxshr dn 26)))
+                       (hpool !i32-vec) (sck !i32-vec) (sc (!vec str)) (dn i64)) -> (r/Result (tuple (vec syn/PegNode) i64 i64) str)
+    (let ((clen (fxand cd 268435455)) (max-d (fxshr cd 28)) (kdep (fxand fk 16777215)) (fsp (fxshr fk 24)) (inplen (string-length inp)))
+      (if (fx>= idx clen) (r/Ok (vec (take-kids! kpool 0 kdep emp) (fxand dn 67108863) 0))
+        (let* ((ev (i64-vec-ref cap idx)) (tag (fxshr ev 57)) (nx (fx+ idx 1)) (open-d (fxshr dn 26)))
           (cond
             ((fx= tag 0)
              (if (fx>= open-d max-d) (r/Err "limit: max-ast-depth exceeded")
                (let* ((a (fxand ev 134217727)) (span (fxand (fxshr ev 27) 65535))
-                      (rnm (vec-ref cnames (fxshr ev 43))) (h0 (intern-hit-in-fb! inp inplen a span sck intern-hit-cold)))
+                      (rnm (vec-ref cnames (fxshr ev 43))) (h0 (intern-hit32! inp inplen a span sck)))
                  (if (fx>= h0 -2)
                    (let ((nd (syn/make-pegnode rnm a (fx+ a span) (leaf-txt-fast! inp a span h0 sc) emp)))
                      (if (fx< nx clen)
@@ -1898,7 +1890,7 @@
                             (let ((w2 (i64-vec-ref cap (fx+ idx 2))))
                               (if (not (fx= (fxshr w2 57) 3))
                                 (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1))
-                                (let* ((a1 (fxand wev 134217727)) (sp1 (fxand (fxshr wev 27) 65535)) (h1 (intern-hit-in-fb! inp inplen a1 sp1 sck intern-hit-cold)))
+                                (let* ((a1 (fxand wev 134217727)) (sp1 (fxand (fxshr wev 27) 65535)) (h1 (intern-hit32! inp inplen a1 sp1 sck)))
                                   (if (fx< h1 -2)
                                     (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1))
                                     (let* ((nd1 (syn/make-pegnode (vec-ref cnames (fxshr wev 43)) a1 (fx+ a1 sp1) (leaf-txt-fast! inp a1 sp1 h1 sc) emp))
@@ -1915,8 +1907,8 @@
                                         (build-leaf-lr (kput! kpool kdep wnd emp) cnames emp cap inp cd (fx+ idx 3) (fx+ fk 1) fstk (hput! hpool kdep 2) sck sc (fx+ dn 3)))))))))
                            (t (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1)))))
                        (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1))))
-                   (let* (((sck1 !i64-vec) (intern-probe-slow inp a span sck sc))
-                          (pr (i64-vec-ref sck1 12288)) (txt (leaf-txt-fast! inp a span pr sc))
+                   (let* (((sck1 !i32-vec) (intern-probe32-slow inp a span sck))
+                          (pr (i32-vec-ref sck1 4096)) (txt (leaf-txt-fast! inp a span pr sc))
                           ((sc2 (!vec str)) (if (fx< pr -10) (vec-set sc (fx- -11 pr) txt) sc)))
                      (build-leaf-lr (kput! kpool kdep (syn/make-pegnode rnm a (fx+ a span) txt emp) emp)
                        cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck1 sc2 (fx+ dn 1)))))))
@@ -1933,23 +1925,20 @@
                        (build-leaf-lr (vec-set kpool k1 wnd) cnames emp cap inp cd (if is-w (fx+ idx 2) nx) (fx- fk 1)
                          fstk (i32-vec-set hpool k1 nh) sck sc (fx+ dn 1))))))))
             ((fx= tag 1)
-             (let ((a (fxand ev 134217727))
-                   (cid (fxand (fxshr ev 27) 1073741823)))
+             (let ((a (fxand ev 134217727)) (cid (fxand (fxshr ev 27) 1073741823)))
                (cond
                  ((and (fx<= (fx+ idx 3) clen) (fx< (fx+ open-d 1) max-d))
                   (let ((e1 (i64-vec-ref cap nx)) (e2 (i64-vec-ref cap (fx+ idx 2))))
                     (if (and (fx= (fxshr e1 57) 0) (fx= (fxshr e2 57) 2) (fx= (fxand (fxshr e2 27) 1073741823) cid))
-                      (let* ((a1 (fxand e1 134217727)) (sp1 (fxand (fxshr e1 27) 65535)) (h1 (intern-hit-in-fb! inp inplen a1 sp1 sck intern-hit-cold)))
+                      (let* ((a1 (fxand e1 134217727)) (sp1 (fxand (fxshr e1 27) 65535)) (h1 (intern-hit32! inp inplen a1 sp1 sck)))
                         (if (fx>= h1 -2)
                           (let ((nd (syn/make-pegnode (vec-ref cnames cid) a (fxand e2 134217727) ""
                                       (vec (syn/make-pegnode (vec-ref cnames (fxshr e1 43)) a1 (fx+ a1 sp1) (leaf-txt-fast! inp a1 sp1 h1 sc) emp)))))
                             (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd (fx+ idx 3) (fx+ fk 1) fstk (hput! hpool kdep 2) sck sc (fx+ dn 2)))
                           (build-leaf-lr kpool cnames emp cap inp cd nx (fx+ fk 67108864) (push-fstk! fstk fsp cid a kdep) hpool sck sc (fx+ dn 67108865))))
                       (build-leaf-lr kpool cnames emp cap inp cd nx (fx+ fk 67108864) (push-fstk! fstk fsp cid a kdep) hpool sck sc (fx+ dn 67108865)))))
-                 ((or (fx>= open-d max-d) (fx> (fx+ fsp 4) 2097152))
-                  (r/Err "limit: max-ast-depth exceeded"))
-                 (t
-                  (build-leaf-lr kpool cnames emp cap inp cd nx (fx+ fk 67108864) (push-fstk! fstk fsp cid a kdep) hpool sck sc (fx+ dn 67108865))))))
+                 ((or (fx>= open-d max-d) (fx> (fx+ fsp 4) 2097152)) (r/Err "limit: max-ast-depth exceeded"))
+                 (t (build-leaf-lr kpool cnames emp cap inp cd nx (fx+ fk 67108864) (push-fstk! fstk fsp cid a kdep) hpool sck sc (fx+ dn 67108865))))))
             ((fx= tag 2)
              (if (fx< fsp 4) (build-leaf-lr kpool cnames emp cap inp cd nx fk fstk hpool sck sc dn)
                (let* ((a (fxand ev 134217727)) (nfsp (fx- fsp 4)) (kbase (i32-vec-ref fstk (fx+ nfsp 2)))
@@ -1977,7 +1966,7 @@
               (init-kp (syn/min-i64 (syn/max-i64 256 (fx+ (fxshr clen 6) (fxshr clen 8))) (syn/max-i64 256 max-n)))
               (res (if has-lr
                      (build-leaf-lr (vec-make init-kp dummy) cnames emp cap inp cd 3 0 (i32-vec-make 64 0)
-                       (i32-vec-make init-kp 0) (i64-vec-make 12289 0) (vec-make 4096 "") 0)
+                       (i32-vec-make init-kp 0) (i32-vec-make 4097 0) (vec-make 4096 "") 0)
                      (build-leaf-nolr (vec-make (syn/min-i64 init-kp 1024) dummy) cnames emp cap inp cd 3 0 (i32-vec-make 256 0)
                        (i64-vec-make 12289 0) (vec-make 4096 "") 0))))
          (match res ((r/Ok bt) (if (fx> (vec-ref bt 1) max-n) (r/Err "limit: max-nodes exceeded") res)) (_ res))))
