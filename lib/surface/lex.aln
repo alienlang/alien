@@ -3,7 +3,7 @@
 ;;; comments, docblock/trivia capture, backtick raw-ident decoding, and 4096-digit BigInt hex/bin.
 
 (module surface.lex
-  (export tokenize tokenize-vec tokenize-vec-info is-keyword-p
+  (export tokenize tokenize-vec tokenize-vec-info is-keyword-p push-nonblank-cmts collect-tok-cmts
           Tok make-tok tok-p
           tok-kind tok-text tok-start tok-end tok-line tok-col tok-lead tok-trail
           parse-hex-bin-int)
@@ -48,37 +48,29 @@
       ((and (fx>= cc 97) (fx<= cc 102)) (fx- cc 87))
       (t -1)))
 
-  ;; Tests whether s is one of the 41 reserved .alh keywords in O(1) time with zero allocation.
+  ;; Tests whether s is one of the 41 reserved .alh keywords in O(1) time via `case` jump table with zero allocation.
   (def is-keyword-p ((s str)) -> bool
     (let ((n (len s)))
       (if (or (fx< n 2) (fx> n 12))
         nil
-        (let ((c0 (byte s 0)))
-          (cond
-            ((fx= c0 97) (equal s "as"))
-            ((fx= c0 99)
-             (or (equal s "const") (equal s "cond") (equal s "case") (equal s "catch_return")))
-            ((fx= c0 100) (or (equal s "do") (equal s "dyn")))
-            ((fx= c0 101)
-             (or (equal s "enum") (equal s "export") (equal s "extern") (equal s "else")))
-            ((fx= c0 102) (or (equal s "fn") (equal s "false")))
-            ((fx= c0 105)
-             (or (equal s "impl") (equal s "import") (equal s "if")
-                 (equal s "if_some") (equal s "if_match")))
-            ((fx= c0 108) (or (equal s "let") (equal s "let_par") (equal s "loop")))
-            ((fx= c0 109) (or (equal s "module") (equal s "match")))
-            ((fx= c0 110) (or (equal s "newtype") (equal s "nil")))
-            ((fx= c0 111) (or (equal s "on_error") (equal s "otherwise")))
-            ((fx= c0 112) (or (equal s "pub") (equal s "par_let")))
-            ((fx= c0 114) (equal s "record"))
-            ((fx= c0 115) (or (equal s "struct") (equal s "sexp")))
-            ((fx= c0 116)
-             (or (equal s "type") (equal s "trait") (equal s "test") (equal s "true")))
-            ((fx= c0 118) (equal s "values"))
-            ((fx= c0 119)
-             (or (equal s "where") (equal s "with_arena")
-                 (equal s "when_some") (equal s "when_match")))
-            (t nil))))))
+        (case (byte s 0)
+          ((97) (equal s "as"))
+          ((99) (or (equal s "const") (equal s "cond") (equal s "case") (equal s "catch_return")))
+          ((100) (or (equal s "do") (equal s "dyn")))
+          ((101) (or (equal s "enum") (equal s "export") (equal s "extern") (equal s "else")))
+          ((102) (or (equal s "fn") (equal s "false")))
+          ((105) (or (equal s "impl") (equal s "import") (equal s "if") (equal s "if_some") (equal s "if_match")))
+          ((108) (or (equal s "let") (equal s "let_par") (equal s "loop")))
+          ((109) (or (equal s "module") (equal s "match")))
+          ((110) (or (equal s "newtype") (equal s "nil")))
+          ((111) (or (equal s "on_error") (equal s "otherwise")))
+          ((112) (or (equal s "pub") (equal s "par_let")))
+          ((114) (equal s "record"))
+          ((115) (or (equal s "struct") (equal s "sexp")))
+          ((116) (or (equal s "type") (equal s "trait") (equal s "test") (equal s "true")))
+          ((118) (equal s "values"))
+          ((119) (or (equal s "where") (equal s "with_arena") (equal s "when_some") (equal s "when_match")))
+          (else nil)))))
 
   ;; ---- Bounded BigInt hex/binary integer parser ----
 
@@ -659,22 +651,28 @@
               (vec 'ok (vec sheb (list eof-tok) nil)))))
         (lex-loop src 0 n 1 1 t nil nil nil))))
 
+  ;; Tight 3-arg backwards copy once `has-loop` is already proven true (zero per-token span/kind checks).
+  (def- fill-tok-vec-only! ((dst (!vec Tok)) (rxs list) (i i64)) -> (vec Tok)
+    (if (null rxs)
+      (let ((done dst)) done)
+      (fill-tok-vec-only! (put dst i (car rxs)) (cdr rxs) (fx- i 1))))
+
   ;; Fills a statically typed (!vec Tok) backwards from reversed token list rxs (`dst` first -> `__pwf`, zero COW check).
-  ;; Pre-filters by integer span `end - start in 3..5` before reading kind/text, skipping ~85% of tokens in 2 integer ops.
+  ;; Pre-filters by integer span `end - start in 3..5`; once `has-loop` fires, switches to zero-check `fill-tok-vec-only!`.
   (def- fill-tok-vec-info! ((dst (!vec Tok)) (rxs list) (i i64) (has-loop bool)) -> (values (vec Tok) bool)
     (if (null rxs)
       (let ((done dst)) (values done has-loop))
       (let* ((t0 (car rxs))
-             (hl (if has-loop
-                   t
-                   (let ((tl (fx- (tok-end t0) (tok-start t0))))
-                     (and (fx>= tl 3) (fx<= tl 5)
-                          (eq (tok-kind t0) 'ident)
-                          (let* ((txt (tok-text t0)) (b0 (byte txt 0)))
-                            (or (and (fx= b0 108) (fx= tl 4) (equal txt "loop"))
-                                (and (fx= b0 102) (fx= tl 3) (equal txt "for"))
-                                (and (fx= b0 119) (fx= tl 5) (equal txt "while")))))))))
-        (fill-tok-vec-info! (put dst i t0) (cdr rxs) (fx- i 1) hl))))
+             (tl (fx- (tok-end t0) (tok-start t0)))
+             (hl (and (fx>= tl 3) (fx<= tl 5)
+                      (eq (tok-kind t0) 'ident)
+                      (let* ((txt (tok-text t0)) (b0 (byte txt 0)))
+                        (or (and (fx= b0 108) (fx= tl 4) (equal txt "loop"))
+                            (and (fx= b0 102) (fx= tl 3) (equal txt "for"))
+                            (and (fx= b0 119) (fx= tl 5) (equal txt "while")))))))
+        (if hl
+          (values (fill-tok-vec-only! (put dst i t0) (cdr rxs) (fx- i 1)) t)
+          (fill-tok-vec-info! (put dst i t0) (cdr rxs) (fx- i 1) nil)))))
 
   ;; Converts non-empty reversed token list (eof-tok . prev) directly into (values (vec Tok) has-loop).
   (def- rev-list->tok-vec-info ((rtoks list)) -> (values (vec Tok) bool)
@@ -699,6 +697,28 @@
         (let ((v (at r 1)))
           (bind ((tv (vec Tok)) (_hl bool)) (rev-list->tok-vec-info (at v 1))
             (vec 'ok (vec (at v 0) tv (at v 2))))))))
+
+  ;; Appends non-blank comments from cs onto reversed accumulator acc (shared by surface.lex and surface.emit).
+  (def push-nonblank-cmts ((cs list) (acc list)) -> list
+    (if (null cs)
+      acc
+      (let ((c (car cs)))
+        (push-nonblank-cmts (cdr cs) (if (eq (vec-ref c 2) 'blank) acc (cons c acc))))))
+
+  ;; Module-local linear collector of non-blank comments across `(vec Tok)` (inline `tok-lead`/`tok-trail`, zero cross-module calls).
+  (def- collect-tok-cmts-loop ((toks (vec Tok)) (i i64) (n i64) (acc list)) -> list
+    (if (fx>= i n)
+      acc
+      (let* ((tok (vec-ref toks i))
+             (ld (tok-lead tok))
+             (tr (tok-trail tok))
+             (acc1 (if (null ld) acc (push-nonblank-cmts ld acc)))
+             (acc2 (if (null tr) acc1 (push-nonblank-cmts tr acc1))))
+        (collect-tok-cmts-loop toks (fx+ i 1) n acc2))))
+
+  ;; Collects every non-blank comment across a typed token vector `(vec Tok)` in reversed token order.
+  (def collect-tok-cmts ((toks (vec Tok))) -> list
+    (collect-tok-cmts-loop toks 0 (vec-len toks) nil))
 
   ;; Tokenizes a complete .alh source string into #(ok #(shebang typed-tok-vec eof-comments has-loop)) or #(err msg).
   (def tokenize-vec-info ((src str)) -> (tuple sym any)

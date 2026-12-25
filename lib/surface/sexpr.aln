@@ -6,7 +6,7 @@
   (export parse-file parse-fragment valid-sexpr-p ast-exact-eq
           sym-ascii-fold sym-needs-bar-p is-num-lit-p encode-sym encode-sym-folded encode-str encode-aln-str
           node-to-raw-aln snode-has-pragma-comment-p snode-has-interior-comment-p snode-atom-eq-p
-          snode-depth collect-snode-syms
+          snode-emit-eq-fast snode-depth collect-snode-syms
           snode-tag snode-val snode-raw snode-start snode-end
           snode-line snode-col snode-lead snode-trail)
 
@@ -52,14 +52,83 @@
   (def snode-atom-eq-p ((n SNodeRec) (ep str)) -> bool
     (let ((st (snoderec-tag n)))
       (if (or (eq st 'sym) (eq st 'int) (eq st 'f64) (eq st 'str))
-        (let ((raw (snoderec-raw n)))
-          (and (fx> (len raw) 0) (not (equal raw "."))
-               (or (equal raw ep)
-                   (and (eq st 'sym) (fx= (len raw) (len ep)) (not (fx= (byte raw 0) 124))
+        (let* ((raw (snoderec-raw n)) (rn (len raw)))
+          (and (fx> rn 0)
+               (not (and (fx= rn 1) (fx= (byte raw 0) 46)))
+               (or (eq raw ep)
+                   (equal raw ep)
+                   (and (eq st 'sym) (fx= rn (len ep)) (not (fx= (byte raw 0) 124))
                         (not (fx= (byte ep 0) 124))
                         (equal (snoderec-val n) (sym-ascii-fold ep))
                         (not (sym-needs-bar-folded-p (snoderec-val n)))))))
         nil)))
+
+  ;; Skips leading `'cmt` entries in an EmitNode list (module-local for zero-call `snode-emit-list-fast`).
+  (def- emit-skip-cmt-local ((ens list)) -> list
+    (if (and (pairp ens) (eq (vec-ref (car ens) 0) 'cmt))
+      (emit-skip-cmt-local (cdr ens))
+      ens))
+
+  ;; Module-local zero-cross-module-call SNode<->EmitNode list verifier (inline `SNodeRec` field loads, `d <= 64`).
+  ;; Calls `sub-oracle` ONLY on individual exotic/differing leaf subtrees (`raw`, `dotted`, `d > 64`), never re-walking the module.
+  (def- snode-emit-list-fast ((sns list) (ens list) (d i64) (sub-oracle (fn (SNodeRec any i64) bool))) -> bool
+    (if (null ens)
+      (null sns)
+      (let* ((en0 (car ens))
+             (ek0 (vec-ref en0 0)))
+        (cond
+          ((eq ek0 'cmt) (snode-emit-list-fast sns (cdr ens) d sub-oracle))
+          ((null sns) nil)
+          ((eq ek0 'atom)
+           (let (((s0 SNodeRec) (car sns))
+                 (ep (vec-ref en0 1)))
+             (if (or (and (stringp ep) (snode-atom-eq-p s0 ep))
+                     (sub-oracle s0 en0 d))
+               (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
+               nil)))
+          ((and (eq ek0 'list) (fx< d 64))
+           (let* (((s0 SNodeRec) (car sns)) (st (snoderec-tag s0)))
+             (cond
+               ((eq st 'list)
+                (let ((ss (snoderec-val s0)))
+                  (if (or (and (pairp ss) (snode-emit-list-fast ss (vec-ref en0 1) (fx+ d 1) sub-oracle))
+                          (sub-oracle s0 en0 d))
+                    (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
+                    nil)))
+               ((eq st 'nil)
+                (if (null (emit-skip-cmt-local (vec-ref en0 1)))
+                  (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
+                  nil))
+               (t (if (sub-oracle s0 en0 d) (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle) nil)))))
+          (t
+           (if (snode-emit-eq-fast (car sns) en0 d sub-oracle)
+             (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
+             nil))))))
+
+  ;; Zero-cross-module-call bounded-depth (`d <= 64`) single-pass proof verifier comparing `SNodeRec` against `EmitNode`;
+  ;; delegates only individual exotic/differing leaf subtrees to `sub-oracle` without re-walking the enclosing module.
+  (def snode-emit-eq-fast ((sn SNodeRec) (en any) (d i64) (sub-oracle (fn (SNodeRec any i64) bool))) -> bool
+    (if (fx> d 64)
+      (sub-oracle sn en d)
+      (let ((st (snoderec-tag sn)) (ek (vec-ref en 0)))
+        (cond
+          ((eq ek 'atom)
+           (let ((ep (vec-ref en 1)))
+             (if (and (stringp ep) (or (snode-atom-eq-p sn ep) (and (eq st 'nil) (equal ep "nil"))))
+               t
+               (sub-oracle sn en d))))
+          ((and (eq st 'list) (eq ek 'list))
+           (let ((sns (snoderec-val sn)))
+             (if (and (pairp sns) (snode-emit-list-fast sns (vec-ref en 1) (fx+ d 1) sub-oracle))
+               t
+               (sub-oracle sn en d))))
+          ((and (eq st 'nil) (eq ek 'list))
+           (null (emit-skip-cmt-local (vec-ref en 1))))
+          ((and (eq st 'quote) (eq ek 'quote))
+           (snode-emit-eq-fast (snoderec-val sn) (vec-ref en 1) (fx+ d 1) sub-oracle))
+          ((and (eq st 'vec) (eq ek 'vec))
+           (snode-emit-list-fast (snoderec-val sn) (vec-ref en 1) (fx+ d 1) sub-oracle))
+          (t (sub-oracle sn en d))))))
 
   ;; Returns a copy of an SNode with an updated trailing comment list.
   (def- snode-with-trail ((n SNodeRec) (trail list)) -> SNodeRec
@@ -220,13 +289,20 @@
   (def is-num-lit-p ((s str)) -> bool
     (or (is-int-str s) (is-fl-lit s)))
 
-  ;; Checks whether byte cc forces bar-escaping (One-Reader delimiters, |, \, or ASCII controls < 32 / 127).
-  (def- sym-bad-byte-p ((cc i64)) -> bool
-    (or (fx< cc 32) (fx= cc 127) (is-delim cc) (fx= cc 124) (fx= cc 92)))
+  ;; Inline 256-byte LUT matching exact One-Reader delimiters, |, \, and ASCII controls (<32, 127) in 1 load + 1 cmp.
+  (defmacro sym-bad-byte-p (cc)
+    `(fx= (byte "1111111111111111111111111111111110100001110010000000000000010000000000000000000000000000000010001000000000000000000000000000100100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ,cc) 49))
 
-  ;; Scans s[i..n) for any byte requiring |...| bar-escaping.
+  ;; Scans s[i..n) for any byte requiring |...| bar-escaping (4x-unrolled LUT fast loop + 1B tail).
   (def- sym-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 4) n)
+       (if (or (sym-bad-byte-p (byte s i))
+               (sym-bad-byte-p (byte s (fx+ i 1)))
+               (sym-bad-byte-p (byte s (fx+ i 2)))
+               (sym-bad-byte-p (byte s (fx+ i 3))))
+         t
+         (sym-has-bad-byte-p s (fx+ i 4) n)))
       ((fx>= i n) nil)
       ((sym-bad-byte-p (byte s i)) t)
       (t (sym-has-bad-byte-p s (fx+ i 1) n))))

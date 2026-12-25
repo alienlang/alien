@@ -97,20 +97,22 @@
          ((fx= rn# 4) (strbuf-push-u32! rsb# (bytes-u32-at rs# 0)))
          (t (strbuf-push-str! rsb# rs#)))))
 
-  ;; Zero-cons right-spine rope flattener into !strbuf (`sb` first -> `__pwf`, inline 1B/2B/4B pushes, O(output) time).
+  ;; Zero-cons right-spine rope flattener into !strbuf (`sb` first -> `__pwf`, inline 1B/2B/4B pushes, fused `(str . str)` pair push).
   (def- rope-push-cur ((sb !strbuf) (cur any) (rem list)) -> !strbuf
     (cond
-      ((null cur) (if (null rem) sb (rope-push-cur sb (car rem) (cdr rem))))
       ((stringp cur)
        (let (((sb1 !strbuf) (rope-push-s! sb cur)))
          (if (null rem) sb1 (rope-push-cur sb1 (car rem) (cdr rem)))))
       ((pairp cur)
        (let ((a (car cur)) (b (cdr cur)))
          (cond
-           ((null a) (rope-push-cur sb b rem))
            ((stringp a)
             (let (((sb1 !strbuf) (rope-push-s! sb a)))
-              (rope-push-cur sb1 b rem)))
+              (if (stringp b)
+                (let (((sb2 !strbuf) (rope-push-s! sb1 b)))
+                  (if (null rem) sb2 (rope-push-cur sb2 (car rem) (cdr rem))))
+                (rope-push-cur sb1 b rem))))
+           ((null a) (rope-push-cur sb b rem))
            ((null b) (rope-push-cur sb a rem))
            (t (rope-push-cur sb a (cons b rem))))))
       (t (if (null rem) sb (rope-push-cur sb (car rem) (cdr rem))))))

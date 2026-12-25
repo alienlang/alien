@@ -13,46 +13,44 @@
 
   ;; ---- Precedence & operator helpers ----
 
-  ;; Returns #(op-str prec right-prec) for binary infix Alien ops, or nil if not infix.
-  (def- binary-op-info ((h str)) -> (? any)
-    (cond
-      ((equal h "or") (vec "||" 1 2))
-      ((equal h "and") (vec "&&" 2 3))
-      ((equal h "equal") (vec "==" 3 4))
-      ((equal h "<") (vec "<" 3 4))
-      ((equal h "<=") (vec "<=" 3 4))
-      ((equal h ">") (vec ">" 3 4))
-      ((equal h ">=") (vec ">=" 3 4))
-      ((equal h "fxor") (vec "|" 4 5))
-      ((equal h "fxxor") (vec "^" 5 6))
-      ((equal h "fxand") (vec "&" 6 7))
-      ((equal h "fxshl") (vec "<<" 7 8))
-      ((equal h "fxshr") (vec ">>" 7 8))
-      ((equal h "+") (vec "+" 8 9))
-      ((equal h "-") (vec "-" 8 9))
-      ((equal h "*") (vec "*" 9 10))
-      ((equal h "/") (vec "/" 9 10))
-      ((equal h "mod") (vec "%" 9 10))
-      (t nil)))
+  ;; Prints a 2-argument binary infix expression as a rope without allocating an intermediate info vector.
+  (def- print-binop ((op str) (prec i64) (rprec i64) (args list) (indent i64) (min-prec i64)) -> (? any)
+    (let* ((lprec (if (fx= prec 3) 4 prec))
+           (l (print-expr (car args) indent lprec))
+           (r (print-expr (car (cdr args)) indent rprec)))
+      (if (and l r)
+        (maybe-paren (ph/rope-cat4 l " " op (ph/rope-cat2 " " r)) prec min-prec)
+        nil)))
 
   ;; Wraps rope r in parentheses when prec < min-prec without copying strings.
   (def- maybe-paren ((r any) (prec i64) (min-prec i64)) -> any
     (if (fx< prec min-prec) (ph/rope-cat3 "(" r ")") r))
 
-  ;; Returns t iff folded head symbol is a non-call special form that must fall back to sexp("...").
+  ;; Prints a quote SNode inner value as a surface datum, true, or :keyword.
+  (def- print-quoted-inner ((inner any)) -> (? any)
+    (cond
+      ((ph/sym-folded-eq-p inner "t") "true")
+      ((and (eq (sx/snode-tag inner) 'sym)
+            (fx> (len (sx/snode-val inner)) 1)
+            (fx= (char-code-at (sx/snode-val inner) 0) 58))
+       (ph/print-kw (sx/snode-val inner)))
+      (t
+       (let ((d (ph/print-datum inner)))
+         (if d (cat "'" d) nil)))))
+
+  ;; O(1) first-byte check for non-call special forms not already dispatched in `print-list-expr` (first bytes d/r/s/t/u).
   (def- is-fallback-head-p ((h str)) -> bool
-    (or (equal h "defun") (equal h "defun-local") (equal h "defstruct")
-        (equal h "mv-let") (equal h "defmacro") (equal h "pack-dyn")
-        (equal h "recv-match") (equal h "quasiquote") (equal h "unquote")
-        (equal h "unquote-splicing") (equal h "asm") (equal h "unsafe")
-        (equal h "set!") (equal h "setq") (equal h "defvar") (equal h "while")
-        (equal h "def") (equal h "def-") (equal h "struct") (equal h "data")
-        (equal h "newtype") (equal h "type") (equal h "trait") (equal h "impl")
-        (equal h "module") (equal h "import") (equal h "export")
-        (equal h "extern-c") (equal h "export-c") (equal h "declare")
-        (equal h "macrolet") (equal h "flet") (equal h "labels")
-        (equal h "try") (equal h "catch") (equal h "throw")
-        (equal h "c-include") (equal h "def-c-struct") (equal h "ffi-call")))
+    (if (fx= (len h) 0)
+      nil
+      (case (byte h 0)
+        ((100) (or (equal h "def") (equal h "def-") (equal h "data") (equal h "defun") (equal h "defun-local")
+                   (equal h "defstruct") (equal h "defmacro") (equal h "defvar") (equal h "declare")
+                   (equal h "def-c-struct")))
+        ((114) (equal h "recv-match"))
+        ((115) (or (equal h "struct") (equal h "set!") (equal h "setq")))
+        ((116) (or (equal h "type") (equal h "trait") (equal h "try") (equal h "throw")))
+        ((117) (or (equal h "unsafe") (equal h "unquote") (equal h "unquote-splicing")))
+        (else nil))))
 
   ;; Returns t iff top-level SNode is a definition whose leading ';;' comments are '///' docblocks.
   (def- is-def-node-p ((node any)) -> bool
@@ -585,13 +583,17 @@
              (if b (maybe-paren (ph/rope-cat2 "catch_return " b) 0 min-prec) nil))))
         (t (print-some-match-expr h args nargs indent min-prec)))))
 
-  ;; Prints a list-shaped expression SNode as a rope (collections, infix/unary ops, control forms, calls).
+  ;; Prints an ordinary function call `orig(args...)` as a rope.
+  (def- print-call-expr ((orig str) (args list) (indent i64)) -> (? any)
+    (let ((as (print-expr-list args indent nil)))
+      (if as (ph/rope-cat4 (ph/print-ident orig) "(" as ")") nil)))
+
+  ;; Prints a list-shaped expression SNode as a rope using O(1) first-byte dispatch (0 `len` on ordinary calls).
   (def- print-list-expr ((vs list) (indent i64) (min-prec i64)) -> (? any)
     (if (null vs)
       nil
       (let* ((hd (car vs))
-             (args (cdr vs))
-             (nargs (len args)))
+             (args (cdr vs)))
         (if (not (eq (sx/snode-tag hd) 'sym))
           (if (eq (sx/snode-tag hd) 'list)
             (let ((fs (print-expr hd indent 11))
@@ -599,88 +601,148 @@
               (if (and fs as) (ph/rope-cat4 fs "(" as ")") nil))
             nil)
           (let* ((orig (sx/snode-val hd))
-                 (h (sx/sym-ascii-fold orig)))
-            (cond
-              ((is-fallback-head-p h) nil)
-              ((equal h "vec")
-               (let ((as (print-expr-list args indent nil)))
-                 (if as (ph/rope-cat3 "[" as "]") nil)))
-              ((equal h "map")
-               (if (null args)
-                 "#{}"
-                 (let ((ps (print-map-pairs args indent (make-map) nil)))
-                   (if ps
-                     (ph/rope-cat3 "#{ " (ph/rope-join ps ", ") " }")
-                     (let ((as (print-expr-list args indent nil)))
-                       (if as (ph/rope-cat4 (ph/print-ident orig) "(" as ")") nil))))))
-              ((and (equal h "at") (fx= nargs 2))
-               (let ((v (print-expr (car args) indent 11))
-                     (i (print-expr (car (cdr args)) indent 0)))
-                 (if (and v i) (ph/rope-cat4 v "[" i "]") nil)))
-              ((and (equal h "not") (fx= nargs 1))
-               (let ((sub (car args)))
-                 (if (and (eq (sx/snode-tag sub) 'list)
-                          (fx= (len (sx/snode-val sub)) 3)
-                          (ph/sym-folded-eq-p (car (sx/snode-val sub)) "equal"))
-                   (let* ((svs (sx/snode-val sub))
-                          (l (print-expr (car (cdr svs)) indent 4))
-                          (r (print-expr (car (cdr (cdr svs))) indent 4)))
-                     (if (and l r) (maybe-paren (ph/rope-cat3 l " != " r) 3 min-prec) nil))
-                   (let ((s (print-expr sub indent 10)))
-                     (if s (maybe-paren (ph/rope-cat2 "!" s) 10 min-prec) nil)))))
-              ((and (equal h "-") (fx= nargs 1))
-               (let* ((sub (car args))
-                      (stag (sx/snode-tag sub))
-                      (s (print-expr sub indent 10)))
-                 (if s
-                   (if (or (eq stag 'int) (eq stag 'f64))
-                     (maybe-paren (ph/rope-cat3 "-(" s ")") 10 min-prec)
-                     (maybe-paren (ph/rope-cat2 "-" s) 10 min-prec))
-                   nil)))
-              ((and (fx= nargs 2) (binary-op-info h))
-               (let* ((info (binary-op-info h))
-                      (op (at info 0))
-                      (prec (at info 1))
-                      (rprec (at info 2))
-                      (lprec (if (fx= prec 3) 4 prec))
-                      (l (print-expr (car args) indent lprec))
-                      (r (print-expr (car (cdr args)) indent rprec)))
-                 (if (and l r)
-                   (maybe-paren (ph/rope-cat4 l " " op (ph/rope-cat2 " " r)) prec min-prec)
-                   nil)))
-              ((or (equal h "progn") (equal h "let*") (equal h "let") (equal h "par-let")
-                   (equal h "bind") (equal h "if") (equal h "cond") (equal h "case")
-                   (equal h "match") (equal h "lambda") (equal h "with-arena")
-                   (equal h "catch-return") (equal h "if-some") (equal h "when-some")
-                   (equal h "if-match") (equal h "when-match"))
-               (print-control-expr h args nargs indent min-prec))
-              (t
-               (let ((as (print-expr-list args indent nil)))
-                 (if as (ph/rope-cat4 (ph/print-ident orig) "(" as ")") nil)))))))))
+                 (h (sx/sym-ascii-fold orig))
+                 (hn (len h)))
+            (if (fx= hn 0)
+              (print-call-expr orig args indent)
+              (let ((is1 (and (pairp args) (null (cdr args))))
+                    (is2 (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))))
+                (case (byte h 0)
+                  ((43) (if (and (fx= hn 1) is2) (print-binop "+" 8 9 args indent min-prec) (print-call-expr orig args indent)))
+                  ((45)
+                   (cond
+                     ((not (fx= hn 1)) (print-call-expr orig args indent))
+                     (is1
+                      (let* ((sub (car args)) (stag (sx/snode-tag sub)) (s (print-expr sub indent 10)))
+                        (if s
+                          (if (or (eq stag 'int) (eq stag 'f64))
+                            (maybe-paren (ph/rope-cat3 "-(" s ")") 10 min-prec)
+                            (maybe-paren (ph/rope-cat2 "-" s) 10 min-prec))
+                          nil)))
+                     (is2 (print-binop "-" 8 9 args indent min-prec))
+                     (t (print-call-expr orig args indent))))
+                  ((42) (if (and (fx= hn 1) is2) (print-binop "*" 9 10 args indent min-prec) (print-call-expr orig args indent)))
+                  ((47) (if (and (fx= hn 1) is2) (print-binop "/" 9 10 args indent min-prec) (print-call-expr orig args indent)))
+                  ((60)
+                   (cond
+                     ((and (fx= hn 1) is2) (print-binop "<" 3 4 args indent min-prec))
+                     ((and (fx= hn 2) is2 (fx= (byte h 1) 61)) (print-binop "<=" 3 4 args indent min-prec))
+                     (t (print-call-expr orig args indent))))
+                  ((62)
+                   (cond
+                     ((and (fx= hn 1) is2) (print-binop ">" 3 4 args indent min-prec))
+                     ((and (fx= hn 2) is2 (fx= (byte h 1) 61)) (print-binop ">=" 3 4 args indent min-prec))
+                     (t (print-call-expr orig args indent))))
+                  ((97)
+                   (cond
+                     ((and (fx= hn 2) is2 (fx= (byte h 1) 116))
+                      (let ((v (print-expr (car args) indent 11)) (i (print-expr (car (cdr args)) indent 0)))
+                        (if (and v i) (ph/rope-cat4 v "[" i "]") nil)))
+                     ((and is2 (equal h "and")) (print-binop "&&" 2 3 args indent min-prec))
+                     ((equal h "asm") nil)
+                     (t (print-call-expr orig args indent))))
+                  ((98)
+                   (if (equal h "bind") (print-control-expr h args (len args) indent min-prec) (print-call-expr orig args indent)))
+                  ((99)
+                   (cond
+                     ((or (equal h "cond") (equal h "case") (equal h "catch-return"))
+                      (print-control-expr h args (len args) indent min-prec))
+                     ((or (equal h "catch") (equal h "c-include")) nil)
+                     (t (print-call-expr orig args indent))))
+                  ((101)
+                   (cond
+                     ((and is2 (equal h "equal")) (print-binop "==" 3 4 args indent min-prec))
+                     ((or (equal h "export") (equal h "extern-c") (equal h "export-c")) nil)
+                     (t (print-call-expr orig args indent))))
+                  ((102)
+                   (cond
+                     ((and is2 (fx>= hn 4) (fx<= hn 5) (fx= (byte h 1) 120))
+                      (cond
+                        ((equal h "fxor") (print-binop "|" 4 5 args indent min-prec))
+                        ((equal h "fxxor") (print-binop "^" 5 6 args indent min-prec))
+                        ((equal h "fxand") (print-binop "&" 6 7 args indent min-prec))
+                        ((equal h "fxshl") (print-binop "<<" 7 8 args indent min-prec))
+                        ((equal h "fxshr") (print-binop ">>" 7 8 args indent min-prec))
+                        (t (print-call-expr orig args indent))))
+                     ((or (equal h "flet") (equal h "ffi-call")) nil)
+                     (t (print-call-expr orig args indent))))
+                  ((105)
+                   (cond
+                     ((or (equal h "if") (equal h "if-some") (equal h "if-match"))
+                      (print-control-expr h args (len args) indent min-prec))
+                     ((or (equal h "impl") (equal h "import")) nil)
+                     (t (print-call-expr orig args indent))))
+                  ((108)
+                   (cond
+                     ((or (equal h "let*") (equal h "let") (equal h "lambda"))
+                      (print-control-expr h args (len args) indent min-prec))
+                     ((equal h "labels") nil)
+                     (t (print-call-expr orig args indent))))
+                  ((109)
+                   (cond
+                     ((equal h "map")
+                      (if (null args)
+                        "#{}"
+                        (let ((ps (print-map-pairs args indent (make-map) nil)))
+                          (if ps (ph/rope-cat3 "#{ " (ph/rope-join ps ", ") " }") (print-call-expr orig args indent)))))
+                     ((and is2 (equal h "mod")) (print-binop "%" 9 10 args indent min-prec))
+                     ((equal h "match") (print-control-expr h args (len args) indent min-prec))
+                     ((or (equal h "module") (equal h "mv-let") (equal h "macrolet")) nil)
+                     (t (print-call-expr orig args indent))))
+                  ((110)
+                   (cond
+                     ((and is1 (equal h "not"))
+                      (let ((sub (car args)))
+                        (if (and (eq (sx/snode-tag sub) 'list)
+                                 (let ((svs (sx/snode-val sub)))
+                                   (and (pairp svs) (pairp (cdr svs)) (pairp (cdr (cdr svs))) (null (cdr (cdr (cdr svs))))
+                                        (ph/sym-folded-eq-p (car svs) "equal"))))
+                          (let* ((svs (sx/snode-val sub))
+                                 (l (print-expr (car (cdr svs)) indent 4))
+                                 (r (print-expr (car (cdr (cdr svs))) indent 4)))
+                            (if (and l r) (maybe-paren (ph/rope-cat3 l " != " r) 3 min-prec) nil))
+                          (let ((s (print-expr sub indent 10)))
+                            (if s (maybe-paren (ph/rope-cat2 "!" s) 10 min-prec) nil)))))
+                     ((equal h "newtype") nil)
+                     (t (print-call-expr orig args indent))))
+                  ((111) (if (and is2 (equal h "or")) (print-binop "||" 1 2 args indent min-prec) (print-call-expr orig args indent)))
+                  ((112)
+                   (cond
+                     ((or (equal h "progn") (equal h "par-let")) (print-control-expr h args (len args) indent min-prec))
+                     ((equal h "pack-dyn") nil)
+                     (t (print-call-expr orig args indent))))
+                  ((113)
+                   (cond
+                     ((and is1 (equal h "quote")) (print-quoted-inner (car args)))
+                     ((equal h "quasiquote") nil)
+                     (t (print-call-expr orig args indent))))
+                  ((118)
+                   (if (equal h "vec")
+                     (let ((as (print-expr-list args indent nil))) (if as (ph/rope-cat3 "[" as "]") nil))
+                     (print-call-expr orig args indent)))
+                  ((119)
+                   (cond
+                     ((or (equal h "with-arena") (equal h "when-some") (equal h "when-match"))
+                      (print-control-expr h args (len args) indent min-prec))
+                     ((equal h "while") nil)
+                     (t (print-call-expr orig args indent))))
+                  ((100 114 115 116 117)
+                   (if (is-fallback-head-p h) nil (print-call-expr orig args indent)))
+                  (else (print-call-expr orig args indent))))))))))
 
-  ;; Prints any expression SNode at given indent and min-prec as a rope, returning nil on non-canonical forms.
+  ;; Prints any expression SNode at given indent and min-prec as a rope (ordered by frequency: sym -> list -> int -> str).
   (def- print-expr ((node any) (indent i64) (min-prec i64)) -> (? any)
     (let ((tag (sx/snode-tag node))
           (val (sx/snode-val node)))
       (cond
-        ((ph/is-quote-node-p node)
-         (let ((inner (ph/quote-node-inner node)))
-           (cond
-             ((ph/sym-folded-eq-p inner "t") "true")
-             ((and (eq (sx/snode-tag inner) 'sym)
-                   (fx> (len (sx/snode-val inner)) 1)
-                   (fx= (char-code-at (sx/snode-val inner) 0) 58))
-              (ph/print-kw (sx/snode-val inner)))
-             (t
-              (let ((d (ph/print-datum inner)))
-                (if d (cat "'" d) nil))))))
-        ((eq tag 'nil) (if (equal (sx/snode-raw node) "nil") "nil" nil))
-        ((eq tag 'int) val)
-        ((eq tag 'f64) (if (ph/is-valid-al-float-p val) val nil))
-        ((eq tag 'str) (sx/encode-str val))
         ((eq tag 'sym) (ph/print-ident val))
-        ((eq tag 'vec) (ph/print-datum node))
         ((eq tag 'list) (print-list-expr val indent min-prec))
+        ((eq tag 'int) val)
+        ((eq tag 'str) (sx/encode-str val))
+        ((eq tag 'nil) (if (equal (sx/snode-raw node) "nil") "nil" nil))
+        ((eq tag 'quote) (print-quoted-inner val))
+        ((eq tag 'f64) (if (ph/is-valid-al-float-p val) val nil))
+        ((eq tag 'vec) (ph/print-datum node))
         (t nil))))
 
   ;; ---- Top-level declaration printers ----
@@ -1127,21 +1189,6 @@
       (emit-skip-cmt (cdr ens))
       ens))
 
-  ;; Zero-allocation tail-recursive parallel list verifier with inline `'atom` fast path via `sx/snode-atom-eq-p`.
-  (def- snode-emit-list-eq ((orig-src str) (sns list) (ens list) (d i64)) -> bool
-    (let ((e1 (if (and (pairp ens) (eq (vec-ref (car ens) 0) 'cmt)) (emit-skip-cmt (cdr ens)) ens)))
-      (cond
-        ((null sns) (null e1))
-        ((null e1) nil)
-        (t (let* ((s0 (car sns)) (en0 (car e1))
-                  (ok (if (eq (vec-ref en0 0) 'atom)
-                        (let ((ep (vec-ref en0 1)))
-                          (if (and (stringp ep) (sx/snode-atom-eq-p s0 ep))
-                            t
-                            (snode-emit-eq orig-src s0 en0 d)))
-                        (snode-emit-eq orig-src s0 en0 d))))
-             (if ok (snode-emit-list-eq orig-src (cdr sns) (cdr e1) d) nil))))))
-
   ;; Subtree-local exact `parse-lisp` oracle verifying one exotic/differing `(sn, en)` subtree without re-parsing an entire module.
   (def- snode-emit-sub-oracle ((orig-src str) (sn any) (en any) (d i64)) -> bool
     (let ((s0 (sx/snode-start sn)) (s1 (sx/snode-end sn)))
@@ -1152,41 +1199,18 @@
           (and (sx/valid-sexpr-p emit-k)
                (sx/ast-exact-eq (parse-lisp (sub orig-src s0 s1)) (parse-lisp emit-k)))))))
 
-  ;; Zero-allocation bounded-depth (`d <= 64`, < 4 KiB Wasm32 stack) proof-carrying verifier comparing parsed SNode `sn`
-  ;; directly against EmitNode `en`; falls back per-subtree to `snode-emit-sub-oracle` for raw/dotted/deep/exotic nodes.
-  (def- snode-emit-eq ((orig-src str) (sn any) (en any) (d i64)) -> bool
-    (if (fx> d 64)
-      (snode-emit-sub-oracle orig-src sn en d)
-      (let ((st (sx/snode-tag sn)) (ek (vec-ref en 0)))
-        (cond
-          ((eq ek 'atom)
-           (let ((ep (vec-ref en 1)))
-             (cond
-               ((and (stringp ep) (sx/snode-atom-eq-p sn ep)) t)
-               ((and (eq st 'nil) (equal ep "nil")) t)
-               (t (snode-emit-sub-oracle orig-src sn en d)))))
-          ((and (eq st 'list) (eq ek 'list))
-           (let ((sns (sx/snode-val sn)) (ens (vec-ref en 1)))
-             (if (and (pairp sns) (snode-emit-list-eq orig-src sns ens (fx+ d 1)))
-               t
-               (snode-emit-sub-oracle orig-src sn en d))))
-          ((and (eq st 'nil) (eq ek 'list))
-           (null (emit-skip-cmt (vec-ref en 1))))
-          ((and (eq st 'quote) (eq ek 'quote))
-           (snode-emit-eq orig-src (sx/snode-val sn) (vec-ref en 1) (fx+ d 1)))
-          ((and (eq st 'vec) (eq ek 'vec))
-           (snode-emit-list-eq orig-src (sx/snode-val sn) (vec-ref en 1) (fx+ d 1)))
-          (t (snode-emit-sub-oracle orig-src sn en d))))))
-
-  ;; Self-verifies a printed top-level .alh chunk via direct SNode<->EmitDoc proof fast path, falling back to full
-  ;; emit-doc-compact-str -> valid-sexpr-p -> parse-lisp x2 -> ast-exact-eq oracle on any non-trivial or mismatched form.
+  ;; Self-verifies a printed top-level .alh chunk via single-pass `sx/snode-emit-eq-fast` with leaf subtree oracle,
+  ;; falling back to full emit-doc-compact-str -> valid-sexpr-p -> parse-lisp x2 -> ast-exact-eq on any mismatch.
   (def- verify-top-chunk ((orig-src str) (node any) (orig-slice str) (al-body str)) -> bool
     (let ((pr (sp/parse-al-for-verify al-body)))
       (if (not (eq (vec-ref pr 0) 'ok))
         nil
         (let* ((doc (vec-ref pr 1))
                (e0 (if (fx= (len (vec-ref doc 0)) 0) (emit-skip-cmt (vec-ref doc 1)) nil)))
-          (if (and (pairp e0) (null (emit-skip-cmt (cdr e0))) (snode-emit-eq orig-src node (car e0) 1))
+          (if (and (pairp e0) (null (emit-skip-cmt (cdr e0)))
+                   (sx/snode-emit-eq-fast node (car e0) 1
+                                          (lambda ((sn any) (en any) (d i64)) -> bool
+                                            (snode-emit-sub-oracle orig-src sn en d))))
             t
             (let ((emitted-aln (em/emit-doc-compact-str doc (fx+ (len orig-slice) 32))))
               (if (sx/valid-sexpr-p emitted-aln)

@@ -359,17 +359,20 @@
         ((eq k 'raw) (let ((rs (vec-ref p 0))) (has-non-nl-p rs 0 (len rs))))
         (t t))))
 
+  ;; True iff 1-based span `(l0, c0) < (l1, c1)` is valid inside line index `idx` (single-line 1-lookup fast path).
+  (def- valid-span-p ((idx any) (l0 i64) (c0 i64) (l1 i64) (c1 i64)) -> bool
+    (if (and (fx= l0 l1) (fx< c0 c1))
+      (let ((cnt (vec-ref idx 2)))
+        (and (fx>= l0 1) (fx<= l0 cnt) (fx<= l0 1073741824)
+             (fx>= c0 1) (fx<= c1 1073741824)
+             (fx<= c1 (fx+ (vec-ref (vec-ref idx 1) (fx- l0 1)) 1))))
+      (and (span-lt l0 c0 l1 c1) (valid-pos-p idx l0 c0) (valid-pos-p idx l1 c1))))
+
   ;; True iff node has a valid map-kind, valid positive .alh span in src-idx, and positive emitted width.
   (def- want-row-p ((node any) (src-idx any)) -> bool
     (and (not (null src-idx))
-         (valid-kind-p (vec-ref node 6))
-         (let ((l0 (vec-ref node 2))
-               (c0 (vec-ref node 3))
-               (l1 (vec-ref node 4))
-               (c1 (vec-ref node 5)))
-           (and (span-lt l0 c0 l1 c1)
-                (valid-pos-p src-idx l0 c0)
-                (valid-pos-p src-idx l1 c1)))
+         (let (((mk str) (vec-ref node 6))) (valid-kind-p mk))
+         (valid-span-p src-idx (vec-ref node 2) (vec-ref node 3) (vec-ref node 4) (vec-ref node 5))
          (node-nonempty-p node)))
 
   ;; True iff any EmitNode in items is a comment-only node or carries leading or trailing comments.
@@ -486,7 +489,7 @@
 
   ;; True iff node (already proven comment-free and <= kmax cols) contains no breaking list head, non-flat atom, or needed ALMAP1 row.
   (def- flat-safe-node-p ((node any) (kmax i64) (check-map bool)) -> bool
-    (if (and check-map (fx> (len (vec-ref node 6)) 0))
+    (if (and check-map (let (((mk str) (vec-ref node 6))) (fx> (string-length mk) 0)))
       nil
       (let ((k (vec-ref node 0)) (p (vec-ref node 1)))
         (cond
@@ -507,7 +510,11 @@
     (let ((k (vec-ref node 0)) (p (vec-ref node 1)))
       (cond
         ((eq k 'atom)
-         (if (fx= (len p) 1) (strbuf-push-byte! sb (byte p 0)) (strbuf-push-str! sb p)))
+         (let ((pn (len p)))
+           (cond
+             ((fx= pn 1) (strbuf-push-byte! sb (byte p 0)))
+             ((fx= pn 2) (strbuf-push-u16! sb (bytes-u16-at p 0)))
+             (t (strbuf-push-str! sb p)))))
         ((eq k 'list)
          (strbuf-push-byte! (emit-flat-list-sb p t (strbuf-push-byte! sb 40)) 41))
         ((eq k 'quote)
@@ -571,54 +578,58 @@
              (l (fxand lc 268435455))
              (col (fxshr lc 28)))
         (if (and (eq (vec-ref nd 0) 'atom) (null (vec-ref nd 8)) (null (vec-ref nd 9))
-                 (or (not first) (fx> col 1) (fx= indent 0))
-                 (atom-flat-p (vec-ref nd 1)))
-          (let* ((p (vec-ref nd 1)) (pn (len p))
-                 (sc (if first col (fx+ col 1)))
-                 (ec (fx+ sc pn))
-                 (nlc (fxor l (fxshl ec 28)))
-                 (ch0 (if first chunks (cons " " chunks)))
-                 (ch1 (if (fx= pn 0) ch0 (cons p ch0)))
-                 (nb1 (fx+ nb (fx+ pn (if first 0 1))))
-                 (mk (vec-ref nd 6))
-                 (ikf0 (fxand ikf -2)))
-            (if (and (not (null src-idx)) (fx> (len mk) 0) (want-row-p nd src-idx))
-              (let* ((par (fx- (fxand ip 268435455) 1))
-                     (ni (fxshr ip 28))
-                     (row (smap/mk-map-row par l sc l ec
-                                           (vec-ref nd 2) (vec-ref nd 3) (vec-ref nd 4) (vec-ref nd 5)
-                                           mk (vec-ref nd 7))))
-                (emit-inline-atoms (cdr items) ikf0 nlc ch1 nb1
-                                   (cons (cons ni row) rows) (fx+ ip 268435456) prev-pk src-idx))
-              (emit-inline-atoms (cdr items) ikf0 nlc ch1 nb1 rows ip prev-pk src-idx)))
+                 (or (not first) (fx> col 1) (fx= indent 0)))
+          (let (((p str) (vec-ref nd 1)))
+            (if (atom-flat-p p)
+              (let* ((pn (string-length p))
+                     (sc (if first col (fx+ col 1)))
+                     (ec (fx+ sc pn))
+                     (nlc (fxor l (fxshl ec 28)))
+                     (ch0 (if first chunks (cons " " chunks)))
+                     (ch1 (if (fx= pn 0) ch0 (cons p ch0)))
+                     (nb1 (fx+ nb (fx+ pn (if first 0 1))))
+                     (ikf0 (fxand ikf -2)))
+                (if (not (null src-idx))
+                  (let (((mk str) (vec-ref nd 6)))
+                    (if (and (fx> pn 0) (valid-kind-p mk))
+                      (let ((l0 (vec-ref nd 2)) (c0 (vec-ref nd 3)) (l1 (vec-ref nd 4)) (c1 (vec-ref nd 5)))
+                        (if (valid-span-p src-idx l0 c0 l1 c1)
+                          (let* ((par (fx- (fxand ip 268435455) 1))
+                                 (ni (fxshr ip 28))
+                                 (row (smap/mk-map-row par l sc l ec l0 c0 l1 c1 mk (vec-ref nd 7))))
+                            (emit-inline-atoms (cdr items) ikf0 nlc ch1 nb1
+                                               (cons (cons ni row) rows) (fx+ ip 268435456) prev-pk src-idx))
+                          (emit-inline-atoms (cdr items) ikf0 nlc ch1 nb1 rows ip prev-pk src-idx)))
+                      (emit-inline-atoms (cdr items) ikf0 nlc ch1 nb1 rows ip prev-pk src-idx)))
+                  (emit-inline-atoms (cdr items) ikf0 nlc ch1 nb1 rows ip prev-pk src-idx)))
+              (let* ((kmax (fxshr ikf 17))
+                     (st0 (make-emitstate lc prev-pk ip rows src-idx chunks nb))
+                     (st1 (if first st0 (push-flat " " st0)))
+                     (st2 (emit-node nd indent kmax st1)))
+                (emit-inline-items (cdr items) nil indent kmax st2))))
           (let* ((kmax (fxshr ikf 17))
                  (st0 (make-emitstate lc prev-pk ip rows src-idx chunks nb))
                  (st1 (if first st0 (push-flat " " st0)))
                  (st2 (emit-node nd indent kmax st1)))
             (emit-inline-items (cdr items) nil indent kmax st2))))))
 
-  ;; Emits elements of items separated by single spaces on the current line (skips doomed flat-safe-list-p when head
-  ;; wants ALMAP1 row; runs zero-EmitState `emit-inline-atoms` across consecutive flat commentless atoms).
+  ;; Emits elements of items separated by single spaces on the current line (runs zero-EmitState `emit-inline-atoms`
+  ;; across consecutive flat commentless atoms; whole flat lists are already handled once in `emit-node`).
   (def- emit-inline-items ((items (list any)) (first bool) (indent i64) (kmax i64) (st EmitState)) -> EmitState
-    (cond
-      ((null items) st)
-      ((and first (fx> kmax 0) (fx<= kmax 80)
-            (or (null (emitstate-src-idx st)) (fx= (len (vec-ref (car items) 6)) 0))
-            (flat-safe-list-p items kmax (not (null (emitstate-src-idx st)))))
-       (push-flat (strbuf-to-str (emit-flat-list-sb items t (strbuf-new kmax))) st))
-      (t
-       (let ((nd (car items)))
-         (if (and (eq (vec-ref nd 0) 'atom) (null (vec-ref nd 8)) (null (vec-ref nd 9))
-                  (or (not first) (fx> (es-col st) 1) (fx= indent 0))
-                  (atom-flat-p (vec-ref nd 1)))
-           (let ((ikf (fxor (if first 1 0) (fxor (fxshl indent 1) (fxshl kmax 17))))
-                 (lc (fxand (emitstate-pos-pk st) 72057594037927935)))
-             (emit-inline-atoms items ikf lc (emitstate-chunks st) (emitstate-nbytes st)
-                                (emitstate-rows st) (emitstate-idx-pk st) (emitstate-prev-pk st)
-                                (emitstate-src-idx st)))
-           (let* ((st1 (if first st (push-flat " " st)))
-                  (st2 (emit-node nd indent kmax st1)))
-             (emit-inline-items (cdr items) nil indent kmax st2)))))))
+    (if (null items)
+      st
+      (let ((nd (car items)))
+        (if (and (eq (vec-ref nd 0) 'atom) (null (vec-ref nd 8)) (null (vec-ref nd 9))
+                 (or (not first) (fx> (es-col st) 1) (fx= indent 0))
+                 (atom-flat-p (vec-ref nd 1)))
+          (let ((ikf (fxor (if first 1 0) (fxor (fxshl indent 1) (fxshl kmax 17))))
+                (lc (fxand (emitstate-pos-pk st) 72057594037927935)))
+            (emit-inline-atoms items ikf lc (emitstate-chunks st) (emitstate-nbytes st)
+                               (emitstate-rows st) (emitstate-idx-pk st) (emitstate-prev-pk st)
+                               (emitstate-src-idx st)))
+          (let* ((st1 (if first st (push-flat " " st)))
+                 (st2 (emit-node nd indent kmax st1)))
+            (emit-inline-items (cdr items) nil indent kmax st2))))))
 
   ;; Emits each element of items on its own line indented by child-indent.
   (def- emit-block-items ((items (list any)) (child-indent i64) (st EmitState)) -> EmitState
@@ -926,26 +937,33 @@
                     ((and (fx= (es-col st) 1) (fx> indent 0))
                      (push-spaces indent st))
                     (t st)))
-                (st1 (if (and (eq k 'raw) (vec-ref p 2) (es-at-byte0 st0))
-                       (push-nl st0)
-                       st0))
-                (want (want-row-p node (emitstate-src-idx st1)))
-                (saved-par (es-parent st1))
-                (my-idx (es-next-idx st1))
-                (sl (es-line st1))
-                (sc (es-col st1))
+                (sidx (emitstate-src-idx st0))
                 (km1 (if (fx> kmax 0)
                        kmax
                        (let ((m (emit-node-meta node)))
                          (if (fx= (fxand m 1075838976) 1073741824)
                            (let ((fl (fxand (fxshr m 22) 255))) (if (fx<= fl 80) fl 0))
-                           0))))
-                (st2 (emit-node-body node indent km1 (open-row want st1)))
-                (st3 (close-row want node saved-par my-idx sl sc st2))
-                (st4 (if (and (eq k 'raw) (vec-ref p 1) (fx> (es-col st3) 1))
-                       (push-nl st3)
-                       st3)))
-           (if (null trail) st4 (emit-trail trail indent st4)))))))
+                           0)))))
+           (if (and (eq k 'list) (fx> km1 0) (fx<= km1 80)
+                    (or (null sidx)
+                        (and (let (((mk str) (vec-ref node 6))) (fx= (string-length mk) 0))
+                             (or (null p) (let (((mk0 str) (vec-ref (car p) 6))) (fx= (string-length mk0) 0)))))
+                    (flat-safe-node-p node km1 (not (null sidx))))
+             (let ((st2 (push-flat (strbuf-to-str (emit-flat-node-sb node (strbuf-new km1))) st0)))
+               (if (null trail) st2 (emit-trail trail indent st2)))
+             (let* ((st1 (if (and (eq k 'raw) (vec-ref p 2) (es-at-byte0 st0))
+                           (push-nl st0)
+                           st0))
+                    (want (if (null sidx) nil (want-row-p node sidx)))
+                    (st2 (if want
+                           (let ((saved-par (es-parent st1)) (my-idx (es-next-idx st1))
+                                 (sl (es-line st1)) (sc (es-col st1)))
+                             (close-row t node saved-par my-idx sl sc (emit-node-body node indent km1 (open-row t st1))))
+                           (emit-node-body node indent km1 st1)))
+                    (st3 (if (and (eq k 'raw) (vec-ref p 1) (fx> (es-col st2) 1))
+                           (push-nl st2)
+                           st2)))
+               (if (null trail) st3 (emit-trail trail indent st3)))))))))
 
   ;; ---- Top-level program emission ----
 
@@ -964,18 +982,18 @@
              (st3 (ensure-bol st2)))
         (emit-top-loop (cdr items) nil st3))))
 
-  ;; Fills flat row vector from (idx . row) cons pairs in a single O(n) pass (zero HAMT).
-  (def- fill-row-list ((pairs list) (dst (!vec any))) -> (vec any)
+  ;; Fills flat row vector from (idx . row) cons pairs in a single O(n) pass (`dst` first -> `__pwf`, zero COW/rt_fbip_vec_set).
+  (def- fill-row-list ((dst (!vec any)) (pairs list)) -> (vec any)
     (if (null pairs)
       (let ((done dst)) done)
       (let ((pr (car pairs)))
-        (fill-row-list (cdr pairs) (put dst (car pr) (cdr pr))))))
+        (fill-row-list (put dst (car pr) (cdr pr)) (cdr pairs)))))
 
   ;; Converts recorded (idx . row) pairs and count into a flat vector of MapRow records.
   (def- finalize-rows ((rows list) (n i64)) -> (vec any)
     (if (or (fx<= n 0) (null rows))
       (vec)
-      (fill-row-list rows (vec-make n (cdr (car rows))))))
+      (fill-row-list (vec-make n (cdr (car rows))) rows)))
 
   ;; ---- O(N) zero-drop interior comment hoisting pass ----
 
@@ -992,24 +1010,6 @@
          (record-cmt-keys (cdr cs) (if (eq (vec-ref c 2) 'blank) seen (put seen (cmt-pos-key c) t)))))
       ((eq (vec-ref cs 2) 'blank) seen)
       (t (put seen (cmt-pos-key cs) t))))
-
-  ;; Appends non-blank comments from cs onto reversed accumulator acc in O(len cs).
-  (def- push-nonblank-cmts ((cs list) (acc list)) -> list
-    (if (null cs)
-      acc
-      (let ((c (car cs)))
-        (push-nonblank-cmts (cdr cs) (if (eq (vec-ref c 2) 'blank) acc (cons c acc))))))
-
-  ;; Linearly collects every non-blank comment across typed token vector toks[i..n) (inline vec-ref, zero struct tag check).
-  (def- collect-tok-cmts ((toks (vec lx/Tok)) (i i64) (n i64) (acc list)) -> list
-    (if (fx>= i n)
-      acc
-      (let* ((tok (vec-ref toks i))
-             (ld (lx/tok-lead tok))
-             (tr (lx/tok-trail tok))
-             (acc1 (if (null ld) acc (push-nonblank-cmts ld acc)))
-             (acc2 (if (null tr) acc1 (push-nonblank-cmts tr acc1))))
-        (collect-tok-cmts toks (fx+ i 1) n acc2))))
 
   ;; Iteratively records emitted comment keys across sibling lists via affine FBIP !map, skipping comment-free subtrees via bit 21.
   (def- collect-emitted-keys-loop ((xs list) (stk list) (seen (!map i64 bool))) -> (!map i64 bool)
@@ -1104,8 +1104,8 @@
 
   ;; Guarantees 100% zero-drop pragma-safe comment hoisting across all tokens into emits / eof-cmts in O(N).
   (def hoist-missing-comments ((toks (vec lx/Tok)) (emits list) (eof-cmts list)) -> any
-    (let* ((all0 (collect-tok-cmts toks 0 (vec-len toks) nil))
-           (all (reverse (push-nonblank-cmts eof-cmts all0))))
+    (let* ((all0 (lx/collect-tok-cmts toks))
+           (all (reverse (lx/push-nonblank-cmts eof-cmts all0))))
       (if (null all)
         (vec emits eof-cmts)
         (let* (((seen0 (!map i64 bool)) (collect-emitted-keys-loop emits nil (map)))
