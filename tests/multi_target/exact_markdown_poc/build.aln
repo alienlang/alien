@@ -1,0 +1,293 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/exact_markdown_poc/build.aln
+;;; Pure-Alien replacement for build.rs: target-conditioned link directives for embedding libexact_md_alien.a.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/multi_target/exact_markdown_poc/build.aln [--target linux|macos|windows|TRIPLE] [--format cargo|ld|ld-lines] [--lib-dir DIR] [--self-test]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Lowercase ASCII letters in s[i..n) into sb.
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (at s i))
+           (c (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+      (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))
+
+;; Split string s on '-' into non-empty token list; returns nil if any empty token or whitespace occurs.
+(def- split-dash-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (if (fx<= i start) nil (reverse (cons (sub s start n) acc))))
+    ((fx= (at s i) 45)
+     (if (fx<= i start) nil (split-dash-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc))))
+    ((or (fx<= (at s i) 32) (fx>= (at s i) 127)) nil)
+    (t (split-dash-loop s (fx+ i 1) n start acc))))
+
+;; True iff tok is a recognized single-token CPU architecture prefix.
+(def- single-arch-p ((tok str)) -> bool
+  (or (equal tok "x86_64") (equal tok "aarch64") (equal tok "arm64")
+      (equal tok "riscv64") (equal tok "i686") (equal tok "i386")
+      (equal tok "arm") (equal tok "armv7")))
+
+;; Strip a recognized leading arch token (or x86-64 pair) from triple tokens; returns remaining tokens or nil.
+(def- strip-arch ((toks (list str))) -> (list str)
+  (cond
+    ((null toks) nil)
+    ((and (equal (car toks) "x86") (not (null (cdr toks))) (equal (cadr toks) "64"))
+     (cddr toks))
+    ((single-arch-p (car toks)) (cdr toks))
+    (t nil)))
+
+;; True iff token abi is an explicitly allowlisted Linux ABI suffix.
+(def- valid-linux-abi-p ((abi str)) -> bool
+  (or (equal abi "gnu")
+      (equal abi "gnueabi")
+      (equal abi "gnueabihf")
+      (equal abi "gnuabi64")
+      (equal abi "gnux32")
+      (equal abi "musl")
+      (equal abi "musleabi")
+      (equal abi "musleabihf")
+      (equal abi "uclibc")))
+
+;; True iff token abi is a valid Windows ABI suffix.
+(def- valid-win-abi-p ((abi str)) -> bool
+  (or (equal abi "msvc") (equal abi "gnu") (equal abi "gnullvm") (equal abi "cygnus")))
+
+;; Classify post-arch triple tokens into linux, macos, windows, or "" if unsupported.
+(def- classify-triple-tail ((rest (list str))) -> str
+  (let ((n (len rest)))
+    (cond
+      ((fx= n 0) "")
+      ((and (fx= n 1) (equal (nth 0 rest) "linux")) "linux")
+      ((and (fx= n 2) (equal (nth 0 rest) "linux") (valid-linux-abi-p (nth 1 rest))) "linux")
+      ((and (fx= n 2) (or (equal (nth 0 rest) "unknown") (equal (nth 0 rest) "pc"))
+            (equal (nth 1 rest) "linux"))
+       "linux")
+      ((and (fx= n 3) (or (equal (nth 0 rest) "unknown") (equal (nth 0 rest) "pc"))
+            (equal (nth 1 rest) "linux") (valid-linux-abi-p (nth 2 rest)))
+       "linux")
+      ((and (fx= n 2) (equal (nth 0 rest) "apple") (equal (nth 1 rest) "darwin")) "macos")
+      ((and (fx= n 1) (equal (nth 0 rest) "windows")) "windows")
+      ((and (fx= n 2) (equal (nth 0 rest) "windows") (valid-win-abi-p (nth 1 rest))) "windows")
+      ((and (fx= n 2) (or (equal (nth 0 rest) "pc") (equal (nth 0 rest) "unknown"))
+            (equal (nth 1 rest) "windows"))
+       "windows")
+      ((and (fx= n 3) (or (equal (nth 0 rest) "pc") (equal (nth 0 rest) "unknown"))
+            (equal (nth 1 rest) "windows") (valid-win-abi-p (nth 2 rest)))
+       "windows")
+      (t ""))))
+
+;; Normalize an exact OS name or validated target triple into linux, macos, or windows ("" if unsupported).
+(def- normalize-target ((raw str)) -> str
+  (let* ((tr (s/trim raw))
+         (t-low (ascii-lower-loop tr 0 (len tr) (strbuf-new (len tr)))))
+    (cond
+      ((equal t-low "linux") "linux")
+      ((or (equal t-low "macos") (equal t-low "darwin")) "macos")
+      ((or (equal t-low "windows") (equal t-low "win64")) "windows")
+      (t
+       (let ((toks (split-dash-loop t-low 0 (len t-low) 0 nil)))
+         (if (null toks) "" (classify-triple-tail (strip-arch toks))))))))
+
+;; Detect the host target OS via uname -s (returns "" on unrecognized or failed uname).
+(def- host-target () -> str !exec
+  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+    (if (fx= (at r 0) 0)
+      (normalize-target (at r 1))
+      "")))
+
+;; Return the target-specific system library names required by libexact_md_alien.a.
+(def- system-libs ((target str)) -> (list str)
+  (cond
+    ((equal target "linux") (list "pthread"))
+    ((equal target "windows") (list "kernel32" "ws2_32" "bcrypt"))
+    (t nil)))
+
+;; Strictly tail-recursive helper prepending pfx to every string in xs.
+(def- prefix-lines-loop ((pfx str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (prefix-lines-loop pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
+
+;; Prepend prefix to every string in xs.
+(def- prefix-lines ((pfx str) (xs (list str))) -> (list str)
+  (prefix-lines-loop pfx xs nil))
+
+;; Strip a single trailing '/' or '\' from dir path when length > 1.
+(def- strip-trailing-sep ((d str)) -> str
+  (let ((n (len d)))
+    (if (and (fx> n 1) (or (fx= (at d (fx- n 1)) 47) (fx= (at d (fx- n 1)) 92)))
+      (sub d 0 (fx- n 1))
+      d)))
+
+;; Build Cargo-compatible link directive lines matching the former build.rs output.
+(def- cargo-lines ((target str) (lib-dir (? str))) -> (list str)
+  (let* ((head (if (and (stringp lib-dir) (fx> (len lib-dir) 0))
+                 (list (cat "cargo:rustc-link-search=native=" lib-dir)
+                       "cargo:rustc-link-lib=static=exact_md_alien")
+                 (list "cargo:rustc-link-lib=static=exact_md_alien")))
+         (tail (prefix-lines "cargo:rustc-link-lib=" (system-libs target))))
+    (append head tail)))
+
+;; Build native linker flags explicitly binding libexact_md_alien.a (never picking .so) + system libs.
+(def- ld-flags ((target str) (lib-dir (? str))) -> (list str)
+  (let* ((archive (if (and (stringp lib-dir) (fx> (len lib-dir) 0))
+                    (cat (strip-trailing-sep lib-dir) "/libexact_md_alien.a")
+                    "libexact_md_alien.a"))
+         (tail (prefix-lines "-l" (system-libs target))))
+    (cons archive tail)))
+
+;; True iff byte b is safe unquoted in a POSIX shell word.
+(def- sh-safe-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 45) (fx= b 46) (fx= b 47) (fx= b 58) (fx= b 61) (fx= b 95)))
+
+;; True iff string s contains only POSIX-shell-safe unquoted bytes and is non-empty.
+(def- sh-safe-word-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx= n 0) nil)
+    ((fx>= i n) t)
+    ((sh-safe-byte-p (at s i)) (sh-safe-word-p s (fx+ i 1) n))
+    (t nil)))
+
+;; Single-quote string s for POSIX shell word boundary preservation, escaping ' as '\''.
+(def- sh-quote-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 39))
+    (let ((b (at s i)))
+      (if (fx= b 39)
+        (sh-quote-loop s (fx+ i 1) n (strbuf-push-str! sb "'\\''"))
+        (sh-quote-loop s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+;; Quote one CLI argument for POSIX shell output only when needed.
+(def- shell-quote ((s str)) -> str
+  (if (sh-safe-word-p s 0 (len s))
+    s
+    (sh-quote-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 4)) 39))))
+
+;; Format linker flag list as a single shell-safe space-separated command fragment.
+(def- format-ld-shell-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32))))
+      (format-ld-shell-loop (cdr xs) nil (strbuf-push-str! s1 (shell-quote (car xs)))))))
+
+;; Print every line in xs.
+(def- print-lines ((xs (list str))) -> i64 !io
+  (if (null xs)
+    0
+    (progn (print (car xs)) (print-lines (cdr xs)))))
+
+;; Check one named self-test condition, returning updated failure count.
+(def- chk ((name str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn (print-err (cat "[FAIL] build.aln self-test: " name)) (fx+ fails 1))))
+
+;; Verify all target OS directives, explicit static .a binding, path quoting, and strict target validation.
+(def- run-self-test () -> i64 !io
+  (let* ((lin-c (cargo-lines "linux" "/tmp/lib"))
+         (mac-c (cargo-lines "macos" nil))
+         (win-c (cargo-lines "windows" "C:/lib"))
+         (lin-l (ld-flags "linux" "/tmp/lib"))
+         (win-l (ld-flags "windows" nil))
+         (sp-l (ld-flags "linux" "/tmp/my dir/lib"))
+         (sp-sh (format-ld-shell-loop sp-l t (strbuf-new 64)))
+         (fails (->> 0
+                  (chk "linux cargo directives"
+                       (equal lin-c (list "cargo:rustc-link-search=native=/tmp/lib"
+                                          "cargo:rustc-link-lib=static=exact_md_alien"
+                                          "cargo:rustc-link-lib=pthread")))
+                  (chk "macos cargo directives"
+                       (equal mac-c (list "cargo:rustc-link-lib=static=exact_md_alien")))
+                  (chk "windows cargo directives"
+                       (equal win-c (list "cargo:rustc-link-search=native=C:/lib"
+                                          "cargo:rustc-link-lib=static=exact_md_alien"
+                                          "cargo:rustc-link-lib=kernel32"
+                                          "cargo:rustc-link-lib=ws2_32"
+                                          "cargo:rustc-link-lib=bcrypt")))
+                  (chk "linux static .a ld flags"
+                       (equal lin-l (list "/tmp/lib/libexact_md_alien.a" "-lpthread")))
+                  (chk "windows static .a ld flags"
+                       (equal win-l (list "libexact_md_alien.a" "-lkernel32" "-lws2_32" "-lbcrypt")))
+                  (chk "space path argument boundary preserved"
+                       (and (equal sp-l (list "/tmp/my dir/lib/libexact_md_alien.a" "-lpthread"))
+                            (equal sp-sh "'/tmp/my dir/lib/libexact_md_alien.a' -lpthread")))
+                  (chk "valid triple normalization"
+                       (and (equal (normalize-target "x86-64-linux") "linux")
+                            (equal (normalize-target "x86_64-unknown-linux-gnu") "linux")
+                            (equal (normalize-target "aarch64-unknown-linux-musl") "linux")
+                            (equal (normalize-target "aarch64-apple-darwin") "macos")
+                            (equal (normalize-target "x86-64-pc-windows-msvc") "windows")))
+                  (chk "reject invalid targets and non-allowlisted Linux ABIs"
+                       (and (equal (normalize-target "notlinux") "")
+                            (equal (normalize-target "aarch64-apple-ios") "")
+                            (equal (normalize-target "x86_64-linux-android") "")
+                            (equal (normalize-target "x86_64-unknown-linux-foobar") "")
+                            (equal (normalize-target "x86_64-linux-windows10") "")
+                            (equal (normalize-target "aarch64-linux-android21") "")
+                            (equal (normalize-target "x86_64-linux-ios17") "")
+                            (equal (normalize-target "x86_64-linux-bogus") "")
+                            (equal (normalize-target "notwindows") "")
+                            (equal (normalize-target "") "")))
+                  (chk "explicit empty --target rejected distinct from omitted"
+                       (let ((p-empty (parse-args (list "--target" "") nil "" "cargo" nil nil))
+                             (p-omit (parse-args nil nil "" "cargo" nil nil)))
+                         (and (at p-empty 0)
+                              (equal (at p-empty 1) "")
+                              (equal (normalize-target (at p-empty 1)) "")
+                              (not (at p-omit 0))))))))
+    (if (fx= fails 0)
+      (progn (print "BUILD_LINK_FLAGS: PASS (linux, macos, windows)") 0)
+      1)))
+
+;; Parse CLI arguments into (has-target target format lib-dir self-test err).
+(def- parse-args ((args (list str)) (has-target bool) (target str) (fmt str) (lib-dir (? str)) (st bool)) -> (vec any)
+  (if (null args)
+    (vec has-target target fmt lib-dir st "")
+    (let ((a (car args)))
+      (cond
+        ((equal a "--self-test") (parse-args (cdr args) has-target target fmt lib-dir t))
+        ((and (equal a "--target") (not (null (cdr args))))
+         (parse-args (cddr args) t (cadr args) fmt lib-dir st))
+        ((and (equal a "--format") (not (null (cdr args))))
+         (parse-args (cddr args) has-target target (cadr args) lib-dir st))
+        ((and (equal a "--lib-dir") (not (null (cdr args))))
+         (parse-args (cddr args) has-target target fmt (cadr args) st))
+        (t (vec has-target target fmt lib-dir st (cat "unknown or incomplete argument: " a)))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((env-dir (sh/getenv "EXACT_MD_ALIEN_LIB_DIR"))
+         (init-dir (if (and (stringp env-dir) (fx> (len env-dir) 0)) env-dir nil))
+         (parsed (parse-args (cdr (sys-argv)) nil "" "cargo" init-dir nil))
+         (has-target (at parsed 0))
+         (raw-target (at parsed 1))
+         (fmt (at parsed 2))
+         (lib-dir (at parsed 3))
+         (self-test (at parsed 4))
+         (err (at parsed 5)))
+    (cond
+      ((not (equal err ""))
+       (progn (print-err (cat "[FAIL] build.aln: " err)) 2))
+      (self-test (run-self-test))
+      (t
+       (let ((target (if has-target (normalize-target raw-target) (host-target))))
+         (cond
+           ((equal target "")
+            (progn (print-err (cat "[FAIL] build.aln: unsupported target "
+                                   (if has-target (cat "'" raw-target "'") "<host>")))
+                   2))
+           ((equal fmt "cargo")
+            (print-lines (cargo-lines target lib-dir)))
+           ((equal fmt "ld")
+            (progn (print (format-ld-shell-loop (ld-flags target lib-dir) t (strbuf-new 64))) 0))
+           ((equal fmt "ld-lines")
+            (print-lines (ld-flags target lib-dir)))
+           (t
+            (progn (print-err (cat "[FAIL] build.aln: unsupported format " fmt)) 2))))))))

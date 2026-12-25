@@ -1,37 +1,27 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/exact_markdown_poc/run_poc.aln
-;;; End-to-end exact-markdown embedding PoC driver (every failure is fatal; missing optional tools print [SKIP]):
-;;; 1. Preflights EXACT_DIR (pinned read-only commit 3efd4d8345a4047724372575238f54b4a1822c86) and optional tools.
-;;; 2. Compiles exact_md.aln to a fresh libexact_md_alien.a + exact_md_alien.h (stale artifacts are deleted first).
-;;; 3. Runs the exact_md_unit.aln internal checks and builds exact_md_alien.wasm (wasm32 is a real target: no skip).
-;;; 4. Checks the Unicode tables against rustc (gen_unicode_tables.rs), compiles exact/markdown with rustc -O (no
-;;;    cargo), extracts the 20 bench/markdown/docs.mjs documents, and runs rust_diff_harness.rs (corpus + docs parity,
-;;;    benchmark) and diff_fuzz.rs (deterministic differential fuzzer, 100,000 cases by default).
-;;; 5. Runs wasm_parity.aln (+ thin wasm_parity_shim.mjs) on the corpus + all documents under Node and Bun against the dumped Rust output.
-;;; Env: EXACT_DIR, EXACT_POC_SCRATCH (default: fresh mktemp dir, removed unless a check fails), EXACT_POC_ITERS (5),
+;;; Pure-Alien end-to-end exact-markdown embedding PoC driver (zero Rust dependency; every failure is fatal):
+;;; 1. Compiles exact_md.aln to fresh libexact_md_alien.a + exact_md_alien.h and C-ABI shared libexact_md_alien.so.
+;;; 2. Verifies target-conditioned link directives via build.aln --self-test.
+;;; 3. Runs exact_md_unit.aln internal checks and builds exact_md_alien.wasm (wasm32 is a real target: no skip).
+;;; 4. Verifies exact_md.aln Unicode tables via Pure-Alien gen_unicode_tables.aln --check.
+;;; 5. Compiles and runs Pure-Alien diff_harness.aln (40-case corpus + 20 generated stress docs, direct-vs-C-ABI
+;;;    parity, golden assertions, alternating benchmark) and diff_fuzz.aln (5 phases + 12 C-ABI contract checks
+;;;    + 6 scaling checks, 100,000 cases by default).
+;;; 6. Runs wasm_parity.aln (+ thin wasm_parity_shim.mjs) on the corpus + all 20 documents under Node and Bun.
+;;; Env: EXACT_POC_SCRATCH (default: fresh mktemp dir, removed unless a check fails), EXACT_POC_ITERS (5),
 ;;; EXACT_POC_FUZZ_CASES (100000), EXACT_POC_FUZZ_SEED (42).
 
 (import sh :as sh)
 (import str :as s)
-(import sjson :as sj)
 
-;; Pinned commit hash for the read-only exact oracle checkout.
-(def exact-pinned-commit () -> str
-  "3efd4d8345a4047724372575238f54b4a1822c86")
-
-;; Number of documents bench/markdown/docs.mjs generates at the pinned commit.
+;; Number of stress documents generated and verified across native C-ABI and Wasm32.
 (def expected-doc-count () -> i64 20)
 
-;; Non-ASCII char::is_whitespace code points that unicode-ws-p in exact_md.aln hardcodes.
-(def expected-ws-list () -> str
-  "133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288")
-
-;; Resolve an optional host tool path by checking absolute paths and PATH.
+;; Resolve an optional host tool path by checking PATH and fallback absolute paths.
 (def find-tool ((name str) (extra-paths (list str))) -> (? str) (!fs-ro !exec)
   (let ((w (sh/which name)))
-    (if (not (null w))
-      w
-      (find-tool-in extra-paths))))
+    (if (not (null w)) w (find-tool-in extra-paths))))
 
 ;; Probe a list of candidate absolute paths for an executable file.
 (def find-tool-in ((paths (list str))) -> (? str) !fs-ro
@@ -40,53 +30,11 @@
     ((sh/exec-p (car paths)) (car paths))
     (t (find-tool-in (cdr paths)))))
 
-;; Verify that EXACT_DIR is at the pinned commit and has a clean working tree.
-(def verify-exact-readonly ((exact-dir str) (phase str)) -> bool (!io !exec)
-  (let* ((h-res (sh/exec-cmd (list "git" "-C" exact-dir "rev-parse" "HEAD") ""))
-         (h-rc (at h-res 0))
-         (head (s/trim (at h-res 1)))
-         (st-res (sh/exec-cmd (list "git" "-C" exact-dir "status" "--porcelain") ""))
-         (st-rc (at st-res 0))
-         (st-out (s/trim (at st-res 1))))
-    (cond
-      ((not (fx= h-rc 0))
-       (progn (print-err (cat "[FAIL] exact git rev-parse failed (" phase ")")) nil))
-      ((not (equal head (exact-pinned-commit)))
-       (progn (print-err (cat "[FAIL] exact HEAD mismatch (" phase "): got " head ", want " (exact-pinned-commit))) nil))
-      ((or (not (fx= st-rc 0)) (not (equal st-out "")))
-       (progn (print-err (cat "[FAIL] exact working tree dirty (" phase "): " st-out)) nil))
-      (t t))))
-
-;; Extract generated stress documents from exact/bench/markdown/docs.mjs using Node, returning the count (0 on error).
-(def extract-docs-mjs ((node-bin str) (exact-dir str) (docs-out-dir str)) -> i64 (!io !fs !exec)
-  (let* ((docs-mjs (cat exact-dir "/bench/markdown/docs.mjs"))
-         (js (cat
-               "import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';\n"
-               "const src = readFileSync(" (sj/encode docs-mjs) ", 'utf8');\n"
-               "const idx = src.indexOf('function corpus(');\n"
-               "const body = src.slice(src.indexOf('class PyRandom'), idx);\n"
-               "const fn = new Function(body + '; const out = {}; seed1044(out); malformed(out); wide(out); unicode(out); return out;');\n"
-               "const out = fn();\n"
-               "mkdirSync(" (sj/encode docs-out-dir) ", { recursive: true });\n"
-               "let cnt = 0;\n"
-               "for (const [k, v] of Object.entries(out)) {\n"
-               "  writeFileSync(" (sj/encode docs-out-dir) " + '/' + k + '.md', v);\n"
-               "  cnt++;\n"
-               "}\n"
-               "console.log(cnt);\n"))
-         (res (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) "")))
-    (if (fx= (at res 0) 0)
-      (let ((n (int (s/trim (at res 1)))))
-        (if (numberp n) n 0))
-      (progn
-        (print-err (cat "[FAIL] extracting docs.mjs: " (at res 2)))
-        0))))
-
 ;; Format integer milliseconds.
 (def fmt-ms ((ms i64)) -> str
   (cat (str ms) " ms"))
 
-;; Host load snapshot (/proc/loadavg first three fields) printed next to every timing.
+;; Host load snapshot (/proc/loadavg first three fields) printed next to benchmark timings.
 (def load-avg () -> str !fs-ro
   (if (sh/file-p "/proc/loadavg")
     (let ((parts (s/split-ws (read-file "/proc/loadavg"))))
@@ -123,17 +71,37 @@
 (def clean-artifacts ((scratch str)) -> bool (!fs-ro !exec)
   (sh/rm-rf (cat scratch "/build")))
 
-;; Compile exact_md.aln (minus its C-ABI export section) + exact_md_unit.aln to a binary and run it.
-(def run-unit-checks ((alien-bin str) (poc-dir str) (bdir str)) -> i64 (!io !fs-ro !fs !exec)
+;; Resolve build/alien-run when running from the repository root.
+(def resolve-alien-run ((repo str)) -> str !fs-ro
+  (let ((b (sh/path-join repo "build/alien-run")))
+    (if (sh/file-p b) b "alien-run")))
+
+;; Extract exact_md.aln prefix before ';; 10. C-ABI Export' (returns "" on missing marker).
+(def exact-md-core ((poc-dir str)) -> str !fs-ro
   (let* ((src (read-file (cat poc-dir "/exact_md.aln")))
-         (cut (string-find src ";; 10. C-ABI Export" 0))
+         (cut (string-find src ";; 10. C-ABI Export" 0)))
+    (if (fx< cut 0) "" (sub src 0 cut))))
+
+;; Run Pure-Alien build.aln --self-test to verify Linux/macOS/Windows link directives.
+(def run-build-flags-check ((repo str) (poc-dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((alien-run (resolve-alien-run repo))
+         (r (sh/exec-cmd (list alien-run "--lib-dir" (sh/path-join repo "lib")
+                               (cat poc-dir "/build.aln") "--self-test") "")))
+    (show-output r)
+    (if (fx= (at r 0) 0)
+      (pass-step "build.aln link directives self-test (linux, macos, windows)")
+      (fail-step (cat "build.aln --self-test rc=" (str (at r 0)))))))
+
+;; Compile exact_md.aln (minus C-ABI export) + exact_md_unit.aln to a binary and run it.
+(def run-unit-checks ((alien-bin str) (poc-dir str) (bdir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((core (exact-md-core poc-dir))
          (unit (read-file (cat poc-dir "/exact_md_unit.aln")))
          (ut-src (cat bdir "/exact_md_unit_all.aln"))
          (ut-bin (cat bdir "/exact_md_unit")))
-    (if (fx< cut 0)
+    (if (equal core "")
       (fail-step "exact_md.aln has no ';; 10. C-ABI Export' section marker")
       (progn
-        (write-file ut-src (cat (sub src 0 cut) "\n" unit))
+        (write-file ut-src (cat core "\n" unit))
         (let ((c (sh/exec-cmd (list alien-bin "-O2" "--file" ut-src "--bin" ut-bin) "")))
           (if (not (fx= (at c 0) 0))
             (fail-step (cat "unit checks compile: " (at c 2)))
@@ -143,100 +111,159 @@
                 (pass-step "exact_md_unit.aln internal checks")
                 (fail-step (cat "exact_md_unit.aln rc=" (str (at r 0))))))))))))
 
-;; Regenerate the Unicode tables with rustc and check exact_md.aln embeds exactly the same data.
-(def check-unicode-tables ((rustc-bin str) (poc-dir str) (bdir str)) -> i64 (!io !fs-ro !exec)
-  (let* ((gen-bin (cat bdir "/gen_unicode_tables"))
-         (c (sh/exec-cmd (list rustc-bin "-O" (cat poc-dir "/gen_unicode_tables.rs") "-o" gen-bin) "")))
-    (if (not (fx= (at c 0) 0))
-      (fail-step (cat "gen_unicode_tables.rs compile: " (at c 2)))
-      (let* ((r (sh/exec-cmd (list gen-bin) ""))
-             (lines (s/split-lines (at r 1)))
-             (src (read-file (cat poc-dir "/exact_md.aln"))))
-        (cond
-          ((or (not (fx= (at r 0) 0)) (fx< (length lines) 2))
-           (fail-step "gen_unicode_tables run"))
-          ((< (string-find src (cat "\"" (nth 0 lines) "\"") 0) 0)
-           (fail-step "exact_md.aln alnum-range-tbl differs from rustc char::is_alphanumeric (rerun gen_unicode_tables.rs)"))
-          ((not (equal (nth 1 lines) (expected-ws-list)))
-           (fail-step (cat "rustc char::is_whitespace set changed: " (nth 1 lines))))
-          (t (pass-step "Unicode tables match rustc char::is_alphanumeric / char::is_whitespace")))))))
+;; Verify exact_md.aln Unicode tables against Pure-Alien gen_unicode_tables.aln.
+(def check-unicode-tables ((repo str) (poc-dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((alien-run (resolve-alien-run repo))
+         (r (sh/exec-cmd (list alien-run "--lib-dir" (sh/path-join repo "lib")
+                               (cat poc-dir "/gen_unicode_tables.aln") "--check"
+                               (cat poc-dir "/exact_md.aln")) "")))
+    (show-output r)
+    (if (fx= (at r 0) 0)
+      (pass-step "gen_unicode_tables.aln: alnum-range-tbl and unicode-ws-p verified")
+      (fail-step (cat "gen_unicode_tables.aln --check rc=" (str (at r 0)))))))
+
+;; Filter non-empty lines from build.aln --format ld-lines output (preserving exact argument boundaries).
+(def- non-empty-lines ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (s/rstrip-nl (car xs))))
+      (non-empty-lines (cdr xs) (if (fx> (len x) 0) (cons x acc) acc)))))
+
+;; Explicit static archive link + execute smoke test against libexact_md_alien.a and exact_md_alien.h.
+;; Runs BEFORE libexact_md_alien.so exists so the linker physically binds only libexact_md_alien.a.
+(def run-static-archive-smoke ((repo str) (poc-dir str) (cc-bin str) (bdir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((alien-run (resolve-alien-run repo))
+         (fr (sh/exec-cmd (list alien-run "--lib-dir" (sh/path-join repo "lib")
+                                (cat poc-dir "/build.aln") "--format" "ld-lines" "--lib-dir" bdir) ""))
+         (flags (non-empty-lines (s/split-lines (at fr 1)) nil))
+         (want-a (cat bdir "/libexact_md_alien.a")))
+    (if (or (not (fx= (at fr 0) 0)) (null flags) (not (equal (car flags) want-a)))
+      (fail-step (cat "static .a smoke: build.aln did not emit explicit " want-a " (rc=" (str (at fr 0)) ")"))
+      (let* ((c-path (cat bdir "/static_smoke.c"))
+             (bin-path (cat bdir "/static_smoke"))
+             (c-src (cat
+                      "#include <stdio.h>\n"
+                      "#include <string.h>\n"
+                      "#include <stdbool.h>\n"
+                      "#include \"exact_md_alien.h\"\n"
+                      "int main(void) {\n"
+                      "  if (alien_lib_init() != 0) return 10;\n"
+                      "  const char *src = \"# Hello *world*\";\n"
+                      "  const char *want = \"{\\\"p\\\":[[0,15,1,1,0,0]],\\\"s\\\":[[9,14,2,\\\"\\\"]],\\\"h\\\":[[0,2],[8,9],[14,15]],\\\"r\\\":[]}\";\n"
+                      "  char tiny[4];\n"
+                      "  long long q = exact_md_style_wire((const unsigned char*)src, (long long)strlen(src), false, 0, 0, (unsigned char*)tiny, 4);\n"
+                      "  if (q != -(long long)strlen(want)) return 11;\n"
+                      "  char out[256];\n"
+                      "  long long w = exact_md_style_wire((const unsigned char*)src, (long long)strlen(src), false, 0, 0, (unsigned char*)out, (long long)sizeof(out));\n"
+                      "  if (w != (long long)strlen(want) || memcmp(out, want, (size_t)w) != 0) return 12;\n"
+                      "  const unsigned char bad[3] = {'a', 0xff, 'b'};\n"
+                      "  long long b = exact_md_style_wire(bad, 3, false, 0, 0, (unsigned char*)out, (long long)sizeof(out));\n"
+                      "  const char *err = alien_last_error();\n"
+                      "  if (b != 0 || !err || err[0] == '\\0') return 13;\n"
+                      "  if (alien_lib_thread_detach() != 0) return 14;\n"
+                      "  if (alien_lib_shutdown() != 0) return 15;\n"
+                      "  puts(\"STATIC_A_SMOKE: PASS\");\n"
+                      "  return 0;\n"
+                      "}\n"))
+             (_ (write-file c-path c-src))
+             (cc-args (append (list cc-bin "-O2" "-I" bdir c-path) (append flags (list "-o" bin-path))))
+             (cr (sh/exec-cmd cc-args "")))
+        (if (not (fx= (at cr 0) 0))
+          (fail-step (cat "static .a link failed: " (at cr 2)))
+          (let ((rr (sh/exec-cmd (list bin-path) "")))
+            (show-output rr)
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "STATIC_A_SMOKE: PASS"))
+              (pass-step "static libexact_md_alien.a + exact_md_alien.h link & execute smoke test")
+              (fail-step (cat "static .a smoke run rc=" (str (at rr 0)))))))))))
+
+;; Concatenate a list of source files separated by newlines into !strbuf.
+(def- concat-files-loop ((paths (list str)) (sb !strbuf)) -> str !fs-ro
+  (if (null paths)
+    (strbuf-to-str sb)
+    (let (((s1 !strbuf) (strbuf-push-byte! sb 10)))
+      (concat-files-loop (cdr paths) (strbuf-push-str! s1 (read-file (car paths)))))))
+
+;; Compile a Pure-Alien driver (core + extra-paths) to .o and link against libexact_md_alien.so.
+(def build-cabi-driver ((alien-bin str) (cc-bin str) (core str) (extra-paths (list str)) (bdir str) (stem str))
+                       -> (pair bool str) (!fs-ro !fs !exec)
+  (let* ((comb (cat bdir "/" stem "_all.aln"))
+         (obj (cat bdir "/" stem ".o"))
+         (bin (cat bdir "/" stem))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (len core) 16384)) core)))
+    (write-file comb (concat-files-loop extra-paths sb0))
+    (let ((cr (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" obj "-O2" "--file" comb) "")))
+      (if (not (fx= (at cr 0) 0))
+        (cons nil (cat stem " compile: " (at cr 2)))
+        (let ((lr (sh/exec-cmd (list cc-bin "-O2" obj (cat "-L" bdir) "-lexact_md_alien"
+                                     (cat "-Wl,-rpath," bdir) "-lpthread" "-o" bin) "")))
+          (if (not (fx= (at lr 0) 0))
+            (cons nil (cat stem " link: " (at lr 2)))
+            (cons t bin)))))))
 
 ;; Run wasm_parity.aln under one JS runtime (node or bun); missing runtime is a skip.
-(def run-wasm-parity ((label str) (bin (? str)) (repo str) (poc-dir str) (wasm-path str) (exp-dir str) (docs-dir str)) -> i64 (!io !fs-ro !exec)
+(def run-wasm-parity ((label str) (bin (? str)) (repo str) (poc-dir str) (wasm-path str) (exp-dir str) (docs-dir str))
+                     -> i64 (!io !fs-ro !exec)
   (if (null bin)
     (skip-step (cat "wasm32 parity (" label "): " label " not found"))
-    (let* ((alien-run (let ((b (sh/path-join repo "build/alien-run"))) (if (sh/file-p b) b "alien-run")))
+    (let* ((alien-run (resolve-alien-run repo))
            (r (sh/exec-cmd (list alien-run "--lib-dir" (sh/path-join repo "lib")
-                                 (cat poc-dir "/wasm_parity.aln") bin wasm-path exp-dir docs-dir (str (expected-doc-count))) "")))
+                                 (cat poc-dir "/wasm_parity.aln") bin wasm-path exp-dir docs-dir
+                                 (str (expected-doc-count))) "")))
       (show-output r)
       (if (fx= (at r 0) 0)
-        (pass-step (cat "wasm32 parity (" label "): corpus + every document within the 4 MiB arena"))
+        (pass-step (cat "wasm32 parity (" label "): corpus + all " (str (expected-doc-count)) " docs within 4 MiB arena"))
         (fail-step (cat "wasm32 parity (" label ") rc=" (str (at r 0))))))))
 
-;; Link a Rust driver against the exact_markdown rlib and the fresh libexact_md_alien.a in bdir.
-(def link-rust ((rustc-bin str) (rlib-path str) (bdir str) (src str) (out str)) -> any !exec
-  (sh/exec-cmd (list rustc-bin "--edition" "2021" "-O"
-                     "--extern" (cat "exact_markdown=" rlib-path)
-                     "-L" (cat "native=" bdir) "-l" "static=exact_md_alien" "-l" "pthread"
-                     src "-o" out)
-               ""))
-
-;; Oracle stage: Unicode table sync, rustc rlib, docs extraction, diff harness, fuzzer, and wasm parity.
-(def run-oracle ((repo str) (poc-dir str) (bdir str) (exact-dir str) (rustc-bin str) (node-bin (? str)) (bun-bin (? str))
-                 (wasm-path str) (alien-info str)) -> (list i64) (!io !fs-ro !fs !exec)
-  (let* ((tbl (check-unicode-tables rustc-bin poc-dir bdir))
-         (rlib-path (cat bdir "/libexact_markdown.rlib"))
-         (md-lib-rs (cat exact-dir "/markdown/src/lib.rs"))
-         (rlib-cmd (list rustc-bin "--edition" "2021" "--crate-type" "rlib" "--crate-name" "exact_markdown" "-O" md-lib-rs "-o" rlib-path))
-         (r-cold (sh/exec-timed rlib-cmd ""))
-         (r-warm (sh/exec-timed rlib-cmd "")))
-    (if (not (fx= (at r-cold 0) 0))
-      (list tbl (fail-step (cat "rustc libexact_markdown: " (at r-cold 2))))
-      (let* ((harness-bin (cat bdir "/rust_diff_harness"))
-             (fuzz-bin (cat bdir "/diff_fuzz"))
-             (lh (link-rust rustc-bin rlib-path bdir (cat poc-dir "/rust_diff_harness.rs") harness-bin))
-             (lf (link-rust rustc-bin rlib-path bdir (cat poc-dir "/diff_fuzz.rs") fuzz-bin)))
-        (cond
-          ((not (fx= (at lh 0) 0)) (list tbl (fail-step (cat "rustc harness link: " (at lh 2)))))
-          ((not (fx= (at lf 0) 0)) (list tbl (fail-step (cat "rustc diff_fuzz link: " (at lf 2)))))
-          (t
-           (let* ((docs-dir (cat bdir "/docs"))
-                  (exp-dir (cat bdir "/expected"))
-                  (ndocs (if (null node-bin) 0 (extract-docs-mjs node-bin exact-dir docs-dir)))
-                  (docs-step (cond
-                               ((null node-bin) (skip-step "docs.mjs extraction + document parity: node not found"))
-                               ((fx= ndocs (expected-doc-count)) (pass-step (cat (str ndocs) " documents extracted from bench/markdown/docs.mjs")))
-                               (t (fail-step (cat "docs.mjs produced " (str ndocs) " documents, expected " (str (expected-doc-count)))))))
-                  (iters (sh/getenv-or "EXACT_POC_ITERS" "5"))
-                  (h-args (append (list harness-bin "--iters" iters "--dump-expected" exp-dir)
-                                  (if (null node-bin) nil (list "--docs-dir" docs-dir "--expect-docs" (str (expected-doc-count))))))
-                  (load0 (load-avg))
-                  (hr (sh/exec-cmd h-args ""))
-                  (load1 (load-avg))
-                  (h-step (progn
-                            (show-output hr)
-                            (print (cat "  (benchmark host " load0 " before, " load1 " after; per-document time = median of " iters " alternating runs)"))
-                            (if (fx= (at hr 0) 0)
-                              (pass-step "rust_diff_harness: corpus + documents byte-identical to exact_markdown::wire::style")
-                              (fail-step (cat "rust_diff_harness rc=" (str (at hr 0)))))))
-                  (fz-cases (sh/getenv-or "EXACT_POC_FUZZ_CASES" "100000"))
-                  (fz-seed (sh/getenv-or "EXACT_POC_FUZZ_SEED" "42"))
-                  (fr (sh/exec-cmd (list fuzz-bin "--seed" fz-seed "--cases" fz-cases "--max-secs" "900") ""))
-                  (f-step (progn
-                            (show-output fr)
-                            (if (fx= (at fr 0) 0)
-                              (pass-step (cat "diff_fuzz: " fz-cases " cases, seed " fz-seed ", 0 mismatches"))
-                              (fail-step (cat "diff_fuzz rc=" (str (at fr 0)))))))
-                  (w-steps (if (or (null node-bin) (not (fx= ndocs (expected-doc-count))))
-                             (list (skip-step "wasm32 parity: needs the extracted docs.mjs documents"))
-                             (list (run-wasm-parity "node" node-bin repo poc-dir wasm-path exp-dir docs-dir)
-                                   (run-wasm-parity "bun" bun-bin repo poc-dir wasm-path exp-dir docs-dir)))))
-             (print "")
-             (print "=== Comparison Table (Alien vs rustc -O) ===")
-             (print (cat "  Alien  : " alien-info))
-             (print (cat "  Rust   : cold=" (fmt-ms (at r-cold 3)) " warm=" (fmt-ms (at r-warm 3))
-                         " size=" (str (sh/file-size rlib-path)) " B (libexact_markdown.rlib)"))
-             (append (list tbl docs-step h-step f-step) w-steps))))))))
+;; Run Pure-Alien C-ABI differential harness, differential fuzzer, and Wasm32 parity checks.
+(def run-cabi-and-wasm ((repo str) (alien-bin str) (cc-bin str) (poc-dir str) (bdir str) (so-path str)
+                        (wasm-path str) (wasm-ok bool) (node-bin (? str)) (bun-bin (? str))) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((core (exact-md-core poc-dir))
+         (so-res (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--lib" "--lib-prefix" "emd_"
+                                    "--lib-tc=r15" "-O2" "--link-shared" so-path "--file"
+                                    (cat poc-dir "/exact_md.aln")) "")))
+    (cond
+      ((equal core "") (list (fail-step "exact_md.aln missing C-ABI section marker")))
+      ((not (fx= (at so-res 0) 0)) (list (fail-step (cat "libexact_md_alien.so build: " (at so-res 2)))))
+      (t
+       (let* ((so-step (pass-step (cat "Alien libexact_md_alien.so built (" (str (sh/file-size so-path)) " B)")))
+              (hb (build-cabi-driver alien-bin cc-bin core
+                                     (list (cat poc-dir "/goldens_corpus.aln")
+                                           (cat poc-dir "/goldens_docs.aln")
+                                           (cat poc-dir "/diff_harness.aln"))
+                                     bdir "diff_harness"))
+              (fb (build-cabi-driver alien-bin cc-bin core
+                                     (list (cat poc-dir "/diff_fuzz.aln"))
+                                     bdir "diff_fuzz")))
+         (cond
+           ((not (car hb)) (list so-step (fail-step (cdr hb))))
+           ((not (car fb)) (list so-step (fail-step (cdr fb))))
+           (t
+            (let* ((docs-dir (cat bdir "/docs"))
+                   (exp-dir (cat bdir "/expected"))
+                   (iters (sh/getenv-or "EXACT_POC_ITERS" "5"))
+                   (load0 (load-avg))
+                   (hr (sh/exec-cmd (list (cdr hb) "--gen-docs" docs-dir "--dump-expected" exp-dir
+                                          "--expect-docs" (str (expected-doc-count)) "--iters" iters) ""))
+                   (load1 (load-avg))
+                   (h-step (progn
+                             (show-output hr)
+                             (print (cat "  (host " load0 " before, " load1 " after; median of " iters " alternating runs)"))
+                             (if (fx= (at hr 0) 0)
+                               (pass-step "diff_harness.aln: 40 corpus cases + 20 stress docs direct-vs-C-ABI parity")
+                               (fail-step (cat "diff_harness.aln rc=" (str (at hr 0)))))))
+                   (fz-cases (sh/getenv-or "EXACT_POC_FUZZ_CASES" "100000"))
+                   (fz-seed (sh/getenv-or "EXACT_POC_FUZZ_SEED" "42"))
+                   (fr (sh/exec-cmd (list (cdr fb) "--seed" fz-seed "--cases" fz-cases "--max-secs" "900") ""))
+                   (f-step (progn
+                             (show-output fr)
+                             (if (fx= (at fr 0) 0)
+                               (pass-step (cat "diff_fuzz.aln: " fz-cases " cases, seed " fz-seed ", 0 mismatches + contracts + scaling"))
+                               (fail-step (cat "diff_fuzz.aln rc=" (str (at fr 0)))))))
+                   (w-steps (if (or (not wasm-ok) (not (fx= (at hr 0) 0)))
+                              (list (fail-step "wasm32 parity: prerequisite artifact or expected dump failed"))
+                              (list (run-wasm-parity "node" node-bin repo poc-dir wasm-path exp-dir docs-dir)
+                                    (run-wasm-parity "bun" bun-bin repo poc-dir wasm-path exp-dir docs-dir)))))
+              (append (list so-step h-step f-step) w-steps)))))))))
 
 ;; Main PoC driver entrypoint.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
@@ -248,14 +275,14 @@
          (env-scratch (sh/getenv "EXACT_POC_SCRATCH"))
          (user-scratch (if (and (stringp env-scratch) (fx> (len env-scratch) 0)) env-scratch nil))
          (resolved (sh/resolve-scratch-dir user-scratch "exact-poc"))
-         (exact-dir (sh/getenv-or "EXACT_DIR" (cat repo "/../exact")))
-         (rustc-bin (find-tool "rustc" (list "/usr/bin/rustc")))
          (ar-bin (find-tool "llvm-ar" (list "/opt/llvm/bin/llvm-ar" "/usr/bin/ar")))
+         (cc-bin (find-tool "cc" (list "/usr/bin/cc" "/usr/bin/gcc" "/usr/bin/clang")))
          (node-bin (find-tool "node" (list "/usr/local/bin/node" "/usr/bin/node")))
          (bun-bin (find-tool "bun" (list "/usr/local/bin/bun" "/usr/bin/bun"))))
-    (print "=== Exact-Markdown Embedding PoC ===")
+    (print "=== Exact-Markdown Embedding PoC (Pure Alien) ===")
     (if (null resolved)
-      (fail-step (cat "refusing unsafe or unavailable scratch directory: " (if (null user-scratch) "<mktemp-failed>" user-scratch)))
+      (fail-step (cat "refusing unsafe or unavailable scratch directory: "
+                      (if (null user-scratch) "<mktemp-failed>" user-scratch)))
       (let* ((scratch (car resolved))
              (own-scratch (cdr resolved))
              (bdir (cat scratch "/build")))
@@ -265,14 +292,16 @@
         (let* ((obj-path (cat bdir "/exact_md_alien.o"))
                (hdr-path (cat bdir "/exact_md_alien.h"))
                (lib-path (cat bdir "/libexact_md_alien.a"))
+               (so-path (cat bdir "/libexact_md_alien.so"))
                (wasm-path (cat bdir "/exact_md_alien.wasm"))
-               (obj-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" obj-path "--lib" "-O2" "--emit-header" hdr-path "--file" md-src))
+               (obj-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" obj-path "--lib" "-O2"
+                              "--emit-header" hdr-path "--file" md-src))
                (t-cold (sh/exec-timed obj-cmd "")))
           (cond
             ((not (fx= (at t-cold 0) 0))
              (progn (fail-step (cat "Alien compile: " (at t-cold 2))) (print-err "=== EXACT-MARKDOWN POC: FAIL ===") 1))
-            ((null ar-bin)
-             (progn (fail-step "archive creation: llvm-ar/ar not found (required to link the harness)")
+            ((or (null ar-bin) (null cc-bin))
+             (progn (fail-step "ar or cc not found (required to archive and link C-ABI harness)")
                     (print-err "=== EXACT-MARKDOWN POC: FAIL ===") 1))
             (t
              (let* ((t-warm (sh/exec-timed obj-cmd ""))
@@ -284,32 +313,27 @@
                  (progn (fail-step (cat "ar rcs failed (rc=" (str (at ar-res 0)) "): " (at ar-res 2)))
                         (print-err "=== EXACT-MARKDOWN POC: FAIL ===") 1)
                  (let* ((lib-step (pass-step (cat "Alien libexact_md_alien.a built: " alien-info)))
+                        (bf-step (run-build-flags-check repo poc-dir))
+                        (sa-step (run-static-archive-smoke repo poc-dir cc-bin bdir))
                         (unit-step (run-unit-checks alien-bin poc-dir bdir))
-                        (w-res (sh/exec-cmd (list alien-bin "--target" "wasm32-unknown-unknown" "--out-obj" wasm-path "--lib" "-O2" "--file" md-src) ""))
-                        (wasm-step (if (and (fx= (at w-res 0) 0) (sh/file-p wasm-path))
+                        (tbl-step (check-unicode-tables repo poc-dir))
+                        (w-res (sh/exec-cmd (list alien-bin "--target" "wasm32-unknown-unknown" "--out-obj" wasm-path
+                                                  "--lib" "-O2" "--file" md-src) ""))
+                        (wasm-ok (and (fx= (at w-res 0) 0) (sh/file-p wasm-path)))
+                        (wasm-step (if wasm-ok
                                      (pass-step (cat "wasm32 built: " (str (sh/file-size wasm-path)) " B"))
                                      (fail-step (cat "wasm32 compile (rc=" (str (at w-res 0)) "): " (at w-res 2)))))
-                        (oracle-steps
-                          (cond
-                            ((not (sh/dir-p exact-dir))
-                             (list (skip-step "exact-markdown oracle, fuzzer, wasm parity: EXACT_DIR not found")))
-                            ((null rustc-bin)
-                             (list (skip-step "exact-markdown oracle, fuzzer, wasm parity: rustc not found")))
-                            ((not (verify-exact-readonly exact-dir "before"))
-                             (list 1))
-                            ((not (fx= (at w-res 0) 0))
-                             (append (run-oracle repo poc-dir bdir exact-dir rustc-bin node-bin nil wasm-path alien-info)
-                                     (list (fail-step "wasm32 parity: no wasm32 artifact"))))
-                            (t (run-oracle repo poc-dir bdir exact-dir rustc-bin node-bin bun-bin wasm-path alien-info))))
-                        (clean-after (if (and (sh/dir-p exact-dir) (not (null rustc-bin)))
-                                       (if (verify-exact-readonly exact-dir "after") 0 1)
-                                       0))
-                        (codes (append (list lib-step unit-step wasm-step clean-after) oracle-steps))
+                        (rest-steps (run-cabi-and-wasm repo alien-bin cc-bin poc-dir bdir so-path
+                                                       wasm-path wasm-ok node-bin bun-bin))
+                        (codes (append (list lib-step bf-step sa-step unit-step tbl-step wasm-step) rest-steps))
                         (nfail (count-code codes 1 0))
                         (nskip (count-code codes 2 0)))
                    (cond
                      ((fx> nfail 0)
-                      (progn (print-err (cat "=== EXACT-MARKDOWN POC: FAIL (" (str nfail) " failed, " (str nskip) " skipped; scratch kept: " scratch ") ===")) 1))
+                      (progn
+                        (print-err (cat "=== EXACT-MARKDOWN POC: FAIL (" (str nfail) " failed, " (str nskip)
+                                        " skipped; scratch kept: " scratch ") ==="))
+                        1))
                      ((fx> nskip 0)
                       (progn
                         (if own-scratch (sh/rm-rf scratch) nil)

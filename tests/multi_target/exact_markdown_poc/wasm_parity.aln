@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/exact_markdown_poc/wasm_parity.aln -- Pure-Alien Wasm32 parity verifier for exact_md_alien.wasm.
 ;;; Reads corpus.jsonl and docs/*.md, drives the thin Node/Bun Wasm32 runner shim (wasm_parity_shim.mjs),
-;;; compares every corpus case and document byte-for-byte against Rust exact_markdown expected outputs,
+;;; compares every corpus case and document byte-for-byte against dumped expected outputs,
 ;;; classifies 4 MiB arena limits, probes allocator coalescing and invalid UTF-8 recovery, and gates exit status.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/multi_target/exact_markdown_poc/wasm_parity.aln <js-bin> <wasm> <exp-dir> <docs-dir> [expected-docs]

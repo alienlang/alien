@@ -1,0 +1,571 @@
+;;; tests/multi_target/exact_markdown_poc/diff_harness.aln
+;;; Pure-Alien differential oracle, stress-document generator, and benchmark harness replacing rust_diff_harness.rs.
+;;; Not standalone: run_poc.aln appends goldens_corpus.aln + goldens_docs.aln + this file to exact_md.aln
+;;; (before ';; 10. C-ABI Export'), compiles to an object file, and links against libexact_md_alien.so (prefixed emd_).
+;;; Every corpus case (40) and stress document (20) is verified byte-for-byte against static immutable pinned goldens
+;;; (NEVER self-derived from the exact_md.aln build under test), across both direct Alien and C-ABI boundaries.
+;;; Usage:
+;;;   diff_harness [--gen-docs DIR] [--docs-dir DIR] [--dump-expected DIR] [--expect-docs N] [--iters N]
+
+(extern-c emd-init "emd_alien_lib_init" () -> i32)
+(extern-c emd-thread-detach "emd_alien_lib_thread_detach" () -> i32)
+(extern-c emd-shutdown "emd_alien_lib_shutdown" () -> i32)
+(extern-c emd-last-error "emd_alien_last_error" () -> c-ptr)
+(extern-c exact-md-style-wire "exact_md_style_wire"
+  ((src-ptr c-ptr) (src-len i64) (has-reveal bool) (rev-start i64) (rev-end i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; Read the library's last C-ABI error string, or "" if NULL.
+(def- dh-last-error () -> str !ffi
+  (let ((p (emd-last-error)))
+    (if (ffi-ptr-null? p)
+      ""
+      (let ((s (ffi-read-cstr p 4096)))
+        (if (stringp s) s "")))))
+
+;; Convert a u8-vec of length n to str in O(n) via a single !strbuf pass.
+(def- dh-u8-to-str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (dh-u8-to-str-loop v (fx+ i 1) n (strbuf-push-byte! sb (at v i)))))
+
+;; Direct in-process Alien oracle returning canonical wire JSON.
+(def- dh-call-direct ((src str) (has-rev bool) (rs i64) (re i64)) -> str
+  (let* ((res (exact-md-style-u8 src has-rev rs re -1))
+         (n (car res))
+         (v (cdr res)))
+    (dh-u8-to-str-loop v 0 n (strbuf-new n))))
+
+;; Retry loop calling exact_md_style_wire over the C-ABI boundary, resizing on -needed.
+(def- dh-cabi-loop ((sp int) (slen i64) (has-rev bool) (rs i64) (re i64) (cap i64) (tries i64)) -> (pair bool str) !ffi
+  (if (fx>= tries 3)
+    (cons nil "too many resize retries")
+    (let* ((op (ffi-alloc-buf cap))
+           (w (exact-md-style-wire sp slen has-rev rs re op cap)))
+      (cond
+        ((fx> w 0)
+         (if (fx> w cap)
+           (progn (ffi-free-buf op cap) (cons nil (cat "written " (str w) " > cap " (str cap))))
+           (let ((out (ffi-read-str op w)))
+             (ffi-free-buf op cap)
+             (cons t out))))
+        ((fx= w 0)
+         (let ((err (dh-last-error)))
+           (ffi-free-buf op cap)
+           (cons nil (cat "rc=0 error: " err))))
+        (t
+         (let ((need (fx- 0 w)))
+           (ffi-free-buf op cap)
+           (if (fx<= need cap)
+             (cons nil (cat "bad -needed " (str w) " for cap " (str cap)))
+             (dh-cabi-loop sp slen has-rev rs re need (fx+ tries 1)))))))))
+
+;; Invoke exact_md_style_wire across the C-ABI boundary; returns (t . json) or (nil . err).
+(def- dh-call-cabi ((src str) (has-rev bool) (rs i64) (re i64)) -> (pair bool str) !ffi
+  (let* ((n (len src))
+         (sp (if (fx> n 0) (ffi-alloc-buf n) 0))
+         (init-cap (let ((c (fx* n 4))) (if (fx> c 4096) c 4096))))
+    (if (fx> n 0) (ffi-write-bytes sp n src) nil)
+    (let ((r (dh-cabi-loop sp n has-rev rs re init-cap 0)))
+      (if (fx> n 0) (ffi-free-buf sp n) nil)
+      r)))
+
+;; Encode s as a JSON string literal (matching wire::json_string escaping).
+(def- dh-jstr-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 34))
+    (let ((b (at s i)))
+      (cond
+        ((fx= b 34) (dh-jstr-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+        ((fx= b 92) (dh-jstr-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+        ((fx= b 10) (dh-jstr-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+        ((fx= b 13) (dh-jstr-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+        ((fx= b 9) (dh-jstr-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+        ((fx< b 32)
+         (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                ((s2 !strbuf) (strbuf-push-byte! s1 (hex-byte (fxshr b 4))))
+                ((s3 !strbuf) (strbuf-push-byte! s2 (hex-byte (fxand b 15)))))
+           (dh-jstr-loop s (fx+ i 1) n s3)))
+        (t (dh-jstr-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Wrap s as a JSON string literal.
+(def- dh-jstr ((s str)) -> str
+  (dh-jstr-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 34)))
+
+;; Check structural wire JSON envelope {"p":[...],"s":[...],"h":[...],"r":[...]}.
+(def- dh-wire-envelope-ok-p ((js str)) -> bool
+  (let* ((n (len js))
+         (p-s (string-find js "],\"s\":[" 6))
+         (p-h (if (fx>= p-s 0) (string-find js "],\"h\":[" (fx+ p-s 7)) -1))
+         (p-r (if (fx>= p-h 0) (string-find js "],\"r\":[" (fx+ p-h 7)) -1)))
+    (and (fx>= n 29)
+         (equal (sub js 0 6) "{\"p\":[")
+         (fx>= p-s 6)
+         (fx>= p-h 0)
+         (fx>= p-r 0)
+         (equal (sub js (fx- n 2) n) "]}"))))
+
+;; Find first differing byte index between strings a and b.
+(def- dh-first-diff ((a str) (b str) (i i64) (lim i64)) -> i64
+  (cond
+    ((fx>= i lim) lim)
+    ((not (fx= (at a i) (at b i))) i)
+    (t (dh-first-diff a b (fx+ i 1) lim))))
+
+;; Format a contextual mismatch diagnostic between expected and actual wire JSON strings.
+(def- dh-fmt-mismatch ((tag str) (name str) (exp str) (act str)) -> str
+  (let* ((lim (if (fx< (len exp) (len act)) (len exp) (len act)))
+         (dp (dh-first-diff exp act 0 lim))
+         (lo (if (fx> dp 40) (fx- dp 40) 0))
+         (ehi (if (fx< (fx+ dp 80) (len exp)) (fx+ dp 80) (len exp)))
+         (ahi (if (fx< (fx+ dp 80) (len act)) (fx+ dp 80) (len act))))
+    (cat tag " in " name " at byte " (str dp)
+         " (expected len " (str (len exp)) ", actual len " (str (len act)) "):\n  expected: "
+         (sub exp lo ehi) "\n  actual:   " (sub act lo ahi))))
+
+;; Compare BOTH direct Alien and C-ABI outputs against the static pinned golden; returns "" on match or diagnostic.
+(def- dh-diff-case ((name str) (src str) (has-rev bool) (rs i64) (re i64) (golden str)) -> str !ffi
+  (cond
+    ((fx= (len golden) 0) (cat "UNPINNED GOLDEN for " name))
+    ((not (dh-wire-envelope-ok-p golden))
+     (cat "INVALID GOLDEN ENVELOPE in " name ": " golden))
+    (t
+     (let* ((dir-out (dh-call-direct src has-rev rs re))
+            (cabi-res (dh-call-cabi src has-rev rs re)))
+       (cond
+         ((not (equal dir-out golden))
+          (dh-fmt-mismatch "DIRECT-vs-GOLDEN MISMATCH" name golden dir-out))
+         ((not (car cabi-res))
+          (cat "C-ABI ERROR in " name ": " (cdr cabi-res)))
+         ((not (equal (cdr cabi-res) golden))
+          (dh-fmt-mismatch "CABI-vs-GOLDEN MISMATCH" name golden (cdr cabi-res)))
+         (t ""))))))
+
+;; Construct one corpus entry #(name src has-rev rev-start rev-end).
+(def- dh-case ((name str) (src str) (has-rev bool) (rs i64) (re i64)) -> (vec any)
+  (vec name src has-rev rs re))
+
+;; Full 40-case exact-markdown corpus matching the former rust_diff_harness.rs suite.
+(def- dh-corpus-part1 () -> (list (vec any))
+  (list
+    (dh-case "empty" "" nil 0 0)
+    (dh-case "blank_lines" "\n\n   \n\t\n" nil 0 0)
+    (dh-case "plain_para" "Hello world.\nSecond line.\n\nThird para." nil 0 0)
+    (dh-case "crlf" "Hello\r\nworld\r\n\r\n# Heading\r\n" nil 0 0)
+    (dh-case "headings_1_6" "# H1\n## H2\n### H3\n#### H4\n##### H5\n###### H6\n####### NotH7\n   ## Indented\n    ## TooIndented\n#" nil 0 0)
+    (dh-case "rules" "---\n***\n___\n - - - \n--\n---a" nil 0 0)
+    (dh-case "fenced_backtick" "```rust\nlet x = 1;\n```\n" nil 0 0)
+    (dh-case "fenced_tilde_unclosed" "~~~~python\ndef f():\n    pass\n" nil 0 0)
+    (dh-case "fenced_reveal_group" "```js\nconst a = 1;\n```\n" t 8 10)
+    (dh-case "quotes_nested" "> level 1\n> > level 2\n>>> level 3\nlazy continuation\n\n> quoted heading\n> # H1" nil 0 0)
+    (dh-case "lists_bullets_ordered" "- one\n  * two\n    + three\n1. first\n2) second\n1234567890. too_long" nil 0 0)
+    (dh-case "tasks" "- [ ] todo\n- [x] done\n- [X] DONE\n- [ ]no_space\n1. [x] ordered_not_task" nil 0 0)
+    (dh-case "list_tabs" "\t- tabbed\n-\t\tindented_code_rule" nil 0 0)
+    (dh-case "table_basic" "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\nAfter." nil 0 0)
+    (dh-case "table_not_quoted" "> | a | b |\n> |---|---|\n> | 1 | 2 |" nil 0 0)
+    (dh-case "footnotes" "See [^b] and [^a] and [^b].\n\n[^a]: First ref second.\n[^c]: Unreferenced.\n[^b]: Second ref first." nil 0 0)
+    (dh-case "footnotes_reveal" "Text [^1] here.\n\n[^1]: Def." t 5 9)
+    (dh-case "code_spans" "`a` `` `b` `` ` c ` `  ` `` ` `` `unclosed ``two``" nil 0 0)
+    (dh-case "emphasis_basic" "*em* **strong** ***both*** _em_ __strong__ ___both___" nil 0 0)
+    (dh-case "emphasis_intraword" "foo_bar_baz foo*bar*baz a_b_c *a*b*c*" nil 0 0)))
+
+;; Append one Unicode scalar cp as UTF-8 bytes onto !strbuf sb.
+(def- dh-push-cp ((sb !strbuf) (cp i64)) -> !strbuf
+  (cond
+    ((fx< cp 128) (strbuf-push-byte! sb cp))
+    ((fx< cp 2048)
+     (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))))
+       (strbuf-push-byte! s1 (fxor 128 (fxand cp 63)))))
+    ((fx< cp 65536)
+     (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
+            ((s2 !strbuf) (strbuf-push-byte! s1 (fxor 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! s2 (fxor 128 (fxand cp 63)))))
+    (t
+     (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))))
+            ((s2 !strbuf) (strbuf-push-byte! s1 (fxor 128 (fxand (fxshr cp 12) 63))))
+            ((s3 !strbuf) (strbuf-push-byte! s2 (fxor 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! s3 (fxor 128 (fxand cp 63)))))))
+
+;; Encode a list of Unicode scalars into one UTF-8 string.
+(def- dh-cps-loop ((cps (list i64)) (sb !strbuf)) -> str
+  (if (null cps) (strbuf-to-str sb) (dh-cps-loop (cdr cps) (dh-push-cp sb (car cps)))))
+
+;; Encode a list of Unicode scalars into one UTF-8 string.
+(def- dh-cps ((cps (list i64))) -> str
+  (dh-cps-loop cps (strbuf-new 16)))
+
+;; Encode a single Unicode scalar into a UTF-8 string.
+(def- dh-cp ((cp i64)) -> str
+  (strbuf-to-str (dh-push-cp (strbuf-new 4) cp)))
+
+;; Second half of the 40-case exact-markdown corpus.
+(def- dh-corpus-part2 () -> (list (vec any))
+  (let ((bell (bytes-byte 7))
+        (rocket (dh-cp 128640))
+        (dev (dh-cps (list 128105 127997 8205 128187)))
+        (cafe (cat "caf" (dh-cp 233) " na" (dh-cp 239) "ve " (dh-cps (list 26085 26412 35486)))))
+    (list
+      (dh-case "emphasis_thirds" "***a*** **a*b** *a**b* ___a___" nil 0 0)
+      (dh-case "strikethrough" "~~strike~~ ~single~ ~~~triple~~~ ~~nested *em*~~" nil 0 0)
+      (dh-case "links_basic" "[label](https://example.com) [t](https://ex.com \"title\") [a](<https://ex.com/a b> 't2')" nil 0 0)
+      (dh-case "links_parens_escapes" "[wiki](https://en.wikipedia.org/wiki/Rust_(lang)) [esc](https://ex.com/a\\)b)" nil 0 0)
+      (dh-case "links_nested" "[**bold** `code` *em*](https://example.com)" nil 0 0)
+      (dh-case "links_multiline_closer" "[label](https://example.com\n\"title\")" nil 0 0)
+      (dh-case "images" "Inline ![alt](pic.png) text.\n\n![Lone image](hero.jpg)\n\n![Clip](movie.mp4?t=1)" nil 0 0)
+      (dh-case "embeds" "https://youtu.be/dQw4w9WgXcQ\n\nhttps://www.youtube.com/watch?v=abc_123&t=42s\n\nhttps://x.com/user/status/123456\n\nhttps://instagram.com/reel/XYZ_1\n\nhttps://tiktok.com/@user/video/98765\n\n[Watch](<https://youtu.be/abc\\_123>)" nil 0 0)
+      (dh-case "autolinks" "<https://example.com/a> <user@example.com> <not a link> <@bad> <bad@>" nil 0 0)
+      (dh-case "bare_urls" "Visit https://example.com/foo_(bar). Or (http://a.b/c)! Not xhttps://no.com" nil 0 0)
+      (dh-case "escapes" "\\*not em\\* \\`not code\\` \\[not link\\](x) \\\\backslash \\a" nil 0 0)
+      (dh-case "astral_utf16" (cat "# " rocket " Title\n\nHello " dev " **bold " rocket "** and *" cafe "* [link](https://ex.com/" rocket ").") nil 0 0)
+      (dh-case "astral_reveal" (cat rocket " **bold** " rocket) t 3 5)
+      (dh-case "reveal_caret_heading" "# Hello *world*" t 2 2)
+      (dh-case "reveal_bullet_task_rule" "- item\n\n- [x] task\n\n---" t 0 25)
+      (dh-case "reveal_oob" "short" t 100 200)
+      (dh-case "json_escaping" (cat "[quote](https://ex.com/\"a\"\\b" bell "c)") nil 0 0)
+      (dh-case "malformed_brackets" "[[[[[[[unclosed [a](unclosed ![img](no_close" nil 0 0)
+      (dh-case "malformed_autolinks" "<<<<<a<b>> <http://> <a@b" nil 0 0)
+      (dh-case "malformed_backticks" "` `` ``` ```` `````" nil 0 0))))
+
+;; Full 40-case corpus.
+(def- dh-corpus () -> (list (vec any))
+  (append (dh-corpus-part1) (dh-corpus-part2)))
+
+;; Check golden canonical outputs for key constructs across BOTH direct and C-ABI calls.
+(def- dh-check-one-golden ((label str) (src str) (has-rev bool) (rs i64) (re i64) (want str) (fails i64)) -> i64 (!io !ffi)
+  (let* ((d (dh-call-direct src has-rev rs re))
+         (c (dh-call-cabi src has-rev rs re)))
+    (if (and (equal d want) (car c) (equal (cdr c) want))
+      fails
+      (progn (print-err (cat "[FAIL] golden: " label)) (fx+ fails 1)))))
+
+;; Check pinned canonical outputs for key constructs (UTF-16 surrogate pairs, reveal, escaping, bold, italic).
+(def- dh-check-goldens () -> i64 (!io !ffi)
+  (let ((bell (bytes-byte 7))
+        (rocket (dh-cp 128640)))
+    (->> 0
+      (dh-check-one-golden "empty" "" nil 0 0 "{\"p\":[],\"s\":[],\"h\":[],\"r\":[]}")
+      (dh-check-one-golden "heading+bold" "# Hello **world**" nil 0 0
+                           "{\"p\":[[0,17,1,1,0,0]],\"s\":[[10,15,1,\"\"]],\"h\":[[0,2],[8,10],[15,17]],\"r\":[]}")
+      (dh-check-one-golden "italic" "*em*" nil 0 0
+                           "{\"p\":[[0,4,0,0,0,0]],\"s\":[[1,3,2,\"\"]],\"h\":[[0,1],[3,4]],\"r\":[]}")
+      (dh-check-one-golden "astral_reveal utf16" (cat rocket " **bold** " rocket) t 3 5
+                           "{\"p\":[[0,14,0,0,0,0]],\"s\":[[3,5,64,\"\"],[5,9,1,\"\"],[9,11,64,\"\"]],\"h\":[],\"r\":[]}")
+      (dh-check-one-golden "json_escaping" (cat "[q](https://ex.com/\"a\"\\b" bell "c)") nil 0 0
+                           "{\"p\":[[0,27,0,0,0,0]],\"s\":[[1,2,16,\"https://ex.com/\\\"a\\\"\\\\b\\u0007c\"]],\"h\":[[0,1],[2,27]],\"r\":[]}"))))
+
+;; Repeat string s n times using a single !strbuf.
+(def- dh-repeat-loop ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (dh-repeat-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Repeat string s n times.
+(def- dh-repeat ((s str) (n i64)) -> str
+  (dh-repeat-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 1)))))
+
+;; Ensure directory path exists via sys-mkdir (ignoring EEXIST).
+(def- dh-mkdir ((p str)) -> bool (!fs !try)
+  (let ((_ (xa-try (lambda () -> bool (sys-mkdir p))))) t))
+
+;; Generate 20 deterministic stress Markdown documents (seed1044, malformed, wide, unicode) inside out-dir.
+(def- dh-generate-docs ((out-dir str)) -> i64 (!fs !try)
+  (let ((_ (dh-mkdir out-dir))
+        (docs (list
+                (cons "seed1044_01_headings.md"
+                      (dh-repeat "# Title *em*\n## Sub **bold**\n### Deep `code`\n\nParagraph with [link](https://example.com/a_(b)).\n\n" 30))
+                (cons "seed1044_02_lists.md"
+                      (dh-repeat "- alpha *one*\n  * beta **two**\n    + gamma ~~three~~\n1. first\n2) second\n- [ ] todo\n- [x] done\n\n" 35))
+                (cons "seed1044_03_quotes.md"
+                      (dh-repeat "> outer quote with **bold**\n> > nested quote\nlazy continuation line\n\n> # Quoted Heading\n\n" 35))
+                (cons "seed1044_04_fences.md"
+                      (dh-repeat "```alien\n(def f ((x i64)) -> i64 (fx+ x 1))\n```\n\n~~~~python\ndef g(x):\n    return x * 2\n~~~~\n\n" 28))
+                (cons "seed1044_05_tables.md"
+                      (cat "| col1 | col2 | col3 | col4 |\n|---|:---:|---:|---|\n"
+                           (dh-repeat "| **a** | *b* | `c` | [d](https://ex.com) |\n" 60) "\nAfter table.\n"))
+                (cons "seed1044_06_footnotes_embeds.md"
+                      (dh-repeat "See [^b] and [^a] and https://youtu.be/dQw4w9WgXcQ and ![img](hero.png).\n\n[^a]: First note.\n[^b]: Second note.\n\n" 25))
+                (cons "malformed_01_brackets.md"
+                      (dh-repeat "[[[[[[unclosed [a](no_close ![img](nope [ok](https://ex.com/a) " 40))
+                (cons "malformed_02_backticks.md"
+                      (dh-repeat "` `` ``` ```` ````` `a` `` `b` `` ````unclosed " 45))
+                (cons "malformed_03_emphasis.md"
+                      (dh-repeat "*a **b ***c _d __e ___f ~~g ~~~h foo_bar_baz *x*y*z* " 45))
+                (cons "malformed_04_autolinks.md"
+                      (dh-repeat "<<<<<a<b>> <http://> <a@b <https://ok.example/x> <user@ex.org> " 40))
+                (cons "malformed_05_escapes_rules.md"
+                      (dh-repeat "\\* \\_ \\` \\[ \\] \\\\ --- *** ___ - - - -- ---a\r\n" 50))
+                (cons "wide_01_paragraph.md"
+                      (cat (dh-repeat "word *italic* **bold** `code` ~~del~~ [ref](https://ex.com/p) " 120) "\n"))
+                (cons "wide_02_table.md"
+                      (cat "| h1 | h2 | h3 | h4 | h5 | h6 | h7 | h8 |\n|---|---|---|---|---|---|---|---|\n"
+                           (dh-repeat "| v1 | *v2* | **v3** | `v4` | ~~v5~~ | v6 | v7 | v8 |\n" 45)))
+                (cons "wide_03_nested_lists.md"
+                      (dh-repeat "- level 0\n  - level 1\n    - level 2\n      - level 3 with `span` and https://example.com/u\n" 40))
+                (cons "wide_04_crlf_mixed.md"
+                      (dh-repeat "# Heading\r\n\r\n> quote line\r\n- [x] task\r\nVisit https://x.com/u/status/42.\r\n\r\n" 35))
+                (cons "unicode_01_astral.md"
+                      (let ((rk (dh-cp 128640))
+                            (dv (dh-cps (list 128105 127997 8205 128187)))
+                            (jp (dh-cps (list 127471 127477))))
+                        (dh-repeat (cat "# " rk " Launch\n\nHello " dv " **bold " rk "** and [" jp "](https://ex.com/" rk ").\n\n") 35)))
+                (cons "unicode_02_combining.md"
+                      (let ((c1 (cat "caf" (dh-cp 233) " na" (dh-cp 239) "ve " (dh-cps (list 101 769 770))))
+                            (c2 (dh-cps (list 90 849 818 768)))
+                            (eth (dh-cp 1425))
+                            (ec (dh-cp 7871)))
+                        (dh-repeat (cat c1 " " c2 " *a" eth "_b_" eth "a* " ec "_x_" ec "\n") 45)))
+                (cons "unicode_03_scripts.md"
+                      (let ((s1 (dh-cp 1329)) (s2 (dh-cp 4304)) (s3 (dh-cp 65313))
+                            (s4 (dh-cp 178)) (s5 (dh-cp 1567)) (s6 (dh-cp 1470)) (s7 (dh-cp 2404)))
+                        (dh-repeat (cat s1 "_a_" s1 " " s2 "_a_" s2 " " s3 "_a_" s3 " "
+                                        s4 "_a_" s4 " " s5 "_a_" s5 " " s6 "_a_" s6 " " s7 "_a_" s7 "\n") 45)))
+                (cons "unicode_04_cjk_rtl.md"
+                      (let ((ja (dh-cps (list 26085 26412 35486)))
+                            (zh (dh-cps (list 20013 25991)))
+                            (ko (dh-cps (list 54620 44397 50612)))
+                            (he (dh-cps (list 1513 1500 1493 1501)))
+                            (ar (dh-cps (list 1605 1585 1581 1576 1575))))
+                        (dh-repeat (cat "## " ja " **" zh "** *" ko "* `" he "` ~~" ar "~~\n\n") 40)))
+                (cons "unicode_05_ws_flank.md"
+                      (dh-repeat (cat "a" (dh-cp 160) "*b*" (dh-cp 8195) "**c**" (dh-cp 12288)
+                                      "_d_" (dh-cp 133) "~~e~~" (dh-cp 8232) "`f`\n") 45)))))
+    (dh-write-docs-loop out-dir docs 0)))
+
+;; Write each (filename . content) pair into out-dir and return count written.
+(def- dh-write-docs-loop ((out-dir str) (docs (list (pair str str))) (cnt i64)) -> i64 !fs
+  (if (null docs)
+    cnt
+    (let ((d (car docs)))
+      (write-file (cat out-dir "/" (car d)) (cdr d))
+      (dh-write-docs-loop out-dir (cdr docs) (fx+ cnt 1)))))
+
+;; Run all corpus cases against static pinned goldens, returning (pass fail jsonl-str).
+;; Note: dumped corpus.jsonl always records the static pinned golden, NEVER self-derived output.
+(def- dh-run-corpus ((cs (list (vec any))) (dump bool) (pass i64) (fail i64) (sb !strbuf)) -> (vec any) (!io !ffi)
+  (if (null cs)
+    (vec pass fail (strbuf-to-str sb))
+    (let* ((c (car cs))
+           (name (at c 0))
+           (src (at c 1))
+           (has-rev (at c 2))
+           (rs (at c 3))
+           (re (at c 4))
+           (golden (golden-corpus-expected name))
+           (err (dh-diff-case name src has-rev rs re golden))
+           ((sb1 !strbuf)
+            (if (and dump (fx> (len golden) 0))
+              (let* ((rev-s (if has-rev (cat "[" (str rs) "," (str re) "]") "null"))
+                     (line (cat "{\"name\":" (dh-jstr name) ",\"src\":" (dh-jstr src)
+                                ",\"rev\":" rev-s ",\"exp\":" (dh-jstr golden) "}\n")))
+                (strbuf-push-str! sb line))
+              sb)))
+      (if (equal err "")
+        (dh-run-corpus (cdr cs) dump (fx+ pass 1) fail sb1)
+        (progn
+          (print-err (cat "[FAIL] " err))
+          (dh-run-corpus (cdr cs) dump pass (fx+ fail 1) sb1))))))
+
+;; True iff s ends with suffix.
+(def- dh-ends-with ((s str) (suf str)) -> bool
+  (let ((n (len s)) (m (len suf)))
+    (and (fx>= n m) (equal (sub s (fx- n m) n) suf))))
+
+;; Lexicographical <= comparator for sorting filenames.
+(def- dh-str-le ((a str) (b str)) -> bool
+  (let ((na (len a)) (nb (len b)))
+    (dh-str-le-loop a b 0 (if (fx< na nb) na nb) na nb)))
+
+;; Byte-by-byte string comparator loop.
+(def- dh-str-le-loop ((a str) (b str) (i i64) (lim i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i lim) (fx<= na nb))
+    ((fx< (at a i) (at b i)) t)
+    ((fx> (at a i) (at b i)) nil)
+    (t (dh-str-le-loop a b (fx+ i 1) lim na nb))))
+
+;; Filter .md filenames from directory entries.
+(def- dh-filter-md ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (stable-sort acc dh-str-le)
+    (let ((x (car xs)))
+      (dh-filter-md (cdr xs) (if (dh-ends-with x ".md") (cons x acc) acc)))))
+
+;; Sort list of i64 ascending.
+(def- dh-i64-le ((a i64) (b i64)) -> bool (fx<= a b))
+
+;; Median of a non-empty list of i64 values.
+(def- dh-median-i64 ((xs (list i64))) -> i64
+  (if (null xs)
+    0
+    (let* ((s (stable-sort xs dh-i64-le))
+           (n (len s)))
+      (if (fx= (fxand n 1) 1)
+        (nth (fxshr n 1) s)
+        (fxshr (fx+ (nth (fx- (fxshr n 1) 1) s) (nth (fxshr n 1) s)) 1)))))
+
+;; Sum a list of i64 values.
+(def- dh-sum-i64 ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (dh-sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+;; Format integer tenths (val / 10) as "N.M".
+(def- dh-fmt-tenths ((val10 i64)) -> str
+  (cat (str (fx/ val10 10)) "." (str (mod (if (fx< val10 0) (fx- 0 val10) val10) 10))))
+
+;; Format integer hundredths (val / 100) as "N.MM".
+(def- dh-fmt-hundredths ((val100 i64)) -> str
+  (let* ((v (if (fx< val100 0) (fx- 0 val100) val100))
+         (q (fx/ v 100))
+         (r (mod v 100)))
+    (cat (str q) "." (if (fx< r 10) "0" "") (str r))))
+
+;; Run alternating direct and C-ABI timing iterations, returning #(ok direct-ns-list cabi-ns-list).
+(def- dh-bench-doc ((src str) (iters i64) (ds (list i64)) (cs (list i64))) -> (vec any) (!io !ffi)
+  (if (fx<= iters 0)
+    (vec t ds cs)
+    (let* ((t0 (sys-time-ns))
+           (_d (dh-call-direct src nil 0 0))
+           (t1 (sys-time-ns))
+           (cr (dh-call-cabi src nil 0 0))
+           (t2 (sys-time-ns))
+           (dd (if (fx> t1 t0) (fx- t1 t0) 1))
+           (dc (if (fx> t2 t1) (fx- t2 t1) 1)))
+      (if (not (car cr))
+        (vec nil ds cs)
+        (dh-bench-doc src (fx- iters 1) (cons dd ds) (cons dc cs))))))
+
+;; Check and benchmark every .md file in docs-dir against static pinned goldens.
+;; Note: dumped <doc>.json always writes the static pinned golden, NEVER self-derived output.
+(def- dh-run-docs ((docs-dir str) (files (list str)) (dump-dir str) (iters i64)
+                   (dpass i64) (dfail i64) (d-us (list i64)) (c-us (list i64))
+                   (ratios (list i64)) (slower i64))
+                  -> (vec any) (!io !fs-ro !fs !ffi)
+  (if (null files)
+    (vec dpass dfail d-us c-us ratios slower)
+    (let* ((name (car files))
+           (src (read-file (cat docs-dir "/" name)))
+           (golden (golden-doc-expected name))
+           (_w (if (and (fx> (len dump-dir) 0) (fx> (len golden) 0))
+                 (write-file (cat dump-dir "/" name ".json") golden)
+                 nil))
+           (err (dh-diff-case name src nil 0 0 golden)))
+      (if (equal err "")
+        (let ((bm (dh-bench-doc src iters nil nil)))
+          (if (not (at bm 0))
+            (progn
+              (print-err (cat "[FAIL] benchmark C-ABI call failed in " name))
+              (dh-run-docs docs-dir (cdr files) dump-dir iters dpass (fx+ dfail 1) d-us c-us ratios slower))
+            (let* ((med-d-ns (dh-median-i64 (at bm 1)))
+                   (med-c-ns (dh-median-i64 (at bm 2)))
+                   (med-d-t (fx/ med-d-ns 100))
+                   (med-c-t (fx/ med-c-ns 100))
+                   (rat10000 (if (fx> med-d-ns 0) (fx/ (fx* med-c-ns 10000) med-d-ns) 10000))
+                   (rat100 (fx/ (fx+ rat10000 50) 100))
+                   (slower1 (if (fx> med-c-ns med-d-ns) (fx+ slower 1) slower)))
+              (print (cat "DOC " name " bytes=" (str (len src))
+                          " direct_us=" (dh-fmt-tenths med-d-t)
+                          " cabi_us=" (dh-fmt-tenths med-c-t)
+                          " ratio=" (dh-fmt-hundredths rat100) "x"))
+              (dh-run-docs docs-dir (cdr files) dump-dir iters (fx+ dpass 1) dfail
+                           (cons med-d-t d-us) (cons med-c-t c-us)
+                           (cons rat10000 ratios) slower1))))
+        (progn
+          (print-err (cat "[FAIL] " err))
+          (dh-run-docs docs-dir (cdr files) dump-dir iters dpass (fx+ dfail 1) d-us c-us ratios slower))))))
+
+;; Parse CLI flags into (gen-docs docs-dir dump-dir expect-docs iters err).
+(def- dh-parse-args ((args (list str)) (gd str) (dd str) (du str) (ex i64) (it i64)) -> (vec any)
+  (if (null args)
+    (vec gd dd du ex it "")
+    (let ((a (car args)))
+      (cond
+        ((and (equal a "--gen-docs") (not (null (cdr args))))
+         (dh-parse-args (cddr args) (cadr args) dd du ex it))
+        ((and (equal a "--docs-dir") (not (null (cdr args))))
+         (dh-parse-args (cddr args) gd (cadr args) du ex it))
+        ((and (equal a "--dump-expected") (not (null (cdr args))))
+         (dh-parse-args (cddr args) gd dd (cadr args) ex it))
+        ((and (equal a "--expect-docs") (not (null (cdr args))))
+         (dh-parse-args (cddr args) gd dd du (int (cadr args)) it))
+        ((and (equal a "--iters") (not (null (cdr args))))
+         (let ((v (int (cadr args))))
+           (dh-parse-args (cddr args) gd dd du ex (if (fx> v 0) v 1))))
+        (t (vec gd dd du ex it (cat "unknown or incomplete argument: " a)))))))
+
+;; Explicit -needed buffer-too-small C-ABI protocol check against static pinned golden length.
+(def- dh-check-needed-proto () -> i64 (!io !ffi)
+  (let* ((sample "# Hello **world**")
+         (exp "{\"p\":[[0,17,1,1,0,0]],\"s\":[[10,15,1,\"\"]],\"h\":[[0,2],[8,10],[15,17]],\"r\":[]}")
+         (sp (ffi-alloc-buf (len sample)))
+         (_ (ffi-write-bytes sp (len sample) sample))
+         (tiny (ffi-alloc-buf 4))
+         (rc (exact-md-style-wire sp (len sample) nil 0 0 tiny 4)))
+    (ffi-free-buf sp (len sample))
+    (ffi-free-buf tiny 4)
+    (if (fx= rc (fx- 0 (len exp)))
+      0
+      (progn
+        (print-err (cat "[FAIL] -needed check: expected -" (str (len exp)) ", got " (str rc)
+                        " (err=" (dh-last-error) ")"))
+        1))))
+
+;; Main harness entrypoint.
+(def main () -> i64 (!io !fs-ro !fs !ffi !try)
+  (let* ((parsed (dh-parse-args (cdr (sys-argv)) "" "" "" -1 5))
+         (gen-docs (at parsed 0))
+         (docs-dir0 (at parsed 1))
+         (dump-dir (at parsed 2))
+         (expect-docs (at parsed 3))
+         (iters (at parsed 4))
+         (perr (at parsed 5)))
+    (if (not (equal perr ""))
+      (progn (print-err (cat "[FAIL] " perr)) 2)
+      (let ((init-rc (emd-init)))
+        (if (not (fx= init-rc 0))
+          (progn (print-err (cat "[FAIL] emd_alien_lib_init rc=" (str init-rc))) 1)
+          (let* ((_dm (if (fx> (len dump-dir) 0) (dh-mkdir dump-dir) nil))
+                 (docs-dir (if (fx> (len gen-docs) 0)
+                             (progn (dh-generate-docs gen-docs) gen-docs)
+                             docs-dir0))
+                 (proto-fail (dh-check-needed-proto))
+                 (gold-fail (dh-check-goldens))
+                 (cres (dh-run-corpus (dh-corpus) (fx> (len dump-dir) 0) 0 0 (strbuf-new 8192)))
+                 (cpass (at cres 0))
+                 (cfail (at cres 1))
+                 (_cj (if (fx> (len dump-dir) 0)
+                        (write-file (cat dump-dir "/corpus.jsonl") (at cres 2))
+                        nil))
+                 (_p1 (print (cat "CORPUS_PASS=" (str cpass) " CORPUS_FAIL=" (str cfail))))
+                 (files (if (fx> (len docs-dir) 0) (dh-filter-md (sys-readdir docs-dir) nil) nil))
+                 (dres (dh-run-docs docs-dir files dump-dir iters 0 0 nil nil nil 0))
+                 (dpass (at dres 0))
+                 (dfail (at dres 1))
+                 (d-us (at dres 2))
+                 (c-us (at dres 3))
+                 (ratios (at dres 4))
+                 (slower (at dres 5))
+                 (nd (len d-us))
+                 (mean-d (if (fx> nd 0) (fx/ (dh-sum-i64 d-us 0) nd) 0))
+                 (mean-c (if (fx> nd 0) (fx/ (dh-sum-i64 c-us 0) nd) 0))
+                 (rom100 (if (fx> mean-d 0) (fx/ (fx* mean-c 100) mean-d) 100))
+                 (mean-rat100 (if (fx> nd 0) (fx/ (fx+ (fx/ (dh-sum-i64 ratios 0) nd) 50) 100) 0))
+                 (med-rat100 (if (fx> nd 0) (fx/ (fx+ (dh-median-i64 ratios) 50) 100) 0))
+                 (_p2 (print (cat "DOCS_PASS=" (str dpass) " DOCS_FAIL=" (str dfail)
+                                  " MEAN_DIRECT_US=" (dh-fmt-tenths mean-d)
+                                  " MEAN_CABI_US=" (dh-fmt-tenths mean-c)
+                                  " RATIO_OF_MEANS=" (dh-fmt-hundredths rom100) "x"
+                                  " MEAN_RATIO=" (dh-fmt-hundredths mean-rat100) "x"
+                                  " MEDIAN_RATIO=" (dh-fmt-hundredths med-rat100) "x"
+                                  " CABI_SLOWER_DOCS=" (str slower) "/" (str nd)
+                                  " ITERS=" (str iters))))
+                 (cnt-bad (if (and (fx>= expect-docs 0)
+                                   (or (not (fx= (len files) expect-docs)) (not (fx= dpass expect-docs))))
+                            (progn
+                              (print-err (cat "[FAIL] expected " (str expect-docs) " documents to pass, found "
+                                              (str (len files)) " with " (str dpass) " passing"))
+                              1)
+                            0))
+                 (det-rc (emd-thread-detach))
+                 (shut-rc (emd-shutdown))
+                 (life-bad (if (and (fx= det-rc 0) (fx= shut-rc 0))
+                             0
+                             (progn
+                               (print-err (cat "[FAIL] lifecycle detach=" (str det-rc) " shutdown=" (str shut-rc)))
+                               1))))
+            (if (fx> (fx+ proto-fail (fx+ gold-fail (fx+ cfail (fx+ dfail (fx+ cnt-bad life-bad))))) 0) 1 0)))))))

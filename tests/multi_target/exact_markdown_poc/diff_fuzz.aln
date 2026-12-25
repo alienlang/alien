@@ -1,0 +1,1189 @@
+;;; tests/multi_target/exact_markdown_poc/diff_fuzz.aln
+;;; Pure-Alien deterministic differential fuzzer replacing diff_fuzz.rs (zero Rust dependency).
+;;; Compares direct in-process exact-md-style-u8 against libexact_md_alien.so (exact_md_style_wire via extern-c).
+;;; Phases:
+;;;   1. Fixed reviewer triggers (control-byte prefixes, Unicode flanking edge cases)
+;;;   2. Exhaustive 1- and 2-byte ASCII strings (all 128 + 16,384 combinations incl. control bytes)
+;;;   3. Every non-ASCII is_alphanumeric / is_whitespace transition boundary in 7 flanking templates
+;;;   4. All 29 Unicode General_Category samples + 7 ZWJ/combining sequences in flanking + block contexts
+;;;   5. Deterministic PRNG structured markdown + token soup + random UTF-16 reveal ranges
+;;;   + All 12 fail-closed C-ABI boundary contract checks + recovery check
+;;;   + All 6 super-linear scaling regression guards (64 KiB vs 256 KiB, ratio <= 10x)
+;;; Not standalone: run_poc.aln appends this file to exact_md.aln (before ';; 10. C-ABI Export'), compiles to an
+;;; object file, and links against libexact_md_alien.so (prefixed emd_).
+;;; Usage: diff_fuzz [--seed N] [--cases N] [--max-secs S]
+
+(extern-c emd-init "emd_alien_lib_init" () -> i32)
+(extern-c emd-thread-detach "emd_alien_lib_thread_detach" () -> i32)
+(extern-c emd-shutdown "emd_alien_lib_shutdown" () -> i32)
+(extern-c emd-last-error "emd_alien_last_error" () -> c-ptr)
+(extern-c exact-md-style-wire "exact_md_style_wire"
+  ((src-ptr c-ptr) (src-len i64) (has-reveal bool) (rev-start i64) (rev-end i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; Mutable fuzzer statistics + current phase rolling 64-bit FNV-1a digest.
+(struct FzSt (cases i64) (fails i64) (shown i64) (dhi i64) (dlo i64))
+
+;; Exact 64-bit unsigned integer / SplitMix64 state stored as two unsigned 32-bit halves in 61-bit fixnums.
+(struct Rng64 (hi i64) (lo i64))
+
+;; Read alien_last_error C string, or "" when NULL.
+(def- fz-last-error () -> str !ffi
+  (let ((p (emd-last-error)))
+    (if (ffi-ptr-null? p)
+      ""
+      (let ((s (ffi-read-cstr p 4096)))
+        (if (stringp s) s "")))))
+
+;; Append one Unicode scalar cp as UTF-8 bytes onto !strbuf sb.
+(def- fz-push-cp ((sb !strbuf) (cp i64)) -> !strbuf
+  (cond
+    ((fx< cp 128) (strbuf-push-byte! sb cp))
+    ((fx< cp 2048)
+     (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))))
+       (strbuf-push-byte! s1 (fxor 128 (fxand cp 63)))))
+    ((fx< cp 65536)
+     (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
+            ((s2 !strbuf) (strbuf-push-byte! s1 (fxor 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! s2 (fxor 128 (fxand cp 63)))))
+    (t
+     (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))))
+            ((s2 !strbuf) (strbuf-push-byte! s1 (fxor 128 (fxand (fxshr cp 12) 63))))
+            ((s3 !strbuf) (strbuf-push-byte! s2 (fxor 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! s3 (fxor 128 (fxand cp 63)))))))
+
+;; Encode a single Unicode scalar cp to a UTF-8 string.
+(def- fz-cp-str ((cp i64)) -> str
+  (strbuf-to-str (fz-push-cp (strbuf-new 4) cp)))
+
+;; Encode a list of Unicode scalars into one UTF-8 string.
+(def- fz-cps-loop ((cps (list i64)) (sb !strbuf)) -> str
+  (if (null cps) (strbuf-to-str sb) (fz-cps-loop (cdr cps) (fz-push-cp sb (car cps)))))
+
+;; Encode a list of Unicode scalars into one UTF-8 string.
+(def- fz-cps ((cps (list i64))) -> str
+  (fz-cps-loop cps (strbuf-new 16)))
+
+;; Convert u8-vec[0..n) to str in O(n) via !strbuf.
+(def- fz-u8-to-str ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (fz-u8-to-str v (fx+ i 1) n (strbuf-push-byte! sb (at v i)))))
+
+;; Direct in-process Alien oracle returning canonical wire JSON.
+(def- fz-call-direct ((src str) (has-rev bool) (rs i64) (re i64)) -> str
+  (let* ((res (exact-md-style-u8 src has-rev rs re -1))
+         (n (car res))
+         (v (cdr res)))
+    (fz-u8-to-str v 0 n (strbuf-new n))))
+
+;; Retry loop calling exact_md_style_wire across the C-ABI boundary.
+(def- fz-cabi-loop ((sp int) (slen i64) (has-rev bool) (rs i64) (re i64) (cap i64) (tries i64)) -> (pair bool str) !ffi
+  (if (fx>= tries 3)
+    (cons nil "too many resize retries")
+    (let* ((op (ffi-alloc-buf cap))
+           (w (exact-md-style-wire sp slen has-rev rs re op cap)))
+      (cond
+        ((fx> w 0)
+         (if (fx> w cap)
+           (progn (ffi-free-buf op cap) (cons nil (cat "written " (str w) " > cap " (str cap))))
+           (let ((out (ffi-read-str op w)))
+             (ffi-free-buf op cap)
+             (cons t out))))
+        ((fx= w 0)
+         (let ((err (fz-last-error)))
+           (ffi-free-buf op cap)
+           (cons nil (cat "rc=0 error: " err))))
+        (t
+         (let ((need (fx- 0 w)))
+           (ffi-free-buf op cap)
+           (if (fx<= need cap)
+             (cons nil (cat "bad -needed " (str w) " for cap " (str cap)))
+             (fz-cabi-loop sp slen has-rev rs re need (fx+ tries 1)))))))))
+
+;; Call exact_md_style_wire over C-ABI, returning (t . json) or (nil . err).
+(def- fz-call-cabi ((src str) (has-rev bool) (rs i64) (re i64)) -> (pair bool str) !ffi
+  (let* ((n (len src))
+         (sp (if (fx> n 0) (ffi-alloc-buf n) 0))
+         (c0 (fx* n 4))
+         (cap (if (fx> c0 256) c0 256)))
+    (if (fx> n 0) (ffi-write-bytes sp n src) nil)
+    (let ((r (fz-cabi-loop sp n has-rev rs re cap 0)))
+      (if (fx> n 0) (ffi-free-buf sp n) nil)
+      r)))
+
+;; Scan a canonical non-negative JSON uint at js[i..n); returns (val . next-i) or (-1 . i) on error.
+(def- fz-scan-uint-loop ((js str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons acc i)
+    (let ((b (at js i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (fz-scan-uint-loop js (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        (cons acc i)))))
+
+;; Scan a canonical non-negative JSON uint (rejecting leading zeros like 01).
+(def- fz-scan-uint ((js str) (i i64) (n i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons -1 i)
+    (let ((b (at js i)))
+      (cond
+        ((fx= b 48)
+         (if (and (fx< (fx+ i 1) n) (let ((b1 (at js (fx+ i 1)))) (and (fx>= b1 48) (fx<= b1 57))))
+           (cons -1 i)
+           (cons 0 (fx+ i 1))))
+        ((and (fx>= b 49) (fx<= b 57))
+         (fz-scan-uint-loop js (fx+ i 1) n (fx- b 48)))
+        (t (cons -1 i))))))
+
+;; True iff byte b is a lowercase or uppercase ASCII hex digit.
+(def- fz-hex-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 97) (fx<= b 102))
+      (and (fx>= b 65) (fx<= b 70))))
+
+;; Scan canonical JSON string body after opening quote; returns (body-bytes . next-i) or (-1 . i).
+(def- fz-scan-jstr-loop ((js str) (i i64) (n i64) (cnt i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons -1 i)
+    (let ((b (at js i)))
+      (cond
+        ((fx= b 34) (cons cnt (fx+ i 1)))
+        ((fx< b 32) (cons -1 i))
+        ((fx= b 92)
+         (if (fx>= (fx+ i 1) n)
+           (cons -1 i)
+           (let ((e (at js (fx+ i 1))))
+             (cond
+               ((or (fx= e 34) (fx= e 92) (fx= e 110) (fx= e 114) (fx= e 116) (fx= e 98) (fx= e 102) (fx= e 47))
+                (fz-scan-jstr-loop js (fx+ i 2) n (fx+ cnt 1)))
+               ((and (fx= e 117) (fx<= (fx+ i 6) n)
+                     (fz-hex-p (at js (fx+ i 2))) (fz-hex-p (at js (fx+ i 3)))
+                     (fz-hex-p (at js (fx+ i 4))) (fz-hex-p (at js (fx+ i 5))))
+                (fz-scan-jstr-loop js (fx+ i 6) n (fx+ cnt 1)))
+               (t (cons -1 i))))))
+        (t (fz-scan-jstr-loop js (fx+ i 1) n (fx+ cnt 1)))))))
+
+;; Scan a JSON string literal starting at js[i..n); returns (len . next-i) or (-1 . i).
+(def- fz-scan-jstr ((js str) (i i64) (n i64)) -> (pair i64 i64)
+  (if (and (fx< i n) (fx= (at js i) 34))
+    (fz-scan-jstr-loop js (fx+ i 1) n 0)
+    (cons -1 i)))
+
+;; Match exact ASCII literal lit at js[i..n), returning next index or -1.
+(def- fz-match-lit-loop ((js str) (i i64) (n i64) (lit str) (j i64) (m i64)) -> i64
+  (cond
+    ((fx>= j m) i)
+    ((or (fx>= i n) (not (fx= (at js i) (at lit j)))) -1)
+    (t (fz-match-lit-loop js (fx+ i 1) n lit (fx+ j 1) m))))
+
+;; Match exact ASCII literal lit at js[i..n), returning next index or -1.
+(def- fz-match-lit ((js str) (i i64) (n i64) (lit str)) -> i64
+  (fz-match-lit-loop js i n lit 0 (len lit)))
+
+;; Parse and validate paragraph tuples [s,e,k,lv,dp,qd] in "p":[...]; returns next index after ']' or -1.
+(def- fz-check-p-arr ((js str) (i i64) (n i64) (u16 i64) (prev-e i64) (first bool)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((and first (fx= (at js i) 93)) (fx+ i 1))
+    (t
+     (let ((p0
+             (cond
+               (first i)
+               ((fx= (at js i) 44) (fx+ i 1))
+               (t -1))))
+       (if (or (fx< p0 0) (fx>= p0 n) (not (fx= (at js p0) 91)))
+         -1
+         (let* ((rs (fz-scan-uint js (fx+ p0 1) n))
+                (s (car rs))
+                (p1 (cdr rs))
+                (re (if (and (fx>= s 0) (fx< p1 n) (fx= (at js p1) 44)) (fz-scan-uint js (fx+ p1 1) n) (cons -1 p1)))
+                (e (car re))
+                (p2 (cdr re))
+                (rk (if (and (fx>= e 0) (fx< p2 n) (fx= (at js p2) 44)) (fz-scan-uint js (fx+ p2 1) n) (cons -1 p2)))
+                (k (car rk))
+                (p3 (cdr rk))
+                (rlv (if (and (fx>= k 0) (fx< p3 n) (fx= (at js p3) 44)) (fz-scan-uint js (fx+ p3 1) n) (cons -1 p3)))
+                (lv (car rlv))
+                (p4 (cdr rlv))
+                (rdp (if (and (fx>= lv 0) (fx< p4 n) (fx= (at js p4) 44)) (fz-scan-uint js (fx+ p4 1) n) (cons -1 p4)))
+                (dp (car rdp))
+                (p5 (cdr rdp))
+                (rqd (if (and (fx>= dp 0) (fx< p5 n) (fx= (at js p5) 44)) (fz-scan-uint js (fx+ p5 1) n) (cons -1 p5)))
+                (qd (car rqd))
+                (p6 (cdr rqd))
+                (lv-ok (cond ((fx= k 1) (and (fx>= lv 1) (fx<= lv 6)))
+                             ((fx= k 4) (and (fx>= lv 0) (fx<= lv 1)))
+                             (t (fx= lv 0)))))
+           (if (and (fx>= qd 0) (fx< p6 n) (fx= (at js p6) 93)
+                    (fx<= prev-e s) (fx<= s e) (fx<= e u16)
+                    (fx<= k 12) lv-ok (fx>= dp 0) (fx>= qd 0))
+             (let ((p7 (fx+ p6 1)))
+               (if (and (fx< p7 n) (fx= (at js p7) 93))
+                 (fx+ p7 1)
+                 (fz-check-p-arr js p7 n u16 e nil)))
+             -1)))))))
+
+;; Parse and validate style spans [s,e,fl,hr] in "s":[...]; returns next index after ']' or -1.
+;; Enforces independent canonical wire bitmask: BOLD=1|ITALIC=2|CODE=4|STRIKE=8|LINK=16|IMAGE=32|MARKER=64 (127).
+(def- fz-check-s-arr ((js str) (i i64) (n i64) (u16 i64) (prev-e i64) (first bool)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((and first (fx= (at js i) 93)) (fx+ i 1))
+    (t
+     (let ((p0
+             (cond
+               (first i)
+               ((fx= (at js i) 44) (fx+ i 1))
+               (t -1))))
+       (if (or (fx< p0 0) (fx>= p0 n) (not (fx= (at js p0) 91)))
+         -1
+         (let* ((rs (fz-scan-uint js (fx+ p0 1) n))
+                (s (car rs))
+                (p1 (cdr rs))
+                (re (if (and (fx>= s 0) (fx< p1 n) (fx= (at js p1) 44)) (fz-scan-uint js (fx+ p1 1) n) (cons -1 p1)))
+                (e (car re))
+                (p2 (cdr re))
+                (rfl (if (and (fx>= e 0) (fx< p2 n) (fx= (at js p2) 44)) (fz-scan-uint js (fx+ p2 1) n) (cons -1 p2)))
+                (fl (car rfl))
+                (p3 (cdr rfl))
+                (rhr (if (and (fx>= fl 0) (fx< p3 n) (fx= (at js p3) 44)) (fz-scan-jstr js (fx+ p3 1) n) (cons -1 p3)))
+                (hlen (car rhr))
+                (p4 (cdr rhr))
+                (fl-ok (and (fx> fl 0) (fx= (fxand fl 127) fl)))
+                (hr-ok (or (fx= hlen 0) (not (fx= (fxand fl 48) 0)))))
+           (if (and (fx>= hlen 0) (fx< p4 n) (fx= (at js p4) 93)
+                    (fx<= prev-e s) (fx< s e) (fx<= e u16) fl-ok hr-ok)
+             (let ((p5 (fx+ p4 1)))
+               (if (and (fx< p5 n) (fx= (at js p5) 93))
+                 (fx+ p5 1)
+                 (fz-check-s-arr js p5 n u16 e nil)))
+             -1)))))))
+
+;; Parse and validate merged hidden ranges [s,e] in "h":[...]; returns (count . next-i) or (-1 . -1).
+(def- fz-check-h-arr ((js str) (i i64) (n i64) (u16 i64) (prev-e i64) (cnt i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= i n) (cons -1 -1))
+    ((and (fx= cnt 0) (fx= (at js i) 93)) (cons 0 (fx+ i 1)))
+    (t
+     (let ((p0
+             (cond
+               ((fx= cnt 0) i)
+               ((fx= (at js i) 44) (fx+ i 1))
+               (t -1))))
+       (if (or (fx< p0 0) (fx>= p0 n) (not (fx= (at js p0) 91)))
+         (cons -1 -1)
+         (let* ((rs (fz-scan-uint js (fx+ p0 1) n))
+                (s (car rs))
+                (p1 (cdr rs))
+                (re (if (and (fx>= s 0) (fx< p1 n) (fx= (at js p1) 44)) (fz-scan-uint js (fx+ p1 1) n) (cons -1 p1)))
+                (e (car re))
+                (p2 (cdr re)))
+           (if (and (fx>= e 0) (fx< p2 n) (fx= (at js p2) 93)
+                    (fx< prev-e s) (fx< s e) (fx<= e u16))
+             (let ((p3 (fx+ p2 1)))
+               (if (and (fx< p3 n) (fx= (at js p3) 93))
+                 (cons (fx+ cnt 1) (fx+ p3 1))
+                 (fz-check-h-arr js p3 n u16 e (fx+ cnt 1))))
+             (cons -1 -1))))))))
+
+;; Parse and validate replacement tuples [s,e,k,txt] in "r":[...]; returns (count . next-i) or (-1 . -1).
+(def- fz-check-r-arr ((js str) (i i64) (n i64) (u16 i64) (prev-s i64) (cnt i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= i n) (cons -1 -1))
+    ((and (fx= cnt 0) (fx= (at js i) 93)) (cons 0 (fx+ i 1)))
+    (t
+     (let ((p0
+             (cond
+               ((fx= cnt 0) i)
+               ((fx= (at js i) 44) (fx+ i 1))
+               (t -1))))
+       (if (or (fx< p0 0) (fx>= p0 n) (not (fx= (at js p0) 91)))
+         (cons -1 -1)
+         (let* ((rs (fz-scan-uint js (fx+ p0 1) n))
+                (s (car rs))
+                (p1 (cdr rs))
+                (re (if (and (fx>= s 0) (fx< p1 n) (fx= (at js p1) 44)) (fz-scan-uint js (fx+ p1 1) n) (cons -1 p1)))
+                (e (car re))
+                (p2 (cdr re))
+                (rk (if (and (fx>= e 0) (fx< p2 n) (fx= (at js p2) 44)) (fz-scan-uint js (fx+ p2 1) n) (cons -1 p2)))
+                (k (car rk))
+                (p3 (cdr rk))
+                (rt (if (and (fx>= k 0) (fx< p3 n) (fx= (at js p3) 44)) (fz-scan-jstr js (fx+ p3 1) n) (cons -1 p3)))
+                (tlen (car rt))
+                (p4 (cdr rt)))
+           (if (and (fx>= tlen 0) (fx< p4 n) (fx= (at js p4) 93)
+                    (fx<= prev-s s) (fx< s e) (fx<= e u16) (fx<= k 4))
+             (let ((p5 (fx+ p4 1)))
+               (if (and (fx< p5 n) (fx= (at js p5) 93))
+                 (cons (fx+ cnt 1) (fx+ p5 1))
+                 (fz-check-r-arr js p5 n u16 s (fx+ cnt 1))))
+             (cons -1 -1))))))))
+
+;; Independent canonical wire-protocol & semantic oracle (hardcoded independently of exact_md.aln).
+;; Verifies exact envelope, monotonic in-bounds UTF-16 ranges, canonical style bitmask (1..127), href/flag
+;; consistency, canonical paragraph/replacement enums, and full-document reveal-range semantics.
+(def- fz-check-wire-oracle ((js str) (src str) (has-rev bool) (rs i64) (re i64)) -> str
+  (let* ((n (len js))
+         (u16 (fz-utf16-len src 0 (len src) 0))
+         (p0 (fz-match-lit js 0 n "{\"p\":[")))
+    (if (fx< p0 0)
+      "wire-oracle: missing {\"p\":["
+      (let ((p1 (fz-check-p-arr js p0 n u16 0 t)))
+        (if (fx< p1 0)
+          "wire-oracle: invalid paragraph array"
+          (let ((p2 (fz-match-lit js p1 n ",\"s\":[")))
+            (if (fx< p2 0)
+              "wire-oracle: missing ,\"s\":["
+              (let ((p3 (fz-check-s-arr js p2 n u16 0 t)))
+                (if (fx< p3 0)
+                  "wire-oracle: invalid span array or illegal style bitmask"
+                  (let ((p4 (fz-match-lit js p3 n ",\"h\":[")))
+                    (if (fx< p4 0)
+                      "wire-oracle: missing ,\"h\":["
+                      (let* ((hr (fz-check-h-arr js p4 n u16 -1 0))
+                             (hcnt (car hr))
+                             (p5 (cdr hr)))
+                        (if (fx< hcnt 0)
+                          "wire-oracle: invalid hidden array"
+                          (let ((p6 (fz-match-lit js p5 n ",\"r\":[")))
+                            (if (fx< p6 0)
+                              "wire-oracle: missing ,\"r\":["
+                              (let* ((rr (fz-check-r-arr js p6 n u16 0 0))
+                                     (rcnt (car rr))
+                                     (p7 (cdr rr))
+                                     (full-rev (and has-rev (fx= rs 0) (fx>= re u16) (fx> u16 0))))
+                                (cond
+                                  ((fx< rcnt 0) "wire-oracle: invalid replacement array")
+                                  ((not (and (fx= (fx+ p7 1) n) (fx= (at js p7) 125)))
+                                   "wire-oracle: trailing garbage after ]}")
+                                  ((and full-rev (or (fx> hcnt 0) (fx> rcnt 0)))
+                                   "wire-oracle: full reveal range must hide/replace nothing")
+                                  (t ""))))))))))))))))))
+
+;; Evaluate one case: returns #(ok exp err-or-act) where ok=t means oracle+C-ABI parity passed.
+(def- fz-eval ((src str) (has-rev bool) (rs i64) (re i64)) -> (vec any) !ffi
+  (let* ((exp (fz-call-direct src has-rev rs re))
+         (oerr (fz-check-wire-oracle exp src has-rev rs re))
+         (res (fz-call-cabi src has-rev rs re)))
+    (cond
+      ((fx> (len oerr) 0) (vec nil oerr exp))
+      ((not (car res)) (vec nil exp (cat "ERROR: " (cdr res))))
+      ((not (equal exp (cdr res))) (vec nil exp (cdr res)))
+      (t (vec t exp "")))))
+
+;; Compare direct vs C-ABI AND enforce independent wire-protocol oracle; returns nil on pass or (exp . act).
+(def- fz-check ((src str) (has-rev bool) (rs i64) (re i64)) -> (? (pair str str)) !ffi
+  (let ((ev (fz-eval src has-rev rs re)))
+    (if (at ev 0) nil (cons (at ev 1) (at ev 2)))))
+
+;; Mix UTF-8 bytes of s[i..n) into 64-bit FNV-1a (hi32, lo32) state: h = ((h ^ b) * 0x100000001b3) mod 2^64.
+(def- fnv1a-str-loop ((s str) (i i64) (n i64) (hi i64) (lo i64)) -> Rng64
+  (if (fx>= i n)
+    (make-rng64 hi lo)
+    (let* ((lo0 (fxxor lo (at s i)))
+           (p-lo (fx* lo0 435))
+           (lo1 (fxand p-lo 4294967295))
+           (hi1 (fxand (fx+ (fx+ (fx* hi 435) (fxshr p-lo 32))
+                            (fxshl (fxand lo0 16777215) 8))
+                       4294967295)))
+      (fnv1a-str-loop s (fx+ i 1) n hi1 lo1))))
+
+;; Mix rem little-endian bytes of non-negative integer x into 64-bit FNV-1a (hi32, lo32) state.
+(def- fnv1a-i64-loop ((x i64) (rem i64) (hi i64) (lo i64)) -> Rng64
+  (if (fx<= rem 0)
+    (make-rng64 hi lo)
+    (let* ((lo0 (fxxor lo (fxand x 255)))
+           (p-lo (fx* lo0 435))
+           (lo1 (fxand p-lo 4294967295))
+           (hi1 (fxand (fx+ (fx+ (fx* hi 435) (fxshr p-lo 32))
+                            (fxshl (fxand lo0 16777215) 8))
+                       4294967295)))
+      (fnv1a-i64-loop (fxshr x 8) (fx- rem 1) hi1 lo1))))
+
+;; Update rolling 64-bit FNV-1a phase digest with (case-idx, len(out), out-wire-bytes).
+(def- fnv1a-case ((hi i64) (lo i64) (case-idx i64) (out str)) -> Rng64
+  (let* ((r1 (fnv1a-i64-loop case-idx 8 hi lo))
+         (n (len out))
+         (r2 (fnv1a-i64-loop n 8 (rng64-hi r1) (rng64-lo r1))))
+    (fnv1a-str-loop out 0 n (rng64-hi r2) (rng64-lo r2))))
+
+;; Reset FzSt rolling digest to the 64-bit FNV-1a offset basis (0xcbf29ce484222325) for a new phase.
+(def- fnv1a-reset ((st FzSt)) -> FzSt
+  (make-fzst (fzst-cases st) (fzst-fails st) (fzst-shown st) 3421674724 2216829733))
+
+;; Push 8 lowercase hex digits of unsigned 32-bit half v onto !strbuf sb.
+(def- fz-push-hex32 ((sb !strbuf) (v i64) (shift i64)) -> !strbuf
+  (if (fx< shift 0)
+    sb
+    (fz-push-hex32 (strbuf-push-byte! sb (hex-byte (fxand (fxshr v shift) 15))) v (fx- shift 4))))
+
+;; Format a 64-bit (hi32, lo32) digest as a 16-character lowercase hex string.
+(def- fz-hex64 ((hi i64) (lo i64)) -> str
+  (let* (((s1 !strbuf) (fz-push-hex32 (strbuf-new 16) hi 28))
+         ((s2 !strbuf) (fz-push-hex32 s1 lo 28)))
+    (strbuf-to-str s2)))
+
+;; Collect UTF-8 character start byte indices of s[i..n).
+(def- fz-char-starts ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((d (utf8-decode-at s i n)))
+      (fz-char-starts s (fx+ i (cdr d)) n (cons i acc)))))
+
+;; Try deleting one UTF-8 character at a time from cur to shrink a failing repro.
+(def- fz-min-step ((cur str) (idx (list i64)) (has-rev bool) (rs i64) (re i64)) -> (? str) !ffi
+  (if (null idx)
+    nil
+    (let* ((a (car idx))
+           (b (if (null (cdr idx)) (len cur) (cadr idx)))
+           (cand (cat (sub cur 0 a) (sub cur b (len cur)))))
+      (if (not (null (fz-check cand has-rev rs re)))
+        cand
+        (fz-min-step cur (cdr idx) has-rev rs re)))))
+
+;; Minimize a failing (src, reveal) input character-by-character (up to 2000 rounds, matching diff_fuzz.rs).
+(def- fz-minimize-loop ((cur str) (has-rev bool) (rs i64) (re i64) (rounds i64)) -> (vec any) !ffi
+  (if (fx>= rounds 2000)
+    (vec cur has-rev rs re)
+    (let ((nxt (fz-min-step cur (fz-char-starts cur 0 (len cur) nil) has-rev rs re)))
+      (if (null nxt)
+        (vec cur has-rev rs re)
+        (fz-minimize-loop nxt has-rev rs re (fx+ rounds 1))))))
+
+;; Minimize a failing repro (dropping reveal first if unnecessary).
+(def- fz-minimize ((src str) (has-rev bool) (rs i64) (re i64)) -> (vec any) !ffi
+  (if (and has-rev (not (null (fz-check src nil 0 0))))
+    (fz-minimize-loop src nil 0 0 0)
+    (fz-minimize-loop src has-rev rs re 0)))
+
+;; Format string s losslessly as an escaped ASCII debug literal (escaping control/non-ASCII bytes as \xHH).
+(def- fz-escape-lossless-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 34))
+    (let ((b (at s i)))
+      (cond
+        ((fx= b 34) (fz-escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+        ((fx= b 92) (fz-escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+        ((fx= b 10) (fz-escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+        ((fx= b 13) (fz-escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+        ((fx= b 9) (fz-escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+        ((or (fx< b 32) (fx>= b 127))
+         (let* (((s1 !strbuf) (strbuf-push-str! sb "\\x"))
+                ((s2 !strbuf) (strbuf-push-byte! s1 (hex-byte (fxshr b 4))))
+                ((s3 !strbuf) (strbuf-push-byte! s2 (hex-byte (fxand b 15)))))
+           (fz-escape-lossless-loop s (fx+ i 1) n s3)))
+        (t (fz-escape-lossless-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Format string s losslessly as a quoted escaped string.
+(def- fz-escape-lossless ((s str)) -> str
+  (fz-escape-lossless-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (fx* (len s) 2) 4)) 34)))
+
+;; Format string s losslessly as lowercase hex bytes.
+(def- fz-hex-bytes-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (at s i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (hex-byte (fxshr b 4))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (hex-byte (fxand b 15)))))
+      (fz-hex-bytes-loop s (fx+ i 1) n s2))))
+
+;; Format string s losslessly as lowercase hex bytes.
+(def- fz-hex-bytes ((s str)) -> str
+  (fz-hex-bytes-loop s 0 (len s) (strbuf-new (fx* (len s) 2))))
+
+;; Run one fuzzer case, updating FzSt stats and rolling 64-bit FNV-1a phase digest.
+(def- fz-run-case ((st FzSt) (phase str) (src str) (has-rev bool) (rs i64) (re i64)) -> FzSt (!io !ffi)
+  (let* ((c1 (fx+ (fzst-cases st) 1))
+         (ev (fz-eval src has-rev rs re)))
+    (if (at ev 0)
+      (let ((dh (fnv1a-case (fzst-dhi st) (fzst-dlo st) c1 (at ev 1))))
+        (make-fzst c1 (fzst-fails st) (fzst-shown st) (rng64-hi dh) (rng64-lo dh)))
+      (let ((f1 (fx+ (fzst-fails st) 1))
+            (sh (fzst-shown st)))
+        (if (fx< sh 25)
+          (let* ((mv (fz-minimize src has-rev rs re))
+                 (ms (at mv 0))
+                 (mh (at mv 1))
+                 (mrs (at mv 2))
+                 (mre (at mv 3))
+                 (mm (fz-check ms mh mrs mre))
+                 (es (if (null mm) "" (car mm)))
+                 (as (if (null mm) "" (cdr mm))))
+            (print (cat "[MISMATCH] case=" (str c1) " phase=" phase " len=" (str (len ms))
+                        " input=" (fz-escape-lossless ms) " hex=" (fz-hex-bytes ms)
+                        " rev=" (if mh (cat (str mrs) ".." (str mre)) "none")
+                        "\n  expected: " es "\n  actual:   " as))
+            (make-fzst c1 f1 (fx+ sh 1) (fzst-dhi st) (fzst-dlo st)))
+          (make-fzst c1 f1 sh (fzst-dhi st) (fzst-dlo st)))))))
+
+;; Exact 64-bit unsigned addition mod 2^64 on (hi32, lo32) halves.
+(def- u64-add ((ahi i64) (alo i64) (bhi i64) (blo i64)) -> Rng64
+  (let* ((lo (fx+ alo blo))
+         (hi (fxand (fx+ (fx+ ahi bhi) (fxshr lo 32)) 4294967295)))
+    (make-rng64 hi (fxand lo 4294967295))))
+
+;; Exact 64-bit z ^ (z >> k) for 0 < k < 32 on (hi32, lo32) halves.
+(def- u64-xor-shr ((r Rng64) (k i64)) -> Rng64
+  (let* ((hi (rng64-hi r))
+         (lo (rng64-lo r))
+         (shi (fxshr hi k))
+         (slo (fxor (fxand (fxshl hi (fx- 32 k)) 4294967295) (fxshr lo k))))
+    (make-rng64 (fxxor hi shi) (fxxor lo slo))))
+
+;; Exact 64-bit multiplication mod 2^64 by a 64-bit constant given as 16-bit limbs (b3 b2 b1 b0).
+(def- u64-mul-k ((r Rng64) (b3 i64) (b2 i64) (b1 i64) (b0 i64)) -> Rng64
+  (let* ((hi (rng64-hi r))
+         (lo (rng64-lo r))
+         (a0 (fxand lo 65535))
+         (a1 (fxand (fxshr lo 16) 65535))
+         (a2 (fxand hi 65535))
+         (a3 (fxand (fxshr hi 16) 65535))
+         (p0 (fx* a0 b0))
+         (p1 (fx+ (fx+ (fx* a0 b1) (fx* a1 b0)) (fxshr p0 16)))
+         (p2 (fx+ (fx+ (fx+ (fx* a0 b2) (fx* a1 b1)) (fx* a2 b0)) (fxshr p1 16)))
+         (p3 (fx+ (fx+ (fx+ (fx+ (fx* a0 b3) (fx* a1 b2)) (fx* a2 b1)) (fx* a3 b0)) (fxshr p2 16)))
+         (rlo (fxor (fxand p0 65535) (fxshl (fxand p1 65535) 16)))
+         (rhi (fxor (fxand p2 65535) (fxshl (fxand p3 65535) 16))))
+    (make-rng64 rhi rlo)))
+
+;; Exact 64-bit SplitMix64 step (bit-identical to diff_fuzz.rs): returns (output-u64 . next-state).
+(def- rng-step ((st Rng64)) -> (pair Rng64 Rng64)
+  (let* ((st1 (u64-add (rng64-hi st) (rng64-lo st) 2654435769 2135587861))
+         (z1 (u64-mul-k (u64-xor-shr st1 30) 48984 18285 7396 58809))
+         (z2 (u64-mul-k (u64-xor-shr z1 27) 38096 18875 4913 4587))
+         (z3 (u64-xor-shr z2 31)))
+    (cons z3 st1)))
+
+;; Exact unsigned 64-bit value mod n (for 0 < n <= 2^21) matching diff_fuzz.rs Rng::below.
+(def- rng-below ((st Rng64) (n i64)) -> (pair i64 Rng64)
+  (let* ((p (rng-step st))
+         (z (car p))
+         (v (mod (fx+ (fx* (mod (rng64-hi z) n) (mod 4294967296 n)) (mod (rng64-lo z) n)) n)))
+    (cons v (cdr p))))
+
+;; Parse non-empty unsigned 64-bit decimal string into (t . Rng64) or (nil . Rng64(0,0)) on syntax/overflow.
+(def- fz-parse-u64-loop ((s str) (i i64) (n i64) (hi i64) (lo i64)) -> (pair bool Rng64)
+  (if (fx>= i n)
+    (cons t (make-rng64 hi lo))
+    (let ((b (at s i)))
+      (if (or (fx< b 48) (fx> b 57))
+        (cons nil (make-rng64 0 0))
+        (let* ((d (fx- b 48))
+               (lo1 (fx+ (fx* lo 10) d))
+               (carry (fxshr lo1 32))
+               (new-lo (fxand lo1 4294967295))
+               (hi1 (fx+ (fx* hi 10) carry)))
+          (if (fx> hi1 4294967295)
+            (cons nil (make-rng64 0 0))
+            (fz-parse-u64-loop s (fx+ i 1) n hi1 new-lo)))))))
+
+;; Parse unsigned 64-bit decimal string (0 .. 18446744073709551615); rejects empty, signs, non-digits, > 2^64-1.
+(def- fz-parse-u64 ((s str)) -> (pair bool Rng64)
+  (if (fx= (len s) 0)
+    (cons nil (make-rng64 0 0))
+    (fz-parse-u64-loop s 0 (len s) 0 0)))
+
+;; Parse non-empty non-negative decimal integer up to max-v into (t . val) or (nil . 0).
+(def- fz-parse-u31-loop ((s str) (i i64) (n i64) (acc i64) (max-v i64)) -> (pair bool i64)
+  (if (fx>= i n)
+    (cons t acc)
+    (let ((b (at s i)))
+      (if (or (fx< b 48) (fx> b 57))
+        (cons nil 0)
+        (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
+          (if (fx> nxt max-v)
+            (cons nil 0)
+            (fz-parse-u31-loop s (fx+ i 1) n nxt max-v)))))))
+
+;; Parse non-negative decimal integer up to max-v; rejects empty, negative, non-digits, overflow.
+(def- fz-parse-u31 ((s str) (max-v i64)) -> (pair bool i64)
+  (if (fx= (len s) 0)
+    (cons nil 0)
+    (fz-parse-u31-loop s 0 (len s) 0 max-v)))
+
+;; Build the vector of 29 Unicode General_Category representative code point vectors.
+(def- fz-category-samples () -> (vec (vec i64))
+  (vec
+    (vec 65 196 1329 4256 65313 119808 66560)
+    (vec 97 233 7871 1377 65345 119834)
+    (vec 453 8072)
+    (vec 688 12293 65392 94099)
+    (vec 1488 1575 2309 20013 44032 4304 131072 124928)
+    (vec 769 1425 1611 2364 8400 65024 917760 119143)
+    (vec 2307 2366 119141)
+    (vec 1160 8413 42608)
+    (vec 1632 2406 65296 120782 130032)
+    (vec 5870 8544 12295 65856 74752)
+    (vec 178 189 9312 12872 65799 127232)
+    (vec 8255 65075 65343)
+    (vec 1418 1470 8208 8212 12316 69293)
+    (vec 3898 8261 12296 65288 65113)
+    (vec 3899 8262 12297 65289)
+    (vec 171 8216 8220 8249)
+    (vec 187 8217 8221 8250)
+    (vec 161 191 1567 2404 8230 12289 12290 65281 66463)
+    (vec 177 215 8721 8800 120513)
+    (vec 36 162 8364 65509 123647)
+    (vec 94 180 706 8125 65342 127995)
+    (vec 166 169 8482 128512 128640 129489)
+    (vec 160 5760 8192 8199 8239 8287 12288)
+    (vec 8232)
+    (vec 8233)
+    (vec 0 1 9 11 12 13 31 127 133 159)
+    (vec 173 1536 8203 8205 8288 65279 917505)
+    (vec 57344 63743 983040 1114109)
+    (vec 888 1535 64976 65534 65535 196606 1114111)))
+
+;; Build the 7 ZWJ and combining mark test sequences.
+(def- fz-zwj-seqs () -> (vec str)
+  (vec
+    (fz-cps (list 128105 127997 8205 128187))
+    (fz-cps (list 128104 8205 128105 8205 128103 8205 128102))
+    (fz-cps (list 127987 65039 8205 127752))
+    (fz-cps (list 10084 65039 8205 128293))
+    (fz-cps (list 101 769 770))
+    (fz-cps (list 90 849 818 768))
+    (fz-cps (list 127471 127477))))
+
+;; Build the ASCII token vocabulary matching diff_fuzz.rs.
+(def- fz-ascii-tokens () -> (vec str)
+  (let ((vt (bytes-byte 11))
+        (ff (bytes-byte 12))
+        (nul (bytes-byte 0))
+        (soh (bytes-byte 1))
+        (us (bytes-byte 31))
+        (del (bytes-byte 127)))
+    (vec
+      "a" "b" "Z" "0" "9" " " "  " "   " "    " "\t" "\n" "\n\n" "\r\n" "\r" vt ff "#" "##"
+      "######" "#######" "# " ">" "> " ">>" "-" "- " "* " "+ " "---" "***" "___" "- - -" "1." "1. "
+      "2) " "0." "123456789." "1234567890." "[ ] " "[x] " "[X] " "[ ]" "```" "~~~" "````" "```js\n"
+      "`" "``" "|" " | " "|---|" "|:-:|" "| a | b |\n|---|---|\n" "*" "**" "***" "_" "__" "___" "~"
+      "~~" "~~~" "[" "]" "(" ")" "![" "](" "](<" ">)" " \"t\")" " 't')" " (t))" "<" ">" "<http://a.b>"
+      "<a@b.c>" "http://a.b" "https://ex.com/a_(b)" "https://youtu.be/abc_1" "https://x.com/u/status/12"
+      "https://www.youtube.com/watch?v=ab_c" "https://instagram.com/reel/X_1" "https://tiktok.com/@u/video/9"
+      "pic.png" "m.mp4" "[^1]" "[^a]: " "[^1]:" "[^b] " "\\" "\\*" "\\`" "\\[" "\\\\" "\\_" "." ","
+      "!" "?" ":" ";" "\"" "'" "/" nul soh us del "@" "&" "=")))
+
+;; Pick a random valid Unicode scalar (skipping surrogates U+D800..U+DFFF).
+(def- fz-random-scalar ((s Rng64)) -> (pair i64 Rng64)
+  (let* ((k-r (rng-below s 4))
+         (k (car k-r))
+         (s1 (cdr k-r))
+         (cp-r (cond
+                 ((fx= k 0) (rng-below s1 2048))
+                 ((fx= k 1) (rng-below s1 65536))
+                 ((fx= k 2) (let ((r (rng-below s1 131072))) (cons (fx+ 65536 (car r)) (cdr r))))
+                 (t (rng-below s1 1114112))))
+         (cp (car cp-r))
+         (s2 (cdr cp-r)))
+    (if (and (fx>= cp 55296) (fx<= cp 57343))
+      (fz-random-scalar s2)
+      (cons cp s2))))
+
+;; Generate random token soup of n tokens into sb, returning (str . next-rng).
+(def- fz-soup-loop ((s Rng64) (rem i64) (uni bool) (cats (vec (vec i64))) (zwj (vec str)) (toks (vec str)) (sb !strbuf))
+                   -> (pair str Rng64)
+  (if (fx<= rem 0)
+    (cons (strbuf-to-str sb) s)
+    (let* ((rr (rng-below s 20))
+           (r (car rr))
+           (s1 (cdr rr)))
+      (cond
+        ((and uni (fx= r 0))
+         (let* ((cr (rng-below s1 (len cats)))
+                (cv (at cats (car cr)))
+                (pr (rng-below (cdr cr) (len cv))))
+           (fz-soup-loop (cdr pr) (fx- rem 1) uni cats zwj toks (fz-push-cp sb (at cv (car pr))))))
+        ((and uni (fx= r 1))
+         (let ((zr (rng-below s1 (len zwj))))
+           (fz-soup-loop (cdr zr) (fx- rem 1) uni cats zwj toks (strbuf-push-str! sb (at zwj (car zr))))))
+        ((and uni (fx= r 2))
+         (let ((sr (fz-random-scalar s1)))
+           (fz-soup-loop (cdr sr) (fx- rem 1) uni cats zwj toks (fz-push-cp sb (car sr)))))
+        ((fx= r 3)
+         (let ((ar (rng-below s1 128)))
+           (fz-soup-loop (cdr ar) (fx- rem 1) uni cats zwj toks (strbuf-push-byte! sb (car ar)))))
+        (t
+         (let ((tr (rng-below s1 (len toks))))
+           (fz-soup-loop (cdr tr) (fx- rem 1) uni cats zwj toks (strbuf-push-str! sb (at toks (car tr))))))))))
+
+;; Generate random token soup up to max-tokens tokens.
+(def- fz-soup ((s Rng64) (max-toks i64) (uni bool) (cats (vec (vec i64))) (zwj (vec str)) (toks (vec str)))
+              -> (pair str Rng64)
+  (let ((nr (rng-below s max-toks)))
+    (fz-soup-loop (cdr nr) (fx+ 1 (car nr)) uni cats zwj toks (strbuf-new 64))))
+
+;; Generate structured multi-line Markdown document.
+(def- fz-structured-loop ((s Rng64) (rem i64) (uni bool) (cats (vec (vec i64))) (zwj (vec str)) (toks (vec str))
+                          (indents (vec str)) (prefixes (vec str)) (eols (vec str)) (sb !strbuf)) -> (pair str Rng64)
+  (if (fx<= rem 0)
+    (cons (strbuf-to-str sb) s)
+    (let* ((ir (rng-below s (len indents)))
+           (pr (rng-below (cdr ir) (len prefixes)))
+           (sr (fz-soup (cdr pr) 8 uni cats zwj toks))
+           (er (rng-below (cdr sr) (len eols)))
+           (tr (rng-below (cdr er) 8))
+           ((s1 !strbuf) (strbuf-push-str! sb (at indents (car ir))))
+           ((s2 !strbuf) (strbuf-push-str! s1 (at prefixes (car pr))))
+           ((s3 !strbuf) (strbuf-push-str! s2 (car sr)))
+           ((s4 !strbuf) (strbuf-push-str! s3 (at eols (car er))))
+           ((s5 !strbuf) (if (fx= (car tr) 0)
+                           (strbuf-push-str! s4 "| a | b |\n|---|:-:|\n| 1 | 2 |\n")
+                           s4)))
+      (fz-structured-loop (cdr tr) (fx- rem 1) uni cats zwj toks indents prefixes eols s5))))
+
+;; Count UTF-16 code units of valid UTF-8 string s.
+(def- fz-utf16-len ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (at s i)))
+      (cond
+        ((fx< b 128) (fz-utf16-len s (fx+ i 1) n (fx+ acc 1)))
+        ((fx< b 224) (fz-utf16-len s (fx+ i 2) n (fx+ acc 1)))
+        ((fx< b 240) (fz-utf16-len s (fx+ i 3) n (fx+ acc 1)))
+        (t (fz-utf16-len s (fx+ i 4) n (fx+ acc 2)))))))
+
+;; Generate a random optional UTF-16 reveal range, returning #(has rs re next-rng).
+(def- fz-random-reveal ((s Rng64) (src str)) -> (vec any)
+  (let* ((u (fz-utf16-len src 0 (len src) 0))
+         (kr (rng-below s 6))
+         (k (car kr))
+         (s1 (cdr kr)))
+    (cond
+      ((fx<= k 2) (vec nil 0 0 s1))
+      ((fx= k 3)
+       (let ((pr (rng-below s1 (fx+ u 2))))
+         (vec t (car pr) (car pr) (cdr pr))))
+      ((fx= k 4)
+       (let* ((r1 (rng-below s1 (fx+ u 2)))
+              (r2 (rng-below (cdr r1) (fx+ u 2))))
+         (vec t (car r1) (car r2) (cdr r2))))
+      (t
+       (let ((dr (rng-below s1 3)))
+         (vec t 0 (fx+ u (car dr)) (cdr dr)))))))
+
+;; Run all 7 flanking templates for one Unicode scalar string cs.
+(def- fz-run-flank ((st FzSt) (phase str) (cs str)) -> FzSt (!io !ffi)
+  (let* ((s1 (fz-run-case st phase (cat cs "_a_" cs) nil 0 0))
+         (s2 (fz-run-case s1 phase (cat cs "*a*" cs) nil 0 0))
+         (s3 (fz-run-case s2 phase (cat "a" cs "**b**" cs "a") nil 0 0))
+         (s4 (fz-run-case s3 phase (cat "x_" cs "_y") nil 0 0))
+         (s5 (fz-run-case s4 phase (cat cs "~~a~~" cs) nil 0 0))
+         (s6 (fz-run-case s5 phase (cat "*" cs "*") nil 0 0)))
+    (fz-run-case s6 phase (cat "__" cs "a__") nil 0 0)))
+
+;; Phase 1: reviewer triggers (R6 #1, #2).
+(def- fz-phase1 ((st FzSt)) -> FzSt (!io !ffi)
+  (let* ((vt (bytes-byte 11))
+         (ff (bytes-byte 12))
+         (e-circ (fz-cp-str 7871))
+         (arm (fz-cp-str 1329))
+         (geo (fz-cp-str 4304))
+         (fw-a (fz-cp-str 65313))
+         (sup2 (fz-cp-str 178))
+         (ar-q (fz-cp-str 1567))
+         (maq (fz-cp-str 1470))
+         (danda (fz-cp-str 2404))
+         (ethna (fz-cp-str 1425))
+         (triggers (list
+                     "\r***" (cat ff "___") (cat vt "---")
+                     "\rhttp://youtu.be/abc" (cat ff "![a](b.png)") (cat vt "![a](b.png)")
+                     (cat vt "http://a.b") (cat ff "http://a.b") "\rhttp://a.b"
+                     (cat e-circ "_a_" e-circ) (cat arm "_a_" arm) (cat geo "_a_" geo)
+                     (cat fw-a "_a_" fw-a) (cat sup2 "_a_" sup2) (cat ar-q "_a_" ar-q)
+                     (cat maq "_a_" maq) (cat danda "_a_" danda) (cat "a" ethna "_b_" ethna "a"))))
+    (fz-phase1-loop st triggers)))
+
+;; Loop helper for Phase 1 triggers.
+(def- fz-phase1-loop ((st FzSt) (xs (list str))) -> FzSt (!io !ffi)
+  (if (null xs)
+    st
+    (let* ((src (car xs))
+           (s1 (fz-run-case st "triggers" src nil 0 0))
+           (s2 (fz-run-case s1 "triggers" src t 0 2)))
+      (fz-phase1-loop s2 (cdr xs)))))
+
+;; Phase 2: exhaustive 1- and 2-byte ASCII (inner loop b=0..127).
+(def- fz-phase2-b ((st FzSt) (a i64) (b i64)) -> FzSt (!io !ffi)
+  (if (fx>= b 128)
+    st
+    (let* (((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) a) b))
+           (s1 (fz-run-case st "ascii2" (strbuf-to-str sb) nil 0 0)))
+      (fz-phase2-b s1 a (fx+ b 1)))))
+
+;; Phase 2: exhaustive 1- and 2-byte ASCII (outer loop a=0..127).
+(def- fz-phase2 ((st FzSt) (a i64)) -> FzSt (!io !ffi)
+  (if (fx>= a 128)
+    st
+    (let* ((s1 (fz-run-case st "ascii1" (bytes-byte a) nil 0 0))
+           (s2 (fz-phase2-b s1 a 0)))
+      (fz-phase2 s2 (fx+ a 1)))))
+
+;; Collect every non-ASCII code point where is_alphanumeric or is_whitespace transitions value.
+(def- fz-transition-points ((cp i64) (has-prev bool) (pa bool) (pw bool) (last-added i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= cp 1114112) (reverse acc))
+    ((and (fx>= cp 55296) (fx<= cp 57343))
+     (fz-transition-points 57344 has-prev pa pw last-added acc))
+    (t
+     (let* ((a (unicode-nonascii-alnum-p cp))
+            (w (unicode-ws-p cp))
+            (chg (or (not has-prev) (not (eq a pa)) (not (eq w pw)))))
+       (if chg
+         (let* ((p (fx- cp 1))
+                (add-p (and (fx> cp 128) (not (fx= p last-added))
+                            (not (and (fx>= p 55296) (fx<= p 57343))))))
+           (->> (if add-p (cons p acc) acc)
+             (cons cp)
+             (fz-transition-points (fx+ cp 1) t a w cp)))
+         (fz-transition-points (fx+ cp 1) t a w last-added acc))))))
+
+;; Phase 3: test every non-ASCII alnum/whitespace transition boundary in all 7 flanking templates.
+(def- fz-phase3-loop ((st FzSt) (pts (list i64))) -> FzSt (!io !ffi)
+  (if (null pts)
+    st
+    (fz-phase3-loop (fz-run-flank st "unicode-boundary" (fz-cp-str (car pts))) (cdr pts))))
+
+;; Phase 4: run category templates for one code point.
+(def- fz-phase4-cp ((st FzSt) (cp i64)) -> FzSt (!io !ffi)
+  (let* ((cs (fz-cp-str cp))
+         (s0 (fz-run-flank st "category" cs))
+         (s1 (fz-run-case s0 "category" (cat cs "***") nil 0 0))
+         (s2 (fz-run-case s1 "category" (cat cs "http://a.b") nil 0 0))
+         (s3 (fz-run-case s2 "category" (cat cs "![a](b.png)") nil 0 0))
+         (s4 (fz-run-case s3 "category" (cat "[" cs "](u" cs ")") nil 0 0))
+         (s5 (fz-run-case s4 "category" (cat "- " cs "\n  " cs) nil 0 0))
+         (s6 (fz-run-case s5 "category" (cat "`" cs "`") nil 0 0))
+         (s7 (fz-run-case s6 "category" (cat "<a" cs "b>") nil 0 0)))
+    (fz-run-case s7 "category" (cat "x " cs "https://a.b/" cs " y") nil 0 0)))
+
+;; Phase 4: iterate code points inside one category vector.
+(def- fz-phase4-vec ((st FzSt) (cv (vec i64)) (i i64)) -> FzSt (!io !ffi)
+  (if (fx>= i (len cv))
+    st
+    (fz-phase4-vec (fz-phase4-cp st (at cv i)) cv (fx+ i 1))))
+
+;; Phase 4: iterate all 29 Unicode General_Category sample vectors.
+(def- fz-phase4-cats ((st FzSt) (cats (vec (vec i64))) (i i64)) -> FzSt (!io !ffi)
+  (if (fx>= i (len cats))
+    st
+    (fz-phase4-cats (fz-phase4-vec st (at cats i) 0) cats (fx+ i 1))))
+
+;; Phase 4b: ZWJ and combining mark sequences with reveal=Some(1..3).
+(def- fz-phase4-zwj ((st FzSt) (zwj (vec str)) (i i64)) -> FzSt (!io !ffi)
+  (if (fx>= i (len zwj))
+    st
+    (let* ((z (at zwj i))
+           (s1 (fz-run-case st "zwj" (cat z "_a_" z) t 1 3))
+           (s2 (fz-run-case s1 "zwj" (cat "**" z "**") t 1 3))
+           (s3 (fz-run-case s2 "zwj" (cat "# " z " *x*") t 1 3))
+           (s4 (fz-run-case s3 "zwj" (cat "[" z "](h)") t 1 3)))
+      (fz-phase4-zwj s4 zwj (fx+ i 1)))))
+
+;; Phase 5: random structured + token soup loop until case budget or max-secs timeout.
+(def- fz-phase5 ((st FzSt) (rng Rng64) (budget i64) (t0 i64) (max-ns i64)
+                 (cats (vec (vec i64))) (zwj (vec str)) (toks (vec str))
+                 (indents (vec str)) (prefixes (vec str)) (eols (vec str))) -> (pair FzSt bool) (!io !ffi)
+  (cond
+    ((fx>= (fzst-cases st) budget) (cons st nil))
+    ((fx> (fx- (sys-time-ns) t0) max-ns) (cons st t))
+    (t
+     (let* ((kr (rng-below rng 10))
+            (k (car kr))
+            (s1 (cdr kr))
+            (gen (cond
+                   ((fx<= k 2)
+                    (let ((lr (rng-below s1 12)))
+                      (fz-structured-loop (cdr lr) (fx+ 1 (car lr)) (not (fx= k 0)) cats zwj toks indents prefixes eols (strbuf-new 256))))
+                   ((fx= k 3) (fz-soup s1 6 nil cats zwj toks))
+                   ((fx= k 4) (fz-soup s1 200 t cats zwj toks))
+                   (t (fz-soup s1 40 t cats zwj toks))))
+            (src (car gen))
+            (rv (fz-random-reveal (cdr gen) src))
+            (st1 (fz-run-case st "random" src (at rv 0) (at rv 1) (at rv 2))))
+       (fz-phase5 st1 (at rv 3) budget t0 max-ns cats zwj toks indents prefixes eols)))))
+
+;; Check one independent pinned semantic probe against BOTH direct and C-ABI outputs.
+(def- fz-probe-one ((label str) (src str) (has-rev bool) (rs i64) (re i64) (want str) (bad i64)) -> i64 (!io !ffi)
+  (let* ((d (fz-call-direct src has-rev rs re))
+         (c (fz-call-cabi src has-rev rs re))
+         (oerr (fz-check-wire-oracle d src has-rev rs re)))
+    (if (and (equal oerr "") (equal d want) (car c) (equal (cdr c) want))
+      bad
+      (progn
+        (print (cat "[ORACLE-PROBE] " label " input=" (fz-escape-lossless src)
+                    "\n  want:   " want
+                    "\n  direct: " d
+                    "\n  cabi:   " (if (car c) (cdr c) (cat "ERROR: " (cdr c)))
+                    (if (fx> (len oerr) 0) (cat "\n  oracle: " oerr) "")))
+        (fx+ bad 1)))))
+
+;; Independent semantic probes verifying canonical wire constants (bold=1, italic=2, code=4, strike=8,
+;; link=16, image=32, marker=64) and block/escape/reveal tokens independently of exact_md.aln.
+(def- fz-semantic-probes () -> i64 (!io !ffi)
+  (->> 0
+    (fz-probe-one "bold" "**b**" nil 0 0
+                  "{\"p\":[[0,5,0,0,0,0]],\"s\":[[2,3,1,\"\"]],\"h\":[[0,2],[3,5]],\"r\":[]}")
+    (fz-probe-one "italic_star" "*i*" nil 0 0
+                  "{\"p\":[[0,3,0,0,0,0]],\"s\":[[1,2,2,\"\"]],\"h\":[[0,1],[2,3]],\"r\":[]}")
+    (fz-probe-one "italic_under" "_i_" nil 0 0
+                  "{\"p\":[[0,3,0,0,0,0]],\"s\":[[1,2,2,\"\"]],\"h\":[[0,1],[2,3]],\"r\":[]}")
+    (fz-probe-one "bold_italic" "***bi***" nil 0 0
+                  "{\"p\":[[0,8,0,0,0,0]],\"s\":[[3,5,3,\"\"]],\"h\":[[0,3],[5,8]],\"r\":[]}")
+    (fz-probe-one "code" "`c`" nil 0 0
+                  "{\"p\":[[0,3,0,0,0,0]],\"s\":[[1,2,4,\"\"]],\"h\":[[0,1],[2,3]],\"r\":[]}")
+    (fz-probe-one "strike" "~~s~~" nil 0 0
+                  "{\"p\":[[0,5,0,0,0,0]],\"s\":[[2,3,8,\"\"]],\"h\":[[0,2],[3,5]],\"r\":[]}")
+    (fz-probe-one "link" "[a](https://ex.com)" nil 0 0
+                  "{\"p\":[[0,19,0,0,0,0]],\"s\":[[1,2,16,\"https://ex.com\"]],\"h\":[[0,1],[2,19]],\"r\":[]}")
+    (fz-probe-one "image" "x ![a](p.png)" nil 0 0
+                  "{\"p\":[[0,13,0,0,0,0]],\"s\":[[4,5,32,\"p.png\"]],\"h\":[[2,4],[5,13]],\"r\":[]}")
+    (fz-probe-one "reveal_italic" "*i*" t 0 3
+                  "{\"p\":[[0,3,0,0,0,0]],\"s\":[[0,1,64,\"\"],[1,2,2,\"\"],[2,3,64,\"\"]],\"h\":[],\"r\":[]}")
+    (fz-probe-one "heading" "## H2" nil 0 0
+                  "{\"p\":[[0,5,1,2,0,0]],\"s\":[],\"h\":[[0,3]],\"r\":[]}")
+    (fz-probe-one "blockquote" "> q" nil 0 0
+                  "{\"p\":[[0,3,0,0,0,1]],\"s\":[],\"h\":[[0,2]],\"r\":[]}")
+    (fz-probe-one "bullet_list" "- a" nil 0 0
+                  "{\"p\":[[0,3,2,0,0,0]],\"s\":[],\"h\":[],\"r\":[[0,1,0,\"\"]]}")
+    (fz-probe-one "ordered_list" "1. a" nil 0 0
+                  "{\"p\":[[0,4,3,0,0,0]],\"s\":[[0,2,64,\"\"]],\"h\":[],\"r\":[]}")
+    (fz-probe-one "task_list" "- [x] t" nil 0 0
+                  "{\"p\":[[0,7,4,1,0,0]],\"s\":[],\"h\":[[0,2]],\"r\":[[2,5,2,\"\"]]}")
+    (fz-probe-one "ordered_list_9digits" "123456789. item" nil 0 0
+                  "{\"p\":[[0,15,3,0,0,0]],\"s\":[[0,10,64,\"\"]],\"h\":[],\"r\":[]}")
+    (fz-probe-one "ordered_list_10digits" "1234567890. item" nil 0 0
+                  "{\"p\":[[0,16,0,0,0,0]],\"s\":[],\"h\":[],\"r\":[]}")
+    (fz-probe-one "list_indent_4col" "-    [x] t" nil 0 0
+                  "{\"p\":[[0,10,4,1,0,0]],\"s\":[],\"h\":[[0,5]],\"r\":[[5,8,2,\"\"]]}")
+    (fz-probe-one "list_indent_5col" "-     [x] t" nil 0 0
+                  "{\"p\":[[0,11,2,0,0,0]],\"s\":[],\"h\":[],\"r\":[[0,1,0,\"\"]]}")
+    (fz-probe-one "escape" "\\*a\\*" nil 0 0
+                  "{\"p\":[[0,5,0,0,0,0]],\"s\":[],\"h\":[[0,1],[3,4]],\"r\":[]}")))
+
+;; Run one fail-closed C-ABI contract check expecting rc=0 and non-empty alien_last_error.
+(def- fz-check-fail-closed ((name str) (bytes str) (pass-len i64) (cap i64) (has bool) (rs i64) (re i64) (big int) (bad i64)) -> i64 (!io !ffi)
+  (let* ((blen (len bytes))
+         (sp (if (fx> blen 0) (ffi-alloc-buf blen) 0))
+         (_w (if (fx> blen 0) (ffi-write-bytes sp blen bytes) nil))
+         (rc (exact-md-style-wire sp pass-len has rs re big cap))
+         (err (fz-last-error)))
+    (if (fx> blen 0) (ffi-free-buf sp blen) nil)
+    (if (and (fx= rc 0) (fx> (len err) 0))
+      bad
+      (progn
+        (print (cat "[CONTRACT] " name ": expected rc=0 + alien_last_error, got rc=" (str rc) " err=" err))
+        (fx+ bad 1)))))
+
+;; C-boundary contract checks (all 12 fail-closed + -needed checks against pinned golden length and recovery).
+(def- fz-contract-checks () -> i64 (!io !ffi)
+  (let* ((sample "# Hello **world**")
+         (exp "{\"p\":[[0,17,1,1,0,0]],\"s\":[[10,15,1,\"\"]],\"h\":[[0,2],[8,10],[15,17]],\"r\":[]}")
+         (sp (ffi-alloc-buf (len sample)))
+         (_ws (ffi-write-bytes sp (len sample) sample))
+         (tiny (ffi-alloc-buf 4))
+         (rc-tiny (exact-md-style-wire sp (len sample) nil 0 0 tiny 4))
+         (b0 (if (fx= rc-tiny (fx- 0 (len exp)))
+               0
+               (progn (print (cat "[CONTRACT] cap=4 expected -" (str (len exp)) " got " (str rc-tiny))) 1)))
+         (rc-null (exact-md-style-wire sp (len sample) nil 0 0 0 0))
+         (b1 (if (fx= rc-null (fx- 0 (len exp)))
+               b0
+               (progn (print (cat "[CONTRACT] NULL out expected -" (str (len exp)) " got " (str rc-null))) (fx+ b0 1))))
+         (big (ffi-alloc-buf 4096))
+         (bad-ff (bytes-concat (list "[a](http://x/" (bytes-byte 255) (bytes-byte 254) ")")))
+         (bad-ov (bytes-concat (list "a" (bytes-byte 192) (bytes-byte 175) "b")))
+         (bad-sg (bytes-concat (list "a" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "b")))
+         (bad-tr (bytes-concat (list "ab" (bytes-byte 226) (bytes-byte 130))))
+         (bad-hi (bytes-concat (list (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))))
+         (b2 (fz-check-fail-closed "negative out_cap" sample (len sample) -1 nil 0 0 big b1))
+         (b3 (fz-check-fail-closed "negative src_len" sample -5 4096 nil 0 0 big b2))
+         (b4 (fz-check-fail-closed "src_len > 256 MiB" sample 268435457 4096 nil 0 0 big b3))
+         (b5 (fz-check-fail-closed "invalid UTF-8 0xff" bad-ff (len bad-ff) 4096 nil 0 0 big b4))
+         (b6 (fz-check-fail-closed "overlong UTF-8" bad-ov (len bad-ov) 4096 nil 0 0 big b5))
+         (b7 (fz-check-fail-closed "surrogate UTF-8" bad-sg (len bad-sg) 4096 nil 0 0 big b6))
+         (b8 (fz-check-fail-closed "truncated UTF-8" bad-tr (len bad-tr) 4096 nil 0 0 big b7))
+         (b9 (fz-check-fail-closed "above U+10FFFF" bad-hi (len bad-hi) 4096 nil 0 0 big b8))
+         (b10 (fz-check-fail-closed "negative reveal start" sample (len sample) 4096 t -1 3 big b9))
+         (b11 (fz-check-fail-closed "reveal end > u32" sample (len sample) 4096 t 0 4294967296 big b10))
+         (rec-r (fz-call-cabi sample nil 0 0))
+         (rec (if (and (car rec-r) (equal (cdr rec-r) exp))
+                b11
+                (progn (print "[CONTRACT] no recovery after fail-closed calls") (fx+ b11 1)))))
+    (ffi-free-buf sp (len sample))
+    (ffi-free-buf tiny 4)
+    (ffi-free-buf big 4096)
+    rec))
+
+;; Repeat unit string until reaching at least target bytes.
+(def- fz-repeat-unit ((unit str) (reps i64) (sb !strbuf)) -> str
+  (if (fx<= reps 0) (strbuf-to-str sb) (fz-repeat-unit unit (fx- reps 1) (strbuf-push-str! sb unit))))
+
+;; Median of 3 i64 values.
+(def- fz-med3 ((a i64) (b i64) (c i64)) -> i64
+  (cond
+    ((and (fx<= a b) (fx<= b c)) b)
+    ((and (fx<= c b) (fx<= b a)) b)
+    ((and (fx<= b a) (fx<= a c)) a)
+    ((and (fx<= c a) (fx<= a b)) a)
+    (t c)))
+
+;; Measure median C-ABI call duration in exact nanoseconds across 3 runs; fails closed if ANY call errors.
+(def- fz-median-ns ((src str)) -> (pair bool i64) (!io !ffi)
+  (let* ((t0 (sys-time-ns))
+         (r1 (fz-call-cabi src nil 0 0))
+         (t1 (sys-time-ns))
+         (r2 (fz-call-cabi src nil 0 0))
+         (t2 (sys-time-ns))
+         (r3 (fz-call-cabi src nil 0 0))
+         (t3 (sys-time-ns)))
+    (if (and (car r1) (car r2) (car r3))
+      (let ((d1 (if (fx> t1 t0) (fx- t1 t0) 1))
+            (d2 (if (fx> t2 t1) (fx- t2 t1) 1))
+            (d3 (if (fx> t3 t2) (fx- t3 t2) 1)))
+        (cons t (fz-med3 d1 d2 d3)))
+      (cons nil 0))))
+
+;; Format tenths (val / 10) as "N.M".
+(def- fz-fmt1 ((v10 i64)) -> str
+  (cat (str (fx/ v10 10)) "." (str (mod (if (fx< v10 0) (fx- 0 v10) v10) 10))))
+
+;; Format hundredths (val / 100) as "N.MM".
+(def- fz-fmt2 ((v100 i64)) -> str
+  (let* ((v (if (fx< v100 0) (fx- 0 v100) v100))
+         (r (mod v 100)))
+    (cat (str (fx/ v 100)) "." (if (fx< r 10) "0" "") (str r))))
+
+;; Run one 64 KiB vs 256 KiB super-linear scaling regression check with unrounded ns comparison (t256 <= 10 * t64).
+(def- fz-scale-one ((name str) (unit str) (bad i64)) -> i64 (!io !ffi)
+  (let* ((u (len unit))
+         (small (fz-repeat-unit unit (fx/ 65536 u) (strbuf-new 65536)))
+         (big (fz-repeat-unit unit (fx/ 262144 u) (strbuf-new 262144))))
+    (if (not (null (fz-check big nil 0 0)))
+      (progn (print (cat "[SCALING] " name ": 256 KiB output mismatch")) (fx+ bad 1))
+      (let* ((rs (fz-median-ns small))
+             (rb (fz-median-ns big)))
+        (if (or (not (car rs)) (not (car rb)))
+          (progn (print (cat "[SCALING] " name ": timed C-ABI call failed")) (fx+ bad 1))
+          (let* ((ns-s (cdr rs))
+                 (ns-b (cdr rb))
+                 (denom (if (fx> ns-s 1000) ns-s 1000))
+                 (rat100 (fx/ (fx* ns-b 100) denom)))
+            (print (cat "SCALING " name ": 64 KiB " (fz-fmt1 (fx/ ns-s 100000))
+                        " ms, 256 KiB " (fz-fmt1 (fx/ ns-b 100000)) " ms, x" (fz-fmt2 rat100)))
+            (if (fx> ns-b (fx* 10 denom))
+              (progn (print (cat "[SCALING] " name ": super-linear growth x" (fz-fmt2 rat100) " > 10.00 for 4x input"))
+                     (fx+ bad 1))
+              bad)))))))
+
+;; Super-linear scaling regression guard across all 6 patterns.
+(def- fz-scaling-checks () -> i64 (!io !ffi)
+  (->> (fz-scale-one "lazy quote" "> a\n" 0)
+    (fz-scale-one "heading+list blocks" "# h\n- a\n")
+    (fz-scale-one "emphasis pairs" "*a* ")
+    (fz-scale-one "one-line openers" "*a")
+    (fz-scale-one "list continuation" "- a\n  b\n")
+    (fz-scale-one "paragraph lines" "a *b*\n")))
+
+;; Verify one phase rolling 64-bit FNV-1a digest against its pinned canonical value.
+(def- fz-check-digest ((phase str) (got str) (want str) (bad i64)) -> i64 !io
+  (if (equal got want)
+    bad
+    (progn
+      (print (cat "[DIGEST-MISMATCH] phase=" phase " got=" got " want=" want))
+      (fx+ bad 1))))
+
+;; Verify pinned per-phase 64-bit FNV-1a digests (Phases 1..4 on any run with cases >= phase_end,
+;; Phase 5 on default seed=42 with cases == 100000 and not timed out).
+(def- fz-verify-phase-digests ((is-seed-42 bool) (cases i64) (timed-out bool)
+                               (d1 str) (d2 str) (d3 str) (d4 str) (d5 str)) -> i64 !io
+  (let* ((b1 (if (fx>= cases 36) (fz-check-digest "triggers" d1 "0990430d9f32a8d1" 0) 0))
+         (b2 (if (fx>= cases 16548) (fz-check-digest "ascii" d2 "bed68e1d046f4d86" b1) b1))
+         (b3 (if (fx>= cases 37387) (fz-check-digest "unicode-boundary" d3 "24a0c8a49d0d59f1" b2) b2))
+         (b4 (if (fx>= cases 39680) (fz-check-digest "category" d4 "b15c4f0ca6641a15" b3) b3)))
+    (if (and is-seed-42 (fx= cases 100000) (not timed-out))
+      (fz-check-digest "random" d5 "f9b330d71d08c742" b4)
+      b4)))
+
+;; Parse CLI arguments into (seed-str seed-rng cases max-secs err).
+(def- fz-parse-args ((args (list str)) (seed-s str) (seed-r Rng64) (cases i64) (max-s i64)) -> (vec any)
+  (if (null args)
+    (vec seed-s seed-r cases max-s "")
+    (let ((a (car args)))
+      (cond
+        ((and (equal a "--seed") (not (null (cdr args))))
+         (let ((pr (fz-parse-u64 (cadr args))))
+           (if (car pr)
+             (fz-parse-args (cddr args) (cadr args) (cdr pr) cases max-s)
+             (vec seed-s seed-r cases max-s
+                  (cat "invalid --seed (expected unsigned 64-bit decimal 0..18446744073709551615): " (cadr args))))))
+        ((and (equal a "--cases") (not (null (cdr args))))
+         (let ((pr (fz-parse-u31 (cadr args) 1000000000)))
+           (if (car pr)
+             (fz-parse-args (cddr args) seed-s seed-r (cdr pr) max-s)
+             (vec seed-s seed-r cases max-s (cat "invalid --cases: " (cadr args))))))
+        ((and (equal a "--max-secs") (not (null (cdr args))))
+         (let ((pr (fz-parse-u31 (cadr args) 100000000)))
+           (if (car pr)
+             (fz-parse-args (cddr args) seed-s seed-r cases (cdr pr))
+             (vec seed-s seed-r cases max-s (cat "invalid --max-secs: " (cadr args))))))
+        (t (vec seed-s seed-r cases max-s (cat "unknown or incomplete argument: " a)))))))
+
+;; Main fuzzer entrypoint.
+(def main () -> i64 (!io !ffi)
+  (let* ((parsed (fz-parse-args (cdr (sys-argv)) "42" (make-rng64 0 42) 100000 600))
+         (seed-s (at parsed 0))
+         (seed-r (at parsed 1))
+         (cases (at parsed 2))
+         (max-s (at parsed 3))
+         (perr (at parsed 4)))
+    (if (not (equal perr ""))
+      (progn (print-err (cat "[FAIL] diff_fuzz: " perr)) 2)
+      (let ((init-rc (emd-init)))
+        (if (not (fx= init-rc 0))
+          (progn (print-err (cat "[FAIL] emd_alien_lib_init rc=" (str init-rc))) 1)
+          (let* ((t0 (sys-time-ns))
+                 (probe-bad (fz-semantic-probes))
+                 (st0 (make-fzst 0 0 0 3421674724 2216829733))
+                 (st1 (fz-phase1 st0))
+                 (c1 (fzst-cases st1))
+                 (d1 (fz-hex64 (fzst-dhi st1) (fzst-dlo st1)))
+                 (st2 (fz-phase2 (fnv1a-reset st1) 0))
+                 (c2 (fzst-cases st2))
+                 (d2 (fz-hex64 (fzst-dhi st2) (fzst-dlo st2)))
+                 (pts (fz-transition-points 128 nil nil nil -1 nil))
+                 (st3 (fz-phase3-loop (fnv1a-reset st2) pts))
+                 (c3 (fzst-cases st3))
+                 (d3 (fz-hex64 (fzst-dhi st3) (fzst-dlo st3)))
+                 (cats (fz-category-samples))
+                 (zwj (fz-zwj-seqs))
+                 (st4a (fz-phase4-cats (fnv1a-reset st3) cats 0))
+                 (st4 (fz-phase4-zwj st4a zwj 0))
+                 (c4 (fzst-cases st4))
+                 (d4 (fz-hex64 (fzst-dhi st4) (fzst-dlo st4)))
+                 (toks (fz-ascii-tokens))
+                 (indents (vec "" " " "  " "   " "    " "\t" "      "))
+                 (prefixes (vec "" "" "# " "### " "> " "> > " "- " "* " "+ " "1. " "10) " "- [ ] " "- [x] " "[^n]: " "```\n" "~~~py\n" "| " "---" "***" "> - "))
+                 (eols (vec "\n" "\n" "\r\n" "\r" "\n\n" ""))
+                 (p5 (fz-phase5 (fnv1a-reset st4) seed-r cases t0 (fx* max-s 1000000000) cats zwj toks indents prefixes eols))
+                 (st5 (car p5))
+                 (timed-out (cdr p5))
+                 (d5 (fz-hex64 (fzst-dhi st5) (fzst-dlo st5)))
+                 (is-seed-42 (and (fx= (rng64-hi seed-r) 0) (fx= (rng64-lo seed-r) 42)))
+                 (dig-bad (fz-verify-phase-digests is-seed-42 cases timed-out d1 d2 d3 d4 d5))
+                 (bad (fx+ (fx+ probe-bad dig-bad) (fx+ (fz-contract-checks) (fz-scaling-checks))))
+                 (elap10 (fx/ (fx- (sys-time-ns) t0) 100000000))
+                 (det-rc (emd-thread-detach))
+                 (shut-rc (emd-shutdown))
+                 (life-bad (if (and (fx= det-rc 0) (fx= shut-rc 0)) 0 1)))
+            (print (cat "FUZZ seed=" seed-s " cases=" (str (fzst-cases st5))
+                        " (triggers=" (str c1)
+                        " ascii=" (str (fx- c2 c1))
+                        " unicode-boundary=" (str (fx- c3 c2)) " (" (str (len pts)) " points)"
+                        " category=" (str (fx- c4 c3))
+                        " random=" (str (fx- (fzst-cases st5) c4)) ")"
+                        " digests=p1:" d1 ",p2:" d2 ",p3:" d3 ",p4:" d4 ",p5:" d5
+                        " digest_fail=" (str dig-bad)
+                        " oracle_probes_fail=" (str probe-bad)
+                        " mismatches=" (str (fzst-fails st5))
+                        " contract_or_scaling_violations=" (str (fx+ bad life-bad))
+                        " elapsed=" (fz-fmt1 elap10) "s"
+                        (if timed-out " TIMED_OUT" "")))
+            (if (or (fx> (fzst-fails st5) 0) (fx> (fx+ bad life-bad) 0) timed-out) 1 0)))))))
