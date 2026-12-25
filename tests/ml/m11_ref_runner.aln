@@ -12,7 +12,7 @@
   (def run! ((runner str) (script str) (args (list str)) (label str) (needle str)) -> str (!exec !try)
     (let* ((r (if (equal runner "")
                 (error "M11 reference requires alien-run")
-                (sh/exec-cmd (append (list runner "--lib-dir" "lib" script) args) "")))
+                (sh/exec-cmd (append (list runner "--lib-dir" "lib" "--lib-dir" (sh/dirname (sh/dirname script)) script) args) "")))
            (out (s/trim (at r 1))))
       (if (and (fx= (at r 0) 0) (s/contains out needle))
         out

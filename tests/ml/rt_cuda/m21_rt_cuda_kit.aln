@@ -1,5 +1,5 @@
 ;;; tests/ml/rt_cuda/m21_rt_cuda_kit.aln
-;;; Shared Pure-Alien helper kit for the Wave C6B mock-CUDA rt_lib C-ABI suites (tests/ml/m21_rt_cuda_*_cabi_test.aln).
+;;; Shared Pure-Alien helper kit for the Wave C6B mock-CUDA rt_lib C-ABI suites (tests/ml/rt_cuda/m21_rt_cuda_*_cabi_test.aln).
 ;;; It wraps libc, the public libalien_ml_rt C ABI and the m21 whitebox shim (bridge table lookups, thin forwarders over
 ;;; static ext/ml internals, driver-hook globals) so every suite part module shares one fail-closed assertion helper, one
 ;;; field accessor set and one family of exact per-verb V1 reply parsers. No oracle or verdict lives in the C shim.

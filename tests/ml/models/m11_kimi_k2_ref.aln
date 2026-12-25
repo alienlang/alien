@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_kimi_k2_ref.aln -- Pure-Alien reference for Kimi-K2 FP8 MLA + 384-expert MoE tests
 ;;; Subcommands: make | check | fp8-make | fp8-check | w4-check | win-check | router-make | router-check | assemble | compare | parity
 

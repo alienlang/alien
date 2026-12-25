@@ -2,9 +2,9 @@
 ;;; the parallel CPU TBE ops (f32 weights, as kept by e3bc440's TBE v2) checked bit for bit against
 ;;; naive scalar references.
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/recsys/embedding_tables/m10_tbe_parallel_audit_test.aln --run main
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/embedding_tables/m10_tbe_parallel_audit_test.aln --run main
-;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/recsys/embedding_tables/m10_tbe_parallel_audit_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/embedding_tables/m10_tbe_parallel_audit_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/embedding_tables/m10_tbe_parallel_audit_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/embedding_tables/m10_tbe_parallel_audit_test.aln --run main
 ;;;
 ;;; A C harness linked against ext/ml/alien_ml_rt.c drives rt_op_tbe_fwd, rt_op_tbe_bwd_adagrad_core
 ;;; (paths A, B and C, all required to run), rt_op_tbe_quant_pack and rt_op_tbe_quant_fwd on random

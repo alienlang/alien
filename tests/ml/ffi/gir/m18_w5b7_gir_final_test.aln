@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_w5b7_gir_final_test.aln -- Wave 5B-7 Pure-Alien GIR Hopper sm_90/sm_90a suite.
 ;;;
 ;;; Verifies all 19 converted Hopper sm_90/sm_90a kernels across all 5 Wave 5B-7 files:

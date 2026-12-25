@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_p1a_ptx_emit_test.aln -- Comprehensive verification of all P1A
 ;;; Pure-Alien GIR -> PTX overlays (8 overlays, 11 retired headers, 112 kernels).
 ;;;

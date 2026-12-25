@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w8e_io_ckpt_fs_test.aln -- Wave 8E freestanding Alien-S leaf verification suite.
 ;;;
 ;;; Verifies all Wave 8E (safetensors / bulk_io / async_ckpt / xform_ops / moe) invariants:

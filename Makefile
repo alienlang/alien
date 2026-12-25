@@ -1382,10 +1382,10 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIV
 		printf '[FAIL] test-ml-serve: invalid CC: %s\n' "$${P#ERR:}" >&2; \
 		exit 1; \
 	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "1" ]; then \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
 	else \
 		printf '[SKIP] test-ml-serve: %s%s not found; skipping live libalien_ml_rt.so DLPack integration\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, or ar)'; \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
 	fi
 	build/alien --acr -O2 --lib-dir lib --file tests/ml/llm/alien_serve_e2e_test.aln --run main
 
@@ -1415,10 +1415,10 @@ test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LI
 		printf '[FAIL] test-ml-vulkan: invalid CC: %s\n' "$${P#ERR:}" >&2; \
 		exit 1; \
 	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "1" ]; then \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
 	else \
 		printf '[SKIP] test-ml-vulkan: %s%s not found; skipping live libalien_ml_rt.so DLPack integration\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, or ar)'; \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
 	fi
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/cpu/p8_vulkan_rt_test.aln

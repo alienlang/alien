@@ -20,8 +20,8 @@
 ;;;       O(K log K) ranking and HSTU tail chunking
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m11_serve_v2_test.aln --run main
-;;;   ALIEN_ML_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m11_serve_v2_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m11_serve_v2_test.aln --run main
+;;;   ALIEN_ML_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m11_serve_v2_test.aln --run main
 
 (import str :as strx)
 (import sh :as sh)

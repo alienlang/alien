@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/serving/m11_qwen3_moe_serve_test.aln -- Wave 5: Qwen3 Dense (QK-Norm) + 128-Expert MoE W4A16 serving tests
 ;;;
 ;;; Run on a CUDA host:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m11_qwen3_moe_serve_test.aln --run main -- [--require-gpu] [--ckpt-dir DIR]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m11_qwen3_moe_serve_test.aln --run main -- [--require-gpu] [--ckpt-dir DIR]
 ;;; Tests:
 ;;;   1. Config JSON parsing (Qwen3 Dense & Qwen3-MoE with explicit head_dim != hidden_size / n_heads)
 ;;;   2. Q3_QKNORM_ROPE_KV_WRITE_BF16 fused kernel vs f64 host reference (Q, K cache, V cache, idle slot skip)

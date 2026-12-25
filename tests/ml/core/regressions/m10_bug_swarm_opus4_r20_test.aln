@@ -3,9 +3,9 @@
 ;;; findings on the v2 device guards (in-kernel s32 wraparound, non-monotonic row_offs, missing
 ;;; hyperparameter and pair bounds checks, and the f32 RecSys parity gaps).
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_opus4_r20_test.aln --run main
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_opus4_r20_test.aln --run main
-;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_opus4_r20_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_opus4_r20_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_opus4_r20_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_opus4_r20_test.aln --run main
 ;;;
 ;;; Every wire case runs on one ASan+UBSan daemon over mock CUDA + cuBLAS. UBSan aborts on the first
 ;;; signed overflow, so a regression shows up as a missing reply and a dead daemon. The RecSys v2

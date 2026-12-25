@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; Wave 7 regression test for the Llama-3 TP engine's share twin, LLAMA3_RESUME and am=local (scaled fixture, 4 ranks).
 ;;; Invariants checked on every rank (all engines batch-invariant, INIT option bi, so rows never depend on the batch):
 ;;;   1. reference: a B = 1 engine prefills a 37-token prompt token by token, then decodes 12 tokens.
@@ -10,7 +10,7 @@
 ;;;   4. the lender cannot be closed while its twin is parked; after both closes no handles, blobs or graphs leak.
 ;;;   5. all ranks agree on every token.
 ;;; Compile from the repository root, then run under four GPU locks:
-;;;   build/alien --lib-dir lib --file tests/ml/llm/multi_gpu/m11_llama3_twin_test.aln --out-elf /path/to/twin
+;;;   build/alien --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_llama3_twin_test.aln --out-elf /path/to/twin
 ;;;   /path/to/twin --call main
 
 (import str :as s)

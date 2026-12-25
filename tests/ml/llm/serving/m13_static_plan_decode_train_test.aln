@@ -1,5 +1,5 @@
 ;;; CPU static-plan parity, lifecycle and interleaved timings. Run from the repository root:
-;;; ALIEN_ML_THREADS=1 build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m13_static_plan_decode_train_test.aln --run main
+;;; ALIEN_ML_THREADS=1 build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m13_static_plan_decode_train_test.aln --run main
 ;;; Repeat with ALIEN_ML_THREADS=8. ALIEN_M13_RT_BIN selects a prebuilt daemon;
 ;;; ALIEN_M13_NO_PERF=1 suppresses timings for sanitizers.
 

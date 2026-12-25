@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys
 ;;; tests/ml/recsys/embedding_tables/m14_w5_tbe_vec4_test.aln -- Legacy raw TBE_FWD / TBE_BWD_ADAGRAD D=64 vec4 parity, fallback, and graph suite.
 ;;; Covers the in-place CUDA RecSys TBE verbs in rt_cuda_recsys.h (not PLAN TBE verbs):
 ;;;   1. Exact D=64 scalar-vs-vec4 forward comparison (B >= 8 vec4 vs B_tile < 8 scalar tiling, sum & mean, odd out_f_off).

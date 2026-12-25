@@ -8,7 +8,7 @@
 ;;;  C. speculative verify (spec=R): every row bit-identical to the B = 1 engine (tokens AND logits, alpha = 1 self-draft),
 ;;;     multi-token rollback after a rejected draft, placeholders on ranks 1..3 with 4-rank consensus, and a rejected
 ;;;     record failing every rank together; for bf16 and fp8 KV.
-;;; Run: build/alien -O2 --lib-dir lib --file tests/ml/llm/multi_gpu/m11_llama3_70b_turbo_test.aln --bin /tmp/m11_turbo
+;;; Run: build/alien -O2 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_llama3_70b_turbo_test.aln --bin /tmp/m11_turbo
 ;;;      <4-GPU lock> /tmp/m11_turbo --call main -- [--runtime build/alien-ml-rt] [--require-gpu]
 ;;; Prints M11_LLAMA3_70B_TURBO_PASS (or a [SKIP] line and the same marker with fewer than 4 GPUs).
 

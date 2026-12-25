@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR15-W5: Dynamic-SMEM (64 KiB, 4-stage, 128x128x32, 128T, 2 CTAs/SM) sm_80 TensorCore
 ;;; DCN-V2 Cross-GEMM & CUDA-Graph Plan Builder Verification (lib/ml/cuda_dcn_tc_dyn.aln).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/dcn_dlrm/m13_cr15_dcn_tc_dyn_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/dcn_dlrm/m13_cr15_dcn_tc_dyn_test.aln
 
 (import ml.cuda_dcn_tc_dyn :as d)
 (import ml.cuda_dcn_tc_bwd :as tbwd)

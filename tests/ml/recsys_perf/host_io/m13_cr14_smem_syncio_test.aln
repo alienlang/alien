@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR14-W4: Dynamic shared memory (up to 164 KiB opt-in) in KERNEL_LAUNCH
 ;;; + Micro 5 Sync alien_ml_ffi_plan_sync_io PCIe & zero-copy CG_PATCH optimization.
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/host_io/m13_cr14_smem_syncio_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/host_io/m13_cr14_smem_syncio_test.aln
 
 (import sh :as sh)
 (import str :as s)

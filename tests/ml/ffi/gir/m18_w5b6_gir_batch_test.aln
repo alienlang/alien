@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_w5b6_gir_batch_test.aln -- Wave 5B-6 Pure-Alien GIR 9-emitter batch parity & ptxas gate.
 ;;;
 ;;; Verifies all 9 emitters converted to 100% Pure-Alien structured GIR (lib/ptx_emit_cabi.aln):

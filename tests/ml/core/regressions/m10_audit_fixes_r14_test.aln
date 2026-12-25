@@ -11,7 +11,7 @@
 ;;;   R14-7: Ranking metrics symmetric tie order-independence, NDCG exp2 overflow guard, & InfoNCE -inf guard
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m10_audit_fixes_r14_test.aln --call main --bin /tmp/r14 && /tmp/r14
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_audit_fixes_r14_test.aln --call main --bin /tmp/r14 && /tmp/r14
 
 (import str :as strx)
 (import sh :as sh)

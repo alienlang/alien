@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/multimodal/m11_qwen3_vl_serve_test.aln -- Wave 5: Qwen3-VL Multimodal ViT + DeepStack + MRoPE + W4A16 LLM tests
 ;;;
 ;;; Run on a CUDA host:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/multimodal/m11_qwen3_vl_serve_test.aln --run main -- [--require-gpu] [--ckpt-dir DIR]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multimodal/m11_qwen3_vl_serve_test.aln --run main -- [--require-gpu] [--ckpt-dir DIR]
 ;;; Tests:
 ;;;   1. HF Qwen3-VL config.json parsing (vision_config + deepstack + text_config + interleaved MRoPE)
 ;;;   2. 3D MRoPE index & rope_delta computation (exact match to HF get_rope_index)

@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/multimodal/m11_qwen3_omni_test.aln -- Wave 5: Qwen3-Omni native omni-modal Thinker (audio + vision + MoE) tests
 ;;;
 ;;; Run on a CUDA host:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/multimodal/m11_qwen3_omni_test.aln --run xa-cli-main -- \
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multimodal/m11_qwen3_omni_test.aln --run xa-cli-main -- \
 ;;;     [--require-gpu] [--ckpt-dir DIR --ref-dir DIR]
 ;;; Sections:
 ;;;   A. CPU: Qwen3-Omni config.json parsing, audio token lengths, joint audio + image + text 3D MRoPE index.

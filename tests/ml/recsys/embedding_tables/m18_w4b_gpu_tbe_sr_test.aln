@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys
 ;;; tests/ml/recsys/embedding_tables/m18_w4b_gpu_tbe_sr_test.aln -- OSS Wave 4B certification suite for
 ;;; Pure-Alien GIR -> PTX GPU Philox-4x32-10 Stochastic Rounding (sr_mode=1) in CUDA TBE_BWD_ADAGRAD.
 ;;;

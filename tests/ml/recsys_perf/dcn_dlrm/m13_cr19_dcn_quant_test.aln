@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W19: Pure-.aln Fused W8A16 & W4A16 Weight-Only Quantized DCN-V2
 ;;; Cross-Network Serving Verification Suite (lib/ml/cuda_dcn_quant.aln).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/dcn_dlrm/m13_cr19_dcn_quant_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/dcn_dlrm/m13_cr19_dcn_quant_test.aln
 
 (import ml.cuda_dcn_quant :as dcn)
 (import ml.cuda_attn_util :as au)

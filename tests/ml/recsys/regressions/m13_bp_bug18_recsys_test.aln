@@ -11,7 +11,7 @@
 ;;;      (ModelStepperOf !e), preserving pure ModelStepper under --caps none while accepting effectful steppers.
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug18_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug18_recsys_test.aln --run main
 
 (import sh :as sh)
 (import str :as s)

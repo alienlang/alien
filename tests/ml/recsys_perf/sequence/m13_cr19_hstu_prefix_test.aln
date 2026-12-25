@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W9: Pure-.aln Prefix-Cached Multi-Candidate Flash-HSTU Serving Engine
 ;;; Verification Suite (lib/ml/cuda_hstu_prefix_cache.aln).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/sequence/m13_cr19_hstu_prefix_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/sequence/m13_cr19_hstu_prefix_test.aln
 
 (import ml.cuda_hstu_prefix_cache :as hp)
 (import ml.runtime :as rt)

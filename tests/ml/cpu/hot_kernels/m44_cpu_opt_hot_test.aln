@@ -3,7 +3,7 @@
 ;;; plus bit-exact differential / golden checks covering all R1-R4 and Wave 8E core lib/ml/ invariants.
 ;;;
 ;;; Run:
-;;;   ./build/alien -O2 --lib-dir lib --file tests/ml/cpu/hot_kernels/m44_cpu_opt_hot_test.aln --run main
+;;;   ./build/alien -O2 --lib-dir lib --lib-dir tests/ml/cpu --file tests/ml/cpu/hot_kernels/m44_cpu_opt_hot_test.aln --run main
 
 (import sh :as sh)
 (import sjson :as j)

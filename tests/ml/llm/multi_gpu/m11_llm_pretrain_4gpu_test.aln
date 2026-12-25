@@ -18,7 +18,7 @@
 ;;;   * optional PyTorch 2.17 parity (f32, TF32 off) of the 1-GPU engine when /tmp/torch_python exists
 ;;; With fewer than 4 GPUs (or --skip-4gpu) the 4-GPU sections print [SKIP].
 ;;;
-;;; Usage: build/alien --lib-dir lib --file tests/ml/llm/multi_gpu/m11_llm_pretrain_4gpu_test.aln --run main
+;;; Usage: build/alien --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_llm_pretrain_4gpu_test.aln --run main
 ;;;          [-- --port P --dir D --rt build/alien-ml-rt --python /tmp/torch_python --skip-4gpu]
 ;;; Prints M11_LLM_PRETRAIN_4GPU_PASSED on success (M11_LLM_PRETRAIN_1GPU_SUBSET_PASSED when the 4-GPU cases
 ;;; were skipped).

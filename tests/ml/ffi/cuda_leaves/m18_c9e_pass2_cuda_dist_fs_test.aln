@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; Pass-2 CUDA, distributed and plan leaves. All compilation is in a private directory.
 (import elf :as elf)
 (import macho :as macho)

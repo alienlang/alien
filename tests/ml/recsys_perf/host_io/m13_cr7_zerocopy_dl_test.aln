@@ -10,7 +10,7 @@
 ;;; Gate 4 (CUDA backend): daemons with ALIEN_ML_HSTU_FAST=0, 1 and 2 agree on forward and backward, and the
 ;;;   auto forward is bit-identical to the kernel family the rule predicts.
 ;;; CPU by default; ALIEN_ML_BULK_TEST_BACKEND=cuda for CUDA and ALIEN_ML_SHM=0 for AF_UNIX.
-;;; Run from repo root: build/alien -O2 --lib-dir lib --file tests/ml/recsys_perf/host_io/m13_cr7_zerocopy_dl_test.aln --run main
+;;; Run from repo root: build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/host_io/m13_cr7_zerocopy_dl_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)

@@ -17,7 +17,7 @@
 ;;;      unchanged verdicts, including loop back-edge cp.async checks that re-run across 3 nesting levels.
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m9_q4_bitident_r14_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m9_q4_bitident_r14_test.aln --run main
 
 (import str :as strx)
 (import sh :as sh)

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; W7 R2 regression test for the Llama-3 pipeline-parallel prefill twin (INIT options "spec=8,pp", graph mode 0;
 ;;; scaled8 fixture: 4 layers, 8 KV heads; 4 ranks = 4 stages of one layer). Invariants checked on every rank:
 ;;;   1. reference: a TP = 4 B = 1 engine (bi) prefills a 37-token prompt token by token, then decodes 12 tokens.
@@ -12,7 +12,7 @@
 ;;;      missing fields) fail on every rank and a valid fill afterwards still matches the reference.
 ;;;   5. no handles or graphs leak; all ranks agree on every token.
 ;;; Compile from the repository root, then run under four GPU locks:
-;;;   build/alien --lib-dir lib --file tests/ml/llm/multi_gpu/m11_llama3_pp_prefill_test.aln --out-elf /path/to/pp
+;;;   build/alien --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_llama3_pp_prefill_test.aln --out-elf /path/to/pp
 ;;;   /path/to/pp --call main
 
 (import str :as s)

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; Strict ten-step, all-logit TP=4 parity against the independent TP=1 PyTorch oracle.
 ;;; Invariants: whole-step distributed graph capture is unavailable on this runtime, so requested
 ;;; automatic mode 1 explicitly falls back to per-layer CUDA compute graphs with checked eager NCCL
@@ -10,7 +10,7 @@
 ;;; batch-4 distinct prompts must match their B=1 references, mismatched TP inputs must fail closed
 ;;; with ERR_DIST_SCHEDULE_MISMATCH, and runtime handles/blobs/graphs must return to zero.
 ;;; Run on a 4-GPU CUDA host (under GPU lock):
-;;;   build/alien --lib-dir lib --file tests/ml/models/m11_llama3_70b_tp4_test.aln --out-elf /path/to/m11
+;;;   build/alien --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_llama3_70b_tp4_test.aln --out-elf /path/to/m11
 ;;;   /path/to/m11 --call main
 
 (import str :as s)

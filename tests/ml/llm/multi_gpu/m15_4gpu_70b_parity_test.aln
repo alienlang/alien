@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m15_4gpu_70b_parity_test.aln -- 4-GPU TP4 BF16 Llama-3 70B Parity & Regression Suite
 ;;;
 ;;; Certifies TP4 BF16 Llama-3 70B inference on 4x A100-80GB GPUs:

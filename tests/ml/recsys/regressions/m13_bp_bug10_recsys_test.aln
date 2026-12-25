@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys/regressions/m13_bp_bug10_recsys_test.aln -- BP-Bug10 jagged Flash-HSTU NaN FP-trap regressions.
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug10_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug10_recsys_test.aln --run main
 ;;;
 ;;; Each check fails on the pre-fix tree and passes with the fix:
 ;;;   1. HSTU_ATTN_FWD's AVX-512 SiLU (hstu_silu_scaled_avx512, shared by the f32, bf16 and dense-bias routes)

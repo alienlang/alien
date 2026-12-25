@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_llama3_rl_test.aln -- End-to-end Llama-3 DPO & GRPO RL post-training test suite
 ;;;
 ;;; Unconditional synthetic regression tests (no checkpoint required):

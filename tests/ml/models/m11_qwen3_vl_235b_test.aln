@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_qwen3_vl_235b_test.aln -- Wave 6: Qwen3-VL-MoE multimodal serving on 8 GPUs (skips on < 8 GPUs).
 ;;;
 ;;; Synthetic Qwen3-VL-MoE checkpoint (fused experts, 4-block ViT with 3 DeepStack mergers, 4 MoE decoder layers that
@@ -16,7 +16,7 @@
 ;;;   every rank ends with zero live handles, blobs and graphs.
 ;;; Optional live checkpoint: --ckpt-dir DIR (Qwen3-VL-235B-A22B-Instruct): a 448 x 448 white image with a red square,
 ;;; "What color is the square in this image? Answer with one word." must answer "Red" on all 8 ranks.
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/models/m11_qwen3_vl_235b_test.aln --out-elf /tmp/m11_vl235
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_qwen3_vl_235b_test.aln --out-elf /tmp/m11_vl235
 ;;;   /tmp/m11_vl235 --call main -- [--ckpt-dir DIR]
 ;;; Prints M11_QWEN3_VL_235B_PASSED (or M11_QWEN3_VL_235B_SKIPPED with "8 CUDA GPUs required").
 

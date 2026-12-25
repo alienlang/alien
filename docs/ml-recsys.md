@@ -211,10 +211,10 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 
 # Serving E2E (17 gates) & v2.5 multi-worker pool / quantization / 2-stage recommend (16 gates)
 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/m10_serve_recsys_e2e_test.aln
-./build/alien --lib-dir lib --run main --file tests/ml/llm/serving/m11_serve_v2_test.aln
+./build/alien --lib-dir lib --lib-dir tests/ml/llm --run main --file tests/ml/llm/serving/m11_serve_v2_test.aln
 
 # Live CUDA GPU RecSys parity, CUDA Graph replay & 719 trap guards
-ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/cuda_layers/m30_cuda_bfm_tc_test.aln
-ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/cuda_layers/m24_cuda_recsys_cross_test.aln
+ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --lib-dir tests/ml/recsys --run main --file tests/ml/recsys/cuda_layers/m30_cuda_bfm_tc_test.aln
+ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --lib-dir tests/ml/recsys --run main --file tests/ml/recsys/cuda_layers/m24_cuda_recsys_cross_test.aln
 ./build/alien -O1 --lib-dir lib --run main --file tests/ml/recsys/m32_recsys_realworld_e2e_test.aln
 ```

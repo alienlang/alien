@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W2: Pure-.aln 64x128x32 3-Stage cp.async TensorCore DCN-V2 Cross Engine
 ;;; Verification Suite (lib/ml/cuda_dcn_tc_wide.aln & ml.cuda_dcn_tc_dyn auto-dispatch).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/dcn_dlrm/m13_cr19_dcn_wide_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/dcn_dlrm/m13_cr19_dcn_wide_test.aln
 
 (import ml.cuda_dcn_tc_wide :as w)
 (import ml.cuda_dcn_tc_dyn :as d)

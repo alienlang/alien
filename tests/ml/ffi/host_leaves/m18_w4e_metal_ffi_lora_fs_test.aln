@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w4e_metal_ffi_lora_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, parity, symbol-visibility, cross-target AArch64 Mach-O, and
 ;;; Clang trapping UBSan test suite for Wave 4 Lane E freestanding Typed Alien-S leaves:

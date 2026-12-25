@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m11_8gpu_scale_cert_test.aln -- 8-GPU Mega-Scale Distributed Certification Suite
 ;;;
 ;;; Certifies all 5 pillars of Alien-ML's 8-GPU distributed stack over live NCCL:
@@ -14,7 +14,7 @@
 ;;;      simultaneous TP4xDP2 + EP8 sub-comms, 0 B VRAM drift, 0 leaks, clean fault/timeout abort).
 ;;;
 ;;; Usage:
-;;;   build/alien --lib-dir lib --file tests/ml/llm/multi_gpu/m11_8gpu_scale_cert_test.aln --bin /tmp/m11_8gpu_cert
+;;;   build/alien --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_8gpu_scale_cert_test.aln --bin /tmp/m11_8gpu_cert
 ;;;   /tmp/m11_8gpu_cert --call main -- [--rt build/alien-ml-rt --port 26400 --dir /tmp/m11_8gpu_cert_run]
 ;;; Prints M11_8GPU_SCALE_CERT_PASSED on full certification.
 

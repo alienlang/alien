@@ -1,6 +1,6 @@
 ;;; tests/ml/core/regressions/m12_bh7_pure_compiler_sim_test.aln -- ML-BH7 regressions for the pure GPU compilers and SIMT simulator.
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m12_bh7_pure_compiler_sim_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m12_bh7_pure_compiler_sim_test.aln --run main
 ;;;
 ;;; Covers:
 ;;;   1. ml.num u64-to-f32 / i64-to-f32: one RNE rounding (no f64 double rounding above 2^53).

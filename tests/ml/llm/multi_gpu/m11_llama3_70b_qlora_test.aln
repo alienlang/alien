@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m11_llama3_70b_qlora_test.aln -- 2D Distributed (TP x DP) 70B QLoRA parity & live certification
 ;;;
 ;;; Unconditional multi-GPU numerical parity tests (no disk checkpoint required):

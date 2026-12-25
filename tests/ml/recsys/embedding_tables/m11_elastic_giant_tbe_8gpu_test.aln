@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys
 ;;; tests/ml/recsys/embedding_tables/m11_elastic_giant_tbe_8gpu_test.aln -- 8-GPU Elastic Giant-TBE RecSys Certification Suite
 ;;;
 ;;; Certifies:
@@ -15,7 +15,7 @@
 ;;;      (best of 3 interleaved windows; on PCIe-only hosts the snapshot D2H shares the root complex with NCCL).
 ;;;
 ;;; Usage:
-;;;   build/alien --lib-dir lib --file tests/ml/recsys/embedding_tables/m11_elastic_giant_tbe_8gpu_test.aln --bin /tmp/m11_etbe_test
+;;;   build/alien --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/embedding_tables/m11_elastic_giant_tbe_8gpu_test.aln --bin /tmp/m11_etbe_test
 ;;;   /tmp/m11_etbe_test --call main -- [--rt build/alien-ml-rt --port 27600 --dir /tmp/m11_etbe_run]
 ;;; Prints M11_ELASTIC_GIANT_TBE_8GPU_PASSED on full certification (or [SKIP] when <8 GPUs).
 

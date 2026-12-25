@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_c7c_vulkan_ops_fs_test.aln
 ;;; Certification suite for Wave C7C freestanding Typed Alien-S Vulkan ops & dispatch leaves:
 ;;;   - ext/ml/kernels/rt_vulkan_ops_leaves.aln (17 GLOBAL HIDDEN vkops_* symbols)

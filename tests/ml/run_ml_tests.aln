@@ -157,10 +157,32 @@
        (print (cat "[PASS] " label))
        (tally-skips lines (tally-pass tally) t)))))
 
+;; Folder above the folder of the first tests/ml suite in argv, or nil for a suite directly in tests/ml or no suite.
+(def- suite-helper-root ((argv (list str))) -> (? str)
+  (cond
+    ((null argv) nil)
+    ((and (s/starts-with (car argv) "tests/ml/") (s/ends-with (car argv) ".aln"))
+     (let ((up (sh/dirname (sh/dirname (car argv))))) (if (equal up "tests") nil up)))
+    (t (suite-helper-root (cdr argv)))))
+
+;; Inserts "--lib-dir" root after the first "--lib-dir" "lib" pair of argv.
+(def- add-lib-root ((argv (list str)) (root str) (acc (list str))) -> (list str)
+  (cond
+    ((null argv) (reverse acc))
+    ((and (equal (car argv) "--lib-dir") (pairp (cdr argv)) (equal (cadr argv) "lib"))
+     (append (reverse acc) (cons "--lib-dir" (cons "lib" (cons "--lib-dir" (cons root (cddr argv)))))))
+    (t (add-lib-root (cdr argv) root (cons (car argv) acc)))))
+
+;; argv whose tests/ml suite also finds the shared helper modules kept one folder above it (tests/ml/llm/ml_llm_*.aln
+;; for tests/ml/llm/serving/*.aln); a command that names no suite below tests/ml/<area>/ is unchanged.
+(def- with-helper-root ((argv (list str))) -> (list str)
+  (let ((root (suite-helper-root argv)))
+    (if (null root) argv (add-lib-root argv root nil))))
+
 ;; Run argv in repo-dir and verify rc==0 and marker in stdout, updating tally.
 (def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
   (let* ((start (sys-time-ns))
-         (res (sh/exec-in-dir repo-dir env-pairs argv ""))
+         (res (sh/exec-in-dir repo-dir env-pairs (with-helper-root argv) ""))
          (ms-i (fx/ (fx- (sys-time-ns) start) 1000000)))
     (report-marker-result desc marker (at res 0) (at res 1) (at res 2) ms-i tally)))
 
@@ -982,7 +1004,14 @@
 ;; Repo-relative ML test subdirectories (tests/ml/ itself first) searched for a test named by its bare stem.
 (def- ml-test-dirs () -> (list str)
   (list "tests/ml/" "tests/ml/core/" "tests/ml/cpu/" "tests/ml/ffi/" "tests/ml/gpu/" "tests/ml/llm/" "tests/ml/recsys/"
-        "tests/ml/recsys_perf/"))
+        "tests/ml/recsys_perf/" "tests/ml/core/regressions/" "tests/ml/cpu/hot_kernels/" "tests/ml/ffi/cuda_leaves/"
+        "tests/ml/ffi/gir/" "tests/ml/ffi/host_leaves/" "tests/ml/ffi/inproc/" "tests/ml/ffi/shared_callers/"
+        "tests/ml/ffi/training/" "tests/ml/framework_parity/" "tests/ml/gpu/hopper/" "tests/ml/gpu/plan/"
+        "tests/ml/llm/multi_gpu/" "tests/ml/llm/multimodal/" "tests/ml/llm/serving/" "tests/ml/models/"
+        "tests/ml/recsys/cuda_layers/" "tests/ml/recsys/embedding_tables/" "tests/ml/recsys/regressions/"
+        "tests/ml/recsys_perf/dcn_dlrm/" "tests/ml/recsys_perf/embedding_tables/" "tests/ml/recsys_perf/host_io/"
+        "tests/ml/recsys_perf/multi_task/" "tests/ml/recsys_perf/sequence/" "tests/ml/recsys_perf/serving/"
+        "tests/ml/rt_cuda/" "tests/ml/runtime_leaves/"))
 
 ;; Repo-relative source of ML test `name` under the first ML test subdirectory holding it (tests/ml/<name>.aln when absent).
 (def- ml-test-src-loop ((repo-dir str) (name str) (ds (list str))) -> str !fs-ro
@@ -1272,7 +1301,7 @@
                  "marker" marker)
             (tally-fail tally)))
     (let* ((start (sys-time-ns))
-           (argv (list alien "-O1" "--lib-dir" "lib" "--file" rel-file "--run" "main"))
+           (argv (with-helper-root (list alien "-O1" "--lib-dir" "lib" "--file" rel-file "--run" "main")))
            (res (sh/exec-in-dir repo-dir env-pairs argv ""))
            (ms (fx/ (fx- (sys-time-ns) start) 1000000))
            (rc (at res 0))
@@ -1677,7 +1706,7 @@
                            (env-pairs (list any)) (marker str) (tally (list i64))) -> (list i64) (!io !exec)
   (let* ((bin-path (sh/path-join tmp-dir (cat label "_bin")))
          (comp (sh/exec-in-dir repo-dir nil
-                 (list alien "-O1" "--lib-dir" "lib" "--file" file "--out-elf" bin-path) ""))
+                 (with-helper-root (list alien "-O1" "--lib-dir" "lib" "--file" file "--out-elf" bin-path)) ""))
          (crc (at comp 0)))
     (if (not (fx= crc 0))
       (let ((cout (cat (at comp 1) (at comp 2))))
@@ -1699,7 +1728,7 @@
                              (env-pairs (list any)) (marker str) (tally (list i64))) -> (list i64) (!io !exec)
   (let* ((bin-path (sh/path-join tmp-dir (cat label "_bin")))
          (comp (sh/exec-in-dir repo-dir nil
-                 (list alien "-O1" "--lib-dir" "lib" "--file" file "--out-elf" bin-path) ""))
+                 (with-helper-root (list alien "-O1" "--lib-dir" "lib" "--file" file "--out-elf" bin-path)) ""))
          (crc (at comp 0)))
     (if (not (fx= crc 0))
       (let ((cout (cat (at comp 1) (at comp 2))))
@@ -2266,7 +2295,8 @@
 ;; Builds and runs a Wave 5+6 m11 GPU suite ELF with --require-gpu.
 (def- run-m11-elf-gpu (repo-dir alien tmp-dir bin-name src label marker env tally) (!io !fs !exec !try)
   (let* ((bin-path (sh/path-join tmp-dir bin-name))
-         (comp (sh/exec-in-dir repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" src "--out-elf" bin-path) "")))
+         (comp (sh/exec-in-dir repo-dir nil
+                 (with-helper-root (list alien "-O1" "--lib-dir" "lib" "--file" src "--out-elf" bin-path)) "")))
     (if (not (fx= (at comp 0) 0))
       (progn (print (cat "[FAIL] " bin-name " build: exited non-zero (" (str (at comp 0)) ")"))
              (let ((cout (cat (at comp 1) (at comp 2))))
@@ -2286,8 +2316,8 @@
 (def- run-m11-openai-server (repo-dir alien tmp-dir env tally) (!io !fs !exec !try)
   (let* ((bin-path (sh/path-join tmp-dir "m11_openai_server_bin"))
          (comp (sh/exec-in-dir repo-dir nil
-                 (list alien "--acr" "-O1" "--lib-dir" "lib" "--file" "tests/ml/llm/serving/m11_openai_server_test.aln"
-                       "--out-elf" bin-path) "")))
+                 (with-helper-root (list alien "--acr" "-O1" "--lib-dir" "lib" "--file" "tests/ml/llm/serving/m11_openai_server_test.aln"
+                                         "--out-elf" bin-path)) "")))
     (if (not (fx= (at comp 0) 0))
       (progn (print (cat "[FAIL] m11_openai_server_bin build: exited non-zero (" (str (at comp 0)) ")"))
              (let ((cout (cat (at comp 1) (at comp 2))))
@@ -2299,7 +2329,8 @@
 ;; Builds and runs a multi-GPU Wave 5+6 m11 ELF suite (SKIP if skip-marker appears on smaller hosts).
 (def- run-m11-elf-mgpu (repo-dir alien tmp-dir bin-name src label marker skip-marker env tally) (!io !fs !exec !try)
   (let* ((bin-path (sh/path-join tmp-dir bin-name))
-         (comp (sh/exec-in-dir repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" src "--out-elf" bin-path) "")))
+         (comp (sh/exec-in-dir repo-dir nil
+                 (with-helper-root (list alien "-O1" "--lib-dir" "lib" "--file" src "--out-elf" bin-path)) "")))
     (if (not (fx= (at comp 0) 0))
       (progn (print (cat "[FAIL] " bin-name " build: exited non-zero (" (str (at comp 0)) ")"))
              (let ((cout (cat (at comp 1) (at comp 2))))
@@ -2592,7 +2623,7 @@
     (let ((sp (car specs)))
       (build-pgpu-jobs repo-dir (cdr specs)
         (cons (vec (vec (str (nth 0 sp)) (str (nth 2 sp)))
-                   (cons "build/alien-run" (cons "--lib-dir" (cons "lib" (nth 1 sp)))) nil repo-dir 600) acc)))))
+                   (with-helper-root (cons "build/alien-run" (cons "--lib-dir" (cons "lib" (nth 1 sp))))) nil repo-dir 600) acc)))))
 
 ;; Run Pure-Alien GPU CPU regressions (Wave 1A + Wave 5B Batch 1 GIR + bridges + ROCm + diffusion + FSM) in parallel.
 (def- run-pure-gpu ((repo-dir str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)

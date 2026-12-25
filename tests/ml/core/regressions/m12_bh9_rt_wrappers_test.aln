@@ -1,7 +1,7 @@
 ;;; tests/ml/core/regressions/m12_bh9_rt_wrappers_test.aln -- Regression tests for ML-BH9 runtime & CUDA wrapper fixes
 ;;;
 ;;; Run:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m12_bh9_rt_wrappers_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m12_bh9_rt_wrappers_test.aln --run main
 ;;;   (or pass --rt <alien-ml-rt path> / ALIEN_ML_RT=<path>)
 
 (import str :as s)

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_p1c_ptx_emit_test.aln -- Pure-Alien P2-W3E (P1C) PTX overlay verification suite.
 ;;;
 ;;; Verifies all 12 retired dist/LLM/MoE/TopK/Colred PTX overlays (38 .visible .entry kernels):

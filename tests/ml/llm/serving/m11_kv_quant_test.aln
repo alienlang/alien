@@ -1,8 +1,8 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/serving/m11_kv_quant_test.aln -- Strict parity, accuracy, graph replay & edge-case tests for INT8/FP8 KV-Cache PagedAttention
 ;;;
 ;;; Run on a CUDA host (under GPU lock):
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m11_kv_quant_test.aln --run xa-cli-main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m11_kv_quant_test.aln --run xa-cli-main
 ;;; Verifies:
 ;;;   1. Pure VRAM compression math (2x footprint savings) and launch planner (PAGED_KV_QUANT_PLAN).
 ;;;   2. Exact differential parity vs PyTorch 2.17 (TF32 disabled):

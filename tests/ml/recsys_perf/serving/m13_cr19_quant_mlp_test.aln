@@ -1,9 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W10: Pure-.aln Fused W8A16 & W4A16 Rowwise-Quantized Dense Serving MLP
 ;;; Verification & A100 Serving Benchmark Suite (lib/ml/cuda_quant_mlp.aln).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/serving/m13_cr19_quant_mlp_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/serving/m13_cr19_quant_mlp_test.aln
 
 (import ml.cuda_quant_mlp :as q)
 (import ml.runtime :as rt)

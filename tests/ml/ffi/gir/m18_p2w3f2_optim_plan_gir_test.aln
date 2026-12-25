@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_p2w3f2_optim_plan_gir_test.aln -- Pure-Alien GIR verification suite for
 ;;; Wave P2-W3F-2: ext/ml/kernels/emit_cuda_optim.aln (12 kernels across RT_TRAIN_OPT_MODULE
 ;;; and RT_CUDA_OPTIM_PTX) + ext/ml/kernels/emit_plan_ops.aln (alien_topk_f32_radix and

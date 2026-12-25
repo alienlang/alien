@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys/regressions/m13_bp_bug9_recsys_test.aln -- BP-Bug9 quantized AllToAllv (QComms INT8) FP-trap regressions.
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug9_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug9_recsys_test.aln --run main
 ;;;
 ;;; Each check fails on the pre-fix tree and passes with the fix:
 ;;;   1. rt_dist_quant_unpack_buf guarded extreme INT8 wire rows with `!(max_prod <= FLT_MAX)`, an ordered

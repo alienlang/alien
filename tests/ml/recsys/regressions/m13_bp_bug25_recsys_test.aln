@@ -18,7 +18,7 @@
 ;;; gate 2 runs against the daemon named by ALIEN_ML_RT_BIN (else a freshly built one). BP_BUG25_GATE=1|2 picks one.
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug25_recsys_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug25_recsys_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)

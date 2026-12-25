@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w6_rt_plan_fs_test.aln -- Wave W6-Plan freestanding Alien-S leaf verification suite.
 ;;;
 ;;; Verifies all W6-Plan invariants end-to-end:

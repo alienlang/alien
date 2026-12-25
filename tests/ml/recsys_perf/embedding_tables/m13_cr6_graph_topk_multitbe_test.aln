@@ -1,6 +1,6 @@
 ;;; CR6-W3: In-plan TOPK_F32 + CUDA Graph ESR + Multi-TBE ml-compile-fast-multi-tbe! + Concat/Copy Fusion.
 ;;; From the repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/embedding_tables/m13_cr6_graph_topk_multitbe_test.aln --bin /tmp/cr6-w3-test
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/embedding_tables/m13_cr6_graph_topk_multitbe_test.aln --bin /tmp/cr6-w3-test
 ;;;   /tmp/cr6-w3-test --call main
 ;;; On an exclusively allocated CUDA device (enables CUDA Graph capture):
 ;;;   ALIEN_ML_CR6_CUDA=1 /tmp/cr6-w3-test --call main

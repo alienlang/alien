@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys/regressions/m13_bp_bug11_recsys_test.aln -- BP-Bug11 elementwise / reduce / GEMM-epilogue NaN FP-trap regressions.
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug11_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug11_recsys_test.aln --run main
 ;;;
 ;;; Each check fails on the pre-fix tree and passes with the fix (a quiet NaN input must not raise FE_INVALID):
 ;;;   1. REDUCE_AXIS max (f32, inner 1, rows >= 32): the AVX-512 scan ran MAXPS on the NaN block.

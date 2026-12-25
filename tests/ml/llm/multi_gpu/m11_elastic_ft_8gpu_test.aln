@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m11_elastic_ft_8gpu_test.aln -- 8-GPU Elastic Fault-Tolerance, Async DCP Checkpointing,
 ;;; Elastic Resharding (8 <-> 4), and Live SIGKILL In-Memory Hot-Recovery Certification Suite.
 ;;;
@@ -15,7 +15,7 @@
 ;;;      - Multi-Fault Chaos Stress: 3 consecutive live SIGKILLs across different ranks with 0 leaks.
 ;;;
 ;;; Usage:
-;;;   build/alien --lib-dir lib --file tests/ml/llm/multi_gpu/m11_elastic_ft_8gpu_test.aln --bin /tmp/m11_eft_test
+;;;   build/alien --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_elastic_ft_8gpu_test.aln --bin /tmp/m11_eft_test
 ;;;   /tmp/m11_eft_test --call main -- [--rt build/alien-ml-rt --port 27400 --dir /tmp/m11_eft_run]
 ;;; Prints M11_ELASTIC_FT_8GPU_PASSED on full certification (or [SKIP] when <8 GPUs).
 

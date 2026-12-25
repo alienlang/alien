@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m15_8gpu_train_oss_parity_test.aln -- 8-GPU FSDP8 Training Parity & Correctness
 ;;;
 ;;; Certifies 8-rank FSDP8 BF16 training on 8 CUDA GPUs:

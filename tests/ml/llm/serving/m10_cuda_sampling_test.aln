@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/serving/m10_cuda_sampling_test.aln -- Live-GPU test of ml.cuda_sampling (on-GPU sampling engine)
 ;;;
 ;;; Compile and run on a CUDA host:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m10_cuda_sampling_test.aln --out-elf /tmp/m10 && \
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m10_cuda_sampling_test.aln --out-elf /tmp/m10 && \
 ;;;   /tmp/m10 --call main -- [--require-gpu] [--rt <alien-ml-rt path>]
 ;;; Checks argmax (f32 + bf16), top-k / top-p sampling (kept set, ranked probabilities, VRAM step counter),
 ;;; repetition / presence / frequency penalties against host f64 math, fused dual-projection SwiGLU forward and

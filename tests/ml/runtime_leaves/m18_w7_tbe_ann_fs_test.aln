@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w7_tbe_ann_fs_test.aln
 ;;; Comprehensive verification gate for Wave 7-TBE-ANN freestanding Typed Alien-S leaves (R3):
 ;;;   - ext/ml/kernels/rt_w7_tbe_leaves_a.aln (19 exports)

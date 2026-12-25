@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/serving/m11_gpu_rag_test.aln -- Wave 5: Full-Stack GPU RAG & Vector-Search Engine tests
 ;;;
 ;;; Run on a CUDA host:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m11_gpu_rag_test.aln --run main -- [--require-gpu] [--embed-dir DIR] [--rerank-dir DIR]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m11_gpu_rag_test.aln --run main -- [--require-gpu] [--embed-dir DIR] [--rerank-dir DIR]
 ;;; Tests:
 ;;;   1. ANN_QKNORM_ROPE_SPLIT_BF16 vs host f64 reference (per-token pos_ids, D=128)
 ;;;   2. ANN_ATTN_MERGE_LSE_BF16 vs host f64 exact online-softmax LSE merge

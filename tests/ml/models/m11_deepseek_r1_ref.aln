@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_deepseek_r1_ref.aln -- Pure-Alien reference for DeepSeek-V3 / R1 MLA + MoE tests
 ;;; Subcommands: make | check | unpack | assemble | compare | router-make | router-check
 

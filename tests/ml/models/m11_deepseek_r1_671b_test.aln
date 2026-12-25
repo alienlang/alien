@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/models/m11_deepseek_r1_671b_test.aln -- Wave 6: DeepSeek-V3 / R1 MLA + sigmoid-grouped MoE serving certification.
 ;;;
 ;;; Single GPU (skips cleanly without a CUDA device):
@@ -24,7 +24,7 @@
 ;;;   every rank ends with zero live handles, blobs and graphs.
 ;;; Optional live checkpoint: --ckpt-dir DIR (DeepSeek-R1-0528 W4A16, TP = 8): rank 0's real-shard W4 repack equals the
 ;;; reference dequantization exactly and the greedy answer to "What is the capital of France?" contains "Paris".
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/models/m11_deepseek_r1_671b_test.aln --out-elf /tmp/m11_ds
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_deepseek_r1_671b_test.aln --out-elf /tmp/m11_ds
 ;;;   /tmp/m11_ds --call main -- [--ckpt-dir DIR]
 ;;; Prints M11_DEEPSEEK_R1_671B_PASSED (or M11_DEEPSEEK_R1_671B_SKIPPED without a CUDA device).
 

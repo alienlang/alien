@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w4d_vlm_qmm_fa4_vk_fs_test.aln
 ;;; Wave 4 Lane D freestanding Typed Alien-S C-ABI direct boundary, bit-exact oracle parity,
 ;;; Clang trapping UBSan, and shared-library symbol-leakage suite covering all 9 headers:

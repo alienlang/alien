@@ -14,7 +14,7 @@
 ;;;   M1 async D2H mutation before WAIT, M2 two concurrent live UlBufs + legacy upload isolation,
 ;;;   L3 stale async download wait token rejection, >8 UlBuf pin LRU eviction, and 32-UlBuf cap).
 ;;; CPU by default; ALIEN_ML_BULK_TEST_BACKEND=cuda for CUDA and ALIEN_ML_SHM=0 for AF_UNIX.
-;;; Run from repo root: build/alien -O2 --lib-dir lib --file tests/ml/recsys_perf/host_io/m13_cr8_ulbuf_overlap_test.aln --run main
+;;; Run from repo root: build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/host_io/m13_cr8_ulbuf_overlap_test.aln --run main
 
 (import ml.runtime :as rt)
 (import ml.runtime_bulk :as bulk)

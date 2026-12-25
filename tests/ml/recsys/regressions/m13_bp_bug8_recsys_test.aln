@@ -2,7 +2,7 @@
 ;;; RowWiseAdagrad).
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug8_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug8_recsys_test.aln --run main
 ;;;
 ;;; Each check fails on the pre-fix tree and passes with the fix:
 ;;;   1. TBE_QUANT_FWD's AVX-512 D == 32 fast path guarded extreme rows with `!isfinite(255.0f * scale)`: the f32

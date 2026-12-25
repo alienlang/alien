@@ -3,7 +3,7 @@
 ;;;
 ;;; Demonstrates every CPU layer of Alien-ML's integrated recommendation stack with zero external
 ;;; dependencies or datasets (GPU PTX RecSys kernel catalogs are verified separately in
-;;; tests/ml/recsys/m24_* and tests/ml/recsys/m30_*):
+;;; tests/ml/recsys/cuda_layers/m24_* and tests/ml/recsys/cuda_layers/m30_*):
 ;;;   1. Synthetic multi-task ranking data (requests x candidates, non-linear interactions).
 ;;;   2. Piecewise-Linear Quantile Spec fitting (ml.ple_cpu, deduplicated empirical quantiles).
 ;;;   3. Native Oblivious GBDT training & scoring (ml.gbdt).

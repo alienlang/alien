@@ -1,7 +1,7 @@
 ;;; tests/ml/models/m11_flux_serve_test.aln -- Wave 5: FLUX.1 MMDiT + AutoencoderKL decoder (rt_cuda_flux.h, ml.flux_serve)
 ;;;
 ;;; Run on a CUDA host (PYTHON3 = a Python with PyTorch enables the parity sections):
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/models/m11_flux_serve_test.aln --run main -- [--require-gpu]
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml --file tests/ml/models/m11_flux_serve_test.aln --run main -- [--require-gpu]
 ;;;       [--ckpt-dir DIR --cond COND.safetensors [--ref PT_DUMP.safetensors] [--png OUT.png]]
 ;;; Tests:
 ;;;   1. Kernel checks: implicit-GEMM conv (3x3 delta + 1x1 identity, exact), FX_GEMM vs XFORM_GEMM (cuBLAS),

@@ -6,7 +6,7 @@
 ;;; suite fails unless every runtime handle is released. ZERO SKIPS, ZERO FAKE ASSERTS.
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/serving/m9_serve_e2e_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m9_serve_e2e_test.aln --run main
 
 (import str :as strx)
 (import sh :as sh)

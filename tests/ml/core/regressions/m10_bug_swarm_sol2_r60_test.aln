@@ -2,9 +2,9 @@
 ;;; operand guards that 78be416's rewrite of ext/ml/rt_cuda_recsys.h dropped and that 8c418d1 and
 ;;; ccd81ed (which restored the aliasing checks) still left out.
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_sol2_r60_test.aln --run main
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_sol2_r60_test.aln --run main
-;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/core/regressions/m10_bug_swarm_sol2_r60_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_sol2_r60_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_sol2_r60_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_sol2_r60_test.aln --run main
 ;;;
 ;;; Every wire case runs on one ASan+UBSan daemon over mock CUDA + cuBLAS (the kernels do not run on
 ;;; the mock, so the cases pin the host checks) and is followed by a PING; each rejection has a valid

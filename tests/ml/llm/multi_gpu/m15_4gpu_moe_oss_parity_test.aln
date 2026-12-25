@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
 ;;; tests/ml/llm/multi_gpu/m15_4gpu_moe_oss_parity_test.aln -- 4-GPU MoE OSS Parity & Correctness Suite
 ;;;
 ;;; Certifies 4-GPU Sparse MoE BF16 inference correctness:

@@ -1,8 +1,8 @@
 ;;; tests/ml/llm/serving/m9_sampling_spec_test.aln -- Pure (--caps none) verification suite for M9-C sampling, JSON PDA, and speculative decoding
 ;;; Run from repo root:
-;;;   build/alien -O1 --caps none --lib-dir lib --file tests/ml/llm/serving/m9_sampling_spec_test.aln --run main
-;;;   build/alien -O2 --caps none --lib-dir lib --file tests/ml/llm/serving/m9_sampling_spec_test.aln --run main
-;;;   build/alien -O1 --gc-size 65536 --caps none --lib-dir lib --file tests/ml/llm/serving/m9_sampling_spec_test.aln --run main
+;;;   build/alien -O1 --caps none --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m9_sampling_spec_test.aln --run main
+;;;   build/alien -O2 --caps none --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m9_sampling_spec_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --caps none --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/serving/m9_sampling_spec_test.aln --run main
 
 (import sjson :as sjson)
 (import ml.num :as num)

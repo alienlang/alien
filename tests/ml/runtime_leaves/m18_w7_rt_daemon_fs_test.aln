@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w7_rt_daemon_fs_test.aln -- Wave 7-RT R3 verification gate for ext/ml/alien_ml_rt.c
 ;;; freestanding Typed Alien-S daemon leaves (rt_daemon_leaves_{wire,compute,batch,rpc}.aln).
 ;;;

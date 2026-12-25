@@ -16,7 +16,7 @@
 ;;;      final context slot; rope_freqs factors of 1 change nothing.
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/cpu/m14_qdecode_ggml_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml --file tests/ml/cpu/m14_qdecode_ggml_test.aln --run main
 
 (import str :as strx)
 (import sh :as sh)

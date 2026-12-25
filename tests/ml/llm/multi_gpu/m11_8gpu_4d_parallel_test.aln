@@ -11,7 +11,7 @@
 ;;;           + live S=64K and S=128K full Transformer training (fwd + bwd + AdamW) on 8x GPUs.
 ;;;
 ;;; Usage:
-;;;   build/alien --lib-dir lib --file tests/ml/llm/multi_gpu/m11_8gpu_4d_parallel_test.aln --bin /tmp/m11_8gpu_4d_test
+;;;   build/alien --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m11_8gpu_4d_parallel_test.aln --bin /tmp/m11_8gpu_4d_test
 ;;;   /tmp/m11_8gpu_4d_test --call main -- [--rt build/alien-ml-rt --port 26700 --dir /tmp/m11_8gpu_4d_run]
 ;;; Prints M11_8GPU_4D_PARALLEL_PASSED on full certification.
 

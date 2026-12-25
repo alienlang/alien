@@ -1,7 +1,7 @@
 ;;; tests/ml/llm/multimodal/m11_vision_foundation_test.aln -- Wave 5: Pure-Alien CLIP-ViT-H-14 & DINOv2-reg4 + 1M-Image Retrieval tests
 ;;;
 ;;; Run on a CUDA host:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/llm/multimodal/m11_vision_foundation_test.aln --run main -- \
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multimodal/m11_vision_foundation_test.aln --run main -- \
 ;;;     [--require-gpu] [--clip-dir DIR] [--dino-dir DIR] [--ref-st FILE]
 ;;;
 ;;; Tests:

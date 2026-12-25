@@ -3,7 +3,7 @@
 ;;;   FlashAttention-2 rows below -1e30, cp.async source WAR, R10 verifier/interp/sim ports, exact f64 FMA,
 ;;;   quotient-cycle-free linear-scan fusion, and bit-exact compiled concat (real ptxas when present).
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m7_audit_r15_test.aln --run main
+;;;   build/alien -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m7_audit_r15_test.aln --run main
 
 (import str :as strx)
 (import sh :as sh)

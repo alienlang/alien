@@ -1974,7 +1974,8 @@
          (m14-bin (sh/path-join tmp "m14_qdecode"))
          (_ (write-file probe-src (ml-tier-probe-src))))
     (if (not (and (compile-test-bin root alien-bin nil probe-src probe-bin)
-                  (compile-test-bin root alien-bin nil (sh/path-join root "tests/ml/cpu/m14_qdecode_ggml_test.aln") m14-bin)))
+                  (compile-test-bin root alien-bin (list "--lib-dir" (sh/path-join root "tests/ml"))
+                                    (sh/path-join root "tests/ml/cpu/m14_qdecode_ggml_test.aln") m14-bin)))
       "fail"
       (let* ((br (exec-clean-env root nil (list probe-bin "--build" root)))
              (bout (s/trim (at br 1))))

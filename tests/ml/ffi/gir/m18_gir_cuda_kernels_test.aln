@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_gir_cuda_kernels_test.aln -- Pure-Alien GIR parity, C-ABI, ISA, and O2
 ;;; verification suite for ext/ml/kernels/emit_cuda_kernels*.aln (29 kernels).
 ;;;

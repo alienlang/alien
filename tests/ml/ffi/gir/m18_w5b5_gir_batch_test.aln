@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_w5b5_gir_batch_test.aln -- Wave 5B-5 Pure-Alien GIR parity & ptxas gate.
 ;;;
 ;;; Verifies all 6 Wave 5B-5 converted Pure-Alien GIR emitters (-48,667 B raw PTX, -6 files,

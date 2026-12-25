@@ -13,7 +13,7 @@
 ;;; ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. a sanitizer build).
 ;;;
 ;;; Run from the repo root:
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug19_recsys_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml/recsys --file tests/ml/recsys/regressions/m13_bp_bug19_recsys_test.aln --run main
 
 (import str :as s)
 (import sh :as sh)
@@ -40,7 +40,7 @@
 
 ;; Builds one compile job #(id argv env cwd timeout-secs) writing its binary under tmp.
 (def- compile-job ((alien str) (tmp str) (src str) (i i64)) -> any
-  (vec src (list alien "--lib-dir" "lib" "--file" src "--bin" (sh/path-join tmp (cat "bin" (str i)))) nil nil 900))
+  (vec src (list alien "--lib-dir" "lib" "--lib-dir" (sh/dirname (sh/dirname src)) "--file" src "--bin" (sh/path-join tmp (cat "bin" (str i)))) nil nil 900))
 
 ;; Lists the compile jobs of srcs starting at index i.
 (def- compile-jobs ((alien str) (tmp str) (srcs (list str)) (i i64) (acc (list any))) -> (list any)

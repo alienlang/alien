@@ -619,12 +619,15 @@
   ;; 44. Mutated repo source file on disk under --repo-root (H1).
   (let* ((r44 (cat tmp "/repo_44"))
          (_s44 (sh/exec-cmd (list "/bin/sh" "-c"
-                                  (cat "mkdir -p \"" r44 "/bench/ml\" \"" r44 "/tests/ml\" && "
+                                  (cat "mkdir -p \"" r44 "/bench/ml\" \"" r44 "/tests/ml/gpu/hopper\" && "
                                        "cp bench/ml/cuda_h100_w4a16_*.aln bench/ml/bench_h100_w4a16_*.aln bench/ml/bench_h100_w4a16_pt_ref.py \"" r44 "/bench/ml/\" && "
-                                       "cp tests/ml/gpu/hopper/test_h100_w4a16_pure_aln_cert.aln \"" r44 "/tests/ml/\" && "
+                                       "cp tests/ml/gpu/hopper/test_h100_w4a16_pure_aln_cert.aln \"" r44 "/tests/ml/gpu/hopper/\" && "
                                        "printf ';;tamper\n' >> \"" r44 "/bench/ml/bench_h100_w4a16_pure_aln.aln\"")) nil)))
-    (assert! (not (fx= (at (run-col! bos base r44 fdir (cat tmp "/o44a.json")) 0) 0)) "mutated repo source not rejected (-Os)")
-    (assert! (not (fx= (at (run-col! bo2 base r44 fdir (cat tmp "/o44b.json")) 0) 0)) "mutated repo source not rejected (-O2)")
+    (assert! (fx= (at _s44 0) 0) "case 44 repo copy failed")
+    (assert-fail-msg! (run-col! bos base r44 fdir (cat tmp "/o44a.json"))
+                      "source file SHA-256 mismatch on disk: bench/ml/bench_h100_w4a16_pure_aln.aln" "case 44 -Os")
+    (assert-fail-msg! (run-col! bo2 base r44 fdir (cat tmp "/o44b.json"))
+                      "source file SHA-256 mismatch on disk: bench/ml/bench_h100_w4a16_pure_aln.aln" "case 44 -O2")
     (sh/rm-rf r44))
   ;; 48. --allow-non-win refused when targeting canonical results_h100_w4a16_llama3_8b_oss.json (M3).
   (let ((r48a (sh/exec-cmd (list bos "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--fixtures-dir" fdir
