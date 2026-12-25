@@ -99,9 +99,16 @@
           ((fx< b 128) (values (if (fx= (fxand b 64) 0) acc2 (fx- acc2 (fxshl 1 (fx+ shift 7)))) (fx+ p 1)))
           (t (rd-s33-loop s (fx+ p 1) end (fx+ shift 7) acc2))))))
 
-  ;; Signed LEB128 s64 at p as u32 lo/hi halves.
+  ;; Signed LEB128 s64 at p as u32 lo/hi halves (1-byte inline fast path).
   (def rd-s64 ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
-    (rd-s64-loop s p end 0 0 0))
+    (if (fx>= p end)
+      (values 0 0 -1)
+      (let ((b (byte s p)))
+        (if (fx< b 128)
+          (if (fx< b 64)
+            (values b 0 (fx+ p 1))
+            (values (fxand (fx- b 128) 4294967295) 4294967295 (fx+ p 1)))
+          (rd-s64-loop s (fx+ p 1) end 7 (fxand b 127) 0)))))
 
   ;; One byte of a signed LEB128 s64 (the tenth byte must be 0x00 or 0x7f).
   (def- rd-s64-loop ((s str) (p i64) (end i64) (shift i64) (lo i64) (hi i64)) -> (values i64 i64 i64)
@@ -133,27 +140,30 @@
         (values 0 -1)
         (values (bytes-u32-at s p) (fx+ p 4)))))
 
-  ;; True when s[i, n) is well-formed UTF-8 (no overlongs, surrogates or code points above U+10FFFF).
+  ;; True when s[i, n) is well-formed UTF-8 (8-byte SWAR ASCII fast path + strict RFC 3629 multi-byte validation).
   ;; Strictly bounded by n so scanning short names inside a large binary is always O(n - i).
   (def utf8-ok ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (cond
-          ((fx< b 128) (utf8-ok s (fx+ i 1) n))
-          ((fx< b 194) nil)
-          ((fx< b 224) (if (_cu/g-cont? s (fx+ i 1) n 128 191) (utf8-ok s (fx+ i 2) n) nil))
-          ((fx< b 240)
-           (if (and (_cu/g-cont? s (fx+ i 1) n (if (fx= b 224) 160 128) (if (fx= b 237) 159 191))
-                    (_cu/g-cont? s (fx+ i 2) n 128 191))
-             (utf8-ok s (fx+ i 3) n)
-             nil))
-          ((fx< b 245)
-           (if (and (_cu/g-cont? s (fx+ i 1) n (if (fx= b 240) 144 128) (if (fx= b 244) 143 191))
-                    (_cu/g-cont? s (fx+ i 2) n 128 191) (_cu/g-cont? s (fx+ i 3) n 128 191))
-             (utf8-ok s (fx+ i 4) n)
-             nil))
-          (t nil)))))
+    (cond
+      ((fx>= i n) t)
+      ((and (fx<= (fx+ i 8) n) (u64= (u64-and (bytes-u64-at s i) 9259542123273814144) 0))
+       (utf8-ok s (fx+ i 8) n))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((fx< b 128) (utf8-ok s (fx+ i 1) n))
+           ((fx< b 194) nil)
+           ((fx< b 224) (if (_cu/g-cont? s (fx+ i 1) n 128 191) (utf8-ok s (fx+ i 2) n) nil))
+           ((fx< b 240)
+            (if (and (_cu/g-cont? s (fx+ i 1) n (if (fx= b 224) 160 128) (if (fx= b 237) 159 191))
+                     (_cu/g-cont? s (fx+ i 2) n 128 191))
+              (utf8-ok s (fx+ i 3) n)
+              nil))
+           ((fx< b 245)
+            (if (and (_cu/g-cont? s (fx+ i 1) n (if (fx= b 240) 144 128) (if (fx= b 244) 143 191))
+                     (_cu/g-cont? s (fx+ i 2) n 128 191) (_cu/g-cont? s (fx+ i 3) n 128 191))
+              (utf8-ok s (fx+ i 4) n)
+              nil))
+           (t nil))))))
 
   ;; Length-prefixed UTF-8 name at p.
   (def rd-name ((s str) (p i64) (end i64)) -> (values str i64)
@@ -171,10 +181,15 @@
       (let ((b (byte s p)))
         (cond ((or (numvt-p b) (fx= b 123)) (values b (fx+ p 1))) ((and (fx>= b 99) (fx<= b 122)) (values 0 -7)) (t (values 0 -5))))))
 
-  ;; Length-prefixed vector of value types at p (at most limit entries).
+  ;; Length-prefixed vector of value types at p (0/1-element fast paths avoid reverse on the common signature shapes).
   (def rd-valtypes ((s str) (p i64) (end i64) (limit i64)) -> (values (list i64) i64)
     (bind ((n i64) (q i64)) (rd-u32 s p end)
-      (cond ((fx< q 0) (values nil q)) ((fx> n limit) (values nil -6)) (t (rd-vts-loop s q end n nil)))))
+      (cond
+        ((fx< q 0) (values nil q))
+        ((fx> n limit) (values nil -6))
+        ((fx= n 0) (values nil q))
+        ((fx= n 1) (bind ((vt i64) (q1 i64)) (rd-valtype s q end) (if (fx< q1 0) (values nil q1) (values (list vt) q1))))
+        (t (rd-vts-loop s q end n nil)))))
 
   ;; Reads k more value types, accumulating them in reverse.
   (def- rd-vts-loop ((s str) (p i64) (end i64) (k i64) (acc (list i64))) -> (values (list i64) i64)

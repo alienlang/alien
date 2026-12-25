@@ -67,13 +67,6 @@
       26 27 26 26 27 27 27 27 27 28 27 27 27 27 27 26
       30))
 
-  ;; Swap the 4 bytes of an unsigned 32-bit word between big-endian and little-endian order.
-  (def- swap-u32 ((w i64)) -> i64
-    (fxor (fxor (fxshl (fxand w 255) 24)
-                (fxshl (fxand (fxshr w 8) 255) 16))
-          (fxor (fxshl (fxand (fxshr w 16) 255) 8)
-                (fxand (fxshr w 24) 255))))
-
   ;; Count how many Huffman symbols occupy each bit length 1..30 in place.
   (def- huff-count-lens ((lens (vec i64)) (i i64) (counts !i64-vec)) -> i64-vec
     (if (fx>= i 257)
@@ -131,10 +124,9 @@
   (def- huff-lut-fill-range ((dst !i32-vec) (lo i64) (idx i64) (val i64)) -> !i32-vec
     (if (fx< idx lo) dst (huff-lut-fill-range (i32-vec-set dst idx val) lo (fx- idx 1) val)))
 
-  ;; Pass 1: populate all 1-symbol entries (len <= 12) into 4,096-entry i32-vec LUT:
-  ;; layout: tl(0..3) | two?(4) | sym1(8..15) | sym2(16..23) | l1(24..27) (tl in low nibble saves shift on hot path!).
+  ;; Pass 1: populate all 1-symbol entries (len <= 12; all RFC 7541 <=12-bit symbols lie in 32..124) into lut[0..4095].
   (def- huff-lut-pass1 ((codes &i64-vec) (lens (vec i64)) (s i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= s 256)
+    (if (fx>= s 125)
       dst
       (let ((bl (at lens s)))
         (if (fx> bl 12)
@@ -143,16 +135,16 @@
                  (val (fxor bl (fxor (fxshl s 8) (fxshl bl 24)))))
             (huff-lut-pass1 codes lens (fx+ s 1) (huff-lut-fill-range dst lo (fx- (fx+ lo (fxshl 1 sh)) 1) val)))))))
 
-  ;; Pass 2: upgrade 1-symbol LUT entries into 2-symbol entries: tl | 16 | (sym1<<8) | (sym2<<16) | (l1<<24).
+  ;; Pass 2: upgrade 1-symbol LUT entries into 2-symbol entries (min RFC 7541 len is 5, so all <=7-bit symbols lie in 32..122).
   ;; Keeping l1 in bits 24..27 allows exact 1-symbol drain on short 1..2-byte tails without falling back to the 1-bit trie.
   (def- huff-lut-pass2 ((codes &i64-vec) (lens (vec i64)) (s1 i64) (s2 i64) (dst !i32-vec)) -> !i32-vec
     (cond
-      ((fx>= s1 256) dst)
-      ((fx>= s2 256) (huff-lut-pass2 codes lens (fx+ s1 1) 0 dst))
+      ((fx>= s1 123) dst)
+      ((fx>= s2 123) (huff-lut-pass2 codes lens (fx+ s1 1) 32 dst))
       (t
        (let ((l1 (at lens s1)))
          (if (fx> l1 7)
-           (huff-lut-pass2 codes lens (fx+ s1 1) 0 dst)
+           (huff-lut-pass2 codes lens (fx+ s1 1) 32 dst)
            (let ((l2 (at lens s2)))
              (if (fx> (fx+ l1 l2) 12)
                (huff-lut-pass2 codes lens s1 (fx+ s2 1) dst)
@@ -208,8 +200,8 @@
       (bind ((left i64-vec) (right i64-vec) (syms i64-vec))
             (huff-trie-build codes lens (i64-vec-make 520 -1) (i64-vec-make 520 -1) (i64-vec-make 520 -1)
               0 0 (fx+ (i64-vec-ref codes 0) 0) (fx- (at lens 0) 1) 1 256)
-        (let* (((lut0 !i32-vec) (huff-lut-pass1 codes lens 0 (i32-vec-make 5269 0)))
-               ((lut1 !i32-vec) (huff-lut-pass2 codes lens 0 0 lut0))
+        (let* (((lut0 !i32-vec) (huff-lut-pass1 codes lens 32 (i32-vec-make 5269 0)))
+               ((lut1 !i32-vec) (huff-lut-pass2 codes lens 32 32 lut0))
                ((lut2 !i32-vec) (huff-lut-fill-range lut1 4096 5268 -1))
                (lut (huff-lut-pass3 codes lens 0 lut2))
                (enc (huff-pack-enc64 codes lens 0 (strbuf-new 2048))))
@@ -238,18 +230,18 @@
          (t (let (((s6# !strbuf) (strbuf-push-u16! s4# (fxand hi# 65535))))
               (if (fx= ,nb 7) (strbuf-push-byte! s6# (fxshr hi# 16)) s6#))))))
 
-  ;; Flush 32 big-endian bits if nb1 >= 32 and continue huff-encode-4 (zero acc/nbits bit-packing on critical chain!).
-  ;; Constant 31-bit mask 2147483647 keeps all rem<=31 valid bits while proving fixnump statically (zero dynamic shift-mask!).
-  (defmacro huff-enc4-cont! (sb s ni lim4 enc a1 nb1)
+  ;; Flush 32 big-endian bits if nb1 >= 32 and continue 6-param huff-encode-4 (zero 7th-param TLS spill & zero accnb packing!).
+  ;; Constant 31-bit mask 2147483647 keeps all rem<=31 valid bits while proving fixnump statically (0 dynamic shift-mask!).
+  (defmacro huff-enc4-cont! (sb s ni enc a1 nb1)
     `(if (fx>= ,nb1 32)
        (let* ((rem# (fx- ,nb1 32))
               (w0# (u64->i64 (u64-shr (u64-bswap (u64-shr ,a1 rem#)) 32)))
               (a0# (u64->i64 (u64-and ,a1 2147483647)))
               (w32# (if (fixnump w0#) w0# 0))
               (a2# (if (fixnump a0#) a0# 0)))
-         (huff-encode-4 (strbuf-push-u32! ,sb w32#) ,s ,ni ,lim4 ,enc a2# rem#))
+         (huff-encode-4 (strbuf-push-u32! ,sb w32#) ,s ,ni ,enc a2# rem#))
        (let ((a0# (u64->i64 (u64-and ,a1 2147483647))))
-         (huff-encode-4 ,sb ,s ,ni ,lim4 ,enc (if (fixnump a0#) a0# 0) ,nb1))))
+         (huff-encode-4 ,sb ,s ,ni ,enc (if (fixnump a0#) a0# 0) ,nb1))))
 
   ;; Extract 5-bit length from packed u64 enc word (constant mask 31 -> 0 fixnump!).
   (defmacro huff-enc-len (e) `(let ((x# (u64->i64 (u64-and (u64-shr ,e 32) 31)))) (if (fixnump x#) x# 0)))
@@ -270,26 +262,29 @@
           (let ((r0 (u64->i64 (u64-and a1 2147483647))))
             (huff-encode-rem sb s (fx+ i 1) n enc (if (fixnump r0) r0 0) nb1))))))
 
-  ;; Fast 4-byte unrolled u64 Huffman encoder using 2048-byte str enc (code | (len<<32), constant 31-bit acc mask):
-  ;; consumes all 4 bytes whenever nbits+tot <= 63 with zero u64 phi boxing and zero dynamic shift-mask!
+  ;; Fast 6-param 4-byte u64 Huffman encoder using 2048-byte str enc (code | (len<<32)):
+  ;; derives limit from (len s) to stay at 6 GPR params (0 LICM fallback!) with constant 31-bit acc mask.
   ;; @opt-hot
-  (def- huff-encode-4 ((sb !strbuf) (s str) (i i64) (lim4 i64) (enc str) (acc i64) (nbits i64)) -> str
-    (if (fx> i lim4)
-      (huff-encode-rem sb s i (fx+ lim4 4) enc acc nbits)
-      (let* ((w4 (bytes-u32-at s i))
-             (e0 (bytes-u64-at enc (fxshl (fxand w4 255) 3)))
-             (e1 (bytes-u64-at enc (fxshl (fxand (fxshr w4 8) 255) 3)))
-             (e2 (bytes-u64-at enc (fxshl (fxand (fxshr w4 16) 255) 3)))
-             (e3 (bytes-u64-at enc (fxshl (fxshr w4 24) 3)))
-             (l0 (huff-enc-len e0)) (l1 (huff-enc-len e1)) (l2 (huff-enc-len e2)) (l3 (huff-enc-len e3))
-             (a0 (u64-or (u64-shl acc l0) (u64-and e0 4294967295)))
-             (nb4 (fx+ nbits (fx+ (fx+ l0 l1) (fx+ l2 l3)))))
-        (if (fx<= nb4 63)
-          (let* ((t1 (u64-or (u64-shl a0 l1) (u64-and e1 4294967295)))
-                 (t2 (u64-or (u64-shl t1 l2) (u64-and e2 4294967295)))
-                 (t3 (u64-or (u64-shl t2 l3) (u64-and e3 4294967295))))
-            (huff-enc4-cont! sb s (fx+ i 4) lim4 enc t3 nb4))
-          (huff-enc4-cont! sb s (fx+ i 1) lim4 enc a0 (fx+ nbits l0))))))
+  (def- huff-encode-4 ((sb !strbuf) (s str) (i i64) (enc str) (acc i64) (nbits i64)) -> str
+    (let ((n (len s)))
+      (if (fx> (fx+ i 4) n)
+        (huff-encode-rem sb s i n enc acc nbits)
+        (let* ((w4 (bytes-u32-at s i))
+               (e0 (bytes-u64-at enc (fxshl (fxand w4 255) 3)))
+               (l0 (huff-enc-len e0))
+               (a0 (u64-or (u64-shl acc l0) (u64-and e0 4294967295)))
+               (nb1 (fx+ nbits l0))
+               (e1 (bytes-u64-at enc (fxshl (fxand (fxshr w4 8) 255) 3)))
+               (e2 (bytes-u64-at enc (fxshl (fxand (fxshr w4 16) 255) 3)))
+               (e3 (bytes-u64-at enc (fxshl (fxshr w4 24) 3)))
+               (l1 (huff-enc-len e1)) (l2 (huff-enc-len e2)) (l3 (huff-enc-len e3))
+               (nb4 (fx+ nb1 (fx+ l1 (fx+ l2 l3)))))
+          (if (fx<= nb4 63)
+            (let* ((t1 (u64-or (u64-shl a0 l1) (u64-and e1 4294967295)))
+                   (t2 (u64-or (u64-shl t1 l2) (u64-and e2 4294967295)))
+                   (t3 (u64-or (u64-shl t2 l3) (u64-and e3 4294967295))))
+              (huff-enc4-cont! sb s (fx+ i 4) enc t3 nb4))
+            (huff-enc4-cont! sb s (fx+ i 1) enc a0 nb1))))))
 
   ;; Fallback Huffman encoder for custom/forged HuffTable instances using !strbuf (fails closed on bad lengths).
   (def- huff-encode-loop ((s str) (i i64) (n i64) (codes i64-vec) (lens (vec i64))
@@ -305,9 +300,9 @@
             (cond
               ((fx>= nb1 32)
                (let* ((rem (fx- nb1 32))
-                      (w32 (fxand (fxshr acc1 rem) 4294967295))
+                      (w0 (u64->i64 (u64-shr (u64-bswap (fxshr acc1 rem)) 32)))
                       (acc2 (if (fx= rem 0) 0 (fxand acc1 (fx- (fxshl 1 rem) 1)))))
-                 (huff-encode-loop s (fx+ i 1) n codes lens acc2 rem (strbuf-push-u32! sb (swap-u32 w32)))))
+                 (huff-encode-loop s (fx+ i 1) n codes lens acc2 rem (strbuf-push-u32! sb (if (fixnump w0) w0 0)))))
               ((fx>= nb1 30)
                (let* ((rem (fx- nb1 8))
                       (oct (fxand (fxshr acc1 rem) 255))
@@ -322,14 +317,17 @@
        (let ((n (len s)))
          (cond
            ((fx= (len enc) 2048)
-            (huff-encode-4 (strbuf-new n) s 0 (fx- n 4) enc 0 0))
+            (huff-encode-4 (strbuf-new n) s 0 enc 0 0))
            ((or (fx< (i64-vec-len codes) 256) (fx< (len lens) 256)) "")
            (t (huff-encode-loop s 0 n codes lens 0 0 (strbuf-new n))))))))
 
   ;; Encode s using RFC 7541 Appendix B Huffman coding without building the decode trie or LUT.
   (def acr-huff-encode ((s str)) -> str
     (bind ((codes i64-vec) (lens (vec i64))) (huff-build-codes)
-      (huff-encode-loop s 0 (len s) codes lens 0 0 (strbuf-new (len s)))))
+      (let ((n (len s)))
+        (if (fx>= n 256)
+          (huff-encode-4 (strbuf-new n) s 0 (huff-pack-enc64 codes lens 0 (strbuf-new 2048)) 0 0)
+          (huff-encode-loop s 0 n codes lens 0 0 (strbuf-new n))))))
 
   ;; O(1) 2-comparison 1-load 3-band LUT decode for all 172 >=13-bit RFC 7541 symbols directly from top 30 bits of w0!
   ;; Returns packed sym | (bitlen << 8) for valid byte symbols 0..255, or -1 on EOS (0x3fffffff) / out-of-range.
@@ -396,7 +394,7 @@
            (if (fx= ,nb 3) (strbuf-push-byte! s2# (fxshr ,p 16)) s2#)))))
 
   ;; Fast 6-param strictly self-tail-recursive (O(1) Wasm32 stack!) 4x12-bit LUT + 3-band O(1) long decoder:
-  ;; tl in bits 0..3 eliminates 3 serial shifts off the critical path; incremental csum removes 3 stack spills!
+  ;; tests e0==0 immediately so long symbols skip 3 wasted LUT lookups and w0 dies before e1..e3 (0 w0/c0/c01 spills!).
   ;; @opt-hot
   (def- huff-decode-lut12 ((sb !strbuf) (s str) (pboff i64) (endrem i64) (lut i32-vec) (ht HuffTable)) -> (res/Result str str)
     (let ((pos (fxshr pboff 3)) (end (fxand endrem 536870911)))
@@ -404,53 +402,50 @@
         (huff-decode-lut-tail sb s pboff endrem lut ht)
         (let* ((w0 (u64-shl (u64-bswap (bytes-u64-at s pos)) (fxand pboff 7)))
                (k0 (u64->i64 (u64-shr w0 52)))
-               (e0 (i32-vec-ref lut (if (fixnump k0) k0 0)))
-               (c0 (fxand e0 15))
-               (w1 (u64-shl w0 c0))
-               (k1 (u64->i64 (u64-shr w1 52)))
-               (e1 (i32-vec-ref lut (if (fixnump k1) k1 0)))
-               (c1 (fxand e1 15))
-               (c01 (fx+ c0 c1))
-               (w2 (u64-shl w1 c1))
-               (k2 (u64->i64 (u64-shr w2 52)))
-               (e2 (i32-vec-ref lut (if (fixnump k2) k2 0)))
-               (c2 (fxand e2 15))
-               (c012 (fx+ c01 c2))
-               (w3 (u64-shl w2 c2))
-               (k3 (u64->i64 (u64-shr w3 52)))
-               (e3 (i32-vec-ref lut (if (fixnump k3) k3 0))))
-          (cond
-            ((not (fx= (fxand (fxand (fxand e0 e1) (fxand e2 e3)) 16) 0))
-             (let* ((c3 (fxand e3 15))
-                    (lo32 (fxor (fxand (fxshr e0 8) 65535) (fxand (fxshl e1 8) 4294901760)))
-                    (hi32 (fxor (fxand (fxshr e2 8) 65535) (fxand (fxshl e3 8) 4294901760))))
-               (huff-decode-lut12 (strbuf-push-u64! sb (u64-or lo32 (u64-shl hi32 32))) s
-                 (fx+ pboff (fx+ c012 c3)) (fx- endrem 4294967296) lut ht)))
-            ((and (not (fx= e0 0)) (not (fx= e1 0)) (not (fx= e2 0)) (not (fx= e3 0)))
-             (let* ((n0 (fx+ 1 (fxand (fxshr e0 4) 1))) (n1 (fx+ 1 (fxand (fxshr e1 4) 1)))
-                    (n2 (fx+ 1 (fxand (fxshr e2 4) 1))) (n3 (fx+ 1 (fxand (fxshr e3 4) 1)))
-                    (c3 (fxand e3 15))
-                    (d1 (fx+ n0 n1)) (d2 (fx+ d1 n2)) (d3 (fx+ d2 n3))
-                    (p1 (fxor (fxand (fxshr e0 8) 65535) (fxshl (fxand (fxshr e1 8) 65535) (fxshl n0 3))))
-                    (p2 (fxor p1 (fxshl (fxand (fxshr e2 8) 65535) (fxshl d1 3))))
-                    (p3 (fxor p2 (fxshl (fxand (fxshr e3 8) 65535) (fxshl d2 3)))))
-               (huff-decode-lut12 (huff-push-4to7! sb p3 d3) s
-                 (fx+ pboff (fx+ c012 c3)) (fx- endrem (fxshl d3 29)) lut ht)))
-            ((fx= e0 0)
-             (let* ((c30 (u64->i64 (u64-and (u64-shr w0 34) 1073741823)))
-                    (el (huff-decode-long (if (fixnump c30) c30 0) lut)))
-               (if (fx< el 0)
-                 (huff-decode-tail-ht sb s pboff end ht (fxshr endrem 29))
-                 (huff-decode-lut12 (strbuf-push-byte! sb (fxand el 255)) s (fx+ pboff (fxshr el 8))
-                   (fx- endrem 536870912) lut ht))))
-            (t
-             (let* ((n0 (fx+ 1 (fxand (fxshr e0 4) 1)))
-                    (s0 (fxand (fxshr e0 8) 65535))
-                    (has1 (not (fx= e1 0)))
-                    (nb (if has1 (fx+ n0 (fx+ 1 (fxand (fxshr e1 4) 1))) n0))
-                    (p (if has1 (fxor s0 (fxshl (fxand (fxshr e1 8) 65535) (fxshl n0 3))) s0))
-                    (cb (if has1 c01 c0)))
-               (huff-decode-lut12 (huff-push-1to4! sb p nb) s (fx+ pboff cb) (fx- endrem (fxshl nb 29)) lut ht))))))))
+               (e0 (i32-vec-ref lut (if (fixnump k0) k0 0))))
+          (if (fx= e0 0)
+            (let* ((c30 (u64->i64 (u64-and (u64-shr w0 34) 1073741823)))
+                   (el (huff-decode-long (if (fixnump c30) c30 0) lut)))
+              (if (fx< el 0)
+                (huff-decode-tail-ht sb s pboff end ht (fxshr endrem 29))
+                (huff-decode-lut12 (strbuf-push-byte! sb (fxand el 255)) s (fx+ pboff (fxshr el 8))
+                  (fx- endrem 536870912) lut ht)))
+            (let* ((c0 (fxand e0 15))
+                   (w1 (u64-shl w0 c0))
+                   (k1 (u64->i64 (u64-shr w1 52)))
+                   (e1 (i32-vec-ref lut (if (fixnump k1) k1 0)))
+                   (c1 (fxand e1 15))
+                   (c01 (fx+ c0 c1))
+                   (w2 (u64-shl w1 c1))
+                   (k2 (u64->i64 (u64-shr w2 52)))
+                   (e2 (i32-vec-ref lut (if (fixnump k2) k2 0)))
+                   (c2 (fxand e2 15))
+                   (c012 (fx+ c01 c2))
+                   (k3 (u64->i64 (u64-shr (u64-shl w2 c2) 52)))
+                   (e3 (i32-vec-ref lut (if (fixnump k3) k3 0))))
+              (cond
+                ((not (fx= (fxand (fxand (fxand e0 e1) (fxand e2 e3)) 16) 0))
+                 (let* ((lo32 (fxor (fxand (fxshr e0 8) 65535) (fxand (fxshl e1 8) 4294901760)))
+                        (hi32 (fxor (fxand (fxshr e2 8) 65535) (fxand (fxshl e3 8) 4294901760))))
+                   (huff-decode-lut12 (strbuf-push-u64! sb (u64-or lo32 (u64-shl hi32 32))) s
+                     (fx+ pboff (fx+ c012 (fxand e3 15))) (fx- endrem 4294967296) lut ht)))
+                ((and (not (fx= e1 0)) (not (fx= e2 0)) (not (fx= e3 0)))
+                 (let* ((n0 (fx+ 1 (fxand (fxshr e0 4) 1))) (n1 (fx+ 1 (fxand (fxshr e1 4) 1)))
+                        (n2 (fx+ 1 (fxand (fxshr e2 4) 1))) (n3 (fx+ 1 (fxand (fxshr e3 4) 1)))
+                        (d1 (fx+ n0 n1)) (d2 (fx+ d1 n2)) (d3 (fx+ d2 n3))
+                        (p1 (fxor (fxand (fxshr e0 8) 65535) (fxshl (fxand (fxshr e1 8) 65535) (fxshl n0 3))))
+                        (p2 (fxor p1 (fxshl (fxand (fxshr e2 8) 65535) (fxshl d1 3))))
+                        (p3 (fxor p2 (fxshl (fxand (fxshr e3 8) 65535) (fxshl d2 3)))))
+                   (huff-decode-lut12 (huff-push-4to7! sb p3 d3) s
+                     (fx+ pboff (fx+ c012 (fxand e3 15))) (fx- endrem (fxshl d3 29)) lut ht)))
+                (t
+                 (let* ((n0 (fx+ 1 (fxand (fxshr e0 4) 1)))
+                        (s0 (fxand (fxshr e0 8) 65535))
+                        (has1 (not (fx= e1 0)))
+                        (nb (if has1 (fx+ n0 (fx+ 1 (fxand (fxshr e1 4) 1))) n0))
+                        (p (if has1 (fxor s0 (fxshl (fxand (fxshr e1 8) 65535) (fxshl n0 3))) s0))
+                        (cb (if has1 (fx+ (fxand e0 15) (fxand e1 15)) (fxand e0 15))))
+                   (huff-decode-lut12 (huff-push-1to4! sb p nb) s (fx+ pboff cb) (fx- endrem (fxshl nb 29)) lut ht))))))))))
 
   ;; Fallback 1-bit binary-trie decoder for caller-forged or custom HuffTable instances and final < 8 byte tail.
   (def- huff-decode-loop ((s str) (i i64) (end i64) (oct i64) (bit-idx i64)

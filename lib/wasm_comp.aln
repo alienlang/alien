@@ -65,15 +65,15 @@
     (let ((ac (cs-acc cs)))
       (cs-with-acc cs (acc-with-code ac (wb-push (acc-code ac) w0)))))
 
-  ;; Emits 2 code words directly without allocating a temporary list.
+  ;; Emits 2 code words directly in one Wb allocation on the non-boundary path.
   (def- emit2 ((cs Cs) (w0 i64) (w1 i64)) -> Cs
     (let ((ac (cs-acc cs)))
-      (cs-with-acc cs (acc-with-code ac (wb-push (wb-push (acc-code ac) w0) w1)))))
+      (cs-with-acc cs (acc-with-code ac (wb-push2 (acc-code ac) w0 w1)))))
 
-  ;; Emits 3 code words directly without allocating a temporary list.
+  ;; Emits 3 code words directly (reuses wb-push2 to stay compact on Wasm32).
   (def- emit3 ((cs Cs) (w0 i64) (w1 i64) (w2 i64)) -> Cs
     (let ((ac (cs-acc cs)))
-      (cs-with-acc cs (acc-with-code ac (wb-push (wb-push (wb-push (acc-code ac) w0) w1) w2)))))
+      (cs-with-acc cs (acc-with-code ac (wb-push (wb-push2 (acc-code ac) w0 w1) w2)))))
 
   ;; Emits 1, 2, or 3 code words only while the instruction is live and error-free.
   (def- emit1-live ((lv bool) (cs Cs) (w0 i64)) -> Cs
@@ -90,6 +90,11 @@
   ;; Emits a jump to label lab only while the instruction is live (lv) and no error is recorded in cs.
   (def- emit-jmp-live ((lv bool) (cs Cs) (lab i64)) -> Cs
     (if (and lv (not (cerr-p cs))) (emit-lab (emit1 cs 2) lab) cs))
+
+  ;; Replaces cursor, type stack, slot height, and emitted code buffer in one Cs allocation.
+  (def- cs-step ((cs Cs) (p i64) (vals (list i64)) (nvals i64) (slots i64) (wb Wb)) -> Cs
+    (make-cs p (cs-err cs) vals nvals slots (if (fx> slots (cs-maxs cs)) slots (cs-maxs cs)) (cs-ctrls cs)
+      (cs-cidx cs) (cs-nctrl cs) (acc-with-code (cs-acc cs) wb)))
 
   ;; Replaces the type stack and slot height (tracking the maximum slot height).
   (def- cs-stack ((cs Cs) (vals (list i64)) (nvals i64) (slots i64)) -> Cs
@@ -159,6 +164,13 @@
       (if (fx< (fx- n1 (wb-base b)) 1024)
         (make-wb (cons w (wb-ws b)) n1 (wb-chunks b) (wb-base b))
         (make-wb nil n1 (cons (rev-fill (i64-vec-make 1024 0) 1023 (cons w (wb-ws b))) (wb-chunks b)) n1))))
+
+  ;; Appends 2 words to b in one Wb allocation whenever both stay inside the current 1024-word chunk.
+  (def- wb-push2 ((b Wb) (w0 i64) (w1 i64)) -> Wb
+    (let ((n2 (fx+ (wb-n b) 2)))
+      (if (fx< (fx- n2 (wb-base b)) 1024)
+        (make-wb (cons w1 (cons w0 (wb-ws b))) n2 (wb-chunks b) (wb-base b))
+        (wb-push (wb-push b w0) w1))))
 
   ;; Writes a reversed word list into v from index i downwards.
   (def- rev-fill ((v !i64-vec) (i i64) (ws (list i64))) -> !i64-vec
@@ -599,18 +611,35 @@
         ((or (null ts) (pairp (cdr ts))) (values 0 (cfail cs "wasm: invalid: invalid result arity for select")))
         (t (values (car ts) (cs-with-p cs q))))))
 
-  ;; local.get / local.set / local.tee (op 32, 33, 34).
+  ;; local.get / local.set / local.tee (op 32, 33, 34) with 1-run fast path and single-Cs fused live emit.
   (def- c-local ((fx Fx) (cs Cs) (op i64)) -> Cs
-    (bind ((x i64) (cs1 Cs)) (imm-u32 fx cs "local index")
+    (bind ((x i64) (q i64)) (rd-u32 (fx-s fx) (cs-p cs) (fx-end fx))
       (cond
-        ((cerr-p cs1) cs1)
-        ((fx>= x (fx-nlocals fx)) (cfail cs1 (cat "wasm: invalid: unknown local " (str x))))
-        (t (let* ((r (run-of (fx-lrs fx) x 0 (fx- (len (fx-lrs fx)) 1)))
-                  (t (at (fx-lvt fx) r))
-                  (lv (live cs1))
-                  (w (case (tslots t) (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
-                  (cs2 (case op (32 (pushv cs1 t)) (33 (popv cs1 t)) (else (pushv (popv cs1 t) t)))))
-             (emit2-live lv cs2 w (fx+ (at (fx-loff fx) r) (fx* (fx- x (at (fx-lrs fx) r)) (tslots t)))))))))
+        ((fx< q 0) (cfail cs (rd-err q "local index" (cs-p cs))))
+        ((fx>= x (fx-nlocals fx)) (cfail (cs-with-p cs q) (cat "wasm: invalid: unknown local " (str x))))
+        (t (let* ((lrs (fx-lrs fx))
+                  (nr (len lrs))
+                  (r (if (fx= nr 1) 0 (run-of lrs x 0 (fx- nr 1))))
+                  (vt (at (fx-lvt fx) r))
+                  (ts (tslots vt))
+                  (w (case ts (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
+                  (slot (fx+ (at (fx-loff fx) r) (fx* (fx- x (at lrs r)) ts)))
+                  (f (car (cs-ctrls cs)))
+                  (lv (and (ctrl-live f) (not (ctrl-unreach f))))
+                  (nv (cs-nvals cs))
+                  (vs (cs-vals cs)))
+             (cond
+               ((and lv (fx= op 32))
+                (cs-step cs q (cons vt vs) (fx+ nv 1) (fx+ (cs-slots cs) ts) (wb-push2 (acc-code (cs-acc cs)) w slot)))
+               ((and lv (fx> nv (ctrl-height f)) (fx= (car vs) vt))
+                (let ((wb1 (wb-push2 (acc-code (cs-acc cs)) w slot)))
+                  (if (fx= op 33)
+                    (cs-step cs q (cdr vs) (fx- nv 1) (fx- (cs-slots cs) ts) wb1)
+                    (cs-step cs q vs nv (cs-slots cs) wb1))))
+               (t
+                (let* ((cs1 (cs-with-p cs q))
+                       (cs2 (case op (32 (pushv cs1 vt)) (33 (popv cs1 vt)) (else (pushv (popv cs1 vt) vt)))))
+                  (emit2-live lv cs2 w slot)))))))))
 
   ;; Index of the local run holding local x: the last run whose first local index is at most x (runs are non-empty,
   ;; sorted and run 0 starts at local 0, so the answer stays in [lo, hi]).
@@ -717,15 +746,34 @@
            ((192 193) (values 127 0 127))
            (else (values 126 0 126))))))
 
-  ;; Numeric operators (reinterpretations emit no code; the result shares the operand's bits).
+  ;; Numeric operators (reinterpretations emit no code; single-Cs fused live fast path eliminates 3 Cs allocs/op!).
   (def- c-num ((cs Cs) (op i64)) -> Cs
     (bind ((a i64) (b i64) (rt i64)) (numsig op)
-      (let* ((lv (live cs))
-             (cs1 (if (fx= b 0) (popv cs a) (popv (popv cs b) a)))
-             (cs2 (pushv cs1 rt)))
-        (if (and (fx>= op 188) (fx<= op 191)) cs2 (emit1-live lv cs2 op)))))
+      (let* ((f (car (cs-ctrls cs)))
+             (lv (and (ctrl-live f) (not (ctrl-unreach f))))
+             (avail (fx- (cs-nvals cs) (ctrl-height f)))
+             (vs (cs-vals cs))
+             (noop (and (fx>= op 188) (fx<= op 191))))
+        (cond
+          ((and lv (not (fx= b 0)) (fx>= avail 2) (fx= (car vs) b) (fx= (car (cdr vs)) a))
+           (cs-step cs (cs-p cs)
+             (if (and (fx= rt a) (fx= b a)) (cdr vs) (cons rt (cdr (cdr vs))))
+             (fx- (cs-nvals cs) 1)
+             (fx+ (fx- (cs-slots cs) (fx+ (tslots a) (tslots b))) (tslots rt))
+             (wb-push (acc-code (cs-acc cs)) op)))
+          ((and lv (fx= b 0) (fx>= avail 1) (fx= (car vs) a))
+           (let ((vs1 (if (fx= rt a) vs (cons rt (cdr vs))))
+                 (sl (fx+ (fx- (cs-slots cs) (tslots a)) (tslots rt)))
+                 (wb (acc-code (cs-acc cs))))
+             (if noop
+               (cs-stack cs vs1 (cs-nvals cs) sl)
+               (cs-step cs (cs-p cs) vs1 (cs-nvals cs) sl (wb-push wb op)))))
+          (t
+           (let* ((cs1 (if (fx= b 0) (popv cs a) (popv (popv cs b) a)))
+                  (cs2 (pushv cs1 rt)))
+             (if noop cs2 (emit1-live lv cs2 op))))))))
 
-  ;; Constants (f32/f64 constants reuse the 32/64-bit bit-pattern forms).
+  ;; Constants (single-Cs fused live fast path eliminates 2 Cs + 1..2 Wb allocs per constant!).
   (def- c-const ((fx Fx) (cs Cs) (op i64)) -> Cs
     (let ((s (fx-s fx))
           (p (cs-p cs))
@@ -733,11 +781,17 @@
           (lv (live cs)))
       (case op
         (65 (bind ((v i64) (q i64)) (rd-s32 s p end)
-              (if (fx< q 0) (cfail cs (rd-err q "i32.const" p))
-                (let ((cs1 (pushv (cs-with-p cs q) 127))) (if lv (emit2 cs1 65 v) cs1)))))
+              (cond
+                ((fx< q 0) (cfail cs (rd-err q "i32.const" p)))
+                (lv (cs-step cs q (cons 127 (cs-vals cs)) (fx+ (cs-nvals cs) 1) (fx+ (cs-slots cs) 1)
+                      (wb-push2 (acc-code (cs-acc cs)) 65 v)))
+                (t (pushv (cs-with-p cs q) 127)))))
         (66 (bind ((lo i64) (hi i64) (q i64)) (rd-s64 s p end)
-              (if (fx< q 0) (cfail cs (rd-err q "i64.const" p))
-                (let ((cs1 (pushv (cs-with-p cs q) 126))) (if lv (emit3 cs1 66 lo hi) cs1)))))
+              (cond
+                ((fx< q 0) (cfail cs (rd-err q "i64.const" p)))
+                (lv (cs-step cs q (cons 126 (cs-vals cs)) (fx+ (cs-nvals cs) 1) (fx+ (cs-slots cs) 2)
+                      (wb-push (wb-push2 (acc-code (cs-acc cs)) 66 lo) hi)))
+                (t (pushv (cs-with-p cs q) 126)))))
         (67 (bind ((v i64) (q i64)) (rd-u32le s p end)
               (if (fx< q 0) (cfail cs (rd-err q "f32.const" p))
                 (let ((cs1 (pushv (cs-with-p cs q) 125))) (if lv (emit2 cs1 65 v) cs1)))))

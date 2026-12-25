@@ -9,7 +9,7 @@
           mul32 clz32 ctz32 popcnt32 div-s32 rem-s32 rotl32
           neg64 mul64 divrem-u64 divrem-s64 shl64 shr-u64 shr-s64 rotl64 ltu64 lts64 sext32
           pow2-table nan64 nan32 f64-of f32-of f64-bits demote-bits promote-bits f32-bits
-          int-to-float f2i fcmp64 fcmp32 fcmp-op f64-unop f32-unop f64-binop f32-binop
+          int-to-float f2i f2i32-hot fcmp64 fcmp32 fcmp-op f64-unop f32-unop f64-binop f32-binop
           f32-minmax-bits f64-minmax-pick i32-divrem-s i64-unop-cnt
           move-slots zero-slots frame-init copy-slots globals-prefix grow-st copy-lanes
           rd-lanes wr-lane-lo wr-lane-hi mem-width mem-byte mem-read-str
@@ -250,16 +250,18 @@
     (if (fx= hi 0) (fx- 31 (clz32 lo)) (fx- 63 (clz32 hi))))
 
   ;; Float bits of a 64-bit magnitude rounded to p significand bits (24: f32 in lo, 53: f64 lo/hi), sign neg.
+  ;; All magnitudes < 2^53 (hi < 2097152) are exact in f64, so both f64 and f32 (single RN-even round) use hardware cvtsi2sd!
   (def int-to-float ((lo i64) (hi i64) (neg bool) (p i64)) -> (values i64 i64)
     (cond
       ((and (fx= lo 0) (fx= hi 0)) (values 0 0))
-      ((fx= hi 0)
-       (let ((sb (if neg 2147483648 0)))
+      ((fx< hi 2097152)
+       (let ((sb (if neg 2147483648 0))
+             (mag (fxor (fxshl hi 32) lo)))
          (if (fx= p 53)
-           (let* ((u (f64->bits (f64 lo)))
+           (let* ((u (f64->bits (f64 mag)))
                   (rl (u64-and u 4294967295)) (rh (u64-shr u 32)))
              (values (if (fixnump rl) rl 0) (fxor sb (if (fixnump rh) rh 0))))
-           (values (fxor sb (f64->f32-bits (f64 lo))) 0))))
+           (values (fxor sb (f64->f32-bits (f64 mag))) 0))))
       (t (int-to-float-slow lo hi neg p))))
 
   ;; Software 64-bit integer-to-float rounding for magnitudes above 2^32 - 1.
@@ -301,9 +303,8 @@
                   (values 0 (fxand (fxshl (fxand sig 4294967295) sh) 4294967295)
                     (fxand (fxor (fxshl (fxshr sig 32) sh) (fxshr (fxand sig 4294967295) (fx- 32 sh))) 4294967295) neg)))))))))
 
-  ;; Float-to-integer conversion kind k (0 i32_s, 1 i32_u, 2 i64_s, 3 i64_u) of f64 bits: status (0 ok, 1 NaN,
-  ;; 2 overflow) and the result; with sat, NaN gives 0 and overflow clamps (status stays 0).
-  (def f2i ((lo i64) (hi i64) (k i64) (sat bool)) -> (values i64 i64 i64)
+  ;; Exact software fallback for f2i (NaN, overflow/saturating clamps, and |x| >= 2^60).
+  (def- f2i-slow ((lo i64) (hi i64) (k i64) (sat bool)) -> (values i64 i64 i64)
     (bind ((st i64) (ml i64) (mh i64) (neg bool)) (ftrunc lo hi)
       (let* ((fits (and (fx= st 0)
                         (case k
@@ -322,6 +323,53 @@
                (1 (values 0 (if neg 0 4294967295) 0))
                (2 (if neg (values 0 0 2147483648) (values 0 4294967295 2147483647)))
                (else (if neg (values 0 0 0) (values 0 4294967295 4294967295)))))))))
+
+  ;; Float-to-integer conversion kind k (0 i32_s, 1 i32_u, 2 i64_s, 3 i64_u) of f64 bits: status (0 ok, 1 NaN,
+  ;; 2 overflow) and the result; integer exponent/sign guard avoids touching XMM on sNaN/NaN/Inf/out-of-range (FE_INVALID safe!).
+  (def f2i ((lo i64) (hi i64) (k i64) (sat bool)) -> (values i64 i64 i64)
+    (let ((e (fxand (fxshr hi 20) 2047)))
+      (if (and (fx>= k 2) (fx< e 1083) (or (fx= k 2) (fx< hi 2147483648) (fx< e 1023)))
+        (let ((v (f64->int (bits->f64 (u64-or lo (u64-shl hi 32))))))
+          (values 0 (fxand v 4294967295) (fxand (fxshr v 32) 4294967295)))
+        (f2i-slow lo hi k sat))))
+
+  ;; Pure integer zero-alloc ro-fn for i32.trunc[_sat]_f32/f64_s/u (168..171, 208..211): zero f64->int / BigInt calls
+  ;; so run-hot__pwf stays 100% active! Returns u32 [0, 4294967295], or -1 on non-sat NaN/overflow trap.
+  (def f2i32-hot ((op i64) (a i64) (b i64)) -> i64
+    (let* ((src32 (fx= (fxand op 2) 0))
+           (uns (fx= (fxand op 1) 1))
+           (sat (fx>= op 208))
+           (hi (if src32 a b))
+           (neg (fx>= hi 2147483648))
+           (e (if src32 (fxand (fxshr a 23) 255) (fxand (fxshr b 20) 2047)))
+           (bias (if src32 127 1023)))
+      (cond
+        ((fx< e bias) 0)
+        ((fx<= e (fx+ bias 31))
+         (let ((mag (if src32
+                      (let ((sig (fxor 8388608 (fxand a 8388607))))
+                        (if (fx<= e 150) (fxshr sig (fx- 150 e)) (fxshl sig (fx- e 150))))
+                      (fxshr (fxor 4503599627370496 (fxor (fxshl (fxand b 1048575) 32) a)) (fx- 1075 e)))))
+           (cond
+             (uns
+              (cond
+                ((not neg) mag)
+                (sat 0)
+                (t -1)))
+             ((not neg)
+              (cond
+                ((fx<= mag 2147483647) mag)
+                (sat 2147483647)
+                (t -1)))
+             ((fx<= mag 2147483648) (fxand (fx- 0 mag) 4294967295))
+             (sat 2147483648)
+             (t -1))))
+        ((and (fx= e (if src32 255 2047))
+              (not (fx= (if src32 (fxand a 8388607) (fxor (fxand b 1048575) a)) 0)))
+         (if sat 0 -1))
+        ((not sat) -1)
+        (uns (if neg 0 4294967295))
+        (t (if neg 2147483648 2147483647)))))
 
   ;; Three-way comparison of f64 bits: -1, 0, 1, or 2 when unordered.
   (def fcmp64 ((al i64) (ah i64) (bl i64) (bh i64)) -> i64
@@ -362,17 +410,11 @@
       1
       0))
 
-  ;; Native round-to-nearest-even of a finite value with |x| < 2^52 (ceil/floor/trunc use hardware f64-ceil/floor/trunc).
+  ;; Native round-to-nearest-even of a finite value with |x| < 2^52 via exact IEEE-754 2^52 magic add/sub (FE_TONEAREST).
   (def- round-nearest ((x f64)) -> f64
-    (let* ((n (f64->int x))
-           (tr (f64 n))
-           (d (f64- x tr)))
-      (cond
-        ((f64> d 0.5) (f64+ tr 1.0))
-        ((f64< d -0.5) (f64- tr 1.0))
-        ((f64= d 0.5) (if (fx= (fxand n 1) 0) tr (f64+ tr 1.0)))
-        ((f64= d -0.5) (if (fx= (fxand n 1) 0) tr (f64- tr 1.0)))
-        (t tr))))
+    (if (f64< x 0.0)
+      (f64+ (f64- x 4503599627370496.0) 4503599627370496.0)
+      (f64- (f64+ x 4503599627370496.0) 4503599627370496.0)))
 
   ;; Pure read-only truncating signed i32 div (op 109) / rem (op 111) for in-hot calls (caller guards y==0 and INT_MIN/-1).
   (def i32-divrem-s ((op i64) (x i64) (y i64)) -> i64
@@ -551,11 +593,16 @@
              (all (mem-read-lanes (strbuf-new (fxshl (fx- w1 w0) 2)) mem w0 w1)))
         (if (and (fx= addr a0) (fx= (len all) n)) all (sub all (fx- addr a0) (fx+ (fx- addr a0) n))))))
 
-  ;; Appends little-endian 32-bit lanes [i..end) into a strbuf.
+  ;; Appends little-endian 32-bit lanes [i..end) into a strbuf (2-lane u64 fast path halves strbuf push overhead).
   (def- mem-read-lanes ((sb !strbuf) (mem i32-vec) (i i64) (end i64)) -> str
-    (if (fx>= i end)
-      (strbuf-to-str sb)
-      (mem-read-lanes (strbuf-push-u32! sb (fxand (i32-vec-ref mem i) 4294967295)) mem (fx+ i 1) end)))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let ((lo (fxand (i32-vec-ref mem i) 4294967295))
+             (hi (fxand (i32-vec-ref mem (fx+ i 1)) 4294967295)))
+         (mem-read-lanes (strbuf-push-u64! sb (u64-or lo (u64-shl hi 32))) mem (fx+ i 2) end)))
+      ((fx< i end)
+       (mem-read-lanes (strbuf-push-u32! sb (fxand (i32-vec-ref mem i) 4294967295)) mem (fx+ i 1) end))
+      (t (strbuf-to-str sb))))
 
   ;; Unsigned u32 field of width w bytes at byte shift sh of lanes l0 (and l1 when it crosses).
   (def rd-lanes ((l0 i64) (l1 i64) (sh i64) (w i64)) -> i64
@@ -633,21 +680,48 @@
                 (l (i32-vec-ref mem (fxshr da 2))))
            (copy-down (put mem (fxshr da 2) (wr-lane-lo l b (fxand da 3) 1)) d s (fx- n 1))))))
 
-  ;; Fills n bytes from d with byte b (lane at a time when aligned).
+  ;; Canonical counted i32-vec fill loop (unlocks AVX-512/AVX2 SIMD auto-vectorization + __pwf zero-COW!).
+  (def- fill-words-canon ((mem !i32-vec) (i i64) (end i64) (w i64)) -> !i32-vec
+    (if (fx>= i end)
+      mem
+      (fill-words-canon (i32-vec-set mem i w) (fx+ i 1) end w)))
+
+  ;; Fills n bytes from d with byte b (SIMD-vectorized canonical word loop when 4-byte aligned).
   (def fill-mem ((mem !i32-vec) (d i64) (b i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
       ((and (fx>= n 4) (fx= (fxand d 3) 0))
-       (fill-mem (put mem (fxshr d 2) (s32 (fx* b 16843009))) (fx+ d 4) b (fx- n 4)))
+       (let* ((nw (fxshr n 2))
+              (rem (fxand n 3))
+              (wi (fxshr d 2))
+              (w (s32 (fx* b 16843009)))
+              ((m1 !i32-vec) (fill-words-canon mem wi (fx+ wi nw) w)))
+         (if (fx= rem 0) m1 (fill-mem m1 (fx+ d (fxshl nw 2)) b rem))))
       (t (let ((l (i32-vec-ref mem (fxshr d 2))))
            (fill-mem (put mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) b (fx- n 1))))))
 
-  ;; Copies n bytes of string s from offset o into memory at d (four bytes per lane via bytes-u32-at when aligned).
+  ;; 2-word (8 B/iter) word-indexed string-to-memory copy (bytes-u64-at load + high-offset BCE + __pwf zero-COW!).
+  (def- init-words-up ((mem !i32-vec) (di i64) (s str) (o i64) (nw i64)) -> !i32-vec
+    (cond
+      ((fx>= nw 2)
+       (let* ((u0 (bytes-u64-at s o))
+              (a0 (u64->i64 (u64-and u0 4294967295))) (a1 (u64->i64 (u64-shr u0 32)))
+              (w0 (s32 (if (fixnump a0) a0 0))) (w1 (s32 (if (fixnump a1) a1 0))))
+         (init-words-up (i32-vec-set (i32-vec-set mem (fx+ di 1) w1) di w0) (fx+ di 2) s (fx+ o 8) (fx- nw 2))))
+      ((fx> nw 0)
+       (i32-vec-set mem di (s32 (bytes-u32-at s o))))
+      (t mem)))
+
+  ;; Copies n bytes of string s from offset o into memory at d (4-word u64 fast path when 4-byte aligned).
   (def init-mem ((mem !i32-vec) (d i64) (s str) (o i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
       ((and (fx>= n 4) (fx= (fxand d 3) 0))
-       (init-mem (put mem (fxshr d 2) (s32 (bytes-u32-at s o))) (fx+ d 4) s (fx+ o 4) (fx- n 4)))
+       (let* ((nw (fxshr n 2))
+              (rem (fxand n 3))
+              (adv (fxshl nw 2))
+              ((m1 !i32-vec) (init-words-up mem (fxshr d 2) s o nw)))
+         (if (fx= rem 0) m1 (init-mem m1 (fx+ d adv) s (fx+ o adv) rem))))
       (t (let ((l (i32-vec-ref mem (fxshr d 2))))
            (init-mem (put mem (fxshr d 2) (wr-lane-lo l (byte s o) (fxand d 3) 1)) (fx+ d 1) s (fx+ o 1) (fx- n 1))))))
 
