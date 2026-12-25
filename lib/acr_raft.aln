@@ -1861,36 +1861,29 @@
   ;; Extract a read value; redirects, timeouts and other results are nil.
   (def- result-val ((res (? RaftResult))) -> (? str) (if (null res) nil (match res ((ResVal v) v) (_ nil))))
 
+  ;; Shared cluster bootstrap for in-memory and persistent clusters (spawns router + n replicas and awaits leader).
+  (def- start-cluster-with ((n i64) (store (? (pid rs/RaftStoreMsg)))) -> RaftCluster !actors
+    (let* ((vs (rs/voters-init n))
+           (router (spawn router-loop (list (initial-router-st n store) 0)))
+           (nodes (spawn-nodes 0 n vs router store (make-map)))
+           (cluster (make-raftcluster n router)))
+      (send router (RouterAttach nodes))
+      (raft-await-leader cluster 3000)
+      cluster))
+
   ;; Start n autonomous replicas plus the router (in-memory) and wait (up to 3 s) for an elected leader.
   (def raft-cluster-start ((n i64)) -> RaftCluster !actors
-    (if (fx<= n 0)
-      (error "raft-cluster-start: n must be positive")
-      (let* ((vs (rs/voters-init n))
-             (router (spawn router-loop (list (initial-router-st n nil) 0)))
-             (nodes (spawn-nodes 0 n vs router nil (make-map)))
-             (cluster (make-raftcluster n router)))
-        (send router (RouterAttach nodes))
-        (raft-await-leader cluster 3000)
-        cluster)))
+    (if (fx<= n 0) (error "raft-cluster-start: n must be positive") (start-cluster-with n nil)))
 
   ;; Start n autonomous replicas backed by durable CRC32C WAL & disk snapshots in data-dir.
   ;; Recovers term, vote, snapshot, log, and membership when restarted from an existing data-dir.
   (def raft-start-persistent ((n i64) (data-dir str)) -> RaftCluster (!fs !actors !try)
-    (if (fx<= n 0)
-      (error "raft-start-persistent: n must be positive")
-      (let* ((vs (rs/voters-init n))
-             (store (rs/raft-store-actor-start data-dir))
-             (router (spawn router-loop (list (initial-router-st n store) 0)))
-             (nodes (spawn-nodes 0 n vs router store (make-map)))
-             (cluster (make-raftcluster n router)))
-        (send router (RouterAttach nodes))
-        (raft-await-leader cluster 3000)
-        cluster)))
+    (if (fx<= n 0) (error "raft-start-persistent: n must be positive")
+      (start-cluster-with n (rs/raft-store-actor-start data-dir))))
 
-  ;; Add voter node-id via Raft §6 single-server dynamic membership change (spawning node-id if needed).
+  ;; Add voter node-id via Raft section 6 single-server dynamic membership change (spawning node-id if needed).
   (def raft-add-voter ((cluster RaftCluster) (node-id i64) (timeout-ms i64)) -> bool !actors
-    (if (not (result-bool (rcall cluster RouterSpawnNode node-id))) nil
-      (result-bool (client-call cluster -1 (ClientWrite (vec 'cfg-add (str node-id) "" "")) timeout-ms))))
+    (raft-add-voter-on cluster -1 node-id timeout-ms))
 
   ;; Submit an AddVoter config change directly to target-id (rejects overlapping uncommitted config changes).
   (def raft-add-voter-on ((cluster RaftCluster) (target-id i64) (node-id i64) (timeout-ms i64)) -> bool !actors

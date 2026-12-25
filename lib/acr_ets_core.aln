@@ -481,105 +481,103 @@
           (i64t-put-no-grow (i64t-grow-copy tab) key val)))
       (i64t-put-no-grow tab key val)))
 
-  ;; Pure 9-param __pwf inner loop for i64t-put-batch: hoists seed/mask/nzc/lim in registers, writes cnt once at exit/grow.
-  ;; Sets it-off-ret0 to 0 on success or -1 on capacity error (preserving all prior entries up to the failing key).
-  (def- i64t-put-batch-loop ((tab !i64-vec) (ks &i64-vec) (vs &i64-vec) (i i64) (n i64)
-                             (seed i64) (mask i64) (nzc i64) (lim i64)) -> !i64-vec
-    (if (fx>= i n)
-      (let ((h0 (eref tab (it-off-has0))))
-        (i64-vec-set (i64-vec-set tab (it-off-cnt) (fx+ nzc h0)) (it-off-ret0) 0))
-      (let ((k (eref ks i)) (v (eref vs i)))
-        (cond
-          ((fx= k 0)
-           (i64t-put-batch-loop (i64-vec-set (i64-vec-set tab (it-off-val0) v) (it-off-has0) 1)
-             ks vs (fx+ i 1) n seed mask nzc lim))
-          ((fx>= nzc lim)
-           (let* ((h0 (eref tab (it-off-has0)))
-                  ((t0 !i64-vec) (i64-vec-set tab (it-off-cnt) (fx+ nzc h0)))
-                  (hit (i64t-find-slot t0 k)))
-             (cond
-               ((fx>= hit 0)
-                (i64t-put-batch-loop (i64-vec-set t0 (fx+ (fx+ (it-off-slots) (fxshl hit 1)) 1) v)
-                  ks vs (fx+ i 1) n seed mask nzc lim))
-               ((not (i64t-can-grow-p t0))
-                (i64-vec-set t0 (it-off-ret0) -1))
-               (t
-                (let* (((tg !i64-vec) (i64t-put-no-grow (i64t-grow-copy t0) k v))
-                       (ncap (eref tg (it-off-cap)))
-                       (nmask (fxand (eref tg (it-off-mask)) 8388607)))
-                  (i64t-put-batch-loop tg ks vs (fx+ i 1) n seed nmask (fx+ nzc 1) (fx- (fxshr (fx* ncap 3) 2) 1)))))))
-          (t
-           (let* ((slot0 (fxand (splitmix61-seeded-m k seed) mask))
-                  (off0 (fx+ (it-off-slots) (fxshl slot0 1)))
-                  (k0 (eref tab off0)))
-             (cond
-               ((fx= k0 k)
-                (i64t-put-batch-loop (i64-vec-set tab (fx+ off0 1) v) ks vs (fx+ i 1) n seed mask nzc lim))
-               ((fx= k0 0)
-                (i64t-put-batch-loop (i64-vec-set (i64-vec-set tab (fx+ off0 1) v) off0 k)
-                  ks vs (fx+ i 1) n seed mask (fx+ nzc 1) lim))
-               (t
-                (let ((r (i64t-probe tab k (fxand (fx+ slot0 1) mask) mask)))
-                  (if (fx>= r 0)
-                    (i64t-put-batch-loop (i64-vec-set tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1) v)
-                      ks vs (fx+ i 1) n seed mask nzc lim)
-                    (let ((off (fx+ (it-off-slots) (fxshl (fx- -1 r) 1))))
-                      (i64t-put-batch-loop (i64-vec-set (i64-vec-set tab (fx+ off 1) v) off k)
-                        ks vs (fx+ i 1) n seed mask (fx+ nzc 1) lim))))))))))))
+  ;; Pure 6-param NOGC __pwf chunk writer for i64t-put-batch: caller guarantees nzc + (stop - i) <= lim (zero grow/branch!),
+  ;; istop = i | (stop << 28), mn = mask | (nzc << 24) -> all 6 args in GPRs & unified write sites for compact Wasm32.
+  (def- i64t-put-chunk! ((tab !i64-vec) (ks &i64-vec) (vs &i64-vec) (istop i64) (seed i64) (mn i64)) -> !i64-vec
+    (let ((i (fxand istop 268435455)) (stop (fxshr istop 28)))
+      (if (fx>= i stop)
+        (let ((h0 (eref tab (it-off-has0))))
+          (i64-vec-set tab (it-off-cnt) (fx+ (fxshr mn 24) h0)))
+        (let ((k (eref ks i)) (v (eref vs i)))
+          (if (fx= k 0)
+            (i64t-put-chunk! (i64-vec-set (i64-vec-set tab (it-off-val0) v) (it-off-has0) 1) ks vs (fx+ istop 1) seed mn)
+            (let* ((mask (fxand mn 16777215))
+                   (slot0 (fxand (splitmix61-seeded-m k seed) mask))
+                   (k0 (eref tab (fx+ (it-off-slots) (fxshl slot0 1))))
+                   (r (cond ((fx= k0 k) slot0) ((fx= k0 0) (fx- -1 slot0))
+                        (t (i64t-probe tab k (fxand (fx+ slot0 1) mask) mask)))))
+              (if (fx>= r 0)
+                (i64t-put-chunk! (i64-vec-set tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1) v) ks vs (fx+ istop 1) seed mn)
+                (let ((off (fx+ (it-off-slots) (fxshl (fx- -1 r) 1))))
+                  (i64t-put-chunk! (i64-vec-set (i64-vec-set tab (fx+ off 1) v) off k)
+                    ks vs (fx+ istop 1) seed (fx+ mn 16777216))))))))))
 
-  ;; True iff every lane in v[i..n) is a 61-bit fixnum (rejects wide 64-bit BigInt lanes without raising).
-  (def- i64-vec-fixnum-p ((v &i64-vec) (i i64) (n i64)) -> bool
+  ;; Outer chunk driver for i64t-put-batch: delegates zero-grow stretches to NOGC __pwf i64t-put-chunk!, grows only at 75% load.
+  ;; Sets it-off-ret0 to 0 on success or -1 on capacity error (preserving all prior entries up to the failing key).
+  (def- i64t-put-batch-go ((tab !i64-vec) (ks &i64-vec) (vs &i64-vec) (i i64) (n i64) (seed i64)) -> !i64-vec
+    (if (fx>= i n)
+      (i64-vec-set tab (it-off-ret0) 0)
+      (let* ((cap (eref tab (it-off-cap)))
+             (mask (fxand (eref tab (it-off-mask)) 8388607))
+             (nzc (fx- (eref tab (it-off-cnt)) (eref tab (it-off-has0))))
+             (lim (fx- (fxshr (fx* cap 3) 2) 1)))
+        (if (and (fx< nzc lim) (fx<= n 268435455))
+          (let* ((avail (fx- lim nzc)) (rem (fx- n i))
+                 (stop (fx+ i (if (fx< avail rem) avail rem))))
+            (i64t-put-batch-go (i64t-put-chunk! tab ks vs (fxor i (fxshl stop 28)) seed (fxor mask (fxshl nzc 24)))
+              ks vs stop n seed))
+          (let ((k (eref ks i)) (v (eref vs i)))
+            (if (or (fx= k 0) (fx< nzc lim))
+              (i64t-put-batch-go (i64t-put-no-grow tab k v) ks vs (fx+ i 1) n seed)
+              (let ((hit (i64t-find-slot tab k)))
+                (cond
+                  ((fx>= hit 0)
+                   (i64t-put-batch-go (i64-vec-set tab (fx+ (fx+ (it-off-slots) (fxshl hit 1)) 1) v)
+                     ks vs (fx+ i 1) n seed))
+                  ((not (i64t-can-grow-p tab)) (i64-vec-set tab (it-off-ret0) -1))
+                  (t (i64t-put-batch-go (i64t-put-no-grow (i64t-grow-copy tab) k v) ks vs (fx+ i 1) n seed))))))))))
+
+  ;; Scalar fixnum check loop over v[i..n) (compact on Wasm32; caller guarantees n <= len(v)).
+  (def- i64-vec-fixnum-go ((v &i64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((fixnump (i64-vec-ref v i)) (i64-vec-fixnum-p v (fx+ i 1) n))
+      ((fixnump (i64-vec-ref v i)) (i64-vec-fixnum-go v (fx+ i 1) n))
       (t nil)))
 
-  ;; Apply a batch of n (ks[i], vs[i]) entries in place with __pwf and hoisted header metadata; ret0 = 0 ok, -1 capacity, -2 range.
-  (def i64t-put-batch ((tab !i64-vec) (ks &i64-vec) (vs &i64-vec) (n i64)) -> !i64-vec
-    (if (not (and (i64-vec-fixnum-p ks 0 n) (i64-vec-fixnum-p vs 0 n)))
-      (i64-vec-set tab (it-off-ret0) -2)
-      (let* ((seed (eref tab (it-off-seed)))
-             (mask (fxand (eref tab (it-off-mask)) 8388607))
-             (cap (eref tab (it-off-cap)))
-             (nzc (fx- (eref tab (it-off-cnt)) (eref tab (it-off-has0)))))
-        (i64t-put-batch-loop tab ks vs 0 n seed mask nzc (fx- (fxshr (fx* cap 3) 2) 1)))))
+  ;; True iff 0 <= n <= len(v) and every lane in v[0..n) is a 61-bit fixnum (rejects OOB n and wide BigInt lanes cleanly).
+  (def- i64-vec-fixnum-p ((v &i64-vec) (n i64)) -> bool
+    (and (fx<= n (i64-vec-len v)) (i64-vec-fixnum-go v 0 n)))
 
-  ;; Pure 9-param __pwf inner loop for i64t-get-batch: hoists seed/mask, zero (? i64) boxing, writes found (k, v) in place.
+  ;; Apply a batch of n (ks[i], vs[i]) entries in place via NOGC __pwf chunk writer; ret0 = 0 ok, -1 capacity, -2 range.
+  (def i64t-put-batch ((tab !i64-vec) (ks &i64-vec) (vs &i64-vec) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= n 0) (i64-vec-set tab (it-off-ret0) 0))
+      ((not (and (i64-vec-fixnum-p ks n) (i64-vec-fixnum-p vs n))) (i64-vec-set tab (it-off-ret0) -2))
+      (t (let ((seed (eref tab (it-off-seed))))
+           (i64t-put-batch-go tab ks vs 0 n seed)))))
+
+  ;; Pure 7-param __pwf inner loop for i64t-get-batch: single output write site keeps Wasm32 compact & L1i tight.
   (def- i64t-get-batch-loop ((fks !i64-vec) (fvs !i64-vec) (tab &i64-vec) (ks &i64-vec)
-                             (i i64) (n i64) (j i64) (seed i64) (mask i64)) -> (values i64-vec i64-vec i64)
-    (if (fx>= i n)
-      (values fks fvs j)
-      (let ((k (eref ks i)))
-        (if (fx= k 0)
-          (if (fx= (eref tab (it-off-has0)) 1)
-            (i64t-get-batch-loop (i64-vec-set fks j 0) (i64-vec-set fvs j (eref tab (it-off-val0)))
-              tab ks (fx+ i 1) n (fx+ j 1) seed mask)
-            (i64t-get-batch-loop fks fvs tab ks (fx+ i 1) n j seed mask))
-          (let* ((slot (fxand (splitmix61-seeded-m k seed) mask))
-                 (off (fx+ (it-off-slots) (fxshl slot 1)))
-                 (v0 (eref tab (fx+ off 1)))
-                 (k0 (eref tab off)))
-            (cond
-              ((fx= k0 k)
-               (i64t-get-batch-loop (i64-vec-set fks j k) (i64-vec-set fvs j v0)
-                 tab ks (fx+ i 1) n (fx+ j 1) seed mask))
-              ((fx= k0 0)
-               (i64t-get-batch-loop fks fvs tab ks (fx+ i 1) n j seed mask))
-              (t
-               (let ((r (i64t-probe tab k (fxand (fx+ slot 1) mask) mask)))
-                 (if (fx>= r 0)
-                   (i64t-get-batch-loop (i64-vec-set fks j k)
-                     (i64-vec-set fvs j (eref tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1)))
-                     tab ks (fx+ i 1) n (fx+ j 1) seed mask)
-                   (i64t-get-batch-loop fks fvs tab ks (fx+ i 1) n j seed mask))))))))))
+                             (in-p i64) (mj i64) (seed i64)) -> (values i64-vec i64-vec i64)
+    (let ((i (fxand in-p 268435455)) (n (fxshr in-p 28)))
+      (if (fx>= i n)
+        (values fks fvs (fxshr mj 24))
+        (let* ((k (eref ks i))
+               (voff (if (fx= k 0)
+                       (if (fx= (eref tab (it-off-has0)) 1) (it-off-val0) -1)
+                       (let* ((mask (fxand mj 16777215))
+                              (slot (fxand (splitmix61-seeded-m k seed) mask))
+                              (off (fx+ (it-off-slots) (fxshl slot 1)))
+                              (k0 (eref tab off)))
+                         (cond
+                           ((fx= k0 k) (fx+ off 1))
+                           ((fx= k0 0) -1)
+                           (t (let ((r (i64t-probe tab k (fxand (fx+ slot 1) mask) mask)))
+                                (if (fx>= r 0) (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1) -1))))))))
+          (if (fx>= voff 0)
+            (let ((j (fxshr mj 24)))
+              (i64t-get-batch-loop (i64-vec-set fks j k) (i64-vec-set fvs j (eref tab voff))
+                tab ks (fx+ in-p 1) (fx+ mj 16777216) seed))
+            (i64t-get-batch-loop fks fvs tab ks (fx+ in-p 1) mj seed))))))
 
   ;; Read all present keys from ks[0..n) into packed (fks, fvs, count) with hoisted seed/mask and __pwf.
   (def i64t-get-batch ((tab &i64-vec) (ks &i64-vec) (n i64)) -> (values i64-vec i64-vec i64)
-    (if (not (i64-vec-fixnum-p ks 0 n))
-      (values (i64-vec-make 0 0) (i64-vec-make 0 0) 0)
-      (let ((seed (eref tab (it-off-seed)))
-            (mask (fxand (eref tab (it-off-mask)) 8388607)))
-        (i64t-get-batch-loop (i64-vec-make n 0) (i64-vec-make n 0) tab ks 0 n 0 seed mask))))
+    (cond
+      ((fx> n 268435455) (error "i64t-get-batch: batch size exceeds 268435455"))
+      ((or (fx<= n 0) (not (i64-vec-fixnum-p ks n))) (values (i64-vec-make 0 0) (i64-vec-make 0 0) 0))
+      (t (let ((seed (eref tab (it-off-seed)))
+               (mask (fxand (eref tab (it-off-mask)) 8388607)))
+           (i64t-get-batch-loop (i64-vec-make n 0) (i64-vec-make n 0) tab ks (fxshl n 28) mask seed)))))
 
   ;; Pass 1 (TTL active): update timing-wheel ht-slot back-pointers along the backward-shift chain from hole.
   (def- i64t-shift-wheel-loop ((tab &i64-vec) (tn &i32-vec) (w !i64-vec)

@@ -9,7 +9,7 @@
           mul32 clz32 ctz32 popcnt32 div-s32 rem-s32 rotl32
           neg64 mul64 divrem-u64 divrem-s64 shl64 shr-u64 shr-s64 rotl64 ltu64 lts64 sext32
           pow2-table nan64 nan32 f64-of f32-of f64-bits demote-bits promote-bits f32-bits
-          int-to-float f2i f2i32-hot fcmp64 fcmp32 fcmp-op f64-unop f32-unop f64-binop f32-binop
+          int-to-float f2i f2i32-hot f2i64-hot i64-to-flt-hot fcmp64 fcmp32 fcmp-op f64-unop f32-unop f64-binop f32-binop
           f32-minmax-bits f64-minmax-pick i32-divrem-s i64-unop-cnt
           move-slots zero-slots frame-init copy-slots globals-prefix grow-st copy-lanes
           rd-lanes wr-lane-lo wr-lane-hi mem-width mem-byte mem-read-str
@@ -250,40 +250,17 @@
     (if (fx= hi 0) (fx- 31 (clz32 lo)) (fx- 63 (clz32 hi))))
 
   ;; Float bits of a 64-bit magnitude rounded to p significand bits (24: f32 in lo, 53: f64 lo/hi), sign neg.
-  ;; All magnitudes < 2^53 (hi < 2097152) are exact in f64, so both f64 and f32 (single RN-even round) use hardware cvtsi2sd!
+  ;; Delegates directly to i64-to-flt-hot (zero duplicate RN-even rounding logic, exact across all 64-bit inputs).
   (def int-to-float ((lo i64) (hi i64) (neg bool) (p i64)) -> (values i64 i64)
-    (cond
-      ((and (fx= lo 0) (fx= hi 0)) (values 0 0))
-      ((fx< hi 2097152)
-       (let ((sb (if neg 2147483648 0))
-             (mag (fxor (fxshl hi 32) lo)))
-         (if (fx= p 53)
-           (let* ((u (f64->bits (f64 mag)))
-                  (rl (u64-and u 4294967295)) (rh (u64-shr u 32)))
-             (values (if (fixnump rl) rl 0) (fxor sb (if (fixnump rh) rh 0))))
-           (values (fxor sb (f64->f32-bits (f64 mag))) 0))))
-      (t (int-to-float-slow lo hi neg p))))
-
-  ;; Software 64-bit integer-to-float rounding for magnitudes above 2^32 - 1.
-  (def- int-to-float-slow ((lo i64) (hi i64) (neg bool) (p i64)) -> (values i64 i64)
-    (let* ((sb (if neg 2147483648 0))
-           (mb (msb64 lo hi))
-           (sh (fx- mb (fx- p 1))))
-      (bind ((q i64) (ex i64))
-            (if (fx<= sh 0)
-              (values (fxshl (fx+ (fxshl hi 32) lo) (fx- 0 sh)) mb)
-              (bind ((ql i64) (qh i64)) (shr-u64 lo hi sh)
-                (let* ((q0 (fx+ (fxshl qh 32) ql))
-                       (rbit (if (fx>= (fx- sh 1) 32) (fxand (fxshr hi (fx- sh 33)) 1) (fxand (fxshr lo (fx- sh 1)) 1)))
-                       (sticky (if (fx>= (fx- sh 1) 32)
-                                 (or (not (fx= lo 0)) (not (fx= (fxand hi (fx- (fxshl 1 (fx- sh 33)) 1)) 0)))
-                                 (not (fx= (fxand lo (fx- (fxshl 1 (fx- sh 1)) 1)) 0))))
-                       (q1 (if (and (fx= rbit 1) (or sticky (fx= (fxand q0 1) 1))) (fx+ q0 1) q0)))
-                  (if (fx= q1 (fxshl 1 p)) (values (fxshl 1 (fx- p 1)) (fx+ mb 1)) (values q1 mb)))))
-        (if (fx= p 24)
-          (values (fxor sb (fxor (fxshl (fx+ ex 127) 23) (fx- q 8388608))) 0)
-          (let ((frac (fx- q 4503599627370496)))
-            (values (fxand frac 4294967295) (fxor sb (fxor (fxshl (fx+ ex 1023) 20) (fxshr frac 32)))))))))
+    (if (and (fx= lo 0) (fx= hi 0))
+      (values 0 0)
+      (let* ((f32p (fx= p 24))
+             (r (i64-to-flt-hot (if f32p 181 186) lo hi)))
+        (if f32p
+          (values (if neg (fxor r 2147483648) r) 0)
+          (let ((rh (fxor (fxand (fxshr r 32) 1048575)
+                      (fxor (fxshl (fx+ (fxand (fxshr r 52) 127) 1022) 20) (if neg 2147483648 0)))))
+            (values (fxand r 4294967295) rh))))))
 
   ;; Truncated integer magnitude of f64 bits: status (0 ok, 1 NaN, 2 out of range), lo, hi, negative.
   (def- ftrunc ((lo i64) (hi i64)) -> (values i64 i64 i64 bool)
@@ -303,8 +280,9 @@
                   (values 0 (fxand (fxshl (fxand sig 4294967295) sh) 4294967295)
                     (fxand (fxor (fxshl (fxshr sig 32) sh) (fxshr (fxand sig 4294967295) (fx- 32 sh))) 4294967295) neg)))))))))
 
-  ;; Exact software fallback for f2i (NaN, overflow/saturating clamps, and |x| >= 2^60).
-  (def- f2i-slow ((lo i64) (hi i64) (k i64) (sat bool)) -> (values i64 i64 i64)
+  ;; Float-to-integer conversion kind k (0 i32_s, 1 i32_u, 2 i64_s, 3 i64_u) of f64 bits: status (0 ok, 1 NaN,
+  ;; 2 overflow) and the result; pure integer ftrunc avoids touching XMM on sNaN/NaN/Inf/out-of-range (FE_INVALID safe!).
+  (def f2i ((lo i64) (hi i64) (k i64) (sat bool)) -> (values i64 i64 i64)
     (bind ((st i64) (ml i64) (mh i64) (neg bool)) (ftrunc lo hi)
       (let* ((fits (and (fx= st 0)
                         (case k
@@ -323,15 +301,6 @@
                (1 (values 0 (if neg 0 4294967295) 0))
                (2 (if neg (values 0 0 2147483648) (values 0 4294967295 2147483647)))
                (else (if neg (values 0 0 0) (values 0 4294967295 4294967295)))))))))
-
-  ;; Float-to-integer conversion kind k (0 i32_s, 1 i32_u, 2 i64_s, 3 i64_u) of f64 bits: status (0 ok, 1 NaN,
-  ;; 2 overflow) and the result; integer exponent/sign guard avoids touching XMM on sNaN/NaN/Inf/out-of-range (FE_INVALID safe!).
-  (def f2i ((lo i64) (hi i64) (k i64) (sat bool)) -> (values i64 i64 i64)
-    (let ((e (fxand (fxshr hi 20) 2047)))
-      (if (and (fx>= k 2) (fx< e 1083) (or (fx= k 2) (fx< hi 2147483648) (fx< e 1023)))
-        (let ((v (f64->int (bits->f64 (u64-or lo (u64-shl hi 32))))))
-          (values 0 (fxand v 4294967295) (fxand (fxshr v 32) 4294967295)))
-        (f2i-slow lo hi k sat))))
 
   ;; Pure integer zero-alloc ro-fn for i32.trunc[_sat]_f32/f64_s/u (168..171, 208..211): zero f64->int / BigInt calls
   ;; so run-hot__pwf stays 100% active! Returns u32 [0, 4294967295], or -1 on non-sat NaN/overflow trap.
@@ -370,6 +339,85 @@
         ((not sat) -1)
         (uns (if neg 0 4294967295))
         (t (if neg 2147483648 2147483647)))))
+
+  ;; Pure integer single-return zero-alloc ro-fn for ALL 2^32 f32 / 2^64 f64 -> i64/u64 trunc[_sat] (174..177, 212..215):
+  ;; preserves run-hot__pwf and never touches XMM on sNaN/overflow (FE_INVALID safe).
+  ;; Encoding: tag bit 0 == 0 -> exact 60-bit signed v = r >> 1 (for ex <= 58);
+  ;;           tag bit 0 == 1 -> exact shifted v = (r >> 1) << 7 (for 59 <= ex <= 63, where low 7 bits are always 0!);
+  ;;           sentinel: -2^60 (-1152921504606846976) = cold fallback (trap or saturating overflow clamp).
+  (def f2i64-hot ((op i64) (a i64) (b i64)) -> i64
+    (let* ((src32 (or (fx= op 174) (fx= op 175) (fx= op 212) (fx= op 213))) (uns (fx= (fxand op 1) 1)) (sat (fx>= op 212))
+           (hi (if src32 a b)) (neg (fx>= hi 2147483648))
+           (e (if src32 (fxand (fxshr a 23) 255) (fxand (fxshr b 20) 2047)))
+           (bias (if src32 127 1023)))
+      (cond
+        ((fx< e bias) 0)
+        ((fx<= e (fx+ bias 58))
+         (let* ((ex (fx- e bias))
+                (mag (if src32
+                       (let ((sig (fxor 8388608 (fxand a 8388607))))
+                         (if (fx<= ex 23) (fxshr sig (fx- 23 ex)) (fxshl sig (fx- ex 23))))
+                       (let ((sig (fxor 4503599627370496 (fxor (fxshl (fxand b 1048575) 32) a))))
+                         (if (fx<= ex 52) (fxshr sig (fx- 52 ex)) (fxshl sig (fx- ex 52)))))))
+           (cond
+             ((not neg) (fxshl mag 1))
+             ((not uns) (fxshl (fx- 0 mag) 1))
+             (sat 0)
+             (t -1152921504606846976))))
+        ((fx<= e (fx+ bias 63))
+         (let* ((ex (fx- e bias))
+                (q (if src32
+                     (fxshl (fxor 8388608 (fxand a 8388607)) (fx- ex 30))
+                     (fxshl (fxor 4503599627370496 (fxor (fxshl (fxand b 1048575) 32) a)) (fx- ex 59)))))
+           (cond
+             (uns (cond ((not neg) (fxor (fxshl q 1) 1)) (sat 0) (t -1152921504606846976)))
+             ((not neg) (if (fx< ex 63) (fxor (fxshl q 1) 1) -1152921504606846976))
+             ((or (fx< ex 63) (fx= q 72057594037927936)) (fxor (fxshl (fx- 0 q) 1) 1))
+             (sat -144115188075855871)
+             (t -1152921504606846976))))
+        ((and sat (fx= e (if src32 255 2047))
+              (not (fx= (if src32 (fxand a 8388607) (fxor (fxand b 1048575) a)) 0))) 0)
+        (t -1152921504606846976))))
+
+  ;; Pure single-return zero-alloc ro-fn for ALL 64-bit i64/u64 -> f32/f64 conversions (180, 181, 185, 186):
+  ;; returns exact u32 f32 bits for 180/181, or exact 60-bit packed f64 (sign<<59 | (exp-1022)<<52 | frac, 0 for 0.0) for 185/186!
+  (def i64-to-flt-hot ((op i64) (lo i64) (hi i64)) -> i64
+    (let* ((f32p (fx< op 182))
+           (sg (or (fx= op 180) (fx= op 185)))
+           (hs (if sg (s32 hi) hi)))
+      (if (and (fx< hs 2097152) (fx>= hs -2097152))
+        (let ((x (f64 (fx+ (fxshl hs 32) lo))))
+          (if f32p (f64->f32-bits x)
+            (let ((u (f64->bits x)))
+              (if (u64= u 0) 0
+                (let* ((s0 (u64->i64 (u64-shr u 63)))
+                       (e0 (u64->i64 (u64-and (u64-shr u 52) 2047)))
+                       (f0 (u64->i64 (u64-and u 4503599627370495)))
+                       (sb (if (fixnump s0) s0 0)) (ex (if (fixnump e0) (fx- e0 1022) 0)) (fr (if (fixnump f0) f0 0)))
+                  (fxor (fxshl sb 59) (fxor (fxshl ex 52) fr)))))))
+        (let* ((neg (and sg (fx>= hi 2147483648)))
+               (u0 (u64-or lo (u64-shl hi 32)))
+               (au (if neg (u64- 0 u0) u0))
+               (al0 (u64->i64 (u64-and au 4294967295)))
+               (ah0 (u64->i64 (u64-shr au 32)))
+               (al (if (fixnump al0) al0 0))
+               (ah (if (fixnump ah0) ah0 0))
+               (p (if f32p 24 53))
+               (mb (msb64 al ah))
+               (sh (fx- mb (fx- p 1)))
+               (q0
+                 (let* ((r (u64-shr au sh))
+                        (x (u64->i64 r)))
+                   (if (fixnump x) x 0)))
+               (rbit (let ((x (u64->i64 (u64-and (u64-shr au (fx- sh 1)) 1)))) (if (fixnump x) x 0)))
+               (sticky (not (u64= (u64-and au (u64- (u64-shl 1 (fx- sh 1)) 1)) 0)))
+               (q1 (if (and (fx= rbit 1) (or sticky (fx= (fxand q0 1) 1))) (fx+ q0 1) q0))
+               (carry (fx= q1 (fxshl 1 p)))
+               (q (if carry (fxshl 1 (fx- p 1)) q1))
+               (ex (if carry (fx+ mb 1) mb)))
+          (if f32p
+            (fxor (if neg 2147483648 0) (fxor (fxshl (fx+ ex 127) 23) (fx- q 8388608)))
+            (fxor (if neg 576460752303423488 0) (fxor (fxshl (fx+ ex 1) 52) (fx- q 4503599627370496))))))))
 
   ;; Three-way comparison of f64 bits: -1, 0, 1, or 2 when unordered.
   (def fcmp64 ((al i64) (ah i64) (bl i64) (bh i64)) -> i64
@@ -577,32 +625,38 @@
            (c (if (fx> (fx* n 2) need) (fx* n 2) need)))
       (copy-slots (i32-vec-make (if (fx> c max) max c) 0) st 0 n)))
 
-  ;; Copies the first n lanes of src into dst (param 0 enables __pwf).
+  ;; Copies the first n lanes of src into dst (shares copy-slots to keep Wasm32 compact).
   (def copy-lanes ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n)
-      dst
-      (let ((v (i32-vec-ref src i)))
-        (copy-lanes (put dst i v) src (fx+ i 1) n))))
+    (copy-slots dst src i n))
 
-  ;; Reads bytes [addr, addr+n) directly from linear memory into a single strbuf without per-word strings.
+  ;; Push bytes [a, end) one byte at a time from mem into sb (0..3 leading/trailing alignment bytes).
+  (def- mem-read-bytes! ((sb !strbuf) (mem i32-vec) (a i64) (end i64)) -> !strbuf
+    (if (fx>= a end) sb
+      (mem-read-bytes! (strbuf-push-byte! sb (mem-byte (i32-vec-ref mem (fxshr a 2)) a)) mem (fx+ a 1) end)))
+
+  ;; Reads bytes [addr, addr+n) directly from linear memory into a single !strbuf (zero sub-copy even when unaligned!).
   (def mem-read-str ((mem i32-vec) (addr i64) (n i64)) -> str
     (if (fx= n 0) ""
-      (let* ((a0 (fxand addr (fxxor 3 -1)))
-             (w0 (fxshr a0 2))
-             (w1 (fxshr (fx+ (fx+ addr n) 3) 2))
-             (all (mem-read-lanes (strbuf-new (fxshl (fx- w1 w0) 2)) mem w0 w1)))
-        (if (and (fx= addr a0) (fx= (len all) n)) all (sub all (fx- addr a0) (fx+ (fx- addr a0) n))))))
+      (let* ((end (fx+ addr n))
+             (lead (fxand (fx- 4 (fxand addr 3)) 3))
+             (a1 (if (fx< lead n) (fx+ addr lead) end))
+             (w0 (fxshr a1 2))
+             (w1 (fxshr end 2))
+             (a2 (if (fx> w1 w0) (fxshl w1 2) a1))
+             ((sb0 !strbuf) (mem-read-bytes! (strbuf-new n) mem addr a1))
+             ((sb1 !strbuf) (if (fx> w1 w0) (mem-read-lanes-sb! sb0 mem w0 w1) sb0)))
+        (strbuf-to-str (mem-read-bytes! sb1 mem a2 end)))))
 
-  ;; Appends little-endian 32-bit lanes [i..end) into a strbuf (2-lane u64 fast path halves strbuf push overhead).
-  (def- mem-read-lanes ((sb !strbuf) (mem i32-vec) (i i64) (end i64)) -> str
+  ;; Appends little-endian 32-bit lanes [i..end) into !strbuf (2-lane u64 fast path halves strbuf push overhead).
+  (def- mem-read-lanes-sb! ((sb !strbuf) (mem i32-vec) (i i64) (end i64)) -> !strbuf
     (cond
       ((fx<= (fx+ i 2) end)
        (let ((lo (fxand (i32-vec-ref mem i) 4294967295))
              (hi (fxand (i32-vec-ref mem (fx+ i 1)) 4294967295)))
-         (mem-read-lanes (strbuf-push-u64! sb (u64-or lo (u64-shl hi 32))) mem (fx+ i 2) end)))
+         (mem-read-lanes-sb! (strbuf-push-u64! sb (u64-or lo (u64-shl hi 32))) mem (fx+ i 2) end)))
       ((fx< i end)
-       (mem-read-lanes (strbuf-push-u32! sb (fxand (i32-vec-ref mem i) 4294967295)) mem (fx+ i 1) end))
-      (t (strbuf-to-str sb))))
+       (mem-read-lanes-sb! (strbuf-push-u32! sb (fxand (i32-vec-ref mem i) 4294967295)) mem (fx+ i 1) end))
+      (t sb)))
 
   ;; Unsigned u32 field of width w bytes at byte shift sh of lanes l0 (and l1 when it crosses).
   (def rd-lanes ((l0 i64) (l1 i64) (sh i64) (w i64)) -> i64
@@ -630,41 +684,29 @@
   (def mem-byte ((l i64) (a i64)) -> i64
     (fxand (fxshr (fxand l 4294967295) (fxshl (fxand a 3) 3)) 255))
 
-  ;; Tight 8-word-unrolled word-indexed forward copy for aligned non-overlapping or d<=s memory.copy (zero shifts/alignment checks!).
-  (def- copy-words-up ((mem !i32-vec) (di i64) (si i64) (nw i64)) -> !i32-vec
-    (cond
-      ((fx>= nw 8)
-       (let* ((v0 (i32-vec-ref mem si)) (v1 (i32-vec-ref mem (fx+ si 1)))
-              (v2 (i32-vec-ref mem (fx+ si 2))) (v3 (i32-vec-ref mem (fx+ si 3)))
-              (v4 (i32-vec-ref mem (fx+ si 4))) (v5 (i32-vec-ref mem (fx+ si 5)))
-              (v6 (i32-vec-ref mem (fx+ si 6))) (v7 (i32-vec-ref mem (fx+ si 7)))
-              ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem di v0) (fx+ di 1) v1) (fx+ di 2) v2) (fx+ di 3) v3)))
-         (copy-words-up (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set m1 (fx+ di 4) v4) (fx+ di 5) v5) (fx+ di 6) v6) (fx+ di 7) v7)
-                        (fx+ di 8) (fx+ si 8) (fx- nw 8))))
-      ((fx> nw 0) (copy-words-up (i32-vec-set mem di (i32-vec-ref mem si)) (fx+ di 1) (fx+ si 1) (fx- nw 1)))
-      (t mem)))
+  ;; Canonical counted aligned word copy inside !i32-vec (auto-vectorizes to AVX-512/AVX2 + __pwf zero-COW!).
+  ;; Safe for di <= si (every SIMD load reads ahead of its store) and for disjoint non-overlapping regions.
+  (def- copy-words-canon ((mem !i32-vec) (di i64) (si i64) (i i64) (nw i64)) -> !i32-vec
+    (if (fx>= i nw) mem
+      (copy-words-canon (i32-vec-set mem (fx+ di i) (i32-vec-ref mem (fx+ si i))) di si (fx+ i 1) nw)))
 
-  ;; Copies n bytes from s to d upward (fast 8-word path when 4-byte aligned).
+  ;; Copies n bytes from s to d upward (SIMD-vectorized canonical word loop once 4-byte aligned, peels 1..3 leading bytes).
   (def copy-up ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
-      ((and (fx>= n 16) (fx= (fxand d 3) 0) (fx= (fxand s 3) 0))
-       (let ((nw (fxshr n 2)) (rem (fxand n 3)))
-         (if (fx= rem 0)
-           (copy-words-up mem (fxshr d 2) (fxshr s 2) nw)
-           (copy-up (copy-words-up mem (fxshr d 2) (fxshr s 2) nw) (fx+ d (fxshl nw 2)) (fx+ s (fxshl nw 2)) rem))))
       ((and (fx>= n 4) (fx= (fxand d 3) 0) (fx= (fxand s 3) 0))
-       (let ((v (i32-vec-ref mem (fxshr s 2))))
-         (copy-up (put mem (fxshr d 2) v) (fx+ d 4) (fx+ s 4) (fx- n 4))))
+       (let* ((nw (fxshr n 2)) (rem (fxand n 3))
+              ((m1 !i32-vec) (copy-words-canon mem (fxshr d 2) (fxshr s 2) 0 nw)))
+         (if (fx= rem 0) m1 (copy-up m1 (fx+ d (fxshl nw 2)) (fx+ s (fxshl nw 2)) rem))))
       (t (let* ((b (mem-byte (i32-vec-ref mem (fxshr s 2)) s))
                 (l (i32-vec-ref mem (fxshr d 2))))
            (copy-up (put mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) (fx+ s 1) (fx- n 1))))))
 
-  ;; Copies n bytes ending before d+n from those before s+n, downward (uses forward 8-word copy when non-overlapping & aligned!).
+  ;; Copies n bytes ending before d+n from those before s+n, downward (delegates aligned >=16B non-overlapping copies to SIMD copy-up!).
   (def copy-down ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
-      ((and (fx>= d (fx+ s n)) (fx>= n 16) (fx= (fxand d 3) 0) (fx= (fxand s 3) 0))
+      ((and (fx>= d (fx+ s n)) (fx>= n 16) (fx= (fxand d 3) (fxand s 3)))
        (copy-up mem d s n))
       ((and (fx>= n 16) (fx= (fxand (fx+ d n) 3) 0) (fx= (fxand (fx+ s n) 3) 0))
        (let* ((si (fxshr (fx- (fx+ s n) 16) 2)) (di (fxshr (fx- (fx+ d n) 16) 2))
