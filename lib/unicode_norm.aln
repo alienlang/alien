@@ -124,8 +124,35 @@
          (let ((r# (byte ,i3 (fxor (fxand (fxshr w# 4) 1008) (fxand w# 15)))))
            (if (fx= r# 35) 36 (byte ,l3 (fxor (fxshl (fx- r# 36) 6) (fxand (fxshr w# 16) 63))))))))
 
+  ;; Inline macro: word w holds two consecutive 3-byte NFC-clean Devanagari E0 A4|A5 sequences (A4: b2!=0xBC; A5: b2<0x8D).
+  (defmacro w3x2-nfc-deva? (w)
+    `(let ((w# ,w))
+       (and (fx= (fxand w# 212201445064447) 141445629519072)
+            (let ((b2# (fxand (fxshr w# 16) 255)) (b5# (fxand (fxshr w# 40) 255)))
+              (and (if (fx= (fxand w# 256) 0) (not (fx= b2# 188)) (fx< b2# 141))
+                   (if (fx= (fxand (fxshr w# 24) 256) 0) (not (fx= b5# 188)) (fx< b5# 141)))))))
+
+  ;; Inline macro: word w holds two consecutive 3-byte NFC-clean Kana/CJK-punct E3 80..83 sequences (0 false positives).
+  (defmacro w3x2-nfc-kana? (w)
+    `(let ((w# ,w))
+       (and (fx= (fxand w# 212192855129343) 141291061018851)
+            (or (not (fx= (fxand w# 256) 0))
+                (let ((b2# (fxand (fxshr w# 16) 255)))
+                  (if (fx= (fxand w# 512) 0) (fx< b2# 170) (fx> (fxand (fx- b2# 153) 255) 1))))
+            (or (not (fx= (fxand (fxshr w# 24) 256) 0))
+                (let ((b5# (fxand (fxshr w# 40) 255)))
+                  (if (fx= (fxand (fxshr w# 24) 512) 0) (fx< b5# 170) (fx> (fxand (fx- b5# 153) 255) 1)))))))
+
+  ;; Inline macro: word w holds two consecutive 3-byte NFD-clean Devanagari E0 A4 sequences (exact 526593 dirty-b2 mask).
+  (defmacro w3x2-nfd-deva? (w)
+    `(let ((w# ,w))
+       (and (fx= (fxand w# 212205740031999) 141445629519072)
+            (let ((b2# (fxand (fxshr w# 16) 255)) (b5# (fxand (fxshr w# 40) 255)))
+              (and (or (fx< b2# 169) (fx= (fxand (fxshr 526593 (fx- b2# 169)) 1) 0))
+                   (or (fx< b5# 169) (fx= (fxand (fxshr 526593 (fx- b5# 169)) 1) 0)))))))
+
   ;; 7-byte (bytes-u56-at) boundary scanner for NFC (f 0): skips ASCII via i64-ctz + AVX2, up to three 2-byte
-  ;; or two 3-byte clean boundaries per load, trailing ASCII, and in-order quick-check Yes combining marks.
+  ;; or 6-24B 3-byte clean runs (CJK/Hangul/Devanagari/Kana), trailing ASCII, and in-order quick-check Yes marks.
   (def- skip-nfc ((s str) (n i64) (i i64) (last i64)) -> i64
     (if (fx> (fx+ i 7) n)
       (skip-clean s n 0 768 1 i 0)
@@ -160,24 +187,31 @@
                   (if (fx< mc 0) i (skip-nfc s n (fx+ i 2) mc))))
                (t i))))
           ((u/w3? w)
-           (if (or (w3x2-mask? w 23536)
-                   (and (fx= (fxand w 212205740031999) 141445629519072)
-                        (not (fx= (fxand (fxshr w 16) 255) 188))
-                        (not (fx= (fxand (fxshr w 40) 255) 188))))
-             (skip-nfc s n (fx+ i 6) 0)
-             (let* ((i3 (nd/nfc-clean-i3)) (l3 (nd/nfc-clean-l3)) (st (state-w3-with 23536 i3 l3 w)))
-               (cond
-                 ((fx= st 36)
-                  (let ((h3 (fxshr w 24)))
-                    (cond
-                      ((and (u/w3? h3) (fx= (state-w3-with 23536 i3 l3 h3) 36)) (skip-nfc s n (fx+ i 6) 0))
-                      ((fx= (fxand h3 128) 0) (skip-nfc s n (trail-ascii h3 2155905152 (fx+ i 3) (fx+ i 7)) 0))
-                      (t (skip-nfc s n (fx+ i 3) 0)))))
-                 ((fx= st 35) i)
-                 ((let ((cp (cp-w3 w))) (and (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343))))
-                  (let ((mc (mark-ccc 0 (cp-w3 w) last)))
-                    (if (fx< mc 0) i (skip-nfc s n (fx+ i 3) mc))))
-                 (t i)))))
+           (cond
+             ((w3x2-mask? w 23536)
+              (if (and (fx<= (fx+ i 13) n) (w3x2-mask? (bytes-u56-at s (fx+ i 6)) 23536))
+                (if (and (fx<= (fx+ i 25) n)
+                         (w3x2-mask? (bytes-u56-at s (fx+ i 12)) 23536)
+                         (w3x2-mask? (bytes-u56-at s (fx+ i 18)) 23536))
+                  (skip-nfc s n (fx+ i 24) 0)
+                  (skip-nfc s n (fx+ i 12) 0))
+                (skip-nfc s n (fx+ i 6) 0)))
+             ((w3x2-nfc-deva? w) (skip-nfc s n (fx+ i 6) 0))
+             ((w3x2-nfc-kana? w) (skip-nfc s n (fx+ i 6) 0))
+             (t
+              (let* ((i3 (nd/nfc-clean-i3)) (l3 (nd/nfc-clean-l3)) (st (state-w3-with 23536 i3 l3 w)))
+                (cond
+                  ((fx= st 36)
+                   (let ((h3 (fxshr w 24)))
+                     (cond
+                       ((and (u/w3? h3) (fx= (state-w3-with 23536 i3 l3 h3) 36)) (skip-nfc s n (fx+ i 6) 0))
+                       ((fx= (fxand h3 128) 0) (skip-nfc s n (trail-ascii h3 2155905152 (fx+ i 3) (fx+ i 7)) 0))
+                       (t (skip-nfc s n (fx+ i 3) 0)))))
+                  ((fx= st 35) i)
+                  ((let ((cp (cp-w3 w))) (and (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343))))
+                   (let ((mc (mark-ccc 0 (cp-w3 w) last)))
+                     (if (fx< mc 0) i (skip-nfc s n (fx+ i 3) mc))))
+                  (t i))))))
           ((u/w4? w)
            (cond
              ((nd/nfc-clean-w4 w)
@@ -228,27 +262,33 @@
                   (if (fx< mc 0) i (skip-nfd s n (fx+ i 2) mc))))
                (t i))))
           ((u/w3? w)
-           (if (w3x2-mask? w 17392)
-             (if (and (fx<= (fx+ i 13) n) (w3x2-mask? (bytes-u56-at s (fx+ i 6)) 17392))
-               (if (and (fx<= (fx+ i 25) n)
-                        (w3x2-mask? (bytes-u56-at s (fx+ i 12)) 17392)
-                        (w3x2-mask? (bytes-u56-at s (fx+ i 18)) 17392))
-                 (skip-nfd s n (fx+ i 24) 0)
-                 (skip-nfd s n (fx+ i 12) 0))
-               (skip-nfd s n (fx+ i 6) 0))
-             (let* ((i3 (nd/nfd-clean-i3)) (l3 (nd/nfd-clean-l3)) (st (state-w3-with 17392 i3 l3 w)))
-               (cond
-                 ((fx= st 36)
-                  (let ((h3 (fxshr w 24)))
-                    (cond
-                      ((and (u/w3? h3) (fx= (state-w3-with 17392 i3 l3 h3) 36)) (skip-nfd s n (fx+ i 6) 0))
-                      ((fx= (fxand h3 128) 0) (skip-nfd s n (trail-ascii h3 2155905152 (fx+ i 3) (fx+ i 7)) 0))
-                      (t (skip-nfd s n (fx+ i 3) 0)))))
-                 ((fx= st 35) i)
-                 ((let ((cp (cp-w3 w))) (and (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343))))
-                  (let ((mc (mark-ccc 1 (cp-w3 w) last)))
-                    (if (fx< mc 0) i (skip-nfd s n (fx+ i 3) mc))))
-                 (t i)))))
+           (cond
+             ((w3x2-mask? w 17392)
+              (if (and (fx<= (fx+ i 13) n) (w3x2-mask? (bytes-u56-at s (fx+ i 6)) 17392))
+                (if (and (fx<= (fx+ i 25) n)
+                         (w3x2-mask? (bytes-u56-at s (fx+ i 12)) 17392)
+                         (w3x2-mask? (bytes-u56-at s (fx+ i 18)) 17392))
+                  (skip-nfd s n (fx+ i 24) 0)
+                  (skip-nfd s n (fx+ i 12) 0))
+                (skip-nfd s n (fx+ i 6) 0)))
+             ((w3x2-nfd-deva? w)
+              (if (and (fx<= (fx+ i 13) n) (w3x2-nfd-deva? (bytes-u56-at s (fx+ i 6))))
+                (skip-nfd s n (fx+ i 12) 0)
+                (skip-nfd s n (fx+ i 6) 0)))
+             (t
+              (let* ((i3 (nd/nfd-clean-i3)) (l3 (nd/nfd-clean-l3)) (st (state-w3-with 17392 i3 l3 w)))
+                (cond
+                  ((fx= st 36)
+                   (let ((h3 (fxshr w 24)))
+                     (cond
+                       ((and (u/w3? h3) (fx= (state-w3-with 17392 i3 l3 h3) 36)) (skip-nfd s n (fx+ i 6) 0))
+                       ((fx= (fxand h3 128) 0) (skip-nfd s n (trail-ascii h3 2155905152 (fx+ i 3) (fx+ i 7)) 0))
+                       (t (skip-nfd s n (fx+ i 3) 0)))))
+                  ((fx= st 35) i)
+                  ((let ((cp (cp-w3 w))) (and (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343))))
+                   (let ((mc (mark-ccc 1 (cp-w3 w) last)))
+                     (if (fx< mc 0) i (skip-nfd s n (fx+ i 3) mc))))
+                  (t i))))))
           ((u/w4? w)
            (cond
              ((nd/nfd-clean-w4 w)

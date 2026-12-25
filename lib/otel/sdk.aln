@@ -657,7 +657,7 @@
                 (cons t (ShErr (if clean# ferr# "shutdown-incomplete")))))))))
 
   ;; Execute one shutdown drain chunk inside otel-with-sync-op, waiting on active spans until deadline.
-  ;; Unbounded (max-batch-bytes == 0) drains 128 spans into 1 batch; bounded drains 16 spans with K=16 immediate acks.
+  ;; Unbounded (max-batch-bytes == 0) drains 128 spans into 1 batch; bounded drains 8 spans with K=8 immediate acks.
   (def- (shutdown-one-chunk !e) ((p (SyncTracerProvider !e)) (force-incomplete bool) (base-disc i64)
                                  (base-mat i64) (had-derrs bool)) -> ShutStep (!trace !io !e)
     (let* ((cap (synctracerprovider-cap p)) (inc (synctracerprovider-inc-id p))
@@ -666,7 +666,7 @@
              (otel-with-sync-op (tok cap)
                (if force-incomplete
                  (let ((_fi (otel-finish-shutdown-op tok nil inc))) (cons t (ShErr "shutdown-timeout")))
-                 (let ((dr (otel-ring-drain-op tok (if unbounded 128 16))))
+                 (let ((dr (otel-ring-drain-op tok (if unbounded 128 8))))
                    (if (not (car dr))
                      (let ((_fi (otel-finish-shutdown-op tok nil inc))) (cons t (ShErr (pair-err-str (cdr dr)))))
                      (let ((raws (cdr dr)))
@@ -676,7 +676,7 @@
                            ((res/Err e) (let ((_fi (otel-finish-shutdown-op tok nil inc))) (cons t (ShErr e))))
                            ((res/Ok sbs-de)
                             (let ((sbs (car sbs-de)) (de (cdr sbs-de)))
-                              (match (otel-ack-sbs-inline 16 tok sink sbs 0 0)
+                              (match (otel-ack-sbs-inline 8 tok sink sbs 0 0)
                                 ((res/Err e) (let ((_fi (otel-finish-shutdown-op tok nil inc))) (cons t (ShErr e))))
                                 ((res/Ok cnts) (cons t (ShMore (car cnts) (cdr cnts) de)))))))))))))))
       (if (car raw-r) (cdr raw-r) (ShErr (pair-err-str (cdr raw-r))))))

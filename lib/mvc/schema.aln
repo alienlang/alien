@@ -11,6 +11,7 @@
   (export
     defschema
     mvc__permit mvc__permit1 mvc__permit2 mvc__permit3 mvc__permit4 mvc__p-i64 mvc__p-bool mvc__chk-i64 mvc__chk-bool
+    mvc__rev-errs mvc__err-req mvc__err-len
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
     mvc__pk-check mvc__pk-err mvc__pk-i64 mvc__pk-str mvc__pk-bool
     mvc__jv-i64! mvc__jv-i64-fast! mvc__jv-i64-val! mvc__jv-str! mvc__jv-strq-open!
@@ -31,8 +32,8 @@
   ;; 1. Runtime support referenced by expansions (exported with the mvc__ prefix)
   ;; ---------------------------------------------------------------------------
 
-  ;; Fold allowlisted keys into acc, failing closed on the first key with more than one value.
-  (def- permit-loop ((raw core/RawParams) (keys (list str)) (acc (map str str)))
+  ;; Fold allowlisted keys into unique !map acc, failing closed on the first key with more than one value.
+  (def- permit-loop ((raw core/RawParams) (keys (list str)) (acc (!map str str)))
       -> (res/Result core/PermittedParams core/ParamErr)
     (if (null keys)
       (res/Ok (core/make-permittedparams acc (map)))
@@ -40,19 +41,18 @@
         ((res/Err e) (res/Err e))
         ((res/Ok v) (permit-loop raw (cdr keys) (if (null v) acc (put acc (car keys) v)))))))
 
-  ;; Strong parameters: keep only the allowlisted keys of raw (others are ignored), rejecting any allowlisted key
-  ;; supplied more than once with Err 'ambiguous-key (a 400 at the controller).
+  ;; Strong parameters: keep only allowlisted keys of raw, rejecting duplicate keys with Err 'ambiguous-key.
   (def mvc__permit ((raw core/RawParams) (keys (list str))) -> (res/Result core/PermittedParams core/ParamErr)
     (permit-loop raw keys (map)))
 
   ;; Shared ambiguous-key error helper for zero-alloc mvc__permit1..4 strong-parameter fast paths.
   (def- permit-ambig ((k str)) -> (res/Result core/PermittedParams core/ParamErr)
     (res/Err (core/make-paramerr 'ambiguous-key k "parameter supplied more than once")))
-  ;; Bind permitted scalar key k from raw params map vs into m-out, failing closed on ambiguous duplicates.
+  ;; Bind permitted scalar key k from raw params map vs into unique !map m-out (100% FBIP map puts, fail-closed on dups).
   (defmacro permit-bind (vs k m-in m-out body)
     `(let ((v# (get ,vs ,k)))
        (if (and (pairp v#) (pairp (cdr v#))) (permit-ambig ,k)
-         (let ((,m-out (if (pairp v#) (put ,m-in ,k (car v#)) ,m-in))) ,body))))
+         (let (((,m-out (!map str str)) (if (pairp v#) (put ,m-in ,k (car v#)) ,m-in))) ,body))))
   (def mvc__permit1 ((raw core/RawParams) (k0 str)) -> (res/Result core/PermittedParams core/ParamErr)
     (permit-bind (core/rawparams-values raw) k0 (map) m0 (res/Ok (core/make-permittedparams m0 (map)))))
   (def mvc__permit2 ((raw core/RawParams) (k0 str) (k1 str)) -> (res/Result core/PermittedParams core/ParamErr)
@@ -65,74 +65,58 @@
     (let ((vs (core/rawparams-values raw)))
       (permit-bind vs k0 (map) m0 (permit-bind vs k1 m0 m1 (permit-bind vs k2 m1 m2 (permit-bind vs k3 m2 m3 (res/Ok (core/make-permittedparams m3 (map)))))))))
 
-  ;; Permitted integer k, or dflt when absent or malformed (mvc__chk-i64 records the malformed case).
+  ;; Reverse accumulated validation errors in O(K) with zero reverse call for 0, 1, or 2 errors.
+  (def mvc__rev-errs ((es (list core/FieldErr))) -> (list core/FieldErr)
+    (cond ((or (null es) (null (cdr es))) es)
+          ((null (cdr (cdr es))) (cons (cadr es) (cons (car es) nil)))
+          (t (reverse es))))
+  ;; True iff s[i..n) is all ASCII whitespace (SP or HT..CR).
+  (def- blank-str-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i))) (if (and (fx<= b 32) (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))) (blank-str-loop s (fx+ i 1) n) nil))))
+  ;; Prepend a "required" FieldErr onto es when v[0..len) is all ASCII whitespace (caller already checked len>0 and byte0<=32).
+  (def mvc__err-req ((es (list core/FieldErr)) (f str) (v str)) -> (list core/FieldErr)
+    (if (blank-str-loop v 0 (len v)) (cons (core/make-fielderr f "required" "can't be blank") es) es))
+  ;; Prepend a byte-"length" FieldErr onto es when n < lo or n > hi (cold path when inline bounds check fails).
+  (def mvc__err-len ((es (list core/FieldErr)) (f str) (n i64) (lo i64) (hi i64)) -> (list core/FieldErr)
+    (cond ((fx< n lo) (cons (core/make-fielderr f "length" (if (fx= lo 1) "must be at least 1 bytes" (cat "must be at least " (str lo) " bytes"))) es))
+          ((fx> n hi) (cons (core/make-fielderr f "length" (cat "must be at most " (str hi) " bytes")) es))
+          (t es)))
+
+  ;; Permitted integer/bool accessors and malformed-type validators.
   (def mvc__p-i64 ((p core/PermittedParams) (k str) (dflt i64)) -> i64
-    (match (core/permitted-get-i64 p k)
-      ((res/Ok v) (if (null v) dflt v))
-      ((res/Err _) dflt)))
-
-  ;; Permitted boolean k, or dflt when absent or malformed (mvc__chk-bool records the malformed case).
+    (match (core/permitted-get-i64 p k) ((res/Ok v) (if (null v) dflt v)) ((res/Err _) dflt)))
   (def mvc__p-bool ((p core/PermittedParams) (k str) (dflt bool)) -> bool
-    (match (core/permitted-get-bool p k dflt)
-      ((res/Ok v) v)
-      ((res/Err _) dflt)))
-
-  ;; Record a "type" error on k when its permitted value is present but not a strict decimal integer.
+    (match (core/permitted-get-bool p k dflt) ((res/Ok v) v) ((res/Err _) dflt)))
   (def (mvc__chk-i64 a) ((cs (core/Changeset a)) (p core/PermittedParams) (k str)) -> (core/Changeset a)
-    (match (core/permitted-get-i64 p k)
-      ((res/Ok _) cs)
-      ((res/Err _) (chg/cs-add-error cs k "type" "is not a valid integer"))))
-
-  ;; Record a "type" error on k when its permitted value is present but not a recognized boolean.
+    (match (core/permitted-get-i64 p k) ((res/Ok _) cs) ((res/Err _) (chg/cs-add-error cs k "type" "is not a valid integer"))))
   (def (mvc__chk-bool a) ((cs (core/Changeset a)) (p core/PermittedParams) (k str)) -> (core/Changeset a)
-    (match (core/permitted-get-bool p k nil)
-      ((res/Ok _) cs)
-      ((res/Err _) (chg/cs-add-error cs k "type" "is not a valid boolean"))))
+    (match (core/permitted-get-bool p k nil) ((res/Ok _) cs) ((res/Err _) (chg/cs-add-error cs k "type" "is not a valid boolean"))))
 
   ;; True iff v is a DbVal of column type ty ('i64, 'str or 'bool).
   (def- dbval-of-type-p ((v dbt/DbVal) (ty sym)) -> bool
-    (match v
-      ((dbt/DbInt _) (eq ty 'i64))
-      ((dbt/DbText _) (eq ty 'str))
-      ((dbt/DbBool _) (eq ty 'bool))
-      (_ nil)))
+    (match v ((dbt/DbInt _) (eq ty 'i64)) ((dbt/DbText _) (eq ty 'str)) ((dbt/DbBool _) (eq ty 'bool)) (_ nil)))
 
   ;; "" iff vals[i..] match types positionally, else a decode diagnostic.
   (def- row-types-loop ((vs (vec dbt/DbVal)) (i i64) (types (list sym))) -> str
-    (cond
-      ((null types) (if (fx= i (len vs)) "" "dbrow: too many columns"))
-      ((fx>= i (len vs)) "dbrow: too few columns")
-      ((dbval-of-type-p (at vs i) (car types)) (row-types-loop vs (fx+ i 1) (cdr types)))
-      (t (cat "dbrow: column " (str i) " is not " (str (car types))))))
+    (cond ((null types) (if (fx= i (len vs)) "" "dbrow: too many columns"))
+          ((fx>= i (len vs)) "dbrow: too few columns")
+          ((dbval-of-type-p (at vs i) (car types)) (row-types-loop vs (fx+ i 1) (cdr types)))
+          (t (cat "dbrow: column " (str i) " is not " (str (car types))))))
 
   ;; Decode precheck for dbrow-><name>: exact arity, per-column types, and column 0 equal to the row's pk.
   (def mvc__row-check ((r dbt/DbRow) (types (list sym))) -> str
-    (let* ((vs (dbt/dbrow-vals r))
-           (why (row-types-loop vs 0 types)))
-      (cond
-        ((not (equal why "")) why)
-        ((fx= (len vs) 0) "dbrow: no columns")
-        (t (match (at vs 0)
-             ((dbt/DbInt n) (if (fx= n (dbt/dbrow-pk r)) "" "dbrow: pk column disagrees with row pk"))
-             (_ "dbrow: pk column is not an integer"))))))
+    (let* ((vs (dbt/dbrow-vals r)) (why (row-types-loop vs 0 types)))
+      (cond ((not (equal why "")) why)
+            ((fx= (len vs) 0) "dbrow: no columns")
+            (t (match (at vs 0)
+                 ((dbt/DbInt n) (if (fx= n (dbt/dbrow-pk r)) "" "dbrow: pk column disagrees with row pk"))
+                 (_ "dbrow: pk column is not an integer"))))))
 
-  ;; Integer at column i of a prechecked row (0 if not an integer).
-  (def mvc__row-i64 ((r dbt/DbRow) (i i64)) -> i64
-    (match (at (dbt/dbrow-vals r) i)
-      ((dbt/DbInt n) n)
-      (_ 0)))
-
-  ;; String at column i of a prechecked row ("" if not text).
-  (def mvc__row-str ((r dbt/DbRow) (i i64)) -> str
-    (match (at (dbt/dbrow-vals r) i)
-      ((dbt/DbText s) s)
-      (_ "")))
-
-  ;; Boolean at column i of a prechecked row (nil if not a bool).
-  (def mvc__row-bool ((r dbt/DbRow) (i i64)) -> bool
-    (match (at (dbt/dbrow-vals r) i)
-      ((dbt/DbBool b) b)
-      (_ nil)))
+  ;; Typed column accessors on a prechecked DbRow (0 / "" / nil fallback on type mismatch).
+  (def mvc__row-i64 ((r dbt/DbRow) (i i64)) -> i64 (match (at (dbt/dbrow-vals r) i) ((dbt/DbInt n) n) (_ 0)))
+  (def mvc__row-str ((r dbt/DbRow) (i i64)) -> str (match (at (dbt/dbrow-vals r) i) ((dbt/DbText s) s) (_ "")))
+  (def mvc__row-bool ((r dbt/DbRow) (i i64)) -> bool (match (at (dbt/dbrow-vals r) i) ((dbt/DbBool b) b) (_ nil)))
 
   ;; Decode precheck for packed-><name>: the row at p of packed bytes s against rowpack column tags.
   (def mvc__pk-check ((s str) (p i64) (tags str)) -> str (rp/rowpack-row-check s p tags))
@@ -348,12 +332,13 @@
                   (cond
                     ((fx= b4 34)
                      (let (((sb3 !strbuf) (strbuf-push-u64! sb (u64-or (fxor 8796 (fxshl w 16)) (u64-shl 8796 48)))))
-                       (if (fx= rem 5) sb3
+                       (if (fx= rem 6)
                          (let ((b5 (byte s (fx+ nxt 5))))
-                           (if (and (fx>= b5 32) (fx< b5 128) (not (fx= b5 34)) (not (fx= b5 92)))
-                             (strbuf-push-byte! sb3 b5) (push-json-tail-short! sb3 s (fx+ nxt 5) hi))))))
+                           (if (and (fx< (fxand (fx- b5 35) 255) 93) (not (fx= b5 92)))
+                             (strbuf-push-byte! sb3 b5) (push-json-tail-short! sb3 s (fx+ nxt 5) hi)))
+                         sb3)))
                     ((and (fx= rem 6) (fx= (byte s (fx+ nxt 5)) 34)
-                          (fx>= b4 32) (fx< b4 128) (not (fx= b4 92)))
+                          (fx< (fxand (fx- b4 35) 255) 93) (not (fx= b4 92)))
                      (strbuf-push-u16! (strbuf-push-u56! sb (fxor (fxor 8796 (fxshl w 16)) (fxshl b4 48))) 8796))
                     (t (push-json-tail-short! (strbuf-push-u16! sb 8796) s nxt hi))))
                 (push-json-tail-short! (strbuf-push-u16! sb 8796) s nxt hi)))
@@ -487,97 +472,61 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Symbol from concatenated string parts.
-  (def- mksym (&rest parts)
-    (sym (apply cat parts)))
-
+  (def- mksym (&rest parts) (sym (apply cat parts)))
   ;; (found . value) for key in a flat :key value option list, or nil; odd lists are macro errors.
   (def- opt-find (opts key ctx)
-    (cond
-      ((null opts) nil)
-      ((null (cdr opts)) (error (cat "defschema: option without value in " ctx)))
-      ((eq (car opts) key) (cons t (car (cdr opts))))
-      (t (opt-find (cdr (cdr opts)) key ctx))))
-
+    (cond ((null opts) nil)
+          ((null (cdr opts)) (error (cat "defschema: option without value in " ctx)))
+          ((eq (car opts) key) (cons t (car (cdr opts))))
+          (t (opt-find (cdr (cdr opts)) key ctx))))
   ;; Reject option keys outside allowed and reject duplicate option keys.
   (def- opt-check-keys-loop (opts allowed seen ctx)
-    (cond
-      ((null opts) t)
-      ((null (cdr opts)) (error (cat "defschema: option without value in " ctx)))
-      ((not (member (car opts) allowed)) (error (cat "defschema: unknown option " (str (car opts)) " in " ctx)))
-      ((member (car opts) seen) (error (cat "defschema: duplicate option " (str (car opts)) " in " ctx)))
-      (t (opt-check-keys-loop (cdr (cdr opts)) allowed (cons (car opts) seen) ctx))))
-
-  (def- opt-check-keys (opts allowed ctx)
-    (opt-check-keys-loop opts allowed nil ctx))
-
+    (cond ((null opts) t)
+          ((null (cdr opts)) (error (cat "defschema: option without value in " ctx)))
+          ((not (member (car opts) allowed)) (error (cat "defschema: unknown option " (str (car opts)) " in " ctx)))
+          ((member (car opts) seen) (error (cat "defschema: duplicate option " (str (car opts)) " in " ctx)))
+          (t (opt-check-keys-loop (cdr (cdr opts)) allowed (cons (car opts) seen) ctx))))
+  (def- opt-check-keys (opts allowed ctx) (opt-check-keys-loop opts allowed nil ctx))
   ;; Strictly validate a boolean schema option (:expose, :auto); reject non-boolean tokens like false or 0.
   (def- check-bool-opt (v key cname)
-    (cond
-      ((eq v 't) t)
-      ((null v) nil)
-      (t (error (cat "defschema: option " (str key) " in " cname " must be t or nil (got " (format-sexp v) ")")))))
-
+    (cond ((eq v 't) t) ((null v) nil)
+          (t (error (cat "defschema: option " (str key) " in " cname " must be t or nil (got " (format-sexp v) ")")))))
   ;; Validate a column name symbol through mvc__col-name-error (macro error on failure).
   (def- check-col-name (nm)
-    (if (not (symbolp nm))
-      (error "defschema: column name must be a symbol")
-      (let* ((s (str nm))
-             (why (mvc__col-name-error s)))
-        (if (equal why "") s (error why)))))
-
+    (if (not (symbolp nm)) (error "defschema: column name must be a symbol")
+      (let* ((s (str nm)) (why (mvc__col-name-error s))) (if (equal why "") s (error why)))))
   ;; Validate a column type symbol.
   (def- check-col-type (ty cname)
-    (if (member ty '(i64 str bool))
-      ty
+    (if (member ty '(i64 str bool)) ty
       (error (cat "defschema: column " cname " has unsupported type " (str ty) " (use i64, str or bool)"))))
-
-  ;; Column record: (name-sym name-str type pk auto permit-create permit-update expose validators index default
-  ;; has-default secret).
+  ;; Column record: (name-sym name-str type pk auto permit-create permit-update expose validators index default has-default secret).
   (def- mk-col (nm s ty pk auto pc pu ex vals idx dflt hasd secret)
     (list nm s ty pk auto pc pu ex vals idx dflt hasd secret))
-
-  ;; Column name symbol (struct field and create parameter name).
+  ;; Column record field accessors.
   (def- col-sym (c) (nth 0 c))
-  ;; Column name string (ColDef name, params key and JSON key).
   (def- col-str (c) (nth 1 c))
-  ;; Column type symbol ('i64, 'str or 'bool).
   (def- col-type (c) (nth 2 c))
-  ;; True for the primary key column.
   (def- col-pk (c) (nth 3 c))
-  ;; True for an :auto primary key (assigned by the repository, 0 in create changesets).
   (def- col-auto (c) (nth 4 c))
-  ;; True iff :permit lists create.
   (def- col-pc (c) (nth 5 c))
-  ;; True iff :permit lists update.
   (def- col-pu (c) (nth 6 c))
-  ;; True iff the column is serialized by <name>->json.
   (def- col-expose (c) (nth 7 c))
-  ;; Checked :validate specs.
   (def- col-vals (c) (nth 8 c))
-  ;; Index kind ('ordered, 'hash or nil).
   (def- col-index (c) (nth 9 c))
-  ;; :default literal (meaningful only when col-has-default).
   (def- col-default (c) (nth 10 c))
-  ;; True iff :default was given.
   (def- col-has-default (c) (nth 11 c))
-  ;; True iff the column is forbidden in all API schemas.
   (def- col-secret (c) (nth 12 c))
-
   ;; Check a :permit list holds only create / update.
   (def- check-permit (ps cname)
-    (cond
-      ((null ps) t)
-      ((not (pairp ps)) (error (cat "defschema: :permit of " cname " must be a list such as (create update)")))
-      ((member (car ps) '(create update)) (check-permit (cdr ps) cname))
-      (t (error (cat "defschema: :permit of " cname " allows only create and update")))))
-
+    (cond ((null ps) t)
+          ((not (pairp ps)) (error (cat "defschema: :permit of " cname " must be a list such as (create update)")))
+          ((member (car ps) '(create update)) (check-permit (cdr ps) cname))
+          (t (error (cat "defschema: :permit of " cname " allows only create and update")))))
   ;; Check a :default literal matches the column type.
   (def- check-default (d ty cname)
-    (cond
-      ((and (eq ty 'str) (stringp d)) d)
-      ((and (eq ty 'i64) (fixnump d)) d)
-      ((and (eq ty 'bool) (or (eq d 't) (null d))) d)
-      (t (error (cat "defschema: :default of " cname " does not match type " (str ty))))))
+    (cond ((and (eq ty 'str) (stringp d)) d) ((and (eq ty 'i64) (fixnump d)) d)
+          ((and (eq ty 'bool) (or (eq d 't) (null d))) d)
+          (t (error (cat "defschema: :default of " cname " does not match type " (str ty))))))
 
   ;; Check one :validate spec against the column type (including exact arity).
   (def- check-validator (v ty cname)
@@ -778,6 +727,8 @@
       (let* ((ty (col-type (car cols))) (o (car exprs)) (nxt (if (null (cdr exprs)) 'mvc_end (car (cdr exprs))))
              (acc1 (cond ((and (= i 0) (eq ty 'i64)) (cons `(fxxor (byte ,s ,o) 1) acc))
                          ((eq ty 'i64) (cons `(fxand (fx+ (byte ,s ,(off-add o 8)) 16) 224) (cons `(fxxor (byte ,s ,o) 1) acc)))
+                         ((and (eq ty 'str) (pairp (cdr cols)))
+                          (cons `(fxxor (fxand (bytes-u56-at ,s ,o) 1099511627775) (fxor 3 (fxshl (fx- ,nxt ,(off-add o 5)) 8))) acc))
                          ((eq ty 'str) (cons `(fxxor (bytes-u32-at ,s ,(off-add o 1)) (fx- ,nxt ,(off-add o 5))) (cons `(fxxor (byte ,s ,o) 3) acc)))
                          (t (cons `(fxand (byte ,s ,(off-add o 1)) -2) (cons `(fxxor (byte ,s ,o) 4) acc))))))
         (packed-tag-diffs (cdr cols) s (cdr exprs) (+ i 1) acc1))))
@@ -923,38 +874,61 @@
                      `(if (mvc.schema/mvc__col-in-p ,gate ,(if vstep (col-str (nth 1 st)) (nth 2 st))) ,form0 ,prev))))
         (thread-steps n (cdr steps) (+ i 1) (cons (list (mksym "mvc_cs" (str (+ i 1))) form) acc) gate))))
 
+  ;; True iff every step in steps can accumulate reversed FieldErrs directly into mvc_es without intermediate Changeset allocs.
+  (def- es-steps-ok-p (steps)
+    (cond ((null steps) t)
+          ((eq (car (car steps)) 'mvc_validator)
+           (let ((k (car (cdr (cdr (car steps)))))) (and (or (eq k 'required) (eq k 'length)) (es-steps-ok-p (cdr steps)))))
+          (t nil)))
+  ;; Direct reversed-error-list validator expression for required/length against candidate mvc_d and accumulator es.
+  (def- es-validator-form (n c v es)
+    (let ((f (col-str c)) (val `(,(mksym n "-" (col-str c)) mvc_d)))
+      (if (eq (car v) 'required)
+        `(let ((mvc_v ,val))
+           (cond ((fx= (len mvc_v) 0) (cons (mvc.core/make-fielderr ,f "required" "can't be blank") ,es))
+                 ((fx> (byte mvc_v 0) 32) ,es)
+                 (t (mvc.schema/mvc__err-req ,es ,f mvc_v))))
+        `(let* ((mvc_v ,val) (mvc_n (len mvc_v)) (mvc_lo ,(nth 1 v)) (mvc_hi ,(nth 2 v)))
+           (if (and (fx>= mvc_n mvc_lo) (fx<= mvc_n mvc_hi)) ,es (mvc.schema/mvc__err-len ,es ,f mvc_n mvc_lo mvc_hi))))))
+  ;; let* bindings threading reversed FieldErr list mvc_es0 -> mvc_es<k> (zero intermediate Changesets, O(K) total errors).
+  (def- thread-es-steps (n steps i acc gate)
+    (if (null steps) (cons (reverse acc) (mksym "mvc_es" (str i)))
+      (let* ((st (car steps)) (prev (mksym "mvc_es" (str i)))
+             (form0 (es-validator-form n (nth 1 st) (cdr (cdr st)) prev))
+             (form (if (null gate) form0 `(if (mvc.schema/mvc__col-in-p ,gate ,(col-str (nth 1 st))) ,form0 ,prev))))
+        (thread-es-steps n (cdr steps) (+ i 1) (cons (list (mksym "mvc_es" (str (+ i 1))) form) acc) gate))))
+  ;; Emit a changeset builder body using zero-intermediate-Changeset es-threading when eligible, else cs-threading.
+  (def- emit-cs-body (n op-sym ver-expr ctor-expr steps gate)
+    (if (es-steps-ok-p steps)
+      (let ((th (thread-es-steps n steps 0 nil gate)))
+        `(let* ((mvc_d ,ctor-expr) (mvc_es0 nil) ,@(car th))
+           (mvc.core/changeset-new (quote ,(sym n)) (quote ,op-sym) ,ver-expr mvc_d (mvc.schema/mvc__rev-errs ,(cdr th)))))
+      (let ((th (thread-steps n steps 0 nil gate)))
+        `(let* ((mvc_d ,ctor-expr)
+                (mvc_cs0 ,(if (eq op-sym 'create) `(mvc.changeset/cs-for-create (quote ,(sym n)) mvc_d)
+                            `(mvc.changeset/cs-for-update (quote ,(sym n)) ,ver-expr mvc_d)))
+                ,@(car th))
+           ,(cdr th)))))
+
   ;; <n>-changeset-create and <n>-changeset-update definitions.
   (def- gen-changesets (name n cols)
-    (let* ((tyname name)
-           (ctor (mksym "make-" n))
+    (let* ((ctor (mksym "make-" n))
            (cargs (map-create-args cols 'mvc_p))
-           (uargs (map-update-args n cols 'mvc_p 'mvc_old))
-           (cthread (thread-steps n (check-steps n cols 'mvc_p 'create) 0 nil nil))
-           (uthread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil nil)))
+           (uargs (map-update-args n cols 'mvc_p 'mvc_old)))
       `((def ,(mksym n "-changeset-create") ((mvc_p mvc.core/PermittedParams) ,@(create-params cols))
-            -> (mvc.core/Changeset ,tyname)
-          (let* ((mvc_d (,ctor ,@cargs))
-                 (mvc_cs0 (mvc.changeset/cs-for-create (quote ,(sym n)) mvc_d))
-                 ,@(car cthread))
-            ,(cdr cthread)))
-        (def ,(mksym n "-changeset-update") ((mvc_old ,tyname) (mvc_p mvc.core/PermittedParams))
-            -> (mvc.core/Changeset ,tyname)
-          (let* ((mvc_d (,ctor ,@uargs))
-                 (mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old) mvc_d))
-                 ,@(car uthread))
-            ,(cdr uthread))))))
-
-  ;; <n>-changeset-update-only: <n>-changeset-update restricted to the listed columns. Only listed update-permitted
-  ;; columns are read from mvc_p (every other column keeps mvc_old), and only their type checks and validators run.
-  (def- gen-changeset-only (name n cols)
-    (let ((oargs (map-update-only-args n cols 'mvc_p 'mvc_old 'mvc_cols))
-          (othread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil 'mvc_cols)))
-      `((def ,(mksym n "-changeset-update-only") ((mvc_old ,name) (mvc_p mvc.core/PermittedParams) (mvc_cols (list str)))
             -> (mvc.core/Changeset ,name)
-          (let* ((mvc_d (,(mksym "make-" n) ,@oargs))
-                 (mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old) mvc_d))
-                 ,@(car othread))
-            ,(cdr othread))))))
+          ,(emit-cs-body n 'create 0 `(,ctor ,@cargs) (check-steps n cols 'mvc_p 'create) nil))
+        (def ,(mksym n "-changeset-update") ((mvc_old ,name) (mvc_p mvc.core/PermittedParams))
+            -> (mvc.core/Changeset ,name)
+          ,(emit-cs-body n 'update `(,(mksym n "-row-ver") mvc_old) `(,ctor ,@uargs) (check-steps n cols 'mvc_p 'update) nil)))))
+
+  ;; <n>-changeset-update-only: <n>-changeset-update restricted to the listed columns.
+  (def- gen-changeset-only (name n cols)
+    `((def ,(mksym n "-changeset-update-only") ((mvc_old ,name) (mvc_p mvc.core/PermittedParams) (mvc_cols (list str)))
+          -> (mvc.core/Changeset ,name)
+        ,(emit-cs-body n 'update `(,(mksym n "-row-ver") mvc_old)
+           `(,(mksym "make-" n) ,@(map-update-only-args n cols 'mvc_p 'mvc_old 'mvc_cols))
+           (check-steps n cols 'mvc_p 'update) 'mvc_cols))))
 
   ;; Constructor arguments for update-only: a listed update-permitted column from p (falling back to old), else old.
   (def- map-update-only-args (n cols p old gate)
