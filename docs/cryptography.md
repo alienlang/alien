@@ -197,22 +197,38 @@ import result as res;
 
 /// Seal one message client -> server and open it on the server side.
 pub fn main() -> str {
-  match `cs/aead256-key`("0123456789abcdef0123456789abcdef") {
+  match cs::aead256_key("0123456789abcdef0123456789abcdef") {
     res::err(e) => e,
-    res::ok(key) => {
-      let tx: cs::aeadstream = `cs/aead-stream-new`(key, '`chacha20-poly1305`, 'client, "transcript");
-      let tx: cs::aeadstream = `cs/aead-stream-seal!`(tx, "hdr", "hello");
-      let rx: cs::aeadopenstream = `cs/aead-open-stream-new`(key, '`chacha20-poly1305`, 'server, "transcript");
-      match `cs/aead-stream-out`(tx) {
-        res::err(e) => e,
-        res::ok(ct) => let_par { rx: cs::aeadopenstream = `cs/aead-stream-open!`(rx, "hdr", ct) } {
-          match `cs/aead-open-stream-out`(rx) {
-            res::ok(pt) => pt,
-            res::err(e) => e,
-          }
-        },
-      }
-    },
+    res::ok(key) =>
+      {
+        let tx: cs::aeadstream =
+          cs::aead_stream_new(
+            key,
+            'chacha20_poly1305,
+            'client,
+            "transcript"
+          );
+        let tx: cs::aeadstream = `cs/aead-stream-seal!`(tx, "hdr", "hello");
+        let rx: cs::aeadopenstream =
+          cs::aead_open_stream_new(
+            key,
+            'chacha20_poly1305,
+            'server,
+            "transcript"
+          );
+        match cs::aead_stream_out(tx) {
+          res::err(e) => e,
+          res::ok(ct) =>
+            let_par {
+              rx: cs::aeadopenstream = `cs/aead-stream-open!`(rx, "hdr", ct)
+            } {
+              match cs::aead_open_stream_out(rx) {
+                res::ok(pt) => pt,
+                res::err(e) => e,
+              }
+            },
+        }
+      },
   }
 }
 ```
@@ -246,15 +262,24 @@ import result as res;
 
 /// Stateless at-rest encryption: a repeated nonce cannot leak the key stream.
 pub fn main() -> str {
-  match `cs/gcm-siv256-key`("0123456789abcdef0123456789abcdef") {
+  match cs::gcm_siv256_key("0123456789abcdef0123456789abcdef") {
     res::err(e) => e,
-    res::ok(key) => match `cs/aes256-gcm-siv-seal`(key, "fixed-nonce!", "file.txt", "attack at dawn") {
-      res::err(e) => e,
-      res::ok(ct) => match `cs/aes256-gcm-siv-open`(key, "fixed-nonce!", "file.txt", ct) {
-        res::ok(pt) => pt,
+    res::ok(key) =>
+      match
+        cs::aes256_gcm_siv_seal(
+          key,
+          "fixed-nonce!",
+          "file.txt",
+          "attack at dawn"
+        )
+      {
         res::err(e) => e,
+        res::ok(ct) =>
+          match cs::aes256_gcm_siv_open(key, "fixed-nonce!", "file.txt", ct) {
+            res::ok(pt) => pt,
+            res::err(e) => e,
+          },
       },
-    },
   }
 }
 ```

@@ -5,18 +5,26 @@
 
 /// Pure core module: declares zero effects, so the whole file compiles under --caps none.
 module ledger.core {
-  export { `apply-tax`, `net-budget` };
+  export { apply_tax, net_budget };
 
 
   /// Applies an integer percentage tax rate (e.g. 8 for 8%) purely without any I/O.
-  pub fn `apply-tax`(cents: i64, `rate-pct`: i64) -> i64 { cents + cents * `rate-pct` / 100 }
+  pub fn apply_tax(cents: i64, rate_pct: i64) -> i64 {
+    cents + cents * rate_pct / 100
+  }
 
 
   /// Computes remaining budget after taxed spend.
-  pub fn `net-budget`(`budget-cents`: i64, `spend-cents`: i64, `rate-pct`: i64) -> i64 { `budget-cents` - `apply-tax`(`spend-cents`, `rate-pct`) }
+  pub fn net_budget(
+    budget_cents: i64,
+    spend_cents: i64,
+    rate_pct: i64
+  ) -> i64 {
+    budget_cents - apply_tax(spend_cents, rate_pct)
+  }
 }
 
 import ledger.core as core;
 
 /// Pure entry point: compiles and runs under --caps none (zero filesystem, network, or stdout authority).
-pub fn main() -> i64 { `core/net-budget`(50000, 12000, 8) }
+pub fn main() -> i64 { core::net_budget(50000, 12000, 8) }

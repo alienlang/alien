@@ -30,7 +30,7 @@ newtype buf = !vec<i64>;
 
 /// Pure numeric weight trait implemented separately for UserId, its base i64, and Port.
 trait weight<a> {
-  fn `weight-of`(x: a) -> i64;
+  fn weight_of(x: a) -> i64;
 }
 
 sexp("(impl (Weight UserId)\n  ;; UserId weights stay in 10..1000009 while remaining distinct from the plain i64 impl.\n  (def weight-of ((x UserId)) -> i64\n    (let ((v (userid-val x)))\n      (if (and (>= v 0) (< v 1000000)) (+ v 10) 10))))")
@@ -40,51 +40,71 @@ sexp("(impl (Weight i64)\n  ;; Plain i64 values carry a 100-point base weight, c
 sexp("(impl (Weight Port)\n  ;; Port values contribute their validated port number directly.\n  (def weight-of ((x Port)) -> i64\n    (port-val x)))")
 
 /// Reads the validated numeric port out of a Port newtype, statically guaranteed in 1..65535.
-pub fn `port-number`(p: port) -> i64 {
+pub fn port_number(p: port) -> i64 {
   ensures(result >= 1 && result <= 65535);
-  `port-val`(p)
+  port_val(p)
 }
 
 /// Increments a port below 65535 while preserving the Port refinement contract.
-pub fn `bump-port`(p: port) -> port {
-  requires(`port-val`(p) < 65535);
-  `port-with-val`(p, `port-val`(p) + 1)
+pub fn bump_port(p: port) -> port {
+  requires(port_val(p) < 65535);
+  port_with_val(p, port_val(p) + 1)
 }
 
 /// Sums two closed-world (dyn Weight) values, verified against every packed Weight instance.
-pub fn `sum-dyn-weights`(a: dyn weight, b: dyn weight) -> (i64 where result >= 2 && result <= 2100000) { `weight-of`(a) + `weight-of`(b) }
+pub fn sum_dyn_weights(
+  a: dyn weight,
+  b: dyn weight
+) -> (i64 where result >= 2 && result <= 2100000) {
+  weight_of(a) + weight_of(b)
+}
 
 /// Reads the length of a borrowed &Buf through borrow projection without consuming ownership.
-fn `buf-len`(b: &buf) -> i64 { `vec-len`(`buf-val`(b)) }
+fn buf_len(b: &buf) -> i64 { vec_len(buf_val(b)) }
 
 /// Reads slot 0 of a borrowed &Buf safely without consuming the caller's unique handle.
-fn `buf-head`(b: &buf) -> i64 { `vec-get-or`(`buf-val`(b), 0, 0) }
+fn buf_head(b: &buf) -> i64 { vec_get_or(buf_val(b), 0, 0) }
 
 /// Updates slot 0 of an affine Buf in place via FBIP and returns the updated Buf handle.
-fn `buf-set-head`(b: buf, v: i64) -> buf {
-  if `vec-len`(`buf-val`(b)) > 0 { `make-buf`(`vec-set`(`buf-val`(b), 0, v)) } else { b }
+fn buf_set_head(b: buf, v: i64) -> buf {
+  if vec_len(buf_val(b)) > 0 {
+    make_buf(vec_set(buf_val(b), 0, v))
+  } else {
+    b
+  }
 }
 
 /// Borrows an affine Buf twice, updates slot 0 in place via FBIP, and sums len, old, and new heads.
-pub fn `buf-roundtrip`(b: buf, v: i64) -> i64 {
-  let n = `buf-len`(b);
-  let before = `buf-head`(b);
-  let b2 = `buf-set-head`(b, v);
-  let after = `buf-head`(b2);
-  if and(n >= 0, n <= 1000000, before >= -1000000, before <= 1000000, after >= -1000000, after <= 1000000) { n + (before + after) } else { 0 }
+pub fn buf_roundtrip(b: buf, v: i64) -> i64 {
+  let n = buf_len(b);
+  let before = buf_head(b);
+  let b2 = buf_set_head(b, v);
+  let after = buf_head(b2);
+  if and(
+      n >= 0,
+      n <= 1000000,
+      before >= -1000000,
+      before <= 1000000,
+      after >= -1000000,
+      after <= 1000000
+    ) {
+    n + (before + after)
+  } else {
+    0
+  }
 }
 
 /// Closed-world pack driver supplying concrete UserId and Port pack sites for sum-dyn-weights.
 sexp("(def pack-and-sum-dyn ((u UserId) (p Port)) -> int\n  (sum-dyn-weights (pack-dyn Weight u) (pack-dyn Weight p)))")
 
 /// Verifiable refined Port entry proving bump-port produces a valid port in 1..65535.
-pub fn `verify-port-demo`() -> i64 {
+pub fn verify_port_demo() -> i64 {
   ensures(result >= 1 && result <= 65535);
-  `port-number`(`bump-port`(`make-port`(8080)))
+  port_number(bump_port(make_port(8080)))
 }
 
 /// Affine Buf demo entry exercising &Buf borrow projection and post-borrow FBIP update (native-verified).
-pub fn `verify-buf-demo`() -> i64 { `buf-roundtrip`(`make-buf`([10, 20, 30]), 50) }
+pub fn verify_buf_demo() -> i64 { buf_roundtrip(make_buf([10, 20, 30]), 50) }
 
 /// END VERIFIABLE CORE
 
@@ -92,26 +112,47 @@ pub fn `verify-buf-demo`() -> i64 { `buf-roundtrip`(`make-buf`([10, 20, 30]), 50
 newtype meters = f64;
 
 /// Adds two distances using unboxed f64 parameters and return without allocating any wrapper.
-fn `add-meters`(a: meters, b: meters) -> meters { `make-meters`(`f64+`(`meters-val`(a), `meters-val`(b))) }
+fn add_meters(a: meters, b: meters) -> meters {
+  make_meters(`f64+`(meters_val(a), meters_val(b)))
+}
 
 /// Scales a distance by a constant factor while preserving the nominal Meters type.
-fn `scale-meters`(m: meters, k: f64) -> meters { `make-meters`(`f64*`(`meters-val`(m), k)) }
+fn scale_meters(m: meters, k: f64) -> meters {
+  make_meters(`f64*`(meters_val(m), k))
+}
 
 /// Computes the scaled distance in meters as an integer, shared by eval-demo and main.
-fn `demo-meters`() -> i64 {
-  `f64->int`(`meters-val`(`scale-meters`(`add-meters`(`make-meters`(1.5), `make-meters`(2.5)), 3.0)))
+fn demo_meters() -> i64 {
+  `f64->int`(
+    meters_val(
+      scale_meters(add_meters(make_meters(1.5), make_meters(2.5)), 3.0)
+    )
+  )
 }
 
 /// Runs the UserId, unboxed Meters, refined Port, and affine Buf subset (matches alien-eval identically).
-pub fn `eval-demo`() -> list<i64> {
-  let uid = `make-userid`(7);
-  let uid2 = `userid-with-val`(uid, 12);
-  list(`userid-val`(uid2), `demo-meters`(), `verify-port-demo`(), `verify-buf-demo`())
+pub fn eval_demo() -> list<i64> {
+  let uid = make_userid(7);
+  let uid2 = userid_with_val(uid, 12);
+  list(
+    userid_val(uid2),
+    demo_meters(),
+    verify_port_demo(),
+    verify_buf_demo()
+  )
 }
 
 /// Runs all nominal, unboxed f64, refined, coexisting trait/dyn, and affine/borrow newtype demos.
 pub fn main() -> list<int> {
-  let uid = `make-userid`(7);
-  let uid2 = `userid-with-val`(uid, 12);
-  list(`userid-val`(uid2), `demo-meters`(), `verify-port-demo`(), `weight-of`(uid), `weight-of`(7), `pack-and-sum-dyn`(uid, `make-port`(8081)), `verify-buf-demo`())
+  let uid = make_userid(7);
+  let uid2 = userid_with_val(uid, 12);
+  list(
+    userid_val(uid2),
+    demo_meters(),
+    verify_port_demo(),
+    weight_of(uid),
+    weight_of(7),
+    pack_and_sum_dyn(uid, make_port(8081)),
+    verify_buf_demo()
+  )
 }

@@ -282,13 +282,28 @@ System table IDs `1..9` are reserved (`1` `_mvc_migrations`, `2` `_mvc_seq`, `3`
 
 ```rust
 /// Render a CSRF-bound form with inline Changeset validation errors (safe for 200 and 422 re-renders).
-fn `render-post-form`(cs: core::changeset<post>, `title-val`: str, `body-val`: str, csrf: str) -> html::safehtml {
-  let b0 = `form/form-open`(`html/html-builder-new`(), "/posts", "POST", csrf);
-  let b1 = `form/form-text-input`(`form/form-label`(b0, "title", "Title"), "title", `title-val`);
-  let b2 = `form/form-field-errors`(b1, cs, "title");
-  let b3 = `form/form-textarea`(`form/form-label`(b2, "body", "Body"), "body", `body-val`);
-  let b4 = `form/form-field-errors`(b3, cs, "body");
-  `html/html-sb-finish`(`form/form-close`(`form/form-submit`(b4, "Publish")))
+fn render_post_form(
+  cs: core::changeset<post>,
+  title_val: str,
+  body_val: str,
+  csrf: str
+) -> html::safehtml {
+  let b0 = form::form_open(html::html_builder_new(), "/posts", "POST", csrf);
+  let b1 =
+    form::form_text_input(
+      form::form_label(b0, "title", "Title"),
+      "title",
+      title_val
+    );
+  let b2 = form::form_field_errors(b1, cs, "title");
+  let b3 =
+    form::form_textarea(
+      form::form_label(b2, "body", "Body"),
+      "body",
+      body_val
+    );
+  let b4 = form::form_field_errors(b3, cs, "body");
+  html::html_sb_finish(form::form_close(form::form_submit(b4, "Publish")))
 }
 ```
 

@@ -11,15 +11,23 @@
   (import surface.parse :as sp)
   (import surface.print_helpers :as ph)
 
-  ;; ---- Precedence & operator helpers ----
+  ;; ---- Precedence, width-budget & operator helpers ----
 
-  ;; Prints a 2-argument binary infix expression as a rope without allocating an intermediate info vector.
+  ;; Returns available single-line character budget at current indent (75 reserves room for prefixes/delimiters).
+  (def- col-budget ((indent i64)) -> i64
+    (let ((b (fx- 75 indent))) (if (fx< b 20) 20 b)))
+
+  ;; Prints a 2-argument binary infix expression as a rope, wrapping onto inner indent when exceeding 78 cols.
   (def- print-binop ((op str) (prec i64) (rprec i64) (args list) (indent i64) (min-prec i64)) -> (? any)
     (let* ((lprec (if (fx= prec 3) 4 prec))
+           (inner (ph/inc-indent indent))
            (l (print-expr (car args) indent lprec))
-           (r (print-expr (car (cdr args)) indent rprec)))
+           (r (print-expr (car (cdr args)) inner rprec)))
       (if (and l r)
-        (maybe-paren (ph/rope-cat4 l " " op (ph/rope-cat2 " " r)) prec min-prec)
+        (let ((flat (ph/rope-cat4 l " " op (ph/rope-cat2 " " r))))
+          (if (not (ph/rope-fits-p flat (col-budget indent)))
+            (maybe-paren (ph/rope-cat4 l " " op (ph/rope-cat3 "\n" (ph/print-spaces inner) r)) prec min-prec)
+            (maybe-paren flat prec min-prec)))
         nil)))
 
   ;; Wraps rope r in parentheses when prec < min-prec without copying strings.
@@ -118,24 +126,63 @@
       (sub orig-src (sx/snode-start node) (sx/snode-end node))
       (sx/node-to-raw-aln node)))
 
-  ;; ---- Expression printer (O(output) rope-based) ----
+  ;; ---- Expression printer (O(output) rope-based with 78-col wrapping) ----
 
-  ;; Prints a list of expressions at min-prec 0 joined by ", " as a rope (returns "" for empty, nil on error; zero double-reverse).
-  (def- print-expr-list ((xs list) (indent i64) (acc list)) -> (? any)
+  ;; Prints a list of expressions at min-prec 0 into a reversed list of ropes (zero double-reverse).
+  (def- print-expr-rev-list ((xs list) (indent i64) (acc list)) -> (? list)
     (if (null xs)
-      (ph/rope-join-rev-list acc ", ")
+      acc
       (let ((s (print-expr (car xs) indent 0)))
-        (if s (print-expr-list (cdr xs) indent (cons s acc)) nil))))
+        (if s (print-expr-rev-list (cdr xs) indent (cons s acc)) nil))))
+
+  ;; Formats a delimited comma-separated list (call args or vector elements), wrapping at 78 cols when needed.
+  (def- format-delim-list ((open-pfx any) (close-sfx str) (rxs list) (indent i64) (inner i64)) -> any
+    (if (null rxs)
+      (ph/rope-cat2 open-pfx close-sfx)
+      (let ((flat (ph/rope-cat3 open-pfx (ph/rope-join-rev-list rxs ", ") close-sfx)))
+        (if (ph/rope-fits-p flat (col-budget indent))
+          flat
+          (ph/rope-cat4 open-pfx "\n"
+                        (ph/rope-join-ind-rev rxs (ph/print-spaces inner) ",")
+                        (cat "\n" (ph/print-spaces indent) close-sfx))))))
+
+  ;; Formats a non-empty reversed list of map literal pairs as single-line #{ k: v } or 78-col multi-line.
+  (def- format-map-lit ((rps list) (indent i64) (inner i64)) -> any
+    (let ((flat (ph/rope-cat3 "#{ " (ph/rope-join-rev-list rps ", ") " }")))
+      (if (ph/rope-fits-p flat (col-budget indent))
+        flat
+        (ph/rope-cat3 "#{\n" (ph/rope-join-ind-rev rps (ph/print-spaces inner) ",")
+                      (cat "\n" (ph/print-spaces indent) "}")))))
 
   ;; Prints a predicate expression as a flat str (callback for refinement types in ph/print-type-with).
   (def- print-pred-expr ((node any)) -> (? str)
     (let ((r (print-expr node 0 0)))
       (if r (ph/rope-to-str r) nil)))
 
-  ;; Prints map literal pairs ':k v ... with distinct quoted keyword keys as ropes, returning nil otherwise.
+  ;; O(k) key-only pre-check verifying map args have even length and distinct valid quoted :keyword keys (prevents double-printing on call fallback).
+  (def- map-pairs-keys-ok-p ((xs list) (seen any)) -> bool
+    (cond
+      ((null xs) t)
+      ((null (cdr xs)) nil)
+      (t
+       (let ((knode (car xs)))
+         (if (not (ph/is-quote-node-p knode))
+           nil
+           (let ((kin (ph/quote-node-inner knode)))
+             (if (and (eq (sx/snode-tag kin) 'sym)
+                      (fx> (len (sx/snode-val kin)) 1)
+                      (fx= (char-code-at (sx/snode-val kin) 0) 58))
+               (let* ((korig (sx/snode-val kin))
+                      (kstr (ph/print-kw korig)))
+                 (if (or (null kstr) (get seen korig))
+                   nil
+                   (map-pairs-keys-ok-p (cdr (cdr xs)) (put seen korig t))))
+               nil)))))))
+
+  ;; Prints map literal pairs ':k v ... with distinct quoted keyword keys into a reversed list of ropes, or nil.
   (def- print-map-pairs ((xs list) (indent i64) (seen any) (acc list)) -> (? list)
     (cond
-      ((null xs) (reverse acc))
+      ((null xs) acc)
       ((null (cdr xs)) nil)
       (t
        (let ((knode (car xs))
@@ -151,14 +198,26 @@
                       (kfold korig))
                  (if (or (null kstr) (get seen kfold))
                    nil
-                   (let ((vs (print-expr vnode indent 0)))
+                   (let* ((v-ind (ph/inc-indent indent))
+                          (vs (print-expr vnode v-ind 0)))
                      (if vs
-                       (print-map-pairs (cdr (cdr xs)) indent (put seen kfold t)
-                                        (cons (ph/rope-cat3 kstr ": " vs) acc))
+                       (let* ((flat (ph/rope-cat3 kstr ": " vs))
+                              (entry (if (ph/rope-fits-p flat (fx- 77 indent))
+                                       flat
+                                       (ph/rope-cat4 kstr ":\n" (ph/print-spaces v-ind) vs))))
+                         (print-map-pairs (cdr (cdr xs)) indent (put seen kfold t) (cons entry acc)))
                        nil))))
                nil)))))))
 
-  ;; Prints a single binding (x e) or ((x T) e) as a rope ("let x = e;" or "x = e").
+  ;; Formats a binding `pfx rhs sfx`, breaking after `=` onto inner indent when single-line exceeds 78 cols.
+  (def- format-binding-rhs ((pfx str) (rhs any) (sfx str) (indent i64)) -> any
+    (let ((flat (ph/rope-cat3 pfx rhs sfx)))
+      (if (ph/rope-fits-p flat (fx- 78 indent))
+        flat
+        (let ((inner-ind (ph/print-spaces (ph/inc-indent indent))))
+          (ph/rope-cat4 (sub pfx 0 (fx- (len pfx) 1)) "\n" (ph/rope-cat2 inner-ind rhs) sfx)))))
+
+  ;; Prints a single binding (x e) or ((x T) e) as a rope ("let x = e;" or "x = e"), wrapping at 78 cols.
   (def- print-binding ((b any) (indent i64) (is-let bool)) -> (? any)
     (if (not (eq (sx/snode-tag b) 'list))
       nil
@@ -166,14 +225,14 @@
         (if (not (and (pairp vs) (pairp (cdr vs)) (null (cdr (cdr vs)))))
           nil
           (let ((lhs (car vs))
-                (rhs (print-expr (car (cdr vs)) indent 0)))
+                (rhs (print-expr (car (cdr vs)) (ph/inc-indent indent) 0)))
             (cond
               ((null rhs) nil)
               ((eq (sx/snode-tag lhs) 'sym)
                (let ((nm (ph/print-ident-no-qual (sx/snode-val lhs))))
                  (if is-let
-                   (ph/rope-cat4 "let " nm " = " (ph/rope-cat2 rhs ";"))
-                   (ph/rope-cat3 nm " = " rhs))))
+                   (format-binding-rhs (cat "let " nm " = ") rhs ";" indent)
+                   (format-binding-rhs (cat nm " = ") rhs "" indent))))
               ((eq (sx/snode-tag lhs) 'list)
                (let ((lvs (sx/snode-val lhs)))
                  (if (and (pairp lvs) (pairp (cdr lvs)) (null (cdr (cdr lvs)))
@@ -182,8 +241,8 @@
                          (ts (ph/print-type-with (car (cdr lvs)) nil nil print-pred-expr)))
                      (if ts
                        (if is-let
-                         (ph/rope-cat4 "let " (cat nm ": " ts " = ") rhs ";")
-                         (ph/rope-cat2 (cat nm ": " ts " = ") rhs))
+                         (format-binding-rhs (cat "let " nm ": " ts " = ") rhs ";" indent)
+                         (format-binding-rhs (cat nm ": " ts " = ") rhs "" indent))
                        nil))
                    nil)))
               (t nil)))))))
@@ -236,8 +295,8 @@
           (let ((line (ph/rope-cat3 (ph/print-spaces indent) s (if is-last "" ";"))))
             (print-body-stmts (cdr xs) indent (cons line acc)))))))
 
-  ;; Prints a braced body-list { s1; s2; tail } as a rope, splicing a single top-level let* or bind cleanly.
-  (def- print-braced-body ((body list) (indent i64) (allow-splice bool)) -> (? any)
+  ;; Prints a braced body-list { s1; s2; tail } as a rope, inlining single exprs only within inline-budget.
+  (def- print-braced-body-fit ((body list) (indent i64) (allow-splice bool) (inline-budget i64)) -> (? any)
     (let ((inner (ph/inc-indent indent))
           (ind (ph/print-spaces indent)))
       (cond
@@ -253,7 +312,7 @@
         ((null (cdr body))
          (let ((s (print-expr (car body) inner 0)))
            (if s
-             (if (ph/rope-short-single-line-p s 64)
+             (if (ph/rope-fits-p s (fx- inline-budget 4))
                (ph/rope-cat3 "{ " s " }")
                (ph/rope-cat4 "{\n" (ph/print-spaces inner) s (cat "\n" ind "}")))
              nil)))
@@ -262,6 +321,37 @@
            (if lines
              (ph/rope-cat3 "{\n" (ph/rope-join-rev-list lines "\n") (cat "\n" ind "}"))
              nil))))))
+
+  ;; Prints a braced body-list { s1; s2; tail } as a rope using the default 78-col budget at indent.
+  (def- print-braced-body ((body list) (indent i64) (allow-splice bool)) -> (? any)
+    (print-braced-body-fit body indent allow-splice (col-budget indent)))
+
+  ;; Prints a single-slot branch once into #('sl inner-rope) or #('ml braced-rope) to avoid double printing on wrap.
+  (def- print-slot-branch ((node any) (indent i64)) -> (? any)
+    (cond
+      ((and (eq (sx/snode-tag node) 'list) (pairp (sx/snode-val node))
+            (ph/sym-folded-eq-p (car (sx/snode-val node)) "let*"))
+       (let ((b (print-let-star-block (cdr (sx/snode-val node)) indent)))
+         (if b (vec 'ml b) nil)))
+      ((and (eq (sx/snode-tag node) 'list) (pairp (sx/snode-val node))
+            (ph/sym-folded-eq-p (car (sx/snode-val node)) "bind"))
+       (let ((b (print-bind-block (cdr (sx/snode-val node)) indent)))
+         (if b (vec 'ml b) nil)))
+      (t
+       (let ((s (print-expr node (ph/inc-indent indent) 0)))
+         (cond
+           ((null s) nil)
+           ((ph/rope-fits-p s (col-budget indent)) (vec 'sl s))
+           (t
+            (vec 'ml (ph/rope-cat4 "{\n" (ph/print-spaces (ph/inc-indent indent)) s
+                                   (cat "\n" (ph/print-spaces indent) "}")))))))))
+
+  ;; Materializes a print-slot-branch result as a multi-line braced rope.
+  (def- branch-as-ml ((br any) (indent i64)) -> any
+    (if (eq (at br 0) 'ml)
+      (at br 1)
+      (ph/rope-cat4 "{\n" (ph/print-spaces (ph/inc-indent indent)) (at br 1)
+                    (cat "\n" (ph/print-spaces indent) "}"))))
 
   ;; Prints (let* (binds...) body...) as a rope "{ let ...; body... }".
   (def- print-let-star-block ((args list) (indent i64)) -> (? any)
@@ -295,21 +385,34 @@
         (if (not (eq (sx/snode-tag vnode) 'list))
           nil
           (let ((vs (print-bind-vars (sx/snode-val vnode) nil))
-                (es (print-expr enode inner 0))
+                (es (print-expr enode (ph/inc-indent inner) 0))
                 (slines (print-body-stmts body inner nil)))
             (if (and vs (pairp vs) es slines)
-              (ph/rope-cat4 (cat "{\n" (ph/print-spaces inner) "let (" (ph/join-strs vs ", ") ") = ")
-                            es ";\n"
-                            (ph/rope-cat2 (ph/rope-join-rev-list slines "\n")
-                                          (cat "\n" (ph/print-spaces indent) "}")))
+              (let ((bline (format-binding-rhs (cat "let (" (ph/join-strs vs ", ") ") = ") es ";" inner)))
+                (ph/rope-cat4 (cat "{\n" (ph/print-spaces inner)) bline "\n"
+                              (ph/rope-cat2 (ph/rope-join-rev-list slines "\n")
+                                            (cat "\n" (ph/print-spaces indent) "}"))))
               nil))))))
 
-  ;; Prints an arm body (single expression or braced body-list) as a rope for cond/case/match.
-  (def- print-arm-body ((body list) (indent i64)) -> (? any)
+  ;; Formats a cond/case/match arm `ind lhs => body,` wrapping after `=>` when single-line exceeds 78 cols.
+  (def- format-clause-arm ((lhs any) (body list) (indent i64)) -> (? any)
     (cond
       ((null body) nil)
-      ((null (cdr body)) (print-expr (car body) indent 0))
-      (t (print-braced-body body indent t))))
+      ((null (cdr body))
+       (let ((inner (ph/inc-indent indent))
+             (ind (ph/print-spaces indent)))
+         (let ((b (print-expr (car body) inner 0)))
+           (if (null b)
+             nil
+             (let ((flat (ph/rope-cat4 ind lhs " => " (ph/rope-cat2 b ","))))
+               (if (ph/rope-fits-p flat 78)
+                 flat
+                 (ph/rope-cat4 ind lhs " =>\n" (ph/rope-cat3 (ph/print-spaces inner) b ","))))))))
+      (t
+       (let ((b (print-braced-body-fit body indent t 0)))
+         (if b
+           (ph/rope-cat4 (ph/print-spaces indent) lhs " => " (ph/rope-cat2 b ","))
+           nil)))))
 
   ;; Prints cond clauses as reversed ropes (NEVER emitting '_ =>'; rejecting 1-element test-only clauses).
   (def- print-cond-clauses ((cs list) (indent i64) (acc list)) -> (? list)
@@ -327,13 +430,30 @@
                              ((ph/sym-folded-eq-p test "else") "else")
                              ((ph/sym-folded-eq-p test "otherwise") "otherwise")
                              (t (print-expr test indent 0))))
-                     (bstr (print-arm-body (cdr vs) indent)))
-                (if (and tstr bstr)
-                  (print-cond-clauses (cdr cs) indent
-                                      (cons (ph/rope-cat4 (ph/print-spaces indent) tstr " => "
-                                                          (ph/rope-cat2 bstr ","))
-                                            acc))
+                     (arm (if tstr (format-clause-arm tstr (cdr vs) indent) nil)))
+                (if arm
+                  (print-cond-clauses (cdr cs) indent (cons arm acc))
                   nil))))))))
+
+  ;; Prints a case key list node wrapped across lines at <= 78 cols when needed (reserving 7 cols for ` => {`).
+  (def- format-case-key ((knode any) (indent i64)) -> (? str)
+    (let ((kstr (cond
+                  ((ph/sym-folded-eq-p knode "else") "else")
+                  ((ph/sym-folded-eq-p knode "t") nil)
+                  (t (ph/print-case-key knode)))))
+      (if (or (null kstr) (fx<= (fx+ indent (fx+ (len kstr) 7)) 78) (not (eq (sx/snode-tag knode) 'list)))
+        kstr
+        (let* ((inner (ph/inc-indent indent))
+               (ind (ph/print-spaces indent))
+               (ks (print-case-key-items (sx/snode-val knode) nil)))
+          (if ks (cat "(\n" (ph/wrap-name-lines ks (ph/print-spaces inner) 78) "\n" ind ")") kstr)))))
+
+  ;; Prints case datum list items into a list of strings (allowing t/else/true/false/nil inside list keys), returning nil on failure.
+  (def- print-case-key-items ((xs list) (acc (list str))) -> (? (list str))
+    (if (null xs)
+      (reverse acc)
+      (let ((s (ph/print-case-key-item (car xs))))
+        (if s (print-case-key-items (cdr xs) (cons s acc)) nil))))
 
   ;; Prints case clauses as reversed ropes (falling back on '(t d)'; preserving 'else => d' and '(get)' vs 'get').
   (def- print-case-clauses ((cs list) (indent i64) (acc list)) -> (? list)
@@ -345,17 +465,10 @@
           (let ((vs (sx/snode-val cl)))
             (if (not (and (pairp vs) (pairp (cdr vs))))
               nil
-              (let* ((knode (car vs))
-                     (kstr (cond
-                             ((ph/sym-folded-eq-p knode "else") "else")
-                             ((ph/sym-folded-eq-p knode "t") nil)
-                             (t (ph/print-case-key knode))))
-                     (bstr (print-arm-body (cdr vs) indent)))
-                (if (and kstr bstr)
-                  (print-case-clauses (cdr cs) indent
-                                      (cons (ph/rope-cat3 (cat (ph/print-spaces indent) kstr " => ")
-                                                          bstr ",")
-                                            acc))
+              (let* ((kstr (format-case-key (car vs) indent))
+                     (arm (if kstr (format-clause-arm kstr (cdr vs) indent) nil)))
+                (if arm
+                  (print-case-clauses (cdr cs) indent (cons arm acc))
                   nil))))))))
 
   ;; Prints match clauses as reversed ropes (preserving 'else => body' vs '_ => body').
@@ -375,15 +488,19 @@
                              (ph/print-pattern pnode)))
                      (has-when (and (pairp rest) (ph/sym-folded-eq-p (car rest) ":when")
                                     (pairp (cdr rest)) (pairp (cdr (cdr rest)))))
-                     (gstr (if has-when (print-expr (car (cdr rest)) indent 0) ""))
-                     (bstr (print-arm-body (if has-when (cdr (cdr rest)) rest) indent)))
-                (if (and pstr gstr bstr)
-                  (let ((guard-part (if has-when (ph/rope-cat2 " if " gstr) "")))
-                    (print-match-clauses (cdr cs) indent
-                                         (cons (ph/rope-cat4 (cat (ph/print-spaces indent) pstr)
-                                                             guard-part " => "
-                                                             (ph/rope-cat2 bstr ","))
-                                               acc)))
+                     (g-ind (ph/inc-indent indent))
+                     (gstr (if has-when (print-expr (car (cdr rest)) g-ind 0) ""))
+                     (lhs (cond
+                            ((or (null pstr) (null gstr)) nil)
+                            ((not has-when) pstr)
+                            (t
+                             (let ((gflat (ph/rope-cat3 pstr " if " gstr)))
+                               (if (ph/rope-fits-p gflat (fx- 74 indent))
+                                 gflat
+                                 (ph/rope-cat4 pstr "\n" (ph/print-spaces g-ind) (ph/rope-cat2 "if " gstr)))))))
+                     (arm (if lhs (format-clause-arm lhs (if has-when (cdr (cdr rest)) rest) indent) nil)))
+                (if arm
+                  (print-match-clauses (cdr cs) indent (cons arm acc))
                   nil))))))))
 
   ;; Prints lambda parameters joined by ", " (returns "" for 0 params, nil on error).
@@ -436,7 +553,7 @@
                    (let ((bstr (print-braced-body rest indent t)))
                      (if bstr (maybe-paren (ph/rope-cat3 hdr " " bstr) 0 min-prec) nil)))))))))))
 
-  ;; Prints let_par / par_let blocks as a rope.
+  ;; Prints let_par / par_let blocks as a rope, putting multi-binding blocks one binding per line at <= 78 cols.
   (def- print-par-let-expr ((kw str) (args list) (indent i64) (min-prec i64)) -> (? any)
     (if (not (and (pairp args) (pairp (cdr args))))
       nil
@@ -447,17 +564,71 @@
                       (t 'bad))))
         (if (eq blist 'bad)
           nil
-          (let ((bs (print-par-binds blist indent nil))
-                (body (print-braced-body (cdr args) indent t)))
-            (if (and (or (null blist) bs) body)
-              (maybe-paren
-                (if (null bs)
-                  (ph/rope-cat3 kw " {} " body)
-                  (ph/rope-cat4 kw " { " (ph/rope-join-rev-list bs ", ") (ph/rope-cat2 " } " body)))
-                0 min-prec)
-              nil))))))
+          (let* ((inner (ph/inc-indent indent))
+                 (ind (ph/print-spaces indent))
+                 (bs (print-par-binds blist inner nil)))
+            (if (and (pairp blist) (null bs))
+              nil
+              (let* ((is-single (and (pairp bs) (null (cdr bs))))
+                     (flat-h (cond
+                               ((null bs) (cat kw " {}"))
+                               (is-single (ph/rope-cat3 kw " { " (ph/rope-cat2 (car bs) " }")))
+                               (t nil)))
+                     (use-flat-h (and flat-h (ph/rope-fits-p flat-h (col-budget indent))))
+                     (hdr (if use-flat-h
+                            flat-h
+                            (ph/rope-cat4 kw " {\n" (ph/rope-join-ind-rev bs (ph/print-spaces inner) ",")
+                                          (cat "\n" ind "}")))))
+                (if (and use-flat-h (null (cdr (cdr args))))
+                  (let ((br (print-slot-branch (car (cdr args)) indent)))
+                    (cond
+                      ((null br) nil)
+                      ((eq (at br 0) 'sl)
+                       (let ((cand (ph/rope-cat4 hdr " { " (at br 1) " }")))
+                         (if (ph/rope-fits-p cand (col-budget indent))
+                           (maybe-paren cand 0 min-prec)
+                           (maybe-paren (ph/rope-cat3 hdr " " (branch-as-ml br indent)) 0 min-prec))))
+                      (t
+                       (maybe-paren (ph/rope-cat3 hdr " " (branch-as-ml br indent)) 0 min-prec))))
+                  (let ((body-ml (print-braced-body-fit (cdr args) indent t 0)))
+                    (if body-ml (maybe-paren (ph/rope-cat3 hdr " " body-ml) 0 min-prec) nil))))))))))
 
-  ;; Prints if-some, when-some, if-match, and when-match forms as ropes.
+  ;; Formats a 1-branch or 2-branch conditional `pfx { t } [else { e }]` within 78 cols without double-printing.
+  (def- format-cond-branches ((pfx any) (tnode any) (enode any) (has-else bool) (indent i64) (min-prec i64)) -> (? any)
+    (let ((tbr (print-slot-branch tnode indent))
+          (ebr (if has-else (print-slot-branch enode indent) nil)))
+      (cond
+        ((or (null tbr) (and has-else (null ebr))) nil)
+        ((and (eq (at tbr 0) 'sl) (or (not has-else) (eq (at ebr 0) 'sl)))
+         (let ((cand (if has-else
+                       (ph/rope-cat4 pfx " { " (at tbr 1) (ph/rope-cat3 " } else { " (at ebr 1) " }"))
+                       (ph/rope-cat4 pfx " { " (at tbr 1) " }"))))
+           (if (ph/rope-fits-p cand (col-budget indent))
+             (maybe-paren cand 0 min-prec)
+             (let ((tml (branch-as-ml tbr indent)))
+               (maybe-paren
+                 (if has-else (ph/rope-cat4 pfx " " tml (ph/rope-cat2 " else " (branch-as-ml ebr indent)))
+                              (ph/rope-cat3 pfx " " tml))
+                 0 min-prec)))))
+        (t
+         (let ((tml (branch-as-ml tbr indent)))
+           (maybe-paren
+             (if has-else (ph/rope-cat4 pfx " " tml (ph/rope-cat2 " else " (branch-as-ml ebr indent)))
+                          (ph/rope-cat3 pfx " " tml))
+             0 min-prec))))))
+
+  ;; Formats a conditional binder header `kw lhs = e`, wrapping after `=` (and after `kw` if needed) at <= 78 cols.
+  (def- format-cond-hdr ((kw str) (lhs str) (e any) (indent i64)) -> any
+    (let* ((head (cat kw " " lhs " ="))
+           (pflat (ph/rope-cat3 head " " e)))
+      (if (ph/rope-fits-p pflat (fx- 76 indent))
+        pflat
+        (let ((inner-ind (ph/print-spaces (ph/inc-indent indent))))
+          (if (fx<= (fx+ indent (len head)) 78)
+            (ph/rope-cat3 (cat head "\n") inner-ind e)
+            (ph/rope-cat4 (cat kw "\n" inner-ind lhs " =\n") inner-ind e ""))))))
+
+  ;; Prints if-some, when-some, if-match, and when-match forms as ropes with 78-col header & branch wrapping.
   (def- print-some-match-expr ((h str) (args list) (nargs i64) (indent i64) (min-prec i64)) -> (? any)
     (cond
       ((equal h "if-some")
@@ -465,14 +636,11 @@
          (let ((bvs (sx/snode-val (car args))))
            (if (and (pairp bvs) (pairp (cdr bvs)) (null (cdr (cdr bvs)))
                     (eq (sx/snode-tag (car bvs)) 'sym))
-             (let ((x (ph/print-ident-no-qual (sx/snode-val (car bvs))))
-                   (e (print-expr (car (cdr bvs)) indent 0))
-                   (t1 (print-braced-body (list (car (cdr args))) indent t))
-                   (e1 (print-braced-body (list (car (cdr (cdr args)))) indent t)))
-               (if (and e t1 e1)
-                 (maybe-paren
-                   (ph/rope-cat4 (cat "if_some " x " = ") e " " (ph/rope-cat3 t1 " else " e1))
-                   0 min-prec)
+             (let* ((x (ph/print-ident-no-qual (sx/snode-val (car bvs))))
+                    (e (print-expr (car (cdr bvs)) (ph/inc-indent indent) 0)))
+               (if e
+                 (format-cond-branches (format-cond-hdr "if_some" x e indent)
+                                       (car (cdr args)) (car (cdr (cdr args))) t indent min-prec)
                  nil))
              nil))
          nil))
@@ -482,32 +650,29 @@
            (if (and (pairp bvs) (pairp (cdr bvs)) (null (cdr (cdr bvs)))
                     (eq (sx/snode-tag (car bvs)) 'sym))
              (let ((x (ph/print-ident-no-qual (sx/snode-val (car bvs))))
-                   (e (print-expr (car (cdr bvs)) indent 0))
-                   (b (print-braced-body (cdr args) indent t)))
+                   (e (print-expr (car (cdr bvs)) (ph/inc-indent indent) 0))
+                   (b (print-braced-body-fit (cdr args) indent t 0)))
                (if (and e b)
-                 (maybe-paren (ph/rope-cat4 (cat "when_some " x " = ") e " " b) 0 min-prec)
+                 (maybe-paren (ph/rope-cat3 (format-cond-hdr "when_some" x e indent) " " b) 0 min-prec)
                  nil))
              nil))
          nil))
       ((equal h "if-match")
        (if (fx= nargs 4)
          (let ((p (ph/print-pattern (car args)))
-               (e (print-expr (car (cdr args)) indent 0))
-               (t1 (print-braced-body (list (car (cdr (cdr args)))) indent t))
-               (e1 (print-braced-body (list (car (cdr (cdr (cdr args))))) indent t)))
-           (if (and p e t1 e1)
-             (maybe-paren
-               (ph/rope-cat4 (cat "if_match " p " = ") e " " (ph/rope-cat3 t1 " else " e1))
-               0 min-prec)
+               (e (print-expr (car (cdr args)) (ph/inc-indent indent) 0)))
+           (if (and p e)
+             (format-cond-branches (format-cond-hdr "if_match" p e indent)
+                                   (car (cdr (cdr args))) (car (cdr (cdr (cdr args)))) t indent min-prec)
              nil))
          nil))
       ((equal h "when-match")
        (if (fx>= nargs 3)
          (let ((p (ph/print-pattern (car args)))
-               (e (print-expr (car (cdr args)) indent 0))
-               (b (print-braced-body (cdr (cdr args)) indent t)))
+               (e (print-expr (car (cdr args)) (ph/inc-indent indent) 0))
+               (b (print-braced-body-fit (cdr (cdr args)) indent t 0)))
            (if (and p e b)
-             (maybe-paren (ph/rope-cat4 (cat "when_match " p " = ") e " " b) 0 min-prec)
+             (maybe-paren (ph/rope-cat3 (format-cond-hdr "when_match" p e indent) " " b) 0 min-prec)
              nil))
          nil))
       (t nil)))
@@ -533,16 +698,11 @@
         ((equal h "if")
          (cond
            ((fx= nargs 2)
-            (let ((c (print-expr (car args) indent 0))
-                  (t1 (print-braced-body (list (car (cdr args))) indent t)))
-              (if (and c t1) (maybe-paren (ph/rope-cat4 "if " c " " t1) 0 min-prec) nil)))
+            (let ((c (print-expr (car args) (ph/inc-indent indent) 0)))
+              (if c (format-cond-branches (ph/rope-cat2 "if " c) (car (cdr args)) nil nil indent min-prec) nil)))
            ((fx= nargs 3)
-            (let ((c (print-expr (car args) indent 0))
-                  (t1 (print-braced-body (list (car (cdr args))) indent t))
-                  (e1 (print-braced-body (list (car (cdr (cdr args)))) indent t)))
-              (if (and c t1 e1)
-                (maybe-paren (ph/rope-cat4 "if " c " " (ph/rope-cat3 t1 " else " e1)) 0 min-prec)
-                nil)))
+            (let ((c (print-expr (car args) (ph/inc-indent indent) 0)))
+              (if c (format-cond-branches (ph/rope-cat2 "if " c) (car (cdr args)) (car (cdr (cdr args))) t indent min-prec) nil)))
            (t nil)))
         ((equal h "cond")
          (let ((cs (print-cond-clauses args inner nil)))
@@ -552,22 +712,24 @@
         ((equal h "case")
          (if (fx< nargs 2)
            nil
-           (let ((sc (print-expr (car args) indent 0))
+           (let ((sc (print-expr (car args) inner 0))
                  (cs (print-case-clauses (cdr args) inner nil)))
              (if (and sc cs)
-               (maybe-paren
-                 (ph/rope-cat4 "case " sc " {\n" (ph/rope-cat2 (ph/rope-join-rev-list cs "\n") (cat "\n" ind "}")))
-                 0 min-prec)
+               (let ((hdr (if (ph/rope-fits-p sc (fx- 71 indent))
+                            (ph/rope-cat3 "case " sc " {\n")
+                            (ph/rope-cat4 "case\n" (ph/print-spaces inner) sc (cat "\n" ind "{\n")))))
+                 (maybe-paren (ph/rope-cat3 hdr (ph/rope-join-rev-list cs "\n") (cat "\n" ind "}")) 0 min-prec))
                nil))))
         ((equal h "match")
          (if (fx< nargs 2)
            nil
-           (let ((sc (print-expr (car args) indent 0))
+           (let ((sc (print-expr (car args) inner 0))
                  (cs (print-match-clauses (cdr args) inner nil)))
              (if (and sc cs)
-               (maybe-paren
-                 (ph/rope-cat4 "match " sc " {\n" (ph/rope-cat2 (ph/rope-join-rev-list cs "\n") (cat "\n" ind "}")))
-                 0 min-prec)
+               (let ((hdr (if (ph/rope-fits-p sc (fx- 70 indent))
+                            (ph/rope-cat3 "match " sc " {\n")
+                            (ph/rope-cat4 "match\n" (ph/print-spaces inner) sc (cat "\n" ind "{\n")))))
+                 (maybe-paren (ph/rope-cat3 hdr (ph/rope-join-rev-list cs "\n") (cat "\n" ind "}")) 0 min-prec))
                nil))))
         ((equal h "lambda")
          (print-lambda-expr args indent min-prec))
@@ -583,10 +745,13 @@
              (if b (maybe-paren (ph/rope-cat2 "catch_return " b) 0 min-prec) nil))))
         (t (print-some-match-expr h args nargs indent min-prec)))))
 
-  ;; Prints an ordinary function call `orig(args...)` as a rope.
+  ;; Prints an ordinary function call `orig(args...)` as a rope with 78-col multi-line wrapping.
   (def- print-call-expr ((orig str) (args list) (indent i64)) -> (? any)
-    (let ((as (print-expr-list args indent nil)))
-      (if as (ph/rope-cat4 (ph/print-ident orig) "(" as ")") nil)))
+    (let* ((inner (ph/inc-indent indent))
+           (rxs (print-expr-rev-list args inner nil)))
+      (if (and (pairp args) (null rxs))
+        nil
+        (format-delim-list (cat (ph/print-ident orig) "(") ")" rxs indent inner))))
 
   ;; Prints a list-shaped expression SNode as a rope using O(1) first-byte dispatch (0 `len` on ordinary calls).
   (def- print-list-expr ((vs list) (indent i64) (min-prec i64)) -> (? any)
@@ -596,11 +761,16 @@
              (args (cdr vs)))
         (if (not (eq (sx/snode-tag hd) 'sym))
           (if (eq (sx/snode-tag hd) 'list)
-            (let ((fs (print-expr hd indent 11))
-                  (as (print-expr-list args indent nil)))
-              (if (and fs as) (ph/rope-cat4 fs "(" as ")") nil))
+            (let* ((inner (ph/inc-indent indent))
+                   (fs (print-expr hd indent 11))
+                   (rxs (print-expr-rev-list args inner nil)))
+              (if (and fs (or (null args) rxs))
+                (format-delim-list (ph/rope-cat2 fs "(") ")" rxs indent inner)
+                nil))
             nil)
-          (let* ((orig (sx/snode-val hd)) (h orig) (hn (string-length h)))
+          (let* ((orig (sx/snode-val hd))
+                 (h orig)
+                 (hn (string-length h)))
             (if (fx= hn 0)
               (print-call-expr orig args indent)
               (let ((is1 (and (pairp args) (null (cdr args))))
@@ -626,6 +796,8 @@
                      ((and (fx= hn 1) is2) (print-binop "<" 3 4 args indent min-prec))
                      ((and (fx= hn 2) is2 (fx= (byte h 1) 61)) (print-binop "<=" 3 4 args indent min-prec))
                      (t (print-call-expr orig args indent))))
+                  ((61)
+                   (if (and (fx= hn 1) is2) (print-binop "===" 3 4 args indent min-prec) (print-call-expr orig args indent)))
                   ((62)
                    (cond
                      ((and (fx= hn 1) is2) (print-binop ">" 3 4 args indent min-prec))
@@ -677,16 +849,19 @@
                      ((equal h "labels") nil)
                      (t (print-call-expr orig args indent))))
                   ((109)
-                   (cond
-                     ((equal h "map")
-                      (if (null args)
-                        "#{}"
-                        (let ((ps (print-map-pairs args indent (make-map) nil)))
-                          (if ps (ph/rope-cat3 "#{ " (ph/rope-join ps ", ") " }") (print-call-expr orig args indent)))))
-                     ((and is2 (equal h "mod")) (print-binop "%" 9 10 args indent min-prec))
-                     ((equal h "match") (print-control-expr h args (len args) indent min-prec))
-                     ((or (equal h "module") (equal h "mv-let") (equal h "macrolet")) nil)
-                     (t (print-call-expr orig args indent))))
+                    (cond
+                      ((equal h "map")
+                       (cond
+                         ((null args) "#{}")
+                         ((map-pairs-keys-ok-p args (make-map))
+                          (let* ((inner (ph/inc-indent indent))
+                                 (ps (print-map-pairs args inner (make-map) nil)))
+                            (if ps (format-map-lit ps indent inner) nil)))
+                         (t (print-call-expr orig args indent))))
+                      ((and is2 (equal h "mod")) (print-binop "%" 9 10 args indent min-prec))
+                      ((equal h "match") (print-control-expr h args (len args) indent min-prec))
+                      ((or (equal h "module") (equal h "mv-let") (equal h "macrolet")) nil)
+                      (t (print-call-expr orig args indent))))
                   ((110)
                    (cond
                      ((and is1 (equal h "not"))
@@ -694,11 +869,11 @@
                         (if (and (eq (sx/snode-tag sub) 'list)
                                  (let ((svs (sx/snode-val sub)))
                                    (and (pairp svs) (pairp (cdr svs)) (pairp (cdr (cdr svs))) (null (cdr (cdr (cdr svs))))
-                                        (ph/sym-folded-eq-p (car svs) "equal"))))
+                                        (or (ph/sym-folded-eq-p (car svs) "equal")
+                                            (ph/sym-folded-eq-p (car svs) "=")))))
                           (let* ((svs (sx/snode-val sub))
-                                 (l (print-expr (car (cdr svs)) indent 4))
-                                 (r (print-expr (car (cdr (cdr svs))) indent 4)))
-                            (if (and l r) (maybe-paren (ph/rope-cat3 l " != " r) 3 min-prec) nil))
+                                 (op (if (ph/sym-folded-eq-p (car svs) "equal") "!=" "!==")))
+                            (print-binop op 3 4 (cdr svs) indent min-prec))
                           (let ((s (print-expr sub indent 10)))
                             (if s (maybe-paren (ph/rope-cat2 "!" s) 10 min-prec) nil)))))
                      ((equal h "newtype") nil)
@@ -716,7 +891,9 @@
                      (t (print-call-expr orig args indent))))
                   ((118)
                    (if (equal h "vec")
-                     (let ((as (print-expr-list args indent nil))) (if as (ph/rope-cat3 "[" as "]") nil))
+                     (let* ((inner (ph/inc-indent indent))
+                            (rxs (print-expr-rev-list args inner nil)))
+                       (if (and (pairp args) (null rxs)) nil (format-delim-list "[" "]" rxs indent inner)))
                      (print-call-expr orig args indent)))
                   ((119)
                    (cond
@@ -766,12 +943,19 @@
                (t nil))))))
       (t nil)))
 
+  ;; Prints a list of parameters into a (list str), returning nil on error.
+  (def- print-param-list ((ps list) (acc (list str))) -> (? (list str))
+    (if (null ps)
+      (reverse acc)
+      (let ((s (print-param (car ps))))
+        (if s (print-param-list (cdr ps) (cons s acc)) nil))))
+
   ;; Prints a list of parameters separated by ", " (returns "" for empty, nil on error).
   (def- print-params ((ps list) (acc (list str))) -> (? str)
-    (if (null ps)
-      (ph/join-strs (reverse acc) ", ")
-      (let ((s (print-param (car ps))))
-        (if s (print-params (cdr ps) (cons s acc)) nil))))
+    (if (and (null ps) (null acc))
+      ""
+      (let ((xs (print-param-list ps acc)))
+        (if xs (ph/join-strs xs ", ") nil))))
 
   ;; Prints a :where trait bound item such as (Show a) or (= (Elem c) i64).
   (def- print-where-bound ((b any)) -> (? str)
@@ -806,11 +990,11 @@
            (split-generic-items (cdr xs) (cons (ph/print-ident-no-qual sv) tps)))))
       (t nil)))
 
-  ;; Prints a function header name (sym or generic list), returning #(name-str tparams-str where-str) or nil.
+  ;; Prints a function header name (sym or generic list), returning #(name-str tparams-str where-str where-list) or nil.
   (def- print-fn-name ((hd any)) -> (? any)
     (cond
       ((eq (sx/snode-tag hd) 'sym)
-       (vec (ph/print-ident-no-qual (sx/snode-val hd)) "" ""))
+       (vec (ph/print-ident-no-qual (sx/snode-val hd)) "" "" nil))
       ((eq (sx/snode-tag hd) 'list)
        (let ((vs (sx/snode-val hd)))
          (if (and (pairp vs) (eq (sx/snode-tag (car vs)) 'sym))
@@ -820,17 +1004,18 @@
                      (wbs (at g 1)))
                  (vec (ph/print-ident-no-qual (sx/snode-val (car vs)))
                       (if (pairp tps) (cat "<" (ph/join-strs tps ", ") ">") "")
-                      (if (pairp wbs) (cat " where " (ph/join-strs wbs ", ")) "")))
+                      (if (pairp wbs) (cat " where " (ph/join-strs wbs ", ")) "")
+                      wbs))
                nil))
            nil)))
       (t nil)))
 
   ;; Extracts optional '[Effects]' after return type, returning #(ret-str eff-str body) or nil.
-  (def- parse-fn-eff-tail ((ret-str str) (after-ret list)) -> (? any)
+  (def- parse-fn-eff-tail ((ret-str str) (after-ret list) (allow-empty bool)) -> (? any)
     (if (null after-ret)
       (vec ret-str "" nil)
       (let* ((cand (car after-ret))
-             (eff (if (and (pairp (cdr after-ret))
+             (eff (if (and (or allow-empty (pairp (cdr after-ret)))
                            (or (and (eq (sx/snode-tag cand) 'sym)
                                     (fx> (len (sx/snode-val cand)) 1)
                                     (fx= (char-code-at (sx/snode-val cand) 0) 33))
@@ -847,15 +1032,60 @@
           (t (vec ret-str (cat " " eff) (cdr after-ret)))))))
 
   ;; Extracts optional '-> Ret' and '[Effects]' from a function tail, returning #(ret-str eff-str body) or nil.
-  (def- parse-fn-sig-tail ((rest list)) -> (? any)
+  (def- parse-fn-sig-tail-ext ((rest list) (allow-empty bool)) -> (? any)
     (if (and (pairp rest) (ph/sym-folded-eq-p (car rest) "->") (pairp (cdr rest)))
       (let ((rstr (ph/print-type-with (car (cdr rest)) nil t print-pred-expr)))
         (if (null rstr)
           nil
-          (parse-fn-eff-tail (cat " -> " rstr) (cdr (cdr rest)))))
-      (parse-fn-eff-tail "" rest)))
+          (parse-fn-eff-tail (cat " -> " rstr) (cdr (cdr rest)) allow-empty)))
+      (parse-fn-eff-tail "" rest allow-empty)))
 
-  ;; Prints a def / def- function declaration (or impl method when in-impl is true) as a rope.
+  ;; Extracts optional '-> Ret' and '[Effects]' for a def/def- function body (requires trailing body after effects).
+  (def- parse-fn-sig-tail ((rest list)) -> (? any)
+    (parse-fn-sig-tail-ext rest nil))
+
+  ;; Formats a function declaration header wrapping parameters, return tail, and/or where bounds at <= 78 cols (incl. " {").
+  (def- format-fn-header ((kw str) (nh any) (ps (list str)) (ret str) (eff str) (indent i64)) -> str
+    (let* ((pfx (cat kw (at nh 0) (at nh 1)))
+           (wstr (at nh 2))
+           (wbs (at nh 3))
+           (has-w (fx> (len wstr) 0))
+           (has-ret (fx> (len ret) 0))
+           (pflat (ph/join-strs ps ", "))
+           (pre (cat pfx "(" pflat ")" ret eff))
+           (full (cat pre wstr))
+           (ind (ph/print-spaces indent))
+           (inner (ph/inc-indent indent))
+           (inner-ind (ph/print-spaces inner))
+           (w-one (if has-w (cat "\n" inner-ind (sub wstr 1 (len wstr))) ""))
+           (wline (if (and has-w (pairp wbs) (pairp (cdr wbs))
+                           (fx> (fx+ inner (fx+ (fx- (len wstr) 1) 2)) 78))
+                    (let ((w-in (ph/print-spaces (ph/inc-indent inner))))
+                      (cat "\n" inner-ind "where\n" w-in (ph/join-strs wbs (cat ",\n" w-in))))
+                    w-one))
+           (ret-eff (cat ret eff))
+           (ret-line (if has-ret (cat "\n" inner-ind (sub ret 1 (len ret)) eff) eff)))
+      (cond
+        ((fx<= (fx+ indent (fx+ (len full) 2)) 78) full)
+        ((and has-w (fx<= (fx+ indent (fx+ (len pre) 2)) 78)) (cat pre wline))
+        ((pairp ps)
+         (let* ((pclose (cat pfx "(\n" inner-ind (ph/join-strs ps (cat ",\n" inner-ind)) "\n" ind ")"))
+                (tail-w (fx+ indent (fx+ 3 (fx+ (len ret-eff) (len wstr)))))
+                (ret-w (fx+ indent (fx+ 3 (len ret-eff)))))
+           (cond
+             ((fx<= tail-w 78) (cat pclose ret-eff wstr))
+             ((and has-w (fx<= ret-w 78)) (cat pclose ret-eff wline))
+             (has-ret (cat pclose ret-line wline))
+             (t (cat pclose eff wline)))))
+        (has-ret (cat pfx "()" ret-line wline))
+        (has-w (cat pre wline))
+        (t full))))
+
+  ;; Returns byte length of the final line in multi-line string s (caller guarantees s contains at least one LF).
+  (def- ml-last-line-len ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) 10)) (fx- n (fx+ i 1)) (ml-last-line-len s (fx- i 1) n)))
+
+  ;; Prints a def / def- function declaration (or impl method when in-impl is true) as a rope with 78-col wrapping.
   (def- print-def-form ((is-pub bool) (args list) (indent i64) (in-impl bool)) -> (? any)
     (if (or (and in-impl (not is-pub)) (not (and (pairp args) (pairp (cdr args)))))
       nil
@@ -867,38 +1097,48 @@
                       (t 'bad))))
         (if (or (null nh) (eq plist 'bad))
           nil
-          (let ((pstr (print-params plist nil))
+          (let ((pstrs (print-param-list plist nil))
                 (sig (parse-fn-sig-tail (cdr (cdr args)))))
-            (if (and pstr sig (pairp (at sig 2)))
-              (let ((bstr (print-braced-body (at sig 2) indent t))
-                    (kw (if (or in-impl (not is-pub)) "fn " "pub fn ")))
-                (if bstr
-                  (ph/rope-cat2 (cat kw (at nh 0) (at nh 1) "(" pstr ")"
-                                     (at sig 0) (at sig 1) (at nh 2) " ")
-                                bstr)
-                  nil))
+            (if (and (or (null plist) pstrs) sig (pairp (at sig 2)))
+              (let* ((kw (if (or in-impl (not is-pub)) "fn " "pub fn "))
+                     (hdr (format-fn-header kw nh pstrs (at sig 0) (at sig 1) indent))
+                     (hdr-ml (fx>= (bytes-find-byte hdr 0 10) 0))
+                     (body-budget (if hdr-ml 0 (fx- 78 (fx+ indent (fx+ (len hdr) 1)))))
+                     (bstr (print-braced-body-fit (at sig 2) indent t body-budget)))
+                (cond
+                  ((null bstr) nil)
+                  ((and hdr-ml (fx> (ml-last-line-len hdr (fx- (len hdr) 1) (len hdr)) 76))
+                   (ph/rope-cat4 hdr "\n" (ph/print-spaces indent) bstr))
+                  (t (ph/rope-cat3 hdr " " bstr))))
               nil))))))
 
-  ;; Prints a data/enum variant: bare sym EmptyData vs (None) -> None() vs (Some (v a)).
-  (def- print-enum-variant ((v any)) -> (? str)
+  ;; Prints a data/enum variant at indent, wrapping variant payload fields at <= 78 cols when needed.
+  (def- print-enum-variant ((v any) (indent i64)) -> (? str)
     (cond
       ((eq (sx/snode-tag v) 'sym) (ph/print-ident-no-qual (sx/snode-val v)))
       ((eq (sx/snode-tag v) 'list)
        (let ((vs (sx/snode-val v)))
          (if (and (pairp vs) (eq (sx/snode-tag (car vs)) 'sym))
-           (let ((fs (print-params (cdr vs) nil)))
-             (if fs
-               (cat (ph/print-ident-no-qual (sx/snode-val (car vs))) "(" fs ")")
+           (let ((fs (print-param-list (cdr vs) nil)))
+             (if (or (null (cdr vs)) fs)
+               (let* ((nm (ph/print-ident-no-qual (sx/snode-val (car vs))))
+                      (flat (cat nm "(" (ph/join-strs fs ", ") ")")))
+                 (if (or (null fs) (fx<= (fx+ indent (fx+ (len flat) 1)) 78))
+                   flat
+                   (let* ((ind (ph/print-spaces indent))
+                          (inner-ind (ph/print-spaces (ph/inc-indent indent)))
+                          (open-p (if (fx<= (fx+ indent (fx+ (len nm) 1)) 78) "(" (cat "\n" inner-ind "("))))
+                     (cat nm open-p "\n" inner-ind (ph/join-strs fs (cat ",\n" inner-ind)) "\n" ind ")"))))
                nil))
            nil)))
       (t nil)))
 
-  ;; Prints a list of enum variants joined by ", " (returns "" for empty, nil on error).
-  (def- print-enum-variants ((vs list) (acc (list str))) -> (? str)
+  ;; Prints a list of enum variants into a (list str) at variant-indent, returning nil on error.
+  (def- print-enum-variant-list ((vs list) (indent i64) (acc (list str))) -> (? (list str))
     (if (null vs)
-      (ph/join-strs (reverse acc) ", ")
-      (let ((s (print-enum-variant (car vs))))
-        (if s (print-enum-variants (cdr vs) (cons s acc)) nil))))
+      (reverse acc)
+      (let ((s (print-enum-variant (car vs) indent)))
+        (if s (print-enum-variant-list (cdr vs) indent (cons s acc)) nil))))
 
   ;; Prints a trait item: abstract method signature (name (params) -> Ret [Eff]) or (:type Name).
   (def- print-trait-method ((m any) (indent i64)) -> (? str)
@@ -920,11 +1160,11 @@
                            (t 'bad))))
              (if (eq plist 'bad)
                nil
-               (let ((pstr (print-params plist nil))
-                     (sig (parse-fn-sig-tail (cdr (cdr vs)))))
-                 (if (and pstr sig (null (at sig 2)))
-                   (cat (ph/print-spaces indent) "fn " nm "(" pstr ")"
-                        (at sig 0) (at sig 1) ";")
+               (let ((pstrs (print-param-list plist nil))
+                     (sig (parse-fn-sig-tail-ext (cdr (cdr vs)) t)))
+                 (if (and (or (null plist) pstrs) sig (null (at sig 2)))
+                   (cat (ph/print-spaces indent)
+                        (format-fn-header "fn " (vec nm "" "" nil) pstrs (at sig 0) (at sig 1) indent) ";")
                    nil)))))))))
 
   ;; Prints a list of supertrait spec nodes as comma-separated trait refs, or nil if non-canonical.
@@ -1019,8 +1259,8 @@
                           (cat "\n" (ph/print-spaces indent) "}")))
           nil))))
 
-  ;; Prints an import form: (import mod), (import mod :as a), or (import mod :only (a b)).
-  (def- print-import-form ((args list)) -> (? str)
+  ;; Prints an import form: (import mod), (import mod :as a), or (import mod :only (a b)) wrapping at 78 cols.
+  (def- print-import-form ((args list) (indent i64)) -> (? str)
     (if (or (null args) (not (eq (sx/snode-tag (car args)) 'sym)))
       nil
       (let ((mname (ph/print-mod-path (sx/snode-val (car args))))
@@ -1033,7 +1273,14 @@
           ((and (fx= (len rest) 2) (ph/sym-folded-eq-p (car rest) ":only")
                 (eq (sx/snode-tag (car (cdr rest))) 'list))
            (let ((ns (print-sym-list (sx/snode-val (car (cdr rest))) nil)))
-             (if ns (cat "import " mname " { " (ph/join-strs ns ", ") " };") nil)))
+             (if ns
+               (let ((flat (cat "import " mname " { " (ph/join-strs ns ", ") " };")))
+                 (if (fx<= (fx+ indent (len flat)) 78)
+                   flat
+                   (cat "import " mname " {\n"
+                        (ph/wrap-name-lines ns (ph/print-spaces (ph/inc-indent indent)) 78)
+                        "\n" (ph/print-spaces indent) "};")))
+               nil)))
           (t nil)))))
 
   ;; Prints a list of plain/backtick symbol names (used by export and import :only).
@@ -1115,19 +1362,32 @@
                (if (null args)
                  nil
                  (let ((nh (print-fn-name (car args)))
-                       (fs (print-params (cdr args) nil)))
-                   (if (and nh (equal (at nh 2) "") fs)
-                     (cat "struct " (at nh 0) (at nh 1)
-                          (if (fx= (len fs) 0) " {}" (cat " { " fs " }")))
+                       (fs (print-param-list (cdr args) nil)))
+                   (if (and nh (equal (at nh 2) "") (or (null (cdr args)) fs))
+                     (if (null fs)
+                       (cat "struct " (at nh 0) (at nh 1) " {}")
+                       (let ((flat (cat "struct " (at nh 0) (at nh 1) " { " (ph/join-strs fs ", ") " }")))
+                         (if (fx<= (fx+ indent (len flat)) 78)
+                           flat
+                           (let ((inner-ind (ph/print-spaces inner)))
+                             (cat "struct " (at nh 0) (at nh 1) " {\n" inner-ind
+                                  (ph/join-strs fs (cat ",\n" inner-ind)) "\n" ind "}")))))
                      nil))))
               ((equal h "data")
                (if (null args)
                  nil
                  (let ((nh (print-fn-name (car args)))
-                       (evs (print-enum-variants (cdr args) nil)))
-                   (if (and nh (equal (at nh 2) "") evs)
-                     (cat "enum " (at nh 0) (at nh 1)
-                          (if (fx= (len evs) 0) " {}" (cat " { " evs " }")))
+                       (evs (print-enum-variant-list (cdr args) inner nil)))
+                   (if (and nh (equal (at nh 2) "") (or (null (cdr args)) evs))
+                     (if (null evs)
+                       (cat "enum " (at nh 0) (at nh 1) " {}")
+                       (let* ((flat-s (ph/join-strs evs ", "))
+                              (flat (cat "enum " (at nh 0) (at nh 1) " { " flat-s " }")))
+                         (if (and (fx< (bytes-find-byte flat-s 0 10) 0) (fx<= (fx+ indent (len flat)) 78))
+                           flat
+                           (let ((inner-ind (ph/print-spaces inner)))
+                             (cat "enum " (at nh 0) (at nh 1) " {\n" inner-ind
+                                  (ph/join-strs evs (cat ",\n" inner-ind)) "\n" ind "}")))))
                      nil))))
               ((or (equal h "newtype") (equal h "type"))
                (if (fx= (len args) 2)
@@ -1159,11 +1419,14 @@
                                    (cat "\n" ind "}"))
                      nil))
                  nil))
-              ((equal h "import") (print-import-form args))
+              ((equal h "import") (print-import-form args indent))
               ((equal h "export")
                (let ((ns (print-sym-list args nil)))
                  (if (and ns (is-bare-sym-ok-p "export_ok"))
-                   (cat "export { " (ph/join-strs ns ", ") " };")
+                   (let ((flat (cat "export { " (ph/join-strs ns ", ") " };")))
+                     (if (fx<= (fx+ indent (len flat)) 78)
+                       flat
+                       (cat "export {\n" (ph/wrap-name-lines ns (ph/print-spaces inner) 78) "\n" ind "};")))
                    nil)))
               ((equal h "extern-c") (print-ffi-form t args))
               ((equal h "export-c") (print-ffi-form nil args))

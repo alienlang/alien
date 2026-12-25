@@ -302,14 +302,14 @@ For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_ND
 
 ```rust
 /// Import a C function from libc / libm / host code (callers require !ffi)
-extern "C" "hypot" fn `c-hypot`(x: f64, y: f64) -> f64;
+extern "C" "hypot" fn c_hypot(x: f64, y: f64) -> f64;
 
-extern "C" "strlen" fn `c-strlen`(s: `c-str`) -> i64;
+extern "C" "strlen" fn c_strlen(s: c_str) -> i64;
 
 /// Export a pure or effectful Alien function with a C-ABI trampoline
-pub fn `my-compute`(a: i64, b: f64) -> f64 { `int->f64`(a) * 2.0 + b }
+pub fn my_compute(a: i64, b: f64) -> f64 { `int->f64`(a) * 2.0 + b }
 
-export "C" "exact_compute" `my-compute`(a: i64, b: f64) -> f64;
+export "C" "exact_compute" my_compute(a: i64, b: f64) -> f64;
 ```
 
 </details>
@@ -987,13 +987,13 @@ Save the Alien library as `calc.aln`:
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `add-scaled`(a: i64, b: f64) -> f64 { `int->f64`(a) * 10.0 + b }
+pub fn add_scaled(a: i64, b: f64) -> f64 { `int->f64`(a) * 10.0 + b }
 
-pub fn `greet-len`(s: str) -> i64 { len(s) }
+pub fn greet_len(s: str) -> i64 { len(s) }
 
-export "C" "calc_add_scaled" `add-scaled`(a: i64, b: f64) -> f64;
+export "C" "calc_add_scaled" add_scaled(a: i64, b: f64) -> f64;
 
-export "C" "calc_greet_len" `greet-len`(s: `c-str`) -> i64;
+export "C" "calc_greet_len" greet_len(s: c_str) -> i64;
 ```
 
 </details>

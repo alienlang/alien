@@ -95,15 +95,53 @@
          (f8 (chk (not (sx/ast-exact-eq d1 d3)) "620-deep differing leaf fails" f7)))
     f8))
 
-;; Test `lx/tokenize` and `lx/is-keyword-p` basic contracts.
+;; Returns t iff token list xs contains a token of kind k.
+(def- has-tok-kind-p ((xs list) (k sym)) -> bool
+  (cond ((null xs) nil) ((eq (lx/tok-kind (car xs)) k) t) (t (has-tok-kind-p (cdr xs) k))))
+
+;; Returns the list of token kind symbols for every token in xs.
+(def- tok-kinds ((xs list)) -> (list sym)
+  (if (null xs) nil (cons (lx/tok-kind (car xs)) (tok-kinds (cdr xs)))))
+
+;; Test `lx/tokenize`, `lx/is-keyword-p`, bijective snake_case helpers, and `===`/`!==` lexing.
 (def- test-lex-smoke ((fails i64)) -> i64 !io
   (let* ((f1 (chk (and (lx/is-keyword-p "fn") (lx/is-keyword-p "match") (lx/is-keyword-p "loop")
                        (lx/is-keyword-p "sexp") (lx/is-keyword-p "where") (lx/is-keyword-p "record"))
                   "reserved keywords recognized" fails))
          (f2 (chk (and (not (lx/is-keyword-p "foo")) (not (lx/is-keyword-p "main")) (not (lx/is-keyword-p "t")))
                   "non-keywords rejected" f1))
-         (toks (lx/tokenize "pub fn add(x: i64, y: i64) -> i64 { x + y }")))
-    (chk (eq (at toks 0) 'ok) "lx/tokenize accepts valid .alh source" f2)))
+         (f3 (chk (and (lx/is-strict-snake-p "make_state") (lx/is-strict-snake-p "i64_vec")
+                       (lx/is-strict-snake-p "a_1") (lx/is-strict-snake-p "MY_VAL")
+                       (not (lx/is-strict-snake-p "_")) (not (lx/is-strict-snake-p "_foo"))
+                       (not (lx/is-strict-snake-p "foo_")) (not (lx/is-strict-snake-p "a__b"))
+                       (not (lx/is-strict-snake-p "1_2")) (not (lx/is-strict-snake-p "foo"))
+                       (not (lx/is-strict-snake-p "a_b-c"))
+                       (lx/is-strict-kebab-p "make-state") (lx/is-strict-kebab-p "i64-vec")
+                       (not (lx/is-strict-kebab-p "-foo")) (not (lx/is-strict-kebab-p "foo-"))
+                       (not (lx/is-strict-kebab-p "a--b")) (not (lx/is-strict-kebab-p "foo_bar"))
+                       (equal (lx/snake->kebab "make_state") "make-state")
+                       (equal (lx/kebab->snake "make-state") "make_state")
+                       (equal (lx/snake->kebab "_unused") "_unused")
+                       (equal (lx/snake->kebab "a__b") "a__b")
+                       (equal (lx/snake->kebab "foo_") "foo_")
+                       (equal (lx/snake->kebab "_") "_"))
+                  "bijective snake_case <-> kebab-case classifiers and edge cases" f2))
+         (toks (lx/tokenize "pub fn add(x: i64, y: i64) -> i64 { x === y && x !== 0 }"))
+         (tlist (if (eq (at toks 0) 'ok) (at (at toks 1) 1) nil))
+         (has-eq3 (has-tok-kind-p tlist 'eq-eq-eq))
+         (has-neq3 (has-tok-kind-p tlist 'bang-eq-eq))
+         (f4 (chk (and (eq (at toks 0) 'ok) has-eq3 has-neq3)
+                  "lx/tokenize accepts valid .alh source with === and !==" f3))
+         (tk-adj1 (lx/tokenize "1===-2"))
+         (tk-adj2 (lx/tokenize "1!==!f()"))
+         (tk-adj3 (lx/tokenize "1!===2"))
+         (ks1 (if (eq (at tk-adj1 0) 'ok) (tok-kinds (at (at tk-adj1 1) 1)) nil))
+         (ks2 (if (eq (at tk-adj2 0) 'ok) (tok-kinds (at (at tk-adj2 1) 1)) nil))
+         (ks3 (if (eq (at tk-adj3 0) 'ok) (tok-kinds (at (at tk-adj3 1) 1)) nil)))
+    (chk (and (equal ks1 (list 'int 'eq-eq-eq 'minus 'int 'eof))
+              (equal ks2 (list 'int 'bang-eq-eq 'bang 'ident 'lparen 'rparen 'eof))
+              (equal ks3 (list 'int 'bang-eq-eq 'eq 'int 'eof)))
+         "lx/tokenize maximal-munch boundary tokens for 1===-2, 1!==!f(), and 1!===2" f4)))
 
 ;; Entrypoint returning 0 iff all sexpr/lex oracle checks pass.
 (def main () -> i64 (!io !fs-ro !try)

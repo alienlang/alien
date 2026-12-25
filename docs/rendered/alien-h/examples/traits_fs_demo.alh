@@ -8,7 +8,9 @@
 //! Run: build/alien --strict-types --caps fs-ro --file examples/traits_fs_demo.aln --run main
 
 /// Key-value source whose lookups perform effect !e, bound by each impl.
-sexp("(trait (Store s !e)\n  (store-get ((x s) (k str)) -> (? str) !e))")
+trait store<s, !e> {
+  fn store_get(x: s, k: str) -> ?str !e;
+}
 
 /// Pure in-memory store.
 struct memstore { m: map<str, str> }
@@ -20,18 +22,28 @@ sexp("(impl (Store MemStore)\n  ;; Plain map lookup, so this instance binds !e t
 
 /// Drops one trailing newline, so a one-line file reads as its bare value.
 fn chomp(s: str) -> str {
-  if `fx>`(len(s), 0) && `fx=`(byte(s, `fx-`(len(s), 1)), 10) { sub(s, 0, `fx-`(len(s), 1)) } else { s }
+  if `fx>`(len(s), 0) && `fx=`(byte(s, `fx-`(len(s), 1)), 10) {
+    sub(s, 0, `fx-`(len(s), 1))
+  } else {
+    s
+  }
 }
 
 sexp("(impl (Store FileStore !fs-ro)\n  ;; Reads dir/k when it exists (nil otherwise), so this instance binds !e to !fs-ro.\n  (def store-get ((x FileStore) (k str)) -> (? str) !fs-ro\n    (let ((path (cat (FileStore-dir x) \"/\" k)))\n      (if (sys-stat path) (chomp (read-file path)) nil))))")
 
 /// Effect-polymorphic lookup with a default: pure for MemStore, !fs-ro for FileStore.
-pub fn `fetch-or`<a, !e>(st: a, k: str, d: str) -> str !e where store<a, !e> { let_par { v = `store-get`(st, k) } { if v { v } else { d } } }
+pub fn fetch_or<a, !e>(st: a, k: str, d: str) -> str !e where store<a, !e> {
+  let_par { v = store_get(st, k) } { if v { v } else { d } }
+}
 
 /// First store in a (dyn (Store !fs-ro)) chain holding k, or d; each call is charged !fs-ro.
-fn `dyn-fetch`(xs: list<dyn store<!fs-ro>>, k: str, d: str) -> str !fs-ro {
-  if null(xs) { d } else {
-    let_par { v = `store-get`(car(xs), k) } { if v { v } else { `dyn-fetch`(cdr(xs), k, d) } }
+fn dyn_fetch(xs: list<dyn store<!fs-ro>>, k: str, d: str) -> str !fs-ro {
+  if null(xs) {
+    d
+  } else {
+    let_par { v = store_get(car(xs), k) } {
+      if v { v } else { dyn_fetch(cdr(xs), k, d) }
+    }
   }
 }
 

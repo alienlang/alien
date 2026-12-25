@@ -43,15 +43,15 @@
       ((null ys) xs)
       (t (rev-append (reverse xs) ys))))
 
-  ;; Parses a dotted module path ident(.ident)* returning #(path l0 c0 l1 c1 ps1).
+  ;; Parses a dotted module path ident(.ident)* returning #(path l0 c0 l1 c1 ps1) without snake->kebab mangling.
   (def- parse-mod-path ((ps any)) -> any
-    (p-let* ((:try r0 (pt/parse-ident-text ps)))
+    (p-let* ((:try r0 (pt/parse-mod-seg ps)))
       (parse-mod-path-tail (at r0 8) (list (at r0 0)) (at r0 2) (at r0 3) (at r0 4) (at r0 5))))
 
   ;; Consumes trailing '.ident' segments of a dotted module path in O(N) via a single string-join.
   (def- parse-mod-path-tail ((ps any) (segs (list str)) (l0 i64) (c0 i64) (l1 i64) (c1 i64)) -> any
     (if (eq (pt/ps-kind ps) 'dot)
-      (p-let* ((:try r1 (pt/parse-ident-text (pt/ps-next ps))))
+      (p-let* ((:try r1 (pt/parse-mod-seg (pt/ps-next ps))))
         (parse-mod-path-tail (at r1 8) (cons (at r1 0) segs) l0 c0 (at r1 4) (at r1 5)))
       (vec (string-join (reverse segs) ".") l0 c0 l1 c1 ps)))
 
@@ -129,7 +129,7 @@
              (:try rt (parse-trait-ref ps env))
              (lhs (at rt 0))
              (ps1 (at rt 1)))
-      (if (eq (pt/ps-kind ps1) 'eq-eq)
+      (if (or (eq (pt/ps-kind ps1) 'eq-eq) (eq (pt/ps-kind ps1) 'eq-eq-eq))
         (p-let* ((:try rhs (pt/parse-type (pt/ps-next ps1) (pe/make-expr-cb env) nil))
                  (ps2 (at rhs 2))
                  (eq-pn (pl/p-list (list (pl/p-atom "=" l0 c0 l0 (fx+ c0 1) "" "" nil nil)

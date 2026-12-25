@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- [Alien-H (`.alh`)](language-guide.md) now maps hyphenated identifiers bijectively to bare `snake_case` (breaking change for unbackticked literal-underscore `.alh` identifiers; use backticks for literal underscores), uses `::` for module qualification (`nn::swiglu_fwd`), adds `===`/`!==` numeric equality infix operators alongside `==`/`!=` (`equal`) and `eq(...)`, and formats idiomatic constructs against a 78-column soft line-width target (see [Design Section 6.5](designs/compiler/alien-surface-syntax-design.md#65-pretty-printer-formatting--78-column-soft-wrapping-libsurfaceprintaln) for wrapping behavior and soft-target boundaries).
 - Added [AlienTouch](touch.md) tests for Android role lengths, UIKit role IDs and mixed Clang Wasm witnesses.
 - The [KV-cache decode benchmark](../bench/ml/xform/README.md) now has a pure Alien driver instead of a shell script.
   It checks all settings before any GPU work, finds its own checkout and replaces each log atomically.

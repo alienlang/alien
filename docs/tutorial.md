@@ -75,7 +75,7 @@ build/alien --strict-types --file examples/tutorial/01_hello_ledger.aln --run xa
 //! Render: build/alien-render --lang py examples/tutorial/01_hello_ledger.aln
 
 /// Formats an integer amount in cents as a readable dollar string (e.g. 1250 -> "$12.50").
-pub fn `format-cents`(cents: i64) -> str {
+pub fn format_cents(cents: i64) -> str {
   let dollars = cents / 100;
   let rem = cents % 100;
   let pad = if rem < 10 { "0" } else { "" };
@@ -83,12 +83,12 @@ pub fn `format-cents`(cents: i64) -> str {
 }
 
 /// Pure helper computing the total of three expense amounts in cents.
-pub fn `total-three`(a: i64, b: i64, c: i64) -> i64 { a + (b + c) }
+pub fn total_three(a: i64, b: i64, c: i64) -> i64 { a + (b + c) }
 
 /// Script and native CLI entry point printing our first formatted ledger total.
-pub fn `xa-cli-main`() -> i64 !io {
-  let_par { total = `total-three`(1250, 480, 2305) } {
-    print(cat("Ledger total: ", `format-cents`(total)));
+pub fn xa_cli_main() -> i64 !io {
+  let_par { total = total_three(1250, 480, 2305) } {
+    print(cat("Ledger total: ", format_cents(total)));
     0
   }
 }
@@ -246,7 +246,7 @@ enum category { food(), travel(), tools(), other(label: str) }
 struct expense { cat: category, cents: i64, note: str }
 
 /// Maps a Category variant to a display label via exhaustive pattern matching.
-pub fn `category-name`(c: category) -> str {
+pub fn category_name(c: category) -> str {
   match c {
     food() => "food",
     travel() => "travel",
@@ -256,9 +256,9 @@ pub fn `category-name`(c: category) -> str {
 }
 
 /// Computes reimbursable cents: Travel and Tools at 100%, Food capped at $25, Other at 0.
-pub fn `reimbursable-cents`(e: expense) -> i64 {
-  let_par { amt = `expense-cents`(e) } {
-    match `expense-cat`(e) {
+pub fn reimbursable_cents(e: expense) -> i64 {
+  let_par { amt = expense_cents(e) } {
+    match expense_cat(e) {
       travel() => amt,
       tools() => amt,
       food() if amt > 2500 => 2500,
@@ -269,21 +269,34 @@ pub fn `reimbursable-cents`(e: expense) -> i64 {
 }
 
 /// Pure tail-recursive sum of reimbursable cents across a list of expenses.
-pub fn `sum-reimbursable`(items: list<expense>, acc: i64) -> i64 {
-  if null(items) { acc } else {
-    `sum-reimbursable`(cdr(items), acc + `reimbursable-cents`(car(items)))
+pub fn sum_reimbursable(items: list<expense>, acc: i64) -> i64 {
+  if null(items) {
+    acc
+  } else {
+    sum_reimbursable(cdr(items), acc + reimbursable_cents(car(items)))
   }
 }
 
 /// Builds a sample expense list and prints each category and total reimbursable cents.
 pub fn main() -> i64 !io {
-  let e1 = `make-expense`(food(), 3200, "team lunch");
-  let e2 = `make-expense`(travel(), 14500, "train ticket");
-  let e3 = `make-expense`(tools(), 4900, "profiler license");
-  let e4 = `make-expense`(other("swag"), 1800, "stickers");
+  let e1 = make_expense(food(), 3200, "team lunch");
+  let e2 = make_expense(travel(), 14500, "train ticket");
+  let e3 = make_expense(tools(), 4900, "profiler license");
+  let e4 = make_expense(other("swag"), 1800, "stickers");
   let items = list(e1, e2, e3, e4);
-  let reimb = `sum-reimbursable`(items, 0);
-  print(cat("Categories: ", `category-name`(`expense-cat`(e1)), ", ", `category-name`(`expense-cat`(e2)), ", ", `category-name`(`expense-cat`(e3)), ", ", `category-name`(`expense-cat`(e4))));
+  let reimb = sum_reimbursable(items, 0);
+  print(
+    cat(
+      "Categories: ",
+      category_name(expense_cat(e1)),
+      ", ",
+      category_name(expense_cat(e2)),
+      ", ",
+      category_name(expense_cat(e3)),
+      ", ",
+      category_name(expense_cat(e4))
+    )
+  );
   print(cat("Reimbursable cents: ", str(reimb)));
   0
 }
@@ -469,12 +482,16 @@ import result as res;
 struct entry { tag: str, cents: i64 }
 
 /// Validates a non-empty tag, returning Ok or a descriptive Err without throwing exceptions.
-pub fn `validate-tag`(tag: str) -> res::result<str, str> {
-  if `=`(len(tag), 0) { res::err("empty category tag") } else { res::ok(tag) }
+pub fn validate_tag(tag: str) -> res::result<str, str> {
+  if len(tag) === 0 {
+    res::err("empty category tag")
+  } else {
+    res::ok(tag)
+  }
 }
 
 /// Validates that an expense amount is strictly positive and within the $10,000 single-item cap.
-pub fn `validate-cents`(cents: i64) -> res::result<i64, str> {
+pub fn validate_cents(cents: i64) -> res::result<i64, str> {
   cond {
     cents <= 0 => res::err("amount must be positive"),
     cents > 1000000 => res::err("amount exceeds single-item cap"),
@@ -483,24 +500,34 @@ pub fn `validate-cents`(cents: i64) -> res::result<i64, str> {
 }
 
 /// Chains both pure checks via result-and-then, short-circuiting on the first Err.
-pub fn `build-entry`(tag: str, cents: i64) -> res::result<entry, str> {
-  `res/result-and-then`(`validate-tag`(tag), |`clean-tag`: str| -> res::result<entry, str> {
-    `res/result-map`(`validate-cents`(cents), |`clean-cents`: i64| -> entry { `make-entry`(`clean-tag`, `clean-cents`) })
-  })
+pub fn build_entry(tag: str, cents: i64) -> res::result<entry, str> {
+  res::result_and_then(
+    validate_tag(tag),
+    |clean_tag: str| -> res::result<entry, str> {
+      res::result_map(
+        validate_cents(cents),
+        |clean_cents: i64| -> entry { make_entry(clean_tag, clean_cents) }
+      )
+    }
+  )
 }
 
 /// Formats a Result into a human-readable status line using explicit Ok/Err accessors.
-pub fn `describe-outcome`(r: res::result<entry, str>) -> str {
-  if `res/ok-p`(r) {
-    let_par { e = `res/ok-val`(r) } { cat("OK: ", `entry-tag`(e), " = ", str(`entry-cents`(e)), "c") }
-  } else { cat("ERR: ", `res/err-err`(r)) }
+pub fn describe_outcome(r: res::result<entry, str>) -> str {
+  if res::ok_p(r) {
+    let_par { e = res::ok_val(r) } {
+      cat("OK: ", entry_tag(e), " = ", str(entry_cents(e)), "c")
+    }
+  } else {
+    cat("ERR: ", res::err_err(r))
+  }
 }
 
 /// Exercises valid and invalid inputs under --strict-types with zero exceptions.
 pub fn main() -> i64 !io {
-  print(`describe-outcome`(`build-entry`("travel", 8900)));
-  print(`describe-outcome`(`build-entry`("", 500)));
-  print(`describe-outcome`(`build-entry`("food", -50)));
+  print(describe_outcome(build_entry("travel", 8900)));
+  print(describe_outcome(build_entry("", 500)));
+  print(describe_outcome(build_entry("food", -50)));
   0
 }
 ```
@@ -626,21 +653,29 @@ build/alien --strict-types --caps none --file examples/tutorial/01_hello_ledger.
 
 /// Pure core module: declares zero effects, so the whole file compiles under --caps none.
 module ledger.core {
-  export { `apply-tax`, `net-budget` };
+  export { apply_tax, net_budget };
 
 
   /// Applies an integer percentage tax rate (e.g. 8 for 8%) purely without any I/O.
-  pub fn `apply-tax`(cents: i64, `rate-pct`: i64) -> i64 { cents + cents * `rate-pct` / 100 }
+  pub fn apply_tax(cents: i64, rate_pct: i64) -> i64 {
+    cents + cents * rate_pct / 100
+  }
 
 
   /// Computes remaining budget after taxed spend.
-  pub fn `net-budget`(`budget-cents`: i64, `spend-cents`: i64, `rate-pct`: i64) -> i64 { `budget-cents` - `apply-tax`(`spend-cents`, `rate-pct`) }
+  pub fn net_budget(
+    budget_cents: i64,
+    spend_cents: i64,
+    rate_pct: i64
+  ) -> i64 {
+    budget_cents - apply_tax(spend_cents, rate_pct)
+  }
 }
 
 import ledger.core as core;
 
 /// Pure entry point: compiles and runs under --caps none (zero filesystem, network, or stdout authority).
-pub fn main() -> i64 { `core/net-budget`(50000, 12000, 8) }
+pub fn main() -> i64 { core::net_budget(50000, 12000, 8) }
 ```
 
 </details>
@@ -752,37 +787,65 @@ build/alien --strict-types --file examples/tutorial/05_parallel_and_unique.aln -
 //! Run: build/alien --strict-types --file examples/tutorial/05_parallel_and_unique.aln --run main
 
 /// Sums elements in [i, n) of a borrowed &i64-vec without copying.
-fn `sum-range`(v: &`i64-vec`, i: i64, n: i64, acc: i64) -> i64 {
-  if i >= n { acc } else { `sum-range`(v, i + 1, n, acc + `i64-vec-ref`(v, i)) }
+fn sum_range(v: &i64_vec, i: i64, n: i64, acc: i64) -> i64 {
+  if i >= n {
+    acc
+  } else {
+    sum_range(v, i + 1, n, acc + i64_vec_ref(v, i))
+  }
 }
 
 /// Pure helper summing a borrowed batch of expense amounts via pure par-let (scheduled across available cores when beneficial).
-pub fn `par-sum-batch`(v: &`i64-vec`) -> i64 {
-  let n = `i64-vec-len`(v);
+pub fn par_sum_batch(v: &i64_vec) -> i64 {
+  let n = i64_vec_len(v);
   let mid = n / 2;
-  par_let { lo = `sum-range`(v, 0, mid, 0), hi = `sum-range`(v, mid, n, 0) } { lo + hi }
+  par_let {
+    lo = sum_range(v, 0, mid, 0),
+    hi = sum_range(v, mid, n, 0)
+  } {
+    lo + hi
+  }
 }
 
 /// Fills a uniquely owned !i64-vec in place (zero extra copies; each i64-vec-set returns the unique handle).
-pub fn `fill-buckets`(buf: !`i64-vec`, i: i64, n: i64) -> !`i64-vec` {
-  if i >= n { buf } else { `fill-buckets`(`i64-vec-set`(buf, i, (i + 1) * 100), i + 1, n) }
+pub fn fill_buckets(buf: !i64_vec, i: i64, n: i64) -> !i64_vec {
+  if i >= n {
+    buf
+  } else {
+    fill_buckets(i64_vec_set(buf, i, (i + 1) * 100), i + 1, n)
+  }
 }
 
 /// Builds two unique !i64-vec buffers in place, sums both concurrently with pure par-let,
 /// then updates slot 0 of buffer a in place (FBIP) and re-sums with zero copies.
-pub fn `analyze-parallel`() -> (i64, i64, i64) {
-  let a: !`i64-vec` = `fill-buckets`(`i64-vec-make`(4, 0), 0, 4);
-  let b: !`i64-vec` = `fill-buckets`(`i64-vec-make`(6, 0), 0, 6);
-  let totals = par_let { ta = `par-sum-batch`(a), tb = `par-sum-batch`(b) } { [ta, tb] };
-  let a2: !`i64-vec` = `i64-vec-set`(a, 0, 500);
-  let `after-a` = `par-sum-batch`(a2);
-  [`vec-ref`(totals, 0), `vec-ref`(totals, 1), `after-a`]
+pub fn analyze_parallel() -> (i64, i64, i64) {
+  let a: !i64_vec = fill_buckets(i64_vec_make(4, 0), 0, 4);
+  let b: !i64_vec = fill_buckets(i64_vec_make(6, 0), 0, 6);
+  let totals =
+    par_let {
+      ta = par_sum_batch(a),
+      tb = par_sum_batch(b)
+    } {
+      [ta, tb]
+    };
+  let a2: !i64_vec = i64_vec_set(a, 0, 500);
+  let after_a = par_sum_batch(a2);
+  [vec_ref(totals, 0), vec_ref(totals, 1), after_a]
 }
 
 /// Prints deterministic parallel totals and post-FBIP sum.
 pub fn main() -> i64 !io {
-  let_par { res = `analyze-parallel`() } {
-    print(cat("Batch A=", str(`vec-ref`(res, 0)), " Batch B=", str(`vec-ref`(res, 1)), " After in-place update=", str(`vec-ref`(res, 2))));
+  let_par { res = analyze_parallel() } {
+    print(
+      cat(
+        "Batch A=",
+        str(vec_ref(res, 0)),
+        " Batch B=",
+        str(vec_ref(res, 1)),
+        " After in-place update=",
+        str(vec_ref(res, 2))
+      )
+    );
     0
   }
 }
@@ -924,7 +987,7 @@ build/alien --verify-native --caps none --file examples/tutorial/06_prove_it.aln
 //! Verify: build/alien --verify-native --caps none --file examples/tutorial/06_prove_it.aln
 
 /// Clamps an expense spend into [0, cap] with a machine-checked postcondition.
-pub fn `clamp-spend`(spend: i64, cap: i64) -> i64 {
+pub fn clamp_spend(spend: i64, cap: i64) -> i64 {
   requires(cap >= 0);
   ensures(result >= 0 && result <= cap);
   cond {
@@ -935,23 +998,23 @@ pub fn `clamp-spend`(spend: i64, cap: i64) -> i64 {
 }
 
 /// Computes remaining non-negative budget after a clamped spend (proven never to underflow below 0).
-pub fn `safe-remaining`(budget: i64, spend: i64) -> i64 {
+pub fn safe_remaining(budget: i64, spend: i64) -> i64 {
   requires(budget >= 0);
   ensures(result >= 0 && result <= budget);
-  budget - `clamp-spend`(spend, budget)
+  budget - clamp_spend(spend, budget)
 }
 
 /// Verified terminating recursive sum of 1..n (proven non-negative and overflow-free in 61-bit i64).
-pub fn `sum-tiers`(n: i64) -> i64 {
+pub fn sum_tiers(n: i64) -> i64 {
   requires(n >= 0 && n <= 1000);
   ensures(result >= 0 && result <= n * 1000);
   decreases(n);
-  if n <= 0 { 0 } else { n + `sum-tiers`(n - 1) }
+  if n <= 0 { 0 } else { n + sum_tiers(n - 1) }
 }
 
 /// Pure verified entry point combining all three proven invariants.
 pub fn demo() -> (i64, i64, i64) {
-  [`clamp-spend`(4200, 2500), `safe-remaining`(10000, 14000), `sum-tiers`(10)]
+  [clamp_spend(4200, 2500), safe_remaining(10000, 14000), sum_tiers(10)]
 }
 ```
 
@@ -1104,7 +1167,11 @@ enum replymsg { totalreply(cents: i64), stopped() }
 type replypid = pid<replymsg>;
 
 /// Command protocol accepted by the stateful ledger actor.
-enum ledgermsg { addexpense(cents: i64), gettotal(`reply-to`: replypid), stop(`reply-to`: replypid) }
+enum ledgermsg {
+  addexpense(cents: i64),
+  gettotal(reply_to: replypid),
+  stop(reply_to: replypid)
+}
 
 /// Typed actor handle that only accepts LedgerMsg commands.
 type ledgerpid = pid<ledgermsg>;
@@ -1120,14 +1187,14 @@ sexp("(def- await-stop () -> sym !actors\n  (recv-match\n    ((Stopped) 'stopped
 
 /// Spawns a stateful ledger actor, sends three expenses, queries the running total, and confirms shutdown.
 pub fn main() -> i64 (!io !actors) {
-  let ledger: ledgerpid = spawn(`ledger-loop`, list(0));
+  let ledger: ledgerpid = spawn(ledger_loop, list(0));
   let _1 = send(ledger, addexpense(1250));
   let _2 = send(ledger, addexpense(480));
   let _3 = send(ledger, addexpense(2305));
   let _4 = send(ledger, gettotal(self()));
-  let total = `await-total`();
+  let total = await_total();
   let _5 = send(ledger, stop(self()));
-  let _6 = `await-stop`();
+  let _6 = await_stop();
   print(cat("Actor ledger total: ", str(total)));
   0
 }

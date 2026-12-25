@@ -258,6 +258,8 @@
       ((eq k 'minus) (values 8 "-" 'left))
       ((eq k 'eq-eq) (values 3 "equal" 'none))
       ((eq k 'bang-eq) (values 3 "!=" 'none))
+      ((eq k 'eq-eq-eq) (values 3 "=" 'none))
+      ((eq k 'bang-eq-eq) (values 3 "!==" 'none))
       ((eq k 'lt) (values 3 "<" 'none))
       ((eq k 'le) (values 3 "<=" 'none))
       ((eq k 'gt) (values 3 ">" 'none))
@@ -342,7 +344,7 @@
                   (at pn 8) (append-cmts (trivia->list (at pn 9)) extra)
                   (fxor (at pn 10) 2097152))))))))
 
-  ;; Builds a binary operator PNode (lowering != to (not (equal lhs rhs))) preserving operator interior comments (zero slc/elc vec alloc).
+  ;; Builds a binary operator PNode (lowering != to (not (equal lhs rhs)) and !== to (not (= lhs rhs))) preserving operator interior comments.
   (def- mk-binop ((op str) (lhs any) (rhs any) (op-l0 i64) (op-c0 i64) (op-l1 i64) (op-c1 i64)
                   (op-lead any) (op-trail any)) -> any
     (let* ((l0 (pn-l0 lhs))
@@ -352,13 +354,16 @@
            (lead (pn-lead lhs))
            (lhs1 (pn-strip-lead lhs))
            (rhs1 (pn-prepend-lead rhs op-lead op-trail)))
-      (if (equal op "!=")
-        (let ((eq-node (pl/p-list (list (pl/p-atom "equal" op-l0 op-c0 op-l1 op-c1 "" "" nil nil) lhs1 rhs1)
-                                  l0 c0 l1 c1 "" "" nil nil)))
-          (pl/p-list (list (pl/p-atom "not" op-l0 op-c0 op-l1 op-c1 "" "" nil nil) eq-node)
-                     l0 c0 l1 c1 "" "" lead nil))
-        (pl/p-list (list (pl/p-atom op op-l0 op-c0 op-l1 op-c1 "" "" nil nil) lhs1 rhs1)
-                   l0 c0 l1 c1 "" "" lead nil))))
+      (cond
+        ((or (equal op "!=") (equal op "!=="))
+         (let* ((inner-op (if (equal op "!=") "equal" "="))
+                (eq-node (pl/p-list (list (pl/p-atom inner-op op-l0 op-c0 op-l1 op-c1 "" "" nil nil) lhs1 rhs1)
+                                    l0 c0 l1 c1 "" "" nil nil)))
+           (pl/p-list (list (pl/p-atom "not" op-l0 op-c0 op-l1 op-c1 "" "" nil nil) eq-node)
+                      l0 c0 l1 c1 "" "" lead nil)))
+        (t
+         (pl/p-list (list (pl/p-atom op op-l0 op-c0 op-l1 op-c1 "" "" nil nil) lhs1 rhs1)
+                    l0 c0 l1 c1 "" "" lead nil)))))
 
   ;; Pratt precedence-climbing loop at minimum precedence min-prec with O(1) non-tail lcall and MAX_DEPTH=512 checks.
   (def- pratt-loop ((lhs any) (lhs-lc bool) (ps pt/ParseState) (env any) (acc any) (min-prec i64) (fdepth i64)) -> any
@@ -418,14 +423,14 @@
         (113 (or (equal s "quote") (equal s "quasiquote")))
         (115 (equal s "sexp"))
         (116 (equal s "true"))
-        (117 (or (equal s "unquote") (equal s "unquote-splicing")))
+        (117 (or (equal s "unquote") (equal s "unquote_splicing")))
         (119 (or (equal s "when_some") (equal s "when_match") (equal s "with_arena")))
         (else nil))))
 
   ;; Fast path for plain `ident(args...)` calls outside loops with empty consts/shadows (uses zero-alloc MV `parse-arg-list`).
   (def- parse-fast-call ((ps pt/ParseState) (tok lx/Tok) (d i64) (env any) (acc any)) -> any
-    (let* ((nm (lx/tok-text tok)) (fnm (sx/sym-ascii-fold nm)))
-      (if (or (special-call-ident-p nm) (equal fnm "future") (forbidden-quote-head-p fnm))
+    (let* ((raw-nm (lx/tok-text tok)) (nm (lx/snake->kebab raw-nm)) (fnm (sx/sym-ascii-fold nm)))
+      (if (or (special-call-ident-p raw-nm) (equal fnm "future") (forbidden-quote-head-p fnm))
         nil
         (let* ((l0 (lx/tok-line tok)) (c0 (lx/tok-col tok))
                (c1 (fx+ c0 (fx- (lx/tok-end tok) (lx/tok-start tok))))
@@ -544,10 +549,10 @@
                  (if (and (fx< (pt/ps-depth ps) 512) (or (eq k1p 'comma) (eq k1p stop)))
                    (cond
                      ((eq k0 'ident)
-                      (let ((nm (lx/tok-text tok)))
-                        (if (special-call-ident-p nm) nil
+                      (let ((raw-nm (lx/tok-text tok)))
+                        (if (special-call-ident-p raw-nm) nil
                           (let ((l0 (lx/tok-line tok)) (c0 (lx/tok-col tok)))
-                            (pl/env-fast-bare-ident env (sx/sym-ascii-fold nm) l0 c0
+                            (pl/env-fast-bare-ident env (sx/sym-ascii-fold (lx/snake->kebab raw-nm)) l0 c0
                                                     (fx+ c0 (fx- (lx/tok-end tok) (lx/tok-start tok)))
                                                     (lx/tok-lead tok) (lx/tok-trail tok))))))
                      ((or (eq k0 'int) (eq k0 'float))
@@ -758,7 +763,7 @@
                    (let* ((kl0 (pt/ps-line ps))
                           (kc0 (pt/ps-col ps))
                           (kelc (pt/tok-end-lc ps))
-                          (ktxt (pt/ps-text ps))
+                          (ktxt (pt/kw-tok-text (pt/ps-cur ps)))
                           (kfold (sx/sym-ascii-fold ktxt)))
                      (if (has seen kfold)
                        (pt/p-fail-at kl0 kc0 (cat "duplicate key ':" ktxt "' in map literal"))
@@ -890,7 +895,7 @@
     (let* ((tok (pt/ps-cur ps))
            (k (lx/tok-kind tok)))
       (if (and (or (eq k 'ident) (eq k 'raw-ident)) (not (eq (pt/ps-peek-kind ps 1) 'colon2)))
-        (let* ((nm (lx/tok-text tok))
+        (let* ((nm (if (eq k 'ident) (lx/snake->kebab (lx/tok-text tok)) (lx/tok-text tok)))
                (l0 (lx/tok-line tok))
                (c0 (lx/tok-col tok))
                (c1 (fx+ c0 (fx- (lx/tok-end tok) (lx/tok-start tok))))
@@ -1036,7 +1041,7 @@
          (let* ((l0 (lx/tok-line tok))
                 (c0 (lx/tok-col tok))
                 (c1 (fx+ c0 (fx- (lx/tok-end tok) (lx/tok-start tok)))))
-           (vec (pl/p-quote (pl/p-sym (cat ":" (lx/tok-text tok)) l0 c0 l0 c1 "" "" nil nil)
+           (vec (pl/p-quote (pl/p-sym (cat ":" (pt/kw-tok-text tok)) l0 c0 l0 c1 "" "" nil nil)
                             l0 c0 l0 c1 "" "" (lx/tok-lead tok) (lx/tok-trail tok))
                 (pt/ps-next ps) acc)))
         ((eq k 'squote)
@@ -1589,7 +1594,7 @@
         (t
          (p-let* ((ps0 (pt/ps-next ps))
                   (has-nm (or (eq (pt/ps-kind ps0) 'ident) (eq (pt/ps-kind ps0) 'raw-ident)))
-                  (loop-orig (if has-nm (pt/ps-text ps0) "loop"))
+                  (loop-orig (if has-nm (pt/ps-ident-norm ps0) "loop"))
                   (:try ps1 (pt/ps-expect (if has-nm (pt/ps-next ps0) ps0) 'lparen "expected '(' after loop name"))
                   (:try rp (parse-loop-params ps1 env acc nil nil nil nil))
                   (lparams (at rp 0))

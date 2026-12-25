@@ -7,12 +7,16 @@ import result as res;
 struct entry { tag: str, cents: i64 }
 
 /// Validates a non-empty tag, returning Ok or a descriptive Err without throwing exceptions.
-pub fn `validate-tag`(tag: str) -> res::result<str, str> {
-  if `=`(len(tag), 0) { res::err("empty category tag") } else { res::ok(tag) }
+pub fn validate_tag(tag: str) -> res::result<str, str> {
+  if len(tag) === 0 {
+    res::err("empty category tag")
+  } else {
+    res::ok(tag)
+  }
 }
 
 /// Validates that an expense amount is strictly positive and within the $10,000 single-item cap.
-pub fn `validate-cents`(cents: i64) -> res::result<i64, str> {
+pub fn validate_cents(cents: i64) -> res::result<i64, str> {
   cond {
     cents <= 0 => res::err("amount must be positive"),
     cents > 1000000 => res::err("amount exceeds single-item cap"),
@@ -21,23 +25,33 @@ pub fn `validate-cents`(cents: i64) -> res::result<i64, str> {
 }
 
 /// Chains both pure checks via result-and-then, short-circuiting on the first Err.
-pub fn `build-entry`(tag: str, cents: i64) -> res::result<entry, str> {
-  `res/result-and-then`(`validate-tag`(tag), |`clean-tag`: str| -> res::result<entry, str> {
-    `res/result-map`(`validate-cents`(cents), |`clean-cents`: i64| -> entry { `make-entry`(`clean-tag`, `clean-cents`) })
-  })
+pub fn build_entry(tag: str, cents: i64) -> res::result<entry, str> {
+  res::result_and_then(
+    validate_tag(tag),
+    |clean_tag: str| -> res::result<entry, str> {
+      res::result_map(
+        validate_cents(cents),
+        |clean_cents: i64| -> entry { make_entry(clean_tag, clean_cents) }
+      )
+    }
+  )
 }
 
 /// Formats a Result into a human-readable status line using explicit Ok/Err accessors.
-pub fn `describe-outcome`(r: res::result<entry, str>) -> str {
-  if `res/ok-p`(r) {
-    let_par { e = `res/ok-val`(r) } { cat("OK: ", `entry-tag`(e), " = ", str(`entry-cents`(e)), "c") }
-  } else { cat("ERR: ", `res/err-err`(r)) }
+pub fn describe_outcome(r: res::result<entry, str>) -> str {
+  if res::ok_p(r) {
+    let_par { e = res::ok_val(r) } {
+      cat("OK: ", entry_tag(e), " = ", str(entry_cents(e)), "c")
+    }
+  } else {
+    cat("ERR: ", res::err_err(r))
+  }
 }
 
 /// Exercises valid and invalid inputs under --strict-types with zero exceptions.
 pub fn main() -> i64 !io {
-  print(`describe-outcome`(`build-entry`("travel", 8900)));
-  print(`describe-outcome`(`build-entry`("", 500)));
-  print(`describe-outcome`(`build-entry`("food", -50)));
+  print(describe_outcome(build_entry("travel", 8900)));
+  print(describe_outcome(build_entry("", 500)));
+  print(describe_outcome(build_entry("food", -50)));
   0
 }

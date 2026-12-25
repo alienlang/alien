@@ -203,11 +203,30 @@ import web.html as html;
 
 /// Stream an escaped list straight into a sealed SafeHtml without building an HtmlNode tree.
 pub fn main() -> str {
-  let b0 = `html/html-sb-end-open`(`html/html-sb-attr-id`(`html/html-sb-open`(`html/html-builder-new`(), 'ul), "users"));
-  let b1 = `html/html-sb-close`(`html/html-sb-text`(`html/html-sb-end-open`(`html/html-sb-open`(b0, 'li)), "Ada <admin>"));
-  let b2 = `html/html-sb-end-open`(`html/html-sb-attr-url`(`html/html-sb-open`(b1, 'a), 'href, "javascript:alert(1)"));
-  let b3 = `html/html-sb-int`(`html/html-sb-text`(b2, "row "), 2);
-  `html/safehtml-bytes`(`html/html-sb-finish`(b3))
+  let b0 =
+    html::html_sb_end_open(
+      html::html_sb_attr_id(
+        html::html_sb_open(html::html_builder_new(), 'ul),
+        "users"
+      )
+    );
+  let b1 =
+    html::html_sb_close(
+      html::html_sb_text(
+        html::html_sb_end_open(html::html_sb_open(b0, 'li)),
+        "Ada <admin>"
+      )
+    );
+  let b2 =
+    html::html_sb_end_open(
+      html::html_sb_attr_url(
+        html::html_sb_open(b1, 'a),
+        'href,
+        "javascript:alert(1)"
+      )
+    );
+  let b3 = html::html_sb_int(html::html_sb_text(b2, "row "), 2);
+  html::safehtml_bytes(html::html_sb_finish(b3))
 }
 ```
 
@@ -434,29 +453,51 @@ import web.types as web;
 import web.h3_server as h3s;
 
 /// Serve one AlienWeb handler over HTTP/3, then fetch it with the pinned in-process client.
-pub fn `xa-cli-main`() -> i64 (!io !fs-ro !actors !try) {
-  match `h3s/h3-server-start`(`h3s/h3-default-cfg`(), |req: web::webreq, env: web::reqenv| -> web::webresp { `web/resp-json`(200, "{\"proto\":\"h3\"}") }) {
+pub fn xa_cli_main() -> i64 (!io !fs-ro !actors !try) {
+  match
+    h3s::h3_server_start(
+      h3s::h3_default_cfg(),
+      |req: web::webreq, env: web::reqenv| -> web::webresp { web::resp_json(200, "{\"proto\":\"h3\"}") }
+    )
+  {
     res::err(e) => {
       print(e);
       1
     },
-    res::ok(srv) => let_par { cl = `h3s/h3-client-connect`("127.0.0.1", `h3s/h3-server-port`(srv), `h3s/h3-server-pub`(srv), 5000) } {
-      if null(cl) {
-        do {
-          print("connect failed");
-          1
+    res::ok(srv) =>
+      let_par {
+        cl =
+          h3s::h3_client_connect(
+            "127.0.0.1",
+            h3s::h3_server_port(srv),
+            h3s::h3_server_pub(srv),
+            5000
+          )
+      } {
+        if null(cl) {
+          do {
+            print("connect failed");
+            1
+          }
+        } else {
+          let_par { r = h3s::h3_client_get(cl, "/", 5000) } {
+            print(
+              if null(r) {
+                "no response"
+              } else {
+                cat(
+                  str(h3::h3response_status(r)),
+                  " ",
+                  h3::h3response_body(r)
+                )
+              }
+            );
+            h3s::h3_client_close(cl);
+            h3s::h3_server_stop(srv);
+            0
+          }
         }
-      } else {
-        let_par { r = `h3s/h3-client-get`(cl, "/", 5000) } {
-          print(if null(r) { "no response" } else {
-            cat(str(`h3/h3response-status`(r)), " ", `h3/h3response-body`(r))
-          });
-          `h3s/h3-client-close`(cl);
-          `h3s/h3-server-stop`(srv);
-          0
-        }
-      }
-    },
+      },
   }
 }
 ```
@@ -582,40 +623,91 @@ import web.otel as otel;
 
 /// Exercise PKCE, rate limiting, a split multipart upload, byte ranges and Prometheus output in pure code.
 pub fn main() -> list<str> {
-  let rl = match `auth/rate-limiter-new`(`auth/make-ratelimitcfg`(2, 1, 1024)) {
-    res::ok(r) => r,
-    res::err(e) => error(e),
-  };
-  let r1 = `auth/rate-limiter-check`(rl, "ip:1", 1000, 1);
-  let r2 = `auth/rate-limiter-check`(`auth/ratelimitres-limiter`(r1), "ip:1", 1000, 1);
-  let r3 = `auth/rate-limiter-check`(`auth/ratelimitres-limiter`(r2), "ip:1", 1000, 1);
-  let body = "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../../etc/passwd\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XB--\r\n";
-  let st0 = match `up/multipart-stream-new`(`up/multipart-default-cfg`(), "XB") {
-    res::ok(s) => s,
-    res::err(e) => error(`up/multiparterr-msg`(e)),
-  };
-  let st1 = match `up/multipart-stream-feed`(st0, sub(body, 0, 40)) {
-    res::ok(s) => s,
-    res::err(e) => error(`up/multiparterr-msg`(e)),
-  };
-  let st2 = match `up/multipart-stream-feed`(st1, sub(body, 40, len(body))) {
-    res::ok(s) => s,
-    res::err(e) => error(`up/multiparterr-msg`(e)),
-  };
-  let parts = match `up/multipart-stream-finish`(st2) {
-    res::ok(ps) => ps,
-    res::err(e) => error(`up/multiparterr-msg`(e)),
-  };
-  let reg = `otel/otel-record-req`(`otel/otel-registry-new`(), "/api", "GET", "2xx", 1200);
-  list(str(`auth/pkce-verify-s256`("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")), str(list(`auth/ratelimitres-allowed`(r1), `auth/ratelimitres-allowed`(r2), `auth/ratelimitres-allowed`(r3))), cat(`up/multipartpart-filename`(car(parts)), "=", `up/multipartpart-data`(car(parts))), match `sb/static-parse-byte-range`("bytes=2-4", 10) {
-    sb::rangevalid(s, e) => cat(str(s), "-", str(e)),
-    _ => "other",
-  }, match `sb/static-parse-byte-range`("bytes=20-", 10) {
-    sb::rangeunsatisfiable() => "416",
-    _ => "other",
-  }, let_par { p = `otel/otel-render-prometheus`(reg) } {
-    sub(p, `string-find`(p, "http_requests_total{", 0), `string-find`(p, "\n# HELP http_request_duration", 0))
-  })
+  let rl =
+    match auth::rate_limiter_new(auth::make_ratelimitcfg(2, 1, 1024)) {
+      res::ok(r) => r,
+      res::err(e) => error(e),
+    };
+  let r1 = auth::rate_limiter_check(rl, "ip:1", 1000, 1);
+  let r2 =
+    auth::rate_limiter_check(
+      auth::ratelimitres_limiter(r1),
+      "ip:1",
+      1000,
+      1
+    );
+  let r3 =
+    auth::rate_limiter_check(
+      auth::ratelimitres_limiter(r2),
+      "ip:1",
+      1000,
+      1
+    );
+  let body =
+    "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../../etc/passwd\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XB--\r\n";
+  let st0 =
+    match up::multipart_stream_new(up::multipart_default_cfg(), "XB") {
+      res::ok(s) => s,
+      res::err(e) => error(up::multiparterr_msg(e)),
+    };
+  let st1 =
+    match up::multipart_stream_feed(st0, sub(body, 0, 40)) {
+      res::ok(s) => s,
+      res::err(e) => error(up::multiparterr_msg(e)),
+    };
+  let st2 =
+    match up::multipart_stream_feed(st1, sub(body, 40, len(body))) {
+      res::ok(s) => s,
+      res::err(e) => error(up::multiparterr_msg(e)),
+    };
+  let parts =
+    match up::multipart_stream_finish(st2) {
+      res::ok(ps) => ps,
+      res::err(e) => error(up::multiparterr_msg(e)),
+    };
+  let reg =
+    otel::otel_record_req(
+      otel::otel_registry_new(),
+      "/api",
+      "GET",
+      "2xx",
+      1200
+    );
+  list(
+    str(
+      auth::pkce_verify_s256(
+        "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+      )
+    ),
+    str(
+      list(
+        auth::ratelimitres_allowed(r1),
+        auth::ratelimitres_allowed(r2),
+        auth::ratelimitres_allowed(r3)
+      )
+    ),
+    cat(
+      up::multipartpart_filename(car(parts)),
+      "=",
+      up::multipartpart_data(car(parts))
+    ),
+    match sb::static_parse_byte_range("bytes=2-4", 10) {
+      sb::rangevalid(s, e) => cat(str(s), "-", str(e)),
+      _ => "other",
+    },
+    match sb::static_parse_byte_range("bytes=20-", 10) {
+      sb::rangeunsatisfiable() => "416",
+      _ => "other",
+    },
+    let_par { p = otel::otel_render_prometheus(reg) } {
+      sub(
+        p,
+        string_find(p, "http_requests_total{", 0),
+        string_find(p, "\n# HELP http_request_duration", 0)
+      )
+    }
+  )
 }
 ```
 
@@ -773,13 +865,16 @@ import web.sse as sse;
 
 /// Frame one multi-line SSE event and show that a CR/LF in the event name is refused.
 pub fn main() -> list<str> {
-  list(match `sse/sse-event-bytes`("tick", "line 1\nline 2", "7") {
-    res::ok(s) => s,
-    res::err(e) => e,
-  }, match `sse/sse-event-bytes`("bad\nname", "x", "") {
-    res::ok(s) => s,
-    res::err(e) => cat("rejected: ", e),
-  })
+  list(
+    match sse::sse_event_bytes("tick", "line 1\nline 2", "7") {
+      res::ok(s) => s,
+      res::err(e) => e,
+    },
+    match sse::sse_event_bytes("bad\nname", "x", "") {
+      res::ok(s) => s,
+      res::err(e) => cat("rejected: ", e),
+    }
+  )
 }
 ```
 
@@ -838,7 +933,15 @@ import web.live as live;
 
 /// Encode the change from revision 0 to revision 1.
 pub fn main() -> str {
-  match `live/live-patch-encode-json`(`live/make-livepatch`(0, 1, list(live::patchsettext("u-count", "Count: 1")))) {
+  match
+    live::live_patch_encode_json(
+      live::make_livepatch(
+        0,
+        1,
+        list(live::patchsettext("u-count", "Count: 1"))
+      )
+    )
+  {
     res::ok(json) => json,
     res::err(e) => error(e),
   }
@@ -938,9 +1041,12 @@ import web.data as data;
 
 /// Read the same key at two committed versions without encoding either value.
 pub fn main() -> list<?str> {
-  let first = `data/mvcc-put`(`data/mvcc-new`(), "theme", "light");
-  let latest = `data/mvcc-put`(cdr(first), "theme", "dark");
-  list(`data/mvcc-get-at`(cdr(latest), "theme", car(first)), `data/mvcc-get-at`(cdr(latest), "theme", car(latest)))
+  let first = data::mvcc_put(data::mvcc_new(), "theme", "light");
+  let latest = data::mvcc_put(cdr(first), "theme", "dark");
+  list(
+    data::mvcc_get_at(cdr(latest), "theme", car(first)),
+    data::mvcc_get_at(cdr(latest), "theme", car(latest))
+  )
 }
 ```
 
@@ -1009,15 +1115,19 @@ import web.types as wt;
 import web.server as srv;
 
 pub fn main() -> i64 !io {
-  match `wt/early-hints-validate`(list("</app.css>; rel=preload; as=style")) {
-    res::ok(hs) => let_par { r = `wt/resp-with-early-hints`(`wt/resp-text`(200, "ok"), hs), h = `wt/make-webresp`(200, nil, nil, wt::respheadlen(1234), nil) } {
-      print(`srv/web-serialize-h1-early-hints`(r));
-      match `srv/web-serialize-h1-response`(h, t, nil) {
-        res::ok(w) => print(w),
-        res::err(e) => print(e),
-      };
-      0
-    },
+  match wt::early_hints_validate(list("</app.css>; rel=preload; as=style")) {
+    res::ok(hs) =>
+      let_par {
+        r = wt::resp_with_early_hints(wt::resp_text(200, "ok"), hs),
+        h = wt::make_webresp(200, nil, nil, wt::respheadlen(1234), nil)
+      } {
+        print(srv::web_serialize_h1_early_hints(r));
+        match srv::web_serialize_h1_response(h, t, nil) {
+          res::ok(w) => print(w),
+          res::err(e) => print(e),
+        };
+        0
+      },
     res::err(e) => {
       print(e);
       1

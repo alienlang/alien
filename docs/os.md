@@ -114,7 +114,10 @@ Each guarantee below is normative, specified in the section named, and pinned by
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-enum osprog { osdone(code: i64, msg: str), osstep(req: osreq, k: fn(osres) -> osprog) }
+enum osprog {
+  osdone(code: i64, msg: str),
+  osstep(req: osreq, k: fn(osres) -> osprog)
+}
 
 struct osreq { op: str, args: vec<any> }
 
@@ -122,7 +125,12 @@ struct osres { ok: bool, val: any, err: str }
 
 struct appctx { role: str, args: list<str>, bag: map<str, any> }
 
-struct appspec { name: str, doc: str, roles: list<str>, main: fn(appctx) -> osprog }
+struct appspec {
+  name: str,
+  doc: str,
+  roles: list<str>,
+  main: fn(appctx) -> osprog
+}
 ```
 
 </details>

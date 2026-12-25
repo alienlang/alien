@@ -33,7 +33,10 @@ Below is a single self-contained snippet from [`examples/hello_pure.aln`](../../
 enum option<a> { none(), some(val: a) }
 
 /// Extracts a positive Some payload or falls back to preserve the >= 0 refinement contract.
-pub fn `unwrap-or`(opt: option<i64>, fallback: i64 where fallback >= 0) -> (i64 where result >= 0) {
+pub fn unwrap_or(
+  opt: option<i64>,
+  fallback: i64 where fallback >= 0
+) -> (i64 where result >= 0) {
   match opt {
     none => fallback,
     some(v) if v > 0 => v,
