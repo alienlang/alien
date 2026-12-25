@@ -1,5 +1,40 @@
 ;;; src/be/wasm/xa_be_wasm_vec_b.aln -- Contiguous companion shard split from src/be/wasm/xa_be_wasm_vec.aln.
 
+;; Match a contiguous typed-vector payload at the raw element IV or its byte-scaled alias.
+(def- xa-be-wasm-cvt-stream-p (args wide iv bytes)
+  (and (equal (xa-be-wasm-imm-type args) (if wide "f64" "f32"))
+       (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+       (xa-be-wasm-gd-var-p (nth 2 args) (if wide bytes iv))
+       (equal (nth 3 args) (xa-air-iop (if wide 1 4))) (equal (nth 4 args) (xa-air-iop 11))))
+
+;; The guarded loop plan has proved a strict increasing unit IV and computed its last index.
+;; Accept only a pure comparison header and load -> conversion -> store -> increment latch.
+(def xa-be-wasm-cvt-match (hdr body meta)
+  (let* ((iv (nth 4 meta)) (ps (xa-air-blk-params hdr)) (hi (xa-air-blk-insts hdr))
+         (bi (xa-air-blk-insts body)) (shifted (nth 1 meta)) (k (if shifted 0 1))
+         (tm (xa-air-blk-term body)) (edge (car (xa-air-term-args tm))))
+    (if (not (and (eq (car meta) 'up) (equal (nth 6 meta) 1) (not (nth 7 meta))
+                  (xa-air-v-has-attr-p (xa-air-blk-attrs hdr) "lv-bce-fh")
+                  (fx= (xa-list-len ps) 1) (equal iv (xa-air-v-dst-name (car ps)))
+                  (null (xa-air-blk-params body)) (fx= (xa-air-v-ninsts bi) (fx+ k 4))
+                  (fx= (xa-air-v-ninsts hi) (if shifted 3 1))
+                  (or (not shifted) (equal (str (xa-air-inst-op (xa-air-v-inst-at hi 1))) "l.val.bits"))
+                  (equal (str (xa-air-inst-op (xa-air-v-inst-at hi (if shifted 2 0)))) "l.ge")
+                  (equal (str (xa-air-term-op tm)) "jump") (equal (xa-air-v-op-arg1 edge) (xa-air-blk-name hdr)))) nil
+      (let* ((sh (xa-air-v-inst-at (if shifted hi bi) 0)) (bytes (xa-air-sroa-dst1 sh))
+             (ld (xa-air-v-inst-at bi k)) (cv (xa-air-v-inst-at bi (fx+ k 1)))
+             (st (xa-air-v-inst-at bi (fx+ k 2))) (step (xa-air-v-inst-at bi (fx+ k 3)))
+             (la (xa-air-inst-args ld)) (sa (xa-air-inst-args st)) (op (str (xa-air-inst-op cv)))
+             (down (equal op "l.cvt.f32.f64")))
+        (if (and (xa-be-wasm-gd-bin-vi-p sh "l.shl" iv 3) (or down (equal op "l.cvt.f64.f32"))
+                 (equal (str (xa-air-inst-op ld)) "l.loadx") (equal (str (xa-air-inst-op st)) "l.storex")
+                 (xa-be-wasm-cvt-stream-p la down iv bytes) (xa-be-wasm-cvt-stream-p sa (not down) iv bytes)
+                 (equal (xa-air-inst-args cv) (list (xa-air-vop (xa-air-sroa-dst1 ld))))
+                 (xa-be-wasm-gd-var-p (nth 5 sa) (xa-air-sroa-dst1 cv))
+                 (xa-be-wasm-gd-bin-vi-p step "l.add" iv 1)
+                 (equal (xa-air-v-op-arg2 edge) (list (xa-air-vop (xa-air-sroa-dst1 step)))))
+          (list down (nth 1 (if down la sa)) (nth 1 (if down sa la))) nil)))))
+
 ;; Push a pure unary op expression onto the Wasm stack; returns `(list acc mc valtype)`.
 (def- xa-be-wasm-push-unary (ins op fx mc acc)
   (let* ((args (xa-air-inst-args ins))

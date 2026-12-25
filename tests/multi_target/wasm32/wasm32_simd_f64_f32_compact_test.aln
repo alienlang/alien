@@ -1,0 +1,200 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Wasm32 pair conversion, scalar tails, loop guards, and the compact and scalar profiles.
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+(import wasm_bin :as wb)
+(import wasm_simd_scan_lib :as scan)
+
+;; Exercise real typed-vector loads and stores. The final pair straddles two ties
+;; with opposite rounding directions; a canary follows the odd scalar tail.
+(def- conversions () -> str
+  (cat
+    "(def narrow ((src f64-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let (((out !f32-vec) (f32-vec-set dst i (f64-vec-ref src i))))\n"
+    "      (narrow src out (fx+ i 1) n))))\n"
+    "(def widen ((src f32-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let (((out !f64-vec) (f64-vec-set dst i (f32-vec-ref src i))))\n"
+    "      (widen src out (fx+ i 1) n))))\n"
+    "(def- sample ((i i64)) -> f64\n"
+    "  (case i (0 (f32-bits->f64 2147483648)) (1 (f32-bits->f64 2143289344))\n"
+    "    (2 (f32-bits->f64 2139095040)) (3 (f32-bits->f64 4286578688))\n"
+    "    (4 (f32-bits->f64 1)) (5 (f32-bits->f64 2147483649))\n"
+    "    (6 1.000000059604644775390625) (7 1.000000178813934326171875)\n"
+    "    (else (f64+ 0.5 (f64* 0.125 (f64 i))))))\n"
+    "(def- fill ((v !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx>= i n) v (fill (f64-vec-set v i (sample i)) (fx+ i 1) n)))\n"
+    "(def- bits ((n i64) (i i64)) -> i64\n"
+    "  (let* ((src (fill (f64-vec-make n 0.0) 0 n))\n"
+    "         (a (narrow src (f32-vec-make (fx+ n 1) 42.0) 0 n))\n"
+    "         (b (widen a (f64-vec-make (fx+ n 1) 0.0) 0 (fx+ n 1))))\n"
+    "    (f64->f32-bits (f64-vec-ref b i))))\n"))
+
+;; Keep the distance predicate dynamic so the ordinary SIMD build needs f64x2.lt.
+(def- search () -> str
+  (cat
+    "(def- ramp ((v !f64-vec) (i i64) (scale f64)) -> f64-vec\n"
+    "  (if (fx>= i 64) v (ramp (f64-vec-set v i (f64* (f64 i) scale)) (fx+ i 1) scale)))\n"
+    "(def- scan ((x &f64-vec) (y &f64-vec) (i i64) (n i64) (a f64) (b f64) (r f64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((u (f64- (f64-vec-ref x i) a)) (v (f64- (f64-vec-ref y i) b)))\n"
+    "      (if (f64< (f64+ (f64* u u) (f64* v v)) r) i (scan x y (fx+ i 1) n a b r))) n))\n"
+    "(def- near ((start i64) (a f64) (b f64) (r f64)) -> i64\n"
+    "  (let ((x (ramp (f64-vec-make 64 0.0) 0 0.25)) (y (ramp (f64-vec-make 64 0.0) 0 0.5)))\n"
+    "    (scan x y (fxand start 31) 64 a b r)))\n"))
+
+;; Count only decoded SIMD instructions, never coincidental 0xfd bytes in data or LEBs.
+(def- count-ops ((bytes str) codes types de (op i64) (total i64)) -> i64
+  (if (null codes) total
+    (let ((span (car codes)))
+      (bind ((n i64) (pos i64)) (wb/rd-u32 bytes (car span) (cdr span))
+        (let* ((loc (scan/skip-locals bytes pos (cdr span) n 0))
+               (nl (fx+ (get (nth 1 de) (car types)) (cdr loc)))
+               (r (scan/scan-body bytes (car loc) (cdr span) (nth 4 de) nl (nth 6 de) nil "" op 0 nil nil nil 0)))
+          (if (or (fx< pos 0) (fx< (car loc) 0) (nth 3 r)) (error "invalid instruction stream")
+            (count-ops bytes (cdr codes) (cdr types) de op (fx+ total (car r)))))))))
+
+;; Fail closed on missing code, unsupported decoding or the wrong feature profile.
+;; Compact modules keep their other SIMD but must not pay for the pair-conversion loops.
+(def- inspect ((bytes str) (flags (list str)) (fast bool))
+  (let ((de (scan/decode-and-extract bytes t)))
+    (cond
+      ((or (not (car de)) (null (nth 3 de))) (error "invalid Wasm module"))
+      ((equal flags '("--wasm-no-simd"))
+        (if (fx= (count-ops bytes (nth 3 de) (nth 2 de) de -1 0) 0) t (error "unexpected SIMD")))
+      ((pairp flags)
+        (if (and (fx= (count-ops bytes (nth 3 de) (nth 2 de) de 94 0) 0)
+                 (fx= (count-ops bytes (nth 3 de) (nth 2 de) de 95 0) 0))
+          t (error "unexpected pair conversion in a compact module")))
+      (fast (if (and (fx> (count-ops bytes (nth 3 de) (nth 2 de) de 94 0) 0)
+                     (fx> (count-ops bytes (nth 3 de) (nth 2 de) de 95 0) 0)
+                     (fx> (count-ops bytes (nth 3 de) (nth 2 de) de 73 0) 0))
+              t (error "missing pair demote, promote or f64x2.lt")))
+      (t t))))
+
+;; Treat any compiler, validator or execution failure as a failed test.
+(def- run (args) -> str !exec
+  (let ((r (sh/exec-cmd args "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat (str args) ": " (at r 2) (at r 1))))))
+
+;; Minimal host boundary: validate, instantiate and print exact unsigned lane words.
+(def- host () -> str
+  (cat "const b=require('fs').readFileSync(process.argv[1]);if(!WebAssembly.validate(b))throw Error('invalid');"
+       "const x=new WebAssembly.Instance(new WebAssembly.Module(b)).exports;"
+       "for(const n of [0,1,2,8,9])for(let i=0;i<=n;i++)console.log(String(x.bits(n,i)));"
+       "console.log(x.near(0,4.25,8.5,0.01));console.log(x.near(18,4.25,8.5,0.01));console.log(x.near(1,15.75,31.5,0.01));"))
+
+;; Compare all lanes, including the first untouched element, with the native executable.
+(def- check-wasm (src out opt flags expected) (!io !exec !fs-ro)
+  (let* ((cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-no-eh" opt "--file" src "--out-obj" out))
+         (_ (run (append cmd (if (equal opt "-O0") flags (cons "--verify-ir" flags)))))
+         (_ (inspect (read-file out) flags (equal opt "-O2")))
+         (got (run (list "node" "-e" (host) out))))
+    (if (equal got expected) (print (cat "PASS " opt " " (str flags)))
+      (error (cat opt " " (str flags) " expected " expected " got " got)))))
+
+;; One raw AIR-L conversion loop over untyped addresses, so callers can overlap the two streams
+;; and cross either end of memory. `shifted` selects the byte-scaled header comparison.
+(def- raw-loop ((nm str) (shifted bool) (down bool)) -> str
+  (let* ((ps (cat "((wide val) (narrow val) (start i64) (n " (if shifted "val (fix)" "i64") "))"))
+         (shl "      (= (iv8 i64) (l.shl iv (i 3)))\n"))
+    (cat
+      "  (func " nm " " ps " -> (i64)\n"
+      "    (attrs (effects read write trap div) (caps))\n"
+      "    (block entry " ps " (jump (hdr start)))\n"
+      "    (block hdr ((iv i64)) (attrs lv-bce-fh loop-header)\n"
+      (if shifted (cat shl "      (= (nb i64) (l.val.bits n))\n      (= (c b1) (l.ge iv8 nb))")
+        "      (= (c b1) (l.ge iv n))")
+      " (br c done body))\n"
+      "    (block body ()\n" (if shifted "" shl)
+      (if down
+        (cat "      (= (x f64) (l.loadx (type f64) wide iv8 (i 1) (i 11)))\n"
+             "      (= (y f32) (l.cvt.f32.f64 x))\n"
+             "      (l.storex (type f32) narrow iv (i 4) (i 11) y)\n")
+        (cat "      (= (x f32) (l.loadx (type f32) narrow iv (i 4) (i 11)))\n"
+             "      (= (y f64) (l.cvt.f64.f32 x))\n"
+             "      (l.storex (type f64) wide iv8 (i 1) (i 11) y)\n"))
+      "      (= (next i64) (l.add iv (i 1))) (jump (hdr next)))\n"
+      "    (block done () (ret iv)))\n")))
+
+;; Both header shapes of both directions; each must emit exactly one pair conversion.
+(def- raw-module () -> str
+  (cat "(air-module CvtGuards\n" (raw-loop "down" nil t) (raw-loop "down_shifted" t t)
+       (raw-loop "up" nil nil) (raw-loop "up_shifted" t nil) ")\n"))
+
+;; Replay each loop one access at a time in JS and compare the whole memory, the result and the
+;; trap. Sweeps cover every overlap distance, negative first indices, the 4 KiB guard page and the
+;; end of memory. Origin `o` renumbers the elements from `s + o` and moves both bases back by
+;; `o` elements modulo 2^64, so every access stays put while the raw bases turn negative or pass
+;; 2^31, 2^32 and 2^63. Fill bytes and 4-byte distances keep all lanes free of NaNs, whose
+;; payloads JS may change.
+(def- raw-host () -> str
+  (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+       "const trap=()=>{throw Error('OOB');};"
+       "const x=new WebAssembly.Instance(m,{host:{trap,div0:()=>{throw Error('DIV');}}}).exports;"
+       "const size=131072,low=4096,got=Buffer.from(x.memory.buffer),want=Buffer.alloc(size),init=Buffer.alloc(size);"
+       "if(got.length!==size)throw Error('memory size '+got.length);"
+       "for(let i=0;i<size;i++)init[i]=59+(Math.imul(i,2654435761)>>>13)%8;"
+       "const dv=new DataView(want.buffer,want.byteOffset,size);let cases=0,traps=0;"
+       "const at=(a,k)=>{if(a<low||a+k>size)trap();return a;};"
+       "const attempt=f=>{try{return String(f());}catch(e){return e.message;}};"
+       "const check=(name,w,r,s,n,o=0n)=>{init.copy(got);init.copy(want);const down=name.startsWith('down');"
+       "const a=attempt(()=>{let i=s;for(;i<n;i++)"
+       "if(down){const v=dv.getFloat64(at(w+8*i,8),true);dv.setFloat32(at(r+4*i,4),v,true);}"
+       "else{const v=dv.getFloat32(at(r+4*i,4),true);dv.setFloat64(at(w+8*i,8),v,true);}return BigInt(i)+o;});"
+       "const b=attempt(()=>x[name](BigInt(w-11)-8n*o,BigInt(r-11)-4n*o,BigInt(s)+o,(BigInt(n)+o)*(name.endsWith('shifted')?8n:1n)));"
+       "cases++;if(a==='OOB')traps++;"
+       "if(a!==b||!got.equals(want))throw Error([name,'wide',w,'narrow',r,'start',s,'n',n,'origin',o,'want',a,'got',b].join(' '));};"
+       "for(const f of ['down','down_shifted','up','up_shifted'])for(let n=0;n<=9;n++){"
+       "for(let s=-5;s<=2;s++)for(let d=-96;d<=96;d+=4)check(f,40000,40000+d,s,n);"
+       "for(let s=0;s<=2;s++)for(let e=-17;e<=17;e++){"
+       "check(f,low+e-8*s,40000,s,n);check(f,40000,low+e-4*s,s,n);"
+       "check(f,size+e-8*n,40000,s,n);check(f,40000,size+e-4*n,s,n);}}"
+       "const origins=[4096n,2n**35n-9n];for(const e of [28n,29n,30n,31n,32n,60n])origins.push(2n**e,-(2n**e));"
+       "for(const f of ['down','down_shifted','up','up_shifted'])for(const o of origins)for(const n of [1,2,3,4,9]){"
+       "for(let d=-80;d<=80;d+=4)check(f,40000,40000+d,0,n,o);"
+       "for(const e of [-1,0,1]){check(f,low+e,40000,0,n,o);check(f,40000,low+e,0,n,o);"
+       "check(f,size+e-8*n,40000,0,n,o);check(f,40000,size+e-4*n,0,n,o);}}"
+       "for(const f of ['down','down_shifted','up','up_shifted'])for(const h of [2**31,2**32,2**33,2**63])for(const g of [h,-h]){"
+       "check(f,g+40000,50000,0,4);check(f,40000,g+50000,0,4);check(f,g+40000,g+40000,0,4);}"
+       "if(!traps||traps===cases)throw Error('one-sided sweep');console.log(cases+' cases, '+traps+' traps');"))
+
+;; Compile the raw loops, require SIMD in all four, then run the per-access comparison.
+(def- check-guards (air out) (!io !exec !fs !fs-ro)
+  (let* ((_ (write-file air (raw-module)))
+         (_ (run (list (tk/resolve-selftest-compiler) "--call" "xa-be-wasm-airl-fixture-cli" "--" air out)))
+         (bytes (read-file out)) (de (scan/decode-and-extract bytes t)))
+    (if (and (car de) (fx= (count-ops bytes (nth 3 de) (nth 2 de) de 94 0) 2)
+             (fx= (count-ops bytes (nth 3 de) (nth 2 de) de 95 0) 2))
+      (print (cat "PASS guards: " (run (list "node" "-e" (raw-host) out))))
+      (error "a raw loop did not vectorize"))))
+
+;; Compile the same kernels with native and WebAssembly entry points at each level.
+(def- levels (native elf guest out opts) -> i64 (!io !exec !fs-ro)
+  (if (null opts) 0
+    (let* ((opt (car opts)) (_ (run (list "./build/alien" "--file" native opt "--out-elf" elf)))
+           (expected (run (list elf))))
+      (check-wasm guest out opt nil expected)
+      (check-wasm guest out opt (list "--wasm-compact") expected)
+      (check-wasm guest out opt (list "--wasm-no-simd") expected)
+      (levels native elf guest out (cdr opts)))))
+
+;; Use the same public kernels for the native oracle and the two exported functions.
+(def- suite (dir) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((native (cat dir "/native.aln")) (guest (cat dir "/guest.aln")) (elf (cat dir "/native"))
+         (out (cat dir "/guest.wasm")) (kernels (cat (conversions) (search))))
+    (write-file native (cat kernels
+      "(def- show ((n i64) (i i64)) -> i64 !io (if (fx> i n) 0 (progn (print (bits n i)) (show n (fx+ i 1)))))\n"
+      "(progn (show 0 0) (show 1 0) (show 2 0) (show 8 0) (show 9 0)\n"
+      "  (print (near 0 4.25 8.5 0.01)) (print (near 18 4.25 8.5 0.01)) (print (near 1 15.75 31.5 0.01)))\n"))
+    (write-file guest (cat kernels
+      "(export-c \"bits\" bits ((n i32) (i i32)) -> i64 :on-error -1)\n"
+      "(export-c \"near\" near ((start i32) (a f64) (b f64) (r f64)) -> i32 :on-error -1)\n(def main () -> i64 0)\n"))
+    (check-guards (cat dir "/guards.air") (cat dir "/guards.wasm"))
+    (levels native elf guest out '("-O0" "-O1" "-O2" "-Os"))))
+
+;; Never leave generated guest binaries in the source tree.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "wasm-cvt" (lambda ((dir str)) (suite dir))))

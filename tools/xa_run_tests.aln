@@ -1767,8 +1767,7 @@
 
 ;; Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
 (def xrt-mt-ml-jobs (cfg) (!fs-ro !exec)
-  (let* ((repo (get cfg "repo"))
-         (wd (if (get cfg "need-cd") repo nil))
+  (let* ((repo (get cfg "repo")) (wd (if (get cfg "need-cd") repo nil))
          (env (list (cons "PATH" (get cfg "script-path")))))
     (list
       (xrt-cmd-job "p10-mt-apple-android-ml" "" (xrt-aln-script repo "tests/multi_target/platforms/p10_mt_apple_android_ml_test.aln" nil) env wd 300)
@@ -1783,6 +1782,7 @@
       (xrt-cmd-job "wasm32-rt-diet" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_rt_diet_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-codegen-opt" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_codegen_opt_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-simd-2x128" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_simd_2x128_test.aln" nil) env wd 300)
+      (xrt-cmd-job "wasm32-simd-f64-f32-compact" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_simd_f64_f32_compact_test.aln" nil) env wd 300)
       (xrt-cmd-job "native-elf-diet" "" (xrt-aln-script repo "tests/multi_target/lib_objects/native_elf_diet_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-serial-par-r6" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_serial_par_r6_test.aln" nil) env wd 180)
       (xrt-cmd-job "r2-r3-crc32-adler32" "" (xrt-aln-script repo "tests/multi_target/runtime/r2_r3_crc32_adler32_test.aln" nil) env wd 180)
