@@ -191,26 +191,27 @@
     `(let ((__bw (u64->i64 (u64-and (u64-shr (u64-bswap (u64-or ,x 0)) 32) 4294967295))))
        (if (fixnump __bw) __bw 0)))
 
-  ;; Branchless pure-fx flush of remaining 0..31 bits into uv[p..) via one u32 write, then patch uv[p0] or copy raw s.
+  ;; Cold fallback copying raw uncompressed string s into uv[p0..] when Huffman output is not strictly shorter than s.
+  (def- u8-huff-raw-fb! ((uv !u8-vec) (p0 i64) (s str) (n i64)) -> !u8-vec
+    (u8-vec-copy-str (u8-vec-set uv p0 n) (fx+ p0 1) s))
+
+  ;; Branchless pure-fx flush of remaining 0..31 bits into uv[p..) via one u32 write, then patch uv[p0] (cold raw copy split out!).
   (def- u8-huff-finish! ((uv !u8-vec) (p0 i64) (p i64) (s str) (acc i64) (nb i64)) -> !u8-vec
     (let ((n (len s)))
       (cond
-        ((fx> p (fx+ p0 n))
-         (u8-vec-copy-str (u8-vec-set uv p0 n) (fx+ p0 1) s))
+        ((fx> p (fx+ p0 n)) (u8-huff-raw-fb! uv p0 s n))
         ((fx= nb 0)
          (let ((hlen (fx- (fx- p p0) 1)))
-           (if (fx< hlen n)
-             (u8-vec-set uv p0 (fxor 128 hlen))
-             (u8-vec-copy-str (u8-vec-set uv p0 n) (fx+ p0 1) s))))
+           (if (fx< hlen n) (u8-vec-set uv p0 (fxor 128 hlen)) (u8-huff-raw-fb! uv p0 s n))))
         (t
          (let* ((p3 (fx+ p (fxshr (fx+ nb 7) 3)))
                 (hlen (fx- (fx- p3 p0) 1)))
-           (if (and (fx< hlen n) (fx<= (fx+ p 4) (len uv)))
+           (if (and (fx< hlen n) (fx<= (fx+ p 4) (u8-vec-len uv)))
              (let* ((pad (fx- 32 nb))
                     (w32 (fxor (fxshl acc pad) (fx- (fxshl 1 pad) 1)))
                     ((u1 !u8-vec) (u8-vec-set-u32 uv p (bswap32-fx w32))))
                (u8-vec-set u1 p0 (fxor 128 hlen)))
-             (u8-vec-copy-str (u8-vec-set uv p0 n) (fx+ p0 1) s)))))))
+             (u8-huff-raw-fb! uv p0 s n)))))))
 
   ;; Cold 1-byte checked Huffman encoder into !u8-vec for >8-bit codes; rejects CTL/DEL (uv[p0]=255) and stays self-tail-recursive.
   (def- u8-huff-val-slow! ((uv !u8-vec) (ppi i64) (s str) (acc i64) (nb i64)) -> !u8-vec
@@ -711,7 +712,19 @@
             ((fx= rem mask) sb)
             (t (strbuf-clear! sb)))))))
 
-  ;; Cold end-of-stream / long-code (10..30 bit) drain for huff-dec-burst (clears sb on error; re-enters burst on >=24b refill).
+  ;; Cold 10..30-bit canonical symbol drain for huff-dec-tail (deduplicates both >=12b and >=8b long-code paths).
+  (def- huff-dec-long ((s str) (pe i64) (buf i64) (nr i64) (sb !strbuf)) -> !strbuf
+    (let* ((nb (fxand nr 127)) (pos (fxand pe 268435455)) (end (fxshr pe 28))
+           (lm (huff-refill-match-long s pos end (fxshr (fxand buf 72057594037927935) (fx- 56 nb)) nb 0)))
+      (if (or (fx< lm 0) (fx< nr 128))
+        (strbuf-clear! sb)
+        (let* ((dp (fxshr lm 42)) (k (fxand (fxshr lm 29) 31))
+               (nb3 (if (fx= dp 0) (fx- nb k) k))
+               (lbuf (cond ((fx= dp 0) (fxshl buf k)) ((fx= k 0) 0) (t (fxshl (fxand lm 536870911) (fx- 56 k))))))
+          (huff-dec-tail s (fx+ pe dp) lbuf (fxor nb3 (fx- (fxand nr -128) 128))
+                         (strbuf-push-byte! sb (fxand (fxshr lm 34) 255)))))))
+
+  ;; Cold end-of-stream / short-tail drain for huff-dec-burst (clears sb on error; re-enters burst on >=24b refill).
   (def- huff-dec-tail ((s str) (pe i64) (buf i64) (nr i64) (sb !strbuf)) -> !strbuf
     (let ((nb (fxand nr 127))
           (pos (fxand pe 268435455))
@@ -739,20 +752,7 @@
              ((not (fx= (fxand te0 16777216) 0))
               (let ((bl0 (fxand (fxshr te0 16) 15)))
                 (huff-dec-tail s pe (fxshl buf bl0) (fx- nr (fx+ 128 bl0)) (strbuf-push-byte! sb (fxand te0 255)))))
-             (t
-              (let ((lm (huff-refill-match-long s pos end (fxshr (fxand buf 72057594037927935) (fx- 56 nb)) nb 0)))
-                (if (fx< lm 0)
-                  (strbuf-clear! sb)
-                  (let* ((dp (fxshr lm 42))
-                         (k (fxand (fxshr lm 29) 31))
-                         (nb3 (if (fx= dp 0) (fx- nb k) k))
-                         (lbuf
-                           (cond
-                             ((fx= dp 0) (fxshl buf k))
-                             ((fx= k 0) 0)
-                             (t (fxshl (fxand lm 536870911) (fx- 56 k))))))
-                    (huff-dec-tail s (fx+ pe dp) lbuf (fxor nb3 (fx- (fxand nr -128) 128))
-                                   (strbuf-push-byte! sb (fxand (fxshr lm 34) 255))))))))))
+             (t (huff-dec-long s pe buf nr sb)))))
         ((fx>= nb 8)
          (let ((ent (bytes-u16-at (h2-huff-fast8-str) (fxshl (fxand (fxshr buf 48) 255) 1))))
            (if (not (fx= (fxand ent 4096) 0))
@@ -760,19 +760,7 @@
                (strbuf-clear! sb)
                (let ((bl0 (fxand (fxshr ent 8) 15)))
                  (huff-dec-tail s pe (fxshl buf bl0) (fx- nr (fx+ 128 bl0)) (strbuf-push-byte! sb (fxand ent 255)))))
-             (let ((lm (huff-refill-match-long s pos end (fxshr (fxand buf 72057594037927935) (fx- 56 nb)) nb 0)))
-               (if (or (fx< lm 0) (fx< nr 128))
-                 (strbuf-clear! sb)
-                 (let* ((dp (fxshr lm 42))
-                        (k (fxand (fxshr lm 29) 31))
-                        (nb3 (if (fx= dp 0) (fx- nb k) k))
-                        (lbuf
-                          (cond
-                            ((fx= dp 0) (fxshl buf k))
-                            ((fx= k 0) 0)
-                            (t (fxshl (fxand lm 536870911) (fx- 56 k))))))
-                   (huff-dec-tail s (fx+ pe dp) lbuf (fxor nb3 (fx- (fxand nr -128) 128))
-                                  (strbuf-push-byte! sb (fxand (fxshr lm 34) 255)))))))))
+             (huff-dec-long s pe buf nr sb))))
         (t (huff-dec-finish (fxand buf 72057594037927935) nr sb)))))
 
   ;; Compact self-tail-recursive 5-arg left-aligned 56-bit pure-fx RFC 7541 Huffman decoder into !strbuf (full __pwf, hot L1i!).
