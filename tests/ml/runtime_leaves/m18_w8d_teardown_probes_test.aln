@@ -1187,8 +1187,9 @@
          (rub (sh/exec-cmd (list ub-bin) ""))
          (_ru (check! (cat "Clang -O2 UBSan teardown probe run failed: " (at rub 1) (at rub 2))
                       (and (fx= (at rub 0) 0) (s/contains (at rub 1) "W8D_TEARDOWN_PROBES_OK")))))
+    ;; Fair scheduling keeps a polling thread from starving the others: 21 s here instead of over 1,300 s.
     (if (not (null vg))
-      (let ((rvg (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
+      (let ((rvg (sh/exec-cmd (list (str vg) "--fair-sched=yes" "--error-exitcode=99" "--leak-check=full"
                                     "--errors-for-leak-kinds=all" "-q" vg-bin) "")))
         (check! (cat "Valgrind Memcheck teardown probe failed: " (at rvg 2))
                 (and (fx= (at rvg 0) 0) (s/contains (at rvg 1) "W8D_TEARDOWN_PROBES_OK"))))
