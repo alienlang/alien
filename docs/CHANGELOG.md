@@ -60,6 +60,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.
 
+- Fixed Chrome boxing wide [AudioWorklet](audio-dsp.md) ring cursors and sample positions during successive shared-memory swaps.
 - Fixed [AudioWorklet](audio-dsp.md) hot swaps allocating boxed timestamps when the sample counter crosses 2^31 or wraps.
 - Fixed a GCC 13+ `-O1 -Werror` build failure (`-Wstringop-overread`) in the [AlienTouch](touch.md) SHA-256 header.
 - Removed a garbage-collection source from the [audio_rt AudioWorklet](audio-dsp.md) hot swap: replayed events no longer
