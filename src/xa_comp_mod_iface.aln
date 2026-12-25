@@ -2541,12 +2541,7 @@
     (if (fx< n 64)
       (xa-air-opt-h-inline-local-fns-pgo funcs data-kinds pgo)
       (let* ((rets-map (xa-air-m4b-inl-rets-map funcs (map)))
-             (cand-map (if (fx< n 256)
-                         (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))
-                         (let* ((k 8) (q (fx/ n k)) (r (fx- n (fx* q k)))
-                                (rv (pmap-vec xa-air-m4b-inl-cands-worker
-                                      (xa-air-m4b-inl-cands-tasks funcs 0 k q r data-kinds rets-map nil))))
-                           (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))))
+             (cand-map (xa-air-m4b-inl-build-cands funcs data-kinds rets-map n 256)))
         (xa-air-m4b-inl-pass-loop-pgo funcs data-kinds rets-map cand-map
           (if (xa-air-opt-par-any-loop-opt-p funcs) 4 2) pgo (xa-pgo-airh-init-room funcs))))))
 
