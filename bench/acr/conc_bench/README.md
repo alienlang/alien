@@ -170,7 +170,7 @@ The baseline is the [published Wave 11 `0a13caa9c` scorecard](https://github.com
 
 ## How to Reproduce
 
-Use a clean checkout of [`d8b183b289`](https://github.com/alienlang/alien/commit/d8b183b2893a447981ea72e273dc561c0a68ff4c) with the [native bootstrap compiler](../../../docs/language-intro.md#quickstart) installed. Rebuild the compiler and tools in that checkout rather than reusing another revision's `build/alien`.
+Use a clean checkout with the [native bootstrap compiler](../../../docs/language-intro.md#quickstart) installed. Rebuild the compiler and tools in that checkout rather than reusing another revision's `build/alien`. The recorded run used [`d8b183b289`](https://github.com/alienlang/alien/commit/d8b183b2893a447981ea72e273dc561c0a68ff4c), whose runner was a Bash script with the same settings, commands and JSON format.
 
 ```bash
 make -j4 compiler NO_CACHE=1 && make -j4 tools
@@ -179,12 +179,12 @@ make -j4 compiler NO_CACHE=1 && make -j4 tools
 IDLE16=64,66,68,70,72,74,76,78,144,146,148,150,152,154,156,158
 command -v taskset >/dev/null && [ "$(taskset -c "$IDLE16" nproc)" = 16 ] || exit 1
 RUNS=7 WORKERS=4 UPDATE_BENCH_DOCS=0 OUT_JSON="$(mktemp)" \
-  taskset -c "$IDLE16" bash bench/acr/conc_bench/run_conc_bench.sh
+  taskset -c "$IDLE16" ./build/alien-run --lib-dir lib bench/acr/conc_bench/run_conc_bench.aln
 
-# Syntax check Node.js and runner scripts, and format check the Alien benchmark source
+# Syntax check the Node.js source, format check the Alien sources, and test the runner with stub toolchains
 node --check bench/acr/conc_bench/bench_node.js
-bash -n bench/acr/conc_bench/run_conc_bench.sh
-./build/alien-fmt --check bench/acr/conc_bench/bench_alien.aln
+./build/alien-fmt --check bench/acr/conc_bench/*.aln
+./build/alien-run --lib-dir lib tests/regress/conc/conc_bench_runner_test.aln
 ```
 
 ## Files
@@ -196,5 +196,6 @@ bash -n bench/acr/conc_bench/run_conc_bench.sh
 - `bench_c.c`: C implementation (POSIX pthreads mutex/condvar channels, 4-worker `SO_REUSEPORT` `epoll`)
 - `bench_rust.rs`: Rust stdlib implementation (`std::thread`, `mpsc`, multi-threaded `std::net::TcpListener`)
 - `http_loadgen.go`: Shared HTTP/1.1 keep-alive load generator used identically against all 6 servers
-- `run_conc_bench.sh`: Reproducible runner compiling/checking all 6 languages, verifying checksum parity, printing the Markdown table, and writing `results.json`
+- `run_conc_bench.aln`: Reproducible runner compiling/checking all 6 languages, verifying checksum parity, printing a summary list, and writing `results.json` (`--help` lists the settings)
+- `conc_bench_core.aln`: Pure part of the runner: settings, workloads, sample checks, medians and report text
 - `results.json`: Structured JSON results from the latest full run

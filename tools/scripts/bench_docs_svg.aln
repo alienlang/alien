@@ -1898,7 +1898,7 @@
                            "Median of " (str runs) " runs" mdot-sep
                            "Stdlib-only (0 external packages)"
                            (if chk-ok (cat mdot-sep "Verified identical checksums") ""))
-                      "Concurrency data unavailable (run ./bench/acr/conc_bench/run_conc_bench.sh to populate)"))
+                      "Concurrency data unavailable (run ./bench/acr/conc_bench/run_conc_bench.aln to populate)"))
            (title "Concurrency Comparison (Alien ACR vs. Go, Erlang, Node.js, C & Rust)")
            (desc "Four-panel comparison of actor ping-pong, HTTP/1.1 keep-alive throughput, 1,000-actor ring, and actor churn across Alien ACR, Go, Erlang, Node.js, C, and Rust.")
            (acc1 (svg-card-head w h title desc (xesc title) "15.0" (xesc sub-txt) "11.2"))

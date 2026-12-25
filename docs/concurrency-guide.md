@@ -836,7 +836,7 @@ build/alien --acr --target aarch64-linux -O2 --lib-dir lib \
 make test-acr      # x86-64 strict test suite (217 checks)
 make test-acr-a64  # AArch64 QEMU test suite (51 checks)
 make bench-acr     # head-to-head ACR vs stock benchmark suite
-./bench/acr/conc_bench/run_conc_bench.sh  # 6-language concurrency & HTTP/1.1 benchmark suite
+./bench/acr/conc_bench/run_conc_bench.aln  # 6-language concurrency & HTTP/1.1 benchmark suite
 ```
 
 ### Runtime Environment Variables (`ALIEN_ACR_*`)
