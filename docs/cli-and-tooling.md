@@ -679,10 +679,13 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     See [verification and limits](verification-and-security.md) and the [proof suite](../bench/verify/tiff_checked/).
 - **`make verify-tv`:** Kernel-checks and `#print axioms`-audits all 8 Init-only Lean 4.36.0 Translation Validation kernel modules under [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`; 179 public / 501 total theorems, `0 sorry` (zero skipped proof steps inside Lean), standard axioms only; also run by `make verify` and `make check`; see [Translation Validation](translation-validation.md)).
 - **`make verify-acr` / `verify-ml` / `verify-moe` / `verify-diffusion` / `verify-crypto-lean` / `verify-crypto` / `verify-mvc` / `verify-wave6`:**
-  - `verify-acr` (`bench/verify/acr/*.lean`, 19 files), `verify-ml` (`bench/verify/ml/*.lean`, 13 files, 798 public / 842 total theorems,
+  - `verify-acr` (`bench/verify/acr/*.lean`, 19 files), `verify-ml` (`bench/verify/ml/*.lean`, 15 files, 860 public / 918 total theorems,
     including `ServingSafetyProofs.lean`, `RecSysProofs.lean`, the extracted RecSys serving,
     static and dynamic DCN-V2 launch helpers (74 public / 80 total theorems plus three generated
-    bridges, 17 live training plans with 54 launches, and eight wiring faults), OCP MXFP/CDNA4 contracts and their production-fault gates, and `PureAlnGpuProofs.lean` plus pure
+    bridges, 17 live training plans with 54 launches, and eight wiring faults), wide DCN-V2 geometry
+    and Split-K workspace sizing (58 public / 72 total plus four generated bridges, 30 plans,
+    27 scalar faults, 39 wiring faults and 8,192 native/Lean input pairs), OCP MXFP/CDNA4 contracts
+    and their production-fault gates, and `PureAlnGpuProofs.lean` plus pure
     Lean+Alien `pure_aln_gpu_bridge_test.aln`), `verify-moe` (`bench/verify/moe/*.lean`, 4 Init-only Lean
     4.36.0 modules, 113 public / 113 total theorems covering AlienMoE router tie-break/NaN order,
     zero-atomic chunked dispatch bijection, OOB fault safety, and 5-step `__shfl_up_sync` 4-warp `C == 1`
@@ -1271,7 +1274,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make check-ci-coverage`:** Runs [`tools/ci/check_ci_coverage.aln`](../tools/ci/check_ci_coverage.aln) (`--self-test` + live repo audit, `< 1 s`, engine in [`tools/ci/ci_coverage.aln`](../tools/ci/ci_coverage.aln), also run from the trusted ref by `check_pre_push.aln` and live in CI `core-and-mt`): fails closed on workflow mirror drift between `.github/workflows/multi-target.yml` and [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml), any `Makefile` `test-*` target neither invoked in CI nor audited in [`tools/ci/ci_test_allowlist.sexp`](../tools/ci/ci_test_allowlist.sexp), or any `tests/<domain>/` directory with `.aln` tests not exercised by a `Makefile` `test-*` target.
 - **`make check-lean-extraction`:** Runs
   [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full
-  parallel across 142 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
+  parallel across 144 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
   Uses only `build/alien`, `build/alien-lean`, and `build/alien-run` to verify byte-exact freshness of all
   `alien-lean` `*Extracted.lean` / `*Contracts.lean` files, Typed Alien-S / OS extractions,
   `AlienOsWholeSystemCert.lean`, `AdspCertificates.lean`, `AlienPicPrivacyCert.lean`, browser SHA-256/caller

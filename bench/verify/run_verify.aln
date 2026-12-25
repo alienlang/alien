@@ -8,7 +8,6 @@
 (import str :as s)
 (import sjson :as j)
 (import cli :as cli)
-(import testkit :as tk)
 (import opt_law_obligations :as olo)
 (import rv_pins :as rvp)
 (import rv_w7_vectors :as rvw7)
@@ -3629,6 +3628,8 @@
     (vec "DcnLaunchExtracted" 'extracted-typed "bench/verify/ml/DcnLaunchExtracted.lean"
          "lib/ml/cuda_dcn_tc_gemm.aln,lib/ml/cuda_dcn_tc_dyn.aln"
          "@manifest-slice-modules:bench/verify/ml/dcn_launch_roots.txt")
+    (vec "DcnWideExtracted" 'extracted-typed "bench/verify/ml/DcnWideExtracted.lean"
+         "lib/ml/cuda_dcn_tc_dyn.aln" "@manifest-slice-modules:bench/verify/ml/dcn_wide_roots.txt")
     (vec "OcpMxfpCdna4Extracted" 'extracted-typed "bench/verify/ml/OcpMxfpCdna4Extracted.lean"
          "lib/ml/ocp_mxfp_cdna4_contracts.aln" nil)
     (vec "AlienTypedPrelude" 'support-lib "bench/verify/AlienTypedPrelude.lean" nil nil)
@@ -11708,12 +11709,12 @@
          ((null (member "RecSysServingKernelExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import RecSysServingKernelExtracted'")))
          (t (cons 'ok nil)))))
-    ((equal label "DcnLaunchProofs.lean")
-     (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "DcnLaunchExtracted"))))
+    ((or (equal label "DcnLaunchProofs.lean") (equal label "DcnWideProofs.lean"))
+     (let* ((imps (rv-lean-file-imports raw)) (ext (s/replace-all label "Proofs.lean" "Extracted"))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" ext))))
        (cond
          ((not (null bad)) (cons 'err (cat label ": forbidden DCN launch import '" bad "'")))
-         ((null (member "DcnLaunchExtracted" imps)) (cons 'err (cat label ": missing mandatory 'import DcnLaunchExtracted'")))
+         ((null (member ext imps)) (cons 'err (cat label ": missing mandatory 'import " ext "'")))
          (t (cons 'ok nil)))))
     ((equal label "OcpMxfpCdna4Proofs.lean")
      (let* ((imps (rv-lean-file-imports raw))

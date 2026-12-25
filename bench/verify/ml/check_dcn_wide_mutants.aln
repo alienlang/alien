@@ -1,0 +1,446 @@
+#!/usr/bin/env alien-run
+;;; DCN wide geometry: confirm live plan mismatches, then refute each clean
+;;; declaration's exact quantified type against a fresh production extraction.
+;;; Mixed modules test representation faults independently of arithmetic faults.
+(import sh :as sh)
+(import str :as s)
+(import ml.cuda_attn_util :as u)
+(import ml.cuda_dcn_tc_wide :as w)
+(import ml.cuda_dcn_tc_bwd :as p)
+
+;; Exercise the production functions directly, including wraparound outside
+;; valid shapes. Rotate the two axes across the same set of 8192 distinct inputs.
+(def- boundary ((i i64)) -> i64
+  (let* ((base (nth (fx/ i 256) (list -1152921504606846848 -1073741824 -4096 -2048 -1024 -512 -256 0
+                                     256 512 768 1024 1280 1536 1792 2048 3072 4096 8192 16384 32768 65536
+                                     1048576 16777216 134217728 536870912 1073741824 2147483648 4294967296
+                                     1099511627776 576460752303423488 1152921504606846848))))
+    (fx+ base (fx- (fxmod i 256) 128))))
+
+;; Send native outputs and their inputs to the extracted evaluator. The live
+;; Split-K diagonal uses D,D,B even when the forward grid is asymmetric.
+(def- vectors ((i i64) (acc (list str))) -> str
+  (if (fx= i 8192) (string-join (reverse acc) "\n")
+    (let* ((b (boundary i)) (d (boundary (fxmod (fx+ (fx* i 4051) 19) 8192)))
+           (line (string-join (list (str b) (str d) (str (u/ceil-div b 128)) (str (w/dcn-tc-wide-grid-x b d))
+                                   (str (w/dcn-tc-wide-block)) (str (w/dcn-tc-wide-zero-db-grid-x d)) (str (w/dcn-tc-wide-zero-db-block))
+                                   (str (p/dcn-tc-bwd-prep8w-grid-x d)) (str (p/dcn-tc-bwd-prep8w-grid-y b d))
+                                   (str (w/dcn-tc-wide-bwd-dw-grid-x d d)) (str (w/dcn-tc-wide-bwd-dw-splits d d b))
+                                   (str (w/dcn-tc-wide-bwd-dw-grid-y d d b)) (str (w/dcn-tc-wide-bwd-dw-block))
+                                   (str (w/dcn-tc-wide-bwd-dw-smem-bytes)) (str (w/dcn-tc-wide-bwd-dw-ws-elems d d b))
+                                   (str (w/dcn-tc-wide-bwd-dw-red-grid-x d d))) " ")))
+      (vectors (fx+ i 1) (cons line acc)))))
+
+;; No oracle arithmetic here: evaluate the exact native companions just built.
+(def- parity! ((dir str) (lean str)) -> bool (!io !fs !exec !try)
+  (let* ((file (cat dir "/Parity.lean")) (data (cat dir "/vectors")) (_v (write-file data (vectors 0 nil)))
+         (_w (write-file file (cat
+           "import DcnWideExtracted\nopen DcnWideExtracted.AlienNative\n"
+           "def main (args : List String) : IO Unit := do\n"
+           "  let text <- IO.FS.readFile args.head!\n  let rows := text.splitOn \"\\n\"\n"
+           "  unless rows.length == 8192 do throw (IO.userError \"short sample\")\n"
+           "  for line in rows do\n    let xs := line.splitOn \" \"\n"
+           "    let b := Int64.ofInt xs[0]!.toInt!\n    let d := Int64.ofInt xs[1]!.toInt!\n"
+           "    let ys := [ml_cuda_attn_util_ceil_div b 128, ml_cuda_dcn_tc_wide_dcn_tc_wide_grid_x b d,\n"
+           "      ml_cuda_dcn_tc_wide_dcn_tc_wide_block, ml_cuda_dcn_tc_wide_dcn_tc_wide_zero_db_grid_x d,\n"
+           "      ml_cuda_dcn_tc_wide_dcn_tc_wide_zero_db_block, ml_cuda_dcn_tc_bwd_dcn_tc_bwd_prep8w_grid_x d,\n"
+           "      ml_cuda_dcn_tc_bwd_dcn_tc_bwd_prep8w_grid_y b d, ml_cuda_dcn_tc_dw_dcn_tc_wide_bwd_dw_grid_x d d,\n"
+           "      ml_cuda_dcn_tc_dw_dcn_tc_wide_bwd_dw_splits d d b, ml_cuda_dcn_tc_dw_dcn_tc_wide_bwd_dw_grid_y d d b,\n"
+           "      ml_cuda_dcn_tc_dw_dcn_tc_wide_bwd_dw_block, ml_cuda_dcn_tc_dw_dcn_tc_wide_bwd_dw_smem_bytes,\n"
+           "      ml_cuda_dcn_tc_dw_dcn_tc_wide_bwd_dw_ws_elems d d b, ml_cuda_dcn_tc_dw_dcn_tc_wide_bwd_dw_red_grid_x d d]\n"
+           "    unless (ys.map (fun x => toString x.toInt)) == xs.drop 2 do throw (IO.userError (line ++ toString ys))\n"
+           "  IO.println \"8192/8192\"\n")))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" "--run" file data) "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 2) "") (equal (s/trim (at r 1)) "8192/8192"))
+      (progn (print "[PASS] Native/Lean parity: 8192 pairs x 14 roots") t) (error (cat "parity: " (at r 1) (at r 2))))))
+
+;; Source, single edit, expected first planner failure, first broken proof, refutations.
+(def- cases () -> (list (tuple str str str str str (list str)))
+  (list
+    (vec "cuda_attn_util" "-> i64\n    (fx/ (fx+ a (fx- b 1)) b))"
+      "-> i64\n    (fx/ a b))" "257x136/plan" "tiles_exact"
+      (list "prep_chunk 257 136"))
+    (vec "cuda_dcn_tc_wide" "(au/ceil-div m 64) (au/ceil-div n 128)"
+      "(fx/ m 128) (au/ceil-div n 128)" "257x160/plan" "wide_exact"
+      (list "wide_exact 257 160" "wide_capacity 257 128" "wide_launch 64 128" "wide_owner 257 160 256 159" "wide_batch_growth 128 128 1" "wide_merge 64 64 128" "wide_bridge 257 160"))
+    (vec "cuda_dcn_tc_wide" "(au/ceil-div m 64) (au/ceil-div n 128)"
+      "(au/ceil-div m 64) (au/ceil-div n 64)" "257x160/plan" "wide_exact"
+      (list "wide_balance 257 160"))
+    (vec "cuda_dcn_tc_wide" "(def dcn-tc-wide-block () -> i64 128)"
+      "(def dcn-tc-wide-block () -> i64 64)" "257x160/plan" "wide_warps"
+      (list "wide_warps 1 0 0"))
+    (vec "cuda_dcn_tc_wide" "(au/ceil-div d 512)"
+      "(fx/ d 512)" "257x136/plan" "zero_exact"
+      (list "zero_exact 136" "zero_tail 136" "zero_scalar 136 135" "zero_bridge 136"))
+    (vec "cuda_dcn_tc_wide" "(au/ceil-div d 512)"
+      "(au/ceil-div d 128)" "257x136/plan" "zero_exact"
+      (list "zero_address 136 1 0" "zero_growth 128 256"))
+    (vec "cuda_dcn_tc_wide" "(def dcn-tc-wide-zero-db-block () -> i64 128)"
+      "(def dcn-tc-wide-zero-db-block () -> i64 64)" "257x136/plan" "zero_vector"
+      (list "zero_vector 512 511"))
+    (vec "cuda_dcn_tc_bwd" "(au/ceil-div n 256)"
+      "(fx/ n 256)" "2049x384/plan" "prep_columns"
+      (list "prep_columns 384" "prep_vector 384 383" "prep_padding 384 0" "prep_x_bridge 384"))
+    (vec "cuda_dcn_tc_bwd" "(au/ceil-div n 256)"
+      "(au/ceil-div n 128)" "257x136/plan" "prep_columns"
+      (list "prep_zero_packing 136" "prep_wide_packing 257 136"))
+    (vec "cuda_dcn_tc_bwd" "(t 32)))"
+      "(t 64)))" "257x136/plan" "prep_rows"
+      (list "prep_rows 257 136" "prep_y_bridge 257 136"))
+    (vec "cuda_dcn_tc_bwd" "((fx>= n 2048) 64)"
+      "((fx>= n 2048) 128)" "129x2048/plan" "prep_rows"
+      (list "prep_wide_stride 129 2048"))
+    (vec "cuda_dcn_tc_bwd" "((fx>= n 1024) 14)"
+      "((fx>= n 1024) 16)" "1793x1024/plan" "prep_rows"
+      (list "prep_mid_saturation 1793 1024"))
+    (vec "cuda_dcn_tc_bwd" "(fx>= m 4096)) 28)"
+      "(fx>= m 4096)) 1)" "4096x1024/plan" "prep_rows"
+      (list "prep_monotone 4095 4096 1024" "prep_threshold 1024"))
+    (vec "cuda_dcn_tc_bwd" "(fx>= m 4096)) 54)"
+      "(fx>= m 4096)) 55)" "4096x512/plan" "prep_rows"
+      (list "prep_limits 4096 512" "prep_partition 4125 512 4124"))
+    (vec "cuda_dcn_tc_bwd" "((fx> g cap) cap)"
+      "((fx> g cap) g)" "1024x512/plan" "prep_rows"
+      (list "prep_grid_budget 2049 32767"))
+    (vec "cuda_dcn_tc_dw" "-> i64\n    (fx* (au/ceil-div m 64) (au/ceil-div n 128))"
+      "-> i64\n    (fx* (au/ceil-div m 128) (au/ceil-div n 128))" "257x128/plan" "dw_layout"
+      (list "dw_layout 128 128" "dw_square_limit 672" "dw_x_bridge 128 128"))
+    (vec "cuda_dcn_tc_dw" "-> i64\n    (fx* (au/ceil-div m 64) (au/ceil-div n 128))"
+      "-> i64\n    (fx* (au/ceil-div m 64) (au/ceil-div n 64))" "257x128/plan" "dw_layout"
+      (list "dw_rows 128 128 2"))
+    (vec "cuda_dcn_tc_dw" "(au/ceil-div k 64)"
+      "(fx/ k 64)" "449x128/plan" "split_exact"
+      (list "split_exact 128 128 449" "split_direct 128 128 449" "split_growth 128 128 511 512" "split_bridge 128 128 449"))
+    (vec "cuda_dcn_tc_dw" "(au/ceil-div 96 tiles)"
+      "(fx/ 96 tiles)" "2049x384/plan" "split_exact"
+      (list "split_occupancy 384 384 2049" "split_threshold 384 384 2049 6"))
+    (vec "cuda_dcn_tc_dw" "((fx> s1 16) 16)"
+      "((fx> s1 16) 17)" "4289x128/plan" "split_exact"
+      (list "split_saturation 128 128 4289"))
+    (vec "cuda_dcn_tc_dw" "(fx<= max-s 1)) 1"
+      "(fx<= max-s 1)) 2" "257x128/plan" "split_exact"
+      (list "split_bounds 128 128 257"))
+    (vec "cuda_dcn_tc_dw" "-> i64\n    (dcn-tc-wide-bwd-dw-splits m n k)"
+      "-> i64\n    (dcn-tc-wide-bwd-dw-splits m n (fx* k 2))" "257x128/kernel" "dw_reduction_gate"
+      (list "dw_reduction_gate 128 128 257" "dw_four_budget 128 128 257" "dw_y_bridge 128 128 257"))
+    (vec "cuda_dcn_tc_dw" "(def dcn-tc-wide-bwd-dw-block () -> i64 128)"
+      "(def dcn-tc-wide-bwd-dw-block () -> i64 64)" "257x128/plan" "dw_threads"
+      (list "dw_threads 63 127"))
+    (vec "cuda_dcn_tc_dw" "(def dcn-tc-wide-bwd-dw-smem-bytes () -> i64 73728)"
+      "(def dcn-tc-wide-bwd-dw-smem-bytes () -> i64 49152)" "257x128/plan" "dw_stage"
+      (list "dw_stage 2 0"))
+    (vec "cuda_dcn_tc_dw" "(if (fx<= s 1) 1"
+      "(if (fx<= s 1) 0" "257x128/plan" "space_exact"
+      (list "space_budget 128 128 257"))
+    (vec "cuda_dcn_tc_dw" " s) 8192))))"
+      " s) 4096))))" "449x128/plan" "space_exact"
+      (list "space_exact 128 128 449" "space_slot 128 128 449 1 1 8191" "space_inverse 128 128 449 32767" "space_bridge 128 128 449"))
+    (vec "cuda_dcn_tc_dw" "(dcn-tc-wide-bwd-dw-grid-x m n) 8)"
+      "(dcn-tc-wide-bwd-dw-grid-x m n) 4)" "449x128/plan" "red_layout"
+      (list "red_layout 128 128" "red_partition 128 128 15" "red_work 128 128 449" "red_bridge 128 128"))))
+
+;; Fail closed on a missed or ambiguous anchor, including a declaration format change.
+(def- change ((src str) (old str) (new str)) -> str !try
+  (if (fx= (len (s/split-str src old)) 2) (s/replace-all src old new) (error (cat "non-unique anchor: " old))))
+
+;; Compile the same plan probe against either the live checkout or scratch modules.
+;; Return its verdict line, never a compile failure or an error outside the live planner.
+(def- probe! ((root str) (code i64)) -> str (!io !fs-ro !exec !try)
+  (let* ((probe "bench/verify/ml/check_dcn_wide_plans.aln")
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" (cat root "/lib") (cat root "/" probe)) "")) (msg (s/trim (at r 1))))
+    (if (and (fx= (at r 0) code) (equal (at r 2) "") (s/starts-with msg (if (fx= code 0) "[PASS] " "[MISMATCH] "))) msg
+      (error (cat "unexpected plan result: " msg (at r 2))))))
+
+;; Pin the fixture count so a deleted plan cannot pass unnoticed.
+(def- clean! ((root str)) -> bool (!io !fs-ro !exec !try)
+  (let ((msg (probe! root 0)))
+    (if (equal msg "[PASS] DCN wide: 30 plans") (progn (print msg) t) (error (cat "unexpected clean result: " msg)))))
+
+;; First planner failure, skipping metadata differences reported for the same fixture.
+(def- first-plan ((xs (list str))) -> str
+  (cond ((null xs) "") ((s/ends-with (car xs) "/registry") (first-plan (cdr xs))) (t (car xs))))
+
+;; A scalar fault must break a live plan, first at the expected shape. All but one change its record.
+;; Doubling K only in grid Y instead launches a reduction that the registry does not list.
+(def- scalar! ((root str) (expected str)) -> bool (!io !fs-ro !exec !try)
+  (let ((msg (probe! root 1)))
+    (if (equal (first-plan (cdr (s/split-ws msg))) expected) (progn (print (cat "[KILLED] planner " expected)) t)
+      (error (cat "unexpected first plan: " msg)))))
+
+;; Fault, live-source anchor, replacement, failure kinds, and the exact set of failing fixtures.
+;; Registry means wrong metadata, kernel an unregistered launch, plan a wrong record, and
+;; trap a planner error on a valid configuration.
+(def- wirings () -> (list (tuple str str str (list str) str))
+  (list
+    (vec "forward axes" "(wide (twide/dcn-tc-wide-grid-x b d))" "(wide (twide/dcn-tc-wide-grid-x d b))"
+      (list "plan") (cat "257x160 257x128 448x128 2049x384 14081x128 1793x1024 129x2048 1088x512x2 1088x512x2-kn 257x128x4 448x128x4 513x128x5 "
+           "513x128x5-kn 1153x576x5 1024x544-det 1088x544x2-det 1088x544x2-kn"))
+    (vec "forward block" "(wide (twide/dcn-tc-wide-block))" "(wide 256)"
+      (list "plan") (cat "257x160 257x128 448x128 449x128 1024x512 2049x384 4289x128 14081x128 4096x512 1793x1024 129x2048 1088x512x2 "
+           "1088x512x2-kn 1024x512x5 257x128x4 448x128x4 449x128x4 513x128x5 513x128x5-kn 1153x576x5 1024x512x6 1024x512x8 infer "
+           "1024x512-det 1024x544-det 1088x544x2-det 1088x544x2-kn"))
+    (vec "prep row axes" "(tbwd/dcn-tc-bwd-prep8w-grid-x d) (tbwd/dcn-tc-bwd-prep8w-grid-y b d) 256 0"
+      "(tbwd/dcn-tc-bwd-prep8w-grid-x d) (tbwd/dcn-tc-bwd-prep8w-grid-y d b) 256 0"
+      (list "plan") (cat "257x136 257x160 257x128 448x128 449x128 1024x512 2049x384 4289x128 14081x128 4096x512 1793x1024 4096x1024 129x2048 "
+           "17x32760 1088x512x2 1088x512x2-kn 1024x512x5 257x128x4 448x128x4 449x128x4 513x128x5 513x128x5-kn 1153x576x5 1024x512x6 "
+           "1024x512x8"))
+    (vec "prep X cap" "(tbwd/dcn-tc-bwd-prep8w-grid-x d) (tbwd/dcn-tc-bwd-prep8w-grid-y b d) 256 0"
+      "(let ((x (tbwd/dcn-tc-bwd-prep8w-grid-x d))) (if (fx> x 64) 64 x)) (tbwd/dcn-tc-bwd-prep8w-grid-y b d) 256 0"
+      (list "plan") "17x32760")
+    (vec "dW shared memory" "(twide/dcn-tc-wide-bwd-dw-name dt) gx gy bx sm" "(twide/dcn-tc-wide-bwd-dw-name dt) gx gy bx 0"
+      (list "plan") (cat "257x128 448x128 449x128 1024x512 2049x384 4289x128 14081x128 4096x512 1088x512x2 1088x512x2-kn 1024x512x5 513x128x5 "
+           "513x128x5-kn 1153x576x5 1024x512x6"))
+    (vec "dW argument order" "(_cu/wr 'f32 (_cu/rref w0))\n                                       (_cu/u32a d)"
+      "(_cu/wr 'f32 (_cu/rref w0))\n                                       (_cu/u32a 0) (_cu/u32a d)"
+      (list "plan") (cat "257x128 448x128 449x128 1024x512 2049x384 4289x128 14081x128 4096x512 1088x512x2 1088x512x2-kn 1024x512x5 513x128x5 "
+           "513x128x5-kn 1153x576x5 1024x512x6"))
+    (vec "dw4 layer axis" "(twide/dcn-tc-wide-bwd-dw4-name dt) gx gy 4 bx sm" "(twide/dcn-tc-wide-bwd-dw4-name dt) gx gy 1 bx sm"
+      (list "plan") "1024x512x5 257x128x4 448x128x4 449x128x4 513x128x5 513x128x5-kn 1153x576x5 1024x512x6 1024x512x8")
+    (vec "red4 workspace alias" "(_cu/rd 'f32 (_cu/rref w2)) (_cu/rd 'f32 (_cu/rref w3))"
+      "(_cu/rd 'f32 (_cu/rref w2)) (_cu/rd 'f32 (_cu/rref w2))"
+      (list "plan") "1024x512x5 449x128x4 513x128x5 513x128x5-kn 1153x576x5 1024x512x6 1024x512x8")
+    (vec "batched workspace from D" "(twide/dcn-tc-wide-bwd-dw-ws-elems d d b) layers nil"
+      "(twide/dcn-tc-wide-bwd-dw-ws-elems d d d) layers nil"
+      (list "plan") "1024x512x5 449x128x4 513x128x5 513x128x5-kn 1153x576x5 1024x512x6 1024x512x8")
+    (vec "auto prep row axes" "(if p8w (tbwd/dcn-tc-bwd-prep8w-grid-y b d)" "(if p8w (tbwd/dcn-tc-bwd-prep8w-grid-y d b)"
+      (list "plan") "1024x512-det 1024x544-det 1088x544x2-det 1088x544x2-kn")
+    (vec "registry splits from D" "(twide/dcn-tc-wide-bwd-dw-splits d d b)) (bx" "(twide/dcn-tc-wide-bwd-dw-splits d d d)) (bx"
+      (list "registry" "kernel") "449x128 2049x384 4289x128 14081x128 449x128x4 513x128x5 513x128x5-kn")
+    (vec "registry split axes" "(twide/dcn-tc-wide-bwd-dw-splits d d b)) (bx" "(twide/dcn-tc-wide-bwd-dw-splits b d d)) (bx"
+      (list "registry" "kernel") "449x128 2049x384 4289x128 14081x128 4096x512 449x128x4 513x128x5 513x128x5-kn")
+    (vec "registry red4 above two" "(and has4 (fx> s 1))" "(and has4 (fx> s 2))"
+      (list "registry" "kernel") "449x128x4 513x128x5 513x128x5-kn")
+    (vec "registry red above two" "(and has1 (fx> s 1))" "(and has1 (fx> s 2))"
+      (list "registry" "kernel") "449x128 513x128x5 513x128x5-kn")
+    (vec "registry dw4 zero shared memory" "(twide/dcn-tc-wide-bwd-dw4-ptx dt) bx sm)" "(twide/dcn-tc-wide-bwd-dw4-ptx dt) bx 0)"
+      (list "registry") "1024x512x5 257x128x4 448x128x4 449x128x4 513x128x5 513x128x5-kn 1153x576x5 1024x512x6 1024x512x8")
+    (vec "registry dW zero shared memory" "(twide/dcn-tc-wide-bwd-dw-ptx dt) bx sm)" "(twide/dcn-tc-wide-bwd-dw-ptx dt) bx 0)"
+      (list "registry") (cat "257x128 448x128 449x128 1024x512 2049x384 4289x128 14081x128 4096x512 1088x512x2 1088x512x2-kn 1024x512x5 513x128x5 "
+           "513x128x5-kn 1153x576x5 1024x512x6"))
+    (vec "registry block and shared memory swap" "(twide/dcn-tc-wide-bwd-dw-ptx dt) bx sm)" "(twide/dcn-tc-wide-bwd-dw-ptx dt) sm bx)"
+      (list "registry") (cat "257x128 448x128 449x128 1024x512 2049x384 4289x128 14081x128 4096x512 1088x512x2 1088x512x2-kn 1024x512x5 513x128x5 "
+           "513x128x5-kn 1153x576x5 1024x512x6"))
+    (vec "registry dw4 single-layer PTX" "(twide/dcn-tc-wide-bwd-dw4-ptx dt) bx sm)" "(twide/dcn-tc-wide-bwd-dw-ptx dt) bx sm)"
+      (list "registry") "1024x512x5 257x128x4 448x128x4 449x128x4 513x128x5 513x128x5-kn 1153x576x5 1024x512x6 1024x512x8")
+    (vec "registry deterministic dX omitted" "(and fast det-dx)" "(and fast nil)"
+      (list "registry" "kernel") "1088x544x2-det")
+    (vec "fused backward axes" "(twide/dcn-tc-wide-grid-x b d) 1 (twide/dcn-tc-wide-block) 0 args"
+      "(twide/dcn-tc-wide-grid-x d b) 1 (twide/dcn-tc-wide-block) 0 args"
+      (list "plan") "1088x512x2 1088x512x2-kn 257x128x4 448x128x4 513x128x5 513x128x5-kn 1153x576x5")
+    (vec "zero_db4 one tile" "(twide/dcn-tc-wide-zero-db-name) gx 1 bx 0" "(twide/dcn-tc-wide-zero-db-name) 1 1 bx 0"
+      (list "plan") "1153x576x5")
+    (vec "red4 above two" "(if (fx> gy 1)\n                       (pe-klaunch pk kids (twide/dcn-tc-wide-bwd-dw-red4-name dt)"
+      "(if (fx> gy 2)\n                       (pe-klaunch pk kids (twide/dcn-tc-wide-bwd-dw-red4-name dt)"
+      (list "plan") "449x128x4 513x128x5 513x128x5-kn")
+    (vec "red4 from one" "(if (fx> gy 1)\n                       (pe-klaunch pk kids (twide/dcn-tc-wide-bwd-dw-red4-name dt)"
+      "(if (fx>= gy 1)\n                       (pe-klaunch pk kids (twide/dcn-tc-wide-bwd-dw-red4-name dt)"
+      (list "kernel") "257x128x4 448x128x4")
+    (vec "red4 fixed split" "(_cu/wr dt (_cu/rref c3))\n                                         (_cu/u32a d) (_cu/u32a d) (_cu/u32a gy)"
+      "(_cu/wr dt (_cu/rref c3))\n                                         (_cu/u32a d) (_cu/u32a d) (_cu/u32a 3)"
+      (list "plan") "449x128x4 513x128x5 513x128x5-kn")
+    (vec "batched workspace from 2D" "(twide/dcn-tc-wide-bwd-dw-ws-elems d d b) layers nil"
+      "(twide/dcn-tc-wide-bwd-dw-ws-elems d d (fx* 2 d)) layers nil"
+      (list "plan") "449x128x4 513x128x5 513x128x5-kn")
+    (vec "dropped dW remainder" "(emit-bwd-dw-batched pr kids dt b d (cdr pairs) (cdr dws) (cdr wss))" "pr"
+      (list "plan") "1024x512x6")
+    (vec "reused remainder workspace" "(emit-bwd-dw-batched pr kids dt b d (cdr pairs) (cdr dws) (cdr wss))"
+      "(emit-bwd-dw-batched pr kids dt b d (cdr pairs) (cdr dws) wss)"
+      (list "plan") "1024x512x6")
+    (vec "reused remainder dW" "(emit-bwd-dw-batched pr kids dt b d (cdr pairs) (cdr dws) (cdr wss))"
+      "(emit-bwd-dw-batched pr kids dt b d (cdr pairs) dws (cdr wss))"
+      (list "plan") "1024x512x6")
+    (vec "dropped bias remainder" "kids d (cdr regs))" "kids d nil)"
+      (list "plan") "1088x512x2 1088x512x2-kn 1024x512x6")
+    (vec "batch from five" "(and use-dw (fx>= layers 4))" "(and use-dw (fx>= layers 5))"
+      (list "kernel") "257x128x4 448x128x4 449x128x4")
+    (vec "batch from two" "(and use-dw (fx>= layers 4))" "(and use-dw (fx>= layers 2))"
+      (list "plan") "1088x512x2 1088x512x2-kn")
+    (vec "group from five" "(if (fx>= (length pairs) 4)" "(if (fx>= (length pairs) 5)"
+      (list "kernel") "257x128x4 448x128x4 449x128x4 1024x512x8")
+    (vec "group from two" "(if (fx>= (length pairs) 4)" "(if (fx>= (length pairs) 2)"
+      (list "trap") "1024x512x6")
+    (vec "no group at eight" "(if (fx>= (length pairs) 4)" "(if (and (fx>= (length pairs) 4) (fx< (length pairs) 8))"
+      (list "kernel") "1024x512x8")
+    (vec "auto prep X floor" "(if p8w (tbwd/dcn-tc-bwd-prep8w-grid-x d)" "(if p8w (fx/ d 256)"
+      (list "plan") "1024x544-det 1088x544x2-det 1088x544x2-kn")
+    (vec "auto prep overwrites dX0" "(tbwd/dcn-tc-bwd-prep8w-name dt (not first-p))" "(tbwd/dcn-tc-bwd-prep8w-name dt nil)"
+      (list "plan") "1088x544x2-det 1088x544x2-kn")
+    (vec "batched dW ignores layout" "(dw-pair (cons (if tb (_cu/rref r-dy) xl-ref) (if tb xl-ref (_cu/rref r-dy))))"
+      "(dw-pair (cons (_cu/rref r-dy) xl-ref))"
+      (list "plan") "513x128x5-kn")
+    (vec "single dW ignores layout" "(list (cons (if tb (_cu/rref r-dy) xl-ref) (if tb xl-ref (_cu/rref r-dy))))"
+      "(list (cons (_cu/rref r-dy) xl-ref))"
+      (list "plan") "1088x512x2-kn")
+    (vec "bias read as f32" "(_cu/rd bdt (ref-of" "(_cu/rd 'f32 (ref-of"
+      (list "plan") "1088x512x2-kn 513x128x5-kn 1088x544x2-kn")))
+
+;; Spell each verdict exactly as the probe prints it.
+(def- map-kinds ((label str) (kinds (list str))) -> (list str)
+  (if (null kinds) nil (cons (cat " " label "/" (car kinds)) (map-kinds label (cdr kinds)))))
+
+;; Expand each fixture label into one verdict per failure kind, in probe order.
+(def- verdicts ((labels (list str)) (kinds (list str))) -> str
+  (if (null labels) "" (cat (string-join (map-kinds (car labels) kinds) "") (verdicts (cdr labels) kinds))))
+
+;; Recompile the caller with one fault and restore its clean bytes before the next.
+(def- wiring! ((dir str) (rows (list (tuple str str str (list str) str)))) -> bool (!io !fs !exec !try)
+  (if (null rows) (clean! dir)
+    (let* ((row (car rows)) (src "lib/ml/cuda_dcn_tc_dyn.aln") (path (cat dir "/" src)) (original (read-file src))
+           (_w (write-file path (change original (at row 1) (at row 2)))) (msg (probe! dir 1)))
+      (write-file path original)
+      (if (equal msg (cat "[MISMATCH]" (verdicts (s/split-ws (at row 4)) (at row 3))))
+        (print (cat "[KILLED] " (at row 0) ": " (string-join (at row 3) "+") " in " (at row 4)))
+        (error (cat "wrong fixtures for " (at row 0) ": " msg)))
+      (wiring! dir (cdr rows)))))
+
+;; Use regular scratch copies for every mutation. The plan oracle never calls the mutated helpers.
+(def- check-wiring! ((dir str)) -> bool (!io !fs !exec !try)
+  (and (clean! ".") (clean! dir) (wiring! dir (wirings))))
+
+;; Compile isolated modules; neither a warning nor a timeout is evidence of a kill.
+(def- compile! ((lean str) (dir str) (name str) (src str)) -> bool (!fs !exec !try)
+  (let* ((path (cat dir "/" name)) (_w (write-file (cat path ".lean") src))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir))
+              (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) "-o" (cat path ".olean") (cat path ".lean")) "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")) t
+      (error (cat name ": " (at r 1) (at r 2))))))
+
+;; Return the exact quantified type and whether the bridge needs a model instance.
+;; Alpha-rename unused proof binders for the linter in the standalone forall.
+(def- signature ((proof str) (name str)) -> (tuple str str) !try
+  (let* ((tag (cat "\ntheorem " name " ")) (parts (s/split-str proof tag))
+         (body (if (fx= (len parts) 2) (nth 1 parts) (error (cat "missing or ambiguous claim: " name))))
+         (head (car (s/split-str body " := by"))) (pair (s/split-str head " :\n"))
+         (inst (if (s/starts-with head "[AValModel] ") "[AValModel] " "")))
+    (if (fx= (len pair) 2)
+      (vec inst (cat "forall " (s/replace-all (sub (car pair) (len inst) (len (car pair))) "(h" "(_h") ",\n" (nth 1 pair)))
+      (error (cat "expected a single statement delimiter: " name)))))
+
+;; Also inhabit every original premise in the clean module, not only in the
+;; refutation. The statement reader has normalized hypothesis binders to _h.
+(def- witnesses ((n i64)) -> str
+  (if (fx= n 0) "" (cat " (by\n    try unfold alienInFix61I64\n    try unfold alienInFix61\n    decide +kernel)" (witnesses (fx- n 1)))))
+
+;; Clean: Lean checks each type against the real declaration. Mutant: the exact
+;; same proposition implies False, witnessed by its concrete arguments. Reverting
+;; the specialized implication makes decide check the hypotheses as well.
+(def- probes ((proof str) (apps (list str)) (mode str) (acc str)) -> str !try
+  (if (null apps) acc
+    (let* ((app (car apps)) (name (car (s/split-ws app))) (sig (signature proof name))
+           (inst (at sig 0)) (ty (at sig 1)) (bridge (not (equal inst "")))
+           (p (cond
+                ((equal mode "clean") (cat "example " inst ": " ty " := DcnWideProofs." name "\n"
+                   "example " inst ": True := by\n  have _w := DcnWideProofs." app
+                   (witnesses (fx- (len (s/split-str ty "(_h")) 1)) "\n  trivial\n"))
+                ((not (eq bridge (equal mode "bridge"))) "")
+                (t (cat "-- " app "\nexample " inst "(h : " ty ") : False := by\n  specialize h"
+                        (sub app (len name) (len app)) "\n  revert h\n  try unfold alienInFix61I64\n  try unfold alienInFix61\n  decide +kernel\n")))))
+      (probes proof (cdr apps) mode (cat acc p)))))
+
+;; Require distinct, Lean-resolved names and the canonical gate's full count.
+(def- applications ((ms (list (tuple str str str str str (list str))))) -> (list str)
+  (if (null ms) nil (append (at (car ms) 5) (applications (cdr ms)))))
+
+;; Reject repeated names even if their concrete input lists differ.
+(def- unique-p ((apps (list str)) (seen (map str bool))) -> bool
+  (if (null apps) t
+    (let ((n (car (s/split-ws (car apps)))))
+      (and (not (has seen n)) (unique-p (cdr apps) (put seen n t))))))
+
+;; The extraction runner finds this minimal checkout by its regular verif_targets
+;; file. No source or olean in the working checkout is ever mutated.
+(def- extract ((runner str) (dir str)) -> str (!fs-ro !exec !try)
+  (let ((r (sh/exec-in-dir dir (list (cons "ALIEN_TRUSTED_BIN_DIR" (sh/abs-path "build")))
+             (list runner "--emit-crypto-extraction" "DcnWideExtracted") "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "namespace AlienNative")) (at r 1)
+      (error (cat "DCN extraction failed: " (at r 1) (at r 2))))))
+
+;; A clean module must also replay after the last fault.
+(def- replay! ((runner str) (dir str) (lean str) (proof str) (clean str)) -> bool (!fs !exec !try)
+  (if (not (equal (extract runner dir) clean)) (error "DCN extraction drift")
+    (and (compile! lean dir "DcnWideExtracted" clean) (compile! lean dir "DcnWideProofs" proof))))
+
+;; Compile the fresh mutant and the checked refutations. A bridge divergence
+;; takes the complete native section from that same fresh extraction.
+(def- refute! ((dir str) (lean str) (pre str) (ext str) (body str)) -> bool (!fs !exec !try)
+  (or (equal body "") (and (compile! lean dir "DcnWideExtracted" ext) (compile! lean dir "Refute" (cat pre body)))))
+
+;; The unchanged proofs must also fail inside the indicated declaration, not
+;; merely somewhere in the module. Only accept an ordinary Lean error exit.
+(def- fails-at-p ((dir str) (lean str) (proof str) (name str)) -> bool (!fs-ro !exec !try)
+  (let* ((path (cat dir "/DcnWideProofs.lean"))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) path) ""))
+         (out (s/split-str (cat (at r 1) (at r 2)) "DcnWideProofs.lean:"))
+         (line (if (null (cdr out)) nil (s/parse-pos-int (car (s/split-str (nth 1 out) ":")))))
+         (i (string-find proof (cat "theorem " name " ") 0)) (j (string-find proof "\n\n" (fx+ i 1))))
+    (and (fx= (at r 0) 1) (not (null line)) (fx>= i 0) (fx> j i)
+         (fx> line (len (s/split-lines (sub proof 0 i)))) (fx<= line (len (s/split-lines (sub proof 0 j)))))))
+
+;; Compile the generated bridge's exact negation in the mixed module, without
+;; retaining the now false assertion. Only the selected constant is changed.
+(def- auto-bridge! ((lean str) (dir str) (mixed str) (name str)) -> bool (!fs !exec !try)
+  (let* ((tag (cat "theorem ml_cuda_dcn_tc_" name "_aval_bridge :"))
+         (decl (car (s/split-str (nth 1 (s/split-str mixed tag)) "\n\n")))
+         (claim (car (s/split-str decl " := by"))))
+    (compile! lean dir "AutoRefute" (change mixed (cat tag decl) (cat "example : Not (" claim ") := by decide +kernel")))))
+
+;; Every row has to change a serialized plan as well as a checked proposition.
+(def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
+               (ms (list (tuple str str str str str (list str))))) -> bool (!io !fs !exec !try)
+  (if (null ms) (and (clean! dir) (replay! runner dir lean proof clean))
+    (let* ((m (car ms)) (src (cat "lib/ml/" (at m 0) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+           (_w (write-file path (change original (at m 1) (at m 2)))) (_live (scalar! dir (at m 3)))
+           (ext (extract runner dir)) (_r (write-file path original)) (tag "namespace AlienNative")
+           (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
+           (apps (at m 5)) (target (at m 4)))
+      (if (and (not (equal ext clean)) (refute! dir lean pre ext (probes proof apps "fault" ""))
+               (fails-at-p dir lean proof target)
+               (cond
+                 ((equal target "wide_warps") (auto-bridge! lean dir mixed "wide_dcn_tc_wide_block"))
+                 ((equal target "zero_vector") (auto-bridge! lean dir mixed "wide_dcn_tc_wide_zero_db_block"))
+                 ((equal target "dw_threads") (auto-bridge! lean dir mixed "dw_dcn_tc_wide_bwd_dw_block"))
+                 ((equal target "dw_stage") (auto-bridge! lean dir mixed "dw_dcn_tc_wide_bwd_dw_smem_bytes"))
+                 (t (refute! dir lean pre mixed (probes proof apps "bridge" "")))))
+        (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof pre clean (cdr ms)))
+        (error (cat "not killed in " target))))))
+
+;; Seed regular files only, never links back into the checkout.
+(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !try)
+  (if (null files) t
+    (progn (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
+
+;; Build one fresh registry runner, audit the proof census and seed the scratch tree.
+(def- run! ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
+  (let* ((p "bench/verify/ml/DcnWideProofs.lean") (proof (read-file p)) (apps (applications (cases)))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--build-only" "bench/verify/run_verify.aln") ""))
+         (runner (s/trim (at r 1))) (scan (sh/exec-cmd (list runner "--scan-lean-file" p) ""))
+         (open-names "open AlienPrelude AlienTypedPrelude AlienSimp DcnWideExtracted\n")
+         (pre (cat "import DcnWideExtracted\nimport AlienSimp\n" open-names
+                   "namespace DcnWideProofs\n" (nth 1 (s/split-str (car (s/split-str proof "private theorem")) open-names))))
+         (clean (read-file "bench/verify/ml/DcnWideExtracted.lean")))
+    (if (not (and (fx= (at r 0) 0) (fx= (at scan 0) 0) (unique-p apps (map)) (fx= (len apps) 58)
+                  (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "DCN claim coverage mismatch")
+      (progn
+        (sh/mkdir-p (cat dir "/lib/ml")) (sh/mkdir-p (cat dir "/bench/verify/ml"))
+        (copy-files! dir (list "lib/common_util.aln" "lib/str.aln" "lib/ml/cuda_attn_util.aln" "lib/ml/cuda_dcn_tc_gemm.aln"
+                               "lib/ml/cuda_dcn_tc_dyn.aln" "lib/ml/cuda_dcn_tc_bwd.aln" "lib/ml/cuda_dcn_tc_wide.aln"
+                               "lib/ml/cuda_dcn_tc_dw.aln" "bench/verify/ml/check_dcn_wide_plans.aln"
+                               "bench/verify/verif_targets.aln" "bench/verify/ml/dcn_wide_roots.txt" "bench/verify/ml/DcnWideExtracted.lean"))
+        (check-wiring! dir)
+        (compile! lean dir "AlienPrelude" (read-file "bench/verify/AlienPrelude.lean"))
+        (compile! lean dir "AlienTypedPrelude" (read-file "bench/verify/AlienTypedPrelude.lean"))
+        (compile! lean dir "AlienSimp" (read-file "bench/verify/AlienSimp.lean"))
+        (replay! runner dir lean proof clean)
+        (parity! dir lean)
+        (compile! lean dir "Claims" (cat "import DcnWideProofs\nopen DcnWideProofs\n" open-names (probes proof apps "clean" "")))
+        (faults! runner dir lean proof pre clean (cases))
+        (print (cat "[PASS] DCN wide: " (str (len (cases))) " production faults; " (str (len apps)) " checked claims + 4 generated bridges; " (str (len (wirings))) " wiring faults; clean replay")) 0))))
+
+;; Honor the same Lean override as the other ML gates.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (lean (cond ((null args) (sh/find-lean))
+                     ((and (fx= (len args) 2) (equal (car args) "--lean") (sh/safe-exe-p (nth 1 args))) (nth 1 args))
+                     (t nil))))
+    (if (null lean) (error "DCN fault gate needs Lean (optional --lean PATH)")
+      (sh/with-temp-dir "dcn-wide-faults" (lambda ((dir str)) -> i64 (run! dir lean))))))

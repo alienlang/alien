@@ -620,13 +620,13 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**416** Lean 4 proof files prove **15,658 public / 22,327 total deduplicated theorems** with
+**418** Lean 4 proof files prove **15,720 public / 22,403 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 142
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 144
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -758,10 +758,10 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Total Theorems:** 1,170
   - **Make Target / Notes:** `make verify-web-core`, `make verify-wave6`, `make verify-wave7`, `make verify-wave75`, `make verify-wave8` (via `verify-domains`)
 - **Alien-ML:**
-  - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `RecSysServingKernelExtracted`, `RecSysServingKernelProofs`, `OcpMxfpCdna4Extracted`, `OcpMxfpCdna4Proofs`, `DcnLaunchExtracted`, `DcnLaunchProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
-  - **Files:** 13
-  - **Public Theorems:** 798
-  - **Total Theorems:** 842
+  - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `RecSysServingKernelExtracted`, `RecSysServingKernelProofs`, `OcpMxfpCdna4Extracted`, `OcpMxfpCdna4Proofs`, `DcnLaunchExtracted`, `DcnLaunchProofs`, `DcnWideExtracted`, `DcnWideProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
+  - **Files:** 15
+  - **Public Theorems:** 860
+  - **Total Theorems:** 918
   - **DCN-V2 launch safety:** [`DcnLaunchProofs`](../bench/verify/ml/DcnLaunchProofs.lean) checks
     59 scalar properties and 15 conditional representation bridges (74 public / 80 total theorems).
     [`DcnLaunchExtracted`](../bench/verify/ml/DcnLaunchExtracted.lean) adds three generated bridges.
@@ -782,6 +782,27 @@ promotion into `.github/workflows/multi-target.yml`).
     re-extracts 25 scalar mutations, including both diagonal dispatch faults, checks refutations
     for every public claim and tests eight additional emitter mutations. Bridge probes compare
     mutated native results with clean boxed results.
+  - **DCN-V2 wide geometry after dispatch:** [`DcnWideProofs`](../bench/verify/ml/DcnWideProofs.lean)
+    proves 49 scalar properties and nine conditional signed-fixnum bridges (58 public / 72 total).
+    [`DcnWideExtracted`](../bench/verify/ml/DcnWideExtracted.lean) adds four generated bridges.
+    The [14 roots](../bench/verify/ml/dcn_wide_roots.txt) are in `ml.cuda_dcn_tc_wide`,
+    `ml.cuda_dcn_tc_bwd`, `ml.cuda_dcn_tc_dw` and `ml.cuda_attn_util`. The caller is
+    `ml.cuda_dcn_tc_dyn/dcn-tc-dyn-plan-compile-params-only!`. The default `dcn-tc-dyn-plan-compile!`
+    and RecSys `dcn-tc-dyn-plan-compile-ex!` paths share wide forward and eight-warp preparation.
+    The proofs bound forward tiles, bias zeroing, prep row partitions and Split-K workspace slots.
+    With 1 to 64 output tiles and a 30-bit K of at least 256, reduction starts at K = 449;
+    split count reaches 16 exactly when K >= 4,033 and there are at most six tiles.
+    The [plan test](../bench/verify/ml/check_dcn_wide_plans.aln) checks exact kernel registration
+    (entry name, block and dynamic shared memory) from the parameter-only, default and deterministic
+    production registries, then compiles 30 plans using only those kernels. It compares complete
+    operation lists and buffer slots, including batches of four, five, six and eight layers, an
+    unbatched pair, Split-K counts from one to 16, D = 576, both weight layouts, bf16 bias,
+    accumulating preparation and a 128-CTA prep X grid.
+    The [fault gate](../bench/verify/ml/check_dcn_wide_mutants.aln) checks 8,192 native/Lean
+    boundary pairs, 27 live scalar faults and 39 registry or emitter faults. Each of the 39 must fail
+    an exact set of plans.
+    It checks clean witnesses and refutes every public claim, using clean boxed results against
+    mutated native results for bridges. Dispatch, static GEMM, PTX and GPU execution are not proved.
   - **Make Target / Notes:** `make verify-ml` (also run by `make verify`; includes pure Lean + Alien [`tests/ml/gpu/pure_aln_gpu_bridge_test.aln`](../tests/ml/gpu/pure_aln_gpu_bridge_test.aln) and [`tests/ml/pure_aln_gpu_sm90a_bridge_test.aln`](../tests/ml/pure_aln_gpu_sm90a_bridge_test.aln) Oracle 1 & 2 bridges; `RecSysServingKernelProofs` proves the typed mechanical extraction of the shipped `lib/ml/recsys_serving_contracts.aln` host contracts called by the serving pool, jagged attention planner, reload coordinator, sparse request validator, MXFP4 wrappers, tensor alignment, and double-buffered dataloader, with byte-exact extraction freshness and fifteen planted production faults, one per extracted function, killed by checked counterexamples in [`bench/verify/ml/check_recsys_serving_mutants.aln`](../bench/verify/ml/check_recsys_serving_mutants.aln); `OcpMxfpCdna4Proofs` (57 public / 76 total, plus 13 generated bridges in the extracted module) proves the typed mechanical extraction of the shipped `lib/ml/ocp_mxfp_cdna4_contracts.aln` scalars called by the OCP MXFP codec and the CDNA planner, including the UE8M0 NaN and clamp rules, the nibble pack/unpack bijection, 128 alignment, CTA row coverage, pairwise-disjoint LDS bank groups for every phase in the 4,096-lane domain on both gfx950 and gfx942 under the shipped eight-element skew, the LDS capacity check, uniform HIP priorities, and MFMA tile and K counts, with byte-exact extraction freshness and 28 planted shipped-source faults plus seven native-only bridge divergences, with a direct checked refutation of every one of the 57 public theorems, in [`bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln`](../bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln); GPU kernel execution isn't in scope)
 - **AlienMVC Safety:**
   - **Directory / Files:** [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)
@@ -3853,9 +3874,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **416**
-  - **Public Theorems:** **15,658**
-  - **Total Theorems:** **22,327**
+  - **Files:** **418**
+  - **Public Theorems:** **15,720**
+  - **Total Theorems:** **22,403**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
