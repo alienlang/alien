@@ -488,7 +488,7 @@
       "MEDIA_SDK_CONTRACT_OK"
       (cat "FAIL: " (car (reverse e4))))))
 
-;; CLI entrypoint supporting --emit-synth DIR (called by wasm_parity_test.aln) or running all contract checks.
+;; CLI entrypoint supporting --emit-synth DIR (called by wasm_web_sdk_checks.aln) or running all contract checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let ((args (cdr (sys-argv))))
     (cond

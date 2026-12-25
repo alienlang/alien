@@ -70,6 +70,7 @@
        "the publishable flag contradicts the recorded pinning, source, loads, CVs, or JPEG SIMD status")
       ((not (and (vecp (jget o "groups")) (equal (group-ids (jget o "groups") 0 nil) (expected-groups)) (groups-clean (jget o "groups") 0)))
        "the oracle groups are not exactly the expected eight with their input counts, or one failed")
+      ((fx> (len (group-trees-bad (jget o "groups") 0)) 0) (group-trees-bad (jget o "groups") 0))
       ((not (groups-evidence (jget o "groups") 0)) "an oracle group's records or class tally do not account for its inputs")
       ((fx> (len (records-bad (jget o "groups") 0 (allowed-classes))) 0) (records-bad (jget o "groups") 0 (allowed-classes)))
       ((not (equal (fault-names (jget o "fault_tests") 0 nil) (expected-faults))) "the fault tests are not exactly the expected fourteen")
@@ -296,7 +297,7 @@
 ;; SHA-256 of the newline-joined sorted "<16-hex input digest> <acc|rej>" pairs of a codec's 2,000 presubmit mutants:
 ;; Alien's per-input outcomes, which the mutant suites print as outcomes= and the media test runner checks offline.
 (def- mutant-outcome-digest ((kind str)) -> str
-  (if (equal kind "png") "b320e141917285e9a58c09a2e9a0db6d340e4f5edb2689654c7d9af501d371fa"
+  (if (equal kind "png") "c466a6057acb26f7a906f1d7f18271e4ed2c397f4348d430b48cd856be46aea7"
     "6d5514c4fd5e351d4b7fc16291a240031c196623f866d44a1c1930f6106c558a"))
 
 ;; The number of records Alien accepted.
@@ -326,10 +327,36 @@
 
 ;; SHA-256 of the newline-joined sorted 16-hex digests of the 2,000 presubmit mutants of a codec. The streams are frozen
 ;; by their seeds (tests/media/png_mutants_test.aln, tests/media/vp8l_mutants_test.aln); changing a mutator changes this
-;; value together with the verbatim fixtures.
+;; value together with the verbatim fixtures. PNG mutator 10 recompresses with lib/deflate.aln, so new encoder output
+;; changes this value too: rerun `run.aln --oracles` and take the group's records from its oracle.json, never the pin
+;; alone. A group regenerated apart from the timed rows names the library it ran as its own lib_tree, pinned in
+;; refreshed-lib-tree.
 (def- mutant-set-digest ((kind str)) -> str
-  (if (equal kind "png") "c7069a7d6e731654c2160c4f7b54214930efdf828156a22fd226ef42974d8b47"
+  (if (equal kind "png") "7bd47737d9584da709c8cffcca853099ac3d8588eb82ea37d60f1fe10952e8d6"
     "65dde20adf2a573ba41167ddad374e07cfbf120c80124ed9c23fc205b58d45e0"))
+
+;; The lib tree of a group refreshed apart from the timed rows, re-pinned with that group's digests above; "" for a
+;; group that ran with the timed rows' library (source.lib_tree).
+(def- refreshed-lib-tree ((kind str) (group str)) -> str
+  (if (and (equal kind "png") (equal group "mutants")) "0d7a577f1d965831db0c9734e9f0f0f79119cb80" ""))
+
+;; True when v is a git tree object name: 40 lowercase hex digits, not all zeros.
+(def- tree-oid-p ((v any)) -> bool
+  (and (stringp v) (hex-str (str v) 40) (not (equal v "0000000000000000000000000000000000000000"))))
+
+;; "" when each group lib_tree is well formed and each refreshed group names its pinned tree, else the first problem.
+(def- group-trees-bad ((gs (vec any)) (i i64)) -> str
+  (if (fx>= i (vec-len gs))
+    ""
+    (let* ((g (vec-ref gs i)) (kind (str (jget g "kind"))) (group (str (jget g "group")))
+           (pin (refreshed-lib-tree kind group))
+           (bad (cond ((and (has g "lib_tree") (not (tree-oid-p (jget g "lib_tree"))))
+                       "lib_tree is not a nonzero 40-digit lowercase hex tree id")
+                      ((equal pin "") "")
+                      ((not (has g "lib_tree")) "the refreshed records name no lib_tree")
+                      ((not (equal (jget g "lib_tree") pin)) "lib_tree is not the pinned tree of the refreshed records")
+                      (t ""))))
+      (if (fx> (len bad) 0) (cat kind "-" group ": " bad) (group-trees-bad gs (fx+ i 1))))))
 
 ;; The 16-hex input digests a non-mutant group must hold: the divergence fixtures of its kind, or the scored,
 ;; acceptance, or report-only files of fixtures.manifest.
@@ -1382,9 +1409,9 @@
          (picture "media-3" "Mobile media: lossless WebP decode and encode, Alien vs libwebp (ms)")
          (if v3 (picture "media-4" "JPEG decode and encode, Alien vs libjpeg-turbo (ms)") "")
          "</p>\n\n"
-         (if v3
-           "- **Scope:** the frozen 23-row scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (W1 18-row set + W8 VP8 lossy `photo1080_q75` + W10 4 JPEG rows).\n"
-           "- **Scope:** the frozen 19-row scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (W1 18-row set + W8 VP8 lossy `photo1080_q75`).\n")
+         "- **Scope:** the frozen " (if v3 "23" "19")
+         "-row scored set of the [mobile media design](designs/media/alien-mobile-media-design.md#102-waves) "
+         "(W1 18-row set + W8 VP8 lossy `photo1080_q75`" (if v3 " + W10 4 JPEG rows" "") ").\n"
          "  - Alien at `-O2`, library tree `" (sub (str (jget src "lib_tree")) 0 12) "`.\n"
          (if v3 (cat "  - Pinned libpng 1.6.59 (zlib 1.3.1), Wuffs 0.4.0-alpha.12, libwebp 1.6.0, and libjpeg-turbo 3.1.0 (`jpeg_simd="
                      (if (j/json-true-p (jget (jget doc "toolchain") "jpeg_simd")) "true" "false") "`).\n")

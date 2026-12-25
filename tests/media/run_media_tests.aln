@@ -613,6 +613,13 @@
         (list "an oracle run from a different source tree" "ran from different source trees" "\"source\":{\"bench_media_tree\":\"" "\"source\":{\"bench_media_tree\":\"0")
         (list "a libyuv source tree that is not the pinned one" "not exactly the pinned sources" "\"tree_sha256\":\"4808a48c" "\"tree_sha256\":\"5808a48c")
         (list "uneven rounds with the right total" "samples in each round" "\"samples_per_round\":[3,3," "\"samples_per_round\":[2,4,")
+        (list "a refreshed group with no lib_tree" "png-mutants: the refreshed records name no lib_tree"
+              "\"lib_tree\":\"0d7a577f1d965831db0c9734e9f0f0f79119cb80\"," "")
+        (list "a non-hex group lib_tree" "png-mutants: lib_tree is not a nonzero 40-digit lowercase hex"
+              "\"lib_tree\":\"0d7a577f1d965831db0c9734e9f0f0f79119cb80\"" "\"lib_tree\":\"not-an-oid\"")
+        (list "an all-zero group lib_tree" "png-mutants: lib_tree is not a nonzero 40-digit lowercase hex"
+              "\"lib_tree\":\"0d7a577f1d965831db0c9734e9f0f0f79119cb80\""
+              "\"lib_tree\":\"0000000000000000000000000000000000000000\"")
         (list "a scored PNG rejected by the strict libpng track" "rejected by a libpng track" "[\"447c2637b982e200\",\"acc\",\"acc\",\"acc\"" "[\"447c2637b982e200\",\"acc\",\"acc\",\"rej\"")))
 
 ;; Runs the results validator on the checked-in results (which must print MEDIA_RESULTS_VALID) and on each tampered

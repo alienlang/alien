@@ -12,7 +12,11 @@
 - **Part B:** opt-in extractor/injector (`lib/media_meta.aln`, `lib/media_meta_geom.aln`; lightweight walkers, zero full-codec imports): ICC (JPEG multi-segment `APP2` `ICC_PROFILE\0`, PNG `iCCP`, WebP `ICCP`), raw TIFF EXIF (JPEG `APP1` `Exif\0\0`, PNG `eXIf`, WebP `EXIF`), strict NUL-free UTF-8 XMP (JPEG `APP1` `http://ns.adobe.com/xap/1.0/\0`, PNG `iTXt` `XML:com.adobe.xmp`, WebP `XMP `); privacy-first default stripping and explicit orientation policy on injection.
 - **Part C:** opt-in `lib/media_tile.aln` + `lib/media_tile_geom.aln`: header-only `media-probe`, streaming ROI (`media-decode-region`) and strip-fold (`media-decode-strips`) for non-interlaced 8-bit PNG (via `lib/deflate_stream.aln`) and single-scan interleaved `SOF0`/`SOF1` JPEG (minimal shared helpers in `lib/jpeg.aln`, `lib/jpeg_scan.aln`, 1-row top/bottom halo for every vertically subsampled component), operation-scoped scratch `<= 16 MiB` even at 48MP (`8000x6000`).
 - **Part D:** wrap-free 61-bit kernels (`lib/webp_anim_enc_geom.aln`, `lib/media_meta_geom.aln`, `lib/media_tile_geom.aln`) registered in `bench/verify/run_verify.aln`, extracted via `alien-lean` into `bench/verify/media/MediaExtracted.lean`, pinned in `bench/verify/media/MediaContract.txt`, proved in `bench/verify/media/MediaProofs.lean` (`14` new public theorems, `59` -> `73`, `0 sorry`, `0 axiom`, `#print axioms` audited).
-- **Part E:** all 6 Wave 12 modules stay outside the 14-root decode-only closure (`lib/media_decode_core.aln`, `lib/media_ffi_decode_{native,wasm}.aln`); `lib/media_ffi_decode_wasm.aln` stays at exact `0` imports and `20` exports; additive C11 symbols in `ext/media_mobile/core/amm_core.c` (stubs returning `AMM_ERR_PROFILE_DISABLED` under `AMM_PROFILE=0`, active under `AMM_PROFILE=1`); numeric stripped Wasm32 raw + gzip ratchets in `tests/media/wasm_parity_test.aln`.
+- **Part E:** all 6 Wave 12 modules stay outside the 14-root decode-only closure (`lib/media_decode_core.aln`,
+  `lib/media_ffi_decode_{native,wasm}.aln`); `lib/media_ffi_decode_wasm.aln` stays at exact `0` imports and `20`
+  exports; additive C11 symbols in `ext/media_mobile/core/amm_core.c` (stubs returning `AMM_ERR_PROFILE_DISABLED` under
+  `AMM_PROFILE=0`, active under `AMM_PROFILE=1`); numeric stripped Wasm32 raw + gzip ratchets in
+  `tests/media/wasm_web_sdk_checks.aln`.
 
 ### 1.2 Non-Goals
 
@@ -207,7 +211,9 @@ All three `_geom` modules are extraction roots in `bench/verify/run_verify.aln`,
 
 - **Build (`ext/media_mobile/web/build_web.aln`):** `--target wasm32-web --lib --strict-types --strict-c-abi --wasm-min-pages 16 --wasm-max-pages 4096 --wasm-strip`; missing `gzip` prints `[SKIP]` for the gzip line instead of failing.
 - **Baseline (`c80d0d7cb`, `gzip 1.12 -9nc`):** `alien_media_decode.wasm` `1,184,162 B` raw / `470,273 B` `gzip -9n`; `alien_media_full.wasm` `1,843,121 B` raw / `729,362 B` `gzip -9n`.
-- **Absolute ratchets (`tests/media/wasm_parity_test.aln`, strictly downward as reductions land):** `alien_media_decode.wasm <= 1,200,000 B` raw and `<= 485,000 B` `gzip -9n`; `alien_media_full.wasm <= 2,250,000 B` raw and `<= 860,000 B` `gzip -9n`. Without `gzip`, raw checks still fail closed and gzip prints `[SKIP]`.
+- **Absolute ratchets (`tests/media/wasm_web_sdk_checks.aln`, strictly downward as reductions land):**
+  `alien_media_decode.wasm <= 1,200,000 B` raw and `<= 485,000 B` `gzip -9n`; `alien_media_full.wasm <= 2,250,000 B` raw
+  and `<= 860,000 B` `gzip -9n`. Without `gzip`, raw checks still fail closed and gzip prints `[SKIP]`.
 - **One-time W12-C decode-only delta:** same-toolchain rebuild of `alien_media_decode.wasm` across the `jpeg`/`jpeg_scan` helpers `<= +2,048 B` raw (`0` new imports, exact `20` exports).
 - **Parity promotion:** 6 modules (`webp_anim_enc_geom`, `webp_anim_enc`, `media_meta_geom`, `media_meta`, `media_tile_geom`, `media_tile`) raise `MEDIA_WASM_PARITY_ALL_OK` from `40 -> 46` (updating the stale header comment in `tests/media/wasm_parity_test.aln`).
 

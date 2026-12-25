@@ -104,6 +104,12 @@ bench/media/run.aln --self-test                           # offline parser check
   - It records whether the source tree was dirty; a dirty tree is never publishable.
   - It records the SHA-256 of every arm, oracle, classifier, generator, and fault-test binary the job executed.
   - The one exception is the throwaway sanitizer probe that checks whether a compiler links AddressSanitizer.
+  - `source` names the trees of the timed rows, and of every oracle group without a `lib_tree` of its own.
+- **Refreshed groups:** a presubmit mutant group may be rerun apart from the timed rows, today `png-mutants`.
+  - Only that group's records and tallies are replaced; the quiet-host timed rows and their `source` stay as measured.
+  - The group names the library tree it ran as its own `lib_tree`.
+  - `gen_charts.aln` pins that tree beside the group's set and outcome digests; re-pin all three together.
+  - The recorded binary digests, stamps, and telemetry describe the original job, not the refresh run.
 - **Process caps:** every oracle, parity, fault, diagnostic, and fixture-generation subprocess runs under a timeout and a memory cap.
   - The diagnostics include the VP8L header inspection (only on a file libwebp decoded under the limits) and the libyuv golden run.
   - Plain processes get a virtual-memory cap; the run fails if it cannot be installed.
@@ -120,7 +126,8 @@ bench/media/run.aln --self-test                           # offline parser check
   - every CV below 3%.
   - Otherwise the cards say exploratory and list every failed condition.
 - **Results validator:** `gen_charts.aln` derives the publication status from the recorded data and rejects contradicting evidence.
-  - `--validate <file>` checks a results file alone; the media test runner rejects 30 tampered copies, each for its named reason.
+  - `--validate <file>` checks a results file alone; the media test runner rejects 33 tampered copies, each for its
+    named reason.
   - A contradicting publishable flag, missing parity records, or short sample vectors fail.
   - Every group record must follow its kind's schema and carry only valid track outcomes (never a harness outcome).
   - Its class must be declared for its codec, and its Alien and reference outcomes must be the class's.
@@ -130,10 +137,12 @@ bench/media/run.aln --self-test                           # offline parser check
   - Scored and acceptance inputs must be both-accept, accepted by every libpng track, and compared by Wuffs.
   - Each group's input digests must be exactly its inputs: the manifests' fixture, scored, acceptance, and report-only digests, once each.
   - Each mutant group must hold the frozen mutant set, with Alien's frozen per-input outcomes and acceptance count.
+  - A group `lib_tree` must be a nonzero 40-digit lowercase hex tree id, and `png-mutants` must name its pinned tree.
   - The media test runner checks those frozen mutant facts against the suites offline, through `gen_charts.aln --mutant-sets`.
   - The telemetry must name exactly the expected inputs, with real measurements.
   - The sources and artifact names must be exactly the pinned ones.
-  - The toolchain, arm settings, and source binding must be complete, with one source identity for the oracle job and the timed rows.
+  - The toolchain, arm settings, and source binding must be complete, with one `source` for the oracle job and the timed
+    rows (a refreshed group's `lib_tree` aside).
   - The recorded libwebp cap, patch digest, sanitizer compiler, and flags must agree with the stamps, and the process caps must add up.
   - The fault-test lines, VP8L fixture flags, and audit and golden-check results must be the job's outputs.
   - The phase statistics must recompute from their samples, and encoder sizes must equal the parity pass's.
