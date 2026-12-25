@@ -492,7 +492,7 @@
                    (if (fx<= ,ln 256) c4#
                      (u8-vec-copy c4# (fx+ o# 256) c4# (fx+ s# 256) 4))))))))))
 
-  ;; Inline 0-BCE lean 2nd-token continuation for Mode 1 fused-loop-lm! (10-bit, td<=22 -> 0 bc check since 54-22-22=10!).
+  ;; Inline 0-BCE continuation after Mode 1 match e0: handles M+M, M+L+M(<=32B), and M+L in 1 refill.
   (defmacro lm-cont (src end8 ocap tab pos1 o1 ol1 w1 b1 e1)
     `(if (fx> ,ol1 ,ocap)
        (fused-loop-lm! ,src ,end8 ,o1 ,ocap ,tab ,pos1 (u64-fx ,w1 1152921504606846975) ,b1 ,ol1)
@@ -514,13 +514,25 @@
                     (fused-loop-lm! ,src ,end8 (u8-vec-copy ,o1 ,ol1 ,o1 so1# 32) ,ocap ,tab ,pos1 w2f# b2# ol2#)
                     (fused-loop-lm! ,src ,end8 (copy-long-zmm255 ,o1 ,ol1 so1# ln1#) ,ocap ,tab ,pos1 w2f# b2# ol2#))))))
            ((fx< e1# 0)
-            (let* ((n1# (fxand e1# 15))
-                   (w2# (u64-fx (u64-shr ,w1 (u64 e1#)) 1152921504606846975))
-                   (b2# (fx- ,b1 n1#)))
-              (fused-loop-lm! ,src ,end8 (u8-vec-set ,o1 ,ol1 (fxand (fxshr e1# 8) 255)) ,ocap ,tab ,pos1 w2# b2# (fx+ ,ol1 1))))
+            (let* ((w2# (u64-shr ,w1 (u64 e1#)))
+                   (e2# (i32-vec-ref ,tab (u64-fx w2# 1023)))
+                   ((o2# !u8-vec) (u8-vec-set ,o1 ,ol1 (fxand (fxshr e1# 8) 255)))
+                   (b2# (fx- ,b1 (fxand e1# 15)))
+                   (ol2# (fx+ ,ol1 1)))
+              (if (and (fx<= ol2# ,ocap) (fx>= e2# 0) (fx< e2# 1879048192) (fx<= (fxand (fxshr e2# 11) 255) 32))
+                (let* ((tot2# (fxand (fxshr e2# 6) 31))
+                       (ln2# (fxand (fxshr e2# 11) 255))
+                       (dist2# (fx+ (fx+ (fxand (fxshr e2# 15) 32752) 1)
+                                    (u64-fx (u64-shr (u64-bzhi w2# (u64 tot2#)) (u64 e2#)) 8191)))
+                       (so2# (fx- ol2# dist2#)))
+                  (if (or (fx< so2# 0) (fx> so2# ,ocap))
+                    (fused-loop-lm! ,src ,end8 o2# ,ocap ,tab ,pos1 (u64-fx w2# 1152921504606846975) b2# ol2#)
+                    (fused-loop-lm! ,src ,end8 (u8-vec-copy o2# ol2# o2# so2# 32) ,ocap ,tab ,pos1
+                                    (u64-fx (u64-shr w2# (u64 tot2#)) 1152921504606846975) (fx- b2# tot2#) (fx+ ol2# ln2#))))
+                (fused-loop-lm! ,src ,end8 o2# ,ocap ,tab ,pos1 (u64-fx w2# 1152921504606846975) b2# ol2#))))
            (t (fused-loop-lm! ,src ,end8 ,o1 ,ocap ,tab ,pos1 (u64-fx ,w1 1152921504606846975) ,b1 ,ol1))))))
 
-  ;; Mode 1 (long-match blocks, 10-bit [0..1024)): 2x-unrolled 0-BCE AVX-512 zmm loop, extra = bzhi(w, td) >> e.
+  ;; Mode 1 (long-match blocks, 10-bit [0..1024)): 2/3-token 0-BCE AVX-512 zmm loop, extra = bzhi(w, td) >> e.
   (def- fused-loop-lm! ((src str) (end8 i64) (out !u8-vec) (ocap i64) (tab &i32-vec)
                         (pos i64) (bb i64) (bc i64) (olen i64)) -> !u8-vec
     (if (or (fx< (i32-vec-len tab) 7168) (fx< pos 0) (fx> pos end8) (fx< olen 0) (fx> olen ocap))
@@ -583,7 +595,7 @@
              (if (and (fx> de 0) (fx< de 2013265920))
                (let* ((dl (fxand de 15)) (dex (fxand (fxshr de 4) 15)) (dtot (fx+ dl dex))
                       (dist (fx+ (fxand (fxshr de 8) 32767)
-                                 (u64-fx (u64-bzhi (u64-shr w1 (u64 dl)) (u64 dex)) 8191)))
+                                 (u64-fx (u64-shr (u64-bzhi w1 (u64 dtot)) (u64 dl)) 8191)))
                       (so (fx- olen dist)))
                  (if (or (fx<= dist 0) (fx< so 0) (fx> so ocap))
                    (fast-exit! out (fx- (fxshl pos1 3) bc1) olen 0)
@@ -924,7 +936,7 @@
   ;; Mode 1 entry, as enter-fused-m0!.
   (def- enter-fused-lm! ((src str) (bp i64) (end8 i64) (out !u8-vec) (olen i64) (ol i64) (tab &i32-vec)) -> !u8-vec
     (let ((bi (fxshr bp 3)) (sh (fxand bp 7)))
-      (if (and (fx<= ol (fx- (u8-vec-len out) 328)) (fx<= end8 (fx- (len src) 8)) (fx>= bi 0) (fx<= bi end8))
+      (if (and (fx<= ol (fx- (u8-vec-len out) 328)) (fx<= end8 (fx- (len src) 8)) (fx>= bi 0) (fx<= bi end8) (fx>= ol 0))
         (let ((bb0 (u64-fx (u64-shr (bytes-u64-at src bi) (u64 sh)) 1152921504606846975)))
           (fused-loop-lm! src end8 out ol tab (fx+ bi 7) bb0 (fx- 56 sh) olen))
         out)))
@@ -932,7 +944,7 @@
   ;; Mode 2 entry: its loop reads 16 bytes, so it stops 8 bytes earlier.
   (def- enter-fused-short! ((src str) (bp i64) (end8 i64) (out !u8-vec) (olen i64) (ol i64) (tab &i32-vec)) -> !u8-vec
     (let ((bi (fxshr bp 3)) (sh (fxand bp 7)) (end16 (fx- end8 8)))
-      (if (and (fx<= ol (fx- (u8-vec-len out) 328)) (fx<= end8 (fx- (len src) 8)) (fx>= bi 0) (fx<= bi end8))
+      (if (and (fx<= ol (fx- (u8-vec-len out) 328)) (fx<= end8 (fx- (len src) 8)) (fx>= bi 0) (fx<= bi end8) (fx>= ol 0))
         (let ((bb0 (u64-fx (u64-shr (bytes-u64-at src bi) (u64 sh)) 1152921504606846975)))
           (fused-loop-short! src (fx+ bi 7) end16 bb0 (fx- 56 sh) out olen ol tab))
         out)))
