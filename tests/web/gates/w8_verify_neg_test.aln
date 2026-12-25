@@ -1,4 +1,5 @@
-;;; tests/web/gates/w8_verify_neg_test.aln -- Fail-closed negative verification suite for Wave 8 Lean 4 proofs (§8.1)
+;;; tests/web/gates/w8_verify_neg_test.aln -- Fail-closed negative verification suite
+;;; for Wave 8 Lean 4 proofs (Section 8.1).
 ;;; Tests every Wave 8 integrity rejection reason independently on isolated scratch mirror trees
 ;;; (re-pinning prefix-sha256 for every defect except the deliberate prefix edit so each case trips
 ;;; only its intended check), plus the positive control and the direct `rv_pins/verify-wave8-all-map`
