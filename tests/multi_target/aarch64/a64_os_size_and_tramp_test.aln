@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Regression suite for `-Os` code-size discipline & AArch64 outlined `-Os` export-c trampolines:
 ;;;   1. Live qemu-aarch64 execution of Wave 4B hostile multi-threaded host (`w4b_a64.aln` + `host_w4b_a64.c`)
 ;;;      compiled at `-Os` under LL/SC (`--no-a64-lse`), LSE (`--a64-lse`), and GC64K (`--gc-size 65536`),

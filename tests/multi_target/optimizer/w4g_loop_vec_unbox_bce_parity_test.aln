@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/w4g_loop_vec_unbox_bce_parity_test.aln -- Wave-4G compiler hardening multi-target parity gate.
 ;;; Verifies all 4 Wave-4G passes across x86-64 (-O1/-O2/-Os/GC64K), AArch64 (NEON IR/MIR + QEMU/native), and Wasm32 SIMD128:
 ;;;   1) Unboxed i64 bitmask accumulators & IV exit reboxing (`lvf_ub` + `lvf_bx` in x86-64 & AArch64 AIR-L, 0 `and $-8`

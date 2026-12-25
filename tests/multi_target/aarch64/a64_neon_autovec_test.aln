@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/aarch64/a64_neon_autovec_test.aln -- AArch64 baseline ARMv8.0 128-bit & 2x128-bit NEON auto-vectorization
 ;;; & multi-store SLP gate across all five packed vector types (f64-vec, f32-vec, i64-vec, i32-vec, u8-vec).
 ;;; Verifies exact stdout/bit parity across aarch64 -O2, aarch64 -O2 --gc-size 65536, aarch64 -O1, x86-64 -O2,

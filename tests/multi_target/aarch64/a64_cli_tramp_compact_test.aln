@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Regression suite for compacted AArch64 CLI startup and runtime trampolines
 ;;; (`ldr-rx`/`str-rx`/`ldr-rb` indexed loads/stores and `cbz`/`cbnz` zero-compare branches):
 ;;;   1. Pure-Alien ELF64 parser checks that `examples/crypto_ct_verified.aln` (`-O2 --target aarch64-linux`)

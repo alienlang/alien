@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/w9a_ffi_store_burst_test.aln -- W9A FFI store burst test:
 ;;;   Verifies sb-pos optimizations across consecutive ffi-write-i64 calls with proven fixnum args.
 ;;;   Checks disassembly (single sandbox load & zero fixnum tag checks), alien-ir-verify,

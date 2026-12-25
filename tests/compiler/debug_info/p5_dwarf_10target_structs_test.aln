@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;; Regression test for 10/10 target DWARF parity and compound struct/ADT type DIEs:
 ;; 1) Android aarch64-linux-android & x86-64-linux-android -O2 -g (--out-obj, --link-staticlib, --debug-prefix-map)
 ;; 2) Win64 COFF x86-64-pc-windows-msvc -O2 -g full locals, lexical blocks, nested inlined frames, 0 xdbg_* symbols

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/p8_struct_inline_test.aln -- -O2 boxed struct field accessor inlining gate
 ;;; Checks, in order:
 ;;;   1. Differential runs of the corpus (same-module i64/f64/bool/str/nested/9-field structs, cross-module imported

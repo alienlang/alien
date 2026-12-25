@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/w13b_layout_sites_test.aln -- Wave 13 Track B layout-site hygiene, selftest & negative MIR verifier gate.
 ;;; 1. Asserts zero hardcoded `(fx< fidx 8)` / `(fx< fidx 6)` remain in `src/be/**/xa_be_*.aln` or `src/air/xa_air_ra_alloc.aln`,
 ;;;    and no production backend calls `xa-air-ra-bridge-build-uses-raw` / `xa-air-ra-bridge-build-defs`.

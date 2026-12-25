@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/x64_uarch_codegen_test.aln -- Hostile x86-64 -O2 uarch codegen soundness, IR-unit & disasm gate.
 ;;; Verifies:
 ;;;   1. Flag-clobber edges (`and->test`, `setcc+jcc`, `cmp/test+mov` macro-fusion adjacency, `add+imm` -> `lea-sib`).

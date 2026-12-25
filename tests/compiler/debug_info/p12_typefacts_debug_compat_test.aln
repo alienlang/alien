@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/debug_info/p12_typefacts_debug_compat_test.aln -- P12-C4 type-fact, debug-object and strict-types gate
 ;;; Checks, in order:
 ;;;   1. Differential runs of a nullable-struct `(? node)` tree corpus (private and exported traversals, `nil` paths,

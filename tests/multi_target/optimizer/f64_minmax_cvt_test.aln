@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/f64_minmax_cvt_test.aln -- branchless f64 min/max, inline f64->int and raw f64 parameters past
 ;;; the sixth, across targets:
 ;;;   1. x86-64 Linux -O1 / -O2: the three regression sources (tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln,

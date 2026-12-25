@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/p13_slp_divsqrt_test.aln -- 2-lane f64 `v.div` / `v.sqrt` gate: -O2 emits them for elementwise
 ;;; maps and SLP trees (AIR-L checks), alien-ir-verify accepts the AIR-L and MIR, the IEEE-754 corner corpus of
 ;;; tests/regress/codegen/vectorization/slp_f64_divsqrt_ieee_bits.aln prints the same line at x86-64 -O1 / -O2 / GC64K, under alien-eval,

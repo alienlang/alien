@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/r2_r3_crc32_adler32_test.aln
 ;;; End-to-end multi-target verification for IEEE 802.3 CRC-32 (`crc32-ieee-str`, `crc32-ieee-u8-vec`)
 ;;; and RFC 1950 Adler-32 (`adler32-update`, `adler32-combine`): pure `--caps none --strict-types`,

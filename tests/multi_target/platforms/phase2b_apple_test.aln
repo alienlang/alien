@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/phase2b_apple_test.aln -- Phase 2B Apple PAL and Darwin kqueue ACR verification suite
 ;;; Builds Apple Mach-O objects (darwin PAL, darwin ACR, iOS / iOS-sim --lib, iOS ACR) from the repo root,
 ;;; audits them with llvm-objdump / llvm-nm (zero svc, public libSystem imports, kqueue reactor, machine-level

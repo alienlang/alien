@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/loops/m8_simd_copy_bce_a64_test.aln -- Verifies Phase 8 Track M4 compiler codegen speed & size passes:
 ;;; 1. Disjoint-bit `l.or` -> `l.add` linearization in loop BCE and straight-line bounds-window collapsing
 ;;;    (positive BCE/window check + non-disjoint `(fxor (fxshl i 1) 3)` soundness edge + OOB trap edge).

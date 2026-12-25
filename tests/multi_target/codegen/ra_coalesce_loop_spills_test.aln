@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/ra_coalesce_loop_spills_test.aln -- Multi-target RA coalescing and loop-spill regression gate.
 ;;; Verifies multi-target parity (-O1 == -O2 == GC64K == alien-eval == aarch64), standalone x86-64 and AArch64
 ;;; alien-ir-verify, direct RA unit checks (ranges-len-hot, remat-i64-p, prio-same-start, evict-one-w, evict-many,

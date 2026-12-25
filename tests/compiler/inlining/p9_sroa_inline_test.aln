@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/p9_sroa_inline_test.aln -- -O2 AIR-H SROA + cross-module small-helper inlining gate
 ;;; Checks, in order:
 ;;;   1. `alien-compiler --call xa-air-opt-selftest` (the SROA unit fixtures: replaced and kept records, verifier clean).

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/aarch64/w13a_csp_targets_test.aln -- Wave 13 track A multi-target gate for AArch64 cold safepoints.
 ;;; 1. A cold-call stress kernel (heap values and raw values live across bignum and vector slow paths in loops, a
 ;;;    64 KiB nursery forcing collections inside the cold calls) builds as an object for `aarch64-linux`,

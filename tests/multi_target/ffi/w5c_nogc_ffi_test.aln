@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; x86-64 FFI no-GC regression: inspect module codegen and run the C ABI at O1, O2 and GC64K.
 
 (import sh :as sh)

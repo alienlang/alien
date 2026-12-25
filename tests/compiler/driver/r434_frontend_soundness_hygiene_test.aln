@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/driver/r434_frontend_soundness_hygiene_test.aln -- R434 compiler front-end soundness & hygiene regressions:
 ;;;   1. Position-aware (dyn Trait) rewriting (xa_comp_trdyn.aln): local (let ((dyn show)) ...), local (dyn show)
 ;;;      call, and (case 'dyn ((dyn show) ...)) stay intact while real (dyn Show) types and (pack-dyn Show ...) still

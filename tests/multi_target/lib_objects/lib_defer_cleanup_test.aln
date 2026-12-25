@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; End-to-end multi-target test suite for lexical `defer` and `unwind-protect` deterministic local cleanup.
 ;;; Verifies normal exit, early `return-val`, multi-frame trap unwinding into `export-c :on-error`,
 ;;; partial acquisition safety, cleanup-that-traps safety, real GC collections during cleanup, `with-arena`

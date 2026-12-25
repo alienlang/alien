@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/p2_lazy_struct_tag_intern_test.aln -- P2 lazy __struct_* tag interning regression gate
 ;;; Verifies startup lazy symbol registration across st-sym-p and w2_par, reflection identity
 ;;; (eq/equal/case/parse-lisp/symbol-to-string/format-sexp), multi-chunk -O2 duplicate symord canonicalization,

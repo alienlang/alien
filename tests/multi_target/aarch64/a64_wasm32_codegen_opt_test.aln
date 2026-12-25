@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/aarch64/a64_wasm32_codegen_opt_test.aln -- Multi-target regression test for Wasm32 -O2 compact/speed
 ;;; codegen (single-level biased stubs, unsigned byte-load folding, 2-arg/void prologues, ssp-only runtime frames,
 ;;; compact tag/shl3/vec_wr stubs, if-br -> brif0-br cascade, copy-fwd, pcp-ext) and AArch64 -O2 backend codegen

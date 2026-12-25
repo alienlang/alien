@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Regression test: unsigned 64-bit & pointer-sized FFI memory builtins
 ;;; (`ffi-read-u64`, `ffi-write-u64`, `ffi-read-ptr`, `ffi-write-ptr`) for
 ;;; ARM64/Android TBI bit-63-set pointers (`0xb4...`), GC-safety across BigInt

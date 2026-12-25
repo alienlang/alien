@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/w10a_x64_r12r13_noheap_test.aln -- Wave-10A end-to-end test:
 ;;;   Verifies x86-64 r12/r13 callee-saved GPR unlocking for GFP-proven no-heap-regs functions:
 ;;;   1) objdump proof: 5-live-var noheap fn uses %r12/%r13 + 0x5a5a5a frame tag, <=2-live-var fn=0 guard;

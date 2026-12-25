@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/rt_buf_simd_fastpath_test.aln -- Regressions for SIMD runtime buffer fast paths:
 ;;;   * Exact byte-for-byte parity across lengths 0..512, 2047..2049, 4096 for ffi-memset, u8-vec-fill,
 ;;;     ffi-memcpy, ffi-read-bytes, ffi-read-str (incl. NUL termination), c-bytes, ffi-read-i32-vec

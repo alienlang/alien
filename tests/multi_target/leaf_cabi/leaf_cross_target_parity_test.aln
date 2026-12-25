@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/leaf_cross_target_parity_test.aln -- Cross-target Tier-1/Tier-2 leaf C-ABI parity:
 ;;;   1. Fix 1: AArch64 v-movi0 (+0.0) and fmov-di (8-bit VFP immediates) in Tier-1 and Tier-2 leaf MIR,
 ;;;   2. Fix 2: AArch64 deep private spill frames (256 B < N <= 4080 B) via SP-relative scaled ldr/str
@@ -6,7 +6,7 @@
 ;;;   3. Fix 3: Win64 and AArch64 entry-parcopy private FPR spill/reload in Tier-1 and Tier-2 leaves
 ;;;             with >= 7 live f64 parameters, validated with COFF .pdata/.xdata unwind checks and
 ;;;             live x86-64 + qemu-aarch64 execution (fast path and Tier-2 overflow bailout parity).
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/leaf_cabi/leaf_cross_target_parity_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/leaf_cabi/leaf_cross_target_parity_test.aln
 
 (import str :as s)
 (import sh :as sh)

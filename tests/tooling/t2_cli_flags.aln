@@ -2546,6 +2546,7 @@
                       (cond
                         ((not (and (stringp root) (hyg-seed-tree root repo))) (error "unsafe or incomplete seed"))
                         ((equal name "hyg_cmt") (run-hygiene-comment-strip-checks repo cmd env-base fail))
+                        ((equal name "hyg_paths") (run-hygiene-path-checks repo cmd env-base fail))
                         ((equal name "hyg_acr") (run-hygiene-acr-vec-checks repo cmd env-base fail))
                         ((equal name "hyg_acr_tbl") (run-hygiene-acr-table-checks repo cmd env-base fail))
                         (t (error "unknown hygiene probe")))))))
@@ -2638,6 +2639,68 @@
 (def- hyg-create ((path str) (body str)) -> bool (!fs !try)
   (if (and (hyg-safe-p path) (null (sys-lstat path)) (sh/write-atomic path body 384)) t (error (cat "cannot create " path))))
 
+;; Create each file of names below dir, or remove it when del is true.
+(def- hyg-files ((dir str) (names (list str)) (del bool)) -> bool (!fs !try)
+  (or (null names)
+      (let ((p (sh/path-join dir (car names))))
+        (progn
+          (if del
+            (sys-unlink p)
+            (progn (sh/mkdir-p (sh/dirname p)) (hyg-create p "(def main () 0)\n")))
+          (hyg-files dir (cdr names) del)))))
+
+;; True when err reports each of names after prefix, or none of them when want is nil.
+(def- hyg-reported ((err str) (prefix str) (names (list str)) (want bool)) -> bool
+  (or (null names)
+      (let ((hit (s/contains err (cat prefix (car names) "'"))))
+        (and (if want hit (not hit)) (hyg-reported err prefix (cdr names) want)))))
+
+;; Runner text for family r. It wires a deep pair_test.aln, whose tail is the path of another test, and one test for each
+;; accepted form of quoting. It names old_test.aln only as part of a longer name, and cmt_test.aln only after mark.
+(def- hyg-path-refs ((r str) (mark str)) -> str
+  (let ((n (cat "tests/" r "/nested/")))
+    (cat "\n(list \"tests/" r "/demo/" n "pair_test.aln\" \"up/./" n "pair_test.aln\" \"" n "old_test.aln.bak\" 'x/" n "old_test.aln'\n"
+         "  \"./" n "dot_test.aln\" \"alien-run '" n "sq_test.aln' './" n "sqdot_test.aln'\" \"alien-run \\\"" n "esc_test.aln\\\"\")\n"
+         mark "\"" n "cmt_test.aln\"\n")))
+
+;; Verify check-test-hygiene reports unwired tests at any depth of tests/compiler and tests/multi_target, a path that
+;; matches only part of a wired one or stands in a comment, and flat copies of moved tests. It must accept every complete
+;; quoted path, and report nothing once the strays are gone and the comment is uncommented.
+(def- run-hygiene-path-checks (repo cmd env-base fail) -> i64 (!io !fs !exec !try)
+  (let* ((dc (sh/path-join repo "tests/compiler")) (dm (sh/path-join repo "tests/multi_target"))
+         (tc (sh/path-join repo "tools/xa_run_tests.aln")) (tm (sh/path-join dm "toolchain/compiler_concat_test.aln"))
+         (oc (read-file tc)) (om (read-file tm))
+         (pc "tests/compiler: unwired file '") (pm "tests/multi_target: non-executable & unwired '")
+         (partial (list "nested/pair_test.aln" "nested/old_test.aln"))
+         (good (list "nested/dot_test.aln" "nested/sq_test.aln" "nested/sqdot_test.aln" "nested/esc_test.aln"))
+         (gc (cons "demo/tests/compiler/nested/pair_test.aln" good)) (gm (cons "demo/tests/multi_target/nested/pair_test.aln" good))
+         (cmt (list "nested/cmt_test.aln"))
+         ;; An unwired nested test, and flat copies whose path is the tail of a wired one or that are executable.
+         (bc (list "nested/ghost_test.aln" "p8_loop_opt_test.aln")) (bm (list "nested/ghost_test.aln" "ws1_frontend_test.aln"))
+         (moved (list "loops/p8_loop_opt_test.aln")) (exe (list "compiler_concat_test.aln"))
+         (_c (hyg-files dc (append moved (append partial (append gc (append cmt bc)))) nil))
+         (_m (hyg-files dm (append partial (append gm (append cmt (append bm exe)))) nil))
+         (_x (sh/chmod "700" (sh/path-join dm "compiler_concat_test.aln")))
+         (nc (cat oc (hyg-path-refs "compiler" ";; "))) (nm (cat om (hyg-path-refs "multi_target" ";; ")))
+         (_rc (hyg-replace tc oc nc)) (_rm (hyg-replace tm om nm))
+         (err (at (sh/exec-in-dir repo env-base cmd "") 2))
+         (_dc (hyg-files dc (append partial bc) t)) (_dm (hyg-files dm (append partial (append bm exe)) t))
+         (_uc (hyg-replace tc nc (cat oc (hyg-path-refs "compiler" "")))) (_um (hyg-replace tm nm (cat om (hyg-path-refs "multi_target" ""))))
+         (_xm (sh/chmod "700" tm))    ; hyg-replace writes mode 600, but the real suite is executable
+         (r-ok (sh/exec-in-dir repo env-base cmd "")) (eok (at r-ok 2))
+         (f1 (chk (and (hyg-reported err pc bc t) (hyg-reported err pm bm t)
+                       (s/contains err "tests/compiler: 'p8_loop_opt_test.aln' is a flat copy of 'loops/p8_loop_opt_test.aln'")
+                       (s/contains err "tests/multi_target: 'compiler_concat_test.aln' is a flat copy of 'toolchain/compiler_concat_test.aln'"))
+                  "check-test-hygiene reports unwired nested tests and flat copies of moved tests" fail))
+         (f2 (chk (and (hyg-reported err pc partial t) (hyg-reported err pm partial t))
+                  "check-test-hygiene rejects a path that matches only the tail or the start of a longer one" f1))
+         (f3 (chk (and (s/contains err "[FAIL] check-test-hygiene:") (hyg-reported err pc gc nil) (hyg-reported err pm gm nil))
+                  "check-test-hygiene accepts a complete path in either quote style, also with a leading ./" f2))
+         (f4 (chk (and (hyg-reported err pc cmt t) (hyg-reported err pm cmt t))
+                  "check-test-hygiene ignores a full path in a comment" f3)))
+    (chk (and (fx= (at r-ok 0) 0) (not (s/contains eok "[FAIL]")))
+         "check-test-hygiene accepts the uncommented path and reports nothing once the strays are gone" f4)))
+
 ;; Verify check-test-hygiene ignores commented-out test files and commented-out Lean proofs.
 (def- run-hygiene-comment-strip-checks (repo cmd env-base fail) -> i64 (!io !fs !exec !try)
   (let* ((ghost-t (sh/path-join repo "tests/compiler/ghost_commented_test.aln"))
@@ -2666,7 +2729,7 @@
          (_pv (hyg-create pos-evn "theorem pos_v : True := trivial\n"))
          (_pvc (hyg-create pos-vc "theorem pos_vc : True := trivial\n"))
          (_prc (hyg-create pos-rc "theorem pos_rc : True := trivial\n"))
-         (_at (hyg-replace tool orig (cat orig "\n;; ghost_commented_test.aln commented out\n")))
+         (_at (hyg-replace tool orig (cat orig "\n;; \"tests/compiler/ghost_commented_test.aln\"\n")))
          (_am (hyg-replace mk makefile
                 (cat makefile "\n# bench/verify/db/GhostCommented.lean commented out\n"
                      "# LEANS := a.lean \\\nbench/verify/db/GhostCont.lean\n"
@@ -2691,7 +2754,7 @@
          (_u6 (sys-unlink ghost-tc))
          (r-ok (sh/exec-in-dir repo env-base cmd "")))
     (chk (and (fx= (at r-bad 0) 1)
-              (s/contains ebad "ghost_commented_test.aln")
+              (s/contains ebad "tests/compiler: unwired file 'ghost_commented_test.aln'")
               (s/contains ebad "GhostCommented.lean")
               (s/contains ebad "GhostCont.lean")
               (s/contains ebad "GhostCont3.lean")
@@ -2705,6 +2768,97 @@
               (not (s/contains ebad "PosRcpCont.lean"))
               (fx= (at r-ok 0) 0))
          "check-test-hygiene rejects commented-out tests/Lean proofs (incl. 3-line & TAB comments) while honoring var/recipe continuations, escapes, and even backslashes" fail)))
+
+;; Run run-mt-ci.aln from the repository root on suite tree d; returns #(rc stdout stderr).
+(def- mt-ci-run ((alien-run str) (env-base (list (pair str str))) (d str)) -> (vec any) !exec
+  (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/run-mt-ci.aln" "--" "--dir" d "--jobs" "2") ""))
+
+;; True when the run-mt-ci command cmd refuses base plus each ending in tails as --dir in repository d, with message why.
+(def- mt-ci-refuses-p ((d str) (env-base (list (pair str str))) (cmd (list str)) (why str) (base str) (tails (list str))) -> bool !exec
+  (or (null tails)
+      (let ((r (sh/exec-in-dir d env-base (append cmd (list (cat base (car tails)))) "")))
+        (and (not (fx= (at r 0) 0)) (s/contains (combined-out r) (cat "run-mt-ci: " why ": " base (car tails)))
+             (mt-ci-refuses-p d env-base cmd why base (cdr tails))))))
+
+;; Verify run-mt-ci finds a helper in the root of each test family when --dir names one topic folder, and refuses a link
+;; to a folder or a ".." in --dir. Runs in a scratch repository with a link to build and an empty lib. The link bridge leads
+;; to out/sub, so bridge/../topic is out/topic, not the topic folder that the path text suggests.
+(def- run-mt-ci-topic-check ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((root (sh/cwd))
+         (d (sh/path-join tdir "mtci_repo"))
+         (mk (sh/exec-cmd
+               (list "/bin/sh" "-c"
+                     (cat "set -e; mkdir -p \"$2/lib\"; ln -s \"$1/build\" \"$2/\"; for r in multi_target compiler; do "
+                          "mkdir -p \"$2/tests/$r/topic\"; printf '(module topic_help (export one) (def one () -> i64 1))\\n' > \"$2/tests/$r/topic_help.aln\"; "
+                          "printf '#!/usr/bin/env alien-run\\n(import topic_help :as h)\\n(def xa-cli-main () -> i64 (fx- (h/one) 1))\\n' > \"$2/tests/$r/topic/a_test.aln\"; ln -s topic \"$2/tests/$r/alias\"; done; "
+                          "mkdir -p \"$2/out/sub\" \"$2/out/topic\" \"$2/out/plain\"; ln -s ../../out/sub \"$2/tests/multi_target/bridge\"; for t in topic plain; do "
+                          "printf '#!/usr/bin/env alien-run\\n(def xa-cli-main () -> i64 0)\\n' > \"$2/out/$t/b_test.aln\"; done")
+                     "_" root d) ""))
+         (script (sh/path-join root "tools/scripts/run-mt-ci.aln"))
+         (cmd (list alien-run "--lib-dir" (sh/path-join root "lib") script "--" "--dir"))
+         (r-mt (sh/exec-in-dir d env-base (append cmd (list "tests/multi_target/topic")) ""))
+         (r-co (sh/exec-in-dir d env-base (append cmd (list "./tests/compiler/topic/")) ""))
+         (r-dot (sh/exec-in-dir d env-base (append cmd (list "tests/multi_target/topic/.")) ""))
+         (fail1 (chk (and (mt-ci-refuses-p d env-base cmd "refusing symlink" "tests/multi_target/alias" (list "" "/" "/." "//./"))
+                          (mt-ci-refuses-p d env-base cmd "refusing symlink" "tests/compiler/alias" (list "/")))
+                     "run-mt-ci refuses a symlinked --dir, also with a trailing slash or dot" fail))
+         (fail2 (chk (and (mt-ci-refuses-p d env-base cmd "--dir must not contain '..'" "tests/multi_target/bridge/../"
+                            (list "topic" "topic/" "plain"))
+                          (mt-ci-refuses-p d env-base cmd "--dir must not contain '..'" ".." (list "" "/mtci_repo/out/plain"))
+                          (mt-ci-refuses-p d env-base cmd "--dir must not contain '..'" "tests/multi_target/topic/.." (list "")))
+                     "run-mt-ci refuses a --dir with a .. component, also behind a link" fail1)))
+    (chk (and (fx= (at mk 0) 0) (fx= (at r-mt 0) 0) (s/contains (at r-mt 1) "PASS=1 FAIL=0")
+              (fx= (at r-dot 0) 0) (s/contains (at r-dot 1) "PASS=1 FAIL=0")
+              (fx= (at r-co 0) 0) (s/contains (at r-co 1) "PASS=1 FAIL=0"))
+         "run-mt-ci --dir on a topic folder keeps the import root of its test family, also with a trailing slash or dot" fail2)))
+
+;; Verify run-mt-ci runs every suite once when folders share a long-pole basename, finds suites in hidden folders,
+;; and fails on an unreadable suite, a symlink or an empty tree instead of dropping suites.
+(def- run-mt-ci-selection-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((d (sh/path-join tdir "mtci"))
+         (body "#!/usr/bin/env alien-run\n;; Fixture suite.\n(def xa-cli-main () -> i64 0)\n")
+         (_m0 (sh/mkdir-p (sh/path-join d "p")))
+         (_m1 (sh/mkdir-p (sh/path-join d "q")))
+         (r-none (mt-ci-run alien-run env-base d))
+         (sp (sh/path-join d "p/leaf_cabi_test.aln"))
+         (sq (sh/path-join d "q/leaf_cabi_test.aln"))
+         (_w1 (write-file sp body))
+         (_w2 (write-file sq body))
+         (r-dup (mt-ci-run alien-run env-base d))
+         (_m2 (sh/mkdir-p (sh/path-join d ".h")))
+         (_w3 (write-file (sh/path-join d ".h/x_test.aln") body))
+         (r-hid (mt-ci-run alien-run env-base d))
+         (_c0 (sh/chmod "000" sq))
+         (locked (xa-try (lambda () -> str (read-file sq))))
+         (r-lock (mt-ci-run alien-run env-base d))
+         (_c1 (sh/chmod "600" sq))
+         (_m3 (sh/mkdir-p (sh/path-join d "k/sub")))
+         (_w4 (write-file (sh/path-join d "k/sub/y_test.aln") body))
+         (_c2 (sh/chmod "400" (sh/path-join d "k")))
+         (r-stat (mt-ci-run alien-run env-base d))
+         (_c3 (sh/chmod "700" (sh/path-join d "k")))
+         (_l1 (sh/exec-cmd (list "ln" "-s" "--" "p" (sh/path-join d "linked")) ""))
+         (r-link (mt-ci-run alien-run env-base d))
+         (f1 (chk (and (fx= (at r-none 0) 1) (s/contains (at r-none 2) "discovered 0 executable suites"))
+                  "run-mt-ci fails when it finds no suite" fail))
+         (f2 (chk (and (fx= (at r-dup 0) 0) (s/contains (at r-dup 1) "2/2 suites")
+                       (s/contains (at r-dup 1) (cat "[PASS] " sp " ")) (s/contains (at r-dup 1) (cat "[PASS] " sq " ")))
+                  "run-mt-ci runs both suites that share a long-pole basename" f1))
+         (f3 (chk (and (fx= (at r-hid 0) 0) (s/contains (at r-hid 1) "3/3 suites")
+                       (s/contains (at r-hid 1) "/.h/x_test.aln "))
+                  "run-mt-ci finds a suite in a hidden folder" f2))
+         ;; Root can read a mode-000 file, so there the run must include the suite instead of failing.
+         (f4 (chk (if (eq (at locked 0) 'ok)
+                    (s/contains (at r-lock 1) "3/3 suites")
+                    (and (not (fx= (at r-lock 0) 0)) (s/contains (combined-out r-lock) "failed to read suite")))
+                  "run-mt-ci fails on an unreadable suite" f3))
+         (f5 (chk (if (eq (at locked 0) 'ok)
+                    (s/contains (at r-stat 1) "4/4 suites")
+                    (and (not (fx= (at r-stat 0) 0)) (s/contains (combined-out r-stat) "cannot stat")))
+                  "run-mt-ci fails on a folder whose entries cannot be classified" f4))
+         (f6 (run-mt-ci-topic-check alien-run tdir env-base f5)))
+    (chk (and (not (fx= (at r-link 0) 0)) (s/contains (combined-out r-link) "refusing symlink"))
+         "run-mt-ci refuses a symlinked folder" f6)))
 
 ;; Verify alien-lean --emit-prelude rejects conflicting flags in both standard and --alien-s modes without clobbering --file.
 (def- run-lean-emit-prelude-conflict-checks ((alien-lean str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
@@ -2949,9 +3103,11 @@
              (f49 (run-sync-doc-nested-badge-checks alien-run tdir env-base f48))
              (f50s (run-hygiene-safety-checks tdir f49))
              (f50a (hyg-group alien-run tdir "hyg_cmt" env-base f50s))
-             (f50b (hyg-group alien-run tdir "hyg_acr" env-base f50a))
+             (f50p (hyg-group alien-run tdir "hyg_paths" env-base f50a))
+             (f50b (hyg-group alien-run tdir "hyg_acr" env-base f50p))
              (f50 (hyg-group alien-run tdir "hyg_acr_tbl" env-base f50b))
-             (f51 (run-lean-emit-prelude-conflict-checks alien-lean tdir env-base f50))
+             (f50m (run-mt-ci-selection-checks alien-run tdir env-base f50))
+             (f51 (run-lean-emit-prelude-conflict-checks alien-lean tdir env-base f50m))
              (f52 (run-stdlib-verif-chart-checks alien-run tdir env-base f51))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))

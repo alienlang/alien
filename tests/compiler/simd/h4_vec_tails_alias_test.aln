@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/h4_vec_tails_alias_test.aln -- Gates 3-7 verification suite for
 ;;; docs/ALIEN-VEC-TAILS-ALIAS-DESIGN.md (Pillar 1 overlapping-lap vector tails +
 ;;; Pillar 2 alias-guarded cell register promotion across x86-64, AArch64, and wasm32).

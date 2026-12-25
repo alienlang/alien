@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/freestanding/alien_s_u32_atomics_test.aln
 ;;; Typed Alien-S Wave B2 (32-Bit Lock-Free Atomics & ptr u32/u64 Atomics) test suite:
 ;;;   1. All 6 32-bit atomic forms (atomic-load-acq-u32, atomic-store-rel-u32!, atomic-cas-u32!,

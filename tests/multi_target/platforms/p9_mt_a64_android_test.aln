@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/p9_mt_a64_android_test.aln -- P9-MT1 AArch64 Wave-11 FFI, Android & Darwin Hardening Suite
 ;;; Verifies AArch64 Wave-11 nogc FFI scalars (i64-fx/i32/u32), NEON ffi-memeq across lengths 0..1024 and every
 ;;; mismatch byte position, frameless LEB128/ZigZag codecs under qemu-aarch64 (-O1/-O2/-O2 GC64K), Android ELF64

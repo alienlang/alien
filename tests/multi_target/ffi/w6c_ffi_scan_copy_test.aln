@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Exercise the native FFI streaming parsers without needing a C host.
 
 (import sh :as sh)

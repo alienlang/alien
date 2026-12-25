@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/p11_ra_loop_opt_test.aln -- loop-aware register allocation gate (P11-C3)
 ;;; Checks, in order:
 ;;;   1. `alien-compiler --call xa-air-ra-bench-suite`: every RA group passes, including the `remat-f64` (cheap `f64`

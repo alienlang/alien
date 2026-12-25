@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/export_c_fast_tramp_test.aln -- Regression tests for export-c ultra-fast trampolines,
 ;;; TC-free leaf scalar clones, rt_lib_err_active accounting, symmetric TC slot restoration, and readable ELF64 .symtab.
 ;;; Covers all 5 adversarial-review scenarios on x86-64 (live C host + ELF64) and AArch64 (ELF64 object emission):

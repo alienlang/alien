@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/r1_u8_vec_word_copy_fill_test.aln
 ;;; End-to-end multi-target verification for Mobile Media R1 (`u8-vec` LE word loads/stores,
 ;;; memmove-safe `u8-vec-copy`, and `u8-vec-fill`): x86-64 (-O1/-O2/GC64K/--verify-ir/XAO/.o),

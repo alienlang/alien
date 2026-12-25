@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/toolchain/e2e_multi_target_test.aln -- Wave 2 Live End-to-End Multi-Target Test Suite
 ;;; Exercises real `build/alien` across x86-64 Linux (.o/.a/.so/exe live with gcc -O2 -fomit-frame-pointer -pthread),
 ;;; AArch64 Linux ELF64 .o, and Apple Silicon Mach-O .o/.a (darwin, ios, ios-sim).

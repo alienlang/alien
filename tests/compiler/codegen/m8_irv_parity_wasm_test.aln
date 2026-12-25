@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/m8_irv_parity_wasm_test.aln -- Verifies Wasm32 --verify-ir end-to-end (AIR + target-sized
 ;;; shadow-stack cap enforcement + independent binary section/function/code-framing/memory/data verifier with
 ;;; 10 negative binary mutants + shadow-slot cap reject/fallback + privileged-FFI control/reject test).

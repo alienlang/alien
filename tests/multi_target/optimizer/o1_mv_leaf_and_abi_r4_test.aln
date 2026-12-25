@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o1_mv_leaf_and_abi_r4_test.aln -- multi-target verification for:
 ;;;   1. Self-recursive `_rmv` functions with `!i32-vec`, `!i64-vec`, `!f64-vec`, `!u8-vec` at pos 0, mid, and last
 ;;;      (including >=64-fn empty-inline-plan `-O2` modules): exact `(abi ...)` + `raw-mv` preservation on x86-64,

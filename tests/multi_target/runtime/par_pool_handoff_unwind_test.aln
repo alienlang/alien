@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/par_pool_handoff_unwind_test.aln
 ;;; Regression suite for the deferred L0 result handoff (workers keep 16 KiB..<1 MiB leaves in their own
 ;;; heaps until the caller copies them out, through a kind-5 job from 32 KiB in total). Every batch has one

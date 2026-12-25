@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/cross_target_backend_parity_test.aln -- Cross-target bit-exact differential and
 ;;; user-function-scoped native instruction/bytecode verification suite across x86-64, AArch64 (NEON),
 ;;; and Wasm32 (SIMD128).

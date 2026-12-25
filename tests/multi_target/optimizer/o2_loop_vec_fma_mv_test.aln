@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o2_loop_vec_fma_mv_test.aln -- Multi-target soundness & AIR-L test for f64-fma, 2x-unrolled, and multi-value f64 loop vectorization.
 ;;; Verifies:
 ;;;   1. 256-bit AVX2+FMA3 (`(v f64 4)` `v.fma` + `lv-avx2`) on deep Horner polynomials (`k-poly14-fma`),

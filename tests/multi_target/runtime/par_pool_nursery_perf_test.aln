@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/par_pool_nursery_perf_test.aln
 ;;; End-to-end multi-target stress and parity suite for the parallel work-stealing pool,
 ;;; POA chunk reuse, relocation-free transfer fast-paths, and cached large-job blocks:

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/lib_t0_gs_fastpath_test.aln -- Regression gate for Tier-0 SysV `%gs` fast path:
 ;;;   1. Frameless `rt_lib_exit_maybe_trim` fast path + `TC[70136]` epoch cache in `rt_lib_exit_maybe_trim_slow`
 ;;;   2. Fused `%gs` restore in `__xa_x64_tramp_sysv_exit`, register-only return unmarshaling (`i64`/`u64`/

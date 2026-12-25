@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/w5b_ffi_opt_test.aln -- W5B AIR optimizer deliverables for profile-driven FFI
 ;;; streaming parsers:
 ;;;   1. AIR-H inliner now accepts helpers containing a single `call.rt` to a whitelisted leaf FFI

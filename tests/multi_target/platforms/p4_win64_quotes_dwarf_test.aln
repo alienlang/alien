@@ -1,6 +1,6 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/p4_win64_quotes_dwarf_test.aln -- Win64 COFF static-quote DAG & native -g DWARF parity tests
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/platforms/p4_win64_quotes_dwarf_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p4_win64_quotes_dwarf_test.aln
 ;;; Env: ALIEN_REPO (checkout root, default cwd), TMPDIR (scratch parent), LLVM_READOBJ / LLVM_OBJDUMP / LLVM_DWARFDUMP.
 
 (import sh :as sh)

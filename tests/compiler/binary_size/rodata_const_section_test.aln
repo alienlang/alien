@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/rodata_const_section_test.aln
 ;;; Wave S5a regression suite: verifies read-only section placement (.rodata / __TEXT,__const / .rdata)
 ;;; for immutable, relocation-free static data across ELF64 (x86-64 + AArch64), Mach-O64 (Darwin + iOS),

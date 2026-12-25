@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/m8_opt_diff_fuzz_test.aln -- Compiler headroom splits & deterministic -O1/-O2/GC64K + --verify-ir
 ;;; differential fuzz suite across x86-64, AArch64 (MIR verify + qemu-aarch64), and Wasm32 (default + compact).
 

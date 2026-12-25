@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/f64_inline_unbox_test.aln -- -O2 AIR-H box forwarding across inlined `def-` f64 helpers:
 ;;;   1. x86-64 Linux -O1 / -O2: the regression sources tests/regress/r16-r94/air_passes_and_f64/r16_airh_inline_f64_unbox.aln (values, signed
 ;;;      zeros, NaN payloads) and r16_airh_inline_f64_unbox_ident.aln (box identity) print their expected lines.

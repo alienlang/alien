@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/w4h_loop_avx2_inl_parity_test.aln -- Wave-4H looping `lv-avx2` inlining & RA scaling parity gate.
 ;;; Verifies:
 ;;;   1. 1-return read + mutating non-tail call & tailcall looping `lv-avx2` inlining: real -O2 AIR-L & x86-64

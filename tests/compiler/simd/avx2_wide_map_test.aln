@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/avx2_wide_map_test.aln -- x86-64 AVX2 dual-width gate for the non-`f64` 256-bit loops: -O2 family 3
 ;;; maps over `f32` (add / mul, elementwise and scalar-broadcast, 8 lanes), `i32` (xor / or, 8 lanes) and `u8` (xor / or,
 ;;; 32 lanes) and `i64` fill SLP loops (4 lanes) gain a 256-bit arm selected on the startup AVX2 flag beside the 128-bit

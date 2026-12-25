@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/leaf_stack15_promo_test.aln -- Regression coverage for caller-stack scratch
 ;;; spill forwarding in x86-64 (`src/be/x64/xa_be_x64_peep.aln`) and AArch64 (`src/be/a64/xa_be_a64_asm_b.aln`):
 ;;;   1. 15- and 16-parameter leaf C-ABI exports with spilled caller-stack params across all 4 targets:
@@ -7,7 +7,7 @@
 ;;;   2. Section 6.3 qualification (qualify.aln --obj) verifying exact leaf tiers, unwind, & metadata.
 ;;;   3. Live C host fast-vs-slow parity on x86-64 Linux (gs: and --lib-tc=r15), including Tier-2 bailouts.
 ;;;   4. Direct MIR peephole unit checks on both x86-64 and AArch64 guards (including negative controls).
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/leaf_cabi/leaf_stack15_promo_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/leaf_cabi/leaf_stack15_promo_test.aln
 
 (import str :as s)
 (import sh :as sh)

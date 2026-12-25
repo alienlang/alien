@@ -1,11 +1,11 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/obj_quoted_bignum_test.aln -- A BigInt inside a quoted list survives every object build.
 ;;;   `xa_init_program` decodes quoted BigInts with `rt_cstr_to_num`, but the x86-64 and AArch64 object finishers chose
 ;;;   their runtime roots before user code registered its quotes, so a program whose only BigInt sits in a quoted list
 ;;;   failed `--out-obj`, `--link-exe`, `--link-shared` and `--link-staticlib` with "unresolved internal symbol
 ;;;   rt_cstr_to_num" while its static ELF built. Covered: an eager quote, and a 200-cell quote (a lazily fixed static
 ;;;   image) in a 70-function program (par-fused codegen); linked executables must print what the static ELF prints.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/lib_objects/obj_quoted_bignum_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/lib_objects/obj_quoted_bignum_test.aln
 
 (import sh :as sh)
 (import mt_test_helpers :only (tally-check))

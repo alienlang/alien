@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; WS-5A Tools Parity E2E Verification Suite
 ;;; Verifies !ffi, extern-c, export-c, ffi-* builtins, call.ext / call.ext.raw,
 ;;; and FFI TC slots (70016..70072) across all 8 modified native tools.

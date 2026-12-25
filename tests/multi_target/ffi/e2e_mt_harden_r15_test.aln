@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/e2e_mt_harden_r15_test.aln -- Multi-target --lib/.o C-ABI FFI hardening regressions (r15)
 ;;; Live x86-64 Linux C hosts (gcc -O2 -pthread) for C1 (runtime threads are real pthreads: per-thread TLS, errno and
 ;;; malloc tcache; concurrent host threads each own an actor mailbox; actor C calls see the host gs:; a standalone

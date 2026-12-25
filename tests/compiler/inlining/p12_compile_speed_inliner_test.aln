@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/p12_compile_speed_inliner_test.aln -- -O2 compile speed and inliner bare-name shadowing gate (P12-C1)
 ;;; Checks, in order:
 ;;;   1. Runtime parity of a shadowing corpus (private helpers whose own locals share their bare name, callers with

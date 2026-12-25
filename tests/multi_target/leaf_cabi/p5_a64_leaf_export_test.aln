@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/p5_a64_leaf_export_test.aln
 ;;; End-to-end verification of AArch64 TC-free leaf export-c fast path across all 5 library targets
 ;;; (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android):

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; W7B regression: v.cmpgt (x86-64 SSE2 pcmpgtb + AArch64), RIP-relative .data v.bcast, and rt_fatal_str nogc.
 
 (import sh :as sh)

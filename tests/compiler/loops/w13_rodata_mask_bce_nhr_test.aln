@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/loops/w13_rodata_mask_bce_nhr_test.aln -- Wave 13 compiler regression gate:
 ;;;   1. Static .rodata `vec-ref` and `at` masked BCE (`xa-air-h2l-mask-inb-p` / `xa-air-h2l-cvi-inb-p`):
 ;;;      - AIR-L check: proven masks `0 <= m < vlen` (direct, commuted, non-pow2, and `u8`/`l.and`) emit

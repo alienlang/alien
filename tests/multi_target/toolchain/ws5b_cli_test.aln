@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/toolchain/ws5b_cli_test.aln -- Regression checks for WS-5B multi-target CLI flags,
 ;;; target alias normalization, compiler argv forwarding, link helpers, and fail-closed validation.
 ;;; Usage: [BUILD=build] ./tests/multi_target/toolchain/ws5b_cli_test.aln

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/aarch64/p10_a64_codegen_w2_test.aln -- P10-C3 AArch64 codegen parity wave 2 suite
 ;;; Verifies AArch64 post-RA ldp/stp pair coalescing, madd/msub fusion, scaled-index f64/f32 loads & stores,
 ;;; ubfx bitfield extraction (l.shr and l.sar), branchless csinc/csneg, pure zero-call no-tc+noguard leaf frame

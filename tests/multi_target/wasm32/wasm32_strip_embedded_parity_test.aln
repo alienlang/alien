@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/wasm32/wasm32_strip_embedded_parity_test.aln -- Regression test for Wasm32 `--wasm-strip`
 ;;; non-custom section purity (2-pass ICF under `--wasm-compact` with canonical `name`/DWARF attribution,
 ;;; statement-level `.debug_line` rows, and closure-thunk folding), plus `--wasm-embedded` == unstripped 5-flag

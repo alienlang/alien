@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/loops/p9_loop_v2_test.aln -- Phase 9 Track 2 gate: affine BCE, nested fact propagation & 128-bit SIMD
 ;;; auto-vectorization across x86-64 (-O1/-O2/GC64K), AArch64 (-O1/-O2 under qemu-aarch64), alien-eval & ir-verify.
 ;;; Usage: [COMPILER=...] [ALIEN=...] [EVAL=...] [IRV=...] ./tests/compiler/loops/p9_loop_v2_test.aln [work-dir]

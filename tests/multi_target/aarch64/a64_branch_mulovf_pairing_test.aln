@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/aarch64/a64_branch_mulovf_pairing_test.aln -- End-to-end multi-target regression gate for AArch64
 ;;; mul.ovf power-of-2/-1/0 strength reduction, bottom-tested tbz/cbz loop rotation, chunk-local external branch
 ;;; veneer reuse, high-arity overflow-arg parity, ubfiz/cset-csel/tail-merge peepholes, and NEON

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/w13b_mv_f64_abi_test.aln -- Wave 13 Track B end-to-end execution, GC64K, parity, XAO & Win64 gate.
 ;;; Tests >8 f64 args (9, 12, 15, 16, 17, 18, 20, 32, 33 args; Tier 1 + Tier 2; def- + dual-entry def),
 ;;; unboxed 2/3/4-value returns (GPR + FP + mixed + standalone raw-mv + GC-surviving val lane), B5 raw-f64-struct

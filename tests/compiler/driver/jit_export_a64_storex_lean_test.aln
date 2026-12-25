@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/driver/jit_export_a64_storex_lean_test.aln -- Regression suite for:
 ;;;   1. Demand-JIT export (`xa-jit-compile-demand`) and all runtime/CLI `xa_exports_table` symbols,
 ;;;      proving `rt_w2s_jit_cli_exec` executes demand-JIT mode (smaller package & lower GC alloc) rather

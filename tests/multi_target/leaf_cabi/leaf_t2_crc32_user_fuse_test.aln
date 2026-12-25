@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/leaf_t2_crc32_user_fuse_test.aln -- End-to-end pure-OSS regression suite pinning:
 ;;;   1. Bottom-tested spliced Leaf C-ABI loops with IPA-UB/KB mask elision (zero Tier-2 hot bailout)
 ;;;      and hoisted right-shift non-negativity (`fxshr r 26`) from spliced helpers.

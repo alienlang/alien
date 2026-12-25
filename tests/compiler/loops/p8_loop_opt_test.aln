@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/loops/p8_loop_opt_test.aln -- -O2 AIR-L loop pass gate (loop BCE versioning, IV strength reduction,
 ;;; counted-loop unrolling)
 ;;; Checks, in order:

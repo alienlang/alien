@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/freestanding/alien_s_gt6_param_words_test.aln
 ;;; Comprehensive multi-target Typed Alien-S >6 flattened ABI parameter words (7..16 words) suite:
 ;;;   1. Typed Alien-S 7..16 flattened ABI words: 4..6 slices, register/stack boundary-straddling slices

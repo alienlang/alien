@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/gc_los_nonmoving_test.aln
 ;;; End-to-end multi-target torture suite for non-moving Large-Object Space (LOS) promotion and
 ;;; bounded ACR old-gen/arena-nursery sizing:

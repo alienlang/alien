@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/p10_autovec_v3_test.aln -- Phase 10 Track 1 gate: Auto-Vectorizer v3 (4-wide f32/i32,
 ;;; scalar-broadcast maps & SIMD reductions) across x86-64, AArch64 (qemu-aarch64), wasm32 (node), --acr,
 ;;; alien-eval, alien-ir-verify, disassembly checks, NaN/-0.0 edge cases, and -O1 vs -O2 speedup benchmark.

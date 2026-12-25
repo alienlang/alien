@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/hidden_visibility_test.aln -- Comprehensive verification of P1 `--hidden` symbol visibility:
 ;;;   1. x86-64 ELF64 (`--lib --out-obj --hidden`, `--lib --freestanding --out-obj --hidden`, `--acr --lib --hidden`,
 ;;;      -O1/-O2/-Os, `--function-sections`, `-g` DWARF): raw ELF64 .symtab + readelf -sW + real `-shared` .so `.dynsym`

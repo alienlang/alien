@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;; P0 Batch 1 end-to-end test suite for `--lib --freestanding`:
 ;;   1. Stack-passed C-ABI GPR/FP args (>6 x86-64 SysV, >8 AArch64 AAPCS64, up to 16 mixed args)
 ;;   2. Unboxed TBI-safe `ffi-read-ptr` / `ffi-write-ptr` (x86-64, AArch64, Wasm32)

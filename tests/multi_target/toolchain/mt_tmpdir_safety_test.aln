@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/toolchain/mt_tmpdir_safety_test.aln -- Regression suite for ALIEN_MT_TMPDIR & rm-rf safety guards
 ;;; Verifies fail-closed protection without ever invoking deleting rm-rf calls on real system roots:
 ;;;   1. Non-deleting guard predicates (sh/rm-rf-allowed-p, sfs/rm-rf-allowed-p, sh/safe-scratch-dir-p,
@@ -7,10 +7,10 @@
 ;;;   2. End-to-end live sh/rm-rf & sfs/rm-rf refusal + canary-content survival strictly inside a disposable
 ;;;      fake HOME / fake TMPDIR / fake cwd sandbox (covering fake roots, ancestors, trailing-slash symlinks,
 ;;;      non-symlink targets via symlink parents, symlink-chained HOME, symlink loops, and valid removals).
-;;;   3. Live ALIEN_MT_TMPDIR fail-closed rejection across all 10 tests/multi_target/* scripts strictly
+;;;   3. Live ALIEN_MT_TMPDIR fail-closed rejection across all 10 tests/multi_target/**/* scripts strictly
 ;;;      against disposable fake HOME / fake TMPDIR / fake cwd / symlink loops with canary-content survival,
 ;;;      plus a positive dedicated-subdir run.
-;;;   4. Repo-wide static scan ensuring tests/multi_target/*_test.aln has zero raw shell rm -rf on tmp vars.
+;;;   4. Repo-wide static scan ensuring tests/multi_target/**/*_test.aln has zero raw shell rm -rf on tmp vars.
 
 (import sh :as sh)
 (import str :as s)
@@ -1526,10 +1526,10 @@
                               (ch str) (ct str) (cw str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (if (null scripts)
     st
-    (let* ((name (car scripts))
-           (src (cat "tests/multi_target/" name ".aln"))
+    (let* ((name (sh/basename (car scripts)))
+           (src (cat "tests/multi_target/" (car scripts) ".aln"))
            (bin (sh/path-join td (cat "bin_" name)))
-           (cr (sh/exec-cmd (list alien "-O1" "--lib-dir" "lib" "--file" src "--bin" bin) ""))
+           (cr (sh/exec-cmd (list alien "-O1" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "--file" src "--bin" bin) ""))
            (st1 (tally-check-err st (cat "compile " name) (fx= (at cr 0) 0)))
            (st2 (if (fx= (at cr 0) 0)
                   (chk-bin-all-bad st1 name bin bad-vals fake-home fake-tmp fake-cwd ch ct cw)
@@ -1539,16 +1539,16 @@
 ;; Suite 3: Compile all 10 multi-target scripts and verify every one rejects disposable dangerous ALIEN_MT_TMPDIRs.
 (def- test-live-mt-scripts ((td str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (let* ((alien "build/alien")
-         (scripts (list "e2e_multi_target_test"
-                        "e2e_mt_harden_r15_test"
-                        "export_c_fast_tramp_test"
-                        "exportc_leaf_adt_test"
-                        "exportc_leaf_fastpath_test"
-                        "ffi_fast_bulk_test"
-                        "inline_ffi_air_test"
-                        "simd_ffi_dot_test"
-                        "w4b_ffi_zerocopy_test"
-                        "w5a_frameless_ffi_test"))
+         (scripts (list "toolchain/e2e_multi_target_test"
+                        "ffi/e2e_mt_harden_r15_test"
+                        "ffi/export_c_fast_tramp_test"
+                        "leaf_cabi/exportc_leaf_adt_test"
+                        "leaf_cabi/exportc_leaf_fastpath_test"
+                        "ffi/ffi_fast_bulk_test"
+                        "ffi/inline_ffi_air_test"
+                        "ffi/simd_ffi_dot_test"
+                        "ffi/w4b_ffi_zerocopy_test"
+                        "ffi/w5a_frameless_ffi_test"))
          (mt-box (sh/path-join td "mt_box"))
          (fake-home (sh/path-join mt-box "users/fake_home"))
          (fake-tmp (sh/path-join mt-box "fake_tmpdir"))
@@ -1600,23 +1600,57 @@
                      (fx= (len left-ents) 5)))))
     st2))
 
-;; Suite 4: Static scan over tests/multi_target/*_test.aln forbidding raw shell `rm -rf` on tmp vars.
+;; Collect the *_test.aln files at any depth below the directories in `work` (no-follow lstat, sorted). An unreadable
+;; directory is an error, so no folder can drop out of the scan silently.
+(def- mt-test-files ((work (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null work)
+    (s/sort-strings acc)
+    (let* ((p (car work))
+           (st (sys-lstat p))
+           (dir (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
+           (ents (if dir (sys-readdir-result p) nil)))
+      (cond
+        ((numberp ents) (error (cat "cannot list " p)))
+        (dir (mt-test-files (mt-push-entries p ents (cdr work)) acc))
+        ((s/ends-with p "_test.aln") (mt-test-files (cdr work) (cons p acc)))
+        (t (mt-test-files (cdr work) acc))))))
+
+;; Push the path of each entry of `dir` other than "." and ".." onto `work`.
+(def- mt-push-entries ((dir str) (ents (list str)) (work (list str))) -> (list str)
+  (cond
+    ((null ents) work)
+    ((or (equal (car ents) ".") (equal (car ents) "..")) (mt-push-entries dir (cdr ents) work))
+    (t (mt-push-entries dir (cdr ents) (cons (sh/path-join dir (car ents)) work)))))
+
+;; True when file p has a raw shell `rm -rf` on a tmp var.
+(def- raw-rm-rf-p ((p str)) -> bool (!fs-ro !try)
+  (let ((txt (sh/read-file-or p "")))
+    (or (s/contains txt "rm -rf -- \"$1\"")
+        (s/contains txt "rm -rf \"$1\"")
+        (s/contains txt "(cat \"rm -rf \\\""))))
+
+;; True for this file, which names the forbidden patterns. A suite with the same name in another folder is not exempt.
+(def- scan-self-p ((p str)) -> bool
+  (equal p "tests/multi_target/toolchain/mt_tmpdir_safety_test.aln"))
+
+;; Suite 4: Static scan over tests/multi_target/**/*_test.aln forbidding raw shell `rm -rf` on tmp vars.
 (def- scan-mt-files-loop ((st (pair i64 i64)) (files (list str))) -> (pair i64 i64) (!io !fs-ro !try)
-  (if (null files)
-    st
-    (let* ((f (car files))
-           (p (cat "tests/multi_target/" f))
-           (txt (if (and (s/ends-with f "_test.aln") (not (equal f "mt_tmpdir_safety_test.aln")))
-                  (sh/read-file-or p "")
-                  ""))
-           (bad (or (s/contains txt "rm -rf -- \"$1\"")
-                    (s/contains txt "rm -rf \"$1\"")
-                    (s/contains txt "(cat \"rm -rf \\\""))))
-      (scan-mt-files-loop
-        (if (and (s/ends-with f "_test.aln") (not (equal f "mt_tmpdir_safety_test.aln")))
-          (tally-check-err st (cat "static no-raw-shell-rm-rf " f) (not bad))
-          st)
-        (cdr files)))))
+  (cond
+    ((null files) st)
+    ((scan-self-p (car files)) (scan-mt-files-loop st (cdr files)))
+    (t
+     (scan-mt-files-loop
+       (tally-check-err st (cat "static no-raw-shell-rm-rf " (car files)) (not (raw-rm-rf-p (car files))))
+       (cdr files)))))
+
+;; Verify that the scan covers and rejects a planted suite which shares this file's name.
+(def- test-scan-same-name ((td str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((d (sh/path-join td "probe"))
+         (_m (sh/mkdir-p d))
+         (_w (write-file (sh/path-join d "mt_tmpdir_safety_test.aln") "(cat \"rm -rf \\\"\" d)\n"))
+         (files (mt-test-files (list d) nil)))
+    (tally-check-err st "static scan rejects a suite with this file's name in another folder"
+      (and (fx= (len files) 1) (not (scan-self-p (car files))) (raw-rm-rf-p (car files))))))
 
 ;; Run all 4 safety suites and clean up the private test scratch directory.
 (def- run-all-suites ((self-bin str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1630,9 +1664,10 @@
              (st3 (if (sh/file-p "build/alien")
                     (test-live-mt-scripts td st2)
                     (tally-check-err st2 "build/alien present for live ALIEN_MT_TMPDIR tests" nil)))
-             (st4 (if (sh/dir-p "tests/multi_target")
-                    (scan-mt-files-loop st3 (sys-readdir "tests/multi_target"))
-                    st3))
+             (mt-files (if (sh/dir-p "tests/multi_target") (mt-test-files (list "tests/multi_target") nil) nil))
+             (st4 (if (null mt-files)
+                    (tally-check-err st3 "static no-raw-shell-rm-rf scan found tests/multi_target suites" nil)
+                    (scan-mt-files-loop (test-scan-same-name td st3) mt-files)))
              (_rm (sh/rm-rf td))
              (passed (car st4))
              (failed (cdr st4)))

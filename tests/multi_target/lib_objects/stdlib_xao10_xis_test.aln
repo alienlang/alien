@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/stdlib_xao10_xis_test.aln -- T3 Phase 1 Lane C comprehensive suite
 ;;; Covers Group A (positive hit, XAOA shaking, total zero-imm-data side-table .xis, GC-scanned range,
 ;;; golden-byte invariants, observable AArch64 ADRP page-shift & cross-atom branch re-patching under qemu-aarch64),

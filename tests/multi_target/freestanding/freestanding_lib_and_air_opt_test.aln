@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/freestanding/freestanding_lib_and_air_opt_test.aln -- End-to-end verification of Cycle 3:
 ;;;   1. Native `--lib --out-obj --freestanding` dead-GC shaking on x86-64-linux & aarch64-linux:
 ;;;      - all 4 examples/wasm_embedded/*.aln modules emit `0` undefined symbols (`nm -u == 0`)

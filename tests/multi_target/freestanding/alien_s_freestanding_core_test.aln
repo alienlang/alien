@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/freestanding/alien_s_freestanding_core_test.aln
 ;;; End-to-end Wave 1 regression suite for freestanding Typed Alien-S targets (x86-64-none, aarch64-none):
 ;;;   1. Labeled (target, flags, expected) corpus: atomics (CAS/XADD/load/store), MMIO, fences, ISR, call-leaf,

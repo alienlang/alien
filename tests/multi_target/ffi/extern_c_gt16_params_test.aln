@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/extern_c_gt16_params_test.aln -- End-to-end verification of >16-parameter (extern-c ...) calls.
 ;;; Covers compile-time bounds (17..64 accepted, 65 rejected; export-c/ffi-callback/c-fn remain max 16),
 ;;; live C99 host links and executions at -O1/-O2/-Os with --lib --caps ffi --strict-c-abi --verify-ir on:

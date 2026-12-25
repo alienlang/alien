@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/wasm32/wasm32_simd_2x128_test.aln -- Wasm32 2x128-bit SIMD128 auto-vectorization, offset=16 fusion,
 ;;; native 2-block loop lowering, raw-bits sNaN/IEEE-754 parity, and Node/Bun differential & speedup gate.
 ;;; Usage: [ALIEN=...] [COMPILER=...] [ALIEN_WASM_BASELINE=...] ./tests/multi_target/wasm32/wasm32_simd_2x128_test.aln [work-dir]

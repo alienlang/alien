@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/zero_gap_codegen_test.aln -- Multi-target codegen & peephole soundness regression gate.
 ;;; Verifies x86-64, AArch64, and Wasm32 codegen folds (cold-join load duplication, setcc-to-cold sinking,
 ;;; cold-return slot/copy preservation, transitive copy-peer relinking, fail-closed block-local raw slot

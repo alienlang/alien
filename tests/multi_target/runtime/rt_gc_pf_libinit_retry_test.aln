@@ -1595,7 +1595,7 @@
            (dw (if (fx= (at cw1 0) 0) (sh/exec-cmd (list lod "-dr" o-wq) "") cw1))
            (init-dis (fn-disasm (at dw 1) "xa_init_program"))
            (ch (if (and (fx= (at cw1 0) 0) (fx= (at cw2 0) 0))
-                 (sh/exec-cmd (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib-dir" fix "--caps" "io,fs-ro,ffi" "--out-obj" o-h "--file" f-h) "") cw1))
+                 (sh/exec-cmd (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib-dir" (cat fix "/hosts") "--caps" "io,fs-ro,ffi" "--out-obj" o-h "--file" f-h) "") cw1))
            (cl (if (fx= (at ch 0) 0) (sh/exec-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" b-w64 o-h bridge c-inj "-lm" "-pthread") "") ch))
            (rx (if (fx= (at cl 0) 0) (sh/exec-cmd (list b-w64 o-wq o-we) "") cl)))
       (chk (and (fx= (at dw 0) 0) (s/contains init-dis "IMAGE_REL_AMD64_REL32\t.data")

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;; P0 Batch 2 end-to-end test suite for `--lib --freestanding` and `--wasm-reloc`:
 ;;   1. Freestanding `f64->bits`, `bits->f64`, `f64->int`, and x86-64 `f64-{trunc,floor,ceil}`
 ;;      across all 7 native ELF/Mach-O targets + Wasm32 (all IEEE-754 edge cases + exact traps)

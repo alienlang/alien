@@ -88,7 +88,7 @@
   ;; Live x86-64 ELF parity arm (SysV gs:, Linux --lib-tc=r15, or Android tc-r15).
   (def w4e-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (w4e-fix) "/pc_w4e.aln"))
-           (host (cat (w4e-fix) "/host_w4e.aln"))
+           (host (cat (w4e-fix) "/hosts/host_w4e.aln"))
            (stub (cat (w4e-fix) "/cabi_x64_stub.c"))
            (hobj (cat dir "/w4e_x64_host.o"))
            (obj (cat dir "/w4e_" tag ".o"))
@@ -117,7 +117,7 @@
       (if (or (null oc) (null clang) (null lld) (null qemu))
         (w4e-opt-skip st "W4E live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (w4e-fix) "/pc_w4e.aln"))
-               (host (cat (w4e-fix) "/host_w4e.aln"))
+               (host (cat (w4e-fix) "/hosts/host_w4e.aln"))
                (stub (cat (w4e-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/w4e_a64.o"))
                (gobj (cat dir "/w4e_a64_g.o"))
@@ -145,7 +145,7 @@
   ;; Live Win64 COFF ms_abi parity arm.
   (def w4e-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
     (let* ((src (cat (w4e-fix) "/pc_w4e.aln"))
-           (host (cat (w4e-fix) "/host_w4e_win64.aln"))
+           (host (cat (w4e-fix) "/hosts/host_w4e_win64.aln"))
            (bridge (cat (w4e-fix) "/win64_msabi_bridge.c"))
            (obj (cat dir "/w4e_win64.obj"))
            (hobj (cat dir "/w4e_win64_host.o"))

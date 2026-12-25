@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o2_a64_w256_u64peel_r1w_test.aln -- Multi-target regression & codegen gate for:
 ;;;   1. Preserving `lv-avx2` select block attrs across `xa-air-r2j-loop` after constant-trip unrolling
 ;;;      (prevents AArch64 `-O2` crash on >128-bit `v.broadcast`, while never rewriting unmarked scalar

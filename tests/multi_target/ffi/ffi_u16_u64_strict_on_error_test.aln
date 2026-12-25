@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Regression test: inline LE `ffi-read-u16` / `ffi-write-u16` / `ffi-read-u64` builtins
 ;;; and `--strict-c-abi` fail-closed `:on-error` defaults across x86-64, AArch64, and Wasm32.
 

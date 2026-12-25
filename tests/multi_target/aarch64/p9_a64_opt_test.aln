@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/aarch64/p9_a64_opt_test.aln -- P9-C1 AArch64 optimization parity suite
 ;;; Verifies the AArch64 post-RA peephole (cset sinking, cbz/cbnz, frame reload forwarding, ldp/stp), the no-heap-regs
 ;;; (NHR) call facts (callers of NHR leaves drop counted GC frames), and the f64 constant forms (`movi #0`,

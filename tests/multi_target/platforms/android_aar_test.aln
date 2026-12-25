@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/android_aar_test.aln -- End-to-end test suite for tools/scripts/build-android-aar.aln.
 ;;; Tests fail-closed CLI validation, JNI identifier collision detection, dry-run/plan-only header parsing and codegen,
 ;;; multi-ABI NDK linking (arm64-v8a + x86_64) with 16 KiB ELF PT_LOAD alignment and ABI/syscall audits, .aar archive

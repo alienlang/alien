@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/lib_shared_rt_test.aln -- Wave S8a Pillar B verification suite:
 ;;;   1. Multi-module `--lib --lib-prefix=m1_,m2_,m3_ --lib-shared-rt` (2 allocating modules with live boxed
 ;;;      quoted-list/string/BigInt globals + 1 leaf module) + 1 exact-shaken `alien_rt.o` via

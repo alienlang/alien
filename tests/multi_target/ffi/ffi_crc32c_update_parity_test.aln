@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/ffi_crc32c_update_parity_test.aln -- Tri-ISA parity, HW/SW toggle,
 ;;; --verify-ir, zero-GC --lib shaking, capability/trap safety, and live latency test for
 ;;; (ffi-crc32c-update seed ptr len) and HW <= 64 B (ffi-crc32c ptr len).

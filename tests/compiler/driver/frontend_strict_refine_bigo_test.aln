@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/driver/frontend_strict_refine_bigo_test.aln -- Frontend soundness, contract refinement & Big-O regressions:
 ;;;   1. Strict-types function-join soundness (xa_comp_types_join.aln, xa_comp_types_bipoly.aln, xa_comp_effclaim.aln,
 ;;;      xa_comp_rec_ty.aln): incompatible joins involving function types across if, cond, or, vec, list, record,

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/lib_lifecycle_reinit_test.aln -- Regression suite for `--lib` shutdown/re-init
 ;;; global resets (`rt_val_t`, `rt_mon_freelist`, `rt_pool_fut_ring`/`head`/`tail`) and AArch64
 ;;; standalone `--lib` lazy static-quote DAG (`xa_qs_state`) reset across failed top-level init retries.

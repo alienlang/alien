@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/arena_streaming_rss_test.aln
 ;;; End-to-end multi-target verification suite for Wave B3 streaming with-arena RSS fixes:
 ;;;  1-2. 16k-frame heap-returning 60 KiB with-arena (9 KiB result): exact checksum, VmHWM <= 12 MiB, MAJOR == 0.

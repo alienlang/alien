@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/p11_ipa_ret_sroa_test.aln -- -O2 IPA return-value SROA + HOF specialization gate
 ;;; Checks, in order:
 ;;;   1. `alien-compiler --call xa-air-ipa-selftest` (unit IR fixtures for HOF specialization, return-value SROA,

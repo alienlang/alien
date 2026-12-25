@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/rt_gc_num_perf_test.aln
 ;;; Hostile multi-target parity and soundness torture suite for runtime optimizations in:
 ;;; - GC nursery/major/sbin scanners, remset dedup, with-arena evacuation, LOS (>= 256 KiB),

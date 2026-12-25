@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/lib_leaf_gc_shake_test.aln -- Wave S8a Pillar A verification suite:
 ;;;   1. Pure non-allocating leaf `--lib` shakes ALL dead GC/TC/PAL runtime symbols across
 ;;;      x86-64-linux, aarch64-linux-android, aarch64-apple-ios, and x86-64-pc-windows-msvc

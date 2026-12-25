@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/acr_lib_mobile_test.aln -- cleanly stoppable / joinable --acr --lib teardown on every ACR
 ;;; library target, iOS --acr libraries and --emit-header / --emit-modulemap / --lib-prefix with --acr --lib.
 ;;; Builds tests/multi_target/acr_lib_mobile/m4_lib.aln (fanout, ping-pong, timers, TCP + AF_UNIX echo, dirty-I/O

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Verification of native x86-64 movdqu-xrip / pcmpgtb-xx codegen, tightened frameless
 ;;; rt_ffi_scan_copy_json_str, and frameless common-case rt_ffi_parse_f64_to fast path.
 ;;; Covers disassembly invariants + cross-target parity (x86-64 -O1/-O2/GC64K, AArch64 QEMU).

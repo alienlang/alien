@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/driver/p3_par_o2_a64_xao_test.aln -- Track 4 verification:
 ;;; Deterministic parallel AIR-O2 pipeline + AArch64 `alien-link` incremental XAO7.
 ;;; Checks:

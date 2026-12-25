@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/t18c_fbip_join_airl_test.aln -- Wave-T18 C2 branch-merge FBIP lowering gate
 ;;; Checks, in order:
 ;;;   1. `alien --emit-air-l` at -O1 and -O2 on the t18c_fbip_* corpus: every update whose container argument is an

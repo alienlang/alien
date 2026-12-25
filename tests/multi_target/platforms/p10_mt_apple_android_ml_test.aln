@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/p10_mt_apple_android_ml_test.aln -- P10-MT1 Apple Silicon / iOS / Android multi-target suite
 ;;; Verifies on-device LLM kernel parity of the SDK-free Vulkan backend (embed_f32, q4_g32_gemv, sdpa_f32 next to
 ;;; the existing kernels): strict C99 / -D__ANDROID__ builds with zero Vulkan SDK or NDK headers, rt_spv_verify plus

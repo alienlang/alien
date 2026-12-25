@@ -1,7 +1,7 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Wasm32 8B/cell static-quote DAG, dynamic startup shadow slots, native `-g` DWARF v4 custom
 ;;; sections, and structured-loop `i32` bounds-check tightening regression test.
-;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/wasm32/p4_wasm_quotes_dwarf_test.aln
+;;; Usage: ./build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/p4_wasm_quotes_dwarf_test.aln
 
 ;; Trim trailing CR/LF characters from stdout.
 (import testkit :as tk)

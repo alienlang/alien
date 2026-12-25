@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/exportc_leaf_fastpath_test.aln -- Regression suite and paired microbenchmark for the TC-free leaf
 ;;; export-c entry of x86-64 Linux --lib objects (src/be/x64/xa_be_x64.aln section 9b).
 ;;; Regression (default): runs the compiler's built-in proof self-test on hostile IR (U1), compiles an x86-64 --lib

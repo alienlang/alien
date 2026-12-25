@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/x64_avx2_u64_loop_vec_test.aln -- Multi-target soundness & codegen test for x86-64 AVX2 counted-loop auto-vectorization.
 ;;; Verifies:
 ;;;   1. All 4 associative reduction ops (xor, add, or, and), invariant & variable 64-bit multiplies, shifts, rotates, not, sub.

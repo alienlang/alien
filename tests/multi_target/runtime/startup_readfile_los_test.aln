@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/startup_readfile_los_test.aln -- Multi-target differential parity suite
 ;;; (-O1 == -O2 == GC64K == AArch64 == Wasm32 + --lib reinit + 1-CPU pool + pipe/procfs/17 MiB read-file).
 

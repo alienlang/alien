@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o2_simd_slab_bce_parity_test.aln -- Wave-4F Part C (-O2 SIMD/slab BCE, hoisting & base-ptr reuse) parity gate.
 ;;; Verifies:
 ;;;   1) Strict -O2-only gating: -O0/-O1/-Os emit zero Wave-4F slab/base-ptr IR symbols; -O2 fires cleanly.

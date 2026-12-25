@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/leaf_large_cap_test.aln -- post-unbox 384-block / 3072-inst leaf clone cap.
 ;;;
 ;;; Verifies that raising xa-be-leaf-ub-max-blks (192 -> 384) and xa-be-leaf-ub-max-insts (1536 -> 3072) admits large
@@ -10,7 +10,7 @@
 ;;;      near-misses, boundary lengths, and NULL/high pointers; a stack-canary probe proves in-range calls to
 ;;;      frameless `match_45` and `match_384` execute the fast clone while noncanonical-pointer calls and `match_over`
 ;;;      execute the general path.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/leaf_cabi/leaf_large_cap_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/leaf_cabi/leaf_large_cap_test.aln
 
 (import str :as s)
 (import sh :as sh)

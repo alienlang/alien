@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/w4o_f32_const_disp_test.aln -- Wave-4O-1 parity of f32 copies, narrowed constants and far offsets.
 ;;; Copies signed zeros, NaN payloads, subnormals and infinities, narrows f64 constants which round, overflow or
 ;;; underflow, and gathers and scatters at large constant offsets. A negative index counts from the end, so it must not

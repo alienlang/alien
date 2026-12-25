@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/u8_vec_blit_2d_test.aln -- u8-vec-copy-str-2d / u8-vec-blit-2d gate
 ;;; Checks, in order:
 ;;;   1. The portable corpus (tests/regress/codegen/bytes_strings_and_u8_vectors/u8_vec_blit_2d.aln) prints its .expected line on x86-64 -O1, -O2

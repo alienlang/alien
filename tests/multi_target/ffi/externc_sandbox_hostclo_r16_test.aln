@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/externc_sandbox_hostclo_r16_test.aln -- Tier-1 sandbox gates on extern-c and ffi-callback (r16)
 ;;; Neon e324a724 (HIGH): a host closure handed to xa-jit-sandbox runs AOT host code with TC sandbox == 2, where no static
 ;;; capability check applies, so in a C-linked --out-obj / --lib binary its extern-c calls ran getpid, malloc/free,

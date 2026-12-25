@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/loops/mt6_licm_remat_test.aln -- AIR-L loop-invariant code motion + RA constant rematerialization gate
 ;;; Checks, in order:
 ;;;   1. `alien-compiler --call xa-air-opt-selftest` (LICM unit cases: hoists into preheaders, never hoists guarded or

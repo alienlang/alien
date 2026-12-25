@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/w4a_simd_leaf_test.aln -- Regression and microbenchmark suite for:
 ;;;   1. Constant integer v.bcast lowering on x86-64 (i8/i16/i32/i64, edge bytes 0..255 & MSB=1)
 ;;;   2. Inline 16-byte SSE2 first-chunk peel in rt_b_bytes_find_json_special + frameless rt_w1d_json_special

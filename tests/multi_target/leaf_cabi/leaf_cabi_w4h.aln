@@ -80,7 +80,7 @@
   ;; Live x86-64 ELF parity arm.
   (def w4h-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (w4h-fix) "/pc_w4h.aln"))
-           (host (cat (w4h-fix) "/host_w4h.aln"))
+           (host (cat (w4h-fix) "/hosts/host_w4h.aln"))
            (stub (cat (w4h-fix) "/cabi_x64_stub.c"))
            (hobj (cat dir "/w4h_x64_host.o"))
            (obj (cat dir "/w4h_" tag ".o"))
@@ -109,7 +109,7 @@
       (if (or (null oc) (null clang) (null lld) (null qemu))
         (w4h-opt-skip st "W4H live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (w4h-fix) "/pc_w4h.aln"))
-               (host (cat (w4h-fix) "/host_w4h.aln"))
+               (host (cat (w4h-fix) "/hosts/host_w4h.aln"))
                (stub (cat (w4h-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/w4h_a64.o"))
                (gobj (cat dir "/w4h_a64_g.o"))
@@ -137,7 +137,7 @@
   ;; Live Win64 COFF ms_abi parity arm.
   (def w4h-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
     (let* ((src (cat (w4h-fix) "/pc_w4h.aln"))
-           (host (cat (w4h-fix) "/host_w4h_win64.aln"))
+           (host (cat (w4h-fix) "/hosts/host_w4h_win64.aln"))
            (bridge (cat (w4h-fix) "/win64_msabi_bridge.c"))
            (obj (cat dir "/w4h_win64.obj"))
            (hobj (cat dir "/w4h_win64_host.o"))

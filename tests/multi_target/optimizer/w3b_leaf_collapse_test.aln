@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/w3b_leaf_collapse_test.aln -- W3B regression: 2-hop pure DAG + pure
 ;;; direct-tailcall inlining lets a tailcall wrapper AND a 2-hop pure chain collapse into a
 ;;; single #267 TC-free export-c leaf on x86-64 --lib builds.
@@ -12,7 +12,7 @@
 ;;;       carries a `ret-guard` attr that MUST NOT be dropped; runtime traps on k=0.
 ;;;   T4  Mutual tail recursion (100k steps) completes in O(1) stack.
 ;;;
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/optimizer/w3b_leaf_collapse_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/optimizer/w3b_leaf_collapse_test.aln
 
 (import sh :as sh)
 (import str :as s)

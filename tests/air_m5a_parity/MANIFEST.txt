@@ -9,8 +9,8 @@
 #   local git refs, history, reflogs, or unreachable objects.
 #
 # Contract:
-#   - Every name below corresponds 1:1 to `<name>.aln` and `<name>.expected` in
-#     this directory, covering the same 34 named semantic categories tested by
+#   - Every name below corresponds 1:1 to `<name>.aln` and `<name>.expected`
+#     relative to this directory, covering the same 34 named semantic categories tested by
 #     `tests/air/run_air_m5a_selftest.aln`.
 #   - Each case is compiled for both x86-64 (native) and
 #     `--target aarch64-linux` (executed live under `qemu-aarch64`) with
@@ -18,37 +18,37 @@
 #     oracle and `<name>.expected` byte-for-byte.
 #   - Format: one fixture name per non-comment, non-empty line (34 entries).
 
-bounded-increment
+arithmetic/bounded-increment
 boxed-branches
-boxed-byte
-boxed-predicates
-bitwise-values
-case-values
-cond-values
-dynamic-strings
-error-branches
-fixnum-arithmetic
-fixnum-divmod
-fixnum-predicates
-fixnum-shifts
+data/boxed-byte
+data/boxed-predicates
+arithmetic/bitwise-values
+control_flow/case-values
+control_flow/cond-values
+strings/dynamic-strings
+control_flow/error-branches
+arithmetic/fixnum-arithmetic
+arithmetic/fixnum-divmod
+arithmetic/fixnum-predicates
+arithmetic/fixnum-shifts
 lexical-bindings
-list-constructor
-list-source
-numeric-compare
-polymorphic-reads
-quoted-data
-self-tail
-sequences
-short-circuit-values
-static-symbols
-string-equality
-string-scanner
-tag-predicates
-truth-values
-typed-pairs
+data/list-constructor
+data/list-source
+arithmetic/numeric-compare
+data/polymorphic-reads
+data/quoted-data
+control_flow/self-tail
+control_flow/sequences
+control_flow/short-circuit-values
+strings/static-symbols
+strings/string-equality
+strings/string-scanner
+data/tag-predicates
+control_flow/truth-values
+data/typed-pairs
 typed-string-reader
-typed-strings
-vector-updates
-vectors
-wide-calls
-wide-tail
+strings/typed-strings
+data/vector-updates
+data/vectors
+control_flow/wide-calls
+control_flow/wide-tail
