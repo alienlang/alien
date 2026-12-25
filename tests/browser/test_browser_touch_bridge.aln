@@ -1,5 +1,5 @@
 ;;; tests/browser/test_browser_touch_bridge.aln -- Focused O(1)-stack and 61-bit clamp regression tests for
-;;; `browser.touch_bridge` (split from `test_browser_regress.aln` to keep the combined import graph under the 256-module cap).
+;;; `browser.touch_bridge` (split from `test_browser_regress.aln` to keep that suite's import graph small).
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_touch_bridge.aln --bin /tmp/ttb && /tmp/ttb --call main
 
 (import result :as res)

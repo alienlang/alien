@@ -280,7 +280,7 @@
                    (cond
                      ((has visited path)
                       (xao-mg-import-loop-t (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited mod-tdecls pc1))
-                     ((fx>= (len visited) 256)
+                     ((fx>= (len visited) 1024) ; Same inclusive limit as xac-resolve-dfs-prepped.
                       (xao-mg-import-loop-t (cdr imps) forms search-roots m1 t mod-exps ext-top ext-strict visited mod-tdecls pc1))
                      (t
                       (let ((vis1 (put visited path t))

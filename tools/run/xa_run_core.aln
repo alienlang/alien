@@ -1873,8 +1873,8 @@
              (cons nil (cat "Module error: circular import detected: " (xar-format-cycle-loop active mname (list mname)))))
             ((fx> depth 64)
              (cons nil "Module error: import recursion depth exceeds limit (64)"))
-            ((fx>= cnt 256)
-             (cons nil "Module error: resolved module count exceeds limit (256)"))
+            ((fx>= cnt 1024) ; Distinct external modules, as in xac-resolve-dfs-prepped.
+             (cons nil "Module error: resolved module count exceeds limit (1024)"))
             (t
              (xar-let-err-with (e (cons nil e))
                ((mpath (xar-find-mod-file-prepped mname entry-r lib-rs entry-dir lib-dirs)))

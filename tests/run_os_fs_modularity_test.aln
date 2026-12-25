@@ -382,7 +382,7 @@
 
 ;; Recursively resolve all transitive imports of a starting module queue using compiler-exact DFS
 ;; source order (`xa_cli_bundle.aln`), detecting cycles (`ERR_CYCLE`), missing `(module <m> ...)`
-;; declarations (`ERR_MOD_DECL`), and enforcing depth (64) and module-count (256) caps.
+;; declarations (`ERR_MOD_DECL`), and enforcing depth (64) and module-count (1024) caps.
 ;; Returns `(res/Ok (vec audited-mods resolved-files resolved-canonical-mods))`.
 (def- closure-loop ((entry-dir str) (lib-dir str) (ex-dir str) (stack (list (pair bool str)))
                     (in-stack (map str bool)) (visited (map str bool))
@@ -403,8 +403,8 @@
          (closure-loop entry-dir lib-dir ex-dir rest in-stack visited audited resolved files depth ext-cnt))
         ((fx> (fx+ depth 1) 64)
          (res/Err (cat "ERR_DEPTH: import depth exceeds 64 at " m)))
-        ((fx> (fx+ ext-cnt 1) 256)
-         (res/Err (cat "ERR_MOD_LIMIT: resolved external modules exceed 256 at " m)))
+        ((fx> (fx+ ext-cnt 1) 1024)
+         (res/Err (cat "ERR_MOD_LIMIT: resolved external modules exceed 1024 at " m)))
         (t (let ((rp (resolve-mod-path entry-dir lib-dir m)))
              (if (res/err-p rp)
                (res/Err (res/err-err rp))
@@ -1176,7 +1176,7 @@
         (write-depth-chain dir (fx+ i 1) n)
         nil))))
 
-;; Write `n` leaf modules (`fm_1 .. fm_n`) and collect `(import fm_i)` lines to test the 256-module compiler cap.
+;; Write `n` leaf modules (`fm_1 .. fm_n`) and collect `(import fm_i)` lines to test the 1024-module compiler cap.
 (def- write-fanout-mods ((dir str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str) (!fs !try)
   (if (fx> i n)
     (cons t (strbuf-to-str sb))
@@ -1306,15 +1306,16 @@
     (chk (and mk-fs (not (check-t1-enc-crypto-edge fake-fs-root p-fs-ent)))
          "T1-Enc edge check MUST reject entry-dir shadowed file-scope import in os_fs_crypto" ok6)))
 
-;; Verify T3-Wasm/T3-HW missing-`os.sys` rejections plus compiler depth (64) and module-count (256) boundary probes.
+;; Verify T3-Wasm/T3-HW missing-`os.sys` rejections plus compiler depth (64) and module-count (1024) boundary probes.
 (def- test-t3-and-limit-probes ((root str) (tmp str) (ok bool)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
   (let* ((p-t3w-ns (sh/path-join tmp "probe_t3w_nosys.aln"))
          (p-t3h-ns (sh/path-join tmp "probe_t3h_nosys.aln"))
          (p-dep-e (sh/path-join tmp "probe_depth65_entry.aln"))
          (p-dep-sh (sh/path-join tmp "probe_depth65_shared.aln"))
          (p-inl-req (sh/path-join tmp "probe_inline_req_fake.aln"))
-         (p-fan-e (sh/path-join tmp "probe_fan257_entry.aln"))
-         (r-fan (write-fanout-mods tmp 1 257 (strbuf-new 4096)))
+         (p-fan-e (sh/path-join tmp "probe_fan1025_entry.aln"))
+         (p-fan-ok (sh/path-join tmp "probe_fan1024_entry.aln"))
+         (r-fan (write-fanout-mods tmp 1 1025 (strbuf-new 32768)))
          (w-ok (and (sh/write-atomic p-t3w-ns
                       "(module os.fs_query (def- a () -> i64 0))\n(module os.fs_compat (def- b () -> i64 0))\n(module os.shell (def- c () -> i64 0))\n(import os.fs_core)\n(import os.access_profiles)\n" 420)
                     (sh/write-atomic p-t3h-ns
@@ -1324,8 +1325,9 @@
                     (sh/write-atomic p-dep-sh "(import dp_0)\n(import dp_64)\n" 420)
                     (sh/write-atomic p-inl-req "(module os.fs_core (def- f () -> i64 0))\n(import os.sys)\n(import os.access_profiles)\n" 420)
                     (car r-fan)
-                    (sh/write-atomic p-fan-e (cdr r-fan) 420)))
-         (ok1 (chk w-ok "failed writing T3-nosys / depth-65 / fanout-257 probes" ok))
+                    (sh/write-atomic p-fan-e (cdr r-fan) 420)
+                    (sh/write-atomic p-fan-ok (s/replace-all (cdr r-fan) "(import fm_1025)\n" "") 420)))
+         (ok1 (chk w-ok "failed writing T3-nosys / depth-65 / fanout-1025 probes" ok))
          (ev-w (eval-profile root (list p-t3w-ns) (forbidden-t3-wasm) nil (required-t3-wasm)))
          (ok2 (chk-ev-lists ev-w 2 "os.sys" "T3-Wasm missing os_sys MUST fail, got missing: " ok1))
          (ev-h (eval-profile root (list p-t3h-ns) (forbidden-t3) nil (required-t3-hw)))
@@ -1333,7 +1335,8 @@
          (ok4 (chk-closure-err root p-dep-e "ERR_DEPTH"
                 "65-level import chain MUST fail closed with ERR_DEPTH, got: " ok3))
          (ok5 (chk-closure-err root p-fan-e "ERR_MOD_LIMIT"
-                "257-module fan-out MUST fail closed with ERR_MOD_LIMIT, got: " ok4))
+                "1025-module fan-out MUST fail closed with ERR_MOD_LIMIT, got: "
+                (chk (res/ok-p (file-import-closure root p-fan-ok)) "1024-module fan-out MUST resolve" ok4)))
          (ok6 (chk-closure-err root p-dep-sh "ERR_DEPTH"
                 "shared-dep source-order (dp_0 then dp_64) MUST hit ERR_DEPTH, got: " ok5))
          (ev-ireq (eval-profile root (list p-inl-req) (forbidden-t1) (allowed-t1) (required-t1)))

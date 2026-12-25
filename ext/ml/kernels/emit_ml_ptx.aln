@@ -234,7 +234,7 @@
         (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
         (list "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header)))))
 
-;; Canonical selector names delegated to ext/ml/kernels/emit_ml_ptx_w3e.aln (keeps loader < 256 modules).
+;; Canonical selector names delegated to ext/ml/kernels/emit_ml_ptx_w3e.aln (keeps this import graph small).
 (def- w3e-selector-names () -> (list str)
   (list "qwen3-tp8" "qwen3-vl-tp8" "llama3-argmax" "llama3-pp" "nccl-opt" "q3-bf16-moe"
         "grammar" "llama3-tp4" "colred" "dist-fast" "dist-oneshot-p2p" "topk-fast"

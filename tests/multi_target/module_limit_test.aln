@@ -1,0 +1,115 @@
+#!/usr/bin/env alien-run
+;;; Exercise the external import resolvers of alien, alien-run and alien-opt at their inclusive limit and one past it,
+;;; and the --mod-cache file cap with a graph that size.
+
+(import sh :as sh)
+(import str :as s)
+
+;; A balanced tree keeps depth small. All 512 leaves import the same final module,
+;; so counting edges instead of distinct modules would reject this graph.
+(def- write-tree ((dir str) (i i64)) -> bool !fs
+  (if (fx= i 1024)
+    (write-file (cat dir "/shared.aln") "(module shared (export inc) (def inc ((x i64)) -> i64 (fx+ x 1)))\n")
+    (let* ((name (cat "node" (str i)))
+           (left (fx* i 2))
+           (body (if (fx>= i 512)
+                   (cat "(import shared :as s) (def total () -> i64 (s/inc " (str i) "))")
+                   (cat "(import node" (str left) " :as l) (import node" (str (fx+ left 1)) " :as r) "
+                        "(def total () -> i64 (fx+ " (str i) " (fx+ (l/total) (r/total))))"))))
+      (write-file (cat dir "/" name ".aln") (cat "(module " name " (export total) " body ")\n"))
+      (write-tree dir (fx+ i 1)))))
+
+;; Require a successful exit and the sum 1..1023 plus one increment per leaf.
+(def- run-ok ((args (list str)) (check-sum bool)) -> bool !exec
+  (let ((r (sh/exec-cmd args "")))
+    (if (and (fx= (at r 0) 0) (or (not check-sum) (equal (s/trim (at r 1)) "524288")))
+      t
+      (error (cat "1024 modules: " (car args) ": " (at r 1) (at r 2))))))
+
+;; Require the limit diagnostic from the named driver. alien-run also relays the errors of the alien it spawns, so
+;; without the prefix a missing check in alien-run would go unnoticed.
+(def- reject-extra ((args (list str)) (prefix str)) -> bool !exec
+  (let ((r (sh/exec-cmd args "")))
+    (if (and (not (fx= (at r 0) 0))
+             (s/contains (at r 2) (cat prefix " Module error: resolved module count exceeds limit (1024)")))
+      t
+      (error (cat "expected rejection at 1025 modules: " (car args) ": " (at r 1) (at r 2))))))
+
+;; alien-opt leaves a program alone when it cannot resolve every import, so count the definitions it rewrote.
+(def- check-opt ((entry str) (out str) (want str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list "./build/alien-opt" "--file" entry "--out" out "--stats") "")))
+    (if (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) want))
+      t
+      (error (cat "alien-opt: expected " want ": " (at r 1) (at r 2))))))
+
+;; Fill the cache to its cap with entries no build can hit. Their names sort in the middle of the real hashes, so
+;; evicting in name order in either direction would drop fresh entries.
+(def- write-stale ((mc str) (i i64)) -> bool !fs
+  (if (fx= i 0)
+    t
+    (progn
+      (write-file (cat mc "/mod_8" (s/pad-left (str i) 63 "0") ".mc1") "stale")
+      (write-stale mc (fx- i 1)))))
+
+;; Give every cache file the same old modification time, which any later write replaces.
+(def- backdate ((mc str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list "find" mc "-name" "*.mc[0-9]" "-exec" "touch" "-d" "@1000000000" "{}" "+") "")))
+    (if (fx= (at r 0) 0) t (error (cat "touch failed: " (at r 2))))))
+
+;; Count cache files as (total . still backdated).
+(def- count-cache ((mc str) (names (list str)) (total i64) (old i64)) -> (pair i64 i64) !fs-ro
+  (cond
+    ((null names) (cons total old))
+    ((fx< (string-find (car names) ".mc" 0) 0) (count-cache mc (cdr names) total old))
+    (t (count-cache mc (cdr names) (fx+ total 1)
+         (if (= (nth 1 (sys-stat (cat mc "/" (car names)))) 1000000000) (fx+ old 1) old)))))
+
+;; Build once through the cache, then compare its total and backdated file counts.
+(def- build-cached ((dir str) (what str) (flags (list str)) (want-old i64)) -> bool (!fs-ro !exec)
+  (let* ((mc (cat dir "/mc"))
+         (bin (cat dir "/cached"))
+         (built (run-ok (append (list "./build/alien" "--mod-cache" mc "--file" (cat dir "/entry.aln") "--bin" bin) flags) nil))
+         (n (count-cache mc (sys-readdir mc) 0 0)))
+    (run-ok (list bin) t)
+    (if (and built (fx= (car n) 4096) (fx= (cdr n) want-old))
+      t
+      (error (cat what " --mod-cache build: " (str (car n)) " files, " (str (cdr n)) " not written")))))
+
+;; A cold build adds 1025 metadata files to a full cache, evicting only older ones. --verify-ir keeps it from caching
+;; an artifact, which would prune again. The warm build must hit all 1025 (a miss rewrites its file) and add an artifact.
+(def- check-mod-cache ((dir str)) -> bool (!fs !fs-ro !exec)
+  (let ((mc (cat dir "/mc")))
+    (run-ok (list "mkdir" "-m" "700" mc) nil)
+    (write-stale mc 4096)
+    (backdate mc)
+    (build-cached dir "cold" (list "--verify-ir") 3071)
+    (backdate mc)
+    (build-cached dir "warm" nil 4095)))
+
+;; Use a fresh script cache so alien-run traverses the graph before calling alien.
+(def- run-suite ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((entry (cat dir "/entry.aln"))
+         (bin (cat dir "/app"))
+         (opt (cat dir "/opt.aln"))
+         (main (cat "(import node1 :as root)\n(def same ((x i64)) -> i64 (fx+ x 0))\n"
+                    "(def xa-cli-main () -> i64 !io (print (str (same (root/total)))) 0)\n"))
+         (compile (list "./build/alien" "--verify-ir" "--file" entry "--bin" bin))
+         (script (list "./build/alien-run" "--cache-dir" (cat dir "/cache") entry)))
+    (write-tree dir 1)
+    (write-file entry main)
+    (run-ok compile nil)
+    (run-ok (list bin) t)
+    (run-ok script t)
+    (check-opt entry opt "rewritten=1 ")
+    (check-mod-cache dir)
+    (write-file (cat dir "/extra.aln") "(module extra (def unused () -> i64 0))\n")
+    (write-file entry (cat "(import extra)\n" main))
+    (reject-extra compile "xa_cli: error:")
+    (reject-extra script "alien-run: error:")
+    (check-opt entry opt "rewritten=0 ")
+    (print "[PASS] module limit: 1024 distinct imports, shared dependency, verified calls, warm mod-cache, 1025 rejected")
+    0))
+
+;; Keep generated modules and executables private to this run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "module-limit-" (lambda ((dir str)) (run-suite dir))))
