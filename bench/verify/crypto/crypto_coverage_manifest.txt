@@ -4,27 +4,38 @@
 # Formats:
 #   root-group|<Mod>|<class>|<ref>|<reason>|<root1>[,<root2>...]
 #     Note: for `probed` roots, `<ref>` may list comma-separated probe IDs (`base` or `base__tag`)
-#     when one extracted root is exercised by multiple claim-specific live mutants (31 probed roots
-#     yield 42 direct-root probes + 2 sliced-helper probes = 44 total live mutants).
+#     when one extracted root is exercised by multiple claim-specific live mutants (47 probed roots
+#     yield 58 direct-root probes + 2 sliced-helper probes = 60 total live mutants).
 #   helper|<Mod>|<file>|<helper>|<class>|<ref>|<reason>
 #   export-group|<file>|<class>|<ref>|<reason>|<sym1>[,<sym2>...]
 # Classes: probed | extracted-root-pending | out-of-scope-non-extracted
 
-# --- Registered Extracted Roots (193 total: 31 probed, 162 extracted-root-pending) ---
+# --- Registered Extracted Roots (193 total: 47 probed, 146 extracted-root-pending) ---
 root-group|Field25519Extracted|probed|fp-add|wave-a-live-semantic-mutant|fp-add
-root-group|Field25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fp-sub,fp-mul,fp-square,fp-a24,fp-select,fp-chain250,fp-inv,ct-eq-mask
+root-group|Field25519Extracted|probed|fp-sub|wave-c-live-semantic-mutant|fp-sub
+root-group|Field25519Extracted|probed|fp-select|wave-c-live-semantic-mutant|fp-select
+root-group|Field25519Extracted|probed|ct-eq-mask|wave-c-live-semantic-mutant|ct-eq-mask
+root-group|Field25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fp-mul,fp-square,fp-a24,fp-chain250,fp-inv
 root-group|Scalar25519Extracted|probed|cond-add-l|wave-a-live-semantic-mutant|cond-add-l
-root-group|Scalar25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|sub-l-borrow,muladd-inner
+root-group|Scalar25519Extracted|probed|sub-l-borrow|wave-c-live-semantic-mutant|sub-l-borrow
+root-group|Scalar25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|muladd-inner
 root-group|MlKemNttExtracted|probed|mlkem-q|wave-a-live-semantic-mutant|mlkem-q
 root-group|MlKemNttExtracted|probed|compress-d|wave-a-live-semantic-mutant|compress-d
-root-group|MlKemNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_pqc_openssl.aln|wave-a-root-pending-follow-on-mutant|montgomery-reduce,barrett-reduce,fqmul,decompress-d
+root-group|MlKemNttExtracted|probed|montgomery-reduce|wave-c-live-semantic-mutant|montgomery-reduce
+root-group|MlKemNttExtracted|probed|barrett-reduce|wave-c-live-semantic-mutant|barrett-reduce
+root-group|MlKemNttExtracted|probed|decompress-d|wave-c-live-semantic-mutant|decompress-d
+root-group|MlKemNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_pqc_openssl.aln|wave-a-root-pending-follow-on-mutant|fqmul
 root-group|AesCtExtracted|probed|rcon-next|wave-a-live-semantic-mutant|rcon-next
-root-group|AesCtExtracted|extracted-root-pending|tests/crypto/constant_time/aes_ct_test.aln|wave-a-root-pending-follow-on-mutant|aes-ct-sub-word,shift-rows,rot-r1,rot-r2,mix-out
+root-group|AesCtExtracted|probed|aes-ct-sub-word|wave-c-live-semantic-mutant|aes-ct-sub-word
+root-group|AesCtExtracted|probed|shift-rows|wave-c-live-semantic-mutant|shift-rows
+root-group|AesCtExtracted|extracted-root-pending|tests/crypto/constant_time/aes_ct_test.aln|wave-a-root-pending-follow-on-mutant|rot-r1,rot-r2,mix-out
 root-group|Poly1305Extracted|probed|poly1305-clamp-limb|wave-a-live-semantic-mutant|poly1305-clamp-limb
-root-group|Poly1305Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|poly1305-mulred-limb,poly1305-freeze-limb
+root-group|Poly1305Extracted|probed|poly1305-freeze-limb|wave-c-live-semantic-mutant|poly1305-freeze-limb
+root-group|Poly1305Extracted|probed|poly1305-mulred-limb|wave-c-live-semantic-mutant|poly1305-mulred-limb
 root-group|ChaChaGhashExtracted|probed|chacha20-qr-word|wave-a-live-semantic-mutant|chacha20-qr-word
 root-group|ChaChaGhashExtracted|probed|ghash-shr-mix|wave-a-live-semantic-mutant|ghash-shr-mix
-root-group|ChaChaGhashExtracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|bswap32,clmul-32x16,clmul-32x32-word,clmul-64x64-word,shr128-word,ghash-reduce-word
+root-group|ChaChaGhashExtracted|probed|ghash-reduce-word|wave-c-live-semantic-mutant|ghash-reduce-word
+root-group|ChaChaGhashExtracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|bswap32,clmul-32x16,clmul-32x32-word,clmul-64x64-word,shr128-word
 root-group|ChaChaGhashExtracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|ghash-mul-word
 root-group|TlsQuicKeyScheduleExtracted|probed|tls-record-limit|wave-a-live-semantic-mutant|tls-record-limit
 root-group|TlsQuicKeyScheduleExtracted|probed|pn-window-dup|wave-a-live-semantic-mutant|pn-window-dup
@@ -44,19 +55,23 @@ root-group|TlsSansIoExtracted|extracted-root-pending|tests/crypto/tls_sansio_ope
 root-group|TlsSansIoExtracted|extracted-root-pending|tests/crypto/tls_sansio_openssl_test.aln|wave-a-root-pending-follow-on-mutant|cipher->suite-id,cipher->aead-limit,qso-suite-gcm128,qso-aead-limit-gcm,qso-space-initial
 root-group|TlsSansIoExtracted|extracted-root-pending|tests/crypto/tls_sansio_openssl_test.aln|wave-a-root-pending-follow-on-mutant|qso-space-handshake,qso-space-1rtt,max-hs-buf,bswap32
 root-group|NoiseExtracted|probed|inc-nonce-pair|wave-a-live-semantic-mutant|inc-nonce-pair
+root-group|NoiseExtracted|probed|nonce-exhausted?|wave-c-live-semantic-mutant|nonce-exhausted?
+root-group|NoiseExtracted|probed|pattern-tokens|wave-c-live-semantic-mutant|pattern-tokens
 root-group|NoiseExtracted|extracted-root-pending|tests/run_pkg_test.aln:cryptoproto|wave-a-root-pending-follow-on-mutant|noise-max-message-len,noise-max-transport-plaintext,noise-max-prologue-len,u32-max,hash-len
-root-group|NoiseExtracted|extracted-root-pending|tests/run_pkg_test.aln:cryptoproto|wave-a-root-pending-follow-on-mutant|cipher-alg-valid?,nonce-halves-valid?,nonce-exhausted?,bswap32,pattern-msg-count
-root-group|NoiseExtracted|extracted-root-pending|tests/run_pkg_test.aln:cryptoproto|wave-a-root-pending-follow-on-mutant|pattern-tokens,write-overhead,slot-aead-alg
+root-group|NoiseExtracted|extracted-root-pending|tests/run_pkg_test.aln:cryptoproto|wave-a-root-pending-follow-on-mutant|cipher-alg-valid?,nonce-halves-valid?,bswap32,pattern-msg-count
+root-group|NoiseExtracted|extracted-root-pending|tests/run_pkg_test.aln:cryptoproto|wave-a-root-pending-follow-on-mutant|write-overhead,slot-aead-alg
 root-group|MlDsaNttExtracted|probed|reject-combine|wave-a-live-semantic-mutant|reject-combine
 root-group|MlDsaNttExtracted|probed|hint-row-strict-p|wave-b-live-semantic-mutant|hint-row-strict-p
 root-group|MlDsaNttExtracted|probed|zero-tail|wave-b-live-semantic-mutant|zero-tail
 root-group|MlDsaNttExtracted|probed|hint-scan-code,hint-scan-code__weight,hint-scan-code__endpoint|wave-b-live-semantic-mutant|hint-scan-code
 root-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round
 root-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|decompose,make-hint,use-hint,norm-step
+root-group|P256Extracted|probed|ct-eq-mask__p256|wave-c-live-semantic-mutant|ct-eq-mask
+root-group|P256Extracted|probed|odd-digit|wave-c-live-semantic-mutant|odd-digit
 root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|p256-fe-add,p256-fe-sub,p256-fe-neg,p256-fe-mul,p256-fe-sqr,p256-fe-cond-sel
 root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|p256-scalar-add-n,p256-scalar-mul-n,fe-addl,fe-mulk,fe-one,fe-r2,fe-b,fe-r3,fe-sqrs
-root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fe-pow-x30,fe-pow-x32,fe-sqrt,fe-from-mont,fe-to-mont,fe-lt-p,fe-eq,limbs-eq,ct-eq-mask
-root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|ct-zero-mask,limb-at,odd-digit,divsteps,sn-neg,sn-r2,sn-reduce
+root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fe-pow-x30,fe-pow-x32,fe-sqrt,fe-from-mont,fe-to-mont,fe-lt-p,fe-eq,limbs-eq
+root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|ct-zero-mask,limb-at,divsteps,sn-neg,sn-r2,sn-reduce
 root-group|SlhDsaExtracted|probed|adrs-wots-hash|slhdsa-live-semantic-mutant|adrs-wots-hash
 root-group|SlhDsaExtracted|probed|slh-params|slhdsa-live-semantic-mutant|slh-params
 root-group|SlhDsaExtracted|probed|slh-prehash-bits|slhdsa-live-semantic-mutant|slh-prehash-bits
@@ -199,7 +214,7 @@ export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/crypto/run_v
 export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-wire-codec-and-frame-io-outside-replay-slice|reasm-insert,chunks-len,rev-onto,tp-int,tp-bytes,decode-tp,peer-tp-flow,hs-wrap,hs-secrets
 export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-wire-codec-and-frame-io-outside-replay-slice|ap-secrets,finished-mac,cv-content,alpn-bytes,sn-count,sn-tmax,sn-put,sn-get,sn-min
 export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-wire-codec-and-frame-io-outside-replay-slice|sn-drop-min,sn-del,sn-del-acked,sn-range-desc,sn-all,loss-delay,pto-period,rtt-update
-export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-wire-codec-and-frame-io-outside-replay-slice|cc-on-ack,cc-on-loss,acked-packets,lost-packets,loss-deadline-loop,dl-min,uni-sid
+export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-wire-codec-and-frame-io-outside-replay-slice|cc-on-ack,cc-on-loss,mul-ratio,loss-cwnd,in-recovery-p,bif-release,can-send-p,amp-ok-p,pkt-lost-p,acked-packets,lost-packets,loss-deadline-loop,dl-min,uni-sid
 export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-wire-codec-and-frame-io-outside-replay-slice|stream-sendable,stream-tx-done,drop-sid,max-path-resps,pn-sum,max-pkt,deadline-after
 export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-wire-codec-and-frame-io-outside-replay-slice|max-server-conns,dgram-dcid,call-tag,vlq-len,vlq-decode-min,pn-encode-len,pn-decode
 export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-wire-codec-and-frame-io-outside-replay-slice|pn-window-add,HdrRaw,hdrraw-long,hdrraw-ptype,hdrraw-dcid,hdrraw-scid,hdrraw-token
@@ -310,11 +325,13 @@ export-group|lib/crypto.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:cr
 export-group|lib/crypto.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|streaming-aead-hash-and-simd-runtime-outside-scalar-slice|x25519-base,ed25519-public-key,ed25519-sign,ed25519-verify,ed25519-point-status,Ed25519Key
 export-group|lib/crypto.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|streaming-aead-hash-and-simd-runtime-outside-scalar-slice|ed25519key-pub,ed25519-expand-key,ed25519-sign-expanded,Ed25519PubBind,ed25519-pub-bind
 export-group|lib/crypto.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|streaming-aead-hash-and-simd-runtime-outside-scalar-slice|ed25519-pub-bind-bytes,ed25519-pub-bind-ct-eq,ed25519-sign-pub-bind
-export-group|lib/crypto_aes_ct.aln|extracted-root-pending|AesCtExtracted:tests/crypto/constant_time/aes_ct_test.aln|wave-a-exported-root-pending-follow-on-mutant|aes-ct-sub-word
+export-group|lib/crypto_aes_ct.aln|probed|aes-ct-sub-word|wave-c-live-semantic-mutant|aes-ct-sub-word
 export-group|lib/crypto_aes_ct.aln|out-of-scope-non-extracted|tests/crypto/constant_time/aes_ct_test.aln|bitsliced-block-schedule-and-ctr-gcm-outside-scalar-roots|aes-ct-key-schedule,aes-ct-encrypt-block,aes-ct-gcm-ctr,aes-ct-ctr32le,aes128-ct-block
 export-group|lib/crypto_aes_ct.aln|out-of-scope-non-extracted|tests/crypto/constant_time/aes_ct_test.aln|bitsliced-block-schedule-and-ctr-gcm-outside-scalar-roots|aes256-ct-block,aes128-ct-hp-mask
 export-group|lib/crypto_field25519.aln|probed|fp-add|wave-a-live-semantic-mutant|fp-add
-export-group|lib/crypto_field25519.aln|extracted-root-pending|Field25519Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|fp-sub,fp-mul,fp-square,fp-inv,fp-chain250,fp-select
+export-group|lib/crypto_field25519.aln|probed|fp-sub|wave-c-live-semantic-mutant|fp-sub
+export-group|lib/crypto_field25519.aln|probed|fp-select|wave-c-live-semantic-mutant|fp-select
+export-group|lib/crypto_field25519.aln|extracted-root-pending|Field25519Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|fp-mul,fp-square,fp-inv,fp-chain250
 export-group|lib/crypto_field25519.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|struct-accessors-and-byte-encoding-outside-field-op-roots|Field,make-field,field-v0,field-v1,field-v2,field-v3,field-v4,fp-small,fp-load,fp-to-bytes
 export-group|lib/crypto_field25519.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|struct-accessors-and-byte-encoding-outside-field-op-roots|fp-squares,x25519-raw,x25519-base-raw,x25519-clamp-scalar,ed-d2,ed-d,ed-bx,ed-by
 export-group|lib/crypto_field25519.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|struct-accessors-and-byte-encoding-outside-field-op-roots|ed-sqrt-minus-one,ed-base-encode5,ed-point-status5,ed-decode-valid5,ed-verify-flat5
@@ -342,7 +359,10 @@ export-group|lib/crypto_mldsa_ntt.aln|out-of-scope-non-extracted|tests/crypto/op
 export-group|lib/crypto_mldsa_ntt.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|vector-ntt-loops-and-packing-outside-scalar-roots|z-norm-mask,reject-mask,pack,unpack,hint-pack,hint-unpack,Parts,parts-hi,parts-lo
 export-group|lib/crypto_mlkem_ntt.aln|probed|mlkem-q|wave-a-live-semantic-mutant|mlkem-q
 export-group|lib/crypto_mlkem_ntt.aln|probed|compress-d|wave-a-live-semantic-mutant|compress-d
-export-group|lib/crypto_mlkem_ntt.aln|extracted-root-pending|MlKemNttExtracted:tests/crypto/openssl_diff/diff_pqc_openssl.aln|wave-a-exported-root-pending-follow-on-mutant|montgomery-reduce,barrett-reduce,fqmul,decompress-d
+export-group|lib/crypto_mlkem_ntt.aln|probed|montgomery-reduce|wave-c-live-semantic-mutant|montgomery-reduce
+export-group|lib/crypto_mlkem_ntt.aln|probed|barrett-reduce|wave-c-live-semantic-mutant|barrett-reduce
+export-group|lib/crypto_mlkem_ntt.aln|probed|decompress-d|wave-c-live-semantic-mutant|decompress-d
+export-group|lib/crypto_mlkem_ntt.aln|extracted-root-pending|MlKemNttExtracted:tests/crypto/openssl_diff/diff_pqc_openssl.aln|wave-a-exported-root-pending-follow-on-mutant|fqmul
 export-group|lib/crypto_mlkem_ntt.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_pqc_openssl.aln|vector-ntt-loops-and-packing-outside-scalar-roots|zeta,ntt-at,invntt-at,basemul-acc-at,tomont-at,reduce-at,freeze-at,add-at,sub-at
 export-group|lib/crypto_mlkem_ntt.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_pqc_openssl.aln|vector-ntt-loops-and-packing-outside-scalar-roots|tomont-add-freeze-at,add-freeze-compress-at,sub-freeze-compress-at,compress-at,decompress-at
 export-group|lib/crypto_mlkem_ntt.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_pqc_openssl.aln|vector-ntt-loops-and-packing-outside-scalar-roots|byte-encode,byte-decode,count-ge-q,byte-decode-12-checked,sample-ntt-at,sample-ntt-x4-at
@@ -416,7 +436,7 @@ export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/opens
 export-group|lib/crypto_slhdsa_internal.aln|extracted-root-pending|SlhDsaExtracted:tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-exported-root-pending-follow-on-mutant|SLHDSA-MAX-MPRIME-BYTES
 export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slh-extract-sk-parts,slh-extract-pk-parts,slhdsa-prf-msg,slhdsa-fors-sign,slhdsa-xmss-sign-layer
 export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slhdsa-xmss-node,slh-keygen-internal,slh-sign-internal,slh-verify-internal,slh-sign-core-expanded
-export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slh-verify-core-expanded,slh-hash-sign-internal-allow-weak,slh-hash-verify-internal-allow-weak
+export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slh-verify-core-expanded,slh-verify-core-expanded-checked,slh-hash-sign-internal-allow-weak,slh-hash-verify-internal-allow-weak
 export-group|lib/asn1.aln|out-of-scope-non-extracted|tests/asn1_test.aln|asn1-der-tree-pem-x509-api-outside-pure-validator-slice|asn1-opts,asn1opts-p,asn1opts-max-bytes,asn1opts-max-depth,asn1opts-max-nodes,asn1opts-with-max-bytes,asn1opts-with-max-depth,asn1opts-with-max-nodes,asn1opts-with-set-order
 export-group|lib/asn1.aln|out-of-scope-non-extracted|tests/asn1_test.aln|asn1-der-tree-pem-x509-api-outside-pure-validator-slice|asn1-node-p,asn1-class,asn1-tag,asn1-content,asn1-children,asn1-primitive,asn1-constructed,der-decode,der-decode-opts,der-encode,der-encode-opts,der-integer,der-integer-value,der-oid,der-oid-value
 export-group|lib/asn1.aln|out-of-scope-non-extracted|tests/asn1_test.aln|asn1-der-tree-pem-x509-api-outside-pure-validator-slice|oid-encode,oid-decode,pem-decode,pem-decode-all,pem-encode,pem-label,pem-bytes,x509-parse,x509-parse-pem,spki-parse,spki-alg-oid,spki-key-bytes
