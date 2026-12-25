@@ -1211,16 +1211,16 @@ ML_RT_SHARED := -shared
 # Build-time PTX packing (tools/scripts/ptx/pack-ptx.aln, docs/cli-and-tooling.md): the runtime is compiled from a
 # generated overlay of ext/ml in which every large embedded PTX literal is an LZMA blob, decoded per module at load
 # time by ext/ml/rt_ptx_codec.h (shrinks alien-ml-rt / libalien_ml_rt.so about 4.6x). ML_RT_PACK_PTX=0 builds the
-# unpacked sources directly while keeping Pure-.aln PTX overlays enabled (ML_GEN_PTX ?= 1). Pass ML_GEN_PTX=0
-# (and ML_HSOC_GEN_PTX=0) to explicitly opt out of Alien-generated PTX overlays for a minimal unpacked build without
-# generated overlays (still requires build/alien for the freestanding Typed Alien-S runtime leaf objects;
+# unpacked sources directly. Apple Silicon has no CUDA device: skip both memory-intensive NVIDIA emitters
+# and packing an empty pool there by default. Metal and Vulkan use a separate shader CLI. With ML_GEN_PTX=0
+# and ML_HSOC_GEN_PTX=0 the runtime still needs build/alien for the freestanding Typed Alien-S leaf objects;
 # sym-GEMM, FP8 cuBLASLt, Swish-LN, jagged BMM/attn, sm_90a WGMMA, NCCL P2P, SHM DMA, one-shot multimem,
 # 8-GPU scale, vec/half kernels, RecSys v1/v2, LoRA, paged-attn, serve-ext, TTS, pretrain, ViT fused/vision,
 # xform-ops, video-DiT, Qwen3-MoE, Flux, Flash-B128/det, ANN, and plan-ops/RecSys CUDA paths fail closed
-# with ERR_NO_CUDA, and cuBLASLt SiLU falls back to standard cuBLASLt).
-ML_RT_PACK_PTX ?= 1
-ML_HSOC_GEN_PTX ?= $(ML_RT_PACK_PTX)
-ML_GEN_PTX ?= 1
+# with ERR_NO_CUDA, and cuBLASLt SiLU falls back to standard cuBLASLt.
+ML_RT_PACK_PTX ?= $(if $(DARWIN_HOST),0,1)
+ML_HSOC_GEN_PTX ?= $(if $(DARWIN_HOST),0,$(ML_RT_PACK_PTX))
+ML_GEN_PTX ?= $(if $(DARWIN_HOST),0,1)
 ML_GEN_SPIRV ?= 1
 ML_GEN_MSL ?= 1
 # Wave C1 freestanding Typed Alien-S Metal leaves (ext/ml/kernels/rt_vk_metal_leaves.aln), linked on Darwin only.

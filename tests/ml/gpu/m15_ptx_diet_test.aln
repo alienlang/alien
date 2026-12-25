@@ -2,7 +2,7 @@
 ;;; tests/ml/gpu/m15_ptx_diet_test.aln -- Packed-PTX size diet for alien-ml-rt and libalien_ml_rt.so
 ;;;
 ;;; CPU sections (need a C compiler; the suite prints [SKIP-SUITE] without one):
-;;;   1. `make -j 2 ml-runtime` (when make is present), then both binaries must carry packed PTX blobs and fit
+;;;   1. Build ml-runtime with both PTX emitters and packing enabled (when make is present). Both binaries must fit
 ;;;      12 MiB (matching tools/scripts/check-ml-rt-size.aln); prints the unpacked reference sizes, the packed sizes
 ;;;      and the PTX compression ratio.
 ;;;   2. tools/scripts/check-ml-rt-size.aln --check passes on the fresh build.
@@ -70,7 +70,8 @@
   (let ((mk (tool "make")))
     (if (fx= (len mk) 0)
       (tk/skip! "make ml-runtime" "make not found (checking the existing ext/ml/build artifacts)")
-      (let ((r (sh/exec-cmd (list mk "-o" "build/alien-run" "-j" "2" "ml-runtime") "")))
+      (let ((r (sh/exec-cmd (list mk "-o" "build/alien-run" "-j2" "ml-runtime"
+                                  "ML_GEN_PTX=1" "ML_HSOC_GEN_PTX=1" "ML_RT_PACK_PTX=1") "")))
         (if (fx= (at r 0) 0) t (tk/fail! (cat "make ml-runtime failed:\n" (at r 1) (at r 2))))))))
 
 ;; Totals of the MANIFEST.txt "packed" lines: (count orig-bytes packed-bytes headers).
