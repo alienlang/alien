@@ -1,0 +1,568 @@
+;;; Typed Alien-S host of the K3 benchmark, part 3 of 6: the defensive VirtIO-MMIO v2 block device and its self-check.
+;;;
+;;; - Registers take 4-byte aligned accesses in [G_VIRTIO, G_VIRTIO + LEN_VIRTIO); 0x1f0 is the MMIO exit floor.
+;;; - The VirtIO 1.2 status lifecycle and feature negotiation (only VIRTIO_F_VERSION_1) fail closed.
+;;; - Features freeze after FEATURES_OK, and the queue once it is ready.
+;;; - The queue depth is a power of two, and one doorbell admits at most that many requests (modulo 2^16).
+;;; - DMA stays in the queue memory [G_VQ, G_VQ + LEN_VQ): rings in [VQ_DESC, VQ_AI), buffers in [VQ_HDR, LEN_VQ), and
+;;;   never the driver's own words in [VQ_AI, VQ_HDR). Rings and buffers are pairwise disjoint.
+;;;
+;;; Status bits: 1 ACKNOWLEDGE, 2 DRIVER, 4 DRIVER_OK, 8 FEATURES_OK, 64 DEVICE_NEEDS_RESET, 128 FAILED.
+
+(const $ctrl-lo 0x30000 "G_VQ + VQ_DESC")
+(const $ctrl-hi 0x30200 "G_VQ + VQ_AI")
+(const $data-lo 0x30400 "G_VQ + VQ_HDR")
+(const $data-hi 0x34000 "G_VQ + LEN_VQ")
+(const $avail 0x30080 "G_VQ + VQ_AVAIL")
+(const $used 0x30100 "G_VQ + VQ_USED")
+(const $driver-ai 0x30200 "G_VQ + VQ_AI")
+(const $driver-pa 0x30208 "G_VQ + VQ_PA")
+(const $status 0x30410 "G_VQ + VQ_STATUS")
+(const $wbuf 0x31000 "G_VQ + VQ_WBUF")
+(const $rbuf 0x31200 "G_VQ + VQ_RBUF")
+(const $vio-magic 0x74726976)
+(const $vio-vendor 0x4b4d4441)
+
+;; ---- Pure validation ----
+
+;; 1 when [addr, addr + n) is nonempty, does not wrap and lies in [lo, hi), else 0.
+(def- in_extent ((addr i64) (n i64) (lo i64) (hi i64)) -> i64
+  (return (if (and (!= n 0) (u>= addr lo) (u<= addr hi) (u<= n (- hi addr))) 1 0)))
+
+;; 1 when [a, a + n) and [b, b + m) do not wrap and do not overlap, else 0. An empty range overlaps nothing.
+(def- disjoint ((a i64) (n i64) (b i64) (m i64)) -> i64
+  (if (or (= n 0) (= m 0)) (return 1))
+  (if (or (u> n (- -1 a)) (u> m (- -1 b))) (return 0))
+  (return (if (or (u<= (+ a n) b) (u<= (+ b m) a)) 1 0)))
+
+;; 1 for a queue depth that is a power of two in 1..8, else 0.
+(def- qnum_ok ((q i64)) -> i64 (return (if (and (u>= q 1) (u<= q 8) (= (bit-and q (- q 1)) 0)) 1 0)))
+
+(def- desc_bytes ((q i64)) -> i64 (return (shl q 4)))
+(def- avail_bytes ((q i64)) -> i64 (return (+ 6 (shl q 1))))
+(def- used_bytes ((q i64)) -> i64 (return (+ 6 (shl q 3))))
+
+;; 1 when a ring lies in the control region, apart from driver words and buffers, else 0.
+(def- ctrl_ok ((addr i64) (n i64)) -> i64 (return (call-leaf in_extent addr n $ctrl-lo $ctrl-hi)))
+
+;; 1 when a buffer lies in the data region, apart from rings and driver words, else 0.
+(def- data_ok ((addr i64) (n i64)) -> i64 (return (call-leaf in_extent addr n $data-lo $data-hi)))
+
+;; 1 when a queue of depth q has aligned, confined and pairwise disjoint rings, else 0.
+(def- rings_ok ((q i64) (desc i64) (avail i64) (used i64)) -> i64
+  (if (= (call-leaf qnum_ok q) 0) (return 0))
+  (if (or (!= (bit-and desc 15) 0) (!= (bit-and avail 1) 0) (!= (bit-and used 3) 0)) (return 0))
+  (let ((dn i64 (call-leaf desc_bytes q)) (an i64 (call-leaf avail_bytes q)) (un i64 (call-leaf used_bytes q)))
+    (if (or (= (call-leaf ctrl_ok desc dn) 0) (= (call-leaf ctrl_ok avail an) 0) (= (call-leaf ctrl_ok used un) 0))
+      (return 0))
+    (return
+      (if (and (!= (call-leaf disjoint desc dn avail an) 0) (!= (call-leaf disjoint desc dn used un) 0)
+               (!= (call-leaf disjoint avail an used un) 0))
+        1 0))))
+
+;; 1 when the available index may advance from last to idx (modulo 2^16) in a queue of depth q, else 0.
+(def- pending_ok ((last i64) (idx i64) (q i64)) -> i64
+  (return (if (and (!= (call-leaf qnum_ok q) 0) (u<= (bit-and (- idx last) 0xffff) q)) 1 0)))
+
+;; 1 when header, 512-byte sector and status buffer have valid sizes, lie in the data region and are disjoint, else 0.
+(def- buffers_ok ((a0 i64) (n0 i64) (a1 i64) (n1 i64) (a2 i64) (n2 i64)) -> i64
+  (if (or (< n0 16) (!= n1 512) (< n2 1)) (return 0))
+  (if (or (= (call-leaf data_ok a0 n0) 0) (= (call-leaf data_ok a1 n1) 0) (= (call-leaf data_ok a2 n2) 0)) (return 0))
+  (return
+    (if (and (!= (call-leaf disjoint a0 n0 a1 n1) 0) (!= (call-leaf disjoint a0 n0 a2 n2) 0)
+             (!= (call-leaf disjoint a1 n1 a2 n2) 0))
+      1 0)))
+
+;; 1 when buffer [a, a + n) is disjoint from all three rings of a queue of depth q, else 0.
+(def- off_rings ((a i64) (n i64) (q i64) (desc i64) (avail i64) (used i64)) -> i64
+  (return
+    (if (and (!= (call-leaf disjoint a n desc (call-leaf desc_bytes q)) 0)
+             (!= (call-leaf disjoint a n avail (call-leaf avail_bytes q)) 0)
+             (!= (call-leaf disjoint a n used (call-leaf used_bytes q)) 0))
+      1 0)))
+
+;; Follows the block request at head through the descriptor table tab of a queue of depth q and copies its three
+;; {address u64, length u32, flags u32} records to the chain field. The chain must be read, sector, write descriptors,
+;; all distinct, without other flags, over valid buffers. Returns 1 or 0.
+(def- chain_ok ((io (slice u8 mut)) (q i64) (head i64) (tab (slice u8))) -> i64
+  (if (= (call-leaf qnum_ok q) 0) (return 0))
+  (let ((d i64 head) (seen i64 0) (k i64 0) (r i64 (offsetof K3 chain)))
+    (while (< k 3)
+      (if (or (>= d q) (!= (bit-and (shr seen d) 1) 0)) (return 0))
+      (set! seen (bit-or seen (shl 1 d)))
+      (let* ((o i64 (shl d 4)) (flags i64 (load-u16 tab (+ o 12))))
+        (put-u64! io (+ r (shl k 4)) (load-u64 tab o))
+        (put-u32! io (+ r (+ (shl k 4) 8)) (load-u32 tab (+ o 8)))
+        (put-u32! io (+ r (+ (shl k 4) 12)) flags)
+        ;; Flag 1 is NEXT, on all but the last descriptor; flag 2 is WRITE.
+        (if (or (> flags 3) (!= (bit-and flags 1) (if (< k 2) 1 0))) (return 0))
+        (set! d (load-u16 tab (+ o 14))))
+      (set! k (+ k 1))))
+  (slice-sub req io (offsetof K3 chain) 48)
+  (if (or (!= (bit-and (load-u32 req 12) 2) 0) (= (bit-and (load-u32 req 44) 2) 0)) (return 0))
+  (return (call-leaf buffers_ok (load-u64 req 0) (load-u32 req 8) (load-u64 req 16) (load-u32 req 24)
+                     (load-u64 req 32) (load-u32 req 40))))
+
+;; ---- Device state ----
+
+;; Resets transport and queue, but not the disk and the two run counters.
+(def- vio_reset ((io (slice u8 mut))) -> i64
+  (slice-memset! io $vio 0 (offsetof Vio faults))
+  (return 0))
+
+;; Counts a refused driver action, stops and freezes the queue, and sets status bits in bits.
+(def- vio_stop ((io (slice u8 mut)) (bits i64)) -> i64
+  (field-put! Vio faults io $vio (+ (field-get Vio faults io $vio) 1))
+  (field-put! Vio ready io $vio 0)
+  (field-put! Vio frozen io $vio 1)
+  (field-put! Vio status io $vio (bit-or (field-get Vio status io $vio) bits))
+  (return 0))
+
+(def- vio_fail ((io (slice u8 mut))) -> i64 (return (call-leaf vio_stop io 64)))
+
+(def- vio_faulted ((io (slice u8))) -> i64
+  (return (if (or (!= (bit-and (field-get Vio status io $vio) 192) 0) (!= (field-get Vio rejected io $vio) 0)) 1 0)))
+
+;; 1 between DRIVER and FEATURES_OK of a healthy device, else 0.
+(def- vio_negotiating ((io (slice u8))) -> i64
+  (return (if (and (= (call-leaf vio_faulted io) 0) (= (bit-and (field-get Vio status io $vio) 15) 3)) 1 0)))
+
+;; 1 while queue 0 may be configured, else 0.
+(def- vio_configurable ((io (slice u8))) -> i64
+  (return
+    (if (and (= (call-leaf vio_faulted io) 0) (= (field-get Vio qsel io $vio) 0)
+             (= (bit-and (field-get Vio status io $vio) 12) 8) (= (field-get Vio ready io $vio) 0)
+             (= (field-get Vio frozen io $vio) 0))
+      1 0)))
+
+(def- vio_rings_ok ((io (slice u8))) -> i64
+  (return (call-leaf rings_ok (field-get Vio qnum io $vio) (field-get Vio desc io $vio) (field-get Vio avail io $vio)
+                     (field-get Vio used io $vio))))
+
+(def- vio_set_features ((io (slice u8 mut)) (v i64)) -> i64
+  (let ((sel i64 (field-get Vio drvsel io $vio)))
+    (if (= (call-leaf vio_negotiating io) 0)
+      (progn
+        (if (= (bit-and (field-get Vio status io $vio) 8) 0) (field-put! Vio early_feat io $vio 1))
+        (return 0)))
+    (cond
+      ((= sel 0) (field-put! Vio feat_lo io $vio v))
+      ((= sel 1) (field-put! Vio feat_hi io $vio v))
+      (t (field-put! Vio feat_bad io $vio (bit-or (field-get Vio feat_bad io $vio) v))))
+    (return 0)))
+
+;; 1 when the driver accepted exactly VIRTIO_F_VERSION_1, else 0.
+(def- vio_features_ok ((io (slice u8))) -> i64
+  (return
+    (if (and (= (field-get Vio early_feat io $vio) 0) (= (field-get Vio feat_lo io $vio) 0)
+             (= (field-get Vio feat_hi io $vio) 1) (= (field-get Vio feat_bad io $vio) 0))
+      1 0)))
+
+;; 1 when a healthy device may go from status s to v, else 0.
+(def- vio_step_ok ((io (slice u8)) (s i64) (v i64)) -> i64
+  (return
+    (cond
+      ((= v 1) (if (= s 0) 1 0))
+      ((= v 3) (if (<= s 1) 1 0))
+      ((= v 11) (if (= s 3) 1 0))
+      ((= v 15) (if (and (= s 11) (!= (field-get Vio ready io $vio) 0) (!= (field-get Vio frozen io $vio) 0)) 1 0))
+      (t 0))))
+
+(def- vio_set_status ((io (slice u8 mut)) (v i64)) -> i64
+  (let ((s i64 (field-get Vio status io $vio)))
+    (if (= v 0) (return (call-leaf vio_reset io)))
+    (if (!= (bit-and v 128) 0) (return (call-leaf vio_stop io (if (!= (bit-and v -144) 0) 192 128))))
+    ;; A driver cannot clear bits, and a repeated write is harmless.
+    (if (or (!= (call-leaf vio_faulted io) 0) (!= (bit-and v -16) 0) (!= (bit-and v s) s))
+      (return (call-leaf vio_fail io)))
+    (if (= v s) (return 0))
+    (if (= (call-leaf vio_step_ok io s v) 0) (return (call-leaf vio_fail io)))
+    (if (and (= v 11) (= (call-leaf vio_features_ok io) 0))
+      ;; VirtIO 1.2: FEATURES_OK stays clear, so that the driver sees the rejection.
+      (progn
+        (field-put! Vio faults io $vio (+ (field-get Vio faults io $vio) 1))
+        (field-put! Vio rejected io $vio 1)
+        (return 0)))
+    (field-put! Vio status io $vio v)
+    (return 0)))
+
+(def- vio_set_ready ((io (slice u8 mut)) (v i64)) -> i64
+  (let ((ready i64 (field-get Vio ready io $vio)))
+    (if (!= (field-get Vio qsel io $vio) 0) (return 0))
+    (if (or (!= (call-leaf vio_faulted io) 0) (= (bit-and (field-get Vio status io $vio) 8) 0))
+      (return (if (!= v 0) (call-leaf vio_fail io) 0)))
+    (if (= v 0)
+      (progn
+        (if (!= ready 0) (progn (field-put! Vio ready io $vio 0) (field-put! Vio frozen io $vio 1)))
+        (return 0)))
+    (if (!= v 1) (return (call-leaf vio_fail io)))
+    (if (!= ready 0) (return 0))
+    (if (or (!= (field-get Vio frozen io $vio) 0) (= (call-leaf vio_rings_ok io) 0)) (return (call-leaf vio_fail io)))
+    (field-put! Vio last_avail io $vio 0)
+    (field-put! Vio used_idx io $vio 0)
+    (field-put! Vio ready io $vio 1)
+    (field-put! Vio frozen io $vio 1)
+    (return 0)))
+
+;; Moves one sector between disk and guest RAM. Returns the used length; the caller reports 0 as an I/O error (a bad
+;; sector, type or buffer direction).
+(def- vio_transfer ((io (slice u8 mut)) (ram (slice u8 mut)) (hdr i64) (buf i64) (writable i64)) -> i64
+  (let ((type i64 (load-u32 ram hdr)) (sector i64 (load-u64 ram (+ hdr 8))))
+    (if (or (u>= sector 64) (> type 1) (= type (if (!= writable 0) 1 0))) (return 0))
+    (if (= type 1)
+      (progn (slice-memcpy! io (+ $disk (shl sector 9)) ram buf 512) (return 1)))
+    (slice-memcpy! ram buf io (+ $disk (shl sector 9)) 512)
+    (return 513)))
+
+;; Completes the request at the head of the available ring. Returns 1, or 0 for a chain that breaks the rules.
+(def- vio_request ((io (slice u8 mut)) (ram (slice u8 mut)) (q i64) (desc i64) (avail i64) (used i64)) -> i64
+  (slice-sub req io (offsetof K3 chain) 48)
+  (let* ((last i64 (field-get Vio last_avail io $vio)) (idx i64 (field-get Vio used_idx io $vio))
+         (head i64 (load-u16 ram (+ (+ avail 4) (shl (bit-and last (- q 1)) 1)))))
+    (slice-sub tab ram desc (call-leaf desc_bytes q))
+    (if (= (call-leaf chain_ok io q head tab) 0) (return 0))
+    (if (or (= (call-leaf off_rings (load-u64 req 0) (load-u32 req 8) q desc avail used) 0)
+            (= (call-leaf off_rings (load-u64 req 16) (load-u32 req 24) q desc avail used) 0)
+            (= (call-leaf off_rings (load-u64 req 32) (load-u32 req 40) q desc avail used) 0))
+      (return 0))
+    (let ((n i64 (call-leaf vio_transfer io ram (load-u64 req 0) (load-u64 req 16) (bit-and (load-u32 req 28) 2)))
+          (elem i64 (+ (+ used 4) (shl (bit-and idx (- q 1)) 3))))
+      (put! ram (load-u64 req 32) (if (= n 0) 1 0))
+      (put-u32! ram elem head)
+      (put-u32! ram (+ elem 4) (if (= n 0) 1 n)))
+    (field-put! Vio used_idx io $vio (bit-and (+ idx 1) 0xffff))
+    (atomic-store-u16! ram (+ used 2) (bit-and (+ idx 1) 0xffff) :release)
+    (field-put! Vio last_avail io $vio (bit-and (+ last 1) 0xffff))
+    (field-put! Vio isr io $vio (bit-or (field-get Vio isr io $vio) 1))
+    (field-put! Vio requests io $vio (+ (field-get Vio requests io $vio) 1))
+    (field-put! Vio run_requests io $vio (+ (field-get Vio run_requests io $vio) 1))
+    (return 1)))
+
+;; Doorbell: completes the bounded number of new requests of queue 0. The device fails on the first bad one.
+(def- vio_notify ((io (slice u8 mut)) (ram (slice u8 mut)) (queue i64)) -> i64
+  (let ((q i64 (field-get Vio qnum io $vio)) (desc i64 (field-get Vio desc io $vio))
+        (avail i64 (field-get Vio avail io $vio)) (used i64 (field-get Vio used io $vio)))
+    (if (or (!= queue 0) (!= (call-leaf vio_faulted io) 0) (= (field-get Vio ready io $vio) 0)
+            (!= (field-get Vio status io $vio) 15) (= (call-leaf rings_ok q desc avail used) 0))
+      (return (call-leaf vio_fail io)))
+    (let* ((idx i64 (atomic-load-u16 ram (+ avail 2) :acquire)) (last i64 (field-get Vio last_avail io $vio))
+           (n i64 (bit-and (- idx last) 0xffff)))
+      (if (= (call-leaf pending_ok last idx q) 0) (return (call-leaf vio_fail io)))
+      (while (> n 0)
+        (if (= (call-leaf vio_request io ram q desc avail used) 0) (return (call-leaf vio_fail io)))
+        (set! n (- n 1))))
+    (return 0)))
+
+;; Value of register off, 0 for one that does not exist.
+(def- vio_read ((io (slice u8)) (off i64)) -> i64
+  (let ((q0 i64 (if (= (field-get Vio qsel io $vio) 0) 1 0)))
+    (return
+      (cond
+        ((= off 0) $vio-magic)
+        ((= off 4) 2)
+        ((= off 8) 2)
+        ((= off 0x0c) $vio-vendor)
+        ((= off 0x10) (if (= (field-get Vio dfsel io $vio) 1) 1 0))
+        ((= off 0x34) (shl q0 3))
+        ((= off 0x44) (* q0 (field-get Vio ready io $vio)))
+        ((= off 0x60) (field-get Vio isr io $vio))
+        ((= off 0x70) (field-get Vio status io $vio))
+        ((= off 0x100) 64)
+        (t 0)))))
+
+;; Writes v to a queue register: 0x38 the depth, or half of a ring address at 0x80, 0x90 or 0xa0 (high half at + 4).
+(def- vio_queue_reg ((io (slice u8 mut)) (off i64) (v i64)) -> i64
+  (if (= (call-leaf vio_configurable io) 0) (return 0))
+  (if (= off 0x38) (field-put! Vio qnum io $vio v)
+    (put-u32! io (+ $vio (+ (offsetof Vio desc) (+ (shr (- (bit-and off 0xf0) 0x80) 1) (bit-and off 4)))) v))
+  (return 0))
+
+(def- vio_write ((io (slice u8 mut)) (ram (slice u8 mut)) (off i64) (v i64)) -> i64
+  (cond
+    ((= off 0x50) (call-leaf vio_notify io ram v))
+    ((= off 0x64) (field-put! Vio isr io $vio (bit-and (field-get Vio isr io $vio) (bit-xor v 0xffffffff))))
+    ((= off 0x70) (call-leaf vio_set_status io v))
+    ((= off 0x14) (field-put! Vio dfsel io $vio v))
+    ((= off 0x20) (call-leaf vio_set_features io v))
+    ((= off 0x24) (if (!= (call-leaf vio_negotiating io) 0) (field-put! Vio drvsel io $vio v)))
+    ((= off 0x30) (field-put! Vio qsel io $vio v))
+    ((= off 0x44) (call-leaf vio_set_ready io v))
+    ((or (= off 0x38) (= off 0x80) (= off 0x84) (= off 0x90) (= off 0x94) (= off 0xa0) (= off 0xa4))
+     (call-leaf vio_queue_reg io off v)))
+  (return 0))
+
+;; Serves the KVM_EXIT_MMIO in run. A bad width or alignment reads as zero and fails the device; an address outside the
+;; window only reads as zero.
+(def- vio_mmio ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8 mut))) -> i64
+  (let ((off i64 (- (field-get KvmMmio gpa run 0) G_VIRTIO)) (write i64 (field-get KvmMmio is_write run 0)))
+    (if (or (u>= off LEN_VIRTIO) (!= (bit-and off 3) 0) (!= (field-get KvmMmio size run 0) 4))
+      (progn
+        (if (= write 0) (field-put! KvmMmio data run 0 0))
+        (if (u< off LEN_VIRTIO) (call-leaf vio_fail io))
+        (return 0)))
+    (if (= write 0) (put-u32! run (offsetof KvmMmio data) (call-leaf vio_read io off))
+      (if (!= off 0x1f0) (call-leaf vio_write io ram off (load-u32 run (offsetof KvmMmio data)))))
+    (return 0)))
+
+;; ---- Self-check ----
+
+;; Register scripts as rows {code, register, mask, value}. Code 0 writes value. Another code reads: the script fails
+;; with it unless (register & mask) = value. Codes from 128 on are reads of width mask that must return 0, at a register
+;; offset biased by 16; the script fails with code - 128.
+(const-table VIO_INIT (array u32 112)
+  (0 0x70 0 0  6 0 0xffffffff $vio-magic  6 4 0xffffffff 2  6 8 0xffffffff 2  6 0x0c 0xffffffff $vio-vendor
+   6 0x100 0xffffffff 64  0 0x70 0 3  0 0x14 0 1  7 0x10 1 1  0 0x24 0 1  0 0x20 0 1  0 0x24 0 0  0 0x20 0 0
+   0 0x70 0 11  8 0x70 8 8  0 0x30 0 0  9 0x34 0xffffffff 8  0 0x38 0 8  0 0x80 0 $ctrl-lo  0 0x84 0 0
+   0 0x90 0 $avail  0 0x94 0 0  0 0xa0 0 $used  0 0xa4 0 0  0 0x44 0 1  10 0x44 0xffffffff 1
+   0 0x70 0 15  11 0x70 0xffffffff 15))
+
+;; Status order, feature negotiation, FAILED, and queue setup. Each group ends with a reset.
+(const-table VIO_LIFE (array u32 268)
+  (;; The floor register has no side effect; accesses outside the window or of a bad width or alignment read as 0.
+   0 0x1f0 0 0  40 0x70 0xffffffff 0  169 12 4 0  169 0x210 4 0  170 18 4 0  42 0x70 64 64  0 0x70 0 0
+   171 16 2 0  43 0x70 64 64  0 0x70 0 0
+   ;; DRIVER without ACKNOWLEDGE.
+   0 0x70 0 2  44 0x70 64 64  0 0x70 0 0
+   ;; FEATURES_OK without VERSION_1, and DRIVER_OK after the rejection.
+   0 0x70 0 3  0 0x70 0 11  45 0x70 8 0  0 0x70 0 15  46 0x70 68 64  0 0x70 0 0
+   ;; A feature that was not offered.
+   0 0x70 0 3  0 0x24 0 1  0 0x20 0 3  0 0x70 0 11  47 0x70 8 0  0 0x70 0 0
+   ;; Clearing DRIVER.
+   0 0x70 0 3  0 0x70 0 1  48 0x70 64 64  0 0x70 0 0
+   ;; FAILED stays and blocks the queue until a reset.
+   0 0x70 0 128  55 0x70 128 128  0 0x44 0 1  56 0x44 0xffffffff 0  0 0x70 0 0
+   ;; A used ring that reaches into VQ_AI.
+   0 0x70 0 3  0 0x24 0 1  0 0x20 0 1  0 0x70 0 11  0 0x30 0 0  0 0x38 0 8  0 0x80 0 $ctrl-lo
+   0 0x90 0 $avail  0 0xa0 0 0x301c0  0 0x44 0 1  57 0x44 0xffffffff 0  57 0x70 64 64  0 0x70 0 0
+   ;; QueueReady = 3.
+   0 0x70 0 3  0 0x24 0 1  0 0x20 0 1  0 0x70 0 11  0 0x30 0 0  0 0x38 0 8  0 0x80 0 $ctrl-lo
+   0 0x90 0 $avail  0 0xa0 0 $used  0 0x44 0 3  58 0x44 0xffffffff 0  58 0x70 64 64  0 0x70 0 0
+   ;; DRIVER_OK without a ready queue.
+   0 0x70 0 3  0 0x24 0 1  0 0x20 0 1  0 0x70 0 11  0 0x70 0 15  59 0x70 68 64  0 0x70 0 0))
+
+;; Queue 1 does not exist. Then writes that a live queue must ignore.
+(const-table VIO_FROZEN (array u32 52)
+  (0 0x30 0 1  50 0x34 0xffffffff 0  50 0x44 0xffffffff 0  0 0x30 0 0  0 0x24 0 1  0 0x20 0 0  0 0x38 0 4
+   0 0x80 0 0x30040  0 0x84 0 1  0 0x90 0 0x300c0  0 0x94 0 1  0 0xa0 0 0x30140  0 0xa4 0 1))
+
+;; A stopped queue stays frozen until a reset.
+(const-table VIO_STOPPED (array u32 16)
+  (0 0x44 0 0  52 0x44 0xffffffff 0  0 0x80 0 0x30040  0 0x44 0 1))
+
+;; One MMIO access of width bytes at register offset off through a made-up exit record. Returns the data word.
+(def- sc_mmio ((io (slice u8 mut)) (ram (slice u8 mut)) (off i64) (width i64) (write i64) (v i64)) -> i64
+  (local-buf run 64)
+  (field-put! KvmMmio gpa run 0 (+ G_VIRTIO off))
+  (field-put! KvmMmio data run 0 (if (= write 0) 0xaaaaaaaaaaaaaaaa v))
+  (field-put! KvmMmio size run 0 width)
+  (field-put! KvmMmio is_write run 0 write)
+  (call-leaf vio_mmio io ram run)
+  (return (load-u32 run (offsetof KvmMmio data))))
+
+(def- sc_read ((io (slice u8 mut)) (ram (slice u8 mut)) (off i64)) -> i64
+  (return (call-leaf sc_mmio io ram off 4 0 0)))
+
+;; Runs one script row. Returns 0 or its code.
+(def- sc_row ((io (slice u8 mut)) (ram (slice u8 mut)) (code i64) (off i64) (mask i64) (v i64)) -> i64
+  (if (= code 0) (progn (call-leaf sc_mmio io ram off 4 1 v) (return 0)))
+  (if (>= code 128)
+    (return (if (= (call-leaf sc_mmio io ram (- off 16) mask 0 0) 0) 0 (- code 128))))
+  (return (if (= (bit-and (call-leaf sc_read io ram off) mask) v) 0 code)))
+
+;; Word i of script which: 0 VIO_INIT, 1 VIO_LIFE, 2 VIO_FROZEN, 3 VIO_STOPPED.
+(def- sc_word ((which i64) (i i64)) -> i64
+  (return
+    (cond
+      ((= which 0) (table-ref VIO_INIT i))
+      ((= which 1) (table-ref VIO_LIFE i))
+      ((= which 2) (table-ref VIO_FROZEN i))
+      (t (table-ref VIO_STOPPED i)))))
+
+;; Runs the n rows of script which. Returns 0 or the code of the row that failed.
+(def- sc_script ((io (slice u8 mut)) (ram (slice u8 mut)) (which i64) (n i64)) -> i64
+  (let ((i i64 0) (rc i64 0))
+    (while (and (< i (shl n 2)) (= rc 0))
+      (set! rc (call-leaf sc_row io ram (call-leaf sc_word which i) (call-leaf sc_word which (+ i 1))
+                          (call-leaf sc_word which (+ i 2)) (call-leaf sc_word which (+ i 3))))
+      (set! i (+ i 4)))
+    (return rc)))
+
+(def- sc_init ((io (slice u8 mut)) (ram (slice u8 mut))) -> i64 (return (call-leaf sc_script io ram 0 28)))
+
+;; Writes descriptor k of the table at base in m.
+(def- sc_desc ((m (slice u8 mut)) (base i64) (k i64) (addr i64) (n i64) (flags i64) (next i64)) -> i64
+  (let ((o i64 (+ base (shl k 4))))
+    (put-u64! m o addr)
+    (put-u32! m (+ o 8) n)
+    (put-u16! m (+ o 12) flags)
+    (put-u16! m (+ o 14) next)
+    (return 0)))
+
+;; Checks the range predicates. Returns 0 or the code of the first wrong answer.
+(def- sc_ranges () -> i64
+  (if (= (call-leaf in_extent $ctrl-lo LEN_VQ $ctrl-lo $data-hi) 0) (return 10))
+  (if (!= (call-leaf in_extent $ctrl-lo 0 $ctrl-lo $data-hi) 0) (return 11))
+  (if (!= (call-leaf in_extent (- $data-hi 1) 2 $ctrl-lo $data-hi) 0) (return 12))
+  (if (!= (call-leaf in_extent -9 16 0 -1) 0) (return 13))
+  (if (= (call-leaf disjoint $data-lo 16 (+ $data-lo 16) 1) 0) (return 14))
+  (if (!= (call-leaf disjoint $data-lo 17 (+ $data-lo 16) 1) 0) (return 15))
+  (if (!= (call-leaf disjoint -5 8 0 4) 0) (return 16))
+  ;; Rings only in the control region, buffers only in the data region, and nothing on the driver's words.
+  (if (or (= (call-leaf ctrl_ok $ctrl-lo 128) 0) (= (call-leaf ctrl_ok $used 70) 0)) (return 17))
+  (if (or (!= (call-leaf ctrl_ok $driver-ai 4) 0) (!= (call-leaf ctrl_ok $driver-pa 8) 0)
+          (!= (call-leaf ctrl_ok (- $ctrl-hi 4) 8) 0) (!= (call-leaf ctrl_ok $data-lo 16) 0)
+          (!= (call-leaf ctrl_ok 0 16) 0))
+    (return 18))
+  (if (or (= (call-leaf data_ok $data-lo 16) 0) (= (call-leaf data_ok $wbuf 512) 0)) (return 19))
+  (if (or (!= (call-leaf data_ok $driver-ai 4) 0) (!= (call-leaf data_ok $driver-pa 8) 0)
+          (!= (call-leaf data_ok (- $data-lo 1) 16) 0) (!= (call-leaf data_ok $ctrl-lo 16) 0)
+          (!= (call-leaf data_ok (- $data-hi 8) 16) 0))
+    (return 20))
+  (return 0))
+
+;; Checks ring placement, depth, alignment and the bounded index advance.
+(def- sc_rings () -> i64
+  (let ((d i64 $ctrl-lo) (a i64 $avail) (u i64 $used))
+    (if (= (call-leaf rings_ok 8 d a u) 0) (return 21))
+    (if (= (call-leaf rings_ok 4 d (+ d 64) (+ d 128)) 0) (return 22))
+    (if (or (!= (call-leaf rings_ok 0 d a u) 0) (!= (call-leaf rings_ok 3 d a u) 0)
+            (!= (call-leaf rings_ok 16 d a u) 0))
+      (return 23))
+    (if (or (!= (call-leaf rings_ok 8 (+ d 8) a u) 0) (!= (call-leaf rings_ok 8 d (+ a 1) u) 0)
+            (!= (call-leaf rings_ok 8 d a (+ u 2)) 0))
+      (return 24))
+    (if (or (!= (call-leaf rings_ok 8 d (+ d 120) u) 0) (!= (call-leaf rings_ok 8 d a (+ d 148)) 0)
+            (!= (call-leaf rings_ok 8 d a (- $ctrl-hi 64)) 0) (!= (call-leaf rings_ok 8 d a $driver-pa) 0))
+      (return 25))
+    (if (or (= (call-leaf pending_ok 0 0 8) 0) (= (call-leaf pending_ok 0 8 8) 0) (= (call-leaf pending_ok 65535 0 8) 0)
+            (= (call-leaf pending_ok 65532 4 8) 0))
+      (return 26))
+    (if (or (!= (call-leaf pending_ok 0 9 8) 0) (!= (call-leaf pending_ok 65535 8 8) 0)
+            (!= (call-leaf pending_ok 10 9 8) 0)
+            (!= (call-leaf pending_ok 0 5 4) 0))
+      (return 27))
+    (return 0)))
+
+;; Checks request buffers and descriptor chains in the saved queue memory.
+(def- sc_chains ((io (slice u8 mut)) (ram (slice u8 mut))) -> i64
+  (slice-sub tab ram $ctrl-lo 128)
+  (let ((d i64 $ctrl-lo) (a i64 $avail) (u i64 $used) (h i64 $data-lo) (b i64 $wbuf)
+        (s i64 $status))
+    (if (or (= (call-leaf buffers_ok h 16 b 512 s 1) 0) (= (call-leaf off_rings h 16 8 d a u) 0)
+            (= (call-leaf off_rings b 512 8 d a u) 0) (= (call-leaf off_rings s 1 8 d a u) 0))
+      (return 28))
+    (if (!= (call-leaf off_rings d 16 8 d a u) 0) (return 33))
+    (if (or (!= (call-leaf buffers_ok h 20 b 512 s 1) 0) (!= (call-leaf buffers_ok $driver-ai 16 b 512 s 1) 0)
+            (!= (call-leaf buffers_ok h 16 b 512 $driver-pa 1) 0) (!= (call-leaf buffers_ok h 16 b 512 (+ b 16) 1) 0))
+      (return 29))
+    (call-leaf sc_desc ram $ctrl-lo 0 h 16 1 1)
+    (call-leaf sc_desc ram $ctrl-lo 1 b 512 1 2)
+    (call-leaf sc_desc ram $ctrl-lo 2 s 1 2 0)
+    (if (= (call-leaf chain_ok io 8 0 tab) 0) (return 30))
+    (put-u16! ram (+ $ctrl-lo 28) 5)  ; INDIRECT
+    (if (!= (call-leaf chain_ok io 8 0 tab) 0) (return 31))
+    (put-u16! ram (+ $ctrl-lo 28) 1)
+    (put-u16! ram (+ $ctrl-lo 30) 0)  ; cycle 0 -> 1 -> 0
+    (if (!= (call-leaf chain_ok io 8 0 tab) 0) (return 32))
+    (return 0)))
+
+;; 1 when the configuration of the live queue and the features are the stock ones, else 0.
+(def- sc_stock ((io (slice u8))) -> i64
+  (return
+    (if (and (= (field-get Vio feat_hi io $vio) 1) (= (field-get Vio feat_lo io $vio) 0)
+             (= (field-get Vio qnum io $vio) 8)
+             (= (field-get Vio desc io $vio) $ctrl-lo) (= (field-get Vio avail io $vio) $avail)
+             (= (field-get Vio used io $vio) $used))
+      1 0)))
+
+;; Checks the status lifecycle and the frozen registers.
+(def- sc_lifecycle ((io (slice u8 mut)) (ram (slice u8 mut))) -> i64
+  (call-leaf vio_reset io)
+  (let ((rc i64 (call-leaf sc_script io ram 1 67)))
+    (if (!= rc 0) (return rc))
+    (if (!= (call-leaf sc_init io ram) 0) (return 49))
+    (set! rc (call-leaf sc_script io ram 2 13))
+    (if (!= rc 0) (return rc))
+    (if (= (call-leaf sc_stock io) 0) (return 51))
+    (set! rc (call-leaf sc_script io ram 3 4))
+    (if (!= rc 0) (return rc))
+    (if (= (call-leaf sc_stock io) 0) (return 53))
+    (if (or (!= (call-leaf sc_read io ram 0x44) 0) (= (bit-and (call-leaf sc_read io ram 0x70) 64) 0)) (return 54))
+    (call-leaf vio_reset io)
+    (return 0)))
+
+;; Submits one request (type 0 read, 1 write) of sector with its data at buf through slot of the available
+;; ring, makes idx the available index and rings the doorbell. Returns the status byte.
+(def- sc_submit ((io (slice u8 mut)) (ram (slice u8 mut)) (type i64) (sector i64) (buf i64) (flags i64) (slot i64)
+                 (idx i64))
+  -> i64
+  (put-u32! ram $data-lo type)
+  (put-u32! ram (+ $data-lo 4) 0)
+  (put-u64! ram (+ $data-lo 8) sector)
+  (call-leaf sc_desc ram $ctrl-lo 0 $data-lo 16 1 1)
+  (call-leaf sc_desc ram $ctrl-lo 1 buf 512 flags 2)
+  (call-leaf sc_desc ram $ctrl-lo 2 $status 1 2 0)
+  (put! ram $status 255)
+  (put-u16! ram (+ (+ $avail 4) (shl slot 1)) 0)
+  (put-u16! ram (+ $avail 2) idx)
+  (call-leaf sc_mmio io ram 0x50 4 1 0)
+  (return (at ram $status)))
+
+;; Checks the used index and the length of used element k.
+(def- sc_used ((ram (slice u8)) (idx i64) (k i64) (n i64)) -> i64
+  (return
+    (if (and (= (load-u16 ram (+ $used 2)) idx) (= (load-u32 ram (+ (+ $used 8) (shl k 3))) n)) 1 0)))
+
+;; Checks real transfers: write, read back, two I/O errors, an idle doorbell and the 65535 -> 0 wrap of both indexes.
+(def- sc_transfers ((io (slice u8 mut)) (ram (slice u8 mut))) -> i64
+  (let ((i i64 0) (before i64 0))
+    (slice-memset! ram G_VQ 0 LEN_VQ)
+    (put-u32! ram $driver-ai 0x13572468)
+    (put-u64! ram $driver-pa G_VQ)
+    (while (< i 512)
+      (put! ram (+ $wbuf i) (bit-and (+ (* i 13) 5) 255))
+      (set! i (+ i 1)))
+    (if (!= (call-leaf sc_init io ram) 0) (return 60))
+    (call-leaf sc_mmio io ram 0x1f0 4 1 0)
+    (if (or (!= (call-leaf sc_submit io ram 1 0 $wbuf 1 0 1) 0) (!= (call-leaf sc_read io ram 0x60) 1)) (return 61))
+    (call-leaf sc_mmio io ram 0x64 4 1 1)
+    (if (!= (call-leaf sc_read io ram 0x60) 0) (return 62))
+    (if (= (call-leaf sc_used ram 1 0 1) 0) (return 63))
+    (if (or (!= (call-leaf sc_submit io ram 0 0 $rbuf 3 1 2) 0)
+            (!= (slice-memcmp ram $wbuf ram $rbuf 512) 0))
+      (return 64))
+    (if (= (call-leaf sc_used ram 2 1 513) 0) (return 65))
+    (if (or (!= (call-leaf sc_submit io ram 0 64 $rbuf 3 2 3) 1) (!= (call-leaf sc_read io ram 0x70) 15)) (return 66))
+    (if (or (!= (call-leaf sc_submit io ram 1 0 $wbuf 3 3 4) 1) (!= (call-leaf sc_read io ram 0x70) 15)) (return 69))
+    (set! before (field-get Vio requests io $vio))
+    (call-leaf sc_mmio io ram 0x50 4 1 0)
+    (if (or (!= (field-get Vio requests io $vio) before) (!= (call-leaf sc_read io ram 0x70) 15)) (return 70))
+    (field-put! Vio last_avail io $vio 65535)
+    (field-put! Vio used_idx io $vio 65535)
+    (if (or (!= (call-leaf sc_submit io ram 0 0 $rbuf 3 7 0) 0) (!= (load-u16 ram (+ $used 2)) 0)
+            (!= (field-get Vio last_avail io $vio) 0))
+      (return 67))
+    ;; Nine new requests in a queue of eight stop the device before any of them.
+    (set! before (field-get Vio requests io $vio))
+    (put-u16! ram (+ $avail 2) 9)
+    (call-leaf sc_mmio io ram 0x50 4 1 0)
+    (if (or (!= (field-get Vio requests io $vio) before) (!= (call-leaf sc_read io ram 0x44) 0)
+            (= (bit-and (call-leaf sc_read io ram 0x70) 64) 0))
+      (return 71))
+    (return (if (or (!= (load-u32 ram $driver-ai) 0x13572468) (!= (load-u64 ram $driver-pa) G_VQ)) 68 0))))
+
+;; Checks the device model on the guest's queue memory and sector 0, and restores both. Returns 0, or -code.
+(def- vio_selfcheck ((io (slice u8 mut)) (ram (slice u8 mut))) -> i64
+  (slice-memcpy! io $scratch ram G_VQ LEN_VQ)
+  (slice-memcpy! io (+ $scratch LEN_VQ) io $disk 512)
+  (let ((rc i64 (call-leaf sc_ranges)))
+    (if (= rc 0) (set! rc (call-leaf sc_rings)))
+    (if (= rc 0) (set! rc (call-leaf sc_chains io ram)))
+    (if (= rc 0) (set! rc (call-leaf sc_lifecycle io ram)))
+    (if (= rc 0) (set! rc (call-leaf sc_transfers io ram)))
+    (slice-memcpy! io $disk io (+ $scratch LEN_VQ) 512)
+    (slice-memcpy! ram G_VQ io $scratch LEN_VQ)
+    (call-leaf vio_reset io)
+    (field-put! Vio faults io $vio 0)
+    (field-put! Vio run_requests io $vio 0)
+    (return (- 0 rc))))

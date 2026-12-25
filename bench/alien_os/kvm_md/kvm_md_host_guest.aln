@@ -1,0 +1,1109 @@
+;;; Typed Alien-S host of the K3 benchmark, part 5 of 6: guest state, guest runs and the live hardware probes.
+;;; The probes describe their expectations as constants. A wrong answer ends the process with 1.
+
+;; ---- Kernel state shared by the guest and the single-address-space (sip) arms ----
+
+;; Writes capability slot k of the table at caps: object, epoch, rights, generation 1, live, endpoint kind.
+(def- cap_put ((m (slice u8 mut)) (caps i64) (k i64) (epoch i64) (rights i64)) -> i64
+  (let ((o i64 (+ caps (shl k 5))))
+    (put-u64! m o 1)
+    (put-u64! m (+ o 8) epoch)
+    (put-u32! m (+ o 16) rights)
+    (put-u32! m (+ o 20) 1)
+    (put-u16! m (+ o 24) 1)
+    (put-u16! m (+ o 26) 1)
+    (return 0)))
+
+;; Writes an endpoint with an 8-slot ring.
+(def- ep_init ((m (slice u8 mut)) (ep i64) (epoch i64) (obj i64) (receiver i64)) -> i64
+  (put-u32! m (+ ep 8) 7)
+  (put-u64! m (+ ep 208) epoch)
+  (put-u32! m (+ ep 216) obj)
+  (put-u32! m (+ ep 220) receiver)
+  (return 0))
+
+;; Empties the tables of the domain at d: PML4[0] -> PDPT; PDPT[0] shared kernel PD, [1] user PD, [3] shared MMIO PD.
+(def- dom_paging ((m (slice u8 mut)) (d i64)) -> i64
+  (slice-memset! m d 0 0x4000)
+  (put-u64! m d (bit-or (+ d 0x1000) 7))
+  (put-u64! m (+ d 0x1000) (bit-or G_KPD 3))
+  (put-u64! m (+ d 0x1008) (bit-or (+ d 0x2000) 7))
+  (put-u64! m (+ d 0x1018) (bit-or G_HIPD 3))
+  (put-u64! m (+ d 0x2000) (bit-or (+ d 0x3000) 7))
+  (return 0))
+
+;; Boot state of the kernel objects, domain A, and an empty domain B. The implementation's own respawn handler then
+;; builds B (k3_step), so that B's page table, frames and capability come from the arm's kernel.
+(def- ks_base ((m (slice u8 mut))) -> i64
+  (let ((bm i64 (+ G_KSTATE KS_BM)) (mb i64 (+ G_KSTATE KS_MBOX)))
+    (slice-memset! m G_KSTATE 0 KS_SIZE)
+    (slice-memset! m G_META_B 0 4096)
+    (put! m bm 255)
+    (call-leaf cap_put m (+ G_KSTATE KS_CAPS_A) 0 5 CAP_SEND)
+    (call-leaf cap_put m (+ G_KSTATE KS_CAPS_A) 1 5 CAP_RECV)
+    (call-leaf cap_put m (+ G_KSTATE KS_CAPS_A) 2 4 CAP_SEND)  ; stale epoch
+    (call-leaf ep_init m (+ G_KSTATE KS_EP_AB) 5 1 2)
+    (call-leaf ep_init m (+ G_KSTATE KS_EP_BA) 6 2 1)  ; building B makes it 7
+    (put-u64! m (+ mb 8) (bit-or $f-shoot-a $user-rw))
+    (put-u64! m (+ mb 16) (bit-or $f-shoot-b $user-rw))
+    (put-u64! m (+ mb 24) 200000000)
+    (put-u64! m (+ mb 32) (bit-or 0x4000 IPI_TLB))
+    (call-leaf dom_paging m G_DOM_A)
+    (put-u64! m $pt-a (bit-or G_POOL $user-code))
+    (put-u64! m (+ $pt-a 8) (bit-or $f-code1 $user-code))
+    (put-u64! m (+ $pt-a $pt-stack) (bit-or $f-astack $user-rw))
+    (put-u64! m (+ $pt-a $pt-stack2) (bit-or $f-a2stack $user-rw))
+    (put-u64! m (+ $pt-a $pt-data) (bit-or $f-adata $user-rw))
+    (put-u64! m (+ $pt-a $pt-shoot) (bit-or $f-shoot-a $user-rw))
+    (put-u64! m (+ $pt-a $pt-quit) (bit-or $f-quit $user-ro))
+    (call-leaf dom_paging m G_DOM_B)
+    (put-u64! m (+ G_META_B 8) (bit-or G_POOL $user-code))
+    (put-u64! m (+ G_META_B 16) (bit-or $f-code1 $user-code))
+    (return 0)))
+
+;; Offset in the arena of the saved boot state of impl; the floor arms use the C kernel's.
+(def- base_of ((impl i64)) -> i64 (return (+ $base (if (= impl $aos) 0 $base-n))))
+
+;; Saves the boot state that impl built in m: the kernel objects, then both domains.
+(def- ks_save ((io (slice u8 mut)) (m (slice u8)) (impl i64)) -> i64
+  (let ((o i64 (call-leaf base_of impl)))
+    (slice-memcpy! io o m G_KSTATE KS_SIZE)
+    (slice-memcpy! io (+ o KS_SIZE) m G_DOM_A (- $base-n KS_SIZE))
+    (return 0)))
+
+;; Restores the boot state of impl in m, with the three frames of domain B zeroed as at its publication.
+(def- ks_init ((io (slice u8)) (m (slice u8 mut)) (impl i64)) -> i64
+  (let ((o i64 (call-leaf base_of impl)) (i i64 48))
+    (slice-memcpy! m G_KSTATE io o KS_SIZE)
+    (slice-memcpy! m G_DOM_A io (+ o KS_SIZE) (- $base-n KS_SIZE))
+    (while (<= i 64)
+      (slice-memset! m (load-u64 m (+ G_META_B i)) 0 4096)
+      (set! i (+ i 8)))
+    (return 0)))
+
+;; FNV-1a over the kernel objects, both domains' page tables and B's image record (and the virtqueue).
+(def- fold_state ((m (slice u8)) (sum i64) (with_vq i64)) -> i64
+  (slice-sub objects m G_KSTATE KS_SIZE)
+  (slice-sub pt_a m $pt-a 4096)
+  (slice-sub pt_b m $pt-b 8192)
+  (slice-sub vq m G_VQ (if (= with_vq 0) 0 LEN_VQ))
+  (let ((h i64 (call-leaf k3_fnv objects (bit-xor sum $fnv-basis))))
+    (set! h (call-leaf k3_fnv pt_a h))
+    (set! h (call-leaf k3_fnv pt_b h))
+    (return (call-leaf k3_fnv vq h))))
+
+;; Domain B's current send handle: its slot generation in the high half.
+(def- boot_handle ((m (slice u8))) -> i64
+  (return (bit-and (load-u64 m (+ G_KSTATE (+ KS_CAPS_B 16))) 0xffffffff00000000)))
+
+;; ---- Preparing a run ----
+
+;; Guest address of handler h of impl. The floor arms replace the IPC and SMP handlers by empty ones.
+(def- handler ((io (slice u8)) (impl i64) (h i64)) -> i64
+  (if (= impl $aos)
+    (return (+ G_AOS (- (load-u64 io (+ (offsetof K3 fns_aos) (shl h 3))) (field-get K3 img io 0)))))
+  (if (= impl $floor)
+    (cond
+      ((or (= h $h-send) (= h $h-recv)) (return (call-leaf stub io (offsetof Sym kmd_h_zero))))
+      ((= h $h-smp-call) (return (call-leaf stub io (offsetof Sym kmd_h_ipi_floor))))
+      ((= h $h-smp-serve) (return (call-leaf stub io (offsetof Sym kmd_h_ipi_floor_ack))))
+      ((= h $h-shoot) (return (call-leaf stub io (offsetof Sym kmd_h_shoot_floor))))
+      ((= h $h-tlb-ack) (return (call-leaf stub io (offsetof Sym kmd_h_shoot_floor_ack))))
+      ((= h $h-poll) (return (call-leaf stub io (offsetof Sym kmd_h_poll_floor_srv))))))
+  (return (load-u64 io (+ (offsetof K3 fns_c) (shl h 3)))))
+
+;; Ring-3 address of the user code symbol in field off of the Sym record.
+(def- uva ((io (slice u8)) (off i64)) -> i64
+  (return (+ U_CODE (- (call-leaf stub io off) (call-leaf stub io (offsetof Sym user_start))))))
+
+;; Writes the 64-byte descriptor at o: handler, kind and six ABI words.
+(def- desc_put ((m (slice u8 mut)) (o i64) (fn i64) (kind i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64) (w5 i64))
+  -> i64
+  (put-u64! m (+ o D_FN) fn)
+  (put-u64! m (+ o D_KIND) kind)
+  (put-u64! m (+ o D_W0) w0)
+  (put-u64! m (+ o (+ D_W0 8)) w1)
+  (put-u64! m (+ o (+ D_W0 16)) w2)
+  (put-u64! m (+ o (+ D_W0 24)) w3)
+  (put-u64! m (+ o (+ D_W0 32)) w4)
+  (put-u64! m (+ o (+ D_W0 40)) w5)
+  (return 0))
+
+;; Changes the prepared state for the untimed hardening probes, before either vCPU runs.
+(def- seed_probe ((m (slice u8 mut)) (probe i64)) -> i64
+  (let ((bm i64 (+ G_KSTATE KS_BM)) (ch i64 (+ G_KSTATE KS_CHAN)) (i i64 0))
+    (cond
+      ((or (= probe $p-pf-zero) (= probe $p-bad-align) (= probe $p-bad-respawn)) (slice-memset! m $frame11 0xa5 8192))
+      ((= probe $p-df-guard)
+       ;; Frame 11 becomes a reserved sentinel right below the next frame that the handler takes.
+       (put! m (+ bm 1) (bit-or (at m (+ bm 1)) 8))
+       (while (< i 4096)
+         (put-u64! m (+ $frame11 i) 0xdeadbeefcafebabe)
+         (set! i (+ i 8)))
+       (slice-memset! m $frame12 0xa5 4096))
+      ((= probe $p-resp-high)
+       ;; An owned page in the last slot.
+       (put-u64! m (+ $pt-b 4088) (bit-or $frame11 (bit-or $user-rw $pte-own)))
+       (put! m (+ bm 1) (bit-or (at m (+ bm 1)) 8)))
+      ((or (= probe $p-oom1) (= probe $p-oom2))
+       ;; Pinned frames stay unavailable when B's mappings go away: one or two reclaimable frames are left.
+       (slice-memset! m bm 255 LEN_BM)
+       (put-u64! m (+ $pt-b $pt-secret) (bit-or (+ $frame8 8192) $user-rw))
+       (if (= probe $p-oom1) (put-u64! m (+ $pt-b $pt-data) (bit-or (+ $frame8 4096) $user-rw))))
+      ((= probe $p-ep-wrap)
+       (put-u64! m (+ G_KSTATE KS_EP_AB) -1)
+       (put-u64! m (+ G_KSTATE KS_EP_BA) -1))
+      ((= probe $p-smp-wrap)
+       (while (<= i 512)
+         (put-u64! m (+ (+ ch i) 120) -8)
+         (put-u64! m (+ (+ ch i) 256) -1)
+         (put-u64! m (+ (+ ch i) 320) -1)
+         (put-u64! m (+ (+ ch i) 328) -1)
+         (set! i (+ i 512))))
+      ((= probe $p-smp-full) (put-u64! m (+ ch 832) 8)))
+    (return 0)))
+
+;; System call tables: every entry returns 0 except the handlers of domain A (first thread) and B's send.
+(def- syscall_tables ((io (slice u8)) (m (slice u8 mut)) (w i64) (impl i64) (probe i64)) -> i64
+  (let ((zero i64 (call-leaf stub io (offsetof Sym kmd_h_zero))) (k i64 0) (ks i64 G_KSTATE) (a i64 G_KTAB_A)
+        (regs i64 (if (= probe $p-mmio) (+ G_VIRTIO 2) G_VIRTIO)) (user i64 KIND_USER))
+    (while (< k (* 3 NSYS))
+      (call-leaf desc_put m (+ G_KTAB_A (+ (shl (bit-and k 15) 6) (shl (shr k 4) 10))) zero (bit-or K_RET user) 0 0 0
+                          0 0 0)
+      (set! k (+ k 1)))
+    (if (= probe $p-u32)
+      (call-leaf desc_put m (+ a (shl SYS_SEND 6)) (call-leaf handler io impl $h-probe-u32) K_RET
+                 -1 0 (+ ks KS_EP_AB) LEN_EP 0 0)
+      (call-leaf desc_put m (+ a (shl SYS_SEND 6)) (call-leaf handler io impl $h-send) (bit-or K_SWITCH user)
+                 0 0 (+ ks KS_CAPS_A) LEN_CAPS (+ ks KS_EP_AB) (if (= probe $p-slice) 100 LEN_EP)))
+    (call-leaf desc_put m (+ a (shl SYS_UNMAP 6)) (call-leaf handler io impl $h-unmap) (bit-or K_INVLPG_ARG user)
+               0 0 (+ ks KS_BM) LEN_BM $pt-a 4096)
+    (call-leaf desc_put m (+ a (shl SYS_BLK 6)) (call-leaf handler io impl $h-blk) (bit-or K_RET user)
+               0 0 regs LEN_VIRTIO G_VQ LEN_VQ)
+    (call-leaf desc_put m (+ a (shl SYS_BLK_INIT 6)) (call-leaf handler io impl $h-blk-init) (bit-or K_RET user)
+               0 0 regs LEN_VIRTIO G_VQ LEN_VQ)
+    (call-leaf desc_put m (+ a (shl SYS_SHOOT 6)) (call-leaf handler io impl $h-shoot) K_INVLPG_FIX
+               (+ $pt-a $pt-shoot) 8 (+ ks KS_MBOX) LEN_MBOX G_LAPIC 4096)
+    (call-leaf desc_put m (+ a (shl SYS_SMP_CALL 6)) (call-leaf handler io impl $h-smp-call)
+               (bit-or (if (= impl $floor) K_RET K_SMP_REPLY) user) 0 0 (+ ks KS_CHAN) LEN_CHAN G_LAPIC 4096)
+    (if (and (= impl $floor) (or (= w $w-blk-isr) (= w $w-blk-poll)))
+      (call-leaf desc_put m (+ a (shl SYS_MMIO_FLOOR 6)) (call-leaf stub io (offsetof Sym kmd_h_mmio_floor))
+                 (bit-or K_RET user) 0 0 0 0 0 0))
+    (if (= probe $p-tlb)
+      (let ((pte i64 (call-leaf stub io (offsetof Sym kmd_h_probe_pte))))
+        (call-leaf desc_put m (+ a (shl SYS_PROBE_PTE 6)) pte (bit-or K_RET user)
+                   0 0 (+ $pt-a $pt-shoot) 8 (bit-or $f-shoot-b $user-rw) 0)
+        (call-leaf desc_put m (+ a (shl SYS_PROBE_INV 6)) zero (bit-or K_INVLPG_FIX user) 0 0 0 0 0 0)
+        (call-leaf desc_put m (+ a (shl SYS_PROBE_PTE_A 6)) pte (bit-or K_RET user)
+                   0 0 (+ $pt-a $pt-shoot) 8 (bit-or $f-shoot-a $user-rw) 0)))
+    (if (= probe $p-vio)
+      (call-leaf desc_put m (+ a (shl SYS_PROBE_VIO 6)) (call-leaf stub io (offsetof Sym kmd_h_vio_evil))
+                 (bit-or K_RET user) 0 0 regs LEN_VIRTIO G_VQ LEN_VQ))
+    (call-leaf desc_put m (+ G_KTAB_B (shl SYS_SEND 6)) (call-leaf handler io impl $h-send) (bit-or K_SWITCH user)
+               0 0 (+ ks KS_CAPS_B) LEN_CAPS (+ ks KS_EP_BA) LEN_EP)
+    (return 0)))
+
+;; Continuation descriptor i: 0 and 1 receive in A and B, 2 and 3 fault in A and B, 4..6 IPIs, 7 polling server.
+(def- xdesc ((i i64)) -> i64 (return (+ G_XDESC (shl i 6))))
+
+(def- continuations ((io (slice u8)) (m (slice u8 mut)) (w i64) (impl i64) (probe i64)) -> i64
+  (let ((ks i64 G_KSTATE) (user i64 KIND_USER) (sample i64 (if (= impl $floor) 0
+                                                             (+ G_KSTATE (+ KS_MBOX MBOX_SHOOT_SAMPLE))))
+        (spurious i64 (call-leaf stub io (offsetof Sym kmd_spurious1))))
+    (call-leaf desc_put m (call-leaf xdesc 0) (call-leaf handler io impl $h-recv) K_RET 0 0 (+ ks KS_EP_BA) LEN_EP 0 0)
+    (call-leaf desc_put m (call-leaf xdesc 1) (call-leaf handler io impl $h-recv) K_RET 0 0 (+ ks KS_EP_AB) LEN_EP 0 0)
+    (cond
+      ((or (= probe $p-bad-frame) (= probe $p-bad-align))
+       (call-leaf desc_put m (call-leaf xdesc 2) (call-leaf stub io (offsetof Sym kmd_h_bad_frame)) (bit-or K_PF user)
+                  0 0 (+ ks KS_BM) LEN_BM $pt-a (if (= probe $p-bad-frame) G_KSTATE (+ $frame11 8))))
+      ((and (= impl $floor) (= w $w-pf)) (call-leaf desc_put m (call-leaf xdesc 2) 0 K_BP_SKIP 0 0 0 0 0 0))
+      (t
+       (call-leaf desc_put m (call-leaf xdesc 2) (call-leaf handler io impl $h-pf) (bit-or K_PF user)
+                  0 0 (+ ks KS_BM) LEN_BM $pt-a 4096)))
+    (call-leaf desc_put m (call-leaf xdesc 3)
+               (if (= probe $p-bad-respawn) (call-leaf stub io (offsetof Sym kmd_h_bad_respawn))
+                 (call-leaf handler io impl $h-respawn))
+               K_RESPAWN (+ ks KS_CAPS_B) LEN_B_RESP_CTX (+ ks KS_BM) LEN_BM $pt-b 8192)
+    (call-leaf desc_put m (call-leaf xdesc 4) (call-leaf handler io impl $h-tlb-ack) K_RET
+               sample 8 (+ ks KS_MBOX) LEN_MBOX G_LAPIC 4096)
+    (call-leaf desc_put m (call-leaf xdesc 5) (call-leaf handler io impl $h-smp-serve) K_RET
+               0 0 (+ ks KS_CHAN) LEN_CHAN G_LAPIC 4096)
+    ;; The negative control, an IPI without INVLPG, exists only during its probe.
+    (if (= probe $p-noinv)
+      (progn
+        (call-leaf set_gate m G_IDT1 IPI_TLB_NOINV (call-leaf stub io (offsetof Sym kmd_irq_noinv_sample1)))
+        (call-leaf desc_put m (call-leaf xdesc 6) (call-leaf handler io impl $h-tlb-ack) K_RET
+                   sample 8 (+ ks KS_MBOX) LEN_MBOX G_LAPIC 4096))
+      (progn
+        (call-leaf set_gate m G_IDT1 IPI_TLB_NOINV spurious)
+        (call-leaf desc_put m (call-leaf xdesc 6) (call-leaf stub io (offsetof Sym kmd_h_zero)) K_RET 0 0 0 0 0 0)))
+    (call-leaf desc_put m (call-leaf xdesc 7) (call-leaf handler io impl $h-poll) K_RET
+               0 0 (+ ks KS_CHAN) LEN_CHAN $f-quit 8)
+    (return 0)))
+
+;; Ring-3 entry point of domain A for workload w.
+(def- entry_of ((io (slice u8)) (w i64) (impl i64)) -> i64
+  (let ((floor i64 (if (= impl $floor) 1 0)))
+    (return
+      (call-leaf uva io
+        (cond
+          ((= w $w-ipc) (offsetof Sym ku_ipc))
+          ((= w $w-pf) (if (= floor 1) (offsetof Sym ku_bp) (offsetof Sym ku_pf)))
+          ((= w $w-respawn) (offsetof Sym ku_crash))
+          ((<= w $w-blk-poll) (if (= floor 1) (offsetof Sym ku_mmio_floor) (offsetof Sym ku_blk)))
+          ((= w $w-shoot) (offsetof Sym ku_shoot))
+          (t (offsetof Sym ku_smp)))))))
+
+;; Thread control blocks of A, B and A's second thread. pcid selects no-flush CR3 values with PCID 1 and 2.
+(def- threads ((io (slice u8)) (m (slice u8 mut)) (w i64) (pcid i64) (probe i64) (entry i64)) -> i64
+  (let ((a i64 G_TCB_A) (b i64 G_TCB_B) (a2 i64 G_TCB_A2) (top i64 (+ U_STACK 4096))
+        (cr3_a i64 (bit-or G_DOM_A (if (= pcid 0) 0 0x8000000000000001)))
+        (cr3_b i64 (bit-or G_DOM_B (if (= pcid 0) 0 0x8000000000000002)))
+        (b_entry i64 (call-leaf uva io (offsetof Sym ku_b_entry))))
+    (slice-memset! m G_TCB_A 0 0x600)
+    (put-u64! m (+ a T_CR3) cr3_a)
+    (put-u64! m (+ a T_KTAB) G_KTAB_A)
+    (put-u64! m (+ a T_RECV) (call-leaf xdesc 0))
+    (put-u64! m (+ a T_FAULT) (call-leaf xdesc 2))
+    (put-u64! m (+ a T_SWTCB) b)
+    (put-u64! m (+ a T_PCID) (if (= pcid 0) 0 1))
+    (put-u64! m (+ a T_RIP) entry)
+    (put-u64! m (+ a T_RSP) (if (= probe $p-bad-rsp) (- U_STACK 1) top))
+    (put-u64! m (+ a T_ERSP) top)
+    (put-u64! m (+ a T_RFL) (if (= probe $p-bad-flags) 0x3202 0x202))
+    (put-u64! m (+ a T_RBX) (if (or (= w $w-blk-isr) (= w $w-smp-poll)) 1 0))
+    (put-u64! m (+ b T_CR3) cr3_b)
+    (put-u64! m (+ b T_KTAB) G_KTAB_B)
+    (put-u64! m (+ b T_RECV) (call-leaf xdesc 1))
+    (put-u64! m (+ b T_FAULT) (call-leaf xdesc 3))
+    (put-u64! m (+ b T_PEER) a)
+    (put-u64! m (+ b T_SWTCB) a)
+    (put-u64! m (+ b T_PCID) (if (= pcid 0) 0 2))
+    (put-u64! m (+ b T_ERIP) b_entry)
+    (put-u64! m (+ b T_ERSP) top)
+    (put-u64! m (+ b T_CAP0) (call-leaf boot_handle m))
+    (put-u64! m (+ b T_RIP) b_entry)
+    (put-u64! m (+ b T_RSP) top)
+    (put-u64! m (+ b T_RFL) 0x202)
+    (put-u64! m (+ a2 T_CR3) cr3_a)
+    (put-u64! m (+ a2 T_KTAB) G_KTAB_A2)
+    (put-u64! m (+ a2 T_RIP) (call-leaf uva io (offsetof Sym ku_spin)))
+    (put-u64! m (+ a2 T_RSP) (+ U_STACK 0x3000))
+    (put-u64! m (+ a2 T_ERSP) (+ U_STACK 0x3000))
+    (put-u64! m (+ a2 T_RFL) 0x202)
+    (return 0)))
+
+(def- cpu_block ((io (slice u8)) (m (slice u8 mut)) (pc i64) (pcid i64)) -> i64
+  (slice-memset! m pc 0 0x200)
+  (put-u64! m (+ pc PC_INVPCID) (field-get K3 invpcid io 0))
+  (put-u64! m (+ pc PC_PCIDE) pcid)
+  (put-u64! m (+ pc PC_IRQ) (call-leaf xdesc 4))
+  (put-u64! m (+ pc (+ PC_IRQ 8)) (call-leaf xdesc 5))
+  (put-u64! m (+ pc (+ PC_IRQ 16)) (call-leaf xdesc 6))
+  (put-u64! m (+ pc PC_EXC) -1)
+  (return 0))
+
+;; Everything one run starts from: kernel objects, frames, descriptors, threads, per-CPU blocks and virtqueue. entry is
+;; the Ring-3 entry of domain A, 0 for that of the workload.
+(def- guest_prepare ((io (slice u8 mut)) (m (slice u8 mut)) (exe (slice u8)) (w i64) (impl i64) (pcid i64) (probe i64)
+                     (entry i64)) -> i64
+  (let ((user i64 (call-leaf stub io (offsetof Sym user_start))) (i i64 8))
+    (call-leaf ks_init io m impl)
+    (slice-memset! m G_POOL 0 8192)
+    (slice-memcpy! m G_POOL exe (- user (field-get K3 exe io 0)) (- (call-leaf stub io (offsetof Sym user_stop)) user))
+    (slice-memset! m $f-astack 0 (* 6 4096))
+    (put-u64! m $f-shoot-a $val-a)
+    (put-u64! m $f-shoot-b $val-b)
+    (call-leaf seed_probe m probe)
+    (if (= probe $p-noinv) (put-u64! m (+ G_KSTATE (+ KS_MBOX 32)) (bit-or 0x4000 IPI_TLB_NOINV)))
+    (call-leaf syscall_tables io m w impl probe)
+    (call-leaf continuations io m w impl probe)
+    (call-leaf threads io m w pcid probe (if (= entry 0) (call-leaf entry_of io w impl) entry))
+    (call-leaf cpu_block io m G_PCPU0 pcid)
+    (call-leaf cpu_block io m G_PCPU1 pcid)
+    (if (= probe $p-witness-rfl)
+      (progn
+        (put-u64! m (+ G_PCPU0 PC_WITNESS_RFL) 1)
+        (put-u64! m (+ G_PCPU0 PC_ENTRY_RFL) KMD_DIRTY_AC_DF)))
+    (slice-memset! m G_VQ 0 LEN_VQ)
+    (put-u64! m (+ G_VQ VQ_PA) G_VQ)
+    (while (< i 512)
+      (put! m (+ (+ G_VQ VQ_WBUF) i) (bit-and (+ (* i 7) 3) 255))
+      (set! i (+ i 1)))
+    (call-leaf vio_reset io)
+    (field-put! Vio faults io $vio 0)
+    (field-put! Vio run_requests io $vio 0)
+    (return 0)))
+
+;; ---- Runs ----
+
+;; Register (a KvmRegs offset) and exception word k of the last exit. Exception words: vector, error, RIP, CS, RFLAGS,
+;; RSP, CR2, handler result.
+(def- reg ((x (slice u8)) (off i64)) -> i64 (return (load-u64 x (+ (offsetof K3 regs) off))))
+(def- exc ((x (slice u8)) (k i64)) -> i64 (return (load-u64 x (+ (offsetof K3 exc) (shl k 3)))))
+
+;; Finishes a text line with the last exit and prints it on stderr.
+(def- dump_rest ((io (slice u8 mut))) -> i64
+  (call-leaf fmt io (msg ": rax=%x rdi=%x rsi=%x rcx=%x rip=%x vector=%x") (call-leaf reg io (offsetof KvmRegs rax))
+             (call-leaf reg io (offsetof KvmRegs rdi)) (call-leaf reg io (offsetof KvmRegs rsi))
+             (call-leaf reg io (offsetof KvmRegs rcx)) (call-leaf reg io (offsetof KvmRegs rip)) (call-leaf exc io 0))
+  (call-leaf fmt io (msg " err=%x frip=%x cr2=%x hres=%x\n") (call-leaf exc io 1) (call-leaf exc io 2)
+                 (call-leaf exc io 6)
+             (call-leaf exc io 7) 0 0)
+  (return (call-leaf flush io 2)))
+
+(def- dump ((io (slice u8 mut)) (id i64)) -> i64
+  (call-leaf say2 io (msg "kvm_md_bench: %s") id 0)
+  (return (call-leaf dump_rest io)))
+
+;; Prints the last exit under name id, then fails probe why.
+(def- dump_fail ((io (slice u8 mut)) (id i64) (why i64)) -> i64
+  (call-leaf dump io id)
+  (return (call-leaf probe_fail io why)))
+
+(def- wl_name ((w i64)) -> i64 (return (table-ref K3_WL w)))
+
+(def- impl_name ((impl i64)) -> i64
+  (return
+    (cond
+      ((= impl $floor) (msg "floor"))
+      ((= impl $aos) (msg "aos"))
+      (t (msg "c")))))
+
+(def- is_smp ((w i64)) -> i64 (return (if (>= w $w-shoot) 1 0)))
+
+;; Seconds after which one run of n iterations is stuck, or KMD_WATCHDOG_SECS.
+(def- watchdog_secs ((io (slice u8 mut)) (w i64) (n i64)) -> i64
+  (let ((own i64 (field-get K3 watchdog io 0)) (v i64 (offsetof K3 why)))
+    (if (> own 0) (return own))
+    (if (< own 0)
+      (progn
+        ;; The value can be longer than the text line: struct iovec {text, value, quote}.
+        (call-leaf say io (msg "Usage: kvm_md_bench: bad KMD_WATCHDOG_SECS ''\n"))
+        (let ((line i64 (call-leaf here io $line)) (len0 i64 (- (field-get K3 pos io 0) 2)))
+          (put-u64! io v line)
+          (put-u64! io (+ v 8) len0)
+          (put-u64! io (+ v 16) (field-get K3 wd_text io 0))
+          (put-u64! io (+ v 24) (field-get K3 wd_n io 0))
+          (put-u64! io (+ v 32) (+ line len0))
+          (put-u64! io (+ v 40) 2))
+        (let ((_w i64 (linux-syscall SYS_writev 2 (call-leaf here io v) 3))) (set! _w 0))
+        (call-leaf quit io 2)))
+    (let ((secs i64 (+ 120 (udiv n (if (and (>= w $w-blk-isr) (<= w $w-smp-ipi)) 2000 20000)))))
+      (return (if (> secs 3600) 3600 secs)))))
+
+;; Reports how vCPU 1 stopped, with its interrupt frame when the recorded RSP (guest controlled) is a valid address.
+(def- peer_stopped ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8))) -> i64
+  (slice-memcpy! io (offsetof K3 regs) pio (offsetof K3 regs) (sizeof KvmRegs))
+  (slice-memcpy! io (offsetof K3 exc) pio (offsetof K3 exc) (sizeof Eight))
+  (call-leaf dump io (msg "vCPU 1 stopped"))
+  (let ((sp i64 (call-leaf exc io 5)) (k i64 0))
+    (call-leaf fmt io (msg "kvm_md_bench: vCPU 1 frame cs=%x rflags=%x rsp=%x\n") (call-leaf exc io 3)
+                   (call-leaf exc io 4)
+               sp 0 0 0)
+    (while (and (< k 5) (u<= sp (- G_MEM_SIZE 40)) (= (bit-and sp 7) 0))
+      (call-leaf say2 io (msg "  frame[%d]=%x\n") k (load-u64 m (+ sp (shl k 3))))
+      (set! k (+ k 1))))
+  (call-leaf say2 io (msg "  gdt1[4]=%x gdt1[5]=%x\n") (load-u64 m (+ G_GDT1 32)) (load-u64 m (+ G_GDT1 40)))
+  (return (call-leaf end io 1)))
+
+;; Starts vCPU 1's part of workload w and waits until it is ready.
+(def- peer_start ((io (slice u8 mut)) (m (slice u8)) (w i64)) -> i64
+  (let ((poll i64 (if (= w $w-smp-poll) 1 0)))
+    (if (= poll 1)
+      (call-leaf peer_launch io (call-leaf stub io (offsetof Sym kmd_pollsrv1)) (call-leaf xdesc 7))
+      (call-leaf peer_launch io (call-leaf stub io (offsetof Sym kmd_kstart1)) G_TCB_A2))
+    (let ((ready i64 (if (= poll 1) (+ G_PCPU1 PC_DESC) (+ $f-adata 64))) (t0 i64 (call-leaf now_ns io)))
+      (while (= (atomic-load-acq-u64 m ready) 0)
+        (if (> (- (call-leaf now_ns io) t0) 5000000000) (call-leaf fail io (msg "vCPU 1 did not start"))))
+      (return 0))))
+
+;; One guest run of n iterations; its exit is left in regs and exc, its duration in wall. SMP workloads also run vCPU 1,
+;; which stops through the quit page after vCPU 0 is done.
+(def- guest_exec ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8)) (w i64)
+                  (impl i64) (pcid i64) (probe i64) (entry i64) (n i64)) -> i64
+  (let ((smp i64 (call-leaf is_smp w)))
+    (call-leaf arm io (call-leaf watchdog_secs io w n))
+    (call-leaf vcpu_sregs io 0 pcid)
+    (if (= smp 1) (call-leaf vcpu_sregs io 1 pcid))
+    (call-leaf guest_prepare io m exe w impl pcid probe entry)
+    (if (= smp 1) (call-leaf peer_start io m w))
+    (call-leaf vcpu_start io (call-leaf stub io (offsetof Sym kmd_kstart0)) G_TCB_A n)
+    (let ((t0 i64 (call-leaf now_ns io)))
+      (call-leaf run_main io m run)
+      (field-put! K3 wall io 0 (- (call-leaf now_ns io) t0)))
+    (if (= smp 1)
+      (progn
+        (atomic-store-rel-u64! m $f-quit 1)
+        (call-leaf peer_wait io)
+        (if (!= (call-leaf reg pio (offsetof KvmRegs rax)) SYS_EXIT) (call-leaf peer_stopped io pio m))))
+    (return (call-leaf arm io 0))))
+
+;; Payload sum that workload w must return after n iterations: an oracle apart from the arms' agreement.
+(def- guest_expected ((w i64) (n i64)) -> i64
+  (let ((tri i64 (udiv (* n (- n 1)) 2)))
+    (return
+      (cond
+        ((or (= w $w-ipc) (= w $w-smp-ipi) (= w $w-smp-poll)) (+ (* 3 tri) n))
+        ((= w $w-pf) tri)
+        ((= w $w-respawn) (+ tri (* 2 n)))
+        ((= w $w-shoot) (+ (* (udiv n 2) $val-a) (* (udiv (+ n 1) 2) $val-b)))
+        (t (* tri $blk-tag))))))
+
+;; Stops with "<workload>/<implementation> <id>" and the last exit.
+(def- run_fail ((io (slice u8 mut)) (w i64) (impl i64) (id i64)) -> i64
+  (call-leaf fmt io (msg "kvm_md_bench: %s/%s %s") (call-leaf wl_name w) (call-leaf impl_name impl) id 0 0 0)
+  (call-leaf dump_rest io)
+  (return (call-leaf quit io 1)))
+
+;; Timed run: the Ring-3 loop must exit normally with the expected sum and, for virtio, exactly two requests per
+;; iteration and no refused driver action. Leaves cycles (Ring-3 RDTSC), checksum and wall time in the result fields.
+(def- guest_run ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8)) (w i64)
+                 (impl i64) (pcid i64) (n i64)) -> i64
+  (call-leaf guest_exec io pio m run exe w impl pcid $p-none 0 n)
+  (let ((sum i64 (call-leaf reg io (offsetof KvmRegs rsi))) (blk i64 (if (or (= w $w-blk-isr) (= w $w-blk-poll)) 1 0))
+        (faults i64 (field-get Vio faults io $vio)) (stale i64 (call-leaf reg io (offsetof KvmRegs rbx))))
+    (if (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (call-leaf run_fail io w impl (msg "guest stopped")))
+    (if (!= faults 0)
+      (progn
+        (call-leaf fmt io (msg "kvm_md_bench: %s/%s: the virtio device refused %u driver actions\n")
+                       (call-leaf wl_name w)
+                   (call-leaf impl_name impl) faults 0 0 0)
+        (call-leaf end io 1)))
+    (if (!= impl $floor)
+      (progn
+        (if (or (!= sum (call-leaf guest_expected w n))
+                (and (= blk 1) (or (!= (field-get Vio requests io $vio) (* 2 n))
+                                   (!= (field-get Vio run_requests io $vio) (* 2 n)))))
+          (call-leaf run_fail io w impl (msg "failed the independent payload/completion oracle")))
+        (if (and (= w $w-shoot) (!= stale 0))
+          (progn
+            (call-leaf say2 io (msg "kvm_md_bench: shootdown read %u stale values with INVLPG\n") stale 0)
+            (call-leaf end io 1)))))
+    (field-put! K3 cycles io 0 (call-leaf reg io (offsetof KvmRegs rdi)))
+    (field-put! K3 sum io 0 (call-leaf fold_state m sum blk))
+    (return 0)))
+
+;; ---- Loader and exit metadata probe ----
+
+;; Expects that aos_headers_ok refuses a copy of the image headers with v (of 1, 2, 4 or 8 bytes) stored at offset o,
+;; for a file of size bytes, and reports id otherwise.
+(def- header_case ((io (slice u8 mut)) (img (slice u8)) (size i64) (o i64) (width i64) (v i64) (id i64)) -> i64
+  (slice-sub h io $seen 176)
+  (slice-memcpy! h 0 img 0 176)
+  (cond
+    ((= width 1) (put! h o v))
+    ((= width 2) (put-u16! h o v))
+    ((= width 4) (put-u32! h o v))
+    (t (put-u64! h o v)))
+  (if (!= (call-leaf aos_headers_ok h size) 0) (call-leaf probe_fail io id))
+  (return 0))
+
+;; elf_load_ok (want 1 or 0) for the image's RX header with alignment align.
+(def- align_case ((io (slice u8 mut)) (img (slice u8)) (size i64) (align i64) (want i64) (id i64)) -> i64
+  (slice-sub h io $seen 176)
+  (slice-memcpy! h 0 img 0 176)
+  (field-put! Phdr align h (sizeof Ehdr) align)
+  (if (!= (call-leaf elf_load_ok h (sizeof Ehdr) size G_IMG_LO G_IMG_HI) want) (call-leaf probe_fail io id))
+  (return 0))
+
+;; Expects that an OUT record with these fields and its payload right behind struct kvm_run is refused (want 0) or not.
+(def- out_case ((io (slice u8 mut)) (extra i64) (dir i64) (size i64) (count i64) (want i64) (id i64)) -> i64
+  (slice-sub page io $scratch 2368)
+  (field-put! KvmRun exit_reason page 0 KVM_EXIT_IO)
+  (field-put! KvmRun io_dir page 0 dir)
+  (field-put! KvmRun io_size page 0 size)
+  (field-put! KvmRun io_port page 0 EXIT_PORT)
+  (field-put! KvmRun io_count page 0 count)
+  (field-put! KvmRun io_offset page 0 $run-size)
+  (slice-sub run page 0 (+ $run-size extra))
+  (if (!= (if (= (call-leaf io_refusal run) 0) 1 0) want) (call-leaf probe_fail io id))
+  (return 0))
+
+;; Checks the loader's header rules and the exit rules on private copies, without a guest.
+(def- transport_probe ((io (slice u8 mut)) (img (slice u8))) -> i64
+  (let ((size i64 (call-leaf page_up (len img))) (p i64 (sizeof Ehdr)) (q i64 (+ (sizeof Ehdr) (sizeof Phdr)))
+        (enc i64 (msg "ELF encoding or extent")))
+    (call-leaf header_case io img size 5 1 2 enc)
+    (call-leaf header_case io img (- size 1) 5 1 1 enc)
+    (call-leaf header_case io img size (offsetof Ehdr type) 2 ET_DYN (msg "ELF ET_DYN policy"))
+    (slice-sub dyn io $seen 176)
+    (slice-memcpy! dyn 0 img 0 176)
+    (field-put! Ehdr type dyn 0 ET_DYN)
+    (if (= (call-leaf elf_header_ok dyn size 1) 0) (call-leaf probe_fail io (msg "ELF ET_DYN policy")))
+    (call-leaf header_case io img size (offsetof Ehdr phnum) 2 3 (msg "ELF program header count"))
+    (call-leaf header_case io img size (+ p (offsetof Phdr flags)) 4 7 (msg "ELF W^X"))
+    (call-leaf align_case io img size 0x200000 1 (msg "ELF power-of-two p_align policy"))
+    (call-leaf header_case io img size (+ p (offsetof Phdr align)) 8 0x200000 (msg "ELF power-of-two p_align policy"))
+    (call-leaf align_case io img size 2048 0 (msg "ELF sub-page p_align"))
+    (call-leaf align_case io img size 6144 0 (msg "ELF non-pow2 p_align"))
+    (call-leaf header_case io img size (+ q (offsetof Phdr vaddr)) 8 G_IMG_LO (msg "ELF page overlap"))
+    (call-leaf out_case io 1 1 1 1 1 (msg "OUT mapping extent"))
+    (call-leaf out_case io 0 1 1 1 0 (msg "OUT mapping extent"))
+    (call-leaf out_case io 1 1 2 1 0 (msg "OUT width"))
+    (call-leaf out_case io 1 1 1 2 0 (msg "OUT count"))
+    (call-leaf out_case io 1 KVM_EXIT_IO_IN 1 1 0 (msg "OUT direction"))
+    (call-leaf out_case io 1 1 255 0xffffffff 0 (msg "OUT 64-bit size*count overflow"))
+    (if (= (call-leaf aos_headers_ok img size) 0) (call-leaf probe_fail io enc)))
+  (return (call-leaf out io (msg "META hardening_transport elf_format_ranges_wx_align_etdyn"
+                          " exit_direction_width_count_extent\n")
+                     0 0)))
+
+;; ---- Page table and descriptor table audit ----
+
+;; Handler address in gate v of the IDT at idt.
+(def- gate_addr ((m (slice u8)) (idt i64) (v i64)) -> i64
+  (let ((lo i64 (load-u64 m (+ idt (shl v 4)))) (hi i64 (load-u64 m (+ idt (+ (shl v 4) 8)))))
+    (return (bit-or (bit-and lo 0xffff) (bit-or (shl (shr lo 48) 16) (shl hi 32))))))
+
+;; Checks the 32 exception gates of vCPU c: exact targets that begin with cld; clac.
+(def- audit_gates ((io (slice u8 mut)) (m (slice u8)) (exe (slice u8)) (c i64) (target i64) (prologue i64)) -> i64
+  (let ((v i64 0))
+    (while (< v 32)
+      (let ((addr i64 (call-leaf gate_addr m (if (= c 0) G_IDT0 G_IDT1) v)))
+        (if (!= addr (call-leaf exc_vector io exe c v)) (call-leaf probe_fail io target))
+        (if (!= (load-u32 m addr) 0xca010ffc) (call-leaf probe_fail io prologue)))
+      (set! v (+ v 1)))
+    (return 0)))
+
+;; Checks all 512 entries of the table at o: entry i0 is v0, i1 is v1, i3 is v3, and the rest are empty. Bits that are
+;; clear in mask (accessed, dirty) do not count.
+(def- audit_table ((io (slice u8 mut)) (m (slice u8)) (o i64) (i0 i64) (v0 i64) (i1 i64) (v1 i64) (i3 i64) (v3 i64)
+                   (mask i64) (id i64)) -> i64
+  (let ((i i64 0))
+    (while (< i 512)
+      (let ((e i64 (load-u64 m (+ o (shl i 3))))
+            (want i64 (cond ((= i i0) v0) ((= i i1) v1) ((= i i3) v3) (t 0))))
+        (if (!= (if (= want 0) e (bit-and e mask)) want) (call-leaf probe_fail io id)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Checks the 4 KiB supervisor page table pt for the 2 MiB from base.
+(def- audit_kernel_pt ((io (slice u8 mut)) (m (slice u8)) (pt i64) (base i64)) -> i64
+  (let ((k i64 0))
+    (while (< k 512)
+      (let* ((pa i64 (+ base (shl k 12))) (e i64 (load-u64 m (+ pt (shl k 3)))) (v i64 (bit-and e $not-accessed)))
+        (cond
+          ((or (= pa 0) (!= (call-leaf stack_guard pa) 0))
+           (if (!= e 0) (call-leaf probe_fail io (msg "NULL or stack guard page must be unmapped"))))
+          ((and (>= pa G_IMG_LO) (< pa G_AOS_HI))
+           (if (and (!= e 0) (!= v (bit-or pa $k-rx)) (!= v (bit-or pa $k-ro)))
+             (call-leaf probe_fail io (msg "guest image page must be RX, RO, or unmapped"))))
+          ((or (= pa G_POOL) (= pa $f-code1))
+           (if (!= v (bit-or pa $k-ro)) (call-leaf probe_fail io (msg "kernel RO code alias PTE"))))
+          (t (if (!= (bit-and e $not-ad) (bit-or pa $k-rw)) (call-leaf probe_fail io
+                                                                                  (msg "kernel 4 KiB identity PTE"))))))
+      (set! k (+ k 1)))
+    (return 0)))
+
+;; Checks the supervisor map: PML4, PDPT, kernel PD with its 4 KiB tables, and the MMIO PD.
+(def- audit_kernel_map ((io (slice u8 mut)) (m (slice u8))) -> i64
+  (let ((i i64 0))
+    (call-leaf audit_table io m G_PML4_BOOT 0 (bit-or G_PDPT_BOOT $pte-pw) -1 0 -1 0 $not-accessed
+                           (msg "boot PML4 entries"))
+    (call-leaf audit_table io m G_PDPT_BOOT 0 (bit-or G_KPD $pte-pw) -1 0 3 (bit-or G_HIPD $pte-pw) $not-accessed
+               (msg "boot PDPT entries"))
+    (while (< i 512)
+      (let ((e i64 (load-u64 m (+ G_KPD (shl i 3)))) (base i64 (shl i 21))
+            (pt i64 (if (= i (shr G_POOL 21)) $pool-pt (+ G_KPT (shl i 12)))))
+        (cond
+          ((>= i (shr G_MEM_SIZE 21)) (if (!= e 0) (call-leaf probe_fail io (msg "stray kernel PD entry above RAM"))))
+          ((or (< i $low-pts) (= i (shr G_POOL 21)))
+           (if (!= (bit-and e $not-accessed) (bit-or pt $pte-pw))
+             (call-leaf probe_fail io (msg "kernel 4 KiB PT link")))
+           (call-leaf audit_kernel_pt io m pt base))
+          (t
+           (if (!= (bit-and e $not-ad) (bit-or base (bit-or $k-rw $pte-ps)))
+             (call-leaf probe_fail io (msg "kernel 2 MiB identity PDE"))))))
+      (set! i (+ i 1)))
+    (return (call-leaf audit_table io m G_HIPD (bit-and (shr G_VIRTIO 21) 511) (bit-or G_VIRTIO $k-mmio)
+                       (bit-and (shr G_LAPIC 21) 511) (bit-or G_LAPIC $k-mmio) -1 0 $not-ad (msg "MMIO PD entries")))))
+
+;; Checks the stacks in the TSS and the interrupt stack of every gate of vCPU c.
+(def- audit_cpu_tables ((io (slice u8 mut)) (m (slice u8)) (exe (slice u8)) (c i64)) -> i64
+  (let ((tss i64 (if (= c 0) G_TSS0 G_TSS1)) (idt i64 (if (= c 0) G_IDT0 G_IDT1)) (ist i64 (if (= c 0) G_IST0 G_IST1))
+        (i i64 0))
+    (if (!= (load-u64 m (+ tss 4)) (if (= c 0) G_KSTACK0 G_KSTACK1)) (call-leaf probe_fail io (msg "TSS RSP0")))
+    (while (< i 3)
+      (if (!= (load-u64 m (+ tss (+ 36 (shl i 3)))) (- ist (* i G_IST_STRIDE)))
+        (call-leaf probe_fail io (msg "TSS IST stack pointer")))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i 256)
+      (if (!= (bit-and (shr (load-u64 m (+ idt (shl i 4))) 32) 7) (call-leaf ist_of i))
+        (call-leaf probe_fail io (msg "IDT gate IST index")))
+      (set! i (+ i 1)))
+    (return (call-leaf audit_gates io m exe c (msg "IDT exception gate target")
+                       (msg "IDT exception stub missing cld; clac prologue")))))
+
+;; Checks domain d (0 is A): its upper tables, and that its page table maps the shared read-only code and otherwise only
+;; private writable NX frames of the pool, each once (A's quit page is read-only). Returns the number of mappings.
+(def- audit_domain ((io (slice u8 mut)) (m (slice u8)) (d i64)) -> i64
+  (slice-sub seen io $scratch POOL_FRAMES)
+  (let ((root i64 (if (= d 0) G_DOM_A G_DOM_B)) (pt i64 (if (= d 0) $pt-a $pt-b)) (k i64 0) (n i64 0)
+        (bad i64 (msg "private writable mappings and NX policy")))
+    (call-leaf audit_table io m root 0 (bit-or (+ root 0x1000) 7) -1 0 -1 0 -1 (msg "domain PML4 entries"))
+    (call-leaf audit_table io m (+ root 0x1000) 0 (bit-or G_KPD 3) 1 (bit-or (+ root 0x2000) 7) 3 (bit-or G_HIPD 3) -1
+               (msg "domain PDPT entries"))
+    (call-leaf audit_table io m (+ root 0x2000) 0 (bit-or pt 7) -1 0 -1 0 -1 (msg "domain user PD entries"))
+    (while (< k 512)
+      (let* ((e i64 (load-u64 m (+ pt (shl k 3)))) (f i64 (shr (- (bit-and e $phys) G_POOL) 12))
+             (quit_page i64 (if (and (= d 0) (= (shl k 3) $pt-quit)) 1 0)))
+        (if (!= e 0) (set! n (+ n 1)))
+        (cond
+          ((and (!= e 0) (< k 2))
+           (if (!= e (bit-or (+ G_POOL (shl k 12)) $user-code))
+             (call-leaf probe_fail io (msg "shared user code must be RX"))))
+          ((!= e 0)
+           ;; NX, present, user, and writable but for the quit page; neither global nor large.
+           (if (or (u<= f 1) (u>= f POOL_FRAMES) (and (= d 1) (u< f POOL_STATIC_FRAMES))
+                   (!= (bit-and e 0x8000000000000187) (if (= quit_page 1) 0x8000000000000005 0x8000000000000007)))
+             (call-leaf probe_fail io bad))
+           (if (!= (at seen f) 0) (call-leaf probe_fail io bad))
+           (put! seen f 1))))
+      (set! k (+ k 1)))
+    (return n)))
+
+;; Audits every table that the VMM built for a run of impl.
+(def- mapping_probe ((io (slice u8 mut)) (m (slice u8 mut)) (exe (slice u8)) (impl i64)) -> i64
+  (call-leaf guest_prepare io m exe $w-ipc impl (field-get K3 pcid io 0) $p-none 0)
+  (if (or (!= (load-u64 m (+ G_GDT0 24)) 0) (!= (load-u64 m (+ G_GDT1 24)) 0))
+    (call-leaf probe_fail io (msg "compatibility-mode descriptor must be absent")))
+  (call-leaf audit_kernel_map io m)
+  (call-leaf audit_cpu_tables io m exe 0)
+  (call-leaf audit_cpu_tables io m exe 1)
+  (if (or (!= (call-leaf gate_addr m G_IDT1 IPI_TLB_NOINV) (call-leaf stub io (offsetof Sym kmd_spurious1)))
+          (!= (load-u64 m (+ (call-leaf xdesc 6) D_W0)) 0))
+    (call-leaf probe_fail io (msg "IPI_TLB_NOINV must be disarmed outside P_NOINV")))
+  (slice-memset! io $scratch 0 POOL_FRAMES)
+  (let ((a i64 (call-leaf audit_domain io m 0)) (b i64 (call-leaf audit_domain io m 1)))
+    (if (or (!= a 7) (!= b 5) (!= (load-u64 m (+ $pt-a $pt-secret)) 0) (!= (load-u64 m (+ $pt-b $pt-demand)) 0)
+            (!= (load-u64 m (+ $pt-a $pt-demand)) 0))
+      (call-leaf probe_fail io (msg "initial user mappings"))))
+  (return 0))
+
+;; ---- Witnesses ----
+
+;; Runs the guest's own Ring-0 preflight without an IDT: it checks SMEP, SMAP and UMIP before it installs the 32 gates
+;; that begin with clac on both vCPUs.
+(def- preflight ((io (slice u8 mut)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))) -> i64
+  (let ((s i64 (offsetof K3 sregs)) (c i64 0) (want i64 (if (!= (field-get K3 umip io 0) 0) 7 3)))
+    (call-leaf vcpu_sregs io 0 0)
+    (slice-memset! m G_IDT0 0 512)
+    (slice-memset! m G_IDT1 0 512)
+    (call-leaf on_vcpu io (field-get K3 fd io 0) KVM_GET_SREGS s (msg "KVM_GET_SREGS"))
+    (field-put! KvmSregs idt_base io s 0)
+    (put-u16! io (+ s (offsetof KvmSregs idt_limit)) 0)
+    (call-leaf on_vcpu io (field-get K3 fd io 0) KVM_SET_SREGS s (msg "KVM_SET_SREGS"))
+    (call-leaf arm io 30)
+    (call-leaf vcpu_start io (call-leaf stub io (offsetof Sym kmd_witness_preflight)) 0 0)
+    (call-leaf run_main io m run)
+    (call-leaf arm io 0)
+    (let ((e i64 (load-u64 m (+ G_PCPU0 PC_PREFLIGHT_ERR))) (feats i64 (load-u64 m (+ G_PCPU0 PC_CR4_FEATS)))
+          (vecs i64 (load-u64 m (+ G_PCPU0 PC_IDT_VECS))) (rax i64 (call-leaf reg io (offsetof KvmRegs rax))))
+      (if (or (!= rax SYS_EXIT) (!= e 0) (!= vecs 32) (!= feats want))
+        (progn
+          (call-leaf fmt io (msg "kvm_md_bench: witness preflight failed rax=%x err=%u idt=%u feats=%x want=%x\n") rax
+                         e vecs
+                     feats want 0)
+          (call-leaf flush io 2)
+          (call-leaf probe_fail io (msg "guest CPUID/CR4/IDT preflight"))))
+      (field-put! K3 idt_vectors io 0 vecs))
+    (while (< c 2)
+      (call-leaf audit_gates io m exe c (msg "preflight IDT exception vector mismatch")
+                 (msg "preflight IDT stub missing cld; clac prologue"))
+      (set! c (+ c 1)))
+    (return (call-leaf attest_vcpu io 0 0))))
+
+;; Runs Ring-3 code at the Sym field code, which enters the kernel with AC and DF set, and counts what it saw: the raw
+;; Ring-3 RFLAGS were dirty, and no Ring-0 RFLAGS (before cld and clac on SYSCALL, after them on a fault) were.
+(def- flag_case ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                 (code i64))
+  -> i64
+  (call-leaf guest_exec io pio m run exe $w-ipc $aos (field-get K3 pcid io 0) $p-witness-rfl (call-leaf uva io code) 1)
+  (let ((trap i64 (load-u64 m (+ G_PCPU0 PC_TRAP_RFL)))
+        (entry i64 (bit-or (load-u64 m (+ G_PCPU0 PC_ENTRY_RFL)) (call-leaf reg io (offsetof KvmRegs rflags)))))
+    (if (= (bit-and trap KMD_DIRTY_AC_DF) KMD_DIRTY_AC_DF)
+      (field-put! K3 dirty_traps io 0 (+ (field-get K3 dirty_traps io 0) 1)))
+    (if (!= (bit-and entry KMD_DIRTY_AC_DF) 0) (field-put! K3 flag_leaks io 0 (+ (field-get K3 flag_leaks io 0) 1)))
+    (return 0)))
+
+;; 1 when the last run ended in fatal exception v with error e at Ring-3 RIP rip, else 0.
+(def- fatal_at ((io (slice u8)) (v i64) (e i64) (rip i64)) -> i64
+  (return
+    (if (and (= (call-leaf reg io (offsetof KvmRegs rax)) X_FATAL) (= (call-leaf exc io 0) v) (= (call-leaf exc io 1) e)
+             (= (call-leaf exc io 2) rip) (= (call-leaf exc io 3) USER_CS64))
+      1 0)))
+
+;; A demand fault taken with DF = 1 must zero frame 12 forward and leave the sentinel frame 11 below it alone.
+(def- df_guard ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))) -> i64
+  (call-leaf guest_exec io pio m run exe $w-pf $aos (field-get K3 pcid io 0) $p-df-guard
+             (call-leaf uva io (offsetof Sym ku_probe_flag_df_guard)) 1)
+  (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (!= (call-leaf reg io (offsetof KvmRegs r12)) 0))
+    (call-leaf dump_fail io (msg "witness DF guard") (msg "witness DF demand #PF guard")))
+  (let ((i i64 0))
+    (while (< i 4096)
+      (if (!= (load-u64 m (+ $frame11 i)) 0xdeadbeefcafebabe)
+        (call-leaf probe_fail io (msg "witness DF=1 corrupted adjacent lower guard page")))
+      (if (!= (load-u64 m (+ $frame12 i)) 0) (call-leaf probe_fail io (msg "witness DF=1 failed to zero demand page")))
+      (set! i (+ i 8)))
+    (return 0)))
+
+;; Live witnesses: preflight, no AC or DF leak through SYSCALL, #UD and #PF, the DF guard, and sgdt -> #GP under UMIP.
+(def- witness_probes ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8)))
+  -> i64
+  (call-leaf preflight io m run exe)
+  (call-leaf flag_case io pio m run exe (offsetof Sym ku_probe_flag_syscall))
+  (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT)
+          (!= (bit-and (call-leaf reg io (offsetof KvmRegs r12)) KMD_DIRTY_AC_DF) 0))
+    (call-leaf dump_fail io (msg "witness syscall") (msg "witness syscall incoming RFLAGS")))
+  (call-leaf flag_case io pio m run exe (offsetof Sym ku_probe_flag_ud))
+  (if (= (call-leaf fatal_at io 6 (call-leaf exc io 1) (call-leaf uva io (offsetof Sym ku_probe_flag_ud_rip))) 0)
+    (call-leaf dump_fail io (msg "witness #UD") (msg "witness #UD vector/RIP/CS")))
+  (call-leaf flag_case io pio m run exe (offsetof Sym ku_probe_flag_pf))
+  (if (or (= (call-leaf fatal_at io 14 5 (call-leaf uva io (offsetof Sym ku_probe_flag_pf_rip))) 0)
+          (!= (call-leaf exc io 6) G_KSTATE))
+    (call-leaf dump_fail io (msg "witness #PF") (msg "witness #PF vector/err/cr2")))
+  (call-leaf df_guard io pio m run exe)
+  (let ((dirty i64 (field-get K3 dirty_traps io 0)) (leaks i64 (field-get K3 flag_leaks io 0)))
+    (if (or (!= dirty 3) (!= leaks 0))
+      (progn
+        (call-leaf say2 io (msg "kvm_md_bench: Ring-3 AC/DF witness mismatch dirty_traps=%u flag_leaks=%u\n") dirty
+                        leaks)
+        (call-leaf flush io 2)
+        (call-leaf probe_fail io (msg "Ring-3 AC/DF flag-leak witness")))))
+  (if (!= (field-get K3 umip io 0) 0)
+    (progn
+      (call-leaf guest_exec io pio m run exe $w-ipc $aos (field-get K3 pcid io 0) $p-witness-rfl
+                 (call-leaf uva io (offsetof Sym ku_probe_umip)) 1)
+      (if (or (= (call-leaf fatal_at io 13 0 (call-leaf uva io (offsetof Sym ku_probe_umip_sgdt))) 0)
+              (!= (bit-and (load-u64 m (+ G_PCPU0 PC_ENTRY_RFL)) KMD_DIRTY_AC_DF) 0))
+        (call-leaf dump_fail io (msg "witness UMIP") (msg "Ring-3 UMIP sgdt -> #GP witness")))
+      (field-put! K3 umip_gp io 0 1)
+      (field-put! K3 umip_vec io 0 13)))
+  (return 0))
+
+;; Prints the witness results after title id.
+(def- put_witness ((io (slice u8 mut)) (id i64)) -> i64
+  (call-leaf fmt io (msg "%s idt_vectors=%u dirty_traps=%u flag_leaks=%u") id (field-get K3 idt_vectors io 0)
+             (field-get K3 dirty_traps io 0) (field-get K3 flag_leaks io 0) 0 0)
+  (call-leaf fmt io (msg " umip=%d umip_gp=%u umip_vec=%u smep=%d smap=%d\n") (field-get K3 umip io 0)
+             (field-get K3 umip_gp io 0) (field-get K3 umip_vec io 0) (field-get K3 smep io 0)
+               (field-get K3 smap io 0) 0)
+  (return (call-leaf out io (msg "") 0 0)))
+
+;; ---- Isolation, trap and TLB probes ----
+
+;; Runs Ring-3 probe code (a Sym field) of the IPC workload once.
+(def- ring3 ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8)) (impl i64)
+             (pcid i64) (code i64)) -> i64
+  (return (call-leaf guest_exec io pio m run exe $w-ipc impl pcid $p-none (call-leaf uva io code) 1)))
+
+;; Expects that Ring-3 code faults with a fatal #PF at address cr2 whose error code has the bits want under mask, with
+;; handler result hres unless that is 0. Returns the error code.
+(def- expect_pf ((io (slice u8 mut)) (cr2 i64) (mask i64) (want i64) (hres i64) (id i64)) -> i64
+  (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) X_FATAL) (!= (call-leaf exc io 0) 14)
+          (!= (call-leaf exc io 6) cr2)
+          (!= (bit-and (call-leaf exc io 1) mask) want) (and (!= hres 0) (!= (call-leaf exc io 7) hres)))
+    (call-leaf dump_fail io id id))
+  (return (call-leaf exc io 1)))
+
+;; Expects that Ring-3 code stopped at fatal exception v.
+(def- expect_trap ((io (slice u8 mut)) (v i64) (id i64)) -> i64
+  (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) X_FATAL) (!= (call-leaf exc io 0) v))
+    (call-leaf probe_fail io id))
+  (return 0))
+
+;; 1 when the 4 KiB frame at pa is zero, else 0.
+(def- frame_zero ((m (slice u8)) (pa i64)) -> i64
+  (let ((i i64 0) (acc i64 0))
+    (while (< i 4096)
+      (set! acc (bit-or acc (load-u64 m (+ pa i))))
+      (set! i (+ i 8)))
+    (return (if (= acc 0) 1 0))))
+
+;; Isolation for one arm: A cannot read or write B's private page, write its code, execute its data, read kernel memory,
+;; load CR3 or use SSE and x87. SYSRET leaves no kernel values. Bad capabilities get their own errors, and legal IPC
+;; still reaches B's private page and B's data word at the same address as A's.
+(def- isolation_probe ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                       (impl i64) (pc i64)) -> i64
+  (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_secret))
+  (let ((e_read i64 (call-leaf expect_pf io U_SECRET 5 4 0 (msg "secret"))) (e_write i64 0) (e_code i64 0) (e_nx i64 0)
+        (e_kernel i64 0) (user i64 (call-leaf stub io (offsetof Sym user_start))))
+    (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_write_secret))
+    (set! e_write (call-leaf expect_pf io U_SECRET 7 6 -3 (msg "write secret #PF(W|U)")))
+    (let ((pa i64 (bit-and (load-u64 m (+ $pt-b $pt-secret)) $phys)))
+      (if (or (u< pa G_POOL) (u>= pa G_MEM_SIZE)) (call-leaf probe_fail io (msg "B secret PA")))
+      (if (= (call-leaf frame_zero m pa) 0) (call-leaf probe_fail io (msg "B secret page mutated by A write fault"))))
+    (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_write_code))
+    (set! e_code (call-leaf expect_pf io U_CODE 7 7 -2 (msg "write RO code #PF(P|W|U)")))
+    (if (!= (slice-memcmp m G_POOL exe (- user (field-get K3 exe io 0))
+                          (- (call-leaf stub io (offsetof Sym user_stop)) user)) 0)
+      (call-leaf dump_fail io (msg "write code probe") (msg "write RO code #PF(P|W|U)")))
+    (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_nx))
+    (set! e_nx (call-leaf expect_pf io U_DATA 0x17 0x15 -2 (msg "NX execute #PF(P|U|I/D)")))
+    (if (or (!= (call-leaf exc io 2) U_DATA) (!= (load-u64 m $f-adata) 0x0b0f))
+      (call-leaf dump_fail io (msg "NX execute probe") (msg "NX execute #PF(P|U|I/D)")))
+    (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_kernel))
+    (set! e_kernel (call-leaf expect_pf io G_KSTATE 5 5 0 (msg "kernel")))
+    (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_cr3))
+    (call-leaf expect_trap io 13 (msg "cr3"))
+    (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_sse))
+    (call-leaf expect_trap io 7 (msg "sse #NM"))
+    (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_x87))
+    (call-leaf expect_trap io 7 (msg "x87 #NM"))
+    (call-leaf isolation_ipc io pio m run exe impl pc)
+    (call-leaf fmt io (msg "META probe_%s_%s A_reads_B_page=#PF(cr2=%x,err=%u) A_writes_B_page=#PF(cr2=%x,err=%u)")
+               (call-leaf impl_name impl) (if (= pc 0) (msg "nopcid") (msg "pcid")) U_SECRET e_read U_SECRET e_write)
+    (call-leaf fmt io
+                   (msg " A_writes_code=#PF(cr2=%x,err=%u) A_exec_nx=#PF(cr2=%x,err=%u)"
+                        " A_reads_kernel=#PF(cr2=%x,err=%u)")
+               U_CODE e_code U_DATA e_nx G_KSTATE e_kernel)
+    (return (call-leaf out io (msg " A_mov_cr3=#GP A_sse=#NM A_x87=#NM sysret_regs_zero=ok empty_slot=-2 recv_only=-3"
+                            " stale_epoch=-4 bad_slot=-1 B_secret_via_ipc=ok same_va_distinct_frames=ok\n")
+                       0 0))))
+
+;; The SYSRET register check and the capability checks of isolation_probe.
+(def- isolation_ipc ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                     (impl i64) (pc i64)) -> i64
+  (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_sysret_clean))
+  (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (!= (call-leaf reg io (offsetof KvmRegs rbx)) 0)
+          (!= (call-leaf reg io (offsetof KvmRegs rbp)) 0x1122334455667788)
+            (!= (call-leaf reg io (offsetof KvmRegs r12)) 0)
+          (!= (call-leaf reg io (offsetof KvmRegs r13)) 0) (!= (call-leaf reg io (offsetof KvmRegs r14)) 0)
+          (!= (call-leaf reg io (offsetof KvmRegs r15)) 0) (!= (call-leaf reg io (offsetof KvmRegs r8)) 0)
+          (!= (call-leaf reg io (offsetof KvmRegs r9)) 0))
+    (call-leaf dump_fail io (msg "sysret clean probe") (msg "sysret register zeroing")))
+  (call-leaf ring3 io pio m run exe impl pc (offsetof Sym ku_probe_caps))
+  (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (!= (call-leaf reg io (offsetof KvmRegs r12)) -2)
+          (!= (call-leaf reg io (offsetof KvmRegs r13)) -3) (!= (call-leaf reg io (offsetof KvmRegs r14)) -4)
+          (!= (call-leaf reg io (offsetof KvmRegs r15)) -1) (!= (call-leaf reg io (offsetof KvmRegs rbx))
+                                                                0x5ec2e75ec2e7)
+          (!= (call-leaf reg io (offsetof KvmRegs rbp)) 0xb0b0) (!= (call-leaf reg io (offsetof KvmRegs rdi)) 0xa0a0))
+    (call-leaf dump_fail io (msg "caps probe") (msg "caps")))
+  (return 0))
+
+(def- isolation_probes ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                        (impl i64)) -> i64
+  (call-leaf isolation_probe io pio m run exe impl 0)
+  (if (!= (field-get K3 pcid io 0) 0) (call-leaf isolation_probe io pio m run exe impl 1))
+  (return 0))
+
+;; Kind of Ring-0 trap in the last exit: 1 the Alien-S bounds trap, 2 a C ud2, else 0. An Alien-S trap reenters through
+;; SYSCALL from rt_prim_oob at the end of the image, so that Ring-3 code issuing rax = 60 cannot pass for one.
+(def- trap_kind ((io (slice u8))) -> i64
+  (let ((rax i64 (call-leaf reg io (offsetof KvmRegs rax))) (at_img i64
+                                                                    (- (call-leaf reg io (offsetof KvmRegs rcx))
+                                                                       G_AOS)))
+    (if (and (= rax SYS_ALIEN_TRAP) (= (call-leaf reg io (offsetof KvmRegs rdi)) 99)
+             (> at_img (field-get K3 trap_off io 0)) (<= at_img (field-get K3 img_n io 0)))
+      (return 1))
+    (return (if (and (= rax X_FATAL) (= (call-leaf exc io 0) 6) (= (bit-and (call-leaf exc io 3) 3) 0)) 2 0))))
+
+;; Fixtures that violate one check each must trap: a short endpoint slice, a u32 store out of range, misaligned MMIO.
+(def- bounds_probe ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                    (impl i64))
+  -> i64
+  (let ((p i64 $p-slice))
+    (while (<= p $p-mmio)
+      (let ((name i64 (if (= p $p-slice) (msg "slice_bounds") (if (= p $p-u32) (msg "u32_range") (msg "mmio_align")))))
+        (call-leaf guest_exec io pio m run exe (if (= p $p-mmio) $w-blk-poll $w-ipc) impl (field-get K3 pcid io 0) p 0
+                              1)
+        (if (!= (call-leaf trap_kind io) impl) (call-leaf dump_fail io name name))
+        (call-leaf fmt io (msg "META trap_probe_%s_%s %s\n") (call-leaf impl_name impl) name
+                   (if (= impl $aos) (msg "alien_s_trap") (msg "ud2_trap")) 0 0 0)
+        (call-leaf flush io 1))
+      (set! p (+ p 1)))
+    (return 0)))
+
+;; Return contexts that SYSRET must not load: a noncanonical RIP, a bad stack and bad flags stop on the kernel stack.
+(def- sysret_probe ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                    (impl i64))
+  -> i64
+  (let ((p i64 $p-bad-rsp) (bad i64 (msg "invalid sysret stack or flags stopped on kernel stack")))
+    (call-leaf guest_exec io pio m run exe $w-ipc impl (field-get K3 pcid io 0) $p-none 0x800000000000 1)
+    (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) X_BADRET)
+            (!= (call-leaf reg io (offsetof KvmRegs rcx)) 0x800000000000)
+            (!= (call-leaf reg io (offsetof KvmRegs rsp)) G_KSTACK0))
+      (call-leaf probe_fail io (msg "non-canonical sysret stopped on kernel stack")))
+    (while (<= p $p-bad-flags)
+      (call-leaf guest_exec io pio m run exe $w-ipc impl (field-get K3 pcid io 0) p 0 1)
+      (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) X_BADRET)
+              (!= (call-leaf reg io (offsetof KvmRegs rcx)) (call-leaf uva io (offsetof Sym ku_ipc)))
+              (!= (call-leaf reg io (offsetof KvmRegs rsp)) G_KSTACK0))
+        (call-leaf probe_fail io bad))
+      (set! p (+ p 1)))
+    (return 0)))
+
+(def- trap_probes ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))) -> i64
+  (call-leaf bounds_probe io pio m run exe $aos)
+  (call-leaf bounds_probe io pio m run exe $c)
+  (call-leaf sysret_probe io pio m run exe $aos)
+  (call-leaf sysret_probe io pio m run exe $c)
+  (return (call-leaf out io (msg "META trap_probe_sysret_noncanonical refused\n"
+                                 "META trap_probe_sysret_stack refused\n"
+                          "META trap_probe_sysret_flags refused\n")
+                     0 0)))
+
+;; The TLB is real on one vCPU: without INVLPG a retargeted page keeps its old translation (counted over 1000 tries; a
+;; nested exit in between may flush it), after INVLPG it reads the new frame.
+(def- tlb_probe ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))) -> i64
+  (call-leaf guest_exec io pio m run exe $w-ipc $c (field-get K3 pcid io 0) $p-tlb
+             (call-leaf uva io (offsetof Sym ku_probe_tlb)) 1)
+  (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (!= (call-leaf reg io (offsetof KvmRegs r12)) $val-a)
+          (!= (call-leaf reg io (offsetof KvmRegs r14)) $val-b))
+    (call-leaf dump_fail io (msg "tlb probe") (msg "tlb")))
+  (return
+    (call-leaf out io
+                   (msg "META tlb_probe_single_vcpu stale_reads_without_invlpg=%u/1000 read_after_invlpg=frame_b\n")
+                     (call-leaf reg io (offsetof KvmRegs r13)) 0)))
+
+;; Negative control of the shootdown: vCPU 1 acknowledges without INVLPG. Nested SVM flushes the L2 TLB on the
+;; transitions that deliver the IPI, so that stale reads may not occur here; their number is only reported.
+(def- shootdown_control ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                         (n i64)) -> i64
+  (call-leaf guest_exec io pio m run exe $w-shoot $c (field-get K3 pcid io 0) $p-noinv 0 n)
+  (let ((sample i64 (load-u64 m (+ G_KSTATE (+ KS_MBOX MBOX_SHOOT_SAMPLE))))
+        (last i64 (load-u64 m (+ G_KSTATE (+ KS_MBOX 72)))) (stale i64 (call-leaf reg io (offsetof KvmRegs rbx))))
+    (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (and (!= sample $val-a) (!= sample $val-b))
+            (and (!= last $val-a) (!= last $val-b))
+            (and (= stale 0) (!= (call-leaf reg io (offsetof KvmRegs rsi)) (call-leaf guest_expected $w-shoot n))))
+      (progn (call-leaf dump io (msg "shootdown control")) (call-leaf quit io 1)))
+    (call-leaf fmt io (msg "META shootdown_control_noinvlpg_stale %u/%d%s\n") stale n
+               (if (= stale 0) (msg " (the IPI's VM exit on vCPU 1 flushed its TLB)") (msg "")) 0 0 0)
+    (call-leaf flush io 1)
+    (return 0)))
+
+;; ---- Hardening probes on the live guest ----
+
+;; The shared fault continuations check a handler's reserved frames before any store: a frame outside the pool, a
+;; misaligned one, and a respawn record with one bad frame are fatal and change nothing.
+(def- frame_probes ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8)))
+  -> i64
+  (let ((p i64 $p-bad-frame) (pc i64 (field-get K3 pcid io 0)))
+    (while (<= p $p-bad-align)
+      (call-leaf guest_exec io pio m run exe $w-pf $c pc p (call-leaf uva io (offsetof Sym ku_probe_pf_zero)) 1)
+      (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) X_FATAL) (!= (call-leaf exc io 0) 14)
+              (!= (call-leaf exc io 7) (if (= p $p-bad-frame) G_KSTATE (+ $frame11 8))) (!= (load-u64 m G_KSTATE) 1)
+              (!= (load-u64 m (+ $pt-a $pt-demand)) 0) (and (= p $p-bad-align) (!= (at m (+ $frame11 8)) 0xa5)))
+        (call-leaf dump_fail io (msg "bad reserved frame") (msg "bad reserved frame refused")))
+      (set! p (+ p 1)))
+    (call-leaf guest_exec io pio m run exe $w-respawn $c pc $p-bad-respawn 0 1)
+    (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) X_FATAL) (!= (call-leaf exc io 0) 13)
+            (!= (call-leaf exc io 7) -1)
+            (!= (load-u64 m G_KSTATE) 1) (!= (at m $frame11) 0xa5) (!= (at m $frame12) 0xa5)
+            (!= (load-u64 m (+ $pt-b $pt-stack)) (bit-or $frame8 (bit-or $user-rw $pte-own))))
+      (call-leaf dump_fail io (msg "bad respawn frame") (msg "bad respawn record refused before publication")))
+    (return (call-leaf out io (msg "META hardening_frames pf_out_of_pool=refused pf_misaligned=refused"
+                            " respawn_bad_record=refused\n")
+                       0 0))))
+
+;; Reads of never written demand pages at both ends of the window return zeros although their frames were dirty.
+(def- pf_zero_probe ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                     (impl i64))
+  -> i64
+  (call-leaf guest_exec io pio m run exe $w-pf impl (field-get K3 pcid io 0) $p-pf-zero
+             (call-leaf uva io (offsetof Sym ku_probe_pf_zero)) 1)
+  (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (!= (call-leaf reg io (offsetof KvmRegs r12)) 0))
+    (call-leaf probe_fail io (msg "dirty demand pages are zero on first load")))
+  (return 0))
+
+;; A respawn reclaims the page in B's last slot and gives B a new slot generation and endpoint epoch.
+(def- respawn_probe ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                     (impl i64))
+  -> i64
+  (call-leaf guest_exec io pio m run exe $w-respawn impl (field-get K3 pcid io 0) $p-resp-high
+             (call-leaf uva io (offsetof Sym ku_probe_respawn)) 1)
+  (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (!= (call-leaf reg io (offsetof KvmRegs r12)) 2)
+          (!= (call-leaf reg io (offsetof KvmRegs r13)) 0xb0b0) (!= (call-leaf reg io (offsetof KvmRegs r14)) 0)
+          (!= (load-u64 m (+ $pt-b 4088)) 0) (!= (at m (+ G_KSTATE (+ KS_BM 1))) 7)
+          (!= (call-leaf boot_handle m) 0x200000000) (!= (load-u64 m (+ G_KSTATE (+ KS_EP_BA 208))) 8))
+    (call-leaf dump_fail io (msg "respawn probe")
+                         (msg "respawn reclaimed last PTE and re-established authorized service")))
+  (return 0))
+
+;; 1 when the bitmap is full but for byte 1, which is b1, no PTE of B is left, and none of its capabilities is live.
+(def- rolled_back ((m (slice u8)) (b1 i64)) -> i64
+  (let ((i i64 0) (ok i64 1))
+    (while (< i LEN_BM)
+      (if (!= (at m (+ (+ G_KSTATE KS_BM) i)) (if (= i 1) b1 255)) (set! ok 0))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i 4096)
+      (if (!= (load-u64 m (+ $pt-b i)) 0) (set! ok 0))
+      (set! i (+ i 8)))
+    (set! i 0)
+    (while (< i 256)
+      (if (!= (bit-and (load-u64 m (+ (+ G_KSTATE (+ KS_CAPS_B 24)) i)) 0xffff0000) 0) (set! ok 0))
+      (set! i (+ i 32)))
+    (return ok)))
+
+;; A respawn that finds only one or two free frames must fail and roll back completely.
+(def- respawn_oom ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                   (impl i64))
+  -> i64
+  (let ((p i64 $p-oom1))
+    (while (<= p $p-oom2)
+      (call-leaf guest_exec io pio m run exe $w-respawn impl (field-get K3 pcid io 0) p 0 1)
+      (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) X_FATAL) (!= (call-leaf exc io 0) 13)
+              (!= (call-leaf exc io 7) -3)
+              (!= (load-u64 m G_META_B) 1) (!= (load-u64 m (+ G_KSTATE (+ KS_EP_BA 208))) 7)
+              (!= (load-u64 m (+ G_META_B 48)) 0) (!= (load-u64 m (+ G_META_B 56)) 0)
+                (!= (load-u64 m (+ G_META_B 64)) 0))
+        (call-leaf probe_fail io (msg "respawn allocation rollback")))
+      (if (= (call-leaf rolled_back m (if (= p $p-oom1) 0xfe 0xfc)) 0)
+        (call-leaf probe_fail io (msg "respawn failure left a frame, PTE or capability")))
+      (set! p (+ p 1)))
+    (return 0)))
+
+;; Negative payloads survive wrapping endpoint and SMP counters, and a full reply ring still ends in an EOI.
+(def- ipc_probes ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                  (impl i64))
+  -> i64
+  (let ((pc i64 (field-get K3 pcid io 0)) (ch i64 (+ G_KSTATE KS_CHAN)) (w i64 $w-smp-ipi)
+        (smp i64 (call-leaf uva io (offsetof Sym ku_probe_smp))))
+    (call-leaf guest_exec io pio m run exe $w-ipc impl pc $p-ep-wrap
+                          (call-leaf uva io (offsetof Sym ku_probe_ep_wrap)) 1)
+    (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT)
+            (!= (call-leaf reg io (offsetof KvmRegs r12)) 0xc000000000000001)
+              (!= (call-leaf reg io (offsetof KvmRegs r13)) 0)
+            (!= (load-u64 m (+ G_KSTATE KS_EP_AB)) 0) (!= (load-u64 m (+ G_KSTATE KS_EP_BA)) 0))
+      (call-leaf probe_fail io (msg "endpoint wrap and negative reply")))
+    (if (!= (field-get K3 single io 0) 0) (return 0))
+    (while (<= w $w-smp-poll)
+      (call-leaf guest_exec io pio m run exe w impl pc $p-smp-wrap smp 1)
+      (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (!= (call-leaf reg io (offsetof KvmRegs r12)) -2)
+              (!= (call-leaf reg io (offsetof KvmRegs r13)) 0) (!= (load-u64 m (+ ch 256)) 0)
+                (!= (load-u64 m (+ ch 320)) 0)
+              (!= (load-u64 m (+ ch 768)) 0) (!= (load-u64 m (+ ch 832)) 0))
+        (call-leaf probe_fail io (msg "SMP wrap and negative reply")))
+      (set! w (+ w 1)))
+    (call-leaf guest_exec io pio m run exe $w-smp-ipi impl pc $p-smp-full smp 1)
+    (call-leaf on_vcpu io (field-get K3 vcpu1 io 0) KVM_GET_LAPIC $lapic (msg "KVM_GET_LAPIC"))
+    ;; Bit IPI_SMP % 32 of the in-service register for vectors 64..95 must be clear again.
+    (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (!= (call-leaf reg io (offsetof KvmRegs r13)) -2)
+            (!= (load-u64 m (+ ch 256)) 1) (!= (load-u64 m (+ ch 832)) 8)
+            (!= (bit-and (load-u32 io (+ $lapic 0x120)) 2) 0))
+      (call-leaf probe_fail io (msg "EOI after a full reply ring")))
+    (return 0)))
+
+;; A hostile Ring-0 driver submits nine malformed requests through real doorbells. The device refuses each one, and the
+;; arm's own driver then initializes it again and does real I/O.
+(def- virtio_probe ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run (slice u8 mut)) (exe (slice u8))
+                    (impl i64))
+  -> i64
+  (call-leaf guest_exec io pio m run exe $w-blk-poll impl (field-get K3 pcid io 0) $p-vio
+             (call-leaf uva io (offsetof Sym ku_probe_vio)) 1)
+  (let ((r12 i64 (call-leaf reg io (offsetof KvmRegs r12))) (r14 i64 (call-leaf reg io (offsetof KvmRegs r14)))
+        (r15 i64 (call-leaf reg io (offsetof KvmRegs r15))) (faults i64 (field-get Vio faults io $vio))
+        (n i64 (field-get Vio requests io $vio)) (total i64 (field-get Vio run_requests io $vio)))
+    (if (or (!= (call-leaf reg io (offsetof KvmRegs rax)) SYS_EXIT) (!= r12 0x1ff) (!= r15 2) (!= r14 (* 5 $blk-tag))
+            (!= faults 9) (!= n 2) (!= total 2))
+      (progn
+        (call-leaf dump io (msg "virtio probe"))
+        (call-leaf fmt io
+                       (msg "kvm_md_bench: virtio probe r12=%x r14=%x r15=%u faults=%u requests=%u run_requests=%u\n")
+                   r12 r14 r15 faults n total)
+        (call-leaf flush io 2)
+        (call-leaf probe_fail io (msg "virtio hostile driver"))))
+    (return 0)))

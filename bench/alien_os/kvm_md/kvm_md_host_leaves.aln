@@ -1,0 +1,407 @@
+;;; Typed Alien-S host of the K3 benchmark, part 2 of 6: text, command line words, port policy, ELF64 and offsets
+;;; validation. These leaves make no system calls. The k3_* policy leaves are compared with the C oracle
+;;; kvm_md_policy.h by tests/os/run_os_kvm_md_test.aln.
+
+;; Linux errno texts from 0 in the words of glibc strerror (C locale), split by | or newline; an empty one has no text.
+(const-bytes K3_ERRNO "Success|Operation not permitted|No such file or directory|No such process
+Interrupted system call|Input/output error|No such device or address|Argument list too long|Exec format error
+Bad file descriptor|No child processes|Resource temporarily unavailable|Cannot allocate memory|Permission denied
+Bad address|Block device required|Device or resource busy|File exists|Invalid cross-device link|No such device
+Not a directory|Is a directory|Invalid argument|Too many open files in system|Too many open files
+Inappropriate ioctl for device|Text file busy|File too large|No space left on device|Illegal seek|Read-only file system
+Too many links|Broken pipe
+Numerical argument out of domain|Numerical result out of range|Resource deadlock avoided|File name too long
+No locks available|Function not implemented|Directory not empty|Too many levels of symbolic links|
+No message of desired type|Identifier removed|Channel number out of range|Level 2 not synchronized|Level 3 halted
+Level 3 reset|Link number out of range|Protocol driver not attached|No CSI structure available|Level 2 halted
+Invalid exchange|Invalid request descriptor|Exchange full|No anode|Invalid request code|Invalid slot|
+Bad font file format|Device not a stream|No data available|Timer expired|Out of streams resources
+Machine is not on the network|Package not installed|Object is remote|Link has been severed|Advertise error
+Srmount error|Communication error on send|Protocol error|Multihop attempted|RFS specific error|Bad message
+Value too large for defined data type|Name not unique on network|File descriptor in bad state|Remote address changed
+Can not access a needed shared library|Accessing a corrupted shared library|.lib section in a.out corrupted
+Attempting to link in too many shared libraries|Cannot exec a shared library directly
+Invalid or incomplete multibyte or wide character|Interrupted system call should be restarted|Streams pipe error
+Too many users|Socket operation on non-socket|Destination address required|Message too long
+Protocol wrong type for socket|Protocol not available|Protocol not supported|Socket type not supported
+Operation not supported|Protocol family not supported|Address family not supported by protocol|Address already in use
+Cannot assign requested address|Network is down|Network is unreachable|Network dropped connection on reset
+Software caused connection abort|Connection reset by peer|No buffer space available
+Transport endpoint is already connected|Transport endpoint is not connected
+Cannot send after transport endpoint shutdown|Too many references: cannot splice|Connection timed out
+Connection refused|Host is down|No route to host|Operation already in progress|Operation now in progress
+Stale file handle|Structure needs cleaning|Not a XENIX named type file|No XENIX semaphores available
+Is a named type file|Remote I/O error|Disk quota exceeded|No medium found|Wrong medium type|Operation canceled
+Required key not available|Key has expired|Key has been revoked|Key was rejected by service|Owner died
+State not recoverable|Operation not possible due to RF-kill|Memory page has hardware error")
+
+;; Workload names, operations per iteration, and iteration divisors.
+(const-table K3_WL (array u64 8)
+  ((msg "cr3_pcid_ipc") (msg "pf_demand_page") (msg "fault_respawn") (msg "virtio_mmio_io") (msg "virtio_mmio_io_poll")
+   (msg "smp_tlb_shootdown") (msg "smp_ipc") (msg "smp_ipc_poll")))
+(const-table K3_OPS (array u8 8) (2 2 1 2 2 1 1 1))
+(const-table K3_DIV (array u8 8) (1 2 10 25 25 25 25 2))
+
+;; ---- Text ----
+
+;; Appends byte c to the text line of x; a full line drops the rest.
+(def- putc ((x (slice u8 mut)) (c i64)) -> i64
+  (let ((p i64 (field-get K3 pos x 0)))
+    (if (u>= p $line-n) (return 0))
+    (put! x (+ $line p) c)
+    (field-put! K3 pos x 0 (+ p 1))
+    (return 0)))
+
+;; Appends n bytes at offset o of src.
+(def- put_bytes ((x (slice u8 mut)) (src (slice u8)) (o i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (call-leaf putc x (at src (+ o i)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Appends unsigned v in base 10 or 16, padded with zeros to at least width digits.
+(def- put_num ((x (slice u8 mut)) (v i64) (base i64) (width i64)) -> i64
+  (let ((n i64 1) (div i64 1))
+    (while (or (< n width) (u>= (udiv v div) base))
+      (set! div (* div base))
+      (set! n (+ n 1)))
+    (while (> n 0)
+      (let ((d i64 (urem (udiv v div) base)))
+        (call-leaf putc x (if (< d 10) (+ 48 d) (+ 87 d))))
+      (set! div (udiv div base))
+      (set! n (- n 1)))
+    (return 0)))
+
+;; Appends glibc's strerror text of errno e.
+(def k3_put_errno ((x (slice u8 mut)) (e i64)) -> i64
+  (let ((i i64 0) (k i64 0) (from i64 -1))
+    (while (and (< i (len K3_ERRNO)) (<= k e))
+      (if (and (= k e) (< from 0)) (set! from i))
+      (if (or (= (at K3_ERRNO i) 10) (= (at K3_ERRNO i) 124)) (set! k (+ k 1)))
+      (set! i (+ i 1)))
+    ;; The last text has no terminator, every other one ends right before i.
+    (let ((n i64 (- (if (> k e) (- i 1) i) from)))
+      (if (and (>= from 0) (> n 0)) (return (call-leaf put_bytes x K3_ERRNO from n))))
+    (return -1)))
+
+;; Appends text id: a (msg ...) text, or bytes of x itself when k3_ref made the id.
+(def- put_text ((x (slice u8 mut)) (id i64)) -> i64
+  (let ((n i64 (bit-and id 4095)) (o i64 (bit-and (shr id 12) 0xfffffff)) (i i64 0))
+    (if (< id 0x10000000000) (return (call-leaf put_bytes x K3_TEXT o n)))
+    (while (< i n)
+      (call-leaf putc x (at x (+ o i)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Text id of n < 4096 bytes at offset o of the arena.
+(def- k3_ref ((o i64) (n i64)) -> i64 (return (bit-or 0x10000000000 (bit-or (shl o 12) n))))
+
+(def- put_unknown ((x (slice u8 mut)) (e i64)) -> i64
+  (call-leaf put_text x (msg "Unknown error "))
+  (return (call-leaf put_num x e 10 1)))
+
+;; Appends value v as conversion c: u unsigned, d signed, x like C's %#x, h 16 hex digits, s text id, e errno text.
+(def- put_arg ((x (slice u8 mut)) (c i64) (v i64)) -> i64
+  (cond
+    ((= c 117) (call-leaf put_num x v 10 1))
+    ((= c 100)
+     (if (< v 0) (call-leaf putc x 45))
+     (call-leaf put_num x (if (< v 0) (- 0 v) v) 10 1))
+    ((= c 120)
+     (if (!= v 0) (progn (call-leaf putc x 48) (call-leaf putc x 120)))
+     (call-leaf put_num x v 16 1))
+    ((= c 104) (call-leaf put_num x v 16 16))
+    ((= c 115) (call-leaf put_text x v))
+    (t (if (< (call-leaf k3_put_errno x v) 0) (call-leaf put_unknown x v))))
+  (return 0))
+
+;; Appends template id with its conversions replaced by a, b, c, d, e and f in order. Templates contain no other "%".
+(def- fmt ((x (slice u8 mut)) (id i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64
+  (let ((i i64 (shr id 12)) (end i64 0) (k i64 0))
+    (set! end (+ i (bit-and id 4095)))
+    (while (< i end)
+      (let ((ch i64 (at K3_TEXT i)))
+        (if (and (= ch 37) (< (+ i 1) end))
+          (progn
+            (set! i (+ i 1))
+            (call-leaf put_arg x (at K3_TEXT i)
+              (cond ((= k 0) a) ((= k 1) b) ((= k 2) c) ((= k 3) d) ((= k 4) e) (t f)))
+            (set! k (+ k 1)))
+          (call-leaf putc x ch)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; ---- Command line and port policy ----
+
+;; 1 when s starts with text id, else 0.
+(def- starts ((s (slice u8)) (id i64)) -> i64
+  (let ((i i64 0) (o i64 (shr id 12)) (n i64 (bit-and id 4095)))
+    (if (< (len s) n) (return 0))
+    (while (< i n)
+      (if (!= (at s i) (at K3_TEXT (+ o i))) (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; 1 when s is exactly text id, else 0.
+(def- is_text ((s (slice u8)) (id i64)) -> i64
+  (if (!= (bit-and id 4095) (len s)) (return 0))
+  (return (call-leaf starts s id)))
+
+;; Position of word s in the space-separated text id, or -1.
+(def- word_index ((s (slice u8)) (id i64)) -> i64
+  (let* ((i i64 (shr id 12)) (end i64 (+ i (bit-and id 4095))) (k i64 0))
+    (while (< i end)
+      (let ((b i64 i))
+        (while (and (< i end) (!= (at K3_TEXT i) 32)) (set! i (+ i 1)))
+        (if (!= (call-leaf is_text s (bit-or (shl b 12) (- i b))) 0) (return k)))
+      (set! i (+ i 1))
+      (set! k (+ k 1)))
+    (return -1)))
+
+;; 1 unless path argument s is empty or looks like an option (--kernel --kvm-dev), else 0.
+(def k3_path_ok ((s (slice u8))) -> i64
+  (if (<= (len s) 0) (return 0))
+  (return (if (and (>= (len s) 2) (= (at s 0) 45) (= (at s 1) 45)) 0 1)))
+
+;; Strict unsigned decimal s in lo..hi (0 <= lo, hi <= 2^56), or -1 on a sign, space, other junk or overflow.
+(def k3_parse_dec ((s (slice u8)) (lo i64) (hi i64)) -> i64
+  (let ((i i64 0) (v i64 0))
+    (while (< i (len s))
+      (let ((d i64 (- (at s i) 48)))
+        (if (or (< d 0) (> d 9)) (return -1))
+        (set! v (+ (* v 10) d)))
+      (if (> v hi) (return -1))
+      (set! i (+ i 1)))
+    (return (if (or (= i 0) (< v lo)) -1 v))))
+
+;; Fail-closed port policy: 0 for the only modeled access, a scalar one-byte OUT to EXIT_PORT, else 1 for another port,
+;; 2 for another direction, 3 for another width or count.
+(def k3_io_policy ((port i64) (dir i64) (size i64) (count i64)) -> i64
+  (return
+    (cond
+      ((!= port EXIT_PORT) 1)
+      ((!= dir KVM_EXIT_IO_OUT) 2)
+      ((or (!= size 1) (!= count 1)) 3)
+      (t 0))))
+
+;; 1 when the size * count payload bytes at off lie behind struct kvm_run in a mapping of map_size bytes, else 0.
+(def k3_io_payload_ok ((map_size i64) (off i64) (size i64) (count i64)) -> i64
+  (if (or (< map_size $run-size) (= size 0) (= count 0) (u< off $run-size) (u> off map_size)) (return 0))
+  (return (if (u<= (* (bit-and size 255) (bit-and count 0xffffffff)) (- map_size off)) 1 0)))
+
+;; Unsigned 64-bit FNV-1a of buf, continued from h; the digest matches kvm_md_build.aln.
+(def k3_fnv ((buf (slice u8)) (h i64)) -> i64
+  (let ((i i64 0) (x i64 h))
+    (while (< i (len buf))
+      (set! x (* (bit-xor x (at buf i)) $fnv-prime))
+      (set! i (+ i 1)))
+    (return x)))
+
+;; ---- ELF64 validation: every leaf returns 0 or the text id of the first violated rule ----
+
+;; 1 when [start, start + n) lies in [lo, hi), checked without computing start + n, else 0.
+(def- extent ((start i64) (n i64) (lo i64) (hi i64)) -> i64
+  (return (if (and (u>= start lo) (u<= start hi) (u<= n (- hi start))) 1 0)))
+
+(def- page_up ((v i64)) -> i64 (return (bit-and (+ v 4095) -4096)))
+
+;; Checks the ELF identification, version, machine, flags and header sizes of buf.
+(def- ehdr_ident_ok ((buf (slice u8))) -> i64
+  (return
+    (if (and (= (bit-and (field-get Ehdr ident buf 0) 0xffffffffffffff) $elf-ident) (= (field-get Ehdr version buf 0) 1)
+             (= (field-get Ehdr machine buf 0) EM_X86_64) (= (field-get Ehdr flags buf 0) 0)
+             (= (field-get Ehdr ehsize buf 0) (sizeof Ehdr)) (= (field-get Ehdr phentsize buf 0) (sizeof Phdr)))
+      1 0)))
+
+;; 1 when the ELF header at the start of buf is valid, with program headers inside the first header_bytes bytes, else 0.
+(def- elf_header_ok ((buf (slice u8)) (header_bytes i64) (allow_dyn i64)) -> i64
+  (let ((type i64 (field-get Ehdr type buf 0)) (phoff i64 (field-get Ehdr phoff buf 0))
+        (phnum i64 (field-get Ehdr phnum buf 0)))
+    (if (or (= (call-leaf ehdr_ident_ok buf) 0) (= phnum 0) (!= (bit-and phoff 7) 0)) (return 0))
+    (if (and (!= type ET_EXEC) (or (= allow_dyn 0) (!= type ET_DYN))) (return 0))
+    (return (call-leaf extent phoff (* phnum (sizeof Phdr)) (sizeof Ehdr) header_bytes))))
+
+;; 1 when the program header at o of buf is a readable PT_LOAD without W+X, page aligned and congruent, whose file bytes
+;; lie in the file and whose memory lies in [lo, hi), else 0.
+(def- elf_load_ok ((buf (slice u8)) (o i64) (file_bytes i64) (lo i64) (hi i64)) -> i64
+  (let ((flags i64 (field-get Phdr flags buf o)) (off i64 (field-get Phdr offset buf o))
+        (va i64 (field-get Phdr vaddr buf o)) (filesz i64 (field-get Phdr filesz buf o))
+        (memsz i64 (field-get Phdr memsz buf o)) (align i64 (field-get Phdr align buf o)))
+    (if (or (!= (field-get Phdr type buf o) PT_LOAD) (= (bit-and flags PF_R) 0) (!= (bit-and flags -8) 0)) (return 0))
+    (if (or (= (bit-and flags $pf-wx) $pf-wx) (u< align 4096) (!= (bit-and align (- align 1)) 0)) (return 0))
+    (if (or (!= (bit-and (bit-xor va off) 4095) 0) (u> filesz memsz)) (return 0))
+    (if (= (call-leaf extent off filesz 0 file_bytes) 0) (return 0))
+    (return (call-leaf extent va memsz lo hi))))
+
+;; Accepts the exact packed Alien-S image in the headers hdr: one RX load of the whole file from offset 0 and one empty
+;; RW load behind it, for a file of size bytes. Returns 1 or 0.
+(def- aos_headers_ok ((hdr (slice u8)) (size i64)) -> i64
+  (let* ((p i64 (sizeof Ehdr)) (q i64 (+ p (sizeof Phdr))) (end i64 (+ q (sizeof Phdr))) (hi i64 G_IMG_HI)
+         (n i64 (field-get Phdr filesz hdr p)) (padded i64 (call-leaf page_up n)))
+    (if (or (= (call-leaf elf_header_ok hdr size 0) 0) (!= (field-get Ehdr phnum hdr 0) 2)
+            (!= (field-get Ehdr phoff hdr 0) (sizeof Ehdr)))
+      (return 0))
+    (if (or (= (call-leaf elf_load_ok hdr p size G_IMG_LO hi) 0) (= (call-leaf elf_load_ok hdr q size G_IMG_LO hi) 0))
+      (return 0))
+    (if (or (!= (field-get Phdr flags hdr p) $pf-rx) (!= (field-get Phdr align hdr p) 4096)
+            (!= (field-get Phdr offset hdr p) 0) (!= (field-get Phdr vaddr hdr p) G_IMG_LO)
+            (!= (field-get Phdr paddr hdr p) G_IMG_LO) (!= (field-get Phdr memsz hdr p) n) (u<= n end))
+      (return 0))
+    (if (= (call-leaf extent (field-get Ehdr entry hdr 0) 1 (+ G_IMG_LO end) (+ G_IMG_LO n)) 0) (return 0))
+    (if (or (!= (field-get Phdr flags hdr q) $pf-rw) (!= (field-get Phdr align hdr q) 4096)
+            (!= (field-get Phdr filesz hdr q) 0) (!= (field-get Phdr memsz hdr q) 0)
+            (!= (field-get Phdr offset hdr q) padded) (!= (field-get Phdr vaddr hdr q) (+ G_IMG_LO padded)))
+      (return 0))
+    (return (if (and (= (field-get Phdr paddr hdr q) (+ G_IMG_LO padded)) (= size padded)) 1 0))))
+
+;; Checks the program header at offset o of buf. Returns -1 for an acceptable header other than PT_LOAD.
+(def- elf_phdr ((buf (slice u8)) (o i64)) -> i64
+  (let* ((type i64 (field-get Phdr type buf o)) (flags i64 (field-get Phdr flags buf o))
+         (off i64 (field-get Phdr offset buf o)) (addr i64 (field-get Phdr paddr buf o))
+         (filesz i64 (field-get Phdr filesz buf o)) (memsz i64 (field-get Phdr memsz buf o))
+         (align i64 (field-get Phdr align buf o)))
+    (return
+      (cond
+        ((or (u> off (len buf)) (u> filesz (- (len buf) off))) (msg "ELF64 phdr file span out of bounds"))
+        ((or (= type PT_INTERP) (= type PT_DYNAMIC) (= type PT_TLS) (= type PT_SHLIB))
+         (msg "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS segment"))
+        ((!= type PT_LOAD) -1)
+        ((u> filesz memsz) (msg "PT_LOAD filesz > memsz"))
+        ((!= (bit-and flags -8) 0) (msg "PT_LOAD has unsupported p_flags bits"))
+        ((= (bit-and flags $pf-wx) $pf-wx) (msg "W+X PT_LOAD segment"))
+        ((= (bit-and flags PF_R) 0) (msg "PT_LOAD without PF_R"))
+        ((or (u< align 4096) (!= (bit-and align (- align 1)) 0))
+         (msg "PT_LOAD p_align is not a power of two >= 4096"))
+        ((!= align 4096) (msg "PT_LOAD p_align is not the 4 KiB guest page size"))
+        ((!= (bit-and (bit-xor off (field-get Phdr vaddr buf o)) (- align 1)) 0)
+         (msg "PT_LOAD p_offset not congruent to p_vaddr modulo p_align"))
+        ((!= (field-get Phdr vaddr buf o) addr) (msg "PT_LOAD not identity-linked (p_vaddr != p_paddr)"))
+        ((u< addr 4096) (msg "PT_LOAD below page 0x1000"))
+        ((or (u>= addr G_MEM_SIZE) (u> memsz (- G_MEM_SIZE addr))) (msg "PT_LOAD out of guest RAM"))
+        ((u< addr G_IMG_LO) (msg "PT_LOAD overlaps reserved low control/kernel pages"))
+        ((u> (+ addr memsz) G_IMG_HI) (msg "PT_LOAD overlaps reserved high/pool region"))
+        (t 0)))))
+
+;; 1 when the byte ranges [lo, hi) and span s overlap, or one of them is empty and lies inside the other, else 0.
+(def- span_overlap ((spans (slice u8)) (s i64) (lo i64) (hi i64)) -> i64
+  (let ((plo i64 (field-get Span lo spans s)) (phi i64 (field-get Span hi spans s)))
+    (return
+      (if (or (and (u< lo phi) (u< plo hi)) (and (= hi lo) (u<= plo lo) (u< lo phi))
+              (and (= phi plo) (u<= lo plo) (u< plo hi)))
+        1 0))))
+
+;; Records the PT_LOAD at offset o of buf as span n after checking it against the spans before it.
+(def- elf_span ((spans (slice u8 mut)) (n i64) (buf (slice u8)) (o i64)) -> i64
+  (let* ((lo i64 (field-get Phdr paddr buf o)) (hi i64 (+ lo (field-get Phdr memsz buf o)))
+         (flags i64 (field-get Phdr flags buf o)) (pg_lo i64 (bit-and lo -4096))
+         (pg_hi i64 (if (= hi lo) (+ pg_lo 4096) (call-leaf page_up hi)))
+         (new i64 (* n (sizeof Span))) (s i64 0))
+    (while (< s new)
+      (if (!= (call-leaf span_overlap spans s lo hi) 0) (return (msg "overlapping PT_LOAD segments")))
+      (if (and (u< pg_lo (field-get Span pg_hi spans s)) (u< (field-get Span pg_lo spans s) pg_hi)
+               (!= (bit-and (bit-xor flags (field-get Span flags spans s)) $pf-wx) 0))
+        (return (msg "PT_LOAD segments with conflicting W/X share a 4 KiB page")))
+      (set! s (+ s (sizeof Span))))
+    (field-put! Span lo spans new lo)
+    (field-put! Span hi spans new hi)
+    (field-put! Span file_hi spans new (+ lo (field-get Phdr filesz buf o)))
+    (field-put! Span pg_lo spans new pg_lo)
+    (field-put! Span pg_hi spans new pg_hi)
+    (field-put! Span off spans new (field-get Phdr offset buf o))
+    (field-put! Span flags spans new flags)
+    (return (if (or (= flags $pf-rx) (= flags $pf-rw)) 0 (msg "PT_LOAD has unexpected permission combination")))))
+
+;; Checks the two spans against the packed K3 layout: RX from file offset 0 at G_IMG_LO, then an empty RW page.
+(def- k3_segments ((spans (slice u8)) (size i64)) -> i64
+  (let* ((x i64 (if (= (field-get Span flags spans 0) $pf-rx) 0 (sizeof Span))) (w i64 (- (sizeof Span) x))
+         (lo i64 (field-get Span lo spans x)) (rw i64 (field-get Span lo spans w))
+         (n i64 (- (field-get Span file_hi spans x) lo)) (padded i64 (call-leaf page_up n)))
+    (return
+      (if (or (!= (field-get Span off spans x) 0) (!= lo G_IMG_LO)
+              (!= (field-get Span file_hi spans x) (field-get Span hi spans x))
+              (u<= n (+ (sizeof Ehdr) (* 2 (sizeof Phdr)))) (!= (field-get Span file_hi spans w) rw)
+              (!= (field-get Span hi spans w) rw) (!= (field-get Span off spans w) padded)
+              (!= rw (+ G_IMG_LO padded)) (!= size padded))
+        (msg "invalid K3 RX/RW PT_LOAD segment layout") 0))))
+
+;; Validates a complete Alien-S kernel file in buf and records its PT_LOADs in spans.
+(def- elf_validate ((buf (slice u8)) (spans (slice u8 mut))) -> i64
+  (if (or (< (len buf) (sizeof Ehdr)) (> (len buf) (- G_AOS_HI G_AOS)))
+    (return (msg "kernel image is empty or outside plausible ELF64 size")))
+  (if (or (= (call-leaf ehdr_ident_ok buf) 0) (!= (field-get Ehdr type buf 0) ET_EXEC))
+    (return (msg "invalid ELF64 header (expected ELF64 LSB x86-64 ET_EXEC)")))
+  (let ((phnum i64 (field-get Ehdr phnum buf 0)) (phoff i64 (field-get Ehdr phoff buf 0))
+        (entry i64 (field-get Ehdr entry buf 0)) (i i64 0) (n i64 0) (rx i64 0) (covered i64 0))
+    (if (or (= phnum 0) (> phnum 64)) (return (msg "bad ELF64 program header count")))
+    (if (or (!= (bit-and phoff 7) 0) (= (call-leaf extent phoff (* phnum (sizeof Phdr)) (sizeof Ehdr) (len buf)) 0))
+      (return (msg "ELF64 program header table out of bounds")))
+    (while (< i phnum)
+      (let* ((o i64 (+ phoff (* i (sizeof Phdr)))) (rc i64 (call-leaf elf_phdr buf o)))
+        (if (> rc 0) (return rc))
+        (if (= rc 0)
+          (let ((sc i64 (call-leaf elf_span spans n buf o)))
+            (if (!= sc 0) (return sc))
+            (if (= (field-get Phdr flags buf o) $pf-rx)
+              (progn
+                (set! rx (+ rx 1))
+                (if (and (u>= entry (field-get Phdr paddr buf o))
+                         (u< entry (+ (field-get Phdr paddr buf o) (field-get Phdr filesz buf o))))
+                  (set! covered 1))))
+            (set! n (+ n 1)))))
+      (set! i (+ i 1)))
+    (if (= covered 0) (return (msg "entry point not covered by file-backed executable PT_LOAD")))
+    (if (u< entry (+ G_IMG_LO (+ (sizeof Ehdr) (* 2 (sizeof Phdr))))) (return (msg "entry point inside ELF header")))
+    (if (or (!= phnum 2) (!= phoff (sizeof Ehdr)) (!= rx 1) (!= n 2))
+      (return (msg "invalid K3 RX/RW PT_LOAD segment layout")))
+    (return (call-leaf k3_segments spans (len buf)))))
+
+;; ---- Handler offsets and layout metadata ----
+
+;; First position of byte c in s from p on, or the length of s.
+(def- find_byte ((s (slice u8)) (p i64) (c i64)) -> i64
+  (let ((i i64 p))
+    (while (and (< i (len s)) (!= (at s i) c)) (set! i (+ i 1)))
+    (return i)))
+
+(def- handler_index ((s (slice u8))) -> i64
+  (return (call-leaf word_index s
+    (msg "sys_ep_send sys_ep_recv pf_demand sys_unmap dom_respawn sys_blk sys_blk_init sys_tlb_shootdown "
+         "ipi_tlb_ack sys_smp_call ipi_smp_serve smp_poll_serve kmd_probe_u32"))))
+
+;; Reads the n bytes of "name offset" lines in the scratch area and stores each handler's address, base plus its
+;; offset. Offsets must be strictly increasing between entry and size, all 13 handlers must occur exactly once, and the
+;; last line must be "end". Returns its offset (the trap entry), or -1.
+(def- offsets_parse ((io (slice u8 mut)) (n i64) (entry i64) (size i64) (base i64)) -> i64
+  (slice-sub buf io $scratch n)
+  (if (u>= entry size) (return -1))
+  (let ((pos i64 0) (prev i64 entry) (found i64 0))
+    (while (< pos (len buf))
+      (let ((nl i64 (call-leaf find_byte buf pos 10)))
+        (if (or (>= nl (len buf)) (= nl pos) (>= (- nl pos) 191)) (return -1))
+        (slice-sub row buf pos (- nl pos))
+        (slice-sub line row 0 (call-leaf find_byte row 0 0))
+        (set! pos (+ nl 1))
+        (let ((sp i64 (call-leaf find_byte line 0 32)))
+          (if (or (= sp 0) (>= sp (len line))) (return -1))
+          (slice-sub name line 0 sp)
+          (slice-sub num line (+ sp 1) (- (len line) (+ sp 1)))
+          (let ((off i64 (call-leaf k3_parse_dec num 0 (- size 1))) (h i64 (call-leaf handler_index name)))
+            (if (<= off prev) (return -1))
+            (if (!= (call-leaf is_text name (msg "end")) 0)
+              (return (if (and (= found 8191) (= pos (len buf))) off -1)))
+            (set! prev off)
+            (if (>= h 0)
+              (progn
+                (if (!= (bit-and (shr found h) 1) 0) (return -1))
+                (put-u64! io (+ (offsetof K3 fns_aos) (shl h 3)) (+ base off))
+                (set! found (bit-or found (shl 1 h)))))))))
+    (return -1)))
+
+;; 1 when metadata record l is a K3 layout of exactly the geometry and digests in want (an AosLayout record), else 0.
+(def k3_layout_ok ((l (slice u8)) (want (slice u8))) -> i64
+  (if (or (!= (len l) (sizeof AosLayout)) (!= (field-get AosLayout magic want 0) KMD_LAYOUT_MAGIC)
+          (!= (field-get AosLayout version want 0) KMD_LAYOUT_VERSION)
+          (!= (field-get AosLayout fn_count want 0) KMD_ROUTINES_COUNT))
+    (return 0))
+  (return (if (= (slice-memcmp l 0 want 0 (sizeof AosLayout)) 0) 1 0)))

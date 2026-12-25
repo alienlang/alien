@@ -1,4 +1,4 @@
-/* AlienOS multi-domain /dev/kvm microkernel benchmark: guest layout shared by the VMM (C), the Ring-0
+/* AlienOS multi-domain /dev/kvm microkernel benchmark: guest layout shared by the VMM, the Ring-0
  * entry stubs (kvm_md_stubs.S), the bare-metal C kernel twin and, by value, the Typed Alien-S kernel
  * (kvm_md_kernels.aln). Guest physical == kernel virtual (global supervisor identity map);
  * every domain owns a private PML4/PDPT/PD/PT for its Ring-3 window at 1 GiB (4 KiB user pages).

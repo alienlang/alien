@@ -620,7 +620,11 @@
         (k1 "bench/alien_os/kvm/kvm_vmm_load.aln")
         (k1-p "bench/alien_os/kvm/kvm_policy.aln")
         (k1-b "bench/alien_os/kvm/kvm_vmm_bench.aln")
-        (k3 "bench/alien_os/kvm_md/kvm_md_bench.c")
+        (k3-abi "bench/alien_os/kvm_md/kvm_md_host_abi.aln")
+        (k3-elf "bench/alien_os/kvm_md/kvm_md_host_leaves.aln")
+        (k3-sys "bench/alien_os/kvm_md/kvm_md_host_sys.aln")
+        (k3-main "bench/alien_os/kvm_md/kvm_md_host_main.aln")
+        (k3-c "bench/alien_os/kvm_md/kvm_md_bench.c")
         (k4 "bench/alien_os/density/kvm_build.aln"))
     (list (vec boot "(if (or (u> offset file_size) (u> filesz (- file_size offset))) (return 2))")
           (vec boot "(if (= (bit-and flags 3) 3) (return 3))")
@@ -680,8 +684,172 @@
           (vec k1 "(let ((e i64 (call-leaf k1_plan_phdrs io 0x8800 src phoff n size))) (if (!= e 0) (return e)))")
           (vec k1-b (cat "(let ((e i64 (call-leaf k1_plan_live io live)) (path i64 (field-get K1 kernel io 0))) (if (!= e "
                          "0) (return (call-leaf k1_reject io ioa args 0 e)))"))
-          (vec k3 "p->p_type == PT_LOAD && (p->p_flags & PF_R) && !(p->p_flags & ~(PF_R | PF_W | PF_X))")
-          (vec k3 "if (seen[idx]) return -1;")
+          (vec k3-abi "(const PT_LOAD 1)")
+          (vec k3-abi "(const PF_R 4) (const $pf-wx 3 \"PF_W | PF_X\")")
+          (vec k3-abi (cat "(const G_IMG_LO 0x400000) (const G_IMG_HI 0x800000) (const G_AOS 0x800000) (const "
+                           "G_AOS_HI 0xc00000)"))
+          (vec k3-abi (cat "(const $k-rx 0x101 \"PTE_P | PTE_G\") (const $k-ro 0x8000000000000101 \"PTE_P | PTE_G | "
+                           "PTE_NX\")"))
+          (vec k3-elf (cat "(def- extent ((start i64) (n i64) (lo i64) (hi i64)) -> i64 (return (if (and (u>= start "
+                           "lo) (u<= start hi) (u<= n (- hi start))) 1 0)))"))
+          (vec k3-elf "(def- page_up ((v i64)) -> i64 (return (bit-and (+ v 4095) -4096)))")
+          (vec k3-elf (cat "(def- elf_load_ok ((buf (slice u8)) (o i64) (file_bytes i64) (lo i64) (hi i64)) -> i64 "
+                           "(let ((flags i64 (field-get Phdr flags buf o)) (off i64 (field-get Phdr offset buf o)) "
+                           "(va i64 (field-get Phdr vaddr buf o)) (filesz i64 (field-get Phdr filesz buf o)) (memsz "
+                           "i64 (field-get Phdr memsz buf o)) (align i64 (field-get Phdr align buf o))) (if (or (!= "
+                           "(field-get Phdr type buf o) PT_LOAD) (= (bit-and flags PF_R) 0) (!= (bit-and flags -8) "
+                           "0)) (return 0)) (if (or (= (bit-and flags $pf-wx) $pf-wx) (u< align 4096) (!= (bit-and "
+                           "align (- align 1)) 0)) (return 0)) (if (or (!= (bit-and (bit-xor va off) 4095) 0) (u> "
+                           "filesz memsz)) (return 0)) (if (= (call-leaf extent off filesz 0 file_bytes) 0) (return "
+                           "0)) (return (call-leaf extent va memsz lo hi))))"))
+          (vec k3-elf (cat "(def- elf_phdr ((buf (slice u8)) (o i64)) -> i64 (let* ((type i64 (field-get Phdr type "
+                           "buf o)) (flags i64 (field-get Phdr flags buf o)) (off i64 (field-get Phdr offset buf o)) "
+                           "(addr i64 (field-get Phdr paddr buf o)) (filesz i64 (field-get Phdr filesz buf o)) "
+                           "(memsz i64 (field-get Phdr memsz buf o)) (align i64 (field-get Phdr align buf o))) "
+                           "(return (cond ((or (u> off (len buf)) (u> filesz (- (len buf) off))) (msg \"ELF64 phdr "
+                           "file span out of bounds\")) ((or (= type PT_INTERP) (= type PT_DYNAMIC) (= type PT_TLS) "
+                           "(= type PT_SHLIB)) (msg \"unexpected PT_INTERP/PT_DYNAMIC/PT_TLS segment\")) ((!= type "
+                           "PT_LOAD) -1) ((u> filesz memsz) (msg \"PT_LOAD filesz > memsz\")) ((!= (bit-and flags "
+                           "-8) 0) (msg \"PT_LOAD has unsupported p_flags bits\")) ((= (bit-and flags $pf-wx) "
+                           "$pf-wx) (msg \"W+X PT_LOAD segment\")) ((= (bit-and flags PF_R) 0) (msg \"PT_LOAD "
+                           "without PF_R\")) ((or (u< align 4096) (!= (bit-and align (- align 1)) 0)) (msg \"PT_LOAD "
+                           "p_align is not a power of two >= 4096\")) ((!= align 4096) (msg \"PT_LOAD p_align is not "
+                           "the 4 KiB guest page size\")) ((!= (bit-and (bit-xor off (field-get Phdr vaddr buf o)) "
+                           "(- align 1)) 0) (msg \"PT_LOAD p_offset not congruent to p_vaddr modulo p_align\")) ((!= "
+                           "(field-get Phdr vaddr buf o) addr) (msg \"PT_LOAD not identity-linked (p_vaddr != "
+                           "p_paddr)\")) ((u< addr 4096) (msg \"PT_LOAD below page 0x1000\")) ((or (u>= addr "
+                           "G_MEM_SIZE) (u> memsz (- G_MEM_SIZE addr))) (msg \"PT_LOAD out of guest RAM\")) ((u< "
+                           "addr G_IMG_LO) (msg \"PT_LOAD overlaps reserved low control/kernel pages\")) ((u> (+ "
+                           "addr memsz) G_IMG_HI) (msg \"PT_LOAD overlaps reserved high/pool region\")) (t 0)))))"))
+          (vec k3-elf (cat "(def- span_overlap ((spans (slice u8)) (s i64) (lo i64) (hi i64)) -> i64 (let ((plo i64 "
+                           "(field-get Span lo spans s)) (phi i64 (field-get Span hi spans s))) (return (if (or "
+                           "(and (u< lo phi) (u< plo hi)) (and (= hi lo) (u<= plo lo) (u< lo phi)) (and (= phi plo) "
+                           "(u<= lo plo) (u< plo hi))) 1 0))))"))
+          (vec k3-elf (cat "(def- elf_span ((spans (slice u8 mut)) (n i64) (buf (slice u8)) (o i64)) -> i64 (let* "
+                           "((lo i64 (field-get Phdr paddr buf o)) (hi i64 (+ lo (field-get Phdr memsz buf o))) "
+                           "(flags i64 (field-get Phdr flags buf o)) (pg_lo i64 (bit-and lo -4096)) (pg_hi i64 (if "
+                           "(= hi lo) (+ pg_lo 4096) (call-leaf page_up hi))) (new i64 (* n (sizeof Span))) (s i64 "
+                           "0)) (while (< s new) (if (!= (call-leaf span_overlap spans s lo hi) 0) (return (msg "
+                           "\"overlapping PT_LOAD segments\"))) (if (and (u< pg_lo (field-get Span pg_hi spans s)) "
+                           "(u< (field-get Span pg_lo spans s) pg_hi) (!= (bit-and (bit-xor flags (field-get Span "
+                           "flags spans s)) $pf-wx) 0)) (return (msg \"PT_LOAD segments with conflicting W/X share "
+                           "a 4 KiB page\"))) (set! s (+ s (sizeof Span)))) (field-put! Span lo spans new lo) "
+                           "(field-put! Span hi spans new hi) (field-put! Span file_hi spans new (+ lo (field-get "
+                           "Phdr filesz buf o))) (field-put! Span pg_lo spans new pg_lo) (field-put! Span pg_hi "
+                           "spans new pg_hi) (field-put! Span off spans new (field-get Phdr offset buf o)) "
+                           "(field-put! Span flags spans new flags) (return (if (or (= flags $pf-rx) (= flags "
+                           "$pf-rw)) 0 (msg \"PT_LOAD has unexpected permission combination\")))))"))
+          (vec k3-elf (cat "(def- k3_segments ((spans (slice u8)) (size i64)) -> i64 (let* ((x i64 (if (= "
+                           "(field-get Span flags spans 0) $pf-rx) 0 (sizeof Span))) (w i64 (- (sizeof Span) x)) "
+                           "(lo i64 (field-get Span lo spans x)) (rw i64 (field-get Span lo spans w)) (n i64 (- "
+                           "(field-get Span file_hi spans x) lo)) (padded i64 (call-leaf page_up n))) (return (if "
+                           "(or (!= (field-get Span off spans x) 0) (!= lo G_IMG_LO) (!= (field-get Span file_hi "
+                           "spans x) (field-get Span hi spans x)) (u<= n (+ (sizeof Ehdr) (* 2 (sizeof Phdr)))) (!= "
+                           "(field-get Span file_hi spans w) rw) (!= (field-get Span hi spans w) rw) (!= (field-get "
+                           "Span off spans w) padded) (!= rw (+ G_IMG_LO padded)) (!= size padded)) (msg \"invalid "
+                           "K3 RX/RW PT_LOAD segment layout\") 0))))"))
+          (vec k3-elf (cat "(def- elf_validate ((buf (slice u8)) (spans (slice u8 mut))) -> i64 (if (or (< (len "
+                           "buf) (sizeof Ehdr)) (> (len buf) (- G_AOS_HI G_AOS))) (return (msg \"kernel image is "
+                           "empty or outside plausible ELF64 size\"))) (if (or (= (call-leaf ehdr_ident_ok buf) 0) "
+                           "(!= (field-get Ehdr type buf 0) ET_EXEC)) (return (msg \"invalid ELF64 header (expected "
+                           "ELF64 LSB x86-64 ET_EXEC)\"))) (let ((phnum i64 (field-get Ehdr phnum buf 0)) (phoff "
+                           "i64 (field-get Ehdr phoff buf 0)) (entry i64 (field-get Ehdr entry buf 0)) (i i64 0) (n "
+                           "i64 0) (rx i64 0) (covered i64 0)) (if (or (= phnum 0) (> phnum 64)) (return (msg \"bad "
+                           "ELF64 program header count\"))) (if (or (!= (bit-and phoff 7) 0) (= (call-leaf extent "
+                           "phoff (* phnum (sizeof Phdr)) (sizeof Ehdr) (len buf)) 0)) (return (msg \"ELF64 program "
+                           "header table out of bounds\"))) (while (< i phnum) (let* ((o i64 (+ phoff (* i (sizeof "
+                           "Phdr)))) (rc i64 (call-leaf elf_phdr buf o))) (if (> rc 0) (return rc)) (if (= rc 0) "
+                           "(let ((sc i64 (call-leaf elf_span spans n buf o))) (if (!= sc 0) (return sc)) (if (= "
+                           "(field-get Phdr flags buf o) $pf-rx) (progn (set! rx (+ rx 1)) (if (and (u>= entry "
+                           "(field-get Phdr paddr buf o)) (u< entry (+ (field-get Phdr paddr buf o) (field-get Phdr "
+                           "filesz buf o)))) (set! covered 1)))) (set! n (+ n 1))))) (set! i (+ i 1))) (if (= "
+                           "covered 0) (return (msg \"entry point not covered by file-backed executable "
+                           "PT_LOAD\"))) (if (u< entry (+ G_IMG_LO (+ (sizeof Ehdr) (* 2 (sizeof Phdr))))) (return "
+                           "(msg \"entry point inside ELF header\"))) (if (or (!= phnum 2) (!= phoff (sizeof Ehdr)) "
+                           "(!= rx 1) (!= n 2)) (return (msg \"invalid K3 RX/RW PT_LOAD segment layout\"))) (return "
+                           "(call-leaf k3_segments spans (len buf)))))"))
+          (vec k3-sys (cat "(def- exit_now ((code i64)) -> i64 (while (= 1 1) (let ((_e i64 (linux-syscall "
+                           "SYS_exit_group code))) (set! _e 0))) (return 0))"))
+          (vec k3-sys (cat "(def- quit ((x (slice u8 mut)) (code i64)) -> i64 (if (and (= (field-get K3 peer x 0) "
+                           "0) (= (linux-syscall SYS_gettid) (field-get K3 tid x 0))) (call-leaf cleanup x)) "
+                           "(return (call-leaf exit_now code)))"))
+          (vec k3-sys (cat "(def- end ((x (slice u8 mut)) (code i64)) -> i64 (call-leaf flush x 2) (return "
+                           "(call-leaf quit x code)))"))
+          (vec k3-sys (cat "(def- fail ((x (slice u8 mut)) (id i64)) -> i64 (call-leaf say2 x (msg \"kvm_md_bench: "
+                           "%s\\n\") id 0) (return (call-leaf end x 1)))"))
+          (vec k3-sys (cat "(def- bad_image ((io (slice u8 mut)) (id i64)) -> i64 (call-leaf say2 io (msg "
+                           "\"kvm_md_bench: cannot load ELF64 guest kernel: %s\\n\") id 0) (return (call-leaf end "
+                           "io 1)))"))
+          (vec k3-sys (cat "(def- claim_pages ((seen (slice u8 mut)) (va i64) (n i64)) -> i64 (let ((page i64 "
+                           "(bit-and va -4096))) (while (< page (+ va n)) (let ((idx i64 (shr (- page G_IMG_LO) "
+                           "12))) (if (!= (at seen idx) 0) (return -1)) (put! seen idx 1)) (set! page (+ page "
+                           "4096))) (return 0)))"))
+          (vec k3-sys (cat "(def- map_image ((m (slice u8 mut)) (addr i64) (n i64) (flags i64)) -> i64 (if (or (= n "
+                           "0) (= (call-leaf extent addr n G_IMG_LO G_AOS_HI) 0)) (return -1)) (let ((page i64 "
+                           "(bit-and addr -4096))) (while (< page (+ addr n)) (let ((slot i64 (+ G_KPT (shr page "
+                           "9)))) (if (!= (load-u64 m slot) 0) (return -1)) (put-u64! m slot (bit-or page flags))) "
+                           "(set! page (+ page 4096))) (return 0)))"))
+          (vec k3-sys (cat "(def- exe_segment ((m (slice u8 mut)) (exe (slice u8)) (seen (slice u8 mut)) (o i64) "
+                           "(file_bytes i64)) -> i64 (let ((va i64 (field-get Phdr vaddr exe o)) (n i64 (field-get "
+                           "Phdr memsz exe o)) (flags i64 (field-get Phdr flags exe o)) (first i64 (if (= "
+                           "(field-get Phdr offset exe o) 0) 1 0))) (if (or (= (call-leaf elf_load_ok exe o "
+                           "file_bytes G_IMG_LO G_IMG_HI) 0) (= n 0)) (return -1)) (if (and (= first 1) (!= va "
+                           "G_IMG_LO)) (return -1)) (if (!= (call-leaf claim_pages seen va n) 0) (return -1)) (if "
+                           "(= (bit-and flags 2) 0) (progn (if (!= (call-leaf map_image m va n (if (!= (bit-and "
+                           "flags 1) 0) $k-rx $k-ro)) 0) (return -1)) (slice-memcpy! m va exe (- va G_IMG_LO) "
+                           "(field-get Phdr filesz exe o)))) (return first)))"))
+          (vec k3-sys (cat "(def- guest_image ((io (slice u8 mut)) (m (slice u8 mut)) (img (slice u8)) (exe (slice "
+                           "u8))) -> i64 (slice-sub seen io $seen 1024) (slice-memset! seen 0 0 1024) (let ((st i64 "
+                           "(offsetof K3 stat)) (i i64 0) (first i64 0)) (if (!= (linux-syscall SYS_stat (call-leaf "
+                           "path_of io (msg \"/proc/self/exe\")) (call-leaf here io st)) 0) (return -1)) (let "
+                           "((size i64 (field-get FileStat size io st))) (if (or (< size 4096) (= (call-leaf "
+                           "elf_header_ok exe 4096 1) 0)) (return -1)) (while (< i (field-get Ehdr phnum exe 0)) "
+                           "(let ((o i64 (+ (field-get Ehdr phoff exe 0) (* i (sizeof Phdr))))) (if (= (field-get "
+                           "Phdr type exe o) PT_LOAD) (let ((rc i64 (call-leaf exe_segment m exe seen o size))) (if "
+                           "(< rc 0) (return -1)) (set! first (bit-or first rc))))) (set! i (+ i 1)))) (if (or (= "
+                           "first 0) (= (call-leaf entries_ok io m exe) 0)) (return -1)) (slice-memcpy! m G_AOS img "
+                           "0 (len img)) (return (call-leaf map_image m G_AOS (len img) $k-rx))))"))
+          (vec k3-sys (cat "(def- load_image ((io (slice u8 mut)) (img (slice u8 mut)) (exe (slice u8))) -> i64 (let "
+                           "((n i64 (call-leaf load_kernel io img exe)) (base i64 (field-get K3 img io 0))) "
+                           "(slice-sub elf img 0 n) (slice-sub spans io $spans 3584) (let ((id i64 (call-leaf "
+                           "elf_validate elf spans))) (if (!= id 0) (call-leaf bad_image io id)))"))
+          (vec k3-sys (cat "(def- build_vm ((io (slice u8 mut)) (ram (slice u8 mut)) (img (slice u8)) (exe (slice "
+                           "u8))) -> i64 (let ((r i64 (offsetof K3 region)) (c i64 0)) (field-put! KvmRegion size io "
+                           "r G_MEM_SIZE) (field-put! KvmRegion addr io r (field-get K3 ram io 0)) (call-leaf must "
+                           "io (call-leaf on_vm io KVM_SET_USER_MEMORY_REGION (call-leaf here io r)) (msg "
+                           "\"KVM_SET_USER_MEMORY_REGION\")) (if (!= (call-leaf on_vm io KVM_CREATE_IRQCHIP 0) 0) "
+                           "(return (call-leaf no_guest io (msg \"KVM_CREATE_IRQCHIP failed\") 0))) (call-leaf "
+                           "guest_paging ram) (call-leaf cpu_tables io ram exe 0) (call-leaf cpu_tables io ram exe "
+                           "1) (if (!= (call-leaf guest_image io ram img exe) 0) (call-leaf fail io (msg \"invalid "
+                           "or overlapping guest image segments\"))) (while (< c (- 2 (field-get K3 single io 0))) "
+                           "(if (!= (call-leaf vcpu_setup io c) 0) (return -1)) (set! c (+ c 1))) (call-leaf "
+                           "vcpu_sigmask io) (let ((khz i64 (linux-syscall SYS_ioctl (field-get K3 fd io 0) "
+                           "KVM_GET_TSC_KHZ 0))) (field-put! K3 tsc_khz io 0 (if (> khz 0) khz 0))) (return 0)))"))
+          (vec k3-main (cat "(def- phase_load ((io (slice u8 mut)) (img (slice u8 mut)) (exe (slice u8))) -> i64 "
+                            "(call-leaf load_image io img exe) (call-leaf pin io (field-get K3 cpu0 io 0)) "
+                            "(field-put! K3 sip io 0 (call-leaf must io (call-leaf map G_MEM_SIZE $map-anon -1) "
+                            "(msg \"mmap host twin\"))) (field-put! K3 sip_n io 0 G_MEM_SIZE) (call-leaf go io 1) "
+                            "(return OP_REMAP))"))
+          (vec k3-main (cat "(def- phase_build ((io (slice u8 mut)) (ram (slice u8 mut)) (img (slice u8)) (exe "
+                            "(slice u8))) -> i64 (if (= (call-leaf build_vm io ram img exe) 0) (field-put! K3 "
+                            "kvm_ok io 0 1) (call-leaf close_vm io)) (call-leaf go io 3) (return OP_REMAP))"))
+          (vec k3-main (cat "(def- go ((io (slice u8 mut)) (phase i64)) -> i64 (field-put! K3 phase io 0 phase) "
+                            "(field-put! K3 step io 0 0) (return 0))"))
+          (vec k3-main (cat "(def k3_step ((io (slice u8 mut)) (pio (slice u8)) (ram (slice u8 mut)) (sip (slice u8 "
+                            "mut)) (run (slice u8 mut)) (img (slice u8 mut)) (exe (slice u8))) -> i64 (let ((op i64 "
+                            "0)) (while (= op 0) (let ((p i64 (field-get K3 phase io 0))) (set! op (cond ((= p 21) "
+                            "(call-leaf phase_fuzz io sip)) ((= p 30) (call-leaf phase_arm io pio ram sip run exe)) "
+                            "((= p 31) (call-leaf phase_result io sip)) ((= p 32) (call-leaf phase_pass io)) ((= p "
+                            "40) (call-leaf phase_linux io)) ((= p 41) (call-leaf phase_linux_result io)) ((= p 0) "
+                            "(call-leaf phase_load io img exe)) ((= p 1) (call-leaf phase_open io)) ((= p 2) "
+                            "(call-leaf phase_build io ram img exe)) ((= p 3) (call-leaf phase_thread io)) ((= p 4) "
+                            "(call-leaf phase_threaded io)) ((= p 5) (call-leaf phase_base io sip)) ((= p 6) "
+                            "(call-leaf phase_modes io pio ram run img exe)) ((= p 7) (call-leaf phase_calibrate "
+                            "io)) ((= p 8) (call-leaf phase_live io pio ram run exe)) ((= p 10) (call-leaf "
+                            "phase_paging io pio ram sip run exe)) ((= p 11) (call-leaf phase_sparse io)) ((= p 12) "
+                            "(call-leaf phase_hardening io pio ram run exe)) ((= p 20) (call-leaf phase_fuzz_start "
+                            "io)) (t (call-leaf phase_shootdown io pio ram run exe)))))) (return op)))"))
+          (vec k3-c "switch (k3_step(BUF(io), BUF(pio), WIN(ram), WIN(sip), WIN(run0), WIN(img), WIN(exe))) {")
           (vec "bench/alien_os/kvm_md/kvm_md.h" "#define G_IMG_LO 0x400000")
           (vec "bench/alien_os/kvm_md/kvm_md.h" "#define G_IMG_HI 0x800000")
           (vec k4 "(or (<= rx-hi rw-lo) (<= rw-hi rx-lo))")
@@ -698,6 +866,10 @@
         (k1-c "bench/alien_os/kvm/kvm_os_bench.c")
         (k3 "bench/alien_os/kvm_md/kvm_md_stubs.S")
         (k3-h "bench/alien_os/kvm_md/kvm_md.h")
+        (k3-abi "bench/alien_os/kvm_md/kvm_md_host_abi.aln")
+        (k3-sys "bench/alien_os/kvm_md/kvm_md_host_sys.aln")
+        (k3-guest "bench/alien_os/kvm_md/kvm_md_host_guest.aln")
+        (k3-main "bench/alien_os/kvm_md/kvm_md_host_main.aln")
         (k4 "bench/alien_os/density/kvm_guest.S")
         (k4-c "bench/alien_os/density/kvm_guest.c")
         (k4-g "bench/alien_os/density/kvm_guest_main.aln")
@@ -712,7 +884,72 @@
           (vec k3-h "#define U_CODE 0x40000000")
           (vec k3-h "#define USER_RFLAGS_SYSRET 0xed7")
           (vec k3-h "#define SFMASK 0x57700")
-          (vec "bench/alien_os/kvm_md/kvm_md_bench.c" "set_msr(g->vcpu[c], 0xc0000084, SFMASK)")
+          (vec k3-abi "(const KMD_MSR_FMASK 0xc0000084)")
+          (vec k3-abi "(const SFMASK 0x57700)")
+          (vec k3-sys (cat "(def- msr_entry ((io (slice u8 mut)) (i i64) (at_msr i64) (v i64)) -> i64 (let ((o i64 "
+                           "(+ (+ (offsetof K3 msrs) (offsetof KvmMsrs at0)) (shl i 4)))) (put-u64! io o at_msr) "
+                           "(put-u64! io (+ o 8) v) (return 0)))"))
+          (vec k3-sys (cat "(def- set_msr ((io (slice u8 mut)) (fd i64) (at_msr i64) (v i64)) -> i64 (field-put! "
+                           "KvmMsrs count io (offsetof K3 msrs) 1) (call-leaf msr_entry io 0 at_msr v) (let ((r i64 "
+                           "(linux-syscall SYS_ioctl fd KVM_SET_MSRS (call-leaf here io (offsetof K3 msrs))))) (if "
+                           "(!= r 1) (call-leaf die io (msg \"KVM_SET_MSRS\") (call-leaf err r))) (return 0)))"))
+          (vec k3-sys (cat "(def- vcpu_setup ((io (slice u8 mut)) (c i64)) -> i64 (let ((fd i64 (call-leaf on_vm io "
+                           "KVM_CREATE_VCPU c)) (x i64 $lapic)) (if (< fd 0) (progn (field-put! K3 reason io 0 (msg "
+                           "\"KVM_CREATE_VCPU failed\")) (return -1))) (if (= c 0) (field-put! K3 fd io 0 fd) "
+                           "(field-put! K3 vcpu1 io 0 fd)) (call-leaf map_run io c fd) (call-leaf on_vcpu io fd "
+                           "KVM_SET_CPUID2 $cpuid (msg \"KVM_SET_CPUID2\")) (call-leaf vcpu_sregs io c 0)"))
+          (vec k3-sys (cat "(call-leaf on_vcpu io fd KVM_SET_XCRS x (msg \"KVM_SET_XCRS\")) (call-leaf set_msr io fd "
+                           "KMD_MSR_STAR $star) (call-leaf set_msr io fd KMD_MSR_LSTAR (call-leaf stub io (if (= c "
+                           "0) (offsetof Sym kmd_sc0) (offsetof Sym kmd_sc1)))) (call-leaf set_msr io fd "
+                           "KMD_MSR_CSTAR (call-leaf stub io (offsetof Sym kmd_compat_reject))) (call-leaf set_msr "
+                           "io fd KMD_MSR_FMASK SFMASK) (call-leaf set_msr io fd KMD_MSR_SYSENTER_CS 0) (call-leaf "
+                           "set_msr io fd KMD_MSR_SYSENTER_ESP 0) (call-leaf set_msr io fd KMD_MSR_SYSENTER_EIP 0)"))
+          (vec k3-sys (cat "(def- attest_vcpu ((io (slice u8 mut)) (c i64) (pcid i64)) -> i64 (let ((s i64 (offsetof "
+                           "K3 sregs)) (m i64 (offsetof K3 msrs)) (fd i64 (call-leaf vcpu_fd io c)) (i i64 0)) "
+                           "(slice-memset! io s 0 (sizeof KvmSregs)) (call-leaf on_vcpu io fd KVM_GET_SREGS s (msg "
+                           "\"KVM_GET_SREGS\")) (if (or (= (call-leaf paging_ok io pcid) 0) (!= (field-get KvmSregs "
+                           "idt_base io s) (if (= c 0) G_IDT0 G_IDT1)) (!= (load-u16 io (+ s (offsetof KvmSregs "
+                           "idt_limit))) 4095) (!= (field-get KvmSegment selector io (+ s (offsetof KvmSregs cs))) "
+                           "0x08) (!= (field-get KvmSegment selector io (+ s (offsetof KvmSregs ss))) 0x10)) "
+                           "(call-leaf fail io (msg \"vCPU SREGS attestation mismatch\"))) (field-put! KvmMsrs count "
+                           "io m 7) (while (< i 7) (call-leaf msr_entry io i (if (< i 4) (+ KMD_MSR_STAR i) (+ (- "
+                           "KMD_MSR_SYSENTER_CS 4) i)) -1) (set! i (+ i 1))) (if (!= (linux-syscall SYS_ioctl fd "
+                           "KVM_GET_MSRS (call-leaf here io m)) 7) (call-leaf fail io (msg \"KVM_GET_MSRS returned "
+                           "incomplete SYSCALL/SYSENTER MSR set\"))) (if (or (!= (field-get KvmMsrs val0 io m) "
+                           "$star) (!= (field-get KvmMsrs val1 io m) (call-leaf stub io (if (= c 0) (offsetof Sym "
+                           "kmd_sc0) (offsetof Sym kmd_sc1)))) (!= (field-get KvmMsrs val2 io m) (call-leaf stub io "
+                           "(offsetof Sym kmd_compat_reject))) (!= (field-get KvmMsrs val3 io m) SFMASK) (!= "
+                           "(field-get KvmMsrs val4 io m) 0) (!= (field-get KvmMsrs val5 io m) 0) (!= (field-get "
+                           "KvmMsrs val6 io m) 0)) (call-leaf fail io (msg \"vCPU SYSCALL/SYSENTER MSR attestation "
+                           "mismatch\"))) (return 0)))"))
+          (vec k3-guest (cat "(def- preflight ((io (slice u8 mut)) (m (slice u8 mut)) (run (slice u8 mut)) (exe "
+                             "(slice u8))) -> i64 (let ((s i64 (offsetof K3 sregs)) (c i64 0) (want i64 (if (!= "
+                             "(field-get K3 umip io 0) 0) 7 3))) (call-leaf vcpu_sregs io 0 0) (slice-memset! m "
+                             "G_IDT0 0 512) (slice-memset! m G_IDT1 0 512) (call-leaf on_vcpu io (field-get K3 fd io "
+                             "0) KVM_GET_SREGS s (msg \"KVM_GET_SREGS\")) (field-put! KvmSregs idt_base io s 0) "
+                             "(put-u16! io (+ s (offsetof KvmSregs idt_limit)) 0) (call-leaf on_vcpu io (field-get "
+                             "K3 fd io 0) KVM_SET_SREGS s (msg \"KVM_SET_SREGS\")) (call-leaf arm io 30) (call-leaf "
+                             "vcpu_start io (call-leaf stub io (offsetof Sym kmd_witness_preflight)) 0 0) (call-leaf "
+                             "run_main io m run) (call-leaf arm io 0) (let ((e i64 (load-u64 m (+ G_PCPU0 "
+                             "PC_PREFLIGHT_ERR))) (feats i64 (load-u64 m (+ G_PCPU0 PC_CR4_FEATS))) (vecs i64 "
+                             "(load-u64 m (+ G_PCPU0 PC_IDT_VECS))) (rax i64 (call-leaf reg io (offsetof KvmRegs "
+                             "rax)))) (if (or (!= rax SYS_EXIT) (!= e 0) (!= vecs 32) (!= feats want)) (progn "
+                             "(call-leaf fmt io (msg \"kvm_md_bench: witness preflight failed rax=%x err=%u idt=%u "
+                             "feats=%x want=%x\\n\") rax e vecs feats want 0) (call-leaf flush io 2) (call-leaf "
+                             "probe_fail io (msg \"guest CPUID/CR4/IDT preflight\")))) (field-put! K3 idt_vectors io "
+                             "0 vecs)) (while (< c 2) (call-leaf audit_gates io m exe c (msg \"preflight IDT "
+                             "exception vector mismatch\") (msg \"preflight IDT stub missing cld; clac prologue\")) "
+                             "(set! c (+ c 1))) (return (call-leaf attest_vcpu io 0 0))))"))
+          (vec k3-guest (cat "(def- witness_probes ((io (slice u8 mut)) (pio (slice u8)) (m (slice u8 mut)) (run "
+                             "(slice u8 mut)) (exe (slice u8))) -> i64 (call-leaf preflight io m run exe) (call-leaf "
+                             "flag_case io pio m run exe (offsetof Sym ku_probe_flag_syscall))"))
+          (vec k3-main (cat "(def- phase_live ((io (slice u8 mut)) (pio (slice u8)) (ram (slice u8 mut)) (run (slice "
+                            "u8 mut)) (exe (slice u8))) -> i64 (call-leaf witness_probes io pio ram run exe) "
+                            "(call-leaf put_witness io (msg \"META hardening_witness\"))"))
+          (vec k3-main (cat "(if (or (= mode $m-probe) (= mode $m-witness)) (progn (call-leaf witness_probes io pio "
+                            "ram run exe)"))
+          (vec k3-sys (cat "(def- die ((x (slice u8 mut)) (id i64) (e i64)) -> i64 (call-leaf say2 x (msg "
+                           "\"kvm_md_bench: %s: %e\\n\") id e) (return (call-leaf end x 1)))"))
           (vec k4 "mov %rsi, %rax shr $12, %rax mov $K4_USER_BASE_PFN, %ecx cmp %rcx, %rax jne k4_unexpected_trap")
           (vec k4 "mov %rdx, %rax shr $12, %rax mov $K4_USER_STACK_PFN, %ecx cmp %rcx, %rax jne k4_unexpected_trap")
           (vec k4 "mov $2, %r11d")
@@ -1291,7 +1528,7 @@
 ;; Require all pins; accept reflowed fixtures and reject absent or weakened guards.
 (def- anchor-self-test () -> bool
   (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
-    (and (fx= (len as) 390)
+    (and (fx= (len as) 427)
          (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as))
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln"
@@ -1401,6 +1638,132 @@
            "k4_user_page, k4_user_syscall, k4_unexpected_trap" "k4_user_page, k4_unexpected_trap, k4_user_syscall")
          (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_guest_abi.aln"
            "(syscall u64) (unexpected u64)" "(unexpected u64) (syscall u64)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"
+           "(= (bit-and flags $pf-wx) $pf-wx) (u< align 4096)"
+           "(u< align 4096)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"
+           "(memsz i64 (field-get Phdr memsz buf o)) (align i64 (field-get Phdr align buf o))) (if"
+           "(memsz i64 (field-get Phdr filesz buf o)) (align i64 (field-get Phdr align buf o))) (if")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"
+           "(return (call-leaf extent va memsz lo hi))"
+           "(return 1)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"
+           "(call-leaf span_overlap spans s lo hi)"
+           "(call-leaf span_overlap_x spans s lo hi)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"
+           "(!= (bit-and (bit-xor flags (field-get Span flags spans s)) $pf-wx) 0)"
+           "(= flags -1)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"
+           "(hi i64 (+ lo (field-get Phdr memsz buf o)))"
+           "(hi i64 (+ lo (field-get Phdr filesz buf o)))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"
+           "(if (!= sc 0) (return sc))"
+           "(if (= sc -1) (return sc))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"
+           "(if (> rc 0) (return rc))"
+           "(if (> rc 0) (set! rc -1))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_abi.aln"
+           "(const $pf-wx 3"
+           "(const $pf-wx 2")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_abi.aln"
+           "(const SFMASK 0x57700)"
+           "(const SFMASK 0x17700)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(if (!= (at seen idx) 0) (return -1))"
+           "(if (= (at seen idx) 2) (return -1))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(if (!= (call-leaf claim_pages seen va n) 0) (return -1))"
+           "(call-leaf claim_pages seen va n)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(if (= (bit-and flags 2) 0)"
+           "(if (= flags flags)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(if (< rc 0) (return -1))"
+           "(if (< rc -1) (return -1))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(if (!= (load-u64 m slot) 0) (return -1))"
+           "(if (= slot 0) (return -1))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(if (!= id 0) (call-leaf bad_image io id))"
+           "(if (= id -1) (call-leaf bad_image io id))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(call-leaf fail io (msg \"invalid or overlapping guest image segments\"))"
+           "(return 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(return (call-leaf quit x code))"
+           "(return 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(return (call-leaf exit_now code))"
+           "(return code)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(return (call-leaf end x 1))"
+           "(return (call-leaf end x 0))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(linux-syscall SYS_exit_group code)"
+           "(linux-syscall SYS_getpid code)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(if (!= r 1) (call-leaf die io (msg \"KVM_SET_MSRS\") (call-leaf err r)))"
+           "(if (< r 0) (return 0))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(call-leaf set_msr io fd KMD_MSR_FMASK SFMASK)"
+           "(call-leaf set_msr io fd KMD_MSR_FMASK 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(!= (field-get KvmMsrs val3 io m) SFMASK)"
+           "(= 0 1)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_main.aln"
+           "(call-leaf load_image io img exe)"
+           "(return 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_main.aln"
+           "(if (= (call-leaf build_vm io ram img exe) 0)"
+           "(if (>= (call-leaf build_vm io ram img exe) -1)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_leaves.aln"
+           "((!= align 4096) (msg"
+           "((= align 1) (msg")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(exe (slice u8))) -> i64 (let ((n i64 (call-leaf load_kernel io img exe))"
+           "(exe (slice u8))) -> i64 (return 0) (let ((n i64 (call-leaf load_kernel io img exe))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(exe (slice u8))) -> i64 (let ((r i64 (offsetof K3 region)) (c i64 0))"
+           "(exe (slice u8))) -> i64 (return 0) (let ((r i64 (offsetof K3 region)) (c i64 0))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(if (!= (call-leaf vcpu_setup io c) 0) (return -1))"
+           "(call-leaf vcpu_setup io c)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(put-u64! io o at_msr)"
+           "(put-u64! io o KMD_MSR_STAR)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(put-u64! io (+ o 8) v)"
+           "(put-u64! io (+ o 8) 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(c i64)) -> i64 (let ((fd i64 (call-leaf on_vm io KVM_CREATE_VCPU c))"
+           "(c i64)) -> i64 (return 0) (let ((fd i64 (call-leaf on_vm io KVM_CREATE_VCPU c))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_sys.aln"
+           "(pcid i64)) -> i64 (let ((s i64 (offsetof K3 sregs)) (m i64 (offsetof K3 msrs))"
+           "(pcid i64)) -> i64 (return 0) (let ((s i64 (offsetof K3 sregs)) (m i64 (offsetof K3 msrs))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_guest.aln"
+           "(return (call-leaf attest_vcpu io 0 0))"
+           "(return 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_guest.aln"
+           "(call-leaf preflight io m run exe)"
+           "(return 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_main.aln"
+           "-> i64 (call-leaf witness_probes io pio ram run exe)"
+           "-> i64")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_main.aln"
+           "(progn (call-leaf witness_probes io pio ram run exe)"
+           "(progn")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_main.aln"
+           "(call-leaf phase_load io img exe)"
+           "(call-leaf go io 1)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_main.aln"
+           "(call-leaf phase_build io ram img exe)"
+           "(call-leaf go io 3)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_host_main.aln"
+           "(field-put! K3 phase io 0 phase)"
+           "(field-put! K3 phase io 0 7)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm_md/kvm_md_bench.c"
+           "WIN(img), WIN(exe))"
+           "WIN(exe), WIN(exe))")
          (rejects-anchor-mutation-p as texts "lib/os/ref_ipc.aln"
            "(frame-quota-err st dom 1)" "\"\"")
          (rejects-anchor-mutation-p as texts "lib/os/ref_ipc.aln"
