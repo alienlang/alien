@@ -2538,7 +2538,11 @@
                   (run-marker-check repo-dir "m68_hstu_aliens_test"
                     (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/cpu/m68_hstu_aliens_test.aln" "--run" "main")
                     nil "M68_HSTU_ALIENS_OK" (tally-init)) (tally-init)))
-            (t1 (if (or all-p (equal section "m0")) (run-m0 repo-dir alien tmp-dir t0) t0))
+            (t70 (if (or all-p (equal section "m70"))
+                   (run-marker-check repo-dir "m70_pr1_istft_aliens_test"
+                     (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/cpu/m70_pr1_istft_aliens_test.aln" "--run" "main")
+                     nil "M70_PR1_ISTFT_ALIENS_OK" t0) t0))
+            (t1 (if (or all-p (equal section "m0")) (run-m0 repo-dir alien tmp-dir t70) t70))
             (t2 (if (or all-p (equal section "m1a")) (run-m1a repo-dir alien tmp-dir t1) t1))
             (t3 (if (or all-p (equal section "m1b")) (run-m1b repo-dir alien tmp-dir t2) t2))
             (t4 (if (or all-p (equal section "m2a")) (run-m2a repo-dir alien tmp-dir t3) t3))
@@ -2754,13 +2758,13 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|cpu|cpu_fuzz|serve|train|pure_gpu|m68|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|vlm_sm90a|multigpu]")
+  "usage: tests/ml/run_ml_tests.aln [all|cpu|cpu_fuzz|serve|train|pure_gpu|m68|m70|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|vlm_sm90a|multigpu]")
 
 ;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8; full runs m0..m4 + m8 + serve + train + pure_gpu).
 (def- cpu-ml-sections ((fast bool)) -> (list str)
   (if fast
-    (list "m0" "m1a" "m1b" "m2b" "m3a" "m3b" "m4" "serve" "train" "pure_gpu" "m68")
-    (list "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m8" "serve" "train" "pure_gpu" "m68")))
+    (list "m0" "m1a" "m1b" "m2b" "m3a" "m3b" "m4" "serve" "train" "pure_gpu" "m68" "m70")
+    (list "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m8" "serve" "train" "pure_gpu" "m68" "m70")))
 
 ;; Parse leading --fast, --full, --jobs N / -j N flags, returning #(jobs fast-mode rest err).
 ;; jobs=0 means unspecified; fast-mode is 'fast, 'full, or 'default.
@@ -2785,7 +2789,7 @@
          (fmode (at fl 1))
          (rest0 (at fl 2))
          (ferr (at fl 3))
-         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m68" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "vlm_sm90a" "multigpu")))
+         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m68" "m70" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "vlm_sm90a" "multigpu")))
     (cond
       ((not (equal ferr "")) (vec 'err "" "" jobs fmode))
       ((null rest0) (vec 'run "all" "" jobs fmode))
@@ -2892,6 +2896,7 @@
          (print "  train            Run AlienTrain-GPU host whitebox, Pure-Alien control-plane, and ext/ml pinned async DMA tests")
          (print "  m0..m12          Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
          (print "  m68              Portable Flash-HSTU Typed Alien-S numerical and C-ABI regressions")
+         (print "  m70              CPU_ISTFT_F64 window energy, seam and extended-range Typed Alien-S kernels")
          (print "  m8_llama         Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main)")
          (print "  verify           Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
          (print "  cuda             Live physical NVIDIA GPU silicon certification (--require-gpu, + M14/M11 CUDA parity)")

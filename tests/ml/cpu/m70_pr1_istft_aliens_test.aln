@@ -1,0 +1,402 @@
+;;; Run from the repository root with build/alien-run --lib-dir lib tests/ml/run_ml_tests.aln m70.
+;;; CPU_ISTFT_F64 window energies, seams and extended range (ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln),
+;;; called directly and compared exactly with independent definitions. A C caller repeats the table and
+;;; seam checks at guard pages and runs whole ops from ext/ml/rt_cpu_pr1_ops.h, under GCC SSP, trapping
+;;; Clang UBSan and Valgrind. m43 covers the op through the built runtime.
+
+(import sh :as sh)
+(import str :as s)
+
+;; The FFI program stays as Alien forms: --run cannot bind external symbols.
+(def- base-forms () -> (list any)
+  '(
+(extern-c alloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c seam "pr1_as_istft_seam" ((d c-ptr) (dl i64) (b c-ptr) (bl i64) (t c-ptr) (tl i64) (n-fft i64) (hop i64)
+                                    (nf i64) (pos i64)) -> i64)
+(extern-c energy "pr1_as_istft_energy" ((w c-ptr) (wl i64) (t c-ptr) (tl i64) (hop i64) (nf i64) (bc i64) (cut f64)) -> i64)
+(extern-c inverse "pr1_as_istft_inv" ((t c-ptr) (tl i64) (d c-ptr) (dl i64) (n-fft i64) (hop i64) (nf i64) (pos i64)
+                                      (n i64) (center i64) (wrap i64) (wmax f64)) -> i64)
+(extern-c ext-energy "pr1_as_istft_ext_energy" ((t c-ptr) (tl i64) (e c-ptr) (el i64) (x c-ptr) (xl i64) (n-fft i64)
+                                                (hop i64) (nf i64) (pos i64) (center i64)) -> i64)
+(extern-c ext-add "pr1_as_istft_ext_add" ((r c-ptr) (rl i64) (i c-ptr) (il i64) (w c-ptr) (wl i64) (e c-ptr) (el i64)
+                                          (x c-ptr) (xl i64) (b c-ptr) (bl i64) (at0 i64) (fe i64)) -> i64)
+(extern-c ext-sum "pr1_as_istft_ext_sum" ((b c-ptr) (bl i64) (e c-ptr) (el i64) (d c-ptr) (dl i64)) -> i64)
+
+;; Fail at the first wrong word.
+(def- check ((label str) (ok bool)) -> bool !io (if ok t (error (cat "iSTFT kernel mismatch: " label))))
+
+;; Zeroed scratch; every caller leaves room for a canary.
+(def- buf ((bytes i64)) -> c-ptr !ffi
+  (let ((p (alloc (fx+ bytes 64) 1))) (if (= p 0) (error "iSTFT test allocation") p)))
+
+;; Independently round an f64 to binary32, then widen exactly.
+(def- rnd ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Signed inputs without symmetry, so a swapped index or stride changes the sum.
+(def- sample ((i i64) (seed i64)) -> f64
+  (rnd (f64/ (f64 (fx- (fxmod (fx+ (fx* i seed) 11) 37) 18)) 23.0)))
+
+;; Store integer fields of a flat C ABI record.
+(def- fields! ((p c-ptr) (xs (list i64)) (i i64)) -> bool !ffi
+  (if (null xs) t (progn (ffi-write-i64 p i (car xs)) (fields! p (cdr xs) (fx+ i 8)))))
+
+;; A kernel must stay inside its output: the word after it keeps its value.
+(def- canary! ((label str) (p c-ptr) (at0 i64)) -> bool (!io !ffi)
+  (check (cat label " canary") (fx= (ffi-read-i32 p at0) 123456)))
+))
+
+;; iSTFT tables, seams and the extended-range path.
+(def- istft-forms () -> (list any)
+  '(
+;; Fill n doubles with sample values, scaled.
+(def- fill64! ((p c-ptr) (n i64) (seed i64) (k f64) (i i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (ffi-write-f64 p (fx* i 8) (f64* k (sample i seed))) (fill64! p n seed k (fx+ i 1)))))
+
+;; Window energy from tap i stepping by d, restarting (per = 1) at every nf-th hop.
+(def- tap-sum ((n i64) (hop i64) (nf i64) (d i64) (per bool) (i i64)) -> f64
+  (let* ((w (sample i 13)) (e (f64* w w)) (p (fx+ i (fx* d hop))) (blk (fx+ (fx/ i hop) (if (fx> d 0) 1 0))))
+    (if (or (fx< p 0) (fx>= p n) (and per (fx= (fxmod blk nf) 0))) e (f64+ (tap-sum n hop nf d per p) e))))
+
+;; All four tables against the definition.
+(def- energy-words! ((p c-ptr) (n i64) (hop i64) (nf i64) (i i64)) -> bool (!io !ffi)
+  ;; Only signals shorter than the window fill the restarted tables.
+  (if (fx= i (fx* (if (fx>= (fx* nf hop) n) 2 4) n)) t
+    (let ((kind (fx/ i n)))
+      (check (cat "energy " (str (list n hop nf)) " at " (str i))
+        (f64= (ffi-read-f64 p (fx* i 8)) (tap-sum n hop nf (if (fx= (fxmod kind 2) 0) -1 1) (fx>= kind 2) (fxmod i n))))
+      (energy-words! p n hop nf (fx+ i 1)))))
+
+;; Tables at the unit scale, then rescaled with a magnitude cut.
+(def- energy! ((n i64) (hop i64) (nf i64)) -> bool (!io !ffi)
+  (let ((w (buf (fx* 8 n))) (p (buf (fx* 32 n))))
+    (fill64! w n 13 1.0 0) (ffi-write-i32 p (fx* 32 n) 123456)
+    (check "energy status" (fx= (energy w (fx* 8 n) p (fx* 32 n) hop nf 0 1.0e300) 0))
+    (energy-words! p n hop nf 0) (canary! "energy" p (fx* 32 n))
+    (check "short tables" (fx= (energy w (fx* 8 n) p (fx- (fx* 32 n) 1) hop nf 0 1.0) -1))
+    (check "bad hop" (and (fx= (energy w (fx* 8 n) p (fx* 32 n) 0 nf 0 1.0) -1) (fx= (energy w (fx* 8 n) p (fx* 32 n) (fx+ n 1) nf 0 1.0) -1)))
+    (release w) (release p) t))
+
+;; (3 * 2^300 * 2^-300)^2 = 9; a tap above the cut and a zero tap count as nothing.
+(def- scaled! () -> bool (!io !ffi)
+  (let ((w (buf 32)) (p (buf 128)))
+    (ffi-write-f64 w 0 (f64* 3.0 (pow2 300))) (ffi-write-f64 w 8 (pow2 500)) (ffi-write-f64 w 24 (f64* -1.0 (pow2 299)))
+    (check "scaled status" (fx= (energy w 32 p 128 4 1 300 (pow2 400)) 0))
+    (check "scaled energy" (and (f64= (ffi-read-f64 p 0) 9.0) (f64= (ffi-read-f64 p 8) 0.0) (f64= (ffi-read-f64 p 16) 0.0)
+                                (f64= (ffi-read-f64 p 24) 0.25)))
+    (check "scaled short signal" (and (fx= (energy w 32 p 128 2 1 300 (pow2 400)) 0) (f64= (ffi-read-f64 p 16) 9.0)
+                                      (f64= (ffi-read-f64 p 64) 9.0) (f64= (ffi-read-f64 p 72) 0.0) (f64= (ffi-read-f64 p 80) 0.0) (f64= (ffi-read-f64 p 88) 0.25)))
+    ;; (2^-1050 * 2^960)^2: a subnormal tap keeps its exact exponent.
+    (ffi-write-f64 w 0 (pow2 -1050))
+    (check "scaled subnormal" (and (fx= (energy w 32 p 128 4 1 -960 1.0) 0) (f64= (ffi-read-f64 p 0) (pow2 -180))))
+    (release w) (release p) t))
+
+;; Exact powers of two over the whole finite range.
+(def- pow2 ((e i64)) -> f64 (if (fx= e 0) 1.0 (if (fx> e 0) (f64* 2.0 (pow2 (fx- e 1))) (f64* 0.5 (pow2 (fx+ e 1))))))
+
+;; A length-4 window of ones, hop 2, three frames: energies 1 1 2 2 2 2 1 1.
+(def- inverses! () -> bool (!io !ffi)
+  (let ((w (buf 32)) (p (buf 128)) (d (buf 64)))
+    (fields! w '(0 0 0 0) 0) (ffi-write-f64 w 0 1.0) (ffi-write-f64 w 8 1.0) (ffi-write-f64 w 16 1.0) (ffi-write-f64 w 24 1.0)
+    (energy w 32 p 128 2 3 0 2.0)
+    (check "edge inverse" (and (fx= (inverse p 128 d 64 4 2 3 0 8 0 0 4.0) 0) (f64= (ffi-read-f64 d 0) 0.25) (f64= (ffi-read-f64 d 16) 0.125)
+                               (f64= (ffi-read-f64 d 40) 0.125) (f64= (ffi-read-f64 d 48) 0.25)))
+    (check "interior inverse" (and (fx= (inverse p 128 d 16 4 2 3 3 2 0 1 1.0) 0) (f64= (ffi-read-f64 d 0) 0.5) (f64= (ffi-read-f64 d 8) 0.5)))
+    (check "past the signal" (fx= (inverse p 128 d 64 4 2 3 1 8 0 0 1.0) -1))
+    (check "short inverse" (fx= (inverse p 128 d 63 4 2 3 0 8 0 0 1.0) -1)) (check "short energy" (fx= (inverse p 127 d 64 4 2 3 0 8 0 0 1.0) -1))
+    ;; (2^62 + 1) * 4 wraps to 4, a plausible one-frame signal.
+    (check "frame count overflow" (fx= (inverse p 128 d 64 4 4 4611686018427387905 0 1 0 0 1.0) -1))
+    (check "long period" (fx= (inverse p 128 d 64 4 2 3 2 3 0 1 1.0) -1))
+    (check "tiny window" (fx= (inverse p 128 d 64 4 2 3 0 8 0 0 1.0e-6) -3))
+    ;; The edge energy is 1, so sqrt(energy) * wmax must exceed sqrt(1e-11) by itself.
+    (check "faint window" (and (fx= (inverse p 128 d 64 4 2 3 0 8 0 0 3.1e-6) -3) (fx= (inverse p 128 d 64 4 2 3 0 8 0 0 3.1622776601683795e-6) -3)))
+    (check "smallest window" (and (fx= (inverse p 128 d 64 4 2 3 0 8 0 0 3.2e-6) 0) (fx= (inverse p 128 d 64 4 2 3 0 8 0 0 3.16227766016838e-6) 0)))
+    (check "reciprocal overflow" (progn (ffi-write-f64 p 0 5.0e-324) (fx= (inverse p 128 d 64 4 2 3 0 1 0 0 1.0e200) -2)))
+    ;; A zero first or last sample passes only without centering.
+    (ffi-write-f64 w 0 0.0) (ffi-write-f64 w 24 0.0) (energy w 32 p 128 2 3 0 2.0)
+    (check "zero endpoints" (and (fx= (inverse p 128 d 64 4 2 3 0 8 0 0 1.0) 0) (f64= (ffi-read-f64 d 0) 0.0) (f64= (ffi-read-f64 d 56) 0.0)))
+    (check "centered zero" (fx= (inverse p 128 d 64 4 2 3 0 8 1 0 1.0) -3))
+    (ffi-write-f64 w 8 0.0) (energy w 32 p 128 2 3 0 2.0)
+    (check "zero inside" (fx= (inverse p 128 d 64 4 2 3 0 8 0 0 1.0) -3))
+    ;; An endpoint that is faint but not zero fails even without centering.
+    (ffi-write-f64 w 0 (pow2 -30)) (ffi-write-f64 w 8 1.0) (ffi-write-f64 w 24 (pow2 -30)) (energy w 32 p 128 2 3 0 2.0)
+    (check "faint endpoints" (and (fx= (inverse p 128 d 64 4 2 3 0 1 0 0 1.0) -3) (fx= (inverse p 128 d 64 4 2 3 7 1 0 0 1.0) -3)
+                                  (fx= (inverse p 128 d 64 4 2 3 1 6 0 0 1.0) 0)))
+    ;; Window 1 2 3 1 repeats energies 10 and 5. Sample 3 has phase 1: 1 / (5 * 4), and phase 0 keeps its value.
+    (ffi-write-f64 w 0 1.0) (ffi-write-f64 w 8 2.0) (ffi-write-f64 w 16 3.0) (ffi-write-f64 w 24 1.0) (energy w 32 p 128 2 3 0 9.0)
+    (ffi-write-f64 d 0 7.0)
+    (check "periodic phase" (and (fx= (inverse p 128 d 16 4 2 3 3 1 0 1 4.0) 0) (f64= (ffi-read-f64 d 0) 7.0) (f64= (ffi-read-f64 d 8) 0.05)))
+    (check "short period" (fx= (inverse p 128 d 8 4 2 3 3 1 0 1 4.0) -1))
+    (release w) (release p) (release d) t))
+
+;; Frames of six samples every two: sums run over up to three slots, in frame order.
+(def- seam-words! ((d c-ptr) (pos i64) (n i64) (i i64)) -> bool (!io !ffi)
+  (if (fx= i n) t
+    (let* ((p (fx+ pos i)) (hi (if (fx< (fx/ p 2) 4) (fx/ p 2) 4)) (lo (if (fx< p 6) 0 (fx/ (fx- p 4) 2))))
+      (check (cat "seam at " (str p)) (f64= (ffi-read-f64 d (fx* i 8)) (seam-sum p lo hi 0.0)))
+      (seam-words! d pos n (fx+ i 1)))))
+(def- seam-sum ((p i64) (f i64) (hi i64) (acc f64)) -> f64
+  (if (fx> f hi) acc (seam-sum p (fx+ f 1) hi (f64+ acc (f64* 1.1 (sample (fx+ (fx* (fxmod (fx* f 2) 5) 6) (fx- p (fx* f 2))) 13))))))
+(def- seams! () -> bool (!io !ffi)
+  (let ((d (buf 128)) (b (buf 240)) (m (buf 20)))
+    (fill64! b 30 13 1.1 0)
+    (ffi-write-i32 m 0 0) (ffi-write-i32 m 4 2) (ffi-write-i32 m 8 4) (ffi-write-i32 m 12 1) (ffi-write-i32 m 16 3)
+    (ffi-write-i32 d 112 123456)
+    (check "seam status" (fx= (seam d 112 b 240 m 20 6 2 5 0) 0)) (seam-words! d 0 14 0) (canary! "seam" d 112)
+    (check "inner seam" (fx= (seam d 40 b 240 m 20 6 2 5 5) 0)) (seam-words! d 5 5 0)
+    (check "past the last frame" (fx= (seam d 40 b 240 m 20 6 2 5 10) -1)) (check "short slots" (fx= (seam d 40 b 240 m 19 6 2 5 0) -1))
+    (check "short seam buffer" (fx= (seam d 40 b 239 m 20 6 2 5 5) -1))
+    ;; Frames that end before pos or start after it need no slot.
+    (ffi-write-i32 m 0 -1) (check "unused slot" (fx= (seam d 40 b 240 m 20 6 2 5 6) 0)) (seam-words! d 6 5 0)
+    (ffi-write-i32 m 8 -1) (check "frame without a slot" (fx= (seam d 40 b 240 m 20 6 2 5 5) -1))
+    (check "null seam" (fx= (seam 0 40 b 240 m 20 6 2 5 0) -1))
+    (release d) (release b) (release m) t))
+
+;; One frame of samples z and -z through the extended path: z * w / (M e), M = 1, at 2^exponent scale.
+(def- extended! ((z f64) (win f64) (fe i64) (want f64) (status i64)) -> bool (!io !ffi)
+  (let ((r (buf 8)) (im (buf 8)) (w (buf 16)) (p (buf 384)) (e (buf 16)) (x (buf 8)) (b (buf 1024)) (b2 (buf 1024)) (d (buf 16)) (lbl (cat " " (str (list z win fe)))))
+    (ffi-write-f64 r 0 z) (ffi-write-f64 im 0 (f64* -1.0 z)) (ffi-write-f64 w 0 win) (ffi-write-f64 w 8 win)
+    ;; Peak tables hold |w|; the five energy tables are the same window at five scales.
+    (peaks! p (pow2 -900) 0)
+    (check "vanishing window" (fx= (ext-energy p 384 e 16 x 8 2 2 1 0 1) -3))
+    (peaks! p win 0) (scales! w p 0)
+    (check (cat "ext energy" lbl) (fx= (ext-energy p 384 e 16 x 8 2 2 1 0 0) 0))
+    (check (cat "ext add" lbl) (fx= (ext-add r 8 im 8 w 16 e 16 x 8 b 1024 0 fe) 0))
+    (check (cat "ext status" lbl) (fx= (ext-sum b 1024 e 16 d 16) status))
+    (if (fx= status 0)
+      (check (cat "ext value" lbl) (and (f64= (ffi-read-f64 d 0) want) (f64= (ffi-read-f64 d 8) (f64* -1.0 want)))) t)
+    ;; A frame that starts one sample early: its first sample is dropped, its second lands at 0.
+    (check (cat "ext trim" lbl) (and (fx= (ext-add r 8 im 8 w 16 e 16 x 8 b2 1024 -1 fe) 0) (fx= (ext-sum b2 1024 e 16 d 16) status)))
+    (if (fx= status 0) (check (cat "ext trimmed" lbl) (and (f64= (ffi-read-f64 d 0) (f64* -1.0 want)) (f64= (ffi-read-f64 d 8) 0.0))) t)
+    (check "trim range" (and (fx= (ext-add r 8 im 8 w 16 e 16 x 8 b2 1024 -1152921504606846977 fe) -1) (fx= (ext-energy p 384 e 16 x 8 2 2 1 -1 0) -1)))
+    (check "short bands" (fx= (ext-add r 8 im 8 w 16 e 16 x 8 b 1023 0 fe) -1)) (check "short scales" (fx= (ext-energy p 383 e 16 x 8 2 2 1 0 0) -1))
+    (check "short sums" (fx= (ext-sum b 1023 e 16 d 16) -1)) (check "far frame" (fx= (ext-add r 8 im 8 w 16 e 16 x 8 b 1024 5 fe) 0))
+    (release r) (release im) (release b2) (release w) (release p) (release e) (release x) (release b) (release d) t))
+;; The NOLA limit for windows of one value: 2^-18 passes, 2^-19 and 2^-20 do not.
+(def- faint! ((win f64) (status i64)) -> bool (!io !ffi)
+  (let ((w (buf 16)) (p (buf 384)) (e (buf 16)) (x (buf 8)))
+    (ffi-write-f64 w 0 win) (ffi-write-f64 w 8 win) (peaks! p win 0) (scales! w p 0)
+    (check (cat "ext faint window " (str win)) (fx= (ext-energy p 384 e 16 x 8 2 2 1 0 0) status))
+    (release w) (release p) (release e) (release x) t))
+(def- peaks! ((p c-ptr) (win f64) (i i64)) -> bool !ffi
+  (if (fx= i 8) t (progn (ffi-write-f64 p (fx* 8 i) (if (f64< win 0.0) (f64- 0.0 win) win)) (peaks! p win (fx+ i 1)))))
+(def- scales! ((w c-ptr) (p c-ptr) (b i64)) -> bool !ffi
+  (if (fx= b 5) t
+    (let ((bc (fx- (fx* 480 b) 960)))
+      (energy w 16 (ffi-ptr-add p (fx* 64 (fx+ b 1))) 64 2 1 bc (if (fx<= (fx+ bc 280) 1023) (pow2 (fx+ bc 280)) 1.7e308))
+      (scales! w p (fx+ b 1)))))
+
+;; Sample 4 of two 8-tap frames, hop 2: taps 4 and 2, read from the restarted tables.
+;; The larger one, 2^300, must choose the scale, 2^480.
+(def- short-peak! () -> bool (!io !ffi)
+  (let ((p (buf 1536)) (e (buf 8)) (x (buf 8)))
+    (ffi-write-f64 p 160 1.0) (ffi-write-f64 p 208 (pow2 300)) (ffi-write-f64 p 1232 (pow2 -360))
+    (check "short signal peak" (and (fx= (ext-energy p 1536 e 8 x 4 8 2 2 4 1) 0) (f64= (ffi-read-f64 e 0) 1.0) (fx= (ffi-read-i64-fx x 0) 300)))
+    (check "no samples" (fx= (ext-energy p 1536 e 7 x 4 8 2 2 4 1) -1))
+    (release p) (release e) (release x) t))
+
+;; Terms land in separate bands and cancel exactly; a tiny survivor is not lost.
+(def- bands! () -> bool (!io !ffi)
+  (let ((b (buf 512)) (e (buf 8)) (d (buf 8)))
+    (ffi-write-f64 e 0 1.0)
+    ;; Band b is centered on 2^(52 b - 1144): 2^0 = 2^52 * 2^-52 in band 21, 2^-1040 in band 2.
+    (ffi-write-f64 b 176 1.0) (ffi-write-f64 b 168 (f64* -1.0 (pow2 52))) (ffi-write-f64 b 16 3.0)
+    (check "cancellation" (and (fx= (ext-sum b 512 e 8 d 8) 0) (f64= (ffi-read-f64 d 0) (f64* 3.0 (pow2 -1040)))))
+    ;; 1 - 2^51 * 2^-52 leaves half, which must rescale what follows: + 2^52 * 2^-104.
+    (ffi-write-f64 b 168 (f64* -1.0 (pow2 51))) (ffi-write-f64 b 160 (pow2 52)) (ffi-write-f64 b 16 0.0)
+    (check "renormalization" (and (fx= (ext-sum b 512 e 8 d 8) 0) (f64= (ffi-read-f64 d 0) (f64+ 0.5 (pow2 -52)))))
+    (ffi-write-f64 e 0 0.0) (check "zero energy" (and (fx= (ext-sum b 512 e 8 d 8) 0) (f64= (ffi-read-f64 d 0) 0.0)))
+    (ffi-write-f64 e 0 1.0) (ffi-write-f64 b 504 1.0) (check "band overflow" (fx= (ext-sum b 512 e 8 d 8) -2))
+    (release b) (release e) (release d) t))
+))
+
+;; Entry point of the linked driver.
+(def- main-forms () -> (list any)
+  '(
+(def main () -> i64 (!io !ffi)
+  (energy! 8 2 3) (energy! 8 3 2) (energy! 16 4 9) (energy! 6 6 1) (energy! 10 1 4) (scaled!) (inverses!) (seams!)
+  (extended! 1.0 1.0 0 1.0 0) (extended! (pow2 1010) (pow2 -17) 0 0.0 -2) (extended! 1.0 (pow2 600) 0 (pow2 -600) 0)
+  (extended! 1.0 (pow2 1000) -60 (pow2 -1060) 0) (extended! -3.0 (pow2 -17) -20 -0.375 0)
+  (extended! 1.0 (pow2 1000) -200 0.0 0) (extended! (pow2 -1000) 1.5 0 (f64* (pow2 -1000) (f64/ 1.5 2.25)) 0) (bands!) (short-peak!)
+  (faint! (pow2 -18) 0) (faint! (pow2 -19) -3) (faint! (pow2 -20) -3)
+  ;; One rounding into the subnormal range: 1.5 half-units round up, a tie rounds to even.
+  (extended! 1.5 1.0 -1075 (pow2 -1074) 0) (extended! 1.0 1.0 -1075 0.0 0)
+  (print "ISTFT_DRIVER_OK") 0)))
+
+;; C caller: random tables and seams against the defining sums, in exact-size buffers
+;; that end at a PROT_NONE page. Alignment 4 or 8 is all the kernels may assume.
+(def- c-harness () -> str
+  (string-join
+    (list
+      "#define _DEFAULT_SOURCE"
+      "#include <float.h>"
+      "#include <math.h>"
+      "#include <stdbool.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <sys/mman.h>"
+      "#include <unistd.h>"
+      "#include \"kernels.h\""
+      "static uint32_t seed = 7;"
+      "static int64_t rnd(int64_t lo, int64_t hi) { seed = seed * 1664525u + 1013904223u; return lo + (int64_t)(seed >> 8) % (hi - lo + 1); }"
+      "typedef struct { uint8_t *base; size_t map; double *p; } Buf;"
+      "static Buf make(size_t bytes, int random) {"
+      "  size_t pg = (size_t)sysconf(_SC_PAGESIZE), pages = (bytes + pg - 1) / pg * pg; Buf b; b.map = pages + pg;"
+      "  b.base = mmap(NULL, b.map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);"
+      "  if (b.base == MAP_FAILED || mprotect(b.base + pages, pg, PROT_NONE)) abort();"
+      "  b.p = (double *)(void *)(b.base + pages - bytes);"
+      "  for (size_t i = 0; random && i < bytes / 8; ++i) b.p[i] = (double)rnd(-1000, 1000) / 97.0;"
+      "  return b; }"
+      "static void drop(Buf b) { munmap(b.base, b.map); }"
+      "static void same(const char *what, double a, double b) { if (memcmp(&a, &b, 8)) { printf(\"%s: %a, not %a\\n\", what, a, b); exit(1); } }"
+      "static void one(void) {"
+      "  int64_t n = rnd(1, 40), hop = rnd(1, n), nf = rnd(1, 9), raw = (nf - 1) * hop + n, pos = rnd(0, raw - 1), len = rnd(1, raw - pos);"
+      "  Buf w = make((size_t)n * 8, 1), t = make((size_t)n * 32, 0), d = make((size_t)len * 8, 0), m = make((size_t)nf * 4, 0), b = make((size_t)(n * nf) * 8, 1);"
+      "  if (pr1_as_istft_energy((uint8_t *)w.p, n * 8, (uint8_t *)t.p, n * 32, hop, nf, 0, 1e300)) exit(2);"
+      "  for (int64_t i = 0; i < n; ++i) { double e = 0.0, f = 0.0;"
+      "    for (int64_t k = i % hop; k <= i; k += hop) e += w.p[k] * w.p[k];"
+      "    for (int64_t k = i + (n - 1 - i) / hop * hop; k >= i; k -= hop) f += w.p[k] * w.p[k];"
+      "    same(\"prefix\", t.p[i], e); same(\"suffix\", t.p[n + i], f); }"
+      "  for (int64_t f = 0; f < nf; ++f) ((int32_t *)(void *)m.p)[f] = (int32_t)(nf - 1 - f);"
+      "  if (pr1_as_istft_seam((uint8_t *)d.p, len * 8, (uint8_t *)b.p, n * nf * 8, (uint8_t *)m.p, nf * 4, n, hop, nf, pos)) exit(3);"
+      "  for (int64_t i = 0; i < len; ++i) { double s = 0.0;"
+      "    for (int64_t f = 0; f < nf; ++f) { int64_t k = pos + i - f * hop; if (k >= 0 && k < n) s += b.p[(nf - 1 - f) * n + k]; }"
+      "    same(\"seam\", d.p[i], s); }"
+      "  int64_t rc = pr1_as_istft_inv((uint8_t *)t.p, n * 32, (uint8_t *)d.p, len * 8, n, hop, nf, pos, len, 1, 0, 1.0);"
+      "  if (rc == 0) for (int64_t i = 0; i < len; ++i) { double s = 0.0;"
+      "    for (int64_t f = 0; f < nf; ++f) { int64_t k = pos + i - f * hop; if (k >= 0 && k < n) s += w.p[k] * w.p[k]; }"
+      "    if (!(fabs(d.p[i] * s - 1.0) < 1e-13)) { puts(\"inverse\"); exit(1); } }"
+      "  else if (rc != -3) exit(4);"
+      "  drop(w); drop(t); drop(d); drop(m); drop(b); }")
+    "\n"))
+
+;; Second half of the C caller: production ext/ml/rt_cpu_pr1_ops.h, scalar and AVX-512, one worker
+;; and several, against the inverse transform written out as sums.
+(def- op-harness () -> str
+  (string-join
+    (list
+      "/* Whole CPU_ISTFT_F64 calls. These are the runtime services it uses; scratch starts as NaN, and the pool runs its workers in turn. */"
+      "typedef enum { DT_F32, DT_F64, DT_I32, DT_U32, DT_I64, DT_U64, DT_BOOL, DT_F16, DT_BF16, DT_U8 } RtDtype;"
+      "typedef struct { RtDtype dtype; int64_t numel; void *host_ptr; } RtSlot;"
+      "typedef struct { bool initialized; int nthreads; } RtPool;"
+      "typedef void (*RtPoolTaskFn)(void *, int, int);"
+      "typedef struct { RtPool pool; int64_t istft_tw_nfft; double *istft_tw_buf; void *scratch; } RtState;"
+      "typedef struct { RtState *st; char **toks; int ntoks; RtSlot s[4]; } RtCfoCtx;"
+      "static int use_avx512;"
+      "static bool rt_cfo_fail(RtCfoCtx *c, const char *code, const char *msg) { printf(\"%s %s: %s\\n\", c->toks[0], code, msg); return false; }"
+      "static bool rt_cfo_ref(RtCfoCtx *c, int i, RtSlot **out) { *out = &c->s[i]; return true; }"
+      "static bool rt_cfo_alloc(RtCfoCtx *c, RtDtype dt, int64_t n, bool zero, RtSlot **out) { *out = c->s; return !zero && dt == DT_F64 && n == c->s[0].numel; }"
+      "static bool rt_parse_i64(const char *s, int64_t *out) { *out = strtoll(s, NULL, 10); return true; }"
+      "static int rt_pool_default_threads(RtPool *p) { return p->nthreads; }"
+      "static void rt_pool_init(RtPool *p) { p->initialized = true; }"
+      "static void rt_pool_run(RtPool *p, int nt, RtPoolTaskFn fn, void *arg) { if (nt > p->nthreads) abort(); for (int t = 0; t < nt; ++t) fn(arg, t, nt); }"
+      "static void *rt_qd_scratch(RtState *st, size_t n) { free(st->scratch); st->scratch = malloc(n); return st->scratch ? memset(st->scratch, 255, n) : NULL; }"
+      "static void rt_qd_scratch_trim(RtState *st) { (void)st; }"
+      "#if defined(__x86_64__)"
+      "#include <immintrin.h>"
+      "static bool rt_cfo_has_avx512(void) { return use_avx512 && __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512dq\") && __builtin_cpu_supports(\"avx512vl\") && __builtin_cpu_supports(\"fma\"); }"
+      "#endif"
+      "/* Helpers of the other ops in the header. */"
+      "#define UNUSED_OP (abort(), 0.0f)"
+      "#define rt_cfo_axpy_f32(...) UNUSED_OP"
+      "#define rt_cfo_exp_sub_f32(...) UNUSED_OP"
+      "#define rt_cfo_f64(...) UNUSED_OP"
+      "#define rt_cfo_fdot_f32(...) UNUSED_OP"
+      "#define rt_cfo_opt_ref(...) UNUSED_OP"
+      "#define rt_cfo_pack_k64_f32(...) UNUSED_OP"
+      "#define rt_cfo_rowmax_f32(...) UNUSED_OP"
+      "#define rt_cfo_scale_f32(...) UNUSED_OP"
+      "#define rt_cfo_sdpa_6x64_rows_f32(...) UNUSED_OP"
+      "#define rt_cfo_sdpa_fix_col(...) UNUSED_OP"
+      "#define ALIEN_ML_HAVE_W7C_LEAVES 1"
+      "#include \"ext/ml/rt_cpu_pr1_ops.h\""
+      "/* Compare with sum(w * irfft(frame)) / sum(w^2). big = 1 scales window and spectrum by 2^600, big = 2 only the spectrum. */"
+      "static void whole(int64_t n, int64_t hop, int64_t nf, int64_t ws, int center, int nt, int big) {"
+      "  int64_t nb = n / 2 + 1, raw = (nf - 1) * hop + n, trim = center ? n / 2 : 0, len = raw - 2 * trim, req = rnd(0, 1) ? rnd(1, len) : 0, pad = (n - ws) / 2;"
+      "  double ks = big ? 0x1p600 : 1.0, kw = big == 1 ? ks : 1.0;"
+      "  Buf re = make((size_t)(nf * nb) * 8, 1), im = make((size_t)(nf * nb) * 8, 1), w = make((size_t)ws * 8, 0), y = make((size_t)raw * 8, 0), e = make((size_t)raw * 8, 0), tw = make((size_t)n * 16, 0);"
+      "  if (req) len = req;"
+      "  for (int64_t i = 0; i < ws; ++i) w.p[i] = (double)rnd(50, 150) / 64.0;"
+      "  for (int64_t i = 0; i < n; ++i) { double a = 2.0 * acos(-1.0) * (double)i / (double)n; tw.p[2 * i] = cos(a); tw.p[2 * i + 1] = sin(a); }"
+      "  for (int64_t f = 0; f < nf; ++f) for (int64_t i = 0; i < ws; ++i) { double v = 0.0;"
+      "    for (int64_t k = 0; k < nb; ++k) { const double *t = tw.p + 2 * (k * (pad + i) % n); v += (k % (n / 2) ? 2.0 : 1.0) * (re.p[f * nb + k] * t[0] - im.p[f * nb + k] * t[1]); }"
+      "    y.p[f * hop + pad + i] += v / (double)n * w.p[i]; e.p[f * hop + pad + i] += w.p[i] * w.p[i]; }"
+      "  for (int64_t i = 0; i < nf * nb; ++i) { re.p[i] *= ks; im.p[i] *= ks; }"
+      "  for (int64_t i = 0; i < ws; ++i) w.p[i] *= kw;"
+      "  char num[4][24], *toks[8] = {\"CPU_ISTFT_F64\", \"re\", \"im\", \"win\", num[0], num[1], num[2], num[3]};"
+      "  int64_t v[4] = {n, hop, center, req};"
+      "  for (int i = 0; i < 4; ++i) snprintf(num[i], 24, \"%lld\", (long long)v[i]);"
+      "  for (int mode = 0; mode < 4; ++mode) {"
+      "    Buf d = make((size_t)len * 8, 0); RtState st = {{false, mode & 2 ? nt : 1}, 0, NULL, NULL};"
+      "    RtCfoCtx c = {&st, toks, 8, {{DT_F64, len, d.p}, {DT_F64, nf * nb, re.p}, {DT_F64, nf * nb, im.p}, {DT_F64, ws, w.p}}};"
+      "    use_avx512 = mode & 1;"
+      "    if (!rt_cfo_istft_f64(&c)) exit(5);"
+      "    for (int64_t i = 0; i < len; ++i) { double want = y.p[trim + i] / e.p[trim + i], got = d.p[i] / ks * kw;"
+      "      if (!(fabs(got - want) < 1e-11)) { printf(\"iSTFT n=%d hop=%d nf=%d mode=%d big=%d at %d: %a, not %a\\n\", (int)n, (int)hop, (int)nf, mode, big, (int)i, got, want); exit(1); } }"
+      "    free(st.scratch); free(st.istft_tw_buf); drop(d); }"
+      "  drop(re); drop(im); drop(w); drop(y); drop(e); drop(tw); }"
+      "int main(void) {"
+      "  for (int i = 0; i < 3000; ++i) one();"
+      "  for (int i = 0; i < 300; ++i) { int64_t n = 1 << rnd(1, 6), hop = rnd(1, n); int center = (int)rnd(0, 1); whole(n, hop, rnd(1 + center, 20), center ? rnd(hop, n) : n, center, (int)rnd(1, 4), i % 3); }"
+      "  /* Long enough to split frames and output between workers. */"
+      "  for (int i = 0; i < 8; ++i) { int64_t n = 1 << rnd(5, 6), hop = rnd(n / 4, n); int center = i & 1; whole(n, hop, rnd(520, 560), center ? rnd(hop, n) : n, center, (int)rnd(2, 5), 0); }"
+      "  puts(\"ISTFT_C_OK\"); return 0; }")
+    "\n"))
+
+;; Print complete forms rather than generating C or hand-escaping source.
+(def- source ((forms (list any)) (acc (list str))) -> str
+  (if (null forms) (string-join (reverse acc) "\n") (source (cdr forms) (cons (str (car forms)) acc))))
+
+;; Propagate subprocess errors including compiler diagnostics.
+(def- run! ((argv (list str)) (marker str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (error (cat (str argv) ": " (at r 1) (at r 2))))
+      ((not (s/contains (at r 1) marker)) (error (cat (str argv) ": missing " marker)))
+      (t t))))
+
+;; Compile the ABI caller and its oracles in each mode against the leaf object.
+(def- driver! ((tmp str) (flags (list str))) -> bool (!io !exec)
+  (let ((obj (sh/path-join tmp "m70.o")) (exe (sh/path-join tmp "m70")))
+    (run! (append (list "build/alien" "--lib-dir" "lib" "--file" (sh/path-join tmp "m70.aln")
+                        "--warn=unused" "--out-obj" obj) flags) "")
+    (run! (list "cc" obj (sh/path-join tmp "rt_cpu_pr1_istft_leaves.o") "-lm" "-o" exe) "")
+    (run! (list exe) "ISTFT_DRIVER_OK")
+    (print (cat "[PASS] iSTFT kernel numerical and ABI checks " (str flags))) t))
+
+;; Build and run the C caller with one compiler, or report that it is missing.
+(def- c-caller! ((tmp str) (cc str) (flags (list str)) (valgrind bool)) -> bool (!io !fs-ro !exec)
+  (let ((exe (sh/path-join tmp (cat "m70c_" cc))) (vg (sh/which "valgrind")))
+    (if (not (stringp (sh/which cc))) (progn (print (cat "[SKIP] C caller: " cc " not found")) t)
+      (progn
+        (run! (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused" "-Wno-unused-parameter" "-ffp-contract=off" "-I" "." "-I" tmp (sh/path-join tmp "m70.c")
+                            (sh/path-join tmp "rt_cpu_pr1_istft_leaves.o") (sh/path-join tmp "rt_cpu_pr1_leaves.o") "-lm" "-o" exe) flags) "")
+        (run! (list exe) "ISTFT_C_OK")
+        (print (cat "[PASS] C caller at guard pages: " cc " " (str flags)))
+        (cond
+          ((not valgrind) t)
+          ((not (stringp vg)) (print "[SKIP] C caller: valgrind not found") t)
+          (t (run! (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" exe) "ISTFT_C_OK")
+             (print "[PASS] C caller under Valgrind (0 errors, 0 leaks)") t))))))
+
+;; Exercise the same private W7C object batch used for runtime host compiles.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m70_istft_"))
+         (r (xa-try (lambda ()
+                      (run! (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                  "--batch-w2" "w7c" "--repo-root" "." "--out-dir" tmp "--alien" "build/alien"
+                                  "--verifier" "build/alien-ir-verify") "rt_cpu_pr1_istft_leaves.o")
+                      (run! (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2" "--file" "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln"
+                                  "--quoted-def" (cat "xa-pr1-istft-layout-src,xa-pr1-istft-util-src,xa-pr1-istft-plan-src,xa-pr1-istft-runtime-src,"
+                                                      "xa-pr1-istft-ext-a-src,xa-pr1-istft-ext-b-src,xa-pr1-istft-nola-src,xa-pr1-istft-bands-src")
+                                  "--out-obj" (sh/path-join tmp "header_only.o") "--emit-header" (sh/path-join tmp "kernels.h")) "")
+                      (write-file (sh/path-join tmp "m70.aln")
+                        (source (append (base-forms) (append (istft-forms) (main-forms))) nil))
+                      (write-file (sh/path-join tmp "m70.c") (cat (c-harness) "\n" (op-harness) "\n"))
+                      (driver! tmp '("-O2")) (driver! tmp '("-O1")) (driver! tmp '("-O1" "--gc-size" "65536"))
+                      (c-caller! tmp "gcc" '("-O2" "-fstack-protector-all") t)
+                      (c-caller! tmp "clang" '("-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") nil)))))
+    (sh/rm-rf tmp)
+    (if (eq (at r 0) 'ok) (progn (print "M70_PR1_ISTFT_ALIENS_OK") 0) (error (str (at r 1))))))

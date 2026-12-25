@@ -1899,7 +1899,7 @@ $(ML_SK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_skinny_gemm_leaves.aln $(ML_W3_LEAF_D
 $(ML_W7C_PR1_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cpu_pr1_leaves.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto,--allow-fp-simd)
 $(ML_W7C_ISTFT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cpu_pr1_istft_leaves.aln $(ML_W3_LEAF_DEPS)
-	$(call ML_BUILD_W3_LEAF_CMD,auto)
+	$(call ML_BUILD_W3_LEAF_CMD,auto,--allow-fp-simd)
 
 # Freestanding Typed Alien-S Wave 9B leaves (CUDA KV quant + KV xfer, 21 hidden kv_as_* symbols, standalone).
 $(ML_W9B_CUDA_KV_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_kv_leaves.aln $(ML_FS_LEAF_DEPS)

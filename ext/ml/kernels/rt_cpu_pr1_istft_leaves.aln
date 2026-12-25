@@ -1,10 +1,11 @@
 ;;; ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln -- Freestanding Typed Alien-S leaves for CPU_ISTFT_F64 in ext/ml/rt_cpu_pr1_ops.h.
 ;;;
 ;;; Implements overflow-safe iSTFT geometry validation, thread-partition & seam-slot planning, scratch sizing,
-;;; IEEE-754 bit-level window scanning, O(1) NOLA tap/mode selection, pass-2 interval merging, and extreme-mode
-;;; scratch layout, O(n_fft) max-|w| prefix/suffix/K-block tables, spectrum dynamic-range scanning, and band masking.
+;;; IEEE-754 bit-level window scanning, pass-2 interval merging, extreme-mode scratch layout, O(n_fft) max-|w|
+;;; prefix/suffix/K-block tables, spectrum dynamic-range scanning and band masking, window energies and their
+;;; inverses, overlap-add seams, and the extended-range accumulator.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude ext/ml/kernels/rt_w3_common_leaves.aln
-;;; --quoted-def auto --strict-unpriv --verify-ir --visibility hidden).
+;;; --quoted-def auto --allow-fp-simd --strict-unpriv --verify-ir --visibility hidden).
 
 ;; Shared flat struct layouts for CPU_ISTFT_F64 (pinned with _Static_assert in ext/ml/rt_cpu_pr1_ops.h).
 (def xa-pr1-istft-layout-src ()
@@ -22,10 +23,6 @@
     (struct-layout Pr1IstftWinScan
       (wmax_bits u64) (wmin_pos_bits u64))
 
-    ;; O(1) NOLA tap range & table selector output (40 bytes).
-    (struct-layout Pr1IstftNolaSel
-      (fl i64) (fh i64) (tap_lo i64) (tap_hi i64) (mode i64))
-
     ;; Pass-2 worker interval-merger segment output (32 bytes).
     (struct-layout Pr1IstftSeg
       (next_chg i64) (ncov i64) (cover0 i64) (is_int i64))
@@ -33,10 +30,6 @@
     ;; Extreme-mode scratch sizing output (32 bytes).
     (struct-layout Pr1IstftExtPlan
       (M i64) (wpad_l i64) (d_n i64) (total_bytes i64))
-
-    ;; Extreme-mode 5-band NOLA exponent output (24 bytes).
-    (struct-layout Pr1IstftExtBand
-      (ew i64) (band i64) (bc i64))
 
     ;; Extreme-mode frame spectrum scan output (24 bytes).
     (struct-layout Pr1IstftFrameScan
@@ -249,7 +242,7 @@
         (if (!= rc 0) (return rc))
         (return (call-leaf is_plan_tabs_scratch v plan tabs))))))
 
-;; Seam-slot table builder, window scanner, NOLA tap selector, and pass-2 interval merger.
+;; Seam-slot table builder, window scanner, and pass-2 interval merger.
 (def xa-pr1-istft-runtime-src ()
   '(
     ;; Populates int32 seam_slot[0..n_frames) with -1 (non-seam) or sequential seam slot indices.
@@ -320,33 +313,6 @@
           (return 1))
         (return 0)))
 
-    ;; Computes O(1) NOLA frame range [fl, fh], tap indices [tap_lo, tap_hi], and table mode (0..3) into out (40B).
-    (def pr1_as_istft_nola_sel ((n_frames i64) (n_fft i64) (hop i64) (pos i64)
-                                (out (slice u8 mut))) -> i64
-      (if (or (slice-null? out) (< (len out) (sizeof Pr1IstftNolaSel))
-              (<= n_frames 0) (<= n_fft 0) (<= hop 0) (> hop n_fft) (< pos 0))
-        (return -1))
-      (let* ((fl i64 (if (< pos n_fft) 0 (udiv (+ (- pos n_fft) hop) hop)))
-             (fh0 i64 (udiv pos hop))
-             (fh i64 (if (>= fh0 n_frames) (- n_frames 1) fh0)))
-        (if (or (> fl fh) (= (call-leaf is_mul_ok fh hop) 0) (= (call-leaf is_mul_ok fl hop) 0))
-          (return -1))
-        (let ((tap_lo i64 (- pos (* fh hop)))
-              (tap_hi i64 (- pos (* fl hop)))
-              (mode i64 3))
-          (if (or (< tap_lo 0) (>= tap_lo n_fft) (< tap_hi 0) (>= tap_hi n_fft)) (return -1))
-          (if (< tap_lo hop)
-            (set! mode 0)
-            (if (>= tap_hi (- n_fft hop))
-              (set! mode 1)
-              (if (= (urem (udiv tap_lo hop) n_frames) 0) (set! mode 2))))
-          (field-put! Pr1IstftNolaSel fl out 0 fl)
-          (field-put! Pr1IstftNolaSel fh out 0 fh)
-          (field-put! Pr1IstftNolaSel tap_lo out 0 tap_lo)
-          (field-put! Pr1IstftNolaSel tap_hi out 0 tap_hi)
-          (field-put! Pr1IstftNolaSel mode out 0 mode)
-          (return 0))))
-
     ;; Computes next pass-2 uniform coverage segment from pos toward pos_end into out (Pr1IstftSeg, 32B).
     (def pr1_as_istft_pass2_seg ((tabs (slice u8)) (nt_eff i64) (pos i64) (pos_end i64)
                                  (int_lo i64) (int_hi i64) (out (slice u8 mut))) -> i64
@@ -373,7 +339,7 @@
           (field-put! Pr1IstftSeg is_int out 0 is_int)
           (return 0))))))
 
-;; Extreme-mode scratch planner, O(n_fft) max-|w| tables, and 5-band NOLA selector.
+;; Extreme-mode scratch planner and O(n_fft) max-|w| tables.
 (def xa-pr1-istft-ext-a-src ()
   '(
     ;; Computes overflow-safe extreme-mode scratch size and offsets into out (Pr1IstftExtPlan, 32B).
@@ -441,26 +407,7 @@
                 (put-u64! tabs (+ o_s (shl i 3)) (if (> av sm) av sm))
                 (put-u64! tabs (+ o_ks (shl i 3)) (if (> av km) av km)))
               (set! i (- i 1)))
-            (return 0)))))
-
-    ;; Computes 5-band locally scaled NOLA exponent ew, band b in [0..4], and center bc into out (24B).
-    (def pr1_as_istft_ext_nola_band ((sp_bits i64) (out (slice u8 mut))) -> i64
-      (if (or (slice-null? out) (< (len out) (sizeof Pr1IstftExtBand))) (return -1))
-      (let ((mag i64 (bit-and sp_bits 9223372036854775807)))
-        (if (or (= mag 0) (>= mag 9218868437227405312))
-          (progn
-            (field-put! Pr1IstftExtBand ew out 0 0)
-            (field-put! Pr1IstftExtBand band out 0 0)
-            (field-put! Pr1IstftExtBand bc out 0 -960)
-            (return 0)))
-        (let* ((ew i64 (call-leaf is_f64_ilogb mag))
-               (b0 i64 (udiv (+ ew 1200) 480))
-               (b i64 (if (> b0 4) 4 b0))
-               (bc i64 (+ -960 (* 480 b))))
-          (field-put! Pr1IstftExtBand ew out 0 ew)
-          (field-put! Pr1IstftExtBand band out 0 b)
-          (field-put! Pr1IstftExtBand bc out 0 bc)
-          (return 1))))))
+            (return 0)))))))
 
 ;; Extreme-mode frame spectrum scanner and magnitude band masker.
 (def xa-pr1-istft-ext-b-src ()
@@ -549,3 +496,243 @@
           (field-put! Pr1IstftMaskOut lo_cut_bits out 0 lo_cut)
           (field-put! Pr1IstftMaskOut s_in_bits out 0 s_in)
           (return 1))))))
+
+;; Overlap-add seams and constant-overlap (NOLA) window energy tables.
+(def xa-pr1-istft-nola-src ()
+  '(
+    ;; Exact product of two element counts, or -1 (sticky) beyond 2^60.
+    (def- is_mul ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0) (!= (umulh a b) 0) (u> (* a b) 1152921504606846976)) (return -1))
+      (return (* a b)))
+
+    ;; Clear dst, a multiple of eight bytes.
+    (def- is_zero ((dst (slice u8 mut))) -> i64
+      (let ((i i64 0) (nb i64 (len dst)) (z v128 (v128-splat-f32 0.0)))
+        (while (<= i (- nb 16)) (put-v128-f32! dst i z) (set! i (+ i 16)))
+        (if (<= i (- nb 8)) (put-u64! dst i 0))
+        (return 0)))
+
+    ;; dst[i] = sum over ascending frames ff of seam[slot[ff]][pos + i - ff * hop].
+    (def pr1_as_istft_seam ((dst (slice u8 mut)) (seam (slice u8)) (slots (slice u8)) (n_fft i64) (hop i64)
+                            (n_frames i64) (pos i64)) -> i64
+      (if (or (slice-null? dst) (slice-null? seam) (slice-null? slots) (< (len dst) 8) (!= (bit-and (len dst) 7) 0) (< n_fft 1)
+              (< hop 1) (> hop n_fft) (< n_frames 1) (< pos 0) (< (call-leaf is_mul n_frames hop) 0) (> n_fft 65536)
+              (> pos (- (+ (* (- n_frames 1) hop) n_fft) (shr (len dst) 3))) (< (sar (len slots) 2) n_frames))
+        (return -1))
+      (let* ((n i64 (shr (len dst) 3)) (ff i64 (if (< pos n_fft) 0 (udiv (+ (- pos n_fft) hop) hop)))
+             (last i64 (udiv (+ pos (- n 1)) hop)))
+        (if (>= last n_frames) (set! last (- n_frames 1)))
+        (call-leaf is_zero dst)
+        (while (<= ff last)
+          (let* ((at0 i64 (- (* ff hop) pos)) (lo i64 (if (< at0 0) 0 at0)) (hi i64 (+ at0 n_fft))
+                 (slot i64 (load-u32 slots (shl ff 2))) (j i64 0))
+            (if (> hi n) (set! hi n))
+            ;; A frame without a slot is stored as 2^32 - 1, past any buffer.
+            (if (< (sar (len seam) 3) (* (+ slot 1) n_fft)) (return -1))
+            (if (< lo hi)
+              (let ((nb i64 (shl (- hi lo) 3)))
+                (slice-sub d dst (shl lo 3) nb)
+                (slice-sub s seam (shl (+ (* slot n_fft) (- lo at0)) 3) nb)
+                (while (<= j (- nb 8))
+                  (put-f64! d j (f64+ (load-f64 d j) (load-f64 s j)))
+                  (set! j (+ j 8))))))
+          (set! ff (+ ff 1)))
+        (return 0)))
+
+    ;; Exact ilogb for nonzero finite x.
+    (def- is_ilogb ((x f64)) -> i64 (return (call-leaf is_f64_ilogb (bit-and (f64->bits x) 0x7fffffffffffffff))))
+
+    ;; Correctly rounded x * 2^n for finite x: one rounding, at the final multiply.
+    (def- is_ldexp ((x f64) (n i64)) -> f64
+      (if (= (f64-eq x 0.0) 1) (return (f64+ x x)))
+      (let* ((b i64 (f64->bits x)) (e i64 (bit-and (shr b 52) 2047)))
+        (if (= e 0)
+          (progn (set! b (f64->bits (f64* x (bits->f64 0x4350000000000000))))
+                 (set! e (- (bit-and (shr b 52) 2047) 54))))
+        (set! b (bit-and b 0x800fffffffffffff))
+        (set! e (+ e n))
+        (if (> e 2046) (return (f64* (bits->f64 (bit-or b 0x7fe0000000000000)) 1.0e300)))
+        (if (> e 0) (return (bits->f64 (bit-or b (shl e 52)))))
+        (if (< e -53) (return (f64* (bits->f64 (bit-or b 0x0010000000000000)) 1.0e-300)))
+        (return (f64* (bits->f64 (bit-or b (shl (+ e 54) 52))) (bits->f64 0x3c90000000000000)))))
+
+    ;; (w * 2^-bc)^2.
+    (def- is_square ((w f64) (bc i64)) -> f64
+      (let ((v f64 (call-leaf is_ldexp w (- 0 bc)))) (return (f64* v v))))
+
+    ;; Window energy over taps i, i +- hop, ..., scaled by 4^-bc and ignoring taps above
+    ;; hi_cut: tabs = prefix, suffix, and the same two restarted every n_frames hops. Only
+    ;; signals shorter than the window read the last two, so others leave them unwritten.
+    (def pr1_as_istft_energy ((w (slice u8)) (tabs (slice u8 mut)) (hop i64) (n_frames i64) (bc i64) (hi_cut f64)) -> i64
+      (let ((nb i64 (len w)) (hb i64 (shl hop 3)) (i i64 0) (left i64 hop) (blk i64 0))
+        (if (or (slice-null? w) (slice-null? tabs) (< nb 8) (> nb 524288) (!= (bit-and nb 7) 0) (< hop 1) (> hop (shr nb 3))
+                (< n_frames 1) (< (len tabs) (* 4 nb)) (< bc -1200) (> bc 1200)) (return -1))
+        (slice-sub pre tabs 0 nb) (slice-sub suf tabs nb nb) (slice-sub kpre tabs (* 2 nb) nb) (slice-sub ksuf tabs (* 3 nb) nb)
+        (if (>= n_frames (udiv (+ (shr nb 3) (- hop 1)) hop))
+          (progn
+            (while (<= i (- nb 8))
+              (let* ((v f64 (load-f64 w i)) (a f64 (f64-abs v))
+                     (e f64 (if (or (= (f64-gt a 0.0) 0) (= (f64-le a hi_cut) 0)) 0.0 (if (= bc 0) (f64* v v) (call-leaf is_square v bc)))))
+                (put-f64! suf i e)
+                (if (>= i hb) (set! e (f64+ (load-f64 pre (- i hb)) e)))
+                (put-f64! pre i e))
+              (set! i (+ i 8)))
+            (set! i (- (- nb hb) 8))
+            (while (>= i 0)
+              (put-f64! suf i (f64+ (load-f64 suf (+ i hb)) (load-f64 suf i)))
+              (set! i (- i 8)))
+            (return 0)))
+        ;; blk = (i / hop) mod n_frames, left = taps before the next hop.
+        (while (<= i (- nb 8))
+          (let* ((v f64 (load-f64 w i)) (a f64 (f64-abs v))
+                 (e f64 (if (or (= (f64-gt a 0.0) 0) (= (f64-le a hi_cut) 0)) 0.0 (if (= bc 0) (f64* v v) (call-leaf is_square v bc))))
+                 (p f64 e) (kp f64 e))
+            (if (>= i hb)
+              (progn (set! p (f64+ (load-f64 pre (- i hb)) e))
+                     (if (!= blk 0) (set! kp (f64+ (load-f64 kpre (- i hb)) e)))))
+            (put-f64! pre i p) (put-f64! kpre i kp)
+            ;; Park e in suf: the backward pass reads the same squares.
+            (put-f64! suf i e))
+          (set! i (+ i 8)) (set! left (- left 1))
+          (if (= left 0) (progn (set! left hop) (set! blk (+ blk 1)) (if (= blk n_frames) (set! blk 0)))))
+        ;; Now blk = (i / hop + 1) mod n_frames for the tap being visited.
+        (set! i (- nb 8))
+        (set! blk (urem (+ (udiv i hb) 1) n_frames))
+        (set! left (+ (udiv (urem i hb) 8) 1))
+        (while (>= i 0)
+          (let* ((e f64 (load-f64 suf i)) (s f64 e) (ks f64 e))
+            (if (< (+ i hb) nb)
+              (progn (set! s (f64+ (load-f64 suf (+ i hb)) e))
+                     (if (!= blk 0) (set! ks (f64+ (load-f64 ksuf (+ i hb)) e)))))
+            (put-f64! suf i s) (put-f64! ksuf i ks))
+          (set! i (- i 8)) (set! left (- left 1))
+          (if (= left 0) (progn (set! left hop) (set! blk (- (if (= blk 0) n_frames blk) 1)))))
+        (return 0)))
+
+    ;; Combine tabs over the frames covering sample pos: their energies add, or (peak = 1)
+    ;; their maxima win. Every span here is inside raw_len = (n_frames - 1) * hop + n_fft.
+    (def- is_cover ((tabs (slice u8)) (n_fft i64) (hop i64) (n_frames i64) (pos i64) (peak i64)) -> f64
+      (let* ((fl i64 (if (< pos n_fft) 0 (udiv (+ (- pos n_fft) hop) hop))) (fh i64 (udiv pos hop)))
+        (if (>= fh n_frames) (set! fh (- n_frames 1)))
+        (let* ((lo i64 (- pos (* fh hop))) (hi i64 (- pos (* fl hop))))
+          (if (< lo hop) (return (load-f64 tabs (shl hi 3))))
+          (if (>= hi (- n_fft hop)) (return (load-f64 tabs (shl (+ n_fft lo) 3))))
+          (let ((kp f64 (load-f64 tabs (shl (+ (* 2 n_fft) hi) 3))))
+            (if (= (urem (udiv lo hop) n_frames) 0) (return kp))
+            (let ((ks f64 (load-f64 tabs (shl (+ (* 3 n_fft) lo) 3))))
+              (if (= peak 0) (return (f64+ ks kp)))
+              (return (if (= (f64-gt ks kp) 1) ks kp)))))))
+
+    ;; 1 iff tabs (four n_fft tables) can answer is_cover for n samples from pos.
+    (def- is_cover_ok ((tb i64) (n_fft i64) (hop i64) (n_frames i64) (pos i64) (n i64)) -> i64
+      (if (or (< n_fft 1) (> n_fft 65536) (< tb (* 32 n_fft)) (< hop 1) (> hop n_fft) (< n_frames 1) (< pos 0) (< n 0)
+              (< (call-leaf is_mul n_frames hop) 0) (> n (+ (* (- n_frames 1) hop) n_fft))
+              (> pos (- (+ (* (- n_frames 1) hop) n_fft) n))) (return 0))
+      (return 1))
+
+    ;; Reciprocal energy at samples [pos, pos + n). wrap = 1 is the periodic interior:
+    ;; the result goes to dst[pos mod hop] from the suffix table alone. Otherwise a
+    ;; zero-energy endpoint is allowed when center = 0. Returns 0, -1 bad span,
+    ;; -2 overflow, or -3 when overlapping windows vanish.
+    (def pr1_as_istft_inv ((tabs (slice u8)) (dst (slice u8 mut)) (n_fft i64) (hop i64) (n_frames i64) (pos i64) (n i64)
+                           (center i64) (wrap i64) (wmax f64)) -> i64
+      (if (or (slice-null? tabs) (slice-null? dst) (= (call-leaf is_cover_ok (len tabs) n_fft hop n_frames pos n) 0)
+              (< (sar (len dst) 3) (if (= wrap 1) hop n)) (and (= wrap 1) (> n hop))) (return -1))
+      (let ((i i64 0) (last i64 (- (+ (* (- n_frames 1) hop) n_fft) 1)) (r i64 (if (= wrap 1) (urem pos hop) 0)))
+        (while (< i n)
+          (let* ((p i64 (+ pos i))
+                 (e f64 (if (= wrap 1) (load-f64 tabs (shl (+ n_fft r) 3)) (call-leaf is_cover tabs n_fft hop n_frames p 0))) (v f64 0.0))
+            (if (and (= (f64-gt e 0.0) 1) (= (f64-gt (f64* (f64-sqrt e) wmax) 3.1622776601683795e-6) 1))
+              (progn (set! v (f64/ (f64/ 1.0 e) wmax))
+                     (if (>= (bit-and (f64->bits v) 0x7fffffffffffffff) 0x7ff0000000000000) (return -2)))
+              (if (or (= wrap 1) (!= center 0) (and (!= p 0) (!= p last)) (= (f64-eq e 0.0) 0)) (return -3)))
+            (put-f64! dst (shl r 3) v))
+          (set! r (+ r 1))
+          (if (and (= wrap 1) (= r hop)) (set! r 0))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; Extended-range iSTFT: samples sum in 64 bands of 52 binary orders each.
+(def xa-pr1-istft-bands-src ()
+  '(
+    ;; Per-sample window energy e = energy[i] * 4^ew[i]. peak tables pick the scale and
+    ;; one of five energy tables (centers -960 + 480 * b) by exponent. Same results as
+    ;; pr1_as_istft_inv: 0, -1 bad span, -3 vanishing windows.
+    (def pr1_as_istft_ext_energy ((tabs (slice u8)) (energy (slice u8 mut)) (ew (slice u8 mut)) (n_fft i64) (hop i64)
+                                  (n_frames i64) (pos i64) (center i64)) -> i64
+      (let ((n i64 (sar (len energy) 3)) (tb i64 (* 32 n_fft)) (i i64 0) (last i64 (- (+ (* (- n_frames 1) hop) n_fft) 1)))
+        (if (or (slice-null? tabs) (slice-null? energy) (slice-null? ew) (< n 1) (< (sar (len ew) 2) n)
+                (= (call-leaf is_cover_ok (sdiv (len tabs) 6) n_fft hop n_frames pos n) 0)) (return -1))
+        (slice-sub peak tabs 0 tb)
+        (while (< i n)
+          (let* ((p i64 (+ pos i)) (top f64 (call-leaf is_cover peak n_fft hop n_frames p 1)) (e f64 0.0) (x i64 0)
+                 (m i64 (bit-and (f64->bits top) 0x7fffffffffffffff)))
+            (if (and (!= m 0) (< m 0x7ff0000000000000))
+              (let* ((lg i64 (call-leaf is_f64_ilogb m))
+                     (b i64 (if (> (udiv (+ lg 1200) 480) 4) 4 (udiv (+ lg 1200) 480))))
+                (slice-sub bt tabs (* (+ b 1) tb) tb)
+                (set! x lg)
+                (set! e (call-leaf is_ldexp (call-leaf is_cover bt n_fft hop n_frames p 0) (* 2 (- (- (* 480 b) 960) lg))))))
+            (if (and (= (f64-gt e 0.0) 1)
+                     (or (> x -18) (= (f64-gt (f64* (f64-sqrt e) (call-leaf is_ldexp 1.0 x)) 3.1622776601683795e-6) 1)))
+              (progn (put-f64! energy (shl i 3) e) (put-u32! ew (shl i 2) (bit-and x 0xffffffff)))
+              (if (and (= center 0) (or (= p 0) (= p last)) (= (f64-eq e 0.0) 1))
+                (progn (put-f64! energy (shl i 3) 0.0) (put-u32! ew (shl i 2) 0))
+                (return -3))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Add frame z / M * win * 2^fe / 4^ew to the bands; re and im hold its even and odd samples. at0 is the frame's first sample
+    ;; relative to the output. Each term lands in the band holding its exponent, exactly.
+    (def pr1_as_istft_ext_add ((re (slice u8)) (im (slice u8)) (win (slice u8)) (energy (slice u8)) (ew (slice u8)) (bands (slice u8 mut))
+                               (at0 i64) (fe i64)) -> i64
+      (let ((nb i64 (len win)) (n i64 (sar (len energy) 3)) (j i64 0))
+        (if (or (slice-null? re) (slice-null? im) (slice-null? win) (slice-null? energy) (slice-null? ew) (slice-null? bands) (< nb 16) (> nb 524288)
+                (!= (bit-and nb 15) 0) (< (len re) (shr nb 1)) (< (len im) (shr nb 1)) (< n 1) (> n 1152921504606846976) (< (sar (len ew) 2) n) (< (sar (len bands) 9) n)
+                (> at0 1152921504606846976) (< at0 -1152921504606846976) (> fe 4096) (< fe -4096)) (return -1))
+        (let ((inv f64 (f64/ 1.0 (i64->f64 (shr nb 4)))) (end i64 (if (< (- n at0) (shr nb 3)) (- n at0) (shr nb 3))))
+          (if (< at0 0) (set! j (- 0 at0)))
+          (while (< j end)
+            (let ((x f64 (f64* (if (= (bit-and j 1) 0) (load-f64 re (shl (shr j 1) 3)) (load-f64 im (shl (shr j 1) 3))) inv)) (w f64 (load-f64 win (shl j 3))) (i i64 (+ at0 j)))
+              (if (and (= (f64-eq (load-f64 energy (shl i 3)) 0.0) 0) (= (f64-eq w 0.0) 0) (= (f64-eq x 0.0) 0))
+                (let* ((we i64 (call-leaf is_ilogb w)) (term f64 (f64* x (call-leaf is_ldexp w (- 0 we)))))
+                  (if (= (f64-eq term 0.0) 0)
+                    (let* ((te i64 (call-leaf is_ilogb term)) (xe i64 (sar (shl (load-u32 ew (shl i 2)) 32) 32))
+                           (e i64 (+ (- (+ fe we) (* 2 xe)) te)))
+                      (if (>= e -1144)
+                        (let* ((b i64 (if (> (udiv (+ e 1144) 52) 63) 63 (udiv (+ e 1144) 52))) (p i64 (shl (+ (shl i 6) b) 3)))
+                          (put-f64! bands p (f64+ (load-f64 bands p)
+                                                  (call-leaf is_ldexp term (- (- e (- (* 52 b) 1144)) te)))))))))))
+            (set! j (+ j 1))))
+        (return 0)))
+
+    ;; Fold each sample's bands from the top, renormalizing after every addition, and
+    ;; divide by its energy. Returns 0, -1 bad span, or -2 if a sample overflows.
+    (def pr1_as_istft_ext_sum ((bands (slice u8)) (energy (slice u8)) (dst (slice u8 mut))) -> i64
+      (let ((n i64 (sar (len dst) 3)) (i i64 0))
+        (if (or (slice-null? bands) (slice-null? energy) (slice-null? dst) (< n 0) (< (sar (len energy) 3) n) (< (sar (len bands) 9) n))
+          (return -1))
+        (while (< i n)
+          (let ((den f64 (load-f64 energy (shl i 3))) (m f64 0.0) (e i64 0) (b i64 63))
+            (slice-sub row bands (shl i 9) 512)
+            (if (= (f64-eq den 0.0) 0)
+              (while (>= b 0)
+                (let ((v f64 (load-f64 row (shl b 3))) (bc i64 (- (* 52 b) 1144)))
+                  (if (= (f64-eq v 0.0) 0)
+                    (if (= (f64-eq m 0.0) 1)
+                      (let ((k i64 (call-leaf is_ilogb v)))
+                        (set! m (call-leaf is_ldexp v (- 0 k))) (set! e (+ bc k)))
+                      (progn
+                        (if (> (- bc e) -1074) (set! m (f64+ m (call-leaf is_ldexp v (- bc e)))))
+                        (if (= (f64-eq m 0.0) 1)
+                          (set! e 0)
+                          (let ((k i64 (call-leaf is_ilogb m)))
+                            (set! m (call-leaf is_ldexp m (- 0 k))) (set! e (+ e k))))))))
+                (set! b (- b 1))))
+            (if (= (f64-eq m 0.0) 1)
+              (set! m 0.0)
+              (set! m (call-leaf is_ldexp (f64/ m den) e)))
+            (if (>= (bit-and (f64->bits m) 0x7fffffffffffffff) 0x7ff0000000000000) (return -2))
+            (put-f64! dst (shl i 3) m))
+          (set! i (+ i 1)))
+        (return 0)))))

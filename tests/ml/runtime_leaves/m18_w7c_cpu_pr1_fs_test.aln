@@ -2,12 +2,12 @@
 ;;; tests/ml/runtime_leaves/m18_w7c_cpu_pr1_fs_test.aln
 ;;; Certification suite for Wave 7C freestanding Typed Alien-S CPU PR #1 leaves:
 ;;;   - ext/ml/kernels/rt_cpu_pr1_leaves.aln (17 GLOBAL HIDDEN pr1_as_* symbols)
-;;;   - ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln (10 GLOBAL HIDDEN pr1_as_istft_* symbols)
+;;;   - ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln (14 GLOBAL HIDDEN pr1_as_istft_* symbols: 8 planners here, 6 FP kernels in m70)
 ;;; Verifies x86-64-none (elf64) + aarch64-none (elf64 + macho64) --strict-unpriv, 0 UND, 0 relocs,
-;;; exact 17+10=27 symbol-name census across ELF64 and Mach-O64 (LC_SYMTAB), --batch-w2 w7c & w1b,
-;;; 5-source freshness + .o SHA-256 sidecars + 27/27 local presence + 0/27 leaked dynsyms on BOTH
+;;; exact 17+14=31 symbol-name census across ELF64 and Mach-O64 (LC_SYMTAB), --batch-w2 w7c & w1b,
+;;; 5-source freshness + .o SHA-256 sidecars + 31/31 local presence + 0/31 leaked dynsyms on BOTH
 ;;; alien-ml-rt and libalien_ml_rt.{so,dylib} (explicit [SKIP] when unbuilt on a clean checkout),
-;;; 27/27 direct Pure-Alien C-ABI tests, GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind
+;;; 25/25 direct Pure-Alien C-ABI tests, GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind
 ;;; Memcheck, live FE_OVERFLOW + x86 DAZ FE_DIVBYZERO trapping tests, R2/R3 regressions, and #error.
 
 (import sh :as sh)
@@ -27,12 +27,13 @@
         "pr1_as_conv2d_co_bounds" "pr1_as_conv2d_job_coords" "pr1_as_conv_t2d_plan"
         "pr1_as_pack" "pr1_as_gemm" "pr1_as_sparse"))
 
-;; Exact list of 10 GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln.
+;; Exact list of 14 GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln.
 (def- w7c-istft-syms () -> (list str)
   (list "pr1_as_istft_plan" "pr1_as_istft_fill_seam_slots" "pr1_as_istft_scan_win"
-        "pr1_as_istft_nola_sel" "pr1_as_istft_pass2_seg" "pr1_as_istft_ext_plan"
-        "pr1_as_istft_ext_build_max_tabs" "pr1_as_istft_ext_nola_band"
-        "pr1_as_istft_ext_scan_frame" "pr1_as_istft_ext_band_mask"))
+        "pr1_as_istft_pass2_seg" "pr1_as_istft_ext_plan" "pr1_as_istft_ext_build_max_tabs"
+        "pr1_as_istft_ext_scan_frame" "pr1_as_istft_ext_band_mask"
+        "pr1_as_istft_seam" "pr1_as_istft_energy" "pr1_as_istft_inv"
+        "pr1_as_istft_ext_energy" "pr1_as_istft_ext_add" "pr1_as_istft_ext_sum"))
 
 ;; Reads little-endian u32 from byte string b at offset off.
 (def- rd-u32-le ((b str) (off i64)) -> i64
@@ -113,7 +114,7 @@
                      "--src" src "--quoted-def" "auto" "--visibility" "hidden" "--no-cache"
                      "--target" tgt "--format" fmt "--platform" "macos" "--minos" "14.0"
                      "--out" out-o "--alien" al "--compiler" comp "--verifier" vf))
-         (cmd (if (s/ends-with src "rt_cpu_pr1_leaves.aln") (append argv (list "--allow-fp-simd")) argv))
+         (cmd (append argv (list "--allow-fp-simd")))
          (r (sh/exec-cmd cmd "")))
     (chk! (cat "build " name " (" tgt "/" fmt "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
     (chk! (cat "missing output " name) (sh/file-p out-o))
@@ -257,7 +258,7 @@
              (assert-present-no-leak! bin all-syms
                (collect-nm-syms (s/split-lines (at ra 1)) (map))
                (collect-nm-syms (s/split-lines (at rd 1)) (map)))
-             (print (cat "[OK] Fresh " bin ": all 27/27 W7C symbols locally present, 0/27 leaked dynsyms, .o SHA-256 verified"))
+             (print (cat "[OK] Fresh " bin ": all 31/31 W7C symbols locally present, 0/31 leaked dynsyms, .o SHA-256 verified"))
              t)))
         ((not (and (stringp nm) (stringp re)))
          (progn (print (cat "[SKIP] Runtime artifact symbol audit on " bin ": nm or readelf not found")) t))
@@ -266,8 +267,8 @@
                 (_rc (chk! (cat "readelf -sW failed on " bin ": " (at rs 2)) (fx= (at rs 0) 0)))
                 (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
            (assert-present-no-leak! bin all-syms (car maps) (cdr maps))
-           (print (cat "[OK] Fresh " bin ": 27/27 " (if is-so "LOCAL" "GLOBAL HIDDEN")
-                       " in .symtab, 0/27 in .dynsym, .o SHA-256 verified"))
+           (print (cat "[OK] Fresh " bin ": 31/31 " (if is-so "LOCAL" "GLOBAL HIDDEN")
+                       " in .symtab, 0/31 in .dynsym, .o SHA-256 verified"))
            t))))))
 
 ;; Verifies cross-target symbol census (Mach-O64 LC_SYMTAB + ELF64 x86-64/AArch64) and runtime artifacts.
@@ -280,14 +281,14 @@
                    (t "ext/ml/build/libalien_ml_rt.so"))))
     (audit-macho-symtab! m1 p-syms)
     (audit-macho-symtab! m2 i-syms)
-    (print "[OK] Exact 17+10=27 Mach-O64 LC_SYMTAB symbol census passed (0 UND, all N_PEXT)")
+    (print "[OK] Exact 17+14=31 Mach-O64 LC_SYMTAB symbol census passed (0 UND, all N_PEXT)")
     (if (and (not is-mac) (stringp (sh/which "nm")) (stringp (sh/which "readelf")))
       (progn
         (audit-elf-obj-census! x1 p-syms)
         (audit-elf-obj-census! x2 i-syms)
         (audit-elf-obj-census! a1 p-syms)
         (audit-elf-obj-census! a2 i-syms)
-        (print "[OK] Exact 17+10=27 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all HIDDEN)"))
+        (print "[OK] Exact 17+14=31 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all HIDDEN)"))
       (print "[SKIP] ELF64 symbol census: skipped (non-ELF host or nm/readelf not found)"))
     (audit-rt-artifact! "ext/ml/build/alien-ml-rt" nil is-mac all-syms)
     (audit-rt-artifact! so t is-mac all-syms)
@@ -343,11 +344,9 @@
       "(extern-c p-ip \"pr1_as_istft_plan\" ((v c-ptr) (vl i64) (dt i64) (rn i64) (in_ i64) (wn i64) (nt i64) (o c-ptr) (ol i64) (tb c-ptr) (tl i64)) -> i64)"
       "(extern-c p-ss \"pr1_as_istft_fill_seam_slots\" ((pl c-ptr) (pl_ i64) (tb c-ptr) (tl i64) (ss c-ptr) (sl i64)) -> i64)"
       "(extern-c p-sw \"pr1_as_istft_scan_win\" ((w c-ptr) (wl i64) (ws i64) (mnz i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c p-ns \"pr1_as_istft_nola_sel\" ((nf i64) (nf_ i64) (hp i64) (ps i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c p-p2 \"pr1_as_istft_pass2_seg\" ((tb c-ptr) (tl i64) (ne i64) (ps i64) (pe i64) (il i64) (ih i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c p-ep \"pr1_as_istft_ext_plan\" ((nf i64) (ws i64) (nb i64) (el i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c p-mt \"pr1_as_istft_ext_build_max_tabs\" ((w c-ptr) (wl i64) (ws i64) (nf i64) (hp i64) (fr i64) (wp c-ptr) (wpl i64) (tb c-ptr) (tl i64)) -> i64)"
-      "(extern-c p-nb \"pr1_as_istft_ext_nola_band\" ((sp i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c p-sf \"pr1_as_istft_ext_scan_frame\" ((rf c-ptr) (rl i64) (im c-ptr) (il i64) (nb i64) (mnz i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c p-bm \"pr1_as_istft_ext_band_mask\" ((rf c-ptr) (rl i64) (im c-ptr) (il i64) (nb i64) (mb i64) (fm i64) (hc i64) (mnz i64) (rb c-ptr) (rbl i64) (ib c-ptr) (ibl i64) (o c-ptr) (ol i64)) -> i64)"
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"W7C CABI FAIL: \" msg))))")
@@ -404,21 +403,19 @@
       "    (chk! \"istft_scan_win normal\" (fx= (p-sw w 16 2 1 out 16) 0))"
       "    (ffi-write-i64 w 0 9218868437227405312) (chk! \"istft_scan_win +Inf -> -1\" (fx= (p-sw w 16 2 1 out 16) -1))"
       "    (ffi-write-i64 w 0 0) (ffi-write-i64 w 8 0) (chk! \"istft_scan_win zero -> -2\" (fx= (p-sw w 16 2 1 out 16) -2))"
-      "    (chk! \"istft_nola_sel\" (and (fx= (p-ns 64 64 16 100 out 40) 0) (fx= (ffi-read-i64-fx out 32) 0)))"
       "    (chk! \"istft_pass2_seg\" (fx= (p-p2 tb 2048 1 0 100 48 1008 out 32) 0))"
       "    (chk! \"istft_ext_plan\" (and (fx= (p-ep 8 8 5 16 out 32) 0) (fx> (ffi-read-i64-fx out 24) 0)))"
       "    (ffi-write-i64 w 0 4607182418800017408) (ffi-write-i64 w 8 4611686018427387904) (ffi-write-i64 w 16 4607182418800017408) (ffi-write-i64 w 24 4607182418800017408)"
       "    (chk! \"istft_ext_build_max_tabs\" (fx= (p-mt w 32 4 4 2 2 wp 32 mt 128) 0))"
-      "    (chk! \"istft_ext_nola_band DBL_TRUE_MIN\" (and (fx= (p-nb 1 out 24) 1) (fx= (ffi-read-i64-fx out 0) -1074)))"
       "    (ffi-write-i64 rf 0 1) (ffi-write-i64 rf 8 9218868437227405311)"
       "    (chk! \"istft_ext_scan_frame spread\" (and (fx= (p-sf rf 16 im 16 2 1 out 24) 1) (fx= (ffi-read-i64-fx out 16) 1)))"
       "    (chk! \"istft_ext_band_mask DBL_MAX\" (and (fx= (p-bm rf 16 im 16 2 1 9218868437227405311 9218868437227405312 1 rb 16 ib 16 out 24) 1) (fx= (ffi-read-i64-fx out 0) 1023)))"
       "    (c-free v) (c-free pl) (c-free tb) (c-free ss) (c-free w) (c-free wp) (c-free mt) (c-free out) (c-free rf) (c-free im) (c-free rb) (c-free ib))"
-      "  (print \"[OK] Direct Pure-Alien C-ABI W7C iSTFT leaves (10/10)\") t)"
+      "  (print \"[OK] Direct Pure-Alien C-ABI W7C iSTFT planner leaves (8/8)\") t)"
       "(def main () -> i64 (!io !ffi) (test-ops1-7!) (test-conv-panels!) (test-istft!) (print \"W7C_DIRECT_CABI_OK\") 0)")
     "\n"))
 
-;; Runs 27/27 direct Pure-Alien C-ABI driver linked with native-format W7C leaf objects.
+;; Runs 25/25 direct Pure-Alien C-ABI driver linked with native-format W7C leaf objects.
 (def- run-direct-cabi! ((tmp str) (o1 str) (o2 str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((al (find-tool "alien"))
          (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
@@ -454,7 +451,6 @@
       "typedef struct { int64_t r0, r1; } Pr1Range;"
       "typedef struct { int64_t lo, hi; } RtPr1Nf1d;"
       "typedef struct { int64_t kh_lo, kh_hi, kw_lo, kw_hi; } RtPr1Nf2d;"
-      "typedef struct { int64_t fl, fh, tap_lo, tap_hi, mode; } Pr1IstftNolaSel;"
       "extern int64_t pr1_as_worker_range(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t pr1_as_pad1d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t pr1_as_pad2d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
@@ -472,11 +468,9 @@
       "extern int64_t pr1_as_istft_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pr1_as_istft_fill_seam_slots(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pr1_as_istft_scan_win(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pr1_as_istft_nola_sel(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t pr1_as_istft_pass2_seg(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t pr1_as_istft_ext_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t pr1_as_istft_ext_build_max_tabs(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pr1_as_istft_ext_nola_band(int64_t, uint8_t *, int64_t);"
       "extern int64_t pr1_as_istft_ext_scan_frame(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t pr1_as_istft_ext_band_mask(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
       "static void test_taps_and_r2_math(void) {"
@@ -517,11 +511,6 @@
       "  assert(pr1_as_worker_range(INT64_MAX - 1, INT64_MAX - 2, INT64_MAX, (uint8_t *)&rg, 16) == 0 && rg.r0 == INT64_MAX - 3 && rg.r1 == INT64_MAX - 2);"
       "  assert(pr1_as_worker_range(INT64_MAX - 1, INT64_MAX - 1, INT64_MAX, (uint8_t *)&rg, 16) == 0 && rg.r1 == INT64_MAX - 1);"
       "  assert(pr1_as_worker_range((1LL << 33) - 1, 1LL << 31, 1LL << 33, (uint8_t *)&rg, 16) == 0 && rg.r0 == (1LL << 31) - 1 && rg.r1 == (1LL << 31));"
-      "  /* R2 H3/M2: istft_nola_sel OOB pos rejection & overflow-free tap_hi + hop. */"
-      "  Pr1IstftNolaSel ns = {0};"
-      "  assert(pr1_as_istft_nola_sel(1, 8, 2, 8, (uint8_t *)&ns, sizeof(ns)) < 0);"
-      "  assert(pr1_as_istft_nola_sel(4, 4, 2, 10, (uint8_t *)&ns, sizeof(ns)) < 0);"
-      "  assert(pr1_as_istft_nola_sel(1, (1LL << 62) + 10, (1LL << 62) + 5, (1LL << 62) + 9, (uint8_t *)&ns, sizeof(ns)) == 0 && ns.mode == 1);"
       "  /* R2 H1-Neon: istft_ext_plan rejects non-pow2 n_fft and n_bins != n_fft/2 + 1. */"
       "  uint8_t ep[32];"
       "  assert(pr1_as_istft_ext_plan(8, 8, INT64_MAX, 16, ep, 32) < 0);"
@@ -544,7 +533,7 @@
       "}")
     "\n"))
 
-;; C11 parity harness part 2: NF/iSTFT sweeps, single-invalid-field hostile neg-len/UINT64_MAX tests for all 24 leaves, + main.
+;; C11 parity harness part 2: NF/iSTFT sweeps, single-invalid-field hostile neg-len/UINT64_MAX tests for the 25 planner, scan and panel leaves, + main.
 (def- c11-parity-part2 () -> str
   (string-join
     (list
@@ -560,7 +549,7 @@
       "  double win[4] = {1e200, 1.0, 2.0, 0.5}, wpad[4], mt[16];"
       "  assert(pr1_as_istft_ext_build_max_tabs((const uint8_t *)win, sizeof(win), 4, 4, 2, 3, (uint8_t *)wpad, sizeof(wpad), (uint8_t *)mt, sizeof(mt)) == 0);"
       "  assert(mt[0] == 1e200 && mt[1] == 1.0 && mt[2] == 1e200 && mt[3] == 1.0 && mt[6] == 2.0 && mt[7] == 0.5);"
-      "  /* Single-invalid-field hostile negative slice lengths & UINT64_MAX checks on all 24 live leaves (zero SIGILL). */"
+      "  /* Single-invalid-field hostile negative slice lengths & UINT64_MAX checks on every live leaf here (zero SIGILL). */"
       "  uint8_t b[2048]; memset(b, 0, sizeof(b));"
       "  int64_t n1 = -1, imin = INT64_MIN, imax = INT64_MAX, umax = (int64_t)UINT64_MAX;"
       "  int64_t vp1[5] = {2, 4, 1, 1, 0}, vp2[6] = {1, 2, 2, 1, 1, 0}, vrp[4] = {2, 4, 8, 0};"
@@ -589,14 +578,11 @@
       "  assert(pr1_as_istft_fill_seam_slots((const uint8_t *)pl, sizeof(pl), (const uint8_t *)tabs, n1, (uint8_t *)ss, sizeof(ss)) < 0);"
       "  assert(pr1_as_istft_fill_seam_slots((const uint8_t *)pl, sizeof(pl), (const uint8_t *)tabs, 2048, (uint8_t *)ss, n1) < 0);"
       "  assert(pr1_as_istft_scan_win((const uint8_t *)win, n1, 4, 1, b, 16) < 0 && pr1_as_istft_scan_win((const uint8_t *)win, 32, 4, 1, b, n1) < 0 && pr1_as_istft_scan_win((const uint8_t *)win, 32, 4, 0, b, 16) < 0);"
-      "  assert(pr1_as_istft_nola_sel(4, 4, 2, 0, b, n1) < 0 && pr1_as_istft_nola_sel(4, 4, 8, 0, b, 40) < 0);"
-      "  assert(pr1_as_istft_nola_sel(4, 4, 2, imax, b, 40) < 0 && pr1_as_istft_nola_sel(4, 4, 2, -1, b, 40) < 0);"
       "  assert(pr1_as_istft_pass2_seg((const uint8_t *)tabs, n1, 1, 0, 10, 0, 10, b, 32) < 0 && pr1_as_istft_pass2_seg((const uint8_t *)tabs, 2048, 1, 0, 10, 0, 10, b, n1) < 0);"
       "  assert(pr1_as_istft_ext_plan(8, 8, 5, 16, b, n1) < 0);"
       "  assert(pr1_as_istft_ext_build_max_tabs((const uint8_t *)win, n1, 4, 4, 2, 3, (uint8_t *)wpad, 32, (uint8_t *)mt, 128) < 0);"
       "  assert(pr1_as_istft_ext_build_max_tabs((const uint8_t *)win, 32, 4, 4, 2, 3, (uint8_t *)wpad, n1, (uint8_t *)mt, 128) < 0);"
       "  assert(pr1_as_istft_ext_build_max_tabs((const uint8_t *)win, 32, 4, 4, 2, 3, (uint8_t *)wpad, 32, (uint8_t *)mt, n1) < 0);"
-      "  assert(pr1_as_istft_ext_nola_band(1, b, n1) < 0 && pr1_as_istft_ext_nola_band(umax, b, 24) == 0 && pr1_as_istft_ext_nola_band(9218868437227405312LL, b, 24) == 0);"
       "  assert(pr1_as_istft_ext_scan_frame(b, n1, b, 16, 2, 1, b, 24) < 0 && pr1_as_istft_ext_scan_frame(b, 16, b, n1, 2, 1, b, 24) < 0 && pr1_as_istft_ext_scan_frame(b, 16, b, 16, 2, 1, b, n1) < 0 && pr1_as_istft_ext_scan_frame(b, 16, b, 16, 2, 0, b, 24) < 0);"
       "  assert(pr1_as_istft_ext_band_mask(b, 16, b, 16, 2, 0, 4607182418800017408LL, 9218868437227405312LL, 1, b, n1, b, 16, b, 24) < 0);"
       "  assert(pr1_as_istft_ext_band_mask(b, 16, b, 16, 2, 0, 4607182418800017408LL, 9218868437227405312LL, 1, b, 16, b, n1, b, 24) < 0);"
@@ -800,7 +786,7 @@
              (rr (sh/exec-cmd (list bin) "")))
         (chk! (cat "GCC -fstack-protector-all run failed: " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7C_C11_PARITY_OK")))
-        (print "[OK] GCC -fstack-protector-all W7C parity + R2/R3 H1-H3/M1-M4 + 27-leaf hostile harness passed")
+        (print "[OK] GCC -fstack-protector-all W7C parity + R2/R3 H1-H3/M1-M4 + 25-leaf hostile harness passed")
         (if (stringp vg)
           (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
                                        "--errors-for-leak-kinds=definite,indirect" bin) "")))
