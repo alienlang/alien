@@ -97,9 +97,7 @@
   (defmacro sess-reader (s)
     `(lambda ((h i64) (n i64) (rows (list i64))) -> (pair sym any) (byte-read! ,s h n rows)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small pure helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Existing HTTP serving defaults; keep the legacy padding and bucket indices stable.
   (def default-buckets () -> (list i64)
@@ -143,9 +141,7 @@
       ((or (equal s "fp8_w8a8") (equal s "mixed")) 'fp8_w8a8)
       (t nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Request packing (pure, ml.serve_gpu_pack)
-  ;; ---------------------------------------------------------------------------
 
   ;; Zero-copy packing source of a validated application/x-alien-recsys body.
   (def wire-source ((raw str) (nd i64) (nt i64)) -> (vec any)
@@ -189,9 +185,7 @@
     -> (pair i64 (list str))
     (sp/hstu-jagged-plan ws dm h d nl s bucket))
 
-  ;; ---------------------------------------------------------------------------
   ;; hstu_jagged bundle schema
-  ;; ---------------------------------------------------------------------------
 
   ;; Placeholder DLRM config so hstu_jagged manifests reuse the shared format/version/shard checks.
   (def- placeholder-cfg () -> (map str any)
@@ -225,9 +219,7 @@
   (def- dense-model? ((arch sym)) -> bool
     (or (eq arch 'mlp) (eq arch 'esr_2stage)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Numeric conversions and diagnostics parsing
-  ;; ---------------------------------------------------------------------------
 
   ;; Converts raw little-endian f32 bytes to bf16 bytes with round-to-nearest-even (quiet NaN preserved).
   (def f32-raw-to-bf16 ((raw str)) -> str
@@ -251,9 +243,7 @@
   (def parse-plan-info ((payload str)) -> (pair i64 i64)
     (let ((parts (strx/split-ws payload))) (cons (pk/kv-int parts "captures=") (pk/kv-int parts "replays="))))
 
-  ;; ---------------------------------------------------------------------------
   ;; ACR-safe daemon transport (SHM ring, AF_UNIX fallback, blob uploads; no mmap)
-  ;; ---------------------------------------------------------------------------
 
   ;; Live alien-ml-rt session: process handle, AF_UNIX socket, backend, session dir, SHM ring (0 = AF_UNIX), the
   ;; largest host table string before chunked upload, and the daemon pid (0 when unknown; never reaped before stop).
@@ -485,9 +475,7 @@
       (let ((i (strx/index-of (car toks) "=")))
         (kv-map (cdr toks) (if (fx> i 0) (put m (sub (car toks) 0 i) (sub (car toks) (fx+ i 1) (len (car toks)))) m)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Daemon lifecycle
-  ;; ---------------------------------------------------------------------------
 
   ;; Writes an executable launcher exporting ALIEN_ML_PLAN_CGRAPH=1 plus extra KEY=VALUE pairs (single-quoted) that
   ;; records its pid in <launcher>.pid before exec'ing rt-bin (same pid; it exits 97 instead when it cannot), so every
@@ -515,9 +503,7 @@
     (sess-start! (sg-write-launcher! dir rt-bin env) backend
                  (or (equal (sh/getenv "ALIEN_ML_SHM") "0") (sp/member-str "ALIEN_ML_SHM=0" env))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bundle loader
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads, SHA-256 verifies and decodes every shard; returns (ok . (shapes . raws)) without unpacking floats.
   (def- read-shards! ((dir str) (shards (list (pair str str))) (shapes (map str (list i64))) (raws (map str str)))
@@ -867,9 +853,7 @@
   (def- strip-plans ((owned (list i64)) (plans (list i64))) -> (list i64)
     (if (null plans) owned (strip-plans (cdr owned) (cdr plans))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Execution
-  ;; ---------------------------------------------------------------------------
 
   ;; Creates an engine around a loaded model (64 KiB zero block for padding).
   (def sg-engine-new ((sess SgSess) (m GpuModel)) -> GpuEngine
@@ -1099,9 +1083,7 @@
     (gpuengine-with-padded (gpuengine-with-hits (gpuengine-with-last-out eng out-h) (pk/bump-at (gpuengine-hits eng) bi 1))
                            (fx+ (gpuengine-padded eng) pad)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Built-in resident I/O over the session (no ml.runtime import, so ACR HTTP builds use it too)
-  ;; ---------------------------------------------------------------------------
 
   ;; Reserve one fixed-size slot per plan input (binary SHM uploads when the ring is up).
   (def- reserve-inputs! ((s SgSess) (a str) (b str) (dt str)) -> (pair sym any) (!io !fs !net !try)
@@ -1126,9 +1108,7 @@
   (def- byte-read! ((s SgSess) (h i64) (n i64) (rows (list i64))) -> (pair sym any) (!io !fs-ro !net !try)
     (let ((d (sg-download! s h))) (if (eq (car d) 'err) d (cons 'ok (pk/live-values (cdr d) n rows)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Prediction, FIFO micro-batching and warmup
-  ;; ---------------------------------------------------------------------------
 
   ;; Executes requests (each a PredictRequest or validated wire body) in one bucket and splits per request.
   ;; Returns (ok . (per-request eng' bucket b)) or (err . msg). A request whose own outputs hold a NaN or an infinity
@@ -1430,9 +1410,7 @@
            ",\"peak_bytes\":" (iv "peak_bytes") ",\"cuda_allocs\":" (iv "cuda_allocs") "},\"active_handles\":"
            (iv "active_handles") ",\"param_bytes\":" (str (gpumodel-param-bytes m)) "}")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine actor and dynamic micro-batcher
-  ;; ---------------------------------------------------------------------------
 
   ;; Engine actor loop. Messages: (predict from ref req items nnz t0-ns), (metrics from ref), (health from ref),
   ;; (stop from ref). A predict opens a micro-batch that absorbs every queued predict (selective receive, then up to
@@ -1609,9 +1587,7 @@
       t
       (progn (send (at (car metas) 0) (list 'pred-err (at (car metas) 1) 500 emsg)) (reply-errs (cdr metas) emsg))))
 
-  ;; ---------------------------------------------------------------------------
   ;; HTTP/1.1 handling (pure routing over the engine actor)
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates a predict body against the schema; returns (ok . (req items nnz)) or (err . msg). Binary bodies of
   ;; embedding rankers stay raw (zero-copy packing); HSTU bodies are decoded for their jagged rules.
@@ -1692,9 +1668,7 @@
       (vec 200 "application/x-alien-recsys" (rs/encode-predict-response-binary outs (rs/logits-to-probs outs) (at info 3) b lat))
       (vec 200 "application/json" (rs/format-predict-response-tasks outs (at info 2) (at info 3) b lat))))
 
-  ;; ---------------------------------------------------------------------------
   ;; CLI: ACR HTTP server and load generator (binaries built with --acr)
-  ;; ---------------------------------------------------------------------------
 
   ;; Structural record views for acr_http server and client boundaries.
   (type HttpReq

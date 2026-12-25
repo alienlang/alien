@@ -1,10 +1,4 @@
-;;; lib/ml/recsys_serve_core.aln -- Zero-tensor pure RecSys inference serving codec, dynamic micro-batch
-;;; coalescer/splitter, bundle schema validator, and rolling latency/QPS telemetry.
-;;;
-;;; 100% pure (--caps none) with zero ml.tensor/ml.ops/ml.autograd/CUDA dependencies. Used directly
-;;; by lean serving entrypoints (examples/ml/serve_recsys.aln) and re-exported with Tensor-backed
-;;; helpers by the ml.recsys_serve facade. Cohesive macro-free internals live in
-;;; recsys_serve_{util,codec,bundle_raw,plan,recommend}.aln.
+;;; lib/ml/recsys_serve_core.aln -- Pure request codecs, micro-batching, bundle validation and latency/QPS telemetry without tensor or GPU dependencies.
 
 (module ml.recsys_serve_core
   (import str :as strx)
@@ -130,9 +124,7 @@
     (lat-head i64)
     (lat-count i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Request/Response Codec & Validation
-  ;; ---------------------------------------------------------------------------
 
   ;; Parses and validates a single PredictItem JSON object against model feature counts and optional table sizes.
   (def- parse-predict-item ((obj any) (num-dense i64) (num-sparse i64)
@@ -359,9 +351,7 @@
                         (cons 'err "'bundle_dir' must not contain '..' path segments"))
                        (t (cons 'ok raw-dir)))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; DLRM Bundle Config & Weight Schema Validation
-  ;; ---------------------------------------------------------------------------
 
   ;; Serializes a DlrmCfg into a JSON-encodable manifest config map for save-infer-bundle.
   (def dlrm-cfg-to-config-map ((cfg rec/DlrmCfg)) -> (map str any)
@@ -378,9 +368,7 @@
   (def parse-dlrm-config-map ((m any)) -> (pair sym any)
     (parse-dlrm-config-map-impl m))
 
-  ;; ---------------------------------------------------------------------------
   ;; Dynamic Micro-Batch Coalescer, Bucketing, Padding & Output Splitter
-  ;; ---------------------------------------------------------------------------
 
   ;; Flattens requests into a single item list and per-request split lengths (reversed accumulators).
   (def- collect-items-and-splits ((reqs (list PredictRequest)) (items-acc (list PredictItem))
@@ -541,9 +529,7 @@
   (def split-predict-outputs ((flat-logits (list f64)) (split-lengths (list i64))) -> (list (list f64))
     (split-outputs-loop flat-logits split-lengths nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Rolling Telemetry & Latency Histogram (512-sample Ring Buffer)
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes an empty ServeTelemetry state with active bundle version and 512-slot latency ring buffer.
   (def telemetry-init ((active-version i64)) -> ServeTelemetry
@@ -757,21 +743,15 @@
           "recsys_serve_latency_us{quantile=\"0.95\"} " (str (at pcts 1)) "\n"
           "recsys_serve_latency_us{quantile=\"0.99\"} " (str (at pcts 2)) "\n"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure Standalone Inference Bundle Decoder (SHA-256 + .safetensors)
-  ;; ---------------------------------------------------------------------------
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure DLRM PLAN_CREATE_INLINE Op-Sequence Compiler
-  ;; ---------------------------------------------------------------------------
 
   ;; Compiles DLRM dense + interaction + over-arch into a daemon PLAN_CREATE_INLINE spec: (n-inputs out-reg op-lines).
   (def compile-dlrm-plan-spec ((cfg rec/DlrmCfg) (dense-ks (list str)) (bucket-b i64)) -> (list any)
     (compile-dlrm-plan-spec-impl cfg dense-ks bucket-b))
 
-  ;; ---------------------------------------------------------------------------
   ;; Binary Wire Format Codec (Content-Type: application/x-alien-recsys)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff an HTTP Content-Type or Accept header specifies application/x-alien-recsys.
   (def content-type-binary-p ((hdr str)) -> bool
@@ -886,9 +866,7 @@
   ;; Decodes an application/x-alien-recsys binary response into (ok . (logits probs ver batch-size lat-us)).
   (def decode-predict-response-binary ((raw str)) -> (pair sym any) (decode-predict-response-binary-impl raw))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zero-Unpack Bundle Decoder, Sharded Manifests & Memory Estimator
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates all flat tensor shapes against DlrmCfg without unpacking tensor values, returning (ok . dense-ks).
   (def validate-dlrm-raw-shapes ((cfg rec/DlrmCfg) (shapes (map str (list i64)))) -> (pair sym any) (validate-dlrm-raw-shapes-impl cfg shapes))
@@ -911,17 +889,13 @@
   (def dlrm-param-memory-bytes ((cfg rec/DlrmCfg) (quant-mode sym)) -> (pair i64 i64)
     (dlrm-param-memory-bytes-impl cfg quant-mode))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused TBE CSR Packing, TBE FP32 Plan Compiler, and INT8/INT4 Batch Compiler
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes prefix-sum table row offsets [T+1] for packed TBE embedding tables.
   (def table-row-offsets ((table-sizes (list i64))) -> (list i64)
     (table-row-offsets-loop table-sizes 0 (list 0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zero-List Host Packing: unboxed IEEE f32 codec and direct TBE byte packing into presized strbufs
-  ;; ---------------------------------------------------------------------------
 
   ;; Packs an f32-vec into little-endian binary32 bytes through one presized builder (no per-lane lists).
   (def pack-f32-vec-bytes ((fv f32-vec)) -> str
@@ -1008,9 +982,7 @@
             (make-tbepackedbatch b bucket (cdr sp) (strbuf-to-str ds2) (strbuf-to-str is2)
                                  nnz-out (strbuf-to-str os2) n-off))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; v2.5 Fused Plan Compilers (TBE_FWD / TBE_QUANT_FWD + GEMM_EPI / QGEMM + INTERACT_DOT_FWD)
-  ;; ---------------------------------------------------------------------------
 
   ;; Lists the resident (per-model) plan inputs for a DLRM engine in plan order after the 3 request inputs.
   ;; FP32/BF16: tbe.w tbe.row_offs + dense keys; INT8/INT4: tbe.q tbe.p tbe.row_offs + (k.q k.s | bias) per key.
@@ -1040,9 +1012,7 @@
     (let ((engine (if (fx= bits 4) 'int4 'int8)))
       (compile-dlrm-engine-plan-spec cfg engine (dlrm-resident-names engine dense-ks) bucket-b)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Multi-Model Serving Schema (DLRM, MMoE, DCNv2, HSTU ranker)
-  ;; ---------------------------------------------------------------------------
 
   ;; Request-facing feature schema shared by every model type; admission, binary decode and coalescing use it.
   (struct ServeSchema
@@ -1656,9 +1626,7 @@
         rp
         (validate-predict-request-for-schema (cdr rp) schema max-items))))
 
-  ;; ---------------------------------------------------------------------------
   ;; HSTU Request Packing (padded jagged history + candidates)
-  ;; ---------------------------------------------------------------------------
 
   ;; Number of trailing padding sequences of an (l-bkt) HSTU bucket: enough sequences of at most max-s tokens to
   ;; absorb the largest possible tail (below l-bkt / 2, since l-bkt is the smallest power of two >= l-min).
@@ -1775,9 +1743,7 @@
       (let ((fp (shapes-fp32-bytes shapes (map-keys shapes) 0)))
         (cons fp fp))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Live Two-Stage /v1/recommend: config, request parsing and candidate ranking
-  ;; ---------------------------------------------------------------------------
 
   ;; Recommend stage configuration: ANN index file, ranker sparse slot receiving candidate IDs, candidate cap,
   ;; optional feature-preparation spec and the ranker sparse slots its sparse outputs fill (in order).

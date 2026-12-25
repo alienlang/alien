@@ -1,15 +1,4 @@
-;;; lib/ml/recsys_quant_overarch.aln -- Calibrated W8A8 SmoothQuant INT8 TC &
-;;; Wanda 2:4 (mma.sp + Sparse-LoRA) quantized overarch serving for GPU RecSys v3.
-;;;
-;;; Supports DLRM-Large, Wukong-8L (D=1024/2048), and HSTU-12L rankers across 4
-;;; precision modes inside bucketed CUDA Graphs:
-;;;   1. 'bf16      -- CR5 BF16 Dense reference (TBE_FWD_BF16 + cublasGemmEx)
-;;;   2. 'w8a8      -- SmoothQuant W8A8 INT8 TC (rt_cuda_w8a8.h + fused bias/act/quant)
-;;;   3. 'sp24      -- Calibrated Wanda 2:4 (mma.sp) + 50-step KL/BCE Sparse-LoRA
-;;;   4. 'fp8_w8a8  -- Mixed OCP FP8 E4M3FN TBE + SmoothQuant W8A8 Overarch
-;;;
-;;; Every mode enforces fail-closed per-request NaN/Inf isolation (one poisoned row
-;;; yields 'non-finite only for that request; healthy requests stay bit-exact).
+;;; lib/ml/recsys_quant_overarch.aln -- Bucketed BF16, W8A8, Wanda 2:4 and FP8/W8A8 serving with per-request NaN/Inf isolation.
 (module ml.recsys_quant_overarch
   (export
     default-serve-buckets
@@ -66,9 +55,7 @@
   (import ml.math_pure :as mp)
   (import ml.bin_codec :as bc)
 
-  ;; -------------------------------------------------------------------------
   ;; Pure configuration, bucket routing, and VRAM accounting
-  ;; -------------------------------------------------------------------------
 
   ;; Default serving batch bucket ladder for RecSys overarch CUDA Graphs.
   (def default-serve-buckets () -> (list i64) (list 64 256 512 1024 2048 4096))
@@ -107,9 +94,7 @@
            (hd-b (fx* head-params 2)))
       (fx+ tbe-b (fx+ ov-b hd-b))))
 
-  ;; -------------------------------------------------------------------------
   ;; Pure ranking quality metrics (ROC-AUC, BCE, Normalized Entropy, finiteness)
-  ;; -------------------------------------------------------------------------
 
   ;; Numerically stable logistic sigmoid.
   (def sigmoid-f64 ((z f64)) -> f64
@@ -362,9 +347,7 @@
              (auc (if fin (auc-f64-tie sl1 lo2 hi2 (f64-vec-ref sl1 lo2) 0 0 0.0 0 0) 0.0)))
         (mt-metrics-loop sl1 nt q r big (fx+ t-idx 1) hi2 (f64+ sa auc) (f64+ sb bce) (f64+ sn ne)))))
 
-  ;; -------------------------------------------------------------------------
   ;; Binary encoding / decoding helpers
-  ;; -------------------------------------------------------------------------
 
   ;; Pushes unsigned 16-bit integer u in little-endian order into sb with zero string allocation.
   (def- push-u16-le! ((sb !strbuf) (u i64)) -> !strbuf
@@ -471,9 +454,7 @@
              (v (f32-bits->f64 (fxshl u16 16))))
         (unpack-bf16-loop raw (fx+ i 1) n (cons (if (f64= v v) v (f64/ 0.0 0.0)) acc)))))
 
-  ;; -------------------------------------------------------------------------
   ;; Deterministic synthetic multi-task click/ranking benchmark generator
-  ;; -------------------------------------------------------------------------
 
   ;; Deterministic LCG step (61-bit safe positive integer PRNG).
   (def- rng-next ((s i64)) -> i64
@@ -625,9 +606,7 @@
       (let (((sb1 !strbuf) (push-u32-le! sb (fx* i ipb))))
         (gen-uniform-offs (fx+ i 1) n ipb sb1))))
 
-  ;; -------------------------------------------------------------------------
   ;; Daemon RPC & GPU slot helpers
-  ;; -------------------------------------------------------------------------
 
   ;; Unwraps (ok . v) or raises an error with tag.
   (def- must-ok ((tag str) (r (pair sym any))) -> any
@@ -693,9 +672,7 @@
     (let ((npad (fx* (fx/ (fx+ n 15) 16) 16)))
       (fx* (fx/ npad 2) (fx/ k 16))))
 
-  ;; -------------------------------------------------------------------------
   ;; Quantized linear layer (BF16 / SmoothQuant W8A8 / Wanda 2:4)
-  ;; -------------------------------------------------------------------------
 
   ;; Allocates a BF16 linear layer [K -> N] with scaled Xavier init and optional F32 bias.
   (def- make-linear-opt! ((s rt/RtSession) (k i64) (n i64) (act i64) (res-p bool)
@@ -765,9 +742,7 @@
          (let ((_g (rq-gemm-bf16! s x-bf16 (get ly "w_bf16") y-bf16 m n k 0 1)))
            (rq-bias-act! s y-bf16 b r y-bf16 m n act))))))
 
-  ;; -------------------------------------------------------------------------
   ;; Model constructors: DLRM-Large, Wukong-8L (D=1024/2048), HSTU-12L
-  ;; -------------------------------------------------------------------------
 
   ;; Builds TBE embedding table + row offsets on GPU; returns TBE descriptor map.
   (def- make-tbe! ((s rt/RtSession) (n-tables i64) (rows-per-tab i64) (d-emb i64) (seed i64))
@@ -881,9 +856,7 @@
                             (cons wf2 (cons wf1 (cons wo (cons wv (cons wk (cons wq lacc))))))
                             (cons g2 (cons g1 gacc))))))
 
-  ;; -------------------------------------------------------------------------
   ;; Front-end & full-model forward execution (shared by Eager, Calib, CGraph)
-  ;; -------------------------------------------------------------------------
 
   ;; Runs TBE lookup (BF16 warp-TBE or OCP FP8 TBE) into out-slot [B, out-F, D].
   (def- run-tbe-fwd! ((s rt/RtSession) (tbe (map str any)) (mode sym)
@@ -1134,9 +1107,7 @@
   (def- map-vals-i64 ((m (map str i64)) (ks (list str)) (acc (list i64))) -> (list i64)
     (if (null ks) acc (map-vals-i64 m (cdr ks) (cons (get m (car ks)) acc))))
 
-  ;; -------------------------------------------------------------------------
   ;; On-GPU BF16 Training (reaches ROC-AUC ~0.80-0.85, calibrated BCE/NE)
-  ;; -------------------------------------------------------------------------
 
   ;; Allocates Adam state (f32 master, m, v) for a BF16 weight matrix + F32 bias.
   (def- make-adam-layer! ((s rt/RtSession) (ly (map str any))) -> (map str i64) (!io !net !try)
@@ -1209,9 +1180,7 @@
           (_ub (rq-adam-f32! s (get ly "bias") (get ast "gb") (get ast "mb") (get ast "vb") step-buf lr)))
       t))
 
-  ;; -------------------------------------------------------------------------
   ;; SmoothQuant W8A8 Calibration (alpha = 0.5, per-channel migration + PC INT8)
-  ;; -------------------------------------------------------------------------
 
   ;; Calibrates SmoothQuant W8A8 weights and inv_s scales for every overarch layer.
   (def calibrate-w8a8-model! ((s rt/RtSession) (mdl (map str any)) (calib-ds (map str any))
@@ -1323,9 +1292,7 @@
                             (cdr (cdr gs)) xout xin sc sp24-p alpha
                             (cons wf2 (cons wf1 (cons wo (cons wv (cons wk (cons wq acc))))))))))
 
-  ;; -------------------------------------------------------------------------
   ;; Calibrated Wanda 2:4 (mma.sp) + 50-Step KL/BCE Sparse-LoRA Recovery
-  ;; -------------------------------------------------------------------------
 
   ;; Prunes & compresses every overarch layer with Wanda 2:4, then runs n-steps of KL/BCE Sparse-LoRA recovery.
   (def calibrate-sp24-lora-model! ((s rt/RtSession) (mdl (map str any)) (calib-ds (map str any))
@@ -1556,9 +1523,7 @@
            (sh (parse-i64 (nth 1 parts))))
       (put mdl "tbe" (put (put tbe "fp8_q" qh) "fp8_sc" sh))))
 
-  ;; -------------------------------------------------------------------------
   ;; Bucketed CUDA Graph Serving Engine (eager parity, isolation, latency sweep)
-  ;; -------------------------------------------------------------------------
 
   ;; Resolves the active logit head for a precision mode (uses sp24_head for 'sp24).
   (def- model-for-mode ((mdl (map str any)) (mode sym)) -> (map str any)
@@ -1797,9 +1762,7 @@
   (def- rev-onto-f64 ((acc (list f64)) (tail (list f64))) -> (list f64)
     (if (null acc) tail (rev-onto-f64 (cdr acc) (cons (car acc) tail))))
 
-  ;; -------------------------------------------------------------------------
   ;; Teardown (zero leaked CUDA Graphs or tensor slots)
-  ;; -------------------------------------------------------------------------
 
   ;; Frees all captured CUDA Graphs and per-bucket buffers of an engine.
   (def free-engine! ((s rt/RtSession) (eng (map str any))) -> bool (!io !net !try)

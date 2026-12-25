@@ -1,8 +1,4 @@
-;;; lib/ml/dist.aln -- Distributed collectives, DDP, ZeRO-1, FSDP, and 1D Tensor Parallel
-;;;
-;;; Provides process-group lifecycle and collective primitives over alien-ml-rt,
-;;; plus DDP, ZeRO-1 optimizer sharding, FSDP (ZeRO-3) layer-level gather/release,
-;;; and 1D Tensor Parallel MLP with sharded gradient-norm clipping.
+;;; lib/ml/dist.aln -- Process groups and collectives for DDP, ZeRO-1, FSDP and 1D tensor-parallel MLPs.
 
 (module ml.dist
   (import str :as s)
@@ -39,9 +35,7 @@
     (world-size i64)
     (backend str))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small pure helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Converts a symbol or string collective op name to its wire string.
   (def- op-to-str ((op any)) -> str
@@ -67,9 +61,7 @@
            (end (fx+ (fx* r1 q) (fx/ (fx* r1 rem) world-size))))
       (cons start end)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Handle management helpers (zero handle leaks)
-  ;; ---------------------------------------------------------------------------
 
   ;; A contiguous view can still cover only part of its backing allocation.
   (def- full-rt-handle-p ((x ten/Tensor)) -> bool
@@ -176,9 +168,7 @@
             (let ((_free-grads (free-tensor-list! sess (cdr outs)))) lv)
             (cons 'ok (cons (cdr lv) (train/zip-to-map ks (cdr outs) (map)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Process group lifecycle and barrier
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes a distributed process group and returns (ok . DistGroup) or (err . msg).
   (def dist-init! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
@@ -201,9 +191,7 @@
         r
         (cons 'ok (fx+ seq 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Collective communication primitives
-  ;; ---------------------------------------------------------------------------
 
   ;; Emit the RPC and handle cleanup after materialization into rh.
   ;; The RPC uses local in-h; only a successful result computes the output shape.
@@ -392,9 +380,7 @@
     (sharded-embedding-bag-fwd-typed! pg seq local-tables global-vals global-offs
                                       rank-table-counts local-b emb-dim mode 'f32))
 
-  ;; ---------------------------------------------------------------------------
   ;; Distributed Data Parallel (DDP)
-  ;; ---------------------------------------------------------------------------
 
   ;; All-reduces and scales each gradient in canonical sorted key order.
   (def- ddp-sync-grads-loop! ((pg DistGroup) (seq i64) (ks (list str))
@@ -543,9 +529,7 @@
         (ddp-minigpt-update! pg seq cfg params opt-state input-ids target-ids ignore-index lr beta1 beta2 eps wd)
         (cons 'err (cat "ddp-minigpt-step!: " why)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; ZeRO-1 (sharded optimizer states)
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates distinct zero-filled shards on the daemon in one transactional batch.
   (def- zero-shards! ((sess rt/RtSession) (dt sym) (n i64) (param-too bool)) -> (pair sym any) (!io !fs !net !try)
@@ -683,9 +667,7 @@
                               (fx+ step 1) (s/sort-strings ks) nil lr beta1 beta2 eps wd (map) (map) (map))
             (cons 'err (cat "zero1-step!: " why)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; FSDP (ZeRO-3) with layer-level gather/release
-  ;; ---------------------------------------------------------------------------
 
   ;; Shards each layer weight in ks to its 1/W flat shard on alien-ml-rt.
   (def- fsdp-shard-loop! ((pg DistGroup) (layer-params any) (ks (list str))
@@ -868,9 +850,7 @@
             (fsdp-mlp-update! pg seq shard-params shard-opt x targets lr beta1 beta2 eps wd)
             (cons 'err (cat "fsdp-mlp-step!: " why)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1D Tensor Parallel (ColParallelLinear -> SiLU -> RowParallelLinear)
-  ;; ---------------------------------------------------------------------------
 
   ;; Shards a column-parallel linear weight (out, in) and optional bias (out,) across pg.
   (def tp-shard-col! ((pg DistGroup) (w-full ten/Tensor) (b-full (? ten/Tensor))) -> (pair sym any)
@@ -997,9 +977,7 @@
                                 cs-r)
                               (cons 'ok (list (cdr cr-r) (cdr cs-r) total-norm seq1))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Multi-strategy Sharded EmbeddingBag Forward + Backward (table / row / col)
-  ;; ---------------------------------------------------------------------------
 
   ;; Table-wise sharded EmbeddingBag forward + backward (uncompressed when qdt=nil, else QComms).
   (def- sharded-eb-table-wise-impl! ((who str) (pg DistGroup) (seq i64)
@@ -1291,9 +1269,7 @@
     (sharded-eb-fwd-bwd-impl! "sharded-embedding-bag-fwd-bwd!" pg seq strategy local-tables global-vals
                               global-offs local-dout rank-counts local-b emb-dim mode nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bucketed DDP Gradient AllReduce (PyTorch DDP bucket_cap_bytes style)
-  ;; ---------------------------------------------------------------------------
 
   ;; Pure planner grouping sorted, de-duplicated parameter keys into contiguous buckets up to bucket-cap-bytes.
   (def ddp-bucket-plan ((param-keys (list str)) (local-grads any) (bucket-cap-bytes i64)) -> (list (list str))
@@ -1352,9 +1328,7 @@
                    (scale (if (num/f64-le global-valid 0.0) 0.0 (f64/ 1.0 global-valid))))
               (ddp-sync-buckets-loop! pg seq1 buckets local-grads scale (map))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Quantized AllToAllv (QComms: bf16 / f16 / row-wise affine int8)
-  ;; ---------------------------------------------------------------------------
 
   ;; Pure helper returning expected wire payload bytes sent by my-rank for send-splits.
   (def qcomms-wire-bytes ((send-splits (list i64))

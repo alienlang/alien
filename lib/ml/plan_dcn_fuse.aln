@@ -42,9 +42,7 @@
           DcnPlan make-dcnplan dcnplan-p dcnplan-lines dcnplan-out-regs dcnplan-out-dtypes dcnplan-out-shapes
           dcn-fused-plan)
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Positive integer ceiling division.
   (def- cdiv ((a i64) (b i64)) -> i64
@@ -75,9 +73,7 @@
     (let ((v (s/parse-int-strict tok)))
       (if (and (not (null v)) (fixnump v) (fx>= v 0)) v -1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Plan-line pass: tokenized plan, use counts, dtype and numel inference
-  ;; ---------------------------------------------------------------------------
 
   ;; Result of fuse-acc-bgrad-lines: rewritten lines, remapped outputs and the LT_GEMM_ACC / bgradb ops formed.
   (struct PdFused (lines (list str)) (out-regs (list i64)) (n-acc i64) (n-bgrad i64))
@@ -244,9 +240,7 @@
               (if lt (cadr tk) "none") m n kk (equal ta "1") (equal tb "1") (if (and lt (fx= k 11)) (at tk 10) ""))
         nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Plan-line pass: GEMM [+ CAST f32] + EW_BINARY add C -> LT_GEMM_ACC
-  ;; ---------------------------------------------------------------------------
 
   ;; The ref added to register cur by EW_BINARY add line j (either order), or "".
   (def- add-other ((c Pc) (j i64) (cur i64)) -> str
@@ -282,9 +276,7 @@
                         (if (equal odt "") "" (cat " " odt)))
                  nil (if widen (list g w) (list g)) (map)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Plan-line pass: GEMM + REDUCE_AXIS sum B/A over K -> ALLOC + LT_GEMM bgradb/bgrada
-  ;; ---------------------------------------------------------------------------
 
   ;; Index key of "REDUCE_AXIS sum ref d0 d1 d2" in barrier segment seg.
   (def- rkey ((seg i64) (ref str) (d0 i64) (d1 i64) (d2 i64)) -> str
@@ -356,9 +348,7 @@
   (def- before-p ((ref str) (lim i64)) -> bool
     (fx< (plain-reg ref) lim))
 
-  ;; ---------------------------------------------------------------------------
   ;; Plan-line pass: scan, renumber and emit
-  ;; ---------------------------------------------------------------------------
 
   ;; Lines a rewrite touches.
   (def- rw-lines ((r Rw)) -> (list i64)
@@ -516,9 +506,7 @@
           (let* ((c2 (if (fx= n 0) c (make-ctx ls outs dtypes numels))) (r2 (run-pass c2 ls outs 'bgrad big-f32)))
             (make-pdfused (car r2) (cadr r2) n (at r2 2)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; GPU kernels: fused cross forward with an f32 bias, dy = g * x0 with dbias partials, BCE loss
-  ;; ---------------------------------------------------------------------------
 
   ;; Widens half h (0..3) of a packed u64 word w to f32.
   (def- wid ((dt sym) (w any) (h i64)) -> any
@@ -768,9 +756,7 @@
              (put! loss 0 (* (shared-at sl 0) inv_n))
              (put! dsum 0 (shared-at sd 0)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tensor-DAG matcher: DCN-V2 cross layers
-  ;; ---------------------------------------------------------------------------
 
   ;; One matched cross layer: root, x0 / x (activation dtype dt), matmul operands a and b, bias [N], dims; nat marks
   ;; a native 16-bit graph whose add / mul ops each round to dt (fused with the rounding-faithful kernel).
@@ -939,9 +925,7 @@
   (def dcn-collect ((outputs (list ten/Tensor)) (ctx any) (memo any)) -> (list DcnMatch)
     (collect-walk (enter-frames outputs nil) (map) ctx memo nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tensor-DAG matcher: matmul + full-shape residual -> LT_GEMM_ACC
-  ;; ---------------------------------------------------------------------------
 
   ;; One add(matmul(a, b), c) lowered as LT_GEMM_ACC: root, operands, residual c, dims (M flattened over leading
   ;; batch dims when flat) and the shared dtype.
@@ -1008,9 +992,7 @@
   (def acc-collect ((outputs (list ten/Tensor)) (ctx any) (memo any) (big-f32 bool) (half bool)) -> (list AccMatch)
     (acc-walk (enter-frames outputs nil) (map) ctx memo big-f32 half nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tensor-DAG matcher: matmul(A, B) + sum(B, 0) -> bgradb / sum(src, 0) or sum(A, 1) with A=src^T -> bgrada
-  ;; ---------------------------------------------------------------------------
 
   ;; One matmul(a, b) paired with either:
   ;;   * sum(b, axis 0) -> LT_GEMM bgradb (is-a = nil, tb = 0, dbias len N), or
@@ -1119,9 +1101,7 @@
            (r0 (bg-pairs-0 (at w 3) (at w 0) (at w 1) memo (map) nil)))
       (bg-pairs-1 (at w 4) (at w 2) memo (car r0) (cdr r0))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Explicit DCN-V2 plan builder
-  ;; ---------------------------------------------------------------------------
 
   ;; DCN-V2 stack: activation / weight dtype dt, input x dtype, bias dtype, rows x cols activations, layers
   ;; full-rank cross layers, a [1, cols] logit head and (train) mean BCE with every parameter gradient in grad-dt.

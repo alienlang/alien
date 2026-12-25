@@ -35,9 +35,7 @@
           pool-bwd-ptx pool-bwd-name pool-bwd-params
           f32-hex)
 
-  ;; ---------------------------------------------------------------------------
   ;; Shape / dtype envelope (fail closed)
-  ;; ---------------------------------------------------------------------------
 
   ;; True for the supported element dtypes.
   (def fa-dt-ok-p ((dt sym)) -> bool
@@ -72,9 +70,7 @@
   (def fa-threads ((dt sym) (s i64)) -> i64
     (if (eq dt 'f32) 256 (fx* 2 (fa-sp s))))
 
-  ;; ---------------------------------------------------------------------------
   ;; PTX text helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Concatenates a list of line lists.
   (def- cat-lines ((xs (list (list str)))) -> (list str)
@@ -174,9 +170,7 @@
     (cat (string-join (append (list ".version 7.1" ".target sm_80" ".address_size 64" "")
                               (cat-lines entries)) "\n") "\n"))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fail-closed launch guards and the element-aligned scalar path (%p124 .. %p127, %r190 .. %r195, %rd70 .. %rd79)
-  ;; ---------------------------------------------------------------------------
 
   ;; One guard check: lines leaving a violation in %p124, ORed into %p125.
   (def- chk ((lines (list str))) -> (list str)
@@ -352,9 +346,7 @@
   (def- fa-kernel-inline ((hd (list str)) (ps (list any)) (pre (list str)) (body (list str))) -> (list str)
     (append hd (load-params ps 1 100) pre (inline-vec-body body 0 nil) (list (_cu/ins "ret") "}")))
 
-  ;; ---------------------------------------------------------------------------
   ;; cp.async tile loader: rows [0, sp) of a [rows, w] column block into a padded shared tile
-  ;; ---------------------------------------------------------------------------
 
   ;; One loader: element pointer reg, column offset reg, block width w (elements), shared pitch (elements), shared
   ;; byte offset of the tile, element size, register bases (rd: nv u64, r: 2 + nv b32).
@@ -415,9 +407,7 @@
                                    (list (_cu/ins "cp.async.wait_group 0")))
                                  (list (_cu/ins "bar.sync 0")) (funcall comp c so) (list (_cu/ins "bar.sync 0")))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 16-bit forward
-  ;; ---------------------------------------------------------------------------
 
   ;; QK^T column block of the 16-bit kernels (elements).
   (def- dc16 ((d i64) (bwd bool)) -> i64
@@ -765,9 +755,7 @@
                                 (pool-chunk16 dt (if (mode-h-p mode) dt 'f32) s d nthr pbar pv dcv (fx* cv dcv) so (slice-reg ps "m" 1)))))
                 nil)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 16-bit backward
-  ;; ---------------------------------------------------------------------------
 
   ;; Single-stage chunk loop: load chunk c, wait, barrier, compute, barrier.
   (def- pipe1 ((n i64) (ld (fn (i64 i64) (list str))) (comp (fn (i64 i64) (list str)))) -> (list str)
@@ -976,9 +964,7 @@
                                  (stage-store dt "o" (fx/ dc 4) dc pitch (fx+ tb (fx* 2 tile)) s out ldd (u32-reg ps "dvoff" 100) (fx* c dc)))))))
               (if pooled (pooled-dv16 dt s sp d nw (slice-reg ps "g" 1) out (u32-reg ps "dvoff" 100) ldd csum) nil)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Strict f32 SIMT kernels (256 threads, 16 x 16 thread grid, rm x rm register micro-tiles)
-  ;; ---------------------------------------------------------------------------
 
   ;; One f32 staging loader: [rows < s] x w-column block of ptr (column offset off, + bias[boff + col] when bias is
   ;; not "") into shared at sbase (pitch elements, transposed [col][row] when tr); prefetch registers %f(fb + ..).
@@ -1397,9 +1383,7 @@
                                          (list (_cu/ins "bar.sync 0"))))))))
               (if pooled (pooled-dv32 s d ps csum) nil))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Launch guards of the Session Ranker kernels (256 threads)
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks: slice name holds n elements (an immediate).
   (def- chk-imm ((name str) (n i64)) -> (list str)
@@ -1495,9 +1479,7 @@
                          (chk-len "x" "%rd73" t))
                  (chk-prod "out" "%r100" "%r101" t) (chk-loop "%rd73"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Session Ranker row kernels (256 threads; one warp per row, lane columns c = lane + 32 k)
-  ;; ---------------------------------------------------------------------------
 
   ;; Raises unless d is a multiple of 32 in [32, 512] (lane column registers).
   (def- check-row-d ((who str) (d i64) (s i64)) -> bool
@@ -1682,9 +1664,7 @@
   (def- ln-drop-f32 ((ps (list any))) -> (list any)
     (cond ((null ps) nil) ((eq (car (car ps)) 'f32) (ln-drop-f32 (cdr ps))) (t (cons (car ps) (ln-drop-f32 (cdr ps))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small Session Ranker kernels
-  ;; ---------------------------------------------------------------------------
 
   ;; Split column sum entry name (input dtype idt).
   (def colsum-name ((idt sym)) -> str (cat "alien_colsum_" (str idt)))
@@ -1867,9 +1847,7 @@
               (list (_cu/ins "ld.global.nc.f32 %f20, [%rd20]") (_cu/ins "st.global.f32 [%rd21], %f20")
                     (_cu/ins "add.u32 %r7, %r7, %r8") (_cu/ins "bra Lp_top") "Lp_end:" (_cu/ins "ret") "}")))))
 
-  ;; ---------------------------------------------------------------------------
   ;; dtype dispatch
-  ;; ---------------------------------------------------------------------------
 
   ;; Forward kernel of any dtype (bias: strict f32 only; 16-bit kernels take the bias in the QKV GEMM epilogue).
   (def fa-fwd-ptx ((dt sym) (s i64) (d i64) (mode sym) (bias bool)) -> (list str)
