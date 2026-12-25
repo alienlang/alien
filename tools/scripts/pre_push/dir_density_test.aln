@@ -83,14 +83,14 @@
       (vec "main: a file name with a newline is one file" "new work m0; main m0; echo x > \"near/a\nb\"; ci a" nil (to-main) 0 "[PASS]")
       (vec "main: the repository root counts as a directory" "new work m0; main m0; mk . 50 r; ci a" nil (to-main) 1 ". has 51 files")
       (vec "main: growth and shrinking in one push is judged on the result" "new work m0; main m0; mk near 9 n; ci a; g rm -q near/n*; ci b" nil (to-main) 0 "[PASS]")
-      (vec "main: a listed directory only warns while it is over" "new work m0; mk lib/ml 60 c; ci s; main HEAD; echo x > lib/ml/x; ci a" nil (to-main) 0 "[WARN] dir-density: lib/ml has 61 files")
+      (vec "main: a listed directory only warns while it is over" "new work m0; mk bench/ml 60 c; ci s; main HEAD; echo x > bench/ml/x; ci a" nil (to-main) 0 "[WARN] dir-density: bench/ml has 61 files")
       (vec "main: a listed directory that drops to 50 and grows again fails"
-           "new work m0; mk lib 60 c; ci s; g tag -f wide; for i in $(seq 51 60); do g rm -q lib/c$i; done; ci d; g tag -f fits; main fits; echo x > lib/x; ci a" nil (to-main) 1 "lib has 51 files, limit 50 (50 at ")
-      (vec "main: one that drops below 50 and grows past it fails" "new work fits; g rm -q -r lib; mk lib 40 c; ci s; main HEAD; mk lib 60 c; ci a" nil (to-main) 1 "lib has 60 files, limit 50 (40 at ")
-      (vec "staged: a listed directory that dropped to 50 fails too" "new work fits; main fits; echo x > lib/x; g add -A" nil (to-index) 1 "lib has 51 files, limit 50 (50 at ")
-      (vec "pr: a branch from before the drop fails once main fits" "new work wide; echo x > lib/x; ci a; main fits" nil (to-pr) 1 "lib has 51 files, limit 50 (50 at ")
-      (vec "main: a listed directory does not cover the folders below it" "new work m0; mk lib 60 c; ci s; main HEAD; mk lib/game 51 c; ci a" nil (to-main) 1 "lib/game has 51 files, limit 50 (0 at ")
-      (vec "main: a folder at 50 below a listed directory may not grow" "new work m0; mk lib/game 50 c; ci s; main HEAD; echo x > lib/game/x; ci a" nil (to-main) 1 "lib/game has 51 files, limit 50 (50 at ")
+           "new work m0; mk docs 60 c; ci s; g tag -f wide; for i in $(seq 51 60); do g rm -q docs/c$i; done; ci d; g tag -f fits; main fits; echo x > docs/x; ci a" nil (to-main) 1 "docs has 51 files, limit 50 (50 at ")
+      (vec "main: one that drops below 50 and grows past it fails" "new work fits; g rm -q -r docs; mk docs 40 c; ci s; main HEAD; mk docs 60 c; ci a" nil (to-main) 1 "docs has 60 files, limit 50 (40 at ")
+      (vec "staged: a listed directory that dropped to 50 fails too" "new work fits; main fits; echo x > docs/x; g add -A" nil (to-index) 1 "docs has 51 files, limit 50 (50 at ")
+      (vec "pr: a branch from before the drop fails once main fits" "new work wide; echo x > docs/x; ci a; main fits" nil (to-pr) 1 "docs has 51 files, limit 50 (50 at ")
+      (vec "main: a listed directory does not cover the folders below it" "new work m0; mk docs 60 c; ci s; main HEAD; mk docs/game 51 c; ci a" nil (to-main) 1 "docs/game has 51 files, limit 50 (0 at ")
+      (vec "main: a folder at 50 below a listed directory may not grow" "new work m0; mk docs/game 50 c; ci s; main HEAD; echo x > docs/game/x; ci a" nil (to-main) 1 "docs/game has 51 files, limit 50 (50 at ")
       (vec "main: two branches that each fit but merge to 51 fail"
            "new a m0; echo x > near/a; ci a; new b m0; echo x > near/b; ci b; main a; g merge -q -m m a" nil (to-main) 1 "near has 51 files, limit 50")))
 
@@ -188,7 +188,7 @@
   (def- list-cases () -> (list any)
     (let ((ex "p=tools/scripts/pre_push; mkdir -p $p; ex() { echo \"(module dir_density (def- split-exceptions () -> (list any) (list $1)))\" > $p/dir_density.aln; }; "))
       (list
-        (vec "list: introducing the list this check runs with passes" (cat "new work m0; main m0; " ex "ex '(cons \"lib\" \"r\") (cons \"lib/web\" \"r\")'; ci a") nil (to-main) 0 "[PASS]")
+        (vec "list: introducing the list this check runs with passes" (cat "new work m0; main m0; " ex "ex '(cons \"docs\" \"r\") (cons \"ext/ml\" \"r\")'; ci a") nil (to-main) 0 "[PASS]")
         (vec "list: introducing it with another entry fails" (cat ex "ex '(cons \"tests/regress\" \"r\")'; ci b") nil (to-main) 1 "can only get shorter, new: tests/regress")
         (vec "list: dropping an entry passes" (cat "new work m0; " ex "ex '(cons \"a\" \"r\") (cons \"b\" \"r\")'; ci a; main HEAD; ex '(cons \"b\" \"r\")'; ci b") nil (to-main) 0 "[PASS]")
         (vec "list: a new entry fails" (cat ex "main HEAD; ex '(cons \"b\" \"r\") (cons \"c\" \"r\")'; ci c") nil (to-main) 1 "can only get shorter, new: c")

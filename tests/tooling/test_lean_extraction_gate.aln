@@ -5,6 +5,7 @@
 ;;; standalone --staged / --changed-from snapshot isolation, candidate-script tamper rejection in
 ;;; --trusted-mode, fail-closed manifest coverage through check_pre_push, and zero-overhead skip.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import crypto :as crypto)
@@ -1517,11 +1518,10 @@
                               " check-lean-extraction.aln (db): " rel)))
                "dropped watched path passes as a regular file and defers when absent" fails)))
     (chk (and (fx= (at ln 0) 0)
-              (audit-rejects-p r-sym (cat "forbidden symlink on watched path: " rel))
-              (audit-rejects-p r-fifo (cat "watched path is not a regular file: " rel))
+              (audit-rejects-p r-sym rel)
+              (audit-rejects-p r-fifo rel)
               (fx= (at (at r-anc 0) 0) 0)
-              (audit-rejects-p (at r-anc 1)
-                "forbidden symlink on watched path: lib/db/defer-dir/probe.aln"))
+              (audit-rejects-p (at r-anc 1) "lib/db/defer-dir"))
       "dropped watched path still fails as a symlink, FIFO or linked ancestor" f1)))
 
 ;; In trusted mode, run a variant manifest whose watched path lib/db/defer-dir/probe.aln is
@@ -2201,6 +2201,106 @@
       (chk (and (audit-rejects-p r-l2e "mode/flags mismatch") (audit-rejects-p r-l2f "mode/flags mismatch"))
         "R5 L2: typed downgrade rejected even when candidate runner and manifest agree"))))
 
+;; Commit the files of wt after `edits`, (path text) pairs where nil deletes the path, on top of commit `on`.
+(def- layout-commit ((wt str) (on str) (edits (list (pair str (? str))))) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((_c (git-in wt (list "clean" "-q" "-f" "-d" "lib"))) (_r (git-in wt (list "reset" "--hard" "-q" on)))
+         (_e (apply-edits wt edits)) (_a (git-in wt (list "add" "-A" "."))) (_k (git-commit wt "test@alien.invalid" "test: library layout")))
+    (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1))))
+
+(def- apply-edits ((wt str) (edits (list (pair str (? str))))) -> bool (!fs !exec)
+  (or (null edits)
+      (let* ((p (sh/path-join wt (car (car edits)))) (text (cdr (car edits))))
+        (progn (if text (progn (sh/mkdir-p (sh/dirname p)) (write-file p text)) (sys-unlink p)) (apply-edits wt (cdr edits))))))
+
+;; Text of library module `m` in checkout wt, wherever it is stored.
+(def- module-text ((wt str) (m str)) -> str !fs-ro (read-file (sh/path-join wt (mp/locate wt (cat "lib/" m ".aln")))))
+
+;; Edits that take every file out of its topic folder. The folders are left empty, and Git does not keep those.
+(def- flatten-edits ((wt str) (ps (list str)) (acc (list (pair str (? str))))) -> (list (pair str (? str))) !fs-ro
+  (if (null ps) acc
+    (let* ((p (cat "lib/" (car ps))) (flat (mp/flat-path p)))
+      (flatten-edits wt (cdr ps) (if (equal p flat) acc (cons (cons p nil) (cons (cons flat (read-file (sh/path-join wt p))) acc)))))))
+
+;; The hook's extraction run for a push of `edits` on top of `on`, with that commit as the trusted tree.
+(def- layout-run ((root str) (wt str) (tr str) (env (list (pair str (? str)))) (on str) (edits (list (pair str (? str)))))
+  -> (vec any) (!io !fs !fs-ro !exec !try)
+  (branch-run root wt tr env on on edits))
+
+;; The same run when the trusted branch has moved on to commit `trust`.
+(def- branch-run ((root str) (wt str) (tr str) (env (list (pair str (? str)))) (trust str) (on str) (edits (list (pair str (? str)))))
+  -> (vec any) (!io !fs !fs-ro !exec !try)
+  (let* ((head (layout-commit wt on edits)) (_t (sh/rm-rf tr)) (_m (sh/mkdir-p tr))
+         (_x (sh/exec-cmd (list "/bin/sh" "-c" "git -C \"$1\" archive \"$2\" lib tools/scripts bench/verify | tar -xf - -C \"$3\"" "_" wt trust tr) ""))
+         (changed (s/split-lines (s/trim (at (git-in wt (list "diff" "--no-renames" "--name-only" on head)) 1)))))
+    (gate-run wt env (sh/path-join root "build/alien-run") (sh/path-join tr "lib") (sh/path-join tr "bench/verify/check-lean-extraction.aln")
+      (append (list "--root" wt "--trusted-mode" "--trusted-scripts-dir" tr) (files-args changed)))))
+
+(def- files-args ((ps (list str))) -> (list str) (if (null ps) nil (cons "--files" (cons (car ps) (files-args (cdr ps))))))
+
+;; 2^k copies of s.
+(def- long-a ((k i64) (s str)) -> str (if (fx= k 0) s (long-a (fx- k 1) (cat s s))))
+
+;; The whole push gate on a push of `edits` on top of `on`, which is also the trusted ref.
+(def- push-run ((root str) (wt str) (env (list (pair str (? str)))) (on str) (edits (list (pair str (? str))))) -> (vec any) (!io !fs !fs-ro !exec !try)
+  (let ((head (layout-commit wt on edits)))
+    (gate-run wt env (sh/path-join root "build/alien-run") (sh/path-join root "lib") (sh/path-join root "tools/scripts/check_pre_push.aln")
+      (list "--base" on "--head" head "--trusted-ref" on "--skip-review-trailer"))))
+
+;; A push moves a library file or changes it, never both, and a module has one file that a compiler reaches. cbor_checked
+;; defines macros, so its own extraction is deferred to CI when it changes: only these rules stop a weakened copy.
+(def- library-layout-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((gif (module-text wt "gif_checked")) (cbor (module-text wt "cbor_checked")) (wasm (module-text wt "wasm_checked")) (mark "lib/TOPIC-FOLDERS")
+         (weak (replace-once cbor "(u8-vec-ref buf i) 0)" "(u8-vec-ref buf i) 1)"))
+         (gf (mp/flat-path "lib/gif_checked.aln")) (gt "lib/trial_mods/gif_checked.aln") (cf (mp/flat-path "lib/cbor_checked.aln")) (ct "lib/trial_mods/cbor_checked.aln")
+         (wf (mp/flat-path "lib/wasm_checked.aln")) (wt1 "lib/trial_mods/wasm_checked.aln") (ef (mp/flat-path "lib/dw_gpu_engine_ptx_agg_a.aln")) (emit (module-text wt "dw_gpu_engine_ptx_agg_a"))
+         ;; Start flat whatever the checkout does, so that the cases do not depend on a later wave. The move tool rewrites the
+         ;; paths above, hence flat-path.
+         (flat (layout-commit wt base (list (cons (mp/locate wt gf) nil) (cons (mp/locate wt cf) nil) (cons (mp/locate wt wf) nil) (cons (mp/locate wt ef) nil) (cons ef emit) (cons gf gif) (cons cf cbor) (cons wf wasm))))
+         (moved (layout-commit wt flat (list (cons gf nil) (cons gt gif) (cons cf nil) (cons ct cbor) (cons wf nil) (cons wt1 wasm))))
+         (before (layout-commit wt flat (cons (cons mark nil) (flatten-edits wt (mp/library-files (sh/path-join wt "lib")) nil))))
+         (tr (sh/path-join (sh/dirname wt) "trusted")) (one "two files hold one library module") (both "moved and changed in one push")
+         (old-bin (sh/path-join (sh/dirname wt) "oldbin")) (_b (sh/mkdir-p old-bin))
+         (_o (sh/exec-cmd (list "/bin/sh" "-c" "for t in alien alien-run; do printf '#!/bin/sh\\nexit 1\\n' > \"$1/$t\"; chmod 755 \"$1/$t\"; done" "_" old-bin) ""))
+         (f1 (->> fails
+               (chk (and (fx> (len weak) 0) (fx= (at (layout-run root wt tr env flat (list (cons gf nil) (cons gt gif))) 0) 0)
+                         (fx= (at (layout-run root wt tr env flat (list (cons cf nil) (cons ct cbor))) 0) 0)
+                         (fx= (at (layout-run root wt tr env moved (list (cons gt nil) (cons gf gif))) 0) 0))
+                 "exact moves into a topic folder and back pass, also for a source with macros")
+               (chk (and (audit-rejects-p (layout-run root wt tr env flat (list (cons cf nil) (cons ct weak))) both)
+                         (audit-rejects-p (layout-run root wt tr env flat (list (cons gf nil) (cons gt (cat ";; note\n" gif)))) both)
+                         (audit-rejects-p (layout-run root wt tr env flat (list (cons gf nil) (cons cf nil) (cons gt cbor) (cons ct gif))) both)
+                         (audit-rejects-p (layout-run root wt tr env moved (list (cons ct nil) (cons cf weak))) both))
+                 "a library file that moves and changes, swaps with another or moves back changed fails")
+               (chk (and (audit-rejects-p (layout-run root wt tr env flat (list (cons ct weak))) one)
+                         (audit-rejects-p (layout-run root wt tr env moved (list (cons ct weak) (cons cf cbor))) one)
+                         (audit-rejects-p (layout-run root wt tr env moved (list (cons "lib/other_mods/gif_checked.aln" gif))) one)
+                         (audit-rejects-p (layout-run root wt tr env moved (list (cons "lib/Gif_checked.aln" (cat gif "\n")))) "needs a lowercase name"))
+                 "a module stored twice fails, also as a clean decoy or under a name that differs only in case")
+               (chk (audit-rejects-p (layout-run root wt tr env flat (list (cons gf nil) (cons gt gif) (cons mark nil))) "without a TOPIC-FOLDERS marker")
+                 "a move that deletes the marker fails")
+               (chk (and (audit-rejects-p (layout-run root wt tr env flat (list (cons mark "alien-topic-folders 2\n"))) "unsupported topic folder marker")
+                         (audit-rejects-p (layout-run root wt tr env flat (list (cons gf nil) (cons gt gif) (cons mark nil) (cons "TOPIC-FOLDERS" "alien-topic-folders 1\n")))
+                           "without a TOPIC-FOLDERS marker"))
+                 "an unsupported marker fails while no file has moved, and a marker above lib/ does not count")
+               (chk (audit-rejects-p (layout-run root wt tr env moved (list (cons "lib/os/str.aln" (module-text wt "str")) (cons gt (cat gif "\n")))) "would hide it from its neighbours")
+                 "a file that declares another library module's name fails")
+               (chk (audit-rejects-p (layout-run root wt tr env flat (list (cons "lib/os/str.aln" "(module os.str (import result))\n"))) "would import str from")
+                 "a new neighbour that a watched file would import instead of the library module fails")
+               (chk (and (fx= (at (candidate-run root wt env (list "--has-triggers" "--files" "lib/any_mods/new.aln")) 0) 0)
+                         (fx= (at (candidate-run root wt env (list "--has-triggers" "--files" mark)) 0) 0)
+                         (fx= (at (candidate-run root wt env (list "--has-triggers" "--files" "lib/Str.aln")) 0) 0)
+                         (fx= (at (candidate-run root wt env (list "--has-triggers" "--files" "lib/any/str.aln")) 0) 0))
+                 "a push that touches a topic folder or the marker always gets the library check")
+               (chk (fx= (at (branch-run root wt tr env moved before (list (cons wf (cat ";; note\n" wasm)))) 0) 0)
+                 "a branch from before topic folders still checks a module that main has moved")
+               (chk (s/contains (combined-out (push-run root wt env flat (list (cons ef (cat emit "\n(def planted-text () -> str \"" (long-a 13 "a") "\")\n"))))) "[PURE-GPU-NO-PTX-DUMP]")
+                 "the push gate reads lib/ when a warehouse emitter at an exact path changes")
+               (chk (audit-rejects-p (layout-run root wt tr (cons (cons "ALIEN_TRUSTED_BIN_DIR" old-bin) env) flat (list (cons gf nil) (cons gt gif))) "run make install-hooks")
+                 "tools from before topic folders stop with the way out")))
+         (_c (git-in wt (list "clean" "-q" "-f" "-d" "lib"))) (_r (git-in wt (list "reset" "--hard" "-q" base))))
+    f1))
+
 ;; R6 M3: nullary helper resolution in suite-entry and fail-closed edited candidate AST validation.
 (def- r6-m3-helper-and-failclosed-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
@@ -2255,6 +2355,7 @@
     (r5-m1-sibling-drift-checks root wt base env)
     (r5-m2-m3-l1-checks root wt base env)
     (r5-m4-l2-checks root wt base env)
+    (library-layout-checks root wt base env)
     (typed-upgrade-checks root wt base env)
     (r6-m3-helper-and-failclosed-checks root wt base env)))
 

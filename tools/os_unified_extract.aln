@@ -8,6 +8,7 @@
 ;;; The pure core has zero effect tags (--caps none); only xa-cli-main reads or writes files.
 ;;; Usage: build/alien-run --lib-dir lib tools/os_unified_extract.aln [--check] [--stdout] [--out P]
 
+(import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
 (import scripts.os_lean_extract_core :as ec)
@@ -64,7 +65,7 @@
 (def- os-net-fs-src-label ((src-path str)) -> str
   (if (or (equal src-path (nested-os-net-fs-src))
           (s/ends-with src-path (cat "/" (nested-os-net-fs-src))))
-    (nested-os-net-fs-src)
+    (mp/flat-path (nested-os-net-fs-src)) ; the logical path, so a move leaves the generated file alone
     (default-os-net-fs-src)))
 
 ;; Default generated Lean 4 output path for AlienNet freestanding leaves (F1..F6).
@@ -281,7 +282,7 @@
   (let* ((src-flag (ec/ole-flag-val args "--src" ""))
          (src-res (if (equal src-flag "") (resolve-os-net-fs-src) (vec 'ok src-flag)))
          (src-path (if (eq (at src-res 0) 'ok) (at src-res 1) ""))
-         (src-label (if (equal src-flag "") src-path (os-net-fs-src-label src-path)))
+         (src-label (if (equal src-flag "") (mp/flat-path src-path) (os-net-fs-src-label src-path)))
          (cn-path (ec/ole-flag-val args "--capstone-net-src" (default-capstone-net-src)))
          (out-path (ec/ole-flag-val args "--out" (default-os-net-fs-out)))
          (src (if (eq (at src-res 0) 'ok) (sh/read-file-or src-path "") ""))

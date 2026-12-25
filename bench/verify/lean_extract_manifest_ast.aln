@@ -6,6 +6,7 @@
 ;;; and *_roots.txt rows fail-closed.
 
 (module lean_extract_manifest_ast
+  (import devtools.mod_path :as mp)
   (import internal_util :as util)
   (import str :as s)
   (export CandSuite make-candsuite candsuite-id candsuite-mode candsuite-flags
@@ -106,13 +107,20 @@
          (clean-manifest-path-p (nth 2 f)) (s/ends-with (nth 2 f) "_roots.txt")
          (suite-mode-flags-ok-p (nth 1 f) (nth 3 f))))
 
+  ;; True when `watched` names file p, in the same or in another topic folder. Moving a file is not a new registration.
+  (def- watched-p ((watched (map str bool)) (p str)) -> bool
+    (or (has watched p) (has-flat-p (map-keys watched) (mp/flat-path p))))
+
+  (def- has-flat-p ((ps (list str)) (flat str)) -> bool
+    (and (pairp ps) (or (equal (mp/flat-path (car ps)) flat) (has-flat-p (cdr ps) flat))))
+
   ;; Imports are interpolated into source. Only allow literal names backed by watched modules.
   (def tokens-ok-p ((xs (list str)) (kind sym) (watched (map str bool))) -> bool
     (if (null xs)
       t
       (let ((x (car xs)))
         (and (token-bytes-p x 0 kind) (clean-manifest-path-p x)
-             (or (eq kind 'root) (has watched (cat "lib/" x ".aln")))
+             (or (eq kind 'root) (watched-p watched (cat "lib/" x ".aln")))
              (tokens-ok-p (cdr xs) kind watched)))))
 
   ;; Validate all four fields before using any of them as paths, arguments or source.
@@ -122,7 +130,7 @@
          (clean-manifest-path-p (nth 1 row)) (s/ends-with (nth 1 row) ".lean")
          (let ((entry (nth 2 row)))
            (if imports (tokens-ok-p (s/split-char entry ",") 'import watched)
-             (and (clean-manifest-path-p entry) (s/ends-with entry ".aln") (has watched entry))))
+             (and (clean-manifest-path-p entry) (s/ends-with entry ".aln") (watched-p watched entry))))
          (tokens-ok-p (s/split-char (nth 3 row) ",") 'root watched)))
 
   ;; Share the seen set across suites. ':' prefixes outputs, '#' prefixes IDs; neither starts a module.
