@@ -4,7 +4,7 @@
 ;;; here over the crypto module's HKDF-SHA256 with exactly the parameters crypto_safe uses for a GcmSiv256Key:
 ;;; salt "alien.crypto_safe.v1", info "gcm-siv256" || 0x00 || domain, output length 32. A key whose length is not
 ;;; 32 bytes or an empty domain is refused with ERR_ARG; the domain label is never logged, so an error detail
-;;; names only the failing condition (the logging half of CS-4). tests/os/run_os_bpk_codec_test.aln checks the byte
+;;; names only the failing condition (the logging half of CS-4). tests/os/boot/run_os_bpk_codec_test.aln checks the byte
 ;;; equality with crypto_safe derive-subkey on every domain the boot hierarchy uses.
 ;;;
 ;;; Pure word-buffer helpers (bpk-kdf-secret-from-bytes, bpk-kdf-secret-to-bytes, bpk-kdf-zero-words!,

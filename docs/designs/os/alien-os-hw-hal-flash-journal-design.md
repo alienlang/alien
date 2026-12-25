@@ -244,7 +244,7 @@ For a multi-block `write-slice`, extra uncertified units lie only inside, or bel
 
 ## 4. Raw-Flash `FsBackend` Rules & Mount Protocol
 
-Every writable backend (raw NOR, raw NAND, NVMe, RAM test backend in `lib/os/hal_sim_flash.aln`) passes `tests/os/run_alienhal_flash_test.aln` (for raw flash, once `ahal-2b-ej` lands):
+Every writable backend (raw NOR, raw NAND, NVMe, RAM test backend in `lib/os/hal_sim_flash.aln`) passes `tests/os/hal/run_alienhal_flash_test.aln` (for raw flash, once `ahal-2b-ej` lands):
 
 1. Geometry (`erase-block-size`, `prog-unit`, `usable-bytes`) is constant, power-of-two where AlienFS requires it, and matches the signed `AOSH1` partition row (`V7`).
 2. No unit of the AlienFS partition is programmed unless certified blank by Root 24 (`os-ej-blank-cert`), except `INVALIDATE-PROGRAM` (`op = 4`) inside a journaled erase on a `V42-INVALIDATE` part.
@@ -290,7 +290,7 @@ Every writable backend (raw NOR, raw NAND, NVMe, RAM test backend in `lib/os/hal
 
 ## 5. Validation (`ahal-2b-ej` Gate)
 
-The writable raw-flash suite extends `tests/os/run_alienhal_flash_test.aln` and `lib/os/hal_sim_flash.aln`:
+The writable raw-flash suite extends `tests/os/hal/run_alienhal_flash_test.aln` and `lib/os/hal_sim_flash.aln`:
 
 - **Cut model (the four qualified relations)**: chip models (`SimFlash` extended in `ahal-2b-ej`) for non-ECC SPI-NOR and ECC SPI-NAND in which an interrupted program clears an arbitrary subset of targeted bits and may leave cells marginal (reading erased now, unstable later), an interrupted erase sets an arbitrary subset of the block's bits and leaves cells marginal, and status reads and readbacks can be lost. Relative to intended content an interrupted program only turns intended `0` bits into `1`, and relative to pre-erase content an interrupted erase only turns `0` bits into `1`. Cuts are injected at every bus byte boundary, inside every chip-select frame, during every autonomous program and erase, and between every journal append and its readback. Negative models inject paired-page disturbance (unqualified NAND) and partial-program disturbance (unqualified NOR), asserting `ERR_KIND` refusal.
 - **Repeated cuts & marginal visibility**: cut sequences of length up to 3 across recovery, rotation and AlienFS repair writes. Every record and snapshot copy written at a cut may read valid or invalid independently at each later boot.
