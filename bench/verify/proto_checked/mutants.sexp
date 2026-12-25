@@ -5,6 +5,7 @@
   (roots-module "ProtoCheckedExtracted")
   (extracted-mod "ProtoCheckedExtracted")
   (proof-file "bench/verify/proto_checked/ProtoCheckedProof.lean")
+  (extract-args ("--import-prelude" "--typed"))
   (mutants (
     ("M01_proto_field_allow_zero" "proto_field_valid_iff"
       "(and (>= field 1) (<= field 536870911)" "(and (>= field 0) (<= field 536870911)")

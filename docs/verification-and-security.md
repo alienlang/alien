@@ -620,7 +620,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**418** Lean 4 proof files prove **15,935 public / 22,618 total deduplicated theorems** with
+**418** Lean 4 proof files prove **15,987 public / 22,670 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1742,13 +1742,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 8949 CBOR Wire Validator & Canonical Encoder (`bench/verify/cbor_checked/`):**
   - **Directory / Files:** [`bench/verify/cbor_checked/`](../bench/verify/cbor_checked/) (`CborCheckedExtracted`, `CborCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 52
-  - **Total Theorems:** 123
+  - **Public Theorems:** 55
+  - **Total Theorems:** 126
   - **Make Target / Notes:** `make verify-cbor-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 108 production roots from
     [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
     [`check-lean-extraction.aln --suite cbor-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs against independent textbook RFC 8949 and RFC 3629 specifications covering canonical
+    4.36.0 proofs (27 public / 98 total in `CborCheckedProof.lean`, plus 25 extracted `*_spec` and 3
+    `*_aval_bridge` theorems in `CborCheckedExtracted.lean`) against independent textbook RFC 8949 and RFC 3629 specifications covering canonical
     shortest AI (`cbor_canon_ai_iff`), MT 7 simple value validity (`cbor_simple_valid_iff`), independent
     semantic IEEE 754 binary16/32/64 shortest-float representability & canonical NaN `0x7E00`
     (`cbor_float_canon_iff`), universal RFC 3629 UTF-8 iff (`cbor_utf8_step_iff`, `cbor_utf8_valid_iff`),
@@ -1781,7 +1782,8 @@ promotion into `.github/workflows/multi-target.yml`).
     [`lib/proto_checked.aln`](../lib/proto_checked.aln) and shared RFC 3629 UTF-8 from
     [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
     [`check-lean-extraction.aln --suite proto-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs against independent textbook Protobuf v2/v3 specifications covering field-number range &
+    4.36.0 proofs (19 public / 32 total in `ProtoCheckedProof.lean`, plus 9 extracted `*_spec` and 0
+    `*_aval_bridge` theorems in `ProtoCheckedExtracted.lean`) against independent textbook Protobuf v2/v3 specifications covering field-number range &
     reserved `19000..19999` (`proto_field_valid_iff`), wire types `0..5` (`proto_wire_valid_iff`), canonical
     1..10-byte varint & 1..5-byte tag sizes (`proto_varint_size_bounds`, `proto_tag_size_bounds`),
     checked-only scalar `Result` ZigZag64 negative-input rejection, runtime `AVal`/`aRet61` 61-bit ZigZag64
@@ -1802,14 +1804,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked MessagePack Wire Validator & Canonical Encoder (`bench/verify/msgpack_checked/`):**
   - **Directory / Files:** [`bench/verify/msgpack_checked/`](../bench/verify/msgpack_checked/) (`MsgpackCheckedExtracted`, `MsgpackCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 40
-  - **Total Theorems:** 110
+  - **Public Theorems:** 48
+  - **Total Theorems:** 118
   - **Make Target / Notes:** `make verify-msgpack-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 68 production roots from
     [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) via
     [`check-lean-extraction.aln --suite msgpack-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (35 public / 105 total in `MsgpackCheckedProof.lean` plus 5 extracted
-    `*_spec` theorems in `MsgpackCheckedExtracted.lean`) covering complete 256-byte format partition
+    `*_spec` and 8 `*_aval_bridge` theorems in `MsgpackCheckedExtracted.lean`) covering complete 256-byte format partition
     (`msgpack_format_byte_partition`), hard rejection of unused `0xc1` (`msgpack_err_0xc1_hard_reject`),
     canonical minimal-width enforcement across uint/sint/str/bin/array/map/ext
     (`msgpack_err_uint_canon_exact`, `msgpack_err_sint_canon_exact`, `msgpack_err_str_canon_and_utf8_exact`,
@@ -1837,13 +1839,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 7515/7519 JWS/JWT & Base64URL Auth Codec (`bench/verify/jwt_checked/`):**
   - **Directory / Files:** [`bench/verify/jwt_checked/`](../bench/verify/jwt_checked/) (`JwtCheckedExtracted`, `JwtCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 47
-  - **Total Theorems:** 110
+  - **Public Theorems:** 51
+  - **Total Theorems:** 114
   - **Make Target / Notes:** `make verify-jwt-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 65 production roots from
     [`lib/jwt_checked.aln`](../lib/jwt_checked.aln) via
     [`check-lean-extraction.aln --suite jwt-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (37 public / 100 total in `JwtCheckedProof.lean` plus 10 extracted `*_spec` theorems in
+    4.36.0 proofs (37 public / 100 total in `JwtCheckedProof.lean` plus 10 extracted `*_spec` and 4 `*_aval_bridge` theorems in
     `JwtCheckedExtracted.lean`) covering RFC 4648 Section 5 strict unpadded Base64URL bijection,
     trailing-bit non-malleability, error propagation, and exact encode/decode inverse
     (`b64url_char_val_exact`, `b64url_char_val_rejects_illegal`, `b64url_val_char_bijection`,
@@ -1959,13 +1961,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 7468 PEM Armor & Non-Malleable Base64 Codec (`bench/verify/pem_checked/`):**
   - **Directory / Files:** [`bench/verify/pem_checked/`](../bench/verify/pem_checked/) (`PemCheckedExtracted`, `PemCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 37
-  - **Total Theorems:** 71
+  - **Public Theorems:** 41
+  - **Total Theorems:** 75
   - **Make Target / Notes:** `make verify-pem-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 93 production roots from
     [`lib/pem_checked.aln`](../lib/pem_checked.aln) via
     [`check-lean-extraction.aln --suite pem-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (25 public / 59 total in `PemCheckedProof.lean` plus 12 extracted `*_spec` theorems in
+    4.36.0 proofs (25 public / 59 total in `PemCheckedProof.lean` plus 12 extracted `*_spec` and 4 `*_aval_bridge` theorems in
     `PemCheckedExtracted.lean`, proving termination of all 18 recursive loops). **Universal theorems:**
     metadata init, RFC 4648 Standard Base64 bijection and illegal-byte rejection, non-malleable zero
     trailing pad bits `-10`, `flags` `0..15` bounds, undersized-meta rejection, reused-metadata overwrite
@@ -1995,13 +1997,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 5280 X.509 v3 DER Certificate Anti-CVE Codec (`bench/verify/x509_checked/`):**
   - **Directory / Files:** [`bench/verify/x509_checked/`](../bench/verify/x509_checked/) (`X509CheckedExtracted`, `X509CheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 38
-  - **Total Theorems:** 71
+  - **Public Theorems:** 57
+  - **Total Theorems:** 90
   - **Make Target / Notes:** `make verify-x509-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 125 production roots from
     [`lib/x509_checked.aln`](../lib/x509_checked.aln) via
     [`check-lean-extraction.aln --suite x509-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16 extracted `*_spec` theorems in
+    4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16 extracted `*_spec` and 19 `*_aval_bridge` theorems in
     `X509CheckedExtracted.lean`). **Universal theorems:** metadata init/clearing, `flags` `0..7` bounds, DER
     length, universal-tag (forbidding X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`,
     and primitive `0x10`/`0x11`), and schema-less DER primitive content non-malleability (BOOLEAN
@@ -2046,13 +2048,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 9052 / RFC 9053 / RFC 8392 COSE_Sign1, COSE_Mac0 & CWT Claims Anti-CVE Codec (`bench/verify/cose_checked/`):**
   - **Directory / Files:** [`bench/verify/cose_checked/`](../bench/verify/cose_checked/) (`CoseCheckedExtracted`, `CoseCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 40
-  - **Total Theorems:** 46
+  - **Public Theorems:** 41
+  - **Total Theorems:** 47
   - **Make Target / Notes:** `make verify-cose-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 107 production roots from
     [`lib/cose_checked.aln`](../lib/cose_checked.aln) via
     [`check-lean-extraction.aln --suite cose-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (30 public / 36 total in `CoseCheckedProof.lean` plus 10 extracted `*_spec` theorems in
+    4.36.0 proofs (30 public / 36 total in `CoseCheckedProof.lean` plus 10 extracted `*_spec` and 1 `*_aval_bridge` theorems in
     `CoseCheckedExtracted.lean`). **Universal theorems:** stale-slot metadata clearing, strict `flags`
     `0..15` and `alg-mask` `1..1023` rejection, OOB span / `max-payload` and empty-input rejection, 61-bit
     fixnum packing bounds, algorithm bitset bounds & round-trip, `COSE_Sign1` forbidding MAC algorithms and
@@ -2089,14 +2091,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 7578 / RFC 2046 `multipart/form-data` Anti-CVE Codec (`bench/verify/multipart_checked/`):**
   - **Directory / Files:** [`bench/verify/multipart_checked/`](../bench/verify/multipart_checked/) (`MultipartCheckedExtracted`, `MultipartCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 46
-  - **Total Theorems:** 58
+  - **Public Theorems:** 57
+  - **Total Theorems:** 69
   - **Make Target / Notes:** `make verify-multipart-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 110 production roots from
     [`lib/multipart_checked.aln`](../lib/multipart_checked.aln) via
     [`check-lean-extraction.aln --suite multipart-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (34 public / 46 total in `MultipartCheckedProof.lean` plus 12 extracted
-    `*_spec` theorems in `MultipartCheckedExtracted.lean`). **Universal theorems:** strict `flags` `0..15`
+    `*_spec` and 11 `*_aval_bridge` theorems in `MultipartCheckedExtracted.lean`). **Universal theorems:** strict `flags` `0..15`
     characterization, RFC 2046 `bcharsnospace`/`bchars` byte-class characterization, boundary `1..70` length
     bounds & all-`bchar` validity, `meta-fail` stale-slot clearing and bad-flags hygiene, filename
     path-traversal & control/separator byte rejection (`.` / `..` / `/` / `\` / `:` / `"` / NUL / CTL ->
@@ -3220,18 +3222,18 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked SQLite3 Database Header & Page-1 B-Tree Codec (`bench/verify/sqlite_checked/`):**
   - **Directory / Files:** [`bench/verify/sqlite_checked/`](../bench/verify/sqlite_checked/) (`SqliteCheckedExtracted`, `SqliteCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 33
-  - **Total Theorems:** 92
+  - **Public Theorems:** 35
+  - **Total Theorems:** 94
   - **Make Target / Notes:** `make verify-sqlite-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from
     [`lib/sqlite_checked.aln`](../lib/sqlite_checked.aln) via
     [`check-lean-extraction.aln --suite sqlite-checked`](../bench/verify/check-lean-extraction.aln), Init-only
     Lean 4.36.0 proofs (`24` public = `23` universal + `1` concrete `sqlite_concrete_witnesses_and_canary` /
     `83` total in `SqliteCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom
-    axioms, plus `9` public / `9` total extracted recursive-loop `*_spec` theorems in
-    `SqliteCheckedExtracted.lean` whose termination is checked by Lean `termination_by`/`decreasing_by` and
-    which carries `variable [AValModel]` for byte-vector builtins; combined `33` public / `92` total).
-    **Universal theorems (23 + 9 `*_spec`):** `sqlite-flags-valid?` exact bitmask `0..15`
+    axioms, plus `11` public / `11` total in `SqliteCheckedExtracted.lean`: `9` recursive-loop `*_spec`
+    theorems checked by Lean `termination_by`/`decreasing_by` and `2` `AlienNative` bridges. The extraction
+    carries `variable [AValModel]` for byte-vector builtins; combined `35` public / `94` total).
+    **Universal theorems (23 + 9 `*_spec` + 2 bridges):** `sqlite-flags-valid?` exact bitmask `0..15`
     (`sqlite_flags_valid_iff_universal`), power-of-2 page sizes `512..32768` and `1 -> 65536` + exact
     division (`sqlite_valid_page_size_and_div_universal`), write/read format versions `1`/`2`
     (`sqlite_version_ok_iff_universal`), 16-byte `"SQLite format 3\0"` magic
@@ -3875,8 +3877,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **418**
-  - **Public Theorems:** **15,935**
-  - **Total Theorems:** **22,618**
+  - **Public Theorems:** **15,987**
+  - **Total Theorems:** **22,670**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

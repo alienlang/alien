@@ -1,10 +1,12 @@
--- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)
+-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)
 import AlienPrelude
+import AlienTypedPrelude
 
 namespace ProtoCheckedExtracted
 
 set_option linter.unusedVariables false
 set_option linter.unusedSectionVars false
+set_option linter.unusedSimpArgs false
 
 open AlienPrelude
 variable [AValModel]
@@ -479,5 +481,109 @@ def proto_checked_proto_validate_message_typed (__xal_var_buf : List Int) (__xal
 
 @[simp] def proto_checked_proto_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_n : Int) (__xal_var_max_45_fields : Int) (__xal_var_max_45_bytes : Int) (__xal_var_strict_45_canon : Bool) : Bool :=
   (let __xal_var_blen := (aU8VecLenTyped __xal_var_buf); (if _h : __xal_var_off >= 0 then (if _h : __xal_var_n >= 0 then (if _h : __xal_var_off <= __xal_var_blen then (if _h : __xal_var_n <= (__xal_var_blen - __xal_var_off) then (decide ((proto_checked_proto_validate_message_typed __xal_var_buf __xal_var_off __xal_var_n __xal_var_max_45_fields __xal_var_max_45_bytes 16 __xal_var_strict_45_canon true false) = (__xal_var_off + __xal_var_n))) else false) else false) else false) else false))
+
+namespace AlienNative
+
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.cbor_checked_utf8_cont_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.cbor_checked_utf8_step: unsupported body expression or callee
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_put_u8: unsupported parameter or return type
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_put_i64: unsupported parameter or return type
+def proto_checked_proto_field_valid_p (__xal_var_field : _root_.Int64) (__xal_var_strict_45_reserved : _root_.Bool) : _root_.Bool :=
+  (((_root_.Decidable.decide (((__xal_var_field).toInt) >= ((1 : _root_.Int))))) && (((_root_.Decidable.decide (((__xal_var_field).toInt) <= ((536870911 : _root_.Int))))) && ((((!__xal_var_strict_45_reserved)) || (((_root_.Decidable.decide (((__xal_var_field).toInt) < ((19000 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_field).toInt) > ((19999 : _root_.Int))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_field_valid_p outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_wire_valid_p: unsupported body expression or callee
+def proto_checked_proto_varint_size (__xal_var_hi : _root_.Int64) (__xal_var_lo : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_hi).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_hi).toInt) > ((4294967295 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_lo).toInt) < ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_lo).toInt) > ((4294967295 : _root_.Int))))))))) then ((0 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_hi).toInt) = ((0 : _root_.Int))))) then ((if ((_root_.Decidable.decide (((__xal_var_lo).toInt) < ((128 : _root_.Int))))) then ((1 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_lo).toInt) < ((16384 : _root_.Int))))) then ((2 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_lo).toInt) < ((2097152 : _root_.Int))))) then ((3 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_lo).toInt) < ((268435456 : _root_.Int))))) then ((4 : _root_.Int)) else ((5 : _root_.Int)))))))))) else ((if ((_root_.Decidable.decide (((__xal_var_hi).toInt) < ((8 : _root_.Int))))) then ((5 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_hi).toInt) < ((1024 : _root_.Int))))) then ((6 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_hi).toInt) < ((131072 : _root_.Int))))) then ((7 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_hi).toInt) < ((16777216 : _root_.Int))))) then ((8 : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_hi).toInt) < ((2147483648 : _root_.Int))))) then ((9 : _root_.Int)) else ((10 : _root_.Int)))))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_varint_size outside total auto-bridge fragment]
+
+def proto_checked_proto_varint_size_u64 (__xal_var_v : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((_root_.Decidable.decide (((__xal_var_v).toInt) < ((0 : _root_.Int))))) then ((0 : _root_.Int)) else (((_root_.ProtoCheckedExtracted.AlienNative.proto_checked_proto_varint_size (_root_.Int64.ofInt ((_root_.Int.fdiv ((__xal_var_v).toInt) ((4294967296 : _root_.Int))))) (_root_.Int64.ofInt ((_root_.Int.fmod ((__xal_var_v).toInt) ((4294967296 : _root_.Int))))))).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_varint_size_u64 outside total auto-bridge fragment]
+
+def proto_checked_proto_tag_size (__xal_var_field : _root_.Int64) (__xal_var_wire : _root_.Int64) (__xal_var_strict_45_reserved : _root_.Bool) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.ProtoCheckedExtracted.AlienNative.proto_checked_proto_field_valid_p __xal_var_field __xal_var_strict_45_reserved)) && (((_root_.Decidable.decide (((__xal_var_wire).toInt) >= ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_wire).toInt) <= ((5 : _root_.Int)))))))) then (((_root_.ProtoCheckedExtracted.AlienNative.proto_checked_proto_varint_size (_root_.Int64.ofInt ((0 : _root_.Int))) (_root_.Int64.ofInt ((((((__xal_var_field).toInt) * ((8 : _root_.Int)))) + ((__xal_var_wire).toInt)))))).toInt) else ((0 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_tag_size outside total auto-bridge fragment]
+
+def proto_checked_proto_encode_zigzag64 (__xal_var_x : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_x).toInt) < (((-576460752303423488) : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_x).toInt) >= ((576460752303423488 : _root_.Int))))))) then (((-1) : _root_.Int)) else ((if ((_root_.Decidable.decide (((__xal_var_x).toInt) >= ((0 : _root_.Int))))) then ((((2 : _root_.Int)) * ((__xal_var_x).toInt))) else (let __xal_var_u := ((((-1) : _root_.Int)) - ((__xal_var_x).toInt)); ((((__xal_var_u) + (__xal_var_u))) + ((1 : _root_.Int)))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_encode_zigzag64 outside total auto-bridge fragment]
+
+def proto_checked_decode_zigzag64_nonneg (__xal_var_z : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((_root_.Decidable.decide (((_root_.Int.fmod ((__xal_var_z).toInt) ((2 : _root_.Int)))) = ((0 : _root_.Int))))) then ((_root_.Int.fdiv ((__xal_var_z).toInt) ((2 : _root_.Int)))) else ((((((0 : _root_.Int)) - ((_root_.Int.fdiv ((__xal_var_z).toInt) ((2 : _root_.Int)))))) - ((1 : _root_.Int)))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_decode_zigzag64_nonneg outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_decode_zigzag64_checked: unsupported parameter or return type
+def proto_checked_proto_encode_zigzag64_hi (__xal_var_hi : _root_.Int64) (__xal_var_lo : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_hi).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_hi).toInt) > ((4294967295 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_lo).toInt) < ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_lo).toInt) > ((4294967295 : _root_.Int))))))))) then (((-1) : _root_.Int)) else (let __xal_var_shi1 := (((((_root_.Int.fmod ((__xal_var_hi).toInt) ((2147483648 : _root_.Int)))) * ((2 : _root_.Int)))) + ((_root_.Int.fdiv ((__xal_var_lo).toInt) ((2147483648 : _root_.Int))))); (if ((_root_.Decidable.decide (((__xal_var_hi).toInt) >= ((2147483648 : _root_.Int))))) then ((((4294967295 : _root_.Int)) - (__xal_var_shi1))) else (__xal_var_shi1))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_encode_zigzag64_hi outside total auto-bridge fragment]
+
+def proto_checked_proto_encode_zigzag64_lo (__xal_var_hi : _root_.Int64) (__xal_var_lo : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_hi).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_hi).toInt) > ((4294967295 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_lo).toInt) < ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_lo).toInt) > ((4294967295 : _root_.Int))))))))) then (((-1) : _root_.Int)) else (let __xal_var_slo1 := (((_root_.Int.fmod ((__xal_var_lo).toInt) ((2147483648 : _root_.Int)))) * ((2 : _root_.Int))); (if ((_root_.Decidable.decide (((__xal_var_hi).toInt) >= ((2147483648 : _root_.Int))))) then ((((4294967295 : _root_.Int)) - (__xal_var_slo1))) else (__xal_var_slo1))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_encode_zigzag64_lo outside total auto-bridge fragment]
+
+def proto_checked_proto_decode_zigzag64_hi (__xal_var_zhi : _root_.Int64) (__xal_var_zlo : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_zhi).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_zhi).toInt) > ((4294967295 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_zlo).toInt) < ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_zlo).toInt) > ((4294967295 : _root_.Int))))))))) then (((-1) : _root_.Int)) else (let __xal_var_hi1 := (_root_.Int.fdiv ((__xal_var_zhi).toInt) ((2 : _root_.Int))); (if ((_root_.Decidable.decide (((_root_.Int.fmod ((__xal_var_zlo).toInt) ((2 : _root_.Int)))) = ((1 : _root_.Int))))) then ((((4294967295 : _root_.Int)) - (__xal_var_hi1))) else (__xal_var_hi1))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_decode_zigzag64_hi outside total auto-bridge fragment]
+
+def proto_checked_proto_decode_zigzag64_lo (__xal_var_zhi : _root_.Int64) (__xal_var_zlo : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_zhi).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_zhi).toInt) > ((4294967295 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_zlo).toInt) < ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_zlo).toInt) > ((4294967295 : _root_.Int))))))))) then (((-1) : _root_.Int)) else (let __xal_var_lo1 := (((_root_.Int.fdiv ((__xal_var_zlo).toInt) ((2 : _root_.Int)))) + ((((_root_.Int.fmod ((__xal_var_zhi).toInt) ((2 : _root_.Int)))) * ((2147483648 : _root_.Int))))); (if ((_root_.Decidable.decide (((_root_.Int.fmod ((__xal_var_zlo).toInt) ((2 : _root_.Int)))) = ((1 : _root_.Int))))) then ((((4294967295 : _root_.Int)) - (__xal_var_lo1))) else (__xal_var_lo1))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_decode_zigzag64_lo outside total auto-bridge fragment]
+
+def proto_checked_varint_add_lo (__xal_var_lo : _root_.Int64) (__xal_var_step : _root_.Int64) (__xal_var_d : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_step).toInt; (if ((__xnt_sc) == 0) then ((((__xal_var_lo).toInt) + ((__xal_var_d).toInt))) else ((if ((__xnt_sc) == 1) then ((((__xal_var_lo).toInt) + ((((__xal_var_d).toInt) * ((128 : _root_.Int)))))) else ((if ((__xnt_sc) == 2) then ((((__xal_var_lo).toInt) + ((((__xal_var_d).toInt) * ((16384 : _root_.Int)))))) else ((if ((__xnt_sc) == 3) then ((((__xal_var_lo).toInt) + ((((__xal_var_d).toInt) * ((2097152 : _root_.Int)))))) else ((if ((__xnt_sc) == 4) then ((((__xal_var_lo).toInt) + ((((_root_.Int.fmod ((__xal_var_d).toInt) ((16 : _root_.Int)))) * ((268435456 : _root_.Int)))))) else ((__xal_var_lo).toInt)))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_varint_add_lo outside total auto-bridge fragment]
+
+def proto_checked_varint_add_hi (__xal_var_hi : _root_.Int64) (__xal_var_step : _root_.Int64) (__xal_var_d : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_step).toInt; (if ((__xnt_sc) == 4) then ((((__xal_var_hi).toInt) + ((_root_.Int.fdiv ((__xal_var_d).toInt) ((16 : _root_.Int)))))) else ((if ((__xnt_sc) == 5) then ((((__xal_var_hi).toInt) + ((((__xal_var_d).toInt) * ((8 : _root_.Int)))))) else ((if ((__xnt_sc) == 6) then ((((__xal_var_hi).toInt) + ((((__xal_var_d).toInt) * ((1024 : _root_.Int)))))) else ((if ((__xnt_sc) == 7) then ((((__xal_var_hi).toInt) + ((((__xal_var_d).toInt) * ((131072 : _root_.Int)))))) else ((if ((__xnt_sc) == 8) then ((((__xal_var_hi).toInt) + ((((__xal_var_d).toInt) * ((16777216 : _root_.Int)))))) else ((if ((__xnt_sc) == 9) then ((((__xal_var_hi).toInt) + ((((__xal_var_d).toInt) * ((2147483648 : _root_.Int)))))) else ((__xal_var_hi).toInt)))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_varint_add_hi outside total auto-bridge fragment]
+
+def proto_checked_proto_validate_packed_fixed32 (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_off : _root_.Int64) (__xal_var_n : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (let __xal_var_blen := (_root_.Int.ofNat (__xal_var_buf).size); (if ((((_root_.Decidable.decide (((__xal_var_off).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_n).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_off).toInt) > (__xal_var_blen)))) || ((_root_.Decidable.decide (((__xal_var_n).toInt) > (((__xal_var_blen) - ((__xal_var_off).toInt)))))))))) then (((-1) : _root_.Int)) else ((if ((!(_root_.Decidable.decide (((_root_.Int.fmod ((__xal_var_n).toInt) ((4 : _root_.Int)))) = ((0 : _root_.Int)))))) then (((-2) : _root_.Int)) else ((_root_.Int.fdiv ((__xal_var_n).toInt) ((4 : _root_.Int)))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_validate_packed_fixed32 outside total auto-bridge fragment]
+
+def proto_checked_proto_validate_packed_fixed64 (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_off : _root_.Int64) (__xal_var_n : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (let __xal_var_blen := (_root_.Int.ofNat (__xal_var_buf).size); (if ((((_root_.Decidable.decide (((__xal_var_off).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_n).toInt) < ((0 : _root_.Int))))) || (((_root_.Decidable.decide (((__xal_var_off).toInt) > (__xal_var_blen)))) || ((_root_.Decidable.decide (((__xal_var_n).toInt) > (((__xal_var_blen) - ((__xal_var_off).toInt)))))))))) then (((-1) : _root_.Int)) else ((if ((!(_root_.Decidable.decide (((_root_.Int.fmod ((__xal_var_n).toInt) ((8 : _root_.Int)))) = ((0 : _root_.Int)))))) then (((-2) : _root_.Int)) else ((_root_.Int.fdiv ((__xal_var_n).toInt) ((8 : _root_.Int)))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: proto_checked_proto_validate_packed_fixed64 outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.cbor_checked_cbor_utf8_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_copy_u8_span: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_write_varint64_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_scan_varint_skip_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_scan_varint_skip: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_scan_varint_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_scan_u32_val_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_packed_varint_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_scan_len_payload: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_validate_msg_nogrp_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_validate_msg_grp_step: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_validate_msg_grp_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.cbor_checked_cbor_utf8_valid_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_encode_varint64: unsupported parameter or return type
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_encode_varint: unsupported parameter or return type
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_encode_tag: unsupported parameter or return type
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_encode_len_field: unsupported parameter or return type
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_scan_varint: unsupported parameter or return type
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_scan_tag: unsupported parameter or return type
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_validate_utf8: unsupported body expression or callee
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_validate_packed_varint: unsupported body expression or callee
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_validate_message_with_stack: unsupported parameter or return type
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_validate_message: unsupported body expression or callee
+-- [alien-lean --typed] omitted ProtoCheckedExtracted.AlienNative.proto_checked_proto_valid_p: unsupported body expression or callee
+end AlienNative
 
 end ProtoCheckedExtracted

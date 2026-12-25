@@ -3702,16 +3702,16 @@
     (vec "Http2CheckedExtracted" 'extracted-typed "bench/verify/http2_checked/Http2CheckedExtracted.lean"
          "lib/http2_checked.aln"
          "@manifest:bench/verify/http2_checked/http2_roots.txt")
-    (vec "CborCheckedExtracted" 'extracted "bench/verify/cbor_checked/CborCheckedExtracted.lean"
+    (vec "CborCheckedExtracted" 'extracted-typed "bench/verify/cbor_checked/CborCheckedExtracted.lean"
          "lib/cbor_checked.aln"
          "@manifest:bench/verify/cbor_checked/cbor_roots.txt")
-    (vec "ProtoCheckedExtracted" 'extracted "bench/verify/proto_checked/ProtoCheckedExtracted.lean"
+    (vec "ProtoCheckedExtracted" 'extracted-typed "bench/verify/proto_checked/ProtoCheckedExtracted.lean"
          "lib/cbor_checked.aln,lib/proto_checked.aln"
          "@manifest:bench/verify/proto_checked/proto_roots.txt")
-    (vec "MsgpackCheckedExtracted" 'extracted "bench/verify/msgpack_checked/MsgpackCheckedExtracted.lean"
+    (vec "MsgpackCheckedExtracted" 'extracted-typed "bench/verify/msgpack_checked/MsgpackCheckedExtracted.lean"
          "lib/msgpack_checked.aln"
          "@manifest:bench/verify/msgpack_checked/msgpack_roots.txt")
-    (vec "JwtCheckedExtracted" 'extracted "bench/verify/jwt_checked/JwtCheckedExtracted.lean"
+    (vec "JwtCheckedExtracted" 'extracted-typed "bench/verify/jwt_checked/JwtCheckedExtracted.lean"
          "lib/jwt_checked.aln"
          "@manifest:bench/verify/jwt_checked/jwt_roots.txt")
     (vec "Http1CheckedExtracted" 'extracted "bench/verify/http1_checked/Http1CheckedExtracted.lean"
@@ -3720,16 +3720,16 @@
     (vec "UriCheckedExtracted" 'extracted-typed "bench/verify/uri_checked/UriCheckedExtracted.lean"
          "lib/uri_checked.aln"
          "@manifest:bench/verify/uri_checked/uri_roots.txt")
-    (vec "PemCheckedExtracted" 'extracted "bench/verify/pem_checked/PemCheckedExtracted.lean"
+    (vec "PemCheckedExtracted" 'extracted-typed "bench/verify/pem_checked/PemCheckedExtracted.lean"
          "lib/pem_checked.aln"
          "@manifest:bench/verify/pem_checked/pem_roots.txt")
-    (vec "X509CheckedExtracted" 'extracted "bench/verify/x509_checked/X509CheckedExtracted.lean"
+    (vec "X509CheckedExtracted" 'extracted-typed "bench/verify/x509_checked/X509CheckedExtracted.lean"
          "lib/x509_checked.aln"
          "@manifest:bench/verify/x509_checked/x509_roots.txt")
-    (vec "CoseCheckedExtracted" 'extracted "bench/verify/cose_checked/CoseCheckedExtracted.lean"
+    (vec "CoseCheckedExtracted" 'extracted-typed "bench/verify/cose_checked/CoseCheckedExtracted.lean"
          "lib/cose_checked.aln"
          "@manifest:bench/verify/cose_checked/cose_roots.txt")
-    (vec "MultipartCheckedExtracted" 'extracted "bench/verify/multipart_checked/MultipartCheckedExtracted.lean"
+    (vec "MultipartCheckedExtracted" 'extracted-typed "bench/verify/multipart_checked/MultipartCheckedExtracted.lean"
          "lib/multipart_checked.aln"
          "@manifest:bench/verify/multipart_checked/multipart_roots.txt")
     (vec "SshCheckedExtracted" 'extracted-typed "bench/verify/ssh_checked/SshCheckedExtracted.lean"
@@ -3796,7 +3796,7 @@
     (vec "MachoCheckedExtracted" 'extracted "bench/verify/macho_checked/MachoCheckedExtracted.lean"
          "lib/macho_checked.aln"
          "@manifest:bench/verify/macho_checked/macho_roots.txt")
-    (vec "SqliteCheckedExtracted" 'extracted "bench/verify/sqlite_checked/SqliteCheckedExtracted.lean"
+    (vec "SqliteCheckedExtracted" 'extracted-typed "bench/verify/sqlite_checked/SqliteCheckedExtracted.lean"
          "lib/sqlite_checked.aln"
          "@manifest:bench/verify/sqlite_checked/sqlite_roots.txt")
     (vec "OggCheckedExtracted" 'extracted-typed "bench/verify/ogg_checked/OggCheckedExtracted.lean"

@@ -1,10 +1,12 @@
--- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)
+-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)
 import AlienPrelude
+import AlienTypedPrelude
 
 namespace SqliteCheckedExtracted
 
 set_option linter.unusedVariables false
 set_option linter.unusedSectionVars false
+set_option linter.unusedSimpArgs false
 
 open AlienPrelude
 variable [AValModel]
@@ -452,5 +454,114 @@ def sqlite_checked_sqlite_validate_into_typed (__xal_var_buf : List Int) (__xal_
 
 def sqlite_checked_sqlite_encode_empty_into_typed (__xal_var_page_45_size : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=
   (if _h : (if _h : __xal_var_page_45_size < 0 then true else (decide ((sqlite_checked_sqlite_encode_empty_check_typed __xal_var_page_45_size (aU8VecLenTyped __xal_var_dst) __xal_var_wp) < 0))) then __xal_var_dst else (let __xal_var_d0 := (sqlite_checked_zero_fill_loop_typed __xal_var_dst __xal_var_wp __xal_var_page_45_size); (let __xal_var_d1 := (sqlite_checked_write_magic_typed __xal_var_d0 __xal_var_wp); (let __xal_var_raw_45_ps := (if _h : __xal_var_page_45_size = 65536 then 1 else __xal_var_page_45_size); (let __xal_var_raw_45_ccs := (if _h : __xal_var_page_45_size = 65536 then 0 else __xal_var_page_45_size); (let __xal_var_d2 := (sqlite_checked_put_u8_typed (sqlite_checked_put_u8_typed (sqlite_checked_put_u8_typed (sqlite_checked_put_u8_typed (sqlite_checked_put_u8_typed (sqlite_checked_put_be16_typed __xal_var_d1 (__xal_var_wp + 16) __xal_var_raw_45_ps) (__xal_var_wp + 18) 1) (__xal_var_wp + 19) 1) (__xal_var_wp + 21) 64) (__xal_var_wp + 22) 32) (__xal_var_wp + 23) 32); (let __xal_var_d3 := (sqlite_checked_put_be32_typed (sqlite_checked_put_be32_typed (sqlite_checked_put_be32_typed (sqlite_checked_put_be32_typed (sqlite_checked_put_be32_typed (sqlite_checked_put_be32_typed __xal_var_d2 (__xal_var_wp + 24) 1) (__xal_var_wp + 28) 1) (__xal_var_wp + 44) 4) (__xal_var_wp + 56) 1) (__xal_var_wp + 92) 1) (__xal_var_wp + 96) 3045000); (sqlite_checked_put_be16_typed (sqlite_checked_put_u8_typed __xal_var_d3 (__xal_var_wp + 100) 13) (__xal_var_wp + 105) __xal_var_raw_45_ccs))))))))
+
+namespace AlienNative
+
+def sqlite_checked_check_bounds (__xal_var_n : _root_.Int64) (__xal_var_pos : _root_.Int64) (__xal_var_end : _root_.Int64) : _root_.Bool :=
+  (((_root_.Decidable.decide (((__xal_var_n).toInt) >= ((0 : _root_.Int))))) && (((_root_.Decidable.decide (((__xal_var_pos).toInt) >= ((0 : _root_.Int))))) && (((_root_.Decidable.decide (((__xal_var_pos).toInt) <= ((__xal_var_end).toInt)))) && ((_root_.Decidable.decide (((__xal_var_end).toInt) <= ((__xal_var_n).toInt)))))))
+
+theorem sqlite_checked_check_bounds_aval_bridge (__xal_var_n : _root_.Int64) (__xal_var_pos : _root_.Int64) (__xal_var_end : _root_.Int64) (_hfx0 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_n) (_hfx1 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_pos) (_hfx2 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_end) :
+    _root_.SqliteCheckedExtracted.sqlite_checked_check_bounds (_root_.AlienTypedPrelude.aOfI64 __xal_var_n) (_root_.AlienTypedPrelude.aOfI64 __xal_var_pos) (_root_.AlienTypedPrelude.aOfI64 __xal_var_end) = _root_.AlienTypedPrelude.aOfBool (sqlite_checked_check_bounds __xal_var_n __xal_var_pos __xal_var_end) := by
+  simp only [_root_.SqliteCheckedExtracted.sqlite_checked_check_bounds, sqlite_checked_check_bounds, _hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aIn61_aOfI64, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aOfBool_or_let, _root_.AlienPrelude.aGuard, _root_.ite_true, _root_.ite_false]
+  all_goals simp only [_root_.SqliteCheckedExtracted.sqlite_checked_check_bounds, sqlite_checked_check_bounds, _hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aOfI64, _root_.AlienTypedPrelude.aOfInt, _root_.AlienTypedPrelude.aOfU64, _root_.AlienTypedPrelude.aOfBool, _root_.AlienTypedPrelude.aOfTuple1, _root_.AlienTypedPrelude.aOfTuple2, _root_.AlienTypedPrelude.aOfTuple3, _root_.AlienTypedPrelude.aOfTuple4, _root_.AlienTypedPrelude.aIn61_aOfI64, _root_.AlienTypedPrelude.aU64OfInt_aOfU64, _root_.AlienTypedPrelude.aU64MulHiN, _root_.AlienTypedPrelude.aU64AddCarryN, _root_.AlienTypedPrelude.aU64SubBorrowN, _root_.AlienTypedPrelude.aU64SarN, _root_.AlienTypedPrelude.aU64RotlN, _root_.AlienTypedPrelude.aU64RotrN, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aNot_aOfBool, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aOfBool_or_let, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aBool_and_ite, _root_.AlienPrelude.aGuard, _root_.AlienPrelude.aGuardTy, _root_.AlienPrelude.aIsInt, _root_.AlienPrelude.aIsTuple, _root_.AlienPrelude.aAdd, _root_.AlienPrelude.aSub, _root_.AlienPrelude.aMul, _root_.AlienPrelude.aLt, _root_.AlienPrelude.aGt, _root_.AlienPrelude.aLe, _root_.AlienPrelude.aGe, _root_.AlienPrelude.aNumEq, _root_.AlienPrelude.aNot, _root_.AlienPrelude.aTruth_aBool, _root_.AlienPrelude.aU64, _root_.AlienPrelude.aU64Val, _root_.AlienPrelude.aU64Not, _root_.AlienPrelude.aU64Bswap, _root_.AlienPrelude.aU64Add, _root_.AlienPrelude.aU64Sub, _root_.AlienPrelude.aU64Mul, _root_.AlienPrelude.aU64MulHi, _root_.AlienPrelude.aU64AddCarry, _root_.AlienPrelude.aU64SubBorrow, _root_.AlienPrelude.aU64And, _root_.AlienPrelude.aU64Or, _root_.AlienPrelude.aU64Xor, _root_.AlienPrelude.aU64Shl, _root_.AlienPrelude.aU64Shr, _root_.AlienPrelude.aU64Sar, _root_.AlienPrelude.aU64Rotl, _root_.AlienPrelude.aU64Rotr, _root_.AlienPrelude.aU64Eq, _root_.AlienPrelude.aU64Lt, _root_.AlienPrelude.aU64Le, _root_.AlienPrelude.aU64Gt, _root_.AlienPrelude.aU64Ge, _root_.Int.zero_sub, _root_.ite_true, _root_.ite_false]
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+
+def sqlite_checked_get_u8 (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_i : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_i).toInt) >= ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_i).toInt) < ((_root_.Int.ofNat (__xal_var_buf).size))))))) then ((_root_.Int.ofNat ((_root_.AlienTypedPrelude.aU8ArrRefI (__xal_var_buf) ((__xal_var_i).toInt))).toNat)) else ((0 : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: sqlite_checked_get_u8 outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_put_u8: unsupported parameter or return type
+def sqlite_checked_get_i64 (__xal_var_m : (_root_.Array _root_.Int64)) (__xal_var_i : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_i).toInt) >= ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_i).toInt) < ((_root_.Int.ofNat (__xal_var_m).size))))))) then (((_root_.AlienTypedPrelude.aI64ArrRefI (__xal_var_m) ((__xal_var_i).toInt))).toInt) else (((-1) : _root_.Int)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: sqlite_checked_get_i64 outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_put_i64: unsupported parameter or return type
+def sqlite_checked_get_be16 (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_p : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (((((((_root_.SqliteCheckedExtracted.AlienNative.sqlite_checked_get_u8 __xal_var_buf __xal_var_p)).toInt) * ((256 : _root_.Int)))) + (((_root_.SqliteCheckedExtracted.AlienNative.sqlite_checked_get_u8 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_p).toInt) + ((1 : _root_.Int))))))).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: sqlite_checked_get_be16 outside total auto-bridge fragment]
+
+def sqlite_checked_get_be32 (__xal_var_buf : (_root_.Array _root_.UInt8)) (__xal_var_p : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt (((((((((_root_.SqliteCheckedExtracted.AlienNative.sqlite_checked_get_u8 __xal_var_buf __xal_var_p)).toInt) * ((16777216 : _root_.Int)))) + (((((_root_.SqliteCheckedExtracted.AlienNative.sqlite_checked_get_u8 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_p).toInt) + ((1 : _root_.Int))))))).toInt) * ((65536 : _root_.Int)))))) + (((((((_root_.SqliteCheckedExtracted.AlienNative.sqlite_checked_get_u8 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_p).toInt) + ((2 : _root_.Int))))))).toInt) * ((256 : _root_.Int)))) + (((_root_.SqliteCheckedExtracted.AlienNative.sqlite_checked_get_u8 __xal_var_buf (_root_.Int64.ofInt ((((__xal_var_p).toInt) + ((3 : _root_.Int))))))).toInt))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: sqlite_checked_get_be32 outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_put_be16: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_put_be32: unsupported parameter or return type
+def sqlite_checked_sqlite_flags_valid_p (__xal_var_flags : _root_.Int64) : _root_.Bool :=
+  (((_root_.Decidable.decide (((__xal_var_flags).toInt) >= ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_flags).toInt) <= ((15 : _root_.Int))))))
+
+theorem sqlite_checked_sqlite_flags_valid_p_aval_bridge (__xal_var_flags : _root_.Int64) (_hfx0 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_flags) :
+    _root_.SqliteCheckedExtracted.sqlite_checked_sqlite_flags_valid_p (_root_.AlienTypedPrelude.aOfI64 __xal_var_flags) = _root_.AlienTypedPrelude.aOfBool (sqlite_checked_sqlite_flags_valid_p __xal_var_flags) := by
+  simp only [_root_.SqliteCheckedExtracted.sqlite_checked_sqlite_flags_valid_p, sqlite_checked_sqlite_flags_valid_p, _hfx0, _root_.AlienTypedPrelude.aIn61_aOfI64, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aOfBool_or_let, _root_.AlienPrelude.aGuard, _root_.ite_true, _root_.ite_false]
+  all_goals simp only [_root_.SqliteCheckedExtracted.sqlite_checked_sqlite_flags_valid_p, sqlite_checked_sqlite_flags_valid_p, _hfx0, _root_.AlienTypedPrelude.aOfI64, _root_.AlienTypedPrelude.aOfInt, _root_.AlienTypedPrelude.aOfU64, _root_.AlienTypedPrelude.aOfBool, _root_.AlienTypedPrelude.aOfTuple1, _root_.AlienTypedPrelude.aOfTuple2, _root_.AlienTypedPrelude.aOfTuple3, _root_.AlienTypedPrelude.aOfTuple4, _root_.AlienTypedPrelude.aIn61_aOfI64, _root_.AlienTypedPrelude.aU64OfInt_aOfU64, _root_.AlienTypedPrelude.aU64MulHiN, _root_.AlienTypedPrelude.aU64AddCarryN, _root_.AlienTypedPrelude.aU64SubBorrowN, _root_.AlienTypedPrelude.aU64SarN, _root_.AlienTypedPrelude.aU64RotlN, _root_.AlienTypedPrelude.aU64RotrN, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aNot_aOfBool, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aOfBool_or_let, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aBool_and_ite, _root_.AlienPrelude.aGuard, _root_.AlienPrelude.aGuardTy, _root_.AlienPrelude.aIsInt, _root_.AlienPrelude.aIsTuple, _root_.AlienPrelude.aAdd, _root_.AlienPrelude.aSub, _root_.AlienPrelude.aMul, _root_.AlienPrelude.aLt, _root_.AlienPrelude.aGt, _root_.AlienPrelude.aLe, _root_.AlienPrelude.aGe, _root_.AlienPrelude.aNumEq, _root_.AlienPrelude.aNot, _root_.AlienPrelude.aTruth_aBool, _root_.AlienPrelude.aU64, _root_.AlienPrelude.aU64Val, _root_.AlienPrelude.aU64Not, _root_.AlienPrelude.aU64Bswap, _root_.AlienPrelude.aU64Add, _root_.AlienPrelude.aU64Sub, _root_.AlienPrelude.aU64Mul, _root_.AlienPrelude.aU64MulHi, _root_.AlienPrelude.aU64AddCarry, _root_.AlienPrelude.aU64SubBorrow, _root_.AlienPrelude.aU64And, _root_.AlienPrelude.aU64Or, _root_.AlienPrelude.aU64Xor, _root_.AlienPrelude.aU64Shl, _root_.AlienPrelude.aU64Shr, _root_.AlienPrelude.aU64Sar, _root_.AlienPrelude.aU64Rotl, _root_.AlienPrelude.aU64Rotr, _root_.AlienPrelude.aU64Eq, _root_.AlienPrelude.aU64Lt, _root_.AlienPrelude.aU64Le, _root_.AlienPrelude.aU64Gt, _root_.AlienPrelude.aU64Ge, _root_.Int.zero_sub, _root_.ite_true, _root_.ite_false]
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_flag_set_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_valid_page_size_p: unsupported body expression or callee
+def sqlite_checked_div_page_size (__xal_var_avail : _root_.Int64) (__xal_var_ps : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_ps).toInt; (if ((__xnt_sc) == 512) then ((_root_.Int.fdiv ((__xal_var_avail).toInt) ((512 : _root_.Int)))) else ((if ((__xnt_sc) == 1024) then ((_root_.Int.fdiv ((__xal_var_avail).toInt) ((1024 : _root_.Int)))) else ((if ((__xnt_sc) == 2048) then ((_root_.Int.fdiv ((__xal_var_avail).toInt) ((2048 : _root_.Int)))) else ((if ((__xnt_sc) == 4096) then ((_root_.Int.fdiv ((__xal_var_avail).toInt) ((4096 : _root_.Int)))) else ((if ((__xnt_sc) == 8192) then ((_root_.Int.fdiv ((__xal_var_avail).toInt) ((8192 : _root_.Int)))) else ((if ((__xnt_sc) == 16384) then ((_root_.Int.fdiv ((__xal_var_avail).toInt) ((16384 : _root_.Int)))) else ((if ((__xnt_sc) == 32768) then ((_root_.Int.fdiv ((__xal_var_avail).toInt) ((32768 : _root_.Int)))) else ((if ((__xnt_sc) == 65536) then ((_root_.Int.fdiv ((__xal_var_avail).toInt) ((65536 : _root_.Int)))) else ((0 : _root_.Int))))))))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: sqlite_checked_div_page_size outside total auto-bridge fragment]
+
+def sqlite_checked_sqlite_meta_rc (__xal_var_meta : (_root_.Array _root_.Int64)) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((_root_.Decidable.decide (((_root_.Int.ofNat (__xal_var_meta).size)) < ((10 : _root_.Int))))) then (((-1) : _root_.Int)) else (((_root_.SqliteCheckedExtracted.AlienNative.sqlite_checked_get_i64 __xal_var_meta (_root_.Int64.ofInt ((0 : _root_.Int))))).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: sqlite_checked_sqlite_meta_rc outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_meta_write: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_meta_fail: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_sqlite_has_magic_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_version_ok_p: unsupported body expression or callee
+def sqlite_checked_pow2_lo8 (__xal_var_r : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_r).toInt; (if ((__xnt_sc) == 0) then ((1 : _root_.Int)) else ((if ((__xnt_sc) == 1) then ((2 : _root_.Int)) else ((if ((__xnt_sc) == 2) then ((4 : _root_.Int)) else ((if ((__xnt_sc) == 3) then ((8 : _root_.Int)) else ((if ((__xnt_sc) == 4) then ((16 : _root_.Int)) else ((if ((__xnt_sc) == 5) then ((32 : _root_.Int)) else ((if ((__xnt_sc) == 6) then ((64 : _root_.Int)) else ((if ((__xnt_sc) == 7) then ((128 : _root_.Int)) else ((0 : _root_.Int))))))))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: sqlite_checked_pow2_lo8 outside total auto-bridge fragment]
+
+def sqlite_checked_pow2_hi4 (__xal_var_q : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((let __xnt_sc : _root_.Int := (__xal_var_q).toInt; (if ((__xnt_sc) == 0) then ((1 : _root_.Int)) else ((if ((__xnt_sc) == 1) then ((256 : _root_.Int)) else ((if ((__xnt_sc) == 2) then ((65536 : _root_.Int)) else ((if ((__xnt_sc) == 3) then ((16777216 : _root_.Int)) else ((0 : _root_.Int))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: sqlite_checked_pow2_hi4 outside total auto-bridge fragment]
+
+def sqlite_checked_bit_mask32 (__xal_var_r : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_r).toInt) < ((0 : _root_.Int))))) || ((_root_.Decidable.decide (((__xal_var_r).toInt) >= ((32 : _root_.Int))))))) then ((0 : _root_.Int)) else (((((_root_.SqliteCheckedExtracted.AlienNative.sqlite_checked_pow2_lo8 (_root_.Int64.ofInt ((_root_.Int.fmod ((__xal_var_r).toInt) ((8 : _root_.Int))))))).toInt) * (((_root_.SqliteCheckedExtracted.AlienNative.sqlite_checked_pow2_hi4 (_root_.Int64.ofInt ((_root_.Int.fdiv ((__xal_var_r).toInt) ((8 : _root_.Int))))))).toInt))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: sqlite_checked_bit_mask32 outside total auto-bridge fragment]
+
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_set_bit_i64: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_fb_bit_mark: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_sqlite_encode_empty_size: unsupported body expression or callee
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_sqlite_encode_empty_check: unsupported body expression or callee
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_write_magic: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_sqlite_err_msg: unsupported body expression or callee
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_alloc_meta_buf: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_clear_short_meta_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_all_zero_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_clear_bitmap_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_fb_bit_set_p: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_mark_fb_bits_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_mark_freeblocks_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_check_cells_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_zero_fill_loop: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_sqlite_meta_new: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_clear_short_meta: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_validate_page1_cells: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_validate_page1: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_validate_db_fields: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_sqlite_validate_into: unsupported parameter or return type
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_sqlite_validate: unsupported body expression or callee
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_sqlite_valid_p: unsupported body expression or callee
+-- [alien-lean --typed] omitted SqliteCheckedExtracted.AlienNative.sqlite_checked_sqlite_encode_empty_into: unsupported parameter or return type
+end AlienNative
+
+-- Axiom audits of emitted AlienNative bridge theorems
+#print axioms AlienNative.sqlite_checked_check_bounds_aval_bridge
+#print axioms AlienNative.sqlite_checked_sqlite_flags_valid_p_aval_bridge
 
 end SqliteCheckedExtracted

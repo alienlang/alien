@@ -1658,7 +1658,6 @@ theorem pem_all_13_error_codes_pinned_witnesses :
       (AVal.int 511) (AVal.int 0) (AVal.int 4096)) = AVal.int (-13) := by
   decide +kernel
 
-set_option maxRecDepth 2048 in
 /-- Concrete end-to-end witnesses pinning all 9 RFC 7468 label classifications (`1..9`),
     canonical 64-col LF & CRLF acceptance (exercising `val-lines64-loop`), `FLAG-ALLOW-PRE-TEXT` (`1`),
     `FLAG-ALLOW-POST-TEXT` (`2`) multi-PEM chain stepping, `FLAG-REQUIRE-LF-ONLY` (`4`), and
@@ -1750,7 +1749,6 @@ theorem pem_decode_into_byte_recovery_witnesses :
       (AVal.int 511) (AVal.int 4096) (AVal.int 4096) (AVal.int 1) (AVal.int 2)) = AVal.int (-1) := by
   decide +kernel
 
-set_option maxRecDepth 2048 in
 /-- Concrete end-to-end roundtrip witnesses pinning `pem-encode-into -> pem-validate-into ->
     pem-decode-into` for 1-byte (`==`), 2-byte (`=`), 3-byte (unpadded), and 53-byte (48 + 5 B
     = 64-col line 1 + 8-char line 2, genuinely exercising ALL packed fast-path helpers:
@@ -1797,7 +1795,6 @@ theorem pem_encode_validate_decode_roundtrip_witnesses :
       (AVal.int 0)) = AVal.u8vec d53 := by
   decide +kernel
 
-set_option maxRecDepth 2048 in
 /-- Concrete end-to-end fast-path edge-case witnesses pinning:
     - `AAC=` (1-pad non-zero trailing bit after a 64-col line -> `-10`),
     - `AI==` (2-pad non-zero trailing bit after a 64-col line -> `-10`),

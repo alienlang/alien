@@ -5,6 +5,7 @@
   (roots-module "X509CheckedExtracted")
   (extracted-mod "X509CheckedExtracted")
   (proof-file "bench/verify/x509_checked/X509CheckedProof.lean")
+  (extract-args ("--import-prelude" "--typed"))
   (mutants (
     ("X01_meta_new_slots_15" "x509_meta_new_exact" "(i64-vec-make 16 -1)" "(i64-vec-make 15 -1)")
     ("X02_meta_new_init_0" "x509_meta_new_exact" "(i64-vec-make 16 -1)" "(i64-vec-make 16 0)")
@@ -110,7 +111,8 @@
     ("X54_san_ip_allow_8" "x509_san_nul_cve_2009_2408_and_ip_universal" "(or (= n 4) (= n 16)))" "(or (= n 4) (= n 8) (= n 16)))")
     ("X55_san_ip_drop_16" "x509_end_to_end_valid_certs_witnesses" "(or (= n 4) (= n 16)))" "(= n 4))")
     ("X56_enc_san_allow_nul" "x509_san_nul_cve_2009_2408_and_ip_universal"
-      "((or (< n 1) (not (san-dns-ok-loop dns pos (+ pos n) n))) -15)" "((< n 1) -15)")
+      "((or (< n 1) (not (san-dns-ok-loop dns pos (+ pos n) n))) -15)"
+      "((or (< n 1) (not (san-dns-ok-loop dns pos pos 0))) -15)")
     ("X57_tag_allow_constr_univ" "x509_name_and_alg_id_strict_universal"
       "(not (and (>= tag 32) (< tag 64) (not (= tag 48)) (not (= tag 49))))))"
       "(not (and (>= tag 32) (< tag 33) (not (= tag 48)) (not (= tag 49))))))")

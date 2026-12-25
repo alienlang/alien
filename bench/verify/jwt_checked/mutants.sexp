@@ -5,6 +5,7 @@
   (roots-module "JwtCheckedExtracted")
   (extracted-mod "JwtCheckedExtracted")
   (proof-file "bench/verify/jwt_checked/JwtCheckedProof.lean")
+  (extract-args ("--import-prelude" "--typed"))
   (mutants (
     ("J01_b64_upper_hi" "b64url_char_val_exact" "((and (>= b 65) (<= b 90)) (- b 65))" "((and (>= b 65) (<= b 91)) (- b 65))")
     ("J02_b64_lower_lo" "b64url_char_val_exact" "((and (>= b 97) (<= b 122)) (- b 71))" "((and (>= b 96) (<= b 122)) (- b 71))")
@@ -39,7 +40,8 @@
     ("J23_finish_alg_missing" "jwt_json_alg_errors_exact" "((= alg-st 0) -14)" "((= alg-st 0) 0)")
     ("J24_finish_alg_nonstr" "jwt_json_alg_errors_exact" "((= alg-st 16) -15)" "((= alg-st 16) -14)")
     ("J25_finish_alg_dup" "jwt_json_alg_errors_exact" "((= alg-st 17) -16)" "((= alg-st 17) 1)")
-    ("J26_finish_alg_allowlist" "jwt_json_alg_errors_exact" "(if (jwt-alg-allowed? allowed-alg-mask alg-st) alg-st -17)" "alg-st")
+    ("J26_finish_alg_allowlist" "jwt_json_alg_errors_exact"
+      "(if (jwt-alg-allowed? allowed-alg-mask alg-st) alg-st -17)" "(if (jwt-alg-allowed? allowed-alg-mask alg-st) alg-st alg-st)")
     ("J27_reject_crit_bypass" "jwt_json_alg_errors_exact"
       "((and check-alg reject-crit (= depth 1) (= kt 17)) -12)" "((and check-alg reject-crit (= depth 99) (= kt 17)) -12)")
     ("J28_dup_alg_overwrite" "jwt_json_alg_errors_exact"

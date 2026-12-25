@@ -1199,7 +1199,6 @@ private def wCertNames (ver ser tsig iss val sub opt osig sigv : List Int) : Lis
 private def wCert (ver ser tsig val opt osig sigv : List Int) : List Int :=
   wCertNames ver ser tsig wName val wName opt osig sigv
 
-set_option maxRecDepth 4096 in
 /-- CONCRETE WITNESSES: End-to-end DER certificate witnesses pinning all 15 error codes (`-1..-15`) plus audit guards
     (constructed SAN `0xA2`/`0xA7`/`0xA0` `-15` and `0xA3` `-3`, critical NameConstraints `-14`, empty EKU `-12`,
     duplicate BasicConstraints OID `-11`, non-canonical KeyUsage `-13`). -/
@@ -1259,7 +1258,6 @@ theorem x509_all_15_error_codes_pinned :
     x509_checked_x509_validate_san_typed (dTlv 48 (dTlv 163 [48, 128, 0, 0])) 0 8 = -3 := by
   decide +kernel
 
-set_option maxRecDepth 4096 in
 /-- CONCRETE WITNESSES: End-to-end valid X.509 v3 CA (all 16 metadata slots `0..15`), v3 leaf (BasicConstraints,
     KeyUsage, SAN DNS/IP/rfc822/URI/OID/otherName/directoryName/ediPartyName, EKU), and v1 certificate witnesses. -/
 theorem x509_end_to_end_valid_certs_witnesses :
@@ -1309,7 +1307,6 @@ theorem x509_end_to_end_valid_certs_witnesses :
     x509_checked_x509_validate_typed (cV1 ++ [77, 88]) 0 (cV1.length + 2) 4 4096 32 = cV1.length := by
   decide +kernel
 
-set_option maxRecDepth 4096 in
 /-- CONCRETE WITNESSES: Canonical checked DER encoder roundtrip recovery (`Validity`, `BasicConstraints`,
     `KeyUsage`, `SAN dNSName`), untouched `dst` on error, and 61-bit boundary witnesses. -/
 theorem x509_encoders_roundtrip_and_untouched_witnesses :

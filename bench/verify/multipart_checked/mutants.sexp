@@ -5,6 +5,7 @@
   (roots-module "MultipartCheckedExtracted")
   (extracted-mod "MultipartCheckedExtracted")
   (proof-file "bench/verify/multipart_checked/MultipartCheckedProof.lean")
+  (extract-args ("--import-prelude" "--typed"))
   (mutants (
     ("M01_flags_hi_16" "mp_flags_valid_iff" "(and (>= flags 0) (<= flags 15))" "(and (>= flags 0) (<= flags 16))")
     ("M02_flags_lo_m1" "mp_flags_valid_iff" "(and (>= flags 0) (<= flags 15))" "(and (>= flags -1) (<= flags 15))")
@@ -32,12 +33,12 @@
     ("M15_bchar_allow_at_64" "mp_bchar_rfc2046_iff" "(= b 61) (= b 63) (= b 95)))" "(= b 61) (= b 63) (= b 64) (= b 95)))")
     ("M16_bchar_drop_underscore" "mp_bchar_rfc2046_iff" "(= b 61) (= b 63) (= b 95)))" "(= b 61) (= b 63)))")
     ("M17_bchar_drop_space" "mp_bchar_rfc2046_iff"
-      "(= b 32) (= b 39) (= b 40) (= b 41) (= b 43) (= b 44)" "(= b 39) (= b 40) (= b 41) (= b 43) (= b 44)")
+      "(= b 32)\n        (and (>= b 39) (<= b 41))" "(and (>= b 39) (<= b 41))")
     ("M18_bchar_digit_hi_59" "mp_bchar_rfc2046_iff" "(and (>= b 48) (<= b 57))" "(and (>= b 48) (<= b 59))")
     ("M19_bchar_upper_hi_91" "mp_bchar_rfc2046_iff"
       "(and (>= b 48) (<= b 57))\n        (and (>= b 65) (<= b 90))" "(and (>= b 48) (<= b 57))\n        (and (>= b 65) (<= b 91))")
     ("M20_bchar_lower_hi_123" "mp_bchar_rfc2046_iff" "(and (>= b 97) (<= b 122))" "(and (>= b 97) (<= b 123))")
-    ("M21_bchar_drop_hyphen" "mp_bchar_rfc2046_iff" "(= b 45) (= b 46) (= b 47) (= b 58)" "(= b 46) (= b 47) (= b 58)")
+    ("M21_bchar_drop_hyphen" "mp_bchar_rfc2046_iff" "(and (>= b 43) (<= b 47))" "(and (>= b 43) (<= b 47) (not (= b 45)))")
     ("M22_bnd_allow_len_71" "mp_boundary_valid_bounds" "((or (< n 1) (> n 70)) nil)" "((or (< n 1) (> n 71)) nil)")
     ("M23_bnd_allow_empty" "mp_boundary_valid_bounds" "((or (< n 1) (> n 70)) nil)" "((or (< n 0) (> n 70)) nil)")
     ("M24_bnd_allow_trailing_sp" "mp_boundary_valid_bounds"

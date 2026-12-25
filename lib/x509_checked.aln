@@ -230,13 +230,17 @@
         (and (>= b 43) (<= b 47))
         (= b 58) (= b 61) (= b 63)))
 
+  ;; Isolate the T.61 C0 repertoire from the graphic ranges for the native Boolean bridge.
+  (def- t61-control? ((b i64)) -> bool
+    (or (= b 8) (= b 10) (= b 12) (= b 13) (= b 14) (= b 15) (= b 25) (= b 27) (= b 29)))
+
   ;; Strict ITU-T T.61 TeletexString byte repertoire: G0 printable 0x20..0x7E
   ;; excluding unassigned 0x23, T.61 C0 controls {8,10,12,13,14,15,25,27,29}, and
   ;; defined G2/G3 positions 0xA1..0xA8, 0xAB..0xAE, 0xB0..0xB8, 0xBB..0xBF,
   ;; 0xC1..0xC8, 0xCA..0xCF, 0xE0..0xE4, 0xE6..0xFC (rejects NUL, DEL/C1, 0xFF).
   (def- t61-byte-ok? ((b i64)) -> bool
     (or (and (>= b 32) (<= b 126) (not (= b 35)))
-        (= b 8) (= b 10) (= b 12) (= b 13) (= b 14) (= b 15) (= b 25) (= b 27) (= b 29)
+        (t61-control? b)
         (and (>= b 161) (<= b 168))
         (and (>= b 171) (<= b 174))
         (and (>= b 176) (<= b 184))
@@ -273,13 +277,19 @@
                   nil))))
            (t (t61-seq-ok-loop buf (+ i 1) end (- rem 1))))))))
 
+  ;; IA5String and VisibleString restrict the range; other remaining tags reject NUL.
+  (def- str-byte-range-ok? ((tag i64) (b i64)) -> bool
+    (cond
+      ((= tag 22) (and (>= b 1) (<= b 127)))
+      ((= tag 26) (and (>= b 32) (<= b 126)))
+      (t (not (= b 0)))))
+
+  ;; NumericString and PrintableString use explicit alphabets rather than a byte range.
   (def- str-byte-ok? ((tag i64) (b i64)) -> bool
     (cond
       ((= tag 18) (or (= b 32) (and (>= b 48) (<= b 57))))
       ((= tag 19) (printable-char? b))
-      ((= tag 22) (and (>= b 1) (<= b 127)))
-      ((= tag 26) (and (>= b 32) (<= b 126)))
-      (t (not (= b 0)))))
+      (t (str-byte-range-ok? tag b))))
 
   (def- str-bytes-ok-loop ((buf &u8-vec) (tag i64) (i i64) (end i64) (rem i64)) -> bool
     (requires (>= rem 0))
