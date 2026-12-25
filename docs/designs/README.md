@@ -12,11 +12,12 @@ Canonical live doc: [`../audio-dsp.md`](../audio-dsp.md)
 - [`alien-audio-dsp-phase2-design.md`](audio/alien-audio-dsp-phase2-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md`)
 - [`alien-audio-dsp-phase3-design.md`](audio/alien-audio-dsp-phase3-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md`)
 
-## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 30 docs)
+## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 31 docs)
 
 Canonical live doc: [`../internals.md`](../internals.md)
 
 - [`air-pareto-w13-design.md`](compiler/air-pareto-w13-design.md) (formerly `docs/AIR-PARETO-W13-DESIGN.md`)
+- [`alien-acr-win64-design.md`](compiler/alien-acr-win64-design.md) (Native green actors, scheduling and I/O on Windows x64)
 - [`alien-disjoint-slice-par-write-design.md`](compiler/alien-disjoint-slice-par-write-design.md) (Zero-alloc disjoint-slice parallel writes over unique linear typed vectors and coordinated LOS/slab placement)
 - [`compiler/multicore-testing-design.md`](compiler/multicore-testing-design.md) -- Canonical multi-core correctness, weak-memory litmus, overload resilience, and dual-arch scaling testing architecture (4-tier execution matrix, Waves W1-W5).
 - [`alien-ext-bytes-r2-design.md`](compiler/alien-ext-bytes-r2-design.md) (formerly `docs/ALIEN-EXT-BYTES-R2-DESIGN.md`)
