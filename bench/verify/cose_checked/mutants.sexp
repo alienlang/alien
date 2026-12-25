@@ -187,4 +187,6 @@
       "(not (check-span (u8-vec-len tag) tag-off tag-len))\n              (not (check-span (u8-vec-len dst) dst-off total)))\n        (put-u8 dst 0 1)")
     ("C87_encode_mac0_tag_210" "witness_encode_mac0_roundtrip"
       "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 209) dst))" "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 210) dst))")
-    ("C88_headers_disjoint_skip_eq" "witness_cve_header_shadowing_and_unprot_alg" "((= cmp 0) nil)" "((= cmp 0) t)"))))
+    ("C88_headers_disjoint_skip_eq" "witness_cve_header_shadowing_and_unprot_alg" "((= cmp 0) nil)" "((= cmp 0) t)")
+    ("C89_float16_nan_window_widened" "witness_float16_nan_0xfe00_rejected"
+      "(or (<= (mod lo 32768) 31744)" "(or (<= (mod lo 32768) 32256)"))))

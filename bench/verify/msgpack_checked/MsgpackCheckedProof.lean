@@ -248,18 +248,6 @@ theorem msgpack_utf8_valid_span_iff (buf : List Int) (pos end_ : Int) :
   . generalize hn0 : (end_ - pos).toNat = n; have hn : end_ - pos = (n : Int) := by omega
     simp only [hn]; rw [utf8_loop_iff n buf pos end_ (by omega) (by omega) (by omega) (by omega)]
     exact (.intro (fun hv => (.intro (by omega) (.intro (by omega) (.intro (by omega) hv)))) (fun h => h.2.2.2))
-private theorem utf8_reject_step0 (buf : List Int) (pos end_ : Int) (hlt : pos < end_)
-    (h0 : Rfc3629Step buf pos end_ = 0) :
-    msgpack_checked_msgpack_utf8_valid_span_p_typed buf pos end_ = false := by
-  rw [Bool.eq_false_iff]; intro h; rw [msgpack_utf8_valid_span_iff] at h
-  cases h.2.2.2 with | empty => omega | step _ _ k hk hk1 _ _ => rw [h0] at hk; omega
-private theorem utf8_accept_1step (buf : List Int) (pos end_ k : Int)
-    (hpos : 0 <= pos) (hend : end_ <= aU8VecLenTyped buf)
-    (hk : Rfc3629Step buf pos end_ = k) (hk1 : 1 <= k) (hkeq : pos + k = end_) :
-    msgpack_checked_msgpack_utf8_valid_span_p_typed buf pos end_ = true :=
-  (msgpack_utf8_valid_span_iff _ _ _).2 (.intro hpos (.intro (by omega) (.intro hend (.step pos end_ k hk hk1
-      (by omega) (by rw [hkeq]; exact .empty _)))))
-
 theorem msgpack_utf8_rejects_all_four_classes :
     msgpack_checked_msgpack_utf8_valid_span_p_typed [128] 0 1 = false /\
     msgpack_checked_msgpack_utf8_valid_span_p_typed [193, 191] 0 2 = false /\
@@ -277,7 +265,8 @@ theorem msgpack_utf8_rejects_all_four_classes :
     msgpack_checked_msgpack_utf8_valid_span_p_typed [194] 0 1 = false /\
     msgpack_checked_msgpack_utf8_valid_span_p_typed [225, 128] 0 2 = false /\
     msgpack_checked_msgpack_utf8_valid_span_p_typed [241, 128, 128] 0 3 = false := by
-  and_intros <;> apply utf8_reject_step0 <;> decide
+  -- Evaluate the shipped validator on each input, not the spec step, so a changed body is rejected here.
+  and_intros <;> decide +kernel
 
 theorem msgpack_utf8_accepts_valid_1_2_3_4_byte :
     msgpack_checked_msgpack_utf8_valid_span_p_typed [] 0 0 = true /\
@@ -291,10 +280,8 @@ theorem msgpack_utf8_accepts_valid_1_2_3_4_byte :
     msgpack_checked_msgpack_utf8_valid_span_p_typed [239, 191, 191] 0 3 = true /\
     msgpack_checked_msgpack_utf8_valid_span_p_typed [240, 144, 128, 128] 0 4 = true /\
     msgpack_checked_msgpack_utf8_valid_span_p_typed [244, 143, 191, 191] 0 4 = true := by
-  and_intros
-  . exact (msgpack_utf8_valid_span_iff [] 0 0).2
-      (.intro (by decide) (.intro (by decide) (.intro (by decide) (Rfc3629Valid.empty 0))))
-  all_goals apply utf8_accept_1step _ 0 _ _ <;> first | rfl | decide
+  -- Evaluate the shipped validator on each input, not the spec step, so a changed body is rejected here.
+  and_intros <;> decide +kernel
 
 /-! ## Section 4: Format Byte Classification (`0x00..0xff`), Canonical Rules & Scalar/Container Error Codes -/
 /-- Textbook canonical interval checks for every MessagePack numeric, string, binary, ext, and container format. -/

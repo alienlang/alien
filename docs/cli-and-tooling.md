@@ -279,7 +279,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `alien-lean --typed` extraction, Init-only proofs, and target-pinned real-production semantic mutant
     suites for [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) (108 roots, 55 public / 126 total theorems
     comprising 27 public / 98 total in `CborCheckedProof.lean` + 25 extracted `*_spec` + 3 `*_aval_bridge`
-    theorems in `CborCheckedExtracted.lean`; 31/31 mutants killed) and
+    theorems in `CborCheckedExtracted.lean`; 42/42 mutants killed) and
     [`lib/proto_checked.aln`](../lib/proto_checked.aln) (44 roots, 28 public / 41 total theorems comprising
     19 public / 32 total in `ProtoCheckedProof.lean` + 9 extracted `*_spec` + 0 `*_aval_bridge` theorems in
     `ProtoCheckedExtracted.lean`; 33/33 mutants killed).
@@ -291,7 +291,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     minimal-width enforcement, strict RFC 3629 UTF-8, IEEE-754 binary32/64 NaN filtering, O(1)-stack
     iterative validation with zero-alloc reusable `!i64-vec` `-into`/`-with-stack`, exact container
     child-count stack push and running nested item-budget `-5` enforcement,
-    max-depth/max-items/trailing-byte exact error codes, and 11 canonical checked encoders; 69/69 mutants
+    max-depth/max-items/trailing-byte exact error codes, and 11 canonical checked encoders; 77/77 mutants
     killed) and [`lib/jwt_checked.aln`](../lib/jwt_checked.aln) (65 roots, 51 public / 114 total theorems
     including 4 `*_aval_bridge` theorems,
     covering RFC 4648 Section 5 strict non-malleable unpadded Base64URL, universal `alg:none` impossibility
@@ -299,7 +299,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     whitespace + all 13 JWS algorithms + RFC 3629 UTF-8, strict `flags` bounds `0..15`, 61-bit fixnum
     overflow guards, exact segment-based 16 MiB scratch sizing, and universal cap monotonicity, 3-segment
     compact framing with zero-alloc `-into` scratch hygiene, all 17 exact error codes `-1..-17`, RFC 7515
-    Appendix A.1, and checked compact encoder round-trip + field recovery; 70/70 mutants killed).
+    Appendix A.1, and checked compact encoder round-trip + field recovery; 80/80 mutants killed).
   - `verify-http1-checked` and `verify-uri-checked` pin Lean 4.36.0 and verify zero-drift
     mechanical `alien-lean` extraction, Init-only proofs, and target-pinned real-production
     semantic mutant suites for [`lib/http1_checked.aln`](../lib/http1_checked.aln) (118 roots,
@@ -379,7 +379,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `cose-encode-{sig,mac}-structure-into`/`cose-encode-sign1-into`/`cose-encode-mac0-into` from concrete
     witnesses for valid ES256/EdDSA `COSE_Sign1`, HMAC-256 `COSE_Mac0`, deterministic CWT claims maps,
     negative float16 NaN rejection, header-shadowing/alg-confusion/forbidden-`crit`/detached-payload CVEs,
-    and canonical encoder round-trips; 88/88 non-equivalent mutants killed) and
+    and canonical encoder round-trips; 89/89 non-equivalent mutants killed) and
     [`lib/multipart_checked.aln`](../lib/multipart_checked.aln) (110 roots, 57 public / 69 total theorems
     including 11 `*_aval_bridge` theorems,
     separating universal proofs for strict `flags` `0..15`, RFC 2046 `bchar` byte classes, boundary `1..70`

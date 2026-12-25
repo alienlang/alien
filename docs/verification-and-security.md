@@ -800,7 +800,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**433** Lean 4 proof files prove **17,310 public / 24,279 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,310 public / 24,276 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -2002,12 +2002,12 @@ the approved recovery process.
   - **Directory / Files:** [`bench/verify/cbor_checked/`](../bench/verify/cbor_checked/) (`CborCheckedExtracted`, `CborCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 55
-  - **Total Theorems:** 126
+  - **Total Theorems:** 125
   - **Make Target / Notes:** `make verify-cbor-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 108 production roots from
     [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
     [`check-lean-extraction.aln --suite cbor-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (27 public / 98 total in `CborCheckedProof.lean`, plus 25 extracted `*_spec` and 3
+    4.36.0 proofs (27 public / 97 total in `CborCheckedProof.lean`, plus 25 extracted `*_spec` and 3
     `*_aval_bridge` theorems in `CborCheckedExtracted.lean`) against independent textbook RFC 8949 and RFC 3629 specifications covering canonical
     shortest AI (`cbor_canon_ai_iff`), MT 7 simple value validity (`cbor_simple_valid_iff`), independent
     semantic IEEE 754 binary16/32/64 shortest-float representability & canonical NaN `0x7E00`
@@ -2064,12 +2064,12 @@ the approved recovery process.
   - **Directory / Files:** [`bench/verify/msgpack_checked/`](../bench/verify/msgpack_checked/) (`MsgpackCheckedExtracted`, `MsgpackCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 48
-  - **Total Theorems:** 118
+  - **Total Theorems:** 116
   - **Make Target / Notes:** `make verify-msgpack-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 68 production roots from
     [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) via
     [`check-lean-extraction.aln --suite msgpack-checked`](../bench/verify/check-lean-extraction.aln),
-    Init-only Lean 4.36.0 proofs (35 public / 105 total in `MsgpackCheckedProof.lean` plus 5 extracted
+    Init-only Lean 4.36.0 proofs (35 public / 103 total in `MsgpackCheckedProof.lean` plus 5 extracted
     `*_spec` and 8 `*_aval_bridge` theorems in `MsgpackCheckedExtracted.lean`) covering complete 256-byte format partition
     (`msgpack_format_byte_partition`), hard rejection of unused `0xc1` (`msgpack_err_0xc1_hard_reject`),
     canonical minimal-width enforcement across uint/sint/str/bin/array/map/ext
@@ -4326,7 +4326,7 @@ the approved recovery process.
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **433**
   - **Public Theorems:** **17,310**
-  - **Total Theorems:** **24,279**
+  - **Total Theorems:** **24,276**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

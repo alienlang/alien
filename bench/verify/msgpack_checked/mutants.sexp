@@ -151,4 +151,18 @@
     ("M68_val_step_stk_child_add_1" "msgpack_container_child_count_end_to_end"
       "((> c 0) (put-i64 (put-i64 stk (+ sp 1) c) 0 (+ sp 1)))" "((> c 0) (put-i64 (put-i64 stk (+ sp 1) (+ c 1)) 0 (+ sp 1)))")
     ("M69_val_next_budget_no_sub" "msgpack_nested_budget_end_to_end"
-      "(if (> c 0) (- budget c) budget)" "(if (> c 0) budget budget)"))))
+      "(if (> c 0) (- budget c) budget)" "(if (> c 0) budget budget)")
+    ("M70_utf8_span_bad_range_true" "msgpack_utf8_valid_span_iff"
+      "(> end (u8-vec-len buf)))\n      nil\n      (utf8-loop" "(> end (u8-vec-len buf)))\n      t\n      (utf8-loop")
+    ("M71_utf8_lone_cont_accepted" "msgpack_utf8_rejects_all_four_classes" "((< b 128) 1)" "((< b 129) 1)")
+    ("M72_utf8_rejects_f4" "msgpack_utf8_accepts_valid_1_2_3_4_byte" "((< b 245)" "((< b 244)")
+    ("M73_container_byte_drops_df" "msgpack_format_byte_partition"
+      "(and (>= b 220) (<= b 223))))" "(and (>= b 220) (<= b 222))))")
+    ("M74_scalar_c1_code_out_of_range" "msgpack_scalar_progress_and_bounds" "((= b 193) -3)" "((= b 193) -9)")
+    ("M75_val_loop_fuel_code_out_of_range" "msgpack_val_loop_sound_and_clean"
+      "((<= rem 0) (fail-clean stk sp -2))" "((<= rem 0) (fail-clean stk sp -9))")
+    ("M76_into_guard_code_out_of_range" "msgpack_validate_into_sound_and_clean"
+      "(put-i64 stk 0 -1))" "(put-i64 stk 0 -9))")
+    ("M77_val_step_sp_skips_one" "msgpack_val_step_stk_pushes_exact_children"
+      "((> c 0) (put-i64 (put-i64 stk (+ sp 1) c) 0 (+ sp 1)))"
+      "((> c 0) (put-i64 (put-i64 stk (+ sp 1) c) 0 (+ sp 2)))"))))

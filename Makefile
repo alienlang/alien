@@ -3141,7 +3141,7 @@ verify-http2-checked: build/alien-compiler build/alien build/alien-lean build/al
 # Checked RFC 8949 CBOR wire codec Lean 4.36.0 files (108-root mechanical alien-lean extraction + CBOR proofs; referenced by verify-cbor-checked).
 CBOR_CHECKED_LEAN_FILES := bench/verify/cbor_checked/CborCheckedExtracted.lean bench/verify/cbor_checked/CborCheckedProof.lean
 
-# Verify lib/cbor_checked Lean 4.36.0 proofs (zero-drift 108-root extraction + RFC 8949 canonical AI/simple/float/UTF-8/key-order/signed-zero/head-roundtrip/validator theorems + 31 real-production mutants).
+# Verify lib/cbor_checked Lean 4.36.0 proofs (zero-drift 108-root extraction + RFC 8949 canonical AI/simple/float/UTF-8/key-order/signed-zero/head-roundtrip/validator theorems + 42 real-production mutants).
 CBOR_MUTANT_JOBS ?= 8
 verify-cbor-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3185,7 +3185,7 @@ verify-proto-checked: build/alien-compiler build/alien build/alien-lean build/al
 # Checked MessagePack wire codec Lean 4.36.0 files (68-root mechanical alien-lean extraction + MessagePack proofs; referenced by verify-msgpack-checked).
 MSGPACK_CHECKED_LEAN_FILES := bench/verify/msgpack_checked/MsgpackCheckedExtracted.lean bench/verify/msgpack_checked/MsgpackCheckedProof.lean
 
-# Verify lib/msgpack_checked Lean 4.36.0 proofs (zero-drift 68-root extraction + 256-byte format partition/canonical/UTF-8/NaN/validator/encoder theorems + 69 real-production mutants).
+# Verify lib/msgpack_checked Lean 4.36.0 proofs (zero-drift 68-root extraction + 256-byte format partition/canonical/UTF-8/NaN/validator/encoder theorems + 77 real-production mutants).
 MSGPACK_MUTANT_JOBS ?= 8
 verify-msgpack-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3207,7 +3207,7 @@ verify-msgpack-checked: build/alien-compiler build/alien build/alien-lean build/
 # Checked JWS/JWT & Base64URL auth codec Lean 4.36.0 files (65-root mechanical alien-lean extraction + JWT/Base64URL proofs; referenced by verify-jwt-checked).
 JWT_CHECKED_LEAN_FILES := bench/verify/jwt_checked/JwtCheckedExtracted.lean bench/verify/jwt_checked/JwtCheckedProof.lean
 
-# Verify lib/jwt_checked Lean 4.36.0 proofs (zero-drift 65-root extraction + Base64URL non-malleability/alg:none impossibility/RFC 8259/RFC 7515/roundtrip theorems + 70 real-production mutants).
+# Verify lib/jwt_checked Lean 4.36.0 proofs (zero-drift 65-root extraction + Base64URL non-malleability/alg:none impossibility/RFC 8259/RFC 7515/roundtrip theorems + 80 real-production mutants).
 JWT_MUTANT_JOBS ?= 8
 verify-jwt-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3319,7 +3319,7 @@ verify-x509-checked: build/alien-compiler build/alien build/alien-lean build/ali
 # Checked RFC 9052 / RFC 9053 / RFC 8392 COSE_Sign1, COSE_Mac0 & CWT Claims anti-CVE codec Lean 4.36.0 files (107-root mechanical alien-lean extraction + COSE proofs; referenced by verify-cose-checked).
 COSE_CHECKED_LEAN_FILES := bench/verify/cose_checked/CoseCheckedExtracted.lean bench/verify/cose_checked/CoseCheckedProof.lean
 
-# Verify lib/cose_checked Lean 4.36.0 proofs (zero-drift 107-root extraction + universal flags/alg-mask/meta-hygiene/fix61/Sign1-vs-Mac0 alg-confusion/unprot-alg-crit-forbid/float16-NaN/16MiB-cap/encoder-error-untouched theorems + concrete witnesses + 88/88 real-production mutants).
+# Verify lib/cose_checked Lean 4.36.0 proofs (zero-drift 107-root extraction + universal flags/alg-mask/meta-hygiene/fix61/Sign1-vs-Mac0 alg-confusion/unprot-alg-crit-forbid/float16-NaN/16MiB-cap/encoder-error-untouched theorems + concrete witnesses + 89/89 real-production mutants).
 COSE_MUTANT_JOBS ?= 16
 verify-cose-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
