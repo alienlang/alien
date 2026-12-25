@@ -219,8 +219,7 @@
 (def- xa-macho-pad-slide-hi ((tgt i64) pad-hit-m) -> i64
   (if (null pad-hit-m)
     tgt
-    (let ((nc (get pad-hit-m (fxand tgt -4))))
-      (if (numberp nc) nc tgt))))
+    (let ((nc (get pad-hit-m (fxand tgt -4)))) (if (numberp nc) nc tgt))))
 
 ;; Record a non-relocatable branch span [min(pos,tgt), max(pos,slide-hi)] when it crosses [cur-start, cur-next).
 (def- xa-macho-add-span ((pos i64) (tgt i64) (cur-start i64) (cur-next i64) pad-hit-m spans)
@@ -471,15 +470,13 @@
 
 ;; True when Mach-O atom start offset `r` preserves every interior `align*` directive up to `req` under section align `sect-al`.
 (def- xa-macho-cut-align-ok-p (r req sect-al)
-  (or (fx= r 0) (fx<= req 4)
-      (and (fx<= req sect-al) (fx= (fxand r (fx- req 1)) 0))))
+  (or (fx= r 0) (fx<= req 4) (and (fx<= req sect-al) (fx= (fxand r (fx- req 1)) 0))))
 
 ;; Merge `(r . req)` downward into surviving atom stack `stk` until the atom start preserves `req` (at most K pops -> O(K)).
 (def- xa-macho-align-push (r req sect-al stk)
   (if (or (null stk) (xa-macho-cut-align-ok-p r req sect-al))
     (cons (cons r req) stk)
-    (let* ((top (car stk)) (tr (car top)) (ta (cdr top))
-           (na (if (fx> req ta) req ta)))
+    (let* ((top (car stk)) (tr (car top)) (ta (cdr top)) (na (if (fx> req ta) req ta)))
       (xa-macho-align-push tr na sect-al (cdr stk)))))
 
 (def- xa-macho-align-stk-starts (stk acc)
@@ -849,8 +846,7 @@
                       (fxshl (fxand (nth 3 nl) 65535) 16)))))
          (xa-macho-nlists-str-loop (cdr nlists)
            (cons (xa-macho-u64-str (nth 4 nl))
-             (cons (bytes-u32 w1)
-               (cons (bytes-u32 (fxand (nth 0 nl) 4294967295)) blk)))
+             (cons (bytes-u32 w1) (cons (bytes-u32 (fxand (nth 0 nl) 4294967295)) blk)))
            (fx+ nblk 1) done)))))
 
 ;; Fused single-pass Mach-O string table + nlist_64 flat binary builder (avoids intermediate 5-list per symbol).
@@ -870,8 +866,7 @@
                      t
                      (error "xa-obj-macho-emit: symbol name must be non-empty and contain no NUL bytes")))
             (w1 (fxor (fxand (nth 1 s) 255)
-                  (fxor (fxshl (fxand (nth 2 s) 255) 8)
-                    (fxshl (fxand (nth 3 s) 65535) 16))))
+                  (fxor (fxshl (fxand (nth 2 s) 255) 8) (fxshl (fxand (nth 3 s) 65535) 16))))
             (slen (fx+ (len nm) 1))
             (str-acc1 (cons (bytes-byte 0) (cons nm str-acc)))
             (nblk1 (cons (xa-macho-u64-str (nth 4 s))
@@ -882,8 +877,7 @@
 (def- xa-macho-al-lbls-map (xs (m !map))
   (if (null xs)
     m
-    (let ((x (car xs)))
-      (if (eq x 'raw) 'raw (xa-macho-al-lbls-map (cdr xs) (put m x t))))))
+    (let ((x (car xs))) (if (eq x 'raw) 'raw (xa-macho-al-lbls-map (cdr xs) (put m x t))))))
 
 ;; Return true when any `'data` symbol in `defs` appears in label map `m`.
 (def- xa-macho-defs-hit-data-p (defs m)
@@ -915,8 +909,7 @@
 ;; Compute Mach-O 64 `LC_SEGMENT_64.fileoff` (480 base + 80/optional section), rounded up to `2^max(text-al,data-al)`
 ;; when `text-al >= 5` or `data-al >= 5` so both `section_64.addr` and `section_64.offset` honor alignment.
 (def- xa-macho-hdr-fileoff (nsects text-al data-al)
-  (let ((fo0 (fx+ 240 (fx* nsects 80)))
-        (mx (if (fx> text-al data-al) text-al data-al)))
+  (let ((fo0 (fx+ 240 (fx* nsects 80))) (mx (if (fx> text-al data-al) text-al data-al)))
     (if (fx>= mx 5) (xa-macho-align-up fo0 (fxshl 1 mx)) fo0)))
 
 ;; Parse optional Mach-O `--function-sections` / text-alignment metadata from `bundle` into `#(mgc-p text-al text-alv dal-info allow-m)`.
@@ -1176,8 +1169,7 @@
      (if (fx> pos lim)
        (error "freestanding Mach-O audit: load commands exceed sizeofcmds")
        (vec tsec seg-fo bv sym-v seg-pos nsec)))
-    ((fx> (fx+ pos 8) lim)
-     (error "freestanding Mach-O audit: truncated load command header"))
+    ((fx> (fx+ pos 8) lim) (error "freestanding Mach-O audit: truncated load command header"))
     (t
      (let ((cmd (xa-macho-u32-at bs pos)) (csz (xa-macho-u32-at bs (fx+ pos 4))))
        (cond
@@ -1906,9 +1898,7 @@
 (def- xa-fs-macho-fill-spans (code w nw end (flags i64-vec) prev-w (span-end !i64-vec)) -> !i64-vec
   (if (fx>= w nw)
     span-end
-    (let* ((pos (fxshl w 2))
-           (fl (i64-vec-ref flags w))
-           (inst (xa-macho-u32-at code pos)))
+    (let* ((pos (fxshl w 2)) (fl (i64-vec-ref flags w)) (inst (xa-macho-u32-at code pos)))
       (xa-fs-macho-fill-spans code (fx+ w 1) nw end flags inst
         (if (fx= (fxand fl 2) 0)
           (xa-fs-macho-word-span-v inst pos end flags (xa-fs-macho-ft-span span-end w pos fl prev-w))
@@ -2055,21 +2045,24 @@
     obj-bytes))
 
 ;; True when target descriptor `td` has `--hidden` object symbol visibility enabled.
-(def- xa-tgt-hidden-p (td)
-  (and (pairp td) (xa-tgt-impl-has-p (nth 7 td) "hidden")))
+(def- xa-tgt-hidden-p (td) (and (pairp td) (xa-tgt-impl-has-p (nth 7 td) "hidden")))
 
 ;; Return `td` tagged with `"hidden"` on its implementation chain so all defined globals emit hidden/private-extern.
 (def- xa-tgt-with-hidden (td)
-  (if (or (null td) (xa-tgt-hidden-p td))
-    td
-    (let* ((t1 (cdr td)) (t2 (cdr t1)) (t3 (cdr t2)) (t4 (cdr t3))
-           (t5 (cdr t4)) (t6 (cdr t5)) (t7 (cdr t6)))
-      (cons (car td) (cons (car t1) (cons (car t2) (cons (car t3)
-        (cons (car t4) (cons (car t5) (cons (car t6) (cons (cons "hidden" (car t7)) (cdr t7))))))))))))
+  (if (or (null td) (xa-tgt-hidden-p td)) td (xa-tgt-with-tag td "hidden")))
+
+;; Return `td` with `tag` prepended to its implementation chain (slot 7), other slots kept.
+(def xa-tgt-with-tag (td tag)
+  (let* ((t1 (cdr td)) (t2 (cdr t1)) (t3 (cdr t2)) (t4 (cdr t3))
+         (t5 (cdr t4)) (t6 (cdr t5)) (t7 (cdr t6)))
+    (cons (car td) (cons (car t1) (cons (car t2) (cons (car t3)
+      (cons (car t4) (cons (car t5) (cons (car t6) (cons (cons tag (car t7)) (cdr t7)))))))))))
 
 ;; Validate `--hidden` against target descriptor `td` (rejecting COFF/Wasm32/--emit-lib-rt) and attach `"hidden"` when requested.
 (def- xa-obj-apply-hidden-td (td opts)
   (cond
+    ((not (null (get opts "cli-dispatch")))
+     (xa-obj-apply-hidden-td (xa-obj-apply-cli-td td opts) (del opts "cli-dispatch")))
     ((null (get opts "hidden")) td)
     ((not (null (get opts "emit-lib-rt")))
      (error "Target error: --emit-lib-rt does not accept --hidden (runtime exports are already hidden)"))
@@ -2077,6 +2070,15 @@
      (error (cat "Target error: --hidden is only supported on ELF64 and Mach-O64 targets, got "
                  (if (null td) (str (get opts "target")) (xa-tgt-name td)))))
     (t (xa-tgt-with-hidden td))))
+
+;; True when `td` builds a macOS executable whose `_main` serves `--call` (`--cli-dispatch`).
+(def xa-tgt-cli-dispatch-p (td) (and (pairp td) (xa-tgt-impl-has-p (nth 7 td) "cli-dispatch")))
+
+;; Attach `"cli-dispatch"` to `td`, which must describe a macOS executable build.
+(def- xa-obj-apply-cli-td (td opts)
+  (if (or (not (xa-tgt-darwin-p td)) (not (null (get opts "lib"))))
+    (error "Target error: --cli-dispatch requires aarch64-apple-darwin without --lib")
+    (xa-tgt-with-tag td "cli-dispatch")))
 
 ;; Mark every resolved ObjBundle global symbol tuple `(nm sec off sz kind)` with `'hidden` visibility.
 (def- xa-obj-mark-hidden-gdefs (gdefs acc)
@@ -2202,8 +2204,7 @@
     (cond
       ((eq tg 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 opnd)))
       ((eq tg 'var)
-       (let* ((vn (xa-air-v-op-arg1 opnd))
-              (ve (xa-air-v-val-entry vn vt)))
+       (let* ((vn (xa-air-v-op-arg1 opnd)) (ve (xa-air-v-val-entry vn vt)))
          (or (has fset vn)
              (and (pairp ve)
                   (or (xa-air-v-has-fact-p (nth 2 ve) "fix")
@@ -2247,8 +2248,7 @@
                 (equal (str (xa-air-v-op-arg1 (car targs))) "i64")
                 (eq (xa-air-v-op-tag (nth 1 targs)) 'var)))
     (cons nil edge-m)
-    (let ((bps (xa-air-blk-params blk))
-          (tv (xa-air-v-op-arg1 (nth 1 targs))))
+    (let ((bps (xa-air-blk-params blk)) (tv (xa-air-v-op-arg1 (nth 1 targs))))
       (cond
         ((null bps) (cons (xa-obj-fs-op-fix-p (nth 1 targs) vt fset) edge-m))
         ((and (pairp bps) (null (cdr bps)) (equal (xa-air-v-param-name (car bps)) tv))
@@ -2283,8 +2283,7 @@
 (def- xa-obj-fs-blk-indeg-insts (xs is-a64 m)
   (if (null xs)
     (cons t m)
-    (let* ((ins (car xs))
-           (op (if (pairp ins) (car ins) nil)))
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
       (cond
         (is-a64
          (cond
@@ -2475,10 +2474,7 @@
 
 ;; Map an internal Typed Alien-S local type to its Alien-S v2 routine AST type.
 (def xa-air-rt-s-v2-ty (ty)
-  (cond
-    ((eq ty 'v128-f32) '(vec f32 4))
-    ((eq ty 'v128-u8) '(vec i8 16))
-    (t ty)))
+  (cond ((eq ty 'v128-f32) '(vec f32 4)) ((eq ty 'v128-u8) '(vec i8 16)) (t ty)))
 
 ;; Parse `(slice elem [mut])` into `(cons elem mut-p)` for `u8`, `f32`, `f64`, or nil.
 (def xa-air-rt-s-slice-ty-info (ty)
@@ -2496,10 +2492,7 @@
 
 ;; Return the byte width of an element symbol (`u8`..`f64`).
 (def xa-air-rt-s-elem-width (elem)
-  (cond
-    ((eq elem 'u8) 1) ((eq elem 'u16) 2)
-    ((or (eq elem 'u32) (eq elem 'f32)) 4)
-    (t 8)))
+  (cond ((eq elem 'u8) 1) ((eq elem 'u16) 2) ((or (eq elem 'u32) (eq elem 'f32)) 4) (t 8)))
 
 ;; Format a numeric literal (`f64` or integer) into a decimal string for routine-v2 `(f ...)`.
 (def xa-air-rt-s-lit-fstr (v)
@@ -2520,8 +2513,7 @@
     ((eq ty-sym 'f32x4) (cons 'v128-f32 (xa-air-rt-s-expr init-e 'v128-f32 env fs)))
     ((eq ty-sym 'u8x16) (cons 'v128-u8 (xa-air-rt-s-expr init-e 'v128-u8 env fs)))
     ((eq ty-sym 'v128)
-     (let* ((typed (xa-air-rt-s-expr-type-pub init-e env fs))
-            (actual (car typed)))
+     (let* ((typed (xa-air-rt-s-expr-type-pub init-e env fs)) (actual (car typed)))
        (if (xa-air-rt-s-v128-ty-p actual)
          typed
          (error "Alien-S: v128 binding initializer must produce a 128-bit SIMD vector"))))
@@ -2587,10 +2579,8 @@
       ((and (pairp b) (not (eq (car b) 'const-table)))
        (let ((elem (xa-air-rt-s-slice-elem b)))
          (cond
-           ((eq elem ty)
-            (cons ty (list 'xa-s-load-fp mty w 'both (nth 0 b) (nth 1 b) idx)))
-           ((eq elem 'u8)
-            (cons ty (list 'xa-s-load-fp mty 1 'both (nth 0 b) (nth 1 b) idx)))
+           ((eq elem ty) (cons ty (list 'xa-s-load-fp mty w 'both (nth 0 b) (nth 1 b) idx)))
+           ((eq elem 'u8) (cons ty (list 'xa-s-load-fp mty 1 'both (nth 0 b) (nth 1 b) idx)))
            (t (error (cat "Alien-S: " (cat (symbol-to-string op) (cat " slice element mismatch for " mty))))))))
       (t (error (cat "Alien-S: " (cat (symbol-to-string op) " expects a slice or pointer parameter")))))))
 
@@ -2752,15 +2742,13 @@
 
 ;; Dispatch Typed Alien-S FP/SIMD store statement expansion.
 (def xa-air-rt-s-expand-fp-stmt (x env fs brk)
-  (let ((op (car x))
-        (n (xa-list-len x)))
+  (let ((op (car x)) (n (xa-list-len x)))
     (cond
       ((not (fx= n 4))
        (error (cat "Alien-S: " (cat (symbol-to-string op) " expects 3 operands"))))
       ((or (eq op 'put-f32!) (eq op 'put-f64!) (eq op 'ptr-put-f32!) (eq op 'ptr-put-f64!))
        (xa-air-rt-s-expand-fp-put op (nth 1 x) (nth 2 x) (nth 3 x) env fs brk))
-      (t
-       (xa-air-rt-s-expand-v128-put op (nth 1 x) (nth 2 x) (nth 3 x) env fs brk)))))
+      (t (xa-air-rt-s-expand-v128-put op (nth 1 x) (nth 2 x) (nth 3 x) env fs brk)))))
 
 ;;; ---- Strict Fail-Closed --allow-fp-simd Source, AIR-L, MIR & Header Policy ----
 
@@ -2938,12 +2926,10 @@
       (else nil))))
 
 ;; Format a Typed Alien-S return type (`i64`, `u64`, `usize`, `isize`, `c-ptr`, `f32`, `f64`) as its C99/C++20 return type prefix.
-(def xa-fs-hdr-ret-ctype (rty)
-  (xa-fs-p3-hdr-any-ctype rty))
+(def xa-fs-hdr-ret-ctype (rty) (xa-fs-p3-hdr-any-ctype rty))
 
 ;; Format a Typed Alien-S scalar parameter type as its C99/C++20 type prefix.
-(def xa-fs-hdr-scalar-ctype (pk)
-  (xa-fs-p3-hdr-any-ctype pk))
+(def xa-fs-hdr-scalar-ctype (pk) (xa-fs-p3-hdr-any-ctype pk))
 
 ;; Format a Typed Alien-S slice kind (`slice-ro`, `slice-mut`, `(slice elem mut)`) as its C99/C++20 base pointer prefix.
 (def xa-fs-hdr-slice-ctype (pk)

@@ -161,6 +161,7 @@
                      (t (xa-air-rt-w1d-aead-nonx64-stubs)))
                (if x64-p nil (xa-air-rt-w1d-modexp-nonx64-stubs))
                (if x64-p nil (xa-air-rt-pal-ffi-bmi2-nonx64-stubs))
+               (if (xa-tgt-cli-dispatch-p target) (xa-air-rt-w1s-cli-call-routines) nil)
                ot))))))
 
 ;; Internal helper assembling merged runtime forms for a specific target (eager or lazy w1n/w1d bodies).
@@ -191,8 +192,7 @@
 (def- xa-air-rt-put-pairs-u (ps (dst !map)) -> !map
   (if (null ps)
     dst
-    (let ((p (car ps)))
-      (xa-air-rt-put-pairs-u (cdr ps) (put dst (car p) (cdr p))))))
+    (let ((p (car ps))) (xa-air-rt-put-pairs-u (cdr ps) (put dst (car p) (cdr p))))))
 
 ;; Clone any persistent or empty map into a fresh unique `!map` in O(N) via unordered `map-fold` (zero `map-keys` sort).
 (def xa-air-rt-clone-umap (src) -> !map
@@ -1078,9 +1078,7 @@
 (def- xa-air-rt-raw-worklist-loop (wl (visited !map) alias-m body-m target bclo-tbl cache) -> !map
   (if (null wl)
     visited
-    (let* ((sym (car wl))
-           (rest (cdr wl))
-           (cname (if (stringp sym) (get alias-m sym) nil)))
+    (let* ((sym (car wl)) (rest (cdr wl)) (cname (if (stringp sym) (get alias-m sym) nil)))
       (cond
         ((null cname)
          (let (((v1 !map) (if (and (stringp sym) (not (has visited sym))) (put visited sym t) visited)))
@@ -1088,8 +1086,7 @@
         ((has visited cname)
          (xa-air-rt-raw-worklist-loop rest visited alias-m body-m target bclo-tbl cache))
         (t
-         (let* (((visited1 !map) (put visited cname t))
-                (has-b (has body-m cname)))
+         (let* (((visited1 !map) (put visited cname t)) (has-b (has body-m cname)))
            (if (not has-b)
              (xa-air-rt-raw-worklist-loop rest visited1 alias-m body-m target bclo-tbl cache)
              (let* ((bc (xa-air-rt-w1n-expand-lazy-body-cached (get body-m cname) cache))
@@ -1117,8 +1114,7 @@
          ((and (pairp f) (or (eq (car f) 'data) (equal (xa-air-rt-kw-str (car f)) "data")) (pairp (cdr f)) (stringp (car (cdr f))))
           (xa-air-rt-collect-group-forms-u groups (cdr forms) form-m order (cons f dacc) (put dset (car (cdr f)) t)))
          (t (xa-air-rt-collect-group-forms-u groups (cdr forms) form-m order dacc dset)))))
-    ((null groups)
-     (list form-m (reverse order) (reverse dacc) dset))
+    ((null groups) (list form-m (reverse order) (reverse dacc) dset))
     (t (xa-air-rt-collect-group-forms-u (cdr groups) (car groups) form-m order dacc dset))))
 
 ;; Index Wasm32 `(data-groups . routine-groups)` in linear O(N) time returning
@@ -2296,8 +2292,7 @@
 
 ;; The AIR attribute selects the ABI; it cannot authorize the instruction.
 (def xa-fs-inst-syscall-abi (ins)
-  (let ((a (xa-air-v-get-attr (xa-air-inst-attrs ins) "sys-abi")))
-    (if (pairp a) (cdr a) nil)))
+  (let ((a (xa-air-v-get-attr (xa-air-inst-attrs ins) "sys-abi"))) (if (pairp a) (cdr a) nil)))
 
 ;; Numeric l.sys must have the driver-selected ABI even at the backend boundary.
 (def xa-fs-check-syscall-target (ins td)
@@ -2362,8 +2357,7 @@
 (def- xa-air-rt-s-call-val-reps (vals ngpr acc)
   (if (null vals)
     (cons ngpr (reverse acc))
-    (let* ((ty (cdr (car vals)))
-           (fp-p (or (equal ty "f32") (equal ty "f64"))))
+    (let* ((ty (cdr (car vals))) (fp-p (or (equal ty "f32") (equal ty "f64"))))
       (xa-air-rt-s-call-val-reps (cdr vals) (if fp-p ngpr (fx+ ngpr 1)) (cons (if fp-p ty "i64") acc)))))
 
 ;; Public wrapper over `xa-air-rt-s-call-val-reps` for `src/comp/xa_fs_s3_p3.aln`.

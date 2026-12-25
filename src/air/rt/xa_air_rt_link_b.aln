@@ -483,9 +483,7 @@
                 ((or par-p (not no-qs)) a3f)
                 ((and no-consts scalar-p) (cons '("rt_freeze_const_globals" . "rt_freeze_noop") a3f))
                 (t (cons '("rt_freeze_const_globals" . "rt_freeze_soft_init") a3f))))
-         (bits (if (and (not cli-main-p) (not all-zero-p))
-                 (fxor ubits ebits)
-                 ubits)))
+         (bits (if (and (not cli-main-p) (not all-zero-p)) (fxor ubits ebits) ubits)))
     (if (not (fx= (fxand bits 16384) 0))
       a3g
       (let* ((eb-p (or (xa-air-rt-refs-use-eb-p u-both) (xa-air-rt-refs-use-eb-p extra-roots)))
@@ -620,9 +618,25 @@
        (cons '("rt_w2p_sym_ensure" . "rt_lib_stop_threads_nopar")
          (cons '("rt_w2p_sym_drain_find" . "rt_lib_stop_threads_nopar") a2c))))))
 
+;; Append the packed ELF's generic-CLI aliases for an object that links `rt_cli_call_main`:
+;; zero-arity (`zero-p`) modules drop the argument parsers, and scalar or pair-free ones the
+;; full result writer. Modules with `par` or `apply` already link the full rt_apply_list.
+(def- xa-air-rt-append-cli-call-alts (u-refs cmod zero-p scalar-p par-p bits acc)
+  (xa-air-rt-append-cli-zero-alts u-refs cmod nil zero-p t scalar-p
+    (xa-air-m4b-exports-no-ret-pair-p cmod) nil bits
+    (cond
+      ((or par-p (xa-air-rt-refs-use-apply-p u-refs)) acc)
+      (zero-p (cons '("rt_apply_list" . "rt_apply_list_zero") acc))
+      (t (cons '("rt_apply_list" . "rt_apply_list_plain") acc)))))
+
 ;; Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context.
-(def xa-air-rt-compact-obj-alts-ext-btbl (u-refs extra-roots lib-p has-ffi all-val-p ffi-flt-p cmod btbl-p)
-  (let* ((par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots)))
+(def xa-air-rt-compact-obj-alts-ext-btbl
+  (u-refs roots0 lib-p has-ffi all-val-p ffi-flt-p cmod btbl-p)
+  (let* ((cli-p (xa-air-rt-in-list-p "rt_cli_call_main" roots0))
+         (zero-p (and cli-p (xa-air-m4b-exports-all-zero-p cmod)))
+         ;; CLI `--args` of a function with parameters can build floats, BigInts and symbols.
+         (extra-roots (if (and cli-p (not zero-p)) (cons "rt_b_parse_lisp" roots0) roots0))
+         (par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots)))
          (try-p (or par-p (xa-air-rt-refs-use-try-p u-refs) (xa-air-rt-refs-use-try-p extra-roots)))
          (clo-p (or par-p try-p (xa-air-rt-refs-use-clo-p u-refs) (xa-air-rt-refs-use-clo-p extra-roots)))
          (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-refs) (xa-air-rt-refs-use-arena-p extra-roots)))
@@ -720,6 +734,9 @@
                         (if lib-p
                           (and no-consts no-sym-p (null (xa-cmod-xcmtops cmod)))
                           no-qs-obj)))
+         (a2d (if cli-p
+                (xa-air-rt-append-cli-call-alts u-refs cmod zero-p no-alloc-p par-p bits a2d)
+                a2d))
          (a2e (cond
                 ((not no-frz-p) a2d)
                 (no-alloc-p
@@ -2176,8 +2193,7 @@
          ((eq h 'case)
           (let ((arms (if (pairp tl) (xa-air-rt-push-case-bodies (cdr tl) rest) rest)))
             (xa-air-rt-collect-arena-bodies (if (pairp tl) (cons (car tl) arms) rest) acc)))
-         ((eq h 'cond)
-          (xa-air-rt-collect-arena-bodies (xa-air-rt-push-cond-arms tl rest) acc))
+         ((eq h 'cond) (xa-air-rt-collect-arena-bodies (xa-air-rt-push-cond-arms tl rest) acc))
          (t (xa-air-rt-collect-arena-bodies (if (pairp h) (cons h (xa-rev-prepend-safe tl rest)) (xa-rev-prepend-safe tl rest)) acc)))))))
 
 ;; Push every `case` arm body list onto worklist `acc`.
@@ -2230,8 +2246,7 @@
                  (rec (xa-sb-get-val s0 funs)))
             (cond
               ((pairp rec)
-               (let* ((stk1 (xa-rev-prepend-safe tl rest))
-                      (seen (xa-sb-has-p s0 vm)))
+               (let* ((stk1 (xa-rev-prepend-safe tl rest)) (seen (xa-sb-has-p s0 vm)))
                  (xa-air-rt-arena-walk-safe-p
                    (if seen stk1 (xa-rev-prepend-safe (nth 3 rec) stk1))
                    funs (if seen vm (xa-sb-put s0 t vm)))))
