@@ -2619,7 +2619,7 @@
          (ok-gf (xa-air-opt-w2-gf-chain-ok 32 32))
          (vt (put (map) "v0" (list "v0" "val" nil nil nil)))
          (av0 (xa-air-opt-gvn-av-put (xa-air-opt-gvn-av-empty) "#add:x,y" (list "a0" "i64" nil)))
-         (av1 (xa-air-opt-gvn-av-put av0 "l.load:var:-5:i64:v0" (list "h0" "i64" nil)))
+         (av1 (xa-air-opt-gvn-av-add av0 "l.load:var:-5:i64:v0" (list "h0" "i64" nil) nil vt))
          (av2 (xa-air-opt-gvn-av-put av1 "l.load:var:16:i64:v0" (list "e0" "i64" nil)))
          (st-ve (xa-air-opt-gvn-filter-store av2 "l.store" (list '(imm-type "i64") '(var "v0") '(imm-i 16) '(var "a0")) vt))
          (st-gen (xa-air-opt-gvn-filter-store av2 "l.store" (list '(imm-type "i64") '(var "v0") '(imm-i 0) '(var "a0")) vt))

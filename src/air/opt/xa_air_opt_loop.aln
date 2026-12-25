@@ -294,26 +294,26 @@
     (list (xa-air-vop n1) (xa-air-vop n2)
           (vec (cons (xa-air-mk-inst (list (list n1 t1) (list n2 t2)) op args nil nil nil) (vec-ref ms 0))
                (put tk1 n2 t) (put m0 '__fc (put fc1 b2 (car r2)))))))
-;; True when `(l.load (type i64) V (i off))` reads the immutable length word of a packed vector (off 3) or string
-;; (off 6) whose kind V's facts prove.
+;; True when `(l.load (type i64) V (i off))` reads the immutable length word of a tagged `val` packed vector (off 3)
+;; or string (off 6) whose kind V's facts prove.
 (def- xa-air-opt-loop-len-load-p (op args fx)
-  (and (equal op "l.load") (fx= (xa-list-len args) 3)
-       (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type) (equal (str (nth 1 (nth 0 args))) "i64")
-       (xa-air-opt-licm-var-p (nth 1 args))
-       (let ((f (xa-air-opt-licm-facts-of (nth 1 (nth 1 args)) (vec-ref fx 2)))
-             (off (xa-air-opt-loop-imm (nth 2 args))))
-         (or (and (equal off 3) (xa-air-opt-licm-pvec-kind-p f))
-             (and (equal off 6) (xa-air-opt-loop-kind-p f "string"))))))
-;; True when a fact list carries `(len-of V)` where V is a proven packed vector or string that is loop invariant.
+  (and (equal op "l.load") (fx= (xa-list-len args) 3) (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type)
+       (equal (str (nth 1 (nth 0 args))) "i64") (xa-air-opt-licm-var-p (nth 1 args))
+       (let ((vn (nth 1 (nth 1 args))) (vt (vec-ref fx 2)) (off (xa-air-opt-loop-imm (nth 2 args))))
+         (and (equal (str (xa-air-opt-licm-type-of vn vt)) "val")
+              (let ((f (xa-air-opt-licm-facts-of vn vt)))
+                (or (and (equal off 3) (xa-air-opt-licm-pvec-kind-p f))
+                    (and (equal off 6) (xa-air-opt-loop-kind-p f "string"))))))))
+;; True when a fact list carries `(len-of V)` where V is a loop-invariant tagged `val` packed vector or string.
 (def- xa-air-opt-loop-len-fact-p (facts lp fx id-am)
   (cond
     ((null facts) nil)
     ((and (pairp (car facts)) (equal (str (car (car facts))) "len-of") (pairp (cdr (car facts))))
-     (let* ((vn (nth 1 (car facts))) (vf (xa-air-opt-licm-facts-of vn (vec-ref fx 2))))
-       (if (and (or (xa-air-opt-licm-pvec-kind-p vf) (xa-air-opt-loop-kind-p vf "string"))
+     (let* ((vn (nth 1 (car facts))) (vt (vec-ref fx 2)) (vf (xa-air-opt-licm-facts-of vn vt)))
+       (if (and (equal (str (xa-air-opt-licm-type-of vn vt)) "val")
+                (or (xa-air-opt-licm-pvec-kind-p vf) (xa-air-opt-loop-kind-p vf "string"))
                 (not (null (xa-air-opt-loop-mat (xa-air-vop vn) lp fx id-am (xa-air-opt-loop-ms (map)) 0))))
-         t
-         (xa-air-opt-loop-len-fact-p (cdr facts) lp fx id-am))))
+         t (xa-air-opt-loop-len-fact-p (cdr facts) lp fx id-am))))
     (t (xa-air-opt-loop-len-fact-p (cdr facts) lp fx id-am))))
 ;; True when variable operand `n` of loop `lp` is the length word of a loop-invariant or length-stable
 ;; (xa-air-opt-loop-lenstable-p) packed vector or string (loaded or `(len-of V)`), or shifted/sub'd limit, using `id-am`.
@@ -1813,12 +1813,12 @@
        (if (eq nx 'no)
          nil
          (xa-air-opt-loop-leneq-p (append nx (cdr ws)) pn lp fx (put seen (nth 1 (car ws)) t) (fx+ n 1)))))))
-;; True when header parameter `pn` of loop `lp` holds a packed vector of one length on every iteration: it carries a
-;; packed kind fact and its latch argument is length-equal to it (xa-air-opt-loop-leneq-p).
+;; True when header parameter `pn` of loop `lp` holds a tagged `val` packed vector of one length on every iteration:
+;; it carries a packed kind fact and its latch argument is length-equal to it (xa-air-opt-loop-leneq-p).
 (def xa-air-opt-loop-lenstable-p (pn lp fx)
-  (let ((k (xa-air-opt-loop-param-idx (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) pn 0)))
-    (and (fx>= k 0)
-         (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of pn (vec-ref fx 2)))
+  (let ((k (xa-air-opt-loop-param-idx (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) pn 0)) (vt (vec-ref fx 2)))
+    (and (fx>= k 0) (equal (str (xa-air-opt-licm-type-of pn vt)) "val")
+         (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of pn vt))
          (xa-air-opt-loop-leneq-p (list (nth k (vec-ref lp 6))) pn lp fx (map) 0))))
 ;; Length-stable header parameter P of loop `lp` (xa-air-opt-loop-lenstable-p), covered by the parameter map `am`,
 ;; whose length the vector V of the load `(l.load (type i64) V (i 3))` (`op`, `args`) has on every path, else nil:

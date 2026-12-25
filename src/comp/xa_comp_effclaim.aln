@@ -2100,7 +2100,7 @@
                  (let* ((v (xa-r23-v (nth 1 las)))
                         (off (xa-r23-i (nth 2 las)))
                         (ve (if (stringp v) (get vt v) nil))
-                        (fs (if (null ve) nil (nth 2 ve))))
+                        (fs (if (and (not (null ve)) (equal (str (nth 1 ve)) "val")) (nth 2 ve) nil)))
                    (and (numberp off)
                         (or (and (fx= off 6) (xa-air-opt-licm-str-kind-p fs))
                             (and (fx= off 3) (xa-air-dp-vec-kind-p fs))))))

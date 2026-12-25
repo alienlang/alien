@@ -1732,7 +1732,8 @@
                                   (append (xa-air-opt-w8-r2j-cfg-parity-selftest)
                                     (append (xa-air-opt-w4n-bitop-selftest)
                                       (append (xa-air-opt-w4qc-late-range-selftest)
-                                        (xa-air-opt-w4r-selftest)))))))))))))))))))))
+                                        (append (xa-air-opt-w4r-selftest)
+                                          (xa-air-opt-w4qs-soundness-selftest))))))))))))))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -12498,3 +12499,486 @@
             (xa-air-opt-licm-st-check ok-kdead "w4r-k1-zmm-k1-dead-fold")
             (xa-air-opt-licm-st-check ok-klive "w4r-k1-zmm-k1-live-preserve"))
       nil)))
+
+;; Helper checking narrow vs `i64` R2 post-dominator bounds folding (`base-off`, `ge-false`, `m8-base`, `add-ult`, `refine-edge`).
+(def- xa-air-opt-w4qs-r2-case ((kind sym)) -> bool
+  (cond
+    ((eq kind 'bo)
+     (let ((mk (lambda (ty)
+                 (cat "(air-module w4qs_bo (func f ((b0 i64)) -> (i64) (attrs loop-opt) "
+                      "(block e ((b0 i64)) (= (c0 b1) (l.ult b0 (i 255))) (br c0 (b1) (fail))) "
+                      "(block b1 () (= (v2 " ty ") (l.add b0 (i 2))) (= (c2 b1) (l.ult v2 (i 255))) (br c2 (b2) (fail))) "
+                      "(block b2 () (= (v1 " ty ") (l.add b0 (i 1))) (= (c1 b1) (l.ult v1 (i 255))) (br c1 (ok) (fail))) "
+                      "(block ok () (ret (i 1))) (block fail () (ret (i 0)))))"))))
+       (and (xa-air-r3a-run-fn-pass (mk "i8") xa-air-opt-r2-post-dom-fn "(l.ult v1" t)
+            (xa-air-r3a-run-fn-pass (mk "i64") xa-air-opt-r2-post-dom-fn "(l.ult v1" nil))))
+    ((eq kind 'ge)
+     (let ((mk (lambda (ty)
+                 (cat "(air-module w4qs_ge (func f ((x i64)) -> (i64) (attrs loop-opt) "
+                      "(block e ((x i64)) (= (c0 b1) (l.ult x (i 250))) (br c0 (b1) (fail))) "
+                      "(block b1 () (= (c1 b1) (l.ult x (i 150))) (br c1 (fail) (b2))) "
+                      "(block b2 () (= (vx " ty ") (l.add x (i 150))) (= (c2 b1) (l.ult vx (i 150))) (br c2 (ok) (fail))) "
+                      "(block ok () (ret (i 1))) (block fail () (ret (i 0)))))"))))
+       (and (xa-air-r3a-run-fn-pass (mk "i8") xa-air-opt-r2-post-dom-fn "(l.ult vx" t)
+            (xa-air-r3a-run-fn-pass (mk "i64") xa-air-opt-r2-post-dom-fn "(l.ult vx" nil))))
+    ((eq kind 'm8)
+     (let* ((mk (lambda (bty)
+                  (cat "(air-module w4qs_m8 (func f ((x i64)) -> (i64) (attrs loop-opt) "
+                       "(block e ((x i64)) (= (c0 b1) (l.ult x (i 1000000000))) (br c0 (b1) (fail))) "
+                       "(block b1 () (= (bs " bty ") (l.shl x (i 3))) (= (v0 i64) (l.add bs (i 1))) (= (c1 b1) (l.ult v0 (i 100))) (br c1 (b2) (fail))) "
+                       "(block b2 () (= (v2 i64) (l.add bs (i 3))) (= (c2 b1) (l.ult v2 (i 100))) (br c2 (b3) (fail))) "
+                       "(block b3 () (= (v1 i64) (l.add bs (i 2))) (= (c3 b1) (l.ult v1 (i 100))) (br c3 (ok) (fail))) "
+                       "(block ok () (ret (i 1))) (block fail () (ret (i 0)))))")))
+            (rm (put (map) "x" '(0 . 1000)))
+            (d32 (put (map) "bs" (xa-air-mk-inst '(("bs" "i32")) "l.shl" '((var "x") (imm-i 3)) nil nil nil)))
+            (d64 (put (map) "bs" (xa-air-mk-inst '(("bs" "i64")) "l.shl" '((var "x") (imm-i 3)) nil nil nil))))
+       (and (not (xa-air-r2-m8-base-p "bs" rm d32))
+            (xa-air-r2-m8-base-p "bs" rm d64)
+            (xa-air-r3a-run-fn-pass (mk "i32") xa-air-opt-r2-post-dom-fn "(l.ult v1" t)
+            (xa-air-r3a-run-fn-pass (mk "i64") xa-air-opt-r2-post-dom-fn "(l.ult v1" nil))))
+    ;; Structural IR check (`w4qs-r2-ult-signed-i8`): pins `xa-air-r2-add-ult`'s `rng-m` signed-interval gate under narrow `l.ult`.
+    ((eq kind 'ul)
+     (let ((mk (lambda (ty)
+                 (cat "(air-module w4qs_ul (func f ((x " ty ")) -> (i64) (attrs loop-opt) "
+                      "(block e ((x " ty ")) (= (c0 b1) (l.ult x (i 250))) (br c0 (b1) (fail))) "
+                      "(block b1 () (= (c1 b1) (l.lt x (i 0))) (br c1 (ok) (fail))) "
+                      "(block ok () (ret (i 1))) (block fail () (ret (i 0)))))"))))
+       (and (xa-air-r3a-run-fn-pass (mk "i8") xa-air-opt-r2-post-dom-fn "(l.lt x" t)
+            (xa-air-r3a-run-fn-pass (mk "i64") xa-air-opt-r2-post-dom-fn "(l.lt x" nil))))
+    ;; Narrow signed-compare guard in `xa-air-r2-refine-edge`: in signed `i8`, `200` is `-56` and `x = -10` satisfies both `>= -56` and `< 0`.
+    ((eq kind 'sc)
+     (let ((mk (lambda (ty)
+                 (cat "(air-module w4qs_sc (func f ((x " ty ")) -> (i64) (attrs loop-opt) "
+                      "(block e ((x " ty ")) (= (c0 b1) (l.ge x (i 200))) (br c0 (b1) (fail))) "
+                      "(block b1 () (= (c1 b1) (l.lt x (i 0))) (br c1 (ok) (fail))) "
+                      "(block ok () (ret (i 1))) (block fail () (ret (i 0)))))"))))
+       (and (xa-air-r3a-run-fn-pass (mk "i8") xa-air-opt-r2-post-dom-fn "(l.lt x" t)
+            (xa-air-r3a-run-fn-pass (mk "i64") xa-air-opt-r2-post-dom-fn "(l.lt x" nil))))
+    (t
+     (let ((mk (lambda (ty knd off)
+                 (cat "(air-module w4qs_r2l (func f ((p " ty " ((kind " knd "))) (x i64)) -> (i64) (attrs (effects read) loop-opt) "
+                      "(block e ((p " ty " ((kind " knd "))) (x i64)) (= (ln i64) (l.load (type i64) p (i " off "))) (= (c0 b1) (l.ult x ln)) (br c0 (b1) (fail))) "
+                      "(block b1 () (= (c1 b1) (l.lt x (i 0))) (br c1 (ok) (fail))) "
+                      "(block ok () (ret (i 1))) (block fail () (ret (i 0)))))"))))
+       (and (xa-air-r3a-run-fn-pass (mk "ptr" "i64-vec" "3") xa-air-opt-r2-post-dom-fn "(l.lt x" t)
+            (xa-air-r3a-run-fn-pass (mk "ptr" "string" "6") xa-air-opt-r2-post-dom-fn "(l.lt x" t)
+            (xa-air-r3a-run-fn-pass (mk "val" "i64-vec" "3") xa-air-opt-r2-post-dom-fn "(l.lt x" nil)
+            (xa-air-r3a-run-fn-pass (mk "val" "string" "6") xa-air-opt-r2-post-dom-fn "(l.lt x" nil))))))
+
+;; Verify `xa-air-opt-store-pair-bce-fn` rejects raw `ptr` bases at offsets `+3`/`+6` while still fusing tagged `val` bases.
+(def- xa-air-opt-w4qs-spb-raw-ptr-p () -> bool
+  (let ((mk (lambda (ty knd off)
+              (cat "(air-module w4qs_spb (func f ((b " ty " ((kind " knd "))) (tx i64) (p ptr)) -> (i64) "
+                   "(attrs (effects read write) loop-opt) "
+                   "(block e ((b " ty " ((kind " knd "))) (tx i64) (p ptr)) "
+                   "(= (ln i64) (l.load (type i64) b (i " off "))) (= (x i64) (l.sar tx (i 3))) (= (u b1) (l.ult x ln)) (br u (mid) (out))) "
+                   "(block mid () (l.store (type i64) p (i 0) x) (= (tx2 i64) (l.add tx (i 8))) (= (y i64) (l.sar tx2 (i 3))) (= (q b1) (l.ult y ln)) (br q (done) (out))) "
+                   "(block done () (ret (i 1))) (block out () (ret (i 0)))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk "ptr" "i32-vec" "3") xa-air-opt-store-pair-bce-fn "_spbg_" nil)
+         (xa-air-r3a-run-fn-pass (mk "ptr" "string" "6") xa-air-opt-store-pair-bce-fn "_spbg_" nil)
+         (xa-air-r3a-run-fn-pass (mk "val" "i32-vec" "3") xa-air-opt-store-pair-bce-fn "_spbg_" t)
+         (xa-air-r3a-run-fn-pass (mk "val" "string" "6") xa-air-opt-store-pair-bce-fn "_spbg_" t))))
+
+;; Verify `xa-air-opt-loop-fn` rejects raw `ptr` bases in `len-load`, `len-fact`, `lenstable`, and `hoisted-len` while versioning tagged `val` loops.
+(def- xa-air-opt-w4qs-loop-ld-p () -> bool
+  (let ((mk-ld (lambda (ty knd off st)
+                 (cat "(air-module w4qs_lp (func f ((b " ty " ((kind " knd "))) (lim i64)) -> (i64) "
+                      "(attrs (effects read write trap div noreturn) loop-opt) "
+                      "(block e ((b " ty " ((kind " knd "))) (lim i64)) (jump (lh (i 0) (i 0)))) "
+                      "(block lh ((i i64) (acc i64)) (attrs loop-header) (= (go b1) (l.lt i lim)) (br go (body) (exit))) "
+                      "(block body () (= (ln i64) (l.load (type i64) b (i " off "))) (= (ok b1) (l.ult i ln)) (br ok (step) (trp))) "
+                      "(block step () " st "(= (acc1 i64) (l.add acc i)) (= (i1 i64) (l.add i (i 1))) (jump (lh i1 acc1))) "
+                      "(block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret acc))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-ld "ptr" "i64-vec" "3" "(l.store (type i64) b (i 3) (i 0)) ") xa-air-opt-loop-fn "_lv" nil)
+         (xa-air-r3a-run-fn-pass (mk-ld "ptr" "string" "6" "(l.store (type i64) b (i 6) (i 0)) ") xa-air-opt-loop-fn "_lv" nil)
+         (xa-air-r3a-run-fn-pass (mk-ld "ptr" "i64-vec" "3" "") xa-air-opt-loop-fn "_lv" nil)
+         (xa-air-r3a-run-fn-pass (mk-ld "ptr" "string" "6" "") xa-air-opt-loop-fn "_lv" nil)
+         (xa-air-r3a-run-fn-pass (mk-ld "val" "i64-vec" "3" "") xa-air-opt-loop-fn "_lv" t)
+         (xa-air-r3a-run-fn-pass (mk-ld "val" "string" "6" "") xa-air-opt-loop-fn "_lv" t))))
+
+;; Verify `xa-air-opt-loop-lenstable-p` rejects raw `ptr` header params while versioning tagged `val` loops.
+(def- xa-air-opt-w4qs-loop-ls-p () -> bool
+  (let ((mk-ls (lambda (ty st)
+                 (cat "(air-module w4qs_ls (func f ((b " ty ") (lim i64)) -> (i64) "
+                      "(attrs (effects read write trap div noreturn) loop-opt) "
+                      "(block e ((b " ty ") (lim i64)) (jump (lh (i 0) (i 0) b))) "
+                      "(block lh ((i i64) (acc i64) (hv " ty " ((kind i64-vec)))) (attrs loop-header) (= (go b1) (l.lt i lim)) (br go (body) (exit))) "
+                      "(block body () (= (hv2 " ty ") (h.refine hv (fact nonzero))) (= (ln i64) (l.load (type i64) hv2 (i 3))) (= (ok b1) (l.ult i ln)) (br ok (step) (trp))) "
+                      "(block step () " st "(= (acc1 i64) (l.add acc i)) (= (i1 i64) (l.add i (i 1))) (jump (lh i1 acc1 hv2))) "
+                      "(block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret acc))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-ls "ptr" "(l.store (type i64) hv2 (i 3) (i 0)) ") xa-air-opt-loop-fn "_lv" nil)
+         (xa-air-r3a-run-fn-pass (mk-ls "ptr" "") xa-air-opt-loop-fn "_lv" nil)
+         (xa-air-r3a-run-fn-pass (mk-ls "val" "") xa-air-opt-loop-fn "_lv" t))))
+
+;; Verify `xa-air-opt-loop-hoisted-len-p` rejects raw `ptr` preheader length loads while versioning tagged `val` loops.
+(def- xa-air-opt-w4qs-loop-hl-p () -> bool
+  (let ((mk-hl (lambda (ty knd off)
+                 (cat "(air-module w4qs_hl (func f ((b " ty ") (lim i64)) -> (i64) "
+                      "(attrs (effects read write trap div noreturn) loop-opt) "
+                      "(block e ((b " ty ") (lim i64)) (= (ln i64) (l.load (type i64) b (i " off "))) (jump (lh (i 0) (i 0) b))) "
+                      "(block lh ((i i64) (acc i64) (hv " ty " ((kind " knd ")))) (attrs loop-header) (= (go b1) (l.lt i lim)) (br go (body) (exit))) "
+                      "(block body () (= (ok b1) (l.ult i ln)) (br ok (step) (trp))) "
+                      "(block step () (= (acc1 i64) (l.add acc i)) (= (i1 i64) (l.add i (i 1))) (jump (lh i1 acc1 hv))) "
+                      "(block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret acc))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-hl "ptr" "i64-vec" "3") xa-air-opt-loop-fn "_lv" nil)
+         (xa-air-r3a-run-fn-pass (mk-hl "ptr" "string" "6") xa-air-opt-loop-fn "_lv" nil)
+         (xa-air-r3a-run-fn-pass (mk-hl "val" "i64-vec" "3") xa-air-opt-loop-fn "_lv" t)
+         (xa-air-r3a-run-fn-pass (mk-hl "val" "string" "6") xa-air-opt-loop-fn "_lv" t))))
+
+;; Verify `xa-air-opt-loop-len-fact-p` rejects raw `ptr` `(len-of b)` facts while versioning tagged `val` loops.
+(def- xa-air-opt-w4qs-loop-lf-p () -> bool
+  (let ((mk-lf (lambda (ty)
+                 (cat "(air-module w4qs_lf (func f ((b " ty " ((kind i64-vec))) (lim i64)) -> (i64) "
+                      "(attrs (effects read write trap div noreturn) loop-opt) "
+                      "(block e ((b " ty " ((kind i64-vec))) (lim i64)) (= (ln i64) (l.load (type i64) b (i 11)) (facts (len-of b))) (jump (lh (i 0) (i 0)))) "
+                      "(block lh ((i i64) (acc i64)) (attrs loop-header) (= (go b1) (l.lt i lim)) (br go (body) (exit))) "
+                      "(block body () (= (ok b1) (l.ult i ln)) (br ok (step) (trp))) "
+                      "(block step () (= (acc1 i64) (l.add acc i)) (= (i1 i64) (l.add i (i 1))) (jump (lh i1 acc1))) "
+                      "(block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret acc))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-lf "ptr") xa-air-opt-loop-fn "_lv" nil)
+         (xa-air-r3a-run-fn-pass (mk-lf "val") xa-air-opt-loop-fn "_lv" t))))
+
+;; Verify `xa-air-ipa-ub-len-load-p` and `xa-air-ipa-ub-mod` reject raw `ptr` bases (direct and `h.refine` offset-6 fallback) while keeping `val` bounds.
+(def- xa-air-opt-w4qs-ipa-ub-raw-ptr-p () -> bool
+  (let* ((mk (lambda (ty)
+               (cat "(air-module w4qs_ipa "
+                    "(func callee ((p " ty " ((kind string))) (v val ((kind string))) (i val (fix))) -> (val) "
+                    "(attrs loop-opt (ipa-owner caller)) (block e ((p " ty " ((kind string))) (v val ((kind string))) (i val (fix))) (ret i))) "
+                    "(func caller ((p " ty " ((kind string))) (v val ((kind string))) (i val (fix))) -> (val) "
+                    "(attrs loop-opt (effects read trap)) "
+                    "(block e ((p " ty " ((kind string))) (v val ((kind string))) (i val (fix))) "
+                    "(= (p2 " ty ") (h.refine p (fact nonzero))) "
+                    "(= (ln i64) (l.load (type i64) p2 (i 6))) "
+                    "(= (ln3 i64) (l.shl ln (i 3))) (= (ib i64) (l.val.bits i)) "
+                    "(= (ok b1) (l.lt ib ln3)) (br ok (go) (out))) "
+                    "(block go () (= (r val) (call (sym callee) p v i)) (ret r)) "
+                    "(block out () (ret i))))")))
+         (run-ipa (lambda (ty want-hit)
+                    (let ((pm (xa-air-parse-str (mk ty))))
+                      (if (xa-air-err-p pm) nil
+                        (let* ((m0 (cdr pm)) (v0 (xa-air-verify-mod m0)) (fns (xa-air-mod-funcs m0))
+                               (caller (cadr fns)) (vt (xa-air-fn-valtbl caller))
+                               (rm1 (put (map) "p2" "p"))
+                               (as-ref (list '(imm-type "i64") '(var "p2") '(imm-i 6)))
+                               (as-dir (list '(imm-type "i64") '(var "p") '(imm-i 6)))
+                               (p-ref (xa-air-ipa-ub-len-load-p as-ref 3 vt rm1))
+                               (p-dir (xa-air-ipa-ub-len-load-p as-dir 3 vt rm1))
+                               (sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data nil (map)) (map)))
+                               (cands (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map)))
+                               (pris (xa-air-ipa-lr-pris fns (map)))
+                               (ub-m (xa-air-ipa-ub-mod fns pris cands))
+                               (hit (pairp (get ub-m "callee:2"))))
+                          (and (car v0) (eq (not (null p-ref)) want-hit) (eq (not (null p-dir)) want-hit) (eq hit want-hit))))))))
+    (and (run-ipa "ptr" nil) (run-ipa "val" t))))
+
+;; Verify `xa-air-opt-r2-urange-fold-fn` rejects raw `ptr` `+3`/`+6` length loads while folding tagged `val` loads.
+(def- xa-air-opt-w4qs-urf-raw-ptr-p () -> bool
+  (let ((mk-u (lambda (ty knd off)
+                (cat "(air-module w4qs_urf (func f ((b " ty " ((kind " knd "))) (x i64)) -> (i64) "
+                     "(attrs (effects read) loop-opt) "
+                     "(block e ((b " ty " ((kind " knd "))) (x i64)) (= (ln i64) (l.load (type i64) b (i " off "))) (= (c0 b1) (l.ge x (i 0))) (br c0 (mid) (out))) "
+                     "(block mid () (= (c1 b1) (l.lt x ln)) (br c1 (ok) (out))) "
+                     "(block ok () (ret (i 1))) (block out () (ret (i 0)))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-u "ptr" "i64-vec" "3") xa-air-opt-r2-urange-fold-fn "l.ult" nil)
+         (xa-air-r3a-run-fn-pass (mk-u "ptr" "string" "6") xa-air-opt-r2-urange-fold-fn "l.ult" nil)
+         (xa-air-r3a-run-fn-pass (mk-u "val" "i64-vec" "3") xa-air-opt-r2-urange-fold-fn "l.ult" t)
+         (xa-air-r3a-run-fn-pass (mk-u "val" "string" "6") xa-air-opt-r2-urange-fold-fn "l.ult" t))))
+
+;; Verify `xa-air-opt-apply-lge-fn` (`xa-air-lge-scan-iv`) rejects raw `ptr` `+3`/`+6` length loads while folding `val` loads.
+(def- xa-air-opt-w4qs-lge-raw-ptr-p () -> bool
+  (let ((mk-l (lambda (ty knd off)
+                (cat "(air-module w4qs_lge (func f ((b " ty " ((kind " knd ")))) -> (i64) "
+                     "(attrs (effects read) loop-opt) "
+                     "(block e ((b " ty " ((kind " knd ")))) (= (ln i64) (l.load (type i64) b (i " off "))) (= (c0 b1) (l.ge ln (i 4))) (br c0 (ok) (out))) "
+                     "(block ok () (ret (i 1))) (block out () (ret (i 0)))))")))
+        (run-lge (lambda (fn) (xa-air-opt-apply-lge-fn fn "0:0:8:200"))))
+    (and (xa-air-r3a-run-fn-pass (mk-l "ptr" "i64-vec" "3") run-lge "(l.ge ln" t)
+         (xa-air-r3a-run-fn-pass (mk-l "ptr" "string" "6") run-lge "(l.ge ln" t)
+         (xa-air-r3a-run-fn-pass (mk-l "val" "i64-vec" "3") run-lge "(l.ge ln" nil)
+         (xa-air-r3a-run-fn-pass (mk-l "val" "string" "6") run-lge "(l.ge ln" nil))))
+
+;; Verify `xa-air-ou-len-iv` rejects raw `ptr` `+3`/`+6` length loads independently of `xa-air-ou-slm-iv`.
+(def- xa-air-opt-w4qs-ou-len-p () -> bool
+  (let ((mk-len (lambda (ty knd off)
+                  (cat "(air-module w4qs_oul (func f ((s " ty " ((kind " knd "))) (s0 val ((kind string))) (x i64) (y i64) (n i64)) -> (i64) "
+                       "(attrs (effects read trap div noreturn) loop-opt) "
+                       "(block e ((s " ty " ((kind " knd "))) (s0 val ((kind string))) (x i64) (y i64) (n i64)) "
+                       "(= (ln0 i64) (l.load (type i64) s0 (i 6))) (= (ln i64) (l.load (type i64) s (i " off "))) (jump hdr (i 0))) "
+                       "(block hdr ((k i64)) (attrs loop-header) (= (d b1) (l.ge k n)) (br d done q0)) "
+                       "(block q0 () (= (q1 b1) (l.lt y ln0)) (br q1 q2 done)) "
+                       "(block q2 () (= (q3 b1) (l.ult y ln0)) (br q3 p0 trapb)) "
+                       "(block p0 () (= (g0 b1) (l.ge x (i 0))) (br g0 p1 done)) "
+                       "(block p1 () (= (g1 b1) (l.lt x ln)) (br g1 p2 done)) "
+                       "(block p2 () (= (u1 b1) (l.ult x ln)) (br u1 ok trapb)) "
+                       "(block ok () (= (k1 i64) (l.add k (i 1))) (jump hdr k1)) "
+                       "(block trapb () (attrs cold) (trap (sym bounds))) (block done () (ret k))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-len "ptr" "i64-vec" "3") xa-air-opt-off-ult-norm-fn "(l.ult x ln)" t)
+         (xa-air-r3a-run-fn-pass (mk-len "ptr" "string" "6") xa-air-opt-off-ult-norm-fn "(l.ult x ln)" t)
+         (xa-air-r3a-run-fn-pass (mk-len "val" "i64-vec" "3") xa-air-opt-off-ult-norm-fn "(l.ult x ln)" nil)
+         (xa-air-r3a-run-fn-pass (mk-len "val" "string" "6") xa-air-opt-off-ult-norm-fn "(l.ult x ln)" nil))))
+
+;; Verify `xa-air-ou-slm-iv` rejects raw `ptr` `+3`/`+6` length loads independently of `xa-air-ou-len-iv`.
+(def- xa-air-opt-w4qs-ou-slm-p () -> bool
+  (let ((mk-slm (lambda (ty knd off)
+                  (cat "(air-module w4qs_ous (func f ((s " ty " ((kind " knd "))) (s0 val ((kind string))) (x i64) (z i64) (n i64)) -> (i64) "
+                       "(attrs (effects read trap div noreturn) loop-opt) "
+                       "(block e ((s " ty " ((kind " knd "))) (s0 val ((kind string))) (x i64) (z i64) (n i64)) "
+                       "(= (ln0 i64) (l.load (type i64) s0 (i 6))) (= (ln i64) (l.load (type i64) s (i " off "))) (jump hdr n)) "
+                       "(block hdr ((k i64)) (attrs loop-header) (= (d b1) (l.le k (i 0))) (br d done p0)) "
+                       "(block p0 () (= (u0 b1) (l.ult x ln0)) (br u0 p1 done)) "
+                       "(block p1 () (= (g0 b1) (l.lt z ln)) (br g0 p2 done)) "
+                       "(block p2 () (= (u1 b1) (l.ult x ln0)) (br u1 ok trapb)) "
+                       "(block ok () (= (k1 i64) (l.sub k (i 1))) (jump hdr k1)) "
+                       "(block trapb () (attrs cold) (trap (sym bounds))) (block done () (ret k))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-slm "ptr" "i64-vec" "3") xa-air-opt-off-ult-norm-fn "(= (u1 b1) (l.ult x ln0))" t)
+         (xa-air-r3a-run-fn-pass (mk-slm "ptr" "string" "6") xa-air-opt-off-ult-norm-fn "(= (u1 b1) (l.ult x ln0))" t)
+         (xa-air-r3a-run-fn-pass (mk-slm "val" "i64-vec" "3") xa-air-opt-off-ult-norm-fn "(= (u1 b1) (l.ult x ln0))" nil)
+         (xa-air-r3a-run-fn-pass (mk-slm "val" "string" "6") xa-air-opt-off-ult-norm-fn "(= (u1 b1) (l.ult x ln0))" nil))))
+
+;; Verify `xa-air-opt-r23-dom-bounds-fn` rejects raw `ptr` `+3`/`+6` length loads while rewriting tagged `val` guards.
+(def- xa-air-opt-w4qs-r23d-raw-ptr-p () -> bool
+  (let ((mk (lambda (ty knd off)
+              (cat "(air-module w4qs_r23 (func f ((s " ty " ((kind " knd "))) (x i64)) -> (i64) "
+                   "(attrs (effects read) loop-opt sv-nomv) "
+                   "(block e ((s " ty " ((kind " knd "))) (x i64)) (= (ln i64) (l.load (type i64) s (i " off "))) (= (g b1) (l.uge ln (i 16))) (br g (b1) (out))) "
+                   "(block b1 () (= (d i64) (l.sub ln (i 16))) (= (rm i64) (l.sub d x)) (= (or0 i64) (l.or x rm)) (= (ok b1) (l.ge or0 (i 0))) (br ok (hit) (out))) "
+                   "(block hit () (ret (i 1))) (block out () (ret (i 0)))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk "ptr" "i64-vec" "3") xa-air-opt-r23-dom-bounds-fn "l.ult" nil)
+         (xa-air-r3a-run-fn-pass (mk "ptr" "string" "6") xa-air-opt-r23-dom-bounds-fn "l.ult" nil)
+         (xa-air-r3a-run-fn-pass (mk "val" "i64-vec" "3") xa-air-opt-r23-dom-bounds-fn "l.ult" t)
+         (xa-air-r3a-run-fn-pass (mk "val" "string" "6") xa-air-opt-r23-dom-bounds-fn "l.ult" t))))
+
+;; Verify two-latch SLP (`xa-air-opt-lv-u-lenld-p`) rejects raw `ptr` length loads (with `s : val` element loads) while vectorizing `val`.
+(def- xa-air-opt-w4qs-slp-case (ty want) -> bool
+  (let* ((src (cat "(air-module w4qs_slp (attrs privileged) "
+                   "(func f ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (slp " ty " ((kind f64-vec))) (n i64)) -> (val) "
+                   "(attrs (effects read write alloc move hp trap div noreturn) loop-opt) "
+                   "(block entry ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (slp " ty " ((kind f64-vec))) (n i64)) (jump (hdr (i 0) d))) "
+                   "(block hdr ((i i64) (dv val ((kind f64-vec)))) (attrs loop-header) (= (i2 i64) (l.add i (i 2))) (= (c b1) (l.le i2 n)) (br c mw rem)) "
+                   "(block mw () (= (db i64) (l.val.bits dv)) (= (dp i64) (l.sub db (i 5))) (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp) (attr nogc t)) (= (wc b1) (l.ne w (i 0))) (br wc mb oob)) "
+                   "(block mb () (= (sl i64) (l.load (type i64) slp (i 3))) (= (dl i64) (l.load (type i64) dv (i 3))) (= (i1 i64) (l.add i (i 1))) (= (k0 b1) (l.ult i sl)) (br k0 m1 oob)) "
+                   "(block m1 () (= (k1 b1) (l.ult i1 sl)) (br k1 m2 oob)) "
+                   "(block m2 () (= (k2 b1) (l.ult i dl)) (br k2 m3 oob)) "
+                   "(block m3 () (= (k3 b1) (l.ult i1 dl)) (br k3 m6 oob)) "
+                   "(block m6 () (= (x0 f64) (l.loadx (type f64) s i (i 8) (i 11))) (= (x1 f64) (l.loadx (type f64) s i1 (i 8) (i 11))) "
+                   "(l.storex (type f64) dv i (i 8) (i 11) x0) (l.storex (type f64) dv i1 (i 8) (i 11) x1) (jump (hdr i2 dv))) "
+                   "(block rem () (= (rc b1) (l.lt i n)) (br rc r1 done)) "
+                   "(block r1 () (= (rl i64) (l.load (type i64) slp (i 3))) (= (rk b1) (l.ult i rl)) (br rk r2 oob)) "
+                   "(block r2 () (= (y f64) (l.loadx (type f64) s i (i 8) (i 11))) (= (rd i64) (l.load (type i64) dv (i 3))) (= (rk2 b1) (l.ult i rd)) (br rk2 r3 oob)) "
+                   "(block r3 () (l.storex (type f64) dv i (i 8) (i 11) y) (= (i3 i64) (l.add i (i 1))) (jump (hdr i3 dv))) "
+                   "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret dv))))"))
+         (pr (xa-air-parse-str src)))
+    (if (null (car pr)) nil
+      (let* ((m0 (cdr pr)) (v0 (xa-air-verify-mod-opts m0 t))
+             (m1 (xa-air-opt-loop-mod m0)) (v1 (xa-air-verify-mod-opts m1 t))
+             (hit (fx>= (string-find (xa-air-print-mod m1) "v.store" 0) 0)))
+        (and (car v0) (car v1) (eq hit want))))))
+
+;; Verify `xa-air-opt-l-lut-load-spec` rejects raw `ptr` length loads while versioning tagged `val` loops.
+(def- xa-air-opt-w4qs-lut-ld-case (ty knd off want) -> bool
+  (let ((src (cat "(air-module w4qs_lld (func f ((v " ty " ((kind " knd "))) (n i64)) -> (i64) "
+                  "(attrs (effects read trap div noreturn) loop-opt) "
+                  "(block entry ((v " ty " ((kind " knd "))) (n i64)) (jump (hdr (i 0) (i 0)))) "
+                  "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c b0 done)) "
+                  "(block b0 () (= (idx i64) (l.and i (i 15))) (= (ln i64) (l.load (type i64) v (i " off "))) (= (ok0 b1) (l.ult idx ln)) (br ok0 b1 oob)) "
+                  "(block b1 () (= (x i32) (l.loadx (type i32) v idx (i 4) (i 11))) (= (ok1 b1) (l.ult idx ln)) (br ok1 b2 oob)) "
+                  "(block b2 () (= (x64 i64) (l.sext (type i64) x)) (= (a1 i64) (l.add acc x64)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1))) "
+                  "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))")))
+    (xa-air-r3a-run-fn-pass src xa-air-opt-l-lut-bce-fn "_lut" want)))
+
+;; Verify `xa-air-opt-l-lut-idx-hi` rejects narrow `i8` `l.add` wrap while versioning `i64` `l.add` LUT checks.
+(def- xa-air-opt-w4qs-lut-hi-p () -> bool
+  (let ((mk-hi (lambda (ity)
+                 (cat "(air-module w4qs_lhi (func f ((v val ((kind i32-vec))) (n i64)) -> (i64) "
+                      "(attrs (effects read trap div noreturn) loop-opt) "
+                      "(block entry ((v val ((kind i32-vec))) (n i64)) (jump (hdr (i 0) (i 0)))) "
+                      "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c b0 done)) "
+                      "(block b0 () (= (m i64) (l.and i (i 255))) (= (idx " ity ") (l.add m (i 4))) (= (ln i64) (l.load (type i64) v (i 3))) (= (ok0 b1) (l.ult idx ln)) (br ok0 b1 oob)) "
+                      "(block b1 () (= (ok1 b1) (l.ult idx ln)) (br ok1 b2 oob)) "
+                      "(block b2 () (= (i1 i64) (l.add i (i 1))) (= (a1 i64) (l.add acc i1)) (jump (hdr i1 a1))) "
+                      "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-hi "i8") xa-air-opt-l-lut-bce-fn "_lut" nil)
+         (xa-air-r3a-run-fn-pass (mk-hi "i64") xa-air-opt-l-lut-bce-fn "_lut" t))))
+
+;; Verify `xa-air-opt-l-lut-dyn-mask` rejects narrow `i8` `l.and`/`l.add` wrap while versioning `i64` dynamic-mask LUT loops.
+(def- xa-air-opt-w4qs-lut-dyn-p () -> bool
+  (let ((mk (lambda (mty ity)
+              (cat "(air-module w4qs_ldm (func f ((v val ((kind i32-vec))) (mask i64) (n i64)) -> (i64) "
+                   "(attrs (effects read trap div noreturn) loop-opt) "
+                   "(block entry ((v val ((kind i32-vec))) (mask i64) (n i64)) (jump (hdr (i 0) (i 0)))) "
+                   "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c b0 done)) "
+                   "(block b0 () (= (m " mty ") (l.and i mask)) (= (idx " ity ") (l.add m (i 4))) (= (ln i64) (l.load (type i64) v (i 3))) (= (ok0 b1) (l.ult idx ln)) (br ok0 b1 oob)) "
+                   "(block b1 () (= (ok1 b1) (l.ult idx ln)) (br ok1 b2 oob)) "
+                   "(block b2 () (= (i1 i64) (l.add i (i 1))) (= (a1 i64) (l.add acc i1)) (jump (hdr i1 a1))) "
+                   "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk "i8" "i64") xa-air-opt-l-lut-bce-fn "_lut" nil)
+         (xa-air-r3a-run-fn-pass (mk "i64" "i8") xa-air-opt-l-lut-bce-fn "_lut" nil)
+         (xa-air-r3a-run-fn-pass (mk "i64" "i64") xa-air-opt-l-lut-bce-fn "_lut" t))))
+
+;; Verify `xa-air-opt-l-lut-len-spec` rejects narrow `i8` `(l.shl len 3)` while versioning `i64` shifted-length (`pvec3s`) LUT loops.
+(def- xa-air-opt-w4qs-lut-shl-p () -> bool
+  (let ((mk (lambda (sty)
+              (cat "(air-module w4qs_lsh (func f ((v val ((kind i32-vec))) (n i64)) -> (i64) "
+                   "(attrs (effects read trap div noreturn) loop-opt) "
+                   "(block entry ((v val ((kind i32-vec))) (n i64)) (jump (hdr (i 0) (i 0)))) "
+                   "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c b0 done)) "
+                   "(block b0 () (= (idx i64) (l.and i (i 15))) (= (ln i64) (l.load (type i64) v (i 3))) (= (ln3 " sty ") (l.shl ln (i 3))) (= (ok0 b1) (l.ult idx ln3)) (br ok0 b1 oob)) "
+                   "(block b1 () (= (ok1 b1) (l.ult idx ln3)) (br ok1 b2 oob)) "
+                   "(block b2 () (= (i1 i64) (l.add i (i 1))) (= (a1 i64) (l.add acc i1)) (jump (hdr i1 a1))) "
+                   "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk "i8") xa-air-opt-l-lut-bce-fn "_lut" nil)
+         (xa-air-r3a-run-fn-pass (mk "i64") xa-air-opt-l-lut-bce-fn "_lut" t))))
+
+;; Verify `xa-air-opt-l-ubnd-match-b2` rejects narrow `i8` `l.add` wrap while fusing `i64` double bounds checks.
+(def- xa-air-opt-w4qs-ubnd-i8-p () -> bool
+  (let ((mk (lambda (yty)
+              (cat "(air-module w4qs_ubnd (func f ((i i64) (lim i64)) -> (i64) "
+                   "(attrs (effects trap noreturn) loop-opt) "
+                   "(block e ((i i64) (lim i64)) (= (x i64) (l.and i (i 255))) (= (c1 b1) (l.ult x lim)) (br c1 (b2) (trp))) "
+                   "(block b2 () (= (y " yty ") (l.add x (i 4))) (= (c2 b1) (l.ult y lim)) (br c2 (ok) (trp))) "
+                   "(block ok () (ret x)) (block trp () (attrs cold) (trap (sym bounds)))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk "i8") xa-air-opt-l-ubnd-fuse-fn "(block b2 " t)
+         (xa-air-r3a-run-fn-pass (mk "i64") xa-air-opt-l-ubnd-fuse-fn "(block b2 " nil))))
+
+;; Verify `xa-air-ilc-key` rejects raw `ptr` `(kind string)` loads while CSEing tagged `val` loads.
+(def- xa-air-opt-w4qs-ilc-key-p () -> bool
+  (let ((mk-key (lambda (ty)
+                  (cat "(air-module w4qs_ilck (func f ((p " ty " ((kind string))) (v val ((kind i32-vec))) (w i32)) -> (i64) "
+                       "(attrs (effects read write) loop-opt) "
+                       "(block e ((p " ty " ((kind string))) (v val ((kind i32-vec))) (w i32)) (= (a i64) (l.load (type i64) p (i 6))) (l.store (type i32) v (i 11) w) (jump (dst))) "
+                       "(block dst () (= (b i64) (l.load (type i64) p (i 6))) (= (r i64) (l.mul a b)) (ret r))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-key "ptr") xa-air-opt-imm-len-cse-fn "(l.mul a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-key "val") xa-air-opt-imm-len-cse-fn "(l.mul a a)" t))))
+
+;; Verify `xa-air-ilc-inst-hdr-safe-p` treats stores to raw `ptr` `(kind i64-vec)` as header-clobbering while allowing `val`.
+(def- xa-air-opt-w4qs-ilc-st-p () -> bool
+  (let ((mk-st (lambda (ty)
+                 (cat "(air-module w4qs_ilcs (func f ((s val ((kind string))) (p " ty " ((kind i64-vec))) (w i64)) -> (i64) "
+                      "(attrs (effects read write) loop-opt) "
+                      "(block e ((s val ((kind string))) (p " ty " ((kind i64-vec))) (w i64)) (= (a i64) (l.load (type i64) s (i 6))) (l.store (type i64) p (i 0) w) (jump (dst))) "
+                      "(block dst () (= (b i64) (l.load (type i64) s (i 6))) (= (r i64) (l.mul a b)) (ret r))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-st "ptr") xa-air-opt-imm-len-cse-fn "(l.mul a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-st "val") xa-air-opt-imm-len-cse-fn "(l.mul a a)" t))))
+
+;; Verify AIR-L GVN `xa-air-opt-gvn-store-keep-p` (across `val` payload `v.store`) rejects raw `ptr` `+3`/`+6` loads while keeping `val` CSE.
+(def- xa-air-opt-w4qs-gvn-vs-p () -> bool
+  (let ((run-gvn (lambda (fn)
+                   (let ((g (xa-air-opt-gvn-opt-aux (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) nil nil (xa-air-fn-valtbl fn) nil nil)))
+                     (xa-air-opt-rebuild-fn fn (nth 0 g)))))
+        (mk-vs (lambda (ty knd off)
+                 (cat "(air-module w4qs_gvs (func f ((p " ty " (immutable (kind " knd "))) (dst val ((kind f64-vec))) (vv (vec f64 2))) -> (i64) "
+                      "(attrs (effects read write) loop-opt) "
+                      "(block e ((p " ty " (immutable (kind " knd "))) (dst val ((kind f64-vec))) (vv (vec f64 2))) (= (a i64) (l.load (type i64) p (i " off "))) "
+                      "(v.store (type (vec f64 2)) dst (i 11) vv) (= (b i64) (l.load (type i64) p (i " off "))) (= (r i64) (l.add a b)) (ret r))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-vs "ptr" "i64-vec" "3") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "ptr" "string" "6") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "val" "i64-vec" "3") run-gvn "(l.add a a)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "val" "string" "6") run-gvn "(l.add a a)" t))))
+
+;; Verify AIR-L GVN `xa-air-opt-gvn-on-barrier` rejects raw `ptr` and header-offset `v.store` destinations while keeping `val` payload `v.store` CSE.
+(def- xa-air-opt-w4qs-gvn-vs-dst-p () -> bool
+  (let ((run-gvn (lambda (fn)
+                   (let ((g (xa-air-opt-gvn-opt-aux (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) nil nil (xa-air-fn-valtbl fn) nil nil)))
+                     (xa-air-opt-rebuild-fn fn (nth 0 g)))))
+        (mk-vs (lambda (knd off dty doff)
+                 (cat "(air-module w4qs_gvsd (func f ((p val (immutable (kind " knd "))) (dst " dty " ((kind f64-vec))) (vv (vec f64 2))) -> (i64) "
+                      "(attrs (effects read write) loop-opt) "
+                      "(block e ((p val (immutable (kind " knd "))) (dst " dty " ((kind f64-vec))) (vv (vec f64 2))) (= (a i64) (l.load (type i64) p (i " off "))) "
+                      "(v.store (type (vec f64 2)) dst (i " doff ") vv) (= (b i64) (l.load (type i64) p (i " off "))) (= (r i64) (l.add a b)) (ret r))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-vs "i64-vec" "3" "ptr" "0") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "i64-vec" "3" "ptr" "11") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "string" "6" "ptr" "0") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "i64-vec" "3" "val" "3") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "i64-vec" "3" "val" "11") run-gvn "(l.add a a)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "string" "6" "val" "11") run-gvn "(l.add a a)" t))))
+
+;; Verify AIR-L GVN `xa-air-opt-gvn-valel-mem-keep-p` (across `l.store`) rejects raw `ptr` `+3`/`-5` loads and raw `ptr` `l.store` dst while keeping `val` CSE.
+(def- xa-air-opt-w4qs-gvn-ls-p () -> bool
+  (let ((run-gvn (lambda (fn)
+                   (let ((g (xa-air-opt-gvn-opt-aux (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) nil nil (xa-air-fn-valtbl fn) nil nil)))
+                     (xa-air-opt-rebuild-fn fn (nth 0 g)))))
+        (mk-ls (lambda (ty pf off vty)
+                 (cat "(air-module w4qs_gls (func f ((p " ty " " pf ") (v " vty " ((kind i64-vec)))) -> (i64) "
+                      "(attrs (effects read write) loop-opt) "
+                      "(block e ((p " ty " " pf ") (v " vty " ((kind i64-vec)))) (= (a i64) (l.load (type i64) p (i " off "))) "
+                      "(l.store (type i64) v (i 11) (i 0)) (= (b i64) (l.load (type i64) p (i " off "))) (= (r i64) (l.add a b)) (ret r))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-ls "ptr" "(immutable (kind i64-vec))" "3" "val") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-ls "ptr" "(immutable)" "-5" "val") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-ls "val" "(immutable (kind i64-vec))" "3" "ptr") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-ls "val" "(immutable (kind i64-vec))" "3" "val") run-gvn "(l.add a a)" t)
+         (xa-air-r3a-run-fn-pass (mk-ls "val" "(immutable (kind i64-vec))" "-5" "val") run-gvn "(l.add a a)" t))))
+
+;; Verify AIR-L GVN `l.storex` rejects variable/negative/wrapping/no-disp indices while keeping non-negative literal `idx = 0` CSE.
+(def- xa-air-opt-w4qs-gvn-lsx-p () -> bool
+  (let ((run-gvn (lambda (fn)
+                   (let ((g (xa-air-opt-gvn-opt-aux (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) nil nil (xa-air-fn-valtbl fn) nil nil)))
+                     (xa-air-opt-rebuild-fn fn (nth 0 g)))))
+        (mk-sx (lambda (st)
+                 (cat "(air-module w4qs_glsx (func f ((p val (immutable (kind i64-vec))) (dst val ((kind i64-vec))) (idx i64)) -> (i64) "
+                      "(attrs (effects read write) loop-opt) "
+                      "(block e ((p val (immutable (kind i64-vec))) (dst val ((kind i64-vec))) (idx i64)) (= (a i64) (l.load (type i64) p (i 3))) "
+                      st " (= (b i64) (l.load (type i64) p (i 3))) (= (r i64) (l.add a b)) (ret r))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-sx "(l.storex (type i64) dst idx (i 8) (i 11) (i 0))") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-sx "(l.storex (type i64) dst (i -1) (i 8) (i 11) (i 0))") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-sx "(l.storex (type i64) dst (i 536870911) (i 8) (i 11) (i 0))") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-sx "(l.storex (type i64) dst (i 0) (i 8) (i 11))") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-sx "(l.storex (type i64) dst (i 0) (i 8) (i 11) (i 0))") run-gvn "(l.add a a)" t))))
+
+;; Verify AIR-L GVN `v.store` and `l.store` reject wrapping immediate offsets (`2^32 + 3`, `2^64 + 3`) while keeping canonical `+11` CSE.
+(def- xa-air-opt-w4qs-gvn-wrap-p () -> bool
+  (let ((run-gvn (lambda (fn)
+                   (let ((g (xa-air-opt-gvn-opt-aux (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) nil nil (xa-air-fn-valtbl fn) nil nil)))
+                     (xa-air-opt-rebuild-fn fn (nth 0 g)))))
+        (mk-vs (lambda (doff)
+                 (cat "(air-module w4qs_gvsw (func f ((p val (immutable (kind i64-vec))) (dst val ((kind f64-vec))) (vv (vec f64 2))) -> (i64) "
+                      "(attrs (effects read write) loop-opt) "
+                      "(block e ((p val (immutable (kind i64-vec))) (dst val ((kind f64-vec))) (vv (vec f64 2))) (= (a i64) (l.load (type i64) p (i 3))) "
+                      "(v.store (type (vec f64 2)) dst (i " doff ") vv) (= (b i64) (l.load (type i64) p (i 3))) (= (r i64) (l.add a b)) (ret r))))")))
+        (mk-ls (lambda (doff)
+                 (cat "(air-module w4qs_glsw (func f ((p val (immutable (kind i64-vec))) (dst val ((kind i64-vec)))) -> (i64) "
+                      "(attrs (effects read write) loop-opt) "
+                      "(block e ((p val (immutable (kind i64-vec))) (dst val ((kind i64-vec)))) (= (a i64) (l.load (type i64) p (i 3))) "
+                      "(l.store (type i64) dst (i " doff ") (i 0)) (= (b i64) (l.load (type i64) p (i 3))) (= (r i64) (l.add a b)) (ret r))))"))))
+    (and (xa-air-r3a-run-fn-pass (mk-vs "4294967299") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-ls "4294967299") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "18446744073709551619") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-ls "18446744073709551619") run-gvn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass (mk-vs "11") run-gvn "(l.add a a)" t)
+         (xa-air-r3a-run-fn-pass (mk-ls "11") run-gvn "(l.add a a)" t))))
+
+;; Regression suite for Wave-4Q-S compiler soundness sweep (all 30 narrow R2/LUT/ubnd and raw `ptr`/wrap length/store gates).
+(def- xa-air-opt-w4qs-soundness-selftest ()
+  (xa-air-opt-licm-st-fails
+    (list (xa-air-opt-licm-st-check (xa-air-opt-w4qs-r2-case 'bo) "w4qs-r2-base-off-i8")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-r2-case 'ge) "w4qs-r2-ge-false-i8")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-r2-case 'm8) "w4qs-r2-m8-base-i32")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-r2-case 'ul) "w4qs-r2-ult-signed-i8")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-r2-case 'sc) "w4qs-r2-refine-scmp-i8")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-r2-case 'ln) "w4qs-licm-vec-len-r2-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-spb-raw-ptr-p) "w4qs-spb-len-load-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-loop-ld-p) "w4qs-loop-len-load-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-loop-ls-p) "w4qs-loop-lenstable-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-loop-hl-p) "w4qs-loop-hoisted-len-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-loop-lf-p) "w4qs-loop-len-fact-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-ipa-ub-raw-ptr-p) "w4qs-ipa-ub-len-load-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-urf-raw-ptr-p) "w4qs-urf-len-load-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-lge-raw-ptr-p) "w4qs-lge-len-load-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-ou-len-p) "w4qs-ou-len-iv-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-ou-slm-p) "w4qs-ou-slm-iv-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-r23d-raw-ptr-p) "w4qs-r23d-len-load-ptr")
+          (xa-air-opt-licm-st-check (and (xa-air-opt-w4qs-slp-case "ptr" nil) (xa-air-opt-w4qs-slp-case "val" t)) "w4qs-slp-lenld-ptr")
+          (xa-air-opt-licm-st-check (and (xa-air-opt-w4qs-lut-ld-case "ptr" "i32-vec" "3" nil) (xa-air-opt-w4qs-lut-ld-case "ptr" "string" "6" nil)
+                                         (xa-air-opt-w4qs-lut-ld-case "val" "i32-vec" "3" t) (xa-air-opt-w4qs-lut-ld-case "val" "string" "6" t))
+            "w4qs-lut-load-spec-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-lut-hi-p) "w4qs-lut-idx-hi-i8")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-lut-dyn-p) "w4qs-lut-dyn-mask-i8")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-lut-shl-p) "w4qs-lut-len-shl-i8")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-ubnd-i8-p) "w4qs-ubnd-match-b2-i8")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-ilc-key-p) "w4qs-ilc-key-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-ilc-st-p) "w4qs-ilc-hdr-safe-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-gvn-vs-p) "w4qs-gvn-vstore-keep-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-gvn-vs-dst-p) "w4qs-gvn-vstore-dst-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-gvn-ls-p) "w4qs-gvn-lstore-keep-ptr")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-gvn-lsx-p) "w4qs-gvn-lstorex-var-idx")
+          (xa-air-opt-licm-st-check (xa-air-opt-w4qs-gvn-wrap-p) "w4qs-gvn-vstore-wrap-off"))
+    nil))

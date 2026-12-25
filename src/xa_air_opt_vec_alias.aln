@@ -1652,7 +1652,7 @@
                     (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)))
         ""
         (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
-               (fs (xa-air-opt-licm-facts-of v vt)))
+               (fs (if (xa-air-v-type-is-p (xa-air-opt-licm-type-of v vt) "val") (xa-air-opt-licm-facts-of v vt) nil)))
           (if (and (equal off 6) (xa-air-opt-loop-kind-p fs "string")) (cat "s:" v) ""))))))
 
 ;; Return CSE key for saturating-sub `(l.select (l.uge L k) (l.sub L k) 0)` resolved through `sub-m`, or `""`.
@@ -1669,7 +1669,8 @@
            (equal op "l.memset") (equal op "l.tc.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")) nil)
       ((or (equal op "l.store") (equal op "l.store.wb") (equal op "l.storex"))
        (let ((bv (if (and (pairp rem) (eq (xa-air-v-op-tag (car rem)) 'var)) (xa-air-v-op-arg1 (car rem)) nil)))
-         (and (stringp bv) (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of bv vt)))))
+         (and (stringp bv) (xa-air-v-type-is-p (xa-air-opt-licm-type-of bv vt) "val")
+              (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of bv vt)))))
       (t t))))
 ;; Single-pass O(I) check: true iff no instruction in `blks` can clobber a `(kind string)` length header.
 (def- xa-air-ilc-hdr-safe-p ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (n i64) vt ffi-p) -> bool
@@ -1766,7 +1767,7 @@
     (let* ((ins (vec-ref iv i)) (d (xa-air-sroa-dst1 ins)))
       (xa-air-spb-local-defs iv (fx+ i 1) n (if (stringp d) (put dm d ins) dm)))))
 
-;; True when `ins` loads an immutable string (`+6`) or packed-vector (`+3`) length (`0 <= len < 2^48`).
+;; True when `ins` loads an immutable tagged-`val` string (`+6`) or packed-vector (`+3`) length (`0 <= len < 2^48`).
 (def- xa-air-spb-len-load-p (ins vt) -> bool
   (if (not (and (equal (xa-r23-op ins) "l.load") (null (xa-air-inst-attrs ins)))) nil
     (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
@@ -1775,7 +1776,7 @@
            (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64")
            (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)
            (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
-                  (fs (xa-air-opt-licm-facts-of v vt)))
+                  (fs (if (equal (str (xa-air-opt-licm-type-of v vt)) "val") (xa-air-opt-licm-facts-of v vt) nil)))
              (or (and (equal off 6) (xa-air-opt-loop-kind-p fs "string"))
                  (and (equal off 3) (xa-air-opt-licm-pvec-kind-p fs))))))))
 

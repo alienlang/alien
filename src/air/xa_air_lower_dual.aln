@@ -2405,7 +2405,8 @@
     (let ((off (xa-air-opt-loop-imm (nth 2 args)))
           (vname (nth 1 (nth 1 args)))
           (db (xa-air-opt-loop-dblk vn fx)))
-      (if (not (and (numberp db) (or (equal off 3) (equal off 6))))
+      (if (not (and (numberp db) (or (equal off 3) (equal off 6))
+                    (equal (str (xa-air-opt-licm-type-of vname (vec-ref fx 2))) "val")))
         nil
         (let* ((blocks (vec-ref fx 0))
                (blkidx (vec-ref fx 1))

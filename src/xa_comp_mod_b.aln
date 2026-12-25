@@ -2109,11 +2109,11 @@
                (ad (xa-air-opt-le2 (cdr z1) "lut_a" "i64" "l.and" (car z0) (car z1) fx)))
           (xa-air-opt-le2 (cdr ad) "lut_c" "b1" "l.ne" (car ad) '(imm-i 0) fx))))))
 
-;; Matches `(l.and X mask)` (or `(+ (l.and X mask) K)`, `0 <= K <= 65536`) with loop-invariant `i64` `mask` -> `(mask . K)`.
+;; Matches `i64` `(l.and X mask)` (or `(+ (l.and X mask) K)`, `0 <= K <= 65536`) with loop-invariant `i64` `mask` -> `(mask . K)`.
 (def xa-air-opt-l-lut-dyn-mask (idx-op (h i64) body largs fx (k i64))
   (if (not (eq (xa-air-v-op-tag idx-op) 'var)) nil
     (let* ((valtbl (vec-ref fx 2)) (ins (xa-air-opt-loop-def (xa-air-v-op-arg1 idx-op) fx))
-           (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins)))) (as (if (null ins) nil (xa-air-inst-args ins))))
+           (op (if (xa-air-r3mb-i64-def-p ins) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "")) (as (if (equal op "") nil (xa-air-inst-args ins))))
       (cond
         ((and (equal op "l.and") (fx= (xa-list-len as) 2))
          (let ((p0 (nth 0 as)) (p1 (nth 1 as)))
