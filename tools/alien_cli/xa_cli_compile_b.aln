@@ -131,6 +131,48 @@
                       payload
                       nil)))))))))))
 
+;; Collect `--mod-cache` artifact filenames (`.mc1`, `.mc2`, `.mc3`) for bounded pruning.
+(def- xac-mc-prune-files ((names xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (n (len nm))
+           (ok (or (and (fx= n 72) (xac-starts-with-p nm "mod_") (xac-str-ends-with-p nm ".mc1")
+                        (xac-macro-hex64-loop (sub nm 4 68) 0))
+                   (and (fx= n 71) (xac-starts-with-p nm "pf_") (xac-str-ends-with-p nm ".mc2")
+                        (xac-macro-hex64-loop (sub nm 3 67) 0))
+                   (and (fx= n 72) (xac-starts-with-p nm "art_") (xac-str-ends-with-p nm ".mc3")
+                        (xac-macro-hex64-loop (sub nm 4 68) 0)))))
+      (xac-mc-prune-files (cdr names) (if ok (cons nm acc) acc)))))
+
+;; Order cache files by modification time, oldest first, so a full cache keeps the graph just published.
+(def- xac-mc-oldest-first ((dir str) (files xac-StrList)) -> xac-StrList (!fs-ro !try)
+  (xac-mc-pair-cdrs
+    (xac-on-merge-sort (xac-mc-mtime-pairs dir files nil)
+      (lambda ((a pair) (b pair)) -> i64 (fx- (car a) (car b))))
+    nil))
+
+;; Pair each file with its modification time; a file already removed by another process sorts first.
+(def- xac-mc-mtime-pairs ((dir str) (files xac-StrList) (acc (list any))) -> (list any) (!fs-ro !try)
+  (if (null files)
+    acc
+    (let ((st (xac-try-lstat (xac-path-join dir (car files)))))
+      (xac-mc-mtime-pairs dir (cdr files) (cons (cons (if st (nth 1 st) 0) (car files)) acc)))))
+
+;; Drop the sort keys, keeping order.
+(def- xac-mc-pair-cdrs ((ps (list any)) (acc xac-StrList)) -> xac-StrList
+  (if (null ps) (reverse acc) (xac-mc-pair-cdrs (cdr ps) (cons (cdr (car ps)) acc))))
+
+;; Best-effort pruning of the oldest `--mod-cache` files beyond 4096. Each call lists the whole directory, so
+;; callers publish a batch first.
+(def xac-mc-prune-dir ((dir str) (keep str)) -> nil (!fs !try)
+  (xa-try (lambda ()
+            (let* ((files (xac-mc-prune-files (sys-readdir dir) nil))
+                   (n (len files)))
+              (if (fx> n 4096)
+                (xac-macro-prune-comp-loop dir (xac-mc-oldest-first dir files) keep (fx- n 4096)) nil))))
+  nil)
+
 ;; Atomically write a key-bound mode-0600 `ALNMC3` artifact via random UUID temp + `sys-rename` + bounded pruning.
 (def- xac-mc-art-write ((dir str) (path str) (key str) (payload str)) -> nil (!fs !try)
   (let ((id (xac-read-proc-uuid)))

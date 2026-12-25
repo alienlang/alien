@@ -1,5 +1,5 @@
 ;;; tests/browser/test_browser_modcap_data_regress.aln -- Regression guards for the browser
-;;; 256-module cap and slim Wasm32 .data budget: decode-only image imports in browser.decode,
+;;; import footprint and slim Wasm32 .data budget: decode-only image imports in browser.decode,
 ;;; security test import cleanup, and zero-static-.data dispatch in aml_style and aml_ast.
 ;;; Compile & run:
 ;;;   build/alien --lib-dir lib -O2 --strict-types \
@@ -165,9 +165,10 @@
          (dec-imps (lines-imports-go (split-lines dec-txt) nil))
          (sec-txt (read-file "tests/browser/test_browser_security.aln"))
          (sec-imps (lines-imports-go (split-lines sec-txt) nil))
-         (p (check (fx<= (map-len reg-cl) 252) "modcap-regress-module-count-le-252" p0))
-         (p (check (fx<= (map-len sec-cl) 253) "modcap-security-module-count-le-253" p))
-         (p (check (fx<= (map-len fuz-cl) 248) "modcap-fuzz-module-count-le-248" p))
+         ;; Pin each suite's actual lib/ closure, not the much larger resolver safety limit.
+         (p (check (fx<= (map-len reg-cl) 246) "modcap-regress-module-count-le-246" p0))
+         (p (check (fx<= (map-len sec-cl) 255) "modcap-security-module-count-le-255" p))
+         (p (check (fx<= (map-len fuz-cl) 253) "modcap-fuzz-module-count-le-253" p))
          (p (check (and (str-in? dec-imps "png_decode")
                         (str-in? dec-imps "gif_decode")
                         (str-in? dec-imps "webp_lossless_decode")

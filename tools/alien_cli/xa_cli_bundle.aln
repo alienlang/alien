@@ -280,7 +280,7 @@
       (xac-macro-comp-files (cdr names) (if ok (cons name acc) acc)))))
 
 ;; Unlink excess `comp_*.sha256` sidecars beyond the small per-directory cap, never removing `keep`.
-(def- xac-macro-prune-comp-loop ((dir str) (files xac-StrList) (keep str) (excess i64)) -> nil !fs
+(def xac-macro-prune-comp-loop ((dir str) (files xac-StrList) (keep str) (excess i64)) -> nil !fs
   (if (or (null files) (fx<= excess 0))
     nil
     (let* ((p (xac-path-join dir (car files)))
@@ -445,7 +445,7 @@
                                    (stems (xac-macro-prune-stems names nil))
                                    (n (len stems)))
                               (if published (xac-macro-prune-temps dir names (- (nth 1 published) 86400)) nil)
-                              (if (fx> n 1024) (xac-macro-prune-loop dir stems entry (fx- n 1024)) nil))
+                              (if (fx> n 8192) (xac-macro-prune-loop dir stems entry (fx- n 8192)) nil)) ; 4096 pairs
                             nil)))))
         (sys-unlink s)
         (sys-unlink p)
@@ -1655,29 +1655,6 @@
               (sfp (xac-mc-self-fp dir)))
          (if (stringp sfp) (cons 'ok (cons dir sfp)) (cons 'off nil)))))))
 
-;; Collect `--mod-cache` artifact filenames (`.mc1`, `.mc2`, `.mc3`) for bounded pruning.
-(def- xac-mc-prune-files ((names xac-StrList) (acc xac-StrList)) -> xac-StrList
-  (if (null names)
-    acc
-    (let* ((nm (car names))
-           (n (len nm))
-           (ok (or (and (fx= n 72) (xac-starts-with-p nm "mod_") (xac-str-ends-with-p nm ".mc1")
-                        (xac-macro-hex64-loop (sub nm 4 68) 0))
-                   (and (fx= n 71) (xac-starts-with-p nm "pf_") (xac-str-ends-with-p nm ".mc2")
-                        (xac-macro-hex64-loop (sub nm 3 67) 0))
-                   (and (fx= n 72) (xac-starts-with-p nm "art_") (xac-str-ends-with-p nm ".mc3")
-                        (xac-macro-hex64-loop (sub nm 4 68) 0)))))
-      (xac-mc-prune-files (cdr names) (if ok (cons nm acc) acc)))))
-
-;; Best-effort bounded pruning of `--mod-cache` entries (cap 1024 entries) after publication.
-(def xac-mc-prune-dir ((dir str) (keep str)) -> nil (!fs !try)
-  (xa-try (lambda ()
-            (let* ((names (sys-readdir dir))
-                   (files (xac-mc-prune-files names nil))
-                   (n (len files)))
-              (if (fx> n 1024) (xac-macro-prune-comp-loop dir files keep (fx- n 1024)) nil))))
-  nil)
-
 ;; Verify that every element of `xs` is a string.
 (def- xac-mc-str-list-p ((xs any)) -> bool
   (cond
@@ -1715,7 +1692,8 @@
                           (vec (xac-mc-strs-to-set (car rec) (map)) (cadr rec) (not (null (nth 2 rec))))
                           nil)))))))))))))
 
-;; Atomically write a key-bound mode-0600 `ALNMC1` metadata entry via random UUID temp + `sys-rename` + pruning.
+;; Atomically write a key-bound mode-0600 `ALNMC1` metadata entry via random UUID temp + `sys-rename`; the
+;; resolver prunes once per import graph.
 (def- xac-mc-write-meta ((dir str) (path str) (key str) (inlines xac-StrSet) (imps xac-StrList) (single-p bool)) -> nil (!fs !try)
   (let ((id (xac-read-proc-uuid)))
     (if (null id)
@@ -1726,7 +1704,7 @@
              (tmp (xac-path-join dir (cat ".tmp." id ".mc1")))
              (wr (xa-try (lambda () (and (bytes-write-file body tmp 384) (sys-rename tmp path))))))
         (if (and (eq (at wr 0) 'ok) (at wr 1))
-          (xac-mc-prune-dir dir path)
+          nil
           (progn (xa-try (lambda () (sys-unlink tmp))) nil))))))
 
 ;; Scan imports for one file, serving from `--mod-cache` when `mc-ctx` is active and valid.
@@ -1783,8 +1761,8 @@
              (cons nil (cat "Module error: circular import detected: " (xac-format-cycle-loop active mname (list mname)))))
             ((fx> depth 64)
              (cons nil "Module error: import recursion depth exceeds limit (64)"))
-            ((fx>= cnt 256)
-             (cons nil "Module error: resolved module count exceeds limit (256)"))
+            ((fx>= cnt 1024) ; Distinct external modules, as in xar-resolve-dfs-prepped.
+             (cons nil "Module error: resolved module count exceeds limit (1024)"))
             (t
              (xac-let-err-with (e (cons nil e))
                ((mpath (xac-find-mod-file-prepped mname entry-r lib-rs entry-dir lib-dirs)))
@@ -1800,7 +1778,7 @@
                         (cons nil (cat "Module error: circular import detected: " mname " -> " mname)))
                        (t
                         (let* ((ext-imps (xac-filter-ext-imports-loop imps inlines nil))
-                               (part (vec (cons mpath mtxt) mname ext-imps (at info 2) (vec-get-or info 3 nil)))
+                               (part (vec (cons mpath mtxt) mname ext-imps (at info 2) (vec-get-or info 3 nil) (fx> (len info) 3)))
                                (st1 (cons (list 'finish mname part) rem))
                                (st2 (xac-push-visit-frames (reverse ext-imps) (fx+ depth 1) st1)))
                           (xac-resolve-dfs-prepped
@@ -1828,6 +1806,39 @@
   (if (null parts) (reverse acc)
     (xac-dep-source-pairs (cdr parts) (cons (at (car parts) 0) acc))))
 
+;; Resolve the entry's external imports from its scanned `info`, refusing outputs that alias an imported source.
+(def- xac-resolve-scanned-deps ((opts xac-Opts) (entry-path str) (src str) (info any) (mc-ctx any)) -> (xac-Tagged any) (!fs !exec !try)
+  (let* ((inlines (at info 0))
+         (imps (at info 1))
+         (ext-imps (xac-filter-ext-imports-loop imps inlines nil)))
+    (if (null ext-imps)
+      (cons 'direct (cons entry-path src))
+      (let* ((entry-dir (xac-dirname (or (get opts "surface-orig-file") entry-path)))
+             (lib-dirs (xac-lib-dirs opts))
+             (entry-r (xac-prep-mod-root entry-dir))
+             (lib-rs (xac-prep-mod-roots lib-dirs nil))
+             (init-st (xac-push-visit-frames (reverse ext-imps) 1 nil)))
+        (xac-let-ok-with (e (cons 'err e))
+          ((mods (xac-resolve-dfs-prepped init-st (map) nil (map) 0 nil entry-dir lib-dirs entry-r lib-rs mc-ctx)))
+          (let ((pairs (xac-dep-source-pairs mods nil)))
+            (if (or (xac-module-output-alias-p (get opts "bin") pairs)
+                    (xac-module-output-alias-p (get opts "out-obj") pairs)
+                    (xac-module-output-alias-p (get opts "link-exe") pairs)
+                    (xac-module-output-alias-p (get opts "link-shared") pairs)
+                    (xac-module-output-alias-p (get opts "link-staticlib") pairs)
+                    (xac-module-output-alias-p (get opts "emit-header") pairs)
+                    (xac-module-output-alias-p (get opts "emit-modulemap") pairs)
+                    (xac-module-output-alias-p (get opts "opt-notes-out") pairs)
+                    (and (or (get opts "expand-macros") (get opts "emit-air") (get opts "emit-air-l"))
+                         (xac-module-output-alias-p (get opts "lean-out") pairs))
+                    (xac-module-output-alias-p (get opts "pgo-emit-marks") pairs))
+              (cons 'err "output aliases an imported source")
+              (cons 'mods (append mods (list (vec (cons entry-path src) nil nil nil (vec-get-or info 3 nil) nil)))))))))))
+
+;; Check that every resolved record came from `--mod-cache`, so its resolution published nothing.
+(def- xac-mc-all-hits-p ((parts (list any))) -> bool
+  (or (null parts) (and (not (at (car parts) 5)) (xac-mc-all-hits-p (cdr parts)))))
+
 ;; Resolve transitive imports with optional precomputed `--mod-cache` metadata context `pre-mc` (`'probe` to probe).
 (def- xac-resolve-entry-deps-info-mc ((opts xac-Opts) (entry-path str) (lib-ok bool) (pre-mc any)) -> (xac-Tagged any) (!fs !exec !try)
   (let ((lib-err (if lib-ok nil (xac-validate-lib-dir opts))))
@@ -1843,32 +1854,13 @@
                 (cons 'direct (cons entry-path src))
                 (xac-let-ok-with (e (cons 'err e))
                   ((info (xac-mc-scan-file-imports mc-ctx entry-path src)))
-                  (let* ((inlines (at info 0))
-                         (imps (at info 1))
-                         (ext-imps (xac-filter-ext-imports-loop imps inlines nil)))
-                    (if (null ext-imps)
-                      (cons 'direct (cons entry-path src))
-                      (let* ((entry-dir (xac-dirname (or (get opts "surface-orig-file") entry-path)))
-                             (lib-dirs (xac-lib-dirs opts))
-                             (entry-r (xac-prep-mod-root entry-dir))
-                             (lib-rs (xac-prep-mod-roots lib-dirs nil))
-                             (init-st (xac-push-visit-frames (reverse ext-imps) 1 nil)))
-                        (xac-let-ok-with (e (cons 'err e))
-                          ((mods (xac-resolve-dfs-prepped init-st (map) nil (map) 0 nil entry-dir lib-dirs entry-r lib-rs mc-ctx)))
-                          (let ((pairs (xac-dep-source-pairs mods nil)))
-                            (if (or (xac-module-output-alias-p (get opts "bin") pairs)
-                                    (xac-module-output-alias-p (get opts "out-obj") pairs)
-                                    (xac-module-output-alias-p (get opts "link-exe") pairs)
-                                    (xac-module-output-alias-p (get opts "link-shared") pairs)
-                                    (xac-module-output-alias-p (get opts "link-staticlib") pairs)
-                                    (xac-module-output-alias-p (get opts "emit-header") pairs)
-                                    (xac-module-output-alias-p (get opts "emit-modulemap") pairs)
-                                    (xac-module-output-alias-p (get opts "opt-notes-out") pairs)
-                                    (and (or (get opts "expand-macros") (get opts "emit-air") (get opts "emit-air-l"))
-                                         (xac-module-output-alias-p (get opts "lean-out") pairs))
-                                    (xac-module-output-alias-p (get opts "pgo-emit-marks") pairs))
-                              (cons 'err "output aliases an imported source")
-                              (cons 'mods (append mods (list (vec (cons entry-path src) nil nil nil (vec-get-or info 3 nil))))))))))))))))))))
+                  (let ((r (xac-resolve-scanned-deps opts entry-path src info mc-ctx)))
+                    ;; Prune once per graph that wrote metadata (a scan miss carries a fourth `info` slot).
+                    (if (and mc-ctx (or (fx> (len info) 3) (eq (car r) 'err)
+                                        (and (eq (car r) 'mods) (not (xac-mc-all-hits-p (cdr r))))))
+                      (xac-mc-prune-dir (car mc-ctx) "")
+                      nil)
+                    r))))))))))
 
 ;; Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
 (def- xac-resolve-entry-deps-info ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs !exec !try)

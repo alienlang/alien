@@ -1,6 +1,6 @@
 ;;; ext/ml/kernels/emit_ml_ptx_w3e.aln -- Build-time Pure-Alien PTX overlay sub-runner for P2-W3E.
 ;;;
-;;; Keeps transitive module count per alien-run process well under the 256-module loader cap
+;;; Keeps each alien-run process's import graph well under the 1024-module loader cap
 ;;; while emitting all 29 P2-W3E Pure-Alien (--caps none) structured GIR -> PTX overlays.
 ;;; Usage:
 ;;;   alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx_w3e.aln --out-dir DIR [--only NAME]

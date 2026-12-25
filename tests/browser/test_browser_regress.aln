@@ -100,8 +100,8 @@
       (print (cat "[FAIL] " name "\n"))
       -1000000)))
 
-;; Local copies of the browser_test_helpers Result macros: importing that module would push this suite past the
-;; compiler's 256-module cap. (when-ok (v r) body) is body with v bound to r's Ok payload, or nil on Err.
+;; Local copies of the browser_test_helpers Result macros keep that module out of this suite's import graph, which
+;; test_browser_modcap_data_regress.aln pins. (when-ok (v r) body) is body with v bound to r's Ok payload, or nil on Err.
 (defmacro when-ok (bnd body)
   `(match ,(car (cdr bnd)) ((res/Ok ,(car bnd)) ,body) ((res/Err _) nil)))
 

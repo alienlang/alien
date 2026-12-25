@@ -505,7 +505,7 @@
     (and (fx> (len fast-cid) 0) (mapp caps)
          (let ((c (get caps fast-cid)))
            (and (mapp c) (let ((o (get c "obj"))) (or (eq o chan-obj) (equal o chan-obj)))))))
-  ;; Drain all pending frames addressed to `svc-dom` on `chan-obj` via `life/ref-trap` (0 extra imports, <= 256 modcap!).
+  ;; Drain all pending frames addressed to `svc-dom` on `chan-obj` via `life/ref-trap` (no extra imports).
   ;; Returns `(values next-kst chan-empty?)` and skips post-unmap queue re-lookup when `qlen == 1`.
   (def- drain-chan-slot-p ((kst (map str any)) (p y/Principal) (svc-dom str) (chan-obj str) (guard i64)
                            (slot str) (qlen i64) (allow-fb? bool)) -> (values (map str any) bool)
