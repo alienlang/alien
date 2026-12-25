@@ -47,6 +47,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - On Apple Silicon, [`make ml-runtime`](cli-and-tooling.md) skips CUDA PTX generation and packing by default
   to avoid running out of memory. It still builds Metal and Vulkan shaders.
 
+- Moved the [ABBA benchmark of AlienTrain-GPU against PyTorch](../bench/ml/train/bench_abba.aln) from Python to Alien.
+  Each arm now has private compiler caches, malformed results of a run end the benchmark, and a failure keeps the old results.
+
 - Split AlienDB Mobile test drivers, Web SDK probes and mutant fixtures into modules without changing coverage.
 
 - The [AlienDiffusion checkpoint verifier](designs/ml/alien-diffusion-design.md) is now pure Alien and needs no Python.
