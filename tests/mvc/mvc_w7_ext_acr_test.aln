@@ -1282,6 +1282,22 @@
     (chk "single-slot MVC rate-gate stopped cleanly" stopped)
     t))
 
+;; Poll rate gate slot-ctl 0 until confirmed dead or deadline expires.
+(def- wait-ctl-dead ((h mrl/MvcRateGateHandle) (dl-ns i64)) -> bool (!io !actors)
+  (cond
+    ((not (mrl/mvc-rate-test-actor-alive-p h 'slot-ctl 0)) t)
+    ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+    (t (progn (recv-match ((:after 5) t))
+              (wait-ctl-dead h dl-ns)))))
+
+;; Poll rate gate active stats until active permits drain to zero or deadline expires.
+(def- wait-zero-active-permits ((h mrl/MvcRateGateHandle) (dl-ns i64)) -> (pair i64 i64) (!io !actors !try)
+  (let ((stats (mrl/mvc-rate-test-gate-active-stats h)))
+    (if (or (fx= (car stats) 0) (fx>= (net/acr-monotonic-ns) dl-ns))
+      stats
+      (progn (recv-match ((:after 20) t))
+             (wait-zero-active-permits h dl-ns)))))
+
 ;; B-M2 regression: failed safe-send of MvcRateBind to ctl-p denies caller and requeues/retires slot without leaking active permit.
 (def- test-bm2-bind-fail-no-leak () -> bool (!io !actors !fs-ro !try)
   (chk "b-m2 deterministic bind-fail denies caller, does not arm call-p, leaks 0 active permits"
@@ -1296,9 +1312,10 @@
                 1 2 50 salt))
          (h (match (mrl/mvc-rate-gate-start-handle cfg) ((res/Ok x) x) ((res/Err e) (error e))))
          (_kill (mrl/mvc-rate-test-kill-slot-ctl! h 0))
+         (_dead (chk "b-m2 slot-ctl 0 dead before burst"
+                  (wait-ctl-dead h (fx+ (net/acr-monotonic-ns) 3000000000))))
          (_burst (mvc-rl-single-slot-burst (mrl/mvc-rate-gate-pid h) 0 40 0))
-         (_settle (recv-match ((:after 80) t)))
-         (stats (mrl/mvc-rate-test-gate-active-stats h))
+         (stats (wait-zero-active-permits h (fx+ (net/acr-monotonic-ns) 3000000000)))
          (stopped (mrl/mvc-rate-gate-stop (mrl/mvc-rate-gate-pid h) (fx+ (net/acr-monotonic-ns) 2000000000))))
     (chk "b-m2 live gate after slot-ctl kill has 0 leaked active permits" (fx= (car stats) 0))
     (chk "b-m2 live gate stopped cleanly" stopped)

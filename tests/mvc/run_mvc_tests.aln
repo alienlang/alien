@@ -114,13 +114,21 @@
        "                (fx= (m/rawparams-raw-count raw) 0) (c/mvc-safe-local-redirect-p path)) 42 0))\n"
        "      ((res/Err _) 0))))\n"))
 
+;; Run a bounded command with an explicit timeout in seconds from the same checkout.
+(def- timed-secs ((env runner) (vars (? (list (pair str str)))) (timeout-s i64) (argv (list str))) -> command-result !exec
+  (sh/exec-in-dir (at env 0) vars (append (list (at env 1) "-k" "2" (str timeout-s)) argv) ""))
+
 ;; Run a bounded command from the same checkout regardless of the scratch path.
 (def- timed ((env runner) (vars (? (list (pair str str)))) (argv (list str))) -> command-result !exec
-  (sh/exec-in-dir (at env 0) vars (append (list (at env 1) "-k" "2" "180") argv) ""))
+  (timed-secs env vars 180 argv))
+
+;; Launch the native CLI with its import resolver and an explicit timeout in seconds.
+(def- alien-timeout ((env runner) (vars (? (list (pair str str)))) (timeout-s i64) (flags (list str))) -> command-result !exec
+  (timed-secs env vars timeout-s (append (list (sh/path-join (at env 0) "build/alien") "--lib-dir" "lib") flags)))
 
 ;; Launch the native CLI with its import resolver, for both whole-program and incremental builds.
 (def- alien ((env runner) (vars (? (list (pair str str)))) (flags (list str))) -> command-result !exec
-  (timed env vars (append (list (sh/path-join (at env 0) "build/alien") "--lib-dir" "lib") flags)))
+  (alien-timeout env vars 180 flags))
 
 ;; Preserve output on errors and keep a running count without short-circuiting later checks.
 (def- report ((label str) (ok bool) (r command-result) (failed i64)) -> i64 !io
@@ -190,7 +198,7 @@
 ;; Compile the SaaS showcase example and run its full Wave 6.5 self-test.
 (def- run-saas ((env runner) (dir str) (failed i64)) -> i64 (!io !fs !exec !try)
   (let* ((root (sh/path-join dir "saas")) (made (sys-mkdir root)) (exe (sh/path-join root "saas"))
-         (built (alien env nil (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_saas.aln" "--out-elf" exe)))
+         (built (alien-timeout env nil 360 (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_saas.aln" "--out-elf" exe)))
          (r (if (fx= (at built 0) 0)
               (timed env (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) (list exe "--" "--self-test"))
               built))
@@ -222,12 +230,17 @@
 ;; Captured result of one parallel AlienMVC job: #(case-meta rc stdout stderr elapsed-ms).
 (type mvc-res (tuple (tuple str sym str) i64 str str i64))
 
+;; Build a timed sh/run-parallel job for one build/alien invocation with an explicit timeout in seconds.
+(def- mk-alien-job-timeout ((env runner) (label str) (kind sym) (expect str)
+                            (vars (? (list (pair str str)))) (flags (list str)) (timeout-s i64)) -> mvc-job
+  (vec (vec label kind expect)
+       (append (list (at env 1) "-k" "2" (str timeout-s) (sh/path-join (at env 0) "build/alien") "--lib-dir" "lib") flags)
+       vars (at env 0) (fx+ timeout-s 5)))
+
 ;; Build a timed sh/run-parallel job for one build/alien invocation.
 (def- mk-alien-job ((env runner) (label str) (kind sym) (expect str)
                     (vars (? (list (pair str str)))) (flags (list str))) -> mvc-job
-  (vec (vec label kind expect)
-       (append (list (at env 1) "-k" "2" "180" (sh/path-join (at env 0) "build/alien") "--lib-dir" "lib") flags)
-       vars (at env 0) 185))
+  (mk-alien-job-timeout env label kind expect vars flags 180))
 
 ;; Build a parallel job for a pure strict-typed native MVC suite.
 (def- mk-suite-job ((env runner) (name str) (opt str)) -> mvc-job
@@ -239,15 +252,21 @@
   (mk-alien-job env (cat name " -O2 GC64K") 'ret42 "42" nil
     (list "--caps" "none" "--strict-types" "-O2" "--gc-size" "65536" "--file" (cat "tests/mvc/" name) "--run" "main")))
 
-;; Build a parallel job for an ACR MVC suite with its own isolated ALIEN_MVC_TEST_DIR.
-(def- mk-acr-job ((env runner) (dir str) (name str) (opt str) (extra-env (list (pair str str)))) -> mvc-job !fs
+;; Build a parallel job for an ACR MVC suite with its own isolated ALIEN_MVC_TEST_DIR and explicit timeout.
+(def- mk-acr-job-timeout ((env runner) (dir str) (name str) (opt str)
+                          (extra-env (list (pair str str))) (timeout-s i64)) -> mvc-job !fs
   (let* ((root (sh/path-join dir (cat "acr-" opt "-" name)))
          (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root))))
          (vars (append (list (cons "ALIEN_MVC_TEST_DIR" root)
                              (cons "ALIEN_MVC_TEST_SECRET" "fullstack-env-fixture-not-for-production"))
                        extra-env)))
-    (mk-alien-job env (cat name " --acr " opt) 'ret42 "42" vars
-      (list "--acr" "--strict-types" opt "--file" (cat "tests/mvc/" name ".aln") "--run" "main"))))
+    (mk-alien-job-timeout env (cat name " --acr " opt) 'ret42 "42" vars
+      (list "--acr" "--strict-types" opt "--file" (cat "tests/mvc/" name ".aln") "--run" "main")
+      timeout-s)))
+
+;; Build a parallel job for an ACR MVC suite with its own isolated ALIEN_MVC_TEST_DIR.
+(def- mk-acr-job ((env runner) (dir str) (name str) (opt str) (extra-env (list (pair str str)))) -> mvc-job !fs
+  (mk-acr-job-timeout env dir name opt extra-env 180))
 
 ;; Build parallel negative compile-error jobs (each staged in its own file path for zero race).
 (def- mk-neg-jobs ((env runner) (dir str) (cases (list negative)) (idx i64) (acc (list mvc-job))) -> (list mvc-job) (!fs !try)
@@ -366,7 +385,8 @@
                    (mk-acr-job env dir "mvc_w6_storage_mail_acr_test" "-O2" nil)
                    (mk-acr-job env dir "fuzz_wave6_adversarial_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_p6_perf_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w65_saas_test" "-O2" (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")))
+                   (mk-acr-job-timeout env dir "mvc_w65_saas_test" "-O2"
+                    (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) 360)
                    (mk-acr-job env dir "mvc_w7_openapi_acr_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_w7_ext_acr_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O2" nil)

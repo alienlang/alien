@@ -855,6 +855,30 @@ jobs:
           if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+          if [ -n "${JAVA_HOME_21_X64:-}" ] && [ -x "$JAVA_HOME_21_X64/bin/java" ] && [ -x "$JAVA_HOME_21_X64/bin/jar" ]; then
+            jv="$("$JAVA_HOME_21_X64/bin/java" -version 2>&1)" || {
+              echo "FAIL: $JAVA_HOME_21_X64/bin/java -version failed: $jv" >&2
+              exit 1
+            }
+            jv_ok=0
+            while IFS= read -r line; do
+              case "$line" in
+                'openjdk version "21.'*|'openjdk version "21"'*|'java version "21.'*|'java version "21"'*)
+                  jv_ok=1
+                  break
+                  ;;
+              esac
+            done <<< "$jv"
+            if [ "$jv_ok" != "1" ]; then
+              echo "FAIL: JAVA_HOME_21_X64 is not JDK 21: $jv" >&2
+              exit 1
+            fi
+            printf 'JAVA_HOME=%s\n' "$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+            printf '%s\n' "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          elif [ "${{ matrix.shard }}" = "7" ]; then
+            echo "FAIL: JAVA_HOME_21_X64 JDK 21 (java+jar) not found on runner (required by test-touch-native-codegen)" >&2
+            exit 1
+          fi
           if [ "${{ matrix.shard }}" = "12" ]; then
             if [ ! -x "$HOME/.elan/bin/lean" ] || ! "$HOME/.elan/bin/lean" --version | grep -Fq 'version 4.36.0'; then
               ./tools/scripts/setup-deps.sh --core
