@@ -439,29 +439,26 @@
   ;; Single-entry map-fold key extractor for (map str bool) dot sets.
   (def- pick-bool-key ((_ str) (k str) (_v bool)) -> str k)
 
-  ;; Precompute canonical key and vector-clock summary for one MVEntry once before sorting and filtering.
-  ;; Uses a single !strbuf with zero temp cks string for 1-entry vector clocks (0 <= c < 1000, len(k) < 100)!
+  ;; Decimal digit count of non-negative 61-bit fixnum n >= 0 (1..19, zero heap allocation).
+  (def- dec-digits-hi ((n i64) (acc i64)) -> i64
+    (if (fx< n 10) (fx+ acc 1) (dec-digits-hi (fx/ n 10) (fx+ acc 1))))
+
+  ;; Fast decimal digit count for non-negative fixnum n (zero-div inline for < 100000, tail loop above).
+  (def- dec-digits ((n i64)) -> i64
+    (cond ((fx< n 10) 1) ((fx< n 100) 2) ((fx< n 1000) 3) ((fx< n 10000) 4) ((fx< n 100000) 5)
+          (t (dec-digits-hi (fx/ n 100000) 5))))
+
+  ;; Precompute canonical key and vector-clock summary for one MVEntry (single !strbuf fast path for ALL 1-entry VCs with c1>=0).
   (def- prep-mventry ((e MVEntry)) -> MVPrep
-    (let* ((vc (mventry-vc e))
-           (v (mventry-val e))
-           (nvc (len vc))
+    (let* ((vc (mventry-vc e)) (v (mventry-val e)) (nvc (len vc))
            (k1 (if (fx= nvc 1) (map-fold pick-i64-key "" vc) ""))
-           (kl (len k1))
-           (c1 (if (and (fx= nvc 1) (fx< kl 100)) (get-or vc k1 0) -1)))
-      (if (and (fx>= c1 0) (fx< c1 1000))
-        (let* ((kd (if (fx< kl 10) 1 2))
-               (cd
-                 (cond
-                   ((fx< c1 10) 1)
-                   ((fx< c1 100) 2)
-                   (t 3)))
-               (cksl (fx+ (fx+ kd cd) (fx+ kl 3)))
+           (c1 (if (fx= nvc 1) (get-or vc k1 0) -1)))
+      (if (fx>= c1 0)
+        (let* ((kl (len k1)) (cksl (fx+ (fx+ (dec-digits kl) (dec-digits c1)) (fx+ kl 3)))
                ((sb0 !strbuf) (strbuf-new (fx+ (fx+ cksl (len v)) 16)))
                ((sb1 !strbuf) (strbuf-push-byte! (sb-enc-str! (sb-enc-uint-delim! sb0 cksl 58) k1) 61))
-               ((sb2 !strbuf) (sb-enc-str! (sb-enc-uint-delim! sb1 c1 59) v))
-               (pos (fx> c1 0)))
-          (make-mvprep (strbuf-to-str sb2) e vc nil
-            (if pos 1 0) (if pos c1 0) (if pos k1 "") (if pos c1 0)))
+               ((sb2 !strbuf) (sb-enc-str! (sb-enc-uint-delim! sb1 c1 59) v)) (pos (fx> c1 0)))
+          (make-mvprep (strbuf-to-str sb2) e vc nil (if pos 1 0) (if pos c1 0) (if pos k1 "") (if pos c1 0)))
         (bind ((cks str) (pairs (list (pair str i64))) (cnt i64) (sum i64) (pk str) (pv i64))
               (prep-vc-loop (map-keys vc) vc (strbuf-new (fx+ (fxshl nvc 4) 16)) nil 0 0 "" 0)
           (let (((sb !strbuf) (strbuf-new (fx+ (len cks) (fx+ (len v) 24)))))
@@ -634,8 +631,7 @@
                       (if (str-lt p1 p0) (list e1 e0) (list e0 e1))))))
                 ((and (fx<= v0 0) (fx> v1 0)) (list e1))
                 ((and (fx<= v1 0) (fx> v0 0)) (list e0))
-                ((and (fx> v0 0) (fx> v1 0) (fx= (len k0) (len k1)) (fx< (len k0) 10)
-                      (or (and (fx< v0 10) (fx< v1 10)) (and (fx>= v0 10) (fx< v0 100) (fx>= v1 10) (fx< v1 100))))
+                ((and (fx> v0 0) (fx> v1 0) (fx= (len k0) (len k1)) (fx= (dec-digits v0) (dec-digits v1)))
                  (if (str-lt k1 k0) (list e1 e0) (list e0 e1)))
                 (t
                  (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
@@ -694,59 +690,54 @@
   (def- sb-enc-i64! ((sb !strbuf) (n i64)) -> !strbuf
     (sb-enc-uint-delim! sb n 59))
 
-  ;; Parse canonical unsigned decimal digits from pos up to delim (-1 = end of string), returning (values next-pos val);
-  ;; next-pos == -1 on empty, leading zero, bad char, or > crdt-fx-cap (1- and 2-digit inline fast paths for both modes).
-  (def- dec-uint-until ((s str) (pos i64) (n i64) (delim i64) (acc i64) (ndig i64)) -> (values i64 i64)
-    (cond
-      ((and (fx= ndig 0) (fx>= delim 0) (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) delim))
-       (let ((d0 (fx- (byte s pos) 48)))
-         (if (and (fx>= d0 0) (fx<= d0 9)) (values (fx+ pos 2) d0) (values -1 0))))
-      ((and (fx= ndig 0) (fx>= delim 0) (fx< (fx+ pos 2) n) (fx= (byte s (fx+ pos 2)) delim))
-       (let ((d0 (fx- (byte s pos) 48)) (d1 (fx- (byte s (fx+ pos 1)) 48)))
-         (if (and (fx>= d0 1) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
-           (values (fx+ pos 3) (fx+ (fx* d0 10) d1))
-           (values -1 0))))
-      ((and (fx= ndig 0) (fx= delim -1) (fx= (fx+ pos 1) n))
-       (let ((d0 (fx- (byte s pos) 48)))
-         (if (and (fx>= d0 0) (fx<= d0 9)) (values n d0) (values -1 0))))
-      ((and (fx= ndig 0) (fx= delim -1) (fx= (fx+ pos 2) n))
-       (let ((d0 (fx- (byte s pos) 48)) (d1 (fx- (byte s (fx+ pos 1)) 48)))
-         (if (and (fx>= d0 1) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
-           (values n (fx+ (fx* d0 10) d1))
-           (values -1 0))))
-      ((fx>= pos n)
-       (if (and (fx= delim -1) (fx> ndig 0)) (values pos acc) (values -1 0)))
-      (t
-       (let ((b (byte s pos)))
-         (cond
-           ((fx= b delim) (if (fx> ndig 0) (values (fx+ pos 1) acc) (values -1 0)))
-           ((and (fx>= b 48) (fx<= b 57))
-            (let ((d (fx- b 48)))
-              (cond
-                ((and (fx= ndig 1) (fx= acc 0)) (values -1 0))
-                ((or (fx> acc 115292150460684697)
-                     (and (fx= acc 115292150460684697) (fx> d 5)))
-                 (values -1 0))
-                (t (dec-uint-until s (fx+ pos 1) n delim (fx+ (fx* acc 10) d) (fx+ ndig 1))))))
-           (t (values -1 0)))))))
+  ;; Tight multi-digit unsigned decimal loop up to delim (-1 = EOS), zero ndig==0 checks per digit.
+  (def- dec-uint-loop ((s str) (pos i64) (n i64) (delim i64) (acc i64) (ndig i64)) -> (values i64 i64)
+    (if (fx>= pos n)
+      (if (and (fx= delim -1) (fx> ndig 0)) (values pos acc) (values -1 0))
+      (let ((b (byte s pos)))
+        (cond
+          ((fx= b delim) (if (fx> ndig 0) (values (fx+ pos 1) acc) (values -1 0)))
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((d (fx- b 48)))
+             (cond
+               ((and (fx= ndig 1) (fx= acc 0)) (values -1 0))
+               ((or (fx> acc 115292150460684697)
+                    (and (fx= acc 115292150460684697) (fx> d 5)))
+                (values -1 0))
+               (t (dec-uint-loop s (fx+ pos 1) n delim (fx+ (fx* acc 10) d) (fx+ ndig 1))))))
+          (t (values -1 0))))))
+
+  ;; Parse canonical unsigned decimal digits from pos up to delim (-1 = EOS): unified 1/2-digit entry + dec-uint-loop.
+  (def- dec-uint-until ((s str) (pos i64) (n i64) (delim i64)) -> (values i64 i64)
+    (let ((eos (fx= delim -1)))
+      (cond
+        ((if eos (fx= (fx+ pos 1) n) (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) delim)))
+         (let ((d0 (fx- (byte s pos) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9)) (values (if eos n (fx+ pos 2)) d0) (values -1 0))))
+        ((if eos (fx= (fx+ pos 2) n) (and (fx< (fx+ pos 2) n) (fx= (byte s (fx+ pos 2)) delim)))
+         (let ((d0 (fx- (byte s pos) 48)) (d1 (fx- (byte s (fx+ pos 1)) 48)))
+           (if (and (fx>= d0 1) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
+             (values (if eos n (fx+ pos 3)) (fx+ (fx* d0 10) d1))
+             (values -1 0))))
+        (t (dec-uint-loop s pos n delim 0 0)))))
 
   ;; Decode a ";"-terminated canonical signed integer in [-cap, cap] starting at pos ("-0" rejected); next-pos -1 on err.
   (def- dec-i64 ((s str) (pos i64) (n i64)) -> (values i64 i64)
     (cond
       ((fx>= pos n) (values -1 0))
       ((fx= (byte s pos) 45)
-       (bind ((np i64) (v i64)) (dec-uint-until s (fx+ pos 1) n 59 0 0)
+       (bind ((np i64) (v i64)) (dec-uint-until s (fx+ pos 1) n 59)
          (if (or (fx< np 0) (fx= v 0)) (values -1 0) (values np (fx- 0 v)))))
-      (t (dec-uint-until s pos n 59 0 0))))
+      (t (dec-uint-until s pos n 59))))
 
   ;; Decode a ";"-terminated element count rejecting counts larger than remaining bytes; next-pos -1 on err.
   (def- dec-count ((s str) (pos i64) (n i64)) -> (values i64 i64)
-    (bind ((np i64) (cnt i64)) (dec-uint-until s pos n 59 0 0)
+    (bind ((np i64) (cnt i64)) (dec-uint-until s pos n 59)
       (if (or (fx< np 0) (fx> cnt (fx- n np))) (values -1 0) (values np cnt))))
 
   ;; Decode a length-prefixed string "<len>:<bytes>" starting at pos; next-pos -1 on err (zero cons allocation).
   (def- dec-str ((s str) (pos i64) (n i64)) -> (values i64 str)
-    (bind ((start i64) (slen i64)) (dec-uint-until s pos n 58 0 0)
+    (bind ((start i64) (slen i64)) (dec-uint-until s pos n 58)
       (if (or (fx< start 0) (fx> slen (fx- n start)))
         (values -1 "")
         (let ((end (fx+ start slen))) (values end (sub s start end))))))
@@ -887,7 +878,7 @@
       (bind ((p1 i64) (rep str)) (dec-str d 0 n)
         (if (or (fx< p1 0) (fx>= p1 n) (not (fx= (byte d p1) 58)))
           (values 0 "")
-          (bind ((p2 i64) (seq i64)) (dec-uint-until d (fx+ p1 1) n -1 0 0)
+          (bind ((p2 i64) (seq i64)) (dec-uint-until d (fx+ p1 1) n -1)
             (if (or (fx< p2 0) (fx<= seq 0)) (values 0 "") (values seq rep)))))))
 
   ;; Fused single-pass affine FBIP decoder for ORSet adds + canonical disjoint dots + replica clock requirements.

@@ -193,15 +193,10 @@
       (let ((k (car ks)))
         (sb-kv-loop! (sb-str! (sb-str! sb k) (get kv k)) kv (cdr ks)))))
 
-  ;; Decode an unsigned 16-bit big-endian integer at off via single unaligned 16-bit load.
-  (def- dec-u16 ((s str) (off i64)) -> i64
-    (let ((w (bytes-u16-at s off)))
-      (fxor (fxshl (fxand w 255) 8) (fxshr w 8))))
-
-  ;; Decode an unsigned 32-bit big-endian integer at off via single 32-bit load + bswap.
-  (def- dec-u32 ((s str) (off i64)) -> i64
-    (let ((w (u64->i64 (u64-shr (u64-bswap (bytes-u32-at s off)) 32))))
-      (if (fixnump w) w 0)))
+  ;; Decode an unsigned 16-bit big-endian integer at off via single inline big-endian load.
+  (def- dec-u16 ((s str) (off i64)) -> i64 (bytes-u16be-at s off))
+  ;; Decode an unsigned 32-bit big-endian integer at off via single inline big-endian load.
+  (def- dec-u32 ((s str) (off i64)) -> i64 (bytes-u32be-at s off))
 
   ;; Decode an unsigned 60-bit big-endian integer at off via single 64-bit load + bswap, returning -1 if >= 2^60.
   (def- dec-u60 ((s str) (off i64)) -> i64
@@ -324,8 +319,7 @@
   ;; Initial previous-frame CRC seed for a fresh RWL2 WAL header ("RWL2" as u32).
   (def- wal-init-crc () -> i64 1381452850)
 
-  ;; Compute chained header-covered CRC32C over domain tag, previous frame CRC, length, and slice data[bstart..bend)
-  ;; via incremental hardware crc32c-str (zero O(blen) buffer allocation or body copy on WAL write and replay!).
+  ;; Compute chained header-covered CRC32C over domain tag, previous frame CRC, length, and slice data[bstart..bend).
   (def- wal-body-crc-slice ((prev-crc i64) (blen i64) (data str) (bstart i64) (bend i64)) -> i64
     (let* (((sb0 !strbuf) (strbuf-new 12))
            (hdr (strbuf-to-str (sb-u32-be! (sb-u32-be! (strbuf-push-u32! sb0 1179408210) prev-crc) blen)))
@@ -618,52 +612,56 @@
     (let ((msg (cat "corrupted wal record body at offset " (str off))))
       (if (fx= b1 n) (classify-tail-scan data off n rcrc prev-crc acc log msg) (Err msg))))
 
-  ;; Replay WAL frames from off with affine !map log (pre-validates every frame before FBIP mutation for exact rollback).
-  (def- replay-wal-loop ((data str) (off i64) (n i64) (prev-crc i64) (acc ReplayAcc)
-                         (log (!map i64 WalEntry)))
+  ;; Materialize ReplayAcc with updated last-idx only on exit, meta, or error (zero alloc on append frames).
+  (def- acc-with-idx ((acc ReplayAcc) (last-idx i64)) -> ReplayAcc
+    (if (fx= last-idx (replayacc-last-idx acc)) acc
+      (make-replayacc (replayacc-term acc) (replayacc-voted-for acc) (replayacc-voters acc) last-idx)))
+
+  ;; Replay WAL frames from off with affine !map log + reused 12B CRC hdr !u8-vec + unboxed last-idx:
+  ;; zero ReplayAcc/strbuf alloc per append frame and single-pass cnt==1 decode with exact rollback!
+  (def- replay-wal-loop ((data str) (off i64) (n i64) (prev-crc i64) (acc ReplayAcc) (last-idx i64)
+                         (hdr !u8-vec) (log (!map i64 WalEntry)))
       -> (Result (tuple ReplayAcc (map i64 WalEntry) i64 bool i64) str)
     (cond
-      ((fx= off n) (Ok (vec acc log off nil prev-crc)))
-      ;; Incomplete 8-byte frame header at EOF -> torn trailing record.
-      ((fx< (fx- n off) 8) (Ok (vec acc log off t prev-crc)))
+      ((fx= off n) (Ok (vec (acc-with-idx acc last-idx) log off nil prev-crc)))
+      ((fx< (fx- n off) 8) (Ok (vec (acc-with-idx acc last-idx) log off t prev-crc)))
       (t
        (let ((rlen (dec-u32 data off)) (rcrc (dec-u32 data (fx+ off 4))) (b0 (fx+ off 8)))
-         (cond
-           ((or (fx<= rlen 0) (fx> rlen 33554432) (fx> (fx+ b0 rlen) n))
-            (classify-tail-scan data off n rcrc prev-crc acc log
-              (cat "corrupted mid-wal frame length at offset " (str off))))
-           (t
-            (let* ((b1 (fx+ b0 rlen)) (actual (wal-body-crc-slice prev-crc rlen data b0 b1)))
-              (if (not (fx= actual rcrc))
-                (let ((msg (cat "corrupted wal frame crc at offset " (str off))))
-                  (if (fx= b1 n) (classify-tail-scan data off n rcrc prev-crc acc log msg) (Err msg)))
-                (let ((typ (byte data b0)))
-                  (cond
-                    ((fx= typ 2)
-                     (let* ((cnt (if (fx>= rlen 5) (dec-u32 data (fx+ b0 1)) -1))
-                            (nhi (if (and (fx>= cnt 0) (fx<= cnt 1048576))
-                                   (valid-entries-loop data (fx+ b0 5) b1 cnt (replayacc-last-idx acc))
-                                   -1)))
-                       (if (fx< nhi 0)
-                         (bad-body-res data off b1 n rcrc prev-crc acc log)
-                         (replay-wal-loop data b1 n rcrc
-                           (make-replayacc (replayacc-term acc) (replayacc-voted-for acc) (replayacc-voters acc) nhi)
-                           (dec-put-entries-loop data (fx+ b0 5) b1 cnt log)))))
-                    ((fx= typ 1)
-                     (let ((acc1 (apply-wal-meta acc data b0 b1)))
-                       (if (null acc1)
-                         (bad-body-res data off b1 n rcrc prev-crc acc log)
-                         (replay-wal-loop data b1 n rcrc acc1 log))))
-                    ((and (fx= typ 3) (fx= rlen 9))
-                     (let ((keep (dec-u60 data (fx+ b0 1))))
-                       (if (fx< keep 0)
-                         (bad-body-res data off b1 n rcrc prev-crc acc log)
-                         (let ((hi0 (replayacc-last-idx acc)))
-                           (replay-wal-loop data b1 n rcrc
-                             (make-replayacc (replayacc-term acc) (replayacc-voted-for acc) (replayacc-voters acc)
-                               (if (fx< keep hi0) keep hi0))
-                             (drop-after log keep hi0))))))
-                    (t (bad-body-res data off b1 n rcrc prev-crc acc log))))))))))))
+         (if (or (fx<= rlen 0) (fx> rlen 33554432) (fx> (fx+ b0 rlen) n))
+           (classify-tail-scan data off n rcrc prev-crc (acc-with-idx acc last-idx) log
+             (cat "corrupted mid-wal frame length at offset " (str off)))
+           (let* ((b1 (fx+ b0 rlen))
+                  ((hdr1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 hdr 4 (u32-be-word prev-crc)) 8 (u32-be-word rlen)))
+                  (actual (crc32c-str (crc32c-u8-vec 0 hdr1 0 12) data b0 (fx- b1 b0))))
+             (if (not (fx= actual rcrc))
+               (let ((msg (cat "corrupted wal frame crc at offset " (str off))))
+                 (if (fx= b1 n) (classify-tail-scan data off n rcrc prev-crc (acc-with-idx acc last-idx) log msg) (Err msg)))
+               (let ((typ (byte data b0)))
+                 (cond
+                   ((fx= typ 2)
+                    (let ((cnt (if (fx>= rlen 5) (dec-u32 data (fx+ b0 1)) -1)))
+                      (cond
+                        ((fx= cnt 1)
+                         (bind ((noff i64) (ent (? WalEntry))) (dec-wal-entry data (fx+ b0 5) b1)
+                           (if (or (not (fx= noff b1)) (null ent))
+                             (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)
+                             (let ((idx (walentry-index ent)))
+                               (replay-wal-loop data b1 n rcrc acc (if (fx> idx last-idx) idx last-idx) hdr1 (put log idx ent))))))
+                        ((and (fx>= cnt 0) (fx<= cnt 1048576))
+                         (let ((nhi (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx)))
+                           (if (fx< nhi 0) (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)
+                             (replay-wal-loop data b1 n rcrc acc nhi hdr1 (dec-put-entries-loop data (fx+ b0 5) b1 cnt log)))))
+                        (t (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)))))
+                   ((fx= typ 1)
+                    (let ((acc1 (apply-wal-meta (acc-with-idx acc last-idx) data b0 b1)))
+                      (if (null acc1) (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)
+                        (replay-wal-loop data b1 n rcrc acc1 last-idx hdr1 log))))
+                   ((and (fx= typ 3) (fx= rlen 9))
+                    (let ((keep (dec-u60 data (fx+ b0 1))))
+                      (if (fx< keep 0) (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)
+                        (replay-wal-loop data b1 n rcrc acc (if (fx< keep last-idx) keep last-idx) hdr1
+                          (drop-after log keep last-idx)))))
+                   (t (bad-body-res data off b1 n rcrc prev-crc (acc-with-idx acc last-idx) log)))))))))))
 
   ;; Collect map keys strictly greater than snap-idx.
   (def- post-snap-keys ((ks (list i64)) (snap-idx i64) (acc (list i64))) -> (list i64)
@@ -717,7 +715,7 @@
   ;; Decode snap.bin bytes into #(snap-idx snap-term snap-voters snap-kv) or Err.
   (def- decode-snap-file ((blob str)) -> (Result (tuple i64 i64 (list i64) (map str str)) str)
     (let ((n (len blob)))
-      (if (or (fx< n 28) (not (equal (sub blob 0 4) "RSN1")) (not (verify-crc blob)))
+      (if (or (fx< n 28) (not (fx= (bytes-u32-at blob 0) 827216722)) (not (verify-crc blob)))
         (Err "corrupted snap.bin header or crc")
         (let* ((end (fx- n 4))
                (sidx (dec-u60 blob 4))
@@ -734,7 +732,7 @@
   ;; Decode meta.bin bytes (v1 or v2 with immutable base-voters) into #(term voted-for voters base-voters) or Err.
   (def- decode-meta-file ((blob str)) -> (Result (tuple i64 (? i64) (list i64) (list i64)) str)
     (let ((n (len blob)))
-      (if (or (fx< n 29) (not (equal (sub blob 0 4) "RMT1")) (not (verify-crc blob)))
+      (if (or (fx< n 29) (not (fx= (bytes-u32-at blob 0) 827608402)) (not (verify-crc blob)))
         (Err "corrupted meta.bin header or crc")
         (let ((ver (dec-u32 blob 4))
               (end (fx- n 4)))
@@ -810,10 +808,11 @@
                (Ok (cons (make-raftrecovered (at mp 0) (at mp 1) (at mp 2)
                            (at sp 0) (at sp 1) (at sp 2) (at sp 3) nil t)
                          icrc)))))
-           ((or (not (equal (sub wblob 0 4) "RWL2")) (not (fx= (dec-u32 wblob 4) 2)))
+           ((or (not (fx= (bytes-u32-at wblob 0) 843863890)) (not (fx= (dec-u32 wblob 4) 2)))
             (Err "corrupted wal.bin magic header"))
            (t
-            (match (replay-wal-loop wblob 8 (len wblob) icrc acc0 (make-map))
+            (match (replay-wal-loop wblob 8 (len wblob) icrc acc0 (at sp 0)
+                     (u8-vec-set-u32 (u8-vec-make 12 0) 0 1179408210) (make-map))
               ((Err e) (Err e))
               ((Ok res)
                (let* ((acc1 (at res 0))
