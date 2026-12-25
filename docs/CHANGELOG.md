@@ -259,6 +259,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - Split AlienDB Mobile test drivers, Web SDK probes and mutant fixtures into modules without changing coverage.
 
+- The [AlienDiffusion Gate B A-B-B-A benchmark harness](ml-diffusion.md) is now orchestrated in pure Alien
+  (`bench/ml/diffusion/bench_abba_core.aln` with `--caps none` and `bench/ml/diffusion/bench_abba.aln`),
+  shrinking `bench/ml/diffusion/bench_abba.py` in place to the minimal PyTorch/diffusers rival worker and
+  1 kHz NVML sampler. All CLI validation, linear-time selection, SplitMix64 bootstrap CI95, `ldd` CUDA closure
+  accounting, page-cache prewarming, bounded `setsid` child teardown, `RLIMIT_FSIZE`/`fdinfo`-guarded stream
+  writes, and atomic `0644` JSON publication run in pure Alien.
+
 - The [AlienDiffusion checkpoint verifier](designs/ml/alien-diffusion-design.md) is now pure Alien and needs no Python.
   It refuses symbolic links inside checkpoints and malformed manifests, and replaces its output file atomically.
 

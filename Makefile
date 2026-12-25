@@ -2574,6 +2574,7 @@ HOST_CXX ?= clang++
 check-diffusion: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion tests/ml/diffusion/verify_manifest_test.aln; \
+	build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion tests/ml/diffusion/bench_abba_test.aln; \
 	if command -v cc >/dev/null 2>&1; then \
 	  $(MAKE) -C ext/ml/diffusion test-host test-aln test-interpose; \
 	  ./build/alien-run --lib-dir lib tests/ml/llm/m36_diffusion_cuda_pure_aln_test.aln; \
