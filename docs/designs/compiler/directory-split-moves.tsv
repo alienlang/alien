@@ -8,12 +8,21 @@
 # keep: bench/alien_os/rivals/aliennet_wireless_v4_c_ref.c
 # keep: bench/alien_os/rivals/alienvault_c_ref.c
 # keep: bench/alien_os/rivals/desktop_c_ref.c
+# keep: bench/alien_os/rivals/desktop_js_ref.mjs
 # keep: bench/audio_rt/bench_opus_dsp.cc
 # keep: bench/db/bench_embed_c.c
 # keep: bench/ml/bench_msl_4gpu_real_400b_235b_oss.aln
 # keep: bench/ml/bench_msl_4xgb300_blackwell_oss.aln
+# keep: bench/ml/bench_msl_4xgb300_blackwell_train.py
+# keep: bench/ml/bench_msl_8gpu_cp_ring_oss.py
 # keep: bench/ml/bench_msl_frontier_arch_oss.aln
 # keep: bench/ml/bench_msl_gemma4_31b_nvfp4_oss.aln
+# keep: bench/ml/ops/bench_a100_fp8_quant_fused_pt.py
+# keep: bench/ml/recsys/bench_a100_recsys_fused_ln_pt.py
+# keep: bench/ml/recsys/bench_a100_recsys_hstu_pt.py
+# keep: bench/ml/serve/verify_invariants.py
+# keep: bench/ml/w4t_parity_pt.py
+# keep: bench/ml/xform/parity_xform_pt.py
 # keep: bench/verify/acr/AdaptiveNurseryEpollH3Safety.lean
 # keep: bench/verify/acr/CrdtSec.lean
 # keep: bench/verify/acr/QuicH2Safety.lean
@@ -117,6 +126,7 @@
 # keep: bench/verify/zstd_checked/ZstdCheckedProof.lean
 # keep: ext/db_mobile/core/adm_core.c
 # keep: ext/db_mobile/core/adm_core.h
+# keep: ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBCodec.swift
 # keep: ext/media_mobile/android/jni/amm_jni.c
 # keep: ext/media_mobile/core/amm_core.c
 # keep: ext/ml/rt_ann_ops.h
@@ -1252,6 +1262,7 @@ M17	lib/jpeg_checked.aln	lib/checked_media_mods/jpeg_checked.aln
 M17	lib/lz4_checked.aln	lib/checked_mods/lz4_checked.aln
 M17	lib/macho_checked.aln	lib/checked_mods/macho_checked.aln
 M17	lib/mp4_checked.aln	lib/checked_media_mods/mp4_checked.aln
+M17	lib/mqtt_checked.aln	lib/checked_mods/mqtt_checked.aln
 M17	lib/msgpack_checked.aln	lib/checked_mods/msgpack_checked.aln
 M17	lib/multipart_checked.aln	lib/checked_mods/multipart_checked.aln
 M17	lib/net_pkt_checked.aln	lib/checked_mods/net_pkt_checked.aln
@@ -1263,6 +1274,7 @@ M17	lib/pgwire_checked.aln	lib/checked_mods/pgwire_checked.aln
 M17	lib/png_checked.aln	lib/checked_media_mods/png_checked.aln
 M17	lib/proto_checked.aln	lib/checked_mods/proto_checked.aln
 M17	lib/quic_checked.aln	lib/checked_mods/quic_checked.aln
+M17	lib/resp_checked.aln	lib/checked_mods/resp_checked.aln
 M17	lib/rtp_rtcp_checked.aln	lib/checked_mods/rtp_rtcp_checked.aln
 M17	lib/snappy_checked.aln	lib/checked_mods/snappy_checked.aln
 M17	lib/sqlite_checked.aln	lib/checked_mods/sqlite_checked.aln

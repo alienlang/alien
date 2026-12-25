@@ -1,6 +1,6 @@
 # Library Directory Split: 50 Files per Directory
 
-Status: draft v3, awaiting design review. All three round 2 reviews endorsed topic folders. v3 changes the lookup contract, completes the list of checks, and comes with working code for the first wave on branch `reorg/dirsplit-w0`.
+Status: draft v4, awaiting design review. v4 adds one rule to v3: a push may move a library file or change it, never both (Section 6.3). It also adds the Markdown link step to the move tool, and two modules that main gained. W0 is rebased as branch `reorg/dirsplit-w0-v2`.
 
 Every directory should hold at most 50 direct tracked files. This design covers `lib/`, `ext/`, `bench/` and `docs/assets/bench/`. No file moves until it is approved.
 
@@ -15,7 +15,7 @@ Evidence marked *v3* comes from the W0 code on `cc76a7e9b8`. Other evidence is f
 - **The first wave (W0) moves nothing.** It lands the lookup, the trusted checks that accept both layouts, and the checks that would otherwise read fewer files.
 - **`lib/` reaches 50 only when the crypto owner moves files too.** After every wave here the root holds 96 files: 68 crypto files and 28 that stay.
 
-The complete old-to-new list is [`directory-split-moves.tsv`](directory-split-moves.tsv): wave, old path, new path. It has 1,165 library rows and 305 benchmark and chart rows. No module is renamed, so there is no name list. The 13 files of Wave 3AA-1, which is on hold, are included and keep their names.
+The complete old-to-new list is [`directory-split-moves.tsv`](directory-split-moves.tsv): wave, old path, new path. It has 1,167 library rows and 305 benchmark and chart rows. No module is renamed, so there is no name list. The 13 files of Wave 3AA-1, which is on hold, are included and keep their names.
 
 ## 2. Why v1 Was Wrong
 
@@ -40,7 +40,7 @@ Keeping names removes the cause of all three, instead of adding a proof step for
   - *I/O error:* anything that cannot be read or listed.
 - **Later roots count too.** An ambiguity or a link in a later root is fatal even after an earlier hit. The compiler already did this for links. One rule for all stops is easier to state and to test.
 - **The lookup never reads a module.** After it returns a file, each tool checks the `(module ...)` form with its own reader, exactly as for an exact path. So uppercase, comments, spaces and several modules in one file behave the same in both places, and a wrong header is an error that names the file. There is no second header parser to keep in step.
-- **Copies.** An exact file still wins over a copy in a topic folder. The density gate rejects two files that declare one module.
+- **Copies.** An exact file still wins over a copy in a topic folder. The density gate rejects two files that declare one module, and the trusted extraction check rejects a second copy of any library file (6.3).
 
 **One stricter case for exact paths:** an unreadable directory used to count as "not found", so a later root could answer. It is now an I/O error. A test in `m39_moe_cuda_pure_aln` recorded the old behaviour as a known gap and now requires the stop.
 
@@ -104,7 +104,7 @@ A search lists each package once, on the first module it does not find at the ex
 
 ### W0 code (*v3*)
 
-All 1,165 library files were moved in a scratch tree built from the W0 branch.
+All 1,165 library files of the v3 list were moved in a scratch tree built from the W0 branch.
 
 - **Shared lookup cases:** 37 cases against 8 tool modes, 0 failures. They cover links, pipes, unreadable files and folders, ambiguity in either root, a bad marker, headers the reader accepts, and wrong headers. Tools from before W0 fail 131 checks in the same suite.
 - **Byte-identical binaries at `-O2`:** a random sample of 200 of the 815 programs that import a moved module directly. 164 are identical, 0 differ, and 36 fail in both trees with the same message.
@@ -129,12 +129,12 @@ All 1,165 library files were moved in a scratch tree built from the W0 branch.
 - **Builds without `-g`.** With `-g`, debug information holds source paths, so files differ. For those builds, compare the code sections, which must be identical, and the source paths after mapping them through the move list.
 - **The ML daemon key needs no exception.** `compute-rt-src-hash` in [`runtime_build.aln`](../../../lib/ml/runtime_build.aln) hashed physical paths and skipped missing files. W0 keeps the logical path as the key, finds the file with the shared lookup, and stops when an input is missing. A move then changes neither the key nor any program that links the module, and an edit to a moved input still changes the key.
 
-**Not tested:** full `make test`, W0 on macOS or with a rebase onto newer main, GPU and device runs, macOS and Windows builds, Lean proof replay, performance suites, the benchmark and chart moves, and private users of the library.
+**Not tested:** full `make test`, W0 on macOS, GPU and device runs, macOS and Windows builds, Lean proof replay, performance suites, the benchmark and chart moves, and private users of the library.
 
 ### How each wave proves it changed nothing
 
 1. **Names:** the set of `(module ...)` names under `lib/` is equal before and after, and no import line changed.
-2. **Source:** every moved file equals the old one, except for rewritten path text. The move tool's `check` reports anything else as a hand edit, and `pincheck.py` reports any broken hash pin.
+2. **Source:** every moved library file is byte-for-byte equal to the old one, so Git shows only 100% renames. References in *other* files are updated in the same push. The path in a moved file's own comments is updated in a later push. Any other difference is a hand edit, and `dirsplit.py check` reports it.
 3. **Binaries:** compile the *unmodified old* test source against both trees. Output must be byte-identical for builds without `-g`. If a program contains moved path text on purpose, restore that text and show that the difference disappears.
 4. **Lean:** `check-lean-extraction.aln` passes with zero drift.
 5. **Coverage:** run every gate on both trees and compare the output line by line, after removing times and topic folders. Counts must match, not only exit codes. This is how review found a gate that dropped from 422 to 232 files and still passed.
@@ -168,15 +168,33 @@ Everything in 6.1 to 6.3 is implemented on `reorg/dirsplit-w0`, unless a line sa
 ### 6.3 Trusted checks and installed hooks
 
 - **Both layouts.** The hook runs the Lean extraction scripts of `origin/main` against a disposable snapshot of the candidate. Before a trusted run, [`check-lean-extraction.aln`](../../../bench/verify/check-lean-extraction.aln) now renames moved files in that snapshot to the place the trusted ref expects. All extraction scripts then see one layout, in both directions: a wave against older main, and an old branch against newer main. Changed paths are matched under both names, and a moved input is not a new registration.
-- **Simulated (*v3*):**
-  - same layout: 125 of 125 checks pass, 3 deferred;
-  - all files moved, trusted scripts at W0: 85 of 85 pass, 12 deferred;
-  - an old branch against a moved main: 85 of 85 pass, 12 deferred;
+- **An exact move or nothing.** A push may move a library file or change it, never both, and one module has one file. The next part explains why.
+- **Simulated with exact moves (*v4*):**
+  - same layout: 124 of 124 checks pass, 3 deferred;
+  - all files moved, trusted scripts at W0: 94 of 94 pass, 4 deferred;
+  - an old branch against a moved main, and moving everything back: 94 of 94 pass, 4 deferred;
   - tools older than W0: the check stops with the message below.
-- **Still deferred to CI:** nine suites whose sources define macros. Their files change when a wave edits a path comment, and the trusted check never expands changed macros. That rule exists today. Each wave therefore also runs the full suite in its own tree.
+- **Still deferred to CI:** the manifest edit and three certificate generators, which run candidate code. In v3, eight more suites were deferred because their sources define macros and the wave had edited a comment in them. An unchanged file needs no deferral.
 - **Old tools stop.** When the snapshot or the trusted ref has topic folders, the check first compiles a two-file probe with the hook's own `alien` and `alien-run`. If that fails it prints `rebuild them and run make install-hooks`. This sits in the trusted script, so installed hooks need no change to benefit.
 - **Validators stay put.** The 18 modules that hook validators import do not move: `cli`, `fs_safe`, `internal_util`, `json_scan`, `macros`, `non_aln_scope`, `path`, `result`, `sh`, `sjson`, `str`, two `devtools` modules and five `crypto` modules. That keeps the hook itself running. It does not make old tools able to check moved modules, which v2 implied.
 - **Hubs that also stay:** `acr_qos` is named in `src/`. `common_util`, `result_io`, `json`, `os`, `bench`, `f32_math`, `math_tabs`, `swiss_map`, `codec_emit`, `image`, `testkit` and `verify_mutants_guard` have no family folder.
+
+#### Why a move must be exact
+
+The `bench/verify` review found that a proof could be weakened in the push that moved it. A changed file at a new path looked like one file removed and another added, so nothing compared the two.
+
+I tested W0 for the same hole with real commits against the full push gate. Each commit weakened a bounds check or a load in a checked codec.
+
+- **Accepted by v3, wrongly:**
+  - a weakened second copy of `gif_checked` in a topic folder, beside the good file;
+  - `cbor_checked` moved and weakened. It defines macros, so its check was only deferred to CI. The same edit without the move is deferred too, so the move hid the change but skipped no check.
+- **Rejected by v4:** move and weaken, move and swap two modules, a second copy (weakened or identical), deleting the good copy afterwards, moving back later with a change, moving to another folder later with a change, and tampering with a moved file behind a clean copy at its old path. A comment edit together with a move is rejected too.
+- **Accepted by v4:** an exact move, an exact move back, an exact move to another topic folder, an exact move together with edits to files that did not move, and an old branch that edits or ignores a file that main has moved. An edit is then judged as an edit in place.
+- **What decides "moved":** the push itself touched the path where the trusted ref keeps the file. An old branch is therefore not blamed for a move on main.
+- **Limit:** the rule runs inside the trusted extraction check, so it covers a push that touches at least one extraction input. Density and duplicate checks for other library files belong to the density gate.
+- **Tests:** three cases in group `g8` of `test_lean_extraction_gate.aln`.
+
+**The proof ratchet has the same hole on main today.** Deleting a theorem from `AlienOsWlCert.lean` is rejected in place and accepted when the file moves in the same push, or moves back later. This plan's library waves move no proof file. Waves B2 and B3 move 58 locked files, so **they must wait until the ratchet itself enforces an exact move.** The bench lane is adding that rule. B2 and B3 then follow its move list.
 
 ### 6.4 Reviews and budgets
 
@@ -189,19 +207,16 @@ Everything in 6.1 to 6.3 is implemented on `reorg/dirsplit-w0`, unless a line sa
 
 ### 6.5 The move tool
 
-`dirsplit.py` moves files and rewrites path references. It needs these rules:
+`dirsplit.py` moves files and rewrites path references. `mdlinks.py` then fixes Markdown links. The rules:
 
-- **Leave bytes alone where the path is only a comment or a label.** The move list starts with 176 `# keep:` lines for this:
-  - 131 files pinned by hash, and 5 other Lean files;
-  - 27 C, header and other frozen non-Alien files;
-  - 7 crypto-owned files, which the AlienNet gate does not let us edit;
-  - 5 library files that print or hash a logical path: three certificate writers, `cuda_gemm_sym` and `runtime_build`;
-  - 1 comment in `src/acr/xa_acr_pass.aln`.
-- **Refresh 13 pins by hand.** These pinned files use a moved path in code: `perf_guard/catalog.aln`, `flash_journal_d2_manifest.json`, two OS design docs and `run_verify.aln` that it pins, `check-ml-mobile-vectors.aln`, `verify_touch_theorems.pins`, `m42_pr1_cuda_ops_test.aln` and five Python benchmark references. A replay with the keep list leaves exactly these 13 stale. W0 makes the generated Lean header name the logical path, so it no longer changes.
+- **Moved library files are never rewritten.** The wave plan marks each one `# keep:`. On the full move, 889 files would have been edited, all of them only in comments or in quoted comment text, so nothing needs the edit to work.
+- **Leave other bytes alone where the path is only a comment or a label.** The move list starts with 186 `# keep:` lines for this: files pinned by hash, frozen non-Alien files, crypto-owned files, files that print or hash a logical path, and one comment in `src/acr/xa_acr_pass.aln`.
+- **Refresh 9 pins by hand**, down from 13: `perf_guard/catalog.aln`, `flash_journal_d2_manifest.json`, one OS design doc that it pins, `check-ml-mobile-vectors.aln`, `verify_touch_theorems.pins`, `m42_pr1_cuda_ops_test.aln` and three Python benchmark references.
+- **Trim 28 bytes.** The push gate forbids growth of non-Alien code in `bench/`, and three Python references and one `.mjs` file hold longer paths in code. The wave that touches them shortens a comment in the same files.
 - **Report paths built from pieces.** The tool cannot see `(path-join lib "ml/ptx_emit_sm80.aln")`. A scan of the final tree found three such uses of real files, all in `m39_moe_cuda_pure_aln`, and W0 fixes them. The others build temporary test trees.
 - **Rewrite only full paths with an extension.** Today it also turns the message `lib/regex compile failed` into `lib/text_mods/regex compile failed`.
 - **Report every string that is a partial prefix of a moved path.** A scan found 29 such prefixes. 11 keep matching, and 18 do not. Most of the 18 are messages. The real rules are listed in 6.1 and 6.2.
-- **Rewrite relative links and heading anchors in Markdown.** Without that, `sync-doc-links --check` reports 83 errors on the fully moved tree, nearly all in `lib/README.md`. The tool does not do this yet. With 81 links and 2 anchors rewritten, the check reports 0 errors.
+- **Rewrite relative links and heading anchors in Markdown.** `mdlinks.py` runs after `dirsplit.py`. It handles links relative to the document, documents that move themselves, reference links, and anchors of headings that contain a moved path. It skips code and `# keep:` files. Results of `sync-doc-links --check`: wave M4 went from 9 errors to 0, M9 from 1 to 0, and all waves together from 83 to 0.
 - **Skip the move list itself.**
 
 If it is committed, it must be pure Alien and live in `tools/reorg/`.
@@ -235,7 +250,7 @@ Names do not change, so one topic folder is a complete unit. A wave may land in 
 - **M14. ML CUDA:** 110 files, 0 branches. `ml/cuda_ops` (38), `cuda_recsys` (34), `cuda_rank` (25), `cuda_attn` (13).
 - **M15. ML recommendation and GPU:** 99 files, 3 branches. `ml/recsys_core` (33), `ptx` (26), `gpu` (23), `recsys_serve` (17).
 - **M16. ML models, serving, training:** 115 files, 0 branches. `ml/models` (37), `plan` (29), `train` (26), `serve` (23).
-- **M17. Checked codecs:** 42 files, 0 branches. `checked` (30), `checked_media` (12). Names stay, so no proof changes.
+- **M17. Checked codecs:** 44 files, 0 branches. `checked` (32), `checked_media` (12). It includes `mqtt_checked` and `resp_checked`, which are new on main. Names stay, so no proof changes.
 - **M18. Browser:** 64 files, 2 branches that together edit 29 of them. `web_v` (20), `js` (15), `web` (13), `aml` (8), `net` (5), `storage` (3).
 
 Except `web/assets`, every folder name above ends in `_mods` on disk. After M18 the direct counts are: `lib` 96, `lib/ml` 37, `lib/os` 43, `lib/audio_rt` 40, `lib/browser` 45, `lib/touch` 38, `lib/db` 43, `lib/db_mobile` 44, `lib/mvc` 42, `lib/dw` 39, `lib/web` 42. `lib/game` is at exactly 50 today and is not planned.
@@ -256,6 +271,7 @@ Except `web/assets`, every folder name above ends in `_mods` on disk. After M18 
 These are plain folders, not modules. Files that import a sibling stay with it. Three drivers that move to `bench/ml/frontier` find the repository root by climbing a fixed number of folders from `__file__`. Fix that first and check that each opens its inputs. These moves are planned but not tried: run `pincheck.py` on each, because the keep list covers only the library waves.
 
 - **B1. `bench/ml`:** 155 to 35. `scorecards` (39 JSON), `gpu` (38), `frontier` (34), `p1b` (9). `results.json` stays, as ML asked, and so does `_bench_common.py`.
+- **B2 and B3 are blocked** until the proof ratchet enforces exact moves (6.3).
 - **B2. `bench/verify/os`:** 88 to 40. `net` (31), `ui` (17). Update the certificate paths in `rv_provenance.aln`.
 - **B3. `bench/verify`** 71 to 42, `neg` (29); **`bench/alien_os`** 65 to 50, `results` (11), `reference` (4), which needs one more group before it starts; **`bench/db`** 52 to 39, `results` (13). `rv_provenance.aln` runs from `origin/main`, so it must accept both layouts first.
 - **B4. Charts:** `docs/assets/bench/ml` 100 to 36, `recsys` (44), `tabular` (20); `docs/assets/bench` 56 to 40, `data` (16). The documentation maintainer must agree, because the README links some of them.
