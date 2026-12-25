@@ -1611,6 +1611,25 @@
                        (bag-norm-small-loop s (fx+ sep 1) n 4 p0 p1 p2 (cons pk (cons p2 (cons p1 (cons p0 nil))))))
                       (t (bag-norm-small-loop s (fx+ sep 1) n ncnt p0 p1 p2 (cons pk rev)))))))))))))
 
+  ;; General baggage-list fallback for bundle-parse-slow (handles >8 KiB or complex baggage headers).
+  (def- bundle-parse-bag-slow ((tp-hdr str) (ts-hdr str) (bag-hdr str) (remote bool) (n i64)) -> (res/Result OtelPropBundle str)
+    (match (otel-parse-baggage bag-hdr)
+      ((res/Err e) (res/Err e))
+      ((res/Ok bag-entries)
+       (match (format-bag-loop bag-entries t (strbuf-new n))
+         ((res/Err e) (res/Err e))
+         ((res/Ok norm-bag)
+          (if (fx= (len tp-hdr) 0)
+            (res/Ok (make-otelpropbundle "" "" norm-bag))
+            (match (otel-traceparent-to-ctx tp-hdr remote)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ctx)
+               (let ((norm-ts (cond
+                                ((fx= (len ts-hdr) 0) "")
+                                ((ts-canonical-fast-p ts-hdr) ts-hdr)
+                                (t (propagate-tracestate-noncanon ts-hdr)))))
+                 (res/Ok (make-otelpropbundle ctx norm-ts norm-bag)))))))))))
+
   ;; Slow fallback path for otel-bundle-parse when baggage or traceparent requires general normalization/error reporting.
   (def- bundle-parse-slow ((tp-hdr str) (ts-hdr str) (bag-hdr str) (remote bool) (bag-canon bool)) -> (res/Result OtelPropBundle str)
     (let* ((n (len bag-hdr))
@@ -1636,22 +1655,7 @@
                                   ((ts-canonical-fast-p ts-hdr) ts-hdr)
                                   (t (propagate-tracestate-noncanon ts-hdr)))))
                    (res/Ok (make-otelpropbundle ctx norm-ts fast-bag))))))))
-        (match (otel-parse-baggage bag-hdr)
-          ((res/Err e) (res/Err e))
-          ((res/Ok bag-entries)
-           (match (format-bag-loop bag-entries t (strbuf-new n))
-             ((res/Err e) (res/Err e))
-             ((res/Ok norm-bag)
-              (if (fx= (len tp-hdr) 0)
-                (res/Ok (make-otelpropbundle "" "" norm-bag))
-                (match (otel-traceparent-to-ctx tp-hdr remote)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok ctx)
-                   (let ((norm-ts (cond
-                                    ((fx= (len ts-hdr) 0) "")
-                                    ((ts-canonical-fast-p ts-hdr) ts-hdr)
-                                    (t (propagate-tracestate-noncanon ts-hdr)))))
-                     (res/Ok (make-otelpropbundle ctx norm-ts norm-bag)))))))))))))
+        (bundle-parse-bag-slow tp-hdr ts-hdr bag-hdr remote n))))
 
   ;; Emit one 7-bit packed baggage span pk=(a | ke<<7 | vs<<14 | b<<21) into sb with compact inline <=4B/8B stores.
   (def- bag-emit7-one ((s str) (pk i64) (first bool) (sb !strbuf)) -> !strbuf
@@ -1811,44 +1815,52 @@
              (bag-parse-val-brk s i 44 cur p01)))
           (t (bag-parse-val-brk s i b cur p01))))))
 
+  ;; Non-inlined fast-path worker for otel-bundle-parse returning OtelPropBundle on fast hit or nil on slow fallback.
+  (def- bundle-parse-fast ((tp-hdr str) (ts-hdr str) (bag-hdr str) (remote bool)) -> (? OtelPropBundle)
+    (if (fx< (len tp-hdr) 0)
+      (bundle-parse-fast tp-hdr ts-hdr bag-hdr remote)
+      (let* ((bn (len bag-hdr))
+             (fast-bag (cond
+                         ((fx= bn 0) "")
+                         ((fx<= bn 127)
+                          (let ((b0 (byte bag-hdr 0)))
+                            (cond
+                              ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b0) 4) 0)) (bag-parse-key bag-hdr 1 0 0))
+                              ((and (fx= b0 32) (fx> bn 1) (not (fx= (fxand (byte (CHAR-CLASS-LUT) (byte bag-hdr 1)) 4) 0)))
+                               (bag-parse-key bag-hdr 2 1073741825 0))
+                              (t ""))))
+                         (t "")))
+             (ctx (if (and (fx> (len tp-hdr) 0) (or (fx= bn 0) (fx> (len fast-bag) 0)))
+                    (if (and (fx= (len tp-hdr) 55)
+                             (fx= (fxand (bytes-u32-at tp-hdr 0) 16777215) 2961456)
+                             (fx= (byte tp-hdr 35) 45) (fx= (byte tp-hdr 52) 45))
+                      (tp-decode-lut tp-hdr remote)
+                      (tp-to-ctx-raw tp-hdr remote))
+                    "")))
+        (if (fx= (len ctx) 26)
+          (let* ((tn (len ts-hdr))
+                 (norm-ts (cond
+                            ((fx= tn 0) "")
+                            ((and (fx<= tn 256) (let ((c0 (byte ts-hdr 0))) (and (fx>= c0 97) (fx<= c0 122))))
+                             (let ((tr (ts-canon-key ts-hdr 1 0)))
+                               (cond
+                                 ((fx= tr 0) ts-hdr)
+                                 ((and (fx> tr 0) (canon-dups-ok-p ts-hdr tr)) ts-hdr)
+                                 ((and (fx= tr -2) (ts-canonical-fast-loop ts-hdr 0 tn 0 0)) ts-hdr)
+                                 (t (propagate-tracestate-noncanon ts-hdr)))))
+                            ((and (fx> tn 256) (fx<= tn 512) (ts-canonical-fast-loop ts-hdr 0 tn 0 0)) ts-hdr)
+                            (t (propagate-tracestate-noncanon ts-hdr)))))
+            (make-otelpropbundle ctx norm-ts fast-bag))
+          nil))))
+
   ;; Parse and normalize (traceparent, tracestate, baggage); malformed tracestate drops only tracestate per W3C 3.3.
   (def otel-bundle-parse ((tp-hdr str) (ts-hdr str) (bag-hdr str) (remote bool)) -> (res/Result OtelPropBundle str)
-    (let* ((bn (len bag-hdr))
-           (fast-bag (cond
-                       ((fx= bn 0) "")
-                       ((fx<= bn 127)
-                        (let ((b0 (byte bag-hdr 0)))
-                          (cond
-                            ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b0) 4) 0)) (bag-parse-key bag-hdr 1 0 0))
-                            ((and (fx= b0 32) (fx> bn 1) (not (fx= (fxand (byte (CHAR-CLASS-LUT) (byte bag-hdr 1)) 4) 0)))
-                             (bag-parse-key bag-hdr 2 1073741825 0))
-                            (t ""))))
-                       (t ""))))
-      (if (and (fx> (len tp-hdr) 0) (or (fx= bn 0) (fx> (len fast-bag) 0)))
-        (let ((ctx (if (and (fx= (len tp-hdr) 55)
-                            (fx= (fxand (bytes-u32-at tp-hdr 0) 16777215) 2961456)
-                            (fx= (byte tp-hdr 35) 45) (fx= (byte tp-hdr 52) 45))
-                     (tp-decode-lut tp-hdr remote)
-                     (tp-to-ctx-raw tp-hdr remote))))
-          (if (fx= (len ctx) 26)
-            (let* ((tn (len ts-hdr))
-                   (norm-ts (cond
-                              ((fx= tn 0) "")
-                              ((and (fx<= tn 256) (let ((c0 (byte ts-hdr 0))) (and (fx>= c0 97) (fx<= c0 122))))
-                               (let ((tr (ts-canon-key ts-hdr 1 0)))
-                                 (cond
-                                   ((fx= tr 0) ts-hdr)
-                                   ((and (fx> tr 0) (canon-dups-ok-p ts-hdr tr)) ts-hdr)
-                                   ((and (fx= tr -2) (ts-canonical-fast-loop ts-hdr 0 tn 0 0)) ts-hdr)
-                                   (t (propagate-tracestate-noncanon ts-hdr)))))
-                              ((and (fx<= tn 512) (ts-canonical-fast-loop ts-hdr 0 tn 0 0)) ts-hdr)
-                              (t (propagate-tracestate-noncanon ts-hdr)))))
-              (res/Ok (make-otelpropbundle ctx norm-ts fast-bag)))
-            (bundle-parse-slow tp-hdr ts-hdr bag-hdr remote (equal fast-bag bag-hdr))))
+    (let ((fast (bundle-parse-fast tp-hdr ts-hdr bag-hdr remote)))
+      (if (not (null fast))
+        (res/Ok fast)
         (bundle-parse-slow tp-hdr ts-hdr bag-hdr remote nil))))
 
-  ;; Non-inlined slow fallback validators for otel-bundle-format so the hot path keeps 0 LICM reg_pressure_cap fallbacks
-  ;; while preserving otel-bundle-format's unboxed Result IPA specialization.
+  ;; Non-inlined slow fallback validators for otel-bundle-format so the hot path keeps 0 LICM reg_pressure_cap fallbacks.
   (def- bundle-format-bag-slow-p ((bag str)) -> bool
     (cond
       ((fx< (len bag) 0) (bundle-format-bag-slow-p bag))

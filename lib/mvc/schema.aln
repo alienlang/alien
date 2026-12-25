@@ -16,7 +16,7 @@
     mvc__jv-i64! mvc__jv-i64-fast! mvc__jv-i64-val! mvc__jv-str! mvc__jv-strq-open!
     mvc__jv-str-slice-open! mvc__jv-str-slice-fast! mvc__jv-str-slice-val! mvc__jv-str-slice-esc! mvc__jv-bool!
     mvc__json-i64-len mvc__json-esc-rem
-    mvc__json-list mvc__json-cap mvc__chunk-kind2-p mvc__chunks-json-cap
+    mvc__json-list mvc__json-cap mvc__chunk-kind2-p mvc__chunks-json-cap mvc__json-finish!
     mvc__col-name-error mvc__schema-symbols mvc__collision-error mvc__col-in-p)
 
   (import result :as res)
@@ -368,12 +368,10 @@
                              2155905152)))
               (if (and (fx= m 0) (fx= (byte s (fx+ nxt 4)) 34))
                 (let (((sb3 !strbuf) (strbuf-push-u64! sb2 (u64-or (fxor 8796 (fxshl w 16)) (u64-shl 8796 48)))))
-                  (if (fx= rem 5)
-                    sb3
+                  (if (fx= rem 5) sb3
                     (let ((b5 (byte s (fx+ nxt 5))))
                       (if (and (fx>= b5 32) (fx< b5 128) (not (fx= b5 34)) (not (fx= b5 92)))
-                        (strbuf-push-byte! sb3 b5)
-                        (push-json-tail-short! sb3 s (fx+ nxt 5) hi)))))
+                        (strbuf-push-byte! sb3 b5) (push-json-tail-short! sb3 s (fx+ nxt 5) hi)))))
                 (push-json-tail-short! (strbuf-push-u16! sb2 8796) s nxt hi)))
             (let (((sb3 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb2 8796) (push-json-esc-byte! sb2 bj))))
               (cond
@@ -383,12 +381,9 @@
 
   ;; Internal defschema macro-expansion helper ONLY: caller already emitted prefix-q and pre-verified slice bounds & 64 MiB budget.
   (def mvc__jv-str-slice-val! ((sb !strbuf) (s str) (lo i64) (hi i64)) -> !strbuf
-    (if (fx= lo hi)
-      sb
+    (if (fx= lo hi) sb
       (let ((j0 (bytes-find-json-special s lo hi)))
-        (if (fx>= j0 hi)
-          (strbuf-push-slice! sb s lo hi)
-          (mvc__jv-str-slice-esc! sb s lo hi j0)))))
+        (if (fx>= j0 hi) (strbuf-push-slice! sb s lo hi) (mvc__jv-str-slice-esc! sb s lo hi j0)))))
 
   ;; Internal defschema macro-expansion helper ONLY: caller MUST pre-verify slice bounds and 64 MiB budget before calling.
   (def mvc__jv-str-slice-fast! ((sb !strbuf) (prefix-q str) (s str) (lo i64) (hi i64)) -> !strbuf
@@ -398,31 +393,39 @@
   (def mvc__json-cap ((n i64)) -> i64 (if (fx> n 6144) 1048576 (fx+ 64 (fx* 160 n))))
 
   ;; True iff s is a valid kind-2 packed row-list chunk ([u32=1, u8=2, u32=cnt, ...]).
-  (def mvc__chunk-kind2-p ((s str)) -> bool
-    (and (fx>= (len s) 9) (fx= (bytes-u32-at s 0) 1) (fx= (byte s 4) 2)))
+  (def mvc__chunk-kind2-p ((s str)) -> bool (and (fx>= (len s) 9) (fx= (bytes-u32-at s 0) 1) (fx= (byte s 4) 2)))
 
-  ;; Sum encoded row counts across kind-2 chunks in cs.
-  (def- chunks-row-count ((cs (list str)) (acc i64)) -> i64
-    (if (null cs)
-      acc
-      (let ((s (car cs)))
-        (chunks-row-count (cdr cs) (if (mvc__chunk-kind2-p s) (fx+ acc (bytes-u32-at s 5)) acc)))))
+  ;; Sum kind-2 row counts and packed bytes across cs to size JSON output upfront without strbuf regrowth.
+  (def- chunks-json-cap-go ((cs (list str)) (rows i64) (bytes i64)) -> i64
+    (cond
+      ((or (fx> rows 6144) (fx> bytes 1048576)) 1048576)
+      ((null cs)
+       (let* ((a (fx+ 64 (fx* 160 rows))) (b (fx+ 64 (fx+ bytes (fx* 32 rows)))) (c (if (fx> b a) b a)))
+         (if (fx> c 1048576) 1048576 c)))
+      (t (let ((s (car cs)))
+           (if (mvc__chunk-kind2-p s)
+             (chunks-json-cap-go (cdr cs) (fx+ rows (bytes-u32-at s 5)) (fx+ bytes (len s)))
+             (chunks-json-cap-go (cdr cs) rows bytes))))))
 
   ;; Upfront JSON !strbuf capacity for streaming packed kind-2 row chunks cs.
-  (def mvc__chunks-json-cap ((cs (list str))) -> i64
-    (mvc__json-cap (chunks-row-count cs 0)))
+  (def mvc__chunks-json-cap ((cs (list str))) -> i64 (chunks-json-cap-go cs 0 0))
+
+  ;; Close and zero-copy freeze a uniquely owned JSON array !strbuf (isolated so FBIP strbuf-to-str fires).
+  (def mvc__json-finish! ((sb !strbuf) (fl i64) (last-str bool)) -> str
+    (cond ((fx< fl 0) (mvc__json-finish! sb 0 last-str))
+          ((fx= (fxand fl 1) 1) (strbuf-to-str (strbuf-push-byte! sb 93)))
+          (last-str (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! sb 32034) 93)))
+          (t (strbuf-to-str (strbuf-push-u16! sb 23933)))))
 
   ;; Append a pre-rendered JSON member prefix and a boolean value.
   (def mvc__jv-bool! ((sb !strbuf) (prefix str) (v bool)) -> !strbuf
     (strbuf-push-str! (strbuf-push-str! sb prefix) (if v "true" "false")))
 
   ;; Exact decimal byte length of an i64 for non-throwing 64 MiB JSON budget pre-checks in defschema expansions.
-  (def mvc__json-i64-len ((v i64)) -> i64
-    (json/json-i64-len v))
+  (def mvc__json-i64-len ((v i64)) -> i64 (json/json-i64-len v))
 
   ;; Exact remaining byte budget after JSON-escaping s[lo..hi) without allocating or throwing (-1 on overflow).
-  (def mvc__json-esc-rem ((s str) (lo i64) (hi i64) (rem i64)) -> i64
-    (json/json-escaped-slice-rem s lo hi rem))
+  (def mvc__json-esc-rem ((s str) (lo i64) (hi i64) (rem i64)) -> i64 (json/json-escaped-slice-rem s lo hi rem))
 
   ;; Append f of each element, comma separated.
   (def- (json-list-loop a !e) ((sb !strbuf) (xs (list a)) (f (fn (a) str !e)) (first bool)) -> !strbuf !e
@@ -1246,11 +1249,8 @@
            (rbody (cond ((not fast-pk) nil)
                         ((= rcnt 0) '(strbuf-push-str! mvc_sb0 (if (fx= (fxand mvc_fl 1) 1) "{}" ",{}")))
                         (t `(let* ,(car rjb) ,(mksym "mvc_sb" (str rcnt))))))
-           (fin-expr (cond ((not rfuse) '(strbuf-to-str (strbuf-push-byte! mvc_sb0 93)))
-                           (rlast-str '(strbuf-to-str (if (fx= (fxand mvc_fl 1) 1) (strbuf-push-byte! mvc_sb0 93)
-                                                        (strbuf-push-byte! (strbuf-push-u16! mvc_sb0 32034) 93))))
-                           (t '(strbuf-to-str (if (fx= (fxand mvc_fl 1) 1) (strbuf-push-byte! mvc_sb0 93)
-                                                (strbuf-push-u16! mvc_sb0 23933)))))))
+           (fin-expr (if rfuse `(mvc.schema/mvc__json-finish! mvc_sb0 mvc_fl ,rlast-str)
+                       '(mvc.schema/mvc__json-finish! mvc_sb0 1 nil))))
       `((def- ,(mksym "packed->" n "-row-fits?") ((mvc_s str) (mvc_p i64) (mvc_end i64) (mvc_fl i64) (mvc_rem i64)) -> bool
           ,(if fast-pk
              `(let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))

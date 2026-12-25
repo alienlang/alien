@@ -739,7 +739,7 @@
       (let ((w (bytes-u56-at s j)))
         (cond
           ((u/w2? w)
-           (if (cyr3-lo? w)
+           (if (and (fx= (fxand w 254) 208) (cyr3-lo? w))
              (if (fx<= (fx+ j 8) lim)
                (let ((wc (bytes-u64-at s j)))
                  (if (cyr4-lo-u64? wc)

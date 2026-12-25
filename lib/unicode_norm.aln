@@ -348,6 +348,9 @@
            ((fx= gap# 8) (strbuf-push-u64! ,out (bytes-u64-at ,s ,copied)))
            (t (strbuf-push-slice! ,out ,s ,copied ,end))))))
 
+  ;; Direct 128-byte ASCII 2B/entry NFD table for Latin-1 U+00C0..U+00FF (base | ((mark_b2-93)<<8); skips base-91 nd/nfd-fast).
+  (def- nfd-l1-tbl () -> str "A#A$A%A&A+A-##CJE#E$E%E+I#I$I%I+##N&O#O$O%O&O+####U#U$U%U+Y$####a#a$a%a&a+a-##cJe#e$e%e+i#i$i%i+##n&o#o$o%o&o+####u#u$u%u+y$##y+")
+
   ;; Dedicated NFD scan loop tracking output length olen in a register (self-tail-recursive for O(1) Wasm32 stack;
   ;; copied < 0 selects the tight Hangul syllable run mode; hot !strbuf pushes/gap flushes stay inline because AIR-H
   ;; does not inline unique-typed callees).
@@ -368,10 +371,10 @@
                           ((o1 !strbuf)
                            (if (fx= tt 0)
                              (strbuf-push-u16! (strbuf-push-u32! out lv0) lv1)
-                             (let ((b1 (if (fx<= tt 24) 134 135)) (b2 (if (fx<= tt 24) (fx+ 167 tt) (fx+ 103 tt))))
+                             (let ((t16 (if (fx<= tt 24) (fxor 134 (fxshl (fx+ 167 tt) 8)) (fxor 135 (fxshl (fx+ 103 tt) 8)))))
                                (strbuf-push-u16!
                                  (strbuf-push-u56! out (fxor lv0 (fxor (fxshl lv1 32) 63331869759897600)))
-                                 (fxor b1 (fxshl b2 8)))))))
+                                 t16)))))
                      (cond
                        ((and (u/w3? h3) (hangul-w3? h3))
                         (let* ((si2 (fx- (cp-w3 h3) 44032)) (q2 (fxshr (fx* si2 9363) 18))
@@ -382,10 +385,10 @@
                               (nfd-scan s n (fx+ i 6) (fx+ i 6) -1 nlen2
                                 (if (fx= tt2 0)
                                   (strbuf-push-u16! (strbuf-push-u32! o1 lv02) lv12)
-                                  (let ((b12 (if (fx<= tt2 24) 134 135)) (b22 (if (fx<= tt2 24) (fx+ 167 tt2) (fx+ 103 tt2))))
+                                  (let ((t162 (if (fx<= tt2 24) (fxor 134 (fxshl (fx+ 167 tt2) 8)) (fxor 135 (fxshl (fx+ 103 tt2) 8)))))
                                     (strbuf-push-u16!
                                       (strbuf-push-u56! o1 (fxor lv02 (fxor (fxshl lv12 32) 63331869759897600)))
-                                      (fxor b12 (fxshl b22 8))))))))))
+                                      t162))))))))
                        ((fx= (fxand h3 128) 0)
                         (if (fx> (fx+ nlen1 1) (u/max-bytes))
                           (res/Err (u/limit-error))
@@ -423,7 +426,11 @@
                      (if (fx> nlen (u/max-bytes))
                        (res/Err (u/limit-error))
                        (nfd-scan s n k k -1 nlen (emit-hangul-nfd (u/flush-prefix s n j copied 2 out) q tt))))
-                   (let ((v (if (fx< cp 192) 0 (nd/nfd-fast cp))))
+                   (let* ((lu (if (and (fx>= cp 192) (fx< cp 256))
+                                (bytes-u16-at (nfd-l1-tbl) (fxshl (fxand cp 63) 1))
+                                35))
+                          (lb (fxand lu 255))
+                          (v (cond ((not (fx= lb 35)) 3) ((fx< cp 256) 0) (t (nd/nfd-fast cp)))))
                      (if (and (fx> v 0)
                               (or (fx>= k n)
                                   (fx< (byte s k) 128)
@@ -433,20 +440,22 @@
                                              (and (u/w3? wk) (or (nd/nfd-clean-w3 wk) (hangul-w3? wk))))))
                                   (nfd-safe-slow? s n k)))
                        (let* ((sz (fxand v 31))
-                              (off (fxshr v 5))
                               (nlen (fx+ (fx+ olen (fx- j copied)) sz)))
                          (if (fx> nlen (u/max-bytes))
                            (res/Err (u/limit-error))
-                           (let* (((o1 !strbuf) (norm-flush-gap out s n j copied 2))
-                                  (n8 (nd/nfd-utf8)))
-                             (nfd-scan s n k k k nlen
-                               (cond
-                                 ((fx= sz 3) (strbuf-push-byte! (strbuf-push-u16! o1 (bytes-u16-at n8 off)) (byte n8 (fx+ off 2))))
-                                 ((fx= sz 4) (strbuf-push-u32! o1 (bytes-u32-at n8 off)))
-                                 ((fx= sz 5) (strbuf-push-byte! (strbuf-push-u32! o1 (bytes-u32-at n8 off)) (byte n8 (fx+ off 4))))
-                                 ((fx= sz 6) (strbuf-push-u16! (strbuf-push-u32! o1 (bytes-u32-at n8 off)) (bytes-u16-at n8 (fx+ off 4))))
-                                 ((fx= sz 7) (strbuf-push-u56! o1 (bytes-u56-at n8 off)))
-                                 (t (strbuf-push-slice! o1 n8 off (fx+ off sz))))))))
+                           (let (((o1 !strbuf) (norm-flush-gap out s n j copied 2)))
+                             (if (not (fx= lb 35))
+                               (nfd-scan s n k k k nlen
+                                 (strbuf-push-byte! (strbuf-push-u16! o1 (fxor lb 52224)) (fx+ (fxshr lu 8) 93)))
+                               (let ((off (fxshr v 5)) (n8 (nd/nfd-utf8)))
+                                 (nfd-scan s n k k k nlen
+                                   (cond
+                                     ((fx= sz 3) (strbuf-push-byte! (strbuf-push-u16! o1 (bytes-u16-at n8 off)) (byte n8 (fx+ off 2))))
+                                     ((fx= sz 4) (strbuf-push-u32! o1 (bytes-u32-at n8 off)))
+                                     ((fx= sz 5) (strbuf-push-byte! (strbuf-push-u32! o1 (bytes-u32-at n8 off)) (byte n8 (fx+ off 4))))
+                                     ((fx= sz 6) (strbuf-push-u16! (strbuf-push-u32! o1 (bytes-u32-at n8 off)) (bytes-u16-at n8 (fx+ off 4))))
+                                     ((fx= sz 7) (strbuf-push-u56! o1 (bytes-u56-at n8 off)))
+                                     (t (strbuf-push-slice! o1 n8 off (fx+ off sz))))))))))
                        (let* ((s0 (if (fx= j i) seg (seg-before s copied j)))
                               (l0 (if (fx= j i) 0 (ccc-at s (u/prev-start s j)))))
                          (bind ((end i64) (s1 i64) (st i64)) (scan-seg s n 1 j s0 nil l0)
@@ -475,6 +484,27 @@
         ((fx= k 206966894640) -1)
         (t (comp-probe-local want (fxand (fx+ h 1) 2047))))))
 
+  ;; Inline slot-0 composition probe for U+0300..U+037F marks (cp2 < 1024 -> cp2>>10 == 0), calling comp-probe-local only on collision.
+  (defmacro comp-utf8-0300 (a b)
+    `(let* ((a# ,a) (b# ,b)
+            (want# (fx+ 206966894640
+                        (fxor (fxor (fxand a# 63) (fxshl (fxand (fxshr a# 6) 63) 8))
+                              (fxor (fxshl (fxor (fxshr a# 12) (fxshl (fxand b# 15) 2)) 16)
+                                    (fxshl (fxshr b# 4) 24)))))
+            (h# (fxand (fxshr (fx* (fxor (fxshl a# 14) b#) 1580702487) 20) 2047))
+            (off# (fxshl h# 3))
+            (tbl# (nd/comp-tbl))
+            (w# (bytes-u56-at tbl# off#))
+            (k# (fxand w# 1099511627775)))
+       (cond
+         ((fx= k# want#)
+          (let ((u16# (fxshr w# 40)))
+            (if (fx< (fxand u16# 255) 224)
+              (fxor (fxshl u16# 2) 2)
+              (fxor (fxshl (fxor u16# (fxshl (byte tbl# (fx+ off# 7)) 16)) 2) 3))))
+         ((fx= k# 206966894640) -1)
+         (t (comp-probe-local want# (fxand (fx+ h# 1) 2047))))))
+
   ;; Slot-0 primary composition probe on constant (nd/comp-tbl), calling comp-probe-local only on collision.
   (def- comp-utf8-fast ((a i64) (b i64)) -> i64
     (let* ((want (fx+ 206966894640
@@ -483,14 +513,15 @@
                                   (fxor (fxshl (fxand (fxshr b 4) 63) 24) (fxshl (fxshr b 10) 32))))))
            (h (fxand (fxshr (fx* (fxor (fxshl a 14) b) 1580702487) 20) 2047))
            (off (fxshl h 3))
-           (w (bytes-u56-at (nd/comp-tbl) off))
+           (tbl (nd/comp-tbl))
+           (w (bytes-u56-at tbl off))
            (k (fxand w 1099511627775)))
       (cond
         ((fx= k want)
          (let ((u16 (fxshr w 40)))
            (if (fx< (fxand u16 255) 224)
              (fxor (fxshl u16 2) 2)
-             (fxor (fxshl (fxor u16 (fxshl (byte (nd/comp-tbl) (fx+ off 7)) 16)) 2) 3))))
+             (fxor (fxshl (fxor u16 (fxshl (byte tbl (fx+ off 7)) 16)) 2) 3))))
         ((fx= k 206966894640) -1)
         (t (comp-probe-local want (fxand (fx+ h 1) 2047))))))
 
@@ -634,7 +665,7 @@
          (if (and (fx< cp3 880)
                   (let ((r2 (byte (nd/ccc-0300) (fx- cp2 768))) (r3 (byte (nd/ccc-0300) (fx- cp3 768))))
                     (and (fx> r3 35) (fx>= r3 r2))))
-           (let ((pk2 (comp-utf8-fast (unpack-comp-cp pk) cp3)))
+           (let ((pk2 (comp-utf8-0300 (unpack-comp-cp pk) cp3)))
              (if (fx>= pk2 0) (values 2 p0 (fx+ j 4) pk2) (values 4 p0 0 0)))
            (values 4 p0 0 0))))
       ((nfc-boundary? s n (fx+ j 2)) (values 2 p0 (fx+ j 2) pk))
@@ -727,7 +758,7 @@
                             (nfc-try-pair s n i j copied)
                             (let* ((cp1 (fxshr p1 2))
                                    (p0 (fx- j (fxand p1 3)))
-                                   (pk (if (fx>= cp1 16384) -1 (comp-utf8-fast cp1 cp2))))
+                                   (pk (if (fx>= cp1 16384) -1 (comp-utf8-0300 cp1 cp2))))
                               (if (fx< pk 0)
                                 (if (and (nfd-yes? cp2) (nfc-boundary? s n (fx+ j 2)))
                                   (values 3 (fx+ j 2) 0 0)
