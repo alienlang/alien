@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean. Specification: §12.
 
 (module browser.web_v17
-  (export CSS-MATH-NONE CssMathVal cssmathval-ok cssmathval-q16 cssmathval-dim v17-eval-css-math v17-eval-css-len-px ObjFitRect objfitrect-ok objfitrect-sx objfitrect-sy objfitrect-sw objfitrect-sh objfitrect-dx objfitrect-dy objfitrect-dw objfitrect-dh v17-parse-object-fit v17-object-fit-rect v17-parse-aspect-ratio v17-aspect-ratio-dim ViewportDesc make-viewportdesc viewportdesc-ok viewportdesc-w-css viewportdesc-h-css viewportdesc-eff-dpr-q4 viewportdesc-backing-w viewportdesc-backing-h v17-viewport-desc v17-dev-px-in-viewport? ChromeGuardRes chromeguardres-ok chromeguardres-y0 chromeguardres-y1 chromeguardres-z chromeguardres-input-ok v17-clamp-zindex v17-chrome-guard InputEditRes make-inputeditres inputeditres-ok inputeditres-text inputeditres-cursor inputeditres-copy-ok v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit? v17-find-admit? v17-find-step-idx v17-live-fx-budget-ok? v17-gif-meta-ok? v17-css-string-end v17-delims-ok? v17-parens-ok? v17-var-candidate? v17-has-var? v17-valid-var-name? v17-css-wide-kw v17-var-need-sep? v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw v17-elem-var-budget v17-css-compute-vars-b v17-css-var-cycles v17-parse-css-int v17-isqrt v17-cp-raw v17-cp-next v17-utf8-len v17-tabs-out v17-skip-ws v17-trim-r v17-trim v17-trim-sub v17-is-at? v17-digits v17-vi v17-nz-dig?)
+  (export CSS-MATH-NONE CssMathVal cssmathval-ok cssmathval-q16 cssmathval-dim v17-eval-css-math v17-eval-css-len-px ObjFitRect objfitrect-ok objfitrect-sx objfitrect-sy objfitrect-sw objfitrect-sh objfitrect-dx objfitrect-dy objfitrect-dw objfitrect-dh v17-parse-object-fit v17-object-fit-rect v17-parse-aspect-ratio v17-aspect-ratio-dim ViewportDesc make-viewportdesc viewportdesc-ok viewportdesc-w-css viewportdesc-h-css viewportdesc-eff-dpr-q4 viewportdesc-backing-w viewportdesc-backing-h v17-viewport-desc v17-dev-px-in-viewport? ChromeGuardRes chromeguardres-ok chromeguardres-y0 chromeguardres-y1 chromeguardres-z chromeguardres-input-ok v17-clamp-zindex v17-chrome-guard InputEditRes make-inputeditres inputeditres-ok inputeditres-text inputeditres-cursor inputeditres-copy-ok v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit? v17-find-admit? v17-find-step-idx v17-live-fx-budget-ok? v17-gif-meta-ok? v17-css-string-end v17-delims-ok? v17-parens-ok? v17-var-candidate? v17-has-var? v17-valid-var-name? v17-css-wide-kw v17-quote? v17-wide-kw-flag v17-var-at? v17-push-sep! v17-var-need-sep? v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw v17-elem-var-budget v17-css-compute-vars-b v17-css-var-cycles v17-parse-css-int v17-isqrt v17-cp-raw v17-cp-next v17-utf8-len v17-tabs-out v17-skip-ws v17-trim-r v17-trim v17-trim-sub v17-is-at? v17-digits v17-vi v17-nz-dig?)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import common_util :as _cu)
@@ -132,14 +132,15 @@
         ((v17-is-at? s i n 41)
          (if (or (fx= opk 6) (fx= opk 7)) -1 (pk-pe (pe-q16 acc) (pe-dim acc) (pe-ops acc) (fx+ i 1))))
         ((and (v17-is-at? s i n 44) (not (fx= opk 8)))
-         (let ((rhs (eval-bin s (fx+ i 1) n (fx+ depth 1) (pe-ops acc) ctx t)))
+         (let* ((d1 (fx+ depth 1))
+                (rhs (eval-bin s (fx+ i 1) n d1 (pe-ops acc) ctx t)))
            (cond
              ((fx< rhs 0) -1)
              ((fx= opk 6) (eval-minmax-args s (pe-pos rhs) n 7 rhs acc depth ctx))
              ((fx= opk 7)
-              (let ((mn (checked-math-op n (fx+ depth 1) (pe-ops rhs) 4 acc rhs (pe-pos rhs))))
+              (let ((mn (checked-math-op n d1 (pe-ops rhs) 4 acc rhs (pe-pos rhs))))
                 (if (fx< mn 0) -1
-                  (let ((mx (checked-math-op n (fx+ depth 1) (pe-ops mn) 5 lo mn (pe-pos rhs))))
+                  (let ((mx (checked-math-op n d1 (pe-ops mn) 5 lo mn (pe-pos rhs))))
                     (eval-minmax-args s (pe-pos mx) n 8 mx 0 depth ctx)))))
              (t
               (let ((comb (checked-math-op n depth (pe-ops rhs) opk acc rhs (pe-pos rhs))))
@@ -421,6 +422,8 @@
   (def v17-trim-sub ((s str) (a i64) (b i64)) -> str
     (let* ((a1 (v17-skip-ws s a b)) (b1 (v17-trim-r s b a1)))
       (if (fx>= a1 b1) "" (sub s a1 b1))))
+  ;; True for a CSS string quote byte (`"` or `'`).
+  (def v17-quote? ((b i64)) -> bool (or (fx= b 34) (fx= b 39)))
   ;; Index of quote q closing a CSS string starting at i (with opening quote at i - 1), or newline/end.
   (def v17-css-string-end ((s str) (i i64) (n i64) (q i64)) -> i64
     (if (fx>= i n) n
@@ -433,7 +436,7 @@
   (def- skip-css-str ((s str) (i i64) (n i64) (q i64)) -> i64
     (let ((e (v17-css-string-end s i n q))) (if (v17-is-at? s e n q) (fx+ e 1) e)))
   ;; True when an unprefixed ASCII case-insensitive `var(` call starts at s[i].
-  (def- v17-var-at? ((s str) (i i64) (n i64)) -> bool
+  (def v17-var-at? ((s str) (i i64) (n i64)) -> bool
     (and (fx<= (fx+ i 4) n) (fx= (lim/lim-b-at s (fx+ i 3)) 40) (_cu/ci-match? s i "var" 0 3)
          (or (fx= i 0) (let ((pb (lim/lim-b-at s (fx- i 1)))) (and (not (_cu/ident-byte? pb)) (not (fx= pb 35)) (not (fx= pb 64)))))))
   ;; Single-pass O(n) delimiter validator on `s[i..b)`: `strict?=t` enforces `<declaration-value>`; `strict?=nil` checks balanced `()[]{}` & strings.
@@ -448,7 +451,7 @@
           ((and (fx= c 92) (fx< (fx+ i 1) b))
            (let ((c1 (byte s (fx+ i 1))))
              (scan-delims-ok? s (fx+ i (if (or (fx= c1 10) (fx= c1 12) (fx= c1 13)) 1 2)) b strict? stk)))
-          ((or (fx= c 34) (fx= c 39))
+          ((v17-quote? c)
            (let ((e (v17-css-string-end s (fx+ i 1) b c)))
              (if (and (fx< e b) (not (fx= (byte s e) c))) nil (scan-delims-ok? s (if (fx< e b) (fx+ e 1) b) b strict? stk))))
           ((and (fx= c 60) (fx<= (fx+ i 4) b) (string-eq-at s i "<!--")) (scan-delims-ok? s (fx+ i 4) b strict? stk))
@@ -481,14 +484,14 @@
         (let ((j (if (and (fx< (find-in s i p 34) 0) (fx< (find-in s i p 39) 0)) p (past-strs s i p n))))
           (cond ((fx> j p) (v17-find-var-call s j n)) ((and (fx>= (fx- p 3) i) (v17-var-at? s (fx- p 3) n)) (fx- p 3)) (t (v17-find-var-call s (fx+ p 1) n)))))))
   ;; Step over whole CSS strings from `i`: `p` when `s[p]` is outside every string, else the end of the string holding it.
-  (def- past-strs ((s str) (i i64) (p i64) (n i64)) -> i64 (if (fx>= i p) i (let ((b (lim/lim-b-at s i))) (past-strs s (if (or (fx= b 34) (fx= b 39)) (skip-css-str s (fx+ i 1) n b) (fx+ i 1)) p n))))
+  (def- past-strs ((s str) (i i64) (p i64) (n i64)) -> i64 (if (fx>= i p) i (let ((b (lim/lim-b-at s i))) (past-strs s (if (v17-quote? b) (skip-css-str s (fx+ i 1) n b) (fx+ i 1)) p n))))
   ;; True when s contains at least one unquoted, unprefixed `var(` call.
   (def v17-has-var? ((s str)) -> bool (and (fx>= (len s) 5) (v17-var-candidate? s 0) (fx>= (v17-find-var-call s 0 (len s)) 0)))
   ;; Index of the `)` matching a `var(` opened before i, respecting nested parens and quoted strings, or -1.
   (def- v17-match-var-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
     (if (fx>= i n) -1
       (let ((b (lim/lim-b-at s i)))
-        (cond ((or (fx= b 34) (fx= b 39)) (v17-match-var-rparen s (skip-css-str s (fx+ i 1) n b) n d))
+        (cond ((v17-quote? b) (v17-match-var-rparen s (skip-css-str s (fx+ i 1) n b) n d))
               ((fx= b 40) (v17-match-var-rparen s (fx+ i 1) n (fx+ d 1)))
               ((fx= b 41) (if (fx= d 0) i (v17-match-var-rparen s (fx+ i 1) n (fx- d 1))))
               (t (v17-match-var-rparen s (fx+ i 1) n d))))))
@@ -496,14 +499,13 @@
   (def- v17-ident-tail? ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) t) ((let ((b (lim/lim-b-at s i))) (or (_cu/ident-byte? b) (fx>= b 128))) (v17-ident-tail? s (fx+ i 1) n)) (t nil)))
   ;; True when s is a valid unescaped CSS custom property identifier (`--` followed by >= 1 CSS ident byte).
   (def v17-valid-var-name? ((s str)) -> bool (let ((n (len s))) (and (fx>= n 3) (fx= (lim/lim-b-at s 0) 45) (fx= (lim/lim-b-at s 1) 45) (v17-ident-tail? s 2 n))))
-  ;; Classify CSS-wide keywords on custom properties: 1 = initial, 2 = inherit/unset/revert/revert-layer, 0 = other.
-  (def v17-css-wide-kw ((s str)) -> i64
+  ;; Declaration flag bits of a CSS-wide keyword (`initial` 4, `inherit` 8, `unset` 12, `revert-layer` 32, `revert` 64), or 0.
+  (def v17-wide-kw-flag ((s str)) -> i64
     (let ((n (len s)))
-      (if (or (fx< n 5) (fx> n 12) (fx< (bytes-find-byte "iurIUR" 0 (lim/lim-b-at s 0)) 0)) 0
-        (let ((lo (bytes-ascii-downcase s)))
-          (cond ((lim/lim-se? lo "initial") 1)
-                ((lim/tbl-has? ";inherit;unset;revert;revert-layer;" lo) 2)
-                (t 0))))))
+      (if (or (fx< n 5) (fx> n 12) (let ((b (fxor (byte s 0) 32))) (not (or (fx= b 105) (fx= b 117) (fx= b 114))))) 0
+        (_cu/imax 0 (lim/tbl-u8 ";initial=04;inherit=08;unset=12;revert-layer=32;revert=64;" (bytes-ascii-downcase s))))))
+  ;; Classify CSS-wide keywords on custom properties: 1 = initial, 2 = inherit/unset/revert/revert-layer, 0 = other.
+  (def v17-css-wide-kw ((s str)) -> i64 (let ((f (v17-wide-kw-flag s))) (cond ((fx= f 0) 0) ((fx= f 4) 1) (t 2))))
   ;; First byte `ch` inside s[a, b), or -1 (bounded SIMD scan stopping at b).
   (def- find-in ((s str) (a i64) (b i64) (ch i64)) -> i64 (if (fx>= a b) -1 (bytes-find-byte-in s a b ch)))
   ;; Look up dependency target id of trimmed `s[a, b)` in `id-of`, or `-1` when absent.
@@ -520,7 +522,7 @@
       (t
        (let* ((b (lim/lim-b-at s i)) (top (lim/lim-hd stk)) (ns (fx- (fxand top 1073741823) 1)) (nest (fxshr top 30)) (rest (lim/lim-tl stk)))
          (cond
-           ((or (fx= b 34) (fx= b 39)) (extract-edges-go s (skip-css-str s (fx+ i 1) n b) n id-of stk acc top-acc))
+           ((v17-quote? b) (extract-edges-go s (skip-css-str s (fx+ i 1) n b) n id-of stk acc top-acc))
            ((and (fx< ns 0) (or (fx= b 118) (fx= b 86)) (v17-var-at? s i n))
             (extract-edges-go s (fx+ i 4) n id-of (cons (fx+ i 5) stk) acc top-acc))
            ((or (and (fx>= ns 0) (fx= b 44)) (and (fx= b 41) (fx= nest 0)))
@@ -554,7 +556,7 @@
           (t (and (or (_cu/ident-byte? p) (fx= p 46) (fx= p 35) (fx= p 37) (fx>= p 128))
                   (or (_cu/ident-byte? q) (fx= q 37) (fx= q 46) (fx>= q 128))))))
   ;; Push `s[a..b)` onto `sb`, inserting a non-whitespace `0x1F` token boundary first when `pb >= 0` would paste with `s[a]`.
-  (def- push-sep-v! ((sb !strbuf) (pb i64) (s str) (a i64) (b i64)) -> !strbuf
+  (def v17-push-sep! ((sb !strbuf) (pb i64) (s str) (a i64) (b i64)) -> !strbuf
     (if (fx>= a b) sb (let (((s1 !strbuf) (if (and (fx>= pb 0) (v17-var-need-sep? pb (lim/lim-b-at s a))) (strbuf-push-byte! sb 31) sb))) (strbuf-push-slice! s1 s a b))))
   ;; Scan and substitute all `var()` calls in s[i, n) against already-computed vars, enforcing `rem` (total) and `lim` (single-output <= min(rem,16384)) and CSS Syntax 3 `0x1F` token boundaries (`prev-b`).
   (def- resolve-scan-c ((s str) (i i64) (n i64) (vp i64) (vars (map str str)) (depth i64)
@@ -565,7 +567,7 @@
         ((fx<= bud 0) (values "" 0))
         ((fx< rp 0)
          (if (fx> (fx+ (strbuf-len sb) (fx- n i)) lim) (values "" 0)
-           (let ((out (strbuf-to-str (push-sep-v! sb prev-b s i n))))
+           (let ((out (strbuf-to-str (v17-push-sep! sb prev-b s i n))))
              (if (fx> (len out) lim) (values "" 0) (values out (fxor (fxshl (_cu/imax 0 (fx- rem (len out))) 9) bud))))))
         (t
          (let* ((sl (fx- vp i)) (room (fx- lim (fx+ (strbuf-len sb) sl))))
@@ -573,7 +575,7 @@
              (bind (sub-s rb) (resolve-one-c s (fx+ vp 4) rp vars depth bud room)
                (if (fx<= rb 0) (values sub-s rb)
                  (let* ((sn (len sub-s)) (lb (if (fx> sl 0) (lim/lim-b-at s (fx- vp 1)) prev-b))
-                        ((s1 !strbuf) (push-sep-v! (push-sep-v! sb prev-b s i vp) lb sub-s 0 sn)))
+                        ((s1 !strbuf) (v17-push-sep! (v17-push-sep! sb prev-b s i vp) lb sub-s 0 sn)))
                    (if (fx> (strbuf-len s1) lim) (values "" 0)
                      (let ((ni (fx+ rp 1)))
                        (resolve-scan-c s ni n (v17-find-var-call s ni n) vars depth s1 (fxand rb 511) rem

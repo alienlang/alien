@@ -426,14 +426,11 @@
             (let ((s1 (bside-set v st d k fsp))) (if (null s1) st s1)))))))
   ;; Return the first top-level token of trimmed string `s` (O(1) bounded to 1 token).
   (def- first-word ((v str)) -> str (let ((ws (css/css-value-tokens-cap v 1))) (if (null ws) "0" (lim/lim-hd ws))))
-  ;; True when `s` contains any `|`-delimited substring in `ks[i..n)` (zero list cons codegen).
-  (def- has-any-sub-s? ((s str) (i i64)) -> bool (if (fx>= i 27) nil (let* ((p (bytes-find-byte "mono|courier|consolas|menlo" i 124)) (e (if (fx< p 0) 27 p)))
-        (if (has-sub? s (sub "mono|courier|consolas|menlo" i e)) t (has-any-sub-s? s (fx+ e 1))))))
   ;; Apply a font-related declaration (`fk`: 1=font-size, 2=font-weight, 3=font-family, 4=line-height).
   (def- apply-font-vp ((st Sty) (fk i64) (v str) (parent-fs i64) (vw i64) (vh i64)) -> Sty (let ((fs (sty-fs st)) (rfs (sty-rfs st)))
       (cond ((fx= fk 1) (let ((sz (w14/v14-font-size-of v parent-fs rfs vw vh t))) (if (fx> sz 0) (sp st "fs" sz) st)))
             ((fx= fk 2) (sp-bit st 1 (if (or (lim/tbl-has? ";600;bolder;800;bold;900;700;" v) (fx>= (lim/lim-fxd (css/css-milli v) 1000) 600)) 1 0)))
-            ((fx= fk 3) (sp-bit st 2 (if (has-any-sub-s? v 0) 1 0)))
+            ((fx= fk 3) (sp-bit st 2 (if (w14/v14-mono-kw? v) 1 0)))
             (t (let ((lh (w14/v14-font-lh-of v fs rfs vw vh))) (if (fx> lh 0) (sp st "lh" lh) st))))))
   ;; Apply phase-2 `font` shorthand (bold/mono/line-height) without overwriting phase-1 `fs`; IACVT `var()` resets to inherited `par` values.
   (def- apply-font-sh ((st Sty) (par (? Sty)) (v0 str) (hv? bool) (vw i64) (vh i64)) -> Sty
@@ -600,10 +597,8 @@
   ;; `s` step of `align-kw`, kept out of line for code size.
   (def- align-kw-s ((p31 i64) (s0 str)) -> str
     (if (and (fx> p31 0) (lim/lim-se? (sub s0 (fx+ p31 1) (len s0)) "baseline") (lim/tbl-has? ";first;last;" (sub s0 0 p31))) "baseline" s0))
-  ;; True when a CSS token ends in a digit or `.` (a unitless number such as a flex grow/shrink factor).
-  (def- num? ((tk str)) -> bool (let ((c (lim/lim-b-at tk (fx- (len tk) 1)))) (or (fx= c 46) (and (fx>= c 48) (fx<= c 57)))))
   ;; Parse non-negative flex number token `t` as milli, or `-1`.
-  (def- flex-m ((tk str)) -> i64 (if (and (fx> (len tk) 0) (num? tk)) (css/css-milli tk) -1))
+  (def- flex-m ((tk str)) -> i64 (if (css/css-num-tok? tk) (css/css-milli tk) -1))
   ;; `flex: none | initial | auto | G [S] [B] | B [G [S]]` into grow/fsh (milli) and fb/fbp basis (CSS Flexbox §7.1.1); rejects invalid values.
   (def- flex-short ((ws (list str)) (st Sty) (fs i64) (vw i64)) -> Sty
     (if (or (null ws) (fx> (len ws) 3)) st
@@ -710,7 +705,7 @@
                       (val (case dk ((1) (css/css-color-ext-rgba v)) ((2) (clip-hid (fs-rfs st) v vw vh)) ((3) (if (or (has-sub? v "inset(50%") (has-sub? v "inset(100%")) 1 0))
                              ((4 5) (tab-i "|4border-box=1|4content-box=0|5static=0|5sticky=1|5fixed=2|5absolute=3|5relative=4|" (cat (bytes-byte (fx+ 48 dk)) v) -1))
                              ((6) (cond ((fx< c6 3) c6) ((eq (rtl? st) (fx= c6 3)) 2) (t 0)))
-                             ((7) (if (lim/lim-se? (bytes-ascii-downcase (css/css-trim v)) "ellipsis") 1 0)) ((8) (if (has-sub? v "none") 0 -1)) ((9) (if (not (lim/tbl-has? ";break-word;break-all;anywhere;" (css/css-fast-lo (css/css-trim v)))) 0 1)) (else (ovf-code (first-word v))))))
+                             ((7) (if (lim/lim-se? "ellipsis" v) 1 0)) ((8) (if (has-sub? v "none") 0 -1)) ((9) (if (lim/tbl-has? ";break-word;break-all;anywhere;" v) 1 0)) (else (ovf-code (first-word v))))))
                  (if (fx< val 0) (if (fx= dk 8) (set-opt-var "inside" st (if (has-sub? v "inside") v "")) st) (let ((s1 (sp st (tab-k "fg   vhid vhcp bbox pos  aligntovf list wbrk ovfx ovfy " (fx- dk 1) 5) val))) (if (fx= dk 6) (sp s1 "taset" (if (fx= c6 3) 0 1)) s1)))))
               ((fx<= dk 15) (apply-font-vp st (fx- dk 11) v fs vw vh))
               ((fx<= dk 17) (set-inset-side st p v (fs-rfs st) (if (fx= dk 16) (cb-h st vh) (cb-w st vw)) vw vh))
@@ -752,11 +747,10 @@
   ;; Record `!important` lock flag on dimension properties so post-cascade overrides never clobber `!important`.
   (def- sp-ones-s ((st Sty) (ks str) (i i64) (n i64)) -> Sty (if (fx>= i n) st (let* ((p (bytes-find-byte ks i 124)) (e (if (fx< p 0) n p))) (sp-ones-s (sp st (cat "imp:" (sub ks i e)) 1) ks (fx+ e 1) n))))
   (def- mark-imp-dim ((p str) (st Sty)) -> Sty
-    (if (not t) st
-      (let ((ks (lim/tbl-str ";padding=p|pt|pr|pb|pl;gap=cgap|rgap;grid-gap=cgap|rgap;inset=top;width=w;max-width=maxw;height=h;min-height=minh;top=top;column-gap=cgap;row-gap=rgap;color=fg;background=bg;background-color=bg;border-color=bc;" p)))
+    (let ((ks (lim/tbl-str ";padding=p|pt|pr|pb|pl;gap=cgap|rgap;grid-gap=cgap|rgap;inset=top;width=w;max-width=maxw;height=h;min-height=minh;top=top;column-gap=cgap;row-gap=rgap;color=fg;background=bg;background-color=bg;border-color=bc;" p)))
         (cond ((fx> (len ks) 0) (sp-ones-s st ks 0 (len ks)))
               ((pfx? "padding-" p) (let ((d (box-side-d (sub p 7 (len p))))) (if (fx< d 0) st (sp st (cat "imp:p" (sub "trbl" d (fx+ d 1))) 1))))
-              (t st)))))
+              (t st))))
   ;; Phase 1b: resolve `font-size`, `font` shorthand size, and `all` CSS-wide keywords against real parent `parent-fs`, `rfs`, `attrs`, `(vw, vh)`, and `sm`.
   (def- apply-decls-p1 ((st Sty) (attrs (map str str)) (ds (list css/CssDecl)) (parent-fs i64) (rfs i64) (is-root? bool) (vw i64) (vh i64) (cap i64) (sm StyleMemo)) -> (values Sty StyleMemo)
     (if (null ds) (values st sm)
@@ -766,7 +760,7 @@
                  (rv0 (if hv0? (css/css-res-dvar (sty-vars st) dv cap) dv)))
             (bind (rv sm1) (if (fx= pk1 3) (values rv0 sm) (eval-attr-b rv0 fl hv0? attrs parent-fs vw vh sm))
               (let* ((lo (css/css-fast-lo (trim rv))) (hv? (or hv0? (fx> (fxand fl 256) 0)))
-                     (kw (if hv? (tab-i "|initial=1|inherit=2|unset=3|" lo 0) (fxand (fxshr fl 2) 3)))
+                     (kw (fxand (fxshr (if hv? (w17/v17-wide-kw-flag lo) fl) 2) 3))
                      (sz0 (cond ((fx= kw 1) 16) ((fx> kw 1) parent-fs) ((fx= pk1 3) -1)
                                 ((fx= pk1 1) (if (fx> (len rv) 512) -1 (w14/v14-font-size-of lo parent-fs rfs vw vh t)))
                                 (t (lim/lim-ka (lim/lim-ka (w14/v14-parse-font-sh rv parent-fs 0 rfs vw vh))))))
@@ -848,15 +842,17 @@
             (if (and (fx= (len rv0) 1) (fx= (lim/lim-b-at rv0 0) 0)) nil (dc-build-deps (lim/lim-tl refs) vs (cons (cons rf rv0) acc))))))))
   ;; Resolve `var()` declaration `dv` against immutable pre-resolved `vs` under `ccap = min(cap, 16384)`.
   (def- res-dvar-m ((dv str) (vs (map str str)) (cap i64) (sm StyleMemo)) -> (values str StyleMemo)
-    (let* ((ccap (if (fx< cap 16384) cap 16384))
+    (let* ((svm (stylememo-svm sm))
+           (ccap (if (fx< cap 16384) cap 16384))
            (same? (and (eq (stylememo-dvs sm) vs) (fx= (stylememo-dcap sm) ccap)))
-           (m0 (if same? (stylememo-dm0 sm) (map))) (e (let ((v (get (stylememo-svm sm) dv))) (if (null v) (make-dcent 0 nil "") v))))
+           (m0 (if same? (stylememo-dm0 sm) (map)))
+           (e (let ((v (get svm dv))) (if (null v) (make-dcent 0 nil "") v))))
       (cond ((and same? (hs m0 dv)) (values (gs m0 dv) sm))
             ((and (fx= (dcent-cap e) ccap) (not (null (dcent-deps e))) (dc-deps-ok? (dcent-deps e) vs)) (values (dcent-rv e) sm))
             (t (let ((rv (css/css-res-dvar vs dv cap)))
                  (if (fx< (len rv) 64) (values rv sm)
                    (let* ((refs (w14/v14-var-refs dv)) (deps (if (null refs) nil (dc-build-deps refs vs nil))))
-                     (values rv (make-stylememo (stylememo-zc sm) vs ccap (if (fx< (len m0) 64) (ps m0 dv rv) m0) (if (null deps) (stylememo-svm sm) (ps-dc (if (fx>= (len (stylememo-svm sm)) 128) (map) (stylememo-svm sm)) dv (make-dcent ccap deps rv))) (stylememo-cmb sm) (stylememo-cmm sm))))))))))
+                     (values rv (make-stylememo (stylememo-zc sm) vs ccap (if (fx< (len m0) 64) (ps m0 dv rv) m0) (if (null deps) svm (ps-dc (if (fx>= (len svm) 128) (map) svm) dv (make-dcent ccap deps rv))) (stylememo-cmb sm) (stylememo-cmm sm))))))))))
   ;; Apply encoded cached `bg` (`bk=7`: `"col|grad"` or `""`; `bk=9`: `" "` clear, `grad`, or `""`) result to `st`.
   (def- apply-bgc-str ((enc str) (st Sty) (bk i64)) -> Sty (cond ((fx= (len enc) 0) st) ((fx= bk 9) (apply-bg-res 0 st (if (lim/lim-se? " " enc) "" enc) 9))
           (t (let ((p (bytes-find-byte enc 0 124))) (if (fx< p 0) st (apply-bg-res (lim/lim-kd (w17/v17-parse-css-int (sub enc 0 p))) st (sub-from enc (fx+ p 1)) 7))))))
@@ -909,14 +905,11 @@
                      ((and (fx>= in 3) (fx= (lim/lim-b-at it 0) 60) (fx= (lim/lim-b-at it (fx- in 1)) 62)) (lim/tbl-u8 tb (sub it 1 (fx- in 1))))
                      (t -1))))
             ((fx= (lim/tbl-u8 tb t0) 0) 0) (t -1))))
-  ;; Push `s[a..b)` onto `sb`, inserting a non-whitespace `0x1F` token boundary first when `pb >= 0` would paste with `s[a]`.
-  (def- push-sep! ((sb !strbuf) (pb i64) (s str) (a i64) (b i64)) -> !strbuf
-    (if (fx>= a b) sb (let (((s1 !strbuf) (if (and (fx>= pb 0) (w17/v17-var-need-sep? pb (lim/lim-b-at s a))) (strbuf-push-byte! sb 31) sb))) (strbuf-push-slice! s1 s a b))))
   ;; Substitute all CSS Values 5 `attr(...)` calls in `s[i..n)` against `attrs` under packed `bud = rem | (dep<<8) | (ab<<16)` (`ab <= 131072`) preserving CSS Syntax 3 `0x1F` token boundaries (`prev-b`).
   (def- resolve-attr-go ((s str) (i i64) (n i64) (attrs (map str str)) (fs i64) (vw i64) (vh i64) (bud i64) (sb !strbuf) (prev-b i64)) -> (values str i64)
     (let* ((dep (fxand (fxshr bud 8) 15)) (ab (fxshr bud 16)) (p (css/css-find-attr-ci s i)) (cur (strbuf-len sb)))
       (if (fx< p 0)
-        (if (fx> (fx+ cur (fx+ (fx- n i) 1)) 16384) (values "" ab) (values (strbuf-to-str (push-sep! sb prev-b s i n)) ab))
+        (if (fx> (fx+ cur (fx+ (fx- n i) 1)) 16384) (values "" ab) (values (strbuf-to-str (w17/v17-push-sep! sb prev-b s i n)) ab))
         (let* ((rem (fxand bud 255)) (rp (if (or (fx<= rem 0) (fx>= ab 131072)) -1 (css/css-find-paren s (fx+ p 5) n 1)))) (if (fx< rp 0) (values "" ab)
             (let* ((in (sub s (fx+ p 5) rp)) (ab1 (fx+ ab (fx+ 32 (fx- rp p)))) (inn (len in))
                    (cm (css/css-find-top-comma in 0 inn 0)) (hd (trim (if (fx< cm 0) in (sub in 0 cm))))
@@ -936,7 +929,7 @@
                     (let ((vn (len v)))
                       (if (or (fx= vn 0) (fx> (fx+ cur (fx+ (fx- p i) (fx+ vn 2))) 16384)) (values "" ab3)
                         (resolve-attr-go s (fx+ rp 1) n attrs fs vw vh (fxor (fx- rem 1) (fxor (fxshl dep 8) (fxshl ab3 16)))
-                          (push-sep! (push-sep! sb prev-b s i p) (if (fx> p i) (lim/lim-b-at s (fx- p 1)) prev-b) v 0 vn) (lim/lim-b-at v (fx- vn 1))))))))))))))
+                          (w17/v17-push-sep! (w17/v17-push-sep! sb prev-b s i p) (if (fx> p i) (lim/lim-b-at s (fx- p 1)) prev-b) v 0 vn) (lim/lim-b-at v (fx- vn 1))))))))))))))
   ;; Budget-gated `attr()` evaluator shared by `--*`, `font-size`, and Phase 2: gates strictly on parse-time flag `256`, checks `" __ab" >= 131072` BEFORE scanning, and charges scanned `(len rv0)` on every flagged declaration.
   (def- eval-attr-b ((rv0 str) (fl i64) (hv0? bool) (attrs (map str str)) (fs i64) (vw i64) (vh i64) (sm StyleMemo)) -> (values str StyleMemo)
     (let ((rn0 (len rv0)))
@@ -950,9 +943,7 @@
   ;; Dispatch CSS-wide keyword (`initial`/`inherit`/`unset`), IACVT `var()`/`attr()` rollback, `all`, `color`, or normal `apply-decl` out of `apply-decls-p2`.
   (def- apply-decl-kw ((st Sty) (p str) (par (? Sty)) (rv str) (fl i64) (hv? bool) (vw i64) (vh i64)) -> Sty
     (let* ((tr (if hv? (trim rv) rv))
-           (kw (cond ((and hv? (fx= (len tr) 0)) 3)
-                     (hv? (if (fx<= (len tr) 32) (tab-i "|initial=1|inherit=2|unset=3|" (css/css-fast-lo tr) 0) 0))
-                     (t (fxand (fxshr fl 2) 3)))))
+           (kw (if (and hv? (fx= (len tr) 0)) 3 (fxand (fxshr (if hv? (w17/v17-wide-kw-flag tr) fl) 2) 3))))
       (cond
         ((fx> kw 0) (if (lim/lim-se? "all" p) (apply-all st par kw) (let ((dk (css/css-prop-id p))) (apply-kw st par p dk (or (fx= kw 2) (and (fx= kw 3) (is-inh-prop? dk p)))))))
         ((lim/lim-se? "color" p)

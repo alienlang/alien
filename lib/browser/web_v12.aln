@@ -920,11 +920,9 @@
   ;; In-place decrement/record rowspan occupancy over `rsp[k..e)` (`rv >= 0` records `max(cur-1, rv)`) using compact `!i64-vec`.
   (def- rsp-step ((rsp !i64-vec) (k i64) (e i64) (rv i64)) -> !i64-vec
     (if (fx>= k e) rsp (let ((nv (ws/imax (fx- (lim/lim-iv-r rsp k) 1) rv))) (rsp-step (lim/lim-iv-s! rsp k nv) (fx+ k 1) e rv))))
-  ;; Out-of-line monomorphic lookup on `(vec (? ws/Sty))` (avoids inline pvec expansion).
-  (def- at-opt-s ((cv (vec (? ws/Sty))) (i i64)) -> (? ws/Sty) (at cv i))
   ;; Apply column/section style onto cell `st` (`src != nil`: section/row style; else `cv[ci]` clearing width bit 4 when `csn > 1`).
   (def- apply-col-at ((lr? bool) (st ws/Sty) (src (? ws/Sty)) (cv (vec (? ws/Sty))) (ci i64) (csn i64) (fr? bool) (last? bool) (bcol i64)) -> ws/Sty
-    (let ((cs0 (cond ((not (null src)) src) ((fx< ci (len cv)) (at-opt-s cv ci)) (t nil))))
+    (let ((cs0 (cond ((not (null src)) src) ((fx< ci (len cv)) (at cv ci)) (t nil))))
       (if (null cs0) st
         (let ((ef0 (if (null src) (ws/g0 " _cef" cs0) (fxor (if (fx= ci 0) 1 0) (if last? 2 0)))))
           (apply-col1 st cs0 fr? lr? bcol (if (and (null src) (fx> csn 1)) (fxand ef0 3) ef0))))))

@@ -1,0 +1,192 @@
+;;; Golden differential suite for the CSS parser, cascade, var() and attr() substitution, selectors, gradients and page layout.
+;;; Every group folds complete results over fixed and seeded inputs into one 32-bit FNV-1a digest and compares it with the
+;;; digest recorded from the implementation these modules had before their scanners and keyword tables were shared.
+;;; Browser Gate 4 runs it natively at -O2 and at -O1 with contracts; Gate 6 runs it as compact Wasm32 on a 60 KiB Node stack.
+(import result :as res)
+(import html5 :as h5)
+(import browser.limits :as lim)
+(import browser.css_core :as css)
+(import browser.web_style :as ws)
+(import browser.web_v16_sc :as w16)
+(import browser.web_v17 :as w17)
+(import browser.web_engine_core :as we)
+
+;; Fold a signed integer into a 32-bit FNV-1a digest (low and high halves).
+(def- dg ((h i64) (v i64)) -> i64
+  (let ((a (fxand (fx* (fxxor h (fxand v 4294967295)) 16777619) 4294967295)))
+    (fxand (fx* (fxxor a (fxand (fxshr v 32) 268435455)) 16777619) 4294967295)))
+;; Fold the bytes of s starting at i.
+(def- dg-bytes ((h i64) (s str) (i i64)) -> i64
+  (if (fx>= i (len s)) h (dg-bytes (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295) s (fx+ i 1))))
+(def- dg-str ((h i64) (s str)) -> i64 (dg-bytes (dg h (len s)) s 0))
+(def- dg-bool ((h i64) (b bool)) -> i64 (dg h (if b 1 0)))
+(def- dg-strs ((h i64) (xs (list str))) -> i64 (if (null xs) (dg h -7) (dg-strs (dg-str h (car xs)) (cdr xs))))
+;; Fold both maps of a style in sorted key order.
+(def- dg-smap ((h i64) (m (map str str)) (ks (list str))) -> i64
+  (if (null ks) (dg h -11) (dg-smap (dg-str (dg-str h (car ks)) (ws/gs m (car ks))) m (cdr ks))))
+(def- dg-imap ((h i64) (m (map str i64)) (ks (list str))) -> i64
+  (if (null ks) (dg h -13) (dg-imap (dg (dg-str h (car ks)) (ws/gi m (car ks) 0)) m (cdr ks))))
+
+;; Seeded generator with a well-mixed high half; `pick` draws an index from it.
+(def- nx ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+(def- pick ((st i64) (n i64)) -> i64 (fxmod (fxshr st 8) n))
+(def- from ((xs (vec str)) (st i64)) -> str (at xs (pick st (len xs))))
+;; Concatenate `k` drawn tokens.
+(def- soup-go ((xs (vec str)) (st i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (soup-go xs (nx st) (fx- k 1) (strbuf-push-str! sb (from xs st)))))
+(def- soup ((xs (vec str)) (st i64) (mx i64)) -> str (soup-go xs (nx st) (fx+ 1 (pick st mx)) (strbuf-new 64)))
+
+;; Property names in every spelling the parser and the rollback tables distinguish.
+(def- props () -> (vec str)
+  (vec "color" "Color" "--a" "--B" "margin" "margin-top" "margin-inline" "margin-foo" "padding" "padding-left" "PADDING-BOTTOM"
+       "outline" "outline-width" "outline-style" "outline-offset" "background" "background-color" "background-image" "background-position"
+       "background-size" "background-clip" "background-foo" "font" "font-size" "font-style" "font-variant" "font-weight" "font-family"
+       "line-height" "border" "border-top" "border-width" "border-left-color" "border-top-left-radius" "border-bottom-right-radius"
+       "border-radius" "border-foo-radius" "border-top-radius" "flex" "flex-grow" "flex-basis" "flex-flow" "inset" "top" "gap" "row-gap"
+       "grid-gap" "grid-row" "grid-row-start" "grid-template-columns" "overflow" "overflow-x" "list-style" "place-items" "align-items"
+       "text-overflow" "word-break" "overflow-wrap" "text-decoration" "z-index" "display" "transform" "box-shadow" "opacity" "width"
+       "height" "all" "c\\6flor" "margin-top\\;margin-right" "white-space" "aspect-ratio" "clip" "order" "-top" "x"))
+;; Values: CSS-wide keywords in mixed case, functions, strings, escapes, comments and malformed text.
+(def- vals () -> (vec str)
+  (vec "initial" "INHERIT" "unset" "Revert" "revert-layer" "revert" "inherits" "unse" " unset " "red" "RED" "#1a2b3c" "10px" "-4px" "50%"
+       "1.5" "2." ".5" "0" "auto" "none" "1 2 30px" "2 1" "1 1 0%" "auto 3" "block" "inline-flex" "grid" "hidden scroll" "ellipsis"
+       "Ellipsis" "break-all" "ANYWHERE" "italic bold 12px/1.5 Menlo, serif" "14px \"Courier New\"" "20px arial" "consolas" "Monaco, MONO"
+       "var(--a)" "var( --a , 5px)" "var(--none, var(--B, 7px))" "VAR(--a)" "v\\61r(--a)" "x-var(--a)" "#var(--a)" "calc(1px + 2em)"
+       "min(10px, 5%)" "max(1px, 2px" "calc((1px)" "clamp(1px, 2em, 9px)" "url(a.png)" "URL( 'b;c.png' )" "url(\"d)e\")" "rgb(1 2 3 / 50%)"
+       "linear-gradient(red, blue)" "linear-gradient(to right, red 10%, blue)" "radial-gradient(circle at 10px 20px, red, #0000)"
+       "conic-gradient(from 45deg, red, lime 50%, blue)" "linear-gradient(red)" "color-mix(in srgb, red 30%, blue)" "'a;b'" "\"a}b\""
+       "a\\;b" "1px solid currentcolor" "dashed 2px" "1px 2px 3px 4px" "repeat(3, 1fr)" "[a] 1fr [b] 2fr" "minmax(10px, 1fr) auto"
+       "translate(3px, 10%) rotate(45deg)" "2px 3px 4px red, inset 0 0 1px blue" "row wrap" "1 / 3" "span 2" "16/9" "3" "calc(2 * 3)"
+       "/* c */ 9px" "5/**/px" ")" "(" "a)b(c" "[x" "{y}" "" " " "\\" "center" "space-between" "safe end" "pre-wrap" "rect(1px, 2px, 3px, 4px)"))
+;; Selectors: types, classes, ids, attributes, `nth-child(An+B of S)`, `:is`, `:not`, `:has`, and malformed lists.
+(def- sels () -> (vec str)
+  (vec "p" "P" "*" ".a" ".A" "#i" "p.a" "div > p" "div p.a" "p + p" "p ~ .a" "[title]" "[title=x]" "[title='x y']" "[TITLE=X i]" "[title^=\"x\"]"
+       ":first-child" ":nth-child(2)" ":nth-child(2n+1 of .a)" ":nth-child(odd OF p, .b)" ":nth-last-child(-n + 2 of .a)" ":nth-child(2 of)"
+       ":nth-child(2nof .a)" ":nth-child(2 of\\62 )" ":nth-child(2 of\\62 , .a)" ":is(.a, #i)" ":not(.b)" ":where(p)" ":has(> .b)" "p::before" "p:after" "a[href*='q\"r']" ".a\\2e b" "#\\31 x"
+       "p,,div" "p:nth-child(3" "div:is(p" ":lang(en)" "p:empty" "li:only-child" "span" "li" "::first-line"))
+
+;; ---- group 1: stylesheet and declaration parsing ----
+
+;; One declaration, weighted towards well-formed text.
+(def- decl ((st i64)) -> str
+  (let ((a (nx st)))
+    (cat (from (props) st) (cat (if (fx= (pick a 9) 0) " : " ":")
+      (cat (from (vals) (nx a)) (case (pick (nx (nx a)) 8) ((0) " !important;") ((1) "! IMPORTANT ;") ((2) "") (else ";")))))))
+(def- decls-go ((st i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (decls-go (nx (nx (nx (nx st)))) (fx- k 1) (strbuf-push-str! sb (decl st)))))
+(def- decls ((st i64)) -> str (decls-go (nx st) (fx+ 1 (pick st 5)) (strbuf-new 96)))
+;; One rule, sometimes nested, layered, conditional or unterminated.
+(def- rule ((st i64)) -> str
+  (let* ((a (nx st)) (b (nx (nx a))) (r (cat (from (sels) a) (cat "{" (cat (decls b) "}")))))
+    (case (pick st 12)
+      ((0) (cat "@layer l1{" (cat r "}"))) ((1) (cat "@layer l2.x{" (cat r "}"))) ((2) (cat "@media (min-width:100px){" (cat r "}")))
+      ((3) (cat "@supports (display:grid){" (cat r "}"))) ((4) (cat "@media print{" (cat r "}"))) ((5) (cat "div{color:red;& " (cat r "}")))
+      ((6) (cat "/* } */" r)) ((7) (cat "@layer l2, l1;" r)) ((8) (cat "@import 'z.css';" r)) (else r))))
+(def- sheet-go ((st i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (sheet-go (nx (nx (nx st))) (fx- k 1) (strbuf-push-str! sb (rule st)))))
+(def- sheet ((st i64)) -> str
+  (let ((s (sheet-go (nx st) (fx+ 1 (pick st 6)) (strbuf-new 256)))) (if (fx= (pick (nx st) 7) 0) (sub s 0 (pick (nx (nx st)) (len s))) s)))
+(def- dg-decls ((h i64) (ds (list css/CssDecl))) -> i64
+  (if (null ds) (dg h -3)
+    (dg-decls (dg (dg-str (dg-str h (css/cssdecl-prop (car ds))) (css/cssdecl-val (car ds))) (css/cssdecl-flags (car ds))) (cdr ds))))
+(def- dg-rules ((h i64) (rs (list css/CssRule))) -> i64
+  (if (null rs) (dg h -5)
+    (let ((r (car rs)))
+      (dg-rules (dg-decls (dg (dg (dg-str h (css/cssrule-selector r)) (css/cssrule-specificity r)) (css/cssrule-order r)) (css/cssrule-decls r)) (cdr rs)))))
+(def- lims () -> lim/BrowserLimits (lim/browser-default-limits))
+(def- parsing ((h i64) (st i64) (k i64)) -> i64
+  (if (fx<= k 0) h
+    (let* ((s (sheet st)) (f (css/css-parse-stylesheet-forgiving s 800 (fx= (pick st 2) 0) (lims))) (ds (decls (nx (nx st)))) (il (css/css-parse-inline-decls ds)))
+      (parsing
+        (dg-strs (dg-decls (dg-decls (match (css/css-parse-stylesheet s 800 nil (lims))
+                                       ((res/Ok a) (dg-strs (dg-rules (dg-rules h (css/csssheet-rules f)) (css/csssheet-rules a)) (css/csssheet-urls-found a)))
+                                       ((res/Err e) (dg-str (dg-rules h (css/csssheet-rules f)) e)))
+                   (css/css-parse-decls-fast ds)) (car il)) (cdr il))
+        (nx (nx (nx (nx (nx st))))) (fx- k 1)))))
+
+;; ---- group 2: cascade with layers and rollback, then applied styles ----
+
+;; Declarations of every rule in sheet `s` in cascade order, then those of the inline style `inl`.
+(def- flat ((s str) (inl str)) -> (list css/CssDecl)
+  (let ((rs (css/csssheet-rules (css/css-parse-stylesheet-forgiving s 800 nil (lims)))))
+    (css/css-flatten-rules-decls (css/css-sort-rules rs (len rs)) (css/css-parse-decls-fast inl))))
+
+(def- dg-sty ((h i64) (s ws/Sty)) -> i64
+  (let ((m (ws/sty-s s)) (v (ws/sty-vars s)))
+    (dg (dg (dg (dg (dg (dg (dg-str (dg-smap (dg-imap h m (lim/lim-mkeys-s m)) v (lim/lim-mkeys-s v)) (ws/sty-sh-s s)) (ws/sty-fg s)) (ws/sty-fs s))
+      (ws/sty-lh s)) (ws/sty-disp s)) (ws/sty-flags s)) (ws/sty-op s))))
+(def- cascade ((h i64) (st i64) (k i64)) -> i64
+  (if (fx<= k 0) h
+    (let* ((p (from (props) st)) (q (from (props) (nx st))) (v (from (vals) (nx (nx st))))
+           (s (cat "@layer a{p{" (cat q (cat ":" (cat v (cat "}}p{" (cat p (cat ":revert-layer}@layer b{p{" (cat p (cat ":" (cat v "}}.a{color:revert}")))))))))))
+           (ds (flat s (decls (nx st)))))
+      (cascade (dg-sty (dg-decls h ds) (ws/apply-decls (ws/root-style nil) ds 800)) (nx (nx (nx (nx st)))) (fx- k 1)))))
+;; Every property rolled back over every other one, so each shorthand meets each of its longhands in its own layer and in a lower one.
+(def- rollback ((h i64) (i i64) (n i64)) -> i64
+  (if (fx>= i (fx* n n)) h
+    (let* ((p (at (props) (fxmod i n))) (s (cat "@layer a{p{" (cat p (cat ":1px}}p{" (cat p (cat ":2px}p{" (cat (at (props) (fx/ i n)) ":revert-layer}"))))))))
+      (rollback (dg-decls h (flat s "")) (fx+ i 1) n))))
+;; Every property with every value, applied to one element.
+(def- applied ((h i64) (i i64) (n i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((np (len (props))) (p (at (props) (fxmod i np))) (v (at (vals) (fx/ i np))))
+      (applied (dg-sty h (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast (cat "--a:3px;" (cat p (cat ":" v)))) 800)) (fx+ i 1) n))))
+
+;; ---- group 3: value scanners and var() substitution ----
+
+(def- frags () -> (vec str)
+  (vec "var(" "VAR(" "--a" "--B" "--none" ")" ")" "(" "," " " "/**/" "'" "\"" "\\" "1px" "px" "%" "#" "@" "-" "+" "." "x" "calc(" "url(" "[" "]" "{" "}" ";" "!" ":" "1" "of" (cat (bytes-byte 195) (bytes-byte 169))))
+(def- scans ((h i64) (st i64) (k i64)) -> i64
+  (if (fx<= k 0) h
+    (let* ((s (soup (frags) st 12)) (n (len s)) (vs (map "--a" "4px" "--B" "var(--a) solid" "--c" "var(--c)")) (bs (css/css-box-sides s)) (g (css/css-grid-template s)))
+      (scans
+        (dg-strs (dg (dg (dg-str (dg-str (dg-str (dg-str (dg (dg-bool (dg-bool (dg-bool (dg-bool (dg (dg h (css/css-var-syntax s)) (w17/v17-css-wide-kw s))
+          (w17/v17-delims-ok? s 0 n t)) (w17/v17-delims-ok? s 0 n nil)) (css/css-supports-matches? (cat "(color:" (cat s ")")))) (css/css-z-index-valid? s))
+          (css/css-specificity-of s)) (css/css-resolve-var s vs)) (css/css-resolve-var-computed s vs)) (css/css-resolve-var-pre s vs)) (at bs 3)) (car g)) (cdr g))
+          (css/css-value-tokens s))
+        (nx (nx (nx st))) (fx- k 1)))))
+
+;; ---- group 4: selectors on a document ----
+
+(def- page () -> str
+  "<div id=d><p class=a title=x>1</p><p class='a b' id=i title='x y'>2</p><p>3</p><ul><li class=a>4</li><li lang=en>5</li><li class=b></li></ul><a href='q\"r' class='a.b'>6</a><span id=1x>7</span></div>")
+(def- dg-ids ((h i64) (r (res/Result (list i64) str))) -> i64
+  (match r ((res/Ok xs) (dg-idl h xs)) ((res/Err e) (dg-str h e))))
+(def- dg-idl ((h i64) (xs (list i64))) -> i64 (if (null xs) (dg h -9) (dg-idl (dg h (car xs)) (cdr xs))))
+(def- selected ((h i64) (doc h5/HtmlDoc) (i i64) (n i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((ns (len (sels))) (a (at (sels) (fxmod i ns))) (s (cat a (cat (at (vec "" " " "," " > " "") (fx/ i (fx* ns ns))) (at (sels) (fxmod (fx/ i ns) ns))))))
+      (selected (dg-bool (dg-str (dg-ids h (w16/h5-query-all doc s t)) (css/css-rule-bucket-key s)) (w16/v16-selector-valid? s)) doc (fx+ i 7) n))))
+
+;; ---- group 5: whole pages ----
+
+(def- dg-boxes ((h i64) (bs (vec we/WebBox)) (i i64)) -> i64
+  (if (fx>= i (len bs)) (dg h i)
+    (let ((b (at bs i)))
+      (dg-boxes (dg-str (dg (dg (dg (dg (dg h (we/webbox-kind b)) (we/webbox-x b)) (we/webbox-y b)) (we/webbox-w b)) (we/webbox-h b)) (we/webbox-text b)) bs (fx+ i 1)))))
+(def- attrs () -> (vec str)
+  (vec "attr(title)" "attr(data-w px)" "attr(data-w type(<length>), 5px)" "attr(none, attr(data-w px))" "attr(title type(*))" "ATTR(data-w PX)" "calc(attr(data-w px) + 1px)" "x attr(title)y"))
+(def- pages ((h i64) (st i64) (k i64)) -> i64
+  (if (fx<= k 0) h
+    (let* ((a (from (attrs) st)) (html (cat "<!DOCTYPE html><style>p::before{content:" (cat a (cat "}p{width:" (cat a (cat "}" (cat (sheet (nx st))
+             (cat "</style><p title='1x' data-w=40 style=\"" (cat (decls (nx (nx st))) (cat "\">w</p>" (page)))))))))))
+           (pg (we/web-render-page-nojs "https://w10k.local/" html "" (map) (map) "" 640 480 nil nil nil nil nil nil nil (lims) nil (map) nil 0 nil 0)))
+      (pages (dg (dg-boxes h (we/webpage-boxes pg) 0) (we/webpage-content-h pg)) (nx (nx (nx (nx (nx st))))) (fx- k 1)))))
+
+;; Compare one digest and print the actual value on failure.
+(def- check ((name str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want) 0 (progn (print (cat "[FAIL] " name ": " (lim/lim-i64->str got) "\n")) 1)))
+(def- basis () -> i64 2166136261)
+;; Number of failed groups.
+(def main () -> i64 !io
+  (let* ((np (fx* (len (props)) (len (vals)))) (ns (len (sels))) (doc (match (h5/html-parse (page)) ((res/Ok d) d) ((res/Err e) (error e)))))
+    (fx+ (check "parsing" (parsing (basis) 11 1500) 66364760)
+      (fx+ (check "cascade" (cascade (basis) 23 2000) 349430346)
+        (fx+ (check "rollback" (rollback (basis) 0 (len (props))) 876530600)
+        (fx+ (check "applied" (applied (basis) 0 np) 2918255306)
+          (fx+ (check "scans" (scans (basis) 37 6000) 4201825832)
+            (fx+ (check "selected" (selected (basis) doc 0 (fx* 5 (fx* ns ns))) 537137135)
+                 (check "pages" (pages (basis) 41 150) 1811922023)))))))))
+
+;; Wasm's default entry reports execution success, so trap on any failed assertion.
+(if (fx= (main) 0) 0 (error "browser w10k css and layout regression"))
