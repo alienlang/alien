@@ -231,17 +231,16 @@
                                 (put perm-idx origin seq) (put ord0 seq (cons origin perm))
                                 (fx+ seq 1) (fx+ last-lsn 1) dups)))))))))
 
-  ;; Encode a length-prefixed string as u32-le || bytes.
-  (def- enc-lstr ((s str)) -> str
-    (cat (bytes-u32 (len s)) s))
+  ;; Emit validated record fields directly into one payload buffer, without intermediate strings.
+  (def- enc-lstr! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-u32! sb (len s)) s))
 
-  ;; Encode a 2-field WAL record payload (tag || lstr(a) || lstr(b)).
-  (def- enc-rec2 ((tag i64) (a str) (b str)) -> str
-    (cat (cat (bytes-byte tag) (enc-lstr a)) (enc-lstr b)))
-
-  ;; Encode a 3-field WAL record payload (tag || lstr(a) || lstr(b) || lstr(c)).
-  (def- enc-rec3 ((tag i64) (a str) (b str) (c str)) -> str
-    (cat (cat (cat (bytes-byte tag) (enc-lstr a)) (enc-lstr b)) (enc-lstr c)))
+  ;; Write the header and length-prefixed fields in one buffer. Only nil omits field three.
+  (def- enc-record ((tag i64) (a str) (b str) (c (? str))) -> str
+    (let* ((size (fx+ (fx+ (len a) (len b)) (if (null c) 9 (fx+ 13 (len c)))))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-new size) tag))
+           ((ab !strbuf) (enc-lstr! (enc-lstr! sb a) b)))
+      (strbuf-to-str (if (null c) ab (enc-lstr! ab c)))))
 
   ;; Append one ADML frame with opcode `op` to frames list after checking the 2 MiB WAL byte budget.
   (def- push-op-frame ((frs (list str)) (used i64) (salt str) (op i64) (lsn i64) (payload str))
@@ -267,7 +266,7 @@
       (let ((a (car (car ps))) (b (cdr (car ps))))
         (if (or (not (wal-str-ok? a t)) (not (wal-str-ok? b nil)))
           (res/Err "ERR_WAL_LIMIT: string entry out of bounds before encoding")
-          (match (push-frame frs used salt lsn (enc-rec2 tag a b))
+          (match (push-frame frs used salt lsn (enc-record tag a b nil))
             ((res/Err e) (res/Err e))
             ((res/Ok pr)
              (enc-pair-frames (cdr ps) tag salt (fx+ lsn 1) (cdr pr) (car pr))))))))
@@ -280,7 +279,7 @@
       (let ((o (car (car kvs))) (k (car (cdr (car kvs)))) (v (cdr (cdr (car kvs)))))
         (if (or (not (wal-str-ok? o t)) (not (wal-str-ok? k t)) (not (wal-str-ok? v nil)))
           (res/Err "ERR_WAL_LIMIT: KV string out of bounds before encoding")
-          (match (push-frame frs used salt lsn (enc-rec3 (REC-KV-SET) o k v))
+          (match (push-frame frs used salt lsn (enc-record (REC-KV-SET) o k v))
             ((res/Err e) (res/Err e))
             ((res/Ok pr)
              (enc-kv-frames (cdr kvs) salt (fx+ lsn 1) (cdr pr) (car pr))))))))
@@ -378,8 +377,8 @@
              (match (dec-lstr p 1 n)
                ((res/Err e) (res/Err e))
                ((res/Ok f1)
-                (if (not (fx= (cdr f1) n))
-                  (res/Err "ERR_WAL_CORRUPT: trailing bytes in KV clear record")
+                (if (or (not (fx= (cdr f1) n)) (not (wal-str-ok? (car f1) t)))
+                  (res/Err "ERR_WAL_CORRUPT: invalid KV clear record")
                   (res/Ok (browser-wal-clear-origin-kv st (car f1)))))))
             (t (res/Err "ERR_WAL_CORRUPT: unknown WAL record tag")))))))
 
@@ -432,9 +431,7 @@
                         (not (fx= (vs/sec-wal-budget-ok n fcnt (WAL-MAX-BYTES) (WAL-MAX-FRAMES)) 1)))
                     (res/Err "ERR_WAL_LIMIT: WAL frame count exceeds Lean budget"))
                    (t
-                    (match (replay-frames raw (log/scan-frames sc) (browser-wal-empty) 0)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok st) (res/Ok st))))))))))))))
+                    (replay-frames raw (log/scan-frames sc) (browser-wal-empty) 0))))))))))))
 
   ;; Push a single JSON-escaped string into sb.
   (def- push-json-str-loop! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf

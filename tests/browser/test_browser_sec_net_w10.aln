@@ -1,0 +1,235 @@
+;;; Wave 10C: policy, cache, wire boundaries and atomic profile recovery. No network access.
+(import result :as r)
+(import browser.sec_url :as u)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.csp :as cp)
+(import browser.cors :as co)
+(import browser.net_cache :as nc)
+(import browser.net_ws_sse :as ws)
+(import browser.storage :as st)
+(import browser.storage_alienfs :as fs)
+(import browser.storage_wal :as wal)
+(import browser.subresource :as sr)
+(import db_mobile.log :as log)
+(import http1_checked :as h1)
+(import ws_checked :as wc)
+(import uri_checked :as uri)
+
+(def (ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err e) (error (cat "unexpected error: " e)))))
+
+(def check ((yes bool) (label str) (n i64)) -> i64 !io
+  (if yes (fx+ n 1) (progn (print (cat "[FAIL] " label)) -10000)))
+
+(def grow ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (grow (cat s s) n)))
+
+(def origin ((host str)) -> u/Origin (u/make-origin (vs/SCHEME-HTTPS) "https" host 443 nil))
+(def page () -> u/Origin (origin "app.example"))
+(def url () -> str "https://cdn.example/a")
+
+(def allowed ((policy str) (kind i64) (nonce str) (hash str)) -> bool
+  (cp/csp-allows-resource? (cp/csp-parse-header policy) kind (page) (url) nonce hash))
+
+;; Keep vector conversions and checked reference codecs off the string-based production path.
+(def wire-bytes ((s str)) -> u8-vec (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+(def token-parity ((i i64)) -> bool
+  (if (fx= i 256) t
+    (let* ((field (bytes-byte i))
+           (req (co/make-corsreq (page) (page) "GET" (list (cons field "v")) (co/CORS-CORS) (co/CRED-OMIT)))
+           (accepted (match (co/cors-check-request req) ((co/CorsAllow) t) (_ nil))))
+      (and (equal accepted (h1/http1-tchar? i)) (token-parity (fx+ i 1))))))
+
+(def frame-parity ((i i64)) -> bool
+  (if (fx= i 16) t
+    (let* ((wire (cat (bytes-byte (fx+ 128 i)) (bytes-byte 0)))
+           (ref (wc/ws-validate-frame (wire-bytes wire) 0 2 nil t 0 65536))
+           (valid (and (not (fx= i 0)) (fx= (wc/wshdrres-err ref) 0))))
+      (and (equal valid (r/ok-p (ws/v18-ws-decode-server-frame wire))) (frame-parity (fx+ i 1))))))
+
+(def uri-parity ((s str) (expected bool)) -> bool
+  (let ((ref (uri/uri-validate-strict (wire-bytes s) 0 (len s) (uri/uri-scheme-mask 2) 8192)))
+    (and (equal (fx> ref 0) expected) (equal (r/ok-p (u/sec-url-parse s (u/url-default-policy))) expected))))
+
+(def policy-tests () -> i64 !io
+  (let* ((js (cp/RES-SCRIPT)) (img (cp/RES-IMG))
+         (token (co/sri-sha256-b64 "abc")) (hash (sub token 7 (len token)))
+         (n (check (token-parity 0) "HTTP token byte parity" 0))
+         (n (check (frame-parity 0) "WS opcode parity except standalone continuation" n))
+         (n (check (and (uri-parity (url) t) (uri-parity "https://cdn.example:65536/a" nil)
+                        (uri-parity "https://cdn.example/\r" nil)) "URI scheme and bounds parity" n))
+         (n (check (equal token "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=") "SRI known answer" n))
+         (n (check (r/ok-p (co/sri-verify-bytes "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" "abc")) "SRI hex" n))
+         (n (check (allowed "ScRiPt-Src 'NoNce-Ab_7-=='; script-src 'none'" js "Ab_7-==" "") "first directive and base64url" n))
+         (n (check (not (allowed "script-src 'nonce-AbC'" js "abc" "")) "nonce case" n))
+         (n (check (not (allowed "script-src 'nonce-a=b'" js "a=b" "")) "embedded padding" n))
+         (n (check (not (allowed "script-src 'nonce-=='" js "==" "")) "no nonce data" n))
+         (n (check (not (allowed "script-src 'nonce-a==='" js "a===" "")) "excess padding" n))
+         (n (check (allowed (cat "script-src '" token "'") js "" hash) "SHA-256 source" n))
+         (n (check (not (allowed "script-src 'sha256-x'" js "" "x")) "short hash" n))
+         (n (check (not (allowed "connect-src 'nonce-x'" (cp/RES-CONNECT) "x" "")) "no nonce for fetch" n))
+         (n (check (not (allowed (cat "default-src '" token "'") img "" hash)) "no hash for image" n))
+         (n (check (not (cp/csp-allows-resource? (cp/csp-parse-header "script-src 'nonce-x'") js (page)
+                          "data:image/png;base64,AAAA" "x" "")) "data image is not a script" n))
+         (n (check (not (allowed "img-src https://cdn.example/p/.." img "" "")) "reject path before normalization" n))
+         (n (check (not (allowed "img-src https://cdn.example? https://cdn.example# * https://*.example" img "" "")) "empty suffixes and wildcards" n))
+         (n (check (allowed "img-src https://cdn.example/, img-src https://CDN.example:443" img "" "") "canonical intersection" n))
+         (n (check (not (allowed "img-src https://cdn.example, img-src https://other.example" img "" "")) "disjoint intersection" n))
+         (n (check (allowed (cat "img-src" (bytes-byte 12) "HTTPS:") img "" "") "CSP form feed" n))
+         (ff (bytes-byte 12)) (pol (cp/csp-from-headers (map "Referrer-Policy" (cat ff "strict-origin"))))
+         (n (check (equal (cp/csppolicy-referrer-policy pol) "no-referrer") "no FF on HTTP policy" n))
+         (n (check (not (cp/csp-nosniff-mime-ok? pol js (cat "text/javascript" ff))) "no FF on JS MIME" n))
+         (frame (cp/csp-from-headers (map "Content-Security-Policy" "frame-ancestors 'self'" "X-Frame-Options" "DENY\r")))
+         (n (check (not (cp/csp-allows-framing? frame (page) (page))) "malformed XFO cannot relax framing" n))
+         (n (check (not (allowed "default-src https:" (cp/RES-FRAME) "" "")) "no scheme fallback for frame" n))
+         (items (list (cons (sr/SUB-IMAGE) (url)) (cons (sr/SUB-STYLE) (url)) (cons (sr/SUB-IMAGE) "https://else.example/x")))
+         (base (ok (u/sec-url-parse "https://app.example/" (u/url-default-policy))))
+         (plan (sr/subresource-plan-urls items base (lim/CAP-IMG-ALLOWLIST) (list "https://cdn.example" "https://cdn.example")
+                 (u/url-default-policy) (lim/browser-default-limits))))
+    (check (and (fx= (len (sr/subreport-allowed plan)) 1) (fx= (len (sr/subreport-blocked plan)) 2)) "directional allowlist" n)))
+
+(def preflight ((method str) (name str) (creds i64) (methods str) (headers str)) -> bool
+  (let ((req (co/make-corsreq (page) (origin "cdn.example") method (list (cons name "v")) (co/CORS-CORS) creds)))
+    (r/ok-p (co/cors-check-preflight-response req 204
+              (map "Access-Control-Allow-Origin" "https://app.example" "Access-Control-Allow-Credentials" "true"
+                   "Access-Control-Allow-Methods" methods "Access-Control-Allow-Headers" headers)))))
+
+(def cors-tests ((n i64)) -> i64 !io
+  (let* ((omit (co/CRED-OMIT)) (incl (co/CRED-INCLUDE))
+         (n (check (preflight "PUT" "X-A" omit "*" "*") "omit wildcard" n))
+         (n (check (not (preflight "PUT" "X-A" incl "*" "X-A")) "credentialed method wildcard" n))
+         (n (check (not (preflight "PUT" "X-A" incl "PUT" "*")) "credentialed header wildcard" n))
+         (n (check (not (preflight "PUT" "AUTHORIZATION" omit "PUT" "*")) "authorization explicit only" n))
+         (n (check (preflight "PUT" "AUTHORIZATION" incl " ,PUT, " "x-a,\tAuthorization") "token OWS and empty members" n))
+         (n (check (not (preflight "PUT" "X-A" omit "put" "X-A")) "method case" n))
+         (n (check (not (preflight "GET" "X-A" omit "GET, bad method" "*")) "invalid ACAM even on GET" n))
+         (n (check (not (preflight "PUT" "X-A" omit "PUT" "*, bad:name")) "invalid ACAH with star" n))
+         (n (check (not (preflight "PUT" "X-A" 77 "*" "*")) "unknown credential mode" n))
+         (n (check (not (preflight "PUT" "Bad Name" omit "*" "*")) "no invalid request field" n))
+         (n (check (equal (co/cors-non-safelisted-headers (list (cons "Z" "1") (cons "A" "2") (cons "z" "3")))
+                     (list "z" "a")) "first-seen unique names" n))
+         (n (check (co/cors-is-safelisted-header? "Accept" "\ttext/plain") "HTAB in Accept" n))
+         (n (check (co/cors-is-safelisted-header? "Content-Type" "\ttext/plain\t; charset=utf-8") "HTAB before MIME parameters" n))
+         (n (check (not (co/cors-is-safelisted-header? "Accept-Language" "en\t")) "no HTAB in language range" n))
+         (a (cons "Accept" (grow " " 128))) (eight (list a a a a a a a a))
+         (n (check (null (co/cors-non-safelisted-headers eight)) "1024 inclusive" n))
+         (n (check (equal (co/cors-non-safelisted-headers (cons a eight)) (list "accept")) "aggregate counts OWS" n)))
+    (check (not (co/cors-is-safelisted-header? "Accept" (grow " " 129))) "128 before trim" n)))
+
+(def put-cache ((c nc/HttpCache) (k str) (tag str) (cc str) (body str)) -> nc/HttpCache
+  (nc/http-cache-put c (page) k "text/html" 200 "text/html" tag cc body 1000))
+
+;; A restored entry must be reachable and overwritten under exactly the live cache's key.
+(def restore-cache ((c nc/HttpCache)) -> nc/HttpCache
+  (let ((snap (st/make-storagesnapshot (st/storage-new) c (nc/cookie-jar-new))))
+    (st/storagesnapshot-cache (ok (st/storage-decode-snapshot (ok (st/storage-encode-snapshot snap)))))))
+
+(def cache-tests ((n i64)) -> i64 !io
+  (let* ((cc "max-age=1") (c (put-cache (nc/http-cache-new 2 4096) (url) "v1" cc "abc"))
+         (k (car (nc/httpcache-order c))) (ce (get (nc/httpcache-entries c) k))
+         (secret (nc/make-cacheentry k (nc/cacheentry-top-origin ce) (url) "text/html" 200 "text/html" "v1" "abc" 2000 t))
+         (hidden (restore-cache (nc/make-httpcache (put (map) k secret) (list k) 3 2 4096)))
+         (n (check (and (null (nc/httpcache-order hidden)) (fx= (nc/httpcache-bytes hidden) 0)
+                        (null (nc/http-cache-lookup hidden (page) (url) "text/html" 1000))
+                        (null (nc/http-cache-lookup-stale hidden (page) (url) "text/html"))) "no-store never persisted" n))
+         (restored (restore-cache c))
+         (n (check (not (null (nc/http-cache-lookup restored (page) (url) "text/html" 1999))) "restored cache hit" n))
+         (again (restore-cache (put-cache restored (url) "v2" cc "next")))
+         (n (check (and (fx= (len (nc/httpcache-order again)) 1) (fx= (nc/httpcache-bytes again) 4)
+                        (null (nc/http-cache-lookup again (origin "other.example") (url) "text/html" 1999))) "cache re-put and restore" n))
+         (n (check (not (null (nc/http-cache-lookup c (page) (url) "text/html" 1999))) "fresh before expiry" n))
+         (n (check (null (nc/http-cache-lookup c (page) (url) "text/html" 2000)) "stale at expiry" n))
+         (c1 (put-cache c (url) "" "no-cache" "no validator"))
+         (n (check (and (fx= (nc/httpcache-bytes c1) 0) (null (nc/http-cache-conditional-headers c1 (page) (url) "text/html"))) "drop old validator" n))
+         (n (check (null (nc/httpcache-order (put-cache c (url) "v2" cc (grow "x" 4097)))) "oversize supersedes" n))
+         (n (check (null (nc/httpcache-order (put-cache c (url) "bad\r" cc "x"))) "invalid etag supersedes" n))
+         (c2 (put-cache (put-cache c "b" "" cc "b") (url) "" cc "aa"))
+         (c3 (put-cache c2 "c" "" cc "c"))
+         (n (check (and (fx= (nc/httpcache-bytes c3) 3) (null (nc/http-cache-lookup-stale c3 (page) "b" "text/html"))
+                        (not (null (nc/http-cache-lookup-stale c3 (page) (url) "text/html")))) "skip overwritten FIFO tombstone" n))
+         (n (check (not (nc/http-cache-vary-uncacheable? " \tACCEPT, ,accept-ENCODING\t")) "fixed encoding" n)))
+    (check (and (nc/http-cache-vary-uncacheable? "Accept, Origin") (nc/http-cache-vary-uncacheable? "Accept\r\n")
+                (nc/http-cache-vary-uncacheable? "Accept,*")) "unkeyed Vary fields" n)))
+
+(def wire-tests ((n i64)) -> i64 !io
+  (let* ((a (bytes-byte 226)) (b (cat (bytes-byte 130) (bytes-byte 172))) (euro (cat a b))
+         (start (ok (ws/v18-ws-reassemble-frame 0 "" (cat (bytes-byte 1) (bytes-byte 1) a))))
+         (ping (cat (bytes-byte 137) (bytes-byte 0)))
+         (mid (ok (ws/v18-ws-reassemble-frame (at start 1) (at start 2) ping)))
+         (end (ok (ws/v18-ws-reassemble-frame (at mid 1) (at mid 2) (cat (bytes-byte 128) (bytes-byte 2) b ping))))
+         (fr (at end 0))
+         (n (check (and (not (null fr)) (equal (ws/wsframev18-payload fr) euro) (equal (at end 3) ping)) "WS split text, ping and tail" n))
+         (n (check (r/err-p (ws/v18-ws-reassemble-frame 0 "x" ping)) "dangling WS bytes" n))
+         (n (check (r/err-p (ws/v18-ws-reassemble-frame 1 (grow "x" 65537) ping)) "oversize during ping" n))
+         (n (check (r/err-p (ws/v18-ws-encode-client-frame 1 (grow "x" 65537) 1 2 3 4)) "oversize text" n))
+         (n (check (r/err-p (ws/v18-http-dechunk "1\r\na\r\n1\r\nbX")) "partial terminator cannot be X" n))
+         (n (check (equal (ok (ws/v18-http-dechunk "1\r\na\r\n1\r\nb\r")) "a") "only completed chunks" n))
+         (wire (cat "7\r\ndata: " a "\r\n3\r\n" b "\r\r\n3\r\n\n\r\n\r\n0\r\n\r\n"))
+         (events (ws/v18-sse-parse-chunk (ok (ws/v18-http-dechunk wire))))
+         (n (check (and (fx= (len events) 1) (equal (ws/sseeventv18-data (car events)) euro)) "UTF-8 and CRLF across chunks" n))
+         (bad (cat "retry: 42\n\ndata: " a (bytes-byte 130) "\n\nretry: bad\ndata: b\n\n"))
+         (fixed (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+         (es (ws/v18-sse-parse-chunk bad)) (legacy (ok (nc/sse-parse-events bad (lim/browser-default-limits))))
+         (n (check (and (equal (ws/sseeventv18-data (car es)) fixed) (equal (nc/sseevent-data (car legacy)) fixed)) "one replacement per maximal subpart" n))
+         (n (check (and (fx= (ws/sseeventv18-retry-ms (car es)) 42) (fx= (ws/sseeventv18-retry-ms (car (cdr es))) 42)) "retry persists" n))
+         (o "https://app.example") (head "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream")
+         (n (check (r/err-p (ws/v18-sse-validate-http-resp (cat head " junk\r\n\r\n") o o)) "MIME garbage" n))
+         (n (check (r/ok-p (ws/v18-sse-validate-http-resp (cat head " \t; charset=utf-8\r\n\r\n") o o)) "MIME trailing OWS" n)))
+    (check (r/err-p (ws/v18-sse-validate-http-resp "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" o o)) "HTTP/1.0 TE" n)))
+
+(def partitions ((s st/BrowserStorage) (i i64)) -> st/BrowserStorage
+  (if (fx= i 16) s
+    (partitions (ok (st/storage-kv-set s (origin (cat "t" (str i) ".example")) (page) (lim/CAP-STORAGE) 64 "k" "v")) (fx+ i 1))))
+
+(def snapshot ((s st/BrowserStorage)) -> str
+  (ok (st/storage-encode-snapshot (st/make-storagesnapshot s (nc/http-cache-new 1 4096) (nc/cookie-jar-new)))))
+
+(def restore ((s st/BrowserStorage)) -> st/BrowserStorage
+  (st/storagesnapshot-storage (ok (st/storage-decode-snapshot (snapshot s)))))
+
+(def site-bytes ((n i64)) -> i64 !io
+  (let* ((o (page)) (cap (lim/CAP-STORAGE)) (q 1048576) (v (grow "a" 262135))
+         (a (origin "a.example")) (b (origin "b.example"))
+         (s1 (ok (st/storage-kv-set (st/storage-new) a o cap q "1" v)))
+         (s2 (ok (st/storage-kv-set s1 b o cap q "2" v)))
+         (s3 (ok (st/storage-kv-set s2 b o cap q "3" v)))
+         (s4 (restore (ok (st/storage-kv-set s3 b o cap q "4" v))))
+         (n (check (r/err-p (st/storage-kv-set s4 a o cap q "x" "")) "site full after restore" n))
+         (smaller (ok (st/storage-kv-set s4 a o cap q "1" "")))
+         (n (check (r/ok-p (st/storage-kv-set smaller a o cap q "x" (sub v 9 (len v)))) "overwrite gives back exact delta" n))
+         (less (ok (st/storage-kv-del s4 a o cap "1")))
+         (n (check (r/ok-p (st/storage-kv-set less a o cap q "x" v)) "delete refunds site bytes" n))
+         (clear (ok (st/storage-kv-clear s4 b o cap))))
+    (check (r/ok-p (st/storage-kv-set clear b o cap q "y" v)) "clear refunds site bytes" n)))
+
+(def storage-tests ((n i64)) -> i64 !io
+  (let* ((o (page)) (cap (lim/CAP-STORAGE)) (salt "12345678")
+         (tiny (ok (st/storage-kv-set (st/storage-new) o o cap 10 "k" "v")))
+         (n (check (r/err-p (st/storage-kv-set (restore tiny) o o cap 1024 "k" "vv")) "snapshot preserves tiny quota" n))
+         (raw (snapshot tiny)) (qpos (fx+ 16 (bytes-u32-at raw 12)))
+         (bad (cat (sub raw 0 qpos) (bytes-u32 0) (sub raw (fx+ qpos 4) (fx- (len raw) 4))))
+         (n (check (r/err-p (st/storage-decode-snapshot (cat bad (bytes-u32 (crc32-ieee-str 0 bad 0 (len bad)))))) "zero quota with valid CRC" n))
+         (full (partitions (st/storage-new) 0)) (top (origin "t0.example"))
+         (del (ok (st/storage-kv-del (restore full) top o cap "k")))
+         (n (check (and (fx= (st/browserstorage-total-bytes del) 150) (r/err-p (st/storage-kv-set del o o cap 64 "x" "v"))) "delete retains slot" n))
+         (clear (ok (st/storage-kv-clear del top o cap)))
+         (n (check (r/ok-p (st/storage-kv-set clear o o cap 64 "x" "v")) "clear releases slot" n))
+         (w (ok (st/storage-export-wal full salt))) (back (ok (st/storage-import-wal w salt)))
+         (n (check (and (fx= (st/storage-partition-count back) 16) (r/err-p (st/storage-kv-set back o o cap 64 "x" "v"))) "WAL rebuilds site usage" n))
+         (n (check (r/err-p (st/storage-import-wal (sub w 0 (fx- (len w) 28)) salt)) "missing whole commit marker" n))
+         (header (ok (log/adml-header-encode 1 salt 1)))
+         (empty-clear (ok (log/adml-frame-encode salt (log/ADML-OP-WRITE) 1 (cat (bytes-byte 4) (bytes-u32 0)))))
+         (marker (ok (log/adml-frame-encode salt (log/ADML-OP-CHECKPOINT-MARKER) 2 (bytes-u32 1))))
+         (n (check (r/err-p (wal/browser-wal-decode (cat header empty-clear marker) salt)) "empty origin in valid ADML" n))
+         (payload (grow "abc" 262112)) (max (fs/AOSOPFS-MAX-SAFE-U52))
+         (slot (ok (fs/alienfs-opfs-encode max max payload))) (old (ok (fs/alienfs-opfs-encode 1 0 "")))
+         (n (check (fx= (bytes-u32-at slot 262140) (fs/alienfs-crc32c (sub slot 0 262140))) "incremental CRC at cap" n))
+         (n (check (fx= (fs/opfsframe-gen (ok (fs/alienfs-opfs-select-ab slot old))) max) "u52 high word" n))
+         (n (check (fx= (fs/opfsframe-gen (ok (fs/alienfs-opfs-select-ab old (sub slot 0 262143)))) 1) "recover from torn newest slot" n)))
+    (check (r/err-p (fs/alienfs-opfs-encode 1 0 (cat payload "!"))) "over cap by one" n)))
+
+(def main () -> i64 !io
+  (let ((n (storage-tests (site-bytes (wire-tests (cache-tests (cors-tests (policy-tests))))))))
+    (if (fx< n 0) 1 (progn (print (cat "[PASS] Wave 10C: " (str n) " security, network and storage checks")) 0))))

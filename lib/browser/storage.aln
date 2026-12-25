@@ -13,7 +13,6 @@
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
-  (import browser.aml_bin_enc :as enc)
   (import browser.net_cache :as nc)
   (import browser.storage_wal :as wal)
   ;; Hard architectural ceilings (fail-closed):
@@ -59,6 +58,8 @@
   ;; Browser profile storage container (partitioned KV + bookmarks + history).
   (struct BrowserStorage
     (partitions (map str OriginStore))
+    ;; Derived (partition count . charged bytes) per frame site. Never trusted from disk.
+    (sites (map str (pair i64 i64)))
     (total-bytes i64)
     (bookmarks (list Bookmark))
     (history (list HistoryItem)))
@@ -71,24 +72,16 @@
   (def- browser-storage-p ((x BrowserStorage)) -> bool (browserstorage-p x))
   ;; Create an empty browser storage profile.
   (def storage-new () -> BrowserStorage
-    (make-browserstorage (map) 0 nil nil))
+    (make-browserstorage (map) (map) 0 nil nil))
   ;; Check for NUL or ASCII control characters (< 32 or 127).
   (def- has-ctl? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) nil
       (let ((b (lim/lim-b-at s i)))
         (if (or (fx< b 32) (fx= b 127)) t (has-ctl? s (fx+ i 1) n)))))
   (def- has-nul? ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (lim/lim-b-at s i) 0) t)
-      (t (has-nul? s (fx+ i 1) n))))
+    (fx>= (bytes-find-byte-in s i n 0) 0))
   (def- has-pipe? ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (lim/lim-b-at s i) 124) t)
-      (t (has-pipe? s (fx+ i 1) n))))
-  (def- clamp-quota ((q i64)) -> i64
-    (cond ((fx< q 1024) 1024) ((fx> q (MAX-QUOTA-BYTES)) (MAX-QUOTA-BYTES)) (t q)))
+    (fx>= (bytes-find-byte-in s i n 124) 0))
   ;; Compute strict (top-site, frame-origin) partition key. Rejects opaque origins fail-closed!
   (def storage-partition-key ((top-site u/Origin) (frame-origin u/Origin)) -> (res/Result str str)
     (cond
@@ -183,15 +176,11 @@
         (let* ((scheme (sub o 0 sc-end))
                (host (strip-host-port (sub o (fx+ sc-end 3) on))))
           (cat (cat scheme "://") (registrable-host host))))))
-  ;; Compute (cons site-part-count site-used-bytes) across all existing partitions belonging to `site-key`.
-  (def- site-usage ((parts (map str OriginStore)) (site-key str)) -> (pair i64 i64)
-    (map-fold
-      (lambda ((acc (pair i64 i64)) (pk str) (os OriginStore)) -> (pair i64 i64)
-        (if (equal (origin-str-to-site pk) site-key)
-          (cons (fx+ (car acc) 1) (fx+ (cdr acc) (originstore-used-bytes os)))
-          acc))
-      (cons 0 0)
-      parts))
+  ;; A delete keeps the empty partition; clear releases its slot and prunes the last site bucket.
+  (def- release-site ((st BrowserStorage) (pk str) (freed i64) (slots i64)) -> (map str (pair i64 i64))
+    (let* ((sites (browserstorage-sites st)) (site (origin-str-to-site pk))
+           (su (get sites site)) (cnt (fx- (car su) slots)))
+      (if (fx= cnt 0) (del sites site) (put sites site (cons cnt (fx- (cdr su) freed))))))
   ;; Set key=val in (top-site, frame-origin) partition, enforcing CAP_STORAGE, per-registrable-site partition
   ;; cap (<= 16) & byte cap (<= 1 MiB), 8 B/pair framing overhead, and global 4 MiB ceiling!
   (def storage-kv-set ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)
@@ -214,7 +203,8 @@
                  (exists? (has parts pk))
                  (q (if (fx> quota-bytes (MAX-QUOTA-BYTES)) (MAX-QUOTA-BYTES) quota-bytes))
                  (site-key (origin-str-to-site pk))
-                 (su (site-usage parts site-key))
+                 (sites (browserstorage-sites st))
+                 (su (get-or sites site-key (cons 0 0)))
                  (site-cnt (car su))
                  (site-used (cdr su)))
             (cond
@@ -248,7 +238,8 @@
                    (t
                     (let* ((os1 (make-originstore (put kv key val) next-used (originstore-quota-bytes os) (originstore-max-keys os)))
                            (parts1 (put parts pk os1)))
-                      (res/Ok (make-browserstorage parts1 next-total
+                      (res/Ok (make-browserstorage parts1
+                                (put sites site-key (cons (if exists? site-cnt (fx+ site-cnt 1)) next-site-used)) next-total
                                 (browserstorage-bookmarks st) (browserstorage-history st)))))))))))))))
   ;; Read key from (top-site, frame-origin) partition; returns Ok nil when absent, Err on missing CAP_STORAGE/opaque.
   (def storage-kv-get ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)
@@ -289,7 +280,7 @@
                          (t1c (if (fx< t1 0) 0 t1))
                          (os1 (make-originstore (del kv key) u1c (originstore-quota-bytes os)
                                 (originstore-max-keys os))))
-                    (res/Ok (make-browserstorage (put parts pk os1) t1c
+                    (res/Ok (make-browserstorage (put parts pk os1) (release-site st pk freed 0) t1c
                               (browserstorage-bookmarks st) (browserstorage-history st)))))))))))))
   ;; Clear all keys in (top-site, frame-origin) partition without touching any other partition.
   (def storage-kv-clear ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)
@@ -307,7 +298,7 @@
               (let* ((os (get parts pk))
                      (t1 (fx- (browserstorage-total-bytes st) (originstore-used-bytes os)))
                      (t1c (if (fx< t1 0) 0 t1)))
-                (res/Ok (make-browserstorage (del parts pk) t1c
+                (res/Ok (make-browserstorage (del parts pk) (release-site st pk (originstore-used-bytes os) 1) t1c
                           (browserstorage-bookmarks st) (browserstorage-history st)))))))))))
   ;; List sorted keys in (top-site, frame-origin) partition.
   (def- storage-kv-keys ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)
@@ -322,7 +313,7 @@
           (let ((parts (browserstorage-partitions st)))
             (if (not (has parts pk))
               (res/Ok nil)
-              (res/Ok (enc/aml-sort-uniq-strs (map-keys (originstore-kv (get parts pk))))))))))))
+              (res/Ok (map-keys (originstore-kv (get parts pk)))))))))))
   ;; ===========================================================================
   ;; Bookmarks & Omnibox History (strict sec_url validation)
   ;; ===========================================================================
@@ -371,12 +362,12 @@
            (let ((bm (make-bookmark canon (sanitize-label title 256)
                        (let ((f (sanitize-label folder 64))) (if (fx= (len f) 0) "default" f))
                        (let ((t0 (clamp-ts now-ms))) (if (fx< t0 0) 0 t0)))))
-             (res/Ok (make-browserstorage (browserstorage-partitions st) (browserstorage-total-bytes st)
+             (res/Ok (make-browserstorage (browserstorage-partitions st) (browserstorage-sites st) (browserstorage-total-bytes st)
                        (cons bm cleaned) (browserstorage-history st)))))))))
   ;; Remove bookmark by canonicalized URL (normalizes input URL via validate-nav-url when possible).
   (def- storage-bookmark-remove ((st BrowserStorage) (url str)) -> BrowserStorage
     (let ((target (match (validate-nav-url url) ((res/Ok c) c) ((res/Err _) url))))
-      (make-browserstorage (browserstorage-partitions st) (browserstorage-total-bytes st)
+      (make-browserstorage (browserstorage-partitions st) (browserstorage-sites st) (browserstorage-total-bytes st)
         (drop-bookmark-url (browserstorage-bookmarks st) target) (browserstorage-history st))))
   ;; List bookmarks (optionally filtered by folder; empty folder returns all).
   (def storage-bookmark-list ((st BrowserStorage) (folder str)) -> (list Bookmark)
@@ -411,7 +402,7 @@
               (item (make-historyitem canon (sanitize-label title 256) (fx+ (car tail) 1)
                       (let ((t0 (clamp-ts now-ms))) (if (fx< t0 0) 0 t0))))
               (next-hs (cons item (cdr tail))))
-         (res/Ok (make-browserstorage (browserstorage-partitions st) (browserstorage-total-bytes st)
+         (res/Ok (make-browserstorage (browserstorage-partitions st) (browserstorage-sites st) (browserstorage-total-bytes st)
                    (browserstorage-bookmarks st) next-hs))))))
   ;; Case-insensitive substring match for omnibox history autocomplete.
   (def- ascii-lo ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
@@ -446,17 +437,10 @@
   ;; Canonical Binary Snapshot Codec (ALST1 + IEEE CRC-32)
   ;; ===========================================================================
   (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
-      (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+    (strbuf-push-u32! sb v))
   ;; Signed 52-bit timestamp encoding (adds bias +1 so -1 session sentinel encodes cleanly as 0!).
   (def- push-i64! ((sb !strbuf) (v i64)) -> !strbuf
-    (let* ((cv (fx+ (clamp-ts v) 1))
-           (lo (fxand cv 4294967295))
-           (hi (fxand (fxshr cv 32) 4294967295))
-           ((s1 !strbuf) (push-u32! sb lo)))
-      (push-u32! s1 hi)))
+    (strbuf-push-u64! sb (fx+ (clamp-ts v) 1)))
   (def- push-lstr! ((sb !strbuf) (s str)) -> !strbuf
     (strbuf-push-str! (push-u32! sb (len s)) s))
   (def- enc-kv-pairs! ((kv (map str str)) (ks (list str)) (sb !strbuf)) -> !strbuf
@@ -469,7 +453,7 @@
     (if (null pks) sb
       (let* ((pk (car pks))
              (os (get parts pk))
-             (ks (enc/aml-sort-uniq-strs (map-keys (originstore-kv os))))
+             (ks (map-keys (originstore-kv os)))
              ((s1 !strbuf) (push-lstr! sb pk))
              ((s2 !strbuf) (push-u32! s1 (originstore-quota-bytes os)))
              ((s3 !strbuf) (push-u32! s2 (originstore-max-keys os)))
@@ -517,16 +501,23 @@
              ((s7 !strbuf) (push-lstr! s6 (nc/cookieentry-same-site c)))
              ((s8 !strbuf) (push-i64! s7 (nc/cookieentry-expires-ms c))))
         (enc-cookies! cm (cdr ks) s8))))
-  ;; Shared predicate validating HttpCache entry fits exact ALST1 snapshot caps & contains no control/pipe chars.
+  ;; ALST1 metadata forbids controls. Key components also exclude the pipe separator.
+  (def- snap-field? ((s str) (cap i64)) -> bool
+    (and (fx<= (len s) cap) (not (has-ctl? s 0 (len s)))))
+
+  ;; Accept may be empty, unlike the other cache and cookie key components.
+  (def- snap-key-field? ((s str) (min-len i64) (cap i64)) -> bool
+    (and (fx>= (len s) min-len) (snap-field? s cap) (not (has-pipe? s 0 (len s)))))
+
+  ;; ALST1 has no no-store flag: exclude such entries rather than restoring them as cacheable.
   (def- cache-entry-snap-ok? ((e nc/CacheEntry)) -> bool
-    (let ((o (nc/cacheentry-top-origin e)) (u0 (nc/cacheentry-url e)) (a (nc/cacheentry-accept e))
-          (ct (nc/cacheentry-content-type e)) (et (nc/cacheentry-etag e)) (bd (nc/cacheentry-body e)))
-      (and (fx> (len o) 0) (fx<= (len o) 512) (not (has-ctl? o 0 (len o))) (not (has-pipe? o 0 (len o)))
-           (fx> (len u0) 0) (fx<= (len u0) 2048) (not (has-ctl? u0 0 (len u0))) (not (has-pipe? u0 0 (len u0)))
-           (fx<= (len a) 256) (not (has-ctl? a 0 (len a))) (not (has-pipe? a 0 (len a)))
-           (fx<= (len ct) 128) (not (has-ctl? ct 0 (len ct)))
-           (fx<= (len et) 256) (not (has-ctl? et 0 (len et)))
-           (fx<= (len bd) 1048576))))
+    (and (not (nc/cacheentry-no-store e))
+         (snap-key-field? (nc/cacheentry-top-origin e) 1 512)
+         (snap-key-field? (nc/cacheentry-url e) 1 2048)
+         (snap-key-field? (nc/cacheentry-accept e) 0 256)
+         (snap-field? (nc/cacheentry-content-type e) 128)
+         (snap-field? (nc/cacheentry-etag e) 256)
+         (fx<= (len (nc/cacheentry-body e)) 1048576)))
   (def- filter-cache-keys ((cm (map str nc/CacheEntry)) (ks (list str)) (rem i64) (bytes i64) (acc (list str))) -> (list str)
     (if (or (null ks) (fx<= rem 0))
       (reverse acc)
@@ -538,14 +529,12 @@
     (or (lim/lim-se? ss "Strict") (lim/lim-se? ss "Lax") (lim/lim-se? ss "None") (fx= (len ss) 0)))
   ;; Shared predicate validating CookieEntry fits exact ALST1 snapshot caps & contains no control/pipe chars.
   (def- cookie-entry-snap-ok? ((c nc/CookieEntry)) -> bool
-    (let ((o (nc/cookieentry-top-origin c)) (h (nc/cookieentry-host c)) (p (nc/cookieentry-path c))
-          (nm (nc/cookieentry-name c)) (v (nc/cookieentry-value c)) (ss (nc/cookieentry-same-site c)))
-      (and (fx> (len o) 0) (fx<= (len o) 512) (not (has-ctl? o 0 (len o))) (not (has-pipe? o 0 (len o)))
-           (fx> (len h) 0) (fx<= (len h) 256) (not (has-ctl? h 0 (len h))) (not (has-pipe? h 0 (len h)))
-           (fx> (len p) 0) (fx<= (len p) 512) (not (has-ctl? p 0 (len p))) (not (has-pipe? p 0 (len p)))
-           (fx> (len nm) 0) (fx<= (len nm) 128) (not (has-ctl? nm 0 (len nm))) (not (has-pipe? nm 0 (len nm)))
-           (fx<= (len v) 4096) (not (has-ctl? v 0 (len v)))
-           (same-site-valid? ss))))
+    (and (snap-key-field? (nc/cookieentry-top-origin c) 1 512)
+         (snap-key-field? (nc/cookieentry-host c) 1 256)
+         (snap-key-field? (nc/cookieentry-path c) 1 512)
+         (snap-key-field? (nc/cookieentry-name c) 1 128)
+         (snap-field? (nc/cookieentry-value c) 4096)
+         (same-site-valid? (nc/cookieentry-same-site c))))
   (def- filter-cookie-keys ((cm (map str nc/CookieEntry)) (ks (list str)) (rem i64) (acc (list str))) -> (list str)
     (if (or (null ks) (fx<= rem 0))
       (reverse acc)
@@ -559,13 +548,14 @@
     (let* ((st (storagesnapshot-storage snap))
            (ca (storagesnapshot-cache snap))
            (cj (storagesnapshot-cookies snap))
-           (pks (enc/aml-sort-uniq-strs (map-keys (browserstorage-partitions st))))
+           ;; String map-keys are already unique and sorted in canonical byte order.
+           (pks (map-keys (browserstorage-partitions st)))
            (bs (browserstorage-bookmarks st))
            (hs (browserstorage-history st))
            (cks (filter-cache-keys (nc/httpcache-entries ca)
-                  (enc/aml-sort-uniq-strs (map-keys (nc/httpcache-entries ca))) (MAX-CACHE-ENTRIES) 0 nil))
+                  (map-keys (nc/httpcache-entries ca)) (MAX-CACHE-ENTRIES) 0 nil))
            (kks (filter-cookie-keys (nc/cookiejar-entries cj)
-                  (enc/aml-sort-uniq-strs (map-keys (nc/cookiejar-entries cj))) (MAX-COOKIES) nil))
+                  (map-keys (nc/cookiejar-entries cj)) (MAX-COOKIES) nil))
            ((s0 !strbuf) (strbuf-new 256))
            ((s1 !strbuf) (strbuf-push-str! s0 "ALST"))
            ((s2 !strbuf) (push-u32! s1 1))
@@ -579,33 +569,29 @@
            ((s10 !strbuf) (enc-cache-ents! (nc/httpcache-entries ca) cks s9))
            ((s11 !strbuf) (push-u32! s10 (len kks)))
            ((s12 !strbuf) (enc-cookies! (nc/cookiejar-entries cj) kks s11))
-           (body (strbuf-to-str s12))
-           (crc (crc32-ieee-str 0 body 0 (len body)))
-           (out (strbuf-to-str (push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
-      (if (fx> (len out) (MAX-SNAPSHOT-BYTES))
+           (body (strbuf-to-str s12)))
+      ;; Reject oversize snapshots before hashing or copying the body into the final string.
+      (if (fx> (len body) (fx- (MAX-SNAPSHOT-BYTES) 4))
         (res/Err "ERR_STORAGE_SNAP: encoded snapshot exceeds 16 MiB limit")
-        (res/Ok out))))
+        (res/Ok (cat body (bytes-u32 (crc32-ieee-str 0 body 0 (len body))))))))
   ;; Decoder state tracking byte cursor.
   (struct DecStr (s str) (pos i64))
   (def- dec-u32 ((raw str) (pos i64) (end i64)) -> (res/Result (pair i64 i64) str)
     (if (fx> (fx+ pos 4) end)
       (res/Err "ERR_STORAGE_SNAP: truncated u32")
-      (res/Ok (cons (enc/aml-u32-le-str raw pos) (fx+ pos 4)))))
+      (res/Ok (cons (bytes-u32-at raw pos) (fx+ pos 4)))))
   (def- dec-i64 ((raw str) (pos i64) (end i64)) -> (res/Result (pair i64 i64) str)
     (if (fx> (fx+ pos 8) end)
       (res/Err "ERR_STORAGE_SNAP: truncated i64")
-      (let* ((lo (enc/aml-u32-le-str raw pos))
-             (hi (enc/aml-u32-le-str raw (fx+ pos 4)))
+      (let* ((lo (bytes-u32-at raw pos))
+             (hi (bytes-u32-at raw (fx+ pos 4)))
              (raw-v (fxor lo (fxshl hi 32))))
         (if (or (fx> hi 1048576) (fx> raw-v (fx+ (MAX-SAFE-TS) 1)))
           (res/Err "ERR_STORAGE_SNAP: i64 timestamp out of safe range")
           (res/Ok (cons (fx- raw-v 1) (fx+ pos 8)))))))
   ;; Validate partition key has exact `origin1|origin2` format (single pipe, non-empty halves, no ctl bytes).
   (def- find-pipe-pos ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((fx= (lim/lim-b-at s i) 124) i)
-      (t (find-pipe-pos s (fx+ i 1) n))))
+    (bytes-find-byte-in s i n 124))
   (def- valid-part-key? ((pk str)) -> bool
     (let* ((n (len pk))
            (pp (find-pipe-pos pk 0 n)))
@@ -643,9 +629,10 @@
   ;; Decode and validate all storage partitions in ALST1 snapshot, enforcing per-site count (<=16),
   ;; per-site byte cap (<=1 MiB), and global byte cap (<=4 MiB) identically to runtime `storage-kv-set`.
   (def- dec-parts-loop ((raw str) (pos i64) (end i64) (rem i64)
-                        (parts (map str OriginStore)) (tot i64)) -> (res/Result (tuple (map str OriginStore) i64 i64) str)
+                        (parts (map str OriginStore)) (tot i64) (sites (map str (pair i64 i64))))
+      -> (res/Result (tuple (map str OriginStore) i64 i64 (map str (pair i64 i64))) str)
     (if (fx<= rem 0)
-      (res/Ok (vec parts tot pos))
+      (res/Ok (vec parts tot pos sites))
       (match (dec-lstr raw pos end (MAX-PART-KEY-BYTES))
         ((res/Err e) (res/Err e))
         ((res/Ok pkd)
@@ -661,11 +648,10 @@
                       (match (dec-u32 raw (cdr mkp) end)
                         ((res/Err e) (res/Err e))
                         ((res/Ok kcp)
-                          (let ((q (clamp-quota (car qp)))
-                                (mk (let ((m (car mkp))) (if (or (fx< m 1) (fx> m (DEFAULT-MAX-KEYS))) (DEFAULT-MAX-KEYS) m)))
-                                (kc (car kcp)))
-                            (if (fx> kc mk)
-                              (res/Err "ERR_STORAGE_SNAP: partition key count exceeds limit")
+                          (let ((q (car qp)) (mk (car mkp)) (kc (car kcp)))
+                            ;; Restore the exact positive quota, including quotas smaller than 1 KiB.
+                            (if (or (fx< q 1) (fx> q (MAX-QUOTA-BYTES)) (fx< mk 1) (fx> mk (DEFAULT-MAX-KEYS)) (fx> kc mk))
+                              (res/Err "ERR_STORAGE_SNAP: invalid partition quota or key count")
                               (match (dec-kv-loop raw (cdr kcp) end kc q (map) 0)
                                 ((res/Err e) (res/Err e))
                                 ((res/Ok kvres)
@@ -674,7 +660,7 @@
                                          (p1 (vec-ref kvres 2))
                                          (tot1 (fx+ tot used))
                                          (site-key (origin-str-to-site pk))
-                                         (su (site-usage parts site-key)))
+                                         (su (get-or sites site-key (cons 0 0))))
                                     (cond
                                       ((fx>= (car su) (MAX-PARTITIONS-PER-SITE))
                                        (res/Err "ERR_STORAGE_SNAP: per-site partition cap exceeded"))
@@ -684,7 +670,8 @@
                                        (res/Err "ERR_STORAGE_SNAP: total storage exceeds ceiling"))
                                       (t
                                        (dec-parts-loop raw p1 end (fx- rem 1)
-                                         (put parts pk (make-originstore kv used q mk)) tot1))))))))))))))))))))
+                                         (put parts pk (make-originstore kv used q mk)) tot1
+                                         (put sites site-key (cons (fx+ (car su) 1) (fx+ (cdr su) used)))))))))))))))))))))))
   (def- dec-bms-loop ((raw str) (pos i64) (end i64) (rem i64) (seen (map str bool)) (acc (list Bookmark)))
       -> (res/Result (pair (list Bookmark) i64) str)
     (if (fx<= rem 0)
@@ -761,7 +748,7 @@
                    (match (dec-i64 raw (cdr p2) end)
                      ((res/Err e) (res/Err e))
                      ((res/Ok ep)
-                      (let* ((k (cat (cat (cat (cat (at s1 0) "|") (at s1 1)) "|") (at s1 2)))
+                      (let* ((k (nc/http-cache-key (at s1 0) (at s1 1) (at s1 2)))
                              (bd (at s2 2))
                              (b1 (fx+ bytes (len bd)))
                              (ce (nc/make-cacheentry k (at s1 0) (at s1 1) (at s1 2)
@@ -804,13 +791,13 @@
       (cond
         ((or (fx< n 28) (fx> n (MAX-SNAPSHOT-BYTES)))
          (res/Err "ERR_STORAGE_SNAP: snapshot size out of bounds"))
-        ((not (lim/lim-se? (sub raw 0 4) "ALST"))
+        ((not (string-eq-at raw 0 "ALST"))
          (res/Err "ERR_STORAGE_SNAP: invalid ALST magic"))
-        ((not (fx= (enc/aml-u32-le-str raw 4) 1))
+        ((not (fx= (bytes-u32-at raw 4) 1))
          (res/Err "ERR_STORAGE_SNAP: unsupported snapshot version"))
         (t
          (let* ((end (fx- n 4))
-                (want-crc (enc/aml-u32-le-str raw end))
+                (want-crc (bytes-u32-at raw end))
                 (got-crc (crc32-ieee-str 0 raw 0 end)))
            (if (not (fx= want-crc got-crc))
              (res/Err "ERR_STORAGE_SNAP: CRC-32 mismatch")
@@ -821,7 +808,7 @@
       ((res/Ok pcp)
        (if (fx> (car pcp) (MAX-PARTITIONS))
          (res/Err "ERR_STORAGE_SNAP: partition count exceeds ceiling")
-         (match (dec-parts-loop raw (cdr pcp) end (car pcp) (map) 0)
+         (match (dec-parts-loop raw (cdr pcp) end (car pcp) (map) 0 (map))
            ((res/Err e) (res/Err e))
            ((res/Ok pres)
             (match (dec-u32 raw (vec-ref pres 2) end)
@@ -841,7 +828,7 @@
                            ((res/Err e) (res/Err e))
                            ((res/Ok hres)
                             (dec-snap-tail raw (cdr hres) end
-                              (make-browserstorage (vec-ref pres 0) (vec-ref pres 1)
+                              (make-browserstorage (vec-ref pres 0) (vec-ref pres 3) (vec-ref pres 1)
                                 (car bres) (car hres)))))))))))))))))))
   (def- dec-snap-tail ((raw str) (pos i64) (end i64) (st BrowserStorage)) -> (res/Result StorageSnapshot str)
     (match (dec-u32 raw pos end)
@@ -892,12 +879,12 @@
       (reverse acc)
       (let* ((pk (car pks))
              (kv (originstore-kv (get parts pk)))
-             (ks (enc/aml-sort-uniq-strs (map-keys kv))))
+             (ks (map-keys kv)))
         (parts-to-wal parts (cdr pks) (part-kv-to-wal pk kv ks acc)))))
   ;; Export the bounded portable WAL snapshot (bookmarks, history, and partitioned KV within WAL limits:
   ;; <= 256 bookmarks, <= 512 history, <= 1024 KV, <= 4096 B strings, <= 2 MiB) into ADML v1 WAL bytes.
   (def storage-export-wal ((st BrowserStorage) (salt str)) -> (res/Result str str)
-    (let* ((pks (enc/aml-sort-uniq-strs (map-keys (browserstorage-partitions st))))
+    (let* ((pks (map-keys (browserstorage-partitions st)))
            (bms (bms-to-wal (browserstorage-bookmarks st) nil))
            (hs (hist-to-wal (browserstorage-history st) nil))
            (kvs (parts-to-wal (browserstorage-partitions st) pks nil))
@@ -916,7 +903,8 @@
        (let* ((parts (browserstorage-partitions st))
               (exists? (has parts pk))
               (site-key (origin-str-to-site pk))
-              (su (site-usage parts site-key))
+              (sites (browserstorage-sites st))
+              (su (get-or sites site-key (cons 0 0)))
               (site-cnt (car su))
               (site-used (cdr su)))
          (cond
@@ -947,7 +935,8 @@
                 (t
                  (let ((os1 (make-originstore (put kv key val) next-u
                               (originstore-quota-bytes os) (originstore-max-keys os))))
-                   (res/Ok (make-browserstorage (put parts pk os1) next-tot
+                   (res/Ok (make-browserstorage (put parts pk os1)
+                             (put sites site-key (cons (if exists? site-cnt (fx+ site-cnt 1)) next-su)) next-tot
                              (browserstorage-bookmarks st) (browserstorage-history st)))))))))))))
   ;; Replay all WAL KV entries in order into BrowserStorage.
   (def- import-wal-kv-loop ((kvs (list (pair str (pair str str)))) (st BrowserStorage))

@@ -35,22 +35,22 @@
   ;; Check directional capability authorization for subresource kind against tab cap-mask and allowlist.
   ;; Fails closed on any unknown SubKind outside {SUB-IMAGE, SUB-STYLE, SUB-FONT}.
   (def- sub-cap-ok? ((kind i64) (cap-mask i64) (tab-orig u/Origin) (target u/SafeUrl)
-                     (allow-origins (list str))) -> bool
+                     (allow-origins (map str bool))) -> bool
     (let* ((torig (u/safeurl-origin target))
-           (same? (u/origin-same? tab-orig torig))
-           (in-allow? (_cu/str-in-list? (u/origin-to-str torig) allow-origins))
            (valid-kind? (or (fx= kind (SUB-IMAGE)) (fx= kind (SUB-STYLE)) (fx= kind (SUB-FONT)))))
       (cond
         ((not valid-kind?) nil)
         ((fx= (u/safeurl-scheme-id target) (vs/SCHEME-DATA-IMG))
          (fx= kind (SUB-IMAGE)))
-        (same? (not (fx= (fxand cap-mask (lim/CAP-NET-SAME-ORIGIN)) 0)))
-        ((fx= kind (SUB-IMAGE))
-         (and (not (fx= (fxand cap-mask (lim/CAP-IMG-ALLOWLIST)) 0)) in-allow?))
+        ((u/origin-same? tab-orig torig) (not (fx= (fxand cap-mask (lim/CAP-NET-SAME-ORIGIN)) 0)))
         (t
-         (and (not (fx= (fxand cap-mask (lim/CAP-NET-ALLOWLIST)) 0)) in-allow?)))))
+         (let ((bit (if (fx= kind (SUB-IMAGE)) (lim/CAP-IMG-ALLOWLIST) (lim/CAP-NET-ALLOWLIST))))
+           (and (not (fx= (fxand cap-mask bit) 0)) (has allow-origins (u/origin-to-str torig))))))))
+  ;; Index once per plan rather than walking the allowlist for every candidate.
+  (def- origin-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (origin-set (cdr xs) (put acc (car xs) t))))
   ;; Plan and admit a list of `(kind . raw-url)` subresources under UrlPolicy, mixed-content, capabilities & caps.
-  (def- plan-loop ((items (list (pair i64 str))) (base u/SafeUrl) (cap-mask i64) (allow-origins (list str))
+  (def- plan-loop ((items (list (pair i64 str))) (base u/SafeUrl) (cap-mask i64) (allow-origins (map str bool))
                    (upol u/UrlPolicy) (max-n i64) (next-id i64) (ok-cnt i64)
                    (ok (list SubPlan)) (bad (list (pair str str)))) -> SubReport
     (if (null items)
@@ -78,7 +78,7 @@
   (def subresource-plan-urls ((items (list (pair i64 str))) (base u/SafeUrl) (cap-mask i64)
                               (allow-origins (list str)) (upol u/UrlPolicy) (limits lim/BrowserLimits)) -> SubReport
     (let ((l (lim/browser-clamp-limits limits)))
-      (plan-loop items base cap-mask allow-origins upol (lim/browserlimits-max-subresources l) 1 0 nil nil)))
+      (plan-loop items base cap-mask (origin-set allow-origins (map)) upol (lim/browserlimits-max-subresources l) 1 0 nil nil)))
   ;; Decode untrusted image bytes (PNG/JPEG/GIF/WebP/BMP/sanitized-SVG) via `decode.aln` and register the
   ;; verified `BitmapAsset` into `sess` tagged with `sess`'s exact active domain and generation.
   (def subresource-ingest-image ((s sess/BrowserSession) (asset-id i64) (raw-bytes str))

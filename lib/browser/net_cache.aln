@@ -9,9 +9,10 @@
 ;;;   3. SSE parser enforces strict line/event/byte budgets under BrowserLimits.
 
 (module browser.net_cache
-  (export CAP-NET-WS CAP-NET-SSE CAP-WASM CacheEntry make-cacheentry cacheentry-p cacheentry-key cacheentry-top-origin cacheentry-url cacheentry-accept cacheentry-status cacheentry-content-type cacheentry-etag cacheentry-body cacheentry-expires-ms HttpCache make-httpcache httpcache-entries httpcache-order httpcache-bytes http-cache-new http-cache-lookup http-cache-lookup-stale http-cache-put http-cache-conditional-headers http-cache-parse-max-age http-cache-has-no-store? http-cache-has-no-cache? http-cache-vary-uncacheable? CookieEntry make-cookieentry cookieentry-top-origin cookieentry-host cookieentry-path cookieentry-name cookieentry-value cookieentry-secure cookieentry-http-only cookieentry-same-site cookieentry-expires-ms CookieJar make-cookiejar cookiejar-entries cookiejar-count cookie-jar-new cookie-jar-set-header cookie-jar-set-header-at cookie-jar-build-header cookie-jar-build-header-at SseEvent sseevent-id sseevent-event sseevent-data sse-parse-events ws-url-allowed? sse-url-allowed? pool-partition-key site-pool-key pool-partitions-disjoint?)
+  (export CAP-NET-WS CAP-NET-SSE CAP-WASM CacheEntry make-cacheentry cacheentry-p cacheentry-key cacheentry-top-origin cacheentry-url cacheentry-accept cacheentry-status cacheentry-content-type cacheentry-etag cacheentry-body cacheentry-expires-ms cacheentry-no-store HttpCache make-httpcache httpcache-entries httpcache-order httpcache-bytes http-cache-new http-cache-key http-cache-lookup http-cache-lookup-stale http-cache-put http-cache-conditional-headers http-cache-parse-max-age http-cache-has-no-store? http-cache-has-no-cache? http-cache-vary-uncacheable? CookieEntry make-cookieentry cookieentry-top-origin cookieentry-host cookieentry-path cookieentry-name cookieentry-value cookieentry-secure cookieentry-http-only cookieentry-same-site cookieentry-expires-ms CookieJar make-cookiejar cookiejar-entries cookiejar-count cookie-jar-new cookie-jar-set-header cookie-jar-set-header-at cookie-jar-build-header cookie-jar-build-header-at SseEvent sseevent-id sseevent-event sseevent-data sse-parse-events ws-url-allowed? sse-url-allowed? pool-partition-key site-pool-key pool-partitions-disjoint?)
 
   (import result :as res)
+  (import unicode_utf8 :as utf)
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
@@ -174,10 +175,9 @@
       "opaque:null"
       (cat (cat (cat (cat (u/origin-scheme o) "://") (u/origin-host o)) ":") (str (u/origin-port o)))))
 
-  ;; Length-prefixed collision-free cache key binding (top-origin, url, accept).
-  (def- http-cache-key ((top-origin u/Origin) (canonical-url str) (accept str)) -> str
-    (let ((ok (orig-key top-origin)))
-      (cat (cat (cat (cat (cat (cat (cat (cat (str (len ok)) ":") ok) "|") (str (len accept))) ":") accept) "|") canonical-url)))
+  ;; Live and snapshot-restored entries share a length-prefixed (serialized origin, accept, URL) key.
+  (def http-cache-key ((origin-key str) (canonical-url str) (accept str)) -> str
+    (cat (str (len origin-key)) ":" origin-key "|" (str (len accept)) ":" accept "|" canonical-url))
 
   ;; True when byte is a Cache-Control directive separator (comma or ASCII whitespace).
   (def- cc-sep? ((b i64)) -> bool
@@ -327,17 +327,27 @@
         imax
         (fx+ now-ms delta-ms))))
 
-  ;; Check whether any comma-separated Vary header token lies outside the cache key (`accept` / `accept-encoding`).
+  ;; Accept is keyed; net_live fixes Accept-Encoding for all requests. Compare in place and trim
+  ;; only HTTP OWS, never CR/LF. Every other non-empty field (including Origin) prevents reuse.
   (def- vary-tokens-bad? ((s str) (pos i64) (n i64)) -> bool
     (if (fx>= pos n)
       nil
       (let* ((cm (find-byte s 44 pos n))
              (end (if (fx< cm 0) n cm))
-             (tok (bytes-ascii-downcase (trim-s (sub s pos end))))
-             (nxt (if (fx< cm 0) n (fx+ cm 1))))
-        (if (or (fx= (len tok) 0) (se? tok "accept") (se? tok "accept-encoding"))
+             (lo (vary-lo s pos end)) (size (fx- (vary-hi s lo end) lo))
+             (nxt (fx+ end 1)))
+        (if (or (fx= size 0) (and (fx= size 6) (_cu/ci-match? s lo "accept" 0 6))
+                (and (fx= size 15) (_cu/ci-match? s lo "accept-encoding" 0 15)))
           (vary-tokens-bad? s nxt n)
           t))))
+
+  ;; Skip leading OWS without copying a Vary member.
+  (def- vary-lo ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (_cu/ws-byte-p (byte s i))) (vary-lo s (fx+ i 1) end) i))
+
+  ;; Exclude trailing OWS, leaving any invalid control bytes for validation.
+  (def- vary-hi ((s str) (lo i64) (i i64)) -> i64
+    (if (and (fx> i lo) (_cu/ws-byte-p (byte s (fx- i 1)))) (vary-hi s lo (fx- i 1)) i))
 
   ;; True when Vary header names `*` or any request header not represented in the cache key (e.g. Cookie, Authorization).
   (def http-cache-vary-uncacheable? ((vary str)) -> bool
@@ -347,39 +357,25 @@
   ;; Opaque top-origins NEVER share cache slots (always return nil -- Neon M6 / Opus L fix!).
   (def http-cache-lookup ((c HttpCache) (top-origin u/Origin) (canonical-url str)
                           (accept str) (now-ms i64)) -> (? CacheEntry)
-    (if (u/origin-opaque top-origin)
-      nil
-      (let* ((k (http-cache-key top-origin canonical-url accept))
-             (es (httpcache-entries c)))
-        (if (not (has es k))
-          nil
-          (let ((ce (get es k)))
-            (if (and (not (cacheentry-no-store ce)) (fx< now-ms (cacheentry-expires-ms ce)))
-              ce
-              nil))))))
+    (let ((ce (http-cache-lookup-stale c top-origin canonical-url accept)))
+      (if (and (not (null ce)) (fx>= now-ms 0) (fx< now-ms (cacheentry-expires-ms ce))) ce nil)))
 
   ;; Lookup stale (or fresh) cache entry for 304 Not Modified revalidation (opaque origins always return nil).
   (def http-cache-lookup-stale ((c HttpCache) (top-origin u/Origin) (canonical-url str)
                                 (accept str)) -> (? CacheEntry)
     (if (u/origin-opaque top-origin)
       nil
-      (let* ((k (http-cache-key top-origin canonical-url accept))
+      (let* ((k (http-cache-key (orig-key top-origin) canonical-url accept))
              (es (httpcache-entries c)))
-        (if (has es k) (get es k) nil))))
+        (if (has es k) (let ((ce (get es k))) (if (cacheentry-no-store ce) nil ce)) nil))))
 
   ;; Build conditional revalidation headers (`If-None-Match`) when a stale ETag entry exists for this origin.
   (def http-cache-conditional-headers ((c HttpCache) (top-origin u/Origin) (canonical-url str)
                                        (accept str)) -> (list (pair str str))
-    (if (u/origin-opaque top-origin)
-      nil
-      (let* ((k (http-cache-key top-origin canonical-url accept))
-             (es (httpcache-entries c)))
-        (if (not (has es k))
-          nil
-          (let ((et (cacheentry-etag (get es k))))
-            (if (and (fx> (len et) 0) (not (has-ctl-bytes? et 0 (len et))))
-              (list (cons "If-None-Match" et))
-              nil))))))
+    (let* ((ce (http-cache-lookup-stale c top-origin canonical-url accept))
+           (et (if (null ce) "" (cacheentry-etag ce))))
+      (if (and (fx> (len et) 0) (not (has-ctl-bytes? et 0 (len et))))
+        (list (cons "If-None-Match" et)) nil)))
 
   ;; Compact stale tombstone entries from the Okasaki queue when dead entries exceed live entries.
   (def- cache-compact-q ((es (map str CacheEntry)) (kg (map str i64)) (qf (list (pair i64 str)))
@@ -436,29 +432,24 @@
       (bind ((raw-age i64) (no-store? bool) (no-cache? bool)) (scan-cc-all cache-ctrl 0 (len cache-ctrl) 0 nil nil nil nil)
         (match c
           ((HttpCacheImpl es0 kg0 qf0 qb0 ql0 ng0 bytes0 max-e max-b)
-           (if no-store?
-             (if (fx= (len es0) 0) c (cache-evict-key c (http-cache-key top-origin canonical-url accept)))
-             (let ((max-age (if no-cache? 0 raw-age))
-                   (blen (len body)))
-               (if (or (and (fx<= max-age 0) (fx= (len etag) 0))
-                       (fx> blen max-b)
-                       (has-ctl-bytes? etag 0 (len etag)))
-                 c
-                 (let* ((k (http-cache-key top-origin canonical-url accept))
-                        (existed? (has es0 k))
-                        (b0 (if existed? (fx- bytes0 (len (cacheentry-body (get es0 k)))) bytes0))
-                        (es1 (if existed? (del es0 k) es0))
-                        (kg1 (if existed? (del kg0 k) kg0))
-                        (ev (cache-evict es1 kg1 qf0 qb0 ql0 (if (fx< b0 0) 0 b0) blen max-e max-b))
-                        (exp-ms (if (fx<= max-age 0)
-                                  (if (fx< now-ms 0) now-ms 0)
-                                  (sat-add-ms now-ms (fx* max-age 1000))))
-                        (ce (make-cacheentry k (orig-key top-origin) canonical-url accept status
-                              content-type etag body exp-ms nil))
-                        (g ng0))
-                   (cache-compact-q (put (at ev 0) k ce) (put (at ev 1) k g)
-                     (at ev 2) (cons (cons g k) (at ev 3)) (fx+ (at ev 4) 1) (fx+ g 1)
-                     (fx+ (at ev 5) blen) max-e max-b))))))))))
+           (let ((max-age (if no-cache? 0 raw-age)) (blen (len body)))
+             ;; An unretainable replacement must not leave the old body or validator reusable.
+             (if (or no-store? (and (fx<= max-age 0) (fx= (len etag) 0))
+                     (fx> blen max-b) (has-ctl-bytes? etag 0 (len etag)))
+               (if (fx= (len es0) 0) c (cache-evict-key c (http-cache-key (orig-key top-origin) canonical-url accept)))
+               (let* ((origin (orig-key top-origin)) (k (http-cache-key origin canonical-url accept))
+                      (existed? (has es0 k))
+                      (b0 (if existed? (fx- bytes0 (len (cacheentry-body (get es0 k)))) bytes0))
+                      (es1 (if existed? (del es0 k) es0))
+                      (kg1 (if existed? (del kg0 k) kg0))
+                      (ev (cache-evict es1 kg1 qf0 qb0 ql0 (if (fx< b0 0) 0 b0) blen max-e max-b))
+                      (exp-ms (if (fx<= max-age 0)
+                                (if (fx< now-ms 0) now-ms 0)
+                                (sat-add-ms now-ms (fx* max-age 1000))))
+                      (ce (make-cacheentry k origin canonical-url accept status content-type etag body exp-ms nil)))
+                 (cache-compact-q (put (at ev 0) k ce) (put (at ev 1) k ng0)
+                   (at ev 2) (cons (cons ng0 k) (at ev 3)) (fx+ (at ev 4) 1) (fx+ ng0 1)
+                   (fx+ (at ev 5) blen) max-e max-b)))))))))
 
   ;; --- Strict First-Party Partitioned Cookie Jar (ZERO Third-Party Cookies!) ---
 
@@ -702,9 +693,13 @@
            (n (len body)))
       (if (fx> n (lim/browserlimits-max-response-bytes l))
         (res/Err "ERR_LIMIT: SSE stream exceeds max_response_bytes")
-        (let ((start (if (and (fx>= n 3) (fx= (lim/lim-b-at body 0) 239) (fx= (lim/lim-b-at body 1) 187) (fx= (lim/lim-b-at body 2) 191))
-                       3 0)))
-          (res/Ok (sse-loop body start n "" "" nil nil 0 1024))))))
+        (match (utf/sanitize body)
+          ((res/Err e) (res/Err e))
+          ((res/Ok s)
+           (let ((start (if (and (fx>= n 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)) 3 0)))
+             (if (fx> (len s) (lim/browserlimits-max-response-bytes l))
+               (res/Err "ERR_LIMIT: decoded SSE exceeds max_response_bytes")
+               (res/Ok (sse-loop s start (len s) "" "" nil nil 0 1024)))))))))
 
   ;; --- Protocol Capability Gates (WS / SSE) ---
 
