@@ -1217,8 +1217,9 @@
         \"pthread_getspecific\" 0 key))) (if (== tc 0) (progn (call-void \"rt_lib_lock_release\") (ret 0)))
         (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0)
         (!= (load i64 (i64->ptr (+ tc 65496)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70064)) 0) 0) (!= (load
-        i64 (i64->ptr (+ tc 70056)) 0) 0)) (progn (call-void \"rt_lib_lock_release\") (ret -1))) (let ((hp0
-        i64 (load i64 (i64->ptr (+ tc 70016)) 0)) (ct0 i64 (load i64 (i64->ptr (+ tc 208)) 0))) (call-void
+        i64 (i64->ptr (+ tc 70056)) 0) 0) (!= (load i64 (i64->ptr (+ tc 73704)) 0) 0)) (progn
+        (call-void \"rt_lib_lock_release\") (ret -1))) (let ((hp0 i64 (load i64
+        (i64->ptr (+ tc 70016)) 0)) (ct0 i64 (load i64 (i64->ptr (+ tc 208)) 0))) (call-void
         \"rt_lib_lock_release\") (let ((old_raw i64 (load i64 (i64->ptr (+ tc 73800)) 0)) (plan i64 (call
         \"rt_lib_thread_trim_plan\" tc hp0 ct0))) (if (!= plan 0) (let* ((em0 i64 (load i64 (i64->ptr (+ tc
         320)) 0)) (rc i64 (call \"rt_lib_run_trim_gc_on_tc\" tc))) (store i64 (i64->ptr (+ tc 320)) 0 em0) (store i64 (i64->ptr (+ tc 73936)) 0 0)

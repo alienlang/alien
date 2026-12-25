@@ -988,11 +988,13 @@
 ;; Bridge Linux memory, open, RNG, clock, and futex calls to native APIs.
 (def- xa-air-rt-pal-compat-memory-and-time ()
   '(
-    (parse-s "rt_pal_sys_mmap" (($x7 addr sz prot flags fd off)) (i64) (attrs noguard)
-      "(routine \"rt_pal_sys_mmap\" (($x7 addr sz prot flags fd off)) i64 (impl (apple ($x9 (dfl (if (!=
-        (and flags 1) 0) 1 2)) ($x12 (and flags 16) (set! dfl (or dfl 16))) ($x15 (!= (and flags 32) 0)
+    (parse-s "rt_pal_sys_mmap" (($x7 addr sz prot flags fd off)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_pal_sys_mmap\" (($x7 addr sz prot flags fd off)) -> (i64)
+        (attrs noguard no-tc) (impl (apple ($x9 (dfl (if (!= (and flags 1) 0) 1 2))
+        ($x12 (and flags 16) (set! dfl (or dfl 16))) ($x15 (!= (and flags 32) 0)
         dfl (or dfl 4096)) ($x9 (m (call-ext-raw \"mmap\" 0 addr sz prot dfl fd off)) (if (== m -1)
-        (tailcall \"rt_pal_neg_errno\")) (ret m)))) (portable (ret (sys mmap addr sz prot flags fd off)))))")
+        (tailcall \"rt_pal_neg_errno_raw\")) (ret m)))) (portable
+        (ret (sys mmap addr sz prot flags fd off)))))")
     (parse-s "rt_pal_sys_openat" (($x7 dirfd path lfl mode)) (i64) (attrs noguard)
       "(routine \"rt_pal_sys_openat\" (($x7 dirfd path lfl mode)) i64 (impl (apple ($x9 (pfl (and lfl 3))
       ($x15 (!= (and lfl 64) 0) pfl (or pfl 4)) ($x12 (and lfl 128) (set! pfl (or pfl 512)))
@@ -1013,8 +1015,9 @@
       "(routine \"rt_pal_sys_nanosleep\" (($x7 req rem)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
         (call-ext-raw \"nanosleep\" 0 req rem)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
         (portable (ret (sys nanosleep req rem)))))")
-    (parse-s "rt_pal_sys_futex" (($x7 addr op val ts_i u2 v3)) (i64) (attrs noguard)
-      "(routine \"rt_pal_sys_futex\" (($x7 addr op val ts_i u2 v3)) i64 (let ((cmd i64 (and op 127))) (if
+    (parse-s "rt_pal_sys_futex" (($x7 addr op val ts_i u2 v3)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_pal_sys_futex\" (($x7 addr op val ts_i u2 v3)) -> (i64)
+        (attrs noguard no-tc) (let ((cmd i64 (and op 127))) (if
       (or (== cmd 0) (== cmd 9)) ($x13 ts_i (tailcall \"rt_pal_futex_wait\" addr val -1) (let*
       ((tp ptr (i64->ptr ts_i)) ($x2 sec (load i64 tp 0) nsec (load i64 tp 8)))
       (if (or (< sec 0) (< nsec 0) (>= nsec 1000000000)) (ret -22)) ($x9 (ns (if

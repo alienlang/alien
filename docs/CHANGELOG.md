@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed races in the [multicore runtime](concurrency-guide.md):
+  - Actors: a detached `--lib` thread or failed `spawn` answers every monitor. Monitor nodes become
+    the `down` messages, so delivery allocates nothing.
+  - TCP: each connection has its own pending-byte counter, so unread bytes of closed connections no
+    longer count against new ones. A failed `node-listen` never exposes a node id and can be retried.
+  - Pool and large vectors: a failed pool start releases its lock, and a vector lent to a pool task is
+    never updated in place.
+
 - Moved the [audio_rt Wasm benchmark](../bench/audio_rt/README.md#wasm-benchmark) from JavaScript to Alien. A bridge
   of 80 lines remains for V8 and JavaScriptCore.
 

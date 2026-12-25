@@ -1610,7 +1610,8 @@
        (xcb-clobber (if (fx= base 16) (xcb-set-yh st1 r (xct-top)) st1) mask base (fx+ r 1))))
     (t (xcb-clobber st mask base (fx+ r 1)))))
 
-;; Check that every `gs:` TLS word read by `rt_x64_wr_slow` (gs:[65488/65496/320/40/56/272/73936/70112]) is public.
+;; Check that every `gs:` TLS word read by `rt_x64_wr_slow` is public:
+;; gs:[0/69632/65488/65496/320/40/56/272/73936/70112].
 (def- xcb-wr-slow-tc-check ((c xai-cfg-map) st (offs list) (where str) (sec bool))
   (if (null offs)
     (values c sec)
@@ -1619,9 +1620,11 @@
              (c2 (if s (xct-viol c1 (cat where ": secret thread-context word gs:[" (str (car offs)) "] read by rt_x64_wr_slow")) c1)))
         (xcb-wr-slow-tc-check c2 st (cdr offs) where (or sec s))))))
 
-;; True when `rt_x64_wr_slow` reads on `id` at offset 0 (header, bit-2 slab, or vector length/arena trailer) may see secrets.
-;; Unmodified runtime metadata containers (`dhdr` covers `[0..16)` on `"i64vec"`/`"str"`, `[0..8)` on `"sbuf"`) rely on the
-;; Level B heap-metadata-integrity boundary (runtime-owned `-40`/`+8`/`+min_totb`/`+totb` metadata disjoint from bounds-checked elements).
+;; True when `rt_x64_wr_slow` reads on `id` at offset 0 (header, bit-2 slab, or vector
+;; length/arena trailer) may see secrets. Unmodified runtime metadata containers (`dhdr` covers
+;; `[0..16)` on `"i64vec"`/`"str"`, `[0..8)` on `"sbuf"`) rely on the Level B
+;; heap-metadata-integrity boundary (runtime-owned `-40`/`-8`/`+8`/`+min_totb`/`+totb` metadata
+;; disjoint from bounds-checked elements).
 (def- xcb-wr-slow-id-sec ((c xai-cfg-map) (id str)) -> bool
   (let ((fv (xct-fld-load c (list id) 0 8)))
     (if (null fv)
@@ -1654,7 +1657,8 @@
          (obj (xcb-reg st 10))
          (c1 (xct-need-pub c obj "object pointer in r10 passed to rt_x64_wr_slow" where))
          (c2 (if (null (xct-so obj)) c1 (xct-viol c1 (cat where ": stack address in r10 passed to rt_x64_wr_slow (fail closed)")))))
-    (bind (c3 tc-sec) (xcb-wr-slow-tc-check c2 st (list 65488 65496 320 40 56 272 73936 70112) where nil)
+    (bind (c3 tc-sec) (xcb-wr-slow-tc-check c2 st
+                         (list 0 69632 65488 65496 320 40 56 272 73936 70112) where nil)
       (let* ((hdr-sec (or (not (equal (xct-po obj) 0))
                           (xav-list-any-p (lambda ((id str)) -> bool (xcb-wr-slow-id-sec c3 id)) (xct-base-ids obj))))
              (c4 (if hdr-sec (xct-viol c3 (cat where ": secret or unverified object header/slab read in r10 passed to rt_x64_wr_slow")) c3))

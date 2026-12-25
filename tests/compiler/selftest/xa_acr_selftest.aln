@@ -1150,6 +1150,8 @@
     (xa-sb-put "rt_acr_peer_hello" (list "i64"))
     (xa-sb-put "rt_w2p_tcl_reserve" (list "i64"))
     (xa-sb-put "rt_w2p_cpend_claim" (list "i64"))
+    (xa-sb-put "rt_w2p_cpend_slot" (list "i64"))
+    (xa-sb-put "rt_w2p_tcl_unreserve" nil)
     (xa-sb-put "rt_acr_parse_env_u64" (list "i64"))
     (xa-sb-put "rt_acr_now_ns" (list "i64"))
     (xa-sb-put "rt_acr_parse_sim_seed" (list "i64"))

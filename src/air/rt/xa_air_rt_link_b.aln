@@ -401,7 +401,8 @@
                              (cons '("rt_w1s_acr_arena_unspill" . "rt_lib_stop_threads_nopar") a0))))
                  (if (or (xa-air-rt-refs-use-wire-p u-both) (xa-air-rt-refs-use-wire-p extra-roots))
                    a1a
-                   (cons '("rt_w2p_msg_free_sbins" . "rt_lib_stop_threads_nopar") a1a)))
+                   (cons '("rt_w2p_mon_free" . "rt_lib_stop_threads_nopar")
+                     (cons '("rt_w2p_msg_free_sbins" . "rt_lib_stop_threads_nopar") a1a))))
                (xa-append-fast
                  '(("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar")
                    ("rt_w1s_acr_arena_unspill" . "rt_lib_stop_threads_nopar")
@@ -798,7 +799,8 @@
     ((and (stringp (car refs)) (string-eq-at (car refs) 0 "rt_acr_")) t)
     (t (xa-air-rt-refs-use-acr-p (cdr refs)))))
 
-;; True when a runtime symbol can encode wire messages (setting `msg+16` bit 60, the sole guard for `rt_w2p_msg_free_sbins`).
+;; True when a runtime symbol can encode wire messages (setting `msg+16` bit 60, the sole guard for `rt_w2p_msg_free_sbins`)
+;; or monitor an actor (the sole source of the 64-byte blocks `rt_w2p_msg_free` passes to `rt_w2p_mon_free`).
 (def- xa-air-rt-ref-uses-wire-p (nm)
   (and (stringp nm)
        (or (string-eq-at nm 0 "rt_b_spawn") (string-eq-at nm 0 "rt_b_send") (string-eq-at nm 0 "rt_b_recv")
@@ -1212,9 +1214,7 @@
 (def xa-air-rt-m4b-str-in-p (s xs)
   (cond ((null xs) nil) ((equal (car xs) s) t) (t (xa-air-rt-m4b-str-in-p s (cdr xs)))))
 
-;;; ============================================================================
 ;;; 7. Self-Test (xa-air-rt-selftest)
-;;; ============================================================================
 
 ;; Finds a lowered AIR function by exact string name in a module's function list.
 (def xa-air-rt-find-fn (fns nm)
@@ -2261,9 +2261,7 @@
             (abods (xa-air-rt-collect-arena-bodies roots nil)))
        (if (null abods) t (xa-air-rt-arena-walk-safe-p abods funs (map)))))))
 
-;;; ============================================================================
 ;;; Wasm32 Backward Delta-Worklist Liveness & Forward Delta-Removal Ssync Helpers
-;;; ============================================================================
 
 ;; Record predecessor `bi` into `!map` `preds` for every successor `s` in `succs`.
 (def xa-be-wasm-live-add-preds (succs bi (preds !map)) -> !map

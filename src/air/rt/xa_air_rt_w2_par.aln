@@ -1,4 +1,3 @@
-;;; ============================================================================
 ;;; xa_air_rt_w2_par.aln -- M4b Wave 2 Concurrency, Work-Steal Pool, Futures,
 ;;;                         Actors, Monitors & Distributed TCP in Alien-S v2
 ;;;
@@ -11,9 +10,7 @@
 ;;;   (xa-air-rt-w2p-data)     -> list of Alien-S v2 (data ...) forms
 ;;;   (xa-air-rt-w2p-routines) -> list of Alien-S v2 (routine ...) forms
 ;;;
-;;; ----------------------------------------------------------------------------
 ;;; Cross-Architecture Thread Spawn Trampoline Contract (rt_clone_thread)
-;;; ----------------------------------------------------------------------------
 ;;; Signature:
 ;;;   (call "rt_clone_thread" entry_fn_addr arg_i64 child_stack_top tc_ptr) -> i64
 ;;;     - Returns child TID (> 0) in parent, or -errno (< 0) on error.
@@ -41,9 +38,7 @@
 ;;;   Add "rt_clone_thread" -> (list "i64") to xa-air-rt-default-sigs (and
 ;;;   arity 4, nogc=nil/t in xa-be-x64-rt-abi / xa-be-a64-rt-abi).
 ;;;
-;;; ----------------------------------------------------------------------------
 ;;; Required Static RW .data / .bss Globals (accessed via sym-addr)
-;;; ----------------------------------------------------------------------------
 ;;;   Shared with Wave 1:
 ;;;     rt_perm_lock          (8B, init 0)
 ;;;     rt_perm_ptr           (8B, init 0)
@@ -92,19 +87,16 @@
 ;;;   Distributed TCP & Peer Transport:
 ;;;     rt_peer_lock          (8B, init 0)
 ;;;     rt_peer_buckets       (2048B = 256 qwords, init 0)
-;;;     rt_listen_fd          (8B, init -1)
+;;;     rt_listen_fd          (8B, init -1; -2 while one node-listen call sets up its socket)
 ;;;     rt_listen_port        (8B, init 0)
 ;;;     rt_tcp_conn_cnt       (8B, init 0)
 ;;;     rt_remote_pend        (8B, init 0)
 ;;;     rt_cpend_next         (8B, init 0)
-;;;     rt_conn_pend          (2048B = 256 qwords, init 0)
+;;;     rt_conn_pend          (2048B = 256 qwords, init 0; word 0 = overflow table address)
 ;;;     rt_hs_next            (8B, init 0)
 ;;;     rt_hs_slots           (256B = 32 qwords, init 0)
-;;; ============================================================================
 
-;;; ----------------------------------------------------------------------------
 ;;; Stage-0 Pure Helpers
-;;; ----------------------------------------------------------------------------
 
 ;; Stage-0 tail-recursive list append preserving element order without stack growth.
 (def- xa-air-rt-w2p-append (xs ys) (xa-obj-wasm-bs (reverse xs) ys))
@@ -121,9 +113,7 @@
 (def- xa-air-rt-w2p-lc256-rev (i acc)
   (if (< i 0) acc (xa-air-rt-w2p-lc256-rev (- i 1) (cons (if (or (< i 65) (> i 90)) i (+ i 32)) acc))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Public Export 1: Wave 2 Static Data Forms
-;;; ----------------------------------------------------------------------------
 
 ;; Public export returning Wave 2 Parallel static (data ...) forms: actor/future/network errors,
 ;; monitor/result symbols, ALNODE02 handshake tags, /proc or /sys paths, and the symbol-interning lowercase map.
@@ -144,16 +134,12 @@
           (data "rt_d_w2p_proc_task" "raw" "/proc/self/task/") (data "rt_d_w2p_localhost" "raw" "localhost")))
       reverse)))
 
-;;; ----------------------------------------------------------------------------
 ;;; Group 1: Locks, Perm Allocator, Thread TC, Symbol Multicore & Wire Codec
-;;; ----------------------------------------------------------------------------
 
 ;; Returns Wave 2 Parallel TTAS spinlocks, permanent allocator, multicore symbol interning,
 ;; per-thread TC/dead-thread reaping, shared-bin lifecycle, and cross-heap wire codec routines.
 
-;;; ----------------------------------------------------------------------------
 ;;; Group 1b: Symbol Interning Fast Paths
-;;; ----------------------------------------------------------------------------
 
 ;; Alien-S let* bindings for t = w & 0x7f.. and out = the i64 variable w with every ASCII A-Z byte lane folded to
 ;; a-z: the lane test ((t + 0x3f..) ^ (t + 0x25..)) & ~(w | 0x7f..) is branch-free and exact for all 256 byte
@@ -645,21 +631,24 @@
 (def- xa-air-rt-w2p-sym-routines-lazy ()
   (xa-air-rt-w2p-sym-routines-with (xa-air-rt-w1n-lazy-list (xa-air-rt-w2p-stail-raw) 'w2p nil nil)))
 
-;;; ----------------------------------------------------------------------------
 ;;; Actors, Mailboxes, Monitors & Spawn
-;;; ----------------------------------------------------------------------------
 
 ;; Compact Wave 2 actor runtime routines (part 1).
 (def- xa-air-rt-w2p-actor-g-1 ()
   '(
-    (parse-s "rt_w2p_mon_alloc" nil (i64) (attrs noguard)
-      "(routine\"rt_w2p_mon_alloc\"nil i64(let((lk i64(sym-addr\"rt_mon_fl_lock\"))(fl ptr(i64->ptr(sym-addr
-  \"rt_mon_freelist\"))))(call-void\"rt_spin_lock\"lk)($x9(n(load i64 fl 0))($x12 n(progn(store i64 fl 0($x6
-  n 8))(call-void\"rt_spin_unlock\"lk)(ret n))))(call-void\"rt_spin_unlock\"lk)(ret(call\"rt_perm_alloc\"16)
+    ;; Pop or allocate an sz-byte monitor node {watcher id, next}. One free list serves the
+    ;; process, so a build uses one size: 64 in the stock runtime, whose nodes double as the DOWN
+    ;; message (24-byte header + 33 payload bytes, block size 64), and 16 under ACR.
+    (parse-s "rt_w2p_mon_alloc" ((sz i64)) (i64) (attrs noguard)
+      "(routine\"rt_w2p_mon_alloc\"((sz i64))->(i64)(attrs noguard)(let((lk i64(sym-addr
+  \"rt_mon_fl_lock\"))(fl ptr(i64->ptr(sym-addr\"rt_mon_freelist\"))))(call-void
+  \"rt_spin_lock\"lk)($x9(n(load i64 fl 0))($x12 n(progn(store i64 fl 0($x6 n 8))(call-void
+  \"rt_spin_unlock\"lk)(ret n))))(call-void\"rt_spin_unlock\"lk)(ret(call\"rt_perm_alloc\"sz)
   )))")
-    (parse-s "rt_w2p_mon_free" ((n i64)) nil (attrs noguard)
-      "(routine\"rt_w2p_mon_free\"((n i64))-> nil(attrs noguard)(if(== n 0)(ret))(let((lk i64(sym-addr
-  \"rt_mon_fl_lock\"))(fl ptr(i64->ptr(sym-addr\"rt_mon_freelist\"))))(call-void\"rt_spin_lock\"lk)($x45 n 8
+    (parse-s "rt_w2p_mon_free" ((n i64)) nil (attrs noguard no-tc)
+      "(routine\"rt_w2p_mon_free\"((n i64))-> nil(attrs noguard no-tc)(if(== n 0)(ret))(let(
+  (lk i64(sym-addr\"rt_mon_fl_lock\"))(fl ptr(i64->ptr(sym-addr\"rt_mon_freelist\"))))
+  (call-void\"rt_spin_lock\"lk)($x45 n 8
   (load i64 fl 0))(store i64 fl 0 n)(call-void\"rt_spin_unlock\"lk)))")
     (parse-s "rt_w2p_actor_ensure_self" nil (i64) (attrs noguard)
       "(routine\"rt_w2p_actor_ensure_self\"nil i64($x8(tc(tc-load base)cur_act($x6(+ tc 264)0))($x14(!=
@@ -670,9 +659,10 @@
   $x48 act 40 1)(let*(($x2 alk(sym-addr\"rt_actor_lock\")bkt(and lid 1023))(slot ptr(i64->ptr(+(sym-addr
   \"rt_actor_buckets\")(shl bkt 3)))))(call-void\"rt_spin_lock\"alk)($x45 act 8(load i64 slot 0))(store-rel
   i64 slot 0 act)(call-void\"rt_spin_unlock\"alk))($x45(+ tc 264)0 act)(ret act)))))")
-    (parse-s "rt_w2p_actor_lookup" ((local_id i64)) (i64) (attrs noguard)
-      "(routine\"rt_w2p_actor_lookup\"((local_id i64))i64($x9(lid(and local_id 4294967295)cur 0)(impl(x86-64
-  (set! cur(loadx i64(i64->ptr(sym-addr\"rt_actor_buckets\"))(and lid 1023)8 0)))(portable(set! cur(load-acq
+    (parse-s "rt_w2p_actor_lookup" ((local_id i64)) (i64) (attrs noguard no-tc)
+      "(routine\"rt_w2p_actor_lookup\"((local_id i64))->(i64)(attrs noguard no-tc)($x9(lid(and
+  local_id 4294967295)cur 0)(impl(x86-64(set! cur(loadx i64(i64->ptr
+  (sym-addr\"rt_actor_buckets\"))(and lid 1023)8 0)))(portable(set! cur(load-acq
   i64(i64->ptr(+(sym-addr\"rt_actor_buckets\")(shl(and lid 1023)3)))0))))(while(!= cur 0)($x14(==($x6 cur 0)
   lid)cur)(set! cur(load-acq i64(i64->ptr cur)8)))(ret 0)))")
     (parse-s "rt_w2p_actor_unlink" ((act i64)) nil (attrs noguard)
@@ -686,9 +676,10 @@
   ptr(i64->ptr msg)))(while(== 1 1)($x9(hd(load-acq i64 ap 16))($x11(== hd 1)(call-void\"rt_w2p_msg_free\"
   msg)(ret))(store i64 mp 0 hd)(let-mv((old i64)(ok b1))(cas i64 ap 16 hd msg)(if ok(break)))))($x12(and(
   xadd i64 ap 32 2)1)(sys-void futex(+ act 32)129 1 0 0 0))))")
-    (parse-s "rt_w2p_actor_send_if_alive" (($x7 act msg)) (i64) (attrs noguard)
-      "(routine\"rt_w2p_actor_send_if_alive\"(($x7 act msg))i64(let((ap ptr(i64->ptr act))(mp ptr(i64->ptr
-  msg)))(while(== 1 1)($x9(hd(load-acq i64 ap 16))($x14(== hd 1)0)(store i64 mp 0 hd)(let-mv((old i64)(ok b1
+    (parse-s "rt_w2p_actor_send_if_alive" (($x7 act msg)) (i64) (attrs noguard no-tc)
+      "(routine\"rt_w2p_actor_send_if_alive\"(($x7 act msg))->(i64)(attrs noguard no-tc)(let(
+  (ap ptr(i64->ptr act))(mp ptr(i64->ptr msg)))(while(== 1 1)($x9(hd(load-acq i64 ap 16))($x14
+  (== hd 1)0)(store i64 mp 0 hd)(let-mv((old i64)(ok b1
   ))(cas i64 ap 16 hd msg)(if ok(break)))))($x12(and(xadd i64 ap 32 2)1)(sys-void futex(+ act 32)129 1 0 0 0
   ))(ret 1)))")
     (parse-s "rt_w2p_actor_drain_lifo" ((act i64)) (i64) (attrs noguard)
@@ -743,6 +734,32 @@
   0)(u> li 4294967295))(call-void\"rt_fatal_str\"(data\"rt_d_w2p_msg_pid_rng\"))(ret(nil)))($x9(raw(or(shl
   ni 32)(and li 4294967295))p(call\"rt_alloc\"16))($x3(i64->ptr p)0 4168 8 raw)(ret(i64->val(or p 5)))))))")))
 
+;; Actor death: detach the monitor list, then send (down pid normal|error) to live watchers.
+(def- xa-air-rt-w2p-actor-g-down ()
+  '(
+    ;; Mark act dead and take its monitor list under act+48, so rt_b_monitor either links a
+    ;; node that is returned here or sees state 0 and answers noproc itself.
+    (parse-s "rt_w2p_actor_pop_mons" ((act i64)) (i64) (attrs noguard no-tc)
+      "(routine\"rt_w2p_actor_pop_mons\"((act i64))->(i64)(attrs noguard no-tc)($x9(mlk(+ act
+  48)mons 0)(call-void\"rt_spin_lock\"mlk)($x48 act 40 0)(set! mons($x6 act 56))($x45 act 56
+  0)($x48 mlk 0 0)(ret mons)))")
+    ;; Turn every node in mons into its watcher's DOWN message, or free it when the watcher is gone. Allocates nothing,
+    ;; so memory pressure never loses a DOWN; rt_w2p_msg_free returns the 64-byte block to the monitor free list. Never
+    ;; reads the TC, which --lib detach no longer has.
+    (parse-s "rt_w2p_actor_notify_mons" (($x7 act mons err_flag)) nil (attrs noguard no-tc)
+      "(routine\"rt_w2p_actor_notify_mons\"(($x7 act mons err_flag))-> nil(attrs noguard
+  no-tc)($x12 mons($x8(nid(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)lid(and($x6 act 0)
+  4294967295)raw_pid(or(shl nid 32)lid)mc mons)(while(!= mc 0)($x8(wid($x6 mc 0)nxt($x6 mc 8)
+  wact(call\"rt_w2p_actor_lookup\"wid)sent 0)(if(and(!= wact 0)(!=(load-acq i64(i64->ptr wact)
+  40)0))(let((p ptr(i64->ptr(+ mc 24)))(plen i64 33))($x4 p 0 5)($x4 p 1 4)(store i32 p 2
+  (trunc i32 4))($x4 p 6 100)($x4 p 7 111)($x4 p 8 119)($x4 p 9 110)($x4 p 10 5)($x4 p 11 8)
+  (store i64 p 12 raw_pid)($x4 p 20 5)($x4 p 21 4)($x13 err_flag(progn(store i32 p 22(trunc
+  i32 6))($x4 p 26 110)($x4 p 27 111)($x4 p 28 114)($x4 p 29 109)($x4 p 30 97)($x4 p 31 108)
+  ($x4 p 32 0)(set! plen 33))(progn(store i32 p 22(trunc i32 5))($x4 p 26 101)($x4 p 27 114)
+  ($x4 p 28 114)($x4 p 29 111)($x4 p 30 114)($x4 p 31 0)(set! plen 32)))($x3(i64->ptr mc)8 64
+  16 plen)(set! sent(call\"rt_w2p_actor_send_if_alive\"wact mc))))($x13 sent(call-void
+  \"rt_w2p_mon_free\"mc))(set! mc nxt))))))")))
+
 ;; Compact Wave 2 actor runtime routines (part 3).
 (def- xa-air-rt-w2p-actor-g-3 ()
   '(
@@ -755,23 +772,14 @@
   32)lid)p(call\"rt_alloc\"16))($x3(i64->ptr p)0 4168 8 raw)(ret(i64->val(or p 5)))))")
     (parse-s "rt_w2p_actor_exit_cleanup" (($x7 act err_flag)) nil nil
       "(routine\"rt_w2p_actor_exit_cleanup\"(($x7 act err_flag))-> nil(call-void\"rt_w2p_actor_unlink\"act)(
-  $x9(mlk(+ act 48)mons 0)(call-void\"rt_spin_lock\"mlk)($x48 act 40 0)(set! mons($x6 act 56))($x45 act 56 0
-  )(call-void\"rt_spin_unlock\"mlk)($x9(pend_amsg($x6 act 88))($x12 pend_amsg(progn($x45 act 88 0)(call-void
+  $x9(mons(call\"rt_w2p_actor_pop_mons\"act))($x9(pend_amsg($x6 act 88))($x12 pend_amsg(progn
+  ($x45 act 88 0)(call-void
   \"rt_w2p_msg_free\"pend_amsg))))($x9(fcur($x6 act 24))($x45 act 24 0)(while(!= fcur 0)($x9(nxt($x6 fcur 0)
   )(call-void\"rt_w2p_msg_free\"fcur)(set! fcur nxt))))($x9(lcur(xchg i64(i64->ptr act)16 1))(while(and(!=
   lcur 0)(!= lcur 1))($x9(nxt($x6 lcur 0))(call-void\"rt_w2p_msg_free\"lcur)(set! lcur nxt))))(let((tc i64(tc-load base)))(if(!=($x6(+ tc 73960)0)0)(call-void\"rt_w1s_arena_slabs_drop_all\"tc)))(call-void
   \"rt_w2p_sbin_release_all\"1)(let((tc i64(tc-load base)))(call-void\"rt_w1s_fut_weak_release_all\"tc 0)(
-  call-void\"rt_w2p_fut_drain_dead\"tc)(call-void\"rt_w1s_fut_weak_unmap_tab\"tc))($x12 mons($x8(nid(
-  load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)lid(and($x6 act 0)4294967295)raw_pid(or(shl nid 32)lid)mc
-  mons)(while(!= mc 0)($x9(wid($x6 mc 0)nxt($x6 mc 8))(call-void\"rt_w2p_mon_free\"mc)($x9(wact(call
-  \"rt_w2p_actor_lookup\"wid))(if(and(!= wact 0)(!=(load-acq i64(i64->ptr wact)40)0))(let((enc i64(call
-  \"rt_w2p_msg_alloc\"0)))($x12 enc(let((p ptr(i64->ptr(+ enc 24)))(plen i64 33))($x4 p 0 5)($x4 p 1 4)(
-  store i32 p 2(trunc i32 4))($x4 p 6 100)($x4 p 7 111)($x4 p 8 119)($x4 p 9 110)($x4 p 10 5)($x4 p 11 8)(
-  store i64 p 12 raw_pid)($x4 p 20 5)($x4 p 21 4)($x13 err_flag(progn(store i32 p 22(trunc i32 6))($x4 p 26
-  110)($x4 p 27 111)($x4 p 28 114)($x4 p 29 109)($x4 p 30 97)($x4 p 31 108)($x4 p 32 0)(set! plen 33))(progn
-  (store i32 p 22(trunc i32 5))($x4 p 26 101)($x4 p 27 114)($x4 p 28 114)($x4 p 29 111)($x4 p 30 114)($x4 p
-  31 0)(set! plen 32)))($x45 enc 16 plen)($x13(call\"rt_w2p_actor_send_if_alive\"wact enc)(call-void
-  \"rt_w2p_msg_free\"enc)))))))(set! mc nxt)))))))")))
+  call-void\"rt_w2p_fut_drain_dead\"tc)(call-void\"rt_w1s_fut_weak_unmap_tab\"tc))(
+  call-void\"rt_w2p_actor_notify_mons\"act mons err_flag)))")))
 
 ;; Compact Wave 2 actor runtime routines (part 4).
 (def- xa-air-rt-w2p-actor-g-4 ()
@@ -825,7 +833,8 @@
                 (store-rel i64 slot 0 act) (call-void "rt_spin_unlock" alk))
               ($x9
                 (tid (call "rt_pal_thread_spawn_tc_lib" (sym-addr "rt_w2p_actor_child_entry") act tc (ptr->i64 (alloca 8)) 1))
-                ($x11 (< tid 0) (call-void "rt_w2p_actor_unlink" act) (store-rel i64 (i64->ptr act) 40 0)
+                ($x11 (< tid 0) (call-void "rt_w2p_actor_unlink" act)
+                  (call-void "rt_w2p_actor_notify_mons" act (call "rt_w2p_actor_pop_mons" act) 1)
                   ($x9 (lcur (xchg i64 (i64->ptr act) 16 1)) (while (and (!= lcur 0) (!= lcur 1)) ($x9 (nxt ($x6 lcur 0)) (call-void "rt_w2p_msg_free" lcur) (set! lcur nxt))))
                   (call-void "rt_w2p_sbin_release_all_tc" tc 1)
                   (call-void "rt_w1s_fut_weak_release_all" tc 0) (call-void "rt_w2p_fut_drain_dead" tc)
@@ -870,7 +879,8 @@
                 ($x9
                   (tid (call "rt_pal_spawn_thread" (sym-addr "rt_w2p_actor_child_entry") act stk 2097152 tc 1))
                   ($x11 (u> tid -4096)
-                      (call-void "rt_w2p_actor_unlink" act) (store-rel i64 (i64->ptr act) 40 0)
+                      (call-void "rt_w2p_actor_unlink" act)
+                      (call-void "rt_w2p_actor_notify_mons" act (call "rt_w2p_actor_pop_mons" act) 1)
                       ($x9 (lcur (xchg i64 (i64->ptr act) 16 1)) (while (and (!= lcur 0) (!= lcur 1)) ($x9 (nxt ($x6 lcur 0)) (call-void "rt_w2p_msg_free" lcur) (set! lcur nxt))))
                       (call-void "rt_w2p_sbin_release_all_tc" tc 1) (call-void "rt_w1s_fut_weak_release_all" tc 0)
                       (call-void "rt_w2p_fut_drain_dead" tc) (call-void "rt_w1s_fut_weak_unmap_tab" tc)
@@ -1021,8 +1031,8 @@
   \"rt_d_w2p_msg_not_pid\"))(ret(nil)))(call-void\"rt_w2p_enter_multicore\")($x8(self_act(call
   \"rt_w2p_actor_ensure_self\")raw_pid($x6(-(val->i64 pid)5)8)dst_node(shr raw_pid 32)dst_local(and raw_pid
   4294967295)my_node(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0))(if(or(== dst_node my_node)(==
-  dst_node 0))($x9(target(call\"rt_w2p_actor_lookup\"dst_local))($x12 target($x9(mn(call\"rt_w2p_mon_alloc\"
-  )mlk(+ target 48))(if(== mn 0)(progn(call-void\"rt_gc_oom\")(ret(nil))))(call-void\"rt_spin_lock\"mlk)(
+  dst_node 0))($x9(target(call\"rt_w2p_actor_lookup\"dst_local))($x12 target($x9(mn(call
+  \"rt_w2p_mon_alloc\"64)mlk(+ target 48))(if(== mn 0)(progn(call-void\"rt_gc_oom\")(ret(nil))))(call-void\"rt_spin_lock\"mlk)(
   $x12(load-acq i64(i64->ptr target)40)(progn($x3(i64->ptr mn)0($x6 self_act 0)8($x6 target 56))($x45 target
   56 mn)(call-void\"rt_spin_unlock\"mlk)(ret(true))))(call-void\"rt_spin_unlock\"mlk)(call-void
   \"rt_w2p_mon_free\"mn)))))(let*((np val(call\"rt_b_string_to_symbol\"(data\"rt_d_w2p_sym_noproc\")))(dn
@@ -1087,11 +1097,12 @@
 (def- xa-air-rt-w2p-actor-raw ()
   (append (xa-air-rt-w2p-actor-g-1)
       (append (xa-air-rt-w2p-actor-g-2)
+      (append (xa-air-rt-w2p-actor-g-down)
       (append (xa-air-rt-w2p-actor-g-3)
       (append (xa-air-rt-w2p-actor-g-4)
       (append (xa-air-rt-w2p-actor-g-5)
       (append (xa-air-rt-w2p-actor-g-6)
-      (append (xa-air-rt-w2p-actor-g-7) (xa-air-rt-w2p-actor-g-8)))))))))
+      (append (xa-air-rt-w2p-actor-g-7) (xa-air-rt-w2p-actor-g-8))))))))))
 
 ;; Raw compact symbol sweep routine group for w2_par.
 (def- xa-air-rt-w2p-sweep-raw () (xa-air-rt-w2p-sweep-g-1))
@@ -1112,9 +1123,7 @@
   (append (xa-air-rt-w1d-parse-one-loop (xa-air-rt-w2p-stsym-specs) nil)
     (xa-air-rt-w1n-expand-list (xa-air-rt-w2p-stsym-raw) nil (xa-air-rt-w1n-stmpl) nil)))
 
-;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 2 Parallel Routine Aggregator
-;;; ----------------------------------------------------------------------------
 
 ;; Public export concatenating all Wave 2 Parallel Alien-S v2 routines across the 4 shards
 ;; in exact template order.

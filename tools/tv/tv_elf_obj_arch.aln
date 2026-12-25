@@ -182,10 +182,10 @@
       ((equal nm "core") "54b08c2d8213e34bcd70e14b1e676d9dd7661f8ac618f9cf180ba681e2d3763e")
       ((equal nm "num")  "6f1130f43ac5dc97c0bd855d20c7291ea24c6ea6e93e61bd98b3e78526ad12c8")
       ((equal nm "data") "4c08abad6b3eac5517454132360c0289632968a9cb356e6dd72360b9b46c96f7")
-      ((equal nm "sys")  "22df2a7f5e2878da888b083226dc76d5d52b2aacab1ec0ec2abe158766cc76ed")
-      ((equal nm "sb")   "a1710e67a330cff28e6a1265d6037f731186ec3fd3d7d7353923c4f3f5c215c7")
-      ((equal nm "par")  "8432d137fad9290660a490b164aeb62ec4cee74be219e660756d57366c254c05")
-      ((equal nm "pal")  "aacb38b966b54c6c1fa289378d2ea9b75627d724dd16f141d03dac9b4e35f508")
+      ((equal nm "sys")  "867d8f005f2e4d545d3c9023c186e52294337b0419e191bb80911d0df01f990e")
+      ((equal nm "sb")   "988b2f79873b0dc4e011a2c1f6c335dffd500a9e0cbd58f4b891e91e6c867fe7")
+      ((equal nm "par")  "247d3993d27d3f154b78e72de556542dbdd770dcd823ee82fe43a91b89a5311e")
+      ((equal nm "pal")  "9eecd4f42acd756f8cd6129a33352cae672e1f88d64a12dbf6ece86ed0018ab7")
       (t "")))
 
   (def tmpl-shards-pinned-sha256 () -> str

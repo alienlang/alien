@@ -9,8 +9,9 @@
 ;;;      not delay a second connection's message to a healthy actor.
 ;;;   4. no accounting leak: ~1.5 GiB (several times the global cap) of 1 MiB frames through a consuming receiver all
 ;;;      arrive, interleaved with frames to a dead pid and to an actor that exits early (their reservations are released).
-;;;   5. per-connection accounting survives 260 closed connections that left undelivered bytes (slot generations: a slot
-;;;      is reusable once its connection is gone), so a later flooding connection still cannot starve a quiet one.
+;;;   5. per-connection accounting survives 260 closed connections that left undelivered bytes (each connection has its own
+;;;      pending-byte counter, reused only once that connection is closed and all its messages are freed), so a later
+;;;      flooding connection still cannot starve a quiet one.
 ;;;   6. fair outer cap: 20 flooding connections that fill the 256 MiB process-wide cap do not starve a quiet peer's small
 ;;;      message (a connection holding under 256 KiB is always admitted).
 ;;;   7. abandoned blocked readers are bounded: 150 connections whose reader is blocked on backpressure behind unread
@@ -266,7 +267,7 @@
         (fx+ b0 (fx+ (rc-fail "leak" rc) b1))))))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Slot generations
+;; 5. Per-connection pending-byte counters
 ;; ---------------------------------------------------------------------------
 
 ;; Open n short connections that each leave a small undelivered frame for pid 1, then close; nil if one failed.
@@ -433,7 +434,7 @@
          (_c (if (null lc) nil (ah/act-wait-listener reg lc 30000)))
          (rd (if (null ld) 1 (ah/act-wait-listener reg ld 120000)))
          (slot-cl (at (job jobs "slot0") 1))
-         (_p (print (cat "slot generations: " (s/rstrip-nl slot-cl) "; fair outer cap: "
+         (_p (print (cat "per-connection counters: " (s/rstrip-nl slot-cl) "; fair outer cap: "
                          (s/rstrip-nl (at (job jobs "outer") 1)) "; orphans: " (s/rstrip-nl (at (job jobs "stale") 1)))))
          (aband-cl (at (job jobs "aband") 1))
          (b0 (fx+ (check-jobs jobs w) (fx+ (rc-fail "slot0" ra) (fx+ (rc-fail "outer" rb) (rc-fail "stale" rd)))))
