@@ -149,7 +149,8 @@
     ;; Validates HSTU_ATTN_FWD/BWD slot metadata, dtypes, dimensions, scale bounds, and bias geometry.
     ;; Preserves exact C error precedence (returns 0 on ok, or error code 1..21).
     (def hstu_as_validate_meta ((req (slice u8)) (plan (slice u8 mut))) -> i64
-      (if (or (< (len req) (sizeof HstuValReq)) (< (len plan) (sizeof HstuPlan))) (return 8))
+      (if (or (slice-null? req) (slice-null? plan) (< (len req) (sizeof HstuValReq)) (< (len plan) (sizeof HstuPlan)))
+        (return 8))
       (let* ((fl i64 (field-get HstuValReq flags req 0))
              (is_bwd i64 (bit-and fl 1))
              (any_cu i64 (bit-and (shr fl 1) 1))
@@ -276,7 +277,8 @@
                          (nch i64 (if (< tbh 16) tbh 16))
                          (nu i64 (if (!= shb 0) nch nlh))
                          (mt i64 (if (< nu 16) nu 16))
-                         (ce_ok i64 (if (or (= shb 0) (and (= (umulh nch bnum) 0) (= (umulh (* nch bnum) 4) 0))) 1 0)))
+                         ;; Both the allocation and the reduction slice need a signed byte count.
+                         (ce_ok i64 (if (or (= shb 0) (u<= bnum (udiv 2305843009213693951 nch))) 1 0)))
                     (if (!= ce_ok 0)
                       (progn
                         (field-put! HstuPlan bwd_par plan 0 1)
@@ -306,7 +308,8 @@
     ;; and populates task counts and parallelism decisions in plan. Returns 0 ok or err 22..26.
     (def hstu_as_scan_offsets ((raw_offs (slice u8)) (out_offs (slice u8 mut))
                                (req (slice u8)) (plan (slice u8 mut))) -> i64
-      (if (or (< (len req) (sizeof HstuValReq)) (< (len plan) (sizeof HstuPlan))
+      (if (or (slice-null? req) (slice-null? plan) (slice-null? raw_offs) (slice-null? out_offs)
+              (< (len req) (sizeof HstuValReq)) (< (len plan) (sizeof HstuPlan))
               (< (len raw_offs) 0) (< (len out_offs) 0))
         (return 22))
       (let* ((fl i64 (field-get HstuValReq flags req 0))
@@ -407,15 +410,17 @@
     ;; Populates tasks_out[0..n_tasks) for (b, h) or (b, h, q0) granularity and heapsorts in-place when <= 32768.
     (def hstu_as_build_fwd_tasks ((offs (slice u8)) (n_batch i64) (n_heads i64) (causal i64) (use_bh i64)
                                   (tasks_out (slice u8 mut)) (n_tasks i64)) -> i64
-      (if (or (< (len offs) 0) (< (len tasks_out) 0)
+      (if (or (slice-null? offs) (and (> n_tasks 0) (slice-null? tasks_out)) (< (len offs) 0) (< (len tasks_out) 0)
               (< n_batch 0) (= n_batch 9223372036854775807) (<= n_heads 0) (< n_tasks 0))
         (return -1))
       (let* ((ob i64 (call-leaf hstu_smul2 (+ n_batch 1) 8))
              (tb i64 (call-leaf hstu_smul2 n_tasks 32)))
         (if (or (< ob 0) (< tb 0) (< (len offs) ob) (< (len tasks_out) tb)) (return -1)))
+      (if (!= (load-u64 offs 0) 0) (return -1))
       (let ((ti i64 0) (bi i64 0))
         (while (< bi n_batch)
           (let ((lb i64 (- (load-u64 offs (shl (+ bi 1) 3)) (load-u64 offs (shl bi 3)))))
+            (if (or (< (load-u64 offs (shl (+ bi 1) 3)) 0) (< lb 0)) (return -1))
             (if (> lb 0)
               (let ((hi i64 0))
                 (while (< hi n_heads)
@@ -467,7 +472,7 @@
     ;; Parses ALIEN_ML_HSTU_SCRATCH_FLOATS matching strtoll(env, NULL, 10) clamped to [1, 2^30], default 16 Mi.
     (def hstu_as_parse_scratch_budget ((env (slice u8))) -> i64
       (let ((n i64 (len env)) (i i64 0) (neg i64 0))
-        (if (<= n 0) (return 16777216))
+        (if (or (slice-null? env) (<= n 0)) (return 16777216))
         (while (< i n)
           (let ((c i64 (at env i)))
             (if (or (= c 32) (and (>= c 9) (<= c 13))) (set! i (+ i 1)) (break))))
@@ -492,7 +497,9 @@
     (def hstu_as_dense_bwd_plan ((offs (slice u8)) (n_batch i64) (n_heads i64) (bb_v i64) (hb_v i64)
                                  (causal i64) (budget i64) (live_b_out (slice u8 mut))
                                  (seq_off_out (slice u8 mut)) (out (slice u8 mut))) -> i64
-      (if (or (< (len offs) 0) (< (len live_b_out) 0) (< (len seq_off_out) 0) (< (len out) 24)
+      (if (or (slice-null? offs) (slice-null? out) (and (> (len live_b_out) 0) (slice-null? live_b_out))
+              (and (> (len seq_off_out) 0) (slice-null? seq_off_out))
+              (< (len offs) 0) (< (len live_b_out) 0) (< (len seq_off_out) 0) (< (len out) 24)
               (< n_batch 0) (= n_batch 9223372036854775807) (<= n_heads 0) (<= budget 0))
         (return -1))
       (let ((ob i64 (call-leaf hstu_smul2 (+ n_batch 1) 8)))
@@ -500,6 +507,8 @@
       (let ((need i64 (if (or (!= bb_v n_batch) (!= hb_v n_heads)) 1 0))
             (li i64 0) (bi i64 0))
         (while (< bi n_batch)
+          (if (or (and (= bi 0) (!= (load-u64 offs 0) 0))
+                  (< (load-u64 offs (shl (+ bi 1) 3)) (load-u64 offs (shl bi 3)))) (return -1))
           (if (> (load-u64 offs (shl (+ bi 1) 3)) (load-u64 offs (shl bi 3)))
             (progn
               (if (< (len live_b_out) (shl (+ li 1) 3)) (return -1))
@@ -534,7 +543,7 @@
     ;; Absolute compact scratch offset of live pair p in [0, n_live * n_heads].
     (def hstu_as_dense_pair_off ((seq_off (slice u8)) (live_b (slice u8)) (offs (slice u8))
                                  (n_live i64) (n_heads i64) (causal i64) (p i64)) -> i64
-      (if (or (< (len seq_off) 0) (< (len live_b) 0) (< (len offs) 0)
+      (if (or (slice-null? seq_off) (< (len seq_off) 0) (< (len live_b) 0) (< (len offs) 0)
               (<= n_heads 0) (< n_live 0) (= n_live 9223372036854775807) (< p 0))
         (return -1))
       (let ((sb i64 (call-leaf hstu_smul2 (+ n_live 1) 8)))
@@ -543,7 +552,7 @@
         (if (> li n_live) (return -1))
         (if (= li n_live)
           (return (if (= (- p (* li n_heads)) 0) (load-u64 seq_off (shl n_live 3)) -1)))
-        (if (< (len live_b) (shl (+ li 1) 3)) (return -1))
+        (if (or (slice-null? live_b) (slice-null? offs) (< (len live_b) (shl (+ li 1) 3))) (return -1))
         (let* ((bi i64 (load-u64 live_b (shl li 3)))
                (ob i64 (if (and (>= bi 0) (< bi 9223372036854775806)) (call-leaf hstu_smul2 (+ bi 2) 8) -1)))
           (if (or (< ob 0) (< (len offs) ob)) (return -1))
@@ -594,7 +603,9 @@
     ;; Computes next greedy dense backward wave [w0, w1), thread counts (max_t, max_r), and optional LPT sort.
     (def hstu_as_dense_wave_step ((seq_off (slice u8)) (live_b (slice u8)) (offs (slice u8))
                                   (ord_out (slice u8 mut)) (wreq (slice u8 mut))) -> i64
-      (if (or (< (len wreq) (sizeof HstuWaveReq)) (< (len seq_off) 0)
+      (if (or (slice-null? wreq) (and (> (len ord_out) 0) (slice-null? ord_out))
+              (and (> (len live_b) 0) (slice-null? live_b)) (and (> (len offs) 0) (slice-null? offs))
+              (< (len wreq) (sizeof HstuWaveReq)) (< (len seq_off) 0)
               (< (len live_b) 0) (< (len offs) 0) (< (len ord_out) 0))
         (return -1))
       (let* ((w0 i64 (field-get HstuWaveReq w0 wreq 0))
@@ -690,7 +701,7 @@
     ;; Portable 32x32 u32 tile transpose (dst[c*32 + r] = src[r*32 + c], zero-padding r in [rows, 32)).
     (def hstu_as_transpose_u32_tile32 ((src (slice u8)) (dst (slice u8 mut)) (rows i64) (cols i64)) -> i64
       (if (or (< rows 0) (> rows 32) (< cols 0) (> cols 32)
-              (< (len src) 4096) (< (len dst) 4096))
+              (slice-null? src) (slice-null? dst) (< (len src) 4096) (< (len dst) 4096))
         (return -1))
       (let ((c i64 0))
         (while (< c cols)
@@ -698,8 +709,6 @@
             (while (< r rows)
               (put-u32! dst (+ dbase (shl r 2)) (load-u32 src (+ (shl r 7) (shl c 2))))
               (set! r (+ r 1)))
-            (while (< r 32)
-              (put-u32! dst (+ dbase (shl r 2)) 0)
-              (set! r (+ r 1))))
+            (if (< r 32) (slice-memset! dst (+ dbase (shl r 2)) 0 (shl (- 32 r) 2))))
           (set! c (+ c 1)))
         (return 0)))))

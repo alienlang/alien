@@ -1,0 +1,373 @@
+;;; Portable Flash-HSTU CPU tiles. Slices count bytes; strides count elements.
+;;; The W7B planner validates whole tensors. These leaves also check their local
+;;; views before touching data. Keep every reduction in source order, including
+;;; the two different roundings of the forward and backward sigmoid.
+
+;; Shape guards shared by the two strided matrix products.
+(def xa-hstu-matrix-src ()
+  '(
+    ;; A nonempty <=32-row window must fit without wrapping its byte extent.
+    (def- hs_fits ((size i64) (rows i64) (st i64) (d i64)) -> i64
+      (if (or (<= rows 0) (> rows 32) (<= d 0) (< st d) (< size d) (> size 2305843009213693951)) (return 0))
+      (if (and (> rows 1) (> st (udiv (- size d) (- rows 1)))) (return 0))
+      (return 1))
+
+    ;; Clamp the diagonal before adding a row, including extreme signed offsets.
+    (def- hs_limit ((diag i64) (r i64) (n i64)) -> i64
+      (if (>= diag n) (return n))
+      (let ((v i64 (+ diag r))) (return (if (< v 0) 0 (if (> v n) n v)))))
+
+    ;; Q @ K^T or dO @ V^T. Never evaluate a masked product, even for finite
+    ;; lanes (it could overflow). The horizontal sum is explicitly f32, not hsum.
+    (def hstu_as_qk ((a (slice u8)) (b (slice u8)) (out (slice u8 mut))
+                     (ast i64) (bst i64) (m i64) (n i64) (diag i64) (d i64) (unrolled i64)) -> i64
+      (if (or (< unrolled 0) (> unrolled 1) (slice-null? a) (slice-null? b) (slice-null? out)
+              (= (call-leaf hs_fits (sar (len a) 2) m ast d) 0) (= (call-leaf hs_fits (sar (len b) 2) n bst d) 0)
+              (< (len out) (* m 128))) (return -1))
+      (let ((r i64 0) (bytes i64 (shl d 2)))
+        (while (< r m)
+          (let ((lim i64 (call-leaf hs_limit diag r n)) (cr i64 (* r 32)) (j i64 0))
+            (slice-sub aq a (shl (* r ast) 2) bytes)
+            ;; Interleave two independent sums, sharing query loads and the
+            ;; byte induction variable without reassociating either dot.
+            (while (<= j (- lim 2))
+              (let ((k i64 0) (x f32 0.0) (y f32 0.0))
+                (slice-sub b0 b (shl (* j bst) 2) bytes)
+                (slice-sub b1 b (shl (* (+ j 1) bst) 2) bytes)
+                (while (<= k (- bytes 16))
+                  (let* ((q v128 (load-v128-f32 aq k)) (u v128 (v128-f32x4-mul q (load-v128-f32 b0 k)))
+                         (v v128 (v128-f32x4-mul q (load-v128-f32 b1 k))))
+                    (set! x (f32+ x (v128-f32x4-extract u 0))) (set! y (f32+ y (v128-f32x4-extract v 0)))
+                    ;; Clang's unrolled dot adds products 1..3 on the left.
+                    ;; Lane zero and scalar tails always add the sum first.
+                    (if (= unrolled 1)
+                      (progn
+                        (set! x (f32+ (v128-f32x4-extract u 1) x)) (set! y (f32+ (v128-f32x4-extract v 1) y))
+                        (set! x (f32+ (v128-f32x4-extract u 2) x)) (set! y (f32+ (v128-f32x4-extract v 2) y))
+                        (set! x (f32+ (v128-f32x4-extract u 3) x)) (set! y (f32+ (v128-f32x4-extract v 3) y)))
+                      (progn
+                        (set! x (f32+ x (v128-f32x4-extract u 1))) (set! y (f32+ y (v128-f32x4-extract v 1)))
+                        (set! x (f32+ x (v128-f32x4-extract u 2))) (set! y (f32+ y (v128-f32x4-extract v 2)))
+                        (set! x (f32+ x (v128-f32x4-extract u 3))) (set! y (f32+ y (v128-f32x4-extract v 3))))))
+                  (set! k (+ k 16)))
+                (while (< k bytes)
+                  (let ((q f32 (load-f32 aq k)))
+                    (set! x (f32+ x (f32* q (load-f32 b0 k)))) (set! y (f32+ y (f32* q (load-f32 b1 k)))))
+                  (set! k (+ k 4)))
+                (put-f32! out (shl (+ cr j) 2) x) (put-f32! out (shl (+ cr (+ j 1)) 2) y))
+              (set! j (+ j 2)))
+            (if (< j lim)
+              (let ((k i64 0) (acc f32 0.0))
+                (slice-sub bk b (shl (* j bst) 2) bytes)
+                (while (<= k (- bytes 16))
+                  (let ((v v128 (v128-f32x4-mul (load-v128-f32 aq k) (load-v128-f32 bk k))))
+                    (set! acc (f32+ acc (v128-f32x4-extract v 0)))
+                    (if (= unrolled 1)
+                      (progn (set! acc (f32+ (v128-f32x4-extract v 1) acc))
+                             (set! acc (f32+ (v128-f32x4-extract v 2) acc))
+                             (set! acc (f32+ (v128-f32x4-extract v 3) acc)))
+                      (progn (set! acc (f32+ acc (v128-f32x4-extract v 1)))
+                             (set! acc (f32+ acc (v128-f32x4-extract v 2)))
+                             (set! acc (f32+ acc (v128-f32x4-extract v 3))))))
+                  (set! k (+ k 16)))
+                (while (< k bytes)
+                  (set! acc (f32+ acc (f32* (load-f32 aq k) (load-f32 bk k))))
+                  (set! k (+ k 4)))
+                (put-f32! out (shl (+ cr j) 2) acc)
+                (set! j (+ j 1))))
+            (if (< j 32) (slice-memset! out (shl (+ cr j) 2) 0 (shl (- 32 j) 2))))
+          (set! r (+ r 1))))
+      (return 0))))
+
+;; Register-blocked value and gradient products, including partial tiles.
+(def xa-hstu-wv-src ()
+  '(
+    ;; A query sees a prefix; a key sees a suffix of the transposed tile.
+    ;; Never form zero times a hidden infinity. Initialize even empty rows.
+    (def hstu_as_wv ((w (slice u8)) (v (slice u8)) (out (slice u8 mut))
+                     (vst i64) (ost i64) (m i64) (n i64) (diag i64) (d i64) (keys i64) (flags i64)) -> i64
+      (if (or (slice-null? w) (slice-null? v) (slice-null? out) (< keys 0) (> keys 1) (< flags 0) (> flags 3)
+              (= (call-leaf hs_fits (sar (len out) 2) m ost d) 0) (= (call-leaf hs_fits (sar (len v) 2) n vst d) 0)
+              (< (len w) (* m 128))) (return -1))
+      ;; Bit 0 initializes the row. Bit 1 selects the host's packed addps
+      ;; order for complete groups of eight. Scalar addss takes the product
+      ;; first, unlike the register-resident QK dot. Only NaN ties differ.
+      (let ((r i64 0) (zero i64 (bit-and flags 1)) (packed i64 (if (< flags 2) 0 (bit-and d -8))))
+        (while (< r m)
+          (let* ((lim i64 (call-leaf hs_limit diag r n)) (lo i64 (if (= keys 1) lim 0))
+                 (hi i64 (if (= keys 1) n lim)) (wr i64 (* r 32)) (base i64 (* r ost)) (k i64 0)
+                 (tail v128 (v128-splat-f32 0.0)))
+            ;; Preserve the original last four lanes before any overlapping
+            ;; stores. The tail recomputes shared lanes, never adds them twice.
+            (if (and (= zero 0) (>= d 4) (!= (bit-and d 3) 0))
+              (set! tail (load-v128-f32 out (shl (+ base (- d 4)) 2))))
+            (while (<= k (- d 16))
+              (let* ((p i64 (shl (+ base k) 2)) (j i64 lo) (z v128 (v128-splat-f32 0.0))
+                     (a v128 z) (b v128 z) (c v128 z) (e v128 z))
+                (if (= zero 0)
+                  (progn (set! a (load-v128-f32 out p)) (set! b (load-v128-f32 out (+ p 16)))
+                         (set! c (load-v128-f32 out (+ p 32))) (set! e (load-v128-f32 out (+ p 48)))))
+                (while (< j hi)
+                  (let ((q i64 (shl (+ (* j vst) k) 2)) (s v128 (v128-splat-f32 (load-f32 w (shl (+ wr j) 2)))))
+                    ;; Value first, as in the portable host mulss/mulps:
+                    ;; when both factors are NaNs its payload wins.
+                    (slice-sub row v q 64)
+                    (let ((u v128 (v128-f32x4-mul (load-v128-f32 row 0) s)) (v1 v128 (v128-f32x4-mul (load-v128-f32 row 16) s))
+                          (x v128 (v128-f32x4-mul (load-v128-f32 row 32) s)) (y v128 (v128-f32x4-mul (load-v128-f32 row 48) s)))
+                      (if (< k packed)
+                        (progn (set! a (v128-f32x4-add a u)) (set! b (v128-f32x4-add b v1))
+                               (set! c (v128-f32x4-add c x)) (set! e (v128-f32x4-add e y)))
+                        (progn (set! a (v128-f32x4-add u a)) (set! b (v128-f32x4-add v1 b))
+                               (set! c (v128-f32x4-add x c)) (set! e (v128-f32x4-add y e))))))
+                  (set! j (+ j 1)))
+                (put-v128-f32! out p a) (put-v128-f32! out (+ p 16) b)
+                (put-v128-f32! out (+ p 32) c) (put-v128-f32! out (+ p 48) e))
+              (set! k (+ k 16)))
+            ;; Do not overlap a tail across the change in operand order.
+            (while (and (>= d 4) (< k d) (or (!= k packed) (<= k (- d 4))))
+              (let ((a v128 (v128-splat-f32 0.0)) (j i64 lo))
+                (if (> k (- d 4))
+                  (progn (set! k (- d 4)) (set! a tail))
+                  (if (= zero 0) (set! a (load-v128-f32 out (shl (+ base k) 2)))))
+                (while (< j hi)
+                  (let* ((s v128 (v128-splat-f32 (load-f32 w (shl (+ wr j) 2))))
+                         (prod v128 (v128-f32x4-mul (load-v128-f32 v (shl (+ (* j vst) k) 2)) s)))
+                    (set! a (if (< k packed) (v128-f32x4-add a prod) (v128-f32x4-add prod a))))
+                  (set! j (+ j 1)))
+                (put-v128-f32! out (shl (+ base k) 2) a))
+              (set! k (+ k 4)))
+            (while (< k d)
+              (let ((a f32 0.0) (j i64 lo))
+                (if (= zero 0) (set! a (load-f32 out (shl (+ base k) 2))))
+                (while (< j hi)
+                  (set! a (f32+ (f32* (load-f32 v (shl (+ (* j vst) k) 2)) (load-f32 w (shl (+ wr j) 2))) a))
+                  (set! j (+ j 1)))
+                (put-f32! out (shl (+ base k) 2) a))
+              (set! k (+ k 1))))
+          (set! r (+ r 1))))
+      (return 0))))
+
+;; Score geometry and the exact single-precision normalization used on every ISA.
+(def xa-hstu-geometry-src ()
+  '(
+    ;; Normalization by padded length (0), sequence length (1) or neither (2).
+    (def hstu_as_norm ((lb i64) (ms i64) (mode i64)) -> f32
+      (if (and (!= mode 0) (!= mode 1)) (return 1.0))
+      (let ((d i64 (if (= mode 0) ms lb)))
+        (if (<= d 0) (return 0.0))
+        ;; Alien-S casts via f64. Above 2^53 jam the discarded low bits
+        ;; before conversion to preserve the side of every f32 midpoint.
+        (if (> d 9007199254740992)
+          (let ((top i64 (bit-or (shr d 16) (if (= (bit-and d 65535) 0) 0 1))))
+            (return (f32/ 1.0 (f32* (i64->f32 top) 65536.0)))))
+        (return (f32/ 1.0 (i64->f32 d)))))
+
+    ;; First head for this deterministic reduction chunk. Use the actual
+    ;; batch index (including gaps), not its position in the live list.
+    (def hstu_as_chunk_head ((batch i64) (heads i64) (ch i64) (chunks i64)) -> i64
+      (if (or (< batch 0) (<= heads 0) (< ch 0) (>= ch chunks) (> chunks 16)) (return -1))
+      (let ((rem i64 (urem (* (urem batch chunks) (urem heads chunks)) chunks)))
+        (return (if (< ch rem) (- (+ ch chunks) rem) (- ch rem)))))
+
+    ;; Broadcasted dense or Toeplitz head offset in f32 elements, using the
+    ;; dimensions already decoded by hstu_as_validate_meta. No bias => zero.
+    (def hstu_as_bias_base ((b i64) (h i64) (bb i64) (hb i64) (bh i64) (ms i64)) -> i64
+      (if (= bh 0) (return 0))
+      (if (or (< b 0) (< h 0) (<= ms 0) (< bh -4)) (return -1))
+      (let ((head i64 0) (span i64 0))
+        (if (< bh 0)
+          (progn
+            (if (or (<= bb 0) (<= hb 0) (and (!= bb 1) (>= b bb)) (and (!= hb 1) (>= h hb))
+                    (> ms 1518500249) (> bb (udiv 2305843009213693951 hb))) (return -1))
+            (set! head (+ (if (= bb 1) 0 (* b hb)) (if (= hb 1) 0 h)))
+            (set! span (* ms ms)))
+          (progn
+            (if (or (> ms 1152921504606846976) (and (!= bh 1) (>= h bh))) (return -1))
+            (set! head (if (= bh 1) 0 h))
+            (set! span (- (* 2 ms) 1))))
+        (if (>= head (udiv 2305843009213693951 span)) (return -1))
+        (return (* head span))))
+
+    ;; Match the C tile view. kind: 0 absent, 1 Toeplitz, 2 dense.
+    ;; mode: 0 padded, 1 packed causal triangle, 2 packed square.
+    (struct-layout HsTile (rows i64) (cols i64) (q i64) (k i64) (ms i64) (lb i64)
+                   (kind i64) (mode i64) (causal i64) (scale f32) (norm f32))
+
+    ;; Validate addressing, including last visible query/key and the bias span.
+    ;; No-bias sequences can be longer than ms (including ms=0).
+    (def- hs_shape ((cfg (slice u8)) (bias_bytes i64) (grad i64)) -> i64
+      (if (or (slice-null? cfg) (< (len cfg) (sizeof HsTile)) (< bias_bytes 0)) (return -1))
+      (let ((rows i64 (field-get HsTile rows cfg 0)) (cols i64 (field-get HsTile cols cfg 0))
+            (q i64 (field-get HsTile q cfg 0)) (k i64 (field-get HsTile k cfg 0))
+            (ms i64 (field-get HsTile ms cfg 0)) (lb i64 (field-get HsTile lb cfg 0))
+            (mode i64 (field-get HsTile mode cfg 0)) (kind i64 (field-get HsTile kind cfg 0))
+            (causal i64 (field-get HsTile causal cfg 0)))
+        (if (or (<= rows 0) (> rows 32) (<= cols 0) (> cols 32) (< q 0) (< k 0)
+                (> q (- 2305843009213693951 rows)) (> k (- 2305843009213693951 cols))
+                (< causal 0) (> causal 1) (< ms 0) (< kind 0) (> kind 2) (< mode 0) (> mode 2)) (return -1))
+        (if (= kind 0) (return (if (= bias_bytes 0) rows -1)))
+        (if (or (> (+ q rows) ms) (> (+ k cols) ms) (and (= grad 2) (!= bias_bytes 0))) (return -1))
+        (if (= kind 1)
+          (progn (if (or (> ms 1152921504606846976) (and (!= grad 2) (< (sar bias_bytes 2) (- (* ms 2) 1)))) (return -1))
+                 (return rows)))
+        (if (or (> ms 1518500249) (> lb ms) (< lb (+ q rows)) (< lb (+ k cols))
+                (and (= mode 1) (= causal 0))) (return -1))
+        (let ((need i64 (if (or (= grad 0) (= mode 0)) (* ms ms)
+                          (if (= mode 1) (shr (* lb (+ lb 1)) 1) (* lb lb)))))
+          (return (if (and (!= grad 2) (< (sar bias_bytes 2) need)) -1 rows)))))))
+
+;; Scale and add bias only to visible scores. Compact exp arguments so the
+;; host can call the platform expf without inspecting any masked input.
+(def xa-hstu-score-src ()
+  '(
+    ;; Scale in f32 before bias addition. Forward may alias src and dst.
+    (def hstu_as_scores ((cfg (slice u8)) (src (slice u8)) (bias (slice u8))
+                         (dst (slice u8 mut)) (ex (slice u8 mut))) -> i64
+      (let ((rows i64 (call-leaf hs_shape cfg (len bias) 0)))
+        (if (or (< rows 1) (slice-null? src) (slice-null? dst) (slice-null? ex)
+                (and (!= (len bias) 0) (slice-null? bias)) (< (len src) (* rows 128))
+                (< (len dst) (* rows 128)) (< (len ex) (* rows 128))) (return -1))
+        (let* ((cols i64 (field-get HsTile cols cfg 0)) (q i64 (field-get HsTile q cfg 0))
+               (k i64 (field-get HsTile k cfg 0)) (ms i64 (field-get HsTile ms cfg 0))
+               (kind i64 (field-get HsTile kind cfg 0)) (scale f32 (load-f32 cfg (offsetof HsTile scale)))
+               (diag i64 (if (= (field-get HsTile causal cfg 0) 0) cols (+ (- q k) 1)))
+               (r i64 0) (count i64 0))
+          ;; No bias: keep byte cursors in registers rather than carrying
+          ;; both bias strides and their bounds through the inner loop.
+          (if (= kind 0)
+            (progn
+              (while (< r rows)
+                (let* ((p i64 (shl r 7)) (end i64 (+ p (shl (call-leaf hs_limit diag r cols) 2)))
+                       (stop i64 (+ p (shl cols 2))))
+                  (while (< p end)
+                    (let* ((s f32 (f32* (load-f32 src p) scale)) (ax i64 (bit-and (f32->bits s) 2147483647)))
+                      (put-f32! dst p s)
+                      (put-f32! ex count (if (> ax 1118699520) 0.0 (bits->f32 (bit-or ax 2147483648)))))
+                    (set! p (+ p 4)) (set! count (+ count 4)))
+                  (if (< p stop) (slice-memset! dst p 0 (- stop p))))
+                (set! r (+ r 1)))
+              (return (shr count 2))))
+          (while (< r rows)
+            (let* ((hi i64 (call-leaf hs_limit diag r cols)) (qi i64 (+ q r)) (j i64 0)
+                   (base i64 (if (= kind 2) (+ (* qi ms) k) (+ (- qi k) (- ms 1)))))
+              (while (< j hi)
+                (let* ((p i64 (shl (+ (* r 32) j) 2)) (s f32 (f32* (load-f32 src p) scale)))
+                  (set! s (f32+ s (load-f32 bias (shl (if (= kind 2) (+ base j) (- base j)) 2))))
+                  (put-f32! dst p s)
+                  (let ((ax i64 (bit-and (f32->bits s) 2147483647)))
+                    (put-f32! ex (shl count 2) (if (> ax 1118699520) 0.0 (bits->f32 (bit-or ax 2147483648)))))
+                  (set! count (+ count 1)))
+                (set! j (+ j 1)))
+              (while (< j cols) (put-f32! dst (shl (+ (* r 32) j) 2) 0.0) (set! j (+ j 1))))
+            (set! r (+ r 1)))
+          (return count))))))
+
+;; Stable sigmoid and exact derivative, without forming infinity times zero.
+(def xa-hstu-silu-src ()
+  '(
+    ;; path 0: f32 forward (division), 1: bf16 forward, 2: backward (reciprocal).
+    ;; Finish forward, or write W and dS and accumulate the unscaled bias gradient.
+    ;; Relative diagonals accumulate in query order; dense rows are single-writer.
+    (def hstu_as_silu ((cfg (slice u8)) (w (slice u8 mut)) (ex (slice u8)) (dw (slice u8))
+                       (ds (slice u8 mut)) (db (slice u8 mut)) (path i64)) -> i64
+      (let ((rows i64 (call-leaf hs_shape cfg (len db) (if (= path 2) 1 2))))
+        (if (or (< rows 1) (< path 0) (> path 2) (slice-null? w) (slice-null? ex)
+                (< (len w) (* rows 128)) (< (len ex) (* rows 128))
+                (and (= path 2) (or (slice-null? dw) (slice-null? ds) (and (!= (len db) 0) (slice-null? db))
+                                    (< (len ds) (* rows 128)) (< (len dw) (* rows 128))))) (return -1))
+        (let* ((cols i64 (field-get HsTile cols cfg 0)) (q i64 (field-get HsTile q cfg 0))
+               (k i64 (field-get HsTile k cfg 0)) (ms i64 (field-get HsTile ms cfg 0))
+               (lb i64 (field-get HsTile lb cfg 0)) (kind i64 (field-get HsTile kind cfg 0))
+               (mode i64 (field-get HsTile mode cfg 0)) (scale f32 (load-f32 cfg (offsetof HsTile scale)))
+               (norm f32 (load-f32 cfg (offsetof HsTile norm)))
+               (diag i64 (if (= (field-get HsTile causal cfg 0) 0) cols (+ (- q k) 1)))
+               (r i64 0) (count i64 0))
+          ;; f32 forward has no gradient or bias addressing. Preserve both
+          ;; quotient roundings and leave exceptional payloads undisturbed.
+          (if (= path 0)
+            (progn
+              (while (< r rows)
+                (let* ((p i64 (shl r 7)) (end i64 (+ p (shl (call-leaf hs_limit diag r cols) 2))))
+                  (while (< p end)
+                    (let* ((s f32 (load-f32 w p)) (bits i64 (f32->bits s)) (ax i64 (bit-and bits 2147483647))
+                           (neg i64 (bit-and bits 2147483648)))
+                      (if (<= ax 1118699520)
+                        (let* ((e f32 (load-f32 ex count)) (den f32 (f32+ 1.0 e)))
+                          (set! s (if (= neg 0) (f32/ s den) (f32* s (f32/ e den)))))
+                        (if (and (!= neg 0) (<= ax 2139095040)) (set! s 0.0)))
+                      (put-f32! w p (f32* s norm)))
+                    (set! p (+ p 4)) (set! count (+ count 4))))
+                (set! r (+ r 1)))
+              (return 0)))
+          (while (< r rows)
+            (let* ((hi i64 (call-leaf hs_limit diag r cols)) (qi i64 (+ q r)) (j i64 0)
+                   (base i64 (if (= kind 2)
+                               (+ k (if (= mode 1) (shr (* qi (+ qi 1)) 1) (* qi (if (= mode 2) lb ms))))
+                               (if (= kind 1) (+ (- qi k) (- ms 1)) 0))))
+              (while (< j hi)
+                (let ((p i64 (shl (+ (* r 32) j) 2)))
+                  (let* ((s f32 (load-f32 w p)) (bits i64 (f32->bits s)) (ax i64 (bit-and bits 2147483647))
+                         (neg i64 (bit-and bits 2147483648)) (val f32 s) (grad f32 s))
+                    ;; Keep the hot scalar finish here to avoid a call per score.
+                    ;; NaNs retain their payload; saturated inputs skip exp math.
+                    (if (<= ax 1118699520)
+                      (let* ((e f32 (load-f32 ex (shl count 2))) (inv f32 (f32/ 1.0 (f32+ 1.0 e)))
+                             (small f32 (f32* e inv)) (sig f32 (if (= neg 0) inv small))
+                             (comp f32 (if (= neg 0) small inv)))
+                        (set! val (f32* s sig))
+                        (set! grad (f32* sig (f32+ 1.0 (f32* s comp)))))
+                      (if (<= ax 2139095040)
+                        (if (= neg 0) (set! grad 1.0) (progn (set! val 0.0) (set! grad 0.0)))))
+                    (put-f32! w p (f32* val norm))
+                    (if (= path 2)
+                      (let ((raw f32 (f32* (f32* (load-f32 dw p) norm) grad)))
+                        (put-f32! ds p (f32* raw scale))
+                        (if (= kind 2) (put-f32! db (shl (+ base j) 2) raw))
+                        (if (= kind 1)
+                          (let ((b i64 (shl (- base j) 2))) (put-f32! db b (f32+ (load-f32 db b) raw))))))))
+                (set! count (+ count 1)) (set! j (+ j 1)))
+              (if (= path 2)
+                (while (< j cols) (put-f32! ds (shl (+ (* r 32) j) 2) 0.0) (set! j (+ j 1)))))
+            (set! r (+ r 1)))
+          (return 0))))))
+
+;; Deterministic bias reduction. Each worker owns disjoint destination rows.
+(def xa-hstu-reduce-src ()
+  '(
+    ;; Add a contiguous row, using four independent lanes (never a horizontal sum).
+    (def- hs_add ((dst (slice u8 mut)) (src (slice u8)) (dp i64) (sp i64) (width i64)) -> i64
+      (let ((j i64 0))
+        (while (<= j (- width 16))
+          (put-v128-f32! dst (+ dp j) (v128-f32x4-add (load-v128-f32 dst (+ dp j)) (load-v128-f32 src (+ sp j))))
+          (set! j (+ j 16)))
+        (while (< j width)
+          (put-f32! dst (+ dp j) (f32+ (load-f32 dst (+ dp j)) (load-f32 src (+ sp j))))
+          (set! j (+ j 4))))
+      (return 0))
+
+    ;; Fold at most 16 fixed-order dRelativeBias partials regardless of pool width.
+    (def hstu_as_reduce_chunks ((dst (slice u8 mut)) (src (slice u8)) (chunks i64)) -> i64
+      (if (or (slice-null? dst) (slice-null? src) (<= chunks 0) (> chunks 16) (<= (len dst) 0)
+              (!= (bit-and (len dst) 3) 0) (< (len src) 0) (> (len dst) (udiv (len src) chunks))) (return -1))
+      (let ((ch i64 0))
+        (while (< ch chunks)
+          (call-leaf hs_add dst src 0 (* ch (len dst)) (len dst))
+          (set! ch (+ ch 1))))
+      (return 0))
+
+    ;; A single (batch,head) compact scratch region into a padded dense bias.
+    (def hstu_as_reduce_stripe ((dst (slice u8 mut)) (src (slice u8)) (ms i64) (lb i64)
+                                (causal i64) (first i64) (count i64) (stride i64)) -> i64
+      (if (or (slice-null? dst) (slice-null? src) (<= lb 0) (> lb ms) (> ms 1518500249)
+              (< causal 0) (> causal 1) (< first 0) (<= count 0) (< stride count) (> stride 2305843009213693951)
+              (< (sar (len dst) 2) (* ms ms))
+              (< (sar (len src) 2) (if (= causal 1) (shr (* lb (+ lb 1)) 1) (* lb lb)))) (return -1))
+      (let ((start i64 first))
+        (while (< start lb)
+          (let ((i i64 start))
+            (while (and (< i lb) (< i (+ start count)))
+              (let ((p i64 (if (= causal 1) (shr (* i (+ i 1)) 1) (* i lb))))
+                (call-leaf hs_add dst src (shl (* i ms) 2) (shl p 2) (shl (if (= causal 1) (+ i 1) lb) 2)))
+              (set! i (+ i 1))))
+          (set! start (+ start stride))))
+      (return 0))))

@@ -1,0 +1,398 @@
+;;; Run from the repository root with build/alien-run --lib-dir lib tests/ml/run_ml_tests.aln m68.
+;;; Test the actual portable leaves even on AVX-512 hosts. All numeric oracles
+;;; round each operation separately; comparisons include the sign of zero.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Like the m13 in-process tests, keep the FFI program as Alien forms: --run
+;; cannot bind external symbols. Compile and link the driver in a private dir.
+(def- matrix-forms () -> (list any)
+  '(
+(extern-c alloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c exp32 "expf" ((x f32)) -> f32)
+(extern-c norm "hstu_as_norm" ((lb i64) (ms i64) (mode i64)) -> f32)
+(extern-c head-start "hstu_as_chunk_head" ((b i64) (h i64) (ch i64) (n i64)) -> i64)
+(extern-c bias-base "hstu_as_bias_base" ((b i64) (h i64) (bb i64) (hb i64) (code i64) (ms i64)) -> i64)
+(extern-c qk "hstu_as_qk" ((a c-ptr) (al i64) (b c-ptr) (bl i64) (o c-ptr) (ol i64)
+                           (sa i64) (sb i64) (m i64) (n i64) (diag i64) (d i64) (unrolled i64)) -> i64)
+(extern-c wv "hstu_as_wv" ((w c-ptr) (wl i64) (v c-ptr) (vl i64) (o c-ptr) (ol i64)
+                           (vs i64) (os i64) (m i64) (n i64) (diag i64) (d i64) (key i64) (flags i64)) -> i64)
+(extern-c scores "hstu_as_scores" ((cfg c-ptr) (cl i64) (s c-ptr) (sl i64) (b c-ptr) (bl i64)
+                                   (w c-ptr) (wl i64) (e c-ptr) (el i64)) -> i64)
+(extern-c silu "hstu_as_silu" ((cfg c-ptr) (cl i64) (w c-ptr) (wl i64) (e c-ptr) (el i64)
+                               (dw c-ptr) (dl i64) (ds c-ptr) (sl i64) (db c-ptr) (bl i64) (path i64)) -> i64)
+(extern-c stripe "hstu_as_reduce_stripe" ((dst c-ptr) (dl i64) (src c-ptr) (sl i64) (ms i64) (lb i64)
+                                          (causal i64) (start i64) (count i64) (step i64)) -> i64)
+(extern-c chunks "hstu_as_reduce_chunks" ((dst c-ptr) (dl i64) (src c-ptr) (sl i64) (n i64)) -> i64)
+(extern-c validate "hstu_as_validate_meta" ((req c-ptr) (rl i64) (plan c-ptr) (pl i64)) -> i64)
+(extern-c scan "hstu_as_scan_offsets" ((raw c-ptr) (rl i64) (out c-ptr) (ol i64) (req c-ptr) (sz i64)
+                                        (plan c-ptr) (pl i64)) -> i64)
+(extern-c plan "hstu_as_dense_bwd_plan" ((offs c-ptr) (sz i64) (b i64) (h i64) (bb i64) (hb i64)
+                                          (causal i64) (budget i64) (live c-ptr) (ll i64) (seq c-ptr) (sl i64)
+                                          (out c-ptr) (ol i64)) -> i64)
+(extern-c tasks "hstu_as_build_fwd_tasks" ((offs c-ptr) (sz i64) (b i64) (h i64) (causal i64) (bh i64)
+                                            (dst c-ptr) (dl i64) (nt i64)) -> i64)
+
+;; Fail at the first incorrect word rather than accepting a NaN difference.
+(def- check ((label str) (ok bool)) -> bool !io (if ok t (error (cat "HSTU mismatch: " label))))
+
+;; A single test arena, with a full guard row after each tile.
+(def- buf () -> c-ptr !ffi
+  (let ((p (alloc 8192 1))) (if (= p 0) (error "HSTU test allocation") p)))
+
+;; Independently round an intermediate f64 to binary32, then widen exactly.
+(def- rnd ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Non-symmetric, signed inputs expose transposition and striding errors.
+(def- sample ((i i64) (seed i64)) -> f64
+  (rnd (f64/ (f64 (fx- (fxmod (fx+ (fx* i seed) 7) 31) 15)) 19.0)))
+
+;; Fill two differently strided views, including padding, with independent data.
+(def- fill! ((a c-ptr) (b c-ptr) (i i64)) -> bool !ffi
+  (if (fx= i 2048) t
+    (progn (ffi-write-f32 a (fx* i 4) (sample i 13)) (ffi-write-f32 b (fx* i 4) (sample i 9))
+           (fill! a b (fx+ i 1)))))
+
+;; Left-to-right dot product oracle, no FMA or horizontal reassociation.
+(def- dot ((i i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx= d 0) acc
+    (dot (fx+ i 1) (fx+ j 1) (fx- d 1) (rnd (f64+ acc (rnd (f64* (sample i 13) (sample j 9))))))))
+
+;; Check active cells, masked cells and padding in every 32-wide result row.
+(def- verify-qk! ((out c-ptr) (m i64) (n i64) (d i64) (diag i64) (i i64)) -> bool (!io !ffi)
+  (if (fx= i (fx* m 32)) t
+    (let* ((r (fx/ i 32)) (j (fxmod i 32))
+           (want (if (and (fx< j n) (fx< j (fx+ diag r)))
+                   (dot (fx* r (fx+ d 1)) (fx* j (fx+ d 2)) d 0.0) 0.0)))
+      (check "QK" (fx= (ffi-read-u32 out (fx* i 4)) (f64->f32-bits want)))
+      (verify-qk! out m n d diag (fx+ i 1)))))
+
+;; The key-side backward kernel consumes a suffix, not a prefix.
+(def- weighted ((r i64) (k i64) (d i64) (j i64) (end i64) (acc f64)) -> f64
+  (if (fx>= j end) acc
+    (let ((p (rnd (f64* (sample (fx+ (fx* r 32) j) 13) (sample (fx+ (fx* j (fx+ d 2)) k) 9)))))
+      (weighted r k d (fx+ j 1) end (rnd (f64+ acc p))))))
+
+;; Check both zero-init and additive accumulation, with independent output stride.
+(def- verify-wv! ((o c-ptr) (m i64) (n i64) (d i64) (diag i64) (key i64) (i i64)) -> bool (!io !ffi)
+  (if (fx= i (fx* m d))
+    t
+    (let* ((r (fx/ i d))
+           (k (fxmod i d))
+           (x (fx+ diag r))
+           (lim
+             (cond
+               ((fx< x 0) 0)
+               ((fx> x n) n)
+               (t x)))
+           (lo (if (fx= key 0) 0 lim))
+           (hi (if (fx= key 0) lim n))
+           (acc (if (fx= key 0) 0.0 (weighted r k d 0 lim 0.0)))
+           (want (weighted r k d lo hi acc))
+           (off (fx* 4 (fx+ (fx* r (fx+ d 3)) k))))
+      (check "WV" (fx= (ffi-read-u32 o off) (f64->f32-bits want)))
+      (verify-wv! o m n d diag key (fx+ i 1)))))
+
+;; Exercise a complete or partial block with a possibly displaced diagonal.
+(def- products! ((m i64) (n i64) (d i64) (diag i64)) -> bool (!io !ffi)
+  (let* ((a (buf)) (b (buf)) (o (buf)) (sa (fx+ d 1)) (sb (fx+ d 2)) (so (fx+ d 3))
+         (bl (fx* 4 (fx- (fx* n sb) 2))) (ol (fx* 4 (fx- (fx* m so) 3))))
+    (ffi-write-f32 o 124 9.0) (ffi-write-f32 o 4 9.0)
+    (fill! a b 0)
+    (check "dot" (fx= (qk a 8192 b bl o 4096 sa sb m n diag d 0) 0))
+    (verify-qk! o m n d diag 0)
+    (ffi-write-i32 o ol 123456)
+    (check "prefix" (fx= (wv a 4096 b bl o ol sb so m n diag d 0 1) 0))
+    (verify-wv! o m n d diag 0 0)
+    (check "suffix" (fx= (wv a 4096 b bl o ol sb so m n diag d 1 0) 0))
+    (verify-wv! o m n d diag 1 0)
+    (check "canary" (fx= (ffi-read-i32 o ol) 123456))
+    (check "short RHS" (fx= (qk a 8192 b (fx- bl 1) o 4096 sa sb m n diag d 0) -1))
+    (check "short QK out" (fx= (qk a 8192 b bl o (fx- (fx* m 128) 1) sa sb m n diag d 0) -1))
+    (check "short WV w" (fx= (wv a (fx- (fx* m 128) 1) b bl o ol sb so m n diag d 0 1) -1))
+    (check "short WV v" (fx= (wv a 4096 b (fx- bl 1) o ol sb so m n diag d 0 1) -1))
+    (check "short output" (fx= (wv a 4096 b bl o (fx- ol 1) sb so m n diag d 0 1) -1))
+    (release a) (release b) (release o) t))))
+
+;; Geometry, score and backward checks for the linked driver.
+(def- score-forms () -> (list any)
+  '(
+;; Store integer fields of a flat C ABI record.
+(def- fields! ((p c-ptr) (xs (list i64)) (i i64)) -> bool !ffi
+  (if (null xs) t (progn (ffi-write-i64 p i (car xs)) (fields! p (cdr xs) (fx+ i 8)))))
+
+;; Uneven i32 CSR: empty, singleton, empty, two query tiles, empty.
+(def- csr! () -> bool (!io !ffi)
+  (let ((r (buf)) (p (buf)) (a (buf)) (o (buf)) (b (buf)))
+    (fields! r '(8 0 0 0 0 2 0 216 216 216 0 6 0 5 36 2 3 35 0 1 1) 0)
+    (ffi-write-f64 r 168 0.5)
+    (ffi-write-i32 a 8 1) (ffi-write-i32 a 12 1) (ffi-write-i32 a 16 36) (ffi-write-i32 a 20 36)
+    (check "metadata" (fx= (validate r 192 p 176) 0))
+    (check "scan" (fx= (scan a 24 o 48 r 192 p 176) 0))
+    (check "widen offsets" (and (fx= (ffi-read-i64 o 16) 1) (fx= (ffi-read-i64 o 24) 1)
+                                 (fx= (ffi-read-i64 o 32) 36) (fx= (ffi-read-i64 p 88) 2)))
+    (check "task count" (fx= (tasks o 48 5 2 1 0 b 192 6) 6))
+    (check "longest first" (and (fx= (ffi-read-i64 b 0) 3) (fx= (ffi-read-i64 b 16) 32)
+                                 (fx= (ffi-read-i64 b 24) 35) (fx= (ffi-read-i64 b 160) 1)))
+    ;; Both bad offset lists still emit exactly one task if their guard is removed.
+    (fields! o '(1 2) 0)
+    (check "nonzero first offset" (fx= (tasks o 16 1 1 0 0 b 32 1) -1))
+    (check "plan first offset" (fx= (plan o 16 1 1 1 1 0 1 b 8 0 0 p 24) -1))
+    (fields! o '(0 2 1) 0)
+    (check "decreasing offsets" (fx= (tasks o 24 2 1 0 0 b 32 1) -1))
+    (check "plan decreasing offsets" (fx= (plan o 24 2 1 2 1 0 1 b 16 0 0 p 24) -1))
+    (fields! o '(0 2 2) 0)
+    (check "plan short offsets" (fx= (plan o 23 2 1 2 1 0 1 b 16 0 0 p 24) -1))
+    (check "plan empty batch" (fx= (plan o 24 2 1 2 1 0 1 b 16 0 0 p 24) 0))
+    (check "null offsets" (fx= (scan 0 24 o 48 r 192 p 176) 22))
+    (ffi-write-i32 a 12 -1)
+    (check "signed nonmonotone" (fx= (scan a 24 o 48 r 192 p 176) 23))
+    (check "sign-extended i32" (fx= (ffi-read-i64 o 24) -1))
+    (ffi-write-i32 a 12 37)
+    (check "past end" (fx= (scan a 24 o 48 r 192 p 176) 23))
+    (ffi-write-i32 a 20 35)
+    (check "end mismatch precedes order" (fx= (scan a 24 o 48 r 192 p 176) 22))
+    (ffi-write-i64 r 120 0) (check "zero heads" (fx= (validate r 192 p 176) 8))
+    (ffi-write-i64 r 120 2147483647) (ffi-write-i64 r 128 2147483647)
+    (check "overflow" (fx= (validate r 192 p 176) 10))
+    (check "null plan" (fx= (validate r 192 0 176) 8))
+    (release a) (release b) (release p) (release o) (release r) t))
+
+;; A displaced two-row causal tile. Negative scores and repeated Toeplitz
+;; indices distinguish raw dBias from dS, scaled dW and per-cell stores.
+(def- gradients! ((dense bool)) -> bool (!io !ffi)
+  (let ((cfg (buf)) (s (buf)) (b (buf)) (w (buf)) (e (buf)) (dw (buf)) (ds (buf)) (db (buf)))
+    (fields! cfg (list 2 3 1 0 4 3 (if dense 2 1) (if dense 1 0) 1) 0)
+    (ffi-write-f32 cfg 72 0.5) (ffi-write-f32 cfg 76 0.25)
+    (ffi-write-f32 s 0 -1.0) (ffi-write-f32 s 132 -1.0) (ffi-write-i32 s 8 2139095040)
+    (ffi-write-f32 b 16 -0.5) (if dense (ffi-write-f32 b 36 -0.5) nil)
+    (ffi-write-f32 dw 0 2.0) (ffi-write-f32 dw 132 4.0) (ffi-write-i32 dw 8 2143289344)
+    (ffi-write-f32 ds 8 9.0) (ffi-write-f32 w 8 9.0)
+    (check "score count" (fx= (scores cfg 80 s 256 b (if dense 64 28) w 256 e 256) 5))
+    (check "packed exp args" (and (f64= (ffi-read-f32 e 0) -1.0) (f64= (ffi-read-f32 e 12) -1.0)))
+    (let* ((x (exp32 -1.0)) (inv (rnd (f64/ 1.0 (rnd (f64+ 1.0 x))))) (sig (rnd (f64* x inv)))
+           (g (rnd (f64* sig (rnd (f64- 1.0 inv))))) (half (rnd (f64* 0.5 g))))
+      (ffi-write-f32 e 0 x) (ffi-write-f32 e 4 1.0) (ffi-write-f32 e 8 1.0)
+      (ffi-write-f32 e 12 x) (ffi-write-f32 e 16 1.0)
+      (check "short dw" (fx= (silu cfg 80 w 256 e 256 dw 255 ds 256 db 64 2) -1))
+      (check "short ds" (fx= (silu cfg 80 w 256 e 256 dw 256 ds 255 db 64 2) -1))
+      (check "short dBias" (fx= (silu cfg 80 w 256 e 256 dw 256 ds 256 db (if dense 23 27) 2) -1))
+      (check "backward" (fx= (silu cfg 80 w 256 e 256 dw 256 ds 256 db (if dense 24 28) 2) 0))
+      (check "SiLU" (fx= (ffi-read-u32 w 0) (f64->f32-bits (f64* -0.25 sig))))
+      (check "dS" (and (f64= (ffi-read-f32 ds 0) (f64* 0.5 half)) (f64= (ffi-read-f32 ds 132) half)))
+      (check "masked infinity/NaN" (and (fx= (ffi-read-u32 w 8) 0) (fx= (ffi-read-u32 ds 8) 0)))
+      (if dense
+        (progn (check "triangle" (and (f64= (ffi-read-f32 db 4) half) (f64= (ffi-read-f32 db 16) g)))
+               (check "short stripe src" (fx= (stripe s 64 db 23 4 3 1 1 1 2) -1))
+               (check "short stripe dst" (fx= (stripe s 63 db 24 4 3 1 1 1 2) -1))
+               (check "stripe" (fx= (stripe s 64 db 24 4 3 1 1 1 2) 0))
+               (check "strided write" (and (f64= (ffi-read-f32 s 16) half) (f64= (ffi-read-f32 s 36) 0.0))))
+        (check "diagonal sum" (f64= (ffi-read-f32 db 16) (rnd (f64+ half g))))))
+    (release cfg) (release s) (release b) (release w) (release e) (release dw) (release ds) (release db) t))
+
+;; Direct hostile spans, exceptional scores and sequential reduction order.
+(def- edges! () -> bool (!io !ffi)
+  (let ((a (buf)) (b (buf)) (o (buf)) (c (buf)))
+    (check "no rows" (fx= (qk a 64 b 64 o 128 4 4 0 1 1 4 0) -1))
+    (check "negative D" (fx= (qk a 64 b 64 o 128 4 4 1 1 1 -1 0) -1))
+    (check "null" (fx= (wv a 128 0 16 o 16 4 4 1 1 1 4 0 1) -1))
+    (check "stride overflow" (fx= (qk a 64 b 64 o 4096 1152921504606846976 4 17 1 1 4 0) -1))
+    (check "chunk routing" (and (fx= (head-start 7 5 2 16) 15) (fx= (head-start 7 5 3 16) 0)
+                                 (fx= (head-start 7 5 3 0) -1) (fx= (head-start 7 5 16 16) -1)))
+    (check "bias broadcast" (and (fx= (bias-base 3 2 4 5 -4 7) 833) (fx= (bias-base 3 2 1 5 -2 7) 98)
+                                  (fx= (bias-base 3 2 4 1 -3 7) 147) (fx= (bias-base 3 2 1 1 5 7) 26)
+                                  (fx= (bias-base 3 2 1 1 1 7) 0) (fx= (bias-base 4 0 4 1 -3 7) -1)
+                                  (fx= (bias-base 0 0 1 1 -1 2147483647) -1)))
+    (check "short cfg" (fx= (scores c 79 a 128 0 0 o 128 b 128) -1))
+    (check "normalization" (and (f64= (norm 0 0 1) 0.0) (f64= (norm 1 4 0) 0.25) (f64= (norm 7 4 2) 1.0)))
+    (fields! c '(1 4 0 0 0 0 0 0 0) 0) (ffi-write-f32 c 72 1.0) (ffi-write-f32 c 76 1.0)
+    (ffi-write-i32 a 0 -8388608) (ffi-write-i32 a 4 2139095040)
+    (ffi-write-i32 a 8 2143289361) (ffi-write-i32 a 12 -2147483648)
+    (check "short scores src" (fx= (scores c 80 a 127 0 0 o 128 b 128) -1))
+    (check "short scores dst" (fx= (scores c 80 a 128 0 0 o 127 b 128) -1))
+    (check "short silu w" (fx= (silu c 80 o 127 b 128 0 0 0 0 0 0 0) -1))
+    (check "short scores ex" (fx= (scores c 80 a 128 0 0 o 128 b 127) -1))
+    (check "short silu ex" (fx= (silu c 80 o 128 b 127 0 0 0 0 0 0 0) -1))
+    (check "exceptions" (fx= (scores c 80 a 128 0 0 o 128 b 128) 4))
+    (ffi-write-f32 b 12 1.0)
+    (check "forward" (fx= (silu c 80 o 128 b 128 0 0 0 0 0 0 0) 0))
+    (check "NaN payload, infinities, signed zero"
+      (and (fx= (ffi-read-u32 o 0) 0) (fx= (ffi-read-u32 o 4) 2139095040)
+           (fx= (ffi-read-u32 o 8) 2143289361) (fx= (ffi-read-u32 o 12) 2147483648)))
+    (let ((dw (buf)))
+      (ffi-write-f32 dw 0 3.0) (ffi-write-f32 dw 4 2.0)
+      (check "saturated backward" (fx= (silu c 80 a 128 b 128 dw 128 o 128 0 0 2) 0))
+      (check "saturated gradients" (and (fx= (ffi-read-u32 o 0) 0) (f64= (ffi-read-f32 o 4) 2.0)))
+      (release dw))
+    (ffi-write-f32 a 0 16777216.0) (ffi-write-f32 a 16 1.0) (ffi-write-f32 a 32 -16777216.0)
+    (check "chunks" (and (fx= (chunks o 16 a 47 3) -1) (fx= (chunks o 16 a 48 3) 0)
+                         (f64= (ffi-read-f32 o 0) 0.0)))
+    (release a) (release b) (release o) (release c) t))))
+
+;; Single-fault regressions for rounding, packing, and the signed byte limit.
+(def- boundary-forms () -> (list any)
+  '(
+;; The f32 forward quotient and bf16 forward reciprocal differ by one ULP.
+(def- rounding! () -> bool (!io !ffi)
+  (let* ((c (buf)) (w (buf)) (e (buf)) (s 0.875) (x (exp32 -0.875)) (den (rnd (f64+ 1.0 x)))
+         (div (f64->f32-bits (f64/ s den))) (mul (f64->f32-bits (f64* s (rnd (f64/ 1.0 den))))))
+    (check "distinct roundings" (not (fx= div mul)))
+    (fields! c '(1 1 0 0 1 1 0 0 1) 0) (ffi-write-f32 c 76 1.0)
+    (ffi-write-f32 e 0 x) (ffi-write-f32 w 0 s)
+    (check "forward quotient" (and (fx= (silu c 80 w 128 e 128 0 0 0 0 0 0 0) 0) (fx= (ffi-read-u32 w 0) div)))
+    (ffi-write-f32 w 0 s)
+    (check "bf16 reciprocal" (and (fx= (silu c 80 w 128 e 128 0 0 0 0 0 0 1) 0) (fx= (ffi-read-u32 w 0) mul)))
+    (let* ((v -0.03125) (z (exp32 v)) (den2 (rnd (f64+ 1.0 z)))
+           (q (f64->f32-bits (f64* v (rnd (f64/ z den2)))))
+           (p (f64->f32-bits (f64* v (rnd (f64* z (rnd (f64/ 1.0 den2))))))))
+      (check "negative distinct" (not (fx= q p)))
+      (ffi-write-f32 e 0 z) (ffi-write-f32 w 0 v)
+      (check "negative quotient" (and (fx= (silu c 80 w 128 e 128 0 0 0 0 0 0 0) 0) (fx= (ffi-read-u32 w 0) q)))
+      (ffi-write-f32 w 0 v)
+      (check "negative reciprocal" (and (fx= (silu c 80 w 128 e 128 0 0 0 0 0 0 1) 0) (fx= (ffi-read-u32 w 0) p))))
+    (release c) (release w) (release e) t))
+
+;; Distinct quiet NaNs in K and V. Run the entire visible 1x1 causal chain
+;; with Q=dO=1, unit scale and no bias. Compare words, not NaN classes.
+(def- payloads! () -> bool (!io !ffi)
+  (let ((c (buf)) (one (buf)) (k (buf)) (v (buf)) (w (buf)) (e (buf)) (dw (buf)) (ds (buf)) (o (buf)))
+    (fields! c '(1 1 0 0 1 1 0 0 1) 0) (ffi-write-f32 c 72 1.0) (ffi-write-f32 c 76 1.0)
+    (ffi-write-f32 one 0 1.0) (ffi-write-i32 k 0 2143354880) (ffi-write-i32 v 0 2143420416)
+    (check "NaN QK" (and (fx= (qk one 4 k 4 w 128 1 1 1 1 1 1 0) 0) (fx= (qk one 4 v 4 dw 128 1 1 1 1 1 1 0) 0)))
+    (check "NaN score" (fx= (scores c 80 w 128 0 0 w 128 e 128) 1))
+    (ffi-write-f32 e 0 (exp32 (ffi-read-f32 e 0)))
+    (check "NaN forward" (fx= (silu c 80 w 128 e 128 0 0 0 0 0 0 0) 0))
+    (check "dual NaN O" (and (fx= (wv w 128 v 4 o 4 1 1 1 1 1 1 0 1) 0) (fx= (ffi-read-u32 o 0) 2143420416)))
+    (ffi-write-i32 w 0 2143354880)
+    (check "NaN backward" (fx= (silu c 80 w 128 e 128 dw 128 ds 128 0 0 2) 0))
+    (check "dual NaN dK" (and (fx= (wv ds 128 one 4 o 4 1 1 1 1 0 1 1 1) 0) (fx= (ffi-read-u32 o 0) 2143420416)))
+    (ffi-write-f32 o 0 0.0)
+    (check "dual NaN dQ" (and (fx= (wv ds 128 k 4 o 4 1 1 1 1 1 1 0 0) 0) (fx= (ffi-read-u32 o 0) 2143354880)))
+    (check "dual NaN dV" (and (fx= (wv w 128 one 4 o 4 1 1 1 1 0 1 1 1) 0) (fx= (ffi-read-u32 o 0) 2143354880)))
+    (release c) (release one) (release k) (release v) (release w) (release e) (release dw) (release ds) (release o) t))
+
+;; The first visible key leaves a Q NaN in the accumulator. The second
+;; product must win the scalar add with V's distinct negative NaN.
+(def- accumulated! () -> bool (!io !ffi)
+  (let ((c (buf)) (q (buf)) (k (buf)) (v (buf)) (w (buf)) (e (buf)) (o (buf)))
+    (fields! c '(2 2 0 0 2 2 0 0 1) 0) (ffi-write-f32 c 72 1.0) (ffi-write-f32 c 76 1.0)
+    (ffi-write-i32 q 0 -1099956224) (ffi-write-i32 q 4 2146463072)
+    (ffi-write-i32 k 0 -1107296256) (ffi-write-i32 k 4 1038090240)
+    (ffi-write-i32 v 0 -1132462080) (ffi-write-i32 v 4 -2695790)
+    (check "2x1 QK" (fx= (qk q 8 k 8 w 256 1 1 2 2 1 1 0) 0))
+    (check "2x1 scores" (fx= (scores c 80 w 256 0 0 w 256 e 256) 3))
+    (ffi-write-f32 e 0 (exp32 (ffi-read-f32 e 0))) (ffi-write-f32 e 4 1.0) (ffi-write-f32 e 8 1.0)
+    (check "2x1 SiLU" (fx= (silu c 80 w 256 e 256 0 0 0 0 0 0 0) 0))
+    (check "2x1 WV" (and (fx= (wv w 256 v 8 o 8 1 1 2 2 1 1 0 1) 0) (fx= (ffi-read-i32 o 4) -2695790)))
+    (release c) (release q) (release k) (release v) (release w) (release e) (release o) t))
+
+;; Three keys exercise paired and odd QK dots. A fifth product must
+;; not override the NaN selected in the first four lanes.
+(def- dot-ties! ((order i64) (want i64)) -> bool (!io !ffi)
+  (let ((q (buf)) (k (buf)) (o (buf)))
+    (ffi-write-i32 q 0 2143354880) (ffi-write-i32 q 12 2143420416) (ffi-write-i32 q 16 -2695790)
+    (check "dot ties" (fx= (qk q 20 k 60 o 128 5 5 1 3 3 5 order) 0))
+    (check "paired and odd payloads" (and (fx= (ffi-read-i32 o 0) want) (fx= (ffi-read-i32 o 4) want)
+                                          (fx= (ffi-read-i32 o 8) want)))
+    (check "invalid dot order" (fx= (qk q 20 k 60 o 128 5 5 1 3 3 5 2) -1))
+    (check "invalid WV flags" (fx= (wv q 128 k 60 o 20 5 5 1 3 3 5 0 4) -1))
+    (release q) (release k) (release o) t))
+
+;; Pin the multiply and running add in each WV block, including the
+;; transition from packed to scalar order before a short tail.
+(def- wide! ((d i64) (flags i64) (i i64)) -> bool (!io !ffi)
+  (let* ((w (buf)) (v (buf)) (o (buf)) (p (fx* i 4)) (sz (fx* d 4))
+         (first (and (fx= flags 3) (fx< i (fx- d (fxmod d 8))))))
+    (ffi-write-i32 w 0 2143354880) (ffi-write-i32 w 4 2143420416)
+    (ffi-write-f32 v p 1.0) (ffi-write-i32 v (fx+ sz p) -2695790)
+    (check "wide WV" (fx= (wv w 128 v (fx* 2 sz) o sz d d 1 2 2 d 0 flags) 0))
+    (check "wide add precedence" (fx= (ffi-read-i32 o p) (if first 2143354880 -2695790)))
+    (release w) (release v) (release o) t))
+
+;; Fill nonzero neighbors so over-wide causal stripes cannot hide in zeros.
+(def- ramp! ((p c-ptr) (i i64)) -> bool !ffi
+  (if (fx< i 0) t (progn (ffi-write-f32 p (fx* i 4) (f64 (fx+ i 1))) (ramp! p (fx- i 1)))))
+
+;; Check every padded column and every skipped row against compact addressing.
+(def- stripe-words! ((p c-ptr) (causal i64) (i i64)) -> bool (!io !ffi)
+  (if (fx= i 49) t
+    (let* ((r (fx/ i 7)) (j (fxmod i 7)) (tri (fx= causal 1))
+           (base (if tri (fx/ (fx* r (fx+ r 1)) 2) (fx* r 5)))
+           (live (and (or (fx= r 1) (fx= r 2) (fx= r 4)) (fx< j (if tri (fx+ r 1) 5))))
+           (want (if live (fx+ (fx+ base j) 1) 0)))
+      (check (if tri "causal stripe width" "square stripe stride") (f64= (ffi-read-f32 p (fx* i 4)) (f64 want)))
+      (stripe-words! p causal (fx+ i 1)))))
+
+;; Padded width seven, packed width five, displaced tile: neither stride
+;; nor the destination base can be inferred from the tile dimensions.
+(def- squares! () -> bool (!io !ffi)
+  (let ((c (buf)) (w (buf)) (e (buf)) (dw (buf)) (ds (buf)) (db (buf)) (a (buf)) (b (buf)))
+    (fields! c '(2 3 2 1 7 5 2 2 0) 0) (ffi-write-f32 c 72 1.0) (ffi-write-f32 c 76 1.0)
+    (ramp! dw 63) (ffi-write-f32 e 0 1.0) (ffi-write-f32 e 4 1.0) (ffi-write-f32 e 8 1.0)
+    (ffi-write-f32 e 12 1.0) (ffi-write-f32 e 16 1.0) (ffi-write-f32 e 20 1.0)
+    ;; Give a wrong padded stride room to write, so wrong words (not a trap) fail the test.
+    (check "square backward" (fx= (silu c 80 w 256 e 256 dw 256 ds 256 db 196 2) 0))
+    (check "packed square gradient" (and (f64= (ffi-read-f32 db 44) 0.5) (f64= (ffi-read-f32 db 52) 1.5)
+                                         (f64= (ffi-read-f32 db 60) 0.0) (f64= (ffi-read-f32 db 64) 16.5)
+                                         (f64= (ffi-read-f32 db 72) 17.5) (f64= (ffi-read-f32 db 76) 0.0)))
+    (ramp! db 48)
+    (check "square stripe" (fx= (stripe a 196 db 196 7 5 0 1 2 3) 0)) (stripe-words! a 0 0)
+    (check "triangle stripe" (fx= (stripe b 196 db 196 7 5 1 1 2 3) 0)) (stripe-words! b 1 0)
+    (release c) (release w) (release e) (release dw) (release ds) (release db) (release a) (release b) t))
+
+;; Force two live chunks with a synthetic planner record, no tensor allocation.
+(def- chunk-limit! () -> bool (!io !ffi)
+  (let ((r (buf)) (p (buf)) (a (buf)) (o (buf)))
+    (fields! r '(29 0 0 0 0 4 0 256 256 256 256 3 0 2 256 1 1 128 1 2 1) 0)
+    (fields! a '(0 128 256) 0) (ffi-write-i64 p 40 256)
+    ;; Write 2^60 - 1 and 2^60 in halves, beyond the driver's fixnum range.
+    (ffi-write-i32 p 48 -1) (ffi-write-i32 p 52 268435455)
+    (check "chunk under byte cap" (and (fx= (scan a 24 o 24 r 192 p 176) 0) (fx= (ffi-read-i64 p 128) 1)
+                                      (fx= (ffi-read-u32 p 152) 4294967294) (fx= (ffi-read-u32 p 156) 536870911)))
+    (ffi-write-i32 p 48 0) (ffi-write-i32 p 52 268435456)
+    (check "chunk over byte cap" (and (fx= (scan a 24 o 24 r 192 p 176) 0) (fx= (ffi-read-i64 p 128) 0)
+                                     (fx= (ffi-read-i64 p 152) 0)))
+    (release r) (release p) (release a) (release o) t))
+
+;; Cover singleton, displaced diagonal, SIMD tails, full tile and noncausal.
+(def main () -> i64 (!io !ffi)
+  (products! 1 1 1 1) (products! 7 5 3 -2) (products! 19 23 17 1)
+  (products! 32 32 32 32) (products! 31 29 37 4)
+  (products! 13 15 19 2) (products! 8 6 5 0) (products! 3 5 31 5)
+  (csr!) (gradients! nil) (gradients! t) (edges!) (rounding!) (payloads!) (squares!) (chunk-limit!)
+  (dot-ties! 0 2143354880) (dot-ties! 1 2143420416)
+  (accumulated!) (wide! 4 1 3) (wide! 16 1 0) (wide! 16 1 4) (wide! 16 1 8) (wide! 16 1 15)
+  (wide! 4 3 0) (wide! 8 3 4) (wide! 16 3 15) (wide! 17 3 15) (wide! 17 3 16)
+  (print "HSTU_DRIVER_OK") 0)))
+
+;; Print complete forms rather than generating C or hand-escaping source.
+(def- source ((forms (list any)) (acc (list str))) -> str
+  (if (null forms) (string-join (reverse acc) "\n") (source (cdr forms) (cons (str (car forms)) acc))))
+
+;; Propagate subprocess errors including compiler diagnostics.
+(def- run! ((argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat (str argv) ": " (at r 1) (at r 2))))))
+
+;; Compile both the ABI caller and its exact-rounding oracles in each mode.
+(def- driver! ((tmp str) (flags (list str))) -> bool (!io !exec)
+  (let ((obj (sh/path-join tmp "m68.o")) (exe (sh/path-join tmp "m68")))
+    (run! (append (list "build/alien" "--lib-dir" "lib" "--file" (sh/path-join tmp "m68.aln")
+                        "--warn=unused" "--out-obj" obj) flags))
+    (run! (list "cc" obj (sh/path-join tmp "rt_hstu_ops.o") (sh/path-join tmp "rt_hstu_ops_leaves.o") "-lm" "-o" exe))
+    (if (not (s/contains (run! (list exe)) "HSTU_DRIVER_OK")) (error "missing HSTU marker")
+      (progn (print (cat "[PASS] HSTU numerical and ABI checks " (str flags))) t))))
+
+;; Exercise the same private W7B object batch used for runtime host compiles.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m68_hstu_"))
+         (r (xa-try (lambda ()
+                      (run! (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                  "--batch-w2" "w7b" "--repo-root" "." "--out-dir" tmp "--alien" "build/alien"
+                                  "--verifier" "build/alien-ir-verify"))
+                      (write-file (sh/path-join tmp "m68.aln") (source (append (matrix-forms) (append (score-forms) (boundary-forms))) nil))
+                      (driver! tmp '("-O2")) (driver! tmp '("-O1")) (driver! tmp '("-O1" "--gc-size" "65536"))))))
+    (sh/rm-rf tmp)
+    (if (eq (at r 0) 'ok) (progn (print "M68_HSTU_ALIENS_OK") 0) (error (str (at r 1))))))

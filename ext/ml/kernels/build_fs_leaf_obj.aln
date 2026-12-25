@@ -1251,7 +1251,8 @@
   (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
     (if (w7b-selected-p sel)
       (list (list "ext/ml/kernels/rt_hybrid_tbe_leaves.aln" "auto" "rt_hybrid_tbe_leaves.o" p)
-            (list "ext/ml/kernels/rt_hstu_ops_leaves.aln" "auto" "rt_hstu_ops_leaves.o" p))
+            (list "ext/ml/kernels/rt_hstu_ops_leaves.aln" "auto" "rt_hstu_ops_leaves.o" p)
+            (list "ext/ml/kernels/rt_hstu_ops.aln" "auto" "rt_hstu_ops.o" "" "fp-simd"))
       nil)))
 
 ;; Returns Wave 7C (rt_cpu_pr1_ops.h) freestanding Typed Alien-S leaf specs matching sel.
