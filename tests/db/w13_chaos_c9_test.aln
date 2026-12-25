@@ -850,17 +850,28 @@
          (_5 (print (cat "[SWARM 5] rolling membership + snap rejoin: " (str (tally-pass s5)) "/600 PASS (" (str (elapsed-ms a4)) " ms)"))))
     (tally-sum (tally-sum (tally-sum (tally-sum s1 s2) s3) s4) s5)))
 
+;; Take the first executable regular node in an absolute PATH entry, else ask sh/which.
+;; Group-writable directories (Homebrew) are accepted. PATH is walked here because dash's
+;; command -v can report a non-executable file.
+(def- find-node () -> (? str) (!fs-ro !exec)
+  (let* ((walk (cat "IFS=:; set -f; for d in $PATH; do case $d in /*) p=$d/node; "
+                    "[ -f \"$p\" ] && [ -x \"$p\" ] && printf %s \"$p\" && exit 0;; "
+                    "esac; done; exit 1"))
+         (probe (sh/exec-cmd (list "/bin/sh" "-c" walk) "")))
+    (if (fx= (at probe 0) 0) (at probe 1) (sh/which "node"))))
+
 ;; Own the scratch directory, guarantee pkill + rm -rf cleanup, and report final summary.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
-  (let* ((nb (sh/which "node"))
-         (node-bin (if (null nb) "" nb))
+  (let* ((exe (car (sys-argv)))
+         (node-bin (or (find-node) ""))
          (need-pass (if (fx= (len node-bin) 0) 2800 3000))
          (mk (sys-exec (list "mktemp" "-d" "-t" "alndb-w13-c9.XXXXXXXX") ""))
          ((out str) (at mk 1)))
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
       (error "mktemp -d failed")
       (let* ((base (sub out 0 (fx- (len out) 1)))
-             (r (res/from-try (xa-try (lambda () -> Tally (run-all-swarms (sys-readlink "/proc/self/exe") base node-bin)))))
+             (r (res/from-try
+                  (xa-try (lambda () -> Tally (run-all-swarms exe base node-bin)))))
              (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
              (_n (nap 200))
              (left (da/dist-alnr-lingering base))
