@@ -352,7 +352,10 @@
       (list "bench/verify/arrow_ipc_checked/ArrowIpcCheckedProof.lean"))
     (suite-entry "mysql-checked" "roots" "typed" (list "bench/verify/mysql_checked/MysqlCheckedExtracted.lean")
       (list "lib/checked_mods/mysql_checked.aln" "bench/verify/mysql_checked/mysql_roots.txt")
-      (list "bench/verify/mysql_checked/MysqlCheckedProof.lean"))))
+      (list "bench/verify/mysql_checked/MysqlCheckedProof.lean"))
+    (suite-entry "bson-checked" "roots" "typed" (list "bench/verify/bson_checked/BsonCheckedExtracted.lean")
+      (list "lib/checked_mods/bson_checked.aln" "bench/verify/bson_checked/bson_roots.txt")
+      (list "bench/verify/bson_checked/BsonCheckedProof.lean"))))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)

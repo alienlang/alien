@@ -159,12 +159,12 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 
 ## Snapshot Inventory Summary
 
-- **Current `--provenance-audit` snapshot:** `467` files. Print it with `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when one of these three lines is stale.
-  - `166` generated: `110` `extracted-typed`, `46` `extracted-boxed`, `10` preludes and certificates. `2` support libraries. `14` negative fixtures.
-  - `285` proof files: `135` `proof-of-extracted`, `26` `proof-of-unshipped`, `5` `pinned-model`, `117` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
+- **Current `--provenance-audit` snapshot:** `469` files. Print it with `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when one of these three lines is stale.
+  - `167` generated: `111` `extracted-typed`, `46` `extracted-boxed`, `10` preludes and certificates. `2` support libraries. `14` negative fixtures.
+  - `286` proof files: `136` `proof-of-extracted`, `26` `proof-of-unshipped`, `5` `pinned-model`, `117` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
   - The two support proofs are `bench/verify/os/net/AlienOsWlCert.lean` and `bench/verify/vault/AlienOsVaultCert.lean`. They check demo policies that are copied by hand, have a `support:*` role, and are not counted as bound.
 - **Theorem counts by class** live in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory). The same audit fails when they are stale.
-- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 469 Lean files, including the U64
+- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 471 Lean files, including the U64
   benchmark and diffusion driver outside those two trees. This structural audit records 172 quarantined
   extracts, 187 support files and 110 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
   It reports 20 resource overrides across 13 files.

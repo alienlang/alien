@@ -1,0 +1,428 @@
+;;; BSON 1.1 byte-exact vectors, policy composition, bounds and transaction boundaries.
+(import bson_checked :as b)
+
+;; One lowercase hexadecimal digit, or -1 for a separator.
+(def- nibble ((c i64)) -> i64 (cond ((and (>= c 48) (<= c 57)) (- c 48)) ((and (>= c 97) (<= c 102)) (- c 87)) (t -1)))
+
+;; Octets of a spaced hexadecimal literal.
+(def- hx ((s str) (i i64)) -> (list i64)
+  (cond ((>= i (len s)) nil) ((< (nibble (byte s i)) 0) (hx s (+ i 1)))
+        (t (cons (+ (* 16 (nibble (byte s i))) (nibble (byte s (+ i 1)))) (hx s (+ i 2))))))
+
+;; Octets of an ASCII literal.
+(def- ascii ((s str) (i i64)) -> (list i64) (if (>= i (len s)) nil (cons (byte s i) (ascii s (+ i 1)))))
+
+;; Independent little-endian word for sizes below 2^31.
+(def- le32 ((n i64)) -> (list i64) (list (mod n 256) (mod (/ n 256) 256) (mod (/ n 65536) 256) (/ n 16777216)))
+
+;; Independent document framing.
+(def- wrap ((xs (list i64))) -> (list i64) (append (le32 (+ (length xs) 5)) (append xs (list 0))))
+
+;; Concatenate byte lists.
+(def- glue ((xs (list (list i64)))) -> (list i64) (if (null xs) nil (append (car xs) (glue (cdr xs)))))
+
+;; Element with an explicit ASCII key.
+(def- el ((tag i64) (key str) (v (list i64))) -> (list i64) (cons tag (append (ascii key 0) (cons 0 v))))
+
+;; Match consecutive record slots against their expected values.
+(def- slots ((m &i64-vec) (i i64) (want (list i64))) -> bool
+  (or (null want) (and (= (i64-vec-ref m i) (car want)) (slots m (+ i 1) (cdr want)))))
+
+;; Validate a slice embedded between a hostile prefix and suffix, comparing the complete record.
+(def- embedded ((xs (list i64)) (tail (list i64)) (f i64) (cap i64) (docs i64) (elems i64) (depth i64) (want (list i64))) -> bool
+  (slots (b/bson-validate (u8-vec-from-list (glue (list (list 255 1) xs tail))) 2 (+ 2 (length xs)) f cap docs elems depth) 0 want))
+
+;; Neither zero, high nor plausible bytes beyond the slice may influence the result.
+(def- check ((xs (list i64)) (f i64) (cap i64) (docs i64) (elems i64) (depth i64) (want (list i64))) -> bool
+  (and (embedded xs nil f cap docs elems depth want) (embedded xs (list 0 0 0 0 0 0 0 0) f cap docs elems depth want)
+       (embedded xs (list 255 255 255 255 255 255 255 255) f cap docs elems depth want)
+       (embedded xs (list 1 1 0 0 0 16 0 1 0 0 0 0) f cap docs elems depth want)))
+
+;; Status with ample budgets, where a failure must leave an empty prefix.
+(def- code ((xs (list i64)) (f i64) (rc i64)) -> bool
+  (if (= rc 0) (= (b/bson-meta-rc (b/bson-validate (u8-vec-from-list xs) 0 (length xs) f 4096 9 4096 64)) 0)
+    (check xs f 4096 9 4096 64 (list rc 0 0 0 0 0 0 0))))
+
+;; Same status for a list of element fixtures, each wrapped as one document.
+(def- cases ((f i64) (rc i64) (xs (list str))) -> bool
+  (or (null xs) (and (code (wrap (hx (car xs) 0)) f rc) (cases f rc (cdr xs)))))
+
+;; Raw document fixtures, framing included.
+(def- frames ((f i64) (rc i64) (xs (list str))) -> bool
+  (or (null xs) (and (code (hx (car xs) 0) f rc) (frames f rc (cdr xs)))))
+
+;; The status over all 32 flag words, where the bits in mask select the second status.
+(def- matrix ((xs (list i64)) (f i64) (mask i64) (off i64) (on i64)) -> bool
+  (or (= f 32) (and (code xs f (if (= (fxand f mask) 0) off on)) (matrix xs (+ f 1) mask off on))))
+
+;; Declared sizes, both terminator faults and bytes left inside the declared size.
+(def- framing () -> bool
+  (and (frames 0 0 (list "" "0500000000" "0500000000 0500000000" "08000000 0a6100 00"))
+       (frames 0 -2 (list "05" "0500" "050000" "05000000" "06000000 00" "08000000 0a6100" "00100000 00" "0c000000 10610001000000"))
+       (frames 0 -4 (list "04000000" "0400000000" "0000000000" "0100000000" "ffffffff00" "0000008000" "050000ff00" "05000080 00"))
+       (frames 0 -5 (list "0500000001" "05000000ff" "0600000000 00" "0600000000 01" "0900000000 0a6100 00" "08000000 0a6100 01"
+                          "08000000 0a6100 7f" "0c000000 0a6100 00 0a6100 00"))
+       (frames 0 -6 (list "0110000000" "0000010000" "ffffff7f00" "00000001 00"))
+       (frames 0 -4 (list "07000000 0800 02" "07000000 0800 ff" "0e000000 0100 ffffffffffffff 7f")) (frames 31 -4 (list "07000000 0800 02" "0e000000 0100 ffffffffffffff 7f"))
+       (check (hx "00000100" 0) 0 65535 9 9 9 (list -6 0 0 0 0 0 0 0)) (check (hx "00010100" 0) 0 65791 9 9 9 (list -6 0 0 0 0 0 0 0)) (check (hx "00000001" 0) 0 16777215 9 9 9 (list -6 0 0 0 0 0 0 0))
+       (embedded (hx "00000100" 0) nil 0 65536 9 9 9 (list -2 0 0 0 0 0 0 0)) (embedded (hx "00000001" 0) nil 0 16777216 9 9 9 (list -2 0 0 0 0 0 0 0))
+       (check (hx "0500000000 05" 0) 0 5 9 9 9 (list -2 1 5 0 1 0 0 0)) (check (hx "0500000000 06000000 0000" 0) 0 6 9 9 9 (list -5 1 5 0 1 0 0 0))
+       (check (hx "0500000000 06000000 0000" 0) 0 5 9 9 9 (list -6 1 5 0 1 0 0 0))))
+
+;; One element of every type under its exact budgets, then with one stray byte and, if fixed-width, one missing.
+(def- width? ((tag i64) (seen i64) (v (list i64)) (bins i64)) -> bool
+  (let ((xs (wrap (el tag "k" v))) (n (+ 8 (length v))))
+    (and (check xs 27 n 1 1 1 (list 0 1 n 1 1 tag bins seen))
+         (check xs 31 n 1 1 1 (if (= seen 4) (list -10 0 0 0 0 0 0 0) (list 0 1 n 1 1 tag bins seen)))
+         (code (wrap (el tag "k" (append v (list 0)))) 0 -5)
+         (or (null v) (not (member tag (list 1 7 8 9 16 17 18 19))) (code (wrap (el tag "k" (cdr v))) 0 -4)))))
+
+;; Fixed and variable widths under their exact budgets.
+(def- types () -> bool
+  (and (width? 1 0 (hx "0000000000 00f03f" 0) 0) (width? 2 0 (hx "03000000 6100 00" 0) 0) (width? 5 32 (hx "02000000 00 0102" 0) 2)
+       (width? 6 4 nil 0) (width? 7 0 (hx "0102030405060708090a0b0c" 0) 0) (width? 8 0 (list 1) 0) (width? 9 0 (hx "ffffffffffffffff" 0) 0)
+       (width? 10 0 nil 0) (width? 11 16 (hx "6100 696c6d73757800" 0) 0) (width? 12 4 (hx "02000000 6100 0102030405060708090a0b0c" 0) 0)
+       (width? 13 8 (hx "01000000 00" 0) 0) (width? 14 4 (hx "02000000 6100" 0) 0) (width? 16 0 (hx "ffffffff" 0) 0)
+       (width? 17 0 (hx "0102030405060708" 0) 0) (width? 18 0 (hx "0000000000000080" 0) 0)
+       (width? 19 0 (hx "000102030405060708090a0b0c0d0e0f" 0) 0) (width? 127 64 nil 0) (width? 255 64 nil 0)
+       (cases 0 -4 (list "0100 00000000000000" "0700 0102030405060708090a0b" "0800" "0900 00000000000000" "1000 000000" "1100 00000000000000"
+                         "1200 00000000000000" "1300 000102030405060708090a0b0c0d0e" "0c00 01000000 00 0102030405060708090a0b"))))
+
+;; Every other type byte is unknown under every policy, before the key is looked at.
+(def- unknown-tags ((c i64)) -> bool
+  (or (> c 255) (and (or (<= c 19) (= c 127) (= c 255) (and (code (wrap (list c 0)) 0 -3) (code (wrap (list c 255)) 31 -3)))
+                     (unknown-tags (+ c 1)))))
+
+;; Only two boolean octets exist.
+(def- booleans ((v i64)) -> bool (or (> v 255) (and (code (wrap (list 8 0 v)) (fxand v 31) (if (< v 2) 0 -13)) (booleans (+ v 1)))))
+
+;; Terminators and declared lengths of the three string-like types.
+(def- strings () -> bool
+  (and (cases 0 0 (list "0200 01000000 00" "0200 04000000 610062 00" "0d00 02000000 ff00" "0e00 01000000 00" "0200 02000000 8000"))
+       (cases 0 -4 (list "0200 00000000 00" "0200 ffffffff 00" "0200 02000000 00" "0200 03000000 6100" "0200 010000" "0200" "0200 01000000"
+                         "0200 01000080 00" "0200 00000080 00" "0d00 00000000" "0e00 02000000 00" "0200 ffffff7f 00" "0200 fcffffff 00" "0200 05000000 00"))
+       (cases 0 -5 (list "0200 01000000 01" "0200 02000000 0061" "0d00 02000000 6162" "0e00 01000000 ff" "0c00 01000000 01 000000000000000000000000"))
+       (cases 0 -5 (list "0a 61" "10 ffffffff" "0a" "10 6161 6161")) (cases 1 -5 (list "0a ff" "0b00 ff" "0b00 6100 ff" "0b00 61" "0b00 6100 61"))
+       (cases 0 0 (list "0b00 0000" "0b00 ff00 ff00" "0b00 6100 7a7900" "0b00 6100 696900"))))
+
+;; Subtype table, UUID widths and the doubled length of the old layout.
+(def- subtype ((s i64)) -> bool
+  (or (> s 255)
+      (let ((v (append (list s) (hx "0c000000 000102030405060708090a0b" 0))))
+        (and (code (wrap (el 5 "" (append (list 16 0 0 0) v))) 0 (if (and (>= s 10) (<= s 127)) -13 0))
+             (code (wrap (el 5 "" (append (list 16 0 0 0) v))) 4 (cond ((= s 2) -10) ((and (>= s 10) (<= s 127)) -13) (t 0)))
+             (code (wrap (list 5 0 0 0 0 0 s)) 0 (if (or (and (>= s 2) (<= s 4)) (and (>= s 10) (<= s 127))) -13 0))
+             (subtype (+ s 1))))))
+
+;; Binary bounds, wrong inner lengths and inner lengths borrowed from the next element.
+(def- binaries () -> bool
+  (and (subtype 0)
+       (cases 0 0 (list "0500 04000000 02 00000000" "0500 05000000 02 01000000 ff" "0500 00000000 80" "0500 01000000 ff 00"))
+       (cases 0 -13 (list "0500 04000000 02 01000000" "0500 05000000 02 02000000 ff" "0500 05000000 02 00000000 ff" "0500 03000000 02 ffffff ff00"
+                          "0500 03000000 02 000000" "0500 00000000 02 fcffffff" "0500 04000000 02 04000000" "0500 0f000000 03 000102030405060708090a0b0c0d0e"
+                          "0500 0f000000 04 000102030405060708090a0b0c0d0e" "0500 11000000 03 000102030405060708090a0b0c0d0e0f10"
+                          "0500 11000000 04 000102030405060708090a0b0c0d0e0f10" "0500 05000000 02 01000080 ff"))
+       (cases 0 -4 (list "0500 ffffffff 00" "0500 01000000 00" "0500 00000000" "0500 00000080 00" "0500 000000" "0500" "0500 02000000 00 00"
+                         "0500 ffffff7f 00" "0500 05000000 0a" "0500 ffffffff 0a"))
+       (cases 4 -10 (list "0500 03000000 02 000000" "0500 04000000 02 00000000"))
+       (check (wrap (hx "0500 03000000 00 010203 056100 04000000 02 00000000" 0)) 0 99 1 2 1 (list 0 1 27 2 1 5 7 32))))
+
+;; Policies act alone and only on their own construct.
+(def- policies () -> bool
+  (let ((d (lambda ((s str)) (wrap (hx s 0)))))
+    (and (matrix (d "0600") 0 4 0 -10) (matrix (d "0e00 01000000 00") 0 4 0 -10) (matrix (d "0500 04000000 02 00000000") 0 4 0 -10)
+         (matrix (d "0c00 01000000 00 000000000000000000000000") 0 4 0 -10) (matrix (d "0f00 0e000000 01000000 00 0500000000") 0 4 0 0)
+         (matrix (d "0500 10000000 03 000102030405060708090a0b0c0d0e0f") 0 4 0 0)
+         (matrix (d "0100 000000000000f07f") 0 8 0 -10) (matrix (d "0100 000000000000f0ff") 0 8 0 -10) (matrix (d "0100 010000000000f87f") 0 8 0 -10)
+         (matrix (d "0100 ffffffffffffffff") 0 8 0 -10) (matrix (d "0100 ffffffffffffef7f") 0 8 0 0) (matrix (d "0100 000000000000f03f") 0 8 0 0)
+         (matrix (d "0100 000000000000f000") 0 8 0 0) (matrix (d "0100 000000000000ef7f") 0 8 0 0) (matrix (d "0100 0000000000 00ff7e") 0 8 0 0)
+         (matrix (d "1100 000000000000f07f") 0 8 0 0) (matrix (d "0900 000000000000f0ff") 0 8 0 0)
+         (matrix (d "0b00 00 7a00") 0 16 0 -10) (matrix (d "0b00 00 6969 00") 0 16 0 -10) (matrix (d "0b00 00 6c69 00") 0 16 0 -10)
+         (matrix (d "0b00 7a6900 696c6d73757800") 0 16 0 0) (matrix (d "0b00 00 00") 0 16 0 0) (matrix (d "0b00 00 7800") 0 16 0 0)
+         (matrix (d "0b00 6900 6e00") 0 16 0 -10) (matrix (d "0b00 00 6a00") 0 16 0 -10) (matrix (d "0b00 00 7400") 0 16 0 -10)
+         (matrix (d "0b00 00 6b00") 0 16 0 -10) (matrix (d "0b00 00 7200") 0 16 0 -10) (matrix (d "0b00 00 7600") 0 16 0 -10) (matrix (d "0b00 00 7900") 0 16 0 -10)
+         (matrix (d "0b00 00 6800") 0 16 0 -10) (matrix (d "0b00 00 6978 73 00") 0 16 0 -10) (matrix (d "0b00 00 0100") 0 16 0 -10)
+         (matrix (d "0100 000000000000f07f 0a00") 0 8 0 -10) (cases 0 -4 (list "0100 ffffffffffff f0")) (cases 8 -4 (list "0100 ffffffffffffff" "0100 f0f0f0f0f0f0f0")))))
+
+;; One text rule at each place it applies: key, string, code, regex pattern and options, scope code, DBPointer.
+(def- utf ((xs (list i64)) (rc i64)) -> bool
+  (let* ((s (append (le32 (+ (length xs) 1)) (append xs (list 0)))) (scope (hx "0500000000" 0)))
+    (and (matrix (wrap (glue (list (list 10) xs (list 0)))) 0 1 0 rc) (matrix (wrap (el 2 "" s)) 0 1 0 rc) (matrix (wrap (el 13 "" s)) 0 1 0 rc)
+         (matrix (wrap (el 11 "" (append xs (list 0 0)))) 0 1 0 rc) (code (wrap (el 11 "" (cons 0 (append xs (list 0))))) 1 rc)
+         (code (wrap (el 11 "" (cons 0 (append xs (list 0))))) 0 0) (code (wrap (el 14 "" s)) 1 rc) (code (wrap (el 14 "" s)) 4 -10)
+         (matrix (wrap (el 15 "" (append (le32 (+ (+ 4 (length s)) 5)) (append s scope)))) 0 1 0 rc)
+         (code (wrap (el 12 "" (append s (list 128 128 128 128 128 128 128 128 128 128 128 128)))) 1 rc))))
+
+;; Lead, continuation, truncation and scalar-value boundaries of RFC 3629.
+(def- unicode () -> bool
+  (and (utf (list 1 9 31 32 126 127) 0) (utf (list 194 128 223 191 224 160 128 237 159 191 239 191 191) 0) (utf (list 240 144 128 128 244 143 191 191) 0)
+       (utf (list 225 128 128 236 191 191 238 128 128 241 128 128 128 243 191 191 191) 0) (utf nil 0)
+       (utf (list 128) -11) (utf (list 191) -11) (utf (list 193 191) -11) (utf (list 192 128) -11) (utf (list 193 128 128) -11) (utf (list 194) -11)
+       (utf (list 194 127) -11) (utf (list 194 192) -11) (utf (list 224 159 191) -11) (utf (list 224 192 128) -11) (utf (list 237 160 128) -11)
+       (utf (list 237 127 128) -11) (utf (list 225 127 128) -11) (utf (list 225 192 128) -11) (utf (list 225 128 127) -11) (utf (list 225 128 192) -11)
+       (utf (list 225 128) -11) (utf (list 240 143 191 191) -11) (utf (list 240 192 128 128) -11) (utf (list 244 144 128 128) -11)
+       (utf (list 244 127 128 128) -11) (utf (list 241 127 128 128) -11) (utf (list 241 192 128 128) -11) (utf (list 241 128 127 128) -11)
+       (utf (list 241 128 192 128) -11) (utf (list 241 128 128 127) -11) (utf (list 241 128 128 192) -11) (utf (list 241 128 128) -11)
+       (utf (list 245 128 128 128) -11) (utf (list 255) -11) (utf (list 97 98 194) -11) (utf (list 97 255 98) -11)
+       (matrix (wrap (hx "0200 04000000 61 00 62 00" 0)) 0 1 0 0) (matrix (wrap (hx "0200 02000000 c200" 0)) 0 1 0 -11)
+       (utf (ascii "0123456789012345678901234567890123456789012345678901234567890123456789" 0) 0)
+       (code (wrap (el 2 "" (append (le32 201) (canary (list 0) 200)))) 1 0) (code (wrap (el 2 "" (append (le32 202) (canary (list 128 0) 200)))) 1 -11)
+       (code (wrap (hx "0200 02000000 c200 0a8000" 0)) 1 -11) (code (wrap (hx "0ac200 0a8000" 0)) 1 -11)))
+
+;; Null elements under the given array keys.
+(def- keys ((xs (list str))) -> (list i64) (if (null xs) nil (append (el 10 (car xs) nil) (keys (cdr xs)))))
+
+;; Consecutive decimal keys.
+(def- counted ((i i64) (n i64)) -> (list str) (if (= i n) nil (cons (str i) (counted (+ i 1) n))))
+
+;; Free keys without the policy bit, exact shortest decimal keys with it, never enforced in documents.
+(def- array ((xs (list str)) (rc i64)) -> bool
+  (and (matrix (wrap (el 4 "a" (wrap (keys xs)))) 0 2 0 rc) (matrix (wrap (el 3 "a" (wrap (keys xs)))) 0 2 0 0) (code (wrap (keys xs)) 2 0)))
+
+;; Index gaps, order, zeros, neighbours of the digits, and restarts in nested and following arrays.
+(def- arrays () -> bool
+  (and (array nil 0) (array (list "0") 0) (array (list "0" "1" "2") 0) (array (counted 0 112) 0) (large (rows (tower (u8-vec-make 4975 0) 0 4975 1 4) 11 0 1012) 2 (list 0 1 4975 1013 2 4 0 2))
+       (code (wrap (el 4 "" (wrap (list 10 255 0)))) 3 -11) (code (wrap (el 4 "" (wrap (list 10 48 255 0)))) 3 -11) (code (wrap (el 4 "" (wrap (list 10 97)))) 31 -5)
+       (array (list "1") -12) (array (list "") -12) (array (list "00") -12) (array (list "0" "01") -12) (array (list "0" "0") -12)
+       (array (list "0" "2") -12) (array (list "0" "1" "1") -12) (array (list "a") -12) (array (list "0" "a") -12) (array (list "0 ") -12)
+       (array (list " 0") -12) (array (list "/") -12) (array (list "0" "1x") -12) (array (list "+0") -12) (array (list "-0") -12)
+       (array (append (counted 0 10) (list "010")) -12) (array (append (counted 0 10) (list ":")) -12) (array (append (counted 0 10) (list "1:")) -12)
+       (array (append (counted 0 10) (list "0")) -12) (array (append (counted 0 10) (list "20")) -12) (array (append (counted 0 11) (list "12")) -12)
+       (array (append (counted 0 21) (list "11")) -12) (array (append (counted 0 100) (list "00")) -12) (array (append (counted 0 101) (list "111")) -12)
+       (code (wrap (el 4 "" (wrap (append (el 4 "0" (wrap (keys (list "0" "1")))) (append (el 3 "1" (wrap (keys (list "x" "x")))) (keys (list "2"))))))) 2 0)
+       (code (wrap (el 4 "" (wrap (append (el 4 "0" (wrap (keys (list "0" "1")))) (keys (list "2")))))) 2 -12)
+       (code (wrap (el 4 "" (wrap (append (el 3 "0" (wrap nil)) (keys (list "0")))))) 2 -12)
+       (code (wrap (append (el 4 "" (wrap (keys (list "0")))) (append (keys (list "z")) (el 4 "" (wrap (keys (list "0"))))))) 2 0)
+       (code (wrap (el 4 "" (wrap (el 15 "0" (hx "18000000 02000000 6100 0e000000 0a7a00 0a7a00 0a00 00" 0))))) 2 -4)
+       (code (wrap (el 4 "" (wrap (append (el 15 "0" (hx "14000000 01000000 00 0b000000 0a7a00 0a7a00 00" 0)) (keys (list "1")))))) 2 0)))
+
+;; Children end strictly inside their parent, and a scope exactly at its total.
+(def- containers () -> bool
+  (and (cases 0 0 (list "0300 0500000000" "0400 0500000000" "0300 08000000 0a6100 00" "0300 0500000000 0a00" "0f00 0e000000 01000000 00 0500000000"
+                        "0f00 0f000000 02000000 6100 0500000000" "0f00 12000000 02000000 6100 08000000 0a6100 00 0a00"))
+       (cases 0 -4 (list "0300 0400000000" "0300 0600000000" "0300 05000000" "0300 050000" "0300" "0300 ffffffff00" "0400 0600000000" "0400 0700000000"
+                         "0300 0800000000 0a" "0300 0000008000" "0300 0c000000 0300 0600000000 00" "0400 0000000000" "0300 ffffff7f00"
+                         "0f00 0d000000 01000000 00 0500000000" "0f00 0f000000 01000000 00 0500000000" "0f00 0e000000 01000000 00 0400000000"
+                         "0f00 0e000000 01000000 00 0600000000" "0f00 0e000000 02000000 0000 0500000000" "0f00 0e000000 00000000 00 0500000000"
+                         "0f00 0f000000 01000000 00 0500000000 0a00" "0f00 ffffffff 01000000 00 0500000000"
+                         "0f00 0d000000 01000000 00 04000000" "0f00 09000000 01000000 00" "0f00" "0f00 0e0000" "0f00 0e000000" "0f00 04000000 0500000000"
+                         "0f00 0e000000 01000000 00 05000000" "0f00 00000000 01000000 00 0500000000" "0f00 0e000000 ffffffff 00 0500000000"))
+       (cases 0 -5 (list "0300 0500000001" "0300 0600000000 00" "0300 0600000000 01" "0400 05000000ff" "0f00 0e000000 01000000 01 0500000000"
+                         "0f00 0e000000 01000000 00 0500000001" "0300 0500000000 00" "0f00 0f000000 01000000 00 0600000000 00 0a00" "0300 0c000000 0300 0500000001 00"))
+       (cases 1 -11 (list "0f00 0f000000 02000000 ff00 0500000000")) (check (wrap (hx "0f00 0e000000 01000000 00 0500000000" 0)) 31 99 1 1 2 (list 0 1 21 1 2 15 0 8))
+       (check (wrap (hx "0361 0b000000 0463 00 0500000000 00" 0)) 0 99 1 9 9 (list -4 0 0 0 0 0 0 0))
+       (check (wrap (hx "0361 00 0d000000 0463 00 0500000000 00 1000 ffffffff" 0)) 0 99 1 3 3 (list 0 1 27 3 3 3 0 3))
+       (check (wrap (hx "0f00 1a000000 02000000 6100 0f000000 0300 08000000 0a6100 00 00 0d00 01000000 00" 0)) 0 99 1 4 3 (list -4 0 0 0 0 0 0 0))
+       (check (wrap (hx "0f00 19000000 02000000 6100 0f000000 0300 08000000 0a6100 00 00 0d00 01000000 00" 0)) 0 99 1 4 3 (list 0 1 39 4 3 15 0 9))))
+
+;; Headers of n nested containers in a zeroed vector, whose untouched tail supplies every terminator.
+(def- tower ((v !u8-vec) (p i64) (size i64) (n i64) (tag i64)) -> !u8-vec
+  (let (((a !u8-vec) (u8-vec-set (u8-vec-set v p (mod size 256)) (+ p 1) (/ size 256))))
+    (if (= n 0) a (tower (u8-vec-set (u8-vec-set a (+ p 4) tag) (+ p 5) 48) (+ p 7) (- size 8) (- n 1) tag))))
+
+;; Decimal key digits, first to last, at p.
+(def- key-digits ((v !u8-vec) (p i64) (i i64) (unit i64)) -> !u8-vec
+  (if (= unit 0) v (key-digits (u8-vec-set v p (+ 48 (mod (/ i unit) 10))) (+ p 1) i (/ unit 10))))
+
+;; Nulls under the keys i..n-1.
+(def- rows ((v !u8-vec) (p i64) (i i64) (n i64)) -> !u8-vec
+  (if (= i n) v
+    (let ((w (cond ((< i 10) 1) ((< i 100) 10) ((< i 1000) 100) (t 1000))) (d (cond ((< i 10) 1) ((< i 100) 2) ((< i 1000) 3) (t 4))))
+      (rows (key-digits (u8-vec-set v p 10) (+ p 1) i w) (+ (+ p 2) d) (+ i 1) n))))
+
+;; Large inputs are written in place: the codec, not the fixture, must be what bounds the native stack.
+(def- large ((v &u8-vec) (depth i64) (want (list i64))) -> bool
+  (slots (b/bson-validate v 0 (u8-vec-len v) 2 9999 1 9999 depth) 0 want))
+
+;; Nest n documents or arrays around a list of elements.
+(def- nested ((n i64) (tag i64) (xs (list i64))) -> (list i64) (if (= n 0) (wrap xs) (wrap (el tag "0" (nested (- n 1) tag xs)))))
+
+;; Depth limits, distinct frames on the explicit stack and 1023 suspended parents.
+(def- depths () -> bool
+  (let ((tail (lambda ((tag i64) (xs (list i64))) (append (el tag "0" xs) (el 10 "1" nil)))))
+    (and (check (nested 0 3 nil) 2 99 1 0 1 (list 0 1 5 0 1 0 0 0)) (check (nested 2 4 nil) 2 99 1 2 3 (list 0 1 21 2 3 4 0 2))
+         (check (nested 1 3 nil) 0 99 1 9 1 (list -9 0 0 0 0 0 0 0)) (check (nested 2 3 nil) 0 99 1 9 2 (list -9 0 0 0 0 0 0 0))
+         (check (nested 1 4 nil) 0 99 1 9 1 (list -9 0 0 0 0 0 0 0)) (check (wrap (hx "0f00 0e000000 01000000 00 0500000000" 0)) 0 99 1 9 1 (list -9 0 0 0 0 0 0 0))
+         (check (append (nested 0 3 nil) (append (nested 2 3 nil) (nested 1 3 nil))) 0 99 9 9 3 (list 0 3 39 3 3 3 0 1))
+         (check (wrap (tail 4 (wrap (tail 4 (wrap (tail 4 (wrap (keys (list "0" "1" "2"))))))))) 0 199 1 99 4 (list 0 1 47 9 4 4 0 2))
+         (code (wrap (el 4 "" (wrap (tail 4 (wrap (tail 4 (wrap (tail 4 (wrap (keys (list "0" "1" "2"))))))))))) 2 0)
+         (code (wrap (el 4 "" (wrap (tail 4 (wrap (append (tail 4 (wrap (keys (list "0")))) (keys (list "1")))))))) 2 -12)
+         (code (wrap (el 4 "" (wrap (append (tail 4 (wrap (tail 3 (wrap (keys (list "z")))))) (keys (list "3")))))) 2 -12)
+         (large (tower (u8-vec-make 8189 0) 0 8189 1023 3) 1024 (list 0 1 8189 1023 1024 3 0 1))
+         (large (rows (tower (u8-vec-make 8192 0) 0 8192 1023 4) 7165 0 1) 1024 (list 0 1 8192 1024 1024 4 0 2))
+         (large (rows (tower (u8-vec-make 8192 0) 0 8192 1023 4) 7165 1 2) 1024 (list -12 0 0 0 0 0 0 0))
+         (large (tower (u8-vec-make 8197 0) 0 8197 1024 3) 1024 (list -9 0 0 0 0 0 0 0)))))
+
+;; Element, document and byte budgets at and just below the need, always on the whole stream except bytes.
+(def- budgets () -> bool
+  (let ((two (append (wrap (keys (list "a" "b"))) (wrap (keys (list "c"))))))
+    (and (check two 0 11 2 3 1 (list 0 2 19 3 1 10 0 0)) (check two 0 10 2 3 1 (list -6 0 0 0 0 0 0 0)) (check two 0 11 1 3 1 (list -7 1 11 2 1 10 0 0))
+         (check two 0 11 0 3 1 (list -7 0 0 0 0 0 0 0)) (check two 0 11 2 2 1 (list -8 1 11 2 1 10 0 0)) (check two 0 11 2 1 1 (list -8 0 0 0 0 0 0 0))
+         (check two 0 11 2 0 1 (list -8 0 0 0 0 0 0 0)) (check nil 0 0 0 0 1 (list 0 0 0 0 0 0 0 0)) (check (wrap nil) 0 0 1 1 1 (list -6 0 0 0 0 0 0 0))
+         (check (wrap (hx "0300 08000000 0a6100 00" 0)) 0 99 1 1 9 (list -8 0 0 0 0 0 0 0)) (check (wrap (hx "14" 0)) 0 99 1 0 9 (list -8 0 0 0 0 0 0 0)))))
+
+;; A committed two-document prefix with every counter set, then one failure of each class.
+(def- rollback ((suffix str) (rc i64) (f i64) (cap i64) (docs i64) (elems i64) (depth i64)) -> bool
+  (let ((good (append (wrap (hx "1000 01000000 0361 00 0500000000" 0)) (wrap (hx "0500 03000000 00 010203 ff00" 0)))))
+    (check (append good (hx suffix 0)) f cap docs elems depth (list rc 2 36 4 2 16 3 97))))
+
+;; Speculative counters, stack writes and cursors of the failed document never leak.
+(def- transactions () -> bool
+  (and (rollback "" 0 31 20 2 4 2) (rollback "05" -2 0 99 9 99 9) (rollback "0500000001" -5 0 99 9 99 9) (rollback "0400000000" -4 0 99 9 99 9)
+       (rollback "0500000000" -7 0 99 2 99 9) (rollback "0c000000 0300 0500000000" -2 0 99 9 99 9) (rollback "15000000 0000000000 00000000 0000000000 000000" -6 0 20 9 99 9)
+       (rollback "18000000 056100 04000000 80 01020304 0300 0600000000 00" -4 0 99 9 99 9)
+       (rollback "1f000000 056100 04000000 80 01020304 0300 0c000000 0400 0500000001 00 00" -5 0 99 9 99 9)
+       (rollback "1a000000 0300 12000000 0400 0b000000 0b00 0000 0300 05" -2 0 99 9 99 9)
+       (rollback "19000000 0300 12000000 0400 09000000 0b000000 00 1400 00 00" -3 0 99 9 99 9)
+       (rollback "13000000 0300 0c000000 0300 0500000000 00 00" -9 0 99 9 99 2) (rollback "0b000000 0a00 0a00 0a00 00" -8 0 99 9 6 9)
+       (rollback "0f000000 0500 01000000 00 00 0600 00" -10 4 99 9 99 9) (rollback "08000000 0aff00 00" -11 1 99 9 99 9)
+       (rollback "0f000000 0400 08000000 0a3100 00 00" -12 2 99 9 99 9) (rollback "0b000000 1300 0800 02 0000" -4 0 99 9 99 9) (rollback "08000000 080002 00" -13 0 99 9 99 9)))
+
+;; Fill a record so that no two slots agree.
+(def- ramp ((m !i64-vec) (i i64)) -> !i64-vec (if (= i (i64-vec-len m)) m (ramp (i64-vec-set m i (+ 10 i)) (+ i 1))))
+
+;; Invalid arguments clear the record, whatever it held.
+(def- bad ((o i64) (e i64) (f i64) (cap i64) (docs i64) (elems i64) (depth i64) (size i64)) -> bool
+  (let ((m (b/bson-validate-into (u8-vec-from-list (wrap nil)) o e f cap docs elems depth (ramp (i64-vec-make size 0) 0))))
+    (and (slots m 0 (list -1 0 0 0 0 0 0 0)) (or (< size 9) (= (i64-vec-ref m 8) 18)))))
+
+;; Short records are marked but never read or overrun, and spare capacity is untouched.
+(def- records () -> bool
+  (let* ((m (ramp (i64-vec-make 8 0) 0)) (v (u8-vec-from-list (wrap (hx "0300 0500000000" 0))))
+         (short (b/bson-validate-into v 0 12 0 99 1 9 1 (ramp (i64-vec-make 7 0) 0))) (none (b/bson-validate-into v 0 12 0 99 1 9 1 (i64-vec-make 0 0)))
+         (spare (b/bson-validate-into v 0 12 0 99 1 9 2 (ramp (i64-vec-make 12 0) 0))))
+    (and (= (b/bson-meta-rc m) 10) (= (b/bson-meta-docs m) 11) (= (b/bson-meta-consumed m) 12) (= (b/bson-meta-elems m) 13)
+         (= (b/bson-meta-depth m) 14) (= (b/bson-meta-first-type m) 15) (= (b/bson-meta-bin-bytes m) 16) (= (b/bson-meta-flags-seen m) 17)
+         (slots short 0 (list -1 11 12 13 14 15 16)) (= (b/bson-meta-rc short) -1) (= (b/bson-meta-elems short) -1) (= (i64-vec-len none) 0)
+         (slots spare 0 (list 0 1 12 1 2 3 0 1 11 -1 20 21)) (= (i64-vec-len (b/bson-validate v 0 12 0 99 1 9 9)) 8) (= (i64-vec-len (b/bson-validate v 0 99 0 99 1 9 9)) 8)
+         (= (i64-vec-len (b/bson-meta-new 1)) 8) (= (i64-vec-len (b/bson-meta-new 2)) 10) (= (i64-vec-len (b/bson-meta-new 1024)) 2054)
+         (= (i64-vec-len (b/bson-meta-new 0)) 8) (= (i64-vec-len (b/bson-meta-new 1025)) 8) (= (i64-vec-len (b/bson-meta-new -9)) 8)
+         (= (i64-vec-len (b/bson-meta-new 1152921504606846975)) 8) (slots (b/bson-meta-new 2) 0 (list 0 0 0 0 0 0 0 0 0 0)))))
+
+;; Each argument just outside its domain, then all of them on its edge.
+(def- arguments () -> bool
+  (and (bad -1 5 0 9 1 1 1 8) (bad 1 0 0 9 1 1 1 8) (bad 0 6 0 9 1 1 1 9) (bad 0 5 -1 9 1 1 1 8) (bad 0 5 32 9 1 1 1 8) (bad 0 5 0 -1 1 1 1 8)
+       (bad 0 5 0 9 -1 1 1 8) (bad 0 5 0 9 1 -1 1 8) (bad 0 5 0 9 1 1 0 8) (bad 0 5 0 9 1 1 -1 8) (bad 0 5 0 9 1 1 1025 2060) (bad 0 5 0 9 1 1 2 9)
+       (bad 0 5 0 9 1 1 1024 2053) (bad 0 5 0 9 1 1 1152921504606846975 99)
+       (slots (b/bson-validate-into (u8-vec-from-list (wrap nil)) 0 5 31 1152921504606846975 1152921504606846975 1152921504606846975 2 (b/bson-meta-new 2)) 0 (list 0 1 5 0 1 0 0 0))
+       (slots (b/bson-validate-into (u8-vec-from-list (wrap nil)) 5 5 31 0 0 0 1024 (b/bson-meta-new 1024)) 0 (list 0 0 0 0 0 0 0 0))
+       (slots (b/bson-validate (u8-vec-from-list nil) 0 0 0 0 0 0 1025) 0 (list -1 0 0 0 0 0 0 0)) (= (b/bson-meta-rc (b/bson-validate (u8-vec-from-list nil) 0 0 0 0 0 0 0)) -1)))
+
+;; Compare octets, not vector identity.
+(def- same ((a &u8-vec) (z (list i64)) (i i64)) -> bool
+  (if (null z) (= i (u8-vec-len a)) (and (< i (u8-vec-len a)) (= (u8-vec-ref a i) (car z)) (same a (cdr z) (+ i 1)))))
+
+;; A builder image has its preflight size, exact octets and validates under every policy once wrapped.
+(def- image ((a &u8-vec) (n i64) (want (list i64))) -> bool
+  (and (= n (length want)) (same a want 0) (same (b/bson-encode-doc-wrap a) (wrap want) 0) (code (wrap want) 31 0)))
+
+;; A refusal has size -1 and an empty image.
+(def- refused ((a &u8-vec) (n i64)) -> bool (and (= n -1) (= (u8-vec-len a) 0)))
+
+;; Expected in-place result inside a canary buffer of 7s: the image at offset 3, or no change at all.
+(def- canary ((xs (list i64)) (n i64)) -> (list i64) (if (= n 0) xs (cons 7 (canary xs (- n 1)))))
+
+;; Run one in-place encoder on a fixed key and payloads.
+(def- into ((kind i64) (o !u8-vec) (p i64) (k &u8-vec) (s &u8-vec) (d &u8-vec)) -> !u8-vec
+  (case kind (0 (b/bson-encode-kv-int32-into o p k -2)) (1 (b/bson-encode-kv-int64-into o p k -2 5)) (2 (b/bson-encode-kv-bool-into o p k 1))
+    (3 (b/bson-encode-kv-str-into o p k s)) (4 (b/bson-encode-kv-bin-into o p k 128 d)) (5 (b/bson-encode-kv-null-into o p k))
+    (6 (b/bson-encode-empty-doc-into o p)) (else (b/bson-encode-doc-wrap-into o p d))))
+
+;; Each output is tried with exact room, slack, one byte less, a negative position, one past the end, and both i64 extremes.
+(def- placed ((kind i64) (k &u8-vec) (s &u8-vec) (d &u8-vec) (want (list i64))) -> bool
+  (let ((n (length want)))
+    (and (same (into kind (u8-vec-make (+ n 3) 7) 3 k s d) (canary want 3) 0)
+         (same (into kind (u8-vec-make (+ n 5) 7) 3 k s d) (append (canary want 3) (list 7 7)) 0)
+         (same (into kind (u8-vec-make (+ n 2) 7) 3 k s d) (canary nil (+ n 2)) 0)
+         (same (into kind (u8-vec-make (+ n 3) 7) -1 k s d) (canary nil (+ n 3)) 0)
+         (same (into kind (u8-vec-make n 7) (+ n 1) k s d) (canary nil n) 0)
+         (same (into kind (u8-vec-make (+ n 3) 7) 1152921504606846975 k s d) (canary nil (+ n 3)) 0)
+         (same (into kind (u8-vec-make (+ n 3) 7) -1152921504606846976 k s d) (canary nil (+ n 3)) 0))))
+
+;; Goldens and all in-place edges, with the numeric extremes and a multi-byte key.
+(def- encoders () -> bool
+  (let ((k (u8-vec-from-list (list 107 195 169))) (e (u8-vec-from-list nil)) (s (u8-vec-from-list (list 104 0 226 130 172)))
+        (d (u8-vec-from-list (list 9 0 255))) (elem (u8-vec-from-list (hx "0a6100" 0)))
+        (nested-elem (u8-vec-from-list (hx "0300 0500000000" 0))))
+    (and (image (b/bson-encode-kv-int32 k -2) (b/bson-kv-int32-size k -2) (hx "106bc3a900 feffffff" 0)) (image (b/bson-encode-kv-int32 e 2147483647) 6 (hx "1000 ffffff7f" 0))
+         (image (b/bson-encode-kv-int32 e -2147483648) 6 (hx "1000 00000080" 0)) (image (b/bson-encode-kv-int32 e 67305985) 6 (hx "1000 01020304" 0))
+         (image (b/bson-encode-kv-int32 e 16777216) 6 (hx "1000 00000001" 0)) (image (b/bson-encode-kv-int32 e 65536) 6 (hx "1000 00000100" 0)) (image (b/bson-encode-kv-int32 e 256) 6 (hx "1000 00010000" 0))
+         (image (b/bson-encode-kv-int32 e -16777216) 6 (hx "1000 000000ff" 0)) (image (b/bson-encode-kv-int32 e -65536) 6 (hx "1000 0000ffff" 0)) (image (b/bson-encode-kv-int32 e -256) 6 (hx "1000 00ffffff" 0))
+         (image (b/bson-encode-kv-int64 k -2 67305985) (b/bson-kv-int64-size k -2 67305985) (hx "126bc3a900 01020304 feffffff" 0))
+         (image (b/bson-encode-kv-int64 e 2147483647 4294967295) 10 (hx "1200 ffffffff ffffff7f" 0)) (image (b/bson-encode-kv-int64 e -2147483648 0) 10 (hx "1200 00000000 00000080" 0))
+         (image (b/bson-encode-kv-bool k 1) (b/bson-kv-bool-size k 1) (hx "086bc3a900 01" 0)) (image (b/bson-encode-kv-bool e 0) 3 (hx "0800 00" 0))
+         (image (b/bson-encode-kv-str k s) (b/bson-kv-str-size k s) (hx "026bc3a900 06000000 6800e282ac 00" 0)) (image (b/bson-encode-kv-str e e) 7 (hx "0200 01000000 00" 0))
+         (image (b/bson-encode-kv-bin k 0 d) (b/bson-kv-bin-size k 0 d) (hx "056bc3a900 03000000 00 0900ff" 0)) (image (b/bson-encode-kv-bin e 255 e) 7 (hx "0500 00000000 ff" 0))
+         (image (b/bson-encode-kv-bin e 4 (u8-vec-make 16 1)) 23 (hx "0500 10000000 04 01010101010101010101010101010101" 0))
+         (image (b/bson-encode-kv-null k) (b/bson-kv-null-size k) (hx "0a6bc3a900" 0)) (same (b/bson-encode-empty-doc) (wrap nil) 0) (same (b/bson-encode-doc-wrap e) (wrap nil) 0)
+         (same (b/bson-encode-doc-wrap nested-elem) (hx "0c000000 0300 0500000000 00" 0) 0)
+         (placed 0 k s d (hx "106bc3a900 feffffff" 0)) (placed 1 k s d (hx "126bc3a900 05000000 feffffff" 0)) (placed 2 k s d (hx "086bc3a900 01" 0))
+         (placed 3 k s d (hx "026bc3a900 06000000 6800e282ac 00" 0)) (placed 4 k s d (hx "056bc3a900 03000000 80 0900ff" 0))
+         (placed 5 k s d (hx "0a6bc3a900" 0)) (placed 6 k s d (wrap nil)) (placed 7 k s elem (hx "08000000 0a6100 00" 0))
+         (placed 7 k s nested-elem (hx "0c000000 0300 0500000000 00" 0)))))
+
+;; The canary buffer is intact.
+(def- keep ((a &u8-vec)) -> bool (same a (canary nil 40) 0))
+
+;; Every encoder refuses this key, in both forms.
+(def- bad-key ((xs (list i64))) -> bool
+  (let ((k (u8-vec-from-list xs)) (e (u8-vec-from-list nil)))
+    (and (refused (b/bson-encode-kv-int32 k 1) (b/bson-kv-int32-size k 1)) (refused (b/bson-encode-kv-int64 k 1 1) (b/bson-kv-int64-size k 1 1))
+         (refused (b/bson-encode-kv-bool k 1) (b/bson-kv-bool-size k 1)) (refused (b/bson-encode-kv-str k e) (b/bson-kv-str-size k e))
+         (refused (b/bson-encode-kv-bin k 0 e) (b/bson-kv-bin-size k 0 e)) (refused (b/bson-encode-kv-null k) (b/bson-kv-null-size k))
+         (keep (b/bson-encode-kv-int32-into (u8-vec-make 40 7) 0 k 1)) (keep (b/bson-encode-kv-int64-into (u8-vec-make 40 7) 0 k 1 1))
+         (keep (b/bson-encode-kv-bool-into (u8-vec-make 40 7) 0 k 1)) (keep (b/bson-encode-kv-str-into (u8-vec-make 40 7) 0 k e))
+         (keep (b/bson-encode-kv-bin-into (u8-vec-make 40 7) 0 k 0 e)) (keep (b/bson-encode-kv-null-into (u8-vec-make 40 7) 0 k)))))
+
+;; The encoder accepts exactly the generic subtypes 0, 1, 5..9 and 128..255 here, plus 3 and 4 for 16 bytes.
+(def- subtypes ((s i64)) -> bool
+  (let ((e (u8-vec-from-list (list 107))) (u (u8-vec-make 16 0)) (ok (or (= s 0) (= s 1) (and (>= s 5) (<= s 9)) (and (>= s 128) (<= s 255)))))
+    (or (= s 300) (and (= (b/bson-kv-bin-size e s e) (if ok 9 -1)) (= (b/bson-kv-bin-size e s u) (if (or ok (= s 3) (= s 4)) 24 -1))
+                       (= (u8-vec-len (b/bson-encode-kv-bin e s e)) (if ok 9 0)) (subtypes (+ s 1))))))
+
+;; Malformed element bodies are refused by both bson-encode-doc-wrap and bson-encode-doc-wrap-into.
+(def- bad-wrap ((xs (list i64))) -> bool
+  (let ((v (u8-vec-from-list xs)))
+    (and (= (u8-vec-len (b/bson-encode-doc-wrap v)) 0)
+         (keep (b/bson-encode-doc-wrap-into (u8-vec-make 40 7) 0 v)))))
+
+;; Out-of-range values and the 2^28 byte limit of element and document sizes.
+(def- refusals () -> bool
+  (let ((e (u8-vec-from-list nil)))
+    (and (bad-key (list 0)) (bad-key (list 97 0)) (bad-key (list 0 97)) (bad-key (list 255)) (bad-key (list 97 194)) (bad-key (list 237 160 128)) (subtypes -3)
+         (bad-wrap (list 0)) (bad-wrap (list 9 0 255)) (bad-wrap (list 20 0)) (bad-wrap (list 8 0 2)) (bad-wrap (list 10 255 0))
+         (bad-wrap (hx "0300 0500000001" 0)) (bad-wrap (hx "0400 08000000 0a3100 00" 0))
+         (refused (b/bson-encode-kv-int32 e 2147483648) (b/bson-kv-int32-size e 2147483648)) (refused (b/bson-encode-kv-int32 e -2147483649) (b/bson-kv-int32-size e -2147483649))
+         (refused (b/bson-encode-kv-int64 e 2147483648 0) (b/bson-kv-int64-size e 2147483648 0)) (refused (b/bson-encode-kv-int64 e -2147483649 0) (b/bson-kv-int64-size e -2147483649 0))
+         (refused (b/bson-encode-kv-int64 e 0 4294967296) (b/bson-kv-int64-size e 0 4294967296)) (refused (b/bson-encode-kv-int64 e 0 -1) (b/bson-kv-int64-size e 0 -1))
+         (refused (b/bson-encode-kv-bool e 2) (b/bson-kv-bool-size e 2)) (refused (b/bson-encode-kv-bool e -1) (b/bson-kv-bool-size e -1))
+         (refused (b/bson-encode-kv-str e (u8-vec-from-list (list 97 128))) (b/bson-kv-str-size e (u8-vec-from-list (list 97 128))))
+         (refused (b/bson-encode-kv-str e (u8-vec-from-list (list 128))) (b/bson-kv-str-size e (u8-vec-from-list (list 128))))
+         (= (b/bson-element-size 0 0) 2) (= (b/bson-element-size 3 4) 9) (= (b/bson-element-size -1 4) -1) (= (b/bson-element-size 4 -1) -1)
+         (= (b/bson-element-size 0 268435454) 268435456) (= (b/bson-element-size 0 268435455) -1) (= (b/bson-element-size 268435454 0) 268435456)
+         (= (b/bson-element-size 268435455 0) -1) (= (b/bson-element-size 268435455 -1) -1) (= (b/bson-element-size 1 268435454) -1) (= (b/bson-element-size 1 268435453) 268435456)
+         (= (b/bson-element-size 1152921504606846975 1152921504606846975) -1) (= (b/bson-doc-size 0) 5) (= (b/bson-doc-size 268435451) 268435456)
+         (= (b/bson-doc-size 268435452) -1) (= (b/bson-doc-size -1) -1) (= (b/bson-doc-size 1152921504606846975) -1))))
+
+;; Reuse one record and one output while validating, rolling back and encoding.
+(def- spin ((v &u8-vec) (k &u8-vec) (elem &u8-vec) (n i64) (o !u8-vec) (m !i64-vec)) -> i64
+  (if (<= n 0) (+ (b/bson-meta-docs m) (u8-vec-ref o 41))
+    (let* (((o1 !u8-vec) (b/bson-encode-kv-str-into (b/bson-encode-kv-int32-into (b/bson-encode-kv-int64-into o 0 k -5 (fxand n 1023)) 12 k n) 20 k v))
+           ((o2 !u8-vec) (b/bson-encode-kv-bin-into (b/bson-encode-kv-bool-into (b/bson-encode-kv-null-into o1 0 k) 4 k 1) 9 k 7 k))
+           ((o3 !u8-vec) (b/bson-encode-doc-wrap-into (b/bson-encode-empty-doc-into o2 30) 38 elem)))
+      (spin v k elem (- n 1) o3 (b/bson-validate-into v 0 (u8-vec-len v) 31 99 9 99 8 m)))))
+
+;; Compare --gc-stats at two iteration counts: a nested document with arrays, a scope and text, then a late failure.
+(def gc-probe ((n i64)) -> i64
+  (let ((xs (append (wrap (hx "0461 00 16000000 1030 00 01000000 0231 00 03000000 c3a9 00 00 0f00 0e000000 01000000 00 0500000000" 0)) (hx "08000000 0aff00 00" 0))))
+    (spin (u8-vec-from-list xs) (u8-vec-from-list (list 107 122)) (u8-vec-from-list (list 10 97 0)) n (u8-vec-make 64 0) (b/bson-meta-new 8))))
+
+;; Mutants must produce an explicit failed assertion, not a process or compiler failure.
+(def main () -> str
+  (cond ((not (framing)) "BSON_ASSERT framing") ((not (types)) "BSON_ASSERT types") ((not (unknown-tags 0)) "BSON_ASSERT unknown")
+        ((not (booleans 0)) "BSON_ASSERT booleans") ((not (strings)) "BSON_ASSERT strings") ((not (binaries)) "BSON_ASSERT binaries")
+        ((not (policies)) "BSON_ASSERT policies") ((not (unicode)) "BSON_ASSERT unicode") ((not (arrays)) "BSON_ASSERT arrays")
+        ((not (containers)) "BSON_ASSERT containers") ((not (depths)) "BSON_ASSERT depths") ((not (budgets)) "BSON_ASSERT budgets")
+        ((not (transactions)) "BSON_ASSERT transactions") ((not (records)) "BSON_ASSERT records") ((not (arguments)) "BSON_ASSERT arguments")
+        ((not (encoders)) "BSON_ASSERT encoders") ((not (refusals)) "BSON_ASSERT refusals") ((not (= (gc-probe 100) 1)) "BSON_ASSERT reuse")
+        (t "BSON_CHECKED_OK ALL_TESTS_PASSED")))

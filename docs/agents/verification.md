@@ -105,6 +105,7 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   - `lib/checked_mods/mysql_checked.aln` (`make verify-mysql-checked`, [`bench/verify/mysql_checked/`](../../bench/verify/mysql_checked/)). Pass the negotiated direction and capabilities as flags; resume at `off + consumed`.
   - `lib/pdf_checked.aln` (`make verify-pdf-checked`, [`bench/verify/pdf_checked/`](../../bench/verify/pdf_checked/))
   - `lib/arrow_ipc_checked.aln` (`make verify-arrow-ipc-checked`, [`bench/verify/arrow_ipc_checked/`](../../bench/verify/arrow_ipc_checked/))
+  - `lib/checked_mods/bson_checked.aln` (`make verify-bson-checked`, [`bench/verify/bson_checked/`](../../bench/verify/bson_checked/)). A failed document leaves the committed BSON prefix intact; for exactly one document also require `bson-meta-docs` to be 1.
 - **Checked Codec Emitter & Proof-Split Pattern ([`lib/codec_emit.aln`](../../lib/codec_emit.aln),
   [`bench/verify/codec/`](../../bench/verify/codec/), `make verify-codec`):** Follow
   [`docs/designs/compiler/alien-vec-tails-alias-design.md`](../designs/compiler/alien-vec-tails-alias-design.md)
