@@ -371,7 +371,8 @@
       (pkg-job "lib-html5-test" (list "html5"))
       (pkg-job "lib-jsonschema-test" (list "jsonschema"))
       (pkg-job "lib-datalog-test" (list "datalog"))
-      (pkg-job "lib-textidx-test" (list "textidx"))))
+      (pkg-job "lib-textidx-test" (list "textidx"))
+      (vec "als-phase1-gates-test" "tests/tooling/als_phase1_gates_test.aln" nil)))
 
   ;; Preserve the order of the library package, scripting, and library jobs in Wave 1.
   (def xrt-wave1-lib-jobs () -> (list XrtLibJobSpec)

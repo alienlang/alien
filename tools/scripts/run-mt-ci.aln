@@ -81,7 +81,8 @@
     (s/sort-strings acc)
     (let* ((path (car work))
            (kind (entry-kind path))
-           (suite (or (s/ends-with path "_test.aln") (s/ends-with path "_test.als"))))
+           (lo (string-downcase path))
+           (suite (or (s/ends-with lo "_test.aln") (s/ends-with lo "_test.als"))))
       (cond
         ((eq kind 'dir)
          (let ((ents (sys-readdir-result path)))

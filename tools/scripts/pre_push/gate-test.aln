@@ -79,8 +79,11 @@
     (vec "a file created and deleted inside the range excuses nothing" "new m0; bad n/z.aln 3; ci a; mkdir o; g mv n/z.aln o/z.aln; ci b" (topic "m0") 1 "alien-fmt --check failed")
     (vec "a file moved twice inside the range passes" "new m0; mkdir n o; g mv a/x.aln n/x.aln; ci a; g mv n/x.aln o/x.aln; ci b" (topic "m0") 0 "0 violations")
     (vec "an unformatted .als file cannot become a .aln file unformatted" "new m0; bad a/z.aln 8; mv a/z.aln a/z.als; ci b; g tag -f als; g mv a/z.als a/z.aln; ci a" (topic "als") 1 "alien-fmt --check failed")
-    (vec "a .als copy beside a moved file does not use up the move" "new m0; mkdir n; g mv a/x.aln n/x.aln; cp n/x.aln n/a.als; ci a" (topic "m0") 0 "0 violations")
-    (vec "nor does it when staged" "g reset -q --soft HEAD^" (staged "m0") 0 "0 violations")
+    (vec "an unformatted .als copy still needs formatting"
+         "new m0; mkdir n; g mv a/x.aln n/x.aln; cp n/x.aln n/a.als; ci a"
+         (topic "m0") 1 "alien-fmt --check failed")
+    (vec "the staged .als copy needs formatting too" "g reset -q --soft HEAD^"
+         (staged "m0") 1 "alien-fmt --check failed")
     (vec "a file whose name only looks generated moves unchanged" "new m0; bad a/xa_air_rt_x64_tmpl_notes.aln 5; ci b; g tag -f gn; g mv a/xa_air_rt_x64_tmpl_notes.aln a/notes.aln; ci a" (topic "gn") 0 "0 violations")
     (vec "it does when staged too" "g reset -q --soft HEAD^" (staged "gn") 0 "0 violations")
     (vec "a generated shard that leaves its place must be formatted"

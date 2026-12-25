@@ -74,10 +74,15 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; The *_test.aln paths in a listing that are not in the manifest.
+;; True when path p ends with _test.aln or _test.als (case-insensitive).
+(def- audio-rt-test-p ((p str)) -> bool
+  (let ((lo (string-downcase p)))
+    (or (s/ends-with lo "_test.aln") (s/ends-with lo "_test.als"))))
+
+;; The *_test.{aln,als} paths in a listing that are not in the manifest.
 (def- unlisted ((names (list str)) (acc (list str))) -> (list str)
   (cond ((null names) (reverse acc))
-        ((and (s/ends-with (car names) "_test.aln") (null (member (car names) (suites))))
+        ((and (audio-rt-test-p (car names)) (null (member (car names) (suites))))
          (unlisted (cdr names) (cons (car names) acc)))
         (t (unlisted (cdr names) acc))))
 
@@ -936,7 +941,8 @@
 ;; Run the manifest check, the suites (unless lean-only) and the Lean gate; returns the exit code.
 (def- run-all ((root str) (jobs i64) (filt str) (fast-only bool) (lean-only bool) (require-lean bool)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
-  (let* ((listing (tt/suites (sh/path-join root "tests/audio_rt") (lambda ((p str)) -> bool (s/ends-with p "_test.aln")) nil nil))
+  (let* ((listing (tt/suites (sh/path-join root "tests/audio_rt")
+                    audio-rt-test-p nil nil))
          (orphans (unlisted (car listing) nil))
          (gone (missing root (suites) nil)))
     (cond

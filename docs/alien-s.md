@@ -73,9 +73,12 @@ and needs an explicit flag. No existing file has to be renamed.
   or `.hidden.als` are never treated as modules. Lookup uses exact lowercase `.aln`/`.als` names on case-sensitive filesystems (Linux);
   `library-files` rejects uppercase `.ALN`/`.ALS` and mixed-case module names so case-insensitive filesystems
   (macOS/Windows) stay collision-free.
-- **Repository gates:** the size ratchet, module lists, doc link sync and LOC counters treat `.als` as Alien source with
-  the `.aln` limits. Phase 0 and `devtools.mod_path`'s `library-files` reject a `foo.aln` beside a `foo.als` under
-  `src/`, `tools/` or `lib/`.
+- **Repository gates:** the size ratchet, module lists, doc link sync, pre-push gates and LOC
+  counters treat `.als` as Alien source with the `.aln` limits. Added `.als` lines must be
+  printable ASCII (no tabs or control bytes) and at most 95 columns, and test-hygiene runners
+  require an explicit `.als` filename rather than `.aln` stem shorthand. Phase 0 and
+  `devtools.mod_path`'s `library-files` reject a `foo.aln` beside a `foo.als` under `src/`,
+  `tools/` or `lib/`.
 
 [`alien_s_als_tooling_test.aln`](../tests/multi_target/alien_s_als_tooling_test.aln) compares both extensions through every tool.
 
