@@ -1,0 +1,528 @@
+;;; Typed Alien-S supervisor of the K4 guest, part 3: trap setup, workloads, hardening witnesses and the first step.
+
+(struct-layout IdtGate (low u16) (selector u16) (ist u8) (attr u8) (mid u16) (high u32) (zero u32))
+
+;; A faulted domain: its six frames, old identity, and whether the frames may be reused.
+(struct-layout K4Retired
+  (root u64) (pdpt u64) (pd u64) (pt u64) (state u64) (stack u64) (old_id u64) (available u64))
+
+(static-buf k4_idt 4096 :align 64 :export)
+(static-buf k4_tss 104 :export)
+;; Faulted domains 0..99.
+(static-buf k4_retired 6400)
+;; One bit per heap frame for k4_check_frames.
+(static-buf k4_seen 752)
+;; Hardening witness: traps with dirty Ring-3 flags, leaks into CPL0, guard page (the scrub target follows it).
+(static-i64 k4_dirty 0)
+(static-i64 k4_leaks 0)
+(static-i64 k4_guard 0)
+
+;; ---- Trap setup ----
+
+;; Writes interrupt gate i: Ring-0 code selector 8, DPL 0, no IST.
+(def- k4_gate ((i i64) (entry i64)) -> i64
+  (let ((o i64 (* i 16)))
+    (field-put! IdtGate low k4_idt o (bit-and entry 0xffff))
+    (field-put! IdtGate selector k4_idt o 8)
+    (field-put! IdtGate ist k4_idt o 0)
+    (field-put! IdtGate attr k4_idt o 0x8e)
+    (field-put! IdtGate mid k4_idt o (bit-and (shr entry 16) 0xffff))
+    (field-put! IdtGate high k4_idt o (shr entry 32))
+    (field-put! IdtGate zero k4_idt o 0)
+    (return 0)))
+
+;; 1 when each exception vector 0..31 has a distinct entry point and exactly the gate of k4_gate, else 0.
+(def- k4_gates_ok ((ram (slice u8)) (vectors i64)) -> i64
+  (let ((i i64 0))
+    (while (< i 32)
+      (let ((o i64 (* i 16)) (entry i64 (load-u64 ram (+ vectors (* i 8)))) (j i64 0))
+        (if (or (!= (bit-or (bit-or (field-get IdtGate low k4_idt o) (shl (field-get IdtGate mid k4_idt o) 16))
+                            (shl (field-get IdtGate high k4_idt o) 32)) entry)
+                (!= (field-get IdtGate selector k4_idt o) 8) (!= (field-get IdtGate ist k4_idt o) 0)
+                (!= (field-get IdtGate attr k4_idt o) 0x8e) (!= (field-get IdtGate zero k4_idt o) 0))
+          (return 0))
+        (while (< j i)
+          (if (= (load-u64 ram (+ vectors (* j 8))) entry) (return 0))
+          (set! j (+ j 1))))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Enables CR4.SMEP, SMAP and UMIP as far as CPUID leaf 7 offers them, checks the result, and reports the features
+;; (1 SMEP, 2 SMAP, 4 UMIP). SMEP and SMAP are required: every exception stub executes clac.
+(def- k4_harden_cr4 ((ram (slice u8 mut))) -> i64
+  (let ((want i64 0) (feats i64 0))
+    (let-mv ((max i64) (b0 i64) (c0 i64) (d0 i64)) (x64-cpuid 0 0)
+      (if (>= max 7)
+        (let-mv ((a i64) (b i64) (c i64) (d i64)) (x64-cpuid 7 0)
+          (if (!= (bit-and b 0x80) 0) (progn (set! want (bit-or want 0x100000)) (set! feats (bit-or feats 1))))
+          (if (!= (bit-and b 0x100000) 0) (progn (set! want (bit-or want 0x200000)) (set! feats (bit-or feats 2))))
+          (if (!= (bit-and c 4) 0) (progn (set! want (bit-or want 0x800)) (set! feats (bit-or feats 4)))))))
+    (if (!= (bit-and feats 3) 3) (return (call-leaf k4_fatal ram 49 feats)))
+    (x64-wrcr4! (bit-or (x64-rdcr4) want))
+    (let ((cr4 i64 (x64-rdcr4)))
+      (if (!= (bit-and cr4 want) want) (return (call-leaf k4_fatal ram 50 cr4))))
+    (field-put! K4Shared cr4_features ram 0x1000 feats)
+    (return 0)))
+
+;; Programs SYSCALL (STAR, LSTAR, and FMASK clearing TF|IF|DF|IOPL|NT|RF|AC) and disarms CSTAR and SYSENTER.
+(def- k4_syscall_msrs ((entry i64)) -> i64
+  (x64-wrmsr! 0xc0000081 0x0010000800000000)
+  (x64-wrmsr! 0xc0000082 entry)
+  (x64-wrmsr! 0xc0000083 0)
+  (x64-wrmsr! 0xc0000084 0x57700)
+  (x64-wrmsr! 0x174 0)
+  (x64-wrmsr! 0x175 0)
+  (x64-wrmsr! 0x176 0)
+  (return 0))
+
+;; Hardens CR4 first, so that a vCPU without SMAP reports error 49 instead of faulting on clac. Then installs the TSS,
+;; the 32 exception gates, the catch-all gates 32..255 and the SYSCALL entry.
+(def- k4_trap_setup ((ram (slice u8 mut))) -> i64
+  (call-leaf k4_harden_cr4 ram)
+  (let ((tss i64 (field-get K4Link tss ram 0x10800)) (vectors i64 (field-get K4Link vectors ram 0x10800)) (i i64 0))
+    (put-u64! k4_tss 4 0x3e0000)
+    (put-u16! k4_tss 102 104)
+    (put-u64! ram 0x5028 (bit-or (bit-or 103 (shl (bit-and tss 0xffffff) 16))
+                                 (bit-or 0x890000000000 (shl (bit-and (shr tss 24) 255) 56))))
+    (put-u64! ram 0x5030 (shr tss 32))
+    (while (< i 32)
+      (call-leaf k4_gate i (load-u64 ram (+ vectors (* i 8))))
+      (set! i (+ i 1)))
+    (while (< i 256)
+      (call-leaf k4_gate i (field-get K4Link unexpected ram 0x10800))
+      (set! i (+ i 1)))
+    (if (!= (call-leaf k4_gates_ok ram vectors) 1) (return (call-leaf k4_fatal ram 51 32))))
+  (local-buf desc 16)
+  (put-u16! desc 0 4095)
+  (put-u64! desc 2 (field-get K4Link idt ram 0x10800))
+  (x64-lidt! desc)
+  (x64-ltr! 0x28)
+  (call-leaf k4_syscall_msrs (field-get K4Link syscall ram 0x10800))
+  (field-put! K4Shared idt_vectors ram 0x1000 32)
+  (return 0))
+
+;; Activates domain slot with a message that only makes it execute probe op, which must stop with vec at rip.
+(def- k4_probe ((ram (slice u8 mut)) (slot i64) (op i64) (vec i64) (rip i64)) -> i64
+  (let ((d i64 (* slot 64)))
+    (call-leaf k4_set_msg op (field-get K4Domain id k4_domains d) 0 0 0 0)
+    (return (call-leaf k4_enter ram slot vec rip))))
+
+;; ---- Launch and sweeps ----
+
+;; Reports completion to the host. Never returns.
+(def- k4_done () -> i64
+  (x64-out8! 0xe9 2)
+  (while (= 0 0) (x64-hlt))
+  (return 0))
+
+;; Allocates, maps and initializes n domains, then starts the protection probe of domain 0: a Ring-3 load from the
+;; supervisor-only GDT page must raise #PF.
+(def- k4_launch ((ram (slice u8 mut)) (n i64)) -> i64
+  (let ((heap i64 (load-u64 k4_next_page 0)) (i i64 0))
+    (while (< i n)
+      (call-leaf k4_alloc_domain ram i)
+      (set! i (+ i 1)))
+    (call-leaf k4_map_push ram heap (- (load-u64 k4_next_page 0) heap))
+    (call-leaf k4_map_flush ram)
+    (set! i 0)
+    (while (< i n)
+      (call-leaf k4_init_domain ram (field-get K4Link user_page ram 0x10800) i)
+      (set! i (+ i 1))))
+  (field-put! K4State count k4_state 0 n)
+  (field-put! K4State phase k4_state 0 1)
+  (return (call-leaf k4_probe ram 0 4 14 (field-get K4Link rip_load ram 0x10800))))
+
+;; Starts sweep number turns over all domains: readiness checks first, pings later.
+(def- k4_sweep ((ram (slice u8 mut)) (turns i64)) -> i64
+  (field-put! K4State phase k4_state 0 2)
+  (field-put! K4State turns k4_state 0 turns)
+  (field-put! K4State index k4_state 0 0)
+  (return (call-leaf k4_service ram 0 (if (= turns 1) 1 2) turns)))
+
+;; Checks the #PF of the protection probe (present page, user read) and restores domain 0 for its first sweep.
+(def- k4_probed ((ram (slice u8 mut)) (s i64)) -> i64
+  (let ((pf i64 (field-get K4Trap pf_error ram (field-get K4Link trap ram 0x10800))))
+    (if (or (!= (x64-rdcr2) 0x5000) (!= pf 5) (!= (field-get K4User turns ram s) 1))
+      (return (call-leaf k4_fatal ram 10 pf))))
+  (field-put! K4User turns ram s 0)
+  (put-u64! ram (+ (field-get K4Domain stack k4_domains 0) 4032) 0)
+  (return (call-leaf k4_sweep ram 1)))
+
+;; ---- Fault storm ----
+
+;; Marks the frame at address page, which must be allocated and not yet marked.
+(def- k4_mark_frame ((ram (slice u8 mut)) (page i64) (next i64)) -> i64
+  (if (or (u< page 0x410000) (u>= page next) (!= (bit-and page 4095) 0)) (return (call-leaf k4_fatal ram 32 page)))
+  (let* ((n i64 (shr (- page 0x410000) 12)) (o i64 (shr n 3)) (bit i64 (shl 1 (bit-and n 7))) (old i64 (at k4_seen o)))
+    (if (!= (bit-and old bit) 0) (return (call-leaf k4_fatal ram 33 page)))
+    (put! k4_seen o (bit-or old bit))
+    (return 0)))
+
+;; Requires all 1,000 live domains to own distinct allocated frames, using one bit of k4_seen per heap frame.
+(def- k4_check_frames ((ram (slice u8 mut))) -> i64
+  (slice-memset! k4_seen 0 0 752)
+  (let ((d i64 0) (next i64 (load-u64 k4_next_page 0)))
+    (while (< d 64000)
+      (let ((j i64 0))
+        (while (< j 48)
+          (call-leaf k4_mark_frame ram (load-u64 k4_domains (+ d j)) next)
+          (set! j (+ j 8))))
+      (set! d (+ d 64))))
+  (return 0))
+
+;; Makes domain i write poison into its state and stack pages and raise #UD.
+(def- k4_fault ((ram (slice u8 mut)) (i i64)) -> i64
+  (field-put! K4State phase k4_state 0 3)
+  (field-put! K4State index k4_state 0 i)
+  (return (call-leaf k4_probe ram i 3 6 (field-get K4Link rip_ud2 ram 0x10800))))
+
+;; Retires faulted domain i with state page s: revokes its object and capability, detaches every page-table link and
+;; asks for its six frames to be scrubbed. The trap stub has restored the supervisor CR3; PCID is off.
+(def- k4_faulted ((ram (slice u8 mut)) (s i64)) -> i64
+  (let* ((i i64 (field-get K4State index k4_state 0)) (d i64 (* i 64)) (id i64 (field-get K4Domain id k4_domains d))
+         (cr3 i64 (x64-rdcr3)))
+    (if (or (!= (field-get K4User turns ram s) 3) (!= (load-u64 ram (+ s 3072)) id)
+            (!= (load-u64 ram (+ (field-get K4Domain stack k4_domains d) 64)) id))
+      (return (call-leaf k4_fatal ram 11 id)))
+    (call-leaf k4_copy k4_retired d k4_domains d 56)
+    (call-leaf k4_copy k4_stale (* i 32) k4_caps (* i 32) 32)
+    (field-put! K4Retired available k4_retired d 0)
+    (if (!= (call-leaf obj_revoke_all k4_objects i) 2) (return (call-leaf k4_fatal ram 12 i)))
+    (if (!= (call-leaf k4_stale_allowed i) 0) (return (call-leaf k4_fatal ram 13 i)))
+    (if (!= (call-leaf cap_revoke_slot k4_caps i) 0) (return (call-leaf k4_fatal ram 14 i)))
+    (if (!= (call-leaf k4_allowed i) 0) (return (call-leaf k4_fatal ram 14 i)))
+    (if (!= cr3 0x2000) (return (call-leaf k4_fatal ram 34 cr3)))
+    (call-leaf k4_pte ram (field-get K4Domain root k4_domains d) 0 0 0)
+    (call-leaf k4_pte ram (field-get K4Domain root k4_domains d) 1 0 0)
+    (call-leaf k4_pte ram (field-get K4Domain pdpt k4_domains d) 0 0 0)
+    (call-leaf k4_pte ram (field-get K4Domain pd k4_domains d) 0 0 0)
+    (call-leaf k4_pte ram (field-get K4Domain pt k4_domains d) 0 0 0)
+    (call-leaf k4_pte ram (field-get K4Domain pt k4_domains d) 1 0 0)
+    (call-leaf k4_pte ram (field-get K4Domain pt k4_domains d) 2 0 0)
+    (call-leaf k4_copy k4_scrub 0 k4_domains d 48)
+    (slice-memset! k4_domains d 0 48)
+    (field-put! K4State phase k4_state 0 4)
+    (return 6)))
+
+;; Reads every retired frame again, outside the measured phases: all must be free and zero before anything is rebuilt.
+(def- k4_check_retired ((ram (slice u8 mut))) -> i64
+  (let ((i i64 0))
+    (while (< i 100)
+      (if (= (field-get K4Retired available k4_retired (* i 64)) 0) (return (call-leaf k4_fatal ram 35 i)))
+      (let ((j i64 0))
+        (while (< j 6)
+          (let ((page i64 (load-u64 k4_retired (+ (* i 64) (* j 8)))))
+            (if (!= (load-u64 k4_domains (+ (* i 64) (* j 8))) 0) (return (call-leaf k4_fatal ram 36 i)))
+            (if (!= (call-leaf k4_page_or ram page) 0) (return (call-leaf k4_fatal ram 15 page))))
+          (set! j (+ j 1))))
+      (set! i (+ i 1))))
+  (return 0))
+
+;; Pings healthy domain 100 + 9 * index + step in its third turn.
+(def- k4_healthy ((ram (slice u8 mut)) (index i64) (step i64)) -> i64
+  (field-put! K4State phase k4_state 0 5)
+  (field-put! K4State index k4_state 0 index)
+  (field-put! K4State step k4_state 0 step)
+  (return (call-leaf k4_service ram (+ (+ 100 (* index 9)) step) 2 3)))
+
+;; The frames of domain index are zero and may be reused. Faults the next domain, or after all 100 ends the teardown
+;; phase and starts the recovery phase.
+(def- k4_scrubbed ((ram (slice u8 mut))) -> i64
+  (let ((i i64 (field-get K4State index k4_state 0)))
+    (field-put! K4Retired available k4_retired (* i 64) 1)
+    (if (< i 99) (return (call-leaf k4_fault ram (+ i 1))))
+    (field-put! K4State teardown k4_state 0 (- (call-leaf k4_tick) (field-get K4State begin k4_state 0)))
+    (call-leaf k4_check_retired ram)
+    (field-put! K4State begin k4_state 0 (call-leaf k4_tick))
+    (return (call-leaf k4_healthy ram 0 0))))
+
+;; Requires that no frame of domain i was one of its own before the fault.
+(def- k4_check_moved ((ram (slice u8 mut)) (i i64)) -> i64
+  (let ((j i64 0))
+    (while (< j 6)
+      (let ((page i64 (load-u64 k4_domains (+ (* i 64) (* j 8)))) (k i64 0))
+        (while (< k 6)
+          (if (= page (load-u64 k4_retired (+ (* i 64) (* k 8)))) (return (call-leaf k4_fatal ram 16 i)))
+          (set! k (+ k 1))))
+      (set! j (+ j 1)))
+    (return 0)))
+
+;; Rebuilds domain i on the frames of another retired domain, with a new identity, epoch 2 and a new capability, and
+;; starts its readiness check. The old capability must stay dead.
+(def- k4_recover ((ram (slice u8 mut)) (i i64)) -> i64
+  (let* ((d i64 (* i 64)) (r i64 (if (= i 99) 0 (* (+ i 1) 64))) (id i64 (+ i 1001)))
+    (if (= (field-get K4Retired available k4_retired r) 0) (return (call-leaf k4_fatal ram 37 i)))
+    (field-put! K4Retired available k4_retired r 0)
+    (call-leaf k4_copy k4_domains d k4_retired r 48)
+    (call-leaf k4_check_moved ram i)
+    (field-put! K4Domain epoch k4_domains d 2)
+    (field-put! K4Domain id k4_domains d id)
+    (if (= id (field-get K4Retired old_id k4_retired (* i 64))) (return (call-leaf k4_fatal ram 17 id)))
+    (if (> i 0) (if (>= (field-get K4Domain id k4_domains (- d 64)) id) (return (call-leaf k4_fatal ram 17 id))))
+    (call-leaf k4_build_domain ram (field-get K4Link user_page ram 0x10800) d)
+    (if (!= (call-leaf k4_obj_rebind k4_objects i id) 0) (return (call-leaf k4_fatal ram 18 i)))
+    (call-leaf k4_mint ram i i 1)
+    (if (!= (field-get CapSlot obj-epoch k4_caps (* i 32)) 2) (return (call-leaf k4_fatal ram 19 i)))
+    (if (!= (call-leaf k4_stale_allowed i) 0) (return (call-leaf k4_fatal ram 19 i)))
+    (field-put! K4State phase k4_state 0 6)
+    (return (call-leaf k4_service ram i 1 1))))
+
+;; Counts replacement index as recovered and goes on with the next group, or reports the finished storm.
+(def- k4_recovered ((ram (slice u8 mut))) -> i64
+  (let ((i i64 (field-get K4State index k4_state 0)) (n i64 0))
+    (field-put! K4Shared recovered ram 0x1000 (+ (field-get K4Shared recovered ram 0x1000) 1))
+    (if (< i 99) (return (call-leaf k4_healthy ram (+ i 1) 0)))
+    (field-put! K4Shared elapsed_cycles ram 0x1000
+      (+ (field-get K4State teardown k4_state 0) (- (call-leaf k4_tick) (field-get K4State begin k4_state 0))))
+    (while (< n 100)
+      (if (!= (field-get K4Retired available k4_retired (* n 64)) 0) (return (call-leaf k4_fatal ram 38 n)))
+      (set! n (+ n 1)))
+    (call-leaf k4_check_frames ram)
+    (return (call-leaf k4_done))))
+
+;; One healthy peer answered. After nine of them, rebuild replacement index.
+(def- k4_healthy_done ((ram (slice u8 mut))) -> i64
+  (let ((index i64 (field-get K4State index k4_state 0)) (step i64 (field-get K4State step k4_state 0)))
+    (field-put! K4Shared healthy ram 0x1000 (+ (field-get K4Shared healthy ram 0x1000) 1))
+    (if (< step 8) (return (call-leaf k4_healthy ram index (+ step 1))))
+    (return (call-leaf k4_recover ram index))))
+
+;; ---- RPC pipeline ----
+
+;; Checks all responses against an independent affine form of the worker's transform, modulo 2^20, with the previous
+;; values derived from the sequence instead of the KV's private state. Returns the sum of the responses.
+(def- k4_rpc_oracle ((ram (slice u8 mut))) -> i64
+  (let ((mul i64 1) (inc i64 0) (j i64 0) (i i64 1) (sum i64 0))
+    (while (< j 8)
+      (set! mul (* mul 33))
+      (set! inc (+ (* inc 33) 17))
+      (set! j (+ j 1)))
+    (while (<= i 50000)
+      (let ((x i64 (bit-and (+ (* mul i) inc) 0xfffff))
+            (prev i64 (if (<= i 256) 0 (bit-and (+ (* mul (- i 256)) inc) 0xfffff)))
+            (got i64 (load-u64 ram (+ 0x280000 (* (- i 1) 8)))))
+        (if (!= got (+ x (shl prev 20))) (return (call-leaf k4_fatal ram 29 i)))
+        (set! sum (+ sum got)))
+      (set! i (+ i 1)))
+    (return sum)))
+
+;; Mints capability 17 with and 18 without the RPC right on the router's object, gives the router its snapshot of both,
+;; and starts the denied request.
+(def- k4_pipeline ((ram (slice u8 mut))) -> i64
+  (call-leaf k4_mint ram 17 1 1)
+  (call-leaf k4_mint ram 18 1 2)
+  (let ((s i64 (+ (field-get K4Domain state k4_domains 64) 1128)))
+    (field-put! K4Auth epoch ram s (field-get ObjEntry obj-epoch k4_objects 16))
+    (call-leaf k4_copy ram (+ s (offsetof K4Auth object)) k4_caps (* 17 32) 64))
+  (field-put! K4State phase k4_state 0 8)
+  (return (call-leaf k4_rpc_start ram 1 18)))
+
+;; The denied request must have returned -1 without reaching worker or kv. After it, the response and latency buffers
+;; are written once and the measurement starts.
+(def- k4_rpc_denied ((ram (slice u8 mut)) (value i64)) -> i64
+  (if (or (!= value -1) (!= (field-get K4User turns ram (field-get K4Domain state k4_domains 128)) 1)
+          (!= (field-get K4User turns ram (field-get K4Domain state k4_domains 192)) 1))
+    (return (call-leaf k4_fatal ram 28 18)))
+  (let ((n i64 0))
+    (while (< n 400000)
+      (put-u64! ram (+ 0x200000 n) 0)
+      (put-u64! ram (+ 0x280000 n) 0)
+      (set! n (+ n 8))))
+  (field-put! K4State begin k4_state 0 (call-leaf k4_tick))
+  (field-put! K4State rpc_begin k4_state 0 (call-leaf k4_tick))
+  (return (call-leaf k4_rpc_start ram 1 17)))
+
+;; Ends the measurement and reports it after checking every response.
+(def- k4_rpc_finish ((ram (slice u8 mut))) -> i64
+  (field-put! K4Shared elapsed_cycles ram 0x1000 (- (call-leaf k4_tick) (field-get K4State begin k4_state 0)))
+  (field-put! K4Shared checksum ram 0x1000 (call-leaf k4_rpc_oracle ram))
+  (return (call-leaf k4_done)))
+
+;; ---- Sweep completion ----
+
+;; Goes on after sweep turns of the launched workload.
+(def- k4_swept ((ram (slice u8 mut))) -> i64
+  (let ((mode i64 (field-get K4State mode k4_state 0)) (turns i64 (field-get K4State turns k4_state 0)) (i i64 0))
+    (if (= turns 1)
+      (progn
+        (field-put! K4Shared allocated_kib ram 0x1000 (shr (- (load-u64 k4_next_page 0) 0x410000) 10))
+        (if (= mode 2) (return (call-leaf k4_pipeline ram)))
+        (if (= mode 1)
+          (progn
+            (while (< i 1000)
+              (put-u64! ram (+ 0x6000 (* i 8)) (field-get K4Domain root k4_domains (* i 64)))
+              (set! i (+ i 1)))
+            (x64-out8! 0xe9 1)))
+        (return (call-leaf k4_sweep ram 2))))
+    (if (= mode 3)
+      (progn
+        (call-leaf k4_check_frames ram)
+        (field-put! K4State begin k4_state 0 (call-leaf k4_tick))
+        (return (call-leaf k4_fault ram 0))))
+    (if (= turns 3) (return (call-leaf k4_done)))
+    (x64-out8! 0xe9 4)
+    (return (call-leaf k4_sweep ram 3))))
+
+;; ---- Hardening witnesses (untimed, probe and witness modes) ----
+
+;; Starts the witness domain: one domain without a protection probe.
+(def- k4_witness ((ram (slice u8 mut))) -> i64
+  (call-leaf k4_alloc_domain ram 0)
+  (call-leaf k4_init_domain ram (field-get K4Link user_page ram 0x10800) 0)
+  (field-put! K4State phase k4_state 0 9)
+  (return (call-leaf k4_service ram 0 1 1)))
+
+;; Lets domain 0 set AC and DF in Ring 3 and trap by probe op. The telemetry starts out leaking, so that the entry stub
+;; must have written the CPL0 flags for the witness to pass.
+(def- k4_witness_flags ((ram (slice u8 mut)) (phase i64) (op i64) (vec i64) (rip i64)) -> i64
+  (let ((trap i64 (field-get K4Link trap ram 0x10800)))
+    (field-put! K4Trap saved_rflags ram trap 0)
+    (field-put! K4Trap entry_rflags ram trap 0x40400))
+  (field-put! K4State phase k4_state 0 phase)
+  (return (call-leaf k4_probe ram 0 op vec rip)))
+
+;; Counts a trap that arrived with AC and DF set, and a leak if either is set in CPL0. Returns the leaked bits.
+(def- k4_count_flags ((ram (slice u8))) -> i64
+  (let* ((trap i64 (field-get K4Link trap ram 0x10800)) (now i64 (bit-and (x64-rdflags) 0x40400)))
+    (if (= (bit-and (field-get K4Trap saved_rflags ram trap) 0x40400) 0x40400)
+      (static-set! k4_dirty (+ (static-get k4_dirty) 1)))
+    (if (!= (bit-or (bit-and (field-get K4Trap entry_rflags ram trap) 0x40400) now) 0)
+      (static-set! k4_leaks (+ (static-get k4_leaks) 1)))
+    (return now)))
+
+;; Fills a guard page and the page above it, which k4_witness_ud lets k4_run scrub, and starts the SYSCALL witness.
+(def- k4_witness_ready ((ram (slice u8 mut))) -> i64
+  (let ((guard i64 (call-leaf k4_alloc ram)) (target i64 (call-leaf k4_alloc ram)) (i i64 0))
+    (if (!= target (+ guard 4096)) (return (call-leaf k4_fatal ram 46 target)))
+    (while (< i 4096)
+      (put-u64! ram (+ guard i) 0xdeadbeefcafebabe)
+      (put-u64! ram (+ target i) 0x1122334455667788)
+      (set! i (+ i 8)))
+    (static-set! k4_guard guard)
+    (return (call-leaf k4_witness_flags ram 10 10 0x80 (field-get K4Link rip_flag_syscall ram 0x10800)))))
+
+;; SYSCALL witness: IA32_FMASK cleared the flags, and the domain itself was entered with both clear.
+(def- k4_witness_syscall ((ram (slice u8 mut)) (s i64)) -> i64
+  (let ((value i64 (field-get K4User value ram s)))
+    (if (!= value 0) (return (call-leaf k4_fatal ram 52 value)))
+    (call-leaf k4_count_flags ram)
+    (return (call-leaf k4_witness_flags ram 11 9 6 (field-get K4Link rip_df_ud2 ram 0x10800)))))
+
+;; #UD witness: the stub's cld and clac cleared the flags. Then has the page above the guard page scrubbed.
+(def- k4_witness_ud ((ram (slice u8 mut))) -> i64
+  (let ((leaked i64 (call-leaf k4_count_flags ram)))
+    (if (!= leaked 0) (return (call-leaf k4_fatal ram 47 leaked)))
+    (put-u64! k4_scrub 0 (+ (static-get k4_guard) 4096))
+    (field-put! K4State phase k4_state 0 12)
+    (return 1)))
+
+;; The scrub must have cleared its page and left the guard page below it alone. Starts the #PF witness.
+(def- k4_witness_scrubbed ((ram (slice u8 mut))) -> i64
+  (let ((guard i64 (static-get k4_guard)) (i i64 0))
+    (call-leaf k4_check_zero ram (+ guard 4096))
+    (while (< i 4096)
+      (if (!= (load-u64 ram (+ guard i)) 0xdeadbeefcafebabe) (return (call-leaf k4_fatal ram 48 (shr i 3))))
+      (set! i (+ i 8)))
+    (return (call-leaf k4_witness_flags ram 13 11 14 (field-get K4Link rip_flag_load ram 0x10800)))))
+
+;; #PF witness, then the report: three dirty traps without a leak. With UMIP, domain 0 executes sgdt last.
+(def- k4_witness_pf ((ram (slice u8 mut))) -> i64
+  (let* ((trap i64 (field-get K4Link trap ram 0x10800)) (pf i64 (field-get K4Trap pf_error ram trap)))
+    (if (or (!= (x64-rdcr2) 0x5000) (!= pf 5)) (return (call-leaf k4_fatal ram 53 pf)))
+    (call-leaf k4_count_flags ram)
+    (let ((dirty i64 (static-get k4_dirty)) (leaks i64 (static-get k4_leaks)))
+      (if (or (!= dirty 3) (!= leaks 0)) (return (call-leaf k4_fatal ram 54 (bit-or (shl dirty 32) leaks))))
+      (field-put! K4Shared dirty_traps ram 0x1000 dirty)
+      (field-put! K4Shared flag_leaks ram 0x1000 leaks))
+    (field-put! K4Shared umip_gp ram 0x1000 0)
+    (field-put! K4Shared umip_vec ram 0x1000 0)
+    (if (= (bit-and (field-get K4Shared cr4_features ram 0x1000) 4) 0) (return (call-leaf k4_done)))
+    (field-put! K4Trap pf_error ram trap -1)
+    (return (call-leaf k4_witness_flags ram 14 12 13 (field-get K4Link rip_sgdt ram 0x10800)))))
+
+;; UMIP witness: sgdt in Ring 3 raised #GP with error code 0 at the probe, and the stub cleared AC and DF.
+(def- k4_witness_umip ((ram (slice u8 mut)) (vector i64) (rip i64)) -> i64
+  (let* ((trap i64 (field-get K4Link trap ram 0x10800)) (pf i64 (field-get K4Trap pf_error ram trap))
+         (s i64 (field-get K4Domain state k4_domains 0)))
+    (if (or (!= vector 13) (!= rip (field-get K4Link rip_sgdt ram 0x10800)) (!= (field-get K4User observed_id ram s) 1)
+            (!= (field-get K4User observed_epoch ram s) 1) (!= pf 0)
+            (!= (bit-and (field-get K4Trap entry_rflags ram trap) 0x40400) 0))
+      (return (call-leaf k4_fatal ram 55 (bit-or (shl vector 32) pf))))
+    (field-put! K4Shared umip_gp ram 0x1000 1)
+    (field-put! K4Shared umip_vec ram 0x1000 vector)
+    (return (call-leaf k4_done))))
+
+;; Performs a port access that the host must refuse: an unmodeled port, OUT of 2 bytes, IN, OUT of 4 bytes.
+(def- k4_io_case ((ram (slice u8 mut)) (which i64)) -> i64
+  (cond
+    ((= which 0) (x64-out8! 0x80 0x42))
+    ((= which 1) (x64-out16! 0xe9 2))
+    ((= which 2) (let ((v i64 (x64-in8 0xe9))) (set! v 0)))
+    ((= which 3) (x64-out32! 0xe9 2)))
+  (return (call-leaf k4_fatal ram 99 which)))
+
+;; ---- Entry points ----
+
+;; Has the host back the static ranges of a workload in ascending order, or none for the probe modes, and requires them
+;; to be zero before anything is stored in them.
+(def- k4_static_ranges ((ram (slice u8 mut)) (mode i64) (bss i64) (size i64)) -> i64
+  (if (or (< mode 1) (> mode 3))
+    (progn
+      (if (and (!= mode 0) (!= mode 4) (!= mode 5)) (return (call-leaf k4_fatal ram 30 mode)))
+      (call-leaf k4_check_zero_range ram bss size)
+      (call-leaf k4_check_zero ram 0x3df000)
+      (return (call-leaf k4_check_zero_range ram 0x410000 0x8000))))
+  (if (= mode 1) (call-leaf k4_map_push ram 0x6000 0x2000))
+  (call-leaf k4_map_push ram bss size)
+  (if (= mode 2)
+    (progn
+      (call-leaf k4_map_push ram 0x200000 0x62000)
+      (call-leaf k4_map_push ram 0x280000 0x62000)))
+  (call-leaf k4_map_push ram 0x3df000 0x1000)
+  (call-leaf k4_map_flush ram)
+  (if (= mode 1) (call-leaf k4_check_zero_range ram 0x6000 0x2000))
+  (call-leaf k4_check_zero_range ram bss size)
+  (if (= mode 2)
+    (progn
+      (call-leaf k4_check_zero_range ram 0x200000 0x62000)
+      (call-leaf k4_check_zero_range ram 0x280000 0x62000)))
+  (return (call-leaf k4_check_zero ram 0x3df000)))
+
+;; First step, called once by k4_start: checks the image bounds and the fresh memory, sets up traps, starts the mode.
+(def k4_main ((ram (slice u8 mut))) -> i64
+  (let* ((mode i64 (field-get K4Shared mode ram 0x1000)) (bss i64 (field-get K4Link bss_start ram 0x10800))
+         (end i64 (field-get K4Link bss_end ram 0x10800)) (size i64 (bit-and (+ (- end bss) 4095) -4096)))
+    (if (or (!= (bit-and bss 4095) 0) (u< bss 0x12000) (u<= end bss) (u> end 0x200000))
+      (return (call-leaf k4_fatal ram 43 bss)))
+    (if (or (<= size 0) (u> size (- 0x200000 bss))) (return (call-leaf k4_fatal ram 43 size)))
+    (call-leaf k4_static_ranges ram mode bss size)
+    (call-leaf k4_trap_setup ram)
+    (field-put! K4State mode k4_state 0 mode)
+    (field-put! K4State leave k4_state 0 (field-get K4Link rip_leave ram 0x10800))
+    (if (= mode 5) (return (call-leaf k4_io_case ram (field-get K4Shared io_case ram 0x1000))))
+    (if (or (= mode 0) (= mode 4)) (return (call-leaf k4_witness ram)))
+    (return (call-leaf k4_launch ram (if (= mode 2) 4 1000)))))
+
+;; Steps other than those of the RPC pipeline and of whole sweeps.
+(def- k4_resume_other ((ram (slice u8 mut)) (phase i64) (vector i64) (rip i64)) -> i64
+  (if (or (= phase 4) (= phase 12))
+    (progn
+      (if (!= vector 0x100) (return (call-leaf k4_fatal ram 4 vector)))
+      (if (= phase 4) (return (call-leaf k4_scrubbed ram)))
+      (return (call-leaf k4_witness_scrubbed ram))))
+  (if (= phase 14) (return (call-leaf k4_witness_umip ram vector rip)))
+  (let ((s i64 (call-leaf k4_left ram vector rip)))
+    (if (or (= phase 5) (= phase 6) (= phase 7) (= phase 9)) (call-leaf k4_served ram s))
+    (cond
+      ((= phase 5) (return (call-leaf k4_healthy_done ram)))
+      ((= phase 3) (return (call-leaf k4_faulted ram s)))
+      ((= phase 6)
+       (field-put! K4State phase k4_state 0 7)
+       (return (call-leaf k4_service ram (field-get K4State index k4_state 0) 2 2)))
+      ((= phase 7) (return (call-leaf k4_recovered ram)))
+      ((= phase 1) (return (call-leaf k4_probed ram s)))
+      ((= phase 9) (return (call-leaf k4_witness_ready ram)))
+      ((= phase 10) (return (call-leaf k4_witness_syscall ram s)))
+      ((= phase 11) (return (call-leaf k4_witness_ud ram)))
+      ((= phase 13) (return (call-leaf k4_witness_pf ram))))
+    (return (call-leaf k4_fatal ram 4 phase))))

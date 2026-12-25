@@ -1,0 +1,213 @@
+;;; Typed Alien-S supervisor of the K4 guest, part 1: state, domain activation, and the steps of sweeps and RPCs.
+;;; kvm_build.aln compiles kvm_guest_abi.aln, this file, the capability leaves written by kvm_leaves.aln,
+;;; kvm_guest_mem.aln and kvm_guest_main.aln in this order as one freestanding module (--allow-priv-isa
+;;; --allow-static-mut, MIR and object verified).
+;;;
+;;; Alien-S cannot call the assembly that enters Ring 3, so the supervisor runs in steps. k4_main and k4_resume return
+;;; the next action to the loop k4_run (kvm_guest.c): a page-aligned domain root to enter, or the number (1..6) of
+;;; frames in k4_scrub to zero with rep stosq. The loop performs it and calls k4_resume with the vector and user address
+;;; of the trap, or vector 0x100 after scrubbing. The phase in k4_state says what a step completes:
+;;;   1 protection probe, 2 sweep, 3 storm fault, 4 its scrub, 5 healthy ping, 6 replacement ready, 7 replacement ping,
+;;;   8 RPC stage, 9 witness domain ready, 10 SYSCALL witness, 11 #UD witness, 12 its scrub, 13 #PF witness, 14 UMIP.
+;;;
+;;; ram is the identity-mapped guest RAM from address 0, so an offset in ram is a physical address. Every access through
+;;; it is checked against the 32 MiB bound; page 0 is unmapped.
+;;;
+;;; PCID is off, so every step starts with an empty TLB. To touch few pages, the scalar state is declared before the
+;;; tables and shares a page with the first domains, and the code of this file precedes all other Alien-S code.
+
+;; One domain: its page-table frames, state page, stack page, identity and epoch.
+(struct-layout K4Domain
+  (root u64) (pdpt u64) (pd u64) (pt u64) (state u64) (stack u64) (id u64) (epoch u64))
+
+;; State of the supervisor between steps:
+;;   phase to complete, and the user address after the SYSCALL that ends a handled message (leave);
+;;   the activation in progress: domain (cur), expected vector (vec, 0x80 for SYSCALL) and expected user address (rip);
+;;   workload (mode), domains in use (count), sweep number (turns), and position in the current loop: outer index, and
+;;   inner step or RPC stage (step);
+;;   TSC at the start of the measured interval (begin) and of one RPC (rpc_begin), and cycles of the teardown phase.
+(struct-layout K4State
+  (phase u64) (leave u64) (cur u64) (vec u64) (rip u64) (mode u64) (count u64) (turns u64) (index u64) (step u64)
+  (begin u64) (rpc_begin u64) (teardown u64))
+
+(static-buf k4_state 104)
+;; The message to deliver, and the frames to scrub.
+(static-buf k4_msg 56)
+(static-buf k4_scrub 48 :export)
+
+;; Domains, objects and capability slots by domain slot 0..999.
+(static-buf k4_domains 64000 :align 64)
+(static-buf k4_objects 16000)
+(static-buf k4_caps 32000 :align 32)
+
+;; ---- Domain activation ----
+
+;; Checks how the activation ended and that the domain saw its own identity. A SYSCALL must also have handled the
+;; message. Returns the address of the state page.
+(def- k4_left ((ram (slice u8 mut)) (vector i64) (rip i64)) -> i64
+  (let* ((d i64 (* (field-get K4State cur k4_state 0) 64)) (id i64 (field-get K4Domain id k4_domains d))
+         (s i64 (field-get K4Domain state k4_domains d)) (vec i64 (field-get K4State vec k4_state 0)))
+    (slice-sub page ram s 4096)
+    (if (!= vector vec) (return (call-leaf k4_fatal ram 4 (bit-or (bit-or (shl id 32) (shl vec 16)) vector))))
+    (if (!= rip (field-get K4State rip k4_state 0)) (return (call-leaf k4_fatal ram 5 rip)))
+    (if (or (!= (field-get K4User observed_id page 0) id)
+            (!= (field-get K4User observed_epoch page 0) (field-get K4Domain epoch k4_domains d)))
+      (return (call-leaf k4_fatal ram 6 id)))
+    (if (and (= vec 0x80) (!= (field-get K4User ok page 0) 1))
+      (return (call-leaf k4_fatal ram 7 (bit-or (shl id 32) (field-get K4Msg op k4_msg 0)))))
+    (return s)))
+
+;; Puts k4_msg into the state page of domain slot and returns the domain's root, which k4_run enters. The activation
+;; must end with vector vec at user address rip.
+(def- k4_enter ((ram (slice u8 mut)) (slot i64) (vec i64) (rip i64)) -> i64
+  (let* ((d i64 (* slot 64)) (root i64 (field-get K4Domain root k4_domains d)))
+    (slice-sub page ram (field-get K4Domain state k4_domains d) 4096)
+    (field-put! K4User op page 0 (field-get K4Msg op k4_msg 0))
+    (field-put! K4User src page 0 (field-get K4Msg src k4_msg 0))
+    (field-put! K4User dst page 0 (field-get K4Msg dst k4_msg 0))
+    (field-put! K4User seq page 0 (field-get K4Msg seq k4_msg 0))
+    (field-put! K4User cap page 0 (field-get K4Msg cap k4_msg 0))
+    (field-put! K4User key page 0 (field-get K4Msg key k4_msg 0))
+    (field-put! K4User value page 0 (field-get K4Msg value k4_msg 0))
+    (field-put! K4User ok page 0 0)
+    (field-put! K4User observed_id page 0 0)
+    (field-put! K4User observed_epoch page 0 0)
+    (field-put! K4State cur k4_state 0 slot)
+    (field-put! K4State vec k4_state 0 vec)
+    (field-put! K4State rip k4_state 0 rip)
+    (return root)))
+
+;; ---- Step dispatch ----
+
+;; Every step after k4_main: completes the activation or scrub that k4_run performed and returns the next action.
+;; RPC stages come first, because they are the hottest.
+(def k4_resume ((ram (slice u8 mut)) (vector i64) (rip i64)) -> i64
+  (let ((phase i64 (field-get K4State phase k4_state 0)))
+    (if (= phase 8) (return (call-leaf k4_rpc_next ram vector rip)))
+    (if (= phase 2)
+      (progn
+        (call-leaf k4_served ram (call-leaf k4_left ram vector rip))
+        (return (call-leaf k4_sweep_next ram))))
+    (return (call-leaf k4_resume_other ram phase vector rip))))
+
+;; ---- RPC steps ----
+
+;; 1 when slot of k4_caps grants the RPC right 1 on a live object, else 0.
+(def- k4_allowed ((slot i64)) -> i64 (return (call-leaf cap_check k4_caps k4_objects slot 1)))
+
+;; Completes a stage of the RPC pipeline (0 client, 1 router, 2 worker, 3 kv, 4 client): takes the message that the
+;; domain left in its state page, and delivers it to the next domain id (1 client, 2 router, 3 worker, 4 kv) or ends the
+;; request. Sequence, capability and key must be unchanged, and k4_caps, not the router's own answer, decides
+;; which transition is legal.
+(def- k4_rpc_next ((ram (slice u8 mut)) (vector i64) (rip i64)) -> i64
+  (slice-sub page ram (call-leaf k4_left ram vector rip) 4096)
+  (let ((step i64 (field-get K4State step k4_state 0)) (i i64 (field-get K4State index k4_state 0))
+        (op i64 (field-get K4User op page 0)) (src i64 (field-get K4User src page 0))
+        (dst i64 (field-get K4User dst page 0)) (value i64 (field-get K4User value page 0))
+        (cap i64 (field-get K4Msg cap k4_msg 0))
+        (error i64 0) (id i64 1) (next i64 4))
+    (if (or (!= (field-get K4User seq page 0) i) (!= (field-get K4User cap page 0) cap)
+            (!= (field-get K4User key page 0) (field-get K4Msg key k4_msg 0)))
+      (return (call-leaf k4_fatal ram 21 (+ (field-get K4State cur k4_state 0) 1))))
+    (cond
+      ((= step 0)
+       (if (or (!= op 5) (!= src 1) (!= dst 2) (!= value i)) (set! error 22))
+       (set! id 2)
+       (set! next 1))
+      ((= step 1)
+       (if (= (call-leaf k4_allowed cap) 1)
+         (progn
+           (if (or (!= (field-get CapSlot obj-id k4_caps (* cap 32)) 1) (!= op 6) (!= src 2) (!= dst 3) (!= value i))
+             (set! error 24))
+           (set! id 3)
+           (set! next 2))
+         (if (or (!= op 8) (!= src 2) (!= dst 1) (!= value -1)) (set! error 23))))
+      ((= step 2)
+       (if (or (!= op 7) (!= src 3) (!= dst 4) (u> value 0xfffff)) (set! error 25))
+       (set! id 4)
+       (set! next 3))
+      ((= step 3)
+       (if (or (!= op 8) (!= src 4) (!= dst 1) (u>= value 0x10000000000)) (set! error 26)))
+      (t
+       (if (or (!= op (field-get K4Msg op k4_msg 0)) (!= src (field-get K4Msg src k4_msg 0))
+               (!= dst (field-get K4Msg dst k4_msg 0)) (!= value (field-get K4Msg value k4_msg 0)))
+         (set! error 27))
+       (set! id 0)))
+    (if (!= error 0) (return (call-leaf k4_fatal ram error i)))
+    (if (= id 0) (return (call-leaf k4_rpc_done ram value)))
+    (field-put! K4Msg op k4_msg 0 op)
+    (field-put! K4Msg src k4_msg 0 src)
+    (field-put! K4Msg dst k4_msg 0 dst)
+    (field-put! K4Msg value k4_msg 0 value)
+    (field-put! K4State step k4_state 0 next)
+    (return (call-leaf k4_enter ram (- id 1) 0x80 (field-get K4State leave k4_state 0)))))
+
+;; Sets the message to deliver next.
+(def- k4_set_msg ((op i64) (dst i64) (seq i64) (cap i64) (key i64) (value i64)) -> i64
+  (field-put! K4Msg op k4_msg 0 op)
+  (field-put! K4Msg src k4_msg 0 0)
+  (field-put! K4Msg dst k4_msg 0 dst)
+  (field-put! K4Msg seq k4_msg 0 seq)
+  (field-put! K4Msg cap k4_msg 0 cap)
+  (field-put! K4Msg key k4_msg 0 key)
+  (field-put! K4Msg value k4_msg 0 value)
+  (return 0))
+
+(def- k4_tick () -> i64
+  (fence-acq)
+  (let ((now i64 (x64-rdtsc)))
+    (fence-acq)
+    (return now)))
+
+;; Starts request i with capability slot cap at the client.
+(def- k4_rpc_start ((ram (slice u8 mut)) (i i64) (cap i64)) -> i64
+  (field-put! K4State index k4_state 0 i)
+  (call-leaf k4_set_msg 5 1 i cap (bit-and (- i 1) 255) i)
+  (field-put! K4State step k4_state 0 0)
+  (return (call-leaf k4_enter ram 0 0x80 (field-get K4State leave k4_state 0))))
+
+;; Request index returned value to the client: stores its latency and value and starts the next one.
+(def- k4_rpc_done ((ram (slice u8 mut)) (value i64)) -> i64
+  (let ((i i64 (field-get K4State index k4_state 0)) (now i64 (call-leaf k4_tick)))
+    (if (= (field-get K4Msg cap k4_msg 0) 18) (return (call-leaf k4_rpc_denied ram value)))
+    (put-u64! ram (+ 0x200000 (* (- i 1) 8)) (- now (field-get K4State rpc_begin k4_state 0)))
+    (put-u64! ram (+ 0x280000 (* (- i 1) 8)) value)
+    (if (>= i 50000) (return (call-leaf k4_rpc_finish ram)))
+    (field-put! K4State rpc_begin k4_state 0 (call-leaf k4_tick))
+    (return (call-leaf k4_rpc_start ram (+ i 1) 17))))
+
+;; ---- Sweep steps ----
+
+;; Activates domain slot with a readiness check (op 1) or ping (op 2) after checking its capability, object and epoch.
+(def- k4_service ((ram (slice u8 mut)) (slot i64) (op i64) (turns i64)) -> i64
+  (let* ((d i64 (* slot 64)) (o i64 (* slot 16)) (id i64 (field-get K4Domain id k4_domains d)))
+    (if (or (!= (call-leaf k4_allowed slot) 1) (!= (field-get CapSlot obj-id k4_caps (* slot 32)) slot)
+            (!= (field-get ObjEntry owner-dom k4_objects o) id)
+            (!= (field-get ObjEntry obj-epoch k4_objects o) (field-get K4Domain epoch k4_domains d))
+            (!= (field-get ObjEntry state k4_objects o) 1))
+      (return (call-leaf k4_fatal ram 8 slot)))
+    (call-leaf k4_set_msg op id turns 0 0 (+ (* slot 41) op))
+    (return (call-leaf k4_enter ram slot 0x80 (field-get K4State leave k4_state 0)))))
+
+;; Checks the domain's reply to k4_service in its state page s: its own visit count, and the challenge xor its identity.
+(def- k4_served ((ram (slice u8 mut)) (s i64)) -> i64
+  (let* ((d i64 (* (field-get K4State cur k4_state 0) 64)) (id i64 (field-get K4Domain id k4_domains d))
+         (seq i64 (field-get K4Msg seq k4_msg 0)))
+    (slice-sub page ram s 4096)
+    (if (or (!= (field-get K4User turns page 0) seq) (!= (field-get K4User op page 0) (field-get K4Msg op k4_msg 0))
+            (!= (field-get K4User seq page 0) seq) (!= (field-get K4User src page 0) id)
+            (!= (field-get K4User dst page 0) 0)
+            (!= (field-get K4User value page 0)
+                (bit-xor (field-get K4Msg value k4_msg 0)
+                         (bit-or (shl id 16) (field-get K4Domain epoch k4_domains d)))))
+      (return (call-leaf k4_fatal ram 9 id)))
+    (return 0)))
+
+;; Domain index answered: serves the next one or ends the sweep.
+(def- k4_sweep_next ((ram (slice u8 mut))) -> i64
+  (let ((i i64 (+ (field-get K4State index k4_state 0) 1)) (turns i64 (field-get K4State turns k4_state 0)))
+    (if (< i (field-get K4State count k4_state 0))
+      (progn
+        (field-put! K4State index k4_state 0 i)
+        (return (call-leaf k4_service ram i (if (= turns 1) 1 2) turns))))
+    (return (call-leaf k4_swept ram))))

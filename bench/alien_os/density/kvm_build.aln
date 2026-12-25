@@ -9,8 +9,9 @@
 ;; Every file written into the scratch build directory so failed or reused builds leave no stale outputs.
 (def- k4-outputs () -> (list str)
   (list "kvm_emit.aln" "kvm_emit" "kvm_leaves_x64.mir" "kvm_leaves_a64.mir" "kvm_leaves.elf"
-        "kvm_leaves.elf.map" "kvm_leaves.S" "kvm_guest_start.o" "kvm_guest_c.o" "kvm_leaves.o"
-        "kvm_guest.elf" "kvm_layout.bin" "kvm_embedded_guest.S" "kvm_host_all.aln" "kvm_host.mir" "kvm_host.o"
+        "kvm_leaves.elf.map" "kvm_leaves.S" "kvm_guest_caps.aln" "kvm_guest_start.o" "kvm_guest_c.o" "kvm_guest_user.aln"
+        "kvm_guest_user.mir" "kvm_guest_user.o" "kvm_guest_user.h" "kvm_guest_sup.aln" "kvm_guest_sup.mir"
+        "kvm_guest_sup.o" "kvm_guest.elf" "kvm_layout.bin" "kvm_embedded_guest.S" "kvm_host.aln" "kvm_host.mir" "kvm_host.o"
         "kvm_host.h" "kvm-density"))
 
 ;; Exact sorted inventory of the 9 Verified-MIR K4 leaves emitted for both x86-64 and AArch64.
@@ -214,12 +215,6 @@
     (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) t
       (progn (print-err (cat "FAIL: unexpected emitter output: " (at r 1) (at r 2))) nil))))
 
-;; Preserve guest ABI invariants: no host runtime, TLS, red zone or vector state is available.
-(def- guest-flags () -> (list str)
-  '("-m64" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pie" "-fno-unwind-tables"
-    "-fno-asynchronous-unwind-tables" "-fno-jump-tables" "-fcf-protection=none" "-mno-red-zone"
-    "-mgeneral-regs-only" "-Wall" "-Wextra" "-Werror"))
-
 ;; Emit verified Typed Alien-S K4 leaves and enforce the 9/9 x86-64 and 9/9 AArch64 MIR gate.
 (def- emitter ((work str) (compiler str) (verifier str) (src str)) -> bool (!fs-ro !fs !exec !io)
   (let ((combined (bytes-concat
@@ -234,15 +229,39 @@
          (run-expect work (list (cat work "/kvm_emit") "--call" "xa-k4-emit-leaves" "--args" "()") "\"ok\"")
          (mir-gate work verifier))))
 
-;; Link a freestanding guest with the generated leaves, check ELF64 PHDR W^X, and extract layout metadata.
-(def- guest ((work str) (src str) (gcc str) (ld str) (objcopy str)) -> bool (!fs-ro !exec !io)
-  (let ((flags (cons gcc (guest-flags))))
-    (and (run-ok work (append flags (list "-c" (cat src "/kvm_guest.S") "-o" "kvm_guest_start.o")))
-         (run-ok work (append flags (list "-c" (cat src "/kvm_guest.c") "-o" "kvm_guest_c.o")))
-         (run-ok work (append flags '("-c" "kvm_leaves.S" "-o" "kvm_leaves.o")))
+;; Concatenated text of the files paths, one newline after each.
+(def- read-all ((paths (list str)) (acc str)) -> str !fs-ro
+  (if (null paths) acc (read-all (cdr paths) (cat acc (read-file (car paths)) "\n"))))
+
+;; Compile the Typed Alien-S sources paths as one module name.aln with flags (target and permissions) and out (further
+;; output options), then verify its MIR and object with the same flags under --strict-unpriv.
+(def- alien-s-module ((work str) (alien str) (verifier str) (name str) (paths (list str)) (flags (list str)) (out (list str)))
+  -> bool (!fs-ro !fs !exec !io)
+  (let ((mir (cat name ".mir")) (obj (cat name ".o")))
+    (write-file (cat work "/" name ".aln") (read-all paths ""))
+    (and (run-ok work (append (list alien "--alien-s" "-O2" "--file" (cat name ".aln") "--out-obj" obj "--emit-mir" mir)
+                              (append out flags)))
+         (run-ok work (append (list verifier "--strict-unpriv" "--air-file" mir "--obj-file" obj) flags)))))
+
+;; Compile the Ring-3 domain code for the user page without any permission, and the supervisor with the capability
+;; leaves written by the emitter. Its hot code comes first and -Os keeps it on one page, since every CR3 load empties
+;; the TLB. Link both with the assembly of kvm_guest.c and kvm_guest.S, in this order: k4_link must precede the table of
+;; exception stubs. Check ELF64 PHDR W^X, and extract layout metadata.
+(def- guest ((work str) (src str) (alien str) (verifier str) (gcc str) (ld str) (objcopy str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((abi (cat src "/kvm_guest_abi.aln")))
+    (and (alien-s-module work alien verifier "kvm_guest_user" (list abi (cat src "/kvm_guest_user.aln"))
+                         '("--target" "x86-64-none") '("--section" ".k4_user" "--emit-header" "kvm_guest_user.h"))
+         (alien-s-module work alien verifier "kvm_guest_sup"
+                         (list abi (cat src "/kvm_guest_run.aln") (cat work "/kvm_guest_caps.aln")
+                               (cat src "/kvm_guest_mem.aln") (cat src "/kvm_guest_main.aln"))
+                         '("--target" "x86-64-none" "--allow-priv-isa" "--allow-static-mut")
+                         '("-Os" "--leaf-align" "16" "--section" ".k4_typed"))
+         (run-ok work (list gcc "-m64" "-Wall" "-Wextra" "-Werror" "-c" (cat src "/kvm_guest.S") "-o" "kvm_guest_start.o"))
+         (run-ok work (list gcc "-m64" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "-c" (cat src "/kvm_guest.c")
+                            "-o" "kvm_guest_c.o"))
          (run-ok work (list ld "-m" "elf_x86_64" "--build-id=none" "--orphan-handling=error" "-T"
                             (cat src "/kvm_guest.ld") "-o" "kvm_guest.elf"
-                            "kvm_guest_start.o" "kvm_guest_c.o" "kvm_leaves.o"))
+                            "kvm_guest_c.o" "kvm_guest_start.o" "kvm_guest_user.o" "kvm_guest_sup.o"))
          (verify-guest-elf (cat work "/kvm_guest.elf"))
          (run-ok work (list objcopy "-O" "binary" "--only-section=.k4_layout"
                             "--set-section-flags" ".k4_layout=alloc,load,contents"
@@ -250,15 +269,9 @@
 
 ;; Compile the Typed Alien-S VMM modules as one unit and verify its MIR and object under --strict-unpriv.
 (def- host-leaves ((work str) (src str) (alien str) (verifier str)) -> bool (!fs-ro !fs !exec !io)
-  (write-file (cat work "/kvm_host_all.aln")
-    (cat (read-file (cat src "/kvm_host_leaves.aln")) "\n" (read-file (cat src "/kvm_host_sys.aln")) "\n"
-         (read-file (cat src "/kvm_host_main.aln"))))
-  (let ((flags '("--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut")))
-    (and (run-ok work (append (list alien "--alien-s" "-O2" "--file" "kvm_host_all.aln" "--out-obj" "kvm_host.o"
-                                    "--emit-mir" "kvm_host.mir" "--emit-header" "kvm_host.h")
-                              flags))
-         (run-ok work (append (list verifier "--strict-unpriv" "--air-file" "kvm_host.mir" "--obj-file" "kvm_host.o")
-                              flags)))))
+  (alien-s-module work alien verifier "kvm_host"
+                  (list (cat src "/kvm_host_leaves.aln") (cat src "/kvm_host_sys.aln") (cat src "/kvm_host_main.aln"))
+                  '("--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut") '("--emit-header" "kvm_host.h")))
 
 ;; Bundle the validated guest ELF64 and linker layout metadata in host .rodata with zero extra runtime files.
 (def- host ((work str) (src str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
@@ -288,8 +301,8 @@
        (print-err "[SKIP] KVM build: gcc, ld, objcopy, alien-compiler or alien not found") 2)
       ((not (and verifier (sh/exec-p verifier)))
        (print-err "FAIL: MIR gate: K4 KVM build requires executable ./build/alien-ir-verify") 1)
-      ((and (emitter work compiler verifier src) (guest work src gcc ld objcopy) (host-leaves work src alien verifier)
-            (host work src gcc))
+      ((and (emitter work compiler verifier src) (guest work src alien verifier gcc ld objcopy)
+            (host-leaves work src alien verifier) (host work src gcc))
        0)
       (t (rm-stale work (k4-outputs) t) 1))))
 

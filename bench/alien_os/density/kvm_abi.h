@@ -12,6 +12,7 @@
 #define K4_DOMAIN_ROOTS 0x6000
 #define K4_PT0        0x8000 /* 4 KiB supervisor PT for PDE 0: unmaps NULL page 0 and enforces W^X */
 #define K4_ENTRY      0x10000
+#define K4_LINK       0x10800 /* image address table, fixed by kvm_guest.ld */
 #define K4_USER_CODE_PAGE 0x11000 /* fixed by kvm_guest.ld */
 #define K4_SAMPLES    0x200000
 #define K4_RESPONSES  0x280000

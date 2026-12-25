@@ -1,0 +1,41 @@
+;;; Records of the K4 guest, shared by its supervisor (kvm_guest_{run,mem,main}.aln) and its Ring-3 domain code
+;;; (kvm_guest_user.aln). kvm_build.aln prepends this file to both freestanding modules, and
+;;; tests/os/run_os_density_test.aln pins K4Shared and the constants below to kvm_abi.h where the guest uses them.
+;;;
+;;;   RAM 0x2000000, SHARED 0x1000, PML4 0x2000, PDPT 0x3000, GDT 0x5000, DOMAIN_ROOTS 0x6000 (0x2000 bytes),
+;;;   LINK 0x10800, USER_CODE_PAGE 0x11000, SAMPLES 0x200000 and RESPONSES 0x280000 (0x62000 bytes each),
+;;;   IRQ_TOP 0x3e0000, FIRST_FREE 0x410000, port 0xe9.
+;;;   Modes: 0 probe, 1 density_1000, 2 rpc_pipeline, 3 fault_storm_100, 4 witness, 5 io_test.
+;;;   Status bytes: 1 READY, 2 DONE, 3 FAIL, 4 WARM_DONE, 5 MAP_RANGES.
+;;;   Domains (message src and dst): 0 supervisor, 1 client, 2 router, 3 worker, 4 kv.
+;;;   Messages: 1 ready, 2 ping, 3 fault, 4 protection, 5 request, 6 work, 7 store, 8 response, 9 dirty-flag #UD,
+;;;   10 dirty-flag SYSCALL, 11 dirty-flag #PF, 12 UMIP. The user page answers 1, 2 and 5..8; the rest are probes.
+
+;; struct k4_shared: the host's request and the guest's report.
+(struct-layout K4Shared
+  (mode u64) (error u64) (detail u64) (allocated_kib u64) (elapsed_cycles u64) (checksum u64)
+  (recovered u64) (healthy u64) (cr3_loads u64) (map_count u64)
+  (gpa0 u64) (size0 u64) (gpa1 u64) (size1 u64) (gpa2 u64) (size2 u64) (gpa3 u64) (size3 u64)
+  (io_case u64) (idt_vectors u64) (dirty_traps u64) (flag_leaks u64) (cr4_features u64) (umip_gp u64) (umip_vec u64))
+
+;; k4_link of kvm_guest.c: image bounds, trap entry points, descriptor tables, trap telemetry, and the user addresses at
+;; which each kind of domain activation must stop.
+(struct-layout K4Link
+  (bss_start u64) (bss_end u64) (user_page u64) (syscall u64) (unexpected u64) (vectors u64) (idt u64) (tss u64)
+  (trap u64) (rip_leave u64) (rip_flag_syscall u64) (rip_ud2 u64) (rip_df_ud2 u64) (rip_load u64) (rip_flag_load u64)
+  (rip_sgdt u64))
+
+;; Trap telemetry written by the entry stubs: Ring-3 RFLAGS, first CPL0 RFLAGS, and the hardware error code.
+(struct-layout K4Trap (saved_rflags u64) (entry_rflags u64) (pf_error u64))
+
+(struct-layout K4Msg (op u64) (src u64) (dst u64) (seq u64) (cap u64) (key u64) (value u64))
+
+;; Private state page of a domain: identity, what its last activation observed, and its message. 256 u32 values of the
+;; KV domain follow at 104 (kv), and the router's K4Auth at 1128. The poison word of the fault probe is at 3072.
+(struct-layout K4User
+  (id u64) (epoch u64) (turns u64) (observed_id u64) (observed_epoch u64) (ok u64)
+  (op u64) (src u64) (dst u64) (seq u64) (cap u64) (key u64) (value u64) (kv u32))
+
+;; Router snapshot of its object's epoch and of capability slot 17. The copy of slot 18 lies 32 bytes further on.
+(struct-layout K4Auth
+  (epoch u64) (object u64) (cap_epoch u64) (rights u32) (slot_epoch u32) (kind u16) (flags u16) (pad u32))

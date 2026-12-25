@@ -155,6 +155,213 @@
             "K4 Typed Alien-S host (--strict-unpriv MIR + object, 0 undefined symbols, C boundary <= 65 lines)"
             (cat "kvm_host.c " (str loc) " lines, max column " (str col) ", undefined [" (s/trim (at nm 1)) "], " out))))
 
+;; Run the verifier on module name.mir and name.o in work with flags, returning #(exit-code output).
+(def- verify-module ((work str) (name str) (flags (list str))) -> (vec any) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil
+             (append (list "./build/alien-ir-verify" "--strict-unpriv" "--target" "x86-64-none" "--air-file"
+                           (cat work "/" name ".mir") "--obj-file" (cat work "/" name ".o"))
+                     flags) nil)))
+    (vec (at r 0) (s/trim (cat (at r 1) (at r 2))))))
+
+;; Number of symbols in nm lines that the object defines, absolute constants aside, and that names lists. -1 if it
+;; defines any other, such as a C function.
+(def- defined-in ((lines (list str)) (names (list str)) (n i64)) -> i64
+  (if (null lines) n
+    (let ((w (s/split-ws (car lines))))
+      (cond
+        ((or (not (fx= (length w) 3)) (equal (nth 1 w) "a")) (defined-in (cdr lines) names n))
+        ((member (nth 2 w) names) (defined-in (cdr lines) names (fx+ n 1)))
+        (t -1)))))
+
+;; Return "" when compiler cc accepts kvm_guest.c with -Wall -Wextra -Werror and its object defines exactly the 12
+;; assembly symbols below, or the problem.
+(def- guest-asm-errs ((work str) (cc str)) -> str (!fs-ro !exec)
+  (let* ((obj (cat work "/guest-asm-check.o"))
+         (b (sh/exec-timeout 30 nil (list cc "-m64" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "-c"
+                                          "bench/alien_os/density/kvm_guest.c" "-o" obj) nil)))
+    (if (not (fx= (at b 0) 0)) (cat cc ": " (s/trim (at b 2)))
+      (let* ((nm (sh/exec-timeout 30 nil (list "nm" "--defined-only" obj) nil))
+             (n (defined-in (s/split-lines (at nm 1))
+                  '("k4_user_start" "k4_user_after_syscall" "k4_user_after_flag_syscall" "k4_user_ud2" "k4_user_df_ud2"
+                    "k4_user_load" "k4_user_flag_load" "k4_user_sgdt" "k4_run" "k4_boot" "k4_die" "k4_link") 0)))
+        (if (and (fx= (at nm 0) 0) (fx= n 12)) "" (cat cc ": unexpected symbols (" (str n) "/12)"))))))
+
+;; Verify the Typed Alien-S guest objects again with the least permissions that they need (none in Ring 3), and that no
+;; undefined symbol remains in the guest. Only kvm_guest.S and kvm_guest.c are not Alien-S: their size is capped, and
+;; kvm_guest.c must contain only assembly, for GCC and for Clang where it is installed.
+(def- check-guest-modules ((work str)) -> sym (!fs-ro !exec !io)
+  (let* ((user (verify-module work "kvm_guest_user" nil))
+         (sup (verify-module work "kvm_guest_sup" (list "--allow-priv-isa" "--allow-static-mut")))
+         (no-priv (verify-module work "kvm_guest_sup" (list "--allow-static-mut")))
+         (no-static (verify-module work "kvm_guest_sup" (list "--allow-priv-isa")))
+         (nm (sh/exec-timeout 30 nil
+               (list "nm" "-u" (cat work "/kvm_guest_user.o") (cat work "/kvm_guest_sup.o") (cat work "/kvm_guest.elf")) nil))
+         (und (string-find (at nm 1) " U " 0))
+         (asm (s/split-lines (s/trim (read-file "bench/alien_os/density/kvm_guest.S"))))
+         (loc (length asm)) (c (s/split-lines (s/trim (read-file "bench/alien_os/density/kvm_guest.c"))))
+         (c-loc (length c)) (col (max-col c 0)) (clang (sh/which "clang"))
+         (why (cat (guest-asm-errs work "gcc") (if clang (guest-asm-errs work clang) ""))))
+    (report (and (fx= (at user 0) 0) (s/starts-with (at user 1) "IR-VERIFY PASS (") (fx= (ifield (at user 1) "mir_fns") 5)
+                 (fx= (at sup 0) 0) (s/starts-with (at sup 1) "IR-VERIFY PASS (") (fx>= (ifield (at sup 1) "mir_fns") 60)
+                 (not (fx= (at no-priv 0) 0)) (not (fx= (at no-static 0) 0)) (fx= (at nm 0) 0) (fx< und 0)
+                 (equal why "") (fx<= loc 182) (fx<= c-loc 120) (fx<= col 120))
+            "K4 Typed Alien-S guest (--strict-unpriv MIR + objects, minimal permissions, 0 undefined symbols, assembly-only C file)"
+            (cat "user " (at user 1) "; supervisor " (at sup 1) "; kvm_guest.S " (str loc) " lines; kvm_guest.c " (str c-loc)
+                 " lines, max column " (str col) ", gcc" (if clang " and clang: " " only (no clang): ")
+                 (if (equal why "") "ok" why)))))
+
+;; Decimal value of symbol name in `nm -t d` output, or -1.
+(def- nm-value ((lines (list str)) (name str)) -> i64
+  (if (null lines) -1
+    (let ((w (s/split-ws (car lines))))
+      (if (and (fx= (length w) 3) (equal (nth 2 w) name)) (or (s/parse-uint (car w)) -1) (nm-value (cdr lines) name)))))
+
+;; Return "" when the u64 words of raw from off are the addresses of names plus delta, or the first name that differs.
+(def- table-errs ((raw str) (off i64) (syms (list str)) (names (list str)) (delta i64)) -> str
+  (if (null names) ""
+    (let ((v (nm-value syms (car names))))
+      (if (and (fx>= v 0) (= (u64-le raw off) (fx+ v delta))) (table-errs raw (fx+ off 8) syms (cdr names) delta)
+        (car names)))))
+
+;; Number of exception stubs from vector i on that are distinct, outside the user page 0x11, and start with cld; clac,
+;; given the file offset vecs of their address table and the difference base between addresses and file offsets.
+(def- stubs-ok ((raw str) (vecs i64) (base i64) (i i64) (prev i64) (n i64)) -> i64
+  (if (fx= i 32) n
+    (let* ((a (u32-le raw (fx+ vecs (fx* i 8)))) (o (fx- a base)))
+      (stubs-ok raw vecs base (fx+ i 1) a
+                (if (and (fx> a prev) (not (fx= (fxshr a 12) 17)) (equal (sub raw o (fx+ o 4)) (s/hex-to-bytes "fc0f01ca"))) (fx+ n 1) n)))))
+
+;; Check the linked guest: the K4Link table at its fixed address in the field order of kvm_guest_abi.aln, 32 distinct
+;; stubs that start with cld; clac, and Ring-3 code that begins and ends inside the user page.
+(def- check-guest-image ((work str)) -> sym (!fs-ro !exec !io)
+  (let* ((elf (cat work "/kvm_guest.elf")) (raw (read-file elf))
+         (nm (sh/exec-timeout 30 nil (list "nm" "-t" "d" elf) nil)) (syms (s/split-lines (at nm 1)))
+         (p0 (find-phdr raw (u32-le raw 32) 0 (u16-le raw 56) 1 0))
+         (base (fx- (u32-le raw (fx+ p0 16)) (u32-le raw (fx+ p0 8)))) (link (fx- 67584 base))
+         (why (table-errs raw link syms
+                '("k4_bss_start" "k4_bss_end" "k4_user_page" "k4_user_syscall" "k4_unexpected_trap" "k4_exception_vectors"
+                  "k4_idt" "k4_tss" "k4_trap_saved_rflags") 0))
+         (rips (table-errs raw (fx+ link 72) syms
+                 '("k4_user_after_syscall" "k4_user_after_flag_syscall" "k4_user_ud2" "k4_user_df_ud2" "k4_user_load"
+                   "k4_user_flag_load" "k4_user_sgdt") (fx- 549755813888 69632)))
+         (stubs (stubs-ok raw (fx- (nm-value syms "k4_exception_vectors") base) base 0 0 0))
+         (main (nm-value syms "k4_user_main")))
+    (report (and (equal why "") (equal rips "") (fx= stubs 32) (fx= (nm-value syms "k4_link") 67584)
+                 (fx= (nm-value syms "k4_user_start") 69632) (fx> main 69632) (fx< main 73728)
+                 (fx<= (nm-value syms "k4_user_end") 73728))
+            "K4 guest image (K4Link table, 32 cld; clac stubs, Ring-3 page)"
+            (cat "table " (if (equal why "") "ok" why) ", user addresses " (if (equal rips "") "ok" rips) ", stubs "
+                 (str stubs) "/32"))))
+
+;; kvm_abi.h values in the Typed Alien-S guest, marked like host-marked.
+(def- guest-marked () -> (list str)
+  '("RAM {K4_RAM=0x2000000}, SHARED {K4_SHARED=0x1000}, PML4 {K4_PML4=0x2000}, PDPT {K4_PDPT=0x3000}, GDT {K4_GDT=0x5000}, "
+    "DOMAIN_ROOTS {K4_DOMAIN_ROOTS=0x6000} ({K4_DOMAIN_ROOTS_BYTES=0x2000} bytes)," "LINK {K4_LINK=0x10800}, "
+    "USER_CODE_PAGE {K4_USER_CODE_PAGE=0x11000}, " "SAMPLES {K4_SAMPLES=0x200000} and "
+    "RESPONSES {K4_RESPONSES=0x280000} ({K4_RPC_BUF_BYTES=0x62000} bytes each)," "IRQ_TOP {K4_IRQ_TOP=0x3e0000},"
+    "FIRST_FREE {K4_FIRST_FREE=0x410000}, port {K4_PORT=0xe9}."
+    "Modes: {K4_PROBE=0} probe, {K4_DENSITY=1} density_1000, {K4_RPC=2} rpc_pipeline, {K4_STORM=3} fault_storm_100, "
+    "{K4_WITNESS=4} witness," "{K4_IO_TEST=5} io_test."
+    "Status bytes: {K4_READY=1} READY, {K4_DONE=2} DONE, {K4_FAIL=3} FAIL, {K4_WARM_DONE=4} WARM_DONE, "
+    "{K4_MAP_RANGES=5} MAP_RANGES."
+    "(static-buf k4_domains {K4_NDOMAIN * 64=64000} " "(static-buf k4_objects {K4_NDOMAIN * 16=16000})"
+    "(static-buf k4_caps {K4_NDOMAIN * 32=32000} " "(static-buf k4_scrub {K4_DOMAIN_PAGES * 8=48} "
+    "(static-buf k4_retired {K4_NFAULT * 64=6400})" "(static-buf k4_stale {K4_NFAULT * 32=3200})"
+    "(static-buf k4_seen {(K4_NDOMAIN * K4_DOMAIN_PAGES + 63) / 64 * 8=752})"
+    "(array u8 8) (0 0 {K4_FIRST_FREE >> 16=65} 0 0 0 0 0))"
+    "(field-put! K4Shared error ram {K4_SHARED=0x1000} error)" "(x64-out8! {K4_PORT=0xe9} {K4_FAIL=3})"
+    "(x64-out8! {K4_PORT=0xe9} {K4_MAP_RANGES=5})" "(x64-out8! {K4_PORT=0xe9} {K4_DONE=2})"
+    "(x64-out8! {K4_PORT=0xe9} {K4_READY=1})" "(x64-out8! {K4_PORT=0xe9} {K4_WARM_DONE=4})"
+    "(u>= page {K4_RAM=0x2000000})" "(u> size (- {K4_RAM=0x2000000} base))" "(call-leaf k4_alloc_page k4_next_page {K4_RAM=0x2000000})"
+    "(if (< page {K4_FIRST_FREE=0x410000})" "(if (u>= n {K4_MAX_MAP_RANGES=4})" "(call-leaf k4_pte ram root 0 {K4_PDPT=0x3000} 3)"
+    "(field-get K4Link tss ram {K4_LINK=0x10800})" "(put-u64! k4_tss 4 {K4_IRQ_TOP=0x3e0000})"
+    "(put-u64! ram {K4_GDT + 40=0x5028} " "(put-u64! ram {K4_GDT + 48=0x5030} "
+    "(x64-wrmsr! {K4_MSR_STAR=0xc0000081} {K4_STAR_VALUE=0x0010000800000000})" "(x64-wrmsr! {K4_MSR_LSTAR=0xc0000082} entry)"
+    "(x64-wrmsr! {K4_MSR_CSTAR=0xc0000083} 0)" "(x64-wrmsr! {K4_MSR_FMASK=0xc0000084} {K4_FMASK_VALUE=0x57700})"
+    "(x64-wrmsr! {K4_MSR_SYSENTER_CS=0x174} 0)" "(x64-wrmsr! {K4_MSR_SYSENTER_ESP=0x175} 0)"
+    "(x64-wrmsr! {K4_MSR_SYSENTER_EIP=0x176} 0)" "(bit-or want {K4_CR4_SMEP=0x100000})) (set! feats (bit-or feats {K4_FEAT_SMEP=1}))"
+    "(bit-or want {K4_CR4_SMAP=0x200000})) (set! feats (bit-or feats {K4_FEAT_SMAP=2}))"
+    "(bit-or want {K4_CR4_UMIP=0x800})) (set! feats (bit-or feats {K4_FEAT_UMIP=4}))"
+    "(field-get K4Shared cr4_features ram 0x1000) {K4_FEAT_UMIP=4})" "(!= (x64-rdcr2) {K4_GDT=0x5000})" "(!= cr3 {K4_PML4=0x2000})"
+    "(while (< i {K4_NDOMAIN=1000}) (put-u64! ram (+ {K4_DOMAIN_ROOTS=0x6000} (* i 8))" "(while (< d {K4_NDOMAIN * 64=64000})"
+    "(shr (- (load-u64 k4_next_page 0) {K4_FIRST_FREE=0x410000}) 10)" "(if (< i {K4_NFAULT - 1=99}) (return (call-leaf k4_fault "
+    "(if (< i {K4_NFAULT - 1=99}) (return (call-leaf k4_healthy " "(id i64 (+ i {K4_NDOMAIN + 1=1001}))"
+    "(+ (+ {K4_NFAULT=100} (* index {(K4_NDOMAIN - K4_NFAULT) / K4_NFAULT=9})) step)" "(if (< step {(K4_NDOMAIN - K4_NFAULT) / K4_NFAULT - 1=8})"
+    "(while (< n {K4_NRPC * 8=400000}) (put-u64! ram (+ {K4_SAMPLES=0x200000} n) 0) (put-u64! ram (+ {K4_RESPONSES=0x280000} n) 0)"
+    "(if (>= i {K4_NRPC=50000})" "(while (<= i {K4_NRPC=50000})" "(u<= seq {K4_NRPC=50000})"
+    "(call-leaf k4_map_push ram {K4_DOMAIN_ROOTS=0x6000} {K4_DOMAIN_ROOTS_BYTES=0x2000})"
+    "(call-leaf k4_map_push ram {K4_SAMPLES=0x200000} {K4_RPC_BUF_BYTES=0x62000})"
+    "(call-leaf k4_map_push ram {K4_RESPONSES=0x280000} {K4_RPC_BUF_BYTES=0x62000})"
+    "(call-leaf k4_map_push ram {K4_IRQ_TOP - K4_PAGE=0x3df000} {K4_PAGE=0x1000})"
+    "(call-leaf k4_check_zero_range ram {K4_FIRST_FREE=0x410000} {(K4_DOMAIN_PAGES + 2) * K4_PAGE=0x8000})"
+    "(u< bss {K4_USER_CODE_PAGE + K4_PAGE=0x12000})" "(u> end {K4_SAMPLES=0x200000})" "(if (= mode {K4_IO_TEST=5})"
+    "(if (or (= mode {K4_PROBE=0}) (= mode {K4_WITNESS=4}))" "(if (= mode {K4_STORM=3})" "(if (= mode {K4_DENSITY=1})"
+    "(call-leaf k4_launch ram (if (= mode {K4_RPC=2}) {K4_RPC_DOMAINS=4} {K4_NDOMAIN=1000}))"))
+
+;; C side of the guest test: a C model of the Ring-3 domain code with the records of its pages, compared with
+;; k4_user_main on whole pages over random messages near the legal ones.
+(def- guest-unit-c () -> str
+  (cat "#include <stdio.h>\n#include <string.h>\n#include \"kvm_abi.h\"\n#include \"kvm_guest_user.h\"\n"
+       "struct msg { uint64_t op, src, dst, seq, cap, key, value; };\n"
+       "struct slot { uint64_t object, epoch; uint32_t rights, slot_epoch; uint16_t kind, flags; };\n"
+       "struct user { uint64_t id, epoch, turns, observed_id, observed_epoch, ok; struct msg m; uint32_t kv[256];\n"
+       "  uint64_t auth_epoch; struct slot auth[2]; };\n"
+       "#define AT(t, f, m) _Static_assert(offsetof(struct t, f) == (m), #f);\n"
+       "AT(user, observed_epoch, k4user_OFF_observed_epoch) AT(user, ok, k4user_OFF_ok) AT(user, m, k4user_OFF_op)\n"
+       "AT(user, m.value, k4user_OFF_value) AT(user, m.value, 96) AT(user, kv, 104) AT(user, kv, k4user_OFF_kv)\n"
+       "AT(user, auth_epoch, 1128 + k4auth_OFF_epoch) AT(user, auth[0], 1128 + k4auth_OFF_object)\n"
+       "AT(user, auth[0].epoch, 1128 + k4auth_OFF_cap_epoch) AT(user, auth[0].rights, 1128 + k4auth_OFF_rights)\n"
+       "AT(user, auth[0].flags, 1128 + k4auth_OFF_flags) AT(user, auth[1], 1160 + k4auth_OFF_object)\n"
+       "AT(msg, value, k4msg_OFF_value) _Static_assert(sizeof(struct msg) == k4msg_SIZEOF && k4msg_SIZEOF == 56, \"msg\");\n"
+       "_Static_assert(sizeof(struct user) <= 3072 && k4link_SIZEOF == 128 && k4trap_SIZEOF == 24, \"records\");\n"
+       "enum { READY = 1, PING, FAULT, PROTECTION, REQUEST, WORK, STORE, RESPONSE, DF_TRAP, FLAG_SYSCALL, FLAG_PF, UMIP };\n"
+       "static int model(struct user *s, uint64_t *stack) {\n  struct msg *m = &s->m; const uint64_t id = s->id;\n"
+       "  if (stack[504] != s->turns) return 0;\n"
+       "  ++stack[504]; s->observed_id = id; s->observed_epoch = s->epoch; ++s->turns;\n  if (m->dst != id) return 0;\n"
+       "  if ((m->op == READY || m->op == PING) && m->src == 0) {\n"
+       "    m->src = id; m->dst = 0; m->value ^= id << 16 | s->epoch; s->ok = 1;\n"
+       "  } else if (m->seq && m->seq <= K4_NRPC && m->key == ((m->seq - 1) & 255)) {\n"
+       "    if (id == 1 && m->op == REQUEST && m->src == 0 && m->value == m->seq) { m->src = 1; m->dst = 2; s->ok = 1; }\n"
+       "    else if (id == 2 && m->op == REQUEST && m->src == 1 && m->value == m->seq) {\n"
+       "      const struct slot *c = &s->auth[m->cap == 18];\n"
+       "      const int live = (m->cap == 17 || m->cap == 18) && c->flags && c->object == 1 && c->epoch == s->auth_epoch &&\n"
+       "                       (c->rights & 1);\n"
+       "      m->src = 2; m->op = live ? WORK : RESPONSE; m->dst = live ? 3 : 1; m->value = live ? m->value : ~0ull; s->ok = 1;\n"
+       "    } else if (id == 3 && m->op == WORK && m->src == 2 && m->cap == 17 && m->value == m->seq) {\n"
+       "      uint32_t x = (uint32_t)m->value; for (int i = 0; i < 8; ++i) x = (33 * x + 17) & 0xfffff;\n"
+       "      m->value = x; m->op = STORE; m->src = 3; m->dst = 4; s->ok = 1;\n"
+       "    } else if (id == 4 && m->op == STORE && m->src == 3 && m->cap == 17 && m->value <= 0xfffff) {\n"
+       "      const uint32_t x = (uint32_t)m->value, old = s->kv[m->key]; s->kv[m->key] = x;\n"
+       "      m->value = x + ((uint64_t)old << 20); m->op = RESPONSE; m->src = 4; m->dst = 1; s->ok = 1;\n"
+       "    } else if (id == 1 && m->op == RESPONSE && ((m->src == 4 && m->cap == 17 && m->value < 1ull << 40) ||\n"
+       "                                                (m->src == 2 && m->cap != 17 && m->value == ~0ull))) s->ok = 1;\n"
+       "  } else if (m->src == 0) {\n"
+       "    if (m->op == FAULT) { ((uint64_t *)s)[384] = id; stack[8] = id; }\n    if (m->op == FLAG_SYSCALL) s->ok = 1;\n"
+       "    if (m->op == FAULT || m->op == PROTECTION || (m->op >= DF_TRAP && m->op <= UMIP)) return (int)m->op;\n  }\n"
+       "  return 0; }\n"
+       "static uint64_t x = 88172645463325252ull;\n"
+       "static uint64_t rnd(uint64_t n) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return (x >> 20) % n; }\n"
+       "int main(void) {\n  static _Alignas(16) uint64_t a[1024], b[1024]; struct user *s = (void *)a; int hits[13] = {0}, handled = 0;\n"
+       "  static const uint8_t next[9][3] = {{1, 0, 1}, {1, 0, 1}, {2, 0, 2}, {5, 0, 1}, {5, 1, 2}, {6, 2, 3}, {7, 3, 4}, {8, 4, 1}, {8, 2, 1}};\n"
+       "  for (int i = 0; i < 400000; ++i) {\n"
+       "    if (i % 1000 == 0) for (int k = 0; k < 1024; ++k) a[k] = rnd(3) ? 0 : x;\n"
+       "    const uint8_t *n = next[rnd(9)]; const uint64_t seq = rnd(8) ? 1 + rnd(K4_NRPC + 2) : 0;\n"
+       "    s->id = rnd(16) ? n[2] : rnd(6); s->epoch = 1 + rnd(2); s->ok = s->observed_id = s->observed_epoch = 0;\n"
+       "    a[1016] = s->turns + (rnd(50) == 0);\n"
+       "    s->m = (struct msg){n[0], n[1], n[2], seq, 16 + rnd(3), (seq - 1) & 255, seq};\n"
+       "    if (n[0] >= STORE) s->m.value = rnd(3) ? rnd(1ull << 21) : rnd(2) ? ~0ull : (1ull << 40) - rnd(2);\n"
+       "    if (seq == 0 && rnd(2)) s->m.op = 1 + rnd(13), s->m.src = 0;\n"
+       "    if (rnd(6) == 0) ((uint64_t *)&s->m)[rnd(7)] = rnd(20);\n"
+       "    s->auth_epoch = 1 + rnd(2);\n"
+       "    for (int k = 0; k < 2; ++k) s->auth[k] = (struct slot){rnd(5) ? 1 : rnd(3), 1 + rnd(2), (uint32_t)rnd(4), 1, 1, rnd(5) != 0};\n"
+       "    memcpy(b, a, sizeof a); const int want = model((struct user *)b, b + 512);\n"
+       "    const int got = (int)k4_user_main((uint8_t *)a, 4096, (uint8_t *)(a + 512), 4096);\n"
+       "    if (got != want || memcmp(a, b, sizeof a)) { printf(\"case %d: got %d want %d\\n\", i, got, want); return 1; }\n"
+       "    ++hits[got]; handled += s->ok == 1; }\n"
+       "  for (int k = 0; k < 13; ++k) if ((hits[k] == 0) != (k == 1 || k == 2 || (k >= 5 && k <= 8))) { printf(\"probe %d\\n\", k); return 1; }\n"
+       "  if (handled < 100000) { printf(\"only %d handled\\n\", handled); return 1; }\n"
+       "  puts(\"K4-GUEST-UNIT PASS\"); return 0;\n}\n"))
+
 ;; Kernel and K4 ABI values that kvm_host_*.aln spells as literals: (C expression . literal).
 (def- host-literals () -> (list pair)
   '(("KVM_GET_API_VERSION" . "0xae00") ("KVM_CREATE_VM" . "0xae01") ("KVM_CHECK_EXTENSION" . "0xae03")
@@ -393,24 +600,32 @@
        "#define KVM_PRE_FAULT_MEMORY _IOWR(KVMIO, 0xd5, struct kvm_pre_fault_memory)\n#endif\n"
        "#ifndef MADV_POPULATE_WRITE\n#define MADV_POPULATE_WRITE 23\n#endif\n"))
 
-;; Compile C test c with kvm_host.o into work/exe, run it with args, and require exactly the output want.
-(def- run-host-c ((work str) (name str) (exe str) (c str) (args (list str)) (want str)) -> sym (!fs-ro !exec !io)
+;; Compile C test c with object obj of work into work/exe, run it with args, and require exactly the output want.
+(def- run-c-test ((work str) (name str) (exe str) (obj str) (c str) (args (list str)) (want str)) -> sym (!fs-ro !exec !io)
   (let* ((bin (cat work "/" exe))
          (b (sh/exec-timeout 60 nil
               (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os/density" (cat "-I" work)
-                    "-x" "c" "-" "-x" "none" (cat work "/kvm_host.o") "-o" bin) c)))
+                    "-x" "c" "-" "-x" "none" (cat work "/" obj) "-o" bin) c)))
     (if (not (fx= (at b 0) 0)) (report nil name (cat "build failed: " (at b 2)))
       (let ((r (sh/exec-timeout 60 nil (cons bin args) nil)))
         (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) name (s/trim (cat (at r 1) (at r 2))))))))
 
 ;; Pin constants and layouts to the kernel headers and kvm_abi.h, and compare the exported leaves with their C models.
 (def- check-host-unit ((work str)) -> sym (!fs-ro !exec !io)
-  (let* ((src (read-file (cat work "/kvm_host_all.aln"))) (flat (string-join (s/split-ws src) " ")))
-    (run-host-c work "K4 host leaves vs UAPI and kvm_abi.h pins, kvm_policy.h, strerror" "host-unit"
+  (let* ((src (read-file (cat work "/kvm_host.aln"))) (flat (string-join (s/split-ws src) " ")))
+    (run-c-test work "K4 host leaves vs UAPI and kvm_abi.h pins, kvm_policy.h, strerror" "host-unit" "kvm_host.o"
                 (cat (host-c-prelude) (pin-asserts (host-literals) src " " "" "")
                      (pin-asserts (host-syscalls) src "(linux-syscall " "SYS_" "") (marked-asserts (host-marked) flat "")
                      (layout-asserts (host-layouts) "") (host-unit-c))
                 nil "K4-HOST-UNIT PASS")))
+
+;; Pin the guest's constants and shared record to kvm_abi.h, and compare the Ring-3 domain code with its C model.
+(def- check-guest-unit ((work str)) -> sym (!fs-ro !exec !io)
+  (let ((flat (string-join (s/split-ws (cat (read-file (cat work "/kvm_guest_sup.aln")) (read-file (cat work "/kvm_guest_user.aln")))) " ")))
+    (run-c-test work "K4 guest vs kvm_abi.h pins, and Ring-3 domain code vs its C model (400,000 messages)" "guest-unit"
+                "kvm_guest_user.o"
+                (cat (guest-unit-c) (marked-asserts (guest-marked) flat "") (layout-asserts (list (car (host-layouts))) ""))
+                nil "K4-GUEST-UNIT PASS")))
 
 ;; C test that runs the exported entry points in child processes under a seccomp filter. Every ioctl traps into a scripted
 ;; KVM (no /dev/kvm needed) whose KVM_RUN returns a prepared exit record, one system call can be denied with EPERM, and
@@ -491,8 +706,8 @@
 
 ;; Check the watchdog's clock errors, descriptor cleanup and the dispatch of port exits, io_count > 1 included.
 (def- check-host-exits ((work str)) -> sym (!fs-ro !exec !io)
-  (run-host-c work "K4 host exits under a scripted KVM (watchdog clock errors, descriptor cleanup, io_count > 1)" "host-exit"
-              (cat (host-c-prelude) (host-exit-c)) (list (cat work "/kvm_guest.elf")) "K4-HOST-EXIT PASS"))
+  (run-c-test work "K4 host exits under a scripted KVM (watchdog clock errors, descriptor cleanup, io_count > 1)" "host-exit"
+              "kvm_host.o" (cat (host-c-prelude) (host-exit-c)) (list (cat work "/kvm_guest.elf")) "K4-HOST-EXIT PASS"))
 
 ;; Emit, compile, and run the Typed Alien-S C ABI negative security test against the emitted K4 leaves.
 (def- check-leaves-c-abi ((work str)) -> sym (!fs-ro !exec !io)
@@ -736,32 +951,40 @@
               "live KVM --kernel kvm_guest.elf validated ELF64 boot parity"
               (if (and (fx= (at rk 0) 0) (equal kline wline)) kline (cat "rc=" (str (at rk 0)) " " (s/trim (at rk 2))))))))
 
-;; Boot kvm_guest.elf with its first instructions replaced: machine code, expected exit code and start of stderr.
-(def- bad-guest-cases () -> (list (vec any))
-  (list (vec (cat (bytes-byte 235) (bytes-byte 254)) 124 "kvm_host: guest run timed out\n")
-        (vec (cat (bytes-byte 176) (bytes-byte 7) (bytes-byte 230) (bytes-byte 233)) 1
+;; Changed guests, booted live: file offset and bytes of the change, expected exit code and start of stderr. The first
+;; four replace the entry point, then come a bounds trap (ud2) in the supervisor and an IA32_FMASK that keeps DF.
+(def- bad-guest-cases ((entry i64) (launch i64) (fmask i64)) -> (list (vec any))
+  (list (vec entry (s/hex-to-bytes "ebfe") 124 "kvm_host: guest run timed out\n")
+        (vec entry (s/hex-to-bytes "b007e6e9") 1
              "kvm_host: unexpected guest status 7 (expected 1) (KVM exit=2, guest error=0, detail=0, rip=0x1")
-        (vec (cat (bytes-byte 176) (bytes-byte 3) (bytes-byte 230) (bytes-byte 233)) 1
-             "kvm_host: guest reported failure (KVM exit=2, ")
-        (vec (cat (bytes-byte 15) (bytes-byte 11)) 1 "kvm_host: expected guest status I/O (KVM exit=8, ")))
+        (vec entry (s/hex-to-bytes "b003e6e9") 1 "kvm_host: guest reported failure (KVM exit=2, ")
+        (vec entry (s/hex-to-bytes "0f0b") 1 "kvm_host: expected guest status I/O (KVM exit=8, ")
+        (vec launch (s/hex-to-bytes "0f0b") 1 "kvm_host: guest reported failure (KVM exit=2, guest error=255, detail=0, ")
+        (vec fmask (s/hex-to-bytes "00730500") 1 "kvm_host: IA32_FMASK mismatch at READY/PROBE")))
 
 ;; Return "" when every bad guest is stopped as expected, or the first unexpected outcome.
-(def- run-bad-guests ((work str) (raw str) (off i64) (cases (list (vec any)))) -> str (!fs-ro !fs !exec)
+(def- run-bad-guests ((work str) (raw str) (cases (list (vec any)))) -> str (!fs-ro !fs !exec)
   (if (null cases) ""
     (let* ((c (car cases)) (path (cat work "/bad-guest.elf"))
-           (_ (write-file path (patch-bytes raw off (at c 0))))
+           (_ (write-file path (patch-bytes raw (at c 0) (at c 1))))
            (r (sh/exec-timeout 20 nil (list (cat work "/kvm-density") "--timeout" "1" "--kernel" path "density_1000")
                               nil)))
-      (if (and (fx= (at r 0) (at c 1)) (equal (at r 1) "") (s/starts-with (at r 2) (at c 2)))
-        (run-bad-guests work raw off (cdr cases))
-        (cat "want \"" (at c 2) "\": rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
+      (if (and (fx= (at r 0) (at c 2)) (equal (at r 1) "") (s/starts-with (at r 2) (at c 3)))
+        (run-bad-guests work raw (cdr cases))
+        (cat "want \"" (at c 3) "\": rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
 
-;; Verify that the watchdog stops a hung guest with exit code 124, and that bad status bytes and crashes fail the run.
+;; Verify that the watchdog stops a hung guest with exit code 124, and that bad status bytes, crashes, bounds traps and a
+;; weakened SYSCALL mask fail the run.
 (def- check-live-bad-guests ((work str)) -> sym (!fs-ro !fs !exec !io)
-  (let* ((raw (read-file (cat work "/kvm_guest.elf"))) (p0 (find-phdr raw (u32-le raw 32) 0 (u16-le raw 56) 1 0))
-         (why (run-bad-guests work raw (u32-le raw (fx+ p0 8)) (bad-guest-cases))))
-    (report (equal why "") "live KVM hung guest (--timeout, exit 124), bad status bytes and triple fault"
-            (if (equal why "") "4/4 bad guests stopped" why))))
+  (let* ((elf (cat work "/kvm_guest.elf")) (raw (read-file elf)) (p0 (find-phdr raw (u32-le raw 32) 0 (u16-le raw 56) 1 0))
+         (nm (sh/exec-timeout 30 nil (list "nm" "-t" "d" elf) nil)) (entry (u32-le raw (fx+ p0 8)))
+         (launch (fx+ entry (fx- (nm-value (s/split-lines (at nm 1)) "k4_launch") 65536)))
+         (imm (s/hex-to-bytes "00770500")) (fmask (string-find raw imm 0))
+         (why (if (and (fx> launch entry) (fx> fmask entry) (fx< (string-find raw imm (fx+ fmask 1)) 0))
+                (run-bad-guests work raw (bad-guest-cases entry launch fmask))
+                "k4_launch or a unique FMASK immediate not found")))
+    (report (equal why "") "live KVM bad guests (hang, status bytes, triple fault, bounds trap, weak IA32_FMASK)"
+            (if (equal why "") "6/6 bad guests stopped" why))))
 
 ;; Parse a list of whitespace-separated decimal numbers into a vector of ints, or nil on error.
 (def- parse-nums ((parts (list str)) (acc (list int))) -> (? (vec int))
@@ -811,6 +1034,9 @@
                            (check-stale-cleanup work)
                            (check-policy-unit work "K4")
                            (check-host-boundary work)
+                           (check-guest-modules work)
+                           (check-guest-image work)
+                           (check-guest-unit work)
                            (check-host-unit work)
                            (check-host-exits work)
                            (check-leaves-c-abi work)
