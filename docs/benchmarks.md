@@ -2315,16 +2315,16 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest eligible native rival per workload: **2.137x** suite geomean (**2.172x** workload geomean). Alien leads on `34/34` suite averages and `160/161` workload medians. See [the sparse matrix loss, DNS uncertainty and mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+  - Fastest eligible native rival per workload: **2.138x** suite geomean (**2.173x** workload geomean). Alien leads on `34/34` suite averages and `160/161` workload medians. See [the sparse matrix loss, DNS uncertainty and mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
     - [Network and archive round trips](../bench/netarch/README.md): Alien leads on all six medians, but DNS beats C in only three of nine paired rounds (Active WIP).
-  - C and native command-line tools: **2.188x** (`34/34` suites, `148/149` workload medians, `2.231x` workload geomean).
+  - C and native command-line tools: **2.189x** (`34/34` suites, `148/149` workload medians, `2.232x` workload geomean).
     - The C group includes the [Bzip2 and XZ command-line tools](../bench/bzip2_xz/README.md). The [query suite](../bench/query/README.md) scores `2.105x` with exact hashes and `2.058x` when the faster valid GNU diff patch on `diff-20pct` is included.
   - Rust `-O`: **2.330x** (`20/20` suites, `87/87` workloads, `2.466x` workload geomean).
-  - Go: **4.052x** (`32/32` suites, `140/140` workloads, `4.270x` workload geomean).
-  - Node V8: **12.324x** (`30/30` suites, `126/126` workloads, `12.935x` workload geomean).
+  - Go: **4.055x** (`32/32` suites, `140/140` workloads, `4.271x` workload geomean).
+  - Node V8: **12.399x** (`30/30` suites, `126/126` workloads, `12.992x` workload geomean).
     - The Wasm component uses wall time, including Node startup. It does not measure steady-state execution alone.
-  - Python and its libraries: **20.749x** across suites.
-    - Alien leads on `35/35` suite averages and `156/159` raw workload medians. The workload geometric mean is `15.497x`.
+  - Python and its libraries: **20.785x** across suites.
+    - Alien leads on `35/35` suite averages and `156/159` raw workload medians. The workload geometric mean is `15.514x`.
     - In [FFT and linear algebra](../bench/linalg_fft/README.md), Alien leads NumPy cleanly on `7/11` workloads. All four dense GEMMs remain Active WIP against OpenBLAS, including `gemm_256_8c`, a narrow lead treated as parity.
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.

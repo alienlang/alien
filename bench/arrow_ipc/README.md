@@ -27,6 +27,15 @@ Optional overrides: `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 - **Write in-memory (plain) (`#1`):** Alien **3.070 ms** (`372.8 MiB` RSS) vs PyArrow `12.200 ms` (`371.2 MiB` RSS, **3.97x faster**).
 - **Write in-memory (`LZ4_FRAME`) (`#1`):** Alien **25.660 ms** (`354.8 MiB` RSS) vs PyArrow `94.110 ms` (`498.6 MiB` RSS, **3.67x faster**).
 
+### Follow-Up Capture Note (Published JSON Held, Active WIP)
+
+A separate single follow-up capture at [`77070644d4`](https://github.com/alienlang/alien/commit/77070644d4037fb4e75c27fe593f8b0a37f7eafc) (Python 3.14.11 / PyArrow 27.0.0, different 8-core CPU set, published `results.json` held) measured a **2.277x** geomean (down from the published `2.979x`):
+
+- `read file (LZ4_FRAME)` trailed PyArrow (`0.777x`, `20.42` vs `15.86 ms`).
+- `read in-memory bytes (plain)` tied PyArrow (`1.000x`, `0.04` vs `0.04 ms`).
+- `write in-memory (plain)` slowed to `11.55 ms` vs PyArrow `14.99 ms` (`1.298x`, down from `3.974x`).
+- Same-host A/B attribution traced the regression to worker LOS slab `mmap` churn introduced in [`56d6b2598e`](https://github.com/alienlang/alien/commit/56d6b2598e4a2d6201dc2fc753ccc6c10e99fcac) (escalated for fix-forward, Active WIP).
+
 ## Implementation Notes
 
 - **Zero-copy `fd-mmap-ro` & wave-streamed `fd-pread` (`lib/data/arrow_ipc_file.aln`):** `read-file` uses opt-in zero-copy `fd-mmap-ro` for uncompressed, mixed, and raw (`-1`) buffers, balanced `<= 48 MiB` contiguous chunk-wave `fd-pread` + parallel decompression (`<= 128 MiB` input / `<= 128 MiB` output) for contiguous `> 64 MiB` all-compressed non-dictionary files when within `ReadLimits`, and selective `~32 MiB` target parallel wave decompression otherwise; `read-osfile` uses seam-aligned 2-chunk and exact-span `fd-pread` waves; `read-bytes` uses two-tier structural validation (`read-ipc-structural`) while `read-bytes-validate` runs parallel `validate-table-full` (schema, monotonic offsets, dict bounds, strict RFC 3629 UTF-8, and hardware `popcnt` null counts); `write` and `write-lz4` use 8 MiB slab-pooled parallel `write-file-parts`.

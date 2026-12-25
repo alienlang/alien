@@ -196,6 +196,15 @@ A separate follow-up run on Genoa, never published as JSON, also disagreed with 
 - **W5:** Alien `31.46` vs C++ `28.04 us/batch` (C++ ahead)
 - **W6:** Alien led on throughput in all three modes
 
+A subsequent single follow-up capture at [`77070644d4`](https://github.com/alienlang/alien/commit/77070644d4037fb4e75c27fe593f8b0a37f7eafc) (published `results.json` held) showed both gains and regressions (Active WIP):
+
+- **W4:** Alien improved to `142.12 ns/op` (`1.057x` vs C++ `150.24 ns/op`).
+- **W5:** Alien improved to `16.68 us/batch` (`1.716x` vs C++ `28.63 us/batch`).
+- **W7a:** Alien improved to `73.24 MiB` and `277.27 ns/wake`.
+- **W2a (Active WIP):** C++ led (`1.78` vs `1.41 ns/span`, `0.792x`); same-host A/B attribution showed a pure 64 B loop-alignment shift with identical 21 instructions.
+- **W3a-1T (Active WIP):** C++ led (`405.17` vs `352.04 ns/span`, `0.869x`); same-host A/B attribution traced this to x86-64 `mfence` emission in [`ed2fdb4f4c`](https://github.com/alienlang/alien/commit/ed2fdb4f4c8bd9901b76e88c69c60ae8e334e5f1) (fix in flight).
+- **W2b (Active WIP):** tied with C++ (`7.19` vs `7.17 ns/span`, `0.997x`).
+
 ## Measured Disassembly & PMU Gap Breakdown (Separate `perf stat` Profile Runs)
 
 The instruction counts below come from separate pinned `perf stat` profiling captures (not stored in `results.json`). They are historical: they match the [previous capture](#previous-capture) and were not repeated for the current run.

@@ -662,13 +662,13 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       - [Regex, CSV and templates](../bench/regcsv/README.md): `2.310x`.
       - [Wire formats](../bench/wire/README.md): `1.463x`.
       - [HTTP/2 and WebSocket](../bench/h2_ws/README.md): `1.136x` by wall time, compared with `2.021x` for the codecs alone. WebSocket wall times overlap with Rust (Active WIP).
-      - [HTML5](../bench/html5/README.md): `2.012x`. The Alien and C timing ranges overlap on `query`.
+      - [HTML5](../bench/html5/README.md): `2.058x` (`2.221x` on a companion 7-round run; `c_sanitizers: pass`). `query` ranges are now disjoint from C, while `parse` is now a near-tie (`1.029x` median, down from `1.148x`).
       - [Raft](../bench/raft/README.md): `1.469x` vs Go for the `commit100k` kernel. Alien took `55.96 ms` in the kernel and `174.18 ms` end to end.
       - [Bzip2 and XZ](../bench/bzip2_xz/README.md): `1.950x` vs the system tools, including shell redirection. The prior run used a different host and huge-page policy.
       - [Text formatting](../bench/textfmt/README.md): `1.577x` by wall time. The host and huge-page policy changed between captures.
         - The in-process speedup fell from `1.949x` to `1.766x`.
         - Alien peak resident memory rose by `16%` to `60%` across workloads.
-    - **Sanitizer coverage:** The recorded vector search, query, HTTP/2, HTML5, Raft and text formatting runs skipped C sanitizer checks because the runtimes were unavailable. The Bzip2 and XZ suite uses system binaries instead of compiling a C baseline.
+    - **Sanitizer coverage:** The recorded query, HTTP/2, Raft and text formatting runs skipped C sanitizer checks because the runtimes were unavailable (vector search and HTML5 now pass ASan+UBSan+LSan). The Bzip2 and XZ suite uses system binaries instead of compiling a C baseline.
     - **[Hashes and sketches](../bench/hash_sketch/README.md):** Alien has the lowest median on all six workloads in the recorded run. XXH32 and SHA-256 are near-ties.
     - **Additional suite results and per-suite sanitizer checks (core +
       [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) domain suites):** `bpe` (`3/3 #1`,
@@ -997,7 +997,13 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       `0.040 ms` [`1.11x`], validated mem plain read `0.754` vs `25.74 ms` [`34.14x`], read file LZ4 `18.29`
       vs `22.44 ms` [`1.23x`], read mem LZ4 `4.62` vs `13.01 ms` [`2.82x`], read file ZSTD `22.20` vs
       `31.89 ms` [`1.44x`], read mem ZSTD `11.25` vs `29.83 ms` [`2.65x`], write plain `3.07` vs `12.20 ms`
-      [`3.97x`], write LZ4 `25.66` vs `94.11 ms` [`3.67x`]; busy-host capture load `68-81` disclosed).
+      [`3.97x`], write LZ4 `25.66` vs `94.11 ms` [`3.67x`]; busy-host capture load `68-81` disclosed;
+      note: a held single follow-up capture at
+      [`77070644d4`](https://github.com/alienlang/alien/commit/77070644d4037fb4e75c27fe593f8b0a37f7eafc)
+      against PyArrow 27.0.0 measured `2.277x` geomean with LZ4 file read trailing at `0.777x`,
+      `read in-memory (plain)` tied at `1.000x`, and `write in-memory (plain)` at `1.298x`, Active WIP
+      on [`56d6b2598e`](https://github.com/alienlang/alien/commit/56d6b2598e4a2d6201dc2fc753ccc6c10e99fcac)
+      worker LOS slab `mmap` churn).
     - **Other active work in the core and [scientific suites](https://github.com/alienlang/alien-sci):**
       - **Near-tie only (`<= 3%`, 1 suite):** `audio` (CPU `92` / 16 threads, 5r x 5, all 11 arms `med/min <= 1.021`, vs `soundfile`/`libFLAC`: 1c encode `#1` on level 5 `78.35` vs `82.68 ms` [`1.06x`] and level 8 `108.95` vs `217.45 ms` [`2.00x`], 1c decode no-MD5 `#1` `48.84` vs `64.89 ms` [`1.33x`], 16c decode `19.34` no-MD5 / `35.63 ms` MD5 and 16c encode `19.22` L5 / `19.54 ms` L8; 1c MD5-verified decode cut `-8.3%` to `65.71` vs `64.89 ms`, `+1.27%` near-tie).
       - **Active WIP (optimization in progress):** `sparse_direct` (CPU
