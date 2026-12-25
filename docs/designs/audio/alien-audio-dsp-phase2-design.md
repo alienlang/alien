@@ -118,7 +118,7 @@ separated `web_worklet_duplex_live`.
 
 ## 8. File Ownership, Shared Touches, and Size Budgets
 
-- **New modules:** `lib/audio_rt/{x64_enc,x64_dec,x64_regalloc,x64_obj_elf,x64_obj_dec,x64_audit,emit_x64,emit_x64_expr,emit_x64_ops,emit_x64_rt,emit_x64_xf,nodes_rnn_vad_fft,nodes_rnn_vad,nodes_spatial,hrtf_synth,nodes_studio}.aln`, `lib/game/sfx_spatial.aln`, `examples/audio_rt/studio/{build_studio,publish_pages,render_showcase_gif}.aln`,
+- **New modules:** `audio_rt.{x64_enc,x64_dec,x64_regalloc,x64_obj_elf,x64_obj_dec,x64_audit,emit_x64,emit_x64_expr,emit_x64_ops,emit_x64_rt,emit_x64_xf,nodes_rnn_vad_fft,nodes_rnn_vad,nodes_spatial,hrtf_synth,nodes_studio}`, `lib/game/sfx_spatial.aln`, `examples/audio_rt/studio/{build_studio,publish_pages,render_showcase_gif}.aln`,
   `tests/audio_rt/{compiler/x64_enc,compiler/x64_oracle,compiler/x64_audit,rnn_vad,dsp/rnn_vad_parity,studio/spatial_studio,web_worklet_browser}_test.aln`, `bench/verify/audio_rt/{AdspPhase2.lean,AdspPhase2Contract.txt}`.
-- **Shared touches:** `Makefile`, `ext/audio_rt/adsp_oracle_x64.h`, `lib/audio_rt/{manifest,opt_licm,emit_a64*,emit_wasm*,cert*,nodes_reverb}.aln`, `tests/audio_rt/run_audio_rt_tests.aln`, `tools/scripts/{check-test-hygiene,update-bench-docs}.aln`. Untouched: `src/`, crypto, `lib/touch/`, `ext/touch/core/`, `lib/game/sfx.aln`, `desktop_worklet.mjs`.
+- **Shared touches:** `Makefile`, `ext/audio_rt/adsp_oracle_x64.h`, `audio_rt.{manifest,opt_licm,emit_a64*,emit_wasm*,cert*,nodes_reverb}`, `tests/audio_rt/run_audio_rt_tests.aln`, `tools/scripts/{check-test-hygiene,update-bench-docs}.aln`. Untouched: `src/`, crypto, `lib/touch/`, `ext/touch/core/`, `lib/game/sfx.aln`, `desktop_worklet.mjs`.
 - **Size caps:** Every `lib/**/*.aln <= 2,000` LOC and every function `<= 150` LOC with zero ratchet entries.

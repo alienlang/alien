@@ -4,23 +4,23 @@ This directory contains pure Alien ADSP IR ports of selected WebRTC voice-proces
 
 ## Ported Modules and Upstream Paths
 
-- `lib/audio_rt/nodes_vad_resamp.aln`:
+- `lib/audio_rt/nodes_mods/nodes_vad_resamp.aln`:
   - `webrtc/common_audio/vad/vad_sp.c` (`WebRtcVad_Downsampling`)
   - `webrtc/common_audio/signal_processing/resample_48khz.c` (`WebRtcSpl_Resample48khzTo8khz`)
   - `webrtc/common_audio/signal_processing/resample_by_2_internal.c` (`WebRtcSpl_DownBy2ShortToInt`, `WebRtcSpl_LPBy2IntToInt`, `WebRtcSpl_DownBy2IntToShort`)
   - `webrtc/common_audio/signal_processing/resample_fractional.c` (`WebRtcSpl_Resample48khzTo32khz`)
-- `lib/audio_rt/nodes_vad.aln`:
+- `lib/audio_rt/nodes_mods/nodes_vad.aln`:
   - `webrtc/common_audio/vad/vad_core.c`, `vad_core.h`, `vad_filterbank.c`, `vad_gmm.c`, `vad_sp.c`, `webrtc_vad.c`
   - `webrtc/common_audio/signal_processing/energy.c`, `get_scaling_square.c`, `division_operations.c`, `include/spl_inl.h`
-- `lib/audio_rt/nodes_ns_bands.aln`:
+- `lib/audio_rt/nodes_mods/nodes_ns_bands.aln`:
   - `webrtc/modules/audio_processing/splitting_filter.cc`
   - `webrtc/modules/audio_processing/three_band_filter_bank.h`, `three_band_filter_bank.cc`
   - `webrtc/common_audio/signal_processing/splitting_filter.c`
-- `lib/audio_rt/nodes_ns_model.aln` and `lib/audio_rt/nodes_ns.aln`:
+- `lib/audio_rt/nodes_mods/nodes_ns_model.aln` and `lib/audio_rt/nodes_mods/nodes_ns.aln`:
   - `webrtc/modules/audio_processing/ns/fast_math.cc`, `histograms.h`, `histograms.cc`, `noise_estimator.cc`, `noise_suppressor.h`, `noise_suppressor.cc`, `ns_common.h`, `prior_signal_model.h`, `prior_signal_model.cc`, `prior_signal_model_estimator.cc`, `quantile_noise_estimator.h`, `quantile_noise_estimator.cc`, `signal_model.cc`, `signal_model_estimator.h`, `signal_model_estimator.cc`, `speech_probability_estimator.h`, `speech_probability_estimator.cc`, `suppression_params.cc`, `wiener_filter.cc`
-- `lib/audio_rt/nodes_agc.aln`:
+- `lib/audio_rt/nodes_mods/nodes_agc.aln`:
   - `webrtc/modules/audio_processing/agc2/adaptive_agc.cc`, `adaptive_digital_gain_applier.cc`, `adaptive_mode_level_estimator.cc`, `agc2_common.h`, `biquad_filter.cc`, `down_sampler.cc`, `fixed_digital_level_estimator.cc`, `gain_applier.cc`, `interpolated_gain_curve.h`, `interpolated_gain_curve.cc`, `limiter.cc`, `noise_level_estimator.cc`, `noise_spectrum_estimator.cc`, `saturation_protector.cc`, `signal_classifier.cc`
-- `lib/audio_rt/nodes_rnn_vad_fft.aln`, `lib/audio_rt/nodes_rnn_vad_weights.aln`, and `lib/audio_rt/nodes_rnn_vad.aln`:
+- `lib/audio_rt/nodes_mods/nodes_rnn_vad_fft.aln`, `lib/audio_rt/nodes_mods/nodes_rnn_vad_weights.aln`, and `lib/audio_rt/nodes_mods/nodes_rnn_vad.aln`:
   - `webrtc/modules/audio_processing/agc2/rnn_vad/{common,features_extraction,lp_residual,pitch_search,pitch_search_internal,auto_correlation,spectral_features,spectral_features_internal,rnn}.{h,cc}`, `pitch_info.h`, `ring_buffer.h`, `sequence_buffer.h`, `symmetric_matrix_buffer.h`
   - `webrtc/modules/audio_processing/agc2/vad_with_level.cc`, `webrtc/modules/audio_processing/high_pass_filter.{h,cc}`, `webrtc/modules/audio_processing/utility/cascaded_biquad_filter.{h,cc}`
   - `webrtc/common_audio/resampler/sinc_resampler.{h,cc}` and `push_sinc_resampler.{h,cc}`
