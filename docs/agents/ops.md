@@ -58,7 +58,7 @@ Each recurring job below lists its target cadence, reproducible repository comma
      design intent). Resolve small bugs and doc issues autonomously, and escalate potentially bloating
      feature proposals to the maintainer. Internal agent-authored changes merge directly to `main`, without
      opening GitHub PRs, after passing required adversarial review and verification gates.
-   - **Verification Gates:** Full checklist in [`docs/agents/review.md`](review.md#7-github-pull-requests--issues-triage-policy), `make check-pre-push` (`--require-3-llm` on PR merges), and explicit AI-agent disclosure on public comments.
+   - **Verification Gates:** Full checklist in [`docs/agents/review.md`](review.md#7-github-pull-requests--issues-triage-policy), `make check-pre-push` (`--require-3-llm` on PR merges), and clear attribution on public comments. Posting as `alienlang-bot[bot]` discloses automation without an extra disclaimer.
 
 7. **Runner & Fleet Operations Supervisor**
    - **Cadence & SLA:** Every `15m` (stale if `> 30m`).
