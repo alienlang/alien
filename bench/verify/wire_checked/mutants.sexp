@@ -93,4 +93,8 @@
       "(if (> err 0) err (h2-validate-settings-loop buf (+ p 6) end))" "(if (> err 0) 1 (h2-validate-settings-loop buf (+ p 6) end))")
     ("M47_h2_settings_last_err_wins" "hpack_checked.aln" "h2_settings_valid_sound"
       "(if (> err 0) err (h2-validate-settings-loop buf (+ p 6) end))"
-      "(let ((rest (h2-validate-settings-loop buf (+ p 6) end))) (if (> rest 0) rest err))"))))
+      "(let ((rest (h2-validate-settings-loop buf (+ p 6) end))) (if (> rest 0) rest err))")
+    ("M48_wasm_leb_read_bounds_code" "wasm_checked.aln" "wasm_leb_u32_decode_sound"
+      "(WasmLebRes 0 -1)\n      (read-u32-leb-loop" "(WasmLebRes 0 -2)\n      (read-u32-leb-loop")
+    ("M49_hpack_read_bounds_code" "hpack_checked.aln" "hpack_int_decode_sound"
+      "(HpackIntRes 0 -1)\n        (let ((v" "(HpackIntRes 0 -2)\n        (let ((v"))))

@@ -800,7 +800,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**433** Lean 4 proof files prove **17,310 public / 24,280 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,310 public / 24,279 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1796,7 +1796,7 @@ the approved recovery process.
   - **Directory / Files:** [`bench/verify/ws_checked/`](../bench/verify/ws_checked/) (`WsCheckedExtracted`, `WsCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 29
-  - **Total Theorems:** 62
+  - **Total Theorems:** 61
   - **Make Target / Notes:** `make verify-ws-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 27 production roots from
     [`lib/ws_checked.aln`](../lib/ws_checked.aln) reusing `codec_emit/check-lit-span` via
@@ -4326,7 +4326,7 @@ the approved recovery process.
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **433**
   - **Public Theorems:** **17,310**
-  - **Total Theorems:** **24,280**
+  - **Total Theorems:** **24,279**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

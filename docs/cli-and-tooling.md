@@ -257,7 +257,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`lib/quic_checked.aln`](../lib/quic_checked.aln) (55 roots, 52 public / 95 total theorems covering RFC
     8999/9000/9369 version gating, RFC 9000 Section 17.2.5.2 non-empty Retry token, unconditional RFC 9000
     Section 12.4 minimal Frame Type, `Rfc3629Valid` CLOSE reason phrases, and inductive
-    `QuicValidFrameStream` zero-alloc validation via `quic-validate-frames`; 45/45 mutants killed).
+    `QuicValidFrameStream` zero-alloc validation via `quic-validate-frames`; 55/55 mutants killed).
   - `verify-tls13-checked` and `verify-http2-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
     [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) (71 roots, 70 public / 142 total theorems covering
@@ -274,7 +274,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     negative error codes proven across all 48 negative error-return sites plus exact frame/stream
     payload-error propagation in frame, settings, and stream validators, CONTINUATION lockout state machine,
     zero-alloc stream validation via `http2-validate-stream`, and 6 canonical encoders (4 `res/Result` + 2
-    infallible `u8-vec`) with exact field recovery; 89/89 semantic mutants killed).
+    infallible `u8-vec`) with exact field recovery; 101/101 semantic mutants killed).
   - `verify-cbor-checked` and `verify-proto-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean --typed` extraction, Init-only proofs, and target-pinned real-production semantic mutant
     suites for [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) (108 roots, 55 public / 126 total theorems
@@ -282,7 +282,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     theorems in `CborCheckedExtracted.lean`; 31/31 mutants killed) and
     [`lib/proto_checked.aln`](../lib/proto_checked.aln) (44 roots, 28 public / 41 total theorems comprising
     19 public / 32 total in `ProtoCheckedProof.lean` + 9 extracted `*_spec` + 0 `*_aval_bridge` theorems in
-    `ProtoCheckedExtracted.lean`; 27/27 mutants killed).
+    `ProtoCheckedExtracted.lean`; 33/33 mutants killed).
   - `verify-msgpack-checked` and `verify-jwt-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
     [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) (68 roots, 48 public / 118 total theorems

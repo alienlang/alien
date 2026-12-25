@@ -52,4 +52,19 @@
       "(if (or (<= gsp 0) (not (= (get-i64 stk (+ 3 (- gsp 1))) fld)))" "(if (or (<= gsp 0) nil)")
     ("P26_proto_group_depth_off_by_one" "proto_group_invariants"
       "(if (or (< gsp 0) (>= gsp max-depth))" "(if (or (< gsp 0) (> gsp max-depth))")
-    ("P27_proto_packed_max_items_off_by_one" "proto_packed_varint_budget_sound" "((>= cnt max-items) -9)" "((> cnt max-items) -9)"))))
+    ("P27_proto_packed_max_items_off_by_one" "proto_packed_varint_budget_sound" "((>= cnt max-items) -9)" "((> cnt max-items) -9)")
+    ("M28_proto_zigzag_dec_neg_code" "proto_decode_zigzag64_checked_rejects_neg"
+      "(if (< z 0) (res/Err -1)" "(if (< z 0) (res/Err -2)")
+    ("M29_proto_zigzag_limb_dec_hi" "proto_zigzag64_limbs_bijection"
+      "(if (= (mod zlo 2) 1) (- 4294967295 hi1) hi1)" "(if (= (mod zlo 2) 1) (- 4294967294 hi1) hi1)")
+    ("M30_proto_enc_v64_exact_fit" "proto_encode_decode_varint64_roundtrip"
+      "(<= sz (- (u8-vec-len out) wp)))\n        (write-varint64-loop"
+      "(< sz (- (u8-vec-len out) wp)))\n        (write-varint64-loop")
+    ("M31_proto_skip_empty_code" "proto_scan_varint_skip_equiv"
+      "((= pos end) -2)\n      (t (scan-varint-skip-loop" "((= pos end) -3)\n      (t (scan-varint-skip-loop")
+    ("M32_proto_enc_tag_exact_fit" "proto_encode_decode_tag_roundtrip"
+      "(<= sz (- (u8-vec-len out) wp)))\n        (proto-encode-varint64 out wp 0"
+      "(< sz (- (u8-vec-len out) wp)))\n        (proto-encode-varint64 out wp 0")
+    ("M33_proto_valid_neg_off" "proto_valid_rejects_neg_bounds"
+      "(and (>= off 0) (>= n 0) (<= off blen) (<= n (- blen off))\n           (= (proto-validate-message"
+      "(and (>= n 0) (<= off blen) (<= n (- blen off))\n           (= (proto-validate-message"))))

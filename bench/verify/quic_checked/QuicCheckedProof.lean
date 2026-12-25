@@ -338,7 +338,15 @@ theorem quic_scan_varint_bounds_and_aRet61 (buf : List Int) (pos end_v : Int) (s
     /\ (nx = pos + 1 \/ nx = pos + 2 \/ nx = pos + 4 \/ nx = pos + 8) /\ quic_checked_quic_u62_valid_p_typed hi lo =
     true /\ aRet61 (AVal.int hi) = AVal.int hi /\ aRet61 (AVal.int lo) = AVal.int lo := by
   have hv := varint_hi_lo_valid buf pos; have hr := (quic_u62_valid_iff _ _).mp hv
-  have hm := scan_next_cases buf pos end_v strict hok
+  -- Unfold the shipped scanner here, not only in a lemma, so a changed body is rejected by this theorem itself.
+  have hm : 0 <= pos /\ pos < quic_checked_scan_varint_next_typed buf pos end_v strict /\
+      quic_checked_scan_varint_next_typed buf pos end_v strict <= end_v /\ end_v <= aU8VecLenTyped buf /\
+      (quic_checked_scan_varint_next_typed buf pos end_v strict = pos + 1 \/
+       quic_checked_scan_varint_next_typed buf pos end_v strict = pos + 2 \/
+       quic_checked_scan_varint_next_typed buf pos end_v strict = pos + 4 \/
+       quic_checked_scan_varint_next_typed buf pos end_v strict = pos + 8) := by
+    revert hok; unfold quic_checked_scan_varint_next_typed; dsimp only; repeat' split
+    all_goals simp only [Bool.or_eq_true, decide_eq_true_eq, true_or, or_true, and_true] at * <;> omega
   exact And.intro hm.1 (And.intro hm.2.1 (And.intro hm.2.2.1 (And.intro hm.2.2.2.1 (And.intro hm.2.2.2.2
     (And.intro hv (And.intro (aRet61_of_bounds (by omega) (by omega)) (aRet61_of_bounds (by omega) (by omega))))))))
 

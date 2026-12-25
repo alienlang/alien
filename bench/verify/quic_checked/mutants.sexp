@@ -104,4 +104,26 @@
       "((= ft 24) (scan-new-cid-frame buf p0 end strict-minimal))" "((= ft 24) p0)")
     ("Q45_max_data_2_varints" "quic_scan_frame_sound"
       "((or (= ft 16) (= ft 20) (= ft 25)) (skip-varints buf p0 end strict-minimal 1))"
-      "((or (= ft 16) (= ft 20) (= ft 25)) (skip-varints buf p0 end strict-minimal 2))"))))
+      "((or (= ft 16) (= ft 20) (= ft 25)) (skip-varints buf p0 end strict-minimal 2))")
+    ("Q46_scan_next_8b_width" "quic_scan_varint_bounds_and_aRet61"
+      "-3)\n              (t (+ pos 8))" "-3)\n              (t (+ pos 9))")
+    ("Q47_scan_empty_code" "quic_scan_varint_rejects_invalid_and_truncated"
+      "(> pos end) (> end (u8-vec-len buf))) -1)\n      ((= pos end) -2)\n      (t\n       (let* ((b0"
+      "(> pos end) (> end (u8-vec-len buf))) -1)\n      ((= pos end) -3)\n      (t\n       (let* ((b0")
+    ("Q48_utf8_overlong_e0" "quic_utf8_rejects_overlong_and_surrogates"
+      "(and (>= b1 160) (<= b1 191)))" "(and (>= b1 128) (<= b1 191)))")
+    ("Q49_utf8_valid_bad_span" "quic_utf8_valid_bounds_and_ascii"
+      "(if (not (check-span (u8-vec-len buf) pos n))\n      nil\n      (utf8-valid-loop"
+      "(if (not (check-span (u8-vec-len buf) pos n))\n      t\n      (utf8-valid-loop")
+    ("Q50_valid_skip_close_utf8" "quic_validate_frames_stream_sound"
+      "(quic-validate-frames buf off n max-frames t nil t)" "(quic-validate-frames buf off n max-frames t nil nil)")
+    ("Q51_checked_varint_extra_byte" "quic_encode_varint_u62_checked_roundtrip"
+      "(quic-encode-varint-u62 (u8-vec-make sz 0) 0 hi lo)" "(quic-encode-varint-u62 (u8-vec-make (+ sz 1) 0) 0 hi lo)")
+    ("Q52_checked_crypto_extra_byte" "quic_encode_crypto_hdr_checked_roundtrip"
+      "(quic-encode-crypto-hdr (u8-vec-make sz 0) 0 ohi olo lhi llo)"
+      "(quic-encode-crypto-hdr (u8-vec-make (+ sz 1) 0) 0 ohi olo lhi llo)")
+    ("Q53_checked_stream_extra_byte" "quic_encode_stream_hdr_checked_bounds"
+      "(quic-encode-stream-hdr (u8-vec-make sz 0) 0 fin" "(quic-encode-stream-hdr (u8-vec-make (+ sz 1) 0) 0 fin")
+    ("Q54_ping_writes_padding" "quic_encode_ping_valid_frame" "out (put-u8 out wp 1)))" "out (put-u8 out wp 0)))")
+    ("Q55_short_hdr_fixnum_overflow" "quic_aval_guarded_correspondence"
+      "(t (+ pos (+ 1 dcid-len))))" "(t (+ pos (+ 1152921504606846975 dcid-len))))"))))
