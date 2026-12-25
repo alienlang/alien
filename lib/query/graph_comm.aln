@@ -192,8 +192,7 @@
            (arcs-undir-unit-flat off a mates (fx+ p 1) end u)
            (fx- -1 u))))
       (t (let ((u1 (fx+ u 1)))
-           (if (fx>= u1 (fx- (len off) 1))
-             1
+           (if (fx>= u1 (fx- (len off) 1)) 1
              (arcs-undir-unit-flat off a mates end (i32-vec-ref off (fx+ u1 1)) u1))))))
 
   ;; General fallback row validator allowing self-loops (v == u, q != p); returns row self-loop count c >= 0 or -1 on error.
@@ -215,18 +214,13 @@
         ((fx>= u n) (fx+ 1 lp))
         ((fx> lp 0)
          (let ((hi (i32-vec-ref off (fx+ u 1))))
-           (if (fx< (check-row-unit off a mates lo hi (fxshl u 26)) 0)
-             0
+           (if (fx< (check-row-unit off a mates lo hi (fxshl u 26)) 0) 0
              (arcs-undir-unit-check off a mates (fx+ u 1) hi 1))))
         (t
          (let ((r (arcs-undir-unit-flat off a mates lo (i32-vec-ref off (fx+ u 1)) u)))
-           (if (fx> r 0)
-             1
-             (let* ((fu (fx- -1 r))
-                    (flo (i32-vec-ref off fu))
-                    (fhi (i32-vec-ref off (fx+ fu 1))))
-               (if (fx<= (check-row-unit off a mates flo fhi (fxshl fu 26)) 0)
-                 0
+           (if (fx> r 0) 1
+             (let* ((fu (fx- -1 r)) (flo (i32-vec-ref off fu)) (fhi (i32-vec-ref off (fx+ fu 1))))
+               (if (fx<= (check-row-unit off a mates flo fhi (fxshl fu 26)) 0) 0
                  (arcs-undir-unit-check off a mates (fx+ fu 1) fhi 1)))))))))
 
   ;; Louvain validator variant that records per-vertex self-loop counts sl[u] and total loops in one pass (-1 on malformed CSR).
@@ -245,14 +239,10 @@
              (t (arcs-undir-unit-sl off a mates (fx+ u 1) hi (fx+ tot-sl c) (i32-vec-set sl u c))))))
         (t
          (let ((r (arcs-undir-unit-flat off a mates lo (i32-vec-ref off (fx+ u 1)) u)))
-           (if (fx> r 0)
-             (values sl 0)
-             (let* ((fu (fx- -1 r))
-                    (flo (i32-vec-ref off fu))
-                    (fhi (i32-vec-ref off (fx+ fu 1)))
+           (if (fx> r 0) (values sl 0)
+             (let* ((fu (fx- -1 r)) (flo (i32-vec-ref off fu)) (fhi (i32-vec-ref off (fx+ fu 1)))
                     (c (check-row-unit off a mates flo fhi (fxshl fu 26))))
-               (if (fx<= c 0)
-                 (values sl -1)
+               (if (fx<= c 0) (values sl -1)
                  (arcs-undir-unit-sl off a mates (fx+ fu 1) fhi c (i32-vec-set (i32-vec-make n 0) fu c))))))))))
 
   ;; Entrypoint for bijection-certified validator on undirected unweighted CSR.
@@ -390,7 +380,7 @@
       ((fx< p stop)
        (let ((w (i32-vec-ref sda p)))
          (if (fx= (i32-vec-ref sda w) st)
-           (tri-u-sda (i32-vec-set cnt w (fx+ 1 (i32-vec-ref cnt w))) sda st j hi (fx+ p 1) stop (fx+ cvcu 1))
+           (tri-u-sda (i32-vec-set cnt w (fxand (fx+ 1 (i32-vec-ref cnt w)) 2147483647)) sda st j hi (fx+ p 1) stop (fx+ cvcu 1))
            (tri-u-sda cnt sda st j hi (fx+ p 1) stop cvcu))))
       ((fx< j hi)
        (let* ((v (i32-vec-ref sda j)) (vo (fx+ (len cnt) v))
@@ -398,17 +388,17 @@
               (cv (fxand cvcu 33554431))
               ((c1 !i32-vec) (if (fx= cv 0) cnt
                                (let ((pv (i32-vec-ref sda (fx- j 1))))
-                                 (i32-vec-set cnt pv (fx+ cv (i32-vec-ref cnt pv))))))
+                                 (i32-vec-set cnt pv (fxand (fx+ cv (i32-vec-ref cnt pv)) 2147483647)))))
               (cu1 (fx+ (fxshr cvcu 25) cv)))
          (tri-u-sda c1 sda st (fx+ j 1) hi vp vs (fxshl cu1 25))))
       (t (let* ((cv (fxand cvcu 33554431))
                 ((c1 !i32-vec) (if (fx= cv 0) cnt
                                  (let ((pv (i32-vec-ref sda (fx- j 1))))
-                                   (i32-vec-set cnt pv (fx+ cv (i32-vec-ref cnt pv))))))
+                                   (i32-vec-set cnt pv (fxand (fx+ cv (i32-vec-ref cnt pv)) 2147483647)))))
                 (cu1 (fx+ (fxshr cvcu 25) cv)))
            (if (fx= cu1 0) c1
              (let ((u (fx- (fx- st (len c1)) 1)))
-               (i32-vec-set c1 u (fx+ cu1 (i32-vec-ref c1 u)))))))))
+               (i32-vec-set c1 u (fxand (fx+ cu1 (i32-vec-ref c1 u)) 2147483647))))))))
 
   ;; @opt-hot Outer vertex loop for exact degree-oriented triangle counting over single-buffer sda (reuses sda[0..n] as seen).
   (def- triangle-rows-sda ((sda !i32-vec) (n i64) (u i64) (lo i64) (cnt !i32-vec)) -> i32-vec
@@ -937,7 +927,7 @@
           (scan-vc-16k vc adj labels (fx+ p 1) end ono)
           (let* ((v (i32-vec-ref vc c)) (nt (fxand (fxshr ono 11) 32767))
                  (d (if (fx< v 1048576) 2049 1)))
-            (scan-vc-16k (i32-vec-set (i32-vec-set vc nt c) c (fx+ v 1048576))
+            (scan-vc-16k (i32-vec-set (i32-vec-set vc nt c) c (fxand (fx+ v 1048576) 2147483647))
               adj labels (fx+ p 1) end (fx+ ono d)))))))
 
   ;; 7-GP-param unpacked-own edge scan over packed vc = [(cnt<<20)|vol (n) | touched | meta (2)] for any n <= 1,047,550, deg < 2048.
@@ -955,13 +945,25 @@
                 adj labels (fx+ p 1) end own (fx+ nc 65537))
               (scan-vc (i32-vec-set vc c (fx+ v 1048576)) adj labels (fx+ p 1) end own (fx+ nc 1))))))))
 
-  ;; @opt-hot 7-param branchless zero-spill unboxed pure-integer candidate selection + count clear over packed vc.
-  (def- choose-vc ((vc !i32-vec) (tot i64) (du i64) (best-s i64) (j i64) (nt i64) (best i64)) -> !i32-vec
+  ;; @opt-hot 6-GP-param zero-TLS branchless pure-integer candidate selection + count clear over packed vc (td = (tot<<11)|du).
+  (def- choose-vc ((vc !i32-vec) (td i64) (best-s i64) (j i64) (nt i64) (best i64)) -> !i32-vec
     (if (fx>= j nt) (i32-vec-set vc (fx- (len vc) 1) best)
-      (let* ((c (i32-vec-ref vc j)) (v (i32-vec-ref vc c)) (volc (fxand v 1048575))
+      (let* ((tot (fxshr td 11)) (du (fxand td 2047))
+             (c (i32-vec-ref vc j)) (v (i32-vec-ref vc c)) (volc (fxand v 1048575))
              ((vc1 !i32-vec) (i32-vec-set vc c volc))
              (s (fx- (fx* tot (fxshr v 20)) (fx* du volc))))
-        (choose-vc vc1 tot du (if (fx> s best-s) s best-s) (fx+ j 1) nt (if (fx> s best-s) c best)))))
+        (choose-vc vc1 td (if (fx> s best-s) s best-s) (fx+ j 1) nt (if (fx> s best-s) c best)))))
+
+  ;; 6-GP-param 0-BCE zero-TLS branchless candidate selection for n <= 16384 (len(vc) >= 32768, td = (tot<<11)|du).
+  (def- choose-vc-16k ((vc !i32-vec) (td i64) (best-s i64) (j i64) (nt i64) (best i64)) -> !i32-vec
+    (cond
+      ((fx< (i32-vec-len vc) 32768) (choose-vc vc td best-s j nt best))
+      ((fx>= j nt) (i32-vec-set vc (fx- (len vc) 1) best))
+      (t (let* ((tot (fxshr td 11)) (du (fxand td 2047))
+                (c (fxand (i32-vec-ref vc j) 16383)) (v (i32-vec-ref vc c)) (volc (fxand v 1048575))
+                ((vc1 !i32-vec) (i32-vec-set vc c volc))
+                (s (fx- (fx* tot (fxshr v 20)) (fx* du volc))))
+           (choose-vc-16k vc1 td (if (fx> s best-s) s best-s) (fx+ j 1) nt (if (fx> s best-s) c best))))))
 
   ;; @opt-hot Branchless pure-integer candidate selection + count clear returning (best, maxs) in vc[m0..m0+1] (maxs >= 0 fits in i32).
   (def- choose-vc-gap ((vc !i32-vec) (tot i64) (du i64) (best-s i64) (maxs i64)
@@ -1076,7 +1078,10 @@
                        (own-cnt (if (fx= (len sl) 0) (fx- du other) (fx- (fx- du other) (i32-vec-ref sl u))))
                        (out (fx- (i32-vec-ref vc1 own) du))
                        (base (fx- (fx* tot own-cnt) (fx* du out)))
-                       ((vc2 !i32-vec) (choose-vc vc1 tot du base n nt own))
+                       (td (fxor (fxshl tot 11) du))
+                       ((vc2 !i32-vec) (if (and (fx<= n 16384) (fx>= (i32-vec-len vc1) 32768))
+                                         (choose-vc-16k vc1 td base n nt own)
+                                         (choose-vc vc1 td base n nt own)))
                        (best (i32-vec-ref vc2 (fx+ m0 1))))
                   (if (fx= best own)
                     (fast-vc-sweeps ctx (fx+ u 1) sw-rem mv labels vc2)
@@ -1565,20 +1570,10 @@
     (if (not (graph-shape? raw))
       (r/Err "graph: malformed CSR shape or limits")
       (let* (((g AnalyticsGraph) (narrow raw))
-             (lim (graph-limits g))
-             (n (graph-size g))
-             (off (graph-offsets g))
-             (a (graph-neighbors g))
-             (m (len a))
-             (w (graph-weights g))
-             (mates (analyticsgraph-mates g))
-             (both (graph-undirected? g)))
+             (off (graph-offsets g)) (a (graph-neighbors g)) (w (graph-weights g))
+             (mates (analyticsgraph-mates g)) (n (fx- (len off) 1)) (m (len a)) (both (graph-undirected? g)))
         (cond
-          ((not (and (fixnump n) (fx>= n 0) (<= n (graphanalyticslimits-max-vertices lim))
-                     (<= m (graphanalyticslimits-max-arcs lim)) (fx= (len off) (fx+ n 1))
-                     (or (fx= (len w) 0) (fx= (len w) m)) (fx= (len mates) (if both m 0))
-                     (fx= (i32-vec-ref off 0) 0) (offsets-ok? off n m 1 0)))
-           (r/Err "graph: malformed CSR"))
+          ((not (csr-header-ok? g)) (r/Err "graph: malformed CSR"))
           ((fx= m 0) (r/Ok (cons g (cons (i32-vec-make 0 0) 0))))
           ((and both (fx= (len w) 0))
            (bind ((sl i32-vec) (tsl i64)) (arcs-undir-unit-sl off a mates 0 0 0 (i32-vec-make 0 0))
