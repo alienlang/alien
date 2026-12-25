@@ -1,0 +1,206 @@
+;;; ACR parity: compare only verified data, never actor ids, timings or completion order.
+
+(import acr_ets :as ets)
+(import acr_supervisor :as sup)
+(import acr_ets_wheel :as wh)
+(import sh :as sh)
+(import mc_common :as mc)
+
+;; Fail before emitting a checksum if any protocol or arithmetic invariant breaks.
+(def- check ((ok bool) (label str)) -> bool
+  (mc/check ok label))
+
+;; Delay the wake so the receiver can park with a live deadline, even on one worker.
+(def- wake ((parent pid)) -> bool !actors
+  (check (null (recv-timeout 3)) "unexpected wake request")
+  (send parent 'wake))
+
+;; A matching send cancels the timed receive. Re-arm with earlier data still stashed.
+(def- check-timers () -> bool !actors
+  (let ((me (self)))
+    (send me '(item 1))
+    (send me '(item 2))
+    (send me '(item 3))
+    (check (recv-match
+             ((list 'item i) :when (fx= i 3) t)
+             ((:after 5000) nil)) "selective receive")
+    (spawn wake (list me))
+    (check (recv-match ('wake t) ((:after 5000) nil)) "timer cancellation")
+    (check (recv-match ('wake nil) ((:after 5) t)) "duplicate wake")
+    (check (equal (recv-timeout 5000) (cons 'ok '(item 1))) "first stashed item")
+    (check (equal (recv-timeout 5000) (cons 'ok '(item 2))) "second stashed item")))
+
+;; Check both notices independently; neither delivery order nor relative child speed matters.
+(def- check-notices ((child pid) (reason sym)) -> bool !actors
+  (check (recv-match
+           ((list 'exit p r) :when (equal p child) (eq r reason))
+           ((:after 5000) nil)) "trapped exit")
+  (check (recv-match
+           ((list 'down p r) :when (equal p child) (eq r reason))
+           ((:after 5000) nil)) "monitor down"))
+
+;; Gate both linked children until the monitors are registered to rule out noproc races.
+(def- check-links () -> bool !actors
+  (let* ((old (sup/trap-exit t))
+         (good (sup/spawn-link (lambda () (recv) 'done)))
+         (bad (sup/spawn-link (lambda () (recv) (error "expected child crash")))))
+    (monitor good)
+    (monitor bad)
+    (send good 'go)
+    (send bad 'go)
+    (check-notices good 'normal)
+    (check-notices bad 'error)
+    (sup/trap-exit old)
+    (check (null (recv-timeout 0)) "extra lifecycle notice")))
+
+;; Use a real reduction loop with an independent closed-form oracle below.
+(def- sum-work ((n i64) (acc i64)) -> i64
+  (if (fx= n 0) acc (sum-work (fx- n 1) (fx+ acc n))))
+
+;; One long job per eight children leaves uneven queues for idle workers to steal from.
+(def- iterations ((bucket i64)) -> i64
+  (if (fx= bucket 0) 1200000 30000))
+
+;; Exercise simultaneous actor deadlines and explicit cancellation on a logical clock.
+(def- deadlines ((id i64)) -> bool !actors
+  (let* (((a !i64-vec) (wh/wheel-schedule (wh/wheel-new 0 16) -1 7 31))
+         (drop (wh/wheel-ret0 a))
+         ((b !i64-vec) (wh/wheel-schedule a -1 id 1025))
+         ((c !i64-vec) (wh/wheel-advance (wh/wheel-cancel b drop) 1024)))
+    (check (fx= (wh/wheel-exp-cnt c) 0) "cancelled deadline fired")
+    (check (null (recv-timeout (fx+ 2 (fxmod id 3)))) "unexpected timer message")
+    (let (((d !i64-vec) (wh/wheel-pop-expired (wh/wheel-advance c 1025))))
+      (check (and (fx= (wh/wheel-ret0 d) id) (fx= (wh/wheel-live d) 0)
+                  (fx= (wh/wheel-exp-cnt d) 0)) "timer expiry"))))
+
+;; Read after increment: intervening positive writes may raise but never lower the value.
+(def- compute ((parent pid) (tbl ets/EtsI64Table) (id i64) (salt i64)) -> bool
+  (!actors !io)
+  (if (fx= (fxand id 3) 0) (deadlines id) t)
+  (let* ((bucket (fxand id 7))
+         (value (sum-work (iterations bucket) (fx+ id salt)))
+         (reply (ets/ets-i64-incr tbl bucket value))
+         (seen (ets/ets-i64-get tbl bucket)))
+    (send parent (if (and reply seen (fx>= seen reply)) id -1))))
+
+;; Unique bytes for each dirty I/O actor, round and seed.
+(def- payload ((lane i64) (left i64) (seed i64)) -> str
+  (cat "acr-lane-" (str lane) "-round-" (str left) "-seed-" (str seed)))
+
+;; Fold file contents byte by byte, so equal lengths never stand in for equal data.
+(def- bytes-digest ((s str) (i i64) (h i64)) -> i64
+  (if (fx= i (len s)) h (bytes-digest s (fx+ i 1) (mc/mix h (byte s i)))))
+
+;; Repeated dirty-pool round trips must read the current generation, not stale bytes.
+(def- round-trips ((path str) (lane i64) (left i64) (seed i64) (h i64)) -> i64 !fs
+  (if (fx= left 0)
+    (progn (check (sys-unlink path) "file cleanup") h)
+    (let ((want (payload lane left seed)))
+      (write-file path want)
+      (let ((got (read-file path)))
+        (check (equal want got) "dirty I/O data")
+        (round-trips path lane (fx- left 1) seed (bytes-digest got 0 h))))))
+
+;; What one lane must report, computed without any I/O.
+(def- lane-digest ((lane i64) (left i64) (seed i64) (h i64)) -> i64
+  (if (fx= left 0) h
+    (lane-digest lane (fx- left 1) seed (bytes-digest (payload lane left seed) 0 h))))
+
+;; Report the digest of the bytes read only after the last dirty job has completed.
+(def- dirty-io ((parent pid) (path str) (lane i64) (rounds i64) (seed i64)) -> bool
+  (!actors !fs)
+  (send parent
+    (list 'dirty lane (round-trips (cat path "-" (str lane)) lane rounds seed 2166136261))))
+
+;; Accept one report from this lane and no other: a duplicate of its peer cannot replace it.
+(def- join-lane ((lane i64) (rounds i64) (seed i64)) -> i64 !actors
+  (let ((got (recv-match ((list 'dirty who h) :when (fx= who lane) h) ((:after 15000) -1))))
+    (check (fx= got (lane-digest lane rounds seed 2166136261)) "dirty I/O completion")
+    got))
+
+;; A single green actor publishes the whole burst, starting I/O halfway through the fanout.
+(def- fanout ((me pid) (tbl ets/EtsI64Table) (path str) (salt i64) (i i64) (n i64)) -> bool
+  (!actors !io !fs)
+  (if (fx= i n)
+    t
+    (progn
+      (if (fx= i (fx/ n 2))
+        (progn
+          (spawn dirty-io (list me path 0 (fx/ n 8) salt))
+          (spawn dirty-io (list me path 1 (fx/ n 8) salt))) nil)
+      (spawn compute (list me tbl i salt))
+      (fanout me tbl path salt (fx+ i 1) n))))
+
+;; Join exactly once per id without imposing any ordering on the worker replies.
+(def- join-workers ((left i64) (seen !u8-vec)) -> bool !actors
+  (if (fx= left 0)
+    (check (null (recv-timeout 0)) "extra completion")
+    (let ((msg (recv-timeout 15000)))
+      (check (pairp msg) "missing completion")
+      (let ((id (cdr msg)))
+        (check (and (fx>= id 0) (fx< id (len seen))) "worker id or ETS failure")
+        (check (fx= (at seen id) 0) "duplicate worker")
+        (join-workers (fx- left 1) (put seen id 1))))))
+
+;; Bucket b has k jobs seeded salt+b, salt+b+8, ..., salt+b+8*(k-1).
+;; Check each final counter in key order.
+(def- fold-table ((tbl ets/EtsI64Table) (salt i64) (b i64) (k i64) (acc i64)) -> i64
+  (!actors !io)
+  (if (fx= b 8)
+    acc
+    (let* ((n (iterations b))
+           (work (fx/ (fx* n (fx+ n 1)) 2))
+           (mean-id (fx+ (fx+ salt b) (fx* 4 (fx- k 1))))
+           (got (ets/ets-i64-get tbl b))
+           (value (if (null got) -1 got)))
+      (check (fx= value (fx* k (fx+ work mean-id))) "ETS counter")
+      (fold-table tbl salt (fx+ b 1) k (fx+ acc (fx* (fx+ b 1) value))))))
+
+;; Audit and delete the settled table. The control fault is one stray increment.
+(def- settle ((c mc/Cell) (tbl ets/EtsI64Table) (n i64) (dirty i64)) -> i64 (!actors !io)
+  (if (equal (mc/cell-fault c) "") nil (ets/ets-i64-incr tbl 0 1))
+  (check (fx= (ets/ets-i64-size tbl) 8) "ETS size")
+  (let ((total (fold-table tbl (mc/cell-seed c) 0 (fx/ n 8) dirty)))
+    (check (ets/ets-i64-delete-table tbl) "ETS cleanup")
+    total))
+
+;; Run from a green actor rather than the native driver so spawning uses local run queues.
+;; Only the final audit is guarded: a live xa-try would change how earlier phases park.
+(def- run-wave ((parent pid) (c mc/Cell) (path str) (n i64)) -> bool
+  (!actors !io !fs !try)
+  (recv)
+  (mc/mark c "timers")
+  (check-timers)
+  (mc/mark c "links")
+  (check-links)
+  (mc/mark c (cat "fanout-" (str n)))
+  (let ((tbl (ets/ets-i64-new 4)) (seed (mc/cell-seed c)) (rounds (fx/ n 8)))
+    (fanout (self) tbl path seed 0 n)
+    (let* ((a (join-lane 0 rounds seed)) (b (join-lane 1 rounds seed)))
+      (mc/mark c "join")
+      (join-workers n (u8-vec-make n 0))
+      (mc/mark c "table")
+      (send parent (xa-try (lambda () -> i64 (settle c tbl n (mc/mix a b))))))))
+
+;; Monitor the green driver so an isolated failure can never produce a success line.
+;; The runner pins two threads in each of the two dirty I/O lanes, so main makes five extra.
+(def- body ((c mc/Cell)) -> (pair i64 i64) (!io !actors !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/resolve-scratch-dir (sh/getenv "MC_DIR") "mc-acr"))
+         (dir (if tmp (car tmp) (error "invalid MC_DIR")))
+         (n (if (mc/cell-stress c) 512 128))
+         (driver (spawn run-wave (list (self) c (cat dir "/mc-acr.tmp") n))))
+    (monitor driver)
+    (send driver 'start)
+    (let ((reason (recv-match
+                    ((list 'down p r) :when (equal p driver) r)
+                    ((:after 45000) 'timeout))))
+      (check (eq reason 'normal) "driver failed or timed out"))
+    (let* ((msg (recv-timeout 5000)) (seen (mc/witness c 5)))
+      (check (sh/rm-rf dir) "scratch cleanup")
+      (check (pairp msg) "missing checksum")
+      (let ((result (cdr msg)))
+        (if (eq (at result 0) 'ok) (cons (at result 1) seen) (error (at result 1)))))))
+
+;; Each requested width runs that many workers, even above the CPU count.
+(def xa-cli-main () -> i64 (!io !actors !fs !fs-ro !exec !try)
+  (mc/run "acr" (mc/acr-limit) body))

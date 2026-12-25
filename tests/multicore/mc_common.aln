@@ -1,0 +1,122 @@
+;;; Deterministic inputs, exact checks, width limits and checkpoints for child suites.
+
+;; Worker closures share the pure helpers. Only the cell lifecycle below has effects.
+(module mc_common
+  (export step burn mix digest indices same check blend pool-limit acr-limit skip-line witness
+          Cell cell-width cell-seed cell-stress cell-fault mark run)
+  (import sh)
+  (import str :as s)
+  (import acr_qos_affinity :as qa)
+
+  ;; One child process: its configured width, reproducible inputs and progress file.
+  (struct Cell (suite str) (width i64) (seed i64) (stress bool) (fault str)
+               (path str) (start i64))
+
+  ;; A 32-bit LCG. Intermediates fit the signed fixnum range.
+  (def step ((seed i64)) -> i64
+    (fxand (fx+ (fx* 1664525 seed) 1013904223) 4294967295))
+
+  ;; Retain a loop-carried dependency for CPU work and gaps between bursts.
+  (def burn ((seed i64) (n i64)) -> i64
+    (if (fx<= n 0) seed (burn (step seed) (fx- n 1))))
+
+  ;; FNV-1a style word mixing, not a substitute for exact comparison.
+  (def mix ((h i64) (x i64)) -> i64
+    (fxand (fx* (fxxor h (fxand x 4294967295)) 16777619) 4294967295))
+
+  ;; Fold in submission order, regardless of completion order.
+  (def digest ((xs (list i64)) (h i64)) -> i64
+    (if (null xs) h (digest (cdr xs) (mix h (car xs)))))
+
+  ;; Generate increasing task ids without repeatedly appending to lists.
+  (def indices ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (indices (fx- n 1) (cons (fx- n 1) acc))))
+
+  ;; Also used by the driver on complete, untrimmed process transcripts.
+  (def same ((expected any) (actual any)) -> bool
+    (equal expected actual))
+
+  ;; Fail before emitting the success record. Controls match this prefix and label exactly.
+  (def check ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "multicore: " label))))
+
+  ;; A value in [0, m) drawn from all 32 seed bits and an index, for small-range inputs.
+  (def blend ((seed i64) (i i64) (m i64)) -> i64
+    (fxmod (fxshr (step (mix (mix 2166136261 seed) i)) 8) m))
+
+  ;; Threads the static fork-join pool can use: the affinity mask, at most 15 helpers + main.
+  ;; Zero without /proc/self/task (macOS): no thread count can be proven, so nothing may run.
+  (def pool-limit () -> i64 (!fs-ro !try)
+    (if (null (qa/qos-threads)) 0
+      (let ((n (qa/qos-cpu-count))) (if (fx> n 16) 16 n))))
+
+  ;; ACR honors widths above the CPU count, up to its documented 256 workers. Zero as above.
+  (def acr-limit () -> i64 (!fs-ro !try)
+    (if (null (qa/qos-threads)) 0 256))
+
+  ;; The explicit skip record of one cell, shared by the children and the runner.
+  (def skip-line ((suite str) (w i64) (limit i64)) -> str
+    (cat "[SKIP] " suite " T=" (str w) ": "
+         (if (fx= limit 0) "thread counts need /proc/self/task"
+           (cat "at most " (str limit) " threads are effective"))))
+
+  ;; Append one line in a single write, so it survives SIGKILL of this process.
+  (def mark ((c Cell) (at-step str)) -> bool (!io !fs)
+    (if (equal (cell-path c) "") t
+      (progn
+        (append-file (cell-path c)
+          (cat "suite=" (cell-suite c) " T=" (str (cell-width c)) " seed="
+               (str (cell-seed c)) " ms="
+               (str (fx/ (fx- (sys-time-ns) (cell-start c)) 1000000)) " step=" at-step "\n"))
+        t)))
+
+  ;; Prove the requested width really ran: after a wide batch there are exactly T worker
+  ;; threads plus extra fixed ones. The count goes into the success record, where the parent checks it again.
+  (def witness ((c Cell) (extra i64)) -> i64 (!io !fs !fs-ro !try)
+    (let ((n (len (qa/qos-threads))) (w (cell-width c)))
+      (mark c (cat "threads-" (str n)))
+      (check (fx= n (fx+ w extra))
+             (cat "requested " (str w) "+" (str extra) " threads, observed " (str n)))
+      n))
+
+  ;; Missing variables select a serial, seed 1 run. Malformed ones are errors.
+  (def- number ((env (map str str)) (name str)) -> i64
+    (let ((n (s/parse-pos-int (get-or env name "1"))))
+      (if (and (fixnump n) (fx<= n 4294967295)) n (error (cat "multicore: invalid " name)))))
+
+  ;; The width the parent demands, independent of the variable that configures the runtime.
+  (def- expected ((args (list str))) -> i64
+    (let ((n (if (and (fx= (len args) 2) (equal (car args) "--expect-width"))
+               (s/parse-pos-int (cadr args)) nil)))
+      (if (fixnump n) n (error "multicore: usage: -- --expect-width <threads>"))))
+
+  ;; Read the environment once, before the pool or any actor has started.
+  (def- open-cell ((suite str)) -> Cell (!io !exec)
+    (let* ((width (if (equal suite "acr") "ALIEN_ACR_WORKERS" "ALIEN_POOL_MAX_WORKERS"))
+           (env (sh/getenv-many
+                 (list width "ALIEN_MC_SEED" "MC_STRESS" "MC_FAULT"
+                       "MC_CHECKPOINT"))))
+      (make-cell suite (number env width) (number env "ALIEN_MC_SEED")
+                 (equal (get-or env "MC_STRESS" "") "1") (get-or env "MC_FAULT" "")
+                 (get-or env "MC_CHECKPOINT" "") (sys-time-ns))))
+
+  ;; Run one suite. A width above limit is an explicit skip, not a narrower run. The single
+  ;; canonical record is emitted only after every exact check in body has succeeded. body
+  ;; returns its checksum and the thread count seen by its witness.
+  (def (run !e) ((suite str) (limit i64) (body (fn (Cell) (pair i64 i64) !e))) -> i64
+      (!io !fs !exec !e)
+    (let* ((c (open-cell suite)) (w (cell-width c)) (want (expected (cli-args))))
+      (check (fx= w want) (cat "configured " (str w) " threads, expected " (str want)))
+      (if (fx> w limit)
+        (progn
+          (print (skip-line suite w limit))
+          0)
+        (progn
+          (mark c "start")
+          (if (equal (cell-fault c) "hang")
+            (progn (mark c "hang") (print (str (burn 1 1000000000000000000))))
+            nil)
+          (let ((r (funcall body c)))
+            (mark c "done")
+            (print (cat "MC " suite " " (str (car r)) " T=" (str w) " obs=" (str (cdr r))))
+            0))))))

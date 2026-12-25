@@ -1,0 +1,387 @@
+#!/usr/bin/env alien-run
+;;; make test-multicore [MULTICORE_ARGS='--stress | --scaling-check | --jobs N']
+;;; ALIEN_MC_SEED=<1..2^32-1> selects other inputs. The default is always 1.
+;;; The make target owns the temporary root, so an interrupted run leaves no files behind.
+(import cli)
+(import sh)
+(import str :as s)
+(import mc_common :as mc)
+
+(type Job (tuple str (list str) any any any))
+(type Run (tuple str i64 str str i64))
+;; Baseline checksums, passed cells, skipped cells and each suite's widest passing width.
+(type Tally (tuple (map str str) i64 i64 (map str i64)))
+
+;; Absolute tool paths, the private directory and settings shared by every child.
+(struct Plan (timeout str) (env str) (dir str) (jobs i64) (stress bool) (seed i64)
+             (pool i64))
+
+;; Every suite as exactly (name path). check-test-hygiene audits the shape and the paths.
+(def- suites () -> (list (list str))
+  (list (list "pool" "tests/multicore/mc_pool_parity_test.aln")
+        (list "acr" "tests/multicore/mc_acr_parity_test.aln")
+        (list "gc" "tests/multicore/mc_gc_parity_test.aln")
+        (list "dw_db" "tests/multicore/mc_dw_db_parity_test.aln")))
+
+;; Every suite runs at each of these widths, or skips it explicitly.
+(def- widths () -> (list i64)
+  '(1 2 4 8 16))
+
+;; Widest effective run. Only ACR accepts more threads than CPUs.
+(def- limit ((name str) (pool i64)) -> i64 (!fs-ro !try)
+  (if (equal name "acr") (mc/acr-limit) pool))
+
+;; Fixed threads beside the workers: ACR adds main and two in each of two dirty I/O lanes.
+(def- extra ((name str)) -> i64
+  (if (equal name "acr") 5 0))
+
+;; Homebrew installs GNU timeout as gtimeout. Without either there is no watchdog.
+(def- find-timeout () -> (? str) (!fs-ro !exec)
+  (or (sh/which "timeout") (sh/which "gtimeout")))
+
+;; Build each native image once. Only the actor fixture uses the M:N runtime.
+(def- builds ((p Plan) (xs (list (list str)))) -> (list Job)
+  (if (null xs) nil
+    (let* ((name (car (car xs)))
+           (args (append (list (plan-timeout p) "--foreground" "--kill-after=5" "90" "./build/alien" "-O1")
+                         (if (equal name "acr") '("--acr") nil)
+                         (list "--lib-dir" "lib" "--file" (cadr (car xs)) "--bin"
+                               (sh/path-join (plan-dir p) name)))))
+      (cons (vec name args nil nil nil) (builds p (cdr xs))))))
+
+;; The pool reads its cap at initialization. Never reuse a process across widths. Children
+;; stay in this process group, so stopping the group from outside leaves none behind.
+(def- command ((p Plan) (name str) (work str) (w i64) (fault str) (args (list str)))
+    -> (list str)
+  (let ((width (str w)))
+    (append (list (plan-timeout p) "--foreground" (if (equal fault "hang") "--signal=KILL" "--kill-after=5")
+                  (cond ((equal fault "hang") "2") ((plan-stress p) "60") (t "30"))
+                  (plan-env p) (cat "ALIEN_POOL_MAX_WORKERS=" width)
+                  (cat "ALIEN_ACR_WORKERS=" width) "ALIEN_ACR_WORK_STEAL=1"
+                  "ALIEN_ACR_DIRTY_WORKERS=2"
+                  (cat "ALIEN_MC_SEED=" (str (plan-seed p))) (cat "MC_DIR=" work)
+                  (cat "MC_CHECKPOINT=" work ".log") (cat "MC_FAULT=" fault)
+                  (if (plan-stress p) "MC_STRESS=1" "MC_STRESS=0")
+                  (sh/path-join (plan-dir p) name))
+            args)))
+
+;; Private data directory of one child. Its checkpoint file is the same path plus ".log".
+(def- work-path ((p Plan) (name str) (tag str)) -> str
+  (cat (plan-dir p) "/" name "-" tag))
+
+;; The parent owns the directory and checkpoint file, so both outlive a killed child.
+(def- job ((p Plan) (name str) (tag str) (w i64) (fault str)) -> Job !fs
+  (let ((work (work-path p name tag)) (tail (list "--" "--expect-width" (str w))))
+    (mc/check (sh/mkdir-p work) (cat "mkdir " work))
+    (write-file (cat work ".log") "")
+    (vec name
+         (command p name work w fault (if (equal name "gc") (cons "--gc-size" (cons "65536" tail)) tail))
+         nil nil nil)))
+
+;; Each writer gets a new private directory, including across repeated stress waves.
+(def- cells ((p Plan) (xs (list (list str))) (tag str) (w i64)) -> (list Job) !fs
+  (if (null xs) nil
+    (let ((name (car (car xs))))
+      (cons (job p name tag w "") (cells p (cdr xs) tag w)))))
+
+;; The last completed step of a child, or an explicit note when it never started.
+(def- checkpoint ((path str)) -> str (!fs-ro !try)
+  (let* ((text (sh/read-file-or path "")) (lines (s/split-lines text)))
+    (if (null lines) "none (the suite never started)" (nth (fx- (len lines) 1) lines))))
+
+;; The checksum of the one exact line `MC <name> <checksum> T=<w> obs=<threads>`, or "". The
+;; parent checks both numbers itself: neither too few nor too many threads are acceptable.
+(def- record ((name str) (w i64) (out str)) -> str
+  (let ((fs (s/split-ws out)))
+    (if (not (fx= (len fs) 5)) ""
+      (let* ((sum (nth 2 fs)) (seen (nth 4 fs))
+             (obs (if (s/starts-with seen "obs=") (sub seen 4 (len seen)) "")))
+        (if (and (s/digits-p sum) (s/digits-p obs)
+                 (equal out (cat "MC " name " " sum " T=" (str w) " obs=" obs "\n"))
+                 (fx= (or (s/parse-pos-int obs) 0) (fx+ w (extra name))))
+          sum "")))))
+
+;; Classify one child. want is the first T=1 checksum, or "" before there is one. A skip
+;; counts only where this parent also expects it, so a suite cannot opt out of its widths.
+;; A skip marker on stderr never passes, whatever stdout claims.
+(def- verdict ((name str) (w i64) (cap i64) (want str) (rc i64) (out str) (err str)) -> sym
+  (cond
+    ((or (not (fx= rc 0)) (s/contains err "[SKIP]")) 'fail)
+    ((fx> w cap)
+     (if (and (s/starts-with out (cat "[SKIP] " name " T=" (str w) ": "))
+              (fx= (len (s/split-lines out)) 1)) 'skip 'fail))
+    (t (let ((sum (record name w out)))
+         (if (and (not (equal sum "")) (or (equal want "") (mc/same want sum))) 'pass 'fail)))))
+
+;; A semantic kill is an ordinary trap that names the oracle: no other exit code, no output
+;; and no skip marker beside the expected error.
+(def- killed-p ((rc i64) (out str) (err str) (label str)) -> bool
+  (and (fx= rc 1) (equal out "") (not (s/contains err "[SKIP]")) (s/contains err (cat "multicore: " label "\n"))))
+
+;; Unit cases for both classifiers. Tool, compiler and watchdog failures are never kills.
+(def- self-check () -> bool
+  (let ((ok "MC x 12 T=4 obs=4\n") (skip "[SKIP] x T=8: capped\n") (err "multicore: order\n"))
+    (mc/check
+      (and (eq (verdict "x" 4 4 "" 0 ok "") 'pass) (eq (verdict "x" 4 4 "12" 0 ok "") 'pass)
+           (eq (verdict "x" 8 4 "12" 0 skip "") 'skip)
+           (eq (verdict "x" 4 4 "13" 0 ok "") 'fail)
+           (eq (verdict "x" 4 4 "12" 0 ok "[SKIP] x\n") 'fail)
+           (eq (verdict "x" 4 4 "12" 0 skip "") 'fail)
+           (eq (verdict "x" 8 4 "12" 0 ok "") 'fail)
+           (eq (verdict "x" 8 4 "12" 1 skip "") 'fail)
+           (eq (verdict "x" 4 4 "12" 137 ok "") 'fail))
+      "verdict self-check")
+    (mc/check
+      (and (equal (record "x" 4 ok) "12") (equal (record "x" 1 "MC x 12 T=1 obs=1\n") "12")
+           (equal (record "x" 1 "MC x 12 T=1 obs=0\n") "")
+           (equal (record "x" 4 "MC x 12 T=4 obs=5\n") "")
+           (equal (record "x" 4 "MC x 12 T=4 obs=9\n") "")
+           (equal (record "x" 2 ok) "") (equal (record "x" 8 ok) "") (equal (record "y" 4 ok) "")
+           (equal (record "x" 4 "MC x 12\n") "") (equal (record "x" 4 "MC x 12 T=4 obs=4") "")
+           (equal (record "x" 4 "MC x 12 T=4 obs=3\n") "")
+           (equal (record "x" 4 "MC x 12 T=4 obs=0\n") "")
+           (equal (record "x" 4 "MC x 12 T=4 obs=\n") "")
+           (equal (record "acr" 4 "MC acr 12 T=4 obs=8\n") "")
+           (equal (record "acr" 4 "MC acr 12 T=4 obs=10\n") "")
+           (equal (record "acr" 4 "MC acr 12 T=4 obs=9\n") "12"))
+      "record self-check")
+    (mc/check
+      (and (killed-p 1 "" err "order") (not (killed-p 0 "" err "order"))
+           (not (killed-p 124 "" err "order")) (not (killed-p 137 "" err "order"))
+           (not (killed-p 127 "" "timeout: not found\n" "order"))
+           (not (killed-p 1 "" "usage: unknown option\n" "order"))
+           (not (killed-p 1 "" "type error: order\n" "order"))
+           (not (killed-p 1 "" (cat "[SKIP] x\n" err) "order"))
+           (not (killed-p 1 "" (cat err "[SKIP] x\n") "order"))
+           (not (killed-p 1 ok err "order")))
+      "control self-check")))
+
+;; Report the exact place a child stopped: exit code, streams and its last checkpoint. A
+;; failed compilation has no checkpoint file and passes "".
+(def- explain ((r Run) (label str) (path str)) -> i64 (!io !fs-ro !try)
+  (print-err (cat "[FAIL] " label " " (at r 0) " rc=" (str (at r 1))
+                  (if (or (fx= (at r 1) 124) (fx= (at r 1) 137)) " (watchdog kill)" "")))
+  (if (equal path "") nil (print-err (cat "last checkpoint: " (checkpoint path))))
+  (print-err (cat "stdout: " (at r 2) "\nstderr: " (at r 3)))
+  (error "multicore subprocess failed"))
+
+;; Preserve diagnostics and skips. Compare checksums with the first T=1 run, even on repeats.
+;; Oversubscribed cells never set the width that controls reuse.
+(def- verify ((p Plan) (rs (list Run)) (tag str) (w i64) (acc Tally))
+    -> Tally (!io !fs-ro !try)
+  (if (null rs) acc
+    (let* ((r (car rs)) (name (at r 0)) (base (at acc 0)) (out (at r 2))
+           (want (get-or base name "")) (wide (at acc 3))
+           (v (verdict name w (limit name (plan-pool p)) want (at r 1) out (at r 3))))
+      (if (equal (at r 3) "") nil (print-err (at r 3)))
+      (cond
+        ((eq v 'pass)
+         (verify p (cdr rs) tag w
+           (vec (put base name (record name w out)) (fx+ (at acc 1) 1) (at acc 2)
+                (if (fx<= w (plan-pool p)) (put wide name w) wide))))
+        ((eq v 'skip)
+         (print (s/trim out))
+         (verify p (cdr rs) tag w (vec base (at acc 1) (fx+ (at acc 2) 1) wide)))
+        (t
+         (if (equal want "") nil (print-err (cat "expected checksum: " want)))
+         (explain r tag (cat (work-path p name tag) ".log"))
+         acc)))))
+
+;; sh/run-parallel preserves job order. Refuse missing results even for compilation.
+(def- batch ((p Plan) (specs (list Job)) (label str)) -> (list Run)
+    (!io !fs-ro !exec !actors !try)
+  (let ((rs (sh/run-parallel (plan-jobs p) specs)))
+    (mc/check (fx= (len rs) (len specs)) (cat label " missing results"))
+    rs))
+
+;; A failed build stops the run here, long before it could look like a killed mutant.
+(def- built ((rs (list Run))) -> bool (!io !fs-ro !try)
+  (if (null rs) t
+    (let ((r (car rs)))
+      (if (and (fx= (at r 1) 0) (not (s/contains (cat (at r 2) (at r 3)) "[SKIP]"))) nil
+        (explain r "compile" ""))
+      (if (equal (at r 3) "") nil (print-err (at r 3)))
+      (built (cdr rs)))))
+
+;; Run independent suites concurrently, but never two widths of a suite at once.
+(def- parity ((p Plan) (ws (list i64)) (wave i64) (acc Tally)) -> Tally
+    (!io !fs !fs-ro !exec !actors !try)
+  (if (null ws) acc
+    (let* ((w (car ws)) (tag (cat "wave" (str wave) "-T" (str w)))
+           (rs (batch p (cells p (suites) tag w) tag)) (next (verify p rs tag w acc)))
+      (print (cat "[PASS] " tag ": " (str (fx- (at next 1) (at acc 1))) " passed, "
+                  (str (fx- (at next 2) (at acc 2))) " skipped"))
+      (parity p (cdr ws) wave next))))
+
+;; Fault, suite and the one oracle that must reject it. Each corrupts a real parallel result,
+;; and each pool fault reaches a different comparator.
+(def- controls () -> (list (tuple str str str))
+  (list (vec "bit" "pool" "pmap order") (vec "swap" "pool" "pmap-vec order")
+        (vec "drop" "pool" "pfold") (vec "bit" "acr" "ETS counter")
+        (vec "bit" "gc" "wave differs from serial")
+        (vec "bit" "dw_db" "group count or sum mismatch")))
+
+;; The widest cell of this suite that already passed here without a fault. A failure at any
+;; other width could be the width's own fault, not the injected one.
+(def- control-width ((wide (map str i64)) (name str)) -> i64
+  (or (get wide name) (error (cat "multicore: no passing baseline for " name))))
+
+;; Each control starts from the same images and inputs as the passing cells.
+(def- control-jobs ((p Plan) (wide (map str i64)) (cs (list (tuple str str str))))
+    -> (list Job) !fs
+  (if (null cs) nil
+    (let ((c (car cs)))
+      (cons (job p (at c 1) (cat "fault-" (at c 0)) (control-width wide (at c 1)) (at c 0))
+            (control-jobs p wide (cdr cs))))))
+
+;; Both the exit code and the named oracle must match. Anything else is a false kill.
+(def- control-verify ((p Plan) (cs (list (tuple str str str))) (rs (list Run)))
+    -> bool (!io !fs-ro !try)
+  (if (null cs) t
+    (let* ((c (car cs)) (r (car rs)) (tag (cat "fault-" (at c 0))))
+      (if (killed-p (at r 1) (at r 2) (at r 3) (at c 2)) nil
+        (progn
+          (print-err (cat "expected rc=1 and \"multicore: " (at c 2) "\""))
+          (explain r (cat "control " tag) (cat (work-path p (at c 1) tag) ".log"))))
+      (control-verify p (cdr cs) (cdr rs)))))
+
+;; SIGKILL a real spinning child, then require its suite, width, seed and step on record.
+(def- watchdog ((p Plan) (w i64) (r Run)) -> bool (!io !fs-ro !try)
+  (let* ((path (cat (work-path p "pool" "fault-hang") ".log")) (got (checkpoint path))
+         (want (cat "suite=pool T=" (str w) " seed=" (str (plan-seed p)) " ")))
+    (if (and (fx= (at r 1) 137) (equal (at r 2) "") (equal (at r 3) "") (s/starts-with got want)
+             (s/ends-with got " step=hang")) t
+      (progn (explain r "watchdog control" path) nil))))
+
+;; Non-vacuity gate for each suite's comparator and for the timeout diagnostics.
+(def- prove-controls ((p Plan) (wide (map str i64))) -> bool
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cs (controls)) (w (control-width wide "pool"))
+         (hang (job p "pool" "fault-hang" w "hang"))
+         (rs (batch p (cons hang (control-jobs p wide cs)) "controls")))
+    (watchdog p w (car rs))
+    (control-verify p cs (cdr rs))
+    (print (cat "[PASS] controls: " (str (len cs)) "/" (str (len cs))
+                " faults rejected by the named check at a passing width (pool T=" (str w)
+                "), hang killed at its last checkpoint"))))
+
+;; One line per suite: the checksum shared by all of its passing cells.
+(def- checksums ((base (map str str)) (xs (list (list str)))) -> str
+  (if (null xs) ""
+    (let ((name (car (car xs))))
+      (cat "MC " name " " (get-or base name "missing") "\n" (checksums base (cdr xs))))))
+
+;; Keep a single baseline for the entire stress matrix, not one per wave. Controls run right
+;; after the first wave. Every suite, width and wave must be accounted for.
+(def- matrix ((p Plan) (wave i64) (acc Tally)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((next (parity p (widths) wave acc))
+         (passes (at next 1)) (skips (at next 2)))
+    (if (fx= wave 1) (prove-controls p (at next 3)) nil)
+    (if (and (plan-stress p) (fx< wave 5))
+      (matrix p (fx+ wave 1) next)
+      (progn
+        (mc/check (fx= (fx+ passes skips) (fx* wave (fx* (len (widths)) (len (suites)))))
+                  "missing cells")
+        (print (cat (checksums (at next 0) (suites)) "[PASS] multicore parity: " (str passes)
+                    " passed, " (str skips) " skipped"
+                    (if (fx= skips 0) " (PASSED)" " (PASSED-WITH-SKIPS)")))
+        0))))
+
+;; The measured region is inside the binary. Validate the checksum on every sample.
+(def- sample ((p Plan) (w i64) (want str)) -> (pair str i64) (!exec !io)
+  (let* ((cmd (command p "pool" (work-path p "pool" "scale") w "" '("--" "scale")))
+         (r (sh/exec-cmd cmd "")) (fields (s/split-ws (at r 1))))
+    (mc/check (and (fx= (at r 0) 0) (equal (at r 2) "") (fx= (len fields) 3)
+                   (equal (car fields) "CPU") (s/digits-p (nth 1 fields))
+                   (or (equal want "") (mc/same want (nth 1 fields))))
+              (cat "scaling T=" (str w) ": " (str r)))
+    (cons (nth 1 fields) (or (s/parse-pos-int (nth 2 fields)) (error "bad timing")))))
+
+;; Reject a single outlier in either direction with the median of three processes.
+(def- median ((p Plan) (w i64) (want str)) -> (pair str i64) (!exec !io)
+  (let* ((r (sample p w want)) (key (car r)) (a (cdr r))
+         (b (cdr (sample p w key))) (c (cdr (sample p w key)))
+         (lo (if (fx< a b) a b)) (hi (if (fx< a b) b a))
+         (ns (cond ((fx< c lo) lo) ((fx> c hi) hi) (t c))))
+    (print (cat "CPU T=" (str w) " median_ns=" (str ns) " checksum=" key))
+    (cons key ns)))
+
+;; A modest 1.20x floor catches serial fallback without gating normal parity on time.
+(def- scale ((p Plan)) -> i64 (!exec !io)
+  (let ((cpus (plan-pool p)))
+    (if (fx< cpus 2)
+      (progn (print "[SKIP] scaling: fewer than two CPUs (PASSED-WITH-SKIPS)") 0)
+      (let* ((one (median p 1 "")) (small (median p (if (fx< cpus 4) cpus 4) (car one)))
+             (big (if (fx>= cpus 8) (median p 8 (car one)) small))
+             (floor (fx/ (fx* 5 (cdr one)) 6)))
+        (mc/check (and (fx<= (cdr small) floor) (fx<= (cdr big) floor))
+                  "CPU speedup below 1.20x")
+        (print "[PASS] scaling floor 1.20x")
+        0))))
+
+;; Print the skip record of every suite at one width. Return how many there were.
+(def- skip-suites ((xs (list (list str))) (w i64) (n i64)) -> i64 !io
+  (if (null xs) n
+    (progn (print (mc/skip-line (car (car xs)) w 0))
+           (skip-suites (cdr xs) w (fx+ n 1)))))
+
+;; The same for every width.
+(def- skip-cells ((ws (list i64)) (n i64)) -> i64 !io
+  (if (null ws) n
+    (skip-cells (cdr ws) (skip-suites (suites) (car ws) n))))
+
+;; Hosts without /proc/self/task cannot prove a width, so claim nothing: skip every cell, the
+;; controls and the scaling check before building or running anything.
+(def- skip-all ((scaling bool)) -> i64 !io
+  (let ((why "thread counts need /proc/self/task"))
+    (if scaling
+      (print (cat "[SKIP] scaling: " why " (PASSED-WITH-SKIPS)"))
+      (let ((n (skip-cells (widths) 0)))
+        (print (cat "[SKIP] controls: " why))
+        (print (cat "[SKIP] multicore parity: 0 passed, " (str n)
+                    " skipped (PASSED-WITH-SKIPS)"))))
+    0))
+
+;; Compile once in the directory that owns all child binaries and data files.
+(def- execute ((p Plan) (scaling bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (self-check)
+  (print (cat "seed=" (str (plan-seed p)) " pool threads=" (str (plan-pool p))))
+  (built (batch p (builds p (if scaling (list (car (suites))) (suites))) "compile"))
+  (if scaling (scale p)
+    (matrix p 1 (vec (map) 0 0 (map)))))
+
+;; Reject anything outside the documented seed range instead of truncating it.
+(def- read-seed () -> i64 !exec
+  (let ((n (s/parse-pos-int (or (sh/getenv "ALIEN_MC_SEED") "1"))))
+    (if (and (fixnump n) (fx<= n 4294967295)) n (error "multicore: invalid ALIEN_MC_SEED"))))
+
+;; Resolve the tools and the seed, then run inside a private temporary directory.
+(def- launch ((jobs i64) (stress bool) (scaling bool) (pool i64)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let ((tool (find-timeout)) (env (sh/which "env")) (seed (read-seed)))
+    (if (or (null tool) (null env))
+      (error "multicore: need env and GNU timeout or gtimeout (install coreutils)")
+      (sh/with-temp-dir "mc-parity"
+        (lambda ((dir str))
+          (execute (make-plan tool env dir jobs stress seed pool) scaling))))))
+
+;; Unknown options and conflicting modes are errors, never silent fast runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((spec (list (list "stress" 'flag nil nil "Five heavier waves")
+                     (list "scaling-check" 'flag nil nil "CPU scaling only")
+                     (list "jobs" 'pos-int "-j" 4 "Parallel suites (1..4)")))
+         (parsed (cli/parse-args (cdr (sys-argv)) spec)))
+    (mc/check (cli/ok-p parsed) (str (cdr parsed)))
+    (let* ((opts (cdr parsed))
+           (stress (get opts "stress"))
+           (scaling (get opts "scaling-check"))
+           (jobs (get opts "jobs"))
+           (pool (mc/pool-limit)))
+      (mc/check (and (null (get opts "_pos")) (not (and stress scaling)) (fx<= jobs 4))
+                "invalid mode/jobs")
+      (cond
+        ((get opts "help")
+         (progn (print "Usage: test-multicore [--stress|--scaling-check] [--jobs 1..4]") 0))
+        ;; Decide this before looking up tools: macOS children see no environment either.
+        ((fx= pool 0) (skip-all scaling))
+        (t (launch jobs stress scaling pool))))))

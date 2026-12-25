@@ -1,0 +1,102 @@
+;;; Run with a 64 KiB nursery. Keep transferred graphs rooted over subsequent waves.
+(import mc_common :as mc)
+
+;; Repeated references cross nursery boundaries while these chains are being built.
+(def- chain ((n i64) (seed i64) (anchor str) (acc (list vec))) -> (list vec)
+  (if (fx= n 0) acc
+    (chain (fx- n 1) seed anchor
+           (cons (vec anchor (mc/step (fx+ seed n)) (str n)) acc))))
+
+;; Validate each promoted node and its index, including the shared anchor.
+(def- inspect ((xs (list vec)) (i i64) (seed i64) (anchor str) (h i64)) -> i64
+  (if (null xs) (mc/mix h i)
+    (let ((node (car xs)))
+      (mc/check (and (equal (at node 0) anchor)
+                     (fx= (at node 1) (mc/step (fx+ seed i)))
+                     (equal (at node 2) (str i))) "promoted chain")
+      (inspect (cdr xs) (fx+ i 1) seed anchor (mc/mix h (at node 1))))))
+
+;; Keep the first chain alive over creation of another, then transfer a compact root.
+(def- churn ((x i64) (n i64)) -> vec
+  (let* ((s (cat "anchor-" (str x)))
+         (a (chain n x s nil))
+         (b (chain n (fx+ x 1) s nil))
+         (h (inspect a 1 x s (inspect b 1 (fx+ x 1) s 2166136261))))
+    (mc/check (and (fx= (len a) n) (fx= (len b) n)) "truncated chain")
+    (vec h (car a) (car b) s)))
+
+;; Reference each item independently, without borrowing a parallel output graph.
+(def- serial ((i i64) (n i64) (size i64) (acc (list vec))) -> vec
+  (if (fx= i n) (apply vec (reverse acc))
+    (serial (fx+ i 1) n size (cons (churn i size) acc))))
+
+;; Result spans several dispatch chunks. Re-submit first and last together as roots.
+(def- bridge ((xs vec)) -> vec
+  (let ((a (at xs 0)) (b (at xs (fx- (len xs) 1))))
+    (vec a b (put (map) 'edges (list b a)))))
+
+;; A fresh leaf strictly above one MiB, with wave-specific contents for reuse checks.
+(def- slab ((tag i64) (i i64)) -> i64-vec
+  (i64-vec-make 131101 (fx+ tag i)))
+
+;; Allocate one wave's leaves on the pool.
+(def- slabs ((tag i64)) -> vec
+  (pmap-vec (lambda ((i i64)) (slab tag i)) (vec 0 1 2 3)))
+
+;; Check full contents after further slab allocation, not just sentinel lanes.
+(def- slabs-ok ((leaves vec) (tag i64) (i i64)) -> bool
+  (if (fx= i 4) (fx= (len leaves) 4)
+    (and (equal (at leaves i) (slab tag i))
+         (slabs-ok leaves tag (fx+ i 1)))))
+
+;; Alternate short batches and serial intervals to let idle workers park and trim.
+(def- bursts ((n i64) (root vec) (h i64)) -> i64
+  (if (fx= n 0) h
+    (let* ((gap (mc/burn h 200000))
+           (xs (vec root root root root root root root root))
+           (ys (pmap-vec (lambda ((v vec)) (vec (at v 2) (at v 0) (at v 1))) xs))
+           (want (vec (at root 2) (at root 0) (at root 1))))
+      (mc/check (mc/same ys (vec want want want want want want want want))
+                "cross-chunk references")
+      (bursts (fx- n 1) root (mc/mix gap (at (at (at ys 0) 1) 0))))))
+
+;; Control fault: change one bit of the first task's digest inside the joined graph.
+(def- one-bit ((xs vec)) -> vec
+  (let ((v (at xs 0)))
+    (put xs 0 (vec (fxxor (at v 0) 1) (at v 1) (at v 2) (at v 3)))))
+
+;; Carry previous LOS leaves across allocation pressure and check every wave's digest. The
+;; first parallel churn is the first pool use of this process, and the thread count is taken
+;; right after it (seen = 0), so no other batch can start the workers in its place.
+(def- waves ((c mc/Cell) (left i64) (ids vec) (size i64) (want vec) (old vec) (prev i64)
+             (seen i64)) -> (pair i64 i64) (!io !fs !fs-ro !try)
+  (if (fx= left 0) (cons prev seen)
+    (let* ((step (mc/mark c (cat "waves-left-" (str left))))
+           (raw (pmap-vec (lambda ((x i64)) (churn x size)) ids))
+           (threads (if (fx= seen 0) (mc/witness c 0) seen))
+           (xs (if (equal (mc/cell-fault c) "") raw (one-bit raw)))
+           (fresh (slabs left))
+           (h (bursts 12 (bridge xs) 2166136261)))
+      (mc/check (mc/same want xs) "wave differs from serial")
+      (mc/check (slabs-ok old (fx+ left 1) 0) "recycled live slab")
+      (mc/check (slabs-ok fresh left 0) "fresh slab")
+      (mc/check (or (fx= prev -1) (fx= prev h)) "inconsistent waves")
+      (waves c (fx- left 1) ids size want fresh h threads))))
+
+;; Seed offsets shift every task id. More than 126 of them force chunked dispatch.
+(def- offsets ((xs (list i64)) (base i64)) -> (list i64)
+  (if (null xs) nil (cons (fx+ base (car xs)) (offsets (cdr xs) base))))
+
+;; Cross the 126-item direct-dispatch cutoff even in the fast configuration. Everything
+;; before the waves, the first live leaves included, is serial and leaves the pool unstarted.
+(def- body ((c mc/Cell)) -> (pair i64 i64) (!io !fs !fs-ro !try)
+  (let* ((size (if (mc/cell-stress c) 4096 1024)) (base (mc/cell-seed c))
+         (ids (apply vec (offsets (mc/indices 131 nil) base)))
+         (step (mc/mark c "serial"))
+         (want (serial base (fx+ base 131) size nil))
+         (old (vec (slab 4 0) (slab 4 1) (slab 4 2) (slab 4 3))))
+    (waves c 3 ids size want old -1 0)))
+
+;; The runner supplies --gc-size. This suite has no arguments of its own.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (mc/run "gc" (mc/pool-limit) body))

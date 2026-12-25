@@ -2616,6 +2616,19 @@ SAN_STRICT_FLAG ?=
 test-sanitizers: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/run_sanitizers_test.aln $(SAN_STRICT_FLAG)
 
+# Run the multi-core parity suite: exact results across worker widths, fault controls and a watchdog control.
+# Options: MULTICORE_ARGS='--stress | --scaling-check | --jobs N'; ALIEN_MC_SEED=<n> selects other inputs.
+# The suite is one process group with one temporary root. Exit, timeout or Ctrl-C stops the group and removes the root.
+.PHONY: test-multicore
+test-multicore: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	limit=$$(command -v timeout || command -v gtimeout) || { echo "ERROR: GNU timeout or gtimeout not found" >&2; exit 1; }; \
+	root=; trap 'set +u; [ -z "$$!" ] || kill -s KILL -- "-$$!" 2>/dev/null || :; [ -z "$$root" ] || rm -rf -- "$$root" || { sleep 1; rm -rf -- "$$root"; }' EXIT; \
+	trap 'set +u; [ -z "$$!" ] || kill "$$!" 2>/dev/null || :; exit 1' HUP INT TERM; \
+	root=$$(mktemp -d "$${TMPDIR:-/tmp}/mc-parity.XXXXXX"); \
+	TMPDIR="$$root" "$$limit" --kill-after=5 240 build/alien-run --lib-dir lib tests/multicore/run_multicore_tests.aln $(MULTICORE_ARGS) & \
+	wait "$$!"
+
 # Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite.
 # Override ACR_STRICT_FLAG=--strict to also fail on optional host-tool sub-check skips (e.g. gdb, OpenSSL 3.5+).
 ACR_STRICT_FLAG ?= --strict-stages

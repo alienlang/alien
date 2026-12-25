@@ -1,0 +1,355 @@
+;;; Exact AlienDW and AlienDB parity. Only scheduling depends on the requested width.
+;;; MC_DIR holds a private scratch child. MC_STRESS=1 increases the data sizes.
+
+(import result :as r)
+(import sh :as sh)
+(import mc_common :as mc)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.exec_agg :as agg)
+(import dw.exec_join :as join)
+(import dw.exec_par :as ep)
+(import dw.codec_parquet :as codec)
+(import data.parquet :as pq)
+(import db.types :as d)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.pager :as pg)
+(import db.vector :as v)
+(import db.fts :as ft)
+
+;; Never turn a failed operation into an empty reference result.
+(def- (dw-ok a) ((x (r/Result a s/DwErr))) -> a
+  (match x ((r/Ok y) y) ((r/Err e) (error (s/dw-err-msg e)))))
+
+;; Keep the database error when a shard fails.
+(def- (db-ok a) ((x (r/Result a d/DbErr))) -> a
+  (match x ((r/Ok y) y) ((r/Err e) (error (d/db-err-msg e)))))
+
+;; Unwrap Parquet and worker results at their call sites.
+(def- (must a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok y) y) ((r/Err e) (error e))))
+
+;; Compare all ranks, including ties and score bits, before folding IDs into the checksum.
+(def- ranks ((got (list (pair i64 f64))) (want (list (pair i64 f64)))
+             (left i64) (acc i64)) -> i64
+  (cond
+    ((fx= left 0) (if (and (null got) (null want)) acc (error "multicore: extra ranks")))
+    ((or (null got) (null want)) (error "multicore: short ranking"))
+    (t (let ((a (car got)) (b (car want)))
+         (if (and (fx= (car a) (car b)) (= (f64->bits (cdr a)) (f64->bits (cdr b))))
+           (ranks (cdr got) (cdr want) (fx- left 1) (fx+ acc (fx* left (car a))))
+           (error "multicore: rank or score mismatch"))))))
+
+;; This span forces two dense Q3 tiles; each full chunk visits every key once.
+(def- user-key ((i i64)) -> i64 (fx* i 113))
+
+;; Independent filters, integer quantities and dyadic amounts keep every sum exact.
+(def- events-chunk ((seed i64) (base i64) (i i64) (ts !i64-vec) (reg !i32-vec) (uid !i64-vec)
+                    (amt !f64-vec) (qty !i32-vec)) -> c/DwChunk
+  (if (fx= i 1021)
+    (c/make-dwchunk i
+      (s/dw-pvec-from-list
+        (list (c/ChunkI64 ts nil) (c/ChunkI32 reg nil) (c/ChunkI64 uid nil)
+              (c/ChunkF64 amt nil) (c/ChunkI32 qty nil))))
+    (let* ((g (fx+ base i)) (id (fxmod (fx* g 71) 1021))
+           (a (f64* 0.25 (f64 (fx+ 1 (mc/blend seed g 127))))))
+      (events-chunk seed base (fx+ i 1) (i64-vec-set ts i g)
+        (i32-vec-set reg i (fxmod g 13)) (i64-vec-set uid i (user-key id))
+        (f64-vec-set amt i a) (i32-vec-set qty i (fx+ 1 (fxmod g 9)))))))
+
+;; Separate zone maps let Q1 prune whole stripes and scan both boundary stripes.
+(def- events ((seed i64) (sc s/DwSchema) (sb i64-vec) (i i64) (n i64)
+              (out (pvec c/DwStripe))) -> c/DwTable
+  (if (fx= i n) (c/dw-table-from-stripes sc out)
+    (let* ((ch (events-chunk seed (fx* i 1021) 0 (i64-vec-make 1021 0) (i32-vec-make 1021 0)
+                 (i64-vec-make 1021 0) (s/dw-make-f64-vec-mut 1021 0.0) (i32-vec-make 1021 0)))
+           (stripe (c/dw-stripe-from-chunks sb sc (pvec-push (pvec-empty) ch) 0)))
+      (events seed sc sb (fx+ i 1) n (pvec-push out stripe)))))
+
+;; Seeded dimension attributes. The offset keeps tiers independent of segments.
+(def- segment ((seed i64) (k i64)) -> i64 (mc/blend seed k 11))
+(def- tier ((seed i64) (k i64)) -> i64 (mc/blend seed (fx+ k 65536) 5))
+
+;; Build the Q4 dimension in key order.
+(def- users ((seed i64) (i i64) (out (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx= i 1021) out
+    (let ((row (list (s/DwValI64 (user-key i)) (s/DwValI32 (segment seed i))
+                     (s/DwValI32 (tier seed i)))))
+      (users seed (fx+ i 1) (pvec-push out (s/dw-pvec-from-list row))))))
+
+;; Both decoders must return a present integer with the expected value.
+(def- cell-ok ((a pq/Column) (b pq/Column) (i i64) (value i64)) -> bool
+  (and (pq/column-valid? a i) (pq/column-valid? b i)
+       (= (pq/column-int a i) value) (= (pq/column-int b i) value)))
+
+;; Check every projected integer against the serial decoder and the input dimension, then
+;; fold both seeded attributes into the checksum.
+(def- pq-rows ((a (vec pq/Column)) (b (vec pq/Column)) (seed i64) (base i64) (i i64) (n i64)
+               (h i64)) -> i64
+  (if (fx= i n) h
+    (let ((k (fx+ base i)))
+      (if (and (cell-ok (at a 0) (at b 0) i (user-key k))
+               (cell-ok (at a 1) (at b 1) i (segment seed k))
+               (cell-ok (at a 2) (at b 2) i (tier seed k)))
+        (pq-rows a b seed base (fx+ i 1) n
+                 (mc/mix h (fx+ (fx* 11 (tier seed k)) (segment seed k))))
+        (error "multicore: Parquet cell mismatch")))))
+
+;; Enforce row-group order, lengths and the final short group, not just total rows.
+(def- pq-groups ((a (list pq/Batch)) (b (list pq/Batch)) (seed i64) (g i64) (base i64)
+                 (h i64)) -> i64
+  (cond
+    ((and (null a) (null b) (fx= g 17) (fx= base 1021)) h)
+    ((or (null a) (null b)) (error "multicore: Parquet row-group count"))
+    (t (let* ((x (car a)) (y (car b)) (n (pq/batch-rows x))
+              (cx (pq/batch-columns x)) (cy (pq/batch-columns y)))
+         (if (and (fx= g (pq/batch-group x)) (fx= g (pq/batch-group y))
+                  (fx= n (pq/batch-rows y)) (fx= n (if (fx= g 16) 45 61))
+                  (fx= (len cx) 3) (fx= (len cy) 3))
+           (pq-groups (cdr a) (cdr b) seed (fx+ g 1) (fx+ base n)
+                      (pq-rows cx cy seed base 0 n h))
+           (error "multicore: Parquet batch mismatch"))))))
+
+;; Read the same AlienDW export serially and through the native chunk task pool.
+(def- parquet ((dim c/DwTable) (seed i64)) -> i64
+  (let* ((bs (dw-ok (codec/dw-table->parquet dim (codec/PQ-CODEC-NONE) 61)))
+         (file (must (pq/open bs))) (ref (must (pq/read file)))
+         (got (must (pq/read-parallel file nil nil (pq/default-limits)))))
+    (pq-groups got ref seed 0 0 2166136261)))
+
+;; Compare every count and every sum bit for grouped scans and star joins.
+(def- groups ((got (pair i64-vec f64-vec)) (counts i64-vec) (sums f64-vec)
+              (n i64) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx= i n)
+     (if (and (fx= (i64-vec-len (car got)) n) (fx= (f64-vec-len (cdr got)) n)
+              (fx= (i64-vec-len counts) n) (fx= (f64-vec-len sums) n) (fx> acc 0))
+       acc (error "multicore: empty or misshapen groups")))
+    (t (let ((cnt (i64-vec-ref (car got) i)) (sum (f64-vec-ref (cdr got) i)))
+         (if (and (= cnt (i64-vec-ref counts i))
+                  (= (f64->bits sum) (f64->bits (f64-vec-ref sums i))))
+           (groups got counts sums n (fx+ i 1)
+             (fx+ acc (fx* (fx+ i 1) (fx+ cnt (f64->int (f64* 4.0 sum))))))
+           (error "multicore: group count or sum mismatch"))))))
+
+;; Control fault: one extra row in the first group of the parallel result.
+(def- one-row ((got (pair i64-vec f64-vec))) -> (pair i64-vec f64-vec)
+  (let ((cs (car got)))
+    (cons (i64-vec-set cs 0 (fx+ 1 (i64-vec-ref cs 0))) (cdr got))))
+
+;; Execute all four operators on one fact table with independent serial references. Only Q1
+;; has used the pool when the witness runs, so AlienDW itself must have split the work.
+(def- warehouse ((cell mc/Cell) (chunks i64)) -> (pair i64 i64) (!io !fs !fs-ro !actors !try)
+  (let* ((w (mc/cell-width cell)) (seed (mc/cell-seed cell)) (fault (not (equal (mc/cell-fault cell) "")))
+         (step1 (mc/mark cell "dw-tables"))
+         (sb (s/dw-sbbf-make-table)) (cfg (s/dw-default-config))
+         (uid (s/make-dwcoldef "uid" (s/DwI64) nil))
+         (ec (list (s/make-dwcoldef "ts" (s/DwI64) nil)
+                   (s/make-dwcoldef "region" (s/DwI32) nil) uid
+                   (s/make-dwcoldef "amount" (s/DwF64) nil)
+                   (s/make-dwcoldef "qty" (s/DwI32) nil)))
+         (uc (list uid (s/make-dwcoldef "segment" (s/DwI32) nil)
+                       (s/make-dwcoldef "tier" (s/DwI32) nil)))
+         (es (dw-ok (s/dw-make-schema "events" (s/dw-pvec-from-list ec) (pvec-empty))))
+         (us (dw-ok (s/dw-make-schema "users" (s/dw-pvec-from-list uc) (pvec-empty))))
+         (ev (events seed es sb 0 chunks (pvec-empty)))
+         (dim (c/dw-build-table-from-rows sb us (users seed 0 (pvec-empty)) 0))
+         (hi (fx- (c/dwtable-total-rows ev) 1341))
+         (step2 (mc/mark cell "dw-q1"))
+         (a (agg/dw-exec-q1-vectorized ev 0 1 3 4 1157 hi 3 10.5))
+         (b (ep/dw-par-q1 ev 0 1 3 4 1157 hi 3 10.5 w)) (seen (mc/witness cell 0))
+         (q1 (if (and (fx> (at b 0) 0) (fx= (at a 0) (at b 0)) (fx= (at a 2) (at b 2))
+                      (= (f64->bits (at a 1)) (f64->bits (at b 1))))
+               (fx+ (at b 2) (f64->int (f64* 4.0 (at b 1)))) (error "multicore: Q1 mismatch")))
+         (step3 (mc/mark cell "dw-q2"))
+         (direct (dw-ok (agg/dw-exec-q2-direct-i32 ev 1 3 13)))
+         (par2 (ep/dw-par-q2 ev 1 3 13 w))
+         (q2 (groups (if fault (one-row par2) par2) (at direct 0) (at direct 1) 13 0 0))
+         (step4 (mc/mark cell "dw-q3"))
+         (top (agg/dw-exec-radix-group-topn sb cfg ev 2 3 37))
+         (q3 (ranks (ep/dw-par-q3-topn sb cfg ev 2 3 37 w) top 37 0))
+         (step5 (mc/mark cell "dw-q4"))
+         (star (join/dw-exec-q4-star-join sb cfg ev dim 0 2 3 0 1 2 2 1157 11))
+         (par (ep/dw-par-q4-star-join sb cfg ev dim 0 2 3 0 1 2 2 1157 11 w))
+         (q4 (groups par (car star) (cdr star) 11 0 0))
+         (step6 (mc/mark cell "dw-parquet")))
+    (cons (+ q1 q2 q3 q4 (parquet dim seed)) seen)))
+
+;; Shards share a schema, but their payloads must never be interchangeable.
+(def- accounts () -> d/TableSchema
+  (d/make-tableschema 1 "accounts" 1 "id"
+    (list (d/make-coldef "id" 'i64 nil "") (d/make-coldef "balance" 'i64 nil ""))
+    nil 'local))
+
+;; Give each version a distinct balance at every key.
+(def- balance ((base i64) (k i64)) -> i64 (fx+ base (fx* 17 k)))
+
+;; Use the same primary key in the row header and payload.
+(def- account ((base i64) (k i64)) -> d/DbRow
+  (d/make-dbrow k (vec (d/DbInt k) (d/DbInt (balance base k)))))
+
+;; Check every row and both columns against the model, including the snapshot cardinality.
+(def- snapshot ((snap st/DbSnap) (base i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx= i n)
+    (if (fx= (st/db-snap-count snap 1) n) acc (error "multicore: snapshot count"))
+    (let ((row (db-ok (st/db-snap-get snap 1 i))))
+      (if (equal row (account base i))
+        (snapshot snap base (fx+ i 1) n (fx+ acc (balance base i)))
+        (error "multicore: snapshot row mismatch")))))
+
+;; A writer stages a whole new version while the reader retains its lease.
+(def- stage ((tx st/DbTxn) (base i64) (i i64) (n i64)) -> st/DbTxn
+  (if (fx= i n) tx
+    (stage (db-ok (st/db-txn-put tx 1 (account base i))) base (fx+ i 1) n)))
+
+;; One writer commits while a second stages conflicting writes and an old reader scans.
+(def- mvcc ((eng st/DbEngine) (base i64) (n i64)) -> i64
+  (let* ((rd (st/db-begin-si eng 1 100)) (wa (st/db-begin-si (car rd) 2 100))
+         (wb (st/db-begin-si (car wa) 3 100)) (old (st/dbtxn-base-snap (cdr rd)))
+         (next (fx+ base 1)))
+    (par-let ((seen (snapshot old base 0 n 0))
+              (won (car (db-ok (st/db-commit-si (car wb) (stage (cdr wa) next 0 n) 4))))
+              (other (stage (cdr wb) (fx+ base 2) 0 n)))
+      (let* ((fresh (snapshot (st/dbengine-snap won) next 0 n 0))
+             (again (snapshot old base 0 n 0))
+             (conflict (match (st/db-commit-si won other 5)
+                         ((r/Err (d/DbErrConflict _)) t) (_ nil))))
+        (if (and conflict (fx= seen again) (fx= fresh (fx+ seen n)))
+          (fx+ seen fresh) (error "multicore: snapshot isolation"))))))
+
+;; Commit distinct records to a real WAL, leaving the final buffered tail for close.
+(def- append-rows ((db wal/WalDb) (base i64) (i i64) (n i64)) -> wal/WalDb (!fs)
+  (if (fx= i n) db
+    (let ((next (db-ok (wal/disk-db-commit-buffered db 1 (account base i)))))
+      (append-rows next base (fx+ i 1) n))))
+
+;; Recover from disk, not the writer's in-memory snapshot.
+(def- log-shard ((dir str) (id i64) (base i64) (n i64)) -> i64 (!fs !fs-ro !try)
+  (let* ((_ (sys-mkdir dir)) (uuid (cat "0123456789abcd" (str (fx+ 10 id))))
+         (db (db-ok (wal/wal-db-create dir uuid (wal/WalSyncBuffered) 10000)))
+         (ready (db-ok (wal/wal-db-create-table db (accounts))))
+         (mid (fx/ n 2))
+         (flushed (db-ok (wal/wal-db-flush (append-rows ready base 0 mid) t)))
+         (full (append-rows flushed base mid n)) (live (wal/waldb-snap full))
+         (eng (wal/waldb-engine full)) (closed (db-ok (wal/wal-db-close full)))
+         (replay (db-ok (wal/wal-db-recover dir)))
+         (sum (snapshot replay base 0 n 0)))
+    (if (and closed (equal uuid (st/dbsnap-db-uuid replay))
+             (fx= (st/dbsnap-tx-id live) (st/dbsnap-tx-id replay))
+             (fx= (st/dbsnap-lsn live) (st/dbsnap-lsn replay)))
+      (fx+ sum (mvcc eng base n)) (error "multicore: WAL replay"))))
+
+;; Fill more leaf pages than fit in the eight-frame pool.
+(def- fill-pages ((pool !i64-vec) (base i64) (i i64) (n i64))
+    -> !i64-vec (!fs !fs-ro !try)
+  (if (fx= i n) (pg/pager-commit pool)
+    (fill-pages (pg/pager-put pool i (balance base i)) base (fx+ i 1) n)))
+
+;; Probe in a permutation of the power-of-two key space to force page replacement.
+(def- probe-pages ((pool !i64-vec) (base i64) (i i64) (n i64) (sum i64))
+    -> i64 (!fs !fs-ro !try)
+  (if (fx= i n)
+    (let* ((rows (i64-vec-ref pool (pg/pager-ix-rows)))
+           (ev (i64-vec-ref pool (pg/pager-ix-evicts))) (rc (pg/pager-close pool)))
+      (if (and (fx= rc 0) (fx= rows n) (fx> ev 0)) sum (error "multicore: pager pool")))
+    (let* ((key (fxmod (fx* i 7919) n)) ((p !i64-vec) (pg/pager-get pool key))
+           (value (i64-vec-ref p (pg/pager-ix-val))))
+      (if (and (fx= (i64-vec-ref p (pg/pager-ix-err)) 0)
+               (fx= (i64-vec-ref p (pg/pager-ix-found)) 1) (fx= value (balance base key)))
+        (probe-pages p base (fx+ i 1) n (fx+ sum value))
+        (error "multicore: pager lookup")))))
+
+;; Close and reopen each pool so all probes hit the persisted B+Tree.
+(def- page-shard ((dir str) (base i64) (n i64)) -> i64 (!fs !fs-ro !try)
+  (let* (((p !i64-vec) (fill-pages (pg/pager-open dir 8 0) base 0 n))
+         (rc (pg/pager-close p)))
+    (if (fx= rc 0) (probe-pages (pg/pager-open dir 8 0) base 0 n 0)
+      (error "multicore: pager close"))))
+
+;; Keep the same sixteen independent databases at every width, including T=1.
+(def- shards ((root str) (seed i64) (i i64) (w i64) (scale i64) (sum i64)) -> i64
+    (!fs !fs-ro !try)
+  (if (fx>= i 16) sum
+    (let* ((base (fx+ seed (fx* (fx+ i 1) 100000)))
+           (a (log-shard (cat root "/wal" (str i)) i base (fx* scale 64)))
+           (b (page-shard (cat root "/pg" (str i)) base (fx* scale 2048))))
+      (shards root seed (fx+ i w) w scale (+ sum a b)))))
+
+;; Report failures as well as successes, so a failed writer cannot strand its parent.
+(def- writer ((root str) (seed i64) (id i64) (w i64) (scale i64)
+              (parent (pid (pair i64 (r/Result i64 str)))))
+    -> i64 (!fs !fs-ro !try !actors)
+  (let* ((x (xa-try (lambda () -> i64 (shards root seed id w scale 0))))
+         (_ (send parent (cons id (r/from-try x)))))
+    0))
+
+;; Dispatch disjoint strided shard assignments before waiting on any writer.
+(def- launch ((root str) (seed i64) (id i64) (w i64) (scale i64)) -> i64
+    (!fs !fs-ro !try !actors)
+  (if (fx= id w) w
+    (let ((_ (spawn writer (list root seed id w scale (self)))))
+      (launch root seed (fx+ id 1) w scale))))
+
+;; Accept exactly one completion per writer, independent of arrival order.
+(def- collect ((pending i64) (sum i64)) -> i64 (!actors)
+  (if (fx= pending 0) sum
+    (let ((msg (recv-timeout 30000)))
+      (if (and (pairp msg) (eq (car msg) 'ok))
+        (let* ((pr (cdr msg)) (bit (fxshl 1 (car pr))))
+          (if (fx= (fxand pending bit) 0) (error "multicore: unexpected DB writer")
+            (collect (fx- pending bit) (fx+ sum (must (cdr pr))))))
+        (error "multicore: DB writer timeout")))))
+
+;; Seeded, distinct vectors: the first lane is the id and every lane is an exact f32.
+(def- point ((seed i64) (i i64)) -> f32-vec
+  (f32-vec-from-list (list (f64 i) (f64 (mc/blend seed i 61))
+                           (f64 (mc/blend seed (fx+ i 65536) 89)) 1.0)))
+
+;; Build indexes with related IDs but different rankings for text and distance. Seeded term
+;; repeats change the scores, never which documents match.
+(def- corpus ((seed i64) (i i64) (vs (!vec f32-vec)) (docs (!vec str)) (ids (!vec i64)))
+    -> (tuple (vec f32-vec) (vec str) (vec i64))
+  (if (fx< i 0) (vec vs docs ids)
+    (let ((doc (cat (if (fx= (fxmod i 3) 0) "red apple apple" "green apple pear")
+                    (if (fx= (mc/blend seed i 2) 0) "" " apple"))))
+      (corpus seed (fx- i 1) (vec-set vs i (point seed i)) (vec-set docs i doc) (vec-set ids i i)))))
+
+;; Every task queries the same immutable HNSW graph and BM25 postings.
+(def- search ((h v/HnswIndex) (f ft/FtsIndex) (seed i64) (i i64)) -> (list (pair i64 f64))
+  (if (fx= (fxmod i 2) 0)
+    (v/hnsw-search h (point seed i) 7 32)
+    (ft/fts-search-bm25 f (if (fx= (fxmod i 4) 1) "red apple" "pear") 7)))
+
+;; Compare each concurrent query with its serial counterpart, not an aggregate recall score.
+(def- verify-search ((h v/HnswIndex) (f ft/FtsIndex) (seed i64)
+                     (got (vec (list (pair i64 f64)))) (i i64) (acc i64)) -> i64
+  (if (fx< i 0) acc
+    (verify-search h f seed got (fx- i 1) (ranks (at got i) (search h f seed i) 7 acc))))
+
+;; Materialize the complete result set before serial replay.
+(def- queries ((seed i64) (n i64)) -> i64
+  (let* ((data (corpus seed (fx- n 1) (vec-make n (point seed 0)) (vec-make n "") (vec-make n 0)))
+         (h (v/hnsw-build-batch (v/VecDistL2) 4 8 32 (at data 0)))
+         (f (ft/fts-build (ft/fts-config-default) (at data 1)))
+         (got (pmap-vec (lambda ((i i64)) -> (list (pair i64 f64)) (search h f seed i))
+                        (at data 2))))
+    (if (fx= (len got) n)
+      (verify-search h f seed got (fx- n 1) 0)
+      (error "multicore: query count"))))
+
+;; Only remove the private child, never the caller's MC_DIR.
+(def- body ((c mc/Cell)) -> (pair i64 i64) (!io !exec !actors !fs !fs-ro !try)
+  (let* ((w (mc/cell-width c)) (seed (mc/cell-seed c)) (scale (if (mc/cell-stress c) 4 1))
+         (dw (warehouse c (fx* 19 scale)))
+         (step1 (mc/mark c "search")) (index (queries seed (fx* 96 scale)))
+         (tmp (sh/resolve-scratch-dir (sh/getenv "MC_DIR") "mc-dw-db"))
+         (root (if (null tmp) (error "multicore: invalid MC_DIR") (car tmp)))
+         (step2 (mc/mark c (cat "db-writers-" (str w))))
+         (jobs (launch root seed 0 w scale))
+         (checksum (+ (car dw) index (collect (fx- (fxshl 1 jobs) 1) 0))))
+    (if (sh/rm-rf root) (cons checksum (cdr dw)) (error "multicore: scratch cleanup"))))
+
+;; Each writer thread owns whole shards. The query operators split by the same width.
+(def xa-cli-main () -> i64 (!io !exec !actors !fs !fs-ro !try)
+  (mc/run "dw_db" (mc/pool-limit) body))
