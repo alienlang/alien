@@ -581,39 +581,19 @@
                               (fx+ s127 (fxor d1 (fxor (fxshl d2 16) (fxshl d7 32))))
                               (fx+ s1112 (fxor d11 (fxshl d12 16)))))))
 
-  ;; Direct-raw opaque border row y = 0 (x = 1..w-1).
-  (def- pred-row0-raw! ((raw u8-vec) (o i64) (x i64) (w i64) (lr i64) (lg i64) (lb i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= x w)
+  ;; Direct-raw opaque border line (row y=0 with di=1 or col x=0 with di=w) with fused Subtract-Green.
+  (def- pred-line-raw! ((raw u8-vec) (i i64) (di i64) (rem i64) (prev i64) (out !i32-vec)) -> !i32-vec
+    (if (fx<= rem 0)
       out
-      (let* ((u (u8-vec-u32-at raw o))
-             (pr (fxand u 255)) (pg (fxand (fxshr u 8) 255)) (pb (fxand (fxshr u 16) 255))
-             (dg (fxand (fx- pg lg) 255))
-             (dr (fxand (fx- (fx- pr lr) dg) 255))
-             (db (fxand (fx- (fx- pb lb) dg) 255)))
-        (pred-row0-raw! raw (fx+ o 4) (fx+ x 1) w pr pg pb
-                        (i32-vec-set out x (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))))))
-
-  ;; Direct-raw opaque border column x = 0 (y = 1..h-1).
-  (def- pred-col0-raw! ((raw u8-vec) (w i64) (w4 i64) (y i64) (h i64) (tr i64) (tg i64) (tb i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= y h)
-      out
-      (let* ((i (fx* y w))
-             (u (u8-vec-u32-at raw (fx* y w4)))
-             (pr (fxand u 255)) (pg (fxand (fxshr u 8) 255)) (pb (fxand (fxshr u 16) 255))
-             (dg (fxand (fx- pg tg) 255))
-             (dr (fxand (fx- (fx- pr tr) dg) 255))
-             (db (fxand (fx- (fx- pb tb) dg) 255)))
-        (pred-col0-raw! raw w w4 (fx+ y 1) h pr pg pb
-                        (i32-vec-set out i (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))))))
+      (let ((u (u8-vec-u32-at raw (fxshl i 2))))
+        (pred-line-raw! raw (fx+ i di) di (fx- rem 1) u (i32-vec-set out i (sub-rgba-sg-op u prev))))))
 
   ;; Direct-raw opaque border residuals (y = 0 and x = 0) with fused Subtract-Green (zero argb alloc!).
   (def- pred-borders-raw! ((raw u8-vec) (w i64) (h i64) (out !i32-vec)) -> !i32-vec
     (let* ((u0 (u8-vec-u32-at raw 0))
-           (r0 (fxand u0 255)) (g0 (fxand (fxshr u0 8) 255)) (b0 (fxand (fxshr u0 16) 255))
-           (dr0 (fxand (fx- r0 g0) 255)) (db0 (fxand (fx- b0 g0) 255))
-           ((o0 !i32-vec) (i32-vec-set out 0 (fxor (fxshl dr0 16) (fxor (fxshl g0 8) db0))))
-           ((o1 !i32-vec) (pred-row0-raw! raw 4 1 w r0 g0 b0 o0)))
-      (pred-col0-raw! raw w (fxshl w 2) 1 h r0 g0 b0 o1)))
+           ((o0 !i32-vec) (i32-vec-set out 0 (sub-rgba-sg-op u0 4278190080)))
+           ((o1 !i32-vec) (pred-line-raw! raw 1 1 (fx- w 1) u0 o0)))
+      (pred-line-raw! raw w w (fx- h 1) u0 o1)))
 
   ;; Packs RGBA8 residual (u - pr) with fused Subtract-Green into signed ARGB i32 word (exact for opaque and alpha).
   (def- sub-rgba-sg ((u i64) (pr i64)) -> i64
@@ -623,27 +603,19 @@
            (db (fxand (fx- (fx- (fxshr u 16) (fxshr pr 16)) dg) 255)))
       (fxor (fxshl (fx- (fxxor da 128) 128) 24) (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))))
 
-  ;; Direct-raw alpha border row y = 0 (x = 1..w-1) with fused Subtract-Green.
-  (def- pred-row0-raw-a! ((raw u8-vec) (x i64) (w i64) (lu i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= x w)
+  ;; Direct-raw alpha border line (row y=0 with di=1 or col x=0 with di=w) with fused Subtract-Green.
+  (def- pred-line-raw-a! ((raw u8-vec) (i i64) (di i64) (rem i64) (prev i64) (out !i32-vec)) -> !i32-vec
+    (if (fx<= rem 0)
       out
-      (let ((u (u8-vec-u32-at raw (fxshl x 2))))
-        (pred-row0-raw-a! raw (fx+ x 1) w u (i32-vec-set out x (sub-rgba-sg u lu))))))
-
-  ;; Direct-raw alpha border column x = 0 (y = 1..h-1) with fused Subtract-Green.
-  (def- pred-col0-raw-a! ((raw u8-vec) (w i64) (y i64) (h i64) (tu i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= y h)
-      out
-      (let* ((i (fx* y w))
-             (u (u8-vec-u32-at raw (fxshl i 2))))
-        (pred-col0-raw-a! raw w (fx+ y 1) h u (i32-vec-set out i (sub-rgba-sg u tu))))))
+      (let ((u (u8-vec-u32-at raw (fxshl i 2))))
+        (pred-line-raw-a! raw (fx+ i di) di (fx- rem 1) u (i32-vec-set out i (sub-rgba-sg u prev))))))
 
   ;; Direct-raw alpha border residuals (y = 0 and x = 0) with fused Subtract-Green.
   (def- pred-borders-raw-a! ((raw u8-vec) (w i64) (h i64) (out !i32-vec)) -> !i32-vec
     (let* ((u0 (u8-vec-u32-at raw 0))
            ((o0 !i32-vec) (i32-vec-set out 0 (sub-rgba-sg u0 4278190080)))
-           ((o1 !i32-vec) (pred-row0-raw-a! raw 1 w u0 o0)))
-      (pred-col0-raw-a! raw w 1 h u0 o1)))
+           ((o1 !i32-vec) (pred-line-raw-a! raw 1 1 (fx- w 1) u0 o0)))
+      (pred-line-raw-a! raw w w (fx- h 1) u0 o1)))
 
   ;; Packs constant-alpha RGBA8 residual (u - pr) with fused Subtract-Green into signed ARGB i32 word (da == 0).
   (defmacro sub-rgba-sg-op (u pr)
@@ -722,12 +694,13 @@
                    (cols (fxand (fxshr geom 5) 31)))
                (tile-m7-raw! raw ni (fx+ ni cols) (fx- geom 1) (u8-vec-u32-at raw (fx- (fxshl ni 2) 4)) out))))))))
 
-  ;; Whole-tile constant-alpha mode 11 (Select): out at param #0 (zero PWF check), dedicated loop.
-  (def- tile-m11-raw! ((out !i32-vec) (raw u8-vec) (i i64) (end i64) (geom i64) (l i64) (tl i64)) -> !i32-vec
+  ;; Whole-tile constant-alpha mode 11 (Select): 6 GP params (0 TLS spills!, ltl = ((l&0xffffff)<<24)|(tl&0xffffff)).
+  (def- tile-m11-raw! ((out !i32-vec) (raw u8-vec) (i i64) (end i64) (geom i64) (ltl i64)) -> !i32-vec
     (let ((w4 (fxshr geom 25)))
       (if (fx< i end)
         (let* ((o (fxshl i 2))
                (u (u8-vec-u32-at raw o)) (tu (u8-vec-u32-at raw (fx- o w4)))
+               (l (fxshr ltl 24)) (tl (fxand ltl 16777215))
                (st (fx+ (fx+ (adiff (fxand tu 255) (fxand tl 255))
                              (adiff (fxand (fxshr tu 8) 255) (fxand (fxshr tl 8) 255)))
                         (adiff (fxand (fxshr tu 16) 255) (fxand (fxshr tl 16) 255))))
@@ -735,7 +708,8 @@
                              (adiff (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255)))
                         (adiff (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255))))
                (pr (if (fx< st sl) l tu)))
-          (tile-m11-raw! (i32-vec-set out i (sub-rgba-sg-op u pr)) raw (fx+ i 1) end geom u tu))
+          (tile-m11-raw! (i32-vec-set out i (sub-rgba-sg-op u pr)) raw (fx+ i 1) end geom
+                         (fxor (fxshl (fxand u 16777215) 24) (fxand tu 16777215))))
         (let ((yr (fx- (fxand geom 31) 1)))
           (if (fx<= yr 0)
             out
@@ -743,7 +717,8 @@
                    (cols (fxand (fxshr geom 5) 31))
                    (no (fxshl ni 2)))
               (tile-m11-raw! out raw ni (fx+ ni cols) (fx- geom 1)
-                             (u8-vec-u32-at raw (fx- no 4)) (u8-vec-u32-at raw (fx- (fx- no w4) 4)))))))))
+                             (fxor (fxshl (fxand (u8-vec-u32-at raw (fx- no 4)) 16777215) 24)
+                                   (fxand (u8-vec-u32-at raw (fx- (fx- no w4) 4)) 16777215)))))))))
 
   ;; Whole-tile constant-alpha mode 12 (ClampAddSubtractFull): out at param #0 (zero PWF), combined 3-ch no-clamp fast path.
   (def- tile-m12-raw! ((out !i32-vec) (raw u8-vec) (i i64) (end i64) (geom i64) (drl i64) (dgl i64) (dbl i64)) -> !i32-vec
@@ -823,6 +798,21 @@
   ;; Result of Preset-0 forward predictor pass (residuals, predictor sub-image, remaining work).
   (struct PredP0Res (out i32-vec) (psub i32-vec) (rem i64))
 
+  ;; Shared constant-alpha 16x16 tile predictor dispatch for opaque & const-alpha tiles (saves duplicate AArch64 -Os .text!).
+  (def- apply-tile-op-raw! ((bm i64) (raw u8-vec) (w4 i64) (i0 i64) (i1 i64) (o0 i64) (geom i64) (out !i32-vec)) -> !i32-vec
+    (case bm
+      (1 (tile-m1-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
+      (2 (tile-m2-raw! raw w4 i0 i1 geom out))
+      (7 (tile-m7-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
+      (11 (tile-m11-raw! out raw i0 i1 geom
+                         (fxor (fxshl (fxand (u8-vec-u32-at raw (fx- o0 4)) 16777215) 24)
+                               (fxand (u8-vec-u32-at raw (fx- (fx- o0 w4) 4)) 16777215))))
+      (else (let ((l (u8-vec-u32-at raw (fx- o0 4))) (tl (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
+              (tile-m12-raw! out raw i0 i1 geom
+                             (fx- (fxand l 255) (fxand tl 255))
+                             (fx- (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255))
+                             (fx- (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255)))))))
+
   ;; Walks preset-0 16x16 tiles directly on raw opaque RGBA8 (zero argb allocation or pack-argb-u8! pass!).
   (def- pred-tiles-p0-raw! ((raw u8-vec) (w i64) (h i64) (tw i64) (th i64) (tx i64) (ty i64)
                             (out !i32-vec) (psub !i32-vec) (rem i64)) -> PredP0Res
@@ -847,18 +837,7 @@
                       (i0 (fx+ (fx* y0 w) x0)) (i1 (fx+ i0 cols)) (o0 (fxshl i0 2))
                       (bm (pred-sad5-raw-loop raw w4 o0 (fxor (fxshl nr 8) (fxor (fxshl nc 4) nc)) 0 0))
                       (geom (fxor (fxshl w4 25) (fxor (fxshl (fx- w cols) 10) (fxor (fxshl cols 5) rows))))
-                      ((out1 !i32-vec)
-                       (case bm
-                         (1 (tile-m1-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
-                         (2 (tile-m2-raw! raw w4 i0 i1 geom out))
-                         (7 (tile-m7-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
-                         (11 (tile-m11-raw! out raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4))
-                                            (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
-                         (else (let ((l (u8-vec-u32-at raw (fx- o0 4))) (tl (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
-                                 (tile-m12-raw! out raw i0 i1 geom
-                                                (fx- (fxand l 255) (fxand tl 255))
-                                                (fx- (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255))
-                                                (fx- (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255)))))))
+                      ((out1 !i32-vec) (apply-tile-op-raw! bm raw w4 i0 i1 o0 geom out))
                       ((psub1 !i32-vec) (i32-vec-set psub (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl bm 8)))))
                  (pred-tiles-p0-raw! raw w h tw th (fx+ tx 1) ty out1 psub1 rem1)))))))))
 
@@ -895,17 +874,7 @@
                       ((out1 !i32-vec)
                        (if const-a
                          (let ((geom (fxor (fxshl w4 25) (fxor (fxshl (fx- w cols) 10) (fxor (fxshl cols 5) rows)))))
-                           (case bm
-                             (1 (tile-m1-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
-                             (2 (tile-m2-raw! raw w4 i0 i1 geom out))
-                             (7 (tile-m7-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
-                             (11 (tile-m11-raw! out raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4))
-                                                (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
-                             (else (let ((l (u8-vec-u32-at raw (fx- o0 4))) (tl (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
-                                     (tile-m12-raw! out raw i0 i1 geom
-                                                    (fx- (fxand l 255) (fxand tl 255))
-                                                    (fx- (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255))
-                                                    (fx- (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255)))))))
+                           (apply-tile-op-raw! bm raw w4 i0 i1 o0 geom out))
                          (let ((geom (fxor (fxshl (fx- w cols) 16) (fxor (fxshl cols 5) rows))))
                            (pred-apply-p0-raw-a-tile! raw w4 bm i0 i1 geom out))))
                       ((psub1 !i32-vec) (i32-vec-set psub (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl bm 8)))))
@@ -968,6 +937,15 @@
       ((not (fx= (i32-vec-ref src (fx+ i k)) (i32-vec-ref src (fx+ cand k)))) k)
       (t (extend-match-fast src i cand (fx+ k 1) max-len))))
 
+  ;; Fast short-match pre-check avoiding extend-match-fast's Loop-BCE preheader on common 2..4-pixel P0 matches.
+  (def- extend-match-short ((src i32-vec) (i i64) (cand i64) (k i64) (mlim i64)) -> i64
+    (cond
+      ((fx>= k mlim) k)
+      ((not (fx= (i32-vec-ref src (fx+ i k)) (i32-vec-ref src (fx+ cand k)))) k)
+      ((fx>= (fx+ k 1) mlim) (fx+ k 1))
+      ((not (fx= (i32-vec-ref src (fx+ i (fx+ k 1))) (i32-vec-ref src (fx+ cand (fx+ k 1))))) (fx+ k 1))
+      (t (extend-match-fast src i cand (fx+ k 2) mlim))))
+
   ;; Result of fused Preset-0 LZ77 + Histogram (packed tok i32-vec + hh where hist lives at [4096..5440) opaque / [8192..9536) alpha).
   (struct LzOpRes (tok i32-vec) (hh i32-vec) (ntok i64))
 
@@ -986,34 +964,42 @@
         (lz-p0-op-tail! src (fx+ i 1) n (fx+ ntok 1) (i32-vec-set h3 ntok px)))))
 
   ;; Shared cold-path match verifier + extender + 2D distance coder for fused Preset-0 LZ77 loops.
-  ;; Returns (bl << 18) | dcode if match is worth taking, or 0 on miss (keeps hot LZ77 loops tiny & spill-free!).
+  ;; Returns (bl << 18) | dcode if match is worth taking, or 0 on miss (starts k0 past already-verified pixels).
   (def- lz-p0-try-match ((cfg LzCfg) (src i32-vec) (i i64) (px0 i64) (px1 i64) (px2 i64) (e1 i64) (rle? bool)) -> i64
     (let* ((cand (if rle? (fx- i 1) (fx- (fxand e1 33554431) 1)))
            (d (fx- i cand))
            (left (fx- (lzcfg-n cfg) i))
            (mlim (if (fx> left 4096) 4096 left))
-           (ok? (and (fx>= cand 0) (fx> d 0) (fx<= d 65536)
-                     (or rle?
-                         (and (fx= (i32-vec-ref src cand) px0)
-                              (fx= (i32-vec-ref src (fx+ cand 1)) px1)
-                              (fx= (i32-vec-ref src (fx+ cand 2)) px2)
-                              (or (fx<= d (fx+ (fxshl (lzcfg-w cfg) 3) 8))
-                                  (and (fx>= mlim 4) (fx= (i32-vec-ref src (fx+ cand 3)) (i32-vec-ref src (fx+ i 3)))
-                                       (or (fx<= d 16384)
-                                           (and (fx>= mlim 5) (fx= (i32-vec-ref src (fx+ cand 4)) (i32-vec-ref src (fx+ i 4)))))))))))
-           (bl (if ok? (extend-match-fast src i cand (if rle? 2 3) mlim) 0)))
+           (k0
+            (cond
+              ((or (fx< cand 0) (fx<= d 0) (fx> d 65536)) 0)
+              (rle? 2)
+              ((not (and (fx= (i32-vec-ref src cand) px0)
+                         (fx= (i32-vec-ref src (fx+ cand 1)) px1)
+                         (fx= (i32-vec-ref src (fx+ cand 2)) px2)))
+               0)
+              ((fx<= d (fx+ (fxshl (lzcfg-w cfg) 3) 8)) 3)
+              ((or (fx< mlim 4) (not (fx= (i32-vec-ref src (fx+ cand 3)) (i32-vec-ref src (fx+ i 3))))) 0)
+              ((fx<= d 16384) 4)
+              ((or (fx< mlim 5) (not (fx= (i32-vec-ref src (fx+ cand 4)) (i32-vec-ref src (fx+ i 4))))) 0)
+              (t 5)))
+           (bl (if (fx> k0 0) (extend-match-short src i cand k0 mlim) 0)))
       (if (fx> bl 0)
         (let ((dcode (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg))))
           (if (match-worth? bl d dcode nil) (fxor (fxshl bl 18) dcode) 0))
         0)))
 
+  ;; Cold exit helper writing (i, ntok) into ht[5440..5442) (avoids 4x duplication in lz-p0-op-skip! at -Os).
+  (def- lz-skip-done! ((ht !i32-vec) (i i64) (ntok i64)) -> !i32-vec
+    (i32-vec-set (i32-vec-set ht 5440 i) 5441 ntok))
+
   ;; Zero-call 5-GP-param self-recursive 3-pixel fast-skip leaf for sustained miss streaks (miss >= 16, i >= 1).
-  ;; Writes (i, ntok) into ht[5440..5442) and returns unique ht to lz-p0-op-loop! (strict O(1) stack <= 2 frames on --wasm-no-tail-call!).
+  ;; Writes (i, ntok) into ht[5440..5442) and returns unique ht to lz-p0-op-loop! (strict O(1) stack on --wasm-no-tail-call!).
   (def- lz-p0-op-skip! ((ht !i32-vec) (src i32-vec) (n2 i64) (i i64) (ntok i64)) -> !i32-vec
     (cond
       ((or (fx>= i n2) (fx< (i32-vec-len ht) (fx+ n2 5444))
            (fx< (i32-vec-len src) (fx+ n2 2)) (fx>= ntok (fx+ n2 5442)) (fx< ntok 5442) (fx< i 1))
-       (i32-vec-set (i32-vec-set ht 5440 i) 5441 ntok))
+       (lz-skip-done! ht i ntok))
       (t
        (let* ((px0 (i32-vec-ref src i))
               (px1 (i32-vec-ref src (fx+ i 1)))
@@ -1045,7 +1031,11 @@
                   ((h9 !i32-vec) (i32-vec-set h8 r2 (fxand (fx+ (i32-vec-ref h8 r2) 1) 2147483647)))
                   ((h10 !i32-vec) (i32-vec-set h9 b2 (fxand (fx+ (i32-vec-ref h9 b2) 1) 2147483647))))
              (lz-p0-op-skip! (i32-vec-set h10 (fx+ ntok 2) px2) src n2 (fx+ i 3) (fx+ ntok 3)))
-           (i32-vec-set (i32-vec-set ht 5440 i) 5441 ntok))))))
+           (lz-skip-done! ht i ntok))))))
+
+  ;; Cold error constructor for merged ht LZ77 loop (non-acyclic so -Os keeps lz-p0-op-loop! compact).
+  (def- lz-op-fail ((ht !i32-vec)) -> LzOpRes
+    (if (fx< (i32-vec-len ht) 0) (lz-op-fail ht) (let ((f ht)) (make-lzopres f f -1))))
 
   ;; L1D-hot 7-parameter self-recursive Preset-0 opaque LZ77 + histogram over merged ht ([0..5440) hh | [5442..) tok).
   ;; Delegates miss >= 16 streaks to zero-call 5-param leaf lz-p0-op-skip! (strict O(1) stack on --wasm-no-tail-call!).
@@ -1055,7 +1045,7 @@
       ((fx>= i n2) (lz-p0-op-tail! src i (lzcfg-n cfg) ntok ht))
       ((or (fx< (i32-vec-len ht) (fx+ n2 5444))
            (fx< (i32-vec-len src) (fx+ n2 2)) (fx>= ntok (fx+ n2 5442)) (fx< ntok 5442) (fx< i 0))
-       (let ((f ht)) (make-lzopres f f -1)))
+       (lz-op-fail ht))
       (t
        (let* ((px0 (i32-vec-ref src i))
               (px1 (i32-vec-ref src (fx+ i 1)))
@@ -1125,10 +1115,9 @@
           (t
            (lz-p0-alpha-tail! src (fx+ i 1) n (fx+ ntok 1) na0 h4 (i32-vec-set tok ntok px)))))))
 
-  ;; Fused Preset-0 alpha LZ77 + histogram (hh = head[0..8192) | hist[8192..9536)) using ESC-encoded tok i32-vec.
-  ;; Shares one literal-miss arm (preserving clean-miss 2-px skip parity) to keep AArch64 -Os .text compact.
-  (def- lz-p0-alpha-loop! ((cfg LzCfg) (src i32-vec) (n2 i64) (i i64) (ntok i64) (miss i64) (a0 i64)
-                           (hh !i32-vec) (tok !i32-vec)) -> LzOpRes
+  ;; Fused Preset-0 alpha LZ77 + histogram (hh/tok at params #0/#1, zero PWF, masked hist counters -> 0 i32 overflow checks!).
+  (def- lz-p0-alpha-loop! ((hh !i32-vec) (tok !i32-vec) (cfg LzCfg) (src i32-vec) (n2 i64)
+                           (i i64) (ntok i64) (miss i64) (a0 i64)) -> LzOpRes
     (cond
       ((fx>= i n2) (lz-p0-alpha-tail! src i (lzcfg-n cfg) ntok a0 hh tok))
       ((or (fx< (i32-vec-len hh) 9536) (fx< (i32-vec-len tok) (fx+ n2 2)) (fx< ntok 0))
@@ -1152,50 +1141,50 @@
                     (dcode (fxand hit 262143))
                     (ls (fx+ 8448 (eh/prefix-sym bl)))
                     (ds (fx+ 9496 (eh/prefix-sym dcode)))
-                    ((h2 !i32-vec) (i32-vec-set h1 ls (fx+ (i32-vec-ref h1 ls) 1)))
-                    ((h3 !i32-vec) (i32-vec-set h2 ds (fx+ (i32-vec-ref h2 ds) 1)))
+                    ((h2 !i32-vec) (i32-vec-set h1 ls (fxand (fx+ (i32-vec-ref h1 ls) 1) 2147483647)))
+                    ((h3 !i32-vec) (i32-vec-set h2 ds (fxand (fx+ (i32-vec-ref h2 ds) 1) 2147483647)))
                     ((tk1 !i32-vec) (i32-vec-set tok ntok -2147483648)))
-               (lz-p0-alpha-loop! cfg src n2 (fx+ i bl) (fx+ ntok 2) 0 a0 h3
-                                  (i32-vec-set tk1 (fx+ ntok 1) (fxor (fxshl (fx- bl 2) 17) dcode)))))
+               (lz-p0-alpha-loop! h3 (i32-vec-set tk1 (fx+ ntok 1) (fxor (fxshl (fx- bl 2) 17) dcode))
+                                  cfg src n2 (fx+ i bl) (fx+ ntok 2) 0 a0)))
            (let* ((g0 (fx+ 8192 (fxand (fxshr px0 8) 255)))
                   (r0 (fx+ 8728 (fxand (fxshr px0 16) 255)))
                   (b0 (fx+ 8984 (fxand px0 255)))
                   (av0 (fxand (fxshr px0 24) 255))
-                  ((h2 !i32-vec) (i32-vec-set h1 g0 (fx+ (i32-vec-ref h1 g0) 1)))
-                  ((h3 !i32-vec) (i32-vec-set h2 r0 (fx+ (i32-vec-ref h2 r0) 1)))
-                  ((h4 !i32-vec) (i32-vec-set h3 b0 (fx+ (i32-vec-ref h3 b0) 1)))
-                  ((h5 !i32-vec) (if (fx= av0 0) h4 (i32-vec-set h4 (fx+ 9240 av0) (fx+ (i32-vec-ref h4 (fx+ 9240 av0)) 1))))
+                  ((h2 !i32-vec) (i32-vec-set h1 g0 (fxand (fx+ (i32-vec-ref h1 g0) 1) 2147483647)))
+                  ((h3 !i32-vec) (i32-vec-set h2 r0 (fxand (fx+ (i32-vec-ref h2 r0) 1) 2147483647)))
+                  ((h4 !i32-vec) (i32-vec-set h3 b0 (fxand (fx+ (i32-vec-ref h3 b0) 1) 2147483647)))
+                  ((h5 !i32-vec) (if (fx= av0 0) h4 (i32-vec-set h4 (fx+ 9240 av0) (fxand (fx+ (i32-vec-ref h4 (fx+ 9240 av0)) 1) 2147483647))))
                   (a1 (if (fx= av0 0) (fx+ a0 1) a0)))
              (cond
                ((fx= px0 -2147483648)
                 (if (fx> (fx+ ntok 2) (lzcfg-n cfg))
                   (make-lzopres tok h5 -2)
                   (let (((tk1 !i32-vec) (i32-vec-set tok ntok -2147483648)))
-                    (lz-p0-alpha-loop! cfg src n2 (fx+ i 1) (fx+ ntok 2) (fx+ miss 1) a1 h5
-                                       (i32-vec-set tk1 (fx+ ntok 1) -1)))))
+                    (lz-p0-alpha-loop! h5 (i32-vec-set tk1 (fx+ ntok 1) -1)
+                                       cfg src n2 (fx+ i 1) (fx+ ntok 2) (fx+ miss 1) a1))))
                ((and clean? (fx>= miss 24) (not (fx= px1 -2147483648)) (fx<= (fx+ ntok 2) (lzcfg-n cfg)))
                 (let* (((tk1 !i32-vec) (i32-vec-set tok ntok px0))
                        (g1 (fx+ 8192 (fxand (fxshr px1 8) 255)))
                        (r1 (fx+ 8728 (fxand (fxshr px1 16) 255)))
                        (b1 (fx+ 8984 (fxand px1 255)))
                        (av1 (fxand (fxshr px1 24) 255))
-                       ((h6 !i32-vec) (i32-vec-set h5 g1 (fx+ (i32-vec-ref h5 g1) 1)))
-                       ((h7 !i32-vec) (i32-vec-set h6 r1 (fx+ (i32-vec-ref h6 r1) 1)))
-                       ((h8 !i32-vec) (i32-vec-set h7 b1 (fx+ (i32-vec-ref h7 b1) 1)))
-                       ((h9 !i32-vec) (if (fx= av1 0) h8 (i32-vec-set h8 (fx+ 9240 av1) (fx+ (i32-vec-ref h8 (fx+ 9240 av1)) 1))))
+                       ((h6 !i32-vec) (i32-vec-set h5 g1 (fxand (fx+ (i32-vec-ref h5 g1) 1) 2147483647)))
+                       ((h7 !i32-vec) (i32-vec-set h6 r1 (fxand (fx+ (i32-vec-ref h6 r1) 1) 2147483647)))
+                       ((h8 !i32-vec) (i32-vec-set h7 b1 (fxand (fx+ (i32-vec-ref h7 b1) 1) 2147483647)))
+                       ((h9 !i32-vec) (if (fx= av1 0) h8 (i32-vec-set h8 (fx+ 9240 av1) (fxand (fx+ (i32-vec-ref h8 (fx+ 9240 av1)) 1) 2147483647))))
                        (a2 (if (fx= av1 0) (fx+ a1 1) a1)))
-                  (lz-p0-alpha-loop! cfg src n2 (fx+ i 2) (fx+ ntok 2) miss a2 h9
-                                     (i32-vec-set tk1 (fx+ ntok 1) px1))))
+                  (lz-p0-alpha-loop! h9 (i32-vec-set tk1 (fx+ ntok 1) px1)
+                                     cfg src n2 (fx+ i 2) (fx+ ntok 2) miss a2)))
                ((fx>= ntok (lzcfg-n cfg)) (make-lzopres tok h5 -2))
-               (t (lz-p0-alpha-loop! cfg src n2 (fx+ i 1) (fx+ ntok 1) (fx+ miss 1) a1 h5
-                                     (i32-vec-set tok ntok px0))))))))))
+               (t (lz-p0-alpha-loop! h5 (i32-vec-set tok ntok px0)
+                                     cfg src n2 (fx+ i 1) (fx+ ntok 1) (fx+ miss 1) a1)))))))))
 
   ;; Entry wrapper establishing static length refinements for fused alpha LZ77 + histogram.
   (def- lz-p0-alpha-fused! ((cfg LzCfg) (src i32-vec) (n2 i64) (hh !i32-vec) (tok !i32-vec)) -> LzOpRes
     (if (and (fx>= (i32-vec-len hh) 9536)
              (fx>= (i32-vec-len src) (fx+ n2 2))
              (fx>= (i32-vec-len tok) (fx+ n2 2)))
-      (lz-p0-alpha-loop! cfg src n2 0 0 0 0 hh tok)
+      (lz-p0-alpha-loop! hh tok cfg src n2 0 0 0 0)
       (make-lzopres tok hh -1)))
 
   ;; Shared cold-path bounded match verifier + distance coder for lz-p0-branch-b!.
