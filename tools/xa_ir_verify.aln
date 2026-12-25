@@ -2058,7 +2058,26 @@
       (bind (sc1 sa1) (xav-raw-s-fp-scnt-loop sc0 sall m 0 delta)
         (values (if (fx= sa1 0) nil sc1) sa1)))))
 
-;; Join two entry-XMM temp-spill maps (`disp -> (width . mask)`) with exact 16-lane refcounts in O(min(|a|, |b|)).
+;; Insert or merge `(w . m)` into `sm` at `d` without widening either mask past its own extent, updating exact
+;; 16-lane refcounts `scnt`/`sall` in O(1) (fuel caps cascading splits at 16 steps with conservative merge fallback).
+(def- xav-raw-s-fp-sm-add-entry ((sm map) scnt (sall i64) (d i64) (w i64) (m i64) (fuel i64)) -> (values map any i64)
+  (let ((old (get-or sm d nil)))
+    (if (null old)
+      (bind (sc1 sa1) (xav-raw-s-fp-scnt-add scnt sall m 1)
+        (values (put sm d (cons w m)) sc1 sa1))
+      (let* ((ow (car old)) (om (cdr old))
+             (nm (fxor om m))
+             (add (fxand m (fxxor om 65535))))
+        (bind (sc1 sa1) (xav-raw-s-fp-scnt-add scnt sall add 1)
+          (cond
+            ((or (fx= ow w) (fx<= fuel 0))
+             (values (put sm d (cons (if (fx> ow w) ow w) nm)) sc1 sa1))
+            ((fx> w ow)
+             (xav-raw-s-fp-sm-add-entry (put sm d (cons ow nm)) sc1 sa1 (fx+ d ow) (fx- w ow) m (fx- fuel 1)))
+            (t
+             (xav-raw-s-fp-sm-add-entry (put sm d (cons w nm)) sc1 sa1 (fx+ d w) (fx- ow w) om (fx- fuel 1)))))))))
+
+;; Join two entry-XMM temp-spill maps (`disp -> (width . mask)`) with exact per-mask extents and 16-lane refcounts.
 (def- xav-raw-s-fp-sm-join ((a map) asc (asa i64) (b map) bsc (bsa i64)) -> (values map any i64)
   (cond
     ((or (eq a b) (fx= (map-len b) 0)) (values a asc asa))
@@ -2070,16 +2089,9 @@
             (dsa (if a-big asa bsa))
             (src (if a-big b a))
             (res (map-fold (lambda (ac (d i64) bv)
-                             (let ((m (at ac 0)) (sc (at ac 1)) (sa (at ac 2)))
-                               (if (has m d)
-                                 (let* ((av (get m d))
-                                        (nw (if (fx> (car av) (car bv)) (car av) (car bv)))
-                                        (nm (fxor (cdr av) (cdr bv)))
-                                        (add (fxand (cdr bv) (fxxor (cdr av) 65535))))
-                                   (bind (sc1 sa1) (xav-raw-s-fp-scnt-add sc sa add 1)
-                                     (vec (put m d (cons nw nm)) sc1 sa1)))
-                                 (bind (sc1 sa1) (xav-raw-s-fp-scnt-add sc sa (cdr bv) 1)
-                                   (vec (put m d bv) sc1 sa1)))))
+                             (bind (m1 sc1 sa1)
+                               (xav-raw-s-fp-sm-add-entry (at ac 0) (at ac 1) (at ac 2) d (car bv) (cdr bv) 16)
+                               (vec m1 sc1 sa1)))
                    (vec dst dsc dsa) src)))
        (values (at res 0) (at res 1) (at res 2))))))
 
@@ -2133,8 +2145,8 @@
 (def- xav-raw-s-fp-sm-all ((sm map) (sall i64)) -> i64
   (if (fx= (map-len sm) 0) 0 sall))
 
-;; Bounded O(1) overwrite killer removing entries in `[d, dmax]` whose end `d + w2 <= hi` (every save has width >= 8),
-;; updating exact 16-lane refcounts `scnt` and `sall` in O(1) per deleted entry.
+;; Bounded O(1) complete-drop killer removing entries in `[d, dmax]` whose end `d + w2 <= hi` (every tracked save
+;; has `1 <= w2 <= 16`), updating exact 16-lane refcounts `scnt` and `sall` in O(1) per deleted entry.
 (def- xav-raw-s-fp-sm-kill-loop ((sm map) scnt (sall i64) (d i64) (dmax i64) (hi i64)) -> (values map any i64)
   (if (or (fx> d dmax) (fx= (map-len sm) 0))
     (values sm scnt sall)
@@ -2144,15 +2156,39 @@
           (xav-raw-s-fp-sm-kill-loop (del sm d) sc1 sa1 (fx+ d 1) dmax hi))
         (xav-raw-s-fp-sm-kill-loop sm scnt sall (fx+ d 1) dmax hi)))))
 
-;; Drop entries in `sm` completely overwritten by `[lo, lo+w)` in O(1) bounded lookups (1 lookup for 8B, 9 for 16B).
-(def- xav-raw-s-fp-sm-kill ((sm map) scnt (sall i64) (lo i64) (w i64)) -> (values map any i64)
-  (if (or (fx= (map-len sm) 0) (fx< w 8))
+;; Subtract `[lo, hi)` from every overlapping entry in `sm` within the bounded O(1) window `[lo-15, hi-1]`.
+;; Complete covers are dropped; low-half, high-half, and interior overwrites retain exact surviving sub-intervals
+;; `[d, lo)` and/or `[hi, d+w)` with exact 16-lane refcounts. Any right remainder at `hi` lies outside `[lo-15, hi-1]`.
+(def- xav-raw-s-fp-sm-sub-loop ((sm map) scnt (sall i64) (d i64) (hi i64) (lo i64)) -> (values map any i64)
+  (if (or (fx>= d hi) (fx= (map-len sm) 0))
     (values sm scnt sall)
-    (xav-raw-s-fp-sm-kill-loop sm scnt sall lo (fx- (fx+ lo w) 8) (fx+ lo w))))
+    (let ((v (get-or sm d nil)))
+      (if (or (null v) (fx<= (fx+ d (car v)) lo))
+        (xav-raw-s-fp-sm-sub-loop sm scnt sall (fx+ d 1) hi lo)
+        (let ((ae (fx+ d (car v))) (m (cdr v)))
+          (bind (sc0 sa0) (xav-raw-s-fp-scnt-add scnt sall m -1)
+            (let ((sm0 (del sm d)))
+              (bind (sm1 sc1 sa1)
+                (if (fx< d lo)
+                  (xav-raw-s-fp-sm-add-entry sm0 sc0 sa0 d (fx- lo d) m 16)
+                  (values sm0 sc0 sa0))
+                (bind (sm2 sc2 sa2)
+                  (if (fx> ae hi)
+                    (xav-raw-s-fp-sm-add-entry sm1 sc1 sa1 hi (fx- ae hi) m 16)
+                    (values sm1 sc1 sa1))
+                  (xav-raw-s-fp-sm-sub-loop sm2 sc2 sa2 (fx+ d 1) hi lo))))))))))
 
-;; Collect only entries in `[d, -9]` whose end exceeds `cut` (`cut >= -8`) into `acc` in O(1) (at most 15 lookups when `cut` is -8).
+;; Subtract `[lo, lo+w)` from overlapping entries in `sm` in O(1) bounded lookups for stores up to 64 B.
+;; Wider privileged saves (e.g. FXSAVE/XSAVE) conservatively leave `sm` intact.
+(def- xav-raw-s-fp-sm-kill ((sm map) scnt (sall i64) (lo i64) (w i64)) -> (values map any i64)
+  (if (or (fx= (map-len sm) 0) (fx<= w 0) (fx> w 64))
+    (values sm scnt sall)
+    (xav-raw-s-fp-sm-sub-loop sm scnt sall (fx- lo 15) (fx+ lo w) lo)))
+
+;; Collect entries in `[d, 6]` whose end exceeds `cut` (`cut >= -8`) into `acc` in O(1) (<= 30 lookups at `cut = -8`).
+;; Original saves start at `ea <= -9` with `w <= 16`, so any trimmed right remainder starts at `<= 6`.
 (def- xav-raw-s-fp-sm-keep-top ((sm map) (d i64) (cut i64) (acc map) scnt (sall i64) (mmin i64)) -> (values map any i64 i64)
-  (if (fx>= d -8)
+  (if (fx>= d 7)
     (values acc scnt sall mmin)
     (let ((v (get-or sm d nil)))
       (if (and (not (null v)) (fx> (fx+ d (car v)) cut))
@@ -2161,7 +2197,7 @@
         (xav-raw-s-fp-sm-keep-top sm (fx+ d 1) cut acc scnt sall mmin)))))
 
 ;; Drop entries in `sm` completely below `cut` (`d + w <= cut`), using O(1) bounded windows for `cut >= -8`,
-;; `cut <= sm-min + 7`, bounded stack trims (`old-rsp -> cut`, `k <= 256`), and small `|sm| <= 64`,
+;; `cut <= sm-min`, bounded stack trims (`old-rsp -> cut`, `k <= 256`), and small `|sm| <= 64`,
 ;; flushing exact `sall` and clearing `sm` in O(1) on large (`> 256 B` or unknown-`rsp`) trims when `|sm| > 64`.
 (def- xav-raw-s-fp-sm-drop-below ((sm map) scnt (sall i64) old-rsp (cut i64) (sm-min i64)) -> (values map any i64 i64 i64)
   (cond
@@ -2169,9 +2205,9 @@
     ((fx>= cut -8)
      (bind (nsm nsc nsa nmin) (xav-raw-s-fp-sm-keep-top sm (fx- cut 15) cut (map) nil 0 0)
        (values nsm nsc nsa nmin 0)))
-    ((fx<= cut (fx+ sm-min 7)) (values sm scnt sall sm-min 0))
+    ((fx<= cut sm-min) (values sm scnt sall sm-min 0))
     ((and (fixnump old-rsp) (fx> cut old-rsp) (fx<= (fx- cut old-rsp) 256))
-     (bind (nsm nsc nsa) (xav-raw-s-fp-sm-kill-loop sm scnt sall (fx- old-rsp 15) (fx- cut 8) cut)
+     (bind (nsm nsc nsa) (xav-raw-s-fp-sm-kill-loop sm scnt sall (fx- old-rsp 15) (fx- cut 1) cut)
        (values nsm nsc nsa
          (cond
            ((fx= (map-len nsm) 0) 0)
@@ -2262,15 +2298,9 @@
                  (values (vec cur nsm nfpr nrsp framed nsa nmin nsc) (fxor live fl)))))
             (und-sp
              (bind (sm1 sc1 sa1) (xav-raw-s-fp-sm-kill sm scnt sall ea width)
-               (let* ((old (get-or sm1 ea nil))
-                      (nv (if (null old)
-                            (cons width xrm)
-                            (cons (if (fx> (car old) width) (car old) width) (fxor (cdr old) xrm))))
-                      (add (if (null old) xrm (fxand xrm (fxxor (cdr old) 65535))))
-                      (nsm (put sm1 ea nv))
-                      (nmin (if (or (fx= (map-len sm1) 0) (fx< ea smin)) ea smin)))
-                 (bind (sc2 sa2) (xav-raw-s-fp-scnt-add sc1 sa1 add 1)
-                   (values (vec cur nsm nfpr rsp framed sa2 nmin sc2) live)))))
+               (let ((nmin (if (or (fx= (map-len sm1) 0) (fx< ea smin)) ea smin)))
+                 (bind (nsm nsc nsa) (xav-raw-s-fp-sm-add-entry sm1 sc1 sa1 ea width xrm 16)
+                   (values (vec cur nsm nfpr rsp framed nsa nmin nsc) live)))))
             ((and (or (fx= op 95) (fx= op 97)) (fixnump ea))
              (let ((ov (xav-raw-s-fp-sm-ov sm ea width)))
                (cond
@@ -2291,7 +2321,8 @@
                     (nrsp (if (not (fx= (fxand wm 16) 0)) nil rsp))
                     (nfr (if (not (fx= (fxand wm 32) 0)) nil framed)))
                (bind (nsm nsc nsa)
-                 (if (and (fx> (map-len sm) 0) (or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5)) (fixnump ea))
+                 (if (and (fx> (map-len sm) 0) (or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5))
+                          (not (xav-x64-rmw-p op)) (fixnump ea))
                    (xav-raw-s-fp-sm-kill sm scnt sall ea width)
                    (values sm scnt sall))
                  (values (vec (fxor cur xwm) nsm nfpr nrsp nfr nsa (if (fx= (map-len nsm) 0) 0 smin) nsc) nl1))))))))))

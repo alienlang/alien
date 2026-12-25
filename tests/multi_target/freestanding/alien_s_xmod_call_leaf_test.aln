@@ -1663,6 +1663,113 @@
         skips)
       (xm-skip-or-fail req-all "R5 MED-1 live exec" "cc not found" skips))))
 
+;; Suite 10a helper: general interval subtraction & exact per-mask extent tests on 16-byte XMM temp saves.
+(def- test-suite10a-xmm-trim ((irv str) (d str) (x64-hd str) (sig-ii str)) -> bool (!io !fs !exec)
+  (let* ((opts '("--allow-fp-simd" "--allow-extern-leaf" "ext_ok:1:gpr:0"))
+         (why14 "call-clobbered XMM register xmm14 passed to xfn:h")
+         (why15 "call-clobbered XMM register xmm15 passed to xfn:h")
+         (us "R4 violation: read of stack bytes this frame has not written since allocating them")
+         (hdr (cat x64-hd "(\"xfn:h\" 0 96 t ((0 \"xfn:h\") (18 5) (1 5 4) (20 0) (12 4 72) "))
+         (mkf (lambda ((fpre str)) -> str
+                (cat " (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"h\") " sig-ii "))\n"
+                     "(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (12 4 8) (9 \"ext_ok\") (4 7 0) " fpre
+                     " (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") " sig-ii "))))\n")))
+         (post (funcall mkf ""))
+         (post14 (funcall mkf "(168 14 14)"))
+         (post15 (funcall mkf "(168 15 15)"))
+         (z4 "(3 5 -64 7) (3 5 -56 7) (3 5 -48 7) (3 5 -40 7) ")
+         (low-pre (cat hdr "(98 5 -64 15) (3 5 -64 7) "))
+         (hi-pre (cat hdr "(98 5 -64 15) (3 5 -56 7) "))
+         (mid-pre (cat hdr z4 "(98 5 -64 15) (136 5 -60 7) "))
+         (jmerge (cat hdr z4 "(22 7 7) (5 \"e\" \".L_m2\") (98 5 -64 15) (7 \".L_mj\")"
+                      " (0 \".L_m2\") (96 5 -56 14) (0 \".L_mj\") (3 5 -64 7) "))
+         (jmerge-rev (cat hdr z4 "(22 7 7) (5 \"e\" \".L_r2\") (98 5 -64 14) (7 \".L_rj\")"
+                          " (0 \".L_r2\") (96 5 -56 15) (0 \".L_rj\") (3 5 -64 7) "))
+         ;; Unequal-width merges: 12B remainder on 8B (`w > ow`), 8B remainder on 16B (`ow > w`), and pre-join trim.
+         (uneq-new (cat hdr z4 "(22 7 7) (5 \"e\" \".L_u2\") (98 5 -64 14) (7 \".L_uj\")"
+                        " (0 \".L_u2\") (96 5 -60 15) (0 \".L_uj\") (136 5 -64 7) "))
+         (uneq-old (cat hdr z4 "(22 7 7) (5 \"e\" \".L_w2\") (98 5 -64 15) (7 \".L_wj\")"
+                        " (0 \".L_w2\") (98 5 -56 14) (0 \".L_wj\") (3 5 -64 7) "))
+         (jpre (cat hdr z4 "(22 7 7) (5 \"e\" \".L_p2\") (98 5 -64 15) (3 5 -64 7) (7 \".L_pj\")"
+                    " (0 \".L_p2\") (98 5 -56 14) (0 \".L_pj\") ")))
+    (irv-neg irv d "r6-x64-xmm8-spill-gpr-neg" "x86-64" opts "call-clobbered XMM register xmm8 passed to xfn:h"
+      (cat hdr "(96 5 -64 8) (2 0 5 -64)" post))
+    ;; Low-half, high-half, +12 offset, and interior overwrites clear only stored bytes and keep exact remainders.
+    (irv-ok irv d "xmm-trim-low-ok" "x86-64" opts (cat low-pre "(2 0 5 -64)" post))
+    (irv-ok irv d "xmm-trim-low-adj-ok" "x86-64" opts
+      (cat hdr "(3 5 -48 7) (98 5 -64 15) (3 5 -64 7) (2 0 5 -48)" post))
+    (irv-ok irv d "xmm-trim-off12-ok" "x86-64" opts
+      (cat hdr "(98 5 -64 15) (136 5 -52 7) (135 0 5 -52) (4 0 0)" post))
+    (irv-neg irv d "xmm-trim-low-high-neg" "x86-64" opts why15 (cat low-pre "(2 0 5 -56)" post))
+    (irv-neg irv d "xmm-trim-low-tail-neg" "x86-64" opts why15 (cat low-pre "(135 0 5 -52) (4 0 0)" post))
+    (irv-neg irv d "xmm-trim-low-cross-neg" "x86-64" opts why15 (cat low-pre "(2 0 5 -60) (4 0 0)" post))
+    (irv-ok irv d "xmm-trim-high-ok" "x86-64" opts (cat hi-pre "(2 0 5 -56)" post))
+    (irv-neg irv d "xmm-trim-high-low-neg" "x86-64" opts why15 (cat hi-pre "(2 0 5 -64)" post))
+    (irv-neg irv d "xmm-trim-high-cross-neg" "x86-64" opts why15 (cat hi-pre "(2 0 5 -60) (4 0 0)" post))
+    (irv-ok irv d "xmm-split-mid-ok" "x86-64" opts (cat mid-pre "(135 0 5 -60) (4 0 0)" post))
+    (irv-neg irv d "xmm-split-left-neg" "x86-64" opts why15 (cat mid-pre "(135 0 5 -64) (4 0 0)" post))
+    (irv-neg irv d "xmm-split-right-neg" "x86-64" opts why15 (cat mid-pre "(135 0 5 -56) (4 0 0)" post))
+    ;; Killing one split piece keeps the other and exact sall refcount 2->1; killing both clears xmm15 with |sm| > 0.
+    (irv-neg irv d "xmm-split-kill-left-keep-right-neg" "x86-64" opts why15
+      (cat mid-pre "(136 5 -64 7) (135 0 5 -56) (4 0 0)" post))
+    (irv-neg irv d "xmm-split-kill-left-sall-neg" "x86-64" opts us
+      (cat mid-pre "(136 5 -64 7) (14 1 5 -56) (2 0 1 0) (4 0 0)" post))
+    (irv-ok irv d "xmm-split-kill-both-sall-ok" "x86-64" opts
+      (cat hdr z4 "(96 5 -40 14) (98 4 16 15) (136 5 -60 7) (136 5 -64 7) (3 5 -56 7)"
+           " (14 1 5 -56) (2 0 1 0) (4 0 0)" post14))
+    ;; Equal-width merge at `hi` preserves both masks and clears `lo`.
+    (irv-ok irv d "xmm-trim-merge-hi-ok" "x86-64" opts (cat jmerge "(2 0 5 -64)" post))
+    (irv-neg irv d "xmm-trim-merge-hi-old-neg" "x86-64" opts why14 (cat jmerge "(2 0 5 -56)" post))
+    (irv-neg irv d "xmm-trim-merge-hi-new-neg" "x86-64" opts why14 (cat jmerge-rev "(2 0 5 -56)" post))
+    ;; Unequal-width merges (after trim and at CFG joins) keep exact per-mask extents without widening either mask.
+    (irv-ok irv d "xmm-merge-unequal-tail-ok" "x86-64" opts (cat uneq-new "(135 0 5 -52) (4 0 0)" post14))
+    (irv-ok irv d "xmm-merge-unequal-past-ok" "x86-64" opts (cat uneq-new "(38 0 5 -48) (4 0 0)" post))
+    (irv-neg irv d "xmm-merge-unequal-ovlp-neg" "x86-64" opts why15 (cat uneq-new "(135 0 5 -60) (4 0 0)" post14))
+    (irv-neg irv d "xmm-merge-unequal-head-new-neg" "x86-64" opts why14 (cat uneq-new "(135 0 5 -60) (4 0 0)" post15))
+    (irv-neg irv d "xmm-merge-unequal-tail-neg" "x86-64" opts why14 (cat uneq-new "(38 0 5 -49) (4 0 0)" post))
+    (irv-neg irv d "xmm-merge-hi-sall-neg" "x86-64" opts "read of call-clobbered XMM register xmm15"
+      (cat hdr z4 "(22 7 7) (5 \"e\" \".L_c2\") (98 4 16 15) (7 \".L_cj\")"
+           " (0 \".L_c2\") (96 5 -56 14) (0 \".L_cj\") (3 5 -64 7) (14 1 5 -48) (2 0 1 0) (4 0 0)" post14))
+    (irv-ok irv d "xmm-merge-old-wider-tail-ok" "x86-64" opts (cat uneq-old "(2 0 5 -48)" post14))
+    (irv-ok irv d "xmm-merge-old-wider-past-ok" "x86-64" opts (cat uneq-old "(38 0 5 -40) (4 0 0)" post))
+    (irv-neg irv d "xmm-merge-old-wider-ovlp-neg" "x86-64" opts why15 (cat uneq-old "(2 0 5 -56)" post14))
+    (irv-neg irv d "xmm-merge-old-wider-neg" "x86-64" opts why14 (cat uneq-old "(38 0 5 -41) (4 0 0)" post))
+    (irv-ok irv d "xmm-join-unequal-tail-ok" "x86-64" opts (cat jpre "(2 0 5 -48)" post14))
+    (irv-neg irv d "xmm-join-unequal-ovlp-neg" "x86-64" opts why15 (cat jpre "(2 0 5 -56)" post14))
+    (irv-neg irv d "xmm-join-unequal-tail-neg" "x86-64" opts why14 (cat jpre "(38 0 5 -41) (4 0 0)" post15))
+    ;; Fuel-exhaustion fallback (16 split steps) keeps conservative max width covering the terminal byte at [rbp-32].
+    (irv-neg irv d "xmm-merge-fuel0-fallback-neg" "x86-64" opts why14
+      (cat x64-hd "(\"xfn:h\" 0 192 t ((0 \"xfn:h\") (18 5) (1 5 4) (20 0) (12 4 168) (3 5 -32 7)"
+           " (22 7 7) (5 \"e\" \".L_f2\")"
+           " (98 5 -176 15) (98 5 -160 15) (98 5 -144 15) (98 5 -128 15) (98 5 -112 15)"
+           " (98 5 -96 15) (98 5 -80 15) (98 5 -64 15) (98 5 -48 15) (7 \".L_fj\")"
+           " (0 \".L_f2\")"
+           " (98 5 -175 14) (98 5 -159 14) (98 5 -143 14) (98 5 -127 14) (98 5 -111 14)"
+           " (98 5 -95 14) (98 5 -79 14) (98 5 -63 14) (98 5 -47 14)"
+           " (0 \".L_fj\") (39 5 -176 7) (38 0 5 -32) (4 0 0)" post15))
+    ;; Same-mask merge at `hi` must not over-count `scnt`: `(96 5 -40 14)` keeps `|sm| > 0` across alias reads.
+    (let ((jsame (cat hdr z4 "(96 5 -40 14) (22 7 7) (5 \"e\" \".L_s2\") (98 4 16 15) (7 \".L_sj\")"
+                      " (0 \".L_s2\") (96 5 -56 15) (0 \".L_sj\") (3 5 -64 7) ")))
+      (irv-neg irv d "xmm-trim-merge-same-keep-neg" "x86-64" opts why15 (cat jsame "(2 0 5 -56)" post14))
+      (irv-neg irv d "xmm-trim-merge-same-sall-neg" "x86-64" opts "read of call-clobbered XMM register xmm15"
+        (cat jsame "(14 1 5 -56) (2 0 1 0) (4 0 0)" post14))
+      (irv-ok irv d "xmm-trim-merge-same-kill-sall-ok" "x86-64" opts
+        (cat jsame "(3 5 -56 7) (14 1 5 -56) (2 0 1 0) (4 0 0)" post14)))
+    ;; 16 B movupd overwrites clear saves; und-sp overwrites kill covered saves; 1 B trimmed saves drop on `add rsp, 8`
+    ;; at `cut = sm-min + 1`; LOCK RMW preserves tracked saves rather than erasing them.
+    (irv-ok irv d "xmm-kill-w16-ok" "x86-64" opts (cat hdr "(98 5 -64 15) (168 0 0) (98 5 -64 0) (2 0 5 -56)" post))
+    (irv-ok irv d "xmm-und-sp-overwrite-ok" "x86-64" opts
+      (cat hdr "(98 5 -64 15) (96 5 -64 14) (2 0 5 -64) (4 0 0)" post14))
+    (irv-ok irv d "xmm-drop-below-sub8-ok" "x86-64" opts
+      (cat x64-hd "(\"xfn:h\" 0 112 t ((0 \"xfn:h\") (18 5) (1 5 4) (20 0) (12 4 72) " z4
+           "(12 4 16) (96 4 7 15) (3 4 8 7) (96 5 -40 14) (11 4 8) (14 1 5 -56) (2 0 1 0) (4 0 0) (11 4 8)"
+           post14))
+    (irv-ok irv d "xmm-rmw-keeps-sm-ok" "x86-64" opts
+      (cat hdr z4 "(98 5 -64 15) (4 0 0) (74 5 -64 7) (2 0 5 -64)" post15))
+    (irv-neg irv d "xmm-rmw-dead-neg" "x86-64" opts why15
+      (cat hdr z4 "(98 5 -64 15) (4 0 0) (74 5 -64 7) (2 0 5 -64)" post))
+    t))
+
 ;; Suite 10a: R6 IR-Verifier Seal (R5 MED-1 dead XMM spill/reload poisoning + R5 LOW-1 xmm8..xmm15 live-in).
 (def- test-suite10a-r6-irv ((irv str) (d str)) -> bool (!io !fs !exec)
   (let ((x64-hd "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n")
@@ -1727,12 +1834,8 @@
       (cat x64-hd
            "(\"xfn:h\" 0 96 t ((0 \"xfn:h\") (18 5) (1 5 4) (20 0) (12 4 72) (96 5 -64 8) (168 8 8) (95 8 5 -64) (168 0 0) (86 0 8) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"h\") " sig-if "))\n"
            "(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (12 4 8) (9 \"ext_ok\") (4 7 0) (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") " sig-if "))))\n"))
-    ;; R5 LOW-1 negative 4: local callee spilling entry xmm8 to [rbp-64] and loading into GPR rax -> REJECTED!
-    (irv-neg irv d "r6-x64-xmm8-spill-gpr-neg" "x86-64" '("--allow-fp-simd" "--allow-extern-leaf" "ext_ok:1:gpr:0")
-      "call-clobbered XMM register xmm8 passed to xfn:h"
-      (cat x64-hd
-           "(\"xfn:h\" 0 96 t ((0 \"xfn:h\") (18 5) (1 5 4) (20 0) (12 4 72) (96 5 -64 8) (2 0 5 -64) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"h\") " sig-ii "))\n"
-           "(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (12 4 8) (9 \"ext_ok\") (4 7 0) (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") " sig-ii "))))\n"))
+    ;; R5 LOW-1 negative 4 + general interval subtraction & exact per-mask extent tests on 16-byte XMM temp saves.
+    (test-suite10a-xmm-trim irv d x64-hd sig-ii)
     ;; R5 LOW-1 negative 5: local callee spilling entry xmm8 via rsp and cross-alias reading via rbp -> REJECTED!
     (irv-neg irv d "r6-x64-xmm8-rsp-rbp-alias-neg" "x86-64" '("--allow-fp-simd" "--allow-extern-leaf" "ext_ok:1:gpr:0")
       "call-clobbered XMM register xmm8 passed to xfn:h"
