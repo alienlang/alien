@@ -180,6 +180,12 @@
           "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
           "(export-c \"worker_layout_cols\" worker-layout-cols ((w i64) (gap i64) (min-w i64)) -> i64)\n"))))
 
+;; Return the gzip size of path. Runs gzip directly: `set -o pipefail` is fatal in dash (Ubuntu /bin/sh), even with `|| true`.
+(def- gzip-size ((path str) (name str) (gz9 bool)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list "gzip" (if gz9 "-9" "-6") "-c" "--" path) "")))
+    (need (fx= (at r 0) 0) (cat "gzip failed for " name ": " (at r 2)))
+    (len (at r 1))))
+
 ;; Compile one TC1 --wasm-import-memory worker module, verify zero Section 5 memory, and return (map cid bytes gzip).
 (def- build-worker ((tdir str) (out-dir str) (name str) (lib-dir str) (app-mod str) (mode-id i64) (max-pages i64))
     -> (map str any) (!io !fs !fs-ro !exec)
@@ -196,9 +202,7 @@
          (_sc (need (and (fx= (at sc 0) 1) (fx= (at sc 1) 0))
                     (cat name " must have section 2 imports and ZERO section 5 memory")))
          (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
-         (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" out) ""))
-         (_gzok (need (fx= (at gz 0) 0) (cat "gzip failed for " name)))
-         (gzb (int (s/trim (at gz 1)))))
+         (gzb (gzip-size out name nil)))
     (map "file" (cat name ".wasm") "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" max-pages)))
 
 ;; All lazy standalone engines must have no imports and exactly one defined memory.
@@ -212,14 +216,6 @@
     (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
           (cat name " must have 0 imports and 1 defined memory"))
     wb))
-
-;; Measure the compressed file size with the requested gzip level.
-(def- gzip-size ((path str) (name str) (gz9 bool)) -> i64 (!io !exec)
-  (let ((r (sh/exec-cmd (list "sh" "-c"
-                              "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip $2 -c \"$1\" | wc -c"
-                              "--" path (if gz9 "-9" "")) "")))
-    (need (fx= (at r 0) 0) (cat "gzip failed for " name))
-    (int (s/trim (at r 1)))))
 
 ;; Record the hash, sizes and optional page ceiling of a lazy Wasm artifact.
 (def- lazy-manifest ((name str) (wb str) (gzb i64) (pages i64)) -> (map str any)
@@ -315,9 +311,7 @@
              (out (sh/path-join out-dir "alien_audio_dsp.unshared.wasm"))
              (_w (write-file out wb))
              (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
-             (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" out) ""))
-             (_gzok (need (fx= (at gz 0) 0) "gzip failed for alien_audio_dsp.unshared.wasm"))
-             (gzb (int (s/trim (at gz 1))))
+             (gzb (gzip-size out "alien_audio_dsp.unshared.wasm" nil))
              (_gcap (need (and (fx> gzb 0) (fx<= gzb 40960))
                           (cat "alien_audio_dsp.unshared.wasm gzip exceeds 40 KiB budget: " (str gzb)))))
         (map "file" "alien_audio_dsp.unshared.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "lazy" t)))))
@@ -355,9 +349,7 @@
          (_k1 (need (and (fx= (at ksc 0) 0) (fx= (at ksc 1) 1)) "kernel must have 0 imports and 1 defined memory"))
          (_k2 (need (fx<= (len kb) 1800000) (cat "kernel raw bytes exceed 1800000: " (str (len kb)))))
          (k-cid (prof/os-ui-prof-bytes-to-hex (sha256 kb)))
-         (kgzr (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -9 -c \"$1\" | wc -c" "--" k-out) ""))
-         (_kgzo (need (fx= (at kgzr 0) 0) "gzip failed for kernel wasm"))
-         (kgz (int (s/trim (at kgzr 1))))
+         (kgz (gzip-size k-out "kernel wasm" t))
          ;; Cold kernel gzip-9 ratchet (tightened from 521,420 B -> 385,000 B after --wasm-compact wins; measured ~362.2 KiB gz9).
          (_k3 (need (fx<= kgz 385000) (cat "kernel gzip-9 bytes exceed 385000 cap: " (str kgz))))
          (k-exports (wasm-exports kb))

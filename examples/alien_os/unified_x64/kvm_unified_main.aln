@@ -17,7 +17,7 @@
 
 (extern-c c-sync-op "ku_sync_op" ((op i32) (idx i32) (val u32)) -> u32)
 (extern-c c-sync-ptr "ku_sync_ptr" ((kind i32) (idx i32)) -> c-ptr)
-(extern-c c-ioctl "ku_ioctl" ((fd i32) (req u64) (arg u64)) -> i64)
+(extern-c c-ioctl "ku_ioctl" ((fd i32) (req u64) (arg u64)) -> i32)
 (extern-c c-vmm-fmt-dump "vmm_fmt_vcpu_dump"
   ((out c-ptr) (ol i64) (rs c-ptr) (rsl i64) (ram c-ptr) (rml i64)) -> i64)
 (extern-c c-th-join "pthread_join" ((t u64) (ret c-ptr)) -> i32)

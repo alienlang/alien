@@ -7,7 +7,7 @@
   (export vm-bind vm-finish vmm-exec worker-main vcpu-main)
 
   (extern-c c-open "ku_open" ((path c-str) (flags i32) (mode u32)) -> i32)
-  (extern-c c-ioctl "ku_ioctl" ((fd i32) (req u64) (arg u64)) -> i64)
+  (extern-c c-ioctl "ku_ioctl" ((fd i32) (req u64) (arg u64)) -> i32)
   (extern-c c-init-sig "ku_init_sig" () -> void)
   (extern-c c-sync-op "ku_sync_op" ((op i32) (idx i32) (val u32)) -> u32)
   (extern-c c-sync-ptr "ku_sync_ptr" ((kind i32) (idx i32)) -> c-ptr)
