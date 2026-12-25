@@ -1,0 +1,144 @@
+;;; Exercise the actual runner in a private working directory with no compiler or workers.
+(module mc_tests
+  (export run)
+  (import mc_host :as host)
+  (import mc_witness :as witness)
+
+  ;; Require the intended error, not just a failed process or a failure in prepare.
+  (def- expect ((cmd (list str)) (args (list str)) (code i64) (why str)) -> bool !exec
+    (let ((p (sys-exec (append cmd args) "")))
+      (if (and (fx= (car p) code)
+               (fx>= (string-find (cat (cadr p) (nth 2 p)) why 0) 0)) t
+        (error (cat "unexpected result for " (string-join args " ") ": " (str (car p))
+                    " " (cadr p) (nth 2 p))))))
+
+  ;; Insert one field without reserializing the original JSON or losing duplicate keys.
+  (def- inject ((text str) (key str) (field str)) -> str
+    (let* ((k (string-find text (cat "\"" key "\"") 0)) (p (string-find text "{" k)))
+      (if (or (fx< k 0) (fx< p 0)) (error "missing policy fixture")
+        (cat (sub text 0 (fx+ p 1)) field "," (sub text (fx+ p 1) (len text))))))
+
+  ;; Replace the text from one marker up to the next, starting inside the named row.
+  (def- splice ((text str) (row str) (from str) (to str) (new str)) -> str
+    (let* ((k (string-find text (cat "\"" row "\"") 0))
+           (a (if (fx< k 0) -1 (string-find text from k)))
+           (b (if (fx< a 0) -1 (string-find text to a))))
+      (if (fx< b 0) (error "missing policy fixture")
+        (cat (sub text 0 a) new (sub text b (len text))))))
+
+  ;; Each mutation starts from the checked-in policy. Never touch the real floors file.
+  (def- reject ((cmd (list str)) (path str) (text str) (why str)) -> bool (!fs !exec)
+    (if (write-file path text) (expect cmd (list "--check-floors") 1 why)
+      (error "cannot create policy fixture")))
+
+  ;; Cover missing keys and renames that keep the entry count, at each policy level.
+  (def- schema ((cmd (list str)) (path str) (raw str)) -> bool (!fs !exec)
+    (let ((floor8 "\"ratchet_floor_8\"") (insn "\"max_insn_inflation_8\""))
+      (reject cmd path (splice raw "dw_q1" "\"dw_q1\"" "\"dw_q2\"" "") "invalid floors.json")
+      (reject cmd path (splice raw "dw_q1" "\"dw_q1\"" ":" "\"dw_qx\"")
+              "missing policy: dw_q1")
+      (reject cmd path (splice raw "dw_q1" floor8 "\"owner\"" "")
+              "invalid floor: ratchet_floor_8")
+      (reject cmd path (splice raw "dw_q1" floor8 ":" "\"ratchet_floor_x\"")
+              "invalid floor: ratchet_floor_8")
+      (reject cmd path (splice raw "par_pfold" insn "\"target_floor_4\"" "")
+              "invalid floor: max_insn_inflation_8")
+      (reject cmd path (splice raw "par_pfold" insn ":" "\"max_insn_inflation_x\"")
+              "invalid floor: max_insn_inflation_8")))
+
+  ;; Build a repeated CPU list without depending on the host topology.
+  (def- copies ((s str) (n i64) (acc (list str))) -> str
+    (if (fx= n 0) (string-join acc ",") (copies s (fx- n 1) (cons s acc))))
+
+  ;; Both a first oversized range and small ranges that add up must stop at the limit.
+  (def- oversized ((cmd (list str))) -> bool !exec
+    (let ((why "CPU list is longer than the allowed set"))
+      (expect cmd (list "--cpus" (copies "0-65535" 1024 nil)) 1 why)
+      (expect cmd (list "--cpus" (copies "0-11" 8192 nil)) 1 why)))
+
+  ;; Thread 10 is main, 11 to 14 are schedulers, and 15 and 16 are dirty I/O helpers.
+  (def- gains ((ids (list i64)) (ns (list i64)) (out (map i64 i64))) -> (map i64 i64)
+    (if (null ids) out (gains (cdr ids) (cdr ns) (put out (car ids) (fx+ 500 (car ns))))))
+
+  ;; Return either the accepted IDs or the exact rejection from the real witness.
+  (def- judge ((ids (list i64)) (ns (list i64)) (skip (map i64 bool))) -> str !try
+    (let* ((old (list 10 11 12 13 14 15 16))
+           (before (gains old (list 0 0 0 0 0 0 0) (map))) (after (gains ids ns (map)))
+           (res (xa-try (lambda () -> str
+                          (string-join
+                            (map-str (witness/participants ids before after skip 4) nil)
+                            ",")))))
+      (str (at res 1))))
+
+  ;; Render IDs in order so an accepted helper is visible in the result.
+  (def- map-str ((ids (list i64)) (acc (list str))) -> (list str)
+    (if (null ids) (reverse acc) (map-str (cdr ids) (cons (str (car ids)) acc))))
+
+  ;; Compare the complete accepted list or message, not just success or failure.
+  (def- judged ((ids (list i64)) (ns (list i64)) (skip (map i64 bool)) (want str)) -> bool !try
+    (let ((got (judge ids ns skip)))
+      (if (host/same got want) t (error (cat "bad witness verdict: " got)))))
+
+  ;; One busy helper and a busy main cannot replace or disturb the four schedulers.
+  (def- participation () -> bool !try
+    (let* ((ms 1000000) (ids (list 10 11 12 13 14 15 16))
+           (skip (put (put (put (map) 10 t) 15 t) 16 t)))
+      (judged ids (list ms ms ms ms (fx- ms 1) ms 0) skip
+              "participation witness T=4 saw 3 active")
+      (judged ids (list ms ms ms ms ms ms 0) skip "11,12,13,14")
+      (judged ids (list 0 ms ms 0 0 0 0) skip "participation witness T=4 saw 2 active")
+      (judged (list 10 11 12 13 15 16) (list 0 ms ms ms ms 0) skip
+              "worker witness T=4 saw 3 workers in 6 OS threads")
+      (judged (list 10 11 12 13 14 15 16 17) (list 0 ms ms ms ms 0 0 ms) skip
+              "worker witness T=4 saw 5 workers in 8 OS threads")
+      (judged ids (list 0 ms ms ms ms ms 0) (put (put (put (map) 10 t) 16 t) 99 t)
+              "worker witness T=4 saw 5 workers in 7 OS threads")
+      (judged (list 10 11 12 13 15 16 17) (list 0 ms ms ms 0 0 ms) skip
+              "OS thread started during the probe")))
+
+  ;; Edit a tracked source after recording the base. The runner must stop before building.
+  (def- provenance ((cmd (list str)) (dir str)) -> bool (!fs !exec)
+    (let ((git (list "/usr/bin/env" "-u" "GIT_DIR" "-u" "GIT_WORK_TREE" "-u" "GIT_INDEX_FILE"
+                     "git" "-C" dir "-c" "user.name=test" "-c" "user.email=test@example.com"
+                     "-c" "commit.gpgsign=false" "-c" "core.hooksPath=/dev/null"))
+          (file (cat dir "/src/probe.aln")))
+      (host/checked (list "mkdir" (cat dir "/src")))
+      (if (not (write-file file ";; base\n")) (error "cannot create source fixture") nil)
+      (host/checked (append git (list "init" "-q")))
+      (host/checked (append git (list "add" "src")))
+      (host/checked (append git (list "commit" "-q" "-m" "base")))
+      (host/checked (append git (list "update-ref" "refs/remotes/origin/main" "HEAD")))
+      (if (not (write-file file ";; edited\n")) (error "cannot edit source fixture") nil)
+      (expect cmd nil 1 "-- src lib tools Makefile exit=1")))
+
+  ;; Exercise argument, policy and priority failures without starting the timed suite.
+  (def run ((dir str)) -> i64 (!fs-ro !fs !exec !io !try)
+    (let* ((exe (sys-readlink "/proc/self/exe")) (file "bench/multicore/floors.json")
+           (raw (read-file file)) (path (cat dir "/" file))
+           (cmd (list "/usr/bin/env" "-u" "GIT_DIR" "-u" "GIT_WORK_TREE" "-u" "GIT_INDEX_FILE"
+                      "-C" dir (if (null exe) (error "missing runner") exe)))
+           (extra "\"ratchet_floor_16\":2.0"))
+      (host/checked (list "mkdir" "-p" (cat dir "/bench/multicore")))
+      (if (not (write-file path raw)) (error "cannot stage policy") nil)
+      (expect cmd (list "--out-json" "--check-floors") 1 "missing option value: --out-json")
+      (if (member "--check-floors" (sys-readdir dir))
+        (error "created an option as a file") nil)
+      (expect cmd (list "--cpus" "--check-floors") 1 "missing option value: --cpus")
+      (expect cmd (list "--rounds" "-7") 1 "missing option value: --rounds")
+      (oversized cmd)
+      (participation)
+      (provenance cmd dir)
+      (reject cmd path (cat "{\"unknown\":{}," (sub raw 1 (len raw))) "invalid floors.json")
+      (reject cmd path (cat "{\"dw_q1\":{}," (sub raw 1 (len raw))) "invalid floors.json")
+      (reject cmd path (inject raw "dw_q1" extra) "inconsistent policy: dw_q1")
+      (reject cmd path (inject raw "par_pfold" extra) "inconsistent policy: par_pfold")
+      (reject cmd path (inject raw "dw_q2" "\"target_floor_4\":2.2") "invalid floors.json")
+      (schema cmd path raw)
+      (expect cmd (list "--self-test" "noise" "--check-floors") 2 "FAIL med/min")
+      (expect cmd (list "--self-test" "scaling" "--check-floors") 1 "FAIL ratchet")
+      (expect cmd (list "--self-test" "instructions" "--check-floors") 1 "FAIL instructions")
+      (expect cmd (list "--self-test" "checksum" "--check-floors") 1 "checksum mismatch")
+      (expect cmd (list "--self-test" "clean" "--check-floors") 0 "target_met")
+      (expect cmd (list "--self-test" "noise") 0 "FAIL med/min")
+      (print "PASS: CLI, CPU bounds, witness, provenance, policy keys and floor exit codes")
+      0)))

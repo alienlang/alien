@@ -1,0 +1,86 @@
+;;; Untimed probes run in separate invocations of the measured binaries.
+(module mc_witness
+  (export snapshot finish participants)
+  (import acr_qos_affinity :as qa)
+  (import result :as r)
+
+  ;; Linux schedstat starts with cumulative CPU nanoseconds, not wall or wait time.
+  (def- cpu-ns ((tid i64)) -> i64 !fs-ro
+    (let* ((s (read-file (cat "/proc/self/task/" (str tid) "/schedstat")))
+           (x (qa/qos-parse-uint (sub s 0 (string-find s " " 0)))))
+      (if (fx< x 0) (error "bad thread CPU counter") x)))
+
+  ;; Sample every thread before the helper lookups below add their own I/O work.
+  (def- sample ((ids (list i64)) (out (map i64 i64))) -> (map i64 i64) !fs-ro
+    (if (null ids) out (sample (cdr ids) (put out (car ids) (cpu-ns (car ids))))))
+
+  ;; Check the actual affinity of every thread, including the caller and idle lanes.
+  (def- capture ((ids (list i64)) (mask str) (out (map i64 i64)))
+      -> (map i64 i64) (!fs-ro !try)
+    (if (null ids) out
+      (let* ((tid (car ids))
+             (cpus (match (qa/qos-thread-affinity tid)
+                     ((r/Ok xs) (qa/qos-format-cpu-list xs))
+                     ((r/Err _) (error "missing thread affinity")))))
+        (if (and (fx= (len cpus) (len mask)) (string-eq-at cpus 0 mask))
+          (capture (cdr ids) mask (put out tid (cpu-ns tid)))
+          (error "unexpected worker affinity")))))
+
+  ;; Procfs reads start one lazy ACR I/O lane: two threads in addition to native main.
+  (def snapshot ((w i64) (mask str) (acr bool)) -> (map i64 i64) (!fs-ro !try)
+    (let* ((_ (read-file "/proc/self/stat")) (ids (qa/qos-threads))
+           (cpus (qa/qos-parse-cpu-list mask)))
+      (if (and (fx= (len ids) (fx+ w (if acr 3 0))) (fx= (len cpus) (fx+ w 4)))
+        (capture ids (qa/qos-format-cpu-list cpus) (map))
+        (error (cat "width witness T=" (str w) " saw " (str (len ids)) " OS threads")))))
+
+  ;; ACR resolves this link on a dirty I/O thread, so the reply names that helper.
+  (def- helper () -> i64 !fs-ro
+    (let* ((link (sys-readlink "/proc/thread-self")) (s (if (null link) "" link))
+           (p (string-find s "/task/" 0)) (tid (qa/qos-parse-uint (sub s (fx+ p 6) (len s)))))
+      (if (or (fx< p 0) (fx< tid 1)) (error "no /proc/thread-self") tid)))
+
+  ;; Collect main and both helpers. A reply from main adds nothing and cannot end the loop.
+  (def- outsiders ((left i64) (seen (map i64 bool))) -> (map i64 bool) !fs-ro
+    (cond ((fx= (map-len seen) 3) seen)
+          ((fx= left 0) (error "unidentified ACR I/O helper"))
+          (t (outsiders (fx- left 1) (put seen (helper) t)))))
+
+  ;; Drop threads that never run actors or pool jobs, keeping procfs order.
+  (def- without ((ids (list i64)) (skip (map i64 bool)) (acc (list i64))) -> (list i64)
+    (cond ((null ids) (reverse acc)) ((has skip (car ids)) (without (cdr ids) skip acc))
+          (t (without (cdr ids) skip (cons (car ids) acc)))))
+
+  ;; Require at least 1 ms of CPU time after warmup from threads that already existed.
+  (def- active ((ids (list i64)) (before (map i64 i64)) (after (map i64 i64)) (acc (list i64)))
+      -> (list i64)
+    (if (null ids) (reverse acc)
+      (let ((tid (car ids)))
+        (if (not (has before tid)) (error "OS thread started during the probe")
+          (active (cdr ids) before after
+                  (if (fx>= (fx- (get after tid) (get before tid)) 1000000)
+                    (cons tid acc) acc))))))
+
+  ;; A busy helper must not stand in for an idle worker, or hide a full set of busy ones.
+  (def participants ((ids (list i64)) (before (map i64 i64)) (after (map i64 i64))
+                     (skip (map i64 bool)) (w i64)) -> (list i64)
+    (let ((workers (without ids skip nil)))
+      (if (and (fx= (len workers) w) (fx= (len ids) (fx+ w (map-len skip)))
+               (fx= (len ids) (map-len before)))
+        (let ((seen (active workers before after nil)))
+          (if (fx= (len seen) w) seen
+            (error (cat "participation witness T=" (str w) " saw "
+                        (str (len seen)) " active"))))
+        (error (cat "worker witness T=" (str w) " saw " (str (len workers)) " workers in "
+                    (str (len ids)) " OS threads")))))
+
+  ;; Return distinct participating OS thread IDs only after the width check succeeds.
+  (def finish ((before (map i64 i64)) (w i64) (acr bool)) -> i64 (!fs-ro !try !io)
+    (let* ((s (read-file "/proc/self/stat"))
+           (main (qa/qos-parse-uint (sub s 0 (string-find s " " 0))))
+           (ids (qa/qos-threads)) (after (sample ids (map)))
+           (skip (if acr (outsiders 4096 (put (map) main t)) (map)))
+           (seen (participants ids before after skip w)))
+      (if (not (has before main)) (error "missing main thread") nil)
+      (print (cat (str (len ids)) " " (qa/qos-format-cpu-list seen)))
+      0)))

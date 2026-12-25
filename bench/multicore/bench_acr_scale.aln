@@ -1,0 +1,56 @@
+;;; Fixed actor traffic under --acr. Changing scheduler width never changes the clients.
+(import mc_witness :as witness)
+
+;; Simulate a rolling price filter over 4096 synthetic ticks per request.
+(def- price ((left i64) (seed i64) (ema i64)) -> i64
+  (if (fx= left 0) ema
+    (let ((next (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295)))
+      (price (fx- left 1) next (fxshr (fx+ (fx* ema 15) (fxshr next 16)) 4)))))
+
+;; Each green service actor sends one immediate response per received request.
+(def- service ((client (pid i64)) (n i64)) -> bool !actors
+  (if (fx= n 0) t
+    (progn (send client (price 4096 (recv) 0)) (service client (fx- n 1)))))
+
+;; Only one outstanding request per client. Bind each response to its stream position.
+(def- requests ((peer (pid i64)) (id i64) (n i64) (acc i64)) -> i64 !actors
+  (if (fx= n 0) acc
+    (progn
+      (send peer (fx+ (fx* id 256) n))
+      (requests peer id (fx- n 1) (fx+ acc (fx* n (recv)))))))
+
+;; Fork a dedicated service so no shared mailbox accidentally serializes the work.
+(def- client ((parent (pid i64)) (id i64) (n i64)) -> bool !actors
+  (let* (((me (pid i64)) (self)) ((peer (pid i64)) (spawn service (list me n))))
+    (send parent (fx* id (requests peer id n 0)))
+    t))
+
+;; Start all pairs before awaiting completions on native main.
+(def- launch ((parent (pid i64)) (id i64) (n i64)) -> bool !actors
+  (if (fx= id 0) t
+    (progn (spawn client (list parent id n)) (launch parent (fx- id 1) n))))
+
+;; Sum exactly one result per pair, independent of completion order.
+(def- collect ((left i64) (sum i64)) -> i64 !actors
+  (if (fx= left 0) sum
+    (recv-match
+      (v :when (fixnump v) (collect (fx- left 1) (fx+ sum v)))
+      ((:after 30000) (error "missing ACR result")))))
+
+;; Measure 8192 round trips per batch including spawn, dispatch, computation and join.
+(def- batches ((n i64) (me (pid i64)) (warm i64)) -> i64 (!io !actors)
+  (if (fx<= n 0) 0
+    (let* ((start (sys-time-ns)) (_ (launch me 128 64))
+           (sum (collect 128 0)) (ns (fx- (sys-time-ns) start)))
+      (print (cat (str ns) " " (str (fx+ sum warm))))
+      (batches (fx- n 1) me warm))))
+
+;; Warm up the same scheduler and mailboxes before the first observation.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
+  (let* (((me (pid i64)) (self)) (_ (launch me 128 16)) (warm (collect 128 0))
+         (args (cli-args)) (n (int (nth 3 args))))
+    (if (fx= n 0)
+      (let* ((w (int (cadr args))) (before (witness/snapshot w (nth 4 args) t))
+             (_ (launch me 128 64)) (sum (collect 128 0)))
+        (if (fx> sum 0) (witness/finish before w t) (error "empty ACR probe")))
+      (batches n me warm))))

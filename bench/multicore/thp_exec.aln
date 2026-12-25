@@ -1,0 +1,9 @@
+;;; Typed Alien-S, Linux x86-64. The system startup object supplies argc, argv and envp.
+
+;; Clear and read back PR_SET_THP_DISABLE before execve, including for the one-core arm.
+(def mc_thp_exec ((argc i64) (argv (ptr u64)) (envp (ptr u64))) -> i64
+  (if (< argc 2) (return 125))
+  (if (!= (linux-syscall 157 41 0 0 0 0) 0) (return 126))
+  (if (!= (linux-syscall 157 42 0 0 0 0) 0) (return 126))
+  (let ((rc i64 (linux-syscall 59 (ptr-load-u64 argv 1) (+ (ptr-addr argv) 8) envp)))
+    (return (if (< rc 0) 127 0))))
