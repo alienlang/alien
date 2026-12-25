@@ -1,0 +1,322 @@
+;;; tests/acr/win64/win64_dirty_cancel.aln -- Wave 4 blocking-file and forced-cleanup checks for the Windows ACR port.
+;;; Run with one scheduler, so that any file call made on it would stop every other actor.
+;;; Usage: win64_dirty_cancel.exe -- <mode> <empty-directory> [<release-file>]
+;;;   files    contents, Unicode names, errors, descriptors and first-class calls beside a ping pair
+;;;   cleanup  kills with looping, waiting, closing and unlinking cleanups, then a kill storm
+;;;   stall    a write to a full standard output pipe blocks until <release-file> exists. Pings and stat must
+;;;            progress meanwhile, and the blocked writer must die with bounded cleanup
+;;; In stall mode the killed write may still reach the pipe after its actor died, because a native write in
+;;; progress cannot be undone. The runner therefore accepts a run of x bytes before the PASS line.
+
+(import acr_supervisor :as sup)
+(import acr_pure_helpers :only (repeat-to))
+
+;; Abort with a label that names the failed check.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "win64_dirty_cancel FAIL: " label))))
+
+;; Whole milliseconds since t0, rounded down.
+(def- ms-since ((t0 i64)) -> i64 !io
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Unwrap a timed receive, naming a timeout.
+(def- next ((label str) (ms i64)) -> any !actors
+  (let ((r (recv-timeout ms)))
+    (check (cat label " timed out") (pairp r))
+    (cdr r)))
+
+;;; Scheduler progress -------------------------------------------------------------------------------------
+
+;; Answer pings until told to stop.
+(def- pong () !actors
+  (let ((m (recv)))
+    (if (eq m 'stop) nil
+      (progn (send (nth 0 m) (list 'pong (nth 1 m)))
+        (pong)))))
+
+;; Round trips between two actors, returning the slowest one in milliseconds. A stop request can arrive in
+;; the middle, so take only the matching answer.
+(def- pings ((me pid) (peer pid) (i i64) (n i64) (worst i64)) -> i64 (!io !actors)
+  (if (fx>= i n) worst
+    (let* ((t0 (sys-time-ns)) (_s (send peer (list me i))) (ok (recv-match ((list 'pong k) :when (equal k i) t) ((:after 10000) nil)))
+           (ms (ms-since t0)))
+      (check (cat "ping " (str i)) ok)
+      (pings me peer (fx+ i 1) n (if (fx> ms worst) ms worst)))))
+
+;; Ping until stopped, counting rounds, while another actor performs file calls.
+(def- ping-until ((parent pid) (peer pid) (rounds i64)) (!io !actors)
+  (let ((r (recv-timeout 0)))
+    (if (pairp r) (progn (send peer 'stop) (send parent (list 'pinged rounds)))
+      (progn (pings (self) peer 0 10 0)
+        (ping-until parent peer (fx+ rounds 10))))))
+
+;;; Files --------------------------------------------------------------------------------------------------
+
+;; UTF-8 for a-ring and a character outside the basic plane, which needs a surrogate pair in UTF-16.
+(def- unicode-name () -> str
+  (bytes-concat (list "n-" (bytes-byte 195) (bytes-byte 165) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)
+                      (bytes-byte 128))))
+
+;; Every byte value, including NUL, CR, LF and Ctrl-Z, so text translation would show.
+(def- all-bytes ((i i64) (acc (list str))) -> str
+  (if (fx< i 0) (bytes-concat acc) (all-bytes (fx- i 1) (cons (bytes-byte i) acc))))
+
+;; Write, append, stat, read, rename and unlink one file, checking each step.
+(def- file-round ((dir str) (name str) (body str) (i i64)) -> bool !fs
+  (let* ((a (cat dir "/" name "-" (str i) ".tmp")) (b (cat dir "/" name "-" (str i) ".dat"))
+         (tail (cat "tail-" (str i) "\r\n")) (whole (bytes-concat (list body tail)))
+         (_w (write-file a body)) (_a (append-file a tail))
+         (st (sys-stat a)) (ls (sys-lstat a))
+         (got (read-file a)) (moved (sys-rename a b)) (gone (sys-stat a)) (got2 (read-file b)) (un (sys-unlink b)))
+    (check (cat "stat " a) (and (pairp st) (fx= (car st) (len whole)) (null (nth 3 st))))
+    (check (cat "lstat " a) (and (pairp ls) (fx= (car ls) (len whole)) (null (nth 3 ls))))
+    (check (cat "read " a) (equal got whole))
+    (check (cat "rename " a) (and moved (null gone) (equal got2 whole)))
+    (check (cat "unlink " b) (and un (null (sys-stat b))))))
+
+;; Repeat over sizes on both sides of a page and a large binary body.
+(def- file-rounds ((dir str) (name str) (bodies (list str)) (i i64)) -> i64 !fs
+  (if (null bodies) i
+    (progn (file-round dir name (car bodies) i)
+      (file-rounds dir name (cdr bodies) (fx+ i 1)))))
+
+;; Descriptor calls share one offset and report a stale descriptor instead of touching its successor.
+(def- descriptor-check ((dir str)) -> bool (!io !fs !try)
+  (let* ((p (cat dir "/fd.bin")) (body (all-bytes 255 nil))
+         (w (fd-open p 21 420)) (_w (check "open for write" (fx>= w 0)))
+         (n1 (sys-fd-write-bytes w body 0 100)) (n2 (sys-fd-write-bytes w body 100 156))
+         (sync (fd-fdatasync w)) (c1 (fd-close w)) (c2 (fd-close w))
+         (r (fd-open p 0 0)) (_r (check "open for read" (fx>= r 0)))
+         (b1 (sys-fd-read-bytes r 100)) (b2 (sys-fd-read-bytes r 1000)) (b3 (sys-fd-read-bytes r 10))
+         (stale (xa-try (lambda () (sys-fd-read-bytes w 4)))) (c3 (fd-close r)))
+    (check "write counts" (and (fx= n1 100) (fx= n2 156)))
+    (check "sync and close" (and (fx= sync 0) (fx= c1 0) (fx= c3 0)))
+    (check "second close" (fx< c2 0))
+    (check "stale read" (or (eq (at stale 0) 'err) (and (numberp (at stale 1)) (fx< (at stale 1) 0))))
+    (check "read contents" (and (fx= (len b1) 100) (fx= (len b2) 156) (fx= (len b3) 0)
+                                (fx= (at b1 99) 99) (fx= (at b2 0) 100) (fx= (at b2 155) 255)))
+    (check "file on disk" (equal (read-file p) body))
+    (check "descriptor unlink" (sys-unlink p))))
+
+;; More cycles than the descriptor table has slots. A leaked handle or slot runs out before the end.
+(def- reopen-loop ((p str) (i i64) (n i64)) -> bool !fs
+  (or (fx>= i n)
+      (let ((fd (fd-open p 0 0)))
+        (check (cat "reopen " (str i)) (and (fx>= fd 0) (fx= (fd-close fd) 0)))
+        (reopen-loop p (fx+ i 1) n))))
+
+;; An error must reach the caller as an error, never as an empty result or a process exit.
+(def- raises ((label str) (f (fn () any !fs))) -> bool (!fs !try)
+  (check (cat "expected an error: " label) (eq (at (xa-try f) 0) 'err)))
+
+;; Absent paths are values, everything else is an error. Device names must not open a device.
+(def- error-check ((dir str)) -> bool (!io !fs !try)
+  (let ((gone (cat dir "/absent")))
+    (raises "read of an absent file" (lambda () (read-file gone)))
+    (raises "read of a directory" (lambda () (read-file dir)))
+    (raises "write below an absent directory" (lambda () (write-file (cat gone "/x") "x")))
+    (raises "embedded NUL" (lambda () (read-file (bytes-concat (list dir "/a" (bytes-byte 0) "b")))))
+    (raises "malformed UTF-8" (lambda () (read-file (bytes-concat (list dir "/" (bytes-byte 255))))))
+    (check "absent stat" (and (null (sys-stat gone)) (null (sys-lstat gone))))
+    (check "absent unlink and rename" (and (null (sys-unlink gone)) (null (sys-rename gone (cat dir "/other")))))
+    (check "absent open" (fx< (fd-open gone 0 0) 0))
+    (check "device open" (fx< (fd-open "NUL" 0 0) 0))
+    (check "closed descriptor" (fx< (fd-close 1000000) 0))))
+
+;; The same calls through function values, which use a different dispatch path from direct calls.
+(def- closure-check ((dir str)) -> bool (!fs !dyn)
+  (let* ((p (cat dir "/closure.txt")) (writer write-file) (reader read-file) (stat sys-stat) (gone sys-unlink))
+    (funcall writer p "through a value")
+    (check "first-class read" (equal (funcall reader p) "through a value"))
+    (check "first-class stat" (fx= (car (funcall stat p)) 15))
+    (check "first-class unlink" (funcall gone p))
+    (check "first-class unlink took effect" (null (funcall stat p)))))
+
+;; Directory calls, using a Unicode name both as a parent and as an entry.
+(def- directory-check ((dir str)) -> bool !fs
+  (let* ((sub (cat dir "/" (unicode-name))) (made (sys-mkdir sub)) (st (sys-stat sub))
+         (_w (bytes-write-file (all-bytes 255 nil) (cat sub "/" (unicode-name)) 420))
+         (names (sys-readdir sub)) (back (read-file (cat sub "/" (unicode-name)))))
+    (check "mkdir" (and made (pairp st) (nth 3 st)))
+    (check "readdir" (equal names (list (unicode-name))))
+    (check "bytes under a Unicode path" (equal back (all-bytes 255 nil)))
+    (check "working directory" (fx> (len (sys-getcwd)) 1))
+    (check "Unicode unlink" (sys-unlink (cat sub "/" (unicode-name))))))
+
+;; All file checks in sequence, returning the number of bodies.
+(def- file-checks ((dir str)) -> i64 (!io !fs !try !dyn)
+  (let* ((page (repeat-to "0123456789abcdef" 4096)) (big (repeat-to (all-bytes 255 nil) 1048576))
+         (n (file-rounds dir (unicode-name) (list "" (sub page 0 4090) page (cat page "Z") big) 0))
+         (keep (cat dir "/reopen")))
+    (descriptor-check dir)
+    (error-check dir)
+    (closure-check dir)
+    (directory-check dir)
+    (write-file keep "k")
+    (reopen-loop keep 0 5000)
+    (sys-unlink keep)
+    n))
+
+;; Run them on one actor. A monitor notice carries no message, so forward the text of a failure.
+(def- file-actor ((parent pid) (dir str)) (!io !fs !actors !try !dyn)
+  (let ((r (xa-try (lambda () (file-checks dir)))))
+    (send parent (list (if (eq (at r 0) 'ok) 'filed 'failed) (at r 1)))))
+
+;; Small concurrent writers. Their replies need the same queue as every other slow call.
+(def- small-writer ((parent pid) (dir str) (id i64)) (!fs !actors)
+  (file-round dir (cat "w" (str id)) (cat "body " (str id)) id)
+  (send parent (list 'wrote id)))
+
+;; Spawn n writers at once, more than the pool has threads.
+(def- spawn-writers ((me pid) (dir str) (i i64) (n i64)) -> bool (!fs !actors)
+  (if (fx>= i n) t
+    (progn (spawn small-writer (list me dir i))
+      (spawn-writers me dir (fx+ i 1) n))))
+
+;; Await each writer once.
+(def- await-writers ((left i64) (mask i64)) -> i64 !actors
+  (if (fx<= left 0) mask
+    (let ((m (next "writer" 30000)))
+      (check (cat "writer report " (format-sexp m)) (eq (nth 0 m) 'wrote))
+      (await-writers (fx- left 1) (fxor mask (fxshl 1 (nth 1 m)))))))
+
+;; File work and pings share one scheduler. A blocking call on it would leave the ping count low.
+(def- run-files ((dir str)) -> i64 (!io !fs !actors !try !dyn)
+  (let* ((me (self)) (peer (spawn pong nil)) (ping (spawn ping-until (list me peer 0)))
+         (worker (spawn file-actor (list me dir))) (_m (monitor worker)) (done (next "file checks" 120000)))
+    (check (cat "file checks: " (format-sexp done)) (equal done (list 'filed 5)))
+    (check "file actor exit" (equal (next "file actor" 5000) (list 'down worker 'normal)))
+    (spawn-writers me dir 0 24)
+    (check "every writer" (fx= (await-writers 24 0) 16777215))
+    (send ping 'stop)
+    (let ((p (next "ping count" 10000)))
+      (check (cat "pings beside file calls: " (format-sexp p)) (and (eq (nth 0 p) 'pinged) (fx>= (nth 1 p) 200))))
+    (print "PASS win64_dirty_cancel: mode=files bodies=5 writers=24 reopens=5000 closures=ok errors=ok")
+    0))
+
+;;; Forced cleanup -----------------------------------------------------------------------------------------
+
+;; Cleanup that never ends by itself. Only the forced-cleanup allowance can stop it.
+(def- spin ((x i64)) -> i64
+  (if (fx< x 0) x (spin (fxand (fx+ x 1) 65535))))
+
+;; A helper with its own scope. Its cleanup drains inside the caller's.
+(def- helper-unlink ((p str)) !fs
+  (defer (sys-unlink p))
+  nil)
+
+;; Open a file, arm cleanups and park. They run last to first: loop, wait, nested helper, then close and unlink
+;; in one cleanup. Windows refuses to unlink a file that is still open, so that order is observable.
+(def- victim ((parent pid) (p str) (q str) (loops bool)) (!io !fs !actors)
+  (write-file p "held")
+  (write-file q "helper")
+  (let ((fd (fd-open p 0 0)))
+    (check "victim open" (fx>= fd 0))
+    (defer (progn (fd-close fd) (sys-unlink p)))
+    (defer (helper-unlink q))
+    (defer (recv-timeout 30000))
+    (defer (if loops (spin 0) nil))
+    (send parent (list 'armed fd))
+    (recv)
+    nil))
+
+;; Kill one armed victim and require an abnormal notice within 100 ms plus 150 ms of scheduling slack.
+(def- kill-one ((me pid) (dir str) (loops bool)) -> i64 (!io !fs !actors)
+  (let* ((p (cat dir "/held")) (q (cat dir "/helper")) (v (spawn victim (list me p q loops))) (_m (monitor v))
+         (a (next "victim" 10000)) (_r (recv-timeout 20)) (t0 (sys-time-ns)) (_k (sup/exit-actor v 'kill))
+         (d (next "victim notice" 10000)) (ms (ms-since t0)))
+    (check (cat "armed: " (format-sexp a)) (eq (nth 0 a) 'armed))
+    (check (cat "notice: " (format-sexp d)) (equal d (list 'down v 'error)))
+    (check (cat "forced exit took " (str ms) " ms") (fx<= ms 250))
+    (check "cleanup unlinked its files" (and (null (sys-stat p)) (null (sys-stat q))))
+    (check "cleanup closed its descriptor" (fx< (fd-close (nth 1 a)) 0))
+    (check "one notice" (null (recv-timeout 30)))
+    ms))
+
+;; Arm n victims at once, each looping in cleanup with a file still open.
+(def- arm-storm ((me pid) (dir str) (i i64) (n i64) (acc (list pid))) -> (list pid) (!io !fs !actors)
+  (if (fx>= i n) acc
+    (let* ((p (cat dir "/storm-" (str i))) (v (spawn victim (list me p (cat p "-q") t))))
+      (monitor v)
+      (check "storm victim armed" (eq (nth 0 (next "storm victim" 10000)) 'armed))
+      (arm-storm me dir (fx+ i 1) n (cons v acc)))))
+
+;; Kill everyone before any of them can finish.
+(def- kill-all ((vs (list pid))) -> bool !actors
+  (or (null vs)
+      (progn (sup/exit-actor (car vs) 'kill)
+        (kill-all (cdr vs)))))
+
+;; One abnormal notice per victim.
+(def- await-storm ((left i64)) -> bool !actors
+  (or (fx<= left 0)
+      (let ((m (next "storm notice" 20000)))
+        (check (cat "storm notice: " (format-sexp m)) (and (eq (nth 0 m) 'down) (eq (nth 2 m) 'error)))
+        (await-storm (fx- left 1)))))
+
+;; A close always commits, even without time left to unlink. Every surviving file must then be deletable,
+;; unless a detached unlink removes it first.
+(def- sweep-storm ((dir str) (i i64) (n i64)) -> bool !fs
+  (or (fx>= i n)
+      (let ((p (cat dir "/storm-" (str i))))
+        (check (cat "storm close " (str i)) (or (null (sys-stat p)) (sys-unlink p) (null (sys-stat p))))
+        (if (sys-stat (cat p "-q")) (sys-unlink (cat p "-q")) nil)
+        (sweep-storm dir (fx+ i 1) n))))
+
+;; Single kills with and without a loop, then the storm beside a ping pair.
+(def- run-cleanup ((dir str)) -> i64 (!io !fs !actors)
+  (let* ((me (self)) (_a (kill-one me dir nil)) (_b (kill-one me dir t))
+         (peer (spawn pong nil)) (vs (arm-storm me dir 0 32 nil)) (t0 (sys-time-ns)))
+    (kill-all vs)
+    (await-storm 32)
+    (check "kill storm deadline" (fx< (ms-since t0) 10000))
+    (pings me peer 0 50 0)
+    (send peer 'stop)
+    (sweep-storm dir 0 32)
+    (print "PASS win64_dirty_cancel: mode=cleanup kills=2 storm=32")
+    0))
+
+;;; Stalled output -----------------------------------------------------------------------------------------
+
+;; Block in a write much larger than the pipe. The cleanup needs the pool that this write occupies.
+(def- blocked-writer ((parent pid) (p str)) (!io !fs !actors)
+  (write-file p "held")
+  (let ((fd (fd-open p 0 0)) (big (repeat-to "xxxxxxxxxxxxxxxx" 1048576)))
+    (defer (progn (fd-close fd) (sys-unlink p)))
+    (send parent 'writing)
+    (write-stdout big)
+    (send parent 'write-returned)))
+
+;; Local metadata calls while the write is stuck.
+(def- stats ((p str) (i i64) (n i64)) -> bool !fs
+  (or (fx>= i n)
+      (progn (check "stat beside a blocked write" (pairp (sys-stat p)))
+        (stats p (fx+ i 1) n))))
+
+;; The runner reads nothing until the release file exists, so the write cannot finish before the kill.
+(def- run-stall ((dir str) (release str)) -> i64 (!io !fs !actors)
+  (let* ((me (self)) (p (cat dir "/stalled")) (peer (spawn pong nil))
+         (w (spawn blocked-writer (list me p))) (_m (monitor w)))
+    (check "writer started" (eq (next "writer" 10000) 'writing))
+    (check "write is blocked" (null (recv-timeout 200)))
+    (let ((worst (pings me peer 0 200 0)))
+      (check (cat "slowest ping beside a blocked write: " (str worst) " ms") (fx<= worst 250)))
+    (stats p 0 50)
+    (check "write is still blocked" (null (recv-timeout 0)))
+    (let* ((t0 (sys-time-ns)) (_k (sup/exit-actor w 'kill)) (d (next "writer notice" 10000)) (ms (ms-since t0)))
+      (check (cat "writer notice: " (format-sexp d)) (equal d (list 'down w 'error)))
+      (check (cat "blocked kill took " (str ms) " ms") (fx<= ms 250)))
+    (check "blocked writer closed and unlinked its file" (null (sys-stat p)))
+    (send peer 'stop)
+    (write-file release "go")
+    (print "PASS win64_dirty_cancel: mode=stall pings=200 stats=50 kill=ok")
+    0))
+
+;; Select the mode. Unknown modes and missing arguments fail instead of passing an empty run.
+(def xa-cli-main () -> i64 (!io !fs !actors !try !dyn)
+  (let* ((av (cli-args)) (n (length av)) (mode (list-head-or av "")))
+    (cond
+      ((and (fx= n 2) (equal mode "files")) (run-files (nth 1 av)))
+      ((and (fx= n 2) (equal mode "cleanup")) (run-cleanup (nth 1 av)))
+      ((and (fx= n 3) (equal mode "stall")) (run-stall (nth 1 av) (nth 2 av)))
+      (t (error "win64_dirty_cancel: expected -- files|cleanup <dir>, or stall <dir> <release-file>")))))

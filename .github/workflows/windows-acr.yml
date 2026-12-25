@@ -1,7 +1,7 @@
 # Draft: build the native Windows ACR live suite and run it on a hosted Windows machine.
 # Runs only on request or on win-acr-live-* topic branches. Do not add main before the suite passes there.
 #
-# cross-build  bootstraps the toolchain, adds the private object builder (tests/acr/win64_acr_build.aln) and
+# cross-build  bootstraps the toolchain, adds the private object builder (tests/acr/win64/win64_acr_build.aln) and
 #              emits every test as COFF at -O1 and -O2, plus the runner as a stock Windows program. No release
 #              tool can select this route, so nothing built here is distributable.
 # native       links with the Windows SDK and runs win64_acr_live.exe, for both optimization levels and both
@@ -38,7 +38,7 @@ jobs:
           cc -O3 -std=c11 -Wall -Wextra -o build/stage0_vm tools/bootstrap/stage0_vm.c -lm
           build/stage0_vm --bootstrap build/xa_compiler_all.aln build/alien-compiler
           make NO_CACHE=1 COMPILER=build/alien-compiler build/alien
-          cat build/xa_compiler_all.aln tests/acr/win64_acr_build.aln > build/win64_acr_build_all.aln
+          cat build/xa_compiler_all.aln tests/acr/win64/win64_acr_build.aln > build/win64_acr_build_all.aln
           build/alien-compiler --call xa-compile-air-m4b-elf-packed \
             --aln-file-arg build/win64_acr_build_all.aln --out-elf build/win64-acr-build
       - name: Emit COFF objects
@@ -62,7 +62,7 @@ jobs:
             done
           done
           build/alien --target win64 --lib-dir lib --lib-dir tests/acr \
-            --file tests/acr/win64_acr_live.aln --out-obj stage/win64_acr_live.obj
+            --file tests/acr/win64/win64_acr_live.aln --out-obj stage/win64_acr_live.obj
           ls -lR stage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -555,7 +555,7 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   lined to their `src/xa_acr_*.aln` sources, and the green-stack entry trampolines (`rt_acr_ctx_trampoline`,
   `rt_acr_a64_ctx_trampoline`) are outermost CFI frames like `_start`, so `bt` inside an actor ends there:
   `worker-sum (lo=1, hi=50, acc=0)`, `worker-loop (parent=..., scale=2)`, `rt_acr_apply_list_entry`,
-  `rt_acr_actor_entry`, `rt_acr_ctx_trampoline` ([`tests/acr/t64_acr_dwarf_caps.aln`](../tests/acr/t64_acr_dwarf_caps.aln)).
+  `rt_acr_actor_entry`, `rt_acr_ctx_trampoline` ([`tests/acr/codegen/t64_acr_dwarf_caps.aln`](../tests/acr/codegen/t64_acr_dwarf_caps.aln)).
   `--acr --lib` and Apple / Android ACR objects reject `-g`.
 - **Statement-level lines, parameters, locals, compound struct/ADT types, and inlined frames** across all 10 targets
   (x86-64 and AArch64 Linux/Android ELF, Apple Silicon Mach-O 64, Windows x64 COFF, and Wasm32):

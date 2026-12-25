@@ -741,7 +741,7 @@ not a second scheduler. Require negative controls to fail. Any later proof must
    offsets and remove an escape check: verification must reject both. Validate
    SDK signatures, layouts, constants and import libraries against real headers
    and link both ways before relying on them.
-2. **Fibers and waits.** Start a native `tests/acr/win64_acr_live.aln` runner
+2. **Fibers and waits.** Start a native `tests/acr/win64/win64_acr_live.aln` runner
    and proposed `windows-acr` CI job using staged COFF and the Windows SDK.
    Cross-build the runner as a stock Windows host with native process and
    timeout handling, not POSIX `sys-exec`. Wire each case as introduced.

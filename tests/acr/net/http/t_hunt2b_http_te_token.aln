@@ -1,0 +1,696 @@
+;;; tests/acr/net/http/t_hunt2b_http_te_token.aln -- HTTP Transfer-Encoding token & RFC 9112 Section 6.1 HTTP/1.0 tests
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_http_parse :as hp)
+(import acr_http_client :as hc)
+(import acr_tls :as tls)
+
+;; Abort with a clear diagnostic when ok is false.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok
+    t
+    (error (cat "t_hunt2b_http_te_token FAIL: " label))))
+
+;; Listen on an ephemeral loopback port, returning (lfd . port), or fail with what.
+(def- listen-or-fail ((what str)) -> (pair i64 i64) !io
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (error (cat "t_hunt2b_http_te_token FAIL: " what)) lp)))
+
+;; One-shot raw TCP responder: accept a client within accept-ms, read its request (read-ms), write reply (write-ms),
+;; hold the socket hold-ms when positive, close it, and send done to parent.
+(def- raw-tcp-reply-once ((lfd i64) (reply str) (accept-ms i64) (read-ms i64) (write-ms i64) (hold-ms i64)
+                          (parent (pid sym)) (done sym)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd accept-ms)))
+    (if (null fd)
+      nil
+      (progn
+        (net/acr-tcp-read-opt fd 4096 read-ms)
+        (net/acr-tcp-write-opt fd reply write-ms)
+        (if (fx> hold-ms 0) (recv-timeout hold-ms) nil)
+        (net/acr-tcp-close fd)))
+    (send parent done)
+    t))
+
+;; Verify the HTTP client rejects a malformed "xchunked" transfer-coding token.
+(def- test-reject-xchunked-response () -> bool (!io !actors !dyn)
+  (let* ((lp (listen-or-fail "listen"))
+         (lfd (car lp))
+         (port (cdr lp))
+         (parent (self))
+         ;; The transfer-coding only contains "chunked" as a substring.
+         (_srv (spawn raw-tcp-reply-once
+                 (list lfd "HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\nConnection: close\r\n\r\n4\r\nevil\r\n0\r\n\r\n"
+                       2000 1000 1000 0 parent 'server-done)))
+         (resp (http/acr-http-get "127.0.0.1" port "/"))
+         (_done (recv-match ('server-done t) ((:after 3000) nil))))
+    (net/acr-tcp-close lfd)
+    (check "client rejects xchunked transfer-coding" (null resp))))
+
+;; Echo /echo request bodies and return SECOND-HIT if /second is ever dispatched.
+(def- te-close-handler ((req http/HttpReq)) -> http/HttpHandlerOut
+  (let ((path (get req ':path)))
+    (cond
+      ((equal path "/echo") (http/acr-http-text 200 (cat "echo:" (get req ':body))))
+      ((equal path "/second") (http/acr-http-text 200 "SECOND-HIT"))
+      (t (http/acr-http-text 404 "missing")))))
+
+;; Read all bytes from fd until peer EOF, failing on timeout so unclosed sockets fail immediately.
+(def- read-tcp-to-close ((fd i64) (acc (list str))) -> str !io
+  (let ((rd (net/acr-tcp-read-opt fd 4096 3000)))
+    (cond
+      ((null rd) (error "t_hunt2b_http_te_token FAIL: expected TCP EOF"))
+      ((fx= (len rd) 0) (bytes-concat (reverse acc)))
+      (t (read-tcp-to-close fd (cons rd acc))))))
+
+;; Read TLS application data until authenticated close_notify ('eof), closing conn before returning.
+(def- read-tls-to-close ((conn tls/TLSConnection) (acc (list str))) -> str !io
+  (let ((rd (tls/acr-tls-read conn 3000)))
+    (cond
+      ((null rd)
+       (tls/acr-tls-close conn)
+       (error "t_hunt2b_http_te_token FAIL: expected TLS close_notify"))
+      ((eq (cdr rd) 'eof)
+       (tls/acr-tls-close (car rd))
+       (bytes-concat (reverse acc)))
+      ((stringp (cdr rd))
+       (read-tls-to-close (car rd) (cons (cdr rd) acc)))
+      (t
+       (tls/acr-tls-close (car rd))
+       (error "t_hunt2b_http_te_token FAIL: unexpected TLS read result")))))
+
+;; Return the bytes after the first CRLFCRLF of wire, or "" when there is no complete head.
+(def- wire-body ((wire str)) -> str
+  (let ((sep (string-find wire "\r\n\r\n" 0)))
+    (if (fx>= sep 0) (sub wire (fx+ sep 4) (len wire)) "")))
+
+;; Assert that wire contains exactly one 200 OK response with Connection: close and body "echo:hello".
+(def- verify-http10-te-close-wire ((tag str) (wire str)) -> bool
+  (check (cat tag ": starts with HTTP/1.1 200 OK") (string-eq-at wire 0 "HTTP/1.1 200 OK\r\n"))
+  (check (cat tag ": emits connection: close") (fx>= (string-find wire "connection: close\r\n" 0) 0))
+  (check (cat tag ": never emits connection: keep-alive") (fx< (string-find wire "connection: keep-alive" 0) 0))
+  (check (cat tag ": zero second HTTP status line") (fx< (string-find wire "HTTP/1." 1) 0))
+  (check (cat tag ": zero SECOND-HIT payload") (fx< (string-find wire "SECOND-HIT" 0) 0))
+  (check (cat tag ": exact response 1 body echo:hello with zero trailing bytes") (equal (wire-body wire) "echo:hello")))
+
+;; Pipelined HTTP/1.0 chunked POST /echo (asking for keep-alive) followed by GET /second.
+(def- http10-te-payload () -> str
+  (cat "POST /echo HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n"
+       "5\r\nhello\r\n0\r\n\r\n"
+       "GET /second HTTP/1.0\r\nConnection: close\r\n\r\n"))
+
+;; Connect to srv over TCP, write payload (checking a full write under write-label unless it is ""), and return
+;; every byte up to EOF; a failed connect stops srv and fails with what.
+(def- tcp-exchange ((srv (? http/HttpServerHandle)) (what str) (write-label str) (payload str)) -> str (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (http/acr-http-port srv) 3000)))
+    (if (null fd)
+      (progn
+        (http/acr-http-stop srv)
+        (error (cat "t_hunt2b_http_te_token FAIL: " what)))
+      (let ((nw (net/acr-tcp-write-opt fd payload 3000)))
+        (if (fx> (len write-label) 0) (check write-label (and (not (null nw)) (fx= nw (len payload)))) nil)
+        (let ((wire (read-tcp-to-close fd nil)))
+          (net/acr-tcp-close fd)
+          wire)))))
+
+;; Verify RFC 9112 Section 6.1 over plaintext TCP: HTTP/1.0 + Transfer-Encoding closes after response 1,
+;; while HTTP/1.1 + Transfer-Encoding preserves keep-alive for pipelined follow-up requests.
+(def- test-http10-te-close-tcp () -> bool (!io !actors)
+  (let ((srv (http/acr-http-start 0 te-close-handler (map))))
+    (verify-http10-te-close-wire "tcp-http10-te"
+      (tcp-exchange srv "tcp connect 1" "tcp-http10-te: full write" (http10-te-payload)))
+    ;; Control check: HTTP/1.1 + Transfer-Encoding: chunked keeps the connection alive.
+    (let ((wire2 (tcp-exchange srv "tcp connect 2" "tcp-http11-te: full write"
+                   (cat "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n"
+                        "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                        "GET /second HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))))
+      (check "tcp-http11-te: response 1 kept alive"
+        (fx>= (string-find wire2 "connection: keep-alive\r\n" 0) 0))
+      (check "tcp-http11-te: pipelined /second served"
+        (fx>= (string-find wire2 "\r\n\r\necho:helloHTTP/1.1 200 OK\r\n" 0) 0))
+      (check "tcp-http11-te: /second body received"
+        (fx>= (string-find wire2 "SECOND-HIT" 0) 0)))
+    (http/acr-http-stop srv)
+    t))
+
+;; Stream "hello " and "world" for /stream through acr-http-stream-start/chunk/end, else 404.
+(def- stream-handler ((req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (if (equal (get req ':path) "/stream")
+    (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain" "connection" "keep-alive"))))
+      (http/acr-http-stream-chunk st "hello ")
+      (http/acr-http-stream-chunk st "world")
+      (http/acr-http-stream-end st))
+    (http/acr-http-text 404 "missing")))
+
+;; Assert an HTTP/1.0 streamed response carries no Transfer-Encoding, a raw body and exactly one Connection: close.
+(def- verify-http10-stream-wire ((tag str) (wire str)) -> bool
+  (check (cat tag ": starts with HTTP/1.1 200 OK") (string-eq-at wire 0 "HTTP/1.1 200 OK\r\n"))
+  (check (cat tag ": zero transfer-encoding for an HTTP/1.0 request") (fx< (string-find wire "transfer-encoding" 0) 0))
+  (check (cat tag ": emits connection: close") (fx>= (string-find wire "connection: close\r\n" 0) 0))
+  (check (cat tag ": zero keep-alive (handler value dropped)") (fx< (string-find wire "keep-alive" 0) 0))
+  (check (cat tag ": raw close-delimited body") (equal (wire-body wire) "hello world")))
+
+;; Verify RFC 9112 Section 6.1 over HTTPS (TLS 1.3): an HTTP/1.0 payload sent to te-close-handler (or to
+;; stream-handler when stream-p) is answered and ended by close_notify; what prefixes connect/write failures.
+(def- test-http10-tls ((tag str) (what str) (stream-p bool) (payload str)) -> bool (!io !fs-ro !actors)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (pub (tls/acr-tls-cert-pubkey cert-der))
+         (hsrv (if stream-p
+                 (http/acr-https-serve-opts 0 stream-handler cert-der seed
+                   (map ':handshake-timeout-ms 4000 ':read-timeout-ms 4000 ':accept-poll-ms 50))
+                 (http/acr-https-serve-opts 0 te-close-handler cert-der seed
+                   (map ':handshake-timeout-ms 4000 ':read-timeout-ms 4000 ':accept-poll-ms 50)))))
+    (check (cat tag ": https server started") (and (mapp hsrv) (not (null pub))))
+    (if (null pub)
+      (progn
+        (if (mapp hsrv) (http/acr-http-stop hsrv) nil)
+        nil)
+      (let* ((hport (http/acr-http-port hsrv))
+             (conn0 (tls/acr-tls-connect-pinned "127.0.0.1" hport pub 10000)))
+        (if (null conn0)
+          (progn
+            (http/acr-http-stop hsrv)
+            (error (cat "t_hunt2b_http_te_token FAIL: " what "tls connect")))
+          (let ((conn1 (tls/acr-tls-write conn0 payload)))
+            (if (null conn1)
+              (progn
+                (tls/acr-tls-close conn0)
+                (http/acr-http-stop hsrv)
+                (error (cat "t_hunt2b_http_te_token FAIL: " what "tls write")))
+              (let ((wire (read-tls-to-close conn1 nil)))
+                (if stream-p (verify-http10-stream-wire tag wire) (verify-http10-te-close-wire tag wire))))))
+        (http/acr-http-stop hsrv)
+        t))))
+
+;; Verify RFC 9112 Section 6.1 server streaming over plaintext TCP: an HTTP/1.0 request (with or without
+;; Connection: keep-alive) gets a raw close-delimited body, while HTTP/1.1 keeps chunked keep-alive framing.
+(def- test-http10-stream-tcp () -> bool (!io !actors)
+  (let ((srv (http/acr-http-start 0 stream-handler (map))))
+    (verify-http10-stream-wire "tcp-http10-stream"
+      (tcp-exchange srv "stream connect 1" "" "GET /stream HTTP/1.0\r\n\r\n"))
+    (verify-http10-stream-wire "tcp-http10-ka-stream"
+      (tcp-exchange srv "stream connect 2" "" "GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"))
+    ;; Control check: HTTP/1.1 streams stay chunked and keep-alive, then serve a pipelined follow-up.
+    (let ((wire (tcp-exchange srv "stream connect 3" ""
+                  (cat "GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                       "GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))))
+      (check "tcp-http11-stream: chunked framing" (fx>= (string-find wire "transfer-encoding: chunked\r\n" 0) 0))
+      (check "tcp-http11-stream: keep-alive" (fx>= (string-find wire "connection: keep-alive\r\n" 0) 0))
+      (check "tcp-http11-stream: chunked body then pipelined 404"
+        (fx>= (string-find wire "\r\n\r\n6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\nHTTP/1.1 404" 0) 0)))
+    (http/acr-http-stop srv)
+    t))
+
+;; Verify the RFC 9112 Section 6.1 client rule: the pool decodes an HTTP/1.0 response carrying Transfer-Encoding
+;; but closes its connection instead of caching it for reuse.
+(def- test-pool-http10-te-close () -> bool (!io !actors)
+  (let* ((lp (listen-or-fail "pool listen"))
+         (lfd (car lp))
+         (port (cdr lp))
+         ;; HTTP/1.0 chunked keep-alive response with the socket held open: only the client decides on reuse.
+         (_srv (spawn raw-tcp-reply-once
+                 (list lfd "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                       3000 2000 2000 300 (self) 'upstream-done)))
+         (pool (http/acr-http-pool-start 4 30000))
+         (resp (http/acr-http-pool-request pool "127.0.0.1" port "GET" "/" nil "" 3000))
+         (stats (http/acr-http-pool-stats pool)))
+    (http/acr-http-pool-stop pool)
+    (recv-match ('upstream-done t) ((:after 4000) nil))
+    (net/acr-tcp-close lfd)
+    (check "pool-http10-te: chunked body decoded" (and (not (null resp)) (equal (get resp ':body) "hello")))
+    (check "pool-http10-te: connection not retained" (fx= (get stats 'idle) 0))))
+
+;; Send one client GET against a one-shot raw TCP responder serving reply and return the parsed response.
+(def- tcp-client-reply ((label str) (reply str)) -> (? http/HttpClientResp) (!io !actors !dyn)
+  (let* ((lp (listen-or-fail (cat "listen " label)))
+         (lfd (car lp))
+         (port (cdr lp))
+         (_srv (spawn raw-tcp-reply-once (list lfd reply 3000 1500 2000 0 (self) 'raw-once-done)))
+         (resp (http/acr-http-request "127.0.0.1" port "GET" "/" (map) "" 2000))
+         (_done (recv-match ('raw-once-done t) ((:after 3000) nil))))
+    (net/acr-tcp-close lfd)
+    resp))
+
+;; Verify the client rejects every (label . reply) one-shot raw TCP response, in order.
+(def- assert-tcp-client-rejects ((cases (list (pair str str)))) -> bool (!io !actors !dyn)
+  (if (null cases)
+    t
+    (progn
+      (check (car (car cases)) (null (tcp-client-reply (car (car cases)) (cdr (car cases)))))
+      (assert-tcp-client-rejects (cdr cases)))))
+
+;; Verify parse-status-line strictness, IPv6 Host bracketing, exact max-body close-delimited reads,
+;; and client rejection of malformed response status lines, headers, interim headers, and chunk trailers.
+(def- test-r63-client-and-parse-tcp () -> bool (!io !actors !dyn)
+  ;; Status line validation and IPv6 Host bracketing.
+  (check "status-line rejects non-HTTP/1.x" (eq (at (hp/parse-status-line "GARBAGE 200 OK") 0) 'err))
+  (check "status-line rejects HTTP/9.9" (eq (at (hp/parse-status-line "HTTP/9.9 200 OK") 0) 'err))
+  (check "status-line rejects leading-zero code" (eq (at (hp/parse-status-line "HTTP/1.1 000200 OK") 0) 'err))
+  (check "status-line rejects double space" (eq (at (hp/parse-status-line "HTTP/1.1  200 OK") 0) 'err))
+  (check "status-line rejects NUL in reason" (eq (at (hp/parse-status-line (cat "HTTP/1.1 200 OK" (bytes-byte 0))) 0) 'err))
+  (check "status-line rejects bare LF in reason" (eq (at (hp/parse-status-line "HTTP/1.1 200 OK\nbad") 0) 'err))
+  (check "status-line accepts valid HTTP/1.0 no-reason"
+    (let ((sl (hp/parse-status-line "HTTP/1.0 204"))) (and (eq (at sl 0) 'ok) (fx= (at sl 2) 204))))
+  (let ((w6 (hc/format-http-request-wire "::1" 8080 "GET" "/" (map) "" nil))
+        (w4 (hc/format-http-request-wire "127.0.0.1" 8080 "GET" "/" (map) "" nil)))
+    (check "format-request brackets IPv6 Host" (fx>= (string-find w6 "Host: [::1]:8080\r\n" 0) 0))
+    (check "format-request keeps IPv4 Host" (fx>= (string-find w4 "Host: 127.0.0.1:8080\r\n" 0) 0)))
+  ;; Close-delimited exact max-body (16 B) succeeds on EOF, while max-body + 1 (17 B) fails.
+  (let* ((lp (listen-or-fail "eof-exact listen"))
+         (lfd (car lp))
+         (port (cdr lp))
+         (me (self))
+         (_srv (spawn (lambda ()
+                        (let ((c1 (net/acr-tcp-accept-opt lfd 3000)))
+                          (if (not (null c1)) (progn (net/acr-tcp-write-opt c1 "0123456789abcdef" 2000) (net/acr-tcp-close c1)) nil))
+                        (let ((c2 (net/acr-tcp-accept-opt lfd 3000)))
+                          (if (not (null c2)) (progn (net/acr-tcp-write-opt c2 "0123456789abcdefX" 2000) (net/acr-tcp-close c2)) nil))
+                        (send me 'eof-exact-done)
+                        'ok) nil))
+         (f1 (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+         (r1 (if (null f1) (vec 'err "" "") (hp/read-until-eof-loop f1 16 2000 0 nil)))
+         (_c1 (if (null f1) nil (net/acr-tcp-close f1)))
+         (f2 (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+         (r2 (if (null f2) (vec 'ok "" "") (hp/read-until-eof-loop f2 16 2000 0 nil)))
+         (_c2 (if (null f2) nil (net/acr-tcp-close f2)))
+         (_d (recv-match ('eof-exact-done t) ((:after 3000) nil))))
+    (net/acr-tcp-close lfd)
+    (check "tcp read-until-eof accepts exact max-body"
+      (and (eq (at r1 0) 'ok) (equal (at r1 1) "0123456789abcdef")))
+    (check "tcp read-until-eof rejects max-body + 1"
+      (eq (at r2 0) 'err)))
+  ;; Client rejects smuggled/malformed response headers, interim headers, and chunk trailers.
+  (assert-tcp-client-rejects
+    (list (cons "tcp client rejects space before colon"
+                "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhelloEXTRA")
+          (cons "tcp client rejects bare LF in header value"
+                "HTTP/1.1 200 OK\r\nX-A: 1\nContent-Length: 5\r\n\r\nhello")
+          (cons "tcp client rejects malformed 100 Continue header"
+                "HTTP/1.1 100 Continue\r\nBadNoColon\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+          (cons "tcp client rejects 100 Continue with Content-Length"
+                "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+          (cons "tcp client rejects 103 Early Hints with Transfer-Encoding"
+                "HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+          (cons "tcp client rejects 101 Switching Protocols with Content-Length"
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Length: 0\r\n\r\n")
+          (cons "tcp client rejects 101 Switching Protocols with Transfer-Encoding"
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\n\r\n")
+          (cons "tcp client rejects 204 No Content with Content-Length"
+                "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello")
+          (cons "tcp client rejects 204 No Content with Transfer-Encoding"
+                "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+          (cons "tcp client rejects forbidden Content-Length chunk trailer"
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nContent-Length: 5\r\n\r\n")
+          (cons "tcp client rejects forbidden Host chunk trailer"
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nHost: evil\r\n\r\n")
+          (cons "tcp client rejects forbidden Transfer-Encoding chunk trailer"
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\ntransfer-encoding: chunked\r\n\r\n")
+          (cons "tcp client rejects non-header chunk trailer"
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nGarbageTrailer\r\n\r\n")))
+  (let ((resp (tcp-client-reply "tcp client accepts benign chunk trailer"
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Checksum: 1\r\n\r\n")))
+    (check "tcp client accepts benign chunk trailer" (and (mapp resp) (equal (get resp ':body) "ok"))))
+  t)
+
+;; Accept one TCP client on lfd and complete a TLS 1.3 server handshake, waiting up to ms for each step;
+;; the socket is closed when the handshake fails.
+(def- tls-accept-one ((lfd i64) (tcfg tls/TLSServerCfg) (ms i64)) -> (? tls/TLSConnection) (!io !fs-ro)
+  (let ((fd (net/acr-tcp-accept-opt lfd ms)))
+    (if (null fd)
+      nil
+      (let ((c1 (tls/acr-tls-accept-fd-opts fd tcfg ms)))
+        (if (null c1) (progn (net/acr-tcp-close fd) nil) c1)))))
+
+;; Write payload on an accepted TLS connection (when present), then send close_notify.
+(def- tls-write-close ((c (? tls/TLSConnection)) (payload str)) -> bool !io
+  (if (null c)
+    nil
+    (let ((c2 (tls/acr-tls-write c payload)))
+      (if (null c2) nil (tls/acr-tls-close c2)))))
+
+;; Read one request on c within read-ms and answer reply; when hold-ms > 0, wait up to hold-ms for the peer
+;; before close_notify.
+(def- tls-reply-once ((c (? tls/TLSConnection)) (read-ms i64) (reply str) (hold-ms i64)) -> bool !io
+  (if (null c)
+    nil
+    (let ((rd (tls/acr-tls-read c read-ms)))
+      (if (null rd)
+        (tls/acr-tls-close c)
+        (let ((c2 (tls/acr-tls-write (car rd) reply)))
+          (cond
+            ((null c2) nil)
+            ((fx> hold-ms 0) (tls/acr-tls-read c2 hold-ms) (tls/acr-tls-close c2))
+            (t (tls/acr-tls-close c2))))))))
+
+;; Serve four TLS 1.3 test connections for test-r63-client-tls: exact max-body EOF, max-body+1 EOF,
+;; CONNECT 200 held open (upgrade parity), and smuggled response header rejection.
+(def- tls-r63-server ((lfd i64) (tcfg tls/TLSServerCfg) (parent (pid sym))) -> bool (!io !fs-ro !actors)
+  ;; 1: exact 16 B then close_notify; 2: 17 B then close_notify.
+  (tls-write-close (tls-accept-one lfd tcfg 4000) "0123456789abcdef")
+  (tls-write-close (tls-accept-one lfd tcfg 4000) "0123456789abcdefX")
+  ;; 3: CONNECT 200 kept open up to 5000 ms (wakes at once on client close_notify) so a buggy EOF-waiting reader times out.
+  (tls-reply-once (tls-accept-one lfd tcfg 6000) 4000 "HTTP/1.1 200 Connection Established\r\n\r\n" 5000)
+  ;; 4: Smuggled response header with space before colon.
+  (tls-reply-once (tls-accept-one lfd tcfg 4000) 3000 "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhelloEXTRA" 0)
+  (send parent 'tls-r63-done)
+  t)
+
+;; Connect one pinned TLS 1.3 client within conn-ms and read a close-delimited (eof-p) or chunked body capped at
+;; max-body, returning (cons tag body-or-message) with tag 'ok, 'too-large, 'err or 'connect-err.
+(def- tls-read-one ((port i64) (pub str) (conn-ms i64) (eof-p bool) (max-body i64)) -> (pair sym str) (!io !fs-ro)
+  (let ((c (tls/acr-tls-connect-pinned "127.0.0.1" port pub conn-ms)))
+    (if (null c)
+      (cons 'connect-err "")
+      (match (if eof-p (hp/tls-read-until-eof-loop c max-body 4000 0 nil) (hp/tls-read-chunked-loop c "" max-body 10000 0 nil))
+        ((hp/TlsBufOk cx body _) (progn (tls/acr-tls-close cx) (cons 'ok body)))
+        ((hp/TlsBufTooLarge cx msg) (progn (tls/acr-tls-close cx) (cons 'too-large msg)))
+        ((hp/TlsBufErr cx msg) (progn (tls/acr-tls-close cx) (cons 'err msg)))))))
+
+;; Verify TLS 1.3 client fixes: exact max-body close-delimited EOF, CONNECT 2xx upgrade, and header smuggling rejection.
+(def- test-r63-client-tls () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (pub (tls/acr-tls-cert-pubkey cert-der))
+         (tcfg (tls/acr-tls-server-cfg-opts cert-der seed (map)))
+         (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null pub) (null tcfg) (null lp))
+      (error "t_hunt2b_http_te_token FAIL: tls-r63 setup")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn tls-r63-server (list lfd tcfg (self))))
+             ;; 1: exact 16 B EOF succeeds; 2: 17 B fails with TlsBufTooLarge.
+             (r1 (tls-read-one port pub 5000 t 16))
+             (r2 (tls-read-one port pub 5000 t 16))
+             ;; 3: CONNECT 200 returns immediately without hanging (timeout 2500 ms < 5000 ms server hold).
+             (r3 (http/acr-https-fetch-pinned "127.0.0.1" port "CONNECT" "example.com:443" (map) "" pub 2500))
+             ;; 4: Smuggled response header rejected over TLS.
+             (r4 (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/" (map) "" pub 4000))
+             (_done (recv-match ('tls-r63-done t) ((:after 8000) nil))))
+        (net/acr-tcp-close lfd)
+        (check "tls read-until-eof accepts exact max-body" (and (eq (car r1) 'ok) (equal (cdr r1) "0123456789abcdef")))
+        (check "tls read-until-eof rejects max-body + 1" (eq (car r2) 'too-large))
+        (check "tls client handles CONNECT 200 without hanging" (and (mapp r3) (fx= (get r3 ':status) 200)))
+        (check "tls client rejects space-before-colon response header" (null r4))
+        t))))
+
+;; Repeat piece n times into sb to synthesize chunk-extension amplification payloads.
+(def- rep-chunk-str ((piece str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-chunk-str piece (fx- n 1) (strbuf-push-str! sb piece))))
+
+;; Write payload s to TCP fd in slices of step bytes to exercise split-read framing paths.
+(def- write-tcp-slices ((fd i64) (s str) (off i64) (step i64)) -> bool !io
+  (let ((n (len s)))
+    (if (fx>= off n)
+      t
+      (let* ((end (if (fx< (fx+ off step) n) (fx+ off step) n))
+             (ok (net/acr-tcp-write-opt fd (sub s off end) 4000)))
+        (if ok (write-tcp-slices fd s end step) nil)))))
+
+;; Serve one chunked payload over TCP in fixed-size slices, ignoring early peer close on rejection.
+(def- tcp-send-sliced-once ((lfd i64) (payload str) (step i64) (parent (pid sym))) -> bool (!io !actors)
+  (let ((cfd (net/acr-tcp-accept-opt lfd 6000)))
+    (if (not (null cfd))
+      (progn (write-tcp-slices cfd payload 0 step) (net/acr-tcp-close cfd) nil)
+      nil))
+  (send parent 'slice-done)
+  t)
+
+;; Run one live TCP split-read check through either http-read-chunked or read-chunked-loop-dl.
+(def- run-tcp-chunk-split ((payload str) (step i64) (use-dl bool)) -> sym (!io !actors !dyn)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      'listen-fail
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn tcp-send-sliced-once (list lfd payload step (self))))
+             (cfd (net/acr-tcp-connect-opt "127.0.0.1" port 4000))
+             (tag
+               (cond
+                 ((null cfd) 'connect-fail)
+                 (use-dl
+                  (let* ((dl (fx+ (net/acr-monotonic-ns) 10000000000))
+                         (r (hp/read-chunked-loop-dl (hp/DlFd cfd) "" 1048576 dl 0 nil)))
+                    (net/acr-tcp-close cfd)
+                    (hp/dlres-tag r)))
+                 (t
+                  (let ((r (hp/http-read-chunked cfd "" 1048576 5000)))
+                    (net/acr-tcp-close cfd)
+                    (at r 0)))))
+             (_done (recv-match ('slice-done t) ((:after 6000) nil))))
+        (net/acr-tcp-close lfd)
+        tag))))
+
+;; n one-byte chunks each carrying a 511-byte extension (512 extension bytes per chunk), then the last chunk.
+(def- ext-chunks-body ((n i64)) -> str
+  (cat (rep-chunk-str (cat "1;" (rep-chunk-str "x" 511 (strbuf-new 511)) "\r\na\r\n") n (strbuf-new (fx* n 520)))
+       "0\r\n\r\n"))
+
+;; n plain one-byte chunks, then the last chunk.
+(def- one-byte-chunks-body ((n i64)) -> str
+  (cat (rep-chunk-str "1\r\na\r\n" n (strbuf-new 400000)) "0\r\n\r\n"))
+
+;; Replace an 'ok result's decoded body with its decimal length so cases compare decoded sizes.
+(def- ok-len ((r (pair sym str))) -> (pair sym str)
+  (if (eq (car r) 'ok) (cons 'ok (str (len (cdr r)))) r))
+
+;; Run hp/http-read-chunked over an in-memory body, returning (cons tag detail) normalized by ok-len.
+(def- chunk-tcp ((body str) (max-body i64)) -> (pair sym str) !io
+  (let ((r (hp/http-read-chunked -1 body max-body 1000)))
+    (ok-len (cons (at r 0) (at r 1)))))
+
+;; Run hp/read-chunked-loop-dl over an in-memory body with deadline dl, normalized like chunk-tcp.
+(def- chunk-dl ((body str) (max-body i64) (dl i64)) -> (pair sym str) !io
+  (let ((r (hp/read-chunked-loop-dl (hp/DlFd -1) body max-body dl 0 nil)))
+    (ok-len (cons (hp/dlres-tag r) (hp/dlres-data r)))))
+
+;; Check a normalized chunked-reader result against want-tag and, unless want-detail is nil, its detail.
+(def- expect-chunk ((label str) (got (pair sym str)) (want-tag sym) (want-detail (? str))) -> bool
+  (check label (and (eq (car got) want-tag) (or (null want-detail) (equal (cdr got) want-detail)))))
+
+;; Verify acr_http_parse chunked readers cap cumulative chunk-extension bytes (<= 64 KiB) and chunk count (<= 65536),
+;; classify 2^60-2 / 2^60-1 consistently across plain TCP and deadline readers, and handle live split socket writes.
+(def- test-chunked-amplification-caps () -> bool (!io !actors !dyn)
+  (let* (;; 128 chunks * 512 B extensions = 65536 B (exact ceiling -> accepted).
+         (ok-ext-body (ext-chunks-body 128))
+         ;; 129 chunks * 512 B extensions = 66048 B (> 65536 B -> rejected).
+         (bad-ext-body (ext-chunks-body 129))
+         ;; 65537 1-byte chunks (> 65536 chunks -> rejected even with large max-body).
+         (bad-cnt-body (one-byte-chunks-body 65537))
+         (dl (fx+ (net/acr-monotonic-ns) 5000000000)))
+    (expect-chunk "chunked-tcp exact 64KiB ext ok" (chunk-tcp ok-ext-body 1048576) 'ok "128")
+    (expect-chunk "chunked-tcp >64KiB ext rejected" (chunk-tcp bad-ext-body 1048576) 'err nil)
+    (expect-chunk "chunked-tcp >65536 chunks rejected" (chunk-tcp bad-cnt-body 1048576) 'err nil)
+    (expect-chunk "chunked-dl exact 64KiB ext ok" (chunk-dl ok-ext-body 1048576 dl) 'ok "128")
+    (expect-chunk "chunked-dl >64KiB ext rejected" (chunk-dl bad-ext-body 1048576 dl) 'bad nil)
+    (expect-chunk "chunked-dl >65536 chunks rejected" (chunk-dl bad-cnt-body 1048576 dl) 'bad nil)
+    ;; LOW-2: 2^60-2 and 2^60-1 return 400 chunk size overflow consistently (vs 413 for normal > max-body).
+    (expect-chunk "chunked-tcp 2^60-2 overflow 400" (chunk-tcp "0ffffffffffffffe\r\n" 1024) 'err "chunk size overflow")
+    (expect-chunk "chunked-tcp 2^60-1 overflow 400" (chunk-tcp "0fffffffffffffff\r\n" 1024) 'err "chunk size overflow")
+    (expect-chunk "chunked-tcp >max-body 413" (chunk-tcp "100001\r\n" 1024) 'body-too-large nil)
+    (expect-chunk "chunked-dl 2^60-2 overflow 400" (chunk-dl "0ffffffffffffffe\r\n" 1024 dl) 'bad "chunk size overflow")
+    (expect-chunk "chunked-dl 2^60-1 overflow 400" (chunk-dl "0fffffffffffffff\r\n" 1024 dl) 'bad "chunk size overflow")
+    (expect-chunk "chunked-dl >max-body 413" (chunk-dl "100001\r\n" 1024 dl) 'too-large nil)
+    ;; LOW-3: Live TCP split-read coverage (3-byte slices splitting CR/LF + 4 KiB slices on caps).
+    (check "chunked-tcp split-3B crlf ok" (eq (run-tcp-chunk-split "5\r\nhello\r\n3\r\nbye\r\n0\r\n\r\n" 3 nil) 'ok))
+    (check "chunked-dl split-3B crlf ok" (eq (run-tcp-chunk-split "5\r\nhello\r\n3\r\nbye\r\n0\r\n\r\n" 3 t) 'ok))
+    (check "chunked-tcp split-4K exact ext ok" (eq (run-tcp-chunk-split ok-ext-body 4096 nil) 'ok))
+    (check "chunked-tcp split-4K >64KiB ext err" (eq (run-tcp-chunk-split bad-ext-body 4096 nil) 'err))
+    (check "chunked-tcp split-4K >65536 chunks err" (eq (run-tcp-chunk-split bad-cnt-body 4096 nil) 'err))
+    (check "chunked-dl split-4K exact ext ok" (eq (run-tcp-chunk-split ok-ext-body 4096 t) 'ok))
+    (check "chunked-dl split-4K >64KiB ext bad" (eq (run-tcp-chunk-split bad-ext-body 4096 t) 'bad))
+    (check "chunked-dl split-4K >65536 chunks bad" (eq (run-tcp-chunk-split bad-cnt-body 4096 t) 'bad))
+    t))
+
+;; Serve a sequence of raw chunked payloads over TLS 1.3 loopback for test-chunked-caps-tls.
+(def- tls-chunk-caps-server ((lfd i64) (tcfg tls/TLSServerCfg) (payloads (list str)) (parent (pid sym))) -> bool (!io !fs-ro !actors)
+  (if (null payloads)
+    (progn (send parent 'tls-caps-done) t)
+    (progn
+      (tls-write-close (tls-accept-one lfd tcfg 8000) (car payloads))
+      (tls-chunk-caps-server lfd tcfg (cdr payloads) parent))))
+
+;; Verify TLS 1.3 chunked reader caps (64 KiB extensions, 65536 chunks) and 2^60-2 / 2^60-1 overflow classification.
+(def- test-chunked-caps-tls () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((payloads (list (ext-chunks-body 128) (ext-chunks-body 129) (one-byte-chunks-body 65536)
+                         (one-byte-chunks-body 65537) "0ffffffffffffffe\r\n" "0fffffffffffffff\r\n" "100001\r\n"))
+         (cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (pub (tls/acr-tls-cert-pubkey cert-der))
+         (tcfg (tls/acr-tls-server-cfg-opts cert-der seed (map)))
+         (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null pub) (null tcfg) (null lp))
+      (error "t_hunt2b_http_te_token FAIL: tls-chunk-caps setup")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn tls-chunk-caps-server (list lfd tcfg payloads (self))))
+             (r1 (ok-len (tls-read-one port pub 8000 nil 1048576)))
+             (r2 (ok-len (tls-read-one port pub 8000 nil 1048576)))
+             (r3 (ok-len (tls-read-one port pub 8000 nil 1048576)))
+             (r4 (ok-len (tls-read-one port pub 8000 nil 1048576)))
+             (r5 (ok-len (tls-read-one port pub 8000 nil 1024)))
+             (r6 (ok-len (tls-read-one port pub 8000 nil 1024)))
+             (r7 (ok-len (tls-read-one port pub 8000 nil 1024)))
+             (_done (recv-match ('tls-caps-done t) ((:after 10000) nil))))
+        (net/acr-tcp-close lfd)
+        (expect-chunk "chunked-tls exact 64KiB ext ok" r1 'ok "128")
+        (expect-chunk "chunked-tls >64KiB ext rejected" r2 'err "chunk extensions too large")
+        (expect-chunk "chunked-tls exact 65536 chunks ok" r3 'ok "65536")
+        (expect-chunk "chunked-tls >65536 chunks rejected" r4 'err "too many chunks")
+        (expect-chunk "chunked-tls 2^60-2 overflow 400" r5 'err "chunk size overflow")
+        (expect-chunk "chunked-tls 2^60-1 overflow 400" r6 'err "chunk size overflow")
+        (expect-chunk "chunked-tls >max-body 413" r7 'too-large nil)
+        t))))
+
+;; Writes each byte chunk of a response with a brief pause to exercise split-CRLF header/chunk gather loops.
+(def- trickle-chunks-write ((fd i64) (chunks (list str))) -> bool (!io !actors)
+  (if (null chunks)
+    t
+    (progn
+      (net/acr-tcp-write-opt fd (car chunks) 1000)
+      (recv-match ((:after 5) t))
+      (trickle-chunks-write fd (cdr chunks)))))
+
+;; Serve one chunked response whose header "\r\n\r\n" and chunk-size "\r\n" are split across socket reads.
+(def- trickle-split-crlf-server ((lfd i64) (parent (pid sym))) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 2000)))
+    (if (null fd)
+      nil
+      (let ((_req (net/acr-tcp-read-opt fd 4096 1000)))
+        (trickle-chunks-write fd
+          (list "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "X-Split: ok\r"
+                "\n\r"
+                "\n5\r"
+                "\nhello\r"
+                "\n0\r"
+                "\nX-Tr: v\r"
+                "\n\r"
+                "\n"))
+        (net/acr-tcp-close fd)))
+    (send parent 'trickle-done)
+    t))
+
+;; Verify linear chunk-gather in read-header-range and read-line-crlf across split CRLF boundaries.
+(def- test-trickle-split-crlf () -> bool (!io !actors !dyn)
+  (let* ((lp (listen-or-fail "trickle listen"))
+         (lfd (car lp))
+         (port (cdr lp))
+         (_srv (spawn trickle-split-crlf-server (list lfd (self))))
+         (resp (http/acr-http-request "127.0.0.1" port "GET" "/trickle" (map) "" 5000))
+         (_done (recv-match ('trickle-done t) ((:after 5000) nil))))
+    (net/acr-tcp-close lfd)
+    (check "trickle split-CRLF response parsed" (not (null resp)))
+    (if (null resp)
+      nil
+      (progn
+        (check "trickle split-CRLF status 200" (fx= (get resp ':status) 200))
+        (check "trickle split-CRLF header preserved" (equal (get (get resp ':headers) "x-split") "ok"))
+        (check "trickle split-CRLF chunked body preserved" (equal (get resp ':body) "hello"))))
+    t))
+
+;; Build an HttpPoolIdle map with n origins (1 entry each) for O(1)-stack tail-recursion verification.
+(def- build-idle-map ((i i64) (n i64) (acc hc/HttpPoolIdle)) -> hc/HttpPoolIdle
+  (if (fx>= i n) acc (build-idle-map (fx+ i 1) n (put acc (cat "o" (str i)) (list (cons i 999999))))))
+
+;; Build n unexpired (fd . expiry) entries for pool-expire-entries order & stack verification.
+(def- build-live-entries ((i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i n) (reverse acc) (build-live-entries (fx+ i 1) n (cons (cons i 999999) acc))))
+
+;; Regression: pool-idle-count and pool-expire-entries are O(1)-stack tail-recursive on deep pools.
+(def- test-pool-tail-rec-regress () -> bool !io
+  (let* ((m (build-idle-map 0 4096 (map)))
+         (cnt (hc/pool-idle-count m (map-keys m)))
+         (es (build-live-entries 0 4096 nil))
+         (kept (hc/pool-expire-entries es 100 nil)))
+    (check "pool-idle-count 4096 origins exact" (fx= cnt 4096))
+    (check "pool-expire-entries 4096 live entries count" (fx= (len kept) 4096))
+    (check "pool-expire-entries preserves head order" (fx= (car (car kept)) 0))))
+
+;; Serve one raw HTTP/1.1 response over TCP and close.
+(def- raw-once-tcp-server ((lfd i64) (raw str)) -> bool !io
+  (let ((fd (net/acr-tcp-accept-opt lfd 5000)))
+    (if (null fd) nil
+      (progn
+        (net/acr-tcp-read-opt fd 4096 2000)
+        (net/acr-tcp-write-opt fd raw 2000)
+        (net/acr-tcp-close fd)
+        t))))
+
+;; Run one raw response against both read-http-response-cap and read-http-response-ex and check that both
+;; readers accept it (accept-p) or both reject it.
+(def- expect-raw-http1-both ((label str) (method str) (raw str) (accept-p bool)) -> bool (!io !actors)
+  (let* ((lp1 (net/acr-tcp-listen-opt 0))
+         (lp2 (net/acr-tcp-listen-opt 0))
+         (p (if (or (null lp1) (null lp2))
+              (cons nil nil)
+              (let* ((lfd1 (car lp1)) (p1 (cdr lp1))
+                     (lfd2 (car lp2)) (p2 (cdr lp2))
+                     (_s1 (spawn (lambda () (raw-once-tcp-server lfd1 raw)) nil))
+                     (_s2 (spawn (lambda () (raw-once-tcp-server lfd2 raw)) nil))
+                     (r1 (hc/http-request-impl "127.0.0.1" p1 method "/f" (map) "" 3000))
+                     (fd2 (net/acr-tcp-connect-opt "127.0.0.1" p2 3000))
+                     (r2 (if (null fd2) nil
+                           (progn
+                             (net/acr-tcp-write-opt fd2 (cat method " /f HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") 2000)
+                             (let ((rx (hc/read-http-response-ex (hp/DlFd fd2) "" method
+                                         (fx+ (net/acr-monotonic-ns) 3000000000) 65536 65536)))
+                               (net/acr-tcp-close fd2)
+                               (eq (hc/httpreadex-tag rx) 'ok))))))
+                (net/acr-tcp-close lfd1)
+                (net/acr-tcp-close lfd2)
+                (cons (not (null r1)) r2)))))
+    (check label (if accept-p (and (car p) (cdr p)) (and (not (car p)) (not (cdr p)))))))
+
+;; Check that hc/http-authority-split maps authority to (host . port).
+(def- expect-authority ((label str) (authority str) (host str) (port i64)) -> bool
+  (check label (equal (hc/http-authority-split authority) (cons host port))))
+
+;; Regression: bodyless responses (304, HEAD, CONNECT 2xx) must still enforce RFC 9110/9112 framing rules
+;; across read-http-response-cap and read-http-response-ex, and http-authority-split must reject bogus IPv6.
+(def- test-bodyless-framing-and-ipv6-auth-regress () -> bool (!io !actors)
+  (expect-raw-http1-both "304 TE+CL rejected (cap + ex)" "GET"
+    "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n" nil)
+  (expect-raw-http1-both "HEAD non-numeric CL rejected (cap + ex)" "HEAD"
+    "HTTP/1.1 200 OK\r\nContent-Length: bogus\r\n\r\n" nil)
+  (expect-raw-http1-both "HEAD unsupported TE rejected (cap + ex)" "HEAD"
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: bogus\r\n\r\n" nil)
+  (expect-raw-http1-both "CONNECT 200 CL rejected (cap + ex)" "CONNECT"
+    "HTTP/1.1 200 Connection Established\r\nContent-Length: 5\r\n\r\n" nil)
+  (expect-raw-http1-both "CONNECT 200 TE rejected (cap + ex)" "CONNECT"
+    "HTTP/1.1 200 Connection Established\r\nTransfer-Encoding: chunked\r\n\r\n" nil)
+  (expect-raw-http1-both "HEAD valid CL accepted (cap + ex)" "HEAD"
+    "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n" t)
+  (expect-raw-http1-both "304 valid CL accepted (cap + ex)" "GET"
+    "HTTP/1.1 304 Not Modified\r\nContent-Length: 12\r\n\r\n" t)
+  (expect-raw-http1-both "CONNECT 200 without framing headers accepted (cap + ex)" "CONNECT"
+    "HTTP/1.1 200 Connection Established\r\n\r\n" t)
+  (expect-authority "http-authority-split rejects non-hex bracketed IPv6" "[zzzz:gggg]:80" "" 0)
+  (expect-authority "http-authority-split rejects colonless bracketed string" "[notipv6.zzzz]" "" 0)
+  (expect-authority "http-authority-split rejects double :: IPv6" "[::1::2]:443" "" 0)
+  (expect-authority "http-authority-split accepts canonical IPv6 + port" "[::1]:443" "::1" 443)
+  (expect-authority "http-authority-split accepts IPv4-mapped IPv6" "[::ffff:127.0.0.1]:80" "::ffff:127.0.0.1" 80)
+  t)
+
+;; Run malformed Transfer-Encoding response rejection, RFC 9112 Section 6.1 HTTP/1.0 regressions,
+;; R63 strict client/parser regressions over TCP and TLS, and chunked amplification bounds.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+  (test-reject-xchunked-response)
+  (test-http10-te-close-tcp)
+  (test-http10-tls "tls-http10-te" "" nil (http10-te-payload))
+  (test-http10-stream-tcp)
+  (test-http10-tls "tls-http10-stream" "stream " t "GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+  (test-pool-http10-te-close)
+  (test-r63-client-and-parse-tcp)
+  (test-r63-client-tls)
+  (test-chunked-amplification-caps)
+  (test-chunked-caps-tls)
+  (test-trickle-split-crlf)
+  (test-pool-tail-rec-regress)
+  (test-bodyless-framing-and-ipv6-auth-regress)
+  (print "PASS t_hunt2b_http_te_token")
+  0)

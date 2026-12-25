@@ -712,8 +712,8 @@ make verify-crypto-lean
 VERIFY_CRYPTO_STRICT=1 make verify-crypto
 
 # ACR TLS 1.3 + M4 single-owner + X25519MLKEM768 + PSK/HW AEAD suites
-./build/alien --acr --strict-types --lib-dir lib --lib-dir tests/acr -O2 --file tests/acr/net/t_m4_tls_hardening.aln --run main
-./build/alien --acr --strict-types --lib-dir lib -O2 --file tests/acr/net/t62_acr_hw_aead_tls_psk.aln --run main
+./build/alien --acr --strict-types --lib-dir lib --lib-dir tests/acr -O2 --file tests/acr/net/tls/t_m4_tls_hardening.aln --run main
+./build/alien --acr --strict-types --lib-dir lib -O2 --file tests/acr/net/tls/t62_acr_hw_aead_tls_psk.aln --run main
 ./build/alien --acr --strict-types --lib-dir lib -O2 --file tests/acr/t63_acr_tls_aes256_mldsa_pq.aln --run main
 ./build/alien --acr --strict-types --lib-dir lib -O2 --acr-workers 4 --file tests/acr/t64_acr_quic_pq_hw_aead.aln
 ```

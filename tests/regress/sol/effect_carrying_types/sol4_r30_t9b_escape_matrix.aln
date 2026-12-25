@@ -6,7 +6,7 @@
 ;; -O1 `--no-typecheck` and for AArch64, and must be refused in every mode with one of the diagnostics listed for
 ;; it. Separately compiled units (one top-level form per `.xao` unit, linked through XIF1) must refuse the generic
 ;; and nominal escapes too, while controls build and run in every mode and across units, and
-;; `tests/acr/net/t48_acr_http_fastpath.aln` still builds with `--acr --strict-types`.
+;; `tests/acr/net/http/t48_acr_http_fastpath.aln` still builds with `--acr --strict-types`.
 
 (type Strs (list str))
 
@@ -305,12 +305,12 @@
           (and (not (fx= (car r3) 0)) (has-any-p (cdr r3) (list "return expected (fn (i64) i64), got any")))
           (fx= (car r5) 0))))
 
-;; `tests/acr/net/t48_acr_http_fastpath.aln` builds with `--acr --strict-types` at -O1 and -O2 (rev sol-4 R29 HIGH-1).
+;; `tests/acr/net/http/t48_acr_http_fastpath.aln` builds with `--acr --strict-types` at -O1 and -O2 (rev sol-4 R29 HIGH-1).
 (def- t48-checks ((dir str)) -> (list bool) !exec
   (let ((b1 (run (list "./build/alien" "--acr" "--strict-types" "--compiler" "./build/alien-compiler" "--lib-dir" "lib"
-                  "--file" "tests/acr/net/t48_acr_http_fastpath.aln" "--bin" (cat dir "/t48a"))))
+                  "--file" "tests/acr/net/http/t48_acr_http_fastpath.aln" "--bin" (cat dir "/t48a"))))
         (b2 (run (list "./build/alien" "--acr" "--strict-types" "-O2" "--compiler" "./build/alien-compiler" "--lib-dir" "lib"
-                  "--file" "tests/acr/net/t48_acr_http_fastpath.aln" "--bin" (cat dir "/t48b")))))
+                  "--file" "tests/acr/net/http/t48_acr_http_fastpath.aln" "--bin" (cat dir "/t48b")))))
     (list (fx= (car b1) 0) (fx= (car b2) 0))))
 
 ;; The matrix proper, writing its sources and binaries under the private directory `dir`.
