@@ -4,7 +4,6 @@
 
 (module browser.legacy_html
   (export LegacyNode make-legacynode legacynode-p legacynode-tag legacynode-attrs legacynode-text legacynode-children legacynode-dom-id LegacyDoc make-legacydoc legacydoc-p legacydoc-title legacydoc-root legacydoc-styles legacydoc-scripts legacydoc-blocked-sinks legacydoc-external-urls legacydoc-raw-doc LegacyFormRequest legacyformrequest-method legacyformrequest-url legacyformrequest-body legacy-parse-html legacy-parse-html-forgiving legacy-decode-entities legacy-safe-reader legacy-lower-to-aml-doc legacy-query-selector-all legacy-form-build-request)
-
   (import result :as res)
   (import common_util :as _cu)
   (import html5 :as h5)
@@ -21,7 +20,6 @@
   (def- at-g ((m (map str str)) (k str)) -> str (if (fx< (len k) 0) (at-g m k) (let ((v (get m k))) (if (null v) "" v))))
   ;; Out-of-line monomorphic `(map str (list css/CompiledRule))` single-lookup bucket fetch.
   (def- ix-g ((m (map str (list css/CompiledRule))) (k str)) -> (list css/CompiledRule) (if (fx< (len k) 0) (ix-g m k) (let ((v (get m k))) (if (null v) nil v))))
-
   ;; Re-export cold LegacyNode / LegacyDoc types and parser entrypoints from browser.legacy_parse.
   (type LegacyNode lp/LegacyNode)
   (type LegacyDoc lp/LegacyDoc)
@@ -49,7 +47,6 @@
   (def legacy-parse-html-forgiving ((raw0 str) (limits lim/BrowserLimits)) -> LegacyDoc
     (lp/legacy-parse-html-forgiving raw0 limits))
   (def legacy-decode-entities ((s str)) -> str (lp/legacy-decode-entities s))
-
   (def- fp-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (fp-skip-ws s (fx+ i 1) n) i))
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
   (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (_cu/ws? (byte s (fx- i 1)))) (trim-r s (fx- i 1)) i))
@@ -62,14 +59,12 @@
         ((and (fx= a 0) (fx= b n)) s)
         (t (sub s a b)))))
   (def- fast-downcase ((s str)) -> str (if (_cu/has-upper? s 0 (len s)) (bytes-ascii-downcase s) s))
-
   ;; Run a full CSS Selectors Level 4 query over a parsed LegacyDoc (returns matched node handles).
   (def legacy-query-selector-all ((ldoc LegacyDoc) (selector str)) -> (res/Result (list i64) str)
     (let ((hdoc (legacydoc-raw-doc ldoc)))
       (if (null hdoc)
         (res/Err "ERR_DOM: LegacyDoc has no backing HtmlDoc")
         (w16/h5-query-all hdoc selector t))))
-
   ;; Closed safe allowlist mapping HTML document-flow tags to AML node kinds via O(1) len+byte fast path.
   (def- html-tag-to-aml-kind ((t0 str)) -> i64
     (let ((ln (len t0)))
@@ -93,23 +88,19 @@
                     ";#text=34;body=00;main=00;section=01;header=02;footer=03;nav=04;article=05;aside=06;strong=15;code=17;pre=18;blockquote=19;table=23;thead=24;tbody=25;"
                     t0)))
            (if (fx< k 0) (ast/NK-BOX) k))))))
-
   ;; Explicit heap frame for O(1)-stack Safe Reader Mode sanitization on Wasm32 --wasm-no-tail-call.
   (struct SrFrame
     (kind i64)
     (text str)
     (rest (list LegacyNode))
     (parent-acc (list ast/AmlNode)))
-
   (def- sr-nd ((k i64) (txt str) (kids (list ast/AmlNode))) -> ast/AmlNode
     (ast/make-amlnode k 0 0 (ast/SENTINEL-ACTION-NONE) txt 0 0 nil kids))
-
   ;; Validate `<a href>` under UrlPolicy for Safe Reader Mode, returning canonical HTTPS URL or `""`.
   (def- sr-link-url ((nd LegacyNode) (upol u/UrlPolicy)) -> str
     (match (u/sec-url-parse (at-g (legacynode-attrs nd) "href") upol)
       ((res/Ok su) (if (fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS)) (u/safeurl-canonical su) ""))
       ((res/Err _) "")))
-
   ;; Safe Reader Mode sanitizer: drops script/style/iframe/object/embed/img/form/svg/head, strips all on* attrs,
   ;; validates every <a href> against UrlPolicy (converting unsafe links to inert text), and produces a
   ;; pure Tier-0 PURE_STATIC AmlDoc with (caps none) in O(1) call stack.
@@ -136,7 +127,6 @@
              (if (null kids)
                (safe-reader-iter rst upol (cons (sr-nd kd txt nil) acc) stk)
                (safe-reader-iter kids upol nil (cons (make-srframe kd txt rst acc) stk)))))))))
-
   ;; Upgrade any legacy HTML string into a sanitized Tier-0 PURE_STATIC AmlDoc (Safe Reader Mode).
   (def legacy-safe-reader ((raw-html str) (upol u/UrlPolicy) (limits lim/BrowserLimits))
       -> (res/Result ast/AmlDoc str)
@@ -147,7 +137,6 @@
               (root (sr-nd (ast/NK-PAGE) "" chs))
               (meta (ast/make-amlmeta (legacydoc-title ldoc) "en" "Safe Reader Mode")))
          (res/Ok (ast/make-amldoc 1 meta (ast/empty-cap-manifest) (vec (ast/default-computed-style)) root nil 0))))))
-
   ;; Split space-separated HTML class attribute into individual class names (fallback when raw-doc is nil).
   (def- split-classes-loop ((s str) (i0 i64) (n i64) (acc (list str))) -> (list str)
     (let ((i (fp-skip-ws s i0 n)))
@@ -155,14 +144,12 @@
         (reverse acc)
         (let ((e (fp-ws-end s i n)))
           (split-classes-loop s e n (cons (sub s i e) acc))))))
-
   ;; Typed MRU style+kind cache struct (unboxed i64 fields, zero tuple/tag checks or repeated tag->kind dispatch).
   ;; `*-kd` stores `html-tag-to-aml-kind` or `-1` for special tags (`head`/`script`/`style`/`a`/`img`) needing full handling.
   (struct StyleMru
     (e0-tg (? str)) (e0-sid i64) (e0-kd i64)
     (e1-tg (? str)) (e1-sid i64) (e1-kd i64)
     (a-tg (? str)) (a-map (map str str)) (a-sid i64) (a-kd i64))
-
   ;; Compute cached AmlKind for MRU entry, or -1 if tag requires special handling (head/script/style/a/img).
   (def- mru-tag-kd ((tg str)) -> i64
     (let ((ln (len tg)) (b0 (if (fx> (len tg) 0) (byte tg 0) 0)))
@@ -172,13 +159,11 @@
               (and (fx= b0 115) (or (equal tg "script") (equal tg "style"))))
         -1
         (html-tag-to-aml-kind tg))))
-
   ;; Deduplicating style table built while lowering: reversed style list, entry count, key -> style id map,
   ;; single-rule cache, 1-level empty-attr & 2-level (tag -> class) caches, MRU cache, and selector ctx.
   (struct StyleTab (styles (list ast/ComputedStyle)) (cnt i64) (seen (map str i64))
     (rcache (map i64 (pair i64 bool))) (ecache (map str (pair i64 bool)))
     (scache (map str (map str (pair i64 bool)))) (mru StyleMru) (tix i64-vec) (sel w16/MRes))
-
   (def- tab-set-ec ((t0 StyleTab) (tg str) (v (pair i64 bool))) -> StyleTab
     (let* ((m (styletab-mru t0))
            (sid (if (cdr v) -1 (car v)))
@@ -187,7 +172,6 @@
                  (stylemru-a-tg m) (stylemru-a-map m) (stylemru-a-sid m) (stylemru-a-kd m))))
       (make-styletab (styletab-styles t0) (styletab-cnt t0) (styletab-seen t0) (styletab-rcache t0)
                      (put (styletab-ecache t0) tg v) (styletab-scache t0) m1 (styletab-tix t0) (styletab-sel t0))))
-
   (def- tab-set-sc ((t0 StyleTab) (tg str) (attrs (map str str)) (cls str) (v (pair i64 bool))) -> StyleTab
     (let* ((sc (styletab-scache t0))
            (sub0 (get sc tg))
@@ -199,19 +183,15 @@
                  (stylemru-e1-tg m) (stylemru-e1-sid m) (stylemru-e1-kd m) tg attrs sid kd)))
       (make-styletab (styletab-styles t0) (styletab-cnt t0) (styletab-seen t0) (styletab-rcache t0)
                      (styletab-ecache t0) (put sc tg sub1) m1 (styletab-tix t0) (styletab-sel t0))))
-
   (def- tab-set-rc ((t0 StyleTab) (oid i64) (v (pair i64 bool))) -> StyleTab
     (make-styletab (styletab-styles t0) (styletab-cnt t0) (styletab-seen t0) (put (styletab-rcache t0) oid v)
                    (styletab-ecache t0) (styletab-scache t0) (styletab-mru t0) (styletab-tix t0) (styletab-sel t0)))
-
   (def- tab-set-sel ((t0 StyleTab) (sel w16/MRes)) -> StyleTab
     (make-styletab (styletab-styles t0) (styletab-cnt t0) (styletab-seen t0) (styletab-rcache t0)
                    (styletab-ecache t0) (styletab-scache t0) (styletab-mru t0) (styletab-tix t0) sel))
-
   ;; Zero-alloc 8-byte little-endian integer append into strbuf via two u32 writes (exact byte-identical to 8x byte push).
   (def- sb-push-i! ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u32! (strbuf-push-u32! sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
-
   ;; Exact lossless 200-byte binary identity key of a ComputedStyle (all 25 fields, zero `(str v)` allocs).
   (def- style-key ((c ast/ComputedStyle)) -> str
     (let* (((s0 !strbuf) (sb-push-i! (strbuf-new 200) (ast/computedstyle-w-q4 c)))
@@ -222,7 +202,6 @@
            ((s5 !strbuf) (sb-push-i! (sb-push-i! (sb-push-i! (sb-push-i! s4 (ast/computedstyle-gap-q4 c)) (ast/computedstyle-border-w-q4 c)) (ast/computedstyle-radius-q4 c)) (ast/computedstyle-font-size-q4 c)))
            ((s6 !strbuf) (sb-push-i! (sb-push-i! (sb-push-i! (sb-push-i! s5 (ast/computedstyle-opacity-q8 c)) (ast/computedstyle-align-justify c)) (ast/computedstyle-text-weight-flags c)) (ast/computedstyle-grid-cols c))))
       (strbuf-to-str s6)))
-
   ;; Style id for c: single HAMT lookup; reuses identical entry or adds while under max_styles.
   (def- style-intern ((tab StyleTab) (c ast/ComputedStyle) (lims lim/BrowserLimits)) -> (pair i64 StyleTab)
     (let* ((k (style-key c))
@@ -234,7 +213,6 @@
              (cons sid (make-styletab (cons c (styletab-styles tab)) (fx+ sid 1) (put (styletab-seen tab) k sid)
                                       (styletab-rcache tab) (styletab-ecache tab) (styletab-scache tab)
                                       (styletab-mru tab) (styletab-tix tab) (styletab-sel tab))))))))
-
   ;; Index compiled CSS4 rules by rightmost selector bucket (`#id`, `.class`, `t:tag`, `*`) for O(1) candidate lookup.
   (def- index-compiled-go ((crs (list css/CompiledRule)) (acc (map str (list css/CompiledRule))))
       -> (map str (list css/CompiledRule))
@@ -244,11 +222,9 @@
              (sel (css/cssrule-selector (css/compiledrule-rule cr)))
              (k (if (fx>= (bytes-find-byte sel 0 92) 0) "*" (css/css-rule-bucket-key (fast-downcase sel)))))
         (index-compiled-go (cdr crs) (put acc k (cons cr (get-or acc k nil)))))))
-
   ;; Prepend compiled rules xs onto acc without allocating when xs is empty.
   (def- prepend-cands ((xs (list css/CompiledRule)) (acc (list css/CompiledRule))) -> (list css/CompiledRule)
     (if (null xs) acc (prepend-cands (cdr xs) (cons (car xs) acc))))
-
   ;; Collect deduplicated class-bucket compiled rules from space-separated class string s[i0, n).
   (def- class-cands-go ((idx (map str (list css/CompiledRule))) (s str) (i0 i64) (n i64)
                         (seen (map str bool)) (acc (list css/CompiledRule)))
@@ -261,7 +237,6 @@
           (if (has seen cls)
             (class-cands-go idx s e n seen acc)
             (class-cands-go idx s e n (put seen cls t) (prepend-cands (ix-g idx (cat "." cls)) acc)))))))
-
   ;; Candidate compiled rules for element (tg, attrs) from bucketed index idx (zero-map fast path for single class).
   (def- node-cands ((idx (map str (list css/CompiledRule))) (tg str) (attrs (map str str))) -> (list css/CompiledRule)
     (let* ((c0 (ix-g idx "*"))
@@ -279,18 +254,15 @@
               (if (fx>= (fp-skip-ws cls e cn) cn)
                 (prepend-cands (ix-g idx (cat "." (fast-downcase (if (and (fx= i 0) (fx= e cn)) cls (sub cls i e))))) c2)
                 (class-cands-go idx cls i cn (map) c2))))))))
-
   ;; True when ASCII byte b may start a plain CSS identifier (a-z, A-Z, _).
   (def- ascii-id-start? ((b i64)) -> bool
     (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
-
   ;; True when every byte in s[i, n) is a plain ASCII CSS identifier continuation character.
   (def- single-atom-sel? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
         (if (or (ascii-id-start? b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
           (single-atom-sel? s (fx+ i 1) n) nil))))
-
   ;; True when s[i, n) is a valid CSS Syntax 4.3.10 ASCII identifier (rejects leading digits and lone/digit-followed `-`).
   (def- simple-ident? ((s str) (i i64) (n i64)) -> bool
     (and (fx< i n)
@@ -300,11 +272,9 @@
                   (let ((b1 (byte s (fx+ i 1))))
                     (and (or (ascii-id-start? b1) (fx= b1 45)) (single-atom-sel? s (fx+ i 2) n))))
              (and (ascii-id-start? b0) (single-atom-sel? s (fx+ i 1) n))))))
-
   ;; True when any stylesheet rule uses an `*-of-type` pseudo-class requiring a per-parent type index.
   (def- rules-need-tix? ((rs (list css/CssRule))) -> bool
     (cond ((null rs) nil) ((w16/h5-sel-needs-tix? (css/cssrule-selector (car rs))) t) (t (rules-need-tix? (cdr rs)))))
-
   ;; True when every raw CssRule in `rs` is a single simple selector safe for the fast path (`*`/tag always; `.class`/`#id` when not quirks).
   (def- rules-simple-only? ((rs (list css/CssRule)) (quirks? bool)) -> bool
     (if (null rs) t
@@ -314,24 +284,20 @@
                      (and (not quirks?) (fx> n 1) (or (fx= (byte sel 0) 46) (fx= (byte sel 0) 35)) (simple-ident? sel 1 n))
                      (simple-ident? sel 0 n)))
           (rules-simple-only? (cdr rs) quirks?) nil))))
-
   (def- fp-ws-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (not (_cu/ws?-2 (byte s i)))) (fp-ws-end s (fx+ i 1) n) i))
-
   ;; Zero-alloc byte-range equality of a[ia..ia+k) and b[ib..ib+k).
   (def- slice-eq? ((a str) (ia i64) (b str) (ib i64) (k i64)) -> bool
     (cond
       ((fx<= k 0) t)
       ((fx= (byte a ia) (byte b ib)) (slice-eq? a (fx+ ia 1) b (fx+ ib 1) (fx- k 1)))
       (t nil)))
-
   ;; Zero-alloc check whether whitespace-separated class list `cl` contains `sel[1..wn+1)`.
   (def- has-cls-word-at? ((cl str) (sel str) (i i64) (n i64) (wn i64)) -> bool
     (let ((i0 (fp-skip-ws cl i n)))
       (if (fx>= i0 n) nil
         (let ((e (fp-ws-end cl i0 n)))
           (if (and (fx= (fx- e i0) wn) (slice-eq? cl i0 sel 1 wn)) t (has-cls-word-at? cl sel e n wn))))))
-
   ;; Match one simple `*`/`.class`/`#id`/tag selector against element (tg, html-ns?, attrs) in non-quirks mode (zero alloc).
   (def- match-simple-cand? ((sel str) (tg str) (html-ns? bool) (attrs (map str str))) -> bool
     (let ((n (len sel)))
@@ -346,7 +312,6 @@
            (and (fx= (len idv) (fx- n 1)) (string-eq-at sel 1 idv))))
         (html-ns? (equal tg (fast-downcase sel)))
         (t (equal tg sel)))))
-
   ;; Match candidate simple rules under max-work budget and return matches sorted in CSS cascade order.
   (def- match-simple-cands ((cands (list css/CompiledRule)) (tg str) (html-ns? bool) (attrs (map str str))
                             (work i64) (max-work i64) (acc (list css/CssRule)) (cnt i64))
@@ -360,10 +325,8 @@
               (hit (match-simple-cand? (css/cssrule-selector r) tg html-ns? attrs)))
          (match-simple-cands (cdr cands) tg html-ns? attrs (fx+ work 1) max-work
                              (if hit (cons r acc) acc) (if hit (fx+ cnt 1) cnt))))))
-
   ;; Invariant lowering context `(tuple sheet cidx simple? hdoc lims)` (zero extra top-level struct defs, keeps calls <= 6 regs!).
   (type LwrCtx (tuple css/CssSheet (map str (list css/CompiledRule)) bool (? h5/HtmlDoc) lim/BrowserLimits))
-
   ;; Resolve & intern style for one LegacyNode returning 3 register values `(values sid-or-neg tab err)`:
   ;; `sid >= 0` = live style id, `sid == -1` = display:none, `sid == -2` = error (err non-empty).
   (def- resolve-intern-node ((nd LegacyNode) (tg str) (lcx LwrCtx) (tab StyleTab))
@@ -410,7 +373,6 @@
                   (if can-sc
                     (values (if (cdr sd) -1 (car sd)) (tab-set-sc (cdr sr) tg attrs cls sd) "")
                     (values (if (cdr sd) -1 (car sd)) (cdr sr) "")))))))))))
-
   ;; Intern a `(ComputedStyle . disp-none?)` result into StyleTab.
   (def- finish-style-pair ((sp (pair ast/ComputedStyle bool)) (tab StyleTab) (lims lim/BrowserLimits))
       -> (pair (pair i64 bool) StyleTab)
@@ -418,7 +380,6 @@
       (cons (cons 0 t) tab)
       (let ((si (style-intern tab (car sp) lims)))
         (cons (cons (car si) nil) (cdr si)))))
-
   ;; Cache-miss style resolution and interning for one element node (simple-sheet fast path or full CSS4).
   (def- resolve-intern-node-miss ((nd LegacyNode) (tg str) (ns sym) (attrs (map str str)) (inline-s str) (has-inl bool)
                                   (nid i64) (simple? bool) (sheet css/CssSheet) (cidx (map str (list css/CompiledRule)))
@@ -460,19 +421,15 @@
         (match (css/css-resolve-style-for-elem sheet tg (at-g attrs "id") cl-list idecls lims)
           ((res/Err e) (res/Err e))
           ((res/Ok sp) (res/Ok (finish-style-pair sp tab lims)))))))
-
   ;; Explicit parent frame for O(1)-stack iterative HTML->AML lowering under Wasm32 --wasm-no-tail-call.
   (struct LwrFrame (kind i64) (sid i64) (txt str) (rem (list LegacyNode)) (acc (list ast/AmlNode)))
-
   ;; Inline `#text` tag check macro (O(1) pointer-eq fast path on interned `"#text"` + exact 5-byte fallback).
   (defmacro is-text-tag-m (tg)
     `(let ((it--t ,tg))
        (or (eq it--t "#text")
            (and (fx= (len it--t) 5) (fx= (byte it--t 0) 35) (fx= (bytes-u32-at it--t 1) 1954047348)))))
-
   ;; Zero-call inline `#text` tag check (5 bytes: '#' + little-endian "text" = 0x74786574).
   (def- is-text-tag? ((tg str)) -> bool (is-text-tag-m tg))
-
   ;; Try lowering one zero-attr single-#text leaf element using precomputed MRU `(sid, kd)` (zero string compare!).
   (def- try-lower-stext-mru ((nd LegacyNode) (m StyleMru)) -> (? ast/AmlNode)
     (if (not (fx= (len (lp/legacynode-attrs nd)) 0)) nil
@@ -489,38 +446,20 @@
                (ast/make-amlnode kd 0 sid 65535 "" 0 0 nil (list (ast/make-amlnode 34 0 0 65535 (lp/legacynode-text (car cs)) 0 0 nil nil)))
                nil)))
           (t nil)))))
-
-  ;; Fast zero-cross-module-check MRU card loop calling local-struct `lp/legacy-try-card-2` and reusing
-  ;; immutable `prev-a1-lst` on `ord == 1` when child-1 text pointer `tx1` repeats.
-  (def- lower-mru-cards ((rem (list LegacyNode)) (acc (list ast/AmlNode)) (a-tg str) (a-map (map str str))
-                         (e0t str) (e1t str) (sk i64) (prev-tx1 str) (prev-a1-lst (list ast/AmlNode)))
-      -> (values (list LegacyNode) (list ast/AmlNode))
-    (if (null rem) (values rem acc)
-      (bind (tx0 tx1 ord) (lp/legacy-try-card-2 (car rem) a-tg a-map e0t e1t)
-        (cond
-          ((fx= ord 0) (values rem acc))
-          ((fx= ord 1)
-           (let* ((g0 (ast/make-amlnode 34 0 0 65535 tx0 0 0 nil nil))
-                  (a0 (ast/make-amlnode (fxand (fxshr sk 32) 63) 0 (fxand (fxshr sk 38) 1023) 65535 "" 0 0 nil (list g0)))
-                  (a1-lst (if (and (not (null prev-a1-lst)) (eq tx1 prev-tx1))
-                            prev-a1-lst
-                            (let ((g1 (ast/make-amlnode 34 0 0 65535 tx1 0 0 nil nil)))
-                              (list (ast/make-amlnode (fxand (fxshr sk 16) 63) 0 (fxand (fxshr sk 22) 1023) 65535 "" 0 0 nil (list g1))))))
-                  (card (ast/make-amlnode (fxand sk 63) 0 (fxand (fxshr sk 6) 1023) 65535 "" 0 0 nil (cons a0 a1-lst))))
-             (lower-mru-cards (cdr rem) (cons card acc) a-tg a-map e0t e1t sk tx1 a1-lst)))
-          (t
-           (let* ((sh0 (if (or (fx= ord 2) (fx= ord 3)) 16 32))
-                  (sh1 (if (or (fx= ord 1) (fx= ord 3)) 16 32))
-                  (g0 (ast/make-amlnode 34 0 0 65535 tx0 0 0 nil nil))
-                  (a0 (ast/make-amlnode (fxand (fxshr sk sh0) 63) 0 (fxand (fxshr sk (fx+ sh0 6)) 1023) 65535 "" 0 0 nil (list g0)))
-                  (g1 (ast/make-amlnode 34 0 0 65535 tx1 0 0 nil nil))
-                  (a1 (ast/make-amlnode (fxand (fxshr sk sh1) 63) 0 (fxand (fxshr sk (fx+ sh1 6)) 1023) 65535 "" 0 0 nil (list g1)))
-                  (card (ast/make-amlnode (fxand sk 63) 0 (fxand (fxshr sk 6) 1023) 65535 "" 0 0 nil (list a0 a1))))
-             (lower-mru-cards (cdr rem) (cons card acc) a-tg a-map e0t e1t sk "" nil)))))))
-
-  ;; Dispatch to hoisted `lower-mru-cards` when all three MRU slots (a, e0, e1) are valid and in-range (<1024).
+  ;; Tight 5-param zero-TLS card builder materializing a homogeneous `tx0` run sharing immutable `a1-lst`.
+  (def- build-mru-cards ((ts (list str)) (acc (list ast/AmlNode)) (a1-lst (list ast/AmlNode)) (sk0 i64) (skc i64)) -> (list ast/AmlNode)
+    (if (null ts) acc
+      (let* ((g0 (ast/make-amlnode 34 0 0 65535 (car ts) 0 0 nil nil))
+             (a0 (ast/make-amlnode (fxand sk0 63) 0 (fxshr sk0 6) 65535 "" 0 0 nil (list g0)))
+             (card (ast/make-amlnode (fxand skc 63) 0 (fxshr skc 6) 65535 "" 0 0 nil (cons a0 a1-lst))))
+        (build-mru-cards (cdr ts) (cons card acc) a1-lst sk0 skc))))
+  ;; Prepend reversed prefix `rev` onto forward list `tail` in exact forward order (zero `reverse`!).
+  (def- rev-prepend ((rev (list ast/AmlNode)) (tail (list ast/AmlNode))) -> (list ast/AmlNode)
+    (if (null rev) tail (rev-prepend (cdr rev) (cons (car rev) tail))))
+  ;; Batch MRU sibling lowering via 1 cross-module `lp/legacy-scan-cards-2` call + 5-param `build-mru-cards`.
+  ;; Returns `(values rem1 acc1 fwd?)` where `fwd?=t` means `rem1` is nil and `acc1` is already in forward order (skips `reverse`!).
   (def- lower-mru-sibs ((rem (list LegacyNode)) (acc (list ast/AmlNode)) (m StyleMru))
-      -> (values (list LegacyNode) (list ast/AmlNode))
+      -> (values (list LegacyNode) (list ast/AmlNode) bool)
     (let ((atg (stylemru-a-tg m)) (e0t (stylemru-e0-tg m)) (e1t (stylemru-e1-tg m))
           (as (stylemru-a-sid m)) (ak (stylemru-a-kd m))
           (s0 (stylemru-e0-sid m)) (k0 (stylemru-e0-kd m))
@@ -529,11 +468,17 @@
                (fx>= as 0) (fx< as 1024) (fx>= ak 0) (fx< ak 64)
                (fx>= s0 0) (fx< s0 1024) (fx>= k0 0) (fx< k0 64)
                (fx>= s1 0) (fx< s1 1024) (fx>= k1 0) (fx< k1 64))
-        (let ((sk (fxor ak (fxor (fxshl as 6) (fxor (fxshl k0 16)
-                    (fxor (fxshl s0 22) (fxor (fxshl k1 32) (fxshl s1 38))))))))
-          (lower-mru-cards rem acc atg (stylemru-a-map m) e0t e1t sk "" nil))
-        (values rem acc))))
-
+        (bind (rem1 rtx tx1 ord) (lp/legacy-scan-cards-2 rem atg (stylemru-a-map m) e0t e1t)
+          (if (fx= ord 0) (values rem acc nil)
+            (let* ((sk0 (if (or (fx= ord 1) (fx= ord 4)) (fxor k1 (fxshl s1 6)) (fxor k0 (fxshl s0 6))))
+                   (sk1 (if (or (fx= ord 1) (fx= ord 3)) (fxor k0 (fxshl s0 6)) (fxor k1 (fxshl s1 6))))
+                   (skc (fxor ak (fxshl as 6)))
+                   (g1 (ast/make-amlnode 34 0 0 65535 tx1 0 0 nil nil))
+                   (a1-lst (list (ast/make-amlnode (fxand sk1 63) 0 (fxshr sk1 6) 65535 "" 0 0 nil (list g1)))))
+              (if (null rem1)
+                (values nil (rev-prepend acc (build-mru-cards rtx nil a1-lst sk0 skc)) t)
+                (values rem1 (build-mru-cards (reverse rtx) acc a1-lst sk0 skc) nil)))))
+        (values rem acc nil))))
   ;; Lower one non-#text LegacyNode header in 4 register values (zero TLS 5th-value spill, compact MRU fast path).
   (def- lower-node-head ((nd LegacyNode) (tg str) (lcx LwrCtx) (tab StyleTab))
       -> (values (? ast/AmlNode) (? LwrFrame) StyleTab str)
@@ -580,25 +525,23 @@
                         (values nil (make-lwrframe kd sid txt cs nil) tab1 "")
                         (values (ast/make-amlnode kd 0 sid 65535 txt 0 0 nil (list a0 a1)) nil tab1 ""))))))
                (t (values nil (make-lwrframe kd sid txt cs nil) tab1 "")))))))))
-
   ;; Fast 0/1/2-element reverse avoiding rt_b_reverse on common card/leaf containers.
   (def- rev-aml-nodes ((xs (list ast/AmlNode))) -> (list ast/AmlNode)
     (cond
       ((or (null xs) (null (cdr xs))) xs)
       ((null (cdr (cdr xs))) (list (car (cdr xs)) (car xs)))
       (t (reverse xs))))
-
   ;; Single-branch self-tail-recursive HTML->AML lowering loop (6 register args -> zero TLS spills,
   ;; typed cur-fr, 3-param zero-call MRU sibling fast loop, 4-value lower-node-head, inline #text check).
   (def- lower-styled-loop ((cur-fr LwrFrame) (stk (list LwrFrame)) (rem (list LegacyNode)) (acc (list ast/AmlNode))
                            (lcx LwrCtx) (tab StyleTab))
       -> (res/Result (pair (? ast/AmlNode) StyleTab) str)
-    (bind (rem acc)
+    (bind (rem acc fwd?)
       (if (and (not (null rem)) (at lcx 2) (null (at lcx 3)))
         (lower-mru-sibs rem acc (styletab-mru tab))
-        (values rem acc))
+        (values rem acc nil))
       (if (null rem)
-        (let ((done (ast/make-amlnode (lwrframe-kind cur-fr) 0 (lwrframe-sid cur-fr) 65535 (lwrframe-txt cur-fr) 0 0 nil (rev-aml-nodes acc))))
+        (let ((done (ast/make-amlnode (lwrframe-kind cur-fr) 0 (lwrframe-sid cur-fr) 65535 (lwrframe-txt cur-fr) 0 0 nil (if fwd? acc (rev-aml-nodes acc)))))
           (if (null stk) (res/Ok (cons done tab))
             (let ((pfr (car stk)))
               (lower-styled-loop pfr (cdr stk) (lwrframe-rem pfr) (cons done (lwrframe-acc pfr)) lcx tab))))
@@ -612,7 +555,6 @@
                 (t (lower-styled-loop nfr
                      (cons (make-lwrframe (lwrframe-kind cur-fr) (lwrframe-sid cur-fr) (lwrframe-txt cur-fr) rem1 acc) stk)
                      (lwrframe-rem nfr) nil lcx t1)))))))))
-
   ;; Lower LegacyDoc + concatenated CSS rules into unified AmlDoc ready for layout.aln + paint.aln.
   (def legacy-lower-to-aml-doc ((ldoc LegacyDoc) (vw-px i64) (dark bool) (limits lim/BrowserLimits))
       -> (res/Result ast/AmlDoc str)
@@ -650,14 +592,12 @@
                              0 (list ":same-origin") (list ":same-origin") nil nil)))
                 (res/Ok (ast/make-amldoc 1 (ast/make-amlmeta (legacydoc-title ldoc) "en" "Legacy Tier-2")
                                          caps st-vec root nil 2))))))))))
-
   ;; Pure mediated GET/POST form submission payload (validated against sec_url; zero ambient I/O).
   (struct LegacyFormRequest
     (method str)
     (url str)
     (content-type str)
     (body str))
-
   ;; Direct form URL-encoding into sb (bounded by 65536 B cap, zero per-field temp strbuf/str allocations).
   (def- form-url-enc-into! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (or (fx>= i n) (fx> (strbuf-len sb) 65536))
@@ -676,7 +616,6 @@
                   ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-hi (fxand (fxshr b 4) 15))))
                   ((s3 !strbuf) (strbuf-push-byte! s2 (_cu/hex-hi (fxand b 15)))))
              (form-url-enc-into! s (fx+ i 1) n s3)))))))
-
   (def- form-enc-pairs-go ((ps (list (pair str str))) (first bool) (cnt i64) (sb !strbuf))
       -> (res/Result str str)
     (cond
@@ -692,14 +631,12 @@
          (if (fx> (strbuf-len s4) 65536)
            (res/Err "ERR_FORM_LIMIT: encoded form body exceeds 64 KiB")
            (form-enc-pairs-go (cdr ps) nil (fx+ cnt 1) s4))))))
-
   ;; Find first index of byte ch in s[i, n) via SIMD/native bytes-find-byte, or -1.
   (def- find-char ((s str) (i i64) (n i64) (ch i64)) -> i64
     (if (fx>= i n)
       -1
       (let ((p (bytes-find-byte s i ch)))
         (if (and (fx>= p 0) (fx< p n)) p -1))))
-
   ;; Build a capability-checked, sec_url-validated, mixed-content-safe GET or POST form submission request.
   (def legacy-form-build-request ((action-url str) (base-url u/SafeUrl) (raw-method str)
                                   (fields (list (pair str str))) (pol u/UrlPolicy))
@@ -737,7 +674,6 @@
                      (if (fx> (len full-u) 8192)
                        (res/Err "ERR_FORM_LIMIT: GET form URL exceeds 8192 bytes")
                        (res/Ok (make-legacyformrequest "GET" full-u "" ""))))))))))))))
-
   ;; Linear-time string join using a growable string buffer (eliminates O(N^2) recursive cat).
   (def- join-strs-go ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
     (if (null xs)
@@ -745,7 +681,6 @@
       (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
              ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
         (join-strs-go (cdr xs) sep nil s2))))
-
   (def- join-strs ((xs (list str)) (sep str)) -> str
     (cond
       ((null xs) "")

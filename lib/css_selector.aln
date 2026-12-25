@@ -1773,22 +1773,24 @@
               (let ((v (attrspec-val sp)))
                 (make-attrscan cx m (ctx-s cx) sp nsw op ci v (len v) (attrspec-vw sp) (attrspec-vm sp) neg?))
               nil))))))
-  ;; Returns true when NO element in tidx[ft] (chain <= cap) has class-bloom bits fb (strict O(1) bitmask test, zero string/pseudo scans!).
-  (def- tidx-bloom-dead? ((order i64-vec) (tidx i32-vec) (fb i64) (ei1 i64) (rem i64)) -> bool
+  ;; Returns true when NO element in tidx[ft] (chain <= cap) matches bp's bloom + xs (verifies bloom false positives, exits in 1 hit on live bps!).
+  (def- tidx-bp-dead? ((cx Ctx) (m i64-vec) (order i64-vec) (tidx i32-vec) (fb i64) (xs (list BS)) (ei1 i64) (rem i64)) -> bool
     (cond
       ((fx<= ei1 0) t)
       ((fx<= rem 0) nil)
-      (t (let ((ei (fx- ei1 1)))
-           (if (bloom-has? (i64-vec-ref order (fx+ (fx+ (fxshl ei 1) ei) 1)) fb)
+      (t (let* ((ei (fx- ei1 1)) (k (fx+ (fxshl ei 1) ei)) (cls (i64-vec-ref order (fx+ k 1))))
+           (if (and (bloom-has? cls fb)
+                    (or (null xs) (xs-match-c? cx m xs (u64-bf (i64-vec-ref order k) 20 1099511627775) cls)))
              nil
-             (tidx-bloom-dead? order tidx fb (i32-vec-ref tidx (fx+ 160 ei)) (fx- rem 1)))))))
-  ;; Checks whether any tag+bloom compound in ps has zero bloom-matching elements within cap <= min(512, subject-count) hops.
-  (def- any-bp-dead? ((order i64-vec) (tidx i32-vec) (ps (list BP)) (cap i64)) -> bool
+             (tidx-bp-dead? cx m order tidx fb xs (i32-vec-ref tidx (fx+ 160 ei)) (fx- rem 1)))))))
+  ;; Checks whether any tag+bloom compound in ps has zero matching elements within cap <= 512 hops (also kills bloom false positives!).
+  (def- any-bp-dead? ((cx Ctx) (m i64-vec) (order i64-vec) (tidx i32-vec) (ps (list BP)) (cap i64)) -> bool
     (if (null ps) nil
       (let* ((bp (car ps)) (ft (bp-ftag bp)) (fb (bp-fbits bp)))
-        (if (and (fx> ft 0) (fx< ft 160) (not (fx= fb 0)) (tidx-bloom-dead? order tidx fb (i32-vec-ref tidx ft) cap))
+        (if (and (fx> ft 0) (fx< ft 160) (not (fx= fb 0))
+                 (tidx-bp-dead? cx m order tidx fb (bp-xs bp) (i32-vec-ref tidx ft) cap))
           t
-          (any-bp-dead? order tidx (cdr ps) cap)))))
+          (any-bp-dead? cx m order tidx (cdr ps) cap)))))
   ;; Runs one live complex selector c over [from, end) with cumulative step budget, returning (values forward-matches steps).
   (def- run-one-bc ((cx Ctx) (m i64-vec) (order i64-vec) (tidx i32-vec) (c BC)
                     (from i64) (end i64) (n i64) (all? bool) (steps i64)) -> (values (list i64) i64)
@@ -1806,18 +1808,16 @@
            (univ-child? (and all? fl? (fx= from 0) (fx= end n) (fx= ft -3) (fx= fb 0) (null (bp-xs bp))
                              (not (null rest)) (fx= (car cbs) 1)
                              (or (fx> (bp-ftag (car rest)) 0) (not (fx= (bp-fbits (car rest)) 0)))))
-           (subj-cnt (if (and has-tidx (fx> ft 0) (fx< ft 160)) (tidx-cnt-cap tidx (i32-vec-ref tidx ft) 1025 0) 1025))
-           (subj-big? (fx>= subj-cnt 1025))
-           (dead-cap (if (and all? (fx>= subj-cnt 64))
-                       (let ((dc (fxshr subj-cnt 5))) (if (fx> dc 256) 256 dc))
-                       0))
-           (a-idx (if (and all? fl? has-tidx (not univ-child?) (fx= from 0) (fx= end n) (not (null rest)))
-                    (pick-anchor-loop rest cbs tidx 1 0 99999999 subj-big?)
-                    0)))
-      (if (and has-tidx (not (null rest)) (fx> dead-cap 0) (any-bp-dead? order tidx rest dead-cap))
+           (subj-cnt (if (and has-tidx (not (null rest)))
+                       (if (and (fx> ft 0) (fx< ft 160)) (tidx-cnt-cap tidx (i32-vec-ref tidx ft) 1025 0) n) 0))
+           (dead-cap (if (and all? fl? (fx>= subj-cnt 64))
+                       (let ((dc (if (fx= ft -3) (fxshr n 5) (fxshr subj-cnt 1)))) (if (fx> dc 512) 512 dc)) 0)))
+      (if (and has-tidx (not (null rest)) (fx> dead-cap 0) (any-bp-dead? cx m order tidx rest dead-cap))
         (values nil steps)
         (bind (sf na nb) (xs-sf (bp-xs bp))
           (let* ((fe (fxor from (fxshl end 25)))
+                 (a-idx (if (and all? fl? has-tidx (not univ-child?) (fx= from 0) (fx= end n) (not (null rest)))
+                          (pick-anchor-loop rest cbs tidx 1 0 99999999 (fx>= subj-cnt 1025)) 0))
                  (q (make-scan1 cx m tidx bp rest cbs ft pt hi? fb anc fl? all? sf na nb fe (and fl? (cheap-chain? rest cbs)))))
           (cond
             (univ-child?

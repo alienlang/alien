@@ -13,11 +13,13 @@
   ;; True when `v` lies in closed range `[lo, hi]`.
   (def- in-rng? ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
   ;; True when `s[i]` lies before `n` and equals `c`.
-  (def v17-is-at? ((s str) (i i64) (n i64) (c i64)) -> bool (and (fx< i n) (fx= (lim/lim-b-at s i) c)))
+  (def v17-is-at? ((s str) (i i64) (n i64) (c i64)) -> bool (and (fx< i n) (fx= (byte s i) c)))
+  ;; True for ASCII CSS whitespace (` `, `\t`, `\n`, `\f`, `\r`) with fast `> 32` exit (zero cross-module calls).
+  (def- v17-ws? ((b i64)) -> bool (and (fx<= b 32) (or (fx= b 32) (and (fx>= b 9) (fx<= b 13) (not (fx= b 11))))))
   ;; First non-CSS-whitespace byte index in `s[i, n)`.
-  (def v17-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (v17-skip-ws s (fx+ i 1) n) i))
+  (def v17-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (v17-ws? (byte s i))) (v17-skip-ws s (fx+ i 1) n) i))
   ;; End index after trimming trailing CSS whitespace from `s[lo, i)`.
-  (def v17-trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1)))) (v17-trim-r s (fx- i 1) lo) i))
+  (def v17-trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (v17-ws? (byte s (fx- i 1)))) (v17-trim-r s (fx- i 1) lo) i))
   ;; Trim leading and trailing CSS whitespace from `s` (zero-alloc when already trimmed).
   (def v17-trim ((s str)) -> str (let* ((n (len s)) (a (v17-skip-ws s 0 n)) (b (v17-trim-r s n a))) (cond ((fx>= a b) "") ((and (fx= a 0) (fx= b n)) s) (t (sub s a b)))))
   ;; --- 1. Single Canonical Two-Phase Checked CSS Math (`#74 sec-css-calc-v17-ok`) ---
@@ -456,49 +458,43 @@
           ((or (fx= c 41) (fx= c 93) (fx= c 125))
            (if (and (not (null stk)) (fx= c (if (fx= (lim/lim-hd stk) 141) 41 (lim/lim-hd stk)))) (scan-delims-ok? s (fx+ i 1) b strict? (lim/lim-tl stk)) nil))
           (t (scan-delims-ok? s (fx+ i 1) b strict? stk))))))
+  ;; Strict O(n) SIMD-jump balanced-parentheses check on plain `s[p..b)` (`cl` caches next `)` or `-2`).
+  (def- delims-parens-ok? ((s str) (p i64) (b i64) (d i64) (cl i64)) -> bool
+    (if (fx= d 0)
+      (let ((op (bytes-find-byte-in s p b 40)))
+        (cond ((fx< op 0) (fx< (bytes-find-byte-in s p b 41) 0)) ((fx>= (bytes-find-byte-in s p op 41) 0) nil) (t (delims-parens-ok? s (fx+ op 1) b 1 -2))))
+      (let ((cl1 (if (fx= cl -2) (bytes-find-byte-in s p b 41) cl)))
+        (if (fx< cl1 0) nil (let ((op (bytes-find-byte-in s p cl1 40))) (if (fx>= op 0) (delims-parens-ok? s (fx+ op 1) b (fx+ d 1) cl1) (delims-parens-ok? s (fx+ cl1 1) b (fx- d 1) -2)))))))
   ;; True when `s[a..b)` has balanced `()[]{}` and valid CSS strings (`strict?=t` also enforces `<declaration-value>` rejecting top-level `!`/`;`).
-  (def v17-delims-ok? ((s str) (a i64) (b i64) (strict? bool)) -> bool (scan-delims-ok? s a b strict? nil))
+  (def v17-delims-ok? ((s str) (a i64) (b i64) (strict? bool)) -> bool
+    (if (and (fx< a b) (fx< (bytes-find-byte-in s a b 92) 0) (fx< (bytes-find-byte-in s a b 34) 0) (fx< (bytes-find-byte-in s a b 39) 0)
+             (fx< (bytes-find-byte-in s a b 91) 0) (fx< (bytes-find-byte-in s a b 93) 0) (fx< (bytes-find-byte-in s a b 123) 0) (fx< (bytes-find-byte-in s a b 125) 0)
+             (or (not strict?) (and (fx< (bytes-find-byte-in s a b 59) 0) (fx< (bytes-find-byte-in s a b 33) 0))))
+      (delims-parens-ok? s a b 0 -2) (scan-delims-ok? s a b strict? nil)))
   ;; Fast native `(` pre-check proving whether s[i..) can contain any ASCII case-insensitive `var(`.
-  (def v17-var-candidate? ((s str) (i i64)) -> bool
-    (let ((lp (bytes-find-byte s i 40)))
-      (cond ((fx< lp 0) nil)
-            ((and (fx>= lp 3) (_cu/ci-match? s (fx- lp 3) "var" 0 3)) t)
-            (t (v17-var-candidate? s (fx+ lp 1))))))
+  (def v17-var-candidate? ((s str) (i i64)) -> bool (let ((lp (bytes-find-byte s i 40))) (cond ((fx< lp 0) nil) ((and (fx>= lp 3) (_cu/ci-match? s (fx- lp 3) "var" 0 3)) t) (t (v17-var-candidate? s (fx+ lp 1))))))
   ;; First index >= i of an unquoted, unprefixed `var(` in s[i, n), or -1.
   (def- v17-find-var-call ((s str) (i i64) (n i64)) -> i64
     (let ((p (find-in s i n 40)))
       (if (fx< p 0) -1
         (let ((j (if (and (fx< (find-in s i p 34) 0) (fx< (find-in s i p 39) 0)) p (past-strs s i p n))))
-          (cond ((fx> j p) (v17-find-var-call s j n))
-                ((and (fx>= (fx- p 3) i) (v17-var-at? s (fx- p 3) n)) (fx- p 3))
-                (t (v17-find-var-call s (fx+ p 1) n)))))))
+          (cond ((fx> j p) (v17-find-var-call s j n)) ((and (fx>= (fx- p 3) i) (v17-var-at? s (fx- p 3) n)) (fx- p 3)) (t (v17-find-var-call s (fx+ p 1) n)))))))
   ;; Step over whole CSS strings from `i`: `p` when `s[p]` is outside every string, else the end of the string holding it.
-  (def- past-strs ((s str) (i i64) (p i64) (n i64)) -> i64
-    (if (fx>= i p) i
-      (let ((b (lim/lim-b-at s i)))
-        (past-strs s (if (or (fx= b 34) (fx= b 39)) (skip-css-str s (fx+ i 1) n b) (fx+ i 1)) p n))))
+  (def- past-strs ((s str) (i i64) (p i64) (n i64)) -> i64 (if (fx>= i p) i (let ((b (lim/lim-b-at s i))) (past-strs s (if (or (fx= b 34) (fx= b 39)) (skip-css-str s (fx+ i 1) n b) (fx+ i 1)) p n))))
   ;; True when s contains at least one unquoted, unprefixed `var(` call.
-  (def v17-has-var? ((s str)) -> bool
-    (and (fx>= (len s) 5) (v17-var-candidate? s 0) (fx>= (v17-find-var-call s 0 (len s)) 0)))
+  (def v17-has-var? ((s str)) -> bool (and (fx>= (len s) 5) (v17-var-candidate? s 0) (fx>= (v17-find-var-call s 0 (len s)) 0)))
   ;; Index of the `)` matching a `var(` opened before i, respecting nested parens and quoted strings, or -1.
   (def- v17-match-var-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
-    (if (fx>= i n)
-      -1
+    (if (fx>= i n) -1
       (let ((b (lim/lim-b-at s i)))
-        (cond
-          ((or (fx= b 34) (fx= b 39)) (v17-match-var-rparen s (skip-css-str s (fx+ i 1) n b) n d))
-          ((fx= b 40) (v17-match-var-rparen s (fx+ i 1) n (fx+ d 1)))
-          ((fx= b 41) (if (fx= d 0) i (v17-match-var-rparen s (fx+ i 1) n (fx- d 1))))
-          (t (v17-match-var-rparen s (fx+ i 1) n d))))))
+        (cond ((or (fx= b 34) (fx= b 39)) (v17-match-var-rparen s (skip-css-str s (fx+ i 1) n b) n d))
+              ((fx= b 40) (v17-match-var-rparen s (fx+ i 1) n (fx+ d 1)))
+              ((fx= b 41) (if (fx= d 0) i (v17-match-var-rparen s (fx+ i 1) n (fx- d 1))))
+              (t (v17-match-var-rparen s (fx+ i 1) n d))))))
   ;; True when every byte in `s[i..n)` is a valid unescaped CSS identifier byte (`[A-Za-z0-9_-]` or non-ASCII `>= 128`).
-  (def- v17-ident-tail? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t)
-          ((let ((b (lim/lim-b-at s i))) (or (_cu/ident-byte? b) (fx>= b 128))) (v17-ident-tail? s (fx+ i 1) n))
-          (t nil)))
+  (def- v17-ident-tail? ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) t) ((let ((b (lim/lim-b-at s i))) (or (_cu/ident-byte? b) (fx>= b 128))) (v17-ident-tail? s (fx+ i 1) n)) (t nil)))
   ;; True when s is a valid unescaped CSS custom property identifier (`--` followed by >= 1 CSS ident byte).
-  (def v17-valid-var-name? ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx>= n 3) (fx= (lim/lim-b-at s 0) 45) (fx= (lim/lim-b-at s 1) 45) (v17-ident-tail? s 2 n))))
+  (def v17-valid-var-name? ((s str)) -> bool (let ((n (len s))) (and (fx>= n 3) (fx= (lim/lim-b-at s 0) 45) (fx= (lim/lim-b-at s 1) 45) (v17-ident-tail? s 2 n))))
   ;; Classify CSS-wide keywords on custom properties: 1 = initial, 2 = inherit/unset/revert/revert-layer, 0 = other.
   (def v17-css-wide-kw ((s str)) -> i64
     (let ((n (len s)))
