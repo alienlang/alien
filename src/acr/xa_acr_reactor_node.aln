@@ -1,12 +1,8 @@
-;;; ============================================================================
 ;;; src/acr/xa_acr_reactor_node.aln -- ACR distributed node-listen / node-connect
-;;; ============================================================================
 ;;; Stage-0 Alien-S form builders for xa-acr-reactor-forms in xa_acr_reactor.aln.
 ;;; Splices only assemble forms; they add no runtime calls and change no Alien-S binding scope.
 
-;;; ============================================================================
 ;;; 7. Non-Blocking ACR Distributed Node Primitives (node-listen / node-connect)
-;;; ============================================================================
 ;;; Peer record (48 bytes, permanent, in the stock rt_peer_buckets table):
 ;;;   +0 node id   +8 fd (-1 = none)   +16 write lock (0/1)   +24 bucket next   +32 conn_gen   +40 pad
 ;;; Green actors never block a scheduler worker on a node socket: node-connect runs its non-blocking
@@ -109,13 +105,34 @@ rc 0)(progn($x23 off rc)($x11(>= off total)(call-void\"rt_spin_unlock\"lk)(ret 0
 rc -11)($x13 dl($x9(now0(call\"rt_acr_now_ns\"))(set! dl(if(< now0 0)1(+ now0 999999999)))))(if(>(call
 \"rt_acr_node_wait_dl\"fd 4 dl)0)(continue)))($x9(pnid($x6 peer 0)cgen(load-acq i64(i64->ptr peer)32))(
 call-void\"rt_acr_node_drop_fd_locked\"peer fd)(call-void\"rt_spin_unlock\"lk)(call-void
-\"rt_acr_rmon_flush_node_gen\"pnid cgen)(ret 1))))))(ret 1)))(routine\"rt_acr_node_send_remote\"(($x7
-raw_pid dst_node)(msg val))->(val)(let((peer i64(call\"rt_w2p_peer_lookup\"dst_node)))($x11(== peer 0)(
-call-void\"rt_fatal_str\"(data\"acr_d_node_msg_no_peer\"))(ret(nil)))(call-void\"rt_acr_reactor_ensure\")(
-$x8(enc(call\"rt_wire_encode\"msg 1)plen(and($x6 enc 16)4294967295)hdr(ptr->i64(alloca 16)))($x51 hdr 0(
-trunc i32 plen))($x45 hdr 4 raw_pid)($x9(st(call\"rt_acr_node_write_frame\"peer hdr enc plen))(call-void
-\"rt_w2p_msg_free\"enc)($x11(!= st 0)(call-void\"rt_fatal_str\"(data\"acr_d_node_msg_send_err\"))(ret(nil)
-))(ret msg)))))"))
+\"rt_acr_rmon_flush_node_gen\"pnid cgen)(ret 1))))))(ret 1)))"))
+
+;; Emit one cross-node actor send over symbolic failure forms (shared by the raising and non-raising senders).
+(def- xa-acr-reactor-node-send-form (name enc_call enc_fail no_peer send_err free ok)
+  `(routine ,name (($x7 raw_pid dst_node) (msg val)) -> (val)
+     (let ((peer i64 (call "rt_w2p_peer_lookup" dst_node)))
+       ($x11 (== peer 0) ,no_peer (ret (nil)))
+       (call-void "rt_acr_reactor_ensure")
+       (let ((enc i64 ,enc_call))
+         ,enc_fail
+         ($x9 (plen (and ($x6 enc 16) 4294967295) hdr (ptr->i64 (alloca 16)))
+           ($x51 hdr 0 (trunc i32 plen)) ($x45 hdr 4 raw_pid)
+           ($x9 (st (call "rt_acr_node_write_frame" peer hdr enc plen))
+             (call-void ,free enc)
+             ($x11 (!= st 0) ,send_err (ret (nil)))
+             (ret ,ok)))))))
+
+;; Emit rt_acr_node_send_remote, which raises when the frame cannot be sent, and rt_acr_node_try_send_remote, which
+;; returns nil instead (the cross-node arm of rt_acr_try_send).
+(def- xa-acr-reactor-node-send-remote-routines ()
+  (list
+    (xa-acr-reactor-node-send-form "rt_acr_node_send_remote" '(call "rt_wire_encode" msg 1)
+      '(progn)
+      '(call-void "rt_fatal_str" (data "acr_d_node_msg_no_peer"))
+      '(call-void "rt_fatal_str" (data "acr_d_node_msg_send_err")) "rt_w2p_msg_free" 'msg)
+    (xa-acr-reactor-node-send-form "rt_acr_node_try_send_remote"
+      '(call "rt_acr_try_wire_encode" msg 1)
+      '(if (== enc 0) (ret (nil))) '(progn) '(progn) "rt_acr_msg_free" '(true))))
 
 ;; Emit monitor requests, deadline reads, control writes and control job allocation.
 (def- xa-acr-reactor-node-ctrl-io-routines ()
@@ -1089,6 +1106,7 @@ $x9(tid(call\"rt_clone_thread\"(sym-addr\"rt_acr_node_conn_loop\")cfd(+ stk 2097
       (list (xa-acr-reactor-node-hs-routines)
         (xa-acr-reactor-node-dial-routines)
         (xa-acr-reactor-node-send-routines)
+        (xa-acr-reactor-node-send-remote-routines)
         (xa-acr-reactor-node-ctrl-io-routines)
         (xa-acr-reactor-node-ctrl-worker-routines)
         (xa-acr-reactor-node-ctrl-submit-routines)

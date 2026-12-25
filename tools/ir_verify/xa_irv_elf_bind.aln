@@ -2476,7 +2476,7 @@
 
 ;; True when `sfx` names a mailbox receive/send runtime value channel carrying arbitrary boxed values.
 (def- xav-a64-sa-recv-sfx-p ((sfx str)) -> bool
-  (fx>= (string-find " recv recv_timeout recv_deadline recv_mbox_raw recv_stash_take send send_move " (cat " " sfx " ") 0) 0))
+  (fx>= (string-find " recv recv_timeout recv_deadline recv_mbox_raw recv_stash_take send send_move try_send " (cat " " sfx " ") 0) 0))
 
 ;; True when `sfx` names an FFI handle-table or FFI-state runtime value channel reading or publishing boxed values.
 (def- xav-a64-sa-ffi-chan-sfx-p ((sfx str)) -> bool
@@ -2504,7 +2504,9 @@
 (def- xav-a64-sa-xfer-fwd-bits (tgt (cfgm map)) -> i64
   (cond ((xav-str-starts-with-p tgt "rt_") (cond ((xav-str-starts-with-p tgt "rt_b_xa_jit_") 128)
        ((or (and (or (xav-str-starts-with-p tgt "rt_b_recv") (equal tgt "rt_b_send")) (xav-a64-sa-recv-sfx-p (sub tgt 5 (len tgt))))
-            (and (or (xav-str-starts-with-p tgt "rt_acr_recv") (xav-str-starts-with-p tgt "rt_acr_send"))
+            (and (or (xav-str-starts-with-p tgt "rt_acr_recv")
+                     (xav-str-starts-with-p tgt "rt_acr_send")
+                     (equal tgt "rt_acr_try_send"))
                  (xav-a64-sa-recv-sfx-p (sub tgt 7 (len tgt))))
             (and (xav-str-starts-with-p tgt "rt_ffi_") (xav-a64-sa-ffi-chan-sfx-p (sub tgt 3 (len tgt))))) 256) (t 0)))
     ((and (not (has cfgm tgt)) (xav-env-ext-call-p tgt)) 128) (t 0)))

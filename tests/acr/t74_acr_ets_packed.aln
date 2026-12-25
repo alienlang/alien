@@ -10,7 +10,9 @@
 ;;;      and Wheel+Table vs reference expiration map (0 mismatches across -O1/-O2/GC64K/AArch64).
 ;;;   4. Live multi-actor concurrent sharded ACR tests for both EtsTable and EtsI64Table:
 ;;;      put/get/has/del/size/keys/get-many/put-many/update-counter/incr, TTL expiry/refresh/cancel/preserve,
-;;;      empty/1-entry/10k-entry tables, dead-table fast-fail, and 16-worker concurrent stress.
+;;;      empty/1-entry/10k-entry tables, dead-table fast-fail, 16-worker concurrent stress,
+;;;      and packed batches past 65,536 lanes. Shard and client failures:
+;;;      t78_acr_ets_failure_isolation.
 
 (import acr_ets :as ets)
 (import acr_ets_core :as core)
@@ -717,13 +719,13 @@
     (churn-ttl-slab st 1 120 (make-exact-str "Z" 512))
     ;; Surviving before expiry: 400 - 134 (0,3,..,399) = 266; even surviving = 200 - 67 = 133; odd surviving = 133
     (check "ttl-remap pre-expire sizes 266"
-      (and (fx= (ets/ets-size st) 266) (fx= (ets/ets-i64-size it) 266)))
+      (and (equal (ets/ets-size st) 266) (equal (ets/ets-i64-size it) 266)))
     (recv-match ((:after 420) t))
     (let ((sev (ets/ets-expire-now st))
           (iev (ets/ets-i64-expire-now it)))
       (check "ttl-remap expired exactly 133 even keys and kept 133 odd keys"
-        (and (fx= sev 133) (fx= iev 133)
-             (fx= (ets/ets-size st) 133) (fx= (ets/ets-i64-size it) 133)
+        (and (equal sev 133) (equal iev 133)
+             (equal (ets/ets-size st) 133) (equal (ets/ets-i64-size it) 133)
              (equal (ets/ets-get st "rm-1") "1")
              (equal (ets/ets-i64-get it -199) 1)
              (null (ets/ets-get st "rm-2"))
@@ -742,14 +744,14 @@
            (equal (ets/ets-get st "bv-0") big32)
            (equal (ets/ets-get st "bv-8") big32)))
     (del-big-vals-loop st 0 9)
-    (check "HIGH-1 bigs freed back to size 0" (fx= (ets/ets-size st) 0))
+    (check "HIGH-1 bigs freed back to size 0" (equal (ets/ets-size st) 0))
     (check "H1 seed keep" (ets/ets-put st "keep" "me"))
     (let ((ok-cnt (put-big-loop st big32 t 0 9 0)))
       ;; 8*32 MiB keys + headers exceed 256 MiB slab on the 8th big key; 7 succeed, 2 return nil, shard stays alive!
       (check "H1 slab capacity rejects cleanly without killing shard"
         (and (fx= ok-cnt 7)
              (equal (ets/ets-get st "keep") "me")
-             (fx= (ets/ets-size st) 8))))
+             (equal (ets/ets-size st) 8))))
     (ets/ets-delete-table st))
   ;; E. H2 regression (Repro B): keys crafted to collide under unseeded splitmix61 stay fast under per-table seed
   (let* ((it (ets/ets-i64-new 1))
@@ -757,7 +759,7 @@
          (t0 (sys-time-ns))
          (_p (put-all-i64 it adv))
          (el-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
-    (check "H2 512 unseeded-colliding keys inserted intact" (fx= (ets/ets-i64-size it) 512))
+    (check "H2 512 unseeded-colliding keys inserted intact" (equal (ets/ets-i64-size it) 512))
     (check "H2 no quadratic stall" (fx< el-ms 2000))
     (ets/ets-i64-delete-table it))
   ;; F. MEDIUM-2 regression: malformed parse-lisp batches never crash shard or drop existing keys!
@@ -777,7 +779,7 @@
         (and (not r1) (null r2) (not r3) (not r4)
              (fx< el-ms 500)
              (equal (ets/ets-get st "keep") "alive")
-             (fx= (ets/ets-size st) 1))))
+             (equal (ets/ets-size st) 1))))
     (ets/ets-delete-table st))
   6)
 
@@ -786,9 +788,9 @@
   ;; 1. Empty & 1-entry tables
   (let ((t1 (ets/ets-new 1))
         (i1 (ets/ets-i64-new 1)))
-    (check "empty str size 0" (fx= (ets/ets-size t1) 0))
+    (check "empty str size 0" (equal (ets/ets-size t1) 0))
     (check "empty str keys nil" (null (ets/ets-keys t1)))
-    (check "empty i64 size 0" (fx= (ets/ets-i64-size i1) 0))
+    (check "empty i64 size 0" (equal (ets/ets-i64-size i1) 0))
     (check "1-entry str put/get" (and (ets/ets-put t1 "" "empty-key") (equal (ets/ets-get t1 "") "empty-key")))
     (check "1-entry i64 key=0" (and (ets/ets-i64-put i1 0 123456) (equal (ets/ets-i64-get i1 0) 123456)))
     (check "1-entry i64 fx-min/max"
@@ -831,14 +833,14 @@
     (let ((sev (ets/ets-expire-now st))
           (iev (ets/ets-i64-expire-now it)))
       (check "str ttl expired exactly ephem"
-        (and (fx= sev 1) (null (ets/ets-get st "ephem"))
+        (and (equal sev 1) (null (ets/ets-get st "ephem"))
              (equal (ets/ets-get st "keep") "v2b")
              (equal (ets/ets-get st "persist") "p1")
-             (fx= (ets/ets-size st) 2)))
+             (equal (ets/ets-size st) 2)))
       (check "i64 ttl expired key=0 and 10, kept 20 and 30"
-        (and (fx= iev 2) (null (ets/ets-i64-get it 0)) (null (ets/ets-i64-get it 10))
+        (and (equal iev 2) (null (ets/ets-i64-get it 0)) (null (ets/ets-i64-get it 10))
              (equal (ets/ets-i64-get it 20) 200) (equal (ets/ets-i64-get it 30) 301)
-             (fx= (ets/ets-i64-size it) 2))))
+             (equal (ets/ets-i64-size it) 2))))
     (ets/ets-delete-table st)
     (ets/ets-i64-delete-table it))
   ;; 3. Packed batch ops + 10k load + 16-worker concurrent stress
@@ -848,19 +850,19 @@
          (ks (fill-i64 (i64-vec-make 10000 0) 0 0 10000))
          (vs (fill-i64 (i64-vec-make 10000 0) 50000 0 10000)))
     (check "i64 put-many 10k" (ets/ets-i64-put-many itbl ks vs))
-    (check "i64 size 10k" (fx= (ets/ets-i64-size itbl) 10000))
+    (check "i64 size 10k" (equal (ets/ets-i64-size itbl) 10000))
     (let ((gm (ets/ets-i64-get-many itbl (i64-vec-from-list (list 0 42 9999 88888)))))
       (check "i64 get-many 3/4 present"
         (and (not (null gm)) (fx= (i64-vec-len (car gm)) 3) (fx= (i64-vec-len (cdr gm)) 3))))
     (check "str put-many 2048" (ets/ets-put-many stbl (make-str-batch 0 0 2048 nil)))
-    (check "str size 2048" (fx= (ets/ets-size stbl) 2048))
+    (check "str size 2048" (equal (ets/ets-size stbl) 2048))
     (spawn-conc stbl itbl me 0 16 100)
     (let ((ck (await-conc 16 0)))
       (check "16-worker concurrent checksum 1600" (fx= ck 1600))
       ;; 2048 + 16*(50 surviving odd + 1 ctr) = 2864; 10000 + 816 = 10816
-      (check "post-concurrent str size 2864" (fx= (ets/ets-size stbl) 2864))
+      (check "post-concurrent str size 2864" (equal (ets/ets-size stbl) 2864))
       (check "post-concurrent str keys 2864" (fx= (len (ets/ets-keys stbl)) 2864))
-      (check "post-concurrent i64 size 10816" (fx= (ets/ets-i64-size itbl) 10816)))
+      (check "post-concurrent i64 size 10816" (equal (ets/ets-i64-size itbl) 10816)))
     ;; Dead-table fast-fail for EtsI64Table
     (ets/ets-delete-table stbl)
     (ets/ets-i64-delete-table itbl)
@@ -872,7 +874,7 @@
            (ittl (ets/ets-i64-ttl itbl 0))
            (el (fx/ (fx- (sys-time-ns) t0) 1000000)))
       (check "dead i64 fast-fail"
-        (and (null ig) (not ip) (fx= isz 0) (fx= ittl -2) (fx< el 1000))))
+        (and (null ig) (not ip) (null isz) (fx= ittl -2) (fx< el 1000))))
     1600))
 
 ;; Regressions for timing-wheel exp <= cur, cancel/reschedule on W-EXP-HEAD, idempotent cancel, and 61-bit delta overflow.
@@ -981,6 +983,21 @@
     (check "wheel OOB nid accessors and mutators fail safe" (and (fx= e999 0) (fx= h999 -1) (fx= (wh/wheel-live w6) 3)))
     2))
 
+;; Lanes i..n-1 of an increasing key vector.
+(def- iota-vec ((i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v (iota-vec (fx+ i 1) n (i64-vec-set v i (fx+ i 1)))))
+
+;; Batches past 65,536 lanes split into several commands per shard, on one shard and on three.
+(def- test-i64-chunked-batch ((ns i64)) -> i64 (!io !actors)
+  (let* ((it (ets/ets-i64-new ns)) (n 200001) (ks (iota-vec 0 n (i64-vec-make n 0))))
+    (check "chunked put-many" (ets/ets-i64-put-many it ks ks))
+    (check "chunked size" (equal (ets/ets-i64-size it) n))
+    (let ((r (ets/ets-i64-get-many it ks)))
+      (check "chunked get-many"
+        (and (not (null r)) (fx= (i64-vec-len (car r)) n) (equal (car r) (cdr r)))))
+    (ets/ets-i64-delete-table it)
+    1))
+
 ;; Run all phases (pure StrTab, I64Tab, Wheel oracle, live ACR, and audit regressions) and print PASS.
 (def xa-cli-main () -> i64 (!io !actors)
   (let* ((p1a (test-str-wrap-collisions))
@@ -994,7 +1011,9 @@
          (p4 (test-live-acr))
          (p5 (fx+ (test-audit-regressions)
                   (fx+ (test-wheel-edge-regressions)
-                       (fx+ (test-ets-concurrent-drop-fast-fail) (test-wheel-unalloc-and-oob-guard))))))
+                       (fx+ (test-ets-concurrent-drop-fast-fail)
+                         (test-wheel-unalloc-and-oob-guard)))))
+         (_p6 (fx+ (test-i64-chunked-batch 1) (test-i64-chunked-batch 3))))
     (print (cat "PASS t74_acr_ets_packed: str_fuzz=" (str p1b)
                 " i64_fuzz=" (str p2b)
                 " wheel_oracle=" (str p3c)

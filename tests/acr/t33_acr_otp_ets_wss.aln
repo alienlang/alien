@@ -536,7 +536,7 @@
       ;; 16 workers * (50 surviving odd keys + 1 counter key) = 816 entries
       (let ((sz (ets/ets-size tbl))
             (ks (ets/ets-keys tbl)))
-        (assert-ok "ets-size-816" (fx= sz 816))
+        (assert-ok "ets-size-816" (equal sz 816))
         (assert-ok "ets-keys-816" (fx= (len ks) 816)))
       (ets/ets-delete-table tbl)
       (run-ets-counter-regressions)

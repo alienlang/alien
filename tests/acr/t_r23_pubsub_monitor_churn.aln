@@ -125,7 +125,7 @@
       (assert-ok "ets deleted get nil" (null g))
       (assert-ok "ets deleted put nil" (not p))
       (assert-ok "ets deleted get-many nil" (null gm))
-      (assert-ok "ets deleted size 0" (fx= sz 0))
+      (assert-ok "ets deleted size nil" (null sz))
       (assert-ok "ets deleted keys nil" (null ks))
       (assert-ok "ets deleted table fast-fails (< 1s)" (fx< el 1000))))
   t)

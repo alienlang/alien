@@ -286,13 +286,23 @@
                          base-env))
                 ((equal name "t_w13d_linux_scale")
                  (append (list (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "0")) base-env))
-                ((and (or (equal name "t73_acr_scale_500k_256w") (equal name "t74_acr_uring_rtt_slab_hyst"))
+                ((and (or (equal name "t73_acr_scale_500k_256w")
+                          (equal name "t74_acr_uring_rtt_slab_hyst")
+                          (equal name "t77_acr_kill_blocking_waits"))
                       (equal tier "O2 uring"))
                  (cons (cons "ALIEN_ACR_IO_URING" "1") base-env))
                 ((and (equal name "t74_acr_uring_rtt_slab_hyst") (equal tier "O2 uring retire"))
                  (append (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" "2")) base-env))
                 ((and (equal name "t74_acr_uring_rtt_slab_hyst") (equal tier "O2 pool0"))
                  (cons (cons "ALIEN_ACR_POOL_CAP" "0") base-env))
+                ((and (equal name "t77_acr_kill_blocking_waits") (equal tier "O2 GC64K"))
+                 (cons (cons "T77_QUICK" "1") base-env))
+                ;; Nothing preempts the future that t77's killed actor waits for.
+                ((and (equal name "t77_acr_kill_blocking_waits") (equal tier "O2 one-slice"))
+                 (append (list (cons "ALIEN_ACR_BUDGET" "100000000") (cons "T77_COMPLETED_ONLY" "1")) base-env))
+                ;; Nor the shard that keeps t78's caller from running until after its deadline.
+                ((and (equal name "t78_acr_ets_failure_isolation") (equal tier "O2 one-slice"))
+                 (append (list (cons "ALIEN_ACR_BUDGET" "100000000") (cons "T78_LATE_ONLY" "1")) base-env))
                 ((equal tier "O2 old-pool=0")
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
                 ((equal tier "O2 old-pool=3M")
@@ -399,6 +409,16 @@
     ((equal name "t75_acr_mbox_lifecycle_signals") (list (cons "O2 GC64K" 4)))
     ;; t76: atomic spawn-link, dead-watcher monitor cleanup, local id wrap, and two-node remote lifecycle contracts.
     ((equal name "t76_acr_wave2_lifecycle") (list (cons "O2 GC64K" 4) (cons "O2" 8)))
+    ;; t77: 'kill against every blocking wait path on epoll and io_uring (the W=1 ring cell
+    ;; reaches the hazard-pinned buffer-ring read) and future waits racing completion under
+    ;; GC64K, or, in the one-slice cell, always completing before the killed waiter runs again;
+    ;; t78: ETS shard, client and reply isolation, and, in the one-slice cell, late replies that
+    ;; reach the mailbox before the caller runs again.
+    ((equal name "t77_acr_kill_blocking_waits")
+     (list (cons "O2 uring" 1) (cons "O2 uring" 4) (cons "O2 GC64K" 4) (cons "O2" 8)
+       (cons "O2 uring" 16) (cons "O2 one-slice" 1)))
+    ((equal name "t78_acr_ets_failure_isolation")
+     (list (cons "O2 GC64K" 4) (cons "O2" 8) (cons "O2 one-slice" 1)))
     (t nil)))
 
 ;; Run (tier . workers) cells of fixture name on bin in order (stress flags when budget1-p), threading the tally.
@@ -806,7 +826,8 @@
                                  "t70_acr_tcp_pin_close_stress" "t71_acr_fanout_glane_stress"
                                  "t72_acr_chaselev_steal_stress" "t73_acr_scale_500k_256w"
                                  "t74_acr_uring_rtt_slab_hyst" "t75_acr_mbox_lifecycle_signals"
-                                 "t76_acr_wave2_lifecycle" "t_w11c_uring_p3_udp_sendzc" "t19_acr_bugs_regress"
+                                 "t76_acr_wave2_lifecycle" "t78_acr_ets_failure_isolation"
+                                 "t_w11c_uring_p3_udp_sendzc" "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency" "t20_acr_hardening_regress" "t20_acr_dist_nodes"
                                  "t21_tc_lifetime_stress" "t24_acr_kill_handles_http_regress"
                                  "t25_reactor_dio_handoff" "t26_acr_dist_hook_audit" "t49_acr_reactor_inline_timers"
@@ -850,7 +871,7 @@
                                     "t_w13e_browser_pool" "t_w14a_rss_scale" "t_w12e_grpc_h3_psk"
                                     "t_w13h_h3_browser_echo" "t_w14b_quic_tx_chunked" "t_w11e_raft_wal_membership"
                                     "t_w12c_raft_perf" "t_r98_acr_jtbl_restore" "t_w65_peer_signal"
-                                    "t74_acr_ets_packed"))
+                                    "t74_acr_ets_packed" "t77_acr_kill_blocking_waits"))
              (strict-p (get opts "strict"))
              (sh-pair (or (parse-shard-spec (get opts "shard")) (cons 0 1)))
              (si (car sh-pair))

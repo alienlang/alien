@@ -11,7 +11,7 @@
     ets-fx-max ets-fx-min ets-parse-fixnum ets-counter-add ets-i64-checked-add
     splitmix61 splitmix61-seeded fastrange60 hash-str60 hash-str60-seeded hash-str31
     ets-shard-idx-str ets-shard-idx-str-seeded ets-shard-idx-i64 ets-shard-idx-i64-seeded
-    ets-pow2-cap
+    ets-pow2-cap ets-next-slice ets-fan-idx ets-fan-hit ets-fan-lost ets-fan-forget
     i64t-new i64t-new-seeded i64t-cap i64t-mask i64t-size i64t-has0 i64t-val0 i64t-nid0 i64t-set-nid0
     i64t-ret0 i64t-seed i64t-needs-grow-p i64t-can-grow-p i64t-should-shrink-p i64t-shrink-target
     i64t-find-slot i64t-get i64t-val-at i64t-set-val-at i64t-has i64t-put-no-grow i64t-put i64t-put-batch i64t-get-batch i64t-resize-copy i64t-grow-copy
@@ -1409,4 +1409,51 @@
   ;; Read all present keys from a batch list into (key . val) pairs using the table's HashDoS seed.
   (def strt-read-many ((meta &i64-vec) (slab &u8-vec) (bigs (&vec str)) (keys (list str))
                        (acc (list (pair str str)))) -> (list (pair str str))
-    (strt-read-many-go meta slab bigs (eref meta (sm-off-seed)) keys acc)))
+    (strt-read-many-go meta slab bigs (eref meta (sm-off-seed)) keys acc))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fan-Out Reply Accounting (shared by the string and packed i64 table-wide calls)
+  ;; ---------------------------------------------------------------------------
+  ;; One table-wide call sends each target shard its own ref, so its caller knows exactly which
+  ;; shards still owe a reply. refs[i] is shard i's whole process-unique ref: nothing is packed
+  ;; into it, so a late reply never matches a later call, however far apart the two are. refs is
+  ;; nondecreasing, because refs are handed out in order and a shard without a command repeats
+  ;; the entry before it. owed[i] is the number of replies shard i owes; a negative count is owed
+  ;; by a shard already seen dead, whose last replies may still sit in the caller's mailbox.
+
+  ;; Next quiet wait before a liveness recheck, in ms: doubled, but never over 250.
+  (def ets-next-slice ((slice i64)) -> i64
+    (if (fx< slice 125) (fxshl slice 1) 250))
+
+  ;; First index in lo..hi of nondecreasing refs whose entry is at least r, or hi.
+  (def- ets-fan-find ((refs &i64-vec) (r i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (eref refs mid) r)
+          (ets-fan-find refs r (fx+ mid 1) hi)
+          (ets-fan-find refs r lo mid)))))
+
+  ;; Shard index whose ref is r, or -1 when the reply is stale or already settled.
+  (def ets-fan-idx ((owed &i32-vec) (refs &i64-vec) (r i64)) -> i64
+    (let* ((n (i32-vec-len owed)) (i (ets-fan-find refs r 0 n)))
+      (if (and (fx< i n) (fx= (eref refs i) r) (not (fx= (i32-vec-ref owed i) 0))) i -1)))
+
+  ;; Settle one reply of shard i, moving its count one step toward zero from either side.
+  (def ets-fan-hit ((owed !i32-vec) (i i64)) -> !i32-vec
+    (let ((c (i32-vec-ref owed i)))
+      (i32-vec-set owed i (if (fx< c 0) (fx+ c 1) (fx- c 1)))))
+
+  ;; Total replies owed by shards already seen dead, scanning from index i.
+  (def ets-fan-lost ((owed &i32-vec) (i i64) (acc i64)) -> i64
+    (if (fx>= i (i32-vec-len owed))
+      acc
+      (let ((c (i32-vec-ref owed i)))
+        (ets-fan-lost owed (fx+ i 1) (if (fx< c 0) (fx- acc c) acc)))))
+
+  ;; Write off every reply owed by a dead shard, scanning from index i.
+  (def ets-fan-forget ((owed !i32-vec) (i i64)) -> !i32-vec
+    (cond
+      ((fx>= i (i32-vec-len owed)) owed)
+      ((fx< (i32-vec-ref owed i) 0) (ets-fan-forget (i32-vec-set owed i 0) (fx+ i 1)))
+      (t (ets-fan-forget owed (fx+ i 1))))))

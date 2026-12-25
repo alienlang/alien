@@ -1,10 +1,7 @@
-;;; ============================================================================
 ;;; src/acr/xa_acr_reactor.aln -- Sharded Linux epoll/io_uring + eventfd2 Reactors &
-;;; Non-Blocking Green-Actor Socket I/O (Unix Domain Sockets + IPv4 TCP)
-;;; ============================================================================
-;;; Pure Stage-0 compliant compiler module (xa-acr-reactor-* prefix, zero
-;;; non-tail direct self-recursion, no stock edits). Supports both x86-64 and
-;;; AArch64 Linux ABIs via (arch-id) and dual-arch raw syscall stubs:
+;;; Non-Blocking Green-Actor Socket I/O (Unix Domain Sockets + IPv4 TCP) Pure Stage-0 compliant compiler module
+;;; (xa-acr-reactor-* prefix, zero non-tail direct self-recursion, no stock edits). Supports both x86-64 and AArch64
+;;; Linux ABIs via (arch-id) and dual-arch raw syscall stubs:
 ;;;   - Raw ASM syscall stubs:
 ;;;       rt_acr_sys_epoll_create1, rt_acr_sys_epoll_ctl, rt_acr_sys_epoll_pwait, rt_acr_sys_epoll_pwait2,
 ;;;       rt_acr_sys_eventfd2, rt_acr_sys_getsockname, rt_acr_sys_getpeername
@@ -25,11 +22,8 @@
 ;;;     shards and waiters (xa_acr_reactor_core.aln), sockets (xa_acr_reactor_net.aln),
 ;;;     node primitives (xa_acr_reactor_node.aln), TCP reads (xa_acr_reactor_tcp.aln)
 ;;;     and completion I/O (xa_acr_uring_pbuf.aln); this file assembles the manifest.
-;;; ============================================================================
 
-;;; ============================================================================
 ;;; 1. Stage-0 List Helpers
-;;; ============================================================================
 
 ;; Flatten a list of Alien-S v2 form groups preserving declaration order.
 (def xa-acr-reactor-concat (groups)
@@ -44,9 +38,7 @@
         (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
         (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))))
 
-;;; ============================================================================
 ;;; 2. Static .data Globals & Builtin Closures
-;;; ============================================================================
 
 ;; Append the trailing reactor data globals (handle table, control queue, pins, UDP cache, shutdown state) onto acc.
 (def- xa-acr-reactor-data-tail-ir (acc)
@@ -69,6 +61,8 @@
         (label "acr_reactor_rspin") (quad-data 0)
         ;; Live waits carrying a second close key (splice relays): nonzero forces a full close-key sweep.
         (label "acr_reactor_k2n") (quad-data 0)
+        ;; Head of the signal waits' chain (waiter fields +120/+128): they have no fd to index.
+        (label "acr_reactor_sigwt") (quad-data 0)
         ;; Kernel or policy rejected the optional nanosecond epoll syscall.
         (label "acr_reactor_no_pwait2") (quad-data 0)
         ;; Round-robin cursor spreading the first home of each fresh owned socket across worker shards.
@@ -92,7 +86,7 @@
 (def xa-acr-reactor-data-labels ()
   (list "acr_reactor_inited" "acr_reactor_init_lock"
     "acr_reactor_nshards" "acr_reactor_shard_base"
-    "acr_reactor_fdst" "acr_reactor_rspin" "acr_reactor_k2n" "acr_reactor_no_pwait2"
+    "acr_reactor_fdst" "acr_reactor_rspin" "acr_reactor_k2n" "acr_reactor_sigwt" "acr_reactor_no_pwait2"
     "acr_reactor_home_rr"
     "acr_tcp_fd_lock" "acr_tcp_fd_locks" "acr_tcp_fd_tbl" "acr_tcp_fd_hi" "acr_node_listen_claimed"
     "acr_ctrl_inited" "acr_ctrl_init_lock" "acr_ctrl_q_lock"
@@ -136,9 +130,7 @@
     "rt_acr_unix_write" "rt_acr_unix_write_bounded" "rt_acr_unix_close"
     "rt_acr_node_listen" "rt_acr_node_connect"))
 
-;;; ============================================================================
 ;;; 3. Dual-Arch Handwritten Raw Linux Syscall Stubs
-;;; ============================================================================
 
 ;; Emit forward normalized x86-64 ASM IR for raw Linux epoll/eventfd2/getsockname/getpeername/sendmsg syscalls.
 ;; Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_pwait=281, eventfd2=290, getsockname=51, getpeername=52,
@@ -249,9 +241,7 @@
               nil)))
     (if x64-p (xa-cl3 "rt_acr_signal_return" nil nil rs) rs)))
 
-;;; ============================================================================
 ;;; 4. Trusted Alien-S v2 Reactor Core Routines
-;;; ============================================================================
 ;;; Shards (128 bytes, both kinds): +0 lock, +8 epfd, +16 evfd, +24 waiter list head,
 ;;;   +64 owner worker + 1 (0 for fallback), +96/+104/+112 heap pointer/length/capacity,
 ;;;   +120 one-shot generation. Fallback: +32 deadline hint, +40 ring, +48/+56 SQ FIFO.
@@ -284,16 +274,15 @@
 ;;;   +144: rel_timeout (i64) relative timeout (ns) awaiting its deadline from the shard's next clock sample
 ;;;                       (0 = none); only epoll waiters on the caller's own worker shard use it
 ;;;
-;;; Owned-handle fds (fd < 1048576) are registered once, EPOLLIN | EPOLLOUT | EPOLLET, on their first
-;;; wait and stay registered until the handle's final close (rt_acr_reactor_del_fd); a re-home moves the
-;;; registration to another shard's epfd under a new generation (rt_acr_reactor_rehome). Their 32-bit state
-;;; word (+0 of the fd's 64-byte acr_reactor_fdst record) holds bit 7 = registered, readiness edges that arrived
-;;; while no waiter wanted them (bits 0 IN, 2 OUT, 3 ERR, 4 HUP), and in bits 8..31 a registration
-;;; generation that survives del_fd and is bumped by every new registration. The registration's
-;;; epoll_event.data is (generation << 32) | (fd + 1), so an event already harvested into a reactor batch
-;;; for a closed (or re-registered) fd number is recognised as stale and dropped. Waiters consume pending
-;;; edges under the fd's shard lock instead of issuing an EPOLL_CTL syscall, and the reactor never re-arms
-;;; or deletes these registrations. Other fds use EPOLLONESHOT and a separate generation space
+;;; Owned-handle fds (fd < 1048576) are registered once, EPOLLIN | EPOLLOUT | EPOLLET, on their first wait and stay
+;;; registered until the handle's final close (rt_acr_reactor_del_fd); a re-home moves the registration to another
+;;; shard's epfd under a new generation (rt_acr_reactor_rehome). Their 32-bit state word (+0 of the fd's 64-byte
+;;; acr_reactor_fdst record) holds bit 7 = registered, readiness edges that arrived while no waiter wanted them (bits
+;;; 0 IN, 2 OUT, 3 ERR, 4 HUP), and in bits 8..31 a registration generation that survives del_fd and is bumped by
+;;; every new registration. The registration's epoll_event.data is (generation << 32) | (fd + 1), so an event already
+;;; harvested into a reactor batch for a closed (or re-registered) fd number is recognised as stale and dropped.
+;;; Waiters consume pending edges under the fd's shard lock instead of issuing an EPOLL_CTL syscall, and the reactor
+;;; never re-arms or deletes these registrations. Other fds use EPOLLONESHOT and a separate generation space
 ;;; (bit 30 set), including unindexed fds, so a harvested event cannot match a replacement waiter.
 ;;; A 32-bit readiness epoch per fd (+4 of its acr_reactor_fdst record) advances with every dispatched IN/ERR/HUP
 ;;; edge; rt_acr_tcp_read keeps the epoch seen before a short read as a drain token in the handle slot, so
@@ -301,7 +290,6 @@
 ;;; In the same fd record, +24 is the multishot token (0 if absent), +32/+40 are links in its home ring's active watch
 ;;; list, +48 marks an owner-submitted ADD, and +56 is its OUT mask. Multishot reuses the readiness cache. Bit 6 marks
 ;;; an initialized epoch, independent of epoll's bit 7; sticky bit 5 marks an fd moved off a ring with undrained cancels.
-;;; ============================================================================
 
 ;; Return static AIR (data ...) forms for reactor empty string, localhost, and fatal error message.
 (def- xa-acr-reactor-data-forms ()
@@ -315,9 +303,7 @@
     (data "acr_d_env_uring_test_fail" "raw" "ALIEN_ACR_TEST_URING_FAIL_AFTER=")
     (data "acr_d_r_env_workers" "raw" "ALIEN_ACR_WORKERS=")))
 
-;;; ============================================================================
 ;;; 7b. Apple kqueue Reactor Shims (Darwin, iOS, iOS Simulator; zero svc)
-;;; ============================================================================
 ;;; On Apple targets the manifest carries no raw Linux syscall stubs. These routines take the stub names
 ;;; instead, so the shared reactor code above runs unchanged on a kqueue per shard:
 ;;;   - epoll_create1 -> kqueue() + CLOEXEC + persistent EVFILT_USER wake {ident 1, EV_ADD|EV_CLEAR}
@@ -403,9 +389,7 @@ i64(ret -38))"))
 (def xa-acr-reactor-apple-sigs-for (td)
   (if (and (pairp td) (xa-tgt-apple-p td)) (xa-acr-reactor-apple-expected-sigs) nil))
 
-;;; ============================================================================
 ;;; 8. Forms, Expected Signatures, Builtin Closures, Manifests & Self-Test
-;;; ============================================================================
 
 ;; Return the complete list of trusted Alien-S v2 forms for the ACR epoll reactor module.
 (def xa-acr-reactor-forms ()
@@ -432,11 +416,11 @@ i64(ret -38))"))
 
 ;; Return the ring, reactor core and wait signature entries, in their xa-acr-reactor-forms order.
 (def- xa-acr-reactor-core-sigs ()
-  (xa-acr-parse-sigs "rt_acr_uring_probe_multi::i rt_acr_uring_choose_mode::i rt_acr_uring_probe_mode:i:i rt_acr_uring_enable_locked:i:i rt_acr_uring_enter:iiiiii:i rt_acr_uring_clear_queue:i: rt_acr_uring_enqueue_locked:iii:i rt_acr_uring_stage_batch_locked:ii:i rt_acr_uring_submit_locked:ii:i rt_acr_uring_poll_submit_locked:ii:i rt_acr_uring_drain_locked:ii:i rt_acr_uring_close_sync:iii: rt_acr_uring_await_ack:iii: rt_acr_uring_local_p:i:i rt_acr_uring_kick:i: rt_acr_reactor_evfd_drain:i: rt_acr_uring_put_locked:iiiii:i rt_acr_uring_pending:i:i rt_acr_uring_batch_limit:i:i rt_acr_uring_flush_locked:i:i rt_acr_uring_unwatch_locked:ii: rt_acr_uring_forget_locked:ii:i rt_acr_uring_cancel_token_locked:ii:i rt_acr_uring_watch_locked:iiii:i rt_acr_uring_refresh_locked:iiii: rt_acr_uring_writer_left_locked:ii: rt_acr_uring_migrate_locked:iii:i rt_acr_uring_retire:i: rt_acr_uring_harvest_locked:iii:i rt_acr_uring_bridge_locked:iii:i rt_acr_uring_cq_ready:i:i rt_acr_uring_needs_enter:i:i rt_acr_uring_wait:ii: rt_acr_uring_submit_wait:iii: rt_acr_uring_handoff_locked:i:i rt_acr_uring_batch_wait_locked:iiii: rt_acr_uring_spin:ii: rt_acr_uring_repoll:iii:i rt_acr_uring_peer_locked:ii:i rt_acr_uring_inline_poll:iiii:i rt_acr_reactor_cache_edge_locked:iii: rt_acr_uring_open:ii:i rt_acr_uring_init_shards:ii: rt_acr_uring_queue_locked:ii: rt_acr_uring_cancel_locked:iii: rt_acr_uring_cancel_slot:ii:i rt_acr_uring_cancel_done:iii:i rt_acr_uring_sqe:iiiiii: rt_acr_uring_find_locked:ii:i rt_acr_uring_token_locked:iii:i rt_acr_reactor_arm_rel_locked:iii:i rt_acr_reactor_expire_locked:iii:ii rt_acr_reactor_dispatch_locked:iiii:ii rt_acr_uring_stage_locked:iiiii:iii rt_acr_uring_fail:ii: rt_acr_uring_entry:i: rt_acr_uring_shards::i rt_acr_uring_test_stat:i:i rt_acr_reactor_shard_ptr:i:i rt_acr_reactor_default_shard:i:i rt_acr_reactor_timeout_ns:ii:i rt_acr_reactor_epoll_wait:iiii:i rt_acr_reactor_publish_wait:iiii: rt_acr_reactor_fdsh_ptr:i:i rt_acr_reactor_lock_home:i:i rt_acr_reactor_claim_fallback:i:i rt_acr_reactor_rehome:iiiiii:i rt_acr_reactor_lock_route:ii:i rt_acr_reactor_pack_ev:iii: rt_acr_reactor_fdwt_ptr:i:i rt_acr_reactor_heap_place:iiii: rt_acr_reactor_heap_up:iiii: rt_acr_reactor_heap_down:iiiii: rt_acr_reactor_heap_push:ii:i rt_acr_reactor_heap_remove:ii: rt_acr_reactor_epoll_repoll:iiii:i rt_acr_reactor_arm_rel_idle:iiiii:i rt_acr_reactor_poll_shard_ex:iiiiii: rt_acr_reactor_poll_shard:iiiii: rt_acr_reactor_steal_poll_peers:iiii: rt_acr_reactor_peer_stalled:iii:i rt_acr_reactor_link_locked:ii: rt_acr_reactor_unlink_locked:ii: rt_acr_reactor_fd_iter:ii:ii rt_acr_reactor_rearm_or_del_locked:iii: rt_acr_reactor_fdst_ptr:i:i rt_acr_reactor_fd_et_locked:i:i rt_acr_reactor_wake_list:i: rt_acr_reactor_lock_delete:i:i rt_acr_reactor_del_fd:ii: rt_acr_reactor_cancel_where:iii: rt_acr_reactor_cancel_key:i: rt_acr_reactor_cancel_key_fd:ii: rt_acr_reactor_cancel_actor:i: rt_acr_reactor_expire:ii:i rt_acr_reactor_dispatch:iii:i rt_acr_reactor_entry:i: rt_acr_reactor_ensure:: rt_acr_reactor_wait_fd_key:iiii:i rt_acr_reactor_wait_fd_dl:iiii:i rt_acr_reactor_wait_op:iiiiii:ii rt_acr_reactor_epoll_link_locked:iii:i rt_acr_reactor_wait_impl:iiiiii:i rt_acr_reactor_wait_fd_tok:iiiii:i rt_acr_reactor_wait_fd_rel:iiiii:i rt_acr_reactor_fdep_ptr:i:i rt_acr_tcp_fd_publish_stream:i:v rt_acr_tcp_fd_publish_kind:ii:v rt_acr_reactor_wait_park:iiiiii:i rt_acr_reactor_wait_park_fast:iiiiii:i rt_acr_reactor_wait_fd:iii:i rt_acr_epoll_wait_fd:iii:i rt_acr_signal_record:i: rt_acr_signal_arm::v rt_acr_signal_take::v rt_acr_signal_wait:v:v"))
+  (xa-acr-parse-sigs "rt_acr_uring_probe_multi::i rt_acr_uring_choose_mode::i rt_acr_uring_probe_mode:i:i rt_acr_uring_enable_locked:i:i rt_acr_uring_enter:iiiiii:i rt_acr_uring_clear_queue:i: rt_acr_uring_enqueue_locked:iii:i rt_acr_uring_stage_batch_locked:ii:i rt_acr_uring_submit_locked:ii:i rt_acr_uring_poll_submit_locked:ii:i rt_acr_uring_drain_locked:ii:i rt_acr_uring_close_sync:iii: rt_acr_uring_await_ack:iii: rt_acr_uring_local_p:i:i rt_acr_uring_kick:i: rt_acr_reactor_evfd_drain:i: rt_acr_uring_put_locked:iiiii:i rt_acr_uring_pending:i:i rt_acr_uring_batch_limit:i:i rt_acr_uring_flush_locked:i:i rt_acr_uring_unwatch_locked:ii: rt_acr_uring_forget_locked:ii:i rt_acr_uring_cancel_token_locked:ii:i rt_acr_uring_watch_locked:iiii:i rt_acr_uring_refresh_locked:iiii: rt_acr_uring_writer_left_locked:ii: rt_acr_uring_migrate_locked:iii:i rt_acr_uring_retire:i: rt_acr_uring_harvest_locked:iii:i rt_acr_uring_bridge_locked:iii:i rt_acr_uring_cq_ready:i:i rt_acr_uring_needs_enter:i:i rt_acr_uring_wait:ii: rt_acr_uring_submit_wait:iii: rt_acr_uring_handoff_locked:i:i rt_acr_uring_batch_wait_locked:iiii: rt_acr_uring_spin:ii: rt_acr_uring_repoll:iii:i rt_acr_uring_peer_locked:ii:i rt_acr_uring_inline_poll:iiii:i rt_acr_reactor_cache_edge_locked:iii: rt_acr_uring_open:ii:i rt_acr_uring_init_shards:ii: rt_acr_uring_queue_locked:ii: rt_acr_uring_cancel_locked:iii: rt_acr_uring_cancel_slot:ii:i rt_acr_uring_cancel_done:iii:i rt_acr_uring_sqe:iiiiii: rt_acr_uring_find_locked:ii:i rt_acr_uring_token_locked:iii:i rt_acr_reactor_arm_rel_locked:iii:i rt_acr_reactor_expire_locked:iii:ii rt_acr_reactor_dispatch_locked:iiii:ii rt_acr_uring_stage_locked:iiiii:iii rt_acr_uring_fail:ii: rt_acr_uring_entry:i: rt_acr_uring_shards::i rt_acr_uring_test_stat:i:i rt_acr_reactor_shard_ptr:i:i rt_acr_reactor_default_shard:i:i rt_acr_reactor_timeout_ns:ii:i rt_acr_reactor_epoll_wait:iiii:i rt_acr_reactor_publish_wait:iiii: rt_acr_reactor_fdsh_ptr:i:i rt_acr_reactor_lock_home:i:i rt_acr_reactor_claim_fallback:i:i rt_acr_reactor_rehome:iiiiii:i rt_acr_reactor_lock_route:ii:i rt_acr_reactor_pack_ev:iii: rt_acr_reactor_fdwt_ptr:i:i rt_acr_reactor_heap_place:iiii: rt_acr_reactor_heap_up:iiii: rt_acr_reactor_heap_down:iiiii: rt_acr_reactor_heap_push:ii:i rt_acr_reactor_heap_remove:ii: rt_acr_reactor_epoll_repoll:iiii:i rt_acr_reactor_arm_rel_idle:iiiii:i rt_acr_reactor_poll_shard_ex:iiiiii: rt_acr_reactor_poll_shard:iiiii: rt_acr_reactor_steal_poll_peers:iiii: rt_acr_reactor_peer_stalled:iii:i rt_acr_reactor_link_locked:ii: rt_acr_reactor_unlink_locked:ii: rt_acr_reactor_fd_iter:ii:ii rt_acr_reactor_rearm_or_del_locked:iii: rt_acr_reactor_fdst_ptr:i:i rt_acr_reactor_fd_et_locked:i:i rt_acr_reactor_wake_list:i: rt_acr_reactor_lock_delete:i:i rt_acr_reactor_del_fd:ii: rt_acr_reactor_cancel_where:iii: rt_acr_reactor_cancel_key:i: rt_acr_reactor_cancel_key_fd:ii: rt_acr_reactor_cancel_actor:ii: rt_acr_reactor_expire:ii:i rt_acr_reactor_dispatch:iii:i rt_acr_reactor_entry:i: rt_acr_reactor_ensure:: rt_acr_reactor_wait_fd_key:iiii:i rt_acr_reactor_wait_fd_dl:iiii:i rt_acr_reactor_wait_op:iiiiii:ii rt_acr_reactor_epoll_link_locked:iii:i rt_acr_reactor_wait_impl:iiiiii:i rt_acr_reactor_wait_fd_tok:iiiii:i rt_acr_reactor_wait_fd_rel:iiiii:i rt_acr_reactor_fdep_ptr:i:i rt_acr_tcp_fd_publish_stream:i:v rt_acr_tcp_fd_publish_kind:ii:v rt_acr_reactor_wait_abort:i:i rt_acr_reactor_wait_park:iiiiii:i rt_acr_reactor_wait_park_fast:iiiiii:i rt_acr_reactor_wait_fd:iii:i rt_acr_epoll_wait_fd:iii:i rt_acr_signal_record:i: rt_acr_signal_arm::v rt_acr_signal_take::v rt_acr_signal_wait:v:v"))
 
 ;; Return the Unix-domain, TCP, UDP and node signature entries, in their xa-acr-reactor-forms order.
 (def- xa-acr-reactor-net-sigs ()
-  (xa-acr-parse-sigs "rt_acr_ux_lstat:ii:i rt_acr_unix_listen:v:v rt_acr_unix_connect:v:v rt_acr_unix_accept:v:v rt_acr_ux_read_line_impl:vii:v rt_acr_unix_read_line:v:v rt_acr_unix_read_line_bounded:vvv:v rt_acr_ux_write_impl:vvi:v rt_acr_unix_write:vv:v rt_acr_unix_write_bounded:vvv:v rt_acr_unix_close:v:v rt_acr_tcp_fd_lock_ptr:i:i rt_acr_tcp_fd_publish:i:v rt_acr_tcp_fd_slot_locked:i:i rt_acr_tcp_fd_live_p:i:i rt_acr_tcp_fd_unpin_cur:: rt_acr_tcp_fd_get:i:i rt_acr_tcp_fd_take:i:i rt_acr_tcp_fd_put_close:i: rt_acr_tcp_fd_put:i: rt_acr_net_wait_dl:ii:ii rt_acr_connect_wait:iii:i rt_acr_monotonic_ns:v:v rt_acr_tcp_listen_publish:ii:v rt_acr_tcp_listen:v:v rt_acr_tcp_listen_reuseport:v:v rt_acr_tcp_accept:vv:v rt_acr_tcp_accept_poll:iiii:i rt_acr_tcp_accept_publish:i:v rt_acr_tcp_connect:vvv:v rt_acr_tcp_read:vvv:v rt_acr_tcp_read_stk:vvv:v rt_acr_tcp_read_pinned:iiii:v rt_acr_upb_read_pinned:iiii:v rt_acr_tcp_read_core:vvvi:v rt_acr_tcp_rbuf::i rt_acr_tcp_peer_format:viii:v rt_acr_tcp_peer_addr:v:v rt_acr_tcp_write_slow:ivii:v rt_acr_tcp_write_pinned:iviii:v rt_acr_tcp_write_err:i:v rt_acr_tcp_write:vvv:v rt_acr_tcp_owner_cas:vvvv:v rt_acr_tcp_sendfile:vvv:v rt_acr_xfer_live:ii:i rt_acr_xfer_deadline:i:i rt_acr_tcp_xfer:vvvi:v rt_acr_tcp_file_open:iii:ii rt_acr_tcp_sendfile_impl:iiiiii:i rt_acr_uring_probe::i rt_acr_tcp_close:v:v rt_acr_parse_ipv6:iii:i rt_acr_fmt_ipv4:i:v rt_acr_fmt_ipv6:i:v rt_acr_tcp6_listen:v:v rt_acr_tcp6_listen_reuseport:v:v rt_acr_tcp6_connect:vvv:v rt_acr_udp_bind:vv:v rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_udp_recv_batch:vvvv:v rt_acr_udp_send_batch:vvvvv:v rt_acr_udp_set_gro:vv:v rt_acr_udp_send_gso:vvvvvv:v rt_acr_udp_gro_split:iiii:v rt_acr_udp_recv_gro:vvv:v rt_acr_udp_close:v:v rt_acr_node_backoff:i: rt_acr_node_lock_peer:ii:i rt_acr_node_wait_dl:iii:i rt_acr_node_xfer:iiiii:ii rt_acr_node_client_hs:i:i rt_acr_node_dial:iii:i rt_acr_node_peer_get:i:i rt_acr_node_drop_fd_locked:ii: rt_acr_node_write_frame:iiii:i rt_acr_node_write_frame_locked:iiii:i rt_acr_node_send_remote:iiv:v rt_acr_node_send_mon_req:iiiiii:i rt_acr_node_read_exact_dl:iiii:i rt_acr_ctrl_write_exact:iiii:i rt_acr_ctrl_alloc::i rt_acr_ctrl_free:i: rt_acr_ctrl_worker_entry:i: rt_acr_ctrl_ensure:: rt_acr_ctrl_submit:i:i rt_acr_node_send_down_async:iiiii: rt_acr_node_send_demon_async:iiiiii: rt_acr_peer_watch_read_hdr:iiii:i rt_acr_peer_watch_loop:i: rt_acr_node_read_hdr:ii:i rt_acr_node_conn_loop:i: rt_acr_node_accept_loop:i: rt_acr_node_listen:vv:v rt_acr_node_connect:vvv:v rt_acr_node_send_hello:i: rt_acr_peer_take_hello:iiii: rt_acr_node_wait_hello:ii:i rt_acr_node_send_exit:vviiv:v rt_acr_exit_frame_sender_ok:iiiii:i rt_acr_exit_apply_frame:iiiii: rt_acr_node_unreserve:ii: rt_acr_node_try_reserve:iii:i rt_acr_cpend_claim::i rt_acr_node_discard:iii:i rt_acr_node_new_creation:i:i"))
+  (xa-acr-parse-sigs "rt_acr_ux_lstat:ii:i rt_acr_unix_listen:v:v rt_acr_unix_connect:v:v rt_acr_unix_accept:v:v rt_acr_ux_read_line_impl:vii:v rt_acr_unix_read_line:v:v rt_acr_unix_read_line_bounded:vvv:v rt_acr_ux_write_impl:vvi:v rt_acr_unix_write:vv:v rt_acr_unix_write_bounded:vvv:v rt_acr_unix_close:v:v rt_acr_tcp_fd_lock_ptr:i:i rt_acr_tcp_fd_publish:i:v rt_acr_tcp_fd_slot_locked:i:i rt_acr_tcp_fd_live_p:i:i rt_acr_tcp_fd_unpin_cur:: rt_acr_tcp_fd_get:i:i rt_acr_tcp_fd_take:i:i rt_acr_tcp_fd_put_close:i: rt_acr_tcp_fd_put:i: rt_acr_net_wait_dl:ii:ii rt_acr_connect_wait:iii:i rt_acr_monotonic_ns:v:v rt_acr_tcp_listen_publish:ii:v rt_acr_tcp_listen:v:v rt_acr_tcp_listen_reuseport:v:v rt_acr_tcp_accept:vv:v rt_acr_tcp_accept_poll:iiii:i rt_acr_tcp_accept_publish:i:v rt_acr_tcp_connect:vvv:v rt_acr_tcp_read:vvv:v rt_acr_tcp_read_stk:vvv:v rt_acr_tcp_read_pinned:iiii:v rt_acr_upb_read_pinned:iiii:v rt_acr_tcp_read_core:vvvi:v rt_acr_tcp_rbuf::i rt_acr_tcp_peer_format:viii:v rt_acr_tcp_peer_addr:v:v rt_acr_tcp_write_slow:ivii:v rt_acr_tcp_write_pinned:iviii:v rt_acr_tcp_write_err:i:v rt_acr_tcp_write:vvv:v rt_acr_tcp_owner_cas:vvvv:v rt_acr_tcp_sendfile:vvv:v rt_acr_xfer_live:ii:i rt_acr_xfer_deadline:i:i rt_acr_tcp_xfer:vvvi:v rt_acr_tcp_file_open:iii:ii rt_acr_tcp_sendfile_impl:iiiiii:i rt_acr_uring_probe::i rt_acr_tcp_close:v:v rt_acr_parse_ipv6:iii:i rt_acr_fmt_ipv4:i:v rt_acr_fmt_ipv6:i:v rt_acr_tcp6_listen:v:v rt_acr_tcp6_listen_reuseport:v:v rt_acr_tcp6_connect:vvv:v rt_acr_udp_bind:vv:v rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_udp_recv_batch:vvvv:v rt_acr_udp_send_batch:vvvvv:v rt_acr_udp_set_gro:vv:v rt_acr_udp_send_gso:vvvvvv:v rt_acr_udp_gro_split:iiii:v rt_acr_udp_recv_gro:vvv:v rt_acr_udp_close:v:v rt_acr_node_backoff:i: rt_acr_node_lock_peer:ii:i rt_acr_node_wait_dl:iii:i rt_acr_node_xfer:iiiii:ii rt_acr_node_client_hs:i:i rt_acr_node_dial:iii:i rt_acr_node_peer_get:i:i rt_acr_node_drop_fd_locked:ii: rt_acr_node_write_frame:iiii:i rt_acr_node_write_frame_locked:iiii:i rt_acr_node_send_remote:iiv:v rt_acr_node_try_send_remote:iiv:v rt_acr_node_send_mon_req:iiiiii:i rt_acr_node_read_exact_dl:iiii:i rt_acr_ctrl_write_exact:iiii:i rt_acr_ctrl_alloc::i rt_acr_ctrl_free:i: rt_acr_ctrl_worker_entry:i: rt_acr_ctrl_ensure:: rt_acr_ctrl_submit:i:i rt_acr_node_send_down_async:iiiii: rt_acr_node_send_demon_async:iiiiii: rt_acr_peer_watch_read_hdr:iiii:i rt_acr_peer_watch_loop:i: rt_acr_node_read_hdr:ii:i rt_acr_node_conn_loop:i: rt_acr_node_accept_loop:i: rt_acr_node_listen:vv:v rt_acr_node_connect:vvv:v rt_acr_node_send_hello:i: rt_acr_peer_take_hello:iiii: rt_acr_node_wait_hello:ii:i rt_acr_node_send_exit:vviiv:v rt_acr_exit_frame_sender_ok:iiiii:i rt_acr_exit_apply_frame:iiiii: rt_acr_node_unreserve:ii: rt_acr_node_try_reserve:iii:i rt_acr_cpend_claim::i rt_acr_node_discard:iii:i rt_acr_node_new_creation:i:i"))
 
 ;; Return the Phase 3 helpers' signatures for both native emitters.
 (def- xa-acr-reactor-p3-sigs ()

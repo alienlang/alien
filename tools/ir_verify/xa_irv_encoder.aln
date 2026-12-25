@@ -1242,7 +1242,7 @@
          (equal nm "rt_acr_unlink")) 1)
     ((or (equal nm "rt_acr_exit_signal") (equal nm "rt_acr_node_listen") (equal nm "rt_acr_pmap")
          (equal nm "rt_acr_pmap_vec") (equal nm "rt_acr_send") (equal nm "rt_acr_send_move")
-         (equal nm "rt_acr_spawn")) 2)
+         (equal nm "rt_acr_spawn") (equal nm "rt_acr_try_send")) 2)
     ((equal nm "rt_acr_node_connect") 3)
     ((equal nm "rt_acr_pfold") 4)
     (t -1)))

@@ -2,9 +2,7 @@
 ;;; and post-RA x86-64 machine CFG preemption verifier.
 ;;; Pure Stage-0 compliant Alien (xa-acr-* prefix, zero non-tail direct self-recursion).
 
-;;; ============================================================================
 ;;; 1. Stage-0 String & Table Helpers
-;;; ============================================================================
 
 ;; Compare internal label prefixes without allocating slices for every audit or branch.
 (def xa-acr-p-starts-with-p (s pfx) (and (stringp s) (string-eq-at s 0 pfx)))
@@ -18,12 +16,11 @@
 (def- xa-acr-p-base-name (nm)
   (let ((i (xa-acr-p-last-slash nm (fx- (len nm) 1)))) (if (fx< i 0) nm (sub nm (fx+ i 1) (len nm)))))
 
-;; Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
-;; that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
-;; retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
-;; declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io, or the list ("io" "fs-ro") for the file
-;; transfer hook, which opens paths) and the arity is the rt_acr_* routine's. Every routine here takes and
-;; returns tagged vals only.
+;; Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name that is
+;; exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the retired raw-i64
+;; `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs declare
+;; (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io, or the list ("io" "fs-ro") for the file transfer hook,
+;; which opens paths) and the arity is the rt_acr_* routine's. Every routine here takes and returns tagged vals only.
 (def- xa-acr-p-hook-info (nm)
   (if (not (stringp nm))
     nil
@@ -31,7 +28,7 @@
       (if (not (and (fx> (len b) 9) (string-eq-at b 0 "__acr_rt_")))
         nil
         (let* ((suf (sub b 9 (len b)))
-               (tbl "|link:a1|unlink:a1|spawn_link:a1|pid_alive:a1|trap_exit:a1|exit_signal:a2|demonitor:a1|make_ref:a0|monotonic_ns:i1|tcp_listen:i1|tcp_listen_reuseport:i1|tcp_accept:i2|tcp_connect:i3|tcp_read:i3|tcp_write:i3|tcp_sendfile:s3|tcp_close:i1|tcp_peer_addr:i1|signal_arm:i0|signal_wait:i1|tcp_owner_cas:i4|tcp6_listen:i1|tcp6_listen_reuseport:i1|tcp6_connect:i3|udp_bind:i2|udp_send_to:i5|udp_recv_from:i3|udp_recv_batch:i4|udp_send_batch:i5|udp_set_gro:i2|udp_send_gso:i6|udp_recv_gro:i3|udp_close:i1|recv_i64_vec:a1|recv_f64_vec:a1|mbox_guard_selftest:a0|mon_count:a1|lid_seed:a1|test_mon_fail:a1|")
+               (tbl "|link:a1|unlink:a1|spawn_link:a1|pid_alive:a1|try_send:a2|trap_exit:a1|exit_signal:a2|demonitor:a1|make_ref:a0|monotonic_ns:i1|tcp_listen:i1|tcp_listen_reuseport:i1|tcp_accept:i2|tcp_connect:i3|tcp_read:i3|tcp_write:i3|tcp_sendfile:s3|tcp_close:i1|tcp_peer_addr:i1|signal_arm:i0|signal_wait:i1|tcp_owner_cas:i4|tcp6_listen:i1|tcp6_listen_reuseport:i1|tcp6_connect:i3|udp_bind:i2|udp_send_to:i5|udp_recv_from:i3|udp_recv_batch:i4|udp_send_batch:i5|udp_set_gro:i2|udp_send_gso:i6|udp_recv_gro:i3|udp_close:i1|recv_i64_vec:a1|recv_f64_vec:a1|mbox_guard_selftest:a0|mon_count:a1|lid_seed:a1|test_mon_fail:a1|")
                (key (cat "|" (cat suf ":")))
                (p (if (or (fx>= (string-find suf "|" 0) 0) (fx>= (string-find suf ":" 0) 0)) -1 (string-find tbl key 0))))
           (if (fx< p 0)
@@ -203,9 +200,7 @@
                     (or (xa-acr-p-forbidden-rt-p (nth 1 bi))
                         (xa-acr-p-forbidden-clo-p (nth 2 bi)))))))))))
 
-;;; ============================================================================
 ;;; 2. S-Expression / Data / bclo-refs Audit Helpers
-;;; ============================================================================
 
 ;; Iteratively audit arbitrary S-expression data/quotes for forbidden rt_b_* or rt_clo_* symbols.
 (def- xa-acr-p-audit-sexp-stk (stk where)
@@ -282,9 +277,7 @@
                (entry (if (null miss) hk (list (nth 0 hk) (nth 1 hk) (nth 2 hk) miss))))
           (xa-acr-p-fn-name-set (cdr fns) mod-caps (xa-sb-put nm entry acc)))))))
 
-;;; ============================================================================
 ;;; 3. AIR-L Instruction & Terminator Audit + Actor Rewrite
-;;; ============================================================================
 
 ;; Audit every operand in an instruction or terminator for forbidden rt_b_* / rt_clo_* imm-sym refs.
 (def- xa-acr-p-audit-ops-stk (stk fn-name opstr)
@@ -415,9 +408,7 @@
       (xa-acr-p-rw-insts-loop insts (fx+ i 1) n fn-name user-fns valtbl
         (cons (car r) acc) (fx+ n-rw (cdr r))))))
 
-;;; ============================================================================
 ;;; 4. AIR-L CFG Cycle-Header Discovery & Preemption Poll Insertion
-;;; ============================================================================
 
 ;; Construct a fresh block-name to block-index map for an AIR-L function.
 (def- xa-acr-p-build-blkidx (blocks i nb acc)
@@ -544,9 +535,7 @@
       (xa-acr-p-proc-blks blocks (fx+ i 1) nb fn-name user-fns valtbl rets preempt-p headers poll-inst
         (cons nblk acc) (fx+ n-rw (fx+ rw-i rw-t)) (fx+ n-polls (if need-poll 1 0))))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Foreign-pointer rematerialization (preemption only)
-;;; ----------------------------------------------------------------------------
 ;;; -O2 LICM and FFI loop versioning hoist `(l.i64.to.ptr a) (cap ffi)` out of safepoint-free loops, so the raw
 ;;; foreign `ptr` is live across the loop header. A preemption poll at that header is a GC safepoint, and rule P1
 ;;; forbids a `ptr` live across one. Before the polls go in, every use of such a pointer outside its defining block
@@ -680,9 +669,7 @@
       (xa-acr-p-proc-fns (cdr fns) user-fns preempt-p poll-inst
         (cons (nth 0 r) acc) (fx+ n-fns 1) (fx+ n-rw (nth 1 r)) (fx+ n-polls (nth 2 r))))))
 
-;;; ============================================================================
 ;;; 4b. Order-Preserving Parallel Groups (pmap-vec)
-;;; ============================================================================
 ;;; Every parallel ACR phase splits its work list into CONTIGUOUS groups, runs them through pmap-vec (whose pool
 ;;; hands tasks out in index order) and concatenates the group results in group order. The output is therefore
 ;;; exactly the sequential output, and because pmap-vec re-raises the trap of the lowest failing task index, a
@@ -801,9 +788,7 @@
       (error (cat "acr-pass: AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
       (list lmod-new bclo-new (list (nth 1 pr) (nth 2 pr) (nth 3 pr))))))
 
-;;; ============================================================================
 ;;; 4c. ACR Front Half: Stage 1 + JIT Check + Audit/Rewrite (Fused Parallel Fast Path)
-;;; ============================================================================
 ;;; The canonical front half is the stock M4b stage 1 (xa-air-m4b-stage1-user), the JIT-host rejection and
 ;;; xa-acr-audit-and-rewrite-mod, run in that order. Stock stage 1 optimizes 8 equal-count def chunks on 8 pool
 ;;; threads, so the chunk holding the largest library functions bounds it, and the audit then copies every rewritten
@@ -1058,9 +1043,7 @@
 (def xa-acr-front (forms o2-p preempt-p jit-msg) (!jit !io !try)
   (progn (xa-cli-pgo-reject-if-present) (xa-acr-front-pgo-on forms o2-p preempt-p jit-msg nil nil)))
 
-;;; ============================================================================
 ;;; 5. Post-RA x86-64 Machine CFG Preemption Verifier
-;;; ============================================================================
 
 ;; Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit.
 (def- xa-acr-cfg-known-trap-p (lbl)

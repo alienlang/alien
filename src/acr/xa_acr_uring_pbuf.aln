@@ -1,35 +1,26 @@
-;;; ============================================================================
 ;;; src/acr/xa_acr_uring_pbuf.aln -- Completion-Based io_uring Socket I/O for the
-;;; Worker-Integrated ACR Rings (Multishot IORING_OP_RECV + Provided Buffer Ring,
-;;; Batched IORING_OP_SEND)
-;;; ============================================================================
-;;; Pure Stage-0 compliant compiler module (xa-acr-upb-* prefix, zero non-tail
-;;; direct self-recursion). Opt-in through ALIEN_ACR_IO_URING=1 on rings that run
-;;; SINGLE_ISSUER | DEFER_TASKRUN; ALIEN_ACR_URING_PBUF=0 keeps the Wave 7B multishot
-;;; POLL_ADD readiness path, any other value N >= 2 sizes the provided buffer ring
+;;; Worker-Integrated ACR Rings (Multishot IORING_OP_RECV + Provided Buffer Ring, Batched IORING_OP_SEND) Pure Stage-0
+;;; compliant compiler module (xa-acr-upb-* prefix, zero non-tail direct self-recursion). Opt-in through
+;;; ALIEN_ACR_IO_URING=1 on rings that run SINGLE_ISSUER | DEFER_TASKRUN; ALIEN_ACR_URING_PBUF=0 keeps the Wave 7B
+;;; multishot POLL_ADD readiness path, any other value N >= 2 sizes the provided buffer ring
 ;;; (rounded down to a power of two, default 256 x 4 KiB buffers).
 ;;;
-;;; Reads: the first read of an owned TCP socket on its home ring's owner arms one
-;;; multishot RECV (buffer group 1). Each CQE's buffer joins the fd's stash in arrival
-;;; order. Harvest is two phase: a whole CQ snapshot is stashed first, then each fd with
-;;; new bytes is delivered once, so one parked reader receives the whole snapshot (up to
-;;; its bounded 64 KiB staging buffer) instead of waking once per 4 KiB CQE. A parked
-;;; reader (backend 4 waiter, no kernel op attached) receives bytes copied into its
-;;; staging buffer under the shard lock, and every buffer goes back to the ring tail
-;;; with a release store as soon as its bytes are copied. Readers drain the stash before
-;;; anything else, so no read can reorder bytes. Close/del_fd drops the
-;;; stash and cancels the RECV by token; rehome is refused while any fd state is live. A splice
-;;; from the socket first relays its stash and disarms the RECV. Ring retirement moves every
-;;; undelivered stash into its handle's spill (slot +32), which the next read drains first.
+;;; Reads: the first read of an owned TCP socket on its home ring's owner arms one multishot RECV (buffer group 1).
+;;; Each CQE's buffer joins the fd's stash in arrival order. Harvest is two phase: a whole CQ snapshot is stashed
+;;; first, then each fd with new bytes is delivered once, so one parked reader receives the whole snapshot (up to its
+;;; bounded 64 KiB staging buffer) instead of waking once per 4 KiB CQE. A parked reader (backend 4 waiter, no kernel
+;;; op attached) receives bytes copied into its staging buffer under the shard lock, and every buffer goes back to the
+;;; ring tail with a release store as soon as its bytes are copied. Readers drain the stash before anything else, so
+;;; no read can reorder bytes. Close/del_fd drops the stash and cancels the RECV by token; rehome is refused while any
+;;; fd state is live. A splice from the socket first relays its stash and disarms the RECV. Ring retirement moves
+;;; every undelivered stash into its handle's spill (slot +32), which the next read drains first.
 ;;;
-;;; Writes: SEND ops (backend 3 waiters) queued on the owner over a staging copy of the string,
-;;; so every actor that queues a write in a scheduling round shares one submission. Writes of
-;;; 4-64 KiB, or smaller writes that cannot form a batch, first try one MSG_DONTWAIT sendto
-;;; unless the handle already has a SEND in flight (slot +40) or direct sends are off under
-;;; ALIEN_ACR_URING_SEND_ALL=1; only the rest queues SEND ops. Close, kill and timeout request
-;;; IORING_OP_ASYNC_CANCEL by token and the
-;;; waiter stays reserved until its CQE (or the ring's teardown), so the kernel never reads
-;;; released stack memory.
+;;; Writes: SEND ops (backend 3 waiters) queued on the owner over a staging copy of the string, so every actor that
+;;; queues a write in a scheduling round shares one submission. Writes of 4-64 KiB, or smaller writes that cannot form
+;;; a batch, first try one MSG_DONTWAIT sendto unless the handle already has a SEND in flight (slot +40) or direct
+;;; sends are off under ALIEN_ACR_URING_SEND_ALL=1; only the rest queues SEND ops. Close, kill and timeout request
+;;; IORING_OP_ASYNC_CANCEL by token and the waiter stays reserved until its CQE (or the ring's teardown), so the
+;;; kernel never reads released stack memory.
 ;;;
 ;;; Tokens (CQE user_data): bit 62 | generation << 17 | (fd + 1), plus bit 61 for the
 ;;; multishot RECV; generations (< 2^44) share the ring's +128 counter and never repeat.
@@ -64,7 +55,6 @@
 ;;; Op waiter (208 bytes on the parked actor's stack): the 152-byte reactor waiter with
 ;;;   +112 backend (3 SEND op, 4 RECV reader), +104 SEND token, +152 opcode, +160 cancelled,
 ;;;   +168 cancel result, +176 CQE flags, +184 staging buffer, +192 staging length.
-;;; ============================================================================
 
 ;; Return the environment key read once when the DEFER ring mode is chosen.
 (def- xa-acr-upb-data-forms ()
@@ -367,9 +357,8 @@ call\"rt_acr_uring_harvest_locked\"sb r wake)))(ret wake))))(ret wake)))"))
           (store i32 (i64->ptr e) 8 (trunc i32 (+ bid 1))))
         (store i32 (i64->ptr e) 12 (trunc i32 (+ bid 1)))))
 
-    ;; Copy up to max stashed bytes of entry e, oldest first, into dst; return each fully
-    ;; drained buffer to the ring right after its copy. Harvest clears each dirty
-    ;; link before delivering that fd's stashed bytes.
+    ;; Copy up to max stashed bytes of entry e, oldest first, into dst; return each fully drained buffer to the ring
+    ;; right after its copy. Harvest clears each dirty link before delivering that fd's stashed bytes.
     (routine "rt_acr_upb_take_locked" ((r i64) (e i64) (dst i64) (max i64)) -> (i64)
       (attrs noguard)
       (let ((got i64 0)
@@ -633,28 +622,37 @@ call\"rt_acr_uring_enable_locked\"r))($x11(or(== r 0)(!=(load-acq i64(i64->ptr r
 \"rt_spin_unlock\"sb)(ret 0))($x13($x6 r 376)($x9(n(call\"rt_acr_upb_setup\"r))($x45 r 376(if(== n 0)-1 n)
 )))($x11(<=($x6 r 376)0)(call-void\"rt_spin_unlock\"sb)(ret 0))(ret(or sb 1)))))"))
 
-;; Return the actor-side parking, token allocation, stream check and waiter fill routines.
+;; Return the actor-side parking, token allocation, stream check and waiter fill routines. rt_acr_upb_park_wk starts
+;; with the shard lock held, so it publishes its TC+122976 wait hint by xchg: the full barrier before its kill check.
 (def- xa-acr-upb-op-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_upb_park\"(($x7 sb w subtype))i64(tailcall\"rt_acr_upb_park_wk\"sb w subtype 0))(
 routine\"rt_acr_upb_park_wk\"(($x7 sb w subtype wk))i64($x8(r($x6 sb 48)act($x6 w 40)dl($x6 w 32)kind($x6
 w 112)op(if(== kind 3)1 0)owner($x6 sb 64)cw(if(and(== op 0)(!= owner 0))($x6(+(tc-load base)122896)0)0)
 local(if(and(!= cw 0)(==(+($x6 cw 72)1)owner))1 0)defer_rel(if(and(!= local 0)(or(== kind 4)(== kind 6))(
->=($x6 w 144)50000000))1 0))($x11(==(load-acq i64(i64->ptr act)192)2)(if(== kind 8)(call-void
-\"rt_acr_udp_wait_cancelled\"sb($x6 w 16)))(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret -4))($x13(call
+>=($x6 w 144)50000000))1 0))
+(xchg i64(i64->ptr(+(tc-load base)122976))0(or(shl 1 62)(+($x6 w 16)1)))
+($x11(==(load-acq i64(i64->ptr act)192)2)(if(== kind 8)(call-void
+\"rt_acr_udp_wait_cancelled\"sb($x6 w 16)))(call-void\"rt_acr_upb_unlock_wake\"sb wk)($x45(+
+(tc-load base)122976)0 0)(ret -4))($x13(call
 \"rt_acr_tcp_fd_live_p\"(-($x6 w 64)1))(progn(if(== kind 8)(call-void\"rt_acr_udp_wait_cancelled\"sb($x6 w
-16)))(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret -9)))($x12 defer_rel(progn(set! dl 0)($x45 w 32 0)))(
+16)))(call-void\"rt_acr_upb_unlock_wake\"sb wk)($x45(+(tc-load base)122976)0 0)(ret -9)))
+($x12 defer_rel(progn(set! dl 0)($x45 w 32 0)))(
 $x3(i64->ptr w)48 0 56 0 72 0 80 0 88 0 104 0 160 0)($x12 op($x9(tok(call\"rt_acr_upb_token_locked\"r($x6
-w 16)subtype))($x11(== tok 0)(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret -1000))($x45 w 104 tok)))($x48
+w 16)subtype))($x11(== tok 0)(call-void\"rt_acr_upb_unlock_wake\"sb wk)($x45(+
+(tc-load base)122976)0 0)(ret -1000))($x45 w 104 tok)))($x48
 act 216 0)($x11(and(!= dl 0)(<(call\"rt_acr_reactor_heap_push\"sb w)0))(if(== kind 8)(call-void
-\"rt_acr_udp_wait_cancelled\"sb($x6 w 16)))(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret -12))($x11(and(
+\"rt_acr_udp_wait_cancelled\"sb($x6 w 16)))(call-void\"rt_acr_upb_unlock_wake\"sb wk)($x45(+
+(tc-load base)122976)0 0)(ret -12))($x11(and(
 != op 0)(==(call\"rt_acr_uring_enqueue_locked\"r($x6 w 104)w)0))(call-void\"rt_acr_reactor_heap_remove\"sb
-w)(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret -1000))(call-void\"rt_acr_reactor_link_locked\"(+ sb 24)w
+w)(call-void\"rt_acr_upb_unlock_wake\"sb wk)($x45(+(tc-load base)122976)0 0)(ret -1000))
+(call-void\"rt_acr_reactor_link_locked\"(+ sb 24)w
 )($x12 op($x45 r 368(+($x6 r 368)1)))($x12 defer_rel(progn(let((sbf i64($x6 sb 80)))(if(==(and sbf 2)0)(
 let((stc i64($x6 cw 48)))(if(==($x6(+ stc 127512)0)0)(let((ln i64($x6(+ stc 126464)0)))($x45(+ stc 127512)
 0(if(> ln 0)ln 1))))($x48 sb 80(or sbf 2)))))($x48 sb 0 0))(call-void\"rt_acr_reactor_publish_wait\"sb
 owner dl 2))(if(!= wk 0)(call-void\"rt_acr_reactor_wake_list\"wk))(call-void\"rt_acr_park_wait_io\"act)(
-while(==(load-acq i64(i64->ptr w)56)0)(call-void\"rt_acr_park_wait_io\"act))(ret($x6 w 48))))(routine
+while(==(load-acq i64(i64->ptr w)56)0)(call-void\"rt_acr_park_wait_io\"act))
+($x45(+(tc-load base)122976)0 0)(ret($x6 w 48))))(routine
 \"rt_acr_upb_token_locked\"(($x7 r fd kind))i64($x9(gen(+($x6 r 128)1))($x11(>= gen 8796093022208)($x48 r
 216 1)(ret 0))($x45 r 128 gen)(ret(or($x20(shl(+ 4 kind)60)gen 17)(+ fd 1)))))(routine
 \"rt_acr_upb_stream_p\"((th i64))i64(let((tbl i64(load-acq i64(i64->ptr(sym-addr\"acr_tcp_fd_tbl\"))0)))(
@@ -974,9 +972,8 @@ call\"rt_acr_udp_forget\"sb r fd)))"))
 (def xa-acr-upb-expected-sigs ()
   (xa-acr-parse-sigs "rt_acr_upb_choose::i rt_acr_upb_setup:i:i rt_acr_uring_dispose:i: rt_acr_upb_recycle_locked:ii: rt_acr_upb_ent:ii:i rt_acr_upb_pinned:ii:i rt_acr_upb_accept_probe::i rt_acr_upb_accept_probe_connect:ii:i rt_acr_upb_accept_probe_drain:i:i rt_acr_upb_accept_state:ii:i rt_acr_upb_accept_new_locked:iii:i rt_acr_upb_accept_pop_locked:ii:i rt_acr_upb_accept_push_locked:iii: rt_acr_upb_accept_detach_locked:ii: rt_acr_upb_accept_clear_locked:ii: rt_acr_upb_accept_drop_locked:iii: rt_acr_upb_accept_release:i: rt_acr_upb_accept_arm_locked:iii:i rt_acr_upb_accept_sqe_locked:ii:i rt_acr_upb_accept_disarm_locked:iii: rt_acr_upb_accept_has_waiter:ii:i rt_acr_upb_accept_idle_locked:ii: rt_acr_upb_accept_deliver_locked:iiiii:ii rt_acr_upb_accept_offer_locked:iiiii:i rt_acr_upb_accept_cqe_locked:iiiiii:i rt_acr_upb_accept_stat_locked:ii:i rt_acr_upb_accept_kind:i:i rt_acr_upb_accept_ring_locked:i:i rt_acr_upb_accept:iiii:i rt_acr_upb_accept_resume_locked:iii: rt_acr_upb_accept_wait_locked:iiiiii:i rt_acr_upb_accept_result:iiii:i rt_acr_upb_accept_saved:ii:i rt_acr_upb_accept_close:ii:i rt_acr_upb_accept_await:ii:i rt_acr_upb_accept_retire_locked:iii:i rt_acr_upb_accept_save_locked:iii: rt_acr_upb_accept_retire_cancel_locked:iii:i rt_acr_upb_accept_drain_locked:iiii:i rt_acr_upb_sqe_locked:iii:i rt_acr_upb_put_sqe:iiii:i rt_acr_upb_put_zc_sqe:iiii:i rt_acr_upb_push_locked:iiii: rt_acr_upb_take_locked:iiii:i rt_acr_upb_forget_locked:iii:i rt_acr_upb_dirty_mark_locked:ii: rt_acr_upb_ms_cqe_locked:iiiiii:i rt_acr_upb_deliver_locked:iiii:i rt_acr_upb_flush_dirty_locked:iii:i rt_acr_upb_find_locked:iiii:i rt_acr_upb_cqe_locked:iiiiii:i rt_acr_upb_cancel_locked:iii: rt_acr_upb_retire_locked:iii:i rt_acr_upb_test_stat:i:i rt_acr_upb_begin:i:i rt_acr_upb_begin_mode:ii:i rt_acr_upb_park:iii:i rt_acr_upb_park_wk:iiii:i rt_acr_upb_token_locked:iii:i rt_acr_upb_stream_p:i:i rt_acr_upb_fill:iiiiii: rt_acr_upb_unlock_wake:ii: rt_acr_upb_recv_locked:iiii:i rt_acr_upb_ring_read:iiiiiii:i rt_acr_upb_read_result:iii:v rt_acr_upb_read_staged:iiiii:v rt_acr_upb_read_large:iiii:v rt_acr_upb_read:iiii:v rt_acr_upb_spill_all_locked:i: rt_acr_upb_spill_put_locked:iiii: rt_acr_upb_spill_take:iii:i rt_acr_upb_spill_drop:i: rt_acr_upb_relay:iiiiii:i rt_acr_upb_detach_read:iiiiii:i rt_acr_upb_splice_pre:iiiiii:ii rt_acr_tcp_splice_impl:iiiiii:i rt_acr_upb_splice_pipe:iiiiii:i rt_acr_upb_stg_get::i rt_acr_upb_stg_put:i: rt_acr_upb_stg_drain:: rt_acr_upb_stg_cached::i rt_acr_upb_send_loop:iiiviii:ii rt_acr_upb_send_sync:iivii:i rt_acr_upb_write_sync:iivii:v rt_acr_upb_write_ops:iivii:v rt_acr_upb_write:iivi:v rt_acr_zc_publish:iii: rt_acr_zc_cqe:iiii:i rt_acr_zc_owned_p:ii:i rt_acr_zc_abandon:i: rt_acr_zc_write:iivi:v rt_acr_zc_pressure:i:i rt_acr_zc_sync:iivii:i rt_acr_udp_state:ii:i rt_acr_udp_new:iii:i rt_acr_udp_unlink:ii: rt_acr_udp_drop:ii: rt_acr_udp_free_fifo:i: rt_acr_udp_release_msg:i: rt_acr_udp_cancel:iii:i rt_acr_udp_forget:iii:i rt_acr_udp_wait_cancelled:ii: rt_acr_udp_stage:ii:i rt_acr_udp_stash:iiipi:i rt_acr_udp_mark:iii: rt_acr_udp_flush:iii:i rt_acr_udp_cqe_record:iii:i rt_acr_udp_wake:iii:i rt_acr_udp_cqe:iiiiii:i rt_acr_udp_spill_all:i: rt_acr_udp_peer_p:ii:i rt_acr_udp_peer_fallback:iiii:"))
 
-;; Return the trailing uring-only .data IR: the issuer-rejection counter, the requested buffer count, and the
-;; staging slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll
-;; offset moves.
+;; Return the trailing uring-only .data IR: the issuer-rejection counter, the requested buffer count, and the staging
+;; slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll offset moves.
 (def xa-acr-upb-uring-data-ir ()
   (reverse
     (xa-acr-emit-qspecs

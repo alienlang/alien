@@ -37,6 +37,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
   The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
 
+- **API change:** `ets-size`, `ets-expire-now`, `ets-i64-size` and `ets-i64-expire-now` in
+  [`acr_ets`](../lib/acr_ets.aln) now return `(? i64)`: `nil` when a shard is unavailable, never a
+  partial count. Compare results with `equal`, not `fx=`. ETS tables also survive overloaded clients,
+  and killing an actor blocked in `force` or on a socket now ends it promptly.
+
 ## Daily Entries (Newest First)
 
 - **[2026-12-24](changelog/2026-12-24.md)** (460 commits):
