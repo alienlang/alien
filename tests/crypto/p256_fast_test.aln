@@ -797,6 +797,16 @@
                  "typed P-256 strict DER rejects all non-canonical and malformed signatures"))))
     (test-typed-der-loop sk vk 0 32 nil t1)))
 
+;; Reject degenerate r=0 / s=0 signatures in verify; live 4-way sign-finish (r_zero, s_zero) mutation coverage
+;; runs in tests/crypto/constant_time/crypto_ct_audit_test.aln.
+(def- test-verify-zero-rs ((tl Tally)) -> Tally
+  (let* ((pub (ok-or (p/p256-public-key (be32 7)) ""))
+         (h (c/sha256 "sign-finish-zero-check")))
+    (->> tl
+      (record (not (vfy pub h 0 0)) "verify rejects (r=0, s=0)")
+      (record (not (vfy pub h 0 1)) "verify rejects (r=0, s=1)")
+      (record (not (vfy pub h 1 0)) "verify rejects (r=1, s=0)"))))
+
 ;; Run every group and return ALL_TESTS_PASSED or the failure list.
 (def main () -> str
   (let* ((tl (->> (make-tally 0 nil)
@@ -817,6 +827,7 @@
                (test-limb-api 0)
                (test-inv 0 64)
                (test-random-keys 0 24)
+               (test-verify-zero-rs)
                (test-typed-p256-keys))))
     (if (null (tally-fails tl))
       (if (fx> (tally-n tl) 700) "ALL_TESTS_PASSED" (cat "FAIL: only " (str (tally-n tl)) " checks"))

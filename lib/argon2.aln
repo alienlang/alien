@@ -134,11 +134,11 @@
            ((sb !strbuf) (strbuf-push-slice! (strbuf-new 128) s off end)))
       (pad-zeros-loop sb (fx- 128 rem))))
 
-  ;; Append rem zero bytes to sb and freeze it to a string.
+  ;; Append rem zero bytes to sb and freeze it to a string using CT-summarized strbuf ops.
   (def- pad-zeros-loop ((sb !strbuf) (rem i64)) -> str
     (cond
       ((fx<= rem 0) (strbuf-to-str sb))
-      ((fx>= rem 8) (pad-zeros-loop (strbuf-push-u64! sb 0) (fx- rem 8)))
+      ((fx>= rem 4) (pad-zeros-loop (strbuf-push-u32! sb 0) (fx- rem 4)))
       (t (pad-zeros-loop (strbuf-push-byte! sb 0) (fx- rem 1)))))
 
   ;; Compute an RFC 7693 keyed BLAKE2b digest of out-len bytes (1..64) with key length 0..64.
@@ -275,7 +275,10 @@
 
   ;; Compute RFC 9106 Section 3.3 variable-length hash H'(out-len, msg).
   (def- h-prime ((out-len i64) (msg str)) -> str
-    (let ((prefixed (cat (bytes-u32 out-len) msg)))
+    (let* (((sb0 !strbuf) (strbuf-new (fx+ 4 (len msg))))
+           ((sb0 !strbuf) (strbuf-push-u32! sb0 out-len))
+           ((sb0 !strbuf) (strbuf-push-str! sb0 msg))
+           (prefixed (strbuf-to-str sb0)))
       (if (fx<= out-len 64)
         (bytes-blake2b prefixed out-len "")
         (let* ((r (fx- (fx/ (fx+ out-len 31) 32) 2))
@@ -354,6 +357,16 @@
   ;; Loop-invariant single-lane parameters packed into a struct so hot loops stay in registers.
   (struct SingleCfg (sl i64) (q i64) (passes i64) (y i64))
 
+  ;; Execute one single-lane Argon2 block fill step for pre-selected reference seed j1.
+  (def- fill-single-step ((mem !i32-vec) (pass i64) (slice i64) (idx i64) (sl i64) (q i64) (j1 i64)) -> !i32-vec
+    (let* ((curr-col (fx+ (fx* slice sl) idx))
+           (prev-col (if (fx= curr-col 0) (fx- q 1) (fx- curr-col 1)))
+           (prev-off (fxshl prev-col 8))
+           (ref-col (index-alpha pass slice idx q sl t j1))
+           (ref-off (fxshl ref-col 8))
+           (dst-off (fxshl curr-col 8)))
+      (i32-vec-argon2-fill-block mem dst-off mem prev-off mem ref-off (if (fx= pass 0) 0 1))))
+
   ;; Execute all passes, slices, and blocks of single-lane Argon2 in place with zero heap allocation per block.
   (def- fill-single-loop ((mem !i32-vec) (addr !i32-vec)
                           (pass i64) (slice i64) (idx i64) (cfg SingleCfg) (indep bool) (addr-ctr i64)) -> i32-vec
@@ -374,13 +387,9 @@
                 (nctr (if need-addr (fx+ addr-ctr 1) addr-ctr))
                 ((addr1 !i32-vec) (if need-addr (gen-addr-block addr pass 0 slice q passes y nctr) addr))
                 (curr-col (fx+ (fx* slice sl) idx))
-                (prev-col (if (fx= curr-col 0) (fx- q 1) (fx- curr-col 1)))
-                (prev-off (fxshl prev-col 8))
+                (prev-off (fxshl (if (fx= curr-col 0) (fx- q 1) (fx- curr-col 1)) 8))
                 (j1 (if indep (u32 (at addr1 (fxshl (fxand idx 127) 1))) (u32 (at mem prev-off))))
-                (ref-col (index-alpha pass slice idx q sl t j1))
-                (ref-off (fxshl ref-col 8))
-                (dst-off (fxshl curr-col 8))
-                ((mem1 !i32-vec) (i32-vec-argon2-fill-block mem dst-off mem prev-off mem ref-off (if (fx= pass 0) 0 1))))
+                ((mem1 !i32-vec) (fill-single-step mem pass slice idx sl q j1)))
            (fill-single-loop mem1 addr1 pass slice (fx+ idx 1) cfg indep nctr))))))
 
   ;; Serialize one 256-word i32-vec block at offset off into a 1024-byte little-endian string.
@@ -389,10 +398,18 @@
       (strbuf-to-str sb)
       (block-to-str v off (fx+ i 1) (strbuf-push-u32! sb (u32 (at v (fx+ off i)))))))
 
+  ;; Build 72-byte initial block seed H_0 || u32(blk) || u32(lane) via CT-summarized strbuf.
+  (def- h0-seed ((h0 str) (blk i64) (lane i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 72))
+           ((sb !strbuf) (strbuf-push-str! sb h0))
+           ((sb !strbuf) (strbuf-push-u32! sb blk))
+           ((sb !strbuf) (strbuf-push-u32! sb lane)))
+      (strbuf-to-str sb)))
+
   ;; Execute single-lane Argon2 completely in place in one flat !i32-vec.
   (def- argon2-run-single ((h0 str) (q i64) (sl i64) (passes i64) (y i64) (tag-len i64)) -> str
-    (let* ((b0 (h-prime 1024 (cat h0 (bytes-u32 0) (bytes-u32 0))))
-           (b1 (h-prime 1024 (cat h0 (bytes-u32 1) (bytes-u32 0))))
+    (let* ((b0 (h-prime 1024 (h0-seed h0 0 0)))
+           (b1 (h-prime 1024 (h0-seed h0 1 0)))
            ((mem !i32-vec) (i32-vec-make (fxshl q 8) 0))
            ((mem !i32-vec) (store-str-block mem 0 b0 0))
            ((mem !i32-vec) (store-str-block mem 256 b1 0))
@@ -463,8 +480,8 @@
            ((cur !i32-vec) (i32-vec-make nwords 0))
            ((cur !i32-vec) (if (fx> pass 0) (copy-i32-seg cur old 0 nwords) cur))
            ((cur !i32-vec) (if (and (fx= pass 0) (fx= slice 0))
-                             (let* ((b0 (h-prime 1024 (cat h0 (bytes-u32 0) (bytes-u32 lane))))
-                                    (b1 (h-prime 1024 (cat h0 (bytes-u32 1) (bytes-u32 lane))))
+                             (let* ((b0 (h-prime 1024 (h0-seed h0 0 lane)))
+                                    (b1 (h-prime 1024 (h0-seed h0 1 lane)))
                                     ((c1 !i32-vec) (store-str-block cur 0 b0 0)))
                                (store-str-block c1 256 b1 0))
                              cur))

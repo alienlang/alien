@@ -299,14 +299,16 @@
       (sha384-impl (cat (xor-const-bytes kb 92 0 128 (strbuf-new 128))
                         (sha384-impl (cat (xor-const-bytes kb 54 0 128 (strbuf-new 128)) msg))))))
 
-  ;; Expand Ed25519 secret: returns (cons scalar prefix).
+  ;; Expand Ed25519 secret: returns (cons scalar prefix) without secret-indexed bytes-byte table lookups.
   (def ed-expand-secret ((seed str)) -> (pair str str)
     (let* ((h (sha512-impl seed))
-           (a-bytes (sub h 0 32))
-           (b0 (fxand (byte a-bytes 0) 248))
-           (b31 (fxor (fxand (byte a-bytes 31) 63) 64))
-           (a (cat (bytes-byte b0) (sub a-bytes 1 31) (bytes-byte b31))))
-      (cons a (sub h 32 64))))
+           (b0 (fxand (byte h 0) 248))
+           (b31 (fxor (fxand (byte h 31) 63) 64))
+           ((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (strbuf-push-byte! sb b0))
+           ((sb !strbuf) (strbuf-push-slice! sb h 1 31))
+           ((sb !strbuf) (strbuf-push-byte! sb b31)))
+      (cons (strbuf-to-str sb) (sub h 32 64))))
 
   ;; Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
   ;; crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).

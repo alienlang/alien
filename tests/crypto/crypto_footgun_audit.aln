@@ -44,7 +44,7 @@
                    "password" "attachgrant-session-id" "streamattachgrant-sid" "streamattachreq-sid" "streamsub-sid"
                    "ageheader-mac" "qpath-challenge" "oidcverifycfg-nonce"
                    "stored-hash" "password-hash" "challenge-response" "csrf-compute-mac" "tls13-finished-verify" "tls-psk-compute-binder"
-                   "aes256-gcm-tag" "poly1305-tag" "webhook-compute-mac")))))
+                   "aes-gcm-tag" "aes256-gcm-tag" "poly1305-tag" "webhook-compute-mac")))))
 
 ;; Descend byte transforms used at comparison sites, but not public lengths or parser predicates.
 (def- auth-operand-p ((x any) (secrets (list str))) -> bool

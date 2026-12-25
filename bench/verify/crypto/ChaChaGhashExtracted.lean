@@ -18,13 +18,13 @@ def chacha20_qr_word_typed (__xal_var_i : Int) (__xal_var_a : Int) (__xal_var_b 
 
 /-- Alien type: (v : Int) -> Int -/
 def bswap32 (__xal_var_v : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_v) (aRet61 (aFxOr (aFxOr (aFxShl (aFxAnd __xal_var_v (AVal.int 255)) (AVal.int 24)) (aFxShl (aFxAnd __xal_var_v (AVal.int 65280)) (AVal.int 8))) (aFxOr (aFxAnd (aFxShr __xal_var_v (AVal.int 8)) (AVal.int 65280)) (aFxShr __xal_var_v (AVal.int 24))))))
+  (aGuard (aIn61 __xal_var_v) (aRet61 (aFxOr (aFxOr (aFxShl (aFxAnd __xal_var_v (AVal.int 255)) (AVal.int 24)) (aFxShl (aFxAnd __xal_var_v (AVal.int 65280)) (AVal.int 8))) (aFxOr (aFxAnd (aFxShr __xal_var_v (AVal.int 8)) (AVal.int 65280)) (aFxAnd (aFxShr __xal_var_v (AVal.int 24)) (AVal.int 255))))))
 
 def bswap32_int (__xal_var_v : Int) : Int :=
-  (aFxOrInt (aFxOrInt (aFxShlInt (aFxAndInt __xal_var_v 255) 24) (aFxShlInt (aFxAndInt __xal_var_v 65280) 8)) (aFxOrInt (aFxAndInt (aFxShrInt __xal_var_v 8) 65280) (aFxShrInt __xal_var_v 24)))
+  (aFxOrInt (aFxOrInt (aFxShlInt (aFxAndInt __xal_var_v 255) 24) (aFxShlInt (aFxAndInt __xal_var_v 65280) 8)) (aFxOrInt (aFxAndInt (aFxShrInt __xal_var_v 8) 65280) (aFxAndInt (aFxShrInt __xal_var_v 24) 255)))
 
 @[simp] def bswap32_typed (__xal_var_v : Int) : Int :=
-  (aFxOrInt (aFxOrInt (aFxShlInt (aFxAndInt __xal_var_v 255) 24) (aFxShlInt (aFxAndInt __xal_var_v 65280) 8)) (aFxOrInt (aFxAndInt (aFxShrInt __xal_var_v 8) 65280) (aFxShrInt __xal_var_v 24)))
+  (aFxOrInt (aFxOrInt (aFxShlInt (aFxAndInt __xal_var_v 255) 24) (aFxShlInt (aFxAndInt __xal_var_v 65280) 8)) (aFxOrInt (aFxAndInt (aFxShrInt __xal_var_v 8) 65280) (aFxAndInt (aFxShrInt __xal_var_v 24) 255)))
 
 /-- Alien type: (xa : Int) -> (xb : Int) -> (xc : Int) -> (y : Int) -> Int -/
 def clmul_32x16 (__xal_var_xa : AVal) (__xal_var_xb : AVal) (__xal_var_xc : AVal) (__xal_var_y : AVal) : AVal :=

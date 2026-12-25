@@ -71,9 +71,13 @@
       (clamp-i64 max-stanza-body-bytes 0 4194304)
       (clamp-i64 max-payload-bytes 0 67108864)))
 
-  ;; Return 12 zero bytes for X25519 key-wrap ChaCha20-Poly1305 AEAD nonce.
+  ;; Return 12 zero bytes for X25519 key-wrap ChaCha20-Poly1305 AEAD nonce via CT-summarized strbuf.
   (def- zero-nonce12 () -> str
-    (cat (bytes-u64 0) (bytes-u32 0)))
+    (let* (((sb !strbuf) (strbuf-new 12))
+           ((sb !strbuf) (strbuf-push-u32! sb 0))
+           ((sb !strbuf) (strbuf-push-u32! sb 0))
+           ((sb !strbuf) (strbuf-push-u32! sb 0)))
+      (strbuf-to-str sb)))
 
   ;; 1. Bech32 X25519 Recipients (age1...) and Identities (AGE-SECRET-KEY-1...)
 
@@ -273,9 +277,9 @@
 
   ;; Compute the 32-byte HMAC-SHA256 header MAC over header-no-mac using HKDF(file-key, "", "header").
   (def- compute-header-mac ((file-key str) (header-no-mac str)) -> (res/Result str str)
-    (match (c/hkdf-sha256 "" file-key "header" 32)
-      ((res/Err e) (res/Err (cat "age: " e)))
-      ((res/Ok mac-key) (res/Ok (c/hmac-sha256 mac-key header-no-mac)))))
+    (let* ((prk (c/hkdf-extract "" file-key))
+           (mac-key (bytes-hkdf-sha256-expand prk "header" 32)))
+      (res/Ok (c/hmac-sha256 mac-key header-no-mac))))
 
   ;; Serialize a complete authenticated age v1 header ending with "--- <mac-b64>\n".
   (def- build-header ((stanzas (list AgeStanza)) (file-key str)) -> (res/Result str str)
@@ -291,6 +295,18 @@
 
   ;; 3. X25519 Key Wrapping and Unwrapping (C2SP age v1)
 
+  ;; Derive the 32-byte X25519 file-key wrapping key via HKDF-SHA256(salt = eph-share || r-pub, ikm = shared).
+  (def- x25519-wrap-key ((eph-share str) (r-pub str) (shared str)) -> str
+    (bytes-hkdf-sha256-expand (c/hkdf-extract (cat eph-share r-pub) shared) "age-encryption.org/v1/X25519" 32))
+
+  ;; Seal a 16-byte file key with the X25519-derived wrapping key and zero nonce.
+  (def- wrap-x25519-core ((eph-share str) (r-pub str) (shared str) (file-key str)) -> str
+    (bytes-chacha20-poly1305-seal (x25519-wrap-key eph-share r-pub shared) (zero-nonce12) "" file-key))
+
+  ;; Open a 32-byte wrapped X25519 stanza body with the derived wrapping key and zero nonce (returns nil on bad tag).
+  (def- unwrap-x25519-core ((eph-share str) (r-pub str) (shared str) (body str)) -> (? str)
+    (bytes-chacha20-poly1305-open (x25519-wrap-key eph-share r-pub shared) (zero-nonce12) "" body))
+
   ;; Wrap a 16-byte file key into an X25519 recipient stanza using recipient-pub and ephemeral-secret.
   (def- wrap-x25519 ((recipient-str str) (eph-secret str) (file-key str)) -> (res/Result AgeStanza str)
     (if (not (fx= (len eph-secret) 32))
@@ -304,15 +320,10 @@
             (match (c/x25519 eph-secret r-pub)
               ((res/Err e) (res/Err (cat "age: " e)))
               ((res/Ok shared)
-               (match (c/hkdf-sha256 (cat eph-share r-pub) shared "age-encryption.org/v1/X25519" 32)
-                 ((res/Err e) (res/Err (cat "age: " e)))
-                 ((res/Ok wrap-key)
-                  (match (c/chacha20-poly1305-seal wrap-key (zero-nonce12) "" file-key)
-                    ((res/Err e) (res/Err (cat "age: " e)))
-                    ((res/Ok wrapped)
-                     (match (a2/b64-std-nopad-encode eph-share)
-                       ((res/Err e) (res/Err (cat "age: " e)))
-                       ((res/Ok eph-b64) (res/Ok (make-agestanza "X25519" (list eph-b64) wrapped))))))))))))))))
+               (let ((wrapped (wrap-x25519-core eph-share r-pub shared file-key)))
+                 (match (a2/b64-std-nopad-encode eph-share)
+                   ((res/Err e) (res/Err (cat "age: " e)))
+                   ((res/Ok eph-b64) (res/Ok (make-agestanza "X25519" (list eph-b64) wrapped)))))))))))))
 
   ;; Build X25519 recipient stanzas for parallel lists of recipients and ephemeral secrets.
   (def- wrap-x25519-list ((recs (list str)) (ephs (list str)) (file-key str)
@@ -346,13 +357,11 @@
                 (match (c/x25519 (ageidentity-secret-key id) eph-share)
                   ((res/Err _e) (res/Err "age: low-order X25519 ephemeral share"))
                   ((res/Ok shared)
-                   (match (c/hkdf-sha256 (cat eph-share (ageidentity-public-key id)) shared "age-encryption.org/v1/X25519" 32)
-                     ((res/Err e) (res/Err (cat "age: " e)))
-                     ((res/Ok wrap-key)
-                      (match (c/chacha20-poly1305-open wrap-key (zero-nonce12) "" body)
-                        ((res/Err _e) (res/Ok nil))
-                        ((res/Ok fk)
-                         (if (fx= (len fk) 16) (res/Ok fk) (res/Err "age: unwrapped file key is not 16 bytes"))))))))))))))))
+                   (let ((fk (unwrap-x25519-core eph-share (ageidentity-public-key id) shared body)))
+                     (cond
+                       ((null fk) (res/Ok nil))
+                       ((fx= (len fk) 16) (res/Ok fk))
+                       (t (res/Err "age: unwrapped file key is not 16 bytes"))))))))))))))
 
   ;; Scan all stanzas with one identity, rejecting any structurally invalid X25519 stanza even after a match.
   (def- unwrap-with-id ((id AgeIdentity) (stanzas (list AgeStanza)) (found (? str))) -> (res/Result (? str) str)
@@ -410,34 +419,40 @@
            ((sb !strbuf) (strbuf-push-byte! sb (fxand lo 255))))
       (strbuf-to-str (strbuf-push-byte! sb (if final 1 0)))))
 
-  ;; Encrypt plaintext chunks (64 KiB each) into sb via zero-copy AEAD spans and STREAM final-chunk flag.
+  ;; Slice s[start..end) via CT-summarized strbuf (zero 1-byte string interning when end - start == 1).
+  (def- ct-span ((s str) (start i64) (end i64)) -> str
+    (if (and (fx= start 0) (fx= end (len s)))
+      s
+      (strbuf-to-str (strbuf-push-slice! (strbuf-new (fx- end start)) s start end))))
+
+  ;; Encrypt plaintext chunks (64 KiB each) into sb via CT AEAD spans and STREAM final-chunk flag.
   (def- stream-encrypt-loop ((key str) (pt str) (pos i64) (n i64) (ctr i64) (sb !strbuf)) -> (res/Result str str)
     (let* ((end-raw (fx+ pos 65536))
            (end (if (fx< end-raw n) end-raw n))
-           (is-final (fx>= end n)))
-      (match (c/chacha20-poly1305-seal-span key (stream-nonce ctr is-final) "" pt pos end)
-        ((res/Err e) (res/Err (cat "age: " e)))
-        ((res/Ok ct)
-         (let (((sb1 !strbuf) (strbuf-push-str! sb ct)))
-           (if is-final
-             (res/Ok (strbuf-to-str sb1))
-             (stream-encrypt-loop key pt end n (fx+ ctr 1) sb1)))))))
+           (is-final (fx>= end n))
+           (chunk (ct-span pt pos end))
+           (ct (bytes-chacha20-poly1305-seal key (stream-nonce ctr is-final) "" chunk))
+           ((sb1 !strbuf) (strbuf-push-str! sb ct)))
+      (if is-final
+        (res/Ok (strbuf-to-str sb1))
+        (stream-encrypt-loop key pt end n (fx+ ctr 1) sb1))))
 
-  ;; Decrypt STREAM chunks from data[pos..end) via zero-copy AEAD spans, enforcing non-empty non-first final chunk.
+  ;; Decrypt STREAM chunks from data[pos..end) via CT AEAD spans, enforcing non-empty non-first final chunk.
   (def- stream-decrypt-loop ((key str) (data str) (pos i64) (end i64) (ctr i64) (sb !strbuf)) -> (res/Result str str)
     (let ((rem (fx- end pos)))
       (cond
         ((fx> rem 65552)
-         (match (c/chacha20-poly1305-open-span key (stream-nonce ctr nil) "" data pos (fx+ pos 65552))
-           ((res/Err _e) (res/Err "age: payload chunk authentication failed"))
-           ((res/Ok pt)
-            (stream-decrypt-loop key data (fx+ pos 65552) end (fx+ ctr 1) (strbuf-push-str! sb pt)))))
+         (let ((pt (bytes-chacha20-poly1305-open key (stream-nonce ctr nil) "" (ct-span data pos (fx+ pos 65552)))))
+           (if (null pt)
+             (res/Err "age: payload chunk authentication failed")
+             (stream-decrypt-loop key data (fx+ pos 65552) end (fx+ ctr 1) (strbuf-push-str! sb pt)))))
         ((fx< rem 16) (res/Err "age: truncated final payload chunk"))
         ((and (fx> ctr 0) (fx= rem 16)) (res/Err "age: empty non-first final chunk"))
         (t
-         (match (c/chacha20-poly1305-open-span key (stream-nonce ctr t) "" data pos end)
-           ((res/Err _e) (res/Err "age: final payload chunk authentication failed"))
-           ((res/Ok pt) (res/Ok (strbuf-to-str (strbuf-push-str! sb pt)))))))))
+         (let ((pt (bytes-chacha20-poly1305-open key (stream-nonce ctr t) "" (ct-span data pos end))))
+           (if (null pt)
+             (res/Err "age: final payload chunk authentication failed")
+             (res/Ok (strbuf-to-str (strbuf-push-str! sb pt)))))))))
 
   ;; 5. High-Level Encrypt & Decrypt Entrypoints
 

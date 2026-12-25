@@ -306,16 +306,17 @@
   (def bech32-decode-any-limit ((s str) (max-len i64)) -> (res/Result Bech32Decoded str)
     (decode-core s 'any max-len))
 
-  ;; Convert bytes in data[i..n) from frombits groups into tobits groups, checking strict zero padding at the end.
+  ;; Convert bytes in data[i..n) from frombits groups into tobits groups without per-byte secret branches.
   (def- convert-bits-loop ((data str) (i i64) (n i64) (frombits i64) (tobits i64) (pad bool)
-                           (in-lim i64) (maxv i64) (max-acc i64) (acc i64) (bits i64) (sb !strbuf)) -> (res/Result str str)
+                           (in-lim i64) (maxv i64) (max-acc i64) (acc i64) (bits i64) (bad i64) (sb !strbuf)) -> (res/Result str str)
     (cond
       ((fx>= bits tobits)
        (let ((nbits (fx- bits tobits)))
-         (convert-bits-loop data i n frombits tobits pad in-lim maxv max-acc acc nbits
+         (convert-bits-loop data i n frombits tobits pad in-lim maxv max-acc acc nbits bad
            (strbuf-push-byte! sb (fxand (fxshr acc nbits) maxv)))))
       ((fx>= i n)
        (cond
+         ((not (fx= bad 0)) (res/Err "bech32: input value exceeds frombits width"))
          (pad
           (let (((sb1 !strbuf) (if (fx> bits 0)
                                  (strbuf-push-byte! sb (fxand (fxshl acc (fx- tobits bits)) maxv))
@@ -326,11 +327,12 @@
           (res/Err "bech32: non-zero padding bits in convert-bits"))
          (t (res/Ok (strbuf-to-str sb)))))
       (t
-       (let ((v (byte data i)))
-         (if (fx>= v in-lim)
-           (res/Err "bech32: input value exceeds frombits width")
-           (convert-bits-loop data (fx+ i 1) n frombits tobits pad in-lim maxv max-acc
-             (fxand (fxor (fxshl acc frombits) v) max-acc) (fx+ bits frombits) sb))))))
+       (let* ((v (byte data i))
+              (ok-mask (ct-byte-range-mask v 0 (fx- in-lim 1)))
+              (nbad (fxor bad (fxxor ok-mask -1)))
+              (nv (fxand v (fx- in-lim 1))))
+         (convert-bits-loop data (fx+ i 1) n frombits tobits pad in-lim maxv max-acc
+           (fxand (fxor (fxshl acc frombits) nv) max-acc) (fx+ bits frombits) nbad sb)))))
 
   ;; Convert byte string data between bit widths (1..8) with strict BIP-173 padding checks and pre-allocation bounds.
   (def bech32-convert-bits ((data str) (frombits i64) (tobits i64) (pad bool)) -> (res/Result str str)
@@ -349,18 +351,59 @@
                (let ((in-lim (fxshl 1 frombits))
                      (maxv (fx- (fxshl 1 tobits) 1))
                      (max-acc (fx- (fxshl 1 (fx- (fx+ frombits tobits) 1)) 1)))
-                 (convert-bits-loop data 0 n frombits tobits pad in-lim maxv max-acc 0 0 (strbuf-new out-len))))))))))
+                 (convert-bits-loop data 0 n frombits tobits pad in-lim maxv max-acc 0 0 0 (strbuf-new out-len))))))))))
 
-  ;; Convert 8-bit payload bytes to 5-bit groups and encode with the chosen Bech32/Bech32m parameters.
+  ;; Convert 8-bit payload bytes in data[i..n) into 5-bit groups with zero-padding (branch-free on secret bytes).
+  (def- bytes8-to-5-loop ((data str) (i i64) (n i64) (acc i64) (bits i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= bits 5)
+       (let ((nbits (fx- bits 5)))
+         (bytes8-to-5-loop data i n acc nbits
+           (strbuf-push-byte! sb (fxand (fxshr acc nbits) 31)))))
+      ((fx>= i n)
+       (let (((sb1 !strbuf) (if (fx> bits 0)
+                              (strbuf-push-byte! sb (fxand (fxshl acc (fx- 5 bits)) 31))
+                              sb)))
+         (strbuf-to-str sb1)))
+      (t
+       (let ((v (byte data i)))
+         (bytes8-to-5-loop data (fx+ i 1) n (fxand (fxor (fxshl acc 8) v) 4095) (fx+ bits 8) sb)))))
+
+  ;; Emit pre-validated 5-bit groups (0..31) and 6-char checksum into sb without secret-dependent error branches.
+  (def- encode-data5-ct-loop ((data5 str) (i i64) (n i64) (spec-const i64) (upper bool)
+                              (chk i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (let ((pm (fxxor (polymod-pad6 chk 6) spec-const)))
+        (append-checksum pm 0 upper sb))
+      (let* ((nv (fxand (byte data5 i) 31))
+             (ch (ct-charset-enc nv upper)))
+        (encode-data5-ct-loop data5 (fx+ i 1) n spec-const upper (polymod-step chk nv) (strbuf-push-byte! sb ch)))))
+
+  ;; Convert validated payload bytes to 5-bit groups and emit full Bech32/Bech32m output (CT on payload).
+  (def- encode-bytes-emit ((hrp str) (payload str) (spec-const i64) (upper bool) (d5-len i64) (total i64)) -> str
+    (let* ((hn (len hrp))
+           (d5 (bytes8-to-5-loop payload 0 (len payload) 0 0 (strbuf-new d5-len)))
+           (hrp-lo (lower-slice-loop hrp 0 hn (strbuf-new hn)))
+           (hrp-out (if upper (upper-slice-loop hrp-lo 0 hn (strbuf-new hn)) hrp-lo))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new total) hrp-out) 49)))
+      (encode-data5-ct-loop d5 0 d5-len spec-const upper (polymod-hrp hrp-lo) sb)))
+
+  ;; Convert 8-bit payload bytes to 5-bit groups and encode with the chosen Bech32/Bech32m parameters (CT on payload).
   (def- encode-bytes-core ((hrp str) (payload str) (spec-const i64) (upper bool)) -> (res/Result str str)
     (let* ((hn (len hrp))
            (pn (len payload))
-           (d5-len (fx/ (fx+ (fx* pn 8) 4) 5)))
-      (if (fx> (fx+ (fx+ hn 7) d5-len) (bech32-default-max-len))
-        (res/Err "bech32: encoded length exceeds limit")
-        (match (bech32-convert-bits payload 8 5 t)
-          ((res/Err e) (res/Err e))
-          ((res/Ok d5) (encode-core hrp d5 spec-const upper (bech32-default-max-len)))))))
+           (d5-len (fx/ (fx+ (fx* pn 8) 4) 5))
+           (total (fx+ (fx+ hn 7) d5-len)))
+      (cond
+        ((fx> total (bech32-default-max-len)) (res/Err "bech32: encoded length exceeds limit"))
+        ((fx= hn 0) (res/Err "bech32: empty hrp"))
+        ((fx> hn 83) (res/Err "bech32: hrp exceeds 83 characters"))
+        (t
+         (let ((sc (scan-case-loop hrp 0 hn -1 0 0 -1)))
+           (cond
+             ((not (scaninfo-ok sc)) (res/Err "bech32: invalid hrp character"))
+             ((and (scaninfo-has-lo sc) (scaninfo-has-hi sc)) (res/Err "bech32: mixed case hrp"))
+             (t (res/Ok (encode-bytes-emit hrp payload spec-const upper d5-len total)))))))))
 
   ;; Encode raw 8-bit payload bytes as lowercase BIP-173 Bech32 (for example age1... public keys).
   (def bech32-encode-bytes ((hrp str) (payload str)) -> (res/Result str str)
