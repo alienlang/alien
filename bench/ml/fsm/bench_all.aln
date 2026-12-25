@@ -1,0 +1,902 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/fsm/bench_all.aln -- Hardened Pure-Alien head-to-head benchmark runner for AlienFSM vs
+;;; C++20 (-O3) and optional Python rival engines (xgrammar, llguidance, outlines_core).
+;;;
+;;; Replaces the 589-LOC bench/ml/fsm/bench_all.py orchestration with Pure Alien:
+;;;   - Capability-free pure core (bench/ml/fsm/bench_all_core.aln, --strict-types --caps none) for BPE vocab,
+;;;     greedy tokenization, 5 workloads, Medusa/Eagle draft trees, ABBA combination, pure selection helpers,
+;;;     exact binary64 ties-to-even rounding, shallow-compact JSON rendering, strict CLI, and /proc guards.
+;;;   - Pure-Alien C-ABI FFI probe & persistent pipe-backed child runner (bench/ml/fsm/bench_all_ffi.aln,
+;;;     --strict-types --caps ffi,io) driving all libcpp_ref_bench.so calls natively with 0x5A struct poisoning.
+;;;   - Invokes shrunk bench/ml/fsm/bench_all.py ONLY as a thin stdin/stdout JSON worker for the 3 Python-only
+;;;     rival packages + Python call-boundary arm (bypassed cleanly with --skip-python-rivals).
+;;;   - Closed-stdio FD safety (0<&-, 1>&-, 2>&- probed at startup before opening files/pipes), locked 000/600/444
+;;;     cwd safety (zero sh/cwd or sh/with-temp-dir calls), 0555 output dir preflight before running benchmarks,
+;;;     atomic 0644 --out publication with readback + parent fd-fsync + commit-guarded (dev, ino) cleanup,
+;;;     dash-safe on-demand build supervisor, and RLIMIT_FSIZE guards on all stdout/stderr writes.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/fsm bench/ml/fsm/bench_all.aln [options...]
+;;;
+;;; Exit status: 0 success, 1 runtime/benchmark/I/O error, 2 malformed command line.
+
+(import bench_all_core :as core)
+(import crypto :as crypto)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+
+;; Original open state of stdout (fd 1) and stderr (fd 2) captured before pinning closed stdio fds.
+(struct Stdio (out-open bool) (err-open bool))
+
+;; ---- Low-level Constants & Helpers ----
+
+;; Strict no-follow non-blocking regular-file flags (NOFOLLOW|NONBLOCK|REGONLY = 64|128|256 = 448).
+(def- read-reg-nofollow-flags () -> i64 448)
+
+(def- max-capture-bytes () -> i64 16777216)
+
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+(def- dir-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 16384))
+
+(def- errno-str ((r i64)) -> str
+  (cat "errno " (str (fx- 0 r))))
+
+;; Hex nibble encoding for CSPRNG temp names using sys-random-bytes (zero !exec).
+(def- hex-ch ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+(def- bytes-hex-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte raw i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (hex-ch (fxshr b 4))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (hex-ch (fxand b 15)))))
+      (bytes-hex-loop raw (fx+ i 1) n s2))))
+
+(def- rand-hex-12 () -> str !fs-ro
+  (let ((raw (sys-random-bytes 12)))
+    (bytes-hex-loop raw 0 (len raw) (strbuf-new 24))))
+
+;; ---- Closed-Stdio Startup Guard ----
+
+;; Pin one closed stdio fd (0, 1, or 2) to /dev/null so internal file/pipe opens never alias 0..2.
+(def- pin-stdio-fd ((want i64) (was-open bool) (oflags i64)) -> bool !fs
+  (if was-open
+    t
+    (fx= (fd-open "/dev/null" oflags 0) want)))
+
+(def- init-stdio () -> (? Stdio) (!fs !fs-ro)
+  (let ((f0 (vecp (fd-fstat 0)))
+        (f1 (vecp (fd-fstat 1)))
+        (f2 (vecp (fd-fstat 2))))
+    (if (and (pin-stdio-fd 0 f0 0) (pin-stdio-fd 1 f1 1) (pin-stdio-fd 2 f2 1))
+      (make-stdio f1 f2)
+      nil)))
+
+;; ---- RLIMIT_FSIZE-Guarded Stdout & Stderr ----
+
+(def- macos-p () -> bool !fs-ro
+  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-p (at st 3)))))
+
+;; Query soft RLIMIT_FSIZE from /proc/self/limits (fail-closed on Linux if missing or malformed).
+(def- query-fsize-limit () -> (res/Result (? int) str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+    ((res/Ok txt) (core/parse-limits-fsize txt))
+    ((res/Err _e)
+     (if (macos-p)
+       (res/Ok nil)
+       (res/Err "cannot read /proc/self/limits")))))
+
+;; True iff writing nbytes to open fd (1 or 2) is admitted under RLIMIT_FSIZE.
+(def- fd-write-admitted-p ((fd i64) (nbytes i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (cond
+      ((not (vecp st)) nil)
+      ((not (regular-p (at st 3))) t)
+      (t
+       (match (query-fsize-limit)
+         ((res/Err _e) nil)
+         ((res/Ok soft-lim)
+          (if (null soft-lim)
+            t
+            (match (rio/try-result (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd)))))
+              ((res/Err _e) nil)
+              ((res/Ok fdinfo-txt)
+               (match (core/parse-fdinfo-pos-append fdinfo-txt)
+                 ((res/Err _e) nil)
+                 ((res/Ok pa)
+                  (core/fd-write-fits-limit-p t (at st 4) (car pa) (cdr pa) soft-lim nbytes))))))))))))
+
+(def- write-all-fd ((fd i64) (text str) (off i64) (n i64)) -> bool (!io !fs !try)
+  (if (fx>= off n)
+    t
+    (match (rio/try-result (lambda () -> i64 (sys-fd-write-bytes fd text off (fx- n off))))
+      ((res/Err _e) nil)
+      ((res/Ok w) (if (fx<= w 0) nil (write-all-fd fd text (fx+ off w) n))))))
+
+;; Checked write to stdout (1) or stderr (2): checks startup open state and RLIMIT_FSIZE before writing.
+(def- emit-fd ((st Stdio) (fd i64) (text str)) -> bool (!io !fs !fs-ro !try)
+  (let ((was-open (if (fx= fd 1) (stdio-out-open st) (stdio-err-open st))))
+    (cond
+      ((not was-open) nil)
+      ((fx= (len text) 0) t)
+      ((not (fd-write-admitted-p fd (len text))) nil)
+      (t (write-all-fd fd text 0 (len text))))))
+
+(def- emit-err ((st Stdio) (msg str)) -> bool (!io !fs !fs-ro !try)
+  (emit-fd st 2 (cat msg "\n")))
+
+(def- emit-out ((st Stdio) (text str)) -> bool (!io !fs !fs-ro !try)
+  (if (emit-fd st 1 text)
+    t
+    (progn
+      (emit-err st "ERROR: cannot write to standard output")
+      nil)))
+
+;; ---- Effective X_OK & Tool Resolution (Zero sh/cwd Calls) ----
+
+(def- effective-exec-p ((path str)) -> bool (!fs-ro !try)
+  (if (or (equal path "") (core/has-ctrl-p path))
+    nil
+    (let ((st (fd-fstatat -100 path 0)))
+      (and (vecp st)
+           (regular-p (at st 3))
+           (match (rio/try-result (lambda () -> bool (sys-eaccess-x path)))
+             ((res/Ok ok) ok)
+             ((res/Err _e) nil))))))
+
+(def- verify-regular-input ((label str) (path str)) -> (res/Result bool str) !fs
+  (let ((fd (fd-open path (read-reg-nofollow-flags) 0)))
+    (if (fx< fd 0)
+      (res/Err (cat "ERROR: " label " is not a readable regular non-symlink file: " path " (" (errno-str fd) ")"))
+      (progn (fd-close fd) (res/Ok t)))))
+
+(def- split-colon-go ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+  (let ((pos (bytes-find-byte s i 58)))
+    (if (fx< pos 0)
+      (reverse (cons (sub s i n) acc))
+      (split-colon-go s (fx+ pos 1) n (cons (sub s i pos) acc)))))
+
+(def- find-in-dirs ((name str) (dirs StrList)) -> (? str) (!fs-ro !try)
+  (if (null dirs)
+    nil
+    (let ((d (car dirs)))
+      (if (and (fx> (len d) 0) (fx= (byte d 0) 47))
+        (let ((cand (core/join-path-clean d name)))
+          (if (effective-exec-p cand) cand (find-in-dirs name (cdr dirs))))
+        (find-in-dirs name (cdr dirs))))))
+
+(def- find-on-path ((name str)) -> (? str) (!fs-ro !exec !try)
+  (let ((p (sh/getenv "PATH")))
+    (if (or (null p) (equal p "")) nil (find-in-dirs name (split-colon-go p 0 (len p) nil)))))
+
+(def- resolve-cands ((cands StrList)) -> (? str) (!fs-ro !try)
+  (cond
+    ((null cands) nil)
+    ((effective-exec-p (car cands)) (car cands))
+    (t (resolve-cands (cdr cands)))))
+
+(def- resolve-tool-path-list ((env-key str) (names StrList)) -> (res/Result str str) (!fs-ro !exec !try)
+  (if (null names)
+    (res/Err (cat "could not find executable tool for " env-key))
+    (let ((hit (find-on-path (car names))))
+      (if (not (null hit)) (res/Ok hit) (resolve-tool-path-list env-key (cdr names))))))
+
+(def- resolve-tool ((env-key str) (cands StrList) (path-names StrList)) -> (res/Result str str) (!fs-ro !exec !try)
+  (let ((ev (sh/getenv env-key)))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (let ((resolved (if (fx>= (bytes-find-byte ev 0 47) 0) ev (find-on-path ev))))
+        (if (and (stringp resolved) (effective-exec-p resolved))
+          (res/Ok resolved)
+          (res/Err (cat env-key " is not an executable regular file: " ev))))
+      (let ((hit (resolve-cands cands)))
+        (if (not (null hit)) (res/Ok hit) (resolve-tool-path-list env-key path-names))))))
+
+(def- resolve-python ((opt str)) -> (res/Result str str) (!fs-ro !exec !try)
+  (if (fx> (len opt) 0)
+    (let ((resolved (if (fx>= (bytes-find-byte opt 0 47) 0) opt (find-on-path opt))))
+      (if (and (stringp resolved) (effective-exec-p resolved))
+        (res/Ok resolved)
+        (res/Err (cat "ERROR: --python is not an executable regular file: " opt))))
+    (let ((hit (or (find-on-path "python3")
+                   (resolve-cands (list "/usr/local/bin/python3" "/usr/bin/python3" "/bin/python3")))))
+      (if (not (null hit))
+        (res/Ok hit)
+        (res/Err "ERROR: could not find executable python3 (pass --python or --skip-python-rivals)")))))
+
+(def- strip-suffix-if ((s str) (suf str)) -> (? str)
+  (let ((ns (len s)) (nf (len suf)))
+    (if (and (fx>= ns nf) (string-eq-at s (fx- ns nf) suf)) (sub s 0 (fx- ns nf)) nil)))
+
+;; Resolve repo root without calling sh/cwd / sys-getcwd.
+(def- resolve-repo-root () -> str (!io !fs-ro !exec !try)
+  (let ((er (sh/getenv "ALIEN_ROOT")))
+    (if (and (stringp er) (fx> (len er) 0))
+      er
+      (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (from-sp (if (and (stringp sp) (fx> (len sp) 0))
+                        (strip-suffix-if sp "/bench/ml/fsm/bench_all.aln")
+                        nil)))
+        (if (and (stringp from-sp) (fx> (len from-sp) 0))
+          from-sp
+          (let* ((a0 (car (sys-argv)))
+                 (from-a0 (strip-suffix-if a0 "/bench/ml/fsm/bench_all.aln")))
+            (if (and (stringp from-a0) (fx> (len from-a0) 0)) from-a0 ".")))))))
+
+(def- choose-tmp-base () -> str !exec
+  (let ((td (sh/getenv "TMPDIR")))
+    (if (and (stringp td) (fx> (len td) 0) (fx= (byte td 0) 47)) td "/tmp")))
+
+;; ---- Linear FD-Relative Walk, 0555 Preflight & Atomic 0644 Publication ----
+;;
+;; Single-writer trusted output directory contract:
+;;   - Ancestor directories are walked linearly via fd-openat (O_DIRECTORY|O_NOFOLLOW = 576) with zero getcwd.
+;;   - Destination leaf must be absent (ENOENT) or an existing regular non-symlink file.
+;;   - Temp file is created exclusively (O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW = 78, mode 0644 less umask),
+;;     written via positional pwrite-all, verified by readback, synced with fdatasync + fsync, identity-checked
+;;     by (dev, ino), published via fd-renameat2, and followed by parent directory fd-fsync.
+;;   - Commit-guarded unwind-protect unlinks tmp (after verifying (dev, ino)) ONLY when rename did not commit.
+
+(def- walk-parent-segs ((cur i64) (segs StrList)) -> i64 !fs
+  (cond
+    ((fx< cur 0) cur)
+    ((null segs) cur)
+    (t
+     (let ((next (fd-openat cur (car segs) 576 0)))
+       (fd-close cur)
+       (walk-parent-segs next (cdr segs))))))
+
+(def- open-out-parent ((path str)) -> (res/Result (pair i64 str) str) !fs
+  (let* ((parts (core/split-out-path-segs path))
+         (root (fd-open (if (at parts 0) "/" ".") 576 0))
+         (dfd (walk-parent-segs root (at parts 1))))
+    (if (fx< dfd 0)
+      (res/Err (cat "cannot open output parent directory for " path " (" (errno-str dfd) ")"))
+      (res/Ok (cons dfd (at parts 2))))))
+
+(def- regular-or-absent-p ((dir i64) (name str)) -> (res/Result bool str) !fs-ro
+  (let ((st (fd-fstatat dir name 1)))
+    (cond
+      ((equal st -2) (res/Ok t))
+      ((vecp st) (if (regular-p (at st 3)) (res/Ok t) (res/Err "target is not a regular file")))
+      (t (res/Err (errno-str st))))))
+
+(def- same-file-p ((fd i64) (dir i64) (name str)) -> bool !fs-ro
+  (let ((a (fd-fstat fd))
+        (b (fd-fstatat dir name 1)))
+    (and (vecp a) (vecp b) (regular-p (at b 3))
+         (equal (at a 0) (at b 0))
+         (equal (at a 1) (at b 1)))))
+
+;; Preflight --out path, RLIMIT_FSIZE, parent writability (catches 0555 dir BEFORE running benchmarks), and target type.
+(def- preflight-out ((path str)) -> (res/Result bool str) (!fs !fs-ro !try)
+  (match (core/validate-out-path path)
+    ((res/Err e) (res/Err (cat "ERROR: invalid --out path: " e)))
+    ((res/Ok _dl)
+     (match (query-fsize-limit)
+       ((res/Err e) (res/Err (cat "ERROR: file size limit is unknown for " path " (" e ")")))
+       ((res/Ok soft-lim)
+        (if (not (core/fd-write-fits-limit-p t 0 0 nil soft-lim 1))
+          (res/Err (cat "ERROR: output exceeds RLIMIT_FSIZE for " path))
+          (match (open-out-parent path)
+            ((res/Err e) (res/Err (cat "ERROR: " e)))
+            ((res/Ok dl)
+             (let ((dir (car dl))
+                   (leaf (cdr dl)))
+               (unwind-protect
+                 (match (regular-or-absent-p dir leaf)
+                   ((res/Err e) (res/Err (cat "ERROR: cannot write " path " (" e ")")))
+                   ((res/Ok _ok)
+                    (let* ((probe (cat ".bench_all_probe." (rand-hex-12)))
+                           (pfd (fd-openat dir probe 78 384)))
+                      (if (fx< pfd 0)
+                        (res/Err (cat "ERROR: output directory is not writable for " path " (" (errno-str pfd) ")"))
+                        (unwind-protect
+                          (if (same-file-p pfd dir probe)
+                            (let ((urc (fd-unlinkat dir probe 0)))
+                              (if (fx= urc 0)
+                                (res/Ok t)
+                                (res/Err (cat "ERROR: cannot clean preflight probe for " path " (" (errno-str urc) ")"))))
+                            (res/Ok t))
+                          (fd-close pfd))))))
+                 (fd-close dir)))))))))))
+
+;; Positional write-all loop failing immediately on -errno or 0-byte write (pwrite64:retval=0).
+(def- pwrite-all ((fd i64) (text str) (off i64) (n i64)) -> (? str) !fs
+  (if (fx>= off n)
+    nil
+    (let* ((chunk (if (fx= off 0) text (sub text off n)))
+           (w (fd-pwrite fd chunk off)))
+      (cond
+        ((fx< w 0) (errno-str w))
+        ((fx= w 0) "incomplete write")
+        (t (pwrite-all fd text (fx+ off w) n))))))
+
+(def- verify-readback ((fd i64) (text str)) -> (? str) (!fs-ro !try)
+  (let ((n (len text)))
+    (match (rio/try-result (lambda () -> str (fd-pread fd (fx+ n 1) 0)))
+      ((res/Err e) (cat "readback failed: " e))
+      ((res/Ok got) (if (equal got text) nil "readback mismatch")))))
+
+;; Stage tmp, sync file, verify readback & identity, rename atomically, then fsync parent dir.
+;; Returns (cause . committed).
+(def- stage-and-commit ((fd i64) (dir i64) (tmp str) (leaf str) (text str)) -> (pair (? str) bool) (!fs !fs-ro !try)
+  (let ((pre (or (pwrite-all fd text 0 (len text))
+                 (verify-readback fd text)
+                 (let ((drc (fd-fdatasync fd))) (if (fx< drc 0) (errno-str drc) nil))
+                 (let ((src (fd-fsync fd))) (if (fx< src 0) (errno-str src) nil))
+                 (if (same-file-p fd dir tmp) nil "temporary file was replaced")
+                 (match (regular-or-absent-p dir leaf) ((res/Err e) e) ((res/Ok _ok) nil)))))
+    (if (not (null pre))
+      (cons pre nil)
+      (let ((rrc (fd-renameat2 dir tmp dir leaf 0)))
+        (if (not (fx= rrc 0))
+          (cons (errno-str rrc) nil)
+          (let ((psrc (fd-fsync dir)))
+            (cons (if (fx< psrc 0) (cat "parent directory fsync failed: " (errno-str psrc)) nil) t)))))))
+
+(def- publish-in-dir ((dir i64) (leaf str) (text str)) -> (? str) (!fs !fs-ro !try)
+  (match (regular-or-absent-p dir leaf)
+    ((res/Err e) e)
+    ((res/Ok _ok)
+     (let* ((tmp (cat ".bench_all." (rand-hex-12)))
+            (fd (fd-openat dir tmp 78 420)))
+       (if (fx< fd 0)
+         (errno-str fd)
+         (unwind-protect
+           (match (rio/try-result (lambda () -> (pair (? str) bool) (stage-and-commit fd dir tmp leaf text)))
+             ((res/Err exc)
+              (if (same-file-p fd dir tmp) (fd-unlinkat dir tmp 0))
+              exc)
+             ((res/Ok r)
+              (if (and (not (cdr r)) (same-file-p fd dir tmp)) (fd-unlinkat dir tmp 0))
+              (car r)))
+           (fd-close fd)))))))
+
+;; Atomically publish text to path (mode 0644 less umask) with parent (fd-fsync dir).
+(def- publish-atomic ((path str) (text str)) -> (res/Result bool str) (!fs !fs-ro !try)
+  (match (core/validate-out-path path)
+    ((res/Err e) (res/Err (cat "ERROR: invalid --out path: " e)))
+    ((res/Ok _dl)
+     (match (query-fsize-limit)
+       ((res/Err e) (res/Err (cat "ERROR: file size limit is unknown for " path " (" e ")")))
+       ((res/Ok soft-lim)
+        (if (not (core/fd-write-fits-limit-p t 0 0 nil soft-lim (len text)))
+          (res/Err (cat "ERROR: output exceeds RLIMIT_FSIZE for " path))
+          (match (open-out-parent path)
+            ((res/Err e) (res/Err (cat "ERROR: " e)))
+            ((res/Ok dl)
+             (let ((cause (unwind-protect (publish-in-dir (car dl) (cdr dl) text) (fd-close (car dl)))))
+               (if (null cause)
+                 (res/Ok t)
+                 (res/Err (cat "ERROR: cannot publish " path " (" cause ")"))))))))))))
+
+;; ---- Persistent --exec-server Client & Dash-Safe On-Demand FFI Supervisor ----
+
+(def- resolve-timeout-ms () -> (res/Result i64 str) !exec
+  (let ((ev (sh/getenv "ALIEN_FSM_BENCH_TIMEOUT_MS")))
+    (if (or (null ev) (equal ev ""))
+      (res/Ok 600000)
+      (let ((v (core/parse-i32-strict ev)))
+        (if (and (not (null v)) (fx> v 0))
+          (res/Ok v)
+          (res/Err (cat "ERROR: invalid ALIEN_FSM_BENCH_TIMEOUT_MS: " ev)))))))
+
+(def- chomp-lf ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+
+(def- stop-helper-server ((ph i64)) -> i64 (!exec !try)
+  (xa-try (lambda () -> i64 (progn (proc-write ph nil) 0)))
+  (xa-try (lambda () -> i64 (proc-wait ph)))
+  0)
+
+(def- wait-helper-ready ((ph i64)) -> (res/Result i64 str) (!exec !try)
+  (match (rio/try-result (lambda () -> (? str) (proc-read-line ph)))
+    ((res/Err e)
+     (stop-helper-server ph)
+     (res/Err (cat "ERROR: failed reading exec-server handshake: " e)))
+    ((res/Ok raw)
+     (if (and (stringp raw) (equal (chomp-lf raw) "READY"))
+       (res/Ok ph)
+       (let ((line (if (stringp raw) (chomp-lf raw) "EOF")))
+         (stop-helper-server ph)
+         (if (and (fx>= (len line) 4) (string-eq-at line 0 "ERR "))
+           (res/Err (cat "ERROR: " (sub line 4 (len line))))
+           (res/Err (cat "ERROR: unexpected exec-server handshake: " line))))))))
+
+(def- start-helper-server ((helper-bin str)) -> (res/Result i64 str) (!exec !try)
+  (match (rio/try-result (lambda () -> i64 (proc-spawn (list helper-bin "--exec-server"))))
+    ((res/Err e) (res/Err (cat "ERROR: failed to spawn exec-server helper: " e)))
+    ((res/Ok ph) (wait-helper-ready ph))))
+
+;; Dash-safe POSIX /bin/sh supervisor (run in its own setsid session): preserves nohup SIGHUP=SIG_IGN
+;; via /proc/self/status SigIgn bit 0, traps TERM/INT/HUP/PIPE/EXIT before mkdir (umask 077), guards
+;; fork-before-cpid=$! (bgc/bgw), isolates compile/link pgrps via setsid, runs stdin-EOF watchdog,
+;; cleans $dir BEFORE writing handshake ERR lines (SIGPIPE-safe on exec fail in bash/dash), & --cleanup-self.
+(def- ondemand-supervisor-script () -> str
+  (cat
+    "PATH=/usr/bin:/bin\n"
+    "[ -n \"${BASH_VERSION:-}\" ] && shopt -s execfail 2>/dev/null || true\n"
+    "dir=$1; alien_bin=$2; cc_bin=$3; lib_dir=$4; fsm_dir=$5; ffi_src=$6; setsid_bin=$7\n"
+    "case \"$alien_bin\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && alien_bin=\"$pw/$alien_bin\" ;; esac\n"
+    "case \"$cc_bin\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && cc_bin=\"$pw/$cc_bin\" ;; esac\n"
+    "case \"$lib_dir\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && lib_dir=\"$pw/$lib_dir\" ;; esac\n"
+    "case \"$fsm_dir\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && fsm_dir=\"$pw/$fsm_dir\" ;; esac\n"
+    "case \"$ffi_src\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && ffi_src=\"$pw/$ffi_src\" ;; esac\n"
+    "spid=$$; cpid=\"\"; prev_cpid=\"\"; wpid=\"\"; bgc=\"\"; bgw=\"\"; created=0; sig=0; hup_ign=0\n"
+    "if [ -r /proc/self/status ]; then\n"
+    "  while IFS=\" \t\" read -r _k _v; do\n"
+    "    if [ \"$_k\" = \"SigIgn:\" ]; then\n"
+    "      case \"$_v\" in *[13579bdfBDF]) hup_ign=1 ;; esac\n"
+    "      break\n"
+    "    fi\n"
+    "  done < /proc/self/status\n"
+    "fi\n"
+    "trap 'sig=143' TERM; trap 'sig=130' INT; trap 'sig=141' PIPE\n"
+    "if [ \"$hup_ign\" -eq 0 ]; then trap 'sig=129' HUP; fi\n"
+    "umask 077\n"
+    "if mkdir -- \"$dir\" 2>/dev/null; then\n"
+    "  created=1\n"
+    "else\n"
+    "  printf 'ERR cannot create private temp directory\\n' 2>/dev/null || true\n"
+    "  exit 1\n"
+    "fi\n"
+    "if [ \"$sig\" -ne 0 ]; then\n"
+    "  rm -rf -- \"$dir\" 2>/dev/null || true\n"
+    "  exit \"$sig\"\n"
+    "fi\n"
+    "cleanup() {\n"
+    "  rc_c=$1\n"
+    "  msg_c=${2:-}\n"
+    "  trap '' TERM INT HUP PIPE\n"
+    "  trap - EXIT\n"
+    "  if [ -z \"$cpid\" ] && [ -n \"$bgc\" ]; then\n"
+    "    cpid=${bgc:+$!}\n"
+    "    if [ \"$cpid\" = \"$wpid\" ] || [ \"$cpid\" = \"$prev_cpid\" ]; then\n"
+    "      cpid=\"\"\n"
+    "    fi\n"
+    "  fi\n"
+    "  [ -n \"$wpid\" ] || wpid=${bgw:+$!}\n"
+    "  if [ -n \"$cpid\" ]; then\n"
+    "    kill -s KILL -- \"-$cpid\" \"$cpid\" 2>/dev/null || true\n"
+    "    wait \"$cpid\" 2>/dev/null || true\n"
+    "    kill -s KILL -- \"-$cpid\" \"$cpid\" 2>/dev/null || true\n"
+    "  fi\n"
+    "  if [ -n \"$wpid\" ] && [ \"$wpid\" != \"$cpid\" ]; then\n"
+    "    kill -s KILL -- \"$wpid\" 2>/dev/null || true\n"
+    "    wait \"$wpid\" 2>/dev/null || true\n"
+    "  fi\n"
+    "  if [ \"$created\" -eq 1 ]; then\n"
+    "    rm -rf -- \"$dir\" 2>/dev/null || true\n"
+    "    if [ -e \"$dir\" ]; then\n"
+    "      sleep 0.05 2>/dev/null || true\n"
+    "      rm -rf -- \"$dir\" 2>/dev/null || true\n"
+    "    fi\n"
+    "    created=0\n"
+    "  fi\n"
+    "  if [ -n \"$msg_c\" ]; then\n"
+    "    printf 'ERR %s\\n' \"$msg_c\" 2>/dev/null || true\n"
+    "  fi\n"
+    "  exit \"$rc_c\"\n"
+    "}\n"
+    "trap 'cleanup 143' TERM\n"
+    "trap 'cleanup 130' INT\n"
+    "if [ \"$hup_ign\" -eq 0 ]; then trap 'cleanup 129' HUP; fi\n"
+    "trap 'cleanup 141' PIPE\n"
+    "trap 'cleanup 1' EXIT\n"
+    "exec 3<&0\n"
+    "bgw=1\n"
+    "( while IFS= read -r _l <&3; do :; done; kill -s TERM -- \"$spid\" 2>/dev/null ) >/dev/null 2>/dev/null &\n"
+    "wpid=$!; bgw=\"\"\n"
+    "exec 3<&-\n"
+    "mkdir -- \"$dir/t\" 2>/dev/null || cleanup 1 'cannot create compile scratch dir'\n"
+    "obj=\"$dir/probe.o\"; bin=\"$dir/probe\"; errf=\"$dir/build.err\"\n"
+    "bgc=1\n"
+    "( CDPATH= cd -- \"$dir/t\" 2>/dev/null && export TMPDIR=\"$dir/t\" && set -- \"$setsid_bin\" \"$alien_bin\" --strict-types --caps ffi,io -O2 --verify-ir --lib-dir \"$lib_dir\" --lib-dir \"$fsm_dir\" --file \"$ffi_src\" --out-obj \"$obj\" && exec \"$@\" ) </dev/null >\"$errf\" 2>&1 &\n"
+    "cpid=$!; bgc=\"\"; rc=0; wait \"$cpid\" || rc=$?; prev_cpid=$cpid; cpid=\"\"\n"
+    "if [ \"$rc\" -ne 0 ]; then\n"
+    "  emsg=$(tr '\\r\\n' '  ' < \"$errf\" 2>/dev/null | dd bs=512 count=1 2>/dev/null || true)\n"
+    "  cleanup 1 \"failed to compile bench_all_ffi.aln (rc=$rc): $emsg\"\n"
+    "fi\n"
+    "bgc=1\n"
+    "( CDPATH= cd -- \"$dir/t\" 2>/dev/null && export TMPDIR=\"$dir/t\" && set -- \"$setsid_bin\" \"$cc_bin\" -O2 \"$obj\" -ldl -lpthread -lm -o \"$bin\" && exec \"$@\" ) </dev/null >\"$errf\" 2>&1 &\n"
+    "cpid=$!; bgc=\"\"; rc=0; wait \"$cpid\" || rc=$?; prev_cpid=$cpid; cpid=\"\"\n"
+    "if [ \"$rc\" -ne 0 ]; then\n"
+    "  emsg=$(tr '\\r\\n' '  ' < \"$errf\" 2>/dev/null | dd bs=512 count=1 2>/dev/null || true)\n"
+    "  cleanup 1 \"failed to link bench_all_ffi probe (rc=$rc): $emsg\"\n"
+    "fi\n"
+    "rm -rf -- \"$dir/t\" \"$obj\" \"$errf\" 2>/dev/null || true\n"
+    "if [ ! -f \"$bin\" ] || [ ! -x \"$bin\" ]; then\n"
+    "  cleanup 1 'compiled probe binary failed effective X_OK check'\n"
+    "fi\n"
+    "kill -s KILL -- \"$wpid\" 2>/dev/null || true\n"
+    "wait \"$wpid\" 2>/dev/null || true\n"
+    "wpid=\"\"\n"
+    "trap 'cleanup 1 \"failed to exec probe\"' EXIT\n"
+    "set -- \"$bin\" --exec-server --cleanup-self\n"
+    "exec \"$@\"\n"
+    "cleanup 1 'failed to exec probe'\n"))
+
+;; Recursively remove files/subdirs inside private temp dir via O_DIRECTORY|O_NOFOLLOW (locked-cwd safe).
+(def- unlink-entries-at! ((dfd i64) (dir-path str) (ents StrList)) -> i64 (!fs !fs-ro !try)
+  (if (null ents)
+    0
+    (let ((e (car ents)))
+      (if (and (not (equal e ".")) (not (equal e "..")))
+        (let ((st (fd-fstatat dfd e 1)))
+          (if (and (vecp st) (dir-p (at st 3)))
+            (let ((sfd (fd-openat dfd e 576 0)))
+              (if (fx>= sfd 0)
+                (let ((sub-p (core/join-path-clean dir-path e)))
+                  (unwind-protect
+                    (match (rio/try-result (lambda () -> StrList (sys-readdir sub-p)))
+                      ((res/Ok sub-ents) (unlink-entries-at! sfd sub-p sub-ents))
+                      ((res/Err _e) 0))
+                    (fd-close sfd))
+                  (fd-unlinkat dfd e 512))))
+            (fd-unlinkat dfd e 0))))
+      (unlink-entries-at! dfd dir-path (cdr ents)))))
+
+;; Parent-side fallback cleanup for on-demand alien_fsm_bench_* directory (closes probe exec->unlink signal window).
+(def- cleanup-privdir! ((base str) (leaf str)) -> i64 (!fs !fs-ro !try)
+  (let ((bfd (fd-open base 576 0)))
+    (if (fx< bfd 0)
+      0
+      (unwind-protect
+        (let ((dfd (fd-openat bfd leaf 576 0)))
+          (if (fx< dfd 0)
+            0
+            (let ((full (core/join-path-clean base leaf)))
+              (unwind-protect
+                (progn
+                  (match (rio/try-result (lambda () -> StrList (sys-readdir full)))
+                    ((res/Ok ents) (unlink-entries-at! dfd full ents))
+                    ((res/Err _e) 0))
+                  (fd-unlinkat dfd "probe" 0)
+                  (fd-unlinkat dfd "probe.o" 0)
+                  (fd-unlinkat dfd "build.err" 0)
+                  (fd-unlinkat dfd "t" 512))
+                (fd-close dfd))
+              (fd-unlinkat bfd leaf 512))))
+        (fd-close bfd)))))
+
+(def- start-ondemand-helper-server ((repo-root str)) -> (res/Result (pair i64 (pair str str)) str) (!fs !fs-ro !exec !try)
+  (let* ((ffi-src (core/join-path-clean repo-root "bench/ml/fsm/bench_all_ffi.aln"))
+         (lib-dir (core/join-path-clean repo-root "lib"))
+         (fsm-dir (core/join-path-clean repo-root "bench/ml/fsm"))
+         (base (choose-tmp-base))
+         (bst (fd-fstatat -100 base 0))
+         (fst (fd-fstatat -100 ffi-src 0)))
+    (cond
+      ((not (and (vecp bst) (dir-p (at bst 3))))
+       (res/Err (cat "ERROR: cannot open temp base directory " base)))
+      ((not (and (vecp fst) (regular-p (at fst 3))))
+       (res/Err (cat "ERROR: cannot find FFI probe source: " ffi-src)))
+      (t
+       (match (resolve-tool "ALIEN" (list (core/join-path-clean repo-root "build/alien")) (list "alien"))
+         ((res/Err e) (res/Err (cat "ERROR: " e)))
+         ((res/Ok alien-bin)
+          (match (resolve-tool "CC" (list "/usr/bin/cc" "/bin/cc") (list "cc" "gcc" "clang"))
+            ((res/Err e) (res/Err (cat "ERROR: " e)))
+            ((res/Ok cc-bin)
+             (let ((setsid-bin (resolve-cands (list "/usr/bin/setsid" "/bin/setsid")))
+                   (env-bin (resolve-cands (list "/usr/bin/env" "/bin/env")))
+                   (sh-bin (resolve-cands (list "/bin/sh" "/usr/bin/sh"))))
+               (cond
+                 ((null setsid-bin) (res/Err "ERROR: could not find /usr/bin/setsid or /bin/setsid"))
+                 ((null env-bin) (res/Err "ERROR: could not find /usr/bin/env or /bin/env"))
+                 ((null sh-bin) (res/Err "ERROR: could not find /bin/sh or /usr/bin/sh"))
+                 (t
+                  (let* ((leaf (cat "alien_fsm_bench_" (rand-hex-12)))
+                         (dir (core/join-path-clean base leaf)))
+                    (match (rio/try-result
+                             (lambda () -> i64
+                               (proc-spawn (list setsid-bin "--" env-bin "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "IFS"
+                                                 sh-bin "-c" (ondemand-supervisor-script) "_"
+                                                 dir alien-bin cc-bin lib-dir fsm-dir ffi-src setsid-bin))))
+                      ((res/Err e)
+                       (cleanup-privdir! base leaf)
+                       (res/Err (cat "ERROR: failed to spawn on-demand build supervisor: " e)))
+                      ((res/Ok ph)
+                       (match (wait-helper-ready ph)
+                         ((res/Err e)
+                          (cleanup-privdir! base leaf)
+                          (res/Err e))
+                         ((res/Ok ok-ph)
+                          (res/Ok (cons ok-ph (cons base leaf)))))))))))))))))))
+
+(def- resolve-probe-spec () -> (res/Result (pair bool str) str) (!fs-ro !exec !try)
+  (let ((ev (sh/getenv "ALIEN_FSM_BENCH_PROBE_BIN")))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (if (effective-exec-p ev)
+        (res/Ok (cons nil ev))
+        (res/Err (cat "ERROR: ALIEN_FSM_BENCH_PROBE_BIN is not an executable regular file: " ev)))
+      (res/Ok (cons t "bench_all_ffi")))))
+
+(def- encode-argv-hex ((xs StrList) (cnt i64) (acc StrList)) -> (pair i64 str)
+  (if (null xs)
+    (cons cnt (string-join (reverse acc) " "))
+    (encode-argv-hex (cdr xs) (fx+ cnt 1) (cons (crypto/hex-encode (car xs)) acc))))
+
+;; Stream stdin payload to --exec-server in <= 32 KiB raw hex chunks with per-chunk `A` ACK (deadlock-free).
+(def- send-stdin-chunks ((ph i64) (data str) (off i64) (n i64)) -> (res/Result bool str) (!exec !try)
+  (if (fx>= off n)
+    (res/Ok t)
+    (let* ((rem (fx- n off))
+           (sz (if (fx< rem 32768) rem 32768))
+           (line (cat "I " (crypto/hex-encode (sub data off (fx+ off sz))) "\n")))
+      (match (rio/try-result (lambda () -> bool (proc-write ph line)))
+        ((res/Err e) (res/Err (cat "exec-server stdin write failed: " e)))
+        ((res/Ok ok)
+         (if (not ok)
+           (res/Err "exec-server stdin write failed (broken pipe)")
+           (match (rio/try-result (lambda () -> (? str) (proc-read-line ph)))
+             ((res/Err e) (res/Err (cat "exec-server stdin ACK read failed: " e)))
+             ((res/Ok ack)
+              (if (and (stringp ack) (equal (chomp-lf ack) "A"))
+                (send-stdin-chunks ph data (fx+ off sz) n)
+                (res/Err (cat "exec-server rejected stdin chunk: " (if (stringp ack) (chomp-lf ack) "EOF"))))))))))))
+
+(def- parse-done-line ((line str) (out-s str) (err-s str)) -> (res/Result (tuple i64 str str) str)
+  (let* ((n (len line))
+         (sp1 (bytes-find-byte line 5 32))
+         (sp2 (if (and (fx> sp1 5) (fx< sp1 n)) (bytes-find-byte line (fx+ sp1 1) 32) -1)))
+    (if (or (fx<= sp1 5) (fx>= sp1 n) (fx<= sp2 (fx+ sp1 1)) (fx>= sp2 n))
+      (res/Err (cat "malformed exec-server DONE header: " line))
+      (let ((rc (core/parse-i32-strict (sub line 5 sp1)))
+            (olen (core/parse-i32-strict (sub line (fx+ sp1 1) sp2)))
+            (elen (core/parse-i32-strict (sub line (fx+ sp2 1) n))))
+        (cond
+          ((or (null rc) (null olen) (null elen))
+           (res/Err (cat "malformed exec-server DONE counts: " line)))
+          ((or (not (fx= (len out-s) olen)) (not (fx= (len err-s) elen)))
+           (res/Err "truncated exec-server reply payload"))
+          (t (res/Ok (vec rc out-s err-s))))))))
+
+(def- read-server-reply ((ph i64) (timeout-ms i64)
+                         (out-acc StrList) (out-len i64)
+                         (err-acc StrList) (err-len i64)) -> (res/Result (tuple i64 str str) str) (!exec !try)
+  (match (rio/try-result (lambda () -> (? str) (proc-read-line ph)))
+    ((res/Err e) (res/Err (cat "exec-server read failed: " e)))
+    ((res/Ok raw)
+     (if (null raw)
+       (res/Err "exec-server exited unexpectedly before completing child capture")
+       (let ((line (chomp-lf raw)))
+         (cond
+           ((equal line "TIMEOUT")
+            (res/Err (cat "child timed out after " (str timeout-ms) " ms (override via ALIEN_FSM_BENCH_TIMEOUT_MS)")))
+           ((and (fx>= (len line) 8) (string-eq-at line 0 "OVERFLOW"))
+            (res/Err (cat "child output exceeded " (str (max-capture-bytes)) " byte limit")))
+           ((and (fx>= (len line) 4) (string-eq-at line 0 "ERR "))
+            (res/Err (cat "exec-server error: " (sub line 4 (len line)))))
+           ((and (fx>= (len line) 2) (string-eq-at line 0 "O "))
+            (match (crypto/hex-decode (sub line 2 (len line)))
+              ((res/Err e) (res/Err (cat "corrupt exec-server stdout hex: " e)))
+              ((res/Ok chunk)
+               (let ((nlen (fx+ out-len (len chunk))))
+                 (if (fx> nlen (max-capture-bytes))
+                   (res/Err (cat "child output exceeded " (str (max-capture-bytes)) " byte limit"))
+                   (read-server-reply ph timeout-ms (cons chunk out-acc) nlen err-acc err-len))))))
+           ((and (fx>= (len line) 2) (string-eq-at line 0 "E "))
+            (match (crypto/hex-decode (sub line 2 (len line)))
+              ((res/Err e) (res/Err (cat "corrupt exec-server stderr hex: " e)))
+              ((res/Ok chunk)
+               (let ((nlen (fx+ err-len (len chunk))))
+                 (if (fx> nlen (max-capture-bytes))
+                   (res/Err (cat "child output exceeded " (str (max-capture-bytes)) " byte limit"))
+                   (read-server-reply ph timeout-ms out-acc out-len (cons chunk err-acc) nlen))))))
+           ((and (fx>= (len line) 5) (string-eq-at line 0 "DONE "))
+            (parse-done-line line (string-join (reverse out-acc) "") (string-join (reverse err-acc) "")))
+           (t (res/Err (cat "unexpected exec-server reply: " line)))))))))
+
+;; Run one child command via persistent --exec-server with optional stdin payload.
+(def- run-child-bounded ((ph i64) (timeout-ms i64) (use-self bool) (cmd-argv StrList) (stdin-data str))
+    -> (res/Result (tuple i64 str str) str) (!exec !try)
+  (match (send-stdin-chunks ph stdin-data 0 (len stdin-data))
+    ((res/Err e) (res/Err e))
+    ((res/Ok _ok)
+     (let* ((enc (encode-argv-hex cmd-argv 0 nil))
+            (req (cat "RUN " (str timeout-ms) " " (if use-self "1" "0") " "
+                      (str (car enc)) " " (cdr enc) "\n")))
+       (match (rio/try-result (lambda () -> bool (proc-write ph req)))
+         ((res/Err e) (res/Err (cat "exec-server write failed: " e)))
+         ((res/Ok ok)
+          (if (not ok)
+            (res/Err "exec-server write failed (broken pipe)")
+            (read-server-reply ph timeout-ms nil 0 nil 0))))))))
+
+;; ---- Benchmark Suite Orchestration ----
+
+(def- read-env-banner () -> str (!fs-ro !try)
+  (let* ((cpus (match (rio/try-result (lambda () -> str (read-file "/proc/self/status")))
+                 ((res/Ok txt) (core/parse-proc-cpus-allowed txt))
+                 ((res/Err _e) nil)))
+         (lavg (match (rio/try-result (lambda () -> str (read-file "/proc/loadavg")))
+                 ((res/Ok txt) (core/parse-proc-loadavg txt))
+                 ((res/Err _e) nil))))
+    (core/format-env-banner cpus lavg)))
+
+(def- build-traces-map ((vocab-size i64) (wls (list core/Workload)) (acc (map str (list i64)))) -> (map str (list i64))
+  (if (null wls)
+    acc
+    (let* ((w (car wls))
+           (tr (core/greedy-tokenize-bpe-with-eos vocab-size (core/workload-sample w))))
+      (build-traces-map vocab-size (cdr wls) (put acc (core/workload-name w) tr)))))
+
+(def- run-rival-worker ((ph i64) (timeout-ms i64) (py-bin str) (cfg core/Config)
+                        (so-dl str) (vs i64) (wls (list core/Workload)))
+    -> (res/Result core/RivalVocabRun str) (!exec !try)
+  (let* ((vocab (core/build-bpe-vocab vs))
+         (traces (build-traces-map vs wls (map)))
+         (req-json (core/encode-rival-worker-req so-dl vocab (core/config-rounds cfg)
+                                                 (core/config-allow-ctypes-fallback cfg)
+                                                 (core/config-allow-missing-rivals cfg)
+                                                 wls traces))
+         (cmd (list py-bin "-B" (core/config-rival-worker cfg) "--worker")))
+    (match (run-child-bounded ph timeout-ms nil cmd req-json)
+      ((res/Err e) (res/Err (cat "ERROR: rival worker execution failed (V=" (str vs) "): " e)))
+      ((res/Ok cr)
+       (if (not (fx= (at cr 0) 0))
+         (res/Err (cat "ERROR: rival worker failed (V=" (str vs) ", rc=" (str (at cr 0)) "): " (at cr 2)))
+         (match (core/parse-rival-worker-json (at cr 1) wls)
+           ((res/Err e) (res/Err (cat "ERROR: invalid rival worker JSON (V=" (str vs) "): " e)))
+           ((res/Ok rv)
+            (match (core/validate-rival-run rv vs wls
+                                            (core/config-allow-ctypes-fallback cfg)
+                                            (core/config-allow-missing-rivals cfg))
+              ((res/Err e) (res/Err (cat "ERROR: " e " (V=" (str vs) ")")))
+              ((res/Ok _ok) (res/Ok rv))))))))))
+
+(def- emit-and-collect-rows ((st Stdio) (vs i64) (wls (list core/Workload))
+                             (nmap (map str core/NativeWorkloadRes)) (rmap (map str core/RivalWorkloadRes))
+                             (py-backend str) (acc (map str core/ResultRow)))
+    -> (res/Result (map str core/ResultRow) str) (!io !fs !fs-ro !try)
+  (if (null wls)
+    (res/Ok acc)
+    (let* ((wn (core/workload-name (car wls)))
+           (row (core/build-result-row vs (get nmap wn) (get rmap wn) py-backend)))
+      (if (emit-out st (core/format-workload-summary row))
+        (emit-and-collect-rows st vs (cdr wls) nmap rmap py-backend (put acc wn row))
+        (res/Err "ERROR: cannot write to standard output")))))
+
+(def- run-vocab-sizes ((st Stdio) (ph i64) (use-self bool) (probe-bin str) (timeout-ms i64)
+                       (cfg core/Config) (so-dl str) (py-bin str) (wls (list core/Workload))
+                       (remaining (list i64)) (all-res (map i64 (map str core/ResultRow))))
+    -> (res/Result (map i64 (map str core/ResultRow)) str) (!io !fs !fs-ro !exec !try)
+  (if (null remaining)
+    (res/Ok all-res)
+    (let ((vs (car remaining)))
+      (if (not (emit-out st (core/format-vocab-header vs)))
+        (res/Err "ERROR: cannot write to standard output")
+        (let ((ncmd (list probe-bin "--native-bench" so-dl (str vs) (str (core/config-rounds cfg)))))
+          (match (run-child-bounded ph timeout-ms use-self ncmd "")
+            ((res/Err e) (res/Err (cat "ERROR: native FFI probe failed (V=" (str vs) "): " e)))
+            ((res/Ok cr)
+             (if (not (fx= (at cr 0) 0))
+               (res/Err (cat "ERROR: native FFI probe failed (V=" (str vs) ", rc=" (str (at cr 0)) "): " (at cr 2)))
+               (match (core/parse-native-vocab-json (at cr 1) vs)
+                 ((res/Err e) (res/Err (cat "ERROR: invalid native probe output (V=" (str vs) "): " e)))
+                 ((res/Ok nrun)
+                  (let ((rv-r (if (core/config-skip-python-rivals cfg)
+                                (res/Ok (core/skipped-rival-run wls))
+                                (run-rival-worker ph timeout-ms py-bin cfg so-dl vs wls))))
+                    (match rv-r
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok rrun)
+                       (if (not (emit-out st (core/format-vocab-init-line
+                                               (core/nativevocabrun-vocab-init-ms nrun)
+                                               (core/rivalvocabrun-init-xg rrun)
+                                               (core/rivalvocabrun-init-llg rrun)
+                                               (core/rivalvocabrun-init-oc rrun))))
+                         (res/Err "ERROR: cannot write to standard output")
+                         (match (emit-and-collect-rows st vs wls
+                                                       (core/nativevocabrun-workloads nrun)
+                                                       (core/rivalvocabrun-workloads rrun)
+                                                       (core/rivalvocabrun-py-backend rrun)
+                                                       (map))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok rows-map)
+                            (run-vocab-sizes st ph use-self probe-bin timeout-ms cfg so-dl py-bin wls
+                                             (cdr remaining) (put all-res vs rows-map))))))))))))))))))
+
+(def- run-with-server ((st Stdio) (ph i64) (timeout-ms i64) (cfg core/Config) (py-bin str))
+    -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  (match (resolve-probe-spec)
+    ((res/Err e) (res/Err e))
+    ((res/Ok spec)
+     (let* ((use-self (car spec))
+            (probe-bin (cdr spec))
+            (so-raw (core/config-so cfg))
+            (so-dl (if (fx< (bytes-find-byte so-raw 0 47) 0) (cat "./" so-raw) so-raw))
+            (wls (core/make-workloads)))
+       (if (not (emit-out st (read-env-banner)))
+         (res/Err "ERROR: cannot write to standard output")
+         (match (run-vocab-sizes st ph use-self probe-bin timeout-ms cfg so-dl py-bin wls
+                                 (core/config-vocab-sizes cfg) (map))
+           ((res/Err e) (res/Err e))
+           ((res/Ok all-res)
+            (let ((out-json (core/render-results-json (core/config-vocab-sizes cfg) wls all-res)))
+              (match (publish-atomic (core/config-out cfg) out-json)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _ok)
+                 (if (emit-out st (cat "\nSaved " (core/config-out cfg) "\n"))
+                   (res/Ok t)
+                   (res/Err "ERROR: cannot write to standard output"))))))))))))
+
+(def- execute-config ((st Stdio) (cfg core/Config) (repo-root str)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  ;; Preflight --out directory (including 0555 unwritable check) and all inputs BEFORE spawning any work!
+  (match (preflight-out (core/config-out cfg))
+    ((res/Err e) (res/Err e))
+    ((res/Ok _ok)
+     (match (resolve-timeout-ms)
+       ((res/Err e) (res/Err e))
+       ((res/Ok timeout-ms)
+        (match (verify-regular-input "--so" (core/config-so cfg))
+          ((res/Err e) (res/Err e))
+          ((res/Ok _ok2)
+           (let ((py-r (if (core/config-skip-python-rivals cfg)
+                         (res/Ok "")
+                         (match (verify-regular-input "--rival-worker" (core/config-rival-worker cfg))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok _ok3) (resolve-python (core/config-python cfg)))))))
+             (match py-r
+               ((res/Err e) (res/Err e))
+               ((res/Ok py-bin)
+                (let* ((ev (sh/getenv "ALIEN_FSM_BENCH_HELPER_BIN"))
+                       (srv-r (if (and (stringp ev) (fx> (len ev) 0))
+                                (if (effective-exec-p ev)
+                                  (match (start-helper-server ev)
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok ph) (res/Ok (cons ph nil))))
+                                  (res/Err (cat "ERROR: ALIEN_FSM_BENCH_HELPER_BIN is not an executable regular file: " ev)))
+                                (match (start-ondemand-helper-server repo-root)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok pp) (res/Ok (cons (car pp) (cdr pp))))))))
+                  (match srv-r
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok srv)
+                     (let ((ph (car srv))
+                           (priv-dir (cdr srv)))
+                       (unwind-protect
+                         (run-with-server st ph timeout-ms cfg py-bin)
+                         (progn
+                           (stop-helper-server ph)
+                           (if (not (null priv-dir))
+                             (cleanup-privdir! (car priv-dir) (cdr priv-dir)))))))))))))))))))
+
+;; ---- Main Entrypoint ----
+
+(def- default-env-or ((key str) (dflt str)) -> str !exec
+  (let ((v (sh/getenv key)))
+    (if (and (stringp v) (fx> (len v) 0)) v dflt)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((st-opt (init-stdio)))
+    (if (null st-opt)
+      1
+      (let* ((st st-opt)
+             (repo-root (resolve-repo-root))
+             (fsm-dir (core/join-path-clean repo-root "bench/ml/fsm"))
+             (dflt-so (default-env-or "ALIEN_FSM_BENCH_SO" (core/join-path-clean fsm-dir "build/libcpp_ref_bench.so")))
+             (dflt-out (core/join-path-clean fsm-dir "results.json"))
+             (dflt-worker (core/join-path-clean fsm-dir "bench_all.py")))
+        (match (core/parse-args (cdr (sys-argv)) dflt-so dflt-out dflt-worker)
+          ((core/CliHelp)
+           (if (emit-out st (cat (core/help-text) "\n")) 0 1))
+          ((core/CliBad msg)
+           (emit-err st (cat (core/usage-text) "\nbench_all.aln: error: " msg))
+           2)
+          ((core/CliRun cfg)
+           (match (execute-config st cfg repo-root)
+             ((res/Ok _ok) 0)
+             ((res/Err e)
+              (emit-err st e)
+              1))))))))

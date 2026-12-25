@@ -1,0 +1,992 @@
+;;; bench/ml/fsm/bench_all_ffi.aln -- Pure-Alien C-ABI FFI benchmark probe and persistent pipe-backed
+;;; bounded child execution helper for bench/ml/fsm/bench_all.aln.
+;;;
+;;; Compiled via:
+;;;   build/alien --strict-types --caps ffi,io -O2 --verify-ir --lib-dir lib --lib-dir bench/ml/fsm \
+;;;     --file bench/ml/fsm/bench_all_ffi.aln --out-obj probe.o
+;;;   cc -O2 probe.o -ldl -lpthread -lm -o probe
+;;;
+;;; Modes:
+;;;   1. --exec-server [--cleanup-self]
+;;;      Persistent pipe-backed worker spawned once by bench_all.aln. Relocates self-fd and signalfd above
+;;;      fd 0..2 via F_DUPFD_CLOEXEC, unlinks on-demand alien_fsm_bench_* dir before READY when --cleanup-self
+;;;      is set, supports chunked non-blocking stdin (`I <hex>\n` -> `A\n`) plus bounded 16 MiB pipe()+poll()
+;;;      stdout/stderr capture (`RUN <timeout_ms> <use_self> <argc> <hex_argv...>\n`), subreaper-safe
+;;;      PR_SET_PDEATHSIG(SIGKILL) + POLLERR|POLLNVAL checks, and unconditional pgrp SIGKILL teardown.
+;;;   2. --native-bench <so_path> <vocab_size> <n_rounds>
+;;;      Strictly re-validates all arguments before dlopen() (including even n_rounds in [2,100000]),
+;;;      resolves all 10 libcpp_ref_bench.so C-ABI entrypoints, initializes 64-byte aligned arenas,
+;;;      runs interleaved ABBA (Alien, C++, C++, Alien) with 0x5A struct poisoning, rejects retained 0x5A
+;;;      poison across all fields including checksum, checks 64-bit checksum equality across each pair,
+;;;      and prints one JSON object with exact binary64 bit fields to stdout.
+
+(import bench_all_core :as core)
+
+;; ---- Libc / POSIX / Dynamic Linker FFI Declarations ----
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-realloc "realloc" ((p c-ptr) (sz u64)) -> c-ptr)
+(extern-c c-posix-memalign "posix_memalign" ((memptr c-ptr) (align u64) (sz u64)) -> i32)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+(extern-c c-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+(extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+(extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (timeout i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-setsid "setsid" () -> i32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-getppid "getppid" () -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-dup2 "dup2" ((oldfd i32) (newfd i32)) -> i32)
+(extern-c c-close1 "close" ((fd i32)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-execv-ptr "execv" ((path c-ptr) (argv c-ptr)) -> i32)
+(extern-c c-fexecve "fexecve" ((fd i32) (argv c-ptr) (envp c-ptr)) -> i32)
+(extern-c c-sigemptyset "sigemptyset" ((set c-ptr)) -> i32)
+(extern-c c-sigaddset "sigaddset" ((set c-ptr) (sig i32)) -> i32)
+(extern-c c-sigprocmask "sigprocmask" ((how i32) (set c-ptr) (oldset c-ptr)) -> i32)
+(extern-c c-signalfd "signalfd" ((fd i32) (mask c-ptr) (flags i32)) -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+
+;; ---- Low-level Helpers ----
+
+(def- max-cap-bytes () -> i64 16777216)
+
+(def- fail! ((msg str)) -> i64 !io
+  (print-err msg)
+  1)
+
+(def- alloc! ((n i64) (sz i64)) -> int !ffi
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (error "calloc failed") p)))
+
+;; Allocate a zero-initialized 64-byte aligned native buffer via posix_memalign.
+(def- alloc-aligned64! ((nbytes i64)) -> int !ffi
+  (let* ((want (if (fx< nbytes 64) 64 nbytes))
+         (slot (alloc! 1 8))
+         (rc (c-posix-memalign slot 64 want))
+         (ptr (if (fx= rc 0) (ffi-read-ptr slot 0) 0)))
+    (c-free slot)
+    (if (or (not (fx= rc 0)) (= ptr 0))
+      (error (cat "posix_memalign(64, " (str want) ") failed"))
+      (progn
+        (if (not (= (mod ptr 64) 0)) (error "posix_memalign returned unaligned pointer"))
+        (c-memset ptr 0 want)
+        ptr))))
+
+;; Copy Alien byte string into newly allocated native buffer (at least 1 byte).
+(def- copy-str-buf! ((s str)) -> int !ffi
+  (let* ((n (len s))
+         (p (alloc! (if (fx> n 0) n 1) 1)))
+    (if (fx> n 0) (ffi-write-bytes p n s))
+    p))
+
+(def- cur-errno () -> i64 !ffi
+  (ffi-read-i32 (c-errno-loc) 0))
+
+;; Monotonic clock in nanoseconds (Linux CLOCK_MONOTONIC = 1).
+(def- mono-ns ((ts int)) -> i64 !ffi
+  (if (not (fx= (c-clock 1 ts) 0))
+    (error "clock_gettime(CLOCK_MONOTONIC) failed")
+    (fx+ (fx* (ffi-read-i64-fx ts 0) 1000000000) (ffi-read-i64-fx ts 8))))
+
+(def- sleep-ms ((ts int) (ms i64)) -> i64 !ffi
+  (ffi-write-i64 ts 0 (fx/ ms 1000))
+  (ffi-write-i64 ts 8 (fx* (mod ms 1000) 1000000))
+  (c-nanosleep ts 0))
+
+;; Pin closed fd 0 or fd 2 to /dev/null so internal pipes/fds never alias stdio; verify fd 1 is open.
+(def- pin-closed-stdio! ((exit-code-on-fd1 i64)) -> i64 !ffi
+  (if (fx< (c-fcntl 1 1 0) 0) (c-exit exit-code-on-fd1))
+  (if (fx< (c-fcntl 0 1 0) 0)
+    (let ((fd0 (c-open "/dev/null" 0 0)))
+      (if (fx< fd0 0) (c-exit 126))
+      (if (not (fx= fd0 0)) (progn (c-dup2 fd0 0) (c-close1 fd0)))))
+  (if (fx< (c-fcntl 2 1 0) 0)
+    (let ((fd2 (c-open "/dev/null" 1 0)))
+      (if (fx< fd2 0) (c-exit 126))
+      (if (not (fx= fd2 2)) (progn (c-dup2 fd2 2) (c-close1 fd2)))))
+  0)
+
+;; Relocate fd above 0..2 via F_DUPFD_CLOEXEC (1030).
+(def- move-fd-above-2! ((fd i64)) -> i64 !ffi
+  (if (or (fx< fd 0) (fx> fd 2))
+    fd
+    (let ((nfd (c-fcntl fd 1030 3)))
+      (c-close1 fd)
+      nfd)))
+
+(def- set-cloexec! ((fd i64)) -> bool !ffi
+  (fx>= (c-fcntl fd 2 1) 0))
+
+(def- set-nonblock! ((fd i64)) -> bool !ffi
+  (let ((fl (c-fcntl fd 3 0)))
+    (and (fx>= fl 0) (fx>= (c-fcntl fd 4 (fxor fl 2048)) 0))))
+
+;; Write rem bytes from ptr to fd, retrying on EINTR and short writes.
+(def- write-ptr-all ((fd i64) (ptr int) (rem i64)) -> bool !ffi
+  (if (fx<= rem 0)
+    t
+    (let ((w (c-write fd ptr rem)))
+      (cond
+        ((fx> w 0) (write-ptr-all fd (ffi-ptr-add ptr w) (fx- rem w)))
+        ((and (fx< w 0) (fx= (cur-errno) 4)) (write-ptr-all fd ptr rem))
+        (t nil)))))
+
+(def- write-str-fd1 ((s str)) -> bool !ffi
+  (let ((n (len s)))
+    (if (fx<= n 0)
+      t
+      (let ((p (alloc! n 1)))
+        (ffi-write-bytes p n s)
+        (let ((ok (write-ptr-all 1 p n)))
+          (c-free p)
+          ok)))))
+
+(def- free-ptrs ((ps (list int))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-ptrs (cdr ps)))))
+
+(def- wait-status-rc ((w i64)) -> i64
+  (let ((sig (fxand w 127)))
+    (if (fx= sig 0) (fxand (fxshr w 8) 255) (fx+ 128 sig))))
+
+(def- waitpid-blocking ((pid i64) (st-buf int)) -> i64 !ffi
+  (let ((wp (c-waitpid pid st-buf 0)))
+    (if (and (fx< wp 0) (fx= (cur-errno) 4)) (waitpid-blocking pid st-buf) wp)))
+
+(def- wait-grace ((pid i64) (st-buf int) (ts int) (iters i64)) -> bool !ffi
+  (let ((wp (c-waitpid pid st-buf 1)))
+    (cond
+      ((fx> wp 0) t)
+      ((fx<= iters 0) nil)
+      (t (sleep-ms ts 10) (wait-grace pid st-buf ts (fx- iters 1))))))
+
+;; ---- Bounded In-Memory Capture Buffer (24 B header: ptr@0, len@8, cap@16) ----
+
+(def- capbuf-new! () -> int !ffi
+  (let ((cb (alloc! 3 8))
+        (buf (alloc! 4096 1)))
+    (ffi-write-ptr cb 0 buf)
+    (ffi-write-i64 cb 8 0)
+    (ffi-write-i64 cb 16 4096)
+    cb))
+
+(def- capbuf-free! ((cb int)) -> i64 !ffi
+  (let ((buf (ffi-read-ptr cb 0)))
+    (if (not (= buf 0)) (c-free buf))
+    (c-free cb)
+    0))
+
+(def- capbuf-ensure! ((cb int) (need i64)) -> i64 !ffi
+  (let ((cap (ffi-read-i64-fx cb 16)))
+    (if (fx<= need cap)
+      0
+      (let* ((d (fx* cap 2))
+             (c1 (if (fx< d need) need d))
+             (ncap (if (fx> c1 (max-cap-bytes)) (max-cap-bytes) c1))
+             (np (c-realloc (ffi-read-ptr cb 0) ncap)))
+        (if (= np 0) (error "exec-server: realloc failed"))
+        (ffi-write-ptr cb 0 np)
+        (ffi-write-i64 cb 16 ncap)
+        0))))
+
+;; Non-blocking drain of fd into cb using 16 KiB rbuf: 0=open, 1=EOF, -2=overflow.
+(def- drain-pipe-nb! ((fd i64) (cb int) (rbuf int)) -> i64 !ffi
+  (let* ((cur-len (ffi-read-i64-fx cb 8))
+         (rem (fx- (max-cap-bytes) cur-len))
+         (want (if (fx< rem 16383) (fx+ rem 1) 16384))
+         (n (c-read fd rbuf want)))
+    (cond
+      ((fx> n 0)
+       (if (fx> (fx+ cur-len n) (max-cap-bytes))
+         -2
+         (progn
+           (capbuf-ensure! cb (fx+ cur-len n))
+           (c-memcpy (ffi-ptr-add (ffi-read-ptr cb 0) cur-len) rbuf n)
+           (ffi-write-i64 cb 8 (fx+ cur-len n))
+           (drain-pipe-nb! fd cb rbuf))))
+      ((fx= n 0) 1)
+      (t
+       (let ((e (cur-errno)))
+         (cond ((fx= e 4) (drain-pipe-nb! fd cb rbuf)) ((fx= e 11) 0) (t 1)))))))
+
+;; Non-blocking write of pending stdin bytes from in-cb into fds-st@8 (offset at fds-st@16).
+(def- feed-stdin-nb! ((fds-st int) (in-cb int)) -> i64 !ffi
+  (let ((ifd (ffi-read-i32 fds-st 8)))
+    (if (fx< ifd 0)
+      0
+      (let* ((tot (ffi-read-i64-fx in-cb 8))
+             (off (ffi-read-i64-fx fds-st 16))
+             (rem (fx- tot off)))
+        (if (fx<= rem 0)
+          (progn (c-close1 ifd) (ffi-write-i32 fds-st 8 -1) 0)
+          (let* ((chunk (if (fx> rem 16384) 16384 rem))
+                 (w (c-write ifd (ffi-ptr-add (ffi-read-ptr in-cb 0) off) chunk)))
+            (cond
+              ((fx> w 0)
+               (let ((noff (fx+ off w)))
+                 (ffi-write-i64 fds-st 16 noff)
+                 (if (fx>= noff tot)
+                   (progn (c-close1 ifd) (ffi-write-i32 fds-st 8 -1) 0)
+                   (feed-stdin-nb! fds-st in-cb))))
+              ((and (fx< w 0) (fx= (cur-errno) 4)) (feed-stdin-nb! fds-st in-cb))
+              ((and (fx< w 0) (fx= (cur-errno) 11)) 0)
+              (t (c-close1 ifd) (ffi-write-i32 fds-st 8 -1) 0))))))))
+
+;; Drain stdout (fds-st@0) and stderr (fds-st@4) non-blockingly: 0=ok, 2=stdout-ovf, 3=stderr-ovf.
+(def- drain-both-nb! ((fds-st int) (out-cb int) (err-cb int) (rbuf int)) -> i64 !ffi
+  (let* ((ofd (ffi-read-i32 fds-st 0))
+         (r1 (if (fx>= ofd 0) (drain-pipe-nb! ofd out-cb rbuf) 0)))
+    (if (fx= r1 1) (progn (c-close1 ofd) (ffi-write-i32 fds-st 0 -1)))
+    (if (fx= r1 -2)
+      2
+      (let* ((efd (ffi-read-i32 fds-st 4))
+             (r2 (if (fx>= efd 0) (drain-pipe-nb! efd err-cb rbuf) 0)))
+        (if (fx= r2 1) (progn (c-close1 efd) (ffi-write-i32 fds-st 4 -1)))
+        (if (fx= r2 -2) 3 0)))))
+
+;; Poll stdout fd 1 with timeout 0: true iff POLLERR (8) or POLLNVAL (32) is set.
+(def- stdout-pipe-dead-p ((pfd int)) -> bool !ffi
+  (ffi-write-i32 pfd 0 1)
+  (ffi-write-u16 pfd 4 0)
+  (ffi-write-u16 pfd 6 0)
+  (let ((prc (c-poll pfd 1 0)))
+    (and (fx> prc 0) (not (fx= (fxand (ffi-read-u16 pfd 6) 40) 0)))))
+
+(def- read-signalfd-sig ((sfd i64) (siginfo int)) -> i64 !ffi
+  (if (fx< sfd 0)
+    0
+    (let ((n (c-read sfd siginfo 128)))
+      (if (fx>= n 4)
+        (let ((s (ffi-read-i32 siginfo 0))) (if (fx> s 0) s 15))
+        0))))
+
+(def- cancel-check ((sfd i64) (cpfd int) (siginfo int)) -> i64 !ffi
+  (let ((sig (read-signalfd-sig sfd siginfo)))
+    (cond ((fx> sig 0) sig) ((stdout-pipe-dead-p cpfd) 15) (t 0))))
+
+(def- put-pfd! ((pfds int) (idx i64) (fd i64) (events i64)) -> i64 !ffi
+  (let ((off (fx* idx 8)))
+    (ffi-write-i32 pfds off fd)
+    (ffi-write-u16 pfds (fx+ off 4) events)
+    (ffi-write-u16 pfds (fx+ off 6) 0)
+    (fx+ idx 1)))
+
+;; Block SIGINT (2), SIGTERM (15), and SIGPIPE (13); open signalfd on SIGINT|SIGTERM above fd 2.
+(def- arm-cancel-signalfd! ((blkset int) (sfdset int) (oldset int)) -> i64 !ffi
+  (c-sigemptyset blkset)
+  (c-sigaddset blkset 2)
+  (c-sigaddset blkset 15)
+  (c-sigaddset blkset 13)
+  (c-sigemptyset sfdset)
+  (c-sigaddset sfdset 2)
+  (c-sigaddset sfdset 15)
+  (if (not (fx= (c-sigprocmask 0 blkset oldset) 0))
+    -1
+    (let ((sfd (move-fd-above-2! (c-signalfd -1 sfdset 526336))))
+      (if (fx>= sfd 0) (c-prctl 1 15 0 0 0))
+      sfd)))
+
+(def- close-if-open! ((fds-st int) (off i64)) -> i64 !ffi
+  (let ((fd (ffi-read-i32 fds-st off)))
+    (if (fx>= fd 0) (progn (c-close1 fd) (ffi-write-i32 fds-st off -1)))
+    0))
+
+;; Unconditional process-group SIGKILL teardown (SIGTERM -> grace -> SIGKILL -pid with ESRCH fallback).
+(def- teardown-abort! ((pid i64) (st-buf int) (ts int)) -> i64 !ffi
+  (if (fx< (c-kill (fx- 0 pid) 15) 0) (c-kill pid 15))
+  (let* ((reaped (wait-grace pid st-buf ts 20))
+         (krc (c-kill (fx- 0 pid) 9)))
+    (if (not reaped)
+      (progn
+        (if (fx< krc 0) (c-kill pid 9))
+        (waitpid-blocking pid st-buf)
+        (c-kill (fx- 0 pid) 9)))
+    0))
+
+(def- teardown-cancel! ((pid i64) (st-buf int)) -> i64 !ffi
+  (if (fx< (c-kill (fx- 0 pid) 9) 0) (c-kill pid 9))
+  (waitpid-blocking pid st-buf)
+  (c-kill (fx- 0 pid) 9)
+  0)
+
+;; Poll stdin-write, stdout/stderr-read, signalfd, and fd 1 until child exits, times out, overflows, or cancels.
+(def- poll-and-wait ((pid i64) (st-buf int) (ts int) (deadline-ns i64)
+                     (fds-st int) (in-cb int) (out-cb int) (err-cb int) (rbuf int) (pfds int)
+                     (sfd i64) (cpfd int) (siginfo int)) -> (pair i64 i64) !ffi
+  (let ((csig (cancel-check sfd cpfd siginfo)))
+    (if (fx> csig 0)
+      (cons 4 csig)
+      (progn
+        (feed-stdin-nb! fds-st in-cb)
+        (let ((dr (drain-both-nb! fds-st out-cb err-cb rbuf)))
+          (if (not (fx= dr 0))
+            (cons dr 0)
+            (let ((wp (c-waitpid pid st-buf 1)))
+              (cond
+                ((fx> wp 0)
+                 (let ((rc (wait-status-rc (ffi-read-i32 st-buf 0)))
+                       (dr2 (drain-both-nb! fds-st out-cb err-cb rbuf)))
+                   (if (not (fx= dr2 0)) (cons dr2 0) (cons 0 rc))))
+                ((and (fx< wp 0) (not (fx= (cur-errno) 4)))
+                 (cons 0 127))
+                (t
+                 (let ((now (mono-ns ts)))
+                   (if (fx>= now deadline-ns)
+                     (cons 1 0)
+                     (let* ((rem-ms (fx/ (fx- deadline-ns now) 1000000))
+                            (wait-ms (cond ((fx<= rem-ms 0) 1) ((fx> rem-ms 10) 10) (t rem-ms)))
+                            (ofd (ffi-read-i32 fds-st 0))
+                            (efd (ffi-read-i32 fds-st 4))
+                            (ifd (ffi-read-i32 fds-st 8))
+                            (n0 (put-pfd! pfds 0 1 0))
+                            (n1 (if (fx>= sfd 0) (put-pfd! pfds n0 sfd 1) n0))
+                            (n2 (if (fx>= ofd 0) (put-pfd! pfds n1 ofd 1) n1))
+                            (n3 (if (fx>= efd 0) (put-pfd! pfds n2 efd 1) n2))
+                            (n4 (if (fx>= ifd 0) (put-pfd! pfds n3 ifd 4) n3)))
+                       (c-poll pfds n4 wait-ms)
+                       (poll-and-wait pid st-buf ts deadline-ns fds-st in-cb out-cb err-cb rbuf pfds
+                                      sfd cpfd siginfo)))))))))))))
+
+;; Setup child stdio & PDEATHSIG then exec via fexecve(self-fd) or execv.
+(def- child-exec-setup! ((in-r i64) (in-w i64) (out-r i64) (out-w i64) (err-r i64) (err-w i64)
+                         (sfd i64) (old-mask int) (helper-pid i64) (cpfd int)
+                         (use-self bool) (self-fd i64) (arr int) (envp int)) -> (pair i64 i64) !ffi
+  (c-setsid)
+  (if (fx>= in-w 0) (c-close1 in-w))
+  (c-close1 out-r)
+  (c-close1 err-r)
+  (if (fx>= sfd 0) (c-close1 sfd))
+  (let ((fd0 (if (fx>= in-r 0) in-r (c-open "/dev/null" 0 0))))
+    (if (fx< fd0 0) (c-exit 126))
+    (if (fx< (c-dup2 fd0 0) 0) (c-exit 126))
+    (if (fx< (c-dup2 out-w 1) 0) (c-exit 126))
+    (if (fx< (c-dup2 err-w 2) 0) (c-exit 126))
+    (c-fcntl 0 2 0)
+    (c-fcntl 1 2 0)
+    (c-fcntl 2 2 0)
+    (if (fx> fd0 2) (c-close1 fd0))
+    (if (fx> out-w 2) (c-close1 out-w))
+    (if (fx> err-w 2) (c-close1 err-w))
+    (if (not (= old-mask 0)) (c-sigprocmask 2 old-mask 0))
+    (c-prctl 1 9 0 0 0)
+    (if (or (stdout-pipe-dead-p cpfd) (not (fx= (c-getppid) helper-pid))) (c-exit 126))
+    (if (and use-self (fx>= self-fd 0) (not (= envp 0)))
+      (c-fexecve self-fd arr envp)
+      (c-execv-ptr (ffi-read-ptr arr 0) arr))
+    (c-exit 127)
+    (cons -1 127)))
+
+;; Open one pipe with both ends relocated above fd 2 and FD_CLOEXEC set; returns #(r w) or #(-1 -1).
+(def- make-safe-pipe! ((nb-read bool) (nb-write bool)) -> (tuple i64 i64) !ffi
+  (let ((p (alloc! 2 4)))
+    (if (not (fx= (c-pipe p) 0))
+      (progn (c-free p) (vec -1 -1))
+      (let* ((r0 (ffi-read-i32 p 0))
+             (w0 (ffi-read-i32 p 4))
+             (r (move-fd-above-2! r0))
+             (w (move-fd-above-2! w0)))
+        (c-free p)
+        (if (or (fx< r 0) (fx< w 0)
+                (not (set-cloexec! r)) (not (set-cloexec! w))
+                (and nb-read (not (set-nonblock! r)))
+                (and nb-write (not (set-nonblock! w))))
+          (progn (if (fx>= r 0) (c-close1 r)) (if (fx>= w 0) (c-close1 w)) (vec -1 -1))
+          (vec r w))))))
+
+;; Fork and run child with optional non-blocking stdin (in-cb) and bounded 16 MiB stdout/stderr capture.
+(def- exec-capture-core ((timeout-ms i64) (arr int) (use-self bool) (self-fd i64) (envp int)
+                         (sfd i64) (old-mask int)
+                         (in-cb int) (out-cb int) (err-cb int)) -> (pair i64 i64) !ffi
+  (let* ((st-buf (alloc! 1 8))
+         (ts (alloc! 2 8))
+         (cpfd (alloc! 1 8))
+         (siginfo (alloc! 1 128))
+         (pre-sig (cancel-check sfd cpfd siginfo)))
+    (if (fx> pre-sig 0)
+      (progn (c-free siginfo) (c-free cpfd) (c-free ts) (c-free st-buf) (cons 4 pre-sig))
+      (let* ((need-in (fx> (ffi-read-i64-fx in-cb 8) 0))
+             (po (make-safe-pipe! t nil))
+             (pe (if (fx>= (at po 0) 0) (make-safe-pipe! t nil) (vec -1 -1)))
+             (pi (if (and (fx>= (at pe 0) 0) need-in) (make-safe-pipe! nil t) (vec -1 -1))))
+        (if (or (fx< (at po 0) 0) (fx< (at pe 0) 0) (and need-in (fx< (at pi 0) 0)))
+          (progn
+            (if (fx>= (at po 0) 0) (progn (c-close1 (at po 0)) (c-close1 (at po 1))))
+            (if (fx>= (at pe 0) 0) (progn (c-close1 (at pe 0)) (c-close1 (at pe 1))))
+            (if (fx>= (at pi 0) 0) (progn (c-close1 (at pi 0)) (c-close1 (at pi 1))))
+            (c-free siginfo) (c-free cpfd) (c-free ts) (c-free st-buf)
+            (cons -1 0))
+          (let* ((helper-pid (c-getpid))
+                 (pid (c-fork)))
+            (cond
+              ((fx< pid 0)
+               (c-close1 (at po 0)) (c-close1 (at po 1))
+               (c-close1 (at pe 0)) (c-close1 (at pe 1))
+               (if (fx>= (at pi 0) 0) (progn (c-close1 (at pi 0)) (c-close1 (at pi 1))))
+               (c-free siginfo) (c-free cpfd) (c-free ts) (c-free st-buf)
+               (cons -1 0))
+              ((fx= pid 0)
+               (child-exec-setup! (at pi 0) (at pi 1) (at po 0) (at po 1) (at pe 0) (at pe 1)
+                                  sfd old-mask helper-pid cpfd use-self self-fd arr envp))
+              (t
+               (c-close1 (at po 1))
+               (c-close1 (at pe 1))
+               (if (fx>= (at pi 0) 0) (c-close1 (at pi 0)))
+               (let* ((fds-st (alloc! 3 8))
+                      (rbuf (alloc! 16384 1))
+                      (pfds (alloc! 6 8))
+                      (deadline-ns (fx+ (mono-ns ts) (fx* timeout-ms 1000000))))
+                 (ffi-write-i32 fds-st 0 (at po 0))
+                 (ffi-write-i32 fds-st 4 (at pe 0))
+                 (ffi-write-i32 fds-st 8 (at pi 1))
+                 (ffi-write-i64 fds-st 16 0)
+                 (let* ((res (poll-and-wait pid st-buf ts deadline-ns fds-st in-cb out-cb err-cb rbuf pfds
+                                            sfd cpfd siginfo))
+                        (kind0 (car res))
+                        (rc (cdr res))
+                        (kind (cond
+                                ((fx= kind0 0)
+                                 (if (fx= (c-kill (fx- 0 pid) 0) 0)
+                                   (progn (c-kill (fx- 0 pid) 15) (sleep-ms ts 5) (c-kill (fx- 0 pid) 9)))
+                                 (let ((dr3 (drain-both-nb! fds-st out-cb err-cb rbuf)))
+                                   (if (not (fx= dr3 0)) dr3 0)))
+                                ((fx= kind0 4) (teardown-cancel! pid st-buf) 4)
+                                (t (teardown-abort! pid st-buf ts) kind0))))
+                   (close-if-open! fds-st 0)
+                   (close-if-open! fds-st 4)
+                   (close-if-open! fds-st 8)
+                   (c-free rbuf) (c-free pfds) (c-free fds-st)
+                   (c-free siginfo) (c-free cpfd) (c-free ts) (c-free st-buf)
+                   (cons kind rc)))))))))))
+
+;; ---- Persistent --exec-server Protocol ----
+
+(def- hex-digit ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+(def- hex-nibble ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+(def- hex-encode-into! ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((b (ffi-read-u8 src i)))
+      (ffi-write-u8 dst (fx* i 2) (hex-digit (fxand (fxshr b 4) 15)))
+      (ffi-write-u8 dst (fx+ (fx* i 2) 1) (hex-digit (fxand b 15)))
+      (hex-encode-into! src dst (fx+ i 1) n))))
+
+(def- write-hex-chunks-go! ((pfx i64) (ptr int) (off i64) (total i64) (cbuf int)) -> bool !ffi
+  (if (fx>= off total)
+    t
+    (let* ((rem (fx- total off))
+           (n (if (fx< rem 65536) rem 65536)))
+      (ffi-write-u8 cbuf 0 pfx)
+      (ffi-write-u8 cbuf 1 32)
+      (hex-encode-into! (ffi-ptr-add ptr off) (ffi-ptr-add cbuf 2) 0 n)
+      (ffi-write-u8 cbuf (fx+ 2 (fx* n 2)) 10)
+      (if (write-ptr-all 1 cbuf (fx+ 3 (fx* n 2)))
+        (write-hex-chunks-go! pfx ptr (fx+ off n) total cbuf)
+        nil))))
+
+;; Decode hex string into dst; reject-nul controls whether 0x00 bytes are forbidden (true for argv, false for stdin).
+(def- decode-hex-into! ((s str) (dst int) (i i64) (n i64) (reject-nul bool)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let ((hi (hex-nibble (byte s i)))
+          (lo (hex-nibble (byte s (fx+ i 1)))))
+      (if (or (fx< hi 0) (fx< lo 0))
+        nil
+        (let ((v (fxor (fxshl hi 4) lo)))
+          (if (and reject-nul (fx= v 0))
+            nil
+            (progn
+              (ffi-write-u8 dst (fx/ i 2) v)
+              (decode-hex-into! s dst (fx+ i 2) n reject-nul))))))))
+
+(def- decode-hex-cstr ((s str)) -> int !ffi
+  (let ((n (len s)))
+    (if (not (fx= (fxand n 1) 0))
+      0
+      (let* ((blen (fx/ n 2))
+             (p (alloc! (fx+ blen 1) 1)))
+        (if (decode-hex-into! s p 0 n t)
+          (progn (ffi-write-u8 p blen 0) p)
+          (progn (c-free p) 0))))))
+
+;; Append hex-encoded chunk from `I <hex>` into pending stdin buffer in-cb.
+(def- append-hex-stdin! ((in-cb int) (hex str)) -> bool !ffi
+  (let ((n (len hex)))
+    (if (not (fx= (fxand n 1) 0))
+      nil
+      (let* ((blen (fx/ n 2))
+             (cur (ffi-read-i64-fx in-cb 8))
+             (nlen (fx+ cur blen)))
+        (if (fx> nlen (max-cap-bytes))
+          nil
+          (progn
+            (capbuf-ensure! in-cb nlen)
+            (if (decode-hex-into! hex (ffi-ptr-add (ffi-read-ptr in-cb 0) cur) 0 n nil)
+              (progn (ffi-write-i64 in-cb 8 nlen) t)
+              nil)))))))
+
+(def- split-space-go ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((sp (bytes-find-byte s i 32)))
+    (if (fx< sp 0)
+      (reverse (cons (sub s i n) acc))
+      (split-space-go s (fx+ sp 1) n (cons (sub s i sp) acc)))))
+
+(def- decode-hex-argv! ((toks (list str)) (arr int) (idx i64) (rem i64) (ptrs (list int)))
+    -> (pair bool (list int)) !ffi
+  (cond
+    ((fx= rem 0)
+     (if (null toks) (progn (ffi-write-ptr arr (fx* idx 8) 0) (cons t ptrs)) (cons nil ptrs)))
+    ((null toks) (cons nil ptrs))
+    (t
+     (let ((cp (decode-hex-cstr (car toks))))
+       (if (= cp 0)
+         (cons nil ptrs)
+         (progn
+           (ffi-write-ptr arr (fx* idx 8) cp)
+           (decode-hex-argv! (cdr toks) arr (fx+ idx 1) (fx- rem 1) (cons cp ptrs))))))))
+
+;; Read one '\n'-terminated request line from non-blocking fd 0 while polling fd 1 and signalfd.
+(def- read-server-line-nb ((lbuf int) (pos i64) (lcap i64) (sfd i64) (cpfd int) (siginfo int) (pfds int))
+    -> (pair i64 i64) !ffi
+  (let ((csig (cancel-check sfd cpfd siginfo)))
+    (if (fx> csig 0)
+      (cons -2 csig)
+      (let ((n (c-read 0 (ffi-ptr-add lbuf pos) 1)))
+        (cond
+          ((fx= n 1)
+           (let ((b (ffi-read-u8 lbuf pos)))
+             (cond
+               ((fx= b 10) (cons 1 pos))
+               ((fx>= (fx+ pos 1) lcap) (cons -1 0))
+               (t (read-server-line-nb lbuf (fx+ pos 1) lcap sfd cpfd siginfo pfds)))))
+          ((fx= n 0) (if (fx= pos 0) (cons 0 0) (cons -1 0)))
+          (t
+           (let ((e (cur-errno)))
+             (cond
+               ((fx= e 4) (read-server-line-nb lbuf pos lcap sfd cpfd siginfo pfds))
+               ((fx= e 11)
+                (let* ((n0 (put-pfd! pfds 0 1 0))
+                       (n1 (put-pfd! pfds n0 0 1))
+                       (n2 (if (fx>= sfd 0) (put-pfd! pfds n1 sfd 1) n1)))
+                  (c-poll pfds n2 50)
+                  (read-server-line-nb lbuf pos lcap sfd cpfd siginfo pfds)))
+               (t (cons -1 0))))))))))
+
+(def- exec-server-run-cmd ((line str) (self-fd i64) (envp int) (sfd i64) (old-mask int)
+                           (in-cb int) (cbuf int)) -> i64 !ffi
+  (let* ((toks (split-space-go line 0 (len line) nil))
+         (t1 (if (and (pairp toks) (pairp (cdr toks))) (car (cdr toks)) ""))
+         (t2 (if (and (pairp toks) (pairp (cdr toks)) (pairp (cdr (cdr toks)))) (car (cdr (cdr toks))) ""))
+         (t3 (if (and (pairp toks) (pairp (cdr toks)) (pairp (cdr (cdr toks))) (pairp (cdr (cdr (cdr toks)))))
+               (car (cdr (cdr (cdr toks)))) ""))
+         (arg-toks (if (and (pairp toks) (pairp (cdr toks)) (pairp (cdr (cdr toks)))
+                            (pairp (cdr (cdr (cdr toks)))))
+                     (cdr (cdr (cdr (cdr toks)))) nil))
+         (tms (core/parse-i32-strict t1))
+         (usf (core/parse-i32-strict t2))
+         (argc (core/parse-i32-strict t3)))
+    (if (or (null tms) (fx<= tms 0)
+            (null usf) (and (not (fx= usf 0)) (not (fx= usf 1)))
+            (null argc) (fx< argc 1) (fx> argc 256))
+      (progn (ffi-write-i64 in-cb 8 0) (write-str-fd1 "ERR invalid RUN header\n") 1)
+      (let* ((arr (alloc! (fx+ argc 1) 8))
+             (dec (decode-hex-argv! arg-toks arr 0 argc nil))
+             (ptrs (cdr dec)))
+        (if (not (car dec))
+          (progn
+            (ffi-write-i64 in-cb 8 0) (free-ptrs ptrs) (c-free arr)
+            (write-str-fd1 "ERR invalid hex argv\n") 1)
+          (let* ((out-cb (capbuf-new!))
+                 (err-cb (capbuf-new!))
+                 (res (exec-capture-core tms arr (fx= usf 1) self-fd envp sfd old-mask in-cb out-cb err-cb))
+                 (kind (car res))
+                 (rc (cdr res)))
+            (ffi-write-i64 in-cb 8 0)
+            (if (fx= kind 4)
+              (progn
+                (capbuf-free! out-cb) (capbuf-free! err-cb) (free-ptrs ptrs) (c-free arr)
+                (c-exit (fx+ 128 rc)) (fx+ 128 rc))
+              (let ((ok (cond
+                          ((fx= kind -1) (write-str-fd1 "ERR exec-capture internal failure\n"))
+                          ((fx= kind 1) (write-str-fd1 "TIMEOUT\n"))
+                          ((fx= kind 2) (write-str-fd1 "OVERFLOW stdout\n"))
+                          ((fx= kind 3) (write-str-fd1 "OVERFLOW stderr\n"))
+                          (t
+                           (let ((olen (ffi-read-i64-fx out-cb 8))
+                                 (elen (ffi-read-i64-fx err-cb 8)))
+                             (and (write-hex-chunks-go! 79 (ffi-read-ptr out-cb 0) 0 olen cbuf)
+                                  (write-hex-chunks-go! 69 (ffi-read-ptr err-cb 0) 0 elen cbuf)
+                                  (write-str-fd1 (cat "DONE " (str rc) " " (str olen) " " (str elen) "\n"))))))))
+                (capbuf-free! out-cb) (capbuf-free! err-cb) (free-ptrs ptrs) (c-free arr)
+                (if ok 0 1)))))))))
+
+(def- exec-server-loop ((self-fd i64) (envp int) (sfd i64) (old-mask int)
+                        (in-cb int) (lbuf int) (cbuf int) (cpfd int) (siginfo int) (pfds int)) -> i64 !ffi
+  (let* ((lr (read-server-line-nb lbuf 0 204800 sfd cpfd siginfo pfds))
+         (tag (car lr))
+         (val (cdr lr)))
+    (cond
+      ((fx= tag 0) 0)
+      ((fx= tag -2) (c-exit (fx+ 128 val)) (fx+ 128 val))
+      ((not (fx= tag 1)) (write-str-fd1 "ERR malformed request line\n") 1)
+      (t
+       (let ((line (ffi-read-str lbuf val)))
+         (cond
+           ((and (fx>= (len line) 2) (string-eq-at line 0 "I "))
+            (if (and (append-hex-stdin! in-cb (sub line 2 (len line))) (write-str-fd1 "A\n"))
+              (exec-server-loop self-fd envp sfd old-mask in-cb lbuf cbuf cpfd siginfo pfds)
+              (progn (write-str-fd1 "ERR stdin chunk invalid or overflow\n") 1)))
+           ((and (fx>= (len line) 4) (string-eq-at line 0 "RUN "))
+            (let ((rc (exec-server-run-cmd line self-fd envp sfd old-mask in-cb cbuf)))
+              (if (fx= rc 0)
+                (exec-server-loop self-fd envp sfd old-mask in-cb lbuf cbuf cpfd siginfo pfds)
+                rc)))
+           (t (write-str-fd1 "ERR unknown command\n") 1)))))))
+
+(def- last-slash-idx ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (byte s i) 47) i) (t (last-slash-idx s (fx- i 1)))))
+
+;; Unlink on-demand compiled probe and rmdir its parent alien_fsm_bench_* dir after self-fd is open.
+(def- cleanup-self-privdir! ((self-path str)) -> i64 !ffi
+  (let ((sl (last-slash-idx self-path (fx- (len self-path) 1))))
+    (if (fx<= sl 0)
+      0
+      (let* ((leaf (sub self-path (fx+ sl 1) (len self-path)))
+             (pdir (sub self-path 0 sl))
+             (psl (last-slash-idx pdir (fx- (len pdir) 1)))
+             (pleaf (if (fx< psl 0) pdir (sub pdir (fx+ psl 1) (len pdir)))))
+        (if (and (equal leaf "probe")
+                 (fx>= (len pleaf) 16)
+                 (string-eq-at pleaf 0 "alien_fsm_bench_"))
+          (progn (c-unlink self-path) (c-rmdir pdir) 0)
+          0)))))
+
+(def- arm-pdeath-and-check! () -> i64 !ffi
+  (c-prctl 1 9 0 0 0)
+  (let* ((pfd (alloc! 1 8))
+         (dead (stdout-pipe-dead-p pfd)))
+    (c-free pfd)
+    (if dead (c-exit 126))
+    0))
+
+(def- run-exec-server ((cleanup-self bool)) -> i64 (!io !ffi)
+  (pin-closed-stdio! 126)
+  (let* ((self-path (car (sys-argv)))
+         (fd1 (c-open self-path 524288 0))
+         (fd0 (if (fx>= fd1 0) fd1 (c-open "/proc/self/exe" 524288 0)))
+         (self-fd (move-fd-above-2! fd0)))
+    (if cleanup-self (cleanup-self-privdir! self-path))
+    (arm-pdeath-and-check!)
+    (let* ((env-sym (c-dlsym 0 "environ"))
+           (envp (if (= env-sym 0) 0 (ffi-read-ptr env-sym 0))))
+      (if (or (fx< self-fd 0) (= envp 0) (not (set-nonblock! 0)))
+        (progn
+          (if (fx>= self-fd 0) (c-close1 self-fd))
+          (write-str-fd1 "ERR exec-server init failed\n")
+          1)
+        (let* ((blkset (alloc! 1 128))
+               (sfdset (alloc! 1 128))
+               (oldset (alloc! 1 128))
+               (sfd (arm-cancel-signalfd! blkset sfdset oldset))
+               (cpfd (alloc! 1 8))
+               (siginfo (alloc! 1 128))
+               (pfds (alloc! 4 8))
+               (in-cb (capbuf-new!))
+               (lbuf (alloc! 204800 1))
+               (cbuf (alloc! 131076 1))
+               (pre-sig (cancel-check sfd cpfd siginfo))
+               (rc (cond
+                     ((fx> pre-sig 0) (fx+ 128 pre-sig))
+                     ((not (write-str-fd1 "READY\n")) 126)
+                     (t (exec-server-loop self-fd envp sfd (if (fx>= sfd 0) oldset 0)
+                                          in-cb lbuf cbuf cpfd siginfo pfds)))))
+          (c-free cbuf) (c-free lbuf) (capbuf-free! in-cb)
+          (c-free pfds) (c-free siginfo) (c-free cpfd)
+          (if (fx>= sfd 0) (c-close1 sfd))
+          (c-free blkset) (c-free sfdset) (c-free oldset)
+          (c-close1 self-fd)
+          rc)))))
+
+;; ---- Subcommand 2: --native-bench (libcpp_ref_bench.so C-ABI via dlopen/call-c-fn) ----
+
+(struct FsmApi
+  (dl int)
+  (lib-init int)
+  (vocab-sz int)
+  (vocab-init int)
+  (matcher-sz int)
+  (comp-json int)
+  (comp-regex int)
+  (comp-ebnf int)
+  (matcher-init int)
+  (bench-alien int)
+  (bench-cpp int))
+
+(def- resolve-sym ((dl int) (name str)) -> int !ffi
+  (let ((fp (c-dlsym dl name)))
+    (if (= fp 0) (error (cat "dlsym failed for " name)) fp)))
+
+(def- load-fsm-api ((so-path str)) -> FsmApi !ffi
+  (let ((dl (c-dlopen so-path 2)))
+    (if (= dl 0)
+      (let* ((ep (c-dlerror))
+             (emsg (if (= ep 0) "unknown dlopen error" (or (ffi-read-cstr ep 1024) "unknown dlopen error"))))
+        (error (cat "dlopen failed for " so-path ": " emsg)))
+      (make-fsmapi dl
+                   (resolve-sym dl "alien_lib_init")
+                   (resolve-sym dl "alien_fsm_vocab_size_bytes")
+                   (resolve-sym dl "alien_fsm_vocab_init")
+                   (resolve-sym dl "alien_fsm_matcher_size_bytes")
+                   (resolve-sym dl "alien_fsm_compile_json_schema")
+                   (resolve-sym dl "alien_fsm_compile_regex")
+                   (resolve-sym dl "alien_fsm_compile_ebnf")
+                   (resolve-sym dl "alien_fsm_matcher_init")
+                   (resolve-sym dl "run_native_bench_alien")
+                   (resolve-sym dl "run_native_bench_cpp")))))
+
+;; Reject 0x5A5A5A5A5A5A5A5A (6510615555426900570) poison sentinel, non-finite, or negative timing values.
+(def- check-unpoisoned-f64 ((v f64) (field str)) -> f64
+  (cond
+    ((= (f64->bits v) 6510615555426900570)
+     (error (cat "NativeBenchResult." field " was not initialized (0x5A poison retained)")))
+    ((or (not (core/f64-finite-p v)) (f64< v 0.0))
+     (error (cat "NativeBenchResult." field " is non-finite or negative")))
+    (t (core/normalize-zero v))))
+
+;; Read 96-byte NativeBenchResult struct (9 x f64 @0..64, 2 x i64 @72..80, u64 checksum @88).
+(def- read-native-result ((buf int)) -> core/NativeBenchResult !ffi
+  (let ((fp50 (check-unpoisoned-f64 (ffi-read-f64 buf 0) "fill_p50_us"))
+        (fp95 (check-unpoisoned-f64 (ffi-read-f64 buf 8) "fill_p95_us"))
+        (fp99 (check-unpoisoned-f64 (ffi-read-f64 buf 16) "fill_p99_us"))
+        (sp50 (check-unpoisoned-f64 (ffi-read-f64 buf 24) "step_p50_us"))
+        (sp95 (check-unpoisoned-f64 (ffi-read-f64 buf 32) "step_p95_us"))
+        (sp99 (check-unpoisoned-f64 (ffi-read-f64 buf 40) "step_p99_us"))
+        (t64l (check-unpoisoned-f64 (ffi-read-f64 buf 48) "tree64_leg_us"))
+        (t64m (check-unpoisoned-f64 (ffi-read-f64 buf 56) "tree64_mask_us"))
+        (t128l (check-unpoisoned-f64 (ffi-read-f64 buf 64) "tree128_leg_us"))
+        (ch (ffi-read-i64 buf 72))
+        (cm (ffi-read-i64 buf 80))
+        (clo (ffi-read-u32 buf 88))
+        (chi (ffi-read-u32 buf 92)))
+    (if (or (= ch 6510615555426900570) (= cm 6510615555426900570))
+      (error "NativeBenchResult cache counters were not initialized (0x5A poison retained)"))
+    (if (and (fx= clo 1515870810) (fx= chi 1515870810))
+      (error "NativeBenchResult.checksum was not initialized (0x5A poison retained)"))
+    (core/make-nativebenchresult fp50 fp95 fp99 sp50 sp95 sp99 t64l t64m t128l ch cm clo chi)))
+
+(def- fmt-native-res-json ((r core/NativeBenchResult)) -> str
+  (cat "{\"fill_p50_bits\":\"" (str (f64->bits (core/nativebenchresult-fill-p50-us r)))
+       "\",\"fill_p95_bits\":\"" (str (f64->bits (core/nativebenchresult-fill-p95-us r)))
+       "\",\"fill_p99_bits\":\"" (str (f64->bits (core/nativebenchresult-fill-p99-us r)))
+       "\",\"step_p50_bits\":\"" (str (f64->bits (core/nativebenchresult-step-p50-us r)))
+       "\",\"step_p95_bits\":\"" (str (f64->bits (core/nativebenchresult-step-p95-us r)))
+       "\",\"step_p99_bits\":\"" (str (f64->bits (core/nativebenchresult-step-p99-us r)))
+       "\",\"tree64_leg_bits\":\"" (str (f64->bits (core/nativebenchresult-tree64-leg-us r)))
+       "\",\"tree64_mask_bits\":\"" (str (f64->bits (core/nativebenchresult-tree64-mask-us r)))
+       "\",\"tree128_leg_bits\":\"" (str (f64->bits (core/nativebenchresult-tree128-leg-us r)))
+       "\",\"cache_hits\":\"" (str (core/nativebenchresult-cache-hits r))
+       "\",\"cache_misses\":\"" (str (core/nativebenchresult-cache-misses r))
+       "\",\"checksum_lo\":" (str (core/nativebenchresult-checksum-lo r))
+       ",\"checksum_hi\":" (str (core/nativebenchresult-checksum-hi r))
+       "}"))
+
+(def- pick-comp-fn ((api FsmApi) (kind str)) -> int
+  (cond
+    ((equal kind "json") (fsmapi-comp-json api))
+    ((equal kind "regex") (fsmapi-comp-regex api))
+    ((equal kind "ebnf") (fsmapi-comp-ebnf api))
+    (t (error (cat "unknown workload kind: " kind)))))
+
+;; Poison 96-byte NativeBenchResult with 0x5A before invoking run_native_bench_alien.
+(def- call-bench-alien! ((api FsmApi) (mmem int) (w64 i64) (tr-ptr int) (tr-len i64) (n-rounds i64)
+                         (p64 int) (d64 int) (p128 int) (d128 int) (out-buf int) (wname str))
+    -> core/NativeBenchResult !ffi
+  (c-memset out-buf 90 96)
+  (let ((rc (call-c-fn (c-fn (c-ptr i32 c-ptr i32 i32 c-ptr c-ptr c-ptr c-ptr c-ptr) -> i32)
+                       (fsmapi-bench-alien api) mmem w64 tr-ptr tr-len n-rounds p64 d64 p128 d128 out-buf)))
+    (if (not (fx= rc 0)) (error (cat wname ": run_native_bench_alien failed rc=" (str rc))))
+    (read-native-result out-buf)))
+
+;; Poison 96-byte NativeBenchResult with 0x5A before invoking run_native_bench_cpp.
+(def- call-bench-cpp! ((api FsmApi) (vmem int) (gmem int) (w64 i64) (tr-ptr int) (tr-len i64) (n-rounds i64)
+                       (p64 int) (d64 int) (p128 int) (d128 int) (out-buf int) (wname str))
+    -> core/NativeBenchResult !ffi
+  (c-memset out-buf 90 96)
+  (let ((rc (call-c-fn (c-fn (c-ptr c-ptr i32 c-ptr i32 i32 c-ptr c-ptr c-ptr c-ptr c-ptr) -> i32)
+                       (fsmapi-bench-cpp api) vmem gmem w64 tr-ptr tr-len n-rounds p64 d64 p128 d128 out-buf)))
+    (if (not (fx= rc 0)) (error (cat wname ": run_native_bench_cpp failed rc=" (str rc))))
+    (read-native-result out-buf)))
+
+(def- checksum-eq-p ((a core/NativeBenchResult) (b core/NativeBenchResult)) -> bool
+  (and (fx= (core/nativebenchresult-checksum-lo a) (core/nativebenchresult-checksum-lo b))
+       (fx= (core/nativebenchresult-checksum-hi a) (core/nativebenchresult-checksum-hi b))))
+
+;; Run compile + matcher_init + interleaved ABBA (Alien, C++, C++, Alien) for one workload.
+(def- bench-one-workload! ((api FsmApi) (vocab core/BpeVocab) (vmem int) (mmem int) (msz i64)
+                           (w64 i64) (n-rounds i64) (wl core/Workload) (out-buf int) (ts int)) -> str !ffi
+  (let* ((wname (core/workload-name wl))
+         (kind (core/workload-kind wl))
+         (spec-s (core/workload-spec wl))
+         (spec-len (len spec-s))
+         (trace (core/greedy-tokenize-bpe-with-eos (core/bpevocab-vocab-size vocab) (core/workload-sample wl)))
+         (tr-bytes (core/pack-i32-list-le32 trace))
+         (tr-len (fx/ (len tr-bytes) 4))
+         (t64 (core/build-draft-tree trace 64 (core/bpevocab-spec-id vocab)))
+         (t128 (core/build-draft-tree trace 128 (core/bpevocab-spec-id vocab)))
+         (spec-ptr (copy-str-buf! spec-s))
+         (tr-ptr (copy-str-buf! tr-bytes))
+         (p64-ptr (copy-str-buf! (core/pack-i32-vec-le32 (car t64))))
+         (d64-ptr (copy-str-buf! (core/pack-i32-vec-le32 (cdr t64))))
+         (p128-ptr (copy-str-buf! (core/pack-i32-vec-le32 (car t128))))
+         (d128-ptr (copy-str-buf! (core/pack-i32-vec-le32 (cdr t128))))
+         (cfn (pick-comp-fn api kind)))
+    (unwind-protect
+      (let ((gsz (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr i64) -> i64)
+                            cfn vmem spec-ptr spec-len 0 0 0)))
+        (if (or (fx<= gsz 0) (fx> gsz 536870912))
+          (error (cat wname " size query failed: " (str gsz))))
+        (let ((gmem (alloc-aligned64! gsz)))
+          (unwind-protect
+            (let* ((t0 (mono-ns ts))
+                   (gused (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr i64) -> i64)
+                                     cfn vmem spec-ptr spec-len 0 gmem gsz))
+                   (t1 (mono-ns ts))
+                   (comp-ms (f64/ (f64 (let ((d (fx- t1 t0))) (if (fx< d 0) 0 d))) 1000000.0)))
+              (if (not (fx= gused gsz))
+                (error (cat wname " compile size mismatch: got " (str gused) ", expected " (str gsz))))
+              (let ((mrc (call-c-fn (c-fn (c-ptr i64 c-ptr c-ptr i64 i32) -> i32)
+                                    (fsmapi-matcher-init api) mmem msz vmem gmem gsz (core/max-stack-depth))))
+                (if (not (fx= mrc 0))
+                  (error (cat wname " alien_fsm_matcher_init failed rc=" (str mrc)))))
+              ;; Interleaved ABBA: Alien -> C++ -> C++ -> Alien
+              (let* ((ra1 (call-bench-alien! api mmem w64 tr-ptr tr-len n-rounds p64-ptr d64-ptr p128-ptr d128-ptr out-buf wname))
+                     (rc1 (call-bench-cpp! api vmem gmem w64 tr-ptr tr-len n-rounds p64-ptr d64-ptr p128-ptr d128-ptr out-buf wname))
+                     (rc2 (call-bench-cpp! api vmem gmem w64 tr-ptr tr-len n-rounds p64-ptr d64-ptr p128-ptr d128-ptr out-buf wname))
+                     (ra2 (call-bench-alien! api mmem w64 tr-ptr tr-len n-rounds p64-ptr d64-ptr p128-ptr d128-ptr out-buf wname)))
+                (if (or (not (checksum-eq-p ra1 rc1)) (not (checksum-eq-p ra2 rc2)))
+                  (error (cat wname " Alien vs C++ checksum mismatch!")))
+                (let ((ra (core/combine-abba ra1 ra2))
+                      (rc (core/combine-abba rc1 rc2)))
+                  (cat "{\"name\":\"" wname
+                       "\",\"trace_len\":" (str tr-len)
+                       ",\"gram_bytes\":" (str gused)
+                       ",\"compile_ms_bits\":\"" (str (f64->bits comp-ms))
+                       "\",\"alien\":" (fmt-native-res-json ra)
+                       ",\"cpp\":" (fmt-native-res-json rc)
+                       "}"))))
+            (c-free gmem))))
+      (progn
+        (c-free d128-ptr) (c-free p128-ptr) (c-free d64-ptr) (c-free p64-ptr)
+        (c-free tr-ptr) (c-free spec-ptr)))))
+
+(def- bench-workloads-loop! ((api FsmApi) (vocab core/BpeVocab) (vmem int) (mmem int) (msz i64)
+                             (w64 i64) (n-rounds i64) (wls (list core/Workload))
+                             (out-buf int) (ts int) (acc (list str))) -> (list str) !ffi
+  (if (null wls)
+    (reverse acc)
+    (let ((wj (bench-one-workload! api vocab vmem mmem msz w64 n-rounds (car wls) out-buf ts)))
+      (bench-workloads-loop! api vocab vmem mmem msz w64 n-rounds (cdr wls) out-buf ts (cons wj acc)))))
+
+(def- run-native-bench ((so-path str) (vocab-size i64) (n-rounds i64)) -> i64 (!io !ffi)
+  (pin-closed-stdio! 1)
+  (let* ((vocab (core/build-bpe-vocab vocab-size))
+         (v (core/bpevocab-vocab-size vocab))
+         (w64 (fx/ (fx+ v 63) 64))
+         (tb-s (core/bpevocab-token-bytes vocab))
+         (tb-len (len tb-s))
+         (offs-s (core/bpevocab-offsets-le32 vocab))
+         (api (load-fsm-api so-path))
+         (ts (alloc! 2 8))
+         (out-buf (alloc! 1 96))
+         (tb-ptr (copy-str-buf! tb-s))
+         (offs-ptr (copy-str-buf! offs-s))
+         (eos-ptr (alloc! 1 4))
+         (spec-ptr (alloc! v 1)))
+    (unwind-protect
+      (progn
+        (ffi-write-i32 eos-ptr 0 (core/bpevocab-eos-id vocab))
+        (ffi-write-u8 spec-ptr (core/bpevocab-spec-id vocab) 1)
+        (let ((irc (call-c-fn (c-fn () -> i32) (fsmapi-lib-init api))))
+          (if (not (fx= irc 0)) (error (cat "alien_lib_init failed rc=" (str irc)))))
+        (let ((vsz (call-c-fn (c-fn (i32 i32) -> i64) (fsmapi-vocab-sz api) v tb-len)))
+          (if (or (fx<= vsz 0) (fx> vsz 536870912))
+            (error (cat "alien_fsm_vocab_size_bytes invalid: " (str vsz))))
+          (let ((vmem (alloc-aligned64! vsz)))
+            (unwind-protect
+              (let* ((t0 (mono-ns ts))
+                     (vrc (call-c-fn (c-fn (c-ptr i64 i32 c-ptr i32 c-ptr c-ptr i32 c-ptr) -> i32)
+                                     (fsmapi-vocab-init api) vmem vsz v tb-ptr tb-len offs-ptr eos-ptr 1 spec-ptr))
+                     (t1 (mono-ns ts))
+                     (vinit-ms (f64/ (f64 (let ((d (fx- t1 t0))) (if (fx< d 0) 0 d))) 1000000.0)))
+                (if (not (fx= vrc 0)) (error (cat "alien_fsm_vocab_init failed rc=" (str vrc))))
+                (let ((msz (call-c-fn (c-fn (i32) -> i64) (fsmapi-matcher-sz api) (core/max-stack-depth))))
+                  (if (or (fx<= msz 0) (fx> msz 536870912))
+                    (error (cat "alien_fsm_matcher_size_bytes invalid: " (str msz))))
+                  (let ((mmem (alloc-aligned64! msz)))
+                    (unwind-protect
+                      (let* ((wjs (bench-workloads-loop! api vocab vmem mmem msz w64 n-rounds
+                                                         (core/make-workloads) out-buf ts nil))
+                             (out-json (cat "{\"vocab_size\":" (str v)
+                                            ",\"vocab_init_ms_bits\":\"" (str (f64->bits vinit-ms))
+                                            "\",\"workloads\":[" (string-join wjs ",") "]}\n")))
+                        (if (write-str-fd1 out-json) 0 1))
+                      (c-free mmem)))))
+              (c-free vmem)))))
+      (progn
+        (c-free spec-ptr) (c-free eos-ptr) (c-free offs-ptr) (c-free tb-ptr)
+        (c-free out-buf) (c-free ts) (c-dlclose (fsmapi-dl api))))))
+
+;; ---- CLI Dispatch ----
+
+(def- nth-str ((xs (list str)) (i i64)) -> (? str)
+  (cond ((null xs) nil) ((fx= i 0) (car xs)) (t (nth-str (cdr xs) (fx- i 1)))))
+
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (pairp args) (equal (car args) "--exec-server") (equal (cdr args) (list "--cleanup-self")))
+       (run-exec-server t))
+      ((and (pairp args) (equal (car args) "--exec-server") (null (cdr args)))
+       (run-exec-server nil))
+      ((and (pairp args) (equal (car args) "--native-bench"))
+       (let* ((so (nth-str args 1))
+              (vs-s (nth-str args 2))
+              (rd-s (nth-str args 3))
+              (extra (nth-str args 4))
+              (vs (if (null vs-s) nil (core/parse-i32-strict vs-s)))
+              (rd (if (null rd-s) nil (core/parse-i32-strict rd-s))))
+         (cond
+           ((or (null so) (null vs) (null rd) (not (null extra)))
+            (fail! "bench_all_ffi: expected --native-bench <so> <vocab_size> <rounds>"))
+           ((or (equal so "") (core/has-ctrl-p so) (not (core/valid-utf8-p so)))
+            (fail! "bench_all_ffi: invalid --so path"))
+           ((or (fx< vs (core/min-vocab-size)) (fx> vs (core/max-vocab-size)))
+            (fail! (cat "bench_all_ffi: vocab_size out of range [" (str (core/min-vocab-size)) ", "
+                        (str (core/max-vocab-size)) "]")))
+           ((or (fx< rd (core/min-rounds)) (fx> rd (core/max-rounds)) (not (fx= (fxand rd 1) 0)))
+            (fail! (cat "bench_all_ffi: rounds must be an even integer in [" (str (core/min-rounds)) ", "
+                        (str (core/max-rounds)) "]")))
+           (t (run-native-bench so vs rd)))))
+      (t (fail! "bench_all_ffi: expected --exec-server [--cleanup-self] or --native-bench <so> <vocab_size> <rounds>")))))

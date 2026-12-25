@@ -1058,6 +1058,9 @@ jobs:
               echo "::group::make test-ml-serve"
               if ! make test-ml-serve; then FAILED+=("test-ml-serve"); fi
               echo "::endgroup::"
+              echo "::group::make test-ml-fsm"
+              if ! make test-ml-fsm; then FAILED+=("test-ml-fsm"); fi
+              echo "::endgroup::"
               echo "::group::make test-dw-stream"
               if ! make test-dw-stream; then FAILED+=("test-dw-stream"); fi
               echo "::endgroup::"
