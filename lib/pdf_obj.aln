@@ -21,7 +21,7 @@
           scan-regular number-token parse-number err?
           dict-get dict-get-or-null dict-has? dict-int dict-name dict-num obj-num obj-int obj-name obj-str obj-kind
           serialize serialize-into fmt-real fmt-real-into! fmt-num escape-name escape-literal escape-literal-into!
-          literal-len literal-byte-len hex-encode hex-val
+          literal-len literal-len-cap literal-byte-len hex-encode hex-val
           kv-put kv-del)
 
   (import result :as r)
@@ -629,17 +629,30 @@
           (t 1)))
 
   ;; Exact length of (escape-literal s), parentheses included, computed without building it.
-  (def literal-len ((s str)) -> i64 (lit-len-loop s 0 2))
+  (def literal-len ((s str)) -> i64 (lit-len-cap-loop s 0 (len s) 2 1152921504606846975))
 
-  ;; Sums literal-byte-len over s from i, jumping over plain runs via 8-byte SWAR plain-end (O(1) stack).
-  (def- lit-len-loop ((s str) (i i64) (acc i64)) -> i64
-    (let ((n (len s)))
-      (if (fx>= i n)
-        acc
-        (let ((j (plain-end s i n)))
-          (if (fx> j i)
-            (lit-len-loop s j (fx+ acc (fx- j i)))
-            (lit-len-loop s (fx+ i 1) (fx+ acc (literal-byte-len (byte s i)))))))))
+  ;; Exact length of (escape-literal s), parentheses included, stopping early once it exceeds cap.
+  (def literal-len-cap ((s str) (cap i64)) -> i64 (lit-len-cap-loop s 0 (len s) 2 cap))
+
+  ;; Sums literal-byte-len over s[i..n) via 8-byte SWAR + popcnt (O(1) stack), stopping early once acc > cap.
+  (def- lit-len-cap-loop ((s str) (i i64) (n i64) (acc i64) (cap i64)) -> i64
+    (cond
+      ((or (fx>= i n) (fx> acc cap)) acc)
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (h (scan/swar8-u64 128))
+              (lt32 (u64-and (u64-and (u64-not (u64- (u64-or w h) (scan/swar8-u64 32))) (u64-not w)) h))
+              (esc2 (u64-or (scan/swar8-eq w 40) (u64-or (scan/swar8-eq w 41) (scan/swar8-eq w 92))))
+              (add (if (u64= lt32 (u64-or 0 0))
+                     (if (u64= esc2 (u64-or 0 0)) 8 (fx+ 8 (i64-popcnt (u64-shr esc2 7))))
+                     (let ((ctl2 (u64-or (scan/swar8-eq w 8)
+                                         (u64-or (scan/swar8-eq w 9)
+                                                 (u64-or (scan/swar8-eq w 10)
+                                                         (u64-or (scan/swar8-eq w 12) (scan/swar8-eq w 13)))))))
+                       (fx- (fx+ (fx+ 8 (i64-popcnt (u64-shr esc2 7))) (fx* 3 (i64-popcnt (u64-shr lt32 7))))
+                            (fxshl (i64-popcnt (u64-shr ctl2 7)) 1))))))
+         (lit-len-cap-loop s (fx+ i 8) n (fx+ acc add) cap)))
+      (t (lit-len-cap-loop s (fx+ i 1) n (fx+ acc (literal-byte-len (byte s i))) cap))))
 
   ;; Appends the escaped literal-string form "(...)" directly into sb.
   (def escape-literal-into! ((sb !strbuf) (s str)) -> !strbuf

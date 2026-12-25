@@ -978,7 +978,7 @@
   (def- bounded-len-kv ((xs (list (pair i64 f64))) (lim i64) (acc i64)) -> i64
     (if (or (null xs) (fx>= acc lim)) acc (bounded-len-kv (cdr xs) lim (fx+ acc 1))))
 
-  ;; Self-tail-recursive affine size-K min-heap (worst at root) extracting Top-K (sum DESC, key ASC) in O(N + K log K).
+  ;; Self-tail-recursive affine size-K min-heap (worst at root) extracting Top-K (sum DESC, key ASC) in O(N log K) worst-case time.
   ;; Modes: 0=scan xs, 1=sift-up, 2=sift-down(ret->0), 3=drain, 4=sift-down(ret->3).
   (def- topn-heap-run ((mode i64) (xs (list (pair i64 f64))) (hk !i64-vec) (hv !f64-vec)
                        (sz i64) (k i64) (pos i64) (ck i64) (cv f64)

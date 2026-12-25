@@ -284,25 +284,30 @@
   ;; The writer with a page open (a default one is added when none is), for builders that check sizes before they build; a failed writer is returned as it is.
   (def- opened ((w Writer)) -> Writer (if (or (writer-open w) (not (ok? w))) w (add-page (writer-pw w) (writer-ph w) w)))
 
-  ;; True when n bytes plus the escaped literal of s fit the output cap: the bounds len+2 and 4*len+2 settle most strings at once, and only those between them are measured exactly with po/literal-len.
+  ;; True when n bytes plus the escaped literal of s fit the output cap: the bounds len+2 and 4*len+2 settle most strings at once, and only those between them are measured up to room with po/literal-len-cap.
   (def- lit-fits? ((n i64) (s str) (w Writer)) -> bool
     (let ((room (fx- (fx- (out-cap w) (writer-total w)) n)))
-      (cond ((fx> (fx+ (len s) 2) room) nil) ((fx<= (fx+ (fx* 4 (len s)) 2) room) t) (t (fx<= (po/literal-len s) room)))))
+      (cond ((fx> (fx+ (len s) 2) room) nil) ((fx<= (fx+ (fx* 4 (len s)) 2) room) t) (t (fx<= (po/literal-len-cap s room) room)))))
 
-  ;; Finishes a text show chunk in sb after validating the escaped literal fits the output cap.
+  ;; Finishes a text show chunk in sb after validating the escaped literal fits the output cap (zero huge alloc on rejection).
   (def- show-lit-sb ((sb !strbuf) (enc str) (post str) (w Writer)) -> Writer
-    (if (not (lit-fits? (fx+ (strbuf-len sb) (len post)) enc w))
-      (fail "pdf: output exceeds limit" w)
-      (emit (strbuf-to-str (strbuf-push-str! (po/escape-literal-into! sb enc) post)) (use-font (writer-font w) w))))
+    (let ((hlen (strbuf-len sb)))
+      (if (not (lit-fits? (fx+ hlen (len post)) enc w))
+        (fail "pdf: output exceeds limit" w)
+        (let (((dst !strbuf) (if (fx<= (len enc) 4096)
+                               sb
+                               (let ((cap (fx+ (fx+ hlen (len enc)) (fx+ (len post) 16))))
+                                 (strbuf-push-str! (strbuf-new (if (fx> cap 67108864) 67108864 cap)) (strbuf-to-str sb))))))
+          (emit (strbuf-to-str (strbuf-push-str! (po/escape-literal-into! dst enc) post)) (use-font (writer-font w) w))))))
 
-  ;; Shows already-encoded bytes at (x, y) with the current font (bounds-checked before strbuf allocation).
+  ;; Shows already-encoded bytes at (x, y) with the current font (bounds-checked before any large strbuf allocation).
   (def text-raw ((x f64) (y f64) (enc str) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
       (cond
         ((not (ok? w)) w)
         ((fx> (fx+ (len enc) 2) (fx- (out-cap w) (writer-total w))) (fail "pdf: output exceeds limit" w))
         (t
-         (let* ((init-sz (let ((s (fx+ (len enc) 64))) (if (fx> s 67108864) 67108864 s)))
+         (let* ((init-sz (if (fx<= (len enc) 4096) (fx+ (len enc) 64) 64))
                 ((sb !strbuf) (strbuf-new init-sz))
                 ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "BT /F") (fx+ (writer-font w) 1)) 32))
                 ((s2 !strbuf) (strbuf-push-str! (po/fmt-real-into! s1 (writer-size w)) " Tf "))
@@ -316,7 +321,7 @@
         ((not (ok? w)) w)
         ((fx> (fx+ (len enc) 2) (fx- (out-cap w) (writer-total w))) (fail "pdf: output exceeds limit" w))
         (t
-         (let* ((init-sz (let ((s (fx+ (len enc) 80))) (if (fx> s 67108864) 67108864 s)))
+         (let* ((init-sz (if (fx<= (len enc) 4096) (fx+ (len enc) 80) 80))
                 ((sb !strbuf) (strbuf-new init-sz))
                 ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "BT /F") (fx+ (writer-font w) 1)) 32))
                 ((s2 !strbuf) (strbuf-push-str! (po/fmt-real-into! s1 (writer-size w)) " Tf "))
