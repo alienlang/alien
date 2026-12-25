@@ -1,16 +1,16 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
 ;;; tests/db_mobile/run_db_mobile_tests.aln -- Parallel runner for the AlienDB Mobile suites in tests/db_mobile/
-;;; Usage: build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln [--jobs N] [--filter S] [--no-wasm]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tools/scripts tests/db_mobile/run_db_mobile_tests.aln [--jobs N] [--filter S] [--no-wasm]
 ;;;        [--require-lean]
 ;;; The suite rules (pure versus shebang script suites, per-suite temporary directories, fail-closed result checks,
-;;; skip accounting) live in lib/devtools/suite_runner.aln; pure suites here run with --caps none --strict-types -O2, natively
+;;; skip accounting) live in tools/scripts/suite_runner.aln; pure suites here run with --caps none --strict-types -O2, natively
 ;;; and then (design section 13.2) as wasm32-wasi programs with the shipped Web flags under Node, unless --no-wasm.
 
 (import cli :as cli)
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
-(import devtools.suite_runner :as sr)
+(import suite_runner :as sr)
 
 ;; Declare CLI options for the AlienDB Mobile test runner.
 (def- dbm-options ()
@@ -36,7 +36,8 @@
   (let* ((argv (cons (sh/path-join root "build/alien-run")
                      (cons "--lib-dir"
                            (cons (sh/path-join root "lib")
-                                 (cons (sh/path-join root "tests/db_mobile/run_db_mobile_tests.aln") args)))))
+                                 (cons "--lib-dir" (cons (sh/path-join root "tools/scripts")
+                                   (cons (sh/path-join root "tests/db_mobile/run_db_mobile_tests.aln") args)))))))
          (r (sh/exec-env (list (cons "DB_MOBILE_NO_WASM" val)) argv nil)))
     (if (not (equal (at r 1) "")) (print (s/rstrip-nl (at r 1))) 0)
     (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
@@ -79,6 +80,7 @@
 (def- run-lean-mutants ((root str) (jobs i64) (need bool)) -> i64 (!io !fs-ro !exec !try)
   (let* ((rel (cat "tests/db_mobile/" (lean-suite)))
          (argv (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                             "--lib-dir" (sh/path-join root "bench/verify")
                              "--lib-dir" (sh/path-join root "tests/db") (sh/path-join root rel)
                              "--jobs" (str (if (fx< jobs 8) jobs 8)))
                        (if need (list "--require-lean") nil)))

@@ -90,7 +90,7 @@
 ;; removed even when the time limit kills the suite before it can clean up.
 (def- make-lean-job ((runner str) (root str) (env db-env) (jobs i64) (tmp str)) -> db-job
   (vec (vec (lean-suite) nil)
-       (list runner "--lib-dir" "lib" (cat "tests/db/" (lean-suite)) "--jobs" (str (if (fx< jobs 8) jobs 8)))
+       (list runner "--lib-dir" "lib" "--lib-dir" "bench/verify" (cat "tests/db/" (lean-suite)) "--jobs" (str (if (fx< jobs 8) jobs 8)))
        (cons (cons "TMPDIR" tmp) env) root (if (fx<= jobs 1) 2400 1200)))
 
 ;; Build the list of parallel jobs for all discovered AlienDB tests.

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; Faults in live Alien definitions, not edits to Lean. Use the verifier's real root/slice/expansion recipes.
 (import sh :as sh)
 (import str :as s)

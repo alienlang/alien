@@ -1,10 +1,10 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; bench/verify/codec/test-codec-mutants.aln -- Gate 8 suite for lib/codec_emit.aln:
 ;;;   1. Compiles lib/codec_emit.aln under -O1 --strict-types and -O2 --strict-types (affine uniqueness).
 ;;;   2. Runs 1,024 adversarial LZ4 fuzz cases, max-distance 65535, M4 61-bit wraparound runtime check,
 ;;;      Zstd RFC 8878 atomic transitions, and 64 KiB / 1 MiB / 8 MiB O(N) zero-copy GC stats check.
 ;;;   3. Runs the M4 runtime dual-oracle wraparound kill at -O2 --strict-types.
-;;;   4. Executes all 15 semantic mutants (M1..M15) in parallel via lib/verify_mutants.aln
+;;;   4. Executes all 15 semantic mutants (M1..M15) in parallel via bench/verify/verify_mutants.aln
 ;;;      (positive control on all 15 oracles, fail-closed unique mutation, clean extraction & .olean,
 ;;;      target-pinned oracle rejection, and constructive refutation witness proof on Lean 4.36.0).
 

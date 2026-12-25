@@ -211,7 +211,7 @@
 
 ;; Companion programs use alien-run's exit-code convention. Forward both streams.
 (def- run-alien ((path str) (args (list str))) -> i64 (!io !exec)
-  (let ((res (sh/exec-cmd (append (list "./build/alien-run" "--lib-dir" "lib" path) args) "")))
+  (let ((res (sh/exec-cmd (append (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" path) args) "")))
     (if (fx> (len (at res 1)) 0) (write-stdout (at res 1)) nil)
     (if (fx> (len (at res 2)) 0) (print-err (at res 2)) nil)
     (at res 0)))

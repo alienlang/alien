@@ -1,11 +1,11 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; tests/alien_s/alien_s_lean_mutants_test.aln -- Live semantic mutants of the sources behind the Alien-S Lean proofs.
 ;;; Three modules cover code that ships or runs elsewhere: the portable runtime leaves that the compiler emits
 ;;; (src/xa_air_rt_w1_*.aln), the AArch64 HAL leaves of the AlienOS example (examples/alien_os/unified_a64/) and the AlienFS
 ;;; S2 leaves that the AlienFS benchmark compiles (bench/alien_os/). The fourth, ExtractedIsrAtomics, covers the
 ;;; standalone freestanding fixture bench/verify/alien_s/isr_atomics_fixture.aln. That fixture exercises the atomic and ISR
 ;;; semantics of the extractor; no kernel or driver calls it, so its kills say nothing about a shipped spinlock.
-;;; Usage: build/alien-run --lib-dir lib tests/alien_s/alien_s_lean_mutants_test.aln [--lean FILE] [--jobs N]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/alien_s/alien_s_lean_mutants_test.aln [--lean FILE] [--jobs N]
 ;;;        [--only ID,...] [--require-lean]
 ;;; Every extracted leaf has at least one fault, planted only in a disposable copy of its source. The gate
 ;;; (tests/alien_s/lean_mutant_gate.aln) counts it as killed only when the kernel refutes the committed theorem statement
@@ -249,4 +249,7 @@
 
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (g/run-suite (alien-s-suite) (cdr (sys-argv))))
+  (let ((args (cdr (sys-argv))))
+    (if (equal args (list "--help"))
+      (progn (print "Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/alien_s/alien_s_lean_mutants_test.aln [--lean FILE] [--jobs N] [--only ID,...] [--require-lean]") 0)
+      (g/run-suite (alien-s-suite) args))))

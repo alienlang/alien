@@ -46,8 +46,8 @@
 (import str :as s)
 (import sjson :as js)
 (import non_aln_scope :as nas)
-(import devtools.perf_guard_tradeoff :as pgt)
-(import devtools.perf_guard_verdict :as pgv)
+(import perf_guard_tradeoff :as pgt)
+(import perf_guard_verdict :as pgv)
 (import devtools.ci_coverage :as cicov)
 ;; ===========================================================================
 ;; Pure byte, suffix, and path classifiers (strictly tail-recursive, O(N))
@@ -231,7 +231,7 @@
                 "lib/mvc/auth_" "lib/mvc/privacy" "lib/mvc/session" "lib/mvc/test_acr" "lib/privacy/" "lib/audio_rt/cert"
                 "lib/browser/net_tab_access" "lib/browser/sec_" "lib/browser/verify_sec" "lib/browser/webauthn" "lib/browser/session"
                 "lib/web/" "lib/webauth" "lib/x509" "lib/security/" "lib/sandbox" "lib/tls" "lib/ssh"
-                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "lib/devtools/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/sync_doc_"))
+                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "lib/devtools/perf_guard_" "tools/scripts/perf_guard_" "tools/scripts/perf_guard/" "bench/perf_guard/devtools/perf_guard_" "tools/scripts/sync_doc_"))
         (and (or (s/starts-with lo "lib/os_") (s/starts-with lo "lib/os/"))
              (contains-any-p lo
                (list "_access" "/access" "_vault" "/vault" "_crypto" "/crypto" "_keystore" "/keystore" "_cert" "/cert"
@@ -1338,7 +1338,7 @@
                                        (nv (if (fx> bp 0) (pgt/parse-nonneg-i64 (sub rest (fx+ bp 1) (len rest))) (cons nil 0))))
                                   (parse-trusted-cat-lines (cdr ls) sz ht wl (if (car nv) (put ab (sub rest 0 bp) (cdr nv)) ab) oid tr-regs trusted-sha)))
         (t (parse-trusted-cat-lines (cdr ls) sz ht wl ab oid tr-regs trusted-sha))))))
-;; Loads EXACT trusted `(pgc/all-size-ids)`, `(pgc/all-host-ids)`, `(pgc/frozen-workloads)`, `(pgc/abs-limit-defaults)`, catalog blob OID, and baseline registry buckets ONCE lazily from `trusted-sha` (only called when a commit actually enters budget replay; zero extra subprocesses on ordinary pushes and zero static `perf_guard.catalog` import so legacy `git archive -- lib tools/scripts/check_pre_push.aln` hooks work out-of-the-box!).
+;; Loads EXACT trusted `(pgc/all-size-ids)`, `(pgc/all-host-ids)`, `(pgc/frozen-workloads)`, `(pgc/abs-limit-defaults)`, catalog blob OID, and baseline registry buckets ONCE lazily from `trusted-sha` (only called when a commit actually enters budget replay; zero extra subprocesses on ordinary pushes and zero static `perf_guard.catalog` import, so a `git archive -- lib tools/scripts/check_pre_push.aln tools/scripts/perf_guard_{tradeoff,verdict}.aln` snapshot still loads!).
 (def- load-trusted-catalog-meta ((trusted-sha str)) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((cp "tools/scripts/perf_guard/catalog.aln") (ro (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "rev-parse" (cat trusted-sha ":" cp)) ""))
          (oid (if (fx= (at ro 0) 0) (s/trim (at ro 1)) "")) (rcat (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat trusted-sha ":" cp)) ""))
@@ -2923,8 +2923,8 @@
                           (three-llm-path-p "lib/os_net_entropy_hal.aln") (three-llm-path-p "lib/os_whole_access.aln")
                           (three-llm-path-p "lib/web/oidc.aln") (three-llm-path-p "lib/web/mw.aln") (three-llm-path-p "tools/scripts/check_perf_guard.aln")
                           (three-llm-path-p "lib/perf_guard_tradeoff.aln") (three-llm-path-p "lib/perf_guard_verdict.aln")
-                          (three-llm-path-p "lib/devtools/perf_guard_tradeoff.aln") (three-llm-path-p "lib/devtools/perf_guard_verdict.aln")
-                          (three-llm-path-p "tools/scripts/perf_guard/catalog.aln")
+                          (three-llm-path-p "lib/devtools/perf_guard_tradeoff.aln") (three-llm-path-p "lib/devtools/perf_guard_verdict.aln") (three-llm-path-p "tools/scripts/perf_guard_tradeoff.aln") (three-llm-path-p "tools/scripts/perf_guard_verdict.aln")
+                          (three-llm-path-p "tools/scripts/perf_guard/catalog.aln") (three-llm-path-p "bench/perf_guard/devtools/perf_guard_verdict.aln")
                           (three-llm-path-p "lib/devtools/ci_coverage.aln") (three-llm-path-p "tools/ci/ci_coverage.aln") (three-llm-path-p "tools/ci/check_ci_coverage.aln")
                           (three-llm-path-p "tools/ci/ci_test_allowlist.sexp") (three-llm-path-p ".github/workflows/multi-target.yml")
                           (three-llm-path-p "tools/scripts/check_pre_push.aln") (three-llm-path-p "Makefile"))
@@ -2965,20 +2965,20 @@
                  (not (catalog-reg-enrolls-id-p cm tr "sizes" "size.hello2_o1_x64.bytes"))
                  (not (catalog-reg-enrolls-id-p cm tr "goals" "compile.hello_o1_x64.gc_count")))
             "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
-;; Self-test verifying exact legacy hook archive compatibility (`git archive -- lib tools/scripts/check_pre_push.aln` runs `--self-test` without `tools/scripts/perf_guard`).
+;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln and its two perf_guard_* modules) runs `--self-test` without `tools/scripts/perf_guard/`.
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((f0 (st-chk-cat-enroll fails)))
   (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") f0
-    (let* ((has-lib (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "cat-file" "-e" "HEAD:lib/devtools/perf_guard_tradeoff.aln") ""))
+    (let* ((has-lib (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "cat-file" "-e" "HEAD:tools/scripts/perf_guard_tradeoff.aln") ""))
            (run-bin (cond ((sh/exec-p "build/alien-run") "build/alien-run")
                           ((fx> (len (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) 0) (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) (t ""))))
       (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) f0
         (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
-               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln") ""))
+               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln") ""))
                (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
-          (st-chk (fx= (at rr 0) 0) "legacy hook archive (lib + check_pre_push.aln only, no tools/scripts/perf_guard) passes --self-test" f0)))))))
+          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict}, no perf_guard/) passes --self-test" f0)))))))
 ;; ===========================================================================
 ;; CLI entry point
 ;; ===========================================================================

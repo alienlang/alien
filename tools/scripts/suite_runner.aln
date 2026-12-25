@@ -1,6 +1,6 @@
-;;; lib/devtools/suite_runner.aln -- Opt-in parallel, fail-closed runner for a directory of test suites
+;;; tools/scripts/suite_runner.aln -- Opt-in parallel, fail-closed runner for a directory of test suites
 ;;; Usage:
-;;;   (import devtools.suite_runner :as sr)
+;;;   (import suite_runner :as sr)   ; with --lib-dir tools/scripts
 ;;;   (sr/run-suite-dir root "tests/db_mobile" "AlienDB Mobile" filter jobs
 ;;;                     (list "-O2" "--caps" "none" "--strict-types"))
 ;;; A suite is a readable regular `*_test.aln` file in the directory. Its kind is fixed by its first line: a script
@@ -33,7 +33,7 @@
 ;;; Node >= 20 supporting `node:wasi` (verified under a hard `timeout -k 2 -- 8` limit with a probe marker) nothing
 ;;; runs and the result is an explicit skip.
 
-(module devtools.suite_runner
+(module suite_runner
   (import sh :as sh)
   (import str :as s)
   (import testkit :as tk)

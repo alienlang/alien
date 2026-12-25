@@ -1,8 +1,8 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; Real-production mutant testing for the f32_math Lean 4.36.0 formal verification suite.
 ;;; Delegates positive control, fail-closed unique mutation, macro expansion, mutated .olean
 ;;; compilation, target-pinned diagnostic verification, and parallel worker dispatch to
-;;; lib/verify_mutants.aln (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`), while
+;;; bench/verify/verify_mutants.aln (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`), while
 ;;; slicing expanded lib/f32_math.aln ASTs to the 12 pure-integer manifest roots before
 ;;; invoking build/alien-lean (so unmodelled f64 float functions in lib/f32_math.aln are
 ;;; excluded from Lean extraction without modifying production source).
@@ -40,7 +40,7 @@
                          (s/join-nonempty defs "\n") ")\n"))))
         (slice-expanded (cdr forms) rset)))))
 
-;; Parse alien-lean extraction flags forwarded by lib/verify_mutants.aln.
+;; Parse alien-lean extraction flags forwarded by bench/verify/verify_mutants.aln.
 (def- parse-extract-args ((args (list str)) (fp str) (rs str) (md str) (op str) (ex (list str))) ->
                          (values bool str str str str (list str) str)
   (if (null args)

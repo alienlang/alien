@@ -1,4 +1,5 @@
-;;; tests/perf_guard_tradeoff_test.aln -- Regression tests for lib/devtools/perf_guard_tradeoff.aln.
+;;; tests/perf_guard_tradeoff_test.aln -- Regression tests for tools/scripts/perf_guard_tradeoff.aln.
+;;; Needs --lib-dir lib --lib-dir tools/scripts --lib-dir bench/perf_guard.
 ;;; Covers compiler_size .loc/Debt-Bank split, waived Rule 2b/3 blo-db retention,
 ;;; parse-dec-f64 300-digit precision and malformed decimals, fmt-f64-2/3 fixnum and
 ;;; negative-zero and half-up rounding guards, f64-log-ratio precision and invalid inputs,
@@ -6,7 +7,9 @@
 
 (import sh :as sh)
 (import str :as s)
-(import devtools.perf_guard_tradeoff :as pgt)
+(import perf_guard_tradeoff :as pgt)
+(import perf_guard_verdict :as pgv)
+(import devtools.perf_guard_verdict :as pgshim)
 
 ;; Record one assertion failure and print diagnostic message when ok is false.
 (def- chk ((ok bool) (msg str) (fails i64)) -> i64 !io
@@ -865,6 +868,17 @@
          "rule classification and priced-raise-needs-tf-p gating for compiler-size-policy failed"
          f2)))
 
+;; True when perf_guard_verdict/median and the bench/perf_guard shim median both return want for xs.
+(def- median-parity-p ((xs (list i64)) (want i64)) -> bool (and (= (pgv/median xs) want) (= (pgshim/median xs) want)))
+
+;; The shim median (used by the frozen browser_rt.aln) must match on empty, single, odd, even, negative and duplicate lists.
+(def- test-median-shim-parity ((fails i64)) -> i64 !io
+  (chk (and (median-parity-p (list) -1) (median-parity-p (list 7) 7) (median-parity-p (list 9 1 5 3 7) 5)
+            (median-parity-p (list 8 2 6 4) 4) (median-parity-p (list -5 -1 -9) -5) (median-parity-p (list -2 -4) -4)
+            (median-parity-p (list 3 3 1 3 1 1) 1) (median-parity-p (list 2 2 2 2) 2))
+       "median parity between perf_guard_verdict and its bench shim failed"
+       fails))
+
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
 (def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !try)
   (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json")
@@ -884,6 +898,7 @@
         (test-cost-registry-membership pol)
         (test-cap-boundary-and-paydown-json pol pt)
         test-decimal-rounding
+        test-median-shim-parity
         (test-two-bucket-debt-and-confirmation pol)
         test-invalid-log-ratio
         (test-compiler-self-size-policy pol)))))

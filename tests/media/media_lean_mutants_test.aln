@@ -1,6 +1,6 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; tests/media/media_lean_mutants_test.aln -- Reviewed live semantic mutants of the 13 geometry modules behind MediaExtracted.
-;;; Usage: build/alien-run --lib-dir lib tests/media/media_lean_mutants_test.aln [--require-lean] [--jobs N] [--lean FILE]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/media/media_lean_mutants_test.aln [--require-lean] [--jobs N] [--lean FILE]
 ;;; See lean_mutant_harness.aln for the gate. Each script receives `h : TargetClaim`, the statement frozen in
 ;;; bench/verify/media/MediaContract.txt, over definitions regenerated from the edited production source.
 
@@ -96,7 +96,10 @@
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (lm/run-suite
-    (lm/make-Suite "MEDIA" "media" "MediaExtracted" "MediaProofs" "MediaContract.txt" "--media-extract" "" 13 14
-                   (inventory) (append (cases-a) (cases-b)) (refactor))
-    (cdr (sys-argv))))
+  (let ((args (cdr (sys-argv))))
+    (if (equal args (list "--help"))
+      (progn (print "Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/media/media_lean_mutants_test.aln [--require-lean] [--jobs N] [--lean FILE]") 0)
+      (lm/run-suite
+        (lm/make-Suite "MEDIA" "media" "MediaExtracted" "MediaProofs" "MediaContract.txt" "--media-extract" "" 13 14
+                       (inventory) (append (cases-a) (cases-b)) (refactor))
+        args))))
