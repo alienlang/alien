@@ -1,0 +1,608 @@
+#!/usr/bin/env alien-run
+;;; tests/os/run_os_desktop_dsp_bench_test.aln -- End-to-end and planted-bug suite for the desktop DSP bench.
+;;;
+;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_desktop_dsp_bench_test.aln [--live-browser]
+;;;
+;;; Builds the audio kernel and a strict, IR-verified desktop_dsp_bench.aln, then checks the summary, the report,
+;;; command-line and pin failures, the size and formatting of the JavaScript bridge, and the browser stage against a stub
+;;; Playwright. Every planted bug in a private copy of the shipped worklets or the bridge must fail with its own error.
+;;; --live-browser also runs real Chromium, named by PLAYWRIGHT_CORE_PATH and PLAYWRIGHT_CHROMIUM_BIN.
+
+(import sh :as sh)
+(import sjson :as j)
+
+;; Paths shared by every check: repository, node, compiled bench, kernel and work directory.
+(struct Ctx (root str) (node str) (bench str) (wasm str) (dir str))
+
+;; One planted bug: which file to edit, the unique text to replace, its replacement and the expected error.
+(struct Mutant (name str) (file str) (old str) (new str) (want str))
+
+;; Environment overrides; the bench reads an empty value as unset.
+(type EnvPairs (list (pair str str)))
+
+;; Report a failed condition and return it.
+(def- chk ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+;; True when s contains needle.
+(def- has-text ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; Count occurrences of needle in s from pos.
+(def- count-text ((s str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((hit (string-find s needle pos)))
+    (if (fx< hit 0) n (count-text s needle (fx+ hit (len needle)) (fx+ n 1)))))
+
+;; Bridge script path under a repository root.
+(def- bridge-path ((root str)) -> str (sh/path-join root "bench/alien_os/desktop_dsp_bench.mjs"))
+
+;; Worklet module path under a repository root.
+(def- web-path ((root str) (name str)) -> str
+  (sh/path-join root (cat "examples/alien_os/desktop/web/" name)))
+
+;; Browser settings that find no Playwright, even where one is installed, and name an executable that does not exist.
+(def- no-browser-env ((ctx Ctx)) -> EnvPairs
+  (list (cons "PINNED_CHROMIUM_SHA256" "")
+        (cons "PINNED_CHROMIUM_VERSION" "")
+        (cons "PLAYWRIGHT_DISABLE_AUTODISCOVER" "1")
+        (cons "PLAYWRIGHT_CORE_PATH" (ctx-dir ctx))
+        (cons "PLAYWRIGHT_CHROMIUM_BIN" "/nonexistent/chromium")))
+
+;; Environment for a bench run rooted at root, without inherited pins or Playwright settings.
+(def- bench-env ((ctx Ctx) (root str) (more EnvPairs)) -> EnvPairs
+  (append
+    (list (cons "ALIEN_SCRIPT_PATH" (sh/path-join root "bench/alien_os/desktop_dsp_bench.aln"))
+          (cons "NODE_BIN" (ctx-node ctx)))
+    (append (no-browser-env ctx) more)))
+
+;; Run the compiled bench.
+(def- run-bench ((ctx Ctx) (root str) (env EnvPairs) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-timeout 300 (bench-env ctx root env) (cons (ctx-bench ctx) args) ""))
+
+;; Repeat go, up to tries times, while host noise trips the latency gate of a run that is not about it.
+(def- (settled !e) ((go (fn () (tuple i64 str str) !e)) (want str) (tries i64)) -> (tuple i64 str str) !e
+  (let ((r (funcall go)))
+    (if (and (fx> tries 1) (has-text (at r 2) "latency regression") (not (equal want "latency regression")))
+      (settled go want (fx- tries 1))
+      r)))
+
+;; Run the bench on the test kernel, tolerating host noise.
+(def- run-settled ((ctx Ctx) (root str) (env EnvPairs) (args (list str)) (want str))
+  -> (tuple i64 str str) (!fs-ro !exec)
+  (settled (lambda () -> (tuple i64 str str) (run-bench ctx root env (cons "--wasm" (cons (ctx-wasm ctx) args))))
+    want 5))
+
+;; Require exit status 1, the wanted error on stderr and no overall pass line.
+(def- expect-fail ((label str) (r (tuple i64 str str)) (want str)) -> bool !io
+  (chk (and (fx= (at r 0) 1) (has-text (at r 2) "[FAIL] ") (has-text (at r 2) want)
+            (not (has-text (at r 1) "all checks passed")))
+       (cat label ": want rc=1 with '" want "', got rc=" (str (at r 0)) " " (at r 2))))
+
+;; ---- Build gates ----
+
+;; Compile path with strict types and IR verification.
+(def- strict-build ((root str) (path str) (out str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--strict-types"
+                              "-O2" "--verify-ir" "--file" (sh/path-join root path) "--out-elf" out) "")))
+    (chk (fx= (at r 0) 0) (cat path " --strict-types -O2 --verify-ir: " (at r 1) (at r 2)))))
+
+;; Compile the bench and this suite, and emit the audio kernel.
+(def- build-inputs ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+  (let* ((root (ctx-root ctx))
+         (kernel (sh/exec-timeout 300 nil
+                   (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                         (sh/path-join root "examples/alien_os/desktop/desktop_audio_dsp.aln") "--out-dir" (ctx-dir ctx)) "")))
+    (and (strict-build root "bench/alien_os/desktop_dsp_bench.aln" (ctx-bench ctx))
+         (strict-build root "tests/os/run_os_desktop_dsp_bench_test.aln" (sh/path-join (ctx-dir ctx) "suite"))
+         (chk (and (fx= (at kernel 0) 0) (sh/file-p (ctx-wasm ctx))) (cat "audio kernel build: " (at kernel 2))))))
+
+;; ---- JavaScript bridge size and shape ----
+
+;; True when every line of src from pos is at most 120 columns, tab-free and holds at most one statement.
+(def- lines-ok ((src str) (pos i64) (row i64)) -> bool !io
+  (let ((end (string-find src "\n" pos)))
+    (if (fx< end 0)
+      (chk (fx= pos (len src)) "bridge must end with a newline")
+      (let ((line (sub src pos end)))
+        (if (and (fx<= (len line) 120) (not (has-text line "\t"))
+                 (or (has-text line "for (") (fx<= (count-text line ";" 0 0) 1)))
+          (lines-ok src (fx+ end 1) (fx+ row 1))
+          (chk nil (cat "bridge line " (str row) " is over 120 columns, has a tab or packs statements")))))))
+
+;; True when src contains none of the words.
+(def- lacks-all ((src str) (words (list str))) -> bool !io
+  (or (null words)
+      (and (chk (not (has-text src (car words))) (cat "bridge must leave '" (car words) "' to Alien"))
+           (lacks-all src (cdr words)))))
+
+;; The bridge stays at 180 readable lines, parses, and holds no digest, fixture, limit, pin or verdict logic.
+(def- check-bridge ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+  (let* ((path (bridge-path (ctx-root ctx)))
+         (src (read-file path))
+         (parsed (sh/exec-cmd (list (ctx-node ctx) "--check" path) "")))
+    (and (chk (fx<= (count-text src "\n" 0 0) 180) "bridge exceeds 180 lines")
+         (chk (fx>= (count-text src "\n\n" 0 0) 12) "bridge lost its blank lines")
+         (lines-ok src 0 1)
+         (chk (fx= (at parsed 0) 0) (cat "node --check: " (at parsed 2)))
+         (lacks-all src (list "sha256" "createHash" "Math.sin" "Math.cos" "console." "process.exit" "[PASS]" "pinned"
+                              "11468" "32767" "147" "process.env")))))
+
+;; ---- Passing run and report ----
+
+;; True when each text occurs in s after the previous one.
+(def- in-order ((s str) (pos i64) (texts (list str))) -> bool !io
+  (if (null texts) t
+    (let ((hit (string-find s (car texts) pos)))
+      (and (chk (fx>= hit 0) (cat "report lacks, or misplaces, " (car texts)))
+           (in-order s (fx+ hit (len (car texts))) (cdr texts))))))
+
+;; Report text in key order. Numbers that depend on host timing are checked by latency-ok.
+(def- report-texts ((wasm str)) -> (list str)
+  (list "{\n  \"schema\": \"alien.desktop.dsp_bench.v1\",\n  \"node_version\": \"v" "\",\n  \"wasm_sha256\": \""
+        (cat "\",\n  \"wasm_bytes\": " (str (len wasm)) ",\n  \"metric1_node_48k\": {\n    \"sampleRate\": 48000,")
+        "\"fixtureSha256\": \"89017071de3286d6337e126e7e82cb9b46868d7bcc2edf08811db761c44381c6\","
+        "\"warmupBlocks\": 100,\n    \"timedBlocks\": 1000,\n    \"p50Us\": " "\"p99Us\": " "\"meanUs\": "
+        "\"maxRms\": 0.28972,\n    \"maxVad\": 0.73821,\n    \"minVad\": 0\n  },"
+        "\"metric1_node_441k\": {\n    \"sampleRate\": 44100,"
+        "\"fixtureSha256\": \"5fbf8594bb76950a381ce583c2ce05f1f2b66bbb959bcc95e00bac4f2c73f3d8\","
+        "\"maxRms\": 0.28976,\n    \"maxVad\": 0.75181,\n    \"minVad\": 0\n  },"
+        (cat "\"acoustic_parity\": {\n    \"peakBand1kHz\": 7,\n    \"tonalVad\": 0.5923,\n    \"broadbandVad\": 0.4864,\n"
+             "    \"vadDelta\": 0.1059\n  },")
+        (cat "\"production_mailbox\": {\n    \"zeroImports\": true,\n    \"maxInFlightUnderStall\": 1,\n"
+             "    \"coalescedDrops\": 200\n  },")
+        (cat "\"metric3_controls\": {\n    \"seq48Distinct\": 80,\n    \"seq441Distinct\": 80,\n    \"passControls\": 2,\n"
+             "    \"failControls\": 7\n  },")
+        "\"browser_metrics\": "))
+
+;; True when a Metric 1 section has 0 < p50 < 150 us and p50 <= p99 < 250 us.
+(def- (latency-ok a) ((report (map str a)) (key str)) -> bool !io
+  (let* ((m (j/jget-map report key (map))) (p50 (j/jget-f64 m "p50Us" 1.0e9)) (p99 (j/jget-f64 m "p99Us" 1.0e9)))
+    (chk (and (f64> p50 0.0) (f64< p50 150.0) (not (f64< p99 p50)) (f64< p99 250.0))
+         (cat key " latency out of range"))))
+
+;; Check a written report against the kernel it was measured on.
+(def- report-ok ((ctx Ctx) (path str)) -> bool (!io !fs-ro)
+  (let* ((text (read-file path)) (report (cdr (j/decode text))))
+    (and (in-order text 0 (report-texts (read-file (ctx-wasm ctx))))
+         (chk (equal (sub text (fx- (len text) 3) (len text)) "\n}\n") "report does not end like JSON.stringify output")
+         (latency-ok report "metric1_node_48k")
+         (latency-ok report "metric1_node_441k"))))
+
+;; Expected stdout of a passing self-test without Chromium, apart from the two timed lines.
+(def- summary-texts () -> (list str)
+  (list "[PASS] CANONICAL-DSP-PCM-V2-SEQ: 80/80 distinct Int16 blocks at 48 kHz & 44.1 kHz (ref[0]=11468)\n"
+        "[PASS] Metric 1 Node v24 Wasm32 (48 kHz): p50=" "[PASS] Metric 1 Node v24 Wasm32 (44.1 kHz): p50="
+        "[PASS] Acoustic parity: 1 kHz peaks at band[7] at 48 & 44.1 kHz; VAD tonal=0.5923 vs broadband=0.4864 (delta=0.1059)\n"
+        "[PASS] BrokerResampler441To48: startup interpolant=1470 (exact 147/160), 2 cross-block chunks & 87-block oracle verified\n"
+        "[PASS] Production mailbox: 0 static/dynamic imports, monotonic seq ACK, full-memory scrub on retire/trap, backlog <= 1\n"
+        (cat "[PASS] Metric 3 controls: 2/2 passing (preroll/postroll + 87 oracle-verified 48k blocks) + 7/7 failing controls "
+             "(incl. sparse-array hole) verified\n")
+        "[PASS] Self-test: timed input restarts at fixture block 0 with 564 and 519 signal blocks at 48 & 44.1 kHz\n"
+        "[PASS] Self-test: 49 further planted-fault and acceptance controls verified\n"
+        "[SKIP] Metric 2/3 Chromium OfflineAudioContext/AudioContext: Playwright Chromium package not installed\n"
+        "[PASS] desktop_dsp_bench: all checks passed\n"))
+
+;; Run the repository's bench through alien-run with --self-test and a report in a directory it must create. Host noise
+;; is retried as in run-settled.
+(def- check-pass ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+  (let* ((root (ctx-root ctx))
+         (dir (sh/path-join (ctx-dir ctx) "new/dir"))
+         (out (sh/path-join dir "report.json"))
+         (env (cons (cons "NODE_BIN" (ctx-node ctx)) (no-browser-env ctx)))
+         (argv (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                     (sh/path-join root "bench/alien_os/desktop_dsp_bench.aln")
+                     "--wasm" (ctx-wasm ctx) (cat "--out-json=" out) "--self-test"))
+         (r (settled (lambda () -> (tuple i64 str str) (sh/exec-timeout 300 env argv "")) "" 5)))
+    (and (chk (fx= (at r 0) 0) (cat "bench failed: " (at r 2)))
+         (in-order (at r 1) 0 (summary-texts))
+         (report-ok ctx out)
+         (chk (fx= (len (sys-readdir dir)) 1) "report publication left a temporary file"))))
+
+;; ---- Command line, pins and inputs ----
+
+;; Require each argument list to fail before any metric runs.
+(def- argv-cases ((ctx Ctx) (cases (list (pair str (list str)))) (ok bool)) -> bool (!io !fs-ro !exec)
+  (if (null cases) ok
+    (let* ((want (car (car cases))) (args (cdr (car cases))) (r (run-bench ctx (ctx-root ctx) nil args))
+           (hit (expect-fail (format-sexp args) r want)))
+      (argv-cases ctx (cdr cases) (and hit (equal (at r 1) "") ok)))))
+
+;; Malformed kernels behind a valid header: file name, section bytes and wanted error. The first length is a ten-byte
+;; LEB128, which is negative when decoded into 64 bits.
+(def- bad-kernels () -> (list (tuple str str str))
+  (let ((export (cat (bytes-byte 7) (bytes-byte 11) (bytes-byte 1) (bytes-byte 7) "process" (hex "0000"))))
+    (list (vec "negative.wasm" (hex "01ffffffffffffffffff01") "LEB128 integer exceeds u32")
+          (vec "wide.wasm" (hex "018080808010") "LEB128 integer exceeds u32")
+          (vec "cut.wasm" (hex "018080") "truncated LEB128 integer")
+          (vec "section.wasm" (hex "010500") "section out of bounds")
+          (vec "name.wasm" (hex "0703017f00") "export name out of bounds")
+          (vec "index.wasm" (cat export (hex "0a0100")) "no code for exported function process")
+          (vec "body.wasm" (cat export (hex "0a02017f")) "function body out of bounds"))))
+
+;; Bytes named by lowercase hex digits.
+(def- hex ((s str)) -> str
+  (if (equal s "") ""
+    (let ((digit (lambda ((c i64)) -> i64 (if (fx>= c 97) (fx- c 87) (fx- c 48)))))
+      (cat (bytes-byte (fx+ (fx* 16 (funcall digit (byte s 0))) (funcall digit (byte s 1)))) (hex (sub s 2 (len s)))))))
+
+;; Write each malformed kernel and return its --wasm command line and wanted error.
+(def- kernel-cases ((ctx Ctx) (rows (list (tuple str str str)))) -> (list (pair str (list str))) !fs
+  (if (null rows) nil
+    (let* ((row (car rows)) (path (sh/path-join (ctx-dir ctx) (at row 0))))
+      (write-file path (cat (hex "0061736d01000000") (at row 1)))
+      (cons (cons (cat "malformed WebAssembly module: " (at row 2)) (list "--wasm" path))
+            (kernel-cases ctx (cdr rows))))))
+
+;; Malformed options, pins and kernels, including pins from the environment.
+(def- check-cli ((ctx Ctx)) -> bool (!io !fs !exec)
+  (let* ((sha "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (bad (sh/path-join (ctx-dir ctx) "bad.wasm"))
+         (_w (write-file bad "not a WebAssembly module"))
+         (cli (argv-cases ctx
+                (list (cons "Unknown or malformed argument: --require-brower" (list "--require-brower"))
+                      (cons "Unknown or malformed argument: extra" (list "extra"))
+                      (cons "Unknown or malformed argument: --self-test=1" (list "--self-test=1"))
+                      (cons "--wasm requires a non-empty argument" (list "--wasm"))
+                      (cons "--out-json requires a non-empty argument" (list "--out-json" "--self-test"))
+                      (cons "--pin-chromium-sha256 requires a non-empty argument" (list "--pin-chromium-sha256" ""))
+                      (cons "--pin-chromium-version requires a non-empty argument" (list "--pin-chromium-version="))
+                      (cons "Invalid Chromium SHA-256 pin" (list "--pin-chromium-sha256" "deadbeef"))
+                      (cons "Invalid Chromium SHA-256 pin" (list "--pin-chromium-sha256" (cat (sub sha 0 63) "g")))
+                      (cons "Invalid Chromium version pin" (list "--pin-chromium-version" "130.0."))
+                      (cons "requires a 64-hex Chromium pin" (list "--require-browser" "--pin-chromium-version" "130"))
+                      (cons "requires a Chromium version pin" (list "--require-browser" "--pin-chromium-sha256" sha))
+                      (cons "missing Wasm file: /nonexistent/dsp.wasm" (list "--wasm" "/nonexistent/dsp.wasm"))
+                      (cons "not a WebAssembly 1.0 module" (list "--wasm" bad))) t))
+         (kernels (argv-cases ctx (kernel-cases ctx (bad-kernels)) t))
+         (env (expect-fail "environment pin"
+                (run-bench ctx (ctx-root ctx) (list (cons "PINNED_CHROMIUM_SHA256" "xyz")) (list "--wasm" (ctx-wasm ctx)))
+                "Invalid Chromium SHA-256 pin"))
+         (env-version (expect-fail "environment version pin"
+                        (run-bench ctx (ctx-root ctx) (list (cons "PINNED_CHROMIUM_VERSION" "130.0."))
+                          (list "--wasm" (ctx-wasm ctx)))
+                        "Invalid Chromium version pin"))
+         (r (run-settled ctx (ctx-root ctx) nil
+              (list "--require-browser" "--pin-chromium-sha256" sha "--pin-chromium-version" "130") ""))
+         (none (expect-fail "--require-browser without Chromium" r
+                 "[FAIL] --require-browser set but Metric 2/3 did not run in Chromium (Playwright Chromium package not installed)")))
+    (and cli kernels env env-version none
+         (chk (has-text (at r 1) "[SKIP] Metric 2/3 Chromium") "missing Chromium was not reported as a skip"))))
+
+;; ---- Planted bugs ----
+
+;; Bugs in the shipped DSP worklet, each breaking one mailbox, scrub or meter guarantee.
+(def- adsp-mutants () -> (list Mutant)
+  (let ((f "desktop_adsp_processor.mjs"))
+    (list
+      (make-Mutant "dynamic import" f "export function instantiate" "const lazy = () => import('./x.mjs');\nexport function instantiate"
+                   "MUST contain ZERO static or dynamic ES import statements")
+      (make-Mutant "unbounded snapshots" f "if (this.meterInFlight === 0) this._postSnap(post);" "if (true) this._postSnap(post);"
+                   "backlog exceeded 1")
+      (make-Mutant "any seq acknowledges" f " && m.seq === this.outstandingSeq" "" "mismatched seq or epoch ACK")
+      (make-Mutant "any epoch acknowledges" f " && m.epoch === this.epoch" "" "mismatched seq or epoch ACK")
+      (make-Mutant "replayed ACK clears" f "&& m.seq === this.outstandingSeq" "&& (m.seq === 1 || m.seq === this.outstandingSeq)"
+                   "duplicate ACK replay")
+      (make-Mutant "stale output tail" f "if (m < dst.length) dst.fill(0, m);" "" "Unwritten output lane not zeroed")
+      (make-Mutant "retire keeps memory" f "scrubMem(this.wasm.ex?.memory); " "" "retire full-memory scrub failed")
+      (make-Mutant "ack before scrub" f "this.scrubState(); post({ type: 'retire_ack', epoch: this.epoch });"
+                   "post({ type: 'retire_ack', epoch: this.epoch }); this.scrubState();" "retire full-memory scrub failed")
+      (make-Mutant "repeated retire_ack" f "if (!this.retired) { this.retired = true;" "{ this.retired = true;" "Duplicate retire")
+      (make-Mutant "trap skips scrub" f "this.failed = true; this.scrubState(); post(" "this.failed = true; post(" "Trap scrub")
+      (make-Mutant "attach after failure" f "if (this.retired || this.failed) throw" "if (this.retired) throw" "Trap scrub")
+      (make-Mutant "detached view aborts scrub" f "try { v?.fill(0); } catch (_) {}" "v?.fill(0);" "Production mailbox step 16 threw")
+      (make-Mutant "retire keeps bands" f "scrubState() { this.latestBands.fill(0);" "scrubState() {"
+                   "retire full-memory scrub failed")
+      (make-Mutant "retired output keeps samples" f "if (this.retired || this.failed) { zOuts(outs); return false; }"
+                   "if (this.retired || this.failed) return false;" "retired output zeroing failed")
+      (make-Mutant "init after failure" f "if (this.ctrl.retired || this.ctrl.failed) this._post"
+                   "if (this.ctrl.retired) this._post" "not rejected as terminal")
+      (make-Mutant "init after retirement" f "if (this.ctrl.retired || this.ctrl.failed) this._post"
+                   "if (this.ctrl.failed) this._post" "not rejected as terminal")
+      (make-Mutant "text seq" f "epoch: this.epoch, seq, bands" "epoch: this.epoch, seq: String(seq), bands"
+                   "backlog exceeded 1")
+      (make-Mutant "text epoch" f "post({ type: 'retire_ack', epoch: this.epoch });"
+                   "post({ type: 'retire_ack', epoch: String(this.epoch) });" "retire full-memory scrub failed")
+      (make-Mutant "mismatched ACK throws" f "if (m.type === 'retire') {"
+                   "if (m.seq === 99) throw new Error('bad ack');\n    if (m.type === 'retire') {"
+                   "Production mailbox step 2 threw: bad ack")
+      (make-Mutant "duplicate retire throws" f "if (!this.retired) { this.retired = true;"
+                   "if (this.retired) throw new Error('again'); { this.retired = true;"
+                   "Production mailbox step 9 threw: again")
+      (make-Mutant "stream throws" f "if (!Number.isFinite(fi) || fi < 0) return"
+                   "if (fi === 38400) throw new Error('mid');\n    if (!Number.isFinite(fi) || fi < 0) return"
+                   "err worklet: step 1 threw: mid")
+      (make-Mutant "stream throws after window_done" f "if (this.fOrigin < 0 || this.windowDoneSent) return true;"
+                   "if (this.windowDoneSent) throw new Error('late');\n    if (this.fOrigin < 0) return true;"
+                   "err worklet: step 1 threw: late")
+      (make-Mutant "kernel call fails after window_done" f "const rc = ex.process(QUANT);"
+                   "if (this.windowDoneSent) throw new Error('late'); const rc = ex.process(QUANT);"
+                   "err worklet: step 1 did not return true")
+      (make-Mutant "stream stops after window_done" f "if (this.fOrigin < 0 || this.windowDoneSent) return true;"
+                   "if (this.windowDoneSent) return false;\n    if (this.fOrigin < 0) return true;"
+                   "err worklet: step 1 did not return true")
+      (make-Mutant "repeated window_done" f "post({ type: 'window_done', end_frame: fi, f_origin: this.fOrigin });"
+                   "for (let k = 0; k < 2; k++) post({ type: 'window_done', end_frame: fi, f_origin: this.fOrigin });"
+                   "err worklet: step 1 posted 502 messages, want 501")
+      (make-Mutant "stray dsp_error" f "post({ type: 'meter', q:"
+                   (cat "if (this.nextBenchQ === 250) post({ type: 'dsp_error', epoch: this.epoch, detail: 'stray' });\n"
+                        "        post({ type: 'meter', q:")
+                   "err worklet: step 1 posted 502 messages, want 501")
+      (make-Mutant "second snapshot on empty input" f "if (this.meterInFlight === 0) this._postSnap(post);"
+                   "if (this.meterInFlight === 0 || !in0?.length) this._postSnap(post);" "in-flight snapshot on empty input")
+      (make-Mutant "empty input drops the pending snapshot" f "this.hasPendingSnapshot = true; this.coalescedDrops++;"
+                   "this.hasPendingSnapshot = in0?.length > 0; this.coalescedDrops++;" "in-flight snapshot on empty input")
+      (make-Mutant "failed init keeps memory" f "scrubMem(ex.memory); throw err;" "throw err;" "Failed post-init validation")
+      (make-Mutant "init without bytes" f "this._fail('init_wasm_missing_bytes')" "this._post({ type: 'dsp_ready' })"
+                   "init_wasm without bytes did not fail closed")
+      (make-Mutant "sparse bands" f "bands: Array.from({ length: CH_OUT }, (_, c) => fin0(outViews[c][sIdx]))"
+                   "bands: Object.assign(new Array(CH_OUT), { 0: 0.25 })" "err missing_meter_quanta: missing=500")
+      (make-Mutant "NaN band" f "fin0(outViews[c][sIdx])" "(c === 5 ? NaN : outViews[c][sIdx])" "err missing_meter_quanta: missing=500")
+      (make-Mutant "duplicated quantum" f "q: this.nextBenchQ++," "q: this.nextBenchQ++ === 250 ? 249 : this.nextBenchQ - 1,"
+                   "err meter_out_of_order")
+      (make-Mutant "no window_done" f "post({ type: 'window_done'" "post({ type: 'window_end'" "err window_done_timeout"))))
+
+;; Bugs in the shipped PCM worklet, and in the bridge that reports kernel traces.
+(def- stream-mutants () -> (list Mutant)
+  (let ((f "desktop_worklet.mjs") (b "desktop_dsp_bench.mjs"))
+    (list
+      (make-Mutant "wrong PCM scale" f "this.buf[this.fill++] = (s * 32767) | 0;" "this.buf[this.fill++] = (s * 32766) | 0;"
+                   "err pcm_mismatch block=0")
+      (make-Mutant "silent PCM" f "this.buf[this.fill++] = (s * 32767) | 0;" "this.buf[this.fill++] = 0;" "err pcm_truncated: idx0=-1")
+      (make-Mutant "short PCM blocks" f "const out = new Int16Array(this.buf);" "const out = this.buf.slice(0, 959);"
+                   "Metric 3 PASS control 1")
+      (make-Mutant "lost credits" f "this.available = Math.min(this.maxCredits, this.available + 1);" "" "err pcm_truncated")
+      (make-Mutant "unlimited credits" f "this.permanentlyHeld || this.available <= 0" "this.permanentlyHeld"
+                   "FAIL control 3 (delayed return_credit) unexpectedly passed")
+      (make-Mutant "PCM stream throws" f "if (this.ctrl.retiring) return false;"
+                   "if (this.ctrl.retiring) return false;\n      if (currentFrame === 77696) throw new Error('pcm');"
+                   "err worklet: step 4 threw: pcm")
+      (make-Mutant "stray PCM post" f "if (this.ctrl.retiring) return false;"
+                   "if (this.ctrl.retiring) return false;\n      if (currentFrame === 38400) this.port.postMessage({ type: 'note' });"
+                   "err worklet: step 4 posted 82 messages, want 81")
+      (make-Mutant "PCM stream stops" f "if (this.ctrl.retiring) return false;"
+                   "if (this.ctrl.retiring || currentFrame >= 77824) return false;" "err worklet: step 4 did not return true")
+      (make-Mutant "retire_ack before any credit" f "this.ctrl.beginRetire();"
+                   (cat "this.ctrl.beginRetire();\n          this.ctrl.retiredAcked = true;\n"
+                        "          this.port.postMessage({ type: 'retire_ack', epoch: this.ctrl.epoch });")
+                   "retire_ack did not wait for the last outstanding credit")
+      (make-Mutant "retire_ack one credit early" f "this.ctrl.releaseCredit(m.epoch);"
+                   "this.ctrl.releaseCredit(m.epoch);\n          if (this.ctrl.inFlight === 1) this.ctrl.inFlight = 0;"
+                   "retire_ack did not wait for the last outstanding credit")
+      (make-Mutant "retire_ack for every credit" f "this.ctrl.releaseCredit(m.epoch);"
+                   (cat "this.ctrl.releaseCredit(m.epoch);\n          if (this.ctrl.retiring && this.ctrl.inFlight > 0) "
+                        "this.port.postMessage({ type: 'retire_ack', epoch: this.ctrl.epoch });")
+                   "retire_ack did not wait for the last outstanding credit")
+      (make-Mutant "stray post before retire_ack" f "this.ctrl.releaseCredit(m.epoch);"
+                   (cat "this.ctrl.releaseCredit(m.epoch);\n          if (this.ctrl.retiring && this.ctrl.inFlight > 0) "
+                        "this.port.postMessage({ type: 'note' });")
+                   "retire_ack did not wait for the last outstanding credit")
+      (make-Mutant "no PCM retire_ack" f "this.retiredAcked = true;" "return { ok: false };" "err window_done_timeout")
+      (make-Mutant "slow kernel" b "rc[i] = ex.process(QUANTUM);" "rc[i] = ex.process(QUANTUM);\n    while (performance.now() - t0 < 0.2);"
+                   "latency regression")
+      (make-Mutant "slow tail" b "rc[i] = ex.process(QUANTUM);"
+                   "rc[i] = ex.process(QUANTUM);\n    while (i % 50 === 0 && performance.now() - t0 < 0.3);"
+                   "latency regression")
+      (make-Mutant "warmup shifts the timed input" b "(i < warmup ? i : i - warmup)" "i"
+                   "Metric 1(48000) input sequence: block 100 is not the expected fixture block")
+      (make-Mutant "no input energy" b "return { rc, us, energy, lanes" "return { rc, us, lanes"
+                   "input sequence: missing or non-finite block energy")
+      (make-Mutant "tone scored like noise" b "outViews[ch][QUANTUM - 1];" "ch === 1 ? 0.5 : outViews[ch][QUANTUM - 1];"
+                   "VAD did not distinguish tonal vs broadband")
+      (make-Mutant "peak band moves with the rate" b "outViews[ch][QUANTUM - 1];"
+                   "ch === 2 && rate === 44100 ? 99 : outViews[ch][QUANTUM - 1];" "1 kHz peak band mismatch across rates")
+      (make-Mutant "missing posts" b "posts: node.posts, " "" "Production mailbox step 0 returned no posts list")
+      (make-Mutant "null posts" b "posts: node.posts, " "posts: null, " "Production mailbox step 0 returned no posts list")
+      (make-Mutant "missing capture posts" b "posts: node.posts, " "posts: steps.length === 23 ? node.posts : null, "
+                   "err worklet: step 0 returned no posts list")
+      (make-Mutant "missing node_version" b "node_version: process.version, " "" "returned no node_version")
+      (make-Mutant "numeric node_version" b "node_version: process.version, " "node_version: 24, " "returned no node_version")
+      (make-Mutant "empty discovery reply" b "return { found: Boolean(chromium), executable:"
+                   "return {};\n  if (!executable) return { found: Boolean(chromium), executable:"
+                   "Metric 2/3 Chromium error: malformed Playwright discovery reply")
+      (make-Mutant "text found" b "found: Boolean(chromium)" "found: String(Boolean(chromium))"
+                   "Metric 2/3 Chromium error: malformed Playwright discovery reply")
+      (make-Mutant "failing kernel" b "rc[i] = ex.process(QUANTUM);" "rc[i] = ex.process(QUANTUM) || 7;" "process returned a nonzero code")
+      (make-Mutant "NaN kernel output" b "outViews[ch][QUANTUM - 1];" "ch === 3 ? NaN : outViews[ch][QUANTUM - 1];" "non-finite or missing")
+      (make-Mutant "silent kernel output" b "outViews[ch][QUANTUM - 1];" "0;" "expected active RMS > 0.01"))))
+
+;; Write one file of the sandbox tree, replacing old by new when it is the mutated one; false unless old occurs once.
+(def- plant ((src str) (dst str) (m Mutant) (file str)) -> bool (!io !fs)
+  (let ((text (read-file src)) (old (mutant-old m)))
+    (if (not (equal (mutant-file m) file))
+      (write-file dst text)
+      (let ((hit (string-find text old 0)))
+        (and (chk (fx= (count-text text old 0 0) 1) (cat "mutant '" (mutant-name m) "' does not match exactly once"))
+             (write-file dst (cat (sub text 0 hit) (mutant-new m) (sub text (fx+ hit (len old)) (len text)))))))))
+
+;; Copy the bridge and both worklets into the sandbox root with one bug planted.
+(def- plant-tree ((ctx Ctx) (box str) (m Mutant)) -> bool (!io !fs)
+  (let ((root (ctx-root ctx)) (adsp "desktop_adsp_processor.mjs") (pcm "desktop_worklet.mjs"))
+    (and (sh/mkdir-p (sh/dirname (bridge-path box)))
+         (sh/mkdir-p (sh/dirname (web-path box pcm)))
+         (plant (bridge-path root) (bridge-path box) m "desktop_dsp_bench.mjs")
+         (plant (web-path root adsp) (web-path box adsp) m adsp)
+         (plant (web-path root pcm) (web-path box pcm) m pcm))))
+
+;; Every mutant must fail with its own error; returns false if any survives.
+(def- kill-mutants ((ctx Ctx) (box str) (ms (list Mutant)) (ok bool)) -> bool (!io !fs !exec)
+  (if (null ms) ok
+    (let* ((m (car ms))
+           (want (mutant-want m))
+           (hit (and (plant-tree ctx box m)
+                     (expect-fail (cat "mutant '" (mutant-name m) "'") (run-settled ctx box nil nil want) want))))
+      (kill-mutants ctx box (cdr ms) (and hit ok)))))
+
+;; The unmodified sandbox must pass, a commented-out import must stay legal, and every planted bug must be caught.
+(def- check-mutants ((ctx Ctx)) -> bool (!io !fs !exec)
+  (let* ((box (sh/path-join (ctx-dir ctx) "box"))
+         (comment (make-Mutant "commented import" "desktop_adsp_processor.mjs" "export function instantiate"
+                               "// import x from 'y';\n/* import('z') */ export function instantiate" ""))
+         (r (if (plant-tree ctx box comment) (run-settled ctx box nil nil "") (vec 1 "" "sandbox not written"))))
+    (and (chk (fx= (at r 0) 0) (cat "sandbox control failed: " (at r 2)))
+         (kill-mutants ctx box (append (adsp-mutants) (stream-mutants)) t))))
+
+;; ---- Browser stage ----
+
+;; Stub Playwright package: launch runs the given statement, then returns a browser with this version and page result.
+(def- stub-playwright ((on-launch str) (version str) (page str)) -> str
+  (cat "import fs from 'node:fs';\n"
+       "const page = { route: async () => {}, goto: async () => {},\n"
+       "  evaluate: async (fn, { rate, audio, wasm }) => {\n"
+       "    if (typeof fn !== 'function' || audio.length !== rate || !(wasm.length > 0)) throw new Error('bad input');\n"
+       "    return { sampleRate: rate, offlineMs: 1.254, renderedFrames: rate, snapshots: 2, rtReady: true, " page " };\n  } };\n"
+       "export const chromium = { executablePath: () => '/nonexistent/chromium',\n"
+       "  launch: async ({ executablePath }) => {\n    " on-launch "\n"
+       "    return { version: () => '" version "', newPage: async () => page, close: async () => {} };\n  } };\n"))
+
+;; Run the bench against a stub Playwright and a stand-in executable, with more environment, returning the result.
+(def- run-stub ((ctx Ctx) (stub str) (bin str) (more EnvPairs) (args (list str))) -> (tuple i64 str str) (!fs !exec)
+  (let ((pkg (sh/path-join (ctx-dir ctx) "stub")))
+    (sh/mkdir-p pkg)
+    (write-file (sh/path-join pkg "index.mjs") stub)
+    (write-file (sh/path-join pkg "chromium") "stand-in executable\n")
+    (run-settled ctx (ctx-root ctx)
+      (cons (cons "PLAYWRIGHT_CORE_PATH" pkg) (cons (cons "PLAYWRIGHT_CHROMIUM_BIN" bin) more)) args "")))
+
+;; Browser faults: label, Playwright stub, executable, extra arguments and wanted error. Each row must fail.
+(type FaultRow (tuple str str str (list str) str))
+
+;; True when every faulted browser run fails with its own error.
+(def- browser-faults ((ctx Ctx) (rows (list FaultRow)) (ok bool)) -> bool (!io !fs !exec)
+  (if (null rows) ok
+    (let* ((row (car rows)) (r (run-stub ctx (at row 1) (at row 2) nil (at row 3))))
+      (browser-faults ctx (cdr rows) (and (expect-fail (at row 0) r (at row 4)) ok)))))
+
+;; Digest, version, file, swap, launch and page faults. bin is the stand-in executable and sha its digest.
+(def- fault-rows ((ctx Ctx) (bin str) (sha str)) -> (list FaultRow)
+  (let* ((version "130.0.6723.58")
+         (good (stub-playwright "" version ""))
+         (page (lambda ((fault str)) -> str (stub-playwright "" version fault)))
+         (at-48k "Chromium Metric 2/3 failed at 48000 Hz"))
+    (list
+      (vec "wrong digest" good bin (list "--pin-chromium-sha256" (cat "0" (sub sha 1 64))) "SHA-256 mismatch")
+      (vec "wrong version" good bin (list "--pin-chromium-version" "13") "Chromium version mismatch")
+      (vec "odd version" (stub-playwright "" "130.0" "") bin nil "Unexpected Chromium browser.version() format")
+      (vec "directory executable" good (ctx-dir ctx) nil "not a regular file")
+      (vec "swapped executable" (stub-playwright "fs.appendFileSync(executablePath, 'x');" version "") bin nil "TOCTOU")
+      (vec "launch error" (stub-playwright "throw new Error('no sandbox');" version "") bin nil "no sandbox")
+      (vec "worklet never ready" (page "rtReady: false") bin nil at-48k)
+      (vec "no snapshots" (page "snapshots: 0") bin nil at-48k)
+      (vec "short render" (page "renderedFrames: 44100") bin nil at-48k))))
+
+;; A device and a FIFO as the executable must be refused without being read, and leave no work directory behind.
+(def- check-special-files ((ctx Ctx) (good str)) -> bool (!io !fs !exec)
+  (let* ((fifo (sh/path-join (ctx-dir ctx) "fifo"))
+         (scratch (sh/path-join (ctx-dir ctx) "scratch"))
+         (made (sh/exec-cmd (list "mkfifo" fifo) ""))
+         (_dir (sh/mkdir-p scratch))
+         (refuse (lambda ((bin str)) -> bool
+                   (let ((start (sys-time-ns)) (r (run-stub ctx good bin (list (cons "TMPDIR" scratch)) nil)))
+                     (and (expect-fail bin r (cat "Chromium executable is not a regular file: " bin))
+                          (chk (fx< (fx- (sys-time-ns) start) 60000000000) (cat bin " was not refused quickly"))
+                          (chk (null (sys-readdir scratch)) (cat bin " left a work directory behind")))))))
+    (and (chk (fx= (at made 0) 0) (cat "mkfifo: " (at made 2))) (refuse "/dev/zero") (refuse fifo))))
+
+;; Playwright installed where Node resolves it by name is used by default and ignored under
+;; PLAYWRIGHT_DISABLE_AUTODISCOVER, so a missing package and a missing executable stay distinct on every host.
+(def- check-discovery ((ctx Ctx) (good str)) -> bool (!io !fs !exec)
+  (let* ((box (sh/path-join (ctx-dir ctx) "installed"))
+         (pkg (sh/path-join box "node_modules/playwright"))
+         (skip (lambda ((isolated str) (want str)) -> bool
+                 (let ((r (run-settled ctx box (list (cons "PLAYWRIGHT_DISABLE_AUTODISCOVER" isolated)
+                                                     (cons "PLAYWRIGHT_CHROMIUM_BIN" "")) nil "")))
+                   (chk (and (fx= (at r 0) 0) (has-text (at r 1) (cat "AudioContext: " want "\n")))
+                        (cat "discovery wanted a skip with '" want "': " (at r 1) (at r 2)))))))
+    (and (plant-tree ctx box (make-Mutant "none" "" "" "" ""))
+         (sh/mkdir-p pkg)
+         (write-file (sh/path-join pkg "package.json") "{ \"name\": \"playwright\", \"exports\": \"./index.mjs\" }\n")
+         (write-file (sh/path-join pkg "index.mjs") good)
+         (skip "" "Chromium executable not found: /nonexistent/chromium")
+         (skip "1" "Playwright Chromium package not installed"))))
+
+;; Pins from the environment must reach the launch check, and a missing executable must fail --require-browser.
+(def- check-env-pins ((ctx Ctx) (good str) (bin str) (sha str) (pins (list str))) -> bool (!io !fs !exec)
+  (and (expect-fail "version pin from the environment"
+         (run-stub ctx good bin (list (cons "PINNED_CHROMIUM_VERSION" "13")) nil) "Chromium version mismatch")
+       (expect-fail "digest pin from the environment"
+         (run-stub ctx good bin (list (cons "PINNED_CHROMIUM_SHA256" (sub (cat "0" sha) 0 64))) nil)
+         "SHA-256 mismatch")
+       (expect-fail "--require-browser without an executable" (run-stub ctx good "/nonexistent/chromium" nil pins)
+         "did not run in Chromium (Chromium executable not found: /nonexistent/chromium)")))
+
+;; Pinned stub runs must pass and report, also under a German locale, which translates stat's file types where message
+;; catalogs are installed; digest, version, swap, file-type and page faults must each fail.
+(def- check-browser ((ctx Ctx)) -> bool (!io !fs !exec)
+  (let* ((bin (sh/path-join (ctx-dir ctx) "stub/chromium"))
+         (out (sh/path-join (ctx-dir ctx) "browser.json"))
+         (sha "c993e05ada15f294822f7b73253eda8420fb2b711fdb5e3742270421a1cab281")
+         (good (stub-playwright "" "130.0.6723.58" ""))
+         (pins (list "--require-browser" "--pin-chromium-sha256" sha "--pin-chromium-version" "130.0"))
+         (r (run-stub ctx good bin nil (cons "--out-json" (cons out pins))))
+         (german (run-stub ctx good bin (list (cons "LANGUAGE" "de") (cons "LC_ALL" "en_US.UTF-8")) pins))
+         (gone (run-stub ctx good "/nonexistent/chromium" nil nil)))
+    (and (chk (fx= (at r 0) 0) (cat "stub browser run failed: " (at r 2)))
+         (chk (has-text (at r 1) (cat "[PASS] Metric 2/3 Chromium (130.0.6723.58, sha256=" (sub sha 0 12) "...): ")) "no browser line")
+         (in-order (read-file out) 0
+           (list "\"browser_metrics\": {\n    \"status\": \"passed\",\n    \"executable_path\": \"" "/stub/chromium\","
+                 (cat "\"executable_sha256\": \"" sha "\",\n    \"browser_version\": \"130.0.6723.58\",")
+                 "\"rates\": {\n      \"44100\": {\n        \"sampleRate\": 44100,\n        \"offlineMs\": 1.25,"
+                 "\"48000\": {" "\"renderedFrames\": 48000,\n        \"snapshots\": 2,\n        \"rtReady\": true\n      }\n    }\n  }\n}"))
+         (chk (fx= (at german 0) 0) (cat "stub browser run under LANGUAGE=de failed: " (at german 2)))
+         (chk (and (fx= (at gone 0) 0) (has-text (at gone 1) "Chromium executable not found: /nonexistent/chromium"))
+              "missing executable was not reported as a skip")
+         (check-env-pins ctx good bin sha pins)
+         (check-special-files ctx good)
+         (check-discovery ctx good)
+         (browser-faults ctx (fault-rows ctx bin sha) t))))
+
+;; Run real Chromium unpinned, then require it again under the digest and version the first report recorded.
+(def- check-live ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+  (let* ((env (list (cons "PLAYWRIGHT_DISABLE_AUTODISCOVER" "")
+                    (cons "PLAYWRIGHT_CORE_PATH" (or (sh/getenv "PLAYWRIGHT_CORE_PATH") ""))
+                    (cons "PLAYWRIGHT_CHROMIUM_BIN" (or (sh/getenv "PLAYWRIGHT_CHROMIUM_BIN") ""))))
+         (out (sh/path-join (ctx-dir ctx) "live.json"))
+         (r (run-settled ctx (ctx-root ctx) env (list "--out-json" out) "")))
+    (and (chk (and (fx= (at r 0) 0) (has-text (at r 1) "[PASS] Metric 2/3 Chromium (")) (cat "live Chromium: " (at r 1) (at r 2)))
+         (let* ((report (cdr (j/decode (read-file out))))
+                (b (j/jget-map report "browser_metrics" (map)))
+                (pinned (run-settled ctx (ctx-root ctx) env
+                          (list "--require-browser" "--pin-chromium-sha256" (j/jget-str b "executable_sha256" "")
+                                "--pin-chromium-version" (j/jget-str b "browser_version" "")) "")))
+           (chk (fx= (at pinned 0) 0) (cat "pinned live Chromium: " (at pinned 2)))))))
+
+;; ---- Entry point ----
+
+;; Run one group and print its result.
+(def- (group !e) ((label str) (ok (fn () bool !e))) -> bool (!io !e)
+  (if (ok) (progn (print (cat "[PASS] " label)) t) (chk nil label)))
+
+;; Run every group, stopping at the first failure.
+(def- run-suite ((ctx Ctx) (live bool)) -> i64 (!io !fs !exec)
+  (if (and (group "strict -O2 --verify-ir builds and audio kernel" (lambda () -> bool (build-inputs ctx)))
+           (group "JavaScript bridge: at most 180 readable lines and no verdict logic" (lambda () -> bool (check-bridge ctx)))
+           (group "self-test summary and alien.desktop.dsp_bench.v1 report" (lambda () -> bool (check-pass ctx)))
+           (group "command-line, pin and kernel failures" (lambda () -> bool (check-cli ctx)))
+           (group (cat (str (len (append (adsp-mutants) (stream-mutants)))) " planted worklet and bridge bugs caught")
+             (lambda () -> bool (check-mutants ctx)))
+           (group "browser discovery, pins, special files, swaps and page faults (stub Playwright)" (lambda () -> bool (check-browser ctx)))
+           (or (not live) (group "live Chromium, unpinned and pinned" (lambda () -> bool (check-live ctx)))))
+    (progn
+      (print (cat "[PASS] run_os_desktop_dsp_bench_test: all groups passed" (if live "" " (live Chromium not requested)")))
+      0)
+    1))
+
+;; Locate the repository and node, then run the suite in a private directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (script (or (sh/getenv "ALIEN_SCRIPT_PATH") ""))
+         (root (if (equal script "") (or (sh/cwd) ".") (sh/dirname (sh/dirname (sh/dirname script)))))
+         (named (or (sh/getenv "NODE_BIN") ""))
+         (node (if (equal named "") (or (sh/which "node") "") named)))
+    (cond
+      ((not (or (null args) (equal args (list "--live-browser"))))
+       (print-err "usage: run_os_desktop_dsp_bench_test.aln [--live-browser]") 2)
+      ((equal node "") (print "[SKIP] run_os_desktop_dsp_bench_test: node not found") 0)
+      (t
+       (sh/with-temp-dir "alien-dsp-test"
+         (lambda ((dir str)) -> i64
+           (run-suite (make-Ctx root node (sh/path-join dir "bench") (sh/path-join dir "alien_audio_dsp.unshared.wasm") dir)
+                      (not (null args)))))))))

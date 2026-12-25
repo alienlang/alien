@@ -1,0 +1,338 @@
+;;; bench/alien_os/desktop_dsp_fixtures.aln -- Deterministic PCM fixtures for the desktop DSP bench.
+;;; Pure (--caps none): CANONICAL-DSP-PCM-V2 and its 80-block sequence, the acoustic parity signals, the 44.1 -> 48 kHz
+;;; broker resampler with its closed-form oracle, and Wasm fault modules. Audio is raw little-endian f32 or Int16
+;;; bytes, so digests, bridge files and comparisons all use one representation.
+
+(module desktop_dsp_fixtures
+  (export quantum seq-blocks seq-frames hex-sha256 canonical-pcm canonical-error
+          Seq seq-f32 seq-ref make-seq-fixture seq-error seq-stream sine broadband quantum-energy i16-at i16-bytes
+          Resampler resampler-new resampler-push resample-oracle resampler-error with-export-body)
+  (import ml.math_pure :as mp)
+
+  ;; Samples per AudioWorklet render quantum.
+  (def quantum () -> i64 128)
+
+  ;; Samples per 20 ms PCM block at 48 kHz.
+  (def block-samples () -> i64 960)
+
+  ;; Blocks in the sequence fixture.
+  (def seq-blocks () -> i64 80)
+
+  ;; Audible samples in the sequence fixture.
+  (def seq-frames () -> i64 76800)
+
+  ;; Lowercase hex digit.
+  (def- hex-digit ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Append raw digest bytes as hex.
+  (def- hex-loop ((raw str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len raw))
+      (strbuf-to-str out)
+      (let* ((b (byte raw i)) ((hi !strbuf) (strbuf-push-byte! out (hex-digit (fxshr b 4)))))
+        (hex-loop raw (fx+ i 1) (strbuf-push-byte! hi (hex-digit (fxand b 15)))))))
+
+  ;; Lowercase hex SHA-256 of data.
+  (def hex-sha256 ((data str)) -> str (hex-loop (sha256 data) 0 (strbuf-new 64)))
+
+  ;; Phase 2 pi hz n / rate, multiplied in the order the pinned digests were generated with.
+  (def- phase ((hz i64) (n i64) (rate i64)) -> f64
+    (f64/ (f64* (f64* 6.283185307179586 (f64 hz)) (f64 n)) (f64 rate)))
+
+  ;; CANONICAL-DSP-PCM-V2 loop: 440 Hz + 1320 Hz, gated off every other half second.
+  (def- canonical-loop ((rate i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= n rate)
+      (strbuf-to-str out)
+      (let* ((gate (if (fx= (fxand (fx/ n (fx/ rate 2)) 1) 0) 1.0 0.0))
+             (x (f64+ (f64* 0.35 (mp/sin (phase 440 n rate))) (f64* 0.15 (mp/sin (phase 1320 n rate))))))
+        (canonical-loop rate (fx+ n 1) (strbuf-push-f32! out (f64* gate x))))))
+
+  ;; One second of CANONICAL-DSP-PCM-V2 at rate, as f32 bytes.
+  (def canonical-pcm ((rate i64)) -> str
+    (canonical-loop rate 0 (strbuf-new (fx* 4 rate))))
+
+  ;; Pinned SHA-256 of canonical-pcm, or the empty string for a rate without a pin.
+  (def- canonical-pin ((rate i64)) -> str
+    (cond
+      ((fx= rate 48000) "89017071de3286d6337e126e7e82cb9b46868d7bcc2edf08811db761c44381c6")
+      ((fx= rate 44100) "5fbf8594bb76950a381ce583c2ce05f1f2b66bbb959bcc95e00bac4f2c73f3d8")
+      (t "")))
+
+  ;; Why pcm is not the pinned CANONICAL-DSP-PCM-V2 for rate, or nil.
+  (def canonical-error ((rate i64) (pcm str)) -> (? str)
+    (let ((got (hex-sha256 pcm)) (want (canonical-pin rate)))
+      (if (equal got want) nil
+        (cat "Metric 1(" (str rate) "): CANONICAL-DSP-PCM-V2 SHA-256 mismatch got=" got " want=" want))))
+
+  ;; Sequence fixture: f32 audio with a silent 960-sample flush tail, and the Int16 samples a capture must yield.
+  (struct Seq (f32 str) (ref str))
+
+  ;; Quantize one sample as desktop_worklet.mjs does: clamp to [-1, 1], scale by 32767, truncate.
+  (def- quantize ((s f64)) -> i64
+    (let ((n (f64->int (f64* (cond ((f64< s -1.0) -1.0) ((f64> s 1.0) 1.0) (t s)) 32767.0))))
+      (if (fixnump n) n 0)))
+
+  ;; Sample n of the sequence: a cosine per block, or a per-block +/- staircase in alternate half seconds.
+  (def- seq-sample ((rate i64) (n i64)) -> f64
+    (let ((i (fx/ n 960)))
+      (f32-round
+        (if (fx= (fxand (fx/ n (fx/ rate 2)) 1) 0)
+          (f64* 0.35 (mp/cos (phase (fx+ 220 (fx* 11 i)) n rate)))
+          (f64/ (f64* (if (fx= (fxand (fxmod n 960) 1) 0) 1.0 -1.0) (f64+ (f64 i) 1.5)) 32767.0)))))
+
+  ;; Build both byte streams of the sequence fixture.
+  (def- seq-loop ((rate i64) (n i64) (f32 !strbuf) (ref !strbuf)) -> Seq
+    (if (fx>= n (seq-frames))
+      (make-Seq (cat (strbuf-to-str f32) (silence (block-samples))) (strbuf-to-str ref))
+      (let ((s (seq-sample rate n)))
+        (seq-loop rate (fx+ n 1) (strbuf-push-f32! f32 s) (strbuf-push-u16! ref (quantize s))))))
+
+  ;; CANONICAL-DSP-PCM-V2-SEQ: 80 pairwise distinct 960-sample blocks plus the flush tail.
+  (def make-seq-fixture ((rate i64)) -> Seq
+    (seq-loop rate 0 (strbuf-new 311040) (strbuf-new 153600)))
+
+  ;; n zero f32 samples.
+  (def- silence ((n i64)) -> str (zeros (fx* 4 n) (strbuf-new (fx* 4 n))))
+
+  ;; n zero bytes.
+  (def- zeros ((n i64) (out !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str out) (zeros (fx- n 1) (strbuf-push-byte! out 0))))
+
+  ;; Sequence audio with silent pre- and postroll, zero-filled to whole render quanta.
+  (def seq-stream ((s Seq) (preroll i64) (postroll i64)) -> str
+    (let* ((frames (fx+ (fx+ preroll postroll) (fx/ (len (seq-f32 s)) 4)))
+           (short (fxmod (fx- 128 (fxmod frames 128)) 128)))
+      (cat (silence preroll) (seq-f32 s) (silence (fx+ postroll short)))))
+
+  ;; Count distinct 960-sample Int16 blocks by content.
+  (def- distinct-blocks ((ref str) (off i64) (seen (map str bool))) -> i64
+    (if (fx>= off (len ref)) (len seen)
+      (distinct-blocks ref (fx+ off 1920) (put seen (sha256 (sub ref off (fx+ off 1920))) t))))
+
+  ;; Pinned SHA-256 of the Int16 sequence reference, or the empty string for a rate without a pin.
+  (def- seq-pin ((rate i64)) -> str
+    (cond
+      ((fx= rate 48000) "72e733b987f27c5c6a554c903e951c78f3f177a992168ddbd28dd00aa98bc367")
+      ((fx= rate 44100) "b592ac33bacfe8611e8292463bfa79bce11adb5ca33dc561521ad8e753056f5e")
+      (t "")))
+
+  ;; Why a sequence reference is unusable (wrong first sample, repeated blocks or wrong digest), or nil.
+  (def seq-error ((rate i64) (ref str)) -> (? str)
+    (let ((label (cat "CANONICAL-DSP-PCM-V2-SEQ(" (str rate) "): ")) (n (distinct-blocks ref 0 (map))))
+      (cond
+        ((not (fx= (i16-at ref 0) 11468)) (cat label "ref[0]=" (str (i16-at ref 0)) " expected 11468"))
+        ((not (fx= n (seq-blocks))) (cat label "expected 80 distinct blocks, got " (str n)))
+        ((not (equal (hex-sha256 ref) (seq-pin rate))) (cat label "SHA-256 mismatch got=" (hex-sha256 ref)))
+        (t nil))))
+
+  ;; Append f32 samples of a sine.
+  (def- sine-loop ((rate i64) (hz i64) (amp f64) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out)
+      (sine-loop rate hz amp (fx+ i 1) n (strbuf-push-f32! out (f64* amp (mp/sin (phase hz i rate)))))))
+
+  ;; n samples of amp * sin at hz, as f32 bytes.
+  (def sine ((rate i64) (hz i64) (amp f64) (n i64)) -> str
+    (sine-loop rate hz amp 0 n (strbuf-new (fx* 4 n))))
+
+  ;; One xorshift32 step on an unsigned 32-bit state.
+  (def- xorshift32 ((s0 i64)) -> i64
+    (let* ((s1 (fxxor s0 (fxand (fxshl s0 13) 4294967295)))
+           (s2 (fxxor s1 (fxshr s1 17))))
+      (fxxor s2 (fxand (fxshl s2 5) 4294967295))))
+
+  ;; Append white noise in [-1, 1] as f32 while summing its squares at f64 precision.
+  (def- noise-loop ((i i64) (n i64) (s0 i64) (sum f64) (out !strbuf)) -> (pair f64 str)
+    (if (fx>= i n)
+      (cons sum (strbuf-to-str out))
+      (let* ((s (xorshift32 s0)) (u (f64- (f64* (f64/ (f64 s) 4294967295.0) 2.0) 1.0)))
+        (noise-loop (fx+ i 1) n s (f64+ sum (f64* u u)) (strbuf-push-f32! out u)))))
+
+  ;; Scale f32 samples, clamping to [-1, 1].
+  (def- scale-loop ((pcm str) (k f64) (off i64) (out !strbuf)) -> str
+    (if (fx>= off (len pcm))
+      (strbuf-to-str out)
+      (let* ((x (f64* (bytes-f32-at pcm off) k)) (c (cond ((f64> x 1.0) 1.0) ((f64< x -1.0) -1.0) (t x))))
+        (scale-loop pcm k (fx+ off 4) (strbuf-push-f32! out c)))))
+
+  ;; n samples of deterministic white noise normalized to rms, as f32 bytes.
+  (def broadband ((rms f64) (n i64)) -> str
+    (let* ((raw (noise-loop 0 n 324508639 0.0 (strbuf-new (fx* 4 n))))
+           (k (f64/ rms (f64sqrt (f64/ (car raw) (f64 n))))))
+      (scale-loop (cdr raw) k 0 (strbuf-new (fx* 4 n)))))
+
+  ;; Sum of squares of the f32 samples in bytes off..end, in order and at f64 precision.
+  (def- energy-loop ((pcm str) (off i64) (end i64) (acc f64)) -> f64
+    (if (fx>= off end) acc
+      (let ((x (bytes-f32-at pcm off))) (energy-loop pcm (fx+ off 4) end (f64+ acc (f64* x x))))))
+
+  ;; Energy of render quantum q of f32 audio.
+  (def quantum-energy ((pcm str) (q i64)) -> f64
+    (let ((off (fx* q (fx* 4 (quantum))))) (energy-loop pcm off (fx+ off (fx* 4 (quantum))) 0.0)))
+
+  ;; Signed Int16 sample i of little-endian bytes.
+  (def i16-at ((pcm str) (i i64)) -> i64
+    (let ((u (bytes-u16-at pcm (fx* 2 i)))) (if (fx>= u 32768) (fx- u 65536) u)))
+
+  ;; Append samples i.. of xs.
+  (def- i16-loop ((xs (vec i64)) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len xs)) (strbuf-to-str out) (i16-loop xs (fx+ i 1) (strbuf-push-u16! out (at xs i)))))
+
+  ;; Pack integer samples as Int16 bytes.
+  (def i16-bytes ((xs (vec i64))) -> str (i16-loop xs 0 (strbuf-new (fx* 2 (len xs)))))
+
+  ;; Streaming 44.1 -> 48 kHz linear resampler: input phase in 160ths, held sample and the
+  ;; unfinished block (newest first).
+  (struct Resampler (phase i64) (held i64) (has-held bool) (partial (list i64)) (filled i64))
+
+  ;; A resampler at phase zero.
+  (def resampler-new () -> Resampler (make-Resampler 0 0 nil nil 0))
+
+  ;; Retire a resampler: no phase, held sample or partial block may survive into the next acquisition.
+  (def resampler-reset ((_r Resampler)) -> Resampler (resampler-new))
+
+  ;; True when a resampler holds no state from an earlier stream.
+  (def resampler-idle-p ((r Resampler)) -> bool
+    (and (fx= (resampler-phase r) 0) (fx= (resampler-held r) 0) (not (resampler-has-held r))
+         (null (resampler-partial r)) (fx= (resampler-filled r) 0)))
+
+  ;; Interpolate rem/160 of the way from s0 to s1 in exact integers, rounding halves up like Math.round.
+  (def- lerp160 ((s0 i64) (s1 i64) (rem i64)) -> i64
+    (let ((num (fx+ (fx* 160 s0) (fx* (fx- s1 s0) rem))))
+      (fx- (fx/ (fx+ (fx+ (fx* 2 num) 160) 20971520) 320) 65536)))
+
+  ;; Sample vi of the virtual window: the held sample, if any, followed by the input block.
+  (def- window-at ((in str) (held i64) (shift i64) (vi i64)) -> i64
+    (if (fx< vi shift) held (i16-at in (fx- vi shift))))
+
+  ;; Emit every output whose right neighbor is inside the window, cutting finished 960-sample blocks.
+  (def- push-loop ((in str) (n i64) (held i64) (shift i64) (phase i64) (partial (list i64)) (filled i64)
+                   (blocks (list str))) -> (pair Resampler (list str))
+    (let ((vi (fx/ phase 160)))
+      (cond
+        ((fx= filled 960)
+         (push-loop in n held shift phase nil 0 (cons (i16-bytes (apply vec (reverse partial))) blocks)))
+        ((fx>= (fx+ vi 1) (fx+ n shift))
+         (cons (make-Resampler (fx- phase (fx* 160 (fx- (fx+ n shift) 1))) (i16-at in (fx- n 1)) t partial filled)
+               (reverse blocks)))
+        (t
+         (let ((s (lerp160 (window-at in held shift vi) (window-at in held shift (fx+ vi 1)) (fxmod phase 160))))
+           (push-loop in n held shift (fx+ phase 147) (cons s partial) (fx+ filled 1) blocks))))))
+
+  ;; Push one Int16 block, returning the new state and the 960-sample output blocks it completed.
+  (def resampler-push ((r Resampler) (in str)) -> (pair Resampler (list str))
+    (let ((n (fx/ (len in) 2)))
+      (if (fx= n 0)
+        (cons r nil)
+        (push-loop in n (resampler-held r) (if (resampler-has-held r) 1 0) (resampler-phase r)
+                   (resampler-partial r) (resampler-filled r) nil))))
+
+  ;; Closed-form output samples m.. of the same 147/160 interpolation, in f64 and without streaming state.
+  (def- oracle-loop ((src str) (m i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= m n)
+      (strbuf-to-str out)
+      (let* ((num (fx* m 147))
+             (i (fx/ num 160))
+             (s0 (f64 (i16-at src i)))
+             (step (f64/ (f64* (f64- (f64 (i16-at src (fx+ i 1))) s0) (f64 (fxmod num 160))) 160.0))
+             (v (f64->int (f64-floor (f64+ (f64+ s0 step) 0.5)))))
+        (oracle-loop src (fx+ m 1) n (strbuf-push-u16! out v)))))
+
+  ;; Independent oracle: the first blocks * 960 output samples of src as Int16 bytes.
+  (def resample-oracle ((src str) (blocks i64)) -> str
+    (oracle-loop src 0 (fx* blocks 960) (strbuf-new (fx* blocks 1920))))
+
+  ;; Test ramp for cross-block checks.
+  (def- ramp ((i i64) (out !strbuf)) -> str
+    (if (fx>= i 1920) (strbuf-to-str out)
+      (ramp (fx+ i 1) (strbuf-push-u16! out (fx- (fxmod (fx* i 37) 20000) 10000)))))
+
+  ;; Stream src in 3-sample chunks, collecting output blocks newest first.
+  (def- stream-by-3 ((r Resampler) (src str) (off i64) (acc (list str))) -> (pair Resampler (list str))
+    (if (fx>= off (len src)) (cons r acc)
+      (let ((step (resampler-push r (sub src off (fx+ off 6)))))
+        (stream-by-3 (car step) src (fx+ off 6) (append (reverse (cdr step)) acc)))))
+
+  ;; Check startup phase (exact 147/160 interpolant), chunk boundaries and retirement, returning an error or nil.
+  (def resampler-error () -> (? str)
+    (let* ((first (car (resampler-push (resampler-new) (i16-bytes (vec 0 1600 0)))))
+           (out (reverse (resampler-partial first)))
+           (src (ramp 0 (strbuf-new 3840)))
+           (run (stream-by-3 (resampler-new) src 0 nil))
+           (n (len (cdr run))))
+      (cond
+        ((or (fx< (len out) 2) (not (fx= (nth 0 out) 0)) (not (fx= (nth 1 out) 1470)))
+         (cat "BrokerResampler startup phase mismatch: out=" (format-sexp out) " want 0, 1470"))
+        ((not (fx= n 2)) (cat "BrokerResampler cross-block count: got=" (str n) " want=2"))
+        ((not (equal (bytes-concat (reverse (cdr run))) (resample-oracle src n)))
+         "BrokerResampler cross-block output differs from the 147/160 oracle")
+        ((resampler-idle-p (car run)) "BrokerResampler reset control is vacuous: no state to scrub")
+        ((not (resampler-idle-p (resampler-reset (car run)))) "BrokerResampler reset scrub failed")
+        (t nil))))
+
+  ;; Refuse a module whose structure cannot be followed.
+  (def- (malformed a) ((why str)) -> a (error (cat "malformed WebAssembly module: " why)))
+
+  ;; Decode an unsigned LEB128 u32 at off into (value . next offset). It may use five bytes, the fifth holding only the
+  ;; top four bits, and must end before limit.
+  (def- leb-at ((b str) (off i64) (limit i64)) -> (pair i64 i64) (leb-loop b off limit 0 0))
+
+  ;; Fold the LEB128 bytes from off on into acc.
+  (def- leb-loop ((b str) (off i64) (limit i64) (shift i64) (acc i64)) -> (pair i64 i64)
+    (if (fx>= off limit)
+      (malformed "truncated LEB128 integer")
+      (let* ((c (byte b off)) (v (fxor acc (fxshl (fxand c 127) shift))))
+        (cond
+          ((and (fx= shift 28) (fx>= c 16)) (malformed "LEB128 integer exceeds u32"))
+          ((fx< c 128) (cons v (fx+ off 1)))
+          (t (leb-loop b (fx+ off 1) limit (fx+ shift 7) v))))))
+
+  ;; Decode the length prefix at off into the (start . end) of the bytes it covers, which must end by limit.
+  (def- span-at ((b str) (off i64) (limit i64) (what str)) -> (pair i64 i64)
+    (let* ((size (leb-at b off limit)) (end (fx+ (cdr size) (car size))))
+      (if (and (fx>= (car size) 0) (fx<= end limit)) (cons (cdr size) end) (malformed (cat what " out of bounds")))))
+
+  ;; Encode an unsigned LEB128.
+  (def- leb ((n i64)) -> str
+    (if (fx< n 128) (bytes-byte n) (cat (bytes-byte (fxor 128 (fxand n 127))) (leb (fxshr n 7)))))
+
+  ;; Function index exported as name among the remaining entries of an export section ending at limit, or -1.
+  (def- export-index ((wasm str) (off i64) (limit i64) (left i64) (name str)) -> i64
+    (if (fx<= left 0)
+      -1
+      (let* ((label (span-at wasm off limit "export name"))
+             (kind (cdr label))
+             (idx (leb-at wasm (fx+ kind 1) limit)))
+        (if (and (equal (sub wasm (car label) kind) name) (fx= (byte wasm kind) 0))
+          (car idx)
+          (export-index wasm (cdr idx) limit (fx- left 1) name)))))
+
+  ;; Offset of the size field of code entry i, walking the entries of a code section ending at limit from off.
+  (def- code-entry ((wasm str) (off i64) (limit i64) (i i64)) -> i64
+    (if (fx<= i 0) off
+      (code-entry wasm (cdr (span-at wasm off limit "function body")) limit (fx- i 1))))
+
+  ;; Walk sections, remembering the exported function index and rewriting its body in the code section.
+  (def- patch-sections ((wasm str) (off i64) (name str) (body str) (idx i64)) -> str
+    (if (fx>= off (len wasm))
+      (error (cat "with-export-body: no code section for " name))
+      (let* ((id (byte wasm off))
+             (section (span-at wasm (fx+ off 1) (len wasm) "section"))
+             (start (car section))
+             (end (cdr section))
+             (count (if (or (fx= id 7) (fx= id 10)) (leb-at wasm start end) (cons 0 start))))
+        (cond
+          ((fx= id 7) (patch-sections wasm end name body (export-index wasm (cdr count) end (car count) name)))
+          ((not (fx= id 10)) (patch-sections wasm end name body idx))
+          ((fx< idx 0) (error (cat "with-export-body: no exported function " name)))
+          ((fx>= idx (car count)) (malformed (cat "no code for exported function " name)))
+          (t
+           (let* ((entry (code-entry wasm (cdr count) end idx))
+                  (tail (sub wasm (cdr (span-at wasm entry end "function body")) end))
+                  (code (cat (sub wasm start entry) (leb (len body)) body tail)))
+             (cat (sub wasm 0 (fx+ off 1)) (leb (len code)) code (sub wasm end (len wasm)))))))))
+
+  ;; Copy of an import-free Wasm module whose exported function name runs body (locals plus code) instead.
+  (def with-export-body ((wasm str) (name str) (body str)) -> str
+    (if (and (fx> (len wasm) 8)
+             (equal (sub wasm 0 8) (cat (bytes-byte 0) "asm" (bytes-byte 1) (zeros 3 (strbuf-new 3)))))
+      (patch-sections wasm 8 name body -1)
+      (error "not a WebAssembly 1.0 module"))))

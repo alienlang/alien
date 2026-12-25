@@ -1158,6 +1158,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `T3-HW` profile vector, VirtIO-GPU PPM verifier, and live `1280x800` `/dev/kvm` Ring-3 CR3 isolation,
   LAPIC preemption, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement checks when
   `/dev/kvm` is accessible),
+  [`tests/os/run_os_desktop_dsp_bench_test.aln`](../tests/os/run_os_desktop_dsp_bench_test.aln) (audio DSP
+  bench report, command-line, pin and malformed-kernel failures, and planted worklet, bridge and browser bugs;
+  needs Node, ignores installed Playwright packages, and
+  `--live-browser` adds real Chromium),
   [`examples/alien_os/desktop/apps/test_desktop_apps.aln`](../examples/alien_os/desktop/apps/test_desktop_apps.aln),
   [`examples/alien_os/desktop/render_showcase_gif.aln`](../examples/alien_os/desktop/render_showcase_gif.aln)
   `--check`, [`tests/run_alienfs_desktop_sync_test.aln`](../tests/run_alienfs_desktop_sync_test.aln) (runs
