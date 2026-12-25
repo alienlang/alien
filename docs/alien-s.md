@@ -648,12 +648,13 @@ Typed Alien-S powers real production data-plane and bare-metal OS leaves across 
   - `fdt_64k`: **11.75 us** p50 vs C11 `-O3` `12.83 us` (**1.09x** faster).
   - `acpi_walk`: **0.30 us** p50 vs C11 `-O3` `0.33 us` (**1.10x** faster).
   - `timepage_seqlock`: **2.08 ns** p50 (within 2% of C11 `-O3` `2.04 ns`, C leads).
-- **AlienFS storage & access leaves ([`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json), 5/5 #1 vs GCC `-O3`, 40 Lean 4.36.0 proofs in [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean)):**
-  - `cow_snapshot_pin`: **5.64 ns** vs GCC `-O3` `6.64 ns` (**1.18x** faster).
-  - `os_acc_fs_allowed`: **11.56 ns** vs GCC `-O3` `12.38 ns` (**1.07x** faster).
-  - `aoslog_frame_verify`: **88.43 ns** vs GCC `-O3` `93.84 ns` (**1.06x** faster).
-  - `hot_log_append`: **9.15 ns** vs GCC `-O3` `9.61 ns` (**1.05x** faster).
-  - `hot_log_read_4k`: **698.63 ns** vs GCC `-O3` `700.58 ns` (**1.00x**, parity at the 2,048-cycle FNV-1a latency floor).
+- **AlienFS storage & access leaves ([`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json), five median leads vs GCC `-O3`, 40 Lean 4.36.0 proofs in [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean)):**
+  - Each figure is the median p50 of five repeats. Both sides used fresh processes. The p99 verdicts varied between captures, so these are not tail-latency claims.
+  - `cow_snapshot_pin`: **3.80 ns** vs C `4.30 ns` (**1.13x** faster).
+  - `os_acc_fs_allowed`: **9.11 ns** vs C `9.75 ns` (**1.07x** faster).
+  - `aoslog_frame_verify`: **81.07 ns** vs C `89.30 ns` (**1.10x** faster).
+  - `hot_log_append`: **7.55 ns** vs C `8.32 ns` (**1.10x** faster).
+  - `hot_log_read_4k`: **682.67 ns** vs C `688.83 ns` (less than 1% faster).
 
 ---
 

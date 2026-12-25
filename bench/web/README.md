@@ -36,6 +36,8 @@ Each sample starts fresh loopback servers and a matched client; Alien and Go arm
 
 ## Core Results (median of 5 runs, `W=4`)
 
+The `.sh` commands below record how these historical results were measured. Use the current `.aln` runners to reproduce the workloads.
+
 Measured with `RUNS=5 ./bench/web/run_web_bench.sh` on commit `1267bed013` (GCC 15.2.1 `-O3`, Go `1.27.3`, Node.js `v24.19.0`, host 1-minute load `13.3` to `15.7` on 166 vCPUs). AlienWeb and C cells show throughput, then `p50` / `p99` latency in microseconds and peak resident memory (`VmHWM`).
 
 - **W1: Dynamic JSON API** (req/s):
