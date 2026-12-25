@@ -1,0 +1,1961 @@
+;;; bench/ml/serve/bench_harness_core.aln -- Pure, capability-free core of AlienServe HTTP/SSE benchmark harness
+;;; Compiles cleanly with:
+;;;   build/alien --lib-dir lib --lib-dir bench/ml/serve --strict-types --caps none -O2 --verify-ir \
+;;;     --lib --file bench/ml/serve/bench_harness_core.aln --out-obj <out.o>
+;;; Contains:
+;;;   - strict CLI argument parser (exit 2 on unknown, duplicate, overflow, or dash-leading values)
+;;;   - deterministic open-loop Poisson arrival generator (SplitMix64 + pure IEEE-754 ln)
+;;;   - strict streaming HTTP/1.1 + chunked + SSE parser (65,536-byte header cap, linear OWS,
+;;;     segmented CRLFCRLF boundary safe, requiring data: [DONE] and real usage.completion_tokens)
+;;;   - strict JSON validation (rejecting duplicate keys, non-finite floats, and overflowing bare ints)
+;;;   - linear-time percentile selection via stats.sample introselect/BFPRT with -0.0 normalization
+;;;   - pure /proc stat/statm/limits/fdinfo/environ and nvidia-smi parsers + result JSON formatter
+
+(module bench_harness_core
+  (import crypto :as crypto)
+  (import json_scan :as jscan)
+  (import result :as res)
+  (import sjson :as j)
+  (import stats.sample :as sample)
+
+  (export
+    ;; CLI types and functions
+    Args make-args args-engine args-model-dir args-prompts-json args-tokenizer-helper
+    args-host args-port args-server-pid args-launch-bin args-launch-args args-server-log
+    args-binary-path args-ready-timeout args-req-timeout args-max-tokens args-warmup-reqs
+    args-poisson-qps args-out-json
+    Cli Help Bad Run
+    parse-args usage-text help-text out-path-valid-p path-basename path-dirname
+    ;; Numeric and statistics helpers
+    norm-zero f64-finite-p round-decimals f64-ln parse-strict-i64 parse-strict-f64
+    select-percentile poisson-offsets validate-poisson-schedule
+    ;; Workloads JSON
+    Workloads make-workloads workloads-w1 workloads-w2-c16 workloads-w2-c64 workloads-w2-c128
+    workloads-w3 workloads-w4
+    parse-workloads-json canonical-workloads-json workloads-sha256
+    ;; HTTP/1.1 and SSE streaming parser
+    format-get-models-request format-completions-request models-response-complete-p parse-models-response
+    ReqOutcome make-reqoutcome reqoutcome-ok reqoutcome-err reqoutcome-ttft-ms reqoutcome-e2e-ms
+    reqoutcome-tpot-ms reqoutcome-chunk-gaps-ms reqoutcome-prompt-tokens reqoutcome-comp-tokens
+    reqoutcome-exact-max-tokens
+    SseState ssestate-failed ssestate-done ssestate-err
+    sse-init sse-feed sse-finish
+    ;; Aggregation and formatting
+    WorkloadStats make-workloadstats workloadstats-kind workloadstats-concurrency workloadstats-offered-qps
+    workloadstats-total-reqs workloadstats-ok-reqs workloadstats-exact-max-tok-reqs workloadstats-slo-good-reqs
+    workloadstats-goodput-pct workloadstats-wall-s workloadstats-qps workloadstats-out-tok-s
+    workloadstats-avg-prompt-tokens workloadstats-ttft-p50-ms workloadstats-ttft-p95-ms workloadstats-ttft-p99-ms
+    workloadstats-tpot-p50-ms workloadstats-tpot-p95-ms workloadstats-tpot-p99-ms
+    workloadstats-itl-p50-ms workloadstats-itl-p95-ms workloadstats-itl-p99-ms
+    workloadstats-e2e-p50-ms workloadstats-e2e-p95-ms workloadstats-e2e-p99-ms
+    workloadstats-rss-mb workloadstats-cpu-pct workloadstats-hbm-mb workloadstats-sample-err
+    summarize-closed-loop summarize-open-loop format-workload-line format-result-json min-report-bytes
+    ;; Pure /proc, RLIMIT_FSIZE, fdinfo, environ, and nvidia-smi parsers
+    ProcStat make-procstat procstat-pid procstat-ppid procstat-pgrp procstat-sid
+    procstat-state procstat-utime procstat-stime
+    FdInfo make-fdinfo fdinfo-pos fdinfo-flags fdinfo-append-p
+    parse-proc-statm parse-proc-stat parse-proc-limits-fsize parse-proc-fdinfo
+    fd-write-admitted-p parse-nvidia-smi-mb parse-environ-get split-colon-paths)
+
+  (type StrList (list str))
+
+  ;; Maximum HTTP/1.1 response header block size in bytes, inclusive of the terminating CRLFCRLF.
+  (def- max-http-hdr-bytes () -> i64 65536)
+
+  ;; Maximum single SSE line size in bytes (16 MiB) and chunked body ceiling (64 MiB).
+  (def- max-sse-line-bytes () -> i64 16777216)
+  (def- max-body-bytes () -> i64 67108864)
+
+  ;; 61-bit signed fixnum maximum (2^60 - 1), Linux 64-bit signed offset maximum (2^63 - 1),
+  ;; and maximum finite Linux unsigned 64-bit rlim_t (UINT64_MAX - 1; UINT64_MAX is RLIM_INFINITY).
+  (def- fixnum-max () -> i64 1152921504606846975)
+  (def- int64-max () -> int 9223372036854775807)
+  (def- rlim-u64-max-finite () -> int 18446744073709551614)
+
+  ;; Erases static type across heterogeneous sjson decoded trees after explicit runtime tag checks.
+  (def- (jnode a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; ---- Numeric helpers ----
+
+  ;; Normalizes IEEE-754 -0.0 cleanly to +0.0 without altering any non-zero value.
+  (def norm-zero ((x f64)) -> f64
+    (if (f64= x 0.0) 0.0 x))
+
+  ;; True iff x is a finite binary64 value (neither NaN nor +/-Inf).
+  (def f64-finite-p ((x f64)) -> bool
+    (let ((d (f64- x x)))
+      (f64= d 0.0)))
+
+  ;; Exact integer exponentiation base^exp for exp >= 0 using binary squaring.
+  (def- pow-int-loop ((base int) (exp int) (acc int)) -> int
+    (cond
+      ((<= exp 0) acc)
+      ((= (mod exp 2) 1) (pow-int-loop (* base base) (/ exp 2) (* acc base)))
+      (t (pow-int-loop (* base base) (/ exp 2) acc))))
+
+  (def- pow2-int ((k int)) -> int
+    (pow-int-loop 2 k 1))
+
+  (def- pow5-int ((k int)) -> int
+    (pow-int-loop 5 k 1))
+
+  (def- pow10-int ((k int)) -> int
+    (pow-int-loop 10 k 1))
+
+  ;; Finds exact integer exponent e such that den * 2^e <= num < den * 2^(e + 1) for positive num, den.
+  (def- rat-find-exp ((num int) (den int) (e int)) -> int
+    (if (>= e 0)
+      (let ((lo (* den (pow2-int e))))
+        (cond
+          ((< num lo) (rat-find-exp num den (- e 1)))
+          ((>= num (* lo 2)) (rat-find-exp num den (+ e 1)))
+          (t e)))
+      (let ((scaled (* num (pow2-int (- 0 e)))))
+        (cond
+          ((< scaled den) (rat-find-exp num den (- e 1)))
+          ((>= scaled (* den 2)) (rat-find-exp num den (+ e 1)))
+          (t e)))))
+
+  ;; Converts positive exact rational num / den to the exact nearest IEEE-754 binary64 (ties-to-even).
+  (def- rat->f64 ((num int) (den int) (neg bool) (e-guess int)) -> f64
+    (let* ((e (rat-find-exp num den e-guess))
+           (p (- 52 e))
+           (n2 (if (>= p 0) (* num (pow2-int p)) num))
+           (d2 (if (>= p 0) den (* den (pow2-int (- 0 p)))))
+           (s0 (/ n2 d2))
+           (r2 (* (mod n2 d2) 2))
+           (sig0 (cond
+                   ((> r2 d2) (+ s0 1))
+                   ((< r2 d2) s0)
+                   ((= (mod s0 2) 1) (+ s0 1))
+                   (t s0)))
+           (carry (= sig0 9007199254740992))
+           (sig (if carry 4503599627370496 sig0))
+           (e1 (if carry (+ e 1) e))
+           (biased (+ e1 1023)))
+      (cond
+        ((<= biased 0) 0.0)
+        ((>= biased 2047) (bits->f64 (if neg 18442240474082181120 9218868437227405312)))
+        (t
+         (let* ((mag (+ (* biased 4503599627370496) (- sig 4503599627370496)))
+                (bits (if neg (+ mag 9223372036854775808) mag)))
+           (bits->f64 bits))))))
+
+  ;; Exact BigInt IEEE-754 binary64 ties-to-even decimal rounding matching Python round(x, places),
+  ;; avoiding intermediate scaling overflow (e.g. 1e308) and double-rounding, and normalizing -0.0 -> +0.0.
+  (def round-decimals ((x f64) (places i64)) -> f64
+    (if (not (f64-finite-p x))
+      0.0
+      (let* ((pl (cond ((fx< places 0) 0) ((fx> places 15) 15) (t places)))
+             (bits (f64->bits x))
+             (neg (>= bits 9223372036854775808))
+             (mag (if neg (- bits 9223372036854775808) bits)))
+        (if (= mag 0)
+          0.0
+          (let* ((raw-exp (/ mag 4503599627370496))
+                 (frac (mod mag 4503599627370496))
+                 (m (if (= raw-exp 0) frac (+ 4503599627370496 frac)))
+                 (e (if (= raw-exp 0) -1074 (- raw-exp 1075)))
+                 (k (- 0 e)))
+            (cond
+              ;; Already an exact multiple of 10^-pl (covers integers including 1e308 with zero overflow).
+              ((<= k pl) (norm-zero x))
+              (t
+               (let ((shift (- k pl)))
+                 ;; Max m * 5^pl < 2^(53 + 3*pl + 1); if shift exceeds that by >= 2, |x|*10^pl < 0.5 strictly.
+                 (if (> shift (+ 56 (* pl 3)))
+                   0.0
+                   (let* ((num (* m (pow5-int pl)))
+                          (den (pow2-int shift))
+                          (half (pow2-int (- shift 1)))
+                          (q0 (/ num den))
+                          (rem (mod num den))
+                          (q (cond
+                               ((> rem half) (+ q0 1))
+                               ((< rem half) q0)
+                               ((= (mod q0 2) 1) (+ q0 1))
+                               (t q0))))
+                     (if (= q 0)
+                       0.0
+                       (let ((e-guess (if (= raw-exp 0) -1022 (- raw-exp 1023))))
+                         (norm-zero (rat->f64 q (pow10-int pl) neg e-guess))))))))))))))
+
+  ;; Reduces positive finite v into [sqrt(0.5), sqrt(2)] tracking power-of-two exponent e.
+  (def- frexp-log-loop ((v f64) (e i64)) -> (pair f64 i64)
+    (cond
+      ((not (f64< v 4.294967296e+9)) (frexp-log-loop (f64* v 2.3283064365386963e-10) (fx+ e 32)))
+      ((not (f64< v 1.4142135623730951)) (frexp-log-loop (f64* v 0.5) (fx+ e 1)))
+      ((f64< v 2.3283064365386963e-10) (frexp-log-loop (f64* v 4.294967296e+9) (fx- e 32)))
+      ((f64< v 0.7071067811865476) (frexp-log-loop (f64* v 2.0) (fx- e 1)))
+      (t (cons v e))))
+
+  ;; Pure IEEE-754 natural logarithm ln(x) for positive finite x via range reduction and odd artanh series.
+  (def f64-ln ((x f64)) -> f64
+    (if (or (not (f64-finite-p x)) (not (f64> x 0.0)))
+      (f64/ 0.0 0.0)
+      (let* ((pr (frexp-log-loop x 0))
+             (m (car pr))
+             (e (cdr pr))
+             (t1 (f64/ (f64- m 1.0) (f64+ m 1.0)))
+             (t2 (f64* t1 t1))
+             (s (->> (f64+ 0.07692307692307693 (f64* t2 0.06666666666666667))
+                  (f64* t2) (f64+ 0.09090909090909091)
+                  (f64* t2) (f64+ 0.1111111111111111)
+                  (f64* t2) (f64+ 0.14285714285714285)
+                  (f64* t2) (f64+ 0.2)
+                  (f64* t2) (f64+ 0.3333333333333333)
+                  (f64* t2) (f64+ 1.0)))
+             (fe (f64 e)))
+        (norm-zero (f64+ (f64+ (f64* fe 0.6931471803691238) (f64* fe 1.9082149292705877e-10))
+                         (f64* (f64* 2.0 t1) s))))))
+
+  ;; ---- Strict string & number parsers ----
+
+  ;; True iff byte c is ASCII decimal digit '0'..'9'.
+  (def- digit-p ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  ;; True iff byte c is HTTP OWS (SP or HTAB).
+  (def- ows-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9)))
+
+  ;; True iff byte c is ASCII whitespace (SP, HTAB, CR, LF).
+  (def- ws-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; True iff string s contains a NUL byte.
+  (def- has-nul-p ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; Linear-time OWS left scan.
+  (def- trim-ows-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ows-p (byte s i))) (trim-ows-lo s (fx+ i 1) n) i))
+
+  ;; Linear-time OWS right scan.
+  (def- trim-ows-hi ((s str) (hi i64) (lo i64)) -> i64
+    (if (and (fx> hi lo) (ows-p (byte s (fx- hi 1)))) (trim-ows-hi s (fx- hi 1) lo) hi))
+
+  ;; Trims leading and trailing HTTP OWS (SP/HTAB) in O(n) single pass.
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-ows-lo s 0 n))
+           (hi (trim-ows-hi s n lo)))
+      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+
+  ;; Trims leading and trailing ASCII whitespace (SP/HTAB/CR/LF) in O(n) single pass.
+  (def- trim-ws-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-p (byte s i))) (trim-ws-lo s (fx+ i 1) n) i))
+
+  (def- trim-ws-hi ((s str) (hi i64) (lo i64)) -> i64
+    (if (and (fx> hi lo) (ws-p (byte s (fx- hi 1)))) (trim-ws-hi s (fx- hi 1) lo) hi))
+
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-ws-lo s 0 n))
+           (hi (trim-ws-hi s n lo)))
+      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+
+  ;; Accumulates non-negative decimal integer in s[i..n) without overflow, failing closed above max-val.
+  (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64) (max-val i64)) -> (? i64)
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (not (digit-p c))
+          nil
+          (let ((d (fx- c 48)))
+            (if (or (fx> acc (fx/ max-val 10))
+                    (and (fx= acc (fx/ max-val 10)) (fx> d (fxmod max-val 10))))
+              nil
+              (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d) max-val)))))))
+
+  ;; Parses a strict unsigned decimal integer in [lo, hi], rejecting signs, spaces, and overflow.
+  (def parse-strict-i64 ((s str) (lo i64) (hi i64)) -> (? i64)
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx< lo 0) (fx> lo hi))
+        nil
+        (let ((v (parse-uint-loop s 0 n 0 hi)))
+          (if (and (not (null v)) (fx>= v lo) (fx<= v hi)) v nil)))))
+
+  ;; Parses a strict unsigned 32-bit octal integer in s[i..n) (max 037777777777 = 4294967295 = 0xFFFFFFFF).
+  ;; Guard (fx> acc 536870911) = floor((2^32 - 1) / 8) runs strictly BEFORE (fxshl acc 3).
+  (def- parse-octal-u32-loop ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx< c 48) (fx> c 55)) nil)
+          ((fx> acc 536870911) nil)
+          (t (parse-octal-u32-loop s (fx+ i 1) n (fxor (fxshl acc 3) (fx- c 48))))))))
+
+  ;; Scans digits from i, returning end index.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i))) (scan-digits s (fx+ i 1) n) i))
+
+  ;; Validates strict JSON-compatible decimal float syntax (no leading '+', NaN, Inf, hex, or spaces).
+  (def- valid-f64-syntax-p ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx= n 0)
+        nil
+        (let* ((i0 (if (fx= (byte s 0) 45) 1 0))
+               (i1 (scan-digits s i0 n)))
+          (if (fx= i1 i0)
+            nil
+            (let* ((i2 (if (and (fx< i1 n) (fx= (byte s i1) 46))
+                         (let ((d (scan-digits s (fx+ i1 1) n)))
+                           (if (fx= d (fx+ i1 1)) -1 d))
+                         i1)))
+              (cond
+                ((fx< i2 0) nil)
+                ((fx= i2 n) t)
+                ((or (fx= (byte s i2) 101) (fx= (byte s i2) 69))
+                 (let* ((e0 (fx+ i2 1))
+                        (e1 (if (and (fx< e0 n) (or (fx= (byte s e0) 43) (fx= (byte s e0) 45))) (fx+ e0 1) e0))
+                        (e2 (scan-digits s e1 n)))
+                   (and (fx> e2 e1) (fx= e2 n))))
+                (t nil))))))))
+
+  ;; Parses a strict finite f64 via syntax check + sjson/decode, normalizing -0.0 to +0.0.
+  (def parse-strict-f64 ((s str)) -> (? f64)
+    (if (not (valid-f64-syntax-p s))
+      nil
+      (let* ((dec (j/decode s)))
+        (if (not (eq (car dec) 'ok))
+          nil
+          (let ((v (cdr dec)))
+            (cond
+              ((f64p v)
+               (let ((fv (jnode v)))
+                 (if (f64-finite-p fv) (norm-zero fv) nil)))
+              ((fixnump v)
+               (let ((fv (f64 (jnode v))))
+                 (if (f64-finite-p fv) (norm-zero fv) nil)))
+              (t nil)))))))
+
+  ;; ---- Path helpers ----
+
+  ;; Finds the last '/' byte index in path, or -1 if absent.
+  (def- last-slash ((path str) (i i64) (last i64)) -> i64
+    (let ((p (bytes-find-byte path i 47)))
+      (if (fx< p 0) last (last-slash path (fx+ p 1) p))))
+
+  ;; Returns the leaf component after the final '/' (or the whole path if no '/').
+  (def path-basename ((path str)) -> str
+    (let ((s (last-slash path 0 -1)))
+      (if (fx< s 0) path (sub path (fx+ s 1) (len path)))))
+
+  ;; Returns the directory component before the final '/', "." if relative without '/', or "/" at root.
+  (def path-dirname ((path str)) -> str
+    (let ((s (last-slash path 0 -1)))
+      (cond
+        ((fx< s 0) ".")
+        ((fx= s 0) "/")
+        (t (sub path 0 s)))))
+
+  ;; True iff s[i..n) contains no ASCII control bytes (< 32) and no DEL (127).
+  (def- no-ctl-bytes-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx< c 32) (fx= c 127))
+          nil
+          (no-ctl-bytes-loop s (fx+ i 1) n)))))
+
+  ;; True iff s is non-empty valid RFC 3629 UTF-8 with no ASCII control bytes (< 32) or DEL (127).
+  (def- valid-label-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (no-ctl-bytes-loop s 0 n) (jscan/valid-utf8-p s))))
+
+  ;; Rejects empty, control-byte (\0, \n, \r, < 32, DEL), invalid RFC 3629 UTF-8, trailing-slash,
+  ;; ".", and ".." output paths BEFORE walking or creating any parent directories.
+  (def out-path-valid-p ((path str)) -> bool
+    (let ((n (len path)))
+      (cond
+        ((not (valid-label-p path)) nil)
+        ((fx= (byte path (fx- n 1)) 47) nil)
+        (t (let ((leaf (path-basename path)))
+             (and (fx> (len leaf) 0)
+                  (not (equal leaf "."))
+                  (not (equal leaf ".."))))))))
+
+  ;; True iff s is a valid HTTP wire atom (non-empty, printable ASCII without whitespace/CTL).
+  (def- wire-atom-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx<= c 32) (fx>= c 127))
+          nil
+          (wire-atom-loop s (fx+ i 1) n)))))
+
+  (def- wire-atom-p ((s str)) -> bool
+    (and (fx> (len s) 0) (wire-atom-loop s 0 (len s))))
+
+  ;; ---- CLI Argument Parser ----
+
+  (struct Args
+    (engine str)
+    (model-dir str)
+    (prompts-json str)
+    (tokenizer-helper str)
+    (host str)
+    (port i64)
+    (server-pid i64)
+    (launch-bin str)
+    (launch-args StrList)
+    (server-log str)
+    (binary-path str)
+    (ready-timeout i64)
+    (req-timeout i64)
+    (max-tokens i64)
+    (warmup-reqs i64)
+    (poisson-qps f64)
+    (out-json str))
+
+  (data Cli
+    (Help)
+    (Bad str)
+    (Run Args))
+
+  ;; Usage line without trailing newline.
+  (def usage-text () -> str
+    (cat "usage: bench_harness.aln [-h] --engine ENGINE --port PORT --out-json PATH\n"
+         "                         (--model-dir DIR | --prompts-json FILE)\n"
+         "                         [--host HOST] [--server-pid PID]\n"
+         "                         [--launch-bin BIN [--launch-arg ARG ...]]\n"
+         "                         [--server-log FILE] [--binary-path FILE]\n"
+         "                         [--tokenizer-helper FILE] [--ready-timeout SEC]\n"
+         "                         [--req-timeout SEC] [--max-tokens N]\n"
+         "                         [--warmup-reqs N] [--poisson-qps QPS]"))
+
+  ;; Help text without trailing newline.
+  (def help-text () -> str
+    (cat (usage-text) "\n\n"
+         "AlienServe concurrent HTTP/SSE benchmark harness (pure Alien).\n\n"
+         "options:\n"
+         "  -h, --help                show this help message and exit\n"
+         "  --engine ENGINE           engine label recorded in result JSON (required)\n"
+         "  --model-dir DIR           model directory for AutoTokenizer prompt sizing\n"
+         "  --prompts-json FILE       pre-built W1..W4 prompts JSON (zero-Python mode)\n"
+         "  --tokenizer-helper FILE   override path to bench_harness.py helper\n"
+         "  --host HOST               server host (default: 127.0.0.1)\n"
+         "  --port PORT               server TCP port 1..65535 (required)\n"
+         "  --server-pid PID          external server PID for /proc RSS/CPU sampling\n"
+         "  --launch-bin BIN          executable path to launch directly (no shell)\n"
+         "  --launch-arg ARG          repeatable argument passed to --launch-bin\n"
+         "  --server-log FILE         file capturing launched server stdout\n"
+         "  --binary-path FILE        server binary path to SHA-256 hash\n"
+         "  --ready-timeout SEC       /v1/models readiness timeout 1..86400 (default: 300)\n"
+         "  --req-timeout SEC         per-request timeout 1..3600 (default: 180)\n"
+         "  --max-tokens N            completion tokens per request 1..65536 (default: 128)\n"
+         "  --warmup-reqs N           warmup requests 0..64 (default: 4)\n"
+         "  --poisson-qps QPS         W4 open-loop Poisson rate (default: 12.0)\n"
+         "  --out-json PATH, --out PATH\n"
+         "                            atomic mode-0644 result JSON output path (required)\n\n"
+         "Values starting with '-' must be passed as --option=VALUE (e.g. --launch-arg=--port)."))
+
+  ;; True iff s starts with '-'.
+  (def- dashed-p ((s str)) -> bool
+    (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+
+  ;; Canonicalizes --out alias to --out-json so duplicates between them are rejected.
+  (def- canonical-opt ((name str)) -> str
+    (if (equal name "--out") "--out-json" name))
+
+  ;; True iff name is a recognized single-valued option.
+  (def- known-val-opt-p ((name str)) -> bool
+    (or (equal name "--engine")
+        (equal name "--model-dir")
+        (equal name "--prompts-json")
+        (equal name "--tokenizer-helper")
+        (equal name "--host")
+        (equal name "--port")
+        (equal name "--server-pid")
+        (equal name "--launch-bin")
+        (equal name "--server-log")
+        (equal name "--binary-path")
+        (equal name "--ready-timeout")
+        (equal name "--req-timeout")
+        (equal name "--max-tokens")
+        (equal name "--warmup-reqs")
+        (equal name "--poisson-qps")
+        (equal name "--out-json")))
+
+  ;; Validates one option value immediately so bad values are caught even alongside --help.
+  (def- validate-opt-val ((opt str) (val str)) -> (? str)
+    (cond
+      ((has-nul-p val) (cat "option " opt " contains a NUL byte"))
+      ((equal opt "--engine")
+       (if (not (valid-label-p val))
+         "option --engine must be non-empty valid UTF-8 without control bytes"
+         nil))
+      ((equal opt "--port")
+       (if (null (parse-strict-i64 val 1 65535))
+         (cat "option --port needs an integer from 1 to 65535, not '" val "'")
+         nil))
+      ((equal opt "--server-pid")
+       (if (null (parse-strict-i64 val 0 4194304))
+         (cat "option --server-pid needs an integer from 0 to 4194304, not '" val "'")
+         nil))
+      ((equal opt "--ready-timeout")
+       (if (null (parse-strict-i64 val 1 86400))
+         (cat "option --ready-timeout needs an integer from 1 to 86400, not '" val "'")
+         nil))
+      ((equal opt "--req-timeout")
+       (if (null (parse-strict-i64 val 1 3600))
+         (cat "option --req-timeout needs an integer from 1 to 3600, not '" val "'")
+         nil))
+      ((equal opt "--max-tokens")
+       (if (null (parse-strict-i64 val 1 65536))
+         (cat "option --max-tokens needs an integer from 1 to 65536, not '" val "'")
+         nil))
+      ((equal opt "--warmup-reqs")
+       (if (null (parse-strict-i64 val 0 64))
+         (cat "option --warmup-reqs needs an integer from 0 to 64, not '" val "'")
+         nil))
+      ((equal opt "--poisson-qps")
+       (let ((q (parse-strict-f64 val)))
+         (if (or (null q) (f64< q 1e-6) (f64> q 100000.0))
+           (cat "option --poisson-qps needs a finite number in [1e-6, 100000], not '" val "'")
+           nil)))
+      ((equal opt "--host")
+       (if (not (wire-atom-p val))
+         (cat "option --host needs a non-empty host without spaces or control bytes, not '" val "'")
+         nil))
+      ((equal opt "--out-json")
+       (if (not (out-path-valid-p val))
+         "option --out-json must be a valid UTF-8 file path without control bytes, trailing '/', '.', or '..'"
+         nil))
+      ((fx= (len val) 0) (cat "option " opt " cannot be empty"))
+      (t nil)))
+
+  ;; Scans CLI argv left-to-right; validates every token even when --help is present.
+  (def- scan-cli ((xs StrList) (vals (map str str)) (largs StrList) (saw-help bool)) -> Cli
+    (if (null xs)
+      (finish-cli vals (reverse largs) saw-help)
+      (let ((tok (car xs))
+            (rest (cdr xs)))
+        (cond
+          ((has-nul-p tok) (Bad "argument contains a NUL byte"))
+          ((or (equal tok "-h") (equal tok "--help"))
+           (if saw-help
+             (Bad "option -h/--help is repeated")
+             (scan-cli rest vals largs t)))
+          ((not (dashed-p tok))
+           (Bad (cat "unexpected positional argument: " tok)))
+          (t
+           (let* ((eq-i (bytes-find-byte tok 0 61))
+                  (has-eq (fx>= eq-i 0))
+                  (raw-name (if has-eq (sub tok 0 eq-i) tok))
+                  (name (canonical-opt raw-name)))
+             (cond
+               ((or (equal raw-name "-h") (equal raw-name "--help"))
+                (Bad (cat "option " raw-name " takes no value")))
+               ((equal name "--launch-arg")
+                (cond
+                  (has-eq
+                   (let ((v (sub tok (fx+ eq-i 1) (len tok))))
+                     (if (has-nul-p v)
+                       (Bad "option --launch-arg contains a NUL byte")
+                       (scan-cli rest vals (cons v largs) saw-help))))
+                  ((or (null rest) (dashed-p (car rest)))
+                   (Bad "option --launch-arg needs a value (use --launch-arg=VALUE for values starting with '-')"))
+                  ((has-nul-p (car rest))
+                   (Bad "option --launch-arg contains a NUL byte"))
+                  (t
+                   (scan-cli (cdr rest) vals (cons (car rest) largs) saw-help))))
+               ((not (known-val-opt-p name))
+                (Bad (cat "unknown option: " raw-name)))
+               ((has vals name)
+                (Bad (cat "option " name " is repeated")))
+               (has-eq
+                (let* ((v (sub tok (fx+ eq-i 1) (len tok)))
+                       (err (validate-opt-val name v)))
+                  (if (null err)
+                    (scan-cli rest (put vals name v) largs saw-help)
+                    (Bad err))))
+               ((or (null rest) (dashed-p (car rest)))
+                (Bad (cat "option " raw-name " needs a value (use " raw-name "=VALUE for values starting with '-')")))
+               (t
+                (let* ((v (car rest))
+                       (err (validate-opt-val name v)))
+                  (if (null err)
+                    (scan-cli (cdr rest) (put vals name v) largs saw-help)
+                    (Bad err)))))))))))
+
+  ;; Finalizes parsed options after full syntax, value, and mutual-exclusion/dependent-option validation.
+  ;; Mutual-exclusion and dependent-option violations fail with exit 2 even when -h/--help is present.
+  (def- finish-cli ((vals (map str str)) (largs StrList) (saw-help bool)) -> Cli
+    (let* ((engine (get-or vals "--engine" ""))
+           (model-dir (get-or vals "--model-dir" ""))
+           (prompts-json (get-or vals "--prompts-json" ""))
+           (tok-helper (get-or vals "--tokenizer-helper" ""))
+           (host (get-or vals "--host" "127.0.0.1"))
+           (port-s (get-or vals "--port" ""))
+           (pid-s (get-or vals "--server-pid" "0"))
+           (launch-bin (get-or vals "--launch-bin" ""))
+           (server-log (get-or vals "--server-log" ""))
+           (bin-path (get-or vals "--binary-path" ""))
+           (rto-s (get-or vals "--ready-timeout" "300"))
+           (qto-s (get-or vals "--req-timeout" "180"))
+           (mtok-s (get-or vals "--max-tokens" "128"))
+           (wreq-s (get-or vals "--warmup-reqs" "4"))
+           (pqps-s (get-or vals "--poisson-qps" "12.0"))
+           (out-json (get-or vals "--out-json" ""))
+           (port-v (or (parse-strict-i64 port-s 1 65535) 0))
+           (pid-v (or (parse-strict-i64 pid-s 0 4194304) 0))
+           (rto-v (or (parse-strict-i64 rto-s 1 86400) 300))
+           (qto-v (or (parse-strict-i64 qto-s 1 3600) 180))
+           (mtok-v (or (parse-strict-i64 mtok-s 1 65536) 128))
+           (wreq-v (or (parse-strict-i64 wreq-s 0 64) 4))
+           (pqps-v (or (parse-strict-f64 pqps-s) 12.0)))
+      (cond
+        ((and (fx> pid-v 0) (not (equal launch-bin "")))
+         (Bad "options --server-pid and --launch-bin are mutually exclusive"))
+        ((and (not (null largs)) (equal launch-bin ""))
+         (Bad "option --launch-arg requires --launch-bin"))
+        ((and (not (equal server-log "")) (equal launch-bin ""))
+         (Bad "option --server-log requires --launch-bin"))
+        (saw-help (Help))
+        ((equal engine "") (Bad "missing required option: --engine"))
+        ((equal port-s "") (Bad "missing required option: --port"))
+        ((equal out-json "") (Bad "missing required option: --out-json"))
+        ((and (equal model-dir "") (equal prompts-json ""))
+         (Bad "at least one of --model-dir or --prompts-json is required"))
+        (t
+         (Run (make-args engine model-dir prompts-json tok-helper host port-v pid-v
+                         launch-bin largs server-log bin-path rto-v qto-v mtok-v wreq-v
+                         pqps-v out-json))))))
+
+  ;; Parses command-line arguments after the program name.
+  (def parse-args ((argv StrList)) -> Cli
+    (scan-cli argv (map) nil nil))
+
+  ;; ---- Strict JSON finite & non-overflowing integer checker ----
+
+  ;; True iff every element of JSON array xs[i..] has only finite numbers and fixnum-range bare ints.
+  (def- (json-safe-arr v) ((xs (vec v)) (i i64)) -> bool
+    (or (fx>= i (len xs))
+        (and (json-safe-p (at xs i)) (json-safe-arr xs (fx+ i 1)))))
+
+  ;; True iff every member of JSON object obj has only finite numbers and fixnum-range bare ints.
+  (def- (json-safe-obj v) ((obj (map str v))) -> bool
+    (map-fold (lambda ((ok bool) (_k str) (x v)) -> bool (and ok (json-safe-p x))) t obj))
+
+  ;; Rejects any BigInt (overflowing bare integer beyond 61-bit fixnum) or non-finite f64 in decoded JSON.
+  (def- (json-safe-p a) ((x a)) -> bool
+    (cond
+      ((mapp x) (json-safe-obj (jnode x)))
+      ((vecp x) (json-safe-arr (jnode x) 0))
+      ((f64p x) (f64-finite-p (jnode x)))
+      ((and (numberp x) (not (fixnump x))) nil)
+      (t t)))
+
+  ;; ---- Workloads JSON parsing and canonicalization ----
+
+  (struct Workloads
+    (w1 (vec str))
+    (w2-c16 (vec str))
+    (w2-c64 (vec str))
+    (w2-c128 (vec str))
+    (w3 (vec str))
+    (w4 (vec str)))
+
+  ;; Validates and extracts a non-empty JSON array of strings from decoded map root[key].
+  (def- (extract-prompt-vec a) ((root a) (key str)) -> (res/Result (vec str) str)
+    (if (not (has (jnode root) key))
+      (res/Err (cat "prompts JSON missing required key: " key))
+      (let ((raw (get (jnode root) key)))
+        (if (not (vecp raw))
+          (res/Err (cat "prompts JSON key '" key "' must be an array of strings"))
+          (let ((arr (jnode raw)))
+            (if (fx= (len arr) 0)
+              (res/Err (cat "prompts JSON key '" key "' must be non-empty"))
+              (extract-prompt-vec-loop arr 0 (len arr) key nil)))))))
+
+  (def- (extract-prompt-vec-loop v) ((arr (vec v)) (i i64) (n i64) (key str) (acc StrList)) -> (res/Result (vec str) str)
+    (if (fx>= i n)
+      (res/Ok (apply vec (reverse acc)))
+      (let ((el (at arr i)))
+        (if (not (stringp el))
+          (res/Err (cat "prompts JSON key '" key "' element " (str i) " must be a string"))
+          (extract-prompt-vec-loop arr (fx+ i 1) n key (cons (jnode el) acc))))))
+
+  ;; Strictly parses prompts JSON containing W1, W2_c16, W2_c64, W2_c128, W3, W4 prompt arrays.
+  (def parse-workloads-json ((text str)) -> (res/Result Workloads str)
+    (let ((dec (j/decode text)))
+      (if (not (eq (car dec) 'ok))
+        (res/Err (cat "invalid prompts JSON: " (str (cdr dec))))
+        (let ((root (cdr dec)))
+          (cond
+            ((not (mapp root)) (res/Err "prompts JSON root must be an object"))
+            ((not (json-safe-p root)) (res/Err "prompts JSON contains non-finite or overflowing numbers"))
+            (t
+             (match (extract-prompt-vec root "W1")
+               ((res/Err e) (res/Err e))
+               ((res/Ok w1)
+                (match (extract-prompt-vec root "W2_c16")
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok w2-16)
+                   (match (extract-prompt-vec root "W2_c64")
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok w2-64)
+                      (match (extract-prompt-vec root "W2_c128")
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok w2-128)
+                         (match (extract-prompt-vec root "W3")
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok w3)
+                            (match (extract-prompt-vec root "W4")
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok w4)
+                               (res/Ok (make-workloads w1 w2-16 w2-64 w2-128 w3 w4))))))))))))))))))))
+
+  ;; Appends `\uXXXX` (4 lowercase hex digits) for a 16-bit code unit `u`.
+  (def- push-u16-esc! ((sb !strbuf) (u i64)) -> !strbuf
+    (let* ((hex "0123456789abcdef")
+           ((s1 !strbuf) (strbuf-push-str! sb "\\u"))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (byte hex (fxand (fxshr u 12) 15))))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (byte hex (fxand (fxshr u 8) 15))))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (byte hex (fxand (fxshr u 4) 15)))))
+      (strbuf-push-byte! s4 (byte hex (fxand u 15)))))
+
+  ;; Escapes string `s` matching Python json.dumps(..., ensure_ascii=True) byte-for-byte
+  ;; (escaping control chars, DEL 0x7f as \u007f, BMP >= 0x80 as \uXXXX, supplementary as UTF-16 surrogates).
+  (def- push-json-str-ascii-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 34)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx>= b 32) (fx<= b 126) (not (fx= b 34)) (not (fx= b 92)))
+           (push-json-str-ascii-loop (strbuf-push-byte! sb b) s (fx+ i 1) n))
+          ((fx= b 34) (push-json-str-ascii-loop (strbuf-push-str! sb "\\\"") s (fx+ i 1) n))
+          ((fx= b 92) (push-json-str-ascii-loop (strbuf-push-str! sb "\\\\") s (fx+ i 1) n))
+          ((fx= b 8) (push-json-str-ascii-loop (strbuf-push-str! sb "\\b") s (fx+ i 1) n))
+          ((fx= b 12) (push-json-str-ascii-loop (strbuf-push-str! sb "\\f") s (fx+ i 1) n))
+          ((fx= b 10) (push-json-str-ascii-loop (strbuf-push-str! sb "\\n") s (fx+ i 1) n))
+          ((fx= b 13) (push-json-str-ascii-loop (strbuf-push-str! sb "\\r") s (fx+ i 1) n))
+          ((fx= b 9) (push-json-str-ascii-loop (strbuf-push-str! sb "\\t") s (fx+ i 1) n))
+          ((fx< b 128)
+           (push-json-str-ascii-loop (push-u16-esc! sb b) s (fx+ i 1) n))
+          (t
+           (let ((k (jscan/utf8-len s i n)))
+             (cond
+               ((fx= k 2)
+                (let ((cp (fxor (fxshl (fxand b 31) 6) (fxand (byte s (fx+ i 1)) 63))))
+                  (push-json-str-ascii-loop (push-u16-esc! sb cp) s (fx+ i 2) n)))
+               ((fx= k 3)
+                (let ((cp (fxor (fxshl (fxand b 15) 12)
+                                (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 6)
+                                      (fxand (byte s (fx+ i 2)) 63)))))
+                  (push-json-str-ascii-loop (push-u16-esc! sb cp) s (fx+ i 3) n)))
+               ((fx= k 4)
+                (let* ((cp (fxor (fxshl (fxand b 7) 18)
+                                 (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 12)
+                                       (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6)
+                                             (fxand (byte s (fx+ i 3)) 63)))))
+                       (u (fx- cp 65536))
+                       (hi (fx+ 55296 (fxshr u 10)))
+                       (lo (fx+ 56320 (fxand u 1023)))
+                       ((s1 !strbuf) (push-u16-esc! sb hi)))
+                  (push-json-str-ascii-loop (push-u16-esc! s1 lo) s (fx+ i 4) n)))
+               (t
+                (push-json-str-ascii-loop (push-u16-esc! sb b) s (fx+ i 1) n)))))))))
+
+  (def- push-json-str-ascii! ((sb !strbuf) (s str)) -> !strbuf
+    (push-json-str-ascii-loop (strbuf-push-byte! sb 34) s 0 (len s)))
+
+  ;; Appends a JSON string array with Python json.dumps(sort_keys=True, ensure_ascii=True) separator ", ".
+  (def- push-json-str-arr ((sb !strbuf) (xs (vec str)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 93)
+      (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb ", ") sb))
+             ((s2 !strbuf) (push-json-str-ascii! s1 (at xs i))))
+        (push-json-str-arr s2 xs (fx+ i 1) n))))
+
+  ;; Canonical deterministic JSON matching json.dumps(workloads, sort_keys=True) for prompts_sha256.
+  (def canonical-workloads-json ((w Workloads)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 4096))
+           ((sb1 !strbuf) (push-json-str-arr (strbuf-push-str! sb0 "{\"W1\": [") (workloads-w1 w) 0 (len (workloads-w1 w))))
+           ((sb2 !strbuf) (push-json-str-arr (strbuf-push-str! sb1 ", \"W2_c128\": [") (workloads-w2-c128 w) 0 (len (workloads-w2-c128 w))))
+           ((sb3 !strbuf) (push-json-str-arr (strbuf-push-str! sb2 ", \"W2_c16\": [") (workloads-w2-c16 w) 0 (len (workloads-w2-c16 w))))
+           ((sb4 !strbuf) (push-json-str-arr (strbuf-push-str! sb3 ", \"W2_c64\": [") (workloads-w2-c64 w) 0 (len (workloads-w2-c64 w))))
+           ((sb5 !strbuf) (push-json-str-arr (strbuf-push-str! sb4 ", \"W3\": [") (workloads-w3 w) 0 (len (workloads-w3 w))))
+           ((sb6 !strbuf) (push-json-str-arr (strbuf-push-str! sb5 ", \"W4\": [") (workloads-w4 w) 0 (len (workloads-w4 w)))))
+      (strbuf-to-str (strbuf-push-byte! sb6 125))))
+
+  ;; Returns lowercase hex SHA-256 digest of the canonical workloads JSON.
+  (def workloads-sha256 ((w Workloads)) -> str
+    (crypto/hex-encode (sha256 (canonical-workloads-json w))))
+
+  ;; ---- Deterministic Open-Loop Poisson Arrival Generator ----
+
+  ;; Pure 53-bit SplitMix-like PRNG step using 60-bit fixnum masking (never overflows fixnum).
+  (def- prng-step ((state i64)) -> i64
+    (let* ((mask 1152921504606846975)
+           (s1 (fxand (fx+ state 704602925438635313) mask))
+           (z1 (fxand (fx* (fxxor s1 (fxshr s1 29)) 4294967291) mask))
+           (z2 (fxand (fx* (fxxor z1 (fxshr z1 27)) 2654435761) mask)))
+      (fxand (fxxor z2 (fxshr z2 31)) mask)))
+
+  ;; Converts PRNG state into uniform f64 in (0, 1] (strictly > 0.0 so ln(u) is always finite).
+  (def- prng-unit-open01 ((state i64)) -> f64
+    (let* ((bits (fxand state 9007199254740991))
+           (denom 9007199254740992.0))
+      (f64/ (f64 (fx+ bits 1)) denom)))
+
+  ;; Generates `count` cumulative Poisson arrival offsets in seconds for `target-qps` from `seed`.
+  (def- poisson-loop ((rem i64) (qps f64) (st i64) (acc-s f64) (out (list f64))) -> f64-vec
+    (if (fx<= rem 0)
+      (f64-vec-from-list (reverse out))
+      (let* ((st1 (prng-step st))
+             (u (prng-unit-open01 st1))
+             (dt (norm-zero (f64/ (f64- 0.0 (f64-ln u)) qps)))
+             (next-s (norm-zero (f64+ acc-s dt))))
+        (poisson-loop (fx- rem 1) qps st1 next-s (cons next-s out)))))
+
+  (def poisson-offsets ((count i64) (target-qps f64) (seed i64)) -> f64-vec
+    (if (or (fx<= count 0) (not (f64-finite-p target-qps)) (not (f64> target-qps 0.0)))
+      (f64-vec-from-list nil)
+      (poisson-loop count target-qps (fxand seed 1152921504606846975) 0.0 nil)))
+
+  ;; Validates that every scheduled Poisson arrival is finite, non-negative, and within `max-horizon-s`
+  ;; (e.g. 86400.0 s = 24 hours) so arrivals are NEVER silently clamped or bunched at the horizon.
+  (def- validate-poisson-loop ((offsets f64-vec) (i i64) (n i64) (max-horizon-s f64)) -> (? str)
+    (if (fx>= i n)
+      nil
+      (let ((v (f64-vec-ref offsets i)))
+        (cond
+          ((or (not (f64-finite-p v)) (f64< v 0.0))
+           "W4 Poisson arrival schedule contains non-finite or negative offset")
+          ((f64> v max-horizon-s)
+           (cat "W4 Poisson arrival schedule horizon (" (f64->str (round-decimals v 1))
+                "s) exceeds " (f64->str max-horizon-s) "s ceiling; increase --poisson-qps"))
+          (t (validate-poisson-loop offsets (fx+ i 1) n max-horizon-s))))))
+
+  (def validate-poisson-schedule ((offsets f64-vec) (max-horizon-s f64)) -> (? str)
+    (validate-poisson-loop offsets 0 (f64-vec-len offsets) max-horizon-s))
+
+  ;; ---- HTTP/1.1 Wire Formatters ----
+
+  ;; Builds an HTTP/1.1 GET /v1/models request wire string.
+  (def format-get-models-request ((host str) (port i64)) -> str
+    (cat "GET /v1/models HTTP/1.1\r\n"
+         "Host: " host ":" (str port) "\r\n"
+         "Accept: application/json\r\n"
+         "Connection: close\r\n\r\n"))
+
+  ;; Builds an HTTP/1.1 POST /v1/completions streaming SSE request wire string.
+  (def format-completions-request ((host str) (port i64) (model-id str) (prompt str) (max-tokens i64)) -> str
+    (let ((body (cat "{\"model\":" (j/encode model-id)
+                     ",\"prompt\":" (j/encode prompt)
+                     ",\"max_tokens\":" (str max-tokens)
+                     ",\"temperature\":0.0"
+                     ",\"stream\":true"
+                     ",\"ignore_eos\":true"
+                     ",\"stream_options\":{\"include_usage\":true}}")))
+      (cat "POST /v1/completions HTTP/1.1\r\n"
+           "Host: " host ":" (str port) "\r\n"
+           "Content-Type: application/json\r\n"
+           "Accept: text/event-stream\r\n"
+           "Content-Length: " (str (len body)) "\r\n"
+           "Connection: close\r\n\r\n"
+           body)))
+
+  ;; ---- Strict HTTP/1.1 Header & Framing Parser (linear OWS, 65,536-byte cap) ----
+
+  ;; ASCII lowercase helper for short HTTP header names / tokens.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (ascii-lower-loop s (fx+ i 1) n
+          (strbuf-push-byte! sb (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))))))
+
+  (def- ascii-lower ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; RFC 9110 HTTP token character predicate (tchar).
+  (def- tchar-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38) (fx= c 39) (fx= c 42)
+        (fx= c 43) (fx= c 45) (fx= c 46) (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 124) (fx= c 126)))
+
+  (def- token-range-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((not (tchar-p (byte s i))) nil)
+      (t (token-range-p s (fx+ i 1) end))))
+
+  ;; Rejects CR, LF, or NUL in header field values.
+  (def- clean-hdr-val-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx= c 0) (fx= c 10) (fx= c 13))
+          nil
+          (clean-hdr-val-p s (fx+ i 1) n)))))
+
+  ;; Parsed HTTP/1.1 response header metadata: framing mode 0=EOF, 1=Content-Length, 2=Chunked.
+  (struct HttpHead (status i64) (framing i64) (content-length i64))
+
+  ;; Parses HTTP/1.x status line: "HTTP/1.1 200 OK" or "HTTP/1.0 200".
+  (def- parse-status-code ((line str)) -> (? i64)
+    (let ((n (len line)))
+      (if (or (fx< n 12)
+              (not (or (string-eq-at line 0 "HTTP/1.1 ")
+                       (string-eq-at line 0 "HTTP/1.0 "))))
+        nil
+        (let ((c0 (byte line 9)) (c1 (byte line 10)) (c2 (byte line 11)))
+          (if (and (digit-p c0) (digit-p c1) (digit-p c2)
+                   (or (fx= n 12) (fx= (byte line 12) 32)))
+            (fx+ (fx* (fx- c0 48) 100) (fx+ (fx* (fx- c1 48) 10) (fx- c2 48)))
+            nil)))))
+
+  ;; Parses header lines in hdr[pos..end) after the status line in O(n) single pass.
+  (def- parse-hdr-lines ((hdr str) (pos i64) (end i64) (status i64)
+                         (has-te bool) (has-cl bool) (cl i64)) -> (res/Result HttpHead str)
+    (if (fx>= pos end)
+      (cond
+        ((and has-te has-cl) (res/Err "HTTP response has both Transfer-Encoding and Content-Length"))
+        (has-te (res/Ok (make-httphead status 2 -1)))
+        (has-cl (res/Ok (make-httphead status 1 cl)))
+        (t (res/Ok (make-httphead status 0 -1))))
+      (let* ((eol (string-find hdr "\r\n" pos))
+             (line-end (if (fx< eol 0) end eol))
+             (next-pos (if (fx< eol 0) end (fx+ eol 2)))
+             (colon (bytes-find-byte hdr pos 58)))
+        (cond
+          ((or (fx< colon 0) (fx>= colon line-end) (fx= colon pos))
+           (res/Err "malformed HTTP header line"))
+          ((not (token-range-p hdr pos colon))
+           (res/Err "invalid HTTP header field name"))
+          (t
+           (let* ((nm (ascii-lower (sub hdr pos colon)))
+                  (raw-v (sub hdr (fx+ colon 1) line-end))
+                  (val (trim-ows raw-v)))
+             (cond
+               ((not (clean-hdr-val-p val 0 (len val)))
+                (res/Err "invalid control byte in HTTP header value"))
+               ((equal nm "transfer-encoding")
+                (cond
+                  (has-te (res/Err "duplicate Transfer-Encoding header"))
+                  ((not (equal (ascii-lower val) "chunked"))
+                   (res/Err (cat "unsupported Transfer-Encoding: " val)))
+                  (t (parse-hdr-lines hdr next-pos end status t has-cl cl))))
+               ((equal nm "content-length")
+                (let ((ncl (parse-strict-i64 val 0 (max-body-bytes))))
+                  (cond
+                    ((null ncl) (res/Err (cat "invalid Content-Length: " val)))
+                    ((and has-cl (not (fx= ncl cl)))
+                     (res/Err "conflicting duplicate Content-Length headers"))
+                    (t (parse-hdr-lines hdr next-pos end status has-te t ncl)))))
+               (t (parse-hdr-lines hdr next-pos end status has-te has-cl cl)))))))))
+
+  ;; Parses a complete HTTP/1.1 header block (excluding the trailing CRLFCRLF).
+  (def- parse-http-head ((hdr-block str)) -> (res/Result HttpHead str)
+    (let* ((n (len hdr-block))
+           (first-crlf (string-find hdr-block "\r\n" 0))
+           (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
+           (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) n))
+           (code (parse-status-code sline)))
+      (cond
+        ((null code) (res/Err "malformed HTTP status line"))
+        ((not (clean-hdr-val-p sline 0 (len sline)))
+         (res/Err "invalid CR, LF, or NUL in HTTP status line"))
+        (t (parse-hdr-lines hdr-block hdr-start n code nil nil -1)))))
+
+  ;; ---- Strict Chunked Transfer-Encoding Decoder ----
+
+  ;; Validates optional trailing OWS and optional ";ext" after chunk hex digits (rejecting non-semicolon garbage).
+  (def- valid-chunk-tail-p ((s str) (i i64) (n i64)) -> bool
+    (let ((j (trim-ows-lo s i n)))
+      (cond
+        ((fx>= j n) t)
+        ((fx= (byte s j) 59) (clean-hdr-val-p s (fx+ j 1) n))
+        (t nil))))
+
+  ;; Parses hex chunk size followed only by optional OWS and optional ';ext', rejecting overflow > max-body-bytes.
+  (def- parse-hex-size-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> (? i64)
+    (if (fx>= i n)
+      (if (fx> digits 0) acc nil)
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 59) (ows-p c))
+           (if (and (fx> digits 0) (valid-chunk-tail-p s i n)) acc nil))
+          ((and (fx>= c 48) (fx<= c 57))
+           (let ((next (fx+ (fxshl acc 4) (fx- c 48))))
+             (if (fx> next (max-body-bytes)) nil (parse-hex-size-loop s (fx+ i 1) n next (fx+ digits 1)))))
+          ((and (fx>= c 97) (fx<= c 102))
+           (let ((next (fx+ (fxshl acc 4) (fx- c 87))))
+             (if (fx> next (max-body-bytes)) nil (parse-hex-size-loop s (fx+ i 1) n next (fx+ digits 1)))))
+          ((and (fx>= c 65) (fx<= c 70))
+           (let ((next (fx+ (fxshl acc 4) (fx- c 55))))
+             (if (fx> next (max-body-bytes)) nil (parse-hex-size-loop s (fx+ i 1) n next (fx+ digits 1)))))
+          (t nil)))))
+
+  ;; Decodes a complete chunked HTTP body into a flat string (used by /v1/models).
+  (def- decode-chunked-full-loop ((body str) (pos i64) (n i64) (sb !strbuf) (total i64)) -> (res/Result str str)
+    (let ((crlf (string-find body "\r\n" pos)))
+      (if (fx< crlf 0)
+        (res/Err "truncated chunked response size line")
+        (let ((sz (parse-hex-size-loop body pos crlf 0 0)))
+          (cond
+            ((null sz) (res/Err "invalid chunked response size"))
+            ((fx= sz 0)
+             (let ((after0 (fx+ crlf 2)))
+               (cond
+                 ((and (fx<= (fx+ after0 2) n) (string-eq-at body after0 "\r\n"))
+                  (res/Ok (strbuf-to-str sb)))
+                 ((fx>= (string-find body "\r\n\r\n" after0) 0)
+                  (res/Ok (strbuf-to-str sb)))
+                 (t (res/Err "truncated chunked trailer")))))
+            ((fx> (fx+ total sz) (max-body-bytes))
+             (res/Err "chunked response body exceeds limit"))
+            (t
+             (let* ((dstart (fx+ crlf 2))
+                    (dend (fx+ dstart sz)))
+               (if (or (fx> (fx+ dend 2) n) (not (string-eq-at body dend "\r\n")))
+                 (res/Err "truncated or malformed chunk data")
+                 (decode-chunked-full-loop body (fx+ dend 2) n
+                   (strbuf-push-slice! sb body dstart dend) (fx+ total sz))))))))))
+
+  ;; ---- Strict /v1/models Response Parser ----
+
+  ;; Checks whether an incremental raw /v1/models HTTP response is already complete (via Content-Length
+  ;; or chunked terminator) or terminally invalid, so Keep-Alive servers do not stall waiting for EOF.
+  ;; Returns: 1 = complete/stop reading, 0 = need more bytes, -1 = header/framing invalid (stop immediately).
+  (def models-response-complete-p ((raw str)) -> i64
+    (let* ((n (len raw))
+           (sep (string-find raw "\r\n\r\n" 0)))
+      (cond
+        ((fx< sep 0) (if (fx>= n (max-http-hdr-bytes)) -1 0))
+        ((fx> (fx+ sep 4) (max-http-hdr-bytes)) -1)
+        (t
+         (match (parse-http-head (sub raw 0 sep))
+           ((res/Err _e) -1)
+           ((res/Ok hd)
+            (let ((body-len (fx- n (fx+ sep 4))))
+              (case (httphead-framing hd)
+                (1 (if (fx>= body-len (httphead-content-length hd)) 1 0))
+                (2 (match (decode-chunked-full-loop raw (fx+ sep 4) n (strbuf-new 64) 0)
+                     ((res/Ok _b) 1)
+                     ((res/Err _e) 0)))
+                (else 0)))))))))
+
+  ;; Parses a full HTTP/1.1 GET /v1/models response, enforcing 65,536-byte header cap and strict JSON.
+  (def parse-models-response ((raw str)) -> (res/Result str str)
+    (let* ((n (len raw))
+           (sep (string-find raw "\r\n\r\n" 0)))
+      (cond
+        ((or (fx< sep 0) (fx> (fx+ sep 4) (max-http-hdr-bytes)))
+         (res/Err "HTTP /v1/models headers missing or exceed 65536 bytes"))
+        (t
+         (match (parse-http-head (sub raw 0 sep))
+           ((res/Err e) (res/Err e))
+           ((res/Ok hd)
+            (if (not (fx= (httphead-status hd) 200))
+              (res/Err (cat "HTTP " (str (httphead-status hd)) " from /v1/models"))
+              (let* ((raw-body (sub raw (fx+ sep 4) n))
+                     (body-res (case (httphead-framing hd)
+                                 (2 (decode-chunked-full-loop raw-body 0 (len raw-body) (strbuf-new 256) 0))
+                                 (1 (let ((cl (httphead-content-length hd)))
+                                      (if (fx< (len raw-body) cl)
+                                        (res/Err "truncated /v1/models response body")
+                                        (res/Ok (sub raw-body 0 cl)))))
+                                 (else (res/Ok raw-body)))))
+                (match body-res
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok body)
+                   (let ((dec (j/decode body)))
+                     (cond
+                       ((not (eq (car dec) 'ok))
+                        (res/Err (cat "invalid /v1/models JSON: " (str (cdr dec)))))
+                       ((not (mapp (cdr dec)))
+                        (res/Err "/v1/models JSON root must be an object"))
+                       ((not (json-safe-p (cdr dec)))
+                        (res/Err "/v1/models JSON contains non-finite or overflowing numbers"))
+                       (t
+                        (let* ((root (jnode (cdr dec)))
+                               (dvec (j/jget-vec root "data" (vec))))
+                          (if (fx= (len dvec) 0)
+                            (res/Ok "default")
+                            (let ((el0 (at dvec 0)))
+                              (if (and (mapp el0) (stringp (get-or (jnode el0) "id" nil)))
+                                (res/Ok (jnode (get (jnode el0) "id")))
+                                (res/Ok "default"))))))))))))))))))
+
+  ;; ---- Strict Streaming HTTP/1.1 + SSE State Machine ----
+
+  (struct ReqOutcome
+    (ok bool)
+    (err str)
+    (ttft-ms f64)
+    (e2e-ms f64)
+    (tpot-ms f64)
+    (chunk-gaps-ms (list f64))
+    (prompt-tokens i64)
+    (comp-tokens i64)
+    (exact-max-tokens bool))
+
+  ;; Streaming parser state:
+  ;; phase: 0=headers, 1=body, 2=done, 3=failed
+  ;; framing: 0=EOF, 1=Content-Length, 2=Chunked
+  ;; chunk-phase: 0=size-line, 1=chunk-data, 2=chunk-crlf, 3=trailers, 4=chunked-done
+  ;; hdr-chunks / hdr-bytes / hdr-tail accumulate response headers in O(N) without quadratic concat;
+  ;; line-chunks / line-len accumulate an incomplete SSE line in O(N) without quadratic string concat.
+  (struct SseState
+    (phase i64)
+    (err str)
+    (t0-ns i64)
+    (t-send-ns i64)
+    (max-tokens i64)
+    (hdr-chunks StrList)
+    (hdr-bytes i64)
+    (hdr-tail str)
+    (framing i64)
+    (content-length i64)
+    (body-read i64)
+    (chunk-phase i64)
+    (chunk-rem i64)
+    (chunk-buf str)
+    (line-chunks StrList)
+    (line-len i64)
+    (saw-done bool)
+    (first-tok-ns i64)
+    (prev-chunk-ns i64)
+    (gaps-rev (list f64))
+    (prompt-tokens i64)
+    (comp-tokens i64))
+
+  ;; Predicate accessors for runner loop early exit.
+  (def ssestate-failed ((st SseState)) -> bool (fx= (ssestate-phase st) 3))
+  (def ssestate-done ((st SseState)) -> bool (fx= (ssestate-phase st) 2))
+
+  ;; Transitions state to terminal failure with error message msg.
+  (def- sse-fail ((st SseState) (msg str)) -> SseState
+    (make-ssestate 3 msg (ssestate-t0-ns st) (ssestate-t-send-ns st) (ssestate-max-tokens st)
+                   nil 0 "" (ssestate-framing st) (ssestate-content-length st) (ssestate-body-read st)
+                   (ssestate-chunk-phase st) (ssestate-chunk-rem st) "" nil 0
+                   (ssestate-saw-done st) (ssestate-first-tok-ns st) (ssestate-prev-chunk-ns st)
+                   (ssestate-gaps-rev st) (ssestate-prompt-tokens st) (ssestate-comp-tokens st)))
+
+  ;; Creates an initial streaming SSE parser state for one request.
+  (def sse-init ((t0-ns i64) (t-send-ns i64) (max-tokens i64)) -> SseState
+    (make-ssestate 0 "" t0-ns t-send-ns max-tokens nil 0 "" 0 -1 0 0 0 "" nil 0 nil -1 -1 nil 0 -1))
+
+  ;; Extracts a strict non-negative fixnum field if present and non-null in a JSON map.
+  ;; Returns (res/Ok (? i64)): nil if absent/null, i64 if valid, Err if wrong type or negative/BigInt.
+  (def- (extract-opt-nonneg-int a) ((obj a) (key str)) -> (res/Result (? i64) str)
+    (if (not (has (jnode obj) key))
+      (res/Ok nil)
+      (let ((v (get (jnode obj) key)))
+        (cond
+          ((j/json-null-p v) (res/Ok nil))
+          ((and (fixnump v) (fx>= (jnode v) 0)) (res/Ok (jnode v)))
+          (t (res/Err (cat "invalid non-negative integer for usage." key)))))))
+
+  ;; Processes one complete SSE line (without trailing LF).
+  (def- sse-process-line ((st SseState) (raw-line str) (now-ns i64)) -> SseState
+    (if (or (ssestate-failed st) (ssestate-saw-done st))
+      st
+      (let* ((n0 (len raw-line))
+             (n1 (if (and (fx> n0 0) (fx= (byte raw-line (fx- n0 1)) 13)) (fx- n0 1) n0))
+             (line (trim-ows (if (fx= n1 n0) raw-line (sub raw-line 0 n1)))))
+        (cond
+          ((not (string-eq-at line 0 "data:")) st)
+          (t
+           (let* ((p0 (if (and (fx> (len line) 5) (fx= (byte line 5) 32)) 6 5))
+                  (data (trim-ows (sub line p0 (len line)))))
+             (if (equal data "[DONE]")
+               (make-ssestate (ssestate-phase st) "" (ssestate-t0-ns st) (ssestate-t-send-ns st)
+                              (ssestate-max-tokens st) nil 0 "" (ssestate-framing st)
+                              (ssestate-content-length st) (ssestate-body-read st)
+                              (ssestate-chunk-phase st) (ssestate-chunk-rem st)
+                              (ssestate-chunk-buf st) (ssestate-line-chunks st) (ssestate-line-len st)
+                              t (ssestate-first-tok-ns st) (ssestate-prev-chunk-ns st)
+                              (ssestate-gaps-rev st) (ssestate-prompt-tokens st) (ssestate-comp-tokens st))
+               (let ((dec (j/decode data)))
+                 (cond
+                   ((not (eq (car dec) 'ok))
+                    (sse-fail st (cat "invalid SSE data JSON: " (str (cdr dec)))))
+                   ((not (mapp (cdr dec)))
+                    (sse-fail st "SSE data JSON must be an object"))
+                   ((not (json-safe-p (cdr dec)))
+                    (sse-fail st "SSE data JSON contains non-finite or overflowing numbers"))
+                   (t
+                    (let* ((obj (jnode (cdr dec)))
+                           (has-u (has obj "usage"))
+                           (u-raw (if has-u (get obj "usage") (j/json-null))))
+                      (if (and has-u (not (j/json-null-p u-raw)) (not (mapp u-raw)))
+                        (sse-fail st "SSE usage field must be an object or null")
+                        (let ((pt-r (if (mapp u-raw) (extract-opt-nonneg-int u-raw "prompt_tokens") (res/Ok nil)))
+                              (ct-r (if (mapp u-raw) (extract-opt-nonneg-int u-raw "completion_tokens") (res/Ok nil))))
+                          (match pt-r
+                            ((res/Err e) (sse-fail st e))
+                            ((res/Ok pt-opt)
+                             (match ct-r
+                               ((res/Err e) (sse-fail st e))
+                               ((res/Ok ct-opt)
+                                (let* ((new-pt (if (null pt-opt) (ssestate-prompt-tokens st) pt-opt))
+                                       (new-ct (if (null ct-opt) (ssestate-comp-tokens st) ct-opt))
+                                       (choices (j/jget-vec obj "choices" (vec)))
+                                       (tok-txt (if (and (fx> (len choices) 0) (mapp (at choices 0)))
+                                                  (j/jget-str (at choices 0) "text" "")
+                                                  ""))
+                                       (has-txt (fx> (len tok-txt) 0))
+                                       (prev-ft (ssestate-first-tok-ns st))
+                                       (prev-ck (ssestate-prev-chunk-ns st))
+                                       (new-ft (if (and has-txt (fx< prev-ft 0)) now-ns prev-ft))
+                                       (new-ck (if has-txt now-ns prev-ck))
+                                       (new-gaps (if (and has-txt (fx>= prev-ck 0))
+                                                   (cons (norm-zero (f64/ (f64 (fx- now-ns prev-ck)) 1000000.0))
+                                                         (ssestate-gaps-rev st))
+                                                   (ssestate-gaps-rev st))))
+                                  (make-ssestate (ssestate-phase st) "" (ssestate-t0-ns st) (ssestate-t-send-ns st)
+                                                 (ssestate-max-tokens st) nil 0 "" (ssestate-framing st)
+                                                 (ssestate-content-length st) (ssestate-body-read st)
+                                                 (ssestate-chunk-phase st) (ssestate-chunk-rem st)
+                                                 (ssestate-chunk-buf st) (ssestate-line-chunks st) (ssestate-line-len st)
+                                                 (ssestate-saw-done st) new-ft new-ck new-gaps
+                                                 new-pt new-ct)))))))))))))))))))
+
+  ;; Updates buffered incomplete line chunks in SseState.
+  (def- sse-set-line ((st SseState) (chunks StrList) (llen i64)) -> SseState
+    (make-ssestate (ssestate-phase st) "" (ssestate-t0-ns st) (ssestate-t-send-ns st)
+                   (ssestate-max-tokens st) nil 0 "" (ssestate-framing st)
+                   (ssestate-content-length st) (ssestate-body-read st)
+                   (ssestate-chunk-phase st) (ssestate-chunk-rem st)
+                   (ssestate-chunk-buf st) chunks llen
+                   (ssestate-saw-done st) (ssestate-first-tok-ns st) (ssestate-prev-chunk-ns st)
+                   (ssestate-gaps-rev st) (ssestate-prompt-tokens st) (ssestate-comp-tokens st)))
+
+  ;; Feeds decoded SSE payload slice buf[pos..n) into the line splitter in O(n) single pass.
+  (def- sse-feed-lines-loop ((st SseState) (buf str) (pos i64) (n i64) (now-ns i64)) -> SseState
+    (cond
+      ((or (ssestate-failed st) (fx>= pos n)) st)
+      (t
+       (let ((lf (bytes-find-byte buf pos 10)))
+         (if (fx< lf 0)
+           (let* ((tail (if (fx= pos 0) buf (sub buf pos n)))
+                  (tlen (len tail)))
+             (if (fx> tlen (max-sse-line-bytes))
+               (sse-fail st "SSE line exceeds 16 MiB limit")
+               (sse-set-line st (list tail) tlen)))
+           (let ((lspan (fx- lf pos)))
+             (if (fx> lspan (max-sse-line-bytes))
+               (sse-fail st "SSE line exceeds 16 MiB limit")
+               (let ((st1 (sse-process-line st (sub buf pos lf) now-ns)))
+                 (sse-feed-lines-loop st1 buf (fx+ lf 1) n now-ns)))))))))
+
+  ;; Feeds decoded SSE payload bytes in strict O(N) total copy cost even for 16 MiB lines split across tiny chunks.
+  (def- sse-feed-payload ((st SseState) (data str) (now-ns i64)) -> SseState
+    (let ((dlen (len data)))
+      (if (or (ssestate-failed st) (fx= dlen 0))
+        st
+        (let ((prev-chunks (ssestate-line-chunks st))
+              (prev-len (ssestate-line-len st))
+              (lf (bytes-find-byte data 0 10)))
+          (cond
+            ((fx< lf 0)
+             (let ((next-len (fx+ prev-len dlen)))
+               (if (fx> next-len (max-sse-line-bytes))
+                 (sse-fail st "SSE line exceeds 16 MiB limit")
+                 (sse-set-line st (cons data prev-chunks) next-len))))
+            ((null prev-chunks)
+             (sse-feed-lines-loop st data 0 dlen now-ns))
+            (t
+             (let ((first-len (fx+ prev-len lf)))
+               (if (fx> first-len (max-sse-line-bytes))
+                 (sse-fail st "SSE line exceeds 16 MiB limit")
+                 (let* ((head-part (if (fx= lf 0) "" (sub data 0 lf)))
+                        (all-parts (reverse (if (fx= lf 0) prev-chunks (cons head-part prev-chunks))))
+                        (full-line (bytes-concat all-parts))
+                        (st0 (sse-set-line st nil 0))
+                        (st1 (sse-process-line st0 full-line now-ns)))
+                   (sse-feed-lines-loop st1 data (fx+ lf 1) dlen now-ns))))))))))
+
+  ;; Updates chunked state fields on SseState.
+  (def- sse-set-chunk ((st SseState) (phase i64) (cphase i64) (crem i64) (cbuf str) (bread i64)) -> SseState
+    (make-ssestate phase "" (ssestate-t0-ns st) (ssestate-t-send-ns st) (ssestate-max-tokens st) nil 0 ""
+                   (ssestate-framing st) (ssestate-content-length st) bread
+                   cphase crem cbuf (ssestate-line-chunks st) (ssestate-line-len st)
+                   (ssestate-saw-done st) (ssestate-first-tok-ns st) (ssestate-prev-chunk-ns st)
+                   (ssestate-gaps-rev st) (ssestate-prompt-tokens st) (ssestate-comp-tokens st)))
+
+  ;; Incremental streaming chunked Transfer-Encoding decoder feeding SSE lines as bytes arrive.
+  (def- sse-feed-chunked ((st SseState) (buf str) (now-ns i64)) -> SseState
+    (if (or (ssestate-failed st) (ssestate-done st))
+      st
+      (let ((cph (ssestate-chunk-phase st)) (blen (len buf)))
+        (cond
+          ;; 0: reading "<hex>[;ext]\r\n"
+          ((fx= cph 0)
+           (let ((crlf (string-find buf "\r\n" 0)))
+             (cond
+               ((fx< crlf 0)
+                (if (fx> blen 4096)
+                  (sse-fail st "chunk size line too long")
+                  (sse-set-chunk st 1 0 0 buf (ssestate-body-read st))))
+               (t
+                (let ((sz (parse-hex-size-loop buf 0 crlf 0 0))
+                      (rest (sub buf (fx+ crlf 2) blen)))
+                  (cond
+                    ((null sz) (sse-fail st "invalid chunked response size"))
+                    ((fx= sz 0) (sse-feed-chunked (sse-set-chunk st 1 3 0 "" (ssestate-body-read st)) rest now-ns))
+                    ((fx> (fx+ (ssestate-body-read st) sz) (max-body-bytes))
+                     (sse-fail st "chunked response body exceeds limit"))
+                    (t (sse-feed-chunked (sse-set-chunk st 1 1 sz "" (ssestate-body-read st)) rest now-ns))))))))
+          ;; 1: reading chunk data bytes
+          ((fx= cph 1)
+           (let* ((rem (ssestate-chunk-rem st))
+                  (take (if (fx< blen rem) blen rem))
+                  (piece (if (fx= take blen) buf (sub buf 0 take)))
+                  (rest (if (fx= take blen) "" (sub buf take blen)))
+                  (new-rem (fx- rem take))
+                  (new-read (fx+ (ssestate-body-read st) take))
+                  (st1 (sse-feed-payload (sse-set-chunk st 1 (if (fx= new-rem 0) 2 1) new-rem "" new-read) piece now-ns)))
+             (if (or (ssestate-failed st1) (fx= (len rest) 0))
+               st1
+               (sse-feed-chunked st1 rest now-ns))))
+          ;; 2: expecting "\r\n" after chunk data
+          ((fx= cph 2)
+           (cond
+             ((fx< blen 2) (sse-set-chunk st 1 2 0 buf (ssestate-body-read st)))
+             ((not (string-eq-at buf 0 "\r\n")) (sse-fail st "missing CRLF after chunk data"))
+             (t (sse-feed-chunked (sse-set-chunk st 1 0 0 "" (ssestate-body-read st)) (sub buf 2 blen) now-ns))))
+          ;; 3: reading trailers ending in "\r\n" (empty trailers) or "\r\n\r\n"
+          ((fx= cph 3)
+           (cond
+             ((and (fx>= blen 2) (string-eq-at buf 0 "\r\n"))
+              (sse-set-chunk st 2 4 0 "" (ssestate-body-read st)))
+             ((fx>= (string-find buf "\r\n\r\n" 0) 0)
+              (sse-set-chunk st 2 4 0 "" (ssestate-body-read st)))
+             ((fx> blen 65536) (sse-fail st "chunked trailers exceed 65536 bytes"))
+             (t (sse-set-chunk st 1 3 0 buf (ssestate-body-read st)))))
+          (t st)))))
+
+  ;; Feeds body bytes according to negotiated HTTP/1.1 framing.
+  (def- sse-feed-body ((st SseState) (data str) (now-ns i64)) -> SseState
+    (if (or (ssestate-failed st) (ssestate-done st) (fx= (len data) 0))
+      st
+      (case (ssestate-framing st)
+        (2
+         (let ((combined (if (fx= (len (ssestate-chunk-buf st)) 0) data (cat (ssestate-chunk-buf st) data))))
+           (sse-feed-chunked (sse-set-chunk st 1 (ssestate-chunk-phase st) (ssestate-chunk-rem st) "" (ssestate-body-read st))
+                             combined now-ns)))
+        (1
+         (let* ((rem (fx- (ssestate-content-length st) (ssestate-body-read st)))
+                (take (if (fx< (len data) rem) (len data) rem))
+                (piece (if (fx= take (len data)) data (sub data 0 take)))
+                (new-read (fx+ (ssestate-body-read st) take))
+                (done-p (fx>= new-read (ssestate-content-length st)))
+                (st0 (make-ssestate (if done-p 2 1) "" (ssestate-t0-ns st) (ssestate-t-send-ns st)
+                                    (ssestate-max-tokens st) nil 0 "" 1 (ssestate-content-length st) new-read
+                                    0 0 "" (ssestate-line-chunks st) (ssestate-line-len st)
+                                    (ssestate-saw-done st) (ssestate-first-tok-ns st) (ssestate-prev-chunk-ns st)
+                                    (ssestate-gaps-rev st) (ssestate-prompt-tokens st) (ssestate-comp-tokens st))))
+           (sse-feed-payload st0 piece now-ns)))
+        (else
+         (let* ((new-read (fx+ (ssestate-body-read st) (len data))))
+           (if (fx> new-read (max-body-bytes))
+             (sse-fail st "EOF-framed response body exceeds limit")
+             (let ((st0 (make-ssestate 1 "" (ssestate-t0-ns st) (ssestate-t-send-ns st)
+                                       (ssestate-max-tokens st) nil 0 "" 0 -1 new-read
+                                       0 0 "" (ssestate-line-chunks st) (ssestate-line-len st)
+                                       (ssestate-saw-done st) (ssestate-first-tok-ns st) (ssestate-prev-chunk-ns st)
+                                       (ssestate-gaps-rev st) (ssestate-prompt-tokens st) (ssestate-comp-tokens st))))
+               (sse-feed-payload st0 data now-ns))))))))
+
+  ;; Feeds a raw TCP chunk into the streaming HTTP/1.1 + SSE parser.
+  ;; Header accumulation is strict O(N) total time across arbitrary 1-byte chunks (reversed chunk list +
+  ;; 3-byte overlap tail joined ONCE when CRLFCRLF arrives) and enforces the exact 65,536-byte cap.
+  (def sse-feed ((st SseState) (chunk str) (now-ns i64)) -> SseState
+    (cond
+      ((or (ssestate-failed st) (ssestate-done st) (fx= (len chunk) 0)) st)
+      ((fx= (ssestate-phase st) 0)
+       (let* ((chunks (ssestate-hdr-chunks st))
+              (prev-len (ssestate-hdr-bytes st))
+              (tail (ssestate-hdr-tail st))
+              (tlen (len tail))
+              (clen (len chunk))
+              (probe (if (fx= tlen 0) chunk (cat tail chunk)))
+              (p (string-find probe "\r\n\r\n" 0)))
+         (cond
+           ((fx< p 0)
+            (let ((new-len (fx+ prev-len clen)))
+              (if (fx>= new-len (max-http-hdr-bytes))
+                (sse-fail st "HTTP response headers exceed 65536 bytes")
+                (let* ((plen (len probe))
+                       (new-tail (if (fx<= plen 3) probe (sub probe (fx- plen 3) plen))))
+                  (make-ssestate 0 "" (ssestate-t0-ns st) (ssestate-t-send-ns st) (ssestate-max-tokens st)
+                                 (cons chunk chunks) new-len new-tail
+                                 0 -1 0 0 0 "" nil 0 nil -1 -1 nil 0 -1)))))
+           (t
+            (let* ((sep (fx+ (fx- prev-len tlen) p))
+                   (hdr-total (fx+ sep 4)))
+              (if (fx> hdr-total (max-http-hdr-bytes))
+                (sse-fail st "HTTP response headers exceed 65536 bytes")
+                (let* ((chunk-hdr-end (fx- hdr-total prev-len))
+                       (hdr-block
+                         (if (null chunks)
+                           (sub chunk 0 sep)
+                           (let* ((hdr-part (if (fx= chunk-hdr-end clen) chunk (sub chunk 0 chunk-hdr-end)))
+                                  (full-hdr (bytes-concat (reverse (cons hdr-part chunks)))))
+                             (sub full-hdr 0 sep))))
+                       (body0 (if (fx= chunk-hdr-end clen) "" (sub chunk chunk-hdr-end clen))))
+                  (match (parse-http-head hdr-block)
+                    ((res/Err e) (sse-fail st e))
+                    ((res/Ok hd)
+                     (if (not (fx= (httphead-status hd) 200))
+                       (let ((snippet (if (fx> (len body0) 120) (sub body0 0 120) body0)))
+                         (sse-fail st (cat "HTTP " (str (httphead-status hd)) ": " snippet)))
+                       (let* ((framing (httphead-framing hd))
+                              (cl (httphead-content-length hd))
+                              (done-now (and (fx= framing 1) (fx= cl 0)))
+                              (st1 (make-ssestate (if done-now 2 1) "" (ssestate-t0-ns st) (ssestate-t-send-ns st)
+                                                  (ssestate-max-tokens st) nil 0 "" framing cl 0 0 0 "" nil 0
+                                                  nil -1 -1 nil 0 -1)))
+                         (sse-feed-body st1 body0 now-ns))))))))))))
+      (t (sse-feed-body st chunk now-ns))))
+
+  ;; Finalizes an SSE stream at TCP EOF / completion and verifies framing, [DONE], and usage.completion_tokens.
+  (def sse-finish ((st SseState) (t-end-ns i64)) -> ReqOutcome
+    (let* ((st1 (if (and (not (ssestate-failed st)) (fx> (ssestate-line-len st) 0))
+                  (sse-process-line (sse-set-line st nil 0)
+                                    (bytes-concat (reverse (ssestate-line-chunks st)))
+                                    t-end-ns)
+                  st))
+           (fail (lambda ((msg str)) -> ReqOutcome
+                   (make-reqoutcome nil msg 0.0 0.0 0.0 nil 0 0 nil))))
+      (cond
+        ((ssestate-failed st1) (fail (ssestate-err st1)))
+        ((fx= (ssestate-phase st1) 0) (fail "truncated HTTP response headers"))
+        ((and (fx= (ssestate-framing st1) 2) (not (ssestate-done st1)))
+         (fail "truncated chunked response"))
+        ((and (fx= (ssestate-framing st1) 1) (fx< (ssestate-body-read st1) (ssestate-content-length st1)))
+         (fail "truncated HTTP response body"))
+        ((not (ssestate-saw-done st1))
+         (fail "missing [DONE] SSE sentinel"))
+        ((fx<= (ssestate-comp-tokens st1) 0)
+         (fail (cat "missing/invalid usage.completion_tokens (" (str (ssestate-comp-tokens st1)) ")")))
+        (t
+         (let* ((t0 (ssestate-t0-ns st1))
+                (ts (ssestate-t-send-ns st1))
+                (ft (ssestate-first-tok-ns st1))
+                (ct (ssestate-comp-tokens st1))
+                (ttft-ns (if (fx>= ft 0) (fx- ft t0) (fx- t-end-ns t0)))
+                (ttft-ms (norm-zero (f64/ (f64 (if (fx< ttft-ns 0) 0 ttft-ns)) 1000000.0)))
+                (e2e-ns (fx- t-end-ns t0))
+                (e2e-ms (norm-zero (f64/ (f64 (if (fx< e2e-ns 0) 0 e2e-ns)) 1000000.0)))
+                (send-e2e-ms (f64/ (f64 (if (fx< (fx- t-end-ns ts) 0) 0 (fx- t-end-ns ts))) 1000000.0))
+                (send-ft-ms (if (and (fx>= ft 0) (fx> ft ts))
+                              (f64/ (f64 (fx- ft ts)) 1000000.0)
+                              0.0))
+                (decode-ms (let ((d (f64- send-e2e-ms send-ft-ms))) (if (f64< d 0.0) 0.0 d)))
+                (denom (f64 (if (fx> ct 1) (fx- ct 1) 1)))
+                (tpot-ms (norm-zero (f64/ decode-ms denom))))
+           (make-reqoutcome t "" ttft-ms e2e-ms tpot-ms (reverse (ssestate-gaps-rev st1))
+                            (ssestate-prompt-tokens st1) ct (fx= ct (ssestate-max-tokens st1))))))))
+
+  ;; ---- Linear-Time Percentile Selection & Workload Aggregation ----
+
+  ;; Linear-time O(n) worst-case percentile via stats.sample introselect/BFPRT, normalizing -0.0 -> +0.0.
+  (def select-percentile ((xs f64-vec) (pct f64)) -> f64
+    (if (fx= (f64-vec-len xs) 0)
+      0.0
+      (match (sample/percentile xs pct)
+        ((res/Ok v) (norm-zero v))
+        ((res/Err _e) 0.0))))
+
+  ;; Appends all floats of ys onto acc in reverse order.
+  (def- push-f64s ((ys (list f64)) (acc (list f64))) -> (list f64)
+    (if (null ys) acc (push-f64s (cdr ys) (cons (car ys) acc))))
+
+  ;; Computes max of a non-empty list of finite f64s, or 0.0 if empty.
+  (def- max-f64-loop ((xs (list f64)) (best f64)) -> f64
+    (if (null xs) best (max-f64-loop (cdr xs) (if (f64> (car xs) best) (car xs) best))))
+
+  (def- max-f64-list ((xs (list f64))) -> f64
+    (if (null xs) 0.0 (norm-zero (max-f64-loop (cdr xs) (car xs)))))
+
+  ;; Computes mean of a list of finite f64s, or 0.0 if empty.
+  (def- mean-f64-loop ((xs (list f64)) (sum f64) (cnt i64)) -> f64
+    (if (null xs)
+      (if (fx= cnt 0) 0.0 (norm-zero (f64/ sum (f64 cnt))))
+      (mean-f64-loop (cdr xs) (f64+ sum (car xs)) (fx+ cnt 1))))
+
+  ;; Computes max of a list of i64s, or fallback if empty.
+  (def- max-i64-loop ((xs (list i64)) (best i64)) -> i64
+    (if (null xs) best (max-i64-loop (cdr xs) (if (fx> (car xs) best) (car xs) best))))
+
+  (def- max-i64-list ((xs (list i64)) (fallback i64)) -> i64
+    (if (null xs) fallback (max-i64-loop (cdr xs) (car xs))))
+
+  ;; Builds an f64-vec from a list, defaulting to #(0.0) when empty.
+  (def- non-empty-f64-vec ((xs (list f64))) -> f64-vec
+    (if (null xs) (f64-vec-from-list (list 0.0)) (f64-vec-from-list xs)))
+
+  (struct WorkloadStats
+    (kind str)
+    (concurrency i64)
+    (offered-qps f64)
+    (total-reqs i64)
+    (ok-reqs i64)
+    (exact-max-tok-reqs i64)
+    (slo-good-reqs i64)
+    (goodput-pct f64)
+    (wall-s f64)
+    (qps f64)
+    (out-tok-s f64)
+    (avg-prompt-tokens f64)
+    (ttft-p50-ms f64)
+    (ttft-p95-ms f64)
+    (ttft-p99-ms f64)
+    (tpot-p50-ms f64)
+    (tpot-p95-ms f64)
+    (tpot-p99-ms f64)
+    (itl-p50-ms f64)
+    (itl-p95-ms f64)
+    (itl-p99-ms f64)
+    (e2e-p50-ms f64)
+    (e2e-p95-ms f64)
+    (e2e-p99-ms f64)
+    (rss-mb f64)
+    (cpu-pct f64)
+    (hbm-mb i64)
+    (sample-err (? str)))
+
+  ;; Collects per-request metrics in one pass.
+  (struct ReqAgg
+    (ok-cnt i64)
+    (exact-cnt i64)
+    (good-cnt i64)
+    (tot-out i64)
+    (tot-pt i64)
+    (ttfts (list f64))
+    (tpots (list f64))
+    (e2es (list f64))
+    (gaps (list f64))
+    (first-err (? str)))
+
+  (def- agg-outcomes ((rs (list ReqOutcome)) (ok-c i64) (ex-c i64) (gd-c i64) (tot-o i64) (tot-p i64)
+                      (ttfts (list f64)) (tpots (list f64)) (e2es (list f64)) (gaps (list f64))
+                      (ferr (? str))) -> ReqAgg
+    (if (null rs)
+      (make-reqagg ok-c ex-c gd-c tot-o tot-p ttfts tpots e2es gaps ferr)
+      (let ((r (car rs)))
+        (if (reqoutcome-ok r)
+          (let* ((ttft (reqoutcome-ttft-ms r))
+                 (tpot (reqoutcome-tpot-ms r))
+                 (e2e (reqoutcome-e2e-ms r))
+                 (ex (reqoutcome-exact-max-tokens r))
+                 (gd (and ex (not (f64> ttft 2000.0)) (not (f64> tpot 50.0)))))
+            (agg-outcomes (cdr rs) (fx+ ok-c 1) (if ex (fx+ ex-c 1) ex-c) (if gd (fx+ gd-c 1) gd-c)
+                          (fx+ tot-o (reqoutcome-comp-tokens r)) (fx+ tot-p (reqoutcome-prompt-tokens r))
+                          (cons ttft ttfts) (cons tpot tpots) (cons e2e e2es)
+                          (push-f64s (reqoutcome-chunk-gaps-ms r) gaps) ferr))
+          (agg-outcomes (cdr rs) ok-c ex-c gd-c tot-o tot-p ttfts tpots e2es gaps
+                        (if (null ferr) (reqoutcome-err r) ferr))))))
+
+  ;; Summarizes closed-loop workload outcomes using linear-time introselect/BFPRT percentiles.
+  (def summarize-closed-loop ((concurrency i64) (total-reqs i64) (outcomes (list ReqOutcome))
+                              (wall-s f64) (rss-samples (list f64)) (cpu-samples (list f64))
+                              (hbm-samples (list i64)) (fallback-hbm i64)) -> WorkloadStats
+    (let* ((a (agg-outcomes outcomes 0 0 0 0 0 nil nil nil nil nil))
+           (ok (reqagg-ok-cnt a))
+           (ttft-v (non-empty-f64-vec (reqagg-ttfts a)))
+           (tpot-v (non-empty-f64-vec (reqagg-tpots a)))
+           (e2e-v (non-empty-f64-vec (reqagg-e2es a)))
+           (gap-v (non-empty-f64-vec (reqagg-gaps a)))
+           (qps (if (f64> wall-s 0.0) (f64/ (f64 ok) wall-s) 0.0))
+           (ots (if (f64> wall-s 0.0) (f64/ (f64 (reqagg-tot-out a)) wall-s) 0.0))
+           (avg-pt (if (fx> ok 0) (f64/ (f64 (reqagg-tot-pt a)) (f64 ok)) 0.0)))
+      (make-workloadstats "closed" concurrency 0.0 total-reqs ok (reqagg-exact-cnt a) 0 0.0
+                          (round-decimals wall-s 3) (round-decimals qps 2) (round-decimals ots 1)
+                          (round-decimals avg-pt 1)
+                          (round-decimals (select-percentile ttft-v 50.0) 2)
+                          (round-decimals (select-percentile ttft-v 95.0) 2)
+                          (round-decimals (select-percentile ttft-v 99.0) 2)
+                          (round-decimals (select-percentile tpot-v 50.0) 2)
+                          (round-decimals (select-percentile tpot-v 95.0) 2)
+                          (round-decimals (select-percentile tpot-v 99.0) 2)
+                          (round-decimals (select-percentile gap-v 50.0) 2)
+                          (round-decimals (select-percentile gap-v 95.0) 2)
+                          (round-decimals (select-percentile gap-v 99.0) 2)
+                          (round-decimals (select-percentile e2e-v 50.0) 2)
+                          (round-decimals (select-percentile e2e-v 95.0) 2)
+                          (round-decimals (select-percentile e2e-v 99.0) 2)
+                          (round-decimals (max-f64-list rss-samples) 1)
+                          (round-decimals (mean-f64-loop cpu-samples 0.0 0) 1)
+                          (max-i64-list hbm-samples fallback-hbm)
+                          (reqagg-first-err a))))
+
+  ;; Summarizes open-loop Poisson workload outcomes using linear-time introselect/BFPRT percentiles.
+  (def summarize-open-loop ((target-qps f64) (total-reqs i64) (outcomes (list ReqOutcome))
+                            (wall-s f64) (rss-samples (list f64)) (cpu-samples (list f64))
+                            (hbm-samples (list i64)) (fallback-hbm i64)) -> WorkloadStats
+    (let* ((a (agg-outcomes outcomes 0 0 0 0 0 nil nil nil nil nil))
+           (ok (reqagg-ok-cnt a))
+           (gd (reqagg-good-cnt a))
+           (ttft-v (non-empty-f64-vec (reqagg-ttfts a)))
+           (tpot-v (non-empty-f64-vec (reqagg-tpots a)))
+           (e2e-v (non-empty-f64-vec (reqagg-e2es a)))
+           (gap-v (non-empty-f64-vec (reqagg-gaps a)))
+           (ots (if (f64> wall-s 0.0) (f64/ (f64 (reqagg-tot-out a)) wall-s) 0.0))
+           (avg-pt (if (fx> ok 0) (f64/ (f64 (reqagg-tot-pt a)) (f64 ok)) 0.0))
+           (gpct (if (fx> total-reqs 0) (f64/ (f64* 100.0 (f64 gd)) (f64 total-reqs)) 0.0)))
+      (make-workloadstats "poisson" 0 (norm-zero target-qps) total-reqs ok (reqagg-exact-cnt a) gd
+                          (round-decimals gpct 2) (round-decimals wall-s 3) 0.0 (round-decimals ots 1)
+                          (round-decimals avg-pt 1)
+                          (round-decimals (select-percentile ttft-v 50.0) 2)
+                          (round-decimals (select-percentile ttft-v 95.0) 2)
+                          (round-decimals (select-percentile ttft-v 99.0) 2)
+                          (round-decimals (select-percentile tpot-v 50.0) 2)
+                          (round-decimals (select-percentile tpot-v 95.0) 2)
+                          (round-decimals (select-percentile tpot-v 99.0) 2)
+                          (round-decimals (select-percentile gap-v 50.0) 2)
+                          (round-decimals (select-percentile gap-v 95.0) 2)
+                          (round-decimals (select-percentile gap-v 99.0) 2)
+                          (round-decimals (select-percentile e2e-v 50.0) 2)
+                          (round-decimals (select-percentile e2e-v 95.0) 2)
+                          (round-decimals (select-percentile e2e-v 99.0) 2)
+                          (round-decimals (max-f64-list rss-samples) 1)
+                          (round-decimals (mean-f64-loop cpu-samples 0.0 0) 1)
+                          (max-i64-list hbm-samples fallback-hbm)
+                          (reqagg-first-err a))))
+
+  ;; ---- JSON Result Formatting (ZERO map-keys abuse, ZERO -0.0) ----
+
+  (def- (workload-stats-map v) ((s WorkloadStats)) -> (map str v)
+    (let* ((m0 (map))
+           (m1 (if (equal (workloadstats-kind s) "poisson")
+                 (put (put (put (put m0 "offered_qps" (jnode (workloadstats-offered-qps s)))
+                                "slo_good_reqs" (jnode (workloadstats-slo-good-reqs s)))
+                           "goodput_pct" (jnode (workloadstats-goodput-pct s)))
+                      "hbm_mb" (jnode (workloadstats-hbm-mb s)))
+                 (put (put (put m0 "concurrency" (jnode (workloadstats-concurrency s)))
+                           "qps" (jnode (workloadstats-qps s)))
+                      "hbm_mb" (jnode (workloadstats-hbm-mb s)))))
+           (m2 (put (put (put (put (put m1 "total_reqs" (jnode (workloadstats-total-reqs s)))
+                                   "ok_reqs" (jnode (workloadstats-ok-reqs s)))
+                              "exact_max_tok_reqs" (jnode (workloadstats-exact-max-tok-reqs s)))
+                         "wall_s" (jnode (workloadstats-wall-s s)))
+                    "out_tok_s" (jnode (workloadstats-out-tok-s s))))
+           (m3 (put (put (put (put (put m2 "avg_prompt_tokens" (jnode (workloadstats-avg-prompt-tokens s)))
+                                   "ttft_p50_ms" (jnode (workloadstats-ttft-p50-ms s)))
+                              "ttft_p95_ms" (jnode (workloadstats-ttft-p95-ms s)))
+                         "ttft_p99_ms" (jnode (workloadstats-ttft-p99-ms s)))
+                    "tpot_p50_ms" (jnode (workloadstats-tpot-p50-ms s))))
+           (m4 (put (put (put (put (put m3 "tpot_p95_ms" (jnode (workloadstats-tpot-p95-ms s)))
+                                   "tpot_p99_ms" (jnode (workloadstats-tpot-p99-ms s)))
+                              "sse_chunk_gap_p50_ms" (jnode (workloadstats-itl-p50-ms s)))
+                         "sse_chunk_gap_p95_ms" (jnode (workloadstats-itl-p95-ms s)))
+                    "sse_chunk_gap_p99_ms" (jnode (workloadstats-itl-p99-ms s))))
+           (m5 (put (put (put (put (put m4 "e2e_p50_ms" (jnode (workloadstats-e2e-p50-ms s)))
+                                   "e2e_p95_ms" (jnode (workloadstats-e2e-p95-ms s)))
+                              "e2e_p99_ms" (jnode (workloadstats-e2e-p99-ms s)))
+                         "rss_mb" (jnode (workloadstats-rss-mb s)))
+                    "cpu_pct" (jnode (workloadstats-cpu-pct s)))))
+      (put m5 "sample_err"
+           (let ((se (workloadstats-sample-err s)))
+             (if (null se) (jnode (j/json-null)) (jnode se))))))
+
+  ;; Builds the pretty-printed result JSON string with trailing newline.
+  (def format-result-json ((engine str) (model-dir str) (binary-sha (? str)) (prompts-sha str)
+                           (launch-argv StrList) (ready-kind str) (ready-ms f64)
+                           (w1 WorkloadStats) (w2-16 WorkloadStats) (w2-64 WorkloadStats)
+                           (w2-128 WorkloadStats) (w3 WorkloadStats) (w4 WorkloadStats)
+                           (w4-key str)) -> str
+    (let* ((wmap (put (put (put (put (put (put (map)
+                                               "W1_c1" (jnode (workload-stats-map w1)))
+                                          "W2_c16" (jnode (workload-stats-map w2-16)))
+                                     "W2_c64" (jnode (workload-stats-map w2-64)))
+                                "W2_c128" (jnode (workload-stats-map w2-128)))
+                           "W3_prefix_c64" (jnode (workload-stats-map w3)))
+                      w4-key (jnode (workload-stats-map w4))))
+           (lcmd (string-join launch-argv " "))
+           (rm-r (round-decimals ready-ms 1))
+           (root (put (put (put (put (put (put (put (put (map)
+                                                         "engine" (jnode engine))
+                                                    "model_dir" (jnode model-dir))
+                                               "binary_sha256" (if (null binary-sha) (jnode (j/json-null)) (jnode binary-sha)))
+                                          "prompts_sha256" (jnode prompts-sha))
+                                     "launch_cmd" (jnode lcmd))
+                                (if (equal ready-kind "cold_ready_ms") "cold_ready_ms" "probe_ready_ms") (jnode rm-r))
+                           "ready_ms" (jnode rm-r))
+                      "workloads" (jnode wmap))))
+      (cat (j/encode-pretty root) "\n")))
+
+  ;; Computes exact minimum pretty-printed result JSON byte length for `a` using zero-valued skeleton stats.
+  ;; Always <= any real report JSON for `a` (and > 3072 B), so startup RLIMIT_FSIZE preflight fails closed
+  ;; before launching a server or running workloads when the soft limit cannot hold a report (e.g. 1024 B).
+  (def min-report-bytes ((a Args)) -> i64
+    (let* ((z-cl (make-workloadstats "closed" 0 0.0 0 0 0 0 0.0 0.0 0.0 0.0 0.0
+                                     0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                     0.0 0.0 0 ""))
+           (z-po (make-workloadstats "poisson" 0 (args-poisson-qps a) 0 0 0 0 0.0 0.0 0.0 0.0 0.0
+                                     0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                     0.0 0.0 0 ""))
+           (z64 "0000000000000000000000000000000000000000000000000000000000000000")
+           (bsha (if (equal (args-binary-path a) "") nil z64))
+           (largv (if (equal (args-launch-bin a) "") nil (cons (args-launch-bin a) (args-launch-args a))))
+           (rkind (if (equal (args-launch-bin a) "") "probe_ready_ms" "cold_ready_ms"))
+           (w4-key (cat "W4_poisson_" (f64->str (args-poisson-qps a)) "qps")))
+      (len (format-result-json (args-engine a) (args-model-dir a) bsha z64 largv rkind 0.0
+                               z-cl z-cl z-cl z-cl z-cl z-po w4-key))))
+
+  ;; Formats a concise human-readable progress line for one completed workload.
+  (def format-workload-line ((label str) (s WorkloadStats)) -> str
+    (if (equal (workloadstats-kind s) "poisson")
+      (cat "  [" label "] goodput=" (f64->str (workloadstats-goodput-pct s))
+           "% | out=" (f64->str (workloadstats-out-tok-s s))
+           " tok/s | TTFT p99=" (f64->str (workloadstats-ttft-p99-ms s))
+           " ms | TPOT p99=" (f64->str (workloadstats-tpot-p99-ms s))
+           " ms | exact=" (str (workloadstats-exact-max-tok-reqs s)) "/" (str (workloadstats-total-reqs s))
+           " | RSS=" (f64->str (workloadstats-rss-mb s)) "MB CPU=" (f64->str (workloadstats-cpu-pct s)) "%")
+      (cat "  [" label "] out=" (f64->str (workloadstats-out-tok-s s))
+           " tok/s | QPS=" (f64->str (workloadstats-qps s))
+           " | TTFT p50=" (f64->str (workloadstats-ttft-p50-ms s))
+           " p99=" (f64->str (workloadstats-ttft-p99-ms s))
+           " ms | TPOT p50=" (f64->str (workloadstats-tpot-p50-ms s))
+           " p99=" (f64->str (workloadstats-tpot-p99-ms s))
+           " ms | exact=" (str (workloadstats-exact-max-tok-reqs s)) "/" (str (workloadstats-total-reqs s))
+           " | RSS=" (f64->str (workloadstats-rss-mb s)) "MB CPU=" (f64->str (workloadstats-cpu-pct s))
+           "% HBM=" (str (workloadstats-hbm-mb s)) "MB")))
+
+  ;; ---- Pure /proc, RLIMIT_FSIZE, fdinfo, environ, and nvidia-smi Parsers ----
+
+  (struct ProcStat (pid i64) (ppid i64) (pgrp i64) (sid i64) (state i64) (utime i64) (stime i64))
+  (struct FdInfo (pos int) (flags i64) (append-p bool))
+
+  ;; Splits s[i..n) on ASCII spaces/tabs/newlines into a list of non-empty tokens.
+  (def- split-ws-loop ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+    (let ((lo (trim-ws-lo s i n)))
+      (if (fx>= lo n)
+        (reverse acc)
+        (let ((hi (scan-non-ws s lo n)))
+          (split-ws-loop s hi n (cons (sub s lo hi) acc))))))
+
+  (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (ws-p (byte s i)))) (scan-non-ws s (fx+ i 1) n) i))
+
+  (def- scan-non-ows ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (ows-p (byte s i)))) (scan-non-ows s (fx+ i 1) n) i))
+
+  ;; Parses /proc/<pid>/statm ("size resident shared ...") and returns RSS bytes = resident * page-size.
+  (def parse-proc-statm ((text str) (page-size i64)) -> (? i64)
+    (if (fx<= page-size 0)
+      nil
+      (let ((toks (split-ws-loop text 0 (len text) nil)))
+        (if (or (null toks) (null (cdr toks)))
+          nil
+          (let ((pages (parse-strict-i64 (car (cdr toks)) 0 (fx/ (fixnum-max) page-size))))
+            (if (null pages) nil (fx* pages page-size)))))))
+
+  ;; Finds the LAST ')' byte in s, or -1 if absent (safe when comm contains spaces or nested ')').
+  (def- last-rparen ((s str) (i i64) (last i64)) -> i64
+    (let ((p (bytes-find-byte s i 41)))
+      (if (fx< p 0) last (last-rparen s (fx+ p 1) p))))
+
+  ;; Returns nth element of xs, or nil if out of range.
+  (def- list-nth-opt ((xs StrList) (k i64)) -> (? str)
+    (cond
+      ((null xs) nil)
+      ((fx= k 0) (car xs))
+      (t (list-nth-opt (cdr xs) (fx- k 1)))))
+
+  ;; Parses /proc/<pid>/stat safely using the LAST ')':
+  ;; fields after ')': 0=state, 1=ppid, 2=pgrp, 3=session, ..., 11=utime, 12=stime.
+  (def parse-proc-stat ((text str)) -> (? ProcStat)
+    (let* ((n (len text))
+           (lp (bytes-find-byte text 0 40))
+           (rp (last-rparen text 0 -1)))
+      (if (or (fx<= lp 0) (fx<= rp lp) (fx>= (fx+ rp 1) n))
+        nil
+        (let* ((pid (parse-strict-i64 (trim-ws (sub text 0 lp)) 1 4194304))
+               (after (split-ws-loop text (fx+ rp 1) n nil))
+               (st-s (list-nth-opt after 0))
+               (ppid-s (list-nth-opt after 1))
+               (pgrp-s (list-nth-opt after 2))
+               (sid-s (list-nth-opt after 3))
+               (ut-s (list-nth-opt after 11))
+               (st-ticks-s (list-nth-opt after 12)))
+          (if (or (null pid) (null st-s) (fx= (len st-s) 0)
+                  (null ppid-s) (null pgrp-s) (null sid-s) (null ut-s) (null st-ticks-s))
+            nil
+            (let ((ppid (parse-strict-i64 ppid-s 0 4194304))
+                  (pgrp (parse-strict-i64 pgrp-s 0 4194304))
+                  (sid (parse-strict-i64 sid-s 0 4194304))
+                  (ut (parse-strict-i64 ut-s 0 (fixnum-max)))
+                  (st (parse-strict-i64 st-ticks-s 0 (fixnum-max))))
+              (if (or (null ppid) (null pgrp) (null sid) (null ut) (null st))
+                nil
+                (make-procstat pid ppid pgrp sid (byte st-s 0) ut st))))))))
+
+  ;; Parses a strict unsigned decimal integer <= max-val (exact BigInt), rejecting signs/spaces/overflow.
+  (def- parse-uint-max-loop ((s str) (i i64) (n i64) (acc int) (max-val int)) -> (? int)
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (not (digit-p c))
+          nil
+          (let ((next (+ (* acc 10) (fx- c 48))))
+            (if (> next max-val)
+              nil
+              (parse-uint-max-loop s (fx+ i 1) n next max-val)))))))
+
+  (def- parse-strict-u63 ((s str)) -> (? int)
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx> n 19)) nil (parse-uint-max-loop s 0 n 0 (int64-max)))))
+
+  (def- parse-strict-rlim-hard ((s str)) -> (? int)
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx> n 20)) nil (parse-uint-max-loop s 0 n 0 (rlim-u64-max-finite)))))
+
+  ;; Parses soft limit column ("unlimited" -> -1, or strict decimal 0..INT64_MAX, else nil).
+  (def- parse-soft-limit-val ((tok str)) -> (? int)
+    (if (equal tok "unlimited") -1 (parse-strict-u63 tok)))
+
+  ;; Parses hard limit column ("unlimited" -> -1, or strict decimal 0..UINT64_MAX-1, else nil).
+  (def- parse-hard-limit-val ((tok str)) -> (? int)
+    (if (equal tok "unlimited") -1 (parse-strict-rlim-hard tok)))
+
+  ;; Parses one canonical '\n'-terminated column-0 "Max file size" line slice text[p..nl):
+  ;; requires >=1 OWS + soft + >=1 OWS + hard + >=1 OWS + "bytes" + optional OWS, accepting finite
+  ;; unsigned 64-bit hard <= UINT64_MAX-1 while keeping finite soft <= INT64_MAX and rejecting CR,
+  ;; soft > hard, unlimited soft with finite hard, and values >= UINT64_MAX.
+  (def- parse-fsize-row ((text str) (p i64) (nl i64)) -> (? int)
+    (let ((s0 (trim-ows-lo text p nl)))
+      (if (or (fx= s0 p) (fx>= s0 nl))
+        nil
+        (let* ((s1 (scan-non-ows text s0 nl))
+               (soft (parse-soft-limit-val (sub text s0 s1)))
+               (h0 (trim-ows-lo text s1 nl)))
+          (if (or (null soft) (fx= h0 s1) (fx>= h0 nl))
+            nil
+            (let* ((h1 (scan-non-ows text h0 nl))
+                   (hard (parse-hard-limit-val (sub text h0 h1)))
+                   (u0 (trim-ows-lo text h1 nl)))
+              (if (or (null hard) (fx= u0 h1) (fx>= u0 nl))
+                nil
+                (let* ((u1 (scan-non-ows text u0 nl))
+                       (unit (sub text u0 u1))
+                       (tail (trim-ows-lo text u1 nl)))
+                  (cond
+                    ((not (equal unit "bytes")) nil)
+                    ((not (fx= tail nl)) nil)
+                    ((and (= soft -1) (>= hard 0)) nil)
+                    ((and (>= soft 0) (>= hard 0) (> soft hard)) nil)
+                    (t soft))))))))))
+
+  ;; Scans ALL lines of /proc/self/limits requiring a unique, complete '\n'-terminated column-0
+  ;; "Max file size" row matching Linux's exact 4-column grammar; rejects any indented or duplicate
+  ;; "Max file size" row anywhere in the file.
+  (def- scan-limits-fsize ((text str) (pos i64) (n i64) (found (? int))) -> (? int)
+    (if (fx>= pos n)
+      found
+      (let* ((nl (bytes-find-byte text pos 10))
+             (line-end (if (fx< nl 0) n nl))
+             (first-nb (trim-ws-lo text pos line-end)))
+        (cond
+          ((string-eq-at text first-nb "Max file size")
+           (if (or (fx> first-nb pos) (fx< nl 0) (not (null found)))
+             nil
+             (let ((v (parse-fsize-row text (fx+ pos 13) nl)))
+               (if (null v) nil (scan-limits-fsize text (fx+ nl 1) n v)))))
+          ((fx< nl 0) found)
+          (t (scan-limits-fsize text (fx+ nl 1) n found))))))
+
+  ;; Parses soft RLIMIT_FSIZE from /proc/self/limits: returns -1 for "unlimited", 0..INT64_MAX for finite
+  ;; admissible limit, or nil (fail-closed) on any malformed, truncated, indented, duplicate, CR, or inconsistent row.
+  (def parse-proc-limits-fsize ((text str)) -> (? int)
+    (scan-limits-fsize text 0 (len text) nil))
+
+  ;; Scans ALL lines of /proc/self/fdinfo/<fd> requiring unique complete '\n'-terminated column-0
+  ;; "pos:\t<dec>\n" (0..INT64_MAX) and "flags:\t<oct>\n" (strict 32-bit 0..037777777777), rejecting
+  ;; ANY malformed, indented, overwide, or duplicate "pos:" or "flags:" line.
+  (def- scan-fdinfo-loop ((text str) (pos i64) (n i64) (pos-v (? int)) (flg-v (? i64))) -> (? FdInfo)
+    (if (fx>= pos n)
+      (if (or (null pos-v) (null flg-v))
+        nil
+        (make-fdinfo pos-v flg-v (not (fx= (fxand flg-v 1024) 0))))
+      (let* ((nl (bytes-find-byte text pos 10))
+             (line-end (if (fx< nl 0) n nl))
+             (first-nb (trim-ws-lo text pos line-end)))
+        (cond
+          ((string-eq-at text first-nb "pos:")
+           (if (or (fx> first-nb pos) (fx< nl 0) (not (null pos-v))
+                   (fx>= (fx+ pos 4) nl) (not (fx= (byte text (fx+ pos 4)) 9)))
+             nil
+             (let ((pv (parse-strict-u63 (sub text (fx+ pos 5) nl))))
+               (if (null pv) nil (scan-fdinfo-loop text (fx+ nl 1) n pv flg-v)))))
+          ((string-eq-at text first-nb "flags:")
+           (if (or (fx> first-nb pos) (fx< nl 0) (not (null flg-v))
+                   (fx>= (fx+ pos 6) nl) (not (fx= (byte text (fx+ pos 6)) 9)))
+             nil
+             (let* ((f0 (fx+ pos 7))
+                    (fv (if (fx>= f0 nl) nil (parse-octal-u32-loop text f0 nl 0))))
+               (if (null fv) nil (scan-fdinfo-loop text (fx+ nl 1) n pos-v fv)))))
+          (t
+           (if (fx< nl 0)
+             (if (or (null pos-v) (null flg-v))
+               nil
+               (make-fdinfo pos-v flg-v (not (fx= (fxand flg-v 1024) 0))))
+             (scan-fdinfo-loop text (fx+ nl 1) n pos-v flg-v)))))))
+
+  ;; Parses exact line-start "pos:\t<dec>\n" and "flags:\t<oct>\n" from /proc/self/fdinfo/<fd>.
+  (def parse-proc-fdinfo ((text str)) -> (? FdInfo)
+    (scan-fdinfo-loop text 0 (len text) nil nil))
+
+  ;; Exact overflow-safe check whether writing `write-len` bytes to a regular file fd is admitted by RLIMIT_FSIZE.
+  ;; fsize-limit = -1 means unlimited; >= 0 is finite soft limit <= INT64_MAX.
+  ;; When O_APPEND (02000) is set, kernel writes at file-size; otherwise at fdinfo.pos (allowing 1<> overwrite at offset 0).
+  (def fd-write-admitted-p ((fsize-limit int) (file-size int) (info FdInfo) (write-len i64)) -> bool
+    (cond
+      ((fx< write-len 0) nil)
+      ((= fsize-limit -1) t)
+      ((< fsize-limit 0) nil)
+      (t
+       (let ((base (if (fdinfo-append-p info) file-size (fdinfo-pos info))))
+         (and (>= base 0)
+              (<= base fsize-limit)
+              (<= write-len (- fsize-limit base)))))))
+
+  ;; Parses first line of `nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits`, or -1.
+  (def parse-nvidia-smi-mb ((text str)) -> i64
+    (let* ((nl (bytes-find-byte text 0 10))
+           (first (trim-ws (if (fx< nl 0) text (sub text 0 nl))))
+           (v (parse-strict-i64 first 0 104857600)))
+      (if (null v) -1 v)))
+
+  ;; Looks up an environment variable in NUL-delimited /proc/self/environ text without spawning a shell.
+  (def- parse-environ-loop ((env-text str) (pos i64) (n i64) (pfx str)) -> (? str)
+    (if (fx>= pos n)
+      nil
+      (let* ((nul (bytes-find-byte env-text pos 0))
+             (end (if (fx< nul 0) n nul)))
+        (if (and (fx>= (fx- end pos) (len pfx)) (string-eq-at env-text pos pfx))
+          (sub env-text (fx+ pos (len pfx)) end)
+          (parse-environ-loop env-text (fx+ end 1) n pfx)))))
+
+  (def parse-environ-get ((env-text str) (key str)) -> (? str)
+    (if (fx= (len key) 0)
+      nil
+      (parse-environ-loop env-text 0 (len env-text) (cat key "="))))
+
+  ;; Splits a colon-separated PATH string into non-empty directory entries.
+  (def- split-colon-loop ((s str) (pos i64) (n i64) (acc StrList)) -> StrList
+    (if (fx> pos n)
+      (reverse acc)
+      (let* ((col (bytes-find-byte s pos 58))
+             (end (if (fx< col 0) n col))
+             (part (sub s pos end))
+             (next-acc (if (fx> (len part) 0) (cons part acc) acc)))
+        (if (fx< col 0)
+          (reverse next-acc)
+          (split-colon-loop s (fx+ col 1) n next-acc)))))
+
+  (def split-colon-paths ((path-env str)) -> StrList
+    (if (fx= (len path-env) 0) nil (split-colon-loop path-env 0 (len path-env) nil))))

@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [AlienServe HTTP/SSE benchmark harness](ml-serve.md) now runs in pure Alien (`bench_harness_core.aln` with
+  `--caps none` and ACR runner `bench_harness.aln`), shrinking `bench_harness.py` in place to a 51-line
+  `AutoTokenizer` prompt-sizing helper (with `--prompts-json` for zero-Python runs). It adds strict segmented
+  HTTP/1.1 + SSE verification, `/proc` RSS/CPU% and bounded `nvidia-smi` HBM sampling, linear-time percentile
+  selection, atomic mode-0644 JSON publication, and `RLIMIT_FSIZE` stdio guards.
+
 - Added K1 bare-metal VirtIO-GPU 2D scanout, VirtIO-Input, and VirtIO-Sound freestanding Typed Alien-S drivers (`examples/alien_os/unified_a64/a64_os_media_leaves.aln`), dedicated `L2[34]` media DMA (`0x44400000..0x44600000`) with persisted media state at `0x445FF000`, post-probe `AOS_A64:SCAN` UART milestone, and the live `qemu-system-aarch64` `A64-LIVE-MEDIA` gate in `tests/os/run_os_unified_a64_test.aln`.
 - Improved AArch64 scalar and NEON post-RA codegen (`src/be/a64/`): generalized loop-invariant
   `add x16, base, #disp` hoisting across rotated, branch-preheader, and multi-use natural loops while

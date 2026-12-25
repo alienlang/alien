@@ -79,7 +79,16 @@ All 41 benchmark workloads were measured on a single idle `NVIDIA A100-SXM4-80GB
   `SGLang 1.0.0` stalls during float16 CUDA graph capture for AWQ W4A16 on A100/CUDA 13, so AWQ comparisons
   are reported strictly against `vLLM 0.35.0`.
 
-## Pillar 1: Core Serving and AWQ W4A16 Results (`bench/ml/serve/bench_harness.py`)
+## Pillar 1: Core Serving and AWQ W4A16 Results (`bench/ml/serve/bench_harness.aln`)
+
+The concurrent HTTP/SSE benchmark harness runs in pure Alien
+([`bench/ml/serve/bench_harness.aln`](../bench/ml/serve/bench_harness.aln) with capability-free
+[`bench/ml/serve/bench_harness_core.aln`](../bench/ml/serve/bench_harness_core.aln)), using ACR non-blocking TCP
+and green actors for closed-loop (`W1`, `W2`, `W3`) and open-loop Poisson (`W4`) workloads, strict HTTP/1.1 + SSE
+`[DONE]` and `usage.completion_tokens` verification, streaming SHA-256 binary hashing, `/proc` RSS/CPU% and bounded
+`nvidia-smi` HBM sampling, linear-time percentile selection, and atomic mode-`0644` JSON publication. Pass
+`--prompts-json <file>` for zero-Python runs, or `--model-dir <dir>` to size prompts through the minimal
+[`bench/ml/serve/bench_harness.py`](../bench/ml/serve/bench_harness.py) `AutoTokenizer` helper.
 
 Llama-3.1-8B-Instruct BF16 (pre-AWQ-wave baseline release; cold ready `9.88 s` vs vLLM `85.55 s`, SGLang `80.43 s`; RSS `914` to `974 MB`):
 
@@ -191,6 +200,10 @@ verify rows, and confirms every single divergence on the 3 diverging cases (`cod
     distributions, 50,000 Monte Carlo draws, and extreme cases such as `p_d = 1 - 1e-6`.
   - Run it with `build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/verify_invariants.aln`. `--help`
     lists the options for sizes and seed. `make test-ml-serve` also checks that it finds planted defects.
+- **Concurrent Benchmark Harness Suite ([`tests/ml/serve/bench_harness_test.aln`](../tests/ml/serve/bench_harness_test.aln)):**
+  Compiles the pure core (`--caps none --strict-types -O2 --verify-ir`) and ACR runner, drives a pure-Alien mock
+  OpenAI HTTP/SSE server across `W1..W4`, and checks strict SSE framing, `/proc` RSS sampling, inherited-pipe
+  child cleanup, unsearchable cwd safety, atomic `--out-json` fault probes, and `RLIMIT_FSIZE` / `SIGXFSZ` stdio guards.
 - **GPU-free Pure-Alien suites (`make test-ml-serve`, `make -C ext/ml/serve test-pure`):** M40
   ([`tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`](../tests/ml/llm/m40_serve_cuda_pure_aln_test.aln))
   verifies all emitted PTX kernels on both targets, the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI

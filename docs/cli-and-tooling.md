@@ -186,7 +186,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `libalien_serve_cuda.so` linked with `CUDA_LIBS=` against the strict mock `libcuda.so.1` of
   [`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln), run natively
   and under Valgrind Memcheck), the AlienFSM leaf suite, the cache and sampling invariant checks
-  ([`tests/ml/serve/verify_invariants_test.aln`](../tests/ml/serve/verify_invariants_test.aln)), the AlienEmbed
+  ([`tests/ml/serve/verify_invariants_test.aln`](../tests/ml/serve/verify_invariants_test.aln)), the pure-Alien
+  concurrent HTTP/SSE benchmark harness suite
+  ([`tests/ml/serve/bench_harness_test.aln`](../tests/ml/serve/bench_harness_test.aln)), the AlienEmbed
   deterministic corpus generator suite
   ([`tests/ml/embed/gen_corpora_test.aln`](../tests/ml/embed/gen_corpora_test.aln)), the
   [AlienVLM and PyTorch ABBA runner suite](../tests/ml/vlm/run_a100_abba_test.aln), and the ACR

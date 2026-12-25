@@ -1,0 +1,290 @@
+;;; tests/ml/serve/bench_harness_mock_server.aln -- Pure Alien ACR mock OpenAI HTTP/SSE server for bench_harness_test.aln
+;;; Usage: mock_server <port-file> [delay-ms] [port] [mode]
+;;; mode: normal (default), keepalive (/v1/models holds TCP open after Content-Length),
+;;;       noisy (writes >20 KiB logs), slow-models (/v1/models delays 1150ms to verify 1.5s probe timeout)
+;;; Listens on 127.0.0.1:<port> (0 = ephemeral), writes chosen port to <port-file>, and serves
+;;; /v1/models and concurrent streaming /v1/completions with deterministic fault-injection prompts.
+
+(import acr_net :as net)
+(import sjson :as j)
+(import result_io :as rio)
+(import result :as res)
+
+;; Builds a string repeating `unit` `n` times via !strbuf.
+(def- rep-loop ((sb !strbuf) (unit str) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop (strbuf-push-str! sb unit) unit (fx- n 1))))
+
+(def- rep ((unit str) (n i64)) -> str
+  (if (fx<= n 0) "" (rep-loop (strbuf-new (fx* (len unit) n)) unit n)))
+
+;; Writes all bytes of `data` to TCP socket `fd`.
+(def- write-all ((fd i64) (data str) (off i64) (n i64)) -> bool !io
+  (if (fx>= off n)
+    t
+    (let* ((s (if (fx= off 0) data (sub data off n)))
+           (nw (net/acr-tcp-write-opt fd s 5000)))
+      (if (or (null nw) (fx<= nw 0)) nil (write-all fd data (fx+ off nw) n)))))
+
+;; Formats one HTTP/1.1 chunked frame.
+(def- hex-digit ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+(def- to-hex-loop ((v i64) (acc (list i64))) -> str
+  (if (fx= v 0)
+    (let (((sb !strbuf) (strbuf-new (len acc))))
+      (push-bytes sb acc))
+    (to-hex-loop (fxshr v 4) (cons (hex-digit (fxand v 15)) acc))))
+
+(def- push-bytes ((sb !strbuf) (bs (list i64))) -> str
+  (if (null bs) (strbuf-to-str sb) (push-bytes (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+(def- to-hex ((v i64)) -> str
+  (if (fx= v 0) "0" (to-hex-loop v nil)))
+
+(def- chunk-frame ((payload str)) -> str
+  (cat (to-hex (len payload)) "\r\n" payload "\r\n"))
+
+;; Reads HTTP request headers and optional Content-Length body from `fd`.
+(def- read-req-body ((fd i64) (buf str) (need i64)) -> str !io
+  (if (fx>= (len buf) need)
+    (sub buf 0 need)
+    (let ((ch (net/acr-tcp-read-opt fd 16384 5000)))
+      (if (or (null ch) (fx= (len ch) 0))
+        buf
+        (read-req-body fd (cat buf ch) need)))))
+
+(def- find-cl ((hdr str)) -> i64
+  (let* ((low (string-downcase hdr))
+         (p (string-find low "content-length:" 0)))
+    (if (fx< p 0)
+      0
+      (let* ((s0 (fx+ p 15))
+             (eol (string-find low "\r\n" s0))
+             (end (if (fx< eol 0) (len low) eol))
+             (raw (sub low s0 end)))
+        (parse-cl-digits raw 0 (len raw) 0)))))
+
+(def- parse-cl-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (cond
+        ((or (fx= c 32) (fx= c 9)) (parse-cl-digits s (fx+ i 1) n acc))
+        ((and (fx>= c 48) (fx<= c 57)) (parse-cl-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48))))
+        (t acc)))))
+
+(def- read-http-req ((fd i64) (buf str)) -> (pair str str) !io
+  (let ((sep (string-find buf "\r\n\r\n" 0)))
+    (cond
+      ((fx>= sep 0)
+       (let* ((hdr (sub buf 0 sep))
+              (rest (sub buf (fx+ sep 4) (len buf)))
+              (cl (find-cl hdr))
+              (body (if (fx> cl 0) (read-req-body fd rest cl) "")))
+         (cons hdr body)))
+      ((fx> (len buf) 131072) (cons "" ""))
+      (t
+       (let ((ch (net/acr-tcp-read-opt fd 16384 5000)))
+         (if (or (null ch) (fx= (len ch) 0))
+           (cons "" "")
+           (read-http-req fd (cat buf ch))))))))
+
+;; Builds an HTTP/1.1 200 header block whose exact byte length INCLUDING CRLFCRLF is `total-bytes`.
+(def- sized-ok-hdr ((total-bytes i64) (body-len i64)) -> str
+  (let* ((pfx (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str body-len) "\r\nX-Pad: "))
+         (pad (fx- total-bytes (fx+ (len pfx) 4))))
+    (cat pfx (rep "x" pad) "\r\n\r\n")))
+
+;; Deterministic CPU busy loop burning ~120ms of real user CPU time for /proc CPU% tests.
+(def- burn-cpu-loop ((deadline-ns i64) (acc i64)) -> i64 !io
+  (if (fx>= (net/acr-monotonic-ns) deadline-ns)
+    acc
+    (burn-cpu-loop deadline-ns (fxand (fx+ (fx* acc 1103515245) 12345) 2147483647))))
+
+;; Writes `n` noisy lines to stdout and stderr for --server-log RLIMIT_FSIZE tests.
+(def- emit-noise-loop ((i i64) (n i64) (line str)) -> bool !io
+  (if (fx>= i n)
+    t
+    (progn
+      (print (cat "NOISE_OUT_" (str i) " " line))
+      (print-err (cat "NOISE_ERR_" (str i) " " line))
+      (emit-noise-loop (fx+ i 1) n line))))
+
+;; Sends a long SSE line fragmented into 1 KiB chunks to exercise linear O(N) accumulation.
+(def- write-long-chunks ((fd i64) (s str) (pos i64) (n i64)) -> bool !io
+  (if (fx>= pos n)
+    t
+    (let* ((end0 (fx+ pos 1024))
+           (end (if (fx< end0 n) end0 n)))
+      (if (not (write-all fd (sub s pos end) 0 (fx- end pos)))
+        nil
+        (write-long-chunks fd s end n)))))
+
+;; Extracts path from "[MARK:<path>]" prefix if present, else nil.
+(def- extract-mark-path ((prompt str)) -> (? str)
+  (let ((p (string-find prompt "[MARK:" 0)))
+    (if (fx< p 0)
+      nil
+      (let* ((s0 (fx+ p 6))
+             (e0 (bytes-find-byte prompt s0 93)))
+        (if (fx> e0 s0) (sub prompt s0 e0) nil)))))
+
+;; Handles one client TCP connection in its own ACR green actor.
+(def- handle-client ((fd i64) (keepalive bool) (slow-models bool)) -> i64 (!io !fs !actors !try)
+  (unwind-protect
+    (let* ((req (read-http-req fd ""))
+           (hdr (car req))
+           (body (cdr req)))
+      (cond
+        ((string-eq-at hdr 0 "GET /v1/models ")
+         (if slow-models
+           (recv-match ((:after 1150) nil)))
+         (let* ((b "{\"object\":\"list\",\"data\":[{\"id\":\"mock-llama-8b\"}]}")
+                (conn-hdr (if keepalive "Connection: keep-alive" "Connection: close"))
+                (resp (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                           (str (len b)) "\r\n" conn-hdr "\r\n\r\n" b)))
+           (write-all fd resp 0 (len resp))
+           (if keepalive
+             (recv-match ((:after 10000) nil)))))
+        ((string-eq-at hdr 0 "POST /v1/completions ")
+         (let* ((dec (j/decode body))
+                (root (if (eq (car dec) 'ok) (cdr dec) (map)))
+                (prompt (if (mapp root) (j/jget-str root "prompt" "") ""))
+                (mtok (if (mapp root) (let ((v (j/jget-int root "max_tokens" 128))) (if (fixnump v) v 128)) 128))
+                (ok-sse (cat "data: {\"choices\":[{\"text\":\"Hello\"}]}\n\n"
+                             "data: {\"choices\":[{\"text\":\" world\"}]}\n\n"
+                             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":"
+                             (str mtok) "}}\n\n"
+                             "data: [DONE]\n\n")))
+           (cond
+             ((fx>= (string-find prompt "[NO-DONE]" 0) 0)
+              (let* ((b (cat "data: {\"choices\":[{\"text\":\"hi\"}]}\n\n"
+                             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":"
+                             (str mtok) "}}\n\n"))
+                     (resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                                (str (len b)) "\r\nConnection: close\r\n\r\n" b)))
+                (write-all fd resp 0 (len resp))))
+             ((fx>= (string-find prompt "[NO-USAGE]" 0) 0)
+              (let* ((b "data: {\"choices\":[{\"text\":\"hi\"}]}\n\ndata: [DONE]\n\n")
+                     (resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                                (str (len b)) "\r\nConnection: close\r\n\r\n" b)))
+                (write-all fd resp 0 (len resp))))
+             ((fx>= (string-find prompt "[BAD-JSON]" 0) 0)
+              (let* ((b "data: {\"a\":1,\"a\":2}\n\ndata: [DONE]\n\n")
+                     (resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                                (str (len b)) "\r\nConnection: close\r\n\r\n" b)))
+                (write-all fd resp 0 (len resp))))
+             ((fx>= (string-find prompt "[DUP-TE]" 0) 0)
+              (let ((resp (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+                               (chunk-frame ok-sse) "0\r\n\r\n")))
+                (write-all fd resp 0 (len resp))))
+             ((fx>= (string-find prompt "[BAD-CHUNK-EXT]" 0) 0)
+              (let ((resp "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5 garbage\r\nhello\r\n0\r\n\r\n"))
+                (write-all fd resp 0 (len resp))))
+             ((fx>= (string-find prompt "[HDR-65536]" 0) 0)
+              (let* ((h (sized-ok-hdr 65536 (len ok-sse)))
+                     (p1 (sub h 0 65534))
+                     (p2 (cat (sub h 65534 65536) ok-sse)))
+                (write-all fd p1 0 (len p1))
+                (recv-match ((:after 2) nil))
+                (write-all fd p2 0 (len p2))))
+             ((fx>= (string-find prompt "[HDR-65537]" 0) 0)
+              (let* ((h (sized-ok-hdr 65537 (len ok-sse)))
+                     (wire (cat h ok-sse)))
+                (write-all fd wire 0 (len wire))))
+             ((fx>= (string-find prompt "[LONG-SSE]" 0) 0)
+              (let* ((big (cat "data: {\"choices\":[{\"text\":\"" (rep "a" 65536) "\"}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":"
+                               (str mtok) "}}\n\ndata: [DONE]\n\n"))
+                     (h (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                             (str (len big)) "\r\nConnection: close\r\n\r\n")))
+                (write-all fd h 0 (len h))
+                (write-long-chunks fd big 0 (len big))))
+             ((fx>= (string-find prompt "[SHORT-COMP]" 0) 0)
+              (let* ((ct (if (fx> mtok 1) (fx- mtok 1) 1))
+                     (b (cat "data: {\"choices\":[{\"text\":\"short\"}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":"
+                             (str ct) "}}\n\ndata: [DONE]\n\n"))
+                     (resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                                (str (len b)) "\r\nConnection: close\r\n\r\n" b)))
+                (write-all fd resp 0 (len resp))))
+             ((fx>= (string-find prompt "[SLOW-TPOT]" 0) 0)
+              (let ((h "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    (c1 (chunk-frame "data: {\"choices\":[{\"text\":\"t1\"}]}\n\n"))
+                    (c2 (chunk-frame (cat "data: {\"choices\":[{\"text\":\" t2\"}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":"
+                                          (str mtok) "}}\n\ndata: [DONE]\n\n"))))
+                (write-all fd h 0 (len h))
+                (write-all fd c1 0 (len c1))
+                (recv-match ((:after 180) nil))
+                (write-all fd c2 0 (len c2))
+                (write-all fd "0\r\n\r\n" 0 5)))
+             (t
+              (let ((mp (extract-mark-path prompt)))
+                (if (not (null mp))
+                  (rio/try-result (lambda () -> bool (progn (write-file mp "1\n") t)))))
+              (if (fx>= (string-find prompt "[BURN-CPU]" 0) 0)
+                (burn-cpu-loop (fx+ (net/acr-monotonic-ns) 150000000) 1))
+              (if (fx>= (string-find prompt "[SLEEP-20]" 0) 0)
+                (recv-match ((:after 20) nil)))
+              (if (fx>= (string-find prompt "[SLEEP-40]" 0) 0)
+                (recv-match ((:after 40) nil)))
+              (if (fx>= (string-find prompt "[SLEEP-80]" 0) 0)
+                (recv-match ((:after 80) nil)))
+              (if (fx>= (string-find prompt "[SLEEP-120]" 0) 0)
+                (recv-match ((:after 120) nil)))
+              (if (fx>= (string-find prompt "[SLEEP-500]" 0) 0)
+                (recv-match ((:after 500) nil)))
+              (if (fx>= (string-find prompt "[SLEEP-2000]" 0) 0)
+                (recv-match ((:after 2000) nil)))
+              (let ((h "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    (c1 (chunk-frame "data: {\"choices\":[{\"text\":\"tok1\"}]}\n\n"))
+                    (c2 (chunk-frame "data: {\"choices\":[{\"text\":\" tok2\"}]}\n\n"))
+                    (c3 (chunk-frame (cat "data: {\"choices\":[{\"text\":\" tok3\"}],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":"
+                                          (str mtok) "}}\n\ndata: [DONE]\n\n"))))
+                (write-all fd h 0 (len h))
+                (write-all fd c1 0 (len c1))
+                (recv-match ((:after 1) nil))
+                (write-all fd c2 0 (len c2))
+                (write-all fd c3 0 (len c3))
+                (write-all fd "0\r\n\r\n" 0 5))))))
+        (t
+         (let ((resp "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"))
+           (write-all fd resp 0 (len resp))))))
+    (net/acr-tcp-close fd))
+  0)
+
+;; Accept loop terminating cleanly when SIGINT or SIGTERM arrives.
+(def- accept-loop ((lfd i64) (keepalive bool) (slow-models bool)) -> i64 (!io !fs !actors !try)
+  (if (not (null (net/acr-signal-wait 0)))
+    0
+    (let ((cfd (net/acr-tcp-accept-opt lfd 100)))
+      (if (not (null cfd))
+        (spawn handle-client (list cfd keepalive slow-models)))
+      (accept-loop lfd keepalive slow-models))))
+
+(def xa-cli-main () -> i64 (!io !fs !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (port-file (if (null args) "" (car args)))
+         (delay-ms (if (or (null args) (null (cdr args))) 0 (int (car (cdr args)))))
+         (want-port (if (or (null args) (null (cdr args)) (null (cdr (cdr args)))) 0 (int (car (cdr (cdr args))))))
+         (mode (if (or (null args) (null (cdr args)) (null (cdr (cdr args))) (null (cdr (cdr (cdr args)))))
+                 "normal"
+                 (car (cdr (cdr (cdr args))))))
+         (keepalive (equal mode "keepalive"))
+         (noisy (equal mode "noisy"))
+         (slow-models (equal mode "slow-models")))
+    (net/acr-signal-arm)
+    (if (fx> delay-ms 0)
+      (recv-match ((:after delay-ms) nil)))
+    (let ((lp (net/acr-tcp-listen-opt want-port)))
+      (if (null lp)
+        (progn (print-err "mock_server: listen failed") 1)
+        (let ((lfd (car lp)) (port (cdr lp)))
+          (if (not (equal port-file ""))
+            (write-file port-file (cat (str port) "\n")))
+          (print (cat "MOCK_READY " (str port)))
+          (print-err (cat "MOCK_STDERR_READY " (str port)))
+          (if noisy
+            (emit-noise-loop 0 200 (rep "z" 80)))
+          (unwind-protect
+            (accept-loop lfd keepalive slow-models)
+            (net/acr-tcp-close lfd))
+          0)))))

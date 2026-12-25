@@ -1,0 +1,1602 @@
+;;; bench/ml/serve/bench_harness.aln -- Concurrent HTTP/SSE benchmark harness for AlienServe (Pure Alien).
+;;; Build & run with ACR (real non-blocking epoll TCP + green actors):
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir bench/ml/serve \
+;;;     --file bench/ml/serve/bench_harness.aln --bin build/bench-harness
+;;;   build/bench-harness --engine AlienServe --prompts-json prompts.json --port 8000 --out-json out.json
+;;; All pure logic (CLI parsing, Poisson schedule, HTTP/1.1 + SSE parser, BFPRT/introselect stats,
+;;; /proc & fdinfo parsers, JSON formatting) lives in bench/ml/serve/bench_harness_core.aln (--caps none).
+;;; Exit status: 0 success, 1 runtime / I/O / benchmark failure, 2 malformed command line.
+
+(import bench_harness_core :as core)
+(import acr_net :as net)
+(import crypto :as crypto)
+(import crypto_stream :as cs)
+(import result :as res)
+(import result_io :as rio)
+
+(type StrList (list str))
+
+;; ---- Low-level OS & errno helpers ----
+
+;; Returns true iff POSIX mode bits denote a regular file (S_IFREG).
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; Returns true iff POSIX mode bits denote a directory (S_IFDIR).
+(def- dir-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 16384))
+
+;; Formats a negative syscall return code as "errno N".
+(def- errno-str ((rc i64)) -> str
+  (cat "errno " (str (fx- 0 rc))))
+
+;; Generates `nbytes` random bytes encoded as 2*nbytes lowercase hex characters.
+(def- rand-hex ((nbytes i64)) -> str !fs-ro
+  (crypto/hex-encode (sys-random-bytes nbytes)))
+
+;; Strips trailing LF bytes from runtime error strings.
+(def- strip-trail-nl ((s str) (n i64)) -> str
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10))
+    (strip-trail-nl s (fx- n 1))
+    (sub s 0 n)))
+
+;; Polls armed SIGINT/SIGTERM non-blockingly and raises immediately so unwind-protect cleans up.
+(def- check-signal! ((where str)) -> bool !io
+  (let ((sig (net/acr-signal-wait 0)))
+    (if (null sig)
+      t
+      (error (cat "ERROR: interrupted by signal " (str sig) " during " where)))))
+
+;; Prefixes bare names (no '/') or dash-leading relative paths with "./" so python3 / exec
+;; never misinterprets a script or binary path as an option flag (e.g. "-c" or "-dir/h.py").
+(def- norm-rel-path ((path str)) -> str
+  (cond
+    ((fx= (len path) 0) path)
+    ((fx= (byte path 0) 47) path)
+    ((fx= (byte path 0) 45) (cat "./" path))
+    ((fx< (bytes-find-byte path 0 47) 0) (cat "./" path))
+    (t path)))
+
+;; ---- RLIMIT_FSIZE & SIGXFSZ-safe stdio (fd 1 & fd 2) ----
+
+;; Positively identifies macOS (no /proc/self, regular non-symlink SystemVersion.plist).
+(def- macos-p () -> bool !fs-ro
+  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-p (at st 3)))))
+
+;; Returns soft RLIMIT_FSIZE: -1 for unlimited, >= 0 for finite <= INT64_MAX, or nil (fail-closed).
+(def- read-fsize-limit () -> (? int) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+    ((res/Ok text) (core/parse-proc-limits-fsize text))
+    ((res/Err _e) (if (macos-p) -1 nil))))
+
+;; True iff RLIMIT_FSIZE admits writing a fresh file of `size` bytes.
+(def- size-admitted-p ((size i64)) -> bool (!fs-ro !try)
+  (let ((lim (read-fsize-limit)))
+    (cond
+      ((null lim) nil)
+      ((= lim -1) t)
+      (t (and (fx>= size 0) (<= size lim))))))
+
+;; Checks whether writing `nbytes` to stdio descriptor `fd` (1 or 2) is safe against SIGXFSZ.
+;; Fail-closed on fd-fstat failure, unreadable /proc/self/limits (except macOS), or unreadable fdinfo.
+(def- stdio-write-admitted-p ((fd i64) (nbytes i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (cond
+      ((not (vecp st)) nil)
+      ((not (regular-p (at st 3))) t)
+      (t
+       (let ((lim (read-fsize-limit)))
+         (cond
+           ((null lim) nil)
+           ((= lim -1) t)
+           (t
+            (match (rio/try-result (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd)))))
+              ((res/Err _e) nil)
+              ((res/Ok info-text)
+               (let ((info (core/parse-proc-fdinfo info-text)))
+                 (if (null info)
+                   nil
+                   (core/fd-write-admitted-p lim (at st 4) info nbytes))))))))))))
+
+;; Writes all bytes of text[off..n) to fd 1 or 2 using literal stdio fds; returns nil on error/short-0.
+(def- write-fd-loop ((is-err bool) (text str) (off i64) (n i64)) -> bool (!io !try)
+  (if (fx>= off n)
+    t
+    (match (rio/try-result
+             (lambda () -> i64
+               (if is-err
+                 (sys-fd-write-bytes 2 text off (fx- n off))
+                 (sys-fd-write-bytes 1 text off (fx- n off)))))
+      ((res/Err _e) nil)
+      ((res/Ok nw) (if (fx<= nw 0) nil (write-fd-loop is-err text (fx+ off nw) n))))))
+
+;; Safe checked write to fd 1 or fd 2 that guards regular files against SIGXFSZ before writing.
+(def- write-stdio-checked ((fd i64) (text str)) -> bool (!io !fs-ro !try)
+  (and (stdio-write-admitted-p fd (len text))
+       (write-fd-loop (fx= fd 2) text 0 (len text))))
+
+;; Writes line + LF to stderr safely (never triggers SIGXFSZ when stderr is redirected to a file).
+(def- emit-err ((msg str)) -> bool (!io !fs-ro !try)
+  (write-stdio-checked 2 (cat msg "\n")))
+
+;; Writes text to stdout safely; on failure reports on stderr (also guarded) and returns nil.
+(def- emit-out ((text str)) -> bool (!io !fs-ro !try)
+  (if (write-stdio-checked 1 text)
+    t
+    (progn
+      (emit-err "bench_harness.aln: error: cannot write to standard output")
+      nil)))
+
+;; ---- Environment & effective X_OK binary resolution (ZERO sh -c) ----
+
+;; Reads /proc/self/environ once and looks up key, or nil if absent/unreadable.
+(def- env-get ((key str)) -> (? str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file "/proc/self/environ")))
+    ((res/Ok raw) (core/parse-environ-get raw key))
+    ((res/Err _e) nil)))
+
+;; Returns current process PID from /proc/self symlink, or -1 if unavailable.
+(def- self-pid () -> i64 (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (sys-readlink "/proc/self")))
+    ((res/Ok p)
+     (if (null p) -1 (or (core/parse-strict-i64 p 1 4194304) -1)))
+    ((res/Err _e) -1)))
+
+;; True iff path resolves to an existing regular file with at least one execute bit and effective X_OK.
+(def- executable-file-p ((path str)) -> bool (!fs-ro !try)
+  (if (or (fx= (len path) 0) (fx>= (bytes-find-byte path 0 0) 0))
+    nil
+    (match (rio/try-result (lambda () -> (? (list i64)) (sys-stat path)))
+      ((res/Err _e) nil)
+      ((res/Ok st)
+       (if (null st)
+         nil
+         (let ((mode (nth 2 st)))
+           (and (regular-p mode)
+                (not (fx= (fxand mode 73) 0))
+                (sys-eaccess-x path))))))))
+
+;; Joins dir and name with a single '/'.
+(def- join-path ((dir str) (name str)) -> str
+  (if (or (equal dir "") (fx= (byte dir (fx- (len dir) 1)) 47))
+    (cat dir name)
+    (cat dir "/" name)))
+
+;; Searches PATH directories for an executable regular file matching bare name.
+(def- resolve-in-dirs ((dirs StrList) (name str)) -> (? str) (!fs-ro !try)
+  (if (null dirs)
+    nil
+    (let ((cand (join-path (car dirs) name)))
+      (if (executable-file-p cand)
+        cand
+        (resolve-in-dirs (cdr dirs) name)))))
+
+;; Resolves a binary path or bare command name using effective X_OK checks (zero shell).
+(def- resolve-bin ((name str)) -> (? str) (!fs-ro !try)
+  (cond
+    ((fx= (len name) 0) nil)
+    ((fx>= (bytes-find-byte name 0 47) 0)
+     (if (executable-file-p name) name nil))
+    (t
+     (let* ((penv (or (env-get "PATH") "/usr/bin:/bin:/usr/local/bin"))
+            (dirs (core/split-colon-paths penv)))
+       (resolve-in-dirs dirs name)))))
+
+;; Resolves a system utility (env/setsid/sh/kill) via PATH then standard /usr/bin, /bin fallbacks.
+(def- resolve-sys-bin ((name str)) -> (? str) (!fs-ro !try)
+  (or (resolve-bin name)
+      (resolve-in-dirs (list "/usr/bin" "/bin" "/usr/local/bin") name)))
+
+;; Preflights all required POSIX utilities up front so missing `kill` (or env/setsid/sh) fails closed
+;; at startup instead of silently leaving teardown unable to terminate child processes.
+(def- require-sys-bins () -> (tuple str str str str) (!fs-ro !try)
+  (let ((env-bin (resolve-sys-bin "env"))
+        (setsid-bin (resolve-sys-bin "setsid"))
+        (sh-bin (resolve-sys-bin "sh"))
+        (kill-bin (resolve-sys-bin "kill")))
+    (if (or (null env-bin) (null setsid-bin) (null sh-bin) (null kill-bin))
+      (error "ERROR: required system utilities (env, setsid, sh, kill) not found on PATH or /usr/bin:/bin")
+      (vec env-bin setsid-bin sh-bin kill-bin))))
+
+;; ---- Pure Alien Streaming SHA-256 of regular non-symlink binary ----
+
+;; Streams an open descriptor into SHA-256 in 1 MiB blocks inside with-arena (O(1) heap).
+(def- hash-blocks ((fd i64) (size i64) (sha cs/Sha256Stream)) -> str !fs-ro
+  (let ((off (cs/sha256stream-total-bytes sha)))
+    (if (fx>= off size)
+      (crypto/hex-encode (cs/sha256-stream-final sha))
+      (let* ((rem (fx- size off))
+             (want (if (fx< rem 1048576) rem 1048576))
+             (next (with-arena
+                     (match (cs/sha256-stream-update sha (fd-pread fd want off))
+                       ((res/Ok st) st)
+                       ((res/Err e) (error e))))))
+        (if (fx= (cs/sha256stream-total-bytes next) off)
+          (error "unexpected end of file while hashing")
+          (hash-blocks fd size next))))))
+
+;; Hashes a regular non-symlink file; returns nil when path is empty, or raises on I/O/symlink error.
+(def- sha256-binary-path ((path str)) -> (? str) (!fs !fs-ro !try)
+  (if (equal path "")
+    nil
+    (let ((fd (fd-open path 448 0)))
+      (if (fx< fd 0)
+        (error (cat "ERROR: cannot open --binary-path " path " as regular non-symlink file (" (errno-str fd) ")"))
+        (unwind-protect
+          (let ((st (fd-fstat fd)))
+            (if (not (vecp st))
+              (error (cat "ERROR: cannot stat --binary-path " path))
+              (let ((digest (hash-blocks fd (at st 4) (cs/sha256-stream-init))))
+                (if (equal (fd-fstat fd) st)
+                  digest
+                  (error (cat "ERROR: --binary-path changed while hashing: " path))))))
+          (fd-close fd))))))
+
+;; ---- Safe regular-file reader (64 MiB cap, NOFOLLOW|NONBLOCK|REGONLY) ----
+
+(def- read-regular-file ((path str) (label str)) -> str (!fs !fs-ro !try)
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0)
+      (error (cat "ERROR: cannot open " label " " path " as regular non-symlink file (" (errno-str fd) ")"))
+      (unwind-protect
+        (let ((sz (fd-size fd)))
+          (if (or (fx< sz 0) (fx> sz 67108864))
+            (error (cat "ERROR: " label " exceeds 64 MiB limit: " path))
+            (let ((text (fd-pread fd (fx+ sz 1) 0)))
+              (if (fx= (len text) sz)
+                text
+                (error (cat "ERROR: " label " changed while being read: " path))))))
+        (fd-close fd)))))
+
+;; ---- /proc/<pid>/statm + /proc/<pid>/stat Process-Tree Sampler (ZERO psutil) ----
+
+;; Persistent per-PID previous CPU snapshot (total ticks, wall monotonic ns).
+(type CpuHist (map i64 (pair i64 i64)))
+
+;; True iff every byte in s is an ASCII digit.
+(def- all-digits-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (fx> n 0))
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits-p s (fx+ i 1) n))
+    (t nil)))
+
+;; Fast direct-syscall reader for small /proc/<pid>/stat and /proc/<pid>/statm pseudo-files (<= 4096 B),
+;; avoiding ACR dirty-IO pool queue hops across thousands of /proc entries.
+(def- read-proc-small ((path str)) -> (? str) (!fs !fs-ro !try)
+  (let ((fd (fd-open path 128 0)))
+    (if (fx< fd 0)
+      nil
+      (unwind-protect
+        (match (rio/try-result (lambda () -> str (fd-pread fd 4096 0)))
+          ((res/Ok s) s)
+          ((res/Err _e) nil))
+        (fd-close fd)))))
+
+;; Collects all parseable ProcStat records from /proc.
+(def- scan-proc-stats-loop ((names StrList) (acc (list core/ProcStat))) -> (list core/ProcStat) (!fs !fs-ro !try)
+  (if (null names)
+    acc
+    (let ((nm (car names)))
+      (if (all-digits-p nm 0 (len nm))
+        (let ((txt (read-proc-small (cat "/proc/" nm "/stat"))))
+          (if (null txt)
+            (scan-proc-stats-loop (cdr names) acc)
+            (let ((ps (core/parse-proc-stat txt)))
+              (scan-proc-stats-loop (cdr names) (if (null ps) acc (cons ps acc))))))
+        (scan-proc-stats-loop (cdr names) acc)))))
+
+;; Fixed-point expansion of live descendant PIDs rooted at `root-pid`.
+(def- expand-tree-pass ((stats (list core/ProcStat)) (tree (map i64 bool)) (added bool))
+                       -> (pair (map i64 bool) bool)
+  (if (null stats)
+    (cons tree added)
+    (let* ((ps (car stats))
+           (pid (core/procstat-pid ps))
+           (ppid (core/procstat-ppid ps)))
+      (if (and (has tree ppid) (not (has tree pid)))
+        (expand-tree-pass (cdr stats) (put tree pid t) t)
+        (expand-tree-pass (cdr stats) tree added)))))
+
+(def- build-pid-tree ((stats (list core/ProcStat)) (tree (map i64 bool)) (depth i64)) -> (map i64 bool)
+  (if (fx<= depth 0)
+    tree
+    (let ((r (expand-tree-pass stats tree nil)))
+      (if (cdr r) (build-pid-tree stats (car r) (fx- depth 1)) (car r)))))
+
+;; Samples RSS bytes and CPU% across all live processes in `tree`, returning #(rss-mb cpu-pct new-hist).
+(def- sample-tree-loop ((stats (list core/ProcStat)) (tree (map i64 bool)) (hist CpuHist)
+                        (now-ns i64) (rss-bytes i64) (cpu-pct f64) (next-hist CpuHist))
+                       -> (tuple f64 f64 CpuHist) (!fs !fs-ro !try)
+  (if (null stats)
+    (vec (core/norm-zero (f64/ (f64 rss-bytes) 1048576.0)) (core/norm-zero cpu-pct) next-hist)
+    (let* ((ps (car stats))
+           (pid (core/procstat-pid ps)))
+      (if (not (has tree pid))
+        (sample-tree-loop (cdr stats) tree hist now-ns rss-bytes cpu-pct next-hist)
+        (let* ((ticks (fx+ (core/procstat-utime ps) (core/procstat-stime ps)))
+               (sm (read-proc-small (cat "/proc/" (str pid) "/statm")))
+               (rss-add (if (null sm) 0 (or (core/parse-proc-statm sm 4096) 0)))
+               (prev (get-or hist pid nil))
+               (dpct (if (null prev)
+                       0.0
+                       (let* ((dt-ns (fx- now-ns (cdr prev)))
+                              (dticks (fx- ticks (car prev))))
+                         (if (and (fx> dt-ns 0) (fx> dticks 0))
+                           (f64/ (f64* (f64 dticks) 1000000000.0) (f64 dt-ns))
+                           0.0)))))
+          (sample-tree-loop (cdr stats) tree hist now-ns (fx+ rss-bytes rss-add)
+                            (f64+ cpu-pct dpct) (put next-hist pid (cons ticks now-ns))))))))
+
+;; Takes one /proc RSS + CPU% sample for the process tree rooted at `root-pid`.
+(def- sample-proc-tree ((root-pid i64) (hist CpuHist)) -> (tuple f64 f64 CpuHist) (!io !fs !fs-ro !try)
+  (if (fx<= root-pid 0)
+    (vec 0.0 0.0 hist)
+    (let ((entries (sys-readdir-result "/proc")))
+      (if (fixnump entries)
+        (vec 0.0 0.0 hist)
+        (let* ((now-ns (net/acr-monotonic-ns))
+               (stats (scan-proc-stats-loop entries nil))
+               (tree (build-pid-tree stats (put (map) root-pid t) 16)))
+          (sample-tree-loop stats tree hist now-ns 0 0.0 (map)))))))
+
+;; ---- Native /proc session/PGID tracking & POSIX teardown (ZERO pgrep/pkill/killall) ----
+
+;; True iff any task thread under /proc/<pid>/task is still alive (non-Z, non-X).
+(def- task-live-loop ((dir str) (names StrList)) -> bool (!fs !fs-ro !try)
+  (if (null names)
+    nil
+    (let ((nm (car names)))
+      (if (all-digits-p nm 0 (len nm))
+        (let ((txt (read-proc-small (cat dir "/" nm "/stat"))))
+          (if (null txt)
+            (task-live-loop dir (cdr names))
+            (let ((ps (core/parse-proc-stat txt)))
+              (if (and (not (null ps))
+                       (not (fx= (core/procstat-state ps) 90))
+                       (not (fx= (core/procstat-state ps) 88)))
+                t
+                (task-live-loop dir (cdr names))))))
+        (task-live-loop dir (cdr names))))))
+
+;; True iff ProcStat represents a live process (including a zombie leader with live worker threads).
+(def- procstat-live-p ((ps core/ProcStat)) -> bool (!fs !fs-ro !try)
+  (let ((st (core/procstat-state ps)))
+    (cond
+      ((and (not (fx= st 90)) (not (fx= st 88))) t)
+      (t
+       (let* ((tdir (cat "/proc/" (str (core/procstat-pid ps)) "/task"))
+              (ents (sys-readdir-result tdir)))
+         (if (fixnump ents) nil (task-live-loop tdir ents)))))))
+
+;; True iff pid is still alive (not dead and not a single-thread zombie 'Z'/'X').
+(def- pid-alive-p ((pid i64)) -> bool (!fs !fs-ro !try)
+  (if (fx<= pid 0)
+    nil
+    (let ((txt (read-proc-small (cat "/proc/" (str pid) "/stat"))))
+      (if (null txt)
+        nil
+        (let ((ps (core/parse-proc-stat txt)))
+          (and (not (null ps)) (procstat-live-p ps)))))))
+
+;; Fast native /proc/<pid>/stat scan returning all live PIDs (excluding self) in process group or session `pgid`.
+;; Works even when the server scrubbed its environment (`exec env -i ...`) or the session leader exited leaving workers.
+(def- session-live-loop ((names StrList) (pgid i64) (my-pid i64) (acc (list i64))) -> (list i64) (!fs !fs-ro !try)
+  (if (null names)
+    acc
+    (let ((nm (car names)))
+      (if (all-digits-p nm 0 (len nm))
+        (let ((txt (read-proc-small (cat "/proc/" nm "/stat"))))
+          (if (null txt)
+            (session-live-loop (cdr names) pgid my-pid acc)
+            (let ((ps (core/parse-proc-stat txt)))
+              (if (and (not (null ps))
+                       (not (fx= (core/procstat-pid ps) my-pid))
+                       (or (fx= (core/procstat-pgrp ps) pgid)
+                           (fx= (core/procstat-sid ps) pgid))
+                       (procstat-live-p ps))
+                (session-live-loop (cdr names) pgid my-pid (cons (core/procstat-pid ps) acc))
+                (session-live-loop (cdr names) pgid my-pid acc)))))
+        (session-live-loop (cdr names) pgid my-pid acc)))))
+
+(def- session-live-pids ((pgid i64) (my-pid i64)) -> (list i64) (!fs !fs-ro !try)
+  (if (fx<= pgid 1)
+    nil
+    (let ((ents (sys-readdir-result "/proc")))
+      (if (fixnump ents) nil (session-live-loop ents pgid my-pid nil)))))
+
+;; Direct-syscall scan of /proc/<pid>/environ for `needle` (<= 1 MiB cap, 64 KiB chunks with overlap),
+;; bypassing ACR dirty-IO queue hops and avoiding exception overhead on EACCES root-owned PIDs.
+(def- environ-scan-fd ((fd i64) (needle str) (nlen i64) (off i64) (carry str)) -> bool (!fs-ro !try)
+  (if (fx>= off 1048576)
+    nil
+    (match (rio/try-result (lambda () -> str (fd-pread fd 65536 off)))
+      ((res/Err _e) nil)
+      ((res/Ok chunk)
+        (let ((clen (len chunk)))
+          (if (fx= clen 0)
+            nil
+            (let ((hay (if (fx= (len carry) 0) chunk (cat carry chunk))))
+              (cond
+                ((fx>= (string-find hay needle 0) 0) t)
+                ((fx< clen 65536) nil)
+                (t
+                 (let* ((hlen (len hay))
+                        (keep (if (fx> nlen 1) (fx- nlen 1) 0))
+                        (next-carry (if (fx<= hlen keep) hay (sub hay (fx- hlen keep) hlen))))
+                   (environ-scan-fd fd needle nlen (fx+ off clen) next-carry)))))))))))
+
+(def- proc-environ-has-p ((path str) (needle str)) -> bool (!fs !fs-ro !try)
+  (let ((fd (fd-open path 128 0)))
+    (if (fx< fd 0)
+      nil
+      (unwind-protect
+        (environ-scan-fd fd needle (len needle) 0 "")
+        (fd-close fd)))))
+
+;; Fast direct-syscall tagged environ scan catching any descendant that called setsid or escaped PGID.
+(def- find-tagged-pids-loop ((names StrList) (needle str) (skip-pid i64) (acc (list i64))) -> (list i64) (!fs !fs-ro !try)
+  (if (null names)
+    acc
+    (let ((nm (car names)))
+      (if (all-digits-p nm 0 (len nm))
+        (let ((p (or (core/parse-strict-i64 nm 1 4194304) -1)))
+          (cond
+            ((or (fx<= p 0) (fx= p skip-pid))
+             (find-tagged-pids-loop (cdr names) needle skip-pid acc))
+            ((proc-environ-has-p (cat "/proc/" nm "/environ") needle)
+             (find-tagged-pids-loop (cdr names) needle skip-pid (cons p acc)))
+            (t (find-tagged-pids-loop (cdr names) needle skip-pid acc))))
+        (find-tagged-pids-loop (cdr names) needle skip-pid acc)))))
+
+(def- find-tagged-pids ((needle str) (skip-pid i64)) -> (list i64) (!fs !fs-ro !try)
+  (if (equal needle "")
+    nil
+    (let ((entries (sys-readdir-result "/proc")))
+      (if (fixnump entries) nil (find-tagged-pids-loop entries needle skip-pid nil)))))
+
+;; Sends POSIX `kill -s <sig> -- <target>` (sig = "TERM" or "KILL") via direct exec.
+(def- send-posix-kill ((kill-bin str) (sig str) (target str)) -> bool (!exec !try)
+  (rio/try-result (lambda () -> (list str) (sys-exec (list kill-bin "-s" sig "--" target) "")))
+  t)
+
+(def- send-posix-kill-pids ((kill-bin str) (sig str) (pids (list i64))) -> bool (!exec !try)
+  (if (null pids)
+    t
+    (progn
+      (send-posix-kill kill-bin sig (str (car pids)))
+      (send-posix-kill-pids kill-bin sig (cdr pids)))))
+
+;; Inserts positive PIDs into a membership map for tree expansion.
+(def- seed-pid-map ((pids (list i64)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null pids)
+    m
+    (let ((p (car pids)))
+      (seed-pid-map (cdr pids) (if (fx> p 1) (put m p t) m)))))
+
+;; Collects all live PIDs from `tree` (excluding `skip-pid`); when `detached-pgid > 0`, returns only
+;; descendants that escaped `detached-pgid` (e.g., called setsid/setpgid).
+(def- collect-tree-pids ((stats (list core/ProcStat)) (tree (map i64 bool)) (skip-pid i64)
+                         (detached-pgid i64) (acc (list i64))) -> (list i64)
+  (if (null stats)
+    acc
+    (let* ((ps (car stats))
+           (p (core/procstat-pid ps))
+           (in-tree (and (has tree p) (not (fx= p skip-pid))))
+           (keep (if (fx> detached-pgid 0)
+                   (and in-tree
+                        (not (fx= (core/procstat-pgrp ps) detached-pgid))
+                        (not (fx= (core/procstat-sid ps) detached-pgid)))
+                   in-tree)))
+      (collect-tree-pids (cdr stats) tree skip-pid detached-pgid (if keep (cons p acc) acc)))))
+
+;; Finds live process-tree descendants of `seeds` (optionally filtered to those detached from `detached-pgid`).
+(def- descendant-pids-of ((seeds (list i64)) (my-pid i64) (detached-pgid i64)) -> (list i64) (!fs !fs-ro !try)
+  (if (null seeds)
+    nil
+    (let ((ents (sys-readdir-result "/proc")))
+      (if (fixnump ents)
+        nil
+        (let* ((stats (scan-proc-stats-loop ents nil))
+               (tree (build-pid-tree stats (seed-pid-map seeds (map)) 16)))
+          (collect-tree-pids stats tree my-pid detached-pgid nil))))))
+
+;; True iff any PID in `pids` is still alive (O(|pids|) direct /proc/<pid>/stat checks, not a full /proc scan).
+(def- any-pid-alive-p ((pids (list i64))) -> bool (!fs !fs-ro !try)
+  (cond
+    ((null pids) nil)
+    ((pid-alive-p (car pids)) t)
+    (t (any-pid-alive-p (cdr pids)))))
+
+;; Monotonic-bounded grace wait (<= 1.0 s): polls known `watched` PIDs directly in O(|watched|) until
+;; all exit, then verifies with one /proc session scan so newly forked session members are never missed.
+(def- wait-session-gone ((pgid i64) (watched (list i64)) (my-pid i64) (deadline-ns i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (let ((still-up (if (any-pid-alive-p watched)
+                    watched
+                    (session-live-pids pgid my-pid))))
+    (if (null still-up)
+      t
+      (let* ((now (net/acr-monotonic-ns))
+             (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+        (if (fx<= rem-ms 0)
+          nil
+          (let ((slp (if (fx< rem-ms 25) rem-ms 25)))
+            (recv-match ((:after slp) nil))
+            (wait-session-gone pgid still-up my-pid deadline-ns)))))))
+
+;; Runs proc-wait in an isolated actor with a hard timeout so even an env-scrubbed setsid stdout-holder
+;; or stuck child can never hang teardown indefinitely.
+(def- proc-wait-actor ((parent (pid (pair sym (pair str i64)))) (wtag str) (h i64)) -> i64 (!exec !actors !try)
+  (let ((rc (match (rio/try-result (lambda () -> i64 (proc-wait h)))
+              ((res/Ok c) c)
+              ((res/Err _e) 1))))
+    (send parent (cons 'pw-done (cons wtag rc)))
+    0))
+
+(def- proc-wait-bounded ((h i64) (timeout-ms i64)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((wtag (rand-hex 8))
+         (me (self))
+         (_w (spawn proc-wait-actor (list me wtag h))))
+    (recv-match
+      ((cons 'pw-done (cons t0 rc)) :when (equal t0 wtag) rc)
+      ((:after timeout-ms) 1))))
+
+;; Single-pass /proc scan returning `(cons session-live-pids detached-descendant-pids)` for `pgid`.
+(def- session-and-detached ((pgid i64) (my-pid i64)) -> (pair (list i64) (list i64)) (!fs !fs-ro !try)
+  (if (fx<= pgid 1)
+    (cons nil nil)
+    (let ((ents (sys-readdir-result "/proc")))
+      (if (fixnump ents)
+        (cons nil nil)
+        (let* ((stats (scan-proc-stats-loop ents nil))
+               (live (collect-session-live stats pgid my-pid nil))
+               (tree (build-pid-tree stats (seed-pid-map (cons pgid live) (map)) 16))
+               (det (collect-tree-pids stats tree my-pid pgid nil)))
+          (cons live det))))))
+
+(def- collect-session-live ((stats (list core/ProcStat)) (pgid i64) (my-pid i64) (acc (list i64)))
+                            -> (list i64) (!fs !fs-ro !try)
+  (if (null stats)
+    acc
+    (let ((ps (car stats)))
+      (if (and (not (fx= (core/procstat-pid ps) my-pid))
+               (or (fx= (core/procstat-pgrp ps) pgid)
+                   (fx= (core/procstat-sid ps) pgid))
+               (procstat-live-p ps))
+        (collect-session-live (cdr stats) pgid my-pid (cons (core/procstat-pid ps) acc))
+        (collect-session-live (cdr stats) pgid my-pid acc)))))
+
+;; Bulletproof POSIX session/PGID + setsid-descendant teardown:
+;;   1) If pgid > 1 and grace-ms > 0: snapshot detached descendants, send `kill -s TERM -- -<pgid>` +
+;;      session members, wait up to min(grace-ms, 1000) ms, then `kill -s KILL -- -<pgid>` + remaining session/detached
+;;   2) If pgid > 1 and grace-ms == 0: send `kill -s KILL -- -<pgid>` immediately, then sweep remaining session/detached
+;;   3) ALWAYS sweep `(find-tagged-pids tag my-pid)` + their descendants AFTER group/session kill (even when
+;;      pgid > 1) so any descendant that called `setsid` and inherited stdout is killed immediately!
+(def- teardown-pgid ((kill-bin str) (pgid i64) (tag str) (my-pid i64) (grace-ms i64))
+                    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if (fx> pgid 1)
+    (let ((pg-tgt (cat "-" (str pgid))))
+      (if (fx> grace-ms 0)
+        (let* ((sd0 (session-and-detached pgid my-pid))
+               (live0 (car sd0))
+               (detached0 (cdr sd0))
+               (capped (if (fx> grace-ms 1000) 1000 grace-ms))
+               (deadline (fx+ (net/acr-monotonic-ns) (fx* capped 1000000))))
+          (send-posix-kill kill-bin "TERM" pg-tgt)
+          (send-posix-kill-pids kill-bin "TERM" live0)
+          (let ((gone (wait-session-gone pgid live0 my-pid deadline)))
+            (send-posix-kill kill-bin "KILL" pg-tgt)
+            (if (not (null detached0)) (send-posix-kill-pids kill-bin "KILL" detached0))
+            (if (not gone)
+              (let* ((sd1 (session-and-detached pgid my-pid))
+                     (rem0 (car sd1))
+                     (detached1 (cdr sd1)))
+                (if (not (null rem0)) (send-posix-kill-pids kill-bin "KILL" rem0))
+                (if (not (null detached1)) (send-posix-kill-pids kill-bin "KILL" detached1))))))
+        (progn
+          (send-posix-kill kill-bin "KILL" pg-tgt)
+          (let* ((sd1 (session-and-detached pgid my-pid))
+                 (rem0 (car sd1))
+                 (detached1 (cdr sd1)))
+            (if (not (null rem0)) (send-posix-kill-pids kill-bin "KILL" rem0))
+            (if (not (null detached1)) (send-posix-kill-pids kill-bin "KILL" detached1)))))))
+  (let ((tagged (find-tagged-pids tag my-pid)))
+    (if (not (null tagged))
+      (let ((ttree (descendant-pids-of tagged my-pid 0)))
+        (send-posix-kill-pids kill-bin "KILL" tagged)
+        (if (not (null ttree)) (send-posix-kill-pids kill-bin "KILL" ttree))
+        (let ((strag (find-tagged-pids tag my-pid)))
+          (if (not (null strag)) (send-posix-kill-pids kill-bin "KILL" strag))))))
+  t)
+
+;; Reads line 1 (exact setsid session leader PID printed before exec) with bounded timeout.
+(def- read-first-line-actor ((parent (pid (pair sym (pair str (? str))))) (tag-sym sym) (qtag str) (h i64))
+                            -> i64 (!exec !actors !try)
+  (match (rio/try-result (lambda () -> (? str) (proc-read-line h)))
+    ((res/Ok ln) (send parent (cons tag-sym (cons qtag ln))) 0)
+    ((res/Err _e) (send parent (cons tag-sym (cons qtag nil))) 0)))
+
+;; Spawns `cmd-argv` inside a fresh setsid session, recording the exact setsid leader PGID/SID before exec.
+;; Uses `env -- <tag> setsid -- /bin/sh -c 'printf "%s\n" "$$"; [exec 2>&1;] exec "$@"' _ <cmd-argv...>`:
+;; 100% POSIX dash-safe (no `exec --`), normalizes cmd-argv[0], works under `exec env -i`, and optionally merges stderr.
+(def- spawn-in-session ((env-bin str) (setsid-bin str) (sh-bin str) (tag str) (merge-err bool)
+                        (cmd-argv StrList) (my-pid i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((script (if merge-err
+                   "printf '%s\\n' \"$$\"; exec 2>&1; exec \"$@\""
+                   "printf '%s\\n' \"$$\"; exec \"$@\""))
+         (safe-cmd (if (null cmd-argv) nil (cons (norm-rel-path (car cmd-argv)) (cdr cmd-argv))))
+         (argv (append (list env-bin "--" tag setsid-bin "--" sh-bin "-c" script "_") safe-cmd))
+         (h (proc-spawn argv))
+         (qtag (rand-hex 8))
+         (me (self))
+         (_rd (spawn read-first-line-actor (list me 'sp-pid qtag h)))
+         (ln-opt (recv-match
+                   ((cons 'sp-pid (cons t0 ln)) :when (equal t0 qtag) ln)
+                   ((:after 2000) nil)))
+         (parsed (if (null ln-opt) nil (core/parse-strict-i64 ln-opt 1 4194304)))
+         (pgid (if (not (null parsed)) parsed 0)))
+    (cons h pgid)))
+
+;; ---- Bounded nvidia-smi HBM query (isolated ephemeral actor + unique per-query tags + PGID SIGKILL) ----
+
+;; Waits up to deadline-ns for line from proc-first-line-actor, polling for cancel messages.
+(def- smi-wait-loop ((qtag str) (deadline-ns i64)) -> (? str) (!io !actors)
+  (let* ((now (net/acr-monotonic-ns))
+         (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+    (if (fx<= rem-ms 0)
+      nil
+      (let ((slp (if (fx< rem-ms 50) rem-ms 50)))
+        (recv-match
+          ((cons 'smi-line (cons t0 ln)) :when (equal t0 qtag) ln)
+          ((cons 'smi-cancel c0) :when (equal c0 qtag) nil)
+          ((:after slp) (smi-wait-loop qtag deadline-ns)))))))
+
+;; Ephemeral actor executing one bounded <= 2s nvidia-smi query in its own mailbox so a late
+;; timed-out line can NEVER pollute the caller's or W4's mailbox.
+(def- smi-runner-actor ((reply-to (pid (pair sym (pair str i64)))) (qtag str)
+                        (smi-bin str) (env-bin str) (setsid-bin str) (sh-bin str)
+                        (kill-bin str) (my-pid i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tag (cat "ALIEN_BH_HBM_TAG=" (rand-hex 12)))
+         (cmd (list smi-bin "--query-gpu=memory.used" "--format=csv,noheader,nounits"))
+         (sp-r (rio/try-result
+                 (lambda () -> (pair i64 i64)
+                   (spawn-in-session env-bin setsid-bin sh-bin tag nil cmd my-pid)))))
+    (match sp-r
+      ((res/Err _e)
+       (send reply-to (cons 'smi-result (cons qtag -1)))
+       0)
+      ((res/Ok hp)
+       (let* ((h (car hp))
+              (pgid (cdr hp))
+              (me (self))
+              (deadline (fx+ (net/acr-monotonic-ns) 2000000000))
+              (_rd (spawn read-first-line-actor (list me 'smi-line qtag h)))
+              (line-opt (smi-wait-loop qtag deadline)))
+         (teardown-pgid kill-bin pgid tag my-pid 0)
+         (proc-wait-bounded h 1000)
+         (let ((mb (if (null line-opt) -1 (core/parse-nvidia-smi-mb line-opt))))
+           (send reply-to (cons 'smi-result (cons qtag mb)))
+           0))))))
+
+;; Standalone bounded nvidia-smi query (used as fallback if a short workload finished before first 500ms tick).
+;; Polls SIGINT/SIGTERM while waiting so Ctrl-C / SIGTERM cancels even a slow fallback nvidia-smi immediately.
+(def- query-smi-wait-loop ((runner (pid (pair sym str))) (qtag str) (deadline-ns i64)) -> i64 (!io !actors)
+  (let ((sig (net/acr-signal-wait 0)))
+    (if (not (null sig))
+      (progn
+        (send runner (cons 'smi-cancel qtag))
+        (recv-match
+          ((cons 'smi-result (cons t0 _mb)) :when (equal t0 qtag) -1)
+          ((:after 2500) -1))
+        (error (cat "ERROR: interrupted by signal " (str sig) " during nvidia-smi query")))
+      (let* ((now (net/acr-monotonic-ns))
+             (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+        (if (fx<= rem-ms 0)
+          (progn
+            (send runner (cons 'smi-cancel qtag))
+            (recv-match
+              ((cons 'smi-result (cons t0 _mb)) :when (equal t0 qtag) -1)
+              ((:after 2500) -1)))
+          (let ((slp (if (fx< rem-ms 50) rem-ms 50)))
+            (recv-match
+              ((cons 'smi-result (cons t0 mb)) :when (equal t0 qtag) mb)
+              ((:after slp) (query-smi-wait-loop runner qtag deadline-ns)))))))))
+
+(def- query-nvidia-smi-mb ((smi-bin (? str)) (env-bin str) (setsid-bin str)
+                           (sh-bin str) (kill-bin str) (my-pid i64)) -> i64
+                          (!io !fs !fs-ro !exec !actors !try)
+  (if (null smi-bin)
+    -1
+    (let* ((qtag (rand-hex 8))
+           (me (self))
+           (runner (spawn smi-runner-actor (list me qtag smi-bin env-bin setsid-bin sh-bin kill-bin my-pid)))
+           (deadline (fx+ (net/acr-monotonic-ns) 2500000000)))
+      (query-smi-wait-loop runner qtag deadline))))
+
+;; ---- Hardened bounded external tokenizer helper runner (--model-dir without --prompts-json) ----
+
+;; Streams lines from proc-spawn handle h to parent with explicit tagged messages.
+(def- tok-reader-loop ((parent (pid (pair sym (pair str (? str))))) (qtag str) (h i64)) -> i64 (!exec !actors !try)
+  (match (rio/try-result (lambda () -> (? str) (proc-read-line h)))
+    ((res/Err e)
+     (send parent (cons 'tok-err (cons qtag e)))
+     0)
+    ((res/Ok ln)
+     (if (null ln)
+       (progn (send parent (cons 'tok-eof (cons qtag nil))) 0)
+       (progn
+         (send parent (cons 'tok-line (cons qtag ln)))
+         (tok-reader-loop parent qtag h))))))
+
+;; Drains remaining queued lines after killing an inherited-pipe sleeper until tok-eof or brief deadline.
+(def- tok-drain-eof ((qtag str) (acc StrList) (total i64) (deadline-ns i64)) -> (res/Result str str) (!io !actors)
+  (let* ((now (net/acr-monotonic-ns))
+         (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+    (if (fx<= rem-ms 0)
+      (res/Ok (bytes-concat (reverse acc)))
+      (recv-match
+        ((cons 'tok-line (cons t0 ln)) :when (equal t0 qtag)
+         (let* ((s (or ln ""))
+                (nt (fx+ total (fx+ (len s) 1))))
+           (if (fx> nt 67108864)
+             (res/Err "tokenizer helper output exceeds 64 MiB")
+             (tok-drain-eof qtag (cons "\n" (cons s acc)) nt deadline-ns))))
+        ((cons 'tok-eof (cons t0 _x)) :when (equal t0 qtag)
+         (res/Ok (bytes-concat (reverse acc))))
+        ((cons 'tok-err (cons t0 msg)) :when (equal t0 qtag)
+         (res/Err (or msg "tokenizer read error")))
+        ((:after rem-ms) (res/Ok (bytes-concat (reverse acc))))))))
+
+;; Cooperative bounded collection loop for tokenizer helper:
+;; - Polls SIGINT/SIGTERM every 50ms
+;; - Enforces 120s monotonic deadline and 64 MiB cap
+;; - Detects when the direct helper process has already exited (zombie) while an inherited-pipe sleeper
+;;   keeps stdout open, killing -<pgid> + session + setsid tagged descendants so proc-wait returns immediately!
+(def- tok-collect-loop ((qtag str) (pgid i64) (tag str) (kill-bin str) (my-pid i64)
+                        (deadline-ns i64) (acc StrList) (total i64))
+                       -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
+  (let ((sig (net/acr-signal-wait 0)))
+    (if (not (null sig))
+      (res/Err (cat "interrupted by signal " (str sig)))
+      (let* ((now (net/acr-monotonic-ns))
+             (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+        (if (fx<= rem-ms 0)
+          (res/Err "tokenizer helper timed out after 120s")
+          (let ((slp (if (fx< rem-ms 50) rem-ms 50)))
+            (recv-match
+              ((cons 'tok-line (cons t0 ln)) :when (equal t0 qtag)
+               (let* ((s (or ln ""))
+                      (nt (fx+ total (fx+ (len s) 1))))
+                 (if (fx> nt 67108864)
+                   (res/Err "tokenizer helper output exceeds 64 MiB")
+                   (tok-collect-loop qtag pgid tag kill-bin my-pid deadline-ns (cons "\n" (cons s acc)) nt))))
+              ((cons 'tok-eof (cons t0 _x)) :when (equal t0 qtag)
+               (res/Ok (bytes-concat (reverse acc))))
+              ((cons 'tok-err (cons t0 msg)) :when (equal t0 qtag)
+               (res/Err (or msg "tokenizer read error")))
+              ((:after slp)
+               (if (and (fx> pgid 1) (not (pid-alive-p pgid)))
+                 (progn
+                   (teardown-pgid kill-bin pgid tag my-pid 0)
+                   (tok-drain-eof qtag acc total (fx+ (net/acr-monotonic-ns) 500000000)))
+                 (tok-collect-loop qtag pgid tag kill-bin my-pid deadline-ns acc total))))))))))
+
+;; Invokes bench_harness.py --model-dir=<dir> safely:
+;; - AT_SYMLINK_NOFOLLOW (1) check on --tokenizer-helper
+;; - Normalizes bare or dash-leading relative helper paths with "./" (so "-c" never runs python3 -c)
+;; - Passes -B and --model-dir=<dir>, plus "--" after env/setsid flags
+;; - Bounded 120s timeout, SIGINT/SIGTERM cancellation, and PGID + setsid-descendant teardown.
+(def- run-tokenizer-helper ((helper str) (model-dir str) (env-bin str) (setsid-bin str)
+                            (sh-bin str) (kill-bin str) (my-pid i64)) -> str (!io !fs !fs-ro !exec !actors !try)
+  (check-signal! "tokenizer helper setup")
+  (let* ((py (resolve-bin "python3"))
+         (norm-helper (norm-rel-path helper)))
+    (cond
+      ((null py) (error "ERROR: python3 not found on PATH for --model-dir prompt sizing (pass --prompts-json for zero-Python runs)"))
+      ((not (let ((st (fd-fstatat -100 norm-helper 1))) (and (vecp st) (regular-p (at st 3)))))
+       (error (cat "ERROR: tokenizer helper not found or is not a regular non-symlink file: " helper)))
+      (t
+       (let* ((tag (cat "ALIEN_BH_TOK_TAG=" (rand-hex 12)))
+              (cmd (list py "-B" norm-helper (cat "--model-dir=" model-dir)))
+              (hp (spawn-in-session env-bin setsid-bin sh-bin tag nil cmd my-pid))
+              (h (car hp))
+              (pgid (cdr hp))
+              (qtag (rand-hex 8))
+              (me (self))
+              (_r (spawn tok-reader-loop (list me qtag h)))
+              (deadline (fx+ (net/acr-monotonic-ns) 120000000000))
+              (out-r (tok-collect-loop qtag pgid tag kill-bin my-pid deadline nil 0)))
+         (teardown-pgid kill-bin pgid tag my-pid 0)
+         (let ((rc (proc-wait-bounded h 1000)))
+           (match out-r
+             ((res/Err e) (error (cat "ERROR: tokenizer helper failed: " e)))
+             ((res/Ok text)
+              (if (fx= rc 0)
+                text
+                (error (cat "ERROR: tokenizer helper exited with status " (str rc))))))))))))
+
+;; Resolves default helper path beside argv[0] or repo-relative bench/ml/serve/bench_harness.py (AT_SYMLINK_NOFOLLOW).
+(def- pick-tokenizer-helper ((a core/Args)) -> str (!io !fs-ro)
+  (let ((explicit (core/args-tokenizer-helper a)))
+    (if (not (equal explicit ""))
+      explicit
+      (let* ((prog (car (sys-argv)))
+             (sib (join-path (core/path-dirname prog) "bench_harness.py"))
+             (st (fd-fstatat -100 sib 1)))
+        (if (and (vecp st) (regular-p (at st 3)))
+          sib
+          "bench/ml/serve/bench_harness.py")))))
+
+;; Loads W1..W4 workloads from --prompts-json (zero-Python) or --model-dir helper.
+(def- load-workloads ((a core/Args) (env-bin str) (setsid-bin str) (sh-bin str)
+                      (kill-bin str) (my-pid i64)) -> core/Workloads (!io !fs !fs-ro !exec !actors !try)
+  (let* ((pj (core/args-prompts-json a))
+         (raw (if (not (equal pj ""))
+                (read-regular-file pj "--prompts-json")
+                (run-tokenizer-helper (pick-tokenizer-helper a) (core/args-model-dir a)
+                                      env-bin setsid-bin sh-bin kill-bin my-pid))))
+    (match (core/parse-workloads-json raw)
+      ((res/Ok w) w)
+      ((res/Err e) (error (cat "ERROR: " e))))))
+
+;; ---- Guarded Server Launch, RLIMIT_FSIZE-safe --server-log (merged stderr) & Session Teardown ----
+
+(struct LaunchedSrv
+  (active bool)
+  (handle i64)
+  (pid i64)
+  (tag str)
+  (drain-ref str))
+
+;; Writes all bytes of `chunk` to `fd` starting at `base-off`, returning new offset or -1 on error.
+(def- pwrite-log-loop ((fd i64) (chunk str) (base-off i64) (off i64) (n i64)) -> i64 (!fs !try)
+  (if (fx>= off n)
+    (fx+ base-off n)
+    (let ((slice (if (fx= off 0) chunk (sub chunk off n))))
+      (match (rio/try-result (lambda () -> i64 (fd-pwrite fd slice (fx+ base-off off))))
+        ((res/Err _e) -1)
+        ((res/Ok nw)
+         (if (fx<= nw 0) -1 (pwrite-log-loop fd chunk base-off (fx+ off nw) n)))))))
+
+;; Drains merged server stdout+stderr continuously so the server never blocks on a full pipe.
+;; Guards EVERY write to --server-log against RLIMIT_FSIZE (written + len <= log-limit), stopping
+;; log writes cleanly at the limit WITHOUT triggering SIGXFSZ (153) while still draining the pipe.
+(def- drain-server-stdout-loop ((h i64) (log-fd i64) (log-limit (? int)) (written i64) (log-ok bool)) -> i64 (!fs !exec !try)
+  (match (rio/try-result (lambda () -> (? str) (proc-read-line h)))
+    ((res/Err _e) 0)
+    ((res/Ok ln)
+      (cond
+        ((null ln) 0)
+        ((and log-ok (fx>= log-fd 0))
+         (let* ((out (cat ln "\n"))
+                (olen (len out))
+                (admitted (and (not (null log-limit))
+                               (or (= log-limit -1)
+                                   (<= (+ written olen) log-limit)))))
+           (if admitted
+             (let ((next-w (pwrite-log-loop log-fd out written 0 olen)))
+               (if (fx< next-w 0)
+                 (drain-server-stdout-loop h log-fd log-limit written nil)
+                 (drain-server-stdout-loop h log-fd log-limit next-w t)))
+             (drain-server-stdout-loop h log-fd log-limit written nil))))
+        (t (drain-server-stdout-loop h log-fd log-limit written nil))))))
+
+(def- drain-server-actor ((parent (pid (pair sym str))) (dref str) (h i64)
+                          (log-fd i64) (log-limit (? int))) -> i64 (!fs !exec !actors !try)
+  (unwind-protect
+    (drain-server-stdout-loop h log-fd log-limit 0 (fx>= log-fd 0))
+    (progn
+      (if (fx>= log-fd 0) (fd-close log-fd))
+      (send parent (cons 'drain-done dref))))
+  0)
+
+;; Launches --launch-bin in a fresh setsid session with merged stderr into --server-log.
+;; Opens --server-log with O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_NONBLOCK|REGONLY (469) so symlinks
+;; and FIFOs fail closed immediately without blocking!
+(def- launch-server ((a core/Args) (env-bin str) (setsid-bin str) (sh-bin str) (my-pid i64))
+                    -> LaunchedSrv (!io !fs !fs-ro !exec !actors !try)
+  (let ((lbin (core/args-launch-bin a)))
+    (if (equal lbin "")
+      (make-launchedsrv nil -1 (core/args-server-pid a) "" "")
+      (let* ((resolved (resolve-bin lbin))
+             (log-path (core/args-server-log a)))
+        (cond
+          ((null resolved) (error (cat "ERROR: --launch-bin is not an executable regular file: " lbin)))
+          ((and (not (equal log-path "")) (not (core/out-path-valid-p log-path)))
+           (error (cat "ERROR: invalid --server-log path: " log-path)))
+          (t
+           (let* ((log-fd (if (equal log-path "")
+                            -1
+                            (let ((fd (fd-open log-path 469 420)))
+                              (if (fx< fd 0)
+                                (error (cat "ERROR: cannot open --server-log " log-path " as regular non-symlink file (" (errno-str fd) ")"))
+                                fd))))
+                  (log-limit (if (fx>= log-fd 0) (read-fsize-limit) -1))
+                  (tag (cat "ALIEN_BH_SRV_TAG=" (rand-hex 12)))
+                  (cmd (cons (norm-rel-path resolved) (core/args-launch-args a)))
+                  (sp-r (rio/try-result
+                          (lambda () -> (pair i64 i64)
+                            (spawn-in-session env-bin setsid-bin sh-bin tag t cmd my-pid)))))
+             (match sp-r
+               ((res/Err e)
+                (if (fx>= log-fd 0) (fd-close log-fd))
+                (error (cat "ERROR: failed to launch server: " e)))
+               ((res/Ok hp)
+                (let* ((h (car hp))
+                       (spid (cdr hp))
+                       (dref (rand-hex 8))
+                       (me (self))
+                       (_dr (spawn drain-server-actor (list me dref h log-fd log-limit))))
+                  (make-launchedsrv t h spid tag dref)))))))))))
+
+;; Stops launched server session/PGID cleanly:
+;; POSIX `kill -s TERM -- -<pgid>` -> monotonic grace <= 1.0 s -> unconditional `kill -s KILL -- -<pgid>`
+;; -> fast native session + detached/tagged setsid sweep -> bounded proc-wait -> bounded drain wait.
+(def- stop-server ((srv LaunchedSrv) (kill-bin str) (my-pid i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (not (launchedsrv-active srv))
+    0
+    (let ((spid (launchedsrv-pid srv))
+          (tag (launchedsrv-tag srv))
+          (dref (launchedsrv-drain-ref srv)))
+      (teardown-pgid kill-bin spid tag my-pid 1000)
+      (proc-wait-bounded (launchedsrv-handle srv) 1000)
+      (if (not (equal dref ""))
+        (recv-match
+          ((cons 'drain-done r) :when (equal r dref) 0)
+          ((:after 500) 0)))
+      0)))
+
+;; ---- TCP HTTP/1.1 & Concurrent ACR Streaming SSE Client ----
+
+;; Writes all bytes of `wire` to non-blocking ACR TCP socket `fd` within monotonic `deadline-ns`.
+(def- tcp-write-all ((fd i64) (wire str) (off i64) (n i64) (deadline-ns i64)) -> bool !io
+  (if (fx>= off n)
+    t
+    (let* ((now (net/acr-monotonic-ns))
+           (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+      (if (fx<= rem-ms 0)
+        nil
+        (let* ((slice (if (fx= off 0) wire (sub wire off n)))
+               (nw (net/acr-tcp-write-opt fd slice rem-ms)))
+          (if (or (null nw) (fx<= nw 0))
+            nil
+            (tcp-write-all fd wire (fx+ off nw) n deadline-ns)))))))
+
+;; Reads a bounded /v1/models HTTP/1.1 response, stopping immediately once Content-Length or chunked
+;; framing completes so Keep-Alive servers become ready without waiting for TCP EOF.
+(def- tcp-read-models-loop ((fd i64) (deadline-ns i64) (acc StrList) (total i64)) -> (? str) !io
+  (let* ((now (net/acr-monotonic-ns))
+         (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+    (if (fx<= rem-ms 0)
+      nil
+      (let ((chunk (net/acr-tcp-read-opt fd 16384 rem-ms)))
+        (cond
+          ((null chunk) nil)
+          ((fx= (len chunk) 0) (bytes-concat (reverse acc)))
+          ((fx> (fx+ total (len chunk)) 4194304) nil)
+          (t
+           (let* ((acc1 (cons chunk acc))
+                  (tot1 (fx+ total (len chunk)))
+                  (full (bytes-concat (reverse acc1)))
+                  (st (core/models-response-complete-p full)))
+             (if (not (fx= st 0))
+               full
+               (tcp-read-models-loop fd deadline-ns acc1 tot1)))))))))
+
+;; Performs one GET /v1/models probe, returning (res/Ok model-id) or (res/Err msg).
+(def- probe-models-once ((host str) (port i64) (timeout-ms i64)) -> (res/Result str str) (!io !try)
+  (let* ((deadline-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000)))
+         (fd (net/acr-tcp-connect-opt host port timeout-ms)))
+    (if (null fd)
+      (res/Err "connect failed")
+      (unwind-protect
+        (let ((wire (core/format-get-models-request host port)))
+          (if (not (tcp-write-all fd wire 0 (len wire) deadline-ns))
+            (res/Err "write failed")
+            (let ((raw (tcp-read-models-loop fd deadline-ns nil 0)))
+              (if (null raw)
+                (res/Err "read timeout or error")
+                (core/parse-models-response raw)))))
+        (net/acr-tcp-close fd)))))
+
+;; Polls GET /v1/models with a 1.5s per-probe timeout (matching Python) until HTTP 200 with valid JSON,
+;; early server death, signal, or readiness timeout.
+(def- wait-for-ready-loop ((host str) (port i64) (t-spawn-ns i64) (deadline-ns i64)
+                           (srv LaunchedSrv) (my-pid i64)) -> (pair f64 str) (!io !fs !fs-ro !actors !try)
+  (let ((sig (net/acr-signal-wait 0)))
+    (cond
+      ((not (null sig)) (error (cat "ERROR: interrupted by signal " (str sig) " while waiting for server")))
+      ((and (launchedsrv-active srv)
+            (if (fx> (launchedsrv-pid srv) 0)
+              (not (pid-alive-p (launchedsrv-pid srv)))
+              (null (find-tagged-pids (launchedsrv-tag srv) my-pid))))
+       (error "ERROR: launched server exited early before becoming ready"))
+      ((fx>= (net/acr-monotonic-ns) deadline-ns)
+       (error (cat "ERROR: server on " host ":" (str port) " not ready before timeout")))
+      (t
+       (let* ((rem-ms (fx/ (fx- deadline-ns (net/acr-monotonic-ns)) 1000000))
+              (probe-ms (cond ((fx<= rem-ms 0) 1) ((fx< rem-ms 1500) rem-ms) (t 1500))))
+         (match (probe-models-once host port probe-ms)
+           ((res/Ok model-id)
+            (let ((elapsed-ms (core/norm-zero (f64/ (f64 (fx- (net/acr-monotonic-ns) t-spawn-ns)) 1000000.0))))
+              (cons elapsed-ms model-id)))
+           ((res/Err _e)
+            (recv-match ((:after 50) nil))
+            (wait-for-ready-loop host port t-spawn-ns deadline-ns srv my-pid))))))))
+
+;; Streaming SSE reader loop: timestamps every TCP read and feeds pure core/sse-feed.
+(def- sse-read-loop ((fd i64) (st core/SseState) (deadline-ns i64)) -> (pair core/SseState bool) !io
+  (if (or (core/ssestate-failed st) (core/ssestate-done st))
+    (cons st t)
+    (let* ((now (net/acr-monotonic-ns))
+           (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+      (if (fx<= rem-ms 0)
+        (cons st nil)
+        (let ((chunk (net/acr-tcp-read-opt fd 16384 rem-ms)))
+          (cond
+            ((null chunk) (cons st nil))
+            ((fx= (len chunk) 0) (cons st t))
+            (t
+             (let ((st1 (core/sse-feed st chunk (net/acr-monotonic-ns))))
+               (sse-read-loop fd st1 deadline-ns)))))))))
+
+;; Sends one streaming POST /v1/completions SSE request and returns a verified ReqOutcome.
+(def- send-one-sse ((host str) (port i64) (model-id str) (prompt str) (max-tokens i64)
+                    (req-timeout-s i64) (intended-t0-ns i64)) -> core/ReqOutcome (!io !try)
+  (let* ((t-send (net/acr-monotonic-ns))
+         (t0 (if (fx>= intended-t0-ns 0) intended-t0-ns t-send))
+         (tmo-ms (fx* req-timeout-s 1000))
+         (deadline-ns (fx+ t-send (fx* tmo-ms 1000000)))
+         (fail (lambda ((msg str)) -> core/ReqOutcome
+                 (core/make-reqoutcome nil msg 0.0 0.0 0.0 nil 0 0 nil)))
+         (fd (net/acr-tcp-connect-opt host port tmo-ms)))
+    (if (null fd)
+      (fail "TCP connect failed or timed out")
+      (unwind-protect
+        (let ((wire (core/format-completions-request host port model-id prompt max-tokens)))
+          (if (not (tcp-write-all fd wire 0 (len wire) deadline-ns))
+            (fail "TCP write failed or timed out")
+            (let* ((st0 (core/sse-init t0 t-send max-tokens))
+                   (rd (sse-read-loop fd st0 deadline-ns))
+                   (t-end (net/acr-monotonic-ns)))
+              (if (not (cdr rd))
+                (fail "TCP read failed or timed out")
+                (core/sse-finish (car rd) t-end)))))
+        (net/acr-tcp-close fd)))))
+
+;; ---- Dedicated Background Monitor Actor (/proc RSS/CPU% + nvidia-smi HBM) ----
+
+;; Sampling tools bundled across workloads (all POSIX utilities preflighted non-null at startup).
+(struct MonTools
+  (root-pid i64)
+  (smi-bin (? str))
+  (env-bin str)
+  (setsid-bin str)
+  (sh-bin str)
+  (kill-bin str)
+  (my-pid i64))
+
+(type MonSnap (tuple CpuHist (list f64) (list f64) (list i64)))
+(type MonDoneMsg (pair sym (pair str MonSnap)))
+(type MonStopMsg (pair sym (pair str (pid MonDoneMsg))))
+
+;; Awaits smi-runner-actor result while remaining immediately responsive to mon-stop.
+(def- monitor-await-smi ((mt MonTools) (hist CpuHist) (rss-s (list f64)) (cpu-s (list f64)) (hbm-s (list i64))
+                         (runner (pid (pair sym str))) (qtag str) (deadline-ns i64))
+                        -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((now (net/acr-monotonic-ns))
+         (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+    (if (fx<= rem-ms 0)
+      (progn
+        (send runner (cons 'smi-cancel qtag))
+        (monitor-loop mt hist rss-s cpu-s (cons -1 hbm-s)))
+      (recv-match
+        ((cons 'smi-result (cons t0 mb)) :when (equal t0 qtag)
+         (monitor-loop mt hist rss-s cpu-s (cons mb hbm-s)))
+        ((cons 'mon-stop (cons sref reply-to))
+         (send runner (cons 'smi-cancel qtag))
+         (recv-match
+           ((cons 'smi-result (cons t0 _mb)) :when (equal t0 qtag) 0)
+           ((:after 2500) 0))
+         (send reply-to (cons 'mon-done (cons sref (vec hist rss-s cpu-s hbm-s))))
+         0)
+        ((:after rem-ms)
+         (send runner (cons 'smi-cancel qtag))
+         (monitor-loop mt hist rss-s cpu-s (cons -1 hbm-s)))))))
+
+;; Dedicated background monitor actor: sleeps 500ms AFTER each completed sample (never blocking dispatch!).
+(def- monitor-loop ((mt MonTools) (hist CpuHist) (rss-s (list f64)) (cpu-s (list f64)) (hbm-s (list i64)))
+                   -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (recv-match
+    ((cons 'mon-stop (cons sref reply-to))
+     (send reply-to (cons 'mon-done (cons sref (vec hist rss-s cpu-s hbm-s))))
+     0)
+    ((:after 500)
+     (let* ((ps (sample-proc-tree (montools-root-pid mt) hist))
+            (rss1 (cons (at ps 0) rss-s))
+            (cpu1 (cons (at ps 1) cpu-s))
+            (hist1 (at ps 2))
+            (smi (montools-smi-bin mt)))
+       (if (null smi)
+         (monitor-loop mt hist1 rss1 cpu1 hbm-s)
+         (let* ((qtag (rand-hex 8))
+                (me (self))
+                (runner (spawn smi-runner-actor
+                               (list me qtag smi (montools-env-bin mt) (montools-setsid-bin mt)
+                                     (montools-sh-bin mt) (montools-kill-bin mt) (montools-my-pid mt))))
+                (deadline (fx+ (net/acr-monotonic-ns) 2500000000)))
+           (monitor-await-smi mt hist1 rss1 cpu1 hbm-s runner qtag deadline)))))))
+
+;; Stops the background monitor actor cleanly via explicit tagged mon-stop / mon-done handshake.
+(def- stop-monitor ((mon (pid MonStopMsg)) (fallback-hist CpuHist)) -> MonSnap (!io !fs-ro !actors)
+  (let ((sref (rand-hex 8))
+        (me (self)))
+    (send mon (cons 'mon-stop (cons sref me)))
+    (recv-match
+      ((cons 'mon-done (cons r snap)) :when (equal r sref) snap)
+      ((:after 3000) (vec fallback-hist nil nil nil)))))
+
+;; ---- Concurrent Closed-Loop & Open-Loop Poisson Workload Drivers (ACR Green Actors) ----
+
+;; Closed-loop worker message: (Work prompt) or (Stop).
+(data WorkerJob
+  (Work str)
+  (Stop))
+
+;; Worker reply carrying its own pid so coordinator dispatches the next prompt immediately.
+(struct WorkerDone (wpid (pid WorkerJob)) (outcome core/ReqOutcome))
+
+;; Long-lived closed-loop worker actor processing one prompt at a time until Stop.
+(def- closed-worker ((parent (pid WorkerDone)) (host str) (port i64) (model-id str)
+                     (max-tokens i64) (req-timeout-s i64)) -> i64 (!io !actors !try)
+  (let ((me (self)))
+    (closed-worker-loop me parent host port model-id max-tokens req-timeout-s)))
+
+(def- closed-worker-loop ((me (pid WorkerJob)) (parent (pid WorkerDone)) (host str) (port i64)
+                          (model-id str) (max-tokens i64) (req-timeout-s i64)) -> i64 (!io !actors !try)
+  (recv-match
+    ((Stop) 0)
+    ((Work prompt)
+     (let ((out (send-one-sse host port model-id prompt max-tokens req-timeout-s -1)))
+       (send parent (make-workerdone me out))
+       (closed-worker-loop me parent host port model-id max-tokens req-timeout-s)))))
+
+;; Spawns `n` closed-loop workers and sends each its initial prompt from `prompts[idx..]`.
+(def- start-closed-workers ((n i64) (idx i64) (prompts (vec str)) (parent (pid WorkerDone))
+                            (host str) (port i64) (model-id str) (max-tokens i64) (req-timeout-s i64)
+                            (pids (list (pid WorkerJob))))
+                           -> (pair i64 (list (pid WorkerJob))) (!io !actors !try)
+  (if (or (fx<= n 0) (fx>= idx (len prompts)))
+    (cons idx pids)
+    (let ((w (spawn closed-worker (list parent host port model-id max-tokens req-timeout-s))))
+      (send w (Work (at prompts idx)))
+      (start-closed-workers (fx- n 1) (fx+ idx 1) prompts parent host port model-id
+                            max-tokens req-timeout-s (cons w pids)))))
+
+;; Sends Stop to all worker actors.
+(def- stop-workers ((ws (list (pid WorkerJob)))) -> bool !actors
+  (if (null ws)
+    t
+    (progn
+      (send (car ws) (Stop))
+      (stop-workers (cdr ws)))))
+
+;; Pure non-blocking closed-loop coordinator loop: dispatches prompts immediately and polls signals.
+;; All /proc RSS/CPU% and nvidia-smi HBM sampling runs concurrently in monitor-loop.
+(def- closed-coord-loop ((prompts (vec str)) (next-idx i64) (in-flight i64)
+                         (outcomes (list core/ReqOutcome)))
+                        -> (list core/ReqOutcome) (!io !actors)
+  (check-signal! "closed-loop workload")
+  (if (fx<= in-flight 0)
+    outcomes
+    (recv-match
+      ((WorkerDone wp (core/ReqOutcome ok err ttft e2e tpot gaps pt ct exact))
+       (let ((out (core/make-reqoutcome ok err ttft e2e tpot gaps pt ct exact)))
+         (if (fx< next-idx (len prompts))
+           (progn
+             (send wp (Work (at prompts next-idx)))
+             (closed-coord-loop prompts (fx+ next-idx 1) in-flight (cons out outcomes)))
+           (closed-coord-loop prompts next-idx (fx- in-flight 1) (cons out outcomes)))))
+      ((:after 50)
+       (closed-coord-loop prompts next-idx in-flight outcomes)))))
+
+;; Runs a closed-loop workload at bounded concurrency `conc` and returns #(WorkloadStats CpuHist).
+(def- run-closed-loop ((host str) (port i64) (model-id str) (prompts (vec str))
+                       (conc i64) (max-tokens i64) (req-timeout-s i64)
+                       (mt MonTools) (hist0 CpuHist))
+                      -> (pair core/WorkloadStats CpuHist) (!io !fs !fs-ro !exec !actors !try)
+  (check-signal! "closed-loop startup")
+  (let* ((total (len prompts))
+         (nworkers (if (fx< conc total) conc total))
+         (prime (sample-proc-tree (montools-root-pid mt) hist0))
+         (hist1 (at prime 2))
+         (me (self))
+         (mon (spawn monitor-loop (list mt hist1 nil nil nil)))
+         (t0 (net/acr-monotonic-ns))
+         (started (start-closed-workers nworkers 0 prompts me host port model-id max-tokens req-timeout-s nil))
+         (next-idx (car started))
+         (workers (cdr started))
+         (work-r (rio/try-result
+                   (lambda () -> (pair (list core/ReqOutcome) f64)
+                     (let* ((outs (closed-coord-loop prompts next-idx next-idx nil))
+                            (wall-s (core/norm-zero (f64/ (f64 (fx- (net/acr-monotonic-ns) t0)) 1000000000.0))))
+                       (cons outs wall-s)))))
+         (_st (stop-workers workers))
+         (msnap (stop-monitor mon hist1)))
+    (match work-r
+      ((res/Err e) (error e))
+      ((res/Ok ow)
+       (let* ((hist2 (at msnap 0))
+              (rss0 (at msnap 1))
+              (cpu0 (at msnap 2))
+              (hbm-list (at msnap 3))
+              (final-s (if (and (null rss0) (fx> (montools-root-pid mt) 0))
+                         (let ((ps (sample-proc-tree (montools-root-pid mt) hist2)))
+                           (vec (list (at ps 0)) (list (at ps 1)) (at ps 2)))
+                         (vec rss0 cpu0 hist2)))
+              (fb-hbm (if (null hbm-list)
+                        (query-nvidia-smi-mb (montools-smi-bin mt) (montools-env-bin mt)
+                                             (montools-setsid-bin mt) (montools-sh-bin mt)
+                                             (montools-kill-bin mt) (montools-my-pid mt))
+                        -1))
+              (stats (core/summarize-closed-loop conc total (car ow) (cdr ow)
+                                                 (at final-s 0) (at final-s 1) hbm-list fb-hbm)))
+         (cons stats (at final-s 2)))))))
+
+;; Waits until monotonic clock reaches at least `intended-ns` (never returning early) or `'cancel` arrives.
+;; Sleeps whole milliseconds while >= 1 ms remains, then polls non-blockingly for the final sub-millisecond
+;; so W4 requests NEVER send before their scheduled arrival instant (TTFT >= actual server response time).
+(def- poisson-wait-until ((intended-ns i64)) -> bool (!io !actors)
+  (let* ((now (net/acr-monotonic-ns))
+         (rem-ns (fx- intended-ns now)))
+    (cond
+      ((fx<= rem-ns 0) nil)
+      ((fx>= rem-ns 1000000)
+       (let* ((sleep-ms (fx/ rem-ns 1000000))
+              (cancelled (recv-match
+                           ('cancel t)
+                           ((:after sleep-ms) nil))))
+         (if cancelled t (poisson-wait-until intended-ns))))
+      (t
+       (let ((cancelled (recv-match
+                          ('cancel t)
+                          ((:after 0) nil))))
+         (if cancelled t (poisson-wait-until intended-ns)))))))
+
+;; Open-loop Poisson single-request actor: waits strictly until intended arrival (or 'cancel), then streams SSE.
+(def- poisson-actor ((parent (pid (pair sym core/ReqOutcome))) (host str) (port i64) (model-id str)
+                     (prompt str) (max-tokens i64) (req-timeout-s i64) (intended-ns i64))
+                    -> i64 (!io !actors !try)
+  (if (poisson-wait-until intended-ns)
+    0
+    (let ((out (send-one-sse host port model-id prompt max-tokens req-timeout-s intended-ns)))
+      (send parent (cons 'req-outcome out))
+      0)))
+
+;; Spawns all open-loop Poisson request actors from validated offsets (never silently clamping/bunching at 24h).
+(def- spawn-poisson-actors ((prompts (vec str)) (offsets f64-vec) (i i64) (n i64) (t0-ns i64)
+                            (parent (pid (pair sym core/ReqOutcome))) (host str) (port i64) (model-id str)
+                            (max-tokens i64) (req-timeout-s i64) (acc (list (pid sym))))
+                           -> (list (pid sym)) (!io !actors !try)
+  (if (fx>= i n)
+    acc
+    (let* ((off-s (f64-vec-ref offsets i))
+           (raw-ns (f64* off-s 1000000000.0)))
+      (if (or (not (core/f64-finite-p raw-ns)) (f64< raw-ns 0.0) (f64> raw-ns 86400000000000.0))
+        (error "ERROR: W4 Poisson arrival offset exceeds 86400s ceiling")
+        (let* ((off-ns (f64->int raw-ns))
+               (intended (fx+ t0-ns off-ns))
+               (p (spawn poisson-actor (list parent host port model-id (at prompts i) max-tokens req-timeout-s intended))))
+          (spawn-poisson-actors prompts offsets (fx+ i 1) n t0-ns parent host port model-id
+                                max-tokens req-timeout-s (cons p acc)))))))
+
+(def- cancel-poisson-actors ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps)
+    t
+    (progn
+      (send (car ps) 'cancel)
+      (cancel-poisson-actors (cdr ps)))))
+
+;; Pure non-blocking open-loop collector matching explicit tagged `(cons 'req-outcome (core/ReqOutcome ...))`.
+;; Polls SIGINT/SIGTERM every 50ms; all monitoring runs concurrently in monitor-loop.
+(def- poisson-collect-loop ((rem i64) (outcomes (list core/ReqOutcome)))
+                           -> (list core/ReqOutcome) (!io !actors)
+  (check-signal! "open-loop workload")
+  (if (fx<= rem 0)
+    outcomes
+    (recv-match
+      ((cons 'req-outcome (core/ReqOutcome ok err ttft e2e tpot gaps pt ct exact))
+       (let ((out (core/make-reqoutcome ok err ttft e2e tpot gaps pt ct exact)))
+         (poisson-collect-loop (fx- rem 1) (cons out outcomes))))
+      ((:after 50)
+       (poisson-collect-loop rem outcomes)))))
+
+;; Runs W4 open-loop Poisson replay using pre-validated offsets and returns #(WorkloadStats CpuHist).
+(def- run-open-loop-poisson ((host str) (port i64) (model-id str) (prompts (vec str))
+                             (offsets f64-vec) (target-qps f64) (max-tokens i64) (req-timeout-s i64)
+                             (mt MonTools) (hist0 CpuHist))
+                            -> (pair core/WorkloadStats CpuHist) (!io !fs !fs-ro !exec !actors !try)
+  (check-signal! "open-loop startup")
+  (let* ((total (len prompts))
+         (w4-err (core/validate-poisson-schedule offsets 86400.0))
+         (_chk-w4 (if (null w4-err) t (error (cat "ERROR: " w4-err))))
+         (prime (sample-proc-tree (montools-root-pid mt) hist0))
+         (hist1 (at prime 2))
+         (me (self))
+         (mon (spawn monitor-loop (list mt hist1 nil nil nil)))
+         (t0 (net/acr-monotonic-ns))
+         (p-actors (spawn-poisson-actors prompts offsets 0 total t0 me host port model-id max-tokens req-timeout-s nil))
+         (work-r (rio/try-result
+                   (lambda () -> (pair (list core/ReqOutcome) f64)
+                     (let* ((outs (poisson-collect-loop total nil))
+                            (wall-s (core/norm-zero (f64/ (f64 (fx- (net/acr-monotonic-ns) t0)) 1000000000.0))))
+                       (cons outs wall-s)))))
+         (_cp (cancel-poisson-actors p-actors))
+         (msnap (stop-monitor mon hist1)))
+    (match work-r
+      ((res/Err e) (error e))
+      ((res/Ok ow)
+       (let* ((hist2 (at msnap 0))
+              (rss0 (at msnap 1))
+              (cpu0 (at msnap 2))
+              (hbm-list (at msnap 3))
+              (final-s (if (and (null rss0) (fx> (montools-root-pid mt) 0))
+                         (let ((ps (sample-proc-tree (montools-root-pid mt) hist2)))
+                           (vec (list (at ps 0)) (list (at ps 1)) (at ps 2)))
+                         (vec rss0 cpu0 hist2)))
+              (fb-hbm (if (null hbm-list)
+                        (query-nvidia-smi-mb (montools-smi-bin mt) (montools-env-bin mt)
+                                             (montools-setsid-bin mt) (montools-sh-bin mt)
+                                             (montools-kill-bin mt) (montools-my-pid mt))
+                        -1))
+              (stats (core/summarize-open-loop target-qps total (car ow) (cdr ow)
+                                               (at final-s 0) (at final-s 1) hbm-list fb-hbm)))
+         (cons stats (at final-s 2)))))))
+
+;; Builds warmup prompts with dedicated warmup-only nonces (never overlaps W1..W4).
+(def- make-warmup-prompts ((i i64) (n i64) (acc StrList)) -> (vec str)
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (make-warmup-prompts (fx+ i 1) n (cons (cat "[WARMUP-" (str i) "] Hello warmup.") acc))))
+
+;; ---- Atomic mode-0644 (420) --out-json publication ----
+;; Single-writer trusted output directory contract:
+;;   POSIX/Linux has no atomic "rename only if target leaf remains a regular non-symlink" syscall
+;;   against a hostile concurrent local directory writer. This protocol therefore assumes a
+;;   single-writer trusted output directory and enforces defense-in-depth on every step:
+;; - Rejects control bytes, invalid RFC 3629 UTF-8, trailing slash, ".", and ".." BEFORE walking/creating parents
+;; - Preflights RLIMIT_FSIZE (> INT64_MAX rejected, fail-closed without /proc unless macOS) BEFORE walking/creating
+;; - Linear fd-openat (576 = O_DIRECTORY|O_NOFOLLOW) parent walk (creates missing non-symlink parents via fd-mkdirat)
+;; - Verifies destination leaf is absent or regular non-symlink via fd-fstatat(..., AT_SYMLINK_NOFOLLOW)
+;; - Creates O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW (78) mode 0644 (420) sibling temp file
+;; - Writes via fd-pwrite (fails immediately on <= 0), verifies readback via fd-pread, calls fd-fsync
+;; - Verifies (dev, ino) via fd-fstat/fd-fstatat across fd-renameat2 with commit-point semantics
+;; - unwind-protect guarantees fd-close and unlinking our temp inode even on fd-pread EIO error
+
+;; True iff name in open directory `dir` still refers to the exact regular inode of open descriptor `fd`.
+(def- same-file-p ((fd i64) (dir i64) (name str)) -> bool !fs-ro
+  (let ((a (fd-fstat fd)) (b (fd-fstatat dir name 1)))
+    (and (vecp a) (vecp b) (regular-p (at b 3))
+         (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
+
+;; Linear component-by-component directory walk with O_DIRECTORY|O_NOFOLLOW (576).
+;; Creates missing parent directories via fd-mkdirat (0755 = 493) and immediately opens with 576.
+(def- walk-or-create-parent ((dir i64) (path str) (i i64)) -> i64 !fs
+  (let ((slash (bytes-find-byte path i 47)))
+    (cond
+      ((or (fx< dir 0) (fx< slash 0)) dir)
+      ((fx= slash i) (walk-or-create-parent dir path (fx+ i 1)))
+      (t
+       (let* ((comp (sub path i slash))
+              (fd0 (fd-openat dir comp 576 0))
+              (fd1 (if (fx= fd0 -2)
+                     (let ((mk (fd-mkdirat dir comp 493)))
+                       (if (or (fx= mk 0) (fx= mk -17))
+                         (fd-openat dir comp 576 0)
+                         mk))
+                     fd0)))
+         (fd-close dir)
+         (walk-or-create-parent fd1 path (fx+ slash 1)))))))
+
+;; Writes all bytes of text to fd starting at offset 0; fails immediately on <= 0 (including retval=0).
+(def- pwrite-all-loop ((fd i64) (text str) (off i64) (n i64)) -> (? str) !fs
+  (if (fx>= off n)
+    nil
+    (let* ((slice (if (fx= off 0) text (sub text off n)))
+           (nw (fd-pwrite fd slice off)))
+      (cond
+        ((fx< nw 0) (errno-str nw))
+        ((fx= nw 0) "incomplete write")
+        (t (pwrite-all-loop fd text (fx+ off nw) n))))))
+
+;; Verifies written bytes via fd-pread (raises or returns cause on EIO / short read / content mismatch).
+(def- pread-verify-all ((fd i64) (text str)) -> (? str) !fs-ro
+  (let* ((n (len text))
+         (got (fd-pread fd (fx+ n 1) 0)))
+    (if (and (stringp got) (fx= (len got) n) (equal got text))
+      nil
+      "readback verification mismatch")))
+
+;; Publishes `text` atomically into open directory `dir` under `leaf`.
+;; Commit-point semantics: once fd-renameat2 returns 0, publication succeeded and tmp is never unlinked.
+(def- publish-in-dir ((dir i64) (leaf str) (text str)) -> (? str) (!fs !fs-ro !try)
+  (let ((old (fd-fstatat dir leaf 1)))
+    (cond
+      ((and (vecp old) (not (regular-p (at old 3)))) "destination is not a regular file")
+      ((not (or (vecp old) (equal old -2))) (errno-str old))
+      (t
+       (let* ((tmp (cat ".bench_harness." (rand-hex 12)))
+              (fd (fd-openat dir tmp 78 420)))
+         (if (fx< fd 0)
+           (errno-str fd)
+           (unwind-protect
+             (let ((res-step (rio/try-result
+                               (lambda () -> (pair bool (? str))
+                                 (let ((w-err (pwrite-all-loop fd text 0 (len text))))
+                                   (if (not (null w-err))
+                                     (cons nil w-err)
+                                     (let ((r-err (pread-verify-all fd text)))
+                                       (if (not (null r-err))
+                                         (cons nil r-err)
+                                         (let ((s-rc (fd-fsync fd)))
+                                           (if (fx< s-rc 0)
+                                             (cons nil (errno-str s-rc))
+                                             (let ((chk (fd-fstatat dir leaf 1)))
+                                               (cond
+                                                 ((and (vecp chk) (not (regular-p (at chk 3))))
+                                                  (cons nil "destination is not a regular file"))
+                                                 ((not (or (vecp chk) (equal chk -2)))
+                                                  (cons nil (errno-str chk)))
+                                                 ((not (same-file-p fd dir tmp))
+                                                  (cons nil "temporary file was replaced"))
+                                                 (t
+                                                  (let ((r-rc (fd-renameat2 dir tmp dir leaf 0)))
+                                                    (if (fx= r-rc 0)
+                                                      (cons t nil)
+                                                      (cons nil (errno-str r-rc)))))))))))))))))
+               (match res-step
+                 ((res/Ok pair-r)
+                  (if (car pair-r)
+                    nil
+                    (progn
+                      (if (same-file-p fd dir tmp) (fd-unlinkat dir tmp 0))
+                      (cdr pair-r))))
+                 ((res/Err e)
+                  (if (same-file-p fd dir tmp) (fd-unlinkat dir tmp 0))
+                  (strip-trail-nl e (len e)))))
+             (fd-close fd))))))))
+
+;; Top-level atomic 0644 JSON publication with strict pre-checks before walking/creating parents.
+(def- publish-json ((path str) (text str)) -> bool (!fs !fs-ro !try)
+  (cond
+    ((not (core/out-path-valid-p path))
+     (error (cat "ERROR: invalid --out-json path (cannot end with '/', '.', or '..'): " path)))
+    ((not (size-admitted-p (len text)))
+     (error (cat "ERROR: file size limit is unknown or too small for " path)))
+    (t
+     (let* ((start-root (if (fx= (byte path 0) 47) "/" "."))
+            (root-fd (fd-open start-root 576 0))
+            (dir (walk-or-create-parent root-fd path 0)))
+       (if (fx< dir 0)
+         (error (cat "ERROR: cannot open/create directory for " path " (" (errno-str dir) ")"))
+         (let ((cause (unwind-protect (publish-in-dir dir (core/path-basename path) text) (fd-close dir))))
+           (or (null cause)
+               (error (cat "ERROR: cannot publish " path " (" cause "): destination must be a new or regular file and ancestor directories must be readable and non-symlinks")))))))))
+
+;; ---- Benchmark Orchestration ----
+
+(def- run-benchmark ((a core/Args)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((my-pid (self-pid))
+         (smi-bin (resolve-bin "nvidia-smi"))
+         (_arm (net/acr-signal-arm))
+         (_chk-sig0 (check-signal! "startup"))
+         (_chk-out (if (not (core/out-path-valid-p (core/args-out-json a)))
+                     (error (cat "ERROR: invalid --out-json path (cannot contain control bytes, invalid UTF-8, or end with '/', '.', or '..'): "
+                                 (core/args-out-json a)))
+                     t))
+         (_chk-fsize (if (not (size-admitted-p (core/min-report-bytes a)))
+                       (error (cat "ERROR: file size limit is unknown or too small for "
+                                   (core/args-out-json a)))
+                       t))
+         (sbins (require-sys-bins))
+         (env-bin (at sbins 0))
+         (setsid-bin (at sbins 1))
+         (sh-bin (at sbins 2))
+         (kill-bin (at sbins 3))
+         (binary-sha (sha256-binary-path (core/args-binary-path a)))
+         (workloads (load-workloads a env-bin setsid-bin sh-bin kill-bin my-pid))
+         (_chk-sig1 (check-signal! "workload loading"))
+         (w4-offsets (core/poisson-offsets (len (core/workloads-w4 workloads)) (core/args-poisson-qps a) 42))
+         (_chk-w4 (let ((w4-err (core/validate-poisson-schedule w4-offsets 86400.0)))
+                    (if (null w4-err) t (error (cat "ERROR: " w4-err)))))
+         (prompts-sha (core/workloads-sha256 workloads))
+         (t-spawn-ns (net/acr-monotonic-ns))
+         (srv (launch-server a env-bin setsid-bin sh-bin my-pid)))
+    (unwind-protect
+      (let* ((host (core/args-host a))
+             (port (core/args-port a))
+             (max-tok (core/args-max-tokens a))
+             (req-tmo (core/args-req-timeout a))
+             (ready-deadline (fx+ t-spawn-ns (fx* (core/args-ready-timeout a) 1000000000)))
+             (rdy (wait-for-ready-loop host port t-spawn-ns ready-deadline srv my-pid))
+             (ready-ms (car rdy))
+             (model-id (cdr rdy))
+             (ready-kind (if (launchedsrv-active srv) "cold_ready_ms" "probe_ready_ms"))
+             (srv-pid (if (launchedsrv-active srv) (launchedsrv-pid srv) (core/args-server-pid a)))
+             (mt (make-montools srv-pid smi-bin env-bin setsid-bin sh-bin kill-bin my-pid)))
+        (check-signal! "readiness")
+        (if (not (emit-out (cat "[" (core/args-engine a) "] " ready-kind "="
+                                (f64->str (core/round-decimals ready-ms 1)) " ms | model_id=" model-id "\n")))
+          (error "stdout write failed"))
+        ;; Warmup with dedicated warmup-only nonces
+        (let ((w-cnt (core/args-warmup-reqs a)))
+          (if (fx> w-cnt 0)
+            (let ((w-tok (if (fx< max-tok 16) max-tok 16)))
+              (run-closed-loop host port model-id (make-warmup-prompts 0 w-cnt nil)
+                               w-cnt w-tok req-tmo mt (map)))))
+        (check-signal! "between warmup and W1")
+        ;; W1: Single-stream latency (c=1)
+        (let* ((r1 (run-closed-loop host port model-id (core/workloads-w1 workloads) 1 max-tok req-tmo mt (map)))
+               (w1 (car r1)) (h1 (cdr r1)))
+          (if (not (emit-out (cat (core/format-workload-line "W1 c=1" w1) "\n")))
+            (error "stdout write failed"))
+          (check-signal! "between W1 and W2_c16")
+          ;; W2_c16, W2_c64, W2_c128
+          (let* ((r2a (run-closed-loop host port model-id (core/workloads-w2-c16 workloads) 16 max-tok req-tmo mt h1))
+                 (w2-16 (car r2a)) (h2a (cdr r2a)))
+            (if (not (emit-out (cat (core/format-workload-line "W2_c16" w2-16) "\n")))
+              (error "stdout write failed"))
+            (check-signal! "between W2_c16 and W2_c64")
+            (let* ((r2b (run-closed-loop host port model-id (core/workloads-w2-c64 workloads) 64 max-tok req-tmo mt h2a))
+                   (w2-64 (car r2b)) (h2b (cdr r2b)))
+              (if (not (emit-out (cat (core/format-workload-line "W2_c64" w2-64) "\n")))
+                (error "stdout write failed"))
+              (check-signal! "between W2_c64 and W2_c128")
+              (let* ((r2c (run-closed-loop host port model-id (core/workloads-w2-c128 workloads) 128 max-tok req-tmo mt h2b))
+                     (w2-128 (car r2c)) (h2c (cdr r2c)))
+                (if (not (emit-out (cat (core/format-workload-line "W2_c128" w2-128) "\n")))
+                  (error "stdout write failed"))
+                (check-signal! "between W2_c128 and W3")
+                ;; W3: Shared 2K prefix cache stress (c=64)
+                (let* ((r3 (run-closed-loop host port model-id (core/workloads-w3 workloads) 64 max-tok req-tmo mt h2c))
+                       (w3 (car r3)) (h3 (cdr r3)))
+                  (if (not (emit-out (cat (core/format-workload-line "W3 c=64" w3) "\n")))
+                    (error "stdout write failed"))
+                  (check-signal! "between W3 and W4")
+                  ;; W4: Open-loop Poisson arrival
+                  (let* ((pqps (core/args-poisson-qps a))
+                         (r4 (run-open-loop-poisson host port model-id (core/workloads-w4 workloads) w4-offsets pqps max-tok req-tmo mt h3))
+                         (w4 (car r4))
+                         (w4-key (cat "W4_poisson_" (f64->str pqps) "qps"))
+                         (w4-lbl (cat "W4 @" (f64->str pqps) "qps")))
+                    (if (not (emit-out (cat (core/format-workload-line w4-lbl w4) "\n")))
+                      (error "stdout write failed"))
+                    (check-signal! "before JSON publication")
+                    (let* ((largv (if (equal (core/args-launch-bin a) "")
+                                    nil
+                                    (cons (core/args-launch-bin a) (core/args-launch-args a))))
+                           (json-text (core/format-result-json
+                                        (core/args-engine a) (core/args-model-dir a)
+                                        binary-sha prompts-sha largv ready-kind ready-ms
+                                        w1 w2-16 w2-64 w2-128 w3 w4 w4-key)))
+                      (publish-json (core/args-out-json a) json-text)))))))))
+      (stop-server srv kill-bin my-pid))))
+
+;; ---- CLI Entrypoint ----
+
+;; Exit status: 0 success, 1 benchmark/runtime/I/O error, 2 CLI syntax error.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (match (core/parse-args (cdr (sys-argv)))
+    ((core/Help)
+     (if (emit-out (cat (core/help-text) "\n")) 0 1))
+    ((core/Bad msg)
+     (emit-err (cat (core/usage-text) "\nbench_harness.aln: error: " msg))
+     2)
+    ((core/Run a)
+     (match (rio/try-result (lambda () -> bool (run-benchmark a)))
+       ((res/Ok _ok) 0)
+       ((res/Err e)
+        (let ((clean (strip-trail-nl e (len e))))
+          (if (not (equal clean "stdout write failed"))
+            (emit-err clean)))
+        1)))))

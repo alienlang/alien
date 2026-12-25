@@ -1,0 +1,1469 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve
+;;; tests/ml/serve/bench_harness_test.aln -- Hermetic end-to-end & fault-probe suite for bench_harness.aln
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve \
+;;;     tests/ml/serve/bench_harness_test.aln
+
+(import bench_harness_core :as core)
+(import bench_harness_core_checks :as checks)
+(import crypto :as crypto)
+(import result :as res)
+(import result_io :as rio)
+(import sjson :as j)
+(import sh :as sh)
+
+(type StrList (list str))
+(type ExecRes (tuple i64 str str))
+
+;; Raises with clear diagnostic label on first failed assertion.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "bench_harness_test: " label))))
+
+;; Runs a setup command and fails the suite if exit status != 0.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") ": rc=" (str (at r 0)) " err=" (at r 2)))))
+
+;; Reads environment variable from /proc/self/environ without spawning a shell.
+(def- env-get ((key str)) -> (? str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file "/proc/self/environ")))
+    ((res/Ok raw) (core/parse-environ-get raw key))
+    ((res/Err _e) nil)))
+
+;; Safe cwd lookup (returns nil instead of crashing if cwd is unsearchable).
+(def- safe-cwd () -> (? str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (sys-getcwd)))
+    ((res/Ok p) p)
+    ((res/Err _e) nil)))
+
+;; FD-relative private mode-0700 temp directory creator with (dev, ino) verification.
+;; Avoids lib/sh.aln's with-temp-dir and never fails on unsearchable cwd parents.
+(def- with-private-tmp ((prefix str) (body (fn (str) i64 (!io !fs !fs-ro !exec !try)))) -> i64
+  (!io !fs !fs-ro !exec !try)
+  (let* ((base (or (env-get "TMPDIR") "/dev/shm"))
+         (base-fd (fd-open base 576 0)))
+    (require (fx>= base-fd 0) (cat "cannot open temp base dir: " base))
+    (let* ((name (cat "." prefix "." (crypto/hex-encode (sys-random-bytes 8))))
+           (mk-rc (fd-mkdirat base-fd name 448)))
+      (require (fx= mk-rc 0) (cat "fd-mkdirat 0700 failed: " (str mk-rc)))
+      (let* ((dfd (fd-openat base-fd name 576 0))
+             (st-fd (if (fx>= dfd 0) (fd-fstat dfd) nil))
+             (st-at (fd-fstatat base-fd name 1))
+             (full (if (fx= (byte base (fx- (len base) 1)) 47) (cat base name) (cat base "/" name))))
+        (if (fx>= dfd 0) (fd-close dfd))
+        (fd-close base-fd)
+        (require (and (vecp st-fd) (vecp st-at)
+                      (equal (at st-fd 0) (at st-at 0))
+                      (equal (at st-fd 1) (at st-at 1))
+                      (fx= (fxand (at st-fd 3) 4095) 448))
+                 "private temp dir (dev, ino) and mode 0700 verification")
+        (unwind-protect
+          (body full)
+          (sh/exec-cmd (list "rm" "-rf" "--" full) ""))))))
+
+;; Invokes command with bounded timeout and scrubbed locale/script env.
+(def- invoke ((cwd str) (argv StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd nil
+    (append (list "timeout" "-k" "2" "60" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=en_DK.utf8") argv) ""))
+
+;; Invokes command with an explicit PATH override.
+(def- invoke-path ((cwd str) (path-val str) (argv StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd nil
+    (append (list "timeout" "-k" "2" "60" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=en_DK.utf8"
+                  (cat "PATH=" path-val))
+            argv) ""))
+
+;; Compiles a pure or effectful .aln target with strict-types.
+(def- compile-aln ((flags StrList) (src str) (out-flag str) (out-path str)) -> bool !exec
+  (let ((r (sh/exec-cmd
+             (append (list "timeout" "-k" "2" "120" "build/alien" "--strict-types")
+                     (append flags (list "--file" src out-flag out-path)))
+             "")))
+    (require (fx= (at r 0) 0) (cat "compile failed for " src ": " (at r 1) (at r 2)))))
+
+;; Polls until port-file contains a valid port number, returning port or raising.
+(def- wait-port-file ((path str) (tries i64)) -> i64 (!fs-ro !exec !try)
+  (match (rio/try-result (lambda () -> str (read-file path)))
+    ((res/Ok txt)
+      (let ((p (core/parse-strict-i64 (sh/basename (if (and (fx> (len txt) 0) (fx= (byte txt (fx- (len txt) 1)) 10))
+                                                     (sub txt 0 (fx- (len txt) 1))
+                                                     txt))
+                                      1 65535)))
+        (cond
+          ((not (null p)) p)
+          ((fx<= tries 0)
+           (progn (require nil (cat "port file not ready: " path)) 0))
+          (t
+           (progn (sh/exec-cmd (list "sleep" "0.05") "") (wait-port-file path (fx- tries 1)))))))
+    ((res/Err _e)
+     (if (fx<= tries 0)
+       (progn (require nil (cat "port file missing: " path)) 0)
+       (progn (sh/exec-cmd (list "sleep" "0.05") "") (wait-port-file path (fx- tries 1)))))))
+
+;; Starts the compiled mock OpenAI server in background with optional mode, returning #(pid port).
+(def- start-mock-server-mode ((srv-bin str) (dir str) (tag str) (mode str)) -> (pair i64 i64) (!fs-ro !exec !try)
+  (let* ((pf (cat dir "/port_" tag))
+         (pidf (cat dir "/pid_" tag))
+         (r (sh/exec-cmd (list "sh" "-c"
+                               "set -eu; \"$1\" \"$2\" 0 0 \"$4\" </dev/null >/dev/null 2>&1 & printf '%s\n' \"$!\" > \"$3\""
+                               "sh" srv-bin pf pidf mode)
+                         "")))
+    (require (fx= (at r 0) 0) (cat "failed to launch mock server: " (at r 2)))
+    (let* ((ptxt (read-file pidf))
+           (pid (or (core/parse-strict-i64
+                      (if (and (fx> (len ptxt) 0) (fx= (byte ptxt (fx- (len ptxt) 1)) 10))
+                        (sub ptxt 0 (fx- (len ptxt) 1))
+                        ptxt)
+                      1 4194304)
+                    0))
+           (port (wait-port-file pf 100)))
+      (require (and (fx> pid 0) (fx> port 0)) "mock server pid/port")
+      (cons pid port))))
+
+(def- start-mock-server ((srv-bin str) (dir str) (tag str)) -> (pair i64 i64) (!fs-ro !exec !try)
+  (start-mock-server-mode srv-bin dir tag "normal"))
+
+;; Picks an unused ephemeral port by briefly binding and releasing the mock server.
+(def- pick-free-port ((srv-bin str) (dir str) (tag str)) -> i64 (!fs-ro !exec !try)
+  (let* ((probe (start-mock-server srv-bin dir tag))
+         (port (cdr probe)))
+    (stop-mock-server (car probe))
+    (sh/exec-cmd (list "sleep" "0.05") "")
+    port))
+
+;; Checks that a PID recorded in `pidfile` is no longer alive (allows <=200ms for kernel SIGKILL task teardown).
+(def- assert-pidfile-dead ((pidfile str) (lbl str)) -> bool (!fs-ro !exec !try)
+  (let* ((txt (read-file pidfile))
+         (clean (if (and (fx> (len txt) 0) (fx= (byte txt (fx- (len txt) 1)) 10))
+                  (sub txt 0 (fx- (len txt) 1))
+                  txt))
+         (pid (or (core/parse-strict-i64 clean 1 4194304) 0)))
+    (require (fx> pid 0) (cat lbl " recorded valid pid, got: " clean))
+    (let ((chk (sh/exec-cmd
+                 (list "sh" "-c"
+                       "i=0; while [ $i -lt 20 ]; do kill -0 \"$1\" 2>/dev/null || exit 0; sleep 0.01; i=$((i+1)); done; exit 1"
+                       "sh" (str pid))
+                 "")))
+      (require (fx= (at chk 0) 0) (cat lbl " process leaked alive: pid=" (str pid))))))
+
+;; Terminates a background mock server cleanly.
+(def- stop-mock-server ((pid i64)) -> bool !exec
+  (sh/exec-cmd (list "sh" "-c" "kill -s TERM -- \"$1\" 2>/dev/null || true; sleep 0.05; kill -s KILL -- \"$1\" 2>/dev/null || true" "sh" (str pid)) "")
+  t)
+
+;; Preflights strace syscall injection (AGENTS.md:22). Prints [SKIP] only if missing/denied.
+(def- preflight-strace () -> bool (!io !exec)
+  (let ((r (sh/exec-cmd
+             (list "timeout" "-k" "2" "15" "strace" "-f" "--quiet=all" "-o" "/dev/null"
+                   "-e" "inject=pwrite64:retval=0" "/bin/true")
+             "")))
+    (if (fx= (at r 0) 0)
+      t
+      (progn
+        (print "[SKIP] atomic-out strace probes: strace not found or ptrace denied")
+        nil))))
+
+;; Preflights unshare -rm bind-mount /proc (AGENTS.md:22). Prints [SKIP] only if missing/denied.
+(def- preflight-unshare-rm ((dir str) (fproc str)) -> bool (!io !exec)
+  (let ((r (invoke dir (list "unshare" "-rm" "sh" "-c" "mount --bind \"$1\" /proc && test -d /proc/self" "sh" fproc))))
+    (if (fx= (at r 0) 0)
+      t
+      (progn
+        (print "[SKIP] bind-mounted /proc probes: unshare -rm not found or denied")
+        nil))))
+
+;; True iff no temp files matching ".bench_harness.*" exist in dir.
+(def- no-tmp-files-loop ((names StrList)) -> bool
+  (or (null names)
+      (and (not (string-eq-at (car names) 0 ".bench_harness."))
+           (no-tmp-files-loop (cdr names)))))
+
+(def- no-tmp-leaks-p ((dir str)) -> bool !fs-ro
+  (let ((names (sys-readdir-result dir)))
+    (and (not (fixnump names)) (no-tmp-files-loop names))))
+
+;; ---- Test Sections ----
+
+;; 1. CLI syntax & help checks (exit 2 on errors, exit 0 on help).
+(def- expect-cli-bad ((exe str) (dir str) (args StrList) (lbl str)) -> bool !exec
+  (let ((r (invoke dir (cons exe args))))
+    (require (and (fx= (at r 0) 2) (equal (at r 1) "")
+                  (fx>= (string-find (at r 2) "bench_harness.aln: error:" 0) 0))
+             (cat "CLI bad " lbl ": " (format-sexp r)))))
+
+(def- check-cli-e2e ((exe str) (dir str)) -> bool !exec
+  (let ((h1 (invoke dir (list exe "--help")))
+        (h2 (invoke dir (list exe "-h"))))
+    (require (and (fx= (at h1 0) 0) (equal (at h1 2) "") (fx>= (string-find (at h1 1) "--prompts-json" 0) 0)) "--help")
+    (require (and (fx= (at h2 0) 0) (equal (at h2 2) "") (equal (at h1 1) (at h2 1))) "-h matches --help")
+    (expect-cli-bad exe dir nil "no args")
+    (expect-cli-bad exe dir (list "--bogus") "unknown flag")
+    (expect-cli-bad exe dir (list "--help" "--bogus") "--help --bogus")
+    (expect-cli-bad exe dir (list "-h" "--help") "duplicate help")
+    (expect-cli-bad exe dir (list "--port" "0" "--help") "bad port with --help")
+    (expect-cli-bad exe dir (list "--server-pid" "42" "--launch-bin" "/bin/true" "--help") "pid+launch-bin with --help")
+    (expect-cli-bad exe dir (list "--launch-arg=--port" "--help") "launch-arg without launch-bin with --help")
+    (expect-cli-bad exe dir (list "--server-log" "srv.log" "--help") "server-log without launch-bin with --help")
+    (expect-cli-bad exe dir (list "--out-json" "a\nb.json" "--help") "LF in --out-json with --help")
+    (expect-cli-bad exe dir (list "--out-json" "a\rb.json" "--help") "CR in --out-json with --help")
+    (expect-cli-bad exe dir (list "--out-json" (cat "a" (bytes-byte 1) "b.json") "--help") "CTL in --out-json with --help")
+    (expect-cli-bad exe dir (list "--out-json" (cat "a" (bytes-byte 128) "b.json") "--help") "bad UTF-8 in --out-json with --help")
+    (expect-cli-bad exe dir (list "--out-json" "bad/" "--help") "trailing slash --out-json with --help")
+    (expect-cli-bad exe dir (list "--engine" "bad\neng" "--help") "LF in --engine with --help")
+    (expect-cli-bad exe dir (list "--engine" "bad\reng" "--help") "CR in --engine with --help")
+    (expect-cli-bad exe dir (list "--engine" (cat "bad" (bytes-byte 1)) "--help") "CTL in --engine with --help")
+    (expect-cli-bad exe dir (list "--engine" (cat "bad" (bytes-byte 128)) "--help") "bad UTF-8 in --engine with --help")
+    (expect-cli-bad exe dir (list "--engine" "-dash" "--prompts-json" "p" "--port" "8000" "--out-json" "o") "dash-leading value")
+    (expect-cli-bad exe dir (list "--engine" "E" "--prompts-json" "p" "--port" "18446744073709551617" "--out-json" "o") "port overflow")
+    (expect-cli-bad exe dir (list "--engine" "E" "--prompts-json" "p" "--port" "8000" "--out" "a" "--out-json" "b") "dup --out/--out-json")
+    (expect-cli-bad exe dir (list "--engine" "E" "--prompts-json" "p" "--port" "8000" "--poisson-qps" "NaN" "--out-json" "o") "NaN qps")
+    (expect-cli-bad exe dir (list "--engine" "E" "--prompts-json" "p" "--port" "8000" "--poisson-qps" "1e-7" "--out-json" "o") "qps < 1e-6")
+    t))
+
+;; 1b. Timed 100,000-element sorted ascending & descending select-percentile check (< 3,000 ms, kills (car xs) pivot).
+(def- build-100k-f64-loop ((i i64) (n i64) (rev bool) (acc (list f64))) -> f64-vec
+  (if (fx>= i n)
+    (f64-vec-from-list acc)
+    (let ((v (f64 (if rev i (fx- (fx- n 1) i)))))
+      (build-100k-f64-loop (fx+ i 1) n rev (cons v acc)))))
+
+(def- check-timed-100k-selection () -> bool !io
+  (let* ((n 100000)
+         (asc (build-100k-f64-loop 0 n nil nil))
+         (desc (build-100k-f64-loop 0 n t nil))
+         (t0 (sys-time-ns))
+         (p50a (core/select-percentile asc 50.0))
+         (p95a (core/select-percentile asc 95.0))
+         (p99a (core/select-percentile asc 99.0))
+         (p50d (core/select-percentile desc 50.0))
+         (p99d (core/select-percentile desc 99.0))
+         (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (require (f64< (let ((d (f64- p50a 49999.5))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-9) "100k asc p50")
+    (require (f64< (let ((d (f64- p95a 94999.05))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-6) "100k asc p95")
+    (require (f64< (let ((d (f64- p99a 98999.01))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-6) "100k asc p99")
+    (require (and (f64= p50a p50d) (f64= p99a p99d)) "100k desc matches asc")
+    (require (fx< elapsed-ms 3000)
+             (cat "100k sorted select-percentile exceeded 3000ms budget: " (str elapsed-ms) "ms"))))
+
+;; 1c. Timed O(N) linear-scaling SSE header accumulation: 40 KiB header fed 1 byte at a time < 200 ms!
+(def- rep-unit-loop ((sb !strbuf) (unit str) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-unit-loop (strbuf-push-str! sb unit) unit (fx- n 1))))
+
+(def- feed-1byte-loop ((st core/SseState) (s str) (i i64) (n i64)) -> core/SseState
+  (if (fx>= i n)
+    st
+    (feed-1byte-loop (core/sse-feed st (sub s i (fx+ i 1)) 1000000) s (fx+ i 1) n)))
+
+(def- check-timed-sse-header-1byte () -> bool !io
+  (let* ((body (cat "data: {\"choices\":[{\"text\":\"A\"}]}\n\n"
+                    "data: {\"choices\":[{\"text\":\"B\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2}}\n\n"
+                    "data: [DONE]\n\n"))
+         (pfx (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len body)) "\r\nX-Pad: "))
+         (pad-len (fx- 40960 (fx+ (len pfx) 4)))
+         (hdr40k (cat pfx (rep-unit-loop (strbuf-new pad-len) "a" pad-len) "\r\n\r\n"))
+         (t0 (sys-time-ns))
+         (st1 (feed-1byte-loop (core/sse-init 0 0 2) hdr40k 0 (len hdr40k)))
+         (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (out (core/sse-finish (core/sse-feed st1 body 2000000) 3000000)))
+    (require (and (fx= (len hdr40k) 40960) (core/reqoutcome-ok out) (fx= (core/reqoutcome-comp-tokens out) 2))
+             "40 KiB 1-byte-at-a-time SSE header parse")
+    (require (fx< elapsed-ms 200)
+             (cat "40 KiB 1-byte-at-a-time SSE header exceeded 200ms O(N) budget: " (str elapsed-ms) "ms"))))
+
+;; 2. Live concurrent benchmark against mock OpenAI server (W1..W4, SHA-256, /proc RSS, mock nvidia-smi kill, multi-token out_tok_s).
+(def- check-live-benchmark ((exe str) (srv-bin str) (dir str) (prompts-path str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((mockbin (cat dir "/mockbin"))
+         (smi-ok (cat mockbin "/nvidia-smi"))
+         (smi-self-pidf (cat dir "/smi_live_self.pid"))
+         (smi-bg-pidf (cat dir "/smi_live_bg.pid"))
+         (bin-sample (cat dir "/fake_server.bin"))
+         (out-ok (cat dir "/live_out.json"))
+         (srv (start-mock-server srv-bin dir "live")))
+    (unwind-protect
+      (progn
+        (tool! (list "mkdir" "-p" mockbin))
+        (write-file bin-sample "AlienServe-binary-payload-v9e\n")
+        ;; Mock nvidia-smi that spawns a 30s sleeper AND lingers after printing line 1 (kills nvidia-smi kill mutant!).
+        (write-file smi-ok
+          (cat "#!/bin/sh\nexec 2>/dev/null\n"
+               "printf '%s\\n' \"$$\" > \"" smi-self-pidf "\"\n"
+               "sleep 30 &\n"
+               "printf '%s\\n' \"$!\" > \"" smi-bg-pidf "\"\n"
+               "printf '24576\\n'\n"
+               "sleep 30\n"))
+        (tool! (list "chmod" "755" smi-ok))
+        (let* ((want-sha (sub (at (sh/exec-cmd (list "sha256sum" "--" bin-sample) "") 1) 0 64))
+               (old-path (or (env-get "PATH") "/usr/bin:/bin"))
+               (r (invoke-path dir (cat mockbin ":" old-path)
+                    (list "sh" "-c" "umask 0; exec \"$@\"" "sh" exe
+                          "--engine" "AlienServe"
+                          "--prompts-json" prompts-path
+                          "--port" (str (cdr srv))
+                          "--server-pid" (str (car srv))
+                          "--binary-path" bin-sample
+                          "--max-tokens" "16"
+                          "--warmup-reqs" "2"
+                          "--poisson-qps" "200.0"
+                          "--out-json" out-ok))))
+          (require (fx= (at r 0) 0) (cat "live bench failed: rc=" (str (at r 0)) " err=" (at r 2)))
+          (require (equal (at r 2) "") (cat "live bench unexpected stderr: " (at r 2)))
+          (require (fx>= (string-find (at r 1) "model_id=mock-llama-8b" 0) 0) "stdout model_id")
+          (assert-pidfile-dead smi-self-pidf "normal nvidia-smi process on exit")
+          (assert-pidfile-dead smi-bg-pidf "normal nvidia-smi background child on exit")
+          (let* ((st (sys-lstat out-ok))
+                 (txt (read-file out-ok))
+                 (dec (j/decode txt)))
+            ;; Even under umask 0, mode MUST be 0644 (420)!
+            (require (and (not (null st)) (fx= (fxand (nth 2 st) 4095) 420)) "umask 0 -> mode 0644")
+            (require (fx< (string-find txt "-0.0" 0) 0) "live JSON has zero -0.0")
+            (require (eq (car dec) 'ok) "live JSON parses")
+            (let* ((root (cdr dec))
+                   (wl (j/jget-map root "workloads" (map)))
+                   (w1 (j/jget-map wl "W1_c1" (map)))
+                   (w2-16 (j/jget-map wl "W2_c16" (map)))
+                   (w2-64 (j/jget-map wl "W2_c64" (map)))
+                   (w2-128 (j/jget-map wl "W2_c128" (map)))
+                   (w3 (j/jget-map wl "W3_prefix_c64" (map)))
+                   (w4 (j/jget-map wl "W4_poisson_200.0qps" (map))))
+              (require (equal (j/jget-str root "binary_sha256" "") want-sha) "binary_sha256 exact match")
+              (require (fx= (len (j/jget-str root "prompts_sha256" "")) 64) "prompts_sha256 64 hex")
+              (require (fx= (j/jget-int w1 "ok_reqs" -1) 2) "W1 2/2 ok")
+              (require (fx= (j/jget-int w1 "exact_max_tok_reqs" -1) 2) "W1 exact max_tokens")
+              (require (f64= (j/jget-f64 w1 "avg_prompt_tokens" 0.0) 32.0) "W1 avg_prompt_tokens == 32.0")
+              ;; Multi-token out_tok_s (16 tok/req) must be ~16x QPS (kills 1-token-per-req mutant!)
+              (require (f64> (j/jget-f64 w1 "out_tok_s" 0.0) (f64* (j/jget-f64 w1 "qps" 0.0) 10.0))
+                       "W1 out_tok_s reflects 16 tokens/req (> 10x qps)")
+              (require (f64> (j/jget-f64 w2-16 "out_tok_s" 0.0) (f64* (j/jget-f64 w2-16 "qps" 0.0) 10.0))
+                       "W2_c16 out_tok_s reflects 16 tokens/req (> 10x qps)")
+              (require (f64> (j/jget-f64 w1 "rss_mb" 0.0) 0.0) "W1 /proc RSS > 0")
+              (require (fx= (j/jget-int w1 "hbm_mb" -1) 24576) "W1 mock nvidia-smi HBM (with lingering sleeper)")
+              (require (fx= (j/jget-int w2-16 "ok_reqs" -1) 4) "W2_c16 4/4 ok")
+              (require (fx= (j/jget-int w2-64 "ok_reqs" -1) 4) "W2_c64 4/4 ok")
+              (require (fx= (j/jget-int w2-128 "ok_reqs" -1) 4) "W2_c128 4/4 ok")
+              (require (fx= (j/jget-int w3 "ok_reqs" -1) 3) "W3 3/3 ok")
+              (require (fx= (j/jget-int w4 "ok_reqs" -1) 4) "W4 4/4 ok")
+              (require (f64= (j/jget-f64 w4 "goodput_pct" 0.0) 100.0) "W4 100% goodput")))))
+      (stop-mock-server (car srv)))))
+
+;; 3. Cold-start --launch-bin + --server-log + cleanup + early exit + non-executable X_OK rejection.
+(def- check-launch-lifecycle ((exe str) (srv-bin str) (dir str) (prompts-path str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((pf (cat dir "/launch_port"))
+         (lout (cat dir "/cold_out.json"))
+         (slog (cat dir "/cold_server.log"))
+         (nonexec (cat dir "/not_exec.sh"))
+         ;; Pick a free ephemeral port by briefly starting & stopping mock server once.
+         (probe (start-mock-server srv-bin dir "probe"))
+         (port (cdr probe)))
+    (stop-mock-server (car probe))
+    (sh/exec-cmd (list "sleep" "0.05") "")
+    ;; Launch real mock server via --launch-bin (ZERO sh -c) with 100ms startup delay!
+    (let ((r (invoke dir (list exe
+                               "--engine" "AlienServe-Cold"
+                               "--prompts-json" prompts-path
+                               "--port" (str port)
+                               "--launch-bin" srv-bin
+                               "--launch-arg" pf
+                               "--launch-arg" "100"
+                               "--launch-arg" (str port)
+                               "--server-log" slog
+                               "--max-tokens" "8"
+                               "--warmup-reqs" "1"
+                               "--poisson-qps" "200.0"
+                               "--out-json" lout))))
+      (require (fx= (at r 0) 0) (cat "cold launch failed: rc=" (str (at r 0)) " err=" (at r 2)))
+      (let* ((txt (read-file lout))
+             (dec (j/decode txt))
+             (ltxt (read-file slog)))
+        (require (and (eq (car dec) 'ok) (has (cdr dec) "cold_ready_ms")
+                      (not (f64< (j/jget-f64 (cdr dec) "cold_ready_ms" 0.0) 50.0))
+                      (f64= (j/jget-f64 (cdr dec) "cold_ready_ms" 0.0) (j/jget-f64 (cdr dec) "ready_ms" -1.0)))
+                 "cold_ready_ms recorded & equals ready_ms")
+        (require (fx>= (string-find ltxt (cat "MOCK_READY " (str port)) 0) 0) "--server-log captured stdout")
+        (require (fx>= (string-find ltxt (cat "MOCK_STDERR_READY " (str port)) 0) 0) "--server-log merged stderr"))
+      ;; Verify launched server was cleanly terminated (port no longer bound by it).
+      (let ((dead-chk (sh/exec-cmd (list "bash" "-c"
+                                         "exec 3<>/dev/tcp/127.0.0.1/$1 2>/dev/null && exit 1 || exit 0"
+                                         "bash" (str port)) "")))
+        (require (fx= (at dead-chk 0) 0) "launched server cleaned up after exit")))
+    ;; Early exit server (/bin/false) must fail promptly with exit 1.
+    (let ((r-early (invoke dir (list exe
+                                     "--engine" "Early"
+                                     "--prompts-json" prompts-path
+                                     "--port" (str port)
+                                     "--launch-bin" "/bin/false"
+                                     "--ready-timeout" "5"
+                                     "--out-json" (cat dir "/early_out.json")))))
+      (require (and (fx= (at r-early 0) 1)
+                    (fx>= (string-find (at r-early 2) "exited early" 0) 0))
+               (cat "early server exit detected: " (format-sexp r-early))))
+    ;; Non-executable --launch-bin (mode 0644) must fail closed via X_OK check.
+    (write-file nonexec "#!/bin/sh\nexit 0\n")
+    (tool! (list "chmod" "644" nonexec))
+    (let ((r-nox (invoke dir (list exe
+                                   "--engine" "NoExec"
+                                   "--prompts-json" prompts-path
+                                   "--port" (str port)
+                                   "--launch-bin" nonexec
+                                   "--out-json" (cat dir "/nox_out.json")))))
+      (require (and (fx= (at r-nox 0) 1)
+                    (fx>= (string-find (at r-nox 2) "not an executable regular file" 0) 0))
+               (cat "non-executable --launch-bin rejected: " (format-sexp r-nox))))
+    ;; W4 Poisson schedule > 24h ceiling must fail cleanly BEFORE launching server (never silently clamped!).
+    (let ((launch-mark (cat dir "/w4_should_not_launch"))
+          (mark-wrap (cat dir "/w4_mark_wrap.sh")))
+      (write-file mark-wrap (cat "#!/bin/sh\nprintf 'ran\\n' > \"" launch-mark "\"\nexec /bin/false\n"))
+      (tool! (list "chmod" "755" mark-wrap))
+      (let ((r-hor (invoke dir (list exe "--engine" "W4Horizon" "--prompts-json" prompts-path
+                                     "--port" (str port) "--launch-bin" mark-wrap
+                                     "--poisson-qps" "1e-6" "--out-json" (cat dir "/w4_hor_out.json")))))
+        (require (and (fx= (at r-hor 0) 1)
+                      (fx>= (string-find (at r-hor 2) "86400" 0) 0)
+                      (null (sys-lstat launch-mark)))
+                 (cat "W4 >24h schedule must reject before launch: " (format-sexp r-hor)))))
+    ;; /v1/models readiness probe timeout is 1.5s (1150ms server delay succeeds, would fail at 1.0s!).
+    (let ((srv-slow (start-mock-server-mode srv-bin dir "slowm" "slow-models")))
+      (unwind-protect
+        (let ((r-sm (invoke dir (list exe "--engine" "SlowModels" "--prompts-json" prompts-path
+                                      "--port" (str (cdr srv-slow)) "--max-tokens" "4" "--warmup-reqs" "0"
+                                      "--ready-timeout" "5" "--poisson-qps" "200.0"
+                                      "--out-json" (cat dir "/slowm_out.json")))))
+          (require (fx= (at r-sm 0) 0) (cat "1150ms /v1/models probe must succeed under 1.5s timeout: " (format-sexp r-sm))))
+        (stop-mock-server (car srv-slow))))))
+
+;; 4. Live strict SSE fault verification ([NO-DONE], [NO-USAGE], [BAD-JSON], [HDR-65536], [HDR-65537]).
+(def- check-live-sse-faults ((exe str) (srv-bin str) (dir str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((pf (cat dir "/fault_prompts.json"))
+         (outf (cat dir "/fault_out.json"))
+         (srv (start-mock-server srv-bin dir "faults")))
+    (unwind-protect
+      (progn
+        (write-file pf
+          (cat "{\"W1\":[\"[NO-DONE] req\"],"
+               "\"W2_c16\":[\"[NO-USAGE] req\"],"
+               "\"W2_c64\":[\"[BAD-JSON] req\",\"[DUP-TE] req\",\"[BAD-CHUNK-EXT] req\"],"
+               "\"W2_c128\":[\"[HDR-65536] req\",\"[LONG-SSE] req\"],"
+               "\"W3\":[\"[HDR-65537] req\"],"
+               "\"W4\":[\"[W4-OK] req\"]}"))
+        (let ((r (invoke dir (list exe
+                                   "--engine" "FaultCheck"
+                                   "--prompts-json" pf
+                                   "--port" (str (cdr srv))
+                                   "--max-tokens" "8"
+                                   "--warmup-reqs" "0"
+                                   "--poisson-qps" "200.0"
+                                   "--out-json" outf))))
+          (require (fx= (at r 0) 0) (cat "fault run failed: " (at r 2)))
+          (let* ((dec (j/decode (read-file outf)))
+                 (wl (j/jget-map (cdr dec) "workloads" (map)))
+                 (w1 (j/jget-map wl "W1_c1" (map)))
+                 (w2-16 (j/jget-map wl "W2_c16" (map)))
+                 (w2-64 (j/jget-map wl "W2_c64" (map)))
+                 (w2-128 (j/jget-map wl "W2_c128" (map)))
+                 (w3 (j/jget-map wl "W3_prefix_c64" (map)))
+                 (w4 (j/jget-map wl "W4_poisson_200.0qps" (map))))
+            (require (and (fx= (j/jget-int w1 "ok_reqs" -1) 0)
+                          (fx>= (string-find (j/jget-str w1 "sample_err" "") "[DONE]" 0) 0))
+                     "live missing [DONE] rejected")
+            (require (and (fx= (j/jget-int w2-16 "ok_reqs" -1) 0)
+                          (fx>= (string-find (j/jget-str w2-16 "sample_err" "") "completion_tokens" 0) 0))
+                     "live missing usage.completion_tokens rejected")
+            (require (fx= (j/jget-int w2-64 "ok_reqs" -1) 0)
+                     "live bad-json + dup-TE + bad-chunk-ext all rejected")
+            (require (fx= (j/jget-int w2-128 "ok_reqs" -1) 2) "live segmented 65536-byte header + 64 KiB fragmented SSE line accepted")
+            (require (and (fx= (j/jget-int w3 "ok_reqs" -1) 0)
+                          (fx>= (string-find (j/jget-str w3 "sample_err" "") "65536" 0) 0))
+                     "live 65537-byte header rejected")
+            (require (fx= (j/jget-int w4 "ok_reqs" -1) 1) "live W4 ok"))))
+      (stop-mock-server (car srv)))))
+
+;; 5. Unsearchable cwd parent (000 / 600 / 444) safety test.
+(def- check-one-unsearch-mode ((exe str) (prompts-path str) (port i64) (dir str) (parent str) (child str) (mode str))
+                              -> bool (!fs-ro !exec)
+  (let ((outf (cat dir "/unsearch_" mode ".json")))
+    (tool! (list "chmod" "700" parent))
+    (tool! (list "mkdir" "-p" child))
+    (let ((r (sh/exec-cmd
+               (list "sh" "-c"
+                     (cat "set -eu; p=$1 c=$2 m=$3; shift 3; "
+                          "cd \"$c\"; chmod \"$m\" \"$p\"; "
+                          "rc=0; \"$@\" || rc=$?; chmod 700 \"$p\"; exit \"$rc\"")
+                     "sh" parent child mode
+                     exe "--engine" "Unsearch" "--prompts-json" prompts-path
+                     "--port" (str port) "--max-tokens" "4" "--warmup-reqs" "0"
+                     "--poisson-qps" "200.0" "--out-json" outf)
+               "")))
+      (tool! (list "chmod" "700" parent))
+      (require (and (fx= (at r 0) 0) (not (null (sys-lstat outf))))
+               (cat "unsearchable cwd parent mode " mode ": " (format-sexp r))))))
+
+(def- check-unsearchable-cwd ((exe str) (srv-bin str) (dir str) (prompts-path str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((parent (cat dir "/unsearch_parent"))
+         (child (cat parent "/child"))
+         (srv (start-mock-server srv-bin dir "unsearch")))
+    (unwind-protect
+      (progn
+        (tool! (list "mkdir" "-p" child))
+        (check-one-unsearch-mode exe prompts-path (cdr srv) dir parent child "000")
+        (check-one-unsearch-mode exe prompts-path (cdr srv) dir parent child "600")
+        (check-one-unsearch-mode exe prompts-path (cdr srv) dir parent child "444")
+        t)
+      (progn
+        (sh/exec-cmd (list "chmod" "700" parent) "")
+        (stop-mock-server (car srv))))))
+
+;; 6. Atomic --out-json fault probes (trailing slash/./.., symlinks, RLIMIT_FSIZE, pwrite=0, pread=EIO, renameat2=EACCES, hard-link substitution).
+(def- atomic-base-args ((exe str) (prompts-path str) (port i64) (out str)) -> StrList
+  (list exe "--engine" "Atomic" "--prompts-json" prompts-path
+        "--port" (str port) "--max-tokens" "4" "--warmup-reqs" "0"
+        "--poisson-qps" "200.0" "--out-json" out))
+
+(def- assert-fail-clean ((dir str) (odir str) (dest str) (cmd StrList) (want-err str) (lbl str)) -> bool (!fs-ro !exec)
+  (let* ((before (sys-lstat dest))
+         (r (invoke dir cmd)))
+    (require (fx= (at r 0) 1) (cat lbl " expected rc=1, got " (format-sexp r)))
+    (require (fx>= (string-find (at r 2) want-err 0) 0)
+             (cat lbl " expected stderr containing '" want-err "', got: " (at r 2)))
+    (require (and (equal (sys-lstat dest) before)
+                  (equal (read-file dest) "untouched"))
+             (cat lbl " modified destination"))
+    (require (no-tmp-leaks-p odir) (cat lbl " leaked temp file"))))
+
+(def- check-bad-out-path ((exe str) (prompts-path str) (port i64) (dir str) (p str) (lbl str)) -> bool !exec
+  (let ((r (invoke dir (atomic-base-args exe prompts-path port p))))
+    (require (fx= (at r 0) 2) (cat lbl " expected CLI exit rc=2, got " (format-sexp r)))))
+
+(def- check-special-dest ((exe str) (prompts-path str) (port i64) (dir str) (odir str) (name str) (mk StrList))
+                         -> bool (!fs-ro !exec)
+  (let ((p (cat odir "/" name)))
+    (tool! (append mk (list p)))
+    (let* ((st0 (sys-lstat p))
+           (r (invoke dir (atomic-base-args exe prompts-path port p))))
+      (require (fx= (at r 0) 1) (cat "special dest " name ": " (format-sexp r)))
+      (require (equal (sys-lstat p) st0) (cat "special dest altered: " name)))
+    (tool! (list "rm" "-rf" "--" p))))
+
+;; Strace-backed fault probes (runs when preflight-strace succeeds; 0 skips on standard Linux hosts).
+(def- check-strace-fault-probes ((exe str) (dir str) (odir str) (dest str) (victim str)
+                                 (prompts-path str) (port i64) (dargs StrList)) -> bool (!fs !fs-ro !exec !try)
+  ;; Fail-closed without /proc/self/limits on Linux.
+  (assert-fail-clean dir odir dest
+    (append (list "strace" "-f" "--quiet=all" "-o" "/dev/null" "-P" "/proc/self/limits"
+                  "-e" "inject=openat:error=ENOENT") dargs)
+    "file size limit"
+    "hidden /proc/self/limits fail-closed")
+  ;; Preflight missing external kill binary fails closed at startup (Opus M2)!
+  (let ((r-nokill (invoke dir
+                    (append (list "strace" "-f" "--quiet=all" "-o" "/dev/null"
+                                  "-P" "/usr/bin/kill" "-P" "/bin/kill" "-P" "/usr/local/bin/kill"
+                                  "-e" "inject=statx:error=ENOENT")
+                            dargs))))
+    (require (and (fx= (at r-nokill 0) 1)
+                  (fx>= (string-find (at r-nokill 2) "required system utilities" 0) 0))
+             (cat "missing kill preflight expected rc=1, got " (format-sexp r-nokill))))
+  ;; Binary SHA-256 TOCTOU race: mutate --binary-path between pre-hash fstat and post-hash fstat!
+  (let ((race-bin (cat dir "/sha_race.bin"))
+        (race-fifo (cat dir "/sha_race.fifo")))
+    (write-file race-bin "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    (let ((r-race (invoke dir
+                    (list "sh" "-c"
+                          (cat "set -eu; rb=$1 fp=$2; shift 2; rm -f -- \"$fp\"; mkfifo \"$fp\"; "
+                               "( d=0; while IFS= read -r ln; do "
+                               "  if [ \"$d\" = 0 ]; then case \"$ln\" in *fstat*) printf X >> \"$rb\"; d=1;; esac; fi; "
+                               "done < \"$fp\" ) & rpid=$!; "
+                               "rc=0; strace -f --quiet=all -P \"$rb\" -e trace=fstat,pread64 "
+                               "-e inject=pread64:delay_enter=500000 -o \"$fp\" -- \"$@\" || rc=$?; "
+                               "wait \"$rpid\" || true; rm -f -- \"$fp\"; exit \"$rc\"")
+                          "sh" race-bin race-fifo exe
+                          "--engine" "ShaRace" "--prompts-json" prompts-path "--binary-path" race-bin
+                          "--port" (str port) "--max-tokens" "4" "--warmup-reqs" "0"
+                          "--poisson-qps" "200.0" "--out-json" (cat dir "/sha_race_out.json")))))
+      (require (and (fx= (at r-race 0) 1)
+                    (fx>= (string-find (at r-race 2) "changed while hashing" 0) 0))
+               (cat "binary SHA-256 race expected rc=1 + changed while hashing, got " (format-sexp r-race)))))
+  ;; strace fault probes: pwrite64:retval=0, pread64:EIO, renameat2:EACCES!
+  (assert-fail-clean dir odir dest
+    (append (list "strace" "-f" "--quiet=all" "-o" "/dev/null" "-e" "inject=pwrite64:retval=0") dargs)
+    "incomplete write"
+    "strace pwrite64:retval=0")
+  (assert-fail-clean dir odir dest
+    (append (list "strace" "-f" "--quiet=all" "-o" "/dev/null" "-e" "inject=pread64:error=EIO:when=3") dargs)
+    "cannot publish"
+    "strace pread64:EIO")
+  (assert-fail-clean dir odir dest
+    (append (list "strace" "-f" "--quiet=all" "-o" "/dev/null" "-e" "inject=renameat2:error=EACCES") dargs)
+    "errno 13"
+    "strace renameat2:EACCES")
+  ;; Hard-link substitution race: replace .bench_harness.* with hard link to victim during delayed fsync.
+  (let ((r-sub (invoke dir
+                 (append (list "bash" "-c"
+                               (cat "set -eu; dir=$1 vic=$2; shift 2; \"$@\" & pid=$!; "
+                                    "until tmp=$(compgen -G \"$dir/.bench_harness.*\"); do "
+                                    "kill -0 \"$pid\" 2>/dev/null || break; sleep 0.01; done; "
+                                    "if [ -n \"${tmp:-}\" ]; then ln -f -- \"$vic\" \"$tmp\"; fi; "
+                                    "rc=0; wait \"$pid\" || rc=$?; "
+                                    "[ -n \"${tmp:-}\" ] && [ \"$tmp\" -ef \"$vic\" ] || exit 99; "
+                                    "rm -f -- \"$tmp\"; exit \"$rc\"")
+                               "bash" odir victim
+                               "strace" "-f" "--quiet=all" "-o" "/dev/null" "-e" "inject=fsync:delay_enter=1500000")
+                         dargs))))
+    (require (fx= (at r-sub 0) 1) (cat "hard-link substitution expected rc=1, got " (format-sexp r-sub)))
+    (require (equal (read-file dest) "untouched") "hard-link substitution left dest untouched")
+    (require (no-tmp-leaks-p odir) "hard-link substitution left dir clean"))
+  t)
+
+;; Returns number of skipped sub-checks (0 when strace is available).
+(def- check-atomic-out-probes ((exe str) (srv-bin str) (dir str) (prompts-path str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((odir (cat dir "/atomic_out"))
+         (dest (cat odir "/existing.json"))
+         (victim (cat dir "/victim.txt"))
+         (srv (start-mock-server srv-bin dir "atomic"))
+         (port (cdr srv)))
+    (unwind-protect
+      (progn
+        (tool! (list "mkdir" "-p" odir))
+        (write-file dest "untouched")
+        (write-file victim "victim-body")
+        ;; Reject trailing slash / "." / ".." / control bytes / invalid UTF-8 BEFORE walking or creating parents!
+        (check-bad-out-path exe prompts-path port dir (cat dir "/no_create_1/") "trailing slash")
+        (check-bad-out-path exe prompts-path port dir (cat dir "/no_create_2/.") "trailing dot")
+        (check-bad-out-path exe prompts-path port dir (cat dir "/no_create_3/..") "trailing dotdot")
+        (check-bad-out-path exe prompts-path port dir (cat dir "/no_create_4/a\nb.json") "newline in out-json")
+        (check-bad-out-path exe prompts-path port dir (cat dir "/no_create_5/a" (bytes-byte 128) ".json") "invalid UTF-8 out-json")
+        (check-bad-out-path exe prompts-path port dir "." "bare dot")
+        (check-bad-out-path exe prompts-path port dir ".." "bare dotdot")
+        (require (and (null (sys-lstat (cat dir "/no_create_1")))
+                      (null (sys-lstat (cat dir "/no_create_2")))
+                      (null (sys-lstat (cat dir "/no_create_3")))
+                      (null (sys-lstat (cat dir "/no_create_4")))
+                      (null (sys-lstat (cat dir "/no_create_5"))))
+                 "invalid --out-json paths must NOT create parent dirs")
+        ;; O_NOFOLLOW on --prompts-json and --binary-path!
+        (let ((sym-p (cat dir "/sym_prompts.json"))
+              (sym-b (cat dir "/sym_bin.bin"))
+              (real-b (cat dir "/real_bin.bin")))
+          (write-file real-b "real-binary-content\n")
+          (tool! (list "ln" "-s" prompts-path sym-p))
+          (tool! (list "ln" "-s" real-b sym-b))
+          (let ((rp (invoke dir (list exe "--engine" "SymP" "--prompts-json" sym-p "--port" (str port)
+                                      "--out-json" (cat dir "/symp_out.json"))))
+                (rb (invoke dir (list exe "--engine" "SymB" "--prompts-json" prompts-path "--binary-path" sym-b
+                                      "--port" (str port) "--out-json" (cat dir "/symb_out.json")))))
+            (require (fx= (at rp 0) 1) (cat "symlink --prompts-json must fail: " (format-sexp rp)))
+            (require (fx= (at rb 0) 1) (cat "symlink --binary-path must fail: " (format-sexp rb)))))
+        ;; Symlink destination, dangling symlink, loop symlink, FIFO, directory, symlink parent!
+        (check-special-dest exe prompts-path port dir odir "sym_exist" (list "ln" "-s" dest))
+        (check-special-dest exe prompts-path port dir odir "sym_dang" (list "ln" "-s" (cat odir "/never_created")))
+        (check-special-dest exe prompts-path port dir odir "sym_loop" (list "ln" "-s" "sym_loop"))
+        (check-special-dest exe prompts-path port dir odir "fifo_dest" (list "mkfifo"))
+        (check-special-dest exe prompts-path port dir odir "dir_dest" (list "mkdir"))
+        (require (null (sys-lstat (cat odir "/never_created"))) "dangling symlink target not created")
+        (tool! (list "ln" "-s" odir (cat dir "/sym_parent")))
+        (let ((r-sp (invoke dir (atomic-base-args exe prompts-path port (cat dir "/sym_parent/new.json")))))
+          (require (fx= (at r-sp 0) 1) "symlink parent rejected")
+          (require (null (sys-lstat (cat odir "/new.json"))) "nothing written via symlink parent"))
+        ;; RLIMIT_FSIZE preflight (0, 16, INT64_MAX+1, UINT64_MAX-1) -> exit 1 (NEVER SIGXFSZ 153!).
+        (let* ((dargs (atomic-base-args exe prompts-path port dest))
+               (_f0 (assert-fail-clean dir odir dest (append (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=0:" "--") dargs) "file size limit" "RLIMIT_FSIZE=0"))
+               (_f1 (assert-fail-clean dir odir dest (append (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=16:" "--") dargs) "file size limit" "RLIMIT_FSIZE=16"))
+               (_f2 (assert-fail-clean dir odir dest (append (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=9223372036854775808:" "--") dargs) "file size limit" "RLIMIT_FSIZE=INT64_MAX+1"))
+               (_f3 (assert-fail-clean dir odir dest (append (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=18446744073709551614:" "--") dargs) "file size limit" "RLIMIT_FSIZE=UINT64_MAX-1"))
+               (skips (if (preflight-strace)
+                        (progn (check-strace-fault-probes exe dir odir dest victim prompts-path port dargs) 0)
+                        1)))
+          ;; Successful replacement into newly created nested parent dir with mode 0644!
+          (let* ((nested (cat odir "/sub1/sub2/final.json"))
+                 (r-ok (invoke dir (append (list "sh" "-c" "umask 0; exec \"$@\"" "sh")
+                                           (atomic-base-args exe prompts-path port nested)))))
+            (require (fx= (at r-ok 0) 0) (cat "nested atomic publish failed: " (format-sexp r-ok)))
+            (require (fx= (fxand (nth 2 (sys-lstat nested)) 4095) 420) "nested atomic publish mode 0644"))
+          skips))
+      (stop-mock-server (car srv)))))
+
+;; 7. Checked stdout/stderr writes & regular-file RLIMIT_FSIZE / SIGXFSZ guards (>, >>, 1<>, 2>, /dev/full, broken pipe, u64 hard rlim_t).
+(def- run-stdio-sh ((dir str) (exe str) (script str) (args StrList)) -> ExecRes !exec
+  (invoke dir (append (list "bash" "-c" (cat "set -eu; " script) "bash" exe) args)))
+
+(def- check-stdio-guards ((exe str) (dir str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((help-len (len (cat (core/help-text) "\n")))
+         (f-trunc (cat dir "/stdio_trunc.txt"))
+         (f-app (cat dir "/stdio_app.txt"))
+         (f-rw (cat dir "/stdio_rw.txt"))
+         (f-u64 (cat dir "/stdio_u64hard.txt"))
+         (f-err (cat dir "/stdio_err.txt")))
+    ;; /dev/full -> exit 1 (never 0, never SIGXFSZ).
+    (let ((r-full (run-stdio-sh dir exe "exec \"$@\" >/dev/full" (list "--help"))))
+      (require (fx= (at r-full 0) 1) (cat "/dev/full expected rc=1, got " (format-sexp r-full))))
+    ;; Broken pipe -> exit 1.
+    (let ((r-pipe (run-stdio-sh dir exe "exec > >(exit 0); wait \"$!\"; exec \"$@\"" (list "--help"))))
+      (require (fx= (at r-pipe 0) 1) (cat "broken pipe expected rc=1, got " (format-sexp r-pipe))))
+    ;; >file under RLIMIT_FSIZE=0 -> exit 1 (NEVER SIGXFSZ 153!).
+    (let ((r-gt (run-stdio-sh dir exe (cat "exec env --default-signal=XFSZ prlimit --fsize=0: -- \"$@\" >\"" f-trunc "\"") (list "--help"))))
+      (require (fx= (at r-gt 0) 1) (cat ">file fsize=0 expected rc=1 (no SIGXFSZ 153), got " (format-sexp r-gt))))
+    ;; Valid Linux unsigned 64-bit hard rlim_t (soft=4096, hard=9223372036854775808 = 2^63) MUST succeed!
+    (let ((r-u64 (run-stdio-sh dir exe (cat "exec env --default-signal=XFSZ prlimit --fsize=4096:9223372036854775808 -- \"$@\" >\"" f-u64 "\"")
+                               (list "--help"))))
+      (require (and (fx= (at r-u64 0) 0) (string-eq-at (read-file f-u64) 0 "usage: bench_harness.aln"))
+               (cat "prlimit --fsize=4096:9223372036854775808 must succeed: " (format-sexp r-u64))))
+    ;; Pre-fill a cap-byte file; set RLIMIT_FSIZE=cap (> help-len ~1600):
+    ;;   >>file (O_APPEND) would write at offset cap -> cap + help-len > cap -> MUST fail with exit 1 (NEVER 153!).
+    ;;   1<>file (O_RDWR at pos=0, NO O_APPEND) writes at offset 0 -> 0 + help-len <= cap -> MUST SUCCEED with exit 0!
+    (let ((cap (str (fx+ help-len 512))))
+      (tool! (list "truncate" "-s" cap f-app))
+      (tool! (list "truncate" "-s" cap f-rw))
+      (let ((r-app (run-stdio-sh dir exe (cat "exec env --default-signal=XFSZ prlimit --fsize=" cap ": -- \"$@\" >>\"" f-app "\"")
+                                 (list "--help")))
+            (r-rw (run-stdio-sh dir exe (cat "exec env --default-signal=XFSZ prlimit --fsize=" cap ": -- \"$@\" 1<>\"" f-rw "\"")
+                                (list "--help"))))
+        (require (fx= (at r-app 0) 1) (cat ">>file O_APPEND expected rc=1 (no SIGXFSZ 153), got " (format-sexp r-app)))
+        (require (fx= (at r-rw 0) 0) (cat "1<>file overwrite at pos 0 expected rc=0, got " (format-sexp r-rw)))
+        (require (string-eq-at (read-file f-rw) 0 "usage: bench_harness.aln") "1<>file overwrote at offset 0")))
+    ;; 2>file under RLIMIT_FSIZE=0 on CLI error (--bogus) -> exit 2 (NEVER SIGXFSZ 153!).
+    (let ((r-e2 (run-stdio-sh dir exe (cat "exec env --default-signal=XFSZ prlimit --fsize=0: -- \"$@\" 2>\"" f-err "\"")
+                              (list "--bogus"))))
+      (require (fx= (at r-e2 0) 2) (cat "2>file CLI error fsize=0 expected rc=2 (no SIGXFSZ 153), got " (format-sexp r-e2))))
+    ;; 2>file under RLIMIT_FSIZE=0 on runtime error (valid --out-json, missing prompts) -> exit 1 (NEVER SIGXFSZ 153!).
+    (let ((r-e1 (run-stdio-sh dir exe (cat "exec env --default-signal=XFSZ prlimit --fsize=0: -- \"$@\" 2>\"" f-err "\"")
+                              (list "--engine" "E" "--prompts-json" "missing" "--port" "1" "--out-json" (cat dir "/rlim_err_out.json")))))
+      (require (fx= (at r-e1 0) 1) (cat "2>file runtime error fsize=0 expected rc=1 (no SIGXFSZ 153), got " (format-sexp r-e1))))))
+
+;; 8. Background nvidia-smi monitor actor (0.3s does not stall W2; 2.5s slow first call hits 2s deadline & never crashes W4).
+(def- build-repeated-json-arr ((i i64) (n i64) (item str) (acc StrList)) -> str
+  (if (fx>= i n)
+    (cat "[" (string-join (reverse acc) ",") "]")
+    (build-repeated-json-arr (fx+ i 1) n item (cons (j/encode (cat item "-" (str i))) acc))))
+
+(def- check-slow-nvidia-smi-and-w4 ((exe str) (srv-bin str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pf (cat dir "/smi_prompts.json"))
+         (srv (start-mock-server srv-bin dir "smi"))
+         (port (cdr srv))
+         (old-path (or (env-get "PATH") "/usr/bin:/bin")))
+    (unwind-protect
+      (progn
+        ;; 176 [SLEEP-80] prompts in W2_c16 (~880ms at c=16) so background 500ms monitor-loop fires & finishes
+        ;; its 0.3s nvidia-smi CONCURRENTLY during W2_c16 without stalling dispatch!
+        (write-file pf
+          (cat "{\"W1\":[\"w1-0\"],"
+               "\"W2_c16\":" (build-repeated-json-arr 0 176 "[SLEEP-80] w2-16" nil) ","
+               "\"W2_c64\":[\"w2-64-0\"],"
+               "\"W2_c128\":[\"w2-128-0\"],"
+               "\"W3\":[\"w3-0\"],"
+               "\"W4\":" (build-repeated-json-arr 0 8 "w4" nil) "}"))
+        ;; Case A: simulated 0.3s nvidia-smi must NOT stall W2_c16 dispatch!
+        (let* ((bin-a (cat dir "/smi_03"))
+               (smi-a (cat bin-a "/nvidia-smi"))
+               (out-a (cat dir "/smi_03_out.json")))
+          (tool! (list "mkdir" "-p" bin-a))
+          (write-file smi-a "#!/bin/sh\nsleep 0.3\nprintf '20480\\n'\nexit 0\n")
+          (tool! (list "chmod" "755" smi-a))
+          (let ((ra (invoke-path dir (cat bin-a ":" old-path)
+                      (list exe "--engine" "Smi03" "--prompts-json" pf "--port" (str port)
+                            "--max-tokens" "4" "--warmup-reqs" "0" "--poisson-qps" "200.0"
+                            "--out-json" out-a))))
+            (require (fx= (at ra 0) 0) (cat "0.3s nvidia-smi run failed: " (format-sexp ra)))
+            (let* ((dec (j/decode (read-file out-a)))
+                   (wl (j/jget-map (cdr dec) "workloads" (map)))
+                   (w2 (j/jget-map wl "W2_c16" (map))))
+              (require (fx= (j/jget-int w2 "ok_reqs" -1) 176) "0.3s nvidia-smi W2_c16 176/176 ok")
+              (require (fx= (j/jget-int w2 "hbm_mb" -1) 20480) "0.3s nvidia-smi recorded HBM=20480")
+              (require (f64< (j/jget-f64 w2 "wall_s" 99.0) 2.0)
+                       (cat "0.3s nvidia-smi stalled W2_c16 wall_s=" (f64->str (j/jget-f64 w2 "wall_s" 99.0)))))))
+        ;; Case B: 2.5s slow FIRST nvidia-smi call hits 2s deadline, kills child, and NEVER crashes W4!
+        (let* ((bin-b (cat dir "/smi_25"))
+               (smi-b (cat bin-b "/nvidia-smi"))
+               (cnt-f (cat dir "/smi_25_cnt"))
+               (pid-f (cat dir "/smi_25_pid"))
+               (out-b (cat dir "/smi_25_out.json")))
+          (tool! (list "mkdir" "-p" bin-b))
+          (write-file smi-b
+            (cat "#!/bin/sh\n"
+                 "if [ ! -f \"" cnt-f "\" ]; then\n"
+                 "  printf '1\\n' > \"" cnt-f "\"\n"
+                 "  printf '%s\\n' \"$$\" > \"" pid-f "\"\n"
+                 "  sleep 2.5\n"
+                 "  printf '99999\\n'\n"
+                 "  exit 0\n"
+                 "fi\n"
+                 "printf '16384\\n'\n"
+                 "exit 0\n"))
+          (tool! (list "chmod" "755" smi-b))
+          (let ((rb (invoke-path dir (cat bin-b ":" old-path)
+                      (list exe "--engine" "Smi25" "--prompts-json" pf "--port" (str port)
+                            "--max-tokens" "4" "--warmup-reqs" "0" "--poisson-qps" "200.0"
+                            "--out-json" out-b))))
+            (require (fx= (at rb 0) 0) (cat "2.5s slow-first nvidia-smi failed/crashed W4: " (format-sexp rb)))
+            (assert-pidfile-dead pid-f "2.5s timed-out nvidia-smi")
+            (let* ((dec (j/decode (read-file out-b)))
+                   (wl (j/jget-map (cdr dec) "workloads" (map)))
+                   (w1 (j/jget-map wl "W1_c1" (map)))
+                   (w4 (j/jget-map wl "W4_poisson_200.0qps" (map))))
+              (require (fx= (j/jget-int w1 "hbm_mb" 999) -1) "2.5s first nvidia-smi timed out to -1")
+              (require (and (fx= (j/jget-int w4 "ok_reqs" -1) 8)
+                            (fx= (j/jget-int w4 "hbm_mb" -1) 16384))
+                       "W4 completed 8/8 with HBM=16384 after 2.5s slow first nvidia-smi")))))
+      (stop-mock-server (car srv)))))
+
+;; 9A. Immediate (< 2 s) SIGINT/SIGTERM abort across ALL 4 loops: W4, closed-loop, readiness, and tokenizer (with setsid)!
+(def- run-sig-abort-case ((dir str) (sig str) (mode str) (pat str) (cmd StrList) (lbl str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((msf (cat dir "/sig_ms_" lbl))
+         (r (invoke dir
+              (append (list "bash" "-c"
+                            (cat "set -eu; sig=$1 mode=$2 pat=$3 msf=$4; shift 4; "
+                                 "log=$(mktemp \"${TMPDIR:-/dev/shm}/siglog.XXXXXX\"); "
+                                 "\"$@\" >\"$log\" 2>&1 & pid=$!; "
+                                 "i=0; while [ $i -lt 200 ]; do "
+                                 "  if [ \"$mode\" = \"grep\" ]; then grep -q \"$pat\" \"$log\" 2>/dev/null && break; "
+                                 "  else [ -s \"$pat\" ] && break; fi; "
+                                 "  kill -0 \"$pid\" 2>/dev/null || break; "
+                                 "  sleep 0.05; i=$((i+1)); "
+                                 "done; "
+                                 "t0=$(date +%s%N); "
+                                 "kill -s \"$sig\" -- \"$pid\" 2>/dev/null || true; "
+                                 "rc=0; wait \"$pid\" || rc=$?; "
+                                 "t1=$(date +%s%N); "
+                                 "printf '%s\\n' \"$(((t1 - t0) / 1000000))\" > \"$msf\"; "
+                                 "cat \"$log\" >&2; rm -f -- \"$log\"; exit \"$rc\"")
+                            "bash" sig mode pat msf)
+                      cmd)))
+         (ms-raw (read-file msf))
+         (ms-clean (if (and (fx> (len ms-raw) 0) (fx= (byte ms-raw (fx- (len ms-raw) 1)) 10))
+                     (sub ms-raw 0 (fx- (len ms-raw) 1))
+                     ms-raw))
+         (sig-ms (or (core/parse-strict-i64 ms-clean 0 600000) 999999)))
+    (require (fx= (at r 0) 1) (cat lbl " expected rc=1, got " (format-sexp r)))
+    (require (fx>= (string-find (at r 2) "interrupted by signal" 0) 0)
+             (cat lbl " expected signal msg, got: " (at r 2)))
+    (require (fx< sig-ms 2000)
+             (cat lbl " signal abort must be immediate (< 2000ms), took " (str sig-ms) "ms"))))
+
+(def- check-signal-aborts ((exe str) (srv-bin str) (dir str) (prompts-path str)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; W4 SIGTERM & SIGINT (natural W4 duration ~20s at 0.2 qps -> must abort in < 2s!)
+  (let ((pf-w4 (cat dir "/w4_slow_prompts.json"))
+        (pf-cl (cat dir "/cl_slow_prompts.json")))
+    (write-file pf-w4
+      (cat "{\"W1\":[\"w1\"],\"W2_c16\":[\"w2a\"],\"W2_c64\":[\"w2b\"],\"W2_c128\":[\"w2c\"],\"W3\":[\"w3\"],"
+           "\"W4\":[\"[SLEEP-500] 0\",\"[SLEEP-500] 1\",\"[SLEEP-500] 2\",\"[SLEEP-500] 3\"]}"))
+    (write-file pf-cl
+      (cat "{\"W1\":" (build-repeated-json-arr 0 10 "[SLEEP-2000] slow-w1" nil) ","
+           "\"W2_c16\":[\"a\"],\"W2_c64\":[\"b\"],\"W2_c128\":[\"c\"],\"W3\":[\"d\"],\"W4\":[\"e\"]}"))
+    (let ((run-w4-sig
+            (lambda ((sig str) (tag str)) -> bool
+              (let* ((port (pick-free-port srv-bin dir (cat "w4sig_" tag)))
+                     (spidf (cat dir "/w4sig_" tag ".pid"))
+                     (wrap (cat dir "/w4sig_" tag ".sh")))
+                (write-file wrap (cat "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"" spidf "\"\nexec \"" srv-bin "\" \"\" 0 \"" (str port) "\"\n"))
+                (tool! (list "chmod" "755" wrap))
+                (run-sig-abort-case dir sig "grep" "W3 c=64"
+                  (list exe "--engine" "SigW4" "--prompts-json" pf-w4 "--port" (str port)
+                        "--launch-bin" wrap "--max-tokens" "4" "--warmup-reqs" "0"
+                        "--poisson-qps" "0.2" "--out-json" (cat dir "/w4sig_" tag ".json"))
+                  (cat "W4_" tag))
+                (assert-pidfile-dead spidf (cat "W4 " tag " server"))))))
+      (run-w4-sig "TERM" "term")
+      (run-w4-sig "INT" "int"))
+    ;; Closed-loop SIGTERM (natural W1 duration ~20s -> must abort in < 2s!)
+    (let* ((port-cl (pick-free-port srv-bin dir "clsig"))
+           (spid-cl (cat dir "/clsig.pid"))
+           (wrap-cl (cat dir "/clsig.sh")))
+      (write-file wrap-cl (cat "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"" spid-cl "\"\nexec \"" srv-bin "\" \"\" 0 \"" (str port-cl) "\"\n"))
+      (tool! (list "chmod" "755" wrap-cl))
+      (run-sig-abort-case dir "TERM" "grep" "model_id=mock-llama-8b"
+        (list exe "--engine" "SigCL" "--prompts-json" pf-cl "--port" (str port-cl)
+              "--launch-bin" wrap-cl "--max-tokens" "4" "--warmup-reqs" "0"
+              "--poisson-qps" "200.0" "--out-json" (cat dir "/clsig_out.json"))
+        "closed_loop_term")
+      (assert-pidfile-dead spid-cl "closed-loop SIGTERM server"))
+    ;; Readiness loop SIGTERM (never-ready server sleeping 30s -> must abort in < 2s!)
+    (let* ((port-rd (pick-free-port srv-bin dir "rdsig"))
+           (spid-rd (cat dir "/rdsig.pid"))
+           (wrap-rd (cat dir "/rdsig.sh")))
+      (write-file wrap-rd (cat "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"" spid-rd "\"\nexec sleep 30\n"))
+      (tool! (list "chmod" "755" wrap-rd))
+      (run-sig-abort-case dir "TERM" "file" spid-rd
+        (list exe "--engine" "SigReady" "--prompts-json" prompts-path "--port" (str port-rd)
+              "--launch-bin" wrap-rd "--ready-timeout" "30" "--out-json" (cat dir "/rdsig_out.json"))
+        "readiness_term")
+      (assert-pidfile-dead spid-rd "readiness SIGTERM server"))
+    ;; Tokenizer loop SIGINT (Ctrl-C) WITH setsid stdout-holding descendant -> immediate < 2s abort & BOTH dead!
+    (let* ((tok-sig (cat dir "/tok_ctrlc_setsid.py"))
+           (tok-pidf (cat dir "/tok_ctrlc.pid"))
+           (sid-pidf (cat dir "/tok_ctrlc_setsid.pid")))
+      (write-file tok-sig
+        (cat "import os, subprocess, time\n"
+             "open(" (j/encode tok-pidf) ", 'w').write(str(os.getpid()) + '\\n')\n"
+             "subprocess.Popen(['setsid', 'sh', '-c', 'printf \"%s\\n\" \"$$\" > \"$1\"; exec sleep 30', '_', " (j/encode sid-pidf) "])\n"
+             "time.sleep(30)\n"))
+      (run-sig-abort-case dir "INT" "file" sid-pidf
+        (list exe "--engine" "SigTok" "--model-dir" "/fake" "--tokenizer-helper" tok-sig
+              "--port" "1" "--out-json" (cat dir "/toksig_out.json"))
+        "tokenizer_ctrlc_setsid")
+      (assert-pidfile-dead tok-pidf "tokenizer Ctrl-C helper")
+      (assert-pidfile-dead sid-pidf "tokenizer Ctrl-C setsid stdout-holder"))))
+
+;; 9B-9G. PGID/SID/TERM-grace/setsid-stdout-holder teardown regressions.
+(def- check-pgid-and-setsid-teardown ((exe str) (srv-bin str) (dir str) (prompts-path str)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; 9B. Env-scrubbed server wrapper (`exec env -i ...`) -> tracked via setsid PGID, cleanly killed!
+  (let* ((port-ei (pick-free-port srv-bin dir "envi"))
+         (pid-ei (cat dir "/envi.pid"))
+         (wrap-ei (cat dir "/envi_srv.sh"))
+         (out-ei (cat dir "/envi_out.json")))
+    (write-file wrap-ei
+      (cat "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"" pid-ei "\"\nexec env -i PATH=/usr/bin:/bin \"" srv-bin "\" \"\" 0 \"" (str port-ei) "\"\n"))
+    (tool! (list "chmod" "755" wrap-ei))
+    (let ((r (invoke dir (list exe "--engine" "EnvI" "--prompts-json" prompts-path "--port" (str port-ei)
+                               "--launch-bin" wrap-ei "--max-tokens" "4" "--warmup-reqs" "0"
+                               "--poisson-qps" "200.0" "--out-json" out-ei))))
+      (require (fx= (at r 0) 0) (cat "exec env -i server failed: " (format-sexp r)))
+      (assert-pidfile-dead pid-ei "exec env -i server")))
+  ;; 9C. Leader exits immediately on SIGTERM leaving stubborn SIGTERM-ignoring worker -> PGID SIGKILL reaps worker!
+  (let* ((port-st (pick-free-port srv-bin dir "stub"))
+         (pid-ldr (cat dir "/stub_leader.pid"))
+         (pid-wrk (cat dir "/stub_worker.pid"))
+         (wrap-st (cat dir "/stub_srv.sh"))
+         (out-st (cat dir "/stub_out.json"))
+         (t0 (sys-time-ns)))
+    (write-file wrap-st
+      (cat "#!/bin/sh\n"
+           "printf '%s\\n' \"$$\" > \"" pid-ldr "\"\n"
+           "/bin/sh -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\" > \"" pid-wrk "\"; sleep 60' &\n"
+           "trap 'exit 0' TERM\n"
+           "exec \"" srv-bin "\" \"\" 0 \"" (str port-st) "\"\n"))
+    (tool! (list "chmod" "755" wrap-st))
+    (let ((r (invoke dir (list exe "--engine" "StubWrk" "--prompts-json" prompts-path "--port" (str port-st)
+                               "--launch-bin" wrap-st "--max-tokens" "4" "--warmup-reqs" "0"
+                               "--poisson-qps" "200.0" "--out-json" out-st)))
+          (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (require (fx= (at r 0) 0) (cat "stubborn-worker server failed: " (format-sexp r)))
+      (require (fx< dt-ms 6000) (cat "stubborn-worker teardown too slow: " (str dt-ms) "ms"))
+      (assert-pidfile-dead pid-ldr "stubborn-worker leader")
+      (assert-pidfile-dead pid-wrk "stubborn SIGTERM-ignoring worker")))
+  ;; 9D. Server wrapper itself ignores SIGTERM -> SIGKILL escalation kills it within <= 1s grace + margin!
+  (let* ((port-ig (pick-free-port srv-bin dir "ign"))
+         (pid-ig (cat dir "/ign.pid"))
+         (wrap-ig (cat dir "/ign_srv.sh"))
+         (out-ig (cat dir "/ign_out.json"))
+         (t0 (sys-time-ns)))
+    (write-file wrap-ig
+      (cat "#!/bin/sh\ntrap '' TERM\nprintf '%s\\n' \"$$\" > \"" pid-ig "\"\n\"" srv-bin "\" \"\" 0 \"" (str port-ig) "\" &\nwhile :; do sleep 1; done\n"))
+    (tool! (list "chmod" "755" wrap-ig))
+    (let ((r (invoke dir (list exe "--engine" "IgnTerm" "--prompts-json" prompts-path "--port" (str port-ig)
+                               "--launch-bin" wrap-ig "--max-tokens" "4" "--warmup-reqs" "0"
+                               "--poisson-qps" "200.0" "--out-json" out-ig)))
+          (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (require (fx= (at r 0) 0) (cat "SIGTERM-ignoring server failed: " (format-sexp r)))
+      (require (fx< dt-ms 6000) (cat "SIGTERM-ignoring teardown too slow: " (str dt-ms) "ms"))
+      (assert-pidfile-dead pid-ig "SIGTERM-ignoring server")))
+  ;; 9E. TERM grace period regression: wrapper catches TERM, sleeps 250ms, writes marker, exits cleanly (kills skip-TERM/0-grace mutants!).
+  (let* ((port-gr (pick-free-port srv-bin dir "grace"))
+         (pid-gr (cat dir "/grace.pid"))
+         (mark-gr (cat dir "/grace_term.mark"))
+         (wrap-gr (cat dir "/grace_srv.sh"))
+         (out-gr (cat dir "/grace_out.json")))
+    (write-file wrap-gr
+      (cat "#!/bin/sh\n"
+           "printf '%s\\n' \"$$\" > \"" pid-gr "\"\n"
+           "\"" srv-bin "\" \"\" 0 \"" (str port-gr) "\" &\n"
+           "sp=$!\n"
+           "trap 'sleep 0.25; printf \"CLEAN_TERM\\n\" > \"" mark-gr "\"; kill -s TERM -- \"$sp\" 2>/dev/null || true; exit 0' TERM\n"
+           "wait \"$sp\"\n"))
+    (tool! (list "chmod" "755" wrap-gr))
+    (let ((r (invoke dir (list exe "--engine" "TermGrace" "--prompts-json" prompts-path "--port" (str port-gr)
+                               "--launch-bin" wrap-gr "--max-tokens" "4" "--warmup-reqs" "0"
+                               "--poisson-qps" "200.0" "--out-json" out-gr))))
+      (require (fx= (at r 0) 0) (cat "TERM-grace server failed: " (format-sexp r)))
+      (require (and (not (null (sys-lstat mark-gr))) (equal (read-file mark-gr) "CLEAN_TERM\n"))
+               "TERM grace period must allow 250ms SIGTERM handler to complete before SIGKILL")
+      (assert-pidfile-dead pid-gr "TERM-grace server")))
+  ;; 9F. SID match regression: double-forked env-scrubbed worker with NEW PGID != server PGID, PPID=1, SAME SID == server SID!
+  (let* ((port-sid (pick-free-port srv-bin dir "sidm"))
+         (pid-sidw (cat dir "/sid_only_worker.pid"))
+         (wrap-sid (cat dir "/sid_srv.sh"))
+         (out-sid (cat dir "/sid_out.json")))
+    (write-file wrap-sid
+      (cat "#!/bin/sh\n"
+           "python3 -B -c 'import os, shutil, signal, sys\n"
+           "if os.fork() == 0:\n"
+           "  if os.fork() == 0:\n"
+           "    os.setpgid(0, 0)\n"
+           "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+           "    open(sys.argv[1], \"w\").write(str(os.getpid()) + \"\\n\")\n"
+           "    sl = shutil.which(\"sleep\") or \"/usr/bin/sleep\"\n"
+           "    os.execvpe(sl, [sl, \"60\"], {})\n"
+           "  os._exit(0)\n"
+           "os.wait()' \"" pid-sidw "\"\n"
+           "while [ ! -s \"" pid-sidw "\" ]; do sleep 0.01; done\n"
+           "exec \"" srv-bin "\" \"\" 0 \"" (str port-sid) "\"\n"))
+    (tool! (list "chmod" "755" wrap-sid))
+    (let ((r (invoke dir (list exe "--engine" "SidMatch" "--prompts-json" prompts-path "--port" (str port-sid)
+                               "--launch-bin" wrap-sid "--max-tokens" "4" "--warmup-reqs" "0"
+                               "--poisson-qps" "200.0" "--out-json" out-sid))))
+      (require (fx= (at r 0) 0) (cat "SID-match server failed: " (format-sexp r)))
+      (assert-pidfile-dead pid-sidw "SID-only (new PGID, empty env, PPID=1) worker")))
+  ;; 9G. Server setsid stdout-holder regression (Opus M1):
+  ;;     - tagged double-fork setsid AND single-fork env-scrubbed setsid are killed immediately
+  ;;     - even an unidentifiable double-fork env-scrubbed setsid stdout-holder (15s) cannot hang drain/proc-wait (< 6s)!
+  (let* ((port-ss (pick-free-port srv-bin dir "setsid"))
+         (pid-ss-tag (cat dir "/srv_setsid_tag.pid"))
+         (pid-ss-envi (cat dir "/srv_setsid_envi.pid"))
+         (pid-ss-unid (cat dir "/srv_setsid_unid.pid"))
+         (wrap-ss (cat dir "/srv_setsid.sh"))
+         (out-ss (cat dir "/srv_setsid_out.json"))
+         (t0 (sys-time-ns)))
+    (write-file wrap-ss
+      (cat "#!/bin/sh\n"
+           "setsid sh -c 'setsid sh -c \"printf \\\"%s\\\\n\\\" \\\"\\$\\$\\\" > \\\"$1\\\"; exec sleep 60\" _ \"$1\" &' _ \"" pid-ss-tag "\"\n"
+           "setsid sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec env -i /usr/bin/sleep 60' _ \"" pid-ss-envi "\" &\n"
+           "setsid sh -c 'setsid sh -c \"printf \\\"%s\\\\n\\\" \\\"\\$\\$\\\" > \\\"$1\\\"; exec env -i /usr/bin/sleep 15\" _ \"$1\" &' _ \"" pid-ss-unid "\"\n"
+           "while [ ! -s \"" pid-ss-tag "\" ] || [ ! -s \"" pid-ss-envi "\" ] || [ ! -s \"" pid-ss-unid "\" ]; do sleep 0.01; done\n"
+           "exec \"" srv-bin "\" \"\" 0 \"" (str port-ss) "\"\n"))
+    (tool! (list "chmod" "755" wrap-ss))
+    (unwind-protect
+      (let ((r (invoke dir (list exe "--engine" "SrvSetsid" "--prompts-json" prompts-path "--port" (str port-ss)
+                                 "--launch-bin" wrap-ss "--max-tokens" "4" "--warmup-reqs" "0"
+                                 "--poisson-qps" "200.0" "--out-json" out-ss)))
+            (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (require (fx= (at r 0) 0) (cat "server setsid stdout-holder failed: " (format-sexp r)))
+        (require (fx< dt-ms 6000) (cat "server setsid stdout-holder hung drain/proc-wait: " (str dt-ms) "ms"))
+        (assert-pidfile-dead pid-ss-tag "server double-fork tagged setsid stdout-holder")
+        (assert-pidfile-dead pid-ss-envi "server env-scrubbed setsid stdout-holder"))
+      (sh/exec-cmd (list "sh" "-c"
+                         "[ -s \"$1\" ] && kill -s KILL -- \"$(cat \"$1\")\" 2>/dev/null || true"
+                         "sh" pid-ss-unid)
+                   ""))))
+
+;; 10. Safe --server-log (FIFO non-blocking rejection, symlink rejection, realistic startup RLIMIT_FSIZE=1024 preflight, RLIMIT_FSIZE=8192 cap).
+(def- check-server-log-hardening ((exe str) (srv-bin str) (dir str) (prompts-path str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((port1 (pick-free-port srv-bin dir "slog1"))
+         (fifo-log (cat dir "/srv_log.fifo"))
+         (sym-target (cat dir "/srv_log_target.txt"))
+         (sym-log (cat dir "/srv_log.sym")))
+    (tool! (list "mkfifo" fifo-log))
+    (write-file sym-target "keep-me")
+    (tool! (list "ln" "-s" sym-target sym-log))
+    ;; Readerless FIFO must fail closed IMMEDIATELY without blocking!
+    (let* ((t0 (sys-time-ns))
+           (rf (invoke dir (list exe "--engine" "FifoLog" "--prompts-json" prompts-path "--port" (str port1)
+                                 "--launch-bin" srv-bin "--launch-arg" "" "--launch-arg" "0" "--launch-arg" (str port1)
+                                 "--server-log" fifo-log "--out-json" (cat dir "/fifo_log_out.json"))))
+           (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (require (and (fx= (at rf 0) 1) (fx< dt-ms 3000))
+               (cat "FIFO --server-log must fail fast with rc=1: " (format-sexp rf))))
+    ;; Symlink --server-log must fail closed and leave target untouched!
+    (let ((rs (invoke dir (list exe "--engine" "SymLog" "--prompts-json" prompts-path "--port" (str port1)
+                                "--launch-bin" srv-bin "--launch-arg" "" "--launch-arg" "0" "--launch-arg" (str port1)
+                                "--server-log" sym-log "--out-json" (cat dir "/sym_log_out.json")))))
+      (require (and (fx= (at rs 0) 1) (equal (read-file sym-target) "keep-me"))
+               (cat "symlink --server-log rejected: " (format-sexp rs))))
+    ;; Realistic startup RLIMIT_FSIZE preflight (min-report-bytes > 3072):
+    ;;   prlimit --fsize=1024: MUST fail BEFORE launching server (spid2 & nlog2 never created, rc=1, NEVER SIGXFSZ 153!).
+    (let* ((port2 (pick-free-port srv-bin dir "slog2"))
+           (spid2 (cat dir "/noisy2.pid"))
+           (wrap2 (cat dir "/noisy2.sh"))
+           (nlog2 (cat dir "/noisy2.log")))
+      (write-file wrap2
+        (cat "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"" spid2 "\"\nexec \"" srv-bin "\" \"\" 0 \"" (str port2) "\" noisy\n"))
+      (tool! (list "chmod" "755" wrap2))
+      (let ((rn (invoke dir (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=1024:" "--"
+                                  exe "--engine" "LowFsizeLog" "--prompts-json" prompts-path "--port" (str port2)
+                                  "--launch-bin" wrap2 "--server-log" nlog2 "--max-tokens" "4" "--warmup-reqs" "0"
+                                  "--poisson-qps" "200.0" "--out-json" (cat dir "/noisy2_out.json")))))
+        (require (and (fx= (at rn 0) 1)
+                      (fx>= (string-find (at rn 2) "file size limit" 0) 0)
+                      (null (sys-lstat spid2))
+                      (null (sys-lstat nlog2)))
+                 (cat "RLIMIT_FSIZE=1024 must fail at startup BEFORE launching server: " (format-sexp rn)))))
+    ;; RLIMIT_FSIZE=8192 with noisy server (>30 KiB stdout+stderr):
+    ;;   - --server-log caps cleanly at <= 8192 B (capturing merged stderr, NEVER SIGXFSZ 153!)
+    ;;   - --out-json (~4 KiB <= 8192) publishes cleanly -> exit 0 and server cleanly stopped!
+    (let* ((port3 (pick-free-port srv-bin dir "slog3"))
+           (spid3 (cat dir "/noisy3.pid"))
+           (wrap3 (cat dir "/noisy3.sh"))
+           (nlog3 (cat dir "/noisy3.log"))
+           (nout3 (cat dir "/noisy3_out.json")))
+      (write-file wrap3
+        (cat "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"" spid3 "\"\nexec \"" srv-bin "\" \"\" 0 \"" (str port3) "\" noisy\n"))
+      (tool! (list "chmod" "755" wrap3))
+      (let ((rn3 (invoke dir (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=8192:" "--"
+                                   exe "--engine" "CapFsizeLog" "--prompts-json" prompts-path "--port" (str port3)
+                                   "--launch-bin" wrap3 "--server-log" nlog3 "--max-tokens" "4" "--warmup-reqs" "0"
+                                   "--poisson-qps" "200.0" "--out-json" nout3))))
+        (require (fx= (at rn3 0) 0) (cat "RLIMIT_FSIZE=8192 noisy --server-log expected rc=0 (NEVER 153!), got " (format-sexp rn3)))
+        (let ((st3 (sys-lstat nlog3))
+              (lt3 (read-file nlog3)))
+          (require (and (not (null st3)) (fx<= (nth 0 st3) 8192))
+                   (cat "noisy --server-log exceeded RLIMIT_FSIZE 8192: " (format-sexp st3)))
+          (require (fx>= (string-find lt3 (cat "MOCK_STDERR_READY " (str port3)) 0) 0)
+                   "capped --server-log preserved merged stderr"))
+        (assert-pidfile-dead spid3 "noisy server under RLIMIT_FSIZE=8192")))))
+
+;; 11. Hardened --tokenizer-helper (symlink rejected, "-c" never runs python3 -c, --model-dir=-dashdir, inherited-pipe & setsid sleeper).
+(def- check-tokenizer-hardening ((exe str) (srv-bin str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((srv (start-mock-server srv-bin dir "tok"))
+         (port (cdr srv))
+         (good-tok (cat dir "/good_tok.py"))
+         (sym-tok (cat dir "/sym_tok.py"))
+         (dash-tok (cat dir "/-c"))
+         (sleeper-tok (cat dir "/sleeper_tok.py"))
+         (sleeper-pidf (cat dir "/tok_sleeper.pid"))
+         (setsid-tok (cat dir "/setsid_tok.py"))
+         (setsid-pidf (cat dir "/tok_setsid.pid"))
+         (pwn-file (cat dir "/pwn_c"))
+         (sample-js (checks/sample-prompts-json)))
+    (unwind-protect
+      (progn
+        ;; Valid helper checking exact --model-dir=-dashdir and printing sample prompts JSON.
+        (write-file good-tok
+          (cat "import argparse, sys\n"
+               "ap = argparse.ArgumentParser()\n"
+               "ap.add_argument('--model-dir', required=True)\n"
+               "a = ap.parse_args()\n"
+               "assert a.model_dir == '-dashdir', f'bad model_dir: {a.model_dir!r}'\n"
+               "sys.stdout.write(" (j/encode sample-js) " + '\\n')\n"))
+        (tool! (list "ln" "-s" good-tok sym-tok))
+        ;; 11A. Symlink --tokenizer-helper rejected (AT_SYMLINK_NOFOLLOW)!
+        (let ((rs (invoke dir (list exe "--engine" "TokSym" "--model-dir=-dashdir" "--tokenizer-helper" sym-tok
+                                    "--port" (str port) "--out-json" (cat dir "/tok_sym_out.json")))))
+          (require (fx= (at rs 0) 1) (cat "symlink --tokenizer-helper must fail: " (format-sexp rs))))
+        ;; 11B. --tokenizer-helper=-c with NO ./-c file NEVER runs `python3 -c`!
+        (let ((rc (invoke dir (list exe "--engine" "TokDashC"
+                                    (cat "--model-dir=import pathlib; pathlib.Path('" pwn-file "').write_text('pwn')")
+                                    "--tokenizer-helper=-c"
+                                    "--port" (str port) "--out-json" (cat dir "/tok_c_out.json")))))
+          (require (and (fx= (at rc 0) 1) (null (sys-lstat pwn-file)))
+                   (cat "--tokenizer-helper=-c must not invoke python3 -c: " (format-sexp rc))))
+        ;; 11C. --model-dir=-dashdir with valid helper succeeds!
+        (let ((rd (invoke dir (list exe "--engine" "TokDashDir" "--model-dir=-dashdir" "--tokenizer-helper" good-tok
+                                    "--port" (str port) "--max-tokens" "4" "--warmup-reqs" "0"
+                                    "--poisson-qps" "200.0" "--out-json" (cat dir "/tok_dash_out.json")))))
+          (require (fx= (at rd 0) 0) (cat "--model-dir=-dashdir failed: " (format-sexp rd))))
+        ;; 11D. Regular file named "./-c" in cwd runs as a file with --tokenizer-helper=-c --model-dir=-dashdir!
+        (write-file dash-tok (read-file good-tok))
+        (let ((rcf (invoke dir (list exe "--engine" "TokFileC" "--model-dir=-dashdir" "--tokenizer-helper=-c"
+                                     "--port" (str port) "--max-tokens" "4" "--warmup-reqs" "0"
+                                     "--poisson-qps" "200.0" "--out-json" (cat dir "/tok_filec_out.json")))))
+          (require (fx= (at rcf 0) 0) (cat "regular ./-c helper failed: " (format-sexp rcf))))
+        ;; 11E. Tokenizer helper spawning an inherited-pipe 30s sleeper finishes promptly & kills sleeper!
+        (write-file sleeper-tok
+          (cat "import subprocess, sys\n"
+               "p = subprocess.Popen(['sleep', '30'])\n"
+               "open(" (j/encode sleeper-pidf) ", 'w').write(str(p.pid) + '\\n')\n"
+               "sys.stdout.write(" (j/encode sample-js) " + '\\n')\n"
+               "sys.stdout.flush()\n"))
+        (let* ((t0 (sys-time-ns))
+               (rsl (invoke dir (list exe "--engine" "TokSleep" "--model-dir" "/fake" "--tokenizer-helper" sleeper-tok
+                                      "--port" (str port) "--max-tokens" "4" "--warmup-reqs" "0"
+                                      "--poisson-qps" "200.0" "--out-json" (cat dir "/tok_slp_out.json"))))
+               (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+          (require (and (fx= (at rsl 0) 0) (fx< dt-ms 6000))
+                   (cat "tokenizer inherited-pipe sleeper hung/failed (" (str dt-ms) "ms): " (format-sexp rsl)))
+          (assert-pidfile-dead sleeper-pidf "tokenizer inherited-pipe sleeper"))
+        ;; 11F. Tokenizer helper spawning a setsid stdout-holding 30s descendant finishes promptly & kills it (Opus M1)!
+        (write-file setsid-tok
+          (cat "import os, subprocess, sys, time\n"
+               "subprocess.Popen(['setsid', 'sh', '-c', 'printf \"%s\\n\" \"$$\" > \"$1\"; exec sleep 30', '_', " (j/encode setsid-pidf) "])\n"
+               "while not (os.path.exists(" (j/encode setsid-pidf) ") and os.path.getsize(" (j/encode setsid-pidf) ") > 0): time.sleep(0.01)\n"
+               "sys.stdout.write(" (j/encode sample-js) " + '\\n')\n"
+               "sys.stdout.flush()\n"))
+        (let* ((t0 (sys-time-ns))
+               (rss (invoke dir (list exe "--engine" "TokSetsid" "--model-dir" "/fake" "--tokenizer-helper" setsid-tok
+                                      "--port" (str port) "--max-tokens" "4" "--warmup-reqs" "0"
+                                      "--poisson-qps" "200.0" "--out-json" (cat dir "/tok_setsid_out.json"))))
+               (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+          (require (and (fx= (at rss 0) 0) (fx< dt-ms 6000))
+                   (cat "tokenizer setsid stdout-holder hung/failed (" (str dt-ms) "ms): " (format-sexp rss)))
+          (assert-pidfile-dead setsid-pidf "tokenizer setsid stdout-holder")))
+      (stop-mock-server (car srv)))))
+
+;; 12A-12B. Live Keep-Alive /v1/models + exact metrics (CPU% scale, child-tree RSS, qps excluding failed reqs, p99 != p95, SLO fail).
+(def- check-keepalive-and-live-metrics ((exe str) (srv-bin str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; 12A. Keep-Alive /v1/models server holding TCP open 10s becomes ready immediately via Content-Length!
+  (let* ((srv-ka (start-mock-server-mode srv-bin dir "ka" "keepalive"))
+         (pf-ka (cat dir "/ka_prompts.json"))
+         (out-ka (cat dir "/ka_out.json")))
+    (unwind-protect
+      (progn
+        (write-file pf-ka (checks/sample-prompts-json))
+        (let* ((t0 (sys-time-ns))
+               (r (invoke dir (list exe "--engine" "KeepAlive" "--prompts-json" pf-ka
+                                    "--port" (str (cdr srv-ka)) "--max-tokens" "4" "--warmup-reqs" "0"
+                                    "--poisson-qps" "200.0" "--out-json" out-ka)))
+               (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+          (require (and (fx= (at r 0) 0) (fx< dt-ms 4000))
+                   (cat "Keep-Alive /v1/models stalled/failed (" (str dt-ms) "ms): " (format-sexp r)))))
+      (stop-mock-server (car srv-ka))))
+  ;; 12B. Live exact metrics: CPU% exact scale (25%..250%, kills 0x/0.1x/10x!), child-tree RSS, qps excluding failed reqs, p99 > p95, W4 SLO!
+  (let* ((port-m (pick-free-port srv-bin dir "met"))
+         (wrap-m (cat dir "/met_srv.sh"))
+         (root-rss-f (cat dir "/met_root_rss.txt"))
+         (pf-m (cat dir "/met_prompts.json"))
+         (out-m (cat dir "/met_out.json"))
+         ;; 19 fast prompts + 1 [SLEEP-80] prompt in W2_c16 -> guarantees ttft_p99_ms > ttft_p95_ms!
+         (w2-arr (cat "[" (string-join
+                            (append (list "\"[SLEEP-80] slow\"")
+                                    (list "\"f0\"" "\"f1\"" "\"f2\"" "\"f3\"" "\"f4\"" "\"f5\"" "\"f6\"" "\"f7\"" "\"f8\"" "\"f9\""
+                                          "\"f10\"" "\"f11\"" "\"f12\"" "\"f13\"" "\"f14\"" "\"f15\"" "\"f16\"" "\"f17\"" "\"f18\""))
+                            ",")
+                      "]")))
+    (write-file wrap-m
+      (cat "#!/bin/sh\n"
+           "python3 -B -c 'import time; b=bytearray(64*1024*1024);\n"
+           "for i in range(0,len(b),4096): b[i]=1\n"
+           "time.sleep(60)' &\n"
+           "\"" srv-bin "\" \"\" 0 \"" (str port-m) "\" &\n"
+           "sp=$!\n"
+           "sleep 0.25\n"
+           "awk '{print $2*4096/1048576.0}' /proc/$$/statm > \"" root-rss-f "\"\n"
+           "wait \"$sp\"\n"))
+    (tool! (list "chmod" "755" wrap-m))
+    (write-file pf-m
+      (cat "{\"W1\":[\"[BURN-CPU] 0\",\"[BURN-CPU] 1\",\"[BURN-CPU] 2\",\"[BURN-CPU] 3\"],"
+           "\"W2_c16\":" w2-arr ","
+           "\"W2_c64\":[\"[SLEEP-80] ok0\",\"[SLEEP-80] ok1\",\"[NO-DONE] f0\",\"[NO-DONE] f1\"],"
+           "\"W2_c128\":[\"w2c\"],"
+           "\"W3\":[\"w3\"],"
+           "\"W4\":[\"[SHORT-COMP] 0\",\"[SLOW-TPOT] 1\",\"ok-2\",\"ok-3\"]}"))
+    (let ((rm (invoke dir (list exe "--engine" "Metrics" "--prompts-json" pf-m "--port" (str port-m)
+                                "--launch-bin" wrap-m "--max-tokens" "2" "--warmup-reqs" "0"
+                                "--poisson-qps" "200.0" "--out-json" out-m))))
+      (require (fx= (at rm 0) 0) (cat "live metrics run failed: " (format-sexp rm)))
+      (let* ((dec (j/decode (read-file out-m)))
+             (wl (j/jget-map (cdr dec) "workloads" (map)))
+             (w1 (j/jget-map wl "W1_c1" (map)))
+             (w2 (j/jget-map wl "W2_c16" (map)))
+             (w2-64 (j/jget-map wl "W2_c64" (map)))
+             (w4 (j/jget-map wl "W4_poisson_200.0qps" (map)))
+             (cpu1 (j/jget-f64 w1 "cpu_pct" 0.0))
+             (q64 (j/jget-f64 w2-64 "qps" 0.0))
+             (w64-s (j/jget-f64 w2-64 "wall_s" 1.0))
+             (root-rss-s (let ((s (read-file root-rss-f)))
+                           (if (and (fx> (len s) 0) (fx= (byte s (fx- (len s) 1)) 10))
+                             (sub s 0 (fx- (len s) 1))
+                             s)))
+             (root-rss (or (core/parse-strict-f64 root-rss-s) 0.0)))
+        ;; 1 busy core burning ~600ms -> ~90-100% CPU (must be in (25, 250)%, killing 0x, 0.1x, AND 10x mutants!).
+        (require (and (f64> cpu1 25.0) (f64< cpu1 250.0))
+                 (cat "expected W1 single-core CPU% in (25, 250)%, got " (f64->str cpu1)))
+        (require (f64> (j/jget-f64 w1 "rss_mb" 0.0) (f64+ root-rss 30.0))
+                 (cat "expected child-tree RSS (" (f64->str (j/jget-f64 w1 "rss_mb" 0.0))
+                      " MB) > root-only RSS (" (f64->str root-rss) " MB) + 30 MB"))
+        (require (f64> (j/jget-f64 w2 "ttft_p99_ms" 0.0) (j/jget-f64 w2 "ttft_p95_ms" 0.0))
+                 "expected live W2_c16 ttft_p99_ms > ttft_p95_ms")
+        ;; W2_c64 had 2 ok + 2 failed -> qps must equal 2/wall_s (strictly < 3/wall_s, kills failed-included qps mutant!).
+        (require (and (fx= (j/jget-int w2-64 "ok_reqs" -1) 2)
+                      (fx= (j/jget-int w2-64 "total_reqs" -1) 4)
+                      (f64> q64 (f64/ 1.5 w64-s))
+                      (f64< q64 (f64/ 2.5 w64-s)))
+                 (cat "expected W2_c64 qps to exclude failed reqs (~2/wall_s): qps=" (f64->str q64) " wall_s=" (f64->str w64-s)))
+        (require (and (fx= (j/jget-int w4 "ok_reqs" -1) 4)
+                      (fx= (j/jget-int w4 "exact_max_tok_reqs" -1) 3)
+                      (fx= (j/jget-int w4 "slo_good_reqs" -1) 2)
+                      (f64= (j/jget-f64 w4 "goodput_pct" 0.0) 50.0))
+                 (cat "expected W4 SLO goodput=50% (2/4), got: " (format-sexp w4)))))))
+
+;; 12C. Live W4 open-loop Poisson spread, >=18ms median TTFT (>2ms early-send guard), W4 p99>p95>p50, & intended-arrival TTFT (SIGSTOP/SIGCONT).
+(def- check-w4-poisson-live ((exe str) (srv-bin str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((srv (start-mock-server srv-bin dir "w4live"))
+         (port (cdr srv)))
+    (unwind-protect
+      (progn
+        ;; 12C-i: 20 W4 prompts @ 20 qps (18 [SLEEP-20] + 1 [SLEEP-40] + 1 [SLEEP-120]):
+        ;;   - wall_s >= 0.9 * offsets[19] (kills concurrent t=0 burst mutant!)
+        ;;   - ttft_p50_ms >= 18.0 (checks 20ms [SLEEP-20] floor, catching >2ms early-send/burst; does not catch <2ms sub-ms jitter)
+        ;;   - ttft_p99_ms > ttft_p95_ms > ttft_p50_ms (kills W4 percentile mutants!)
+        ;;   - out_tok_s matches 20 * 16 / wall_s (kills W4 1-token mutant!)
+        (let* ((pf1 (cat dir "/w4_spread.json"))
+               (out1 (cat dir "/w4_spread_out.json"))
+               (w4-items (append (list "\"[SLEEP-120] p0\"" "\"[SLEEP-40] p1\"")
+                                 (list "\"[SLEEP-20] p2\"" "\"[SLEEP-20] p3\"" "\"[SLEEP-20] p4\"" "\"[SLEEP-20] p5\""
+                                       "\"[SLEEP-20] p6\"" "\"[SLEEP-20] p7\"" "\"[SLEEP-20] p8\"" "\"[SLEEP-20] p9\""
+                                       "\"[SLEEP-20] p10\"" "\"[SLEEP-20] p11\"" "\"[SLEEP-20] p12\"" "\"[SLEEP-20] p13\""
+                                       "\"[SLEEP-20] p14\"" "\"[SLEEP-20] p15\"" "\"[SLEEP-20] p16\"" "\"[SLEEP-20] p17\""
+                                       "\"[SLEEP-20] p18\"" "\"[SLEEP-20] p19\"")))
+               (offs (core/poisson-offsets 20 20.0 42))
+               (last-off (f64-vec-ref offs 19)))
+          (write-file pf1
+            (cat "{\"W1\":[\"a\"],\"W2_c16\":[\"b\"],\"W2_c64\":[\"c\"],\"W2_c128\":[\"d\"],\"W3\":[\"e\"],"
+                 "\"W4\":[" (string-join w4-items ",") "]}"))
+          (let ((r1 (invoke dir (list exe "--engine" "W4Spread" "--prompts-json" pf1 "--port" (str port)
+                                      "--max-tokens" "16" "--warmup-reqs" "0" "--poisson-qps" "20.0"
+                                      "--out-json" out1))))
+            (require (fx= (at r1 0) 0) (cat "W4 spread run failed: " (format-sexp r1)))
+            (let* ((dec (j/decode (read-file out1)))
+                   (wl (j/jget-map (cdr dec) "workloads" (map)))
+                   (w4 (j/jget-map wl "W4_poisson_20.0qps" (map)))
+                   (ws (j/jget-f64 w4 "wall_s" 0.0))
+                   (p50 (j/jget-f64 w4 "ttft_p50_ms" 0.0))
+                   (p95 (j/jget-f64 w4 "ttft_p95_ms" 0.0))
+                   (p99 (j/jget-f64 w4 "ttft_p99_ms" 0.0))
+                   (ots (j/jget-f64 w4 "out_tok_s" 0.0))
+                   (exp-ots (f64/ 320.0 ws)))
+              (require (fx= (j/jget-int w4 "ok_reqs" -1) 20) "W4 spread 20/20 ok")
+              (require (f64> ws (f64* last-off 0.90))
+                       (cat "W4 arrivals bunched at t=0: wall_s=" (f64->str ws) " want >= " (f64->str (f64* last-off 0.90))))
+              (require (not (f64< p50 18.0))
+                       (cat "W4 sent early before intended arrival: ttft_p50_ms=" (f64->str p50)))
+              (require (and (f64> p99 p95) (f64> p95 p50))
+                       (cat "W4 must have distinct p99 > p95 > p50: " (f64->str p99) "/" (f64->str p95) "/" (f64->str p50)))
+              (require (and (f64> ots (f64* exp-ots 0.90)) (f64< ots (f64* exp-ots 1.10)))
+                       (cat "W4 multi-token out_tok_s mismatch: got=" (f64->str ots) " want=" (f64->str exp-ots))))))
+        ;; 12C-ii: Intended-arrival TTFT != send-time TTFT (SIGSTOP for 350ms right after W4 prompt 0 arrives!):
+        ;;   - Prompts 1..7 wake ~150..350ms AFTER intended_t0 while server responds in ~2ms after t_send.
+        ;;   - True code (TTFT = first_tok - intended_t0): ttft_p95_ms >= 100ms!
+        ;;   - Mutant (TTFT = first_tok - t_send): ttft_p95_ms ~ 2ms -> KILLED!
+        (let* ((markf (cat dir "/w4_started.mark"))
+               (pf2 (cat dir "/w4_intended.json"))
+               (out2 (cat dir "/w4_intended_out.json")))
+          (write-file pf2
+            (cat "{\"W1\":[\"a\"],\"W2_c16\":[\"b\"],\"W2_c64\":[\"c\"],\"W2_c128\":[\"d\"],\"W3\":[\"e\"],"
+                 "\"W4\":[" (j/encode (cat "[MARK:" markf "] p0"))
+                 ",\"p1\",\"p2\",\"p3\",\"p4\",\"p5\",\"p6\",\"p7\"]}"))
+          (let ((r2 (invoke dir
+                      (list "bash" "-c"
+                            (cat "set -eu; mf=$1; shift; rm -f -- \"$mf\"; "
+                                 "\"$@\" & pid=$!; "
+                                 "i=0; while [ $i -lt 200 ]; do [ -s \"$mf\" ] && break; kill -0 \"$pid\" 2>/dev/null || break; sleep 0.01; i=$((i+1)); done; "
+                                 "kill -s STOP -- \"$pid\" 2>/dev/null || true; "
+                                 "sleep 0.35; "
+                                 "kill -s CONT -- \"$pid\" 2>/dev/null || true; "
+                                 "rc=0; wait \"$pid\" || rc=$?; exit \"$rc\"")
+                            "bash" markf exe
+                            "--engine" "W4Intended" "--prompts-json" pf2 "--port" (str port)
+                            "--max-tokens" "4" "--warmup-reqs" "0" "--poisson-qps" "25.0"
+                            "--out-json" out2))))
+            (require (fx= (at r2 0) 0) (cat "W4 SIGSTOP/SIGCONT run failed: " (format-sexp r2)))
+            (let* ((dec (j/decode (read-file out2)))
+                   (wl (j/jget-map (cdr dec) "workloads" (map)))
+                   (w4 (j/jget-map wl "W4_poisson_25.0qps" (map)))
+                   (p95 (j/jget-f64 w4 "ttft_p95_ms" 0.0)))
+              (require (and (fx= (j/jget-int w4 "ok_reqs" -1) 8) (f64> p95 100.0))
+                       (cat "W4 TTFT must measure from intended arrival (>=100ms under 350ms pause), got p95=" (f64->str p95)))))))
+      (stop-mock-server (car srv)))))
+
+;; 13. Compiled ELF bind-mounted /proc tests (preflighted per AGENTS.md:22; 0 skips on standard Linux hosts normal & unshare -r!).
+(def- run-fake-proc-case ((exe str) (dir str) (fproc str) (limits-txt str) (fdinfo-txt str)
+                          (want-rc i64) (redir str) (lbl str)) -> bool (!fs !exec)
+  (write-file (cat fproc "/self/limits") limits-txt)
+  (write-file (cat fproc "/self/fdinfo/1") fdinfo-txt)
+  (let* ((outf (cat dir "/fproc_out.txt"))
+         (r (invoke dir
+              (list "unshare" "-rm" "sh" "-c"
+                    (cat "set -eu; mount --bind \"$1\" /proc; shift; "
+                         "rc=0; \"$@\" " redir "\"" outf "\" || rc=$?; exit \"$rc\"")
+                    "sh" fproc exe "--help"))))
+    (require (fx= (at r 0) want-rc)
+             (cat "bind-mounted /proc [" lbl "] expected rc=" (str want-rc) ", got " (format-sexp r)))))
+
+;; Returns number of skipped checks (0 when unshare -rm bind-mount /proc works).
+(def- check-bind-mounted-proc ((exe str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fproc (cat dir "/fakeproc")))
+    (tool! (list "mkdir" "-p" (cat fproc "/self/fdinfo")))
+    (if (not (preflight-unshare-rm dir fproc))
+      1
+      (let* ((ok-lim "Limit                     Soft Limit           Hard Limit           Units\nMax file size             100000               100000               bytes\n")
+             (i64-lim "Max file size             9223372036854775807  9223372036854775807  bytes\n")
+             (u64-lim "Max file size             4096                 9223372036854775808  bytes\n")
+             (u64-max "Max file size             4096                 18446744073709551614 bytes\n")
+             (u64-inf "Max file size             4096                 18446744073709551615 bytes\n")
+             (ok-fi "pos:\t0\nflags:\t02\n")
+             (help-len (len (cat (core/help-text) "\n")))
+             (cap (fx+ help-len 512))
+             (cap-s (str cap))
+             (cap-lim (cat "Max file size             " cap-s "                 " cap-s "                 bytes\n"))
+             (f-ovr-pre (cat dir "/fproc_ovr_pre.txt"))
+             (f-ovr-zero (cat dir "/fproc_ovr_zero.txt")))
+        ;; Malformed /proc/self/limits -> fail closed (exit 1)!
+        (run-fake-proc-case exe dir fproc "Max file size             200                  100                  bytes\n" ok-fi 1 ">" "limits soft > hard")
+        (run-fake-proc-case exe dir fproc "Max file size             unlimited            100                  bytes\n" ok-fi 1 ">" "limits unlimited soft + finite hard")
+        (run-fake-proc-case exe dir fproc "Max file size             100000               100000               bytes\r\n" ok-fi 1 ">" "limits CRLF")
+        (run-fake-proc-case exe dir fproc (cat ok-lim ok-lim) ok-fi 1 ">" "limits duplicate row")
+        (run-fake-proc-case exe dir fproc (cat ok-lim "  Max file size           100000               100000               bytes\n") ok-fi 1 ">" "limits indented duplicate row")
+        (run-fake-proc-case exe dir fproc "Max file size             100000               100000               bytes" ok-fi 1 ">" "limits truncated no LF")
+        (run-fake-proc-case exe dir fproc u64-inf ok-fi 1 ">" "limits hard == UINT64_MAX rejected")
+        (run-fake-proc-case exe dir fproc u64-lim ok-fi 0 ">" "limits valid u64 hard 2^63 accepted")
+        (run-fake-proc-case exe dir fproc u64-max ok-fi 0 ">" "limits valid u64 hard UINT64_MAX-1 accepted")
+        ;; Malformed /proc/self/fdinfo/1 -> fail closed (exit 1)!
+        (run-fake-proc-case exe dir fproc ok-lim "pos: 0\npos:\t0\nflags:\t02\n" 1 ">" "fdinfo malformed pos before canonical")
+        (run-fake-proc-case exe dir fproc ok-lim "pos:\t0\nflags:\t09\nflags:\t02\n" 1 ">" "fdinfo malformed flags before canonical")
+        (run-fake-proc-case exe dir fproc ok-lim "pos:\t0\nflags:\t0100000000000000000000\n" 1 ">" "fdinfo octal 2^60 overflow")
+        ;; Valid INT64_MAX pos overflow check vs valid pos=0!
+        (run-fake-proc-case exe dir fproc i64-lim "pos:\t9223372036854775800\nflags:\t02\n" 1 "1<>" "fdinfo pos near INT64_MAX overflow rejected")
+        (run-fake-proc-case exe dir fproc i64-lim ok-fi 0 "1<>" "fdinfo valid INT64_MAX limits + pos=0 accepted")
+        ;; Live ELF fake-/proc regression (Sol M1): overwide flags:\t040000000000\n on append targets at REAL RLIMIT_FSIZE
+        ;; MUST fail closed with exit 1, 0 stdout bytes written, and 0 SIGXFSZ (rc != 153)!
+        (write-file (cat fproc "/self/limits") cap-lim)
+        (write-file (cat fproc "/self/fdinfo/1") "pos:\t0\nflags:\t040000000000\n")
+        (tool! (list "truncate" "-s" cap-s f-ovr-pre))
+        (tool! (list "truncate" "-s" "0" f-ovr-zero))
+        (let ((r-pre (invoke dir
+                       (list "unshare" "-rm" "sh" "-c"
+                             (cat "set -eu; mount --bind \"$1\" /proc; shift; "
+                                  "rc=0; env --default-signal=XFSZ prlimit --fsize=" cap-s ": -- \"$@\" >>\"" f-ovr-pre "\" || rc=$?; exit \"$rc\"")
+                             "sh" fproc exe "--help")))
+              (r-z (invoke dir
+                     (list "unshare" "-rm" "sh" "-c"
+                           (cat "set -eu; mount --bind \"$1\" /proc; shift; "
+                                "rc=0; env --default-signal=XFSZ prlimit --fsize=" cap-s ": -- \"$@\" >>\"" f-ovr-zero "\" || rc=$?; exit \"$rc\"")
+                           "sh" fproc exe "--help"))))
+          (require (and (fx= (at r-pre 0) 1) (fx= (nth 0 (sys-lstat f-ovr-pre)) cap))
+                   (cat "overwide flags 040000000000 on pre-filled >>file at real RLIMIT_FSIZE must exit 1 with 0 bytes appended (no SIGXFSZ 153): "
+                        (format-sexp r-pre)))
+          (require (and (fx= (at r-z 0) 1) (fx= (nth 0 (sys-lstat f-ovr-zero)) 0))
+                   (cat "overwide flags 040000000000 on empty >>file at real RLIMIT_FSIZE must exit 1 with 0 stdout bytes: "
+                        (format-sexp r-z))))
+        0))))
+
+;; Runs all build, pure, live, and fault-probe suites inside a private mode-0700 temp directory.
+;; Returns total skip count (0 on standard Linux hosts normal and unshare -r).
+(def- run-all ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((exe (cat dir "/bench_harness"))
+         (stock-exe (cat dir "/bench_harness_stock"))
+         (srv-bin (cat dir "/mock_oai_server"))
+         (prompts-path (cat dir "/prompts.json"))
+         (core-obj (cat dir "/core.o"))
+         (checks-obj (cat dir "/checks.o")))
+    ;; Strict --caps none -O2 --verify-ir compilation of pure core & pure checks
+    (compile-aln (list "--lib-dir" "lib" "--lib-dir" "bench/ml/serve" "--caps" "none" "-O2" "--verify-ir" "--lib")
+                 "bench/ml/serve/bench_harness_core.aln" "--out-obj" core-obj)
+    (compile-aln (list "--lib-dir" "lib" "--lib-dir" "bench/ml/serve" "--lib-dir" "tests/ml/serve"
+                       "--caps" "none" "-O2" "--verify-ir" "--lib")
+                 "tests/ml/serve/bench_harness_core_checks.aln" "--out-obj" checks-obj)
+    ;; Strict compilation of bench_harness.aln: BOTH --acr -O2 AND non-ACR -O2 --verify-ir
+    (compile-aln (list "--acr" "-O2" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve")
+                 "bench/ml/serve/bench_harness.aln" "--bin" exe)
+    (compile-aln (list "-O2" "--verify-ir" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve")
+                 "bench/ml/serve/bench_harness.aln" "--bin" stock-exe)
+    ;; Compile Pure Alien ACR mock OpenAI server
+    (compile-aln (list "--acr" "-O2" "--lib-dir" "lib")
+                 "tests/ml/serve/bench_harness_mock_server.aln" "--bin" srv-bin)
+    ;; Verify thinned Python tokenizer helper compiles cleanly without dirtying the repo with __pycache__
+    (tool! (list "python3" "-B" "-c"
+                 "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)"
+                 "bench/ml/serve/bench_harness.py" (cat dir "/bench_harness.pyc")))
+    ;; Write sample prompts JSON fixture
+    (write-file prompts-path (checks/sample-prompts-json))
+    ;; Execute all suites
+    (check-timed-100k-selection)
+    (check-timed-sse-header-1byte)
+    (check-cli-e2e exe dir)
+    (check-live-benchmark exe srv-bin dir prompts-path)
+    (check-launch-lifecycle exe srv-bin dir prompts-path)
+    (check-live-sse-faults exe srv-bin dir)
+    (check-unsearchable-cwd exe srv-bin dir prompts-path)
+    (let ((sk1 (check-atomic-out-probes exe srv-bin dir prompts-path)))
+      (check-stdio-guards exe dir)
+      (check-slow-nvidia-smi-and-w4 exe srv-bin dir)
+      (check-signal-aborts exe srv-bin dir prompts-path)
+      (check-pgid-and-setsid-teardown exe srv-bin dir prompts-path)
+      (check-server-log-hardening exe srv-bin dir prompts-path)
+      (check-tokenizer-hardening exe srv-bin dir)
+      (check-keepalive-and-live-metrics exe srv-bin dir)
+      (check-w4-poisson-live exe srv-bin dir)
+      (fx+ sk1 (check-bind-mounted-proc exe dir)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_cwd (safe-cwd))
+         (_chk (checks/checks))
+         (skips (with-private-tmp "bench-harness-test" (lambda ((dir str)) -> i64 (run-all dir)))))
+    (if (fx= skips 0)
+      (print "ML_SERVE_BENCH_HARNESS_ALL_PASSED (0 skips)")
+      (print (cat "ML_SERVE_BENCH_HARNESS_PASSED-WITH-SKIPS (" (str skips) " skips)")))
+    0))

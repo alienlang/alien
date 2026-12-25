@@ -1,0 +1,628 @@
+;;; tests/ml/serve/bench_harness_core_checks.aln -- Capability-free pure tests for bench_harness_core.aln
+;;; Compiles cleanly with:
+;;;   build/alien --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve \
+;;;     --strict-types --caps none -O2 --verify-ir --lib \
+;;;     --file tests/ml/serve/bench_harness_core_checks.aln --out-obj <out.o>
+
+(module bench_harness_core_checks
+  (import bench_harness_core :as core)
+  (import result :as res)
+  (import sjson :as j)
+
+  (export checks sample-prompts-json)
+
+  (type StrList (list str))
+
+  ;; Raises with a clear diagnostic label on first failed assertion.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "bench_harness_core: " label))))
+
+  ;; Builds a string of `n` copies of `unit` using O(n) !strbuf.
+  (def- repeat-str-loop ((sb !strbuf) (unit str) (rem i64)) -> str
+    (if (fx<= rem 0)
+      (strbuf-to-str sb)
+      (repeat-str-loop (strbuf-push-str! sb unit) unit (fx- rem 1))))
+
+  (def- repeat-str ((unit str) (n i64)) -> str
+    (if (fx<= n 0) "" (repeat-str-loop (strbuf-new (fx* (len unit) n)) unit n)))
+
+  ;; Minimal valid prompts JSON fixture usable by both core checks and integration tests.
+  (def sample-prompts-json () -> str
+    (cat "{\"W1\":[\"[W1-COLD req-0] p0\",\"[W1-COLD req-1] p1\"],"
+         "\"W2_c16\":[\"[W2-C16 req-0] p0\",\"[W2-C16 req-1] p1\",\"[W2-C16 req-2] p2\",\"[W2-C16 req-3] p3\"],"
+         "\"W2_c64\":[\"[W2-C64 req-0] p0\",\"[W2-C64 req-1] p1\",\"[W2-C64 req-2] p2\",\"[W2-C64 req-3] p3\"],"
+         "\"W2_c128\":[\"[W2-C128 req-0] p0\",\"[W2-C128 req-1] p1\",\"[W2-C128 req-2] p2\",\"[W2-C128 req-3] p3\"],"
+         "\"W3\":[\"[W3-SHARED-SYS] query 0\",\"[W3-SHARED-SYS] query 1\",\"[W3-SHARED-SYS] query 2\"],"
+         "\"W4\":[\"[W4-POISSON req-0] p0\",\"[W4-POISSON req-1] p1\",\"[W4-POISSON req-2] p2\",\"[W4-POISSON req-3] p3\"]}"))
+
+  ;; ---- 1. CLI parser checks ----
+
+  (def- expect-bad-cli ((argv StrList) (label str)) -> bool
+    (match (core/parse-args argv)
+      ((core/Bad _m) t)
+      ((core/Help) (require nil (cat "expected Bad, got Help: " label)))
+      ((core/Run _a) (require nil (cat "expected Bad, got Run: " label)))))
+
+  (def- expect-help-cli ((argv StrList) (label str)) -> bool
+    (match (core/parse-args argv)
+      ((core/Help) t)
+      ((core/Bad m) (require nil (cat "expected Help, got Bad(" m "): " label)))
+      ((core/Run _a) (require nil (cat "expected Help, got Run: " label)))))
+
+  (def- check-cli () -> bool
+    (let ((base (list "--engine" "AlienServe" "--prompts-json" "p.json" "--port" "8000" "--out-json" "o.json")))
+      (expect-help-cli (list "--help") "--help")
+      (expect-help-cli (list "-h") "-h")
+      (expect-help-cli (list "--port" "8080" "--help") "--port 8080 --help")
+      (expect-bad-cli (list "--help" "--bogus") "--help --bogus")
+      (expect-bad-cli (list "-h" "--help") "duplicate help")
+      (expect-bad-cli (list "--help=1") "--help with value")
+      (expect-bad-cli (list "--port" "0" "--help") "invalid port with --help")
+      (expect-bad-cli (list "--server-pid" "42" "--launch-bin" "/bin/true" "--help") "pid + launch-bin with --help")
+      (expect-bad-cli (list "--launch-arg=--port" "--help") "launch-arg without launch-bin with --help")
+      (expect-bad-cli (list "--server-log" "srv.log" "--help") "server-log without launch-bin with --help")
+      (expect-bad-cli (list "--out-json" "a\nb.json" "--help") "LF in --out-json with --help")
+      (expect-bad-cli (list "--out-json" "a\rb.json" "--help") "CR in --out-json with --help")
+      (expect-bad-cli (list "--out-json" (cat "a" (bytes-byte 1) "b.json") "--help") "CTL in --out-json with --help")
+      (expect-bad-cli (list "--out-json" (cat "a" (bytes-byte 128) "b.json") "--help") "bad UTF-8 in --out-json with --help")
+      (expect-bad-cli (list "--out-json" "dir/" "--help") "trailing slash in --out-json with --help")
+      (expect-bad-cli (list "--out-json" "." "--help") "dot in --out-json with --help")
+      (expect-bad-cli (list "--out-json" ".." "--help") "dotdot in --out-json with --help")
+      (expect-bad-cli (list "--engine" "bad\neng" "--help") "LF in --engine with --help")
+      (expect-bad-cli (list "--engine" "bad\reng" "--help") "CR in --engine with --help")
+      (expect-bad-cli (list "--engine" (cat "bad" (bytes-byte 1)) "--help") "CTL in --engine with --help")
+      (expect-bad-cli (list "--engine" (cat "bad" (bytes-byte 128)) "--help") "bad UTF-8 in --engine with --help")
+      (expect-bad-cli (list "--engine=" "--help") "empty --engine with --help")
+      (expect-bad-cli nil "missing all required")
+      (expect-bad-cli (list "--engine" "E" "--port" "8000" "--out-json" "o.json") "missing model-dir and prompts-json")
+      (expect-bad-cli (append base (list "positional")) "positional arg")
+      (expect-bad-cli (append base (list "--unknown" "1")) "unknown flag")
+      (expect-bad-cli (append base (list "--port" "8001")) "duplicate --port")
+      (expect-bad-cli (append base (list "--out" "o2.json")) "duplicate --out vs --out-json")
+      (expect-bad-cli (list "--engine" "-dash" "--prompts-json" "p.json" "--port" "8000" "--out" "o.json") "dash-leading value")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "65536" "--out" "o.json") "port > 65535")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "18446744073709551617" "--out" "o.json") "port u64 overflow")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "8000" "--ready-timeout" "99999999999999999999999" "--out" "o.json") "timeout overflow")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "8000" "--poisson-qps" "0" "--out" "o.json") "qps 0")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "8000" "--poisson-qps" "1e-7" "--out" "o.json") "qps below 1e-6")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "8000" "--poisson-qps" "100000.1" "--out" "o.json") "qps above 100000")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "8000" "--poisson-qps=-5.0" "--out" "o.json") "negative qps")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "8000" "--poisson-qps" "NaN" "--out" "o.json") "NaN qps")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "8000" "--poisson-qps" "1e400" "--out" "o.json") "Inf qps")
+      (expect-bad-cli (list "--engine" "E" "--prompts-json" "p.json" "--port" "8000" "--host" "bad host" "--out" "o.json") "host with space")
+      (expect-bad-cli (append base (list "--server-pid" "42" "--launch-bin" "/bin/true")) "pid + launch-bin")
+      (expect-bad-cli (append base (list "--launch-arg=--port")) "launch-arg without launch-bin")
+      (expect-bad-cli (append base (list "--server-log" "srv.log")) "server-log without launch-bin")
+      (expect-bad-cli (list "--engine=" "--prompts-json" "p.json" "--port" "8000" "--out" "o.json") "empty engine")
+      (match (core/parse-args (append base (list "--poisson-qps" "1e-6")))
+        ((core/Run a) (require (f64= (core/args-poisson-qps a) 1e-6) "min qps 1e-6 accepted"))
+        ((core/Help) (require nil "unexpected Help for 1e-6"))
+        ((core/Bad m) (require nil (cat "unexpected Bad for 1e-6: " m))))
+      (match (core/parse-args (append base (list "--launch-bin" "/bin/srv" "--launch-arg=--port" "--launch-arg" "8000" "--poisson-qps=25.5")))
+        ((core/Run a)
+         (require (and (equal (core/args-engine a) "AlienServe")
+                       (fx= (core/args-port a) 8000)
+                       (equal (core/args-out-json a) "o.json")
+                       (equal (core/args-launch-bin a) "/bin/srv")
+                       (equal (core/args-launch-args a) (list "--port" "8000"))
+                       (f64= (core/args-poisson-qps a) 25.5)
+                       (fx> (core/min-report-bytes a) 3072))
+                  "valid full CLI parse + realistic min-report-bytes > 3072"))
+        ((core/Help) (require nil "unexpected Help"))
+        ((core/Bad m) (require nil (cat "unexpected Bad: " m))))))
+
+  ;; ---- 2. Output path validation checks (including control bytes & RFC 3629 UTF-8) ----
+
+  (def- check-out-paths () -> bool
+    (require (not (core/out-path-valid-p "")) "empty path")
+    (require (not (core/out-path-valid-p "/")) "root slash")
+    (require (not (core/out-path-valid-p "out/")) "trailing slash")
+    (require (not (core/out-path-valid-p ".")) "dot")
+    (require (not (core/out-path-valid-p "..")) "dotdot")
+    (require (not (core/out-path-valid-p "dir/.")) "dir/.")
+    (require (not (core/out-path-valid-p "dir/..")) "dir/..")
+    (require (not (core/out-path-valid-p (cat "a" (bytes-byte 0) "b"))) "NUL byte")
+    (require (not (core/out-path-valid-p "a\nb.json")) "LF byte rejected")
+    (require (not (core/out-path-valid-p "a\rb.json")) "CR byte rejected")
+    (require (not (core/out-path-valid-p "a\tb.json")) "TAB byte rejected")
+    (require (not (core/out-path-valid-p (cat "a" (bytes-byte 1) "b.json"))) "SOH control byte rejected")
+    (require (not (core/out-path-valid-p (cat "a" (bytes-byte 31) "b.json"))) "US control byte rejected")
+    (require (not (core/out-path-valid-p (cat "a" (bytes-byte 127) "b.json"))) "DEL byte rejected")
+    (require (not (core/out-path-valid-p (cat "a" (bytes-byte 128) "b.json"))) "lone UTF-8 continuation rejected")
+    (require (not (core/out-path-valid-p (cat "a" (bytes-byte 192) (bytes-byte 175) "b.json"))) "overlong UTF-8 rejected")
+    (require (not (core/out-path-valid-p (cat "a" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "b.json"))) "UTF-16 surrogate rejected")
+    (require (not (core/out-path-valid-p (cat "a" (bytes-byte 226) (bytes-byte 130) ".json"))) "truncated UTF-8 rejected")
+    (require (not (core/out-path-valid-p (cat "a" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) ".json"))) "UTF-8 > U+10FFFF rejected")
+    (require (core/out-path-valid-p (cat "out_caf" (bytes-byte 195) (bytes-byte 169) ".json")) "valid UTF-8 path accepted")
+    (require (core/out-path-valid-p "out.json") "simple file")
+    (require (core/out-path-valid-p "a/b/out.json") "nested file")
+    (require (core/out-path-valid-p "/dev/shm/out.json") "absolute file")
+    (require (core/out-path-valid-p "dir/.hidden") "dotfile")
+    (require (core/out-path-valid-p "dir/..json") "leading dotdot filename"))
+
+  ;; ---- 2b. Exact BigInt IEEE-754 binary64 ties-to-even rounding checks ----
+
+  (def- check-round-exact ((x f64) (p i64) (want f64) (lbl str)) -> bool
+    (let ((got (core/round-decimals x p)))
+      (require (= (f64->bits got) (f64->bits want))
+               (cat "round-decimals " lbl ": got=" (f64->str got) " want=" (f64->str want)))))
+
+  (def- check-exact-rounding () -> bool
+    (let ((nz (f64* -1.0 0.0)))
+      (check-round-exact 0.5 0 0.0 "0.5 -> +0.0")
+      (check-round-exact 1.5 0 2.0 "1.5 -> 2.0")
+      (check-round-exact 2.5 0 2.0 "2.5 -> 2.0")
+      (check-round-exact -0.5 0 0.0 "-0.5 -> +0.0 (normalized)")
+      (check-round-exact -1.5 0 -2.0 "-1.5 -> -2.0")
+      (check-round-exact -2.5 0 -2.0 "-2.5 -> -2.0")
+      (check-round-exact nz 2 0.0 "-0.0 -> +0.0")
+      (check-round-exact 0.125 2 0.12 "0.125 -> 0.12")
+      (check-round-exact 1.115 2 1.11 "1.115 -> 1.11")
+      (check-round-exact 3.125 2 3.12 "3.125 -> 3.12")
+      (check-round-exact 2.675 2 2.67 "2.675 -> 2.67")
+      (check-round-exact 0.375 2 0.38 "0.375 -> 0.38")
+      ;; [2^-23, 2^-11) exact binary64 boundaries matching Python round() bit-for-bit
+      (check-round-exact 1.1920928955078125e-7 6 0.0 "2^-23 @ 6 -> 0.0")
+      (check-round-exact 4.76837158203125e-7 6 0.0 "2^-21 @ 6 -> 0.0")
+      (check-round-exact 9.5367431640625e-7 6 1e-6 "2^-20 @ 6 -> 1e-6")
+      (check-round-exact 5e-7 6 0.0 "5e-7 @ 6 -> 0.0")
+      (check-round-exact 1.5e-6 6 2e-6 "1.5e-6 @ 6 -> 2e-6")
+      (check-round-exact 2.5e-6 6 3e-6 "2.5e-6 @ 6 -> 3e-6")
+      (check-round-exact 1.9073486328125e-6 6 2e-6 "2^-19 @ 6 -> 2e-6")
+      (check-round-exact 3.814697265625e-6 6 4e-6 "2^-18 @ 6 -> 4e-6")
+      (check-round-exact 7.62939453125e-6 5 1e-5 "2^-17 @ 5 -> 1e-5")
+      (check-round-exact 1.52587890625e-5 5 2e-5 "2^-16 @ 5 -> 2e-5")
+      (check-round-exact 3.0517578125e-5 5 3e-5 "2^-15 @ 5 -> 3e-5")
+      (check-round-exact 6.103515625e-5 4 0.0001 "2^-14 @ 4 -> 0.0001")
+      (check-round-exact 0.0001220703125 4 0.0001 "2^-13 @ 4 -> 0.0001")
+      (check-round-exact 0.000244140625 3 0.0 "2^-12 @ 3 -> 0.0")
+      (check-round-exact 0.000244140625 4 0.0002 "2^-12 @ 4 -> 0.0002")
+      (check-round-exact 0.000244140625 6 0.000244 "2^-12 @ 6 -> 0.000244")
+      (check-round-exact 0.00048828125 3 0.0 "2^-11 @ 3 -> 0.0")
+      (check-round-exact 0.00048828125 4 0.0005 "2^-11 @ 4 -> 0.0005")
+      (check-round-exact 0.0005 3 0.001 "0.0005 @ 3 -> 0.001")
+      (check-round-exact 0.0015 3 0.002 "0.0015 @ 3 -> 0.002")
+      (check-round-exact 0.0025 3 0.003 "0.0025 @ 3 -> 0.003")
+      ;; Extreme magnitudes without +Inf overflow or double-rounding
+      (check-round-exact 1e308 2 1e308 "1e308 @ 2 no +Inf overflow")
+      (check-round-exact -1e308 6 -1e308 "-1e308 @ 6 no -Inf overflow")
+      (check-round-exact 35184372088832.0078125 6 35184372088832.0078125 "2^45 + 2^-7 exact")
+      t))
+
+  ;; ---- 3. Linear-time selection (40,000 sorted + reverse + constant) & -0.0 normalization ----
+
+  (def- build-sorted-f64-loop ((i i64) (n i64) (rev bool) (acc (list f64))) -> f64-vec
+    (if (fx>= i n)
+      (f64-vec-from-list acc)
+      (let ((v (f64 (if rev i (fx- (fx- n 1) i)))))
+        (build-sorted-f64-loop (fx+ i 1) n rev (cons v acc)))))
+
+  (def- check-selection-and-neg-zero () -> bool
+    (let* ((nz (f64* -1.0 0.0))
+           (n40k 40000)
+           (asc (build-sorted-f64-loop 0 n40k nil nil))
+           (desc (build-sorted-f64-loop 0 n40k t nil))
+           (p50a (core/select-percentile asc 50.0))
+           (p95a (core/select-percentile asc 95.0))
+           (p99a (core/select-percentile asc 99.0))
+           (p50d (core/select-percentile desc 50.0))
+           (p99d (core/select-percentile desc 99.0))
+           (nzv (f64-vec-from-list (list nz nz nz)))
+           (p50nz (core/select-percentile nzv 50.0))
+           (rnz (core/round-decimals -0.0001 2)))
+      ;; Exact Hyndman-Fan type-7 on 0..39999: p50 = 0.5 * 39999 = 19999.5, p95 = 37999.05, p99 = 39599.01
+      (require (f64< (let ((d (f64- p50a 19999.5))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-9) "40k asc p50")
+      (require (f64< (let ((d (f64- p95a 37999.05))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-6) "40k asc p95")
+      (require (f64< (let ((d (f64- p99a 39599.01))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-6) "40k asc p99")
+      (require (f64= p50a p50d) "40k desc matches asc p50")
+      (require (f64= p99a p99d) "40k desc matches asc p99")
+      (require (equal (f64->str (core/norm-zero nz)) "0.0") "norm-zero(-0.0) -> 0.0")
+      (require (equal (j/encode (core/norm-zero nz)) "0.0") "sjson encode norm-zero(-0.0)")
+      (require (equal (f64->str p50nz) "0.0") "percentile(-0.0) -> +0.0")
+      (require (equal (f64->str rnz) "0.0") "round-decimals(-0.0001, 2) -> +0.0")))
+
+  ;; ---- 4. Open-loop Poisson schedule checks ----
+
+  (def- check-monotonic-f64 ((v f64-vec) (i i64) (n i64) (prev f64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((cur (f64-vec-ref v i)))
+        (and (core/f64-finite-p cur)
+             (not (f64< cur prev))
+             (check-monotonic-f64 v (fx+ i 1) n cur)))))
+
+  ;; Checks |got - want| < tol for f64 reference tests.
+  (def- check-f64-near ((got f64) (want f64) (tol f64) (lbl str)) -> bool
+    (let* ((d0 (f64- got want))
+           (ad (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
+      (require (and (core/f64-finite-p got) (f64< ad tol))
+               (cat lbl ": got=" (f64->str got) " want=" (f64->str want)))))
+
+  (def- check-poisson () -> bool
+    (let* ((a (core/poisson-offsets 2000 12.0 42))
+           (b (core/poisson-offsets 2000 12.0 42))
+           (total (f64-vec-ref a 1999))
+           (mean-dt (f64/ total 2000.0))
+           (want (f64/ 1.0 12.0))
+           (ok-sched (core/poisson-offsets 120 12.0 42))
+           (bad-sched (core/poisson-offsets 4 1e-6 42)))
+      ;; Exact IEEE-754 f64-ln checks killing every artanh series coeff (1/3..1/15), ln(2) split, and frexp shift!
+      (require (f64= (core/f64-ln 1.0) 0.0) "f64-ln(1.0) exact 0.0")
+      (check-f64-near (core/f64-ln 2.0) 0.6931471805599453 1e-15 "f64-ln(2.0)")
+      (check-f64-near (core/f64-ln 1.414) 0.34642256747438094 5e-14 "f64-ln(1.414) pins 1/3..1/15 coeffs")
+      (check-f64-near (core/f64-ln 0.708) -0.34531118528841737 5e-14 "f64-ln(0.708) lower boundary")
+      (check-f64-near (core/f64-ln 1e20) 46.051701859880914 1e-12 "f64-ln(1e20) pins +32 shift & ln2 split")
+      (check-f64-near (core/f64-ln 1e-20) -46.051701859880914 1e-12 "f64-ln(1e-20) pins -32 shift & ln2 split")
+      (check-f64-near (core/f64-ln 0.125) -2.0794415416798357 1e-14 "f64-ln(0.125)")
+      (require (not (core/f64-finite-p (core/f64-ln 0.0))) "f64-ln(0.0) is NaN")
+      (require (not (core/f64-finite-p (core/f64-ln -1.0))) "f64-ln(-1.0) is NaN")
+      (require (fx= (f64-vec-len a) 2000) "poisson count")
+      (require (f64= (f64-vec-ref a 0) (f64-vec-ref b 0)) "poisson deterministic [0]")
+      (require (f64= (f64-vec-ref a 1999) (f64-vec-ref b 1999)) "poisson deterministic [1999]")
+      (require (check-monotonic-f64 a 0 2000 0.0) "poisson monotonic non-decreasing")
+      ;; Mean inter-arrival for 2000 Exp(12) draws should easily lie within 15% of 1/12
+      (require (and (f64> mean-dt (f64* want 0.85)) (f64< mean-dt (f64* want 1.15))) "poisson mean rate")
+      ;; Schedule horizon validation: never silently clamp/bunch at 86400s!
+      (require (null (core/validate-poisson-schedule ok-sched 86400.0)) "120 reqs @ 12 qps fits 86400s horizon")
+      (require (not (null (core/validate-poisson-schedule bad-sched 86400.0))) "4 reqs @ 1e-6 qps rejected > 86400s")))
+
+  ;; ---- 5. Strict HTTP/1.1 + SSE parser checks (65535/65536/65537 segmented boundaries, OWS, [DONE], usage, JSON) ----
+
+  (def- sample-sse-body () -> str
+    (cat "data: {\"choices\":[{\"text\":\"Hello\"}]}\n\n"
+         "data: {\"choices\":[{\"text\":\" world\"}]}\n\n"
+         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":2}}\n\n"
+         "data: [DONE]\n\n"))
+
+  ;; Builds an HTTP/1.1 200 header block whose exact byte length INCLUDING "\r\n\r\n" is `total-bytes`.
+  (def- sized-header ((total-bytes i64) (body-len i64)) -> str
+    (let* ((pfx (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str body-len) "\r\nX-Pad: "))
+           (pad-len (fx- total-bytes (fx+ (len pfx) 4))))
+      (cat pfx (repeat-str "a" pad-len) "\r\n\r\n")))
+
+  (def- run-segmented ((hdr str) (body str) (split-at i64)) -> core/ReqOutcome
+    (let* ((wire (cat hdr body))
+           (s0 (core/sse-init 1000000000 1000000000 2))
+           (s1 (core/sse-feed s0 (sub wire 0 split-at) 1010000000))
+           (s2 (core/sse-feed s1 (sub wire split-at (len wire)) 1020000000)))
+      (core/sse-finish s2 1030000000)))
+
+  ;; Feeds `s` in fixed `step`-byte chunks into SseState to exercise linear O(N) line accumulation.
+  (def- feed-chunked-loop ((st core/SseState) (s str) (pos i64) (n i64) (step i64) (t-ns i64)) -> core/SseState
+    (if (fx>= pos n)
+      st
+      (let* ((end0 (fx+ pos step))
+             (end (if (fx< end0 n) end0 n)))
+        (feed-chunked-loop (core/sse-feed st (sub s pos end) t-ns) s end n step (fx+ t-ns 1000)))))
+
+  (def- check-http-sse () -> bool
+    (let* ((body (sample-sse-body))
+           (blen (len body))
+           ;; Exact 65535 and 65536 header boundaries split right inside CRLFCRLF!
+           (h65535 (sized-header 65535 blen))
+           (h65536 (sized-header 65536 blen))
+           (h65537 (sized-header 65537 blen))
+           (o-65535 (run-segmented h65535 body 65533))
+           (o-65536-a (run-segmented h65536 body 65533))
+           (o-65536-b (run-segmented h65536 body 65534))
+           (o-65536-c (run-segmented h65536 body 65535))
+           (o-65536-d (run-segmented h65536 body 65536))
+           (o-65537 (run-segmented h65537 body 65535))
+           ;; Linear OWS test: 20,000 SP/HTAB around header value
+           (ows-hdr (cat "HTTP/1.1 200 OK\r\nContent-Length:" (repeat-str " \t" 10000) (str blen) (repeat-str "\t " 10000) "\r\n\r\n"))
+           (o-ows (run-segmented ows-hdr body 5000))
+           ;; Chunked streaming SSE across multiple segments with timestamps + W4 scheduled t0 != t_send
+           (c1 "data: {\"choices\":[{\"text\":\"A\"}]}\n\n")
+           (c2 "data: {\"choices\":[{\"text\":\"B\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n")
+           (chunked-h "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+           (chk1 (cat "22;ext=1\r\n" c1 "\r\n"))
+           (chk2 (cat "62 ; ok=2\r\n" c2 "\r\n0\r\n\r\n"))
+           ;; t0 = 1000ms (scheduled arrival), t_send = 1050ms, first tok = 1070ms, second = 1085ms, end = 1090ms
+           (sc0 (core/sse-init 1000000000 1050000000 2))
+           (sc1 (core/sse-feed sc0 chunked-h 1051000000))
+           (sc2 (core/sse-feed sc1 chk1 1070000000))
+           (sc3 (core/sse-feed sc2 chk2 1085000000))
+           (o-chk (core/sse-finish sc3 1090000000))
+           ;; Linear O(N) 40 KiB SSE header fed 1 byte at a time!
+           (h40k (sized-header 40960 blen))
+           (st-h40k (feed-chunked-loop (core/sse-init 0 0 2) h40k 0 (len h40k) 1 1000000))
+           (o-h40k (core/sse-finish (core/sse-feed st-h40k body 2000000) 3000000))
+           ;; Exact 65536 and 65537 headers fed 1 byte at a time over final 8 bytes!
+           (st-65536-pre (core/sse-feed (core/sse-init 0 0 2) (sub h65536 0 65528) 1000000))
+           (st-65536-1b (feed-chunked-loop st-65536-pre h65536 65528 65536 1 1500000))
+           (o-65536-1b (core/sse-finish (core/sse-feed st-65536-1b body 2000000) 3000000))
+           (st-65537-pre (core/sse-feed (core/sse-init 0 0 2) (sub h65537 0 65528) 1000000))
+           (o-65537-1b (core/sse-finish (feed-chunked-loop st-65537-pre h65537 65528 65537 1 1500000) 3000000))
+           ;; Multi-token TPOT denominator check: ct=5 -> decode-ms / 4 (NOT / 5)
+           (ct5-body "data: {\"choices\":[{\"text\":\"A\"}]}\n\ndata: {\"choices\":[{\"text\":\"B\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+           (ct5-s0 (core/sse-feed (core/sse-init 1000000000 1000000000 5)
+                                  (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len ct5-body)) "\r\n\r\n") 1001000000))
+           (ct5-s1 (core/sse-feed ct5-s0 "data: {\"choices\":[{\"text\":\"A\"}]}\n\n" 1010000000))
+           (ct5-s2 (core/sse-feed ct5-s1 "data: {\"choices\":[{\"text\":\"B\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n" 1050000000))
+           (o-ct5 (core/sse-finish ct5-s2 1050000000))
+           ;; Linear O(N) long SSE line fragmented into 512-byte chunks (~130 KiB line)
+           (long-body (cat "data: {\"choices\":[{\"text\":\"" (repeat-str "x" 131072) "\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"))
+           (long-wire (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len long-body)) "\r\n\r\n" long-body))
+           (o-long (core/sse-finish (feed-chunked-loop (core/sse-init 0 0 4) long-wire 0 (len long-wire) 512 1000000) 2000000))
+           ;; Missing [DONE]
+           (no-done "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"text\":\"A\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n")
+           (o-nodone (core/sse-finish (core/sse-feed (core/sse-init 0 0 1) no-done 1000000) 2000000))
+           ;; Missing usage.completion_tokens
+           (no-usage "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"text\":\"A\"}]}\n\ndata: [DONE]\n\n")
+           (o-nousage (core/sse-finish (core/sse-feed (core/sse-init 0 0 1) no-usage 1000000) 2000000))
+           ;; Duplicate key in SSE JSON
+           (dup-json "HTTP/1.1 200 OK\r\n\r\ndata: {\"a\":1,\"a\":2}\n\ndata: [DONE]\n\n")
+           (o-dup (core/sse-finish (core/sse-feed (core/sse-init 0 0 1) dup-json 1000000) 2000000))
+           ;; Overflowing bare int in SSE JSON
+           (big-json "HTTP/1.1 200 OK\r\n\r\ndata: {\"usage\":{\"completion_tokens\":99999999999999999999999999999}}\n\ndata: [DONE]\n\n")
+           (o-big (core/sse-finish (core/sse-feed (core/sse-init 0 0 1) big-json 1000000) 2000000))
+           ;; Conflicting Transfer-Encoding + Content-Length
+           (both-hdr "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")
+           (o-both (core/sse-finish (core/sse-feed (core/sse-init 0 0 1) both-hdr 1000000) 2000000))
+           ;; Duplicate Transfer-Encoding
+           (dup-te "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+           (o-dupte (core/sse-finish (core/sse-feed (core/sse-init 0 0 1) dup-te 1000000) 2000000))
+           ;; Bare CR or NUL in status line
+           (cr-status "HTTP/1.1 200 O\rK\r\n\r\n")
+           (o-crst (core/sse-finish (core/sse-feed (core/sse-init 0 0 1) cr-status 1000000) 2000000))
+           (nul-status (cat "HTTP/1.1 200 O" (bytes-byte 0) "K\r\n\r\n"))
+           (o-nulst (core/sse-finish (core/sse-feed (core/sse-init 0 0 1) nul-status 1000000) 2000000))
+           ;; Non-semicolon trailing garbage on chunk-size line
+           (bad-chk "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5 garbage\r\nhello\r\n0\r\n\r\n")
+           (o-badchk (core/sse-finish (core/sse-feed (core/sse-init 0 0 1) bad-chk 1000000) 2000000)))
+      (require (and (fx= (len h65535) 65535) (core/reqoutcome-ok o-65535) (fx= (core/reqoutcome-comp-tokens o-65535) 2)) "65535 header accepted")
+      (require (and (fx= (len h65536) 65536) (core/reqoutcome-ok o-65536-a) (core/reqoutcome-ok o-65536-b)
+                    (core/reqoutcome-ok o-65536-c) (core/reqoutcome-ok o-65536-d)) "65536 header accepted across all splits")
+      (require (and (fx= (len h65537) 65537) (not (core/reqoutcome-ok o-65537))) "65537 header rejected")
+      (require (core/reqoutcome-ok o-ows) "linear OWS accepted")
+      ;; Verify exact W4 scheduled arrival vs send metrics: TTFT=70ms (1070-1000), E2E=90ms (1090-1000), TPOT=20ms ((40-20)/1), gap=15ms!
+      (require (and (core/reqoutcome-ok o-chk) (fx= (core/reqoutcome-prompt-tokens o-chk) 7)
+                    (fx= (core/reqoutcome-comp-tokens o-chk) 2) (core/reqoutcome-exact-max-tokens o-chk)
+                    (f64= (core/reqoutcome-ttft-ms o-chk) 70.0)
+                    (f64= (core/reqoutcome-e2e-ms o-chk) 90.0)
+                    (f64= (core/reqoutcome-tpot-ms o-chk) 20.0)
+                    (fx= (len (core/reqoutcome-chunk-gaps-ms o-chk)) 1)
+                    (f64= (car (core/reqoutcome-chunk-gaps-ms o-chk)) 15.0)) "chunked SSE streaming + scheduled t0 metrics")
+      (require (and (core/reqoutcome-ok o-h40k) (fx= (core/reqoutcome-comp-tokens o-h40k) 2)) "linear O(N) 40 KiB header 1-byte-at-a-time")
+      (require (and (core/reqoutcome-ok o-65536-1b) (fx= (core/reqoutcome-comp-tokens o-65536-1b) 2)) "65536 header 1-byte-at-a-time boundary accepted")
+      (require (not (core/reqoutcome-ok o-65537-1b)) "65537 header 1-byte-at-a-time boundary rejected")
+      (require (and (core/reqoutcome-ok o-ct5) (f64= (core/reqoutcome-tpot-ms o-ct5) 10.0)) "TPOT uses max(1, ct-1) denominator (40ms/4 = 10ms)")
+      (require (and (core/reqoutcome-ok o-long) (fx= (core/reqoutcome-comp-tokens o-long) 4)) "linear O(N) 128 KiB fragmented SSE line")
+      (require (and (not (core/reqoutcome-ok o-nodone))
+                    (fx>= (string-find (core/reqoutcome-err o-nodone) "[DONE]" 0) 0)) "missing [DONE] rejected")
+      (require (and (not (core/reqoutcome-ok o-nousage))
+                    (fx>= (string-find (core/reqoutcome-err o-nousage) "completion_tokens" 0) 0)) "missing completion_tokens rejected")
+      (require (not (core/reqoutcome-ok o-dup)) "duplicate JSON key rejected")
+      (require (not (core/reqoutcome-ok o-big)) "overflowing bare int rejected")
+      (require (not (core/reqoutcome-ok o-both)) "conflicting TE+CL rejected")
+      (require (not (core/reqoutcome-ok o-dupte)) "duplicate Transfer-Encoding rejected")
+      (require (not (core/reqoutcome-ok o-crst)) "bare CR in status line rejected")
+      (require (not (core/reqoutcome-ok o-nulst)) "NUL in status line rejected")
+      (require (not (core/reqoutcome-ok o-badchk)) "non-semicolon chunk-size garbage rejected")))
+
+  ;; ---- 6. /v1/models (Keep-Alive completeness) & workloads JSON (ensure_ascii=True SHA-256) strict checks ----
+
+  (def- check-models-and-workloads () -> bool
+    (let* ((ka-full "HTTP/1.1 200 OK\r\nContent-Length: 29\r\nConnection: keep-alive\r\n\r\n{\"data\":[{\"id\":\"llama3-8b\"}]}")
+           (ka-part "HTTP/1.1 200 OK\r\nContent-Length: 29\r\nConnection: keep-alive\r\n\r\n{\"data\":")
+           (m-ok (core/parse-models-response "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"data\":[{\"id\":\"llama3-8b\"}]}"))
+           (m-dup (core/parse-models-response "HTTP/1.1 200 OK\r\n\r\n{\"data\":[],\"data\":[]}"))
+           (m-big (core/parse-models-response "HTTP/1.1 200 OK\r\n\r\n{\"n\":999999999999999999999999999,\"data\":[]}"))
+           (w-ok (core/parse-workloads-json (sample-prompts-json)))
+           (w-dup (core/parse-workloads-json "{\"W1\":[\"a\"],\"W1\":[\"b\"]}"))
+           (w-big (core/parse-workloads-json (cat "{\"x\":99999999999999999999999999," (sub (sample-prompts-json) 1 (len (sample-prompts-json))))))
+           ;; Non-ASCII (cafe acute, CJK U+4E2D, rocket U+1F680) + DEL 0x7f + SOH 0x01 matching Python json.dumps(sort_keys=True)
+           (u-str (cat "caf" (bytes-byte 195) (bytes-byte 169) " "
+                       (bytes-byte 228) (bytes-byte 184) (bytes-byte 173) " "
+                       (bytes-byte 240) (bytes-byte 159) (bytes-byte 154) (bytes-byte 128) " "
+                       (bytes-byte 127) " " (bytes-byte 1)))
+           (wu (core/make-workloads (vec u-str) (vec "a") (vec "b") (vec "c") (vec "d") (vec "e")))
+           (wu-canon (core/canonical-workloads-json wu))
+           (wu-sha (core/workloads-sha256 wu)))
+      (require (fx= (core/models-response-complete-p ka-full) 1) "Keep-Alive /v1/models complete by Content-Length")
+      (require (fx= (core/models-response-complete-p ka-part) 0) "Keep-Alive /v1/models incomplete body needs more")
+      (require (match m-ok ((res/Ok id) (equal id "llama3-8b")) ((res/Err _e) nil)) "/v1/models ok")
+      (require (match m-dup ((res/Ok _id) nil) ((res/Err _e) t)) "/v1/models dup key rejected")
+      (require (match m-big ((res/Ok _id) nil) ((res/Err _e) t)) "/v1/models overflowing int rejected")
+      (require (match w-ok ((res/Ok w) (fx= (len (core/workloads-sha256 w)) 64)) ((res/Err _e) nil)) "workloads parse & sha256")
+      (require (match w-dup ((res/Ok _w) nil) ((res/Err _e) t)) "workloads dup key rejected")
+      (require (match w-big ((res/Ok _w) nil) ((res/Err _e) t)) "workloads overflowing int rejected")
+      (require (equal wu-canon
+                      "{\"W1\": [\"caf\\u00e9 \\u4e2d \\ud83d\\ude80 \\u007f \\u0001\"], \"W2_c128\": [\"c\"], \"W2_c16\": [\"a\"], \"W2_c64\": [\"b\"], \"W3\": [\"d\"], \"W4\": [\"e\"]}")
+               "canonical-workloads-json exact Python ensure_ascii=True")
+      (require (equal wu-sha "0adc2a02e4da5027274541b7145818ecbacb443105cb788a13504b7dde8b2f9e")
+               "workloads-sha256 exact match with Python on non-ASCII/DEL/CTL")))
+
+  ;; ---- 7. Strict /proc stat/statm, RLIMIT_FSIZE, fdinfo, octal overflow, nvidia-smi, environ parsers ----
+
+  (def- check-proc-and-limits () -> bool
+    (let* ((rss (core/parse-proc-statm "2000 1024 500 10 0 300 0\n" 4096))
+           ;; Tricky comm with spaces and nested ')': ppid=1001, pgrp=4242, sid=3333
+           (ps (core/parse-proc-stat "4242 (my (weird) proc) S 1001 4242 3333 0 -1 4194304 1 2 3 4 150 25 0 0 20 0 1 0 100\n"))
+           (lim-unlim (core/parse-proc-limits-fsize "Limit                     Soft Limit           Hard Limit           Units\nMax file size             unlimited            unlimited            bytes\n"))
+           (lim-ok (core/parse-proc-limits-fsize "Max file size             9223372036854775807  unlimited            bytes\n"))
+           (lim-fin (core/parse-proc-limits-fsize "Max file size             100                  200                  bytes   \n"))
+           (lim-u64-hard (core/parse-proc-limits-fsize "Max file size             4096                 9223372036854775808  bytes\n"))
+           (lim-u64-max (core/parse-proc-limits-fsize "Max file size             4096                 18446744073709551614 bytes\n"))
+           (lim-u64-inf (core/parse-proc-limits-fsize "Max file size             4096                 18446744073709551615 bytes\n"))
+           (lim-ovr (core/parse-proc-limits-fsize "Max file size             9223372036854775808  unlimited            bytes\n"))
+           (lim-sovr-u64h (core/parse-proc-limits-fsize "Max file size             9223372036854775808  18446744073709551614 bytes\n"))
+           (lim-sgt (core/parse-proc-limits-fsize "Max file size             200                  100                  bytes\n"))
+           (lim-ufin (core/parse-proc-limits-fsize "Max file size             unlimited            100                  bytes\n"))
+           (lim-cr (core/parse-proc-limits-fsize "Max file size             100                  200                  bytes\r\n"))
+           (lim-dup (core/parse-proc-limits-fsize "Max file size             100                  200                  bytes\nMax file size             100                  200                  bytes\n"))
+           (lim-ind-only (core/parse-proc-limits-fsize "  Max file size           100                  200                  bytes\n"))
+           (lim-ind-dup1 (core/parse-proc-limits-fsize "Max file size             100                  200                  bytes\n  Max file size           100                  200                  bytes\n"))
+           (lim-ind-dup2 (core/parse-proc-limits-fsize "\tMax file size            100                  200                  bytes\nMax file size             100                  200                  bytes\n"))
+           (lim-trunc (core/parse-proc-limits-fsize "Max file size             100                  200                  bytes"))
+           (lim-unit (core/parse-proc-limits-fsize "Max file size             100                  200                  kbytes\n"))
+           (lim-extra (core/parse-proc-limits-fsize "Max file size             100                  200                  bytes extra\n"))
+           (lim-decoy (core/parse-proc-limits-fsize "Not Max file size         unlimited            unlimited            bytes\n"))
+           (fi-trunc (core/parse-proc-fdinfo "fake_pos: 999\nfake_flags: 02000\npos:\t0\nflags:\t02\n"))
+           (fi-app (core/parse-proc-fdinfo "pos:\t0\nflags:\t02001\n"))
+           (fi-i64max (core/parse-proc-fdinfo "pos:\t9223372036854775807\nflags:\t02\n"))
+           (fi-posovr (core/parse-proc-fdinfo "pos:\t9223372036854775808\nflags:\t02\n"))
+           (fi-badpos-first (core/parse-proc-fdinfo "pos: 0\npos:\t0\nflags:\t02\n"))
+           (fi-badflg-first (core/parse-proc-fdinfo "pos:\t0\nflags:\t09\nflags:\t02\n"))
+           (fi-duppos (core/parse-proc-fdinfo "pos:\t0\npos:\t0\nflags:\t02\n"))
+           (fi-dupflg (core/parse-proc-fdinfo "pos:\t0\nflags:\t02\nflags:\t02\n"))
+           (fi-indpos (core/parse-proc-fdinfo "  pos:\t0\npos:\t0\nflags:\t02\n"))
+           (fi-indflg (core/parse-proc-fdinfo "pos:\t0\n\tflags:\t02\nflags:\t02\n"))
+           (fi-cr (core/parse-proc-fdinfo "pos:\t0\r\nflags:\t02\n"))
+           (fi-nonl (core/parse-proc-fdinfo "pos:\t0\nflags:\t02"))
+           (fi-u32max (core/parse-proc-fdinfo "pos:\t0\nflags:\t037777777777\n"))
+           (fi-u32ovr (core/parse-proc-fdinfo "pos:\t0\nflags:\t040000000000\n"))
+           (fi-oct60 (core/parse-proc-fdinfo "pos:\t0\nflags:\t077777777777777777777\n"))
+           (fi-octovr (core/parse-proc-fdinfo "pos:\t0\nflags:\t0100000000000000000000\n"))
+           (env-txt (cat "FOO=bar" (bytes-byte 0) "PATH=/usr/bin:/bin" (bytes-byte 0))))
+      (require (equal rss 4194304) "statm rss bytes")
+      (require (and (not (null ps))
+                    (fx= (core/procstat-pid ps) 4242)
+                    (fx= (core/procstat-ppid ps) 1001)
+                    (fx= (core/procstat-pgrp ps) 4242)
+                    (fx= (core/procstat-sid ps) 3333)
+                    (fx= (core/procstat-state ps) 83)
+                    (fx= (core/procstat-utime ps) 150)
+                    (fx= (core/procstat-stime ps) 25)) "proc stat with nested parens, pgrp, sid")
+      (require (equal lim-unlim -1) "limits unlimited")
+      (require (equal lim-ok 9223372036854775807) "limits INT64_MAX")
+      (require (equal lim-fin 100) "limits finite soft <= hard")
+      (require (equal lim-u64-hard 4096) "limits accepts finite u64 hard 2^63")
+      (require (equal lim-u64-max 4096) "limits accepts finite u64 hard UINT64_MAX-1")
+      (require (null lim-u64-inf) "limits rejects hard >= UINT64_MAX")
+      (require (null lim-ovr) "limits soft > INT64_MAX rejected")
+      (require (null lim-sovr-u64h) "limits soft > INT64_MAX rejected even with u64 hard")
+      (require (null lim-sgt) "limits soft > hard rejected")
+      (require (null lim-ufin) "limits unlimited soft with finite hard rejected")
+      (require (null lim-cr) "limits CRLF rejected")
+      (require (null lim-dup) "limits duplicate rejected")
+      (require (null lim-ind-only) "limits indented row rejected")
+      (require (null lim-ind-dup1) "limits indented duplicate row after canonical rejected")
+      (require (null lim-ind-dup2) "limits indented duplicate row before canonical rejected")
+      (require (null lim-trunc) "limits missing trailing LF rejected")
+      (require (null lim-unit) "limits non-bytes unit rejected")
+      (require (null lim-extra) "limits extra column rejected")
+      (require (null lim-decoy) "limits exact line-start")
+      (require (and (not (null fi-trunc))
+                    (= (core/fdinfo-pos fi-trunc) 0)
+                    (not (core/fdinfo-append-p fi-trunc))
+                    (core/fd-write-admitted-p 100 500 fi-trunc 50)
+                    (not (core/fd-write-admitted-p 100 500 fi-trunc 101))) "fdinfo 1<> overwrite at pos 0")
+      (require (and (not (null fi-app))
+                    (core/fdinfo-append-p fi-app)
+                    (core/fd-write-admitted-p 510 500 fi-app 10)
+                    (not (core/fd-write-admitted-p 510 500 fi-app 11))) "fdinfo >> O_APPEND 02000")
+      (require (and (not (null fi-i64max))
+                    (= (core/fdinfo-pos fi-i64max) 9223372036854775807)
+                    (core/fd-write-admitted-p 9223372036854775807 0 fi-i64max 0)
+                    (not (core/fd-write-admitted-p 9223372036854775807 0 fi-i64max 1))) "fdinfo pos INT64_MAX boundary")
+      (require (null fi-posovr) "fdinfo pos > INT64_MAX rejected")
+      (require (null fi-badpos-first) "fdinfo malformed pos: before canonical rejected")
+      (require (null fi-badflg-first) "fdinfo malformed flags: before canonical rejected")
+      (require (null fi-duppos) "fdinfo duplicate pos: rejected")
+      (require (null fi-dupflg) "fdinfo duplicate flags: rejected")
+      (require (null fi-indpos) "fdinfo indented pos: rejected")
+      (require (null fi-indflg) "fdinfo indented flags: rejected")
+      (require (null fi-cr) "fdinfo CRLF rejected")
+      (require (null fi-nonl) "fdinfo missing LF rejected")
+      (require (and (not (null fi-u32max)) (fx= (core/fdinfo-flags fi-u32max) 4294967295)) "fdinfo strict 32-bit octal 037777777777 accepted")
+      (require (null fi-u32ovr) "fdinfo overwide 040000000000 (> 32-bit) rejected")
+      (require (null fi-oct60) "fdinfo overwide 60-bit octal rejected")
+      (require (null fi-octovr) "fdinfo octal 2^60 overflow rejected")
+      (require (fx= (core/parse-nvidia-smi-mb " 24576 \n 12345 \n") 24576) "nvidia-smi parse")
+      (require (fx= (core/parse-nvidia-smi-mb "not-a-number\n") -1) "nvidia-smi bad parse")
+      (require (equal (core/parse-environ-get env-txt "PATH") "/usr/bin:/bin") "environ lookup")
+      (require (equal (core/split-colon-paths "/a::/b:/c") (list "/a" "/b" "/c")) "split PATH")))
+
+  ;; ---- 8. Exact metrics (p99 != p95 != p50, SLO pass/fail) & result JSON zero -0.0 guarantee ----
+
+  (def- build-ramp-outcomes ((i i64) (n i64) (acc (list core/ReqOutcome))) -> (list core/ReqOutcome)
+    (if (fx>= i n)
+      acc
+      (let ((v (f64 (fx+ i 1))))
+        (build-ramp-outcomes (fx+ i 1) n
+          (cons (core/make-reqoutcome t "" v (f64* v 2.0) (f64* v 0.1) (list (f64* v 0.05)) 16 128 t) acc)))))
+
+  (def- check-metrics-and-result-json () -> bool
+    (let* ((ramp (build-ramp-outcomes 0 200 nil))
+           (sc (core/summarize-closed-loop 16 200 ramp 2.0 (list 100.0 200.0) (list 40.0 60.0) (list 8192 16384) -1))
+           ;; W4 open-loop ramp to kill any p99/p95/p50 swap or 1-token-per-req mutant in summarize-open-loop!
+           (sp-ramp (core/summarize-open-loop 12.0 200 ramp 2.0 (list 100.0 200.0) (list 40.0 60.0) (list 8192 16384) -1))
+           ;; Mixed pass/fail closed-loop workload (4 ok * 128 tok + 6 failed, wall=2.0s -> qps=2.0 NOT 5.0, out_tok_s=256.0!)
+           (mixed-rs (list
+                       (core/make-reqoutcome t "" 10.0 20.0 1.0 (list 0.5) 16 128 t)
+                       (core/make-reqoutcome t "" 12.0 22.0 1.1 (list 0.6) 16 128 t)
+                       (core/make-reqoutcome t "" 14.0 24.0 1.2 (list 0.7) 16 128 t)
+                       (core/make-reqoutcome t "" 16.0 26.0 1.3 (list 0.8) 16 128 t)
+                       (core/make-reqoutcome nil "e1" 0.0 0.0 0.0 nil 0 0 nil)
+                       (core/make-reqoutcome nil "e2" 0.0 0.0 0.0 nil 0 0 nil)
+                       (core/make-reqoutcome nil "e3" 0.0 0.0 0.0 nil 0 0 nil)
+                       (core/make-reqoutcome nil "e4" 0.0 0.0 0.0 nil 0 0 nil)
+                       (core/make-reqoutcome nil "e5" 0.0 0.0 0.0 nil 0 0 nil)
+                       (core/make-reqoutcome nil "e6" 0.0 0.0 0.0 nil 0 0 nil)))
+           (sc-mix (core/summarize-closed-loop 4 10 mixed-rs 2.0 (list 50.0) (list 25.0) nil 4096))
+           ;; SLO boundary suite: 6 total, 5 ok, 4 exact, 2 SLO-good (exact && ttft<=2000 && tpot<=50)
+           (slo-rs (list
+                     (core/make-reqoutcome t "" 1999.9 2100.0 49.9 (list 1.0) 10 128 t)
+                     (core/make-reqoutcome t "" 2000.0 2200.0 50.0 (list 2.0) 10 128 t)
+                     (core/make-reqoutcome t "" 2000.1 2300.0 10.0 (list 3.0) 10 128 t)
+                     (core/make-reqoutcome t "" 100.0 500.0 50.1 (list 4.0) 10 128 t)
+                     (core/make-reqoutcome t "" 10.0 50.0 1.0 (list 5.0) 10 127 nil)
+                     (core/make-reqoutcome nil "boom" 0.0 0.0 0.0 nil 0 0 nil)))
+           (sp (core/summarize-open-loop 12.0 6 slo-rs 1.0 (list 128.4) (list 55.2) (list 8192) -1))
+           (o1 (core/make-reqoutcome t "" (f64* -1.0 0.0) 10.0 1.5 (list 0.5 1.0) 16 128 t))
+           (s-cl (core/summarize-closed-loop 1 1 (list o1) 0.01 (list 128.4) (list 55.2) (list 8192) -1))
+           (s-po (core/summarize-open-loop 12.0 1 (list o1) 0.01 (list 128.4) (list 55.2) (list 8192) -1))
+           (js (core/format-result-json "AlienServe" "/m" nil (repeat-str "a" 64) nil "probe_ready_ms"
+                                        12.34 s-cl s-cl s-cl s-cl s-cl s-po "W4_poisson_12.0qps"))
+           (dec (j/decode js))
+           (min-a (core/make-args "AlienServe" "/m" "p.json" "" "127.0.0.1" 8000 0 "" nil "" "" 300 180 128 4 12.0 "o.json")))
+      ;; Distinct p99 > p95 > p50 + multi-token out_tok_s (12800.0 != 100.0) on BOTH closed and open loop!
+      (require (and (f64> (core/workloadstats-ttft-p99-ms sc) (core/workloadstats-ttft-p95-ms sc))
+                    (f64> (core/workloadstats-ttft-p95-ms sc) (core/workloadstats-ttft-p50-ms sc))
+                    (f64> (core/workloadstats-tpot-p99-ms sc) (core/workloadstats-tpot-p95-ms sc))
+                    (f64> (core/workloadstats-itl-p99-ms sc) (core/workloadstats-itl-p95-ms sc))
+                    (f64> (core/workloadstats-e2e-p99-ms sc) (core/workloadstats-e2e-p95-ms sc))
+                    (f64= (core/workloadstats-qps sc) 100.0)
+                    (f64= (core/workloadstats-out-tok-s sc) 12800.0)
+                    (f64= (core/workloadstats-avg-prompt-tokens sc) 16.0)
+                    (f64= (core/workloadstats-rss-mb sc) 200.0)
+                    (f64= (core/workloadstats-cpu-pct sc) 50.0)
+                    (fx= (core/workloadstats-hbm-mb sc) 16384)) "closed-loop p99 > p95 > p50, multi-token out_tok_s, & max/mean stats")
+      (require (and (f64> (core/workloadstats-ttft-p99-ms sp-ramp) (core/workloadstats-ttft-p95-ms sp-ramp))
+                    (f64> (core/workloadstats-ttft-p95-ms sp-ramp) (core/workloadstats-ttft-p50-ms sp-ramp))
+                    (f64> (core/workloadstats-tpot-p99-ms sp-ramp) (core/workloadstats-tpot-p95-ms sp-ramp))
+                    (f64> (core/workloadstats-tpot-p95-ms sp-ramp) (core/workloadstats-tpot-p50-ms sp-ramp))
+                    (f64> (core/workloadstats-itl-p99-ms sp-ramp) (core/workloadstats-itl-p95-ms sp-ramp))
+                    (f64> (core/workloadstats-itl-p95-ms sp-ramp) (core/workloadstats-itl-p50-ms sp-ramp))
+                    (f64> (core/workloadstats-e2e-p99-ms sp-ramp) (core/workloadstats-e2e-p95-ms sp-ramp))
+                    (f64> (core/workloadstats-e2e-p95-ms sp-ramp) (core/workloadstats-e2e-p50-ms sp-ramp))
+                    (f64= (core/workloadstats-out-tok-s sp-ramp) 12800.0)) "open-loop W4 p99 > p95 > p50 & multi-token out_tok_s")
+      (require (and (fx= (core/workloadstats-ok-reqs sc-mix) 4)
+                    (f64= (core/workloadstats-qps sc-mix) 2.0)
+                    (f64= (core/workloadstats-out-tok-s sc-mix) 256.0)
+                    (f64= (core/workloadstats-avg-prompt-tokens sc-mix) 16.0)
+                    (fx= (core/workloadstats-hbm-mb sc-mix) 4096)
+                    (equal (core/workloadstats-sample-err sc-mix) "e1")) "qps excludes failed reqs & multi-token out_tok_s")
+      (require (and (fx= (core/workloadstats-ok-reqs sp) 5)
+                    (fx= (core/workloadstats-exact-max-tok-reqs sp) 4)
+                    (fx= (core/workloadstats-slo-good-reqs sp) 2)
+                    (f64= (core/workloadstats-goodput-pct sp) 33.33)
+                    (equal (core/workloadstats-sample-err sp) "boom")) "open-loop SLO exact pass/fail boundaries")
+      (require (and (fx> (core/min-report-bytes min-a) 3072)
+                    (fx<= (core/min-report-bytes min-a) (len js))) "min-report-bytes is tight lower bound > 3072")
+      (require (eq (car dec) 'ok) "result JSON valid")
+      (require (fx< (string-find js "-0.0" 0) 0) "result JSON has zero -0.0")))
+
+  ;; Runs every pure check.
+  (def checks () -> bool
+    (check-cli)
+    (check-out-paths)
+    (check-exact-rounding)
+    (check-selection-and-neg-zero)
+    (check-poisson)
+    (check-http-sse)
+    (check-models-and-workloads)
+    (check-proc-and-limits)
+    (check-metrics-and-result-json)
+    t))
