@@ -1,0 +1,30 @@
+;; tools/ci/ci_test_allowlist.sexp -- Audited hardware-only & subset allowlist for Makefile `test-*` targets.
+;; Enforced fail-closed by `tools/ci/check_ci_coverage.aln` (wired into `check_pre_push.aln` and CI `core-and-mt`).
+;; Allowed tags ONLY:
+;;   requires-gpu                 -- requires physical CUDA/Vulkan GPU hardware absent on hosted CPU runners
+;;   requires-kvm                 -- requires /dev/kvm hardware virtualization absent on hosted Ubuntu runners
+;;   requires-device              -- requires external browser/flash/hardware device binary absent on hosted runners
+;;   subset-covered-by:<target>   -- strict subset/alias whose tests are covered by <target> directly invoked in multi-target.yml
+;; Editing this file requires 3-LLM adversarial review (`three-llm-path-p` in tools/scripts/check_pre_push.aln).
+
+(ci-test-allowlist
+  (version 1)
+  (targets
+    ;; /dev/kvm hardware virtualization targets absent on hosted Ubuntu runners
+    (target "test-alienfs-hw-storage-release" requires-kvm "Passes --require-flash --require-kvm --require-footprint requiring live 4-vCPU /dev/kvm Capstone VM")
+    (target "test-os-capstone" requires-kvm "Passes --require-kvm requiring live /dev/kvm hardware virtualization")
+    (target "test-os-capstone-v21" requires-kvm "Passes --require-kvm requiring live /dev/kvm hardware virtualization")
+    (target "test-os-capstone-pq" requires-kvm "Passes --pq --require-kvm requiring live /dev/kvm hardware virtualization")
+    (target "test-os-capstone-aosw1" requires-kvm "Passes --require-kvm requiring live /dev/kvm hardware virtualization")
+    (target "test-os-capstone-aosw3" requires-kvm "Passes --require-kvm requiring live /dev/kvm hardware virtualization")
+    (target "test-os-capstone-aosw4" requires-kvm "Passes --require-kvm requiring live /dev/kvm hardware virtualization")
+    (target "test-os-capstone-dyn-pkg" requires-kvm "Passes --require-kvm requiring live /dev/kvm hardware virtualization")
+    (target "test-os-uk-web" requires-kvm "Passes --require-kvm requiring live /dev/kvm hardware virtualization")
+
+    ;; External browser / device targets absent on base hosted runners
+    (target "test-os-desktop-browser" requires-device "Passes ALIEN_REQUIRE_BROWSER=1 --browser-only --require-browser requiring headless Chromium/Playwright")
+
+    ;; Exact strict subsets / developer aliases of targets directly invoked in .github/workflows/multi-target.yml
+    (target "test-lib-fast" subset-covered-by:test-lib "Fast -O2/GC64K subset of full sharded make test-lib invoked in CI")
+    (target "test-mvc-fast" subset-covered-by:test-mvc "Fast -O2 subset of full make test-mvc invoked in CI")
+    (target "test-touch-kit" subset-covered-by:test-touch "Directly invoked as a sub-step of make test-touch in CI")))

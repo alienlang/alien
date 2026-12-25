@@ -1,0 +1,121 @@
+#!/usr/bin/env alien-run
+;;; tools/ci/check_ci_coverage.aln -- Fail-closed CI test-target & domain-coverage gate CLI.
+;;; Verifies:
+;;;   1. .github/workflows/multi-target.yml and tools/ci/multi-target.yml are byte-identical.
+;;;   2. Every `test-*:` target in Makefile is directly invoked via `make ... test-*` inside a `run:` block
+;;;      of .github/workflows/multi-target.yml, or explicitly listed in tools/ci/ci_test_allowlist.sexp with
+;;;      an audited hardware/subset tag (`requires-gpu`, `requires-kvm`, `requires-device`, or
+;;;      `subset-covered-by:<ci-invoked-target>`).
+;;;   3. Every `tests/<domain>/` directory containing `*.aln` files is exercised by at least one Makefile
+;;;      `test-*` target (or a runner `.aln` script / `build/alien-test` / `build/alien-ir-verify` referenced
+;;;      by a `test-*` target).
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln [--self-test | --staged | --rev REV]
+
+(import sh :as sh)
+(import str :as s)
+(import devtools.ci_coverage :as cov)
+
+;; Print each diagnostic line with a bullet prefix.
+(def- print-diags ((errs (list str))) -> i64 !io
+  (if (null errs)
+    1
+    (progn
+      (print-err (cat "  - " (car errs)))
+      (print-diags (cdr errs)))))
+
+;; Split NUL-delimited output string into non-empty path strings.
+(def- split-nul-loop ((txt str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (let ((tail (if (fx> n start) (sub txt start n) "")))
+       (reverse (if (fx> (len tail) 0) (cons tail acc) acc))))
+    ((fx= (at txt i) 0)
+     (let ((seg (if (fx> i start) (sub txt start i) "")))
+       (split-nul-loop txt (fx+ i 1) n (fx+ i 1) (if (fx> (len seg) 0) (cons seg acc) acc))))
+    (t (split-nul-loop txt (fx+ i 1) n start acc))))
+
+;; Read a repo file from working tree (`mode == "fs"`), staged index (`mode == "staged"`), or commit `rev`.
+(def- read-repo-blob ((mode str) (rev str) (path str)) -> (pair bool str) (!fs-ro !exec !try)
+  (cond
+    ((equal mode "fs")
+     (let ((r (xa-try (lambda () (read-file path)))))
+       (if (and (at r 0) (stringp (at r 1))) (cons t (at r 1)) (cons nil ""))))
+    ((equal mode "staged")
+     (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat ":" path)) "")))
+       (if (fx= (at r 0) 0) (cons t (at r 1)) (cons nil ""))))
+    (t
+     (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat rev ":" path)) "")))
+       (if (fx= (at r 0) 0) (cons t (at r 1)) (cons nil ""))))))
+
+;; List all `tests/**/*.aln` paths in working tree (`fs`), staged index (`staged`), or git tree (`rev`).
+(def- list-test-files ((mode str) (rev str)) -> (pair bool (list str)) (!fs-ro !exec !try)
+  (cond
+    ((equal mode "fs")
+     (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "ls-files" "-z" "--cached" "--others" "--exclude-standard" "--" "tests/") "")))
+       (if (fx= (at r 0) 0)
+         (cons t (split-nul-loop (at r 1) 0 (len (at r 1)) 0 nil))
+         (cons nil nil))))
+    ((equal mode "staged")
+     (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "ls-files" "-z" "--cached" "--" "tests/") "")))
+       (if (fx= (at r 0) 0)
+         (cons t (split-nul-loop (at r 1) 0 (len (at r 1)) 0 nil))
+         (cons nil nil))))
+    (t
+     (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "ls-tree" "-r" "-z" "--name-only" rev "--" "tests/") "")))
+       (if (fx= (at r 0) 0)
+         (cons t (split-nul-loop (at r 1) 0 (len (at r 1)) 0 nil))
+         (cons nil nil))))))
+
+;; Load all referenced runner `.aln` scripts into a path -> text map (missing scripts are omitted, failing closed if needed).
+(def- load-runner-texts ((mode str) (rev str) (paths (list str)) (m (map str str))) -> (map str str) (!fs-ro !exec !try)
+  (if (null paths)
+    m
+    (let* ((p (car paths))
+           (r (read-repo-blob mode rev p)))
+      (load-runner-texts mode rev (cdr paths) (if (car r) (put m p (cdr r)) m)))))
+
+;; Execute the fail-closed CI coverage audit for `mode` (`fs`, `staged`, or `rev`).
+(def- run-audit ((mode str) (rev str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((r-mk (read-repo-blob mode rev "Makefile"))
+         (r-yml (read-repo-blob mode rev ".github/workflows/multi-target.yml"))
+         (r-mir (read-repo-blob mode rev "tools/ci/multi-target.yml"))
+         (r-al (read-repo-blob mode rev "tools/ci/ci_test_allowlist.sexp"))
+         (r-tf (list-test-files mode rev)))
+    (cond
+      ((not (car r-mk)) (progn (print-err "[FAIL] check_ci_coverage: cannot read Makefile") 1))
+      ((not (car r-yml)) (progn (print-err "[FAIL] check_ci_coverage: cannot read .github/workflows/multi-target.yml") 1))
+      ((not (car r-mir)) (progn (print-err "[FAIL] check_ci_coverage: cannot read tools/ci/multi-target.yml") 1))
+      ((not (car r-al)) (progn (print-err "[FAIL] check_ci_coverage: cannot read tools/ci/ci_test_allowlist.sexp") 1))
+      ((not (car r-tf)) (progn (print-err "[FAIL] check_ci_coverage: cannot list tests/ files") 1))
+      (t
+       (let* ((mk-text (cdr r-mk))
+              (mk-r (cov/parse-makefile-test-targets mk-text))
+              (all-rec (cov/join-makefile-recipes (at mk-r 0) (at mk-r 2)))
+              (refs0 (cov/extract-aln-script-refs all-rec))
+              (refs (if (s/contains all-rec "build/alien-test") (cons "tools/xa_run_tests.aln" refs0) refs0))
+              (rtexts (load-runner-texts mode rev refs (map)))
+              (res (cov/check-ci-coverage mk-text (cdr r-yml) (cdr r-mir) (cdr r-al) (cdr r-tf) rtexts)))
+         (if (at res 0)
+           (progn
+             (print (cat "[PASS] check_ci_coverage (" (if (equal mode "rev") rev mode) "): " (at res 1) ", 0 violations"))
+             0)
+           (progn
+             (print-err (cat "[FAIL] check_ci_coverage (" (if (equal mode "rev") rev mode) "): "
+                             (str (len (at res 2))) " violation(s) (" (at res 1) "):"))
+             (print-diags (at res 2)))))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) (run-audit "fs" ""))
+      ((and (equal (car args) "--self-test") (null (cdr args)))
+       (if (fx= (cov/run-self-test) 0) 0 1))
+      ((and (equal (car args) "--staged") (null (cdr args)))
+       (run-audit "staged" ""))
+      ((and (equal (car args) "--rev") (pairp (cdr args)) (null (cddr args)))
+       (run-audit "rev" (cadr args)))
+      (t
+       (print-err "usage: tools/ci/check_ci_coverage.aln [--self-test | --staged | --rev REV]")
+       2))))

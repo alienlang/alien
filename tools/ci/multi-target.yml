@@ -19,11 +19,20 @@
 #   cold-bootstrap-x64        runs in parallel from t=0: full README from-scratch C `stage0_vm --bootstrap`
 #                             (Stage-0 -> Stage-1 == Stage-2 == Stage-3) + clean `alien`/`alien-run` build,
 #                             publishes the exact-hash docs-fast cache, and uploads `cold-toolchain.sha256`.
-#   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, examples, test-hygiene,
-#                             `check_pre_push --self-test`, plus post-push `check_pre_push` audit on pushes to
-#                             `main`), every executable `tests/multi_target/*_test.aln` in parallel via
+#   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, air-m5a, examples,
+#                             test-hygiene, ci-coverage, `check_pre_push --self-test`, plus post-push
+#                             `check_pre_push` audit on pushes to `main`), every executable
+#                             `tests/multi_target/*_test.aln` in parallel via
 #                             `tools/scripts/run-mt-ci.aln --jobs $(nproc) --no-skip`, and NEON/SDOT.
 #                             (Trusted-toolchain PR enforcement lives in `tools/ci/pre-push-gate.yml`.)
+#   linux-perf-guard-opt-hot  downloads `linux-x64-build`: Perf Guard v3 quick host-independent size/RSS/LOC/
+#                             Valgrind budgets (`--allow-unbudgeted`) + dual-target `@opt-hot` `--fail-on-opt-fallback` gate.
+#   linux-domain-suites       downloads `linux-x64-build`: 20 parallel CPU domain shards covering `test-dw`,
+#                             `test-db`, `test-db-mobile`, `test-web`, `test-mvc`, `test-surface`, `test-browser`,
+#                             `test-game`, `test-media`, `test-audio-rt`, `test-touch`, `test-ml-cpu`, `test-ml-mobile`,
+#                             `test-ml-*`, `test-moe`, `test-otel*`, `test-pgo`, `test-sanitizers`, `test-tv*` (with
+#                             pinned Lean 4.36.0), `test-alienfs*`, `test-os-*`, `test-quick`, and 4-way sharded
+#                             `test-lib` (enforced fail-closed by `tools/ci/check_ci_coverage.aln`).
 #   linux-acr                 6 parallel matrix shards (`--shard 0/6 .. 5/6`) of the x86-64 ACR suite + compile perf.
 #   linux-acr-a64             3 parallel matrix shards (`--shard 0/3 .. 2/3`) of the AArch64 ACR QEMU suite.
 #   linux-aarch64             native `ubuntu-24.04-arm`: static ELFs (stock + ACR), C99/C++ `--lib` link, and native
@@ -511,8 +520,10 @@ jobs:
         run: |
           build/alien-test --only 0 --dir src
           make air-m2-selftest
+          make test-air-m5a
           make examples
           make check-test-hygiene
+          make check-ci-coverage
           make check-lean-extraction
           PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
 
@@ -541,9 +552,12 @@ jobs:
             "$TRUSTED_DIR/tools/scripts/check_pre_push.aln" \
             --base "$BEFORE_SHA" --head "$HEAD_SHA" --trusted-ref "$BEFORE_SHA" --require-ff
 
-      - name: Multi-target suites (all executable tests/multi_target/*_test.aln in parallel)
+      - name: Multi-target suites (all executable tests/multi_target/*_test.aln in parallel + Linux test-mt tools)
         run: |
+          set -eu
           export PATH="$PWD/build:$PATH"
+          timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
+          timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 40
           build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln -- --jobs "$(nproc)" --no-skip
 
       - name: NEON/SDOT Linux cross-compile and parity harness
@@ -606,9 +620,10 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/build:$PATH"
-          build/alien-run --lib-dir lib tests/acr/run-acr-tests.aln --strict-stages --shard "${{ matrix.shard }}/6"
           if [ "${{ matrix.shard }}" = "0" ]; then
-            build/alien-run --lib-dir lib tests/acr/t_perf_acr_compile.aln
+            make test-acr ACR_RUN_PERF=1 ACR_STRICT_FLAG="--strict-stages --shard ${{ matrix.shard }}/6"
+          else
+            make test-acr ACR_RUN_PERF=0 ACR_STRICT_FLAG="--strict-stages --shard ${{ matrix.shard }}/6"
           fi
 
   linux-acr-a64:
@@ -664,8 +679,373 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/build:$PATH"
-          build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln \
-            --qemu "$(command -v qemu-aarch64)" --shard "${{ matrix.shard }}/3"
+          make test-acr-a64 QEMU_AARCH64="$(command -v qemu-aarch64)" ACR_A64_ARGS="--shard ${{ matrix.shard }}/3"
+
+  linux-perf-guard-opt-hot:
+    name: Linux x86-64 Perf Guard quick & @opt-hot --fail-on-opt-fallback gate
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-and-crossbuild]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential util-linux valgrind zstd
+
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+
+      - name: Unpack & validate build directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tar --zstd -m -xf linux-x64-build.tar.zst
+          rm -f linux-x64-build.tar.zst
+          for req in build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run build/alien-eval build/alien-ir-verify; do
+            test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
+          done
+          gen_srcs=(build/xa_*_all.aln)
+          test "${#gen_srcs[@]}" -gt 0 && test -f build/xa_compiler_all.aln || { echo "Missing build/xa_compiler_all.aln / build/xa_*_all.aln in artifact" >&2; exit 1; }
+          touch -c "${gen_srcs[@]}"
+          sleep 1
+          touch -c build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          for tool in build/alien build/alien-*; do
+            case "$tool" in
+              build/alien-compiler|build/alien-compiler-selftest) ;;
+              *) touch -c "$tool" ;;
+            esac
+          done
+
+      - name: Perf Guard v3 quick gate (host-independent size/RSS/LOC/Valgrind/zero-budget invariants)
+        run: |
+          set -eu
+          export PATH="$PWD/build:$PATH"
+          make check-perf-guard-quick PERF_GUARD_ARGS="--allow-unbudgeted --json-out perf-guard-quick.json"
+
+      - name: Dual-target @opt-hot --fail-on-opt-fallback gate (x86-64 & aarch64)
+        run: |
+          set -eu
+          export PATH="$PWD/build:$PATH"
+          for mod in \
+            lib/dw/htap_delta.aln \
+            lib/dw/aql_exec_ext.aln \
+            lib/dw/column.aln \
+            lib/dw/aql_exec_agg.aln \
+            lib/db/store.aln \
+            lib/db/dw_htap_delta.aln \
+            lib/dw/aql_exec_util.aln \
+            lib/dw/format_core.aln \
+            lib/dw/exec_agg.aln \
+            lib/dw/codec_parquet.aln; do
+            build/alien --lib-dir lib --file "$mod" -O2 --check-only --opt-notes --fail-on-opt-fallback >/dev/null
+            build/alien --lib-dir lib --target aarch64-linux --file "$mod" -O2 --check-only --opt-notes --fail-on-opt-fallback >/dev/null
+            echo "[PASS] @opt-hot x86-64 + aarch64: $mod"
+          done
+
+      - name: Upload Perf Guard quick report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-guard-quick-report
+          path: perf-guard-quick.json
+          if-no-files-found: ignore
+
+  linux-domain-suites:
+    name: Linux x86-64 CPU domain suites (shard ${{ matrix.shard }}/20)
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-and-crossbuild]
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Cache Lean 4.36.0 toolchain (shard 12 / test-tv)
+        if: matrix.shard == 12
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            ~/.cache/alien-xao
+            .build_cache
+          key: lean-4.36.0-x64-${{ hashFiles('tools/scripts/setup-deps.sh', 'bench/verify/AlienPrelude.lean', 'bench/verify/alien_s/AlienSModel.lean') }}
+          restore-keys: |
+            lean-4.36.0-x64-
+
+      - name: Install host tools
+        env:
+          ALIEN_LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bzip2 clang iproute2 lld llvm python3 qemu-user strace valgrind xz-utils zstd
+          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          node_bin="$(command -v node)"
+          node_real="$(readlink -f "$node_bin")"
+          sudo chmod go-w "$node_real"
+          for p in "$node_bin" "$node_real"; do
+            d="$(dirname "$p")"
+            while [ "$d" != "/" ] && [ -n "$d" ]; do
+              sudo chmod go-w "$d"
+              d="$(dirname "$d")"
+            done
+          done
+          if [ "${{ matrix.shard }}" = "12" ]; then
+            if [ ! -x "$HOME/.elan/bin/lean" ] || ! "$HOME/.elan/bin/lean" --version | grep -Fq 'version 4.36.0'; then
+              ./tools/scripts/setup-deps.sh --core
+              "$HOME/.elan/bin/elan" default leanprover/lean4:v4.36.0
+            fi
+            echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+            "$HOME/.elan/bin/lean" --version | tee lean-ver.txt
+            grep -Fq 'version 4.36.0' lean-ver.txt
+            grep -Fq '611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9' lean-ver.txt
+          fi
+
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+
+      - name: Unpack & validate build directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tar --zstd -m -xf linux-x64-build.tar.zst
+          rm -f linux-x64-build.tar.zst
+          for req in build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run; do
+            test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
+          done
+          gen_srcs=(build/xa_*_all.aln)
+          test "${#gen_srcs[@]}" -gt 0 && test -f build/xa_compiler_all.aln || { echo "Missing build/xa_compiler_all.aln / build/xa_*_all.aln in artifact" >&2; exit 1; }
+          touch -c "${gen_srcs[@]}"
+          sleep 1
+          touch -c build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          for tool in build/alien build/alien-*; do
+            case "$tool" in
+              build/alien-compiler|build/alien-compiler-selftest) ;;
+              *) touch -c "$tool" ;;
+            esac
+          done
+
+      - name: Run CPU domain suites (shard ${{ matrix.shard }}/20)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/build:$PATH"
+          FAILED=()
+          case "${{ matrix.shard }}" in
+            0)
+              echo "::group::make test-dw"
+              if ! make test-dw; then FAILED+=("test-dw"); fi
+              echo "::endgroup::"
+              ;;
+            1)
+              echo "::group::make test-db"
+              if ! make test-db DB_TEST_JOBS=4; then FAILED+=("test-db"); fi
+              echo "::endgroup::"
+              ;;
+            2)
+              echo "::group::make test-db-mobile"
+              if ! make test-db-mobile DB_MOBILE_TEST_JOBS=4; then FAILED+=("test-db-mobile"); fi
+              echo "::endgroup::"
+              ;;
+            3)
+              echo "::group::make test-web"
+              if ! make test-web WEB_TEST_ARGS="-j 4"; then FAILED+=("test-web"); fi
+              echo "::endgroup::"
+              ;;
+            4)
+              echo "::group::make test-mvc"
+              if ! make test-mvc MVC_TEST_JOBS=4; then FAILED+=("test-mvc"); fi
+              echo "::endgroup::"
+              echo "::group::make test-surface"
+              if ! make test-surface; then FAILED+=("test-surface"); fi
+              echo "::endgroup::"
+              ;;
+            5)
+              echo "::group::make test-browser"
+              if ! make test-browser; then FAILED+=("test-browser"); fi
+              echo "::endgroup::"
+              echo "::group::make test-game"
+              if ! make test-game; then FAILED+=("test-game"); fi
+              echo "::endgroup::"
+              ;;
+            6)
+              echo "::group::make test-media"
+              if ! make test-media; then FAILED+=("test-media"); fi
+              echo "::endgroup::"
+              echo "::group::make test-audio-rt"
+              if ! make test-audio-rt AUDIO_RT_TEST_JOBS=4; then FAILED+=("test-audio-rt"); fi
+              echo "::endgroup::"
+              ;;
+            7)
+              echo "::group::make test-touch"
+              if ! make test-touch; then FAILED+=("test-touch"); fi
+              echo "::endgroup::"
+              echo "::group::make test-touch-native-codegen"
+              if ! make test-touch-native-codegen; then FAILED+=("test-touch-native-codegen"); fi
+              echo "::endgroup::"
+              ;;
+            8)
+              echo "::group::make test-ml-cpu"
+              if ! make test-ml-cpu ML_TEST_JOBS=4; then FAILED+=("test-ml-cpu"); fi
+              echo "::endgroup::"
+              ;;
+            9)
+              echo "::group::make test-ml-mobile"
+              if ! make test-ml-mobile MLM_TEST_JOBS=4; then FAILED+=("test-ml-mobile"); fi
+              echo "::endgroup::"
+              ;;
+            10)
+              echo "::group::make test-ml-dw-gpu"
+              if ! make test-ml-dw-gpu; then FAILED+=("test-ml-dw-gpu"); fi
+              echo "::endgroup::"
+              echo "::group::make test-ml-train"
+              if ! make test-ml-train; then FAILED+=("test-ml-train"); fi
+              echo "::endgroup::"
+              echo "::group::make test-ml-serve"
+              if ! make test-ml-serve; then FAILED+=("test-ml-serve"); fi
+              echo "::endgroup::"
+              echo "::group::make test-dw-stream"
+              if ! make test-dw-stream; then FAILED+=("test-dw-stream"); fi
+              echo "::endgroup::"
+              echo "::group::make test-ml-vulkan"
+              if ! make test-ml-vulkan; then FAILED+=("test-ml-vulkan"); fi
+              echo "::endgroup::"
+              echo "::group::make test-moe"
+              if ! make test-moe; then FAILED+=("test-moe"); fi
+              echo "::endgroup::"
+              ;;
+            11)
+              echo "::group::make test-otel-compiler"
+              if ! make test-otel-compiler; then FAILED+=("test-otel-compiler"); fi
+              echo "::endgroup::"
+              echo "::group::make test-otel-runtime"
+              if ! make test-otel-runtime; then FAILED+=("test-otel-runtime"); fi
+              echo "::endgroup::"
+              echo "::group::make test-otel"
+              if ! make test-otel; then FAILED+=("test-otel"); fi
+              echo "::endgroup::"
+              echo "::group::make test-pgo"
+              if ! make test-pgo; then FAILED+=("test-pgo"); fi
+              echo "::endgroup::"
+              echo "::group::make test-sanitizers"
+              if ! make test-sanitizers; then FAILED+=("test-sanitizers"); fi
+              echo "::endgroup::"
+              echo "::group::make test-aln-tools"
+              if ! make test-aln-tools; then FAILED+=("test-aln-tools"); fi
+              echo "::endgroup::"
+              echo "::group::make test-tutorial"
+              if ! make test-tutorial; then FAILED+=("test-tutorial"); fi
+              echo "::endgroup::"
+              ;;
+            12)
+              echo "::group::make test-tv"
+              if ! make test-tv TEST_TV_JOBS=4; then FAILED+=("test-tv"); fi
+              echo "::endgroup::"
+              echo "::group::make test-tv-x86"
+              if ! make test-tv-x86; then FAILED+=("test-tv-x86"); fi
+              echo "::endgroup::"
+              ;;
+            13)
+              echo "::group::make test-alienfs"
+              if ! make test-alienfs; then FAILED+=("test-alienfs"); fi
+              echo "::endgroup::"
+              echo "::group::make test-alienfs-hw-storage"
+              if ! make test-alienfs-hw-storage; then FAILED+=("test-alienfs-hw-storage"); fi
+              echo "::endgroup::"
+              echo "::group::make test-alienfs-modularity"
+              if ! make test-alienfs-modularity; then FAILED+=("test-alienfs-modularity"); fi
+              echo "::endgroup::"
+              echo "::group::make test-alienfs-extensions"
+              if ! make test-alienfs-extensions; then FAILED+=("test-alienfs-extensions"); fi
+              echo "::endgroup::"
+              echo "::group::make test-alienfs-desktop-sync"
+              if ! make test-alienfs-desktop-sync; then FAILED+=("test-alienfs-desktop-sync"); fi
+              echo "::endgroup::"
+              echo "::group::make test-alienfs-footprint"
+              if ! make test-alienfs-footprint; then FAILED+=("test-alienfs-footprint"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-vault"
+              if ! make test-os-vault; then FAILED+=("test-os-vault"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-whole-access"
+              if ! make test-os-whole-access; then FAILED+=("test-os-whole-access"); fi
+              echo "::endgroup::"
+              ;;
+            14)
+              echo "::group::make test-aliennet"
+              if ! make test-aliennet; then FAILED+=("test-aliennet"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-hal"
+              if ! make test-os-hal; then FAILED+=("test-os-hal"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-wasm"
+              if ! make test-os-wasm; then FAILED+=("test-os-wasm"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-desktop"
+              if ! make test-os-desktop; then FAILED+=("test-os-desktop"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-unified"
+              if ! make test-os-unified; then FAILED+=("test-os-unified"); fi
+              echo "::endgroup::"
+              echo "::group::make test-os-unified-a64"
+              if ! make test-os-unified-a64; then FAILED+=("test-os-unified-a64"); fi
+              echo "::endgroup::"
+              ;;
+            15)
+              echo "::group::make test-lib (shard 0/4)"
+              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=1 PKG_TEST_ARGS="--shard 0 4"; then FAILED+=("test-lib-0"); fi
+              echo "::endgroup::"
+              ;;
+            16)
+              echo "::group::make test-lib (shard 1/4)"
+              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 1 4"; then FAILED+=("test-lib-1"); fi
+              echo "::endgroup::"
+              ;;
+            17)
+              echo "::group::make test-lib (shard 2/4)"
+              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 2 4"; then FAILED+=("test-lib-2"); fi
+              echo "::endgroup::"
+              ;;
+            18)
+              echo "::group::make test-lib (shard 3/4)"
+              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 3 4"; then FAILED+=("test-lib-3"); fi
+              echo "::endgroup::"
+              ;;
+            19)
+              echo "::group::make test-quick"
+              if ! make test-quick QUICK_TEST_JOBS=4; then FAILED+=("test-quick"); fi
+              echo "::endgroup::"
+              ;;
+            *)
+              echo "FAIL: unexpected shard ${{ matrix.shard }}" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            echo "FAIL: shard ${{ matrix.shard }}/20 had ${#FAILED[@]} failed target(s): ${FAILED[*]}" >&2
+            exit 1
+          fi
 
   linux-aarch64:
     name: Linux AArch64 native (static ELFs, C99/C++ link, native ARM64 ACR silicon)
@@ -1234,6 +1614,8 @@ jobs:
       - bootstrap-and-crossbuild
       - cold-bootstrap-x64
       - core-and-mt
+      - linux-perf-guard-opt-hot
+      - linux-domain-suites
       - lean-verify
       - linux-acr
       - linux-acr-a64
@@ -1282,6 +1664,8 @@ jobs:
             "bootstrap-and-crossbuild:${{ needs.bootstrap-and-crossbuild.result }}" \
             "cold-bootstrap-x64:${{ needs.cold-bootstrap-x64.result }}" \
             "core-and-mt:${{ needs.core-and-mt.result }}" \
+            "linux-perf-guard-opt-hot:${{ needs.linux-perf-guard-opt-hot.result }}" \
+            "linux-domain-suites:${{ needs.linux-domain-suites.result }}" \
             "lean-verify:${{ needs.lean-verify.result }}" \
             "linux-acr:${{ needs.linux-acr.result }}" \
             "linux-acr-a64:${{ needs.linux-acr-a64.result }}" \
