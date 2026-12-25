@@ -606,6 +606,19 @@
          (rejected (not (fx= (at res 0) 0))))
     (ck (cat "negative fixture: --caps none rejects " tag) rejected)))
 
+;; Check-only compile of a caller of lb/loopback-ring-step-or! whose payload length has type `ty`: (exit-code stdout stderr).
+(def- step-or-compile ((root str) (alien-bin str) (tmp-dir str) (ty str)) -> (tuple i64 str str) (!fs !fs-ro !exec)
+  (let ((p (sh/path-join tmp-dir (cat "step_or_" ty ".aln"))))
+    (write-file p (cat "(import os.net_loopback :as lb)\n(def step ((v !i64-vec) (rq &i64-vec) (n " ty ")) -> i64\n"
+                       "  (lb/loopback-ring-step-or! v1 v rq n (i64-vec-ref v1 6) -1))\n"))
+    (sh/exec-cmd (list alien-bin "--no-macro-cache" "--check-only" "--lib-dir" (sh/path-join root "lib") "--file" p) "")))
+
+;; loopback-ring-step-or! must refuse an `int` length at compile time: 2^64 + 1 would wrap to 1 in its u64 checks.
+(def- neg-step-or-probe ((root str) (alien-bin str) (tmp-dir str)) -> (pair str bool) (!fs !fs-ro !exec)
+  (let ((good (step-or-compile root alien-bin tmp-dir "i64")) (bad (step-or-compile root alien-bin tmp-dir "int")))
+    (ck "negative fixture: loopback-ring-step-or! takes an i64 length and rejects int with a type error"
+        (and (fx= (at good 0) 0) (not (fx= (at bad 0) 0)) (s/contains (cat (at bad 1) (at bad 2)) "expected i64, got int")))))
+
 ;; Run Check 4: negative forbidden-import fixtures and --caps none purity rejection fixtures.
 (def- run-check4-negative ((root str) (alien-bin str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
   (let ((tmp-dir (sh/mktemp-dir "alien-os-net-mod")))
@@ -620,9 +633,10 @@
              (c4 (neg-caps-probe root alien-bin tmp-dir "sys-exec"
                    "(import os.net_client :as cli)\n(def main () -> i64 (progn (sys-exec (list \"/bin/true\") \"\") 0))\n"))
              (c5 (neg-caps-probe root alien-bin tmp-dir "node-connect"
-                   "(import os.net_client :as cli)\n(def main () -> i64 (progn (node-connect \"127.0.0.1\" 80) 0))\n")))
+                   "(import os.net_client :as cli)\n(def main () -> i64 (progn (node-connect \"127.0.0.1\" 80) 0))\n"))
+             (c6 (neg-step-or-probe root alien-bin tmp-dir)))
         (sh/rm-rf tmp-dir)
-        (list c1 c2 c3 c4 c5)))))
+        (list c1 c2 c3 c4 c5 c6)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. Check 5 -- CRYPTO_HITS = 0 & Live net_t2_host.aln Typecheck / ACR Build

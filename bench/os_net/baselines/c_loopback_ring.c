@@ -89,7 +89,8 @@ int64_t lb_ring_admit(const LbRingSlot *v, int64_t ev_cls, int64_t sdom, int64_t
   return packed;
 }
 
-/* Exact algorithmic equivalent of Alien's loopback-ring-step-fast! (packed steady-state + cold fallback). */
+/* Matched counterpart of Alien's loopback-ring-step-fast! (packed steady-state + cold fallback). Alien also bounds the
+   byte counter below 2^60 and rejects p0 bits 38 to 63 and negative queue counts. */
 __attribute__((noinline))
 int lb_ring_step_fast(LbRingSlot *v, int64_t key56, size_t plen, int64_t sample_ms) {
   int64_t p0 = v->p0;

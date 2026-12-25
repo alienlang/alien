@@ -79,7 +79,8 @@ fn lb_ring_admit(v: &LbRingSlot, ev_cls: i64, sdom: i64, ddom: i64,
     packed
 }
 
-// Exact algorithmic equivalent of Alien's loopback-ring-step-fast! (packed steady-state + cold fallback).
+// Matched counterpart of Alien's loopback-ring-step-fast! (packed steady-state + cold fallback). Alien also bounds the
+// byte counter below 2^60 and rejects p0 bits 38 to 63 and negative queue counts.
 #[inline(never)]
 fn lb_ring_step_fast(v: &mut LbRingSlot, key56: i64, plen: usize, sample_ms: i64) -> bool {
     let p0 = v.p0;

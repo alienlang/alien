@@ -2038,18 +2038,18 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - `net-broker-admit` (`S0..S1` O(1) hash-map request and name-gate admission, `-O2`): **440.27 ns** p50 (`535.01 ns` p99) vs C11 `620.64 ns` (**1.41x**) and structural-sharing `Rc<HashMap>` Rust `984.48 ns` (**2.24x**).
     - Comparative AlienNet v3 suites (fail-closed 3-round median pinned runs; [`bench/os_net/results.json`](../bench/os_net/results.json), [Suite README](../bench/os_net/README.md); 12 optional rival baselines unavailable on capture host, including `lwIP`, `smoltcp`, `rust_httparse`, `rust_h2`, `go_x_net_http2`, `rust_h3`, `mbedTLS`, and `rustls`):
       - Userspace IPv4/TCP ring on pre-accepted `WireRing` slot (`64 / 1,220 B`, live authority refresh, RFC 5961 + RX copy + 40 B ACK): **10.02M / 10.09M seg/s** (`0.060 / 0.060 us` p50, **11,744.7 MiB/s** at 1,220 B; optional `lwIP` / `smoltcp` unavailable on capture host).
-      - In-broker provenance loopback: 20,000 operations in ten batches of 2,000 (`SINK=8`). All arms use the same `key56` and `qb + plen <= 65536` fast path and copy the payload. Alien inlines its step; the ranked C11 and Rust binaries do not.
+      - In-broker provenance loopback: 20,000 operations in 2,000 batches of ten (`SINK=8`). All arms use a matched `key56` and `qb + plen <= 65536` fast path and copy the payload; Alien also bounds the byte counter below 2^60 and rejects state bits 38 to 63 and negative queue counts. Alien inlines its step; the ranked C11 and Rust binaries do not.
         - 1,220 B: **51.47M msg/s** (`59,879.8 MiB/s`, `0.015 us` p50).
           - **1.10x** vs C11 `-O3` (`46.85M msg/s`).
           - **1.12x** vs Rust `-O3` (`45.85M msg/s`).
         - 64 B: **94.81M msg/s** (`0.007 us` p50, Active WIP).
           - **0.98x** vs C11 `-O3` (`96.91M msg/s`).
           - **1.42x** vs Rust `-O3` (`66.87M msg/s`).
-        - [Separate 100-round check](../bench/os_net/results.json) with all steps inlined, using paired throughput ratios:
+        - [Separate 300-round check](../bench/os_net/results.json) of the newer Alien loop with all steps inlined, using paired throughput ratios:
           - 1,220 B vs C11: **1.06x**.
-          - 1,220 B vs Rust: **1.12x**.
-          - 64 B vs C11: **0.88x** (Active WIP).
-          - 64 B vs Rust: **1.39x**.
+          - 1,220 B vs Rust: **1.13x**.
+          - 64 B vs C11: **0.99x** (Active WIP); **0.93x** in 200 separate rounds where C11 also copies inline.
+          - 64 B vs Rust: **1.49x**.
       - Matched HTTP/1.1 12-header codec **1.37M ops/s** (`0.601 us` p50, **11.37x** faster than Go `net/http` `120.5k ops/s`, **#1**).
       - Matched HTTP/1.1 12-header zero-alloc response span parser **3.92M ops/s** (`0.220 us` p50, `0.221 us` p99, **1.33x** faster than C11 `llhttp` `2.95M ops/s` / `0.291 us` p50 / `0.551 us` p99, **#1**).
       - Matched HTTP/2 12-header HPACK Huffman + 16 KiB DATA **394.3k ops/s** (**6,160.9 MiB/s**, `2.444 us` p50, **1.36x** faster than C11 `nghttp2` `290.0k ops/s` / `4,530.7 MiB/s`, **#1**).

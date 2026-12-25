@@ -1152,6 +1152,83 @@
          "loopback-ring-step-req! unit tests: fast/qb>0/lease/short/plen/ts>=2^52/key/overflow/foreign-HWM join/wraparound/dst-lease"
          ok)))
 
+;; Reference steady-state predicate for loopback-ring-step-or!, written field by field from the ring layout.
+(def- lb-steady-ref-p ((p0 i64) (qb i64) (prev i64) (k7 i64) (key i64) (ms i64) (n i64)) -> bool
+  (let ((sh (fxand (fxshr p0 8) 15)) (sf (fxand (fxshr p0 12) 15)) (ss (fxand (fxshr p0 16) 63))
+        (dh (fxand (fxshr p0 24) 15)) (df (fxand (fxshr p0 28) 15)) (ds (fxshr p0 32)))
+    (and (fx>= p0 0) (fx= (fxand p0 255) 48) (fx<= sh 1) (fx= sh dh) (fx<= sf 1) (fx<= df 1) (fx<= sf df)
+         (fx= ss ds) (fx= (fxand ss 8) 8)
+         (fx>= n 1) (fx<= n 65536) (fx>= qb 0) (fx<= qb (fx- 65536 n))
+         (fx>= prev 0) (fx<= prev (fx- 1152921504606846975 n))
+         (fx>= ms 0) (fx< ms 4503599627370496) (fx= key k7))))
+
+;; Pick word `i` of a fixed boundary table.
+(def- lb-pick ((xs (vec i64)) (i i64)) -> i64 (at xs (fxmod (fxand i 1048575) (len xs))))
+
+;; True iff the first n words of v equal those of w, not comparing word `skip`.
+(def- lb-same-words-p ((v &i64-vec) (w &i64-vec) (skip i64) (n i64)) -> bool
+  (or (fx<= n 0) (and (or (fx= (fx- n 1) skip) (equal (i64-vec-ref v (fx- n 1)) (i64-vec-ref w (fx- n 1)))) (lb-same-words-p v w skip (fx- n 1)))))
+;; A copy of v.
+(def- lb-copy ((v &i64-vec) (w !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i (len v)) w (lb-copy v (i64-vec-set w i (i64-vec-ref v i)) (fx+ i 1))))
+
+;; Run loopback-ring-step-or! once: 1 when it only credited n bytes, 0 when it took `slow` with every word unchanged, else -1.
+(def- lb-or-verdict ((v !i64-vec) (rq &i64-vec) (n i64)) -> i64
+  (let* ((w (lb-copy v (i64-vec-make (len v) 0) 0)) (k (len v)))
+    (lb/loopback-ring-step-or! v1 v rq n
+      (if (and (fx= (i64-vec-ref v1 6) (fx+ (i64-vec-ref w 6) n)) (lb-same-words-p v1 w 6 k)) 1 -1)
+      (if (lb-same-words-p v w -1 k) 0 -1))))
+
+;; Compare loopback-ring-step-or! with the reference on `rem` pseudo-random slots. Returns (steady << 32) | not-steady, or -1.
+(def- lb-or-fuzz-loop ((rem i64) (r i64) (hit i64) (miss i64)) -> i64
+  (if (fx<= rem 0)
+    (fxor (fxshl hit 32) miss)
+    (let* ((r1 (fxand (fx+ (fx* r 1103515245) 12345) 1125899906842623))
+           (r2 (fxand (fx+ (fx* r1 1103515245) 12345) 1125899906842623))
+           (h (fxand (fxshr r1 17) 1)) (sf (fxand (fxshr r1 18) 1)) (df (fxor sf (fxand (fxshr r1 19) 1)))
+           (ss (fxor 8 (fxand (fxshr r1 20) 63)))
+           (base (fxor 48 (fxor (fxshl h 8) (fxor (fxshl sf 12) (fxor (fxshl ss 16)
+                       (fxor (fxshl h 24) (fxor (fxshl df 28) (fxshl ss 32))))))))
+           (p0 (if (fx= (fxand (fxshr r1 27) 3) 0) (fxxor base (fxshl 1 (fxmod (fxshr r2 20) 60))) base))
+           (n (lb-pick (vec 64 1 1220 65536 64 0 65537 -1 64 1500) (fxshr r1 30)))
+           (qb (lb-pick (vec 0 0 100 0 65472 65473 0 65535 65536 -1) (fxshr r2 30)))
+           (prev (lb-pick (vec 0 64 4096 0 1152921504606846911 1152921504606846912 7 1152921504606846975 -1) (fxshr r2 24)))
+           (ms (lb-pick (vec 1000 0 1000 4503599627370495 4503599627370496 1000 -1) (fxshr r1 24)))
+           (key (if (fx= (fxand (fxshr r2 40) 7) 0) 77 78))
+           (rq (make-lb-req key ms))
+           ((v !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 8 r1) 0 p0) 1 qb) 6 prev) 7 78))
+           (want (if (lb-steady-ref-p p0 qb prev 78 key ms n) 1 0)))
+      (if (fx= (lb-or-verdict v rq n) want)
+        (lb-or-fuzz-loop (fx- rem 1) r2 (fx+ hit want) (fx+ miss (fx- 1 want)))
+        -1))))
+
+;; 1 when loopback-ring-step-or! accepts an otherwise steady slot whose raw state word is p0, else 0.
+(def- lb-or-raw-p0 ((p0 int)) -> i64
+  (let (((v !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 8 0) 0 p0) 7 78)) (rq (make-lb-req 78 0)) (n 64))
+    (lb/loopback-ring-step-or! v1 v rq n (if (fx= (i64-vec-ref v1 6) 64) 1 -1) 0)))
+
+;; Bytes credited to a steady slot for a length the type checker knows nothing about, or -1 when the step took `slow`.
+(def- lb-or-any-len ((n any)) -> i64
+  (let (((v !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 8 0) 0 270587068464) 7 78)) (rq (make-lb-req 78 0)))
+    (lb/loopback-ring-step-or! v1 v rq n (i64-vec-ref v1 6) -1)))
+
+;; True iff loopback-ring-step-or! stops with an error on length n instead of wrapping it in its u64 checks.
+(def- lb-or-len-traps-p ((n any)) -> bool !try
+  (eq (at (xa-try (lambda () (lb-or-any-len n))) 0) 'err))
+
+;; loopback-ring-step-or! takes `ok` exactly on the reference steady states, and never on a short slot or request.
+(def- test-loopback-step-or ((ok bool)) -> bool (!io !try)
+  (let* ((r (lb-or-fuzz-loop 60000 20261225 0 0))
+         (short-v (lb-or-verdict (i64-vec-set (i64-vec-make 7 0) 0 270587068464) (make-lb-req 0 0) 64))
+         ;; State bits 60 to 63, which the 61-bit integers of the fuzz loop cannot flip one at a time.
+         (high (list (lb-or-raw-p0 270587068464) (lb-or-raw-p0 1152921775193915440) (lb-or-raw-p0 2305843279800762416) (lb-or-raw-p0 4611686289014456368) (lb-or-raw-p0 -9223371766267707344)))
+         (short-r (lb-or-verdict (i64-vec-set (i64-vec-set (i64-vec-make 8 0) 0 270587068464) 7 78) (i64-vec-make 1 78) 64)))
+    (chk (and (fx>= (fxshr r 32) 2000) (fx>= (fxand r 4294967295) 2000) (fx= short-v 0) (fx= short-r 0) (equal high (list 1 0 0 0 0))
+              (fx= (lb-or-any-len 64) 64) (fx= (lb-or-any-len 65537) -1)
+              (lb-or-len-traps-p 18446744073709551617) (lb-or-len-traps-p 18446744073709551680))
+         "loopback-ring-step-or!: fast path matches the field-by-field reference on 60,000 random slots, slow path leaves the slot unchanged"
+         ok)))
+
 ;; Build a minimal NetBrokerState with one principal (dom 3) and custom slots/counters/ids.
 (def- mk-broker-s0-st ((pol prof/NetPolicy) (pr1 cs/NetPrincipal) (slots (map i64 cs/NetCapRecord))
                        (dc cs/NetDomCounters) (oid i64) (hid i64) (gen i64) (tops i64) (tres i64)) -> cs/NetBrokerState
@@ -1406,6 +1483,7 @@
          (ok (test-h3-storage-and-size-guards ok))
          (ok (test-loopback-61bit-wrap-guards ok))
          (ok (test-loopback-step-req-unit ok))
+         (ok (test-loopback-step-or ok))
          (ok (test-broker-s0-s1-overflow-and-forged-guards ok))
          (ok (test-broker-sibling-s0-rx-flow-guards ok))
          (ok (test-quic-flow-61bit-wrap-guards ok)))
