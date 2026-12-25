@@ -52,34 +52,75 @@
                                                   "</h3><p>Deterministic Q4 grid layout and capability audit.</p></div>"))))
       (gen-html-cards (+ i 1) n s1))))
 
-;; Build complete 200-card legacy HTML+CSS benchmark document.
+;; Tier-2 CSS accepts border longhands, not the border shorthand. The static
+;; paragraph is the initial value of the AML binding, without charging any JS.
 (def- make-html-corpus ((n i64)) -> str
   (cat "<!doctype html><html><head><title>Bench 200</title>"
-       "<style>body{background:#0e1116;color:#e6edf3;padding:16px}"
+       "<style>body{background:#0e1116;color:#e6edf3;padding:16px;gap:8px}"
        ".grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}"
-       ".card{background:#161b22;color:#e6edf3;padding:10px;border-radius:6px;border:1px solid #30363d}</style></head>"
-       "<body><h1>Benchmark Corpus</h1><div class=\"grid\">"
+       ".card{background:#161b22;color:#e6edf3;padding:10px;border-radius:6px;"
+       "border-style:solid;border-width:1px;border-color:#30363d}</style></head>"
+       "<body><h1>Benchmark Corpus</h1><p>Clicks: 0</p><div class=\"grid\">"
        (gen-html-cards 0 n (strbuf-new 28000)) "</div></body></html>"))
+
+;; Reject unexpected siblings rather than silently dropping content with the wrappers.
+(def- only-child ((nd ast/AmlNode)) -> ast/AmlNode
+  (let ((cs (ast/amlnode-children nd)))
+    (if (= (len cs) 1) (car cs) (error "unexpected HTML wrapper"))))
+
+;; Tier-2 retains computed columns but only uses display for display:none.
+;; Map this fixture's div to NK-GRID and body to the page, keeping all CSS and children.
+(def- grid-page ((d ast/AmlDoc)) -> ast/AmlDoc
+  (let* ((body (only-child (only-child (ast/amldoc-root d))))
+         (cs (ast/amlnode-children body))
+         (g (if (= (len cs) 3) (car (cdr (cdr cs))) (error "unexpected body")))
+         (styles (ast/amldoc-styles d))
+         (sid (ast/amlnode-style-id g))
+         (grid (if (and (= (ast/amlnode-kind g) (ast/NK-BOX)) (= (ast/computedstyle-grid-cols (at styles sid)) 5))
+                 (ast/make-amlnode (ast/NK-GRID) (ast/amlnode-flags g) sid (ast/amlnode-action-id g)
+                   (ast/amlnode-text g) (ast/amlnode-aux-a g) (ast/amlnode-aux-b g) (ast/amlnode-props g) (ast/amlnode-children g))
+                 (error "missing CSS grid")))
+         (page (ast/make-amlnode (ast/amlnode-kind body) (ast/amlnode-flags body) (ast/amlnode-style-id body)
+                 (ast/amlnode-action-id body) (ast/amlnode-text body) (ast/amlnode-aux-a body) (ast/amlnode-aux-b body)
+                 (ast/amlnode-props body) (list (car cs) (car (cdr cs)) grid))))
+    (ast/make-amldoc (ast/amldoc-version d) (ast/amldoc-meta d) (ast/amldoc-caps d) styles page
+      (ast/amldoc-actn d) (ast/amldoc-declared-tier d))))
+
+;; Include the constant-work grid bridge and the same post-lowering audit
+;; as session-load-html. Audit the final document that goes to layout.
+(def- legacy-doc ((src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits)) -> ast/AmlDoc
+  (match (lh/legacy-parse-html src lims)
+    ((res/Err e) (error e))
+    ((res/Ok ld) (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims)
+                   ((res/Err e) (error e))
+                   ((res/Ok d) (let ((page (grid-page d)))
+                                 (if (sv/secreport-ok (sv/aml-sec-audit page orig apol)) page (error "legacy audit failed"))))))))
+
+;; Match session-load-amlb: decode, then the same full audit walk as the HTML path.
+(def- binary-doc ((bin str) (orig u/Origin) (apol sv/AuditPolicy)) -> ast/AmlDoc
+  (match (ab/aml-decode-bin-opts bin (sv/auditpolicy-limits apol))
+    ((res/Err e) (error e))
+    ((res/Ok d) (if (sv/secreport-ok (sv/aml-sec-audit d orig apol)) d (error "binary audit failed")))))
 
 ;; Benchmark .aml text parse + 4-gate security audit.
 (def- bench-aml-text ((src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
   (if (<= iters 0) 0
-    (let ((_ (match (ap/aml-parse-opts src lims) ((res/Ok d) (sv/aml-sec-audit d orig apol)) ((res/Err _) nil))))
+    (let ((_ (match (ap/aml-parse-opts src lims)
+               ((res/Ok d) (if (sv/secreport-ok (sv/aml-sec-audit d orig apol)) 0 (error "text audit failed")))
+               ((res/Err e) (error e)))))
       (bench-aml-text src orig apol lims (- iters 1)))))
 
-;; Benchmark .amlb binary slab decode + 4-gate security audit (V6 fused single-pass).
-(def- bench-amlb-bin ((bin str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
+;; Benchmark .amlb binary slab decode + 4-gate security audit, as in session-load-amlb.
+(def- bench-amlb-bin ((bin str) (orig u/Origin) (apol sv/AuditPolicy) (iters i64)) -> i64
   (if (<= iters 0) 0
-    (let ((_ (ab/aml-decode-bin-audited bin orig apol)))
-      (bench-amlb-bin bin orig apol lims (- iters 1)))))
+    (let ((_ (binary-doc bin orig apol)))
+      (bench-amlb-bin bin orig apol (- iters 1)))))
 
-;; Benchmark legacy WHATWG HTML5 parse + CSS Selectors Level 4 lowering.
-(def- bench-legacy-html ((hsrc str) (lims lim/BrowserLimits) (iters i64)) -> i64
+;; Benchmark legacy WHATWG HTML5 parse, CSS Selectors Level 4 lowering and audit.
+(def- bench-legacy-html ((src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
   (if (<= iters 0) 0
-    (let ((_ (match (lh/legacy-parse-html hsrc lims)
-               ((res/Ok ld) (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims) ((res/Ok _) 0) ((res/Err _) 0)))
-               ((res/Err _) 0))))
-      (bench-legacy-html hsrc lims (- iters 1)))))
+    (let ((_ (legacy-doc src orig apol lims)))
+      (bench-legacy-html src orig apol lims (- iters 1)))))
 
 ;; Benchmark Q4 fixed-point Grid + Flow layout pass.
 (def- bench-layout ((doc ast/AmlDoc) (env lay/LayoutEnv) (iters i64)) -> i64
@@ -103,42 +144,71 @@
     (let (((b1 !u8-vec) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims)))
       (bench-paint-swap! b1 fr lims (- iters 1)))))
 
-;; Benchmark end-to-end cold first-frame load from .amlb binary slab to 1280x720 RGBA pixels (V6 fused decode+audit + viewport-culled DL).
-(def- bench-cold-amlb! ((buf !u8-vec) (bin str) (orig u/Origin) (apol sv/AuditPolicy)
-                        (vp lay/RectQ4) (lims lim/BrowserLimits) (iters i64)) -> !u8-vec
-  (if (<= iters 0)
-    buf
-    (let (((b1 !u8-vec)
-            (match (ab/aml-decode-bin-audited bin orig apol)
-              ((res/Err _) buf)
-              ((res/Ok pr)
-               (let* ((d (car pr))
-                      (actn (ast/amldoc-actn d))
-                      (st0 (if (null actn) (vm/make-vmstate (vec) 0) (vm/aml-vm-init-state actn)))
-                      (env (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil st0 lims))
-                      (dl (pt/build-display-list-visible (lay/layout-aml-doc d env) (map) vp)))
-                 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp dl (map) 0 lims)
-                   ((res/Err _) buf)
-                   ((res/Ok fr) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims))))))))
-      (bench-cold-amlb! b1 bin orig apol vp lims (- iters 1)))))
+;; Shared compositor boundary: failed frames are not timing samples.
+(def- validate ((dl (list pt/DisplayCmd)) (vp lay/RectQ4) (lims lim/BrowserLimits)) -> pt/ValidatedFrame
+  (match (pt/compositor-validate-display-list "tab-0" 1 1 vp dl (map) 0 lims)
+    ((res/Ok f) f) ((res/Err e) (error e))))
 
-;; Benchmark end-to-end cold first-frame load from legacy HTML5+CSS4 to 1280x720 RGBA pixels (viewport-culled DL).
-(def- bench-cold-legacy! ((buf !u8-vec) (hsrc str) (vp lay/RectQ4) (lims lim/BrowserLimits) (iters i64)) -> !u8-vec
-  (if (<= iters 0)
-    buf
-    (let (((b1 !u8-vec)
-            (match (lh/legacy-parse-html hsrc lims)
-              ((res/Err _) buf)
-              ((res/Ok ld)
-               (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims)
-                 ((res/Err _) buf)
-                 ((res/Ok d)
-                  (let* ((env (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil nil lims))
-                         (dl (pt/build-display-list-visible (lay/layout-aml-doc d env) (map) vp)))
-                    (match (pt/compositor-validate-display-list "tab-0" 1 1 vp dl (map) 0 lims)
-                      ((res/Err _) buf)
-                      ((res/Ok fr) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims))))))))))
-      (bench-cold-legacy! b1 hsrc vp lims (- iters 1)))))
+;; Only isolated layout and paint use precomputed inputs. A cold frame always
+;; starts from the wire bytes, including fresh state for the AML binding.
+(struct Arm (binary bool) (src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits)
+            (doc ast/AmlDoc) (env lay/LayoutEnv) (frame pt/ValidatedFrame))
+
+;; Both paths use the same viewport, validation and swapchain paint.
+(def- bench-cold! ((buf !u8-vec) (arm Arm) (vp lay/RectQ4) (iters i64)) -> !u8-vec
+  (if (<= iters 0) buf
+    (let* ((lims (arm-lims arm))
+           (d (if (arm-binary arm) (binary-doc (arm-src arm) (arm-orig arm) (arm-apol arm))
+                (legacy-doc (arm-src arm) (arm-orig arm) (arm-apol arm) lims)))
+           (actn (ast/amldoc-actn d))
+           (env (lay/make-layoutenv 20480 11520 t 0 nil (if (null actn) nil (vm/aml-vm-init-state actn)) lims))
+           (dl (pt/build-display-list-visible (lay/layout-aml-doc d env) (map) vp))
+           (fr (validate dl vp lims))
+           ((b1 !u8-vec) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims)))
+      (bench-cold! b1 arm vp (- iters 1)))))
+
+;; Run one equal-sized batch of a paired stage.
+(def- batch! ((buf !u8-vec) (arm Arm) (stage sym) (n i64)) -> !u8-vec
+  (cond
+    ((eq stage 'cold) (bench-cold! buf arm (pt/validatedframe-viewport (arm-frame arm)) n))
+    ((eq stage 'paint) (bench-paint-swap! buf (arm-frame arm) (arm-lims arm) n))
+    ((eq stage 'layout) (let ((_ (bench-layout (arm-doc arm) (arm-env arm) n))) buf))
+    ((eq stage 'parse)
+     (let ((_ (if (arm-binary arm) (bench-amlb-bin (arm-src arm) (arm-orig arm) (arm-apol arm) n)
+                (bench-legacy-html (arm-src arm) (arm-orig arm) (arm-apol arm) (arm-lims arm) n)))) buf))
+    (t (error "unknown benchmark stage"))))
+
+;; Discard warmup blocks and accumulate only the final ten ABBA blocks.
+;; Each arm contributes 20*n iterations, converted from ns to us once.
+(def- blocks! ((buf !u8-vec) (a Arm) (b Arm) (stage sym) (n i64) (left i64) (ta i64) (tb i64)) -> (pair i64 i64) !io
+  (if (= left 0) (cons (div-round ta (* 20000 n)) (div-round tb (* 20000 n)))
+    (let* ((t0 (sys-time-ns))
+           ((b1 !u8-vec) (batch! buf a stage n)) (t1 (sys-time-ns))
+           ((b2 !u8-vec) (batch! b1 b stage n)) (t2 (sys-time-ns))
+           ((b3 !u8-vec) (batch! b2 b stage n)) (t3 (sys-time-ns))
+           ((b4 !u8-vec) (batch! b3 a stage n)) (t4 (sys-time-ns))
+           (na (+ ta (- t1 t0) (- t4 t3))) (nb (+ tb (- t2 t1) (- t3 t2))))
+      (if (> left 10) (blocks! b4 a b stage n (- left 1) 0 0)
+        (blocks! b4 a b stage n (- left 1) na nb)))))
+
+;; Compare all RGBA bytes outside the timing windows, not just tile hashes.
+(def- pixels ((fr pt/ValidatedFrame) (lims lim/BrowserLimits)) -> u8-vec
+  (match (pt/compositor-paint-rgba fr 1280 720 236000767 nil lims)
+    ((res/Ok cv) (r/canvas-pixels cv)) ((res/Err e) (error e))))
+
+;; Compare from the end after the caller verifies both buffer lengths.
+(def- same-pixels? ((a u8-vec) (b u8-vec) (i i64)) -> bool
+  (cond ((= i 0) t) ((= (at a (- i 1)) (at b (- i 1))) (same-pixels? a b (- i 1))) (t nil)))
+
+;; Pin both the workload and its precise output, including offscreen rows.
+(def- check-parity ((box lay/LayoutBox) (lbox lay/LayoutBox) (a pt/ValidatedFrame) (b pt/ValidatedFrame)
+                    (lims lim/BrowserLimits)) -> i64
+  (let* ((full (pt/build-display-list box)) (visible (pt/validatedframe-cmds a))
+         (pa (pixels a lims)) (pb (pixels b lims)) (size (* 1280 720 4)))
+    (if (and (= (len full) 1203) (= (len visible) 168)
+             (equal full (pt/build-display-list lbox)) (equal visible (pt/validatedframe-cmds b))
+             (= (u8-vec-len pa) size) (= (u8-vec-len pb) size) (same-pixels? pa pb size))
+      0 (error "unmatched 200-card grid: check full/visible commands and RGBA"))))
 
 ;; Benchmark live AMLP1 binary patch + atomic apply + O(1) incremental subtree relayout!
 (def- bench-amlp1-incr ((doc ast/AmlDoc) (env lay/LayoutEnv) (bx0 lay/LayoutBox)
@@ -225,18 +295,18 @@
     (let ((_ (js/js-exec-source src r0 lims)))
       (bench-js-vm src r0 lims (- iters 1)))))
 
+;; Warm both arms in the same process; report means for one run, not process startup.
 (def main () -> i64 !io
   (let* ((lims (lim/browser-default-limits))
          (apol (sv/audit-default-policy))
          (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "bench.alien.dev" 443 nil))
          (aml-src (make-aml-corpus 200))
          (html-src (make-html-corpus 200))
-         (doc (match (ap/aml-parse-opts aml-src lims) ((res/Ok d) d) ((res/Err e) (error e))))
-         (amlb (match (ab/aml-encode-bin-v2 doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
-         (amlb-v1 (match (ab/aml-encode-bin doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
-         (leg-doc (match (lh/legacy-parse-html html-src lims)
-                    ((res/Ok ld) (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims) ((res/Ok d) d) ((res/Err e) (error e))))
-                    ((res/Err e) (error e))))
+         (text-doc (match (ap/aml-parse-opts aml-src lims) ((res/Ok d) d) ((res/Err e) (error e))))
+         (amlb (match (ab/aml-encode-bin-v2 text-doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
+         (amlb-v1 (match (ab/aml-encode-bin text-doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
+         (doc (binary-doc amlb orig apol))
+         (leg-doc (legacy-doc html-src orig apol lims))
          (gz-html (len (z/gzip-compress html-src)))
          (gz-aml (len (z/gzip-compress aml-src)))
          (gz-amlb (len (z/gzip-compress amlb)))
@@ -246,57 +316,38 @@
                 (match (vm/aml-vm-run-handler actn st0 0 (vm/VI64 0) nil lims)
                   ((res/Ok ro) (vm/vmrunok-state ro))
                   ((res/Err _) st0))))
-         ;; Warmup
-         (_ (bench-amlb-bin amlb orig apol lims 20))
-         ;; B1 Parse + Audit (AML .amlb vs .aml vs Legacy HTML5+CSS4)
-         (t0 (sys-time-ns))
-         (_ (bench-aml-text aml-src orig apol lims 50))
-         (t1 (sys-time-ns))
-         (_ (bench-amlb-bin amlb orig apol lims 100))
-         (t2 (sys-time-ns))
-         (_ (bench-legacy-html html-src lims 25))
-         (t3 (sys-time-ns))
-         ;; B2 Layout (AML Native vs Legacy Lowered)
+         ;; Prepare and verify the same documents the cold paths actually decode.
          (env0 (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil st0 lims))
          (env1 (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil st1 lims))
          (box0 (lay/layout-aml-doc doc env0))
          (box1 (lay/layout-aml-doc doc env1))
-         (lbox0 (lay/layout-aml-doc leg-doc env0))
-         (t4 (sys-time-ns))
-         (_ (bench-layout doc env0 200))
-         (t5 (sys-time-ns))
-         (_ (bench-layout leg-doc env0 200))
-         (t5b (sys-time-ns))
-         ;; B3a Full 720p Paint (AML vs Legacy) + B3b Dirty-Tile Incremental Repaint (1/15 dirty tile!)
+         (lenv (lay/make-layoutenv 20480 11520 t 0 nil nil lims))
+         (lbox0 (lay/layout-aml-doc leg-doc lenv))
          (vp (lay/make-rectq4 0 0 (* 1280 16) (* 720 16)))
          (cmds0 (pt/build-display-list-visible box0 (map) vp))
          (cmds1 (pt/build-display-list-visible box1 (map) vp))
          (lcmds0 (pt/build-display-list-visible lbox0 (map) vp))
-         (fr0 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds0 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
-         (fr1 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds1 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
-         (lfr0 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp lcmds0 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
+         (fr0 (validate cmds0 vp lims)) (fr1 (validate cmds1 vp lims)) (lfr0 (validate lcmds0 vp lims))
+         (_ (check-parity box0 lbox0 fr0 lfr0 lims))
+         (a (make-arm t amlb orig apol lims doc env0 fr0))
+         (b (make-arm nil html-src orig apol lims leg-doc lenv lfr0))
+         (_ (bench-aml-text aml-src orig apol lims 50))
+         (t0 (sys-time-ns))
+         (_ (bench-aml-text aml-src orig apol lims 50))
+         (t1 (sys-time-ns))
+         (parse-us (blocks! (u8-vec-make 0 0) a b 'parse 5 20 0 0))
+         (layout-us (blocks! (u8-vec-make 0 0) a b 'layout 10 20 0 0))
+         (swap-pair (blocks! (r/buf-make 1280 720) a b 'paint 2 20 0 0))
+         (cold-us (blocks! (r/buf-make 1280 720) a b 'cold 5 20 0 0))
+         ;; Seed the dirty repaint with the actual pre-click AML pixels.
          (h0 (pt/compositor-tile-hashes fr0 1280 720))
          (h1 (pt/compositor-tile-hashes fr1 1280 720))
          (tgrid1 (pt/compositor-build-tile-grid fr1 1280 720))
          (dirty-n (pt/compositor-count-dirty-tiles h0 h1))
-         ((bb0 !u8-vec) (r/buf-make 1280 720))
-         (ts0 (sys-time-ns))
-         ((bb1 !u8-vec) (bench-paint-swap! bb0 fr0 lims 40))
-         (ts1 (sys-time-ns))
-         ((bb2 !u8-vec) (bench-paint-swap! bb1 lfr0 lims 40))
-         (ts2 (sys-time-ns))
+         ((bb2 !u8-vec) (bench-paint-swap! (r/buf-make 1280 720) fr0 lims 1))
          (td0 (sys-time-ns))
-         ((bb3 !u8-vec) (bench-dirty-paint! bb2 fr1 tgrid1 h0 h1 lims 200))
+         ((_ !u8-vec) (bench-dirty-paint! bb2 fr1 tgrid1 h0 h1 lims 200))
          (td1 (sys-time-ns))
-         ;; Cold End-to-End First Frame (Parse+Audit+Layout+Validate+720p Paint: .amlb vs Legacy HTML5+CSS4)
-         ;; Symmetric 20-iter warmup stabilizes I-cache and nursery state before timing 100 iters each.
-         ((bb3w1 !u8-vec) (bench-cold-amlb! bb3 amlb orig apol vp lims 20))
-         ((bb3w2 !u8-vec) (bench-cold-legacy! bb3w1 html-src vp lims 20))
-         (tc0 (sys-time-ns))
-         ((bb4 !u8-vec) (bench-cold-amlb! bb3w2 amlb orig apol vp lims 100))
-         (tc1 (sys-time-ns))
-         ((_ !u8-vec) (bench-cold-legacy! bb4 html-src vp lims 100))
-         (tc2 (sys-time-ns))
          ;; B4 AlienOS 20-domain tab recycle (idle 0-frame fast path vs loaded 2-channel IPC drain)
          (bs0 (match (ob/browser-os-boot 1 "bench-seed") ((res/Ok b) b) ((res/Err e) (error e))))
          (t8 (sys-time-ns))
@@ -333,24 +384,22 @@
          (t7 (sys-time-ns))
          (amlp1-inc-us (div-round (- tp1 tp0) 200000))
          (aml-us (div-round (- t1 t0) 50000))
-         (amlb-us (div-round (- t2 t1) 100000))
-         (html-us (div-round (- t3 t2) 25000))
-         (lay-us (div-round (- t5 t4) 200000))
-         (leg-lay-us (div-round (- t5b t5) 200000))
+         (amlb-us (car parse-us)) (html-us (cdr parse-us))
+         (lay-us (car layout-us)) (leg-lay-us (cdr layout-us))
          (paint-us (div-round (- t7 t6) 40000))
-         (swap-us (div-round (- ts1 ts0) 40000))
-         (leg-swap-us (div-round (- ts2 ts1) 40000))
+         (swap-us (car swap-pair)) (leg-swap-us (cdr swap-pair))
          (dirty-us (div-round (- td1 td0) 200000))
-         (cold-amlb-us (div-round (- tc1 tc0) 100000))
-         (cold-leg-us (div-round (- tc2 tc1) 100000))
+         (cold-amlb-us (car cold-us)) (cold-leg-us (cdr cold-us))
          (rec-us (div-round (- t9 t8) 200000))
          (rec-loaded-us (div-round rec-loaded-ns 100000))
          (vm-ns (div-round (- tv1 tv0) 2000))
          (jbc-ns (div-round (- tj1 tj0) 5000))
          (jfast-us (div-round (- tj2 tj1) 1000000))
          (js-us (div-round (- t11 t10) 200000)))
-    (print (cat "=== AlienBrowser V14 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
-                "  Suite          : alien_browser_v14\n"
+    (print (cat "=== AlienBrowser Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+                "  Suite          : alien_browser_v18 (ABBA, fresh documents on a warmed process)\n"
+                "  Parity         : 1203 full / 168 visible commands, identical 1280x720 RGBA\n"
+                "  Legacy path    : Tier-2 lowering + fixture grid adapter + production security audit\n"
                 "  W1 Wire Size   : HTML+CSS=" (str (len html-src)) " B (gz " (str gz-html) " B)"
                 " | .aml=" (str (len aml-src)) " B (gz " (str gz-aml) " B)"
                 " | .amlb-v2=" (str (len amlb)) " B (gz " (str gz-amlb) " B; v1=" (str (len amlb-v1)) " B)\n"
