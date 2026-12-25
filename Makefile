@@ -5203,7 +5203,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 		command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 		set --; \
 	fi; \
-	for req in ArenaPlanProofs QuantBoundProofs SpecDecodeProofs ServingSafetyProofs RecSysProofs RecSysServingKernelExtracted RecSysServingKernelProofs OcpMxfpCdna4Extracted OcpMxfpCdna4Proofs DcnLaunchExtracted DcnLaunchProofs DcnWideExtracted DcnWideProofs PureAlnGpuProofs PureAlnGpuSm90aProofs; do \
+	for req in ArenaPlanProofs QuantBoundProofs SpecDecodeProofs ServingSafetyProofs RecSysProofs RecSysServingKernelExtracted RecSysServingKernelProofs OcpMxfpCdna4Extracted OcpMxfpCdna4Proofs DcnLaunchExtracted DcnLaunchProofs DcnWideExtracted DcnWideProofs DlrmLaunchExtracted DlrmLaunchProofs PureAlnGpuProofs PureAlnGpuSm90aProofs; do \
 		[ -f "bench/verify/ml/$$req.lean" ] || { echo "ERROR: missing bench/verify/ml/$$req.lean" >&2; exit 1; }; \
 	done; \
 	for req in bench/verify/serve_scale/TpShardArenaProofs.lean bench/verify/serve_scale/TpCollectiveProtocolProofs.lean; do \
@@ -5214,11 +5214,13 @@ verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 	build/alien-run --lib-dir lib bench/verify/ml/check-ocp-mxfp-cdna4-extraction.aln --check; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --check-crypto-extraction DcnLaunchExtracted; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --check-crypto-extraction DcnWideExtracted; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --check-crypto-extraction DlrmLaunchExtracted; \
 	build/alien-run --lib-dir lib tests/ml/core/m13_lean_ml_proofs_test.aln --require-lean --jobs "$(VERIFY_JOBS)" "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_recsys_serving_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_dcn_launch_mutants.aln "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_dcn_wide_mutants.aln "$$@"; \
+	build/alien-run --lib-dir lib bench/verify/ml/check_dlrm_launch_mutants.aln "$$@"; \
 	build/alien-run --lib-dir lib tests/ml/gpu/pure_aln_gpu_bridge_test.aln --require-lean "$$@"
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN=$(LEAN) build/alien-run --lib-dir lib tests/ml/pure_aln_gpu_sm90a_bridge_test.aln --require-lean

@@ -1,0 +1,920 @@
+#!/usr/bin/env alien-run
+;;; DLRM launch geometry: confirm live plan mismatches, then refute each clean declaration's exact
+;;; quantified type against a fresh production extraction. Mixed modules pair clean boxed code with
+;;; mutated native code, so representation faults are tested apart from arithmetic faults.
+(import sh :as sh)
+(import str :as s)
+(import ml.cuda_ptx_util :as u)
+(import ml.cuda_dlrm_fused :as f)
+(import ml.cuda_dlrm_train_fused :as t)
+(import ml.cuda_dlrm_train_kernels :as k)
+
+;; Boundary inputs, including wraparound outside valid shapes: 32 centers with offsets -128 to 127.
+(def- boundary ((i i64)) -> i64
+  (let ((base (nth (fx/ i 256) (list -1152921504606846848 -4294967296 -1073741824 -4096 -512 -256 0 256
+                                     512 768 1024 1536 2048 4096 8192 16384 32768 65536 1048576 4194304
+                                     16777216 134217728 536870912 1073741824 2147483648 3221225472 4294967296 8589934592
+                                     1099511627776 281474976710656 576460752303423488 1152921504606846848))))
+    (fx+ base (fx- (fxmod i 256) 128))))
+
+;; Booleans travel as digits.
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; The private packing root is observed through its live caller: eight rows need 8 / rows blocks.
+(def- packed ((n i64)) -> i64 (fx/ 8 (cadr (f/dlrm-bias-relu-inplace-grid 8 n))))
+
+;; Send native outputs and their inputs to the extracted evaluator. Admission inputs sit one below, on
+;; and above both the minimum stride and the u32 row limit. The other roots take the raw boundary pair.
+(def- vectors ((i i64) (acc (list str))) -> str
+  (if (fx= i 8192) (string-join (reverse acc) "\n")
+    (let* ((b (boundary i)) (d (boundary (fxmod (fx+ (fx* i 4051) 19) 8192))) (nt (fxmod (fx* i 37) 4099)) (m (fxmod (fx* i 53) 4099))
+           (s (fx+ (fx+ m (fx/ (fx* nt (fx+ nt 1)) 2)) (fx- (fxmod i 5) 1))) (r (fx+ (fx/ 4294967295 (if (fx< s 1) 1 s)) (fx- (fxmod i 3) 1)))
+           (line (string-join (list (str b) (str d) (str nt) (str m) (str s) (str r)
+                   (str (u/ceil-div b 64)) (str (if (fx= d 0) 0 (u/ceil-div b d))) (bit (u/index-ok-p b d)) (bit (u/index-ok-p r s))
+                   (bit (f/dlrm-index-ok-p d b)) (str (f/dlrm-num-pairs b)) (str (f/dlrm-inter-dim b d)) (str (f/dlrm-inter-stride b d t))
+                   (str (f/dlrm-inter-stride nt m nil)) (bit (f/dlrm-dot-interact-concat-args-ok-p r nt m s)) (str (packed d))
+                   (str (t/dlrm-train-splits-for b d)) (str (f/dlrm-dot-interact-concat-threads)) (str (f/dlrm-bias-relu-inplace-threads))
+                   (str (t/dlrm-skinny-out-loss-bwd-threads)) (str (t/dlrm-relu-bwd-colsum-threads)) (str (t/dlrm-colsum-final-threads))
+                   (str (t/dlrm-dot-interact-bwd-threads)) (str (k/dlrm-out-bwd-relu-colsum-threads)) (str (k/dlrm-smallk-bias-relu-threads))
+                   (str (k/dlrm-copy-cols-threads))) " ")))
+      (vectors (fx+ i 1) (cons line acc)))))
+
+;; No oracle arithmetic here: evaluate the exact native companions just built. Reject a sample that
+;; never admits or never refuses a launch.
+(def- parity! ((dir str) (lean str)) -> bool (!io !fs !exec !try)
+  (let* ((file (cat dir "/Parity.lean")) (data (cat dir "/vectors")) (_v (write-file data (vectors 0 nil)))
+         (_w (write-file file (cat
+           "import DlrmLaunchExtracted\nopen DlrmLaunchExtracted.AlienNative\n"
+           "def bit (b : Bool) : String := if b then \"1\" else \"0\"\n"
+           "def main (args : List String) : IO Unit := do\n"
+           "  let text <- IO.FS.readFile args.head!\n  let rows := text.splitOn \"\\n\"\n"
+           "  unless rows.length == 8192 do throw (IO.userError \"short sample\")\n  let mut admitted := 0\n"
+           "  for line in rows do\n    let xs := line.splitOn \" \"\n"
+           "    let v := (xs.take 6).map (fun x => Int64.ofInt x.toInt!)\n"
+           "    let b := v[0]!; let d := v[1]!; let t := v[2]!; let m := v[3]!; let s := v[4]!; let r := v[5]!\n"
+           "    let n := fun (x : Int64) => toString x.toInt\n"
+           "    let ok := ml_cuda_dlrm_fused_dlrm_dot_interact_concat_args_ok_p r t m s\n    if ok then admitted := admitted + 1\n"
+           "    let ys := [n (ml_cuda_ptx_util_ceil_div b 64), n (if d == 0 then 0 else ml_cuda_ptx_util_ceil_div b d),\n"
+           "      bit (ml_cuda_ptx_util_index_ok_p b d), bit (ml_cuda_ptx_util_index_ok_p r s), bit (ml_cuda_dlrm_fused_dlrm_index_ok_p d b),\n"
+           "      n (ml_cuda_dlrm_fused_dlrm_num_pairs b), n (ml_cuda_dlrm_fused_dlrm_inter_dim b d), n (ml_cuda_dlrm_fused_dlrm_inter_stride b d true),\n"
+           "      n (ml_cuda_dlrm_fused_dlrm_inter_stride t m false), bit ok, n (ml_cuda_dlrm_fused_br_rows_per_cta d),\n"
+           "      n (ml_cuda_dlrm_train_fused_dlrm_train_splits_for b d), n ml_cuda_dlrm_fused_dlrm_dot_interact_concat_threads,\n"
+           "      n ml_cuda_dlrm_fused_dlrm_bias_relu_inplace_threads, n ml_cuda_dlrm_train_fused_dlrm_skinny_out_loss_bwd_threads,\n"
+           "      n ml_cuda_dlrm_train_fused_dlrm_relu_bwd_colsum_threads, n ml_cuda_dlrm_train_fused_dlrm_colsum_final_threads,\n"
+           "      n ml_cuda_dlrm_train_fused_dlrm_dot_interact_bwd_threads, n ml_cuda_dlrm_train_kernels_dlrm_out_bwd_relu_colsum_threads,\n"
+           "      n ml_cuda_dlrm_train_kernels_dlrm_smallk_bias_relu_threads, n ml_cuda_dlrm_train_kernels_dlrm_copy_cols_threads]\n"
+           "    unless ys == xs.drop 6 do throw (IO.userError (line ++ toString ys))\n"
+           "  unless 1000 < admitted && admitted < 7192 do throw (IO.userError s!\"one-sided admission sample: {admitted}\")\n"
+           "  IO.println \"8192/8192\"\n")))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" "--run" file data) "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 2) "") (equal (s/trim (at r 1)) "8192/8192"))
+      (progn (print "[PASS] Native/Lean parity: 8192 pairs x 18 roots") t) (error (cat "parity: " (at r 1) (at r 2))))))
+
+;; Source module, single edit, first planner failure, first broken proof and refutations. Arguments
+;; after | inhabit the clean premises when the refuting ones are only admitted by the fault.
+(def- cases () -> (list (tuple str str str str str (list str)))
+  (list
+    (vec "cuda_ptx_util" "(if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b))"
+      "(fx+ (fx/ a b) 1)" "exact-stride/plan" "tile_empty"
+      (list "tile_empty 0 2" "tile_cover 8 2" "stride_range 4096 4096 true"))
+    (vec "cuda_ptx_util" "(if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b))"
+      "(if (fx<= a 0) 0 (fx/ a b))" "unit-bf16/plan" "tile_exact"
+      (list "tile_exact 5 8" "tile_range 2 9" "split_row_owner 129 3 128" "final_columns 9 0 7" "small_grid_limit 4194241" "tile_bridge 257 256"))
+    (vec "cuda_ptx_util" "(if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b))"
+      "(if (fx<= a 1) 0 (fx/ (fx+ a (fx- b 1)) b))" "unit-bf16/plan" "tile_empty"
+      (list "tile_nonempty 1 8 0" "bias_row_owner 1 8 0" "bias_wide_columns 4 0"))
+    (vec "cuda_ptx_util" "(if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b))"
+      "(if (fx<= a 0) 0 (fx+ (fx/ a b) (fxmod a b)))" "unit-bf16/plan" "tile_exact"
+      (list "tile_growth 3 8 7"))
+    (vec "cuda_ptx_util" "(fx<= a (fx/ 4294967295 b))"
+      "(fx<= a (fx/ 4294967296 b))" "input-over/plan" "index_iff"
+      (list "index_iff 65536 65536" "shape_iff 65536 65536"))
+    (vec "cuda_ptx_util" "(fx<= a (fx/ 4294967295 b))"
+      "(fx< a (fx/ 4294967295 b))" "taller/trap" "index_iff"
+      (list "index_symmetric 65535 65536" "index_bridge 1 4294967295"))
+    (vec "cuda_ptx_util" "(fx<= a (fx/ 4294967295 b))"
+      "(fx<= a (fx/ 2147483647 b))" "taller/trap" "index_iff"
+      (list "shape_exact_limit 5"))
+    (vec "cuda_ptx_util" "(fx<= a (fx/ 4294967295 b))"
+      "(fx<= a (fx/ 8589934591 b))" "input-over/plan" "index_iff"
+      (list "dot_dense_load 1048576 1 4096 4097 0 0 | 1 1 1 2 0 0"))
+    (vec "cuda_dlrm_fused" "-> bool (u/index-ok-p a b))\n  ;; Number"
+      "-> bool (u/index-ok-p a (fx- b 1)))\n  ;; Number" "input-over/plan" "shape_iff"
+      (list "shape_downward 1 15 0 0" "shape_split 2 8 0" "shape_bridge 1 0"))
+    (vec "cuda_dlrm_fused" "-> bool (u/index-ok-p a b))\n  ;; Number"
+      "-> bool (u/index-ok-p a a))\n  ;; Number" "tall/trap" "shape_iff"
+      (list "shape_address 8192 600000 5 0 | 7 5 6 2"))
+    (vec "cuda_dlrm_fused" "(fx/ (fx* nt (fx+ nt 1)) 2)"
+      "(fx* nt (fx/ (fx+ nt 1) 2))" "criteo/plan" "pairs_eq"
+      (list "pairs_exact 8" "pairs_merge 1 3" "pairs_suffix 7 1 5" "pairs_last 2"))
+    (vec "cuda_dlrm_fused" "(fx/ (fx* nt (fx+ nt 1)) 2)"
+      "(fx/ (fx* nt (fx- nt 1)) 2)" "unit/plan" "pairs_eq"
+      (list "pairs_step 7" "pairs_range 2" "pairs_slot 6 4 5" "pairs_tiles 1 0 1" "pairs_bridge 2"))
+    (vec "cuda_dlrm_fused" "(fx+ d (dlrm-num-pairs nt))"
+      "(fx+ d (dlrm-num-pairs (fx- nt 1)))" "unit/plan" "inter_eq"
+      (list "width_exact 3 9" "width_range 1 4" "width_pair_region 6 1 3 5"))
+    (vec "cuda_dlrm_fused" "(fx+ d (dlrm-num-pairs nt))"
+      "(fx+ nt (dlrm-num-pairs nt))" "exact-stride/plan" "inter_eq"
+      (list "width_step 2 6" "width_dense_region 1 2 1" "dot_padded_launch 5 8 127 2 3 4" "width_bridge 2 5"))
+    (vec "cuda_dlrm_fused" "(if pad-p (fx* 8 (u/ceil-div raw 8))"
+      "(if (not pad-p) (fx* 8 (u/ceil-div raw 8))" "serve/plan" "stride_exact"
+      (list "stride_exact 2 7 false"))
+    (vec "cuda_dlrm_fused" "(fx* 8 (u/ceil-div raw 8))"
+      "(fx* 16 (u/ceil-div raw 16))" "serve-pack/plan" "stride_exact"
+      (list "stride_padding 5 3 true" "stride_zero_tail 1 5 15 true | 1 3 7 true"))
+    (vec "cuda_dlrm_fused" "(fx* 8 (u/ceil-div raw 8))"
+      "(fx* 4 (u/ceil-div raw 4))" "serve-pack/plan" "stride_exact"
+      (list "stride_vector_rows 2 9 1" "stride_already_aligned 1 3" "stride_bridge 1 3 true"))
+    (vec "cuda_dlrm_fused" "(fx>= nt 1)"
+      "(fx>= nt 0)" "no-tables/plan" "admit_iff"
+      (list "admit_iff 7 0 2 9"))
+    (vec "cuda_dlrm_fused" "(fx<= nt 4096)"
+      "(fx<= nt 4097)" "tables-over/plan" "admit_iff"
+      (list "admit_table_limit 1 6 2147483647"))
+    (vec "cuda_dlrm_fused" "(fx<= d 4096)"
+      "(fx<= d 4097)" "dim-over/plan" "admit_iff"
+      (list "admit_dim_limit 2 9 4517" "admit_bridge 1 1 4097 4098"))
+    (vec "cuda_dlrm_fused" "(fx>= out-stride (dlrm-inter-dim nt d))"
+      "(fx> out-stride (dlrm-inter-dim nt d))" "unit/trap" "admit_iff"
+      (list "admit_tight_stride 4 1 1 4" "admit_padded 5 7 1 false"))
+    (vec "cuda_dlrm_fused" "(fx>= b 1) (fx<= b 2147483647)\n"
+      "(fx>= b 2) (fx<= b 2147483647)\n" "unit/trap" "admit_iff"
+      (list "admit_smaller_batch 1 65 6 7 31"))
+    (vec "cuda_dlrm_fused" "(fx>= b 1) (fx<= b 2147483647)\n"
+      "(fx>= b 0) (fx<= b 2147483647)\n" "no-rows/plan" "admit_iff"
+      (list "admit_empty_batch 0 3 3 32"))
+    (vec "cuda_dlrm_fused" "(dlrm-index-ok-p b (fx* nt d))"
+      "(dlrm-index-ok-p b nt)" "sparse-over/plan" "admit_iff"
+      (list "dot_sparse_load 1048576 33 130 1715 8 5 6 | 622 7 5 64 5 4 0"))
+    (vec "cuda_dlrm_fused" "(dlrm-index-ok-p b out-stride)"
+      "(dlrm-index-ok-p b d)" "dense-row-over/plan" "admit_iff"
+      (list "dot_pair_store 600000 33 6 8192 31 0 7 | 12 17 5 2258 9 0 6"))
+    (vec "cuda_dlrm_fused" "((fx= n 256) 4)"
+      "((fx= n 256) 8)" "criteo/plan" "rows_exact"
+      (list "rows_exact 256"))
+    (vec "cuda_dlrm_fused" "((fx= n 128) 8)"
+      "((fx= n 128) 16)" "criteo/plan" "rows_exact"
+      (list "rows_whole_warps 128"))
+    (vec "cuda_dlrm_fused" "((fx= n 512) 2)"
+      "((fx= n 512) 1)" "criteo/plan" "rows_exact"
+      (list "rows_lane 512 130"))
+    (vec "cuda_dlrm_train_fused" "((g (ceil-div n 256)))"
+      "((g (ceil-div n 512)))" "criteo/plan" "split_eq"
+      (list "split_exact 257 8192" "split_scratch 640 4097"))
+    (vec "cuda_dlrm_train_fused" "(ceil-div 128 gx)"
+      "(ceil-div 256 gx)" "criteo/plan" "split_eq"
+      (list "split_saturated 4033 707" "split_block_budget 4097 513"))
+    (vec "cuda_dlrm_train_fused" "(ceil-div 128 gx)"
+      "(fx/ 128 gx)" "rows-4032/plan" "split_eq"
+      (list "split_fills_gpu 4033 640"))
+    (vec "cuda_dlrm_train_fused" "(ceil-div 128 gx)"
+      "128" "criteo/plan" "split_eq"
+      (list "split_scratch_slot 329 2147483647 0 1"))
+    (vec "cuda_dlrm_train_fused" "(ceil-div m 64)"
+      "(fx/ m 64)" "criteo-f16/plan" "split_eq"
+      (list "split_threshold 91 3 2" "split_single 65 1" "split_bridge 65 1"))
+    (vec "cuda_dlrm_train_fused" "(ceil-div m 64)"
+      "(ceil-div m 32)" "exact-stride/plan" "split_eq"
+      (list "split_start 2373 7 63 | 7 8 0"))
+    (vec "cuda_dlrm_train_fused" "((fx> s 64) 64)"
+      "((fx> s 64) 32)" "rows-4097/plan" "split_eq"
+      (list "split_more_rows 2972 4212 3" "split_more_columns 4640 2 384"))
+    (vec "cuda_dlrm_train_fused" "(if (fx< cap tgt) cap tgt)"
+      "tgt" "unit/plan" "split_eq"
+      (list "split_bounds 1 2"))
+    (vec "cuda_dlrm_fused" "(def dlrm-dot-interact-concat-threads () -> i64 256)"
+      "(def dlrm-dot-interact-concat-threads () -> i64 128)" "unit/plan" "stride_zero_tail"
+      (list "dot_tile_groups 4 63"))
+    (vec "cuda_dlrm_fused" "(def dlrm-bias-relu-inplace-threads () -> i64 256)"
+      "(def dlrm-bias-relu-inplace-threads () -> i64 128)" "criteo/plan" "rows_fill_block"
+      (list "rows_fill_block 256"))
+    (vec "cuda_dlrm_train_fused" "(def dlrm-skinny-out-loss-bwd-threads () -> i64 256)"
+      "(def dlrm-skinny-out-loss-bwd-threads () -> i64 128)" "unit/plan" "loss_warp_rows"
+      (list "loss_warp_rows 128 4 0" "loss_launch 9 5"))
+    (vec "cuda_dlrm_train_fused" "(def dlrm-relu-bwd-colsum-threads () -> i64 256)"
+      "(def dlrm-relu-bwd-colsum-threads () -> i64 128)" "unit/plan" "relu_columns"
+      (list "relu_columns 768 255" "relu_launch 8 511 3 384"))
+    (vec "cuda_dlrm_train_fused" "(def dlrm-colsum-final-threads () -> i64 256)"
+      "(def dlrm-colsum-final-threads () -> i64 128)" "unit/plan" "final_columns"
+      (list "final_grid 4294967295"))
+    (vec "cuda_dlrm_train_fused" "(def dlrm-dot-interact-bwd-threads () -> i64 256)"
+      "(def dlrm-dot-interact-bwd-threads () -> i64 128)" "unit/plan" "dot_warp_rows"
+      (list "dot_warp_rows 129 4 1"))
+    (vec "cuda_dlrm_train_kernels" "(def dlrm-out-bwd-relu-colsum-threads () -> i64 256)"
+      "(def dlrm-out-bwd-relu-colsum-threads () -> i64 128)" "unit-bf16/plan" "head_launch"
+      (list "head_launch 6 256 2 128"))
+    (vec "cuda_dlrm_train_kernels" "(def dlrm-smallk-bias-relu-threads () -> i64 256)"
+      "(def dlrm-smallk-bias-relu-threads () -> i64 128)" "unit/plan" "small_threads"
+      (list "small_threads 255" "small_launch 63 7 16 1"))
+    (vec "cuda_dlrm_train_kernels" "(def dlrm-copy-cols-threads () -> i64 256)"
+      "(def dlrm-copy-cols-threads () -> i64 128)" "unit-bf16/plan" "copy_grid"
+      (list "copy_grid 4033 600000" "copy_owner 8 128"))))
+
+;; Fail closed on a missed or ambiguous anchor, including a declaration format change.
+(def- change ((src str) (old str) (new str)) -> str !try
+  (if (fx= (len (s/split-str src old)) 2) (s/replace-all src old new) (error (cat "non-unique anchor: " old))))
+
+;; Compile the same plan probe against either the live checkout or scratch modules.
+;; Return its verdict line, never a compile failure or an error outside the live planner.
+(def- probe! ((root str) (code i64)) -> str (!io !fs-ro !exec !try)
+  (let* ((probe "bench/verify/ml/check_dlrm_launch_plans.aln")
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" (cat root "/lib") (cat root "/" probe)) "")) (msg (s/trim (at r 1))))
+    (if (and (fx= (at r 0) code) (equal (at r 2) "") (s/starts-with msg (if (fx= code 0) "[PASS] " "[MISMATCH] "))) msg
+      (error (cat "unexpected plan result: " msg (at r 2))))))
+
+;; Pin the fixture count so a deleted plan cannot pass unnoticed.
+(def- clean! ((root str)) -> bool (!io !fs-ro !exec !try)
+  (let ((msg (probe! root 0)))
+    (if (equal msg "[PASS] DLRM launch: 41 plans, 40 refusals") (progn (print msg) t) (error (cat "unexpected clean result: " msg)))))
+
+;; First planner failure, skipping metadata differences and kernels that only the checking loader refused.
+(def- first-plan ((xs (list str))) -> str
+  (cond ((null xs) "") ((or (s/ends-with (car xs) "/registry") (s/ends-with (car xs) "/compile")) (first-plan (cdr xs))) (t (car xs))))
+
+;; A scalar fault must break a live plan or admission check, first at the expected shape.
+(def- scalar! ((root str) (expected str)) -> bool (!io !fs-ro !exec !try)
+  (let ((msg (probe! root 1)))
+    (if (equal (first-plan (cdr (s/split-ws msg))) expected) (progn (print (cat "[KILLED] planner " expected)) t)
+      (error (cat "unexpected first plan: " msg)))))
+
+;; Training fixtures in probe order, before the padding limits.
+(def- training () -> str
+  "unit unit-bf16 exact-stride criteo criteo-bf16 criteo-f16 small-k wide-k rows-64 rows-129 rows-4032 rows-4097 split-cap odd-groups one-split group-32 tall taller tall-limit smallk-edge smallk-over copy-cap tables-max dim-max")
+
+;; Inference fixtures in probe order.
+(def- inference () -> str "serve serve-exact serve-pack serve-bf16 serve-f16 serve-pure serve-heads serve-tables serve-dim")
+
+;; Refused configurations in probe order, training first.
+(def- refused-training () -> str
+  "no-rows input-over sparse-over dense-row-over bottom-rows top-rows bottom-weights top-weights inter-weights input-wide no-input bottom-end top-end no-bottom no-top type loss zero-width later-rows width-over")
+
+;; Refused inference configurations.
+(def- refused-inference () -> str
+  "no-tables tables-over dim-over serve-input-over serve-bottom-rows serve-top-rows serve-bottom-weights serve-top-weights serve-inter-weights serve-stride-over serve-no-input serve-bottom-end serve-no-bottom serve-no-top serve-type serve-pool serve-zero-width serve-later-rows serve-width-over serve-head-over")
+
+;; Training fixtures at the padding limits, last in the probe.
+(def- padding () -> str "rows-unpadded input-unpadded dense-unpadded inter-unpadded top-unpadded input-63 input-64 input-65")
+
+;; Fixtures behind a group word, or nothing for a plain label.
+(def- group ((x str)) -> str
+  (cond ((equal x "train") (cat (training) " " (padding))) ((equal x "infer") (inference)) ((equal x "bad-train") (refused-training))
+        ((equal x "bad-infer") (refused-inference)) (t "")))
+
+;; Every fixture in probe order.
+(def- fixtures () -> (list str)
+  (s/split-ws (string-join (list (training) (inference) (refused-training) (refused-inference) (padding)) " ")))
+
+;; Fault, module, live-source anchor, replacement, and the exact fixtures for each failure kind.
+;; Registry means wrong metadata, kernel an unregistered launch, plan a wrong record, trap an unexpected
+;; planner error, and compile a fault that only the public compiler shows. A refused configuration fails
+;; as registry or plan when that entry point accepts it. The words train, infer, bad-train and bad-infer
+;; stand for every fixture of that kind, and -name removes one.
+(def- wirings () -> (list (tuple str str str str (list str)))
+  (append (emitter-faults) (append (training-admission-faults) (append (inference-admission-faults) (caller-faults)))))
+
+;; Emitter and registry faults.
+(def- emitter-faults () -> (list (tuple str str str str (list str)))
+  (list
+    (vec "relu grid axes" "cuda_dlrm_train_fused" "(dlrm-relu-bwd-colsum-grid n-dim s)"
+      "(dlrm-relu-bwd-colsum-grid s n-dim)"
+      (list "plan train -unit -unit-bf16 -top-unpadded"))
+    (vec "split-row axes" "cuda_dlrm_train_fused" "(dlrm-train-splits-for b n-dim)"
+      "(dlrm-train-splits-for n-dim b)"
+      (list "plan train -unit -unit-bf16 -exact-stride -tables-max -top-unpadded -input-63 -input-64 -input-65"))
+    (vec "head split-row axes" "cuda_dlrm_train_fused" "(dlrm-train-splits-for b hlast-dim)"
+      "(dlrm-train-splits-for hlast-dim b)"
+      (list "plan train -unit -unit-bf16 -exact-stride -small-k -taller -tall-limit -smallk-edge -smallk-over -tables-max -dim-max -dense-unpadded -input-63 -input-64 -input-65"))
+    (vec "bias scratch from rows" "cuda_dlrm_train_fused" "(fx* s n-dim)"
+      "(fx* s b)"
+      (list "plan train -unit -unit-bf16 -top-unpadded"))
+    (vec "head bias scratch unsplit" "cuda_dlrm_train_fused" "(p3 (emit p2 (cat \"ALLOC f32 \" (str (fx* s hlast-dim))"
+      "(p3 (emit p2 (cat \"ALLOC f32 \" (str hlast-dim)"
+      (list "plan criteo criteo-bf16 criteo-f16 small-k wide-k rows-129 rows-4032 rows-4097 split-cap odd-groups group-32 tall rows-unpadded input-unpadded inter-unpadded"))
+    (vec "reduction scalar order" "cuda_dlrm_train_fused" "(cat \"s:u32:\" (str s))\n                                       (cat \"s:u32:\" (str n-dim))"
+      "(cat \"s:u32:\" (str n-dim))\n                                       (cat \"s:u32:\" (str s))"
+      (list "plan train -unit -unit-bf16 -top-unpadded"))
+    (vec "one loss partial per block" "cuda_dlrm_train_fused" "(str (fx* 2 gx))"
+      "(str gx)"
+      (list "plan train"))
+    (vec "loss block scalar from rows" "cuda_dlrm_train_fused" "(cat \"s:u32:\" (str gx))))))\n           (p9"
+      "(cat \"s:u32:\" (str b))))))\n           (p9"
+      (list "plan train -unit -unit-bf16 -smallk-edge -tables-max -dense-unpadded -top-unpadded"))
+    (vec "small K below 32" "cuda_dlrm_train_fused" "(fx<= k-dim 32)"
+      "(fx< k-dim 32)"
+      (list "plan small-k wide-k group-32 smallk-edge"))
+    (vec "small K column blocks above limit" "cuda_dlrm_train_fused" "(fx<= (ceil-div n-dim 64) 65535)"
+      "(fx<= (ceil-div n-dim 64) 65536)"
+      (list "plan smallk-over"))
+    (vec "small K grid axes" "cuda_dlrm_train_fused" "(dlrm-smallk-bias-relu-grid b n-dim)"
+      "(dlrm-smallk-bias-relu-grid n-dim b)"
+      (list "plan criteo small-k wide-k rows-4032 rows-4097 group-32 tall smallk-edge"))
+    (vec "bias grid axes" "cuda_dlrm_train_fused" "(df/dlrm-bias-relu-inplace-grid b n-dim)"
+      "(df/dlrm-bias-relu-inplace-grid n-dim b)"
+      (list "plan criteo small-k wide-k rows-64 rows-129 rows-4032 rows-4097 group-32 tall taller tall-limit smallk-edge smallk-over"))
+    (vec "concat blocks from tables" "cuda_dlrm_train_fused" "(df/dlrm-dot-interact-concat-grid b)"
+      "(df/dlrm-dot-interact-concat-grid nt)"
+      (list "plan train -unit -unit-bf16 -smallk-edge -dense-unpadded -top-unpadded"))
+    (vec "concat stride without padding" "cuda_dlrm_train_fused" "(cat \"s:u32:\" (str d)) (cat \"s:u32:\" (str istr))))))\n           ;; 3."
+      "(cat \"s:u32:\" (str d)) (cat \"s:u32:\" (str idim))))))\n           ;; 3."
+      (list "plan train -unit -exact-stride -group-32 -taller -tall-limit -tables-max -rows-unpadded -inter-unpadded -top-unpadded"))
+    (vec "concat buffer without padding" "cuda_dlrm_train_fused" "(str (fx* b istr))"
+      "(str (fx* b idim))"
+      (list "plan train -unit -exact-stride -group-32 -taller -tall-limit -tables-max -rows-unpadded -inter-unpadded -top-unpadded"))
+    (vec "backward stride without padding" "cuda_dlrm_train_fused" "(cat \"s:u32:\" (str d)) (cat \"s:u32:\" (str istr))))))\n           (regs2"
+      "(cat \"s:u32:\" (str d)) (cat \"s:u32:\" (str idim))))))\n           (regs2"
+      (list "plan train -unit -exact-stride -group-32 -taller -tall-limit -tables-max -rows-unpadded -inter-unpadded -top-unpadded"))
+    (vec "embedding gradient for one table" "cuda_dlrm_train_fused" "(str (fx* b (fx* nt d)))"
+      "(str (fx* b d))"
+      (list "plan criteo criteo-bf16 criteo-f16 small-k wide-k rows-64 rows-129 rows-4032 rows-4097 split-cap odd-groups one-split group-32 tall tables-max dim-max"))
+    (vec "input padding below nine columns" "cuda_dlrm_train_fused" "(fx<= din 64)"
+      "(fx<= din 8)"
+      (list "plan criteo-bf16 criteo-f16 copy-cap input-63"))
+    (vec "half precision pads to four" "cuda_dlrm_train_fused" "(let ((a (if (eq dt 'f32) 4 8)))"
+      "(let ((a 4))"
+      (list "plan unit-bf16 criteo-f16 split-cap one-split dim-max rows-unpadded input-unpadded dense-unpadded inter-unpadded top-unpadded input-63 input-64 input-65"))
+    (vec "copy source width from target" "cuda_dlrm_train_fused" "(cat \"s:u32:\" (str sn))"
+      "(cat \"s:u32:\" (str dn))"
+      (list "plan train -unit -exact-stride -group-32 -taller -tall-limit -tables-max -rows-unpadded"))
+    (vec "padded top gradient returned" "cuda_dlrm_train_fused" "1) istr idim)"
+      "1) idim istr)"
+      (list "plan train -unit -exact-stride -group-32 -taller -tall-limit -tables-max -rows-unpadded -inter-unpadded -top-unpadded"))
+    (vec "padded dense gradient returned" "cuda_dlrm_train_fused" "(car bdims) in-use din)"
+      "(car bdims) din in-use)"
+      (list "plan unit-bf16 criteo-bf16 criteo-f16 copy-cap inter-unpadded top-unpadded input-63"))
+    (vec "input gradient computed" "cuda_dlrm_train_fused" "(_cu/rref dbot-reg) nil regs2)"
+      "(_cu/rref dbot-reg) t regs2)"
+      (list "plan train"))
+    (vec "interaction gradient skipped" "cuda_dlrm_train_fused" "(_cu/rref dxlast-reg) t regs1)"
+      "(_cu/rref dxlast-reg) nil regs1)"
+      (list "plan criteo criteo-bf16 criteo-f16 wide-k rows-4097 split-cap"))
+    (vec "index limit on loss blocks" "cuda_dlrm_train_fused" "(fx<= gx 536870912)"
+      "(fx<= gx 512)"
+      (list "registry rows-4097 split-cap odd-groups tall taller tall-limit rows-unpadded input-unpadded inter-unpadded" "trap rows-4097 split-cap odd-groups tall taller tall-limit rows-unpadded input-unpadded inter-unpadded"))
+    (vec "loss rows per block" "cuda_dlrm_train_fused" "(ceil-div b 8))) (list"
+      "(ceil-div b 16))) (list"
+      (list "plan train -unit -unit-bf16 -smallk-edge -smallk-over -tables-max -dim-max -dense-unpadded -top-unpadded -input-63 -input-64 -input-65"))
+    (vec "final columns per block" "cuda_dlrm_train_fused" "(def dlrm-colsum-final-grid ((n i64)) -> (list i64)\n    (let ((gx (ceil-div n 256)))"
+      "(def dlrm-colsum-final-grid ((n i64)) -> (list i64)\n    (let ((gx (ceil-div n 512)))"
+      (list "plan criteo criteo-bf16 criteo-f16 rows-4032 rows-4097 split-cap odd-groups one-split group-32 smallk-edge smallk-over copy-cap dim-max dense-unpadded"))
+    (vec "head columns per block" "cuda_dlrm_train_kernels" "(def dlrm-out-bwd-relu-colsum-grid ((n i64) (s i64)) -> (list i64)\n    (let ((gx (ceil-div n 256)))"
+      "(def dlrm-out-bwd-relu-colsum-grid ((n i64) (s i64)) -> (list i64)\n    (let ((gx (ceil-div n 128)))"
+      (list "plan criteo criteo-bf16 criteo-f16 wide-k rows-64 rows-129 rows-4032 split-cap odd-groups one-split group-32 tall copy-cap top-unpadded"))
+    (vec "small K tile axes" "cuda_dlrm_train_kernels" "(gx (ceil-div b 32)) (gy (ceil-div n 64))"
+      "(gx (ceil-div b 64)) (gy (ceil-div n 32))"
+      (list "plan criteo small-k wide-k rows-4032 rows-4097 group-32 tall smallk-edge"))
+    (vec "copy grid above 16 bits" "cuda_dlrm_train_kernels" "((fx> g0 65535) 65535)"
+      "((fx> g0 65536) 65536)"
+      (list "plan copy-cap inter-unpadded"))
+    (vec "bias grid above 16 bits" "cuda_dlrm_fused" "((fx> gy0 65535) 65535)"
+      "((fx> gy0 65536) 65536)"
+      (list "plan tall taller tall-limit"))
+    (vec "bias scalar columns" "cuda_dlrm_fused" "(if vec-ok (fx/ n 4) n)"
+      "n"
+      (list "plan criteo group-32 infer -serve-bf16 -serve-f16 -serve-pure -serve-tables"))
+    (vec "inference head rows from width" "cuda_dlrm_fused" "(dlrm-skinny-out-grid b)"
+      "(dlrm-skinny-out-grid k-dim)"
+      (list "plan infer -serve-f16 -serve-pure -serve-heads"))
+    (vec "inference bias grid axes" "cuda_dlrm_fused" "(dlrm-bias-relu-inplace-grid b n-dim)"
+      "(dlrm-bias-relu-inplace-grid n-dim b)"
+      (list "plan infer -serve-bf16 -serve-f16 -serve-pure -serve-tables"))
+    (vec "inference planner ignores padding" "cuda_dlrm_fused" "(istr (dlrm-inter-stride nt d (dlrmfusedcfg-pad-inter c)))\n           (w-ref"
+      "(istr (dlrm-inter-stride nt d nil))\n           (w-ref"
+      (list "plan infer -serve-exact -serve-f16 -serve-pure -serve-tables"))
+    (vec "inference concat stride" "cuda_dlrm_fused" "(cat \"s:u32:\" (str istr))"
+      "(cat \"s:u32:\" (str (dlrm-inter-dim nt d)))"
+      (list "plan infer -serve-exact -serve-f16 -serve-pure -serve-tables"))
+    (vec "registry omits small K" "cuda_dlrm_train_fused" "(dlrm-smallk-bias-relu-name dt) (dlrm-smallk-bias-relu-ptx-for arch dt)"
+      "(dlrm-relu-bwd-colsum-name dt) (dlrm-relu-bwd-colsum-ptx-for arch dt)"
+      (list "registry train" "kernel unit criteo small-k wide-k rows-4032 rows-4097 group-32 tall smallk-edge smallk-over tables-max" "compile train -unit -criteo -small-k -wide-k -rows-4032 -rows-4097 -group-32 -tall -smallk-edge -smallk-over -tables-max"))
+    (vec "registry omits copy" "cuda_dlrm_train_fused" "(dk/dlrm-copy-cols-name dt) (dk/dlrm-copy-cols-ptx-for arch dt)"
+      "(dlrm-relu-bwd-colsum-name dt) (dlrm-relu-bwd-colsum-ptx-for arch dt)"
+      (list "registry train" "kernel train -unit -exact-stride -group-32 -taller -tall-limit -tables-max -rows-unpadded" "compile unit exact-stride group-32 taller tall-limit tables-max rows-unpadded"))
+    (vec "registry omits head gradient" "cuda_dlrm_train_fused" "(dlrm-out-bwd-relu-colsum-name dt) (dlrm-out-bwd-relu-colsum-ptx-for arch dt)"
+      "(dlrm-relu-bwd-colsum-name dt) (dlrm-relu-bwd-colsum-ptx-for arch dt)"
+      (list "registry train" "kernel train -unit -taller -tall-limit -tables-max" "compile unit taller tall-limit tables-max"))
+    (vec "registry bias for wrong type" "cuda_dlrm_train_fused" "(k-br (if (eq dt 'f32)"
+      "(k-br (if (eq dt 'bf16)"
+      (list "registry train -exact-stride -criteo-f16" "kernel criteo small-k wide-k rows-64 rows-129 rows-4032 rows-4097 group-32 tall taller tall-limit smallk-edge smallk-over" "compile train -exact-stride -criteo -criteo-f16 -small-k -wide-k -rows-64 -rows-129 -rows-4032 -rows-4097 -group-32 -tall -taller -tall-limit -smallk-edge -smallk-over"))
+    (vec "registry fixed loss kind" "cuda_dlrm_train_fused" "(funcall ks (dlrm-skinny-out-loss-bwd-name dt lk) (dlrm-skinny-out-loss-bwd-ptx-for arch dt lk)"
+      "(funcall ks (dlrm-skinny-out-loss-bwd-name dt 'bce) (dlrm-skinny-out-loss-bwd-ptx-for arch dt 'bce)"
+      (list "registry exact-stride criteo-f16" "kernel exact-stride criteo-f16"))
+    (vec "registry thread literal" "cuda_dlrm_train_fused" "(dlrm-colsum-final-ptx-for arch) (dlrm-colsum-final-threads)"
+      "(dlrm-colsum-final-ptx-for arch) 512"
+      (list "registry train" "compile train"))
+    (vec "registry wrong entry" "cuda_dlrm_train_fused" "(list (df/dlrm-dot-interact-concat-entry dt dt dt))"
+      "(list (df/dlrm-dot-interact-concat-entry dt 'f32 dt))"
+      (list "registry train -unit -criteo -small-k -wide-k -rows-64 -rows-129 -rows-4032 -rows-4097 -group-32 -tall -taller -tall-limit -smallk-edge -smallk-over -tables-max" "compile train -unit -criteo -small-k -wide-k -rows-64 -rows-129 -rows-4032 -rows-4097 -group-32 -tall -taller -tall-limit -smallk-edge -smallk-over -tables-max"))
+    (vec "registry fixed target" "cuda_dlrm_train_fused" "(dlrm-colsum-final-ptx-for arch)"
+      "(dlrm-colsum-final-ptx-for \"sm_80\")"
+      (list "registry criteo-f16"))
+    (vec "inference registry omits head" "cuda_dlrm_fused" "(k-sk (if (fx= top-last 1)"
+      "(k-sk (if (fx= top-last 2)"
+      (list "registry infer -serve-f16 -serve-heads" "kernel infer -serve-f16 -serve-heads"))
+    (vec "inference registry bias for wrong type" "cuda_dlrm_fused" "(k-br (if (eq dt 'f32)"
+      "(k-br (if (eq dt 'bf16)"
+      (list "registry infer -serve-f16" "kernel infer -serve-bf16 -serve-f16 -serve-pure" "compile serve-bf16 serve-pure"))))
+
+;; Admission rules that the training compiler or the shared width check drops or weakens, then the checks at
+;; the three training entry points.
+(def- training-admission-faults () -> (list (tuple str str str str (list str)))
+  (list
+    (vec "training top rows unchecked" "cuda_dlrm_train_fused" "(dims-ok-p b tdims)"
+      "t"
+      (list "registry top-rows" "plan top-rows"))
+    (vec "training bottom rows unchecked" "cuda_dlrm_train_fused" "(dims-ok-p b bdims)"
+      "t"
+      (list "registry bottom-rows zero-width later-rows width-over" "plan bottom-rows zero-width later-rows width-over"))
+    (vec "zero width admitted" "cuda_ptx_util" "(or (fx<= (car dims) 0) "
+      "(or (fx< (car dims) 0) "
+      (list "registry zero-width serve-zero-width" "plan zero-width serve-zero-width"))
+    (vec "rows checked for the first layer only" "cuda_ptx_util" "(t (dims-ok-p b (cdr dims) max-d))"
+      "(t (dims-ok-p 1 (cdr dims) max-d))"
+      (list "registry later-rows serve-later-rows" "plan later-rows serve-later-rows"))
+    (vec "training width cap" "cuda_dlrm_train_fused" "(u/dims-ok-p b dims 2147483647)"
+      "(u/dims-ok-p b dims 2147483648)"
+      (list "registry width-over" "plan width-over"))
+    (vec "training bottom weights unchecked" "cuda_dlrm_train_fused" "(weights-ok-p din bdims)"
+      "t"
+      (list "registry bottom-weights" "plan bottom-weights"))
+    (vec "training top weights unchecked" "cuda_dlrm_train_fused" "(weights-ok-p idim tdims)"
+      "t"
+      (list "registry top-weights inter-weights" "plan top-weights inter-weights"))
+    (vec "training top weights from dense width" "cuda_dlrm_train_fused" "(weights-ok-p idim tdims)"
+      "(weights-ok-p d tdims)"
+      (list "registry inter-weights" "plan inter-weights"))
+    (vec "training input unchecked" "cuda_dlrm_train_fused" "(df/dlrm-index-ok-p b din)"
+      "t"
+      (list "registry input-over" "plan input-over"))
+    (vec "training interaction unchecked" "cuda_dlrm_train_fused" "(df/dlrm-dot-interact-concat-args-ok-p b nt d idim)"
+      "t"
+      (list "registry no-rows sparse-over dense-row-over" "plan no-rows sparse-over dense-row-over"))
+    (vec "training input width uncapped" "cuda_dlrm_train_fused" "(fx>= din 1) (fx<= din 2147483647)"
+      "(fx>= din 1)"
+      (list "registry input-wide" "plan input-wide"))
+    (vec "training empty input" "cuda_dlrm_train_fused" "(fx>= din 1) (fx<= din 2147483647)"
+      "(fx<= din 2147483647)"
+      (list "registry no-input" "plan no-input"))
+    (vec "training bottom output width" "cuda_dlrm_train_fused" "(fx= (_cu/last-i64 bdims) d)"
+      "t"
+      (list "registry bottom-end" "plan bottom-end"))
+    (vec "training head width" "cuda_dlrm_train_fused" "(fx= (_cu/last-i64 tdims) 1)"
+      "t"
+      (list "registry top-end" "plan top-end"))
+    (vec "training without bottom layers" "cuda_dlrm_train_fused" "(pairp bdims) (pairp tdims)"
+      "(pairp tdims)"
+      (list "registry no-bottom" "trap no-bottom"))
+    (vec "training without top layers" "cuda_dlrm_train_fused" "(pairp bdims) (pairp tdims)"
+      "(pairp bdims)"
+      (list "registry no-top" "trap no-top"))
+    (vec "training element type" "cuda_dlrm_train_fused" "(and (dlrm-train-dt-ok-p dt)"
+      "(and t"
+      (list "registry type" "trap type"))
+    (vec "training loss kind" "cuda_dlrm_train_fused" "(dlrm-train-loss-ok-p lk)\n           (fx>= nt 1)"
+      "t\n           (fx>= nt 1)"
+      (list "registry loss" "trap loss"))
+    (vec "training registry admits everything" "cuda_dlrm_train_fused" "(_c (check-cfg! \"dlrm-fused-train-kernels-for\" c))"
+      "(_c t)"
+      (list "registry bad-train"))
+    (vec "training planner admits everything" "cuda_dlrm_train_fused" "(_c (check-cfg! \"dlrm-fused-train-plan-build\" c))"
+      "(_c t)"
+      (list "trap bad-train"))
+    (vec "training compiler admits everything" "cuda_dlrm_train_fused" "((not (dlrm-train-cfg-ok-p c))"
+      "((not t)"
+      (list "compile bad-train"))))
+
+;; Admission rules that the inference compiler drops or weakens, then the checks at its two entry points.
+(def- inference-admission-faults () -> (list (tuple str str str str (list str)))
+  (list
+    (vec "inference top rows unchecked" "cuda_dlrm_fused" "(u/dims-ok-p b tdims 2147483647)"
+      "t"
+      (list "registry serve-top-rows serve-head-over" "plan serve-top-rows serve-head-over"))
+    (vec "inference bottom rows unchecked" "cuda_dlrm_fused" "(u/dims-ok-p b bdims 2147483647)"
+      "t"
+      (list "registry serve-bottom-rows serve-zero-width serve-later-rows serve-width-over"
+            "plan serve-bottom-rows serve-zero-width serve-later-rows serve-width-over"))
+    (vec "inference top width cap" "cuda_dlrm_fused" "(u/dims-ok-p b tdims 2147483647)"
+      "(u/dims-ok-p b tdims 2147483648)"
+      (list "registry serve-head-over" "plan serve-head-over"))
+    (vec "inference bottom width cap" "cuda_dlrm_fused" "(u/dims-ok-p b bdims 2147483647)"
+      "(u/dims-ok-p b bdims 2147483648)"
+      (list "registry serve-width-over" "plan serve-width-over"))
+    (vec "inference bottom weights unchecked" "cuda_dlrm_fused" "(u/weights-ok-p din bdims)"
+      "t"
+      (list "registry serve-bottom-weights" "plan serve-bottom-weights"))
+    (vec "inference top weights unchecked" "cuda_dlrm_fused" "(u/weights-ok-p istr tdims)"
+      "t"
+      (list "registry serve-top-weights serve-inter-weights" "plan serve-top-weights serve-inter-weights"))
+    (vec "inference top weights without padding" "cuda_dlrm_fused" "(u/weights-ok-p istr tdims)"
+      "(u/weights-ok-p (dlrm-inter-dim nt d) tdims)"
+      (list "registry serve-inter-weights" "plan serve-inter-weights"))
+    (vec "inference input unchecked" "cuda_dlrm_fused" "(dlrm-index-ok-p b din)"
+      "t"
+      (list "registry serve-input-over" "plan serve-input-over"))
+    (vec "inference interaction unchecked" "cuda_dlrm_fused" "(dlrm-dot-interact-concat-args-ok-p b nt d istr)"
+      "t"
+      (list "registry no-tables tables-over dim-over serve-stride-over" "plan no-tables tables-over dim-over serve-stride-over"))
+    (vec "inference stride without padding" "cuda_dlrm_fused" "(dlrm-dot-interact-concat-args-ok-p b nt d istr)"
+      "(dlrm-dot-interact-concat-args-ok-p b nt d (dlrm-inter-dim nt d))"
+      (list "registry serve-stride-over" "plan serve-stride-over"))
+    (vec "inference empty input" "cuda_dlrm_fused" "(fx>= din 1)"
+      "t"
+      (list "registry serve-no-input" "plan serve-no-input"))
+    (vec "inference bottom output width" "cuda_dlrm_fused" "(fx= (last-i64 bdims) d)"
+      "t"
+      (list "registry serve-bottom-end" "plan serve-bottom-end"))
+    (vec "inference without bottom layers" "cuda_dlrm_fused" "(pairp bdims) (pairp tdims)"
+      "(pairp tdims)"
+      (list "registry serve-no-bottom" "trap serve-no-bottom"))
+    (vec "inference without top layers" "cuda_dlrm_fused" "(pairp bdims) (pairp tdims)"
+      "(pairp bdims)"
+      (list "registry serve-no-top" "plan serve-no-top"))
+    (vec "inference precision" "cuda_dlrm_fused" "(and (not (eq dt 'none))"
+      "(and t"
+      (list "registry serve-type" "trap serve-type"))
+    (vec "inference pooling" "cuda_dlrm_fused" "(or (eq pm 'sum) (eq pm 'mean))"
+      "t"
+      (list "registry serve-pool" "plan serve-pool"))
+    (vec "inference registry admits everything" "cuda_dlrm_fused" "(_c (check-cfg! \"dlrm-fused-kernels\" c))"
+      "(_c t)"
+      (list "registry bad-infer"))
+    (vec "inference planner admits everything" "cuda_dlrm_fused" "(_c (check-cfg! \"dlrm-fused-plan-compile!\" c))"
+      "(_c t)"
+      (list "plan bad-infer -serve-type" "trap serve-type"))))
+
+;; Padding limits, kernel IDs, callbacks, output names and PTX declarations.
+(def- caller-faults () -> (list (tuple str str str str (list str)))
+  (list
+    (vec "padded input rows unchecked" "cuda_dlrm_train_fused" "(df/dlrm-index-ok-p b in-pad0)"
+      "t"
+      (list "plan rows-unpadded input-unpadded"))
+    (vec "padded dense weight unchecked" "cuda_dlrm_train_fused" "(df/dlrm-index-ok-p (car bdims) in-pad0)"
+      "t"
+      (list "plan dense-unpadded"))
+    (vec "padded interaction rows unchecked" "cuda_dlrm_train_fused" "(df/dlrm-dot-interact-concat-args-ok-p b nt d ip0)"
+      "t"
+      (list "plan rows-unpadded inter-unpadded"))
+    (vec "padded top weight unchecked" "cuda_dlrm_train_fused" "(df/dlrm-index-ok-p (car top-hidden) ip0)"
+      "t"
+      (list "plan top-unpadded"))
+    (vec "input padding above 64 columns" "cuda_dlrm_train_fused" "(fx<= din 64)"
+      "(fx<= din 65)"
+      (list "plan input-65"))
+    (vec "input padding below 63 columns" "cuda_dlrm_train_fused" "(fx<= din 64)"
+      "(fx<= din 62)"
+      (list "plan input-63"))
+    (vec "fixed kernel ID" "cuda_dlrm_train_fused" "(k-skf (need-kid kids (dlrm-skinny-out-loss-final-name)))"
+      "(k-skf 34)"
+      (list "plan train"))
+    (vec "kernel ID of one assignment" "cuda_dlrm_train_fused" "(k-skf (need-kid kids (dlrm-skinny-out-loss-final-name)))"
+      "(k-skf 734)"
+      (list "compile train"))
+    (vec "inference fixed kernel ID" "cuda_dlrm_fused" "(k-inter (need-kid kids (dlrm-dot-interact-concat-name dt 'f32 dt)))"
+      "(k-inter 1)"
+      (list "plan infer"))
+    (vec "loader thread literal" "cuda_dlrm_train_fused" "(lambda ((k any)) -> i64 (dlrmtrainkspec-threads k))"
+      "(lambda ((_k any)) -> i64 128)"
+      (list "compile train"))
+    (vec "loader module text" "cuda_dlrm_train_fused" "(lambda ((k any)) -> str (dlrmtrainkspec-ptx k))"
+      "(lambda ((k any)) -> str (dlrmtrainkspec-name k))"
+      (list "compile train"))
+    (vec "shared loader thread literal" "cuda_ptx_util" "(funcall get-thr k)"
+      "128"
+      (list "compile train infer"))
+    (vec "shared loader kernel ID" "cuda_ptx_util" "(put acc nm (cdr r))"
+      "(put acc nm (fx+ (cdr r) 1))"
+      (list "compile train infer"))
+    (vec "created plan input count" "cuda_dlrm_train_fused" "(funcall create-fn n-in"
+      "(funcall create-fn 17"
+      (list "compile train"))
+    (vec "created plan output order" "cuda_dlrm_train_fused" "(funcall create-fn n-in (dlrmtrainplan-out-regs plan)"
+      "(funcall create-fn n-in (reverse (dlrmtrainplan-out-regs plan))"
+      (list "compile train"))
+    (vec "created plan drops a record" "cuda_dlrm_train_fused" "(dlrmtrainplan-lines plan))))"
+      "(cdr (dlrmtrainplan-lines plan)))))"
+      (list "compile train"))
+    (vec "output names reversed" "cuda_dlrm_train_fused" "out-regs out-names regs4 idim)"
+      "out-regs (reverse out-names) regs4 idim)"
+      (list "plan train"))
+    (vec "inference output name" "cuda_dlrm_fused" "(list out-reg) (list \"logits\")"
+      "(list out-reg) (list \"embs\")"
+      (list "plan infer"))
+    (vec "entry only in a line comment" "cuda_ptx_util" "(cat \".visible .entry \" name \"(\""
+      "(cat \"// .visible .entry \" name \"(\\n.visible .entry wrong_\" name \"(\""
+      (list "registry train infer" "compile train infer"))
+    (vec "entry only in a block comment" "cuda_ptx_util" "(cat \".visible .entry \" name \"(\""
+      "(cat \"/*\\n.visible .entry \" name \"(\\n*/ .visible .entry wrong_\" name \"(\""
+      (list "registry train infer" "compile train infer"))
+    (vec "entry name with a suffix" "cuda_ptx_util" "(cat \".visible .entry \" name \"(\""
+      "(cat \".visible .entry \" name \"_v2(\""
+      (list "registry train infer" "compile train infer"))
+    (vec "entry not visible" "cuda_ptx_util" "(cat \".visible .entry \" name \"(\""
+      "(cat \".entry \" name \"(\""
+      (list "registry train infer" "compile train infer"))
+    (vec "second entry" "cuda_ptx_util" "(cat \".visible .entry \" name \"(\""
+      "(cat \".visible .entry extra() { ret; }\\n.visible .entry \" name \"(\""
+      (list "registry train infer" "compile train infer"))
+    (vec "target only in a comment" "cuda_dlrm_train_fused" "\".version 7.1\\n.target sm_80\\n"
+      "\".version 7.1\\n// .target sm_80\\n.target sm_75\\n"
+      (list "registry train -criteo-f16" "compile train"))
+    (vec "inference target with a suffix" "cuda_dlrm_fused" "(cons \".target sm_80\""
+      "(cons \".target sm_80a\""
+      (list "registry infer" "compile infer"))))
+
+;; Expand a fixture set, honoring the group words and exclusions.
+(def- in-set-p ((label str) (toks (list str)) (hit bool)) -> bool
+  (if (null toks) hit
+    (let ((x (car toks)))
+      (cond ((equal x (cat "-" label)) nil)
+            ((or (equal x label) (s/contains (cat " " (group x) " ") (cat " " label " "))) (in-set-p label (cdr toks) t))
+            (t (in-set-p label (cdr toks) hit))))))
+
+;; Verdicts for one fixture, in the order the probe reports kinds.
+(def- kinds-of ((label str) (rows (list str))) -> str
+  (if (null rows) ""
+    (let ((ws (s/split-ws (car rows))))
+      (cat (if (in-set-p label (cdr ws) nil) (cat " " label "/" (car ws)) "") (kinds-of label (cdr rows))))))
+
+;; Spell the complete verdict line exactly as the probe prints it.
+(def- verdicts ((labels (list str)) (rows (list str))) -> str
+  (if (null labels) "" (cat (kinds-of (car labels) rows) (verdicts (cdr labels) rows))))
+
+;; Every row must name fixtures that exist, or a typo would shrink the expected set.
+(def- known-p ((toks (list str)) (all (list str))) -> bool
+  (or (null toks) (and (or (member (car toks) (list "train" "infer" "bad-train" "bad-infer")) (member (car toks) all)
+                           (and (s/starts-with (car toks) "-") (member (sub (car toks) 1 (len (car toks))) all))) (known-p (cdr toks) all))))
+
+;; Recompile the caller with one fault and restore its clean bytes before the next.
+(def- wiring! ((dir str) (rows (list (tuple str str str str (list str))))) -> bool (!io !fs !exec !try)
+  (if (null rows) (clean! dir)
+    (let* ((row (car rows)) (src (cat "lib/ml/" (at row 1) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+           (all (fixtures)) (sets (at row 4))
+           (_k (if (known-p (s/split-ws (string-join (map-tail sets) " ")) all) t (error (cat "unknown fixture in " (at row 0)))))
+           (_w (write-file path (change original (at row 2) (at row 3)))) (msg (probe! dir 1)))
+      (write-file path original)
+      (if (equal msg (cat "[MISMATCH]" (verdicts all sets)))
+        (print (cat "[KILLED] " (at row 0) ": " (string-join sets "; ")))
+        (error (cat "wrong fixtures for " (at row 0) ": " msg)))
+      (wiring! dir (cdr rows)))))
+
+;; Drop the failure kind from every set.
+(def- map-tail ((sets (list str))) -> (list str)
+  (if (null sets) nil (cons (string-join (cdr (s/split-ws (car sets))) " ") (map-tail (cdr sets)))))
+
+;; Use regular scratch copies for every mutation. The plan oracle never calls the mutated helpers.
+(def- check-wiring! ((dir str)) -> bool (!io !fs !exec !try)
+  (and (clean! ".") (clean! dir) (wiring! dir (wirings))))
+
+;; Compile isolated modules; neither a warning nor a timeout is evidence of a kill.
+(def- compile! ((lean str) (dir str) (name str) (src str)) -> bool (!fs !exec !try)
+  (let* ((path (cat dir "/" name)) (_w (write-file (cat path ".lean") src))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir))
+              (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) "-o" (cat path ".olean") (cat path ".lean")) "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")) t
+      (error (cat name ": " (at r 1) (at r 2))))))
+
+;; Return the exact quantified type and whether the bridge needs a model instance.
+;; Alpha-rename unused proof binders for the linter in the standalone forall.
+(def- signature ((proof str) (name str)) -> (tuple str str) !try
+  (let* ((tag (cat "\ntheorem " name " ")) (parts (s/split-str proof tag))
+         (body (if (fx= (len parts) 2) (nth 1 parts) (error (cat "missing or ambiguous claim: " name))))
+         (head (car (s/split-str body " := by"))) (pair (s/split-str head " :\n"))
+         (inst (if (s/starts-with head "[AValModel] ") "[AValModel] " "")))
+    (if (fx= (len pair) 2)
+      (vec inst (cat "forall " (s/replace-all (sub (car pair) (len inst) (len (car pair))) "(h" "(_h") ",\n" (nth 1 pair)))
+      (error (cat "expected a single statement delimiter: " name)))))
+
+;; Expose the fixnum bounds so decide can evaluate every premise.
+(def- unfolds () -> str "  try unfold Fix\n  try unfold alienInFix61I64\n  try unfold alienInFix61\n")
+
+;; Also inhabit every original premise in the clean module, not only in the
+;; refutation. The statement reader has normalized hypothesis binders to _h.
+(def- witnesses ((n i64)) -> str
+  (if (fx= n 0) "" (cat " (by\n    try unfold Fix\n    try unfold alienInFix61I64\n    try unfold alienInFix61\n    decide +kernel)" (witnesses (fx- n 1)))))
+
+;; Clean: Lean checks each type against the real declaration. Mutant: the exact
+;; same proposition implies False, witnessed by its concrete arguments. Reverting
+;; the specialized implication makes decide check the hypotheses as well.
+(def- probes ((proof str) (apps (list str)) (mode str) (acc str)) -> str !try
+  (if (null apps) acc
+    (let* ((parts (s/split-str (car apps) " | ")) (app (car parts)) (name (car (s/split-ws app))) (sig (signature proof name))
+           (args (sub app (len name) (len app))) (safe (if (null (cdr parts)) args (cat " " (cadr parts))))
+           (inst (at sig 0)) (ty (at sig 1)) (bridge (not (equal inst "")))
+           (p (cond
+                ((equal mode "clean") (cat "example " inst ": " ty " := DlrmLaunchProofs." name "\n"
+                   "example " inst ": True := by\n  have _w := DlrmLaunchProofs." name safe
+                   (witnesses (fx- (len (s/split-str ty "(_h")) 1)) "\n  trivial\n"))
+                ((not (eq bridge (equal mode "bridge"))) "")
+                (t (cat "-- " app "\nexample " inst "(h : " ty ") : False := by\n  specialize h" args
+                        "\n  revert h\n" (unfolds) "  decide +kernel\n")))))
+      (probes proof (cdr apps) mode (cat acc p)))))
+
+;; Require distinct, Lean-resolved names and the canonical gate's full count.
+(def- applications ((ms (list (tuple str str str str str (list str))))) -> (list str)
+  (if (null ms) nil (append (at (car ms) 5) (applications (cdr ms)))))
+
+;; Reject repeated names even if their concrete input lists differ.
+(def- unique-p ((apps (list str)) (seen (map str bool))) -> bool
+  (if (null apps) t
+    (let ((n (car (s/split-ws (car apps)))))
+      (and (not (has seen n)) (unique-p (cdr apps) (put seen n t))))))
+
+;; The extraction runner finds this minimal checkout by its regular verif_targets
+;; file. No source or olean in the working checkout is ever mutated.
+(def- extraction ((runner str) (dir str) (mode str) (module str)) -> (vec any) (!fs-ro !exec !try)
+  (sh/exec-in-dir dir (list (cons "ALIEN_TRUSTED_BIN_DIR" (sh/abs-path "build"))) (list runner mode module) ""))
+
+;; Extraction that has to succeed.
+(def- extract ((runner str) (dir str)) -> str (!fs-ro !exec !try)
+  (let ((r (extraction runner dir "--emit-crypto-extraction" "DlrmLaunchExtracted")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "namespace AlienNative")) (at r 1)
+      (error (cat "DLRM extraction failed: " (at r 1) (at r 2))))))
+
+;; One edit to a scratch source: path under lib, anchor and replacement.
+(struct Edit (path str) (old str) (new str))
+
+;; A declaration that the slice drops, and the error for the name that the retained split-row root still uses.
+;; An empty use leaves the root alone: it already calls fx>.
+(def- dropped ((label str) (decl str) (use str) (name str)) -> (tuple str (list Edit) str)
+  (let ((path "ml/cuda_dlrm_train_fused.aln") (root "(def dlrm-train-splits-for ("))
+    (vec label (cons (make-edit path root (cat decl "\n  " root))
+                 (if (equal use "") nil (list (make-edit path "((fx> s 64) 64)" (cat "((fx> s 64) " use ")")))))
+      (cat "Module error: exported symbol " name " is not defined in module ml.cuda_dlrm_train_fused"))))
+
+;; Every kind of declaration that binds names, with a use of each generated name. Apart from the foreign
+;; function, whose call needs the ffi effect, these are valid programs. The struct accessor shadows a builtin.
+(def- dropped-bindings () -> (list (tuple str (list Edit) str))
+  (let ((kind "(data Nn (Wide (n i64)) Zz)") (rec "(struct char (code-at i64))"))
+    (list
+      (dropped "local builtin name" "(def fx> ((a i64) (b i64)) -> bool (fx< a b))" "" "fx>")
+      (dropped "variant constructor" "(data Nn (fx> (v i64) (w i64)) (Zz))" "" "fx>")
+      (dropped "variant predicate" kind "(if (wide-p s) 1 64)" "wide-p")
+      (dropped "variant accessor" kind "(wide-n (wide 64))" "wide-n")
+      (dropped "data type predicate" kind "(if (nn-p s) 1 64)" "nn-p")
+      (dropped "struct accessor" rec "(char-code-at (make-char 64))" "char-code-at")
+      (dropped "struct updater" rec "(char-code-at (char-with-code-at (make-char 1) 64))" "char-with-code-at")
+      (dropped "struct predicate" rec "(if (char-p s) 1 64)" "char-p")
+      (dropped "struct constructor" "(defstruct char ((code-at i64) (w i64)))" "(if (null (make-char 64 1)) 1 64)" "make-char")
+      (dropped "newtype accessor" "(newtype Lane i64)" "(lane-val (make-lane 64))" "lane-val")
+      (dropped "trait method" "(trait (Lane a) (lanes ((x a)) -> i64))\n  (impl (Lane i64) (def lanes ((x i64)) -> i64 x))" "(lanes 64)" "lanes")
+      (dropped "foreign function" "(extern-c fx> \"abs\" ((x i64) (y i64)) -> i64)" "" "fx>"))))
+
+;; Slicer cases: label, edits, and the error that extraction has to report. An empty error means that the
+;; edit is harmless and the extraction stays byte-identical. A dropped definition that has a builtin's name
+;; would otherwise be extracted as the builtin, with the opposite meaning. Macros are expanded before the
+;; slice: a local one changes the extraction, so the checked-in file is stale, and an exported one removes
+;; the module forms that the slicer needs. The F32 math source has a single module, and its slicer has to
+;; count the definitions after that module.
+(def- slices () -> (list (tuple str (list Edit) str))
+  (let* ((swap "(def fx> ((a i64) (b i64)) -> bool (fx< a b))\n  ") (macro "(defmacro fx> (a b) (list 'fx< a b))\n  ")
+         (util "ml/cuda_ptx_util.aln") (caller "ml/cuda_dlrm_train_fused.aln") (root "(def dlrm-train-splits-for (")
+         (names "(ins cat-lines rg ceil-div)") (gone "is not exported by module ml.cuda_ptx_util")
+         (named (make-edit caller names "(ins cat-lines rg ceil-div fx>)")) (common "(import common_util :as _cu)")
+         (shadow (lambda ((d str)) -> (list Edit)
+                   (list (make-edit util "(def ceil-div (" (cat d "(def ceil-div (")) (make-edit util "ceil-div pow2 index-ok-p" "ceil-div fx> pow2 index-ok-p"))))
+         (extra (cons (make-edit caller common (cat common "\n  (import ml.cuda_ptx_util :as extra :only (fx>))")) (funcall shadow swap))))
+    (append (dropped-bindings) (list
+      (vec "imported builtin name" (cons named (funcall shadow swap)) (cat "Module error: symbol fx> " gone))
+      (vec "aliased builtin name" (cons (make-edit caller "((fx> s 64) 64)" "((u/fx> s 64) 64)") (funcall shadow swap)) (cat "Module error: symbol fx> " gone))
+      (vec "aliased :only name" (cons (make-edit caller "((fx> s 64) 64)" "((extra/fx> s 64) 64)") extra) (cat "Module error: symbol fx> " gone))
+      (vec "bare builtin beside an aliased :only name" extra "")
+      (vec "builtin name from an open import"
+        (list (make-edit "str.aln" "(export starts-with" "(export fx> starts-with") (make-edit "str.aln" "(def starts-with (" (cat swap "(def starts-with ("))
+              (make-edit caller common (cat common "\n  (import str)")))
+        "Module error: symbol fx> is not exported by module str")
+      (vec "alias of a builtin type" (list (make-edit caller root (cat "(type Num i64)\n  " root))
+                                       (make-edit caller "(def dlrm-colsum-final-threads () -> i64" "(def dlrm-colsum-final-threads () -> Num"))
+        "Module error: exported symbol num is not defined in module ml.cuda_dlrm_train_fused")
+      (vec "definition outside the module" (let ((end "(run-vec vec-tanh-loop src dst)))\n")) (list (make-edit "f32_math.aln" end
+                                              (cat end "(def fxand ((a i64) (b i64)) -> i64 (fxor a b))\n"))))
+        "Module error: exported symbol fxand is not defined in module f32_math")
+      (vec "local macro" (list (make-edit caller root (cat macro root))) "DlrmLaunchExtracted.lean is stale")
+      (vec "imported macro" (cons named (funcall shadow macro)) "no (module ...) form in expanded source")
+      (vec "missing symbol" (list (make-edit caller names "(ins cat-lines rg ceil-div pow2)") (make-edit caller "(cap (ceil-div m 64))" "(cap (pow2 m))"))
+        (cat "Module error: symbol pow2 " gone))
+      (vec "unused name" (list (make-edit caller names "(ins cat-lines rg ceil-div pow2)")) "")
+      (vec "unused import" (list (make-edit caller (cat "(import ml.cuda_ptx_util :only " names ")")
+                                   (cat "(import ml.cuda_ptx_util :only " names ")\n  (import ml.cuda_dlrm_fused :only (dlrm-dt dlrm-num-pairs))"))) "")))))
+
+;; Number of slices that extraction has to reject.
+(def- rejected ((xs (list (tuple str (list Edit) str)))) -> i64
+  (if (null xs) 0 (fx+ (if (equal (at (car xs) 2) "") 0 1) (rejected (cdr xs)))))
+
+;; Apply the edits to the scratch tree, or restore the checkout's bytes.
+(def- edit! ((dir str) (es (list Edit)) (undo bool)) -> bool (!fs !try)
+  (if (null es) t
+    (let* ((e (car es)) (src (cat "lib/" (edit-path e))) (path (cat dir "/" src)))
+      (write-file path (if undo (read-file src) (change (read-file path) (edit-old e) (edit-new e))))
+      (edit! dir (cdr es) undo))))
+
+;; Dropping a definition that the slice still names must fail extraction with that exact error. A stale file is
+;; an error of the check mode.
+(def- check-slices! ((runner str) (dir str) (clean str) (xs (list (tuple str (list Edit) str)))) -> bool (!io !fs !exec !try)
+  (if (null xs) (or (equal (extract runner dir) clean) (error "slicer checks left an edit behind"))
+    (let* ((x (car xs)) (want (at x 2)) (_e (edit! dir (at x 1) nil))
+           (r (extraction runner dir (if (s/ends-with want "is stale") "--check-crypto-extraction" "--emit-crypto-extraction")
+                (if (equal (edit-path (car (at x 1))) "f32_math.aln") "F32MathExtracted" "DlrmLaunchExtracted")))
+           (_u (edit! dir (at x 1) t)))
+      (if (if (equal want "") (and (fx= (at r 0) 0) (equal (at r 1) clean)) (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) want)))
+        (print (cat (if (equal want "") "[PASS] slice keeps the extraction: " "[KILLED] slice rejected: ") (at x 0)))
+        (error (cat "slicer result for " (at x 0) ": " (str (at r 0)) " " (at r 2))))
+      (check-slices! runner dir clean (cdr xs)))))
+
+;; A clean module must also replay after the last fault.
+(def- replay! ((runner str) (dir str) (lean str) (proof str) (clean str)) -> bool (!fs !exec !try)
+  (if (not (equal (extract runner dir) clean)) (error "DLRM extraction drift")
+    (and (compile! lean dir "DlrmLaunchExtracted" clean) (compile! lean dir "DlrmLaunchProofs" proof))))
+
+;; Compile the fresh mutant and the checked refutations. A bridge divergence
+;; takes the complete native section from that same fresh extraction.
+(def- refute! ((dir str) (lean str) (pre str) (ext str) (body str)) -> bool (!fs !exec !try)
+  (or (equal body "") (and (compile! lean dir "DlrmLaunchExtracted" ext) (compile! lean dir "Refute" (cat pre body)))))
+
+;; The unchanged proofs must also fail inside the indicated declaration, not
+;; merely somewhere in the module. Only accept an ordinary Lean error exit.
+(def- fails-at-p ((dir str) (lean str) (proof str) (name str)) -> bool (!fs-ro !exec !try)
+  (let* ((path (cat dir "/DlrmLaunchProofs.lean"))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) path) ""))
+         (out (s/split-str (cat (at r 1) (at r 2)) "DlrmLaunchProofs.lean:"))
+         (line (if (null (cdr out)) nil (s/parse-pos-int (car (s/split-str (nth 1 out) ":")))))
+         (i (string-find proof (cat "theorem " name " ") 0)) (j (string-find proof "\n\n" (fx+ i 1))))
+    (and (fx= (at r 0) 1) (not (null line)) (fx>= i 0) (fx> j i)
+         (fx> line (len (s/split-lines (sub proof 0 i)))) (fx<= line (len (s/split-lines (sub proof 0 j)))))))
+
+;; Generated bridge that a constant or row-packing fault breaks, or nil when the fault has none.
+(def- generated ((old str)) -> (? str)
+  (let ((name
+          (cond
+            ((s/starts-with old "((fx= n ") "br-rows-per-cta")
+            ((s/starts-with old "(def ") (cadr (s/split-ws old)))
+            (t ""))))
+    (if (equal name "") nil (s/replace-all name "-" "_"))))
+
+;; Replace the now false generated bridge by its checked negation in the mixed module. A bridge over
+;; an argument is refuted at the row width that the fault changed.
+(def- auto-bridge! ((lean str) (dir str) (mixed str) (module str) (name str) (old str)) -> bool (!fs !exec !try)
+  (let* ((full (cat "ml_" module "_" name)) (tag (cat "theorem " full "_aval_bridge "))
+         (decl (car (s/split-str (nth 1 (s/split-str mixed tag)) "\n\n"))) (rows (equal name "br_rows_per_cta"))
+         (claim (if rows (let ((n (car (s/split-str (nth 2 (s/split-ws old)) ")"))))
+                           (cat "_root_.DlrmLaunchExtracted." full " (_root_.AlienTypedPrelude.aOfI64 " n ") = _root_.AlienTypedPrelude.aOfI64 (" full " " n ")"))
+                  (nth 1 (s/split-str (car (s/split-str decl " := by")) ":\n")))))
+    (compile! lean dir "AutoRefute" (change mixed (cat tag decl) (cat "example : Not (" claim ") := by decide +kernel")))))
+
+;; Every row has to change a live plan or admission result as well as a checked proposition.
+(def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
+               (ms (list (tuple str str str str str (list str))))) -> bool (!io !fs !exec !try)
+  (if (null ms) (and (clean! dir) (replay! runner dir lean proof clean))
+    (let* ((m (car ms)) (src (cat "lib/ml/" (at m 0) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+           (_w (write-file path (change original (at m 1) (at m 2)))) (_live (scalar! dir (at m 3)))
+           (ext (extract runner dir)) (_r (write-file path original)) (tag "namespace AlienNative")
+           (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
+           (apps (at m 5)) (target (at m 4)) (auto (generated (at m 1))))
+      (if (and (not (equal ext clean)) (refute! dir lean pre ext (probes proof apps "fault" ""))
+               (fails-at-p dir lean proof target)
+               (if (null auto) (refute! dir lean pre mixed (probes proof apps "bridge" ""))
+                 (auto-bridge! lean dir mixed (at m 0) auto (at m 1))))
+        (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof pre clean (cdr ms)))
+        (error (cat "not killed in " target))))))
+
+;; Seed regular files only, never links back into the checkout.
+(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !try)
+  (if (null files) t
+    (progn (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
+
+;; Build one fresh registry runner, audit the proof census and seed the scratch tree.
+(def- run! ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
+  (let* ((p "bench/verify/ml/DlrmLaunchProofs.lean") (proof (read-file p)) (apps (applications (cases)))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--build-only" "bench/verify/run_verify.aln") ""))
+         (runner (s/trim (at r 1))) (scan (sh/exec-cmd (list runner "--scan-lean-file" p) ""))
+         (open-names "open AlienPrelude AlienTypedPrelude AlienSimp DlrmLaunchExtracted\n")
+         (pre (cat "import DlrmLaunchExtracted\nimport AlienSimp\n" open-names
+                   "namespace DlrmLaunchProofs\n" (nth 1 (s/split-str (car (s/split-str proof "private theorem")) open-names))))
+         (clean (read-file "bench/verify/ml/DlrmLaunchExtracted.lean")))
+    (if (not (and (fx= (at r 0) 0) (fx= (at scan 0) 0) (unique-p apps (map)) (fx= (len apps) 84)
+                  (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "DLRM claim coverage mismatch")
+      (progn
+        (sh/mkdir-p (cat dir "/lib/ml")) (sh/mkdir-p (cat dir "/bench/verify/ml")) (sh/mkdir-p (cat dir "/bench/verify/f32_math"))
+        (copy-files! dir (list "lib/common_util.aln" "lib/str.aln" "lib/ml/cuda_ptx_util.aln" "lib/ml/cuda_dlrm_fused.aln"
+                               "lib/ml/cuda_dlrm_train_fused.aln" "lib/ml/cuda_dlrm_train_kernels.aln"
+                               "bench/verify/ml/check_dlrm_launch_plans.aln" "bench/verify/verif_targets.aln"
+                               "bench/verify/ml/dlrm_launch_roots.txt" "bench/verify/ml/DlrmLaunchExtracted.lean"
+                               "lib/f32_math.aln" "bench/verify/f32_math/f32_math_roots.txt" "bench/verify/f32_math/F32MathExtracted.lean"))
+        (check-slices! runner dir clean (slices))
+        (check-wiring! dir)
+        (compile! lean dir "AlienPrelude" (read-file "bench/verify/AlienPrelude.lean"))
+        (compile! lean dir "AlienTypedPrelude" (read-file "bench/verify/AlienTypedPrelude.lean"))
+        (compile! lean dir "AlienSimp" (read-file "bench/verify/AlienSimp.lean"))
+        (replay! runner dir lean proof clean)
+        (parity! dir lean)
+        (compile! lean dir "Claims" (cat "import DlrmLaunchProofs\n" open-names "open DlrmLaunchProofs\n" (probes proof apps "clean" "")))
+        (faults! runner dir lean proof pre clean (cases))
+        (print (cat "[PASS] DLRM launch: " (str (len (cases))) " production faults; " (str (len apps)) " checked claims + 10 generated bridges; "
+                    (str (len (wirings))) " wiring faults; " (str (rejected (slices))) " rejected slices; clean replay")) 0))))
+
+;; Honor the same Lean override as the other ML gates.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (lean (cond ((null args) (sh/find-lean))
+                     ((and (fx= (len args) 2) (equal (car args) "--lean") (sh/safe-exe-p (nth 1 args))) (nth 1 args))
+                     (t nil))))
+    (if (null lean) (error "DLRM fault gate needs Lean (optional --lean PATH)")
+      (sh/with-temp-dir "dlrm-launch-faults" (lambda ((dir str)) -> i64 (run! dir lean))))))

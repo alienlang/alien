@@ -1,0 +1,511 @@
+#!/usr/bin/env alien-run
+;;; Exact DLRM plans from the shipped training and inference compilers. Launches can only use kernels
+;;; listed by the production registry for the same configuration. Every grid, split count, row stride
+;;; and padded width below is a literal, and no expected value comes from a production geometry helper.
+;;; Both public compilers also run on kernel IDs from a checking loader, under two assignments that share
+;;; no ID. Every refused configuration goes through the registry and through each public planner.
+(import ml.cuda_dlrm_fused :as f)
+(import ml.cuda_dlrm_train_fused :as t)
+(import ml.cuda_ptx_util :as px)
+(import str :as s)
+
+;; One hidden layer: width, forward launch, bias reduction columns and Split-row count. The forward is
+;; "s x y" (small K), "b x y" (GEMM then in-place bias) or "lt" (bias and ReLU inside cuBLASLt).
+;; Inference rows use "g tb x y" (GEMM), "n tb x y" (cuBLASLt) or "lt tb", and leave the rest zero.
+(struct Row (n i64) (fwd str) (cx i64) (sp i64))
+
+;; Expected plan text. Each op is "name line", $name is the register that op defines and @entry the loaded kernel ID.
+(struct Want (ops (list str)) (outs (list str)))
+
+;; Entry names, in an order unrelated to the production registries.
+(def- names () -> (list str)
+  (append (names-for "f32") (append (names-for "bf16") (append (names-for "f16")
+    (list "dlrm_dot_interact_concat_bf16_f32_bf16" "dlrm_dot_interact_concat_f16_f32_f16" "dlrm_skinny_out_f32_f32"
+          "dlrm_skinny_out_bf16_f32" "dlrm_skinny_out_f16_f32" "dlrm_bias_relu_inplace_f32"
+          "dlrm_skinny_out_loss_final_f32" "dlrm_colsum_final_f32")))))
+
+;; Training entries that exist once per element type.
+(def- names-for ((dt str)) -> (list str)
+  (list (cat "dlrm_dot_interact_concat_" dt "_" dt "_" dt) (cat "dlrm_skinny_out_loss_bwd_" dt "_bce")
+        (cat "dlrm_skinny_out_loss_bwd_" dt "_mse") (cat "dlrm_relu_bwd_colsum_" dt) (cat "dlrm_out_bwd_relu_colsum_" dt)
+        (cat "dlrm_out_bwd_final_" dt) (cat "dlrm_smallk_bias_relu_" dt) (cat "dlrm_copy_cols_" dt) (cat "dlrm_dot_interact_bwd_" dt)))
+
+;; Kernel ID of every entry, counting up or down from id.
+(def- ids-from ((ns (list str)) (id i64) (step i64)) -> (map str i64)
+  (if (null ns) (map) (put (ids-from (cdr ns) (fx+ id step) step) (car ns) id)))
+
+;; Two assignments without a common ID. A kernel ID written into the planner is wrong in at least one.
+(def- ids ((down bool)) -> (map str i64) (if down (ids-from (names) 9000 -1) (ids-from (names) 701 1)))
+
+;; Expected training registry, in production order. Every entry takes 256 threads.
+(def- train-rows ((dt str) (lk str)) -> (list str)
+  (append (list (cat "dlrm_dot_interact_concat_" dt "_" dt "_" dt)) (append (if (equal dt "f32") (list "dlrm_bias_relu_inplace_f32") nil)
+    (list (cat "dlrm_skinny_out_loss_bwd_" dt "_" lk) "dlrm_skinny_out_loss_final_f32" (cat "dlrm_relu_bwd_colsum_" dt)
+          "dlrm_colsum_final_f32" (cat "dlrm_out_bwd_relu_colsum_" dt) (cat "dlrm_out_bwd_final_" dt)
+          (cat "dlrm_smallk_bias_relu_" dt) (cat "dlrm_copy_cols_" dt) (cat "dlrm_dot_interact_bwd_" dt)))))
+
+;; PTX without comments. A block comment becomes a space, and an unterminated one hides the rest.
+(def- code ((ptx str) (acc (list str))) -> str
+  (let ((a (string-find ptx "//" 0)) (b (string-find ptx "/*" 0)) (n (len ptx)))
+    (cond ((and (fx< a 0) (fx< b 0)) (string-join (reverse (cons ptx acc)) ""))
+          ((or (fx< b 0) (and (fx>= a 0) (fx< a b)))
+           (let ((e (string-find ptx "\n" a))) (code (if (fx< e 0) "" (sub ptx e n)) (cons (sub ptx 0 a) acc))))
+          (t (let ((e (string-find ptx "*/" (fx+ b 2))))
+               (code (if (fx< e 0) "" (sub ptx (fx+ e 2) n)) (cons " " (cons (sub ptx 0 b) acc))))))))
+
+;; True when some trimmed line is the declaration, or only starts with it when open is set.
+(def- line-p ((xs (list str)) (want str) (open bool)) -> bool
+  (and (not (null xs)) (or (let ((x (s/trim (car xs)))) (if open (s/starts-with x want) (equal x want))) (line-p (cdr xs) want open))))
+
+;; The directive has to occur once outside comments, and that line has to be the expected declaration.
+(def- declares-p ((src str) (directive str) (want str) (open bool)) -> bool
+  (and (fx= (len (s/split-str src directive)) 2) (line-p (s/split-lines src) want open)))
+
+;; Live registry row. A module that declares another entry or target gets a marker.
+(def- row ((arch str) (name str) (ptx str) (threads i64)) -> str
+  (let ((src (code ptx nil)))
+    (cat name " " (str threads) (if (declares-p src ".entry" (cat ".visible .entry " name "(") t) "" " no-entry")
+         (if (declares-p src ".target" (cat ".target " arch) nil) "" " wrong-target"))))
+
+;; Rows the registry has to produce.
+(def- want-rows ((ns (list str))) -> (list str) (if (null ns) nil (cons (cat (car ns) " 256") (want-rows (cdr ns)))))
+
+;; Load only what production registered. An omitted kernel stays absent, as it would at run time.
+(def- loaded ((rows (list str)) (all (map str i64))) -> (map str i64)
+  (if (null rows) (map)
+    (let ((name (car (s/split-ws (car rows))))) (put (loaded (cdr rows) all) name (get all name)))))
+
+;; Loader callback. It only returns an ID for an expected kernel with the right thread count, entry and target.
+(def- loader ((want (list str)) (all (map str i64))) -> (fn (str str i64) (pair sym any))
+  (lambda ((name str) (ptx str) (threads i64)) -> (pair sym any)
+    (let ((r (row "sm_80" name ptx threads))) (if (member r want) (cons 'ok (get all name)) (cons 'err (cat "unexpected kernel " r))))))
+
+;; Register numbers follow from the op positions alone.
+(def- slots ((ops (list str)) (i i64) (m (map str i64))) -> (map str i64)
+  (if (null ops) m (slots (cdr ops) (fx+ i 1) (put m (car (s/split-ws (car ops))) i))))
+
+;; Replace $name in one token by its register, or @entry by its kernel ID.
+(def- resolve ((m (map str i64)) (all (map str i64)) (tok str)) -> str
+  (let ((p (s/split-str tok "$")))
+    (cond ((s/starts-with tok "@") (str (get all (sub tok 1 (len tok))))) ((null (cdr p)) tok) (t (cat (car p) "r:" (str (get m (cadr p))))))))
+
+;; Resolve every op and drop its symbolic name.
+(def- resolved ((m (map str i64)) (all (map str i64)) (ops (list str))) -> (list str)
+  (if (null ops) nil
+    (cons (string-join (map-toks m all (cdr (s/split-ws (car ops)))) " ") (resolved m all (cdr ops)))))
+
+;; Resolve each token of an op.
+(def- map-toks ((m (map str i64)) (all (map str i64)) (ts (list str))) -> (list str)
+  (if (null ts) nil (cons (resolve m all (car ts)) (map-toks m all (cdr ts)))))
+
+;; Registers of the named outputs.
+(def- regs-of ((m (map str i64)) (ns (list str))) -> (list i64)
+  (if (null ns) nil (cons (get m (car ns)) (regs-of m (cdr ns)))))
+
+;; Unsigned launch scalars.
+(def- u ((x i64)) -> str (cat " s:u32:" (str x)))
+
+;; An uninitialized buffer with an explicit element count.
+(def- alloc ((name str) (dt str) (n i64)) -> str (cat name " ALLOC " dt " " (str n) " UNINIT"))
+
+;; A complete launch record. Launch ops define no buffer, so their name is only a placeholder.
+(def- launch ((entry str) (x i64) (y i64) (args str)) -> str
+  (cat "_ KERNEL_LAUNCH @" entry " " (str x) " " (str y) " 1 256 1 1 0 "
+       (str (len (s/split-ws args))) " " args))
+
+;; Matrix product record: op, inputs, extents and transposes.
+(def- lt ((name str) (op str) (a str) (b str) (c str) (m i64) (n i64) (k i64) (tr str)) -> str
+  (cat name " LT_GEMM " op " " a " " b " " c " " (str m) " " (str n) " " (str k) " " tr))
+
+;; Pad or unpad a row-major matrix with one launch of x blocks.
+(def- copy ((dst str) (dt str) (x i64) (src str) (m i64) (sn i64) (dn i64)) -> (list str)
+  (list (alloc dst dt (fx* m dn))
+        (launch (cat "dlrm_copy_cols_" dt) x 1 (cat "r:" dt ":" src " w:" dt ":$" dst (u m) (u sn) (u dn)))))
+
+;; Parse the two block counts after a forward kind.
+(def- num ((r Row) (i i64)) -> i64 !try (s/parse-uint (nth i (s/split-ws (row-fwd r)))))
+
+;; First token of a forward kind.
+(def- kind ((r Row)) -> str (car (s/split-ws (row-fwd r))))
+
+;; Weight and bias references. The first layer can read a padded copy.
+(def- wref ((pre str) (i i64) (w0 str)) -> str (if (fx= i 0) w0 (cat pre "w" (str i))))
+
+;; Hidden layer forward: the activation register is $<pre>h<i>.
+(def- fwd ((dt str) (b i64) (pre str) (i i64) (w0 str) (x str) (k i64) (rows (list Row))) -> (list str) !try
+  (if (null rows) nil
+    (let* ((r (car rows)) (n (row-n r)) (h (cat pre "h" (str i))) (w (wref pre i w0)) (bi (cat pre "b" (str i))) (kd (kind r)))
+      (append
+        (cond ((equal kd "lt") (list (lt h "relu_bias" x w bi b n k "0 1")))
+              ((equal kd "s") (list (alloc h dt (fx* b n))
+                                    (launch (cat "dlrm_smallk_bias_relu_" dt) (num r 1) (num r 2)
+                                      (cat "r:" dt ":" x " r:" dt ":" w " r:" dt ":" bi " w:" dt ":$" h (u b) (u n) (u k)))))
+              (t (list (lt h "none" x w "none" b n k "0 1")
+                       (launch "dlrm_bias_relu_inplace_f32" (num r 1) (num r 2) (cat "w:f32:$" h " r:f32:" bi (u b) (u n))))))
+        (fwd dt b pre (fx+ i 1) w0 (cat "$" h) n (cdr rows))))))
+
+;; Input reference and width of layer i.
+(def- input ((pre str) (i i64) (x0 str)) -> str (if (fx= i 0) x0 (cat "$" pre "h" (str (fx- i 1)))))
+
+;; Width that feeds layer i.
+(def- width ((rows (list Row)) (i i64) (k0 i64)) -> i64 (if (fx= i 0) k0 (row-n (nth (fx- i 1) rows))))
+
+;; Weight gradient, then the input gradient unless this is the first dense layer.
+(def- grads ((b i64) (pre str) (i i64) (n i64) (k i64) (x str) (w str) (dx bool)) -> (list str)
+  (let* ((si (str i)) (dz (cat "$" pre "z" si)))
+    (cons (lt (cat pre "gw" si) "none" dz x "none" n k b "1 0")
+      (if dx (list (lt (cat pre "gx" si) "none" dz w "none" b k n "0 0")) nil))))
+
+;; Backward from layer i down to zero. Each layer masks, reduces its bias in two launches and multiplies.
+(def- bwd ((dt str) (b i64) (pre str) (i i64) (x0 str) (w0 str) (k0 i64) (dh str) (first-dx bool) (rows (list Row))) -> (list str) !try
+  (if (fx< i 0) nil
+    (let* ((r (nth i rows)) (n (row-n r)) (sp (row-sp r)) (si (str i)) (z (cat pre "z" si)) (p (cat pre "p" si)) (g (cat pre "gb" si)))
+      (append
+        (list (alloc z dt (fx* b n)) (alloc p "f32" (fx* sp n))
+              (launch (cat "dlrm_relu_bwd_colsum_" dt) (row-cx r) sp
+                (cat "r:" dt ":" dh " r:" dt ":$" pre "h" si " w:" dt ":$" z " w:f32:$" p (u b) (u n) (u sp)))
+              (alloc g "f32" n)
+              (launch "dlrm_colsum_final_f32" (row-cx r) 1 (cat "r:f32:$" p " w:f32:$" g (u sp) (u n))))
+        (append (grads b pre i n (width rows i k0) (input pre i x0) (wref pre i w0) (or first-dx (fx> i 0)))
+          (bwd dt b pre (fx- i 1) x0 w0 k0 (cat "$" pre "gx" si) first-dx rows))))))
+
+;; Head gradient without a hidden top layer, or fused with the last hidden layer's ReLU and bias.
+(def- head ((dt str) (b i64) (istr i64) (w0 str) (wout str) (top (list Row))) -> (list str) !try
+  (if (null top)
+    (list (lt "gwo" "none" "$dlogit" "$inter" "none" 1 istr b "1 0") (lt "tgx0" "none" "$dlogit" wout "none" b istr 1 "0 0"))
+    (let* ((i (fx- (len top) 1)) (r (nth i top)) (n (row-n r)) (sp (row-sp r)) (si (str i)))
+      (append
+        (list (alloc (cat "tz" si) dt (fx* b n)) (alloc "wp" "f32" (fx* sp n)) (alloc "bp" "f32" (fx* sp n))
+              (launch (cat "dlrm_out_bwd_relu_colsum_" dt) (row-cx r) sp
+                (cat "r:" dt ":$dlogit r:" dt ":$th" si " r:" dt ":" wout " w:" dt ":$tz" si " w:f32:$wp w:f32:$bp" (u b) (u n) (u sp)))
+              (alloc "gwo" dt n) (alloc (cat "tgb" si) "f32" n)
+              (launch (cat "dlrm_out_bwd_final_" dt) (row-cx r) 1
+                (cat "r:f32:$wp r:f32:$bp w:" dt ":$gwo w:f32:$tgb" si (u sp) (u n))))
+        (append (grads b "t" i n (width top i istr) (input "t" i "$inter") (wref "t" i w0) t)
+          (bwd dt b "t" (fx- i 1) "$inter" w0 istr (cat "$tgx" si) t top))))))
+
+;; Gradient output names for one stack. A padded first weight gradient is copied back first.
+(def- outs ((pre str) (i i64) (n i64) (g0 str)) -> (list str)
+  (if (fx= i n) nil
+    (cons (if (fx= i 0) g0 (cat pre "gw" (str i))) (cons (cat pre "gb" (str i)) (outs pre (fx+ i 1) n g0)))))
+
+;; Production names of one stack's gradients.
+(def- grad-names ((stack str) (i i64) (n i64)) -> (list str)
+  (if (fx= i n) nil (cons (cat "d_" stack "." (str i) ".w") (cons (cat "d_" stack "." (str i) ".b") (grad-names stack (fx+ i 1) n)))))
+
+;; Production names of the training outputs, in register order. The one-unit head is the last top layer.
+(def- out-names ((nb i64) (nh i64)) -> (list str)
+  (append (list "loss" "logits" "d_emb") (append (grad-names "dense_arch" 0 nb) (grad-names "over_arch" 0 (fx+ nh 1)))))
+
+;; Named registers of a plan.
+(def- named ((ns (list str)) (regs (list i64))) -> (map str i64)
+  (if (null ns) (map) (put (named (cdr ns) (cdr regs)) (car ns) (car regs))))
+
+;; Expected training plan. cs holds the five copy grids: input, its weight, the first top weight and
+;; the two gradients copied back. A zero means that matrix isn't padded.
+(def- training ((dt str) (b i64) (din i64) (inu i64) (nt i64) (d i64) (wid i64) (istr i64) (bot (list Row)) (top (list Row))
+                (lk str) (lg i64) (cs (list i64))) -> Want !try
+  (let* ((pin (fx> inu din)) (pit (fx> istr wid)) (n0 (row-n (car bot))) (t0 (if (null top) 1 (row-n (car top))))
+         (x (if pin "$px" "x")) (bw (if pin "$pw" "bw0")) (tw (if pit "$pt" "tw0")) (nb (len bot)) (nh (len top))
+         (hb (cat "$bh" (str (fx- nb 1)))) (hl (if (null top) "$inter" (cat "$th" (str (fx- nh 1)))))
+         (wl (cat "tw" (str nh))) (hn (if (null top) istr (row-n (nth (fx- nh 1) top)))))
+    (make-want
+      (append (if pin (append (copy "px" dt (nth 0 cs) "x" b din inu) (copy "pw" dt (nth 1 cs) "bw0" n0 din inu)) nil)
+        (append (if pit (copy "pt" dt (nth 2 cs) "tw0" t0 wid istr) nil)
+          (append (fwd dt b "b" 0 bw x inu bot)
+            (append (list (alloc "inter" dt (fx* b istr))
+                          (launch (cat "dlrm_dot_interact_concat_" dt "_" dt "_" dt) b 1
+                            (cat "r:" dt ":" hb " r:" dt ":emb w:" dt ":$inter" (u b) (u nt) (u d) (u istr))))
+              (append (fwd dt b "t" 0 tw "$inter" istr top)
+                (append (list (alloc "logits" "f32" b) (alloc "dlogit" dt b) (alloc "part" "f32" (fx* 2 lg))
+                              (launch (cat "dlrm_skinny_out_loss_bwd_" dt "_" lk) lg 1
+                                (cat "r:" dt ":" hl " r:" dt ":" wl " r:f32:tb" (str nh) " r:f32:y w:f32:$logits w:" dt ":$dlogit w:f32:$part"
+                                     (u b) (u hn) (u lg)))
+                              (alloc "loss" "f32" 1) (alloc "gbo" "f32" 1)
+                              (launch "dlrm_skinny_out_loss_final_f32" 1 1 (cat "r:f32:$part w:f32:$loss w:f32:$gbo" (u lg))))
+                  (append (head dt b istr tw wl top)
+                    (append (list (alloc "gbot" dt (fx* b d)) (alloc "gemb" dt (fx* b (fx* nt d)))
+                                  (launch (cat "dlrm_dot_interact_bwd_" dt) b 1
+                                    (cat "r:" dt ":$tgx0 r:" dt ":" hb " r:" dt ":emb w:" dt ":$gbot w:" dt ":$gemb" (u b) (u nt) (u d) (u istr))))
+                      (append (bwd dt b "b" (fx- nb 1) x bw inu "$gbot" nil bot)
+                        (append (if pit (copy "ut" dt (nth 3 cs) "$tgw0" t0 istr wid) nil)
+                          (if pin (copy "ub" dt (nth 4 cs) "$bgw0" n0 inu din) nil)))))))))))
+      (append (list "loss" "logits" "gemb") (append (outs "b" 0 nb (if pin "ub" "bgw0"))
+        (append (outs "t" 0 nh (if pit "ut" "tgw0")) (list "gwo" "gbo")))))))
+
+;; Inference layers. A one-unit head uses the skinny kernel, and other final layers widen in cuBLASLt.
+(def- infer-mlp ((dt str) (b i64) (pre str) (i i64) (x str) (k i64) (rows (list Row)) (final bool)) -> (list str) !try
+  (if (null rows) nil
+    (let* ((r (car rows)) (n (row-n r)) (h (cat pre "h" (str i))) (w (cat pre "w" (str i))) (bi (cat pre "b" (str i)))
+           (kd (kind r)) (f32 (equal dt "f32")) (last (and final (null (cdr rows)))))
+      (append
+        (cond ((equal kd "o") (list (alloc h "f32" b)
+                                    (launch (cat "dlrm_skinny_out_" dt "_f32") (num r 1) 1
+                                      (cat "r:" dt ":" x " r:" dt ":" w " r:f32:" bi " w:f32:$" h (u b) (u k)))))
+              ((equal kd "lt") (list (lt h (if last "bias" "relu_bias") x w bi b n k
+                                       (cat "0 " (str (num r 1)) (if (and last (not f32)) " f32" "")))))
+              (t (list (if (equal kd "n") (lt h "none" x w "none" b n k (cat "0 " (str (num r 1))))
+                         (cat h " GEMM " x " " w " " (str b) " " (str n) " " (str k) " 0 " (str (num r 1))))
+                       (launch "dlrm_bias_relu_inplace_f32" (num r 2) (num r 3) (cat "w:f32:$" h " r:f32:" bi (u b) (u n))))))
+        (infer-mlp dt b pre (fx+ i 1) (cat "$" h) n (cdr rows) final)))))
+
+;; Report wrong metadata, a missing kernel, a wrong record and any other planner error separately.
+;; Expected text is evaluated before the call, so an error here comes from the live planner. A failure
+;; of the public compiler counts as compile only when the direct plan was right.
+(def- verdict ((label str) (reg bool) (run (fn () bool !try)) (public (fn () bool !try))) -> str !try
+  (let ((r (xa-try run)))
+    (cat (if reg "" (cat " " label "/registry"))
+      (cond ((equal r (vec 'ok t)) (if (equal (xa-try public) (vec 'ok t)) "" (cat " " label "/compile")))
+            ((eq (at r 0) 'ok) (cat " " label "/plan"))
+            ((s/contains (str (at r 1)) "missing kernel") (cat " " label "/kernel")) (t (cat " " label "/trap"))))))
+
+;; Widths of a layer list.
+(def- dims ((rows (list Row))) -> (list i64) (if (null rows) nil (cons (row-n (car rows)) (dims (cdr rows)))))
+
+;; Distinct references for every production input key. Unused keys are harmless.
+(def- refs ((i i64)) -> (map str str)
+  (if (fx= i 0) (map "a.x" "x" "a.emb" "emb" "a.target" "y" "a.w" "tw" "a.ro" "ro" "a.idx" "ix" "a.bo" "bo")
+    (let* ((n (str (fx- i 1))) (m (refs (fx- i 1))) (key (lambda ((a str) (k str)) -> str (cat a "." n "." k))))
+      (put (put (put (put m (key "dense_arch" "w") (cat "bw" n)) (key "dense_arch" "b") (cat "bb" n))
+                (key "over_arch" "w") (cat "tw" n)) (key "over_arch" "b") (cat "tb" n)))))
+
+;; Live training registry rows.
+(def- train-live ((arch str) (ks (list t/DlrmTrainKSpec))) -> (list str)
+  (if (null ks) nil
+    (cons (row arch (t/dlrmtrainkspec-name (car ks)) (t/dlrmtrainkspec-ptx (car ks)) (t/dlrmtrainkspec-threads (car ks)))
+          (train-live arch (cdr ks)))))
+
+;; Live inference registry rows.
+(def- infer-live ((ks (list f/DlrmKSpec))) -> (list str)
+  (if (null ks) nil
+    (cons (row "sm_80" (f/dlrmkspec-name (car ks)) (f/dlrmkspec-ptx (car ks)) (f/dlrmkspec-threads (car ks))) (infer-live (cdr ks)))))
+
+;; Every field of a training plan, with exact output names.
+(def- train-plan-p ((p t/DlrmTrainPlan) (ops (list str)) (regs (list i64)) (ns (list str)) (wid i64)) -> bool
+  (and (equal (t/dlrmtrainplan-lines p) ops) (equal (t/dlrmtrainplan-out-regs p) regs) (equal (t/dlrmtrainplan-out-names p) ns)
+       (equal (t/dlrmtrainplan-regs p) (named ns regs)) (fx= (t/dlrmtrainplan-inter-dim p) wid)))
+
+;; Compile through the public callbacks. The create callback has to receive the exact plan for these IDs.
+(def- train-public-p ((c t/DlrmTrainCfg) (rows (list str)) (all (map str i64)) (ops (list str)) (regs (list i64)) (ns (list str)) (wid i64) (n i64))
+    -> bool !try
+  (let ((r (t/dlrm-fused-train-plan-compile! (loader rows all)
+             (lambda ((k i64) (rs (list i64)) (ls (list str))) -> (pair sym any)
+               (if (and (fx= k n) (equal rs regs) (equal ls ops)) (cons 'ok (fx+ n 5)) (cons 'err "wrong plan")))
+             c (refs 6) n)))
+    (and (eq (car r) 'ok) (fx= (t/dlrmtrainhandle-pid (cdr r)) (fx+ n 5)) (equal (t/dlrmtrainhandle-kids (cdr r)) (loaded rows all))
+         (train-plan-p (t/dlrmtrainhandle-plan (cdr r)) ops regs ns wid))))
+
+;; Compile one training configuration for an architecture and compare the complete plan.
+(def- train ((label str) (arch str) (dt sym) (b i64) (din i64) (inu i64) (nt i64) (d i64) (wid i64) (istr i64) (bot (list Row)) (top (list Row))
+             (lk sym) (lg i64) (cs (list i64))) -> str !try
+  (let* ((c (t/make-dlrmtraincfg dt b din nt d (dims bot) (append (dims top) (list 1)) lk))
+         (w (training (str dt) b din inu nt d wid istr bot top (str lk) lg cs)) (m (slots (want-ops w) 0 (map)))
+         (up (ids nil)) (down (ids t)) (ops (resolved m up (want-ops w))) (ops2 (resolved m down (want-ops w)))
+         (regs (regs-of m (want-outs w))) (ns (out-names (len bot) (len top))) (rows (want-rows (train-rows (str dt) (str lk))))
+         (r (xa-try (lambda () -> (list str) (train-live arch (t/dlrm-fused-train-kernels-for arch c))))) (live (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (verdict label (equal live rows)
+      (lambda () -> bool (train-plan-p (t/dlrm-fused-train-plan-build c (loaded live up) (refs 6)) ops regs ns wid))
+      (lambda () -> bool (and (train-public-p c rows up ops regs ns wid 17) (train-public-p c rows down ops2 regs ns wid 23))))))
+
+;; Load the inference registry with the shipped loader and the checking callback, then compile.
+(def- infer-public ((c f/DlrmFusedCfg) (rows (list str)) (all (map str i64))) -> f/DlrmPlan !try
+  (let ((r (px/load-kspecs! (loader rows all) (f/dlrm-fused-kernels c) (lambda ((k any)) -> str (f/dlrmkspec-name k))
+             (lambda ((k any)) -> str (f/dlrmkspec-ptx k)) (lambda ((k any)) -> i64 (f/dlrmkspec-threads k)) "bad kernel ID " t (map))))
+    (if (eq (car r) 'ok) (f/dlrm-fused-plan-compile! c (cdr r) (refs 6)) (error (str (cdr r))))))
+
+;; Every field of an inference plan. The registers are the embeddings, both activations and the logits.
+(def- infer-plan-p ((p f/DlrmPlan) (ops (list str)) (regs (list i64)) (istr i64)) -> bool
+  (and (equal (f/dlrmplan-lines p) ops) (equal (f/dlrmplan-out-regs p) (list (nth 3 regs))) (equal (f/dlrmplan-out-names p) (list "logits"))
+       (equal (f/dlrmplan-regs p) (named (list "embs" "bottom" "inter" "logits") regs)) (fx= (f/dlrmplan-inter-stride p) istr)))
+
+;; Compile one inference configuration and compare the complete plan.
+(def- infer ((label str) (prec sym) (dt str) (b i64) (din i64) (nt i64) (d i64) (istr i64) (bot (list Row)) (top (list Row))
+             (mean bool) (pad bool) (pack bool)) -> str !try
+  (let* ((c (f/make-dlrmfusedcfg prec b din (dims bot) nt d (dims top) (if mean 'mean 'sum) pad pack))
+         (skinny (equal (kind (nth (fx- (len top) 1) top)) "o")) (h (cat "bh" (str (fx- (len bot) 1))))
+         (ops0 (append (list (cat "embs TBE_FWD tw ro ix bo none " (str b) " " (str nt) " " (str d) " " (if mean "1" "0")))
+                 (append (infer-mlp dt b "b" 0 "x" din bot nil)
+                   (append (list (alloc "inter" dt (fx* b istr))
+                                 (launch (cat "dlrm_dot_interact_concat_" dt "_f32_" dt) b 1
+                                   (cat "r:" dt ":$" h " r:f32:$embs w:" dt ":$inter" (u b) (u nt) (u d) (u istr))))
+                     (infer-mlp dt b "t" 0 "$inter" istr top t)))))
+         (up (ids nil)) (down (ids t)) (m (slots ops0 0 (map))) (ops (resolved m up ops0)) (ops2 (resolved m down ops0))
+         (regs (regs-of m (list "embs" h "inter" (cat "th" (str (fx- (len top) 1))))))
+         (rows (want-rows (append (list (cat "dlrm_dot_interact_concat_" dt "_f32_" dt)) (append (if (equal dt "f32") (list "dlrm_bias_relu_inplace_f32") nil)
+                 (if skinny (list (cat "dlrm_skinny_out_" dt "_f32")) nil)))))
+         (r (xa-try (lambda () -> (list str) (infer-live (f/dlrm-fused-kernels c))))) (live (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (verdict label (equal live rows)
+      (lambda () -> bool (infer-plan-p (f/dlrm-fused-plan-compile! c (loaded live up) (refs 6)) ops regs istr))
+      (lambda () -> bool (and (infer-plan-p (infer-public c rows up) ops regs istr) (infer-plan-p (infer-public c rows down) ops2 regs istr))))))
+
+;; How one entry point treats a refused configuration: nothing when it reports exactly the expected
+;; admission error, open when it accepts the configuration, and trap for any other error.
+(def- refusal ((want str) (run (fn () bool !try))) -> str !try
+  (let ((r (xa-try run)))
+    (cond ((eq (at r 0) 'ok) "open") ((s/starts-with (str (at r 1)) want) "") (t "trap"))))
+
+;; Verdict for a refused configuration at the registry, the planner and the public compiler. Kernels and
+;; inputs are complete, so only the admission check can reject it.
+(def- refused ((label str) (reg str) (plan str) (public str)) -> str
+  (cat (if (equal reg "") "" (cat " " label "/registry"))
+    (cond ((equal plan "open") (cat " " label "/plan")) ((equal plan "trap") (cat " " label "/trap"))
+          ((equal public "") "") (t (cat " " label "/compile")))))
+
+;; Refused training configuration. Neither callback of the public compiler can run.
+(def- bad-train ((label str) (dt sym) (b i64) (din i64) (nt i64) (d i64) (bot (list i64)) (top (list i64)) (lk sym)) -> str !try
+  (let ((c (t/make-dlrmtraincfg dt b din nt d bot top lk)))
+    (refused label
+      (refusal "dlrm-fused-train-kernels-for: invalid DlrmTrainCfg" (lambda () -> bool (pairp (t/dlrm-fused-train-kernels-for "sm_80" c))))
+      (refusal "dlrm-fused-train-plan-build: invalid DlrmTrainCfg"
+        (lambda () -> bool (t/dlrmtrainplan-p (t/dlrm-fused-train-plan-build c (ids nil) (refs 6)))))
+      (refusal "dlrm-fused-train-plan-compile!: invalid DlrmTrainCfg"
+        (lambda () -> bool
+          (let ((r (t/dlrm-fused-train-plan-compile! (lambda ((_n str) (_p str) (_k i64)) -> (pair sym any) (error "kernel loaded"))
+                     (lambda ((_n i64) (_r (list i64)) (_l (list str))) -> (pair sym any) (error "plan created")) c (refs 6) 17)))
+            (if (eq (car r) 'ok) t (error (str (cdr r))))))))))
+
+;; Refused inference configuration. The public compiler is the planner itself.
+(def- bad-infer ((label str) (prec sym) (b i64) (din i64) (nt i64) (d i64) (bot (list i64)) (top (list i64)) (pool sym)) -> str !try
+  (let ((c (f/make-dlrmfusedcfg prec b din bot nt d top pool t nil)))
+    (refused label
+      (refusal "dlrm-fused-kernels: invalid DlrmFusedCfg" (lambda () -> bool (pairp (f/dlrm-fused-kernels c))))
+      (refusal "dlrm-fused-plan-compile!: invalid DlrmFusedCfg"
+        (lambda () -> bool (f/dlrmplan-p (f/dlrm-fused-plan-compile! c (ids nil) (refs 6)))))
+      "")))
+
+;; Shorthand for one hidden layer.
+(def- l ((n i64) (fw str) (cx i64) (sp i64)) -> Row (make-row n fw cx sp))
+
+;; Boundary fixtures: 32 training plans, 9 inference plans, 20 refused training configurations and 20
+;; refused inference configurations.
+(def- results () -> (list str) !try (append (train-results) (append (infer-results) (append (refusal-results) (padding-results)))))
+
+;; Launch geometry of the training plans.
+(def- train-results () -> (list str) !try
+  (list (train "unit" "sm_80" 'f32 1 1 1 1 1 2 2 (list (l 1 "s 1 1" 1 1)) nil 'bce 1 (list 0 0 0 0 0))
+        (train "unit-bf16" "sm_80" 'bf16 1 1 8 1 1 2 8 (list (l 1 "lt" 1 1)) (list (l 1 "lt" 1 1)) 'bce 1 (list 1 1 1 1 1))
+        (train "exact-stride" "sm_80" 'f16 63 16 16 1 7 8 8 (list (l 7 "lt" 1 1)) (list (l 9 "lt" 1 1)) 'mse 8 (list 0 0 0 0 0))
+        (train "criteo" "sm_80" 'f32 4096 13 13 26 128 479 480 (list (l 512 "s 128 8" 2 64) (l 256 "b 1 1024" 1 64)
+          (l 128 "b 1 512" 1 64)) (list (l 1024 "b 1 4096" 4 32) (l 1024 "b 1 4096" 4 32) (l 512 "b 1 2048" 2 64)
+          (l 256 "b 1 1024" 1 64)) 'bce 512 (list 0 0 1920 1916 0))
+        (train "criteo-bf16" "sm_80" 'bf16 2048 13 16 26 128 479 480 (list (l 512 "lt" 2 32) (l 256 "lt" 1 32) (l 128 "lt" 1 32))
+          (list (l 1024 "lt" 4 32) (l 1024 "lt" 4 32) (l 512 "lt" 2 32) (l 256 "lt" 1 32)) 'bce 256 (list 128 32 1920 1916 26))
+        (train "criteo-f16" "sm_90" 'f16 2049 13 16 27 64 442 448 (list (l 256 "lt" 1 33) (l 64 "lt" 1 33)) (list (l 511 "lt" 2 33)
+          (l 257 "lt" 2 33)) 'mse 257 (list 129 16 895 883 13))
+        (train "small-k" "sm_80" 'f32 65 32 32 3 24 30 32 (list (l 33 "s 3 1" 1 2) (l 24 "b 1 65" 1 2)) (list
+          (l 65 "s 3 2" 1 2)) 'bce 9 (list 0 0 9 8 0))
+        (train "wide-k" "sm_80" 'f32 65 33 33 3 25 31 32 (list (l 64 "b 1 65" 1 2) (l 25 "b 1 65" 1 2)) (list (l 63 "s 3 1" 1 2)
+          (l 129 "b 1 65" 1 2)) 'bce 9 (list 0 0 8 8 0))
+        (train "rows-64" "sm_80" 'f32 64 40 40 4 128 138 140 (list (l 256 "b 1 16" 1 1) (l 128 "b 1 8" 1 1)) (list
+          (l 512 "b 1 32" 2 1)) 'bce 8 (list 0 0 280 276 0))
+        (train "rows-129" "sm_80" 'f32 129 40 40 4 128 138 140 (list (l 256 "b 1 33" 1 3) (l 128 "b 1 17" 1 3)) (list
+          (l 512 "b 1 65" 2 3)) 'bce 17 (list 0 0 280 276 0))
+        (train "rows-4032" "sm_80" 'f32 4032 40 40 2 16 19 20 (list (l 512 "b 1 2016" 2 63) (l 16 "b 1 4032" 1 63)) (list
+          (l 513 "s 126 9" 3 43)) 'bce 504 (list 0 0 41 39 0))
+        (train "rows-4097" "sm_80" 'f32 4097 40 40 2 16 19 20 (list (l 256 "b 1 1025" 1 64) (l 16 "b 1 4097" 1 64)) (list
+          (l 512 "s 129 8" 2 64) (l 128 "b 1 513" 1 64)) 'bce 513 (list 0 0 40 38 0))
+        (train "split-cap" "sm_80" 'bf16 8193 48 48 2 16 19 24 (list (l 513 "lt" 3 43) (l 16 "lt" 1 64)) (list (l 256 "lt" 1 64)
+          (l 768 "lt" 3 43)) 'bce 1025 (list 0 0 24 19 0))
+        (train "odd-groups" "sm_80" 'bf16 8192 48 48 5 40 55 56 (list (l 1281 "lt" 6 22) (l 40 "lt" 1 64)) (list
+          (l 3841 "lt" 16 8)) 'bce 1024 (list 0 0 841 826 0))
+        (train "one-split" "sm_80" 'bf16 300 48 48 2 16 19 24 (list (l 32512 "lt" 127 2) (l 16 "lt" 1 5)) (list
+          (l 32513 "lt" 128 1)) 'bce 38 (list 0 0 3049 2414 0))
+        (train "group-32" "sm_80" 'f32 2048 36 36 5 17 32 32 (list (l 8192 "b 8 2048" 32 4) (l 17 "b 1 2048" 1 32)) (list
+          (l 4096 "s 64 64" 16 8)) 'bce 256 (list 0 0 0 0 0))
+        (train "tall" "sm_80" 'f32 600000 36 36 2 8 11 12 (list (l 128 "b 1 65535" 1 64) (l 8 "b 1 65535" 1 64)) (list
+          (l 256 "s 18750 4" 1 64)) 'bce 75000 (list 0 0 12 11 0))
+        (train "taller" "sm_80" 'f32 65537 65535 65535 1 1 2 2 (list (l 1 "b 1 65535" 1 64)) nil 'bce 8193 (list 0 0 0 0 0))
+        (train "tall-limit" "sm_80" 'f32 524287 8191 8191 1 1 2 2 (list (l 1 "b 1 65535" 1 64)) nil 'bce 65536 (list 0 0 0 0 0))
+        (train "smallk-edge" "sm_80" 'f32 1 32 32 1 2 3 4 (list (l 4194240 "s 1 65535" 16384 1) (l 2 "b 1 1" 1 1)) (list
+          (l 3 "s 1 1" 1 1)) 'bce 1 (list 0 0 1 1 0))
+        (train "smallk-over" "sm_80" 'f32 2 32 32 1 2 3 4 (list (l 4194241 "b 16384 2" 16384 1) (l 2 "b 1 2" 1 1)) (list
+          (l 3 "s 1 1" 1 1)) 'bce 1 (list 0 0 1 1 0))
+        (train "copy-cap" "sm_80" 'bf16 9 13 16 1 4 5 8 (list (l 1100000 "lt" 4297 1) (l 4 "lt" 1 1)) (list
+          (l 1200001 "lt" 4688 1)) 'bce 2 (list 1 65535 37501 23438 55860))
+        (train "tables-max" "sm_80" 'f32 1 4 4 4096 4 8390660 8390660 (list (l 4 "s 1 1" 1 1)) nil 'bce 1 (list 0 0 0 0 0))
+        (train "dim-max" "sm_80" 'bf16 3 24 24 2 4096 4099 4104 (list (l 4096 "lt" 16 1)) (list
+          (l 8 "lt" 1 1)) 'bce 1 (list 0 0 129 129 0))))
+
+;; Inference plans.
+(def- infer-results () -> (list str) !try
+  (list (infer "serve" 'f32 "f32" 4096 13 26 128 480 (list (l 512 "g 1 1 2048" 0 0) (l 256 "g 1 1 1024" 0 0)
+          (l 128 "g 1 1 512" 0 0)) (list (l 1024 "g 1 1 4096" 0 0) (l 1024 "n 1 1 4096" 0 0) (l 512 "g 1 1 2048" 0 0)
+          (l 256 "g 1 1 1024" 0 0) (l 1 "o 512" 0 0)) nil t nil)
+        (infer "serve-exact" 'f32 "f32" 4097 13 26 128 479 (list (l 512 "g 1 1 2049" 0 0) (l 128 "g 1 1 513" 0 0)) (list
+          (l 1024 "n 1 1 4097" 0 0) (l 1 "o 513" 0 0)) t nil nil)
+        (infer "serve-pack" 'f32 "f32" 2048 17 26 164 520 (list (l 256 "g 1 1 512" 0 0) (l 164 "g 1 1 2048" 0 0)) (list
+          (l 1024 "g 0 1 2048" 0 0) (l 1024 "n 0 1 2048" 0 0) (l 1 "o 256" 0 0)) nil t t)
+        (infer "serve-bf16" 'bf16 "bf16" 2048 13 26 128 480 (list (l 512 "lt 1" 0 0) (l 256 "lt 1" 0 0) (l 128 "lt 1" 0 0)) (list
+          (l 1024 "lt 0" 0 0) (l 512 "lt 1" 0 0) (l 1 "o 256" 0 0)) nil t t)
+        (infer "serve-f16" 'f16 "f16" 65 16 3 10 16 (list (l 20 "lt 1" 0 0) (l 10 "lt 1" 0 0)) (list (l 128 "lt 1" 0 0)
+          (l 4 "lt 1" 0 0)) t nil nil)
+        (infer "serve-pure" 'bf16-pure "bf16" 7 16 1 7 8 (list (l 7 "lt 1" 0 0)) (list (l 1 "o 1" 0 0)) nil t nil)
+        (infer "serve-heads" 'f32 "f32" 9 16 1 8 16 (list (l 2049 "g 1 9 9" 0 0) (l 8 "g 1 1 9" 0 0)) (list (l 384 "g 1 1 9" 0 0)
+          (l 3 "lt 1" 0 0)) nil t nil)
+        (infer "serve-tables" 'f32 "f32" 1 1 4096 1 8390657 (list (l 1 "g 1 1 1" 0 0)) (list (l 1 "o 1" 0 0)) nil nil nil)
+        (infer "serve-dim" 'f32 "f32" 1 1 1 4096 4104 (list (l 4096 "g 1 4 1" 0 0)) (list (l 1 "o 1" 0 0)) nil t nil)))
+
+;; Configurations that break one admission rule each, just outside its limit where it has one.
+(def- refusal-results () -> (list str) !try
+  (let ((one (list 1)) (two (list 1 1)) (m 65536))
+    (list (bad-train "no-rows" 'f32 0 4 2 4 (list 4) (list 4 1) 'bce)
+          (bad-train "input-over" 'f32 m m 1 1 one two 'bce)
+          (bad-train "sparse-over" 'f32 600000 4 2 4096 (list 4096) two 'bce)
+          (bad-train "dense-row-over" 'f32 1000000 4 100 1 one two 'bce)
+          (bad-train "bottom-rows" 'f32 m 1 1 1 (list m 1) two 'bce)
+          (bad-train "top-rows" 'f32 m 1 1 1 one (list m 1) 'bce)
+          (bad-train "bottom-weights" 'f32 1 m 1 1 (list m 1) two 'bce)
+          (bad-train "top-weights" 'f32 1 1 1 1 one (list m m 1) 'bce)
+          (bad-train "inter-weights" 'f32 1 1 362 1 one (list m 1) 'bce)
+          (bad-train "input-wide" 'f32 1 2147483648 1 1 one two 'bce)
+          (bad-train "no-input" 'f32 1 0 1 1 one two 'bce)
+          (bad-train "bottom-end" 'f32 1 1 1 1 (list 2) two 'bce)
+          (bad-train "top-end" 'f32 1 1 1 1 one (list 1 2) 'bce)
+          (bad-train "no-bottom" 'f32 1 1 1 1 nil two 'bce)
+          (bad-train "no-top" 'f32 1 1 1 1 one nil 'bce)
+          (bad-train "type" 'f64 1 1 1 1 one two 'bce)
+          (bad-train "loss" 'f32 1 1 1 1 one two 'mae)
+          (bad-train "zero-width" 'f32 1 1 1 1 (list 0 1) two 'bce)
+          (bad-train "later-rows" 'f32 m 1 1 1 (list 1 m 1) two 'bce)
+          (bad-train "width-over" 'f32 1 1 1 1 (list 2147483648 1) two 'bce)
+          (bad-infer "no-tables" 'f32 4 4 0 4 (list 4) (list 4) 'sum)
+          (bad-infer "tables-over" 'f32 1 1 4097 1 one one 'sum)
+          (bad-infer "dim-over" 'f32 1 1 1 4097 (list 4097) one 'sum)
+          (bad-infer "serve-input-over" 'f32 m m 1 1 one one 'sum)
+          (bad-infer "serve-bottom-rows" 'f32 m 1 1 1 (list m 1) one 'sum)
+          (bad-infer "serve-top-rows" 'f32 m 1 1 1 one (list m 1) 'sum)
+          (bad-infer "serve-bottom-weights" 'f32 1 m 1 1 (list m 1) one 'sum)
+          (bad-infer "serve-top-weights" 'f32 1 1 1 1 one (list m m 1) 'sum)
+          (bad-infer "serve-inter-weights" 'f32 1 1 1 1 one (list 536870912 1) 'sum)
+          (bad-infer "serve-stride-over" 'f32 1000000000 1 1 1 one one 'sum)
+          (bad-infer "serve-no-input" 'f32 1 0 1 1 one one 'sum)
+          (bad-infer "serve-bottom-end" 'f32 1 1 1 1 (list 2) one 'sum)
+          (bad-infer "serve-no-bottom" 'f32 1 1 1 1 nil one 'sum)
+          (bad-infer "serve-no-top" 'f32 1 1 1 1 one nil 'sum)
+          (bad-infer "serve-type" 'f64 1 1 1 1 one one 'sum)
+          (bad-infer "serve-pool" 'f32 1 1 1 1 one one 'max)
+          (bad-infer "serve-zero-width" 'f32 1 1 1 1 (list 0 1) one 'sum)
+          (bad-infer "serve-later-rows" 'f32 m 1 1 1 (list 1 m 1) one 'sum)
+          (bad-infer "serve-width-over" 'f32 1 1 1 1 (list 2147483648 1) one 'sum)
+          (bad-infer "serve-head-over" 'f32 1 1 1 1 one (list 1 2147483648) 'sum))))
+
+;; Accepted configurations at the edges of the padding rules. The first five fit u32 only without some
+;; padding: rows by padded input and by padded interaction, rows by padded input alone, first dense width
+;; by padded input, rows by padded interaction alone, and first top width by padded interaction. The last
+;; three straddle the 64-column cutoff. 63 columns pad to 64, 64 are aligned, and 65 stay unpadded.
+(def- padding-results () -> (list str) !try
+  (list (train "rows-unpadded" "sm_80" 'bf16 536870912 1 1 1 1 2 2 (list (l 1 "lt" 1 64)) (list (l 1 "lt" 1 64)) 'bce 67108864 (list 0 0 0 0 0))
+        (train "input-unpadded" "sm_80" 'bf16 67108864 57 57 1 1 2 8 (list (l 1 "lt" 1 64)) (list (l 1 "lt" 1 64)) 'bce 8388608 (list 0 0 1 1 0))
+        (train "dense-unpadded" "sm_80" 'bf16 1 1 1 1 1 2 8 (list (l 536870912 "lt" 2097152 1) (l 1 "lt" 1 1)) (list (l 1 "lt" 1 1)) 'bce 1
+          (list 0 0 1 1 0))
+        (train "inter-unpadded" "sm_80" 'bf16 268435456 1 8 1 8 9 9 (list (l 8 "lt" 1 64)) (list (l 1 "lt" 1 64)) 'bce 33554432
+          (list 65535 1 0 0 1))
+        (train "top-unpadded" "sm_80" 'bf16 1 1 8 1 1 2 2 (list (l 1 "lt" 1 1)) (list (l 536870912 "lt" 2097152 1)) 'bce 1 (list 1 1 0 0 1))
+        (train "input-63" "sm_80" 'bf16 5 63 64 1 1 2 8 (list (l 9 "lt" 1 1) (l 1 "lt" 1 1)) (list (l 1 "lt" 1 1)) 'bce 1 (list 2 3 1 1 3))
+        (train "input-64" "sm_80" 'bf16 5 64 64 1 1 2 8 (list (l 9 "lt" 1 1) (l 1 "lt" 1 1)) (list (l 1 "lt" 1 1)) 'bce 1 (list 0 0 1 1 0))
+        (train "input-65" "sm_80" 'bf16 5 65 65 1 1 2 8 (list (l 9 "lt" 1 1) (l 1 "lt" 1 1)) (list (l 1 "lt" 1 1)) 'bce 1 (list 0 0 1 1 0))))
+
+;; List every failed fixture so the fault gate can require the exact set.
+(def xa-cli-main () -> i64 (!io !try)
+  (let ((bad (string-join (results) "")))
+    (if (equal bad "") (progn (print "[PASS] DLRM launch: 41 plans, 40 refusals") 0) (progn (print (cat "[MISMATCH]" bad)) 1))))
