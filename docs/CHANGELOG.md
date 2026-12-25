@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed [AudioWorklet](audio-dsp.md) hot swaps allocating boxed timestamps when the sample counter crosses 2^31 or wraps.
 - Removed a garbage-collection source from the [audio_rt AudioWorklet](audio-dsp.md) hot swap: replayed events no longer
   allocate a boxed number per record when V8 leaves the event writer out of line, as Node 22 does. The audio_rt suites
   now also pass with real Chrome, a clang that defaults to PIE, and valgrind on slow hosts.
