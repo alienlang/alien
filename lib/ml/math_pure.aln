@@ -1255,15 +1255,15 @@
            (gelu-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i (gelu-f32-fast x0)) (fx+ i 1) (gelu-f32-fast x1)))
            (gelu-f32v-cold src i n dst))))
       ((fx< i n) (gelu-f32v-cold src i n dst)) (t dst)))
-  ;; Generates call-free PWF-clean inline Cody-Waite trig loop + cold tail-exit over flat f32-vec/f64-vec (0 ULP).
+  ;; Generates call-free PWF-clean inline Cody-Waite trig loop over |x| in [2^-26, 2^20) (0 ULP, 0 small-angle misses).
   (defmacro def-trig-v-loop (nm cold vt ref set)
     `(progn
        (def- ,cold ((src ,vt) (shift i64) (i i64) (n i64) (dst ,(if (eq vt 'f32-vec) '!f32-vec '!f64-vec))) -> ,vt
          (,nm src shift (fx+ i 1) n (,set dst i (trig-k (,ref src i) shift))))
        (def- ,nm ((src ,vt) (shift i64) (i i64) (n i64) (dst ,(if (eq vt 'f32-vec) '!f32-vec '!f64-vec))) -> ,vt
          (if (fx>= i n) dst
-           (let* ((x (,ref src i)) (z (f64* x x)))
-             (if (and (not (f64< z 0.0625)) (f64< z 1099511627776.0))
+           (let* ((x (,ref src i)) (h (u64-and (u64-shr (f64->bits x) 32) 2147483647)))
+             (if (u64< (u64- h 1045430272) 48234496)
                (let* ((tab (trig-tab)) (ks (f64+ (f64* 0.6366197723675814 x) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0))
                       (t0 (f64- x (f64* (trig-c tab 15) kd))) (w (f64* (trig-c tab 16) kd)) (y (f64- t0 w)) (tt (f64* (trig-c tab 17) kd)))
                  (if (f64> (f64* (f64- y tt) (f64+ tt y)) 0.0)
@@ -1276,6 +1276,7 @@
   ;; Call-free PWF-clean transcendental loops over flat f64-vec src[i..n) into dst (cold tail-exit, 0 ULP).
   (def- tanh-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (tanh-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (tanh-k (f64-vec-ref src i))))))
+
   (def- sigmoid-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (cond
       ((fx<= (fx+ i 2) n)
@@ -1286,6 +1287,8 @@
            (sig-f64v-cold src i n dst))))
       ((fx< i n) (sig-f64v-cold src i n dst))
       (t dst)))
+
+  ;; Evaluates exact GELU over flat f64-vec src[i..n) into dst (0 alloc, 0 ULP).
   (def- gelu-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (gelu-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (gelu-exact-k (f64-vec-ref src i))))))
 
@@ -1336,19 +1339,14 @@
   ;; gelu-tanh(x) = 0.5 x (1 + tanh(inner)) = x sigmoid(2 inner); x from 21, -0.0 at or below -21.6.
   (def- gelu-tanh-k ((x f64)) -> f64
     (cond
-      ((not (f64= (f64- x x) 0.0))
-       (cond
-         ((f64> x 0.0) x)
-         ((f64= x x) 0.0)
-         (t (f64+ x x))))
+      ((not (f64= (f64- x x) 0.0)) (cond ((f64> x 0.0) x) ((f64= x x) 0.0) (t (f64+ x x))))
       ((f64= x 0.0) x)
       ((and (f64< x 21.0) (f64> x -21.6)) (gelu-tanh-dd x))
       ((f64> x 0.0) x)
       (t (f64* x 0.0))))
 
   ;; Computes Hendrycks-Gimpel tanh GELU 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) to <= 1.5 ULP.
-  (def gelu-tanh ((x f64)) -> f64
-    (let ((y (gelu-tanh-k x))) y))
+  (def gelu-tanh ((x f64)) -> f64 (let ((y (gelu-tanh-k x))) y))
 
   ;; Error function erf(x) and the scaled complementary function erfcx(t) = e^(t^2) erfc(t)
 
@@ -1472,18 +1470,13 @@
   ;; gelu-exact(x) = 0.5 x (1 + erf(x / sqrt(2))) with erfc for the negative tail; +inf at +inf, +0.0 at -inf.
   (def- gelu-exact-k ((x f64)) -> f64
     (cond
-      ((not (f64= (f64- x x) 0.0))
-       (cond
-         ((f64> x 0.0) x)
-         ((f64= x x) 0.0)
-         (t (f64+ x x))))
+      ((not (f64= (f64- x x) 0.0)) (cond ((f64> x 0.0) x) ((f64= x x) 0.0) (t (f64+ x x))))
       ((f64= x 0.0) x)
       ((f64< x -0.7071067811865476) (gelu-neg x))
       (t (f64* (f64* 0.5 x) (f64+ 1.0 (erf-up (f64* x 0.7071067811865476)))))))
 
   ;; Computes exact GELU activation 0.5 * x * (1 + erf(x / sqrt(2))) to <= 7 ULP, avoiding negative-tail cancellation.
-  (def gelu-exact ((x f64)) -> f64
-    (let ((y (gelu-exact-k x))) y))
+  (def gelu-exact ((x f64)) -> f64 (let ((y (gelu-exact-k x))) y))
 
   ;; Activation selector (closed singleton union, exhaustive dispatch)
 
@@ -1491,32 +1484,19 @@
   (type Activation (or 'identity 'relu 'sigmoid 'tanh 'silu 'gelu 'gelu-tanh))
 
   ;; Computes ReLU max(x, 0), propagating (quieted) NaN like PyTorch and returning +0.0 for non-positive x.
-  (def- relu ((x f64)) -> f64
-    (cond
-      ((not (f64= x x)) (f64+ x x))
-      ((f64> x 0.0) x)
-      (t 0.0)))
+  (def- relu ((x f64)) -> f64 (cond ((not (f64= x x)) (f64+ x x)) ((f64> x 0.0) x) (t 0.0)))
 
   ;; Applies the selected activation kernel to one value (unboxed); gelu is the exact erf form. Every arm quiets a signaling NaN (identity through x * 1), matching the arithmetic copy of activation-apply-n.
   (def- act-k ((act Activation) (x f64)) -> f64
-    (case act
-      ((identity) (f64* x 1.0))
-      ((relu) (relu x))
-      ((sigmoid) (sigmoid-k x))
-      ((tanh) (tanh-k x))
-      ((silu) (silu-k x))
-      ((gelu) (gelu-exact-k x))
-      ((gelu-tanh) (gelu-tanh-k x))))
+    (case act ((identity) (f64* x 1.0)) ((relu) (relu x)) ((sigmoid) (sigmoid-k x))
+      ((tanh) (tanh-k x)) ((silu) (silu-k x)) ((gelu) (gelu-exact-k x)) ((gelu-tanh) (gelu-tanh-k x))))
 
   ;; Applies the selected activation to one value; gelu is the exact erf form.
-  (def activation-apply ((act Activation) (x f64)) -> f64
-    (let ((y (act-k act x))) y))
+  (def activation-apply ((act Activation) (x f64)) -> f64 (let ((y (act-k act x))) y))
 
   ;; Overwrites lanes i..n-1 of a fresh unique copy in place (FBIP), keeping its length N.
   (def- (activate-loop N) ((act Activation) (v (!f64-vec N)) (i i64) (n i64)) -> (!f64-vec N)
-    (if (fx>= i n)
-      v
-      (activate-loop act (f64-vec-set v i (act-k act (f64-vec-ref v i))) (fx+ i 1) n)))
+    (if (fx>= i n) v (activate-loop act (f64-vec-set v i (act-k act (f64-vec-ref v i))) (fx+ i 1) n)))
 
   ;; Maps the selected activation over every lane into a new vector of the input's length N.
   (def (activation-apply-n N) ((act Activation) (xs (f64-vec N))) -> (f64-vec N)

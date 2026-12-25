@@ -1355,37 +1355,42 @@
   (defmacro f64-max-nan (mx v)
     `(let ((mx# ,mx) (v# ,v)) (if (f64> v# mx#) v# (if (f64= v# v#) mx# (if (f64= mx# mx#) v# mx#)))))
 
-  ;; Canonical Family-5 SIMD max & sum finiteness check over flat f32-vec (16-wide AVX-512 / 8-wide AVX2, 0 ULP).
+  ;; Canonical Family-5 SIMD max & 8-wide AVX2 early-exit NaN scan over flat f32-vec (0 ULP).
   (def- sm-max-simd-f32v ((xv &f32-vec) (i i64) (end i64) (mx f64)) -> f64
     (if (fx>= i end) mx (let ((v (f32-vec-ref xv i))) (sm-max-simd-f32v xv (fx+ i 1) end (if (f64> v mx) v mx)))))
-  (def- sm-sum-simd-f32v ((xv &f32-vec) (i i64) (end i64) (s f64)) -> f64
-    (if (fx>= i end) s (sm-sum-simd-f32v xv (fx+ i 1) end (f64+ s (f32-vec-ref xv i)))))
+  (def- sm-has-nan-f32v ((xv &f32-vec) (i i64) (end i64)) -> bool
+    (if (fx>= i end) nil (let ((v (f32-vec-ref xv i))) (if (not (f64= v v)) t (sm-has-nan-f32v xv (fx+ i 1) end)))))
   (def- sm-row-max-nan ((xv &f32-vec) (base i64) (j i64) (d i64) (mx f64)) -> f64
     (if (fx>= j d) mx (sm-row-max-nan xv base (fx+ j 1) d (f64-max-nan mx (f32-vec-ref xv (fx+ base j))))))
 
   ;; 16-wide AVX-512 / 8-wide AVX2 NaN-propagating maximum over flat f32-vec xv[base+j..base+d) (0-ULP exact).
   (def- sm-row-max-f32v ((xv &f32-vec) (base i64) (j i64) (d i64) (mx f64)) -> f64
-    (let* ((s (fx+ base j)) (e (fx+ base d)) (m (sm-max-simd-f32v xv s e mx)) (ss (sm-sum-simd-f32v xv s e 0.0)))
-      (if (and (f64= (f64- mx mx) 0.0) (f64= (f64- ss ss) 0.0)) m (sm-row-max-nan xv base j d mx))))
+    (let ((s (fx+ base j)) (e (fx+ base d)))
+      (if (and (f64= mx mx) (not (sm-has-nan-f32v xv s e)))
+        (sm-max-simd-f32v xv s e mx)
+        (sm-row-max-nan xv base j d mx))))
 
-  ;; Evaluates fused f32 last-axis softmax across rows r..m-1 directly into !f32-vec dst (hoisted finiteness, 0 ULP).
-  (def- sm-rows-f32v ((xv f32-vec) (r i64) (m i64) (d i64) (all-fin bool) (dst !f32-vec)) -> f32-vec
+  ;; Evaluates fused f32 last-axis softmax across rows r..m-1 directly into !f32-vec dst (hoisted NaN scan, 0 ULP).
+  (def- sm-rows-f32v ((xv f32-vec) (r i64) (m i64) (d i64) (no-nan bool) (dst !f32-vec)) -> f32-vec
     (if (fx>= r m) dst
       (let* ((base (fx* r d)) (v0 (f32-vec-ref xv base))
-             (mx (if all-fin (sm-max-simd-f32v xv (fx+ base 1) (fx+ base d) v0) (sm-row-max-nan xv base 1 d v0))))
-        (sm-rows-f32v xv (fx+ r 1) m d all-fin (mp/softmax-row-f32v xv base mx d dst)))))
+             (mx (if no-nan (sm-max-simd-f32v xv (fx+ base 1) (fx+ base d) v0) (sm-row-max-nan xv base 1 d v0))))
+        (sm-rows-f32v xv (fx+ r 1) m d no-nan (mp/softmax-row-f32v xv base mx d dst)))))
 
-  ;; Computes 4 Q.K dot products for p in [q-off..end) returning unboxed (values s0 s1 s2 s3) (8 GPRs -> 0 fallbacks, 4-wide AVX2 lv3).
+  ;; Computes 4 Q.K dot products for p in [q-off..end) and writes scaled f32 scores directly into sc[j..j+3] (0 boxing, 0 PWF fallbacks).
   (def- sdpa-dot4-f32v ((qv f32-vec) (kv f32-vec) (p i64) (end i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64)
-                        (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> (values f64 f64 f64 f64)
+                        (s0 f64) (s1 f64) (s2 f64) (s3 f64) (scale32 f64) (j i64) (sc !f32-vec)) -> !f32-vec
     (if (fx>= p end)
-      (values s0 s1 s2 s3)
+      (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set sc j (f64* (f32-round s0) scale32))
+                                             (fx+ j 1) (f64* (f32-round s1) scale32))
+                                (fx+ j 2) (f64* (f32-round s2) scale32))
+                   (fx+ j 3) (f64* (f32-round s3) scale32))
       (let ((q0 (f32-vec-ref qv p)))
         (sdpa-dot4-f32v qv kv (fx+ p 1) end d0 d1 d2 d3
                         (f64+ s0 (f64* q0 (f32-vec-ref kv (fx+ p d0))))
                         (f64+ s1 (f64* q0 (f32-vec-ref kv (fx+ p d1))))
                         (f64+ s2 (f64* q0 (f32-vec-ref kv (fx+ p d2))))
-                        (f64+ s3 (f64* q0 (f32-vec-ref kv (fx+ p d3))))))))
+                        (f64+ s3 (f64* q0 (f32-vec-ref kv (fx+ p d3)))) scale32 j sc))))
 
   ;; Computes 2 Q.K dot products for p in [q-off..end) and writes scaled f32 scores directly into sc[j..j+1] (lv3 AVX2).
   (def- sdpa-dot2-f32v ((qv f32-vec) (kv f32-vec) (p i64) (end i64) (d0 i64) (d1 i64)
@@ -1409,13 +1414,8 @@
     (cond
       ((fx<= (fx+ j 4) lim)
        (let* ((d0 (fx- (fx+ k-base (fx* j d)) q-off)) (d1 (fx+ d0 d)) (d2 (fx+ d1 d)))
-         (bind ((s0 f64) (s1 f64) (s2 f64) (s3 f64)) (sdpa-dot4-f32v qv kv q-off (fx+ q-off d) d0 d1 d2 (fx+ d2 d) 0.0 0.0 0.0 0.0)
-           (sdpa-scores-row qv kv q-off k-base (fx+ j 4) lim d scale32
-             (f32-vec-set
-               (f32-vec-set
-                 (f32-vec-set (f32-vec-set sc j (f64* (f32-round s0) scale32)) (fx+ j 1) (f64* (f32-round s1) scale32))
-                 (fx+ j 2) (f64* (f32-round s2) scale32))
-               (fx+ j 3) (f64* (f32-round s3) scale32))))))
+         (sdpa-scores-row qv kv q-off k-base (fx+ j 4) lim d scale32
+           (sdpa-dot4-f32v qv kv q-off (fx+ q-off d) d0 d1 d2 (fx+ d2 d) 0.0 0.0 0.0 0.0 scale32 j sc))))
       ((fx<= (fx+ j 2) lim)
        (let ((d0 (fx- (fx+ k-base (fx* j d)) q-off)))
          (sdpa-scores-row qv kv q-off k-base (fx+ j 2) lim d scale32
@@ -1855,8 +1855,8 @@
       (cond
         ((or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0))
         ((eq verb 'softmax-fwd)
-         (let* ((xv (pure-buf->f32-vec (car pvs))) (ts (f32-vec-sum xv)))
-           (sm-rows-f32v xv 0 m d (f64= (f64- ts ts) 0.0) (f32-vec-make (fx* m d) 0.0))))
+         (let ((xv (pure-buf->f32-vec (car pvs))))
+           (sm-rows-f32v xv 0 m d (not (sm-has-nan-f32v xv 0 (f32-vec-len xv))) (f32-vec-make (fx* m d) 0.0))))
         ((eq verb 'rmsnorm-fwd)
          (norm-fwd-go (car pvs) (cadr pvs) nil 0 m d (car (cddr args)) t nil ""))
         (t (error "ml-eval-pure: unsupported pure-fused op")))))
