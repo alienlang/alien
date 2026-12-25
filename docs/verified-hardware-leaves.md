@@ -45,7 +45,9 @@ Full domain-specific formal proofs, MIR CT-taint checks, and extraction freshnes
 
 Every hardware-accelerated leaf in Alien follows four engineering rules backed by one shared Lean 4.36.0 contract:
 
-1. **Pure Portable Reference Body (`refBody`):** Written in pure `.aln` (or freestanding portable C11 for isolated C-ABI FFI kernels like `ampk_tier_scalar.c`). Defines the canonical semantics on every target (x86-64, AArch64, Wasm32, bare-metal) and executes automatically whenever hardware instructions are unavailable or disabled.
+1. **Pure Portable Reference Body (`refBody`):** Written in pure `.aln` or freestanding Typed Alien-S.
+   Defines the canonical semantics on every target (x86-64, AArch64, Wasm32, bare-metal) and executes
+   automatically whenever hardware instructions are unavailable or disabled.
 2. **Accelerated Hardware Leaf (`fastBody`):** Hand-tuned x86-64 (AES-NI, VAES, VPCLMULQDQ, SHA-NI, AVX2, BMI2/ADX, AVX-512), AArch64 (NEON, AES/PMULL, SHA2, DotProd, I8MM), Wasm SIMD128, or GPU/Metal kernel.
 3. **Fail-Closed Capability Probe + Opt-Out Switch:** Runtime feature probing (CPUID, Linux `AT_HWCAP`, or explicit tier selector) paired with a deterministic opt-out switch (`ALIEN_NO_HW_AEAD`, `ALIEN_NO_SHA_NI`, `ALIEN_NO_HW_SHA`, `ALIEN_NO_HW_ECC`, `ALIEN_NO_HW_PQC`, `ALIEN_NO_HW_MEDIA`, `ALIEN_NO_AVX2`, `ALIEN_ML_QGEMM_IMPL`, `ampk_find_tier`, `adsp_x64_has_usable_avx2_fma`) that forces fallback onto the lower/portable tier.
 4. **Live Multi-Tier A/B Parity Harness
@@ -181,7 +183,8 @@ It provides reusable conditional refinement and dispatch laws that future and re
 
 - **`ml-mobile-cpu-tiers`** (bit-exact 0-ULP):
   - **Ref:** [`lib/ml_mobile/ref_numerics.aln`](../lib/ml_mobile/ref_numerics.aln), [`lib/ml_mobile/ref_layout.aln`](../lib/ml_mobile/ref_layout.aln), [`lib/ml_mobile/ref_speech.aln`](../lib/ml_mobile/ref_speech.aln)
-  - **Fast:** [`ext/ml_mobile/ampk_tiers.c`](../ext/ml_mobile/ampk_tiers.c), `ampk_tier_{scalar,neon,dotprod,i8mm,wasm}.c`
+  - **Fast:** [`ext/ml_mobile/ampk_tiers.c`](../ext/ml_mobile/ampk_tiers.c),
+    [`ampk_scalar_s.aln`](../ext/ml_mobile/ampk_scalar_s.aln), `ampk_tier_{scalar,neon,dotprod,i8mm,wasm}.c`
   - **Probe / Switch:** `ampk_find_tier`
   - **Domain Lean Proofs:** `MlMobileQuantProofs.lean`, `MlMobileLayoutProofs.lean`, `MlMobilePlanProofs.lean` (via `make verify-ml-mobile`)
   - **Live Harness Check:** `tests/ml_mobile/test_w7_kernels.aln --fast <private-tmp>` (0-ULP scalar == x86-64 clang/gcc, AArch64 NEON/DotProd under `qemu-aarch64`, and Wasm SIMD128 under Node/Bun inside an isolated auto-cleaned scratch directory; preserves and prints `[SKIP]` lines if optional emulators are absent)

@@ -238,14 +238,20 @@
   (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                     "--src" src "--quoted-def" qdef "--target" tgt "--format" fmt "--visibility" "hidden"
                     "--platform" plat "--minos" minos "--out" out)))
-    (sh/exec-cmd (if (s/starts-with src "ext/ml_mobile/ampk_") (append args (list "--optimize-size")) args) "")))
+    (sh/exec-cmd (cond
+                   ((equal qdef "xa-mlm-scalar-src") (append args (list "--optimize-size" "--allow-fp-simd")))
+                   ((s/starts-with src "ext/ml_mobile/ampk_") (append args (list "--optimize-size")))
+                   (t args)) "")))
 
-;; Build one Wave E10 freestanding FP/SIMD Typed Alien-S leaf object via build/alien -Os (no --lib-dir on wasm32-none).
+;; Use the archive's code-only builder for native packed dots and the Wasm object verifier for Wasm32.
 (def- build-e10-leaf-obj ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
-  (let ((minos (cond ((equal tgt "aarch64-apple-ios") (list "--minos" "15.0"))
-                     ((equal tgt "aarch64-apple-darwin") (list "--minos" "14.0")) (t nil))))
-    (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
-                               "--file" src "--quoted-def" qdef "--out-obj" out) minos) "")))
+  (let* ((ios (equal tgt "aarch64-apple-ios")) (apple (or ios (equal tgt "aarch64-apple-darwin")))
+         (minos (if ios "15.0" "14.0")))
+    (if (and (equal qdef "xa-mlm-scalar-src") (not (equal tgt "wasm32-none")))
+      (build-fs-leaf-obj src qdef "aarch64-none" (if apple "macho64" "elf64") (if ios "ios" "macos") minos out)
+      (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
+                                 "--verify-ir" "--file" src "--quoted-def" qdef "--out-obj" out)
+                           (if apple (list "--minos" minos) nil)) ""))))
 
 ;; All profiles use scalar, math and sample; vision/full include vision, speech/full include speech.
 (def- e10-shipping-specs () -> (list (list str))
@@ -253,7 +259,8 @@
         (list "lib/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math")
         (list "lib/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" "sample")
         (list "lib/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision")
-        (list "lib/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech")))
+        (list "lib/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech")
+        (list "ext/ml_mobile/ampk_scalar_s.aln" "xa-mlm-scalar-src" "packed")))
 
 ;; Compile the shipping leaves once per target and propagate the first error.
 (def- build-e10-set-loop ((specs (list (list str))) (tgt str) (dir str) (sfx str) (acc (list str)))
@@ -270,15 +277,15 @@
 ;; Include the full math object once, keeping speech/vision leaves strictly out of unrelated profiles.
 (def- e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
   (cond
-    ((equal prof "text") (list (nth 0 e10) (nth 1 e10) (nth 2 e10)))
-    ((equal prof "vision") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 3 e10)))
-    ((equal prof "speech") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 4 e10)))
+    ((equal prof "text") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 5 e10)))
+    ((equal prof "vision") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 3 e10) (nth 5 e10)))
+    ((equal prof "speech") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 4 e10) (nth 5 e10)))
     (t e10)))
 
 ;; Select component-specific Wave E10 leaf object(s) matching component name.
 (def- e10-comp-objs ((e10 (list str)) (name str)) -> (list str)
   (cond
-    ((equal name "text-kernels") (list (nth 0 e10)))
+    ((equal name "text-kernels") (list (nth 0 e10) (nth 5 e10)))
     ((equal name "attn-norms-ops") (list (nth 1 e10)))
     ((equal name "speech-ops-whisper") (list (nth 1 e10) (nth 4 e10)))
     ((equal name "sampler-tok-decode") (list (nth 2 e10)))

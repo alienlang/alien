@@ -3,8 +3,8 @@
 ;;;
 ;;; Strictly pure (--caps none --strict-types), zero library imports.
 ;;; Implements exact GGUF Q8_0 (34-byte blocks: f16 d + 32 i8 quants) dotted with AMPK A8_32
-;;; (36-byte blocks: f16 d + i16 bsum + 32 i8 quants), bit-identical (0 ULP) to C11
-;;; ext/ml_mobile/ampk_tier_scalar.c, ampk_tier_dotprod.c, ampk_tier_wasm.c and
+;;; (36-byte blocks: f16 d + i16 bsum + 32 i8 quants), bit-identical (0 ULP) to
+;;; ext/ml_mobile/ampk_scalar_s.aln, ampk_tier_dotprod.c, ampk_tier_wasm.c and
 ;;; lib/ml_mobile/ref_numerics.aln:
 ;;;   - Exact i32 integer accumulation of signed i8 products per 32-element block
 ;;;   - Binary16 scale widening via native `f16-bits->f32` (`l.f16.widen` -> F16C vcvtph2ps /
@@ -150,11 +150,11 @@
   (def q8-0-dot-row-i32-into! ((wq i32-vec) (ws i32-vec) (aq i32-vec) (as i32-vec) (nb i64)
                                (tmp !f32-vec)) -> !f32-vec
     (let ((_ (f32-vec-ref tmp 0)))
-      (f32-vec-set tmp 0 (f32-bits->f64 (dot-i32-lp wq ws aq as 0 nb 0.0 0.0)))))
+      (f32-vec-set tmp 0 (f32-bits->f64 (q8-0-dot-row-i32-bits wq ws aq as nb)))))
 
   ;; Bit-exact Q8_0 row dot over unpacked i32-vec quants and u16 scale vectors (4-wide SIMD inner loop).
   (def q8-0-dot-row-i32 ((wq i32-vec) (ws i32-vec) (aq i32-vec) (as i32-vec) (nb i64)) -> f64
-    (f32-bits->f64 (dot-i32-lp wq ws aq as 0 nb 0.0 0.0)))
+    (f32-bits->f64 (q8-0-dot-row-i32-bits wq ws aq as nb)))
 
   ;; Zero-alloc exact binary32 u32 bit pattern of q8-0-dot-row-i32.
   (def q8-0-dot-row-i32-bits ((wq i32-vec) (ws i32-vec) (aq i32-vec) (as i32-vec) (nb i64)) -> i64

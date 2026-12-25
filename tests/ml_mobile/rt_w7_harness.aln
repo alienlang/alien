@@ -1,6 +1,6 @@
 ;;; tests/ml_mobile/rt_w7_harness.aln -- Pure-Alien Wave 7 native differential, hostile-fenv, and
 ;;; benchmark harness for Alien-native Q8_0 kernels (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12).
-;;; Links audited w7_lib_*.o (--lib), C11 ampk_tier_*.c, ampk_fenv.c, and minimal w7_bridge.c across
+;;; Links audited w7_lib_*.o (--lib), the AMPK tiers, ampk_fenv.c, and minimal w7_bridge.c across
 ;;; hosted x86-64 (clang/gcc) and freestanding zero-libc AArch64 (qemu-aarch64).
 
 (extern-c x-guarded "hx_guarded" ((n u64)) -> c-ptr)
@@ -89,7 +89,7 @@
     ((fx= (ffi-read-u32 got (fx* i 4)) (ffi-read-u32 want (fx* i 4))) (chk-u32-arr label got want (fx+ i 1) m))
     (t (report-diff label (ffi-read-u32 got (fx* i 4)) (ffi-read-u32 want (fx* i 4))))))
 
-;; Check all 3 single-row Alien variants against C11 tier (and optional want-bits), returning (fails . checks-added).
+;; Check all 3 single-row variants against the selected tier and optional want-bits, returning (fails . checks-added).
 ;; Runs under whatever FENV the caller installed (contract bracket or one unbracketed hostile mode).
 (def- chk-dot-row ((label str) (tr int) (w int) (a int) (nb i64) (chk-want bool) (want-b i64))
   -> (pair i64 i64) (!io !ffi)
@@ -101,8 +101,8 @@
          (f3 (if (fx= g3 w0) 0 (report-diff label g3 w0))))
     (cons (fx+ (fx+ f0 f1) (fx+ f2 f3)) (if chk-want 4 3))))
 
-;; Compute C11 GEMV reference rows and compare against want-row; returns failures.
-(def- chk-gemv-c11 ((label str) (tr int) (w int) (a int) (m i64) (nb i64) (out-c int)
+;; Compute GEMV rows with the selected AMPK tier and compare against want-row; returns failures.
+(def- chk-gemv-tier ((label str) (tr int) (w int) (a int) (m i64) (nb i64) (out-c int)
                     (want-row int) (r i64) (err-seen bool)) -> i64 (!io !ffi)
   (if (fx>= r m)
     (if err-seen 1 0)
@@ -110,16 +110,16 @@
            (_ (ffi-write-i32 out-c (fx* r 4) cb))
            (wb (ffi-read-u32 want-row (fx* r 4)))
            (ne (if (and (not err-seen) (not (fx= cb wb))) (progn (report-diff label cb wb) t) err-seen)))
-      (chk-gemv-c11 label tr w a m nb out-c want-row (fx+ r 1) ne))))
+      (chk-gemv-tier label tr w a m nb out-c want-row (fx+ r 1) ne))))
 
-;; Check multi-row GEMV (arena-copy and zero-copy) against C11 and want-row; returns (fails . checks-added).
+;; Check multi-row GEMV (arena-copy and zero-copy) against the tier and want-row; returns (fails . checks-added).
 (def- chk-gemv ((label str) (tr int) (w int) (a int) (m i64) (nb i64) (out-c int) (out-a int)
                 (out-nc int) (want-row int)) -> (pair i64 i64) (!io !ffi)
   (let* ((off (fx- 256 (fx* m 4)))
          (oc (ffi-ptr-add out-c off))
          (oa (ffi-ptr-add out-a off))
          (onc (ffi-ptr-add out-nc off))
-         (f0 (chk-gemv-c11 label tr w a m nb oc want-row 0 nil))
+         (f0 (chk-gemv-tier label tr w a m nb oc want-row 0 nil))
          (rc1 (x-gemv 0 w a m nb oa))
          (rc2 (x-gemv 1 w a m nb onc))
          (chks (fx* 2 m)))
@@ -181,12 +181,12 @@
                             (want (ffi-read-u32 raw (fx+ pos (fx+ wb ab))))
                             (_ (x-copy w (ffi-ptr-add raw pos) wb))
                             (_ (x-copy a (ffi-ptr-add raw (fx+ pos wb)) ab))
-                            (c11 (x-dot1 0 tr w a nb)) (gc (x-dot1 1 tr w a nb))
+                            (tier (x-dot1 0 tr w a nb)) (gc (x-dot1 1 tr w a nb))
                             (gn (x-dot1 2 tr w a nb)) (gi (x-dot1 3 tr w a nb))
                             (oa (ffi-ptr-add out-a 252)) (onc (ffi-ptr-add out-nc 252))
                             (r1 (x-gemv 0 w a 1 nb oa)) (r2 (x-gemv 1 w a 1 nb onc))
                             (ga (ffi-read-u32 oa 0)) (gnc (ffi-read-u32 onc 0)))
-                       (fx+ (fx+ (if (fx= c11 want) 0 (report-diff "canon_dq8_c11" c11 want))
+                       (fx+ (fx+ (if (fx= tier want) 0 (report-diff "canon_dq8_tier" tier want))
                                  (if (fx= gc want) 0 (report-diff "canon_dq8_copy" gc want)))
                             (fx+ (fx+ (if (fx= gn want) 0 (report-diff "canon_dq8_nocopy" gn want))
                                       (if (fx= gi want) 0 (report-diff "canon_dq8_i32" gi want)))
@@ -400,7 +400,7 @@
     ((= (x-bench-res w a 3 64 7 md) ref-bits) (chk-wrap3 w a ref-bits (fx+ md 1)))
     (t nil)))
 
-;; Run full Wave 7 benchmark suite and verify bit-exact parity against C11 + bench_want oracle.
+;; Run the Wave 7 benchmarks and verify bit-exact parity against the tier and bench_want oracle.
 (def- run-benchmarks ((tr int) (bench-bin str) (emulated bool) (bench-want-ok bool) (bench-want int)
                       (w-buf int) (a-buf int) (out-c int) (out-res int) (out-a int) (out-nc int)) -> i64 (!io !ffi)
   (let* ((p8 (x-buf-alloc 8)) (s8 (x-buf-alloc 8)) (zbuf (x-buf-alloc 16))
@@ -421,7 +421,7 @@
                     (noop-n (if nl 50000 2000000)) (dot-n (if nl 500 10000)) (gemv-n (if nl 10 200))
                     (_ (print-bench "call_crossing_noop" (x-bench-loop 0 tr w a 64 64 noop-n 0 s8) noop-n emulated))
                     (_ (print-bench "copy_only_k2048" (x-bench-loop 1 tr w a 64 64 dot-n 0 s8) dot-n emulated))
-                    (_ (print-bench "c11_dot_k2048" (x-bench-loop 2 tr w a 64 64 dot-n 0 s8) dot-n emulated))
+                    (_ (print-bench "tier_dot_k2048" (x-bench-loop 2 tr w a 64 64 dot-n 0 s8) dot-n emulated))
                     (ref-sum (ffi-read-u64 s8 0))
                     (_ (x-bench-loop 2 tr w a 4 64 dot-n 0 s8))
                     (ref-sum-i32 (ffi-read-u64 s8 0))
@@ -436,7 +436,7 @@
                     (_ (print-bench "alien_e2e_nocopy_dot_k2048"
                                     (x-bench-loop 6 tr w a 64 64 dot-n 0 s8) dot-n emulated))
                     (r-nc (ffi-read-u64 s8 0))
-                    (_ (print-bench "c11_gemv_64x2048" (x-bench-loop 7 tr w a 64 64 gemv-n out-c s8) gemv-n emulated))
+                    (_ (print-bench "tier_gemv_64x2048" (x-bench-loop 7 tr w a 64 64 gemv-n out-c s8) gemv-n emulated))
                     (_ (print-bench "alien_resident_gemv_64x2048"
                                     (x-bench-loop 8 tr w a 64 64 gemv-n out-res s8) gemv-n emulated))
                     (rc-res (ffi-read-u64 s8 0))
@@ -459,7 +459,7 @@
                                  (fx= (chk-u32-arr "bench_res" out-res out-c 0 64) 0)
                                  (fx= (chk-u32-arr "bench_a" out-a out-c 0 64) 0)
                                  (fx= (chk-u32-arr "bench_nc" out-nc out-c 0 64) 0))))
-               (if all-ok 0 (progn (print-err "[FAIL] benchmark output diverged from C11/Alien reference") 1))))))
+               (if all-ok 0 (progn (print-err "[FAIL] benchmark output diverged from tier/Alien reference") 1))))))
     (if (not (= zbuf 0)) (x-buf-free zbuf 16) nil)
     (if (not (= s8 0)) (x-buf-free s8 8) nil)
     (if (not (= p8 0)) (x-buf-free p8 8) nil)
@@ -636,7 +636,7 @@
                                   (progn
                                     (print (bytes-concat (list "[PASS] w7_harness: " (str (cdr hr))
                                                                " bit-exact ULP=0 checks (" (str (PackSt-s-canon st))
-                                                               " canonical DQ8 vectors) vs C11 " tn htag)))
+                                                               " canonical DQ8 vectors) vs AMPK " tn htag)))
                                     0)))))))
                     (release-w7-bufs w-buf a-buf out-c out-res out-a out-nc want-row bench-want regs32)
                     rc))))))))))

@@ -181,8 +181,9 @@
   (vec label
        (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                      "--src" src "--quoted-def" qdef "--visibility" "hidden" "--out" (sh/path-join wd out-name))
-               (if (or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
-                       (equal qdef "xa-mlm-xxh64-e11-src")) (list "--optimize-size") nil))
+               (cond ((equal qdef "xa-mlm-scalar-src") (list "--optimize-size" "--allow-fp-simd"))
+                     ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
+                          (equal qdef "xa-mlm-xxh64-e11-src")) (list "--optimize-size")) (t nil)))
        nil nil 300))
 
 ;; Share verified FP/SIMD objects between sanitizer tiers, including the full math ABI for unit tests.
@@ -197,16 +198,19 @@
                                    "--file" src "--quoted-def" qdef "--out-obj"
                                    (sh/path-join wd (cat "mlm_fp_" name ".o")) "--target") target)
                      nil nil 300)))
-      (cons job (mlm-fp-jobs wd host (cdr names))))))
+      (cons (if (equal name "packed")
+              (mlm-fs-leaf-spec wd "ml_mobile scalar kernels" "ext/ml_mobile/ampk_scalar_s.aln"
+                                "xa-mlm-scalar-src" "mlm_fp_packed.o") job)
+            (mlm-fp-jobs wd host (cdr names))))))
 
 ;; Include only the FP leaves required by each harness.
 (def- mlm-fp-objs ((wd str) (names (list str))) -> (list str)
   (if (null names) nil
     (cons (sh/path-join wd (cat "mlm_fp_" (car names) ".o")) (mlm-fp-objs wd (cdr names)))))
 
-;; Runtime harnesses include all five FP/SIMD leaves.
+;; Runtime harnesses include all six FP/SIMD leaves.
 (def- mlm-fp-names () -> (list str)
-  (list "scalar" "math" "sample" "vision" "speech"))
+  (list "scalar" "math" "sample" "vision" "speech" "packed"))
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))
@@ -848,7 +852,7 @@
                        "-DAMPK_VISION_STRONG=1") (mlm-rt-common-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile rt_kernel_unit build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "")
-                                      (mlm-fp-objs wd (list "scalar" "math" "sample"))
+                                      (mlm-fp-objs wd (list "scalar" "packed" "math" "sample"))
                                       (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_sample.c"
                                             (sh/path-join wd "mlm_rt_kernel_unit.o") (art wd t0 "ampk_fenv.o")
                                             "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_kernel_unit")))))
@@ -863,7 +867,7 @@
                        "-DAMPK_VISION_STRONG=1" "-DAMPK_VISION_WB_BRIDGE") (mlm-vision-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs)
-                                  (mlm-fp-objs wd (list "scalar" "math"))
+                                  (mlm-fp-objs wd (list "scalar" "packed" "math"))
                                         (list (sh/path-join wd "mlm_rt_fenv_test.o")
                                   (art wd t0 "ampk_fenv.o")
                                   (art wd t0 "ampk_tier_dotprod.o")

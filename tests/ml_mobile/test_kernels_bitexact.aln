@@ -362,6 +362,8 @@
       (list (lanes32 (list (fb (mkf 0 108 8257536)) (fb (mkf 1 107 8257536)))) 0 (zero-bytes 36))
       ;; Its binary32 successor: the smallest binary16 subnormal scale 0x0001.
       (list (lanes32 (list (fb (mkf 0 108 8257537)))) 0 (one-lane-block 1))
+      ;; amax / 127 is halfway between 0x2009 and 0x200a: ties to even give 0x200a.
+      (list (lanes32 (list 1065364896)) 0 (one-lane-block 8202))
       ;; amax = 8,321,040 = 65520 * 127: the scale rounds to binary16 infinity, so RANGE.
       (list range-blk 6 nil)
       ;; Its predecessor 8,321,039.5: the largest finite scale 0x7bff.
@@ -594,6 +596,8 @@
                   (dqk-line nil 1 w4k-sub a-sub)
                   (dqk-line t 1 w6k-max a-neg)
                   (dqk-line t 1 w6k-max a-pos)
+                  ;; Raw signed bytes: eight (-32) * (-128) products sum to +32768, not -32768.
+                  (dqk-line t 1 w6k-max (hand-a256 1065353216 -1024 -128 8))
                   (dqk-line t 1 w6k-pos a-pos))
             (q4k-scale-sweep 0 a-pos nil))))
 
