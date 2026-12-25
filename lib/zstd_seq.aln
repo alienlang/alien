@@ -5,7 +5,7 @@
           Cursor AtBlock AtSequence Finish
           StreamEmit SDecoded SInvalid SStopped
           start-sequences start-sequences-budget start-sequences-u8-budget expand expand-frame
-          expand-frame-direct expand-frame-into-u8! expand-frame-into-u8-at!
+          expand-frame-direct expand-frame-direct-c expand-frame-into-u8! expand-frame-into-u8-at!
           mf-stamp mf-skip-skippables mf-window-size entropy-flogs flogs-all-valid?
           direct-exec-seqs exec-seqs-borrow exec-seqs-borrow-0 exec-seqs-1blk-cmov build-htab2-borrow decode-lits-borrow
           emit-u8-parse-fse fill-table-1280-wksp fill-lane-scratch-wksp sequence-count
@@ -1470,7 +1470,7 @@
               (fxor (fxshl (if (fx< of 0) 0 (fx+ of 1)) 8) (fxshl (if (fx< ml 0) 0 (fx+ ml 1)) 16))))))
 
   ;; Single-frame (`base == 0`) zero-allocation block driver for stateless `expand-frame-direct` reusing `(ftab, fscr, htab, htab2)` across blocks.
-  (def- emit-u8-direct-sc-0 ((s str) (send i64) (dict str) (du8 u8-vec) (win i64) (dnf i64) (cmax i64) (acap i64) (hmsg str)
+  (def- emit-u8-direct-sc-0 ((s str) (send i64) (dict str) (du8 u8-vec) (win i64) (dnf i64) (cmax i64) (acap i64)
                              (p i64) (bf i64) (hs i64) (flogs i64) (ent (? Entropy)) (r1 i64) (r2 i64) (r3 i64) (budget i64)
                              (o i64) (ftab (!i64-vec 1280)) (fscr (!i32-vec 320))
                              (htab (!i32-vec 2048)) (htab2 (!i32-vec 2048)) (out !u8-vec)) -> !u8-vec
@@ -1488,7 +1488,7 @@
                 ((o1 !u8-vec) (cond ((fx= n 0) o0) ((fx= kind 0) (h/raw-to-u8 s q o n o0)) (t (u8-vec-fill o0 o n (byte s q)))))
                 (no (fx+ o n)))
            (if last (direct-u8-exit o1 no end 0)
-             (emit-u8-direct-sc-0 s send dict du8 win dnf cmax acap hmsg end bf hs flogs ent r1 r2 r3 budget no ftab fscr htab htab2 o1))))
+             (emit-u8-direct-sc-0 s send dict du8 win dnf cmax acap end bf hs flogs ent r1 r2 r3 budget no ftab fscr htab htab2 o1))))
           (t
            (let* (((fs1 (!i32-vec 320)) (h/parse-literals-hdr-wksp s q end hs (fx- cap o) fscr))
                   (ec (i32-vec-ref fs1 280)))
@@ -1508,7 +1508,7 @@
                        (if (or (not (fx= qs end)) (not (fx= (byte s start) 0))) (direct-u8-exit out2 o p 12)
                          (let (((o1 !u8-vec) (if (or (fx= k 0) (fx= lbase o)) out2 (u8-vec-copy out2 o out2 lbase k))) (no (fx+ o k)))
                            (if last (direct-u8-exit o1 no end 0)
-                             (emit-u8-direct-sc-0 s send dict du8 win dnf cmax acap hmsg end bf1 nhs flogs ent r1 r2 r3 budget no ftab fs1 ht1 ht2 o1))))
+                             (emit-u8-direct-sc-0 s send dict du8 win dnf cmax acap end bf1 nhs flogs ent r1 r2 r3 budget no ftab fs1 ht1 ht2 o1))))
                        (let* ((serr (cond ((fx< count 0) 11) ((fx> (fx+ o (fx+ k (fx* count 3))) cap) lim-code)
                                           ((fx> count budget) 13) ((fx>= qs end) 14) (t 0)))
                               (mode (if (fx= serr 0) (byte s qs) 0)) (nbudget (fx- budget count))
@@ -1531,7 +1531,7 @@
                                    (let ((ra (u8-vec-u32-at o2 (fx- u 16))) (rc (u8-vec-u32-at o2 (fx- u 12)))
                                          (rd (u8-vec-u32-at o2 (fx- u 8))) (no (u8-vec-u32-at o2 (fx- u 4))))
                                      (if last (direct-u8-exit o2 no end 0)
-                                       (emit-u8-direct-sc-0 s send dict du8 win dnf cmax acap hmsg end bf2 nhs flogs1 ent ra rc rd nbudget no ftab1 fs2 ht1 ht2 o2)))))))))))))))))))
+                                       (emit-u8-direct-sc-0 s send dict du8 win dnf cmax acap end bf2 nhs flogs1 ent ra rc rd nbudget no ftab1 fs2 ht1 ht2 o2)))))))))))))))))))
 
   ;; Zero-alloc section filler for reusable `(!i64-vec 1280)` using `f/build-into-1280-wksp` (`0` cursor-vec allocations).
   (def fill-table-1280-wksp ((mode i64) (kind i64) (off i64) (lg i64) (rle i64) (coff i64) (meta i64)
@@ -1832,7 +1832,7 @@
                 ((ht (!i32-vec 2048)) (i32-vec-make 2048 0)) ((ht2 (!i32-vec 2048)) (i32-vec-make 2048 0))
                 ((out0 !u8-vec) (ensure-u8-room out 0 cap0)))
            (bind ((bf0 i64) (hs0 i64) (flogs0 i64) (r1 i64) (r2 i64) (r3 i64)) (ent-wksp-init entropy)
-             (emit-u8-direct-sc-0 s send dict dict-u8 win dn cmax hcap hmsg p bf0 hs0 flogs0 entropy r1 r2 r3 budget 0 ft fs ht ht2 out0))))
+             (emit-u8-direct-sc-0 s send dict dict-u8 win dn cmax hcap p bf0 hs0 flogs0 entropy r1 r2 r3 budget 0 ft fs ht ht2 out0))))
         (t
          (let* ((cap0 (clamp-hint hint)) (dn (dict-len-of dict dstart dict-u8))
                 ((ft (!i64-vec 1280)) (i64-vec-make 1280 0)) ((fs (!i32-vec 320)) (i32-vec-make 320 0))
@@ -1849,9 +1849,9 @@
                               (hint i64) (budget i64)) -> !u8-vec
     (expand-frame-into-u8-at! out 0 s send dict dstart dict-u8 win cmax hcap hmsg p entropy hint budget))
 
-  ;; Direct zero-closure stateless frame decoder freezing out !u8-vec in-place via bytes-from-tvec (allocates `(ft, fs)` before `buf0` so multi-MiB frames avoid mid-decode minor GC).
-  (def expand-frame-direct ((s str) (send i64) (dict str) (dstart i64) (dict-u8 u8-vec) (win i64) (cmax i64)
-                            (hcap i64) (hmsg str) (p i64) (entropy Entropy) (hint i64) (budget i64)) -> out/BudgetEmit
+  ;; Direct zero-closure stateless frame decoder with integer error-message selector (`0` custom limit, `1` 64 MiB default, `2` FCS mismatch).
+  (def expand-frame-direct-c ((s str) (send i64) (dict str) (dstart i64) (dict-u8 u8-vec) (win i64) (cmax i64)
+                              (hcap i64) (msg-id i64) (p i64) (entropy Entropy) (hint i64) (budget i64)) -> out/BudgetEmit
     (let* ((hdr-ok? (and (fx<= (fx+ p 3) send) (fx>= win 0) (fx>= hcap 0)))
            (bw (if hdr-ok? (b/le s p 3) 0))
            (bkind (fxand (fxshr bw 1) 3)) (bn (fxshr bw 3)) (bq (fx+ p 3))
@@ -1867,10 +1867,18 @@
                ((ht (!i32-vec 2048)) (i32-vec-make 2048 0)) ((ht2 (!i32-vec 2048)) (i32-vec-make 2048 0))
                ((buf0 !u8-vec) (u8-vec-make (fx+ (fx+ cap0 (b/min-size cap0 131072)) 640) 0)))
           (bind ((bf0 i64) (hs0 i64) (flogs0 i64) (r1 i64) (r2 i64) (r3 i64)) (ent-wksp-init entropy)
-            (let* (((o1 !u8-vec) (emit-u8-direct-sc-0 s send dict dict-u8 win dn cmax hcap hmsg p bf0 hs0 flogs0 entropy r1 r2 r3 budget 0 ft fs ht ht2 buf0))
+            (let* (((o1 !u8-vec) (emit-u8-direct-sc-0 s send dict dict-u8 win dn cmax hcap p bf0 hs0 flogs0 entropy r1 r2 r3 budget 0 ft fs ht ht2 buf0))
                    (u (u8-vec-len o1)) (next (u8-vec-u56-at o1 (fx- u 20))) (no (u8-vec-u32-at o1 (fx- u 12))) (ec (u8-vec-u32-at o1 (fx- u 8))))
-              (if (not (fx= ec 0)) (out/BInvalid (direct-u8-err-msg ec hmsg))
+              (if (not (fx= ec 0))
+                (out/BInvalid (direct-u8-err-msg ec (if (fx= msg-id 2) "zstd: content size mismatch" (b/limit-message (if (fx= msg-id 1) 67108864 0)))))
                 (out/BDecoded (if (fx= no 0) "" (bytes-from-tvec o1 0 no)) next))))))))
+
+  ;; Direct zero-closure stateless frame decoder freezing out !u8-vec in-place via bytes-from-tvec.
+  (def expand-frame-direct ((s str) (send i64) (dict str) (dstart i64) (dict-u8 u8-vec) (win i64) (cmax i64)
+                            (hcap i64) (hmsg str) (p i64) (entropy Entropy) (hint i64) (budget i64)) -> out/BudgetEmit
+    (match (expand-frame-direct-c s send dict dstart dict-u8 win cmax hcap 0 p entropy hint budget)
+      ((out/BInvalid err) (out/BInvalid (if (equal err (b/limit-message 0)) hmsg err)))
+      (ok ok)))
 
   ;; Builds a 64-byte-padded u8-vec copy of dict[start..start+n) with 56-bit trailer `winit` in one pass (bulk AVX2 copy).
   (def pad-dict-range-init ((dict str) (start i64) (n i64) (winit i64)) -> u8-vec

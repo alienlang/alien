@@ -52,60 +52,43 @@
   (def- tab3-s32 ((v i64)) -> i64
     (fx- (fxxor (fxand v 4294967295) 2147483648) 2147483648))
 
-  ;; 6-GPR-arg 8x/4x/2x-unrolled zero-call PWF leaf building fused 32-bit 3-symbol `(!i32-vec 2048)` lookup table in one pass
-  ;; via Lean-verified `pack-tab3-word` (single `left > 0` dispatch for 8/4/2-slot power-of-2 spans, 0 i32 traps).
+  ;; Compact 6-GPR-arg 4x/2x/1x zero-call PWF leaf building fused 32-bit 3-symbol `(!i32-vec 2048)` lookup table in one pass
+  ;; via Lean-verified `pack-tab3-word` (0 i32 traps).
   (def- build-tab3-loop ((src (&i32-vec 2048)) (sw i64) (pos i64) (val i64) (left i64) (dst (!i32-vec 2048))) -> (!i32-vec 2048)
     (cond
       ((fx> left 0)
        (let ((v (tab3-s32 val)))
          (cond
-           ((fx>= left 8)
-            (let* ((k (fxand pos 2040))
-                   ((d1 (!i32-vec 2048)) (i32-vec-set dst k v)) ((d2 (!i32-vec 2048)) (i32-vec-set d1 (fx+ k 1) v))
-                   ((d3 (!i32-vec 2048)) (i32-vec-set d2 (fx+ k 2) v)) ((d4 (!i32-vec 2048)) (i32-vec-set d3 (fx+ k 3) v))
-                   ((d5 (!i32-vec 2048)) (i32-vec-set d4 (fx+ k 4) v)) ((d6 (!i32-vec 2048)) (i32-vec-set d5 (fx+ k 5) v))
-                   ((d7 (!i32-vec 2048)) (i32-vec-set d6 (fx+ k 6) v)))
-              (build-tab3-loop src sw (fx+ pos 8) v (fx- left 8) (i32-vec-set d7 (fx+ k 7) v))))
            ((fx>= left 4)
             (let* ((k (fxand pos 2044))
                    ((d1 (!i32-vec 2048)) (i32-vec-set dst k v)) ((d2 (!i32-vec 2048)) (i32-vec-set d1 (fx+ k 1) v))
                    ((d3 (!i32-vec 2048)) (i32-vec-set d2 (fx+ k 2) v)))
-              (build-tab3-loop src sw (fx+ pos 4) 0 0 (i32-vec-set d3 (fx+ k 3) v))))
-           (t
+              (build-tab3-loop src sw (fx+ pos 4) v (fx- left 4) (i32-vec-set d3 (fx+ k 3) v))))
+           ((fx>= left 2)
             (let* ((k (fxand pos 2046)) ((d1 (!i32-vec 2048)) (i32-vec-set dst k v)))
-              (build-tab3-loop src sw (fx+ pos 2) 0 0 (i32-vec-set d1 (fx+ k 1) v)))))))
+              (build-tab3-loop src sw (fx+ pos 2) 0 0 (i32-vec-set d1 (fx+ k 1) v))))
+           (t (build-tab3-loop src sw (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v))))))
       ((fx>= pos 2048) dst)
       (t
        (let* ((sh (fxand sw 15)) (wmin (fxshr sw 4))
               (e1 (i32-vec-ref src (fxand (fxshr pos sh) 2047))) (w1 (fxand e1 15)) (s1 (fxshr e1 8)))
          (if (fx> (fx+ w1 wmin) 11)
-           (let ((v1 (tab3-s32 (pack-tab3-word w1 s1 0 0 1))) (sp1 (if (fx>= w1 11) 1 (fxshl 1 (fx- 11 w1)))))
-             (if (fx= sp1 1)
-               (build-tab3-loop src sw (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v1))
-               (build-tab3-loop src sw pos v1 sp1 dst)))
+           (build-tab3-loop src sw pos (tab3-s32 (pack-tab3-word w1 s1 0 0 1)) (if (fx>= w1 11) 1 (fxshl 1 (fx- 11 w1))) dst)
            (let* ((r1 (fxand (fxshl pos w1) 2047))
                   (e2 (i32-vec-ref src (fxand (fxshr r1 sh) 2047)))
                   (w2 (fxand e2 15)) (s2 (fxshr e2 8)) (tot2 (fx+ w1 w2)))
              (cond
                ((fx> tot2 11)
-                (build-tab3-loop src sw (fx+ pos 1) 0 0
-                                 (i32-vec-set dst (fxand pos 2047) (tab3-s32 (pack-tab3-word w1 s1 0 0 1)))))
+                (build-tab3-loop src sw (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) (tab3-s32 (pack-tab3-word w1 s1 0 0 1)))))
                ((fx> (fx+ tot2 wmin) 11)
-                (let ((v2 (tab3-s32 (pack-tab3-word tot2 s1 s2 0 2))) (sp2 (fxshl 1 (fx- 11 tot2))))
-                  (if (fx= sp2 1)
-                    (build-tab3-loop src sw (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v2))
-                    (build-tab3-loop src sw pos v2 sp2 dst))))
+                (build-tab3-loop src sw pos (tab3-s32 (pack-tab3-word tot2 s1 s2 0 2)) (fxshl 1 (fx- 11 tot2)) dst))
                (t
                 (let* ((r2 (fxand (fxshl pos tot2) 2047))
                        (e3 (i32-vec-ref src (fxand (fxshr r2 sh) 2047)))
                        (w3 (fxand e3 15)) (s3 (fxshr e3 8)) (tot3 (fx+ tot2 w3)))
                   (if (fx> tot3 11)
-                    (let ((v2 (tab3-s32 (pack-tab3-word tot2 s1 s2 0 2))))
-                      (build-tab3-loop src sw (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v2)))
-                    (let ((v3 (tab3-s32 (pack-tab3-word tot3 s1 s2 s3 3))) (sp (fxshl 1 (fx- 11 tot3))))
-                      (if (fx= sp 1)
-                        (build-tab3-loop src sw (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v3))
-                        (build-tab3-loop src sw pos v3 sp dst)))))))))))))
+                    (build-tab3-loop src sw (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) (tab3-s32 (pack-tab3-word tot2 s1 s2 0 2))))
+                    (build-tab3-loop src sw pos (tab3-s32 (pack-tab3-word tot3 s1 s2 s3 3)) (fxshl 1 (fx- 11 tot3)) dst)))))))))))
 
   ;; Builds fused 32-bit 3-symbol (!i32-vec 2048) lookup table in one pass (up to 3 symbols/lookup in same 8 KiB L1D footprint).
   (def- build-tab2 ((src (&i32-vec 2048)) (sh i64) (i i64) (dst (!i32-vec 2048))) -> (!i32-vec 2048)
@@ -490,7 +473,7 @@
   (defmacro lean-gensym-step (n)
     (if (<= n 0) `0 `(let ((g# (lean-gensym-step ,(- n 1)))) g#)))
 
-  (def- quad4-x2-lean-gensym-sync () -> i64 (lean-gensym-step 38))
+  (def- quad4-x2-lean-gensym-sync () -> i64 (lean-gensym-step 31))
 
   ;; Safe 4-stream X3 (`tab3`) batch count for minimum lane slack `mo`: `0` when `mo < 19`, else `(mo - 3) >> 4`,
   ;; guaranteeing `15 * no0 + 1 <= mo` (even the 5th lookup's 4-byte `u32` store never touches the next lane).
@@ -729,11 +712,11 @@
 
   ;; Inline 2-symbol (lane A + lane C) step for `weight-loop-wksp` (`wfse_lg <= 6`, <= 12 bits/pair).
   (defmacro wfse-pair-step (fscr k b-in a-in c-in b-out a-out c-out f-out body)
-    `(let* ((ea# (u64 (i32-vec-ref ,fscr (fx+ 256 ,a-in))))
+    `(let* ((ea# (u64-or (i32-vec-ref ,fscr (fx+ 256 ,a-in)) 0))
             (wa# (u64-and (u64-shr ea# 8) 15))
             (,a-out (u64-fx (u64+ (u64-and (u64-shr ea# 12) 63) (u64-shr (u64-shr ,b-in 1) (u64- 63 wa#))) 63))
             (bm# (u64-shl ,b-in wa#))
-            (ec# (u64 (i32-vec-ref ,fscr (fx+ 256 ,c-in))))
+            (ec# (u64-or (i32-vec-ref ,fscr (fx+ 256 ,c-in)) 0))
             (wc# (u64-and (u64-shr ec# 8) 15))
             (,c-out (u64-fx (u64+ (u64-and (u64-shr ec# 12) 63) (u64-shr (u64-shr bm# 1) (u64- 63 wc#))) 63))
             (,b-out (u64-shl bm# wc#))
@@ -741,7 +724,7 @@
             ((,f-out (!i32-vec 320)) (i32-vec-set f1# (fxand (fx+ ,k 1) 255) (u64-fx ec# 255))))
        ,body))
 
-  ;; 4-symbol/refill 64-bit sentinel tzcnt 2-lane weight FSE decoder + inline 32-bit tail (100% PTW).
+  ;; 4-symbol/refill 64-bit sentinel tzcnt 2-lane weight FSE decoder + inline tail (100% PTW).
   (def- weight-loop-wksp ((s str) (end i64) (floor i64) (cur i64) (aci i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
     (let ((a (fxand aci 63)) (c (fxand (fxshr aci 8) 63)) (i (fxshr aci 16)) (cur57 (fx- cur 57)))
       (cond
@@ -763,32 +746,38 @@
              (let* ((sc (fxand (i32-vec-ref fs1 (fx+ 256 c)) 255))
                     ((fs2 (!i32-vec 320)) (i32-vec-set fs1 (fxand (fx+ i0 1) 255) sc)))
                (i32-vec-set fs2 255 (fx+ i0 2)))
-             (let* ((p1 (fxshr next1 3))
-                    (ba (if (and (fx>= p1 0) (fx<= (fx+ p1 4) end))
-                          (fxand (fxshr (bytes-u32-at s p1) (fxand next1 7)) (fx- (fxshl 1 wa) 1))
-                          (f/bits-at s end next1 wa)))
-                    (nc (fx+ (fxshr ea 12) ba)))
+             (let ((nc (fx+ (fxshr ea 12) (f/bits-at s end next1 wa))))
                (weight-loop-wksp s end floor next1 (fxor c (fxor (fxshl nc 8) (fxshl (fx+ i0 1) 16))) fs1))))))))
 
-  ;; Clears fscr[256..268) in 6x2 PTW loop before branchless Kraft sum + rank counting.
+  ;; Clears fscr[256..268) in compact PTW loop before branchless Kraft sum + rank counting.
   (def- zero-ranks-fscr ((fscr (!i32-vec 320)) (k i64)) -> (!i32-vec 320)
     (if (fx>= k 268) fscr
-      (let* ((b (fxand k 318)) ((f1 (!i32-vec 320)) (i32-vec-set fscr b 0)))
-        (zero-ranks-fscr (i32-vec-set f1 (fx+ b 1) 0) (fx+ k 2)))))
+      (zero-ranks-fscr (i32-vec-set fscr (fxand k 319) 0) (fx+ k 1))))
 
-  ;; Branchless single-pass Kraft weight sum + rank counter + non-zero `(sym | w<<8)` compactor into `fscr[0..nz)`:
-  ;; eliminates ~50%-mispredicted `(fx= w 0)` branch (`fscr[256]` absorbs w=0 counts, `(1<<w)>>1` is 0 for w=0 and 2^(w-1) for w>=1).
+  ;; Branchless 2x-unrolled PWF-hoisted Kraft weight sum + rank counter + non-zero `(sym | w<<8)` compactor into `fscr[0..nz)` (0 i32 traps).
   (def- sum-and-ranks-wksp ((fscr (!i32-vec 320)) (i i64) (n i64) (sum i64) (nz i64)) -> (!i32-vec 320)
-    (if (fx>= i n)
-      (i32-vec-set (i32-vec-set fscr 268 (fxor sum (fxshl (i32-vec-ref fscr 257) 20))) 269 nz)
-      (let ((w (i32-vec-ref fscr (fxand i 255))))
-        (if (or (fx< w 0) (fx> w 11))
-          (i32-vec-set fscr 268 -1)
-          (let* ((rk (fx+ 256 w))
-                 (sum1 (fx+ sum (fxshr (fxshl 1 w) 1)))
-                 ((f1 (!i32-vec 320)) (i32-vec-set fscr rk (fx+ (i32-vec-ref fscr rk) 1)))
-                 ((f2 (!i32-vec 320)) (i32-vec-set f1 (fxand nz 255) (fxor i (fxshl w 8)))))
-            (sum-and-ranks-wksp f2 (fx+ i 1) n sum1 (fx+ nz (if (fx> w 0) 1 0))))))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((k0 (fxand i 255)) (w0 (i32-vec-ref fscr k0)) (k1 (fxand (fx+ i 1) 255)) (w1 (i32-vec-ref fscr k1)))
+         (if (or (fx< w0 0) (fx> w0 11) (fx< w1 0) (fx> w1 11))
+           (i32-vec-set fscr 268 -1)
+           (let* ((rk0 (fx+ 256 w0)) (rk1 (fx+ 256 w1))
+                  (sum1 (fx+ (fx+ sum (fxshr (fxshl 1 w0) 1)) (fxshr (fxshl 1 w1) 1)))
+                  ((f1 (!i32-vec 320)) (i32-vec-set fscr rk0 (fxand (fx+ (i32-vec-ref fscr rk0) 1) 255)))
+                  ((f2 (!i32-vec 320)) (i32-vec-set f1 rk1 (fxand (fx+ (i32-vec-ref f1 rk1) 1) 255)))
+                  (nz1 (fx+ nz (if (fx> w0 0) 1 0)))
+                  ((f3 (!i32-vec 320)) (i32-vec-set f2 (fxand nz 255) (fxand (fxor k0 (fxshl w0 8)) 4095)))
+                  ((f4 (!i32-vec 320)) (i32-vec-set f3 (fxand nz1 255) (fxand (fxor k1 (fxshl w1 8)) 4095))))
+             (sum-and-ranks-wksp f4 (fx+ i 2) n sum1 (fx+ nz1 (if (fx> w1 0) 1 0)))))))
+      ((fx< i n)
+       (let* ((k0 (fxand i 255)) (w (i32-vec-ref fscr k0)))
+         (if (or (fx< w 0) (fx> w 11))
+           (i32-vec-set fscr 268 -1)
+           (let* ((rk (fx+ 256 w)) (sum1 (fx+ sum (fxshr (fxshl 1 w) 1)))
+                  ((f1 (!i32-vec 320)) (i32-vec-set fscr rk (fxand (fx+ (i32-vec-ref fscr rk) 1) 255)))
+                  ((f2 (!i32-vec 320)) (i32-vec-set f1 (fxand nz 255) (fxand (fxor k0 (fxshl w 8)) 4095))))
+             (sum-and-ranks-wksp f2 (fx+ i 1) n sum1 (fx+ nz (if (fx> w 0) 1 0)))))))
+      (t (i32-vec-set (i32-vec-set fscr 268 (fxand (fxor sum (fxshl (fxand (i32-vec-ref fscr 257) 255) 20)) 536870911)) 269 (fxand nz 255)))))
 
   ;; Converts per-weight counts in fscr[256..256+depth] into canonical starting table offsets in-place.
   (def- rank-starts-wksp ((fscr (!i32-vec 320)) (w i64) (depth i64) (pos i64)) -> (!i32-vec 320)
@@ -796,49 +785,38 @@
       (let* ((rk (fx+ 256 (fxand w 15)))
              (cnt (i32-vec-ref fscr rk))
              (next (fx+ pos (fxshl cnt (fx- w 1)))))
-        (rank-starts-wksp (i32-vec-set fscr rk pos) (fx+ w 1) depth next))))
+        (rank-starts-wksp (i32-vec-set fscr rk (fxand pos 4095)) (fx+ w 1) depth next))))
 
-  ;; L1i-compact zero-BCE PWF 2^depth canonical table filler reading compacted non-zero `(sym | w<<8)` pairs from `fscr[0..last-idx]`.
-  ;; `cfg = last-idx(8) | depth1(5)<<12`; inline `w == 1, 2` and 4x fill for `w >= 3` (fast on `pages_64k` & `dict_4k`, compact L1i).
-  (def- fill-htab-loop ((fscr (&i32-vec 320)) (i i64) (cfg i64) (pos i64) (left i64) (entry i64)
-                        (sa i64) (sb i64) (sc i64) (tab (!i32-vec 2048))) -> (!i32-vec 2048)
-    (cond
-      ((fx> left 0)
-       (let* ((e0 (fxand entry 65535)) (k (fxand pos 2044))
-              ((t1 (!i32-vec 2048)) (i32-vec-set tab k e0))
-              ((t2 (!i32-vec 2048)) (i32-vec-set t1 (fx+ k 1) e0))
-              ((t3 (!i32-vec 2048)) (i32-vec-set t2 (fx+ k 2) e0)))
-         (fill-htab-loop fscr i cfg (fx+ pos 4) (fx- left 4) e0 sa sb sc (i32-vec-set t3 (fx+ k 3) e0))))
-      ((fx> i (fxand cfg 255)) tab)
-      (t
-       (let* ((sw (i32-vec-ref fscr (fxand i 255)))
-              (sym (fxand sw 255)) (w (fxand (fxshr sw 8) 15))
-              (e (fxor (fxshl sym 8) (fx- (fxshr cfg 12) w))))
-         (cond
-           ((fx= w 1)
-            (fill-htab-loop fscr (fx+ i 1) cfg 0 0 0 (fx+ sa 1) sb sc (i32-vec-set tab (fxand sa 2047) e)))
-           ((fx= w 2)
-            (let* ((k (fxand (fxshr sa 12) 2046)) ((t1 (!i32-vec 2048)) (i32-vec-set tab k e)))
-              (fill-htab-loop fscr (fx+ i 1) cfg 0 0 0 (fx+ sa 8192) sb sc (i32-vec-set t1 (fx+ k 1) e))))
-           (t
-            (let* ((sh (fx* (fxand (fx- w 1) 3) 12))
-                   (reg (cond ((fx<= w 4) sa) ((fx<= w 8) sb) (t sc)))
-                   (p0 (fxand (fxshr reg sh) 4095)) (span (fxshl 1 (fx- w 1))) (add (fxshl span sh)))
-              (fill-htab-loop fscr (fx+ i 1) cfg p0 span e
-                              (if (fx<= w 4) (fx+ sa add) sa)
-                              (if (and (fx> w 4) (fx<= w 8)) (fx+ sb add) sb)
-                              (if (fx> w 8) (fx+ sc add) sc) tab))))))))
+  ;; Compact 4-param 4x-unrolled zero-spill PWF inner span filler for `w >= 3` (`tab` at param 0 -> 0 stack reload, 0 per-iter len check).
+  (def- fill-htab-span ((tab (!i32-vec 2048)) (pos i64) (left i64) (e0 i64)) -> (!i32-vec 2048)
+    (if (fx<= left 0) tab
+      (let* ((k (fxand pos 2044)) (ev (fxand e0 65535))
+             ((t1 (!i32-vec 2048)) (i32-vec-set tab k ev))
+             ((t2 (!i32-vec 2048)) (i32-vec-set t1 (fx+ k 1) ev))
+             ((t3 (!i32-vec 2048)) (i32-vec-set t2 (fx+ k 2) ev)))
+        (fill-htab-span (i32-vec-set t3 (fx+ k 3) ev) (fx+ pos 4) (fx- left 4) ev))))
 
-  ;; Direct 7-slot header stamper for `fscr[280..286]`: `(err-code, kind, fmt, dstart, dr, lit-len, hstate-flags)`.
-  (def- stamp-hdr-wksp ((fscr (!i32-vec 320)) (ec i64) (kind i64) (fmt i64)
-                        (dstart i64) (dr i64) (n i64) (hs i64)) -> (!i32-vec 320)
-    (let* (((f0 (!i32-vec 320)) (i32-vec-set fscr 280 ec))
-           ((f1 (!i32-vec 320)) (i32-vec-set f0 281 kind))
-           ((f2 (!i32-vec 320)) (i32-vec-set f1 282 fmt))
-           ((f3 (!i32-vec 320)) (i32-vec-set f2 283 dstart))
-           ((f4 (!i32-vec 320)) (i32-vec-set f3 284 dr))
-           ((f5 (!i32-vec 320)) (i32-vec-set f4 285 n)))
-      (i32-vec-set f5 286 hs)))
+  ;; Compact 7-param zero-BCE PWF 2^depth canonical table filler (`tab` at param 0, masked `e`, delegates `w >= 3` to 4x `fill-htab-span`).
+  (def- fill-htab-loop ((tab (!i32-vec 2048)) (fscr (&i32-vec 320)) (i i64) (cfg i64)
+                        (sa i64) (sb i64) (sc i64)) -> (!i32-vec 2048)
+    (if (fx> i (fxand cfg 255)) tab
+      (let* ((sw (i32-vec-ref fscr (fxand i 255)))
+             (sym (fxand sw 255)) (w (fxand (fxshr sw 8) 15))
+             (e (fxand (fxor (fxshl sym 8) (fx- (fxshr cfg 12) w)) 65535)))
+        (cond
+          ((fx= w 1)
+           (fill-htab-loop (i32-vec-set tab (fxand sa 2047) e) fscr (fx+ i 1) cfg (fx+ sa 1) sb sc))
+          ((fx= w 2)
+           (let* ((k (fxand (fxshr sa 12) 2046)) ((t1 (!i32-vec 2048)) (i32-vec-set tab k e)))
+             (fill-htab-loop (i32-vec-set t1 (fx+ k 1) e) fscr (fx+ i 1) cfg (fx+ sa 8192) sb sc)))
+          (t
+           (let* ((w1 (fx- w 1)) (g (fxshr w1 2)) (sh (fx* (fxand w1 3) 12))
+                  (reg (cond ((fx= g 0) sa) ((fx= g 1) sb) (t sc)))
+                  (p0 (fxand (fxshr reg sh) 4095)) (span (fxshl 1 w1)) (add (fxshl span sh)))
+             (fill-htab-loop (fill-htab-span tab p0 span e) fscr (fx+ i 1) cfg
+                             (if (fx= g 0) (fx+ sa add) sa)
+                             (if (fx= g 1) (fx+ sb add) sb)
+                             (if (fx> g 1) (fx+ sc add) sc))))))))
 
   ;; Reads parsed workspace error code from fscr[280] (0 = ok, 1 = max-out limit, >1 = RFC 8878 error code).
   (def wksp-err-code ((fscr (&i32-vec 320))) -> i64 (i32-vec-ref fscr 280))
@@ -899,13 +877,21 @@
   ;; Zero-allocation literal header + Huffman weight/canonical planner mutating only fscr (!i32-vec 320).
   (def parse-literals-hdr-wksp ((s str) (p i64) (end i64) (hstate i64) (max i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
     (let ((hs-clean (fxand hstate 31)))
-      (if (or (fx< p 0) (fx>= p end) (fx> end (len s))) (i32-vec-set fscr 280 20)
-        (let* ((x (byte s p)) (kind (fxand x 3)) (fmt (fxand (fxshr x 2) 3)) (raw (fx< kind 2))
-               (hs (cond (raw (cond ((fx= fmt 1) 2) ((fx= fmt 3) 3) (t 1))) ((fx< fmt 2) 3) (t (fx+ fmt 2)))) (q (fx+ p hs)))
-          (if (fx> q end) (i32-vec-set fscr 280 35)
-            (let* ((h (b/le s p hs)) (bits (cond ((fx< fmt 2) 10) ((fx= fmt 2) 14) (t 18)))
+      (if (or (fx< p 0) (fx>= p end) (fx> end (len s)))
+        (i32-vec-set fscr 280 20)
+        (let* ((x (byte s p))
+               (kind (fxand x 3))
+               (fmt (fxand (fxshr x 2) 3))
+               (raw (fx< kind 2))
+               (hs (cond (raw (cond ((fx= fmt 1) 2) ((fx= fmt 3) 3) (t 1))) ((fx< fmt 2) 3) (t (fx+ fmt 2))))
+               (q (fx+ p hs)))
+          (if (fx> q end)
+            (i32-vec-set fscr 280 35)
+            (let* ((h (b/le s p hs))
+                   (bits (cond ((fx< fmt 2) 10) ((fx= fmt 2) 14) (t 18)))
                    (n (if raw (fxshr h (if (fx= hs 1) 3 4)) (fxand (fxshr h 4) (fx- (fxshl 1 bits) 1))))
-                   (k (if raw (if (fx= kind 0) n 1) (fxshr h (fx+ 4 bits)))) (r (fx+ q k)))
+                   (k (if raw (if (fx= kind 0) n 1) (fxshr h (fx+ 4 bits))))
+                   (r (fx+ q k)))
               (cond
                 ((or (fx> n max) (fx> n 67108864)) (i32-vec-set (i32-vec-set fscr 280 1) 284 -1))
                 ((fx> r end) (i32-vec-set fscr 280 36))
@@ -917,29 +903,28 @@
                         (nhs (cond
                                ((fx= kind 2) (fxor depth (fxor 32 (if (huff-want-x2? depth n k fmt r 4096) 80 0))))
                                ((and (fx= kind 3) (fx= (fxand hs-clean 16) 0) (huff-want-x2? depth n k fmt r 2048)) (fxor depth 80))
-                               (t hs-clean))))
-                   (stamp-hdr-wksp fs1 ec kind fmt dstart (fx+ hs k) n nhs))))))))))
+                               (t hs-clean)))
+                        ((s0 (!i32-vec 320)) (i32-vec-set fs1 280 ec))
+                        ((s1 (!i32-vec 320)) (i32-vec-set s0 281 kind))
+                        ((s2 (!i32-vec 320)) (i32-vec-set s1 282 fmt))
+                        ((s3 (!i32-vec 320)) (i32-vec-set s2 283 dstart))
+                        ((s4 (!i32-vec 320)) (i32-vec-set s3 284 (fx+ hs k)))
+                        ((s5 (!i32-vec 320)) (i32-vec-set s4 285 n)))
+                   (i32-vec-set s5 286 nhs))))))))))
+
+  ;; Packs 4 consecutive 12-bit canonical rank offsets from `fscr[b..b+3]` into one 48-bit fixnum word.
+  (defmacro pack-ranks-4 (fscr b)
+    `(fxor (fxand (i32-vec-ref ,fscr ,b) 4095)
+           (fxor (fxshl (fxand (i32-vec-ref ,fscr ,(fx+ b 1)) 4095) 12)
+                 (fxor (fxshl (fxand (i32-vec-ref ,fscr ,(fx+ b 2)) 4095) 24)
+                       (fxshl (fxand (i32-vec-ref ,fscr ,(fx+ b 3)) 4095) 36)))))
 
   ;; Materializes 2^depth canonical htab (!i32-vec 2048) in-place when parse-literals-hdr-wksp set need_htab (bit 5), 0 allocs.
   (def build-huff-tab-wksp ((fscr (&i32-vec 320)) (htab (!i32-vec 2048))) -> (!i32-vec 2048)
     (let ((hs (i32-vec-ref fscr 286)))
-      (if (fx= (fxand hs 32) 0)
-        htab
-        (let* ((depth (fxand hs 15))
-               (last-idx (i32-vec-ref fscr 278))
-               (cfg (fxor (fxand last-idx 255) (fxshl (fx+ depth 1) 12)))
-               (sa (fxor (fxand (i32-vec-ref fscr 257) 4095)
-                         (fxor (fxshl (fxand (i32-vec-ref fscr 258) 4095) 12)
-                               (fxor (fxshl (fxand (i32-vec-ref fscr 259) 4095) 24)
-                                     (fxshl (fxand (i32-vec-ref fscr 260) 4095) 36)))))
-               (sb (fxor (fxand (i32-vec-ref fscr 261) 4095)
-                         (fxor (fxshl (fxand (i32-vec-ref fscr 262) 4095) 12)
-                               (fxor (fxshl (fxand (i32-vec-ref fscr 263) 4095) 24)
-                                     (fxshl (fxand (i32-vec-ref fscr 264) 4095) 36)))))
-               (sc (fxor (fxand (i32-vec-ref fscr 265) 4095)
-                         (fxor (fxshl (fxand (i32-vec-ref fscr 266) 4095) 12)
-                               (fxshl (fxand (i32-vec-ref fscr 267) 4095) 24)))))
-          (fill-htab-loop fscr 0 cfg 0 0 0 sa sb sc htab)))))
+      (if (fx= (fxand hs 32) 0) htab
+        (let ((cfg (fxor (fxand (i32-vec-ref fscr 278) 255) (fxshl (fx+ (fxand hs 15) 1) 12))))
+          (fill-htab-loop htab fscr 0 cfg (pack-ranks-4 fscr 257) (pack-ranks-4 fscr 261) (pack-ranks-4 fscr 265))))))
 
   ;; Materializes fused 26-bit htab2 (!i32-vec 2048) in-place when parse-literals-hdr-wksp set need_htab2 (bit 6), 0 allocs.
   (def build-huff-tab2-wksp ((hstate i64) (htab (&i32-vec 2048)) (htab2 (!i32-vec 2048))) -> (!i32-vec 2048)
@@ -947,15 +932,10 @@
       htab2
       (build-tab2 htab (fx- 11 (fxand hstate 15)) 0 htab2)))
 
-  ;; Copies 2048 i32 entries from src into dst in-place (4x unrolled PWF leaf, 0 allocs) for dictionary seeding.
+  ;; Copies 2048 i32 entries from src into dst in-place (compact PWF leaf, 0 allocs) for dictionary seeding.
   (def- copy-i32-2048 ((src (&i32-vec 2048)) (i i64) (dst (!i32-vec 2048))) -> (!i32-vec 2048)
     (if (fx>= i 2048) dst
-      (let* ((k (fxand i 2044))
-             ((d1 (!i32-vec 2048)) (i32-vec-set dst k (i32-vec-ref src k)))
-             ((d2 (!i32-vec 2048)) (i32-vec-set d1 (fx+ k 1) (i32-vec-ref src (fx+ k 1))))
-             ((d3 (!i32-vec 2048)) (i32-vec-set d2 (fx+ k 2) (i32-vec-ref src (fx+ k 2))))
-             ((d4 (!i32-vec 2048)) (i32-vec-set d3 (fx+ k 3) (i32-vec-ref src (fx+ k 3)))))
-        (copy-i32-2048 src (fx+ i 4) d4))))
+      (let ((k (fxand i 2047))) (copy-i32-2048 src (fx+ i 1) (i32-vec-set dst k (i32-vec-ref src k))))))
 
   ;; Seeds reusable htab or htab2 (!i32-vec 2048) from a prepared dictionary Huff (which = 0 for htab, 1 for htab2).
   (def seed-huff-wksp ((tree Huff) (which i64) (dst (!i32-vec 2048))) -> (!i32-vec 2048)
