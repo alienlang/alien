@@ -1,0 +1,185 @@
+#!/usr/bin/env alien-run
+;;; bench/web/run_extended_bench.aln -- Extended AlienWeb benchmarks against Go (W2 TLS 1.3 + HTTP/2, W5 live CDC with
+;;; 1,000 and 5,000 subscribers, W6 HTTP + database) and Node.js (W7 wasm32 RPC).
+;;; Each sample uses a fresh server and a matched client, and the two arms alternate which one goes first.
+;;; Usage: build/alien-run --lib-dir lib bench/web/run_extended_bench.aln [--help]
+(import sh :as sh)
+(import web_bench_common :as wb)
+
+(type StrList (list str))
+;; Valid sample lines per arm label, newest first.
+(type Samples (map str StrList))
+
+;; Help text; RUNS stays an environment variable, as in the other bench/web scripts.
+(def- usage () -> str
+  (cat "Usage: build/alien-run --lib-dir lib bench/web/run_extended_bench.aln [--help]\n\n"
+       "AlienWeb vs Go on W2, W5 and W6 (needs /usr/bin/go) and vs Node.js on W7 (needs /usr/bin/node).\n"
+       "Environment:\n"
+       "  RUNS=3          samples per arm, 3 or 5; medians are reported\n"
+       "  WORK_DIR=<dir>  parent of the private scratch directory (default: TMPDIR, else /tmp)"))
+
+;; Scratch directory, runs per arm and the timeout(1) path.
+(struct Ctx (work str) (runs i64) (timeout str))
+
+;; One arm of a workload: "Alien" or "Go", with the argv of its server (nil for W5) and its client.
+(struct Side (name str) (server StrList) (client (fn (str str) StrList)))
+
+;; One two-arm workload: label prefix, report title, expected operations, client time limit and both arms.
+(struct Duel (tag str) (title str) (total i64) (secs i64) (alien Side) (go Side))
+
+;; Prefix for every child: matched worker counts, C locale, private files and a soft 8 GiB address-space limit,
+;; so a runaway compiler or fan-out actor fails instead of exhausting the host.
+(def- bounded ((argv StrList)) -> StrList
+  (append (list "/usr/bin/env" "LC_ALL=C" "GOMAXPROCS=4" "ALIEN_ACR_WORKERS=4" "/bin/sh" "-c"
+                "umask 077 && ulimit -S -v 8388608 && exec \"$@\"" "_")
+          argv))
+
+;; Bounded argv under timeout -k 5 <secs>.
+(def- timed ((c Ctx) (secs i64) (argv StrList)) -> StrList
+  (bounded (append (list (ctx-timeout c) "-k" "5" (str secs)) argv)))
+
+;; Path of a build product in the scratch directory.
+(def- out ((c Ctx) (name str)) -> str
+  (cat (ctx-work c) "/" name))
+
+;; Build the Alien and Go programs of one workload.
+(def- build-pair ((c Ctx) (src str) (name str)) -> bool (!io !fs-ro !exec)
+  (progn
+    (wb/run-logged (ctx-work c) (cat "build of " src ".aln") (timed c 300 (wb/alien-argv (cat "bench/web/" src ".aln") (out c (cat name "-alien")))))
+    (wb/run-checked (ctx-work c) (cat "build of " src ".go")
+      (timed c 300 (list "/usr/bin/go" "build" "-o" (out c (cat name "-go")) (cat "bench/web/" src ".go"))))))
+
+;; Check one client line: exact operation count, hex checksum, positive rate and memory, and ordered percentiles.
+(def- valid-sample-p ((line str) (total i64)) -> bool
+  (let ((rate (wb/field line "rps"))
+        (p50 (wb/field line "p50_us"))
+        (p99 (wb/field line "p99_us"))
+        (rss (wb/field line "rss_kib")))
+    (and (equal (wb/field line "total") (str total))
+         (wb/hex-p (wb/field line "checksum"))
+         (wb/decimal-p rate) (f64> (f64 rate) 0.0)
+         (wb/decimal-p p50) (wb/decimal-p p99) (not (f64< (f64 p99) (f64 p50)))
+         (wb/decimal-p rss) (f64> (f64 rss) 0.0))))
+
+;; Run one client and return its sample line, raising with the captured output when it fails.
+(def- run-client ((c Ctx) (label str) (argv StrList)) -> str (!io !fs-ro !exec)
+  (let* ((r (wb/run-job (ctx-work c) argv))
+         (lines (wb/tokens (at r 1) "\n")))
+    (if (equal (at r 2) "") nil (print-err (at r 2)))
+    (if (or (not (fx= (at r 0) 0)) (null lines))
+      (error (cat "FAIL: " label " client (status " (str (at r 0)) ")"))
+      (car lines))))
+
+;; Measure one arm once. A client that does not report server memory gets the server's VmHWM appended.
+(def- measure ((c Ctx) (d Duel) (s Side)) -> str (!io !fs !exec !try !actors)
+  (let ((label (cat (duel-tag d) "-" (side-name s))))
+    (if (null (side-server s))
+      (run-client c label (timed c (duel-secs d) (funcall (side-client s) "" "")))
+      (wb/with-server! (ctx-work c) label 400 0 (bounded (side-server s))
+        (lambda ((srv wb/Server) (ready StrList)) -> str
+          (let ((line (run-client c label (timed c (duel-secs d) (funcall (side-client s) (car ready) (str (wb/server-pid srv)))))))
+            (if (equal (wb/field line "rss_kib") "")
+              (cat line " rss_kib=" (str (wb/tree-hwm-kb (wb/server-root srv))))
+              line)))))))
+
+;; Validate a new sample against the workload's first checksum, log it to stderr and store it.
+(def- add-sample ((d Duel) (s Side) (line str) (all Samples)) -> Samples !io
+  (let* ((label (cat (duel-tag d) "-" (side-name s)))
+         (seen (get-or all "checksum" nil))
+         (sum (wb/field line "checksum")))
+    (cond
+      ((not (valid-sample-p line (duel-total d))) (error (cat "FAIL " label ": invalid sample: " line)))
+      ((and (not (null seen)) (not (equal sum (car seen)))) (error (cat "FAIL " label ": checksum " sum " != " (car seen))))
+      (t (print-err (cat label ": " line))
+         (put (put all "checksum" (list sum)) label (cons line (get-or all label nil)))))))
+
+;; All samples of a workload. Odd runs start with Alien and even runs with Go to reduce fixed-order effects.
+(def- run-pairs ((c Ctx) (d Duel) (i i64) (all Samples)) -> Samples (!io !fs !exec !try !actors)
+  (if (fx> i (ctx-runs c))
+    all
+    (let* ((odd (fx= (fxmod i 2) 1))
+           (one (if odd (duel-alien d) (duel-go d)))
+           (two (if odd (duel-go d) (duel-alien d))))
+      (->> all
+        (add-sample d one (measure c d one))
+        (add-sample d two (measure c d two))
+        (run-pairs c d (fx+ i 1))))))
+
+;; Report lines of one arm: every metric is its own median, as nested bullets.
+(def- arm-report ((label str) (lines StrList) (speedup str)) -> str
+  (cat "- " label ":\n"
+       "  - Median rate/s: " (wb/median-value lines "rps") "\n"
+       "  - Median p50 (us): " (wb/median-value lines "p50_us") "\n"
+       "  - Median p99 (us): " (wb/median-value lines "p99_us") "\n"
+       "  - Median peak RSS (KiB): " (wb/median-value lines "rss_kib") "\n"
+       "  - Speedup vs Go: " speedup))
+
+;; Measure and report one workload.
+(def- run-duel ((c Ctx) (d Duel)) -> bool (!io !fs !exec !try !actors)
+  (let* ((all (run-pairs c d 1 (map)))
+         (a-label (cat (duel-tag d) "-Alien"))
+         (g-label (cat (duel-tag d) "-Go"))
+         (a (get-or all a-label nil))
+         (g (get-or all g-label nil)))
+    (print (cat "\n### " (duel-title d) "\n\nVerified checksum: `" (car (get-or all "checksum" (list ""))) "` (all samples).\n\n"
+                (arm-report a-label a (wb/fmt-ratio3 (wb/median-value a "rps") (wb/median-value g "rps"))) "\n"
+                (arm-report g-label g "1.000x")))))
+
+;; W2: one TLS 1.3 HTTP/2 connection with 16 streams of 128 requests; the Go client reads the server's own peak RSS.
+(def- w2 ((c Ctx)) -> Duel
+  (let ((client (lambda ((port str) (pid str)) -> StrList (list (out c "w2-go") "--client" (ctx-work c) port pid "16" "128"))))
+    (make-duel "W2" "W2: TLS 1.3/H2 dynamic JSON (16 streams, one connection)" 2048 100
+      (make-side "Alien" (list (out c "w2-alien") "--" "serve" (ctx-work c)) client)
+      (make-side "Go" (list (out c "w2-go") "--server" (ctx-work c)) client))))
+
+;; W5: every subscriber receives every commit; both programs hold their publisher and subscribers in one process.
+(def- w5 ((c Ctx) (subs i64)) -> Duel
+  (make-duel (cat "W5-" (str subs)) (cat "W5: CDC patch deliveries (" (str subs) " subscribers, 64 commits)") (fx* subs 64) 150
+    (make-side "Alien" nil (lambda ((_p str) (_q str)) -> StrList (list (out c "w5-alien") "--" (str subs) "64")))
+    (make-side "Go" nil (lambda ((_p str) (_q str)) -> StrList (list (out c "w5-go") (str subs) "64")))))
+
+;; W6: point reads, range reads and writes over a 10,000-row table with 16 clients.
+(def- w6 ((c Ctx)) -> Duel
+  (let ((client (lambda ((port str) (_pid str)) -> StrList (list (out c "w6-go") "--client" port "16" "64"))))
+    (make-duel "W6" "W6: HTTP/1.1 point reads, range reads and writes (10k rows)" 4096 130
+      (make-side "Alien" (list (out c "w6-alien")) client)
+      (make-side "Go" (list (out c "w6-go") "--server") client))))
+
+;; W2, W5 and W6 against Go.
+(def- run-go-duels ((c Ctx)) -> bool (!io !fs !exec !try !actors)
+  (progn
+    (build-pair c "bench_w2_tls_h2" "w2")
+    (build-pair c "bench_w5_live" "w5")
+    (build-pair c "bench_w6_db" "w6")
+    (wb/run-checked (ctx-work c) "W2 certificate" (timed c 30 (list (out c "w2-alien") "--" "cert" (ctx-work c))))
+    (run-duel c (w2 c))
+    (run-duel c (w5 c 1000))
+    (run-duel c (w5 c 5000))
+    (run-duel c (w6 c))))
+
+;; Run the parts whose rival is installed. W7 is a self-contained Node.js harness that manages its own servers and
+;; prints Markdown tables, which become nested bullets like the rest of this report.
+(def- run-all ((c Ctx)) -> i64 (!io !fs !exec !try !actors)
+  (progn
+    (print (cat "## Extended AlienWeb benchmarks (median of " (str (ctx-runs c)) " runs)"))
+    (if (sh/exec-p "/usr/bin/go") (run-go-duels c) (print "[SKIP] W2/W5/W6: /usr/bin/go not found"))
+    (if (sh/exec-p "/usr/bin/node")
+      (wb/run-filtered (ctx-work c) "W7"
+        (bounded (list "/usr/bin/node" "bench/web/bench_w7_wasm.mjs" (ctx-work c) (str (ctx-runs c))))
+        (lambda ((out str)) -> str (wb/table-bullets out)))
+      (print "[SKIP] W7: /usr/bin/node not found"))
+    0))
+
+;; Validate RUNS first, then the two hard requirements, whose absence is a failure and not an empty pass.
+(def- run () -> i64 (!io !fs !exec !try !actors)
+  (let ((runs (wb/env-or "RUNS" "3"))
+        (timeout (wb/find-on-path "timeout")))
+    (cond
+      ((not (wb/has-item runs (list "3" "5"))) (print-err "RUNS must be 3 or 5") 2)
+      ((null timeout) (print "[SKIP] extended suite: timeout not found") 1)
+      ((not (sh/exec-p "build/alien")) (print "[SKIP] extended suite: build/alien not found") 1)
+      (t (wb/with-scratch "alien-web-extended" (lambda ((work str)) -> i64 (run-all (make-ctx work (int runs) timeout))))))))
+
+;; Script entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (wb/bench-main (usage) (lambda () -> i64 (run))))

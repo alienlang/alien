@@ -1,0 +1,462 @@
+#!/usr/bin/env alien-run
+;;; tests/web/run_web_bench_runners_test.aln -- Regression suite of the Pure Alien benchmark runners in bench/web/
+;;; (run_web_bench, run_stacks_bench, run_extended_bench, web_bench_common, w4_page_probe):
+;;;   - no .sh file is left under bench/web/, and the new modules never name pgrep or pkill
+;;;   - every module compiles with --strict-types -O2 --verify-ir
+;;;   - a driver built against web_bench_common checks the pure helpers and stops a dummy process tree (a child, a
+;;;     grandchild, an orphan and a grandchild in its own session) while an unrelated process stays alive
+;;;   - --help, invalid or empty selections (exit 2) and [SKIP] lines for missing tools
+;;;   - the compiled programs without alien-run: from the checkout root, below it and outside it, and never in a loop
+;;;   - with stand-in tools: relative WORK_DIR and GO_BIN, samples without an ordered checksum, and SIGKILL or SIGTERM to
+;;;     the runner, its launcher or the outer runner during a build and during a load, leaving no process and no file
+;;;   - a live run_web_bench.aln: build, serve on loopback, load, exact checksums, teardown, exit 0
+;;;   - a failing server exits 1 with its log, and a killed live runner or launcher leaves nothing behind
+;;; Usage: build/alien-run --lib-dir lib tests/web/run_web_bench_runners_test.aln
+(import sh :as sh)
+
+(type StrList (list str))
+(type Result (tuple i64 str str))
+
+;; Modules under test.
+(def- modules () -> StrList
+  (list "web_bench_common" "w4_page_probe" "run_web_bench" "run_stacks_bench" "run_extended_bench"))
+
+;; True when text holds needle.
+(def- has-text ((text str) (needle str)) -> bool
+  (fx>= (string-find text needle 0) 0))
+
+;; Print one assertion and return the updated failure count.
+(def- chk ((ok bool) (what str) (fails i64)) -> i64 !io
+  (progn (print (cat (if ok "  [PASS] " "  [FAIL] ") what)) (if ok fails (fx+ fails 1))))
+
+;; Check a run's exit status and a text it must print, showing its output on failure.
+(def- chk-run ((r Result) (rc i64) (needle str) (what str) (fails i64)) -> i64 !io
+  (let ((ok (and (fx= (at r 0) rc) (has-text (cat (at r 1) (at r 2)) needle))))
+    (if ok nil (print (cat "    status " (str (at r 0)) ", expected " (str rc) " and: " needle "\n" (at r 1) (at r 2))))
+    (chk ok what fails)))
+
+;; env(1) prefix that clears every setting the runners read, so the caller's environment cannot change a result, and
+;; keeps scratch files below work. ALIEN_SCRIPT_PATH must go too: it names this test, not the runner.
+(def- clean-env ((work str) (settings StrList)) -> StrList
+  (append
+    (list "/usr/bin/env" "-u" "RUNS" "-u" "WORKERS" "-u" "WORKLOADS" "-u" "STACKS" "-u" "ALIEN_ONLY" "-u" "SKIP_C"
+          "-u" "SKIP_GO" "-u" "SKIP_NODE" "-u" "TIMEOUT" "-u" "WORK_DIR" "-u" "GO_BIN" "-u" "PYTHON_BIN"
+          "-u" "ALIEN_SCRIPT_PATH" (cat "TMPDIR=" work))
+    settings))
+
+;; Run one runner through alien-run with "NAME=value" settings and a time limit.
+(def- run-bench ((work str) (name str) (settings StrList) (args StrList)) -> Result (!fs-ro !exec)
+  (sh/exec-timeout 240 nil
+    (append (clean-env work settings)
+      (append (list "build/alien-run" "--lib-dir" "lib" (cat "bench/web/" name ".aln")) args)) ""))
+
+;; Compile each module exactly as the release gate does and check it for tools that match processes by name.
+(def- check-modules ((names StrList) (work str) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null names)
+    fails
+    (let* ((name (car names))
+           (path (cat "bench/web/" name ".aln"))
+           (text (read-file path))
+           (r (sh/exec-timeout 120 nil
+                (list "build/alien" "--lib-dir" "lib" "--strict-types" "-O2" "--verify-ir" "--file" path
+                      "--out-elf" (cat work "/" name ".elf")) "")))
+      (check-modules (cdr names) work
+        (chk-run r 0 "Built" (cat name " compiles with --strict-types -O2 --verify-ir")
+          (chk (not (or (has-text text "pgrep") (has-text text "pkill"))) (cat name " never matches processes by name") fails))))))
+
+;; Pid printed by a child, or nil unless it is a plain number above 1. kill treats 0 and negative numbers as process
+;; groups, so a missing pid must never turn into one of them.
+(def- real-pid ((text (? str))) -> (? i64)
+  (if (or (null text) (equal text "") (fx> (len text) 9) (not (digits-only text 0)))
+    nil
+    (let ((n (int text))) (if (fx> n 1) n nil))))
+
+;; True when every byte from i on is an ASCII digit.
+(def- digits-only ((s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (digits-only s (fx+ i 1)))))
+
+;; Signal one process; false without a pid or when kill fails.
+(def- send-signal ((sig str) (pid (? i64))) -> bool !exec
+  (and (not (null pid)) (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "kill -s \"$1\" \"$2\" 2>/dev/null" "_" sig (str pid)) "") 0) 0)))
+
+;; Hand quoted source over as a list of forms. Its elements have no common static type, so it passes through a map
+;; lookup, as in lib/sh.aln.
+(def- (forms-of a b) ((quoted a)) -> b
+  (get (map 0 quoted) 0))
+
+;; Program that exercises web_bench_common from the inside. It is generated because bench/web is not on the import path
+;; of a test compiled with --lib-dir lib alone.
+(def- driver-forms () -> (list sym)
+  (forms-of '((import web_bench_common :as wb)
+    (type StrList (list str))
+    (def- chk ((what str) (ok bool)) -> bool !io
+      (progn (if ok nil (print (cat "DRIVER-FAIL " what))) ok))
+    (def- samples ((i i64) (acc StrList)) -> StrList
+      (if (fx>= i 16000) acc (samples (fx+ i 1) (cons (cat "id=" (str i) " rps=" (str (fx+ (fxmod (fx* i 7919) 16000) 1)) ".5") acc))))
+    ;; Fastest of several medians in ns, so one descheduled run on a busy host does not count.
+    (def- best-ns ((ls StrList) (left i64) (best i64)) -> i64 !io
+      (if (fx<= left 0) best
+        (let* ((t0 (sys-time-ns)) (v (wb/median-value ls "rps")) (dt (- (sys-time-ns) t0)))
+          (best-ns ls (fx- left 1) (if (and (equal v "8000.5") (< dt best)) dt best)))))
+    (def- line ((rps str) (sum str)) -> str (cat "mode=w1 total=8 rps=" rps " p50_us=1.5 checksum=ab ordered_checksum=" sum))
+    (def- pure-checks () -> bool !io
+      (let ((ls (list (line "9.5" "c1") (line "100.5" "c2") (line "20.0" "c3")))
+            (stat "42 (a b) c) S 7 8 9 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 555 1 1\n"))
+        (and
+          (chk "tokens drop empty pieces" (equal (wb/tokens "a  b\n" " \n") (list "a" "b")))
+          (chk "field matches whole keys" (and (equal (wb/field (car ls) "checksum") "ab") (equal (wb/field (car ls) "sum") "")))
+          (chk "HTTP modes use the ordered checksum"
+            (and (equal (wb/sample-checksum "w1" (car ls)) "c1") (equal (wb/sample-checksum "w4" (car ls)) "c1") (equal (wb/sample-checksum "w8" (car ls)) "c1")))
+          (chk "HTTP modes never fall back to the plain checksum"
+            (and (equal (wb/sample-checksum "w1" (line "1.0" "")) "") (equal (wb/sample-checksum "w8" "mode=w8 checksum=ab") "")))
+          (chk "W3 uses the plain checksum" (equal (wb/sample-checksum "w3" "mode=w3 checksum=5b902f80") "5b902f80"))
+          (chk "median compares numbers" (equal (wb/median-line ls "rps") (line "20.0" "c3")))
+          (chk "even count takes the lower middle" (equal (wb/median-value (cdr ls) "rps") "20.0"))
+          (chk "equal keys keep their order" (equal (wb/median-line (list "id=1 rps=2" "id=2 rps=2" "id=3 rps=1" "id=4 rps=2") "rps") "id=1 rps=2"))
+          (let ((ns (best-ns (samples 0 nil) 5 1000000000)))
+            (chk (cat "median of 16000 samples takes under 0.1 s, took " (str (/ ns 1000)) " us") (< ns 100000000)))
+          (chk "tables become nested bullets"
+            (equal (wb/table-bullets "#### Sizes\n\n| Artifact | Bytes |\n| --- | ---: |\n| a.wasm | 12 |\n| b |  |\n\n|x| <= 1 and | y |\n- 1 -> 3\n")
+                   "#### Sizes\n\n- Artifact: a.wasm\n  - Bytes: 12\n- Artifact: b\n  - Bytes: \n\n- 1 -> 3\n"))
+          (chk "decimal-p" (and (wb/decimal-p "12.5") (not (wb/decimal-p "1.")) (not (wb/decimal-p "nan")) (not (wb/decimal-p ""))))
+          (chk "hex-p" (and (wb/hex-p "0aF") (not (wb/hex-p "0x1")) (not (wb/hex-p ""))))
+          (chk "fmt-ratio3" (and (equal (wb/fmt-ratio3 "3" "2") "1.500x") (equal (wb/fmt-ratio3 "1" "16") "0.063x")))
+          (let ((p (wb/parse-stat stat)))
+            (chk "parse-stat survives ')' in names"
+              (and (not (null p)) (fx= (wb/proc-pid p) 42) (fx= (wb/proc-ppid p) 7) (fx= (wb/proc-sid p) 9) (fx= (wb/proc-start p) 555))))
+          (chk "parse-stat rejects a short row" (null (wb/parse-stat "42 (x) S 1"))))))
+    (def- running-p ((pid i64)) -> bool (!fs-ro !try)
+      (let ((p (wb/proc-get pid))) (and (not (null p)) (not (wb/proc-dead p)))))
+    (def- wait-tree ((root wb/Proc) (want i64) (tries i64)) -> i64 (!fs-ro !try !actors)
+      (let ((n (len (wb/proc-tree root))))
+        (if (or (fx= n want) (fx<= tries 0)) n (progn (wb/nap 20) (wait-tree root want (fx- tries 1))))))
+    (def- tree-checks ((work str) (bystander i64)) -> bool (!io !fs !exec !try !actors)
+      (let* ((script (cat "(sleep 300 & sleep 300; :) & (sleep 300 &) ; setsid sh -c 'sleep 300; :' & "
+                          "trap '' TERM; echo READY 1234 7; while :; do sleep 300; done"))
+             (srv (wb/spawn-server! work (cat work "/tree.log") (list "/bin/sh" "-c" script)))
+             (root (wb/server-root srv))
+             (ready (wb/wait-ready! "tree" srv 100))
+             (n (wait-tree root 8 200))
+             (hwm (wb/tree-hwm-kb root))
+             (other (wb/proc-get bystander)))
+        (wb/stop-server! srv 200)
+        (and
+          (chk "READY words" (equal ready (list "1234" "7")))
+          (chk (cat "tree holds 8 processes, got " (str n)) (fx= n 8))
+          (chk "tree memory is positive" (fx> hwm 0))
+          (chk "tree is gone" (and (null (wb/proc-tree root)) (null (wb/proc-get (wb/proc-pid root)))))
+          (chk "pid record is removed" (null (sys-lstat (cat work "/server.pid"))))
+          (chk "bystander is untouched" (running-p bystander))
+          (if (null other) nil
+            (let ((stale (wb/make-proc (wb/proc-pid other) (wb/proc-ppid other) (wb/proc-sid other) (fx- (wb/proc-start other) 1) nil)))
+              (wb/signal! "KILL" (list stale))
+              (wb/stop-tree! stale 0)
+              (wb/nap 50)
+              (chk "a recycled pid is never signalled" (running-p bystander)))))))
+    (def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+      (let ((args (cdr (sys-argv))))
+        (if (and (pure-checks) (tree-checks (nth 1 args) (int (nth 2 args)))) (progn (print "DRIVER-OK") 0) 1))))))
+
+;; Print the driver one form per line.
+(def- form-lines ((forms (list sym)) (acc str)) -> str
+  (if (null forms) acc (form-lines (cdr forms) (cat acc (format-sexp (car forms)) "\n"))))
+
+;; Build and run the driver next to an unrelated process that must survive it.
+(def- check-driver ((work str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src (cat work "/driver.aln"))
+         (exe (cat work "/driver.elf"))
+         (_w (write-file src (form-lines (driver-forms) "")))
+         (b (sh/exec-timeout 120 nil
+              (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/web" "-O2" "--file" src "--out-elf" exe) ""))
+         (h (proc-spawn (list "/bin/sh" "-c" "echo $$; exec sleep 300 >/dev/null")))
+         (pid (real-pid (proc-read-line h)))
+         (r (cond
+              ((not (fx= (at b 0) 0)) b)
+              ((null pid) (vec 1 "" "the bystander did not report its pid"))
+              (t (sh/exec-timeout 60 nil (append (clean-env work nil) (list exe "--" work (str pid))) "")))))
+    (send-signal "TERM" pid)
+    (proc-wait h)
+    (chk-run r 0 "DRIVER-OK" "helpers and process-tree teardown (orphan, new session, bystander, recycled pid)" fails)))
+
+;; One command-line case: runner, "NAME=value" settings, arguments, expected exit status and output text.
+(struct Case (name str) (settings StrList) (args StrList) (rc i64) (needle str))
+
+;; Settings, help and missing tools; none of these runs may build anything.
+(def- cli-cases ((no-path str) (fake-go str)) -> (list Case)
+  (list (make-case "run_web_bench" nil (list "--help") 0 "ALIEN_ONLY=1")
+        (make-case "run_stacks_bench" nil (list "--help") 0 "Ruby-Puma-Sinatra")
+        (make-case "run_extended_bench" nil (list "-h") 0 "3 or 5")
+        (make-case "run_extended_bench" (list "RUNS=4") nil 2 "RUNS must be 3 or 5")
+        (make-case "run_web_bench" (list "RUNS=0") nil 2 "RUNS must be")
+        (make-case "run_web_bench" (list "WORKLOADS=w2") nil 2 "unknown value w2")
+        (make-case "run_web_bench" (list "SKIP_C=yes") nil 2 "SKIP_C must be 0 or 1")
+        (make-case "run_stacks_bench" (list "STACKS=Perl") nil 2 "unknown value Perl")
+        (make-case "run_stacks_bench" (list "STACKS=,") nil 2 "STACKS names nothing")
+        (make-case "run_stacks_bench" (list "STACKS=  ,  " "WORKLOADS=w1") nil 2 "STACKS names nothing")
+        (make-case "run_web_bench" (list "WORKLOADS= , ") nil 2 "WORKLOADS names nothing")
+        (make-case "run_stacks_bench" (list "STACKS=Py-Flask,Node-Express" "WORKLOADS=w3") nil 2 "select nothing to run")
+        (make-case "run_stacks_bench" (list fake-go "STACKS=Ruby-Puma-Rack" "RUBY_BIN=/nonexistent/ruby" "WORKLOADS=w1") nil 1 "nothing was measured")
+        (make-case "run_web_bench" nil (list "--at-root" "7") 2 "unknown argument --at-root")
+        (make-case "run_web_bench" nil (list "--fast") 2 "unknown argument --fast")
+        (make-case "run_web_bench" (list no-path) nil 0 "[SKIP] loadgen/Go: go not found")
+        (make-case "run_stacks_bench" (list no-path) nil 0 "[SKIP] loadgen: go not found")
+        (make-case "run_extended_bench" (list no-path) nil 1 "[SKIP] extended suite: timeout not found")))
+
+;; Run the command-line cases in order.
+(def- check-cli ((work str) (cases (list Case)) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null cases)
+    fails
+    (let* ((c (car cases))
+           (r (run-bench work (case-name c) (case-settings c) (case-args c)))
+           (what (cat (case-name c) " " (string-join (append (case-settings c) (case-args c)) " ") ": status " (str (case-rc c))
+                      ", " (case-needle c))))
+      (check-cli work (cdr cases) (chk-run r (case-rc c) (case-needle c) what fails)))))
+
+;; Start a compiled runner with RUNS=0 in dir. The time limit catches a restart loop.
+(def- run-elf ((work str) (name str) (dir str) (setting str)) -> Result !exec
+  (sh/exec-in-dir dir nil
+    (append (list "timeout" "-k" "2" "30") (append (clean-env work (list "RUNS=0" setting)) (list (cat work "/" name ".elf")))) ""))
+
+;; Compiled programs started without alien-run, so ALIEN_SCRIPT_PATH is unset or empty: at the checkout root, below it
+;; (the program starts itself again at the root, once) and outside it.
+(def- check-elf ((work str) (names StrList) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null names)
+    fails
+    (let* ((name (car names))
+           (needle (if (equal name "run_extended_bench") "RUNS must be 3 or 5" "RUNS must be an integer"))
+           (what (cat name " as a compiled program: ")))
+      (->> fails
+        (chk-run (run-elf work name "." "WORKERS=4") 2 needle (cat what "RUNS=0 at the checkout root exits 2"))
+        (chk-run (run-elf work name "." "ALIEN_SCRIPT_PATH=") 2 needle (cat what "RUNS=0 with an empty ALIEN_SCRIPT_PATH exits 2"))
+        (chk-run (run-elf work name "bench/web" "WORKERS=4") 2 needle (cat what "RUNS=0 below the checkout root exits 2"))
+        (chk-run (run-elf work name work "WORKERS=4") 1 "from an Alien checkout" (cat what "outside a checkout exits 1"))
+        (check-elf work (cdr names))))))
+
+;; True when the environment block of a process holds the entry, or a path below it.
+(def- env-has ((pid str) (entry str)) -> bool (!fs-ro !try)
+  (let* ((r (xa-try (lambda () -> str (read-file (cat "/proc/" pid "/environ")))))
+         (env (if (eq (at r 0) 'ok) (at r 1) ""))
+         (end (fx+ (string-find env entry 0) (len entry))))
+    (and (has-text env entry) (or (fx>= end (len env)) (fx= (byte env end) 0) (fx= (byte env end) 47)))))
+
+;; Processes started by a run, found by the TMPDIR that clean-env gives only to that run and that all its descendants
+;; inherit (builds and servers get the scratch directory below it): runners, servers, load generators and compilers, whatever their parent or session is by now.
+(def- leaked ((names StrList) (entry str) (acc i64)) -> i64 (!fs-ro !try)
+  (cond ((null names) acc)
+        ((env-has (car names) entry) (leaked (cdr names) entry (fx+ acc 1)))
+        (t (leaked (cdr names) entry acc))))
+
+;; True when no process and no scratch directory of a run is left; polls because a killed runner is cleaned up by its watchdog.
+(def- clean-p ((scratch str) (tries i64)) -> bool (!fs-ro !try !actors)
+  (cond
+    ((and (null (sys-readdir-names scratch)) (fx= (leaked (sys-readdir "/proc") (cat "TMPDIR=" scratch) 0) 0)) t)
+    ((fx<= tries 0) nil)
+    (t (recv-timeout 50) (clean-p scratch (fx- tries 1)))))
+
+;; Directory entries without "." and "..".
+(def- sys-readdir-names ((dir str)) -> StrList !fs-ro
+  (drop-dots (sys-readdir dir) nil))
+
+;; Remove "." and ".." from a directory listing.
+(def- drop-dots ((xs StrList) (acc StrList)) -> StrList
+  (cond ((null xs) acc)
+        ((or (equal (car xs) ".") (equal (car xs) "..")) (drop-dots (cdr xs) acc))
+        (t (drop-dots (cdr xs) (cons (car xs) acc)))))
+
+;; Fresh scratch parent for one scenario.
+(def- fresh-dir ((work str) (name str)) -> str !fs
+  (let ((dir (cat work "/" name)))
+    (sys-mkdir dir)
+    dir))
+
+;; Live AlienWeb run of all four workloads with the documented checksums, then a rival server that cannot start.
+(def- check-live ((work str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (fresh-dir work "live"))
+         (r (run-bench dir "run_web_bench" (list "RUNS=1" "ALIEN_ONLY=1") nil))
+         (out (at r 1))
+         (f1 (chk-run r 0 "[SKIP] Go: ALIEN_ONLY=1" "live web run exits 0" fails))
+         (f2 (chk (and (has-text out " checksum=9d384daea609491a ") (has-text out " checksum=5b902f80 ")
+                       (has-text out " checksum=7eb03ff397c1fd40 ") (has-text out " checksum=23199743cb0209d8 "))
+               "live web run has the W1, W3, W4 and W8a checksums" f1))
+         (f3 (chk (and (has-text out "AlienWeb-O2-N64    | mode=w4 total=3200 rps=") (has-text out " vmhwm_kb=")) "live web run reports N64 and VmHWM" f2))
+         (f4 (chk (clean-p dir 40) "live web run leaves no process or file" f3))
+         (bad (cat work "/bad_python"))
+         (_w (write-file bad "#!/bin/sh\ncase \"$1\" in -c|--version) exit 0;; esac\necho no server today\nsleep 300 &\nexit 3\n"))
+         (_c (sh/chmod 493 bad))
+         (r2 (run-bench dir "run_stacks_bench"
+               (list "RUNS=1" "WORKLOADS=w1" "STACKS=Py-Flask" (cat "PYTHON_BIN=" bad)) nil)))
+    (->> f4
+      (chk-run r2
+        1
+        "FAIL [Py-Flask/w1]: failed to start"
+        "a server that cannot start fails the suite")
+      (chk (has-text (at r2 2) "no server today")
+        "the failed server's log is shown")
+      (chk (clean-p dir 40) "the failed run leaves no process or file"))))
+
+;; Write one executable stand-in tool.
+(def- write-tool ((work str) (name str) (body str)) -> bool (!fs !exec)
+  (let ((path (cat work "/" name)))
+    (write-file path (cat "#!/bin/sh\n" body "\n"))
+    (sh/chmod 493 path)))
+
+;; Shell text that starts a child, an orphan whose parent exits at once and an orphan in its own session, then creates
+;; <TMPDIR of the run>.ready and hangs, like a compiler or load generator that is still busy.
+(def- busy () -> str
+  "sleep 300 & (sleep 300 &); (setsid sleep 300 &); >\"${TMPDIR%/alien-web-*}.ready\"; sleep 300; :")
+
+;; Stand-ins for go (each "go build" installs one load generator, hangs or fails) and for python3 (a server that only
+;; announces its port), which make every failure below deterministic and independent of the installed tools.
+(def- write-stubs ((work str)) -> bool (!fs !exec)
+  (let ((install (lambda ((load str)) -> str (cat "case \"$1\" in build) cp \"" work "/" load "\" \"$3\";; *) echo go stub;; esac")))
+        (sample "echo mode=w1 total=32000 rps=1.0 p50_us=1.0 p99_us=1.0 checksum=ab"))
+    (write-tool work "python" "case \"$1\" in -c|--version) exit 0;; esac\necho READY 1234\nexec sleep 300")
+    (write-tool work "load-busy" (busy))
+    (write-tool work "load-plain" sample)
+    (write-tool work "load-empty" (cat sample " ordered_checksum="))
+    (write-tool work "go-load" (funcall install "load-busy"))
+    (write-tool work "go-plain" (funcall install "load-plain"))
+    (write-tool work "go-empty" (funcall install "load-empty"))
+    (write-tool work "go-build" (busy))
+    (write-tool work "go-fail" "echo \"go-out=$3\"; exit 3")))
+
+;; Settings of a stacks run that uses only stand-ins.
+(def- stub-settings ((work str) (go str)) -> StrList
+  (list (cat "GO_BIN=" work "/" go) (cat "PYTHON_BIN=" work "/python") "STACKS=Py-Flask" "WORKLOADS=w1" "RUNS=1"))
+
+;; Argv of alien-run with absolute paths, which works from any directory.
+(def- abs-argv ((root str) (name str)) -> StrList
+  (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") (cat root "/bench/web/" name ".aln")))
+
+;; Run the stacks suite with a stand-in go from the checkout root.
+(def- run-stub ((work str) (dir str) (go str)) -> Result (!fs-ro !exec)
+  (run-bench dir "run_stacks_bench" (stub-settings work go) nil))
+
+;; HTTP samples without an ordered checksum fail, and relative paths mean the caller's directory, not the checkout.
+(def- check-stubs ((work str) (root str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (fresh-dir work "stubs"))
+         (caller (fresh-dir work "caller"))
+         (rel (cat "relw-" (sh/basename work)))
+         (outside (sh/exec-in-dir caller nil
+                    (append (list "timeout" "-k" "2" "120")
+                      (append (clean-env dir (list (cat "WORK_DIR=" rel) "GO_BIN=../go-fail" "STACKS=Py-Flask"))
+                        (abs-argv root "run_stacks_bench"))) "")))
+    (->> fails
+      (chk-run (run-stub work dir "go-empty") 1 "missing checksum in sample" "an empty ordered_checksum= fails an HTTP workload")
+      (chk-run (run-stub work dir "go-plain") 1 "missing checksum in sample" "an HTTP sample with only checksum= fails")
+      (chk-run outside 1 (cat "go-out=" caller "/" rel "/alien-web-stacks.")
+        "relative WORK_DIR and GO_BIN are resolved in the caller's directory")
+      (chk (and (sh/dir-p (cat caller "/" rel)) (null (sys-readdir-names (cat caller "/" rel))) (null (sys-lstat rel)))
+        "relative WORK_DIR is left empty and never created in the checkout")
+      (chk (clean-p dir 40) "stand-in runs leave no process or file"))))
+
+;; One kill scenario: name, directory to start in (nil for the checkout root), file whose presence means "busy" ("" to
+;; use only the records), settings, record to wait for ("job" or "server"), victim ("runner", "outer" for the runner
+;; that restarted itself in the checkout root, or "launcher" for alien-run) and signal.
+(struct Kill (name str) (cwd (? str)) (ready str) (settings StrList) (record str) (who str) (sig str))
+
+;; Settings of a real AlienWeb run that lasts until it is killed.
+(def- live-settings () -> StrList
+  (list "RUNS=100000" "ALIEN_ONLY=1" "WORKLOADS=w1"))
+
+;; Kill scenarios with stand-ins: during a build and during a load, below the checkout root and outside it.
+(def- stub-kills ((work str)) -> (list Kill)
+  (let ((build (stub-settings work "go-build"))
+        (load (stub-settings work "go-load")))
+    (list (make-kill "build" nil "ready" build "job" "runner" "KILL")
+          (make-kill "load" nil "ready" load "server" "runner" "KILL")
+          (make-kill "load-term" nil "ready" load "server" "runner" "TERM")
+          (make-kill "load-launcher" nil "ready" load "server" "launcher" "KILL")
+          (make-kill "outside-build-launcher" work "ready" build "job" "launcher" "TERM")
+          (make-kill "outside-load-launcher" work "ready" load "server" "launcher" "KILL")
+          (make-kill "outside-load-outer" work "ready" load "server" "outer" "KILL")
+          (make-kill "outside-load-runner" work "ready" load "server" "runner" "KILL"))))
+
+;; Parent of a live process, or nil.
+(def- parent-of ((pid (? i64))) -> (? i64) (!fs-ro !exec)
+  (if (null pid)
+    nil
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "sed -n 's/^PPid:[^0-9]*//p' \"/proc/$1/status\" 2>/dev/null | tr -d '\\n'" "_" (str pid)) "")))
+      (real-pid (at r 1)))))
+
+;; First word of a file that may not exist (yet), as a pid.
+(def- pid-in ((path str)) -> (? i64) (!fs-ro !exec)
+  (real-pid (at (sh/exec-cmd (list "/bin/sh" "-c" "read -r p _ <\"$1\" && printf %s \"$p\"" "_" path) "") 1)))
+
+;; Entry of a directory that begins with prefix, or nil.
+(def- entry-from ((names StrList) (prefix str)) -> (? str)
+  (cond ((null names) nil)
+        ((and (fx>= (len (car names)) (len prefix)) (string-eq-at (car names) 0 prefix)) (car names))
+        (t (entry-from (cdr names) prefix))))
+
+;; Wait until the run is busy in the wanted stage and return the pid of its runner, the parent of the recorded process.
+;; Retries because no process is recorded between two samples; nil after a timeout.
+(def- wait-runner ((dir str) (k Kill) (tries i64)) -> (? i64) (!fs-ro !exec !actors)
+  (let* ((scratch (entry-from (sys-readdir-names dir) "alien-web-"))
+         (record (cat dir "/" (or scratch "") (if (equal (kill-record k) "job") "/jobs/job.pid" "/server.pid")))
+         (ready (or (equal (kill-ready k) "") (sh/file-p (cat dir "." (kill-ready k)))))
+         (runner (if (and ready (not (null scratch))) (parent-of (pid-in record)) nil)))
+    (cond
+      ((not (null runner)) runner)
+      ((fx<= tries 0) nil)
+      (t (recv-timeout 20) (wait-runner dir k (fx- tries 1))))))
+
+;; Kill one process of a busy run and expect that every process and file of the run is gone within ten seconds. A
+;; missing pid fails the check without sending any signal.
+(def- check-kill ((work str) (k Kill) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (fresh-dir work (cat "kill-" (kill-name k))))
+         (root (or (sh/cwd) ""))
+         (name (if (equal (kill-ready k) "") "run_web_bench" "run_stacks_bench"))
+         (h (proc-spawn
+              (append (clean-env dir (kill-settings k))
+                (append (list "/bin/sh" "-c" "echo $$; cd \"$1\" && shift && exec \"$@\" >/dev/null 2>&1" "_" (or (kill-cwd k) root))
+                  (abs-argv root name)))))
+         (launcher (real-pid (proc-read-line h)))
+         (runner (wait-runner dir k 3000))
+         (busy-n (leaked (sys-readdir "/proc") (cat "TMPDIR=" dir) 0))
+         (victim (cond ((null runner) nil)
+                       ((equal (kill-who k) "launcher") launcher)
+                       ((equal (kill-who k) "outer") (parent-of runner))
+                       (t runner)))
+         (sent (send-signal (kill-sig k) victim))
+         (ok (and sent (fx>= busy-n 3) (clean-p dir 200))))
+    (send-signal "TERM" launcher)
+    (proc-wait h)
+    (chk ok (cat "SIG" (kill-sig k) " to the " (kill-who k) (if (equal (kill-who k) "outer") " runner (" " (") (kill-name k) ") leaves none of its " (str busy-n) " processes and no scratch file") fails)))
+
+;; Run the kill scenarios in order.
+(def- check-kills ((work str) (ks (list Kill)) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (if (null ks) fails (check-kills work (cdr ks) (check-kill work (car ks) fails))))
+
+;; Checks that need Go, which builds the load generator of the core runners.
+(def- check-go ((work str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (if (null (sh/which "go"))
+    (progn (print "[SKIP] run_web_bench_runners live runs: go not found") fails)
+    (check-kills work
+      (list (make-kill "live-build" nil "" (live-settings) "job" "runner" "KILL")
+            (make-kill "live-load" nil "" (live-settings) "server" "runner" "KILL")
+            (make-kill "live-launcher" nil "" (live-settings) "server" "launcher" "TERM"))
+      (check-live work fails))))
+
+;; Run every check in one private directory.
+(def- run-checks ((work str)) -> i64 (!io !fs !exec !try !actors)
+  (let ((left (sh/exec-cmd (list "find" "bench/web" "-name" "*.sh") ""))
+        (root (or (sh/cwd) "")))
+    (write-stubs work)
+    (->> (chk (and (fx= (at left 0) 0) (equal (at left 1) "")) "no .sh file under bench/web" 0)
+      (check-modules (modules) work)
+      (check-driver work)
+      (check-elf work (list "run_web_bench" "run_stacks_bench" "run_extended_bench"))
+      (check-cli work (cli-cases (cat "PATH=" work "/empty") (cat "GO_BIN=" work "/go-load")))
+      (check-stubs work root)
+      (check-kills work (stub-kills work))
+      (check-go work))))
+
+;; Entry point; run from the repository root.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (if (not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-run") (sh/dir-p "bench/web")))
+    (progn (print-err "[FAIL] run_web_bench_runners_test: run from the repository root after building the toolchain") 1)
+    (let ((fails (sh/with-temp-dir "alien-web-runners-test" (lambda ((work str)) -> i64 (run-checks work)))))
+      (if (fx= fails 0)
+        (progn (print "PASS run_web_bench_runners_test") 0)
+        (progn (print (cat "[FAIL] run_web_bench_runners_test: " (str fails) " failed")) 1)))))

@@ -1,0 +1,234 @@
+#!/usr/bin/env alien-run
+;;; bench/web/run_stacks_bench.aln -- Matched benchmark of AlienWeb and 13 popular web stacks: C -O3, Rust -O3, Go, Bun,
+;;; Node.js (raw, Fastify, Express), Python (FastAPI, aiohttp, Flask, Django) and Ruby Puma (Rack, Sinatra).
+;;; Every stack runs four workers and gets the same load generator, request budgets and checksum checks. A stack
+;;; whose tool or package is missing prints [SKIP] and is left out of the results.
+;;; Usage: build/alien-run --lib-dir lib bench/web/run_stacks_bench.aln [--help]
+(import sh :as sh)
+(import web_bench_common :as wb)
+
+(type StrList (list str))
+(type Arms (list wb/Arm))
+
+;; Help text; the settings are environment variables, as in the other bench/web scripts.
+(def- usage () -> str
+  (cat "Usage: build/alien-run --lib-dir lib bench/web/run_stacks_bench.aln [--help]\n\n"
+       "AlienWeb vs 13 web stacks on W1, W3, W4 and W8a. Go is required for the load generator.\n"
+       "Environment:\n"
+       "  RUNS=3          samples per stack; the median by throughput is reported\n"
+       "  STACKS=...      comma list of: " (string-join (stack-names) ", ") "\n"
+       "  WORKLOADS=...   comma list of w1, w3, w4, w8a (default: all)\n"
+       "  GO_BIN, GCC_BIN, RUSTC_BIN, BUN_BIN, NODE_BIN, PYTHON_BIN, RUBY_BIN   tools to use instead of PATH\n"
+       "  TIMEOUT=<secs>  limit each build and load generator run (default: no extra limit)\n"
+       "  WORK_DIR=<dir>  parent of the private scratch directory (default: TMPDIR, else /tmp)"))
+
+;; Stack labels in report order.
+(def- stack-names () -> StrList
+  (list "AlienWeb-O2" "C-gcc-O3" "Rust-O3" "Go" "Bun" "Node.js-raw" "Node-Fastify" "Node-Express"
+        "Py-FastAPI" "Py-aiohttp" "Py-Flask" "Py-Django" "Ruby-Puma-Rack" "Ruby-Puma-Sinatra"))
+
+;; Settings shared by all detection steps: scratch directory, TIMEOUT prefix, Go binary and selected stacks.
+(struct Ctx (work str) (limit StrList) (go str) (stacks StrList))
+
+;; A framework stack: label, --framework name, probe program that loads its packages, and the reason printed on a miss.
+(struct Framework (label str) (name str) (probe str) (miss str))
+
+;; Path of a build product in the scratch directory.
+(def- out ((c Ctx) (name str)) -> str
+  (cat (ctx-work c) "/" name))
+
+;; Build bench/web/<name>.aln into the scratch directory.
+(def- build-alien ((c Ctx) (name str)) -> bool (!io !fs-ro !exec)
+  (wb/run-checked (ctx-work c) (cat "build of " name)
+    (append (ctx-limit c) (wb/alien-argv (cat "bench/web/" name ".aln") (out c name)))))
+
+;; True when STACKS selects the label.
+(def- wanted ((c Ctx) (label str)) -> bool
+  (wb/has-item label (ctx-stacks c)))
+
+;; True when STACKS selects at least one of the frameworks.
+(def- any-wanted ((c Ctx) (fs (list Framework))) -> bool
+  (and (not (null fs)) (or (wanted c (framework-label (car fs))) (any-wanted c (cdr fs)))))
+
+;; Print the standard skip line and return no arms.
+(def- skip ((label str) (why str)) -> Arms !io
+  (progn (print (cat "[SKIP] " label ": " why)) nil))
+
+;; Build a compiled stack, or skip it when its compiler is missing.
+(def- compiled ((c Ctx) (label str) (tool str) (path (? str)) (flags StrList) (arm wb/Arm)) -> Arms (!io !fs-ro !exec)
+  (cond
+    ((not (wanted c label)) nil)
+    ((null path) (skip label (cat tool " not found")))
+    (t (wb/run-checked (ctx-work c) (cat "build of " label) (append (ctx-limit c) (cons path flags))) (list arm))))
+
+;; True when a runtime path names an executable file, as [ -x ] did.
+(def- usable ((path (? str))) -> bool !fs-ro
+  (and (not (null path)) (sh/file-p path) (sh/exec-p path)))
+
+;; Arms of the selected frameworks whose packages load; the others print why they are left out.
+(def- framework-arms ((c Ctx) (run StrList) (eval-flag str) (script str) (where str) (fs (list Framework)) (acc Arms)) -> Arms (!io !fs-ro !exec)
+  (if (null fs)
+    (reverse acc)
+    (let* ((f (car fs))
+           (label (framework-label f)))
+      (framework-arms c run eval-flag script where (cdr fs)
+        (cond
+          ((not (wanted c label)) acc)
+          ((not (fx= (at (wb/run-job (ctx-work c) (list (car run) eval-flag (framework-probe f))) 0) 0))
+           (skip label (cat (framework-miss f) where))
+           acc)
+          (t (cons (wb/http-arm label
+                     (append run (list script (cat "--framework=" (framework-name f)) "--port=0" "--workers=4")))
+                   acc)))))))
+
+;; Compiled stacks: AlienWeb, C, Rust and Go.
+(def- native-arms ((c Ctx) (gcc (? str)) (rustc (? str))) -> Arms (!io !fs-ro !exec)
+  (let ((alien
+          (cond
+            ((and (wanted c "AlienWeb-O2") (sh/exec-p "build/alien"))
+             (progn
+               (print "Building AlienWeb benchmark binary (--acr --strict-types -O2)...")
+               (build-alien c "bench_web_alien")
+               (list (wb/raw-arm "AlienWeb-O2" (list "/usr/bin/env" "ALIEN_ACR_WORKERS=4" (out c "bench_web_alien") "--") "kv" nil))))
+            ((wanted c "AlienWeb-O2")
+             (skip "AlienWeb-O2" "build/alien not found"))
+            (t nil))))
+    (append alien
+      (append (compiled c "C-gcc-O3" "gcc" gcc (list "-O3" "-pthread" "bench/web/bench_web_c.c" "-o" (out c "bench_web_c"))
+                (wb/raw-arm "C-gcc-O3" (list (out c "bench_web_c")) "http" nil))
+        (append (compiled c "Rust-O3" "rustc" rustc (list "-C" "opt-level=3" "bench/web/bench_web_rust.rs" "-o" (out c "bench_web_rust"))
+                  (wb/raw-arm "Rust-O3" (list (out c "bench_web_rust")) "http" nil))
+          (compiled c "Go" "go" (ctx-go c) (list "build" "-o" (out c "bench_web_go") "bench/web/bench_web_go.go")
+            (wb/raw-arm "Go" (list (out c "bench_web_go")) "http" nil)))))))
+
+;; Bun and the raw Node.js server: one script each, no packages.
+(def- script-arm ((c Ctx) (label str) (path (? str)) (script str)) -> Arms !fs-ro
+  (if (and (wanted c label) (not (null path)) (usable path)) (list (wb/raw-arm label (list path script) "http" nil)) nil))
+
+;; Node.js frameworks, resolved like any require() from the checkout root (NODE_PATH is honored).
+(def- node-frameworks () -> (list Framework)
+  (list (make-framework "Node-Fastify" "fastify" "require('fastify')" "fastify package not found (install fastify or set NODE_PATH)")
+        (make-framework "Node-Express" "express" "require('express')" "express package not found (install express or set NODE_PATH)")))
+
+;; Python frameworks with the packages each one imports.
+(def- python-frameworks () -> (list Framework)
+  (list (make-framework "Py-FastAPI" "fastapi" "import fastapi, uvicorn, jinja2" "fastapi/uvicorn/jinja2 not found")
+        (make-framework "Py-aiohttp" "aiohttp" "import aiohttp, jinja2" "aiohttp/jinja2 not found")
+        (make-framework "Py-Flask" "flask" "import flask, gunicorn, jinja2" "flask/gunicorn/jinja2 not found")
+        (make-framework "Py-Django" "django" "import django, gunicorn" "django/gunicorn not found")))
+
+;; Ruby frameworks with the gems each one requires.
+(def- ruby-frameworks () -> (list Framework)
+  (list (make-framework "Ruby-Puma-Rack" "rack" "require 'puma'; require 'rack'" "puma/rack gems not found")
+        (make-framework "Ruby-Puma-Sinatra" "sinatra" "require 'puma'; require 'sinatra/base'" "puma/sinatra gems not found")))
+
+;; All frameworks of one runtime, or a single skip line when the runtime itself is missing.
+(def- runtime-arms ((c Ctx) (path (? str)) (flags StrList) (eval-flag str) (script str) (fs (list Framework)) (family str) (why str)) -> Arms (!io !fs-ro !exec)
+  (cond
+    ((not (any-wanted c fs)) nil)
+    ((or (null path) (not (usable path))) (skip family why))
+    (t (framework-arms c (cons path flags) eval-flag script (if (equal eval-flag "-e") "" (cat " in " path)) fs nil))))
+
+;; First line a tool prints on stdout, else on stderr.
+(def- first-line ((c Ctx) (argv StrList)) -> str (!fs-ro !exec)
+  (let* ((r (wb/run-job (ctx-work c) argv))
+         (lines (append (wb/tokens (at r 1) "\n") (wb/tokens (at r 2) "\n"))))
+    (if (null lines) "unknown" (car lines))))
+
+;; Print one version row when any arm in the report uses the tool.
+(def- version ((c Ctx) (show bool) (name str) (argv StrList)) -> bool (!io !fs-ro !exec)
+  (if show (print (cat (sub (cat name "        ") 0 8) (first-line c argv))) nil))
+
+;; True when some arm label begins with prefix.
+(def- has-arm ((prefix str) (arms Arms)) -> bool
+  (and (not (null arms)) (or (wb/starts-with (wb/arm-label (car arms)) prefix) (has-arm prefix (cdr arms)))))
+
+;; Report the exact toolchains behind the results.
+(def- print-versions ((c Ctx) (arms Arms) (gcc str) (rustc str) (bun str) (node str) (python str) (ruby StrList)) -> bool (!io !fs-ro !exec)
+  (progn
+    (print "=== Detected Versions ===")
+    (version c (has-arm "C-gcc" arms) "C:" (list gcc "--version"))
+    (version c (has-arm "Rust" arms) "Rust:" (list rustc "--version"))
+    (version c t "Go:" (list (ctx-go c) "version"))
+    (version c (has-arm "Bun" arms) "Bun:" (list bun "--version"))
+    (version c (has-arm "Node" arms) "Node:" (list node "--version"))
+    (version c (has-arm "Node-Fastify" arms) "Fastify:" (list node "-e" "console.log(require('fastify/package.json').version)"))
+    (version c (has-arm "Node-Express" arms) "Express:" (list node "-e" "console.log(require('express/package.json').version)"))
+    (version c (and (any-wanted c (python-frameworks)) (usable python)) "Python:" (list python "--version"))
+    (version c (and (any-wanted c (ruby-frameworks)) (usable (car ruby))) "Ruby:" (append ruby (list "--version")))))
+
+;; Build the page probe that ties the three W4 checksum groups together, or skip that check without a compiler.
+(def- build-probe ((c Ctx) (workloads (list wb/Workload))) -> str (!io !fs-ro !exec)
+  (cond
+    ((null workloads) "")
+    ((not (equal (wb/workload-mode (car workloads)) "w4")) (build-probe c (cdr workloads)))
+    ((not (sh/exec-p "build/alien")) (print "[SKIP] W4 page cross-check: build/alien not found") "")
+    (t (build-alien c "w4_page_probe") (out c "w4_page_probe"))))
+
+;; Detect and build every selected stack, then measure them.
+(def- run-all ((c Ctx) (runs i64) (workloads (list wb/Workload))) -> i64 (!io !fs !exec !try !actors)
+  (let* ((_b (print "Building shared load generator..."))
+         (_l (wb/run-checked (ctx-work c) "build of the load generator"
+               (append (ctx-limit c) (list (ctx-go c) "build" "-o" (out c "loadgen") "bench/web/loadgen.go"))))
+         (gcc (wb/find-tool "GCC_BIN" "gcc"))
+         (rustc (wb/find-tool "RUSTC_BIN" "rustc"))
+         (bun (wb/find-tool "BUN_BIN" "bun"))
+         (node (if (equal (wb/env-or "NODE_BIN" "") "") (wb/find-node (ctx-work c)) (wb/find-tool "NODE_BIN" "node")))
+         (py3 (wb/find-tool "PYTHON_BIN" "python3"))
+         (python (if (null py3) (wb/find-on-path "python") py3))
+         (ruby (wb/find-tool "RUBY_BIN" "ruby"))
+         (yjit (if (and (any-wanted c (ruby-frameworks)) (not (null ruby)) (usable ruby)
+                        (fx= (at (wb/run-job (ctx-work c) (list ruby "--yjit" "-e" "exit 0")) 0) 0))
+                 (list "--yjit") nil))
+         (native (native-arms c gcc rustc))
+         (bun-arms (if (and (wanted c "Bun") (not (usable bun)))
+                     (skip "Bun" "bun not found (set BUN_BIN or install bun)")
+                     (script-arm c "Bun" bun "bench/web/bench_web_bun.mjs")))
+         (node-arms (script-arm c "Node.js-raw" node "bench/web/bench_web_node.mjs"))
+         (nodefw (cond
+                   ((usable node)
+                    (runtime-arms c node nil "-e" "bench/web/bench_web_node_frameworks.mjs" (node-frameworks) "Node.js" "node not found"))
+                   ((or (wanted c "Node.js-raw") (any-wanted c (node-frameworks))) (skip "Node.js" "node not found"))
+                   (t nil)))
+         (pyfw (runtime-arms c python nil "-c" "bench/web/bench_web_python.py" (python-frameworks) "Python stacks" "python3 not found (set PYTHON_BIN)"))
+         (rubyfw (runtime-arms c ruby yjit "-e" "bench/web/bench_web_ruby.rb" (ruby-frameworks) "Ruby stacks" "ruby not found (set RUBY_BIN)"))
+         (arms (append native (append bun-arms (append node-arms (append nodefw (append pyfw rubyfw))))))
+         (probe (build-probe c workloads)))
+    (print-versions c arms (or gcc "") (or rustc "") (or bun "") (or node "") (or python "") (cons (or ruby "") yjit))
+    (wb/run-suites (wb/make-suite (ctx-work c) runs (append (ctx-limit c) (list (out c "loadgen"))) 20 300 4 "\n" probe)
+      workloads arms)))
+
+;; False when only HTTP frameworks are selected and the only workload is raw-TCP W3, which none of them serves.
+(def- runnable-p ((stacks StrList) (workloads (list wb/Workload))) -> bool
+  (or (not (null (cdr workloads)))
+      (not (equal (wb/workload-mode (car workloads)) "w3"))
+      (raw-stack-p stacks)))
+
+;; True when a selected stack is not a framework, so it has a raw server.
+(def- raw-stack-p ((stacks StrList)) -> bool
+  (and (not (null stacks))
+       (or (not (framework-p (car stacks) (append (node-frameworks) (append (python-frameworks) (ruby-frameworks)))))
+           (raw-stack-p (cdr stacks)))))
+
+;; True when the label names one of the frameworks.
+(def- framework-p ((label str) (fs (list Framework))) -> bool
+  (and (not (null fs)) (or (equal label (framework-label (car fs))) (framework-p label (cdr fs)))))
+
+;; Validate the settings, then run in a scratch directory. A missing Go skips the suite with status 0.
+(def- run () -> i64 (!io !fs !exec !try !actors)
+  (let ((runs (wb/env-count "RUNS" "3" 1000000))
+        (stacks (wb/env-names "STACKS" (stack-names)))
+        (workloads (wb/parse-workloads))
+        (limit (wb/time-limit))
+        (go (wb/find-tool "GO_BIN" "go")))
+    (cond
+      ((not (runnable-p stacks workloads))
+       (print-err (cat "usage: STACKS and WORKLOADS select nothing to run: w3 is raw TCP and " (string-join stacks ", ") " serve only HTTP"))
+       2)
+      ((null go) (print "[SKIP] loadgen: go not found (set GO_BIN or install go)") 0)
+      (t (wb/with-scratch "alien-web-stacks"
+        (lambda ((work str)) -> i64 (run-all (make-ctx work limit go stacks) runs workloads)))))))
+
+;; Script entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (wb/bench-main (usage) (lambda () -> i64 (run))))

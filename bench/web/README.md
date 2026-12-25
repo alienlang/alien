@@ -15,7 +15,7 @@ See also:
 
 ## Workloads
 
-### Core suite (`run_web_bench.sh`) and 14-stack suite (`run_stacks_bench.sh`)
+### Core suite (`run_web_bench.aln`) and 14-stack suite (`run_stacks_bench.aln`)
 
 All four HTTP and RPC workloads share the raw-TCP `TCP_NODELAY` keep-alive load generator [`loadgen.go`](loadgen.go). Its `bench` mode (used by [`bench/alien_os/uk_web`](../alien_os/uk_web/README.md)) spawns the server itself; it clears an inherited `PR_SET_THP_DISABLE` first, so every spawned server may use transparent huge pages, and reports the server's `THP_enabled` as `srv_thp`. The suites below start their servers themselves and are unaffected.
 
@@ -24,7 +24,7 @@ All four HTTP and RPC workloads share the raw-TCP `TCP_NODELAY` keep-alive load 
 - **W4 (Auto-Escaped SSR HTML, 100-Row Table)**: `GET /table/:page` (`32` clients x `100` pages = `3,200` pages, `320,000` escaped rows) rendering adversarial text (`User <id> & "quote" 'x'`) and URL validation (blocking `java\tscript:alert(1)` as `#blocked-url`). AlienWeb is measured with the default 16 KiB ACR nursery and, in the core suite, with `ALIEN_ACR_NURSERY_KB=64` (`N64`).
 - **W8a (Full-Stack HTTP + 10k In-Memory KV)**: `GET /kv/:id` (`64` clients x `500` requests = `32,000` requests) serving live key lookups from a 10,000-entry in-memory store. This is not a durable database measurement (see W6).
 
-### Extended suite (`run_extended_bench.sh`, `bench_w2b_h3.aln`)
+### Extended suite (`run_extended_bench.aln`, `bench_w2b_h3.aln`)
 
 Each sample starts fresh loopback servers and a matched client; Alien and Go arms alternate order between runs.
 
@@ -120,7 +120,7 @@ Measured with `RUNS=5 ./bench/web/run_web_bench.sh` on commit `1267bed013` (GCC 
 
 ## Popular Web Stacks (14 stacks, median of 3 runs, `W=4`)
 
-`./bench/web/run_stacks_bench.sh` runs AlienWeb against 13 other stacks with the same load generator, the same request budgets and the same checksum checks.
+[`run_stacks_bench.aln`](run_stacks_bench.aln) runs AlienWeb against 13 other stacks with the same load generator, the same request budgets and the same checksum checks.
 
 ### Stacks and versions
 
@@ -274,13 +274,16 @@ AlienWeb peaks at 4.86 MB (W1), 3.69 MB (W4) and 6.30 MB (W8a). On W1 its `p99` 
 
 ```sh
 # All 14 stacks, W1, W3, W4 and W8a, median of 3 runs (RUNS overrides the run count)
-./bench/web/run_stacks_bench.sh
-RUNS=5 ./bench/web/run_stacks_bench.sh
+./build/alien-run --lib-dir lib bench/web/run_stacks_bench.aln
+RUNS=5 ./build/alien-run --lib-dir lib bench/web/run_stacks_bench.aln
+
+# Only some stacks and workloads
+STACKS=AlienWeb-O2,Rust-O3,Bun WORKLOADS=w1,w4 ./build/alien-run --lib-dir lib bench/web/run_stacks_bench.aln
 
 # Point the runner at specific toolchains instead of PATH
 GO_BIN=/usr/bin/go RUSTC_BIN=$HOME/.cargo/bin/rustc BUN_BIN=$HOME/.bun/bin/bun \
   NODE_BIN=/usr/bin/node PYTHON_BIN=/usr/bin/python3 RUBY_BIN=/usr/bin/ruby \
-  ./bench/web/run_stacks_bench.sh
+  ./build/alien-run --lib-dir lib bench/web/run_stacks_bench.aln
 ```
 
 Go is required for the shared load generator (the runner prints `[SKIP] loadgen: go not found` and exits otherwise). Every other stack is optional: a missing compiler, runtime, npm package (`fastify`, `express`; `NODE_PATH` is honored), Python package (`fastapi`, `uvicorn`, `aiohttp`, `flask`, `gunicorn`, `django`, `jinja2`) or Ruby gem (`puma`, `rack`, `sinatra`) prints `[SKIP] <stack>: <tool> not found` and that arm is left out of the results instead of being reported as a pass. The runner prints the detected versions first and kills every server's whole process tree after each sample.
@@ -408,13 +411,13 @@ These are measured causes outside the web adapter, recorded so they are fixed in
 
 ```sh
 # Core suite: W1, W3, W4 (default and N64), W8a vs. C -O3, Go and Node.js (RUNS defaults to 5)
-./bench/web/run_web_bench.sh
+./build/alien-run --lib-dir lib bench/web/run_web_bench.aln
 
 # 14 popular web stacks: W1, W3, W4, W8a (RUNS defaults to 3)
-./bench/web/run_stacks_bench.sh
+./build/alien-run --lib-dir lib bench/web/run_stacks_bench.aln
 
 # Extended suite: W2, W5 (1,000 and 5,000 subscribers), W6 vs. Go, and W7 vs. Node.js (RUNS=3 or 5, default 3)
-RUNS=3 ./bench/web/run_extended_bench.sh
+RUNS=3 ./build/alien-run --lib-dir lib bench/web/run_extended_bench.aln
 
 # W2b: HTTP/3 + QUIC (default 3 runs, 16 lanes, 128 calls per lane)
 ./build/alien --acr --strict-types -O2 --lib-dir lib --file bench/web/bench_w2b_h3.aln --out-elf /tmp/w2b
@@ -424,4 +427,13 @@ RUNS=3 ./bench/web/run_extended_bench.sh
 ./bench/web/profile_web.aln w1 w3 w4 w8a
 ```
 
-`run_web_bench.sh` needs Go for the load generator; the C and Node.js arms need `gcc` and `node`. `run_extended_bench.sh` needs `/usr/bin/go` for W2, W5 and W6 and `/usr/bin/node` for W7. `bench_w2b_h3.aln` needs only `build/alien`. `profile_web.aln` accepts `TARGETS`, `PROFILE_SCALE`, `WORK_DIR`, `SKIP_STRACE=1` and `SKIP_PERF_REC=1`. Each script prints `[SKIP] <check>: <tool> not found` for a missing tool instead of reporting a pass.
+`run_web_bench.aln` needs Go for the load generator; the C and Node.js arms need `gcc` and `node`. `run_extended_bench.aln` needs `/usr/bin/go` for W2, W5 and W6 and `/usr/bin/node` for W7. `bench_w2b_h3.aln` needs only `build/alien`. `profile_web.aln` accepts `TARGETS`, `PROFILE_SCALE`, `WORK_DIR`, `SKIP_STRACE=1` and `SKIP_PERF_REC=1`. Each script prints `[SKIP] <check>: <tool> not found` for a missing tool instead of reporting a pass.
+
+The three runners share [`web_bench_common.aln`](web_bench_common.aln) and list their settings with `--help`:
+
+- **All three**: `RUNS`, and `WORK_DIR` (parent of a private scratch directory that is always removed; a relative path means the caller's directory).
+- **Core and 14-stack suites**: `WORKLOADS` (such as `w1,w8a`) and `TIMEOUT` (seconds per build or load run).
+- **Core suite**: `ALIEN_ONLY=1`, `SKIP_C=1`, `SKIP_GO=1`, `SKIP_NODE=1`, and `WORKERS` for AlienWeb and C (Go and Node.js are fixed at 4 workers and skipped otherwise).
+- **14-stack suite**: `STACKS` and the `*_BIN` overrides shown above.
+
+A build failure, a server that does not start, a missing or different checksum (HTTP workloads need `ordered_checksum`), or a run in which no server could be measured exits 1. An invalid setting, an empty selection such as `STACKS=,`, or HTTP-only stacks with only `WORKLOADS=w3` exits 2. Servers are stopped through their process tree in `/proc`. When a signal kills the runner or `alien-run`, a watchdog also stops running builds and load generators. [`tests/web/run_web_bench_runners_test.aln`](../../tests/web/run_web_bench_runners_test.aln) covers all of this.

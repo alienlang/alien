@@ -247,7 +247,7 @@ The core suite is the median of 5 runs; the 14-stack and extended suites are the
 
 ### Popular web frameworks (14 stacks, median of 3)
 
-Same load generator, request budgets, and checksums for every stack (`./bench/web/run_stacks_bench.sh`). W3 is raw-TCP only and is reported in the core suite above; Ruby rows (`*`) come from a matched `W=4` run with Ruby gems installed.
+Same load generator, request budgets, and checksums for every stack ([`run_stacks_bench.aln`](../bench/web/run_stacks_bench.aln)). W3 is raw-TCP only and is reported in the core suite above; Ruby rows (`*`) come from a matched `W=4` run with Ruby gems installed.
 
 **Headline results:**
 - **W1 JSON API:** **571,058 req/s** (**1.01x** Rust `-O3` with `p99` 318.6 vs. 402.9 us; **1.79x** Bun, **2.71x** Go, **5.28x** Fastify, **6.94x** aiohttp, **46.9x** FastAPI, **262x** Django).
@@ -406,9 +406,9 @@ It compares AlienWeb + AlienDB against Go, Bun, Node.js, and Python + SQLite on 
 For a standalone strict-typed AlienWeb + AlienDB starter service with a built-in `--self-test`, see [`examples/web/starter_api.aln`](../examples/web/starter_api.aln).
 
 ```bash
-./bench/web/run_web_bench.sh              # W1, W3, W4 (default and 64 KiB nursery), W8a
-./bench/web/run_stacks_bench.sh           # 14 stacks: W1, W3, W4, W8a
-RUNS=3 ./bench/web/run_extended_bench.sh  # W2, W5, W6, W7
+./build/alien-run --lib-dir lib bench/web/run_web_bench.aln              # W1, W3, W4 (default and 64 KiB nursery), W8a
+./build/alien-run --lib-dir lib bench/web/run_stacks_bench.aln           # 14 stacks: W1, W3, W4, W8a
+RUNS=3 ./build/alien-run --lib-dir lib bench/web/run_extended_bench.aln  # W2, W5, W6, W7
 ./build/alien --acr --strict-types -O2 --lib-dir lib --file bench/web/bench_w2b_h3.aln --out-elf /tmp/w2b && /tmp/w2b  # W2b
 ./bench/web/profile_web.aln w1 w3 w4 w8a  # perf/strace profile of AlienWeb vs. C -O3
 ./bench/web/techempower/run_te_bench.aln -- /tmp/te-results.json  # 5-endpoint TechEmpower-style HTTP+DB suite
