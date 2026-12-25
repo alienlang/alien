@@ -283,14 +283,14 @@ CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, uns
     mock_log_call("cuLaunchKernel");
     if (sh > (unsigned)f->max_dynamic_smem || !kp) return CUDA_ERROR_INVALID_VALUE;
     DfOp *o = (DfOp *)df_alloc(sizeof(DfOp));
-    if (strcmp(f->name, "alien_bulk_param_scatter") == 0) {
+    if (!strcmp(f->name, "alien_bulk_param_scatter")) {
         o->kind = DF_PSCATTER; o->snap = (unsigned char *)df_alloc(4096u); memcpy(o->snap, kp[0], 4096u); o->grid = gx;
-    } else if (strcmp(f->name, "alien_bulk_scatter") == 0) {
+    } else if (!strcmp(f->name, "alien_bulk_scatter")) {
         o->kind = DF_SCATTER; memcpy(&o->staging, kp[0], 8); memcpy(&o->table, kp[1], 8); o->grid = gx;
     } else {
         o->kind = DF_KERNEL; o->node.kind = MOCK_NODE_LAUNCH; o->node.func = f;
         o->node.gx = gx; o->node.gy = gy; o->node.gz = gz; o->node.bx = bx; o->node.by = by; o->node.bz = bz;
-        mock_snapshot_params(&o->node, f->name, kp);
+        mock_cu_fs_snapshot_params(&o->node, f->name, kp);
     }
     df_fs_stream_push(df_st(s), o); return CUDA_SUCCESS;
 }

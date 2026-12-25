@@ -522,7 +522,10 @@
                                    "ncclAllGather"
                                    "ncclReduceScatter"
                                    "ncclBroadcast"
-                                   "ncclCommDestroy"))
+                                   "ncclCommAbort"))
+      ;; A CPU session (mock only) has no CUDA stream to drain, so teardown must abort the communicator.
+      (assert-true "nccl.log undrainable teardown never calls ncclCommDestroy"
+                   (not (strx/contains log-txt "ncclCommDestroy")))
       (print "  [OK] Mock libnccl.so ABI gate (exact ordered NCCL call sequence)")
       t)))
 
