@@ -192,7 +192,10 @@ Contracts are checked statically by the [native verifier](verification-and-secur
 enum option<a> { none(), some(val: a) }
 
 /// Extracts a positive payload, falling back to a non-negative default.
-pub fn `unwrap-positive`(opt: option<i64>, fallback: i64 where fallback >= 0) -> (i64 where result >= 0) {
+pub fn unwrap_positive(
+  opt: option<i64>,
+  fallback: i64 where fallback >= 0
+) -> (i64 where result >= 0) {
   match opt {
     none => fallback,
     some(v) if v > 0 => v,
@@ -200,7 +203,9 @@ pub fn `unwrap-positive`(opt: option<i64>, fallback: i64 where fallback >= 0) ->
   }
 }
 
-pub fn demo() -> (i64 where result >= 0) { `unwrap-positive`(some(42), 0) + `unwrap-positive`(none(), 7) }
+pub fn demo() -> (i64 where result >= 0) {
+  unwrap_positive(some(42), 0) + unwrap_positive(none(), 7)
+}
 ```
 
 </details>
@@ -254,7 +259,12 @@ theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `debit-safe`(balance: i64 where balance >= 0, spend: i64 where spend >= 0) -> (i64 where result >= 0 && result <= balance) { if spend > balance { 0 } else { balance - spend } } // dropping the `if` fails --verify / --verify-native
+pub fn debit_safe(
+  balance: i64 where balance >= 0,
+  spend: i64 where spend >= 0
+) -> (i64 where result >= 0 && result <= balance) {
+  if spend > balance { 0 } else { balance - spend }
+} // dropping the `if` fails --verify / --verify-native
 ```
 
 </details>
@@ -303,13 +313,22 @@ type scores = map<str, i64>;
 
 pub fn swap<a, b>(p: pair<a, b>) -> pair<b, a> { cons(cdr(p), car(p)) }
 
-pub fn `total-pair`(scores: scores, k1: str, k2: str) -> result<i64, str> {
-  `let-result`(a(`option-to-result`(`map-get-opt`(scores, k1), "missing k1"))(b(`option-to-result`(`map-get-opt`(scores, k2), "missing k2"))), ok(a + b))
+pub fn total_pair(scores: scores, k1: str, k2: str) -> result<i64, str> {
+  let_result(
+    a(option_to_result(map_get_opt(scores, k1), "missing k1"))(
+      b(option_to_result(map_get_opt(scores, k2), "missing k2"))
+    ),
+    ok(a + b)
+  )
 }
 
 pub fn demo() {
-  let_par { scores = put(put(`make-map`(), "alice", 19), "bob", 23) } {
-    list(swap(cons("ok", 42)), `result-unwrap-or`(`total-pair`(scores, "alice", "bob"), -1), `result-unwrap-or`(`total-pair`(scores, "alice", "carol"), -1))
+  let_par { scores = put(put(make_map(), "alice", 19), "bob", 23) } {
+    list(
+      swap(cons("ok", 42)),
+      result_unwrap_or(total_pair(scores, "alice", "bob"), -1),
+      result_unwrap_or(total_pair(scores, "alice", "carol"), -1)
+    )
   }
 }
 ```

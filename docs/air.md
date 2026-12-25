@@ -99,7 +99,9 @@ Given
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `sum-list`(xs, acc) { if null(xs) { acc } else { `sum-list`(cdr(xs), acc + car(xs)) } }
+pub fn sum_list(xs, acc) {
+  if null(xs) { acc } else { sum_list(cdr(xs), acc + car(xs)) }
+}
 ```
 
 </details>

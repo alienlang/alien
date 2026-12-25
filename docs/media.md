@@ -126,35 +126,80 @@ import media_lut as mlut;
 
 import media_pipeline as mp;
 
-pub fn `xa-cli-main`() -> i64 !io {
-  let buf = `u8-vec-make`(`*`(64, 64, 3), 128);
-  let im = match `img/image-make`(64, 64, 3, 8, buf) {
-    res::ok(v) => v,
-    res::err(e) => error(e),
-  };
-  let jpg = match `jenc/jpeg-encode`(im, 85) {
-    res::ok(v) => v,
-    res::err(e) => error(e),
-  };
-  let dec = match `md/decode-image-raster-limits-only-opts`(jpg, `md/media-default-limits`(), 'all, t) {
-    res::ok(v) => v,
-    res::err(e) => error(e),
-  };
-  let fr = `md/decodedmedia-frame`(dec);
-  let spec = `mp/pipe-spec`(mp::ordergradethenresize(), myuv::yuvlibyuvbt601(), res::some(`mlut/lut-g5-reference-33`()), nil, mp::noresize());
-  let graded = match `mp/pipeline-run`(fr, spec, `mf/frame-default-limits`(), `mf/pipeline-default-limits`()) {
-    res::ok(v) => v,
-    res::err(e) => error(e),
-  };
-  let `out-im` = match `img/image-make`(`mf/frame-width`(graded), `mf/frame-height`(graded), 3, 8, `mf/frame-buffer`(graded, 0)) {
-    res::ok(v) => v,
-    res::err(e) => error(e),
-  };
-  let webp = match `vp8e/webp-encode-vp8`(`out-im`, 80) {
-    res::ok(v) => v,
-    res::err(e) => error(e),
-  };
-  print(cat("JPEG=", str(len(jpg)), "B, EXIF=", str(`md/decodedmedia-orientation`(dec)), ", WebP=", str(len(webp)), "B"));
+pub fn xa_cli_main() -> i64 !io {
+  let buf = u8_vec_make(`*`(64, 64, 3), 128);
+  let im =
+    match img::image_make(64, 64, 3, 8, buf) {
+      res::ok(v) => v,
+      res::err(e) => error(e),
+    };
+  let jpg =
+    match jenc::jpeg_encode(im, 85) {
+      res::ok(v) => v,
+      res::err(e) => error(e),
+    };
+  let dec =
+    match
+      md::decode_image_raster_limits_only_opts(
+        jpg,
+        md::media_default_limits(),
+        'all,
+        t
+      )
+    {
+      res::ok(v) => v,
+      res::err(e) => error(e),
+    };
+  let fr = md::decodedmedia_frame(dec);
+  let spec =
+    mp::pipe_spec(
+      mp::ordergradethenresize(),
+      myuv::yuvlibyuvbt601(),
+      res::some(mlut::lut_g5_reference_33()),
+      nil,
+      mp::noresize()
+    );
+  let graded =
+    match
+      mp::pipeline_run(
+        fr,
+        spec,
+        mf::frame_default_limits(),
+        mf::pipeline_default_limits()
+      )
+    {
+      res::ok(v) => v,
+      res::err(e) => error(e),
+    };
+  let out_im =
+    match
+      img::image_make(
+        mf::frame_width(graded),
+        mf::frame_height(graded),
+        3,
+        8,
+        mf::frame_buffer(graded, 0)
+      )
+    {
+      res::ok(v) => v,
+      res::err(e) => error(e),
+    };
+  let webp =
+    match vp8e::webp_encode_vp8(out_im, 80) {
+      res::ok(v) => v,
+      res::err(e) => error(e),
+    };
+  print(
+    cat(
+      "JPEG=",
+      str(len(jpg)),
+      "B, EXIF=",
+      str(md::decodedmedia_orientation(dec)),
+      ", WebP=",
+      str(len(webp)),
+      "B"
+    )
+  );
   0
 }
 ```

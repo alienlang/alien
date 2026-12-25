@@ -15,7 +15,7 @@
 type port = (i64 as p where p >= 1 && p <= 65535);
 
 /// Closed singleton reply tag carried by verified TcpOk messages.
-type tcpoktag = '`tcp-actors-ok`;
+type tcpoktag = 'tcp_actors_ok;
 
 /// Integer vector payload transmitted inside TCP actor request messages.
 type payloadvec = vec<i64>;
@@ -30,7 +30,10 @@ type tcpreplylist = list<sym | int>;
 /// Message protocol ADT exchanged between the TCP server and client actor nodes.
 /// The n/doubled payloads are exact `int`: the wire carries arbitrary-precision integers that an
 /// i64 guard, and therefore any closed union over i64, would reject.
-enum tcpmsg { tcpreq(n: int, `values`: payloadvec), tcpok(tag: tcpoktag, doubled: int, count: i64) }
+enum tcpmsg {
+  tcpreq(n: int, `values`: payloadvec),
+  tcpok(tag: tcpoktag, doubled: int, count: i64)
+}
 
 /// Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked.
 type tcppid = pid<tcpmsg>;
@@ -43,11 +46,15 @@ type execpid = pid<execresult>;
 
 /// Pure 0-tag helpers
 /// Builds the TcpOk reply carrying twice the received integer and the vector's element count.
-fn `build-tcp-reply`(n: int, vals: payloadvec) -> tcpmsg { tcpok('`tcp-actors-ok`, n * 2, len(vals)) }
+fn build_tcp_reply(n: int, vals: payloadvec) -> tcpmsg {
+  tcpok('tcp_actors_ok, n * 2, len(vals))
+}
 
 /// Derives an adjacent (server-port, client-port) pair from a monotonic nanosecond timestamp.
-fn `choose-ports`(now: i64) -> values(port, port) {
-  let_par { `server-port` = 22000 + now / 1000 % 10000 } { `values`(`server-port`, `server-port` + 1) }
+fn choose_ports(now: i64) -> values(port, port) {
+  let_par { server_port = 22000 + now / 1000 % 10000 } {
+    `values`(server_port, server_port + 1)
+  }
 }
 
 /// TCP / Actor shell functions
@@ -63,31 +70,72 @@ sexp("(def run-client ((server-port Port)) -> TcpReplyTuple (!actors !net)\n  (n
 sexp("(def- await-server-exit ((timeout-ms i64)) -> (? i64) !actors\n  (recv-match\n    ((list rc _out _err) rc)\n    ((:after timeout-ms) nil)))")
 
 /// Invokes an effect-annotated client runner against server-port without requiring !dyn.
-fn `call-client`(f: fn(port) (!actors !net) -> tcpreplytuple, `server-port`: port) -> tcpreplytuple (!actors !net) { f(`server-port`) }
+fn call_client(
+  f: fn(port) (!actors !net) -> tcpreplytuple,
+  server_port: port
+) -> tcpreplytuple (!actors !net) {
+  f(server_port)
+}
 
 /// Background actor that launches a server command and forwards its exit tuple.
-pub fn `spawn-server`(parent: execpid, argv: list<str>, `server-port`: port, `client-port`: port) -> bool (!actors !exec) {
-  send(parent, `sys-exec`(append(argv, list("--call", "run-server", "--args", cat("(", str(`server-port`), " ", str(`client-port`), ")"))), ""));
+pub fn spawn_server(
+  parent: execpid,
+  argv: list<str>,
+  server_port: port,
+  client_port: port
+) -> bool (!actors !exec) {
+  send(
+    parent,
+    sys_exec(
+      append(
+        argv,
+        list(
+          "--call",
+          "run-server",
+          "--args",
+          cat("(", str(server_port), " ", str(client_port), ")")
+        )
+      ),
+      ""
+    )
+  );
   t
 }
 
 /// Runs the loopback exchange with either a compiled server or an evaluator command prefix.
-pub fn `demo-with-server`(argv: list<str>) -> tcpreplylist (!io !net !exec !actors) {
-  let (`server-port`: port, `client-port`: port) = `choose-ports`(`sys-time-ns`());
+pub fn demo_with_server(
+  argv: list<str>
+) -> tcpreplylist (!io !net !exec !actors) {
+  let (server_port: port, client_port: port) = choose_ports(sys_time_ns());
   {
-    let _ = `node-listen`(2, `client-port`);
+    let _ = node_listen(2, client_port);
     let parent: execpid = self();
-    let _worker = spawn(`spawn-server`, list(parent, argv, `server-port`, `client-port`));
-    let `early-rc` = `await-server-exit`(200);
-    if !null(`early-rc`) {
-      error(cat("Actor server exited early with code ", str(`early-rc`)))
+    let _worker =
+      spawn(spawn_server, list(parent, argv, server_port, client_port));
+    let early_rc = await_server_exit(200);
+    if !null(early_rc) {
+      error(cat("Actor server exited early with code ", str(early_rc)))
     } else {
-      let reply = `call-client`(|p: port| -> tcpreplytuple { `run-client`(p) }, `server-port`);
-      let `server-rc` = `await-server-exit`(2000);
-      if and(eq(reply[0], '`tcp-actors-ok`), !null(`server-rc`), `=`(`server-rc`, 0)) { list(reply[0], reply[1], reply[2]) } else { error("Actor exchange did not complete") }
+      let reply =
+        call_client(
+          |p: port| -> tcpreplytuple { run_client(p) },
+          server_port
+        );
+      let server_rc = await_server_exit(2000);
+      if and(
+          eq(reply[0], 'tcp_actors_ok),
+          !null(server_rc),
+          server_rc === 0
+        ) {
+        list(reply[0], reply[1], reply[2])
+      } else {
+        error("Actor exchange did not complete")
+      }
     }
   }
 }
 
 /// Re-executes the current native program as the server, preserving the default demo entry point.
-pub fn demo() -> tcpreplylist (!io !net !exec !actors) { `demo-with-server`(list(`list-head-or`(`sys-argv`(), ""))) }
+pub fn demo() -> tcpreplylist (!io !net !exec !actors) {
+  demo_with_server(list(list_head_or(sys_argv(), "")))
+}

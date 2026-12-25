@@ -296,6 +296,78 @@
       (verify-src-roundtrip "r5_trait_super_type_rt"
         "(trait (C a) :super ((A a) (B a)) (:type Elem) (fc ((x a)) -> a))\n"))))
 
+;; Returns max line width across all lines in s.
+(def- max-line-len-loop ((lines (list str)) (best i64)) -> i64
+  (if (null lines) best
+    (let ((w (len (car lines))))
+      (max-line-len-loop (cdr lines) (if (fx> w best) w best)))))
+
+;; Verify Option A adversarial round-trip & formatting: mod::sym, bijective snake_case, literal-underscore backticks,
+;; keyword collision protection, =/equal/eq infix distinction, and <= 78-col wrapping.
+(def- test-option-a-roundtrip-and-wrap ((fails i64)) -> i64 (!io !try)
+  (let* ((src1
+           (cat "(module surface.demo_mod\n"
+                "  (export make-state debit-safe a_b)\n"
+                "  (import fs_safe :as fs)\n"
+                "  (struct my-rec (item-val i64) (raw_us i64))\n"
+                "  (def make-state ((x i64)) -> i64\n"
+                "    (let* ((a (nn/swiglu-fwd x))\n"
+                "           (b (f/t-add a (ag/value-and-grad x)))\n"
+                "           (c (a_b x))\n"
+                "           (_unused b)\n"
+                "           (x_ 1)\n"
+                "           (a__b 2)\n"
+                "           (kw-col (let-par x))\n"
+                "           (sl2 (a/b/c x))\n"
+                "           (col2 (foo::bar x))\n"
+                "           (us-mod (fs_safe/read-file \"p\")))\n"
+                "      (if (and (= a 1) (not (= b 2)) (equal c 3) (not (equal x_ 4)) (eq a__b 2))\n"
+                "        (+ kw-col sl2 col2 us-mod)\n"
+                "        0)))\n"
+                "  (def debit-safe ((bal i64) (amt i64)) -> i64\n"
+                "    (let ((lo (v-vstack bal amt)) (hi (v-vstack amt bal)))\n"
+                "      (+ lo hi))))\n"))
+         (pr1 (spr/from-aln src1))
+         (al1 (if (eq (at pr1 0) 'ok) (at pr1 1) ""))
+         (f1 (chk (and (eq (at pr1 0) 'ok)
+                       (s/contains al1 "module surface.demo_mod {")
+                       (s/contains al1 "import fs_safe as fs;")
+                       (s/contains al1 "pub fn make_state(")
+                       (s/contains al1 "nn::swiglu_fwd(x)")
+                       (s/contains al1 "f::t_add(")
+                       (s/contains al1 "ag::value_and_grad(x)")
+                       (s/contains al1 "`a_b`(x)")
+                       (s/contains al1 "let _unused = b;")
+                       (s/contains al1 "let x_ = 1;")
+                       (s/contains al1 "let a__b = 2;")
+                       (s/contains al1 "`let-par`(x)")
+                       (s/contains al1 "`a/b/c`(x)")
+                       (s/contains al1 "`foo::bar`(x)")
+                       (s/contains al1 "`fs_safe/read-file`(\"p\")")
+                       (s/contains al1 "a === 1")
+                       (s/contains al1 "b !== 2")
+                       (s/contains al1 "c == 3")
+                       (s/contains al1 "x_ != 4")
+                       (s/contains al1 "eq(a__b, 2)")
+                       (s/contains al1 "let_par {\n")
+                       (s/contains al1 "lo = v_vstack(bal, amt),\n")
+                       (s/contains al1 "hi = v_vstack(amt, bal)\n")
+                       (fx<= (max-line-len-loop (s/split-lines al1) 0) 78))
+                  "Option A prints mod::sym, snake_case, literal-us/kw backticks, ===/!==/==/!=/eq, and <= 78-col wrap" fails))
+         (f2 (verify-src-roundtrip "opt_a_adv_rt" src1 f1))
+         (wrap-src
+           (cat "(def (long-generic-fn alpha beta !eff :where (Show alpha) (Ord beta))\n"
+                "     ((first-parameter alpha) (second-parameter beta) (third-parameter i64) (fourth-parameter str))\n"
+                "     -> (vec i64) !eff\n"
+                "  (v-vstack (v-text \"hello-world-one\") (v-text \"hello-world-two\") (v-hstack (v-btn \"save-all\") (v-btn \"cancel-all\")) (vec first-parameter second-parameter third-parameter fourth-parameter)))\n"))
+         (pr2 (spr/from-aln wrap-src))
+         (al2 (if (eq (at pr2 0) 'ok) (at pr2 1) ""))
+         (f3 (chk (and (eq (at pr2 0) 'ok)
+                       (not (s/contains al2 "`"))
+                       (fx<= (max-line-len-loop (s/split-lines al2) 0) 78))
+                  "Option A wraps long generic+where fn sig and nested UI/vec tree at <= 78 cols with 0 backticks" f2)))
+    (verify-src-roundtrip "opt_a_wrap_rt" wrap-src f3)))
+
 ;; Entrypoint running corpus sweep, differential execution, trivia/pragma, capped depth/comment, and property tests.
 (def main () -> i64 (!io !fs !exec !try)
   (let* ((f1 (test-corpus-sweep 0))
@@ -307,7 +379,8 @@
                         (fd (test-r4-pragma-and-comment-hoist td fc)))
                    (test-r5-hoist-pragma-and-nodup td fd)))))
          (f3 (test-trivia-and-pragmas f2))
-         (f4 (test-gen-prop 0 60 1337 f3)))
-    (if (fx= f4 0)
+         (f4 (test-gen-prop 0 60 1337 f3))
+         (f5 (test-option-a-roundtrip-and-wrap f4)))
+    (if (fx= f5 0)
       (progn (print "[PASS] test_corpus_roundtrip") 0)
-      (progn (print-err (cat "[FAIL] test_corpus_roundtrip: " (str f4) " failure(s)")) 1))))
+      (progn (print-err (cat "[FAIL] test_corpus_roundtrip: " (str f5) " failure(s)")) 1))))

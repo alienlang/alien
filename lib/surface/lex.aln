@@ -4,6 +4,7 @@
 
 (module surface.lex
   (export tokenize tokenize-vec tokenize-vec-info is-keyword-p push-nonblank-cmts collect-tok-cmts
+          is-strict-snake-p is-strict-kebab-p snake->kebab kebab->snake
           Tok make-tok tok-p
           tok-kind tok-text tok-start tok-end tok-line tok-col tok-lead tok-trail
           parse-hex-bin-int)
@@ -39,6 +40,65 @@
       ((fx>= cc 97) (fx<= cc 122))
       ((fx< cc 48) nil)
       (t (or (fx<= cc 57) (fx= cc 95) (and (fx>= cc 65) (fx<= cc 90))))))
+
+  ;; Tests whether cc is an ASCII letter [A-Za-z].
+  (def- is-alpha ((cc i64)) -> bool
+    (or (and (fx>= cc 97) (fx<= cc 122))
+        (and (fx>= cc 65) (fx<= cc 90))))
+
+  ;; Tests whether cc is ASCII alphanumeric [A-Za-z0-9].
+  (def- is-alnum ((cc i64)) -> bool
+    (cond
+      ((fx>= cc 97) (fx<= cc 122))
+      ((fx< cc 48) nil)
+      (t (or (fx<= cc 57) (and (fx>= cc 65) (fx<= cc 90))))))
+
+  ;; Checks s[i..n) for strict sep-delimited alnum segments (at least one sep, no double sep, no trailing sep).
+  (def- strict-sep-loop ((s str) (i i64) (n i64) (sep i64) (prev-sep bool) (saw-sep bool)) -> bool
+    (if (fx>= i n)
+      (and saw-sep (not prev-sep))
+      (let ((cc (byte s i)))
+        (cond
+          ((fx= cc sep)
+           (if prev-sep nil (strict-sep-loop s (fx+ i 1) n sep t t)))
+          ((is-alnum cc)
+           (strict-sep-loop s (fx+ i 1) n sep nil saw-sep))
+          (t nil)))))
+
+  ;; Returns t iff s matches strict bijective snake_case [A-Za-z][A-Za-z0-9]*(_[A-Za-z0-9]+)+.
+  (def is-strict-snake-p ((s str)) -> bool
+    (let ((n (string-length s)))
+      (and (fx>= n 3)
+           (is-alpha (byte s 0))
+           (fx>= (bytes-find-byte s 1 95) 0)
+           (strict-sep-loop s 1 n 95 nil nil))))
+
+  ;; Returns t iff s matches strict bijective kebab-case [A-Za-z][A-Za-z0-9]*(-[A-Za-z0-9]+)+.
+  (def is-strict-kebab-p ((s str)) -> bool
+    (let ((n (string-length s)))
+      (and (fx>= n 3)
+           (is-alpha (byte s 0))
+           (fx>= (bytes-find-byte s 1 45) 0)
+           (strict-sep-loop s 1 n 45 nil nil))))
+
+  ;; Replaces every `from` byte with `to` across s[i..n) into sb.
+  (def- replace-byte-loop ((s str) (i i64) (n i64) (from i64) (to i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((cc (byte s i)))
+        (replace-byte-loop s (fx+ i 1) n from to (strbuf-push-byte! sb (if (fx= cc from) to cc))))))
+
+  ;; Normalizes strict snake_case .alh identifiers to canonical .aln kebab-case; zero-alloc identity otherwise.
+  (def snake->kebab ((s str)) -> str
+    (if (is-strict-snake-p s)
+      (replace-byte-loop s 0 (string-length s) 95 45 (strbuf-new (string-length s)))
+      s))
+
+  ;; Converts strict kebab-case .aln symbols to canonical .alh snake_case; identity otherwise.
+  (def kebab->snake ((s str)) -> str
+    (if (is-strict-kebab-p s)
+      (replace-byte-loop s 0 (string-length s) 45 95 (strbuf-new (string-length s)))
+      s))
 
   ;; Maps an ASCII hex digit byte to 0..15, or -1 if invalid.
   (def- hex-val ((cc i64)) -> i64
@@ -419,7 +479,10 @@
         ((fx= cc 61)
          (cond
            ((fx= c1 62) (values nil 'fat-arrow "=>" end2))
-           ((fx= c1 61) (values nil 'eq-eq "==" end2))
+           ((fx= c1 61)
+            (if (and (fx< end2 n) (fx= (byte s end2) 61))
+              (values nil 'eq-eq-eq "===" (fx+ idx 3))
+              (values nil 'eq-eq "==" end2)))
            (t (values nil 'eq "=" nxt))))
         ((fx= cc 124)
          (cond
@@ -429,7 +492,11 @@
         ((fx= cc 38)
          (if (fx= c1 38) (values nil 'and-and "&&" end2) (values nil 'amp "&" nxt)))
         ((fx= cc 33)
-         (if (fx= c1 61) (values nil 'bang-eq "!=" end2) (values nil 'bang "!" nxt)))
+         (if (fx= c1 61)
+           (if (and (fx< end2 n) (fx= (byte s end2) 61))
+             (values nil 'bang-eq-eq "!==" (fx+ idx 3))
+             (values nil 'bang-eq "!=" end2))
+           (values nil 'bang "!" nxt)))
         ((fx= cc 60)
          (cond
            ((fx= c1 61) (values nil 'le "<=" end2))
@@ -664,14 +731,23 @@
     (if (null rxs)
       (let ((done dst)) (values done nil))
       (let* ((t0 (car rxs))
+             (k (tok-kind t0))
              (tl (fx- (tok-end t0) (tok-start t0)))
-             (hl (and (fx>= tl 3) (fx<= tl 5)
-                      (eq (tok-kind t0) 'ident)
-                      (let ((txt (tok-text t0)))
-                        (cond
-                          ((fx= tl 4) (fx= (bytes-u32-at txt 0) 1886351212))
-                          ((fx= tl 3) (and (fx= (bytes-u16-at txt 0) 28518) (fx= (byte txt 2) 114)))
-                          (t (and (fx= (bytes-u32-at txt 0) 1818847351) (fx= (byte txt 4) 101))))))))
+             (hl (and (fx>= tl 3) (fx<= tl 6)
+                      (or (and (eq k 'ident) (fx<= tl 5)
+                               (let ((txt (tok-text t0)))
+                                 (cond
+                                   ((fx= tl 4) (fx= (bytes-u32-at txt 0) 1886351212))
+                                   ((fx= tl 3) (and (fx= (bytes-u16-at txt 0) 28518) (fx= (byte txt 2) 114)))
+                                   (t (and (fx= (bytes-u32-at txt 0) 1818847351) (fx= (byte txt 4) 101))))))
+                          (and (eq k 'kw) (fx>= tl 4)
+                               (pairp (cdr rxs)) (eq (tok-kind (car (cdr rxs))) 'kw)
+                               (let* ((txt (tok-text t0)) (tlen (len txt)))
+                                 (cond
+                                   ((fx= tlen 4) (equal txt "loop"))
+                                   ((fx= tlen 3) (equal txt "for"))
+                                   ((fx= tlen 5) (equal txt "while"))
+                                   (t nil))))))))
         (if hl
           (values (fill-tok-vec-only! (put dst i t0) (cdr rxs) (fx- i 1)) t)
           (fill-tok-vec-info! (put dst i t0) (cdr rxs) (fx- i 1))))))

@@ -38,8 +38,27 @@ import result as res;
 
 import privacy.policy as pol;
 
-pub fn `photo-policy`() -> pol::privacypolicy {
-  match `pol/privacy-policy-new`("alienpic_photo", 10, "creator-id", list(`pol/privacy-rule-new`("id", `pol/vis-public`(), 15, 0, nil), `pol/privacy-rule-new`("creator-id", `pol/vis-public`(), 15, 0, nil), `pol/privacy-rule-new`("title", `pol/vis-public`(), 23, 0, t), `pol/privacy-rule-new`("caption", `pol/vis-public`(), 23, 0, t), `pol/privacy-rule-new`("private_notes", `pol/vis-owner`(), `pol/purp-core`(), 0, nil))) {
+pub fn photo_policy() -> pol::privacypolicy {
+  match
+    pol::privacy_policy_new(
+      "alienpic_photo",
+      10,
+      "creator-id",
+      list(
+        pol::privacy_rule_new("id", pol::vis_public(), 15, 0, nil),
+        pol::privacy_rule_new("creator-id", pol::vis_public(), 15, 0, nil),
+        pol::privacy_rule_new("title", pol::vis_public(), 23, 0, t),
+        pol::privacy_rule_new("caption", pol::vis_public(), 23, 0, t),
+        pol::privacy_rule_new(
+          "private_notes",
+          pol::vis_owner(),
+          pol::purp_core(),
+          0,
+          nil
+        )
+      )
+    )
+  {
     res::ok(p) => p,
     res::err(e) => error(e),
   }

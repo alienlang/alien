@@ -3,6 +3,21 @@
 (import sh :as sh)
 (import str :as s)
 (import surface.parse :as sp)
+(import surface.print :as spr)
+(import surface.print_helpers :as ph)
+(import surface.sexpr :as sx)
+
+;; Repeats string s n times in O(n * len(s)) total bytes via repeated doubling.
+(def- repeat-str ((s str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) s)
+    (t (let ((half (repeat-str s (fxshr n 1))))
+         (if (fx= (fxand n 1) 1) (cat half half s) (cat half half))))))
+
+;; Builds a depth-n left-nested rope of empty-string leaves for deterministic step-budget tests.
+(def- left-empty-rope ((n i64) (acc any)) -> any
+  (if (fx<= n 0) acc (left-empty-rope (fx- n 1) (cons acc ""))))
 
 ;; Assert boolean condition `ok`, printing `[FAIL]` and incrementing failure count when false.
 (def- chk ((ok bool) (label str) (fails i64)) -> i64 !io
@@ -350,12 +365,12 @@
          ;; 3. Helper collision with loop parameter `__al_loop_f_go_0` -> fresh `__al_loop_f_go_1`!
          (col-src "fn f() -> i64 { loop go(__al_loop_f_go_0: i64 = 0) -> i64 { if __al_loop_f_go_0 == 0 { 42 } else { go(0) } } }\npub fn main() -> i64 { f() }\n")
          (f7 (run-al-expect td "loop_param_collision" col-src (list "--strict-types") "42" f6))
-         ;; 4. Tight colon in map literal `#{ :a:v }`, user `return_val`, `sexp(...)` without `;` before `const`, `where Elem<c> == i64`!
+         ;; 4. Tight colon in map literal `#{ :a:v }`, backticked `return_val` + bijective `catch_return { return_val(...) }`, `sexp(...)` without `;` before `const`, `where Elem<c> == i64`!
          (misc-src
            (cat "sexp(\"(def- sx-one () -> i64 1)\")\n"
                 "const BASE: i64 = 40;\n"
-                "fn return_val(x: i64) -> i64 { x }\n"
-                "pub fn main() -> i64 { let v = 1; BASE + return_val(get(#{ :a:v }, :a)) + `sx-one`() }\n"))
+                "fn `return_val`(x: i64) -> i64 { x }\n"
+                "pub fn main() -> i64 { let v = 1; BASE + `return_val`(get(#{ :a:v }, :a)) + `sx-one`() }\n"))
          (f8 (run-al-expect td "tight_map_ret_const" misc-src nil "42" f7))
          (wtr (sp/transpile-al "fn f<c>(x: c) -> i64 where Elem<c> == i64 { 0 }\n" "w.alh" "w.aln"))
          (f9 (chk (and (eq (at wtr 0) 'ok) (s/contains (at (at wtr 1) 0) "(= (elem c) i64)"))
@@ -375,7 +390,7 @@
          (f12 (run-al-expect td "bar_quoted_cap_shadow" bar-cap (list "--strict-types") "42" f11))
          (f13 (reject-al-msg "reject_quote_call" "pub fn main() -> any { `quote`(x) }\n" "datum" f12))
          (acc-col
-           (cat "struct __al_loop_f_foo { bar_0: i64 }\n"
+           (cat "struct __al_loop_f_foo { `bar_0`: i64 }\n"
                 "fn f() -> i64 { let s: __al_loop_f_foo = `make-__al_loop_f_foo`(42); loop `foo-bar`(i: i64 = 0) -> i64 { if i == 0 { `__al_loop_f_foo-bar_0`(s) } else { `foo-bar`(0) } } }\n"
                 "pub fn main() -> i64 { f() }\n"))
          (f14 (run-al-expect td "struct_accessor_freshness" acc-col (list "--strict-types") "42" f13))
@@ -601,6 +616,146 @@
               (eq (at ds-tr 0) 'ok) (not (s/contains (at (at ds-tr 1) 0) "(shared_0)")))
          "R7 M1: wildcard prescan handles repeated-read and disjoint-set multi-scope cleanly in O(min(wexp, ref-cost))" fails)))
 
+;; Test Option A: bijective snake_case, mod::sym, literal-underscore backticks, wildcards/underscores, and ===/!== sugar.
+(def- test-option-a-syntax ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((prog
+           (cat "module math_ops {\n"
+                "  export { debit_safe, add_pair };\n"
+                "  pub fn debit_safe(bal: i64, amt: i64) -> i64 { if bal >= amt { bal - amt } else { 0 } }\n"
+                "  pub fn add_pair(a: i64, b: i64) -> i64 { a + b }\n"
+                "}\n"
+                "import math_ops as mo;\n"
+                "struct my_state { item_count: i64, `raw_tag`: i64 }\n"
+                "enum my_opt { my_some(inner_val: i64), my_none() }\n"
+                "fn `literal_us`(x: i64) -> i64 { x + 1 }\n"
+                "fn _lead_fn(x: i64) -> i64 { x }\n"
+                "fn trail_fn_(x: i64) -> i64 { x }\n"
+                "fn dbl__us(x: i64) -> i64 { x }\n"
+                "fn use_vec(v: &i64_vec) -> i64 { i64_vec_len(v) }\n"
+                "pub fn main() -> i64 {\n"
+                "  let s: my_state = make_my_state(10, 5);\n"
+                "  let r: record { :max_retries: i64 } = #{ :max_retries: 3 };\n"
+                "  let v: !i64_vec = i64_vec_make(2, 0);\n"
+                "  let m = match my_some(6) { my_some(v_x) => v_x, _ => 0 };\n"
+                "  let eq_ok = if (10 === 10) && (10 !== 11) && (\"a\" == \"a\") && (\"a\" != \"b\") && eq('ok, 'ok) { 1 } else { 0 };\n"
+                "  mo::debit_safe(20, 10) + my_state_item_count(s) + `my-state-raw_tag`(s) + r.max_retries +\n"
+                "    use_vec(v) + `literal_us`(0) + _lead_fn(1) + trail_fn_(1) + dbl__us(1) + 4 + m + eq_ok - 1\n"
+                "}\n"))
+         (f1 (run-al-expect td "opt_a_e2e" prog (list "--strict-types") "44" fails))
+         (f1b (run-al-expect td "opt_a_catch_ret" "pub fn main() -> any { catch_return { return_val(42); 0 } }\n" nil "42" f1))
+         (f2 (reject-al-msg "opt_a_eq3_nonassoc" "pub fn main() -> bool { 1 === 1 === 1 }\n" "non-associative" f1b))
+         (f3 (reject-al-msg "opt_a_eq3_eq2_nonassoc" "pub fn main() -> bool { 1 === 1 == 1 }\n" "non-associative" f2))
+         (f3b (reject-al-msg "opt_a_neq3_eq2_nonassoc" "pub fn main() -> bool { 1 !== 2 == 3 }\n" "non-associative" f3))
+         (f3c (reject-al-msg "opt_a_bang_eq3_reject" "pub fn main() -> bool { 1!===2 }\n" "expected" f3b))
+         (f3d (let* ((tr-adj (sp/transpile-al
+                               "fn f() -> i64 { 0 }\npub fn main() -> bool { (1===-2) || (1!==!f()) }\n"
+                               "adj_eq3.alh" "adj_eq3.aln"))
+                     (aln-adj (if (eq (at tr-adj 0) 'ok) (at (at tr-adj 1) 0) "")))
+                (chk (and (eq (at tr-adj 0) 'ok)
+                          (s/contains aln-adj "(= 1 -2)")
+                          (s/contains aln-adj "(not (= 1 (not (f))))"))
+                     "maximal-munch lowering for 1===-2 and 1!==!f()" f3c)))
+         (f3e (run-al-expect td "opt_a_compact_map_wild_const"
+                (cat "module mc { export { max_retries }; pub const max_retries: i64 = 4; }\n"
+                     "module cl { export { f }; import mc; pub fn f() -> any { #{ :x:max_retries } } }\n"
+                     "import cl as c;\npub fn main() -> any { get(c::f(), :x) }\n")
+                nil "4" f3d))
+         (f3f (let* ((tr-lp (sp/transpile-al
+                              (cat "pub fn fn_name() -> i64 { loop go_next(i: i64 = 0) -> i64 { i } }\n"
+                                   "pub fn main() -> any { #{ :x:`__al_loop_fn-name_go-next_0`(42) } }\n")
+                              "compact_loop.alh" "compact_loop.aln"))
+                     (aln-lp (if (eq (at tr-lp 0) 'ok) (at (at tr-lp 1) 0) ""))
+                     (tr-lp2 (sp/transpile-al
+                               (cat "pub fn g() -> any { #{ :k:loop go(i: i64 = 42) -> i64 { i } } }\n"
+                                    "pub fn main() -> any { `__al_loop_g_go_0`(7) }\n")
+                               "compact_loop2.alh" "compact_loop2.aln"))
+                     (aln-lp2 (if (eq (at tr-lp2 0) 'ok) (at (at tr-lp2 1) 0) ""))
+                     (tr-lp3 (sp/transpile-al
+                               (cat "pub fn g() -> i64 { loop go(i: i64 = 42) -> i64 { i } }\n"
+                                    "pub fn main() -> any { #{ :k:sexp(\"(__al_loop_g_go_0 7)\") } }\n")
+                               "compact_loop3.alh" "compact_loop3.aln"))
+                     (aln-lp3 (if (eq (at tr-lp3 0) 'ok) (at (at tr-lp3 1) 0) "")))
+                (chk (and (eq (at tr-lp 0) 'ok) (s/contains aln-lp "__al_loop_fn-name_go-next_1")
+                          (eq (at tr-lp2 0) 'ok) (s/contains aln-lp2 "__al_loop_g_go_1")
+                          (eq (at tr-lp3 0) 'ok) (s/contains aln-lp3 "__al_loop_g_go_1"))
+                     "compact :k:val, :k:loop, and :k:sexp prescan preserve full loop hygiene" f3e)))
+         (f3g (let* ((tr-wh (sp/transpile-al
+                              "fn g<c>(x: c) -> i64 where Elem<c> === i64 { 0 }\n"
+                              "where_eq3.alh" "where_eq3.aln"))
+                     (aln-wh (if (eq (at tr-wh 0) 'ok) (at (at tr-wh 1) 0) "")))
+                (chk (and (eq (at tr-wh 0) 'ok) (s/contains aln-wh "(= (elem c) i64)"))
+                     "where clause accepts === associated-type equality constraint" f3f)))
+         (f3h (let* ((zero-src (cat "(trait (Demo a) (ping () -> i64) (ping-io () -> i64 !io))\n"
+                                    "(extern-c get-pid \"getpid\" () -> i64)\n"
+                                    "(export-c \"sample\" my-sample () -> i64)\n"
+                                    "(def ref-eq ((x i64)) -> (i64 (eq result x)) x)\n"))
+                     (pr0 (spr/from-aln zero-src))
+                     (alh0 (if (eq (at pr0 0) 'ok) (at pr0 1) "")))
+                (chk (and (eq (at pr0 0) 'ok)
+                          (not (s/contains alh0 "sexp("))
+                          (s/contains alh0 "fn ping() -> i64;")
+                          (s/contains alh0 "fn ping_io() -> i64 !io;")
+                          (s/contains alh0 "extern \"C\" \"getpid\" fn get_pid() -> i64;")
+                          (s/contains alh0 "export \"C\" \"sample\" my_sample() -> i64;")
+                          (s/contains alh0 "(i64 where eq(result, x))"))
+                     "0-arg pure/effectful trait/extern-c/export-c print idiomatically and eq refinement prints where eq(...)" f3g)))
+         (f3i (let* ((deep-let (cat "(def f ((x i64)) -> i64 " (repeat-str "(let ((a x)) " 200) "a" (repeat-str ")" 200) ")\n"))
+                     (deep-par (cat "(def f ((x i64)) -> i64 " (repeat-str "(par-let ((a x)) " 200) "a" (repeat-str ")" 200) ")\n"))
+                     (deep-map (cat "(def f () " (repeat-str "(map ':a " 200) "0" (repeat-str " 1 2)" 200) ")\n"))
+                     (deep-and (cat "(def f ((a bool) (b bool)) -> bool " (repeat-str "(and " 250) "a" (repeat-str " b)" 250) ")\n"))
+                     (deep-or (cat "(def f ((a bool) (b bool)) -> bool " (repeat-str "(or " 250) "a" (repeat-str " b)" 250) ")\n"))
+                     (p1 (spr/from-aln deep-let))
+                     (p2 (spr/from-aln deep-par))
+                     (p3 (spr/from-aln deep-map))
+                     (p4 (spr/from-aln deep-and))
+                     (p5 (spr/from-aln deep-or))
+                     (rt-ok (lambda ((src str) (pr any)) -> bool
+                              (if (not (eq (at pr 0) 'ok))
+                                nil
+                                (let* ((alh (at pr 1))
+                                       (tr (sp/transpile-al alh "deep.alh" "deep.aln")))
+                                  (and (not (s/contains alh "sexp("))
+                                       (eq (at tr 0) 'ok)
+                                       (sx/ast-exact-eq (parse-lisp src) (parse-lisp (at (at tr 1) 0)))))))))
+                (chk (and (rt-ok deep-let p1) (rt-ok deep-par p2) (rt-ok deep-map p3) (rt-ok deep-and p4) (rt-ok deep-or p5)
+                          (not (ph/rope-fits-p (left-empty-rope 500 "") 10)))
+                     "deep let/par-let/mixed-map (200) & &&/|| (250) round-trip idiomatically and rope-fits-p enforces O(budget) step cap" f3h)))
+         (f3j (let* ((ty-src "(def f ((x (option !i64-vec)) (y (result !f64-vec str)) (z (vec !u8-vec))) -> i64 0)\n")
+                     (pr-ty (spr/from-aln ty-src))
+                     (alh-ty (if (eq (at pr-ty 0) 'ok) (at pr-ty 1) ""))
+                     (case-src "(def f ((x sym)) -> i64 (case x ((alpha-one beta-two gamma-three delta-four epsilon-five zeta-six eta-seven t) 1) (else 0)))\n")
+                     (pr-cs (spr/from-aln case-src))
+                     (alh-cs (if (eq (at pr-cs 0) 'ok) (at pr-cs 1) ""))
+                     (tr-ty (sp/transpile-al alh-ty "ty_uq.alh" "ty_uq.aln"))
+                     (tr-cs (sp/transpile-al alh-cs "cs_t.alh" "cs_t.aln")))
+                (chk (and (eq (at pr-ty 0) 'ok) (s/contains alh-ty "option<!i64_vec>")
+                          (s/contains alh-ty "result<!f64_vec, str>") (s/contains alh-ty "vec<!u8_vec>")
+                          (eq (at tr-ty 0) 'ok) (sx/ast-exact-eq (parse-lisp ty-src) (parse-lisp (at (at tr-ty 1) 0)))
+                          (eq (at pr-cs 0) 'ok) (s/contains alh-cs "(\n")
+                          (eq (at tr-cs 0) 'ok) (sx/ast-exact-eq (parse-lisp case-src) (parse-lisp (at (at tr-cs 1) 0))))
+                     "generic !i64_vec/!f64_vec args print snake_case and long case key list with t wraps cleanly" f3i)))
+         (tr (sp/transpile-al
+               (cat "import fs_safe as fs;\n"
+                    "pub fn f(x: i64) -> i64 {\n"
+                    "  let a = mo::swiglu_fwd(x);\n"
+                    "  let b = `a_b`(x);\n"
+                    "  let _u = a;\n"
+                    "  let c = if (x === 0) && (x !== 1) && (x == 2) && (x != 3) && eq(x, 4) { 1 } else { 0 };\n"
+                    "  a + b + c\n}\n")
+               "opt_a_emit.alh" "opt_a_emit.aln"))
+         (out (if (eq (at tr 0) 'ok) (at (at tr 1) 0) "")))
+    (chk (and (eq (at tr 0) 'ok)
+              (s/contains out "(import fs_safe :as fs)")
+              (s/contains out "(mo/swiglu-fwd x)")
+              (s/contains out "(a_b x)")
+              (s/contains out "(_u a)")
+              (s/contains out "(= x 0)")
+              (s/contains out "(not (= x 1))")
+              (s/contains out "(equal x 2)")
+              (s/contains out "(not (equal x 3))")
+              (s/contains out "(eq x 4)"))
+         "Option A forward lowering preserves fs_safe, mo/swiglu-fwd, literal a_b, _u, and =/equal/eq" f3j)))
+
 ;; Entrypoint running all grammar, semantics, loop, FFI, hardened regression, and capped stress tests inside an isolated temp dir.
 (def main () -> i64 (!io !fs !exec !try)
   (let ((fails
@@ -615,8 +770,9 @@
                      (f7 (test-r3-regressions td f6))
                      (f8 (test-r4-regressions td f7))
                      (f9 (test-r5-regressions td f8))
-                     (f10 (test-r7-wildcard-prescan f9)))
-                (test-stress-and-depth-capped td f10))))))
+                     (f10 (test-r7-wildcard-prescan f9))
+                     (f11 (test-option-a-syntax td f10)))
+                (test-stress-and-depth-capped td f11))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_grammar") 0)
       (progn (print-err (cat "[FAIL] test_grammar: " (str fails) " failure(s)")) 1))))

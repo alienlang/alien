@@ -8,7 +8,7 @@
 type workerid = i64;
 
 /// Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
-type echotuple = (i64, i64, str, `f32-vec`, `u8-vec`);
+type echotuple = (i64, i64, str, f32_vec, u8_vec);
 
 /// Summary tuple carrying worker count, worker total, and combined total with future result.
 type workersummary = (i64, i64, i64);
@@ -20,7 +20,11 @@ type zerocopysummary = (i64, bool, bool, i64, i64);
 type actordemoresult = (sym, workersummary, zerocopysummary);
 
 /// Message protocol ADT exchanged between the demo parent and worker/echo actors.
-enum actormsg { workresult(id: workerid, val: i64), binbatch(buf: str, f32s: `f32-vec`, u8s: `u8-vec`), echoreply(nbytes: i64, b0: i64, buf: str, f32s: `f32-vec`, u8s: `u8-vec`) }
+enum actormsg {
+  workresult(id: workerid, val: i64),
+  binbatch(buf: str, f32s: f32_vec, u8s: u8_vec),
+  echoreply(nbytes: i64, b0: i64, buf: str, f32s: f32_vec, u8s: u8_vec)
+}
 
 /// Parent mailbox protocol: ActorMsg replies plus the raw binary the demo self-sends to promote SHARED_BIN.
 type parentmsg = actormsg | str;
@@ -36,17 +40,23 @@ type workerpids = list<workerpid>;
 
 /// Pure 0-tag compute helpers
 /// Tail-recursive Fibonacci accumulator run concurrently across OS-thread worker actors.
-fn fib(n: i64, a: i64, b: i64) -> i64 { if n <= 0 { a } else { fib(n - 1, b, a + b) } }
+fn fib(n: i64, a: i64, b: i64) -> i64 {
+  if n <= 0 { a } else { fib(n - 1, b, a + b) }
+}
 
 /// Repeatedly self-concatenates a string k times to construct the 1 MiB zero-copy binary payload.
-fn `dbl-str`(s: str, k: i64) -> str { if k <= 0 { s } else { `dbl-str`(cat(s, s), k - 1) } }
+fn dbl_str(s: str, k: i64) -> str {
+  if k <= 0 { s } else { dbl_str(cat(s, s), k - 1) }
+}
 
 /// Actor shell functions (!actors)
 /// Launches a typed (future i64) computing fib(n) concurrently alongside actor workers.
-fn `spawn-fib-future`(n: i64) -> future<i64> !actors { future(fib(n, 0, 1)) }
+fn spawn_fib_future(n: i64) -> future<i64> !actors { future(fib(n, 0, 1)) }
 
 /// Forces a nullable future via flow-sensitive futurep narrowing, returning 0 when absent.
-fn `await-opt-future`(f: ?future<i64>) -> i64 !actors { if futurep(f) { force(f) } else { 0 } }
+fn await_opt_future(f: ?future<i64>) -> i64 !actors {
+  if futurep(f) { force(f) } else { 0 }
+}
 
 /// Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 fn worker(parent: parentpid, id: workerid, n: i64) -> sym !actors {
@@ -57,9 +67,21 @@ fn worker(parent: parentpid, id: workerid, n: i64) -> sym !actors {
 }
 
 /// Spawns one Fibonacci worker actor per worker id and returns their collected pids.
-fn `spawn-fib-workers`(parent: parentpid, ids: list<workerid>, n: i64, acc: workerpids) -> workerpids !actors {
-  if null(ids) { reverse(acc) } else {
-    `spawn-fib-workers`(parent, cdr(ids), n, cons(spawn(worker, list(parent, car(ids), n)), acc))
+fn spawn_fib_workers(
+  parent: parentpid,
+  ids: list<workerid>,
+  n: i64,
+  acc: workerpids
+) -> workerpids !actors {
+  if null(ids) {
+    reverse(acc)
+  } else {
+    spawn_fib_workers(
+      parent,
+      cdr(ids),
+      n,
+      cons(spawn(worker, list(parent, car(ids), n)), acc)
+    )
   }
 }
 

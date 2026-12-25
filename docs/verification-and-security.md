@@ -96,7 +96,12 @@ Suppose an engineer or AI agent maintains a billing helper whose contract guaran
 
 ```rust
 /// Contract (spec): balance >= 0 and spend >= 0 implies 0 <= result <= balance
-pub fn `debit-safe`(balance: i64 where balance >= 0, spend: i64 where spend >= 0) -> (i64 where result >= 0 && result <= balance) { if spend > balance { 0 } else { balance - spend } }
+pub fn debit_safe(
+  balance: i64 where balance >= 0,
+  spend: i64 where spend >= 0
+) -> (i64 where result >= 0 && result <= balance) {
+  if spend > balance { 0 } else { balance - spend }
+}
 ```
 
 </details>
@@ -117,7 +122,12 @@ Now suppose an agent simplifies or refactors the body and accidentally drops the
 
 ```rust
 /// Same contract on the signature, buggy body:
-pub fn `debit-safe`(balance: i64 where balance >= 0, spend: i64 where spend >= 0) -> (i64 where result >= 0 && result <= balance) { balance - spend }
+pub fn debit_safe(
+  balance: i64 where balance >= 0,
+  spend: i64 where spend >= 0
+) -> (i64 where result >= 0 && result <= balance) {
+  balance - spend
+}
 ```
 
 </details>

@@ -4,7 +4,7 @@
 (module surface.parse_types
   (export
     ParseState
-    ps-new ps-new-with-src ps-new-with-src-hl ps-cur ps-kind ps-text ps-start ps-end ps-line ps-col ps-lead ps-trail
+    ps-new ps-new-with-src ps-new-with-src-hl ps-cur ps-kind ps-text ps-ident-norm tok-ident-norm kw-tok-text ps-start ps-end ps-line ps-col ps-lead ps-trail
     ps-toks ps-idx ps-len ps-has-pend ps-has-loop ps-seek
     ps-depth ps-with-depth ps-next-with-depth ps-skip2 ps-skip2-with-depth ps-peek1-tok ps-in-loop ps-with-in-loop
     ps-next ps-peek-kind ps-peek-text ps-peek-start ps-is-kw ps-eof-p
@@ -13,7 +13,7 @@
     encode-aln-str
     mk-atom mk-sym mk-list mk-vec mk-quote mk-raw
     raw-ends-in-comment-p parse-sexp-escape
-    parse-ident-text parse-qual-name parse-effect-atom parse-effects-opt
+    parse-ident-text parse-mod-seg parse-qual-name parse-effect-atom parse-effects-opt
     unique-bang-type-start-p
     parse-type parse-type-no-union parse-len-expr
     parse-pattern filter-top-pat-bvs normalize-top-pat-vars parse-datum parse-case-key
@@ -125,6 +125,23 @@
   ;; Returns the text payload of the current stream head.
   (def ps-text ((ps ParseState)) -> str
     (lx/tok-text (parsestate-cur ps)))
+
+  ;; Normalizes an identifier token's text: snake->kebab on unbackticked 'ident, verbatim on 'raw-ident.
+  (def tok-ident-norm ((c lx/Tok)) -> str
+    (if (eq (lx/tok-kind c) 'ident)
+      (lx/snake->kebab (lx/tok-text c))
+      (lx/tok-text c)))
+
+  ;; Returns normalized identifier text for the current stream head.
+  (def ps-ident-norm ((ps ParseState)) -> str
+    (tok-ident-norm (parsestate-cur ps)))
+
+  ;; Normalizes a 'kw token's text: snake->kebab on unbackticked :ident, verbatim on :`raw`.
+  (def kw-tok-text ((c lx/Tok)) -> str
+    (let ((txt (lx/tok-text c)))
+      (if (fx= (fx- (lx/tok-end c) (lx/tok-start c)) (fx+ 1 (len txt)))
+        (lx/snake->kebab txt)
+        txt)))
 
   ;; Returns the byte start offset of the current stream head.
   (def ps-start ((ps ParseState)) -> i64
@@ -439,12 +456,29 @@
                (cl (lx/tok-col c))
                (w (fx- (lx/tok-end c) (lx/tok-start c)))
                (c1 (fx+ cl (if (fx> w 0) w 1)))
+               (has-p (not (null (parsestate-pend ps))))
+               (nm (if (eq k 'ident) (lx/snake->kebab (lx/tok-text c)) (lx/tok-text c))))
+          (vec nm (eq k 'raw-ident) ln cl ln c1
+               (if has-p nil (lx/tok-lead c))
+               (if has-p nil (lx/tok-trail c))
+               (ps-next ps)))
+        (p-fail ps "expected identifier"))))
+
+  ;; Parses a module path segment without snake->kebab normalization so filesystem module paths (fs_safe) stay verbatim.
+  (def parse-mod-seg ((ps ParseState)) -> any
+    (let* ((c (parsestate-cur ps))
+           (k (lx/tok-kind c)))
+      (if (or (eq k 'ident) (eq k 'raw-ident))
+        (let* ((ln (lx/tok-line c))
+               (cl (lx/tok-col c))
+               (w (fx- (lx/tok-end c) (lx/tok-start c)))
+               (c1 (fx+ cl (if (fx> w 0) w 1)))
                (has-p (not (null (parsestate-pend ps)))))
           (vec (lx/tok-text c) (eq k 'raw-ident) ln cl ln c1
                (if has-p nil (lx/tok-lead c))
                (if has-p nil (lx/tok-trail c))
                (ps-next ps)))
-        (p-fail ps "expected identifier"))))
+        (p-fail ps "expected module path segment"))))
 
   ;; Parses ident or alias::member returning #(full-name is-qual alias member is-raw l0 c0 l1 c1 lead trail ps1).
   (def parse-qual-name ((ps any)) -> any
@@ -545,7 +579,7 @@
         ((eq k 'int)
          (vec (mk-atom (ps-text ps) l0 c0 (at elc 0) (at elc 1) "" "" nil nil) t (ps-next ps)))
         ((or (eq k 'ident) (eq k 'raw-ident))
-         (vec (mk-sym (ps-text ps) l0 c0 (at elc 0) (at elc 1) "" "" nil nil) nil (ps-next ps)))
+         (vec (mk-sym (ps-ident-norm ps) l0 c0 (at elc 0) (at elc 1) "" "" nil nil) nil (ps-next ps)))
         ((eq k 'lparen)
          (p-let* ((r (parse-len-expr (ps-next ps)))
                   (ps2 (ps-expect (at r 2) 'rparen "expected ')' in length expression")))
@@ -613,7 +647,8 @@
       (let ((k1 (ps-peek-kind ps 1)))
         (if (not (or (eq k1 'ident) (eq k1 'raw-ident)))
           nil
-          (let ((nm (sx/sym-ascii-fold (ps-peek-text ps 1))))
+          (let ((nm (sx/sym-ascii-fold
+                      (if (eq k1 'ident) (lx/snake->kebab (ps-peek-text ps 1)) (ps-peek-text ps 1)))))
             (or (equal nm "record")
                 (equal nm "vec")
                 (equal nm "map")
@@ -659,7 +694,7 @@
        (let* ((l0 (ps-line ps))
               (c0 (ps-col ps))
               (kelc (tok-end-lc ps))
-              (kraw (ps-text ps)))
+              (kraw (kw-tok-text (parsestate-cur ps))))
          (if (not (rec-key-ok-p kraw))
            (p-fail-at l0 c0 (cat "record key ':" kraw "' contains characters not permitted in Alien record keys"))
            (let* ((ken (mk-sym (cat ":" kraw) l0 c0 (at kelc 0) (at kelc 1) "" "" nil nil))
@@ -804,7 +839,7 @@
         ((ps-is-kw ps1 "record")
          (parse-record-type ps1 expr-fn (cat pfx "record") kind l0 c0 lead))
         ((or (eq (ps-kind ps1) 'ident) (eq (ps-kind ps1) 'raw-ident))
-         (let* ((nm (ps-text ps1))
+         (let* ((nm (ps-ident-norm ps1))
                 (fnm (sx/sym-ascii-fold nm))
                 (elc (tok-end-lc ps1))
                 (ps2 (ps-next ps1))
@@ -1010,7 +1045,7 @@
        (let* ((l0 (ps-line ps))
               (c0 (ps-col ps))
               (kelc (tok-end-lc ps))
-              (kraw (ps-text ps)))
+              (kraw (kw-tok-text (parsestate-cur ps))))
          (if (not (rec-key-ok-p kraw))
            (p-fail-at l0 c0 (cat "record key ':" kraw "' contains characters not permitted in Alien record keys"))
            (let* ((ken (mk-sym (cat ":" kraw) l0 c0 (at kelc 0) (at kelc 1) "" "" nil nil))
@@ -1060,7 +1095,7 @@
         ((eq k 'str)
          (vec (mk-atom (encode-aln-str (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps) nil))
         ((eq k 'kw)
-         (let ((ken (mk-sym (cat ":" (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" nil nil)))
+         (let ((ken (mk-sym (cat ":" (kw-tok-text (parsestate-cur ps))) l0 c0 (at elc 0) (at elc 1) "" "" nil nil)))
            (vec (mk-quote ken l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps) nil)))
         ((eq k 'squote)
          (p-let* ((ri (parse-ident-text (ps-next ps))))
@@ -1219,7 +1254,7 @@
         ((eq k 'str)
          (vec (mk-atom (encode-aln-str (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
         ((eq k 'kw)
-         (vec (mk-sym (cat ":" (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
+         (vec (mk-sym (cat ":" (kw-tok-text (parsestate-cur ps))) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
         ((ps-is-kw ps "nil")
          (vec (mk-atom "nil" l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
         ((eq k 'squote)
@@ -1264,7 +1299,7 @@
         ((eq k 'str)
          (vec (mk-atom (encode-aln-str (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
         ((eq k 'kw)
-         (vec (mk-sym (cat ":" (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
+         (vec (mk-sym (cat ":" (kw-tok-text (parsestate-cur ps))) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
         ((or (eq k 'ident) (eq k 'raw-ident))
          (p-let* ((rq (parse-qual-name ps)))
            (let* ((nm (at rq 0))

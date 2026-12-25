@@ -184,7 +184,7 @@ Parenthesized lists `(a b c)` form proper lists terminated by `nil`. A **bare, u
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `demo-vec`() {
+pub fn demo_vec() {
   let_par { v = #[10, 20, 30] } { list(len(v), v[1], v == '#[10, 20, 30]) }
 }
 // => (3 20 t)
@@ -285,7 +285,8 @@ provides an optional, 100% Pure-Alien bidirectional surface syntax ([`lib/surfac
 syscalls or allocations on `.aln` compile paths.
 
 - **Lossless round-trip:** Every `.aln` program converts to `.alh` and back with exact AST equivalence (`--verify`).
-  - Hyphenated identifiers use backticks in `.alh` (for example `` `format-cents` ``, `` `i64-vec` ``).
+  - Hyphenated `.aln` identifiers map bijectively to bare `snake_case` in `.alh` (for example `format_cents` <-> `format-cents`, `i64_vec` <-> `i64-vec`), module-qualified calls use `::` (`nn::swiglu_fwd` <-> `nn/swiglu-fwd`), and numeric vs structural equality stay lossless (`===`/`!==` <-> `=`/`not =`, `==`/`!=` <-> `equal`/`not equal`, `eq(...)` <-> `eq`). Backticks are reserved for literal underscores (`` `foo_bar` ``), reserved `.alh` keywords or keyword-colliding kebab names (`` `nil` ``, `` `let-par` ``), or operator/punctuation symbols (`` `fx+` ``).
+  - Rendered code targets a 78-column soft line-width budget for idiomatic constructs (see [Section 6.5 of the Alien-H Design Spec](designs/compiler/alien-surface-syntax-design.md#65-pretty-printer-formatting--78-column-soft-wrapping-libsurfaceprintaln) for wrapping behavior and soft-target boundaries).
   - Doc comments and pragmas round-trip (`;;;;` <-> `//!;`, `;;;` <-> `//!`, `;;` <-> `///`).
   - Macros or special forms without dedicated `.alh` sugar (such as `recv-match`) fall back cleanly to verbatim `sexp("...")`, preserving bit-exact round-trips.
 - **Side-by-side example:**
@@ -304,7 +305,7 @@ syscalls or allocations on `.aln` compile paths.
   Equivalent Alien-H `.alh` (output of `build/alien-surface from-aln --verify`):
 
   ```rust
-  pub fn `clamp-spend`(spend: i64, cap: i64) -> i64 {
+  pub fn clamp_spend(spend: i64, cap: i64) -> i64 {
     requires(cap >= 0);
     ensures(result >= 0 && result <= cap);
     cond {
@@ -495,7 +496,7 @@ Alien has three integer-or-number annotations. They share one runtime representa
 ```rust
 pub fn fact(n: int) -> int { if n <= 1 { 1 } else { n * fact(n - 1) } }
 
-pub fn `double-num`(x: num) -> num { if f64p(x) { x * 2.0 } else { x * 2 } }
+pub fn double_num(x: num) -> num { if f64p(x) { x * 2.0 } else { x * 2 } }
 
 pub fn total(xs: list<int>) -> int { apply(`+`, xs) }
 ```
@@ -687,7 +688,7 @@ The following single `.aln` module exercises `(? T)`, `(tuple ...)`, `(future T)
 enum option<a> { none(), some(val: a) }
 
 /// Effect-polymorphic map over Option (pure or effectful without !dyn).
-pub fn `option-map`<a, b, !e>(o: option<a>, f: fn(a) !e -> b) -> option<b> !e {
+pub fn option_map<a, b, !e>(o: option<a>, f: fn(a) !e -> b) -> option<b> !e {
   match o {
     none => none(),
     some(v) => some(f(v)),
@@ -698,25 +699,31 @@ pub fn `option-map`<a, b, !e>(o: option<a>, f: fn(a) !e -> b) -> option<b> !e {
 pub fn divmod(a: i64, b: i64) -> values(i64, i64) { `values`(a / b, a % b) }
 
 /// Nullable return (? T) with flow-sensitive narrowing.
-pub fn `find-label`(id: i64) -> ?str { if id > 0 { "ok" } else { nil } }
+pub fn find_label(id: i64) -> ?str { if id > 0 { "ok" } else { nil } }
 
-pub fn `label-len`(s: ?str) -> i64 { if !null(s) { `string-length`(s) } else { 0 } }
+pub fn label_len(s: ?str) -> i64 {
+  if !null(s) { string_length(s) } else { 0 }
+}
 
 /// Fixed-arity heterogeneous tuple + parameterized (future T).
-pub fn `build-summary`(n: i64) -> (i64, str, future<i64>) { [n, "sum", future(n + 10)] }
+pub fn build_summary(n: i64) -> (i64, str, future<i64>) {
+  [n, "sum", future(n + 10)]
+}
 
 pub fn main() -> i64 {
   let (q: i64, r: i64) = divmod(23, 5);
   {
     let dbl = |x: i64| -> i64 { x * 2 };
-    let mapped = `option-map`(some(q), dbl);
-    let v = match mapped {
-      none => 0,
-      some(n) => n,
-    };
-    let rec = `build-summary`(v + r);
+    let mapped = option_map(some(q), dbl);
+    let v =
+      match mapped {
+        none => 0,
+        some(n) => n,
+      };
+    let rec = build_summary(v + r);
     let fut = rec[-1];
-    rec[0] + (`string-length`(rec[1]) + (force(fut) + `label-len`(`find-label`(1))))
+    rec[0] +
+      (string_length(rec[1]) + (force(fut) + label_len(find_label(1))))
   }
 }
 ```
@@ -829,10 +836,10 @@ Built-in containers support static type parameters:
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `sum-vec`(v: vec<i64>) -> i64 { `vec-ref`(v, 0) + v[1] }
+pub fn sum_vec(v: vec<i64>) -> i64 { vec_ref(v, 0) + v[1] }
 
-pub fn `bump-first`(v: !vec<i64>) -> !vec<i64> {
-  let_par { x = `vec-get-or`(v, 0, 0) } { `vec-set`(v, 0, x + 1) }
+pub fn bump_first(v: !vec<i64>) -> !vec<i64> {
+  let_par { x = vec_get_or(v, 0, 0) } { vec_set(v, 0, x + 1) }
 }
 ```
 
@@ -883,12 +890,17 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `make-record`() -> (i64, str, bool) { [40, "ok", t] }
+pub fn make_record() -> (i64, str, bool) { [40, "ok", t] }
 
-pub fn `demo-tuple`() -> list<i64> {
-  let r = `make-record`();
-  let r2 = `vec-set`(r, 0, 42);
-  list(`vec-ref`(r2, 0), `string-length`(r2[1]), if r2[-1] { 1 } else { 0 }, `vec-get-or`(r2, 9, 99))
+pub fn demo_tuple() -> list<i64> {
+  let r = make_record();
+  let r2 = vec_set(r, 0, 42);
+  list(
+    vec_ref(r2, 0),
+    string_length(r2[1]),
+    if r2[-1] { 1 } else { 0 },
+    vec_get_or(r2, 9, 99)
+  )
 }
 // => (42 2 1 99)
 ```
@@ -930,20 +942,24 @@ pub fn `demo-tuple`() -> list<i64> {
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `find-name`(id: i64) -> ?str { if `=`(id, 1) { "alice" } else { nil } }
+pub fn find_name(id: i64) -> ?str { if id === 1 { "alice" } else { nil } }
 
-pub fn `or-default`(s: ?str) -> str { s || "fallback" }
+pub fn or_default(s: ?str) -> str { s || "fallback" }
 
-pub fn `name-len`(s: ?str) -> i64 {
+pub fn name_len(s: ?str) -> i64 {
   cond {
     null(s) => 0,
-    s && `string-length`(s) > 3 => `string-length`(s),
-    t => `string-length`(s),
+    s && string_length(s) > 3 => string_length(s),
+    t => string_length(s),
   }
 }
 
-pub fn `demo-nullable`() -> list<i64> {
-  list(`name-len`(`find-name`(1)), `name-len`(`find-name`(2)), `string-length`(`or-default`(nil)))
+pub fn demo_nullable() -> list<i64> {
+  list(
+    name_len(find_name(1)),
+    name_len(find_name(2)),
+    string_length(or_default(nil))
+  )
 }
 // => (5 0 8)
 ```
@@ -1061,13 +1077,13 @@ Functions returning multiple values can declare `-> (values T1 T2 ...)`, and cal
 ```rust
 pub fn divmod(a: i64, b: i64) -> values(i64, i64) { `values`(a / b, a % b) }
 
-pub fn `swap-vals`<a, b>(x: a, y: b) -> values(b, a) { `values`(y, x) }
+pub fn swap_vals<a, b>(x: a, y: b) -> values(b, a) { `values`(y, x) }
 
-pub fn `demo-values`() -> i64 {
+pub fn demo_values() -> i64 {
   let (q: i64, r: i64) = divmod(23, 5);
   {
-    let (s: str, n: i64) = `swap-vals`(q, "ok");
-    q + r + (n + `string-length`(s))
+    let (s: str, n: i64) = swap_vals(q, "ok");
+    q + r + (n + string_length(s))
   }
 }
 // => 13
@@ -1106,12 +1122,15 @@ Closures accept optional per-parameter type annotations and an optional `-> RetT
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `apply-i64`(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+pub fn apply_i64(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
 
-pub fn `demo-lambda`() -> i64 {
-  let_par { add1 = |x: i64| -> i64 { x + 1 }, `mk-mv` = |x: i64, s: str| -> values(i64, str) { `values`(x + 10, s) } } {
-    let (n: i64, lbl: str) = `mk-mv`(`apply-i64`(add1, 4), "ok");
-    n + `string-length`(lbl)
+pub fn demo_lambda() -> i64 {
+  let_par {
+    add1 = |x: i64| -> i64 { x + 1 },
+    mk_mv = |x: i64, s: str| -> values(i64, str) { `values`(x + 10, s) }
+  } {
+    let (n: i64, lbl: str) = mk_mv(apply_i64(add1, 4), "ok");
+    n + string_length(lbl)
   }
 }
 // => 17
@@ -1140,7 +1159,7 @@ pub fn id<a>(x: a) -> a { x }
 
 pub fn swap<a, b>(p: pair<a, b>) -> pair<b, a> { cons(cdr(p), car(p)) }
 
-fn `const-fn`<a, b>(x: a, y: b) -> a { x }
+fn const_fn<a, b>(x: a, y: b) -> a { x }
 ```
 
 </details>
@@ -1211,19 +1230,19 @@ Function values can be annotated with parameter types, return type, and an optio
 ```rust
 enum option<a> { none(), some(val: a) }
 
-pub fn `option-map`<a, b, !e>(o: option<a>, f: fn(a) !e -> b) -> option<b> !e {
+pub fn option_map<a, b, !e>(o: option<a>, f: fn(a) !e -> b) -> option<b> !e {
   match o {
     none => none(),
     some(v) => some(f(v)),
   }
 }
 
-pub fn `run-pure`(f: fn(i64) !pure -> i64, x: i64) -> i64 { f(x) }
+pub fn run_pure(f: fn(i64) !pure -> i64, x: i64) -> i64 { f(x) }
 
-pub fn `pure-inc`(x: i64) -> i64 { x + 1 }
+pub fn pure_inc(x: i64) -> i64 { x + 1 }
 
-pub fn `pure-demo`() -> i64 {
-  match `option-map`(some(`run-pure`(`pure-inc`, 4)), `pure-inc`) {
+pub fn pure_demo() -> i64 {
+  match option_map(some(run_pure(pure_inc, 4)), pure_inc) {
     none => 0,
     some(v) => v,
   }
@@ -1258,17 +1277,17 @@ Then append the following definitions to the same file. Declaring `!io` anywhere
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `run-io`(f: fn(i64) !io -> i64, x: i64) -> i64 !io { f(x) }
+pub fn run_io(f: fn(i64) !io -> i64, x: i64) -> i64 !io { f(x) }
 
-pub fn `log-inc`(x: i64) -> i64 !io {
+pub fn log_inc(x: i64) -> i64 !io {
   do {
     print(x);
     x + 10
   }
 }
 
-pub fn `io-demo`() -> i64 !io {
-  match `option-map`(some(`run-io`(`log-inc`, 4)), `log-inc`) {
+pub fn io_demo() -> i64 !io {
+  match option_map(some(run_io(log_inc, 4)), log_inc) {
     none => 0,
     some(v) => v,
   }
@@ -1308,12 +1327,14 @@ Asynchronous pure computations carry their result type directly in `(future T)`:
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `make-fut`(n: i64) -> future<i64> { future(n + 10) }
+pub fn make_fut(n: i64) -> future<i64> { future(n + 10) }
 
-pub fn `await-opt`(f: ?future<i64>) -> i64 { if futurep(f) { force(f) } else { -1 } }
+pub fn await_opt(f: ?future<i64>) -> i64 {
+  if futurep(f) { force(f) } else { -1 }
+}
 
-pub fn `demo-future`() -> list<i64> {
-  list(force(`make-fut`(32)), `await-opt`(`make-fut`(5)), `await-opt`(nil))
+pub fn demo_future() -> list<i64> {
+  list(force(make_fut(32)), await_opt(make_fut(5)), await_opt(nil))
 }
 // => (42 15 -1)
 ```
@@ -1372,11 +1393,15 @@ enum res<a, !e> { ok(v: a), err(m: str) }
 
 type routeof<a, !e> = route<a, i64, !e>;
 
-pub fn `pure-router`(r: router<!pure>) -> i64 { funcall(`router-handle`(r), "ping") }
+pub fn pure_router(r: router<!pure>) -> i64 {
+  funcall(router_handle(r), "ping")
+}
 
-pub fn `io-router`(r: router<!io>) -> i64 !io { funcall(`router-handle`(r), "ping") }
+pub fn io_router(r: router<!io>) -> i64 !io {
+  funcall(router_handle(r), "ping")
+}
 
-pub fn `route-key`(r: route<str, i64, !io>) -> str { `route-k`(r) }
+pub fn route_key(r: route<str, i64, !io>) -> str { route_k(r) }
 ```
 
 </details>
@@ -1411,15 +1436,15 @@ A vector annotation may carry a literal, non-negative **length index** `N` after
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-type cells = `f64-vec`<4>;
+type cells = f64_vec<4>;
 
 type tags = vec<str; 3>;
 
 type grid = vec<vec<i64; 2>; 3>;
 
-struct board { cells: `f64-vec`<4>, tags: vec<str; 3> }
+struct board { cells: f64_vec<4>, tags: vec<str; 3> }
 
-pub fn `cell-count`(cs: `f64-vec`<4>) -> i64 { len(cs) }
+pub fn cell_count(cs: f64_vec<4>) -> i64 { len(cs) }
 ```
 
 </details>
@@ -1454,12 +1479,14 @@ A length does not have to be known when the function is written. Declare a name 
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn dot<n>(a: `f64-vec`<n>, b: `f64-vec`<n>) -> f64 { `f64-vec-dot`(a, b) }
+pub fn dot<n>(a: f64_vec<n>, b: f64_vec<n>) -> f64 { f64_vec_dot(a, b) }
 
-pub fn scale<n>(v: `f64-vec`<n>, k: f64) -> `f64-vec`<n> { `f64-vec-scale`(v, k) }
+pub fn scale<n>(v: f64_vec<n>, k: f64) -> f64_vec<n> { f64_vec_scale(v, k) }
 
 /// Type variables, a length variable and an effect variable compose in one header.
-pub fn appn<a, b, n, !e>(xs: vec<a; n>, f: fn(a) !e -> b) -> b !e { funcall(f, `vec-ref`(xs, 0)) }
+pub fn appn<a, b, n, !e>(xs: vec<a; n>, f: fn(a) !e -> b) -> b !e {
+  funcall(f, vec_ref(xs, 0))
+}
 ```
 
 </details>
@@ -1610,10 +1637,12 @@ trait convert<a, b> {
 }
 
 impl convert<i64, str> {
-  fn convert(x: i64) -> str { `number-to-string`(x) }
+  fn convert(x: i64) -> str { number_to_string(x) }
 }
 
-pub fn `to-pair`<a, b>(x: a) -> pair<a, b> where convert<a, b> { cons(x, convert(x)) }
+pub fn to_pair<a, b>(x: a) -> pair<a, b> where convert<a, b> {
+  cons(x, convert(x))
+}
 ```
 
 </details>
@@ -1649,17 +1678,19 @@ A trait may declare associated types with `(:type Elem)` or `(:type Elem Show ..
 ```rust
 trait seq<c> {
   type elem;
-  fn `seq-head`(xs: c) -> ?elem;
-  fn `seq-len`(xs: c) -> i64;
+  fn seq_head(xs: c) -> ?elem;
+  fn seq_len(xs: c) -> i64;
 }
 
 impl<a> seq<list<a>> {
   type elem = a;
-  fn `seq-head`(xs: list<a>) -> ?a { if null(xs) { nil } else { car(xs) } }
-  fn `seq-len`(xs: list<a>) -> i64 { len(xs) }
+  fn seq_head(xs: list<a>) -> ?a { if null(xs) { nil } else { car(xs) } }
+  fn seq_len(xs: list<a>) -> i64 { len(xs) }
 }
 
-pub fn `first-or`<c>(xs: c, d: elem<c>) -> elem<c> where seq<c> { let_par { h = `seq-head`(xs) } { if null(h) { d } else { h } } }
+pub fn first_or<c>(xs: c, d: elem<c>) -> elem<c> where seq<c> {
+  let_par { h = seq_head(xs) } { if null(h) { d } else { h } }
+}
 ```
 
 </details>
@@ -2288,7 +2319,7 @@ enum bounds { range(lo: nonneg, hi: nonneg), empty() }
 
   pub fn pget(e: endpoint) -> i64 {
     ensures(result >= 1);
-    `endpoint-port`(e)
+    endpoint_port(e)
   } // proved
 
   pub fn mk(a: port, b: port) -> span { range(a, b) } // proved
@@ -2329,7 +2360,7 @@ and on AArch64.
 ```rust
 struct pt { x: i64, y: str }
 
-pub fn bump(p: pt) -> pt { `vec-set`(p, 1, 42) }
+pub fn bump(p: pt) -> pt { vec_set(p, 1, 42) }
 //; Type error: vec-set cannot mutate or forge struct/ADT value of type pt; use constructor or pt-with-<field>
 ```
 
@@ -2398,7 +2429,9 @@ enum option<a> { none(), some(val: a) }
 
 enum result<ok, err> { ok(val: ok), err(msg: err) }
 
-pub fn `score-result`(opt: option<result<i64, str>>) -> (i64 where result >= 0) {
+pub fn score_result(
+  opt: option<result<i64, str>>
+) -> (i64 where result >= 0) {
   match opt {
     none => 0,
     some(ok(n)) if n > 10 && n <= 1000 => n * 2,
@@ -2618,8 +2651,8 @@ Field types are checked statically across constructors (`make-maybeid`, `Nums`),
 
   import result;
 
-  pub fn `add-opts`(a: option<i64>, b: option<i64>) -> option<i64> {
-    `do-with`(`option-and-then`, x(a)(_(some('ignored)), y(b)), some(x + y))
+  pub fn add_opts(a: option<i64>, b: option<i64>) -> option<i64> {
+    do_with(option_and_then, x(a)(_(some('ignored)), y(b)), some(x + y))
   }
   ```
 
@@ -2658,12 +2691,12 @@ When the compiler proves a value is unique, functional updates such as `(put v i
 
 ```rust
 /// Increments each slot in the supplied range while retaining the unique handle.
-fn `bump-i32`(iv: !`i32-vec`, i: i64, n: i64) -> !`i32-vec` {
-  if i >= n { iv } else { `bump-i32`(put(iv, i, iv[i] + 1), i + 1, n) }
+fn bump_i32(iv: !i32_vec, i: i64, n: i64) -> !i32_vec {
+  if i >= n { iv } else { bump_i32(put(iv, i, iv[i] + 1), i + 1, n) }
 }
 
 /// Uses a fresh packed vector as a unique input and reads back one updated slot.
-pub fn `bump-demo`() -> i64 { `bump-i32`(`i32-vec-make`(3, 2), 0, 3)[1] }
+pub fn bump_demo() -> i64 { bump_i32(i32_vec_make(3, 2), 0, 3)[1] }
 // => 3
 ```
 
@@ -2806,13 +2839,19 @@ Alien organizes multi-file programs using `(module ...)` / `(export ...)` / `(im
 
 ```rust
 module adt.core {
-  export { option, none, some, `option-p`, `none-p`, `some-p`, `some-val`, box, `make-box`, `box-p`, `box-val`, `box-with-val`, `unwrap-or` };
+  export {
+    option, none, some, option_p, none_p, some_p, some_val, box, make_box,
+    box_p, box_val, box_with_val, unwrap_or
+  };
+
 
   enum option<a> { none(), some(val: a) }
 
+
   struct box<a> { val: a }
 
-  pub fn `unwrap-or`(opt: option<i64>, fallback: i64) -> i64 {
+
+  pub fn unwrap_or(opt: option<i64>, fallback: i64) -> i64 {
     match opt {
       none => fallback,
       some(v) => v,
@@ -2895,7 +2934,9 @@ Higher-order functions that thread a callback's effects cleanly can declare an e
 
 ```rust
 /// Pure core: zero capability tags
-fn fib(n: i64, a: i64, b: i64) -> i64 { if n <= 0 { a } else { fib(n - 1, b, a + b) } }
+fn fib(n: i64, a: i64, b: i64) -> i64 {
+  if n <= 0 { a } else { fib(n - 1, b, a + b) }
+}
 
 /// Effectful shell: explicitly annotated
 pub fn main() !io { print(fib(30, 0, 1)) }
@@ -2927,9 +2968,9 @@ When compiling to relocatable object files (`--out-obj`) or libraries (`--lib`),
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-extern "C" "hypot" fn `c-hypot`(x: f64, y: f64) -> f64;
+extern "C" "hypot" fn c_hypot(x: f64, y: f64) -> f64;
 
-pub fn compute(a: i64, b: f64) -> f64 !ffi { `int->f64`(a) + `c-hypot`(b, 3.0) }
+pub fn compute(a: i64, b: f64) -> f64 !ffi { `int->f64`(a) + c_hypot(b, 3.0) }
 
 export "C" "alien_compute" compute(a: i64, b: f64) -> f64;
 ```
@@ -3026,21 +3067,30 @@ import result;
 import macros;
 
 /// Parse exactly one small integer and keep syntax and value errors in Result.
-fn `parse-small-int`(text: str) -> result<i64, str> {
-  `let-result`(forms(`parse-lisp-result`(text))(), match forms {
-    list(n) if and(numberp(n), !f64p(n), -1000000 <= n, n <= 1000000) => ok(n),
-    _ => err("expected one integer between -1000000 and 1000000"),
-  })
+fn parse_small_int(text: str) -> result<i64, str> {
+  let_result(
+    forms(parse_lisp_result(text))(),
+    match forms {
+      list(n) if and(numberp(n), !f64p(n), -1000000 <= n, n <= 1000000) =>
+        ok(n),
+      _ => err("expected one integer between -1000000 and 1000000"),
+    }
+  )
 }
 
 /// Add two validated fields, defaulting missing keys to zero.
-pub fn `parse-and-add`(m: map<str, str>, k1: str, k2: str) -> result<i64, str> {
-  `let-result`(a(`parse-small-int`(`map-get-or`(m, k1, "0")))(b(`parse-small-int`(`map-get-or`(m, k2, "0")))), ok(a + b))
+pub fn parse_and_add(m: map<str, str>, k1: str, k2: str) -> result<i64, str> {
+  let_result(
+    a(parse_small_int(map_get_or(m, k1, "0")))(
+      b(parse_small_int(map_get_or(m, k2, "0")))
+    ),
+    ok(a + b)
+  )
 }
 
 /// Add two present scores, or return None if either key is missing.
-pub fn `lookup-pair`(m: map<str, i64>, k1: str, k2: str) -> option<i64> {
-  `let-some`(a(`map-get-opt`(m, k1))(b(`map-get-opt`(m, k2))), some(a + b))
+pub fn lookup_pair(m: map<str, i64>, k1: str, k2: str) -> option<i64> {
+  let_some(a(map_get_opt(m, k1))(b(map_get_opt(m, k2))), some(a + b))
 }
 ```
 
@@ -3355,7 +3405,12 @@ Keep contract-bearing pure core logic in its own zero-capability file (`billing_
 ```rust
 /// billing_core.aln -- pure, contract-verified domain rule (`--caps none`)
 /// Clamp a positive debit against a non-negative balance.
-pub fn `clamp-debit`(bal: i64 where bal >= 0, amt: i64 where amt > 0) -> (i64 where result >= 0) { if amt <= bal { bal - amt } else { 0 } }
+pub fn clamp_debit(
+  bal: i64 where bal >= 0,
+  amt: i64 where amt > 0
+) -> (i64 where result >= 0) {
+  if amt <= bal { bal - amt } else { 0 }
+}
 ```
 
 </details>
@@ -3410,29 +3465,43 @@ import result;
 import macros;
 
 /// Reject fields that are not exactly one bounded integer before adding them.
-fn `parse-budget-field`(text: str) -> result<i64, str> {
-  `let-result`(forms(`parse-lisp-result`(text))(), match forms {
-    list(n) if and(numberp(n), !f64p(n), -1000000 <= n, n <= 1000000) => ok(n),
-    _ => err("expected one integer between -1000000 and 1000000"),
-  })
+fn parse_budget_field(text: str) -> result<i64, str> {
+  let_result(
+    forms(parse_lisp_result(text))(),
+    match forms {
+      list(n) if and(numberp(n), !f64p(n), -1000000 <= n, n <= 1000000) =>
+        ok(n),
+      _ => err("expected one integer between -1000000 and 1000000"),
+    }
+  )
 }
 
 /// Parse two budget fields and enforce a non-negative total.
-fn `total-budget`(cfg: map<str, str>, k1: str, k2: str) -> result<i64, str> {
-  `let-result`(a(`parse-budget-field`(`map-get-or`(cfg, k1, "0")))(b(`parse-budget-field`(`map-get-or`(cfg, k2, "0")))), let_par { sum = a + b } {
-    if sum < 0 { err("budget must be non-negative") } else { ok(sum) }
-  })
+fn total_budget(cfg: map<str, str>, k1: str, k2: str) -> result<i64, str> {
+  let_result(
+    a(parse_budget_field(map_get_or(cfg, k1, "0")))(
+      b(parse_budget_field(map_get_or(cfg, k2, "0")))
+    ),
+    let_par { sum = a + b } {
+      if sum < 0 { err("budget must be non-negative") } else { ok(sum) }
+    }
+  )
 }
 
 /// Clamp a positive debit against a non-negative balance.
-fn `clamp-debit`(bal: i64 where bal >= 0, amt: i64 where amt > 0) -> (i64 where result >= 0) { if amt <= bal { bal - amt } else { 0 } }
+fn clamp_debit(
+  bal: i64 where bal >= 0,
+  amt: i64 where amt > 0
+) -> (i64 where result >= 0) {
+  if amt <= bal { bal - amt } else { 0 }
+}
 
 /// Thin imperative shell: isolate I/O and error reporting at the entrypoint.
 pub fn main() !io {
   let_par { cfg = map("ops", "40", "ml", "25") } {
-    match `total-budget`(cfg, "ops", "ml") {
-      ok(total) => print(`clamp-debit`(total, 15)),
-      err(msg) => `print-err`(msg),
+    match total_budget(cfg, "ops", "ml") {
+      ok(total) => print(clamp_debit(total, 15)),
+      err(msg) => print_err(msg),
     };
     nil
   }

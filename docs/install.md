@@ -59,7 +59,7 @@ Save this as `hello.aln`:
 <details><summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `xa-cli-main`() -> i64 !io {
+pub fn xa_cli_main() -> i64 !io {
   print("Hello, Alien!");
   0
 }

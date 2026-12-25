@@ -531,27 +531,66 @@ Here is the core training step from [`examples/ml/guide/guide_01_minigpt.aln`](.
 
 ```rust
 /// Compact Alien S-expr (from examples/ml/guide/guide_01_minigpt.aln)
-pub fn `loss-fn`(cfg, params, `x-ids`, `y-ids`) { `nn/minigpt-loss`(cfg, params, `x-ids`, `y-ids`, -100) }
+pub fn loss_fn(cfg, params, x_ids, y_ids) {
+  nn::minigpt_loss(cfg, params, x_ids, y_ids, -100)
+}
 
-pub fn `train-step!`(sess, cfg, ks, params, `opt-state`, `x-ids`, `y-ids`, step, total) (!io !fs !fs-ro !net !try !dyn) {
-  let lr = `optim/cosine-warmup-lr`(step - 1, 4, total, 0.04, 0.005);
-  let vg = `ag/value-and-grad`(|p| `loss-fn`(cfg, p, `x-ids`, `y-ids`), params);
-  let grads = car(`optim/clip-grad-norm`(cdr(vg), 1.0));
-  let upd = `optim/adamw-step`(params, grads, `opt-state`, lr, 0.9, 0.999, 1e-8, 0.01);
-  let `new-p` = car(upd);
-  let `new-opt` = cdr(upd);
-  let outs = cons(car(vg), append(`map-vals`(`new-p`, ks), append(`map-vals`(`optim/adamstate-m`(`new-opt`), ks), `map-vals`(`optim/adamstate-v`(`new-opt`), ks))));
-  let donated = append(`map-vals`(params, ks), append(`map-vals`(`optim/adamstate-m`(`opt-state`), ks), `map-vals`(`optim/adamstate-v`(`opt-state`), ks)));
+pub fn `train-step!`(
+  sess,
+  cfg,
+  ks,
+  params,
+  opt_state,
+  x_ids,
+  y_ids,
+  step,
+  total
+) (!io !fs !fs-ro !net !try !dyn) {
+  let lr = optim::cosine_warmup_lr(step - 1, 4, total, 0.04, 0.005);
+  let vg = ag::value_and_grad(|p| loss_fn(cfg, p, x_ids, y_ids), params);
+  let grads = car(optim::clip_grad_norm(cdr(vg), 1.0));
+  let upd =
+    optim::adamw_step(params, grads, opt_state, lr, 0.9, 0.999, 1e-8, 0.01);
+  let new_p = car(upd);
+  let new_opt = cdr(upd);
+  let outs =
+    cons(
+      car(vg),
+      append(
+        map_vals(new_p, ks),
+        append(
+          map_vals(optim::adamstate_m(new_opt), ks),
+          map_vals(optim::adamstate_v(new_opt), ks)
+        )
+      )
+    );
+  let donated =
+    append(
+      map_vals(params, ks),
+      append(
+        map_vals(optim::adamstate_m(opt_state), ks),
+        map_vals(optim::adamstate_v(opt_state), ks)
+      )
+    );
   let realized = unwrap("ml-run!", `xrt/ml-run!`(sess, outs, donated));
   let n = length(ks);
-  let `loss-val` = car(unwrap("dl-loss", `xrt/ml-to-host-list!`(sess, car(realized))));
-  let _free = unwrap("free-loss", `rt/rt-free`(sess, `ten/tensor-rt-handle`(car(realized))));
+  let loss_val =
+    car(unwrap("dl-loss", `xrt/ml-to-host-list!`(sess, car(realized))));
+  let _free =
+    unwrap(
+      "free-loss",
+      rt::rt_free(sess, ten::tensor_rt_handle(car(realized)))
+    );
   let rest1 = cdr(realized);
-  let p1 = `zip-map`(ks, take(n, rest1), `make-map`());
+  let p1 = zip_map(ks, take(n, rest1), make_map());
   let rest2 = drop(n, rest1);
-  let m1 = `zip-map`(ks, take(n, rest2), `make-map`());
-  let v1 = `zip-map`(ks, drop(n, rest2), `make-map`());
-  list(`loss-val`, p1, `optim/make-adamstate`(`optim/adamstate-step`(`new-opt`), m1, v1))
+  let m1 = zip_map(ks, take(n, rest2), make_map());
+  let v1 = zip_map(ks, drop(n, rest2), make_map());
+  list(
+    loss_val,
+    p1,
+    optim::make_adamstate(optim::adamstate_step(new_opt), m1, v1)
+  )
 }
 ```
 

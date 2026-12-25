@@ -199,7 +199,7 @@ pub fn idempotent(m: method) -> bool {
   }
 }
 
-pub fn dot<n>(a: `f64-vec`<n>, b: `f64-vec`<n>) -> f64 { `f64-vec-dot`(a, b) }
+pub fn dot<n>(a: f64_vec<n>, b: f64_vec<n>) -> f64 { f64_vec_dot(a, b) }
 ```
 
 </details>

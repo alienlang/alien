@@ -3,13 +3,14 @@
 
 (module surface.print_helpers
   (export
-    is-plain-ident-p encode-backtick print-ident print-ident-no-qual print-mod-path print-kw
+    is-plain-ident-p format-ident-bare encode-backtick print-ident print-ident-no-qual print-mod-path print-kw
     print-sexp-escape clamp-indent inc-indent print-spaces print-comments print-trail-comment print-trail-comments
     is-valid-al-float-p is-quote-node-p quote-node-inner
-    sym-folded-eq-p join-strs
-    rope-cat2 rope-cat3 rope-cat4 rope-join rope-join-rev-list rope-to-str rope-to-str-cap rope-short-single-line-p
+    sym-folded-eq-p join-strs wrap-name-lines
+    rope-cat2 rope-cat3 rope-cat4 rope-join rope-join-rev-list rope-join-ind-rev
+    rope-to-str rope-to-str-cap rope-short-single-line-p rope-fits-p
     print-effects print-len-expr print-type-with print-type
-    print-pattern print-datum print-case-key)
+    print-pattern print-datum print-case-key print-case-key-item)
 
   (import surface.sexpr :as sx)
   (import surface.lex :as lx)
@@ -38,6 +39,36 @@
   (def join-strs ((xs (list str)) (sep str)) -> str
     (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (join-loop xs sep t (strbuf-new 64)))))
 
+  ;; Packs comma-separated short strings onto indented lines staying within max-col.
+  (def- wrap-name-lines-loop ((xs (list str)) (ind str) (ind-len i64) (cur-col i64) (max-col i64) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((item (car xs))
+             (ilen (len item))
+             (has-more (pairp (cdr xs)))
+             (add-c (if has-more 1 0)))
+        (cond
+          (first
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb ind))
+                  ((sb2 !strbuf) (strbuf-push-str! sb1 item))
+                  ((sb3 !strbuf) (if has-more (strbuf-push-byte! sb2 44) sb2)))
+             (wrap-name-lines-loop (cdr xs) ind ind-len (fx+ ind-len (fx+ ilen add-c)) max-col nil sb3)))
+          ((fx<= (fx+ cur-col (fx+ 1 (fx+ ilen add-c))) max-col)
+           (let* (((sb1 !strbuf) (strbuf-push-byte! sb 32))
+                  ((sb2 !strbuf) (strbuf-push-str! sb1 item))
+                  ((sb3 !strbuf) (if has-more (strbuf-push-byte! sb2 44) sb2)))
+             (wrap-name-lines-loop (cdr xs) ind ind-len (fx+ cur-col (fx+ 1 (fx+ ilen add-c))) max-col nil sb3)))
+          (t
+           (let* (((sb1 !strbuf) (strbuf-push-byte! sb 10))
+                  ((sb2 !strbuf) (strbuf-push-str! sb1 ind))
+                  ((sb3 !strbuf) (strbuf-push-str! sb2 item))
+                  ((sb4 !strbuf) (if has-more (strbuf-push-byte! sb3 44) sb3)))
+             (wrap-name-lines-loop (cdr xs) ind ind-len (fx+ ind-len (fx+ ilen add-c)) max-col nil sb4)))))))
+
+  ;; Packs comma-separated short names onto indented lines of width <= max-col.
+  (def wrap-name-lines ((xs (list str)) (inner-ind str) (max-col i64)) -> str
+    (wrap-name-lines-loop xs inner-ind (len inner-ind) 0 max-col t (strbuf-new 128)))
+
   ;; ---- O(output) chunked rope helpers ----
 
   ;; Concatenates two rope fragments (str | nil | pair) in O(1) without copying.
@@ -55,6 +86,12 @@
   ;; Joins an already-reversed list of ropes with separator sep in O(len rxs) with ZERO reverse allocs.
   (def rope-join-rev-list ((rxs list) (sep str)) -> any
     (cond ((null rxs) "") ((null (cdr rxs)) (car rxs)) (t (rope-join-rev rxs sep nil))))
+
+  ;; Joins an already-reversed non-empty list of ropes onto indented lines separated by `sep + "\n" + ind`.
+  (def rope-join-ind-rev ((rxs list) (ind str) (sep str)) -> any
+    (if (null rxs)
+      ""
+      (cons ind (rope-join-rev rxs (cat sep "\n" ind) nil))))
 
   ;; Joins a list of ropes with separator sep in O(len xs) without string copying.
   (def rope-join ((xs list) (sep str)) -> any
@@ -102,32 +139,37 @@
   (def rope-to-str ((r any)) -> str
     (rope-to-str-cap r 256))
 
-  ;; Bounded O(limit) zero-cons check verifying rope has no LF byte and total length < limit.
-  (def- rope-short-cur ((cur any) (rem list) (acc i64) (limit i64)) -> bool
+  ;; Bounded O(limit) zero-cons check verifying rope has no LF byte, total length < limit, and node visits <= steps.
+  (def- rope-short-cur ((cur any) (rem list) (acc i64) (limit i64) (steps i64)) -> bool
     (cond
-      ((null cur) (if (null rem) t (rope-short-cur (car rem) (cdr rem) acc limit)))
+      ((fx<= steps 0) nil)
+      ((null cur) (if (null rem) t (rope-short-cur (car rem) (cdr rem) acc limit (fx- steps 1))))
       ((stringp cur)
        (let ((nacc (fx+ acc (string-length cur))))
          (cond
            ((or (fx>= nacc limit) (fx>= (bytes-find-byte cur 0 10) 0)) nil)
            ((null rem) t)
-           (t (rope-short-cur (car rem) (cdr rem) nacc limit)))))
+           (t (rope-short-cur (car rem) (cdr rem) nacc limit (fx- steps 1))))))
       ((pairp cur)
-       (let ((a (car cur)) (b (cdr cur)))
+       (let ((a (car cur)) (b (cdr cur)) (ns (fx- steps 1)))
          (cond
-           ((null a) (rope-short-cur b rem acc limit))
+           ((null a) (rope-short-cur b rem acc limit ns))
            ((stringp a)
             (let ((nacc (fx+ acc (string-length a))))
               (if (or (fx>= nacc limit) (fx>= (bytes-find-byte a 0 10) 0))
                 nil
-                (rope-short-cur b rem nacc limit))))
-           ((null b) (rope-short-cur a rem acc limit))
-           (t (rope-short-cur a (cons b rem) acc limit)))))
-      (t (if (null rem) t (rope-short-cur (car rem) (cdr rem) acc limit)))))
+                (rope-short-cur b rem nacc limit ns))))
+           ((null b) (rope-short-cur a rem acc limit ns))
+           (t (rope-short-cur a (cons b rem) acc limit ns)))))
+      (t (if (null rem) t (rope-short-cur (car rem) (cdr rem) acc limit (fx- steps 1))))))
 
-  ;; Returns t iff rope r is a single line shorter than limit bytes (O(limit) worst case).
+  ;; Returns t iff rope r is a single line shorter than limit bytes (strict O(limit) worst case).
   (def rope-short-single-line-p ((r any) (limit i64)) -> bool
-    (rope-short-cur r nil 0 limit))
+    (rope-short-cur r nil 0 limit (if (fx< limit 16) 64 (fx* limit 4))))
+
+  ;; Returns t iff rope r is a single line with byte length <= budget (O(budget) worst case).
+  (def rope-fits-p ((r any) (budget i64)) -> bool
+    (and (fx> budget 0) (rope-short-single-line-p r (fx+ budget 1))))
 
   ;; Returns t iff node is a 'sym SNode whose ASCII-folded value equals target (`snode-val` is already folded by sexpr).
   (def sym-folded-eq-p ((node any) (target str)) -> bool
@@ -208,9 +250,20 @@
   (def encode-backtick ((s str)) -> str
     (backtick-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 96)))
 
-  ;; Prints an identifier as bare plain ident or backtick raw ident (never alias::member).
+  ;; Returns the bare (unbackticked) bijective .alh identifier for .aln symbol name, or nil if backticks are required.
+  (def format-ident-bare ((name str)) -> (? str)
+    (cond
+      ((lx/is-strict-kebab-p name)
+       (let ((sn (lx/kebab->snake name)))
+         (if (lx/is-keyword-p sn) nil sn)))
+      ((and (is-plain-ident-p name) (not (lx/is-strict-snake-p name)))
+       name)
+      (t nil)))
+
+  ;; Prints an identifier as bare bijective ident or backtick raw ident (never alias::member).
   (def print-ident-no-qual ((name str)) -> str
-    (if (is-plain-ident-p name) name (encode-backtick name)))
+    (let ((b (format-ident-bare name)))
+      (if b b (encode-backtick name))))
 
   ;; Checks whether s[i..n) is one or more non-empty '.'-separated plain .alh identifiers.
   (def- dotted-plain-mod-loop ((s str) (i i64) (n i64)) -> bool
@@ -228,36 +281,37 @@
     (let ((n (len s)))
       (and (fx> n 0) (dotted-plain-mod-loop s 0 n))))
 
-  ;; Prints a module path as bare dotted plain identifiers (foo.bar) when valid, otherwise print-ident-no-qual.
+  ;; Prints a module path as bare dotted plain identifiers (foo.bar, preserving underscores) or backticked verbatim.
   (def print-mod-path ((name str)) -> str
-    (if (is-dotted-plain-mod-p name) name (print-ident-no-qual name)))
+    (if (is-dotted-plain-mod-p name) name (encode-backtick name)))
 
-  ;; Prints an identifier as bare plain ident, a::b (single '/' with plain halves), or `raw`.
+  ;; Prints an identifier as bare bijective ident, a::b (single '/' with bijective halves), or `raw`.
   (def print-ident ((name str)) -> str
-    (if (is-plain-ident-p name)
-      name
-      (let* ((n (len name))
-             (sl (bytes-find-byte name 0 47)))
-        (if (and (fx> sl 0)
-                 (fx< (fx+ sl 1) n)
-                 (fx< (bytes-find-byte name (fx+ sl 1) 47) 0))
-          (let ((a (sub name 0 sl))
-                (b (sub name (fx+ sl 1) n)))
-            (if (and (is-plain-ident-p a) (is-plain-ident-p b))
-              (cat a "::" b)
-              (encode-backtick name)))
-          (encode-backtick name)))))
+    (let ((b0 (format-ident-bare name)))
+      (if b0
+        b0
+        (let* ((n (len name))
+               (sl (bytes-find-byte name 0 47)))
+          (if (and (fx> sl 0)
+                   (fx< (fx+ sl 1) n)
+                   (fx< (bytes-find-byte name (fx+ sl 1) 47) 0))
+            (let ((fa (format-ident-bare (sub name 0 sl)))
+                  (fb (format-ident-bare (sub name (fx+ sl 1) n))))
+              (if (and fa fb)
+                (cat fa "::" fb)
+                (encode-backtick name)))
+            (encode-backtick name))))))
 
-  ;; Prints a keyword symbol (with or without leading ':') as :foo or :`raw`, or nil for bare ":".
+  ;; Prints a keyword symbol (with or without leading ':') as :foo_bar or :`raw`, or nil for bare ":".
   (def print-kw ((sym-text str)) -> (? str)
     (let* ((n (len sym-text))
            (kname (if (and (fx> n 0) (fx= (char-code-at sym-text 0) 58))
                     (sub sym-text 1 n)
                     sym-text)))
-      (cond
-        ((fx= (len kname) 0) nil)
-        ((is-plain-ident-p kname) (cat ":" kname))
-        (t (cat ":" (encode-backtick kname))))))
+      (if (fx= (len kname) 0)
+        nil
+        (let ((b (format-ident-bare kname)))
+          (if b (cat ":" b) (cat ":" (encode-backtick kname)))))))
 
   ;; Wraps raw .aln text in a byte-safe sexp("...") transport escape.
   (def print-sexp-escape ((raw str)) -> str
@@ -442,7 +496,7 @@
         (if (and (pairp vs) (eq (sx/snode-tag (car vs)) 'sym))
           (let ((h (sx/snode-val (car vs))))
             (or (equal h ">") (equal h ">=") (equal h "<") (equal h "<=")
-                (equal h "=") (equal h "equal") (equal h "and") (equal h "or") (equal h "not")
+                (equal h "=") (equal h "equal") (equal h "eq") (equal h "and") (equal h "or") (equal h "not")
                 (equal h "fx>") (equal h "fx>=") (equal h "fx<") (equal h "fx<=") (equal h "fx=")))
           nil))))
 
@@ -460,7 +514,10 @@
     (if (null xs)
       (reverse acc)
       (let* ((nd (car xs))
-             (s (if (and (eq (sx/snode-tag nd) 'sym) (is-effect-str-p (sx/snode-val nd)))
+             (s (if (and (eq (sx/snode-tag nd) 'sym)
+                         (let ((sv (sx/snode-val nd)))
+                           (and (is-effect-str-p sv)
+                                (not (valid-unique-bare-p (sub sv 1 (len sv)))))))
                   (sx/snode-val nd)
                   (print-type-with nd nil nil expr-fn))))
         (if (null s)
@@ -820,6 +877,10 @@
       (cat "(" (join-strs (reverse acc) ", ") ")")
       (let ((s (print-case-atom (car xs) t)))
         (if s (print-case-atom-list (cdr xs) (cons s acc)) nil))))
+
+  ;; Prints one element inside a parenthesized case key list '(k1, k2, ...)' (allowing t/else/true/false/nil).
+  (def print-case-key-item ((node any)) -> (? str)
+    (print-case-atom node t))
 
   ;; Prints a case arm key SNode (single atom or parenthesized key list), returning nil if non-canonical.
   (def print-case-key ((node any)) -> (? str)

@@ -27,7 +27,7 @@ trait show<a> {
 
 /// Three-way integer comparison normalized to -1/0/1, contracted so callers may rely on the sign
 /// alone and never on a subtraction that could overflow the 61-bit fixnum range.
-fn `i64-cmp`(x: i64, y: i64) -> i64 {
+fn i64_cmp(x: i64, y: i64) -> i64 {
   ensures(result >= -1 && result <= 1);
   cond {
     `fx<`(x, y) => -1,
@@ -41,7 +41,7 @@ sexp("(impl (Ord i64)\n  ;; Integers order by value, through the contracted norm
 sexp("(impl (Show i64)\n  ;; Decimal rendering of an integer.\n  (def show ((x i64)) -> str (str x)))")
 
 /// Compares two strings byte by byte from index i, the loop behind the (Ord str) impl.
-fn `str-cmp-at`(x: str, y: str, i: i64) -> i64 {
+fn str_cmp_at(x: str, y: str, i: i64) -> i64 {
   requires(i >= 0 && i <= len(x));
   decreases(len(x) - i);
   cond {
@@ -50,7 +50,7 @@ fn `str-cmp-at`(x: str, y: str, i: i64) -> i64 {
     i >= len(y) => 1,
     `fx<`(byte(x, i), byte(y, i)) => -1,
     `fx>`(byte(x, i), byte(y, i)) => 1,
-    t => `str-cmp-at`(x, y, i + 1),
+    t => str_cmp_at(x, y, i + 1),
   }
 }
 
@@ -63,24 +63,28 @@ sexp("(impl (Ord Score)\n  ;; Orders by points and breaks ties by tag, reusing t
 sexp("(impl (Show Score)\n  ;; Renders a score as tag:points.\n  (def show ((x Score)) -> str (cat (Score-tag x) \":\" (str (Score-pts x)))))")
 
 /// Reverses one element list onto acc in a single tail-recursive pass, the loop every worker shares.
-fn `rev-onto`<a>(xs: list<a>, acc: list<a>) -> list<a> {
-  if null(xs) { acc } else { `rev-onto`(cdr(xs), cons(car(xs), acc)) }
+fn rev_onto<a>(xs: list<a>, acc: list<a>) -> list<a> {
+  if null(xs) { acc } else { rev_onto(cdr(xs), cons(car(xs), acc)) }
 }
 
 /// Reverses a list of runs, the same loop one level up, so each merge pass can rebuild in input order.
-fn `rev-runs`<a>(runs: list<list<a>>, acc: list<list<a>>) -> list<list<a>> {
-  if null(runs) { acc } else { `rev-runs`(cdr(runs), cons(car(runs), acc)) }
+fn rev_runs<a>(runs: list<list<a>>, acc: list<list<a>>) -> list<list<a>> {
+  if null(runs) { acc } else { rev_runs(cdr(runs), cons(car(runs), acc)) }
 }
 
 /// Merges two Ord-sorted lists into one, accumulating in reverse to stay tail recursive and stable.
 sexp("(def- (merge-onto (a Ord)) ((xs (list a)) (ys (list a)) (acc (list a))) -> (list a)\n  (cond ((null xs) (rev-onto acc ys))\n        ((null ys) (rev-onto acc xs))\n        ((<= (cmp (car xs) (car ys)) 0) (merge-onto (cdr xs) ys (cons (car xs) acc)))\n        (t (merge-onto xs (cdr ys) (cons (car ys) acc)))))")
 
 /// Wraps one element as a one-element run, the base case every bottom-up merge starts from.
-fn `one-run`<a>(x: a) -> list<a> { list(x) }
+fn one_run<a>(x: a) -> list<a> { list(x) }
 
 /// Seeds the bottom-up sort with one single-element run per input element, in input order.
 fn singletons<a>(xs: list<a>, acc: list<list<a>>) -> list<list<a>> {
-  if null(xs) { `rev-runs`(acc, nil) } else { singletons(cdr(xs), cons(`one-run`(car(xs)), acc)) }
+  if null(xs) {
+    rev_runs(acc, nil)
+  } else {
+    singletons(cdr(xs), cons(one_run(car(xs)), acc))
+  }
 }
 
 /// Merges adjacent run pairs once, halving the run count while preserving stability.
@@ -96,8 +100,16 @@ sexp("(def (merge-sort (a Ord)) ((xs (list a))) -> (list a)\n  (merge-rounds (si
 sexp("(def (clamp (a Ord)) ((x a) (lo a) (hi a)) -> a\n  (ensures (or (equal result x) (equal result lo) (equal result hi)))\n  (cond ((fx< (cmp x lo) 0) lo) ((fx> (cmp x hi) 0) hi) (t x)))")
 
 /// Applies an effect-annotated transform to every element, preserving order and the caller's effect.
-fn `map-onto`<a, !e>(f: fn(a) !e -> a, xs: list<a>, acc: list<a>) -> list<a> !e {
-  if null(xs) { `rev-onto`(acc, nil) } else { `map-onto`(f, cdr(xs), cons(funcall(f, car(xs)), acc)) }
+fn map_onto<a, !e>(
+  f: fn(a) !e -> a,
+  xs: list<a>,
+  acc: list<a>
+) -> list<a> !e {
+  if null(xs) {
+    rev_onto(acc, nil)
+  } else {
+    map_onto(f, cdr(xs), cons(funcall(f, car(xs)), acc))
+  }
 }
 
 /// Sorts first, then maps: one constrained generic that is generic in its element type and its effect.
@@ -110,7 +122,9 @@ sexp("(def- (show-onto (a Show)) ((xs (list a)) (acc str)) -> str\n  (if (null x
 sexp("(def (render (a Show)) ((xs (list a))) -> str (show-onto xs \"\"))")
 
 /// Doubles a score's points, the pure transform passed to map-sorted at the Score instance.
-fn `double-pts`(s: score) -> score { `make-score`(`score-tag`(s), 2 * `score-pts`(s)) }
+fn double_pts(s: score) -> score {
+  make_score(score_tag(s), 2 * score_pts(s))
+}
 
 /// Integer sample carrying duplicates and negatives, declared so its element type is inferable.
 fn nums() -> list<i64> { list(42, -7, 13, 0, 13, 99, -7) }
@@ -120,7 +134,12 @@ fn fruits() -> list<str> { list("pear", "fig", "apple", "fig", "quince") }
 
 /// Score roster whose ties on points are broken by tag, exercising both impls of the struct type.
 fn roster() -> list<score> {
-  list(`make-score`("mu", 30), `make-score`("alpha", 12), `make-score`("zeta", 30), `make-score`("beta", 7))
+  list(
+    make_score("mu", 30),
+    make_score("alpha", 12),
+    make_score("zeta", 30),
+    make_score("beta", 7)
+  )
 }
 
 /// ---------------------------------------------------------------------------
@@ -140,17 +159,21 @@ sexp("(impl (Convert i64 str)\n  ;; Converts an integer into a signed decimal st
 sexp("(impl (Convert Score str)\n  ;; Converts a Score struct into a compact tag=pts label.\n  (def convert ((x Score)) -> str (cat (Score-tag x) \"=\" (str (Score-pts x)))))")
 
 /// Renders a ScoreRec structural record, including its optional :note when present.
-fn `format-rec`(x: scorerec) -> str {
-  let_par { note = `get-or`(x, :note, "") } {
-    if note == "" { cat(get(x, :tag), ":", str(get(x, :pts))) } else { cat(get(x, :tag), ":", str(get(x, :pts)), "[", note, "]") }
+fn format_rec(x: scorerec) -> str {
+  let_par { note = get_or(x, :note, "") } {
+    if note == "" {
+      cat(get(x, :tag), ":", str(get(x, :pts)))
+    } else {
+      cat(get(x, :tag), ":", str(get(x, :pts)), "[", note, "]")
+    }
   }
 }
 
 /// Sequence trait with an associated element type Elem, avoiding extra type parameters on callers.
 trait seq<c> {
   type elem;
-  fn `seq-head`(xs: c) -> ?elem;
-  fn `seq-len`(xs: c) -> i64;
+  fn seq_head(xs: c) -> ?elem;
+  fn seq_len(xs: c) -> i64;
 }
 
 sexp("(impl (a) (Seq (list a))\n  (:type Elem a)\n  ;; Head element of a list, or nil when empty.\n  (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs)))\n  ;; Length of a list.\n  (def seq-len ((xs (list a))) -> i64 (len xs)))")
@@ -158,7 +181,9 @@ sexp("(impl (a) (Seq (list a))\n  (:type Elem a)\n  ;; Head element of a list, o
 sexp("(impl (Seq str)\n  (:type Elem i64)\n  ;; Leading byte of a string, or nil when empty.\n  (def seq-head ((xs str)) -> (? i64) (if (fx= (len xs) 0) nil (byte xs 0)))\n  ;; Byte length of a string.\n  (def seq-len ((xs str)) -> i64 (len xs)))")
 
 /// Returns the leading element of any Seq container, falling back to default d when empty.
-pub fn `first-or`<c>(xs: c, d: elem<c>) -> elem<c> where seq<c> { let_par { h = `seq-head`(xs) } { if null(h) { d } else { h } } }
+pub fn first_or<c>(xs: c, d: elem<c>) -> elem<c> where seq<c> {
+  let_par { h = seq_head(xs) } { if null(h) { d } else { h } }
+}
 
 /// Row-polymorphic updater that replaces :tag while preserving every other key of the caller's record.
 sexp("(def (with-tag r) ((rec (record (:tag str) &open r)) (tag str))\n  -> (record (:tag str) &open r)\n  (put rec ':tag tag))")
@@ -169,7 +194,9 @@ sexp("(def (with-tag r) ((rec (record (:tag str) &open r)) (tag str))\n  -> (rec
 
 /// Key-value source whose lookups perform effect !e: each impl binds !e, to !pure for an in-memory map or
 /// to a capability for an effectful source (the !fs-ro FileStore of examples/traits_fs_demo.aln).
-sexp("(trait (Store s !e)\n  (store-get ((x s) (k str)) -> (? str) !e))")
+trait store<s, !e> {
+  fn store_get(x: s, k: str) -> ?str !e;
+}
 
 /// Pure in-memory store.
 struct memstore { m: map<str, str> }
@@ -183,19 +210,32 @@ sexp("(impl (s !e :where (Store s !e)) (Store (Layered s) !e)\n  ;; Top map firs
 
 /// Effect-polymorphic lookup with a default: each specialization takes its store's effects, so the pure
 /// instances below run under --caps none and an effectful store requires its capability at the caller.
-pub fn `fetch-or`<a, !e>(st: a, k: str, d: str) -> str !e where store<a, !e> { let_par { v = `store-get`(st, k) } { if v { v } else { d } } }
+pub fn fetch_or<a, !e>(st: a, k: str, d: str) -> str !e where store<a, !e> {
+  let_par { v = store_get(st, k) } { if v { v } else { d } }
+}
 
 /// Joins a heterogeneous list of (dyn Show) trait objects, each dispatched through its own pack's vtable.
-fn `show-dyns`(xs: list<dyn show>, acc: str) -> str {
-  if null(xs) { acc } else {
-    `show-dyns`(cdr(xs), let_par { s = show(car(xs)) } { if acc == "" { s } else { cat(acc, ",", s) } })
+fn show_dyns(xs: list<dyn show>, acc: str) -> str {
+  if null(xs) {
+    acc
+  } else {
+    show_dyns(
+      cdr(xs),
+      let_par { s = show(car(xs)) } {
+        if acc == "" { s } else { cat(acc, ",", s) }
+      }
+    )
   }
 }
 
 /// First store in a (dyn Store) chain holding k, or d; one loop serves packs of different concrete types.
-fn `dyn-fetch`(xs: list<dyn store>, k: str, d: str) -> str {
-  if null(xs) { d } else {
-    let_par { v = `store-get`(car(xs), k) } { if v { v } else { `dyn-fetch`(cdr(xs), k, d) } }
+fn dyn_fetch(xs: list<dyn store>, k: str, d: str) -> str {
+  if null(xs) {
+    d
+  } else {
+    let_par { v = store_get(car(xs), k) } {
+      if v { v } else { dyn_fetch(cdr(xs), k, d) }
+    }
   }
 }
 
@@ -205,14 +245,38 @@ sexp("(def- t18b-rows () -> (list str)\n  (let* (((mem MemStore) (make-MemStore 
 
 /// One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 and Wave-T18B demos.
 pub fn main() -> list<str> {
-  let `clamped-i64`: list<i64> = list(clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10));
-  let `clamped-str`: list<str> = list(clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi"));
-  let `clamped-score`: list<score> = list(clamp(`make-score`("mu", 30), `make-score`("beta", 7), `make-score`("alpha", 12)));
+  let clamped_i64: list<i64> =
+    list(clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10));
+  let clamped_str: list<str> =
+    list(clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi"));
+  let clamped_score: list<score> =
+    list(
+      clamp(
+        make_score("mu", 30),
+        make_score("beta", 7),
+        make_score("alpha", 12)
+      )
+    );
   let rec0: scorerec = #{ :tag: "omega", :pts: 42 };
-  let rec1: scorerec = `with-tag`(put(rec0, :note, "top"), "prime");
-  let `conv-n`: str = convert(42);
-  let `conv-s`: str = convert(`make-score`("omega", 42));
-  let lead: score = `first-or`(`merge-sort`(roster()), `make-score`("none", 0));
-  let `lead-byte` = `first-or`("Alien", 0);
-  append(list(render(`merge-sort`(nums())), render(`merge-sort`(fruits())), render(`merge-sort`(roster())), render(`clamped-i64`), render(`clamped-str`), render(`clamped-score`), render(`map-sorted`(`double-pts`, roster())), cat(`conv-n`, "/", `conv-s`), `format-rec`(rec1), cat(show(lead), "/", str(`seq-len`(roster()))), cat("b0=", str(`lead-byte`), "/len=", str(`seq-len`("Alien")))), `t18b-rows`())
+  let rec1: scorerec = with_tag(put(rec0, :note, "top"), "prime");
+  let conv_n: str = convert(42);
+  let conv_s: str = convert(make_score("omega", 42));
+  let lead: score = first_or(merge_sort(roster()), make_score("none", 0));
+  let lead_byte = first_or("Alien", 0);
+  append(
+    list(
+      render(merge_sort(nums())),
+      render(merge_sort(fruits())),
+      render(merge_sort(roster())),
+      render(clamped_i64),
+      render(clamped_str),
+      render(clamped_score),
+      render(map_sorted(double_pts, roster())),
+      cat(conv_n, "/", conv_s),
+      format_rec(rec1),
+      cat(show(lead), "/", str(seq_len(roster()))),
+      cat("b0=", str(lead_byte), "/len=", str(seq_len("Alien")))
+    ),
+    t18b_rows()
+  )
 }

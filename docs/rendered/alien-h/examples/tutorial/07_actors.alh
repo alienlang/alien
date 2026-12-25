@@ -9,7 +9,11 @@ enum replymsg { totalreply(cents: i64), stopped() }
 type replypid = pid<replymsg>;
 
 /// Command protocol accepted by the stateful ledger actor.
-enum ledgermsg { addexpense(cents: i64), gettotal(`reply-to`: replypid), stop(`reply-to`: replypid) }
+enum ledgermsg {
+  addexpense(cents: i64),
+  gettotal(reply_to: replypid),
+  stop(reply_to: replypid)
+}
 
 /// Typed actor handle that only accepts LedgerMsg commands.
 type ledgerpid = pid<ledgermsg>;
@@ -25,14 +29,14 @@ sexp("(def- await-stop () -> sym !actors\n  (recv-match\n    ((Stopped) 'stopped
 
 /// Spawns a stateful ledger actor, sends three expenses, queries the running total, and confirms shutdown.
 pub fn main() -> i64 (!io !actors) {
-  let ledger: ledgerpid = spawn(`ledger-loop`, list(0));
+  let ledger: ledgerpid = spawn(ledger_loop, list(0));
   let _1 = send(ledger, addexpense(1250));
   let _2 = send(ledger, addexpense(480));
   let _3 = send(ledger, addexpense(2305));
   let _4 = send(ledger, gettotal(self()));
-  let total = `await-total`();
+  let total = await_total();
   let _5 = send(ledger, stop(self()));
-  let _6 = `await-stop`();
+  let _6 = await_stop();
   print(cat("Actor ledger total: ", str(total)));
   0
 }

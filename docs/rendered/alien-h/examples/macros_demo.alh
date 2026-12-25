@@ -49,40 +49,52 @@ fn inc(n: i64) -> i64 { n + 1 }
 fn dbl(n: i64) -> i64 { n * 2 }
 
 /// Returns the map value only when strictly positive, yielding nil otherwise as a typed (? i64).
-fn `lookup-pos`(m: scoremap, key: str) -> optscore {
-  let_par { v = `map-get-or`(m, key, 0) } { if v > 0 { v } else { nil } }
+fn lookup_pos(m: scoremap, key: str) -> optscore {
+  let_par { v = map_get_or(m, key, 0) } { if v > 0 { v } else { nil } }
 }
 
 /// Halves even integers and returns nil for odd ones as (? i64) to drive nil-short-circuiting pipelines.
-fn `safe-half`(n: i64) -> optscore { if `=`(n % 2, 0) { n / 2 } else { nil } }
+fn safe_half(n: i64) -> optscore { if n % 2 === 0 { n / 2 } else { nil } }
 
 /// Narrows a nullable OptScore to a guaranteed i64 via flow-sensitive null checking.
-fn `score-or`(v: optscore, fallback: i64) -> i64 { if !null(v) { v } else { fallback } }
+fn score_or(v: optscore, fallback: i64) -> i64 {
+  if !null(v) { v } else { fallback }
+}
 
 /// Splits an integer into quotient and remainder using statically checked multiple return values.
-fn `split-score`(n: i64) -> values(i64, i64) { `values`(n / 2, n % 2) }
+fn split_score(n: i64) -> values(i64, i64) { `values`(n / 2, n % 2) }
 
 /// Packs a label and narrowed optional score into a fixed-arity heterogeneous (tuple str i64).
-fn `make-score-card`(label: str, v: optscore) -> scorecard { [label, `score-or`(v, 0)] }
+fn make_score_card(label: str, v: optscore) -> scorecard {
+  [label, score_or(v, 0)]
+}
 
 /// Applies an effect-polymorphic unary transform (fn (i64) i64 !e) to an integer score.
-fn `apply-score`<!e>(f: fn(i64) !e -> i64, n: i64) -> i64 !e { f(n) }
+fn apply_score<!e>(f: fn(i64) !e -> i64, n: i64) -> i64 !e { f(n) }
 
 /// Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping,
 /// widening each payload into the closed union (or i64 str).
-fn `parse-positive`(n: i64) -> pair<sym, parseout> {
-  if n > 0 { let_par { v: parseout = n } { cons('ok, v) } } else { let_par { v: parseout = "non-positive" } { cons('err, v) } }
+fn parse_positive(n: i64) -> pair<sym, parseout> {
+  if n > 0 {
+    let_par { v: parseout = n } { cons('ok, v) }
+  } else {
+    let_par { v: parseout = "non-positive" } { cons('err, v) }
+  }
 }
 
 /// Narrows a let-ok payload to i64 by ruling out the str alternative, falling back to 0 on a message.
-fn `parse-out-i64`(v: parseout) -> i64 { if stringp(v) { 0 } else { v } }
+fn parse_out_i64(v: parseout) -> i64 { if stringp(v) { 0 } else { v } }
 
 /// Wraps positive integers in result/Ok and non-positive ones in result/Err for let-result demos.
-fn `check-pos-res`(n: i64) -> result::result<i64, str> { if n > 0 { result::ok(n) } else { result::err("non-positive") } }
+fn check_pos_res(n: i64) -> result::result<i64, str> {
+  if n > 0 { result::ok(n) } else { result::err("non-positive") }
+}
 
 /// Looks up a strictly positive score as a typed Option for let-some and do-with demos.
-fn `lookup-pos-opt`(m: scoremap, key: str) -> result::option<i64> {
-  let_par { v = `map-get-or`(m, key, 0) } { if v > 0 { result::some(v) } else { result::none() } }
+fn lookup_pos_opt(m: scoremap, key: str) -> result::option<i64> {
+  let_par { v = map_get_or(m, key, 0) } {
+    if v > 0 { result::some(v) } else { result::none() }
+  }
 }
 
 /// Routes a JobReq exhaustively using Wave-T18A structural record patterns and an :opt default.
@@ -102,32 +114,92 @@ pub fn demo() -> list<demorow> {
   let scores: scoremap = map("alpha", 10, "beta", 0);
   let a = when(3 > 2, 10, 11);
   let b = unless(nil, 22);
-  let c = `if-let`(v(`lookup-pos`(scores, "alpha")), v * 3, 0);
-  let d = `when-let`(v(`lookup-pos`(scores, "alpha")), v + 5);
+  let c = if_let(v(lookup_pos(scores, "alpha")), v * 3, 0);
+  let d = when_let(v(lookup_pos(scores, "alpha")), v + 5);
   let e = `->`(3, `+`(4), dbl);
   let f = doto(list(1, 2), car(), cdr());
-  let g = `let-ok`(x(`parse-positive`(7))(y(`parse-positive`(`parse-out-i64`(x) + 3))), cons('ok, `parse-out-i64`(y) * 2));
-  let h = `cond-let`(v(`lookup-pos`(scores, "beta"), v + 100), v(`lookup-pos`(scores, "alpha"), v + 5), `else`(0));
-  let i = `some->`(scores, `lookup-pos`("alpha"), `safe-half`, inc);
-  let j = `some->`(scores, `lookup-pos`("beta"), `safe-half`, inc);
+  let g =
+    let_ok(
+      x(parse_positive(7))(y(parse_positive(parse_out_i64(x) + 3))),
+      cons('ok, parse_out_i64(y) * 2)
+    );
+  let h =
+    cond_let(
+      v(lookup_pos(scores, "beta"), v + 100),
+      v(lookup_pos(scores, "alpha"), v + 5),
+      `else`(0)
+    );
+  let i = `some->`(scores, lookup_pos("alpha"), safe_half, inc);
+  let j = `some->`(scores, lookup_pos("beta"), safe_half, inc);
   let k = `as->`(3, n, n + 7, n * 2, 100 - n);
   let l = `cond->`(10, 2 > 1, `+`(5), 2 < 1, `*`(99), t, dbl);
-  let m = `and-let*`(x(`lookup-pos`(scores, "alpha"))(y(`safe-half`(x))), x + y);
-  let nt = `score-val`(`make-score`(42));
-  let lr = `let-result`(x(`check-pos-res`(7))(y(`check-pos-res`(x + 3))), result::ok(y * 2));
-  let ls = `let-some`(x(`lookup-pos-opt`(scores, "alpha"))(y(result::some(5))), result::some(x + y));
-  let dw = `do-with`(`result/option-and-then`, x(`lookup-pos-opt`(scores, "alpha"))(_(result::some(0)), y(result::some(2))), result::some(x * y));
-  let card = `make-score-card`("alpha", `lookup-pos`(scores, "alpha"));
-  let boosted = `apply-score`(|x: i64| -> i64 { x + 1 }, card[1]);
-  let `split-sum` = {
-    let (q: i64, r: i64) = `split-score`(boosted);
-    q + r
-  };
-  let r1: list<demoatom> = list(da('when), da(a), da('unless), da(b), da('`if-let`), da(c), da('`when-let`), da(d));
-  let r2: list<demoatom> = list('thread, e, 'doto, f, '`let-ok`, g, '`cond-let`, h);
-  let r3: list<demoatom> = list(da('`some-ok`), da(i), da('`some-nil`), da(j), da('`as`), da(k), da('`cond`), da(l), da('`and-let`), da(m));
-  let r4: list<demoatom> = list(da('`newtype`), da(nt), da('`let-result`), da(`result/result-unwrap-or`(lr, 0)), da('`let-some`), da(`result/option-unwrap-or`(ls, 0)), da('`do-with`), da(`result/option-unwrap-or`(dw, 0)));
-  let r5: list<demoatom> = list('`card-label`, card[0], 'boosted, boosted, '`split-sum`, `split-sum`);
-  let r6: list<demoatom> = `demo-t18a`(scores);
-  list('`macros-ok`, r1, r2, r3, r4, r5, r6)
+  let m = `and-let*`(x(lookup_pos(scores, "alpha"))(y(safe_half(x))), x + y);
+  let nt = score_val(make_score(42));
+  let lr =
+    let_result(
+      x(check_pos_res(7))(y(check_pos_res(x + 3))),
+      result::ok(y * 2)
+    );
+  let ls =
+    let_some(
+      x(lookup_pos_opt(scores, "alpha"))(y(result::some(5))),
+      result::some(x + y)
+    );
+  let dw =
+    do_with(
+      result::option_and_then,
+      x(lookup_pos_opt(scores, "alpha"))(
+        _(result::some(0)),
+        y(result::some(2))
+      ),
+      result::some(x * y)
+    );
+  let card = make_score_card("alpha", lookup_pos(scores, "alpha"));
+  let boosted = apply_score(|x: i64| -> i64 { x + 1 }, card[1]);
+  let split_sum =
+    {
+      let (q: i64, r: i64) = split_score(boosted);
+      q + r
+    };
+  let r1: list<demoatom> =
+    list(
+      da('when),
+      da(a),
+      da('unless),
+      da(b),
+      da('if_let),
+      da(c),
+      da('when_let),
+      da(d)
+    );
+  let r2: list<demoatom> =
+    list('thread, e, 'doto, f, 'let_ok, g, 'cond_let, h);
+  let r3: list<demoatom> =
+    list(
+      da('some_ok),
+      da(i),
+      da('some_nil),
+      da(j),
+      da('`as`),
+      da(k),
+      da('`cond`),
+      da(l),
+      da('and_let),
+      da(m)
+    );
+  let r4: list<demoatom> =
+    list(
+      da('`newtype`),
+      da(nt),
+      da('let_result),
+      da(result::result_unwrap_or(lr, 0)),
+      da('let_some),
+      da(result::option_unwrap_or(ls, 0)),
+      da('do_with),
+      da(result::option_unwrap_or(dw, 0))
+    );
+  let r5: list<demoatom> =
+    list('card_label, card[0], 'boosted, boosted, 'split_sum, split_sum);
+  let r6: list<demoatom> = demo_t18a(scores);
+  list('macros_ok, r1, r2, r3, r4, r5, r6)
 }
