@@ -31,7 +31,7 @@
           gittagdata-tag-name gittagdata-tagger gittagdata-message
           be16-at be32-at be64-at
           oid-to-hex oid-push-hex! oid-from-hex oid-from-hex-span oid-hex-valid? oid-compare oid-compare-at
-          git-hash-object git-hash-object-hex git-hash-object-sha256
+          git-hash-object git-hash-object-hex git-hash-object-sha256 push-obj-hdr!
           tree-mode-format tree-entry-type
           parse-object-raw parse-loose-object-with parse-loose-object
           parse-ident parse-commit parse-commit-meta
@@ -338,38 +338,39 @@
       ((GitBlob) "blob ")
       ((GitTag) "tag ")))
 
-  ;; Build the canonical Git framed object "<type> <size>\0<data>" in a single strbuf allocation (zero intermediate header str or cat copy!).
-  ;; Uses zero-call inline u32 stores for common small blobs (n < 10000), eliminating strbuf-push-str!/push-i64! overhead.
+  ;; Append canonical Git object header "<type> <n>\0" into sb (division-free 1-store u64 fast path for blobs < 10000 B).
+  (def push-obj-hdr! ((sb !strbuf) (kind GitObjType) (n i64)) -> !strbuf
+    (if (and (fx= (obj-type-code kind) 3) (fx>= n 0) (fx< n 10000))
+      (cond
+        ((fx< n 10)
+         (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u32! sb 1651469410) (fxor 32 (fxshl (fx+ 48 n) 8))) 0))
+        ((fx< n 100)
+         (let* ((d0 (fxshr (fx* n 52429) 19)) (d1 (fx- n (fx* d0 10))))
+           (strbuf-push-u64! sb (u64-or 139090422882 (u64-or (u64-shl (fx+ 48 d0) 40) (u64-shl (fx+ 48 d1) 48))))))
+        ((fx< n 1000)
+         (let* ((d0 (fxshr (fx* n 41944) 22)) (r (fx- n (fx* d0 100)))
+                (d1 (fxshr (fx* r 52429) 19)) (d2 (fx- r (fx* d1 10))))
+           (strbuf-push-byte!
+             (strbuf-push-u64! sb (u64-or 139090422882
+                                          (u64-or (u64-shl (fx+ 48 d0) 40)
+                                                  (u64-or (u64-shl (fx+ 48 d1) 48) (u64-shl (fx+ 48 d2) 56)))))
+             0)))
+        (t
+         (let* ((d0 (fxshr (fx* n 8389) 23)) (r0 (fx- n (fx* d0 1000)))
+                (d1 (fxshr (fx* r0 41944) 22)) (r1 (fx- r0 (fx* d1 100)))
+                (d2 (fxshr (fx* r1 52429) 19)) (d3 (fx- r1 (fx* d2 10))))
+           (strbuf-push-u16!
+             (strbuf-push-u64! sb (u64-or 139090422882
+                                          (u64-or (u64-shl (fx+ 48 d0) 40)
+                                                  (u64-or (u64-shl (fx+ 48 d1) 48) (u64-shl (fx+ 48 d2) 56)))))
+             (fx+ 48 d3)))))
+      (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb (obj-type-hdr-pfx kind)) n) 0)))
+
+  ;; Build the canonical Git framed object "<type> <size>\0<data>" in a single strbuf allocation.
   (def- make-framed-obj ((kind GitObjType) (data str)) -> str
-    (let ((n (len data)))
-      (if (and (fx= (obj-type-code kind) 3) (fx>= n 0) (fx< n 10000))
-        (let* (((sb0 !strbuf) (strbuf-push-u32! (strbuf-new (fx+ n 12)) 1651469410))
-               ((sb1 !strbuf)
-                (cond
-                  ((fx< n 10)
-                   (strbuf-push-byte! (strbuf-push-u16! sb0 (fxor 32 (fxshl (fx+ 48 n) 8))) 0))
-                  ((fx< n 100)
-                   (let* ((d0 (fx/ n 10)) (d1 (fx- n (fx* d0 10))))
-                     (strbuf-push-u32! sb0 (fxor 32 (fxor (fxshl (fx+ 48 d0) 8) (fxshl (fx+ 48 d1) 16))))))
-                  ((fx< n 1000)
-                   (let* ((d0 (fx/ n 100)) (r (fx- n (fx* d0 100))) (d1 (fx/ r 10)) (d2 (fx- r (fx* d1 10))))
-                     (strbuf-push-byte!
-                       (strbuf-push-u32! sb0 (fxor 32 (fxor (fxshl (fx+ 48 d0) 8)
-                                                            (fxor (fxshl (fx+ 48 d1) 16) (fxshl (fx+ 48 d2) 24)))))
-                       0)))
-                  (t
-                   (let* ((d0 (fx/ n 1000)) (r0 (fx- n (fx* d0 1000))) (d1 (fx/ r0 100))
-                          (r1 (fx- r0 (fx* d1 100))) (d2 (fx/ r1 10)) (d3 (fx- r1 (fx* d2 10))))
-                     (strbuf-push-u16!
-                       (strbuf-push-u32! sb0 (fxor 32 (fxor (fxshl (fx+ 48 d0) 8)
-                                                            (fxor (fxshl (fx+ 48 d1) 16) (fxshl (fx+ 48 d2) 24)))))
-                       (fx+ 48 d3)))))))
-          (strbuf-to-str (strbuf-push-str! sb1 data)))
-        (let* (((sb0 !strbuf) (strbuf-new (fx+ n 24)))
-               ((sb1 !strbuf) (strbuf-push-str! sb0 (obj-type-hdr-pfx kind)))
-               ((sb2 !strbuf) (strbuf-push-i64! sb1 n))
-               ((sb3 !strbuf) (strbuf-push-byte! sb2 0)))
-          (strbuf-to-str (strbuf-push-str! sb3 data))))))
+    (let* ((n (len data))
+           ((sb0 !strbuf) (push-obj-hdr! (strbuf-new (fx+ n (if (fx< n 10000) 12 24))) kind n)))
+      (strbuf-to-str (strbuf-push-str! sb0 data))))
 
   ;; Compute the raw 20-byte Git SHA-1 OID for an object of kind and payload data in one allocation.
   (def git-hash-object ((kind GitObjType) (data str)) -> str

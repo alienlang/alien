@@ -53,17 +53,19 @@
       (let* ((y (f64- (fabsv (f64- (f64-vec-ref a i) (f64-vec-ref b i))) err)) (s0 (f64+ s y)))
         (l1 s0 (f64- (f64- s0 s) y) a b (fx+ i 1) n))))
 
-  ;; Counts zero-strength dangling vertices once before iterative power steps.
-  (def- count-dangling ((d f64-vec) (i i64) (n i64) (cnt i64)) -> i64
+  ;; Counts dangling vertices directly from off (when d is empty, unit-weight) or d (weighted) once before PageRank steps.
+  (def- count-dangling ((off i32-vec) (d f64-vec) (i i64) (n i64) (cnt i64)) -> i64
     (if (fx>= i n) cnt
-      (count-dangling d (fx+ i 1) n (if (f64< 0.0 (f64-vec-ref d i)) cnt (fx+ cnt 1)))))
+      (let ((has-out (if (fx= (len d) 0) (fx> (i32-vec-ref off (fx+ i 1)) (i32-vec-ref off i)) (f64< 0.0 (f64-vec-ref d i)))))
+        (count-dangling off d (fx+ i 1) n (if has-out cnt (fx+ cnt 1))))))
 
   ;; Collects dangling vertex IDs into a compact index vector for O(k) bit-exact sums.
-  (def- collect-dangling ((d f64-vec) (i i64) (n i64) (k i64) (out !i32-vec)) -> i32-vec
+  (def- collect-dangling ((off i32-vec) (d f64-vec) (i i64) (n i64) (k i64) (out !i32-vec)) -> i32-vec
     (cond
       ((fx>= i n) out)
-      ((f64< 0.0 (f64-vec-ref d i)) (collect-dangling d (fx+ i 1) n k out))
-      (t (collect-dangling d (fx+ i 1) n (fx+ k 1) (i32-vec-set out k i)))))
+      ((if (fx= (len d) 0) (fx> (i32-vec-ref off (fx+ i 1)) (i32-vec-ref off i)) (f64< 0.0 (f64-vec-ref d i)))
+       (collect-dangling off d (fx+ i 1) n k out))
+      (t (collect-dangling off d (fx+ i 1) n (fx+ k 1) (i32-vec-set out k i)))))
 
   ;; Finds the longest contiguous run [best-lo, best-hi) of out-degree-8 vertices once before PageRank iteration.
   (def- longest-deg8-run ((off i32-vec) (u i64) (n i64) (cur-lo i64) (best-lo i64) (best-hi i64)) -> (values i64 i64)
@@ -206,11 +208,11 @@
   (def- rank-raw-verify ((ctx RankCtx) (a f64-vec) (n i64) (scl &f64-vec)) -> f64-vec
     (rank-step-scatter ctx n a (f64-vec-make (len a) 0.0) scl))
 
-  ;; Builds safe positive divisor vector safe-d[u] = (d[u] > 0 ? d[u] : 1.0) so AVX-512 vdivpd stays branchless and finite.
-  (def- build-safe-d! ((out !f64-vec) (d &f64-vec) (i i64) (n i64)) -> f64-vec
+  ;; Builds safe positive divisor vector safe-d[u] = max(deg[u], 1) directly from CSR offsets for unit-weight tiled PageRank.
+  (def- build-safe-d-off! ((out !f64-vec) (off &i32-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
-      (let ((v (f64-vec-ref d i)))
-        (build-safe-d! (f64-vec-set out i (if (f64< 0.0 v) v 1.0)) d (fx+ i 1) n))))
+      (let ((deg (fx- (i32-vec-ref off (fx+ i 1)) (i32-vec-ref off i))))
+        (build-safe-d-off! (f64-vec-set out i (if (fx> deg 0) (f64 deg) 1.0)) off (fx+ i 1) n))))
 
   ;; Counts destination-tile edge populations (2048-vertex = 16 KiB L1d tiles, shift 11) in one linear pass.
   (def- tile-count-edges! ((cnt !i32-vec) (adj &i32-vec) (p i64) (m i64)) -> !i32-vec
@@ -406,13 +408,14 @@
             ((and (not uniform) (not (preference? preferences 0 n))) (r/Err "graph: invalid preference weight"))
             (t (let ((s (if uniform (f64 n) (mass 0.0 0.0 preferences 0 n))))
                  (if (f64< 0.0 s)
-                   (let* ((d (g/graph-strengths g)) (w (g/graph-weights g))
-                          (nd (count-dangling d 0 n 0))
-                          (dang (collect-dangling d 0 n 0 (i32-vec-make nd 0)))
+                   (let* ((w (g/graph-weights g))
+                          (unit (fx= (len w) 0))
+                          (d (if unit (f64-vec-make 0 0.0) (g/graph-strengths g)))
+                          (nd (count-dangling off d 0 n 0))
+                          (dang (collect-dangling off d 0 n 0 (i32-vec-make nd 0)))
                           (inv-n (f64/ 1.0 (f64 n)))
                           (p (if uniform (f64-vec-make 0 0.0) (divide (scaled (f64-vec-make n 0.0) 1.0 preferences 0 n) s 0 n)))
                           (adj (g/graph-neighbors g))
-                          (unit (fx= (len w) 0))
                           (pad64 (and unit (fx>= n 10000) (fx<= n 65536)))
                           (vlen (if pad64 65600 n))
                           ((cur !f64-vec) (if uniform (fill-const (f64-vec-make vlen 0.0) inv-n 0 n)
@@ -424,7 +427,7 @@
                               (ddelta (if use-d8 (fx- (i32-vec-ref off dlo) (fxshl dlo 3)) 0))
                               (use-tile (and pad64 (fx>= n 10000) (fx>= (len adj) 32768) (fx< (fxshl (fx- dhi dlo) 3) n)))
                               (tedges (if use-tile (build-tile-edges off adj n) (i32-vec-make 0 0)))
-                              (safe-d (if use-tile (build-safe-d! (f64-vec-make n 1.0) d 0 n) (f64-vec-make 0 0.0)))
+                              (safe-d (if use-tile (build-safe-d-off! (f64-vec-make n 1.0) off 0 n) (f64-vec-make 0 0.0)))
                               (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit
                                      dlo dhi ddelta tedges safe-d)))
                          (cond
