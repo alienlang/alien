@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_vm_leaf_s.aln -- AMBC load-check leaves (ext/touch/core/am_vm_leaf_s.aln).
+;;; tests/touch/leaf_s/test_vm_leaf_s.aln -- AMBC load-check and i59 arithmetic leaves (am_vm_leaf_s.aln).
 ;;; Builds 8 targets at -O2 and -Os, audits the exact hidden symbol set, emitted headers and Wasm32 stack policy, then
-;;; compares both leaves with a C11 oracle of the am_vm.c checks they replaced. The oracle, fixtures, sweeps and fuzz
-;;; run natively, under ASan/UBSan and Valgrind, on freestanding AArch64 (qemu) and in Node Wasm32. llvm-objdump and
-;;; llvm-readobj audit all 16 objects, and resealed AMBC fixtures drive the am_vm.c loader bounds under ASan and guard
-;;; pages. Each one-site source mutant (leaf or loader) must exit with the id of its own fixture.
+;;; compares all three leaves with a C11 oracle of the am_vm.c checks and vm_arith they replaced. The oracle, fixtures,
+;;; sweeps and fuzz run natively, under ASan/UBSan and Valgrind, on freestanding AArch64 (qemu) and in Node Wasm32.
+;;; llvm-objdump and llvm-readobj audit all 16 objects, and resealed AMBC fixtures drive the am_vm.c loader bounds
+;;; under ASan and guard pages. Each one-site source mutant (leaf or loader) must exit with the id of its own fixture.
 
 (import sh :as sh)
 (import str :as s)
@@ -40,10 +40,10 @@
 ;; Shared-audit compile job for tier `o`: source, object stem, exact hidden leaf set and flags.
 (def- abi-job ((root str) (o str)) -> (tuple str str (tuple str (list str)) (list str))
   (vec (sh/path-join root "ext/touch/core/am_vm_leaf_s.aln") "am_vm_leaf_s"
-       (vec "am_vm_s_" (list "am_vm_s_consts" "am_vm_s_verify")) (list o)))
+       (vec "am_vm_s_" (list "am_vm_s_consts" "am_vm_s_verify" "am_vm_s_arith")) (list o)))
 
-;; Compile and audit all 8 targets at tier `o` (fresh non-empty outputs, 0 UND, only the two strong hidden leaves),
-;; then require every header to declare exactly the two am_vm.c prototypes; returns the failure count.
+;; Compile and audit all 8 targets at tier `o` (fresh non-empty outputs, 0 UND, only the three strong hidden leaves),
+;; then require every header to declare exactly the three am_vm.c prototypes; returns the failure count.
 (def- check-tier ((root str) (wd str) (o str)) -> i64 (!io !fs !exec !fs-ro)
   (let* ((dir (tier-dir wd o))
          (_ (sh/mkdir-p dir))
@@ -52,7 +52,7 @@
          (want (oa/c-protos "am_vm_s_" (sh/path-join root "ext/touch/core/am_vm.c"))))
     (cond
       ((> bad 0) bad)
-      ((oa/not= (len want) 2) (progn (fail "am_vm.c leaf prototype count drift") 1))
+      ((oa/not= (len want) 3) (progn (fail "am_vm.c leaf prototype count drift") 1))
       (t (let ((drift (oa/header-drift (abi-job root o) dir specs want)))
            (if (null drift) 0 (progn (fail (cat o " header drift on " (at drift 0))) 1)))))))
 
@@ -190,6 +190,68 @@
     "  return 0;\n"
     "}\n"))
 
+;; Independent C11 oracle of the replaced vm_arith + am_mob_* checked 59-bit integer arithmetic.
+(def- drv-ref-arith () -> str
+  (cat
+    "#define REF_MIN (-((int64_t)1 << 58))\n"
+    "#define REF_MAX (((int64_t)1 << 58) - 1)\n"
+    "static int ref_i59_ok(int64_t x) { return x >= REF_MIN && x <= REF_MAX; }\n"
+    "static uint64_t ref_abs_u64(int64_t x) { return x >= 0 ? (uint64_t)x : ((uint64_t)(-(x + 1)) + 1ULL); }\n"
+    "static int64_t ref_u64_i64(uint64_t u) { return u <= (uint64_t)INT64_MAX ? (int64_t)u : -(int64_t)(~u) - 1; }\n"
+    "static uint64_t ref_from_i59(int64_t x) {\n"
+    "  uint64_t u = x >= 0 ? (uint64_t)x : ((UINT64_C(1) << 61) - (uint64_t)(-(x + 1)) - 1ULL);\n"
+    "  return u << 3;\n}\n"
+    "static int ref_get_i59(uint64_t v, int64_t *out) {\n"
+    "  if ((v & 7ULL) != 0ULL) return 0;\n"
+    "  uint64_t u = (v >> 3) & ((UINT64_C(1) << 61) - 1ULL);\n"
+    "  int64_t x = u < (UINT64_C(1) << 60) ? (int64_t)u : -(int64_t)(((UINT64_C(1) << 61) - u) - 1ULL) - 1;\n"
+    "  if (!ref_i59_ok(x)) return 0;\n"
+    "  *out = x; return 1;\n}\n"
+    "static int64_t ref_arith(int64_t op, uint64_t x, uint64_t y, uint64_t *out) {\n"
+    "  int64_t a, b, r = 0;\n"
+    "  if (out == NULL || !ref_get_i59(x, &a) || !ref_get_i59(y, &b)) return -1;\n"
+    "  switch (op) {\n"
+    "    case 6: r = a + b; break;\n"
+    "    case 7: r = a - b; break;\n"
+    "    case 8: {\n"
+    "      if (a == 0 || b == 0) { r = 0; break; }\n"
+    "      int same = (a > 0) == (b > 0); uint64_t ua = ref_abs_u64(a), ub = ref_abs_u64(b);\n"
+    "      uint64_t lim = same ? ((1ULL << 58) - 1ULL) : (1ULL << 58);\n"
+    "      if (ub > lim / ua) return -2;\n"
+    "      uint64_t p = ua * ub; r = same ? (int64_t)p : -(int64_t)(p - 1ULL) - 1; break;\n"
+    "    }\n"
+    "    case 9: if (b == 0) return -3; if (a == REF_MIN && b == -1) return -2; r = a / b; break;\n"
+    "    case 10: if (b == 0) return -3; r = (a == REF_MIN && b == -1) ? 0 : (a % b); break;\n"
+    "    case 11: {\n"
+    "      if (b < 0 || b > 58) return -4;\n"
+    "      if (b == 0) { r = a; break; }\n"
+    "      int64_t lo = -((int64_t)1 << (58 - b)), hi = ((int64_t)1 << (58 - b)) - 1;\n"
+    "      if (a < lo || a > hi) return -2; r = a * ((int64_t)1 << b); break;\n"
+    "    }\n"
+    "    case 12: {\n"
+    "      if (b < 0 || b > 58) return -4;\n"
+    "      if (b == 0) { r = a; break; }\n"
+    "      if (a >= 0) r = (int64_t)((uint64_t)a >> (unsigned)b);\n"
+    "      else { uint64_t q = ((uint64_t)(-(a + 1)) >> (unsigned)b) + 1ULL; r = -(int64_t)(q - 1ULL) - 1; }\n"
+    "      break;\n"
+    "    }\n"
+    "    case 13: {\n"
+    "      if (b < 0 || b > 58) return -4;\n"
+    "      if (b == 0) { r = a; break; }\n"
+    "      uint64_t m59 = (1ULL << 59) - 1ULL;\n"
+    "      uint64_t u59 = a >= 0 ? (uint64_t)a : (((1ULL << 59) - (uint64_t)(-(a + 1)) - 1ULL) & m59);\n"
+    "      r = (int64_t)(u59 >> (unsigned)b); break;\n"
+    "    }\n"
+    "    case 14: r = ref_u64_i64((uint64_t)a & (uint64_t)b); break;\n"
+    "    case 15: r = ref_u64_i64((uint64_t)a | (uint64_t)b); break;\n"
+    "    case 16: r = ref_u64_i64((uint64_t)a ^ (uint64_t)b); break;\n"
+    "    case 18: *out = a < b ? 17ULL : 9ULL; return 0;\n"
+    "    case 19: *out = a <= b ? 17ULL : 9ULL; return 0;\n"
+    "    default: return -1;\n"
+    "  }\n"
+    "  if (!ref_i59_ok(r)) return -2;\n"
+    "  *out = ref_from_i59(r); return 0;\n}\n"))
+
 ;; Module image, leaf call wrappers, instruction encoders and the valid base module that every fixture edits.
 (def- drv-image () -> str
   (cat
@@ -306,6 +368,113 @@
     "  CHK(am_vm_s_consts(img, lo, 0) == -22 && am_vm_s_consts(img, -12, 0) == -22, 123);\n"
     "  return 0;\n"
     "}\n"))
+
+;; Directed boundary fixtures, exhaustive edge-pair matrix and random fuzz for am_vm_s_arith.
+(def- drv-arith-tests () -> str
+  (cat
+    "static int arith_check(int id, int64_t op, uint64_t x, uint64_t y, int64_t expect_rc) {\n"
+    "  const uint64_t sent = 0xDEADBEEFCAFEBABEULL;\n"
+    "  uint64_t lo = sent, ro = sent;\n"
+    "  int64_t lr = am_vm_s_arith(op, x, y, &lo), rr = ref_arith(op, x, y, &ro);\n"
+    "  CHK(rr == expect_rc, 250);\n"
+    "  CHK(lr == rr && lo == ro, id);\n"
+    "  if (rr != 0) CHK(lo == sent, id);\n"
+    "  return 0;\n}\n"
+    "static int arith_fixtures(void) {\n"
+    "  const uint64_t Z = ref_from_i59(0), P1 = ref_from_i59(1), M1 = ref_from_i59(-1);\n"
+    "  const uint64_t P2 = ref_from_i59(2), M2 = ref_from_i59(-2), P7 = ref_from_i59(7), M7 = ref_from_i59(-7);\n"
+    "  const uint64_t MN = ref_from_i59(REF_MIN), MX = ref_from_i59(REF_MAX);\n"
+    "  const uint64_t S29 = ref_from_i59((int64_t)1 << 29), N29 = ref_from_i59(-((int64_t)1 << 29));\n"
+    "  const uint64_t S32 = ref_from_i59((int64_t)1 << 32), S32P = ref_from_i59(((int64_t)1 << 32) + 1);\n"
+    "  const uint64_t S57 = ref_from_i59((int64_t)1 << 57), N57 = ref_from_i59(-((int64_t)1 << 57));\n"
+    "  const uint64_t S58 = ref_from_i59(58), S59 = ref_from_i59(59);\n"
+    "  int r = 0;\n"
+    "  CHK(am_vm_s_arith(9, P7, Z, NULL) == -1 && am_vm_s_arith(6, Z, Z, NULL) == -1, 140);\n"
+    "  if ((r = arith_check(141, 5, Z, Z, -1)) != 0) return r;\n"
+    "  if ((r = arith_check(142, 17, Z, Z, -1)) != 0) return r;\n"
+    "  if ((r = arith_check(143, 20, Z, Z, -1)) != 0) return r;\n"
+    "  if ((r = arith_check(144, INT64_MIN, Z, Z, -1)) != 0) return r;\n"
+    "  if ((r = arith_check(145, 6, 1ULL, Z, -1)) != 0) return r;\n"
+    "  if ((r = arith_check(146, 6, Z, 9ULL, -1)) != 0) return r;\n"
+    "  if ((r = arith_check(147, 6, UINT64_C(0x2000000000000000), Z, -1)) != 0) return r;\n"
+    "  if ((r = arith_check(148, 6, UINT64_C(0xDFFFFFFFFFFFFFF8), Z, -1)) != 0) return r;\n"
+    "  if ((r = arith_check(149, 6, Z, UINT64_C(0x2000000000000000), -1)) != 0) return r;\n"
+    "  if ((r = arith_check(150, 6, Z, UINT64_C(0x8000000000000000), -1)) != 0) return r;\n"
+    "  if ((r = arith_check(151, 6, MX, P1, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(152, 6, MN, M1, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(153, 6, MX, MN, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(154, 7, MX, M1, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(155, 7, P7, P2, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(156, 8, Z, MN, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(157, 8, MN, P1, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(158, 8, MN, M1, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(159, 8, S32, S32, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(160, 8, S32, S32P, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(161, 8, N29, S29, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(162, 8, S29, S29, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(163, 9, P7, Z, -3)) != 0) return r;\n"
+    "  if ((r = arith_check(164, 9, MN, M1, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(165, 9, M7, P2, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(166, 10, P7, Z, -3)) != 0) return r;\n"
+    "  if ((r = arith_check(167, 10, MN, M1, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(168, 10, M7, P2, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(169, 11, P1, M1, -4)) != 0) return r;\n"
+    "  if ((r = arith_check(170, 11, P1, S59, -4)) != 0) return r;\n"
+    "  if ((r = arith_check(171, 11, M1, S58, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(172, 11, P1, S58, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(173, 11, S32, ref_from_i59(32), -2)) != 0) return r;\n"
+    "  if ((r = arith_check(174, 11, S57, P1, -2)) != 0) return r;\n"
+    "  if ((r = arith_check(175, 11, N57, P1, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(176, 12, M1, S58, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(177, 12, M7, P1, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(178, 13, M1, Z, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(179, 13, M1, P1, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(180, 13, MN, S58, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(181, 14, M7, P7, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(182, 15, M7, P7, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(183, 16, M7, P7, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(184, 18, P2, P2, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(185, 19, P2, P2, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(186, 18, MN, MX, 0)) != 0) return r;\n"
+    "  if ((r = arith_check(187, 11, M2, S58, -2)) != 0) return r;\n"
+    "  return 0;\n}\n"
+    "static int arith_fuzz(long iters) {\n"
+    "  const uint64_t edges[24] = {\n"
+    "    ref_from_i59(0), ref_from_i59(1), ref_from_i59(-1), ref_from_i59(2), ref_from_i59(-2),\n"
+    "    ref_from_i59(7), ref_from_i59(-7), ref_from_i59(57), ref_from_i59(58), ref_from_i59(59),\n"
+    "    ref_from_i59(64), ref_from_i59((int64_t)1 << 29), ref_from_i59(-((int64_t)1 << 29)),\n"
+    "    ref_from_i59((int64_t)1 << 32), ref_from_i59((int64_t)1 << 57), ref_from_i59(-((int64_t)1 << 57)),\n"
+    "    ref_from_i59(REF_MAX), ref_from_i59(REF_MIN), 1ULL, 9ULL, 17ULL,\n"
+    "    UINT64_C(0x2000000000000000), UINT64_C(0xDFFFFFFFFFFFFFF8), UINT64_C(0x8000000000000000)\n"
+    "  };\n"
+    "  const uint64_t sent = 0xA5A55A5A12345678ULL;\n"
+    "  for (int64_t op = 0; op <= 25; ++op)\n"
+    "    for (int i = 0; i < 24; ++i)\n"
+    "      for (int j = 0; j < 24; ++j) {\n"
+    "        uint64_t lo = sent, ro = sent;\n"
+    "        int64_t lr = am_vm_s_arith(op, edges[i], edges[j], &lo);\n"
+    "        int64_t rr = ref_arith(op, edges[i], edges[j], &ro);\n"
+    "        CHK(lr == rr && lo == ro, 220);\n"
+    "        if (rr == 0) ++n_ok; else ++n_bad;\n"
+    "      }\n"
+    "  for (long it = 0; it < iters; ++it) {\n"
+    "    int64_t op = 5 + (int64_t)(rnd() % 17U);\n"
+    "    uint64_t x, y;\n"
+    "    if (rnd() % 4U == 0U) x = edges[rnd() % 24U];\n"
+    "    else { int64_t s = ref_u64_i64(((uint64_t)rnd() << 32) | rnd());\n"
+    "           x = ref_from_i59(s / ((int64_t)1 << (6U + (rnd() % 54U)))); }\n"
+    "    if (op >= 11 && op <= 13 && (rnd() & 1U)) y = ref_from_i59((int64_t)(rnd() % 64U) - 2);\n"
+    "    else if (rnd() % 4U == 0U) y = edges[rnd() % 24U];\n"
+    "    else { int64_t s = ref_u64_i64(((uint64_t)rnd() << 32) | rnd());\n"
+    "           y = ref_from_i59(s / ((int64_t)1 << (6U + (rnd() % 54U)))); }\n"
+    "    if (rnd() % 32U == 0U) x |= (uint64_t)(rnd() & 7U);\n"
+    "    if (rnd() % 32U == 0U) y ^= UINT64_C(0x4000000000000000);\n"
+    "    uint64_t lo = sent, ro = sent;\n"
+    "    int64_t lr = am_vm_s_arith(op, x, y, &lo), rr = ref_arith(op, x, y, &ro);\n"
+    "    CHK(lr == rr && lo == ro, 221);\n"
+    "    if (rr == 0) ++n_ok; else ++n_bad;\n"
+    "  }\n"
+    "  return 0;\n}\n"))
 
 ;; Exhaustive operand sweeps and the random well-formed module generator.
 (def- drv-sweeps () -> str
@@ -439,9 +608,10 @@
     "}\n"
     "/* step 0 stops after the fixtures and ceilings (the mutation gate); otherwise step strides the sweeps. */\n"
     "static int vm_leaf_main(long iters, uint32_t step) {\n"
-    "  int r = fixtures(); if (r == 0) r = ceilings();\n"
+    "  int r = fixtures(); if (r == 0) r = ceilings(); if (r == 0) r = arith_fixtures();\n"
     "  if (r == 0 && step != 0U) r = sweeps(step);\n"
     "  if (r == 0 && step != 0U) r = fuzz(iters);\n"
+    "  if (r == 0 && step != 0U) r = arith_fuzz(iters);\n"
     "  if (r != 0) return r;\n"
     "  out_s(\"[PASS] vm_leaf_s parity; fuzz verdicts \"); out_i(n_ok); out_s(\" accepted / \"); out_i(n_bad);\n"
     "  out_s(\" rejected\\n\");\n"
@@ -516,7 +686,7 @@
 
 ;; Full driver source for prelude `pre` and entry `tail`.
 (def- drv-src ((pre str) (tail str)) -> str
-  (cat pre (drv-ref) (drv-image) (drv-fixtures) (drv-sweeps) (drv-fuzz) tail))
+  (cat pre (drv-ref) (drv-ref-arith) (drv-image) (drv-fixtures) (drv-sweeps) (drv-arith-tests) (drv-fuzz) tail))
 
 ;; Build with `cmd`, run `run`, and require exit 0 and the parity banner.
 (def- build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
@@ -664,6 +834,44 @@
     (vec "TAIL_CALL terminator" "35" "(!= op 24) (!= op 25)" "(!= op 25)")
     (vec "JMP_IF_FALSE terminator" "37" "(!= op 25) (!= op 26))" "(!= op 25) (!= op 26) (!= op 22))")))
 
+;; Mutants of am_vm_s_arith: (label exit-id old new).
+(def- arith-mutants () -> (list (vec str))
+  (list
+    (vec "arith null out" "140" "(or (ptr-null? out) " "(or ")
+    (vec "arith op unknown" "141" "(t (return -1)))" "(t (set! r 0)))")
+    (vec "arith op CMP_EQ" "142" "((= op 18) " "((u<= (- op 17) 1) ")
+    (vec "arith op upper" "143" "((= op 19) " "((>= op 19) ")
+    (vec "arith x tag/i59" "145" "(!= (shl a 3) x) " "")
+    (vec "arith y tag/i59" "146" "(!= (shl b 3) y))" ")")
+    (vec "arith x sign bits" "147" "(sar (shl x 2) 5)" "(sar (shl x 1) 4)")
+    (vec "arith y sign bits" "149" "(sar (shl y 2) 5)" "(sar (shl y 1) 4)")
+    (vec "arith ADD op" "151" "(set! r (+ a b))" "(set! r (- a b))")
+    (vec "arith SUB op" "154" "(set! r (- a b))" "(set! r (+ a b))")
+    (vec "arith MUL zero a" "156"
+         "(if (and (!= a 0) (!= q b)) (return -2))"
+         "(if (!= q b) (return -2))")
+    (vec "arith MUL overflow" "159"
+         "(if (and (!= a 0) (!= q b)) (return -2))"
+         "(if (and (!= a 0) (= a 0)) (return -2))")
+    (vec "arith DIV zero" "163" "(if (= b 0) (return -3))" "(if (= b 0) (return -2))")
+    (vec "arith DIV vs MOD" "164" "(if (= op 9) q (- a (* q b)))" "(if (= op 10) q (- a (* q b)))")
+    (vec "arith shift sign" "169" "(if (u> b 58) (return -4))" "(if (> b 58) (return -4))")
+    (vec "arith shift upper" "170" "(if (u> b 58) (return -4))" "(if (u> b 59) (return -4))")
+    (vec "arith SHL overflow" "173"
+         "(if (!= (sar (shl a k) k) a) (return -2))"
+         "(if (!= (sar (shl a 5) 5) a) (return -2))")
+    (vec "arith SHR_A vs SHR_L" "176" "((= op 12) (sar a b))" "((= op 12) (shr a b))")
+    (vec "arith SHR_L zero" "178" "((= b 0) a)" "((= b 99) a)")
+    (vec "arith BIT_AND" "181" "(set! r (bit-and a b))" "(set! r (bit-or a b))")
+    (vec "arith BIT_OR" "182" "(set! r (bit-or a b))" "(set! r (bit-xor a b))")
+    (vec "arith BIT_XOR" "183" "(set! r (bit-xor a b))" "(set! r (bit-and a b))")
+    (vec "arith result range" "151"
+         "(if (!= (sar (shl r 5) 5) r) (return -2))"
+         "(if (!= (sar (shl r 4) 4) r) (return -2))")
+    (vec "arith CMP_LT op" "184" "(if (< a b) 17 9)" "(if (<= a b) 17 9)")
+    (vec "arith CMP_LE op" "185" "(if (<= a b) 17 9)" "(if (< a b) 17 9)")
+    (vec "arith bool encode" "184" "(if (< a b) 17 9)" "(if (< a b) 9 17)")))
+
 ;; Compile leaf source `src`, link it with the driver object and run the fixtures: (raw-status stdout log).
 (def- run-leaf-src ((root str) (wd str) (cc str) (htgt str) (src str)) -> (tuple i64 str str) (!fs !exec)
   (let* ((ma (sh/path-join wd "mutant.aln")) (mo (sh/path-join wd "mutant.o")) (mx (sh/path-join wd "mutant"))
@@ -694,7 +902,7 @@
 ;; Mutation gate: the unmutated source must pass through the same build path before any mutant runs.
 (def- check-mutants ((root str) (wd str) (cc str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (read-file (sh/path-join root "ext/touch/core/am_vm_leaf_s.aln")))
-         (ms (append (table-mutants) (code-mutants)))
+         (ms (append (table-mutants) (append (code-mutants) (arith-mutants))))
          (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-c" (sh/path-join wd "drv_host.c") "-o"
                                 (sh/path-join wd "drv_mut.o")) ""))
          (r (if (= (at cr 0) 0) (run-leaf-src root wd cc htgt src) (vec -1 "" (at cr 2)))))
@@ -893,7 +1101,7 @@
 (def- target-arch ((tgt str)) -> str
   (cond ((s/starts-with tgt "x86-64") "x86_64") ((s/starts-with tgt "aarch64") "aarch64") (t "wasm32")))
 
-;; Run llvm-readobj and llvm-objdump directly on one object; both must exit 0 and show the two leaves. Wasm uses the
+;; Run llvm-readobj and llvm-objdump directly on one object; both must exit 0 and show the three leaves. Wasm uses the
 ;; section and symbol tables because llvm-objdump builds without the WebAssembly disassembler.
 (def- audit-object ((od str) (ro str) (obj str) (arch str)) -> i64 (!io !exec)
   (let ((h (sh/exec-cmd (list ro "--file-headers" "--symbols" obj) ""))
@@ -902,8 +1110,9 @@
       ((oa/not= (at h 0) 0) (fail (cat "llvm-readobj exit " (str (at h 0)) " on " obj ":\n" (at h 2))))
       ((oa/not= (at d 0) 0) (fail (cat "llvm-objdump exit " (str (at d 0)) " on " obj ":\n" (at d 2))))
       ((not (and (s/contains (at h 1) (cat "Arch: " arch "\n")) (s/contains (at h 1) "am_vm_s_consts")
-                 (s/contains (at h 1) "am_vm_s_verify") (s/contains (at d 1) "am_vm_s_consts")
-                 (s/contains (at d 1) "am_vm_s_verify")))
+                 (s/contains (at h 1) "am_vm_s_verify") (s/contains (at h 1) "am_vm_s_arith")
+                 (s/contains (at d 1) "am_vm_s_consts") (s/contains (at d 1) "am_vm_s_verify")
+                 (s/contains (at d 1) "am_vm_s_arith")))
        (fail (cat "llvm audit of " obj ": wrong arch or missing leaf:\n" (at h 1))))
       (t 0))))
 
@@ -952,7 +1161,7 @@
         (lambda ((wd str)) -> i64
           (if (> (+ (check-tier root wd "-O2") (check-tier root wd "-Os")) 0) 1
             (progn
-              (ok "8 targets at -O2/-Os: only 2 strong hidden leaves, headers equal the am_vm.c prototypes")
+              (ok "8 targets at -O2/-Os: only 3 strong hidden leaves, headers equal the am_vm.c prototypes")
               (let ((r (if (< (check-all "Wasm32 strict audit at -O2/-Os, 0-byte shadow stack"
                                          (list (wasm-audit root wd "-O2") (wasm-audit root wd "-Os"))) 0)
                          -1

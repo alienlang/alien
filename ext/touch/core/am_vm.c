@@ -997,10 +997,13 @@ _Static_assert(AM_PRIM_CONS == 0 && AM_PRIM_CAR == 1 && AM_PRIM_CDR == 2 && AM_P
     AM_PRIM_IS_STRUCT == 16 && AM_PRIM_COUNT == 17, "AMBC primitive IDs");
 _Static_assert(AM_BC_STR_ARITIES == UINT64_C(0x7a5) && AM_BC_PRIM_ARITIES == UINT64_C(0x1555aee56),
     "AMBC sub-opcode arities");
+_Static_assert(AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_DIV_ZERO == -3 && AM_ERR_SHIFT == -4 &&
+    AM_TAG_MASK == 7 && AM_TAG_FIXNUM == 0 && AM_FALSE == 9 && AM_TRUE == 17, "AMBC value ABI");
 
 #pragma GCC visibility push(hidden)
 int64_t am_vm_s_consts(const uint8_t *pool_base, int64_t pool_len, int64_t strings);
 int64_t am_vm_s_verify(const uint8_t *hdr_base, int64_t hdr_len, const uint8_t *body_base, int64_t body_len);
+int64_t am_vm_s_arith(int64_t op, uint64_t x, uint64_t y, uint64_t *out);
 #pragma GCC visibility pop
 
 static int bc_verify_tables(const AmBcView *out, uint8_t *scratch, size_t scratch_bytes) {
@@ -1147,32 +1150,6 @@ static int vm_fix2(AmVal x, AmVal y, int64_t *a, int64_t *b) {
     return AM_OK;
 }
 
-static int vm_arith(uint8_t op, AmVal x, AmVal y, AmVal *out) {
-    int64_t a, b, r = 0;
-    if (vm_fix2(x, y, &a, &b) != AM_OK) return AM_ERR_INVALID;
-    int rc = 0;
-    switch (op) {
-        case AM_OP_ADD: rc = am_mob_add(a, b, &r) ? 0 : AM_ERR_OVERFLOW; break;
-        case AM_OP_SUB: rc = am_mob_sub(a, b, &r) ? 0 : AM_ERR_OVERFLOW; break;
-        case AM_OP_MUL: rc = am_mob_mul(a, b, &r) ? 0 : AM_ERR_OVERFLOW; break;
-        case AM_OP_DIV: rc = am_mob_div_trunc(a, b, &r); break;
-        case AM_OP_MOD: rc = am_mob_mod_trunc(a, b, &r); break;
-        case AM_OP_SHL: rc = am_mob_shl(a, b, &r); break;
-        case AM_OP_SHR_A: rc = am_mob_shr_arith(a, b, &r); break;
-        case AM_OP_SHR_L: rc = am_mob_shr_log(a, b, &r); break;
-        case AM_OP_BIT_AND: r = am_u64_to_i64(am_i64_to_u64(a) & am_i64_to_u64(b)); break;
-        case AM_OP_BIT_OR:  r = am_u64_to_i64(am_i64_to_u64(a) | am_i64_to_u64(b)); break;
-        case AM_OP_BIT_XOR: r = am_u64_to_i64(am_i64_to_u64(a) ^ am_i64_to_u64(b)); break;
-        case AM_OP_CMP_LT: *out = am_val_from_bool(a < b); return AM_OK;
-        case AM_OP_CMP_LE: *out = am_val_from_bool(a <= b); return AM_OK;
-        default: return AM_ERR_INVALID;
-    }
-    if (rc != 0) return rc;
-    if (!am_i_mob_in_range(r)) return AM_ERR_OVERFLOW;
-    *out = am_val_from_i59(r);
-    return AM_OK;
-}
-
 static AmVal vm_str_op(AmExecCtx *ctx, uint8_t sub, const AmVal *w, int *err) {
     int64_t x, y;
     switch (sub) {
@@ -1309,12 +1286,9 @@ int am_vm_invoke(AmApp *app, AmCodeSlot *slot, AmExecCtx *ctx, uint16_t fn_idx,
             case AM_OP_ADD: case AM_OP_SUB: case AM_OP_MUL: case AM_OP_DIV:
             case AM_OP_MOD: case AM_OP_SHL: case AM_OP_SHR_A: case AM_OP_SHR_L:
             case AM_OP_BIT_AND: case AM_OP_BIT_OR: case AM_OP_BIT_XOR:
-            case AM_OP_CMP_LT: case AM_OP_CMP_LE: {
-                AmVal res;
-                err = vm_arith(op, r[b], r[c], &res);
-                if (err == 0) r[a] = res;
+            case AM_OP_CMP_LT: case AM_OP_CMP_LE:
+                err = (int)am_vm_s_arith(op, r[b], r[c], &r[a]);
                 break;
-            }
             case AM_OP_CMP_EQ: {
                 bool e = am_rt_val_eq(ctx, r[b], r[c], &err);
                 if (err == 0) r[a] = am_val_from_bool(e);
