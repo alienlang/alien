@@ -723,6 +723,7 @@
           (t (code-has-memo? code (fx+ pc 3) end))))
 
   ;; Tight 4x-unrolled leaf loop advancing pos while bytes match flat 256-byte set at sets[base..base+255].
+  ;; @opt-hot
   (def- vm-span-loop ((inp str) (n i64) (pos i64) (sets u8-vec) (base i64)) -> i64
     (cond
       ((fx<= (fx+ pos 4) n)
@@ -746,6 +747,7 @@
       (t (record-fail-add st lbl (fx+ i 1) cnt))))
 
   ;; Records furthest-failure offset/label outside negative lookahead (predicate failures skipped by FIRST peeks or memo hits are not replayed).
+  ;; @opt-hot
   (def- record-fail ((st !i32-vec) (pos i64) (lbl i64)) -> !i32-vec
     (let ((sup (i32-vec-ref st (st-sup-depth))))
       (if (not (fx= sup 0))
@@ -883,6 +885,7 @@
       (make-vmout -1 0 cap mcap (i32-vec-set s2 (st-steps-used) (syn/min-i64 used 2147483647)))))
 
   ;; Leaf 4x-unrolled blit copying rem even capture lanes from cap[src-off..] into mcap[dst-off..].
+  ;; @opt-hot
   (def- blit-cap-loop ((mcap !i32-vec) (dst-off i64) (cap &i32-vec) (src-off i64) (rem i64)) -> !i32-vec
     (cond
       ((fx>= rem 4)
@@ -915,6 +918,7 @@
                 (lr-scan-active lr rlr rid pos scc (fx- idx 8) ep2))))))))
 
   ;; Leaf read-only scan for topmost active same-SCC ancestor epoch below lidx at spos (0 when outermost).
+  ;; @opt-hot
   (def- lr-pop-pep ((lr &i32-vec) (rlr i32-vec) (spos i64) (scc i64) (idx i64)) -> i64
     (cond
       ((or (fx< idx 0) (fx< (i32-vec-ref lr (fx+ idx 1)) spos)) 0)
@@ -936,22 +940,25 @@
            ((fx> fo-mc fo-mm) (vm-abort 4 ,pos ,rem ,cap ,mcap ,st))
            ((fx> (fx+ ,clen 2) fo-mx) (vm-abort 4 ,pos ,rem ,cap ,mcap ,st))
            (t
-            (let* (((fo-c1 !i32-vec) (push-cap2! (ensure-cap ,cap ,clen fo-mx) ,clen ,pos (fx- -1 fo-sid)))
-                   (fo-nb (fx+ ,clen 2))
+            (let* ((fo-nb (fx+ ,clen 2))
                    (fo-np (if (fx> ,pos fo-sp) ,pos (fx+ fo-sp 1)))
                    ((fo-s1 !i32-vec) (i32-vec-set ,st 17 fo-mc)))
               (cond
-                ((fx> fo-np (len ,inp))
-                 (let ((fo-u (syn/max-i64 1 (fx- (i32-vec-ref fo-s1 (st-max-steps)) ,rem))))
-                   (make-vmout ,pos fo-nb fo-c1 ,mcap (i32-vec-set fo-s1 (st-steps-used) (syn/min-i64 fo-u 2147483647)))))
-                ((fx<= ,rem 1) (vm-abort 2 fo-np 0 fo-c1 ,mcap fo-s1))
-                ((fx> (fx+ fo-nb 2) fo-mx) (vm-abort 4 fo-np ,rem fo-c1 ,mcap fo-s1))
+                ((fx> fo-np (string-length ,inp))
+                 (let* ((fo-u (syn/max-i64 1 (fx- (i32-vec-ref fo-s1 (st-max-steps)) ,rem)))
+                        ((fo-s2 !i32-vec) (i32-vec-set fo-s1 (st-steps-used) (syn/min-i64 fo-u 2147483647)))
+                        ((fo-c1 !i32-vec) (push-cap2! (ensure-cap ,cap ,clen fo-mx) ,clen ,pos (fx- -1 fo-sid))))
+                   (make-vmout ,pos fo-nb fo-c1 ,mcap fo-s2)))
+                ((fx<= ,rem 1) (vm-abort 2 fo-np 0 ,cap ,mcap fo-s1))
+                ((fx> (fx+ fo-nb 2) fo-mx) (vm-abort 4 fo-np ,rem ,cap ,mcap fo-s1))
                 (t
-                 (let* (((fo-c2 !i32-vec) (push-cap2! (ensure-cap fo-c1 fo-nb fo-mx) fo-nb fo-np fo-sid))
-                        ((fo-s2 !i32-vec) (i32-vec-set fo-s1 (st-find-pos) fo-np))
+                 (let* (((fo-s2 !i32-vec) (i32-vec-set fo-s1 (st-find-pos) fo-np))
                         ((fo-s3 !i32-vec) (i32-vec-set fo-s2 (st-find-base) fo-nb))
                         ((fo-s4 !i32-vec) (i32-vec-set fo-s3 (st-lr-sp) 0))
-                        ((fo-s5 !i32-vec) (i32-vec-set fo-s4 (st-sup-depth) 0)))
+                        ((fo-s5 !i32-vec) (i32-vec-set fo-s4 (st-sup-depth) 0))
+                        ((fo-c0 !i32-vec) (ensure-cap ,cap fo-nb fo-mx))
+                        ((fo-c1 !i32-vec) (push-cap2! fo-c0 ,clen ,pos (fx- -1 fo-sid)))
+                        ((fo-c2 !i32-vec) (push-cap2! fo-c1 fo-nb fo-np fo-sid)))
                    (vm-loop ,code ,sets ,inp ,rlr ,lits 0 fo-np 0 (fx+ fo-nb 2) (fx- ,rem 1)
                      ,stk fo-c2 ,memo ,mcap ,lr fo-s5))))))))))
 
@@ -1000,10 +1007,10 @@
                      (if (or (fx> (fx+ ,sp 6) mc-ms) (fx> (fx+ mc-lsp 8) (fx* mc-ms 2)))
                        (vm-abort 3 ,pos ,rem ,cap ,mcap ,st)
                        (let* ((mc-cep (fx+ (i32-vec-ref ,st (st-lr-epoch)) 1))
-                              ((mc-l2 !i32-vec) (push-lr8! (ensure-lr ,lr mc-lsp (fx* mc-ms 2)) mc-lsp mc-rid ,pos 0 mc-cep mc-tpc))
-                              ((mc-s2 !i32-vec) (push-frame6! (ensure-stk ,stk ,sp mc-ms) ,sp 6 (fx+ ,pc 3) mc-rid ,pos ,clen mc-lsp))
                               ((mc-st1 !i32-vec) (i32-vec-set ,st (st-lr-epoch) mc-cep))
-                              ((mc-st2 !i32-vec) (i32-vec-set mc-st1 (st-lr-sp) (fx+ mc-lsp 8))))
+                              ((mc-st2 !i32-vec) (i32-vec-set mc-st1 (st-lr-sp) (fx+ mc-lsp 8)))
+                              ((mc-l2 !i32-vec) (push-lr8! (ensure-lr ,lr mc-lsp (fx* mc-ms 2)) mc-lsp mc-rid ,pos 0 mc-cep mc-tpc))
+                              ((mc-s2 !i32-vec) (push-frame6! (ensure-stk ,stk ,sp mc-ms) ,sp 6 (fx+ ,pc 3) mc-rid ,pos ,clen mc-lsp)))
                          (vm-loop ,code ,sets ,inp ,rlr ,lits mc-tpc ,pos (fx+ ,sp 6) ,clen (fx- ,rem 1) mc-s2 ,cap ,memo ,mcap mc-l2 mc-st2)))))))))
          (let ((mc-msk (i32-vec-ref ,st (st-memo-mask))))
            (if (fx< mc-msk 0)
@@ -1039,94 +1046,78 @@
        (let* ((rc-nsp (fx- ,sp 6)) (rc-tag (i32-vec-ref ,stk rc-nsp)) (rc-rpc (i32-vec-ref ,stk (fx+ rc-nsp 1))))
          (cond
            ((fx= rc-tag 4) (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap ,memo ,mcap ,lr ,st))
-           ((fx= rc-tag 5)
-            (let* ((rc-rid (i32-vec-ref ,stk (fx+ rc-nsp 2))) (rc-spos (i32-vec-ref ,stk (fx+ rc-nsp 3)))
-                   (rc-scap (i32-vec-ref ,stk (fx+ rc-nsp 4))) (rc-ln (fx- ,clen rc-scap))
-                   (rc-msk (i32-vec-ref ,st (st-memo-mask))))
-              (cond
-                ((fx= rc-ln 0)
-                 (let (((rc-m2 !i32-vec) (memo-store2! ,memo rc-msk rc-spos rc-rid 0 ,pos 0 0)))
-                   (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap rc-m2 ,mcap ,lr ,st)))
-                ((and (fx= rc-ln 2) (fx<= (i32-vec-ref ,cap (fx+ rc-scap 1)) (replay-tag-base)))
-                 (let* ((rc-rs (i32-vec-ref ,cap rc-scap)) (rc-r2 (fx- (replay-tag-base) (i32-vec-ref ,cap (fx+ rc-scap 1))))
-                        ((rc-m2 !i32-vec) (memo-store2! ,memo rc-msk rc-spos rc-rid 0 ,pos rc-rs rc-r2)))
-                   (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap rc-m2 ,mcap ,lr ,st)))
-                (t
-                 (let ((rc-ml (i32-vec-ref ,st (st-mcap-len))) (rc-mm (i32-vec-ref ,st (st-max-mcap))))
-                   (if (fx> (fx+ rc-ml rc-ln) rc-mm)
-                     (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap ,memo ,mcap ,lr ,st)
-                     (let* ((rc-cc (fxshr rc-ln 1))
-                            ((rc-mc2 !i32-vec) (blit-cap-loop (ensure-mcap ,mcap rc-ml rc-ln rc-mm) rc-ml ,cap rc-scap rc-ln))
-                            ((rc-st2 !i32-vec) (i32-vec-set ,st (st-mcap-len) (fx+ rc-ml rc-ln)))
-                            ((rc-m2 !i32-vec) (memo-store2! ,memo rc-msk rc-spos rc-rid 0 ,pos rc-ml rc-cc))
-                            ((rc-c2 !i32-vec) (push-cap2! ,cap rc-scap rc-ml (fx- (replay-tag-base) rc-cc))))
-                       (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp (fx+ rc-scap 2) (fx- ,rem 1) ,stk rc-c2 rc-m2 rc-mc2 ,lr rc-st2))))))))
-           ((fx= rc-tag 6)
+           ((or (fx= rc-tag 5) (fx= rc-tag 6))
             (let* ((rc-rid (i32-vec-ref ,stk (fx+ rc-nsp 2))) (rc-spos (i32-vec-ref ,stk (fx+ rc-nsp 3)))
                    (rc-scap (i32-vec-ref ,stk (fx+ rc-nsp 4))) (rc-li (i32-vec-ref ,stk (fx+ rc-nsp 5)))
-                   (rc-hd (not (fx= (i32-vec-ref ,lr (fx+ rc-li 2)) 0))) (rc-scc (i32-vec-ref ,rlr rc-rid)))
-              (cond
-                ((and rc-hd (fx> ,pos (i32-vec-ref ,lr (fx+ rc-li 3))))
-                 (let* ((rc-ln (fx- ,clen rc-scap)) (rc-ml (i32-vec-ref ,st (st-mcap-len))) (rc-mm (i32-vec-ref ,st (st-max-mcap))))
-                   (cond
-                     ((and (fx= rc-ln 2) (fx<= (i32-vec-ref ,cap (fx+ rc-scap 1)) (replay-tag-base)))
-                      (let* ((rc-nep (fx+ (i32-vec-ref ,st (st-lr-epoch)) 1))
-                             (rc-rs (i32-vec-ref ,cap rc-scap)) (rc-r2 (fx- (replay-tag-base) (i32-vec-ref ,cap (fx+ rc-scap 1))))
-                             ((rc-st2 !i32-vec) (i32-vec-set ,st (st-lr-epoch) rc-nep))
-                             ((rc-l1 !i32-vec) (i32-vec-set ,lr (fx+ rc-li 3) ,pos))
-                             ((rc-l2 !i32-vec) (i32-vec-set rc-l1 (fx+ rc-li 4) rc-rs))
-                             ((rc-l3 !i32-vec) (i32-vec-set rc-l2 (fx+ rc-li 5) rc-r2))
-                             ((rc-l4 !i32-vec) (i32-vec-set rc-l3 (fx+ rc-li 6) rc-nep)))
-                        (vm-loop ,code ,sets ,inp ,rlr ,lits (i32-vec-ref rc-l4 (fx+ rc-li 7))
-                          rc-spos ,sp rc-scap (fx- ,rem 1) ,stk ,cap ,memo ,mcap rc-l4 rc-st2)))
-                     ((and (fx> rc-ln 0) (fx> (fx+ rc-ml rc-ln) rc-mm)) (vm-abort 5 ,pos ,rem ,cap ,mcap ,st))
-                     (t
-                      (let* ((rc-nep (fx+ (i32-vec-ref ,st (st-lr-epoch)) 1))
-                             ((rc-st1 !i32-vec) (i32-vec-set ,st (st-mcap-len) (fx+ rc-ml rc-ln)))
-                             ((rc-st2 !i32-vec) (i32-vec-set rc-st1 (st-lr-epoch) rc-nep))
-                             ((rc-l1 !i32-vec) (i32-vec-set ,lr (fx+ rc-li 3) ,pos))
-                             ((rc-l2 !i32-vec) (i32-vec-set rc-l1 (fx+ rc-li 4) (if (fx> rc-ln 0) rc-ml 0)))
-                             ((rc-l3 !i32-vec) (i32-vec-set rc-l2 (fx+ rc-li 5) (fxshr rc-ln 1)))
-                             ((rc-l4 !i32-vec) (i32-vec-set rc-l3 (fx+ rc-li 6) rc-nep))
-                             (rc-bpc (i32-vec-ref rc-l4 (fx+ rc-li 7)))
-                             ((rc-mc2 !i32-vec) (if (fx> rc-ln 0)
-                                                  (blit-cap-loop (ensure-mcap ,mcap rc-ml rc-ln rc-mm) rc-ml ,cap rc-scap rc-ln) ,mcap)))
-                        (vm-loop ,code ,sets ,inp ,rlr ,lits rc-bpc rc-spos ,sp rc-scap (fx- ,rem 1) ,stk ,cap ,memo rc-mc2 rc-l4 rc-st2))))))
-                (rc-hd
-                 (let* ((rc-pep (lr-pop-pep ,lr ,rlr rc-spos rc-scc (fx- rc-li 8)))
-                        ((rc-st1 !i32-vec) (i32-vec-set ,st (st-lr-sp) rc-li))
-                        (rc-send (i32-vec-ref ,lr (fx+ rc-li 3))) (rc-ss (i32-vec-ref ,lr (fx+ rc-li 4)))
-                        (rc-sc (i32-vec-ref ,lr (fx+ rc-li 5)))
-                        ((rc-m2 !i32-vec) (memo-store2! ,memo (i32-vec-ref rc-st1 (st-memo-mask)) rc-spos rc-rid rc-pep rc-send rc-ss rc-sc)))
-                   (if (fx= rc-sc 0)
-                     (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc rc-send rc-nsp rc-scap (fx- ,rem 1) ,stk ,cap rc-m2 ,mcap ,lr rc-st1)
-                     (let ((rc-mc (i32-vec-ref rc-st1 (st-max-cap))))
-                       (if (fx> (fx+ rc-scap 2) rc-mc)
-                         (vm-abort 4 rc-send ,rem ,cap ,mcap rc-st1)
-                         (let (((rc-c2 !i32-vec) (push-cap2! (ensure-cap ,cap rc-scap rc-mc) rc-scap rc-ss (fx- (replay-tag-base) rc-sc))))
-                           (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc rc-send rc-nsp (fx+ rc-scap 2) (fx- ,rem 1) ,stk rc-c2 rc-m2 ,mcap ,lr rc-st1)))))))
-                (t
-                 (let* ((rc-pep (lr-pop-pep ,lr ,rlr rc-spos rc-scc (fx- rc-li 8)))
-                        ((rc-st1 !i32-vec) (i32-vec-set ,st (st-lr-sp) rc-li))
-                        (rc-ln (fx- ,clen rc-scap)) (rc-msk (i32-vec-ref rc-st1 (st-memo-mask))))
-                   (cond
-                     ((fx< rc-msk 0) (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap ,memo ,mcap ,lr rc-st1))
-                     ((fx= rc-ln 0)
-                      (let (((rc-m2 !i32-vec) (memo-store2! ,memo rc-msk rc-spos rc-rid rc-pep ,pos 0 0)))
-                        (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap rc-m2 ,mcap ,lr rc-st1)))
-                     ((and (fx= rc-ln 2) (fx<= (i32-vec-ref ,cap (fx+ rc-scap 1)) (replay-tag-base)))
-                      (let* ((rc-rs (i32-vec-ref ,cap rc-scap)) (rc-r2 (fx- (replay-tag-base) (i32-vec-ref ,cap (fx+ rc-scap 1))))
-                             ((rc-m2 !i32-vec) (memo-store2! ,memo rc-msk rc-spos rc-rid rc-pep ,pos rc-rs rc-r2)))
-                        (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap rc-m2 ,mcap ,lr rc-st1)))
-                     (t (let ((rc-ml (i32-vec-ref rc-st1 (st-mcap-len))) (rc-mm (i32-vec-ref rc-st1 (st-max-mcap))))
-                          (if (fx> (fx+ rc-ml rc-ln) rc-mm)
-                            (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap ,memo ,mcap ,lr rc-st1)
-                            (let* ((rc-cc (fxshr rc-ln 1))
-                                   ((rc-mc2 !i32-vec) (blit-cap-loop (ensure-mcap ,mcap rc-ml rc-ln rc-mm) rc-ml ,cap rc-scap rc-ln))
-                                   ((rc-st2 !i32-vec) (i32-vec-set rc-st1 (st-mcap-len) (fx+ rc-ml rc-ln)))
-                                   ((rc-m2 !i32-vec) (memo-store2! ,memo rc-msk rc-spos rc-rid rc-pep ,pos rc-ml rc-cc))
-                                   ((rc-c2 !i32-vec) (push-cap2! ,cap rc-scap rc-ml (fx- (replay-tag-base) rc-cc))))
-                              (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp (fx+ rc-scap 2) (fx- ,rem 1) ,stk rc-c2 rc-m2 rc-mc2 ,lr rc-st2)))))))))))
+                   (rc-is6 (fx= rc-tag 6)))
+              (if (and rc-is6 (not (fx= (i32-vec-ref ,lr (fx+ rc-li 2)) 0)))
+                (let ((rc-scc (i32-vec-ref ,rlr rc-rid)))
+                  (if (fx> ,pos (i32-vec-ref ,lr (fx+ rc-li 3)))
+                    (let* ((rc-ln (fx- ,clen rc-scap)) (rc-ml (i32-vec-ref ,st (st-mcap-len))) (rc-mm (i32-vec-ref ,st (st-max-mcap))))
+                      (cond
+                        ((and (fx= rc-ln 2) (fx<= (i32-vec-ref ,cap (fx+ rc-scap 1)) (replay-tag-base)))
+                         (let* ((rc-nep (fx+ (i32-vec-ref ,st (st-lr-epoch)) 1))
+                                (rc-rs (i32-vec-ref ,cap rc-scap)) (rc-r2 (fx- (replay-tag-base) (i32-vec-ref ,cap (fx+ rc-scap 1))))
+                                ((rc-st2 !i32-vec) (i32-vec-set ,st (st-lr-epoch) rc-nep))
+                                ((rc-l1 !i32-vec) (i32-vec-set ,lr (fx+ rc-li 3) ,pos))
+                                ((rc-l2 !i32-vec) (i32-vec-set rc-l1 (fx+ rc-li 4) rc-rs))
+                                ((rc-l3 !i32-vec) (i32-vec-set rc-l2 (fx+ rc-li 5) rc-r2))
+                                ((rc-l4 !i32-vec) (i32-vec-set rc-l3 (fx+ rc-li 6) rc-nep)))
+                           (vm-loop ,code ,sets ,inp ,rlr ,lits (i32-vec-ref rc-l4 (fx+ rc-li 7))
+                             rc-spos ,sp rc-scap (fx- ,rem 1) ,stk ,cap ,memo ,mcap rc-l4 rc-st2)))
+                        ((and (fx> rc-ln 0) (fx> (fx+ rc-ml rc-ln) rc-mm)) (vm-abort 5 ,pos ,rem ,cap ,mcap ,st))
+                        (t
+                         (let* ((rc-nep (fx+ (i32-vec-ref ,st (st-lr-epoch)) 1))
+                                ((rc-st1 !i32-vec) (i32-vec-set ,st (st-mcap-len) (fx+ rc-ml rc-ln)))
+                                ((rc-st2 !i32-vec) (i32-vec-set rc-st1 (st-lr-epoch) rc-nep))
+                                ((rc-l1 !i32-vec) (i32-vec-set ,lr (fx+ rc-li 3) ,pos))
+                                ((rc-l2 !i32-vec) (i32-vec-set rc-l1 (fx+ rc-li 4) (if (fx> rc-ln 0) rc-ml 0)))
+                                ((rc-l3 !i32-vec) (i32-vec-set rc-l2 (fx+ rc-li 5) (fxshr rc-ln 1)))
+                                ((rc-l4 !i32-vec) (i32-vec-set rc-l3 (fx+ rc-li 6) rc-nep))
+                                (rc-bpc (i32-vec-ref rc-l4 (fx+ rc-li 7)))
+                                ((rc-mc2 !i32-vec) (if (fx> rc-ln 0)
+                                                     (blit-cap-loop (ensure-mcap ,mcap rc-ml rc-ln rc-mm) rc-ml ,cap rc-scap rc-ln) ,mcap)))
+                           (vm-loop ,code ,sets ,inp ,rlr ,lits rc-bpc rc-spos ,sp rc-scap (fx- ,rem 1) ,stk ,cap ,memo rc-mc2 rc-l4 rc-st2)))))
+                    (let* ((rc-pep (lr-pop-pep ,lr ,rlr rc-spos rc-scc (fx- rc-li 8)))
+                           ((rc-st1 !i32-vec) (i32-vec-set ,st (st-lr-sp) rc-li))
+                           (rc-send (i32-vec-ref ,lr (fx+ rc-li 3))) (rc-ss (i32-vec-ref ,lr (fx+ rc-li 4)))
+                           (rc-sc (i32-vec-ref ,lr (fx+ rc-li 5)))
+                           ((rc-m2 !i32-vec) (memo-store2! ,memo (i32-vec-ref rc-st1 (st-memo-mask)) rc-spos rc-rid rc-pep rc-send rc-ss rc-sc)))
+                      (if (fx= rc-sc 0)
+                        (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc rc-send rc-nsp rc-scap (fx- ,rem 1) ,stk ,cap rc-m2 ,mcap ,lr rc-st1)
+                        (let ((rc-mc (i32-vec-ref rc-st1 (st-max-cap))))
+                          (if (fx> (fx+ rc-scap 2) rc-mc)
+                            (vm-abort 4 rc-send ,rem ,cap ,mcap rc-st1)
+                            (let (((rc-c2 !i32-vec) (push-cap2! (ensure-cap ,cap rc-scap rc-mc) rc-scap rc-ss (fx- (replay-tag-base) rc-sc))))
+                              (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc rc-send rc-nsp (fx+ rc-scap 2) (fx- ,rem 1) ,stk rc-c2 rc-m2 ,mcap ,lr rc-st1))))))))
+                (let* ((rc-ln (fx- ,clen rc-scap))
+                       (rc-pep (if rc-is6 (lr-pop-pep ,lr ,rlr rc-spos (i32-vec-ref ,rlr rc-rid) (fx- rc-li 8)) 0))
+                       ((rc-st1 !i32-vec) (if rc-is6 (i32-vec-set ,st (st-lr-sp) rc-li) ,st))
+                       (rc-msk (i32-vec-ref rc-st1 (st-memo-mask))))
+                  (cond
+                    ((fx< rc-msk 0) (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap ,memo ,mcap ,lr rc-st1))
+                    ((fx= rc-ln 0)
+                     (let (((rc-m2 !i32-vec) (memo-store2! ,memo rc-msk rc-spos rc-rid rc-pep ,pos 0 0)))
+                       (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap rc-m2 ,mcap ,lr rc-st1)))
+                    ((and (fx= rc-ln 2) (fx<= (i32-vec-ref ,cap (fx+ rc-scap 1)) (replay-tag-base)))
+                     (let* ((rc-rs (i32-vec-ref ,cap rc-scap)) (rc-r2 (fx- (replay-tag-base) (i32-vec-ref ,cap (fx+ rc-scap 1))))
+                            ((rc-m2 !i32-vec) (memo-store2! ,memo rc-msk rc-spos rc-rid rc-pep ,pos rc-rs rc-r2)))
+                       (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap rc-m2 ,mcap ,lr rc-st1)))
+                    (t
+                     (let ((rc-ml (i32-vec-ref rc-st1 (st-mcap-len))) (rc-mm (i32-vec-ref rc-st1 (st-max-mcap))))
+                       (if (fx> (fx+ rc-ml rc-ln) rc-mm)
+                         (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp ,clen (fx- ,rem 1) ,stk ,cap ,memo ,mcap ,lr rc-st1)
+                         (let* ((rc-cc (fxshr rc-ln 1))
+                                (rc-v0 (i32-vec-ref ,cap rc-scap))
+                                (rc-v1 (i32-vec-ref ,cap (fx+ rc-scap 1)))
+                                ((rc-st2 !i32-vec) (i32-vec-set rc-st1 (st-mcap-len) (fx+ rc-ml rc-ln)))
+                                ((rc-m2 !i32-vec) (memo-store2! ,memo rc-msk rc-spos rc-rid rc-pep ,pos rc-ml rc-cc))
+                                ((rc-c2 !i32-vec) (push-cap2! ,cap rc-scap rc-ml (fx- (replay-tag-base) rc-cc)))
+                                ((rc-mc1 !i32-vec) (push-cap2! (ensure-mcap ,mcap rc-ml rc-ln rc-mm) rc-ml rc-v0 rc-v1))
+                                ((rc-mc2 !i32-vec) (if (fx> rc-ln 2)
+                                                     (blit-cap-loop rc-mc1 (fx+ rc-ml 2) rc-c2 (fx+ rc-scap 2) (fx- rc-ln 2))
+                                                     rc-mc1)))
+                           (vm-loop ,code ,sets ,inp ,rlr ,lits rc-rpc ,pos rc-nsp (fx+ rc-scap 2) (fx- ,rem 1) ,stk rc-c2 rc-m2 rc-mc2 ,lr rc-st2))))))))))
            (t (vm-abort 3 ,pos ,rem ,cap ,mcap ,st))))))
 
   ;; Unwinds one stack frame on match failure inside vm-loop (honors cuts, predicates, memoized failures, LR seeds, find-all).
@@ -1138,7 +1129,7 @@
          (t
           (let ((fs-np (fx+ (i32-vec-ref ,st (st-find-pos)) 1)) (fs-base (i32-vec-ref ,st (st-find-base))))
             (cond
-              ((fx> fs-np (len ,inp))
+              ((fx> fs-np (string-length ,inp))
                (let ((fs-u (syn/max-i64 1 (fx- (i32-vec-ref ,st (st-max-steps)) ,rem))))
                  (make-vmout 0 fs-base ,cap ,mcap (i32-vec-set ,st (st-steps-used) (syn/min-i64 fs-u 2147483647)))))
               ((fx<= ,rem 1) (vm-abort 2 fs-np 0 ,cap ,mcap ,st))
@@ -1210,6 +1201,7 @@
            (vm-loop ,code ,sets ,inp ,rlr ,lits (fx+ ,pc 3) ,pos ,sp (fx+ ,clen 2) (fx- ,rem 1) ,stk oc-c2 ,memo ,mcap ,lr ,st)))))
 
   ;; Main hot bytecode dispatch loop keeping code, sets, inp in callee-saved registers and 100% self-tail-recursive.
+  ;; @opt-hot
   (def- vm-loop ((code i32-vec) (sets u8-vec) (inp str) (rlr i32-vec) (lits (vec str))
                  (pc i64) (pos i64) (sp i64) (clen i64) (rem i64)
                  (stk !i32-vec) (cap !i32-vec) (memo !i32-vec) (mcap !i32-vec)
@@ -1221,7 +1213,7 @@
          (vm-finish-ok! code sets inp rlr lits pos clen rem stk cap memo mcap lr st)))
       ((fx<= rem 0) (vm-abort 2 pos rem cap mcap st))
       (t
-       (let ((op (i32-vec-ref code pc)) (n (len inp)))
+       (let ((op (i32-vec-ref code pc)) (n (string-length inp)))
          (case (fxand op 31)
            (0 (vm-loop code sets inp rlr lits -2 pos sp clen rem stk cap memo mcap lr st))
            (1
@@ -1231,9 +1223,10 @@
                 (let (((st2 !i32-vec) (record-fail! st pos (i32-vec-ref code (fx+ pc 2)))))
                   (vm-fail-fast! code sets inp rlr lits pos sp clen (fx- rem 1) stk cap memo mcap lr st2)))))
            (2
-            (let* ((lit (vec-ref lits (i32-vec-ref code (fx+ pc 1)))) (r2 (fx- rem (fx+ 1 (fxshr (len lit) 4)))))
+            (let* ((lit (vec-ref lits (i32-vec-ref code (fx+ pc 1)))) (llen (string-length lit))
+                   (r2 (fx- rem (fx+ 1 (fxshr llen 4)))))
               (if (string-eq-at inp pos lit)
-                (vm-loop code sets inp rlr lits (fx+ pc 3) (fx+ pos (len lit)) sp clen r2 stk cap memo mcap lr st)
+                (vm-loop code sets inp rlr lits (fx+ pc 3) (fx+ pos llen) sp clen r2 stk cap memo mcap lr st)
                 (vm-loop code sets inp rlr lits -1 pos sp clen r2 stk cap memo mcap lr
                   (record-fail! st pos (i32-vec-ref code (fx+ pc 2)))))))
            (3
@@ -1298,8 +1291,8 @@
                   (vm-loop code sets inp rlr lits (fx+ pc 3) pos (fx+ sp 6) clen (fx- rem 1) stk2 cap memo mcap lr st))
                 (let ((ms (i32-vec-ref st (st-max-stk))))
                   (if (fx> (fx+ sp 6) ms) (vm-abort 3 pos rem cap mcap st)
-                    (let* (((stk2 !i32-vec) (push-frame6! (ensure-stk stk sp ms) sp kind fpc pos clen 0 0))
-                           ((st2 !i32-vec) (if (fx= kind 3) (i32-vec-set st (st-sup-depth) (fx+ (i32-vec-ref st (st-sup-depth)) 1)) st)))
+                    (let* (((st2 !i32-vec) (if (fx= kind 3) (i32-vec-set st (st-sup-depth) (fx+ (i32-vec-ref st (st-sup-depth)) 1)) st))
+                           ((stk2 !i32-vec) (push-frame6! (ensure-stk stk sp ms) sp kind fpc pos clen 0 0)))
                       (vm-loop code sets inp rlr lits (fx+ pc 3) pos (fx+ sp 6) clen (fx- rem 1) stk2 cap memo mcap lr st2)))))))
            (13 (vm-loop code sets inp rlr lits (i32-vec-ref code (fx+ pc 1)) pos (fx- sp 6) clen (fx- rem 1) stk cap memo mcap lr st))
            (14
@@ -1385,6 +1378,7 @@
       (pop-kids-vec (vec-set dst i (car ks)) (fx- i 1) (cdr ks))))
 
   ;; Zero-allocation pre-pass checking max-nodes and max-ast-depth across capture DAG before allocating any PegNode.
+  ;; @opt-hot
   (def- check-cap-budget ((cap i32-vec) (mcap i32-vec) (wbuf i64) (widx i64) (wend i64)
                           (wsp i64) (wstk !i32-vec) (max-w i64) (depth i64) (ncnt i64)
                           (max-nodes i64) (max-depth i64) (skip-id i64)) -> (? str)
@@ -1424,6 +1418,7 @@
     (empty (vec syn/PegNode)) (dummy syn/PegNode))
 
   ;; Flat-frame + ephemeral-kstack iterative O(1)-stack AST builder returning #(roots ncnt tbytes).
+  ;; @opt-hot
   (def- build-ast-loop ((cfg AstCfg) (wbuf i64) (widx i64) (wend i64) (wsp i64) (wstk !i32-vec)
                         (fsp i64) (fstk !i32-vec) (kdep i64) (kstack (list syn/PegNode))
                         (ncnt i64) (tbytes i64)) -> (r/Result (tuple (vec syn/PegNode) i64 i64) str)
