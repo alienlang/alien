@@ -956,12 +956,18 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Zero-copy ref-counted binaries (`SHARED_BIN`)**: binaries `>= 4 KB` are reference-counted so actor sends
   and slices avoid copying large payloads. Only a collection drops a thread's holds on the binaries and
   future results it no longer references, and a thread that takes holds from off-heap images (task results,
-  mailbox messages, spawn arguments) may allocate too little to ever collect. So before taking new holds,
-  [`rt_w2p_hold_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L218) runs a major collection once the
-  holds registered since the last sweep reach an adaptive 48-128 MiB (the bytes live after the last
-  collection, clamped to that range) or 192 mappings. The mapping limit stays below the slab pool's 256-slab
-  cap, so one sweep returns every dead slab for reuse. Heaps with a nursery under 1 MiB (`--gc-size 65536`)
-  keep fixed limits of 128 MiB and 256 mappings.
+  mailbox messages, spawn arguments) may allocate too little to ever collect. So
+  [`rt_w2p_hold_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L220) runs a major collection once the
+  holds registered since the last sweep reach an adaptive 48-128 MiB or 192 mappings. The adaptive limit is what
+  that collection may have to copy: live old generation plus used nursery, clamped to the range. Live slabs do
+  not count because they are marked in place. The mapping limit stays below the slab pool's 256-slab cap, so one
+  sweep returns every dead slab for reuse:
+  - `pmap`, `pmap-vec`, `pfold` and `par-let` check the adaptive limits before they dispatch a batch, when the
+    previous batch is usually dead.
+  - While a batch's own results are adopted, only fixed limits of 128 MiB and 256 mappings apply. A collection
+    at that point frees little and copies any large leaf still in the nursery into a new slab.
+  - Future results and messages use the adaptive limits before each adoption.
+  - Heaps with a nursery under 1 MiB (`--gc-size 65536`) always use the fixed limits.
   [`rt_w2p_fut_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L216), which every future creation
   (stock and `--acr`) also runs, collects once the weak future table holds 64 entries and twice the
   survivors of its last major sweep. Tier-1 sandboxes skip both collections and only free the result images
