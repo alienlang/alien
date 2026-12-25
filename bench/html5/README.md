@@ -23,25 +23,29 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 
 ## Measured results
 
-[Median times](results.json) over nine interleaved rounds on CPU 100 (GCC 15.2.1 `-O3`, Go 1.27.4, Node v24.19.0, Python 3.12.15; symmetric THP policy; exact SHA-256 parity across all five arms). The one-minute host load average ran from 25.47 down to 22.17 on a 166-CPU host. C sanitizer runtimes (`libasan`/`libclang_rt.asan`) were unavailable on the measurement host (`c_sanitizers: skip` recorded in `results.json`; all timed rival baselines ran 100%). All arms have `med/min <= 1.095` except Alien `query` (`1.162`, `37.379 ms` median / `32.154 ms` min; Alien's 9 `query` samples span `32.154..93.797 ms` with `8/9` faster than every C sample [`min 93.240 ms`, `max 170.855 ms`]). Note that absolute millisecond deltas vs the prior CPU-1 run reflect the CPU/host shift as well as Pass-5 changes, so interleaved per-round ratios are the fair cross-run comparison.
+[Median times](results.json) over nine interleaved rounds on CPU 53 at [`77070644d4`](https://github.com/alienlang/alien/commit/77070644d4037fb4e75c27fe593f8b0a37f7eafc) (GCC 15.2.1 `-O3`, Go 1.27.4, Node v24.19.0, Python 3.14.11; symmetric `PR_SET_THP_DISABLE=0`; exact SHA-256 parity across all five arms). The one-minute host load average moved from 55.01 to 51.31 on a 192-CPU host. The `clang 23.1.3` C ASan+UBSan+LSan check passed across all three workloads (`c_sanitizers: pass`, upgraded from `skip`; all timed rival baselines ran 100%).
 
-Alien sweeps **3/3 (`100%`) `#1`** (**2.012x** geometric mean vs best native / C, up from `1.655x`; Go `4.664x` up from `3.983x`, Node `12.264x` up from `10.162x`, Python `124.271x` up from `109.780x`), led by `query` jumping from `1.646x` to **2.582x `#1`** against GCC 15.2.1 `-O3` (`37.379 ms` vs `96.522 ms`). Per-workload Python ratios on `parse` (`117.357x -> 102.260x`, `-12.9%`) and `sanitize` (`149.599x -> 133.923x`, `-10.5%`) dipped with the CPU-100 / Python `3.12.16 -> 3.12.15` shift while `query` rose `75.359x -> 140.135x`.
+- Zero rival slowdowns over `+10%` vs the prior capture: 11 of 12 rival cells sped up (`-3.0%` to `-22.7%`), and `Node parse` moved `+1.4%` (`58.06` to `58.90 ms`).
+- All three Alien workloads sped up (`parse -9.1%`, `query -21.2%`, `sanitize -25.5%`); note that the host, CPU, and Python version (`3.12.15 -> 3.14.11`) changed between captures and most rivals sped up by similar amounts, so interleaved per-round ratios against C/Go/Node/Python are the fair cross-run comparison. On `query`, Alien's 9 samples (`21.511..44.595 ms`, `med/min 1.369`) are now completely disjoint from every C sample (`83.045..108.628 ms`, `med/min 1.046`). On `parse`, Alien (`4.779..5.843 ms`, `med/min 1.038`) and C (`4.889..6.188 ms`, `med/min 1.044`) sample ranges overlap (`1.029x` median; `1.074x` on a companion 7-round run on CPU 126).
+- Companion 7-round run on CPU 126 (same commit, load `50.93 -> 47.20`, `c_sanitizers: pass`): `2.221x` vs best native / C (`parse 4.606 vs 4.946 ms [1.074x]`, `query 29.649 vs 91.926 ms [3.100x]`, `sanitize 3.500 vs 11.510 ms [3.289x]`). The checked-in JSON records the more conservative 9-round run.
 
-- **`parse`** (`#1` overall; **1.148x** vs C, up from `1.108x`; `med/min 1.079` Alien / `1.024` C):
-  - Alien: 5.459 ms
-  - C: 6.268 ms
-  - Go: 18.665 ms
-  - Node: 58.065 ms
-  - Python: 558.236 ms
-- **`query`** (`#1` overall; **2.582x** vs C, up from `1.646x`; `med/min 1.162` Alien / `1.035` C):
-  - Alien: 37.379 ms
-  - C: 96.522 ms
-  - Go: 223.607 ms
-  - Node: 285.068 ms
-  - Python: 5,238.088 ms
-- **`sanitize`** (`#1` overall; **2.746x** vs C, up from `2.485x`; `med/min 1.023` Alien / `1.009` C):
-  - Alien: 5.176 ms
-  - C: 14.214 ms
-  - Go: 25.671 ms
-  - Node: 117.689 ms
-  - Python: 693.185 ms
+Alien has the lowest median on all 3 workloads, with `parse` a near-tie (**2.058x** geometric mean vs best native / C, up from `2.012x`; Go **4.760x** up from `4.664x`, Node **14.735x** up from `12.264x`, Python **132.053x** up from `124.271x`).
+
+- **`parse`** (near-tie with C, ranges overlap; **1.029x** vs C, down from `1.148x`; `med/min 1.038` Alien / `1.044` C):
+  - Alien: 4.960 ms
+  - C: 5.105 ms
+  - Go: 14.427 ms
+  - Node: 58.897 ms
+  - Python: 505.853 ms
+- **`query`** (`#1` overall, disjoint ranges; **2.949x** vs C, up from `2.582x`; `med/min 1.369` Alien / `1.046` C):
+  - Alien: 29.450 ms
+  - C: 86.850 ms
+  - Go: 194.307 ms
+  - Node: 268.222 ms
+  - Python: 4,377.312 ms
+- **`sanitize`** (`#1` overall; **2.870x** vs C, up from `2.746x`; `med/min 1.058` Alien / `1.025` C):
+  - Alien: 3.858 ms
+  - C: 11.072 ms
+  - Go: 21.682 ms
+  - Node: 114.134 ms
+  - Python: 586.061 ms
