@@ -285,6 +285,8 @@
         "tools/tv/tv_wasm_validate.aln"
         "tools/tv/tv_witness_s1.aln" "tools/tv/tv_witness_s2.aln" "tools/tv/tv_witness_s3.aln"
         "bench/verify/run_verify.aln" "bench/verify/opt_law_obligations.aln" "bench/verify/rv_pins.aln"
+        "bench/verify/core_diff.aln" "bench/verify/core_diff_laws.aln" "bench/verify/core_diff_pins.aln"
+        "bench/verify/verify_mutants.aln"
         "bench/verify/rv_w7_vectors.aln" "bench/verify/rv_w8_vectors.aln"
         "bench/verify/rv_provenance.aln" "bench/verify/rv_mk_wiring.aln"
         "bench/verify/rv_collateral.aln" "bench/verify/rv_harness.aln" "bench/verify/rv_proof_value.aln"
@@ -292,7 +294,7 @@
         "bench/verify/rv_lean_defs.aln" "bench/verify/rv_lean_stmt.aln"
         "lib/sh.aln" "lib/str.aln" "lib/crypto.aln" "lib/crypto_scalar25519.aln"
         "lib/crypto_field25519.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_hash.aln"
-        "lib/result.aln" "lib/testkit.aln" "lib/cli.aln" "lib/sjson.aln"
+        "lib/result.aln" "lib/cli.aln" "lib/sjson.aln"
         "lib/json_scan.aln" "lib/macros.aln" "lib/internal_util.aln"))
 
 (def- rel-list ((root str) (xs (list str)) (acc (list str))) -> (list str)

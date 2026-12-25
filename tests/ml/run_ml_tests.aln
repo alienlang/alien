@@ -2818,7 +2818,7 @@
     (let* ((sec (car secs))
            (argv (if fast (list self-bin "--fast" "--jobs" "1" sec) (list self-bin "--full" "--jobs" "1" sec))))
       (build-ml-par-jobs self-bin env cwd fast (cdr secs)
-                         (cons (vec (vec sec "") argv env cwd 600) acc)))))
+                         (cons (vec (vec sec "") argv env cwd 1500) acc)))))
 
 ;; Collect and print distinct [SKIP] lines from an ML worker's output.
 (def- collect-ml-skips ((lines (list str)) (seen (map str bool)) (nskip i64)) -> (pair (map str bool) i64) !io

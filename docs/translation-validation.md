@@ -100,7 +100,7 @@ Rather than trying to formally verify the entire optimizing compiler (`src/**/*.
 
 ### Standalone Diagnostic Modes (`build/alien-tv`)
 
-- **`build/alien-tv --check-tcb-closure [--strict]` / `--print-tcb-closure`:** Audits the exact 40-file pinned
+- **`build/alien-tv --check-tcb-closure [--strict]` / `--print-tcb-closure`:** Audits the exact 43-file pinned
   driver TCB closure (including `tools/tv/tv_elf_obj_abi.aln`, `tools/tv/tv_elf_obj_a64_abi.aln`, and
   `lib/internal_util.aln`; rejecting unpinned imports, `src/` imports, and symlinks outside the repo).
 - **`build/alien-tv --check-obj-cert <obj.o> <cert-dir> [--integrity-only]`:** Standalone native ELF64 `.o`
@@ -186,7 +186,7 @@ Rather than trying to formally verify the entire optimizing compiler (`src/**/*.
   - Rejects closure creation/calls (`h.clo.new`, `call.clo`, `apply`, `funcall`), exception handling (`xa-try`), `with-arena` regions, unguarded BMI1 `tzcnt`, untyped/BigInt `rt_b_i64_{popcnt,clz,ctz}`, Wasm/AArch64 static `xq_*` quoted aggregates, and user mutable globals (`xa_mut_globals`).
 - **Trusted Computing Base (TCB):**
   - Lean 4.36.0 kernel, the 8 Init-only proof modules in [`bench/verify/tv/`](../bench/verify/tv/), the
-    exact 40-file pinned driver import closure (`build/alien-tv --check-tcb-closure --strict`, `0` `src/`
+    exact 43-file pinned driver import closure (`build/alien-tv --check-tcb-closure --strict`, `0` `src/`
     imports), the SHA-256-pinned x86-64 template shard tables
     (`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_*.aln`), the frontend parser/typechecker producing
     `tv_hmod_src.sexp`, GNU binutils (`as`, `ld`, `objdump -d -z --insn-width=16`) for x86-64 native binding

@@ -64,17 +64,17 @@
          (_ww (write-file src-wasm (cat src wasm-extra-src)))
          ;; x86-64: --verify-ir vs --verify-compile byte parity
          (_1 (must-exec (cat name " x64 base") (append (list alien "--verify-ir" "--target" "x86-64-linux") (append base-f (list "--out-elf" x64-s)))))
-         (_2 (must-exec (cat name " x64 tv") (append (list alien "--verify-compile" "--tv-lean" lean "--target" "x86-64-linux") (append base-f (append extra-flags (list "--out-elf" x64-v))))))
+         (_2 (must-exec (cat name " x64 tv") (append (list alien "--verify-compile" "--tv-lean" lean "--tv-timeout" "180" "--target" "x86-64-linux") (append base-f (append extra-flags (list "--out-elf" x64-v))))))
          (_3 (if (sh/files-equal-p x64-s x64-v) t (error (cat name ": x64 base != verified bytes"))))
          (ox (s/trim (must-exec (cat name " x64 run") (list x64-v "--call" "main"))))
          ;; AArch64: --verify-ir vs --verify-compile byte parity
          (_4 (must-exec (cat name " a64 base") (append (list alien "--verify-ir" "--target" "aarch64-linux") (append base-f (list "--out-elf" a64-s)))))
-         (_5 (must-exec (cat name " a64 tv") (append (list alien "--verify-compile" "--tv-lean" lean "--target" "aarch64-linux") (append base-f (append extra-flags (list "--out-elf" a64-v))))))
+         (_5 (must-exec (cat name " a64 tv") (append (list alien "--verify-compile" "--tv-lean" lean "--tv-timeout" "180" "--target" "aarch64-linux") (append base-f (append extra-flags (list "--out-elf" a64-v))))))
          (_6 (if (sh/files-equal-p a64-s a64-v) t (error (cat name ": a64 base != verified bytes"))))
          (oa (s/trim (must-exec (cat name " a64 run") (list qemu a64-v "--call" "main"))))
          ;; Wasm32: stock vs --verify-compile byte parity + --tv-emit-cert (passes extra-flags including --verify-compile-fn!)
          (_7 (must-exec (cat name " wasm stock") (append (list alien "--target" "wasm32") (append w-f (list "--out-obj" w-s)))))
-         (_8 (must-exec (cat name " wasm tv") (append (list alien "--verify-compile" "--tv-lean" lean "--target" "wasm32") (append w-f (append extra-flags (list "--out-obj" w-v "--tv-emit-cert" c-w))))))
+         (_8 (must-exec (cat name " wasm tv") (append (list alien "--verify-compile" "--tv-lean" lean "--tv-timeout" "180" "--target" "wasm32") (append w-f (append extra-flags (list "--out-obj" w-v "--tv-emit-cert" c-w))))))
          (_9 (if (sh/files-equal-p w-s w-v) t (error (cat name ": wasm stock != verified bytes"))))
          (ow (s/trim (must-exec (cat name " wasm run")
                        (list node "-e"

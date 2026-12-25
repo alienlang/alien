@@ -306,7 +306,9 @@
                             (fx= (nth 0 nwp) 0) (has-sub-p (nth 1 nwp) "T p1_alien_otel_after_fork") (not (has-sub-p (nth 1 nwp) "T alien_otel_after_fork"))
                             (fx= (nth 0 nwu) 0) (has-sub-p (nth 1 nwu) "T alien_otel_after_fork")
                             (fx= (nth 0 njit) 0) (not (has-sub-p (nth 1 njit) "rt_otel_")) (not (has-sub-p (nth 1 njit) "alien_otel_"))))))
-           (ok-a64 (let ((od (which-path "objdump")))
+           (ok-a64 (let* ((o1 (which-path "aarch64-linux-gnu-objdump"))
+                          (o2 (if (fx> (len o1) 0) o1 (which-path "llvm-objdump")))
+                          (od (if (fx> (len o2) 0) o2 (which-path "objdump"))))
                      (if (fx= (len od) 0) t
                        (let* ((da (run-cmd (list od "-d" oa64)))
                               (fn (if (fx= (nth 0 da) 0) (fn-disasm-slice (nth 1 da) "foo_alien_otel_after_fork") "")))
