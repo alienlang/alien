@@ -1643,3 +1643,599 @@
                      (xa-gtyp-env-put vn (if (null (cdr kept)) (car kept) (xa-gtyp-mk-or kept)) env)
                      env)))))))))
     env))
+
+;;; ----------------------------------------------------------------------------
+;;; Wave S2.2b: Compile-Time-Only Raw Word Types (`u64` & `s64`) Strict Firewall
+;;; ----------------------------------------------------------------------------
+
+;; True when normalized/generic type `ty` is a compile-time word type (`"u64"` or `"s64"`).
+(def xa-word-ty-p (ty) (and (stringp ty) (or (equal ty "u64") (equal ty "s64"))))
+
+;; Classify builtin name `hn` into its S2.2b word-op family symbol, or nil.
+(def xa-word-op-kind (hn)
+  (if (or (not (stringp hn)) (fx< (len hn) 3)) nil
+    (case (byte hn 0)
+      (115 (cond ((not (fx= (byte hn 1) 54)) nil)
+                 ((equal hn "s64-not") 's64-un)
+                 ((xa-str-in hn "s64+" "s64-" "s64*" "s64-and" "s64-or" "s64-xor" "s64-mulh") 's64-bin)
+                 ((or (equal hn "s64-shl") (equal hn "s64-sar")) 's64-sh)
+                 ((xa-str-in hn "s64=" "s64<" "s64<=" "s64>" "s64>=") 's64-cmp) (t nil)))
+      (116 (cond ((equal hn "to-u64") 'to-u64) ((equal hn "to-s64") 'to-s64) (t nil)))
+      (117 (cond ((not (fx= (byte hn 1) 54)) nil)
+                 ((or (equal hn "u64") (equal hn "u64->i64")) 'u64-coerce)
+                 ((or (equal hn "u64-not") (equal hn "u64-bswap")) 'u64-un)
+                 ((xa-str-in hn "u64+" "u64-" "u64*" "u64-mulhi" "u64-div" "u64-rem" "u64-and" "u64-or" "u64-xor" "u64-add-carry" "u64-sub-borrow") 'u64-bin)
+                 ((xa-str-in hn "u64-shl" "u64-shr" "u64-sar" "u64-rotl" "u64-rotr") 'u64-sh)
+                 ((xa-str-in hn "u64=" "u64<" "u64<=" "u64>" "u64>=") 'u64-cmp) (t nil)))
+      (119 (cond ((equal hn "word->i64-checked") 'w-i64) ((equal hn "word->int") 'w-int) (t nil)))
+      (else nil))))
+
+;; True for S2.2b-new word operations whose mere call activates the strict word checker.
+(def- xa-word-new-op-p (hn)
+  (let ((k (xa-word-op-kind hn)))
+    (and (not (null k)) (not (or (eq k 'u64-coerce) (eq k 'u64-un) (eq k 'u64-bin) (eq k 'u64-sh) (eq k 'u64-cmp))))))
+
+;; True when raw type S-expression `rt` mentions lowercase `u64` or `s64` anywhere inside it (ignoring PascalCase `U64`).
+(def- xa-word-raw-has-loop (stk)
+  (if (null stk) nil
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((or (symbolp x) (stringp x))
+         (let ((s (if (stringp x) x (str x))))
+           (if (or (equal s "u64") (equal s "s64")) t (xa-word-raw-has-loop rem))))
+        ((pairp x) (xa-word-raw-has-loop (cons (car x) (cons (cdr x) rem))))
+        (t (xa-word-raw-has-loop rem))))))
+
+(def xa-word-raw-has-p (rt) (xa-word-raw-has-loop (list rt)))
+
+;; Extract bare lowercase word type `"u64"`/`"s64"` from a raw type atom, or nil if compound/other.
+(def- xa-word-raw-bare (rt)
+  (if (or (symbolp rt) (stringp rt))
+    (let ((s (if (stringp rt) rt (str rt)))) (if (or (equal s "u64") (equal s "s64")) s nil))
+    nil))
+
+;; True when normalized mono type `nt` is or contains `"u64"`/`"s64"` (explicit-stack tail-recursive).
+(def- xa-word-norm-has-loop (stk)
+  (if (null stk) nil
+    (let ((nt (car stk)) (rem (cdr stk)))
+      (cond ((xa-word-ty-p nt) t)
+            ((and (stringp nt) (xa-typ-is-opt-p nt)) (xa-word-norm-has-loop (cons (xa-typ-opt-inner nt) rem)))
+            ((pairp nt) (xa-word-norm-has-loop (cons (car nt) (cons (cdr nt) rem))))
+            (t (xa-word-norm-has-loop rem))))))
+
+(def- xa-word-norm-has-p (nt) (xa-word-norm-has-loop (list nt)))
+
+;; True when any entry in list `xs` contains a word type.
+(def- xa-word-list-has-p (xs) (cond ((null xs) nil) ((xa-word-norm-has-p (car xs)) t) (t (xa-word-list-has-p (cdr xs)))))
+
+;; Zero-allocation linear scan of expression list `xs` (with suspended tails in `stk`) for word annotations or new word ops.
+(def- xa-word-expr-has-list (xs stk funs)
+  (cond
+    ((null xs) (if (null stk) nil (xa-word-expr-has-list (car stk) (cdr stk) funs)))
+    ((not (pairp xs)) (if (null stk) nil (xa-word-expr-has-list (car stk) (cdr stk) funs)))
+    (t (let ((e (car xs)) (rest (cdr xs)))
+         (cond
+           ((not (pairp e)) (xa-word-expr-has-list rest stk funs))
+           ((symbolp (car e))
+            (let* ((rhn (str (car e))) (c0 (if (fx> (len rhn) 0) (byte rhn 0) 0)) (args (cdr e)))
+              (cond
+                ((or (and (fx= c0 113) (equal rhn "quote")) (and (fx= c0 95) (equal rhn "__xa_vec_lit")))
+                 (xa-word-expr-has-list rest stk funs))
+                ((and (fx= c0 95) (equal rhn "__xa_uniq") (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                 (if (xa-word-raw-has-p (nth 2 args)) t
+                   (xa-word-expr-has-list (cdr args) (if (null rest) stk (cons rest stk)) funs)))
+                ((and (fx= c0 108) (equal rhn "lambda"))
+                 (if (and (pairp args) (xa-word-raw-has-p (car args))) t
+                   (xa-word-expr-has-list args (if (null rest) stk (cons rest stk)) funs)))
+                ((and (case c0 ((83 84 87 95 115 116 119) t) (else nil))
+                      (let ((hn (xa-bi-name (string-downcase rhn))))
+                        (and (xa-word-new-op-p hn) (or (string-eq-at rhn 0 "__xa_b_") (not (xa-sb-has-p hn funs))))))
+                 t)
+                (t (xa-word-expr-has-list args (if (null rest) stk (cons rest stk)) funs)))))
+           (t (xa-word-expr-has-list e (if (null rest) stk (cons rest stk)) funs)))))))
+
+;; Scan `stypes`, `ftypes`, and function bodies for any mention of `u64`/`s64` or S2.2b word ops.
+(def- xa-word-st-has-loop (ks st)
+  (if (null ks) nil
+    (let ((k (car ks)))
+      (if (and (or (string-eq-at k 0 "struct:") (string-eq-at k 0 "data:") (string-eq-at k 0 " ?ffi_raw:")
+                   (string-eq-at k 0 " ?gfn:") (string-eq-at k 0 " ?typmeta:") (string-eq-at k 0 " ?nt:")
+                   (string-eq-at k 0 " ?tr:") (string-eq-at k 0 " ?trait:"))
+               (xa-word-raw-has-p (xa-sb-get-val k st)))
+        t (xa-word-st-has-loop (cdr ks) st)))))
+
+(def- xa-word-ft-has-loop (ks ft)
+  (if (null ks) nil
+    (let ((ent (xa-sb-get-val (car ks) ft)))
+      (if (and (pairp ent) (or (xa-word-list-has-p (car ent)) (xa-word-norm-has-p (cdr ent)))) t (xa-word-ft-has-loop (cdr ks) ft)))))
+
+(def- xa-word-funs-has-loop (names funs)
+  (if (null names) nil
+    (let ((frec (xa-sb-get-val (car names) funs)))
+      (if (and (pairp frec) (xa-word-expr-has-list (nth 3 frec) nil funs)) t (xa-word-funs-has-loop (cdr names) funs)))))
+
+;; Fast O(1)-exit predicate: true iff `mod` mentions `u64`/`s64` types or S2.2b word operations.
+(def xa-word-mod-active-p (mod)
+  (let* ((tt (xa-cmod-typtbl mod)) (ft (if (pairp tt) (car tt) nil))
+         (st (if (and (pairp tt) (pairp (cdr tt))) (car (cdr tt)) nil)) (funs (xa-cmod-xcmfuns mod)))
+    (or (and (not (null st)) (xa-sb-has-p " ?has_word" st))
+        (and (not (null ft)) (xa-word-ft-has-loop (map-keys ft) ft))
+        (and (not (null st)) (xa-word-st-has-loop (map-keys st) st))
+        (xa-word-funs-has-loop (xa-cmod-xcmfunord mod) funs)
+        (xa-word-expr-has-list (xa-cmod-xcmtops mod) nil funs))))
+
+;; True when `cmod` was marked as using S2.2b compile-time word types.
+(def xa-word-cmod-has-word-p (cmod)
+  (let* ((tt (xa-cmod-typtbl cmod)) (st (if (and (pairp tt) (pairp (cdr tt))) (car (cdr tt)) nil)))
+    (and (not (null st)) (xa-sb-has-p " ?has_word" st))))
+
+;; Reject any struct, ADT, newtype, trait, or compound function signature type mentioning `u64`/`s64`.
+(def- xa-word-chk-sig-list (xs fnm what raw-p)
+  (if (null xs) t
+    (let ((x (car xs)))
+      (if (if raw-p (or (null x) (not (xa-word-raw-has-p x)) (not (null (xa-word-raw-bare x))))
+                    (or (null x) (xa-word-ty-p x) (not (xa-word-norm-has-p x))))
+        (xa-word-chk-sig-list (cdr xs) fnm what raw-p)
+        (error (cat "Type error in " (cat fnm (cat ": word type u64/s64 cannot appear inside compound " (cat what " type")))))))))
+
+(def- xa-word-chk-decls-st (ks st)
+  (if (null ks) t
+    (let* ((k (car ks)) (v (xa-sb-get-val k st)))
+      (cond
+        ((or (string-eq-at k 0 "struct:") (string-eq-at k 0 "data:") (string-eq-at k 0 " ?nt:")
+             (string-eq-at k 0 " ?tr:") (string-eq-at k 0 " ?trait:") (string-eq-at k 0 " ?typmeta:"))
+         (if (xa-word-raw-has-p v)
+           (error (cat "Type error: word type u64/s64 is forbidden in struct, ADT, newtype, or trait declaration (" (cat k ")")))
+           (xa-word-chk-decls-st (cdr ks) st)))
+        ((and (string-eq-at k 0 " ?ffi_raw:") (pairp v))
+         (let ((fnm (sub k 10 (len k))))
+           (xa-word-chk-sig-list (car v) fnm "parameter" t)
+           (xa-word-chk-sig-list (list (cdr v)) fnm "return" t)
+           (xa-word-chk-decls-st (cdr ks) st)))
+        (t (xa-word-chk-decls-st (cdr ks) st))))))
+
+(def- xa-word-chk-ft-sigs (ks ft)
+  (if (null ks) t
+    (let* ((fnm (car ks)) (ent (xa-sb-get-val fnm ft)))
+      (if (pairp ent)
+        (progn (xa-word-chk-sig-list (car ent) fnm "parameter" nil)
+               (xa-word-chk-sig-list (list (cdr ent)) fnm "return" nil)
+               (xa-word-chk-ft-sigs (cdr ks) ft))
+        (xa-word-chk-ft-sigs (cdr ks) ft)))))
+
+;; Build `wfn-map`: `fn-name -> (list ptypes rtype word-sig-p)` across local functions and sibling `?extft`.
+(def- xa-word-mk-anys ((n i64) acc) (if (fx<= n 0) acc (xa-word-mk-anys (fx- n 1) (cons 0 acc))))
+
+(def- xa-word-build-wfn (names funs ft acc)
+  (if (null names) acc
+    (let* ((nm (car names)) (frec (xa-sb-get-val nm funs)) (ent (if (null ft) nil (xa-sb-get-val nm ft)))
+           (pts (if (pairp ent) (car ent) (xa-word-mk-anys (if (pairp frec) (xa-list-len (nth 2 frec)) 0) nil)))
+           (rt (if (pairp ent) (cdr ent) 0)))
+      (xa-word-build-wfn (cdr names) funs ft (xa-sb-put nm (list pts rt (or (xa-word-list-has-p pts) (xa-word-ty-p rt))) acc)))))
+
+(def- xa-word-merge-extft (es acc)
+  (if (null es) acc
+    (let* ((e (car es)) (nm (car e)) (ent (cdr e)))
+      (if (or (xa-sb-has-p nm acc) (not (pairp ent))) (xa-word-merge-extft (cdr es) acc)
+        (xa-word-merge-extft (cdr es) (xa-sb-put nm (list (car ent) (cdr ent) (or (xa-word-list-has-p (car ent)) (xa-word-ty-p (cdr ent)))) acc))))))
+
+;; Reject any `ffi-callback` targeting a word-signature function.
+(def- xa-word-chk-cbs (cbs wfn)
+  (if (null cbs) t
+    (let* ((afn (string-downcase (str (nth 1 (car cbs))))) (ent (xa-sb-get-val afn wfn)))
+      (if (and (pairp ent) (nth 2 ent))
+        (error (cat "Type error: word-typed function " (cat afn " cannot be used as an ffi-callback")))
+        (xa-word-chk-cbs (cdr cbs) wfn)))))
+
+;; Normalize/format word-checker types and enforce strict non-gradual compatibility.
+(def- xa-word-norm-ty (t0)
+  (cond ((or (null t0) (equal t0 0)) "any") ((equal t0 1) "i64") ((equal t0 "i64b") "int") ((stringp t0) t0) (t "other")))
+(def- xa-word-fmt-ty (ty) (cond ((null ty) "any") ((stringp ty) ty) ((equal ty 1) "i64") ((equal ty 0) "any") (t (str ty))))
+;; Parse a `0x...` or `-0x...` hex literal symbol (optional `_` separators) into `(t . int)` or nil.
+(def- xa-word-hex-loop (s (i i64) (n i64) acc (got i64))
+  (if (fx>= i n) (if (fx> got 0) (cons t acc) nil)
+    (let ((c (byte s i)))
+      (cond ((fx= c 95) (xa-word-hex-loop s (fx+ i 1) n acc got))
+            ((and (fx>= c 48) (fx<= c 57)) (xa-word-hex-loop s (fx+ i 1) n (+ (* acc 16) (fx- c 48)) (fx+ got 1)))
+            ((and (fx>= c 97) (fx<= c 102)) (xa-word-hex-loop s (fx+ i 1) n (+ (* acc 16) (fx- c 87)) (fx+ got 1)))
+            ((and (fx>= c 65) (fx<= c 70)) (xa-word-hex-loop s (fx+ i 1) n (+ (* acc 16) (fx- c 55)) (fx+ got 1)))
+            (t nil)))))
+
+(def xa-word-lit-val (e env)
+  (cond
+    ((and (numberp e) (null (f64p e))) (cons t e))
+    ((symbolp e)
+     (let* ((s (str e)) (n (len s)))
+       (cond
+         ((xa-sb-has-p (string-downcase s) env) nil)
+         ((and (fx>= n 3) (fx= (byte s 0) 48) (or (fx= (byte s 1) 120) (fx= (byte s 1) 88)))
+          (xa-word-hex-loop s 2 n 0 0))
+         ((and (fx>= n 4) (fx= (byte s 0) 45) (fx= (byte s 1) 48) (or (fx= (byte s 2) 120) (fx= (byte s 2) 88)))
+          (let ((r (xa-word-hex-loop s 3 n 0 0))) (if (pairp r) (cons t (- 0 (cdr r))) nil)))
+         (t nil))))
+    (t nil)))
+
+(def- xa-word-int-lit-p (e) (and (numberp e) (null (f64p e))))
+
+(def- xa-word-chk-compat (got exp-ty fnm what)
+  (cond
+    ((xa-word-ty-p exp-ty)
+     (if (equal got exp-ty) got
+       (error (cat "Type error in " (cat fnm (cat ": expected " (cat exp-ty (cat ", got " (cat (xa-word-fmt-ty got) (cat " (" (cat what "); word types are strict")))))))))))
+    ((xa-word-ty-p got)
+     (cond ((null exp-ty) got)
+           ((eq exp-ty 'cond) (error (cat "Type error in " (cat fnm (cat ": word type " (cat got " cannot be used as a condition; use u64= or s64="))))))
+           ((eq exp-ty 'any) (error (cat "Type error in " (cat fnm (cat ": word type " (cat got (cat " is non-gradual and incompatible with any (" (cat what ")"))))))))
+           (t (error (cat "Type error in " (cat fnm (cat ": word type " (cat got (cat " is not allowed in " what)))))))))
+    (t got)))
+
+;; Check an integer literal `n` against expected word type `exp-ty` (`"u64"` or `"s64"`), returning `(cons ty expr)`.
+(def- xa-word-chk-lit (n exp-ty fnm)
+  (cond
+    ((equal exp-ty "u64")
+     (if (and (>= n 0) (< n 18446744073709551616)) (cons "u64" (list '__xa_b_to-u64 n))
+       (error (cat "Type error in " (cat fnm (cat ": integer literal " (cat (str n) " is outside u64 range [0, 2^64)")))))))
+    ((equal exp-ty "s64")
+     (cond ((and (>= n -9223372036854775808) (< n 9223372036854775808)) (cons "s64" (list '__xa_b_to-s64 n)))
+           ((and (>= n 9223372036854775808) (< n 18446744073709551616))
+            (error (cat "Type error in " (cat fnm (cat ": literal " (cat (str n) " is >= 2^63 and outside s64 range; use (to-s64 ...)"))))))
+           (t (error (cat "Type error in " (cat fnm (cat ": integer literal " (cat (str n) " is outside s64 range [-2^63, 2^63)"))))))))
+    (t (cons (if (xa-fixnum-fits n) "i64" "int") n))))
+
+;; Replace every `"u64"`/`"s64"` entry in `env` with `'captured-word` when entering a `lambda`, and bind params.
+(def- xa-word-env-ban-capture (ks env acc)
+  (if (null ks) acc
+    (let* ((k (car ks)) (v (xa-sb-get-val k env)))
+      (xa-word-env-ban-capture (cdr ks) env (xa-sb-put k (if (xa-word-ty-p v) 'captured-word v) acc)))))
+
+(def- xa-word-bind-params (ps pts env)
+  (if (null ps) env
+    (let ((p (car ps)) (pt (if (pairp pts) (xa-word-norm-ty (car pts)) "any")))
+      (xa-word-bind-params (cdr ps) (if (pairp pts) (cdr pts) nil)
+        (if (symbolp p) (xa-sb-put (string-downcase (str p)) pt env) env)))))
+
+;; Check a shift-count operand `e` for `wty` (`"u64"` or `"s64"`): accepts `i64` or `wty`, defaults literals to `i64`.
+(def- xa-word-chk-shift-cnt (e wty env ctx)
+  (let ((fnm (vec-ref ctx 0)) (lv (xa-word-lit-val e env)))
+    (if (pairp lv)
+      (if (xa-fixnum-fits (cdr lv)) (cons "i64" (cdr lv))
+        (error (cat "Type error in " (cat fnm (cat ": shift count literal " (cat (str (cdr lv)) (cat " exceeds 61-bit i64; wrap as " wty)))))))
+      (let* ((r (xa-word-chk-expr e env nil ctx)) (t1 (car r)))
+        (if (or (equal t1 "i64") (equal t1 wty)) r
+          (error (cat "Type error in " (cat fnm (cat ": shift count for " (cat wty (cat " expects i64 or " (cat wty (cat ", got " (xa-word-fmt-ty t1))))))))))))))
+
+;; Check a `let`/`let*` binding initializer (handling `(__xa_uniq uflag inner (quote rawt))`), bindings, and sequences.
+(def- xa-word-chk-let-init (init env ctx)
+  (let ((fnm (vec-ref ctx 0)))
+    (if (and (pairp init) (eq (car init) '__xa_uniq) (pairp (cdr init)) (pairp (cdr (cdr init))) (pairp (cdr (cdr (cdr init)))))
+      (let* ((uflag (nth 1 init)) (inner (nth 2 init)) (qraw (nth 3 init))
+             (rawt (if (and (pairp qraw) (eq (car qraw) 'quote)) (nth 1 qraw) qraw))
+             (bare (xa-word-raw-bare rawt))
+             (_chk (if (and (null bare) (xa-word-raw-has-p rawt))
+                     (error (cat "Type error in " (cat fnm (cat ": word type forbidden in compound let annotation " (format-sexp rawt))))) t))
+             (is-any (and (symbolp rawt) (xa-str-in (string-downcase (str rawt)) "any" "t")))
+             (ir (xa-word-chk-expr inner env (cond ((not (null bare)) bare) (is-any 'any) (t 'nonword)) ctx))
+             (bty (cond ((not (null bare)) bare) (is-any "any")
+                        ((symbolp rawt) (xa-word-norm-ty (xa-norm-sym-type (string-downcase (str rawt))))) (t (car ir)))))
+        (cons bty (cons '__xa_uniq (cons uflag (cons (cdr ir) (cdr (cdr (cdr init))))))))
+      (xa-word-chk-expr init env nil ctx))))
+
+(def- xa-word-chk-let-binds (bnds outer-env cur-env par-p ctx acc)
+  (if (null bnds) (cons cur-env (reverse acc))
+    (let* ((b (car bnds)) (v (car b)) (ir (xa-word-chk-let-init (nth 1 b) (if par-p outer-env cur-env) ctx))
+           (env1 (if (symbolp v) (xa-sb-put (string-downcase (str v)) (car ir) cur-env) cur-env)))
+      (xa-word-chk-let-binds (cdr bnds) outer-env env1 par-p ctx (cons (list v (cdr ir)) acc)))))
+
+(def- xa-word-chk-seq (es env exp-ty ctx acc)
+  (cond ((null es) (cons "nil" (reverse acc)))
+        ((null (cdr es)) (let ((r (xa-word-chk-expr (car es) env exp-ty ctx))) (cons (car r) (reverse (cons (cdr r) acc)))))
+        (t (let ((r (xa-word-chk-expr (car es) env nil ctx))) (xa-word-chk-seq (cdr es) env exp-ty ctx (cons (cdr r) acc))))))
+
+;; Check two-armed `(if c t-arm e-arm)` with bidirectional and peer-literal word inference.
+(def- xa-word-chk-if2 (c t-arm e-arm env exp-ty ctx)
+  (let* ((fnm (vec-ref ctx 0)) (cr (xa-word-chk-expr c env 'cond ctx)))
+    (if (xa-word-ty-p exp-ty)
+      (cons exp-ty (list 'if (cdr cr) (cdr (xa-word-chk-expr t-arm env exp-ty ctx)) (cdr (xa-word-chk-expr e-arm env exp-ty ctx))))
+      (let* ((ae (if (null exp-ty) nil exp-ty)) (tr0 (xa-word-chk-expr t-arm env ae ctx))
+             (er0 (xa-word-chk-expr e-arm env ae ctx)) (tt (car tr0)) (et (car er0)))
+        (cond
+          ((and (xa-word-ty-p tt) (xa-word-ty-p et))
+           (if (equal tt et) (cons (xa-word-chk-compat tt exp-ty fnm "if") (list 'if (cdr cr) (cdr tr0) (cdr er0)))
+             (error (cat "Type error in " (cat fnm (cat ": if branches mix " (cat tt (cat " and " et))))))))
+          ((and (xa-word-ty-p tt) (pairp (xa-word-lit-val e-arm env)))
+           (cons (xa-word-chk-compat tt exp-ty fnm "if") (list 'if (cdr cr) (cdr tr0) (cdr (xa-word-chk-lit (cdr (xa-word-lit-val e-arm env)) tt fnm)))))
+          ((and (xa-word-ty-p et) (pairp (xa-word-lit-val t-arm env)))
+           (cons (xa-word-chk-compat et exp-ty fnm "if") (list 'if (cdr cr) (cdr (xa-word-chk-lit (cdr (xa-word-lit-val t-arm env)) et fnm)) (cdr er0))))
+          ((or (xa-word-ty-p tt) (xa-word-ty-p et))
+           (error (cat "Type error in " (cat fnm ": if branches cannot mix word and non-word types"))))
+          (t (cons (if (equal tt et) tt "any") (list 'if (cdr cr) (cdr tr0) (cdr er0)))))))))
+
+;; Check `cond` (`is-case = nil`) or `case` (`is-case = t`): word results require a final `t`/`else` clause.
+(def- xa-word-cond-exh-p (cls)
+  (cond ((null cls) nil)
+        ((null (cdr cls)) (let ((c (car (car cls)))) (or (eq c t) (and (symbolp c) (equal (string-downcase (str c)) "else")))))
+        (t (xa-word-cond-exh-p (cdr cls)))))
+
+(def- xa-word-chk-cls (cls env arm-exp is-case ctx seen-w acc)
+  (if (null cls) (cons seen-w (reverse acc))
+    (let* ((cl (car cls)) (test (car cl)) (is-def (or is-case (eq test t) (and (symbolp test) (equal (string-downcase (str test)) "else"))))
+           (cr (if is-def (cons "bool" test) (xa-word-chk-expr test env 'cond ctx)))
+           (br (xa-word-chk-seq (cdr cl) env arm-exp ctx nil)) (bt (car br))
+           (nw (if (xa-word-ty-p bt)
+                 (if (and (not (null seen-w)) (not (equal seen-w bt)))
+                   (error (cat "Type error in " (cat (vec-ref ctx 0) ": branches mix u64 and s64"))) bt)
+                 seen-w)))
+      (xa-word-chk-cls (cdr cls) env arm-exp is-case ctx nw (cons (cons (cdr cr) (cdr br)) acc)))))
+
+(def- xa-word-chk-cond-case (hd cls env exp-ty is-case ctx)
+  (let* ((fnm (vec-ref ctx 0)) (exh (xa-word-cond-exh-p cls)))
+    (cond
+      ((and (xa-word-ty-p exp-ty) (not exh))
+       (error (cat "Type error in " (cat fnm (cat ": " (cat (str hd) " without final t/else clause cannot produce word type"))))))
+      ((xa-word-ty-p exp-ty) (cons exp-ty (cdr (xa-word-chk-cls cls env exp-ty is-case ctx nil nil))))
+      ((not exh) (cons "any" (cdr (xa-word-chk-cls cls env 'nonword is-case ctx nil nil))))
+      (t (let ((r0 (xa-word-chk-cls cls env (if (null exp-ty) nil exp-ty) is-case ctx nil nil)))
+           (if (null (car r0)) (cons "any" (cdr r0))
+             (cons (xa-word-chk-compat (car r0) exp-ty fnm (str hd))
+                   (cdr (xa-word-chk-cls cls env (car r0) is-case ctx nil nil)))))))))
+
+;; Check a non-word argument list, generic op error hints, and user direct-call arguments.
+(def- xa-word-chk-nonword-list (es env ctx what acc)
+  (if (null es) (reverse acc)
+    (let* ((r (xa-word-chk-expr (car es) env 'nonword ctx)) (_c (xa-word-chk-compat (car r) 'nonword (vec-ref ctx 0) what)))
+      (xa-word-chk-nonword-list (cdr es) env ctx what (cons (cdr r) acc)))))
+
+(def- xa-word-generic-hint (hn)
+  (cond ((xa-str-in hn "=" "equal" "eq") "generic equality (use u64= or s64=)")
+        ((xa-str-in hn "<" "<=" ">" ">=") "generic comparison (use u64</s64<, u64<=/s64<=, u64>/s64>, u64>=/s64>=)")
+        ((xa-str-in hn "+" "-" "*" "/" "mod") "generic arithmetic (use u64+/s64+, u64-/s64-, u64*/s64*)")
+        ((xa-str-in hn "list" "vec" "cons" "map" "pvec" "make-map") "container (words forbidden in containers)")
+        (t (cat "call to " hn))))
+
+(def- xa-word-chk-fn-args (args ptypes env ctx fnm callee acc)
+  (if (null args) (reverse acc)
+    (let* ((pt (xa-word-norm-ty (if (pairp ptypes) (car ptypes) 0)))
+           (aexp (cond ((xa-word-ty-p pt) pt) ((equal pt "any") 'any) (t 'nonword)))
+           (ar (xa-word-chk-expr (car args) env aexp ctx))
+           (_c (xa-word-chk-compat (car ar) aexp fnm (cat "argument to " callee))))
+      (xa-word-chk-fn-args (cdr args) (if (pairp ptypes) (cdr ptypes) nil) env ctx fnm callee (cons (cdr ar) acc)))))
+
+;; Check a word builtin call (`wk = xa-word-op-kind hn`) with bidirectional and peer-literal inference.
+(def- xa-word-chk-wop (hd hn wk args env exp-ty ctx)
+  (let ((fnm (vec-ref ctx 0)) (argc (xa-list-len args)))
+    (cond
+      ((eq wk 'u64-coerce)
+       (if (not (fx= argc 1)) (error (cat "Arity error in " (cat fnm (cat ": " (cat hn " expects 1 argument")))))
+         (cons (xa-word-chk-compat "int" exp-ty fnm (cat hn " (use to-u64/to-s64/word->i64-checked/word->int)"))
+               (list hd (cdr (xa-word-chk-expr (car args) env 'nonword ctx))))))
+      ((or (eq wk 'to-u64) (eq wk 'to-s64))
+       (if (not (fx= argc 1)) (error (cat "Arity error in " (cat fnm (cat ": " (cat hn " expects 1 argument")))))
+         (let* ((rty (if (eq wk 'to-u64) "u64" "s64")) (_oc (xa-word-chk-compat rty exp-ty fnm hn))
+                (op (if (eq wk 'to-u64) '__xa_b_to-u64 '__xa_b_to-s64)) (a0 (car args)) (lv (xa-word-lit-val a0 env)))
+           (if (pairp lv) (cons rty (list op (cdr lv)))
+             (let* ((ar (xa-word-chk-expr a0 env nil ctx)) (ta (car ar)))
+               (if (xa-str-in ta "i64" "int" "u64" "s64") (cons rty (list op (cdr ar)))
+                 (error (cat "Type error in " (cat fnm (cat ": " (cat hn (cat " expects i64/int/u64/s64, got " (xa-word-fmt-ty ta)))))))))))))
+      ((or (eq wk 'w-i64) (eq wk 'w-int))
+       (if (not (fx= argc 1)) (error (cat "Arity error in " (cat fnm (cat ": " (cat hn " expects 1 argument")))))
+         (let* ((rty (if (eq wk 'w-i64) "i64" "int")) (_oc (xa-word-chk-compat rty exp-ty fnm hn))
+                (ar (xa-word-chk-expr (car args) env nil ctx)) (ta (car ar)))
+           (if (not (xa-word-ty-p ta))
+             (error (cat "Type error in " (cat fnm (cat ": " (cat hn (cat " expects u64 or s64, got " (xa-word-fmt-ty ta)))))))
+             (cons rty (list (cond ((and (eq wk 'w-i64) (equal ta "u64")) '__xa_u64_to_i64_chk) ((eq wk 'w-i64) '__xa_s64_to_i64_chk)
+                                   ((equal ta "u64") '__xa_word_to_int_u) (t '__xa_word_to_int_s)) (cdr ar)))))))
+      ((eq wk 's64-un)
+       (if (not (fx= argc 1)) (error (cat "Arity error in " (cat fnm (cat ": " (cat hn " expects 1 argument")))))
+         (progn (xa-word-chk-compat "s64" exp-ty fnm hn) (cons "s64" (list hd (cdr (xa-word-chk-expr (car args) env "s64" ctx)))))))
+      ((or (eq wk 's64-bin) (eq wk 's64-cmp))
+       (if (not (fx= argc 2)) (error (cat "Arity error in " (cat fnm (cat ": " (cat hn " expects 2 arguments")))))
+         (let ((rty (if (eq wk 's64-cmp) "bool" "s64")))
+           (xa-word-chk-compat rty exp-ty fnm hn)
+           (cons rty (list hd (cdr (xa-word-chk-expr (nth 0 args) env "s64" ctx)) (cdr (xa-word-chk-expr (nth 1 args) env "s64" ctx)))))))
+      ((eq wk 's64-sh)
+       (if (not (fx= argc 2)) (error (cat "Arity error in " (cat fnm (cat ": " (cat hn " expects 2 arguments")))))
+         (progn (xa-word-chk-compat "s64" exp-ty fnm hn)
+                (cons "s64" (list hd (cdr (xa-word-chk-expr (nth 0 args) env "s64" ctx)) (cdr (xa-word-chk-shift-cnt (nth 1 args) "s64" env ctx)))))))
+      (t (xa-word-chk-u64op hd hn wk args env exp-ty ctx)))))
+
+;; Check existing 25 `u64-*` ops in either word mode (`u64`) or backward-compatible `int` mode.
+(def- xa-word-chk-u64op (hd hn wk args env exp-ty ctx)
+  (let ((fnm (vec-ref ctx 0))
+        (argc (xa-list-len args)))
+    (cond
+      ((eq wk 'u64-un)
+       (cond
+         ((not (fx= argc 1))
+          (error (cat "Arity error in " (cat fnm (cat ": " (cat hn " expects 1 argument"))))))
+         ((equal exp-ty "u64")
+          (cons "u64" (list hd (cdr (xa-word-chk-expr (car args) env "u64" ctx)))))
+         (t
+          (let ((a0 (xa-word-chk-expr (car args) env nil ctx)))
+            (cond ((equal (car a0) "s64") (error (cat "Type error in " (cat fnm (cat ": cannot pass s64 to " hn)))))
+                  ((equal (car a0) "u64") (cons (xa-word-chk-compat "u64" exp-ty fnm hn) (list hd (cdr a0))))
+                  (t (cons (xa-word-chk-compat "int" exp-ty fnm hn) (list hd (cdr a0)))))))))
+      ((eq wk 'u64-sh)
+       (cond
+         ((not (fx= argc 2))
+          (error (cat "Arity error in " (cat fnm (cat ": " (cat hn " expects 2 arguments"))))))
+         ((equal exp-ty "u64")
+          (cons "u64" (list hd (cdr (xa-word-chk-expr (nth 0 args) env "u64" ctx)) (cdr (xa-word-chk-shift-cnt (nth 1 args) "u64" env ctx)))))
+         (t
+          (let* ((a0 (xa-word-chk-expr (nth 0 args) env nil ctx)) (a1 (xa-word-chk-expr (nth 1 args) env nil ctx)))
+            (cond ((or (equal (car a0) "s64") (equal (car a1) "s64")) (error (cat "Type error in " (cat fnm (cat ": s64 rejected by " hn)))))
+                  ((or (equal (car a0) "u64") (equal (car a1) "u64"))
+                   (cons (xa-word-chk-compat "u64" exp-ty fnm hn)
+                         (list hd (cdr (xa-word-chk-expr (nth 0 args) env "u64" ctx)) (cdr (xa-word-chk-shift-cnt (nth 1 args) "u64" env ctx)))))
+                  (t (cons (xa-word-chk-compat "int" exp-ty fnm hn) (list hd (cdr a0) (cdr a1)))))))))
+      (t
+       (if (not (fx= argc 2)) (error (cat "Arity error in " (cat fnm (cat ": " (cat hn " expects 2 arguments")))))
+         (let ((is-cmp (eq wk 'u64-cmp)) (is-cy (or (equal hn "u64-add-carry") (equal hn "u64-sub-borrow"))))
+           (if (and (not is-cmp) (equal exp-ty "u64"))
+             (cons "u64" (list hd (cdr (xa-word-chk-expr (nth 0 args) env "u64" ctx)) (cdr (xa-word-chk-expr (nth 1 args) env "u64" ctx))))
+             (let* ((a0 (xa-word-chk-expr (nth 0 args) env nil ctx)) (a1 (xa-word-chk-expr (nth 1 args) env nil ctx)))
+               (cond ((or (equal (car a0) "s64") (equal (car a1) "s64")) (error (cat "Type error in " (cat fnm (cat ": cannot mix s64 in " hn)))))
+                     ((or (equal (car a0) "u64") (equal (car a1) "u64"))
+                      (cons (xa-word-chk-compat (if is-cmp "bool" "u64") exp-ty fnm hn)
+                            (list hd (cdr (xa-word-chk-expr (nth 0 args) env "u64" ctx)) (cdr (xa-word-chk-expr (nth 1 args) env "u64" ctx)))))
+                     (t (cons (xa-word-chk-compat (cond (is-cmp "bool") (is-cy "i64") (t "int")) exp-ty fnm hn) (list hd (cdr a0) (cdr a1)))))))))))))
+
+;; Check a `lambda`: forbids `u64`/`s64` in its signature and forbids capturing outer word locals.
+(def- xa-word-list-take (xs (n i64) acc)
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (xa-word-list-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+(def- xa-word-chk-lambda (args env exp-ty ctx)
+  (let* ((fnm (vec-ref ctx 0)) (_oc (xa-word-chk-compat "fn" exp-ty fnm "lambda"))
+         (lh (xa-parse-lambda-hdr args)) (rawps (nth 0 lh)) (pnames (nth 1 lh)) (hasret (nth 2 lh)) (rawret (nth 3 lh)) (lbody (nth 4 lh))
+         (_chk (if (or (xa-word-raw-has-p rawps) (and hasret (xa-word-raw-has-p rawret)))
+                 (error (cat "Type error in " (cat fnm ": lambda signature cannot contain word type u64/s64"))) t))
+         (cenv (xa-word-bind-params pnames nil (xa-word-env-ban-capture (map-keys env) env (map))))
+         (br (xa-word-chk-seq lbody cenv 'nonword ctx nil)))
+    (cons "fn" (cons 'lambda (xa-append-fast (xa-word-list-take args (fx- (xa-list-len args) (xa-list-len lbody)) nil) (cdr br))))))
+
+;; Main bidirectional strict word expression checker and rewriter; returns `(cons inferred-ty rewritten-expr)`.
+(def- xa-word-chk-expr (expr env exp-ty ctx)
+  (let ((fnm (vec-ref ctx 0)) (funs (vec-ref ctx 1)) (wfn (vec-ref ctx 2)) (lv (xa-word-lit-val expr env)))
+    (cond
+      ((pairp lv) (xa-word-chk-lit (cdr lv) exp-ty fnm))
+      ((symbolp expr)
+       (let ((s (string-downcase (str expr))))
+         (cond
+           ((or (null expr) (eq expr t)) (cons (xa-word-chk-compat "bool" exp-ty fnm (str expr)) expr))
+           ((xa-sb-has-p s env)
+            (let ((vt (xa-sb-get-val s env)))
+              (if (eq vt 'captured-word) (error (cat "Type error in " (cat fnm (cat ": closure cannot capture word variable " s))))
+                (cons (xa-word-chk-compat vt exp-ty fnm s) expr))))
+           ((let ((we (xa-sb-get-val s wfn))) (and (pairp we) (nth 2 we)))
+            (error (cat "Type error in " (cat fnm (cat ": word-typed function " (cat s " cannot be used as a first-class value (direct calls only)"))))))
+           ((and (xa-word-new-op-p (xa-bi-name s)) (not (xa-sb-has-p s funs)))
+            (error (cat "Type error in " (cat fnm (cat ": word operation " (cat s " cannot be used as a first-class value (direct calls only)"))))))
+           (t (cons (xa-word-chk-compat "any" exp-ty fnm s) expr)))))
+      ((not (pairp expr))
+       (cons (xa-word-chk-compat (cond ((stringp expr) "str") ((f64p expr) "f64") (t "other")) exp-ty fnm "literal") expr))
+      ((not (symbolp (car expr)))
+       (progn (xa-word-chk-compat "any" exp-ty fnm "indirect call")
+              (cons "any" (xa-word-chk-nonword-list expr env ctx "indirect call" nil))))
+      (t (xa-word-chk-form (car expr) (cdr expr) env exp-ty ctx)))))
+
+;; Check a symbol-headed compound expression `(hd . args)`.
+(def- xa-word-chk-form (hd args env exp-ty ctx)
+  (let* ((fnm (vec-ref ctx 0)) (funs (vec-ref ctx 1)) (wfn (vec-ref ctx 2))
+         (rhn (str hd)) (low (string-downcase rhn)) (hn (xa-bi-name low)))
+    (cond
+      ((or (equal low "quote") (equal low "__xa_vec_lit")) (cons (xa-word-chk-compat "other" exp-ty fnm low) (cons hd args)))
+      ((equal rhn "__xa_uniq")
+       (let ((r (xa-word-chk-let-init (cons hd args) env ctx))) (cons (xa-word-chk-compat (car r) exp-ty fnm "annotation") (cdr r))))
+      ((or (equal low "let") (equal low "let*"))
+       (let* ((br (xa-word-chk-let-binds (car args) env env (equal low "let") ctx nil))
+              (sr (xa-word-chk-seq (cdr args) (car br) exp-ty ctx nil)))
+         (cons (car sr) (cons hd (cons (cdr br) (cdr sr))))))
+      ((equal low "progn") (let ((sr (xa-word-chk-seq args env exp-ty ctx nil))) (cons (car sr) (cons hd (cdr sr)))))
+      ((equal low "if")
+       (if (fx= (xa-list-len args) 3) (xa-word-chk-if2 (nth 0 args) (nth 1 args) (nth 2 args) env exp-ty ctx)
+         (progn (xa-word-chk-compat "any" exp-ty fnm "one-armed if")
+                (cons "any" (list hd (cdr (xa-word-chk-expr (nth 0 args) env 'cond ctx)) (cdr (xa-word-chk-expr (nth 1 args) env 'nonword ctx)))))))
+      ((equal low "cond") (let ((r (xa-word-chk-cond-case hd args env exp-ty nil ctx))) (cons (car r) (cons hd (cdr r)))))
+      ((equal low "case")
+       (let* ((sr (xa-word-chk-expr (car args) env 'nonword ctx))
+              (r (xa-word-chk-cond-case hd (cdr args) env exp-ty t ctx)))
+         (cons (car r) (cons hd (cons (cdr sr) (cdr r))))))
+      ((or (equal low "and") (equal low "or"))
+       (progn (xa-word-chk-compat "any" exp-ty fnm low)
+              (cons "any" (cons hd (xa-word-chk-nonword-list args env ctx (cat low " (words forbidden in and/or)") nil)))))
+      ((equal low "lambda") (xa-word-chk-lambda args env exp-ty ctx))
+      ((xa-str-in low "values" "return-val" "catch-return" "throw" "with-arena")
+       (progn (xa-word-chk-compat "any" exp-ty fnm low) (cons "any" (cons hd (xa-word-chk-nonword-list args env ctx low nil)))))
+      ((equal low "mv-let")
+       (let* ((_pchk (if (xa-word-raw-has-p (car args)) (error (cat "Type error in " (cat fnm ": mv-let cannot bind word type u64/s64"))) t))
+              (rr (xa-word-chk-expr (nth 1 args) env 'nonword ctx))
+              (sr (xa-word-chk-seq (cdr (cdr args)) (xa-word-bind-params (xa-pure-param-names (car args) nil) nil env) exp-ty ctx nil)))
+         (cons (car sr) (cons hd (cons (car args) (cons (cdr rr) (cdr sr)))))))
+      ((equal rhn "__xa_setq")
+       (let* ((v (nth 0 args)) (vn (if (symbolp v) (string-downcase (str v)) ""))
+              (vt (if (xa-sb-has-p vn env) (xa-sb-get-val vn env) "any"))
+              (rr (xa-word-chk-expr (nth 1 args) env (if (xa-word-ty-p vt) vt 'nonword) ctx)))
+         (cons (xa-word-chk-compat (car rr) exp-ty fnm "setq") (list hd v (cdr rr)))))
+      (t (xa-word-chk-call hd rhn low hn args env exp-ty ctx funs wfn fnm)))))
+
+;; Check a call `(hd . args)` to a word op, user function, `apply`/`funcall`/`ffi-callback`, or other builtin.
+(def- xa-word-chk-call (hd rhn low hn args env exp-ty ctx funs wfn fnm)
+  (let* ((is-bi-pfx (string-eq-at rhn 0 "__xa_b_"))
+         (shadowed (and (not is-bi-pfx) (or (xa-sb-has-p low env) (xa-sb-has-p low funs))))
+         (wk (if shadowed nil (xa-word-op-kind hn))))
+    (cond
+      ((or (equal rhn "__xa_u64_to_i64_chk") (equal rhn "__xa_s64_to_i64_chk"))
+       (progn (xa-word-chk-compat "i64" exp-ty fnm rhn)
+              (cons "i64" (list hd (cdr (xa-word-chk-expr (car args) env (if (equal rhn "__xa_u64_to_i64_chk") "u64" "s64") ctx))))))
+      ((or (equal rhn "__xa_word_to_int_u") (equal rhn "__xa_word_to_int_s"))
+       (progn (xa-word-chk-compat "int" exp-ty fnm rhn)
+              (cons "int" (list hd (cdr (xa-word-chk-expr (car args) env (if (equal rhn "__xa_word_to_int_u") "u64" "s64") ctx))))))
+      ((not (null wk)) (xa-word-chk-wop hd hn wk args env exp-ty ctx))
+      ((and (not shadowed) (xa-str-in hn "apply" "funcall" "ffi-callback"))
+       (progn (xa-word-chk-compat "any" exp-ty fnm hn)
+              (cons "any" (cons hd (xa-word-chk-nonword-list args env ctx (cat hn " (direct calls only for word functions)") nil)))))
+      ((and (not is-bi-pfx) (not (xa-sb-has-p low env)) (xa-sb-has-p low wfn))
+       (let* ((ent (xa-sb-get-val low wfn)) (rt (xa-word-norm-ty (nth 1 ent)))
+              (as1 (xa-word-chk-fn-args args (nth 0 ent) env ctx fnm low nil)))
+         (cons (xa-word-chk-compat rt exp-ty fnm (cat "result of " low)) (cons hd as1))))
+      ((and (not is-bi-pfx) (xa-sb-has-p low env))
+       (progn (xa-word-chk-compat "any" exp-ty fnm (cat "indirect call " low))
+              (cons "any" (cons hd (xa-word-chk-nonword-list args env ctx (cat "indirect call " low) nil)))))
+      (t
+       (let* ((hint (xa-word-generic-hint hn)) (_oc (xa-word-chk-compat "any" exp-ty fnm hint))
+              (es (xa-word-chk-nonword-list args env ctx hint nil))
+              (bt (xa-word-norm-ty (xa-typ-builtin-ret hn (xa-list-len args)))))
+         (cons (if (and (equal bt "any") (xa-str-in hn "+" "-" "*" "/" "mod")) "i64" bt) (cons hd es)))))))
+
+;; Dereference gtyp argument types (tail-recursive) and check all functions/top-levels of a word module.
+(def- xa-word-deref-tys-loop (ts subst acc)
+  (if (null ts) (reverse acc) (xa-word-deref-tys-loop (cdr ts) subst (cons (xa-gtyp-deref (car ts) subst) acc))))
+
+(def xa-word-deref-tys (ts subst) (xa-word-deref-tys-loop ts subst nil))
+
+(def- xa-word-chk-funs (names funs wfn ft st0)
+  (if (null names) funs
+    (let* ((nm (car names)) (frec (xa-sb-get-val nm funs)))
+      (if (null frec) (xa-word-chk-funs (cdr names) funs wfn ft st0)
+        (let* ((ent (xa-sb-get-val nm wfn)) (rt (xa-word-norm-ty (nth 1 ent)))
+               (env (xa-word-bind-params (nth 2 frec) (nth 0 ent) (map)))
+               (rexp (cond ((xa-word-ty-p rt) rt) ((equal rt "any") 'any) (t 'nonword)))
+               (sr (xa-word-chk-seq (nth 3 frec) env rexp (vec nm funs wfn ft st0) nil))
+               (nrec (cons (nth 0 frec) (cons (nth 1 frec) (cons (nth 2 frec) (cons (cdr sr) (cdr (cdr (cdr (cdr frec))))))))))
+          (xa-word-chk-funs (cdr names) (xa-sb-put nm nrec funs) wfn ft st0))))))
+
+(def- xa-word-chk-tops (tops funs wfn ft st0 acc)
+  (if (null tops) (reverse acc)
+    (xa-word-chk-tops (cdr tops) funs wfn ft st0 (cons (cdr (xa-word-chk-expr (car tops) (map) 'any (vec "<top>" funs wfn ft st0))) acc))))
+
+;; Strict S2.2b word typechecker + firewall + bidirectional literal pass (runs even under `--no-typecheck`; O(1) no-op otherwise).
+(def xa-word-tc-mod (mod)
+  (let* ((tt0 (xa-cmod-typtbl mod)) (stpre (if (and (pairp tt0) (pairp (cdr tt0))) (car (cdr tt0)) nil)))
+    (if (or (and (not (null stpre)) (xa-sb-has-p " ?word_done" stpre)) (not (xa-word-mod-active-p mod))) mod
+    (let* ((tt (xa-cmod-typtbl mod)) (ft (if (pairp tt) (car tt) (map)))
+           (st0 (if (and (pairp tt) (pairp (cdr tt))) (car (cdr tt)) (map)))
+           (_ds (if (not (null st0)) (xa-word-chk-decls-st (map-keys st0) st0) t))
+           (_df (if (not (null ft)) (xa-word-chk-ft-sigs (map-keys ft) ft) t))
+           (names (xa-cmod-xcmfunord mod)) (funs (xa-cmod-xcmfuns mod))
+           (wfn0 (xa-word-build-wfn names funs ft (map)))
+           (ext (if (null st0) nil (xa-sb-get " ?extft" st0)))
+           (wfn (if (pairp ext) (xa-word-merge-extft (cdr ext) wfn0) wfn0))
+           (_cb (xa-word-chk-cbs (xa-ffi-collect-callbacks mod) wfn))
+           (nfuns (xa-word-chk-funs names funs wfn ft st0))
+           (ntops (xa-word-chk-tops (xa-cmod-xcmtops mod) funs wfn ft st0 nil))
+           (st1 (xa-sb-put " ?word_done" t (xa-sb-put " ?has_word" t (if (null st0) (map) st0))))
+           (v (cdr (cdr (cdr mod))))
+           (mod1 (xa-cmod-with-v mod (put (put v 0 nfuns) 4 ntops))))
+      (xa-cmod-set-typtbl mod1 (list ft st1))))))
+
+;; Return static type of a word builtin call for mono/generic typecheckers when `?has_word` is active, else nil.
+(def xa-word-bi-ret-for-args (hn arg-tys)
+  (let ((wk (xa-word-op-kind hn)))
+    (cond
+      ((null wk) (cond ((or (equal hn "__xa_u64_to_i64_chk") (equal hn "__xa_s64_to_i64_chk")) "i64")
+                       ((or (equal hn "__xa_word_to_int_u") (equal hn "__xa_word_to_int_s")) "int") (t nil)))
+      ((eq wk 'to-u64) "u64") ((eq wk 'to-s64) "s64") ((eq wk 'w-i64) "i64") ((eq wk 'w-int) "int")
+      ((or (eq wk 's64-un) (eq wk 's64-bin) (eq wk 's64-sh)) "s64")
+      ((or (eq wk 's64-cmp) (eq wk 'u64-cmp)) "bool")
+      ((and (or (eq wk 'u64-un) (eq wk 'u64-bin) (eq wk 'u64-sh)) (pairp arg-tys) (equal (car arg-tys) "u64")) "u64")
+      (t nil))))
+

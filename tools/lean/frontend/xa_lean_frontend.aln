@@ -1265,7 +1265,7 @@
   (if (not (symbolp sym))
     nil
     (let ((s (xal-unbang-type-str sym)))
-      (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+      (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum") (equal s "u64") (equal s "s64")
           (equal s "num") (equal s "number")
           (equal s "f64") (equal s "float") (equal s "bool")
           (equal s "boolean") (equal s "str") (equal s "string")
@@ -1294,7 +1294,7 @@
   (if (or (null ty) (not (symbolp ty)))
     nil
     (let ((s (xal-unbang-type-str ty)))
-      (or (equal s "int") (equal s "integer")))))
+      (or (equal s "int") (equal s "integer") (equal s "u64") (equal s "s64")))))
 
 ;; Tests whether a type annotation denotes the numeric union `num` (alias `number`), which widens i64, int and f64.
 (def xal-num-type-p (ty)
@@ -2396,7 +2396,7 @@
   (let ((low (string-downcase (str s))))
     (cond
       ((or (equal low "i64") (equal low "fixnum")) 'i64)
-      ((or (equal low "int") (equal low "integer")) 'int)
+      ((or (equal low "int") (equal low "integer") (equal low "u64") (equal low "s64")) 'int)
       ((or (equal low "num") (equal low "number")) 'num)
       ((or (equal low "f64") (equal low "float")) 'f64)
       ((or (equal low "bool") (equal low "boolean")) 'bool)

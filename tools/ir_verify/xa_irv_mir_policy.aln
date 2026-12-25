@@ -622,6 +622,7 @@
      (not (xav-amir-effectful-builtin-suffix-p (sub lbl 5 (len lbl)))))
     ((string-eq-at lbl 0 "rt_ffi_") nil)
     ((string-eq-at lbl 0 "rt_fbip_ffi_") nil)
+    ((or (equal lbl "rt_fs_u64_to_val") (equal lbl "rt_fs_i64_to_val")) nil)
     ((string-eq-at lbl 0 "rt_acr_") nil)
     ((string-eq-at lbl 0 "rt_otel_") nil)
     (t t)))

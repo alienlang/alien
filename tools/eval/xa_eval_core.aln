@@ -433,7 +433,8 @@
                lbi
                (let ((spec (xae-xat-spec-lookup sym genv)))
                  (if (null spec)
-                   (xae-raise (cat "Unbound symbol: " (str sym)))
+                   (let ((hx (xae-parse-hex-sym sym)))
+                     (if (pairp hx) (cdr hx) (xae-raise (cat "Unbound symbol: " (str sym)))))
                    spec))))))))))
 
 ;; Returns t iff sym is one of the hot pure builtins eligible for unshadowed direct dispatch in xae-eval-special-d.

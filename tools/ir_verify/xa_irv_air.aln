@@ -2659,7 +2659,9 @@
                      (allow-priv (values t "OK" nf))
                      (t
                       (bind (ok-a msg-a) (xav-t2-check-air-abi-mod mod-form)
-                        (if (null ok-a) (values nil msg-a nf) (values t "OK" nf)))))))))))))))
+                        (if (null ok-a) (values nil msg-a nf)
+                          (bind (ok-w msg-w) (xav-word-verify-air-mod mod-form fns)
+                            (if (null ok-w) (values nil msg-w nf) (values t "OK" nf)))))))))))))))))
 
 ;; Verify a parsed (air-module ...) S-expression; `allow-empty` accepts a well-formed module with zero functions (a
 ;; macro-only source whose dump has no MIR either, so nothing is left unverified) instead of rejecting it.

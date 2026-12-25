@@ -645,3 +645,258 @@
       (444 (xa-gas-mr "  lock xchg dword ptr " b d (xa-reg32-name r)))
       (445 (xa-gas-mr "  lock cmpxchg byte ptr " b d (xa-reg8-name r)))
       (else (xa-gas-mr "  lock cmpxchg word ptr " b d (xa-reg16-name r))))))
+
+;;; ----------------------------------------------------------------------------
+;;; Wave S2.2b: `s64` & Conversion Inline Lowering, `$fsword` Raw ABI, & I1/I2 Audit
+;;; ----------------------------------------------------------------------------
+
+;; Unary S2.2b runtime labels (`s64-not`, `to-u64`, `to-s64`, checked/hosted word conversions).
+(def xa-word-s64-rt1-p (rtn)
+  (and (stringp rtn) (fx>= (len rtn) 11) (string-eq-at rtn 0 "rt_b_")
+       (xa-str-in rtn "rt_b_s64_not" "rt_b_to_u64" "rt_b_to_s64"
+                      "rt_b_u64_to_i64_chk" "rt_b_s64_to_i64_chk"
+                      "rt_b_word_to_int_u" "rt_b_word_to_int_s")))
+
+;; Binary S2.2b signed 64-bit runtime labels (`s64+`..`s64>=`).
+(def xa-word-s64-rt2-p (rtn)
+  (and (stringp rtn) (fx>= (len rtn) 11) (string-eq-at rtn 0 "rt_b_s64_")
+       (xa-str-in rtn "rt_b_s64_add" "rt_b_s64_sub" "rt_b_s64_mul" "rt_b_s64_and"
+                      "rt_b_s64_or" "rt_b_s64_xor" "rt_b_s64_mulh" "rt_b_s64_shl" "rt_b_s64_sar"
+                      "rt_b_s64_eq" "rt_b_s64_lt" "rt_b_s64_le" "rt_b_s64_gt" "rt_b_s64_ge")))
+
+;; True for any S2.2b `s64` or conversion runtime label.
+(def xa-word-s64-rt-p (rtn) (or (xa-word-s64-rt1-p rtn) (xa-word-s64-rt2-p rtn)))
+
+;; Producer kind (`'canon`, `'signed`, or nil) for an S2.2b `s64`/conversion runtime label.
+(def xa-word-s64-prod-kind (cname)
+  (cond
+    ((equal cname "rt_b_to_u64") 'canon)
+    ((or (equal cname "rt_b_to_s64") (equal cname "rt_b_s64_not")
+         (xa-str-in cname "rt_b_s64_add" "rt_b_s64_sub" "rt_b_s64_mul" "rt_b_s64_and"
+                          "rt_b_s64_or" "rt_b_s64_xor" "rt_b_s64_mulh" "rt_b_s64_shl" "rt_b_s64_sar"))
+     'signed)
+    (t nil)))
+
+;; AIR-L binary opcode for an `s64` ALU runtime label, or nil.
+(def- xa-word-s64-bin-lop (rtn)
+  (cond
+    ((equal rtn "rt_b_s64_add") "l.add")
+    ((equal rtn "rt_b_s64_sub") "l.sub")
+    ((equal rtn "rt_b_s64_mul") "l.mul")
+    ((equal rtn "rt_b_s64_and") "l.and")
+    ((equal rtn "rt_b_s64_or") "l.or")
+    ((equal rtn "rt_b_s64_xor") "l.xor")
+    ((equal rtn "rt_b_s64_mulh") "l.mulh")
+    ((equal rtn "rt_b_s64_shl") "l.shl")
+    ((equal rtn "rt_b_s64_sar") "l.sar")
+    (t nil)))
+
+;; AIR-L signed comparison opcode for an `s64` compare runtime label, or nil.
+(def- xa-word-s64-cmp-lop (rtn)
+  (cond
+    ((equal rtn "rt_b_s64_eq") "l.eq")
+    ((equal rtn "rt_b_s64_lt") "l.lt")
+    ((equal rtn "rt_b_s64_le") "l.le")
+    ((equal rtn "rt_b_s64_gt") "l.gt")
+    ((equal rtn "rt_b_s64_ge") "l.ge")
+    (t nil)))
+
+;; Emit inline checked conversion `word->i64-checked` (`u64`: `u< 2^60`; `s64`: `(sar (shl r 3) 3) == r`) -> fixnum `val`.
+(def- xa-word-emit-i64-chk (rv signed-p dst st)
+  (let* ((src (xa-air-h2l-st-src st))
+         (sh (xa-air-h2l-ef2 "i64" "l.shl" (xa-air-vop rv) (xa-air-iop 3) st))
+         (ok (if signed-p
+               (let ((bk (xa-air-h2l-ef2 "i64" "l.sar" (xa-air-vop (car sh)) (xa-air-iop 3) (cdr sh))))
+                 (xa-air-h2l-ef2 "b1" "l.eq" (xa-air-vop (car bk)) (xa-air-vop rv) (cdr bk)))
+               (xa-air-h2l-ef2 "b1" "l.ult" (xa-air-vop rv) (xa-air-iop 1152921504606846976) (cdr sh))))
+         (bro (xa-air-h2l-fresh-blk (cdr ok)))
+         (brt (xa-air-h2l-ensure-type-trap-blk "overflow" src (cdr bro)))
+         (st1 (->> (cdr brt)
+                (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ok) (car bro) nil (car brt) nil src))
+                (xa-air-h2l-finish-local-trap-blk "overflow" (car brt) src)
+                (xa-air-h2l-open-blk (car bro) nil nil))))
+    (xa-air-h2l-ed1 dst "val" "l.fix.word" (xa-air-vop (car sh)) (list "fix") st1)))
+
+;; Lower any S2.2b `s64` op or conversion (`to-u64`, `to-s64`, `word->i64-checked`, `word->int`) inline to AIR-L.
+(def xa-word-s64-emit (cname args orig-args kmap valtbl blocks dst st)
+  (let ((fs-p (xa-sb-has-p 'xa-h2l-fs (xa-air-h2l-st-dkmap st))))
+    (if (xa-word-s64-rt1-p cname)
+      (cond
+        ((and fs-p (or (equal cname "rt_b_word_to_int_u") (equal cname "rt_b_word_to_int_s")))
+         (error "Type error: word->int is hosted-only and not allowed in --freestanding"))
+        (t
+         (let* ((ra (xa-word-u64-unbox-op (nth 1 args) (nth 1 orig-args) kmap valtbl blocks st))
+                (oa (car ra)) (st1 (cdr ra)))
+           (cond
+             ((or (equal cname "rt_b_to_u64") (equal cname "rt_b_to_s64"))
+              (let ((vr (xa-word-u64-as-var oa st1)))
+                (xa-word-u64-box-to (car vr) dst nil (equal cname "rt_b_to_s64") (cdr vr))))
+             ((equal cname "rt_b_s64_not")
+              (let* ((vr (xa-word-u64-as-var oa st1))
+                     (rr (xa-air-h2l-ef1 "i64" "l.not" (xa-air-vop (car vr)) (cdr vr))))
+                (xa-word-u64-box-to (car rr) dst nil t (cdr rr))))
+             ((or (equal cname "rt_b_u64_to_i64_chk") (equal cname "rt_b_s64_to_i64_chk"))
+              (let ((vr (xa-word-u64-as-var oa st1)))
+                (xa-word-emit-i64-chk (car vr) (equal cname "rt_b_s64_to_i64_chk") dst (cdr vr))))
+             (t
+              (let* ((vr (xa-word-u64-as-var oa st1))
+                     (rt (if (equal cname "rt_b_word_to_int_s") "rt_w1d_i64_to_val" "rt_w1d_u64_to_val")))
+                (xa-air-h2l-ed2 dst "val" "call.rt" (list 'imm-sym rt) (xa-air-vop (car vr)) nil (cdr vr))))))))
+      (let* ((ra (xa-word-u64-unbox-op (nth 1 args) (nth 1 orig-args) kmap valtbl blocks st))
+             (rb (xa-word-u64-unbox-op (nth 2 args) (nth 2 orig-args) kmap valtbl blocks (cdr ra)))
+             (oa0 (car ra)) (ob0 (car rb)) (st2 (cdr rb))
+             (blop (xa-word-s64-bin-lop cname))
+             (clop (xa-word-s64-cmp-lop cname)))
+        (if (not (null blop))
+          (let* ((comm (xa-str-in blop "l.add" "l.mul" "l.mulh" "l.and" "l.or" "l.xor"))
+                 (sw (and comm (eq (xa-air-v-op-tag oa0) 'imm-i) (not (eq (xa-air-v-op-tag ob0) 'imm-i))))
+                 (oa (if sw ob0 oa0)) (ob (if sw oa0 ob0))
+                 (rr (xa-air-h2l-ef2 "i64" blop oa ob st2)))
+            (xa-word-u64-box-to (car rr) dst nil t (cdr rr)))
+          (let* ((cr (xa-air-h2l-ef2 "b1" clop oa0 ob0 st2))
+                 (tv (xa-air-h2l-ef1 "val" "h.const" (list 'imm-t) (cdr cr)))
+                 (nv (xa-air-h2l-ef1 "val" "h.const" (list 'imm-nil) (cdr tv))))
+            (xa-air-h2l-ed3 dst "val" "l.select" (list 'var (car cr)) (list 'var (car tv)) (list 'var (car nv)) nil (cdr nv))))))))
+
+;; Scan `tailcall`/`tailcall.u` terminator args against `rcc-m` for `xa-word-u64-scan-puses` (marking only non-promoted args).
+(def xa-word-u64-tc-puses (targs rcc-m subst ucands bad1 deps)
+  (let ((rc (if (null rcc-m) nil (xa-air-u64-rcc-call-spec targs rcc-m))))
+    (if (null rc)
+      (cons (xa-word-u64-mark-box targs subst ucands bad1) deps)
+      (let ((box-ops (xa-air-u64r-box-call-args (cdr targs) 0 (nth 0 rc) nil)))
+        (cons (if (null box-ops) bad1 (xa-word-u64-mark-box box-ops subst ucands bad1)) deps)))))
+
+;; Scan `tailcall`/`tailcall.u` terminator args against `rcc-m` for `xa-word-u64-scan-elide-g`.
+(def xa-word-u64-tc-elide (targs rcc-m b subst def-blk mb1 k2mb)
+  (let ((rc (if (null rcc-m) nil (xa-air-u64-rcc-call-spec targs rcc-m))))
+    (if (null rc)
+      (cons (xa-air-h2l-mark-vars-stk targs subst mb1) k2mb)
+      (let ((sa (xa-air-h2l-subst-ops (cdr targs) subst)))
+        (cons (xa-air-u64r-elide-call-args sa (cdr targs) 0 (nth 0 rc) b subst def-blk mb1) k2mb)))))
+
+;; Return `canon-set` extended with `signed-set` when `$fsword` is active in `dkmap`.
+(def xa-word-u64-fs-canon (canon-set signed-set dkmap)
+  (if (and (not (null dkmap)) (xa-sb-has-p "$fsword" dkmap))
+    (map-fold (lambda (m k _v) (xa-sb-put k t m)) canon-set signed-set)
+    canon-set))
+
+;; Rewrite a `tailcall`/`tailcall.u` targeting a `$u64rcc`/`$fsword` callee to pass raw `"i64"` args with `"abi"` attr.
+(def xa-word-u64-close-tailcall (term fp valtbl blocks st)
+  (let* ((targs (xa-air-term-args term))
+         (rm (xa-air-h2l-st-u64rcc st))
+         (rc (if (null rm) nil (xa-air-u64-rcc-call-spec targs rm))))
+    (if (null rc)
+      (if (null fp) (xa-air-h2l-close-blk term st) (xa-air-h2l-fp-close term (nth 0 fp) (nth 2 fp) st))
+      (let* ((pset (nth 0 rc)) (abiv (nth 2 rc))
+             (cr (xa-air-u64r-conv-args (cdr targs) (cdr targs) 0 pset (xa-air-h2l-st-kmap st) valtbl blocks nil st))
+             (a1 (xa-air-w13b-put-attr (xa-air-term-attrs term) "abi" abiv nil))
+             (nt (xa-air-mk-term (xa-air-term-op term) (cons (car targs) (car cr)) (xa-air-term-src term) a1)))
+        (if (null fp) (xa-air-h2l-close-blk nt (cdr cr)) (xa-air-h2l-fp-close nt (nth 0 fp) (nth 2 fp) (cdr cr)))))))
+
+;; Build promoted param index map `pset` (`j -> t`) for word-typed params in `ptypes`.
+(def- xa-word-fs-pset (ptypes (j i64) acc)
+  (if (null ptypes) acc
+    (xa-word-fs-pset (cdr ptypes) (fx+ j 1) (if (xa-word-ty-p (car ptypes)) (put acc j t) acc))))
+
+;; Build `preps` list (`"i64"` for promoted word params, else existing AIR param type).
+(def- xa-word-fs-preps (fps (j i64) pset acc)
+  (if (null fps) (reverse acc)
+    (xa-word-fs-preps (cdr fps) (fx+ j 1) pset
+      (cons (if (has pset j) "i64" (str (xa-air-v-param-type (car fps)))) acc))))
+
+;; Build `$fsword` raw-`i64` calling-convention map across all functions in `fns` from `ftypes`.
+(def- xa-word-fs-build-map (fns ft acc)
+  (if (null fns) acc
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
+           (ent (if (null ft) nil (xa-sb-get-val nm ft))))
+      (if (not (pairp ent))
+        (xa-word-fs-build-map (cdr fns) ft acc)
+        (let* ((pset (xa-word-fs-pset (car ent) 0 (map)))
+               (ret-p (xa-word-ty-p (cdr ent))))
+          (if (and (fx= (map-len pset) 0) (not ret-p))
+            (xa-word-fs-build-map (cdr fns) ft acc)
+            (let* ((preps (xa-word-fs-preps (xa-air-fn-params fn) 0 pset nil))
+                   (rreps (if ret-p '("i64") (xa-air-fn-rets fn)))
+                   (abiv (list '(raw-mv) (cons 'params preps) (cons 'rets rreps))))
+              (xa-word-fs-build-map (cdr fns) ft (put acc nm (list pset ret-p abiv))))))))))
+
+;; Stamp `"fs-word"`, `"fsc-need"`, and `("fs-word-sigs" wmap)` onto freestanding AIR-H module `hmod` when `cmod` uses words.
+(def xa-word-fs-stamp-hmod (cmod hmod)
+  (if (not (xa-word-cmod-has-word-p cmod))
+    hmod
+    (let* ((tt (xa-cmod-typtbl cmod)) (ft (if (pairp tt) (car tt) nil))
+           (wmap (xa-word-fs-build-map (xa-air-mod-funcs hmod) ft (map)))
+           (at0 (xa-air-mod-attrs hmod))
+           (at1 (cons "fs-word" (cons (list "fs-word-sigs" wmap)
+                  (if (xa-air-v-has-attr-p at0 "fsc-need") at0 (cons "fsc-need" at0))))))
+      (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (xa-air-mod-funcs hmod) at1))))
+
+;; Attach `"$fsword"` and `"$u64rcc"` onto `dkmap` when `hmod` carries `"fs-word-sigs"`.
+(def xa-word-fs-attach-dk (hmod dkmap)
+  (let ((wm (xa-air-v-get-attr (xa-air-mod-attrs hmod) "fs-word-sigs")))
+    (if (not (pairp wm))
+      dkmap
+      (xa-sb-put "$fsword" t (xa-sb-put "$u64rcc" (cdr wm) (if (null dkmap) (map) dkmap))))))
+
+;; Cold fallback of `xa-word-u64-unbox-op`: tag-0 fixnum fast path + cold `rt_w1d_val_to_low_u64` (hosted) or
+;; compile-time error on non-raw `int` / fixnum trap (freestanding `$fsword`).
+(def xa-word-u64-unbox-cold (x-op kmap st)
+  (let* ((dk (xa-air-h2l-st-dkmap st))
+         (fsw (and (not (null dk)) (xa-sb-has-p "$fsword" dk))))
+    (if (and fsw (xa-air-h2l-op-is-kind-p x-op kmap "int"))
+      (error "--freestanding error: cannot keep non-fixnum int operand raw for word op/conversion")
+      (let* ((src (xa-air-h2l-st-src st))
+             (brf (xa-air-h2l-fresh-blk st))
+             (brs (xa-air-h2l-fresh-blk (cdr brf)))
+             (brj (xa-air-h2l-fresh-blk (cdr brs)))
+             (jv (xa-air-h2l-fresh-val (cdr brj)))
+             (wr (xa-air-h2l-ef1 "i64" "l.val.bits" x-op (cdr jv)))
+             (tg (xa-air-h2l-ef2 "i64" "l.and" (list 'var (car wr)) (xa-air-iop 7) (cdr wr)))
+             (is0 (xa-air-h2l-ef2 "b1" "l.eq" (list 'var (car tg)) (xa-air-iop 0) (cdr tg)))
+             (s1 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car is0) (car brf) nil (car brs) nil src) (cdr is0)))
+             (sr (xa-air-h2l-ef2 "i64" "l.sar" (list 'var (car wr)) (xa-air-iop 3) (xa-air-h2l-open-blk (car brf) nil nil s1)))
+             (s2 (xa-air-h2l-close-blk (xa-air-h2l-jt1 (car brj) (car sr) src) (cdr sr)))
+             (s3 (if fsw
+                   (xa-air-h2l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "int")) src nil)
+                     (xa-air-h2l-open-blk (car brs) nil (list "cold") s2))
+                   (let ((cr (xa-air-h2l-ef2 "i64" "call.rt" (list 'imm-sym "rt_w1d_val_to_low_u64") x-op
+                               (xa-air-h2l-open-blk (car brs) nil (list "cold") s2))))
+                     (xa-air-h2l-close-blk (xa-air-h2l-jt1 (car brj) (car cr) src) (cdr cr)))))
+             (s4 (xa-air-h2l-ob1 (car brj) (list (car jv) "i64" nil) nil s3)))
+        (cons (list 'var (car jv)) (xa-word-u64-cache-raw-pub x-op (car jv) s4))))))
+
+;; True when runtime symbol `s` is a forbidden box/tag helper under S2.2b AIR-L `I2` & MIR `M2`.
+(def xa-word-box-rt-p (s)
+  (and (stringp s)
+       (xa-set-has s
+         " rt_fs_u64_to_val rt_fs_i64_to_val rt_w1d_u64_to_val rt_w1d_i64_to_val rt_u64_to_val rt_i64_to_val rt_ffi_u64_to_val rt_ffi_i64_to_val rt_ffi_ptr_add rt_ffi_read_ptr rt_ffi_read_u64 rt_ffi_read_u64_be rt_ffi_read_i64 rt_b_word_to_int_u rt_b_word_to_int_s ")))
+
+;; Audit AIR-L invariants `I1` (raw word isolation: zero raw `i64` in GC roots/val-from-i64) and module-wide
+;; transitive `I2` (zero box/tag helpers anywhere in a freestanding word module).
+(def- xa-word-audit-l-insts ((iv vec) (i i64) (n i64) fnm)
+  (if (fx>= i n) t
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (cn (if (equal op "call.rt") (xa-air-v-callee-name as) nil)))
+      (cond
+        ((or (equal op "l.val.from.i64") (equal op "l.gc.safepoint") (equal op "l.alloc") (equal op "l.store.wb"))
+         (error (cat "--freestanding I1 violation: forbidden raw-to-val/GC op " (cat op (cat " in " fnm)))))
+        ((and (stringp cn) (xa-word-box-rt-p cn))
+         (error (cat "--freestanding I2 violation: forbidden box/tag helper " (cat cn (cat " in " fnm)))))
+        (t (xa-word-audit-l-insts iv (fx+ i 1) n fnm))))))
+
+(def- xa-word-audit-l-blks ((blks vec) (b i64) (nb i64) fnm)
+  (if (fx>= b nb) t
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
+           (_ci (xa-word-audit-l-insts iv 0 (vec-len iv) fnm))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (cn (if (equal top "tailcall.rt") (xa-air-v-callee-name (xa-air-term-args tm)) nil)))
+      (if (and (stringp cn) (xa-word-box-rt-p cn))
+        (error (cat "--freestanding I2 violation: forbidden box/tag helper " (cat cn (cat " in " fnm))))
+        (xa-word-audit-l-blks blks (fx+ b 1) nb fnm)))))
+
+(def xa-word-audit-l-mod (fns)
+  (if (null fns) t
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
+      (progn (xa-word-audit-l-blks blks 0 (vec-len blks) (xa-air-fn-name fn))
+             (xa-word-audit-l-mod (cdr fns))))))
+

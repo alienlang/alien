@@ -685,6 +685,12 @@
                  (cons (list 16 (if (and (equal hn "vec-append") (fx= argc 2)) (nth 1 args) nil) env) kstk) state))
               (t (let ((bt (xa-typ-builtin-ret hn argc)))
                    (if (not (equal bt 0)) (xa-typ-cont bt kstk state) (xa-typ-eval-fn-ret hn0 kstk state))))))
+           (117
+            (let ((bt (if (and (xa-sb-has-p " ?has_word" (nth 2 state)) (not (null (xa-word-op-kind hn))) (pairp args))
+                        (let ((t0 (xa-typ-infer-val (car args) env state)))
+                          (or (xa-word-bi-ret-for-args hn (list (if (equal t0 1) "i64" t0))) (xa-typ-builtin-ret hn argc)))
+                        (xa-typ-builtin-ret hn argc))))
+              (if (not (equal bt 0)) (xa-typ-cont bt kstk state) (xa-typ-eval-fn-ret hn0 kstk state))))
            (else
             (let ((bt (xa-typ-builtin-ret hn argc)))
               (if (not (equal bt 0)) (xa-typ-cont bt kstk state) (xa-typ-eval-fn-ret hn0 kstk state))))))))))
@@ -699,6 +705,7 @@
     (let ((s (string-downcase (str (nth 1 tag)))))
       (cond
         ((not (null (xa-typ-stypes-rec s (nth 2 state)))) nil)
+        ((or (equal s "u64") (equal s "s64")) s)
         ((equal s "int") "int")
         ((or (equal s "num") (equal s "number")) "num")
         (t nil)))
@@ -1434,6 +1441,7 @@
 ;; `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 (def- xa-typ-chk-bi-args (hn argc args idx env state)
   (cond
+    ((and (equal idx 0) (xa-sb-has-p " ?has_word" (nth 2 state)) (not (null (xa-word-op-kind hn)))) t)
     ((and (equal idx 0) (xa-vlu-bi-p hn argc)) (xa-vlu-mono-chk-bi hn argc args env state))
     ((null args) t)
     ((and (fx= idx 0) (fx<= (len hn) 2) (xa-str-in hn "+" "-" "*" "/" "<" "<=" ">" ">=" "="))

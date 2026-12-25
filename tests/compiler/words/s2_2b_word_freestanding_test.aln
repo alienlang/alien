@@ -1,0 +1,219 @@
+#!/usr/bin/env alien-run
+;;; Wave S2.2b: Freestanding x86-64 & AArch64 word-type execution, 64-live-word no-trap proof,
+;;; zero-box nm/objdump audit, `word->i64-checked` trap checks, and differential parity vs hosted & `alien-eval`.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Generate a `let*` binding chain of `n` simultaneously live `u64` words all >= 2^60, then fold them all at the end
+;; (proving 64+ live high words never hit the legacy 32-box scratch trap).
+(def- mk-live64-binds ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((prev (if (fx= i 0) "seed" (cat "w" (str (fx- i 1)))))
+           (cur (cat "w" (str i)))
+           (c (cat "0x1000000000000" (if (fx< i 16) "00" "0") (if (fx< i 10) (str i) (str (fx+ 10 (fxmod i 6))))))
+           (line (cat "         ((" cur " u64) (u64-xor (u64+ " prev " 0x100000000000000" (str (fxmod (fx+ i 1) 9)) ") (u64-rotl " prev " " (str (fx+ 1 (fxmod i 13))) ")))\n")))
+      (mk-live64-binds (fx+ i 1) n (cat acc line)))))
+
+(def- mk-live64-sum ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (mk-live64-sum (fx+ i 1) n (cat "(u64+ " acc " w" (str i) ")"))))
+
+;; Freestanding module body (shared between freestanding `.o`, hosted ELF, and `alien-eval` differential checks).
+(def- word-core-src () -> str
+  (cat
+    "(def fs-live64 ((seed u64)) -> u64\n"
+    "  (let* (\n"
+    (mk-live64-binds 0 64 "")
+    "        )\n"
+    "    " (mk-live64-sum 1 64 "w0") "))\n\n"
+    "(def- loop-acc ((i i64) (n i64) (u u64) (sv s64)) -> u64\n"
+    "  (if (fx>= i n) (u64-xor u (to-u64 sv))\n"
+    "    (let* (((nu u64) (u64+ (u64-rotl u 5) (u64+ (to-u64 i) 0x9e3779b97f4a7c15)))\n"
+    "           ((ns s64) (s64+ (s64* sv 3) (s64-sar (s64-mulh sv (to-s64 nu)) 2))))\n"
+    "      (loop-acc (fx+ i 1) n nu ns))))\n\n"
+    "(def fs-loop ((n i64) (u0 u64) (s0 s64)) -> u64\n"
+    "  (loop-acc 0 n u0 s0))\n\n"
+    "(def fs-s64-ops ((a s64) (b s64) (k i64)) -> s64\n"
+    "  (let* (((p s64) (s64+ a b))\n"
+    "         ((d s64) (s64- a b))\n"
+    "         ((m s64) (s64* a b))\n"
+    "         ((mh s64) (s64-mulh a b))\n"
+    "         ((bw s64) (s64-xor (s64-or (s64-and p (s64-not d)) m) mh))\n"
+    "         ((sh s64) (s64-sar (s64-shl bw k) (to-s64 (fx+ k 1)))))\n"
+    "    (cond\n"
+    "      ((s64< sh -1000) (s64+ sh (to-s64 0x8000000000000000)))\n"
+    "      ((s64<= sh 0) (s64- sh 1))\n"
+    "      ((s64> sh 1000) (s64+ sh 1))\n"
+    "      ((s64>= sh 500) sh)\n"
+    "      (t (if (s64= sh 42) 0 sh)))))\n\n"
+    "(def fs-s64-mulh ((a s64) (b s64)) -> s64 (s64-mulh a b))\n"
+    "(def fs-s64-sar ((a s64) (k i64)) -> s64 (s64-sar a k))\n"
+    "(def fs-chk-u64 ((w u64)) -> i64 (word->i64-checked w))\n"
+    "(def fs-chk-s64 ((w s64)) -> i64 (word->i64-checked w))\n"))
+
+;; Freestanding C-ABI export footer.
+(def- fs-exports-src () -> str
+  (cat
+    "(export-c \"fs_live64\" fs-live64 ((seed u64)) -> u64)\n"
+    "(export-c \"fs_loop\" fs-loop ((n i64) (u0 u64) (s0 i64)) -> u64)\n"
+    "(export-c \"fs_s64_ops\" fs-s64-ops ((a i64) (b i64) (k i64)) -> i64)\n"
+    "(export-c \"fs_s64_mulh\" fs-s64-mulh ((a i64) (b i64)) -> i64)\n"
+    "(export-c \"fs_s64_sar\" fs-s64-sar ((a i64) (k i64)) -> i64)\n"
+    "(export-c \"fs_chk_u64\" fs-chk-u64 ((w u64)) -> i64)\n"
+    "(export-c \"fs_chk_s64\" fs-chk-s64 ((w i64)) -> i64)\n"))
+
+;; Hosted + `alien-eval` differential runner printing exact results for every test vector.
+(def- diff-driver-src () -> str
+  (cat
+    "(def show-u ((w u64)) -> str (str (word->int w)))\n"
+    "(def show-s ((w s64)) -> str (str (word->int w)))\n"
+    "(print (cat\n"
+    "  (show-u (fs-live64 0x8000000000000001)) \" \"\n"
+    "  (show-u (fs-live64 0xffffffffffffffff)) \" \"\n"
+    "  (show-u (fs-loop 80 0x123456789abcdef0 -9223372036854775808)) \" \"\n"
+    "  (show-s (fs-s64-ops -9223372036854775808 9223372036854775807 3)) \" \"\n"
+    "  (show-s (fs-s64-ops -1 -1 64)) \" \"\n"
+    "  (show-s (fs-s64-ops -1234567890123456789 987654321098765432 -1)) \" \"\n"
+    "  (show-s (fs-s64-mulh -9223372036854775808 -9223372036854775808)) \" \"\n"
+    "  (show-s (fs-s64-mulh -1 1)) \" \"\n"
+    "  (show-s (fs-s64-sar -9223372036854775808 63)) \" \"\n"
+    "  (show-s (fs-s64-sar -1 5)) \" \"\n"
+    "  (str (fs-chk-u64 1152921504606846975)) \" \"\n"
+    "  (str (fs-chk-s64 -1)) \" \"\n"
+    "  (str (fs-chk-s64 -1152921504606846976)) \" \"\n"
+    "  (str (fs-chk-s64 1152921504606846975))))\n"))
+
+;; Native x86-64 C harness exercising all freestanding exports + fork-verified `word->i64-checked` traps.
+(def- x64-c-harness () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <sys/wait.h>\n"
+    "#include <unistd.h>\n"
+    "extern uint64_t fs_live64(uint64_t seed);\n"
+    "extern uint64_t fs_loop(int64_t n, uint64_t u0, int64_t s0);\n"
+    "extern int64_t fs_s64_ops(int64_t a, int64_t b, int64_t k);\n"
+    "extern int64_t fs_s64_mulh(int64_t a, int64_t b);\n"
+    "extern int64_t fs_s64_sar(int64_t a, int64_t k);\n"
+    "extern int64_t fs_chk_u64(uint64_t w);\n"
+    "extern int64_t fs_chk_s64(int64_t w);\n"
+    "static int expect_trap_u64(uint64_t w) {\n"
+    "  pid_t p = fork();\n"
+    "  if (p == 0) { volatile int64_t r = fs_chk_u64(w); (void)r; _exit(0); }\n"
+    "  int st = 0; waitpid(p, &st, 0);\n"
+    "  return WIFSIGNALED(st) ? 1 : 0;\n"
+    "}\n"
+    "static int expect_trap_s64(int64_t w) {\n"
+    "  pid_t p = fork();\n"
+    "  if (p == 0) { volatile int64_t r = fs_chk_s64(w); (void)r; _exit(0); }\n"
+    "  int st = 0; waitpid(p, &st, 0);\n"
+    "  return WIFSIGNALED(st) ? 1 : 0;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  printf(\"%llu %llu %llu %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\\n\",\n"
+    "    (unsigned long long)fs_live64(0x8000000000000001ULL),\n"
+    "    (unsigned long long)fs_live64(0xffffffffffffffffULL),\n"
+    "    (unsigned long long)fs_loop(80, 0x123456789abcdef0ULL, (-9223372036854775807LL - 1)),\n"
+    "    (long long)fs_s64_ops((-9223372036854775807LL - 1), 9223372036854775807LL, 3),\n"
+    "    (long long)fs_s64_ops(-1, -1, 64),\n"
+    "    (long long)fs_s64_ops(-1234567890123456789LL, 987654321098765432LL, -1),\n"
+    "    (long long)fs_s64_mulh((-9223372036854775807LL - 1), (-9223372036854775807LL - 1)),\n"
+    "    (long long)fs_s64_mulh(-1, 1),\n"
+    "    (long long)fs_s64_sar((-9223372036854775807LL - 1), 63),\n"
+    "    (long long)fs_s64_sar(-1, 5),\n"
+    "    (long long)fs_chk_u64(1152921504606846975ULL),\n"
+    "    (long long)fs_chk_s64(-1),\n"
+    "    (long long)fs_chk_s64(-1152921504606846976LL),\n"
+    "    (long long)fs_chk_s64(1152921504606846975LL));\n"
+    "  if (!expect_trap_u64(0xffffffffffffffffULL)) { fprintf(stderr, \"u64(-1) did not trap\\n\"); return 2; }\n"
+    "  if (!expect_trap_u64(1152921504606846976ULL)) { fprintf(stderr, \"u64(2^60) did not trap\\n\"); return 3; }\n"
+    "  if (!expect_trap_s64(1152921504606846976LL)) { fprintf(stderr, \"s64(2^60) did not trap\\n\"); return 4; }\n"
+    "  if (!expect_trap_s64(-1152921504606846977LL)) { fprintf(stderr, \"s64(-2^60-1) did not trap\\n\"); return 5; }\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Verify `nm` on freestanding `.o` has ZERO box helpers, ZERO lifecycle init, and ZERO undefined symbols.
+(def- audit-obj-syms ((obj str) (tag str)) -> i64 (!exec !io)
+  (let* ((nm-all (sh/exec-cmd (list "nm" obj) ""))
+         (nm-u (sh/exec-cmd (list "nm" "-u" obj) ""))
+         (txt (at nm-all 1))
+         (und (s/trim (at nm-u 1)))
+         (bad (or (fx>= (string-find txt "rt_fs_u64_to_val" 0) 0)
+                  (fx>= (string-find txt "rt_fs_i64_to_val" 0) 0)
+                  (fx>= (string-find txt "rt_w1d_u64_to_val" 0) 0)
+                  (fx>= (string-find txt "rt_w1d_i64_to_val" 0) 0)
+                  (fx>= (string-find txt "rt_u64_to_val" 0) 0)
+                  (fx>= (string-find txt "rt_i64_to_val" 0) 0)
+                  (fx>= (string-find txt "alien_lib_init" 0) 0)
+                  (fx> (len und) 0))))
+    (if (and (fx= (at nm-all 0) 0) (not bad))
+      (progn (print (cat "[PASS] zero-box/zero-lifecycle/zero-UND nm audit: " tag)) 0)
+      (progn (print (cat "[FAIL] nm audit " tag ":\n" txt "\nUND: " und)) 1))))
+
+(def- compile-fs-obj ((alien str) (src str) (out str) (tgt str) (opt str) (tag str)) -> i64 (!exec !io)
+  (let ((r (sh/exec-cmd (list alien "--target" tgt "--lib" "--freestanding" opt "--file" src "--out-obj" out) "")))
+    (if (fx= (at r 0) 0)
+      (audit-obj-syms out tag)
+      (progn (print (cat "[FAIL] compile " tag ": " (at r 1) (at r 2))) 1))))
+
+(def- run-check ((tag str) (r vec) (want str)) -> i64 !io
+  (let* ((txt (at r 1)) (nl (string-find txt "\n" 0))
+         (line (s/trim (if (fx>= nl 0) (sub txt 0 nl) txt))))
+    (if (and (fx= (at r 0) 0) (equal line want))
+      (progn (print (cat "[PASS] " tag)) 0)
+      (progn (print (cat "[FAIL] " tag ": rc=" (str (at r 0)) " got=[" line "] want=[" want "] err=" (at r 2))) 1))))
+
+(def main () -> i64 (!fs !exec !io)
+  (let* ((wd (sh/mktemp-dir "s22b-fs"))
+         (alien "build/alien")
+         (eval-bin "build/alien-eval")
+         (fs-src (cat wd "/fs_words.aln"))
+         (diff-src (cat wd "/diff_words.aln"))
+         (x64-o2 (cat wd "/fs_x64_o2.o"))
+         (x64-os (cat wd "/fs_x64_os.o"))
+         (a64-o2 (cat wd "/fs_a64_o2.o"))
+         (a64-os (cat wd "/fs_a64_os.o"))
+         (c-src (cat wd "/drv.c"))
+         (x64-bin-o2 (cat wd "/drv_o2"))
+         (x64-bin-os (cat wd "/drv_os"))
+         (host-x64 (cat wd "/host_x64"))
+         (host-a64 (cat wd "/host_a64"))
+         (_ (write-file fs-src (cat (word-core-src) "\n" (fs-exports-src))))
+         (_ (write-file diff-src (cat (word-core-src) "\n" (diff-driver-src))))
+         (_ (write-file c-src (x64-c-harness)))
+         (f0 (fx+ (compile-fs-obj alien fs-src x64-o2 "x86-64-linux" "-O2" "x86-64 -O2")
+                  (compile-fs-obj alien fs-src x64-os "x86-64-linux" "-Os" "x86-64 -Os")))
+         (f1 (fx+ (compile-fs-obj alien fs-src a64-o2 "aarch64-linux" "-O2" "aarch64 -O2")
+                  (compile-fs-obj alien fs-src a64-os "aarch64-linux" "-Os" "aarch64 -Os")))
+         ;; Link and run freestanding x86-64 -O2 & -Os with C harness (including fork trap checks).
+         (g1 (sh/exec-cmd (list "gcc" "-O2" c-src x64-o2 "-o" x64-bin-o2) ""))
+         (g2 (sh/exec-cmd (list "gcc" "-O2" c-src x64-os "-o" x64-bin-os) ""))
+         (r-o2 (if (fx= (at g1 0) 0) (sh/exec-cmd (list x64-bin-o2) "") g1))
+         (r-os (if (fx= (at g2 0) 0) (sh/exec-cmd (list x64-bin-os) "") g2))
+         (want (s/trim (at r-o2 1)))
+         (f2 (if (and (fx= (at r-o2 0) 0) (fx> (len want) 10))
+               (progn (print (cat "[PASS] x86-64 freestanding -O2 + 64-live-words + 4 trap assertions: " want)) 0)
+               (progn (print (cat "[FAIL] x86-64 freestanding -O2: rc=" (str (at r-o2 0)) " " (at r-o2 1) (at r-o2 2))) 1)))
+         (f3 (run-check "x86-64 freestanding -Os parity + traps" r-os want))
+         ;; Differential parity against `alien-eval`.
+         (f4 (run-check "alien-eval bit-for-bit parity" (sh/exec-cmd (list eval-bin "--eval-file" diff-src) "") want))
+         ;; Differential parity against hosted x86-64 ELF.
+         (chx (sh/exec-cmd (list alien "-O2" "--file" diff-src "--out-elf" host-x64) ""))
+         (f5 (if (fx= (at chx 0) 0)
+               (run-check "hosted x86-64 -O2 parity" (sh/exec-cmd (list host-x64) "") want)
+               (progn (print (cat "[FAIL] hosted x86-64 compile: " (at chx 1) (at chx 2))) 1)))
+         ;; Differential parity against AArch64 under `qemu-aarch64`.
+         (qemu (sh/which "qemu-aarch64"))
+         (cha (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--file" diff-src "--out-elf" host-a64) ""))
+         (f6 (cond
+               ((null qemu) (progn (print "[SKIP] qemu-aarch64 not found") 0))
+               ((not (fx= (at cha 0) 0)) (progn (print (cat "[FAIL] aarch64 compile: " (at cha 1) (at cha 2))) 1))
+               (t (run-check "aarch64 qemu-aarch64 bit-for-bit parity" (sh/exec-cmd (list qemu host-a64) "") want))))
+         (tot (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6))))))))
+    (sh/rm-rf wd)
+    (if (fx= tot 0)
+      (progn (print "s2_2b_word_freestanding_test: ALL PASS") 0)
+      (progn (print (cat "s2_2b_word_freestanding_test: FAILED " (str tot))) (error "freestanding word test failed")))))
+(main)

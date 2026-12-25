@@ -2903,7 +2903,7 @@
 ;; when at least one non-escaping `mod-local` `-O2` helper qualifies, `"$no-u64"` when the entire module has zero
 ;; `u64`/64-bit-consumer ops, and `"$no-bi"` when no fn has `h.is bigint` (O(1) fast-skip for H/H2L passes).
 (def xa-air-u64-rcc-attach-dk (fns dkmap)
-  (if (null fns)
+  (if (or (null fns) (and (not (null dkmap)) (xa-sb-has-p "$fsword" dkmap)))
     dkmap
     (let* ((sr (xa-air-u64r-mod-scan fns nil nil nil))
            (ms (car sr))

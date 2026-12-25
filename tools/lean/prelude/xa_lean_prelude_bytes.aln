@@ -32,6 +32,8 @@
     (slicep "aSliceP") (slice-len "aSliceLen") (slice-to-string "aSliceToStr")
     (bytes-byte "aBytesByte") (bytes-u32 "aBytesU32") (bytes-u64 "aBytesU64")
     (u64 "aU64") (u64->i64 "aU64ToI64") (u64-not "aU64Not") (u64-bswap "aU64Bswap")
+    (s64-not "aS64Not") (to-u64 "aToU64") (to-s64 "aToS64")
+    (word->i64-checked "aWordToI64Checked") (word->int "aWordToInt")
     (i64-popcnt "aI64Popcnt") (i64-ctz "aI64Ctz") (i64-clz "aI64Clz")
     (else nil)))
 
@@ -51,6 +53,9 @@
     (u64-shl "aU64Shl") (u64-shr "aU64Shr") (u64-sar "aU64Sar")
     (u64-rotl "aU64Rotl") (u64-rotr "aU64Rotr")
     (u64= "aU64Eq") (u64< "aU64Lt") (u64<= "aU64Le") (u64> "aU64Gt") (u64>= "aU64Ge")
+    (s64+ "aS64Add") (s64- "aS64Sub") (s64* "aS64Mul") (s64-and "aS64And") (s64-or "aS64Or")
+    (s64-xor "aS64Xor") (s64-mulh "aS64MulH") (s64-shl "aS64Shl") (s64-sar "aS64Sar")
+    (s64= "aS64Eq") (s64< "aS64Lt") (s64<= "aS64Le") (s64> "aS64Gt") (s64>= "aS64Ge")
     (vec-make "aVecMake")
     (else nil)))
 
@@ -435,6 +440,28 @@
     "@[simp] def aU64Le : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat <= (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n"
     "@[simp] def aU64Gt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat > (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n"
     "@[simp] def aU64Ge : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat >= (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n"
+    "-- Signed 64-bit wrapping word ops (domain [-2^63, 2^63)) and explicit word conversions.\n"
+    "@[simp] def aS64Int (u : UInt64) : Int := let n := u.toNat; if n >= 9223372036854775808 then Int.ofNat n - aU64Mod else Int.ofNat n\n"
+    "@[simp] def aS64Val (u : UInt64) : AVal := AVal.int (aS64Int u)\n"
+    "@[simp] def aToU64 : AVal -> AVal | AVal.int x => aU64Val (aU64OfInt x) | _ => AVal.err \"not-num\"\n"
+    "@[simp] def aToS64 : AVal -> AVal | AVal.int x => aS64Val (aU64OfInt x) | _ => AVal.err \"not-num\"\n"
+    "@[simp] def aWordToI64Checked : AVal -> AVal | AVal.int x => if aIsFix x then AVal.int x else AVal.err \"overflow\" | _ => AVal.err \"not-num\"\n"
+    "@[simp] def aWordToInt : AVal -> AVal | AVal.int x => AVal.int x | _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Not : AVal -> AVal | AVal.int x => aS64Val (~~~(aU64OfInt x)) | _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Add : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aS64Val (aU64OfInt a + aU64OfInt b) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Sub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aS64Val (aU64OfInt a - aU64OfInt b) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Mul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aS64Val (aU64OfInt a * aU64OfInt b) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64And : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aS64Val (aU64OfInt a &&& aU64OfInt b) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Or  : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aS64Val (aU64OfInt a ||| aU64OfInt b) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Xor : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aS64Val (aU64OfInt a ^^^ aU64OfInt b) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64MulH : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (Int.fdiv (aS64Int (aU64OfInt a) * aS64Int (aU64OfInt b)) aU64Mod) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Shl : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aS64Val (aU64OfInt a <<< (aU64OfInt b &&& 63)) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Sar : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (Int.fdiv (aS64Int (aU64OfInt a)) ((2 : Int) ^ ((aU64OfInt b &&& 63).toNat))) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Eq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (aS64Int (aU64OfInt a) = aS64Int (aU64OfInt b))) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Lt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (aS64Int (aU64OfInt a) < aS64Int (aU64OfInt b))) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Le : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (aS64Int (aU64OfInt a) <= aS64Int (aU64OfInt b))) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Gt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (aS64Int (aU64OfInt a) > aS64Int (aU64OfInt b))) | _, _ => AVal.err \"not-num\"\n"
+    "@[simp] def aS64Ge : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (aS64Int (aU64OfInt a) >= aS64Int (aU64OfInt b))) | _, _ => AVal.err \"not-num\"\n"
     "-- 64-bit bitops matching rt_b_i64_bit_raw / rt_b_i64_{popcnt,ctz,clz}: accept [-2^63, 2^64 - 1], ctz/clz 0 = 64.\n"
     "def aBitInRange (x : Int) : Bool := decide (-9223372036854775808 <= x && x <= 18446744073709551615)\n"
     "def aPopcntLoop (u : UInt64) : Nat -> Nat -> Nat\n"
@@ -511,5 +538,6 @@
        "aIsSlice aSliceP aSliceLen aSliceToStr aSlice aSliceRef aSliceU64At aSliceEq "
        "aU64Mod aU64OfInt aU64Val aU64 aU64ToI64 aU64Not aU64BswapU aU64Bswap aU64Add aU64Sub aU64Mul aU64MulHi "
        "aU64Div aU64Rem aU64AddCarry aU64SubBorrow aU64And aU64Or aU64Xor aU64Shl aU64Shr aU64Sar aU64Rotl aU64Rotr "
-       "aU64Eq aU64Lt aU64Le aU64Gt aU64Ge aBitInRange aPopcntLoop aCtzLoop aClzLoop aI64Popcnt aI64Ctz aI64Clz aVecMake aDropExact aTakeExactBytesAcc aTakeExactBytes aTvecSliceBytes aBytesFromTvec "
+       "aU64Eq aU64Lt aU64Le aU64Gt aU64Ge aS64Int aS64Val aToU64 aToS64 aWordToI64Checked aWordToInt aS64Not aS64Add aS64Sub aS64Mul aS64And aS64Or aS64Xor aS64MulH aS64Shl aS64Sar aS64Eq aS64Lt aS64Le aS64Gt aS64Ge "
+       "aBitInRange aPopcntLoop aCtzLoop aClzLoop aI64Popcnt aI64Ctz aI64Clz aVecMake aDropExact aTakeExactBytesAcc aTakeExactBytes aTvecSliceBytes aBytesFromTvec "
        "aU8VecCopy aU8VecFill"))

@@ -2208,7 +2208,8 @@
                                             (if (xa-pgo-replay-p pgo) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod0)) 0) o2-opt)) nil on-p))
                          (t (xa-air-opt-h-inline-mod-opts-on-prof hmod0 t f64v-fl on-p o2-opt))))
               (hmod1 (xa-on-v rh1 on-p))
-              (dk0 (xa-f64v-apply-flag (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)) f64v-fl))
+              (dk0a (xa-f64v-apply-flag (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)) f64v-fl))
+              (dk0 (xa-word-fs-attach-dk hmod1 dk0a))
               (data-kinds (if (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "wasm-compact") (put dk0 'wasm-compact t) dk0))
               (no-l-inl-p (and (not (null no-inline-p)) (not (eq no-inline-p 'h-done))))
               (rhl (xa-air-opt-hl-fns-opts-on-sb-ipa (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 2000 on-p

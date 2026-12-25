@@ -80,6 +80,37 @@
       (xae-raise "Index out of bounds")
       (u8-vec-swizzle16 d doff s soff m moff))))
 
+;; Exact signed 64-bit high multiply `floor(sa * sb / 2^64)` using Euclidean remainder so `/` sign never matters.
+(def- xae-s64-mulh (a b)
+  (let* ((sa (u64->i64 a)) (sb (u64->i64 b)) (p (* sa sb)) (m 18446744073709551616)
+         (r0 (mod p m)) (r (if (< r0 0) (+ r0 m) r0)))
+    (/ (- p r) m)))
+
+;; Checked word -> 61-bit fixnum `i64`: traps on values outside `[-2^60, 2^60 - 1]`.
+(def- xae-word-to-i64-checked (w)
+  (cond
+    ((not (and (numberp w) (not (f64p w)))) (xae-raise "Expected integer"))
+    ((and (>= w -1152921504606846976) (<= w 1152921504606846975)) w)
+    (t (xae-raise "i64 overflow: value is outside the 61-bit i64 range"))))
+
+;; Parse an unbound `0x...` / `-0x...` hex literal symbol (optional `_` separators) into `(t . int)` or nil.
+(def- xae-hex-loop (s (i i64) (n i64) acc (got i64))
+  (if (fx>= i n) (if (fx> got 0) (cons t acc) nil)
+    (let ((c (at s i)))
+      (cond ((fx= c 95) (xae-hex-loop s (fx+ i 1) n acc got))
+            ((and (fx>= c 48) (fx<= c 57)) (xae-hex-loop s (fx+ i 1) n (+ (* acc 16) (fx- c 48)) (fx+ got 1)))
+            ((and (fx>= c 97) (fx<= c 102)) (xae-hex-loop s (fx+ i 1) n (+ (* acc 16) (fx- c 87)) (fx+ got 1)))
+            ((and (fx>= c 65) (fx<= c 70)) (xae-hex-loop s (fx+ i 1) n (+ (* acc 16) (fx- c 55)) (fx+ got 1)))
+            (t nil)))))
+
+(def xae-parse-hex-sym ((sym sym))
+  (let* ((s (str sym)) (n (len s)))
+    (cond
+      ((and (fx>= n 3) (fx= (at s 0) 48) (or (fx= (at s 1) 120) (fx= (at s 1) 88))) (xae-hex-loop s 2 n 0 0))
+      ((and (fx>= n 4) (fx= (at s 0) 45) (fx= (at s 1) 48) (or (fx= (at s 2) 120) (fx= (at s 2) 88)))
+       (let ((r (xae-hex-loop s 3 n 0 0))) (if (pairp r) (cons t (- 0 (cdr r))) nil)))
+      (t nil))))
+
 ;; Registers the word builtins in-place via FBIP in the global binding map built by xae-make-env-ex.
 (def xae-word-reg-builtins ((m (!map sym any))) -> (!map sym any)
   (xae-reg-builtins! m
@@ -91,7 +122,9 @@
       u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-u64-at slice-u64-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-set-u64
       u8-vec-copy u8-vec-fill u8-vec-eq-range u8-vec-swizzle16
       u64 u64->i64 u64-not u64-bswap u64+ u64- u64* u64-mulhi u64-div u64-rem u64-add-carry u64-sub-borrow
-      u64-and u64-or u64-xor u64-shl u64-shr u64-sar u64-rotl u64-rotr u64= u64< u64<= u64> u64>=)))
+      u64-and u64-or u64-xor u64-shl u64-shr u64-sar u64-rotl u64-rotr u64= u64< u64<= u64> u64>=
+      s64-not s64+ s64- s64* s64-and s64-or s64-xor s64-mulh s64-shl s64-sar s64= s64< s64<= s64> s64>=
+      to-u64 to-s64 word->i64-checked word->int)))
 
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
 (def xae-dispatch-word (bname arg-vals genv)
@@ -168,4 +201,23 @@
     (u64<= (xae-w2 arg-vals "u64<=" u64<=))
     (u64> (xae-w2 arg-vals "u64>" u64>))
     (u64>= (xae-w2 arg-vals "u64>=" u64>=))
+    (s64-not (u64->i64 (xae-w1 arg-vals "s64-not" u64-not)))
+    (s64+ (u64->i64 (xae-w2 arg-vals "s64+" u64+)))
+    (s64- (u64->i64 (xae-w2 arg-vals "s64-" u64-)))
+    (s64* (u64->i64 (xae-w2 arg-vals "s64*" u64*)))
+    (s64-and (u64->i64 (xae-w2 arg-vals "s64-and" u64-and)))
+    (s64-or (u64->i64 (xae-w2 arg-vals "s64-or" u64-or)))
+    (s64-xor (u64->i64 (xae-w2 arg-vals "s64-xor" u64-xor)))
+    (s64-mulh (xae-w2 arg-vals "s64-mulh" xae-s64-mulh))
+    (s64-shl (u64->i64 (xae-w2 arg-vals "s64-shl" u64-shl)))
+    (s64-sar (u64->i64 (xae-w2 arg-vals "s64-sar" u64-sar)))
+    (s64= (progn (xae-arity2 arg-vals "s64=") (= (u64->i64 (car arg-vals)) (u64->i64 (cadr arg-vals)))))
+    (s64< (progn (xae-arity2 arg-vals "s64<") (< (u64->i64 (car arg-vals)) (u64->i64 (cadr arg-vals)))))
+    (s64<= (progn (xae-arity2 arg-vals "s64<=") (<= (u64->i64 (car arg-vals)) (u64->i64 (cadr arg-vals)))))
+    (s64> (progn (xae-arity2 arg-vals "s64>") (> (u64->i64 (car arg-vals)) (u64->i64 (cadr arg-vals)))))
+    (s64>= (progn (xae-arity2 arg-vals "s64>=") (>= (u64->i64 (car arg-vals)) (u64->i64 (cadr arg-vals)))))
+    (to-u64 (xae-w1 arg-vals "to-u64" u64))
+    (to-s64 (xae-w1 arg-vals "to-s64" u64->i64))
+    (word->i64-checked (xae-word-to-i64-checked (xae-arity1 arg-vals "word->i64-checked")))
+    (word->int (let ((w (xae-arity1 arg-vals "word->int"))) (if (and (numberp w) (not (f64p w))) w (xae-raise "Expected integer"))))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))

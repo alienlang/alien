@@ -485,8 +485,8 @@
 ;; Shared frontend tail: with no newtype, today's `-O2` precheck, transforms and type pass byte for byte; with one,
 ;; nominal checks and erasure first, then a rebuilt `-O2` table, the `-O2` steps on the erased module and the
 ;; final type pass. Returns `(module . deferred-check)` like `xa-air-prep-cmod-tail`.
-(def xa-nte-stage (mod1c mres0 o2 pre-done defer-gtyp) (!jit !try)
-  (let* ((tt (xa-cmod-typtbl mod1c)) (st (if (null tt) nil (car (cdr tt)))))
+(def xa-nte-stage (mod1c0 mres0 o2 pre-done defer-gtyp) (!jit !try)
+  (let* ((mod1c (xa-word-tc-mod mod1c0)) (tt (xa-cmod-typtbl mod1c)) (st (if (null tt) nil (car (cdr tt)))))
     (if (null (xa-nte-needed-p st))
       (let* ((mod1pre (if o2 (xa-o2-precheck-mod-with mod1c mres0) mod1c))
              (mod1t0 (if o2 (nth 0 (xa-o2-transform-mod-mres-opts mod1pre mres0 pre-done)) mod1pre))

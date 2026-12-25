@@ -1,0 +1,128 @@
+#!/usr/bin/env alien-run
+;;; Wave S2.2b: AIR-L I1/I2 & MIR M2 negative/positive verifier tests (`alien-ir-verify`) + `alien-lean` word ops.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Clean `fs-word` AIR-L module with raw `i64` ops (must PASS `alien-ir-verify`).
+(def- good-air-word () -> str
+  (cat
+    "(air-module fs_word_ok\n"
+    "  (attrs freestanding fs-word)\n"
+    "  (func add_mix ((a i64) (b i64)) -> (i64)\n"
+    "    (attrs raw-mv)\n"
+    "    (block entry ((a i64) (b i64))\n"
+    "      (= (s i64) (l.add a b))\n"
+    "      (= (h i64) (l.mulh a b))\n"
+    "      (= (r i64) (l.xor s h))\n"
+    "      (ret r))))\n"))
+
+;; Negative I1a: raw word module using GC heap allocation `l.alloc` (must FAIL `alien-ir-verify` with I1).
+(def- bad-air-i1-gc () -> str
+  (cat
+    "(air-module fs_word_i1_gc\n"
+    "  (attrs freestanding fs-word)\n"
+    "  (func leak ((a i64)) -> (i64)\n"
+    "    (block entry ((a i64))\n"
+    "      (= (p ptr) (l.alloc (i 16) (i 0)))\n"
+    "      (ret a))))\n"))
+
+;; Negative I1b: raw word module using `l.val.from.i64` (must FAIL `alien-ir-verify`).
+(def- bad-air-i1 () -> str
+  (cat
+    "(air-module fs_word_i1_bad\n"
+    "  (attrs freestanding fs-word)\n"
+    "  (func leak ((a i64)) -> (val)\n"
+    "    (block entry ((a i64))\n"
+    "      (= (v val) (l.val.from.i64 a))\n"
+    "      (ret v))))\n"))
+
+;; Negative I2: box helper TWO calls away (`word_fn -> mid_helper -> box_helper -> rt_fs_u64_to_val`),
+;; verifying module-wide I2 catches indirect boxing by a helper (must FAIL `alien-ir-verify`).
+(def- bad-air-i2-2hops () -> str
+  (cat
+    "(air-module fs_word_i2_bad\n"
+    "  (attrs freestanding fs-word)\n"
+    "  (func box_helper ((x i64)) -> (val)\n"
+    "    (block entry ((x i64))\n"
+    "      (= (v val) (call.rt (sym rt_fs_u64_to_val) x))\n"
+    "      (ret v)))\n"
+    "  (func mid_helper ((x i64)) -> (val)\n"
+    "    (block entry ((x i64))\n"
+    "      (= (v val) (call (sym box_helper) x))\n"
+    "      (ret v)))\n"
+    "  (func word_fn ((a i64)) -> (val)\n"
+    "    (block entry ((a i64))\n"
+    "      (= (v val) (call (sym mid_helper) a))\n"
+    "      (ret v))))\n"))
+
+;; Negative M2: x86-64 MIR dump calling `rt_fs_u64_to_val` under `--strict-unpriv` (must FAIL).
+(def- bad-mir-m2 () -> str
+  (cat
+    "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
+    "  ((\"xfn_bad_m2\" 0 0 t\n"
+    "    ((0 \"xfn_bad_m2\")\n"
+    "     (9 \"rt_fs_u64_to_val\")\n"
+    "     (21)))))\n"))
+
+;; Negative M1: x86-64 MIR dump storing raw untagged word `1` into counted GC root slot `[rbp - 8]` (must FAIL).
+(def- bad-mir-m1 () -> str
+  (cat
+    "(xa-air-mir-dump \"x64\" nil nil\n"
+    "  ((\"xfn_bad_m1\" 1 16 t\n"
+    "    ((0 \"xfn_bad_m1\")\n"
+    "     (18 5) (1 5 4) (12 4 16)\n"
+    "     (4 0 1) (3 5 -8 0)\n"
+    "     (9 \"rt_gc_entry\")\n"
+    "     (11 4 16) (19 5) (21)))))\n"))
+
+;; Alien source for `alien-lean` word-op extraction check.
+(def- lean-word-src () -> str
+  (cat
+    "(def s64-demo ((a s64) (b s64)) -> s64\n"
+    "  (s64+ (s64-mulh a b) (s64-sar (s64-not a) 3)))\n"
+    "(def u64-demo ((a u64)) -> i64\n"
+    "  (word->i64-checked (to-u64 (word->int a))))\n"))
+
+(def- check-irv ((irv str) (wd str) (tag str) (text str) (extra (list str)) (want-ok bool) (want-sub str)) -> i64 (!fs !exec !io)
+  (let* ((p (cat wd "/" tag ".air"))
+         (_ (write-file p text))
+         (r (sh/exec-cmd (append (list irv "--air-file" p) extra) ""))
+         (ok (fx= (at r 0) 0))
+         (out (cat (at r 1) (at r 2)))
+         (sub-ok (or (fx= (len want-sub) 0) (fx>= (string-find out want-sub 0) 0))))
+    (if (and (eq ok want-ok) sub-ok)
+      (progn (print (cat "[PASS] ir-verify " tag)) 0)
+      (progn (print (cat "[FAIL] ir-verify " tag ": rc=" (str (at r 0)) " out=" out)) 1))))
+
+(def main () -> i64 (!fs !exec !io)
+  (let* ((wd (sh/mktemp-dir "s22b-irv"))
+         (irv "build/alien-ir-verify")
+         (lean-bin "build/alien-lean")
+         (f0 (check-irv irv wd "good_fs_word" (good-air-word) '() t ""))
+         (f1a (check-irv irv wd "bad_i1_gc_safepoint" (bad-air-i1-gc) '() nil "I1"))
+         (f1b (check-irv irv wd "bad_i1_val_from_i64" (bad-air-i1) '() nil "l.val.from.i64"))
+         (f2 (check-irv irv wd "bad_i2_box_2hops" (bad-air-i2-2hops) '() nil "I2"))
+         (f3a (check-irv irv wd "bad_m1_raw_in_root" (bad-mir-m1) '("--strict-unpriv") nil ""))
+         (f3b (check-irv irv wd "bad_m2_strict_unpriv" (bad-mir-m2) '("--strict-unpriv") nil "rt_fs_u64_to_val"))
+         ;; Verify `alien-lean` extracts `s64*` + conversions cleanly.
+         (lsp (cat wd "/lean_words.aln"))
+         (lout (cat wd "/lean_words.lean"))
+         (_ (write-file lsp (lean-word-src)))
+         (rl (sh/exec-cmd (list lean-bin "--file" lsp "--out" lout) ""))
+         (f4 (if (fx= (at rl 0) 0)
+               (let ((lt (read-file lout)))
+                 (if (and (fx>= (string-find lt "aS64Add" 0) 0)
+                          (fx>= (string-find lt "aS64MulH" 0) 0)
+                          (fx>= (string-find lt "aS64Sar" 0) 0)
+                          (fx>= (string-find lt "aS64Not" 0) 0)
+                          (fx>= (string-find lt "aWordToI64Checked" 0) 0))
+                   (progn (print "[PASS] alien-lean emits exact s64 & word-conversion semantics") 0)
+                   (progn (print "[FAIL] alien-lean output missing expected s64/word defs") 1)))
+               (progn (print (cat "[FAIL] alien-lean failed: " (at rl 1) (at rl 2))) 1)))
+         (tot (fx+ f0 (fx+ f1a (fx+ f1b (fx+ f2 (fx+ f3a (fx+ f3b f4))))))))
+    (sh/rm-rf wd)
+    (if (fx= tot 0)
+      (progn (print "s2_2b_word_verify_test: ALL PASS") 0)
+      (progn (print (cat "s2_2b_word_verify_test: FAILED " (str tot))) (error "word verify test failed")))))
+(main)

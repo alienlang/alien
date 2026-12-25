@@ -157,3 +157,76 @@
     ((23 24 25 26) (cons 2 0))
     ((30 31 32 33 44 45 51 52 65 66 67 68) (cons 2 1))
     (else (cons 3 1))))
+
+;;; ============================================================================
+;;; 5. Wave S2.2b: AIR-L Word Invariants I1 (Isolation) & I2 (Module-Wide No-Box)
+;;; ============================================================================
+
+;; True when `(air-module ...)` carries `"fs-word"` in its `(attrs ...)` list.
+(def- xav-word-mod-has-attr-p (items)
+  (cond
+    ((not (pairp items)) nil)
+    ((and (pairp (car items)) (equal (xav-air-id (car (car items))) "attrs")
+          (xav-word-sym-in-p (cdr (car items)) "fs-word")) t)
+    (t (xav-word-mod-has-attr-p (cdr items)))))
+
+(def- xav-word-sym-in-p (xs want)
+  (cond ((not (pairp xs)) nil)
+        ((equal (xav-air-id (car xs)) want) t)
+        (t (xav-word-sym-in-p (cdr xs) want))))
+
+;; True when runtime symbol `s` is a forbidden box/tag helper under S2.2b I2 / M2.
+(def xav-word-box-rt-p ((s str)) -> bool
+  (or (equal s "rt_fs_u64_to_val") (equal s "rt_fs_i64_to_val")
+      (equal s "rt_w1d_u64_to_val") (equal s "rt_w1d_i64_to_val")
+      (equal s "rt_u64_to_val") (equal s "rt_i64_to_val")
+      (equal s "rt_ffi_u64_to_val") (equal s "rt_ffi_i64_to_val")
+      (equal s "rt_ffi_ptr_add") (equal s "rt_ffi_read_ptr")
+      (equal s "rt_ffi_read_u64") (equal s "rt_ffi_read_u64_be")
+      (equal s "rt_ffi_read_i64")))
+
+;; Extract callee symbol string from `(sym <name>)` operand, or `""`.
+(def- xav-word-sym-opnd (opnd) -> str
+  (if (and (pairp opnd) (equal (xav-air-id (car opnd)) "sym") (pairp (cdr opnd)))
+    (xav-air-id (cadr opnd)) ""))
+
+;; Audit one AIR-L instruction/terminator list of `fnm` for I1 (raw/root isolation) and I2 (no box helpers).
+(def- xav-word-audit-blk-forms (forms (fnm str)) -> str
+  (if (not (pairp forms)) ""
+    (let ((f (car forms)))
+      (if (not (pairp f))
+        (xav-word-audit-blk-forms (cdr forms) fnm)
+        (let* ((hd (xav-air-id (car f)))
+               (rhs (if (and (equal hd "=") (pairp (cdr f)) (pairp (cdr (cdr f)))) (nth 2 f) f))
+               (op (if (pairp rhs) (xav-air-id (car rhs)) ""))
+               (cn (if (and (or (equal op "call.rt") (equal op "tailcall.rt")) (pairp (cdr rhs)))
+                     (xav-word-sym-opnd (cadr rhs)) "")))
+          (cond
+            ((or (equal op "l.val.from.i64") (equal op "l.gc.safepoint") (equal op "l.alloc") (equal op "l.store.wb"))
+             (cat "S2.2b I1 violation in " fnm ": forbidden raw/GC op " op))
+            ((and (fx> (len cn) 0) (xav-word-box-rt-p cn))
+             (cat "S2.2b I2 violation in " fnm ": forbidden box/tag helper " cn))
+            (t (xav-word-audit-blk-forms (cdr forms) fnm))))))))
+
+;; Walk all `(block ...)` forms in function `fn-form`.
+(def- xav-word-audit-fn-blks (items (fnm str)) -> str
+  (if (not (pairp items)) ""
+    (let ((it (car items)))
+      (if (and (pairp it) (equal (xav-air-id (car it)) "block") (pairp (cdr it)) (pairp (cdr (cdr it))))
+        (let ((e (xav-word-audit-blk-forms (cdr (cdr (cdr it))) fnm)))
+          (if (fx> (len e) 0) e (xav-word-audit-fn-blks (cdr items) fnm)))
+        (xav-word-audit-fn-blks (cdr items) fnm)))))
+
+;; Walk all functions in an `fs-word` AIR-L module enforcing I1 and module-wide transitive I2.
+(def- xav-word-audit-fns (fns) -> str
+  (if (not (pairp fns)) ""
+    (let* ((fn (car fns)) (fnm (if (pairp (cdr fn)) (xav-air-id (cadr fn)) "?"))
+           (e (xav-word-audit-fn-blks (cdr (cdr fn)) fnm)))
+      (if (fx> (len e) 0) e (xav-word-audit-fns (cdr fns))))))
+
+;; Public entry for `xav-air-verify-mod-ex`: verify I1 & module-wide I2 on any `fs-word` AIR-L module.
+(def xav-word-verify-air-mod (mod-form fns)
+  (if (not (xav-word-mod-has-attr-p (cdr (cdr mod-form))))
+    (values t "OK")
+    (let ((e (xav-word-audit-fns fns)))
+      (if (fx> (len e) 0) (values nil e) (values t "OK")))))

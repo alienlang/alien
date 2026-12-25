@@ -678,6 +678,7 @@
   (if (fx< (len name) 2)
     nil
     (case (at name 1)
+      (54 (xa-bi-tbl name " s64-not:1 s64+:2:s64_add s64-:2:s64_sub s64*:2:s64_mul s64-and:2 s64-or:2 s64-xor:2 s64-mulh:2 s64-shl:2 s64-sar:2 s64=:2:s64_eq s64<:2:s64_lt s64<=:2:s64_le s64>:2:s64_gt s64>=:2:s64_ge "))
       (116 (xa-builtin-info-st name))
       (104
         (cond
@@ -722,13 +723,13 @@
 (def- xa-builtin-info-o (name)
   (xa-bi-tbl name " otel-span-set-status:2:rt_otel_set_status:rt_clo_otel_set_status otel-ctx-get:0:rt_otel_ctx_get:rt_clo_otel_ctx_get otel-ctx-tracestate:0:rt_otel_ctx_ts:rt_clo_otel_ctx_ts otel-ctx-baggage:0:rt_otel_ctx_bag:rt_clo_otel_ctx_bag otel-claim-drain-cap:0:rt_otel_claim_drain_cap:rt_clo_otel_claim_drain_cap otel-release-drain-cap:1:rt_otel_release_drain_cap:rt_clo_otel_release_drain_cap otel-set-sampler-cfg:3:rt_otel_set_sampler_cfg:rt_clo_otel_set_sampler_cfg otel-ring-drain:2:rt_otel_ring_drain:rt_clo_otel_ring_drain otel-provider-activate:3:rt_otel_provider_activate:rt_clo_otel_provider_activate otel-provider-begin-shutdown:1:rt_otel_provider_begin_shutdown:rt_clo_otel_provider_begin_shutdown otel-provider-finish-shutdown:3:rt_otel_provider_finish_shutdown:rt_clo_otel_provider_finish_shutdown otel-flush-fence-begin:1:rt_otel_flush_fence_begin:rt_clo_otel_flush_fence_begin otel-flush-fence-check:2:rt_otel_flush_fence_check:rt_clo_otel_flush_fence_check otel-ring-drain-op:2:rt_otel_ring_drain_op:rt_clo_otel_ring_drain_op otel-ack-export-op:2:rt_otel_ack_export_op:rt_clo_otel_ack_export_op otel-finish-shutdown-op:3:rt_otel_finish_shutdown_op:rt_clo_otel_finish_shutdown_op otel-stats-snapshot:1:rt_otel_stats_snapshot:rt_clo_otel_stats_snapshot otel-refresh-clock-offset:1:rt_otel_refresh_clock_offset:rt_clo_otel_refresh_clock_offset otel-seed-prng:2:rt_otel_seed_prng:rt_clo_otel_seed_prng otel-allow-degraded-prng:1:rt_otel_allow_degraded_prng:rt_clo_otel_allow_degraded_prng otel-incarnation-status:1:rt_otel_incarnation_status:rt_clo_otel_incarnation_status otel-after-fork:0:rt_otel_after_fork:rt_clo_otel_after_fork "))
 
-;; Builtin table partition (`t*`): Layer A OpenTelemetry span-event/attr/link emitters.
+;; Builtin table partition (`t*`): Layer A OpenTelemetry span-event/attr/link emitters and word conversions.
 (def- xa-builtin-info-t (name)
-  (xa-bi-tbl name " trace-event:2:rt_otel_trace_event:rt_clo_otel_trace_event trace-attr:1:rt_otel_trace_attr:rt_clo_otel_trace_attr trace-link:3:rt_otel_trace_link:rt_clo_otel_trace_link "))
+  (xa-bi-tbl name " to-u64:1 to-s64:1 trace-event:2:rt_otel_trace_event:rt_clo_otel_trace_event trace-attr:1:rt_otel_trace_attr:rt_clo_otel_trace_attr trace-link:3:rt_otel_trace_link:rt_clo_otel_trace_link "))
 
-;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, `future`, `unwind-protect`, and `--otel`.
+;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, `future`, `unwind-protect`, `--otel`, and word conversions.
 (def- xa-builtin-info-under (name)
-  (xa-bi-tbl name " __xa_recv_stash_take:0:recv_stash_take __xa_recv_stash_put:1:recv_stash_put __xa_recv_deadline:1:recv_deadline __xa_recv_mbox_raw:1:recv_mbox_raw __xa_par_run:1:par_run __xa_par_vec:-1:vec __xa_par_ref:2:vec_ref __xa_future:1:future __xa_unwind_protect:2:rt_b_unwind_protect:rt_b_unwind_protect __xa_defer_new:0:rt_b_defer_new:rt_b_defer_new __xa_defer_push:2:rt_b_defer_push:rt_b_defer_push __xa_otel_span_enter:0:rt_otel_span_enter:rt_otel_span_enter __xa_otel_span_commit:4:rt_otel_span_commit:rt_otel_span_commit __xa_otel_ctx_enter:3:rt_otel_ctx_enter:rt_otel_ctx_enter __xa_otel_ctx_install_root:3:rt_otel_ctx_install_root:rt_otel_ctx_install_root __xa_otel_sync_op_enter:1:rt_otel_sync_op_enter:rt_otel_sync_op_enter "))
+  (xa-bi-tbl name " __xa_recv_stash_take:0:recv_stash_take __xa_recv_stash_put:1:recv_stash_put __xa_recv_deadline:1:recv_deadline __xa_recv_mbox_raw:1:recv_mbox_raw __xa_par_run:1:par_run __xa_par_vec:-1:vec __xa_par_ref:2:vec_ref __xa_future:1:future __xa_unwind_protect:2:rt_b_unwind_protect:rt_b_unwind_protect __xa_defer_new:0:rt_b_defer_new:rt_b_defer_new __xa_defer_push:2:rt_b_defer_push:rt_b_defer_push __xa_otel_span_enter:0:rt_otel_span_enter:rt_otel_span_enter __xa_otel_span_commit:4:rt_otel_span_commit:rt_otel_span_commit __xa_otel_ctx_enter:3:rt_otel_ctx_enter:rt_otel_ctx_enter __xa_otel_ctx_install_root:3:rt_otel_ctx_install_root:rt_otel_ctx_install_root __xa_otel_sync_op_enter:1:rt_otel_sync_op_enter:rt_otel_sync_op_enter __xa_u64_to_i64_chk:1:u64_to_i64_chk __xa_s64_to_i64_chk:1:s64_to_i64_chk __xa_word_to_int_u:1:word_to_int_u __xa_word_to_int_s:1:word_to_int_s "))
 
 ;; First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 (def xa-builtin-info (name)
@@ -787,6 +788,8 @@
         (cond
           ((equal name "write-file") (list 2 "rt_b_write_file" "rt_clo_write_file"))
           ((equal name "write-stdout") (list 1 "rt_b_write_stdout" "rt_clo_write_stdout"))
+          ((equal name "word->i64-checked") (list 1 "rt_b_word_to_i64_checked" "rt_clo_word_to_i64_checked"))
+          ((equal name "word->int") (list 1 "rt_b_word_to_int" "rt_clo_word_to_int"))
           (t nil)))
       (120
         (cond
@@ -925,11 +928,12 @@
 ;; of `xa-builtin-type-name-p`, which is what guards declaration names.
 (def xa-num-prim-name-p (s) (or (equal s "num") (equal s "number")))
 
-;; True for every name a type annotation resolves to a primitive: the builtin type names plus `num` and
-;; `number`. This is the predicate a type-parameter name is rejected against, so `(trait (Ord num) ...)`,
-;; `(def (pick (num Ord)) ...)` and `(impl ((num Show)) ...)` are refused exactly as `alien-eval` and
-;; `alien-verify` refuse them.
-(def xa-prim-type-name-p (s) (or (xa-builtin-type-name-p s) (xa-num-prim-name-p s)))
+;; True for the S2.2b compile-time word type names (`u64`, `s64`).
+(def xa-word-prim-name-p (s) (or (equal s "u64") (equal s "s64")))
+
+;; True for every name a type annotation resolves to a primitive: the builtin type names plus `num`, `number`,
+;; `u64`, and `s64`. This is the predicate a type-parameter name is rejected against.
+(def xa-prim-type-name-p (s) (or (xa-builtin-type-name-p s) (xa-num-prim-name-p s) (xa-word-prim-name-p s)))
 
 ;; True when the program declares a struct, ADT or type alias named `s`. The normalizer is handed two shapes
 ;; of declaration table: the `__typ_decl:` map macro expansion builds, and the `struct:` / `data:` /
@@ -942,12 +946,11 @@
       (not (null (xa-sb-has-p (cat "data:" s) stbl)))
       (not (null (xa-sb-has-p (cat "struct:" s) stbl))))))
 
-;; True when `s` names a primitive *here*: as `xa-prim-type-name-p`, except that a `num` or `number` the
-;; program declares a struct, ADT or alias for resolves to that declaration instead. Recognition sites ask
-;; this one so a user `(struct Num (v i64))` shadows the primitive cleanly.
+;; True when `s` names a primitive *here*: as `xa-prim-type-name-p`, except that a `Num`/`U64` declaration
+;; resolves to that declaration instead.
 (def xa-prim-type-name-in-p (s stbl isstypes)
   (or (xa-builtin-type-name-p s)
-    (and (xa-num-prim-name-p s)
+    (and (or (xa-num-prim-name-p s) (xa-word-prim-name-p s))
       (null (xa-lookup-tdecl-info s stbl isstypes))
       (null (xa-tdecl-any-p s stbl)))))
 
@@ -1691,7 +1694,7 @@
             0)
            ;; A declared `Num` struct, ADT or alias shadows the `num` primitive, exactly as it shadows it
            ;; everywhere else a signature names it, so the declaration is consulted before the spelling.
-           ((and (xa-num-prim-name-p s)
+           ((and (or (xa-num-prim-name-p s) (xa-word-prim-name-p s))
               (or (not (null (xa-lookup-tdecl-info s stbl isstypes))) (xa-tdecl-any-p s stbl)))
             (cat "struct:" s))
            (t (xa-norm-sym-type s)))))
@@ -1732,9 +1735,9 @@
                (110 (cond ((equal s "nil") 'any) ((or (equal s "num") (equal s "number")) "num") (t nil)))
                (112 (cond ((equal s "pair") "pair") ((equal s "pvec") "pvec") ((equal s "pid") "pid") (t nil)))
                (115 (cond ((or (equal s "str") (equal s "string")) "str") ((or (equal s "sym") (equal s "symbol")) "sym")
-                          ((equal s "slice") "slice") ((equal s "strbuf") "strbuf") (t nil)))
+                          ((equal s "slice") "slice") ((equal s "strbuf") "strbuf") ((equal s "s64") "s64") (t nil)))
                (116 (if (equal s "t") 'any nil))
-               (117 (if (equal s "u8-vec") "u8-vec" nil))
+               (117 (cond ((equal s "u64") "u64") ((equal s "u8-vec") "u8-vec") (t nil)))
                (118 (if (or (equal s "vec") (equal s "vector")) "vec" nil))
                (else nil)))))
     (cond ((eq r 'any) 0) ((not (null r)) r) (t (cat "struct:" s)))))
@@ -1786,6 +1789,7 @@
 ;; Gradual type compatibility predicate for non-optional base types: `any` matches all, structs/tuples match `vec`, and `list`/`pair` interoperate.
 (def- xa-typ-compat-core-p (t1 t2)
   (cond
+    ((or (equal t1 "u64") (equal t2 "u64") (equal t1 "s64") (equal t2 "s64")) (equal t1 t2))
     ((or (equal t1 0) (equal t2 0)) t)
     ((equal t1 t2) t)
     ((xa-typ-num-widen-ok-p t1 t2) t)
@@ -1802,6 +1806,7 @@
 ;; descriptors stay permissive here (one matching member suffices); `xa-gtyp-check-mod-lim` applies the precise rule.
 (def xa-typ-compat-p (t1 t2)
   (cond
+    ((or (equal t1 "u64") (equal t2 "u64") (equal t1 "s64") (equal t2 "s64")) (equal t1 t2))
     ((or (equal t1 0) (equal t2 0)) t)
     ((and (equal t1 "nil") (xa-norm-or-desc-p t2)) (xa-typ-nil-ok-some-p (cdr t2)))
     ((xa-norm-or-desc-p t2) (xa-typ-compat-into-some-p (cdr t2) t1))
@@ -1944,6 +1949,8 @@
     (111 "pvec")
     (112 "vec")
     (113 "pid")
+    (117 "u64")
+    (118 "s64")
     (else 0)))
 
 ;; Looks up `hname` in a partitioned `" name:AT "` table and decodes its return type if `argc` matches, else 0.
@@ -1957,7 +1964,7 @@
 (def- xa-typ-ret-subtbl ((c0 i64) (c1 i64) (n i64))
   (case c0
     ((60 61 62) " <:2s <=:2s =:2s >:2s >=:2s ")
-    ((95 97 100 103 104 116 120) " __xa_par_vec:*p __xa_par_run:1p adler32-combine:3r adler32-update:4r del:2n gc-trim!:0r has:2s hmac-sha256:2t try-parse-lisp:1p xa-jit-sandbox:*p xa-jit-sandbox-stats:*p xa-jit-sandbox-isolated:*p ")
+    ((95 97 100 103 104 116 119 120) " __xa_par_vec:*p __xa_par_run:1p __xa_u64_to_i64_chk:1r __xa_s64_to_i64_chk:1r __xa_word_to_int_u:1a __xa_word_to_int_s:1a adler32-combine:3r adler32-update:4r del:2n gc-trim!:0r has:2s hmac-sha256:2t to-u64:1u to-s64:1v try-parse-lisp:1p word->i64-checked:1r word->int:1a xa-jit-sandbox:*p xa-jit-sandbox-stats:*p xa-jit-sandbox-isolated:*p ")
     (98 " byte:2r bytes-skip-ws:2r bytes-scan-atom:2r bytes-find-html-special:2r bytes-find-byte:3r bytes-crc32c:3r bytes-find-json-special:3r bytes-skip-json-ws:3r bytes-find-byte-in:4r bytes-span-eq:3s bytes-concat:1t bytes-from-tvec:3t bytes-to-f64-vec:3f bytes-to-f32-vec:3g bytes-to-i64-vec:3h bytes-to-i32-vec:3i ")
     (99 " char-code:1r char-code-at:2r crc32c-u8-vec:4r crc32c-str:4r crc32-ieee-u8-vec:4r crc32-ieee-str:4r cat:*t ")
     (101 (if (fx< n 11) nil " ext-bytes-len:1r ext-bytes-u8-at:2r ext-bytes-u16-at:2r ext-bytes-u32-at:2r ext-bytes-crc32c:4r ext-bytes-cmp-str-range:4r ext-bytes-eq-str-at:3s ext-bytes-f32-certify-slab:5s ext-bytes-p:1s ext-bytes-eq:2s ext-bytes-to-str:3t ext-bytes-i64-at:2a ext-bytes-u64-at:2a ext-bytes-from-str:1b ext-bytes-slice:3b ext-bytes-f32-dot-at:4e ext-bytes-f32-l2-at:4e ext-bytes-f32-dot-batch:9f ext-bytes-f32-beam-search:4f "))
@@ -1975,9 +1982,11 @@
            " map-len:1r mapp:1s map-has:2s make-map:0n map-from-pairs:1n map-del:2n map-merge:2n map-put:3n make-pid:2q mmap-file:1t "))
     (110 " null:1s not:1s numberp:1s number-to-string:1t ")
     (112 (if (fx< n 4) nil " pvec-len:1r pairp:1s pvecp:1s pidp:1s pvec-empty:0o pvec-push:2o pvec-set:3o pmap-vec:2p "))
-    (115 (if (or (fx= c1 116) (fx= c1 117))
-           " string-length:1r strbuf-len:1r string-find:3r stringp:1s strbufp:1s string-append:*t string-downcase:1t str:1t strbuf-to-str:1t string-ref:2t strbuf-new:1d strbuf-clear!:1d string-to-symbol:1l substring:3t sub:3t "
-           " sys-wall-seconds:0r sys-eaccess-x-status:1r sys-fd-read-ptr:3r sys-fd-read-exact-ptr:3r sys-fd-write-ptr:3r sys-fd-write-bytes:4r symbolp:1s sys-eaccess-x:1s symbol-to-string:1t sys-fd-read-bytes:2j sym:1l secret-slot-aes128-hp-mask5:3r secret-slot-live-p:1s self:0q shm-ring-close:1s sha256:1t slice-len:1r slice-ref:2r slicep:1s slice-eq:2s slice-to-string:1t slice-to-symbol:1l slice:3m spawn:2q "))
+    (115 (cond
+           ((fx= c1 54) " s64-not:1v s64+:2v s64-:2v s64*:2v s64-and:2v s64-or:2v s64-xor:2v s64-mulh:2v s64-shl:2v s64-sar:2v s64=:2s s64<:2s s64<=:2s s64>:2s s64>=:2s ")
+           ((or (fx= c1 116) (fx= c1 117))
+            " string-length:1r strbuf-len:1r string-find:3r stringp:1s strbufp:1s string-append:*t string-downcase:1t str:1t strbuf-to-str:1t string-ref:2t strbuf-new:1d strbuf-clear!:1d string-to-symbol:1l substring:3t sub:3t ")
+           (t " sys-wall-seconds:0r sys-eaccess-x-status:1r sys-fd-read-ptr:3r sys-fd-read-exact-ptr:3r sys-fd-write-ptr:3r sys-fd-write-bytes:4r symbolp:1s sys-eaccess-x:1s symbol-to-string:1t sys-fd-read-bytes:2j sym:1l secret-slot-aes128-hp-mask5:3r secret-slot-live-p:1s self:0q shm-ring-close:1s sha256:1t slice-len:1r slice-ref:2r slicep:1s slice-eq:2s slice-to-string:1t slice-to-symbol:1l slice:3m spawn:2q ")))
     (117 " u8-vec-len:1r u8-vec-sum:1r u8-vec-ref:2r u8-vec-find:3r u8-vec-eq16-mask:3r u8-vecp:1s u8-vec-eq-range:5s u8-vec-hamming-rows:6f u8-vec-adc-rows:6f u8-vec-resample-h:8i u8-vec-from-list:1j u8-vec-make:2j u8-vec-set:3j u8-vec-set-u16:3j u8-vec-set-u32:3j u8-vec-set-u56:3j u8-vec-set-u64:3j u8-vec-fill:4j u8-vec-copy-str-2d:5j u8-vec-copy:5j u8-vec-lut256:6j u8-vec-swizzle4:6j u8-vec-vp8-lpf:6j u8-vec-deinterleave:7j u8-vec-interleave:7j u8-vec-blit-2d:8j u8-vec-byte-op:8j u8-vec-macc-u8:8j u8-vec-resample-v16:8j u8-vec-png-unfilter-row:9j unix-close:1s unix-write:2s ")
     (118 " vec-len:1r vecp:1s vec:*p vec-set:3p ")
     (else nil)))

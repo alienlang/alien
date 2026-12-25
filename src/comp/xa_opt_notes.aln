@@ -457,7 +457,7 @@
                     (xa-air-mod-attrs hmod3a))
                   hmod3a))
          (hmod4 (if o0-p (xa-air-mk-mod (xa-air-mod-name hmod3) (xa-air-mod-data hmod3) (xa-air-mod-funcs hmod3) (cons "opt-o0" (xa-air-mod-attrs hmod3))) hmod3))
-         (hmod5 (if fs-p (xa-fsc-mark-hmod exps hmod4) hmod4))
+         (hmod5 (if fs-p (xa-word-fs-stamp-hmod cmod0 (xa-fsc-mark-hmod exps hmod4)) hmod4))
          (hmod (if (null shk)
                  (xa-air-mk-mod (xa-air-mod-name hmod5) (xa-air-mod-data hmod5) (xa-air-mod-funcs hmod5) (cons "no-shake" (xa-air-mod-attrs hmod5)))
                  (xa-air-hmod-apply-no-shake hmod5 cmod0)))

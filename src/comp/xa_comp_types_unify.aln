@@ -916,6 +916,8 @@
          (xa-gtyp-unify-loop-n rem (xa-gtyp-absorb-unk-deep (cdr pr) subst) n))
         ((and (equal t2 "__err__") (xa-gtyp-tag-p t1 "uv"))
          (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t1)) "__err__" subst) n))
+        ((or (xa-word-ty-p t1) (xa-word-ty-p t2))
+         (if (equal t1 t2) (xa-gtyp-unify-loop-n rem subst n) (cons nil subst)))
         ((or (null t1) (null t2) (equal t1 "__err__") (equal t2 "__err__"))
          (xa-gtyp-unify-loop-n rem subst n))
         ((eq t1 t2) (xa-gtyp-unify-loop-n rem subst n))
@@ -1320,7 +1322,7 @@
 ;; function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
 (def- xa-gtyp-eff-opaque-atom-ok-p (s)
   (or (xa-sym-lit-p s)
-    (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "strbuf" "ext-bytes" "mut-bytes" "pid")
+    (xa-str-in s "i64" "u64" "s64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "strbuf" "ext-bytes" "mut-bytes" "pid")
     (xa-str-in s "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")
     (xa-str-in s "vec" "list" "pvec" "map" "pair" "tuple" "future" "__err__")))
 

@@ -1398,7 +1398,7 @@
   (if (not (symbolp sym))
     nil
     (let ((s (string-downcase (str sym))))
-      (or (equal s "i64") (equal s "int") (equal s "fixnum") (equal s "num") (equal s "number")
+      (or (equal s "i64") (equal s "int") (equal s "fixnum") (equal s "u64") (equal s "s64") (equal s "num") (equal s "number")
           (equal s "f64") (equal s "float") (equal s "bool")
           (equal s "boolean") (equal s "str") (equal s "string")
           (equal s "sym") (equal s "symbol") (equal s "slice") (equal s "strbuf")
@@ -1416,7 +1416,7 @@
   (if (not (symbolp sym))
     nil
     (let ((s (string-downcase (str sym))))
-      (or (equal s "i64") (equal s "int") (equal s "fixnum") (equal s "num") (equal s "number")
+      (or (equal s "i64") (equal s "int") (equal s "fixnum") (equal s "u64") (equal s "s64") (equal s "num") (equal s "number")
           (equal s "f64") (equal s "float") (equal s "bool")
           (equal s "boolean") (equal s "str") (equal s "string")
           (equal s "sym") (equal s "symbol") (equal s "slice")
@@ -1433,8 +1433,9 @@
 ;; `(type num i64)` keeps working in `alien-eval` exactly as it does natively.
 (def xae-user-type-name-clash-p (sym) -> bool
   (and (xae-known-type-sym-p sym)
-       (let ((s (string-downcase (str sym))))
-         (not (or (equal s "num") (equal s "number"))))))
+       (let ((raw (str sym)) (s (string-downcase (str sym))))
+         (and (not (or (equal s "num") (equal s "number")))
+              (not (or (equal raw "U64") (equal raw "S64")))))))
 
 ;; Lists the container base types eligible for ! uniqueness/FBIP annotations.
 (def xae-type-fbip-base-p (s)

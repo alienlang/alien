@@ -1,0 +1,146 @@
+#!/usr/bin/env alien-run
+;;; Wave S2.2b: Positive & negative typechecker + strict non-gradual firewall tests for `u64` & `s64`.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Positive corpus exercising all `u64`/`s64` ops, conversions, bidirectional peer literals,
+;; hex constants >= 2^63, carry chains, backward-compatible `(u64+ 1 2)` -> `int`, shift-count matrix,
+;; two-armed `if` / exhaustive `cond`, and user shadowing of `to-u64`.
+(def- pos-corpus () -> str
+  (cat
+    "(def- add-mix ((a u64) (b u64)) -> u64\n"
+    "  (let* (((c u64) (u64-add-carry a b))\n"
+    "         ((s u64) (u64+ a b)))\n"
+    "    (u64+ (u64+ s c) 1)))\n"
+    "(def- peer-lit ((w u64)) -> u64 (u64+ 1 (u64+ w 0x8000000000000000)))\n"
+    "(def- s64-all ((a s64) (b s64) (k i64)) -> s64\n"
+    "  (let* (((x s64) (s64+ a b))\n"
+    "         ((y s64) (s64- x (s64* a b)))\n"
+    "         ((z s64) (s64-xor (s64-or (s64-and y (s64-not a)) 7) (s64-mulh a b)))\n"
+    "         ((w s64) (s64-sar (s64-shl z k) (to-s64 2))))\n"
+    "    (cond\n"
+    "      ((s64< w 0) (s64+ w (to-s64 0x8000000000000000)))\n"
+    "      ((s64<= w 10) (s64- w 1))\n"
+    "      ((s64> w 100) (s64+ w 1))\n"
+    "      ((s64>= w 50) w)\n"
+    "      (t (if (s64= w 25) 0 w)))))\n"
+    "(def- u64-shifts ((w u64) (ki i64) (ku u64)) -> u64\n"
+    "  (u64-rotr (u64-rotl (u64-sar (u64-shr (u64-shl w ki) ku) 3) 7) 1))\n"
+    "(def legacy-int () -> int (u64+ 1 2))\n"
+    "(def legacy-carry () -> i64 (u64-add-carry 1 2))\n"
+    "(def main-check () -> i64\n"
+    "  (let* (((u u64) (add-mix 0xffffffffffffffff 1))\n"
+    "         ((p u64) (peer-lit 5))\n"
+    "         ((s s64) (s64-all -9223372036854775808 3 4))\n"
+    "         ((sh u64) (u64-shifts 0x123456789abcdef0 4 (to-u64 4)))\n"
+    "         (li (legacy-int))\n"
+    "         (lc (legacy-carry))\n"
+    "         (ok1 (u64= u 2))\n"
+    "         (ok2 (= (word->int p) 9223372036854775814))\n"
+    "         (ok3 (= (word->i64-checked (to-s64 -1)) -1))\n"
+    "         (ok4 (= (word->i64-checked (to-u64 42)) 42))\n"
+    "         (ok5 (and (= li 3) (= lc 0) (not (u64= sh 0)) (not (s64= s 0)))))\n"
+    "    (if (and ok1 ok2 ok3 ok4 ok5) 42 0)))\n"
+    "(print (main-check))\n"))
+
+;; User-defined `to-u64` helper still shadows the builtin (Section 4.1 Compatibility).
+(def- shadow-corpus () -> str
+  (cat
+    "(def to-u64 ((x i64)) -> i64 (fx+ x 100))\n"
+    "(print (to-u64 7))\n"))
+
+;; All forbidden escape / firewall negative fixtures: `(tag flags src)` -- EVERY ONE must fail compilation.
+(def- neg-cases () -> (list (list any))
+  (list
+    (list "reserve-struct-u64" '() "(struct u64 ((v i64))) (print 1)\n")
+    (list "reserve-struct-s64" '() "(struct s64 ((v i64))) (print 1)\n")
+    (list "reserve-data-u64" '() "(data u64 (MkU i64)) (print 1)\n")
+    (list "reserve-type-s64" '() "(type s64 i64) (print 1)\n")
+    (list "word-to-any-unann" '() "(def f (x) x) (def g ((w u64)) -> any (f w)) (print 1)\n")
+    (list "any-to-word-unann" '() "(def f ((w u64)) -> u64 w) (def g (x) (word->i64-checked (f x))) (print 1)\n")
+    (list "word-ret-unann" '() "(def g ((w u64)) w) (print 1)\n")
+    (list "no-typecheck-word-to-any" '("--no-typecheck") "(def f (x) x) (def g ((w u64)) -> any (f w)) (print 1)\n")
+    (list "no-typecheck-mix-u64-s64" '("--no-typecheck") "(def g ((a u64) (b s64)) -> u64 (u64+ a b)) (print 1)\n")
+    (list "first-class-word-fn" '() "(def f ((w u64)) -> u64 w) (def g () (let ((h f)) (null h))) (print 1)\n")
+    (list "apply-word-fn" '() "(def f ((w u64)) -> u64 w) (def g () (apply f (list 1))) (print 1)\n")
+    (list "closure-capture-word" '() "(def g ((w u64)) (lambda () (word->i64-checked w))) (print 1)\n")
+    (list "lambda-word-param" '() "(def g () (lambda ((w u64)) (word->i64-checked w))) (print 1)\n")
+    (list "container-list-word" '() "(def g ((w u64)) (list w)) (print 1)\n")
+    (list "container-vec-word" '() "(def g ((w s64)) (vec w)) (print 1)\n")
+    (list "struct-field-word" '() "(struct S (x u64)) (print 1)\n")
+    (list "adt-field-word" '() "(data D (MkD s64)) (print 1)\n")
+    (list "opt-word-sig" '() "(def g ((w (? u64))) 0) (print 1)\n")
+    (list "values-word" '() "(def g ((w u64)) (values w 1)) (print 1)\n")
+    (list "mv-let-word" '() "(def g () (mv-let ((a u64)) (values 1) (word->i64-checked a))) (print 1)\n")
+    (list "one-armed-if-word" '() "(def g ((c bool) (w u64)) -> u64 (if c w)) (print 1)\n")
+    (list "and-word" '() "(def g ((c bool) (w u64)) (and c w)) (print 1)\n")
+    (list "or-word" '() "(def g ((c bool) (w s64)) (or c w)) (print 1)\n")
+    (list "cond-no-t-word" '() "(def g ((c bool) (w u64)) -> u64 (cond (c w))) (print 1)\n")
+    (list "if-cond-word" '() "(def g ((w u64)) -> i64 (if w 1 2)) (print 1)\n")
+    (list "generic-eq-word" '() "(def g ((a u64) (b u64)) -> bool (= a b)) (print 1)\n")
+    (list "generic-equal-word" '() "(def g ((a s64) (b s64)) -> bool (equal a b)) (print 1)\n")
+    (list "generic-lt-word" '() "(def g ((a u64) (b u64)) -> bool (< a b)) (print 1)\n")
+    (list "catch-return-word" '() "(def g ((w u64)) (catch-return (return-val w))) (print 1)\n")
+    (list "mix-u64-s64-add" '() "(def g ((a u64) (b s64)) -> u64 (u64+ a b)) (print 1)\n")
+    (list "mix-s64-u64-add" '() "(def g ((a s64) (b u64)) -> s64 (s64+ a b)) (print 1)\n")
+    (list "shift-u64-s64-cnt" '() "(def g ((a u64) (b s64)) -> u64 (u64-shl a b)) (print 1)\n")
+    (list "shift-s64-u64-cnt" '() "(def g ((a s64) (b u64)) -> s64 (s64-shl a b)) (print 1)\n")
+    (list "shift-lit-too-big" '() "(def g ((a u64)) -> u64 (u64-shl a 0x1000000000000000)) (print 1)\n")
+    (list "s64-hex-ge-2p63" '() "(def g ((a s64)) -> s64 (s64+ a 0x8000000000000000)) (print 1)\n")
+    (list "u64-neg-lit" '() "(def g ((a u64)) -> u64 (u64+ a -1)) (print 1)\n")
+    (list "legacy-u64-reject-word" '() "(def g ((a u64)) -> int (u64 a)) (print 1)\n")
+    (list "legacy-u64-to-i64-reject-word" '() "(def g ((a s64)) -> int (u64->i64 a)) (print 1)\n")
+    (list "implicit-i64-to-u64" '() "(def g ((x i64)) -> u64 (u64+ x 1)) (print 1)\n")
+    (list "export-c-u64-to-s64" '("--lib") "(def g ((x s64)) -> s64 x) (export-c \"g\" g ((x u64)) -> i64)\n")
+    (list "export-c-i64-to-u64" '("--lib") "(def g ((x u64)) -> u64 x) (export-c \"g\" g ((x i64)) -> u64)\n")
+    (list "word-to-int-freestanding" '("--lib" "--freestanding") "(def g ((x u64)) -> int (word->int x)) (export-c \"g\" g ((x u64)) -> i64)\n")))
+
+;; Run one negative fixture and verify compilation fails (non-zero rc).
+(def- run-neg ((alien str) (wd str) (cases (list (list any))) (idx i64) (fails i64)) -> i64 (!fs !exec !io)
+  (if (null cases) fails
+    (let* ((c (car cases)) (tag (nth 0 c)) (flags (nth 1 c)) (src (nth 2 c))
+           (sp (cat wd "/neg_" (str idx) ".aln"))
+           (op (cat wd "/neg_" (str idx) ".out"))
+           (is-lib (not (null (member "--lib" flags))))
+           (out-flag (if is-lib "--out-obj" "--out-elf"))
+           (_ (write-file sp src))
+           (r (sh/exec-cmd (append (list alien "--file" sp out-flag op) flags) "")))
+      (if (not (fx= (at r 0) 0))
+        (progn (print (cat "[PASS] reject " tag)) (run-neg alien wd (cdr cases) (fx+ idx 1) fails))
+        (progn (print (cat "[FAIL] expected rejection for " tag " but compiled cleanly"))
+               (run-neg alien wd (cdr cases) (fx+ idx 1) (fx+ fails 1)))))))
+
+;; Compile and run positive fixture on hosted native x86-64 AND `alien-eval`.
+(def- check-pos ((alien str) (eval-bin str) (wd str) (tag str) (src str) (want str)) -> i64 (!fs !exec !io)
+  (let* ((sp (cat wd "/" tag ".aln")) (bp (cat wd "/" tag ".bin"))
+         (_ (write-file sp src))
+         (rc (sh/exec-cmd (list alien "-O2" "--file" sp "--out-elf" bp) ""))
+         (f0 (if (fx= (at rc 0) 0)
+               (let ((rr (sh/exec-cmd (list bp) "")))
+                 (if (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) want))
+                   (progn (print (cat "[PASS] hosted " tag)) 0)
+                   (progn (print (cat "[FAIL] hosted " tag ": " (at rr 1) (at rr 2))) 1)))
+               (progn (print (cat "[FAIL] compile " tag ": " (at rc 1) (at rc 2))) 1)))
+         (re (sh/exec-cmd (list eval-bin "--eval-file" sp) ""))
+         (etext (at re 1))
+         (nl (string-find etext "\n" 0))
+         (eline (s/trim (if (fx>= nl 0) (sub etext 0 nl) etext)))
+         (f1 (if (and (fx= (at re 0) 0) (equal eline want))
+               (progn (print (cat "[PASS] alien-eval " tag)) 0)
+               (progn (print (cat "[FAIL] alien-eval " tag ": rc=" (str (at re 0)) " out=" eline " err=" (at re 2))) 1))))
+    (fx+ f0 f1)))
+
+(def main () -> i64 (!fs !exec !io)
+  (let* ((wd (sh/mktemp-dir "s22b-fw"))
+         (alien "build/alien")
+         (eval-bin "build/alien-eval")
+         (f0 (check-pos alien eval-bin wd "pos_words" (pos-corpus) "42"))
+         (f1 (check-pos alien eval-bin wd "shadow_to_u64" (shadow-corpus) "107"))
+         (f2 (run-neg alien wd (neg-cases) 0 0))
+         (tot (fx+ f0 (fx+ f1 f2))))
+    (sh/rm-rf wd)
+    (if (fx= tot 0)
+      (progn (print "s2_2b_word_firewall_test: ALL PASS") 0)
+      (progn (print (cat "s2_2b_word_firewall_test: FAILED " (str tot))) (error "firewall test failed")))))
+(main)
