@@ -1,7 +1,7 @@
 /* AlienOS Capstone Wave-1 live 4-vCPU KVM adversarial test runner (included by kcapstone.c).
- * Test logic, loops, non-atomic struct scans, and per-mode FSMs live in freestanding MIR-verified
- * Typed Alien-S (capstone_kt_w1_s.aln); C retains only cross-file helpers, locks/atomics, and
- * single-shot syscall dispatch. */
+ * Test logic lives in the capstone_kt_w1.aln script tables run by MIR-verified Typed Alien-S
+ * (capstone_kt_run_s.aln); C retains only cross-file helpers, locks/atomics, and single-shot
+ * syscall dispatch. */
 
 static u64 test_count_free_locked(i64 kind) {
   u64 rf = spin_lock_irqsave(&frame_lock);
@@ -106,7 +106,7 @@ _Noreturn void capstone_run_w1_test(u64 mode) {
   c.mode = mode;
   for (;;) {
     i64 act = kt_w1_step((u8 *)&c, (i64)sizeof c, (u8 *)doms, (i64)sizeof doms, st, ST_LEN,
-                         (const u8 *)&kcs, (i64)sizeof kcs);
+                         &kcs, (i64)sizeof kcs);
     if (act <= 2) {
       if (act == 1)
         test_fail((const char *)c.str_buf, (i64)c.a0);

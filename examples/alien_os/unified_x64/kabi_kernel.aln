@@ -166,7 +166,7 @@
     ("afs_fold" 48 (0 "int apply") (4 "u32 cls") (8 "u32 fhwm") (12 "u32 sinks") (16 "int settle_frontier")
      (24 "u64 frontier_gen") (32 "u64 ks_attached_gen") (40 "int queue") (44 "int is_attach"))))
 
-  ;; Test-only runner contexts of capstone_kt_{w1,w2,w3,w3b,afs_*}_s.aln.
+  ;; Test-only runner contexts of the capstone_ktest scripts (capstone_kt_{w1,w2,afs_*}.aln) and leaves (capstone_kt_{w3,w3b}_s.aln).
   (def- test-structs () -> (list (list any))
     '(
     ("kt_w1_ctx" 1168 (0 "u64 pc") (8 "u64 mode") (16 "i64 rc") (24 "u64 out1") (32 "u64 out2") (40 "u64 out3")

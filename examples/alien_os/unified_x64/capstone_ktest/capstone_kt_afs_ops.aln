@@ -1,0 +1,255 @@
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_ops.aln -- V1 AlienFS RPC test suites 0..16 (modes
+;;; 193..200, 208..212) for kcapstone_fs_tests.inc. Pure data: ktest_table_emit.aln documents the script language and
+;;; compiles it into the step table that capstone_kt_run_s.aln executes.
+
+(module capstone_ktest.capstone_kt_afs_ops
+  (export suites)
+
+  ;; Frame registers: arg and arg1 are the arguments pushed by the driver.
+  (def- decls () -> any
+    '((bufs st acts pl (ro rep))
+      (words u64 st suite)
+      (words u64 (+ st 16) arg arg1 oid gen tok i k x y made next cnt total pages epoch last fresh kept cuts rev hwm sinks)
+      (machine (+ st 8) suite (+ acts 8) 0 7)))
+
+  ;; Suite 0: rights denials for Display and AP, then malformed arguments, envelopes and sizes. None may move the store
+  ;; generation.
+  (def- denials () -> any
+    '((mac denied (n) (no (or (!= rc 3) rl oc) "afs_deny_disp" (bor (shl n 16) rc)))
+      (on 0
+        (store-gen) (:= gen (u64 rep 72))
+        (stat 1 3 "boot.log" 9100) (denied 0) (read 1 3 "boot.log" 9101) (denied 1) (list 1 3 0 0 8 9102) (denied 2)
+        (delete 1 3 1 9103) (denied 3) (snap-read 1 3 1 1 9104) (denied 4) (snap 1 "x" 9105) (denied 5)
+        (write-x 1 3 0 9110) (err-is 3 "afs_deny_disp_wr") (create 1 "d.log" "x" 9111) (err-is 3 "afs_deny_disp_cr")
+        (write-x 2 2 0 9112) (err-is 3 "afs_deny_ap_wr2") (delete 2 2 1 9113) (err-is 3 "afs_deny_ap_del2")
+        (snap-read 2 2 1 1 9114) (err-is 3 "afs_deny_ap_sr2")
+        (write-x 0 3 7 9115) (err-is 1 "afs_arg_wr_res")
+        (ids-call 0 0x0107 3 1 0 15 9116) (err-is 1 "afs_arg_del_len")
+        (snap-read 0 3 0 1 9117) (err-is 1 "afs_arg_sr_zero")
+        (list 0 3 0 0 16 9118) (err-is 1 "afs_arg_list_len") (list 0 3 5 0 24 9119) (err-is 1 "afs_arg_list_seek")
+        (snap 0 "" 9120) (err-is 1 "afs_arg_snap_name")
+        (ipc-send 0 17 (bor 0x0103 (shl 4025 32))) (err-is -22 "afs_size_wr_env")
+        (ipc-send 0 17 (bor 0x0107 (shl 16 32))) (err-is -22 "afs_del_nopage")
+        (create-zeros "big.log" 1025 9122) (err-is 17 "afs_size_cr")
+        (store-gen) (no (!= (u64 rep 72) gen) "afs_deny_mutated" gen) (ret 0))))
+
+  ;; Suite 1: snapshots keep overwritten and deleted objects, reject duplicates, honor quota and rights, never recycle
+  ;; an id.
+  (def- snapshots () -> any
+    '((mac old-text (s tag) (no (or rc (not (text? s))) tag 0))
+      (mac snapped (n) (no (or rc (!= (u64 rep 72) n)) "afs_sn_create" n))
+      (on 1
+        (create 0 "a.txt" "AAAA" 9200) (committed "afs_sn_cr_a") (:= x (u64 rep 72))
+        (create 0 "b.txt" "BBBB" 9201) (committed "afs_sn_cr_b") (:= y (u64 rep 72))
+        (snap 0 "s1" 9202) (got 1 "afs_sn_create1") (write-pat 2 x 4004 3 9203) (got 2 "afs_wr_4004")
+        (read 0 3 "a.txt" 9204) (read-pat 4004 3 "afs_rd_4004")
+        (snap-read 0 3 1 x 9205) (no (or rc (!= rl 8) (not (text? "AAAA"))) "afs_sr_old_a" rl)
+        (delete 0 3 y 9206) (no (or rc (!= oc 1) rl) "afs_del_b" oc)
+        (stat 0 3 "b.txt" 9207) (err-is 10 "afs_stat_deleted") (delete 0 3 y 9208) (err-is 10 "afs_del_twice")
+        (snap-read 0 3 1 y 9209) (old-text "BBBB" "afs_sr_deleted_b")
+        (create 0 "c.txt" "CC" 9210) (no (or rc (!= oc 1) (u<= (u64 rep 72) y)) "afs_cr_c" 0)
+        (snap-read 0 3 1 (u64 rep 72) 9211) (err-is 10 "afs_sr_new_c") (snap 0 "s1" 9212) (err-is 11 "afs_sn_dup")
+        (snap 0 "s2" 9214) (snapped 2) (snap 2 "s3" 9215) (snapped 3) (snap 0 "s4" 9216) (snapped 4)
+        (snap 0 "s5" 9220) (err-is 13 "afs_sn_quota") (snap-delete 0 2 9221) (committed "afs_sn_del2")
+        (snap-read 0 3 2 x 9222) (err-is 10 "afs_sr_gone") (snap-delete 0 2 9223) (err-is 10 "afs_sn_del2x")
+        (snap 0 "s5" 9224) (got 6 "afs_sn_norecycle")
+        (snap-read 0 3 99 x 9225) (no (or (!= rc 10) rl oc) "afs_sr_unknown" 0)
+        (snap-delete 1 1 9226) (err-is 3 "afs_sn_del_rights")
+        (snap-delete 0 3 9227) (no rc "afs_sn_cleanup" 3) (snap-delete 0 4 9228) (no rc "afs_sn_cleanup" 4)
+        (snap-delete 0 6 9229) (no rc "afs_sn_cleanup" 6) (ret 0))))
+
+  ;; Suite 2: fills the Space-3 quota, then pages the listing with a stale generation and a wrapping seek. Suite 6: the
+  ;; Display's Space-2 picker pages in object order under one even epoch, and a queued page goes stale on a bump.
+  (def- listings () -> any
+    '((mac fill-one (n)
+        (pack pl u64 3 u32 1 31 u16 3 3 "p" u8 (+ 48 (/ n 10)) (+ 48 (urem n 10)) "p" u8 (+ 48 (/ n 10)) (+ 48 (urem n 10)))
+        (call (if (band n 1) 2 0) 0x0102 26 (+ 9400 n))
+        (no (and (!= rc 13) (or rc (!= oc 1))) "afs_pg_create" (bor (shl n 16) (if rc rc 0xfffe))))
+      (on 2
+        (:= made 0) (fill-one made) (while (and (= rc 0) (< made 63)) (+= made 1) (fill-one made))
+        (when (= rc 0) (+= made 1))
+        (no (< made 40) "afs_pg_made" made) (create 0 "zz" "z" 9480) (err-is 13 "afs_pg_quota")
+        (list 2 3 0 0 8 9481) (err-is 17 "afs_pg_legacy_size") (store-gen) (:= gen (u64 rep 72))
+        (list 0 3 0 0 24 9482) (ok "afs_pg_p1") (:= next (u64 rep 80)) (:= cnt (u32 rep 88))
+        (no (or (!= (u64 rep 72) gen) (= next 0) (= cnt 0)) "afs_pg_p1_hdr" cnt)
+        (list 2 3 next (+ gen 1) 24 9483) (err-is 5 "afs_pg_stale") (list 0 3 next gen 24 9484) (ok "afs_pg_p2")
+        (no (or (u64 rep 80) (= (u32 rep 88) 0) (u<= (u64 rep 96) next)) "afs_pg_p2_hdr" (u32 rep 88))
+        (+= cnt (u32 rep 88)) (list 2 3 -1 gen 24 9485)
+        (no (or rc (!= rl 24) (u32 rep 88) (u64 rep 80)) "afs_pg_seek_wrap" rl) (act 0 cnt))
+      (mac picker (role seek ep plen id) (ids-call role 0x0106 2 seek ep plen id))
+      (mac check-page ()
+        (no rc "afs_pk_page" pages) (:= next (u64 rep 80)) (when (= pages 0) (:= epoch (u64 rep 72)))
+        (no (or (!= (u64 rep 72) epoch) (band epoch 1) (= (u32 rep 88) 0)) "afs_pk_epoch" pages)
+        (let ((n (u32 rep 88)) (at 96))
+          (+= total n)
+          (while n
+            (no (u<= (u64 rep at) last) "afs_pk_order" (u64 rep at))
+            (:= last (u64 rep at)) (+= at (+ 68 (u16 rep at 32))) (+= n -1)))
+        (+= pages 1))
+      (on 6
+        (picker 1 0 0 8 9950) (err-is 17 "afs_pk_legacy") (picker 1 0 0 24 9951) (:= pages 0) (:= total 0) (:= last 0)
+        check-page (while (and next (< pages 8)) (picker 1 next epoch 24 (+ 9951 pages)) check-page)
+        (no (or (!= total 70) (< pages 2)) "afs_pk_total" (bor (shl pages 16) total))
+        (picker 1 5 (+ epoch 2) 24 9970) (err-is 5 "afs_pk_stale") (picker 1 5 0 24 9971) (err-is 1 "afs_pk_arg")
+        (picker 0 0 0 24 9972) (err-is 9 "afs_pk_perm")
+        (pack pl u64 2 0 0) (send-async 1 0x0106 24 9973) (ok "afs_pk_qsend") (:= tok oc)
+        (wait-queued tok "afs_pk_queued") (push-auth 15 2 2) (recv-tok 1 tok)
+        (no (or (!= oc 1) rl (!= err 5)) "afs_pk_queued_stale" 0) (act 0 total pages))))
+
+  ;; Suite 3: a create cut at each of the 12 publication frontiers is never acknowledged, fences the store, and reads
+  ;; back all or nothing after respawn. Suite 5: cold-boot replay of whichever state earlier boots left.
+  (def- cuts-and-reboot () -> any
+    '((mac cut-create (name id fk fv)
+        (pack pl u64 3 u32 1 31 u16 4 4 name u8 (+ 97 k) name u8 (+ 97 k)) (call 0 0x0102 28 id fk fv))
+      (mac cut-read (name id) (pack pl u64 3 u16 4 0 name u8 (+ 97 k)) (call 0 0x0101 16 id))
+      (on 3
+        (:= fresh 0) (:= kept 0)
+        (for k 1 13
+          (cut-create "cut" (+ 9500 k) 1 k) (no (and (= rc 0) (= oc 1)) "afs_cut_acked" k) (:= gen fgen)
+          (respawn-files) (no (!= (band oc 3) 3) "afs_cut_fence" k) (no (= rl 1) "afs_cut_respawn" k)
+          (no (or rl (u<= g0 gen)) "afs_cut_ready" k) (no (band fgen 3) "afs_cut_recover" k)
+          (cut-read "cut" (+ 9520 k)) (no (and rc (!= rc 10)) "afs_cut_read" (bor (shl k 16) rc))
+          (if rc (+= kept 1)
+            (progn
+              (no (or (!= (u16 rep 72) 4) (not (text? "cut")) (!= (u8 rep 79) (+ 97 k))) "afs_cut_torn_read" k)
+              (+= fresh 1)))
+          (cut-create "okx" (+ 9540 k)) (committed "afs_cut_after" k))
+        (for k 1 13 (cut-read "okx" (+ 9560 k)) (no rc "afs_cut_ctl_lost" k))
+        (no (or (= fresh 0) (= kept 0)) "afs_cut_frontier" (bor (shl fresh 16) kept)) (act 0 fresh kept))
+      (on 5
+        (:= x 0) (read 0 3 "a.txt" 9700)
+        (when (= rc 0)
+          (read-pat 4004 3 "afs_rb_a") (read 0 3 "b.txt" 9701) (err-is 10 "afs_rb_b")
+          (snap-read 0 3 1 3 9702) (old-text "BBBB" "afs_rb_snap") (list 0 3 0 0 8 9703) (err-is 17 "afs_rb_list")
+          (:= x 1))
+        (read 0 3 "cmp.log" 9710)
+        (when rc (no (= x 0) "afs_rb_nothing" 0) (act 0 x))
+        (read-pat 600 7777 "afs_rb_cmp") (snap 0 "gen0" 9709) (err-is 11 "afs_rb_cmp_snap0_exist")
+        (snap-read 0 3 1 1 9710) (err-is 10 "afs_rb_cmp_snap0") (snap-read 0 3 2 1 9711)
+        (old-text "v0" "afs_rb_cmp_snap")
+        (create 0 "post.log" "post" 9712) (committed "afs_rb_post") (act 0 (+ x 1)))))
+
+  ;; Suite 4: overwrites one object until the log compacts, then cuts every 20th write for 160 more, with snapshots and
+  ;; an untouched neighbor intact at the end.
+  (def- compaction () -> any
+    '((on 4
+        (snap 0 "gen0" 9599) (got 1 "afs_cmp_snap0") (create 0 "cmp.log" "v0" 9600) (committed "afs_cmp_create")
+        (:= oid (u64 rep 72)) (create 0 "keep.log" "keep" 9601) (committed "afs_cmp_keep")
+        (snap 0 "base" 9602) (got 2 "afs_cmp_snap") (:= i 0) (:= cnt 0) (:= last 0) (:= kept 0) (:= cuts 0) (:= rev 1)
+        (while (and (< i 1200) (or (= cnt 0) (< i (+ last 160))))
+          (+= i 1)
+          (if (and (> cnt 0) (= (urem (- i last) 20) 0))
+            (progn
+              (pack pl "cmp.log" u8 0) (act 6 oid 600 6 0x0f i kept) (when rc (:= kept i) (+= rev 1)) (+= cuts 1))
+            (progn
+              (write-pat 0 oid 600 i (+ 9610 i)) (+= rev 1) (no (or rc (!= (u64 rep 72) rev)) "afs_cmp_write" i)
+              (:= kept i)
+              (if (= sg (+ g0 2)) (progn (+= cnt 1) (:= last i)) (no (!= sg (+ g0 1)) "afs_cmp_gen" (- sg g0))))))
+        (no (or (< cnt 1) (< cuts 4)) "afs_cmp_none" i)
+        (for k 1 4
+          (+= i 1) (write-pat 0 oid 600 i (+ 9610 i)) (+= rev 1) (no (or rc (!= (u64 rep 72) rev)) "afs_cmp_post" k))
+        (write-pat 0 oid 600 7777 10900) (ok "afs_cmp_final") (read 0 3 "cmp.log" 9650)
+        (read-pat 600 7777 "afs_cmp_read")
+        (snap-read 0 3 2 oid 9651) (old-text "v0" "afs_cmp_snap_read")
+        (read 0 3 "keep.log" 9652) (no (or rc (!= (u16 rep 72) 4)) "afs_cmp_keep_read" 0) (act 0 i cnt cuts))))
+
+  ;; Suites 7..10: a queued mutation reply survives an unrelated commit; a failed flush latches the store fence; queued
+  ;; reads go stale and expired commits report a lost ack; and the taint fold applies at receive, not at enqueue.
+  (def- delivery () -> any
+    '((mac create-async (path data id) (pack-create 31 path data) (send-async 2 0x0102 (create-len path data) id))
+      (mac read-async (path id) (pack-path 3 path) (send-async 2 0x0101 (+ 12 (slen path)) id))
+      (mac sent (tag code) (no rc tag code) (:= tok oc))
+      (mac respawned (tag-spawn tag-ready) (respawn-files) (no (= rl 1) tag-spawn 0) (no rl tag-ready 0))
+      (on 7
+        (create-async "qa.log" "AA" 9300) (sent "afs_ab_send" -1) (create 0 "qb.log" "BB" 9301)
+        (committed "afs_ab_commit_b")
+        (store-gen) (:= gen (u64 rep 72)) (pack pl "afs_ab_timeout" u8 0) (act 11 256 909 2 tok)
+        (no (or (!= oc 3) err (< gen 2)) "afs_ab_reply" err) (ret 0))
+      (on 8
+        (create-with 0 31 "ff.log" "ffff" 9580 2 5) (no (!= rc 24) "afs_ff_err" rc)
+        (store-status) (no (!= reconciling 7) "afs_ff_fence" 1) (no (or (= fenced 0) ready) "afs_ff_kfence" 0)
+        (stat 0 3 "okxb" 9582) (err-is 0x1000b "afs_ff_delivery") (cap32-files 6 3) (err-is -1 "afs_ff_selfrecover")
+        (kill) (respawned "afs_ff_respawn" "afs_ff_ready") (store-status) (no unsettled "afs_ff_recover" 1)
+        (create 0 "ff2.log" "ff22" 9583) (committed "afs_ff_after") (ret 0))
+      (on 9
+        (read-async "boot.log" 9930) (sent "afs_qd_send") (wait-queued tok "afs_qd_queued")
+        (create 0 "qd.log" "qd" 9931) (committed "afs_qd_commit") (recv-tok 2 tok)
+        (no (or (!= oc 1) rl (!= err 5) outc) "afs_qd_stale" err) (:= gen fgen)
+        (create-async "qe.log" "QE" 9932) (sent "afs_qd_send2") (wait-queued tok "afs_qd_queued2")
+        (expire-ticket tok) (recv-tok 2 tok)
+        (no (or (!= oc 1) rl (!= err 25) (!= outc 3) (!= fgen (+ gen 1))) "afs_qd_lostack" err)
+        (read 0 3 "qe.log" 9933) (read-len 2 "afs_qd_commit_stands") (ret 0))
+      (on 10
+        (create-with 0 27 "sens.log" "SS" 9940) (ok "afs_ve_create")
+        (read-async "sens.log" 9941) (sent "afs_ve_st") (wait-queued tok "afs_ve_st_q")
+        (create 0 "ve2.log" "v" 9945) (committed "afs_ve_commit") (recv-tok 2 tok)
+        (no (or (!= oc 1) rl (!= err 5) (= (band g0 4) 0)) "afs_ve_stale_taint" g0)
+        (stat 2 3 "boot.log" 9942) (ok "afs_ve_pub_egress")
+        (read-async "sens.log" 9943) (sent "afs_ve_sens") (wait-queued tok "afs_ve_sens_q")
+        (provenance 2) (no (= (band oc 4) 0) "afs_ve_enqueue_fold" oc) (recv-tok 2 tok 1)
+        (no (or (!= oc 3) err (= sg 0) (not (text? "SS"))) "afs_ve_sens_read" err)
+        (stat 2 3 "boot.log" 9944) (no (!= rc 0x10001) "afs_ve_sens_egress" rc)
+        (provenance 2) (no (band oc 4) "afs_ve_sens_egress" 0x10001) (ret 0))))
+
+  ;; Suite 11: read fold, write-down denial, provenance bumped during a commit, and (arg = 0) a lost ack whose commit
+  ;; stands. Suite 12: driver death fences Files, a failed recovery flush keeps the fence, and a clean respawn lifts it.
+  (def- authority () -> any
+    '((mac create-as (level role path id fk fv tag want)
+        level (create-with role 31 path "x" id fk fv) (:= x rc) (:= y sg) (provenance 2 1 hwm sinks)
+        (no (or (!= x want) (!= y gen)) tag x))
+      (on 11
+        (read 0 3 "boot.log" 9901) (read-len 20 "afs_auth_fold_read")
+        (provenance 0) (no (or (< rc 1) (band oc -32)) "afs_auth_fold" (bor (shl rc 8) oc))
+        (provenance 2) (:= hwm rc) (:= sinks oc) (:= gen rl)
+        (create-as (provenance 2 1 2 sinks) 2 "wd.log" 9902 0 0 "afs_auth_writedown" 3)
+        (create-as (progn) 2 "race.log" 9903 5 1 "afs_auth_prov_race" 5)
+        (create 2 "race.log" "x" 9904) (committed "afs_auth_prov_after") (when arg (ret 0)) (:= gen sg)
+        (create-with 0 31 "lost.log" "LA" 9905 6 1)
+        (no (or (= rc 0) (!= oc 3) (!= sg (+ gen 1))) "afs_auth_lostack" rc)
+        (read 0 3 "lost.log" 9906) (read-len 2 "afs_auth_lostack_commit") (ret 0))
+      (on 12
+        (kill 1 1) (ok "afs_auth_drv_cut1") (store-status)
+        (no (or (= fenced 0) ready store-open) "afs_auth_drv_fence" 0)
+        (stat 0 3 "boot.log" 9910) (err-is 0x1000b "afs_auth_drv_admit") (cap32-files 7 2)
+        (err-is -11 "afs_auth_drv_ep")
+        (respawn-blk) (no (= rc 1) "afs_auth_drv_respawn" 0) (ok "afs_auth_drv_ready")
+        (store-status) (no (or (= (band frontier 1) 0) (= fenced 0)) "afs_auth_drv_unhalt" 0) (kill 0 1)
+        (spawn-files-fault 1) (no (= rc -99) "afs_auth_rf_spawn" 0) (no (!= rc -1) "afs_auth_rf_ready" rc)
+        (store-status) (no (or (!= reconciling 7) (= fenced 0)) "afs_auth_rf_open" 1)
+        (respawned "afs_auth_rec_spawn" "afs_auth_rec")
+        (store-status) (no (or fenced (= (band frontier 2) 0)) "afs_auth_rec" 0) (ret 0))))
+
+  ;; Suites 13..16, the 512 B sector power-cut model: all 256 mirror subsets at one frontier, 5 masks at 11 frontiers
+  ;; plus 12 cuts during recovery, and a durable-only cut verified after a cold boot.
+  (def- sectors () -> any
+    '((mac sector-cut (k mask rk rmask seed)
+        (pack pl "sec.log" u8 0) (act 6 arg 64 (bor k (shl rk 16)) (bor mask (shl rmask 16)) seed last)
+        (+= cuts oc) (when rc (:= last seed)))
+      (mac frontier-clean (tag) (sector-model) (no (band rc 0xffff) tag (band rc 0xffff)))
+      (on 13
+        (sector-model) (:= y rc) (:= last 0) (:= fresh 0) (:= cuts 0)
+        (for i 0 256 (sector-cut 9 i 0 0 (+ i 1)) (when rc (+= fresh 1)))
+        (frontier-clean "afs_sec_frontier")
+        (no (!= (- (shr rc 16) (shr y 16)) (+ 256 cuts)) "afs_sec_applied" (shr rc 16)) (act 0 fresh (- 256 fresh)))
+      (on 14
+        (:= last 0) (:= cuts 0)
+        (for i 0 55
+          (sector-cut (+ (/ i 5) (if (< i 40) 1 2)) (case (urem i 5) (0 0) (1 0x0f) (2 0xf0) (3 0xff) (else 0x3c)) 0 0 (+ 1000 i)))
+        (for i 0 12
+          (sector-cut (if (< i 6) 9 12) (if (band (/ i 3) 1) 0x80 1) (+ 2 (urem i 3)) (if (= (urem i 3) 1) 0xff 0x0f) (+ 1055 i)))
+        (frontier-clean "afs_sec2_frontier") (no (= cuts 0) "afs_sec2_no_recovery_cut" 0) (act 0 67 cuts))
+      (on 15
+        (sector-model) (no (= (band rc 0xffffffff) 0xffffffff) "afs_pc_no_model" 0)
+        (create-pat "pcut.log" 64 0 9990) (committed "afs_pc_create")
+        (pack pl u64 3 (u64 rep 72) u16 64 0) (pat (+ pl 20) 64 1) (call 0 0x0103 84 9991 7 (bor arg (shl arg1 16)))
+        (no (= rc 0) "afs_pc_acked" arg) (kill 2 1)
+        (respawn-blk) (no (= rc 1) "afs_pc_blk_respawn" 0) (ok "afs_pc_blk_ready_torn") (ret 0))
+      (on 16
+        (store-status) (no (or unsettled fenced) "afs_pv_open" 1) (read 0 3 "pcut.log" 9995) (read-len 64 "afs_pv_read")
+        (:= x (pat? (+ rep 76) 64 1)) (no (and (= x 0) (not (pat? (+ rep 76) 64 0))) "afs_pv_torn" 0)
+        (create 0 "pcut2.log" "ok" 9996) (committed "afs_pv_writable") (act 0 x))
+      (on else (ret 0))))
+
+  ;; All V1 suite declarations in compile order, after the shared AlienFS vocabulary.
+  (def suites () -> (list any)
+    (list (decls) (denials) (snapshots) (listings) (cuts-and-reboot) (compaction) (delivery) (authority) (sectors))))

@@ -1,0 +1,88 @@
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_smp.aln -- mode 212 script: Cut 1 of Files on one vCPU
+;;; races a consent ticket create, a mint, a NetBroker Step C, a receive and a TX post on another. Pure data:
+;;; ktest_table_emit.aln documents the script language and compiles it into the step table that capstone_kt_run_s.aln
+;;; executes for kcapstone_fs_tests.inc.
+
+(module capstone_ktest.capstone_kt_afs_smp
+  (export suites)
+
+  ;; Frame, executor actions of the SMP harness, request packers and the arm/observe halves of one race.
+  (def- decls () -> any
+    '((bufs st acts pl (ro rep))
+      (words u64 (+ st 16) ncpu exp gen tid r e c armed page tok move-slots)
+      (const cid (+ st 128))
+      (const ap-va 0x40160000)
+      (const files-va 0x40100400)
+      (machine (+ st 8) 1 (+ acts 8) 0 7)
+      (mac to-user (role at n) (act 13 1 role at n))
+      (mac clock-and-epochs () (act 13 5))
+      (mac arm () (push-drv 910 3) (act 13 6))
+      ;; e = entries into the paused Cut-1 window, c = 1 when the victim saw it closed by itself.
+      (mac observe () (act 13 7) (:= e rc) (:= c oc))
+      (mac recv-raw (role unmap) (act 13 3 role unmap))
+      (mac consent-tickets () (act 13 12))
+      (mac payload () (pack pl "AFS_CUT1_STEPC!" u8 0))
+      (mac creq ()
+        (clock-and-epochs) (:= exp (+ rc 3000)) (:= gen oc) (zero pl consent_ticket_req)
+        (pack pl u32 6 3 u64 gen 2 1 1 exp sg u32 1 16 0x0a2a0001 u16 4242 17 u32 (band rl 0xffffffff) 0 u64 fgen)
+        (copy (+ pl consent_ticket_req.photo_cid) cid 32) (to-user 1 ap-va consent_ticket_req))
+      (mac mreq (t)
+        (zero pl cap32_mint_req) (pack pl u64 t u32 6 1 u64 gen 2 1 1 exp u32 16 0x0a2a0001)
+        (copy (+ pl cap32_mint_req.photo_cid) cid 32) (to-user 3 files-va cap32_mint_req))
+      (mac ticket () (cap32-files 0 ap-va 2))
+      (mac mint () (cap32-files 1 files-va))
+      ;; armed = armed consent tickets in pl, all of them or those with id t.
+      (mac count-armed (t) (:= armed 0)
+        (let ((n 0))
+          (while (< n 2560)
+            (when (and (= (u8 pl n) 1) (or (= t 0) (= (u64 pl (+ n 8)) t))) (+= armed 1)) (+= n consent_ticket))))
+      (mac respawn (tag-spawn tag-ready)
+        (push-drv 905) (act 12 2 3) (no (< rc 0) tag-spawn 0) (act 12 4 3 8000) (no (< rc 0) tag-ready rc))
+      (mac queue-list (id tag-send tag-wait)
+        (zero pl 24) (:= (u8 pl) 3) (send-async 0 0x0104 24 id) (no rc tag-send rc) (:= tok oc)
+        (push-drv 912) (no (= rc 0) tag-wait 0))))
+
+  ;; The five races in order; Files is respawned after each.
+  (def- races () -> any
+    '((on else
+        (no (< ncpu 2) "afs_cut1_smp_ncpu" ncpu) (act 12 0) (act 12 1 2 6 -2)
+        (act 13 0 1 0 ap-va 1) (no (!= rc 1) "afs_cut1_smp_alloc" 0)
+        (payload) (act 13 4 16) (ok "afs_cut1_smp_cid") (copy cid (+ pl 64) 32)
+
+        (creq) (no (= rc 0) "afs_cut1_smp_copy1" 0) (consent-tickets) (count-armed 0) (:= tid armed)
+        (arm) (ticket) (:= r rc) (observe) (consent-tickets) (count-armed 0)
+        (no (or (!= r -11) (!= e 1) (= c 0) (!= armed tid)) "afs_cut1_smp_create" (bor (shl (- 0 r) 8) (shl e 4) c))
+        (respawn "afs_cut1_smp_respawn1" "afs_cut1_smp_ready1")
+
+        (creq) (no (= rc 0) "afs_cut1_smp_copy2" 0) (ticket) (no (<= rc 0) "afs_cut1_smp_arm" rc) (:= tid rc)
+        (mreq tid) (no (= rc 0) "afs_cut1_smp_mcopy" 0) (arm) (mint) (:= r rc) (observe) (consent-tickets)
+        (count-armed tid)
+        (no (or (!= r -11) (!= e 1) (= c 0) (= armed 0)) "afs_cut1_smp_mint"
+          (bor (shl (- 0 r) 8) (shl e 4) (shl c 1) armed))
+        (respawn "afs_cut1_smp_respawn2" "afs_cut1_smp_ready2")
+
+        (creq) (no (= rc 0) "afs_cut1_smp_copy3" 0) (ticket) (no (<= rc 0) "afs_cut1_smp_arm3" rc)
+        (mreq rc) (no (= rc 0) "afs_cut1_smp_mcopy3" 0) (mint) (no (<= rc 0) "afs_cut1_smp_mint3" rc) (:= tid rc)
+        (arm) (payload) (copy (+ pl 64) cid 32) (act 13 8 tid) (:= r rc) (observe) (cap32-files 2 tid 1)
+        (no (or (!= r 1) (!= e 1) (= c 0)) "afs_cut1_smp_stepc" (bor (shl (band r 255) 8) (shl e 4) c))
+        (respawn "afs_cut1_smp_respawn3" "afs_cut1_smp_ready3")
+
+        (queue-list 9954 "afs_cut1_smp_rsend0" "afs_cut1_smp_rwait0")
+        (push-drv 910 3) (act 13 10) (recv-raw 0 1) (:= r rc) (:= page rl) (:= e sg) (act 13 11)
+        (no (or (band (shr r 16) 0xffff) (= page 0) (!= e tok) (= rc 0) (!= oc 0x1f) (= rl 0)) "afs_cut1_smp_recv_ser"
+          (bor (shl oc 8) (shl rl 1) (!= page 0)))
+        (respawn "afs_cut1_smp_respawn4a" "afs_cut1_smp_ready4a")
+
+        (queue-list 9955 "afs_cut1_smp_rsend" "afs_cut1_smp_rwait")
+        (arm) (recv-raw 0) (:= r rc) (:= armed oc) (:= page rl) (:= exp sg) (:= move-slots fgen) (observe)
+        (no (or (!= e 1) (= c 0) page (!= exp tok) (!= (shr armed 32) 1) (!= (band (shr r 16) 0xffff) 5)
+                (band (shr r 33) 15) move-slots)
+          "afs_cut1_smp_recv" (bor (shl (band (shr r 16) 0xffff) 16) (shl e 8) (shl c 4) (!= page 0)))
+        (respawn "afs_cut1_smp_respawn4" "afs_cut1_smp_ready4")
+
+        (store-status) (no (= store-open 0) "afs_cut1_smp_tx_open" 0) (arm) (act 13 9) (:= r rc) (observe)
+        (no (or (!= r 1) (!= e 1) (= c 0)) "afs_cut1_smp_tx_post" (bor (shl (band r 255) 8) (shl e 4) c))
+        (respawn "afs_cut1_smp_respawn5" "afs_cut1_smp_ready5") (ret 0))))
+
+  ;; All SMP declarations in compile order, after the shared AlienFS vocabulary.
+  (def suites () -> (list any) (list (decls) (races))))

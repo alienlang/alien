@@ -1,7 +1,7 @@
 /* AlienOS Capstone Wave-2 live 4-vCPU KVM adversarial test runner (included by kcapstone.c
  * ONLY under #ifdef CAPSTONE_W1_TESTS so release unified.elf has ZERO test symbols).
- * Test logic, RPC/poll loops, struct scans, and per-mode FSMs live in freestanding MIR-verified
- * Typed Alien-S (capstone_kt_w2_s.aln); C retains only locks/atomics and primitive syscalls. */
+ * Test logic lives in the capstone_kt_w2.aln script tables run by MIR-verified Typed Alien-S
+ * (capstone_kt_run_s.aln); C retains only locks/atomics and primitive syscalls. */
 
 _Noreturn void capstone_run_w2_test(u64 mode) {
   static struct kt_w2_ctx c;
@@ -9,7 +9,7 @@ _Noreturn void capstone_run_w2_test(u64 mode) {
   memset(&c, 0, sizeof c);
   c.mode = mode;
   for (;;) {
-    i64 act = kt_w2_step((u8 *)&c, (i64)sizeof c, pg, (i64)sizeof pg, (const u8 *)doms,
+    i64 act = kt_w2_step((u8 *)&c, (i64)sizeof c, pg, (i64)sizeof pg, doms,
                          (i64)sizeof doms, g_cap32_tbl, (i64)sizeof g_cap32_tbl, caps_all,
                          (i64)sizeof caps_all, (u8 *)&kcs, (i64)sizeof kcs);
     if (act <= 1) {

@@ -302,7 +302,7 @@
   ;; member behind a renamed leaf field.
   (def- leaf-struct-names () -> (map str str)
     (map "afsresv" "afs_resv" "afsmeta" "afs_meta" "afsfold" "afs_fold" "afsmutplanhdr" "afs_mut_plan+32"
-         "afsticketprov" "afs_ticket_prov" "c5policyrow" "cap_c5_policy_row" "w1ctx" "kt_w1_ctx+96" "w2ctx" "kt_w2_ctx+96"
+         "afsticketprov" "afs_ticket_prov" "c5policyrow" "cap_c5_policy_row" "w1ctx" "kt_w1_ctx+96"
          "sbscanhdr" "sb_scan+40" "mtobjhdr" "afs_obj+16" "mtfloor" "afs_floor" "mtblobhdr" "afs_blob+16"
          "mtblobhdr.blen" "len" "mtsnaphdr" "afs_snap+24" "mtspacehdr" "afs_space+88" "afsobjhdr" "afs_obj+16"
          "afsfloor" "afs_floor" "afsblobhdr" "afs_blob+16" "afsblobhdr.blen" "len" "afssnaphdr" "afs_snap+24"
