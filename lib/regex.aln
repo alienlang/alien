@@ -38,21 +38,43 @@
     (anch bool) (lit str) (fixed-len i64) (exact-lit str) (alt-lits (vec str)) (cls-plus i64) (pf-sb i64-vec)
     (pfs sx/PfSpec) (fixed-caps i64-vec) (pf-kind i64) (onepass (? dfa/OnePass)) (dfa dfa/Dfa) (ftmpl i32-vec)
     (altseq (? AltSeq)))
-  ;; One match: span [start, end), capture group offsets 1..n (-1 if unset), subject (lazy slice), and inline 50-bit packed
-  ;; captures pk (>0 encodes 1..3 groups within 254B span: ng:2 | 6x8b relative offsets with 255=unset, zero i64-vec alloc).
-  (struct RegexMatch (start i64) (end i64) (groups-raw i64-vec) (subject str) (pk i64))
-  ;; Materializes packed inline captures pk into a flat 2*ng i64-vec only when regexmatch-groups is explicitly requested.
-  (def- unpack-groups-loop ((pk i64) (st i64) (i i64) (ng i64) (v !i64-vec)) -> i64-vec
+  ;; One match: compact 24B (pair packed-i64 subject) for 0..3-group matches within 64 MiB subject
+  ;; (tag=w&3: 0 -> st:26|e:26; 1 -> st:26|mlen:8|g1s:8|g1e:8 [255=unset]; 2 -> st:26|mlen:6|4x6b [63=unset];
+  ;;  3 -> st:26|mlen:6|g1e:6|g2s:6|g2e:6|g3s:6 with g1s=st,g3e=e), else 4-tuple (start end groups-raw subject).
+  (type RegexMatch (or (pair i64 str) (tuple i64 i64 i64-vec str)))
+  ;; Start offset of match m (branchless across all 4 compact tags).
+  (def regexmatch-start ((m RegexMatch)) -> i64
+    (if (pairp m) (fxand (fxshr (car m) 2) 67108863) (at m 0)))
+  ;; End offset of match m.
+  (def regexmatch-end ((m RegexMatch)) -> i64
+    (if (pairp m)
+      (let* ((w (car m)) (tg (fxand w 3)))
+        (if (fx= tg 0) (fxshr w 28)
+          (fx+ (fxand (fxshr w 2) 67108863) (fxand (fxshr w 28) (if (fx= tg 1) 255 63)))))
+      (at m 1)))
+  ;; Subject string of match m.
+  (def regexmatch-subject ((m RegexMatch)) -> str
+    (if (pairp m) (cdr m) (at m 3)))
+  ;; Cold 4-tuple constructor for group-free matches with end >= 64 MiB.
+  (def- mk-rm0-wide ((st i64) (e i64) (s str)) -> RegexMatch
+    (vec st e (i64-vec-make 0 0) s))
+  ;; Canonical 0-group RegexMatch constructor (24B pair when 0 <= st <= e < 64 MiB).
+  (def- mk-rm0 ((st i64) (e i64) (s str)) -> RegexMatch
+    (if (and (fx>= st 0) (fx>= e st) (fx< e 67108864))
+      (cons (fxor (fxshl st 2) (fxshl e 28)) s)
+      (mk-rm0-wide st e s)))
+  ;; Populates flat 2*ng i64-vec from compact pair captures 1..ng on demand.
+  (def- unpack-pair-groups ((m RegexMatch) (i i64) (ng i64) (v !i64-vec)) -> i64-vec
     (if (fx> i ng) (let ((done v)) done)
-      (let* ((sh (fxshl i 4)) (sv (fxand (fxshr pk (fx- sh 14)) 255)) (ev (fxand (fxshr pk (fx- sh 6)) 255))
-             (o (fx- (fxshl i 1) 2)))
-        (unpack-groups-loop pk st (fx+ i 1) ng
-          (put (put v o (if (fx= sv 255) -1 (fx+ st sv))) (fx+ o 1) (if (fx= ev 255) -1 (fx+ st ev)))))))
-  ;; Returns flat 2*ng capture group offset vector for m (zero-alloc when unpacked; lazy-materialized from inline pk).
+      (let ((o (fx- (fxshl i 1) 2)))
+        (unpack-pair-groups m (fx+ i 1) ng
+          (put (put v o (regex-group-start m i)) (fx+ o 1) (regex-group-end m i))))))
+  ;; Returns flat 2*ng capture group offset vector for m (lazy-materialized from compact pair when requested).
   (def regexmatch-groups ((m RegexMatch)) -> i64-vec
-    (let ((pk (regexmatch-pk m)))
-      (if (fx= pk 0) (regexmatch-groups-raw m)
-        (unpack-groups-loop pk (regexmatch-start m) 1 (fxand pk 3) (i64-vec-make (fxshl (fxand pk 3) 1) -1)))))
+    (if (pairp m)
+      (let ((ng (fxand (car m) 3)))
+        (if (fx= ng 0) (i64-vec-make 0 0) (unpack-pair-groups m 1 ng (i64-vec-make (fxshl ng 1) -1))))
+      (at m 2)))
   ;; Matched text slice s[start..end) computed on demand from the match's subject without per-match allocation in find-all.
   (def regexmatch-text ((m RegexMatch)) -> str
     (sub (regexmatch-subject m) (regexmatch-start m) (regexmatch-end m)))
@@ -418,35 +440,25 @@
   (def- bt-max-frames () -> i64 4096)
   ;; Bitset cells for m states over a subject of n bytes (a multiple of 16).
   (def- bt-cells ((m i64) (n i64)) -> i64
-    (let ((c (fx* m (fx+ n 1))))
-      (fxand (fx+ (if (fx> c (bt-max-cells)) (bt-max-cells) c) 15) -16)))
+    (let ((c (fx* m (fx+ n 1)))) (fxand (fx+ (if (fx> c (bt-max-cells)) (bt-max-cells) c) 15) -16)))
   ;; Stack frames for a bitset of cells cells.
   (def- bt-frames ((cells i64)) -> i64
-    (let ((f (fx+ (fx* 2 cells) 8)))
-      (if (fx> f (bt-max-frames)) (bt-max-frames) f)))
+    (let ((f (fx+ (fx* 2 cells) 8))) (if (fx> f (bt-max-frames)) (bt-max-frames) f)))
   ;; Words of the backtracker region of x (16 cells per i32 word).
   (def- bt-words ((x Vm)) -> i64
-    (let ((cells (bt-cells (vm-m x) (vm-n x))))
-      (fx+ (fxshr cells 4) (fx+ (vm-k x) (fx* 2 (bt-frames cells))))))
+    (let ((cells (bt-cells (vm-m x) (vm-n x)))) (fx+ (fxshr cells 4) (fx+ (vm-k x) (fx* 2 (bt-frames cells))))))
   ;; Records the backtracker region of x at offset p and header constants in mem.
   (def- bt-init ((x Vm) (mem !i32-vec) (p i64) (best-off i64)) -> !i32-vec
-    (let* ((cells (bt-cells (vm-m x) (vm-n x)))
-           (sl (fx+ p (fxshr cells 4)))
-           (sk (fx+ sl (vm-k x))))
+    (let* ((cells (bt-cells (vm-m x) (vm-n x))) (sl (fx+ p (fxshr cells 4))) (sk (fx+ sl (vm-k x))))
       (put (put (put (put (put (put (put (put mem 4 (vm-k x)) 5 (vm-m x)) 7 best-off) 8 (vm-n x))
                           10 p) 11 sl) 12 sk) 13 (fx+ sk (fx* 2 (bt-frames cells))))))
   ;; Backtracking search anchored at s0 over offsets up to lim (no empty match at noempty): mem[2] becomes 1 with the
   ;; match's slots at best-off, 0 without a match, or -1 when the span or the stack exceeds the region.
   ;; Uses header words [0]=s0, [1]=lim, [14]=noempty so bt-step keeps only 7 arguments (zero register spilling).
   (def- bt-run ((x Vm) (mem !i32-vec) (s0 i64) (lim i64) (noempty i64)) -> !i32-vec
-    (let* ((m (vm-m x))
-           (k (vm-k x))
-           (cells (fx* m (fx+ (fx- lim s0) 1)))
-           (bs (at mem 10))
-           (sl (at mem 11))
-           (sk (at mem 12)))
-      (if (or (fx= bs 0) (fx> cells (fx* 16 (fx- sl bs))))
-        (put mem 2 -1)
+    (let* ((m (vm-m x)) (k (vm-k x)) (cells (fx* m (fx+ (fx- lim s0) 1)))
+           (bs (at mem 10)) (sl (at mem 11)) (sk (at mem 12)))
+      (if (or (fx= bs 0) (fx> cells (fx* 16 (fx- sl bs)))) (put mem 2 -1)
         (let* (((m0 !i32-vec) (put (put (put mem 0 s0) 1 lim) 14 noempty))
                ((m1 !i32-vec) (fill-slots m0 bs (fx+ (fxshr cells 4) 1) 0))
                ((m2 !i32-vec) (fill-slots m1 sl k -1)))
@@ -572,34 +584,44 @@
   (def- read-groups-vec ((mem &i32-vec) (base i64) (j i64) (ng2 i64) (gv !i64-vec)) -> i64-vec
     (if (fx>= j ng2) (let ((done gv)) done)
       (read-groups-vec mem base (fx+ j 1) ng2 (put gv j (at mem (fx+ base j))))))
-  ;; Builds RegexMatch from a consumed i32-vec mem[best..best+k), sharing empty-g when k == 2.
-  (def- mk-match-mem ((mem i32-vec) (best i64) (k i64) (s str) (empty-g i64-vec)) -> RegexMatch
-    (let* ((st (at mem best)) (e (at mem (fx+ best 1)))
-           (gv (if (fx<= k 2) empty-g (read-groups-vec mem (fx+ best 2) 0 (fx- k 2) (i64-vec-make (fx- k 2) 0)))))
-      (make-regexmatch st e gv s 0)))
-  ;; Direct zero-intermediate-list search loop building RegexMatch values straight from mem (inlines 1-group into pk).
-  (def- find-all-loop ((sr Srch) (mem !i32-vec) (s str) (n i64) (best i64) (k i64) (empty-g i64-vec)
+  ;; True when capture slot g is either unset (< 0) or inside [st..e].
+  (def- cap-in-span? ((g i64) (st i64) (e i64)) -> bool
+    (or (fx< g 0) (and (fx>= g st) (fx<= g e))))
+  ;; Canonical RegexMatch builder from borrowed i32-vec mem[best..best+k): packs 0..3 groups into a 24B (pair i64 str).
+  (def- mk-match-mem ((mem &i32-vec) (best i64) (k i64) (s str)) -> RegexMatch
+    (let* ((st (at mem best)) (e (at mem (fx+ best 1))) (mlen (fx- e st)) (ok-st (and (fx>= st 0) (fx>= mlen 0) (fx< st 67108864))))
+      (cond
+        ((fx<= k 2) (mk-rm0 st e s))
+        ((and (fx= k 4) ok-st (fx<= mlen 254) (cap-in-span? (at mem (fx+ best 2)) st e) (cap-in-span? (at mem (fx+ best 3)) st e))
+         (let* ((g0 (at mem (fx+ best 2))) (g1 (at mem (fx+ best 3)))
+                (p0 (if (fx< g0 0) 255 (fx- g0 st))) (p1 (if (fx< g1 0) 255 (fx- g1 st))))
+           (cons (fxor 1 (fxor (fxshl st 2) (fxor (fxshl mlen 28) (fxor (fxshl p0 36) (fxshl p1 44))))) s)))
+        ((and (fx= k 6) ok-st (fx<= mlen 62)
+              (cap-in-span? (at mem (fx+ best 2)) st e) (cap-in-span? (at mem (fx+ best 3)) st e)
+              (cap-in-span? (at mem (fx+ best 4)) st e) (cap-in-span? (at mem (fx+ best 5)) st e))
+         (let* ((g0 (at mem (fx+ best 2))) (g1 (at mem (fx+ best 3)))
+                (g2 (at mem (fx+ best 4))) (g3 (at mem (fx+ best 5)))
+                (p0 (if (fx< g0 0) 63 (fx- g0 st))) (p1 (if (fx< g1 0) 63 (fx- g1 st)))
+                (p2 (if (fx< g2 0) 63 (fx- g2 st))) (p3 (if (fx< g3 0) 63 (fx- g3 st))))
+           (cons (fxor 2 (fxor (fxshl st 2) (fxor (fxshl mlen 28)
+                   (fxor (fxshl p0 34) (fxor (fxshl p1 40) (fxor (fxshl p2 46) (fxshl p3 52))))))) s)))
+        ((and (fx= k 8) ok-st (fx<= mlen 63) (fx= (at mem (fx+ best 2)) st) (fx= (at mem (fx+ best 7)) e)
+              (let ((g1 (at mem (fx+ best 3))) (g2 (at mem (fx+ best 4))) (g3 (at mem (fx+ best 5))) (g4 (at mem (fx+ best 6))))
+                (and (fx>= g1 st) (fx<= g1 e) (fx>= g2 st) (fx<= g2 e) (fx>= g3 st) (fx<= g3 e) (fx>= g4 st) (fx<= g4 e))))
+         (cons (fxor 3 (fxor (fxshl st 2) (fxor (fxshl mlen 28)
+                 (fxor (fxshl (fx- (at mem (fx+ best 3)) st) 34) (fxor (fxshl (fx- (at mem (fx+ best 4)) st) 40)
+                   (fxor (fxshl (fx- (at mem (fx+ best 5)) st) 46) (fxshl (fx- (at mem (fx+ best 6)) st) 52))))))) s))
+        (t (vec st e (read-groups-vec mem (fx+ best 2) 0 (fx- k 2) (i64-vec-make (fx- k 2) 0)) s)))))
+  ;; Direct zero-intermediate-list search loop building compact RegexMatch values straight from mem.
+  (def- find-all-loop ((sr Srch) (mem !i32-vec) (s str) (n i64) (best i64) (k i64)
                        (pos i64) (noempty i64) (acc (list RegexMatch))) -> (list RegexMatch)
     (if (fx> pos n) (reverse acc)
       (let (((mem1 !i32-vec) (srch-search sr mem pos noempty)))
         (if (fx= (at mem1 2) 0) (reverse acc)
-          (let ((st (at mem1 best)) (e (at mem1 (fx+ best 1))))
-            (cond
-              ((fx<= k 2)
-               (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1) (cons (make-regexmatch st e empty-g s 0) acc)))
-              ((fx= k 4)
-               (let ((g0 (at mem1 (fx+ best 2))) (g1 (at mem1 (fx+ best 3))))
-                 (if (fx<= (fx- e st) 254)
-                   (let ((p0 (if (fx< g0 0) 255 (fx- g0 st))) (p1 (if (fx< g1 0) 255 (fx- g1 st))))
-                     (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                                    (cons (make-regexmatch st e empty-g s (fxor 1 (fxor (fxshl p0 2) (fxshl p1 10)))) acc)))
-                   (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                                  (cons (make-regexmatch st e (put (put (i64-vec-make 2 0) 0 g0) 1 g1) s 0) acc)))))
-              (t (let ((gv (read-groups-vec mem1 (fx+ best 2) 0 (fx- k 2) (i64-vec-make (fx- k 2) 0))))
-                   (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                                  (cons (make-regexmatch st e gv s 0) acc))))))))))
+          (let ((st (at mem1 best)) (e (at mem1 (fx+ best 1))) (rm (mk-match-mem mem1 best k s)))
+            (find-all-loop sr mem1 s n best k e (if (fx= st e) e -1) (cons rm acc)))))))
   ;; Specialized zero-dispatch DFA find-all loop for group-free patterns (k <= 2).
-  (def- find-all-dfa-k2 ((d dfa/Dfa) (x Vm) (s str) (n i64) (flen i64) (mem !i32-vec) (empty-g i64-vec)
+  (def- find-all-dfa-k2 ((d dfa/Dfa) (x Vm) (s str) (n i64) (flen i64) (mem !i32-vec)
                          (pos i64) (noempty i64) (acc (list RegexMatch))) -> (list RegexMatch)
     (if (fx> pos n) (reverse acc)
       (let* (((m1 !i32-vec) (dfa/dfa-find d s mem pos (fx= noempty pos))) (e (at m1 33)))
@@ -611,18 +633,16 @@
               (let (((m3 !i32-vec) (fallback-pike x m2 96 pos noempty nil)))
                 (if (fx= (at m3 2) 0) (reverse acc)
                   (let ((st2 (at m3 96)) (e2 (at m3 97)))
-                    (find-all-dfa-k2 d x s n flen m3 empty-g e2 (if (fx= st2 e2) e2 -1)
-                                     (cons (make-regexmatch st2 e2 empty-g s 0) acc)))))
-              (find-all-dfa-k2 d x s n flen m2 empty-g e (if (fx= st e) e -1)
-                               (cons (make-regexmatch st e empty-g s 0) acc))))))))
+                    (find-all-dfa-k2 d x s n flen m3 e2 (if (fx= st2 e2) e2 -1) (cons (mk-rm0 st2 e2 s) acc)))))
+              (find-all-dfa-k2 d x s n flen m2 e (if (fx= st e) e -1) (cons (mk-rm0 st e s) acc))))))))
   ;; Finds next occurrence of non-empty exact literal lit in s at or after pos via SIMD scanner.
   (def- lit-find ((s str) (lit str) (pos i64)) -> i64
     (if (fx= (len lit) 1) (bytes-find-byte s pos (byte lit 0)) (string-find s lit pos)))
-  ;; Collects all non-overlapping matches of pure literal lit in s directly with shared empty groups.
-  (def- lit-find-all ((s str) (lit str) (ll i64) (pos i64) (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
+  ;; Collects all non-overlapping matches of pure literal lit in s as compact 24B pairs.
+  (def- lit-find-all ((s str) (lit str) (ll i64) (pos i64) (acc (list RegexMatch))) -> (list RegexMatch)
     (let ((j (lit-find s lit pos)))
       (if (fx< j 0) (reverse acc)
-        (lit-find-all s lit ll (fx+ j ll) empty-g (cons (make-regexmatch j (fx+ j ll) empty-g s 0) acc)))))
+        (lit-find-all s lit ll (fx+ j ll) (cons (mk-rm0 j (fx+ j ll) s) acc)))))
   ;; Splits s on up to limit occurrences of pure literal lit.
   (def- lit-split ((s str) (lit str) (ll i64) (pos i64) (limit i64) (acc (list str))) -> (list str)
     (if (fx= limit 0) (reverse (cons (sub s pos (len s)) acc))
@@ -683,11 +703,11 @@
   ;; Leftmost-first single match of pure literal alternation lits in s at or after start (ties broken by smallest i).
   (def- alt-find-at-loop ((s str) (lits (vec str)) (start i64) (i i64) (k i64) (bp i64) (bi i64)) -> (? RegexMatch)
     (if (fx>= i k)
-      (if (fx< bp 0) nil (let ((lit (at lits bi))) (make-regexmatch bp (fx+ bp (len lit)) (i64-vec-make 0 0) s 0)))
+      (if (fx< bp 0) nil (let ((lit (at lits bi))) (mk-rm0 bp (fx+ bp (len lit)) s)))
       (let* ((lit (at lits i))
              (j (if (and (fx>= bp 0) (fx= (len lit) 1)) (bytes-find-byte-in s start bp (byte lit 0)) (lit-find s lit start))))
         (if (and (fx>= j 0) (or (fx< bp 0) (fx< j bp)))
-          (if (fx= j start) (make-regexmatch j (fx+ j (len lit)) (i64-vec-make 0 0) s 0) (alt-find-at-loop s lits start (fx+ i 1) k j i))
+          (if (fx= j start) (mk-rm0 j (fx+ j (len lit)) s) (alt-find-at-loop s lits start (fx+ i 1) k j i))
           (alt-find-at-loop s lits start (fx+ i 1) k bp bi)))))
   ;; Initializes cursor cache posv[0..k) with first occurrence of each literal in s at or after pos.
   (def- alt-init-posv ((s str) (lits (vec str)) (pos i64) (i i64) (k i64) (posv !i64-vec)) -> !i64-vec
@@ -705,12 +725,12 @@
           ((and (fx>= p 0) (or (fx< bp 0) (fx< p bp))) (alt-step s lits posv pos (fx+ i 1) k p i))
           (t (alt-step s lits posv pos (fx+ i 1) k bp bi))))))
   ;; Collects all non-overlapping matches of pure literal alternation lits via cursor-cached SIMD string-find.
-  (def- alt-find-all-loop ((s str) (lits (vec str)) (k i64) (posv !i64-vec) (pos i64) (empty-g i64-vec)
+  (def- alt-find-all-loop ((s str) (lits (vec str)) (k i64) (posv !i64-vec) (pos i64)
                            (acc (list RegexMatch))) -> (list RegexMatch)
     (let* (((p1 !i64-vec) (alt-step s lits posv pos 0 k -1 -1)) (j (at p1 k)))
       (if (fx< j 0) (reverse acc)
         (let ((e (fx+ j (len (at lits (at p1 (fx+ k 1)))))))
-          (alt-find-all-loop s lits k p1 e empty-g (cons (make-regexmatch j e empty-g s 0) acc))))))
+          (alt-find-all-loop s lits k p1 e (cons (mk-rm0 j e s) acc))))))
   ;; Splits s on up to limit occurrences of pure literal alternation lits via cursor-cached SIMD string-find.
   (def- alt-split-loop ((s str) (lits (vec str)) (k i64) (posv !i64-vec) (pos i64) (limit i64) (acc (list str))) -> (list str)
     (if (fx= limit 0) (reverse (cons (sub s pos (len s)) acc))
@@ -734,47 +754,27 @@
                                 (strbuf-push-str! (strbuf-push-slice! out s last j) rep))))))))
   ;; True when ctab[off..off+256) is the exact ASCII word-byte class [A-Za-z0-9_].
   (def- word-table-p ((ctab str) (off i64) (b i64)) -> bool
-    (cond
-      ((fx>= b 256) t)
-      ((fx= (byte ctab (fx+ off b)) (if (word-byte-p b) 1 0)) (word-table-p ctab off (fx+ b 1)))
-      (t nil)))
+    (cond ((fx>= b 256) t) ((fx= (byte ctab (fx+ off b)) (if (word-byte-p b) 1 0)) (word-table-p ctab off (fx+ b 1))) (t nil)))
   ;; Detects greedy C+ (returns ctab offset >= 0) or \b\w+\b (returns -2) from compiled NFA bytecode, else -1.
   (def- detect-cls-plus ((code i64-vec) (ctab str) (m i64) (ng i64) (elit str)) -> i64
     (cond
       ((or (fx> ng 0) (fx> (len elit) 0)) -1)
-      ((and (fx= m 5)
-            (fx= (at code 0) 5) (fx= (at code 1) 0)
-            (fx= (at code 3) 1) (fx= (at code 5) 2)
-            (fx= (at code 6) 4) (fx= (at code 7) 1) (fx= (at code 8) 3)
-            (fx= (at code 9) 5) (fx= (at code 10) 1)
-            (fx= (at code 12) 2))
-       (at code 4))
-      ((and (fx= m 7)
-            (fx= (at code 0) 5) (fx= (at code 1) 0)
-            (fx= (at code 3) 6) (fx= (at code 4) 5)
-            (fx= (at code 6) 1) (fx= (at code 8) 3)
-            (fx= (at code 9) 4) (fx= (at code 10) 2) (fx= (at code 11) 4)
-            (fx= (at code 12) 6) (fx= (at code 13) 5)
-            (fx= (at code 15) 5) (fx= (at code 16) 1)
-            (fx= (at code 18) 2)
-            (word-table-p ctab (at code 7) 0))
-       -2)
+      ((and (fx= m 5) (fx= (at code 0) 5) (fx= (at code 1) 0) (fx= (at code 3) 1) (fx= (at code 5) 2)
+            (fx= (at code 6) 4) (fx= (at code 7) 1) (fx= (at code 8) 3) (fx= (at code 9) 5) (fx= (at code 10) 1)
+            (fx= (at code 12) 2)) (at code 4))
+      ((and (fx= m 7) (fx= (at code 0) 5) (fx= (at code 1) 0) (fx= (at code 3) 6) (fx= (at code 4) 5)
+            (fx= (at code 6) 1) (fx= (at code 8) 3) (fx= (at code 9) 4) (fx= (at code 10) 2) (fx= (at code 11) 4)
+            (fx= (at code 12) 6) (fx= (at code 13) 5) (fx= (at code 15) 5) (fx= (at code 16) 1) (fx= (at code 18) 2)
+            (word-table-p ctab (at code 7) 0)) -2)
       (t -1)))
   ;; First offset >= i in s[0..n) that is an ASCII word byte, or n (single LUT load per byte).
   (def- word-skip-out-l ((s str) (i i64) (n i64) (lut str)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte lut (byte s i)) 1) i)
-      (t (word-skip-out-l s (fx+ i 1) n lut))))
+    (cond ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) i) (t (word-skip-out-l s (fx+ i 1) n lut))))
   ;; First offset >= i in s[0..n) that is an ASCII word byte, or n.
-  (def- word-skip-out ((s str) (i i64) (n i64)) -> i64
-    (word-skip-out-l s i n (word-lut)))
+  (def- word-skip-out ((s str) (i i64) (n i64)) -> i64 (word-skip-out-l s i n (word-lut)))
   ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n, by one word-LUT load per byte.
   (def- word-skip-in-lut ((s str) (i i64) (n i64) (lut str)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte lut (byte s i)) 1) (word-skip-in-lut s (fx+ i 1) n lut))
-      (t i)))
+    (cond ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) (word-skip-in-lut s (fx+ i 1) n lut)) (t i)))
   ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n: uses borrow-free 7-byte SWAR for lowercase
   ;; ASCII runs [a-z]; once a run reaches an uppercase, digit or underscore byte (or a word with non-ASCII bytes
   ;; near it) it finishes on the word LUT instead of restarting the SWAR window at every such byte.
@@ -794,14 +794,10 @@
       ((fx= (byte lut (byte s i)) 1) (word-skip-in-l s (fx+ i 1) n lut))
       (t i)))
   ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n.
-  (def- word-skip-in ((s str) (i i64) (n i64)) -> i64
-    (word-skip-in-l s i n (word-lut)))
+  (def- word-skip-in ((s str) (i i64) (n i64)) -> i64 (word-skip-in-l s i n (word-lut)))
   ;; First offset >= i in s[0..n) belonging to class table ctab[off..off+256), or n.
   (def- cls-skip-out ((ctab str) (off i64) (s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte ctab (fx+ off (byte s i))) 1) i)
-      (t (cls-skip-out ctab off s (fx+ i 1) n))))
+    (cond ((fx>= i n) n) ((fx= (byte ctab (fx+ off (byte s i))) 1) i) (t (cls-skip-out ctab off s (fx+ i 1) n))))
   ;; Advances i while s[i] is inside offset-0 256-byte class table lut (4x unrolled, zero off-addition/untag per byte).
   (def- cls-skip-in-lut ((lut str) (s str) (i i64) (n i64)) -> i64
     (cond
@@ -838,28 +834,20 @@
   (def- cls-run-end ((ctab str) (cp i64) (s str) (st i64) (n i64)) -> i64
     (if (fx= cp -2) (word-skip-in-l s (fx+ st 1) n (word-lut)) (cls-skip-in ctab cp s (fx+ st 1) n)))
   ;; Collects all maximal word runs for \b\w+\b in one tight leaf scan (preloads LUT once, inlines single-delimiter hop).
-  (def- word-find-all ((s str) (pos i64) (n i64) (lut str) (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
+  (def- word-find-all ((s str) (pos i64) (n i64) (lut str) (acc (list RegexMatch))) -> (list RegexMatch)
     (let ((st (if (and (fx< pos n) (fx= (byte lut (byte s pos)) 1)) pos (word-skip-out-l s pos n lut))))
-      (if (fx>= st n)
-        (reverse acc)
-        (let ((e (word-skip-in-l s (fx+ st 1) n lut)))
-          (word-find-all s (fx+ e 1) n lut empty-g (cons (make-regexmatch st e empty-g s 0) acc))))))
+      (if (fx>= st n) (reverse acc)
+        (let ((e (word-skip-in-l s (fx+ st 1) n lut))) (word-find-all s (fx+ e 1) n lut (cons (mk-rm0 st e s) acc))))))
   ;; Collects all maximal C+ runs for ctab[off] in one tight leaf scan (zero DFA / i32-vec allocation).
-  (def- cls-find-all ((ctab str) (off i64) (s str) (pos i64) (n i64) (empty-g i64-vec)
-                      (acc (list RegexMatch))) -> (list RegexMatch)
+  (def- cls-find-all ((ctab str) (off i64) (s str) (pos i64) (n i64) (acc (list RegexMatch))) -> (list RegexMatch)
     (let ((st (cls-skip-out ctab off s pos n)))
-      (if (fx>= st n)
-        (reverse acc)
-        (let ((e (cls-skip-in ctab off s (fx+ st 1) n)))
-          (cls-find-all ctab off s (fx+ e 1) n empty-g (cons (make-regexmatch st e empty-g s 0) acc))))))
+      (if (fx>= st n) (reverse acc)
+        (let ((e (cls-skip-in ctab off s (fx+ st 1) n))) (cls-find-all ctab off s (fx+ e 1) n (cons (mk-rm0 st e s) acc))))))
   ;; Splits s on up to limit maximal cls-plus runs without DFA allocation.
-  (def- cls-split-loop ((ctab str) (cp i64) (s str) (pos i64) (n i64) (limit i64) (last i64)
-                        (acc (list str))) -> (list str)
-    (if (or (fx= limit 0) (fx>= pos n))
-      (reverse (cons (sub s last n) acc))
+  (def- cls-split-loop ((ctab str) (cp i64) (s str) (pos i64) (n i64) (limit i64) (last i64) (acc (list str))) -> (list str)
+    (if (or (fx= limit 0) (fx>= pos n)) (reverse (cons (sub s last n) acc))
       (let ((st (if (fx= cp -2) (word-skip-out s pos n) (cls-skip-out ctab cp s pos n))))
-        (if (fx>= st n)
-          (reverse (cons (sub s last n) acc))
+        (if (fx>= st n) (reverse (cons (sub s last n) acc))
           (let ((e (cls-run-end ctab cp s st n)))
             (cls-split-loop ctab cp s (fx+ e 1) n (fx- limit 1) e (cons (sub s last st) acc)))))))
 
@@ -868,14 +856,11 @@
   ;; ---------------------------------------------------------------------------
   ;; True when pattern[i..n) contains zero top-level regex syntax bytes ( ( ) | [ . ^ $ \ * + ? { ).
   (def- pure-lit-pat? ((p str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
+    (if (fx>= i n) t
       (let ((c (byte p i)))
-        (if (if (fx<= c 63)
-              (and (fx>= c 36) (fx= (fxand (fxshr 134218993 (fx- c 36)) 1) 1))
+        (if (if (fx<= c 63) (and (fx>= c 36) (fx= (fxand (fxshr 134218993 (fx- c 36)) 1) 1))
               (or (fx= c 91) (fx= c 92) (fx= c 94) (fx= c 123) (fx= c 124)))
-          nil
-          (pure-lit-pat? p (fx+ i 1) n)))))
+          nil (pure-lit-pat? p (fx+ i 1) n)))))
   ;; Encodes class table ctab[off..off+256) at byte index idx as packed range (idx<<16)|(lo<<8)|(hi-lo) if contiguous,
   ;; else -1 - ((idx<<24)|off).
   ;; @opt-hot
@@ -1194,9 +1179,17 @@
                            ((fx= ll 2) (fx= (byte s st) (byte lit 0))) ((fx= ll 1) t) (t (string-eq-at s st lit))))
               st (altseq-hit-alt s alts (fx+ i 1) j pos lb)))
           -1))))
-  ;; Direct SIMD find-all loop for AltSeq patterns (zero DFA/OnePass/mem; packs 1..3 groups inline in RegexMatch.pk for <=254B spans).
+  ;; Cold 4-tuple fallback for AltSeq matches that exceed compact 24B pair bounds (>=64 MiB, wide span, or trailing suffix after g3).
+  (def- altseq-mk-wide ((st i64) (j i64) (ce i64) (e i64) (meta i64) (ng i64) (s str)) -> RegexMatch
+    (if (fx= ng 0) (mk-rm0-wide st e s)
+      (let* (((a !i64-vec) (put (put (i64-vec-make (fxshl ng 1) 0) 0 st) 1 j))
+             ((b !i64-vec) (if (fx>= ng 2) (put (put a 2 (fx+ j (fxand (fxshr meta 14) 31))) 3 ce) a))
+             ((c !i64-vec) (if (fx= ng 3) (put (put b 4 (fx+ ce (fxand (fxshr meta 19) 63))) 5 (fx+ ce (fxand (fxshr meta 25) 63))) b))
+             (d c))
+        (vec st e d s))))
+  ;; Direct SIMD find-all loop for AltSeq patterns (zero DFA/OnePass/mem; packs 0..3 groups into compact 24B pairs).
   (def- altseq-find-all ((asq AltSeq) (ctab str) (s str) (n i64) (sep str) (meta i64) (pos i64) (from i64)
-                         (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
+                         (acc (list RegexMatch))) -> (list RegexMatch)
     (let* ((sl (string-length sep))
            (j (if (or (fx= sl 0) (fx>= from n)) -1 (lit-find s sep from))))
       (if (fx< j 0)
@@ -1213,10 +1206,10 @@
                                (altseq-hit-am s am 4 j pos lb))
                              (altseq-hit-alt s (altseq-alts asq) 0 j pos lb))))))
               (if (fx< st 0)
-                (altseq-find-all asq ctab s n sep meta pos (fx+ j 1) empty-g acc)
+                (altseq-find-all asq ctab s n sep meta pos (fx+ j 1) acc)
                 (let ((ce (cls-skip-in-lut (altseq-lut asq) s c0 n)))
                   (if (fx<= ce c0)
-                    (altseq-find-all asq ctab s n sep meta pos (fx+ j 1) empty-g acc)
+                    (altseq-find-all asq ctab s n sep meta pos (fx+ j 1) acc)
                     (let ((e (fx+ ce sufl)))
                       (if (and (fx> sufl 0)
                                (or (fx> e n) (not (fx= (byte s ce) (fxand (fxshr meta 31) 255)))
@@ -1225,45 +1218,52 @@
                                        (or (not (fx= (fxand (fxor x (fx+ x 1542)) 61680) 0))
                                            (fx> (fxand (fx- (byte s (fx+ ce 3)) 48) 511) 9)))
                                      (let ((sft (altseq-sft asq))) (not (ftmpl-ok? s ce ctab sft 0 (i32-vec-len sft)))))))
-                        (altseq-find-all asq ctab s n sep meta pos (fx+ (fx- ce sl) 1) empty-g acc)
+                        (altseq-find-all asq ctab s n sep meta pos (fx+ (fx- ce sl) 1) acc)
                         (let* ((ng (fxand (fxshr meta 12) 3))
+                               (mlen (fx- e st))
+                               (jr (fx- j st))
                                (rm
                                  (cond
-                                   ((fx= ng 0) (make-regexmatch st e empty-g s 0))
-                                   ((fx<= (fx- e st) 254)
-                                    (let* ((jr (fx- j st))
-                                           (p1 (fxor ng (fxshl jr 10)))
-                                           (cr (fx- ce st))
-                                           (p2 (if (fx>= ng 2)
-                                                 (fxor p1 (fxor (fxshl (fx+ jr (fxand (fxshr meta 14) 31)) 18) (fxshl cr 26))) p1))
-                                           (p3 (if (fx= ng 3)
-                                                 (fxor p2 (fxor (fxshl (fx+ cr (fxand (fxshr meta 19) 63)) 34)
-                                                                (fxshl (fx+ cr (fxand (fxshr meta 25) 63)) 42))) p2)))
-                                      (make-regexmatch st e empty-g s p3)))
-                                   (t
-                                    (let* (((a !i64-vec) (put (put (i64-vec-make (fxshl ng 1) 0) 0 st) 1 j))
-                                           ((b !i64-vec) (if (fx>= ng 2) (put (put a 2 (fx+ j (fxand (fxshr meta 14) 31))) 3 ce) a))
-                                           ((c !i64-vec) (if (fx= ng 3) (put (put b 4 (fx+ ce (fxand (fxshr meta 19) 63))) 5 (fx+ ce (fxand (fxshr meta 25) 63))) b))
-                                           (d c))
-                                      (make-regexmatch st e d s 0))))))
-                          (altseq-find-all asq ctab s n sep meta e (fx+ e (fxand meta 63)) empty-g (cons rm acc))))))))))))))
-  ;; 11-param literal-anchor fixed-template match finder: skips redundant string-eq-at when lit == full at mn == 0.
-  (def- ftmpl-find-lit-full ((s str) (n i64) (ctab str) (ft i32-vec) (flen i64) (lit str) (full str)
-                             (mn i64) (alo i64) (ahi i64) (from i64)) -> i64
+                                   ((and (fx= ng 0) (fx< e 67108864)) (cons (fxor (fxshl st 2) (fxshl e 28)) s))
+                                   ((and (fx= ng 1) (fx< st 67108864) (fx<= mlen 254))
+                                    (cons (fxor 1 (fxor (fxshl st 2) (fxor (fxshl mlen 28) (fxshl jr 44)))) s))
+                                   ((and (fx= ng 2) (fx< st 67108864) (fx<= mlen 62))
+                                    (cons (fxor 2 (fxor (fxshl st 2) (fxor (fxshl mlen 28)
+                                            (fxor (fxshl jr 40) (fxor (fxshl (fx+ jr (fxand (fxshr meta 14) 31)) 46)
+                                                                      (fxshl (fx- ce st) 52)))))) s))
+                                   ((and (fx= ng 3) (fx< st 67108864) (fx<= mlen 63) (fx= (fxand (fxshr meta 25) 63) sufl))
+                                    (let ((cr (fx- ce st)))
+                                      (cons (fxor 3 (fxor (fxshl st 2) (fxor (fxshl mlen 28)
+                                              (fxor (fxshl jr 34) (fxor (fxshl (fx+ jr (fxand (fxshr meta 14) 31)) 40)
+                                                                        (fxor (fxshl cr 46) (fxshl (fx+ cr (fxand (fxshr meta 19) 63)) 52))))))) s)))
+                                   (t (altseq-mk-wide st j ce e meta ng s)))))
+                          (altseq-find-all asq ctab s n sep meta e (fx+ e (fxand meta 63)) (cons rm acc))))))))))))))
+  ;; Packs flen:7 | mn:7<<7 | (alo+1):9<<14 | arng:8<<23 | len(full):7<<31 | eq:1<<38 for ftmpl-find-lit-full.
+  ;; Invariant: extract-ftmpl caps flen <= 64 and multi-byte pfspec b2/d2 in -1..255, so lmeta >= 0 whenever use-full holds.
+  (def- ftmpl-lit-meta ((flen i64) (mn i64) (alo i64) (ahi i64) (lit str) (full str)) -> i64
+    (let ((fl (len full)))
+      (if (or (fx< flen 0) (fx>= flen 128) (fx< mn 0) (fx>= mn 128) (fx>= fl 128) (fx< alo -1) (fx>= alo 256) (fx>= ahi 256))
+        -1
+        (let* ((bad (and (fx>= alo 0) (fx< ahi alo))) (a0 (if bad 256 alo)) (ar (if (and (fx>= alo 0) (not bad)) (fx- ahi alo) 0)))
+          (fxor flen (fxor (fxshl mn 7) (fxor (fxshl (fx+ a0 1) 14)
+            (fxor (fxshl ar 23) (fxor (fxshl fl 31) (if (and (fx= mn 0) (fx= (len lit) fl)) 274877906944 0))))))))))
+  ;; 8-param literal-anchor fixed-template match finder with packed meta (1-branch range check, zero string-length calls).
+  (def- ftmpl-find-lit-full ((s str) (n i64) (ctab str) (ft i32-vec) (lit str) (full str) (meta i64) (from i64)) -> i64
     (if (fx>= from n) -1
       (let ((j (string-find s lit from)))
         (if (fx< j 0) -1
-          (let* ((st (fx- j mn))
-                 (p2 (fx+ st (string-length full))))
+          (let* ((st (fx- j (fxand (fxshr meta 7) 127)))
+                 (alo (fx- (fxand (fxshr meta 14) 511) 1))
+                 (p2 (fx+ st (fxand (fxshr meta 31) 127))))
             (cond
-              ((fx> (fx+ st flen) n) -1)
+              ((fx> (fx+ st (fxand meta 127)) n) -1)
               ((and (fx>= st 0)
                     (or (fx< alo 0)
-                        (and (fx< p2 n) (let ((b (byte s p2))) (and (fx>= b alo) (fx<= b ahi)))))
-                    (or (and (fx= mn 0) (fx= (string-length lit) (string-length full))) (string-eq-at s st full))
+                        (and (fx< p2 n) (fx<= (fxand (fx- (byte s p2) alo) 511) (fxand (fxshr meta 23) 255))))
+                    (or (fx= (fxshr meta 38) 1) (string-eq-at s st full))
                     (ftmpl-ok? s st ctab ft 0 (i32-vec-len ft)))
                st)
-              (t (ftmpl-find-lit-full s n ctab ft flen lit full mn alo ahi (fx+ j 1)))))))))
+              (t (ftmpl-find-lit-full s n ctab ft lit full meta (fx+ j 1)))))))))
   ;; 6-GP-param zero-TLS-spill single-byte/2-byte SIMD anchor finder with inline b2 precheck (zero pf-find-b1-b2 calls!).
   ;; meta packs flen:7 | mn:7<<7 | b1:8<<14 | (b2+1):9<<22 | (d2+64):8<<31.
   (def- ftmpl-find-b1 ((s str) (n i64) (ctab str) (ft i32-vec) (meta i64) (from i64)) -> i64
@@ -1412,75 +1412,67 @@
         (t -1))))
   ;; Collects all non-overlapping matches of a delimited class-run chain via SIMD bytes-find-byte on sep0 (zero DFA!).
   (def- dchain-find-all ((s str) (n i64) (ctab str) (dc i32-vec) (pos i64) (from i64)
-                         (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
+                         (acc (list RegexMatch))) -> (list RegexMatch)
     (let* ((m0 (i32-vec-ref dc 1)) (lo0 (fxand m0 63)) (sep0 (fxand (fxshr m0 12) 255))
            (j (if (fx>= from n) -1 (bytes-find-byte s from sep0))))
       (if (fx< j 0) (reverse acc)
         (let ((dig3? (not (fx= (fxand m0 8388608) 0))))
           (if (and dig3? (or (fx>= (fx+ j 1) n) (fx> (fxand (fx- (byte s (fx+ j 1)) 48) 511) 9)))
-            (dchain-find-all s n ctab dc pos (fx+ j 1) empty-g acc)
+            (dchain-find-all s n ctab dc pos (fx+ j 1) acc)
             (let* ((hi0 (fxand (fxshr m0 6) 63))
                    (lim0 (if (fx= hi0 0) pos (let ((h (fx- j hi0))) (if (fx> h pos) h pos))))
                    (st (if (not (fx= (fxand m0 2097152) 0))
-                         (if (and (fx> j lim0) (fx<= (fxand (fx- (byte s (fx- j 1)) 48) 511) 9))
-                           (dchain-back-dig s (fx- j 1) lim0) j)
+                         (cond
+                           ((or (fx<= j lim0) (fx> (fxand (fx- (byte s (fx- j 1)) 48) 511) 9)) j)
+                           ((or (fx<= (fx- j 1) lim0) (fx> (fxand (fx- (byte s (fx- j 2)) 48) 511) 9)) (fx- j 1))
+                           ((or (fx<= (fx- j 2) lim0) (fx> (fxand (fx- (byte s (fx- j 3)) 48) 511) 9)) (fx- j 2))
+                           ((fx= (fx- j 3) lim0) lim0)
+                           (t (dchain-back-dig s (fx- j 3) lim0)))
                          (dchain-back-cls ctab (i32-vec-ref dc 0) s j lim0))))
-              (if (fx< (fx- j st) lo0) (dchain-find-all s n ctab dc pos (fx+ j 1) empty-g acc)
+              (if (fx< (fx- j st) lo0) (dchain-find-all s n ctab dc pos (fx+ j 1) acc)
                 (let* ((rk (fxor 16 (fx- (fxshr (i32-vec-len dc) 1) 1)))
                        (e (if dig3? (dchain-fwd-dig3 s dc rk (fx+ j 1) n) (dchain-fwd s ctab dc rk (fx+ j 1) n))))
-                  (if (fx< e 0) (dchain-find-all s n ctab dc pos (fx+ j 1) empty-g acc)
-                    (dchain-find-all s n ctab dc e (fx+ e lo0) empty-g (cons (make-regexmatch st e empty-g s 0) acc)))))))))))
+                  (if (fx< e 0) (dchain-find-all s n ctab dc pos (fx+ j 1) acc)
+                    (dchain-find-all s n ctab dc e (fx+ e lo0) (cons (mk-rm0 st e s) acc)))))))))))
   ;; Direct loop for single/2-byte SIMD-anchored fixed-template patterns (pre-packed meta, zero ftmpl-find-st wrapper!).
   (def- ftmpl-find-all-b1 ((s str) (n i64) (ctab str) (ft i32-vec) (meta i64) (pos i64)
-                           (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
+                           (acc (list RegexMatch))) -> (list RegexMatch)
     (let ((st (ftmpl-find-b1 s n ctab ft meta (fx+ pos (fxand (fxshr meta 7) 127)))))
       (if (fx< st 0) (reverse acc)
         (let ((e (fx+ st (fxand meta 127))))
-          (ftmpl-find-all-b1 s n ctab ft meta e empty-g (cons (make-regexmatch st e empty-g s 0) acc))))))
+          (ftmpl-find-all-b1 s n ctab ft meta e (cons (mk-rm0 st e s) acc))))))
   ;; Collects all non-overlapping matches of a group-free fixed-template pattern directly (zero DFA/mem allocation!).
   (def- ftmpl-find-all ((s str) (n i64) (ctab str) (ft i32-vec) (flen i64) (lit str) (full str) (b1 i64) (mn i64)
-                        (b2 i64) (d2 i64) (pos i64) (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
-    (let ((st (if (and (fx>= (len lit) 2) (fx>= (len full) 2))
-                (ftmpl-find-lit-full s n ctab ft flen lit full mn b2 d2 (fx+ pos mn))
+                        (b2 i64) (d2 i64) (lmeta i64) (pos i64) (acc (list RegexMatch))) -> (list RegexMatch)
+    (let ((st (if (fx>= lmeta 0)
+                (ftmpl-find-lit-full s n ctab ft lit full lmeta (fx+ pos mn))
                 (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 (fx+ pos mn)))))
-      (if (fx< st 0)
-        (reverse acc)
-        (let ((e (fx+ st flen)))
-          (ftmpl-find-all s n ctab ft flen lit full b1 mn b2 d2 e empty-g (cons (make-regexmatch st e empty-g s 0) acc))))))
+      (if (fx< st 0) (reverse acc)
+        (let ((e (fx+ st flen))) (ftmpl-find-all s n ctab ft flen lit full b1 mn b2 d2 lmeta e (cons (mk-rm0 st e s) acc))))))
   ;; Compiles pattern, or returns an error message for malformed, unsupported or oversized patterns.
   ;; Fast-paths pure non-empty literal patterns (1..64 bytes, zero regex metacharacters) without building NFA/DFA tables.
   (def regex-compile ((pattern str)) -> (r/Result Regex str)
     (let ((pn (len pattern)))
       (if (and (fx>= pn 1) (fx<= pn 64) (pure-lit-pat? pattern 0 pn))
-        (let* ((ev (i64-vec-make 0 0))
-               (b0 (byte pattern 0))
-               (pfs (sx/make-pfspec 1 pattern b0 0 0 -1 0 "")))
+        (let* ((ev (i64-vec-make 0 0)) (b0 (byte pattern 0)) (pfs (sx/make-pfspec 1 pattern b0 0 0 -1 0 "")))
           (r/Ok (make-regex pattern ev "" (fx+ pn 3) 0 "" b0 nil pattern pn pattern (vec) -1 ev pfs ev 1 nil
                             (dfa/dfa-empty) (i32-vec-make 0 0) nil)))
         (match (sx/compile-pattern pattern)
           ((r/Err e) (r/Err e))
           ((r/Ok c)
-           (let* ((fw (sx/compiled-fwd c))
-                  (d (dfa/dfa-of c))
-                  (ng (sx/compiled-ngroups c))
-                  (elit (sx/compiled-exact-lit c))
-                  (pfs (sx/compiled-pf c))
-                  (pfk (sx/pfspec-kind pfs))
-                  (alts (extract-alt-lits (sx/prog-code fw) (sx/prog-m fw) ng elit))
-                  (cp (detect-cls-plus (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng elit))
-                  (pfsb (extract-pf-sb (sx/prog-pf fw) pfk (sx/prog-anch fw)))
-                  (raw-fcaps (sx/compiled-fixed-caps c))
+           (let* ((fw (sx/compiled-fwd c)) (code (sx/prog-code fw)) (ctab (sx/prog-ctab fw)) (m (sx/prog-m fw))
+                  (anch (sx/prog-anch fw)) (flit (sx/prog-lit fw)) (pf (sx/prog-pf fw))
+                  (d (dfa/dfa-of c)) (ng (sx/compiled-ngroups c)) (elit (sx/compiled-exact-lit c))
+                  (flen (sx/compiled-fixed-len c)) (pfs (sx/compiled-pf c)) (pfk (sx/pfspec-kind pfs))
+                  (alts (extract-alt-lits code m ng elit)) (cp (detect-cls-plus code ctab m ng elit))
+                  (pfsb (extract-pf-sb pf pfk anch)) (raw-fcaps (sx/compiled-fixed-caps c))
                   (fcaps (if (all-fixed-caps? raw-fcaps 0 (len raw-fcaps)) raw-fcaps (i64-vec-make 0 0)))
-                  (op (if (and (fx> ng 0) (fx= (len fcaps) 0)) (dfa/onepass-compile d (sx/prog-m fw) ng) nil))
-                  (ftmpl0 (extract-ftmpl (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw)
-                                         (sx/compiled-fixed-len c) elit (sx/prog-lit fw) (sx/prog-anch fw) pfs))
-                  (ftmpl (if (fx> (len ftmpl0) 0) ftmpl0
-                           (extract-dchain (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw)
-                                           ng (sx/compiled-fixed-len c) elit (sx/prog-anch fw))))
-                  (asq (extract-altseq (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng (sx/prog-anch fw))))
-             (r/Ok (make-regex pattern (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng
-                               (sx/prog-pf fw) (sx/prog-pf1 fw) (sx/prog-anch fw) (sx/prog-lit fw)
-                               (sx/compiled-fixed-len c) elit alts cp pfsb pfs fcaps pfk op d ftmpl asq))))))))
+                  (op (if (and (fx> ng 0) (fx= (len fcaps) 0)) (dfa/onepass-compile d m ng) nil))
+                  (ftmpl0 (extract-ftmpl code ctab m flen elit flit anch pfs))
+                  (ftmpl (if (fx> (len ftmpl0) 0) ftmpl0 (extract-dchain code ctab m ng flen elit anch)))
+                  (asq (extract-altseq code ctab m ng anch)))
+             (r/Ok (make-regex pattern code ctab m ng pf (sx/prog-pf1 fw) anch flit
+                               flen elit alts cp pfsb pfs fcaps pfk op d ftmpl asq))))))))
   ;; Zero-allocation full-match precheck before allocating Pike VM or DFA memory.
   (def- full-match-possible-p ((re Regex) (s str) (n i64)) -> bool
     (let ((flen (regex-fixed-len re)) (lit (regex-lit re)) (pf1 (regex-pf1 re)) (pf (regex-pf re)))
@@ -1531,75 +1523,89 @@
         (let ((elit (regex-exact-lit re)) (alts (regex-alt-lits re)) (cp (regex-cls-plus re)))
           (cond
             ((fx> (len elit) 0)
-             (let ((j (lit-find s elit start))) (if (fx< j 0) nil (make-regexmatch j (fx+ j (len elit)) (i64-vec-make 0 0) s 0))))
+             (let ((j (lit-find s elit start))) (if (fx< j 0) nil (mk-rm0 j (fx+ j (len elit)) s))))
             ((fx> (len alts) 0) (alt-find-at-loop s alts start 0 (len alts) -1 -1))
             ((not (fx= cp -1))
              (let ((st (cls-next-start (regex-ctab re) cp s start n)))
-               (if (fx>= st n) nil (make-regexmatch st (cls-run-end (regex-ctab re) cp s st n) (i64-vec-make 0 0) s 0))))
+               (if (fx>= st n) nil (mk-rm0 st (cls-run-end (regex-ctab re) cp s st n) s))))
             (t (let ((q (prefilter-pos re s start n)))
                  (if (fx< q 0) nil
                    (let* ((k (slot-count re)) (sr (srch-for re s k)) ((mem !i32-vec) (srch-search sr (srch-mem sr) q -1)))
-                     (if (fx= (at mem 2) 0) nil (let ((m0 mem)) (mk-match-mem m0 (srch-best-off sr) k s (i64-vec-make 0 0)))))))))))))
+                     (if (fx= (at mem 2) 0) nil (mk-match-mem mem (srch-best-off sr) k s)))))))))))
   ;; First (leftmost-first) match of re in s, or nil.
   (def regex-find ((re Regex) (s str)) -> (? RegexMatch) (regex-find-at re s 0))
   ;; Every non-overlapping match of re in s, left to right (Python 3.7+ re.finditer rules for empty matches).
   (def regex-find-all ((re Regex) (s str)) -> (list RegexMatch)
     (if (not (regex-ok? re)) nil
       (let ((elit (regex-exact-lit re)) (alts (regex-alt-lits re)) (cp (regex-cls-plus re))
-            (asq (regex-altseq re)) (n (len s)) (empty-g (i64-vec-make 0 0)))
+            (asq (regex-altseq re)) (n (len s)))
         (cond
-          ((fx> (len elit) 0) (lit-find-all s elit (len elit) 0 empty-g nil))
+          ((fx> (len elit) 0) (lit-find-all s elit (len elit) 0 nil))
           ((fx> (len alts) 0)
            (let ((k (len alts)))
-             (alt-find-all-loop s alts k (alt-init-posv s alts 0 0 k (i64-vec-make (fx+ k 2) -1)) 0 empty-g nil)))
-          ((fx= cp -2) (word-find-all s 0 n (word-lut) empty-g nil))
-          ((fx>= cp 0) (cls-find-all (regex-ctab re) cp s 0 n empty-g nil))
+             (alt-find-all-loop s alts k (alt-init-posv s alts 0 0 k (i64-vec-make (fx+ k 2) -1)) 0 nil)))
+          ((fx= cp -2) (word-find-all s 0 n (word-lut) nil))
+          ((fx>= cp 0) (cls-find-all (regex-ctab re) cp s 0 n nil))
           ((not (null asq))
            (let* ((meta (altseq-meta asq)) (ctab (regex-ctab re)) (coff (fxand (fxshr meta 39) 1048575)))
              (if (or (fx< coff 0) (fx> (fx+ coff 256) (len ctab))) nil
-               (altseq-find-all asq ctab s n (altseq-sep asq) meta 0 (fxand meta 63) empty-g nil))))
+               (altseq-find-all asq ctab s n (altseq-sep asq) meta 0 (fxand meta 63) nil))))
           ((and (fx> (regex-fixed-len re) 0) (fx> (len (regex-ftmpl re)) 0) (fx= (regex-group-count re) 0))
-           (let* ((pfs (regex-pfs re)) (lit (sx/pfspec-lit pfs)) (flen (regex-fixed-len re))
+           (let* ((pfs (regex-pfs re)) (lit (sx/pfspec-lit pfs)) (full (regex-lit re)) (flen (regex-fixed-len re))
                   (b1 (sx/pfspec-b1 pfs)) (mn (sx/pfspec-min pfs)) (b2 (sx/pfspec-b2 pfs)) (d2 (sx/pfspec-d2 pfs)))
              (if (fx< (len lit) 2)
                (ftmpl-find-all-b1 s n (regex-ctab re) (regex-ftmpl re)
                  (fxor flen (fxor (fxshl mn 7) (fxor (fxshl b1 14) (fxor (fxshl (fx+ b2 1) 22) (fxshl (fx+ d2 64) 31)))))
-                 0 empty-g nil)
-               (ftmpl-find-all s n (regex-ctab re) (regex-ftmpl re) flen lit (regex-lit re) b1 mn b2 d2 0 empty-g nil))))
+                 0 nil)
+               (ftmpl-find-all s n (regex-ctab re) (regex-ftmpl re) flen lit full b1 mn b2 d2
+                 (if (fx>= (len full) 2) (ftmpl-lit-meta flen mn b2 d2 lit full) -1) 0 nil))))
           ((and (fx< (regex-fixed-len re) 0) (fx> (len (regex-ftmpl re)) 0) (fx= (regex-group-count re) 0))
            (let ((dc (regex-ftmpl re)))
-             (dchain-find-all s n (regex-ctab re) dc 0 (fxand (i32-vec-ref dc 1) 63) empty-g nil)))
+             (dchain-find-all s n (regex-ctab re) dc 0 (fxand (i32-vec-ref dc 1) 63) nil)))
           (t (let ((q (prefilter-pos re s 0 n)))
                (if (fx< q 0) nil
                  (let* ((k (slot-count re)) (sr (srch-for re s k)))
                    (if (and (srch-use-dfa sr) (fx<= k 2))
-                     (find-all-dfa-k2 (srch-d sr) (srch-x sr) s n (srch-fixed-len sr) (srch-mem sr) empty-g q -1 nil)
-                     (find-all-loop sr (srch-mem sr) s n (srch-best-off sr) k empty-g q -1 nil))))))))))
-  ;; Cold fallback reading group start (d=2) or end (d=1) from unpacked i64-vec so regex-group-start/end stay 100% frameless.
-  (def- group-raw-off ((m RegexMatch) (i i64) (d i64)) -> i64
-    (let ((gv (regexmatch-groups-raw m))) (if (or (fx< i 1) (fx> i (fxshr (len gv) 1))) -1 (at gv (fx- (fxshl i 1) d)))))
-  ;; Start offset of group i of m (0 is the whole match), or -1 when unset or out of range (100% frameless on inline pk!).
+                     (find-all-dfa-k2 (srch-d sr) (srch-x sr) s n (srch-fixed-len sr) (srch-mem sr) q -1 nil)
+                     (find-all-loop sr (srch-mem sr) s n (srch-best-off sr) k q -1 nil))))))))))
+  ;; Cold fallback reading group start (d=2) or end (d=1) from 4-tuple fallback so regex-group-start/end stay frameless.
+  (def- group-tuple-off ((m RegexMatch) (i i64) (d i64)) -> i64
+    (cond
+      ((pairp m) -1)
+      ((fx= i 0) (at m (fx- 2 d)))
+      (t (let ((gv (at m 2))) (if (or (fx< i 1) (fx> i (fxshr (len gv) 1))) -1 (at gv (fx- (fxshl i 1) d)))))))
+  ;; Start offset of group i of m (0 is the whole match), or -1 when unset or out of range (100% frameless on compact pair!).
   (def regex-group-start ((m RegexMatch) (i i64)) -> i64
-    (let ((pk (regexmatch-pk m)))
-      (cond ((and (fx> pk 0) (fx>= i 1) (fx<= i (fxand pk 3)))
-             (let ((v (fxand (fxshr pk (fx- (fxshl i 4) 14)) 255))) (if (fx= v 255) -1 (fx+ (regexmatch-start m) v))))
-            ((fx= i 0) (regexmatch-start m)) ((fx> pk 0) -1)
-            (t (group-raw-off m i 2)))))
-  ;; End offset of group i of m (0 is the whole match), or -1 when unset or out of range (100% frameless on inline pk!).
+    (if (pairp m)
+      (let* ((w (car m)) (tg (fxand w 3)) (st (fxand (fxshr w 2) 67108863)))
+        (cond
+          ((fx= tg 3)
+           (case i ((0 1) st) (2 (fx+ st (fxand (fxshr w 40) 63))) (3 (fx+ st (fxand (fxshr w 52) 63))) (else -1)))
+          ((fx= i 0) st)
+          ((and (fx= tg 1) (fx= i 1)) (let ((v (fxand (fxshr w 36) 255))) (if (fx= v 255) -1 (fx+ st v))))
+          ((and (fx= tg 2) (fx>= i 1) (fx<= i 2)) (let ((v (fxand (fxshr w (if (fx= i 1) 34 46)) 63))) (if (fx= v 63) -1 (fx+ st v))))
+          (t -1)))
+      (group-tuple-off m i 2)))
+  ;; End offset of group i of m (0 is the whole match), or -1 when unset or out of range (100% frameless on compact pair!).
   (def regex-group-end ((m RegexMatch) (i i64)) -> i64
-    (let ((pk (regexmatch-pk m)))
-      (cond ((and (fx> pk 0) (fx>= i 1) (fx<= i (fxand pk 3)))
-             (let ((v (fxand (fxshr pk (fx- (fxshl i 4) 6)) 255))) (if (fx= v 255) -1 (fx+ (regexmatch-start m) v))))
-            ((fx= i 0) (regexmatch-end m)) ((fx> pk 0) -1)
-            (t (group-raw-off m i 1)))))
+    (if (pairp m)
+      (let* ((w (car m)) (tg (fxand w 3)) (st (fxand (fxshr w 2) 67108863)))
+        (cond
+          ((fx= tg 3)
+           (case i (1 (fx+ st (fxand (fxshr w 34) 63))) (2 (fx+ st (fxand (fxshr w 46) 63)))
+             ((0 3) (fx+ st (fxand (fxshr w 28) 63))) (else -1)))
+          ((fx= i 0) (if (fx= tg 0) (fxshr w 28) (fx+ st (fxand (fxshr w 28) (if (fx= tg 1) 255 63)))))
+          ((and (fx= tg 1) (fx= i 1)) (let ((v (fxand (fxshr w 44) 255))) (if (fx= v 255) -1 (fx+ st v))))
+          ((and (fx= tg 2) (fx>= i 1) (fx<= i 2)) (let ((v (fxand (fxshr w (if (fx= i 1) 40 52)) 63))) (if (fx= v 63) -1 (fx+ st v))))
+          (t -1)))
+      (group-tuple-off m i 1)))
   ;; Text of group i of m (0 is the whole match), or nil when unset or out of range.
   (def regex-group ((m RegexMatch) (i i64)) -> (? str)
     (let ((st (regex-group-start m i)) (e (regex-group-end m i)))
       (if (or (fx< st 0) (fx< e 0)) nil (sub (regexmatch-subject m) st e))))
   ;; Texts of capture groups 1..n of m (nil for groups that did not participate).
   (def regex-groups ((m RegexMatch)) -> (list (? str))
-    (let ((pk (regexmatch-pk m)))
-      (groups-loop m (if (fx> pk 0) (fxand pk 3) (fxshr (len (regexmatch-groups-raw m)) 1)) nil)))
+    (groups-loop m (if (pairp m) (fxand (car m) 3) (fxshr (len (at m 2)) 1)) nil))
   ;; Texts of groups i down to 1, prepended to acc.
   (def- groups-loop ((m RegexMatch) (i i64) (acc (list (? str)))) -> (list (? str))
     (if (fx< i 1) acc (groups-loop m (fx- i 1) (cons (regex-group m i) acc))))
@@ -1625,19 +1631,11 @@
              (t (tmpl-parse tpl (fx+ j 1) lit acc))))))))
   ;; True when some template part references a group.
   (def- tmpl-refs-p ((parts (list Tp))) -> bool
-    (if (null parts)
-      nil
-      (match (car parts)
-        ((TRef _g) t)
-        ((TLit _s) (tmpl-refs-p (cdr parts))))))
+    (if (null parts) nil (match (car parts) ((TRef _g) t) ((TLit _s) (tmpl-refs-p (cdr parts))))))
   ;; Collapses a ref-free template part list into one literal string.
   (def- tmpl-join-lits ((parts (list Tp)) (out !strbuf)) -> str
-    (if (null parts)
-      (strbuf-to-str out)
-      (tmpl-join-lits (cdr parts)
-        (match (car parts)
-          ((TLit s) (strbuf-push-str! out s))
-          ((TRef _g) out)))))
+    (if (null parts) (strbuf-to-str out)
+      (tmpl-join-lits (cdr parts) (match (car parts) ((TLit s) (strbuf-push-str! out s)) ((TRef _g) out)))))
   ;; Counts surviving flat template parts (dropping out-of-range group refs where 2*g+1 >= k).
   (def- tmpl-flat-count ((parts (list Tp)) (k i64) (cnt i64) (ltot i64) (nrefs i64)) -> (values i64 i64 i64)
     (if (null parts) (values cnt ltot nrefs)
@@ -1777,14 +1775,13 @@
          (ftmpl-flat-write o1 s st flen lits refs fcaps (fx+ i 1) np)))))
   ;; Streaming zero-DFA replacement loop for fixed-template patterns (out at param 0 -> __pwf; pos < 0 emits st0 = -1 - pos).
   (def- ftmpl-rep-loop ((out !strbuf) (s str) (n i64) (ctab str) (ft i32-vec) (flen i64) (lit str) (full str)
-                        (b1 i64) (mn i64) (b2 i64) (d2 i64) (lits (vec str)) (refs i64-vec) (fcaps i64-vec)
-                        (np i64) (rep str) (rlen i64) (pos i64) (limit i64) (last i64) (olen i64)) -> str
+                        (b1 i64) (mn i64) (b2 i64) (d2 i64) (lmeta i64) (lits (vec str)) (refs i64-vec)
+                        (fcaps i64-vec) (np i64) (rep str) (rlen i64) (pos i64) (limit i64) (last i64) (olen i64)) -> str
     (if (fx= limit 0)
       (replace-tail s last out)
       (let ((st (cond
                   ((fx< pos 0) (fx- -1 pos))
-                  ((and (fx>= (len lit) 2) (fx>= (len full) 2))
-                   (ftmpl-find-lit-full s n ctab ft flen lit full mn b2 d2 (fx+ pos mn)))
+                  ((fx>= lmeta 0) (ftmpl-find-lit-full s n ctab ft lit full lmeta (fx+ pos mn)))
                   (t (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 (fx+ pos mn))))))
         (if (fx< st 0)
           (replace-tail s last out)
@@ -1796,14 +1793,15 @@
                                      (ftmpl-flat-write o1 s st flen lits refs fcaps 0 np)
                                      (strbuf-push-str! o1 rep)))
                      (e (fx+ st flen)))
-                (ftmpl-rep-loop o2 s n ctab ft flen lit full b1 mn b2 d2 lits refs fcaps np rep rlen e (fx- limit 1) e olen1))))))))
+                (ftmpl-rep-loop o2 s n ctab ft flen lit full b1 mn b2 d2 lmeta lits refs fcaps np rep rlen e (fx- limit 1) e olen1))))))))
   ;; Dispatches fixed-template replacement directly without allocating DFA/mem scratch; returns s when nothing matches.
   (def- ftmpl-replace ((re Regex) (s str) (n i64) (template str) (limit i64)) -> str
     (let* ((ctab (regex-ctab re)) (ft (regex-ftmpl re)) (pfs (regex-pfs re)) (flen (regex-fixed-len re))
            (lit (sx/pfspec-lit pfs)) (full (regex-lit re)) (b1 (sx/pfspec-b1 pfs))
            (mn (sx/pfspec-min pfs)) (b2 (sx/pfspec-b2 pfs)) (d2 (sx/pfspec-d2 pfs))
-           (st0 (if (and (fx>= (len lit) 2) (fx>= (len full) 2))
-                  (ftmpl-find-lit-full s n ctab ft flen lit full mn b2 d2 mn)
+           (lmeta (if (and (fx>= (len lit) 2) (fx>= (len full) 2)) (ftmpl-lit-meta flen mn b2 d2 lit full) -1))
+           (st0 (if (fx>= lmeta 0)
+                  (ftmpl-find-lit-full s n ctab ft lit full lmeta mn)
                   (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 mn))))
       (if (fx< st0 0) s
         (let* ((no-dollar (fx< (bytes-find-byte template 0 36) 0))
@@ -1813,7 +1811,7 @@
                (lits (flattmpl-lits tf)) (refs (flattmpl-refs tf)) (np (len refs)) (fcaps (regex-fixed-caps re))
                (rep (cond (has-refs "") (no-dollar template) (t (tmpl-join-lits parts (strbuf-new (len template))))))
                (rlen (if has-refs (ftmpl-flat-size lits refs fcaps flen 0 np 0) (len rep))))
-          (ftmpl-rep-loop (strbuf-new n) s n ctab ft flen lit full b1 mn b2 d2 lits refs fcaps np rep rlen (fx- -1 st0) limit 0 0)))))
+          (ftmpl-rep-loop (strbuf-new n) s n ctab ft flen lit full b1 mn b2 d2 lmeta lits refs fcaps np rep rlen (fx- -1 st0) limit 0 0)))))
   ;; General replacement path after template parsing: runs DFA/PikeVM search starting at q0 and expands template only
   ;; for actual matches.
   (def- replace-general ((re Regex) (s str) (n i64) (template str) (no-dollar bool) (parts (list Tp)) (q0 i64)
