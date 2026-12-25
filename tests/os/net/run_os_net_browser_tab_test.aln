@@ -334,7 +334,7 @@
                              (fx= (svc/domprovstate-sinks-ceil dest-dp) 7)))
          (ddt-retired (fx= (svc/destdeliveryticket-remaining-credits
                              (get (svc/browsernetsvcstate-dest-tickets st-final) 77)) 0))
-         (canon-delivered (fx= (length (get-or (svc/browsernetsvcstate-dest-tab-deliveries st-final) "tab-0" nil)) 1)))
+         (canon-delivered (equal (get (svc/browsernetsvcstate-dest-tab-deliveries st-final) "tab-0") (list canon-amlb))))
     (section "3. Delivery confinement, CORS filter & provenance-mediated nav legs"
       (list
         (ck "cross-origin RES-IMG routed to decode via ch-net-dec" img-in-dec)
@@ -349,6 +349,86 @@
         (ck "Leg 2 delivers monotone join with tightened validator sink ceiling to dest-tab" tight-ceil-ok)
         (ck "DestDeliveryTicket retires raw-stream credits after Leg 2 delivery" ddt-retired)
         (ck "canonical bytes delivered over ch-<dest-slot>-in" canon-delivered)))))
+
+;; Keep the initiating ticket on a third tab so destination teardown cannot rely on cancelling it.
+(def- deliver-doc ((st svc/BrowserNetSvcState) (tid i64) (slot str) (doc str)) -> svc/BrowserNetSvcState
+  (let* ((nid (ob/browserosstate-next-nav-id (svc/browsernetsvcstate-bs st)))
+         (url "https://dest.example.org/doc.aml")
+         (orig (u/safeurl-origin (res/ok-val (u/sec-url-parse url (u/url-default-policy)))))
+         (nav (ob/make-navresult nid url orig "text/aml" (sha256 "RAW")))
+         (req (ob/make-caprequest nid (sha256 "RAW") (sha256 doc) 0 0 0 nil nil nil))
+         (job (res/ok-val (svc/net-svc-val-begin-job st tid nav "RAW"))))
+    (svc/navadmitresult-svc (res/ok-val (svc/net-svc-admit-and-deliver-nav job nid slot req doc 9000)))))
+
+;; Check every prefix: a singleton per admission bounds cumulative list construction without timing noise.
+(def- repeated-docs-ok? ((st svc/BrowserNetSvcState) (tid i64) (n i64)) -> bool
+  (if (fx= n 0) t
+    (let* ((doc (cat "generation-" (str n)))
+           (next (deliver-doc st tid "tab-0" doc))
+           (docs (svc/browsernetsvcstate-dest-tab-deliveries next)))
+      (and (equal (get docs "tab-0") (list doc)) (equal (get docs "tab-1") (list "peer"))
+           (repeated-docs-ok? next tid (fx- n 1))))))
+
+;; Fail the kernel domain without a policy change or generation bump.
+(def- fail-destination ((st svc/BrowserNetSvcState) (slot str)) -> svc/BrowserNetSvcState
+  (let* ((bs (svc/browsernetsvcstate-bs st)) (kst (ob/browserosstate-kst bs))
+         (tr (rlife/ref-trap kst (oref/ref-principal-of kst "init") "domain_fail" (vec slot))))
+    (if (not (at tr 1)) (error (str (at tr 2)))
+      (svc/net-svc-with-bs st
+        (ob/make-browserosstate (at tr 0) (ob/browserosstate-policies bs) (ob/browserosstate-inflight bs)
+          (ob/browserosstate-retired bs) (ob/browserosstate-next-nav-id bs) (ob/browserosstate-next-gesture-id bs)
+          (ob/browserosstate-token-seed bs) (ob/browserosstate-clip-grants bs) (ob/browserosstate-storage-used bs))))))
+
+;; Exercise actual Leg 2 commits, including teardown with zero staged response frames.
+(def- test-destination-lifetime () -> (vec i64) !io
+  (let* ((boot (res/ok-val (svc/net-svc-boot 1 "slot-lifetime" (nt/BACKEND-MOCK))))
+         (src (admit-tab boot "tab-2" "https://app.example.org/" (lim/CAP-EXTERNAL-NAV) nil nil nil))
+         (fetch (res/ok-val (svc/net-svc-fetch-begin (car src) "tab-2" (tp-tok-str (cdr src)) (nt/RES-DOC-NAV)
+                              "https://dest.example.org/doc.aml" "GET" nil ""
+                              (nt/FETCH-MODE-NAVIGATE) (nt/tab-cred-omit) t 1)))
+         (tid (car (cdr fetch)))
+         (peer (deliver-doc (car fetch) tid "tab-1" "peer"))
+         (both (deliver-doc peer tid "tab-0" "old"))
+         (drained (car (svc/net-svc-drain-slot both "tab-0" 9000)))
+         (recycled (car (res/ok-val (svc/net-svc-recycle-slot both "tab-0" 9000))))
+         (reused (deliver-doc recycled tid "tab-0" "new"))
+         (external (svc/net-svc-with-bs both (ob/os-browser-drain-slot (svc/browsernetsvcstate-bs both) "tab-0")))
+         (replaced (car (admit-tab both "tab-0" "https://other.example.org/" 0 nil nil nil)))
+         (gen (svc/net-svc-live-principal-gen both "tab-0"))
+         (policy (get (ob/browserosstate-policies (svc/browsernetsvcstate-bs both)) "tab-0"))
+         (stale (svc/net-svc-with-gen-override both "tab-0" (fx+ gen 1)))
+         (late (svc/net-svc-wasm-register-ticket both "tab-0" (fx- gen 1) (tp-tok-str policy)
+                 "https://dest.example.org" 42 "https://dest.example.org/x" "GET"))
+         (rec (svc/net-svc-reconcile (car late) 9000))
+         ;; Same predecessor and origin yield the same generation and token but a different document.
+         (sibling (deliver-doc peer tid "tab-0" "other"))
+         (swapped (svc/net-svc-with-bs both (svc/browsernetsvcstate-bs sibling)))
+         (charged (svc/net-svc-with-budget both (svc/make-ipcframebudget (map "tab-0" 1) 0 0 2 0 3 256)))
+         (only-peer (map "tab-1" (list "peer")))
+         (initial (put only-peer "tab-0" (list "old"))))
+    (section "Canonical document lifetime"
+      (list
+        (ck "drain drops only the drained document" (equal (svc/browsernetsvcstate-dest-tab-deliveries drained) only-peer))
+        (ck "recycle drops only the recycled document" (equal (svc/browsernetsvcstate-dest-tab-deliveries recycled) only-peer))
+        (ck "slot reuse exposes only new bytes" (equal (svc/browsernetsvcstate-dest-tab-deliveries reused)
+                                                      (put only-peer "tab-0" (list "new"))))
+        (ck "external drain drops the document even without a fetch ticket on the destination"
+            (equal (svc/browsernetsvcstate-dest-tab-deliveries external) only-peer))
+        (ck "terminal failure drops the document even when the generation is unchanged"
+            (equal (svc/browsernetsvcstate-dest-tab-deliveries (fail-destination both "tab-0")) only-peer))
+        (ck "host admission cannot carry a document into a new generation"
+            (equal (svc/browsernetsvcstate-dest-tab-deliveries replaced) only-peer))
+        (ck "replacing the policy digest invalidates bytes even with the same generation and token"
+            (equal (svc/browsernetsvcstate-dest-tab-deliveries swapped) only-peer))
+        (ck "reconcile drops a stale destination even without a fetch ticket"
+            (equal (svc/browsernetsvcstate-dest-tab-deliveries (car (svc/net-svc-reconcile stale 9000))) only-peer))
+        (ck "cancelling an older ticket preserves the current document"
+            (and (equal (nt/tabreconcileresult-cancelled-ids (cdr rec)) (list (cdr late)))
+                 (equal (svc/browsernetsvcstate-dest-tab-deliveries (car rec)) initial)))
+        (ck "frame release preserves both live documents"
+            (equal (svc/browsernetsvcstate-dest-tab-deliveries (svc/net-svc-release-slot-frames charged "tab-0" 1)) initial))
+        (ck "repeated navigation has constant delivery-list size per generation"
+            (repeated-docs-ok? both tid (fx- (nt/NET-VAL-FRAME-CAP) 2)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Section 4: Cause-Based Poll/Ack, 4 KiB u64_le Framing & 128-Frame Budget
@@ -1101,6 +1181,7 @@
   (let* ((rs (list (test-manifest-and-sole-send)
                    (test-nav-token-and-admission)
                    (test-delivery-and-nav-legs)
+                   (test-destination-lifetime)
                    (test-poll-framing-and-budget)
                    (test-k13-and-retire-receipts)
                    (test-browser-live-and-races)
