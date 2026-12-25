@@ -80,8 +80,8 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
     `dirty_pages` strictly excluded, and `size.tools_non_aln.loc` frozen at `abs_limit_bytes = 0`; live now
     for `budgets.json`, to be mirrored in `tradeoff.json`):**
     May grow and be re-baselined in a **standalone re-baselining commit** (raising only those eight metrics
-    in `bench/perf_guard/budgets.json`, keeping `abs_limit_bytes.size.tools.loc` locked) via a
-    3-LLM-reviewed `Perf-Budget-Raise: <m> <old>-><new> compiler-size-policy:` trailer (enforced by both
+    in `bench/perf_guard/budgets.json`, keeping `size.tools_non_aln.loc` frozen at `abs_limit_bytes = 0`)
+    via a 3-LLM-reviewed `Perf-Budget-Raise: <m> <old>-><new> compiler-size-policy:` trailer (enforced by both
     `--score-tradeoff` and `check_pre_push.aln`) when measured against each metric's pre-growth baseline
     (last re-baseline commit, or matched per-commit before/after deltas of the commits being re-baselined
     since then when unrelated commits intervened):

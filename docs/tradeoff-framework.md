@@ -101,7 +101,7 @@ Small individually rational regressions cannot silently compound forever. `bench
 
 - **Tier A (`AUTO_APPROVE`):** `ROI_norm >= 1.50n`, within standard caps, zero budget raises, zero red-line waivers, no priced bucket with `dmult = 2`, and final Gate 1 + Gate 2 checks pass. Standard commit review applies.
 - **Tier B (`REVIEW_BORDERLINE`):** `1.00n <= ROI_norm < 1.50n`, or raising a budget, using borderline caps, relying on a verified `#1`-flip (for the material-win floor, reduced `3.0x` hurdle, or compile borderline), using `o2-paydown`, or touching a priced bucket with `dmult = 2`. Requires unanimous 3-LLM `Reviewed-By:` **and** a `Tradeoff-Rationale:` trailer tied to `subject=`.
-- **Tier C (`MAINTAINER_OVERRIDE`):** Waiving a cross-profile red line (requires scoped `Maintainer-Approval:` plus any applicable Tier B obligations without forcing Tier B on waiver-only overrides). Policy loosening in `tradeoff.json` separately requires `Perf-Policy-Change: loosen`, 3-LLM `Reviewed-By:`, and scoped `Maintainer-Approval:`.
+- **Tier C (`MAINTAINER_OVERRIDE`):** Waiving a cross-profile red line (requires scoped `Maintainer-Approval:` plus any applicable Tier B obligations without forcing Tier B on waiver-only overrides). Policy loosening in `tradeoff.json`, widening `budgets.json` `tolerance_bp` (within hard code ceilings), or deleting protected `abs_limit_bytes` entries separately requires `Perf-Policy-Change: loosen`, 3-LLM `Reviewed-By:`, and scoped `Maintainer-Approval:`.
 
 ## Compiler Code-Size Re-Baselining Policy (`compiler-size-policy`)
 
@@ -125,8 +125,9 @@ commits intervened):
   3-LLM panel (the `check_pre_push.aln` seat rule, so a same-family substitute such as `claude-sonnet-5-5`
   or a 1-reviewer commit fails closed), the raise set contains no ordinary raise, and the full
   protected-to-head `budgets.json` diff loosens nothing else: every other `sizes`, `abs_limit_bytes`
-  (including `abs_limit_bytes.size.tools.loc`, while ordinary non-CSP `size.tools.loc` raises stay
-  rejected), `tolerance_bp`, and host-profile ceiling on every registered host (WARN-only rows included)
+  (all 11 Rule 2a ceilings plus any present `abs_limit_bytes` entry; pure-`.aln` `size.tools.loc` is
+  governed under the `size_loc` tier while ordinary non-CSP raises above the `compiler_size` cap still
+  require `Tradeoff:`), `tolerance_bp`, and host-profile ceiling on every registered host (WARN-only rows included)
   stays present and does not rise, no key or profile is added or dropped (a duplicate host entry fails
   closed), and no effective `ratchet_floor_bp` rises (an omitted key counts as its category default).
   The amendment then requires the host profile's runtime, Rule 3, and `-O2` compile rows as exact integer

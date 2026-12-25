@@ -88,7 +88,7 @@ Before writing custom hot parsers, hash tables, or math loops, reuse Alien's ver
 - **Live Perf-Guard Gates ([`bench/perf_guard/README.md`](../../bench/perf_guard/README.md), [`tools/scripts/check_perf_guard.aln`](../../tools/scripts/check_perf_guard.aln)):**
   - Run `make check-perf-guard-quick` before pushing any `src/`, `tools/`, `lib/`, or runtime change; run full `make check-perf-guard` before landing compiler, optimizer, backend, runtime, or stdlib hot-path changes. A non-zero exit blocks pushing like a failing test.
   - Lead perf reports and ratchet commits with real-world application/library rows (AlienPic, AlienBrowser, AlienDB, AlienWeb, media, crypto, ML, self-hosted compiler), then microbenchmarks and AWFY.
-  - Default ceilings: compile instructions `<= +5%`, runtime instructions `<= +3%`, binary/code/source sizes `<= +2%` (outside eligible reviewed compiler-size re-baselines below), memory/RSS/GC allocation `<= +5%`; zero-tolerance invariants (`0` violations): no W+X segments, no executable stack, fully static outputs, `src/*.aln <= 3,000` LOC, and byte-identical Stage-2 == Stage-3 fixed point.
+  - Default ceilings: compile instructions `<= +5%`, runtime instructions `<= +3%`, compiled binary/section sizes (`size`) `<= +5%` (Gate 1 `+2%`, overridden by `abs_limit_bytes` `+4096 B` on isolated single-codec libs), pure-`.aln` source LOC (`size_loc`) `<= +10%` (Gate 1 `+5%`), frozen/non-`.aln` source metrics (`size_non_aln`) `<= +2%` (Gate 1 `+0.2%`, overridden by `abs_limit_bytes` `+0`/`+1`), memory/RSS/GC allocation `<= +5%`; zero-tolerance invariants (`0` violations): no W+X segments, no executable stack, fully static outputs, `src/*.aln <= 3,000` LOC, and byte-identical Stage-2 == Stage-3 fixed point.
   - Enforced non-`.aln` & compile ratchets: `abs_limit_bytes = 1` on `size.ext_ml_{h,cu,c}.loc`, strict `+0` (`abs_limit_bytes = 0`) on `size.tools_non_aln.loc` (`tools/**/*.{py,sh,c,h,js,mjs,cjs,ts,mts,cts,cpp,cc,hpp}`), `size.tests_non_aln.loc`, and `size.examples_non_aln.loc` (both sharing `lib/non_aln_scope.aln`), downward-only `size.ext_{ml.tu_bytes,touch.loc,db_mobile.loc,ml_mobile.loc,other.loc}` and `compile.*` budgets.
   - **Compiler Code Size vs. Emitted Binary Size Policy (Live Now):** Compiler self-size and pure-`.aln`
     tools LOC (`size.src.loc`, `size.compiler.{text,bytes,rodata,data,bss,dirty_pages}`, and
@@ -96,7 +96,7 @@ Before writing custom hot parsers, hash tables, or math loops, reuse Alien's ver
     `dirty_pages` strictly excluded, and `size.tools_non_aln.loc` frozen at
     `abs_limit_bytes = 0`) may grow and be cleanly re-baselined in `bench/perf_guard/budgets.json` (using a
     3-LLM-reviewed `Perf-Budget-Raise: <m> <old>-><new> compiler-size-policy:` trailer enforced by both
-    `--score-tradeoff` and `check_pre_push.aln`, keeping `abs_limit_bytes.size.tools.loc` locked) when
+    `--score-tradeoff` and `check_pre_push.aln`, keeping all 11 Rule 2a `abs_limit_bytes` ceilings locked while pure-`.aln` `size.tools.loc` is governed under the `size_loc` tier) when
     measured cleanly against each re-baselined metric's pre-growth baseline (defined as the commit where
     that metric's budget was last re-baselined, or the matched per-commit before/after deltas of the commits
     being re-baselined since then when unrelated commits landed in between): (1) zero `-O0`/`-O1`
@@ -116,7 +116,9 @@ Before writing custom hot parsers, hash tables, or math loops, reuse Alien's ver
   - Whenever your change makes anything faster or smaller, run `make check-perf-guard RATCHET=1` and commit
     the tightened `bench/perf_guard/budgets.json` in the same commit. Outside an eligible reviewed
     compiler-size re-baseline above, raise any other budget only by hand in an explicitly reviewed commit
-    naming the metric, measured cost, and justification; never widen `tolerance_bp`, delete a metric, or
+    naming the metric, measured cost, and justification; never widen `tolerance_bp` (outside a governed
+    `Perf-Policy-Change: loosen` + `Maintainer-Approval:` + 3-LLM `Reviewed-By:` policy commit within hard
+    code ceilings), delete a metric, or
     change a guard workload without re-baselining it in the same commit. Gate self-tests, debug tables, and
     target-specific passes out of `hello -O1`.
 

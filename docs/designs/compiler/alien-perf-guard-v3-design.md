@@ -42,12 +42,14 @@ Top-level keys (unknown keys rejected in v3):
   - `branches`: `<= 500` (default `500`)
   - `branch_misses`: `<= 1500` (default `1500`, 50,000-miss floor; WARN-only when `perf` instruction counts are active; quiet-core 3-rep median ratchet)
   - `cachegrind`: `<= 300` (default `300`, exact `Ir` and `D1` miss simulation)
-  - `size`: `<= 200` (default `200`, with tight absolute byte overrides for isolated single-codec libs)
+  - `size`: `<= 1000` (default `500`, compiled binary/section/template sizes, with tight `abs_limit_bytes` overrides such as `+4096 B` for isolated single-codec libs)
+  - `size_loc`: `<= 1500` (default `1000`, pure-`.aln` source LOC `size.{src,lib,lib_*,tools}.loc`, excluding informational `size.tests.loc`)
+  - `size_non_aln`: `<= 200` (default `200`, frozen/non-`.aln` source metrics `size.ext_*` and `size.*_non_aln*` across all units, with `abs_limit_bytes` `+0`/`+1` overrides)
   - `mem`: `<= 1000` (default `500` for runtime RSS/GC)
   - `rss`: `<= 1000` (default `1000` tolerance and `1000` ratchet floor for compiler peak RSS `mem.*.max_rss_kb`; requires `n >= 3` samples to FAIL, report IMPROVED, or ratchet, except multi-threaded `mem.deltablue_o2_x64_par.max_rss_kb` which is advisory WARN-only and never auto-tightened on existing budgets)
   - `wall`: `<= 2500` (default `1000`; FAILs only on quiet-core 3-rep medians when `perf` is unavailable, WARN-only when `perf` instruction counts are active)
   - `invariant`: strictly `0`
-- `ratchet_floor_bp`: minimum win in basis points before `--ratchet` lowers a budget (`25` for instructions/cachegrind, `0` for sizes/invariants, `300` for runtime mem, `1000` for compiler RSS/wall).
+- `ratchet_floor_bp`: minimum win in basis points before `--ratchet` lowers a budget (`25` for instructions/cachegrind, `0` for `size`/`size_loc`/`size_non_aln`/invariants, `300` for runtime mem, `1000` for compiler RSS/wall).
 - `abs_limit_bytes`: optional map of exact maximum byte growth overrides for tiny/tree-shaken targets (for example, each single-codec `--lib -Os` target caps growth at `+4096 B`, catching any `+8.1 KB` cross-codec leak regardless of percentage).
 - `workloads`: map from workload path to expected SHA-256 hex digest (flags unintentional workload edits).
 - `debts`: array of `{metric, since, owner, reason, expires}` tracking acknowledged temporary over-budget rows.
@@ -60,17 +62,17 @@ Top-level keys (unknown keys rejected in v3):
 
 - **Fail-closed defaults on required runs:**
   - `make check-perf-guard` and `make check-perf-guard-quick` pass `--strict-profile` (which enables `--strict-new`, requires matching host profile, forbids skipped measurements, and fails on any unbudgeted non-`[INFO]` metric).
-  - Deleting a budget, emptying a host profile, widening `tolerance_bp`, or removing a workload exits non-zero.
+  - Deleting a budget, emptying a host profile, widening `tolerance_bp` without policy governance (or past its hard ceiling), or removing a workload exits non-zero.
   - `check-orphans` ALWAYS validates `sizes` in unfiltered `--full` runs, even when `perf` is unavailable.
   - `once-wall-p` wall rows (`stage2_self`, `full1`, and `deltablue_o2_x64_{par,warm}` compiles) are classified as `[INFO]` by workload ID instead of `[NEW]`, eliminating alert fatigue.
 - **Two-gate verdict (`--baseline <report.json>`):**
-  - Gate 1 (per-commit delta): compares each measured metric against the baseline report value using tight per-commit delta bounds (`+0.5%` compile insns, `+0.3%` runtime insns, `+0.2%` size or `abs_limit_bytes`, `+1%` Cachegrind/branches, `+5%` runtime RSS/GC, `+10%` compiler peak RSS when both baseline and head have `n >= 3` samples, warning if either side has `n < 3` or for multi-threaded `mem.deltablue_o2_x64_par.max_rss_kb`).
+  - Gate 1 (per-commit delta): compares each measured metric against the baseline report value using tight per-commit delta bounds (`+0.5%` compile insns, `+0.3%` runtime insns, `+2.0%` `size`, `+5.0%` `size_loc`, `+0.2%` `size_non_aln`, each capped by `abs_limit_bytes` when present, `+1%` Cachegrind/branches, `+5%` runtime RSS/GC, `+10%` compiler peak RSS when both baseline and head have `n >= 3` samples, warning if either side has `n < 3` or for multi-threaded `mem.deltablue_o2_x64_par.max_rss_kb`).
     Any jump exceeding Gate 1 fails even if cumulative budget headroom remains. Noisy `wall`/`cycles`/`branch_misses` do not hard-fail Gate 1 when `perf` instruction counts are active.
   - Gate 2 (cumulative budget): compares against `budgets.json` (plus `debts` tracking for acknowledged temporary overages).
 - **`--check-budget-diff <base-ref>` (`make check-perf-guard-diff`):**
   - Reads `<base-ref>:bench/perf_guard/budgets.json` via `git show` and compares against the working tree's `bench/perf_guard/budgets.json`.
-  - Hard-fails (exit 1; exit 2 on git/JSON harness errors) if `schema` downgraded, any `tolerance_bp` or `ratchet_floor_bp` value increased, any `sizes`, `abs_limit_bytes`, or profile metric was deleted, any host profile was removed or emptied, any `workloads` entry was deleted or altered, or any metric budget increased.
-    Each such change passes only if `<base-ref>..HEAD` carries an exact per-item trailer (`Perf-Budget-Raise: <key> <old>-><new> <reason>`, `Perf-Budget-Delete: <key> <reason>`, `Perf-Workload-Update: <path> <old-sha>-><new-sha> <reason>`, or `Perf-Profile-Rename: <old-host> -> <new-host> :: <reason>`). Blanket waivers are rejected.
+  - Hard-fails (exit 1; exit 2 on git/JSON harness errors) if `schema` downgraded, any `tolerance_bp` exceeded its hard ceiling (unwaivable) or increased without exact `Perf-Policy-Change: loosen budgets.tolerance_bp.<cat> <old>-><new> <reason>` + `Maintainer-Approval: scope=policy:budgets.tolerance_bp.<cat>` (plus 3-LLM `Reviewed-By:` at pre-push), any `ratchet_floor_bp` value increased, any `sizes`, `abs_limit_bytes`, or profile metric was deleted, any host profile was removed or emptied, any `workloads` entry was deleted or altered, or any metric budget increased.
+    Each such change passes only if `<base-ref>..HEAD` carries an exact per-item trailer (`Perf-Budget-Raise: <key> <old>-><new> <reason>`, `Perf-Budget-Delete: <key> <reason>`, `Perf-Workload-Update: <path> <old-sha>-><new-sha> <reason>`, `Perf-Profile-Rename: <old-host> -> <new-host> :: <reason>`, or `Perf-Policy-Change:` + `Maintainer-Approval:` for governed `tolerance_bp` loosening). Blanket waivers are rejected.
 - **Provenance and stale-report hygiene:**
   - Report JSON (`"schema": "alien-perf-guard-report/v2"`) includes `run_id`, `git_sha`, `git_dirty`, `compiler_sha256`, `tool_versions`, `host`, `flags`, `expected_count`, `measured_count`, `status`, `errors`, and `rows`.
   - On exit 2 (harness/config error) with `--json-out <path>`, the guard ALWAYS writes an `"status":"ERROR"` JSON report (never leaving a stale `"status":"PASS"` file behind).
@@ -95,7 +97,7 @@ Top-level keys (unknown keys rejected in v3):
 - **Multi-target formats (`tools/scripts/perf_guard/formats.aln`):**
   - Cross-target compiles: `aarch64-apple-ios -Os --lib`, `aarch64-apple-darwin -O2`, `aarch64-linux-android -Os --lib`, `x86-64-pc-windows-msvc -O2 --lib`, `wasm32-wasi -O1`.
   - Leaf-promoted C-ABI anti-bloat targets (`bench/leaf_cabi/kernels.aln`, frozen in `workloads`): `leaf_cabi_x64` (`quick`, `gs` TLS TC), `leaf_cabi_x64_r15` (`full1`, `--lib-tc=r15`), `leaf_cabi_a64` (`full1`), and `leaf_cabi_win64` (`full1`, `--win64-leaf-tier2`) with full ELF64 and COFF/PE64 section budgets (`.bytes`, `.text`, `.rodata`/`.rdata`, `.data`, `.bss`, `.rela`, `.pdata`, `.xdata`, `.dirty_pages`).
-  - Source and template volume anti-bloat budgets (`+2%`): `size.src.loc` (hand-written `src/*.aln`), `size.lib.loc` (all `lib/**/*.aln`), and `size.rt_templates.bytes` (all generator-owned `src/xa_air_rt_x64_tmpl_*.aln` shards).
+  - Source and template volume anti-bloat budgets (`+10%` `size_loc` for pure-`.aln` LOC, `+5%` `size` for template bytes): `size.src.loc` (hand-written `src/*.aln`), `size.lib.loc` (all `lib/**/*.aln`), and `size.rt_templates.bytes` (all generator-owned `src/xa_air_rt_x64_tmpl_*.aln` shards).
   - Pure-Alien structural validators and section extractors for ELF64 (`.text`, `.rodata`, `.data`, `.bss`, `.rela`, dirty pages), Mach-O64 (`__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`, `__DATA_CONST`), COFF/PE64 (`.text`, `.rdata`, `.data`, `.pdata`, `.xdata`, `.bss`), and Wasm32 (`.code`, `.data`, `.custom`, `gz9`).
 - **5 isolated single-codec `--lib -Os` tree-shaking targets (`bench/perf_guard/codecs/`):**
   - `codec_webp_only_a64`, `codec_jpeg_only_a64`, `codec_png_only_a64`, `codec_gif_only_a64`, `codec_yuv_only_a64` targeting `aarch64-linux-android -Os --lib`.
