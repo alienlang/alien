@@ -2,7 +2,7 @@
 
 Daily engineering summaries of `main` since Alien's initial public snapshot (`9e1daddf40`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones. Every community GitHub PR and issue contributor is credited with their public `@handle` and clickable PR/issue link (with no cap on how many contributors are thanked; inline or cleanly grouped on high-volume days).
 
-**Coverage:** `2026-12-02` through `2026-12-23` (`22` complete days, `6,994` first-parent commits on `main`).
+**Coverage:** `2026-12-02` through `2026-12-24` (`23` complete days, `7,450` first-parent commits on `main`).
 
 ## Unreleased
 
@@ -28,7 +28,21 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Daily Entries (Newest First)
 
-- **[2026-12-23](changelog/2026-12-23.md)** (435 commits):
+- **[2026-12-24](changelog/2026-12-24.md)** (460 commits):
+  - Rename [Alien-H](language-guide.md) files from `.al` to `.alh`. Canonical `.aln` files are unchanged.
+  - [AlienBrowser](browser.md) compared binary AML with HTML on the same page:
+    - The first frame appeared **1.16x faster** with binary AML.
+    - Gzipped binary AML was **34.1% larger**.
+  - The [core library](https://github.com/alienlang/alien/blob/69899294a744a26a7e151560e477290ff7829d75/bench/stdlib_summary.json) averaged **2.137x** the speed of the fastest eligible native rival per workload, weighting suites equally.
+  - [Multicore tests](benchmarks.md#41-native-arm64--multicore-scaling) met 9 of 13 eight-worker targets on each host. With the default strict floating-point setting, [AlienDW](dw.md) now preserves results across worker counts for three parallel queries.
+  - Thanks to [@tuannx](https://github.com/tuannx) for the audit ([#22](https://github.com/alienlang/alien/issues/22)) and database work:
+    - Merged: [#23](https://github.com/alienlang/alien/pull/23), [#26](https://github.com/alienlang/alien/pull/26), [#27](https://github.com/alienlang/alien/pull/27), [#28](https://github.com/alienlang/alien/pull/28). Profiling follow-up: [#25](https://github.com/alienlang/alien/pull/25).
+    - GPU fixes landed directly: [#29](https://github.com/alienlang/alien/pull/29), [#30](https://github.com/alienlang/alien/pull/30), [#31](https://github.com/alienlang/alien/pull/31), [#32](https://github.com/alienlang/alien/pull/32).
+    - Under review at the day boundary: [#33](https://github.com/alienlang/alien/pull/33), [#34](https://github.com/alienlang/alien/pull/34), [#35](https://github.com/alienlang/alien/pull/35).
+  - Thanks to [@yariv](https://github.com/yariv) for the linker report ([#15](https://github.com/alienlang/alien/issues/15)), [@Harding-Stardust](https://github.com/Harding-Stardust) for Windows reports ([#16](https://github.com/alienlang/alien/issues/16), [#17](https://github.com/alienlang/alien/issues/17)) and [@knevan](https://github.com/knevan) for the Windows actor question ([#21](https://github.com/alienlang/alien/issues/21)).
+  - Thanks to [@sigalor](https://github.com/sigalor) for the Hydra proposal ([#24](https://github.com/alienlang/alien/issues/24)) and [anthropics/rattle](https://github.com/anthropics/rattle) for clean-room verification inspiration. See [all credits](changelog/2026-12-24.md#community-and-project-credits).
+
+- **[2026-12-23](changelog/2026-12-23.md)** (431 commits):
   - Released [v0.1.0](https://github.com/alienlang/alien/releases/tag/v0.1.0) and [v0.1.1](https://github.com/alienlang/alien/releases/tag/v0.1.1) with [prebuilt toolchains](install.md) for Linux and Apple Silicon.
   - Added a [toolchain MCP server](../tools/scripts/alien-mcp.aln) from [@tuannx](https://github.com/tuannx) ([PR #13](https://github.com/alienlang/alien/pull/13)) and 71 expandable Alien-H examples.
   - Moved specialized science and engineering packages to [alienlang/alien-sci](https://github.com/alienlang/alien-sci). The smaller core benchmark set finished the day with:
