@@ -1,0 +1,78 @@
+#!/usr/bin/env alien-run
+;;; Check that a second identical compile is served from the cache without starting the compiler, and that the perf guard
+;;; measures that path whatever the caller's umask and $TMPDIR are.
+
+(import sh :as sh)
+(import str :as s)
+
+;; The perf guard's warm workload.
+(def- source () -> str "bench/perf_guard/awfy/DeltaBlue.aln")
+
+;; Run argv with a group-writable umask, which is the default on many shared hosts.
+(def- run ((env (list str)) (argv (list str))) -> (vec any) !exec
+  (sh/exec-cmd (append (list "/usr/bin/env") env (list "/bin/sh" "-c" "umask 0002; exec \"$@\"" "sh") argv) ""))
+
+;; Count cache payload files below dir, ignoring the ownership marker.
+(def- payloads ((dir str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (list "find" dir "-type" "f" "!" "-name" ".alien-cache-marker") "")))
+    (if (fx= (at r 0) 0) (len (s/split-ws (at r 1))) 0)))
+
+;; Print a failure with its evidence, or return true.
+(def- check ((ok bool) (what str) (r (vec any))) -> bool !io
+  (if ok t (progn (print-err (cat "FAIL: " what " (rc=" (str (at r 0)) ")\n" (at r 1) (at r 2))) nil)))
+
+;; Compile twice through a wrapper that logs every compiler start. A private cache must be filled by the first compile and
+;; serve the second one; a cache below a shared directory must stay unused, since another user could replace its entries.
+(def- compile-twice ((dir str) (cache str) (private bool)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((bin (sh/realpath (or (sh/getenv "BUILD") "build")))
+         (log (sh/path-join dir "starts")) (wrapper (sh/path-join dir "compiler")) (out (sh/path-join dir "out"))
+         (env (list (cat "ALIEN_DERIVED_CACHE=" cache) (cat "ALIEN_MACRO_CACHE=" cache "/macros") (cat "ALIEN_MOD_CACHE=" cache "/mods")))
+         (argv (list (sh/path-join bin "alien") "--compiler" wrapper "--file" (source) "-O2" "--target" "x86-64-linux" "--out-elf" out)))
+    (write-file wrapper (cat "#!/bin/sh\necho start >> '" log "'\nexec '" bin "/alien-compiler' \"$@\"\n"))
+    (sh/exec-cmd (list "chmod" "755" wrapper) "")
+    (sh/exec-cmd (list "mkdir" "-m" "0700" cache) "")
+    (write-file log "")
+    (let* ((r1 (run env argv)) (n1 (len (s/split-ws (read-file log)))) (files (payloads cache)) (elf (read-file out))
+           (r2 (run env argv)) (n2 (len (s/split-ws (read-file log)))))
+      (and (check (and (fx= (at r1 0) 0) (fx> n1 0)) "first compile" r1)
+           (check (and (fx= (at r2 0) 0) (equal elf (read-file out))) "second compile must write the same ELF" r2)
+           (check (if private (fx> files 0) (fx= files 0)) (cat "cache files written: " (str files)) r1)
+           (check (if private (fx= n2 n1) (fx> n2 n1)) (cat "compiler starts: " (str n1) " then " (str (fx- n2 n1))) r2)))))
+
+;; Return the rest of the line after a marker, or the empty string.
+(def- after ((text str) (marker str)) -> str
+  (let ((i (string-find text marker 0)))
+    (if (fx< i 0) ""
+      (let* ((a (fx+ i (len marker))) (z (string-find text "\n" a)))
+        (sub text a (if (fx< z 0) (len text) z))))))
+
+;; The guard keeps its other files in a shared $TMPDIR here, yet its warm workload must still fill a cache.
+(def- guard ((dir str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((bin (sh/realpath (or (sh/getenv "BUILD") "build"))) (tmp (sh/path-join dir "shared")))
+    (sh/mkdir-p tmp)
+    (sh/exec-cmd (list "chmod" "775" tmp) "")
+    (let* ((r (run (list (cat "TMPDIR=" tmp))
+                   (list (sh/path-join bin "alien-run") "--lib-dir" "lib" "tools/scripts/check_perf_guard.aln" "--full"
+                         "--only" "deltablue_o2_x64_warm" "--no-perf" "--no-valgrind" "--keep-work")))
+           (cache (after (at r 1) "warm cache kept: "))
+           (files (if (equal cache "") 0 (payloads cache))))
+      (if (equal cache "") nil (sh/rm-rf cache))
+      (and (check (fx> files 0) (cat "perf guard warm cache files: " (str files)) r)
+           (check (not (s/contains (at r 1) "devloop deltablue_o2_x64_warm")) "perf guard warm workload" r)))))
+
+;; Use /tmp directly: under a shared $TMPDIR even a private child is refused.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((mk (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien-warm-test.XXXXXX") "")) (dir (s/trim (at mk 1))))
+    (if (not (fx= (at mk 0) 0))
+      (progn (print-err (cat "FAIL: mktemp: " (at mk 2))) 1)
+      (let ((r (xa-try (lambda () -> bool
+                 (progn
+                   (sh/mkdir-p (sh/path-join dir "open"))
+                   (sh/exec-cmd (list "chmod" "775" (sh/path-join dir "open")) "")
+                   (and (compile-twice dir (sh/path-join dir "cache") t)
+                        (compile-twice dir (sh/path-join dir "open/cache") nil)
+                        (guard dir)))))))
+        (sh/rm-rf dir)
+        (cond ((not (eq (at r 0) 'ok)) (print-err (cat "FAIL: " (str (at r 1)))) 1)
+              ((at r 1) (print "warm_cache_test: PASS") 0)
+              (t (print-err "warm_cache_test: FAIL") 1))))))

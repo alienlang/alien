@@ -161,7 +161,7 @@
          (cc (find-cc)) (rss-h (pgm/build-rss-helper root work cc)) (reuse-ids (pgc/compile-ids (at (pgm/split-solo-rss-compiles compiles) 0)))
          (p1-par (and (equal mode "full") (not (equal rss-h "no-cc")) (not (equal rss-h "failed"))
                       (not (equal rss-h "")) (fx>= (pgm/mem-available-kb) 33554432))))
-    (map "root" root "work" work "mode" mode "perf" perf "perf-full" pfull "perf-bin" perf-bin
+    (map "root" root "work" work "keep" (get o "keep") "mode" mode "perf" perf "perf-full" pfull "perf-bin" perf-bin
          "no-valgrind" (if (get o "no-valgrind") t nil) "valgrind-ok" vg-ok "valgrind-bin" (if vg-ok vg-bin0 nil)
          "taskset-bin" (sh/which "taskset") "cpus" cpus "mw-cpus" sampled-cpus "quiet" quiet-ok
          "jobs" (if (pairp cpus) (len cpus) jobs) "host" hid "prof" prof "ratchet" (if (get o "ratchet") t nil)
@@ -385,13 +385,16 @@
     (let* ((d (car ds)) (id (at d 0)) (kind (at d 2)) (out (compile-out cfg id 1)) (tid (cat "c:" id ":1"))) (if (equal kind "par-compile")
         (run-and-absorb-devloop cfg (run-par-compile-reps cfg st d 1 (get cfg "reps")) (cdr ds))
         ;; warm-compile: seed cache dir, hash seed ELF, remove seed ELF, then measure 2nd compile and verify hash.
-        (let* ((cdir (cat (get cfg "work") "/warm_cache_" id)) (_mk (sh/mkdir-p cdir)) (wenv (pgm/warm-env cdir))
+        ;; The CLI refuses a cache under /tmp unless every directory above it is private, so a shared $TMPDIR would turn the
+        ;; warm run into a second cold build. A mode-0700 directory directly in /tmp is always accepted.
+        (let* ((mk (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien-perf-warm.XXXXXX") "")) (cdir (s/trim (at mk 1))) (wenv (pgm/warm-env cdir))
                (argv (append (list (get cfg "alien") "--file" (pgm/remap-mini-path (get cfg "mini-file") (pgm/remap-awfy-path (get cfg "awfy-dir") (at d 3)))
                                    (at d 4) "--target" (at d 5)) (append (at d 6) (list "--out-elf" out))))
                (tk0 (make-task cfg 4000000 (cat "b:warm_" id) argv wenv (get cfg "root") nil t nil))
-               (r0 (pgm/run-solo-task cfg tk0)) (ok0 (and (fx= (at r0 1) 0) (nonempty-p out)))
+               (r0 (if (fx= (at mk 0) 0) (pgm/run-solo-task cfg tk0) (vec "" (at mk 0) "" (at mk 2)))) (ok0 (and (fx= (at r0 1) 0) (nonempty-p out)))
                (h0 (if ok0 (pgf/file-sha256 out) "")) (_rm (if ok0 (sh/rm-rf out) nil)) (tk1 (make-task cfg 2000000 tid argv wenv (get cfg "root") t t nil))
-               (r1 (if ok0 (pgm/run-solo-task cfg tk1) r0)) (st1 (cond
+               (r1 (if ok0 (pgm/run-solo-task cfg tk1) r0))
+               (_cl (if (get cfg "keep") (print (cat "[INFO] warm cache kept: " cdir)) (sh/rm-rf cdir))) (st1 (cond
                       ((not ok0) (pgm/add-err st (cat "devloop " id " seed build failed: " (pgm/tail-text (at r0 3)))))
                       ((or (not (fx= (at r1 1) 0)) (not (nonempty-p out)))
                        (pgm/add-err st (cat "devloop " id " warm build failed: " (pgm/tail-text (at r1 3))))) ((not (equal (pgf/file-sha256 out) h0))
