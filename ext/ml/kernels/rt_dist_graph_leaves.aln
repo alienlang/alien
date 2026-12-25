@@ -25,7 +25,84 @@
       (now i64) (clk i64) (nowatch i64) (nowatch_ms i64)
       (ci_mark_nonnull i64)
       (out_watch_mask i64) (out_watch_tmo i64) (out_watch_pg i64)
-      (out_cpg i64) (out_timeout i64) (out_expired i64) (out_err_mask i64))))
+      (out_cpg i64) (out_timeout i64) (out_expired i64) (out_err_mask i64))
+
+    ;; Convert mapped devices to the dense graph write table. Keep the sparse peer handles
+    ;; intact for teardown and publish nothing on a partially mapped candidate.
+    (def dg_as_os_peers ((c (slice u8 mut)) (tr i64)) -> i64
+      (if (< (len c) 496) (return 0))
+      (let* ((w i64 (load-u32 c 32)) (rank i64 (load-u32 c 36))
+             (base i64 (load-u64 c (if (= tr 1) 192 200))) (q i64 0) (nw i64 0))
+        (if (or (< w 2) (> w 8) (>= rank w) (= base 0) (and (!= tr 1) (!= tr 2))) (return 0))
+        (if (= tr 2)
+          (while (< q w)
+            (if (and (!= q rank) (= (load-u64 c (+ 216 (shl q 3))) 0)) (return 0))
+            (set! q (+ q 1))))
+        (put-u64! c 368 base)
+        (set! q 0)
+        (if (= tr 1)
+          (progn (put-u64! c 376 base) (set! nw 1))
+          (while (< q w)
+            (if (!= q rank)
+              (progn
+                (put-u64! c (+ 376 (shl nw 3)) (load-u64 c (+ 216 (shl q 3))))
+                (set! nw (+ nw 1))))
+            (set! q (+ q 1))))
+        (put-u32! c 440 nw)
+        (while (< nw 8) (put-u64! c (+ 376 (shl nw 3)) 0) (set! nw (+ nw 1)))
+        (return 1)))
+
+    ;; Pack CUDA graph arguments as little-endian words (u32 parameters use the low half).
+    ;; Return the PTX parameter count: 7 multicast barrier, 12 multicast, 15 two-shot, 22 one-shot.
+    (def dg_as_os_params ((c (slice u8)) (src i64) (dst i64) (n i64) (dt i64) (op i64)
+                          (two i64) (tmo i64) (a (slice u8 mut))) -> i64
+      (if (or (< (len c) 496) (< (len a) 192) (!= (load-u32 c 0) 1) (u> n 1048576)
+              (and (!= dt 0) (!= dt 8)) (and (!= op 0) (!= op 2))) (return 0))
+      (let* ((w i64 (load-u32 c 32)) (rank i64 (load-u32 c 36)) (tr i64 (load-u32 c 16))
+             (limit i64 (load-u32 c 20)) (slot i64 (load-u64 c 24)) (foff i64 (load-u64 c 448))
+             (ctl i64 (load-u64 c 344)) (hctl i64 (load-u64 c 360))
+             (b i64 (if (!= two 0) n (shl n (if (= dt 8) 1 2)))))
+        (if (or (= ctl 0) (= hctl 0) (< w 2) (> w 8) (>= rank w) (= limit 0) (> limit 1048576) (> b limit)
+                (!= slot (bit-and (+ limit 255) (bit-not 255)))
+                (!= foff (* (shl slot 1) (if (= tr 4) 1 w)))
+                (and (!= n 0) (or (= src 0) (= dst 0) (!= (bit-and (bit-or src dst) 15) 0)))
+                (and (!= two 0) (!= tr 1))) (return 0))
+        (put-u64! a 176 b)
+        (put-u64! a 184 (if (= tr 4) (if (= n 0) 1 1024) 256))
+        (put-u64! a 0 src)
+        (put-u64! a 8 dst)
+        (if (= tr 4)
+          (let ((uc i64 (load-u64 c 296)) (mc i64 (load-u64 c 304)))
+            (if (or (= uc 0) (= mc 0) (u< (load-u64 c 312) (+ foff 1024)) (and (= dt 0) (= op 2))) (return 0))
+            (if (= n 0)
+              (progn
+                (put-u64! a 0 uc) (put-u64! a 8 mc) (put-u64! a 16 ctl) (put-u64! a 24 hctl)
+                (put-u64! a 32 foff) (put-u64! a 40 tmo) (put-u64! a 48 w)
+                (return 7)))
+            (put-u64! a 16 uc) (put-u64! a 24 mc) (put-u64! a 32 ctl) (put-u64! a 40 hctl)
+            (put-u64! a 48 n) (put-u64! a 56 slot) (put-u64! a 64 foff) (put-u64! a 72 tmo)
+            (put-u64! a 80 w) (put-u64! a 88 op)
+            (return 12)))
+        (if (or (= (load-u64 c 368) 0) (and (= tr 1) (u< (load-u64 c 176) (+ foff 16384)))
+                (and (= tr 2) (u< (load-u64 c 208) (+ foff 16384)))) (return 0))
+        (if (!= two 0)
+          (let ((cs i64 (load-u64 c 464)) (ro i64 (load-u64 c 472)) (f2 i64 (load-u64 c 480)))
+            (if (or (< w 3) (= b 0) (!= (bit-and b 15) 0) (u> cs 1048576) (!= (bit-and cs 255) 0)
+                    (> b (* w cs)) (!= ro (+ foff 16384)) (!= f2 (+ ro (* (shl w 1) cs)))
+                    (u< (load-u64 c 176) (+ f2 8256))) (return 0))
+            (put-u64! a 16 (load-u64 c 192)) (put-u64! a 24 ctl) (put-u64! a 32 hctl)
+            (put-u64! a 40 (shr b 4)) (put-u64! a 48 slot) (put-u64! a 56 cs) (put-u64! a 64 foff)
+            (put-u64! a 72 ro) (put-u64! a 80 f2) (put-u64! a 88 tmo) (put-u64! a 96 rank)
+            (put-u64! a 104 w) (put-u64! a 112 op)
+            (return 15)))
+        (let ((nw i64 (load-u32 c 440)) (i i64 0))
+          (if (or (and (!= tr 1) (!= tr 2)) (!= nw (if (= tr 1) 1 (- w 1)))) (return 0))
+          (put-u64! a 16 (load-u64 c 368))
+          (while (< i 64) (put-u64! a (+ 24 i) (load-u64 c (+ 376 i))) (set! i (+ i 8)))
+          (put-u64! a 88 ctl) (put-u64! a 96 hctl) (put-u64! a 104 n) (put-u64! a 112 slot)
+          (put-u64! a 120 foff) (put-u64! a 128 tmo) (put-u64! a 136 rank) (put-u64! a 144 w)
+          (put-u64! a 152 nw) (put-u64! a 160 op) (put-u64! a 168 1)
+          (return 22))))))
 
 ;; FNV-1a schedule hashing, record folding, and unsigned division helpers.
 (def xa-dg-hash-src ()
@@ -105,7 +182,48 @@
           (let ((b i64 (bit-and (shr extra (shl k 3)) 255)))
             (set! acc (* (bit-xor acc b) 1099511628211)))
           (set! k (+ k 1)))
-        (return acc)))))
+        (return acc)))
+
+    ;; Only single-group graphs fold a final step. A missing channel requires a post-replay commit.
+    ;; Record barrier ownership in C only after the anchored driver launch succeeds.
+    (def dg_as_final_step ((dg (slice u8 mut)) (has_chan i64)) -> i64
+      (if (< (len dg) 256) (return -1))
+      (let ((pg i64 (load-u32 dg 0)))
+        (if (or (>= pg 16) (= (load-u32 dg 20) 0)) (return -1))
+        (if (!= (call-leaf dg_as_needs_commit pg (load-u32 dg 56)) 0) (return 0))
+        (put-u64! dg 24 (call-leaf dg_as_fold_final (load-u64 dg 24) has_chan))
+        (if (!= has_chan 0) (return 1))
+        (put! dg 227 1)
+        (return 0)))
+
+    ;; Build the verified exchange record. A rejected local plan still joins with op -1.
+    (def dg_as_preflight ((pg i64) (op i64) (seq i64) (hash i64) (extra i64) (n i64) (ok i64)
+                          (rec (slice u8 mut))) -> i64
+      (if (or (< (len rec) 32) (u>= pg 16) (u> n 1048576)) (return 0))
+      (put-u32! rec 0 pg)
+      (put-u32! rec 4 (bit-and (if (= ok 0) -1 op) 4294967295))
+      (put-u64! rec 8 seq)
+      (put-u64! rec 16 (if (= (bit-or hash extra) 0) 0 (call-leaf dg_as_hash63 hash extra)))
+      (put-u32! rec 24 4294967295)
+      (put-u32! rec 28 n)
+      (return 1))
+
+    ;; Validate dependency count before converting it to a byte span. Negative size requests growth.
+    (def dg_as_tail_bytes ((nd i64) (cap i64) (allocated i64)) -> i64
+      (if (or (= nd 0) (u> nd 64)) (return 0))
+      (let ((size i64 (shl nd 3)))
+        (return (if (or (= allocated 0) (> nd cap)) (- 0 size) size))))
+
+    ;; The last dependency slot is reserved for rejoining the branch after the anchored operation.
+    (def dg_as_patch_tip ((tip (slice u8 mut)) (n i64) (node i64)) -> i64
+      (if (or (< (len tip) 16) (< n 1) (>= n (shr (len tip) 3))) (return 0))
+      (put-u64! tip (shl n 3) node)
+      (return (+ n 1)))
+
+    ;; Check the byte extent before choosing a channel. A wrapped tensor size must not look small.
+    (def dg_as_extent ((n i64) (width i64)) -> i64
+      (if (or (< n 0) (<= width 0) (!= (umulh n width) 0) (< (* n width) 0)) (return -1))
+      (return (* n width)))))
 
 ;; Verb gating, policy resolution, mark capacity, batching, capture mode, and replay-wait watch scheduling.
 (def xa-dg-policy-a-src ()
@@ -191,7 +309,53 @@
     (def dg_as_abort_set ((pg i64) (used_mask i64)) -> i64
       (if (!= (call-leaf dg_as_needs_commit pg used_mask) 0)
         (return (bit-or used_mask (shl 1 pg)))
-        (return used_mask)))))
+        (return used_mask)))
+
+    ;; Validate op metadata before any handle lookup, which changes last-use epochs.
+    (def dg_as_slot_meta ((op i64) (name (slice u8)) (root i64) (w i64)) -> i64
+      (if (or (= op 1) (= op 3)) (return (call-leaf dg_as_parse_redop name 1)))
+      (if (= op 2) (return 0))
+      (if (and (= op 4) (>= root 0) (< root w)) (return root))
+      (return -2))
+
+    ;; Plan output extent and NCCL count independently: scatter uses the shard, gather the input.
+    (def dg_as_slot_shape ((op i64) (n i64) (w i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 16) (< n 0) (<= w 0) (< op 1) (> op 4)) (return 0))
+      (let ((want i64 n))
+        (if (= op 2) (set! want (call-leaf dg_as_allgather_total n w)))
+        (if (= op 3) (set! want (call-leaf dg_as_reducescatter_chunk n w)))
+        (if (< want 0) (return 0))
+        (put-u64! out 0 want)
+        (put-u64! out 8 (if (= op 3) want n))
+        (return 1)))
+
+    ;; Only an exact CUDA view can stand in for a graph-owned allocation.
+    (def dg_as_slot_matches ((dt i64) (want i64) (cuda i64) (actual_dt i64) (actual_n i64)) -> i64
+      (return (if (and (!= cuda 0) (= dt actual_dt) (>= want 0) (= want actual_n)) 1 0)))
+
+    ;; The tracked replay-mark bit makes this independent of the number of collectives.
+    (def dg_as_batch_plan ((dg (slice u8)) (repeat i64) (os_count i64) (marks i64) (disabled i64) (mask i64)) -> i64
+      (if (or (< (len dg) 256) (<= repeat 1) (!= marks 0) (!= disabled 0) (= mask 0)
+              (!= (at dg 229) 0) (!= (at dg 228) 0) (!= (at dg 227) 0) (!= (at dg 230) 0)
+              (!= (call-leaf dg_as_needs_commit (load-u32 dg 0) (load-u32 dg 56)) 0)) (return 0))
+      (return (call-leaf dg_as_can_batch_os (load-u32 dg 20) os_count 163 dg)))
+
+    ;; Update the launch/collective clocks from a driver snapshot, preserving error priority.
+    ;; Return 0 for a finished span, 1 for a collective, 2 for an outstanding sparse tail.
+    (def dg_as_watch_clock ((ws (slice u8 mut)) (at_end i64) (phase i64) (lw i64) (done i64)) -> i64
+      (if (< (len ws) (sizeof DgWaitState)) (return 0))
+      (field-put! DgWaitState tail_live ws 0 0)
+      (if (or (!= (field-get DgWaitState oe ws 0) 0) (>= (field-get DgWaitState os_exp ws 0) 0)) (return 1))
+      (let ((now i64 (field-get DgWaitState now ws 0)))
+        (if (!= at_end 0)
+          (progn
+            (if (or (= (field-get DgWaitState sparse_tail ws 0) 0) (<= lw 0) (!= done 0)) (return 0))
+            (field-put! DgWaitState tail_live ws 0 1))
+          (if (and (= (field-get DgWaitState pre_done ws 0) 0) (!= done 0))
+            (progn (field-put! DgWaitState pre_done ws 0 1) (field-put! DgWaitState clk ws 0 now))))
+        (if (and (< (field-get DgWaitState clk ws 0) 0) (> lw 0) (>= (- now phase) lw))
+          (field-put! DgWaitState clk ws 0 now))
+        (return (if (!= at_end 0) 2 1))))))
 
 ;; One-shot batching, capture prologue/mode, and O(1) replay-wait watch/timeout resolution.
 (def xa-dg-policy-b-src ()

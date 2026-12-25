@@ -49,7 +49,36 @@
     ;; Post-exchange setup predicate input (80 bytes, 10 x i64).
     (struct-layout OsAfterExIn
       (pg_id i64) (aborted i64) (has_comm i64) (op_code i64) (fx_graph_ok i64)
-      (fx_os_bytes i64) (fx_os_tmask i64) (w i64) (is_capturing i64) (chan_tried i64))))
+      (fx_os_bytes i64) (fx_os_tmask i64) (w i64) (is_capturing i64) (chan_tried i64))
+
+    ;; Commit the same geometry to the diagnostic OsGeom or directly to the pinned RtOsChan.
+    ;; Do not overwrite handles or the common control words while switching transports.
+    (def- os_put_geom ((out (slice u8 mut)) (live i64) (tr i64) (bytes i64) (slot i64) (foff i64)
+                       (cs i64) (ro i64) (f2 i64) (nonce i64) (region i64) (shm i64)) -> i64
+      (if (!= live 0)
+        (progn
+          (if (< (len out) 496) (return -1))
+          (put-u32! out 20 bytes)
+          (put-u64! out 24 slot)
+          (put-u64! out 176 shm)
+          (put-u64! out 208 (if (= tr 2) region 0))
+          (put-u64! out 312 (if (= tr 4) region 0))
+          (put-u64! out 448 foff)
+          (put-u64! out 464 cs)
+          (put-u64! out 472 ro)
+          (put-u64! out 480 f2)
+          (put-u64! out 488 nonce))
+        (progn
+          (if (< (len out) (sizeof OsGeom)) (return -1))
+          (field-put! OsGeom slot out 0 slot)
+          (field-put! OsGeom foff out 0 foff)
+          (field-put! OsGeom cslot out 0 cs)
+          (field-put! OsGeom roff out 0 ro)
+          (field-put! OsGeom f2off out 0 f2)
+          (field-put! OsGeom nonce_off out 0 nonce)
+          (field-put! OsGeom region_bytes out 0 region)
+          (field-put! OsGeom shm_bytes out 0 shm)))
+      (return 0))))
 
 ;; Core math, transport mask parsing, FNV-1a hashing, and config/override negotiation.
 (def xa-os-cfg-src ()
@@ -176,39 +205,27 @@
                (q i64 (call-leaf w3_udiv64 nm1 g)))
           (return (* q g)))))
 
-    ;; Computes channel buffer geometry into OsGeom for transport t (1=HOST, 2=P2P, 4=MULTIMEM).
+    ;; Transport 1/2/4 writes OsGeom. Bit 8 requests live channel setup, with the negotiated mask in bits 16..18.
+    ;; Recompute both parity regions after fallback; W <= 8 and bytes <= 2^30 bound all offsets below 2^36.
     (def os_as_chan_geom ((w i64) (bytes i64) (transport i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len out) 64) (< w 2) (> w 8) (< bytes 0) (u> bytes 1073741824)) (return -1))
-      (let ((slot i64 (bit-and (+ bytes 255) (bit-not 255))))
-        (field-put! OsGeom slot out 0 slot)
-        (field-put! OsGeom cslot out 0 0)
-        (field-put! OsGeom roff out 0 0)
-        (field-put! OsGeom f2off out 0 0)
-        (field-put! OsGeom nonce_off out 0 0)
-        (field-put! OsGeom shm_bytes out 0 0)
-        (if (= transport 4)
-          (let ((foff i64 (shl slot 1)))
-            (field-put! OsGeom foff out 0 foff)
-            (field-put! OsGeom region_bytes out 0 (+ foff 1024))
-            (return 0)))
-        (let* ((data i64 (* (shl w 1) slot))
-               (reg0 i64 (+ data 16384)))
-          (field-put! OsGeom foff out 0 data)
-          (if (= transport 1)
-            (let* ((cslot i64 (bit-and (+ (+ (call-leaf w3_udiv64 slot w) 16) 255) (bit-not 255)))
-                   (roff i64 reg0)
-                   (f2off i64 (+ roff (* (shl w 1) cslot)))
-                   (noff i64 (+ f2off 8192))
-                   (shmb i64 (bit-and (+ (+ noff 64) 4095) (bit-not 4095))))
-              (field-put! OsGeom cslot out 0 cslot)
-              (field-put! OsGeom roff out 0 roff)
-              (field-put! OsGeom f2off out 0 f2off)
-              (field-put! OsGeom nonce_off out 0 noff)
-              (field-put! OsGeom region_bytes out 0 noff)
-              (field-put! OsGeom shm_bytes out 0 shmb)
-              (return 0)))
-          (field-put! OsGeom region_bytes out 0 reg0)
-          (return 0))))
+      (if (or (< w 2) (> w 8) (u> bytes 1073741824)) (return -1))
+      (let* ((live i64 (bit-and transport 256)) (tr i64 (bit-and transport 255))
+             (mask i64 (shr transport 16)) (b i64 bytes))
+        (if (and (!= tr 1) (!= tr 2) (!= tr 4)) (return -1))
+        (if (!= live 0)
+          (progn
+            (if (or (< (len out) 496) (!= (bit-and transport 65024) 0) (> mask 7) (= (bit-and tr mask) 0)
+                    (= b 0) (> b 1048576) (!= (load-u32 out 32) w) (>= (load-u32 out 36) w)) (return -1))
+            (set! b (call-leaf os_as_fallback_bytes tr mask b)))
+          (if (!= transport tr) (return -1)))
+        (let* ((slot i64 (bit-and (+ b 255) (bit-not 255)))
+               (data i64 (shl (* (if (= tr 4) 1 w) slot) 1))
+               (reg i64 (+ data (if (= tr 4) 1024 16384))))
+          (if (!= tr 1) (return (call-leaf os_put_geom out live tr b slot data 0 0 0 0 reg 0)))
+          (let* ((cs i64 (bit-and (+ (call-leaf w3_udiv64 slot w) 271) (bit-not 255)))
+                 (f2 i64 (+ reg (* (shl w 1) cs))) (nonce i64 (+ f2 8192))
+                 (shm i64 (bit-and (+ nonce 4159) (bit-not 4095))))
+            (return (call-leaf os_put_geom out live tr b slot data cs reg f2 nonce nonce shm))))))
 
     ;; Builds ordered setup transport candidates into out[0..12) (u32[3]); returns ncand (0..3).
     (def os_as_build_cands ((mask i64) (prefer_p2p i64) (out (slice u8 mut))) -> i64
@@ -375,10 +392,11 @@
             (cb i64 (field-get OsEligIn chan_bytes in 0))
             (b i64 (field-get OsEligIn bytes in 0))
             (w i64 (field-get OsEligIn chan_w in 0)))
-        (if (or (= rdy 0) (!= tr 1) (< w 3) (<= cslot 0) (= ts_loaded 0)
-                (= two 0) (u< b two) (!= (bit-and b 15) 0) (u> b cb))
+        (if (or (= rdy 0) (!= tr 1) (< w 3) (> w 8) (<= cslot 0) (u> cslot 1073741824) (= ts_loaded 0)
+                (= two 0) (u< b two) (!= (bit-and b 15) 0) (u> b cb) (u> b 1073741824))
           (return 0))
-        (return 1)))
+        ;; Each owner writes ceil(units / W) whole 16-byte vectors, including the last partial shard.
+        (return (if (u<= (shr b 4) (* w (shr cslot 4))) 1 0))))
 
     ;; Computes device spin deadline in nanoseconds: (clamp(tmo, 30d) + 1000) * 1e6.
     (def os_as_tmo_ns ((dg_tmo_ms i64) (launch_wait_ms i64)) -> i64

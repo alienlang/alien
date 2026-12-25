@@ -1,55 +1,12 @@
 #ifndef ALIEN_ML_RT_DIST_ONESHOT_H
 #define ALIEN_ML_RT_DIST_ONESHOT_H
 
-/* rt_dist_oneshot.h -- one-shot small-message all-reduce inside CUDA Graphs (persist-dist C4, c4-oneshot).
- *
- * C3's graph-captured verified DIST_ALLREDUCEs replay at the NCCL SHM device floor (18-29 us at 4 B-16 KiB on
- * this 4x A100 PCIe box). A one-shot kernel (every rank publishes its payload, one bounded flag barrier, every
- * rank reduces all W payloads in rank order) replays faster below 64 KiB (out-of-daemon numbers in
- * docs/ML-GUIDE.md "One-Shot Small-Message Allreduce in Graphs"). This file productionizes it as an automatic,
- * thresholded fast path for graph-captured all-reduces of at most ALIEN_ML_DIST_ONESHOT_BYTES (default 65536;
- * 0 disables): f32 / bf16, sum (f32 accumulation, one final rounding) and max, in or out of place. Everything
- * else (mean, other dtypes, larger tensors, eager collectives) stays on NCCL. Device side: rt_dist_oneshot_ptx.h.
- *
- * Transports (ALIEN_ML_DIST_ONESHOT_TRANSPORT=auto|host|p2p|multimem, default auto):
- *  - multimem: NVSwitch-5 hardware multicast (cuMulticastCreate + PTX 8.x multimem.ld_reduce / multimem.red,
- *    Blackwell cc >= 10, default 512 KiB; falling back to p2p or host clamps back to 64 KiB).
- *  - host: one POSIX shm segment per group (created by rank 0, opened by name by every rank, registered
- *    DEVICEMAP|PORTABLE, unlinked once every rank reported its mapping), both write target and read region.
- *  - p2p: push model over CUDA IPC: every rank's region lives in its own device memory, peers write into it
- *    (posted writes) and every rank polls only its own flags. Measured safe after peer death:
- *    the driver keeps an exported allocation alive while it is imported (a SIGKILLed exporter's buffer stays
- *    writable by the importer, no Xid, a fresh process allocating on that GPU sees none of the writes).
- *  - auto = multimem when supported on Blackwell NVSwitch, then p2p (on NVLink Blackwell) or host (PCIe).
- *
- * Negotiation (agreed, never a local decision). Every exchange header (RtFxHdr, outside the device gate) carries
- * this rank's byte threshold (os_bytes), transport capability mask (os_tmask) and host identity (os_host = FNV of
- * boot_id + hostname). rt_fx_exchange folds them into pg->fx_os_bytes (minimum; 0 if any host id differs) and
- * pg->fx_os_tmask (intersection), identically on every rank. At the end of a verified exchange that left
- * fx_graph_ok == 1, fx_os_bytes > 0 and fx_os_tmask != 0 on a group whose channel was never set up, every rank
- * runs rt_os_setup inside that same RPC (never during a capture): (1) a bounded NCCL all-gather of a 256 B
- * record (shm name / IPC handle) on the session stream, (2) open the peers' buffers, (3) a second all-gather of
- * the per-rank success bits. The channel becomes ready only if every rank succeeded, identically everywhere;
- * otherwise every rank cleans up and the group stays on NCCL graphs (reason in INFO / DIST_PG_INFO). A setup
- * failure never fails the user's collective (an exchange timeout aborts the communicator like any NCCL op, so
- * the next collective reports it).
- *
- * Capture (rt_dg_enqueue_allreduce in rt_dist_graph.h). A collective takes the one-shot kernel iff the channel is
- * ready, bytes <= the agreed threshold, dtype f32/bf16 and op sum/max: all functions of agreed state and of the
- * verified record. The kind (0 NCCL, 1 one-shot) is folded into the capture hash, so a divergence fails at
- * CGRAPH_END before any kernel runs. The block count is a pure function of (bytes, transport), identical on every
- * rank (block b waits for every rank's block b).
- *
- * Bounds. Every spin polls the host abort word, the channel poison word and a %globaltimer deadline of the group
- * timeout + 1 s (ALIEN_ML_NCCL_LAUNCH_WAIT_MS for timeout 0). rt_dist_graph_wait polls the error word on every
- * check (and after the stream completes); on host expiry it raises the abort word BEFORE aborting the communicator
- * so the remaining one-shot kernels exit in microseconds (drain time in INFO dist_oneshot_drain_us). A channel
- * error poisons the channel for good: the group is aborted and must be destroyed and re-created.
- *
- * Teardown (rt_dist_close_group -> rt_os_close): the abort word is raised, then the buffers are released only when
- * the session stream and every comm lane are idle and the session is not poisoned (cuMemFree / unregister /
- * IPC close can synchronize the device); otherwise the channel is parked and reaped later (leaked at shutdown
- * if never idle). Zero /dev/shm residue: the segment name is unlinked at the end of setup. */
+/* Graph-only small all-reduce. The verified exchange agrees on a common host, transport
+ * mask, byte limit and crossover. Every rank votes after preparing and after mapping;
+ * multicast also votes before binding. Even a local allocation failure must participate.
+ * Never launch a different transport locally after verification. The capture hash covers
+ * the kernel kind and any grid override. Error, abort and deadline words bound device waits.
+ * Unlink after the mapping vote; park live CUDA resources until all streams are quiet. */
 
 #include "rt_dist_oneshot_ptx.h"
 #include "rt_dist_twoshot_ptx.h"
@@ -82,33 +39,20 @@
 
 enum { RT_OS_NONE = 0, RT_OS_READY = 1, RT_OS_FAILED = 2 };
 
-typedef struct {
-    int64_t enabled, is_nccl, w, env_bytes, env_bytes_exp, env_mask, ovr_active, req_bytes, req_mask, pad0;
-} RtOsCfgIn;
+/* Borrow fixed-size objects only. Variable spans always carry their explicit byte length. */
+#define DG_IN(x) (const uint8_t *)&(x), (int64_t)sizeof(x)
+#define DG_OUT(x) (uint8_t *)&(x), (int64_t)sizeof(x)
+typedef struct { int64_t enabled, is_nccl, w, env_bytes, env_bytes_exp, env_mask, ovr_active, req_bytes, req_mask, pad0; } RtOsCfgIn;
+typedef struct { int64_t req_bytes, req_mask, ts_mod_ok, w, ts_ovr_active, ts_req_bytes, ts_env_set, ts_env_bytes; } RtOsTwoIn;
+typedef struct { int64_t mm_disabled, mm_syms_ok, maj, mc, vmm, sms, h_posix, h_fab, env_bytes_exp, env_mask, env_bytes; } RtOsMmProbeIn;
+typedef struct { int64_t mm_avail, mm_has_posix, mm_has_fabric, out_env_mask, out_env_bytes; } RtOsMmProbeOut;
+typedef struct { int64_t chan_ready, chan_transport, chan_bytes, bytes, dtype, red_op, in_ptr, out_ptr, chan_w; } RtOsEligIn;
+typedef struct { int64_t pg_id, aborted, has_comm, op_code, fx_graph_ok, fx_os_bytes, fx_os_tmask, w, is_capturing, chan_tried; } RtOsAfterExIn;
 _Static_assert(sizeof(RtOsCfgIn) == 80 && offsetof(RtOsCfgIn, req_mask) == 64, "RtOsCfgIn layout");
-typedef struct {
-    int64_t req_bytes, req_mask, ts_mod_ok, w, ts_ovr_active, ts_req_bytes, ts_env_set, ts_env_bytes;
-} RtOsTwoIn;
 _Static_assert(sizeof(RtOsTwoIn) == 64 && offsetof(RtOsTwoIn, ts_env_bytes) == 56, "RtOsTwoIn layout");
-typedef struct {
-    int64_t mm_disabled, mm_syms_ok, maj, mc, vmm, sms, h_posix, h_fab, env_bytes_exp, env_mask, env_bytes;
-} RtOsMmProbeIn;
 _Static_assert(sizeof(RtOsMmProbeIn) == 88 && offsetof(RtOsMmProbeIn, env_bytes) == 80, "RtOsMmProbeIn layout");
-typedef struct {
-    int64_t mm_avail, mm_has_posix, mm_has_fabric, out_env_mask, out_env_bytes;
-} RtOsMmProbeOut;
 _Static_assert(sizeof(RtOsMmProbeOut) == 40 && offsetof(RtOsMmProbeOut, out_env_bytes) == 32, "RtOsMmProbeOut layout");
-typedef struct {
-    int64_t slot, foff, cslot, roff, f2off, nonce_off, region_bytes, shm_bytes;
-} RtOsGeom;
-_Static_assert(sizeof(RtOsGeom) == 64 && offsetof(RtOsGeom, shm_bytes) == 56, "RtOsGeom layout");
-typedef struct {
-    int64_t chan_ready, chan_transport, chan_bytes, bytes, dtype, red_op, in_ptr, out_ptr, chan_w;
-} RtOsEligIn;
 _Static_assert(sizeof(RtOsEligIn) == 72 && offsetof(RtOsEligIn, chan_w) == 64, "RtOsEligIn layout");
-typedef struct {
-    int64_t pg_id, aborted, has_comm, op_code, fx_graph_ok, fx_os_bytes, fx_os_tmask, w, is_capturing, chan_tried;
-} RtOsAfterExIn;
 _Static_assert(sizeof(RtOsAfterExIn) == 80 && offsetof(RtOsAfterExIn, chan_tried) == 72, "RtOsAfterExIn layout");
 
 #ifndef ALIEN_ML_HAVE_W3C_LEAVES
@@ -140,10 +84,16 @@ extern int64_t os_as_ts_blocks(int64_t bytes, int64_t ts_cap);
 extern int64_t os_as_eligible(const uint8_t *in, int64_t in_n);
 extern int64_t os_as_twoshot(const uint8_t *in, int64_t in_n, int64_t cslot, int64_t ts_loaded, int64_t two);
 extern int64_t os_as_tmo_ns(int64_t dg_tmo_ms, int64_t launch_wait_ms);
-extern int64_t os_as_pg_info_why(int64_t fx_graph_ok, int64_t fx_os_bytes, int64_t fx_os_tmask);
+extern int64_t os_as_pg_info_why(int64_t, int64_t, int64_t);
+extern int64_t dg_as_os_peers(uint8_t *, int64_t, int64_t);
+extern int64_t dg_as_os_params(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                               int64_t, int64_t, uint8_t *, int64_t);
 
 #ifndef ALIEN_ML_HAVE_W8C_DIST_LEAVES
 #error "ext/ml/rt_dist_oneshot.h requires -DALIEN_ML_HAVE_W8C_DIST_LEAVES and rt_w8c_dist_leaves_{a,b,c}.o"
+#endif
+#ifndef ALIEN_ML_HAVE_W2H_LEAVES
+#error "rt_dist_oneshot.h requires -DALIEN_ML_HAVE_W2H_LEAVES and rt_dist_graph_leaves.o"
 #endif
 #ifndef ALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES
 #error "ext/ml/rt_dist_oneshot.h requires -DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES + rt_w11_dist_graph_leaves.o"
@@ -180,10 +130,7 @@ extern int64_t w11_dg_os_chan_ready(int64_t, int64_t, int64_t, int64_t, int64_t)
 typedef struct { char reserved[64]; } RtCuIpcMemHandle;
 typedef unsigned long long RtCuMemHandle;
 
-typedef struct {
-    int type; /* 1 = CU_MEM_LOCATION_TYPE_DEVICE */
-    int id;
-} RtCuMemLocation;
+typedef struct { int type, id; } RtCuMemLocation;
 
 typedef struct {
     int type;                 /* 1 = CU_MEM_ALLOCATION_TYPE_PINNED */
@@ -198,17 +145,8 @@ typedef struct {
     } allocFlags;
 } RtCuMemAllocProp;
 
-typedef struct {
-    unsigned int numDevices;
-    size_t size;
-    unsigned long long handleTypes;
-    unsigned long long flags;
-} RtCuMulticastProp;
-
-typedef struct {
-    RtCuMemLocation location;
-    int flags; /* 3 = CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
-} RtCuMemAccessDesc;
+typedef struct { unsigned int numDevices; size_t size; unsigned long long handleTypes, flags; } RtCuMulticastProp;
+typedef struct { RtCuMemLocation location; int flags; } RtCuMemAccessDesc;
 
 typedef struct {
     int state;
@@ -266,8 +204,10 @@ _Static_assert(sizeof(RtOsChan) == 496 && offsetof(RtOsChan, state) == 0 && offs
                offsetof(RtOsChan, mc_sock_fd1) == 332 && offsetof(RtOsChan, mc_exp_fd1) == 336 &&
                offsetof(RtOsChan, ctl) == 344 && offsetof(RtOsChan, hctl) == 352 &&
                offsetof(RtOsChan, rbase) == 368 && offsetof(RtOsChan, w) == 376 &&
-               offsetof(RtOsChan, nw) == 440 && offsetof(RtOsChan, two) == 456,
-               "RtOsChan ABI layout must match rt_w8c_dist_leaves_c.aln");
+               offsetof(RtOsChan, hctl_dev) == 360 && offsetof(RtOsChan, nw) == 440 && offsetof(RtOsChan, foff) == 448 &&
+               offsetof(RtOsChan, two) == 456 && offsetof(RtOsChan, cslot) == 464 && offsetof(RtOsChan, roff) == 472 &&
+               offsetof(RtOsChan, f2off) == 480 && offsetof(RtOsChan, nonce_off) == 488 && sizeof(CUdeviceptr) == 8 &&
+               DT_F32 == 0 && DT_BF16 == 8, "RtOsChan graph and setup ABI");
 
 typedef struct {
     bool tried, enabled;
@@ -344,8 +284,7 @@ static const char *rt_os_tname(uint32_t t) {
     return t == RT_OS_T_HOST ? "host" : (t == RT_OS_T_P2P ? "p2p" : "none");
 }
 
-/* M6: Prefer NVLink P2P over host-SHM ONLY on Blackwell (cc >= 10) with native peer atomics,
- * keeping H100/A100 defaults and the 64 KiB one-shot threshold (where NCCL wins > 64 KiB) intact. */
+/* Prefer peer atomics only on Blackwell; earlier PCIe configurations keep host SHM. */
 static bool rt_os_prefer_p2p_query(RtState *st) {
     int maj = 0;
     if (!st->cu.cuDeviceGetAttribute ||
@@ -397,17 +336,19 @@ static bool rt_dist_shm_fstat_ok(int fd, size_t expected_bytes, bool check_sz) {
 }
 
 static bool rt_dist_shm_name_basic_ok(const char *name) {
-    return name && w11_dg_os_shm_name_basic_ok((const uint8_t *)name, (int64_t)strlen(name)) != 0;
+    return name && w11_dg_os_shm_name_basic_ok((const uint8_t *)name, strlen(name));
 }
 
-/* Opens an existing POSIX SHM object without following symlinks and verifies regular file, UID, mode 0600, and size. */
-static int rt_dist_shm_open_verified(const char *name, size_t expected_bytes, int extra_flags) {
-    if (!rt_dist_shm_name_basic_ok(name) || expected_bytes == 0 || expected_bytes > (size_t)INT64_MAX) return -1;
-    int flags = O_RDWR | extra_flags;
+static int rt_dist_shm_fd(const char *name, int flags) {
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
 #endif
-    int fd = shm_open(name, flags, 0600);
+    return shm_open(name, O_RDWR | flags, 0600);
+}
+
+static int rt_dist_shm_open_verified(const char *name, size_t expected_bytes, int extra_flags) {
+    if (!rt_dist_shm_name_basic_ok(name) || !expected_bytes || expected_bytes > INT64_MAX) return -1;
+    int fd = rt_dist_shm_fd(name, extra_flags);
     if (fd < 0) return -1;
     if (!rt_dist_shm_fstat_ok(fd, expected_bytes, true)) {
         close(fd);
@@ -421,11 +362,7 @@ static bool rt_dist_shm_create_sized(const char *name, size_t bytes, size_t prea
     *linked_out = false;
     if (map_out) *map_out = NULL;
     if (!rt_dist_shm_name_basic_ok(name) || bytes == 0 || bytes > (size_t)INT64_MAX || prealloc_head > bytes) return false;
-    int flags = O_RDWR | O_CREAT | O_EXCL;
-#ifdef O_NOFOLLOW
-    flags |= O_NOFOLLOW;
-#endif
-    int fd = shm_open(name, flags, 0600);
+    int fd = rt_dist_shm_fd(name, O_CREAT | O_EXCL);
     if (fd < 0) return false;
     *linked_out = true;
     bool ok = rt_dist_shm_fstat_ok(fd, bytes, false) && ftruncate(fd, (off_t)bytes) == 0;
@@ -443,15 +380,18 @@ static bool rt_dist_shm_create_sized(const char *name, size_t bytes, size_t prea
     return ok;
 }
 
-/* Formats a unique process-scoped POSIX SHM name via w8c_dist_fmt_shm_name and creates it (0600, O_EXCL). */
+/* One process-wide sequence for host SHM and abstract multicast sockets. */
+static bool rt_dist_format_name(const char *prefix, int pg_id, uint64_t gen, char name[64]) {
+    static _Atomic uint32_t ctr;
+    uint32_t id = atomic_fetch_add_explicit(&ctr, 1u, memory_order_relaxed) + 1u;
+    uint64_t key = (uint32_t)getpid() | ((uint64_t)(uint32_t)pg_id << 32);
+    name[0] = 0;
+    return w8c_dist_fmt_shm_name((uint8_t *)name, 64, (const uint8_t *)prefix, strlen(prefix), key, gen, id) > 0;
+}
+
 static bool rt_dist_shm_rank0_create(const char *prefix, int pg_id, uint64_t gen, size_t bytes,
                                      size_t prealloc_head, char name_out[64], bool *linked_out, void **map_out) {
-    static _Atomic uint32_t g_shm_ctr = 0;
-    uint32_t id = atomic_fetch_add_explicit(&g_shm_ctr, 1u, memory_order_relaxed) + 1u;
-    int64_t pid_pg = (int64_t)(uint32_t)getpid() | ((int64_t)(uint32_t)pg_id << 32);
-    name_out[0] = '\0';
-    if (w8c_dist_fmt_shm_name((uint8_t *)name_out, 64, (const uint8_t *)prefix, (int64_t)strlen(prefix),
-                              pid_pg, (int64_t)gen, (int64_t)id) <= 0) {
+    if (!rt_dist_format_name(prefix, pg_id, gen, name_out)) {
         *linked_out = false;
         if (map_out) *map_out = NULL;
         return false;
@@ -501,31 +441,20 @@ static void rt_os_resolve(RtState *st) {
     g_osg.env_mask = rt_os_parse_mask(getenv("ALIEN_ML_DIST_ONESHOT_TRANSPORT"));
     g_osg.ts_env_bytes = rt_fx_env_u32("ALIEN_ML_DIST_TWOSHOT_BYTES", RT_TS_DEFAULT_BYTES, RT_OS_LIMIT_BYTES + 1u);
     if (st->cu.is_mock || !st->cu.dl_handle) return; /* optional symbols stay optional (mock libs) */
-    const RtDistDlSym syms[23] = {
-        { &g_osg.cuMemHostAlloc, "cuMemHostAlloc", NULL },
-        { &g_osg.cuMemFreeHost, "cuMemFreeHost", NULL },
+#define OS_SYM(fn) { &g_osg.fn, #fn, NULL }
+    const RtDistDlSym syms[] = {
+        OS_SYM(cuMemHostAlloc), OS_SYM(cuMemFreeHost),
         { &g_osg.cuMemHostGetDevicePointer, "cuMemHostGetDevicePointer_v2", NULL },
-        { &g_osg.cuMemHostRegister, "cuMemHostRegister_v2", NULL },
-        { &g_osg.cuMemHostUnregister, "cuMemHostUnregister", NULL },
-        { &g_osg.cuIpcGetMemHandle, "cuIpcGetMemHandle", NULL },
-        { &g_osg.cuIpcOpenMemHandle, "cuIpcOpenMemHandle_v2", "cuIpcOpenMemHandle" },
-        { &g_osg.cuIpcCloseMemHandle, "cuIpcCloseMemHandle", NULL },
-        { &g_osg.cuMulticastCreate, "cuMulticastCreate", NULL },
-        { &g_osg.cuMulticastAddDevice, "cuMulticastAddDevice", NULL },
-        { &g_osg.cuMulticastBindMem, "cuMulticastBindMem", NULL },
-        { &g_osg.cuMulticastUnbind, "cuMulticastUnbind", NULL },
-        { &g_osg.cuMulticastGetGranularity, "cuMulticastGetGranularity", NULL },
-        { &g_osg.cuMemCreate, "cuMemCreate", NULL },
-        { &g_osg.cuMemRelease, "cuMemRelease", NULL },
-        { &g_osg.cuMemAddressReserve, "cuMemAddressReserve", NULL },
-        { &g_osg.cuMemAddressFree, "cuMemAddressFree", NULL },
-        { &g_osg.cuMemMap, "cuMemMap", NULL },
-        { &g_osg.cuMemUnmap, "cuMemUnmap", NULL },
-        { &g_osg.cuMemSetAccess, "cuMemSetAccess", NULL },
-        { &g_osg.cuMemExportToShareableHandle, "cuMemExportToShareableHandle", NULL },
-        { &g_osg.cuMemImportFromShareableHandle, "cuMemImportFromShareableHandle", NULL },
-        { &g_osg.cuMemGetAllocationGranularity, "cuMemGetAllocationGranularity", NULL }
+        { &g_osg.cuMemHostRegister, "cuMemHostRegister_v2", NULL }, OS_SYM(cuMemHostUnregister),
+        OS_SYM(cuIpcGetMemHandle), { &g_osg.cuIpcOpenMemHandle, "cuIpcOpenMemHandle_v2", "cuIpcOpenMemHandle" },
+        OS_SYM(cuIpcCloseMemHandle), OS_SYM(cuMulticastCreate), OS_SYM(cuMulticastAddDevice),
+        OS_SYM(cuMulticastBindMem), OS_SYM(cuMulticastUnbind), OS_SYM(cuMulticastGetGranularity),
+        OS_SYM(cuMemCreate), OS_SYM(cuMemRelease), OS_SYM(cuMemAddressReserve), OS_SYM(cuMemAddressFree),
+        OS_SYM(cuMemMap), OS_SYM(cuMemUnmap), OS_SYM(cuMemSetAccess), OS_SYM(cuMemExportToShareableHandle),
+        OS_SYM(cuMemImportFromShareableHandle), OS_SYM(cuMemGetAllocationGranularity)
     };
+#undef OS_SYM
+    _Static_assert(sizeof(syms) / sizeof(*syms) == 23, "oneshot capability mask");
     int64_t caps = w8c_os_resolve_caps((int64_t)rt_dist_dl_load(st->cu.dl_handle, syms, 23), (int64_t)g_osg.env_mask);
     if (caps < 0) return;
     g_osg.env_mask = (uint32_t)(caps & 7);
@@ -541,7 +470,7 @@ static void rt_os_resolve(RtState *st) {
                           av[0], av[1], av[2], av[3], av[4], av[5],
                           g_osg.env_bytes_explicit ? 1 : 0, (int64_t)g_osg.env_mask, (int64_t)g_osg.env_bytes };
     RtOsMmProbeOut pout = {0};
-    (void)os_as_mm_probe_caps((const uint8_t *)&pin, (int64_t)sizeof(pin), (uint8_t *)&pout, (int64_t)sizeof(pout));
+    (void)os_as_mm_probe_caps(DG_IN(pin), DG_OUT(pout));
     g_osg.mm_avail = pout.mm_avail != 0;
     g_osg.mm_has_posix = pout.mm_has_posix != 0;
     g_osg.mm_has_fabric = pout.mm_has_fabric != 0;
@@ -612,8 +541,11 @@ static bool rt_os_load_module(RtState *st) {
 
 static bool rt_os_override(const RtDistGroup *pg) {
     int id = pg->pg_id;
-    return w11_dg_os_chan_ready(1, id, 0, (id >= 0 && id < RT_MAX_DIST_GROUPS) ? (int64_t)g_os_req_gen[id] : 0,
-                                (id >= 0 && id < RT_MAX_DIST_GROUPS) ? (int64_t)g_dist_close_gen[id] : 0) != 0;
+    return id >= 0 && id < RT_MAX_DIST_GROUPS && w11_dg_os_chan_ready(1, id, 0, g_os_req_gen[id], g_dist_close_gen[id]);
+}
+
+static bool rt_os_tried(int id) {
+    return id >= 0 && id < RT_MAX_DIST_GROUPS && g_os[id].gen == g_dist_close_gen[id] && g_os[id].state != RT_OS_NONE;
 }
 
 /* This rank's configured threshold for pg (env / DIST_ONESHOT), without loading anything. */
@@ -621,40 +553,36 @@ static uint32_t rt_os_cfg_bytes(RtState *st, const RtDistGroup *pg) {
     rt_os_resolve(st);
     if (!pg) return 0;
     bool ovr = rt_os_override(pg);
-    RtOsCfgIn q = { g_osg.enabled ? 1 : 0, pg->is_nccl ? 1 : 0, pg->world_size, (int64_t)g_osg.env_bytes,
-                    g_osg.env_bytes_explicit ? 1 : 0, (int64_t)g_osg.env_mask, ovr ? 1 : 0,
+    RtOsCfgIn q = { g_osg.enabled, pg->is_nccl, pg->world_size, g_osg.env_bytes, g_osg.env_bytes_explicit, g_osg.env_mask, ovr,
                     ovr ? g_os_req_bytes[pg->pg_id] : -1, ovr ? g_os_req_mask[pg->pg_id] : -1, 0 };
-    return (uint32_t)os_as_cfg_bytes((const uint8_t *)&q, (int64_t)sizeof(q));
+    return (uint32_t)os_as_cfg_bytes(DG_IN(q));
 }
 
-/* RtFxHdr.os_bytes: this rank's byte threshold for pg (0 = off / unsupported here). The module (and the shared setup
- * buffers) load only for groups that opted in to graph collectives, and never during a capture (review LOW-5); a rank
- * that cannot load them advertises 0, so the group agrees on "off". */
+/* Never load during capture. A failed load advertises zero to all peers. */
 static uint32_t rt_os_req_bytes(RtState *st, const RtDistGroup *pg) {
-    if (rt_os_cfg_bytes(st, pg) == 0 || rt_dist_graph_req(st, pg) == 0) return 0;
-    if (!g_osg.mod && (st->cu.is_capturing || !rt_os_load_module(st))) return 0;
-    return rt_os_cfg_bytes(st, pg);
+    uint32_t bytes = rt_os_cfg_bytes(st, pg);
+    if (!bytes || !rt_dist_graph_req(st, pg)) return 0;
+    if (g_osg.mod) return bytes;
+    return !st->cu.is_capturing && rt_os_load_module(st) ? rt_os_cfg_bytes(st, pg) : 0;
 }
 
-/* RtFxHdr.os_two (W5+W6 unified): this rank's two-shot crossover for pg, 0 when one-shot is off, host transport is
- * not offered, W < 3, or the two-shot module did not load. */
+/* Advertise the host-only crossover after module negotiation. */
 static uint32_t rt_os_req_mask(RtState *st, const RtDistGroup *pg);
 static uint32_t rt_os_req_two(RtState *st, const RtDistGroup *pg) {
     int id = pg ? pg->pg_id : -1;
     bool ovr = id >= 0 && id < RT_MAX_DIST_GROUPS && g_ts_req_gen[id] == g_dist_close_gen[id] + 1u;
     const char *env = getenv("ALIEN_ML_DIST_TWOSHOT_BYTES");
-    RtOsTwoIn q = { (int64_t)rt_os_req_bytes(st, pg), (int64_t)rt_os_req_mask(st, pg), g_osg.ts_mod ? 1 : 0,
-                    pg ? pg->world_size : 0, ovr ? 1 : 0, ovr ? g_ts_req_bytes[id] : -1,
-                    (env && *env) ? 1 : 0, (int64_t)g_osg.ts_env_bytes };
-    return (uint32_t)os_as_req_two((const uint8_t *)&q, (int64_t)sizeof(q));
+    uint32_t bytes = rt_os_req_bytes(st, pg); /* loading may change the mask */
+    RtOsTwoIn q = { bytes, rt_os_req_mask(st, pg), g_osg.ts_mod != NULL, pg ? pg->world_size : 0,
+                    ovr, ovr ? g_ts_req_bytes[id] : -1, env && *env, g_osg.ts_env_bytes };
+    return (uint32_t)os_as_req_two(DG_IN(q));
 }
 
 static uint32_t rt_os_req_mask(RtState *st, const RtDistGroup *pg) {
     rt_os_resolve(st);
     if (!pg) return 0;
     bool ovr = rt_os_override(pg);
-    return (uint32_t)os_as_req_mask(g_osg.enabled ? 1 : 0, (int64_t)g_osg.env_mask, ovr ? 1 : 0,
-                                    ovr ? g_os_req_mask[pg->pg_id] : -1);
+    return (uint32_t)os_as_req_mask(g_osg.enabled, g_osg.env_mask, ovr, ovr ? g_os_req_mask[pg->pg_id] : -1);
 }
 
 static uint64_t rt_os_host(RtState *st) {
@@ -673,12 +601,9 @@ static volatile uint32_t *rt_os_hwords(const RtOsChan *c) {
     return (volatile uint32_t *)c->hctl;
 }
 
-static void rt_os_unmap_va(CUdeviceptr *va, size_t bytes, bool cuda_ok) {
-    if (*va && cuda_ok) {
-        if (g_osg.cuMemUnmap) (void)g_osg.cuMemUnmap(*va, bytes);
-        if (g_osg.cuMemAddressFree) (void)g_osg.cuMemAddressFree(*va, bytes);
-    }
-    *va = 0;
+static void rt_os_unmap_va(CUdeviceptr va, size_t bytes) {
+    if (va && g_osg.cuMemUnmap) (void)g_osg.cuMemUnmap(va, bytes);
+    if (va && g_osg.cuMemAddressFree) (void)g_osg.cuMemAddressFree(va, bytes);
 }
 
 /* Shared CUDA-registered host SHM unmap/unlink teardown (reused by rt_dist_hostred.h & rt_dist_shm_dma.h). */
@@ -691,14 +616,9 @@ static void rt_dist_shm_unmap(void *map, size_t bytes, bool reg, bool linked, co
 }
 
 static void rt_os_mm_close_fds(RtOsChan *c) {
-    if (c->mc_sock_fd1 > 0) {
-        close(c->mc_sock_fd1 - 1);
-        c->mc_sock_fd1 = 0;
-    }
-    if (c->mc_exp_fd1 > 0) {
-        close(c->mc_exp_fd1 - 1);
-        c->mc_exp_fd1 = 0;
-    }
+    if (c->mc_sock_fd1 > 0) close(c->mc_sock_fd1 - 1);
+    if (c->mc_exp_fd1 > 0) close(c->mc_exp_fd1 - 1);
+    c->mc_sock_fd1 = c->mc_exp_fd1 = 0;
 }
 
 /* Releases host-only mappings/links safely even under stuck capture (never frees still-CUDA-registered shm). */
@@ -714,64 +634,44 @@ static inline int64_t rt_os_st_flags(const RtState *st) {
                  (st->cu.is_capturing ? 16 : 0) | (st->cu.capture_stuck ? 32 : 0)) : 0;
 }
 
-static void rt_os_free(RtState *st, RtOsChan *c) {
-    int64_t ff = w11_dg_os_free_flags(rt_os_st_flags(st));
-    bool cap_blocked = (ff & 1) != 0, cuda_ok = (ff & 2) != 0;
-    for (int q = 0; q < RT_OS_MAX_WORLD; ++q) {
-        if (c->peer[q] && cuda_ok && g_osg.cuIpcCloseMemHandle) (void)g_osg.cuIpcCloseMemHandle(c->peer[q]);
-        c->peer[q] = 0;
-    }
-    if (c->preg && cuda_ok && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->preg);
-    c->preg = 0;
-    rt_os_mm_close_fds(c);
-    rt_os_unmap_va(&c->mc_va, c->mc_bytes, cuda_ok);
-    rt_os_unmap_va(&c->uc_va, c->mc_bytes, cuda_ok);
-    if (c->mc_bound && c->mc_h && cuda_ok && g_osg.cuMulticastUnbind) {
+/* Only after rt_os_quiet. Both immediate and parked channels have already dropped setup fds. */
+static void rt_os_free_idle(RtState *st, RtOsChan *c) {
+    for (int q = 0; q < RT_OS_MAX_WORLD; ++q)
+        if (c->peer[q] && g_osg.cuIpcCloseMemHandle) (void)g_osg.cuIpcCloseMemHandle(c->peer[q]);
+    if (c->preg && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->preg);
+    rt_os_unmap_va(c->mc_va, c->mc_bytes);
+    rt_os_unmap_va(c->uc_va, c->mc_bytes);
+    if (c->mc_bound && c->mc_h && g_osg.cuMulticastUnbind)
         (void)g_osg.cuMulticastUnbind(c->mc_h, c->mc_dev, 0, c->mc_bytes);
-    }
-    c->mc_bound = false;
-    RtCuMemHandle *mhs[2] = { &c->mc_phys_h, &c->mc_h };
-    for (int i = 0; i < 2; ++i) {
-        if (*mhs[i] && cuda_ok && g_osg.cuMemRelease) (void)g_osg.cuMemRelease(*mhs[i]);
-        *mhs[i] = 0;
-    }
-    rt_dist_shm_unmap(c->shm_map, c->shm_bytes, c->shm_reg, c->shm_linked, c->shm_name, cuda_ok, cap_blocked);
-    c->shm_reg = false;
-    c->shm_linked = false;
-    c->shm_map = NULL;
-    if (c->ctl && cuda_ok && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->ctl);
-    c->ctl = 0;
-    rt_dist_free_host_buf(&c->hctl, cuda_ok, cap_blocked);
-    c->hctl_dev = 0;
+    if (c->mc_phys_h && g_osg.cuMemRelease) (void)g_osg.cuMemRelease(c->mc_phys_h);
+    if (c->mc_h && g_osg.cuMemRelease) (void)g_osg.cuMemRelease(c->mc_h);
+    rt_dist_shm_unmap(c->shm_map, c->shm_bytes, c->shm_reg, c->shm_linked, c->shm_name, true, false);
+    if (c->ctl && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->ctl);
+    rt_dist_free_host_buf(&c->hctl, true, false);
+    memset(c, 0, sizeof(*c));
 }
 
 static bool rt_os_quiet(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded || st->poisoned) return false;
-    if (st->cu.is_capturing || st->cu.capture_stuck) return false; /* querying the capturing stream would invalidate the capture (LOW-4) */
+    if (!(w11_dg_os_free_flags(rt_os_st_flags(st)) & 2)) return false; /* never probe a capturing stream */
     rt_nccl_p2p_resolve(st); /* before the comm-lane probe, which needs cuStreamQuery */
     if (rt_streams_comm_wedged() || !rt_streams_comm_idle(st)) return false;
-    if (g_nccl_p2p.cuStreamQuery && g_nccl_p2p.cuStreamQuery(st->cu.stream) != CUDA_SUCCESS) return false;
-    return true;
+    return !g_nccl_p2p.cuStreamQuery || g_nccl_p2p.cuStreamQuery(st->cu.stream) == CUDA_SUCCESS;
 }
 
 /* Frees parked channels once nothing can run on them any more. */
 static void rt_os_reap(RtState *st) {
     if (g_os_n_parked == 0 || !rt_os_quiet(st)) return;
-    for (int i = 0; i < g_os_n_parked; ++i) rt_os_free(st, &g_os_parked[i]);
+    for (int i = 0; i < g_os_n_parked; ++i) rt_os_free_idle(st, &g_os_parked[i]);
     g_os_n_parked = 0;
 }
 
 /* Frees c now when nothing can be running (session stream and comm lanes idle), else parks it for rt_os_reap
  * (cuMemFree / unregister / IPC close can synchronize the device: never behind a possibly stuck kernel). */
 static void rt_os_park_or_free(RtState *st, RtOsChan *c) {
-    if (c->shm_linked) { /* host-only resources never touch device state: release now across all paths (LOW-7/L2) */
-        shm_unlink(c->shm_name);
-        c->shm_linked = false;
-    }
+    if (c->shm_linked) { shm_unlink(c->shm_name); c->shm_linked = false; }
     rt_os_mm_close_fds(c);
-    if (rt_os_quiet(st)) {
-        rt_os_free(st, c);
-    } else if (g_os_n_parked < RT_OS_MAX_PARKED) {
+    if (rt_os_quiet(st)) { rt_os_free_idle(st, c); return; }
+    if (g_os_n_parked < RT_OS_MAX_PARKED) {
         g_os_parked[g_os_n_parked++] = *c;
         g_osg.n_parked++;
     } else {
@@ -783,10 +683,7 @@ static void rt_os_park_or_free(RtState *st, RtOsChan *c) {
 
 /* Closes pg's channel (group close / failed setup). Raises the abort word first so an in-flight kernel exits. */
 static void rt_os_close_chan(RtState *st, RtOsChan *c) {
-    if (!w8c_os_chan_has_any((const uint8_t *)c, (int64_t)sizeof(*c))) {
-        memset(c, 0, sizeof(*c));
-        return;
-    }
+    if (!w8c_os_chan_has_any(DG_IN(*c))) { memset(c, 0, sizeof(*c)); return; }
     if (c->hctl) rt_os_hwords(c)[0] = 1u;
     rt_os_park_or_free(st, c);
 }
@@ -818,9 +715,7 @@ static void rt_os_cleanup_all(RtState *st) {
             *mods[i] = NULL;
         }
     }
-    g_osg.mm_f32 = NULL;
-    g_osg.mm_bf16 = NULL;
-    g_osg.mm_bar = NULL;
+    g_osg.mm_f32 = g_osg.mm_bf16 = g_osg.mm_bar = NULL;
     g_osg.mod_tried = false;
 }
 
@@ -857,16 +752,7 @@ static void rt_os_reason(RtOsChan *c, const char *r) {
 
 /* Local preparation of transport t before exchange 1 (rank 0 creates the host segment). */
 static bool rt_os_prepare(RtState *st, RtDistGroup *pg, RtOsChan *c, uint32_t t, RtOsRec *rec) {
-    RtOsGeom gm = {0};
-    if (os_as_chan_geom(c->W, (int64_t)c->bytes, (int64_t)t, (uint8_t *)&gm, (int64_t)sizeof(gm)) != 0) return false;
-    c->slot = (uint64_t)gm.slot;
-    c->foff = (uint64_t)gm.foff;
     if (t == RT_OS_T_HOST) {
-        c->cslot = (uint64_t)gm.cslot;
-        c->roff = (uint64_t)gm.roff;
-        c->f2off = (uint64_t)gm.f2off;
-        c->nonce_off = (uint64_t)gm.nonce_off;
-        c->shm_bytes = (size_t)gm.shm_bytes;
         if (pg->rank != 0) return true;
         if (!rt_dist_shm_rank0_create("/alien-os-", pg->pg_id, g_dist_close_gen[pg->pg_id], c->shm_bytes, 0,
                                       c->shm_name, &c->shm_linked, &c->shm_map)) return false;
@@ -880,8 +766,7 @@ static bool rt_os_prepare(RtState *st, RtDistGroup *pg, RtOsChan *c, uint32_t t,
         snprintf(rec->shm_name, sizeof(rec->shm_name), "%s", c->shm_name);
         return true;
     }
-    size_t region = (size_t)gm.region_bytes;
-    c->preg_bytes = region;
+    size_t region = c->preg_bytes;
     if (st->cu.cuMemAlloc_v2(&c->preg, region) != CUDA_SUCCESS || !c->preg) {
         c->preg = 0;
         return false;
@@ -910,28 +795,22 @@ static bool rt_os_open(RtOsChan *c, uint32_t t, const RtOsRec *all, int rank) {
         if (!c->shm_map || g_osg.cuMemHostRegister(c->shm_map, c->shm_bytes, 0x1u | 0x2u) != CUDA_SUCCESS) return false;
         c->shm_reg = true;
         if (g_osg.cuMemHostGetDevicePointer(&c->shm_dev, c->shm_map, 0) != CUDA_SUCCESS || !c->shm_dev) return false;
-        c->rbase = c->shm_dev;
-        c->w[0] = c->shm_dev;
-        c->nw = 1;
-        return true;
+    } else {
+        for (int q = 0; q < c->W; ++q) {
+            if (q == rank) continue;
+            CUdeviceptr p = 0;
+            if (g_osg.cuIpcOpenMemHandle(&p, all[q].ipc, 1u) != CUDA_SUCCESS || !p) return false;
+            c->peer[q] = p;
+        }
     }
-    c->rbase = c->preg;
-    c->nw = 0;
-    for (int q = 0; q < c->W; ++q) {
-        if (q == rank) continue;
-        CUdeviceptr p = 0;
-        if (g_osg.cuIpcOpenMemHandle(&p, all[q].ipc, 1u) != CUDA_SUCCESS || !p) return false;
-        c->peer[q] = p;
-        c->w[c->nw++] = p;
-    }
-    return true;
+    return dg_as_os_peers(DG_OUT(*c), t) != 0;
 }
 
 /* Undoes a failed transport attempt (both exchanges completed on every rank, so no peer still opens our buffers
  * except through mappings it closes itself). */
 static void rt_os_unprepare(RtState *st, RtOsChan *c) {
     RtOsChan t;
-    if (w8c_os_chan_detach_transport((uint8_t *)c, (int64_t)sizeof(*c), (uint8_t *)&t, (int64_t)sizeof(t))) {
+    if (w8c_os_chan_detach_transport(DG_OUT(*c), DG_OUT(t))) {
         rt_os_park_or_free(st, &t); /* never a cuMemFree behind a busy lane (another group's async work) */
     }
 }
@@ -963,10 +842,6 @@ static int rt_os_mm_fd_io(int sock, int send_fd) {
     int fd = -1;
     memcpy(&fd, CMSG_DATA(cm), sizeof(int));
     return fd;
-}
-
-static size_t rt_os_align_sz(size_t n, size_t g) {
-    return (size_t)os_as_align_sz((int64_t)n, (int64_t)g);
 }
 
 static socklen_t rt_os_mm_init_sockaddr(struct sockaddr_un *sa, const char *sname) {
@@ -1002,23 +877,19 @@ static bool rt_os_mm_import_add(RtState *st, RtOsChan *c, void *hptr, int ht) {
 /* Multicast phase 1 (before Exchange 1): rank 0 creates cuMulticastCreate, exports shareable handle, adds dev 0. */
 static bool rt_os_mm_prepare(RtState *st, RtDistGroup *pg, RtOsChan *c, RtOsRec *rec) {
     if (!g_osg.mm_avail || !g_osg.mm_mod) return false;
-    RtOsGeom gm = {0};
-    if (os_as_chan_geom(c->W, (int64_t)c->bytes, RT_OS_T_MULTIMEM, (uint8_t *)&gm, (int64_t)sizeof(gm)) != 0)
-        return false;
-    c->slot = (uint64_t)gm.slot;
-    c->foff = (uint64_t)gm.foff;
     c->mc_dev = st->cu.dev;
     if (pg->rank != 0) return true;
     uint32_t try_ht[2];
     int ntry = 0;
     if (g_osg.mm_has_posix) try_ht[ntry++] = 0x1u;
     if (g_osg.mm_has_fabric) try_ht[ntry++] = 0x8u;
-    size_t min_bytes = (size_t)gm.region_bytes;
+    size_t min_bytes = c->mc_bytes;
     for (int hi = 0; hi < ntry; ++hi) {
         uint32_t ht = try_ht[hi];
         size_t gran = rt_os_mm_query_gran(st->cu.dev, c->W, min_bytes, ht, 0);
         if (gran == 0) continue;
-        RtCuMulticastProp mp = { (unsigned int)c->W, rt_os_align_sz(min_bytes, gran), (unsigned long long)ht, 0 };
+        RtCuMulticastProp mp = { (unsigned)c->W, (size_t)os_as_align_sz(min_bytes, gran), ht, 0 };
+        if (mp.size > (UINT64_MAX >> 8)) continue; /* multicast nonce reserves the high byte */
         RtCuMemHandle mh = 0;
         if (g_osg.cuMulticastCreate(&mh, &mp) != CUDA_SUCCESS || !mh) continue;
         bool ok = (g_osg.cuMulticastAddDevice(mh, st->cu.dev) == CUDA_SUCCESS);
@@ -1029,14 +900,9 @@ static bool rt_os_mm_prepare(RtState *st, RtDistGroup *pg, RtOsChan *c, RtOsRec 
         } else if (ok) {
             int exp_fd = -1, ls = -1;
             char sname[64] = {0};
-            static _Atomic uint32_t mm_ctr = 0;
-            uint32_t mm_id = atomic_fetch_add_explicit(&mm_ctr, 1u, memory_order_relaxed) + 1u;
-            int64_t pid_pg = (int64_t)(uint32_t)getpid() | ((int64_t)(uint32_t)pg->pg_id << 32);
-            int64_t snlen = w8c_dist_fmt_shm_name((uint8_t *)sname, (int64_t)sizeof(sname),
-                                                  (const uint8_t *)"alien-mm-", 9, pid_pg,
-                                                  (int64_t)g_dist_close_gen[pg->pg_id], (int64_t)mm_id);
             struct sockaddr_un sa;
-            socklen_t alen = (snlen > 0) ? rt_os_mm_init_sockaddr(&sa, sname) : 0;
+            socklen_t alen = rt_dist_format_name("alien-mm-", pg->pg_id, g_dist_close_gen[pg->pg_id], sname)
+                ? rt_os_mm_init_sockaddr(&sa, sname) : 0;
             ok = (alen > 0 && g_osg.cuMemExportToShareableHandle(&exp_fd, mh, 0x1, 0) == CUDA_SUCCESS && exp_fd >= 0 &&
                   (ls = socket(AF_UNIX, SOCK_STREAM, 0)) >= 0 &&
                   bind(ls, (struct sockaddr *)&sa, alen) == 0 && listen(ls, 16) == 0);
@@ -1098,17 +964,11 @@ static bool rt_os_mm_add_and_alloc(RtState *st, RtOsChan *c, const RtOsRec *all,
                 if (poll(&pfd, 1, (int)(rem > 500 ? 500 : rem)) <= 0) continue;
                 int cs = accept(ls, NULL, NULL);
                 if (cs < 0) continue;
-                int32_t ppid = rt_os_mm_peer_pid(cs, my_uid);
-                int mr = (ppid > 0)
-                    ? (int)os_as_mm_match_peer_pid((const uint8_t *)all, (int64_t)((size_t)c->W * RT_OS_REC),
-                                                   c->W, (int64_t)served_mask, (int64_t)ppid)
-                    : -1;
-                if (mr < 0) {
-                    close(cs);
-                    continue;
-                }
-                bool sent = (rt_os_mm_fd_io(cs, exp_fd) == 0);
+                int mr = (int)os_as_mm_match_peer_pid((const uint8_t *)all, c->W * RT_OS_REC, c->W,
+                                                       served_mask, rt_os_mm_peer_pid(cs, my_uid));
+                bool sent = mr >= 0 && rt_os_mm_fd_io(cs, exp_fd) == 0;
                 close(cs);
+                if (mr < 0) continue;
                 if (!sent) { ok = false; break; }
                 served_mask |= (1u << mr);
                 served++;
@@ -1177,23 +1037,44 @@ static bool rt_os_mm_bind_and_map(RtState *st, RtOsChan *c) {
            st->cu.cuStreamSynchronize(st->cu.stream) == CUDA_SUCCESS;
 }
 
-/* Runs one confirmation all-gather round (Phase 1.5 or Phase 2) and verifies unanimous ok. Returns -1 on exchange fail, 0/1 on verdict. */
-static int rt_os_confirm_exchange(RtState *st, RtDistGroup *pg, RtOsChan *c, uint32_t t, uint64_t gtag,
-                                  bool local_ok, char *ec, char *eb, size_t ebsz) {
-    RtOsRec r;
-    (void)os_as_rec_init((uint8_t *)&r, (int64_t)sizeof(r), pg->rank,
-                         (int64_t)t | ((local_ok ? 1LL : 0LL) << 16), (int64_t)c->bytes, 0);
-    if (!rt_os_allgather(st, pg, &r, ec, eb, ebsz)) return -1;
-    const uint8_t *all = (const uint8_t *)g_osg.gstage + RT_OS_HCTL_RECV;
-    return os_as_rec_verify(all, (int64_t)(sizeof(RtOsRec) * (size_t)c->W), c->W | (1LL << 16),
-                            (int64_t)t, (int64_t)gtag) != 0 ? 1 : 0;
+/* Gather into shared staging. The caller consumes this borrowed view before the next vote. */
+static int rt_os_exchange(RtState *st, RtDistGroup *pg, RtOsRec *rec, bool confirm, char *ec, char *eb) {
+    if (!rt_os_allgather(st, pg, rec, ec, eb, 256)) return -1;
+    return (int)os_as_rec_verify((const uint8_t *)g_osg.gstage + RT_OS_HCTL_RECV, RT_OS_REC * pg->world_size,
+                                 pg->world_size | (confirm ? 65536 : 0), rec->transport, rec->gen_tag);
 }
 
-/* Collective channel setup (see the header comment). Never fails the caller: errors only disable the path. */
+/* Local failure votes no; only a failed exchange short-circuits the remaining rounds. */
+static int rt_os_candidate(RtState *st, RtDistGroup *pg, RtOsChan *c, uint32_t t, bool ready, char *ec, char *eb) {
+    RtOsRec rec;
+    int64_t mode = t | 256 | ((int64_t)(pg->fx_os_tmask & 7) << 16);
+    bool geom = os_as_chan_geom(c->W, c->bytes, mode, DG_OUT(*c)) == 0;
+    os_as_rec_init(DG_OUT(rec), pg->rank, t, c->bytes, getpid());
+    bool mm = t == RT_OS_T_MULTIMEM;
+    rec.ok = geom && ready && (mm ? rt_os_mm_prepare(st, pg, c, &rec) : rt_os_prepare(st, pg, c, t, &rec));
+    int vote = rt_os_exchange(st, pg, &rec, false, ec, eb);
+    if (vote < 0) return -1;
+    const RtOsRec *all = (const RtOsRec *)((uint8_t *)g_osg.gstage + RT_OS_HCTL_RECV);
+    bool mapped = vote == 2 && (mm ? rt_os_mm_add_and_alloc(st, c, all, pg->rank) : rt_os_open(c, t, all, pg->rank));
+    os_as_rec_init(DG_OUT(rec), pg->rank, t, c->bytes, 0);
+    if (mm) {
+        rec.ok = mapped;
+        int added = rt_os_exchange(st, pg, &rec, true, ec, eb);
+        if (added < 0) return -1;
+        mapped = added && rt_os_mm_bind_and_map(st, c);
+    }
+    rec.ok = mapped;
+    int every = rt_os_exchange(st, pg, &rec, true, ec, eb);
+    if (every < 0) return -1;
+    if (c->shm_linked) { shm_unlink(c->shm_name); c->shm_linked = false; }
+    return (int)w8c_os_setup_verdict(t, vote == 2, every);
+}
+
+/* A failed vote disables a candidate. An exchange failure aborts the communicator. */
 static void rt_os_setup(RtState *st, RtDistGroup *pg, char *errcode, char *errbuf, size_t errsz) {
     RtOsChan *c = &g_os[pg->pg_id];
     if (c->state != RT_OS_NONE || c->hctl) rt_os_close_chan(st, c);
-    (void)w8c_os_setup_init_chan((uint8_t *)c, (int64_t)sizeof(*c), (int64_t)g_dist_close_gen[pg->pg_id],
+    (void)w8c_os_setup_init_chan(DG_OUT(*c), (int64_t)g_dist_close_gen[pg->pg_id],
                                  (int64_t)pg->world_size | ((int64_t)pg->rank << 16), (int64_t)pg->fx_os_bytes);
     g_osg.st = st;
     g_osg.n_setups++;
@@ -1227,59 +1108,13 @@ static void rt_os_setup(RtState *st, RtDistGroup *pg, char *errcode, char *errbu
     static const uint64_t ctl0[8] = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }; /* epoch 1, done 0, poison 0, arrived 0 */
     bool ctl_ok = common && st->cu.cuMemcpyHtoDAsync_v2(c->ctl, ctl0, sizeof(ctl0), st->cu.stream) == CUDA_SUCCESS;
     uint32_t cand[3] = {0};
-    uint32_t mask = pg->fx_os_tmask;
-    int ncand =
-        (int)os_as_build_cands((int64_t)mask, rt_os_prefer_p2p(st) ? 1 : 0, (uint8_t *)cand, (int64_t)sizeof(cand));
+    int ncand = (int)os_as_build_cands(pg->fx_os_tmask, rt_os_prefer_p2p(st), DG_OUT(cand));
     const char *why = "transport";
     for (int ci = 0; ci < ncand; ++ci) {
         uint32_t t = cand[ci];
-        c->bytes = (uint32_t)os_as_fallback_bytes((int64_t)t, (int64_t)mask, (int64_t)c->bytes);
-        c->slot = (uint64_t)os_as_align_sz((int64_t)c->bytes, 256);
-        RtOsRec rec;
-        uint64_t gtag = (uint64_t)os_as_rec_init((uint8_t *)&rec, (int64_t)sizeof(rec), pg->rank, (int64_t)t,
-                                                 (int64_t)c->bytes, (int64_t)getpid());
         bool fault = ci == 0 && rt_dist_fault_take(RT_DIST_FAULT_ONESHOT_SETUP, pg->rank);
-        bool lok = ctl_ok && !fault &&
-                   (t == RT_OS_T_MULTIMEM ? rt_os_mm_prepare(st, pg, c, &rec) : rt_os_prepare(st, pg, c, t, &rec));
-        rec.ok = lok ? 1u : 0u;
-        if (!rt_os_allgather(st, pg, &rec, ec, eb, sizeof(eb))) {
-            why = "exchange";
-            rt_os_unprepare(st, c);
-            break;
-        }
-        const RtOsRec *all = (const RtOsRec *)((uint8_t *)g_osg.gstage + RT_OS_HCTL_RECV);
-        RtOsRec *copy = (RtOsRec *)malloc(sizeof(RtOsRec) * (size_t)c->W);
-        if (copy) memcpy(copy, all, sizeof(RtOsRec) * (size_t)c->W);
-        int64_t v1 = copy ? os_as_rec_verify((const uint8_t *)copy, (int64_t)(sizeof(RtOsRec) * (size_t)c->W), c->W,
-                                             (int64_t)t, (int64_t)gtag)
-                          : 0;
-        bool all1 = (v1 == 2);
-        bool oko = false;
-        if (t == RT_OS_T_MULTIMEM) {
-            bool add_ok = all1 && rt_os_mm_add_and_alloc(st, c, copy, pg->rank);
-            free(copy);
-            int v15 = rt_os_confirm_exchange(st, pg, c, t, gtag, add_ok, ec, eb, sizeof(eb));
-            if (v15 < 0) {
-                why = "exchange";
-                rt_os_unprepare(st, c);
-                break;
-            }
-            oko = (v15 > 0) && rt_os_mm_bind_and_map(st, c);
-        } else {
-            oko = all1 && rt_os_open(c, t, copy, pg->rank);
-            free(copy);
-        }
-        int v2 = rt_os_confirm_exchange(st, pg, c, t, gtag, oko, ec, eb, sizeof(eb));
-        if (v2 < 0) {
-            why = "exchange";
-            rt_os_unprepare(st, c);
-            break;
-        }
-        if (c->shm_linked) {
-            shm_unlink(c->shm_name);
-            c->shm_linked = false;
-        }
-        int64_t verd = w8c_os_setup_verdict((int64_t)t, all1 ? 1 : 0, v2 > 0 ? 1 : 0);
+        int verd = rt_os_candidate(st, pg, c, t, ctl_ok && !fault, ec, eb);
+        if (verd < 0) { why = "exchange"; rt_os_unprepare(st, c); break; }
         if (verd == 0) {
             c->transport = t;
             c->two = t == RT_OS_T_HOST ? pg->fx_os_two : 0u;
@@ -1305,19 +1140,14 @@ static void rt_os_setup(RtState *st, RtDistGroup *pg, char *errcode, char *errbu
     }
 }
 
-/* rt_fx_exchange hook, at the end of a verified exchange (agreed state just updated identically everywhere). Never in
- * a graph header exchange (CGRAPH_END verification / CGRAPH_RUN: the op code is verified identical, so every rank
- * skips together): a setup failure there must not reach a graph launch. Returns false iff the setup aborted the
- * group's communicator (a setup all-gather failed): the caller's exchange then fails with that error, so no caller
- * goes on to use the aborted communicator (review HIGH-1). */
+/* Never set up during graph exchanges. Propagate communicator aborts before the caller launches. */
 static bool rt_os_after_exchange(RtState *st, RtDistGroup *pg, int op_code, char *errcode, char *errbuf, size_t errsz) {
     if (!pg) return true;
     int id = pg->pg_id;
-    bool tried = (id >= 0 && id < RT_MAX_DIST_GROUPS && g_os[id].gen == g_dist_close_gen[id] && g_os[id].state != RT_OS_NONE);
-    RtOsAfterExIn q = { id, pg->aborted ? 1 : 0, pg->nccl_comm ? 1 : 0, op_code, (int64_t)pg->fx_graph_ok,
-                        (int64_t)pg->fx_os_bytes, (int64_t)pg->fx_os_tmask, pg->world_size,
-                        st->cu.is_capturing ? 1 : 0, tried ? 1 : 0 };
-    if (!os_as_after_exchange_needed((const uint8_t *)&q, (int64_t)sizeof(q))) return true;
+    bool tried = rt_os_tried(id);
+    RtOsAfterExIn q = { id, pg->aborted, pg->nccl_comm != NULL, op_code, pg->fx_graph_ok, pg->fx_os_bytes,
+                        pg->fx_os_tmask, pg->world_size, st->cu.is_capturing, tried };
+    if (!os_as_after_exchange_needed(DG_IN(q))) return true;
     rt_os_setup(st, pg, errcode, errbuf, errsz);
     if (pg->aborted || !pg->nccl_comm) {
         if (errcode && !errcode[0]) rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED", "one-shot channel setup aborted pg %d", pg->pg_id);
@@ -1330,72 +1160,55 @@ static unsigned rt_os_blocks(uint32_t t, size_t bytes) { return (unsigned)os_as_
 
 static RtOsChan *rt_os_eligible(const RtDistGroup *pg, size_t bytes, int alien_dtype, int red_op, CUdeviceptr in, CUdeviceptr out) {
     RtOsChan *c = rt_os_chan(pg);
-    RtOsEligIn q = { c ? 1 : 0, c ? (int64_t)c->transport : 0, c ? (int64_t)c->bytes : 0, (int64_t)bytes,
-                     alien_dtype, red_op, (int64_t)in, (int64_t)out, c ? c->W : 0 };
-    return os_as_eligible((const uint8_t *)&q, (int64_t)sizeof(q)) ? c : NULL;
+    if (!c) return NULL;
+    RtOsEligIn q = { 1, c->transport, c->bytes, bytes, alien_dtype, red_op, in, out, c->W };
+    return os_as_eligible(DG_IN(q)) ? c : NULL;
 }
 
 static int64_t rt_dg_timeout_ms(const RtDistGroup *pg);
-static uint64_t rt_os_tmo_ns(const RtDistGroup *pg) { return (uint64_t)os_as_tmo_ns(rt_dg_timeout_ms(pg), rt_nccl_launch_wait_ms()); }
+static uint64_t rt_os_tmo_ns(const RtDistGroup *pg) {
+    int64_t ms = rt_dg_timeout_ms(pg);
+    return (uint64_t)os_as_tmo_ns(ms, ms > 0 ? 0 : rt_nccl_launch_wait_ms());
+}
 
 static bool rt_os_twoshot(const RtDistGroup *pg, const RtOsChan *c, size_t bytes) {
     (void)pg;
-    RtOsEligIn q = { c ? 1 : 0, c ? (int64_t)c->transport : 0, c ? (int64_t)c->bytes : 0, (int64_t)bytes, 0, 0, 0, 0, c ? c->W : 0 };
-    return os_as_twoshot((const uint8_t *)&q, (int64_t)sizeof(q), c ? (int64_t)c->cslot : 0,
-                         (g_osg.ts_f32 && g_osg.ts_bf16) ? 1 : 0, c ? (int64_t)c->two : 0) != 0;
+    if (!c) return false;
+    RtOsEligIn q = { 1, c->transport, c->bytes, bytes, 0, 0, 0, 0, c->W };
+    return os_as_twoshot(DG_IN(q), c->cslot, g_osg.ts_f32 && g_osg.ts_bf16, c->two) != 0;
 }
 
 static unsigned rt_ts_blocks(size_t bytes, unsigned ts_cap) { return (unsigned)os_as_ts_blocks((int64_t)bytes, (int64_t)ts_cap); }
 
-/* Wave 6: enqueues one two-shot all-reduce on stream s (capture). */
-static bool rt_ts_launch(RtState *st, const RtDistGroup *pg, RtOsChan *c, CUdeviceptr in, CUdeviceptr out,
-                         size_t bytes, int alien_dtype, int red_op, CUstream s) {
-    CUfunction fn = alien_dtype == (int)DT_BF16 ? g_osg.ts_bf16 : g_osg.ts_f32;
-    if (!fn) return false;
-    uint32_t units = (uint32_t)(bytes / 16u), rank = (uint32_t)c->rank, W = (uint32_t)c->W, op = (uint32_t)red_op;
-    uint64_t slot = c->slot, cslot = c->cslot, foff = c->foff, roff = c->roff, f2off = c->f2off, tmo = rt_os_tmo_ns(pg);
-    CUdeviceptr base = c->shm_dev, ctl = c->ctl, hctl = c->hctl_dev;
-    void *params[15] = { &in, &out, &base, &ctl, &hctl, &units, &slot, &cslot, &foff, &roff, &f2off, &tmo,
-                         &rank, &W, &op };
-    if (st->cu.cuLaunchKernel(fn, rt_ts_blocks(bytes, st->cu.ts_cap), 1u, 1u, 256u, 1u, 1u, 0, s, params, NULL) != CUDA_SUCCESS)
-        return false;
-    g_osg.n_ts_captured++;
+/* Driver copies the PTX-declared width from each slot. Scalar u32 parameters use the low
+ * four bytes of an aligned word on both supported little-endian host architectures. */
+static bool rt_os_submit(RtState *st, const RtDistGroup *pg, RtOsChan *c, CUdeviceptr in, CUdeviceptr out,
+                         size_t count, int dtype, int op, CUstream s, bool two) {
+    uint64_t a[24];
+    int n = (int)dg_as_os_params(DG_IN(*c), in, out, count, dtype, op, two, rt_os_tmo_ns(pg), DG_OUT(a));
+    CUfunction fn;
+    switch (n) {
+        case 7: fn = g_osg.mm_bar; break;
+        case 12: fn = dtype == DT_BF16 ? g_osg.mm_bf16 : g_osg.mm_f32; break;
+        case 15: fn = dtype == DT_BF16 ? g_osg.ts_bf16 : g_osg.ts_f32; break;
+        case 22: fn = dtype == DT_BF16 ? g_osg.fn_bf16 : g_osg.fn_f32; break;
+        default: return false;
+    }
+    void *args[22];
+    for (int i = 0; i < n; ++i) args[i] = &a[i];
+    unsigned blocks = two ? rt_ts_blocks(a[22], st->cu.ts_cap) : rt_os_blocks(c->transport, a[22]);
+    if (!fn || st->cu.cuLaunchKernel(fn, blocks, 1, 1, (unsigned)a[23], 1, 1, 0, s, args, NULL) != CUDA_SUCCESS) return false;
+    if (two) g_osg.n_ts_captured++;
     return true;
 }
 
-/* Enqueues one one-shot or NVSwitch-5 multimem all-reduce on stream s (capture). */
+static bool rt_ts_launch(RtState *st, const RtDistGroup *pg, RtOsChan *c, CUdeviceptr in, CUdeviceptr out,
+                         size_t bytes, int dtype, int op, CUstream s) {
+    return rt_os_submit(st, pg, c, in, out, bytes, dtype, op, s, true);
+}
 static bool rt_os_launch(RtState *st, const RtDistGroup *pg, RtOsChan *c, CUdeviceptr in, CUdeviceptr out,
-                         size_t numel, int alien_dtype, int red_op, CUstream s) {
-    if (c->transport == RT_OS_T_MULTIMEM) {
-        uint64_t foff = c->foff, tmo = rt_os_tmo_ns(pg);
-        uint32_t W = (uint32_t)c->W;
-        CUdeviceptr uc = c->uc_va, mc = c->mc_va, ctl = c->ctl, hctl = c->hctl_dev;
-        if (numel == 0) {
-            if (!g_osg.mm_bar) return false;
-            void *bp[7] = { &uc, &mc, &ctl, &hctl, &foff, &tmo, &W };
-            return st->cu.cuLaunchKernel(g_osg.mm_bar, 1u, 1u, 1u, 1u, 1u, 1u, 0, s, bp, NULL) == CUDA_SUCCESS;
-        }
-        CUfunction mm_fn = alien_dtype == (int)DT_BF16 ? g_osg.mm_bf16 : g_osg.mm_f32;
-        if (!mm_fn) return false;
-        size_t bytes = numel * (alien_dtype == (int)DT_BF16 ? 2u : 4u);
-        uint64_t n = (uint64_t)numel, slot = c->slot;
-        uint32_t op = (uint32_t)red_op;
-        void *mp[12] = { &in, &out, &uc, &mc, &ctl, &hctl, &n, &slot, &foff, &tmo, &W, &op };
-        unsigned nb = rt_os_blocks(RT_OS_T_MULTIMEM, bytes);
-        return st->cu.cuLaunchKernel(mm_fn, nb, 1u, 1u, 1024u, 1u, 1u, 0, s, mp, NULL) == CUDA_SUCCESS;
-    }
-    CUfunction fn = alien_dtype == (int)DT_BF16 ? g_osg.fn_bf16 : g_osg.fn_f32;
-    if (!fn) return false;
-    size_t bytes = numel * (alien_dtype == (int)DT_BF16 ? 2u : 4u);
-    uint64_t n = (uint64_t)numel, slot = c->slot, foff = c->foff, tmo = rt_os_tmo_ns(pg);
-    uint32_t rank = (uint32_t)c->rank, W = (uint32_t)c->W, nw = c->nw, op = (uint32_t)red_op, vec = 1u;
-    CUdeviceptr ctl = c->ctl, hctl = c->hctl_dev, rbase = c->rbase;
-    CUdeviceptr w[8];
-    memcpy(w, c->w, sizeof(w));
-    void *params[22] = { &in, &out, &rbase, &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6], &w[7],
-                         &ctl, &hctl, &n, &slot, &foff, &tmo, &rank, &W, &nw, &op, &vec };
-    unsigned nb = rt_os_blocks(c->transport, bytes);
-    return st->cu.cuLaunchKernel(fn, nb, 1u, 1u, 256u, 1u, 1u, 0, s, params, NULL) == CUDA_SUCCESS;
+                         size_t numel, int dtype, int op, CUstream s) {
+    return rt_os_submit(st, pg, c, in, out, numel, dtype, op, s, false);
 }
 
 /* rt_dist_graph_wait hooks. Error word of pg's channel (0 = none). */
@@ -1409,8 +1222,7 @@ static void rt_os_raise_abort(const RtDistGroup *pg) {
     if (c) rt_os_hwords(c)[0] = 1u;
 }
 
-/* C4 coordinator: host progress words of pg's channel (rt_dist_oneshot_ptx.h): *entered / *done = epoch of the last
- * one-shot launch that passed its poison check / that completed. Returns false without a channel. */
+/* The GPU publishes entered and completed epochs in the mapped control page. */
 static bool rt_os_progress(const RtDistGroup *pg, uint64_t *entered, uint64_t *done) {
     const RtOsChan *c = rt_os_chan(pg);
     if (!c || !c->hctl) return false;
@@ -1420,9 +1232,7 @@ static bool rt_os_progress(const RtDistGroup *pg, uint64_t *entered, uint64_t *d
     return true;
 }
 
-/* ALIEN_ML_DIST_ONESHOT_MARKS=1 keeps the two replay marks around captured one-shot collectives (C3 clocking, for
- * A/B measurement); by default they carry none and the replay wait clocks them from the host progress words. Local
- * (it changes no kernel and no record). */
+/* Local replay marks do not change the negotiated schedule. */
 static bool rt_os_marks_env(void) {
     static _Atomic int v = -1;
     int cur = atomic_load_explicit(&v, memory_order_relaxed);
@@ -1446,16 +1256,14 @@ static void rt_os_graph_reset(int gid) {
 static inline int rt_os_ready_groups(void) {
     int64_t lm = 0;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) if (rt_dist_group_live(i)) lm |= (INT64_C(1) << i);
-    return (int)w11_dg_os_ready_count((const uint8_t *)g_os, (int64_t)sizeof(g_os),
-                                      (const uint8_t *)g_dist_close_gen, (int64_t)sizeof(g_dist_close_gen), lm);
+    return (int)w11_dg_os_ready_count(DG_IN(g_os), DG_IN(g_dist_close_gen), lm);
 }
 
 /* DIST_PG_INFO fields. */
 static void rt_os_pg_info(RtState *st, const RtDistGroup *pg, char *buf, size_t sz) {
     const RtOsChan *c = &g_os[pg->pg_id];
     W8cOsPgInfo info;
-    (void)w8c_os_pg_info_pack((const uint8_t *)c, (int64_t)sizeof(*c), (int64_t)g_dist_close_gen[pg->pg_id],
-                              (int64_t)pg->fx_os_bytes, (uint8_t *)&info, (int64_t)sizeof(info));
+    (void)w8c_os_pg_info_pack(DG_IN(*c), g_dist_close_gen[pg->pg_id], pg->fx_os_bytes, DG_OUT(info));
     static const char *const whys[4] = {"graph_off", "off_or_hosts_differ", "transport_mismatch", "pending"};
     int64_t wi = os_as_pg_info_why((int64_t)pg->fx_graph_ok, (int64_t)pg->fx_os_bytes, (int64_t)pg->fx_os_tmask);
     const char *why = (wi >= 0 && wi < 4) ? whys[wi] : "pending";
@@ -1467,17 +1275,12 @@ static void rt_os_pg_info(RtState *st, const RtDistGroup *pg, char *buf, size_t 
              (unsigned)info.twoshot_bytes, (size_t)info.mc_bytes);
 }
 
-/* persist-dist C5: a native engine's default threshold for a group it drives (the TP=4 Llama-3 whole-step graph),
- * applied exactly like DIST_ONESHOT <pg> <bytes>, but only while it can still take effect and nothing was configured:
- * no ALIEN_ML_DIST_ONESHOT_BYTES in the environment, no DIST_ONESHOT override for this group, and no channel set up (or
- * failed) for it yet. Local: it is negotiated (minimum over ranks) at the next verified exchange like any override, so
- * the group always agrees. Returns true if applied. */
+/* Engine defaults never override an explicit request or a completed setup. */
 static bool rt_os_engine_default(RtState *st, const RtDistGroup *pg, int64_t bytes) {
     if (!pg) return false;
     int id = pg->pg_id;
     const char *env = getenv("ALIEN_ML_DIST_ONESHOT_BYTES");
-    bool tried =
-        (id >= 0 && id < RT_MAX_DIST_GROUPS && g_os[id].gen == g_dist_close_gen[id] && g_os[id].state != RT_OS_NONE);
+    bool tried = rt_os_tried(id);
     int64_t clamped = os_as_engine_default(id, bytes, (env && *env) ? 1 : 0, rt_os_override(pg) ? 1 : 0, tried ? 1 : 0);
     if (clamped < 0) return false;
     rt_os_resolve(st);
@@ -1487,22 +1290,25 @@ static bool rt_os_engine_default(RtState *st, const RtDistGroup *pg, int64_t byt
     return true;
 }
 
+/* Both graph and channel commands use the same bounded token representation. */
+typedef int64_t RtDgParser(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                           int64_t, uint8_t *, int64_t);
+static int rt_dg_parse(RtDgParser *parse, const char *verb, char **toks, int ntoks, W8cVerbCmd *cmd) {
+    char buf[512], *p = buf;
+    size_t len = 0;
+    uint32_t spans[8] = {0};
+    bool ok = rt_w8c_pack_toks(toks, ntoks, buf, sizeof(buf), &p, &len, spans, 4);
+    int id = (int)parse((const uint8_t *)verb, strlen(verb), (const uint8_t *)p, len, DG_IN(spans), ok ? ntoks : -1, DG_OUT(*cmd));
+    if (p != buf) free(p);
+    return id;
+}
+
 static int rt_os_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t payload_sz,
                               char *errcode, char *errbuf, size_t errsz) {
     if (strncmp(verb, "DIST_", 5) != 0 || (verb[5] != 'O' && verb[5] != 'T')) return 0;
-    char tbuf[512];
-    char *pbuf = tbuf;
-    size_t tlen = 0;
-    uint32_t spans[8] = {0};
-    bool packed = rt_w8c_pack_toks(toks, ntoks, tbuf, sizeof(tbuf), &pbuf, &tlen, spans, 4);
     W8cVerbCmd cmd;
-    int64_t vid = w8c_os_parse_verb((const uint8_t *)verb, (int64_t)strlen(verb),
-                                    (const uint8_t *)pbuf, (int64_t)tlen,
-                                    (const uint8_t *)spans, (int64_t)sizeof(spans),
-                                    packed ? ntoks : -1,
-                                    (uint8_t *)&cmd, (int64_t)sizeof(cmd));
-    if (pbuf != tbuf) free(pbuf);
-    if (vid == 0) return 0;
+    int vid = rt_dg_parse(w8c_os_parse_verb, verb, toks, ntoks, &cmd);
+    if (!vid) return 0;
     static const char *const errs[3] = {
         "DIST_TS_CAP expects cap in 0..32",
         "DIST_TWOSHOT expects pg bytes|-1",
