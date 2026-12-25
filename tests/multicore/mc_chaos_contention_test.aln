@@ -1,0 +1,392 @@
+;;; build/alien --acr --lib-dir lib --lib-dir tests/db \
+;;;   --file tests/multicore/mc_chaos_contention_test.aln --bin /tmp/mc-chaos
+;;; ALIEN_ACR_WORKERS=4 ALIEN_ACR_DIRTY_WORKERS=2 timeout 20 /tmp/mc-chaos -- --expect-width 4
+;;; Set MC_STRESS=1 for the heavier run.
+(import acr_supervisor :as sup)
+(import acr_ets :as ets)
+(import db.pager :as pg)
+(import pager_helpers :as ph)
+(import mc_common :as mc)
+(import sh)
+
+;; Fail at the first violated invariant; every spawned job must report completion.
+(def- check ((ok bool) (label str)) -> bool (if ok t (error label)))
+
+;; Construct inputs inside the actor so no deep list crosses an actor boundary.
+(def- inputs ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (inputs (fx- n 1) (cons n acc))))
+
+;; Cross the nursery and large-object thresholds with live, data-dependent bytes.
+(def- inflate ((s str) (k i64)) -> str
+  (if (fx= k 0) s (inflate (cat s s) (fx- k 1))))
+
+;; Check a byte from the end so allocation cannot be reduced to length arithmetic.
+(def- pressure ((x i64)) -> i64
+  (let* ((c (fx+ 65 (fxmod x 26))) (big (inflate (bytes-byte c) 17)))
+    (check (and (fx= (len big) 131072) (fx= (byte big 131071) c)) "LOS corruption")
+    x))
+
+;; Keep every 64 KiB string live, so only a real heap limit can stop the loop.
+(def- hoard ((n i64) (x i64) (acc (list str))) -> i64
+  (if (fx= n 0) (len acc)
+    (hoard (fx- n 1) x (cons (inflate (bytes-byte (fx+ 65 (fxand x 15))) 16) acc))))
+
+;; Fail after making progress while sibling chunks are still in flight: by an injected error, or
+;; by hoarding 16 MiB under the child's 4 MiB heap cap.
+(def- fault ((capped bool) (x i64)) -> i64
+  (cond ((fx= x 73) (if capped (hoard 256 x nil) (error "worker-73")))
+        ((fx= (fxmod x 16) 0) (pressure x)) (t x)))
+
+;; Pure reduction shared by the successful and failing folds.
+(def- plus ((a i64) (b i64)) -> i64 (fx+ a b))
+
+;; Accept only the expected failure: the injected error, or the runtime's own allocation error
+;; under a heap cap. Neither can stand in for the other.
+(def- failed ((capped bool) (tag sym) (why any)) -> bool
+  (check (and (eq tag 'err)
+              (if capped (string-eq-at (str why) 0 "Out of memory: heap size limit exceeded")
+                (equal why "worker-73")))
+    (cat "wrong unwind: " (str why))))
+
+;; Exercise all three unwind paths and then verify a normal result from each.
+(def- unwind ((rounds i64) (xs (list i64)) (capped bool)) -> bool (!actors !try !dyn)
+  (if (fx= rounds 0) t
+    (let* ((m (xa-try (lambda () (pmap (lambda ((x i64)) -> i64 (fault capped x)) xs))))
+           (_m (failed capped (at m 0) (at m 1)))
+           (p (xa-try (lambda ()
+                (par-let ((a (pressure 1)) (b (fault capped 73)) (c (pressure 3)))
+                  (fx+ a (fx+ b c))))))
+           (_p (failed capped (at p 0) (at p 1)))
+           (f (xa-try (lambda ()
+                (pfold (lambda ((x i64)) -> i64 (fault capped x)) plus 0 xs))))
+           (_f (failed capped (at f 0) (at f 1)))
+           (ys (pmap (lambda ((x i64)) -> i64 (fx+ x 1)) xs))
+           (total (pfold (lambda ((x i64)) -> i64 x) plus 0 ys))
+           (pair (par-let ((a (pressure 7)) (b (pressure 11))) (cons a b))))
+      (check (and (equal ys (cdr (inputs 161 nil))) (fx= total 13040)
+                  (equal pair (cons 7 11))) "poisoned pool")
+      (unwind (fx- rounds 1) xs capped))))
+
+;; Wake all waiting actors only after every participant reached the barrier.
+(def- wake ((ps (list pid))) -> bool !actors
+  (if (null ps) t
+    (progn (check (send (car ps) 'go) "lost waiter") (wake (cdr ps)))))
+
+;; A missing or crashed actor must not silently shrink a cohort.
+(def- collect ((n i64) (tag sym)) -> bool !actors
+  (if (fx= n 0) t
+    (progn
+      (recv-match (m :when (eq m tag) t)
+        ((:after 15000) (error (cat "missing " (str tag) ": " (str n)))))
+      (collect (fx- n 1) tag))))
+
+;; Wait for the common release before any work can finish.
+(def- ready ((parent pid)) -> bool !actors
+  (send parent 'ready)
+  (recv-match ('go t) ((:after 15000) (error "barrier timeout"))))
+
+;; Each coordinator fans out to the underlying green or stock fork-join workers. It reports t or
+;; the error itself, so a failure is named at once.
+(def- jobs ((me pid) (rounds i64) (capped bool)) -> bool (!actors !try !dyn)
+  (ready me)
+  (send me (list 'joined (at (xa-try (lambda () (unwind rounds (inputs 160 nil) capped))) 1))))
+
+;; Every coordinator must report success.
+(def- joined ((n i64)) -> bool !actors
+  (if (fx= n 0) t
+    (progn
+      (recv-match ((list 'joined r) (check (eq r t) (str r)))
+        ((:after 15000) (error (cat "missing join: " (str n)))))
+      (joined (fx- n 1)))))
+
+;; Retain coordinator pids so a successful join alone cannot hide an orphan.
+(def- coordinators ((n i64) (rounds i64) (capped bool) (ps (list pid)))
+    -> (list pid) (!actors !try !dyn)
+  (if (fx= n 0) ps
+    (let ((p (spawn jobs (list (self) rounds capped))))
+      (monitor p)
+      (coordinators (fx- n 1) rounds capped (cons p ps)))))
+
+;; Require the actual monitor notice for a specific generation, not a count of exits.
+(def- down ((p pid) (normal bool)) -> bool !actors
+  (recv-match
+    ((list 'down who reason) :when (equal who p)
+     (check (equal normal (eq reason 'normal)) (cat "exit reason: " (str reason))))
+    ((:after 4000) (error "missing monitor"))))
+
+;; All workers must finish normally, including the last to retire.
+(def- reap ((ps (list pid))) -> bool !actors
+  (if (null ps) t (progn (down (car ps) t) (reap (cdr ps)))))
+
+;; The fork-join storm runs behind a single barrier, not one launch per completion.
+(def- herd ((n i64) (rounds i64) (capped bool)) -> bool (!actors !try !dyn)
+  (let ((ps (coordinators n rounds capped nil)))
+    (collect n 'ready)
+    (wake ps)
+    (joined n)
+    (reap ps)))
+
+;; The permanent sibling responds across the entire restart storm.
+(def- sibling ((me pid) (seq i64)) -> sym !actors
+  (recv-match
+    ('tick (send me (list 'pong seq)) (sibling me (fx+ seq 1)))
+    ((:after 5000) (error "sibling idle"))))
+
+;; The failing child must service its whole prefix before the injected crash.
+(def- child ((me pid) (seq i64)) -> sym !actors
+  (recv-match
+    ('work (send me (list 'served (self) seq)) (child me (fx+ seq 1)))
+    ('crash (error "child fault"))
+    ((:after 5000) (error "child idle"))))
+
+;; A live sibling and a doomed worker receive interleaved bursts.
+(def- burst ((a pid) (b pid) (n i64)) -> bool !actors
+  (if (fx= n 0) t
+    (progn (check (and (send a 'work) (send b 'tick)) "lost child")
+      (burst a b (fx- n 1)))))
+
+;; Each incarnation starts at zero, while its sibling's sequence is continuous.
+(def- replies ((p pid) (base i64) (k i64)) -> bool !actors
+  (if (fx= k 8) t
+    (progn
+      (recv-match
+        ((list 'served who j) (check (and (equal who p) (fx= j k)) "child order"))
+        ((:after 3000) (error "child drop")))
+      (recv-match
+        ((list 'pong j) (check (fx= j (fx+ base k)) "sibling restarted"))
+        ((:after 3000) (error "sibling drop")))
+      (replies p base (fx+ k 1)))))
+
+;; Check one exit signal and one monitor notification per generation, never stale pids.
+(def- storm ((p pid) (b pid) (i i64) (n i64)) -> pid !actors
+  (monitor p)
+  (check (sup/link p) "link")
+  (burst p b 8)
+  (if (fx= i n)
+    (progn (replies p (fx* 8 i) 0) (check (sup/unlink p) "unlink") p)
+    (progn
+      (send p 'crash)
+      (replies p (fx* 8 i) 0)
+      (down p nil)
+      (recv-match
+        ((list 'exit who why) :when (equal p who) (check (not (eq why 'normal)) "exit"))
+        ((:after 3000) (error "missing link exit")))
+      (let ((next (recv-match
+                    ((list 'child-restarted 'bad old fresh count)
+                     (check (and (equal p old) (not (equal p fresh))
+                                 (fx= count (fx+ i 1))) "bad generation")
+                     fresh)
+                    ((:after 3000) (error "restart timeout")))))
+        (storm next b (fx+ i 1) n)))))
+
+;; The supervisor must hold exactly the two live children, in order.
+(def- roster ((s pid) (a pid) (b pid)) -> bool !actors
+  (send s (list 'which-children (self)))
+  (recv-match
+    ((list 'children ks)
+     (check (and (fx= (len ks) 2) (equal (nth 1 (nth 0 ks)) a) (equal (nth 1 (nth 1 ks)) b))
+       "live children"))
+    ((:after 3000) (error "missing roster"))))
+
+;; Stop under monitor and require both children dead before accepting shutdown. Every start
+;; reports in, so a restart that also leaves an untracked child behind is counted.
+(def- supervise ((n i64)) -> bool (!io !actors !dyn)
+  (sup/trap-exit t)
+  (let* ((me (self))
+         (specs (list (sup/acr-child-spec 'bad (lambda () (send me 'born) (child me 0)))
+                      (sup/acr-child-spec 'good (lambda () (send me 'born) (sibling me 0)))))
+         (s (sup/start-supervisor-typed 'one-for-one specs n))
+         (_ (monitor s))
+         (kids (recv-match
+                 ((list 'sup-ready who ks) :when (equal who s) ks)
+                 ((:after 3000) (error "supervisor start"))))
+         (a (nth 1 (nth 0 kids))) (b (nth 1 (nth 1 kids))))
+    (monitor b)
+    (let ((last (storm a b 0 n)))
+      (roster s last b)
+      (collect (fx+ n 2) 'born)
+      (send s 'stop)
+      (recv-match ((list 'sup-stopped who) :when (equal who s) t)
+        ((:after 3000) (error "supervisor stop")))
+      (down s t)
+      (down b nil)
+      (down last nil)
+      (sup/trap-exit nil)
+      (recv-match
+        ('born (error "orphan child"))
+        ((list 'down _ _) (error "duplicate down"))
+        ((list 'exit _ _) (error "stale link"))
+        ((list 'child-restarted _ _ _ _) (error "extra restart"))
+        ((:after 0) t)))))
+
+;; Quantized Zipf(1.5), ranks 1..8. Multiplication by 37 permutes each 100-op epoch.
+(def- hot ((ticket i64)) -> i64
+  (let ((u (fxmod (fx* ticket 37) 100)))
+    (cond ((fx< u 52) 0) ((fx< u 70) 1) ((fx< u 80) 2) ((fx< u 86) 3)
+          ((fx< u 91) 4) ((fx< u 95) 5) ((fx< u 98) 6) (t 7))))
+
+;; Competing writers submit one read-modify-write transaction per ETS increment.
+(def- issue ((db pid) (tbl ets/EtsI64Table) (ticket i64) (end i64)) -> bool (!io !actors)
+  (if (fx= ticket end) (send db 'done)
+    (let* ((key (hot ticket)) (v (ets/ets-i64-incr tbl key 1))
+           (seen (ets/ets-i64-get tbl key)))
+      (check (and (not (null v)) (not (null seen)) (fx>= seen v) (fx> v 0)) "ETS read")
+      (send db (list 'txn (self) ticket key))
+      (recv-match
+        ((list 'committed id value) (check (and (fx= id ticket) (fx> value 0)) "ack"))
+        ((:after 4000) (error "commit stalled")))
+      (issue db tbl (fx+ ticket 1) end))))
+
+;; Each writer owns a disjoint ticket range but shares every hot key.
+(def- writer ((db pid) (tbl ets/EtsI64Table) (id i64))
+    -> bool (!io !actors !fs !fs-ro)
+  (ready db)
+  (mc/participant db)
+  (issue db tbl (fx* id 100) (fx* (fx+ id 1) 100))
+  (mc/participant db))
+
+;; No sleep-based ordering: writers all start from the same barrier.
+(def- writers ((n i64) (tbl ets/EtsI64Table) (ps (list pid)))
+    -> (list pid) (!io !actors !fs !fs-ro)
+  (if (fx= n 0) ps
+    (let* ((id (fx- n 1)) (p (spawn writer (list (self) tbl id))))
+      (monitor p)
+      (writers id tbl (cons p ps)))))
+
+;; A pager handle is affine and single-owner. Serialize concurrent submissions at commit.
+;; The hot-key counter and a unique receipt share a WAL block. Reply only after commit.
+(def- transact ((st !i64-vec) (left i64)) -> !i64-vec (!fs !fs-ro !try !actors)
+  (if (fx= left 0) st
+    (let* ((m (recv-match ((list 'txn p id key) (vec p id key))
+                ((:after 5000) (error "writer timeout"))))
+           (id (at m 1)) (key (at m 2))
+           ((s1 !i64-vec) (pg/pager-get st key))
+           (v (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 0) 1
+                (fx+ 1 (i64-vec-ref s1 (pg/pager-ix-val)))))
+           ((s2 !i64-vec) (pg/pager-put s1 key v))
+           ((s3 !i64-vec) (pg/pager-put s2 (fx+ 8 id) (fx+ 1 key)))
+           ((s4 !i64-vec) (pg/pager-commit s3)))
+      (check (fx= (i64-vec-ref s4 (pg/pager-ix-err)) 0) "commit error")
+      (check (send (at m 0) (list 'committed id v)) "writer died")
+      (transact s4 (fx- left 1)))))
+
+;; Derive exact per-key counts independently of scheduling and check all receipts.
+(def- expected ((key i64) (n i64)) -> i64
+  (if (fx< key 8) (fx* n (at (vec 52 18 10 6 5 4 3 2) key))
+    (fx+ 1 (hot (fx- key 8)))))
+
+;; Check ETS against the same independent per-rank counts as the recovered database.
+(def- counters ((tbl ets/EtsI64Table) (k i64) (n i64) (hash i64)) -> i64 (!io !actors)
+  (if (fx= k 8) (progn (check (fx= (ets/ets-i64-size tbl) 8) "ETS cardinality") hash)
+    (let ((got (or (ets/ets-i64-get tbl k) -1)))
+      (mc/check (equal got (expected k n)) "lost ETS update")
+      (counters tbl (fx+ k 1) n (mc/mix hash got)))))
+
+;; Include one uncommitted insertion beyond the last receipt, as well as an overwrite.
+(def- verify-rows ((st !i64-vec) (k i64) (end i64) (n i64))
+                  -> !i64-vec (!fs !fs-ro !try)
+  (let* (((s !i64-vec) (pg/pager-get st k)) (found (i64-vec-ref s (pg/pager-ix-found))))
+    (check (fx= (i64-vec-ref s (pg/pager-ix-err)) 0) "page read error")
+    (if (fx= k end)
+      (progn (check (fx= found 0) "uncommitted insert survived") s)
+      (progn
+        (check (and (fx= found 1) (fx= (i64-vec-ref s (pg/pager-ix-val)) (expected k n)))
+          (cat "lost or corrupt key " (str k)))
+        (verify-rows s (fx+ k 1) end n)))))
+
+;; Overwrite one row and insert one past the last receipt. Recovery must undo both.
+(def- stray ((st !i64-vec) (total i64)) -> !i64-vec (!fs !fs-ro !try)
+  (pg/pager-put (pg/pager-put st 0 -1) total -1))
+
+;; Recover the database and require exactly the acknowledged rows.
+(def- reopen ((dir str) (frames i64) (total i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (let (((st !i64-vec) (pg/pager-open dir frames 1)))
+    (check (fx= (i64-vec-ref st (pg/pager-ix-rows)) total) "replay")
+    (verify-rows st 0 total n)))
+
+;; Commit a good block and a stray one, crash, then flip one payload bit of the stray block. Its
+;; header stays whole, so only the CRC can reject it.
+(def- damage ((st !i64-vec) (wal str) (total i64) (n i64)) -> bool (!fs !fs-ro !try)
+  (let* (((a !i64-vec) (pg/pager-commit (pg/pager-put st 0 (expected 0 n))))
+         (good (ph/file-size wal))
+         ((b !i64-vec) (pg/pager-commit (stray a total)))
+         (rc (pg/pager-crash-close b)) (at-byte (fx- (ph/file-size wal) 8))
+         (old (ph/file-peek wal at-byte 1)))
+    (check (and (fx= rc 0) (fx> good 32) (fx> at-byte (fx+ good 32)) (fx= (len old) 1))
+      "stray block")
+    (check (fx= (ph/file-poke wal at-byte (bytes-byte (fxxor (byte old 0) 1))) 1) "damage WAL")))
+
+;; Crash twice: first before flushing the final pair, leaving a torn 11-byte block header, then
+;; after a block whose payload is damaged. A last reopen starts from the checkpoint alone.
+(def- recover ((st !i64-vec) (dir str) (n i64)) -> bool (!fs !fs-ro !try)
+  (let* ((total (fx+ 8 (fx* n 100))) (wal (cat dir "/pager.wal"))
+         (db (cat dir "/pager.db")) (size (ph/file-size wal))
+         (rc (pg/pager-crash-close (stray st total))))
+    (check (and (fx= rc 0) (fx> size 32) (fx= (ph/file-size wal) size)) "crash boundary")
+    (check (fx= (ph/file-poke wal size (ph/file-peek wal 0 11)) 11) "tear WAL")
+    (damage (reopen dir 16 total n) wal total n)
+    (let* ((closed (pg/pager-close (reopen dir 16 total n)))
+           (bytes (ph/file-size db)) (pages (fx/ bytes 4096)))
+      (check (and (fx= closed 0) (fx= (ph/file-size wal) 0)) "checkpoint")
+      (check (and (fx> pages 3) (fx= (fxmod bytes 4096) 0)
+                  (fx= (ph/audit-pages db 2 pages 0 t) 0)) "torn page")
+      (check (fx= (pg/pager-close (reopen dir 8 total n)) 0) "checkpoint reopen"))))
+
+;; A process-crash durable WAL avoids a device-speed dependency for each tiny write.
+(def- database ((c mc/Cell) (dir str) (n i64)) -> i64 (!io !fs !fs-ro !try !actors)
+  (let* ((tbl (ets/ets-i64-new 4)) (ps (writers n tbl nil))
+         ((st !i64-vec) (pg/pager-open dir 64 0)))
+    (check (fx= (i64-vec-ref st (pg/pager-ix-err)) 0) "pager open")
+    (collect n 'ready)
+    (wake ps)
+    (let (((s !i64-vec) (transact st (fx* 100 n))))
+      (collect n 'done)
+      (reap ps)
+      (mc/participation c (fx* 2 n) (map))
+      (if (equal (mc/cell-fault c) "bit") (ets/ets-i64-incr tbl 0 1) nil)
+      (let ((hash (counters tbl 0 n 2166136261)))
+        (check (ets/ets-i64-delete-table tbl) "ETS teardown")
+        (mc/mark c "wal-recovery")
+        (recover s dir n)
+        hash))))
+
+;; Runs in a child process under a hard heap cap. After real allocation failures in every
+;; fork-join path, the same heaps and pool must still do normal parallel and actor work.
+(def- capped-main () -> i64 (!io !actors !try !dyn)
+  (herd 2 1 t)
+  (herd 2 1 nil)
+  (supervise 4)
+  (print "heap-cap ok")
+  0)
+
+;; Run this binary again with a 4 MiB old generation and the given nursery flags. The cap would
+;; change the other phases, so it stays in the child. The width comes from the environment.
+(def- heap-cap ((nursery (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 10 (list (cons "ALIEN_MAX_HEAP" "4194304"))
+             (cons (car (sys-argv)) (append nursery (list "--" "--heap-cap"))) "")))
+    (check (and (fx= (at r 0) 0) (equal (at r 1) "heap-cap ok\n") (equal (at r 2) ""))
+      (cat "heap cap: " (str r)))))
+
+;; Seed the writer count while keeping each writer's exact hot-key distribution.
+(def- body ((c mc/Cell)) -> (pair i64 i64) (!io !actors !fs !fs-ro !exec !try !dyn)
+  (let* ((stress (mc/cell-stress c))
+         (n (fx+ (if stress 32 12) (mc/blend (mc/cell-seed c) 0 4))))
+    (mc/mark c "fork-join")
+    (herd (if stress 12 4) (if stress 16 3) nil)
+    (let* ((seen (mc/witness c 5))
+           (_h (mc/mark c "heap-cap"))
+           (_d (heap-cap nil))
+           (_g (heap-cap (list "--gc-size" "65536")))
+           (_s (mc/mark c "supervisor"))
+           (_k (supervise (if stress 128 24)))
+           (_w (mc/mark c "writers"))
+           (tmp (sh/resolve-scratch-dir (sh/getenv "MC_DIR") "mc-chaos"))
+           (dir (if tmp (car tmp) (error "invalid MC_DIR")))
+           (hash (database c dir n)))
+      (check (sh/rm-rf dir) "scratch cleanup")
+      (cons hash seen))))
+
+;; Real-time deadlines need one CPU per worker, so wider runs are skipped.
+(def xa-cli-main () -> i64 (!io !actors !fs !fs-ro !exec !try !dyn)
+  (if (equal (cli-args) (list "--heap-cap")) (capped-main)
+    (mc/run "chaos_contention" (mc/pool-limit) body)))

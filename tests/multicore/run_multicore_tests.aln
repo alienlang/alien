@@ -21,30 +21,35 @@
   (list (list "pool" "tests/multicore/mc_pool_parity_test.aln")
         (list "acr" "tests/multicore/mc_acr_parity_test.aln")
         (list "gc" "tests/multicore/mc_gc_parity_test.aln")
-        (list "dw_db" "tests/multicore/mc_dw_db_parity_test.aln")))
+        (list "dw_db" "tests/multicore/mc_dw_db_parity_test.aln")
+        (list "web_overload" "tests/multicore/mc_web_overload_test.aln")
+        (list "chaos_contention" "tests/multicore/mc_chaos_contention_test.aln")))
 
 ;; Every suite runs at each of these widths, or skips it explicitly.
 (def- widths () -> (list i64)
   '(1 2 4 8 16))
 
-;; Widest effective run. Only ACR accepts more threads than CPUs.
+;; Widest effective run. Only the ACR parity suite runs more threads than CPUs: the load suites
+;; have real-time deadlines.
 (def- limit ((name str) (pool i64)) -> i64 (!fs-ro !try)
   (if (equal name "acr") (mc/acr-limit) pool))
 
 ;; Fixed threads beside the workers: ACR adds main and two in each of two dirty I/O lanes.
 (def- extra ((name str)) -> i64
-  (if (equal name "acr") 5 0))
+  (if (mc/acr-suite-p name) 5 0))
 
 ;; Homebrew installs GNU timeout as gtimeout. Without either there is no watchdog.
 (def- find-timeout () -> (? str) (!fs-ro !exec)
   (or (sh/which "timeout") (sh/which "gtimeout")))
 
-;; Build each native image once. Only the actor fixture uses the M:N runtime.
+;; Build each native image once. The actor and load suites use the M:N runtime, and the chaos
+;; suite reuses the on-disk page audit in tests/db.
 (def- builds ((p Plan) (xs (list (list str)))) -> (list Job)
   (if (null xs) nil
     (let* ((name (car (car xs)))
            (args (append (list (plan-timeout p) "--foreground" "--kill-after=5" "90" "./build/alien" "-O1")
-                         (if (equal name "acr") '("--acr") nil)
+                         (if (mc/acr-suite-p name) '("--acr") nil)
+                         (if (equal name "chaos_contention") '("--lib-dir" "tests/db") nil)
                          (list "--lib-dir" "lib" "--file" (cadr (car xs)) "--bin"
                                (sh/path-join (plan-dir p) name)))))
       (cons (vec name args nil nil nil) (builds p (cdr xs))))))
@@ -118,6 +123,16 @@
 (def- killed-p ((rc i64) (out str) (err str) (label str)) -> bool
   (and (fx= rc 1) (equal out "") (not (s/contains err "[SKIP]")) (s/contains err (cat "multicore: " label "\n"))))
 
+;; True when some fault control names this suite.
+(def- controlled-p ((name str) (cs (list (tuple str str str)))) -> bool
+  (and (not (null cs)) (or (equal (at (car cs) 1) name) (controlled-p name (cdr cs)))))
+
+;; Every suite needs at least one fault control. Return the names of those without one.
+(def- uncontrolled ((xs (list (list str))) (cs (list (tuple str str str)))) -> (list str)
+  (cond ((null xs) nil)
+        ((controlled-p (car (car xs)) cs) (uncontrolled (cdr xs) cs))
+        (t (cons (car (car xs)) (uncontrolled (cdr xs) cs)))))
+
 ;; Unit cases for both classifiers. Tool, compiler and watchdog failures are never kills.
 (def- self-check () -> bool
   (let ((ok "MC x 12 T=4 obs=4\n") (skip "[SKIP] x T=8: capped\n") (err "multicore: order\n"))
@@ -131,6 +146,10 @@
            (eq (verdict "x" 8 4 "12" 1 skip "") 'fail)
            (eq (verdict "x" 4 4 "12" 137 ok "") 'fail))
       "verdict self-check")
+    (mc/check (equal (uncontrolled (list (list "x" "p") (list "y" "q")) (list (vec "bit" "y" "x")))
+                     (list "x")) "coverage self-check")
+    (let ((bare (uncontrolled (suites) (controls))))
+      (mc/check (null bare) (cat "suites without a fault control: " (str bare))))
     (mc/check
       (and (equal (record "x" 4 ok) "12") (equal (record "x" 1 "MC x 12 T=1 obs=1\n") "12")
            (equal (record "x" 1 "MC x 12 T=1 obs=0\n") "")
@@ -219,7 +238,9 @@
   (list (vec "bit" "pool" "pmap order") (vec "swap" "pool" "pmap-vec order")
         (vec "drop" "pool" "pfold") (vec "bit" "acr" "ETS counter")
         (vec "bit" "gc" "wave differs from serial")
-        (vec "bit" "dw_db" "group count or sum mismatch")))
+        (vec "bit" "dw_db" "group count or sum mismatch")
+        (vec "cut" "web_overload" "H2 payload")
+        (vec "bit" "chaos_contention" "lost ETS update")))
 
 ;; The widest cell of this suite that already passed here without a fault. A failure at any
 ;; other width could be the width's own fault, not the injected one.
