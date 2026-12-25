@@ -1381,13 +1381,34 @@ load-acq i64(i64->ptr(sym-addr\"acr_old_pool_bytes\"))0)(call\"rt_acr_old_warm_c
               (@gs "rt_msg_slab_cnt" (+ (@gl "rt_msg_slab_cnt") 15)) (@unspin lk)))
           (@s m 0 0) (@s m 8 bytes) (@s m 16 0) (ret m))))))
 
-;; Stock bodies whose memory ownership differs on Windows. A lazily created old space needs a ledger owner.
+;; Apply each (old . new) pair in subs to one stock routine, failing if any pair misses.
+(def- xa-acr-win-rewrite-steps (form name subs)
+  (if (null subs) form
+    (let ((next (car (xa-acr-win-rewrite (list form) (list (car subs))))))
+      (if (equal next form) (error (cat "acr-coff: Windows stock rewrite missed: " name))
+        (xa-acr-win-rewrite-steps next name (cdr subs))))))
+
+;; Find one named routine in stock and apply required Windows ownership rewrites.
+(def- xa-acr-win-rewrite-req (stock name subs)
+  (let ((found (xa-acr-win-sched-shared stock (put (map) name t) nil)))
+    (if (null found) (error (cat "acr-coff: missing stock routine: " name))
+      (xa-acr-win-rewrite-steps (car found) name subs))))
+
+;; Stock bodies whose memory ownership differs on Windows: lazily mapped old spaces enter the TC
+;; ledger, 4 KiB future/message pages return to the slab freelist instead of VirtualFree, and
+;; partial tail munmap is disabled because VirtualFree cannot release an interior suffix.
 (def- xa-acr-win-heap-stock-overlay (stock)
   (xa-acr-rt-concat
     (list (xa-acr-win-heap-old-map) (xa-acr-win-heap-stock-routines) (xa-acr-win-heap-block-release)
       (xa-acr-win-heap-msg-alloc)
-      (xa-acr-win-rewrite (xa-acr-win-sched-shared stock (put (map) "rt_w1s_old_try_init" t) nil)
-        '(((sys mmap 0 sz 3 34 -1 0) . (call "rt_acr_win_old_map" sz)))))))
+      (list
+        (xa-acr-win-rewrite-req stock "rt_w1s_old_try_init"
+          '(((call "rt_w1s_mmap_or_drain" sz) . (call "rt_acr_win_old_map" sz))))
+        (xa-acr-win-rewrite-req stock "rt_w1s_fut_release_blk"
+          '(((sys-void munmap em eab) . (call-void "rt_w2p_xf_blk_release" em eab))
+            ((sys-void munmap blk bsz) . (call-void "rt_w2p_xf_blk_release" blk bsz))))
+        (xa-acr-win-rewrite-req stock "rt_w2p_xf_pack_graph_run"
+          '(((and (< (call "rt_w2p_xf_blk_cls" cap) 0) (>= (- cap keep) 65536)) . (== 1 0))))))))
 
 ;; The collector evacuates before it grows, so publish its empty cursor first. An alternate mapped by
 ;; the stock grow path becomes the ledger's grown nursery; the base buffer stays for restoration.
@@ -1404,10 +1425,11 @@ load-acq i64(i64->ptr(sym-addr\"acr_old_pool_bytes\"))0)(call\"rt_acr_old_warm_c
       (routine "rt_acr_gc_run" () -> () (attrs noguard)
         (let ((tc i64 (tc-load base)))
           (if (== (@l (+ tc 130816) 0) tc) (call-void "rt_acr_win_gc_run") (call-void "rt_gc_run")) (ret))))
-    (xa-acr-win-rewrite (list (xa-air-rt-w1s-rt-gc-run-form-for t))
-      '(("rt_acr_gc_run" . "rt_acr_win_gc_run") ("rt_acr_nursery_grow" . "rt_acr_win_gc_grow")
-        ((sys mmap 0 new_sz 3 34 -1 0) . (call "rt_acr_win_old_map" new_sz))
-        ((call-void "rt_w1s_nursery_unmap" ns ne) . (call-void "rt_acr_win_adopt_nursery" alt_s (- alt_e alt_s)))))))
+    (list
+      (xa-acr-win-rewrite-steps (xa-air-rt-w1s-rt-gc-run-form-for t) "rt_acr_win_gc_run"
+        '(("rt_acr_gc_run" . "rt_acr_win_gc_run") ("rt_acr_nursery_grow" . "rt_acr_win_gc_grow")
+          ((sys mmap 0 new_sz 3 34 -1 0) . (call "rt_acr_win_old_map" new_sz))
+          ((call-void "rt_w1s_nursery_unmap" ns ne) . (call-void "rt_acr_win_adopt_nursery" alt_s (- alt_e alt_s))))))))
 
 ;; Build only on explicit request from a Windows manifest. Never append to xa-acr-rt-core-routines.
 (def- xa-acr-win-heap-routines ()

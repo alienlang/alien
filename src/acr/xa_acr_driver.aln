@@ -177,10 +177,16 @@
   (xa-acr-win-patch base name anchor (list anchor (list 'if '(!= (load i64 (i64->ptr (+ tc 123008)) 0) 0) scan))))
 
 ;; Scan and update the eight pending values in all three collectors (minor, copying, sliding) while a tag is set. An
-;; uncaught `error` joins its arguments into a pending message instead of printing and exiting.
+;; uncaught `error` joins its arguments into a pending message instead of printing and exiting. Whole-module GC helpers
+;; that map old spaces or release future/message pages also adopt Windows ledger/slab ownership here.
 (def- xa-acr-win-stock-patches (base)
   (list
     (xa-acr-win-patch base "rt_b_error" "rt_w2s_error_uncaught" '("rt_w2s_error_join_fatal"))
+    (xa-acr-win-rewrite-req base "rt_w1s_old_map_to"
+      '(((call "rt_w1s_mmap_or_drain" sz) . (call "rt_acr_win_old_map" sz))))
+    (xa-acr-win-rewrite-req base "rt_w1s_fut_drain_final"
+      '(((sys-void munmap m bytes) . (call-void "rt_w2p_xf_blk_release" m bytes))
+        ((sys-void munmap blk bsz) . (call-void "rt_w2p_xf_blk_release" blk bsz))))
     (xa-acr-win-root-scan base "rt_w1s_gc_scan_all_roots_minor"
       '(call-void "rt_w1s_gc_scan_range_minor" (+ tc 232) (+ tc 264) ns nsz to_slot)
       '(call-void "rt_w1s_gc_scan_range_minor" (+ tc 123032) (+ tc 123096) ns nsz to_slot))
