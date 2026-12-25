@@ -1,0 +1,1050 @@
+;;; Wave 2Q opt-notes regression suite (--strict-types --caps none).
+;;; Covers Sol M2 / Profit NULL short-circuiting & CASE-false counts in upd-aggs1-cont,
+;;; band merges & stripe traversal, guarded nullable & divergent-dict -1 map-miss
+;;; sentinel handling, null-key skipping in items-ht-lp / fill-direct-star-lp,
+;;; classify-q1-aggs (all 11 outputs + d2q1-row-gen + rejection), bits-work-lp branches,
+;;; >64 grow transition with non-identity selection + exact row-ID parity, bmin=I61-MIN
+;;; 60-bit alias & >61-bit BigInt guards, Bloom exact parity vs query.sketch/bloom-contains?,
+;;; and the Direct1 chunk kernels, stripe cursor, star chunk hand-over and Q6 conjunct matcher.
+
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.aql_exec_fused_join :as fj)
+(import dw.aql_exec_fast :as ef)
+(import dw.aql_exec_semi :as sm)
+(import dw.exec_window :as ew)
+(import query.sketch :as sk)
+(import result :as res)
+
+;; Fail loudly with label if condition is false.
+(def check ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "DW_W2Q_FAIL: " msg))))
+
+;; Build a DwSchema from a pvec of column defs, failing on invalid schema.
+(def mk-schema ((cols (pvec s/DwColDef))) -> s/DwSchema
+  (match (s/dw-make-schema "t" cols (pvec-empty))
+    ((res/Ok sc) sc)
+    ((res/Err e) (error (cat "mk-schema: " (s/dw-err-msg e))))))
+
+;; Build a single-stripe DwTable from schema and chunk list.
+(def mk-table ((sc s/DwSchema) (chs (pvec c/DwChunk))) -> c/DwTable
+  (let* ((st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0))
+         (sts (pvec-push (pvec-empty) st)))
+    (c/dw-table-from-stripes sc sts)))
+
+;; Approximate f64 equality within tolerance.
+(def f64-near ((a f64) (b f64) (eps f64)) -> bool
+  (let ((d (f64- a b)))
+    (and (f64= a a) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) eps)))))
+
+;; Assert a DwVal is DwValF64 near expected value.
+(def check-dw-f64 ((v s/DwVal) (want f64) (eps f64) (msg str)) -> bool
+  (match v
+    ((s/DwValF64 x) (check (f64-near x want eps) msg))
+    (_ (check nil (cat msg " (not f64)")))))
+
+;; Assert a DwVal is DwValI64 equal to expected value.
+(def check-dw-i64 ((v s/DwVal) (want i64) (msg str)) -> bool
+  (match v
+    ((s/DwValI64 x) (check (fx= x want) msg))
+    (_ (check nil (cat msg " (not i64)")))))
+
+;; Assert a DwVal is DwValStr equal to expected string.
+(def check-dw-str ((v s/DwVal) (want str) (msg str)) -> bool
+  (match v
+    ((s/DwValStr x) (check (equal x want) msg))
+    (_ (check nil (cat msg " (not str)")))))
+
+;; Build a 1-word validity bitmap from a bitmask.
+(def mk-bm1 ((mask i64)) -> i64-vec
+  (i64-vec-make 1 mask))
+
+;; ---------------------------------------------------------------------------
+;; 1. Sol M2 Profit NULL short-circuit & CASE-false counts in aql_exec_fused_join
+;; ---------------------------------------------------------------------------
+
+;; Verify 1-row NULL operand short-circuits FaSumF64Profit cleanly for each of the 4 operands,
+;; mixed multi-row NULLs only accumulate rows where all 4 operands are valid, AND
+;; FaSumCaseF64M1M / FaSumCaseI64Lit preserve exact CASE-false row counts in cv.
+(def test-sol-m2-profit-null () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                                                              (s/make-dwcoldef "k" (s/DwI64) nil))
+                                                                    (s/make-dwcoldef "ep" (s/DwF64) t))
+                                                         (s/make-dwcoldef "d" (s/DwF64) t))
+                                              (s/make-dwcoldef "c" (s/DwF64) t))
+                                   (s/make-dwcoldef "q" (s/DwI64) t))))
+         (aggs (pvec-push (pvec-empty) (fj/FaSumF64Profit 1 2 3 4)))
+         ;; 1-row chunk: each operand NULL in turn (Sol M2: bm=0 on col 1, 2, 3, or 4)
+         (k1 (i64-vec-make 1 0))
+         (v1 (f64-vec-make 1 10.0))
+         (q1 (i64-vec-make 1 4))
+         (bm0 (mk-bm1 0))
+         (bm1 (mk-bm1 1))
+         (c-null-ep (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k1 nil))
+                                                                                   (c/ChunkF64 v1 bm0))
+                                                                        (c/ChunkF64 v1 bm1))
+                                                             (c/ChunkF64 v1 bm1))
+                                                 (c/ChunkI64 q1 bm1))))
+         (c-null-d (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k1 nil))
+                                                                                  (c/ChunkF64 v1 bm1))
+                                                                       (c/ChunkF64 v1 bm0))
+                                                            (c/ChunkF64 v1 bm1))
+                                                (c/ChunkI64 q1 bm1))))
+         (c-null-c (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k1 nil))
+                                                                                  (c/ChunkF64 v1 bm1))
+                                                                       (c/ChunkF64 v1 bm1))
+                                                            (c/ChunkF64 v1 bm0))
+                                                (c/ChunkI64 q1 bm1))))
+         (c-null-q (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k1 nil))
+                                                                                  (c/ChunkF64 v1 bm1))
+                                                                       (c/ChunkF64 v1 bm1))
+                                                            (c/ChunkF64 v1 bm1))
+                                                (c/ChunkI64 q1 bm0))))
+         ;; 5-row mixed chunk: row 0 valid (ep=100, d=0.1, c=5, q=4 => 100*0.9 - 5*4 = 70),
+         ;; rows 1..4 each have one NULL operand (ep, d, c, q respectively).
+         (k5 (i64-vec-make 5 0))
+         (p5 (f64-vec-make 5 100.0))
+         (d5 (f64-vec-make 5 0.1))
+         (c5 (f64-vec-make 5 5.0))
+         (q5 (i64-vec-make 5 4))
+         (c-mix (c/make-dwchunk 5 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k5 nil))
+                                                                               (c/ChunkF64 p5 (mk-bm1 29)))
+                                                                    (c/ChunkF64 d5 (mk-bm1 27)))
+                                                         (c/ChunkF64 c5 (mk-bm1 23)))
+                                             (c/ChunkI64 q5 (mk-bm1 15)))))
+         ;; CASE-false count test: 4 rows with flag=[1, 0, 1, 0], ep=[100, 50, 200(NULL), 80], d=[0.1, 0.2, 0.1, 0.5].
+         ;; FaSumCaseF64M1M(flag==1): row0 valid (+90, cv+1), row1 CASE-false (+0, cv+1), row2 NULL ep (+0, cv+0), row3 CASE-false (+0, cv+1) => fv=90, cv=3!
+         ;; FaSumCaseI64Lit(flag==1, 10, 3): 10 + 3 + 10 + 3 = 26, cv=4!
+         (sc-case (mk-schema (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                                                         (s/make-dwcoldef "k" (s/DwI64) nil))
+                                                               (s/make-dwcoldef "fl" (s/DwI64) nil))
+                                                    (s/make-dwcoldef "ep" (s/DwF64) t))
+                                        (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k4 (i64-vec-make 4 0))
+         (fl4 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 1) 1 0) 2 1) 3 0))
+         (ep4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 100.0) 1 50.0) 2 200.0) 3 80.0))
+         (d4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.1) 1 0.2) 2 0.1) 3 0.5))
+         (c-case (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k4 nil))
+                                                                   (c/ChunkI64 fl4 nil))
+                                                        (c/ChunkF64 ep4 (mk-bm1 11)))
+                                              (c/ChunkF64 d4 nil))))
+         (p-eq1 (p/PredCmp (p/CmpEq) (p/ExprCol 1) (p/ExprLit (s/DwValI64 1))))
+         (e-m1m (p/ExprBin (p/BinMul) (p/ExprCol 2) (p/ExprBin (p/BinSub) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol 3))))
+         (e-case-m1m (p/ExprCase p-eq1 e-m1m (p/ExprLit (s/DwValF64 0.0))))
+         (e-case-lit (p/ExprCase p-eq1 (p/ExprLit (s/DwValI64 10)) (p/ExprLit (s/DwValI64 3))))
+         (aggs-case (fj/dw-fj-compile-aggs sc-case
+                      (pvec-push (pvec-push (pvec-empty)
+                                            (p/make-dwaggspec (p/AggSum) -1 e-case-m1m "cm1m"))
+                                 (p/make-dwaggspec (p/AggSum) -1 e-case-lit "clit")))))
+    (and
+      (match (fj/dw-fj-base-slice sc (pvec-push (pvec-empty) (cons c-null-ep nil)) aggs 0 0 1 0 1)
+        ((res/Ok st) (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 0) "m2 null ep count=0")
+                          (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 0.0 1e-9) "m2 null ep sum=0")))
+        ((res/Err _) (check nil "m2 null ep err")))
+      (match (fj/dw-fj-base-slice sc (pvec-push (pvec-empty) (cons c-null-d nil)) aggs 0 0 1 0 1)
+        ((res/Ok st) (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 0) "m2 null d count=0"))
+        ((res/Err _) (check nil "m2 null d err")))
+      (match (fj/dw-fj-base-slice sc (pvec-push (pvec-empty) (cons c-null-c nil)) aggs 0 0 1 0 1)
+        ((res/Ok st) (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 0) "m2 null c count=0"))
+        ((res/Err _) (check nil "m2 null c err")))
+      (match (fj/dw-fj-base-slice sc (pvec-push (pvec-empty) (cons c-null-q nil)) aggs 0 0 1 0 1)
+        ((res/Ok st) (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 0) "m2 null q count=0"))
+        ((res/Err _) (check nil "m2 null q err")))
+      (match (fj/dw-fj-base-slice sc (pvec-push (pvec-empty) (cons c-mix nil)) aggs 0 0 1 0 1)
+        ((res/Ok st)
+         (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 1) "m2 mix valid count=1")
+              (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 70.0 1e-9) "m2 mix profit=70")))
+        ((res/Err _) (check nil "m2 mix err")))
+      (check (not (null aggs-case)) "case-false compile-aggs non-nil")
+      (if (null aggs-case) nil
+        (match (fj/dw-fj-base-slice sc-case (pvec-push (pvec-empty) (cons c-case nil)) aggs-case -1 0 0 0 1)
+          ((res/Ok st)
+           (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 90.0 1e-9) "case-m1m fv=90")
+                (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 3) "case-m1m cv=3 (2 case-false + 1 valid true)")
+                (check (fx= (i64-vec-ref (fj/dwfjstate-iv st) 1) 26) "case-lit iv=26")
+                (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 1) 4) "case-lit cv=4")))
+          ((res/Err _) (check nil "case-false err")))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Band merges & dw-fast-direct-stripes-cs
+;; ---------------------------------------------------------------------------
+
+;; Verify dw-fast-band-merge-topn-cs (asc/desc) and dw-fast-direct-stripes-cs across multiple chunks.
+(def test-band-merges-and-dstripe () -> bool
+  (let* ((c1 (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 10) 2 5))
+         (s1 (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 1 100.0) 2 25.0))
+         (c2 (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 3) 3 7))
+         (s2 (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 1 30.0) 3 200.0))
+         (ps (pvec-push (pvec-push (pvec-empty) (cons c1 s1)) (cons c2 s2)))
+         (top-desc (ef/dw-fast-band-merge-topn-cs ps 0 4 2 t))
+         (top-asc (ef/dw-fast-band-merge-topn-cs ps 0 4 2 nil))
+         (sc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI32) nil))
+                                   (s/make-dwcoldef "v" (s/DwF64) nil))))
+         (g0 (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 1 1) 2 2))
+         (v0 (f64-vec-set (f64-vec-set (f64-vec-make 3 1.0) 1 2.0) 2 3.0))
+         (ch0 (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-empty) (c/ChunkI32 g0 nil)) (c/ChunkF64 v0 nil))))
+         (tbl0 (mk-table sc (pvec-push (pvec-push (pvec-empty) ch0) ch0)))
+         (r0 (ef/dw-fast-direct-stripes-cs tbl0 0 1 0 3))
+         (g1 (i32-vec-set (i32-vec-make 2 10) 1 11))
+         (v1 (f64-vec-set (f64-vec-make 2 4.0) 1 6.0))
+         (ch1 (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-empty) (c/ChunkI32 g1 nil)) (c/ChunkF64 v1 nil))))
+         (tbl1 (mk-table sc (pvec-push (pvec-push (pvec-empty) ch1) ch1)))
+         (r1 (ef/dw-fast-direct-stripes-cs tbl1 0 1 10 2)))
+    (and
+      (check (fx= (len top-desc) 2) "band-merge desc len=2")
+      (check (fx= (vec-ref (car top-desc) 0) 3) "band-merge desc #1 slot=3")
+      (check (f64-near (vec-ref (car top-desc) 2) 200.0 1e-9) "band-merge desc #1 sum=200")
+      (check (fx= (vec-ref (car (cdr top-desc)) 0) 1) "band-merge desc #2 slot=1")
+      (check (fx= (vec-ref (car (cdr top-desc)) 1) 13) "band-merge desc #2 cnt=13")
+      (check (fx= (len top-asc) 2) "band-merge asc len=2")
+      (check (fx= (vec-ref (car top-asc) 0) 2) "band-merge asc #1 slot=2")
+      (check (fx= (i64-vec-ref (car r0) 0) 2) "dstripe min0=0 cnt[0]=2")
+      (check (f64-near (f64-vec-ref (cdr r0) 2) 6.0 1e-9) "dstripe min0=0 sum[2]=6")
+      (check (fx= (i64-vec-ref (car r1) 1) 2) "dstripe min0=10 cnt[1]=2")
+      (check (f64-near (f64-vec-ref (cdr r1) 1) 12.0 1e-9) "dstripe min0=10 sum[1]=12"))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Guarded nullable & divergent-dict -1 map-miss sentinel + star null-key skip
+;; ---------------------------------------------------------------------------
+
+;; Assert one finalized DictGrpResult row [DwValStr, DwValI64, DwValF64] exactly.
+(def check-dict-row ((row (pvec s/DwVal)) (k str) (cnt i64) (sm f64) (label str)) -> bool
+  (and
+    (check-dw-str (pvec-ref row 0) k (cat label " key"))
+    (check-dw-i64 (pvec-ref row 1) cnt (cat label " cnt"))
+    (check-dw-f64 (pvec-ref row 2) sm 1e-9 (cat label " sum"))))
+
+;; Assert one finalized count-only DictGrpResult row [DwValStr, DwValI64] exactly.
+(def check-dict-cnt-row ((row (pvec s/DwVal)) (k str) (cnt i64) (label str)) -> bool
+  (and
+    (check-dw-str (pvec-ref row 0) k (cat label " key"))
+    (check-dw-i64 (pvec-ref row 1) cnt (cat label " cnt"))))
+
+;; Verify guarded nullable dict group-by (DwSelVec excludes NULL rows), divergent local
+;; dictionaries & merge-dict-lp (-1 map-miss sentinel on both gid=0 hit & miss),
+;; dict-like-grp-lp stay-id -> remap transition, and nullable star build keys (direct & HT).
+(def test-dict-sentinel-and-star-null-keys () -> bool
+  (let* ((d0 (pvec-push (pvec-push (pvec-empty) "alpha") "beta"))
+         ;; Chunk 0: rows 1 & 3 are NULL (bm=5=0b0101), guarded by sel0=[0, 2] so 999 & 888 MUST be excluded!
+         (codes0 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 1 0) 2 1) 3 1))
+         (vals0 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 10.0) 1 999.0) 2 20.0) 3 888.0))
+         (ch0 (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-empty) (c/ChunkStrDict codes0 d0 (mk-bm1 5)))
+                                           (c/ChunkF64 vals0 nil))))
+         ((sel0 (? c/DwSelVec)) (c/make-dwselvec (i32-vec-set (i32-vec-make 2 0) 1 2) 2))
+         ;; Chunk 1: divergent local dict ["beta", "gamma", "alpha"] tests -1 sentinel on miss ("gamma") AND hit (gid=0 "alpha", gid=1 "beta")!
+         (d1 (pvec-push (pvec-push (pvec-push (pvec-empty) "beta") "gamma") "alpha"))
+         (codes1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 1 1) 2 2) 3 1))
+         (vals1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 5.0) 1 7.5) 2 2.5) 3 2.5))
+         (ch1 (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-empty) (c/ChunkStrDict codes1 d1 nil))
+                                           (c/ChunkF64 vals1 nil))))
+         (ditems (pvec-push (pvec-push (pvec-empty) (cons ch0 sel0)) (cons ch1 nil)))
+         (dres (ef/dw-fast-dict-grp-slice ditems 0 2 0 1 2))
+         (drows (ef/dw-fast-dict-grp-finalize dres))
+         ;; Also test dw-fast-dict-grp-merge across 2 worker DictGrpResults (tests merge-dict-lp -1 sentinel on gid=0 & miss)
+         (w0 (ef/dw-fast-dict-grp-slice (pvec-push (pvec-empty) (cons ch0 sel0)) 0 1 0 1 2))
+         (w1 (ef/dw-fast-dict-grp-slice (pvec-push (pvec-empty) (cons ch1 nil)) 0 1 0 1 2))
+         (mrows (ef/dw-fast-dict-grp-finalize (ef/dw-fast-dict-grp-merge (list w0 w1) 2)))
+         ;; Also test dw-fast-dict-like-grp-slice across divergent dicts (stay-id -> seed-gmap-from-dict + remap-dict-lp)
+         (ch0-nn (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-empty) (c/ChunkStrDict codes0 d0 nil))
+                                              (c/ChunkF64 vals0 nil))))
+         (lwork (pvec-push (pvec-push (pvec-empty) (cons ch0-nn nil)) (cons ch1 nil)))
+         (lrows (ef/dw-fast-dict-cnt-finalize (ef/dw-fast-dict-like-grp-slice lwork 0 2 0 -1 nil 0)))
+         ;; Star HT with nullable build keys: direct path (span <= 131072) AND HT path (span > 131072 -> items-ht-lp!)
+         (rsc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) t))
+                                    (s/make-dwcoldef "g" (s/DwI32) nil))))
+         (dk (i64-vec-set (i64-vec-set (i64-vec-make 3 10) 1 99) 2 12))
+         (dg (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 1 1) 2 2))
+         (d-bch (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 dk (mk-bm1 5)))
+                                             (c/ChunkI32 dg nil))))
+         (ht-dir (ef/dw-fast-build-star-ht-items rsc (pvec-push (pvec-empty) (cons d-bch nil)) 0 1))
+         (hk (i64-vec-set (i64-vec-set (i64-vec-make 3 10) 1 99) 2 1000010))
+         (h-bch (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 hk (mk-bm1 5)))
+                                             (c/ChunkI32 dg nil))))
+         (ht-lp (ef/dw-fast-build-star-ht-items rsc (pvec-push (pvec-empty) (cons h-bch nil)) 0 1))
+         (pk (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 10) 1 99) 2 12) 3 1000010))
+         (pa (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 1.0) 1 50.0) 2 2.0) 3 4.0))
+         (pch (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 pk nil)) (c/ChunkF64 pa nil))))
+         (pitems (pvec-push (pvec-empty) (cons pch nil))))
+    (and
+      (check (fx= (len drows) 3) "dict guarded+divergent 3 groups")
+      (check-dict-row (car drows) "alpha" 2 12.5 "dict slice alpha")
+      (check-dict-row (car (cdr drows)) "beta" 2 25.0 "dict slice beta")
+      (check-dict-row (car (cdr (cdr drows))) "gamma" 2 10.0 "dict slice gamma")
+      (check (fx= (len mrows) 3) "dict merge 3 groups")
+      (check-dict-row (car mrows) "alpha" 2 12.5 "dict merge alpha")
+      (check-dict-row (car (cdr mrows)) "beta" 2 25.0 "dict merge beta")
+      (check-dict-row (car (cdr (cdr mrows))) "gamma" 2 10.0 "dict merge gamma")
+      (check (fx= (len lrows) 3) "dict like-grp divergent 3 groups")
+      (check-dict-cnt-row (car lrows) "alpha" 3 "dict like alpha")
+      (check-dict-cnt-row (car (cdr lrows)) "beta" 3 "dict like beta")
+      (check-dict-cnt-row (car (cdr (cdr lrows))) "gamma" 2 "dict like gamma")
+      (check (not (null ht-dir)) "star direct build non-nil")
+      (check (not (null ht-lp)) "star items-ht-lp build non-nil")
+      (if (null ht-dir) nil
+        (let ((pr (ef/dw-fast-star-join-slice ht-dir pitems 0 1 0 1)))
+          (and (check (fx= (i64-vec-ref (car pr) 0) 1) "star-dir key 10 matched")
+               (check (fx= (i64-vec-ref (car pr) 1) 0) "star-dir null key 99 skipped")
+               (check (fx= (i64-vec-ref (car pr) 2) 1) "star-dir key 12 matched")
+               (check (f64-near (f64-vec-ref (cdr pr) 0) 1.0 1e-9) "star-dir sum[0]=1.0")
+               (check (f64-near (f64-vec-ref (cdr pr) 2) 2.0 1e-9) "star-dir sum[2]=2.0"))))
+      (if (null ht-lp) nil
+        (let ((pr (ef/dw-fast-star-join-slice ht-lp pitems 0 1 0 1)))
+          (and (check (fx= (i64-vec-ref (car pr) 0) 1) "star-ht key 10 matched")
+               (check (fx= (i64-vec-ref (car pr) 1) 0) "star-ht null key 99 skipped")
+               (check (fx= (i64-vec-ref (car pr) 2) 1) "star-ht key 1000010 matched")
+               (check (f64-near (f64-vec-ref (cdr pr) 2) 4.0 1e-9) "star-ht sum=4.0")))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. classify-q1-aggs (ALL 11 Q1 outputs + d2q1-row-gen f64/i64 + rejection)
+;; ---------------------------------------------------------------------------
+
+;; Verify dw-fast-plan-d2-q1 / classify-q1-aggs asserts ALL 11 Q1 aggregate values
+;; with distinct disc vs tax sums/avgs (catches swapped kinds 8/9 & 7/10), exercises
+;; d2q1-row-gen (f64 qty + i64 date), and rejects unsupported aggregate shapes.
+(def test-classify-q1-aggs () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                                                                                     (s/make-dwcoldef "rf" (s/DwI32) nil))
+                                                                                           (s/make-dwcoldef "ls" (s/DwI32) nil))
+                                                                                (s/make-dwcoldef "dt" (s/DwI32) nil))
+                                                                     (s/make-dwcoldef "qty" (s/DwI32) nil))
+                                                          (s/make-dwcoldef "ep" (s/DwF64) nil))
+                                               (s/make-dwcoldef "disc" (s/DwF64) nil))
+                                    (s/make-dwcoldef "tax" (s/DwF64) nil))))
+         ;; 3 rows: rows 0,1 pass dt<=15 (same group 0,0); row 2 filtered out.
+         ;; disc=[0.10, 0.20] (sum=0.30, avg=0.15) != tax=[0.05, 0.15] (sum=0.20, avg=0.10)!
+         (rf (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 1 0) 2 1))
+         (ls (i32-vec-make 3 0))
+         (dt (i32-vec-set (i32-vec-set (i32-vec-make 3 10) 1 12) 2 20))
+         (qty (i32-vec-set (i32-vec-set (i32-vec-make 3 5) 1 7) 2 10))
+         (ep (f64-vec-set (f64-vec-set (f64-vec-make 3 100.0) 1 200.0) 2 500.0))
+         (disc (f64-vec-set (f64-vec-set (f64-vec-make 3 0.1) 1 0.2) 2 0.3))
+         (tax (f64-vec-set (f64-vec-set (f64-vec-make 3 0.05) 1 0.15) 2 0.25))
+         (ch (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                                                                                          (c/ChunkI32 rf nil))
+                                                                                                (c/ChunkI32 ls nil))
+                                                                                      (c/ChunkI32 dt nil))
+                                                                           (c/ChunkI32 qty nil))
+                                                                (c/ChunkF64 ep nil))
+                                                     (c/ChunkF64 disc nil))
+                                          (c/ChunkF64 tax nil))))
+         (tbl (mk-table sc (pvec-push (pvec-empty) ch)))
+         (gcs (pvec-push (pvec-push (pvec-empty) 0) 1))
+         (e-dp (p/ExprBin (p/BinMul) (p/ExprCol 4) (p/ExprBin (p/BinSub) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol 5))))
+         (e-chg (p/ExprBin (p/BinMul) e-dp (p/ExprBin (p/BinAdd) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol 6))))
+         ;; All 11 kinds: 0=cnt, 1=sum(q), 2=sum(ep), 3=sum(dp), 4=sum(chg),
+         ;; 5=avg(q), 6=avg(ep), 7=avg(d), 8=sum(d), 9=sum(t), 10=avg(t).
+         (aggs (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push
+                 (pvec-push (pvec-push (pvec-push (pvec-empty)
+                   (p/make-dwaggspec (p/AggCountStar) -1 nil "cnt"))
+                   (p/make-dwaggspec (p/AggSum) 3 nil "sq"))
+                   (p/make-dwaggspec (p/AggSum) 4 nil "sep"))
+                   (p/make-dwaggspec (p/AggSum) -1 e-dp "sdp"))
+                   (p/make-dwaggspec (p/AggSum) -1 e-chg "schg"))
+                   (p/make-dwaggspec (p/AggAvg) 3 nil "aq"))
+                   (p/make-dwaggspec (p/AggAvg) 4 nil "aep"))
+                   (p/make-dwaggspec (p/AggAvg) 5 nil "ad"))
+                   (p/make-dwaggspec (p/AggSum) 5 nil "sd"))
+                   (p/make-dwaggspec (p/AggSum) 6 nil "st"))
+                   (p/make-dwaggspec (p/AggAvg) 6 nil "at")))
+         (bad-aggs (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggMin) 4 nil "mn")))
+         (pred (p/PredCmp (p/CmpLe) (p/ExprCol 2) (p/ExprLit (s/DwValI32 15))))
+         (pl (ef/dw-fast-plan-d2-q1 tbl pred gcs aggs))
+         (pl-bad (ef/dw-fast-plan-d2-q1 tbl pred gcs bad-aggs))
+         ;; General d2q1-row-gen path: DwI64 date + DwF64 qty!
+         (sc-g (mk-schema (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                                                                                       (s/make-dwcoldef "rf" (s/DwI64) nil))
+                                                                                             (s/make-dwcoldef "ls" (s/DwI64) nil))
+                                                                                  (s/make-dwcoldef "dt" (s/DwI64) nil))
+                                                                       (s/make-dwcoldef "qty" (s/DwF64) nil))
+                                                            (s/make-dwcoldef "ep" (s/DwF64) nil))
+                                                 (s/make-dwcoldef "disc" (s/DwF64) nil))
+                                      (s/make-dwcoldef "tax" (s/DwF64) nil))))
+         (rf-g (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 1 0) 2 1))
+         (ls-g (i64-vec-make 3 0))
+         (dt-g (i64-vec-set (i64-vec-set (i64-vec-make 3 10) 1 12) 2 20))
+         (qty-g (f64-vec-set (f64-vec-set (f64-vec-make 3 5.5) 1 6.5) 2 10.0))
+         (ch-g (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                                                                                            (c/ChunkI64 rf-g nil))
+                                                                                                  (c/ChunkI64 ls-g nil))
+                                                                                        (c/ChunkI64 dt-g nil))
+                                                                             (c/ChunkF64 qty-g nil))
+                                                                  (c/ChunkF64 ep nil))
+                                                       (c/ChunkF64 disc nil))
+                                            (c/ChunkF64 tax nil))))
+         (tbl-g (mk-table sc-g (pvec-push (pvec-empty) ch-g)))
+         (pred-g (p/PredCmp (p/CmpLe) (p/ExprCol 2) (p/ExprLit (s/DwValI64 15))))
+         (pl-g (ef/dw-fast-plan-d2-q1 tbl-g pred-g gcs aggs)))
+    (and
+      (check (not (null pl)) "classify-q1-aggs accepts all 11 kinds")
+      (check (null pl-bad) "classify-q1-aggs rejects AggMin")
+      (check (not (null pl-g)) "classify-q1-aggs accepts d2q1-row-gen f64/i64")
+      (if (null pl) nil
+        (let* ((work (pvec-push (pvec-empty) (cons ch pred)))
+               (a1 (ef/dw-fast-d2-q1-slice pl work 0 1))
+               (am (ef/dw-fast-d2-q1-merge pl (list a1 a1)))
+               (rows (ef/dw-fast-d2-q1-finalize pl am))
+               (row (car rows)))
+          (and (check (fx= (len rows) 1) "d2-q1 filtered to 1 group")
+               (check-dw-i64 (pvec-ref row 2) 4 "d2-q1 kind0 cnt=4")
+               (check-dw-i64 (pvec-ref row 3) 24 "d2-q1 kind1 sum_qty=24")
+               (check-dw-f64 (pvec-ref row 4) 600.0 1e-9 "d2-q1 kind2 sum_ep=600")
+               (check-dw-f64 (pvec-ref row 5) 500.0 1e-9 "d2-q1 kind3 sum_dp=500")
+               (check-dw-f64 (pvec-ref row 6) 557.0 1e-9 "d2-q1 kind4 sum_chg=557")
+               (check-dw-f64 (pvec-ref row 7) 6.0 1e-9 "d2-q1 kind5 avg_qty=6")
+               (check-dw-f64 (pvec-ref row 8) 150.0 1e-9 "d2-q1 kind6 avg_ep=150")
+               (check-dw-f64 (pvec-ref row 9) 0.15 1e-9 "d2-q1 kind7 avg_disc=0.15")
+               (check-dw-f64 (pvec-ref row 10) 0.6 1e-9 "d2-q1 kind8 sum_disc=0.6")
+               (check-dw-f64 (pvec-ref row 11) 0.4 1e-9 "d2-q1 kind9 sum_tax=0.4")
+               (check-dw-f64 (pvec-ref row 12) 0.1 1e-9 "d2-q1 kind10 avg_tax=0.1"))))
+      (if (null pl-g) nil
+        (let* ((work-g (pvec-push (pvec-empty) (cons ch-g pred-g)))
+               (ag (ef/dw-fast-d2-q1-slice pl-g work-g 0 1))
+               (rows-g (ef/dw-fast-d2-q1-finalize pl-g ag))
+               (rg (car rows-g)))
+          (and (check (fx= (len rows-g) 1) "d2-q1-gen 1 group")
+               (check-dw-i64 (pvec-ref rg 2) 2 "d2-q1-gen cnt=2")
+               (check-dw-f64 (pvec-ref rg 3) 12.0 1e-9 "d2-q1-gen sum_qty=12.0")
+               (check-dw-f64 (pvec-ref rg 7) 6.0 1e-9 "d2-q1-gen avg_qty=6.0")
+               (check-dw-f64 (pvec-ref rg 10) 0.3 1e-9 "d2-q1-gen sum_disc=0.3")
+               (check-dw-f64 (pvec-ref rg 11) 0.2 1e-9 "d2-q1-gen sum_tax=0.2")))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. bits-work-lp (aql_exec_semi): unpredicated, CmpLt/CmpGt fast path, fallback
+;; ---------------------------------------------------------------------------
+
+;; Verify dw-semi-bits-slice + dw-semi-filter-slice across all 3 bits-work-lp branches.
+(def test-semi-bits-work () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                                        (s/make-dwcoldef "k" (s/DwI64) t))
+                                             (s/make-dwcoldef "a" (s/DwI32) nil))
+                                   (s/make-dwcoldef "b" (s/DwI32) nil))))
+         (ks (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 1) 1 2) 2 3) 3 4))
+         (va (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 10) 1 30) 2 5) 3 20))
+         (vb (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 20) 1 10) 2 15) 3 20))
+         (ch-nn (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 ks nil))
+                                                        (c/ChunkI32 va nil))
+                                             (c/ChunkI32 vb nil))))
+         (ch-nl (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 ks (mk-bm1 14)))
+                                                        (c/ChunkI32 va nil))
+                                             (c/ChunkI32 vb nil))))
+         (p-lt (p/PredCmp (p/CmpLt) (p/ExprCol 1) (p/ExprCol 2)))
+         (p-gt (p/PredCmp (p/CmpGt) (p/ExprCol 1) (p/ExprCol 2)))
+         (p-eq (p/PredCmp (p/CmpEq) (p/ExprCol 1) (p/ExprCol 2))))
+    (and
+      (match (sm/dw-semi-bits-slice sc (pvec-push (pvec-empty) (cons ch-nn p-lt)) 0 0 10 0 1)
+        ((res/Ok kb)
+         (match (sm/dw-semi-filter-slice sc (pvec-push (pvec-empty) (cons ch-nn nil)) kb 0 0 0 1)
+           ((res/Ok its)
+            (let ((sel (cdr (pvec-ref its 0))))
+              (check (and (not (null sel)) (fx= (c/dwselvec-len sel) 2)
+                          (fx= (i32-vec-ref (c/dwselvec-idx sel) 0) 0)
+                          (fx= (i32-vec-ref (c/dwselvec-idx sel) 1) 2))
+                     "semi CmpLt fast path exact rows [0,2]")))
+           ((res/Err _) (check nil "semi filter err"))))
+        ((res/Err _) (check nil "semi CmpLt err")))
+      (match (sm/dw-semi-bits-slice sc (pvec-push (pvec-empty) (cons ch-nn p-gt)) 0 0 10 0 1)
+        ((res/Ok kb)
+         (match (sm/dw-semi-filter-slice sc (pvec-push (pvec-empty) (cons ch-nn nil)) kb 0 0 0 1)
+           ((res/Ok its)
+            (let ((sel (cdr (pvec-ref its 0))))
+              (check (and (not (null sel)) (fx= (c/dwselvec-len sel) 1)
+                          (fx= (i32-vec-ref (c/dwselvec-idx sel) 0) 1))
+                     "semi CmpGt fast path exact row [1]")))
+           ((res/Err _) (check nil "semi gt filter err"))))
+        ((res/Err _) (check nil "semi CmpGt err")))
+      (match (sm/dw-semi-bits-slice sc (pvec-push (pvec-empty) (cons ch-nl p-lt)) 0 0 10 0 1)
+        ((res/Ok kb)
+         (match (sm/dw-semi-filter-slice sc (pvec-push (pvec-empty) (cons ch-nn nil)) kb 0 0 0 1)
+           ((res/Ok its)
+            (let ((sel (cdr (pvec-ref its 0))))
+              (check (and (not (null sel)) (fx= (c/dwselvec-len sel) 1)
+                          (fx= (i32-vec-ref (c/dwselvec-idx sel) 0) 2))
+                     "semi nullable key fallback exact row [2]")))
+           ((res/Err _) (check nil "semi nl filter err"))))
+        ((res/Err _) (check nil "semi nl err")))
+      (match (sm/dw-semi-bits-slice sc (pvec-push (pvec-empty) (cons ch-nn p-eq)) 0 0 10 0 1)
+        ((res/Ok kb)
+         (match (sm/dw-semi-filter-slice sc (pvec-push (pvec-empty) (cons ch-nn nil)) kb 0 0 0 1)
+           ((res/Ok its)
+            (let ((sel (cdr (pvec-ref its 0))))
+              (check (and (not (null sel)) (fx= (c/dwselvec-len sel) 1)
+                          (fx= (i32-vec-ref (c/dwselvec-idx sel) 0) 3))
+                     "semi CmpEq fallback exact row [3]")))
+           ((res/Err _) (check nil "semi eq filter err"))))
+        ((res/Err _) (check nil "semi eq err"))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Bloom exact parity vs query.sketch/bloom-contains? + 21 corrupt + BigInt edges
+;; ---------------------------------------------------------------------------
+
+;; Fill i64-vec with deterministic pseudo-random keys using seed.
+(def fill-bloom-keys ((v !i64-vec) (i i64) (n i64) (seed i64)) -> i64-vec
+  (if (fx>= i n) v
+    (fill-bloom-keys (i64-vec-set v i (fx- (fx* (fx+ i 1) (fx+ seed 131)) (fx* seed 17))) (fx+ i 1) n seed)))
+
+;; Interleave n build keys (even indices) with n distinct unseen probe keys (odd indices).
+(def fill-bloom-mixed ((ks i64-vec) (v !i64-vec) (i i64) (n i64) (seed i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let* ((hit-k (i64-vec-ref ks i))
+           (miss-k (fx+ 100000000000 (fx+ (fx* (fx+ i 1) 7919) (fx* seed 31)))))
+      (fill-bloom-mixed ks (i64-vec-set (i64-vec-set v (fx* i 2) hit-k) (fx+ (fx* i 2) 1) miss-k) (fx+ i 1) n seed))))
+
+;; Compare EVERY key's selection in `sel` against `sk/bloom-contains?` (catches always-hit & layout drift).
+(def cmp-bloom-vs-sketch-lp ((bf i64-vec) (pks i64-vec) (sel i32-vec) (i i64) (np i64) (j i64) (ns i64)
+                             (check-even-hit bool) (label str)) -> bool
+  (if (fx>= i np)
+    (check (fx= j ns) (cat label " trailing sel mismatch"))
+    (match (sk/bloom-contains? bf (i64-vec-ref pks i))
+      ((res/Err _) (check nil (cat label " sk/bloom-contains? err")))
+      ((res/Ok want)
+       (let ((in-sel (and (fx< j ns) (fx= (i32-vec-ref sel j) i))))
+         (and
+           (check (eq in-sel want) (cat label (cat " parity mismatch at i=" (str i))))
+           (check (or (not check-even-hit) (not (fx= (fxand i 1) 0)) in-sel) (cat label (cat " FN at i=" (str i))))
+           (cmp-bloom-vs-sketch-lp bf pks sel (fx+ i 1) np (if in-sel (fx+ j 1) j) ns check-even-hit label)))))))
+
+;; Run 60 Bloom filter configs verifying exact per-key parity against query.sketch/bloom-contains?
+;; on both member and non-member keys (zero FN AND non-zero rejections on fp=0.001).
+(def bloom-fuzz-loop ((cfg i64)) -> bool
+  (if (fx>= cfg 60) t
+    (let* ((n (fx+ 1 (fx* (fxmod cfg 15) 17)))
+           (fp (cond ((fx= (fxmod cfg 4) 0) 0.001) ((fx= (fxmod cfg 4) 1) 0.01) ((fx= (fxmod cfg 4) 2) 0.05) (t 0.1)))
+           (seed (fx+ 1 (fx* cfg 9973)))
+           (ks (fill-bloom-keys (i64-vec-make n 0) 0 n seed))
+           (pks (fill-bloom-mixed ks (i64-vec-make (fx* n 2) 0) 0 n seed)))
+      (match (ew/dw-bloom-build-i64 ks fp seed)
+        ((res/Err _) (check nil (cat "bloom fuzz build err cfg=" (str cfg))))
+        ((res/Ok bf)
+         (match (ew/dw-bloom-filter-sel-i64 bf pks)
+           ((res/Err _) (check nil (cat "bloom fuzz probe err cfg=" (str cfg))))
+           ((res/Ok sel)
+            (and
+              (cmp-bloom-vs-sketch-lp bf pks sel 0 (fx* n 2) 0 (i32-vec-len sel) t (cat "bloom cfg=" (str cfg)))
+              (check (or (not (fx= (fxmod cfg 4) 0)) (fx< n 18) (fx< (i32-vec-len sel) (fx* n 2)))
+                     (cat "bloom always-hit guard cfg=" (str cfg)))
+              (bloom-fuzz-loop (fx+ cfg 1))))))))))
+
+;; Verify a corrupt Bloom filter state fails closed with the exact expected error message.
+(def expect-bloom-err ((bf i64-vec) (ks i64-vec) (want-msg str) (label str)) -> bool
+  (match (ew/dw-bloom-filter-sel-i64 bf ks)
+    ((res/Err (s/DwErrInvalidArg msg)) (check (equal msg want-msg) (cat "bloom err msg " label)))
+    ((res/Err _) (check nil (cat "wrong bloom err variant: " label)))
+    ((res/Ok _) (check nil (cat "corrupt bloom accepted: " label)))))
+
+;; Construct a 6-word Bloom state with custom header/word fields for corruption testing.
+(def mk-bf6 ((tg i64) (w i64) (k i64) (sl i64) (sh i64) (w0 i64)) -> i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 6 tg) 1 w) 2 k) 3 sl) 4 sh) 5 w0))
+
+;; Verify 21 corrupt Bloom filters fail closed AND genuine >61-bit BigInt + i61 edge keys match query.sketch exactly.
+(def test-bloom-corrupt-and-edges () -> bool
+  (let* ((ks (i64-vec-make 4 42))
+         (mg 4344909)
+         (p62 4611686018427387904)
+         (i64-min (- 0 (+ p62 p62)))
+         (i64-max (+ p62 4611686018427387903))
+         (p60 1152921504606846976)
+         ;; 9 member keys spanning fixnum edges AND genuine >61-bit BigInt edges (-2^63, 2^63-1, -2^62, +2^60).
+         (big-ks (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                   (i64-vec-make 9 0) 1 -1) 2 1) 3 (s/DW-I61-MIN)) 4 (s/DW-I61-MAX))
+                   5 i64-min) 6 i64-max) 7 (- 0 p62)) 8 p60))
+         ;; 18 probe keys: even indices = member keys, odd indices = unseen BigInt/fixnum keys.
+         (big-probe (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                        (i64-vec-make 18 0)
+                        1 77777) 2 -1) 3 -77777) 4 1) 5 (+ p60 5)) 6 (s/DW-I61-MIN)) 7 (- 0 (+ p60 9)))
+                        8 (s/DW-I61-MAX)) 9 (+ i64-min 7)) 10 i64-min) 11 (- i64-max 7))
+                        12 i64-max) 13 (- p62 11)) 14 (- 0 p62)) 15 (+ p62 13)) 16 p60) 17 (+ p60 99)))
+         (win-ks (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                   (i64-vec-make 6 0) 1 -1) 2 1) 3 (s/DW-I61-MIN)) 4 (s/DW-I61-MAX)) 5 -987654321012345)))
+    (and
+      (bloom-fuzz-loop 0)
+      ;; 21 distinct corrupt filter states (19 header -> "bloom: invalid state", 2 word -> "bloom: invalid word")
+      (expect-bloom-err (i64-vec-make 0 0) ks "bloom: invalid state" "len=0")
+      (expect-bloom-err (i64-vec-make 1 mg) ks "bloom: invalid state" "len=1")
+      (expect-bloom-err (i64-vec-make 4 mg) ks "bloom: invalid state" "len=4")
+      (expect-bloom-err (i64-vec-make 5 mg) ks "bloom: invalid state" "len=5 no words")
+      (expect-bloom-err (mk-bf6 0 1 3 0 0 0) ks "bloom: invalid state" "bad magic 0")
+      (expect-bloom-err (mk-bf6 4344908 1 3 0 0 0) ks "bloom: invalid state" "bad magic -1")
+      (expect-bloom-err (mk-bf6 -1 1 3 0 0 0) ks "bloom: invalid state" "bad magic neg")
+      (expect-bloom-err (mk-bf6 mg 0 3 0 0 0) ks "bloom: invalid state" "w=0")
+      (expect-bloom-err (mk-bf6 mg -1 3 0 0 0) ks "bloom: invalid state" "w=-1")
+      (expect-bloom-err (mk-bf6 mg 524289 3 0 0 0) ks "bloom: invalid state" "w>524288")
+      (expect-bloom-err (mk-bf6 mg 2 3 0 0 0) ks "bloom: invalid state" "len != 5+w (short)")
+      (expect-bloom-err (i64-vec-set (i64-vec-set (i64-vec-make 7 mg) 1 1) 2 3) ks "bloom: invalid state" "len != 5+w (long)")
+      (expect-bloom-err (mk-bf6 mg 1 0 0 0 0) ks "bloom: invalid state" "k=0")
+      (expect-bloom-err (mk-bf6 mg 1 -1 0 0 0) ks "bloom: invalid state" "k=-1")
+      (expect-bloom-err (mk-bf6 mg 1 33 0 0 0) ks "bloom: invalid state" "k=33")
+      (expect-bloom-err (mk-bf6 mg 1 3 -1 0 0) ks "bloom: invalid state" "sl neg")
+      (expect-bloom-err (mk-bf6 mg 1 3 4294967296 0 0) ks "bloom: invalid state" "sl>=2^32")
+      (expect-bloom-err (mk-bf6 mg 1 3 0 -1 0) ks "bloom: invalid state" "sh neg")
+      (expect-bloom-err (mk-bf6 mg 1 3 0 4294967296 0) ks "bloom: invalid state" "sh>=2^32")
+      (expect-bloom-err (mk-bf6 mg 1 3 0 0 -1) ks "bloom: invalid word" "word neg")
+      (expect-bloom-err (mk-bf6 mg 1 3 0 0 4294967296) ks "bloom: invalid word" "word>=2^32")
+      ;; Genuine >61-bit BigInt + i61 edges verified 1-for-1 against query.sketch/bloom-contains?
+      (match (ew/dw-bloom-build-i64 big-ks 0.001 99)
+        ((res/Err _) (check nil "bloom edge build err"))
+        ((res/Ok bf)
+         (match (ew/dw-bloom-filter-sel-i64 bf big-probe)
+           ((res/Err _) (check nil "bloom edge probe err"))
+           ((res/Ok sel)
+            (and (cmp-bloom-vs-sketch-lp bf big-probe sel 0 18 0 (i32-vec-len sel) t "bloom bigint edges")
+                 (check (fx< (i32-vec-len sel) 18) "bloom bigint edges reject non-members"))))))
+      (match (ew/dw-win-partition-order win-ks win-ks nil)
+        ((res/Err _) (check nil "win partition extreme edges err"))
+        ((res/Ok lay) (check (fx= (ew/dwwinlayout-n-parts lay) 6) "win partition 6 distinct extreme keys")))
+      ;; Fast HLL (hardware i64-clz rank) sanity on extreme/BigInt keys across precisions 10 and 12.
+      (match (ew/dw-hll-fast-build-range big-ks 0 9 10 17)
+        ((res/Err _) (check nil "hll-fast p=10 build err"))
+        ((res/Ok rg)
+         (match (ew/dw-hll-fast-count rg)
+           ((res/Err _) (check nil "hll-fast p=10 count err"))
+           ((res/Ok est) (check (and (f64> est 5.0) (f64< est 15.0)) "hll-fast p=10 est in range")))))
+      (match (ew/dw-hll-fast-build-range big-ks 0 9 12 42)
+        ((res/Err _) (check nil "hll-fast p=12 build err"))
+        ((res/Ok rg)
+         (match (ew/dw-hll-fast-count rg)
+           ((res/Err _) (check nil "hll-fast p=12 count err"))
+           ((res/Ok est) (check (and (f64> est 5.0) (f64< est 15.0)) "hll-fast p=12 est in range"))))))))
+
+;; ---------------------------------------------------------------------------
+;; 6b. remap-strcol-lp (ChunkStrView map-get hit/miss + guarded nullable + merge)
+;; ---------------------------------------------------------------------------
+
+;; Verify ChunkStrView group-by via remap-strcol-lp across repeated gid=0 hits,
+;; new-key misses, guarded nullable DwSelVec, count-only, count+sum, and worker merge.
+(def test-strview-remap () -> bool
+  (let* ((sv0 (c/dw-col-make-str-view
+                (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) "alpha") "nullrow") "beta") "alpha")
+                (mk-bm1 13)))
+         (vs0 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 10.0) 1 999.0) 2 20.0) 3 5.0))
+         (ch0 (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-empty) sv0) (c/ChunkF64 vs0 nil))))
+         ((sel0 (? c/DwSelVec)) (c/make-dwselvec (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 1 2) 2 3) 3))
+         (sv1 (c/dw-col-make-str-view
+                (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) "beta") "gamma") "alpha") "gamma")
+                nil))
+         (vs1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 4.0) 1 7.5) 2 2.5) 3 2.5))
+         (ch1 (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-empty) sv1) (c/ChunkF64 vs1 nil))))
+         (its (pvec-push (pvec-push (pvec-empty) (cons ch0 sel0)) (cons ch1 nil)))
+         (rows-cs (ef/dw-fast-dict-grp-finalize (ef/dw-fast-dict-grp-slice its 0 2 0 1 2)))
+         (rows-cnt (ef/dw-fast-dict-cnt-finalize (ef/dw-fast-dict-grp-slice its 0 2 0 -1 2)))
+         (w0 (ef/dw-fast-dict-grp-slice (pvec-push (pvec-empty) (cons ch0 sel0)) 0 1 0 1 2))
+         (w1 (ef/dw-fast-dict-grp-slice (pvec-push (pvec-empty) (cons ch1 nil)) 0 1 0 1 2))
+         (rows-m (ef/dw-fast-dict-grp-finalize (ef/dw-fast-dict-grp-merge (list w0 w1) 2))))
+    (and
+      (check (fx= (len rows-cs) 3) "strview cs 3 groups")
+      (check-dict-row (car rows-cs) "alpha" 3 17.5 "strview cs alpha")
+      (check-dict-row (car (cdr rows-cs)) "beta" 2 24.0 "strview cs beta")
+      (check-dict-row (car (cdr (cdr rows-cs))) "gamma" 2 10.0 "strview cs gamma")
+      (check (fx= (len rows-cnt) 3) "strview cnt-only 3 groups")
+      (check-dict-cnt-row (car rows-cnt) "alpha" 3 "strview cnt alpha")
+      (check-dict-cnt-row (car (cdr rows-cnt)) "beta" 2 "strview cnt beta")
+      (check-dict-cnt-row (car (cdr (cdr rows-cnt))) "gamma" 2 "strview cnt gamma")
+      (check (fx= (len rows-m) 3) "strview merge 3 groups")
+      (check-dict-row (car rows-m) "alpha" 3 17.5 "strview merge alpha")
+      (check-dict-row (car (cdr rows-m)) "beta" 2 24.0 "strview merge beta")
+      (check-dict-row (car (cdr (cdr rows-m))) "gamma" 2 10.0 "strview merge gamma"))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Semi-join >64 grow with consecutive hits at row 65 + I61-MIN 60-bit alias guard
+;; ---------------------------------------------------------------------------
+
+;; Hit pattern for 200-row grow-boundary test (catches off-by-one skip at row 65 on ALL paths):
+;; - Dense semi-join: 64th hit at row 128, 65th hit IMMEDIATELY AFTER at row 129!
+;; - Selected semi-join (idx=[6..199]): 64th hit at row 133, 65th hit IMMEDIATELY AFTER at row 134!
+;; - Dense anti-join: 64th miss at row 126, 65th miss IMMEDIATELY AFTER at row 127!
+(def semi-row-hit-p ((r i64)) -> bool
+  (cond
+    ((fx>= r 160) nil)
+    ((fx= r 127) nil)
+    ((or (fx= r 128) (fx= r 134)) t)
+    (t (fx= (fxand r 1) 1))))
+
+;; Build exact expected physical row ID vector from semi-row-hit-p over [lo..200).
+(def mk-want-semi-rows ((lo i64) (want-hit bool) (r i64) (m i64) (out !i32-vec)) -> (pair i32-vec i64)
+  (cond
+    ((fx>= r 200) (cons out m))
+    ((eq (semi-row-hit-p r) want-hit)
+     (mk-want-semi-rows lo want-hit (fx+ r 1) (fx+ m 1) (i32-vec-set out m r)))
+    (t (mk-want-semi-rows lo want-hit (fx+ r 1) m out))))
+
+;; Fill 200-row i64 probe keys matching semi-row-hit-p with build keys [10..89],
+;; plus out-of-span & extreme i61 misses at rows 160..199.
+(def fill-semi-interleaved-i64 ((v !i64-vec) (i i64)) -> i64-vec
+  (cond
+    ((fx>= i 200) v)
+    ((semi-row-hit-p i)
+     (fill-semi-interleaved-i64 (i64-vec-set v i (fx+ 10 (fxmod i 80))) (fx+ i 1)))
+    ((fx< i 160)
+     (fill-semi-interleaved-i64 (i64-vec-set v i (fx+ 5000 i)) (fx+ i 1)))
+    ((fx= i 160) (fill-semi-interleaved-i64 (i64-vec-set v i (s/DW-I61-MIN)) (fx+ i 1)))
+    ((fx= i 161) (fill-semi-interleaved-i64 (i64-vec-set v i (s/DW-I61-MAX)) (fx+ i 1)))
+    ((fx= i 162) (fill-semi-interleaved-i64 (i64-vec-set v i -999999) (fx+ i 1)))
+    (t (fill-semi-interleaved-i64 (i64-vec-set v i (fx+ 1000 i)) (fx+ i 1)))))
+
+;; Fill 200-row i32 probe keys with identical semi-row-hit-p pattern.
+(def fill-semi-interleaved-i32 ((v !i32-vec) (i i64)) -> i32-vec
+  (cond
+    ((fx>= i 200) v)
+    ((semi-row-hit-p i)
+     (fill-semi-interleaved-i32 (i32-vec-set v i (fx+ 10 (fxmod i 80))) (fx+ i 1)))
+    ((fx< i 160)
+     (fill-semi-interleaved-i32 (i32-vec-set v i (fx+ 5000 i)) (fx+ i 1)))
+    ((fx= i 160) (fill-semi-interleaved-i32 (i32-vec-set v i -2147483648) (fx+ i 1)))
+    ((fx= i 161) (fill-semi-interleaved-i32 (i32-vec-set v i 2147483647) (fx+ i 1)))
+    (t (fill-semi-interleaved-i32 (i32-vec-set v i (fx- 0 i)) (fx+ i 1)))))
+
+;; Fill 200-row filter column: rows 0..5 are 0 (excluded by f/1==1 -> non-identity DwSelVec [6..199]), rows 6..199 are 1.
+(def fill-filter-200 ((v !i32-vec) (i i64)) -> i32-vec
+  (if (fx>= i 200) v
+    (fill-filter-200 (i32-vec-set v i (if (fx< i 6) 0 1)) (fx+ i 1))))
+
+;; Fill 80-row unique build keys [10..89] into i64-vec.
+(def fill-build-80 ((v !i64-vec) (i i64)) -> i64-vec
+  (if (fx>= i 80) v (fill-build-80 (i64-vec-set v i (fx+ 10 i)) (fx+ i 1))))
+
+;; Assert DwSelVec matches exact i32-vec of expected physical row IDs.
+(def check-sel-vec ((sel (? c/DwSelVec)) (want i32-vec) (i i64) (n i64) (msg str)) -> bool
+  (cond
+    ((null sel) (check nil (cat msg " nil sel")))
+    ((fx= i 0)
+     (and (check (fx= (c/dwselvec-len sel) n) (cat msg " len"))
+          (if (fx= n 0) t (check-sel-vec sel want 1 n msg))))
+    ((fx> i n) t)
+    (t
+     (let ((k (fx- i 1)))
+       (and (check (fx= (i32-vec-ref (c/dwselvec-idx sel) k) (i32-vec-ref want k)) (cat msg (cat " row@" (str k))))
+            (check-sel-vec sel want (fx+ i 1) n msg))))))
+
+;; Verify >64 grow transition with non-identity selection + interleaved misses asserting EVERY
+;; output physical row ID, AND bmin=I61-MIN with small positive & >61-bit BigInt keys (catches
+;; removing the 60-bit alias guard in bits-fill-i64-* and ix-fill-i64-*).
+(def test-semi-narrow-grow-and-edges () -> bool
+  (let* ((sc64 (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                                     (s/make-dwcoldef "f" (s/DwI32) nil))))
+         (sc32 (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI32) nil))
+                                     (s/make-dwcoldef "f" (s/DwI32) nil))))
+         (bk (fill-build-80 (i64-vec-make 80 0) 0))
+         (bf (i32-vec-make 80 1))
+         (bch (c/make-dwchunk 80 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 bk nil)) (c/ChunkI32 bf nil))))
+         (btbl (mk-table sc64 (pvec-push (pvec-empty) bch)))
+         (pk64 (fill-semi-interleaved-i64 (i64-vec-make 200 0) 0))
+         (pk32 (fill-semi-interleaved-i32 (i32-vec-make 200 0) 0))
+         (pf (fill-filter-200 (i32-vec-make 200 0) 0))
+         (pch64 (c/make-dwchunk 200 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 pk64 nil)) (c/ChunkI32 pf nil))))
+         (pch32 (c/make-dwchunk 200 (pvec-push (pvec-push (pvec-empty) (c/ChunkI32 pk32 nil)) (c/ChunkI32 pf nil))))
+         ;; Non-total predicate f/1 == 1 forces filter-first with non-identity DwSelVec [6..199] -> 77 hits at 7,9..159!
+         (p-nontot (p/PredCmp (p/CmpEq) (p/ExprBin (p/BinDivChecked) (p/ExprCol 1) (p/ExprLit (s/DwValI32 1))) (p/ExprLit (s/DwValI32 1))))
+         (ix (sm/dw-uniq-idx-build btbl 0))
+         ;; 60-bit alias & genuine >61-bit BigInt guard test: bmin = I61-MIN, build = [bmin, bmin+3, bmin+7].
+         (bmin (s/DW-I61-MIN))
+         (bmax (fx+ bmin 7))
+         (p62 4611686018427387904)
+         (i64-min (- 0 (+ p62 p62)))
+         (i64-max (+ p62 4611686018427387903))
+         (p60 1152921504606846976)
+         (abk (i64-vec-set (i64-vec-set (i64-vec-make 3 bmin) 1 (fx+ bmin 3)) 2 (fx+ bmin 7)))
+         (abch (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 abk nil)) (c/ChunkI32 (i32-vec-make 3 1) nil))))
+         ;; dw-uniq-idx-build bounds bmin >= -2^50; ix-bmin + 2^60 is a valid 61-bit fixnum aliasing mod 2^60 to 0!
+         (ix-bmin -1125899906842624)
+         (ix-bk (i64-vec-set (i64-vec-set (i64-vec-make 3 ix-bmin) 1 (fx+ ix-bmin 3)) 2 (fx+ ix-bmin 7)))
+         (ix-bch (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 ix-bk nil)) (c/ChunkI32 (i32-vec-make 3 1) nil))))
+         (aix (sm/dw-uniq-idx-build (mk-table sc64 (pvec-push (pvec-empty) ix-bch)) 0))
+         ;; Probe 12 keys for bmin=I61-MIN: hits ONLY at rows [1, 6, 10]; rows [0,2,3,4,7,8,9] alias mod 2^60 to {0,3,7}!
+         (apk (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                  (i64-vec-make 12 0)
+                  1 bmin) 2 3) 3 7) 4 i64-min) 5 i64-max) 6 (fx+ bmin 3))
+                  7 (- 0 p62)) 8 p60) 9 (+ p60 3)) 10 (fx+ bmin 7)) 11 (- 0 (+ p60 1))))
+         (apch (c/make-dwchunk 12 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 apk nil)) (c/ChunkI32 (i32-vec-make 12 1) nil))))
+         ;; Probe 12 keys for ix-bmin=-2^50 (genuine >61-bit BigInts + +2^60 aliases): hits ONLY at rows [1, 6, 10]!
+         (ix-pk (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                    (i64-vec-make 12 (+ ix-bmin p60))
+                    1 ix-bmin) 2 (+ ix-bmin (+ p60 3))) 3 (+ ix-bmin (+ p60 7))) 4 i64-min) 5 i64-max) 6 (fx+ ix-bmin 3))
+                    7 (- ix-bmin p60)) 8 (+ ix-bmin (+ p60 p60))) 9 (- ix-bmin p62)) 10 (fx+ ix-bmin 7)) 11 (fx- ix-bmin 1)))
+         (ix-pch (c/make-dwchunk 12 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 ix-pk nil)) (c/ChunkI32 (i32-vec-make 12 1) nil))))
+         ;; 61-bit fixnum alias probes for filter-first -s paths (differ from bmin / ix-bmin by 2^60, 2^60+3, 2^60+7!)
+         (apks (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                 (i64-vec-make 8 0) 1 bmin) 2 3) 3 7) 4 (s/DW-I61-MAX)) 5 (fx+ bmin 3)) 6 1) 7 (fx+ bmin 7)))
+         (apfs (i32-vec-set (i32-vec-make 8 1) 0 0))
+         (apch-s (c/make-dwchunk 8 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 apks nil)) (c/ChunkI32 apfs nil))))
+         (ix-pks (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                   (i64-vec-make 8 0) 1 ix-bmin) 2 (+ ix-bmin p60)) 3 (+ ix-bmin (+ p60 3))) 4 (+ ix-bmin (+ p60 7)))
+                   5 (fx+ ix-bmin 3)) 6 (fx- ix-bmin 1)) 7 (fx+ ix-bmin 7)))
+         (ix-pch-s (c/make-dwchunk 8 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 ix-pks nil)) (c/ChunkI32 apfs nil))))
+         ;; 2nd unique index on col 1 (key=1) feeds a non-nil DwSelVec into ix-fill-i64-s on genuine >61-bit BigInts!
+         (f1-ch (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 1 0) nil)) (c/ChunkI32 (i32-vec-make 1 1) nil))))
+         (f1-ix (sm/dw-uniq-idx-build (mk-table sc64 (pvec-push (pvec-empty) f1-ch)) 1))
+         (want-dense (mk-want-semi-rows 0 t 0 0 (i32-vec-make 200 0)))
+         (want-sel (mk-want-semi-rows 6 t 6 0 (i32-vec-make 200 0)))
+         (want-anti200 (mk-want-semi-rows 0 nil 0 0 (i32-vec-make 200 0)))
+         (want-hits (i32-vec-set (i32-vec-set (i32-vec-make 3 1) 1 6) 2 10))
+         (want-hits-s (i32-vec-set (i32-vec-set (i32-vec-make 3 1) 1 5) 2 7))
+         (want-anti (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+                      (i32-vec-make 9 0) 1 2) 2 3) 3 4) 4 5) 5 7) 6 8) 7 9) 8 11)))
+    (and
+      (check (and (fx= (cdr want-dense) 81) (fx= (i32-vec-ref (car want-dense) 63) 128)
+                  (fx= (i32-vec-ref (car want-dense) 64) 129)) "dense row 64->65 consecutive hits")
+      (check (and (fx= (cdr want-sel) 78) (fx= (i32-vec-ref (car want-sel) 63) 133)
+                  (fx= (i32-vec-ref (car want-sel) 64) 134)) "sel row 64->65 consecutive hits")
+      (check (and (fx= (cdr want-anti200) 119) (fx= (i32-vec-ref (car want-anti200) 63) 126)
+                  (fx= (i32-vec-ref (car want-anti200) 64) 127)) "anti row 64->65 consecutive misses")
+      (match (sm/dw-semi-bits-slice sc64 (pvec-push (pvec-empty) (cons bch nil)) 0 10 89 0 1)
+        ((res/Ok kb)
+         (and
+           (match (sm/dw-semi-filter-slice sc64 (pvec-push (pvec-empty) (cons pch64 nil)) kb 0 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) (car want-dense) 0 (cdr want-dense) "bits-fill-i64-d exact"))
+             ((res/Err _) (check nil "bits-fill-i64-d err")))
+           (match (sm/dw-semi-filter-slice sc64 (pvec-push (pvec-empty) (cons pch64 p-nontot)) kb 0 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) (car want-sel) 0 (cdr want-sel) "bits-fill-i64-s exact"))
+             ((res/Err _) (check nil "bits-fill-i64-s err")))
+           (match (sm/dw-semi-filter-slice sc64 (pvec-push (pvec-empty) (cons pch64 nil)) kb 1 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) (car want-anti200) 0 (cdr want-anti200) "bits-fill-i64-d anti exact"))
+             ((res/Err _) (check nil "bits-fill-i64-d anti err")))
+           (match (sm/dw-semi-filter-slice sc32 (pvec-push (pvec-empty) (cons pch32 nil)) kb 0 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) (car want-dense) 0 (cdr want-dense) "bits-fill-i32-d exact"))
+             ((res/Err _) (check nil "bits-fill-i32-d err")))
+           (match (sm/dw-semi-filter-slice sc32 (pvec-push (pvec-empty) (cons pch32 p-nontot)) kb 0 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) (car want-sel) 0 (cdr want-sel) "bits-fill-i32-s exact"))
+             ((res/Err _) (check nil "bits-fill-i32-s err")))))
+        ((res/Err _) (check nil "semi grow bits build err")))
+      (check (not (null ix)) "uniq-idx build non-nil")
+      (if (null ix) nil
+        (let ((ixs (pvec-push (pvec-empty) ix)) (lks (pvec-push (pvec-empty) 0)))
+          (and
+            (match (sm/dw-mp-ix-filter-item sc64 ixs lks pch64 nil)
+              ((res/Ok sel) (check-sel-vec sel (car want-dense) 0 (cdr want-dense) "ix-fill-i64-d exact"))
+              ((res/Err _) (check nil "ix-fill-i64-d err")))
+            (match (sm/dw-mp-ix-filter-item sc64 ixs lks pch64 p-nontot)
+              ((res/Ok sel) (check-sel-vec sel (car want-sel) 0 (cdr want-sel) "ix-fill-i64-s exact"))
+              ((res/Err _) (check nil "ix-fill-i64-s err")))
+            (match (sm/dw-mp-ix-filter-item sc32 ixs lks pch32 nil)
+              ((res/Ok sel) (check-sel-vec sel (car want-dense) 0 (cdr want-dense) "ix-fill-i32-d exact"))
+              ((res/Err _) (check nil "ix-fill-i32-d err")))
+            (match (sm/dw-mp-ix-filter-item sc32 ixs lks pch32 p-nontot)
+              ((res/Ok sel) (check-sel-vec sel (car want-sel) 0 (cdr want-sel) "ix-fill-i32-s exact"))
+              ((res/Err _) (check nil "ix-fill-i32-s err"))))))
+      ;; 60-bit alias & >61-bit BigInt guard checks on bits-fill-i64-{d,s} and ix-fill-i64-{d,s}
+      (match (sm/dw-semi-bits-slice sc64 (pvec-push (pvec-empty) (cons abch nil)) 0 bmin bmax 0 1)
+        ((res/Ok akb)
+         (and
+           (match (sm/dw-semi-filter-slice sc64 (pvec-push (pvec-empty) (cons apch nil)) akb 0 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) want-hits 0 3 "alias bits-i64-d"))
+             ((res/Err _) (check nil "alias bits-i64-d err")))
+           (match (sm/dw-semi-filter-slice sc64 (pvec-push (pvec-empty) (cons apch-s p-nontot)) akb 0 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) want-hits-s 0 3 "alias bits-i64-s"))
+             ((res/Err _) (check nil "alias bits-i64-s err")))
+           (match (sm/dw-semi-filter-slice sc64 (pvec-push (pvec-empty) (cons apch nil)) akb 1 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) want-anti 0 9 "alias bits-i64-d anti"))
+             ((res/Err _) (check nil "alias bits-i64-d anti err")))))
+        ((res/Err _) (check nil "alias bits build err")))
+      (check (and (not (null aix)) (not (null f1-ix))) "alias uniq-idx build non-nil")
+      (if (or (null aix) (null f1-ix)) nil
+        (let ((aixs (pvec-push (pvec-empty) aix)) (lks (pvec-push (pvec-empty) 0))
+              (aixs2 (pvec-push (pvec-push (pvec-empty) f1-ix) aix))
+              (lks2 (pvec-push (pvec-push (pvec-empty) 1) 0)))
+          (and
+            (match (sm/dw-mp-ix-filter-item sc64 aixs lks ix-pch nil)
+              ((res/Ok sel) (check-sel-vec sel want-hits 0 3 "alias ix-i64-d"))
+              ((res/Err _) (check nil "alias ix-i64-d err")))
+            (match (sm/dw-mp-ix-filter-item sc64 aixs2 lks2 ix-pch nil)
+              ((res/Ok sel) (check-sel-vec sel want-hits 0 3 "alias ix-i64-s bigint"))
+              ((res/Err _) (check nil "alias ix-i64-s bigint err")))
+            (match (sm/dw-mp-ix-filter-item sc64 aixs lks ix-pch-s p-nontot)
+              ((res/Ok sel) (check-sel-vec sel want-hits-s 0 3 "alias ix-i64-s"))
+              ((res/Err _) (check nil "alias ix-i64-s err")))))))))
+
+;; Fill 200-row filter column: rows 0..lo-1 are 0, rows lo..199 are 1 (non-identity DwSelVec [lo..199]).
+(def fill-filter-from ((v !i32-vec) (i i64) (lo i64)) -> i32-vec
+  (if (fx>= i 200) v
+    (fill-filter-from (i32-vec-set v i (if (fx< i lo) 0 1)) (fx+ i 1) lo)))
+
+;; Verify ALL 4 anti-join >64 grow paths (dense + selected on BOTH i64 and i32) with consecutive
+;; outputs across the 64->65 promotion boundary:
+;; - Dense anti-join (i64 & i32): 64th output = row 126, 65th output = row 127!
+;; - Selected anti-join from row 31 (i64 & i32): 64th output = row 160, 65th output = row 161!
+(def test-semi-anti-grow-paths () -> bool
+  (let* ((sc64 (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                                     (s/make-dwcoldef "f" (s/DwI32) nil))))
+         (sc32 (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI32) nil))
+                                     (s/make-dwcoldef "f" (s/DwI32) nil))))
+         (bk (fill-build-80 (i64-vec-make 80 0) 0))
+         (bch (c/make-dwchunk 80 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 bk nil)) (c/ChunkI32 (i32-vec-make 80 1) nil))))
+         (pk64 (fill-semi-interleaved-i64 (i64-vec-make 200 0) 0))
+         (pk32 (fill-semi-interleaved-i32 (i32-vec-make 200 0) 0))
+         (pf31 (fill-filter-from (i32-vec-make 200 0) 0 31))
+         (pch64 (c/make-dwchunk 200 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 pk64 nil)) (c/ChunkI32 pf31 nil))))
+         (pch32 (c/make-dwchunk 200 (pvec-push (pvec-push (pvec-empty) (c/ChunkI32 pk32 nil)) (c/ChunkI32 pf31 nil))))
+         (p-nontot (p/PredCmp (p/CmpEq) (p/ExprBin (p/BinDivChecked) (p/ExprCol 1) (p/ExprLit (s/DwValI32 1))) (p/ExprLit (s/DwValI32 1))))
+         (want-anti-d (mk-want-semi-rows 0 nil 0 0 (i32-vec-make 200 0)))
+         (want-anti-s (mk-want-semi-rows 31 nil 31 0 (i32-vec-make 200 0))))
+    (and
+      (check (and (fx= (cdr want-anti-d) 119) (fx= (i32-vec-ref (car want-anti-d) 63) 126)
+                  (fx= (i32-vec-ref (car want-anti-d) 64) 127)) "anti dense 64->65 consecutive rows 126->127")
+      (check (and (fx= (cdr want-anti-s) 103) (fx= (i32-vec-ref (car want-anti-s) 63) 160)
+                  (fx= (i32-vec-ref (car want-anti-s) 64) 161)) "anti sel31 64->65 consecutive rows 160->161")
+      (match (sm/dw-semi-bits-slice sc64 (pvec-push (pvec-empty) (cons bch nil)) 0 10 89 0 1)
+        ((res/Ok kb)
+         (and
+           (match (sm/dw-semi-filter-slice sc64 (pvec-push (pvec-empty) (cons pch64 nil)) kb 1 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) (car want-anti-d) 0 (cdr want-anti-d) "anti bits-fill-i64-d exact"))
+             ((res/Err _) (check nil "anti bits-fill-i64-d err")))
+           (match (sm/dw-semi-filter-slice sc64 (pvec-push (pvec-empty) (cons pch64 p-nontot)) kb 1 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) (car want-anti-s) 0 (cdr want-anti-s) "anti bits-fill-i64-s exact"))
+             ((res/Err _) (check nil "anti bits-fill-i64-s err")))
+           (match (sm/dw-semi-filter-slice sc32 (pvec-push (pvec-empty) (cons pch32 nil)) kb 1 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) (car want-anti-d) 0 (cdr want-anti-d) "anti bits-fill-i32-d exact"))
+             ((res/Err _) (check nil "anti bits-fill-i32-d err")))
+           (match (sm/dw-semi-filter-slice sc32 (pvec-push (pvec-empty) (cons pch32 p-nontot)) kb 1 0 0 1)
+             ((res/Ok its) (check-sel-vec (cdr (pvec-ref its 0)) (car want-anti-s) 0 (cdr want-anti-s) "anti bits-fill-i32-s exact"))
+             ((res/Err _) (check nil "anti bits-fill-i32-s err")))))
+        ((res/Err _) (check nil "anti grow bits build err"))))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Direct1 chunk kernels, stripe cursor, star chunk hand-over & Q6 matcher
+;; ---------------------------------------------------------------------------
+
+;; 3-column chunk (g i64, a f64, b f64) over rows g = [g0, g0+1, ...], a = 10, b = 0.5 with an optional bitmap on a.
+(def d1-chunk ((n i64) (g0 i64) (abm (? i64-vec))) -> c/DwChunk
+  (c/make-dwchunk n (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (d1-keys (i64-vec-make n 0) 0 n g0) nil))
+                                          (c/ChunkF64 (f64-vec-make n 10.0) abm))
+                               (c/ChunkF64 (f64-vec-make n 0.5) nil))))
+
+;; Fill v[i..n) with g0 + i.
+(def d1-keys ((v !i64-vec) (i i64) (n i64) (g0 i64)) -> i64-vec
+  (if (fx>= i n) v (d1-keys (i64-vec-set v i (fx+ g0 i)) (fx+ i 1) n g0)))
+
+;; Assert slot sl of a single-sum Direct1 state: count, sum (5.0 per counted row) and used flag.
+(def check-d1-slot ((st fj/DwFjState) (sl i64) (cnt i64) (used i64) (msg str)) -> bool
+  (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) sl) cnt) (cat msg " cnt"))
+       (check (f64= (f64-vec-ref (fj/dwfjstate-fv st) sl) (f64* 5.0 (f64 cnt))) (cat msg " sum"))
+       (check (fx= (u8-vec-ref (fj/dwfjstate-used st) sl) used) (cat msg " used"))))
+
+;; Work item with a typed optional predicate.
+(def d1-item ((ch c/DwChunk) (pr (? p/DwPred))) -> (pair c/DwChunk (? p/DwPred)) (cons ch pr))
+
+;; A NULL operand sends one chunk through the generic loop: its slot is used with count 0 and later chunks still add up.
+;; One-row, empty, fully filtered and selected chunks share the slice with it, in any order.
+(def test-direct1-chunk-mix () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI64) nil))
+                                              (s/make-dwcoldef "a" (s/DwF64) t))
+                                   (s/make-dwcoldef "b" (s/DwF64) nil))))
+         (e (p/ExprBin (p/BinMul) (p/ExprCol 1) (p/ExprBin (p/BinSub) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol 2))))
+         (aggs (fj/dw-fj-compile-aggs sc (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggSum) -1 e "x"))))
+         (ge (p/PredCmp (p/CmpGe) (p/ExprCol 0) (p/ExprLit (s/DwValI64 2)))) (none (p/PredCmp (p/CmpGe) (p/ExprCol 0) (p/ExprLit (s/DwValI64 99))))
+         (one (pvec-push (pvec-push (pvec-empty) (d1-item (d1-chunk 1 6 nil) nil)) (d1-item (d1-chunk 0 0 nil) nil)))
+         (w1 (pvec-push (pvec-push (pvec-push one (d1-item (d1-chunk 4 0 nil) ge)) (d1-item (d1-chunk 1 4 (mk-bm1 0)) nil)) (d1-item (d1-chunk 3 0 nil) none)))
+         (w2 (pvec-push (pvec-push w1 (d1-item (d1-chunk 1 6 nil) nil)) (d1-item (d1-chunk 5 0 nil) nil))))
+    (if (null aggs) (check nil "direct1 aggs")
+      (and
+        (match (fj/dw-fj-base-slice sc one aggs 0 0 7 0 2)
+          ((res/Ok st) (and (check-d1-slot st 6 1 1 "d1 one-row") (check-d1-slot st 0 0 0 "d1 one-row idle")))
+          ((res/Err _) (check nil "d1 one-row err")))
+        (match (fj/dw-fj-base-slice sc w2 aggs 0 0 7 0 7)
+          ((res/Ok st)
+           (and (check-d1-slot st 0 1 1 "d1 mix 0") (check-d1-slot st 2 2 1 "d1 mix 2") (check-d1-slot st 4 1 1 "d1 mix 4")
+                (check-d1-slot st 5 0 0 "d1 mix 5") (check-d1-slot st 6 2 1 "d1 mix 6")))
+          ((res/Err _) (check nil "d1 mix err")))
+        (match (fj/dw-fj-base-slice sc w1 aggs 0 0 7 0 5)
+          ((res/Ok st) (check-d1-slot st 4 0 1 "d1 NULL operand keeps its slot used"))
+          ((res/Err _) (check nil "d1 null err")))
+        (match (fj/dw-fj-base-slice sc w1 aggs 0 0 7 5 5)
+          ((res/Ok st) (check-d1-slot st 6 0 0 "d1 empty slice"))
+          ((res/Err _) (check nil "d1 empty err")))))))
+
+;; Direct-stripe scans cross stripes and empty chunks, and stop at the first chunk that is not i32 keys with f64 values.
+(def test-stripe-cursor () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI32) nil)) (s/make-dwcoldef "v" (s/DwF64) nil))))
+         (ch (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-empty) (c/ChunkI32 (i32-vec-make 3 1) nil)) (c/ChunkF64 (f64-vec-make 3 2.0) nil))))
+         (ce (c/make-dwchunk 0 (pvec-push (pvec-push (pvec-empty) (c/ChunkI32 (i32-vec-make 0 0) nil)) (c/ChunkF64 (f64-vec-make 0 0.0) nil))))
+         (bad (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 3 1) nil)) (c/ChunkF64 (f64-vec-make 3 2.0) nil))))
+         (st1 (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-push (pvec-empty) ch) ce) 0))
+         (st2 (c/make-dwstripe 3 (pvec-push (pvec-push (pvec-empty) bad) ch) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (sts (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) st1) st1) st2) st1))
+         (r0 (ef/dw-fast-direct-stripes-cs (c/dw-table-from-stripes sc sts) 0 1 0 2))
+         (r1 (ef/dw-fast-direct-stripes-cs (c/dw-table-from-stripes sc sts) 0 1 1 1))
+         (rn (ef/dw-fast-direct-stripes-cs (c/dw-table-from-stripes sc (pvec-empty)) 0 1 0 2)))
+    (and (check (fx= (i64-vec-ref (car r0) 1) 6) "stripe cursor min0=0 cnt")
+         (check (f64= (f64-vec-ref (cdr r0) 1) 12.0) "stripe cursor min0=0 sum")
+         (check (fx= (i64-vec-ref (car r1) 0) 6) "stripe cursor min0=1 cnt")
+         (check (f64= (f64-vec-ref (cdr r1) 0) 12.0) "stripe cursor min0=1 sum")
+         (check (fx= (i64-vec-ref (car rn) 1) 0) "stripe cursor no stripes"))))
+
+;; Probe item with a typed optional selection.
+(def star-item ((ch c/DwChunk) (sel (? c/DwSelVec))) -> (pair c/DwChunk (? c/DwSelVec)) (cons ch sel))
+
+;; Star probes hand over between dense and selected chunks in both directions, with direct and hashed build tables.
+(def test-star-chunk-modes () -> bool
+  (let* ((rsc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil)) (s/make-dwcoldef "g" (s/DwI32) nil))))
+         (mk (lambda ((far i64)) -> c/DwChunk
+               (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-set (i64-vec-make 2 3) 1 far) nil))
+                                            (c/ChunkI32 (i32-vec-set (i32-vec-make 2 7) 1 8) nil)))))
+         (h1 (ef/dw-fast-build-star-ht-items rsc (pvec-push (pvec-empty) (cons (mk 4) nil)) 0 1))
+         (h2 (ef/dw-fast-build-star-ht-items rsc (pvec-push (pvec-empty) (cons (mk 900000) nil)) 0 1))
+         (pch (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-set (i64-vec-make 3 3) 1 5) nil))
+                                           (c/ChunkF64 (f64-vec-make 3 1.5) nil))))
+         (odd (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-empty) (c/ChunkI32 (i32-vec-make 1 3) nil)) (c/ChunkF64 (f64-vec-make 1 1.5) nil))))
+         ((sel (? c/DwSelVec)) (c/make-dwselvec (i32-vec-set (i32-vec-make 2 0) 1 1) 2))
+         (ds (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (star-item pch sel)) (star-item odd nil)) (star-item pch nil)) (star-item pch sel)))
+         (sd (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (star-item pch sel)) (star-item pch sel)) (star-item odd nil)) (star-item pch sel))))
+    (if (or (null h1) (null h2)) (check nil "star modes build")
+      (and (check (fx= (i64-vec-ref (car (ef/dw-fast-star-join-slice h1 ds 0 4 0 1)) 0) 4) "star direct sel->dense->sel")
+           (check (fx= (i64-vec-ref (car (ef/dw-fast-star-join-slice h2 ds 0 4 0 1)) 0) 4) "star hashed sel->dense->sel")
+           (check (fx= (i64-vec-ref (car (ef/dw-fast-star-join-slice h1 ds 2 4 0 1)) 0) 3) "star direct dense->sel")
+           (check (fx= (i64-vec-ref (car (ef/dw-fast-star-join-slice h2 ds 2 4 0 1)) 0) 3) "star hashed dense->sel")
+           (check (f64= (f64-vec-ref (cdr (ef/dw-fast-star-join-slice h1 sd 0 4 0 1)) 0) 4.5) "star direct sel chunks")
+           (check (f64= (f64-vec-ref (cdr (ef/dw-fast-star-join-slice h2 sd 0 4 0 1)) 0) 4.5) "star hashed sel chunks")))))
+
+;; Q6 conjuncts match in any order and nesting. A NaN bound, a second range column pair or a missing bound declines.
+(def test-q6-matcher () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "d" (s/DwI32) nil))
+                                                                    (s/make-dwcoldef "p" (s/DwF64) nil))
+                                                         (s/make-dwcoldef "x" (s/DwF64) nil))
+                                              (s/make-dwcoldef "q" (s/DwI32) nil))
+                                   (s/make-dwcoldef "r" (s/DwI32) nil))))
+         (ch (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI32 (i32-vec-set (i32-vec-make 4 5) 2 9) nil))
+                                                                           (c/ChunkF64 (f64-vec-make 4 100.0) nil))
+                                                                (c/ChunkF64 (f64-vec-set (f64-vec-make 4 0.06) 1 0.5) nil))
+                                                     (c/ChunkI32 (i32-vec-set (i32-vec-make 4 10) 3 24) nil))
+                                          (c/ChunkI32 (i32-vec-make 4 1) nil))))
+         (sts (c/dwtable-stripes (mk-table sc (pvec-push (pvec-empty) ch))))
+         (cmp (lambda ((op p/DwCmpOp) (col i64) (v s/DwVal)) -> p/DwPred (p/PredCmp op (p/ExprCol col) (p/ExprLit v))))
+         (dlo (cmp (p/CmpGe) 0 (s/DwValI32 4))) (dhi (cmp (p/CmpLt) 0 (s/DwValI64 9))) (q (cmp (p/CmpLt) 3 (s/DwValI32 24)))
+         (xlo (cmp (p/CmpGe) 2 (s/DwValF64 0.05))) (xhi (cmp (p/CmpLe) 2 (s/DwValF64 0.07))) (nan (cmp (p/CmpLe) 2 (s/DwValF64 (f64/ 0.0 0.0))))
+         (a1 (p/PredAnd (p/PredAnd dlo dhi) (p/PredAnd (p/PredAnd xlo xhi) q))) (a2 (p/PredAnd xhi (p/PredAnd dlo (p/PredAnd q (p/PredAnd dhi xlo)))))
+         (m1 (ef/dw-fast-match-q6-mul2 sc sts a1 1 2)) (m2 (ef/dw-fast-match-q6-mul2 sc sts a2 1 2))
+         (work (pvec-push (pvec-empty) (cons ch a1))))
+    (and (check (null (ef/dw-fast-match-q6-mul2 sc sts (p/PredAnd (p/PredAnd dlo dhi) (p/PredAnd xlo q)) 1 2)) "q6 missing upper bound declines")
+         (check (null (ef/dw-fast-match-q6-mul2 sc sts (p/PredAnd a1 nan) 1 2)) "q6 NaN bound declines")
+         (check (null (ef/dw-fast-match-q6-mul2 sc sts (p/PredAnd nan a1) 1 2)) "q6 leading NaN bound declines")
+         (check (null (ef/dw-fast-match-q6-mul2 sc sts (p/PredAnd a1 (cmp (p/CmpLt) 4 (s/DwValI32 9))) 1 2)) "q6 second quantity column declines")
+         (check (null (ef/dw-fast-match-q6-mul2 sc sts (p/PredAnd a1 (cmp (p/CmpGe) 3 (s/DwValI32 1))) 1 2)) "q6 lower bound on qty declines")
+         (if (or (null m1) (null m2)) (check nil "q6 conjunct order")
+           (let ((r1 (ef/dw-fast-q6-mul2-slice work 0 1 m1)) (r2 (ef/dw-fast-q6-mul2-slice work 0 1 m2)))
+             (and (check (car r1) "q6 slice ok") (check (fx= (cdr (cdr r1)) 1) "q6 cnt")
+                  (check (f64-near (car (cdr r1)) 6.0 1e-9) "q6 sum") (check (f64= (car (cdr r1)) (car (cdr r2))) "q6 order-independent")))))))
+
+;; Run all Wave 2Q regression tests.
+(def run-all () -> bool
+  (and
+    (test-sol-m2-profit-null)
+    (test-band-merges-and-dstripe)
+    (test-dict-sentinel-and-star-null-keys)
+    (test-strview-remap)
+    (test-classify-q1-aggs)
+    (test-semi-bits-work)
+    (test-semi-narrow-grow-and-edges)
+    (test-semi-anti-grow-paths)
+    (test-bloom-corrupt-and-edges)
+    (test-direct1-chunk-mix)
+    (test-stripe-cursor)
+    (test-star-chunk-modes)
+    (test-q6-matcher)))
+
+;; Entry point returning pass marker.
+(def main () -> str
+  (if (run-all)
+    "DW_W2Q_OPTNOTES_OK ALL_TESTS_PASSED"
+    "DW_W2Q_OPTNOTES_FAILED"))

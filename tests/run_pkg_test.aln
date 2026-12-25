@@ -4289,15 +4289,15 @@
       (ra run-parquet-oracle)))))
 
 ;; Section rows, part 6 of 10, in `all` execution order (see section-table).
+;; Section dw: the AlienDW M1a-W12 suite (its file and lock tests need the default capabilities), the round-54,
+;; round-56, Wave-5B R62, round-68, round-87, Wave-6D R56 and Wave-6D R58 strict pure regressions, and the
+;; round-60/64/67/69/71 M2a/M1c regressions (--strict-types) in every mode, plus the regressions on AArch64 -O2 under
+;; qemu-aarch64, the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode, the Wave-8B Parquet
+;; footer-trust regressions (--strict-types) in every mode and on AArch64 -O2, and the round-78 dw.gpu_plan
+;; compile/route and CPU-backend driver regressions in every mode plus AArch64.
+;; Also runs the pure GPU slab and CSR staging contract in all modes, ACR and AArch64.
 (def- section-rows-6 () (!io !fs !exec !dyn)
   (list
-    ;; Section dw: the AlienDW M1a-W12 suite (its file and lock tests need the default capabilities), the round-54,
-    ;; round-56, Wave-5B R62, round-68, round-87, Wave-6D R56 and Wave-6D R58 strict pure regressions, and the
-    ;; round-60/64/67/69/71 M2a/M1c regressions (--strict-types) in every mode, plus the regressions on AArch64 -O2 under
-    ;; qemu-aarch64, the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode, the Wave-8B Parquet
-    ;; footer-trust regressions (--strict-types) in every mode and on AArch64 -O2, and the round-78 dw.gpu_plan
-    ;; compile/route and CPU-backend driver regressions in every mode plus AArch64.
-    ;; Also runs the pure GPU slab and CSR staging contract in all modes, ACR and AArch64.
     (sec "dw" '((ra run-opt-fallback-dual "dw.htap_delta (4 @opt-hot)" "lib/dw/htap_delta.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_ext (12 @opt-hot)" "lib/dw/aql_exec_ext.aln")
       (ra run-opt-fallback-dual "dw.column (5 @opt-hot)" "lib/dw/column.aln")
@@ -4308,10 +4308,17 @@
       (ra run-opt-fallback-dual "dw.format_core (8 @opt-hot)" "lib/dw/format_core.aln")
       (ra run-opt-fallback-dual "dw.exec_agg (15 @opt-hot)" "lib/dw/exec_agg.aln")
       (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")
+      (ra run-opt-fallback-dual "dw.exec_window (19 @opt-hot)" "lib/dw/exec_window.aln")
+      (ra run-opt-fallback-dual "dw.aql_exec_semi (19 @opt-hot)" "lib/dw/aql_exec_semi.aln")
+      (ra run-opt-fallback-dual "dw.aql_exec_fast (21 @opt-hot)" "lib/dw/aql_exec_fast.aln")
+      (ra run-opt-fallback-dual "dw.aql_exec_fused_join (14 @opt-hot)" "lib/dw/aql_exec_fused_join.aln")
       (ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 34 / 34 PASS" all)
       (ra run-modes "dw_par_q3 parity & edge --strict-types" "tests/dw/dw_par_q3_test.aln" ("--strict-types") "DW_PAR_Q3_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln" strict "DW_R54_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_r54" "tests/dw/dw_r54_regress_test.aln")
+      (ra run-modes "dw_w2q opt-notes regressions --strict-types --caps none" "tests/dw/dw_w2q_optnotes_regress_test.aln" strict
+        "DW_W2Q_OPTNOTES_OK ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "dw_w2q_optnotes" "tests/dw/dw_w2q_optnotes_regress_test.aln")
       (ra run-modes "dw GPU slab --strict-types --caps none" "tests/dw/dw_gpu_dlpack_slab_test.aln" strict "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw GPU slab --acr --strict-types --caps none" "tests/dw/dw_gpu_dlpack_slab_test.aln" ("--acr" "--strict-types" "--caps" "none")
         "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED" (o2))

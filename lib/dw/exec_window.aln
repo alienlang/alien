@@ -42,6 +42,7 @@
     (n-parts i64))
 
   ;; Scan min/max of part-keys[0..n) for adaptive O(N) dense counting-scatter eligibility (ok-fx nil on any BigInt).
+  ;; @opt-hot
   (def- part-minmax-loop ((pk i64-vec) (i i64) (n i64) (mn i64) (mx i64)) -> (tuple bool i64 i64)
     (if (fx>= i n)
       (vec t mn mx)
@@ -51,6 +52,7 @@
           (part-minmax-loop pk (fx+ i 1) n (if (fx< v mn) v mn) (if (fx> v mx) v mx))))))
 
   ;; Count histogram of dense partition keys into `cnts[pk - mn]`.
+  ;; @opt-hot
   (def- dense-count-loop ((pk i64-vec) (cnts !i64-vec) (mn i64) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       cnts
@@ -58,6 +60,7 @@
         (dense-count-loop pk (i64-vec-set cnts slot (fx+ (i64-vec-ref cnts slot) 1)) mn (fx+ i 1) n))))
 
   ;; Convert bucket counts into exclusive prefix offsets + compact non-empty partition starts.
+  ;; @opt-hot
   (def- dense-prefix-loop ((cnts i64-vec) (offs !i64-vec) (starts !i64-vec) (i i64) (span i64)
                            (acc i64) (np i64)) -> (tuple i64-vec i64-vec i64)
     (if (fx>= i span)
@@ -69,6 +72,7 @@
                              (fx+ i 1) span (fx+ acc c) (fx+ np 1))))))
 
   ;; Scatter row indices into contiguous partition buckets in O(N).
+  ;; @opt-hot
   (def- dense-scatter-loop ((pk i64-vec) (cur !i64-vec) (perm !i64-vec) (mn i64) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       perm
@@ -77,12 +81,9 @@
         (dense-scatter-loop pk (i64-vec-set cur slot (fx+ pos 1)) (i64-vec-set perm pos i) mn (fx+ i 1) n))))
 
   ;; Copy i64-vec slice [0..k) into a unique affine !i64-vec.
+  ;; @opt-hot
   (def- copy-i64-prefix-mut ((src i64-vec) (dst !i64-vec) (i i64) (k i64)) -> !i64-vec
     (if (fx>= i k) dst (copy-i64-prefix-mut src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) k)))
-
-  ;; Copy i64-vec slice [0..k) into an immutable i64-vec.
-  (def- copy-i64-prefix ((src i64-vec) (dst !i64-vec) (i i64) (k i64)) -> i64-vec
-    (copy-i64-prefix-mut src dst i k))
 
   ;; Sort every partition slice in `perm` using boundaries `starts[0..np]` via linear-time stable radix argsort.
   (def- sort-all-parts ((perm !i64-vec) (starts i64-vec) (ord i64-vec) (p i64) (np i64) (desc-p bool)) -> i64-vec
@@ -127,7 +128,7 @@
                     (offs (vec-ref pr 0))
                     (st-raw (vec-ref pr 1))
                     (np (vec-ref pr 2))
-                    (starts (copy-i64-prefix st-raw (i64-vec-make (fx+ np 1) 0) 0 (fx+ np 1)))
+                    (starts (copy-i64-prefix-mut st-raw (i64-vec-make (fx+ np 1) 0) 0 (fx+ np 1)))
                     (perm (sort-all-parts (dense-scatter-loop pk (copy-i64-prefix-mut offs (i64-vec-make span 0) 0 span)
                                                               (i64-vec-make n 0) mn 0 n)
                                           starts ord 0 np desc-p)))
@@ -135,7 +136,7 @@
              (let* ((perm (rs/radix-argsort-pair-i64 pk ord desc-p))
                     (br (sparse-bounds-loop pk perm (i64-vec-make (fx+ n 1) 0) 0 n 0 0))
                     (np (cdr br))
-                    (starts (copy-i64-prefix (car br) (i64-vec-make (fx+ np 1) 0) 0 (fx+ np 1))))
+                    (starts (copy-i64-prefix-mut (car br) (i64-vec-make (fx+ np 1) 0) 0 (fx+ np 1))))
                (res/Ok (make-dwwinlayout starts perm np)))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -143,6 +144,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Fill ROW_NUMBER() = 1..cnt inside partition slice perm[lo..hi).
+  ;; @opt-hot
   (def- rn-slice-loop ((perm i64-vec) (out !i64-vec) (lo i64) (i i64) (hi i64)) -> !i64-vec
     (if (fx>= i hi)
       out
@@ -201,6 +203,7 @@
                                  (i64-vec-make n 0) 0 (dwwinlayout-n-parts lay) t)))))
 
   ;; Fill running sum inside one partition slice perm[lo..hi).
+  ;; @opt-hot
   (def- rsum-slice-loop ((perm i64-vec) (vals f64-vec) (out !f64-vec) (i i64) (hi i64) (acc f64)) -> !f64-vec
     (if (fx>= i hi)
       out
@@ -225,6 +228,7 @@
                                  (s/dw-make-f64-vec-mut n 0.0) 0 (dwwinlayout-n-parts lay))))))
 
   ;; Direct window sum over perm[a..b) (zero subtraction, zero cancellation, zero Inf/NaN poisoning).
+  ;; @opt-hot
   (def- mavg-direct-sum ((perm i64-vec) (vals f64-vec) (a i64) (b i64) (acc f64)) -> f64
     (if (fx>= a b) acc (mavg-direct-sum perm vals (fx+ a 1) b (f64+ acc (f64-vec-ref vals (i64-vec-ref perm a))))))
 
@@ -239,6 +243,7 @@
         (mavg-direct-loop perm vals (f64-vec-set out ridx (f64/ wsum (f64 wlen))) lo (fx+ j 1) cnt k))))
 
   ;; Van Herk block-prefix fill: pfx[j] = sum of elements from start of block (j - j%w) through j.
+  ;; @opt-hot
   (def- vh-fill-pfx ((perm i64-vec) (vals f64-vec) (pfx !f64-vec) (lo i64) (j i64) (cnt i64) (w i64) (acc f64)) -> f64-vec
     (if (fx>= j cnt)
       pfx
@@ -247,6 +252,7 @@
         (vh-fill-pfx perm vals (f64-vec-set pfx j ns) lo (fx+ j 1) cnt w ns))))
 
   ;; Van Herk block-suffix fill: sfx[j] = sum of elements from j through end of block.
+  ;; @opt-hot
   (def- vh-fill-sfx ((perm i64-vec) (vals f64-vec) (sfx !f64-vec) (lo i64) (j i64) (cnt i64) (w i64) (acc f64)) -> f64-vec
     (if (fx< j 0)
       sfx
@@ -255,8 +261,9 @@
              (ns (if at-end v (f64+ acc v))))
         (vh-fill-sfx perm vals (f64-vec-set sfx j ns) lo (fx- j 1) cnt w ns))))
 
-  ;; Van Herk subtraction-free O(N) sliding AVG emit: EVERY window is exact sfx[wlo] + pfx[j] (or pfx[j])!
+  ;; Van Herk subtraction-free O(N) sliding AVG emit: EVERY window is exact sfx[wlo] + pfx[j] (or pfx[j]).
   ;; Zero subtraction => immune to catastrophic cancellation ([1e17, 1, 1]) AND Inf/NaN cross-window poisoning!
+  ;; @opt-hot
   (def- vh-emit-loop ((perm i64-vec) (pfx f64-vec) (sfx f64-vec) (out !f64-vec)
                       (lo i64) (j i64) (cnt i64) (k i64) (w i64)) -> !f64-vec
     (if (fx>= j cnt)
@@ -275,14 +282,14 @@
     (if (fx>= p np)
       out
       (let* ((lo (i64-vec-ref starts p))
-             (hi (i64-vec-ref starts (fx+ p 1)))
-             (cnt (fx- hi lo)))
-        (if (or (fx<= k 16) (fx<= cnt 16))
-          (mavg-parts-loop starts perm vals (mavg-direct-loop perm vals out lo 0 cnt k) (fx+ p 1) np k)
-          (let* ((w (if (fx< k cnt) (fx+ k 1) cnt))
-                 (pfx (vh-fill-pfx perm vals (s/dw-make-f64-vec-mut cnt 0.0) lo 0 cnt w 0.0))
-                 (sfx (vh-fill-sfx perm vals (s/dw-make-f64-vec-mut cnt 0.0) lo (fx- cnt 1) cnt w 0.0)))
-            (mavg-parts-loop starts perm vals (vh-emit-loop perm pfx sfx out lo 0 cnt k w) (fx+ p 1) np k))))))
+             (cnt (fx- (i64-vec-ref starts (fx+ p 1)) lo))
+             ((out2 !f64-vec) (if (or (fx<= k 16) (fx<= cnt 16))
+                                (mavg-direct-loop perm vals out lo 0 cnt k)
+                                (let* ((w (if (fx< k cnt) (fx+ k 1) cnt))
+                                       (pfx (vh-fill-pfx perm vals (s/dw-make-f64-vec-mut cnt 0.0) lo 0 cnt w 0.0))
+                                       (sfx (vh-fill-sfx perm vals (s/dw-make-f64-vec-mut cnt 0.0) lo (fx- cnt 1) cnt w 0.0)))
+                                  (vh-emit-loop perm pfx sfx out lo 0 cnt k w)))))
+        (mavg-parts-loop starts perm vals out2 (fx+ p 1) np k))))
 
   ;; Evaluate `AVG(vals) OVER (PARTITION BY ... ORDER BY ... ROWS BETWEEN k PRECEDING AND CURRENT ROW)`.
   (def dw-win-moving-avg-f64 ((lay DwWinLayout) (vals f64-vec) (k-preceding i64)) -> (res/Result f64-vec s/DwErr)
@@ -297,6 +304,7 @@
                                   (s/dw-make-f64-vec-mut n 0.0) 0 (dwwinlayout-n-parts lay) k-preceding))))))
 
   ;; Fill LAG/LEAD inside one partition slice perm[lo..hi) (`offset >= 0`, `back-p` true for LAG).
+  ;; @opt-hot
   (def- shift-slice-loop ((perm i64-vec) (vals f64-vec) (out !f64-vec) (lo i64) (i i64) (hi i64)
                           (offset i64) (back-p bool) (defv f64)) -> !f64-vec
     (if (fx>= i hi)
@@ -364,31 +372,6 @@
       ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
       ((res/Ok m) (res/Ok m))))
 
-  ;; Build 256-byte leading-zero + 1 lookup table for fast L1-hot HLL rank computation.
-  (def- build-rho8-lut ((i i64) (lut !u8-vec)) -> u8-vec
-    (if (fx>= i 256)
-      lut
-      (let ((r (cond ((fx>= i 128) 1) ((fx>= i 64) 2) ((fx>= i 32) 3) ((fx>= i 16) 4)
-                     ((fx>= i 8) 5) ((fx>= i 4) 6) ((fx>= i 2) 7) ((fx>= i 1) 8) (t 9))))
-        (build-rho8-lut (fx+ i 1) (u8-vec-set lut i r)))))
-
-  ;; Compute HLL rank rho in [1..41] for 40-bit remainder `w` using 256B LUT (99.6% hit on first byte!).
-  (def- rho40-fast ((w i64) (lut u8-vec)) -> i64
-    (let ((b0 (fxshr w 32)))
-      (if (not (fx= b0 0))
-        (u8-vec-ref lut b0)
-        (let ((b1 (fxand (fxshr w 24) 255)))
-          (if (not (fx= b1 0))
-            (fx+ 8 (u8-vec-ref lut b1))
-            (let ((b2 (fxand (fxshr w 16) 255)))
-              (if (not (fx= b2 0))
-                (fx+ 16 (u8-vec-ref lut b2))
-                (let ((b3 (fxand (fxshr w 8) 255)))
-                  (if (not (fx= b3 0))
-                    (fx+ 24 (u8-vec-ref lut b3))
-                    (let ((b4 (fxand w 255)))
-                      (if (not (fx= b4 0)) (fx+ 32 (u8-vec-ref lut b4)) 41)))))))))))
-
   ;; Fold any full 64-bit integer from i64-vec deterministically into a 61-bit fixnum for SplitMix hashing.
   (def- key-to-fx ((raw int)) -> i64
     (if (fixnump raw)
@@ -398,9 +381,10 @@
         (if (fixnump f) f 0))))
 
   ;; Zero-copy range loop updating L1-resident `u8-vec` HLL registers for keys[i..hi).
-  ;; Uses a full 61-bit bijective SplitMix finalizer (avoids high-bit truncation & low-bit collapse) + 256B LUT fast path.
-  (def- hll-fast-loop ((keys i64-vec) (i i64) (hi i64) (p i64) (sh-top i64) (mask i64) (hmask i64)
-                       (seed i64) (lut u8-vec) (regs !u8-vec)) -> u8-vec
+  ;; Uses a full 61-bit bijective SplitMix finalizer + hardware i64-clz for exact 40-bit rank in [1..41].
+  ;; @opt-hot
+  (def- hll-fast-loop ((keys i64-vec) (i i64) (hi i64) (p i64) (mask i64) (hmask i64)
+                       (seed i64) (regs !u8-vec)) -> u8-vec
     (if (fx>= i hi)
       regs
       (let* ((z0 (fx+ (fx+ (key-to-fx (i64-vec-ref keys i)) seed) 713576298739424705))
@@ -408,26 +392,24 @@
              (z2 (fx* (fxxor z1 (fxand (fxshr z1 27) 17179869183)) 415805975177315693))
              (h (fxand (fxxor z2 (fxand (fxshr z2 31) 1073741823)) hmask))
              (idx (fxand h mask))
-             (b0 (fxshr h sh-top))
-             (rho (if (not (fx= b0 0)) (u8-vec-ref lut b0) (rho40-fast (fxshr h p) lut))))
+             (w (fxshr h p))
+             (rho (if (fx= w 0) 41 (fx- (i64-clz w) 23))))
         (if (fx> rho (u8-vec-ref regs idx))
-          (hll-fast-loop keys (fx+ i 1) hi p sh-top mask hmask seed lut (u8-vec-set regs idx rho))
-          (hll-fast-loop keys (fx+ i 1) hi p sh-top mask hmask seed lut regs)))))
+          (hll-fast-loop keys (fx+ i 1) hi p mask hmask seed (u8-vec-set regs idx rho))
+          (hll-fast-loop keys (fx+ i 1) hi p mask hmask seed regs)))))
 
   ;; Zero-copy L1-resident packed `u8-vec` HyperLogLog sketch over keys[lo..hi) (p in [10..15]).
   (def dw-hll-fast-build-range ((keys i64-vec) (lo i64) (hi i64) (precision i64) (seed i64)) -> (res/Result u8-vec s/DwErr)
-    (let ((n (i64-vec-len keys)))
-      (cond
-        ((or (fx< precision 10) (fx> precision 15))
-         (res/Err (s/DwErrInvalidArg "dw-hll-fast-build-range: precision must be in 10..15")))
-        ((or (fx< lo 0) (fx< hi lo) (fx> hi n))
-         (res/Err (s/DwErrInvalidArg "dw-hll-fast-build-range: invalid slice range")))
-        (t
-         (let* ((m (fxshl 1 precision))
-                (hmask (fx- (fxshl 1 (fx+ precision 40)) 1))
-                (lut (build-rho8-lut 0 (u8-vec-make 256 0))))
-           (res/Ok (hll-fast-loop keys lo hi precision (fx+ precision 32) (fx- m 1) hmask seed lut
-                                  (u8-vec-make m 0))))))))
+    (let* ((n (i64-vec-len keys))
+           (bad-p (or (fx< precision 10) (fx> precision 15))))
+      (if (or bad-p (fx< lo 0) (fx< hi lo) (fx> hi n))
+        (res/Err (s/DwErrInvalidArg
+                   (if bad-p
+                     "dw-hll-fast-build-range: precision must be in 10..15"
+                     "dw-hll-fast-build-range: invalid slice range")))
+        (let* ((m (fxshl 1 precision))
+               (hmask (fx- (fxshl 1 (fx+ precision 40)) 1)))
+          (res/Ok (hll-fast-loop keys lo hi precision (fx- m 1) hmask seed (u8-vec-make m 0)))))))
 
   ;; Validate all HLL register bytes are <= 41.
   (def- hll-regs-valid-lp ((regs u8-vec) (i i64) (m i64)) -> bool
@@ -442,6 +424,7 @@
       (and (fx>= m 1024) (fx<= m 32768) (fx= (fxand m (fx- m 1)) 0) (hll-regs-valid-lp regs 0 m))))
 
   ;; Elementwise max-merge loop for two L1-resident HLL `u8-vec` register arrays.
+  ;; @opt-hot
   (def- hll-fast-merge-lp ((a u8-vec) (b u8-vec) (out !u8-vec) (i i64) (m i64)) -> u8-vec
     (if (fx>= i m)
       out
@@ -460,6 +443,7 @@
     (if (fx>= r 42) lut (build-inv2-lut (fx+ r 1) (f64* p2 0.5) (f64-vec-set lut r p2))))
 
   ;; Sum harmonic mean denominators and count empty registers across validated regs[0..m).
+  ;; @opt-hot
   (def- hll-fast-sum-lp ((regs u8-vec) (inv2 f64-vec) (i i64) (m i64) (z i64) (sm f64)) -> (pair i64 f64)
     (if (fx>= i m)
       (cons z sm)
@@ -549,32 +533,55 @@
            ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
            ((res/Ok b1) (res/Ok b1)))))))
 
-  ;; Collect probe-side row indices passing Bloom filter semi-join pushdown.
-  (def- bloom-probe-loop ((bf i64-vec) (keys i64-vec) (out !i32-vec) (i i64) (n i64) (cnt i64))
-                          -> (res/Result (pair i32-vec i64) s/DwErr)
-    (if (fx>= i n)
-      (res/Ok (cons out cnt))
-      (match (sk/bloom-contains? bf (i64-vec-ref keys i))
-        ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
-        ((res/Ok hit)
-         (if hit
-           (bloom-probe-loop bf keys (i32-vec-set out cnt i) (fx+ i 1) n (fx+ cnt 1))
-           (bloom-probe-loop bf keys out (fx+ i 1) n cnt))))))
+  ;; Single-loop Bloom filter probe over keys[i..n) using exact sketch MurmurHash64A + bit layout (i=-1 validates header).
+  ;; @opt-hot
+  (def- bloom-probe-loop ((bf i64-vec) (keys i64-vec) (out !i32-vec) (i i64) (n i64) (cnt i64)
+                          (m i64) (k i64) (sl i64) (sh i64) (rem i64) (pos i64) (step i64)) -> (res/Result i32-vec s/DwErr)
+    (cond
+      ((fx> rem 0)
+       (let ((w (i64-vec-ref bf (fx+ 5 (fxshr pos 5)))))
+         (if (not (and (fixnump w) (fx= (fxshr w 32) 0)))
+           (res/Err (s/DwErrInvalidArg "bloom: invalid word"))
+           (let ((hit (not (fx= (fxand w (fxshl 1 (fxand pos 31))) 0))))
+             (if (or (not hit) (fx= rem 1))
+               (bloom-probe-loop bf keys (if hit (i32-vec-set out cnt i) out) (fx+ i 1) n (if hit (fx+ cnt 1) cnt) m k sl sh 0 0 0)
+               (let ((np (fx- (fx+ pos step) m)))
+                 (bloom-probe-loop bf keys out i n cnt m k sl sh (fx- rem 1) (fx+ np (fxand m (fxshr np 60))) step)))))))
+      ((fx>= i n) (res/Ok (if (fx= cnt n) out (copy-i32-prefix out (i32-vec-make cnt 0) 0 cnt))))
+      ((fx< i 0)
+       (if (fx= n 0) (res/Ok out)
+         (let ((bl (i64-vec-len bf)))
+           (if (fx< bl 5) (res/Err (s/DwErrInvalidArg "bloom: invalid state"))
+             (let ((tg (i64-vec-ref bf 0)) (w (i64-vec-ref bf 1)) (kk (i64-vec-ref bf 2))
+                   (s0 (i64-vec-ref bf 3)) (s1 (i64-vec-ref bf 4)))
+               (if (and (fixnump tg) (fx= tg 4344909) (fixnump w) (fx>= w 1) (fx<= w 524288)
+                        (fixnump kk) (fx>= kk 1) (fx<= kk 32) (fixnump s0) (fixnump s1)
+                        (fx= (fxshr (fxor s0 s1) 32) 0) (fx= bl (fx+ 5 w)))
+                 (bloom-probe-loop bf keys out 0 n 0 (fxshl w 5) kk s0 s1 0 0 0)
+                 (res/Err (s/DwErrInvalidArg "bloom: invalid state"))))))))
+      (t
+       (let* ((mul (u64 14313749767032793493))
+              (sd (u64-xor (u64-or (u64 sl) (u64-shl (u64 sh) 32)) 3829533694005038248))
+              (k0 (u64* (u64 (i64-vec-ref keys i)) mul))
+              (k1 (u64* (u64-xor k0 (u64-shr k0 47)) mul))
+              (h0 (u64* (u64-xor sd k1) mul))
+              (h1 (u64* (u64-xor h0 (u64-shr h0 47)) mul))
+              (h (u64-xor h1 (u64-shr h1 47)))
+              (lo0 (u64-and h 4294967295))
+              (hi0 (u64-shr h 32))
+              (p0 (fxmod (if (fixnump lo0) lo0 0) m))
+              (st (fxmod (fxor (if (fixnump hi0) hi0 0) 1) m)))
+         (bloom-probe-loop bf keys out i n cnt m k sl sh k p0 st)))))
 
   ;; Copy exact length prefix of i32-vec [0..cnt).
+  ;; @opt-hot
   (def- copy-i32-prefix ((src i32-vec) (dst !i32-vec) (i i64) (cnt i64)) -> i32-vec
     (if (fx>= i cnt) dst (copy-i32-prefix src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) cnt)))
 
   ;; Probe `keys` against a Bloom filter, returning a compact selection vector of surviving row indices.
   (def dw-bloom-filter-sel-i64 ((bf i64-vec) (keys i64-vec)) -> (res/Result i32-vec s/DwErr)
     (let ((n (i64-vec-len keys)))
-      (match (bloom-probe-loop bf keys (i32-vec-make n 0) 0 n 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (let ((cnt (cdr pr)))
-           (if (fx= cnt n)
-             (res/Ok (car pr))
-             (res/Ok (copy-i32-prefix (car pr) (i32-vec-make cnt 0) 0 cnt))))))))
+      (bloom-probe-loop bf keys (i32-vec-make n 0) -1 n 0 0 0 0 0 0 0 0)))
 
   ;; Exact zero-false-positive dense bitset semi-join pushdown filter for bounded integer join keys!
   (struct DwBitsetFilter
@@ -583,6 +590,7 @@
     (bits u8-vec))
 
   ;; Populate byte-addressed L1/L2 presence table for build-side keys.
+  ;; @opt-hot
   (def- bitset-fill-loop ((keys i64-vec) (bits !u8-vec) (base i64) (i i64) (n i64)) -> u8-vec
     (if (fx>= i n)
       bits
@@ -590,34 +598,32 @@
 
   ;; Build a zero-false-positive dense byte-table semi-join filter (hard cap max-span in [1..4,194,304]).
   (def dw-bitset-build-i64 ((keys i64-vec) (max-span i64)) -> (res/Result DwBitsetFilter s/DwErr)
-    (cond
-      ((or (fx<= max-span 0) (fx> max-span 4194304))
-       (res/Err (s/DwErrInvalidArg "dw-bitset-build-i64: max-span must be in 1..4194304")))
-      ((fx= (i64-vec-len keys) 0)
-       (res/Ok (make-dwbitsetfilter 0 0 (u8-vec-make 0 0))))
-      (t
-       (let* ((n (i64-vec-len keys))
-              (v0 (i64-vec-ref keys 0))
-              (mm (if (fixnump v0) (part-minmax-loop keys 1 n v0 v0) (vec nil 0 0)))
-              (ok-fx (vec-ref mm 0))
-              (mn (vec-ref mm 1))
-              (mx (vec-ref mm 2)))
-         (cond
-           ((not ok-fx)
-            (res/Err (s/DwErrInvalidArg "dw-bitset-build-i64: key outside 61-bit fixnum domain")))
-           ((or (fx< mx mn) (fx> (fx/ mx 2) (fx+ (fx/ mn 2) (fx/ max-span 2)))
-                (fx>= (fx- mx mn) max-span))
-            (res/Err (s/DwErrInvalidArg "dw-bitset-build-i64: key span exceeds max-span")))
-           (t
-            (let* ((span (fx+ (fx- mx mn) 1))
-                   (bits (bitset-fill-loop keys (u8-vec-make span 0) mn 0 n)))
-              (res/Ok (make-dwbitsetfilter mn span bits)))))))))
+    (let ((n (i64-vec-len keys)))
+      (cond
+        ((or (fx<= max-span 0) (fx> max-span 4194304))
+         (res/Err (s/DwErrInvalidArg "dw-bitset-build-i64: max-span must be in 1..4194304")))
+        ((fx= n 0) (res/Ok (make-dwbitsetfilter 0 0 (u8-vec-make 0 0))))
+        (t
+         (let* ((v0 (i64-vec-ref keys 0))
+                (mm (if (fixnump v0) (part-minmax-loop keys 1 n v0 v0) (vec nil 0 0)))
+                (ok (vec-ref mm 0))
+                (mn (vec-ref mm 1))
+                (mx (vec-ref mm 2)))
+           (if (or (not ok) (fx< mx mn) (fx> (fx/ mx 2) (fx+ (fx/ mn 2) (fx/ max-span 2)))
+                   (fx>= (fx- mx mn) max-span))
+             (res/Err (s/DwErrInvalidArg
+                        (if ok
+                          "dw-bitset-build-i64: key span exceeds max-span"
+                          "dw-bitset-build-i64: key outside 61-bit fixnum domain")))
+             (let ((span (fx+ (fx- mx mn) 1)))
+               (res/Ok (make-dwbitsetfilter mn span (bitset-fill-loop keys (u8-vec-make span 0) mn 0 n))))))))))
 
   ;; Tight inner probe loop returning surviving row indices from DwBitsetFilter (signed wrap- and 64-bit-safe!).
+  ;; @opt-hot
   (def- bitset-probe-loop ((base i64) (max-key i64) (bits u8-vec) (keys i64-vec) (out !i32-vec)
-                           (i i64) (n i64) (cnt i64)) -> (pair i32-vec i64)
+                           (i i64) (n i64) (cnt i64)) -> i32-vec
     (if (fx>= i n)
-      (cons out cnt)
+      (if (fx= cnt n) out (copy-i32-prefix out (i32-vec-make cnt 0) 0 cnt))
       (let ((k (i64-vec-ref keys i)))
         (if (and (fixnump k) (fx>= k base) (fx<= k max-key) (not (fx= (u8-vec-ref bits (fx- k base)) 0)))
           (bitset-probe-loop base max-key bits keys (i32-vec-set out cnt i) (fx+ i 1) n (fx+ cnt 1))
@@ -630,10 +636,7 @@
           (base (dwbitsetfilter-base flt)))
       (if (or (fx= n 0) (fx<= span 0))
         (i32-vec-make 0 0)
-        (let* ((max-key (fx+ base (fx- span 1)))
-               (pr (bitset-probe-loop base max-key (dwbitsetfilter-bits flt) keys (i32-vec-make n 0) 0 n 0))
-               (cnt (cdr pr)))
-          (if (fx= cnt n) (car pr) (copy-i32-prefix (car pr) (i32-vec-make cnt 0) 0 cnt))))))
+        (bitset-probe-loop base (fx+ base (fx- span 1)) (dwbitsetfilter-bits flt) keys (i32-vec-make n 0) 0 n 0))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Cost-Based Multi-Way Join Optimizer (Cardinality + Bloom Pushdown)
@@ -660,8 +663,8 @@
     (push-bloom bool))
 
   ;; Compute post-predicate effective cardinality of one relation.
-  (def- rel-est-rows ((r DwCboRel)) -> f64
-    (let ((e (f64* (f64 (dwcborel-rows r)) (dwcborel-sel r))))
+  (defmacro rel-est-rows (r)
+    `(let ((e (f64* (f64 (dwcborel-rows ,r)) (dwcborel-sel ,r))))
       (if (f64< e 1.0) 1.0 e)))
 
   ;; Find minimum-cardinality relation ID in `rels` to seed left-deep join tree.
@@ -685,15 +688,11 @@
         ((f64< p 1.0) 1.0)
         (t p))))
 
-  ;; Combine all edges connecting unjoined `cand` to `joined`: returns (anchor-id . est-rows), anchor=-1 if none, est=-1.0 on overflow.
+  ;; Combine all edges connecting unjoined `cand` to `joined`: returns anchor-id and est-rows, anchor=-1 if none, est=-1.0 on overflow.
   (def- cbo-cand-score ((edges (pvec DwCboEdge)) (joined (map i64 bool)) (cand i64) (cur-est f64) (re f64)
-                        (i i64) (n i64) (anchor i64) (best-fo f64) (est f64)) -> (pair i64 f64)
+                        (i i64) (n i64) (anchor i64) (best-fo f64) (est f64)) -> (values i64 f64)
     (if (fx>= i n)
-      (cons anchor
-        (cond
-          ((or (fx< anchor 0) (f64< est 0.0)) est)
-          ((f64< est 1.0) 1.0)
-          (t est)))
+      (values anchor (if (and (fx>= anchor 0) (not (f64< est 0.0)) (f64< est 1.0)) 1.0 est))
       (let* ((ed (pvec-ref edges i))
              (l (dwcboedge-left ed))
              (r (dwcboedge-right ed))
@@ -719,23 +718,14 @@
                       -> (tuple i64 i64 f64 f64 bool)
     (if (fx>= i n)
       (vec best-id best-anc best-out best-rel-est saw-ovf)
-      (let* ((r (pvec-ref rels i))
-             (cid (dwcborel-id r)))
-        (if (has joined cid)
-          (pick-best-rel rels edges joined cur-est (fx+ i 1) n best-id best-anc best-out best-rel-est saw-ovf)
-          (let* ((re (rel-est-rows r))
-                 (sc (cbo-cand-score edges joined cid cur-est re 0 (pvec-len edges) -1 1e308 0.0))
-                 (anc (car sc))
-                 (out-c (cdr sc)))
-            (cond
-              ((fx< anc 0)
-               (pick-best-rel rels edges joined cur-est (fx+ i 1) n best-id best-anc best-out best-rel-est saw-ovf))
-              ((f64< out-c 0.0)
-               (pick-best-rel rels edges joined cur-est (fx+ i 1) n best-id best-anc best-out best-rel-est t))
-              ((or (fx< best-id 0) (f64< out-c best-out))
-               (pick-best-rel rels edges joined cur-est (fx+ i 1) n cid anc out-c re saw-ovf))
-              (t
-               (pick-best-rel rels edges joined cur-est (fx+ i 1) n best-id best-anc best-out best-rel-est saw-ovf))))))))
+      (let* ((r (pvec-ref rels i)) (cid (dwcborel-id r)) (re (rel-est-rows r)))
+        (bind ((anc i64) (out-c f64))
+          (if (has joined cid) (values -1 0.0)
+            (cbo-cand-score edges joined cid cur-est re 0 (pvec-len edges) -1 1e308 0.0))
+          (if (or (fx< anc 0) (f64< out-c 0.0) (and (fx>= best-id 0) (not (f64< out-c best-out))))
+            (pick-best-rel rels edges joined cur-est (fx+ i 1) n best-id best-anc best-out best-rel-est
+                           (or saw-ovf (and (fx>= anc 0) (f64< out-c 0.0))))
+            (pick-best-rel rels edges joined cur-est (fx+ i 1) n cid anc out-c re saw-ovf))))))
 
   ;; Validate CBO relations (unique non-negative IDs, rows >= 0, finite sel in (0.0, 1.0]), returning ID map or nil.
   (def- cbo-collect-rel-ids ((rels (pvec DwCboRel)) (i i64) (n i64) (seen (map i64 bool))) -> (? (map i64 bool))
@@ -774,31 +764,31 @@
              (nout (vec-ref pick 2))
              (nest (vec-ref pick 3))
              (ovf (vec-ref pick 4)))
-        (cond
-          ((and (fx< nid 0) ovf)
-           (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: estimated join cardinality overflow")))
-          ((fx< nid 0)
-           (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: disconnected join graph or unknown relation ID")))
-          (t
-           ;; Always build hash table on smaller side; push Bloom semi-join when build < probe * 0.25 (overflow-safe).
-           (let* ((build-cur (not (f64> cur-est nest)))
-                  (bid (if build-cur anc nid))
-                  (pid (if build-cur nid anc))
-                  (b-est (if build-cur cur-est nest))
-                  (p-est (if build-cur nest cur-est))
-                  (push-bf (f64< b-est (f64* p-est 0.25)))
-                  (step (make-dwcbostep bid pid nout push-bf)))
-             (cbo-grow-loop rels edges (put joined nid t) nout (fx- rem 1) (pvec-push acc step))))))))
+        (if (fx< nid 0)
+          (res/Err (s/DwErrInvalidArg
+                     (if ovf
+                       "dw-cbo-plan-joins: estimated join cardinality overflow"
+                       "dw-cbo-plan-joins: disconnected join graph or unknown relation ID")))
+          ;; Always build hash table on smaller side; push Bloom semi-join when build < probe * 0.25 (overflow-safe).
+          (let* ((build-cur (not (f64> cur-est nest)))
+                 (bid (if build-cur anc nid))
+                 (pid (if build-cur nid anc))
+                 (b-est (if build-cur cur-est nest))
+                 (p-est (if build-cur nest cur-est))
+                 (push-bf (f64< b-est (f64* p-est 0.25)))
+                 (step (make-dwcbostep bid pid nout push-bf)))
+            (cbo-grow-loop rels edges (put joined nid t) nout (fx- rem 1) (pvec-push acc step)))))))
 
   ;; Plan optimal multi-way join order with automatic build-side selection and Bloom semi-join pushdown!
   (def dw-cbo-plan-joins ((rels (pvec DwCboRel)) (edges (pvec DwCboEdge))) -> (res/Result (pvec DwCboStep) s/DwErr)
     (let* ((n (pvec-len rels))
            (seen (cbo-collect-rel-ids rels 0 n (make-map))))
       (cond
-        ((null seen)
-         (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: invalid or duplicate relation metadata")))
-        ((not (cbo-valid-edges-p edges 0 (pvec-len edges) seen))
-         (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID")))
+        ((or (null seen) (not (cbo-valid-edges-p edges 0 (pvec-len edges) seen)))
+         (res/Err (s/DwErrInvalidArg
+                    (if (null seen)
+                      "dw-cbo-plan-joins: invalid or duplicate relation metadata"
+                      "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID"))))
         ((fx<= n 1) (res/Ok (pvec-empty)))
         (t
          (let* ((seed (find-smallest-rel rels 0 n -1 1e308))
