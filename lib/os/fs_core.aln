@@ -703,11 +703,13 @@
                   (spacestate-max-bytes spc))
              "ERR_QUOTA: exceeded")
             (t ""))))))
-  ;; Fast-path single-pass inline object create commit (non-acyclic: keeps 1 uncloned copy at -O2).
-  (def- create-commit-inline-fast ((orig FsStore) (st-b FsStore) (sp SpaceState) (space-id i64) (oid i64)
+  ;; Fast-path single-pass inline object PUT commit shared by create (old-wl 0) and update (old-wl = replaced meta length);
+  ;; non-acyclic: keeps 1 uncloned copy at -O2.
+  (def- put-commit-inline-fast ((orig FsStore) (st-b FsStore) (sp SpaceState) (space-id i64) (oid i64)
                                    (om ObjectMeta) (cid str) (ents1 (map i64 ObjectMeta)) (flrs1 (map i64 PolicyFloor))
-                                   (lbls1 (map str i64)) (payload str) (plen i64)) -> FsOutcome
-    (if (fx< (string-length payload) 0) (create-commit-inline-fast orig st-b sp space-id oid om cid ents1 flrs1 lbls1 payload plen)
+                                   (lbls1 (map str i64)) (payload str) (plen i64)
+                                   (noid i64) (used1 i64) (old-wl i64) (val any)) -> FsOutcome
+    (if (fx< (string-length payload) 0) (put-commit-inline-fast orig st-b sp space-id oid om cid ents1 flrs1 lbls1 payload plen noid used1 old-wl val)
       (let* ((spc sp)
            (es0 (spacestate-entries sp)) (snps (spacestate-snapshots sp)) (fcs0 (spacestate-fences spc))
            (wc0 (fsstore-wire-cache st-b)) (wce (get wc0 space-id))
@@ -721,25 +723,25 @@
            (tr1 (cond ((fx= (map-len es0) 0) (make-entriestrie om-hash oid nil))
                       ((not (null tr-w)) (os-fs-trie-put tr-w oid om-hash 0))
                       (t (os-fs-trie-from-entries ents1 (map)))))
-           (el1 (cond ((fx= (map-len es0) 0) om-len) ((fx>= el0 0) (fx+ el0 om-len)) (t (os-fs-entries-wire-len ents1))))
+           (el1 (cond ((fx= (map-len es0) 0) om-len) ((fx>= el0 0) (fx+ (fx- el0 old-wl) om-len)) (t (os-fs-entries-wire-len ents1))))
            (sc1 (if (fx= (map-len snps) 0) nil (os-fs-snap-cache-step sc0 snps es0 ents1 (if (has es0 oid) (list oid) nil))))
            (sb1 (if (null sc1) 0 (fx+ (snapcache-meta-len sc1) (snapcache-delta sc1))))
            (sg1 (fx+ (spacestate-space-gen sp) 1))
            (froot (if (fx= (map-len fcs0) 0) (os-fs-empty-trie-cid) (os-fs-fences-root fcs0)))
            (root1 (os-fs-space-root-cid space-id sg1 (spacestate-root-cid sp) (entriestrie-h tr1) froot))
-           (sp1 (os-fs-sp-commit sp sg1 (fx+ oid 1) root1 (fx+ (spacestate-used-bytes sp) plen) sb1 ents1 flrs1 lbls1 fcs0 (spacestate-sync-peers spc)))
+           (sp1 (os-fs-sp-commit sp sg1 noid root1 used1 sb1 ents1 flrs1 lbls1 fcs0 (spacestate-sync-peers spc)))
            (wce1 (vec ents1 el1 tr1 sc1))
            (sps1 (put (fsstore-spaces st-b) space-id sp1))
            (blobs1 (put (fsstore-blobs st-b) cid payload))
-           (out (os-fs-publish-single-fast st-b wce1 oid -2 space-id om-pref sps1 sp sp1 blobs1 (fsstore-next-snap-id st-b) oid cid (fx+ 134 om-len) plen)))
+           (out (os-fs-publish-single-fast st-b wce1 oid -2 space-id om-pref sps1 sp sp1 blobs1 (fsstore-next-snap-id st-b) val cid (fx+ 134 om-len) plen)))
       (keep-caps-on-clean orig
         (if (fx>= (fsoutcome-kind out) 0) out
-          (let* ((pre (os-fs-encode-commit-inline-prefix sg1 (spacestate-root-cid sp) root1 (fx+ oid 1) (spacestate-obj-epoch spc)
+          (let* ((pre (os-fs-encode-commit-inline-prefix sg1 (spacestate-root-cid sp) root1 noid (spacestate-obj-epoch spc)
                         (spacestate-min-cls spc) (if (spacestate-sync-enabled spc) 1 0) (spacestate-snap-op-seq sp) om-pref plen))
                  (pl (strbuf-to-str (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ (string-length pre) (fx+ plen 8))) pre) payload) 0))))
             (os-fs-publish-atomic (os-fs-store-with-wire-cache st-b (put wc0 space-id (vec ents1 el1 tr1 sc1 flrs1 (list oid)))) nil (list (make-logrecord 2 0 0 space-id pl))
-              sps1 blobs1 (fsstore-next-space-id st-b) (fsstore-next-snap-id st-b) oid nil
-              (mk-commit-rebuilder space-id sp1 nil (put (map) cid payload) (list (make-commitop 1 om 1 payload 0)) nil oid nil))))))))
+              sps1 blobs1 (fsstore-next-space-id st-b) (fsstore-next-snap-id st-b) val nil
+              (mk-commit-rebuilder space-id sp1 nil (put (map) cid payload) (list (make-commitop 1 om 1 payload 0)) nil val nil))))))))
   ;; Phase 2 commit for os-fs-create: builds Merkle tree, updates trie/wire-cache and publishes atomically.
   (def- create-commit ((st FsStore) (cap acc/CapRecord) (sp SpaceState) (caller-dom i64) (now-ms i64)
                        (space-id i64) (type-bit i64) (eff-cls i64) (eff-sinks i64) (eff-fgn i64)
@@ -764,7 +766,7 @@
                    (lbls1 (if (fx= (len label) 0) (spacestate-labels sp)
                             (put (spacestate-labels sp) (os-fs-label-key caller-dom label) oid))))
               (if fast-inl
-                (create-commit-inline-fast st st-b sp space-id oid om cid ents1 flrs1 lbls1 payload plen)
+                (put-commit-inline-fast st st-b sp space-id oid om cid ents1 flrs1 lbls1 payload plen (fx+ oid 1) (fx+ (spacestate-used-bytes sp) plen) 0 oid)
                 (let* ((use-inl (and (fx<= plen 4096) (fx= (len nodes) 1)))
                        (cop (make-commitop 1 om (if use-inl 1 0) (if use-inl payload "") 0))
                        (blobs1 (os-fs-store-put-nodes nodes (fsstore-blobs st-b)))
@@ -890,9 +892,12 @@
                     (blobs1 (if has-pl (os-fs-store-put-nodes nodes (fsstore-blobs st-b)) (fsstore-blobs st-b)))
                     (nblobs (if has-pl (os-fs-store-put-nodes nodes (map)) (map)))
                     (brecs (if (or (not has-pl) use-inl) nil (os-fs-blob-nodes-recs nodes space-id nil)))
-                    (out (publish-single-op st st-b space-id sp ents1 flrs1 (spacestate-labels sp) (spacestate-fences sp)
-                                            (spacestate-sync-peers sp) (spacestate-next-obj-id sp) used1 obj-id om1
-                                            (os-fs-obj-meta-wire-len old) cop nil brecs blobs1 nblobs om1)))
+                    (out (if (and use-inl (not has-hot))
+                           (put-commit-inline-fast st st-b sp space-id obj-id om1 cid1 ents1 flrs1 (spacestate-labels sp) pl-str sz1
+                                                   (spacestate-next-obj-id sp) used1 (os-fs-obj-meta-wire-len old) om1)
+                           (publish-single-op st st-b space-id sp ents1 flrs1 (spacestate-labels sp) (spacestate-fences sp)
+                                              (spacestate-sync-peers sp) (spacestate-next-obj-id sp) used1 obj-id om1
+                                              (os-fs-obj-meta-wire-len old) cop nil brecs blobs1 nblobs om1))))
                (if has-hot (scrub-hot-obj out space-id obj-id) out))))))))
   ;; Private worker for object metadata/payload update (phase-split to minimize live GC roots per frame).
   (def- update-impl ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)

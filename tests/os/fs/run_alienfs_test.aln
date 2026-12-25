@@ -3651,6 +3651,96 @@
     (and (os-fs-outcome-ok-p sn64) (not (os-fs-outcome-ok-p sn65)) (equal (fsoutcome-err sn65) "ERR_QUOTA: exceeded") (not (fsstore-quarantined (fsoutcome-store sn65)))
          (res/ok-p rmnt) (not (fsstore-quarantined stM)) (fsstore-promoted-rw stM) (fx= (len (spacestate-entries spM)) 65) (fx= (len (spacestate-snapshots spM)) 1))))
 
+;; True iff two outcomes agree on kind, error, value, media bytes, superblock seq, Space root, ids, used bytes, caps, labels and entry length.
+(def- same-durable-p ((a FsOutcome) (b FsOutcome)) -> bool
+  (let* ((sa (fsoutcome-store a)) (sb (fsoutcome-store b))
+         (pa (get (fsstore-spaces sa) 1)) (pb (get (fsstore-spaces sb) 1)))
+    (and (fx= (fsoutcome-kind a) (fsoutcome-kind b)) (equal (fsoutcome-err a) (fsoutcome-err b)) (equal (fsoutcome-val a) (fsoutcome-val b))
+         (equal (simmedia-bytes (fsstore-media sa)) (simmedia-bytes (fsstore-media sb)))
+         (fx= (superblock-sb-seq (fsstore-sb sa)) (superblock-sb-seq (fsstore-sb sb)))
+         (equal (spacestate-root-cid pa) (spacestate-root-cid pb))
+         (fx= (spacestate-next-obj-id pa) 4) (fx= (spacestate-next-obj-id pb) 4)
+         (fx= (spacestate-used-bytes pa) (spacestate-used-bytes pb))
+         (equal (fsstore-cap-table sa) (fsstore-cap-table sb))
+         (fx= (map-get-or (spacestate-labels pa) (os-fs-label-key 3 "small") 0) 2) (equal (spacestate-labels pa) (spacestate-labels pb))
+         (fx= (at (get (fsstore-wire-cache sa) 1) 1) (os-fs-entries-wire-len (spacestate-entries pa))))))
+
+;; Apply each (sealed tags payload) update to object 2 in both stores, requiring parity and the new ObjectMeta as value after every
+;; step. The second store holds an open stream, which sends its final publish through the general path. Returns the final media
+;; SHA-256 in hex, or the failing step.
+(def- update-lockstep ((fast FsStore) (gen FsStore) (cs i64) (i i64) (ups (list (vec any)))) -> str
+  (if (null ups) (s/bytes-to-hex (sha256 (simmedia-bytes (fsstore-media fast))))
+    (let* ((u (car ups))
+           (go (lambda ((st FsStore)) -> FsOutcome
+                 (os-fs-update st cs 3 (fx+ 400 i) 1 2 0 1 (at u 0) (at u 1) (map) (at u 2))))
+           (a (funcall go fast)) (b (funcall go gen)) (st1 (fsoutcome-store a)))
+      (if (and (same-durable-p a b) (fx= (len (fsstore-pinned-views (fsoutcome-store b))) 1)
+               (or (not (os-fs-outcome-ok-p a)) (equal (fsoutcome-val a) (get (spacestate-entries (get (fsstore-spaces st1) 1)) 2))))
+        (update-lockstep st1 (fsoutcome-store b) cs (fx+ i 1) (cdr ups))
+        (cat "step " (str i))))))
+
+;; A one-shot capability survives a refusal before it is burned (quota) and one after (media write not issued), authorizes
+;; exactly one inline update, and is then spent. Refused updates leave the media bytes unchanged.
+(def- oneshot-update-ok-p ((st0 FsStore) (cs i64)) -> bool
+  (let* ((rd (res/ok-val (os-fs-cap-derive st0 cs 3 350 (acc/make-caprecord 0 0 0 0 0 0 1 0 3 1 "" 3 1 1 1 2 4095 15 0 1 2 "" 0 t) 0)))
+         (st (car rd)) (os (acc/caprecord-slot-id (cdr rd)))
+         (up (lambda ((s FsStore) (pl str)) -> FsOutcome (os-fs-update s os 3 360 1 2 0 1 0 nil (map) pl)))
+         (kept (lambda ((o FsOutcome)) -> bool
+                 (and (fx= (fsoutcome-kind o) 1) (acc/caprecord-active (get (fsstore-cap-table (fsoutcome-store o)) os))
+                      (equal (simmedia-bytes (fsstore-media (fsoutcome-store o))) (simmedia-bytes (fsstore-media st))))))
+         (big (funcall up st (s/repeat "q" 65537)))
+         (late (funcall up (os-fs-set-media st (os-fs-sim-set-fault (fsstore-media st) "write-not-issued" 0)) "late"))
+         (st-l (fsoutcome-store late))
+         (one (funcall up (os-fs-set-media st-l (os-fs-sim-clear-fault (fsstore-media st-l))) "once"))
+         (two (funcall up (fsoutcome-store one) "twice")))
+    (and (equal (fsoutcome-err big) "ERR_QUOTA: exceeded") (funcall kept big) (funcall kept late)
+         (os-fs-outcome-ok-p one) (not (os-fs-outcome-ok-p two)) (equal (fsoutcome-err two) "ERR_RIGHTS: denied")
+         (equal (simmedia-bytes (fsstore-media (fsoutcome-store one))) (simmedia-bytes (fsstore-media (fsoutcome-store two)))))))
+
+;; True iff `o` succeeded and returned the ObjectMeta now stored for `oid`.
+(def- returns-meta-p ((o FsOutcome) (oid i64)) -> bool
+  (and (os-fs-outcome-ok-p o) (equal (fsoutcome-val o) (get (spacestate-entries (get (fsstore-spaces (fsoutcome-store o)) 1)) oid))))
+
+;; Replace object `oid` with `n` distinct 1 KiB payloads, stopping at the first failure or wrong return value; the small ring
+;; compacts along the way, so this also covers commits rebuilt after compaction.
+(def- replace-loop ((st FsStore) (cs i64) (oid i64) (i i64) (n i64)) -> FsOutcome
+  (let ((o (os-fs-update st cs 3 (fx+ 500 i) 1 oid 0 1 0 nil (map) (cat (str (fx+ 100000 i)) (s/repeat "r" 1018)))))
+    (if (or (fx>= (fx+ i 1) n) (not (returns-meta-p o oid))) o
+      (replace-loop (fsoutcome-store o) cs oid (fx+ i 1) n))))
+
+;; Inline updates must store the same bytes on the fast and general paths, and compaction must keep both a real Merkle
+;; tree and a 68-byte leaf shaped like a two-child node.
+(def- check-update-fast-and-gc-shape () -> bool !io
+  (let* ((be (os-fs-make-ram-backend 4096 16 131072)) (st0 (fmt-doms be 131072 (mk-uuid16) "upd" "kernel" "app"))
+         (rm (res/ok-val (os-fs-mint-root-cap (fsoutcome-store (os-fs-create-space st0 1 "upd" 3 0 nil nil 65536 32768 32 4 16384 4096)) 1)))
+         (cs (acc/caprecord-slot-id (cdr rm)))
+         (big (cat (s/repeat "A" 4096) (s/repeat "B" 904)))
+         (mimic (cat (bytes-byte 2) (cat (s/repeat (bytes-byte 0) 3) (s/repeat "M" 64))))
+         (mk (lambda ((st FsStore) (nm str) (tags (list str)) (pl str)) -> FsStore
+               (fsoutcome-store (os-fs-create st cs 3 300 1 1 0 1 0 nm tags (map) pl))))
+         (s1 (funcall mk (car rm) "big" nil big)) (s2 (funcall mk s1 "small" (list "alpha" "beta") "v0"))
+         (s3 (funcall mk s2 "mimic" nil mimic))
+         (snp (fsoutcome-store (os-fs-snapshot-create s3 cs 3 310 1 "snap")))
+         (pin (lambda ((st FsStore)) -> FsStore (car (res/ok-val (os-fs-open-stream st cs 3 320 1 3 0)))))
+         (ups (list (vec 0 (list "alpha" "beta") "v1") (vec 0 nil (s/repeat "x" 1024)) (vec 0 nil (s/repeat "x" 1024))
+                    (vec 0 (list "gamma") "") (vec 0 nil (s/repeat "z" 4096)) (vec 1 nil "sealed") (vec 0 nil "denied")))
+         (d1 (update-lockstep s3 (funcall pin s3) cs 0 ups)) (d2 (update-lockstep snp (funcall pin snp) cs 0 ups))
+         ;; Digests recorded with the pre-change os-fs-update, which always used publish-single-op.
+         (par (chk (equal d1 "e3647ee4feab24039da02c722f9b797139f7b38cc3ae1595f9de1ee41201e7b4") (cat "inline update media matches the original update path: " d1) t))
+         (par2 (chk (equal d2 "2acdd78cbbd415f2074d39eb5b1afd055508f277c2acabc4a7f6b529b375465e") (cat "inline update media with a live snapshot: " d2) t))
+         (par3 (chk (oneshot-update-ok-p s3 cs) "one-shot cap: kept on refusal, spent by one inline update" t))
+         (o-r (replace-loop s3 cs 2 0 300)) (st-r (fsoutcome-store o-r))
+         (o-c (os-fs-compact st-r)) (st-c (fsoutcome-store o-c))
+         (rmnt (os-fs-mount be (fsstore-media st-c) 1 nil 0 "upd-r" (fsstore-domains st-c) nil nil nil 4096))
+         (rd (lambda ((st FsStore) (oid i64)) -> str (let ((r (os-fs-store-read-blob-bytes st (objectmeta-cid (get (spacestate-entries (get (fsstore-spaces st) 1)) oid)))))
+                                                       (if (res/ok-p r) (res/ok-val r) "")))))
+    (and par par2 par3
+         (chk (and (returns-meta-p o-r 2) (fx> (superblock-ckpt-seq (fsstore-sb st-r)) 0) (os-fs-outcome-ok-p o-c) (res/ok-p rmnt)) "300 inline replacements, compaction and remount" t)
+         (chk (let ((m (res/ok-val rmnt)))
+                (and (equal (funcall rd m 1) big) (equal (funcall rd m 3) mimic)
+                     (equal (sub (funcall rd m 2) 0 6) "100299") (fx= (len (funcall rd m 2)) 1024)))
+              "compaction keeps a two-chunk Merkle blob, a node-shaped leaf and the last replacement" t))))
+
 ;; Run all AlienFS core, HAL, CoW, fast-log, compaction, service, replay, and tier-1 quota tests.
 (def xa-cli-main () -> i64 (!io !actors !try)
   (let* ((ok1 (test-golden-vectors))
@@ -3669,8 +3759,9 @@
                          (check-bigo-wire-log-parity)
                          (check-incremental-trie-and-replay)
                          (check-t1-snap-cap-64))
-                    "0:PAD fast-path, slot-stride, O(N) place-frames-loop/union-i64, 4-part CKPT_PART & incremental EntriesTrie/replay parity" t)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12)
+                    "0:PAD fast-path, slot-stride, O(N) place-frames-loop/union-i64, 4-part CKPT_PART & incremental EntriesTrie/replay parity" t))
+         (ok13 (check-update-fast-and-gc-shape)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13)
       (progn
         (print "[PASS] run_alienfs_test: Golden vectors, HAL D1/D2(i..l), NOR crash/rollover, CoW/PolicyFloor/GC, Broker Sink-16, Fast Logs, Stage-2 Compaction & AlienPic T1 Demo OK")
         0)
