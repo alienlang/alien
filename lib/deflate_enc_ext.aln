@@ -401,7 +401,7 @@
                                       (bytes-u32-at s (fx+ i (fx- base 3)))))))
                (bd5 (fxand b5 65535))
                (bl5a (if (and (fx> bd5 0) (fx< bd5 65535)) (fxshr b5 16) 0))
-               (bl5 (if (and (fx<= nice 52) (fx= bl5a 52)) (h/match-len s (fx- i bd5) i 52 (h/imin (fx- n i) 258)) bl5a))
+               (bl5 (if (and (fx= bl5a 52) (fx<= nice 52)) (h/match-len s (fx- i bd5) i 52 (h/imin (fx- n i) 258)) bl5a))
                (use3 (and (fx= bl5 0) (fx> d3 0) (or (fx= d4 0) (fx>= (fxshr (fx- d4 1) 6) (h/imax 4 (fx- d3 1))))))
                (bl (cond ((fx> bl5 0) bl5) (use3 3) ((fx> d4 0) 4) (t 0)))
                (bd (cond ((fx> bl5 0) bd5) (use3 d3) (t d4)))

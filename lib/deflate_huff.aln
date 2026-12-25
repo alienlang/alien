@@ -11,7 +11,7 @@
 
 (module deflate_huff
   (export imin imax rev15 bit-len len-base len-extra dist-base dist-extra cl-order
-          len-code dist-code match-sym match-sym-u8 near-match-tok level-cfg match-len
+          len-code dist-code match-sym match-sym-u8 near-match-tok level-cfg match-word match-len match-len-258
           zero-range! copy-range! huff-plan! huff-plan-u8! huff-plan-tallied-u8! huff-plan-utoks-split!
           ensure-u8! ensure-u8-pad! u8-put-hdr! u8-written u8-next-bb u8-next-bc tvec->str
           append-suffix-u8! finish-u8-chunks
@@ -109,39 +109,37 @@
         (fx+ (fxshl (fx- (fx- ln 3) 255) 23) (fxor (fxshl di 13) extra)))
       (match-sym-u8 ln dist)))
 
-  ;; 4-param 32B/8B/1B u64-xor prefix scanner over s[p..] vs s[q..] for at most rem bytes; returns unmatched tail length.
-  (def- match-len-rem ((s str) (p i64) (q i64) (rem i64)) -> i64
-    (cond
-      ((fx>= rem 32)
-       (let ((x0 (u64-xor (bytes-u64-at s p) (bytes-u64-at s q))))
-         (if (u64= x0 0)
-           (let ((x1 (u64-xor (bytes-u64-at s (fx+ p 8)) (bytes-u64-at s (fx+ q 8)))))
-             (if (u64= x1 0)
-               (let ((x2 (u64-xor (bytes-u64-at s (fx+ p 16)) (bytes-u64-at s (fx+ q 16)))))
-                 (if (u64= x2 0)
-                   (let ((x3 (u64-xor (bytes-u64-at s (fx+ p 24)) (bytes-u64-at s (fx+ q 24)))))
-                     (if (u64= x3 0)
-                       (match-len-rem s (fx+ p 32) (fx+ q 32) (fx- rem 32))
-                       (fx- (fx- rem 24) (fxshr (i64-ctz x3) 3))))
-                   (fx- (fx- rem 16) (fxshr (i64-ctz x2) 3))))
-               (fx- (fx- rem 8) (fxshr (i64-ctz x1) 3))))
-           (fx- rem (fxshr (i64-ctz x0) 3)))))
-      ((fx>= rem 8)
-       (let ((x (u64-xor (bytes-u64-at s p) (bytes-u64-at s q))))
-         (if (u64= x 0) (match-len-rem s (fx+ p 8) (fx+ q 8) (fx- rem 8)) (fx- rem (fxshr (i64-ctz x) 3)))))
-      ((fx<= rem 0) 0)
-      ((fx= (byte s p) (byte s q)) (match-len-rem s (fx+ p 1) (fx+ q 1) (fx- rem 1)))
-      (t rem)))
+  ;; Compares 8 bytes at offset k of s[p..] and s[q..] (n bytes matched before k = 0): next on equality, else the length.
+  (defmacro match-word (s p q n k next)
+    `(let ((x# (u64-xor (bytes-u64-at ,s (fx+ ,p ,k)) (bytes-u64-at ,s (fx+ ,q ,k)))))
+       (if (u64= x# 0) ,next (fx+ (fx+ ,n ,k) (fxshr (i64-ctz x#) 3)))))
 
-  ;; Common prefix length of s[a..] and s[b..] from k up to mx: 8B fast path + 4-param 32B/iter scanner.
+  ;; Bytewise match length from k up to mx (mx when k >= mx) for windows near the end of s.
+  (def- match-tail ((s str) (a i64) (b i64) (k i64) (mx i64)) -> i64
+    (cond ((fx>= k mx) mx)
+          ((fx= (byte s (fx+ a k)) (byte s (fx+ b k))) (match-tail s a b (fxand (fx+ k 1) 2147483647) mx))
+          (t k)))
+
+  ;; Match length from q (p < q) in 64-byte windows up to e + 64; a partial last step rechecks the window at e. The
+  ;; guards prove both windows, so no load has its own bounds check. The mask is a no-op (positions are i32).
+  (def- match-end ((s str) (p i64) (q i64) (e i64) (b i64)) -> i64
+    (if (or (fx< q 0) (fx> q (fx- (len s) 64)) (fx< p 0) (fx> p (fx- (len s) 64)) (fx> q e))
+      (cond ((fx<= q e) (fx- q b))
+            ((fx< (fx- q e) 64) (match-end s (fx- p (fx- q e)) e e b))
+            (t (fx- (fx+ e 64) b)))
+      (match-word s p q (fx- q b) 0 (match-word s p q (fx- q b) 8
+        (match-word s p q (fx- q b) 16 (match-word s p q (fx- q b) 24
+          (match-word s p q (fx- q b) 32 (match-word s p q (fx- q b) 40
+            (match-word s p q (fx- q b) 48 (match-word s p q (fx- q b) 56
+              (match-end s (fx+ p 64) (fxand (fx+ q 64) 2147483647) e b)))))))))))
+
+  ;; Common prefix length of s[a..] and s[b..] from k up to mx (b + mx <= len(s)).
   (def match-len ((s str) (a i64) (b i64) (k i64) (mx i64)) -> i64
-    (let ((rem (fx- mx k)))
-      (if (fx>= rem 8)
-        (let ((x0 (u64-xor (bytes-u64-at s (fx+ a k)) (bytes-u64-at s (fx+ b k)))))
-          (if (u64= x0 0)
-            (fx- mx (match-len-rem s (fx+ a (fx+ k 8)) (fx+ b (fx+ k 8)) (fx- rem 8)))
-            (fx+ k (fxshr (i64-ctz x0) 3))))
-        (fx- mx (match-len-rem s (fx+ a k) (fx+ b k) rem)))))
+    (if (and (fx< a b) (fx<= k (fx- mx 64))) (match-end s (fx+ a k) (fx+ b k) (fx+ b (fx- mx 64)) b) (match-tail s a b k mx)))
+
+  ;; match-len for mx = 258 and k <= 194 when b + 258 <= len(s).
+  (def match-len-258 ((s str) (a i64) (b i64) (k i64)) -> i64
+    (fxand (match-end s (fx+ a k) (fx+ b k) (fx+ b 194) b) 511))
 
   ;; Narrows a masked small u64 value (< 2^60) to i64 with zero runtime overhead under --strict-types.
   (defmacro u64->fx (x)
