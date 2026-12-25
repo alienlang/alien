@@ -1,0 +1,61 @@
+;;; Typed Alien-S host policy of the K1 VMM: the fail-closed KVM_EXIT_IO port rules, overflow-safe kvm_run payload
+;;; bounds, strict command-line values and page rounding. Linked into the VMM by kvm_build.aln (before kvm_vmm_*.aln)
+;;; and, through the C ABI in kvm_policy.h, into tests/os/kvm_policy_probe.aln.
+
+;; Diagnostic of each I/O class, one line per class (the test suite matches these strings).
+(const-bytes K1_IO_REASONS "modeled diagnostic write
+access to an unmodeled I/O port
+disallowed I/O port direction
+disallowed I/O access width or count
+")
+
+;; Classifies one KVM_EXIT_IO: 0 the modeled one-byte OUT to the 0xe9 diagnostic port, else 1 port, 2 direction, 3 shape.
+(def k1_classify ((port i64) (dir i64) (size i64) (count i64)) -> i64
+  (if (!= port 0xe9) (return 1))
+  (if (!= dir 1) (return 2))
+  (if (or (!= size 1) (!= count 1)) (return 3))
+  (return 0))
+
+;; Copies the diagnostic of class cls to out at pos; returns its length.
+(def k1_reason ((out (slice u8 mut)) (pos i64) (cls i64)) -> i64
+  (let ((i i64 0) (line i64 0) (n i64 0))
+    (while (and (< i (len K1_IO_REASONS)) (<= line cls))
+      (let ((c i64 (at K1_IO_REASONS i)))
+        (if (= c 10)
+          (set! line (+ line 1))
+          (if (= line cls)
+            (progn (put! out (+ pos n) c) (set! n (+ n 1))))))
+      (set! i (+ i 1)))
+    (return n)))
+
+;; Offset of the I/O payload inside the kvm_run mapping (struct kvm_run is 2352 bytes), or -1 when any byte is outside.
+(def k1_payload ((run (slice u8))) -> i64
+  (if (or (slice-null? run) (< (len run) 2352)) (return -1))
+  (let ((bytes i64 (* (at run 33) (load-u32 run 36))) (off i64 (load-u64 run 40)))
+    (if (or (= bytes 0) (u< off 2352) (u> off (len run)) (u> bytes (- (len run) off))) (return -1))
+    (return off)))
+
+;; 1 unless the argument is missing, empty or option-like (for example `--kernel --kvm-dev`).
+(def k1_path_arg ((s (slice u8))) -> i64
+  (if (or (slice-null? s) (<= (len s) 0)) (return 0))
+  (return (if (= (at s 0) 45) 0 1)))
+
+;; Parses a strict unsigned decimal in [lo, hi] into the u64 at out[pos]; returns 0 and leaves out alone on signs,
+;; blanks, junk, overflow or range errors.
+(def k1_parse_u64 ((s (slice u8)) (lo i64) (hi i64) (out (slice u8 mut)) (pos i64)) -> i64
+  (if (or (slice-null? s) (slice-null? out) (<= (len s) 0) (u> lo hi)) (return 0))
+  (let ((v i64 0) (i i64 0))
+    (while (< i (len s))
+      (let ((d i64 (- (at s i) 48)))
+        (if (or (u> d 9) (u> v (udiv (- -1 d) 10))) (return 0))
+        (set! v (+ (* v 10) d)))
+      (set! i (+ i 1)))
+    (if (or (u< v lo) (u> v hi)) (return 0))
+    (put-u64! out pos v)
+    (return 1)))
+
+;; Exact 4 KiB page floor and overflow-safe page ceiling (all ones when the ceiling would wrap).
+(def k1_page_down ((a i64)) -> i64 (return (bit-and a -4096)))
+(def k1_page_up ((a i64)) -> i64
+  (if (u> a -4096) (return -1))
+  (return (bit-and (+ a 4095) -4096)))

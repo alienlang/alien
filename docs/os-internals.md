@@ -303,7 +303,7 @@ Verification gates:
 - **`tests/os/os_ref_index_diff.aln`**: 0 diffs between the indexed kernel and the scan-based reference of section 6.3 and 9.3 rules, plus a scripted lockstep probe of every rule on indexed and unindexed states.
 - **Additional suites & lints**:
   - Runtime & Wasm: `test_os_native.aln`, `test_os_fuzz.aln`, `test_os_wasm.aln`, `tests/os/os_wasm_live_test.aln` (60-iteration GC-pressure stress).
-  - Formal & hygiene: `tests/run_os_formal_test.aln` (38/38 headline invariants, `0 sorry`, 382 source anchors for T19..T38; see [`docs/os-formal.md`](os-formal.md)), `alien-fmt --check`, `alien-test --only 0`, `sync-doc-links.aln --check`, and `node --check`.
+  - Formal & hygiene: `tests/run_os_formal_test.aln` (38/38 headline invariants, `0 sorry`, 390 source anchors for T19..T38; see [`docs/os-formal.md`](os-formal.md)), `alien-fmt --check`, `alien-test --only 0`, `sync-doc-links.aln --check`, and `node --check`.
 
 ---
 

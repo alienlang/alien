@@ -1,0 +1,600 @@
+;;; Typed Alien-S base of the K1 VMM: the shared arena, message table, text output, errors and small syscall helpers.
+;;; kvm_build.aln concatenates kvm_policy.aln, kvm_vmm_sys.aln, kvm_vmm_load.aln, kvm_vmm_guest.aln, kvm_vmm_bench.aln
+;;; into one module and compiles it with --alien-s --target x86-64-linux --allow-syscall --allow-static-mut.
+;;;
+;;; All state lives in one arena `io` that kvm_os_bench.c passes with its address `ioa` (Typed Alien-S cannot turn a
+;;; slice into a system-call address yet):
+;;;   0x0000 K1 state words            0x0400 host descriptor table, 9 x 64 B   0x0800 GS block for Alien-S direct calls
+;;;   0x0a00 message arguments         0x0a80 timespecs and pipe buffers        0x0b00 struct kvm_regs of the last halt
+;;;   0x0ba0 struct kvm_msrs, 1 entry  0x0c00 two struct kvm_sregs              0x0e80 struct stat and ioctl arguments
+;;;   0x1000 host kernel state         0x1c00 two Img records                   0x1e00 .k1_layout copy, 0x1ec0 k1_user
+;;;   0x1f40 constant path             0x1f80 --timeout message 0x2000 output line, 4 KiB
+;;;   0x3000 offsets and /proc text    0x8000 live plan, 0x8800 --kernel plan
+;;;   0x9000 leaf-check buffers        0xa000 struct kvm_cpuid2, 4096 entries, up to 0x33000
+;;; A plan is {span count, 8 x {lo, hi, file_hi, file offset, flags}} and, at +0x400, the p_flags of each image page.
+;;;
+;;; Results: >= 0 is success. -1 means the failure is already reported and K1.code is the exit status. Any other
+;;; negative value is k1_err (message id << 12 | errno), which k1_step prints like perror and exits with 1.
+
+(struct-layout W19 (w0 u64) (w1 u64) (w2 u64) (w3 u64) (w4 u64) (w5 u64) (w6 u64) (w7 u64) (w8 u64) (w9 u64)
+  (w10 u64) (w11 u64) (w12 u64) (w13 u64) (w14 u64) (w15 u64) (w16 u64) (w17 u64) (w18 u64))
+
+(struct-layout K1
+  ;; Shared with kvm_os_bench.c (type Arena): five {address, length} windows it passes to every k1_step, the requested
+  ;; call, timed results, link and auxv facts, and the C handler (0..8) and leaf (9..18) addresses of both rival arms.
+  (mem u64) (mem_n u64) (run u64) (run_n u64) (live u64) (live_n u64) (snap u64) (snap_n u64) (args u64) (args_n u64)
+  (fn u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (cycles u64) (wall u64)
+  (layout u64) (user u64) (ehdr u64) (phdr u64) (phnum u64) (phent u64) (sanitized u64) (fns_inl W19) (fns_ipa W19)
+  ;; Control: current step, continuation of a run, exit status, --timeout expired, its message printed, length of the
+  ;; output line.
+  (step u64) (cont u64) (code u64) (expired u64) (told u64) (on u64)
+  ;; Command line. Paths are offsets into the argument strings (0 = not given).
+  (mode u64) (no_kvm u64) (io_case u64) (rounds u64) (cpu u64) (iters u64) (timeout u64) (kernel u64) (kvm_dev u64)
+  (elf u64) (off u64) (elf_b u64) (off_b u64)
+  ;; Images: size of the last opened file, --kernel snapshot, message ids of why there is no guest.
+  (fsize u64) (file u64) (file_n u64) (no_guest u64) (reason u64)
+  ;; Guest. wa and wb are the message ids of the current run's name.
+  (kvm_ok u64) (kvm u64) (vm u64) (vcpu u64) (khz u64) (umip u64) (lstar u64) (ndiag u64) (diag u64) (wa u64) (wb u64)
+  ;; Runs and checks.
+  (arm u64) (kind u64) (n u64) (sum u64) (mint u64) (t0 u64) (c0 u64) (i u64) (j u64) (k u64) (x u64) (h u64)
+  (fuzz u64) (guard u64) (sect u64) (probes u64)
+  (expect0 u64) (expect1 u64) (expect2 u64) (expect3 u64) (expect4 u64) (expect5 u64))
+
+;; One Alien-S image: mapping, file-backed size, mapped length, then the offsets of the 9 handlers, 10 leaves and
+;; os_ipra_mix in the order of K1_SYMS.
+(struct-layout Img (bytes u64) (size u64) (map_n u64) (off W19) (ipra u64))
+
+;; The .k1_layout record of kvm_os_bench.c.
+(struct-layout Lay (magic u64) (version u32) (size u32) (img_lo u64) (img_hi u64) (aos u64) (aosb u64) (user u64)
+  (user_stack u64) (mem_size u64) (state u64) (ktable u64) (idt u64) (exc u64) (kstack u64) (kstart u64) (syscall u64)
+  (raw u64) (exc_stubs u64) (exc_end u64) (io_entry u64) (user_lo u64) (user_hi u64))
+
+;; Message ids: (offsetof Msg name) is the line of K1_MSG. Lines take arguments from 0x0a00: %u and %d decimal, %x like
+;; C's %#x, %h 16 hex digits, %m a line id; %w is the current run's name and a final %. suppresses the newline.
+(struct-layout :packed Msg
+  (nl u8) (prog u8) (timeout u8) (usage u8) (usage_next u8) (usage_opts u8) (usage_bench u8) (usage_parity u8)
+  (usage_probe u8) (usage_io u8) (usage_end u8)
+  ;; modes
+  (bench u8) (parity u8) (probe u8) (witness u8) (io_test u8) (nosmap u8)
+  ;; arms (index = arm)
+  (arms u8) (arm1 u8) (arm2 u8) (arm3 u8) (arm4 u8) (arm5 u8) (arm6 u8) (arm7 u8) (arm8 u8)
+  ;; workloads (index = kind)
+  (kinds u8) (kind1 u8) (kind2 u8) (kind3 u8) (kind4 u8) (kind5 u8)
+  ;; host Linux operations
+  (linux u8) (linux1 u8) (linux2 u8) (linux3 u8) (linux4 u8) (linux5 u8) (linux6 u8) (linux7 u8) (linux8 u8)
+  ;; failing operations, printed with strerror
+  (sigaction u8) (sigmask u8) (sigalrm u8) (clock u8) (affinity u8) (query_pers u8) (prctl u8) (map_aos u8)
+  (seal_aos u8) (open_kvm u8) (kvm_api u8) (map_mem u8) (kvm_region u8) (kvm_vcpu u8) (kvm_msz u8) (map_run u8)
+  (kvm_cpuid u8) (get_sregs u8) (read_sregs u8) (att_sregs u8) (nosmap_sregs u8) (set_sregs u8) (kvm_xcrs u8)
+  (set_regs u8) (get_regs u8) (kvm_run u8) (fork u8) (waitpid u8) (pipe2 u8) (eventfd u8) (mmap u8) (map_guard u8)
+  (path u8)
+  ;; startup
+  (exec_pers u8) (stuck_clock u8) (needs_kvm u8) (no_kvm u8) (why_san u8) (why_pie u8) (dev_kvm u8) (no_dev u8)
+  (no_chr u8) (not_kvm u8) (no_api u8) (no_cpuid u8) (no_nx u8) (no_smep u8) (no_smap u8) (no_vm u8)
+  ;; image loaders
+  (load_embedded u8) (load_file u8) (load_why u8) (not_reg u8) (bad_aos u8) (bad_offsets u8) (e_embedded u8)
+  (e_open u8) (e_reg u8) (e_alloc u8) (e_short u8) (e_hdr u8) (e_phnum u8) (e_phoff u8) (e_wrap u8) (e_span u8)
+  (e_tls u8) (e_stack u8) (e_bits u8) (e_wx u8) (e_read u8) (e_perm u8) (e_filesz u8) (e_empty u8) (e_align u8)
+  (e_congr u8) (e_ident u8) (e_page0 u8) (e_ram u8) (e_low u8) (e_high u8) (e_order u8) (e_many u8) (e_page u8)
+  (e_headers u8) (e_entry u8) (e_lay_hdr u8) (e_lay_const u8) (e_lay_ring0 u8) (e_lay_idt u8) (e_lay_user u8)
+  (e_lay_live u8) (e_shdr u8) (e_shoff u8) (e_shstr u8) (e_shname u8) (e_shterm u8) (e_shdup u8) (e_shlay u8)
+  (e_nolay u8) (e_spans u8) (e_bytes u8)
+  ;; guest runs
+  (boot u8) (wit_sc u8) (wit_ud u8) (wit_pf u8) (wit_cr2 u8) (wit_umip u8) (set_msr u8) (get_msr u8) (io_reject u8)
+  (io_detail u8) (dir_in u8) (dir_out u8) (io_payload u8) (io_overflow u8) (bad_exit u8) (no_cont u8) (stopped u8)
+  (attest u8) (att_cr0 u8) (att_cr4 u8) (att_umip u8) (att_efer u8) (att_cr3 u8) (att_idtr u8) (att_gdtr u8)
+  (att_cpl0 u8) (att_gates u8) (final u8) (boot_state u8) (dirty_cpl0 u8) (wit_diag u8) (wit_leak u8) (wit_ok u8)
+  (wit_ok2 u8) (io_missed u8) (io_ok u8) (nosmap_ok u8) (ok u8)
+  ;; report lines
+  (m_kernel u8) (proc_cpu u8) (m_cpu_model u8) (vuln_dir u8) (m_vuln u8) (vulns u8) (vuln1 u8) (vuln2 u8) (vuln3 u8)
+  (m_cpu u8) (m_khz u8) (m_kvm u8) (m_prot u8) (umip u8) (m_idt u8) (m_image u8) (img_file u8) (img_embedded u8)
+  (skip u8) (sample u8) (layer0 u8) (group_linux u8) (linux_host u8)
+  ;; checks
+  (skip_u32 u8) (trap_bad u8) (trap_ok u8) (probes u8) (probe_u32 u8) (alien_trap u8) (ud2_trap u8) (c_inl u8)
+  (c_ipa u8) (aos u8) (leaf_alloc u8) (leaf_fail u8) (leaf_sect u8) (sect_lookup u8) (sect_epoch u8)
+  (sect_bitmap u8) (sect_ipc u8) (ipra_bad u8) (ipra_ok u8) (leaf_ok u8) (fuzz_bad u8) (fuzz_steps u8)
+  (fuzz_hash u8) (sum_bad u8) (sum_ok u8) (drift u8) (parity_ok u8) (parity_sum u8))
+
+(const-bytes K1_MSG "
+kvm_os_bench
+guest run timed out
+Usage: %.
+       %.
+[--kernel ELF] [--kvm-dev PATH] [--timeout 1..3600]
+ %m [--no-kvm] AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU [BEFORE_ELF BEFORE_OFFSETS]
+ %m --mode parity AOS_ELF AOS_OFFSETS ITERS CPU [BEFORE_ELF BEFORE_OFFSETS]
+ %m --mode probe|witness|nosmap AOS_ELF AOS_OFFSETS CPU
+ %m --mode io_test --io-case 0..4 AOS_ELF AOS_OFFSETS CPU
+  ROUNDS 1..99, ITERS 1000..50000000; exit 77 when a KVM-only mode has no usable /dev/kvm
+bench
+parity
+probe
+witness
+io_test
+nosmap
+hw_floor
+aos_kvm
+c_kvm
+c_noipa_kvm
+aos_before_kvm
+aos_direct
+c_direct
+c_noipa_direct
+aos_before_direct
+null
+cap_check
+frame_alloc_free
+pte_map
+ipc_send_recv
+cap_mint_check_revoke
+getpid
+clock_gettime_vdso
+clock_gettime_syscall
+eventfd_write_read
+pipe2_pingpong_8B
+pipe2_pingpong_64B
+mmap_munmap_4KiB
+fcntl_getfd
+mprotect_4KiB
+sigaction SIGALRM
+rt_sigprocmask SIGALRM
+setitimer
+clock_gettime
+sched_setaffinity
+query personality
+arch_prctl
+mmap Alien-S snapshot
+mprotect Alien-S snapshot RX
+open /dev/kvm
+KVM_GET_API_VERSION
+mmap guest memory
+KVM_SET_USER_MEMORY_REGION
+KVM_CREATE_VCPU
+KVM_GET_VCPU_MMAP_SIZE
+mmap kvm_run
+KVM_SET_CPUID2
+KVM_GET_SREGS
+KVM_GET_SREGS readback
+KVM_GET_SREGS attestation
+KVM_GET_SREGS nosmap
+KVM_SET_SREGS
+KVM_SET_XCRS
+KVM_SET_REGS
+KVM_GET_REGS
+KVM_RUN
+fork
+waitpid
+pipe2
+eventfd
+mmap
+mmap direct-leaf guard page
+
+READ_IMPLIES_EXEC is incompatible with an RW-only snapshot
+CLOCK_MONOTONIC_RAW does not advance
+%m mode needs KVM: %m
+--no-kvm
+sanitizer build (Ring-0 code cannot call the sanitizer runtime)
+executable not linked -no-pie at 0x400000
+/dev/kvm
+/dev/kvm not available
+KVM device is not a character device
+not a KVM device
+KVM API version != 12
+KVM_GET_SUPPORTED_CPUID failed
+KVM guest CPUID lacks required NX
+KVM guest CPUID lacks required SMEP
+KVM guest CPUID lacks required SMAP
+KVM_CREATE_VM failed
+cannot load ELF64 guest kernel (embedded): %m
+cannot load ELF64 guest kernel (%.
+): %m
+expected a bounded regular file: %.
+bad Alien-S image: %.
+malformed, unordered, or incomplete offsets: %.
+embedded image is not a non-PIE ELF64 x86-64 executable with headers at 0x400000
+cannot open kernel ELF image
+kernel image is not a regular file of a plausible size
+cannot allocate the kernel ELF snapshot
+short or concurrent-growth read on kernel ELF image
+invalid ELF64 header (expected ELF64 LSB x86-64 ET_EXEC)
+bad ELF64 program header count
+ELF64 program header table out of bounds
+ELF64 phdr file span overflows
+ELF64 phdr file span out of bounds
+unexpected PT_TLS segment
+executable PT_GNU_STACK
+PT_LOAD has unsupported p_flags bits
+W+X PT_LOAD segment
+PT_LOAD without PF_R
+unexpected PT_LOAD permission combination
+PT_LOAD filesz > memsz
+empty PT_LOAD segment
+PT_LOAD p_align is not a power of two >= 4096
+PT_LOAD p_offset not congruent to p_vaddr modulo p_align
+PT_LOAD not identity-linked (p_vaddr != p_paddr)
+PT_LOAD maps guest physical page 0
+PT_LOAD out of guest RAM
+PT_LOAD overlaps reserved low supervisor region
+PT_LOAD overlaps reserved Alien-S/user region
+PT_LOAD segments unsorted or overlapping
+too many PT_LOAD segments
+PT_LOAD segments with conflicting W/X share a 4 KiB page
+ELF and program headers are not file-backed by the PT_LOAD at 0x400000
+entry point not covered by file-backed executable PT_LOAD
+invalid guest layout metadata header
+guest layout constants disagree with this VMM
+guest Ring-0 entry stubs outside the file-backed executable PT_LOAD
+guest IDT stub table is not 32 x 16 bytes of file-backed executable code
+guest Ring-3 code is empty, exceeds its 2 MiB window, or is not file-backed executable
+guest layout metadata disagrees with the running VMM
+missing or invalid ELF64 section headers for .k1_layout
+ELF64 section header table out of bounds
+invalid ELF64 .shstrtab section
+ELF64 section name outside .shstrtab
+unterminated ELF64 section name
+duplicate .k1_layout metadata section
+invalid .k1_layout metadata section
+missing .k1_layout metadata section
+kernel PT_LOAD layout differs from the running VMM
+kernel read-only or executable bytes differ from the running VMM image
+boot
+witness/syscall
+witness/ud
+witness/pf
+witness/pf cr2
+witness/umip
+KVM_SET_MSRS failed for %x
+MSR %x readback failed (expected %x)
+%w: KVM_EXIT_IO rejected: %.
+ (port=%x dir=%m size=%u count=%u)
+in
+out
+%w: KVM_EXIT_IO payload outside the kvm_run mapping
+%w: guest diagnostic stream overflow
+%w rejected exit_reason=%u (HLT plus the modeled diagnostic port only)
+%w halted without consuming its single-use continuation
+%w guest stopped: rax=%x rdi=%x rip=%x vector=%x error=%x trap_rip=%x cs=%x rflags=%x cr2=%x
+%m attestation failed: %m (cr0=%x cr4=%x efer=%x)
+CR0.PG|WP|PE
+CR4.PAE|SMEP|SMAP[|UMIP]
+unexpected CR4.UMIP
+EFER.SCE|LME|LMA|NXE
+CR3
+IDTR
+GDTR
+CPL0 CS/SS at HLT
+32 exception gates
+final
+KVM SREGS did not retain the required boot state
+%w entered CPL0 with AC or DF set
+%w wrote %u unexpected diagnostic byte(s)
+flag-leak witness failed: dirty_traps=%u flag_leaks=%u
+witness ok idt_vectors=%u dirty_traps=%u flag_leaks=%u smep=1 smap=1 umip=%u umip_gp=%u umip_vec=%u%.
+ nxe=1 wp=1 sfmask=0x47700
+io_test case %u was not rejected
+io_test ok case=4 port=0xe9 diag=0x4b
+nosmap ok diag=49 idt_activated=0 cr4_smep=0 cr4_smap=0
+ok
+META kernel %.
+/proc/cpuinfo
+META cpu_model %.
+/sys/devices/system/cpu/vulnerabilities/%m%.
+META vuln_%m %.
+spectre_v2
+retbleed
+spec_rstack_overflow
+meltdown
+META cpu %u
+META tsc_khz %u
+META kvm %u
+META kvm_protections nxe,wp,smep,smap%m
+,umip
+META idt_vectors %u
+META guest_image %m
+kernel_file
+embedded
+SKIP %m
+SAMPLE %m %m %m %u %u %u %u %u %h
+layer0
+linux
+linux_host
+SKIP %m u32_range probe: baseline lacks direct leaf offsets
+trap probe %m/%m did not trap as expected (%u != %u)
+META trap_probe_%m_%m %m
+slice_bounds
+u32_range
+alien_s_trap
+ud2_trap
+c_inl
+c_ipa
+aos
+checked allocation syscall parity failed
+direct-leaf hardening check failed for %m
+%m leaf check failed for %m
+capability lookup guards
+epoch saturation
+bitmap bounds and idempotent free
+IPC descriptor bounds
+os_ipra_mix returned %d instead of 114701
+META os_ipra_mix 114701
+META leaf_security_checks pass
+differential fuzz mismatch for %m
+META fuzz_steps 200000
+META fuzz_hash %h
+checksum mismatch %m/%m: %h != %h
+META checksum_%m %h
+checksum drift %m/%m
+parity ok workloads=6 kvm_arms=%u direct_arms=%u trap_probes=%u fuzz=%h%.
+ %m=%h%.
+")
+
+;; ---- Text ----
+
+;; Offset of the first byte `stop` in s at or after p, or its length.
+(def- k1_find ((s (slice u8)) (p i64) (stop i64)) -> i64
+  (let ((i i64 p))
+    (while (and (< i (len s)) (!= (at s i) stop)) (set! i (+ i 1)))
+    (return i)))
+
+;; Offset of line id in K1_MSG.
+(def- k1_line ((id i64)) -> i64
+  (let ((p i64 0) (n i64 id))
+    (while (> n 0)
+      (if (= (at K1_MSG p) 10) (set! n (- n 1)))
+      (set! p (+ p 1)))
+    (return p)))
+
+;; Appends byte c to the output line; bytes beyond 4096 are dropped.
+(def- k1_putc ((io (slice u8 mut)) (c i64)) -> i64
+  (let ((n i64 (field-get K1 on io 0)))
+    (if (u< n 4096)
+      (progn (put! io (+ 0x2000 n) (bit-and c 255)) (field-put! K1 on io 0 (+ n 1))))
+    (return 0)))
+
+;; Appends line id verbatim.
+(def- k1_puts ((io (slice u8 mut)) (id i64)) -> i64
+  (let ((p i64 (call-leaf k1_line id)))
+    (while (!= (at K1_MSG p) 10)
+      (call-leaf k1_putc io (at K1_MSG p))
+      (set! p (+ p 1)))
+    (return 0)))
+
+;; Appends all of src.
+(def- k1_put_slice ((io (slice u8 mut)) (src (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i (len src))
+      (call-leaf k1_putc io (at src i))
+      (set! i (+ i 1)))
+    (return i)))
+
+;; Appends v in base 10 or 16 with at least `width` digits.
+(def- k1_put_num ((io (slice u8 mut)) (v i64) (base i64) (width i64)) -> i64
+  (let ((d i64 1) (w i64 1))
+    (while (or (u>= (udiv v d) base) (< w width))
+      (set! d (* d base))
+      (set! w (+ w 1)))
+    (while (> w 0)
+      (let ((c i64 (urem (udiv v d) base)))
+        (call-leaf k1_putc io (+ c (if (< c 10) 48 87))))
+      (set! d (udiv d base))
+      (set! w (- w 1)))
+    (return 0)))
+
+;; Appends one argument v for directive c.
+(def- k1_put_arg ((io (slice u8 mut)) (c i64) (v i64)) -> i64
+  (cond
+    ((= c 109) (call-leaf k1_puts io v))
+    ((= c 104) (call-leaf k1_put_num io v 16 16))
+    ((= c 120)
+     (if (!= v 0) (progn (call-leaf k1_putc io 48) (call-leaf k1_putc io 120)))
+     (call-leaf k1_put_num io v 16 1))
+    ((and (= c 100) (< v 0)) (call-leaf k1_putc io 45) (call-leaf k1_put_num io (- 0 v) 10 1))
+    (t (call-leaf k1_put_num io v 10 1)))
+  (return 0))
+
+;; Formats line id into the output line.
+(def- k1_fmt ((io (slice u8 mut)) (id i64)) -> i64
+  (let ((p i64 (call-leaf k1_line id)) (arg i64 0xa00))
+    (while (!= (at K1_MSG p) 10)
+      (let ((c i64 (at K1_MSG p)))
+        (if (!= c 37)
+          (call-leaf k1_putc io c)
+          (progn
+            (set! p (+ p 1))
+            (set! c (at K1_MSG p))
+            (cond
+              ((= c 46) (return 0))
+              ((= c 119)
+               (call-leaf k1_puts io (field-get K1 wa io 0))
+               (if (!= (field-get K1 wb io 0) 0)
+                 (progn (call-leaf k1_putc io 47) (call-leaf k1_puts io (field-get K1 wb io 0)))))
+              (t (call-leaf k1_put_arg io c (load-u64 io arg)) (set! arg (+ arg 8)))))))
+      (set! p (+ p 1)))
+    (call-leaf k1_putc io 10)
+    (return 0)))
+
+;; Writes n bytes at address a to fd. Like printf, a failing write is not an error.
+(def- k1_write ((fd i64) (a i64) (n i64)) -> i64
+  (let ((done i64 0))
+    (while (< done n)
+      (let ((r i64 (linux-syscall 1 fd (+ a done) (- n done))))
+        (cond
+          ((> r 0) (set! done (+ done r)))
+          ((!= r -4) (return r)))))
+    (return n)))
+
+;; Writes the output line to fd and empties it.
+(def- k1_flush ((io (slice u8 mut)) (ioa i64) (fd i64)) -> i64
+  (call-leaf k1_write fd (+ ioa 0x2000) (field-get K1 on io 0))
+  (field-put! K1 on io 0 0)
+  (return 0))
+
+;; Writes the output line and then the whole argument string at offset p, whatever its length, to stderr.
+(def- k1_put_path ((io (slice u8 mut)) (ioa i64) (args (slice u8)) (p i64)) -> i64
+  (call-leaf k1_flush io ioa 2)
+  (return (call-leaf k1_write 2 (+ (field-get K1 args io 0) p) (- (call-leaf k1_find args p 0) p))))
+
+;; Stores the first message arguments.
+(def- k1_set_args ((io (slice u8 mut)) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (put-u64! io 0xa00 a)
+  (put-u64! io 0xa08 b)
+  (put-u64! io 0xa10 c)
+  (put-u64! io 0xa18 d)
+  (return 0))
+
+;; Prints line id with up to three arguments on stdout.
+(def- k1_out ((io (slice u8 mut)) (ioa i64) (id i64) (a i64) (b i64) (c i64)) -> i64
+  (call-leaf k1_set_args io a b c 0)
+  (call-leaf k1_fmt io id)
+  (return (call-leaf k1_flush io ioa 1)))
+
+;; ---- Failures ----
+
+;; Starts a "kvm_os_bench: " message.
+(def- k1_prefix ((io (slice u8 mut))) -> i64
+  (call-leaf k1_puts io (offsetof Msg prog))
+  (call-leaf k1_putc io 58)
+  (return (call-leaf k1_putc io 32)))
+
+;; Ends the program with status code (see the results convention above).
+(def- k1_quit ((io (slice u8 mut)) (code i64)) -> i64 (field-put! K1 code io 0 code) (return -1))
+
+;; Reports "kvm_os_bench: <line id>" with the arguments already stored at 0x0a00 and fails with status 1.
+(def- k1_fail_args ((io (slice u8 mut)) (ioa i64) (id i64)) -> i64
+  (call-leaf k1_prefix io)
+  (call-leaf k1_fmt io id)
+  (call-leaf k1_flush io ioa 2)
+  (return (call-leaf k1_quit io 1)))
+
+;; Reports "kvm_os_bench: <line id>" with up to four arguments and fails with status 1.
+(def- k1_fail ((io (slice u8 mut)) (ioa i64) (id i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (call-leaf k1_set_args io a b c d)
+  (return (call-leaf k1_fail_args io ioa id)))
+
+;; Reports "kvm_os_bench: <line id><path><line tail>" and fails with status 1. `path` is an offset into args.
+(def- k1_fail_path ((io (slice u8 mut)) (ioa i64) (args (slice u8)) (id i64) (path i64) (tail i64) (a i64)) -> i64
+  (call-leaf k1_prefix io)
+  (call-leaf k1_fmt io id)
+  (call-leaf k1_put_path io ioa args path)
+  (call-leaf k1_set_args io a 0 0 0)
+  (call-leaf k1_fmt io tail)
+  (call-leaf k1_flush io ioa 2)
+  (return (call-leaf k1_quit io 1)))
+
+;; Error value of the failed operation id with syscall result r.
+(def- k1_err ((id i64) (r i64)) -> i64 (return (- 0 (bit-or (shl id 12) (bit-and (- 0 r) 4095)))))
+
+;; ---- --timeout ----
+
+;; Sets ITIMER_REAL to fire after secs seconds and then every second; 0 disarms it.
+(def- k1_set_timer ((io (slice u8 mut)) (ioa i64) (secs i64)) -> i64
+  (put-u64! io 0xe80 (if (= secs 0) 0 1))
+  (put-u64! io 0xe88 0)
+  (put-u64! io 0xe90 secs)
+  (put-u64! io 0xe98 0)
+  (return (linux-syscall 38 0 (+ ioa 0xe80) 0)))
+
+;; Blocks (how = 0) or unblocks (how = 1) SIGALRM.
+(def- k1_mask_alarm ((io (slice u8 mut)) (ioa i64) (how i64)) -> i64
+  (put-u64! io 0xe80 0x2000)
+  (return (linux-syscall 14 how (+ ioa 0xe80) 0 8)))
+
+;; Stops the alarms of --timeout, once. When setitimer fails, blocks SIGALRM, so that no later alarm can change the
+;; outcome, and returns a k1_err. Without --timeout an inherited alarm(2) keeps running.
+(def- k1_disarm ((io (slice u8 mut)) (ioa i64)) -> i64
+  (if (= (field-get K1 timeout io 0) 0) (return 0))
+  (field-put! K1 timeout io 0 0)
+  (let ((r i64 (call-leaf k1_set_timer io ioa 0)))
+    (if (>= r 0) (return 0))
+    (call-leaf k1_mask_alarm io ioa 0)
+    (return (call-leaf k1_err (offsetof Msg sigalrm) r))))
+
+;; Prints the message that k1_timeout_msg prepared, at most once.
+(def- k1_tell_timeout ((io (slice u8 mut)) (ioa i64)) -> i64
+  (if (!= (field-get K1 told io 0) 0) (return 0))
+  (field-put! K1 told io 0 1)
+  (return (linux-syscall 1 2 (+ ioa 0x1f80) 34)))
+
+;; The guest or a host phase ran past --timeout: status 124, also when the timer cannot be stopped.
+(def- k1_timed_out ((io (slice u8 mut)) (ioa i64)) -> i64
+  (call-leaf k1_disarm io ioa)
+  (call-leaf k1_tell_timeout io ioa)
+  (return (call-leaf k1_quit io 124)))
+
+;; Fails with status 124 when --timeout has expired, else returns 0.
+(def- k1_check_expired ((io (slice u8 mut)) (ioa i64)) -> i64
+  (if (= (atomic-load-acq-u64 io (offsetof K1 expired)) 0) (return 0))
+  (return (call-leaf k1_timed_out io ioa)))
+
+;; Before a final result line and status 0: --timeout cannot expire any more. Fails with status 124 when it already has,
+;; or with a k1_err when the timer cannot be stopped; else returns 0.
+(def- k1_finish ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((r i64 (call-leaf k1_disarm io ioa)))
+    (return (if (!= (call-leaf k1_check_expired io ioa) 0) -1 r))))
+
+;; SIGALRM under --timeout: the first alarm makes KVM_RUN return at once and k1_step notices it after the current step.
+;; When that takes one more second, the second alarm ends the program here. The handler touches only K1.expired, K1.told,
+;; the message at 0x1f80 and the live kvm_run window (k1_close_guest empties the window before unmapping it).
+(def k1_alarm ((io (slice u8 mut)) (ioa i64) (run (slice u8 mut))) -> i64
+  (if (= (atomic-load-acq-u64 io (offsetof K1 expired)) 0)
+    (progn
+      (field-put! K1 expired io 0 1)
+      (if (> (len run) 1) (put! run 1 1))
+      (return 0)))
+  (call-leaf k1_tell_timeout io ioa)
+  (return (call-leaf k1_exit_now 124)))
+
+;; ---- System calls ----
+
+;; Closes the descriptor in K1 word at offset w and marks it closed.
+(def- k1_close_word ((io (slice u8 mut)) (w i64)) -> i64
+  (let ((fd i64 (load-u64 io w)))
+    (put-u64! io w -1)
+    (if (>= fd 0) (return (linux-syscall 3 fd)))
+    (return 0)))
+
+;; close(2) and munmap(2) as statements.
+(def- k1_close ((fd i64)) -> i64 (return (linux-syscall 3 fd)))
+(def- k1_unmap ((a i64) (n i64)) -> i64 (if (or (= a 0) (= n 0)) (return 0)) (return (linux-syscall 11 a n)))
+
+;; True for a -errno result.
+(def- k1_bad ((r i64)) -> i64 (return (if (and (< r 0) (>= r -4095)) 1 0)))
+
+;; Nanoseconds of clock clk, through the timespec at 0x0a80, or -errno.
+(def- k1_now ((io (slice u8)) (ioa i64) (clk i64)) -> i64
+  (let ((r i64 (linux-syscall 228 clk (+ ioa 0xa80))))
+    (if (< r 0) (return r))
+    (return (+ (* (load-u64 io 0xa80) 1000000000) (load-u64 io 0xa88)))))
+
+;; Opens a regular file of lo..hi bytes read-only and leaves its size in K1.fsize (0 when it is not such a file).
+;; O_NONBLOCK keeps a FIFO from blocking open before fstat. Returns the descriptor or -errno.
+(def- k1_open_reg ((io (slice u8 mut)) (ioa i64) (path i64) (lo i64) (hi i64)) -> i64
+  (field-put! K1 fsize io 0 0)
+  (let ((fd i64 (linux-syscall 257 -100 path 0x80800 0)))
+    (if (< fd 0) (return fd))
+    (let* ((r i64 (linux-syscall 5 fd (+ ioa 0xe80))) (n i64 (load-u64 io 0xeb0)))
+      (if (< r 0) (progn (call-leaf k1_close fd) (return r)))
+      (if (and (= (bit-and (load-u32 io 0xe98) 0xf000) 0x8000) (>= n lo) (<= n hi))
+        (field-put! K1 fsize io 0 n)))
+    (return fd)))
+
+;; Reads exactly n bytes from the start of fd to address dst. Returns 0, -EIO at an early end, or -errno.
+(def- k1_read_at ((fd i64) (dst i64) (n i64)) -> i64
+  (let ((done i64 0))
+    (while (< done n)
+      (let ((r i64 (linux-syscall 17 fd (+ dst done) (- n done) done)))
+        (cond
+          ((= r 0) (return -5))
+          ((> r 0) (set! done (+ done r)))
+          ((!= r -4) (return r)))))
+    (return 0)))
+
+;; Copies line id and a NUL to 0x1f40 and returns its address, for constant paths.
+(def- k1_const_path ((io (slice u8 mut)) (ioa i64) (id i64)) -> i64
+  (let ((p i64 (call-leaf k1_line id)) (i i64 0x1f40))
+    (while (and (!= (at K1_MSG p) 10) (< i 0x1f7f))
+      (put! io i (at K1_MSG p))
+      (set! p (+ p 1))
+      (set! i (+ i 1)))
+    (put! io i 0)
+    (return (+ ioa 0x1f40))))

@@ -98,7 +98,7 @@
   ;; Expose only the header-local functions and Linux struct layout at the FFI boundary. No test cases or
   ;; expected decisions live here. Narrow port/byte arguments in C since extern-c takes 32-bit words.
   (def- policy-abi ((id str)) -> str
-    (let ((prefix (cond ((equal id "K1") "k1") ((equal id "K3") "kmd") (t "k4"))))
+    (let ((prefix (if (equal id "K3") "kmd" "k4")))
       (cat "#ifdef NDEBUG\n#error policy probe must not be built with NDEBUG\n#endif\n"
            "#include \"kvm/kvm_policy.h\"\n#include \"kvm_md/kvm_md_policy.h\"\n#include \"density/kvm_policy.h\"\n"
            "#define BIND(sym,fn) extern __typeof__(fn) probe_##sym __attribute__((alias(#fn)));\n"

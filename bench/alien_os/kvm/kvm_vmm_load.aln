@@ -1,0 +1,533 @@
+;;; Typed Alien-S command line, host process setup and pre-/dev/kvm image loaders of the K1 VMM.
+;;; Everything here runs before /dev/kvm is opened. The guest's Ring-0 code is this executable's own image, mapped at its
+;;; link addresses: the embedded image (the live PT_LOAD segments) and an on-disk --kernel copy are both validated into a
+;;; copy plan, and only that plan is copied into guest RAM later. See kvm_vmm_sys.aln for the arena and conventions.
+
+;; ---- Command line ----
+
+(const-bytes K1_OPTS "--no-kvm
+--mode
+--kernel
+--kvm-dev
+--io-case
+--timeout
+")
+
+;; Line number of s in tbl, or -1.
+(def- k1_index ((tbl (slice u8)) (s (slice u8))) -> i64
+  (let ((p i64 0) (line i64 0) (i i64 0) (ok i64 1))
+    (while (< p (len tbl))
+      (let ((c i64 (at tbl p)))
+        (if (= c 10)
+          (progn
+            (if (and (= ok 1) (= i (len s))) (return line))
+            (set! line (+ line 1))
+            (set! i 0)
+            (set! ok 1))
+          (progn
+            (if (or (>= i (len s)) (!= (at s i) c)) (set! ok 0))
+            (set! i (+ i 1)))))
+      (set! p (+ p 1)))
+    (return -1)))
+
+;; Index of option s. Table addresses must stay in registers for alien-ir-verify, so each lookup is its own leaf.
+(def- k1_opt_index ((s (slice u8))) -> i64 (return (call-leaf k1_index K1_OPTS s)))
+
+;; Parses the argument string at offset p as a decimal in [lo, hi] into the K1 word at offset `field`; 0 on failure.
+(def- k1_num_arg ((io (slice u8 mut)) (args (slice u8)) (p i64) (lo i64) (hi i64) (field i64)) -> i64
+  (slice-sub s args p (- (call-leaf k1_find args p 0) p))
+  (return (call-leaf k1_parse_u64 s lo hi io field)))
+
+;; Applies option o (its K1_OPTS line) with the argument string at offset p as its value; 0 on failure.
+(def- k1_option ((io (slice u8 mut)) (args (slice u8)) (o i64) (p i64)) -> i64
+  (slice-sub s args p (- (call-leaf k1_find args p 0) p))
+  (if (= (call-leaf k1_path_arg s) 0) (return 0))
+  (cond
+    ((= o 1)
+     (let ((m i64 (- (call-leaf k1_index K1_MSG s) (offsetof Msg bench))))
+       (if (or (< m 0) (> m 5)) (return 0))
+       (field-put! K1 mode io 0 m)))
+    ((= o 2) (field-put! K1 kernel io 0 p))
+    ((= o 3) (field-put! K1 kvm_dev io 0 p))
+    ((= o 4) (return (call-leaf k1_parse_u64 s 0 4 io (offsetof K1 io_case))))
+    (t (return (call-leaf k1_parse_u64 s 1 3600 io (offsetof K1 timeout)))))
+  (return 1))
+
+;; Splits the argument strings: each option at most once, option values never option-like, up to 8 positional arguments
+;; whose offsets go to 0x0a00. Returns their number, or -1.
+(def- k1_split_args ((io (slice u8 mut)) (args (slice u8))) -> i64
+  (let ((p i64 (+ (call-leaf k1_find args 0 0) 1)) (npos i64 0) (opt i64 0) (seen i64 0))
+    (while (< p (len args))
+      (let ((e i64 (call-leaf k1_find args p 0)))
+        (slice-sub s args p (- e p))
+        (let ((o i64 (call-leaf k1_opt_index s)))
+          (cond
+            ((!= opt 0)
+             (if (= (call-leaf k1_option io args opt p) 0) (return -1))
+             (set! opt 0))
+            ((>= o 0)
+             (if (!= (bit-and seen (shl 1 o)) 0) (return -1))
+             (set! seen (bit-or seen (shl 1 o)))
+             (if (= o 0) (field-put! K1 no_kvm io 0 1))
+             (set! opt o))
+            (t
+             (if (or (= (call-leaf k1_path_arg s) 0) (= npos 8)) (return -1))
+             (put-u64! io (+ 0xa00 (shl npos 3)) p)
+             (set! npos (+ npos 1)))))
+        (set! p (+ e 1))))
+    (return (if (= opt 0) npos -1))))
+
+;; Strict command line: exact per-mode positional counts and in-range decimals. Returns 0 on any violation.
+(def- k1_parse_args ((io (slice u8 mut)) (args (slice u8))) -> i64
+  (field-put! K1 io_case io 0 -1)
+  (let* ((npos i64 (call-leaf k1_split_args io args))
+         (mode i64 (field-get K1 mode io 0))
+         (base i64 (cond ((= mode 0) 5) ((= mode 1) 4) (t 3)))
+         (k i64 0xa10))
+    (if (and (!= npos base) (or (> mode 1) (!= npos (+ base 2)))) (return 0))
+    (if (!= (if (= mode 4) 1 0) (if (>= (field-get K1 io_case io 0) 0) 1 0)) (return 0))
+    (field-put! K1 elf io 0 (load-u64 io 0xa00))
+    (field-put! K1 off io 0 (load-u64 io 0xa08))
+    (if (= mode 0)
+      (progn
+        (if (= (call-leaf k1_num_arg io args (load-u64 io k) 1 99 (offsetof K1 rounds)) 0) (return 0))
+        (set! k (+ k 8))))
+    (if (<= mode 1)
+      (progn
+        (if (= (call-leaf k1_num_arg io args (load-u64 io k) 1000 50000000 (offsetof K1 iters)) 0) (return 0))
+        (set! k (+ k 8))))
+    (if (= (call-leaf k1_num_arg io args (load-u64 io k) 0 1023 (offsetof K1 cpu)) 0) (return 0))
+    (if (= npos (+ base 2))
+      (progn
+        (field-put! K1 elf_b io 0 (load-u64 io (+ k 8)))
+        (field-put! K1 off_b io 0 (load-u64 io (+ k 16)))))
+    (return 1)))
+
+;; Prints the four usage lines and the footer on stderr and fails with status 2.
+(def- k1_usage ((io (slice u8 mut)) (ioa i64) (args (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i 4)
+      (call-leaf k1_fmt io (if (= i 0) (offsetof Msg usage) (offsetof Msg usage_next)))
+      (if (= (len args) 0) (call-leaf k1_puts io (offsetof Msg prog)) (call-leaf k1_put_path io ioa args 0))
+      (call-leaf k1_set_args io (offsetof Msg usage_opts) 0 0 0)
+      (call-leaf k1_fmt io (+ (offsetof Msg usage_bench) i))
+      (call-leaf k1_flush io ioa 2)
+      (set! i (+ i 1))))
+  (call-leaf k1_fmt io (offsetof Msg usage_end))
+  (call-leaf k1_flush io ioa 2)
+  (return (call-leaf k1_quit io 2)))
+
+;; Prepares the --timeout message for k1_tell_timeout, which can run in the signal handler.
+(def- k1_timeout_msg ((io (slice u8 mut))) -> i64
+  (call-leaf k1_prefix io)
+  (call-leaf k1_fmt io (offsetof Msg timeout))
+  (slice-memcpy! io 0x1f80 io 0x2000 34)
+  (field-put! K1 on io 0 0)
+  (return 0))
+
+;; Arms --timeout as a repeating alarm with one second of grace (k1_alarm). `installed` is the result of installing that
+;; handler. SIGALRM may be inherited blocked, and even pending: such an alarm is not an expiry.
+(def- k1_arm_timeout ((io (slice u8 mut)) (ioa i64) (installed i64)) -> i64
+  (if (= (field-get K1 timeout io 0) 0) (return 0))
+  (if (< installed 0) (return (call-leaf k1_err (offsetof Msg sigaction) installed)))
+  (let ((r i64 (call-leaf k1_mask_alarm io ioa 1)))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg sigmask) r))))
+  (field-put! K1 expired io 0 0)
+  (let ((r i64 (call-leaf k1_set_timer io ioa (field-get K1 timeout io 0))))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg sigalrm) r))))
+  (return 0))
+
+;; Timeout, pinning to the requested CPU, and a personality under which an RW mapping is not executable.
+(def- k1_setup ((io (slice u8 mut)) (ioa i64) (installed i64)) -> i64
+  (let ((r i64 (call-leaf k1_arm_timeout io ioa installed)) (cpu i64 (field-get K1 cpu io 0)))
+    (if (< r 0) (return r))
+    (slice-memset! io 0xe80 0 128)
+    (put! io (+ 0xe80 (shr cpu 3)) (shl 1 (bit-and cpu 7)))
+    (let ((a i64 (linux-syscall 203 0 128 (+ ioa 0xe80))))
+      (if (< a 0) (return (call-leaf k1_err (offsetof Msg affinity) a))))
+    (let ((p i64 (linux-syscall 135 0xffffffff)))
+      (if (< p 0) (return (call-leaf k1_err (offsetof Msg query_pers) p)))
+      (if (!= (bit-and p 0x400000) 0)
+        (return (call-leaf k1_fail io ioa (offsetof Msg exec_pers) 0 0 0 0))))
+    (return 0)))
+
+;; ---- ELF64 checks shared by both loaders ----
+
+;; 1 for an ELF64 little-endian x86-64 header with standard header sizes.
+(def- k1_elf64 ((src (slice u8))) -> i64
+  (return
+    (if (and (= (load-u32 src 0) 0x464c457f) (= (bit-and (load-u32 src 4) 0xffffff) 0x010102) (= (load-u16 src 18) 62)
+             (= (load-u32 src 20) 1) (= (load-u32 src 48) 0) (= (load-u16 src 52) 64) (= (load-u16 src 54) 56))
+      1 0)))
+
+;; 1 for a power-of-two alignment of at least a page to which the file offset and address are congruent.
+(def- k1_aligned ((va i64) (off i64) (align i64)) -> i64
+  (return
+    (if (and (u>= align 4096) (= (bit-and align (- align 1)) 0) (= (bit-and (bit-xor va off) (- align 1)) 0)) 1 0)))
+
+;; R is mandatory; writable and executable may not coexist even in an empty segment.
+(def- k1_flags_ok ((flags i64)) -> i64
+  (return (if (or (= flags 4) (= flags 5) (= flags 6)) 1 0)))
+
+;; ---- Supervisor image plan ----
+
+;; Checks one PT_LOAD: permissions, sizes, alignment, identity mapping, the guest image window 0x400000..0x800000 and
+;; ordering after the previous end. Returns 0 or a message id.
+(def- k1_load_err ((f i64) (off i64) (va i64) (addr i64) (fsz i64) (msz i64) (align i64) (prev i64)) -> i64
+  (if (!= (bit-and f -8) 0) (return (offsetof Msg e_bits)))
+  (if (= (bit-and f 3) 3) (return (offsetof Msg e_wx)))
+  (if (= (bit-and f 4) 0) (return (offsetof Msg e_read)))
+  (if (= (call-leaf k1_flags_ok f) 0) (return (offsetof Msg e_perm)))
+  (if (u> fsz msz) (return (offsetof Msg e_filesz)))
+  (if (= msz 0) (return (offsetof Msg e_empty)))
+  (if (= (call-leaf k1_aligned 0 0 align) 0) (return (offsetof Msg e_align)))
+  (if (= (call-leaf k1_aligned va off align) 0) (return (offsetof Msg e_congr)))
+  (if (!= va addr) (return (offsetof Msg e_ident)))
+  (if (u< addr 4096) (return (offsetof Msg e_page0)))
+  (if (or (u>= addr 0x2000000) (u> msz (- 0x2000000 addr))) (return (offsetof Msg e_ram)))
+  (if (u< addr 0x400000) (return (offsetof Msg e_low)))
+  (if (or (u>= addr 0x800000) (u> msz (- 0x800000 addr))) (return (offsetof Msg e_high)))
+  (if (u< addr prev) (return (offsetof Msg e_order)))
+  (return 0))
+
+;; Adds flags f to every image page of [addr, end); 1 when a page would become both writable and executable.
+(def- k1_claim_pages ((io (slice u8 mut)) (plan i64) (addr i64) (end i64) (f i64)) -> i64
+  (let ((p i64 (shr (- (call-leaf k1_page_down addr) 0x400000) 12))
+        (last i64 (shr (- (call-leaf k1_page_down (- end 1)) 0x400000) 12)))
+    (while (<= p last)
+      (let* ((o i64 (+ (+ plan 0x400) p)) (m i64 (bit-or (at io o) f)))
+        (if (= (bit-and m 3) 3) (return 1))
+        (put! io o m))
+      (set! p (+ p 1)))
+    (return 0)))
+
+;; Validates every program header of src (ELF header at 0, table at phoff) into the plan: overflow-free file spans, no
+;; TLS or executable stack, PT_LOAD rules (k1_load_err), page-level W^X, file-backed headers and a file-backed executable
+;; entry point. file_n bounds file spans (-1 for the live image, whose size is unknown). Returns 0 or a message id.
+(def- k1_plan_phdrs ((io (slice u8 mut)) (plan i64) (src (slice u8)) (phoff i64) (phnum i64) (file_n i64)) -> i64
+  (slice-memset! io plan 0 0x800)
+  (let ((i i64 0) (n i64 0) (prev i64 0x400000) (headers i64 0) (entry_ok i64 0) (entry i64 (load-u64 src 24)))
+    (while (< i phnum)
+      (let* ((o i64 (+ phoff (* i 56)))
+             (type i64 (load-u32 src o))
+             (f i64 (load-u32 src (+ o 4)))
+             (off i64 (load-u64 src (+ o 8)))
+             (addr i64 (load-u64 src (+ o 24)))
+             (fsz i64 (load-u64 src (+ o 32)))
+             (msz i64 (load-u64 src (+ o 40))))
+        (if (u> off (- -1 fsz)) (return (offsetof Msg e_wrap)))
+        (if (and (!= file_n -1) (or (u> off file_n) (u> fsz (- file_n off)))) (return (offsetof Msg e_span)))
+        (if (= type 7) (return (offsetof Msg e_tls)))
+        (if (and (= type 0x6474e551) (!= (bit-and f 1) 0)) (return (offsetof Msg e_stack)))
+        (if (= type 1)
+          (let ((e i64 (call-leaf k1_load_err f off (load-u64 src (+ o 16)) addr fsz msz (load-u64 src (+ o 48)) prev))
+                (s i64 (+ (+ plan 8) (* n 40))))
+            (if (!= e 0) (return e))
+            (if (= n 8) (return (offsetof Msg e_many)))
+            (set! prev (+ addr msz))
+            (if (!= (call-leaf k1_claim_pages io plan addr prev f) 0) (return (offsetof Msg e_page)))
+            (put-u64! io s addr)
+            (put-u64! io (+ s 8) prev)
+            (put-u64! io (+ s 16) (+ addr fsz))
+            (put-u64! io (+ s 24) off)
+            (put-u64! io (+ s 32) f)
+            (set! n (+ n 1))
+            (if (and (= f 5) (u>= entry addr) (u< (- entry addr) fsz)) (set! entry_ok 1))
+            (if (and (= addr 0x400000) (= off 0) (u<= (+ phoff (* phnum 56)) fsz)) (set! headers 1)))))
+      (set! i (+ i 1)))
+    (put-u64! io plan n)
+    (if (= headers 0) (return (offsetof Msg e_headers)))
+    (if (= entry_ok 0) (return (offsetof Msg e_entry)))
+    (return 0)))
+
+;; 1 when [lo, hi) is nonempty and lies in the file-backed part of one executable span of the plan.
+(def- k1_in_rx ((io (slice u8)) (plan i64) (lo i64) (hi i64)) -> i64
+  (let ((s i64 (+ plan 8)) (n i64 (load-u64 io plan)))
+    (while (> n 0)
+      (if (and (= (load-u64 io (+ s 32)) 5) (u< lo hi) (u>= lo (load-u64 io s)) (u<= hi (load-u64 io (+ s 16))))
+        (return 1))
+      (set! s (+ s 40))
+      (set! n (- n 1)))
+    (return 0)))
+
+;; Guest memory map: image window, both Alien-S images, Ring-3 code and stack top, RAM size, kernel state, descriptor
+;; table, IDT, trap record, kernel stack top.
+(const-table K1_MAP (array u64 12)
+  (0x400000 0x800000 0x800000 0xa00000 0x1000000 0x13f0000 0x2000000 0x10000 0x6000 0x4100 0x8000 0x1ff000))
+
+;; Checks the .k1_layout record at lay[o] against this VMM's memory map and requires every guest entry point to be
+;; file-backed executable code of the plan. Returns 0 or a message id.
+(def- k1_check_layout ((io (slice u8)) (plan i64) (lay (slice u8)) (o i64)) -> i64
+  (if (or (!= (field-get Lay magic lay o) 0x54554f59414c314b) (!= (field-get Lay version lay o) 1)
+          (!= (field-get Lay size lay o) (sizeof Lay)))
+    (return (offsetof Msg e_lay_hdr)))
+  (let ((i i64 0))
+    (while (< i 12)
+      (if (!= (load-u64 lay (+ (+ o (offsetof Lay img_lo)) (shl i 3))) (table-ref K1_MAP i))
+        (return (offsetof Msg e_lay_const)))
+      (set! i (+ i 1))))
+  (let ((start i64 (field-get Lay kstart lay o)) (sys i64 (field-get Lay syscall lay o))
+        (raw i64 (field-get Lay raw lay o)) (ioe i64 (field-get Lay io_entry lay o))
+        (exc i64 (field-get Lay exc_stubs lay o)) (exc_end i64 (field-get Lay exc_end lay o))
+        (lo i64 (field-get Lay user_lo lay o)) (hi i64 (field-get Lay user_hi lay o)))
+    (if (or (= (call-leaf k1_in_rx io plan start (+ start 16)) 0) (= (call-leaf k1_in_rx io plan sys (+ sys 64)) 0)
+            (= (call-leaf k1_in_rx io plan raw (+ raw 16)) 0) (= (call-leaf k1_in_rx io plan ioe (+ ioe 16)) 0))
+      (return (offsetof Msg e_lay_ring0)))
+    (if (or (!= (- exc_end exc) 512) (= (call-leaf k1_in_rx io plan exc exc_end) 0))
+      (return (offsetof Msg e_lay_idt)))
+    (if (or (u<= hi lo) (u> (- hi lo) 0x200000) (= (call-leaf k1_in_rx io plan lo hi) 0))
+      (return (offsetof Msg e_lay_user))))
+  (return 0))
+
+;; Plans the running executable (window live = 0x400000..0x800000) from its own headers, and copies its layout record and
+;; Ring-3 entry table into the arena for the guest side. Returns 0 or a message id.
+(def- k1_plan_live ((io (slice u8 mut)) (live (slice u8))) -> i64
+  (let ((ph i64 (field-get K1 phdr io 0)) (n i64 (field-get K1 phnum io 0)))
+    (if (or (!= (field-get K1 ehdr io 0) 0x400000) (= (call-leaf k1_elf64 live) 0) (!= (load-u16 live 16) 2)
+            (!= (field-get K1 phent io 0) 56) (= n 0) (!= n (load-u16 live 56)) (> n 64)
+            (u< ph 0x400040) (u>= ph 0x800000) (!= (load-u64 live 32) (- ph 0x400000)) (!= (bit-and ph 7) 0)
+            (u> (* n 56) (- 0x800000 ph)))
+      (return (offsetof Msg e_embedded)))
+    (let ((e i64 (call-leaf k1_plan_phdrs io 0x8000 live (- ph 0x400000) n -1)))
+      (if (!= e 0) (return e)))
+    (slice-memcpy! io 0x1e00 live (- (field-get K1 layout io 0) 0x400000) (sizeof Lay))
+    (slice-memcpy! io 0x1ec0 live (- (field-get K1 user io 0) 0x400000) 112)
+    (return (call-leaf k1_check_layout io 0x8000 live (- (field-get K1 layout io 0) 0x400000)))))
+
+;; Snapshots the --kernel file completely into K1.file. A file that grows during the read is refused. Returns 0 or a
+;; message id.
+(def- k1_read_kernel ((io (slice u8 mut)) (ioa i64) (path i64)) -> i64
+  (let* ((fd i64 (call-leaf k1_open_reg io ioa path 64 0x4000000)) (n i64 (field-get K1 fsize io 0)))
+    (if (< fd 0) (return (offsetof Msg e_open)))
+    (if (= n 0) (progn (call-leaf k1_close fd) (return (offsetof Msg e_reg))))
+    (let ((a i64 (linux-syscall 9 0 n 3 34 -1 0)))
+      (if (!= (call-leaf k1_bad a) 0) (progn (call-leaf k1_close fd) (return (offsetof Msg e_alloc))))
+      (field-put! K1 file io 0 a)
+      (field-put! K1 file_n io 0 n)
+      (let ((r i64 (call-leaf k1_read_at fd a n)) (tail i64 -4))
+        (while (= tail -4) (set! tail (linux-syscall 17 fd (+ ioa 0xe80) 1 n)))
+        (call-leaf k1_close fd)
+        (return (if (or (!= r 0) (!= tail 0)) (offsetof Msg e_short) 0))))))
+
+(const-bytes K1_LAYOUT_NAME ".k1_layout")
+
+;; 1 when the section name at src[p, p + max) is ".k1_layout", 0 for another name, -1 when it is unterminated.
+(def- k1_is_layout ((src (slice u8)) (p i64) (max i64)) -> i64
+  (slice-sub s src p max)
+  (let ((e i64 (call-leaf k1_find s 0 0)))
+    (if (= e max) (return -1))
+    (if (!= e 10) (return 0))
+    (return (if (= (slice-memcmp s 0 K1_LAYOUT_NAME 0 10) 0) 1 0))))
+
+;; Finds exactly one .k1_layout section with bounded section headers and names, linked at address `want`. Returns the
+;; file offset of its record, or a negated message id.
+(def- k1_find_layout ((src (slice u8)) (want i64)) -> i64
+  (let ((size i64 (len src)) (shoff i64 (load-u64 src 40)) (n i64 (load-u16 src 60)) (str i64 (load-u16 src 62))
+        (i i64 0) (found i64 -1))
+    (if (or (= n 0) (!= (load-u16 src 58) 64) (>= str n)) (return (- 0 (offsetof Msg e_shdr))))
+    (if (or (u< shoff 64) (u> shoff size) (u> (shl n 6) (- size shoff))) (return (- 0 (offsetof Msg e_shoff))))
+    (let* ((sh i64 (+ shoff (shl str 6))) (names i64 (load-u64 src (+ sh 24))) (names_n i64 (load-u64 src (+ sh 32))))
+      (if (or (!= (load-u32 src (+ sh 4)) 3) (u> names size) (= names_n 0) (u> names_n (- size names)))
+        (return (- 0 (offsetof Msg e_shstr))))
+      (while (< i n)
+        (let* ((s i64 (+ shoff (shl i 6))) (name i64 (load-u32 src s)) (off i64 (load-u64 src (+ s 24))))
+          (if (u>= name names_n) (return (- 0 (offsetof Msg e_shname))))
+          (let ((m i64 (call-leaf k1_is_layout src (+ names name) (- names_n name))))
+            (if (< m 0) (return (- 0 (offsetof Msg e_shterm))))
+            (if (= m 1)
+              (progn
+                (if (>= found 0) (return (- 0 (offsetof Msg e_shdup))))
+                (if (or (!= (load-u32 src (+ s 4)) 1) (!= (load-u64 src (+ s 32)) (sizeof Lay)) (u> off size)
+                        (u> (sizeof Lay) (- size off)) (!= (load-u64 src (+ s 16)) want))
+                  (return (- 0 (offsetof Msg e_shlay))))
+                (set! found off)))))
+        (set! i (+ i 1))))
+    (return (if (< found 0) (- 0 (offsetof Msg e_nolay)) found))))
+
+;; Validates the --kernel snapshot src with the embedded image's checks, then requires parity with the running VMM: the
+;; same layout record and PT_LOAD spans, and byte-identical read-only and executable segments, because the guest enters
+;; the supervisor code at the addresses this VMM was linked at. Returns 0 or a message id.
+(def- k1_plan_file ((io (slice u8 mut)) (src (slice u8)) (live (slice u8))) -> i64
+  (if (or (= (call-leaf k1_elf64 src) 0) (!= (load-u16 src 16) 2)) (return (offsetof Msg e_hdr)))
+  (let ((n i64 (load-u16 src 56)) (phoff i64 (load-u64 src 32)) (size i64 (len src))
+        (lay i64 (field-get K1 layout io 0)))
+    (if (or (= n 0) (> n 64)) (return (offsetof Msg e_phnum)))
+    (if (or (u< phoff 64) (u> phoff size) (u> (* n 56) (- size phoff)) (!= (bit-and phoff 7) 0))
+      (return (offsetof Msg e_phoff)))
+    (let ((e i64 (call-leaf k1_plan_phdrs io 0x8800 src phoff n size)))
+      (if (!= e 0) (return e)))
+    (let ((o i64 (call-leaf k1_find_layout src lay)))
+      (if (< o 0) (return (- 0 o)))
+      (let ((e i64 (call-leaf k1_check_layout io 0x8800 src o)))
+        (if (!= e 0) (return e)))
+      (if (!= (slice-memcmp src o live (- lay 0x400000) (sizeof Lay)) 0) (return (offsetof Msg e_lay_live))))
+    (if (!= (slice-memcmp io 0x8000 io 0x8800 328) 0) (return (offsetof Msg e_spans)))
+    (let ((s i64 0x8808) (k i64 (load-u64 io 0x8800)))
+      (while (> k 0)
+        (let ((lo i64 (load-u64 io s)))
+          (if (and (= (bit-and (load-u64 io (+ s 32)) 2) 0)
+                   (!= (slice-memcmp src (load-u64 io (+ s 24)) live (- lo 0x400000) (- (load-u64 io (+ s 16)) lo)) 0))
+            (return (offsetof Msg e_bytes))))
+        (set! s (+ s 40))
+        (set! k (- k 1))))
+    (return 0)))
+
+;; ---- Alien-S kernel image and its offsets ----
+
+(const-bytes K1_SYMS "sys_null
+sys_cap_check
+sys_frame_alloc
+sys_frame_free
+sys_pte_map
+sys_ipc_send
+sys_ipc_recv
+sys_cap_mint
+sys_cap_revoke
+obj_get_epoch
+obj_init
+obj_revoke_all
+cap_check
+cap_mint
+cap_revoke_slot
+ipc_ring_push
+ipc_ring_pop
+phys_alloc_frame
+phys_free_frame
+os_ipra_mix
+end
+")
+
+;; Index of symbol s in K1_SYMS, or -1 for a symbol the VMM does not use.
+(def- k1_sym_index ((s (slice u8))) -> i64 (return (call-leaf k1_index K1_SYMS s)))
+
+;; Opens the bounded regular file named by argument offset path. Returns its descriptor or a failure.
+(def- k1_open_arg ((io (slice u8 mut)) (ioa i64) (args (slice u8)) (path i64) (limit i64)) -> i64
+  (let ((fd i64 (call-leaf k1_open_reg io ioa (+ (field-get K1 args io 0) path) 1 limit)))
+    (if (< fd 0) (return (call-leaf k1_fail_errno io ioa args path fd)))
+    (if (!= (field-get K1 fsize io 0) 0) (return fd))
+    (call-leaf k1_close fd)
+    (return (call-leaf k1_fail_path io ioa args (offsetof Msg not_reg) path (offsetof Msg nl) 0))))
+
+;; Starts "kvm_os_bench: <path>: " for syscall result r; k1_step completes it with strerror.
+(def- k1_fail_errno ((io (slice u8 mut)) (ioa i64) (args (slice u8)) (path i64) (r i64)) -> i64
+  (call-leaf k1_prefix io)
+  (call-leaf k1_put_path io ioa args path)
+  (return (call-leaf k1_err (offsetof Msg path) r)))
+
+;; Reads Alien-S image i (0 current, 1 baseline) into a private RW mapping and makes it the snapshot window.
+(def- k1_read_aos ((io (slice u8 mut)) (ioa i64) (args (slice u8)) (i i64)) -> i64
+  (let* ((path i64 (load-u64 io (+ (offsetof K1 elf) (shl i 4))))
+         (fd i64 (call-leaf k1_open_arg io ioa args path 0x200000))
+         (n i64 (field-get K1 fsize io 0))
+         (map_n i64 (call-leaf k1_page_up n))
+         (img i64 (+ 0x1c00 (shl i 8))))
+    (if (< fd 0) (return fd))
+    (let ((a i64 (linux-syscall 9 0 map_n 3 34 -1 0)))
+      (if (!= (call-leaf k1_bad a) 0)
+        (progn (call-leaf k1_close fd) (return (call-leaf k1_err (offsetof Msg map_aos) a))))
+      (field-put! Img bytes io img a)
+      (field-put! Img size io img n)
+      (field-put! Img map_n io img map_n)
+      (field-put! K1 snap io 0 a)
+      (field-put! K1 snap_n io 0 map_n)
+      (let ((r i64 (call-leaf k1_read_at fd a n)))
+        (call-leaf k1_close fd)
+        (if (< r 0) (return (call-leaf k1_fail_errno io ioa args path r)))))
+    (return 0)))
+
+;; Moves the n-byte mapping at a to a multiple of `align` when mmap's page alignment is not enough, so that direct calls
+;; honor the image's validated p_align too. Returns its address, or -errno.
+(def- k1_align_map ((a i64) (n i64) (align i64)) -> i64
+  (if (= (bit-and a (- align 1)) 0) (return a))
+  (let ((raw i64 (linux-syscall 9 0 (+ n align) 0 34 -1 0)))
+    (if (!= (call-leaf k1_bad raw) 0) (return raw))
+    (let* ((to i64 (bit-and (+ raw (- align 1)) (- 0 align))) (r i64 (linux-syscall 25 a n n 3 to)))
+      (call-leaf k1_unmap raw (- to raw))
+      (call-leaf k1_unmap (+ to n) (- (+ raw align) to))
+      (return r))))
+
+;; Checks the emitter's ELF layout in a file of `size` bytes: one RX load at offset 0 and base 0x400000 (ET_EXEC) or 0
+;; (ET_DYN), optionally an empty second load, no relocations. Returns the load's file size, or 0. The headers end at
+;; 64 + 56 * phnum.
+(def- k1_aos_layout ((src (slice u8)) (size i64)) -> i64
+  (if (< size 64) (return 0))
+  (let* ((type i64 (load-u16 src 16)) (n i64 (load-u16 src 56)) (hdr i64 (+ 64 (* n 56)))
+         (base i64 (if (= type 2) 0x400000 0)) (entry i64 (- (load-u64 src 24) base)) (i i64 0))
+    (if (or (= (call-leaf k1_elf64 src) 0) (and (!= type 2) (!= type 3)) (!= (load-u64 src 32) 64)
+            (< n 1) (> n 2) (>= hdr size))
+      (return 0))
+    (while (< i n)
+      (let* ((o i64 (+ 64 (* i 56))) (off i64 (load-u64 src (+ o 8))) (va i64 (load-u64 src (+ o 16)))
+             (fsz i64 (load-u64 src (+ o 32))) (align i64 (load-u64 src (+ o 48))))
+        (if (or (!= (load-u32 src o) 1) (u> align 0x200000) (= (call-leaf k1_aligned va off align) 0)
+                (= (call-leaf k1_flags_ok (load-u32 src (+ o 4))) 0) (u> off size) (u> fsz (- size off)) (u< va base)
+                (u> (- va base) 0x200000) (u> fsz (- 0x200000 (- va base))) (!= (load-u64 src (+ o 40)) fsz)
+                (and (= i 1) (!= fsz 0)))
+          (return 0)))
+      (set! i (+ i 1)))
+    (let ((fsz i64 (load-u64 src 96)))
+      (if (or (!= (load-u64 src 72) 0) (!= (load-u64 src 80) base) (!= (load-u32 src 68) 5) (u<= fsz hdr)
+              (u< (load-u64 src 24) base) (u< entry hdr) (u>= entry fsz))
+        (return 0))
+      (return fsz))))
+
+;; Parses the offsets text at 0x3000 of length n into the Img record at img: strictly increasing "<symbol> <offset>" lines
+;; inside the image, handlers in syscall order, the trap offset ("end") last, and all leaves or none. The current image
+;; needs the leaves and os_ipra_mix. Returns 1, or 0 for a malformed file.
+(def- k1_parse_offsets ((io (slice u8 mut)) (img i64) (n i64) (hdr i64) (current i64)) -> i64
+  (let ((p i64 0x3000) (end i64 (+ 0x3000 n)) (prev i64 (- hdr 1)) (seen i64 0) (last i64 (field-get Img size io img)))
+    (while (< p end)
+      (slice-sub rest io p (- end p))
+      (let* ((nl i64 (call-leaf k1_find rest 0 10)) (sp i64 (call-leaf k1_find rest 0 32)))
+        (if (or (= sp 0) (>= sp nl) (> sp 127) (!= (bit-and seen 0x100000) 0)) (return 0))
+        (slice-sub name rest 0 sp)
+        (slice-sub num rest (+ sp 1) (- (- nl sp) 1))
+        (let ((s i64 (call-leaf k1_sym_index name)) (v i64 (call-leaf k1_dec num)))
+          (if (or (< v 0) (<= v prev) (>= v last) (< (call-leaf k1_find name 0 0) sp) (< (call-leaf k1_find name 0 9) sp)
+                  (< (call-leaf k1_find name 0 13) sp))
+            (return 0))
+          (set! prev v)
+          (if (>= s 0)
+            (progn
+              (if (!= (bit-and seen (shl 1 s)) 0) (return 0))
+              (if (and (< s 9) (!= (bit-and seen 511) (- (shl 1 s) 1))) (return 0))
+              (if (< s 20) (put-u64! io (+ (+ img (offsetof Img off)) (shl s 3)) v))
+              (set! seen (bit-or seen (shl 1 s))))))
+        (set! p (+ (+ p nl) 1))))
+    (let ((leaves i64 (bit-and (shr seen 9) 1023)))
+      (return
+        (if (and (= (bit-and seen 0x1001ff) 0x1001ff) (or (= leaves 0) (= leaves 1023))
+                 (or (= current 0) (and (= leaves 1023) (!= (bit-and seen 0x80000) 0))))
+          1 0)))))
+
+;; Value of the strict decimal s when it fits a nonnegative i64, else -1.
+(def- k1_dec ((s (slice u8))) -> i64
+  (local-buf v 8)
+  (if (= (call-leaf k1_parse_u64 s 0 0x7fffffffffffffff v 0) 0) (return -1))
+  (return (load-u64 v 0)))
+
+;; Validates snapshot i and its offsets file, zeroes the bytes past its load and seals it read-only and executable. Only
+;; run trusted emitted kernel code: this checks structure, not instructions.
+(def- k1_check_aos ((io (slice u8 mut)) (ioa i64) (args (slice u8)) (snap (slice u8 mut)) (i i64)) -> i64
+  (let* ((img i64 (+ 0x1c00 (shl i 8))) (path i64 (load-u64 io (+ (offsetof K1 elf) (shl i 4))))
+         (size i64 (call-leaf k1_aos_layout snap (field-get Img size io img)))
+         (off i64 (load-u64 io (+ (offsetof K1 off) (shl i 4))))
+         (a i64 (field-get Img bytes io img)) (map_n i64 (call-leaf k1_page_up size)))
+    (if (= size 0) (return (call-leaf k1_fail_path io ioa args (offsetof Msg bad_aos) path (offsetof Msg nl) 0)))
+    (field-put! Img size io img size)
+    (let* ((fd i64 (call-leaf k1_open_arg io ioa args off 16384)) (n i64 (field-get K1 fsize io 0)))
+      (if (< fd 0) (return fd))
+      (let ((r i64 (call-leaf k1_read_at fd (+ ioa 0x3000) n)))
+        (call-leaf k1_close fd)
+        (if (< r 0) (return (call-leaf k1_fail_errno io ioa args off r))))
+      (if (= (call-leaf k1_parse_offsets io img n (+ 64 (* 56 (load-u16 snap 56))) (- 1 i)) 0)
+        (return (call-leaf k1_fail_path io ioa args (offsetof Msg bad_offsets) off (offsetof Msg nl) 0))))
+    (slice-memset! snap size 0 (- map_n size))
+    (call-leaf k1_unmap (+ a map_n) (- (field-get Img map_n io img) map_n))
+    (let ((to i64 (call-leaf k1_align_map a map_n (load-u64 snap 112))))
+      (if (!= (call-leaf k1_bad to) 0) (return (call-leaf k1_err (offsetof Msg map_aos) to)))
+      (field-put! Img bytes io img to)
+      (field-put! Img map_n io img map_n)
+      (let ((r i64 (linux-syscall 10 to map_n 5)))
+        (if (< r 0) (return (call-leaf k1_err (offsetof Msg seal_aos) r)))))
+    (return 0)))

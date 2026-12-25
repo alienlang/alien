@@ -1,0 +1,654 @@
+;;; Typed Alien-S guest side of the K1 VMM: guest memory, vCPU state, the KVM_RUN loop with its fail-closed I/O policy,
+;;; SREGS/MSR/IDT attestation, workload runs and the hardening witnesses. See kvm_vmm_sys.aln for the arena.
+;;;
+;;; Guest physical = guest virtual (W^X, unmapped NULL page):
+;;;   0x1000 PML4, 0x2000 PDPT, 0x3000 PD, 0x4000 GDT, 0x4100 IDT, 0x5000 TSS, 0x6000 descriptor table
+;;;   0x8000 trap record {vector, error, rip, cs, rflags, rsp, ss, +56 trap RFLAGS, cr2, +72 SYSCALL RFLAGS, +80 r11}
+;;;   0x8100 single-use continuation, 0x8200 IDTR, 0xa000 PT of the low 2 MiB, 0xb000 four PTs of the image windows
+;;;   0x10000 kernel state, 0x1ff000 kernel stack top, 0x2ff000 exception stack top, 0x400000 supervisor image
+;;;   0x800000 / 0xa00000 Alien-S images, 0x1000000 Ring-3 code (R+X), 0x1200000 Ring-3 stack (RW+NX)
+
+;; ioctl on descriptor fd; the raw result.
+(def- k1_ioctl ((fd i64) (req i64) (arg i64)) -> i64 (return (linux-syscall 16 fd req arg)))
+
+;; ---- Guest memory ----
+
+;; Paging, GDT and TSS, and the 32-gate IDT, in fresh zeroed guest RAM. The guest activates the IDT itself (lidt) only
+;; after its own CPUID SMEP/SMAP check. exc is the address of its 32 x 16-byte exception stubs.
+(def- k1_guest_tables ((mem (slice u8 mut)) (exc i64)) -> i64
+  (put-u64! mem 0x1000 0x2007)
+  (put-u64! mem 0x2000 0x3007)
+  ;; PDE 0: 4 KiB pages, NULL unmapped, all supervisor data, tables and stacks RW+NX. PDE 1: exception stack RW+NX.
+  (put-u64! mem 0x3000 0xa003)
+  (put-u64! mem 0x3008 0x8000000000200083)
+  (let ((i i64 1))
+    (while (< i 512)
+      (put-u64! mem (+ 0xa000 (shl i 3)) (bit-or (shl i 12) 0x8000000000000003))
+      (set! i (+ i 1))))
+  ;; PDEs 2..5: 4 KiB pages populated only for validated image pages. PDE 8: Ring-3 code R+X; PDE 9: stack RW+NX. Every
+  ;; other PDE stays unmapped.
+  (put-u64! mem 0x3010 0xb003)
+  (put-u64! mem 0x3018 0xc003)
+  (put-u64! mem 0x3020 0xd003)
+  (put-u64! mem 0x3028 0xe003)
+  (put-u64! mem 0x3040 0x1000085)
+  (put-u64! mem 0x3048 0x8000000001200087)
+  ;; GDT: kernel code64 and data, user code32 (SYSRET base), user data, user code64, TSS at 0x5000 with limit 103.
+  (put-u64! mem 0x4008 0x00af9b000000ffff)
+  (put-u64! mem 0x4010 0x00cf93000000ffff)
+  (put-u64! mem 0x4018 0x00cffb000000ffff)
+  (put-u64! mem 0x4020 0x00cff3000000ffff)
+  (put-u64! mem 0x4028 0x00affb000000ffff)
+  (put-u64! mem 0x4030 0x0000890050000067)
+  ;; TSS: RSP0, and an I/O map offset past the limit so that Ring-3 port I/O always faults.
+  (put-u64! mem 0x5004 0x2ff000)
+  (put-u16! mem 0x5066 104)
+  (let ((v i64 0))
+    (while (< v 32)
+      (let ((h i64 (+ exc (shl v 4))) (g i64 (+ 0x4100 (shl v 4))))
+        (put-u64! mem g
+          (bit-or (bit-or (bit-and h 0xffff) 0x8e0000080000) (shl (bit-and (shr h 16) 0xffff) 48)))
+        (put-u64! mem (+ g 8) (shr h 32)))
+      (set! v (+ v 1))))
+  (put-u16! mem 0x8200 511)
+  (put-u64! mem 0x8202 0x4100)
+  (return 0))
+
+;; Maps the image page at addr with p_flags f.
+(def- k1_map_page ((mem (slice u8 mut)) (addr i64) (f i64)) -> i64
+  (put-u64! mem (+ 0xb000 (shl (shr (- addr 0x400000) 12) 3))
+    (bit-or (bit-or addr (if (!= (bit-and f 2) 0) 3 1)) (if (!= (bit-and f 1) 0) 0 0x8000000000000000)))
+  (return 0))
+
+;; Copies the validated plan from src to its link addresses (initialized bytes only: guest RAM is zeroed and the live
+;; .bss is never copied), then maps exactly the planned pages. src is the --kernel snapshot, or the live image at
+;; 0x400000 when live = 1.
+(def- k1_copy_plan ((io (slice u8)) (mem (slice u8 mut)) (src (slice u8)) (plan i64) (live i64)) -> i64
+  (let ((s i64 (+ plan 8)) (n i64 (load-u64 io plan)) (p i64 0))
+    (while (> n 0)
+      (let ((lo i64 (load-u64 io s)) (fsz i64 (- (load-u64 io (+ s 16)) (load-u64 io s))))
+        (slice-memcpy! mem lo src (if (= live 1) (- lo 0x400000) (load-u64 io (+ s 24))) fsz))
+      (set! s (+ s 40))
+      (set! n (- n 1)))
+    (while (< p 1024)
+      (let ((f i64 (at io (+ (+ plan 0x400) p))))
+        (if (!= f 0) (call-leaf k1_map_page mem (+ 0x400000 (shl p 12)) f)))
+      (set! p (+ p 1)))
+    (return 0)))
+
+;; Builds guest RAM: tables, the planned supervisor image, and the Ring-3 code from the live image.
+(def- k1_fill_guest ((io (slice u8)) (mem (slice u8 mut)) (live (slice u8)) (snap (slice u8))) -> i64
+  (call-leaf k1_guest_tables mem (field-get Lay exc_stubs io 0x1e00))
+  (if (= (field-get K1 kernel io 0) 0)
+    (call-leaf k1_copy_plan io mem live 0x8000 1)
+    (call-leaf k1_copy_plan io mem snap 0x8800 0))
+  (let ((lo i64 (field-get Lay user_lo io 0x1e00)) (hi i64 (field-get Lay user_hi io 0x1e00)))
+    (slice-memcpy! mem 0x1000000 live (- lo 0x400000) (- hi lo)))
+  (return 0))
+
+;; Copies Alien-S image i from its sealed snapshot to its guest window and maps it R+X.
+(def- k1_copy_aos ((io (slice u8)) (mem (slice u8 mut)) (snap (slice u8)) (i i64)) -> i64
+  (let ((base i64 (+ 0x800000 (shl i 21))) (n i64 (field-get Img size io (+ 0x1c00 (shl i 8)))) (p i64 0))
+    (slice-memcpy! mem base snap 0 n)
+    (while (< p n)
+      (call-leaf k1_map_page mem (+ base p) 5)
+      (set! p (+ p 4096)))
+    (return 0)))
+
+;; ---- vCPU state ----
+
+;; Writes (set = 1) and reads back one MSR through a poisoned slot.
+(def- k1_msr ((io (slice u8 mut)) (ioa i64) (idx i64) (val i64) (set i64)) -> i64
+  (let ((vcpu i64 (field-get K1 vcpu io 0)))
+    (put-u64! io 0xba0 1)
+    (put-u64! io 0xba8 idx)
+    (put-u64! io 0xbb0 val)
+    (if (and (= set 1) (!= (call-leaf k1_ioctl vcpu 0x4008ae89 (+ ioa 0xba0)) 1))
+      (return (call-leaf k1_fail io ioa (offsetof Msg set_msr) idx 0 0 0)))
+    (put-u64! io 0xbb0 (bit-not val))
+    (if (or (!= (call-leaf k1_ioctl vcpu 0xc008ae88 (+ ioa 0xba0)) 1) (!= (load-u64 io 0xbb0) val))
+      (return (call-leaf k1_fail io ioa (offsetof Msg get_msr) idx val 0 0)))
+    (return 0)))
+
+;; Fixed MSRs. STAR: SYSRET ORs RPL 3 into the base, so 0x1b gives SS 0x23 and CS 0x2b. CSTAR 0. SFMASK clears TF, IF,
+;; DF, IOPL, NT and AC (for SMAP). SYSENTER_CS, _ESP and _EIP disarmed.
+(const-table K1_MSRS (array u64 12)
+  (0xc0000081 0x001b000800000000 0xc0000083 0 0xc0000084 0x47700 0x174 0 0x175 0 0x176 0))
+
+;; Writes (set = 1) or attests the fixed MSRs, and LSTAR = lstar.
+(def- k1_msrs ((io (slice u8 mut)) (ioa i64) (lstar i64) (set i64)) -> i64
+  (let ((i i64 0))
+    (while (< i 12)
+      (let ((r i64 (call-leaf k1_msr io ioa (table-ref K1_MSRS i) (table-ref K1_MSRS (+ i 1)) set)))
+        (if (< r 0) (return r)))
+      (set! i (+ i 2)))
+    (return (call-leaf k1_msr io ioa 0xc0000082 lstar set))))
+
+;; Flat 4 GiB code (type 11, long mode) or data (type 3) segment at o of a struct kvm_sregs.
+(def- k1_put_seg ((io (slice u8 mut)) (o i64) (sel i64) (type i64) (base i64)) -> i64
+  (put-u64! io o base)
+  (put-u64! io (+ o 8) (bit-or 0x01000000ffffffff (bit-or (shl sel 32) (shl type 48))))
+  (put-u64! io (+ o 16) (if (= type 11) 0x101010000 0x100010100))
+  (return 0))
+
+;; Reads the vCPU's sregs into the arena at o, over a poisoned buffer; `id` names the operation in errors.
+(def- k1_get_sregs ((io (slice u8 mut)) (ioa i64) (o i64) (id i64)) -> i64
+  (slice-memset! io o 255 312)
+  (let ((r i64 (call-leaf k1_ioctl (field-get K1 vcpu io 0) 0x8138ae83 (+ ioa o))))
+    (return (if (< r 0) (call-leaf k1_err id r) 0))))
+
+(struct-layout W3 (w0 u64) (w1 u64) (w2 u64))
+
+;; struct kvm_sregs up to EFER.
+(struct-layout Sregs (cs W3) (ds W3) (es W3) (fs W3) (gs W3) (ss W3) (tr W3) (ldt W3) (gdt u64) (gdt_n u64) (idt u64)
+  (idt_n u64) (cr0 u64) (cr2 u64) (cr3 u64) (cr4 u64) (cr8 u64) (efer u64))
+
+;; Long-mode sregs without SMEP, SMAP or UMIP (the guest enables them after its CPUID check) and no IDT yet.
+(def- k1_boot_sregs ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((r i64 (call-leaf k1_get_sregs io ioa 0xc00 (offsetof Msg get_sregs))))
+    (if (< r 0) (return r)))
+  (call-leaf k1_put_seg io 0xc00 0x08 11 0)
+  (call-leaf k1_put_seg io 0xc18 0x10 3 0)
+  (call-leaf k1_put_seg io 0xc30 0x10 3 0)
+  (call-leaf k1_put_seg io 0xc48 0x10 3 0)
+  (call-leaf k1_put_seg io 0xc60 0x10 3 0x9000)
+  (call-leaf k1_put_seg io 0xc78 0x10 3 0)
+  (put-u64! io 0xc90 0x5000)
+  (put-u64! io 0xc98 0x010b003000000067) ; present busy TSS, selector 0x30, limit 103
+  (put-u64! io 0xca0 0)
+  (field-put! Sregs gdt io 0xc00 0x4000)
+  (put-u16! io (+ 0xc00 (offsetof Sregs gdt_n)) 63)
+  (field-put! Sregs idt io 0xc00 0)
+  (put-u16! io (+ 0xc00 (offsetof Sregs idt_n)) 0)
+  (field-put! Sregs cr3 io 0xc00 0x1000)
+  (field-put! Sregs cr4 io 0xc00 0x40620) ; PAE, OSFXSR, OSXMMEXCPT, OSXSAVE
+  (field-put! Sregs cr0 io 0xc00 0x80050033) ; PG, AM, WP, NE, ET, MP, PE
+  (field-put! Sregs efer io 0xc00 0xd01) ; SCE, LME, LMA, NXE
+  (let ((r i64 (call-leaf k1_ioctl (field-get K1 vcpu io 0) 0x4138ae84 (+ ioa 0xc00))))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg set_sregs) r))))
+  (let ((r i64 (call-leaf k1_get_sregs io ioa 0xd40 (offsetof Msg read_sregs))))
+    (if (< r 0) (return r)))
+  (if (or (!= (field-get Sregs cr3 io 0xd40) 0x1000)
+          (!= (bit-and (field-get Sregs cr0 io 0xd40) 0x80050033) 0x80050033)
+          (!= (bit-and (field-get Sregs cr4 io 0xd40) 0x340e20) 0x40620) (!= (field-get Sregs efer io 0xd40) 0xd01)
+          (!= (load-u16 io (+ 0xd40 (offsetof Sregs idt_n))) 0))
+    (return (call-leaf k1_fail io ioa (offsetof Msg boot_state) 0 0 0 0)))
+  (return (call-leaf k1_msr io ioa 0xc0000080 0xd01 0)))
+
+;; Number of valid exception gates in guest memory: 32 when each is a present DPL0 64-bit interrupt gate (IST 0) on the
+;; kernel code selector, pointing at its own 16-byte stub whose guest copy starts with cld; clac. Otherwise 0.
+(def- k1_idt_gates ((mem (slice u8)) (exc i64)) -> i64
+  (let ((v i64 0))
+    (while (< v 32)
+      (let* ((g i64 (+ 0x4100 (shl v 4))) (lo i64 (load-u64 mem g)) (hi i64 (load-u64 mem (+ g 8)))
+             (h i64 (bit-or (bit-or (bit-and lo 0xffff) (shl (shr lo 48) 16)) (shl (bit-and hi 0xffffffff) 32))))
+        (if (or (!= h (+ exc (shl v 4))) (!= (bit-and (shr lo 16) 0xffffffff) 0x8e000008) (!= (shr hi 32) 0)
+                (u< h 0x400000) (u> h 0x7ffff0))
+          (return 0))
+        (if (!= (load-u32 mem h) 0xca010ffc) (return 0)))
+      (set! v (+ v 1)))
+    (return 32)))
+
+;; First violated rule (message id) for the sregs at 0x0d40 of a halted vCPU, or 0.
+(def- k1_sregs_err ((io (slice u8)) (mem (slice u8))) -> i64
+  (let* ((umip i64 (field-get K1 umip io 0)) (cr4 i64 (field-get Sregs cr4 io 0xd40))
+         (want i64 (if (!= umip 0) 0x300820 0x300020)))
+    (return
+      (cond
+        ((!= (bit-and (field-get Sregs cr0 io 0xd40) 0x80010001) 0x80010001) (offsetof Msg att_cr0))
+        ((!= (bit-and cr4 want) want) (offsetof Msg att_cr4))
+        ((and (= umip 0) (!= (bit-and cr4 0x800) 0)) (offsetof Msg att_umip))
+        ((!= (field-get Sregs efer io 0xd40) 0xd01) (offsetof Msg att_efer))
+        ((!= (field-get Sregs cr3 io 0xd40) 0x1000) (offsetof Msg att_cr3))
+        ((or (!= (field-get Sregs idt io 0xd40) 0x4100) (!= (load-u16 io (+ 0xd40 (offsetof Sregs idt_n))) 511))
+         (offsetof Msg att_idtr))
+        ((or (!= (field-get Sregs gdt io 0xd40) 0x4000) (!= (load-u16 io (+ 0xd40 (offsetof Sregs gdt_n))) 63))
+         (offsetof Msg att_gdtr))
+        ((or (!= (load-u16 io 0xd4c) 0x08) (!= (load-u16 io 0xdc4) 0x10)) (offsetof Msg att_cpl0))
+        ((!= (call-leaf k1_idt_gates mem (field-get Lay exc_stubs io 0x1e00)) 32) (offsetof Msg att_gates))
+        (t 0)))))
+
+;; Attests the halted vCPU: paging and NX, the CR4 bits the guest enabled, the IDT the guest activated, a CPL0 halt, and
+;; every SYSCALL/SYSENTER MSR. `phase` is a message id.
+(def- k1_attest ((io (slice u8 mut)) (ioa i64) (mem (slice u8)) (phase i64)) -> i64
+  (let ((r i64 (call-leaf k1_get_sregs io ioa 0xd40 (offsetof Msg att_sregs))))
+    (if (< r 0) (return r)))
+  (let ((e i64 (call-leaf k1_sregs_err io mem)))
+    (if (!= e 0)
+      (progn
+        (put-u64! io 0xa20 (field-get Sregs efer io 0xd40))
+        (return (call-leaf k1_fail io ioa (offsetof Msg attest) phase e (field-get Sregs cr0 io 0xd40)
+                           (field-get Sregs cr4 io 0xd40))))))
+  (let ((r i64 (call-leaf k1_msr io ioa 0xc0000080 0xd01 0)))
+    (if (< r 0) (return r)))
+  (return (call-leaf k1_msrs io ioa (field-get K1 lstar io 0) 0)))
+
+;; ---- Opening the VM ----
+
+;; Releases every KVM descriptor and mapping; idempotent. k1_alarm writes to the kvm_run window, so the window is emptied
+;; first.
+(def- k1_close_guest ((io (slice u8 mut))) -> i64
+  (let ((run i64 (field-get K1 run io 0)) (n i64 (field-get K1 run_n io 0)))
+    (field-put! K1 run_n io 0 0)
+    (field-put! K1 run io 0 0)
+    (call-leaf k1_unmap run n))
+  (call-leaf k1_close_word io (offsetof K1 vcpu))
+  (call-leaf k1_close_word io (offsetof K1 vm))
+  (call-leaf k1_unmap (field-get K1 mem io 0) (field-get K1 mem_n io 0))
+  (field-put! K1 mem_n io 0 0)
+  (return (call-leaf k1_close_word io (offsetof K1 kvm))))
+
+;; KVM is missing or unusable for reason id: bench mode skips the guest arms, KVM-only modes exit 77. Returns 1.
+(def- k1_no_guest ((io (slice u8 mut)) (id i64)) -> i64
+  (field-put! K1 reason io 0 id)
+  (call-leaf k1_close_guest io)
+  (return 1))
+
+;; Opens /dev/kvm (or --kvm-dev) and checks that it is a KVM API 12 device. Returns 0, 1 (unusable) or a failure.
+(def- k1_open_dev ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let* ((dev i64 (field-get K1 kvm_dev io 0))
+         (path i64 (if (= dev 0) (call-leaf k1_const_path io ioa (offsetof Msg dev_kvm)) (+ (field-get K1 args io 0) dev)))
+         (fd i64 (linux-syscall 257 -100 path 0x80902 0)))
+    (if (< fd 0)
+      (progn
+        ;; ENOENT, ENODEV, EACCES, EPERM, EISDIR, ENXIO, ENOTDIR
+        (if (or (= fd -2) (= fd -19) (= fd -13) (= fd -1) (= fd -21) (= fd -6) (= fd -20))
+          (return (call-leaf k1_no_guest io (offsetof Msg no_dev))))
+        (return (call-leaf k1_err (offsetof Msg open_kvm) fd))))
+    (field-put! K1 kvm io 0 fd)
+    (if (or (< (linux-syscall 5 fd (+ ioa 0xe80)) 0) (!= (bit-and (load-u32 io 0xe98) 0xf000) 0x2000))
+      (return (call-leaf k1_no_guest io (offsetof Msg no_chr))))
+    (let ((api i64 (call-leaf k1_ioctl fd 0xae00 0)))
+      (if (or (= api -25) (= api -22)) (return (call-leaf k1_no_guest io (offsetof Msg not_kvm))))
+      (if (< api 0) (return (call-leaf k1_err (offsetof Msg kvm_api) api)))
+      (if (!= api 12) (return (call-leaf k1_no_guest io (offsetof Msg no_api)))))
+    (return 0)))
+
+;; Reads KVM_GET_SUPPORTED_CPUID into 0xa000, requires NX, SMEP and SMAP, notes UMIP and (in nosmap mode) masks SMAP to
+;; test the guest's own CPUID gate. Returns XCR0 (x87 and SSE, plus supported AVX and AVX-512 state), or 0 when the
+;; guest cannot run (K1.reason says why).
+(def- k1_cpuid ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((cap i64 128) (r i64 -7) (nx i64 0) (smep i64 0) (smap i64 0) (xcr0 i64 3) (i i64 0))
+    (while (and (= r -7) (<= cap 4096))
+      (put-u64! io 0xa000 cap)
+      (set! r (call-leaf k1_ioctl (field-get K1 kvm io 0) 0xc008ae05 (+ ioa 0xa000)))
+      (set! cap (shl cap 1)))
+    (if (!= r 0) (progn (call-leaf k1_no_guest io (offsetof Msg no_cpuid)) (return 0)))
+    (let ((n i64 (load-u32 io 0xa000)))
+      (while (and (< i n) (< i 4096))
+        (let* ((e i64 (+ 0xa008 (* i 40))) (fn i64 (load-u32 io e)) (idx i64 (load-u32 io (+ e 4)))
+               (ebx i64 (load-u32 io (+ e 16))))
+          (cond
+            ((= fn 0x80000001) (set! nx (bit-or nx (bit-and (load-u32 io (+ e 24)) 0x100000))))
+            ((and (= fn 7) (= idx 0))
+             (set! smep (bit-and ebx 0x80))
+             (set! smap (bit-and ebx 0x100000))
+             (field-put! K1 umip io 0 (bit-and (shr (load-u32 io (+ e 20)) 2) 1))
+             (if (= (field-get K1 mode io 0) 5) (put-u32! io (+ e 16) (bit-and ebx 0xffefffff))))
+            ((and (= fn 0xd) (= idx 0)) (set! xcr0 (bit-or xcr0 (bit-and (load-u32 io (+ e 12)) 0xe7))))))
+        (set! i (+ i 1))))
+    (if (and (!= nx 0) (!= smep 0) (!= smap 0)) (return xcr0))
+    (call-leaf k1_no_guest io
+      (cond ((= nx 0) (offsetof Msg no_nx)) ((= smep 0) (offsetof Msg no_smep)) (t (offsetof Msg no_smap))))
+    (return 0)))
+
+;; Creates the VM with its 32 MiB of RAM, and the vCPU with its kvm_run mapping. Returns 0, 1 (unusable) or a failure.
+(def- k1_create_vm ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((kvm i64 (field-get K1 kvm io 0)) (vm i64 -1) (a i64 0) (r i64 0))
+    (set! vm (call-leaf k1_ioctl kvm 0xae01 0))
+    (if (< vm 0) (return (call-leaf k1_no_guest io (offsetof Msg no_vm))))
+    (field-put! K1 vm io 0 vm)
+    (set! a (linux-syscall 9 0 0x2000000 3 0x8022 -1 0))
+    (if (!= (call-leaf k1_bad a) 0) (return (call-leaf k1_err (offsetof Msg map_mem) a)))
+    (field-put! K1 mem io 0 a)
+    (field-put! K1 mem_n io 0 0x2000000)
+    (put-u64! io 0xe80 0)
+    (put-u64! io 0xe88 0)
+    (put-u64! io 0xe90 0x2000000)
+    (put-u64! io 0xe98 a)
+    (set! r (call-leaf k1_ioctl vm 0x4020ae46 (+ ioa 0xe80)))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg kvm_region) r)))
+    (set! r (call-leaf k1_ioctl vm 0xae41 0))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg kvm_vcpu) r)))
+    (field-put! K1 vcpu io 0 r)
+    (let ((n i64 (call-leaf k1_ioctl kvm 0xae04 0)))
+      (if (< n 2352) (return (call-leaf k1_err (offsetof Msg kvm_msz) (if (< n 0) n 0))))
+      (set! a (linux-syscall 9 0 n 3 1 r 0))
+      (if (!= (call-leaf k1_bad a) 0) (return (call-leaf k1_err (offsetof Msg map_run) a)))
+      (field-put! K1 run io 0 a)
+      (field-put! K1 run_n io 0 n))
+    (return 0)))
+
+;; Programs the vCPU: CPUID (before the sregs, so that it advertises NX when EFER.NXE is set), sregs, XCR0 and MSRs.
+(def- k1_setup_vcpu ((io (slice u8 mut)) (ioa i64) (xcr0 i64)) -> i64
+  (let ((vcpu i64 (field-get K1 vcpu io 0)) (r i64 0))
+    (set! r (call-leaf k1_ioctl vcpu 0x4008ae90 (+ ioa 0xa000)))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg kvm_cpuid) r)))
+    (set! r (call-leaf k1_boot_sregs io ioa))
+    (if (< r 0) (return r))
+    ;; struct kvm_xcrs {nr_xcrs = 1, flags, {xcr = 0, value}}
+    (slice-memset! io 0x3000 0 392)
+    (put-u64! io 0x3000 1)
+    (put-u64! io 0x3010 xcr0)
+    (set! r (call-leaf k1_ioctl vcpu 0x4188aea7 (+ ioa 0x3000)))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg kvm_xcrs) r)))
+    (set! r (call-leaf k1_msrs io ioa (field-get Lay syscall io 0x1e00) 1))
+    (if (< r 0) (return r))
+    (let ((khz i64 (call-leaf k1_ioctl vcpu 0xaea3 0)))
+      (field-put! K1 khz io 0 (if (> khz 0) khz 0)))
+    (return 0)))
+
+;; Opens the guest up to a programmed vCPU, gating on the supported CPUID before any table is written. Guest RAM is
+;; filled once its window exists (k1_fill_guest). Returns 0, 1 (unusable) or a failure.
+(def- k1_open_guest ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((r i64 (call-leaf k1_open_dev io ioa)))
+    (if (!= r 0) (return r))
+    (let ((xcr0 i64 (call-leaf k1_cpuid io ioa)))
+      (if (= xcr0 0) (return 1))
+      (set! r (call-leaf k1_create_vm io ioa))
+      (if (!= r 0) (return r))
+      (return (call-leaf k1_setup_vcpu io ioa xcr0)))))
+
+;; ---- Running the guest ----
+
+;; Fail-closed KVM_EXIT_IO policy (kvm_policy.aln): classify before touching the payload, bound the payload inside the
+;; kvm_run mapping, and resume only after one modeled one-byte diagnostic write.
+(def- k1_guest_io ((io (slice u8 mut)) (ioa i64) (run (slice u8))) -> i64
+  (let* ((dir i64 (at run 32)) (size i64 (at run 33)) (port i64 (load-u16 run 34)) (count i64 (load-u32 run 36))
+         (cls i64 (call-leaf k1_classify port dir size count)))
+    (if (!= cls 0)
+      (progn
+        (call-leaf k1_prefix io)
+        (call-leaf k1_fmt io (offsetof Msg io_reject))
+        (let ((on i64 (field-get K1 on io 0)))
+          (field-put! K1 on io 0 (+ on (call-leaf k1_reason io (+ 0x2000 on) cls))))
+        (call-leaf k1_set_args io port (if (= dir 1) (offsetof Msg dir_out) (offsetof Msg dir_in)) size count)
+        (call-leaf k1_fmt io (offsetof Msg io_detail))
+        (call-leaf k1_flush io ioa 2)
+        (return (call-leaf k1_quit io 1))))
+    (let ((p i64 (call-leaf k1_payload run)) (n i64 (field-get K1 ndiag io 0)))
+      (if (< p 0) (return (call-leaf k1_fail io ioa (offsetof Msg io_payload) 0 0 0 0)))
+      (if (= n 64) (return (call-leaf k1_fail io ioa (offsetof Msg io_overflow) 0 0 0 0)))
+      (if (= n 0) (field-put! K1 diag io 0 (at run p)))
+      (field-put! K1 ndiag io 0 (+ n 1)))
+    (return 0)))
+
+;; Runs the vCPU to HLT, servicing only the modeled diagnostic port. --timeout sets immediate_exit (k1_alarm), so an
+;; expired run always comes back here.
+(def- k1_run_loop ((io (slice u8 mut)) (ioa i64) (run (slice u8)) (vcpu i64)) -> i64
+  (while (= 1 1)
+    (if (!= (call-leaf k1_check_expired io ioa) 0) (return -1))
+    (let ((r i64 (linux-syscall 16 vcpu 0xae80 0)))
+      (if (= r -4) (continue))
+      (if (< r 0) (return (call-leaf k1_err (offsetof Msg kvm_run) r))))
+    (let ((reason i64 (load-u32 run 8)))
+      (if (= reason 5) (return 0))
+      (if (!= reason 2) (return (call-leaf k1_fail io ioa (offsetof Msg bad_exit) reason 0 0 0)))
+      (let ((e i64 (call-leaf k1_guest_io io ioa run)))
+        (if (< e 0) (return e)))))
+  (return 0))
+
+;; Enters the guest at rip and runs it to HLT, leaving its registers at 0x0b00, the trap record in guest memory and the
+;; wall time in K1.wall. The trap record is poisoned first, so a missing SYSCALL or IDT capture reads as a flag leak.
+(def- k1_enter ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8)) (rip i64) (rdi i64) (rsi i64)
+                (rdx i64) (lstar i64)) -> i64
+  (slice-memset! mem 0x8000 255 88)
+  (put-u64! mem 0x8020 0)
+  (put-u64! mem 0x8038 0x40400)
+  (put-u64! mem 0x8048 0x40400)
+  (put-u64! mem 0x8050 0)
+  (put-u64! mem 0x8100 0)
+  (let ((r i64 (call-leaf k1_msr io ioa 0xc0000082 lstar 1)) (vcpu i64 (field-get K1 vcpu io 0)) (t0 i64 0))
+    (if (< r 0) (return r))
+    (field-put! K1 lstar io 0 lstar)
+    (slice-memset! io 0xb00 0 144)
+    (put-u64! io 0xb18 rdx)
+    (put-u64! io 0xb20 rsi)
+    (put-u64! io 0xb28 rdi)
+    (put-u64! io 0xb80 rip)
+    (put-u64! io 0xb88 2)
+    (set! r (call-leaf k1_ioctl vcpu 0x4090ae82 (+ ioa 0xb00)))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg set_regs) r)))
+    (field-put! K1 ndiag io 0 0)
+    (set! t0 (call-leaf k1_now io ioa 4))
+    (if (< t0 0) (return (call-leaf k1_err (offsetof Msg clock) t0)))
+    (set! r (call-leaf k1_run_loop io ioa run vcpu))
+    (if (< r 0) (return r))
+    (set! r (call-leaf k1_now io ioa 4))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg clock) r)))
+    (field-put! K1 wall io 0 (- r t0))
+    (set! r (call-leaf k1_ioctl vcpu 0x8090ae81 (+ ioa 0xb00)))
+    (if (!= (call-leaf k1_check_expired io ioa) 0) (return -1))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg get_regs) r)))
+    ;; Every halt path consumes the continuation that kvm_kstart armed.
+    (if (!= (load-u64 mem 0x8100) 0) (return (call-leaf k1_fail io ioa (offsetof Msg no_cont) 0 0 0 0)))
+    (return 0)))
+
+;; Reports how the guest stopped and fails with status 1.
+(def- k1_stopped ((io (slice u8 mut)) (ioa i64) (mem (slice u8))) -> i64
+  (put-u64! io 0xa20 (load-u64 mem 0x8008))
+  (put-u64! io 0xa28 (load-u64 mem 0x8010))
+  (put-u64! io 0xa30 (load-u64 mem 0x8018))
+  (put-u64! io 0xa38 (load-u64 mem 0x8020))
+  (put-u64! io 0xa40 (load-u64 mem 0x8040))
+  (return (call-leaf k1_fail io ioa (offsetof Msg stopped) (load-u64 io 0xb00) (load-u64 io 0xb28) (load-u64 io 0xb80)
+                     (load-u64 mem 0x8000))))
+
+;; Guest address of Ring-3 entry i of the k1_user table (kvm_os_bench.c).
+(def- k1_user_va ((io (slice u8)) (i i64)) -> i64
+  (return (+ 0x1000000 (- (load-u64 io (+ 0x1ec0 (shl i 3))) (field-get Lay user_lo io 0x1e00)))))
+
+;; Boots through kvm_kstart (CPUID gate, CR4, lidt, SYSRET) into Ring-3 entry u with LSTAR = lstar and n iterations.
+(def- k1_boot ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8)) (u i64) (n i64) (lstar i64)) -> i64
+  (return (call-leaf k1_enter io ioa mem run (field-get Lay kstart io 0x1e00) (field-get K1 umip io 0) n
+                     (call-leaf k1_user_va io u) lstar)))
+
+;; Names the current run for messages.
+(def- k1_name ((io (slice u8 mut)) (a i64) (b i64)) -> i64
+  (field-put! K1 wa io 0 a)
+  (field-put! K1 wb io 0 b)
+  (return 0))
+
+;; First boot over the bare SYSRET entry, and its attestation.
+(def- k1_boot_check ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8))) -> i64
+  (call-leaf k1_name io (offsetof Msg boot) 0)
+  (let ((r i64 (call-leaf k1_boot io ioa mem run 0 1000 (field-get Lay raw io 0x1e00))))
+    (if (< r 0) (return r)))
+  (if (or (!= (load-u64 io 0xb00) 0x100) (!= (field-get K1 ndiag io 0) 0)
+          (!= (bit-and (load-u64 mem 0x8048) 0x40400) 0))
+    (return (call-leaf k1_stopped io ioa mem)))
+  (return (call-leaf k1_attest io ioa mem (offsetof Msg boot))))
+
+;; ---- Kernel state and descriptors, shared by guest and host arms ----
+
+;; Descriptor objects per syscall number: {offset, length} of two slices of the kernel state (capability slots 0x100,
+;; objects 0x40, bitmap 0, page table 0x400, IPC ring 0x200).
+(const-table K1_OBJECTS (array u16 36)
+  (0 0 0 0
+   0x100 256 0x40 128
+   0 16 0 0
+   0 16 0 0
+   0x400 2048 0 0
+   0x200 208 0 0
+   0x200 208 0 0
+   0x100 256 0x40 128
+   0x100 256 0 0))
+
+;; Initial kernel state at dst[st]: 5 of 128 frames used in word 1, 8 live objects, an IPC ring of 8.
+(def- k1_init_state ((dst (slice u8 mut)) (st i64)) -> i64
+  (slice-memset! dst st 0 0xc00)
+  (put-u64! dst st -1)
+  (put-u64! dst (+ st 8) 31)
+  (let ((i i64 0))
+    (while (< i 8)
+      (put-u64! dst (+ (+ st 0x40) (shl i 4)) (+ i 1))
+      (set! i (+ i 1))))
+  (put-u32! dst (+ st 0x208) 7)
+  (return 0))
+
+;; Descriptor `op` at dst[tab]: handler fn over its objects in the kernel state at address st.
+(def- k1_put_desc ((dst (slice u8 mut)) (tab i64) (op i64) (fn i64) (st i64)) -> i64
+  (let ((d i64 (+ tab (shl op 6))) (o i64 (shl op 2)))
+    (put-u64! dst d fn)
+    (put-u64! dst (+ d 8) (+ st (table-ref K1_OBJECTS o)))
+    (put-u64! dst (+ d 16) (table-ref K1_OBJECTS (+ o 1)))
+    (put-u64! dst (+ d 24) (+ st (table-ref K1_OBJECTS (+ o 2))))
+    (put-u64! dst (+ d 32) (table-ref K1_OBJECTS (+ o 3))))
+  (return 0))
+
+;; Trap probes corrupt one descriptor at dst[tab] so that the next call must hit an S1 check. 1 shrinks the page-table
+;; slice to 8 bytes (pte_map then reads past it); 2 turns ipc_send into ipc_ring_push (at address `push`) with src = 2^32,
+;; out of range for the u32 store into IpcDesc.src-dom.
+(def- k1_put_probe ((dst (slice u8 mut)) (tab i64) (probe i64) (push i64)) -> i64
+  (cond
+    ((= probe 1) (put-u64! dst (+ tab 0x110) 8))
+    ((= probe 2)
+     (put-u64! dst (+ tab 0x140) push)
+     (put-u64! dst (+ tab 0x148) 0)
+     (put-u64! dst (+ tab 0x150) 0x100000000)
+     (put-u64! dst (+ tab 0x158) 2)
+     (put-u64! dst (+ tab 0x160) 4096)))
+  (return 0))
+
+;; Implementation of an arm: 0 hardware floor, 1 Alien-S, 2 C -O3, 3 C without IPA, 4 baseline Alien-S. Arms 0..4 run in
+;; the guest, 5..8 are direct host calls of implementations 1..4.
+(def- k1_impl ((arm i64)) -> i64 (return (if (< arm 5) arm (- arm 4))))
+
+;; Address of routine f (K1_SYMS order: handlers 0..8, leaves 9..18) of implementation `impl`, in the guest (guest = 1)
+;; or here.
+(def- k1_routine ((io (slice u8)) (impl i64) (guest i64) (f i64)) -> i64
+  (if (or (= impl 1) (= impl 4))
+    (let* ((i i64 (shr impl 2)) (img i64 (+ 0x1c00 (shl i 8)))
+           (base i64 (if (= guest 1) (+ 0x800000 (shl i 21)) (field-get Img bytes io img))))
+      (return (+ base (load-u64 io (+ (+ img (offsetof Img off)) (shl f 3)))))))
+  (return (load-u64 io (+ (if (= impl 2) (offsetof K1 fns_inl) (offsetof K1 fns_ipa)) (shl f 3)))))
+
+;; FNV-1a of the final kernel state at src[st], seeded with the result sum: the checksum every arm must agree on.
+(def- k1_fold ((src (slice u8)) (st i64) (sum i64)) -> i64
+  (let ((h i64 (bit-xor sum 0xcbf29ce484222325)) (i i64 0))
+    (while (< i 0xc00)
+      (set! h (* (bit-xor h (at src (+ st i))) 0x100000001b3))
+      (set! i (+ i 1)))
+    (return h)))
+
+;; Runs one Ring-3 workload on guest arm `arm` and stores cycles, checksum and wall time in K1. Every SYSCALL exit must
+;; have entered CPL0 with AC and DF clear, and a C twin's ud2 must trap at CPL0 on the kernel CS. Returns 0 for a normal
+;; exit, 1 for an Alien-S trap, 2 for ud2 (both only under a probe), or a failure.
+(def- k1_guest_exec ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8)) (arm i64) (kind i64) (n i64)
+                     (probe i64)) -> i64
+  (call-leaf k1_init_state mem 0x10000)
+  (let ((op i64 0))
+    (while (< op 9)
+      (call-leaf k1_put_desc mem 0x6000 op (call-leaf k1_routine io arm 1 op) 0x10000)
+      (set! op (+ op 1))))
+  (call-leaf k1_put_probe mem 0x6000 probe (call-leaf k1_routine io arm 1 15))
+  (call-leaf k1_name io (+ (offsetof Msg arms) arm) (+ (offsetof Msg kinds) kind))
+  (let ((r i64 (call-leaf k1_boot io ioa mem run (if (= probe 2) 6 kind) n
+                          (if (= arm 0) (field-get Lay raw io 0x1e00) (field-get Lay syscall io 0x1e00)))))
+    (if (< r 0) (return r)))
+  (let* ((rax i64 (load-u64 io 0xb00)) (rdi i64 (load-u64 io 0xb28))
+         (x i64 (cond ((= rax 0x100) 0)
+                      ((and (= rax 60) (= rdi 99)) 1)
+                      ((and (= rax 0x1fe) (= (load-u64 mem 0x8000) 6) (= (load-u64 mem 0x8018) 0x08)) 2)
+                      (t 3))))
+    (field-put! K1 cycles io 0 rdi)
+    (field-put! K1 sum io 0 (call-leaf k1_fold mem 0x10000 (load-u64 io 0xb20)))
+    (if (and (< x 2) (!= (bit-and (load-u64 mem 0x8048) 0x40400) 0))
+      (progn
+        (call-leaf k1_fail io ioa (offsetof Msg dirty_cpl0) 0 0 0 0)
+        (set! x 3)))
+    (if (or (!= (field-get K1 ndiag io 0) 0) (= x 3) (and (!= x 0) (= probe 0)))
+      (return (call-leaf k1_stopped io ioa mem)))
+    (return x)))
+
+;; ---- KVM-only modes ----
+
+;; Runs one untimed witness from Ring-3 entry u.
+(def- k1_witness_step ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8)) (u i64) (name i64)) -> i64
+  (call-leaf k1_name io name 0)
+  (let* ((r i64 (call-leaf k1_boot io ioa mem run u 1 (field-get Lay syscall io 0x1e00)))
+         (n i64 (field-get K1 ndiag io 0)))
+    (if (< r 0) (return r))
+    (if (!= n 0) (return (call-leaf k1_fail io ioa (offsetof Msg wit_diag) n 0 0 0)))
+    (return 0)))
+
+;; Runs witness u, which must fault in Ring 3 at entry u + 1 with this vector and error code. Returns bit 0 when the
+;; trapped RFLAGS had AC and DF set and bit 1 when either was still set after the stub's cld; clac, or a failure.
+(def- k1_witness_fault ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8)) (u i64) (name i64) (vec i64)
+                        (err i64)) -> i64
+  (let ((r i64 (call-leaf k1_witness_step io ioa mem run u name)))
+    (if (< r 0) (return r)))
+  (if (or (!= (load-u64 io 0xb00) 0x1ff) (!= (load-u64 mem 0x8000) vec) (!= (load-u64 mem 0x8008) err)
+          (!= (load-u64 mem 0x8018) 0x2b) (!= (load-u64 mem 0x8010) (call-leaf k1_user_va io (+ u 1))))
+    (return (call-leaf k1_stopped io ioa mem)))
+  (return (+ (if (= (bit-and (load-u64 mem 0x8020) 0x40400) 0x40400) 1 0)
+             (if (!= (bit-and (load-u64 mem 0x8038) 0x40400) 0) 2 0))))
+
+;; Live Ring-3 AC/DF flag-leak witness across the raw IA32_FMASK SYSCALL entry, #UD and #PF, the UMIP witness (sgdt ->
+;; #GP, vector 13) when the vCPU advertises UMIP, then a full attestation.
+(def- k1_witness ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8))) -> i64
+  (let ((r i64 (call-leaf k1_witness_step io ioa mem run 7 (offsetof Msg wit_sc))) (dirty i64 0) (leaks i64 0)
+        (umip i64 (field-get K1 umip io 0)))
+    (if (< r 0) (return r))
+    (if (!= (load-u64 io 0xb00) 0x100) (return (call-leaf k1_stopped io ioa mem)))
+    (if (= (bit-and (load-u64 mem 0x8050) 0x40400) 0x40400) (set! dirty 1))
+    (if (!= (bit-and (load-u64 mem 0x8048) 0x40400) 0) (set! leaks 1))
+    (set! r (call-leaf k1_witness_fault io ioa mem run 8 (offsetof Msg wit_ud) 6 0))
+    (if (< r 0) (return r))
+    (set! dirty (+ dirty (bit-and r 1)))
+    (set! leaks (+ leaks (shr r 1)))
+    ;; #PF error 5: present, user, read of the supervisor-only GDT page.
+    (set! r (call-leaf k1_witness_fault io ioa mem run 10 (offsetof Msg wit_pf) 14 5))
+    (if (< r 0) (return r))
+    (if (!= (load-u64 mem 0x8040) 0x4000)
+      (progn (call-leaf k1_name io (offsetof Msg wit_cr2) 0) (return (call-leaf k1_stopped io ioa mem))))
+    (set! dirty (+ dirty (bit-and r 1)))
+    (set! leaks (+ leaks (shr r 1)))
+    (if (or (!= dirty 3) (!= leaks 0)) (return (call-leaf k1_fail io ioa (offsetof Msg wit_leak) dirty leaks 0 0)))
+    (if (!= umip 0)
+      (progn
+        (set! r (call-leaf k1_witness_fault io ioa mem run 12 (offsetof Msg wit_umip) 13 0))
+        (if (< r 0) (return r))))
+    (set! r (call-leaf k1_attest io ioa mem (offsetof Msg witness)))
+    (if (< r 0) (return r))
+    (set! r (call-leaf k1_finish io ioa))
+    (if (!= r 0) (return r))
+    (call-leaf k1_set_args io (call-leaf k1_idt_gates mem (field-get Lay exc_stubs io 0x1e00)) dirty leaks umip)
+    (put-u64! io 0xa20 umip)
+    (put-u64! io 0xa28 (* umip 13))
+    (call-leaf k1_fmt io (offsetof Msg wit_ok))
+    (call-leaf k1_fmt io (offsetof Msg wit_ok2))
+    (call-leaf k1_flush io ioa 1)
+    (return (call-leaf k1_quit io 0))))
+
+;; Ring-0 I/O probes: cases 0..3 must be rejected by k1_guest_io (status 1); case 4 is the modeled positive control.
+(def- k1_io_test ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8))) -> i64
+  (call-leaf k1_name io (offsetof Msg io_test) 0)
+  (let ((c i64 (field-get K1 io_case io 0)) (r i64 0))
+    (set! r (call-leaf k1_enter io ioa mem run (field-get Lay io_entry io 0x1e00) c 0 0 (field-get Lay syscall io 0x1e00)))
+    (if (< r 0) (return r))
+    (if (!= c 4) (return (call-leaf k1_fail io ioa (offsetof Msg io_missed) c 0 0 0)))
+    (if (or (!= (load-u64 io 0xb00) 0x100) (!= (field-get K1 ndiag io 0) 1) (!= (field-get K1 diag io 0) 0x4b))
+      (return (call-leaf k1_stopped io ioa mem)))
+    (set! r (call-leaf k1_finish io ioa))
+    (if (!= r 0) (return r))
+    (call-leaf k1_out io ioa (offsetof Msg io_ok) 0 0 0)
+    (return (call-leaf k1_quit io 0))))
+
+;; With CPUID SMAP masked, kvm_kstart must report diagnostic 49 on the modeled port and halt before lidt: no clac runs,
+;; no IDT is activated, and CR4.SMEP, SMAP and UMIP stay clear (no triple fault).
+(def- k1_nosmap ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8))) -> i64
+  (call-leaf k1_name io (offsetof Msg nosmap) 0)
+  (let ((r i64 (call-leaf k1_boot io ioa mem run 0 1 (field-get Lay raw io 0x1e00))))
+    (if (< r 0) (return r))
+    (set! r (call-leaf k1_get_sregs io ioa 0xd40 (offsetof Msg nosmap_sregs)))
+    (if (< r 0) (return r))
+    (if (or (!= (load-u64 io 0xb00) 0x1fc) (!= (load-u64 io 0xb28) 49) (!= (field-get K1 ndiag io 0) 1)
+            (!= (field-get K1 diag io 0) 49) (!= (field-get Sregs idt io 0xd40) 0)
+            (!= (load-u16 io (+ 0xd40 (offsetof Sregs idt_n))) 0)
+            (!= (bit-and (field-get Sregs cr4 io 0xd40) 0x300800) 0))
+      (return (call-leaf k1_stopped io ioa mem)))
+    (set! r (call-leaf k1_finish io ioa))
+    (if (!= r 0) (return r))
+    (call-leaf k1_out io ioa (offsetof Msg nosmap_ok) 0 0 0)
+    (return (call-leaf k1_quit io 0))))

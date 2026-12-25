@@ -617,7 +617,9 @@
         (boot-h "examples/alien_os/boot_x64/boot_bench_protocol.h")
         (smp "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln")
         (smp-h "examples/alien_os/smp_net_x64/smp_net.h")
-        (k1 "bench/alien_os/kvm/kvm_os_bench.c")
+        (k1 "bench/alien_os/kvm/kvm_vmm_load.aln")
+        (k1-p "bench/alien_os/kvm/kvm_policy.aln")
+        (k1-b "bench/alien_os/kvm/kvm_vmm_bench.aln")
         (k3 "bench/alien_os/kvm_md/kvm_md_bench.c")
         (k4 "bench/alien_os/density/kvm_build.aln"))
     (list (vec boot "(if (or (u> offset file_size) (u> filesz (- file_size offset))) (return 2))")
@@ -645,10 +647,39 @@
           (vec smp-h "#define NET_LEN 0x43000")
           (vec smp-h "#define G_PVH_INFO 0x6000ull")
           (vec smp-h "#define G_PVH_END 0x7000ull")
-          (vec k1 "return flags == PF_R || flags == (PF_R | PF_X) || flags == (PF_R | PF_W);")
-          (vec k1 "#define G_IMG_LO 0x400000 #define G_IMG_HI 0x800000")
-          (vec k1 "ph[i].p_offset > UINT64_MAX - ph[i].p_filesz")
-          (vec k1 "flags[p] |= f; if ((flags[p] & (PF_W | PF_X)) == (PF_W | PF_X)) return -1;")
+          (vec k1 (cat "(def- k1_flags_ok ((flags i64)) -> i64 (return (if (or (= flags 4) (= flags 5) (= flags 6)) 1 "
+                       "0)))"))
+          (vec k1 (cat "(def- k1_load_err ((f i64) (off i64) (va i64) (addr i64) (fsz i64) (msz i64) (align i64) (prev "
+                       "i64)) -> i64 (if (!= (bit-and f -8) 0) (return (offsetof Msg e_bits))) (if (= (bit-and f 3) 3) "
+                       "(return (offsetof Msg e_wx))) (if (= (bit-and f 4) 0) (return (offsetof Msg e_read))) (if (= "
+                       "(call-leaf k1_flags_ok f) 0) (return (offsetof Msg e_perm))) (if (u> fsz msz) (return (offsetof "
+                       "Msg e_filesz))) (if (= msz 0) (return (offsetof Msg e_empty))) (if (= (call-leaf k1_aligned 0 0 "
+                       "align) 0) (return (offsetof Msg e_align))) (if (= (call-leaf k1_aligned va off align) 0) (return "
+                       "(offsetof Msg e_congr))) (if (!= va addr) (return (offsetof Msg e_ident))) (if (u< addr 4096) "
+                       "(return (offsetof Msg e_page0))) (if (or (u>= addr 0x2000000) (u> msz (- 0x2000000 addr))) "
+                       "(return (offsetof Msg e_ram))) (if (u< addr 0x400000) (return (offsetof Msg e_low))) (if (or (u>= "
+                       "addr 0x800000) (u> msz (- 0x800000 addr))) (return (offsetof Msg e_high))) (if (u< addr prev) "
+                       "(return (offsetof Msg e_order))) (return 0))"))
+          (vec k1 (cat "(def- k1_claim_pages ((io (slice u8 mut)) (plan i64) (addr i64) (end i64) (f i64)) -> i64 (let "
+                       "((p i64 (shr (- (call-leaf k1_page_down addr) 0x400000) 12)) (last i64 (shr (- (call-leaf "
+                       "k1_page_down (- end 1)) 0x400000) 12))) (while (<= p last) (let* ((o i64 (+ (+ plan 0x400) p)) (m "
+                       "i64 (bit-or (at io o) f))) (if (= (bit-and m 3) 3) (return 1)) (put! io o m)) (set! p (+ p 1))) "
+                       "(return 0)))"))
+          (vec k1-p "(def k1_page_down ((a i64)) -> i64 (return (bit-and a -4096)))")
+          (vec k1 (cat "(let* ((o i64 (+ phoff (* i 56))) (type i64 (load-u32 src o)) (f i64 (load-u32 src (+ o 4))) (off "
+                       "i64 (load-u64 src (+ o 8))) (addr i64 (load-u64 src (+ o 24))) (fsz i64 (load-u64 src (+ o 32))) "
+                       "(msz i64 (load-u64 src (+ o 40)))) (if (u> off (- -1 fsz)) (return (offsetof Msg e_wrap))) (if "
+                       "(and (!= file_n -1) (or (u> off file_n) (u> fsz (- file_n off)))) (return (offsetof Msg e_span))) "
+                       "(if (= type 7) (return (offsetof Msg e_tls))) (if (and (= type 0x6474e551) (!= (bit-and f 1) 0)) "
+                       "(return (offsetof Msg e_stack))) (if (= type 1) (let ((e i64 (call-leaf k1_load_err f off "
+                       "(load-u64 src (+ o 16)) addr fsz msz (load-u64 src (+ o 48)) prev)) (s i64 (+ (+ plan 8) (* n "
+                       "40)))) (if (!= e 0) (return e)) (if (= n 8) (return (offsetof Msg e_many))) (set! prev (+ addr "
+                       "msz)) (if (!= (call-leaf k1_claim_pages io plan addr prev f) 0) (return (offsetof Msg e_page)))"))
+          (vec k1 (cat "(let ((e i64 (call-leaf k1_plan_phdrs io 0x8000 live (- ph 0x400000) n -1))) (if (!= e 0) (return "
+                       "e)))"))
+          (vec k1 "(let ((e i64 (call-leaf k1_plan_phdrs io 0x8800 src phoff n size))) (if (!= e 0) (return e)))")
+          (vec k1-b (cat "(let ((e i64 (call-leaf k1_plan_live io live)) (path i64 (field-get K1 kernel io 0))) (if (!= e "
+                         "0) (return (call-leaf k1_reject io ioa args 0 e)))"))
           (vec k3 "p->p_type == PT_LOAD && (p->p_flags & PF_R) && !(p->p_flags & ~(PF_R | PF_W | PF_X))")
           (vec k3 "if (seen[idx]) return -1;")
           (vec "bench/alien_os/kvm_md/kvm_md.h" "#define G_IMG_LO 0x400000")
@@ -663,7 +694,8 @@
 
 ;; Pin T24's actual K3/K4 return guards and the per-profile supervisor entry flag clears.
 (def- x64-entry-anchors () -> (list (vec str))
-  (let ((k1 "bench/alien_os/kvm/kvm_os_bench.c")
+  (let ((k1 "bench/alien_os/kvm/kvm_vmm_guest.aln")
+        (k1-c "bench/alien_os/kvm/kvm_os_bench.c")
         (k3 "bench/alien_os/kvm_md/kvm_md_stubs.S")
         (k3-h "bench/alien_os/kvm_md/kvm_md.h")
         (k4 "bench/alien_os/density/kvm_guest.S")
@@ -693,8 +725,27 @@
           (vec k4-g "(call-leaf k4_syscall_msrs (field-get K4Link syscall ram 0x10800))")
           (vec k4-c (cat "\"k4_link:\\n\" \" .quad k4_bss_start, k4_bss_end, k4_user_page, k4_user_syscall, k4_unexpected_trap, "
                          "k4_exception_vectors\\n\" \" .quad k4_idt, k4_tss, k4_trap_saved_rflags\\n\""))
-          (vec k1 "check_msr(g, MSR_SFMASK, 0x47700, 1)")
-          (vec k1 "\" cld\\n\" \" clac\\n\"")
+          (vec k1 (cat "(const-table K1_MSRS (array u64 12) (0xc0000081 0x001b000800000000 0xc0000083 0 "
+                       "0xc0000084 0x47700 0x174 0 0x175 0 0x176 0))"))
+          (vec k1 (cat "(def- k1_msr ((io (slice u8 mut)) (ioa i64) (idx i64) (val i64) (set i64)) -> i64 (let ((vcpu i64 "
+                       "(field-get K1 vcpu io 0))) (put-u64! io 0xba0 1) (put-u64! io 0xba8 idx) (put-u64! io 0xbb0 val) "
+                       "(if (and (= set 1) (!= (call-leaf k1_ioctl vcpu 0x4008ae89 (+ ioa 0xba0)) 1)) (return (call-leaf "
+                       "k1_fail io ioa (offsetof Msg set_msr) idx 0 0 0))) (put-u64! io 0xbb0 (bit-not val)) (if (or (!= "
+                       "(call-leaf k1_ioctl vcpu 0xc008ae88 (+ ioa 0xba0)) 1) (!= (load-u64 io 0xbb0) val)) (return "
+                       "(call-leaf k1_fail io ioa (offsetof Msg get_msr) idx val 0 0))) (return 0)))"))
+          (vec k1 (cat "(def- k1_msrs ((io (slice u8 mut)) (ioa i64) (lstar i64) (set i64)) -> i64 (let ((i i64 0)) "
+                       "(while (< i 12) (let ((r i64 (call-leaf k1_msr io ioa (table-ref K1_MSRS i) (table-ref K1_MSRS (+ "
+                       "i 1)) set))) (if (< r 0) (return r))) (set! i (+ i 2))) (return (call-leaf k1_msr io ioa "
+                       "0xc0000082 lstar set))))"))
+          (vec k1 "(set! r (call-leaf k1_msrs io ioa (field-get Lay syscall io 0x1e00) 1)) (if (< r 0) (return r))")
+          (vec k1 (cat "(set! r (call-leaf k1_create_vm io ioa)) (if (!= r 0) (return r)) (return (call-leaf "
+                       "k1_setup_vcpu io ioa xcr0))"))
+          (vec k1-c (cat "\".macro k1_isr v\\n\" \".p2align 4\\n\" \" cld\\n\" \" clac\\n\" \".if (\\\\v != 8) && (\\\\v != "
+                         "10) && (\\\\v != 11) && (\\\\v != 12) && (\\\\v != 13) && (\\\\v != 14) && (\\\\v != 17) && \" "
+                         "\"(\\\\v != 21) && (\\\\v != 29) && (\\\\v != 30)\\n\" \" pushq $0\\n\" \".endif\\n\" \" pushq "
+                         "$\\\\v\\n\" \" jmp kvm_exc_common\\n\" \".endm\\n\" \".p2align 4\\n\" \"kvm_exc_stubs:\\n\" \".irp "
+                         "v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\\n\" "
+                         "\"k1_isr \\\\v\\n\""))
           (vec isa "(x64-wrmsr! 0xc0000084 0x3f7fd5)")
           (vec boot "(if (or (u< va 0x40000000) (u>= va 0x40020000) (u> n (- 4096 (bit-and va 4095)))) (return 0))")
           (vec boot "(if (u>= pid 4) (return 0))")
@@ -1240,7 +1291,7 @@
 ;; Require all pins; accept reflowed fixtures and reject absent or weakened guards.
 (def- anchor-self-test () -> bool
   (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
-    (and (fx= (len as) 382)
+    (and (fx= (len as) 390)
          (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as))
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln"
@@ -1267,6 +1318,36 @@
            "(bit-and pte 0x8000000000000002)" "(bit-and pte 2)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_policy.aln"
            "(u<= bytes (- map_size off))" "(u<= bytes map_size)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
+           "(off i64 (load-u64 src (+ o 8)))" "(off i64 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
+           "(addr i64 (load-u64 src (+ o 24)))" "(addr i64 (load-u64 src (+ o 16)))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
+           "(fsz i64 (load-u64 src (+ o 32)))" "(fsz i64 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
+           "(= flags 6)) 1 0)" "(= flags 6) (= flags 7)) 1 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
+           "(if (= (call-leaf k1_flags_ok f) 0)" "(if (= f 0)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
+           "(if (!= e 0) (return e)) (if (= n 8)" "(if (= n 8)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
+           "(last i64 (shr (- (call-leaf k1_page_down (- end 1)) 0x400000) 12))" "(last i64 (shr (- addr 0x400000) 12))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
+           "(if (!= (call-leaf k1_claim_pages io plan addr prev f) 0)" "(if (= n 9)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
+           "src phoff n size))) (if (!= e 0) (return e))" "src phoff n size))) (if (= e -1) (return e))")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_policy.aln"
+           "(bit-and a -4096)" "a")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_bench.aln"
+           "(call-leaf k1_reject io ioa args 0 e)" "0")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_guest.aln"
+           "(call-leaf k1_msr io ioa (table-ref K1_MSRS i) (table-ref K1_MSRS (+ i 1)) set)" "0")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_guest.aln"
+           "(call-leaf k1_ioctl vcpu 0x4008ae89 (+ ioa 0xba0))" "1")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_guest.aln"
+           "(call-leaf k1_msrs io ioa (field-get Lay syscall io 0x1e00) 1)" "0")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_guest.aln"
+           "(return (call-leaf k1_setup_vcpu io ioa xcr0))" "(return 0)")
          (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_main.aln"
            "(if (!= id 0)" "(if (= id -1)")
          (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host_leaves.aln"
