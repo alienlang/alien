@@ -65,18 +65,16 @@
          (fx= (fxmod total cols) 0)
          (fx= (fx/ total cols) rows)))
 
-  ;; Single-pass 4x-unrolled check returning 0 (ok), 1 (non-finite), or 2 (INT8 dequant overflow); preserves non-finite precedence. Fast path avoids per-element division for all finite values with |x| < 1e305 (NaN/Inf/huge fall to exact check).
+  ;; Fast canonical stride-1 early-exit check returning index of first |x| >= 1e305 or NaN (4-wide AVX2 vmovmskpd!).
+  (def- check-quant-safe-scan ((v f64-vec) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((x (f64-vec-ref v i)))
+        (if (and (f64> x -1.0e305) (f64< x 1.0e305)) (check-quant-safe-scan v (fx+ i 1) n) i))))
+
+  ;; Single-pass check returning 0 (ok), 1 (non-finite), or 2 (INT8 dequant overflow); preserves non-finite precedence.
   (def- check-quant-safe-f64 ((v f64-vec) (i i64) (n i64) (ovf bool)) -> i64
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let ((x0 (f64-vec-ref v i)) (x1 (f64-vec-ref v (fx+ i 1)))
-             (x2 (f64-vec-ref v (fx+ i 2))) (x3 (f64-vec-ref v (fx+ i 3))))
-         (if (and (f64> x0 -1.0e305) (f64< x0 1.0e305) (f64> x1 -1.0e305) (f64< x1 1.0e305)
-                  (f64> x2 -1.0e305) (f64< x2 1.0e305) (f64> x3 -1.0e305) (f64< x3 1.0e305))
-           (check-quant-safe-f64 v (fx+ i 4) n ovf)
-           (check-quant-safe-slow v i n ovf))))
-      ((fx>= i n) (if ovf 2 0))
-      (t (check-quant-safe-slow v i n ovf))))
+    (let ((bad (check-quant-safe-scan v i n)))
+      (if (fx>= bad n) (if ovf 2 0) (check-quant-safe-slow v bad n ovf))))
 
   ;; Slow scalar path for check-quant-safe-f64 when any value has |x| >= 1e305 or is non-finite.
   (def- check-quant-safe-slow ((v f64-vec) (i i64) (n i64) (ovf bool)) -> i64
@@ -148,34 +146,22 @@
         ((f64> clipped 0.0) clipped)
         (t (amax-to-scale amax)))))
 
-  ;; Computes max(|v[base + j]|) via branchless 4-way min/max chains: max(|x|) == max(max(x), -min(x)) (0-ULP exact on finite values).
-  (def- row-amax4 ((v f64-vec) (base i64) (j i64) (k i64)
-                   (mx0 f64) (mx1 f64) (mx2 f64) (mx3 f64)
-                   (mn0 f64) (mn1 f64) (mn2 f64) (mn3 f64)) -> f64
-    (if (fx<= (fx+ j 4) k)
-      (let* ((p (fx+ base j))
-             (v0 (f64-vec-ref v p)) (v1 (f64-vec-ref v (fx+ p 1)))
-             (v2 (f64-vec-ref v (fx+ p 2))) (v3 (f64-vec-ref v (fx+ p 3))))
-        (row-amax4 v base (fx+ j 4) k
-                   (if (f64> v0 mx0) v0 mx0) (if (f64> v1 mx1) v1 mx1)
-                   (if (f64> v2 mx2) v2 mx2) (if (f64> v3 mx3) v3 mx3)
-                   (if (f64< v0 mn0) v0 mn0) (if (f64< v1 mn1) v1 mn1)
-                   (if (f64< v2 mn2) v2 mn2) (if (f64< v3 mn3) v3 mn3)))
-      (let* ((mx01 (if (f64> mx0 mx1) mx0 mx1)) (mx23 (if (f64> mx2 mx3) mx2 mx3))
-             (mn01 (if (f64< mn0 mn1) mn0 mn1)) (mn23 (if (f64< mn2 mn3) mn2 mn3))
-             (mx (if (f64> mx01 mx23) mx01 mx23)) (mn (f64- 0.0 (if (f64< mn01 mn23) mn01 mn23))))
-        (row-amax-tail v base j k (if (f64> mx mn) mx mn)))))
+  ;; Canonical Family-5 SIMD max/min reductions for exact branchless max(|x|) == max(max(x), -min(x)).
+  (def- row-max-simd ((v f64-vec) (i i64) (end i64) (mx f64)) -> f64
+    (if (fx>= i end) mx
+      (let ((x (f64-vec-ref v i))) (row-max-simd v (fx+ i 1) end (if (f64> x mx) x mx)))))
 
-  ;; Tail branchless max|x| loop finishing < 4 remaining elements after row-amax4.
-  (def- row-amax-tail ((v f64-vec) (base i64) (j i64) (k i64) (acc f64)) -> f64
-    (if (fx>= j k) acc
-      (let* ((x (f64-vec-ref v (fx+ base j))) (nx (f64- 0.0 x)) (a (if (f64> x nx) x nx)))
-        (row-amax-tail v base (fx+ j 1) k (if (f64> a acc) a acc)))))
+  ;; Canonical Family-5 SIMD min reduction over f64-vec slice [i..end).
+  (def- row-min-simd ((v f64-vec) (i i64) (end i64) (mn f64)) -> f64
+    (if (fx>= i end) mn
+      (let ((x (f64-vec-ref v i))) (row-min-simd v (fx+ i 1) end (if (f64< x mn) x mn)))))
 
-  ;; Computes max|v[base+j..base+k)| using branchless 4-way min/max chains plus scalar tail.
+  ;; Computes max|v[base+j..base+k)| using SIMD max & min reductions (0-ULP exact on finite values).
   (def- row-amax ((v f64-vec) (base i64) (j i64) (k i64) (acc f64)) -> f64
-    (let ((na (f64- 0.0 acc)))
-      (row-amax4 v base j k acc acc acc acc na na na na)))
+    (let* ((s (fx+ base j)) (e (fx+ base k))
+           (mx (row-max-simd v s e acc))
+           (mn (f64- 0.0 (row-min-simd v s e (f64- 0.0 acc)))))
+      (if (f64> mx mn) mx mn)))
 
   ;; 8-wide AVX-512 / 4-wide AVX2 branchless IEEE-754 RNE quantization into scratch f64-vec tmp[0..k) (exact on finite v).
   (def- quant-row-rne-f64 ((v f64-vec) (base i64) (j i64) (k i64) (scale f64) (tmp !f64-vec)) -> !f64-vec
@@ -274,18 +260,14 @@
     (or (f64< sse best-s)
         (and (f64= sse best-s) (f64> alpha best-a))))
 
-  ;; Runs golden-section refinement over [lo, hi] reusing L1 scratch sq for vectorized channel-sse-fill.
+  ;; Runs golden-section refinement over [lo, hi] reusing L1 scratch sq (stores best-a at sq[k], returns sq -> 0 per-ch alloc!).
   (def- golden-refine-loop ((w f64-vec) (base i64) (k i64) (amax f64)
                             (lo f64) (hi f64) (c1 f64) (f1 f64) (c2 f64) (f2 f64)
-                            (best-a f64) (best-s f64) (iters i64) (sq !f64-vec)) -> f64
-    (let* ((u1 (better-alpha-p c1 f1 best-a best-s))
-           (ba1 (if u1 c1 best-a))
-           (bs1 (if u1 f1 best-s))
-           (u2 (better-alpha-p c2 f2 ba1 bs1))
-           (ba2 (if u2 c2 ba1))
-           (bs2 (if u2 f2 bs1)))
+                            (best-a f64) (best-s f64) (iters i64) (sq !f64-vec)) -> !f64-vec
+    (let* ((u1 (better-alpha-p c1 f1 best-a best-s)) (ba1 (if u1 c1 best-a)) (bs1 (if u1 f1 best-s))
+           (u2 (better-alpha-p c2 f2 ba1 bs1)) (ba2 (if u2 c2 ba1)) (bs2 (if u2 f2 bs1)))
       (cond
-        ((or (fx<= iters 1) (num/f64-le (f64- hi lo) 1e-12)) ba2)
+        ((or (fx<= iters 1) (num/f64-le (f64- hi lo) 1e-12)) (f64-vec-set sq k ba2))
         ((f64< f1 f2)
          (let* ((nc1 (f64+ lo (f64* 0.3819660112501051 (f64- c2 lo))))
                 ((sq1 !f64-vec) (channel-sse-fill w base 0 k (alpha-to-scale amax nc1) amax sq))
@@ -297,27 +279,17 @@
                 (nf2 (sum-f64v-seq sq1 0 k 0.0)))
            (golden-refine-loop w base k amax c1 hi c2 f2 nc2 nf2 ba2 bs2 (fx- iters 1) sq1))))))
 
-  ;; Refines the best grid alpha inside its neighboring grid bracket using golden-section search.
+  ;; Refines the best grid alpha inside its neighboring grid bracket reusing sq (stores best-a at sq[k]).
   (def- refine-channel-alpha ((w f64-vec) (base i64) (k i64) (amax f64)
                               (alpha-min f64) (num-steps i64) (refine-iters i64)
-                              (best-idx i64) (best-a f64) (best-s f64) (sq !f64-vec)) -> f64
+                              (best-idx i64) (best-a f64) (best-s f64) (sq !f64-vec)) -> !f64-vec
     (if (or (fx<= refine-iters 0) (num/f64-ge alpha-min 1.0))
-      best-a
-      (let* ((lo
-               (cond
-                 ((fx<= num-steps 1) alpha-min)
-                 ((fx> best-idx 0)
-                  (mse-grid-alpha alpha-min num-steps (fx- best-idx 1)))
-                 (t alpha-min)))
-             (hi
-               (cond
-                 ((fx<= num-steps 1) 1.0)
-                 ((fx< best-idx (fx- num-steps 1))
-                  (mse-grid-alpha alpha-min num-steps (fx+ best-idx 1)))
-                 (t 1.0)))
+      (f64-vec-set sq k best-a)
+      (let* ((lo (cond ((fx<= num-steps 1) alpha-min) ((fx> best-idx 0) (mse-grid-alpha alpha-min num-steps (fx- best-idx 1))) (t alpha-min)))
+             (hi (cond ((fx<= num-steps 1) 1.0) ((fx< best-idx (fx- num-steps 1)) (mse-grid-alpha alpha-min num-steps (fx+ best-idx 1))) (t 1.0)))
              (span (f64- hi lo)))
         (if (num/f64-le span 1e-12)
-          best-a
+          (f64-vec-set sq k best-a)
           (let* ((c1 (f64+ lo (f64* 0.3819660112501051 span)))
                  (c2 (f64+ lo (f64* 0.6180339887498949 span)))
                  ((sq1 !f64-vec) (channel-sse-fill w base 0 k (alpha-to-scale amax c1) amax sq))
@@ -326,10 +298,10 @@
                  (f2 (sum-f64v-seq sq2 0 k 0.0)))
             (golden-refine-loop w base k amax lo hi c1 f1 c2 f2 best-a best-s refine-iters sq2))))))
 
-  ;; Sweeps grid points [i, num-steps) to minimize per-channel quantization SSE, then refines.
+  ;; Sweeps grid points [i, num-steps) reusing sq (stores best-a at sq[k], zero per-channel allocation).
   (def- mse-grid-search ((w f64-vec) (base i64) (k i64) (amax f64)
                          (alpha-min f64) (num-steps i64) (refine-iters i64)
-                         (i i64) (best-idx i64) (best-a f64) (best-s f64) (sq !f64-vec)) -> f64
+                         (i i64) (best-idx i64) (best-a f64) (best-s f64) (sq !f64-vec)) -> !f64-vec
     (if (fx>= i num-steps)
       (refine-channel-alpha w base k amax alpha-min num-steps refine-iters best-idx best-a best-s sq)
       (let* ((a (mse-grid-alpha alpha-min num-steps i))
@@ -337,12 +309,9 @@
              (sse (sum-f64v-seq sq1 0 k 0.0))
              (take (or (fx= i 0) (better-alpha-p a sse best-a best-s))))
         (mse-grid-search w base k amax alpha-min num-steps refine-iters (fx+ i 1)
-                         (if take i best-idx)
-                         (if take a best-a)
-                         (if take sse best-s)
-                         sq1))))
+                         (if take i best-idx) (if take a best-a) (if take sse best-s) sq1))))
 
-  ;; Iterates over output channels to build a QuantWeightPC via per-channel MSE clip search.
+  ;; Iterates over output channels to build a QuantWeightPC reusing ONE k+1 scratch buffer tmp (zero per-channel alloc).
   (def- quant-weight-mse-rows ((w f64-vec) (n i64) (k i64) (c i64)
                                 (alpha-min f64) (num-steps i64) (refine-iters i64)
                                 (tmp !f64-vec) (qdata !i64-vec) (scales !f64-vec)) -> QuantWeightPC
@@ -350,11 +319,9 @@
       (make-quantweightpc n k qdata scales 'mse)
       (let* ((base (fx* c k))
              (amax (row-amax w base 0 k 0.0))
-             (scale (if (f64= amax 0.0)
-                      1.0
-                      (let ((best-a (mse-grid-search w base k amax alpha-min num-steps refine-iters 0 0 1.0 0.0 (f64-vec-make k 0.0))))
-                        (alpha-to-scale amax best-a))))
-             ((t1 !f64-vec) (if (f64= amax 0.0) tmp (quant-row-rne-f64 w base 0 k scale tmp)))
+             ((t0 !f64-vec) (if (f64= amax 0.0) tmp (mse-grid-search w base k amax alpha-min num-steps refine-iters 0 0 1.0 0.0 tmp)))
+             (scale (if (f64= amax 0.0) 1.0 (alpha-to-scale amax (f64-vec-ref t0 k))))
+             ((t1 !f64-vec) (if (f64= amax 0.0) t0 (quant-row-rne-f64 w base 0 k scale t0)))
              ((q1 !i64-vec) (if (f64= amax 0.0) qdata (f64v-to-i64v t1 base 0 k qdata)))
              ((s1 !f64-vec) (f64-vec-set scales c scale)))
         (quant-weight-mse-rows w n k (fx+ c 1) alpha-min num-steps refine-iters t1 q1 s1))))
@@ -383,7 +350,7 @@
              ((fx= st 2) (cons 'err "quantize-weight-mse: weight magnitude overflows finite INT8 dequantization"))
              (t
               (cons 'ok
-                    (quant-weight-mse-rows w n k 0 alpha-min num-steps refine-iters (f64-vec-make k 0.0)
+                    (quant-weight-mse-rows w n k 0 alpha-min num-steps refine-iters (f64-vec-make (fx+ k 1) 0.0)
                                            (i64-vec-make total 0) (f64-vec-make n 1.0))))))))))
 
   ;; Dequantizes all channels of a QuantWeightPC into out.
@@ -625,98 +592,135 @@
     (if (fx>= r n) wt
       (transpose-f64-mat w (fx+ r 1) 0 n k ld (transpose-f64-row w (fx* r k) r 0 k ld wt))))
 
-  ;; Exact 4-row x 2-K-step microkernel over transposed wt[k, ld] into 4K-alias-free L1 acc[0,264,528,792 + c] (0-ULP exact).
-  (def- ptq-r4-axpy2-f64 ((wt f64-vec) (w0 i64) (w1 i64)
-                          (a00 f64) (a01 f64) (a10 f64) (a11 f64) (a20 f64) (a21 f64) (a30 f64) (a31 f64)
-                          (c i64) (tc i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx>= c tc) acc
-      (let* ((b0 (f64-vec-ref wt (fx+ w0 c))) (b1 (f64-vec-ref wt (fx+ w1 c)))
-             (c1 (fx+ c 264)) (c2 (fx+ c 528)) (c3 (fx+ c 792))
-             (r0 (f64+ (f64+ (f64-vec-ref acc c) (f64* a00 b0)) (f64* a01 b1)))
-             (r1 (f64+ (f64+ (f64-vec-ref acc c1) (f64* a10 b0)) (f64* a11 b1)))
-             (r2 (f64+ (f64+ (f64-vec-ref acc c2) (f64* a20 b0)) (f64* a21 b1)))
-             (r3 (f64+ (f64+ (f64-vec-ref acc c3) (f64* a30 b0)) (f64* a31 b1))))
-        (ptq-r4-axpy2-f64 wt w0 w1 a00 a01 a10 a11 a20 a21 a30 a31 (fx+ c 1) tc
-                          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc c r0) c1 r1) c2 r2) c3 r3)))))
+  ;; Copies tc f64 lanes from wt[so..so+tc) into slab bp[do..do+tc) (8-wide AVX-512 / 4-wide AVX2).
+  (def- ptq-copy-f64 ((src f64-vec) (so i64) (dst !f64-vec) (do i64) (c i64) (tc i64)) -> !f64-vec
+    (if (fx>= c tc) dst (ptq-copy-f64 src so (f64-vec-set dst (fx+ do c) (f64-vec-ref src (fx+ so c))) do (fx+ c 1) tc)))
 
-  ;; Exact 4-row x 1-K-step odd-K tail over transposed wt[k, ld] into 4K-alias-free acc[0,264,528,792 + c].
-  (def- ptq-r4-axpy1-f64 ((wt f64-vec) (w0 i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
-                          (c i64) (tc i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx>= c tc) acc
-      (let* ((bv (f64-vec-ref wt (fx+ w0 c)))
-             (c1 (fx+ c 264)) (c2 (fx+ c 528)) (c3 (fx+ c 792))
-             (r0 (f64+ (f64-vec-ref acc c) (f64* a0 bv))) (r1 (f64+ (f64-vec-ref acc c1) (f64* a1 bv)))
-             (r2 (f64+ (f64-vec-ref acc c2) (f64* a2 bv))) (r3 (f64+ (f64-vec-ref acc c3) (f64* a3 bv))))
-        (ptq-r4-axpy1-f64 wt w0 a0 a1 a2 a3 (fx+ c 1) tc
-                          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc c r0) c1 r1) c2 r2) c3 r3)))))
+  ;; Packs 4 rows of transposed wt[p..p+4, j0..j0+tc) into 8.25 KiB odd-cache-line stride-264 L1d slab bp.
+  (def- ptq-pack4-wt ((wt f64-vec) (bp !f64-vec) (r i64) (p i64) (ld i64) (j0 i64) (tc i64)) -> !f64-vec
+    (if (fx>= r 4) bp
+      (ptq-pack4-wt wt (ptq-copy-f64 wt (fx+ (fx* (fx+ p r) ld) j0) bp (fx* r 264) 0 tc) (fx+ r 1) p ld j0 tc)))
 
-  ;; Stores acc[soff..soff+tc) into !f64-vec out[doff..doff+tc) (8-wide AVX-512 copy).
-  (def- ptq-store-row ((acc &f64-vec) (soff i64) (doff i64) (c i64) (tc i64) (out !f64-vec)) -> !f64-vec
+  ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 ordered 2x4 microkernel over stride-264 L1d B-slab directly into out (0 ULP, 1.00 mem/MA).
+  (def- ptq-k2x4-264 ((out !f64-vec) (co0 i64) (co1 i64) (bp &f64-vec)
+                      (a00 f64) (a01 f64) (a02 f64) (a03 f64)
+                      (a10 f64) (a11 f64) (a12 f64) (a13 f64) (c i64) (tc i64)) -> !f64-vec
     (if (fx>= c tc) out
-      (ptq-store-row acc soff doff (fx+ c 1) tc (f64-vec-set out (fx+ doff c) (f64-vec-ref acc (fx+ soff c))))))
+      (let* ((c0 (fx+ co0 c)) (c1 (fx+ co1 c))
+             (v0 (f64-vec-ref bp c)) (v1 (f64-vec-ref bp (fx+ c 264)))
+             (v2 (f64-vec-ref bp (fx+ c 528))) (v3 (f64-vec-ref bp (fx+ c 792)))
+             (r0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out c0) (f64* a00 v0)) (f64* a01 v1)) (f64* a02 v2)) (f64* a03 v3)))
+             (r1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out c1) (f64* a10 v0)) (f64* a11 v1)) (f64* a12 v2)) (f64* a13 v3)))
+             ((o1 !f64-vec) (f64-vec-set out c0 r0)))
+        (ptq-k2x4-264 (f64-vec-set o1 c1 r1) co0 co1 bp a00 a01 a02 a03 a10 a11 a12 a13 (fx+ c 1) tc))))
 
-  ;; Exact 4-row f64 GEMM K-loop over [j..k) against wt[:, j0..j0+tc) into L1 acc[0,264,528,792].
-  (def- ptq-gemm-r4-k ((a &f64-vec) (ab i64) (k i64) (wt f64-vec) (w0 i64) (j i64) (ld i64) (tc i64)
-                       (acc !f64-vec)) -> !f64-vec
+  ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 ordered 1x4 microkernel over stride-264 L1d B-slab directly into out.
+  (def- ptq-k1x4-264 ((out !f64-vec) (co0 i64) (bp &f64-vec) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (c i64) (tc i64)) -> !f64-vec
+    (if (fx>= c tc) out
+      (let* ((c0 (fx+ co0 c))
+             (r0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out c0) (f64* a0 (f64-vec-ref bp c)))
+                                   (f64* a1 (f64-vec-ref bp (fx+ c 264))))
+                             (f64* a2 (f64-vec-ref bp (fx+ c 528))))
+                       (f64* a3 (f64-vec-ref bp (fx+ c 792))))))
+        (ptq-k1x4-264 (f64-vec-set out c0 r0) co0 bp a0 a1 a2 a3 (fx+ c 1) tc))))
+
+  ;; Sweeps rows [r..r1) of a[ab0 + (r-r0)*k..] against 3 L1d-resident slabs (12 K-rows) directly into out[co..].
+  (def- ptq-sw12-f64 ((a &f64-vec) (bp0 &f64-vec) (bp1 &f64-vec) (bp2 &f64-vec) (out !f64-vec)
+                      (ab i64) (rem i64) (k i64) (co i64) (n i64) (tc i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ j 2) k)
-       (let* ((a0 (fx+ ab j)) (a1 (fx+ a0 k)) (a2 (fx+ a1 k)) (a3 (fx+ a2 k)))
-         (ptq-gemm-r4-k a ab k wt (fx+ w0 (fxshl ld 1)) (fx+ j 2) ld tc
-                        (ptq-r4-axpy2-f64 wt w0 (fx+ w0 ld)
-                                          (f64-vec-ref a a0) (f64-vec-ref a (fx+ a0 1))
-                                          (f64-vec-ref a a1) (f64-vec-ref a (fx+ a1 1))
-                                          (f64-vec-ref a a2) (f64-vec-ref a (fx+ a2 1))
-                                          (f64-vec-ref a a3) (f64-vec-ref a (fx+ a3 1))
-                                          0 tc acc))))
-      ((fx< j k)
-       (let* ((a0 (fx+ ab j)) (a1 (fx+ a0 k)) (a2 (fx+ a1 k)))
-         (ptq-r4-axpy1-f64 wt w0 (f64-vec-ref a a0) (f64-vec-ref a a1)
-                           (f64-vec-ref a a2) (f64-vec-ref a (fx+ a2 k)) 0 tc acc)))
-      (t acc)))
+      ((fx>= rem 2)
+       (let* ((a1 (fx+ ab k)) (co1 (fx+ co n))
+              ((o1 !f64-vec) (ptq-k2x4-264 out co co1 bp0 (f64-vec-ref a ab) (f64-vec-ref a (fx+ ab 1)) (f64-vec-ref a (fx+ ab 2)) (f64-vec-ref a (fx+ ab 3))
+                                           (f64-vec-ref a a1) (f64-vec-ref a (fx+ a1 1)) (f64-vec-ref a (fx+ a1 2)) (f64-vec-ref a (fx+ a1 3)) 0 tc))
+              ((o2 !f64-vec) (ptq-k2x4-264 o1 co co1 bp1 (f64-vec-ref a (fx+ ab 4)) (f64-vec-ref a (fx+ ab 5)) (f64-vec-ref a (fx+ ab 6)) (f64-vec-ref a (fx+ ab 7))
+                                           (f64-vec-ref a (fx+ a1 4)) (f64-vec-ref a (fx+ a1 5)) (f64-vec-ref a (fx+ a1 6)) (f64-vec-ref a (fx+ a1 7)) 0 tc))
+              ((o3 !f64-vec) (ptq-k2x4-264 o2 co co1 bp2 (f64-vec-ref a (fx+ ab 8)) (f64-vec-ref a (fx+ ab 9)) (f64-vec-ref a (fx+ ab 10)) (f64-vec-ref a (fx+ ab 11))
+                                           (f64-vec-ref a (fx+ a1 8)) (f64-vec-ref a (fx+ a1 9)) (f64-vec-ref a (fx+ a1 10)) (f64-vec-ref a (fx+ a1 11)) 0 tc)))
+         (ptq-sw12-f64 a bp0 bp1 bp2 o3 (fx+ a1 k) (fx- rem 2) k (fx+ co1 n) n tc)))
+      ((fx= rem 1)
+       (let* (((o1 !f64-vec) (ptq-k1x4-264 out co bp0 (f64-vec-ref a ab) (f64-vec-ref a (fx+ ab 1)) (f64-vec-ref a (fx+ ab 2)) (f64-vec-ref a (fx+ ab 3)) 0 tc))
+              ((o2 !f64-vec) (ptq-k1x4-264 o1 co bp1 (f64-vec-ref a (fx+ ab 4)) (f64-vec-ref a (fx+ ab 5)) (f64-vec-ref a (fx+ ab 6)) (f64-vec-ref a (fx+ ab 7)) 0 tc)))
+         (ptq-k1x4-264 o2 co bp2 (f64-vec-ref a (fx+ ab 8)) (f64-vec-ref a (fx+ ab 9)) (f64-vec-ref a (fx+ ab 10)) (f64-vec-ref a (fx+ ab 11)) 0 tc)))
+      (t out)))
 
-  ;; Zero-alloc L1d K-tiled 1-row f64 GEMM sweep directly into out for small k or tail blocks (< 4 rows).
-  (def- ptq-r1-rows ((a &f64-vec) (wt f64-vec) (r i64) (r1 i64) (k0 i64) (k1 i64) (k i64) (n i64) (ld i64)
+  ;; Sweeps rem rows of a[ab..] against 1 L1d-resident slab (4 K-rows) directly into out[co..].
+  (def- ptq-sw4-f64 ((a &f64-vec) (bp &f64-vec) (out !f64-vec) (ab i64) (rem i64) (k i64) (co i64) (n i64) (tc i64)) -> !f64-vec
+    (cond
+      ((fx>= rem 2)
+       (let* ((a1 (fx+ ab k)) (co1 (fx+ co n))
+              ((o1 !f64-vec) (ptq-k2x4-264 out co co1 bp (f64-vec-ref a ab) (f64-vec-ref a (fx+ ab 1)) (f64-vec-ref a (fx+ ab 2)) (f64-vec-ref a (fx+ ab 3))
+                                           (f64-vec-ref a a1) (f64-vec-ref a (fx+ a1 1)) (f64-vec-ref a (fx+ a1 2)) (f64-vec-ref a (fx+ a1 3)) 0 tc)))
+         (ptq-sw4-f64 a bp o1 (fx+ a1 k) (fx- rem 2) k (fx+ co1 n) n tc)))
+      ((fx= rem 1) (ptq-k1x4-264 out co bp (f64-vec-ref a ab) (f64-vec-ref a (fx+ ab 1)) (f64-vec-ref a (fx+ ab 2)) (f64-vec-ref a (fx+ ab 3)) 0 tc))
+      (t out)))
+
+  ;; Sweeps k % 4 tail rows [p..k) across rem rows of a[ab..] directly into out[co..].
+  (def- ptq-sw1-tail ((a &f64-vec) (wt f64-vec) (ab i64) (co i64) (rem i64) (p i64) (k i64) (j0 i64) (tc i64) (n i64) (ld i64) (out !f64-vec)) -> !f64-vec
+    (if (fx<= rem 0) out
+      (ptq-sw1-tail a wt (fx+ ab k) (fx+ co n) (fx- rem 1) p k j0 tc n ld (ptq-gemm-r1-off a ab wt j0 p k tc ld co out))))
+
+  ;; K-blocked KC=12 L1d-resident sweep over one N-panel [j0..j0+tc) for rem rows of a[ab0..] directly into out[co0..].
+  (def- ptq-panel-k12 ((a &f64-vec) (wt f64-vec) (ab0 i64) (co0 i64) (rem i64) (j0 i64) (tc i64) (p i64) (k i64) (n i64) (ld i64)
+                       (bp0 !f64-vec) (bp1 !f64-vec) (bp2 !f64-vec) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ p 12) k)
+       (let* (((p0 !f64-vec) (ptq-pack4-wt wt bp0 0 p ld j0 tc))
+              ((p1 !f64-vec) (ptq-pack4-wt wt bp1 0 (fx+ p 4) ld j0 tc))
+              ((p2 !f64-vec) (ptq-pack4-wt wt bp2 0 (fx+ p 8) ld j0 tc))
+              ((o1 !f64-vec) (ptq-sw12-f64 a p0 p1 p2 out (fx+ ab0 p) rem k co0 n tc)))
+         (ptq-panel-k12 a wt ab0 co0 rem j0 tc (fx+ p 12) k n ld p0 p1 p2 o1)))
+      ((fx<= (fx+ p 4) k)
+       (let* (((p0 !f64-vec) (ptq-pack4-wt wt bp0 0 p ld j0 tc))
+              ((o1 !f64-vec) (ptq-sw4-f64 a p0 out (fx+ ab0 p) rem k co0 n tc)))
+         (ptq-panel-k12 a wt ab0 co0 rem j0 tc (fx+ p 4) k n ld p0 bp1 bp2 o1)))
+      ((fx< p k) (ptq-sw1-tail a wt ab0 co0 rem p k j0 tc n ld out))
+      (t out)))
+
+  ;; Fused dual-band KC=12 panel sweep: packs each 12-row wt slab ONCE and sweeps both hbuf->hl[0..] and lbuf->hl[boff..] while L1d-hot!
+  (def- ptq-panel-k12-2 ((hb &f64-vec) (lb &f64-vec) (wt f64-vec) (rem i64) (j0 i64) (tc i64) (p i64) (k i64) (n i64) (ld i64)
+                         (boff i64) (bp0 !f64-vec) (bp1 !f64-vec) (bp2 !f64-vec) (hl !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ p 12) k)
+       (let* (((p0 !f64-vec) (ptq-pack4-wt wt bp0 0 p ld j0 tc))
+              ((p1 !f64-vec) (ptq-pack4-wt wt bp1 0 (fx+ p 4) ld j0 tc))
+              ((p2 !f64-vec) (ptq-pack4-wt wt bp2 0 (fx+ p 8) ld j0 tc))
+              ((h1 !f64-vec) (ptq-sw12-f64 hb p0 p1 p2 hl p rem k j0 n tc))
+              ((h2 !f64-vec) (ptq-sw12-f64 lb p0 p1 p2 h1 p rem k (fx+ boff j0) n tc)))
+         (ptq-panel-k12-2 hb lb wt rem j0 tc (fx+ p 12) k n ld boff p0 p1 p2 h2)))
+      ((fx<= (fx+ p 4) k)
+       (let* (((p0 !f64-vec) (ptq-pack4-wt wt bp0 0 p ld j0 tc))
+              ((h1 !f64-vec) (ptq-sw4-f64 hb p0 hl p rem k j0 n tc))
+              ((h2 !f64-vec) (ptq-sw4-f64 lb p0 h1 p rem k (fx+ boff j0) n tc)))
+         (ptq-panel-k12-2 hb lb wt rem j0 tc (fx+ p 4) k n ld boff p0 bp1 bp2 h2)))
+      ((fx< p k)
+       (let (((h1 !f64-vec) (ptq-sw1-tail hb wt 0 j0 rem p k j0 tc n ld hl)))
+         (ptq-sw1-tail lb wt 0 (fx+ boff j0) rem p k j0 tc n ld h1)))
+      (t hl)))
+
+  ;; Zero-alloc L1d K-tiled 1-row f64 GEMM sweep directly into out for tiny shapes (< 2 rows or < 8 cols).
+  (def- ptq-r1-rows ((a &f64-vec) (wt f64-vec) (ab i64) (co i64) (rem i64) (k0 i64) (k1 i64) (k i64) (n i64) (ld i64)
                      (out !f64-vec)) -> !f64-vec
-    (if (fx>= r r1) out
-      (ptq-r1-rows a wt (fx+ r 1) r1 k0 k1 k n ld (ptq-gemm-r1-off a (fx* r k) wt 0 k0 k1 n ld (fx* r n) out))))
+    (if (fx<= rem 0) out
+      (ptq-r1-rows a wt (fx+ ab k) (fx+ co n) (fx- rem 1) k0 k1 k n ld (ptq-gemm-r1-off a ab wt 0 k0 k1 n ld co out))))
 
-  ;; Steps L1d-resident K-tiles [k0..k) of width bk across rows [r0..r1) directly into out (zero acc alloc).
-  (def- ptq-r1-ktiles ((a &f64-vec) (wt f64-vec) (r0 i64) (r1 i64) (k0 i64) (k i64) (bk i64) (n i64) (ld i64)
+  ;; Steps L1d-resident K-tiles [k0..k) of width bk across rem rows of a[ab0..] directly into out[co0..].
+  (def- ptq-r1-ktiles ((a &f64-vec) (wt f64-vec) (ab0 i64) (co0 i64) (rem i64) (k0 i64) (k i64) (bk i64) (n i64) (ld i64)
                        (out !f64-vec)) -> !f64-vec
     (if (fx>= k0 k) out
       (let ((k1 (let ((nk (fx+ k0 bk))) (if (fx< nk k) nk k))))
-        (ptq-r1-ktiles a wt r0 r1 k1 k bk n ld (ptq-r1-rows a wt r0 r1 k0 k1 k n ld out)))))
+        (ptq-r1-ktiles a wt ab0 co0 rem k1 k bk n ld (ptq-r1-rows a wt ab0 co0 rem k0 k1 k n ld out)))))
 
-  ;; Sweeps rows [r..r1) in 4-row groups (plus direct 1-row tail) over one N-panel [j0..j0+tc) into !f64-vec out.
-  (def- ptq-panel-r4-rows ((a &f64-vec) (wt f64-vec) (r i64) (r1 i64) (j0 i64) (tc i64) (k i64) (n i64) (ld i64)
-                           (acc !f64-vec) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ r 4) r1)
-       (let* ((ob (fx+ (fx* r n) j0))
-              ((z0 !f64-vec) (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v acc 0 tc) 264 (fx+ 264 tc))
-                                                           528 (fx+ 528 tc)) 792 (fx+ 792 tc)))
-              ((a1 !f64-vec) (ptq-gemm-r4-k a (fx* r k) k wt j0 0 ld tc z0))
-              ((o1 !f64-vec)
-               (ptq-store-row a1 792 (fx+ ob (fx* n 3)) 0 tc
-                 (ptq-store-row a1 528 (fx+ ob (fxshl n 1)) 0 tc
-                   (ptq-store-row a1 264 (fx+ ob n) 0 tc (ptq-store-row a1 0 ob 0 tc out))))))
-         (ptq-panel-r4-rows a wt (fx+ r 4) r1 j0 tc k n ld a1 o1)))
-      ((fx< r r1)
-       (ptq-panel-r4-rows a wt (fx+ r 1) r1 j0 tc k n ld acc
-                          (ptq-gemm-r1-off a (fx* r k) wt j0 0 k tc ld (fx+ (fx* r n) j0) out)))
-      (t out)))
-
-  ;; Computes f64 GEMM for row block [r0..r1) via 4-row x 2-K N-panels (or zero-alloc K-tiled 1-row when k<32 or n<32 or <4 rows).
-  (def- ptq-ktiles-f64 ((a &f64-vec) (wt f64-vec) (r0 i64) (r1 i64) (j0 i64) (k i64) (n i64) (ld i64)
+  ;; Computes f64 GEMM for rem rows of a[ab0..] into out[co0..] via KC=12 L1d-blocked 512-bit 2x4 N-panels.
+  (def- ptq-ktiles-f64 ((a &f64-vec) (wt f64-vec) (ab0 i64) (co0 i64) (rem i64) (j0 i64) (k i64) (n i64) (ld i64)
                         (out !f64-vec)) -> !f64-vec
     (cond
-      ((and (fx= j0 0) (or (fx< k 32) (fx< n 32) (fx< (fx- r1 r0) 4)))
-       (ptq-r1-ktiles a wt r0 r1 0 k (if (fx<= ld 160) 16 8) n ld out))
+      ((and (fx= j0 0) (or (fx< k 8) (fx< n 8) (fx< rem 2)))
+       (ptq-r1-ktiles a wt ab0 co0 rem 0 k (if (fx<= ld 160) 16 8) n ld out))
       ((fx>= j0 n) out)
       (t
-       (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              ((o1 !f64-vec) (ptq-panel-r4-rows a wt r0 r1 j0 tc k n ld (f64-vec-make 1056 0.0) out)))
-         (ptq-ktiles-f64 a wt r0 r1 (fx+ j0 256) k n ld o1)))))
+       (let* ((rn (fx- n j0)) (tc (if (fx> rn 256) 256 rn))
+              ((o1 !f64-vec) (ptq-panel-k12 a wt ab0 (fx+ co0 j0) rem j0 tc 0 k n ld (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) out)))
+         (ptq-ktiles-f64 a wt ab0 co0 rem (fx+ j0 256) k n ld o1)))))
 
   ;; 1-row K-loop with column offset j0 into wt[:, j0..j0+tc).
   (def- ptq-gemm-r1-off ((a &f64-vec) (ab i64) (wt f64-vec) (j0 i64) (j i64) (k i64) (tc i64) (ld i64)
@@ -815,13 +819,13 @@
                                     (t (post-f64-safe-b out ob 0 n s0 ws bias)))))
         (ptq-post-f64-block out1 as dyn ws bias safe-s (fx+ r 1) r1 n))))
 
-  ;; Computes all rows of W8A8 matmul via exact 4-row x 2-K f64 AVX-512/AVX2 GEMM (exact up to 2^53 > 33.5M*127^2).
+  ;; Computes all rows of W8A8 matmul via KC=12 512-bit 2x4 GEMM (exact up to 2^53 > 33.5M*127^2).
   (def- matmul-w8a8-f64-rows ((qa f64-vec) (as f64-vec) (dyn bool) (wt f64-vec) (ws f64-vec) (bias any)
                               (safe-s bool) (r0 i64) (m i64) (bm i64) (n i64) (ld i64) (k i64)
                               (out !f64-vec)) -> !f64-vec
     (if (fx>= r0 m) out
       (let* ((r1 (let ((nr (fx+ r0 bm))) (if (fx< nr m) nr m)))
-             ((out1 !f64-vec) (ptq-ktiles-f64 qa wt r0 r1 0 k n ld out))
+             ((out1 !f64-vec) (ptq-ktiles-f64 qa wt (fx* r0 k) (fx* r0 n) (fx- r1 r0) 0 k n ld out))
              ((out2 !f64-vec) (ptq-post-f64-block out1 as dyn ws bias safe-s r0 r1 n)))
         (matmul-w8a8-f64-rows qa as dyn wt ws bias safe-s r1 m bm n ld k out2))))
 
@@ -909,12 +913,12 @@
     (if (fx>= r r1) out
       (add-bias-f64-rows (add-row-bias-f64 out (fx* r n) 0 n bias) (fx+ r 1) r1 n bias)))
 
-  ;; Computes all rows of f64 reference matmul via 4-row x 2-K GEMM (0 ULP diff vs dot-f64-row).
+  ;; Computes all rows of f64 reference matmul via KC=12 512-bit 2x4 GEMM (0 ULP diff vs dot-f64-row).
   (def- matmul-f64-tr-rows ((a f64-vec) (wt f64-vec) (bias any) (r0 i64) (m i64) (bm i64)
                             (n i64) (ld i64) (k i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= r0 m) out
       (let* ((r1 (let ((nr (fx+ r0 bm))) (if (fx< nr m) nr m)))
-             ((out1 !f64-vec) (ptq-ktiles-f64 a wt r0 r1 0 k n ld out))
+             ((out1 !f64-vec) (ptq-ktiles-f64 a wt (fx* r0 k) (fx* r0 n) (fx- r1 r0) 0 k n ld out))
              ((out2 !f64-vec) (if (null bias) out1 (add-bias-f64-rows out1 r0 r1 n bias))))
         (matmul-f64-tr-rows a wt bias r1 m bm n ld k out2))))
 
@@ -953,7 +957,7 @@
         ((and (fx>= m 4) (fx>= n 8) (fx>= k 4) (fx<= k (fx/ 33554432 (ptq-pad-ld-f64 n))))
          (let* ((ld (ptq-pad-ld-f64 n))
                 (wt (transpose-f64-mat w 0 0 n k ld (f64-vec-make (fx* k ld) 0.0))))
-           (cons 'ok (matmul-f64-tr-rows a wt bias 0 m 64 n ld k (f64-vec-make (fx* m n) 0.0)))))
+           (cons 'ok (matmul-f64-tr-rows a wt bias 0 m 256 n ld k (f64-vec-make (fx* m n) 0.0)))))
         (t
          (cons 'ok (matmul-f64-rows a w bias 0 m n k (f64-vec-make (fx* m n) 0.0)))))))
 
@@ -1221,24 +1225,24 @@
                                                        (f64-vec-ref bias c)))
                             ob (fx+ c 1) n emax ws bias))))
 
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 2-band safe post-scale (no bias).
-  (def- w8a16-post2-safe-nb ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (ob i64) (c i64) (n i64)
+  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 2-band safe post-scale (no bias, lraw offset lb).
+  (def- w8a16-post2-safe-nb ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64) (ob i64) (c i64) (n i64)
                              (hmax f64) (lmax f64) (ws f64-vec) (out !f64-vec)) -> !f64-vec
     (if (fx>= c n) out
-      (let* ((rc (fx+ rb c)) (wsc (f64-vec-ref ws c))
-             (v (f64+ (f64* (f64-vec-ref hraw rc) (f64* hmax wsc))
-                      (f64* (f64-vec-ref lraw rc) (f64* lmax wsc)))))
-        (w8a16-post2-safe-nb hraw lraw rb ob (fx+ c 1) n hmax lmax ws (f64-vec-set out (fx+ ob c) v)))))
+      (let* ((wsc (f64-vec-ref ws c))
+             (v (f64+ (f64* (f64-vec-ref hraw (fx+ rb c)) (f64* hmax wsc))
+                      (f64* (f64-vec-ref lraw (fx+ lb c)) (f64* lmax wsc)))))
+        (w8a16-post2-safe-nb hraw lraw rb lb ob (fx+ c 1) n hmax lmax ws (f64-vec-set out (fx+ ob c) v)))))
 
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 2-band safe post-scale (with bias).
-  (def- w8a16-post2-safe-b ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (ob i64) (c i64) (n i64)
+  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 2-band safe post-scale (with bias, lraw offset lb).
+  (def- w8a16-post2-safe-b ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64) (ob i64) (c i64) (n i64)
                             (hmax f64) (lmax f64) (ws f64-vec) (bias f64-vec) (out !f64-vec)) -> !f64-vec
     (if (fx>= c n) out
-      (let* ((rc (fx+ rb c)) (wsc (f64-vec-ref ws c))
-             (v (f64+ (f64+ (f64* (f64-vec-ref hraw rc) (f64* hmax wsc))
-                            (f64* (f64-vec-ref lraw rc) (f64* lmax wsc)))
+      (let* ((wsc (f64-vec-ref ws c))
+             (v (f64+ (f64+ (f64* (f64-vec-ref hraw (fx+ rb c)) (f64* hmax wsc))
+                            (f64* (f64-vec-ref lraw (fx+ lb c)) (f64* lmax wsc)))
                       (f64-vec-ref bias c))))
-        (w8a16-post2-safe-b hraw lraw rb ob (fx+ c 1) n hmax lmax ws bias (f64-vec-set out (fx+ ob c) v)))))
+        (w8a16-post2-safe-b hraw lraw rb lb ob (fx+ c 1) n hmax lmax ws bias (f64-vec-set out (fx+ ob c) v)))))
 
   ;; Single-band unsafe-scale finalize with explicit + 0.0 before optional bias (matches 2-band +0.0 signed-zero rule).
   (def- w8a16-post1-unsafe ((out !f64-vec) (ob i64) (c i64) (emax f64) (ws f64-vec) (bias any)) -> !f64-vec
@@ -1248,15 +1252,15 @@
              (v (if (null bias) sc (f64+ sc (f64-vec-ref bias c)))))
         (w8a16-post1-unsafe (f64-vec-set out idx v) ob (fx- c 1) emax ws bias))))
 
-  ;; Two-band unsafe-scale finalize for extreme scale ranges.
-  (def- w8a16-post2-unsafe ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (ob i64) (c i64) (n i64)
+  ;; Two-band unsafe-scale finalize for extreme scale ranges (lraw offset lb).
+  (def- w8a16-post2-unsafe ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64) (ob i64) (c i64) (n i64)
                             (hmax f64) (lmax f64) (ws f64-vec) (bias any) (out !f64-vec)) -> !f64-vec
     (if (fx>= c n) out
-      (let* ((rc (fx+ rb c)) (wsc (f64-vec-ref ws c))
-             (sc (f64+ (if (f64= hmax 0.0) 0.0 (scale-two-f64 (f64-vec-ref hraw rc) hmax wsc))
-                       (if (f64= lmax 0.0) 0.0 (scale-two-f64 (f64-vec-ref lraw rc) lmax wsc))))
+      (let* ((wsc (f64-vec-ref ws c))
+             (sc (f64+ (if (f64= hmax 0.0) 0.0 (scale-two-f64 (f64-vec-ref hraw (fx+ rb c)) hmax wsc))
+                       (if (f64= lmax 0.0) 0.0 (scale-two-f64 (f64-vec-ref lraw (fx+ lb c)) lmax wsc))))
              (v (if (null bias) sc (f64+ sc (f64-vec-ref bias c)))))
-        (w8a16-post2-unsafe hraw lraw rb ob (fx+ c 1) n hmax lmax ws bias (f64-vec-set out (fx+ ob c) v)))))
+        (w8a16-post2-unsafe hraw lraw rb lb ob (fx+ c 1) n hmax lmax ws bias (f64-vec-set out (fx+ ob c) v)))))
 
   ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 finalize for single-band W8A16 rows + O(1) 2nd-extremum zero-weight fixup.
   (def- w8a16-fin-1band ((a f64-vec) (ab i64) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
@@ -1328,61 +1332,17 @@
         (w8a16-r1-ktiles buf meta m-off wt r0 r1 k1 k bk n ld
                          (w8a16-r1-rows buf meta m-off wt r0 r0 r1 k0 k1 k n ld out)))))
 
-  ;; True iff at least one 4-row group in [0..cnt) has all 4 rows active in meta[m-off..].
-  (def- w8a16-has-r4-p ((meta &f64-vec) (m-off i64) (ri i64) (cnt i64)) -> bool
-    (cond
-      ((fx> (fx+ ri 4) cnt) nil)
-      ((and (not (f64= (f64-vec-ref meta (fx+ m-off ri)) 0.0))
-            (not (f64= (f64-vec-ref meta (fx+ m-off (fx+ ri 1))) 0.0))
-            (not (f64= (f64-vec-ref meta (fx+ m-off (fx+ ri 2))) 0.0))
-            (not (f64= (f64-vec-ref meta (fx+ m-off (fx+ ri 3))) 0.0)))
-       t)
-      (t (w8a16-has-r4-p meta m-off (fx+ ri 1) cnt))))
+  ;; True iff every row ri in [0..cnt) is active in meta[m-off + ri] (enables unbranched ptq-ktiles-f64 fast path!).
+  (def- w8a16-all-act-p ((meta &f64-vec) (m-off i64) (ri i64) (cnt i64)) -> bool
+    (cond ((fx>= ri cnt) t) ((f64= (f64-vec-ref meta (fx+ m-off ri)) 0.0) nil) (t (w8a16-all-act-p meta m-off (fx+ ri 1) cnt))))
 
-  ;; Sweeps W8A16 active rows [r..r1) over one N-panel [j0..j0+tc) using 4-row x 2-K when all 4 rows active, else direct 1-row (0 alloc).
-  (def- w8a16-panel-r4 ((buf &f64-vec) (meta &f64-vec) (m-off i64) (wt f64-vec) (r0 i64) (r i64) (r1 i64)
-                        (j0 i64) (tc i64) (k i64) (n i64) (ld i64) (acc !f64-vec) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ r 4) r1)
-       (let ((ri (fx- r r0)))
-         (cond
-           ((and (not (f64= (f64-vec-ref meta (fx+ m-off ri)) 0.0))
-                 (not (f64= (f64-vec-ref meta (fx+ m-off (fx+ ri 1))) 0.0))
-                 (not (f64= (f64-vec-ref meta (fx+ m-off (fx+ ri 2))) 0.0))
-                 (not (f64= (f64-vec-ref meta (fx+ m-off (fx+ ri 3))) 0.0)))
-            (let* ((ob (fx+ (fx* r n) j0))
-                   ((z0 !f64-vec) (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v (ptq-zero-f64v acc 0 tc) 264 (fx+ 264 tc))
-                                                                528 (fx+ 528 tc)) 792 (fx+ 792 tc)))
-                   ((a1 !f64-vec) (ptq-gemm-r4-k buf (fx* ri k) k wt j0 0 ld tc z0))
-                   ((o1 !f64-vec)
-                    (ptq-store-row a1 792 (fx+ ob (fx* n 3)) 0 tc
-                      (ptq-store-row a1 528 (fx+ ob (fxshl n 1)) 0 tc
-                        (ptq-store-row a1 264 (fx+ ob n) 0 tc (ptq-store-row a1 0 ob 0 tc out))))))
-              (w8a16-panel-r4 buf meta m-off wt r0 (fx+ r 4) r1 j0 tc k n ld a1 o1)))
-           ((f64= (f64-vec-ref meta (fx+ m-off ri)) 0.0)
-            (w8a16-panel-r4 buf meta m-off wt r0 (fx+ r 1) r1 j0 tc k n ld acc out))
-           (t
-            (w8a16-panel-r4 buf meta m-off wt r0 (fx+ r 1) r1 j0 tc k n ld acc
-                            (ptq-gemm-r1-off buf (fx* ri k) wt j0 0 k tc ld (fx+ (fx* r n) j0) out))))))
-      ((fx< r r1)
-       (let ((ri (fx- r r0)))
-         (if (f64= (f64-vec-ref meta (fx+ m-off ri)) 0.0)
-           (w8a16-panel-r4 buf meta m-off wt r0 (fx+ r 1) r1 j0 tc k n ld acc out)
-           (w8a16-panel-r4 buf meta m-off wt r0 (fx+ r 1) r1 j0 tc k n ld acc
-                           (ptq-gemm-r1-off buf (fx* ri k) wt j0 0 k tc ld (fx+ (fx* r n) j0) out)))))
-      (t out)))
-
-  ;; Computes one W8A16 band across row block [r0..r1) via 4-row x 2-K (or zero-alloc K-tiled 1-row when small/sparse).
+  ;; Computes one W8A16 band across row block [r0..r1) via unbranched KC=12 512-bit 2x4 when all rows active, else 1-row sparse.
   (def- w8a16-ktiles ((buf &f64-vec) (meta &f64-vec) (m-off i64) (wt f64-vec) (r0 i64) (r1 i64) (j0 i64) (k i64)
                       (n i64) (ld i64) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((and (fx= j0 0) (or (fx< k 48) (fx< n 32) (not (w8a16-has-r4-p meta m-off 0 (fx- r1 r0)))))
-       (w8a16-r1-ktiles buf meta m-off wt r0 r1 0 k (if (fx<= ld 160) 16 8) n ld out))
-      ((fx>= j0 n) out)
-      (t
-       (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              ((o1 !f64-vec) (w8a16-panel-r4 buf meta m-off wt r0 r0 r1 j0 tc k n ld (f64-vec-make 1056 0.0) out)))
-         (w8a16-ktiles buf meta m-off wt r0 r1 (fx+ j0 256) k n ld o1)))))
+    (let ((cnt (fx- r1 r0)))
+      (if (and (fx>= k 8) (fx>= n 8) (fx>= cnt 2) (w8a16-all-act-p meta m-off 0 cnt))
+        (ptq-ktiles-f64 buf wt 0 (fx* r0 n) cnt 0 k n ld out)
+        (w8a16-r1-ktiles buf meta m-off wt r0 r1 0 k (if (fx<= ld 160) 16 8) n ld out))))
 
   ;; Finalizes single-band W8A16 rows [r..r1) in place using 8-wide AVX-512 scaling + O(1) 2nd-extremum zero-weight fixup.
   (def- w8a16-fin-block1 ((a f64-vec) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
@@ -1401,10 +1361,10 @@
 
   ;; Finalizes mixed 2-band W8A16 rows [r..r1) via 8-wide AVX-512 post2 + O(1) 2nd-extremum zero-weight fixup.
   (def- w8a16-fin-block2 ((a f64-vec) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
-                          (meta &f64-vec) (bm i64) (hraw &f64-vec) (lraw &f64-vec)
+                          (meta &f64-vec) (bm i64) (hraw &f64-vec) (lraw &f64-vec) (lboff i64)
                           (r0 i64) (r i64) (r1 i64) (n i64) (ld i64) (k i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= r r1) out
-      (let* ((ri (fx- r r0)) (ab (fx* r k)) (ob (fx* r n)) (rb (fx* ri n))
+      (let* ((ri (fx- r r0)) (ab (fx* r k)) (ob (fx* r n)) (rb (fx* ri n)) (lb (fx+ lboff rb))
              (hmax (f64-vec-ref meta ri))
              (lmax (f64-vec-ref meta (fx+ bm ri)))
              (hidx (f64->int (f64-vec-ref meta (fx+ (fxshl bm 1) ri))))
@@ -1422,15 +1382,15 @@
                         (or (f64= lmax 0.0) (and (f64> lmax 1.0e-145) (f64< lmax 1.0e145)))))
              ((out1 !f64-vec)
               (cond
-                ((not s-ok) (w8a16-post2-unsafe hraw lraw rb ob 0 n hmax lmax ws bias out))
-                ((null bias) (w8a16-post2-safe-nb hraw lraw rb ob 0 n hmax lmax ws out))
-                (t (w8a16-post2-safe-b hraw lraw rb ob 0 n hmax lmax ws bias out))))
+                ((not s-ok) (w8a16-post2-unsafe hraw lraw rb lb ob 0 n hmax lmax ws bias out))
+                ((null bias) (w8a16-post2-safe-nb hraw lraw rb lb ob 0 n hmax lmax ws out))
+                (t (w8a16-post2-safe-b hraw lraw rb lb ob 0 n hmax lmax ws bias out))))
              ((out2 !f64-vec)
               (w8a16-fixup-zero2 a ab qd wt ws bias hmax (fx* hidx ld) hoff2 hmax2
                                  lmax (fx* lidx ld) loff2 lmax2 ob 0 n k out1)))
-        (w8a16-fin-block2 a qd wt ws bias ws-safe meta bm hraw lraw r0 (fx+ r 1) r1 n ld k out2))))
+        (w8a16-fin-block2 a qd wt ws bias ws-safe meta bm hraw lraw lboff r0 (fx+ r 1) r1 n ld k out2))))
 
-  ;; Computes all rows of W8A16 via 4-row x 2-K (or direct 1-row) AVX-512/AVX2 GEMM reusing pre-allocated scratch buffers.
+  ;; Computes all rows of W8A16 via KC=12 512-bit 2x4 GEMM lazily allocating band-2 scratch (fused dual-band wt pack!).
   (def- matmul-w8a16-tr-rows ((a f64-vec) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
                               (r0 i64) (m i64) (bm i64) (n i64) (ld i64) (k i64)
                               (meta !f64-vec) (hbuf !f64-vec) (lbuf !f64-vec)
@@ -1445,23 +1405,34 @@
            (let (((out1 !f64-vec) (if (null bias) out (add-bias-f64-rows out r0 r1 n bias))))
              (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hbuf lbuf hraw lraw out1)))
           ((fx= flags 2)
-           (let* (((lb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k nil nil lbuf))
+           (let* (((lb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k nil nil hbuf))
                   ((out1 !f64-vec) (w8a16-ktiles lb1 m1 bm wt r0 r1 0 k n ld out))
                   ((out2 !f64-vec) (w8a16-fin-block1 a qd wt ws bias ws-safe m1 bm (fx* 3 bm) (fx* 5 bm) r0 r0 r1 n ld k out1)))
-             (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hbuf lb1 hraw lraw out2)))
+             (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 lb1 lbuf hraw lraw out2)))
           ((fx= flags 1)
            (let* (((hb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k t nil hbuf))
                   ((out1 !f64-vec) (w8a16-ktiles hb1 m1 0 wt r0 r1 0 k n ld out))
                   ((out2 !f64-vec) (w8a16-fin-block1 a qd wt ws bias ws-safe m1 0 (fxshl bm 1) (fxshl bm 2) r0 r0 r1 n ld k out1)))
              (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hb1 lbuf hraw lraw out2)))
           (t
-           (let* ((cn (fx* cnt n))
+           (let* ((cn (fx* cnt n)) (bk (fx* bm k)) (bn (fx* bm n))
+                  ((lb0 !f64-vec) (if (fx< (f64-vec-len lbuf) bk) (f64-vec-make bk 0.0) lbuf))
                   ((hb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k t t hbuf))
-                  ((lb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k nil t lbuf))
-                  ((hr1 !f64-vec) (w8a16-ktiles hb1 m1 0 wt 0 cnt 0 k n ld (ptq-zero-f64v hraw 0 cn)))
-                  ((lr1 !f64-vec) (w8a16-ktiles lb1 m1 bm wt 0 cnt 0 k n ld (ptq-zero-f64v lraw 0 cn)))
-                  ((out1 !f64-vec) (w8a16-fin-block2 a qd wt ws bias ws-safe m1 bm hr1 lr1 r0 r0 r1 n ld k out)))
-             (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hb1 lb1 hr1 lr1 out1)))))))
+                  ((lb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k nil t lb0)))
+             (if (and (fx>= k 8) (fx>= n 8) (fx<= n 256) (fx>= cnt 2)
+                      (w8a16-all-act-p m1 0 0 cnt) (w8a16-all-act-p m1 bm 0 cnt))
+               (let* ((bn2 (fxshl bn 1))
+                      ((hl0 !f64-vec) (if (fx< (f64-vec-len hraw) bn2) (f64-vec-make bn2 0.0)
+                                        (ptq-zero-f64v (ptq-zero-f64v hraw 0 cn) bn (fx+ bn cn))))
+                      ((hl1 !f64-vec) (ptq-panel-k12-2 hb1 lb1 wt cnt 0 n 0 k n ld bn (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) hl0))
+                      ((out1 !f64-vec) (w8a16-fin-block2 a qd wt ws bias ws-safe m1 bm hl1 hl1 bn r0 r0 r1 n ld k out)))
+                 (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hb1 lb1 hl1 lraw out1))
+               (let* (((hr0 !f64-vec) (if (fx< (f64-vec-len hraw) bn) (f64-vec-make bn 0.0) (ptq-zero-f64v hraw 0 cn)))
+                      ((lr0 !f64-vec) (if (fx< (f64-vec-len lraw) bn) (f64-vec-make bn 0.0) (ptq-zero-f64v lraw 0 cn)))
+                      ((hr1 !f64-vec) (w8a16-ktiles hb1 m1 0 wt 0 cnt 0 k n ld hr0))
+                      ((lr1 !f64-vec) (w8a16-ktiles lb1 m1 bm wt 0 cnt 0 k n ld lr0))
+                      ((out1 !f64-vec) (w8a16-fin-block2 a qd wt ws bias ws-safe m1 bm hr1 lr1 0 r0 r0 r1 n ld k out)))
+                 (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hb1 lb1 hr1 lr1 out1)))))))))
 
   ;; Pure W8A16 reference matmul: f64 activations A[M, K] times per-channel INT8 weights + optional bias.
   (def matmul-w8a16-ref ((a f64-vec) (qw QuantWeightPC) (bias any) (m i64)) -> (pair sym any)
@@ -1489,17 +1460,13 @@
          (cons 'err "matmul-w8a16-ref: a contains non-finite value"))
         (fast-tr
          (let* ((ld (ptq-pad-ld-f64 n))
-                (bm
-                  (cond
-                    ((and (fx>= k 48) (fx>= n 32) (fx<= n 256) (fx<= k 256))
-                     16)
-                    ((fx<= n 160) 8)
-                    (t 4)))
+                (bm0 (cond ((and (fx>= k 16) (fx>= n 16) (fx<= n 512) (fx<= k 512)) 64) ((or (fx> k 524288) (fx> n 524288)) (if (fx<= n 160) 8 4)) ((fx<= n 160) 32) (t 16)))
+                (bm (if (fx< m bm0) m bm0))
                 (ws-safe (all-safe-scale-p ws 0 n)))
            (cons 'ok (matmul-w8a16-tr-rows a qd (cdr vw) ws bias ws-safe 0 m bm n ld k
                                            (f64-vec-make (fx+ (fx* 6 bm) 1) 0.0)
-                                           (f64-vec-make (fx* bm k) 0.0) (f64-vec-make (fx* bm k) 0.0)
-                                           (f64-vec-make (fx* bm n) 0.0) (f64-vec-make (fx* bm n) 0.0)
+                                           (f64-vec-make (fx* bm k) 0.0) (f64-vec-make 1 0.0)
+                                           (f64-vec-make 1 0.0) (f64-vec-make 1 0.0)
                                            (f64-vec-make (fx* m n) 0.0)))))
         (t
          (cons 'ok (matmul-w8a16-rows a (cdr vw) ws
@@ -1534,7 +1501,7 @@
          (let* ((safe-s (and (all-safe-scale-p as 0 need-as) (all-safe-scale-p ws 0 n)))
                 (ld (ptq-pad-ld-f64 n)))
            (cons 'ok (matmul-w8a8-f64-rows (cdr va) as dyn (cdr vw) ws bias safe-s
-                                           0 m 64 n ld ka (f64-vec-make (fx* m n) 0.0)))))
+                                           0 m 128 n ld ka (f64-vec-make (fx* m n) 0.0)))))
         (t
          (cons 'ok (matmul-w8a8-u8-rows (cdr va) as dyn (cdr vw) ws
                                         bias 0 m n ka (f64-vec-make (fx* m n) 0.0)))))))

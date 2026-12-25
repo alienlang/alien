@@ -1085,21 +1085,15 @@
         (sm-div-f32v base denom (fx+ j 1) d (f32-vec-set dst idx (f64/ (f32-vec-ref dst idx) denom))))))
 
   ;; 2x-unrolled inline exp(x - mx) loop writing dst[base+j] and tail-calling 16-wide AVX-512 sm-div-f32v (0 ULP exact order).
-  (def- sm-exp-f32v-go ((xv f32-vec) (base i64) (mx f64) (j i64) (d i64)
-                        (acc f64) (dst !f32-vec)) -> !f32-vec
+  (def- sm-exp-f32v-go ((xv f32-vec) (base i64) (mx f64) (j i64) (d i64) (acc f64) (dst !f32-vec)) -> !f32-vec
     (cond
       ((fx<= (fx+ j 2) d)
        (let* ((s0 (fx+ base j))
-              (x0 (f32-round (f64- (f32-vec-ref xv s0) mx)))
-              (x1 (f32-round (f64- (f32-vec-ref xv (fx+ s0 1)) mx)))
-              (e0 (f32-round (exp-inline-const x0)))
-              (e1 (f32-round (exp-inline-const x1)))
-              ((dst1 !f32-vec) (f32-vec-set dst s0 e0))
-              ((dst2 !f32-vec) (f32-vec-set dst1 (fx+ s0 1) e1)))
-         (sm-exp-f32v-go xv base mx (fx+ j 2) d (f64+ (f64+ acc e0) e1) dst2)))
+              (e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref xv s0) mx)))))
+              (e1 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref xv (fx+ s0 1)) mx))))))
+         (sm-exp-f32v-go xv base mx (fx+ j 2) d (f64+ (f64+ acc e0) e1) (f32-vec-set (f32-vec-set dst s0 e0) (fx+ s0 1) e1))))
       ((fx< j d)
-       (let* ((s0 (fx+ base j))
-              (e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref xv s0) mx))))))
+       (let* ((s0 (fx+ base j)) (e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref xv s0) mx))))))
          (sm-exp-f32v-go xv base mx (fx+ j 1) d (f64+ acc e0) (f32-vec-set dst s0 e0))))
       (t (sm-div-f32v base (f32-round acc) 0 d dst))))
 
@@ -1112,16 +1106,11 @@
     (cond
       ((fx<= (fx+ j 2) lim)
        (let* ((s0 (fx+ base j))
-              (x0 (f32-round (f64- (f32-vec-ref sc s0) mx)))
-              (x1 (f32-round (f64- (f32-vec-ref sc (fx+ s0 1)) mx)))
-              (e0 (f32-round (exp-inline-const x0)))
-              (e1 (f32-round (exp-inline-const x1)))
-              ((s1 !f32-vec) (f32-vec-set sc s0 e0))
-              ((s2 !f32-vec) (f32-vec-set s1 (fx+ s0 1) e1)))
-         (sm-exp-inplace-off-go s2 base mx (fx+ j 2) lim (f64+ (f64+ acc e0) e1))))
+              (e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref sc s0) mx)))))
+              (e1 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref sc (fx+ s0 1)) mx))))))
+         (sm-exp-inplace-off-go (f32-vec-set (f32-vec-set sc s0 e0) (fx+ s0 1) e1) base mx (fx+ j 2) lim (f64+ (f64+ acc e0) e1))))
       ((fx< j lim)
-       (let* ((s0 (fx+ base j))
-              (e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref sc s0) mx))))))
+       (let* ((s0 (fx+ base j)) (e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref sc s0) mx))))))
          (sm-exp-inplace-off-go (f32-vec-set sc s0 e0) base mx (fx+ j 1) lim (f64+ acc e0))))
       (t (sm-div-f32v base (f32-round acc) 0 lim sc))))
 
@@ -1133,12 +1122,62 @@
   (def softmax-inplace-f32v ((sc !f32-vec) (mx f64) (lim i64)) -> !f32-vec
     (sm-exp-inplace-off-go sc 0 mx 0 lim 0.0))
 
-  ;; Inline zero-FMA binary32 sigmoid fast path (exhaustively verified 0-ULP vs sigmoid-k for all 2^32 f32 values).
-  (defmacro sig-f32-inline (x)
-    `(let* ((xv# ,x) (x2# (f64* xv# xv#)))
-       (if (and (f64> x2# 0.00006103515625) (f64< x2# 2025.0))
-         (f64/ 1.0 (f64+ 1.0 (exp-fast (f64- 0.0 xv#) none)))
-         (sigmoid-k xv#))))
+  ;; Inline call-free binary32 tanh fast body for z = x^2 < 380.25 (0-ULP vs tanh-k for all 2^32 f32 values).
+  (defmacro tanh-f32-fast (xv z)
+    `(if (f64< ,z 0.0625)
+       (if (f64< ,z 5.551115123125783e-17) ,xv
+         (let ((p# (horner-f64 p ,z 0.000533711451826255 -0.0014502304538539766 0.003591834748550418
+                     -0.008863226992930217 0.021869488400959734 -0.053968253967201535 0.13333333333333022
+                     -0.3333333333333333)))
+           (f64+ ,xv (f64* (f64* ,xv ,z) p#))))
+       (let* ((bx# (f64->bits ,xv)) (ax# (bits->f64 (u64-and bx# 9223372036854775807)))
+              (sgn# (u64-and bx# 9223372036854775808)) (e# (exp-fast (f64* -2.0 ax#) none))
+              (r# (f64/ (f64- 1.0 e#) (f64+ 1.0 e#))))
+         (bits->f64 (u64-or (f64->bits r#) sgn#)))))
+
+  ;; Inline call-free erf(x) for |x| < 0.84375 (identical ops to erf-small, zero call -> PWF preserved!).
+  (defmacro erf-small-expr (x)
+    `(let* ((x# ,x) (z# (f64* x# x#)))
+       (if (f64< z# 0.25)
+         (if (f64< z# 1.0e-200)
+           (f64* 0.125 (f64+ (f64* 8.0 x#) (f64* 1.0270333367641007 x#)))
+           (f64+ x# (f64+ (f64* x# 0.1283791670955126)
+                          (f64* (f64* x# z#)
+                                (f64/ (horner-f64 p z# -2.234485172685911e-05 -0.0005608399221730922 -0.010024325368095912
+                                        -0.059358653258465364 -0.37612638903183754)
+                                      (horner-f64 q z# 1.9717318385596016e-05 0.0006680033933467602 0.010449147889183249
+                                        0.09256762282216084 0.45781571032879936 1.0))))))
+         (f64+ x# (f64* x# (f64/ (horner-f64 p z# -1.9813558815159258e-05 -0.00047508220291825906 -0.008682872465224733
+                                   -0.047474898940544796 -0.31735238945658584 0.1283791670955126)
+                                 (horner-f64 q z# 1.9717318385596016e-05 0.0006680033933467602 0.010449147889183249
+                                   0.09256762282216084 0.45781571032879936 1.0)))))))
+
+  ;; Inline call-free binary32 GELU fast body over (-5.65685, 5.65685) (0-ULP vs gelu-exact-k, zero calls -> PWF preserved!).
+  (defmacro gelu-f32-fast (x)
+    `(let ((x# ,x))
+       (cond
+         ((f64< x# -0.7071067811865476)
+          (let ((t# (f64* (f64- 0.0 x#) 0.7071067811865476)))
+            (f64* (f64* 0.5 x#) (f64* (erfcx-mid-expr t#) (exp-fast (f64- 0.0 (f64* t# t#)) none)))))
+         ((f64< x# 1.1932426942052126) (f64* (f64* 0.5 x#) (f64+ 1.0 (erf-small-expr (f64* x# 0.7071067811865476)))))
+         ((f64< x# 1.7677669529663689) (f64* (f64* 0.5 x#) (f64+ 1.0 (erf-one-expr (f64* x# 0.7071067811865476)))))
+         (t (let ((v# (f64* x# 0.7071067811865476)))
+              (f64* (f64* 0.5 x#) (f64+ 1.0 (f64- 1.0 (f64* (erfcx-mid-expr v#) (exp-fast (f64- 0.0 (f64* v# v#)) none))))))))))
+
+  ;; Generates a cold 1-element tail-exit helper keeping hot vectorized unary loops 100% call-free for PWF.
+  (defmacro def-un-cold (nm hot vt ref set fn)
+    `(def- ,nm ((src ,vt) (i i64) (n i64) (dst ,(if (eq vt 'f32-vec) '!f32-vec '!f64-vec))) -> ,vt
+       (,hot src (fx+ i 1) n (,set dst i (,fn (,ref src i))))))
+
+  (def-un-cold silu-f64v-cold silu-f64v-loop f64-vec f64-vec-ref f64-vec-set silu-k)
+  (def-un-cold exp-f32v-cold exp-f32v-loop f32-vec f32-vec-ref f32-vec-set exp-k)
+  (def-un-cold exp-f64v-cold exp-f64v-loop f64-vec f64-vec-ref f64-vec-set exp-k)
+  (def-un-cold log-f32v-cold log-f32v-loop f32-vec f32-vec-ref f32-vec-set log-k)
+  (def-un-cold log-f64v-cold log-f64v-loop f64-vec f64-vec-ref f64-vec-set log-k)
+  (def-un-cold tanh-f32v-cold tanh-f32v-loop f32-vec f32-vec-ref f32-vec-set tanh-k)
+  (def-un-cold sig-f32v-cold sigmoid-f32v-loop f32-vec f32-vec-ref f32-vec-set sigmoid-k)
+  (def-un-cold sig-f64v-cold sigmoid-f64v-loop f64-vec f64-vec-ref f64-vec-set sigmoid-k)
+  (def-un-cold gelu-f32v-cold gelu-f32v-loop f32-vec f32-vec-ref f32-vec-set gelu-exact-k)
 
   ;; Inline zero-FMA binary32 SiLU fast path (exhaustively verified 0-ULP vs silu-k for all 2^32 f32 values).
   (defmacro silu-f32-inline (x)
@@ -1147,135 +1186,106 @@
          (f64* xv# (f64/ 1.0 (f64+ 1.0 (exp-fast (f64- 0.0 xv#) none))))
          (silu-k xv#))))
 
-  ;; Inline zero-FMA binary32 tanh fast path (exhaustively verified 0-ULP vs tanh-k for all 2^32 f32 values).
-  (defmacro tanh-f32-inline (x)
-    `(let* ((xv# ,x) (z# (f64* xv# xv#)))
-       (cond
-         ((f64< z# 0.0625)
-          (if (f64< z# 5.551115123125783e-17)
-            xv#
-            (let ((p# (horner-f64 p z# 0.000533711451826255 -0.0014502304538539766 0.003591834748550418
-                        -0.008863226992930217 0.021869488400959734 -0.053968253967201535 0.13333333333333022
-                        -0.3333333333333333)))
-              (f64+ xv# (f64* (f64* xv# z#) p#)))))
-         ((f64< z# 380.25)
-          (let* ((bx# (f64->bits xv#))
-                 (ax# (bits->f64 (u64-and bx# 9223372036854775807)))
-                 (sgn# (u64-and bx# 9223372036854775808))
-                 (e# (exp-fast (f64* -2.0 ax#) none))
-                 (r# (f64/ (f64- 1.0 e#) (f64+ 1.0 e#))))
-            (bits->f64 (u64-or (f64->bits r#) sgn#))))
-         (t (tanh-k xv#)))))
-
-  ;; Inline zero-FMA binary32 GELU fast path over (-5.65685, 5.65685) (exhaustively proven 0-ULP vs gelu-exact-k).
-  (defmacro gelu-f32-inline (x)
-    `(let ((x# ,x))
-       (if (f64< (f64* x# x#) 32.0)
-         (cond
-           ((f64< x# -0.7071067811865476)
-            (let ((t# (f64* (f64- 0.0 x#) 0.7071067811865476)))
-              (f64* (f64* 0.5 x#) (f64* (erfcx-mid-expr t#) (exp-fast (f64- 0.0 (f64* t# t#)) none)))))
-           ((f64< x# 1.1932426942052126)
-            (f64* (f64* 0.5 x#) (f64+ 1.0 (erf-small (f64* x# 0.7071067811865476)))))
-           ((f64< x# 1.7677669529663689)
-            (f64* (f64* 0.5 x#) (f64+ 1.0 (erf-one-expr (f64* x# 0.7071067811865476)))))
-           (t
-            (let ((v# (f64* x# 0.7071067811865476)))
-              (f64* (f64* 0.5 x#) (f64+ 1.0 (f64- 1.0 (f64* (erfcx-mid-expr v#) (exp-fast (f64- 0.0 (f64* v# v#)) none))))))))
-         (gelu-exact-k x#))))
-
   ;; 2x-unrolled inline SiLU over flat f32-vec src[0..n) directly into dst (zero FMA, 0-ULP exact).
   (def- silu-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx<= (fx+ i 2) n)
-       (let* ((y0 (silu-f32-inline (f32-vec-ref src i)))
-              (y1 (silu-f32-inline (f32-vec-ref src (fx+ i 1)))))
+       (let* ((y0 (silu-f32-inline (f32-vec-ref src i))) (y1 (silu-f32-inline (f32-vec-ref src (fx+ i 1)))))
          (silu-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i y0) (fx+ i 1) y1))))
-      ((fx< i n) (silu-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (silu-f32-inline (f32-vec-ref src i)))))
-      (t dst)))
-
+      ((fx< i n) (silu-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (silu-f32-inline (f32-vec-ref src i))))) (t dst)))
   ;; Computes exact SiLU over flat f32-vec src[0..n) returning a flat f32-vec (bit-exact to round(silu(x))).
   (def silu-f32v-into ((src f32-vec) (n i64) (dst !f32-vec)) -> f32-vec
     (silu-f32v-loop src 0 n dst))
 
-  ;; 2x-unrolled SiLU over flat f64-vec src[0..n) directly into dst (skips silu-k wrapper on (-45, 45), 0 ULP).
+  ;; 2x-unrolled PWF-clean inline SiLU over flat f64-vec src[0..n) (0 ULP).
   (def- silu-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (cond
       ((fx<= (fx+ i 2) n)
-       (let* ((x0 (f64-vec-ref src i)) (x1 (f64-vec-ref src (fx+ i 1)))
-              (y0 (if (f64< (f64* x0 x0) 2025.0) (f64* x0 (sigmoid-k x0)) (silu-k x0)))
-              (y1 (if (f64< (f64* x1 x1) 2025.0) (f64* x1 (sigmoid-k x1)) (silu-k x1))))
-         (silu-f64v-loop src (fx+ i 2) n (f64-vec-set (f64-vec-set dst i y0) (fx+ i 1) y1))))
-      ((fx< i n) (silu-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (silu-k (f64-vec-ref src i)))))
-      (t dst)))
+       (let* ((x0 (f64-vec-ref src i)) (x1 (f64-vec-ref src (fx+ i 1))))
+         (if (and (f64< (f64* x0 x0) 2025.0) (f64< (f64* x1 x1) 2025.0))
+           (silu-f64v-loop src (fx+ i 2) n
+             (f64-vec-set (f64-vec-set dst i (f64* x0 (sig-mid-body x0 none))) (fx+ i 1) (f64* x1 (sig-mid-body x1 none))))
+           (silu-f64v-cold src i n dst))))
+      ((fx< i n) (silu-f64v-cold src i n dst)) (t dst)))
 
   ;; Computes exact SiLU over flat f64-vec src[0..n) returning a flat f64-vec (bit-exact to silu(x)).
   (def silu-f64v-into ((src f64-vec) (n i64) (dst !f64-vec)) -> f64-vec
     (silu-f64v-loop src 0 n dst))
 
-  ;; 4x-unrolled inline exp loop over flat f32-vec src[i..n) into dst (0 ULP diff, zero boxing).
-  (def- exp-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((e0 (exp-inline-const (f32-vec-ref src i)))
-              (e1 (exp-inline-const (f32-vec-ref src (fx+ i 1))))
-              (e2 (exp-inline-const (f32-vec-ref src (fx+ i 2))))
-              (e3 (exp-inline-const (f32-vec-ref src (fx+ i 3))))
-              ((d1 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst i e0) (fx+ i 1) e1) (fx+ i 2) e2) (fx+ i 3) e3)))
-         (exp-f32v-loop src (fx+ i 4) n d1)))
-      ((fx< i n) (exp-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (exp-inline-const (f32-vec-ref src i)))))
-      (t dst)))
+  ;; Generates 4x-unrolled call-free PWF-clean inline exp loop over flat f32-vec/f64-vec (1 guard for 4 lanes, 0 ULP).
+  (defmacro def-exp-v-loop (nm cold vt ref set)
+    `(def- ,nm ((src ,vt) (i i64) (n i64) (dst ,(if (eq vt 'f32-vec) '!f32-vec '!f64-vec))) -> ,vt
+       (cond
+         ((fx<= (fx+ i 4) n)
+          (let* ((x0 (,ref src i)) (x1 (,ref src (fx+ i 1))) (x2 (,ref src (fx+ i 2))) (x3 (,ref src (fx+ i 3)))
+                 (ks0 (f64+ (f64* 184.6649652337873 x0) 6755399441055744.0)) (ki0 (f64->bits ks0))
+                 (ks1 (f64+ (f64* 184.6649652337873 x1) 6755399441055744.0)) (ki1 (f64->bits ks1))
+                 (ks2 (f64+ (f64* 184.6649652337873 x2) 6755399441055744.0)) (ki2 (f64->bits ks2))
+                 (ks3 (f64+ (f64* 184.6649652337873 x3) 6755399441055744.0)) (ki3 (f64->bits ks3)))
+            (if (u64< (u64-or (u64-or (u64- ki0 4843621399236844698) (u64- ki1 4843621399236844698))
+                              (u64-or (u64- ki2 4843621399236844698) (u64- ki3 4843621399236844698))) 247500)
+              (let ((e0 (exp-fast-from x0 ks0 ki0 none)) (e1 (exp-fast-from x1 ks1 ki1 none))
+                    (e2 (exp-fast-from x2 ks2 ki2 none)) (e3 (exp-fast-from x3 ks3 ki3 none)))
+                (,nm src (fx+ i 4) n (,set (,set (,set (,set dst i e0) (fx+ i 1) e1) (fx+ i 2) e2) (fx+ i 3) e3)))
+              (,cold src i n dst))))
+         ((fx< i n) (,cold src i n dst))
+         (t dst))))
 
-  ;; 4x-unrolled inline exp loop over flat f64-vec src[i..n) into dst (0 ULP diff, zero boxing).
-  (def- exp-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((e0 (exp-inline-const (f64-vec-ref src i)))
-              (e1 (exp-inline-const (f64-vec-ref src (fx+ i 1))))
-              (e2 (exp-inline-const (f64-vec-ref src (fx+ i 2))))
-              (e3 (exp-inline-const (f64-vec-ref src (fx+ i 3))))
-              ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst i e0) (fx+ i 1) e1) (fx+ i 2) e2) (fx+ i 3) e3)))
-         (exp-f64v-loop src (fx+ i 4) n d1)))
-      ((fx< i n) (exp-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (exp-inline-const (f64-vec-ref src i)))))
-      (t dst)))
+  (def-exp-v-loop exp-f32v-loop exp-f32v-cold f32-vec f32-vec-ref f32-vec-set)
+  (def-exp-v-loop exp-f64v-loop exp-f64v-cold f64-vec f64-vec-ref f64-vec-set)
 
-  ;; Unboxed transcendental loops over flat f32-vec src[i..n) into dst (op-id dispatched once outside loop).
-  (def- log-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
-    (if (fx>= i n) dst (log-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (log-k (f32-vec-ref src i))))))
+  ;; Generates 1-lane call-free PWF-clean inline log loop over flat f32-vec/f64-vec (0 ULP).
+  (defmacro def-log-v-loop (nm cold vt ref set)
+    `(def- ,nm ((src ,vt) (i i64) (n i64) (dst ,(if (eq vt 'f32-vec) '!f32-vec '!f64-vec))) -> ,vt
+       (if (fx>= i n) dst
+         (let* ((b (f64->bits (,ref src i))) (h (u64-shr b 32)))
+           (if (u64< (u64- h 1048576) 2145386496)
+             (,nm src (fx+ i 1) n (,set dst i (log-normal b (u64->fx h) 0)))
+             (,cold src i n dst))))))
+  (def-log-v-loop log-f32v-loop log-f32v-cold f32-vec f32-vec-ref f32-vec-set)
+  (def-log-v-loop log-f64v-loop log-f64v-cold f64-vec f64-vec-ref f64-vec-set)
   (def- tanh-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx<= (fx+ i 2) n)
-       (let* ((y0 (tanh-f32-inline (f32-vec-ref src i)))
-              (y1 (tanh-f32-inline (f32-vec-ref src (fx+ i 1)))))
-         (tanh-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i y0) (fx+ i 1) y1))))
-      ((fx< i n) (tanh-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (tanh-f32-inline (f32-vec-ref src i)))))
-      (t dst)))
+       (let* ((x0 (f32-vec-ref src i)) (x1 (f32-vec-ref src (fx+ i 1))) (z0 (f64* x0 x0)) (z1 (f64* x1 x1)))
+         (if (and (f64< z0 380.25) (f64< z1 380.25))
+           (tanh-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i (tanh-f32-fast x0 z0)) (fx+ i 1) (tanh-f32-fast x1 z1)))
+           (tanh-f32v-cold src i n dst))))
+      ((fx< i n) (tanh-f32v-cold src i n dst)) (t dst)))
   (def- sigmoid-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx<= (fx+ i 2) n)
-       (let* ((y0 (sig-f32-inline (f32-vec-ref src i)))
-              (y1 (sig-f32-inline (f32-vec-ref src (fx+ i 1)))))
-         (sigmoid-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i y0) (fx+ i 1) y1))))
-      ((fx< i n) (sigmoid-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (sig-f32-inline (f32-vec-ref src i)))))
-      (t dst)))
+       (let* ((x0 (f32-vec-ref src i)) (x1 (f32-vec-ref src (fx+ i 1))) (z0 (f64* x0 x0)) (z1 (f64* x1 x1)))
+         (if (and (f64> z0 0.00006103515625) (f64< z0 2025.0) (f64> z1 0.00006103515625) (f64< z1 2025.0))
+           (sigmoid-f32v-loop src (fx+ i 2) n
+             (f32-vec-set (f32-vec-set dst i (f64/ 1.0 (f64+ 1.0 (exp-fast (f64- 0.0 x0) none))))
+               (fx+ i 1) (f64/ 1.0 (f64+ 1.0 (exp-fast (f64- 0.0 x1) none)))))
+           (sig-f32v-cold src i n dst))))
+      ((fx< i n) (sig-f32v-cold src i n dst)) (t dst)))
   (def- gelu-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx<= (fx+ i 2) n)
-       (let* ((y0 (gelu-f32-inline (f32-vec-ref src i)))
-              (y1 (gelu-f32-inline (f32-vec-ref src (fx+ i 1)))))
-         (gelu-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i y0) (fx+ i 1) y1))))
-      ((fx< i n) (gelu-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (gelu-f32-inline (f32-vec-ref src i)))))
-      (t dst)))
+       (let* ((x0 (f32-vec-ref src i)) (x1 (f32-vec-ref src (fx+ i 1))))
+         (if (and (f64< (f64* x0 x0) 32.0) (f64< (f64* x1 x1) 32.0))
+           (gelu-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i (gelu-f32-fast x0)) (fx+ i 1) (gelu-f32-fast x1)))
+           (gelu-f32v-cold src i n dst))))
+      ((fx< i n) (gelu-f32v-cold src i n dst)) (t dst)))
   (def- trig-f32v-loop ((src f32-vec) (shift i64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (trig-f32v-loop src shift (fx+ i 1) n (f32-vec-set dst i (trig-k (f32-vec-ref src i) shift)))))
 
-  ;; Unboxed transcendental loops over flat f64-vec src[i..n) into dst (op-id dispatched once outside loop).
-  (def- log-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= i n) dst (log-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (log-k (f64-vec-ref src i))))))
+  ;; Call-free PWF-clean transcendental loops over flat f64-vec src[i..n) into dst (cold tail-exit, 0 ULP).
   (def- tanh-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (tanh-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (tanh-k (f64-vec-ref src i))))))
   (def- sigmoid-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= i n) dst (sigmoid-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (sigmoid-k (f64-vec-ref src i))))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((x0 (f64-vec-ref src i)) (x1 (f64-vec-ref src (fx+ i 1))))
+         (if (and (f64< (f64* x0 x0) 2025.0) (f64< (f64* x1 x1) 2025.0))
+           (let ((y0 (sig-mid-body x0 none)) (y1 (sig-mid-body x1 none)))
+             (sigmoid-f64v-loop src (fx+ i 2) n (f64-vec-set (f64-vec-set dst i y0) (fx+ i 1) y1)))
+           (sig-f64v-cold src i n dst))))
+      ((fx< i n) (sig-f64v-cold src i n dst))
+      (t dst)))
   (def- gelu-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (gelu-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (gelu-exact-k (f64-vec-ref src i))))))
   (def- trig-f64v-loop ((src f64-vec) (shift i64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
