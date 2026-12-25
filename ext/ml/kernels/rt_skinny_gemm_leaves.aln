@@ -49,11 +49,19 @@
       (ar i64) (ac i64) (lda i64) (br i64)
       (bc i64) (ldb i64) (cr i64) (cc i64) (ldc i64))
 
+    ;; Optional search suffix of SkLtDescPlan at byte 104 (48 bytes, 6 x i64). Each steps byte is a
+    ;; plan kind, lowest first. 0 terminates and 7 compares BF16 against the incumbent.
+    (struct-layout SkLtSearch
+      (nx i64) (nw i64) (ny i64) (es i64) (ldb i64) (steps i64))
+
     ;; Prefill eligibility request (88 bytes, 11 x i64).
     (struct-layout SkPrefillReq
       (m i64) (dt i64) (tb i64) (tf32 i64)
       (deterministic i64) (has_lt i64) (plain_en i64) (has_cb i64)
       (has_gemm_ex i64) (ptr_or i64) (warmup_dry i64))
+
+    ;; Optional N and K suffix of SkPrefillReq at byte 88 (16 bytes, 2 x i64).
+    (struct-layout SkPrefillDims (n i64) (k i64))
 
     ;; Flat plan cache lookup key (40 bytes, 5 x i64).
     (struct-layout SkPlanKey
@@ -357,9 +365,33 @@
             (return 1)))
         (return 0)))
 
-    ;; Computes cuBLASLt descriptor geometry (kind_flags: bits 0..7=kind, bit 8=p_tb, bit 9=has_layout_set).
+    ;; Extends the descriptor with seed slot extents and the ordered trial kinds. Force-inplace
+    ;; omits classic NN because the host stops at the first accepted split-K. BF16 is never transposed.
+    (def- sk_lt_search ((fl i64) (m i64) (n i64) (k i64) (out (slice u8 mut))) -> i64
+      (if (or (> m 2147483647) (> n 2147483647) (> k 2147483647)) (return 0))
+      (let* ((tb i64 (bit-and fl 256)) (row i64 (bit-and fl 512))
+             (bf i64 (bit-and fl 1024)) (force i64 (bit-and fl 2048))
+             (steps i64 (if (= row 0) 1 513))
+             (shift i64 (if (= row 0) 8 16)))
+        (if (and (!= bf 0) (!= (bit-and fl 4096) 0))
+          (set! steps (bit-or steps (shl 7 shift))))
+        (if (and (= bf 0) (!= tb 0) (= (bit-and fl 24576) 24576))
+          (let ((km i64 (if (= row 0) 5 1541)))
+            (if (= force 0) (set! km (bit-or 3 (shl km 8))))
+            (set! steps (bit-or steps (shl km shift)))))
+        ;; Products of positive int32 extents times at most four bytes fit in size_t.
+        (field-put! SkLtSearch nx out 104 (* m k))
+        (field-put! SkLtSearch nw out 104 (* n k))
+        (field-put! SkLtSearch ny out 104 (* m n))
+        (field-put! SkLtSearch es out 104 (if (= bf 0) 4 2))
+        (field-put! SkLtSearch ldb out 104 (if (= tb 0) n k))
+        (field-put! SkLtSearch steps out 104 steps)
+        (return 1)))
+
+    ;; Computes cuBLASLt descriptor geometry (kind_flags: bits 0..7=kind, 8=p_tb, 9=has_layout_set).
+    ;; The search suffix also reads 10=BF16, 11=force split-K, 12=ABBA eligible, 13=static weights, 14=weight slot.
     (def sk_as_plan_lt_desc ((kind_flags i64) (m i64) (n i64) (k i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len out) (sizeof SkLtDescPlan)) (< m 1) (< n 1) (< k 1)) (return 0))
+      (if (or (slice-null? out) (< (len out) (sizeof SkLtDescPlan)) (< m 1) (< n 1) (< k 1)) (return 0))
       (let* ((kind i64 (bit-and kind_flags 255))
              (p_tb i64 (bit-and (shr kind_flags 8) 1))
              (has_ls i64 (bit-and (shr kind_flags 9) 1))
@@ -390,6 +422,8 @@
           (field-put! SkLtDescPlan cr out 0 cr)
           (field-put! SkLtDescPlan cc out 0 cc)
           (field-put! SkLtDescPlan ldc out 0 n)
+          (if (>= (len out) (+ (sizeof SkLtDescPlan) (sizeof SkLtSearch)))
+            (return (call-leaf sk_lt_search kind_flags m n k out)))
           (return 1))))))
 
 ;; Prefill eligibility, CUDA Graph static-weight guard, and flat cache table lookups.
@@ -397,7 +431,13 @@
   '(
     ;; Checks rt_sk_prefill eligibility preconditions; returns 1 eligible else 0.
     (def sk_as_prefill_eligible ((req (slice u8))) -> i64
-      (if (< (len req) (sizeof SkPrefillReq)) (return 0))
+      (if (or (slice-null? req) (< (len req) (sizeof SkPrefillReq))) (return 0))
+      ;; Reject N or K outside [1, INT_MAX] before a shape is cached, seeded or tuned.
+      (if (>= (len req) (+ (sizeof SkPrefillReq) (sizeof SkPrefillDims)))
+        (if (or (> (field-get SkPrefillReq m req 0) 2147483647)
+                (u>= (- (field-get SkPrefillDims n req 88) 1) 2147483647)
+                (u>= (- (field-get SkPrefillDims k req 88) 1) 2147483647))
+          (return 0)))
       (let* ((m i64 (field-get SkPrefillReq m req 0))
              (dt i64 (field-get SkPrefillReq dt req 0))
              (tb i64 (field-get SkPrefillReq tb req 0))
