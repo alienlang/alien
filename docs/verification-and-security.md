@@ -4404,7 +4404,7 @@ build/alien --file app.aln --opt --opt-laws custom_laws.aln --opt-stats --bin bu
 
 Separate from the `--opt` E-Graph pass, `-O2 --fail-on-opt-fallback` enforces zero silent optimization
 bailouts across all eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`,
-`wide_simd`) on functions targeted via `;; @opt-hot` or `--opt-notes-fn`. When any targeted hot function
+`wide_simd`) and freestanding unboxing (`fs_unbox`) on functions targeted via `;; @opt-hot` or `--opt-notes-fn`. When any targeted hot function
 hits a witnessed fallback, the compiler exits with status `2` and discards every staged build output so zero
 build artifacts are published (while atomically writing `--opt-notes-out` if requested). Exercised in
 [`tests/tooling/opt_notes_hot_kernels_test.aln`](../tests/tooling/opt_notes_hot_kernels_test.aln) and

@@ -218,7 +218,7 @@
   (if (= (len passes) 0)
     t
     (all-in-list-p (s/split-char passes ",")
-      (list "sroa" "ipa" "licm" "loop_vec" "loop_slp" "bw" "pwf" "wide_simd"))))
+      (list "sroa" "ipa" "licm" "loop_vec" "loop_slp" "bw" "pwf" "wide_simd" "fs_unbox"))))
 
 ;; Validates compiler optimization level flag value.
 (def- valid-opt-p ((opt str)) -> bool

@@ -20,11 +20,11 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 Always diagnose slow or trailing `-O2` kernels with `--opt-notes` BEFORE manually reading raw AIR/MIR or disassembly ([`docs/designs/compiler/alien-opt-notes-design.md`](../designs/compiler/alien-opt-notes-design.md)):
 
 ```bash
-# Inspect structured bailouts across all 8 -O2 passes (0 B binary overhead)
+# Inspect structured bailouts across all 8 -O2 passes and freestanding unboxing (0 B binary overhead)
 build/alien --lib-dir lib --file <entry.aln> -O2 --check-only \
   --opt-notes --json --opt-notes-fn <fn>
 
-# Filter to specific passes: sroa,ipa,licm,loop_vec,loop_slp,bw,pwf,wide_simd
+# Filter to specific passes: sroa,ipa,licm,loop_vec,loop_slp,bw,pwf,wide_simd,fs_unbox
 build/alien --lib-dir lib --file <entry.aln> -O2 --check-only \
   --opt-notes --opt-notes-pass loop_vec,loop_slp,sroa --opt-notes-fn <fn>
 ```

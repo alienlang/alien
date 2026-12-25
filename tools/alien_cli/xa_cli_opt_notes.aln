@@ -13,7 +13,7 @@
     (print "  --opt-notes               Emit structured per-function optimization-bailout diagnostics (stderr or --json)")
     (print "  --opt-notes-out <path>    Write standalone deterministic optimization-bailout report to <path>")
     (print "  --opt-notes-fn <spec>     Filter/target hot function(s) (comma-separated or bar-quoted |...|; repeatable)")
-    (print "  --opt-notes-pass <list>   Filter notes to pass(es): sroa,ipa,licm,loop_vec,loop_slp,bw,pwf,wide_simd")
+    (print "  --opt-notes-pass <list>   Filter notes to pass(es): sroa,ipa,licm,loop_vec,loop_slp,bw,pwf,wide_simd,fs_unbox")
     (print "  --fail-on-opt-fallback    Exit 2 (publishing zero build outputs) if any hot target hits a fallback (-O2)")))
 
 ;; True when any `--opt-notes*` or `--fail-on-opt-fallback` option is active.
@@ -24,7 +24,7 @@
       (not (null (get opts "opt-notes-pass-rev")))
       (not (null (get opts "fail-on-opt-fallback")))))
 
-;; Return pass integer rank 0..7 for closed pass enum, or -1 if unknown.
+;; Return pass integer rank 0..8 for closed pass enum, or -1 if unknown.
 (def xac-on-pass-rank ((p str)) -> i64
   (cond
     ((equal p "sroa") 0)
@@ -35,6 +35,7 @@
     ((equal p "bw") 5)
     ((equal p "pwf") 6)
     ((equal p "wide_simd") 7)
+    ((equal p "fs_unbox") 8)
     (t -1)))
 
 ;; ASCII-fold uppercase A..Z to lowercase a..z preserving all non-ASCII raw bytes untouched (matches One-Reader).
@@ -91,7 +92,7 @@
     (cond
       ((fx= (len part) 0) (cons nil "--opt-notes-pass: empty pass name"))
       ((fx< (xac-on-pass-rank part) 0)
-       (cons nil (cat "--opt-notes-pass: unknown pass '" part "' (expected sroa, ipa, licm, loop_vec, loop_slp, bw, pwf, wide_simd)")))
+       (cons nil (cat "--opt-notes-pass: unknown pass '" part "' (expected sroa, ipa, licm, loop_vec, loop_slp, bw, pwf, wide_simd, fs_unbox)")))
       ((fx< j 0) (cons t (cons part acc)))
       (t (xac-on-split-pass-csv s (fx+ j 1) n (cons part acc))))))
 
@@ -426,6 +427,7 @@
        ((equal pass "loop_slp") " reg_pressure_exceeded wide_arm_guard_mismatch wide_arm_build_failed ")
        ((equal pass "bw") " ssa_dom_recheck_failed ")
        ((equal pass "pwf") " proof_killed ")
+       ((equal pass "fs_unbox") " raw_use_tagged raw_use_loop_guard raw_use_rt_arg raw_use_boxed_target raw_input_boxed raw_kind_mixed raw_rewrite_rejected ")
        ((equal pass "wide_simd")
         " x64_wide_fast_ra_stripped x64_wide_vec_unallocated x64_wide_inst_unlowered a64_w256_unsupported_op a64_w256_malformed_select a64_w256_split_failed wasm_w256_unsupported_op wasm_w256_malformed_select wasm_w256_split_failed ")
        (t "")))
@@ -729,6 +731,13 @@
     ((equal code "wasm_w256_unsupported_op") "Wasm32 2x128-bit SIMD128 wide-arm legalization encountered an unsupported wide op and stripped the 256-bit arm.")
     ((equal code "wasm_w256_malformed_select") "Wasm32 2x128-bit SIMD128 wide-arm legalization rejected a malformed wide select and stripped the 256-bit arm.")
     ((equal code "wasm_w256_split_failed") "Wasm32 2x128-bit SIMD128 wide-arm legalization failed splitting wide ops and stripped the 256-bit arm.")
+    ((equal code "raw_use_tagged") "Freestanding value stays boxed because this operation reads it as a tagged value (fixnum arithmetic, comparison or type test); use u64 operations here, or keep the value i64 throughout.")
+    ((equal code "raw_use_loop_guard") "Freestanding pointer stays boxed because a loop with an i64 index got a bounds-check-free copy that guards on the pointer's tag; index the loop with u64 operations to compile one raw loop.")
+    ((equal code "raw_use_rt_arg") "Freestanding value stays boxed because this runtime call takes the argument tagged; pass an i64 value here, or convert once with u64->i64 before the call.")
+    ((equal code "raw_use_boxed_target") "Freestanding value stays boxed because it flows into a parameter, join or return that stays boxed; give that target only raw u64/c-ptr values.")
+    ((equal code "raw_input_boxed") "Freestanding raw parameter, join or return stays boxed because this site feeds it a boxed or i64 value (or a negative constant); feed it a u64/c-ptr value or a non-negative constant.")
+    ((equal code "raw_kind_mixed") "Freestanding value stays boxed because it mixes u64/c-ptr and full-range i64 inputs; use one signedness for the parameter, loop variable and export type.")
+    ((equal code "raw_rewrite_rejected") "Freestanding unboxing found no blocking use but its rewritten module failed AIR verification, so every value stays boxed; please report this compiler defect.")
     (t "Optimization pass declined or rolled back a transformation.")))
 
 ;; Lexicographic raw-byte comparison of strings `a` and `b`: -1, 0, or 1.
@@ -1885,7 +1894,7 @@
 (def xac-on-render-json ((rep vec)) -> str
   (let* ((meta (at rep 0)) (syms (at rep 1)) (sym-id (at rep 2)) (svec (at rep 3))
          (ts (at rep 4)) (tstatus (at rep 5))
-         (pass-ord (list "sroa" "ipa" "licm" "loop_vec" "loop_slp" "bw" "pwf" "wide_simd")))
+         (pass-ord (list "sroa" "ipa" "licm" "loop_vec" "loop_slp" "bw" "pwf" "wide_simd" "fs_unbox")))
     (bytes-concat
       (list "{\"schema_version\":1"
             ",\"opt_level\":" (xac-on-json-str (nth 0 meta))

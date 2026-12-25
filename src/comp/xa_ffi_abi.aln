@@ -2739,20 +2739,20 @@
         (t (xa-fsc-cp-grow-bfs-e (cdr es) kd (cons it wl) fwd (put um nm (put vm v 'mix))))))))
 
 ;; Forward `O(V + E)` BFS growing `um` along directed edges `fwd` with signedness tags (`'u`, `'s`, `'mix`).
-(def- xa-fsc-cp-grow-bfs (wl fwd um)
+(def xa-fsc-cp-grow-bfs (wl fwd um)
   (if (null wl) um
     (let* ((it (car wl)) (nm (car it)) (v (cdr it)) (vm (get um nm))
            (kd (if (mapp vm) (get vm v) 'u))
            (k (cat nm (cat ":" v))))
       (xa-fsc-cp-grow-bfs-e (get fwd k) kd (cdr wl) fwd um))))
 
-;; Strictly `O(V + E + I)` forward growth for `xa-fsc-unbox-cptr-mod` via 1-pass graph build + BFS.
+;; Strictly `O(V + E + I)` forward growth for `xa-fsc-unbox-cptr-mod` via 1-pass graph build + BFS, then demand growth.
 (def xa-fsc-cp-grow-wl (fns fmap exp-m info-m um0)
   (let* ((gr (xa-fsc-cp-fwd-graph fns fmap exp-m info-m (map) um0))
          (fwd (car gr)) (um (cdr gr))
          (wl (map-fold (lambda (acc nm vm)
                          (map-fold (lambda (a v _t) (cons (cons nm v) a)) acc vm)) nil um)))
-    (xa-fsc-cp-grow-bfs wl fwd um)))
+    (xa-fsc-cp-grow-demand fns exp-m info-m fwd (xa-fsc-cp-grow-bfs wl fwd um) 32)))
 
 ;; Add per-callee call counts `cm` into global incoming call counts `incnt`.
 (def xa-fsc-cp-add-incnt (cm incnt)

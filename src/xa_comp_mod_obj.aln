@@ -1275,7 +1275,7 @@
                          (put fn-lbl-map 'xa-no-bmi2 t) fn-lbl-map))
          (td-u (if (and fs-p tc-r15-p) (xa-tgt-lookup "x86-64-linux") tgt-desc))
          (fsc-has-pa (and fsc-p (mapp fsc-pa) (fx> (map-len fsc-pa) 0)))
-         (ur (xa-obj-x64-compile-fns-td-ir-opts (xa-air-mod-funcs lmod1) fn-lbl-map-c data-map cmod0 ra-tgt td-u check-p (not fsc-has-pa) nil))
+         (ur (xa-obj-x64-compile-fns-td-ir-opts (xa-air-mod-funcs lmod1) fn-lbl-map-c data-map (xa-fsc-note-cmod cmod0 fsc-p fn-lbl-map lmod1a exps data-map) ra-tgt td-u check-p (not fsc-has-pa) nil))
          (cmod2 (car ur))
          (u-irs (cdr ur)))
     (if fs-p
@@ -1485,12 +1485,12 @@
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (ra-tgt (xa-air-ra-target-a64))
          (fsc-has-pa (and fsc-p (mapp fsc-pa) (fx> (map-len fsc-pa) 0)))
-         (ur (xa-obj-a64-compile-fns-nhr (xa-air-mod-funcs lmod1) fn-lbl-map data-map cmod0 ra-tgt
+         (ur (xa-obj-a64-compile-fns-nhr (xa-air-mod-funcs lmod1) fn-lbl-map data-map (xa-fsc-note-cmod cmod0 fsc-p fn-lbl-map (nth 0 shk-pr) exps data-map) ra-tgt
                (if fsc-has-pa nil (xa-be-a64-user-nhr-fns (xa-air-mod-funcs lmod1) cmod0)) check-p nil))
          (cmod2 (car ur)) (u-irs (cdr ur)))
     (if fs-p
       (if fsc-p
-        (cons 'fsc-nolife (xa-fsc-build-a64-ir lmod1 cmod0 cmod2 exps fn-lbl-map tgt-desc u-irs fsc-pa (xa-cmod-o2-strict-p cmod0) kept-fns kept-flbls))
+        (cons 'fsc-nolife (cons (xa-on-cmod-get-ev cmod2) (xa-fsc-build-a64-ir lmod1 cmod0 cmod2 exps fn-lbl-map tgt-desc u-irs fsc-pa (xa-cmod-o2-strict-p cmod0) kept-fns kept-flbls)))
         (xa-obj-build-a64-freestanding-ir lmod1 cmod0 top-fn exps exts cbs lib-pfx fn-lbl-map u-irs))
       (let* ((skip-leaf (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")
                             (and (xa-tgt-shared-rt-p tgt-desc) (not (xa-lrt-cmod-no-init-p cmod2)))))
@@ -1633,8 +1633,8 @@
   (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
          (ir0 (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p))
          (fsc-nl (and (pairp ir0) (eq (car ir0) 'fsc-nolife))) (tv-a64 (and (pairp ir0) (eq (car ir0) 'tv-a64-obj)))
-         (tv-pl (if tv-a64 (car (cdr ir0)) nil)) (ir (cond (fsc-nl (cdr ir0)) (tv-a64 (cdr (cdr ir0))) (t ir0)))
-         (be-ev (if on-p (xa-on-cmod-get-ev (nth 0 ir)) nil)) (dctx (nth 5 ir))
+         (tv-pl (if tv-a64 (car (cdr ir0)) nil)) (ir (cond (fsc-nl (cdr (cdr ir0))) (tv-a64 (cdr (cdr ir0))) (t ir0)))
+         (be-ev (cond ((not on-p) nil) (fsc-nl (nth 1 ir0)) (t (xa-on-cmod-get-ev (nth 0 ir))))) (dctx (nth 5 ir))
          (bundle (xa-obj-a64-build-bundle ir lib-p lib-pfx minos sdk exts tgt-desc))
          (_tv (xa-tv-dump-a64-obj-pl tv-pl ir lib-pfx bundle))
          (dbg (if (and (pairp tgt-desc) (not (xa-tgt-wasm-p tgt-desc))) (nth 8 tgt-desc) nil))

@@ -132,6 +132,11 @@ Maintains pruned kind-aware `lost[(v, proof_kind)] in {kill, loop_barrier}` acro
 ### 8. `wide_simd` ([`src/be/x64/xa_be_x64_api_b.aln`](../../../src/be/x64/xa_be_x64_api_b.aln), [`src/be/x64/xa_be_x64_leaf.aln`](../../../src/be/x64/xa_be_x64_leaf.aln), [`src/be/a64/xa_be_a64_api_a.aln`](../../../src/be/a64/xa_be_a64_api_a.aln), [`src/be/wasm/xa_be_wasm_vec_b.aln`](../../../src/be/wasm/xa_be_wasm_vec_b.aln), [`src/be/wasm/xa_be_wasm_isel_b.aln`](../../../src/be/wasm/xa_be_wasm_isel_b.aln))
 - `fallback`: `x64_wide_fast_ra_stripped`, `x64_wide_vec_unallocated`, `x64_wide_inst_unlowered`, `a64_w256_{unsupported_op,malformed_select,split_failed}`, `wasm_w256_{unsupported_op,malformed_select,split_failed}`. Target-mandated `lv-avx512` removal on AArch64/Wasm32 is silent.
 
+<a id="9-fs_unbox-srcbexa_be_leaf_a64aln-srcbea64xa_be_a64_trampaln"></a>
+### 9. `fs_unbox` ([`src/be/xa_be_leaf_a64.aln`](../../../src/be/xa_be_leaf_a64.aln), [`src/be/a64/xa_be_a64_tramp.aln`](../../../src/be/a64/xa_be_a64_tramp.aln))
+Runs under `--lib --freestanding` at every opt level. `xa-fsc-unbox-cptr-mod-cmod` keeps `u64`, `c-ptr` and full-range `i64` values in registers unless one use needs the tagged form. The notes re-run its audit one instruction at a time, so `site` is the block and `detail` is `value=<name>,kind=<u64|i64|u64+i64>,use=<op or callee> [arg N] [from <value or constant>]`. Codegen is not affected.
+- `fallback`: `raw_use_tagged` (tagged arithmetic, comparison or type test), `raw_use_loop_guard` (a bounds-check-free loop copy guards on a pointer's tag), `raw_use_rt_arg` (runtime call argument), `raw_use_boxed_target` (flows into a boxed parameter, join or return), `raw_input_boxed` (a raw target is fed a boxed or fixnum value, or a negative constant), `raw_kind_mixed` (`u64` and full-range `i64` meet), `raw_rewrite_rejected` (the rewritten module failed AIR verification).
+
 ## 5. Deterministic JSON & Human Output Schemas
 
 ### JSON Schema (`schema_version: 1`) & Stable Reversible Symbol References
@@ -141,7 +146,7 @@ Fixed key order and deterministic sorting over raw decoded byte strings. A top-l
 
 ### Field Definitions & Complexity Bounds
 
-- `by_pass`: non-zero `fallback` counts ordered by `pass_rank` (`sroa < ipa < licm < loop_vec < loop_slp < bw < pwf < wide_simd`).
+- `by_pass`: non-zero `fallback` counts ordered by `pass_rank` (`sroa < ipa < licm < loop_vec < loop_slp < bw < pwf < wide_simd < fs_unbox`).
 - `notes` sort key: `(function_raw, air_function_raw, pass_rank, kind_rank, reason_code, site, detail, via_inlined_ids)`.
 - **Complexity bounds:** `@opt-hot` scan `O(|src|)`; wire parse `O(B_raw)`; symbol table `O(S log S * L_name)`; hot BFS `O(|V| + |E|)`; sink-split `into`/`via_inlined` `O(|V| + |E| + sum_k min(|T_k|, |S_k|)*(|V_k| + |E_k|))` + `O(S + R)` bucket order; note sort `O(K log K)`; `pmap-vec` merge `O(K)`; PWF pruned loss tracking `O((|B| + |E|) * P_live)`; render `O(B_out)`. Zero timestamps/PIDs/temp paths in `--opt-notes-out`.
 

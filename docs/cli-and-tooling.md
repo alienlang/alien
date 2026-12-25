@@ -1905,7 +1905,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--opt-stats`:** Pass `--stats` to `alien-opt` and print OPT summary before compile.
 - **`--opt-notes`:** Capture structured, deterministic per-function optimization-bailout diagnostics inline
   inside the single real compiler invocation across all eight `-O2` passes (`sroa`, `ipa`, `licm`,
-  `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`). Combine with `--json` for versioned single-line JSON
+  `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`). Under `--lib --freestanding`, `fs_unbox` names the exact
+  use that keeps a raw `u64`, `c-ptr` or full-range `i64` value boxed. Combine with `--json` for versioned single-line JSON
   (`schema_version: 1`) or `--opt-notes-out <path>` for a standalone deterministic report. Target hot
   functions with repeatable `--opt-notes-fn <spec>` (unquoted CSV or One-Reader bar-quoted `|...|`), narrow
   passes with `--opt-notes-pass <pass[,pass...]>`, or mark hot functions directly in source with

@@ -1112,7 +1112,7 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
 
 ## 10. Passes
 
-- **Inline Optimization-Bailout Observation ([`src/comp/xa_opt_notes.aln`](../src/comp/xa_opt_notes.aln)):** When `--opt-notes` or `--fail-on-opt-fallback` is active, the eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`) record deterministic per-function bailout notes inline during the real compile with `0 B` emitted binary overhead (see [`docs/designs/compiler/alien-opt-notes-design.md`](designs/compiler/alien-opt-notes-design.md)).
+- **Inline Optimization-Bailout Observation ([`src/comp/xa_opt_notes.aln`](../src/comp/xa_opt_notes.aln)):** When `--opt-notes` or `--fail-on-opt-fallback` is active, the eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`) and freestanding unboxing (`fs_unbox`) record deterministic per-function bailout notes inline during the real compile with `0 B` emitted binary overhead (see [`docs/designs/compiler/alien-opt-notes-design.md`](designs/compiler/alien-opt-notes-design.md)).
 
 - **AST (`-O2`):**
   - **Module:** [`src/comp/xa_comp_o2.aln`](../src/comp/xa_comp_o2.aln)

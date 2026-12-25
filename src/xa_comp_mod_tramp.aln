@@ -1733,7 +1733,7 @@
        (or (xa-fsc-trap-sym-p s)
            (and pre-p (xa-set-has s " rt_w1d_u64_to_val rt_w1d_i64_to_val rt_u64_to_val rt_i64_to_val "))
            (and (not pre-p) (xa-set-has s
-             " rt_fs_val_to_u64 rt_fs_val_to_i64 rt_fs_u64_to_val rt_fs_i64_to_val rt_fs_ptr_add_raw rt_fs_chk_addr_raw rt_fs_ptr_add_v rt_fs_ptr_null_p_raw rt_fs_write_u64_pp rt_fs_write_u64_be_pp rt_fs_write_i64_pp rt_fs_read_u8_p rt_fs_read_u16_p rt_fs_read_i32_p rt_fs_read_u32_p rt_fs_read_u32_be_p rt_fs_read_i64_fx_p rt_fs_read_i64_p rt_fs_read_u64_p rt_fs_read_u64_be_p rt_fs_read_ptr_p rt_fs_read_f32_u_p rt_fs_read_f64_u_p rt_fs_write_u8_p rt_fs_write_u16_p rt_fs_write_i32_p rt_fs_write_u32_be_p rt_fs_write_i64_p rt_fs_write_u64_p rt_fs_write_ptr_p rt_fs_write_u64_be_p rt_fs_write_f32_u_p rt_fs_write_f64_u_p rt_fs_memcpy_p rt_fs_memmove_p rt_fs_memset_p rt_fs_copy_at_p rt_fs_memeq_p rt_fs_find_byte_p rt_fs_f64_dot_ptr_p rt_fs_crc32_p rt_fs_crc32c_p "))
+             " rt_fs_val_to_u64 rt_fs_val_to_i64 rt_fs_u64_to_val rt_fs_i64_to_val rt_fs_ptr_add_raw rt_fs_chk_addr_raw rt_fs_chk_addr_u rt_fs_ptr_add_v rt_fs_ptr_null_p_raw rt_fs_write_u64_pp rt_fs_write_u64_be_pp rt_fs_write_i64_pp rt_fs_read_u8_p rt_fs_read_u16_p rt_fs_read_i32_p rt_fs_read_u32_p rt_fs_read_u32_be_p rt_fs_read_i64_fx_p rt_fs_read_i64_p rt_fs_read_u64_p rt_fs_read_u64_be_p rt_fs_read_ptr_p rt_fs_read_f32_u_p rt_fs_read_f64_u_p rt_fs_write_u8_p rt_fs_write_u16_p rt_fs_write_i32_p rt_fs_write_u32_be_p rt_fs_write_i64_p rt_fs_write_u64_p rt_fs_write_ptr_p rt_fs_write_u64_be_p rt_fs_write_f32_u_p rt_fs_write_f64_u_p rt_fs_memcpy_p rt_fs_memmove_p rt_fs_memset_p rt_fs_copy_at_p rt_fs_memeq_p rt_fs_find_byte_p rt_fs_f64_dot_ptr_p rt_fs_crc32_p rt_fs_crc32c_p "))
            (xa-set-has s
              " rt_fs_val_to_u64 rt_fs_val_to_i64 rt_fs_f64_to_i64 rt_fs_f64_round rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_ffi_read_u8 rt_ffi_read_u16 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be rt_ffi_read_ptr rt_ffi_read_f32_u rt_ffi_read_f64_u rt_ffi_write_u8 rt_ffi_write_u16 rt_ffi_write_i32 rt_ffi_write_u32_be rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_u64_be rt_ffi_write_ptr rt_ffi_write_f32_u rt_ffi_write_f64_u rt_ffi_ptr_null_p rt_ffi_null_ptr rt_ffi_ptr_add rt_ffi_memcpy rt_ffi_memmove rt_ffi_memset rt_ffi_memeq rt_ffi_copy_at rt_ffi_find_byte rt_ffi_f64_dot_ptr_u rt_ffi_crc32 rt_ffi_crc32c rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_bits rt_f16_narrow_bits rt_f16_widen_v rt_f16_narrow_v rt_f64_unbox rt_b_f64_to_f32_bits rt_w1d_val_to_low_u64 rt_b_numberp rt_b_null rt_b_not rt_b_eq rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz "))))
 
@@ -2418,8 +2418,9 @@
   (let* ((td-ntc (if (xa-tgt-tc-r15-p tgt-desc) (xa-tgt-lookup "x86-64-linux") tgt-desc))
          (fmap (xa-be-wasm-fn-map (xa-air-mod-funcs lmod1) (map)))
          (has-pa (and (mapp pa-exps) (fx> (map-len pa-exps) 0)))
-         (u-irs1 (xa-obj-align-uirs-if t cmod0 lmod1 u-irs nil))
-         (tr-ir (xa-fsc-tramps-loop exps fmap fn-lbl-map nil cmod0 (if (mapp pa-exps) pa-exps (map)) align-p nil))
+         (tu (xa-fsc-fuse-tramps (xa-fsc-tramps-loop exps fmap fn-lbl-map nil cmod0 (if (mapp pa-exps) pa-exps (map)) align-p nil)
+               (xa-obj-align-uirs-if t cmod0 lmod1 u-irs nil) nil align-p))
+         (tr-ir (car tu)) (u-irs1 (cdr tu))
          (pre-refs (xa-obj-x64-irs-rt-refs (cons tr-ir u-irs1) (map) nil))
          (shk (xa-fsc-shake-rt pre-refs td-ntc))
          (rt-fns (car shk)) (rt-lmap (cdr shk))
@@ -2662,8 +2663,9 @@
 (def xa-fsc-build-a64-ir (lmod1 cmod0 cmod2 exps fn-lbl-map tgt-desc u-irs pa-exps align-p kept-fns kept-flbls)
   (let* ((fmap (xa-be-wasm-fn-map (xa-air-mod-funcs lmod1) (map)))
          (has-pa (and (mapp pa-exps) (fx> (map-len pa-exps) 0)))
-         (u-irs1 (if align-p (xa-obj-align-uirs-lib-o2 (xa-air-mod-funcs lmod1) u-irs t nil) u-irs))
-         (tr-ir (xa-fsc-tramps-loop exps fmap fn-lbl-map tgt-desc cmod0 (if (mapp pa-exps) pa-exps (map)) align-p nil))
+         (tu (xa-fsc-fuse-tramps (xa-fsc-tramps-loop exps fmap fn-lbl-map tgt-desc cmod0 (if (mapp pa-exps) pa-exps (map)) align-p nil)
+               (if align-p (xa-obj-align-uirs-lib-o2 (xa-air-mod-funcs lmod1) u-irs t nil) u-irs) t align-p))
+         (tr-ir (car tu)) (u-irs1 (cdr tu))
          (pre-refs (xa-obj-a64-irs-rt-refs (cons tr-ir u-irs1) (map) nil))
          (shk (xa-fsc-shake-rt pre-refs tgt-desc))
          (rt-fns (car shk)) (rt-lmap (cdr shk))

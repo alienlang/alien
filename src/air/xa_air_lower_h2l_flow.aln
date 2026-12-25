@@ -2784,12 +2784,13 @@
 ;; Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
 ;; (xa-air-sbf-fn), peel small block-0 u64 loops when Pass B unboxes at least one param, seed kinds/substs,
 ;; compute f64/u64 box elision, lower all blocks, and rebuild indices.
+;; A freestanding `fs-nopeel` function skips the peel: `xa-fsc-unbox-cptr-mod-cmod` unboxes its params themselves.
 (def xa-air-h2l-fn-with-data (fn0 data-map)
   (let* ((fn-sbf (xa-air-sbf-fn (xa-air-wproof-gate fn0 data-map)))
          (at (xa-air-fn-attrs fn-sbf))
          (sz-p (xa-air-v-has-attr-p at "opt-size"))
          (fn-base (if (and (not sz-p) (xa-air-opt-loop-enabled-p fn-sbf)) (xa-air-h-fold-int-guards-fn fn-sbf data-map) fn-sbf))
-         (fn-peeled (if sz-p fn-base (xa-word-u64-peel-entry fn-base data-map))))
+         (fn-peeled (if (or sz-p (xa-air-v-has-attr-p at "fs-nopeel")) fn-base (xa-word-u64-peel-entry fn-base data-map))))
     (xa-air-h2l-fn-core fn-peeled fn-base data-map)))
 
 ;; Core AIR-H to AIR-L function lowering driver after entry `u64` loop peeling.

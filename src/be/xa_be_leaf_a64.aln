@@ -1911,19 +1911,23 @@
 ;;; Freestanding Unboxed Raw-`i64` `c-ptr`/`u64` Pass (Eliminates TBI `ffi-ptr-add` Boxing)
 ;;; ============================================================================
 
-;; Upgrade `write_u64`/`write_ptr`/`write_u64_be`/`write_i64` spec when value operand (pos 2) is also unboxed `i64`.
+;; Upgrade `write_u64`/`write_ptr`/`write_u64_be`/`write_i64` spec when value operand (pos 2) is also unboxed `i64`, and let
+;; every scalar access and `ptr_add` take its byte offset (pos 1) raw when the offset itself is unboxed.
 (def- xa-fsc-rt-raw-spec-ex (rtn cargs vm)
-  (let ((sp (xa-fsc-rt-raw-spec rtn)))
+  (let* ((s0 (xa-fsc-rt-raw-spec rtn)) (v1 (xa-fsc-vnm (xa-nth-safe 1 cargs)))
+         (sp (if (and (not (null s0)) (stringp v1) (has vm v1) (fx>= (xa-fsc-ffi-off-sz rtn) 0))
+               (list (nth 0 s0) (cons 1 (nth 1 s0)) (nth 2 s0)) s0)))
     (if (null sp) nil
-      (let* ((v2 (xa-fsc-vnm (xa-nth-safe 2 cargs))) (k2 (if (stringp v2) (get vm v2) nil)))
+      (let* ((v2 (xa-fsc-vnm (xa-nth-safe 2 cargs))) (k2 (if (stringp v2) (get vm v2) nil))
+             (wpos (cons 2 (nth 1 sp))))
         (cond
-          ((and (eq k2 'u) (or (equal rtn "rt_ffi_write_u64") (equal rtn "rt_ffi_write_ptr"))) '("rt_fs_write_u64_pp" (0 2) "val"))
-          ((and (eq k2 'u) (equal rtn "rt_ffi_write_u64_be")) '("rt_fs_write_u64_be_pp" (0 2) "val"))
-          ((and (eq k2 's) (equal rtn "rt_ffi_write_i64")) '("rt_fs_write_i64_pp" (0 2) "val"))
+          ((and (eq k2 'u) (or (equal rtn "rt_ffi_write_u64") (equal rtn "rt_ffi_write_ptr"))) (list "rt_fs_write_u64_pp" wpos "val"))
+          ((and (eq k2 'u) (equal rtn "rt_ffi_write_u64_be")) (list "rt_fs_write_u64_be_pp" wpos "val"))
+          ((and (eq k2 's) (equal rtn "rt_ffi_write_i64")) (list "rt_fs_write_i64_pp" wpos "val"))
           (t sp))))))
 
 ;; Build `(cons def-m imm-m)` across `blks[b..nb)` (`imm-m` maps integer `h.const` dsts to `k` and `l.fix.word(l.shl r 3)` to shifted `shv`).
-(def- xa-fsc-cp-scan-defs ((blks vec) (b i64) (i i64) (nb i64) dm im)
+(def xa-fsc-cp-scan-defs ((blks vec) (b i64) (i i64) (nb i64) dm im)
   (if (fx>= b nb) (cons dm im)
     (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (ni (vec-len iv)))
       (if (fx>= i ni) (xa-fsc-cp-scan-defs blks (fx+ b 1) 0 nb dm im)
@@ -2029,6 +2033,25 @@
               jnm nil))
           nil)))))
 
+;; True when `fblk` is the cold arm of a `u64` unbox diamond on `pv` whose result is unused: it only converts and jumps to `tnm`.
+(def- xa-fsc-cp-dead-unbox-p (fblk tnm pv)
+  (let* ((iv (if (null fblk) (vec) (xa-air-blk-insts fblk))) (tm (if (null fblk) nil (xa-air-blk-term fblk)))
+         (as (if (fx= (vec-len iv) 1) (xa-air-inst-args (vec-ref iv 0)) nil)) (ta (if (null tm) nil (xa-air-term-args tm))))
+    (and (fx= (xa-list-len as) 2) (null (xa-air-blk-params fblk)) (equal (str (xa-air-inst-op (vec-ref iv 0))) "call.rt")
+         (equal (xa-air-v-callee-name as) "rt_w1d_val_to_low_u64") (equal (xa-fsc-vnm (nth 1 as)) pv)
+         (pairp ta) (equal (str (xa-air-term-op tm)) "jump") (eq (xa-air-v-op-tag (car ta)) 'blk-ref)
+         (equal (str (xa-air-v-op-arg1 (car ta))) tnm) (null (nth 2 (car ta))))))
+
+;; `xa-fsc-cp-match-u64-unbox` at `(tnm, fnm)`, also through an `int` type guard fused into the diamond by jump threading
+;; (`fnm` re-tests `tg == 6` and traps on any other tag before the cold arm).
+(def- xa-fsc-cp-match-u64-guarded (tnm fnm tg pv w (blks vec) blkidx idg)
+  (let ((j (xa-fsc-cp-match-u64-unbox tnm fnm pv w blks blkidx idg)))
+    (if (stringp j) j
+      (let* ((fta (xa-fsc-cp-tag6-br-ok-p (xa-fsc-blk-at blks blkidx fnm) tg blks blkidx))
+             (cr (if (null fta) nil (nth 1 fta))))
+        (if (and (not (null cr)) (eq (xa-air-v-op-tag cr) 'blk-ref) (null (nth 2 cr)))
+          (xa-fsc-cp-match-u64-unbox tnm (str (xa-air-v-op-arg1 cr)) pv w blks blkidx idg) nil)))))
+
 ;; Return raw-`i64` result kind (`'u` or `'s`) for FFI diamond helper `rtn`, or nil if it returns `"val"`/`"f64"`.
 (def- xa-fsc-cp-raw-ret-kind (rtn)
   (cond
@@ -2051,14 +2074,14 @@
                    (tnm (str (xa-air-v-op-arg1 (nth 1 ta)))) (targs (nth 2 (nth 1 ta)))
                    (fnm (str (xa-air-v-op-arg1 (nth 2 ta)))) (fargs (nth 2 (nth 2 ta)))
                    (u64j (if (and (null targs) (null fargs) (stringp w))
-                           (xa-fsc-cp-match-u64-unbox tnm fnm pv w blks blkidx idg) nil)))
+                           (xa-fsc-cp-match-u64-guarded tnm fnm tg pv w blks blkidx idg) nil)))
               (if (stringp u64j)
                 (xa-fsc-cp-scan-guards blks (fx+ b 1) nb blkidx dm idg igm diam pajm (put u64dm b (list pv u64j)) aeq)
                 (let* ((fblk (xa-fsc-blk-at blks blkidx fnm))
                        (fta (if (null fargs) (xa-fsc-cp-tag6-br-ok-p fblk tg blks blkidx) nil))
                        (ar (if (not (null fta)) (xa-fsc-cp-blks-alpha-eq-cached (nth 1 ta) (nth 1 fta) blks blkidx aeq) (cons nil aeq)))
                        (aeq1 (cdr ar)))
-                  (if (car ar)
+                  (if (or (car ar) (and (null targs) (null fargs) (xa-fsc-cp-dead-unbox-p fblk tnm pv)))
                     (xa-fsc-cp-scan-guards blks (fx+ b 1) nb blkidx dm idg (put igm b (list pv tnm targs)) diam pajm u64dm aeq1)
                     (let* ((cnm (cond ((and (not (null fta)) (eq (xa-air-v-op-tag (nth 1 fta)) 'blk-ref) (null (nth 2 (nth 1 fta))))
                                        (str (xa-air-v-op-arg1 (nth 1 fta))))
@@ -2079,7 +2102,7 @@
                       (xa-fsc-cp-scan-guards blks (fx+ b 1) nb blkidx dm idg igm diam1 pajm1 u64dm aeq2))))))))))))
 
 ;; Lazily analyze ONLY participating functions in `part-m` into `fn-name -> (list dm im igm diam pajm bpr em badm u64dm)`.
-(def- xa-fsc-cp-analyze-fns (fns part-m acc)
+(def xa-fsc-cp-analyze-fns (fns part-m acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)))
       (if (not (has part-m nm))
@@ -2110,7 +2133,7 @@
         (t nil)))
 
 ;; Build map `fn-name -> export-decl | 'multi` keeping identical-signature duplicate aliases unboxed (only conflicts -> `'multi`).
-(def- xa-fsc-cp-exp-map (exps acc)
+(def xa-fsc-cp-exp-map (exps acc)
   (if (null exps) acc
     (let* ((d (car exps)) (nm (string-downcase (str (xa-ffi-exp-alien-fn d)))) (prev (get acc nm))
            (v (cond
@@ -2178,7 +2201,7 @@
 (def- xa-fsc-vm-has-s-p (vm) (map-fold (lambda (ok _k v) (or ok (eq v 's))) nil vm))
 
 ;; Initial candidate map `um` across `fns` (seeding `c-ptr`/`u64` `'u` and non-fixnum `i64`/`int` `'s` params, raw-64 producers, and `c64`/`s64` export rets).
-(def- xa-fsc-cp-seed-um (fns exp-m cmod um)
+(def xa-fsc-cp-seed-um (fns exp-m cmod um)
   (if (null fns) um
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (d (get exp-m nm))
            (tt (if (null cmod) nil (xa-cmod-typtbl cmod)))
@@ -2322,7 +2345,7 @@
         (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn fn (car br))))))))
 
 ;; Collect `w -> v` map for every `(= (w i64) (l.val.bits (var v)))` with `v in vm` in `blks[b..nb)`.
-(def- xa-fsc-cp-vb-map ((blks vec) (b i64) (i i64) (nb i64) vm vbm)
+(def xa-fsc-cp-vb-map ((blks vec) (b i64) (i i64) (nb i64) vm vbm)
   (if (fx>= b nb) vbm
     (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (ni (vec-len iv)))
       (if (fx>= i ni) (xa-fsc-cp-vb-map blks (fx+ b 1) 0 nb vm vbm)
@@ -2363,14 +2386,15 @@
                  (t b1))))
       (xa-fsc-cp-audit-call-args (cdr cargs) (if (pairp tps) (cdr tps) nil) fnm gnm vm im vbm gvm b2))))
 
-;; Audit `rt_ffi_*` call arguments `cargs` starting at `pos` against allowed positions `ppos` and signed-val `s2-p`.
-(def- xa-fsc-cp-audit-rt-args (cargs (pos i64) ppos s2-p fnm vm vbm bad)
+;; Audit `rt_ffi_*` call arguments `cargs` starting at `pos` against allowed positions `ppos` and signed-val `s2-p`
+;; (`off-p`: `pos` 1 is a byte offset, where `xa-fsc-cp-raw-off` accepts both `'u` and `'s`).
+(def- xa-fsc-cp-audit-rt-args (cargs (pos i64) ppos s2-p off-p fnm vm vbm bad)
   (if (null cargs) bad
     (let* ((vn (xa-fsc-vnm (car cargs))) (vkd (if (stringp vn) (get vm vn) nil))
            (b1 (xa-fsc-cp-banv bad fnm vn vbm))
-           (ok-k (if (and s2-p (fx= pos 2)) (eq vkd 's) (eq vkd 'u)))
+           (ok-k (or (eq vkd (if (and s2-p (fx= pos 2)) 's 'u)) (and off-p (fx= pos 1) (eq vkd 's))))
            (b2 (if (and (not (null vkd)) (or (not (xa-fsc-int-in-p pos ppos)) (not ok-k))) (xa-fsc-cp-ban1 b1 fnm vn) b1)))
-      (xa-fsc-cp-audit-rt-args (cdr cargs) (fx+ pos 1) ppos s2-p fnm vm vbm b2))))
+      (xa-fsc-cp-audit-rt-args (cdr cargs) (fx+ pos 1) ppos s2-p off-p fnm vm vbm b2))))
 
 ;; Audit terminator `blk-ref` args `ops` against target block param lists `bpsm`.
 (def- xa-fsc-cp-audit-term-refs (ops fnm vm im vbm bpsm bad)
@@ -2402,7 +2426,7 @@
            (t b1))))
       ((not (null sp))
        (let* ((s2-p (equal (nth 0 sp) "rt_fs_write_i64_pp"))
-              (ba (xa-fsc-cp-audit-rt-args (cdr as) 0 (nth 1 sp) s2-p fnm vm vbm bad))
+              (ba (xa-fsc-cp-audit-rt-args (cdr as) 0 (nth 1 sp) s2-p (fx>= (xa-fsc-ffi-off-sz rtn) 0) fnm vm vbm bad))
               (rk (xa-fsc-cp-raw-ret-kind rtn))
               (v1 (if (pairp (cdr as)) (xa-fsc-vnm (nth 1 as)) nil)))
          (cond
@@ -2413,7 +2437,7 @@
       (t (xa-fsc-cp-ban-ops (cdr as) fnm vm vbm (if du (xa-fsc-cp-ban1 bad fnm d) bad))))))
 
 ;; Strict soundness audit across all instructions & terminators of `fn` in `blks[b..nb)` (enforcing `'u`/`'s` signedness).
-(def- xa-fsc-cp-audit-fn ((blks vec) (b i64) (i i64) (nb i64) fnm can-box vm im vbm bpsm fmap um void-exps bad)
+(def xa-fsc-cp-audit-fn ((blks vec) (b i64) (i i64) (nb i64) fnm can-box vm im vbm bpsm fmap um void-exps bad)
   (if (fx>= b nb) bad
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
       (if (fx>= i ni)
@@ -2421,6 +2445,7 @@
                (ta (if (null tm) nil (xa-air-term-args tm)))
                (b1 (cond
                      ((null tm) bad)
+                     ((and (equal top "ret") (pairp ta) (pairp (cdr ta))) (xa-fsc-cp-ban-ops ta fnm vm vbm bad))
                      ((equal top "ret")
                       (let* ((vn (if (pairp ta) (xa-fsc-vnm (car ta)) nil)) (rkd (get vm "__ret"))
                              (ru (not (null rkd))) (vkd (if (stringp vn) (get vm vn) nil))
@@ -2586,8 +2611,12 @@
              (let* ((s2-p (equal (nth 0 sp) "rt_fs_write_i64_pp"))
                     (cr (xa-fsc-cp-conv-rt-args (cdr as) 0 (nth 1 sp) s2-p vm im id nil nil))
                     (nd (if (stringp d) (list (list d (nth 2 sp))) (xa-air-inst-dsts ins)))
-                    (ni (xa-air-mk-inst nd "call.rt" (cons (list 'imm-sym (nth 0 sp)) (nth 0 cr)) nil src (xa-air-inst-attrs ins))))
-               (xa-fsc-cp-rw-insts iv (fx+ i 1) n vm im fmap um uses (nth 2 cr) (cons ni (xa-append-fast (nth 1 cr) acc))))
+                    (acc1 (xa-append-fast (nth 1 cr) acc)))
+               (if (and (xa-fsc-int-in-p 1 (nth 1 sp)) (fx>= (xa-fsc-ffi-off-sz rtn) 0))
+                 (xa-fsc-cp-rw-insts iv (fx+ i 1) n vm im fmap um uses (fx+ (nth 2 cr) 1)
+                   (xa-fsc-cp-raw-off rtn (nth 0 sp) nd (nth 0 cr) (get vm (xa-fsc-vnm (nth 2 as))) (nth 2 cr) ins acc1))
+                 (xa-fsc-cp-rw-insts iv (fx+ i 1) n vm im fmap um uses (nth 2 cr)
+                   (cons (xa-air-mk-inst nd "call.rt" (cons (list 'imm-sym (nth 0 sp)) (nth 0 cr)) nil src (xa-air-inst-attrs ins)) acc1))))
              (xa-fsc-cp-rw-insts iv (fx+ i 1) n vm im fmap um uses id (cons ins acc)))))
         ((xa-fsc-call-p op)
          (let* ((g (xa-air-v-callee-name as)) (gfn (if (stringp g) (get fmap g) nil))
@@ -2598,12 +2627,13 @@
                     (gkd (get gvm "__ret")) (gret (not (null gkd))))
                (if (and gret (not du) (stringp d) (has uses d) (fx> (get uses d) 0))
                  (let* ((id1 (nth 2 cr)) (tr (cat "_fsc_rb_" (str id1)))
-                        (ci (xa-air-mk-inst (list (list tr "i64")) op (cons (car as) (nth 0 cr)) nil src (xa-air-inst-attrs ins)))
+                        (ci (xa-air-mk-inst (list (list tr "i64")) op (cons (car as) (nth 0 cr)) nil src (xa-fsc-cp-abi-sync (xa-air-inst-attrs ins) gfn gvm)))
                         (bnm (if (eq gkd 's) "rt_fs_i64_to_val" "rt_fs_u64_to_val"))
                         (bi (xa-fsc-mki d "val" "call.rt" (list (list 'imm-sym bnm) (xa-air-vop tr)) src)))
                    (xa-fsc-cp-rw-insts iv (fx+ i 1) n vm im fmap um uses (fx+ id1 1) (cons bi (cons ci (xa-append-fast (nth 1 cr) acc)))))
                  (let* ((nd (if (and (stringp d) gret) (list (list d "i64")) (xa-air-inst-dsts ins)))
-                        (ni (xa-air-mk-inst nd op (cons (car as) (nth 0 cr)) (if gret nil (xa-air-inst-facts ins)) src (xa-air-inst-attrs ins))))
+                        (ni (xa-air-mk-inst nd op (cons (car as) (nth 0 cr)) (if gret nil (xa-air-inst-facts ins)) src
+                              (xa-fsc-cp-abi-sync (xa-air-inst-attrs ins) gfn gvm))))
                    (xa-fsc-cp-rw-insts iv (fx+ i 1) n vm im fmap um uses (nth 2 cr) (cons ni (xa-append-fast (nth 1 cr) acc)))))))))
         (t (xa-fsc-cp-rw-insts iv (fx+ i 1) n vm im fmap um uses id (cons ins acc)))))))
 
@@ -2650,10 +2680,10 @@
                         (if (and (not (has vm "__ret")) (has gvm "__ret"))
                           (let* ((id1 (nth 2 cr)) (td (cat "_fsc_vd_" (str id1))) (tn (cat "_fsc_vn_" (str id1)))
                                  (ci (xa-air-mk-inst (list (list td "i64")) (if (equal top "tailcall.u") "call.u" "call")
-                                       (cons (car ta) (nth 0 cr)) nil tsrc (xa-air-term-attrs tm)))
+                                       (cons (car ta) (nth 0 cr)) nil tsrc (xa-fsc-cp-abi-sync (xa-air-term-attrs tm) gfn gvm)))
                                  (ni (xa-fsc-cp-mk-retv tn (xa-air-vop td) (get gvm "__ret") fnm void-exps tsrc)))
                             (list (xa-air-mk-term "ret" (list (xa-air-vop tn)) tsrc nil) (cons ni (cons ci (nth 1 cr))) (fx+ id1 1) t))
-                          (list (xa-air-mk-term top (cons (car ta) (nth 0 cr)) tsrc (xa-air-term-attrs tm)) (nth 1 cr) (nth 2 cr) nil))))))
+                          (list (xa-air-mk-term top (cons (car ta) (nth 0 cr)) tsrc (xa-fsc-cp-abi-sync (xa-air-term-attrs tm) gfn gvm)) (nth 1 cr) (nth 2 cr) nil))))))
                  ((or (equal top "jump") (equal top "br") (equal top "switch"))
                   (let ((cr (xa-fsc-cp-rw-term-ops ta vm im bpsm (cdr ir) nil nil)))
                     (list (xa-air-mk-term top (nth 0 cr) tsrc (xa-air-term-attrs tm)) (nth 1 cr) (nth 2 cr) nil)))

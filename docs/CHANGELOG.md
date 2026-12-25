@@ -58,6 +58,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   [multi-domain](../bench/alien_os/kvm_md/README.md) and [web](../bench/alien_os/uk_web/README.md) benchmarks from
   Typed Alien-S into their regular Alien runners. The timed VMM loops and the JSON schemas are unchanged.
 
+- `--lib --freestanding` code using `u64` and `c-ptr` values is smaller and faster. A word sum indexed by a `u64` offset
+  shrinks 15x on x86-64 (1,077 B to 72 B) and 10x on AArch64, and runs 15x faster over 512 words on x86-64.
+  - Parameters that only ever receive constants, FFI byte offsets and values crossing specialized calls stay in registers.
+  - An export whose arguments and result are already raw is its function's own entry, with no extra jump.
+  - `--opt-notes` reports each value that stays boxed, with the exact use that forces it
+    (pass `fs_unbox` in the [CLI reference](cli-and-tooling.md)).
+
 - Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.
 
 - Fixed [AudioWorklet](audio-dsp.md) hot swaps allocating boxed timestamps when the sample counter crosses 2^31 or wraps.

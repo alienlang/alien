@@ -2576,14 +2576,66 @@
     (xa-fsc-a64-cs-ret-gprs neb out-off (fx+ j 1)
       (xa-be-a64-emit-load-off-onto 'x j 31 (fx+ out-off (fx* j 8)) 17 acc))))
 
-;; Stamp `"fs-h2l"` onto every function in `fns` so parallel `-O2` H-to-L lowers freestanding FP/bit ops cleanly.
-(def xa-fsc-stamp-h2l-fns (fns acc)
+;; Stamp `"fs-h2l"` onto every function in `fns` so parallel `-O2` H-to-L lowers freestanding FP/bit ops cleanly, plus
+;; `"fs-nopeel"` onto those with no fixnum parameter (whose `u64` loops `xa-fsc-unbox-cptr-mod-cmod` unboxes without a peel).
+(def xa-fsc-stamp-h2l-fns (fns acc) (xa-fsc-stamp-h2l-loop fns (xa-fsc-fixfed-fix fns (xa-be-wasm-fn-map fns (map)) (map) 8) acc))
+;; `xa-fsc-stamp-h2l-fns` with the `"fn:param"` set `fed` of parameters that some call site feeds a fixnum.
+(def- xa-fsc-stamp-h2l-loop (fns fed acc)
   (if (null fns) (reverse acc)
-    (let* ((fn (car fns)) (at (xa-air-fn-attrs fn)))
-      (xa-fsc-stamp-h2l-fns (cdr fns)
+    (let* ((fn (car fns)) (at (xa-air-fn-attrs fn)) (a1 (if (xa-air-v-has-attr-p at "fs-h2l") at (cons "fs-h2l" at))))
+      (xa-fsc-stamp-h2l-loop (cdr fns) fed
         (cons (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
                 (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
-                (if (xa-air-v-has-attr-p at "fs-h2l") at (cons "fs-h2l" at))) acc)))))
+                (if (xa-fsc-fix-param-p (xa-air-fn-params fn) (xa-air-fn-name fn) fed) a1 (cons "fs-nopeel" a1))) acc)))))
+;; True when some parameter in `ps` of `nm` is declared a fixnum or is in `fed`.
+(def- xa-fsc-fix-param-p (ps nm fed)
+  (cond ((null ps) nil)
+        ((or (xa-air-v-has-fact-p (nth 2 (car ps)) "fix") (has fed (cat nm (cat ":" (xa-air-v-param-name (car ps)))))) t)
+        (t (xa-fsc-fix-param-p (cdr ps) nm fed))))
+;; True when an AIR-H value on worklist `wl` may be a fixnum rather than a non-negative constant, `u64` result or pointer
+;; (`dm`: definitions, `em`: block-param inputs); gives up as "no" after `fuel` steps.
+(def- xa-fsc-fix-src-p (wl nm fps dm em fed (fuel i64))
+  (if (or (null wl) (fx<= fuel 0)) nil
+    (let* ((v (car wl)) (di (get dm v)) (op (if (null di) "" (str (xa-air-inst-op di)))) (as (if (null di) nil (xa-air-inst-args di)))
+           (pi (xa-fsc-note-param-idx fps v 0))
+           (more (cond ((fx>= pi 0) (if (xa-fsc-fix-param-p (list (nth pi fps)) nm fed) t nil))
+                       ((null di) (get em v))
+                       ((equal op "h.const") (let ((k (xa-air-sroa-imm-int (car as)))) (not (and (numberp k) (>= k 0)))))
+                       ((xa-fsc-ref-p op) (list (xa-fsc-vnm (car as))))
+                       ((xa-fsc-call-p op) nil)
+                       ((equal op "call.rt")
+                        (let ((cn (xa-air-v-callee-name as)))
+                          (not (or (xa-word-u64-canon-rt-p cn) (xa-set-has cn " rt_ffi_ptr_add rt_ffi_null_ptr rt_ffi_read_ptr rt_ffi_read_u64 rt_ffi_read_u64_be ")))))
+                       (t t))))
+      (if (eq more t) t (xa-fsc-fix-src-p (if (pairp more) (xa-append-fast more (cdr wl)) (cdr wl)) nm fps dm em fed (fx- fuel 1))))))
+;; Add to `fed` every parameter of `g` (params `ps`) that call arguments `cargs` of `nm` feed a fixnum.
+(def- xa-fsc-fixfed-args (cargs ps g nm fps dm em fed)
+  (if (or (null cargs) (null ps)) fed
+    (let ((v (xa-fsc-vnm (car cargs))) (k (cat g (cat ":" (xa-air-v-param-name (car ps))))))
+      (xa-fsc-fixfed-args (cdr cargs) (cdr ps) g nm fps dm em
+        (if (and (stringp v) (not (has fed k)) (xa-fsc-fix-src-p (list v) nm fps dm em fed 64)) (put fed k t) fed)))))
+;; `xa-fsc-fixfed-args` over every direct call and tail call of `blks[b..nb)`.
+(def- xa-fsc-fixfed-blks ((blks vec) (b i64) (i i64) (nb i64) fmap nm fps dm em fed)
+  (if (fx>= b nb) fed
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm-p (fx>= i (vec-len iv)))
+           (tm (xa-air-blk-term blk)) (ins (if tm-p nil (vec-ref iv i)))
+           (op (cond ((not tm-p) (str (xa-air-inst-op ins))) ((null tm) "") (t (str (xa-air-term-op tm)))))
+           (as (if (or (xa-fsc-call-p op) (xa-fsc-tc-p op)) (if tm-p (xa-air-term-args tm) (xa-air-inst-args ins)) nil))
+           (g (if (null as) nil (xa-air-v-callee-name as))) (gfn (if (stringp g) (get fmap g) nil))
+           (f1 (if (null gfn) fed (xa-fsc-fixfed-args (cdr as) (xa-air-fn-params gfn) g nm fps dm em fed))))
+      (if tm-p (xa-fsc-fixfed-blks blks (fx+ b 1) 0 nb fmap nm fps dm em f1)
+        (xa-fsc-fixfed-blks blks b (fx+ i 1) nb fmap nm fps dm em f1)))))
+;; One `xa-fsc-fixfed-blks` pass over `fns`.
+(def- xa-fsc-fixfed-fns (fns fmap fed)
+  (if (null fns) fed
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (bpr (xa-fsc-index-bparams blks 1 nb (map) (map))))
+      (xa-fsc-fixfed-fns (cdr fns) fmap
+        (xa-fsc-fixfed-blks blks 0 0 nb fmap (xa-air-fn-name fn) (xa-air-fn-params fn) (car (xa-fsc-cp-scan-defs blks 0 0 nb (map) (map)))
+          (nth 1 (xa-fsc-index-cfg blks 0 nb (cdr bpr) nil (map) (map))) fed)))))
+;; Least set of `"fn:param"` names that some call chain feeds a fixnum, in at most `fuel` passes.
+(def- xa-fsc-fixfed-fix (fns fmap fed (fuel i64))
+  (let ((f1 (if (fx<= fuel 0) fed (xa-fsc-fixfed-fns fns fmap fed))))
+    (if (fx= (map-len f1) (map-len fed)) fed (xa-fsc-fixfed-fix fns fmap f1 (fx- fuel 1)))))
 
 ;; Emit AAPCS64 freestanding zero-TC trampoline for an `export-c` with `c-struct` param(s) and/or return.
 (def xa-fsc-a64-cstruct-tramp (d flbl fn norm-ps raw-ps td has-pa align-p)
@@ -2636,3 +2688,268 @@
          (a9 (if (xa-fsc-has-i64-chk-pub eps fps norm-ps raw-ps)
                (->> a8 (xa-cl2 'lbl l-ovf) (xa-cl2 'b "rt_fs_trap")) a8)))
     (reverse a9)))
+
+;;; ============================================================================
+;;; Freestanding Raw-`i64` Demand Growth & Raw FFI Byte Offsets (`xa-fsc-unbox-cptr-mod-cmod`)
+;;; ============================================================================
+
+;; Raw kind (`'u`/`'s`) that some forward use in `es` already carries in `um`, or nil when every use is still boxed.
+(def- xa-fsc-cp-demand-kd (es um)
+  (if (null es) nil
+    (let* ((it (car es)) (vm (get um (car it))) (kd (if (mapp vm) (get vm (cdr it)) nil)))
+      (if (or (eq kd 'u) (eq kd 's)) kd (xa-fsc-cp-demand-kd (cdr es) um)))))
+
+;; Seed each still-boxed `"val"` param of `ps` whose raw word is read (`rd`: a `u64` unbox diamond) or flows into a raw value,
+;; so a param that only ever receives constants joins the raw web instead of banning it; returns `(cons vm wl)`.
+(def- xa-fsc-cp-demand-ps (ps nm rd fwd um vm wl)
+  (if (null ps) (cons vm wl)
+    (let* ((v (xa-air-v-param-name (car ps)))
+           (kd (cond ((or (has vm v) (not (equal (str (xa-air-v-param-type (car ps))) "val"))) nil)
+                     ((has rd v) 'u)
+                     (t (xa-fsc-cp-demand-kd (get fwd (cat nm (cat ":" v))) um)))))
+      (if (null kd) (xa-fsc-cp-demand-ps (cdr ps) nm rd fwd um vm wl)
+        (xa-fsc-cp-demand-ps (cdr ps) nm rd fwd um (put vm v kd) (cons (cons nm v) wl))))))
+
+;; Apply `xa-fsc-cp-demand-ps` to the params of blocks `blks[b..nb)`; returns `(cons vm wl)`.
+(def- xa-fsc-cp-demand-blks ((blks vec) (b i64) (nb i64) nm rd fwd um vm wl)
+  (if (fx>= b nb) (cons vm wl)
+    (let ((r (xa-fsc-cp-demand-ps (xa-air-blk-params (vec-ref blks b)) nm rd fwd um vm wl)))
+      (xa-fsc-cp-demand-blks blks (fx+ b 1) nb nm rd fwd um (car r) (cdr r)))))
+
+;; One demand pass over the analyzed functions; an export's own params keep the kinds its C signature gave them.
+(def- xa-fsc-cp-demand-fns (fns exp-m info-m fwd um wl)
+  (if (null fns) (cons um wl)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (inf (get info-m nm)))
+      (if (null inf) (xa-fsc-cp-demand-fns (cdr fns) exp-m info-m fwd um wl)
+        (let* ((rd (map-fold (lambda (m _b pj) (put m (car pj) t)) (map) (nth 8 inf)))
+               (blks (xa-air-fn-blocks fn)) (exp-p (not (null (get exp-m nm))))
+               (vm0 (xa-fsc-cp-um-get um nm))
+               (r0 (if exp-p (cons vm0 wl) (xa-fsc-cp-demand-ps (xa-air-fn-params fn) nm rd fwd um vm0 wl)))
+               (r (xa-fsc-cp-demand-blks blks (if exp-p 1 0) (vec-len blks) nm rd fwd um (car r0) (cdr r0))))
+          (xa-fsc-cp-demand-fns (cdr fns) exp-m info-m fwd
+            (if (fx> (map-len (car r)) (map-len vm0)) (put um nm (car r)) um) (cdr r)))))))
+
+;; Alternate demand seeding with forward growth until no param is added (at most `fuel` rounds, each round adds a param).
+(def xa-fsc-cp-grow-demand (fns exp-m info-m fwd um (fuel i64))
+  (let ((r (if (fx<= fuel 0) (cons um nil) (xa-fsc-cp-demand-fns fns exp-m info-m fwd um nil))))
+    (if (null (cdr r)) um
+      (xa-fsc-cp-grow-demand fns exp-m info-m fwd (xa-fsc-cp-grow-bfs (cdr r) fwd (car r)) (fx- fuel 1)))))
+
+;; Access size of boxed helper `rtn` when its argument 1 is a byte offset (`0` for `ptr_add`), else -1.
+(def xa-fsc-ffi-off-sz (rtn)
+  (let* ((sp (xa-fsc-rt-raw-spec rtn)) (ir (if (null sp) nil (xa-fsc-irw-spec (nth 0 sp)))))
+    (if (or (null ir) (eq (nth 0 ir) 'nullp)) -1 (nth 1 ir))))
+
+;; Emit access `rnm` at `p + off` for raw offset `off` of kind `kd` (reversed onto `acc`): one checked address, then the access at
+;; constant offset 0 marked `fs-ca`. A `'u` offset `>= 2^63` traps, as `rt_fs_val_to_i64` does on the boxed value.
+(def xa-fsc-cp-raw-off (rtn rnm nd args kd (id i64) ins acc)
+  (let* ((sz (xa-fsc-ffi-off-sz rtn)) (src (xa-air-inst-src ins)) (p (nth 0 args)) (off (nth 1 args))
+         (chk (list 'imm-sym (if (eq kd 'u) "rt_fs_chk_addr_u" "rt_fs_chk_addr_raw"))))
+    (if (fx= sz 0)
+      (cons (xa-air-mk-inst nd "call.rt"
+              (if (eq kd 'u) (list chk p off (xa-air-iop 0)) (list '(imm-sym "rt_fs_ptr_add_raw") p off)) nil src nil) acc)
+      (let ((an (cat "_fsc_a_" (str id))) (zn (cat "_fsc_z_" (str id))))
+        (->> acc
+          (cons (xa-fsc-mki an "i64" "call.rt" (list chk p off (xa-air-iop sz)) src))
+          (cons (xa-fsc-mki zn "val" "h.const" (list (list 'imm-i 0)) src))
+          (cons (xa-air-mk-inst nd "call.rt" (cons (list 'imm-sym rnm) (cons (xa-air-vop an) (cons (xa-air-vop zn) (cddr args))))
+                  nil src (cons '("fs-ca" t) (xa-air-inst-attrs ins)))))))))
+
+;; Restate a call site's explicit `(abi (convs) (params rep ...) (rets rep))` for callee `gfn` whose names in `gvm` became `"i64"`.
+(def xa-fsc-cp-abi-sync (ats gfn gvm)
+  (let ((ab (cdr (xa-air-v-get-attr ats "abi"))))
+    (if (not (and (pairp ab) (fx= (xa-list-len ab) 3))) ats
+      (xa-air-w13b-put-attr ats "abi"
+        (list (nth 0 ab) (cons 'params (xa-fsc-cp-abi-reps (cdr (nth 1 ab)) (xa-air-fn-params gfn) gvm nil))
+          (if (has gvm "__ret") '(rets "i64") (nth 2 ab))) nil))))
+;; Parameter reps `rs` with each one whose callee param is in `gvm` replaced by `"i64"`.
+(def- xa-fsc-cp-abi-reps (rs ps gvm acc)
+  (if (or (null rs) (null ps)) (xa-rev-prepend acc rs)
+    (xa-fsc-cp-abi-reps (cdr rs) (cdr ps) gvm (cons (if (has gvm (xa-air-v-param-name (car ps))) "i64" (car rs)) acc))))
+
+;; Emit the inline checked address `p + off` for a dynamic raw `off` (`u-p`: unsigned, must be below `2^63`); returns `(cons addr-op st1)`.
+(def xa-fsc-irw-addr-dyn (p-op off (sz i64) u-p src st)
+  (let* ((c1 (xa-fsc-irw-e1 "b1" "l.ne" (list p-op (xa-air-iop 0)) src st))
+         (ar (xa-fsc-irw-e1 "i64" "l.add" (list p-op off) src (xa-fsc-irw-br-trap (car c1) src (cdr c1))))
+         (ad (xa-air-vop (car ar)))
+         (s3 (if u-p
+               (let* ((ge (xa-fsc-irw-e1 "b1" "l.ge" (list off (xa-air-iop 0)) src (cdr ar)))
+                      (nw (xa-fsc-irw-e1 "b1" "l.uge" (list ad p-op) src (xa-fsc-irw-br-trap (car ge) src (cdr ge)))))
+                 (xa-fsc-irw-br-trap (car nw) src (cdr nw)))
+               (let* ((sg (xa-fsc-irw-e1 "i64" "l.shr" (list off (xa-air-iop 63)) src (cdr ar)))
+                      (ul (xa-fsc-irw-e1 "b1" "l.ult" (list ad p-op) src (cdr sg)))
+                      (uz (xa-fsc-irw-e1 "i64" "l.zext" (list (xa-air-top "i64") (xa-air-vop (car ul))) src (cdr ul)))
+                      (nw (xa-fsc-irw-e1 "b1" "l.eq" (list (xa-air-vop (car sg)) (xa-air-vop (car uz))) src (cdr uz))))
+                 (xa-fsc-irw-br-trap (car nw) src (cdr nw)))))
+         ;; `p != 0` and an unwrapped non-negative offset already imply a non-null address.
+         (s4 (if (or u-p (fx= sz 0)) s3
+               (let ((nz (xa-fsc-irw-e1 "b1" "l.ne" (list ad (xa-air-iop 0)) src s3)))
+                 (xa-fsc-irw-br-trap (car nz) src (cdr nz))))))
+    (cons ad
+      (if (fx<= sz 1) s4
+        (let ((ok (xa-fsc-irw-e1 "b1" "l.ule" (list ad (xa-air-iop (- -1 sz))) src s4)))
+          (xa-fsc-irw-br-trap (car ok) src (cdr ok)))))))
+
+;;; ============================================================================
+;;; `--opt-notes` pass `fs_unbox`: the exact use that keeps a raw 64-bit freestanding value boxed
+;;; ============================================================================
+
+;; Index of `(var v)` in operand list `as`, or -1.
+(def- xa-fsc-note-arg-idx (as v (i i64))
+  (cond ((null as) -1) ((equal (xa-fsc-vnm (car as)) v) i) (t (xa-fsc-note-arg-idx (cdr as) v (fx+ i 1)))))
+
+;; Source-level name of SSA value `v`: a function parameter that feeds block param `v`, or the runtime call that defines it.
+(def- xa-fsc-note-name (v fps dm em)
+  (let* ((src (if (fx>= (xa-fsc-note-param-idx fps v 0) 0) v (xa-fsc-note-first-param (get em v) fps)))
+         (di (if (null src) (get dm v) nil))
+         (cn (if (and (not (null di)) (equal (str (xa-air-inst-op di)) "call.rt")) (xa-air-v-callee-name (xa-air-inst-args di)) nil)))
+    (cond ((equal src v) v) ((stringp src) (cat v (cat "(param " (cat src ")"))))
+          ((stringp cn) (cat v (cat "(" (cat cn ")")))) (t v))))
+;; Index of the parameter named `v` in `ps`, or -1.
+(def- xa-fsc-note-param-idx (ps v (i i64))
+  (cond ((null ps) -1) ((equal (xa-air-v-param-name (car ps)) v) i) (t (xa-fsc-note-param-idx (cdr ps) v (fx+ i 1)))))
+;; First name of `vs` that is a parameter in `fps`, or nil.
+(def- xa-fsc-note-first-param (vs fps)
+  (cond ((null vs) nil) ((fx>= (xa-fsc-note-param-idx fps (car vs) 0) 0) (car vs)) (t (xa-fsc-note-first-param (cdr vs) fps))))
+
+;; Classify why operation `op` with operands `as` (result `d`) in block `bnm` of `fnm` bans `(gnm . v)`; returns
+;; `(cons reason-code use)`. Block names `*_lvd*` belong to the guard of a bounds-check-free loop copy.
+(def- xa-fsc-note-why (op as d fnm bnm gnm v)
+  (let* ((cn (if (or (equal op "call.rt") (equal op "tailcall.rt") (xa-fsc-call-p op) (xa-fsc-tc-p op)) (xa-air-v-callee-name as) nil))
+         (k (if (equal gnm fnm) (xa-fsc-note-arg-idx (if (stringp cn) (cdr as) as) v 0) -1))
+         (at-k (if (and (stringp cn) (fx>= k 0)) (cat " arg " (str k)) ""))
+         (use (if (stringp cn) (cat op (cat " " (cat cn at-k))) op)))
+    (cond
+      ((equal v d) (cons "raw_input_boxed" use))
+      ((and (stringp cn) (fx>= k 0)) (cons (if (xa-set-has op " call.rt tailcall.rt ") "raw_use_rt_arg" "raw_use_boxed_target") use))
+      ((or (stringp cn) (equal v "__ret")) (cons "raw_input_boxed" use))
+      ((equal op "ret") (cons "raw_use_boxed_target" use))
+      ((not (xa-set-has op " jump br switch ")) (cons (if (fx>= (string-find bnm "_lvd" 0) 0) "raw_use_loop_guard" "raw_use_tagged") use))
+      (t (xa-fsc-note-edge as v op)))))
+;; Classify a ban by the edges `ops` of a branch: passed to a boxed block param, received by one, or tested by the branch itself.
+(def- xa-fsc-note-edge (ops v op)
+  (if (null ops) (cons "raw_input_boxed" op)
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
+      (cond
+        ((eq tg 'sw-arm) (xa-fsc-note-edge (cons (nth 2 o) (cdr ops)) v op))
+        ((and (eq tg 'blk-ref) (fx>= (xa-fsc-note-arg-idx (nth 2 o) v 0) 0))
+         (cons "raw_use_boxed_target" (cat op (cat " " (str (xa-air-v-op-arg1 o))))))
+        ((equal (xa-fsc-vnm o) v) (cons "raw_use_tagged" op))
+        (t (xa-fsc-note-edge (cdr ops) v op))))))
+
+;; Operand that site `(op . as)` passes to `gnm`'s parameter or block parameter `v`, or nil when the site does not feed it.
+(def- xa-fsc-note-fed (op as gnm v bpsm fmap)
+  (cond
+    ((or (xa-fsc-call-p op) (xa-fsc-tc-p op))
+     (let ((i (xa-fsc-note-param-idx (xa-air-fn-params (get fmap gnm)) v 0))) (if (fx< i 0) nil (xa-nth-safe i (cdr as)))))
+    ((xa-set-has op " jump br switch ") (xa-fsc-note-fed-edge as v bpsm))
+    (t nil)))
+;; First argument that an edge in `ops` binds to block parameter `v`.
+(def- xa-fsc-note-fed-edge (ops v bpsm)
+  (if (null ops) nil
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
+      (if (eq tg 'sw-arm) (xa-fsc-note-fed-edge (cons (nth 2 o) (cdr ops)) v bpsm)
+        (let ((i (if (eq tg 'blk-ref) (xa-fsc-note-param-idx (get bpsm (str (xa-air-v-op-arg1 o))) v 0) -1)))
+          (if (fx>= i 0) (xa-nth-safe i (nth 2 o)) (xa-fsc-note-fed-edge (cdr ops) v bpsm)))))))
+
+;; Append one `raw_*` fallback per newly banned `(gnm . v)` of `bad`; `st` is `(cons seen ev)`.
+(def- xa-fsc-note-bans (bad fnm bnm op as d um bpsm ctx st)
+  (map-fold
+    (lambda (s k gv)
+      (let* ((gnm (car gv)) (v (cdr gv)) (inf (get (nth 0 ctx) gnm)) (gfn (get (nth 1 ctx) gnm)))
+        (if (or (has (car s) k) (null inf) (null gfn)) s
+          (let* ((kd (get (xa-fsc-cp-um-get um gnm) v)) (y (xa-fsc-note-why op as d fnm bnm gnm v)) (my (get (nth 0 ctx) fnm))
+                 (fv (if (equal (car y) "raw_input_boxed") (xa-fsc-vnm (xa-fsc-note-fed op as gnm v bpsm (nth 1 ctx))) nil))
+                 (fk (if (stringp fv) (get (xa-fsc-cp-um-get um fnm) fv) nil)) (ck (if (stringp fv) (get (nth 1 my) fv) nil))
+                 (from (cond ((not (stringp fv)) "") ((numberp ck) (cat " from " (str ck)))
+                             (t (cat " from " (xa-fsc-note-name fv (xa-air-fn-params (get (nth 1 ctx) fnm)) (nth 0 my) (nth 6 my))))))
+                 (code (if (or (eq kd 'mix) (not (or (null fk) (eq fk kd)))) "raw_kind_mixed" (car y)))
+                 (nm0 (xa-fsc-note-name v (xa-air-fn-params gfn) (nth 0 inf) (nth 6 inf)))
+                 (nm (if (equal gnm fnm) nm0 (cat gnm (cat "." nm0)))))
+            (cons (put (car s) k t)
+              (cons (xa-on-ev-n fnm "fs_unbox" "fallback" code bnm
+                      (cat "value=" (cat nm (cat ",kind=" (cat (cond ((eq kd 'u) "u64") ((eq kd 's) "i64") (t "u64+i64")) (cat ",use=" (cat (cdr y) from))))))
+                      nil) (cdr s)))))))
+    st bad))
+
+;; Audit every instruction and terminator of `blks[b..nb)` alone (the terminator at `i == ni`), so each ban names its exact site.
+(def- xa-fsc-note-blks ((blks vec) (b i64) (i i64) (nb i64) fnm can-box im vbm bpsm vm um ctx st)
+  (if (fx>= b nb) st
+    (let* ((blk (vec-ref blks b)) (bnm (str (xa-air-blk-name blk))) (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
+           (tm (xa-air-blk-term blk)) (tm-p (fx>= i ni)) (ins (if tm-p nil (vec-ref iv i)))
+           (one (vec (xa-air-mk-blk 0 (xa-air-blk-name blk) nil (if tm-p (vec) (vec ins)) (if tm-p tm nil) nil)))
+           (bad (xa-fsc-cp-audit-fn one 0 0 1 fnm can-box vm im vbm bpsm (nth 1 ctx) um (nth 2 ctx) (map)))
+           (st1 (if (fx= (map-len bad) 0) st
+                  (xa-fsc-note-bans bad fnm bnm (str (if tm-p (xa-air-term-op tm) (xa-air-inst-op ins)))
+                    (if tm-p (xa-air-term-args tm) (xa-air-inst-args ins)) (if tm-p nil (xa-air-sroa-dst1 ins)) um bpsm ctx st))))
+      (if tm-p (xa-fsc-note-blks blks (fx+ b 1) 0 nb fnm can-box im vbm bpsm vm um ctx st1)
+        (xa-fsc-note-blks blks b (fx+ i 1) nb fnm can-box im vbm bpsm vm um ctx st1)))))
+
+;; Collect `fs_unbox` events over the analyzed functions, against the full candidate map `um` (before any ban is applied).
+(def- xa-fsc-note-fns (fns um ctx st)
+  (if (null fns) (cdr st)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (inf (get (nth 0 ctx) nm)))
+      (if (null inf) (xa-fsc-note-fns (cdr fns) um ctx st)
+        (let* ((vm (xa-fsc-cp-um-get um nm)) (blks (xa-air-fn-blocks (xa-fsc-cp-prune-one fn inf vm))) (nb (vec-len blks)))
+          (xa-fsc-note-fns (cdr fns) um ctx
+            (xa-fsc-note-blks blks 0 0 nb nm (fx= (fxand (xa-air-fn-effects fn) 127) 127) (nth 1 inf)
+              (xa-fsc-cp-vb-map blks 0 0 nb vm (map)) (xa-fsc-cp-raw-bpsm blks 0 nb (map)) vm um ctx st)))))))
+
+;; Reverse `fs_unbox` event list for freestanding module `lmod`, from a second run of the `xa-fsc-unbox-cptr-mod-cmod` analysis
+;; (a rewrite that fails verification without any blocking use is reported on the first function).
+(def- xa-fsc-box-notes (lmod exps cmod)
+  (let* ((fns (xa-air-mod-funcs lmod)) (exp-m (xa-fsc-cp-exp-map exps (map))) (um0 (xa-fsc-cp-seed-um fns exp-m cmod (map))))
+    (if (fx= (map-len um0) 0) nil
+      (let* ((fmap (xa-be-wasm-fn-map fns (map))) (part-m (xa-fsc-cp-part-fns fns fmap um0))
+             (info-m (xa-fsc-cp-analyze-fns fns part-m (map)))
+             (um (xa-fsc-cp-grow-wl fns fmap exp-m info-m um0))
+             (void-exps (xa-fsc-cp-void-exps exp-m (xa-fsc-cp-used-ret-fns fns part-m fmap (map))))
+             (ev (xa-fsc-note-fns fns um (list info-m fmap void-exps) (cons (map) nil))))
+        (if (or (pairp ev) (not (eq (xa-fsc-unbox-cptr-mod-cmod lmod exps cmod) lmod))) ev
+          (list (xa-on-ev-n (xa-air-fn-name (car fns)) "fs_unbox" "fallback" "raw_rewrite_rejected" "module" "" nil)))))))
+
+;; `cmod` carrying the `fs_unbox` events of `lmod` when `--opt-notes` is on for an `fsc-p` module, else `cmod` itself.
+(def xa-fsc-note-cmod (cmod fsc-p fn-lbl-map lmod exps data-map)
+  (if (not (and fsc-p (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p))))) cmod
+    (let ((eff (xa-fsc-exps-eff exps nil)))
+      (xa-on-cmod-add-ev cmod (xa-fsc-box-notes (xa-air-opt-no-sb2-mod (xa-lrt-prep-f64-mod-opts lmod eff data-map nil)) eff cmod)))))
+
+;;; ============================================================================
+;;; Freestanding Pass-Through Export Trampoline Fusion
+;;; ============================================================================
+
+;; Split pass-through trampolines (`[align] label; jump fn`) of functions in `heads` out of `ir`; returns `(cons ir1 fn-lbl -> syms)`.
+(def- xa-fsc-fuse-split (ir (a64-p bool) heads acc fm)
+  (if (null ir) (cons (reverse acc) fm)
+    (let* ((al-p (equal (car ir) (if a64-p '(align16-pad) '(51)))) (r (if al-p (cdr ir) ir))
+           (l (if (pairp r) (car r) nil)) (j (if (and (pairp r) (pairp (cdr r))) (car (cdr r)) nil))
+           (ok (and (pairp l) (equal (car l) (if a64-p 'lbl 0)) (pairp j) (equal (car j) (if a64-p 'b 7)) (has heads (nth 1 j)))))
+      (if ok (xa-fsc-fuse-split (cddr r) a64-p heads acc (put fm (nth 1 j) (cons (nth 1 l) (get fm (nth 1 j)))))
+        (xa-fsc-fuse-split (cdr ir) a64-p heads (cons (car ir) acc) fm)))))
+
+;; Entry label of function IR `ir` (behind an optional 16-byte alignment), or nil.
+(def- xa-fsc-fuse-head (ir (a64-p bool))
+  (let* ((r (if (and (pairp ir) (equal (car ir) (if a64-p '(align16-pad) '(51)))) (cdr ir) ir)) (l (if (pairp r) (car r) nil)))
+    (if (and (pairp l) (equal (car l) (if a64-p 'lbl 0))) (nth 1 l) nil)))
+;; Set of entry labels of the function IRs `irs`.
+(def- xa-fsc-fuse-heads (irs (a64-p bool) m)
+  (if (null irs) m
+    (let ((h (xa-fsc-fuse-head (car irs) a64-p)))
+      (xa-fsc-fuse-heads (cdr irs) a64-p (if (null h) m (put m h t))))))
+;; Define the exported symbols of `fm` at the entry of the function each one forwards to (16-byte aligned when `align-p`).
+(def- xa-fsc-fuse-place (irs (a64-p bool) align-p fm acc)
+  (if (null irs) (reverse acc)
+    (let* ((ir (car irs)) (h (xa-fsc-fuse-head ir a64-p)) (syms (if (null h) nil (get fm h))) (al (if a64-p '(align16-pad) '(51))))
+      (xa-fsc-fuse-place (cdr irs) a64-p align-p fm
+        (cons (if (null syms) ir
+                (let ((b (xa-fsc-fuse-lbls syms a64-p (if (equal (car ir) al) (cdr ir) ir)))) (if align-p (cons al b) b))) acc)))))
+;; Prepend a definition of each symbol in `syms` to `ir`.
+(def- xa-fsc-fuse-lbls (syms (a64-p bool) ir)
+  (if (null syms) ir (xa-fsc-fuse-lbls (cdr syms) a64-p (cons (list (if a64-p 'lbl 0) (car syms)) ir))))
+
+;; Drop trampolines that only jump to their function (every argument and the result already raw) by exporting the function entry
+;; itself; returns `(cons tramp-ir user-irs)`.
+(def xa-fsc-fuse-tramps (tr-ir u-irs (a64-p bool) align-p)
+  (let* ((sp (xa-fsc-fuse-split tr-ir a64-p (xa-fsc-fuse-heads u-irs a64-p (map)) nil (map))))
+    (if (fx= (map-len (cdr sp)) 0) (cons tr-ir u-irs)
+      (cons (car sp) (xa-fsc-fuse-place u-irs a64-p align-p (cdr sp) nil)))))

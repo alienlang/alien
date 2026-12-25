@@ -1,0 +1,235 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;; Raw 64-bit value tests for `--lib --freestanding` (x86-64 and AArch64, `-O1`/`-O2`/`-Os`, always `--verify-ir`):
+;;   1. Text-size ceilings and no scratch-boxing helper for `u64`/`c-ptr` kernels whose parameters receive constants, whose
+;;      FFI byte offsets are `u64`, and whose calls carry an explicit ABI clause
+;;   2. Execution against C: full-width words (more than 32 per call), every access width at a raw offset, signed offsets,
+;;      several exports of one function, and the traps of a null base, an offset >= 2^63 and address wrap-around
+;;   3. `--opt-notes` pass `fs_unbox`: clean kernels report nothing, each reason code names its value and use, notes never change
+;;      the object, and `--fail-on-opt-fallback` gates on them
+
+(import sh :as sh)
+(import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (chk-opt-detail obj-has-sym-p run-a64-nostdlib elf-find-sec rd-u32))
+
+(type Opts (list str))
+
+;; Compile `src` for `tgt` at `opt` into `obj` with extra flags `ex`.
+(def- fs-build ((alien str) (tgt str) (opt str) (src str) (obj str) (ex Opts)) -> (vec any) !exec
+  (sh/exec-cmd (append (list alien "--target" tgt "--lib" "--freestanding" opt "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" obj) ex) ""))
+
+;; Little-endian unsigned 64-bit field of ELF bytes `b` at `off` (the values read here fit a fixnum).
+(def- rd-u64 ((b str) (off i64)) -> i64 (fxor (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
+
+;; Size of the `.text` section of ELF64 object `b`, or -1.
+(def- text-size ((b str)) -> i64
+  (let* ((shoff (rd-u64 b 40)) (shnum (fxand (rd-u32 b 60) 65535)) (stri (fxshr (rd-u32 b 60) 16))
+         (sh (fx+ shoff (fx* stri 64))) (so (rd-u64 b (fx+ sh 24))))
+    (text-size-go b shoff shnum so 1)))
+;; `text-size` over section headers `i..shnum-1` (`so`: section name table).
+(def- text-size-go ((b str) (shoff i64) (shnum i64) (so i64) (i i64)) -> i64
+  (if (fx>= i shnum) -1
+    (let* ((h (fx+ shoff (fx* i 64))) (no (fx+ so (rd-u32 b h))))
+      (if (equal (sub b no (fx+ no 6)) (cat ".text" (bytes-byte 0))) (rd-u64 b (fx+ h 32))
+        (text-size-go b shoff shnum so (fx+ i 1))))))
+
+;;; 1. Size ceilings
+
+;; Kernels as `(vec name source x64-O2 x64-Os a64-O2 a64-Os)`, each limit a small margin above the measured `.text` size.
+(def- size-cases () -> (list (vec any))
+  (list
+    ;; The parameter `x` of `g` only ever receives the constant 1.
+    (vec "const-param"
+      "(def- g ((x int) (k int)) -> int (if (u64= k 0) x (g (u64* x 3) (u64- k 1))))\n(def f ((k int)) -> int (g 1 k))\n(export-c \"f\" f ((k u64)) -> u64)\n"
+      64 48 48 40)
+    ;; Sum of `n` bytes of words at a `u64` byte offset, with both loop variables starting at a constant.
+    (vec "sum-offset"
+      "(def- go ((p int) (n int) (i int) (acc int)) -> int (!ffi)\n  (if (u64>= i n) acc (go p n (u64+ i 8) (u64+ acc (ffi-read-u64 p i)))))\n(def f ((p int) (n int)) -> int (!ffi) (go p n 0 0))\n(export-c \"f\" f ((p c-ptr) (n u64)) -> u64)\n"
+      80 192 120 232)
+    ;; The same loop over `ffi-ptr-add`.
+    (vec "sum-ptr-add"
+      "(def- go ((p int) (n int) (i int) (acc int)) -> int (!ffi)\n  (if (u64>= i n) acc (go p n (u64+ i 8) (u64+ acc (ffi-read-u64 (ffi-ptr-add p i) 0)))))\n(def f ((p int) (n int)) -> int (!ffi) (go p n 0 0))\n(export-c \"f\" f ((p c-ptr) (n u64)) -> u64)\n"
+      96 212 136 256)
+    ;; A signed export: interprocedural specialization gives the call an explicit ABI clause that must follow the rewrite.
+    (vec "abi-clause"
+      "(def- go ((p int) (n int) (i int) (acc int)) -> int (!ffi)\n  (if (u64>= i n) acc (go p n (u64+ i 8) (u64+ acc (ffi-read-u64 p i)))))\n(def f ((p int) (n int)) -> int (!ffi) (u64->i64 (go p n 0 0)))\n(export-c \"f\" f ((p c-ptr) (n i64)) -> i64)\n"
+      80 192 136 248)
+    ;; An `int` type guard that jump threading merges with the first `u64` read of `n`.
+    (vec "guard-fused"
+      "(def- go ((p int) (n int) (acc int)) -> int (!ffi)\n  (if (u64< n 8) acc (go (ffi-ptr-add p 8) (u64- n 8) (u64+ acc (ffi-read-u64 p 0)))))\n(def f ((p int) (n int)) -> int (!ffi) (go p n (u64- n n)))\n(export-c \"f\" f ((p c-ptr) (n u64)) -> u64)\n"
+      96 84 116 104)
+    ;; A pass-through export is its function's own entry.
+    (vec "pass-through"
+      "(def f ((x int) (y int)) -> int (if (u64< x y) (u64+ x 1) y))\n(export-c \"f\" f ((x u64) (y u64)) -> u64)\n"
+      16 16 32 32)))
+
+;; Check one kernel `c` on `tgt`: size limits (slots `k`, `k+1`), and no value ever boxed into the scratch area.
+(def- size-case-tgt ((alien str) (wd str) (c (vec any)) (src str) (tgt str) (k i64) (opts Opts) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (obj (cat wd "/sz.o")) (r (fs-build alien tgt opt src obj nil)) (ok (fx= (at r 0) 0))
+           (b (if ok (read-file obj) "")) (sz (if ok (text-size b) -1)) (lim (at c k)))
+      (size-case-tgt alien wd c src tgt (fx+ k 1) (cdr opts)
+        (chk-opt-detail (and ok (fx> sz 0) (fx<= sz lim) (not (obj-has-sym-p b "rt_fs_u64_to_val")))
+          (cat "size " (at c 0) " " tgt " " opt " <= " (str lim) " B, no scratch boxing") (cat "text=" (str sz) " " (at r 2)) fail)))))
+
+;; Run every size case on both architectures.
+(def- test-sizes ((alien str) (wd str) (cs (list (vec any))) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null cs) fail
+    (let* ((c (car cs)) (src (cat wd "/sz.aln")) (_w (write-file src (at c 1))))
+      (test-sizes alien wd (cdr cs)
+        (->> fail
+          (size-case-tgt alien wd c src "x86-64-linux" 2 (list "-O2" "-Os"))
+          (size-case-tgt alien wd c src "aarch64-linux" 4 (list "-O2" "-Os")))))))
+
+;;; 2. Execution against C
+
+;; One module with every executed kernel.
+(def- exec-src () -> str
+  (cat
+    "(def- pw ((x int) (k int)) -> int (if (u64= k 0) x (pw (u64* x 3) (u64- k 1))))\n"
+    "(def pow3 ((k int)) -> int (pw 1 k))\n(export-c \"pow3\" pow3 ((k u64)) -> u64)\n"
+    "(def pow3x ((x int) (k int)) -> int (u64+ (pw x k) (pw 1 k)))\n(export-c \"pow3x\" pow3x ((x u64) (k u64)) -> u64)\n"
+    "(def- so ((p int) (n int) (i int) (acc int)) -> int (!ffi)\n  (if (u64>= i n) acc (so p n (u64+ i 8) (u64+ acc (ffi-read-u64 p i)))))\n"
+    "(def sum-off ((p int) (n int)) -> int (!ffi) (so p n 0 0))\n(export-c \"sum_off\" sum-off ((p c-ptr) (n u64)) -> u64)\n"
+    "(export-c \"sum_off2\" sum-off ((p c-ptr) (n u64)) -> u64)\n"
+    "(def- sa ((p int) (n int) (i int) (acc int)) -> int (!ffi)\n  (if (u64>= i n) acc (sa p n (u64+ i 8) (u64+ acc (ffi-read-u64 (ffi-ptr-add p i) 0)))))\n"
+    "(def sum-add ((p int) (n int)) -> int (!ffi) (u64->i64 (sa p n 0 0)))\n(export-c \"sum_add\" sum-add ((p c-ptr) (n i64)) -> i64)\n"
+    "(def- sg ((p int) (n int) (acc int)) -> int (!ffi)\n  (if (u64< n 8) acc (sg (ffi-ptr-add p 8) (u64- n 8) (u64+ acc (ffi-read-u64 p 0)))))\n"
+    "(def sum-guard ((p int) (n int)) -> int (!ffi) (sg p n (u64- n n)))\n(export-c \"sum_guard\" sum-guard ((p c-ptr) (n u64)) -> u64)\n"
+    "(def rd8 ((p int) (i int)) -> i64 (!ffi) (ffi-read-u8 p i))\n(export-c \"rd8\" rd8 ((p c-ptr) (i u64)) -> i64)\n"
+    "(def rd16 ((p int) (i int)) -> i64 (!ffi) (ffi-read-u16 p i))\n(export-c \"rd16\" rd16 ((p c-ptr) (i u64)) -> i64)\n"
+    "(def rd32 ((p int) (i int)) -> i64 (!ffi) (ffi-read-i32 p i))\n(export-c \"rd32\" rd32 ((p c-ptr) (i u64)) -> i64)\n"
+    "(def rd64 ((p int) (i int)) -> int (!ffi) (ffi-read-u64 p i))\n(export-c \"rd64\" rd64 ((p c-ptr) (i u64)) -> u64)\n"
+    "(def rdf ((p int) (i int)) -> f64 (!ffi) (ffi-read-f64 p i))\n(export-c \"rdf\" rdf ((p c-ptr) (i u64)) -> f64)\n"
+    "(def rds ((p int) (i int)) -> int (!ffi) (ffi-read-u64 p i))\n(export-c \"rds\" rds ((p c-ptr) (i i64)) -> u64)\n"
+    "(def adds ((p int) (i int)) -> int (!ffi) (ffi-ptr-add p i))\n(export-c \"adds\" adds ((p c-ptr) (i i64)) -> c-ptr)\n"
+    "(def addu ((p int) (i int)) -> int (!ffi) (ffi-ptr-add p i))\n(export-c \"addu\" addu ((p c-ptr) (i u64)) -> c-ptr)\n"
+    "(def wr64 ((p int) (i int) (v int)) -> any (!ffi) (ffi-write-u64 p i v))\n(export-c \"wr64\" wr64 ((p c-ptr) (i u64) (v u64)) -> void)\n"
+    "(def wr8 ((p int) (i int) (v i64)) -> any (!ffi) (ffi-write-u8 p i v))\n(export-c \"wr8\" wr8 ((p c-ptr) (i u64) (v i64)) -> void)\n"
+    "(def dec ((x int)) -> int (if (u64= x 0) (u64- x 1) x))\n(export-c \"dec\" dec ((x u64)) -> u64)\n"
+    "(def- mp ((x int) (k int)) -> int (if (u64= k 0) x (mp (u64* x 5) (u64- k 1))))\n"
+    "(def fixk ((k i64)) -> i64 (if (u64= (u64-and (mp 1 k) 255) 125) 1 0))\n(export-c \"fixk\" fixk ((k i64)) -> i64)\n"))
+
+;; C driver: `t()` returns the number of the first failing check (0: all pass), and each `trap(k)` must die on a signal in a
+;; forked child (else the driver returns 100+k).
+(def- exec-c () -> str
+  (cat
+    "typedef unsigned long long u64; typedef long long i64; typedef unsigned char u8;\n"
+    "u64 pow3(u64),pow3x(u64,u64),sum_off(const void*,u64),sum_off2(const void*,u64),sum_guard(const void*,u64),rd64(const void*,u64),rds(const void*,i64),dec(u64);\n"
+    "i64 sum_add(const void*,i64),rd8(const void*,u64),rd16(const void*,u64),rd32(const void*,u64),fixk(i64);\n"
+    "double rdf(const void*,u64); void*adds(void*,i64); void*addu(void*,u64); void wr64(void*,u64,u64); void wr8(void*,u64,i64);\n"
+    "static u64 w[64]; static u8 b[40];\n"
+    "static int t(void){ int big; u64 n; for(int i=0;i<40;i++) b[i]=(u8)(200+i*7);\n"
+    " { u64 e=1; for(n=0;n<70;n++){ if(pow3(n)!=e) return 1; if(pow3x(~0ull-n,n)!=(~0ull-n)*e+e) return 2; e*=3; } }\n"
+    " for(big=0;big<2;big++){ for(int i=0;i<64;i++) w[i]=big?0xf123456789abcdefull*(u64)(i+1):(u64)i;\n"
+    "  u64 e=0; for(n=0;n<=64;n++){ if(sum_off(w,n*8)!=e||sum_off2(w,n*8)!=e) return 3; if((u64)sum_add(w,(i64)(n*8))!=e) return 4;\n"
+    "   if(sum_guard(w,n*8)!=e) return 5; if(n<64) e+=w[n]; } }\n"
+    " for(n=0;n<32;n++){ u64 v=0; for(int j=7;j>=0;j--) v=v<<8|b[n+(u64)j]; if(rd64(b,n)!=v||rds(b+8,(i64)n-8)!=v) return 6;\n"
+    "  if(rd8(b,n)!=(i64)(v&255)||rd16(b,n)!=(i64)(v&65535)||rd32(b,n)!=(i64)(int)(unsigned)v) return 7;\n"
+    "  if(addu(b,n)!=(void*)(b+n)||adds(b+8,(i64)n-8)!=(void*)(b+n)) return 8; }\n"
+    " { double d=-2.5; w[3]=0; __builtin_memcpy(&w[3],&d,8); if(rdf(w,24)!=d) return 9; }\n"
+    " wr64(w,40,0xfedcba9876543210ull); wr8(w,41,0x77); if(w[5]!=0xfedcba9876547710ull) return 10;\n"
+    " if(dec(0)!=~0ull||dec(1)!=1||dec(1ull<<63)!=1ull<<63) return 11;\n"
+    " if(!fixk(3)||fixk(4)) return 12;\n"
+    " return 0; }\n"
+    "static void trap(int k){ volatile u64 s=0; void*hi=(void*)(~0ull-3);\n"
+    " if(k==1) s=rd64(0,8); if(k==2) s=rd64(b,1ull<<63); if(k==3) s=rd64(hi,8); if(k==4) s=rd64(hi,0); if(k==5) s=(u64)addu(b,~0ull);\n"
+    " if(k==6) s=(u64)addu(0,1); if(k==7) wr64(b,1ull<<63,1); if(k==8) s=rds((void*)8,-16); if(k==9) s=rds((void*)8,-8);\n"
+    " if(k==10) s=rd64((void*)(1ull<<63),1ull<<63); (void)s; }\n"
+    "#ifdef __aarch64__\nstatic long sc(long n,long a,long b,long c,long d){ register long x8 __asm__(\"x8\")=n; register long x0 __asm__(\"x0\")=a;\n"
+    " register long x1 __asm__(\"x1\")=b; register long x2 __asm__(\"x2\")=c; register long x3 __asm__(\"x3\")=d; register long x4 __asm__(\"x4\")=0;\n"
+    " __asm__ volatile(\"svc 0\":\"+r\"(x0):\"r\"(x8),\"r\"(x1),\"r\"(x2),\"r\"(x3),\"r\"(x4):\"memory\"); return x0; }\n"
+    "void*memcpy(void*d,const void*s,unsigned long n){u8*a=d;const u8*c=s;while(n--)*a++=*c++;return d;}\n"
+    "#define FORK() sc(220,17,0,0,0)\n#define WAIT(p,s) sc(260,p,(long)(s),0,0)\n#define EXIT(r) sc(93,r,0,0,0)\n"
+    "#else\n#include <sys/wait.h>\n#include <unistd.h>\n#define FORK() fork()\n#define WAIT(p,s) waitpid(p,s,0)\n#define EXIT(r) _exit(r)\n#endif\n"
+    "static int all(void){ int r=t(); for(int k=1;!r&&k<=10;k++){ int st=0; long p=FORK(); if(!p){ trap(k); EXIT(0); }\n"
+    "  WAIT(p,&st); if(!(st&127)) r=100+k; } return r; }\n"
+    "#ifdef __aarch64__\nvoid _start(void){ EXIT(all()); __builtin_unreachable(); }\n#else\nint main(void){ return all(); }\n#endif\n"))
+
+;; Link the C driver with `obj` and run it natively on x86-64 or under qemu on AArch64.
+(def- run-driver ((tl (vec str)) (tgt str) (wd str) (obj str)) -> (vec any) (!fs !exec)
+  (let* ((cs (cat wd "/drv.c")) (exe (cat wd "/drv")) (_w (write-file cs (exec-c))))
+    (if (equal tgt "aarch64-linux") (run-a64-nostdlib (at tl 1) (at tl 2) (at tl 3) cs obj exe)
+      (let ((lr (sh/exec-cmd (list (at tl 0) "-O1" "-w" cs obj "-o" exe) "")))
+        (if (fx= (at lr 0) 0) (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\"" "sh" exe) "") (vec 1 "" (cat "link: " (at lr 2))))))))
+
+;; Compile and run the kernels for `tgt` at every opt level.
+(def- test-exec ((alien str) (wd str) (tl (vec str)) (tgt str) (opts Opts) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (src (cat wd "/ex.aln")) (obj (cat wd "/ex.o")) (_w (write-file src (exec-src)))
+           (r (fs-build alien tgt opt src obj nil))
+           (rr (if (fx= (at r 0) 0) (run-driver tl tgt wd obj) r)))
+      (test-exec alien wd tl tgt (cdr opts)
+        (chk-opt-detail (fx= (at rr 0) 0) (cat "exec " tgt " " opt " matches C and traps on 10 bad addresses")
+          (cat "check=" (str (at rr 0)) " (100+k: address k did not trap) " (at rr 2)) fail)))))
+
+;;; 3. `--opt-notes` pass `fs_unbox`
+
+;; Notes cases as `(vec name source opt reason-code detail)`; an empty reason expects no `fs_unbox` note.
+(def- note-cases () -> (list (vec str))
+  (list
+    (vec "clean 32-word sum"
+      "(def- go ((p int) (n int) (i int) (acc int)) -> int (!ffi)\n  (if (u64>= i n) acc (go p n (u64+ i 8) (u64+ acc (ffi-read-u64 p i)))))\n(def f ((p int)) -> int (!ffi) (go p 256 0 0))\n(export-c \"f\" f ((p c-ptr)) -> u64)\n"
+      "-O2" "" "")
+    (vec "tagged runtime argument"
+      "(def f ((p int) (n int)) -> i64 (!ffi) (progn (ffi-memset p 0 n) 0))\n(export-c \"f\" f ((p c-ptr) (n u64)) -> i64)\n"
+      "-O2" "raw_use_rt_arg" "value=n,kind=u64,use=call.rt rt_ffi_memset arg 2")
+    (vec "negative constant"
+      "(def- go ((n int) (acc int)) -> int (if (u64= n 0) acc (go (u64- n 1) (u64+ acc n))))\n(def f ((n int)) -> int (go n -1))\n(export-c \"f\" f ((n u64)) -> u64)\n"
+      "-Os" "raw_input_boxed" "value=go.acc,kind=u64,use=tailcall go from -1")
+    (vec "mixed signedness"
+      "(def- go ((p int) (n int) (acc int)) -> int (!ffi)\n  (if (u64< n 8) acc (go (ffi-ptr-add p 8) (u64- n 8) (u64+ acc (ffi-read-u64 p 0)))))\n(def f ((p int) (n int) (z int)) -> int (!ffi) (go p n z))\n(export-c \"f\" f ((p c-ptr) (n u64) (z i64)) -> u64)\n"
+      "-O2" "raw_kind_mixed" "(param acc),kind=u64+i64")
+    (vec "tag-guarded loop copy"
+      "(def- go ((p int) (n i64) (i i64) (acc int)) -> int (!ffi)\n  (if (fx>= i n) acc (go p n (fx+ i 8) (u64+ acc (ffi-read-u64 p i)))))\n(def f ((p int) (n i64)) -> int (!ffi) (go p n 0 0))\n(export-c \"f\" f ((p c-ptr) (n i64)) -> u64)\n"
+      "-O2" "raw_use_loop_guard" "value=p,kind=u64,use=l.and")))
+
+;; Check one notes case `c` on `tgt`: reason and detail in the JSON report, and an object identical to the one built without notes.
+(def- note-case ((alien str) (wd str) (tgt str) (c (vec str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/nt.aln")) (o0 (cat wd "/nt0.o")) (o1 (cat wd "/nt1.o")) (rep (cat wd "/nt.json")) (_w (write-file src (at c 1)))
+         (r0 (fs-build alien tgt (at c 2) src o0 nil))
+         (r1 (fs-build alien tgt (at c 2) src o1 (list "--opt-notes" "--json" "--opt-notes-pass" "fs_unbox" "--opt-notes-out" rep)))
+         (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0))) (js (if ok (read-file rep) (cat (at r0 2) (at r1 2))))
+         (want (if (equal (at c 3) "") (not (s/contains js "\"pass\":\"fs_unbox\""))
+                 (and (s/contains js (cat "\"pass\":\"fs_unbox\",\"reason_code\":\"" (at c 3) "\"")) (s/contains js (at c 4))
+                      (s/contains js "\"kind\":\"fallback\"")))))
+    (->> fail
+      (chk-opt-detail (and ok want) (cat "notes " (at c 0) " " tgt) js)
+      (chk-opt-detail (and ok (equal (read-file o0) (read-file o1))) (cat "notes " (at c 0) " " tgt " leave the object unchanged") ""))))
+
+;; Run the notes cases `cs` on `tgt`.
+(def- run-note-cases ((alien str) (wd str) (tgt str) (cs (list (vec str))) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null cs) fail (run-note-cases alien wd tgt (cdr cs) (note-case alien wd tgt (car cs) fail))))
+
+;; Run every notes case on `tgt`, then gate the first (clean) and second (boxed) ones with `--fail-on-opt-fallback`.
+(def- test-notes ((alien str) (wd str) (tgt str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cs (note-cases)) (f1 (run-note-cases alien wd tgt cs fail))
+         (g0 (gate-case alien wd tgt (car cs))) (g1 (gate-case alien wd tgt (nth 1 cs))))
+    (->> f1
+      (chk-opt-detail (fx= (at g0 0) 0) (cat "gate " tgt " accepts the clean 32-word sum") (at g0 2))
+      (chk-opt-detail (and (fx= (at g1 0) 2) (not (sh/file-p (cat wd "/gate.o"))))
+        (cat "gate " tgt " exits 2 on a boxed value and publishes nothing") (cat "rc=" (str (at g1 0)))))))
+;; Compile notes case `c` with `--fail-on-opt-fallback` into a fresh `gate.o`.
+(def- gate-case ((alien str) (wd str) (tgt str) (c (vec str))) -> (vec any) (!fs !exec)
+  (let* ((src (cat wd "/gate.aln")) (obj (cat wd "/gate.o")) (_w (write-file src (at c 1))) (_r (sh/exec-cmd (list "rm" "-f" obj) "")))
+    (fs-build alien tgt "-O2" src obj (list "--fail-on-opt-fallback" "--opt-notes-pass" "fs_unbox"))))
+
+;; First safe executable named in `names` on PATH, or "".
+(def- tool ((names (list str))) -> str (!fs-ro !exec)
+  (if (null names) "" (let ((p (sh/which (car names)))) (if (stringp p) p (tool (cdr names))))))
+
+;; Run all three groups in an isolated temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien "./build/alien") (qa (or (sh/find-qemu-aarch64) (safe-home-exe (list "bin/qemu-aarch64"))))
+         (tl (vec (tool (list "gcc" "cc" "clang")) (tool (list "clang")) (tool (list "ld.lld")) (if (stringp qa) qa "")))
+         (x64-p (not (equal (at tl 0) ""))) (a64-p (and (not (equal (at tl 1) "")) (not (equal (at tl 2) "")) (not (equal (at tl 3) ""))))
+         (opts (list "-O1" "-O2" "-Os"))
+         (fails (sh/with-temp-dir "alien-fs-unbox-" (lambda ((wd str))
+                  (let* ((f1 (test-sizes alien wd (size-cases) 0))
+                         (f2 (if x64-p (test-exec alien wd tl "x86-64-linux" opts f1) f1))
+                         (f3 (if a64-p (test-exec alien wd tl "aarch64-linux" opts f2) f2)))
+                    (->> f3 (test-notes alien wd "x86-64-linux") (test-notes alien wd "aarch64-linux")))))))
+    (if x64-p t (print "[SKIP] freestanding_unbox_test x86-64 execution: C compiler not found"))
+    (if a64-p t (print "[SKIP] freestanding_unbox_test AArch64 execution: clang, ld.lld or qemu-aarch64 not found"))
+    (print (cat "=== freestanding_unbox_test: FAIL=" (str fails) " ==="))
+    (if (fx= fails 0) 0 1)))
