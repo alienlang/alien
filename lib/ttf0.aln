@@ -91,7 +91,7 @@
   ;; Out-of-line signed integer division helper.
   (def- fxd ((a i64) (b i64)) -> i64 (if (and (fx= b -2) (fx= a 0)) (fxd 0 1) (fx/ a b)))
   ;; Out-of-line i64-vec read helper keeping validate-tables & Q12 decoder compact.
-  (def- v-at ((v i64-vec) (i i64)) -> i64 (if (fx< (len v) 0) (v-at v i) (at v i)))
+  (def- v-at ((v i64-vec) (i i64)) -> i64 (if (fx< (len v) 0) (v-at v i) (i64-vec-ref v i)))
   ;; Out-of-line mutable !i64-vec write helper keeping Q12 decoder compact.
   (def- v-set! ((v !i64-vec) (i i64) (x i64)) -> !i64-vec (if (fx< (i64-vec-len v) 0) (v-set! v i x) (i64-vec-set v i x)))
   ;; Signed 16-bit big-endian integer at s[off..off+2).

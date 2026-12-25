@@ -17,7 +17,6 @@
   (def- (tl a) ((xs (list a))) -> (list a) (if (eq xs "") (tl xs) (cdr xs)))
   (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
   (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
-  (def- (rv a) ((xs (list a))) -> (list a) (if (eq xs "") (rv xs) (reverse xs)))
   ;; Maximum validated box-shadow layers per element.
   (def- V15-MAX-SHADOWS () -> i64 4)
   ;; Internal exact division-by-255 avoiding exported entry guards on intra-module calls.
@@ -87,8 +86,7 @@
       (cond
         ((or (fx< (if (fx= mode 2) 16 24) e907) (and (fx= mode 2) (fx> (fxshr cw 6) 24))) nil)
         ((fx>= i end)
-         (reverse
-           (cond
+         (lim/lim-rv (cond
              ((fx= mode 2) (cons (css/css-trim (sub s st0 end)) acc))
              ((fx> end st0) (cons (sub s st0 end) acc))
              (t acc))))
@@ -143,7 +141,7 @@ i))
         (fx+ (_cu/clampi (lim/lim-fxd (fx+ (fxshl ll 15) (fx* q 768000)) (fxshl ll 16)) -76800000 76800000) 76800001))))
   ;; Collect stops as `rgba | (biased-pos << 32)` (`0` = omitted): 0..2 positions per stop, color hints as the interpolated midpoint color; `nil` on error.
   (def- stops-go ((xs (list str)) (ll i64) (k i64) (hint i64) (acc (list i64))) -> (list i64)
-    (if (null xs) (rv acc)
+    (if (null xs) (lim/lim-rv acc)
       (let* ((ts (let ((e490 (hd xs))) (split-q e490 0 (len e490) 1))) (c (if (null ts) -1 (col-cc (hd ts)))) (ps (if (fx< c 0) ts (tl ts)))
              (p1 (if (not (null ps)) (stop-pm (hd ps) ll k) 0)) (p2 (if (or (null ps) (null (tl ps))) 0 (stop-pm (hd (tl ps)) ll k))))
         (cond ((or (fx< p2 0) (null ts) (fx< p1 0) (and (fx< c 0) (or (null acc) (fx> p2 0)))) nil)
@@ -261,7 +259,7 @@ i))
   (def- grad-pre-go ((ts (list str)) (gk i64) (seen-in? bool) (rem (list str))) -> bool
     (cond
       ((null ts)
-       (let ((r (rv rem)))
+       (let ((r (lim/lim-rv rem)))
          (cond ((null r) seen-in?)
                ((or (fx= gk 4) (fx= gk 1))
                 (cond ((lim/lim-se? (hd r) "to") (fx< 0 (to-dir-mask (tl r) 0 0)))
@@ -290,7 +288,7 @@ i))
               (t
                (let ((h (c4/c4-tab-k "|in hsl=1|in hsl shorter hue=1|in hsl increasing hue=5|in hsl decreasing hue=7|in hsl longer hue=3|" (hd xs) 0)))
                  (if (or (not (fx= (len xs) 3)) (fx= h 0)) -1
-                   (let ((b (col-cc (at xs 2))) (a (col-cc (at xs 1)))) (if (or (fx< a 0) (fx< b 0)) -1 (stop-lerp a b 1 2 (fxshl h 4)))))))))))))
+                   (let* ((ys (tl xs)) (b (col-cc (hd (tl ys)))) (a (col-cc (hd ys)))) (if (or (fx< a 0) (fx< b 0)) -1 (stop-lerp a b 1 2 (fxshl h 4)))))))))))))
   ;; Fold mix items `(rgba . pct)` pairwise into `c` of accumulated weight `w`, weighting items without a percentage (`-1`) by `d` (CSS Color 5 n-ary mix order).
   (def- mix-fold ((xs (list (pair i64 i64))) (d i64) (c i64) (w i64)) -> i64
     (if (null xs) c
@@ -300,7 +298,7 @@ i))
   ;; a percentage split what `sp` leaves of 100%, totals above 100% normalize, totals below fade; `-1` on an invalid or non-solid item.
   (def- mix-go ((xs (list str)) (sp i64) (nm i64) (acc (list (pair i64 i64)))) -> i64
     (if (null xs)
-      (let ((c (mix-fold (rv acc) (if (fx= nm 0) 0 (lim/lim-fxd (_cu/imax 0 (fx- 100000 sp)) nm)) 0 0)))
+      (let ((c (mix-fold (lim/lim-rv acc) (if (fx= nm 0) 0 (lim/lim-fxd (_cu/imax 0 (fx- 100000 sp)) nm)) 0 0)))
         (if (and (fx<= nm 0) (fx< sp 100000)) (stop-lerp 0 c sp 100000 0) c))
       (let* ((ts (let ((e0 (hd xs))) (split-q e0 0 (len e0) 1))) (k (len ts)) (p0 (if (not (fx= k 2)) -1 (mix-pct (hd ts)))) (p (if (and (fx= k 2) (fx< p0 0)) (mix-pct (hd (tl ts))) p0)))
         (if (or (fx= k 0) (fx> k 2) (and (fx= k 2) (fx< p 0))) -1
@@ -309,7 +307,7 @@ i))
   ;; Parse `<percentage [0,100]>` token into milli-percent, or `-1`.
   (def- mix-pct ((tk str)) -> i64
     (let* ((n (fx- (len tk) 1)) (pr (if (fx= (lim/lim-b-at tk n) 37) (c4/c4-parse-milli (sub tk 0 n)) (cons nil 0))))
-      (if (and (ka pr) (fx>= (kd pr) 0) (fx<= (kd pr) 100000)) (kd pr) -1)))
+      (if (and (ka pr) (fx>= (kd pr) 0) (fx<= (kd pr) 100000)) (cdr pr) -1)))
   ;; Color of a `<color>` or solid CSS image token, or `< 0`.
   (def- solid-col ((tk str)) -> i64
     (let ((c (col-cc tk)))
@@ -359,7 +357,7 @@ i))
       (let* ((n (len tk)) (xs (if (fx= (lim/lim-b-at tk (fx- n 1)) 41) (split-q tk (fx+ (bytes-find-byte tk 0 40) 1) (fx- n 1) 2) nil)))
         (cond ((null xs) nil)
               ((fx= gk 7) (img-set-go xs))
-              (t (let ((c (if (fx= gk 5) (col-cc (hd (rv xs))) (mix-go xs 0 0 nil))))
+              (t (let ((c (if (fx= gk 5) (col-cc (hd (lim/lim-rv xs))) (mix-go xs 0 0 nil))))
                    (if (fx= c -1) nil (solid-grad-s c))))))))
   ;; Evaluate `tk` as any CSS image function, or `nil`.
   (def- img-any ((tk str)) -> (? str)
@@ -594,7 +592,7 @@ i))
   ;; Inset flag of `CssShadow` `s`.
   (def- cssshadow-inset ((s CssShadow)) -> bool (fx> (fxand (ka s) 2147483648) 0))
   ;; Packed RGBA color word (or `-2` for `currentcolor`) of `CssShadow` `s`.
-  (def- cssshadow-rgba ((s CssShadow)) -> i64 (kd s))
+  (def- cssshadow-rgba ((s CssShadow)) -> i64 (cdr s))
   ;; Unpack 12-bit `+1024`-biased length field at shift `sh` from `lpk` and clamp into `[lo, hi]`.
   (def- sh-u ((lpk i64) (sh i64) (lo i64) (hi i64)) -> i64 (_cu/clampi (fx- (fxand (fxshr lpk sh) 4095) 1024) lo hi))
   ;; Parse one validated CSS `box-shadow` layer (`2..4` lengths packed 12-bit biased +1024 in `lpk`, optional `inset`, optional color defaulting to `currentcolor` = `-2`).
@@ -622,7 +620,7 @@ i))
   ;; Parse comma-separated CSS `box-shadow` list parts with bounded per-layer token cap (`<= 6` valid tokens).
   (def- parse-shadows-list-go ((parts (list str)) (fs i64) (rfs i64) (vw i64) (vh i64) (acc (list CssShadow))) -> (list CssShadow)
     (if (null parts)
-      (rv acc)
+      (lim/lim-rv acc)
       (let* ((toks (css/css-value-tokens-cap (hd parts) 8))
              (sh (if (fx> (len toks) 6) nil (parse-one-shadow-go toks 0 0 -1 nil fs rfs vw vh))))
         (if (null sh) nil (parse-shadows-list-go (tl parts) fs rfs vw vh (cons sh acc))))))
@@ -937,7 +935,7 @@ i))
       (if (fx< c01 0) buf
         (let ((h01 (if (and (fx< hx0 hx1) (fx< hy0 hy1)) (clip-box hx0 hy0 (fx- hx1 hx0) (fx- hy1 hy0) c01) -1))
               (rad (if (fx= mode 2) (_cu/imin (_cu/imax 0 rad0) (fxshr (_cu/imin w h) 1)) 0)))
-          (paint-sh-list-go! buf bw x y w h rad (rv shs) mode (_cu/clampi eff-op 0 255) c01 h01)))))
+          (paint-sh-list-go! buf bw x y w h rad (lim/lim-rv shs) mode (_cu/clampi eff-op 0 255) c01 h01)))))
   ;; Hollow-core multi-shadow painter skipping interior `[hx0..hx1)x[hy0..hy1)` overwritten by an opaque casting card.
   (def- v15-paint-shadows-hollow! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
                                   (shs (list CssShadow)) (eff-op i64)

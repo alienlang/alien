@@ -39,7 +39,7 @@
   ;; Closes a p element when one is in button scope (O(1) no-op when no p is open).
   (def- close-p-if ((m !i64-vec)) -> !i64-vec
     (cond
-      ((fx< (at m (fx+ 1088 (tg/tag p))) 0) m)
+      ((fx< (i64-vec-ref m (fx+ 1088 (tg/tag p))) 0) m)
       ((d/in-scope? m (tg/tag p) 2) (d/close-p m))
       (t m)))
 
@@ -106,7 +106,7 @@
   ;; Closes an open li (or dd/dt when dd? holds) per the list-item start tag steps, walking down from stack index i.
   (def- li-close ((m !i64-vec) (i i64) (dd? bool)) -> !i64-vec
     (if (fx< i 0) m
-      (let* ((node (at m (fx+ (d/reg m stack) i))) (nt (d/nd-tag m node)) (html (d/html-elem? m node)))
+      (let* ((node (i64-vec-ref m (fx+ (d/reg m stack) i))) (nt (d/nd-tag m node)) (html (d/html-elem? m node)))
         (cond
           ((and html (if dd? (or (fx= nt (tg/tag dd)) (fx= nt (tg/tag dt))) (fx= nt (tg/tag li))))
            (d/pop-until-tag (d/gen-implied m nt) nt))
@@ -216,7 +216,7 @@
       ((frameset) (start-frameset m ps))
       ((address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header
         hgroup main menu nav ol p search section summary ul)
-       (ins (if (fx< (at m (fx+ 1088 (tg/tag p))) 0) m (close-p-if m)) ps t0))
+       (ins (if (fx< (i64-vec-ref m (fx+ 1088 (tg/tag p))) 0) m (close-p-if m)) ps t0))
       ((h1 h2 h3 h4 h5 h6) (start-heading m ps t0))
       ((pre listing) (d/set-reg (d/set-reg (ins (close-p-if m) ps t0) skiplf 1) fsok 0))
       ((form) (start-form m ps))

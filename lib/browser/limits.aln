@@ -3,7 +3,7 @@
 ;;; to the formally verified kernels in lib/browser/verify_sec.aln.
 
 (module browser.limits
-  (export CAP-NET-SAME-ORIGIN CAP-NET-ALLOWLIST CAP-IMG-ALLOWLIST CAP-STORAGE CAP-EMBED CAP-CLIPBOARD-W CAP-CLIPBOARD-R CAP-FILE-OPEN CAP-EXTERNAL-NAV CAP-ALL-VALID CAP-PRIV-MASK CAP-GRANT-REVOKE-MASK BrowserLimits make-browserlimits browserlimits-max-doc-bytes browserlimits-max-response-bytes browserlimits-max-decompress-ratio browserlimits-max-redirects browserlimits-max-depth browserlimits-max-nodes browserlimits-max-styles browserlimits-max-style-depth browserlimits-max-strings browserlimits-max-string-bytes browserlimits-max-viewport-pixels browserlimits-max-image-bytes browserlimits-max-image-pixels browserlimits-max-total-decoded-image-bytes browserlimits-max-data-image-bytes browserlimits-max-font-bytes browserlimits-max-subresources browserlimits-max-glyph-cache-entries browserlimits-max-glyph-cache-bytes browserlimits-max-display-cmds browserlimits-max-inflight-frames-per-tab browserlimits-max-vm-fuel browserlimits-max-vm-work browserlimits-max-tab-cumulative-fuel browserlimits-max-vm-heap-objs browserlimits-max-vm-heap-bytes browserlimits-max-dom-mutations browserlimits-max-pending-timers browserlimits-max-microtasks-per-turn browserlimits-max-selector-work browserlimits-max-embeds browserlimits-max-embed-depth browserlimits-max-reassembly-bytes browser-default-limits browser-clamp-limits SecFinding make-secfinding secfinding-severity secfinding-code secfinding-detail SEV-INFO SEV-WARN SEV-ERROR SEV-CRITICAL budget-allow-add? budget-pixel-ok? lim-i64->str tbl-has? tbl-u8 tbl-str lim-b-at lim-sub lim-fxd lim-fxmod lim-se? lim-rev-cat lim-app lim-split-rev lim-list->vec lim-rev->vec lim-mkeys lim-mkeys-s lim-iv-r lim-iv-s! lim-i32-r lim-i32-s! lim-hd lim-tl lim-ka lim-kd lim-rv)
+  (export CAP-NET-SAME-ORIGIN CAP-NET-ALLOWLIST CAP-IMG-ALLOWLIST CAP-STORAGE CAP-EMBED CAP-CLIPBOARD-W CAP-CLIPBOARD-R CAP-FILE-OPEN CAP-EXTERNAL-NAV CAP-ALL-VALID CAP-PRIV-MASK CAP-GRANT-REVOKE-MASK BrowserLimits make-browserlimits browserlimits-max-doc-bytes browserlimits-max-response-bytes browserlimits-max-decompress-ratio browserlimits-max-redirects browserlimits-max-depth browserlimits-max-nodes browserlimits-max-styles browserlimits-max-style-depth browserlimits-max-strings browserlimits-max-string-bytes browserlimits-max-viewport-pixels browserlimits-max-image-bytes browserlimits-max-image-pixels browserlimits-max-total-decoded-image-bytes browserlimits-max-data-image-bytes browserlimits-max-font-bytes browserlimits-max-subresources browserlimits-max-glyph-cache-entries browserlimits-max-glyph-cache-bytes browserlimits-max-display-cmds browserlimits-max-inflight-frames-per-tab browserlimits-max-vm-fuel browserlimits-max-vm-work browserlimits-max-tab-cumulative-fuel browserlimits-max-vm-heap-objs browserlimits-max-vm-heap-bytes browserlimits-max-dom-mutations browserlimits-max-pending-timers browserlimits-max-microtasks-per-turn browserlimits-max-selector-work browserlimits-max-embeds browserlimits-max-embed-depth browserlimits-max-reassembly-bytes browser-default-limits browser-clamp-limits SecFinding make-secfinding secfinding-severity secfinding-code secfinding-detail SEV-INFO SEV-WARN SEV-ERROR SEV-CRITICAL budget-allow-add? budget-pixel-ok? lim-i64->str tbl-has? tbl-u8 tbl-str lim-b-at lim-sub lim-fxd lim-fxmod lim-se? lim-f2i lim-nth-s lim-rev-cat lim-app lim-split-rev lim-list->vec lim-rev->vec lim-mkeys lim-mkeys-s lim-iv-r lim-iv-s! lim-i32-r lim-i32-s! lim-hd lim-tl lim-ka lim-kd lim-rv)
 
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
@@ -159,14 +159,22 @@
           ((fx= n 8) (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)))
           ((fx<= n 16) (and (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)) (u64= (bytes-u64-at a (fx- n 8)) (bytes-u64-at b (fx- n 8)))))
           (t (string-eq-at a 0 b))))))
+  ;; Truncation toward zero read off the IEEE 754 fields of `x` (no polymorphic `f64->int` pull-in); raises for NaN and `|x| >= 2^60`.
+  (def lim-f2i ((x f64)) -> i64
+    (let* ((b (f64->bits x)) (e0 (u64-and (u64-shr b 52) 2047)) (m0 (u64-and b 4503599627370495))
+           (e (if (fixnump e0) e0 0)) (m (fxor 4503599627370496 (if (fixnump m0) m0 0)))
+           (v (cond ((fx< e 1023) 0) ((fx< e 1075) (fxshr m (fx- 1075 e))) ((fx< e 1083) (fxshl m (fx- e 1075))) (t (error "f64->int: out of range")))))
+      (if (f64< x 0.0) (fx- 0 v) v)))
   ;; Shared intentional no-inline list/pair helpers for Wasm32 `-O1` code size (`eq x ""` is always false on non-string values).
   (def (lim-hd a) ((xs (list a))) -> a (if (eq xs "") (lim-hd xs) (car xs)))
   (def (lim-tl a) ((xs (list a))) -> (list a) (if (eq xs "") (lim-tl xs) (cdr xs)))
   (def (lim-ka a b) ((p (pair a b))) -> a (if (eq p "") (lim-ka p) (car p)))
   (def (lim-kd a b) ((p (pair a b))) -> b (if (eq p "") (lim-kd p) (cdr p)))
-  (def (lim-rv a) ((xs (list a))) -> (list a) (if (eq xs "") (lim-rv xs) (reverse xs)))
+  (def (lim-rv a) ((xs (list a))) -> (list a) (lim-rev-cat xs nil))
+  ;; Element `k` (clamped to the first) of `xs`, or `d` past the end.
+  (def lim-nth-s ((xs (list str)) (k i64) (d str)) -> str (cond ((null xs) d) ((fx<= k 0) (car xs)) (t (lim-nth-s (cdr xs) (fx- k 1) d))))
   ;; Shared list, vector, and deterministic map-key utilities avoiding heavy generic runtime pull-ins.
-  (def (lim-rev-cat a) ((rev (list a)) (ys (list a))) -> (list a) (if (null rev) ys (lim-rev-cat (lim-tl rev) (cons (lim-hd rev) ys))))
+  (def (lim-rev-cat a) ((rev (list a)) (ys (list a))) -> (list a) (if (null rev) ys (lim-rev-cat (cdr rev) (cons (car rev) ys))))
   (def (lim-split-rev a) ((bs (list a)) (k i64) (acc (list a))) -> (pair (list a) (list a))
     (if (or (fx<= k 0) (null bs)) (cons acc bs) (lim-split-rev (lim-tl bs) (fx- k 1) (cons (lim-hd bs) acc))))
   (def (lim-app a) ((xs (list a)) (ys (list a))) -> (list a) (if (null xs) ys (lim-rev-cat (lim-rv xs) ys)))

@@ -153,16 +153,15 @@
           ((f64< x 0.7071067811865475) (f64-ln (f64* x 2.0) (fx- k 1)))
           (t (let ((t0 (f64/ (f64- x 1.0) (f64+ x 1.0))))
                (f64+ (f64* (f64 k) 0.6931471805599453) (f64* (f64* 2.0 t0) (f64-ser (f64* t0 t0) 1.0 1 6 0 1.0)))))))
-  ;; Out-of-line `i64->f64` and `f64->int` (guarantees static `i64` lowering without polymorphic `rt_b_f64` pull-in).
+  ;; Out-of-line `i64->f64` (guarantees static `i64` lowering without polymorphic `rt_b_f64` pull-in).
   (def- i2f ((x i64)) -> f64 (f64 x))
-  (def- f2i ((x f64)) -> i64 (f64->int x))
   ;; Scale and round positive `f64` by `sc` to nearest `i64`.
-  (def- f2r ((x f64) (sc f64)) -> i64 (f2i (f64+ (f64* x sc) 0.5)))
+  (def- f2r ((x f64) (sc f64)) -> i64 (lim/lim-f2i (f64+ (f64* x sc) 0.5)))
   ;; Positive real power `x^g` (`0.0` when `x <= 0`).
   (def- f64-pow ((x f64) (g f64)) -> f64
     (if (not (f64> x 0.0)) 0.0
       (let* ((y (f64* g (f64-ln x 0)))
-             (k (f2i (f64+ (f64* y 1.4426950408889634) (if (f64< y 0.0) -0.5 0.5))))
+             (k (lim/lim-f2i (f64+ (f64* y 1.4426950408889634) (if (f64< y 0.0) -0.5 0.5))))
              (r (f64- y (f64* (f64 k) 0.6931471805599453))))
         (prog-ldexp (f64-ser r 1.0 1 8 1 1.0) k 2.0))))
   ;; Apply CSS Color 4 transfer curve (`3=display-p3`, `4=a98-rgb`, `5=prophoto-rgb`, `6=rec2020`) to signed micro channel.
@@ -609,7 +608,7 @@
             (t (let* ((m0 (prog-parse max-s)) (m (if (f64> m0 0.0) m0 1.0)))
                  (if (not (f64< v m)) 100
                    (let ((hi? (not (f64< v 1.0e305))))
-                     (_cu/clampi (f2i (f64/ (f64* (if hi? (f64* v 0.0009765625) v) 100.0) (if hi? (f64* m 0.0009765625) m))) 0 100))))))))
+                     (_cu/clampi (lim/lim-f2i (f64/ (f64* (if hi? (f64* v 0.0009765625) v) 100.0) (if hi? (f64* m 0.0009765625) m))) 0 100))))))))
   ;; Parse trimmed CSS number into `(ok? . milli)` (`1.5` -> `(t . 1500)`).
   (def c4-parse-milli ((s str)) -> (pair bool i64)
     (let* ((t0 (w17/v17-trim s)) (n (len t0)))
@@ -749,9 +748,6 @@
     (let ((lr (srgb8-lin (fxand (fxshr rgba 24) 255))) (lg (srgb8-lin (fxand (fxshr rgba 16) 255))) (lb (srgb8-lin (fxand (fxshr rgba 8) 255))))
       (if (fx> (fx+ (fx* 2126 lr) (fx+ (fx* 7152 lg) (fx* 722 lb))) 1791287847) 255 4294967295)))
   ;; --- Shared CSS Color 4/5 (`#hex`, `rgb()`, `hsl()`, `color-mix()`, RCS, `light-dark()`, `contrast-color()`) & Tokenizers ---
-  ;; Safe O(k) string-list element lookup defaulting to `d`.
-  (def- nth-s ((xs (list str)) (k i64) (d str)) -> str
-    (cond ((null xs) d) ((fx<= k 0) (lim/lim-hd xs)) (t (nth-s (lim/lim-tl xs) (fx- k 1) d))))
   ;; Hex value of `s[i..e)`, or `-1` if any byte is not ASCII hex (shared with `css_core`).
   (def c4-hex-val ((s str) (i i64) (e i64) (acc i64)) -> i64
     (if (fx>= i e) acc
@@ -848,7 +844,7 @@
   (def- sup-toks ((s str) (a i64) (b i64) (mx i64)) -> (list str) (c4-value-tokens s a b a 0 mx nil nil))
   ;; Parse one `color-mix()` argument `<color> [pct%]` or `[pct%] <color>` into `((pct+1)<<32)|rgba` (`d <= 16`).
   (def- mix-arg ((raw str) (d i64)) -> i64 (let* ((ts (sup-toks raw 0 (len raw) 4)) (k (len ts))) (if (or (fx< k 1) (fx> k 2)) -1
-        (let* ((a (lim/lim-hd ts)) (b (nth-s ts 1 "")) (pa (if (fx= k 2) (pct-u5 a) -1)) (pb (if (and (fx= k 2) (fx< pa 0)) (pct-u5 b) -1))
+        (let* ((a (lim/lim-hd ts)) (b (lim/lim-nth-s ts 1 "")) (pa (if (fx= k 2) (pct-u5 a) -1)) (pb (if (and (fx= k 2) (fx< pa 0)) (pct-u5 b) -1))
                (p (if (fx>= pa 0) pa pb)) (r (if (and (fx= k 2) (fx< p 0)) -1 (color-rgba-go (if (fx>= pa 0) b a) t (fx+ d 1)))))
           (if (fx< r 0) -1 (fxor (fxshl (fx+ p 1) 32) r))))))
   ;; Premultiplied sRGB RGB-channel loop (`sh = 24, 16, 8`).
@@ -883,10 +879,10 @@
                       (fn (if (fx> lp 0) (sub s 0 lp) "")) (ck (if (and (fx>= lp 3) (fx<= lp 14)) (c4-tab-k "|rgb=1|rgba=1|hsl=2|hsla=2|color-mix=3|light-dark=4|color=5|contrast-color=6|" fn 0) 0)))
                  (cond ((and (fx> lp 0) (kw-at? s (w17/v17-skip-ws s (fx+ lp 1) n) "from"))
                         (let ((ts (sup-toks s (fx+ lp 1) (fx- n 1) 8)))
-                          (if (or (not (lim/lim-se? (nth-s ts 0 "") "from")) (null (lim/lim-tl ts))) -1
-                            (let* ((orig (color-rgba-go (nth-s ts 1 "") nil (fx+ d 1))) (rest (lim/lim-tl (lim/lim-tl ts))) (ch (if (fx= ck 5) (if (null rest) nil (lim/lim-tl rest)) rest)))
+                          (if (or (not (lim/lim-se? (lim/lim-nth-s ts 0 "") "from")) (null (lim/lim-tl ts))) -1
+                            (let* ((orig (color-rgba-go (lim/lim-nth-s ts 1 "") nil (fx+ d 1))) (rest (lim/lim-tl (lim/lim-tl ts))) (ch (if (fx= ck 5) (if (null rest) nil (lim/lim-tl rest)) rest)))
                               (if (or (fx< orig 0) (not (fx= (len ch) 3))) -1
-                                (let ((c1 (lim/lim-hd ch)) (c2 (nth-s ch 1 "")) (c3 (nth-s ch 2 "")))
+                                (let ((c1 (lim/lim-hd ch)) (c2 (lim/lim-nth-s ch 1 "")) (c3 (lim/lim-nth-s ch 2 "")))
                                   (cond ((or (fx= ck 1) (fx= ck 2))
                                          (let ((a0 (fxand orig 255)))
                                            (if (fx= ck 1) (rcs-rgb-go ch orig 24 a0)
@@ -899,7 +895,7 @@
                    ((and mix? (fx= ck 3))
                     (let ((ps (c4-split-top-cm s 10 (fx- n 1) 4 nil)))
                       (if (or (not (fx= (len ps) 3)) (not (lim/lim-se? (lim/lim-hd ps) "in srgb"))) -1
-                        (let* ((m1 (mix-arg (nth-s ps 1 "") d)) (m2 (mix-arg (nth-s ps 2 "") d))
+                        (let* ((m1 (mix-arg (lim/lim-nth-s ps 1 "") d)) (m2 (mix-arg (lim/lim-nth-s ps 2 "") d))
                                (r1 (fxand m1 4294967295)) (r2 (fxand m2 4294967295)) (q1 (fx- (fxshr m1 32) 1)) (q2 (fx- (fxshr m2 32) 1))
                                (p1 (cond ((fx>= q1 0) q1) ((fx< q2 0) 50000) (t (fx- 100000 q2)))) (p2 (if (fx>= q2 0) q2 (fx- 100000 p1))) (sm (fx+ p1 p2)))
                           (if (or (fx< m1 0) (fx< m2 0) (fx<= sm 0)) -1
@@ -1055,7 +1051,7 @@
           (t (f64+ (i2f (lim/lim-hd xs)) (f64* 1.0e9 (bn-lead (lim/lim-tl xs) 0))))))
   ;; Exact quotient `floor(r / m)` (`< 10^9`) from a top-3-limb estimate (error `<= 1`) corrected by exact comparison.
   (def- bn-qest ((r (list i64)) (m (list i64))) -> i64
-    (let* ((k (fx- (len m) 3)) (q (f2i (f64/ (bn-lead r k) (bn-lead m k))))) (bn-qdig r m (fx- q 1) (fx+ q 1))))
+    (let* ((k (fx- (len m) 3)) (q (lim/lim-f2i (f64/ (bn-lead r k) (bn-lead m k))))) (bn-qdig r m (fx- q 1) (fx+ q 1))))
   ;; Exact base-10^9 bignum remainder `r mod m` by limb-shifted subtraction from shift `k = len(r) - len(m)` down.
   (def- bn-mod-go ((r (list i64)) (m (list i64)) (k i64)) -> (list i64)
     (if (or (null r) (fx< k 0)) r

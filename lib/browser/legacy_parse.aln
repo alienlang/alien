@@ -316,7 +316,7 @@
                  (and (not (fx= (fxand anc 8) 0)) (not (fx= (fxand fl 256) 0)))))))
   ;; Fast 0/1/2-element reverse avoiding rt_b_reverse on common 2-child card containers.
   (def- fp-rev-nodes ((xs (list LegacyNode))) -> (list LegacyNode)
-    (cond ((or (null xs) (null (cdr xs))) xs) ((null (cdr (cdr xs))) (list (car (cdr xs)) (car xs))) (t (reverse xs))))
+    (cond ((or (null xs) (null (cdr xs))) xs) ((null (cdr (cdr xs))) (list (car (cdr xs)) (car xs))) (t (lim/lim-rv xs))))
   ;; Explicit heap frame for O(1)-stack fast-path HTML5 parsing on Wasm32 --wasm-no-tail-call.
   (struct FpFrame (tag str) (attrs (map str str)) (nid i64) (parent-tag str) (parent-anc i64) (parent-nodes (list LegacyNode)))
   ;; Invariant fast-path parser context `(tuple max-d max-n empty-m no-amp?)` (zero extra top-level struct defs).
@@ -403,7 +403,7 @@
       (cond
         ((or (fx> depth max-d) (fx> cnt max-n)) (fp-fail))
         ((fx>= i n)
-         (if (and (null frames) (fx= (len parent-tag) 0)) (make-fpres t i (reverse nodes) cnt styles title ext) (fp-fail)))
+         (if (and (null frames) (fx= (len parent-tag) 0)) (make-fpres t i (lim/lim-rv nodes) cnt styles title ext) (fp-fail)))
         ((not (fx= (byte s i) 60))
          (let ((te (fp-text-end s i n no-amp?)))
            (if (or (fx< te 0) (not (fx= (fxand anc 48) 0)))
@@ -415,7 +415,7 @@
          (let* ((cs (fx+ i 2)) (te (fp-tag-end s cs n)) (plen (len parent-tag)))
            (if (and (fx< te n) (fx= (byte s te) 62) (fx= (fx- te cs) plen) (fp-eq-at? s cs parent-tag plen))
              (if (null frames)
-               (make-fpres t (fx+ te 1) (reverse nodes) cnt styles title ext)
+               (make-fpres t (fx+ te 1) (lim/lim-rv nodes) cnt styles title ext)
                (let* ((fr (car frames))
                       (built (make-legacynode (fpframe-tag fr) (fpframe-attrs fr) "" (fp-rev-nodes nodes) (fpframe-nid fr))))
                  (fp-parse-iter cx s (fx+ te 1) n (fpframe-parent-tag fr) (fpframe-parent-anc fr) (fx- depth 1)
@@ -543,11 +543,8 @@
                (fast (try-fast-parse-html raw max-d max-n)))
           (if (not (null fast))
             (res/Ok fast)
-            (let* ((lims (lim/browser-clamp-limits limits))
-                   (hlim (h5/html-limits-i64 (lim/browserlimits-max-doc-bytes lims)
-                           (lim/browserlimits-max-depth lims) (lim/browserlimits-max-nodes lims)
-                           256 (lim/browserlimits-max-doc-bytes lims))))
-              (match (h5/html-parse-opts-std raw hlim)
+            (let ((lims (lim/browser-clamp-limits limits)))
+              (match (h5/html-parse-std-i64 raw (lim/browserlimits-max-doc-bytes lims) (lim/browserlimits-max-depth lims) (lim/browserlimits-max-nodes lims) 256)
                 ((res/Err e) (res/Err (cat "ERR_HTML5: " e)))
                 ((res/Ok hdoc) (walk-doc hdoc lims nil)))))))))
   ;; Named HTML character references decoded by `legacy-decode-entities` via zero-alloc packed 14-bit lanes (or -1).
@@ -621,11 +618,10 @@
       (make-legacydoc "" root nil nil nil nil nil)))
   ;; Parse with html5 under forgiving caps derived from lims (2x max_depth up to 256, 4x max_nodes up to 65,536).
   (def- forgiving-h5 ((raw str) (lims lim/BrowserLimits) (tries i64)) -> (? h5/HtmlDoc)
-    (let ((hlim (h5/html-limits-i64 (fx+ (len raw) 16) (_cu/imin 256 (fx* (lim/browserlimits-max-depth lims) 2))
-                                (_cu/imin 65536 (fx* (lim/browserlimits-max-nodes lims) 4)) 256 (fx+ (len raw) 16))))
-      (match (h5/html-parse-opts-std raw hlim)
+    (match (h5/html-parse-std-i64 raw (fx+ (len raw) 16) (_cu/imin 256 (fx* (lim/browserlimits-max-depth lims) 2))
+                                  (_cu/imin 65536 (fx* (lim/browserlimits-max-nodes lims) 4)) 256)
         ((res/Ok d) d)
-        ((res/Err _) (if (or (fx<= tries 0) (fx< (len raw) 64)) nil (forgiving-h5 (sub raw 0 (lim/lim-fxd (len raw) 2)) lims (fx- tries 1)))))))
+        ((res/Err _) (if (or (fx<= tries 0) (fx< (len raw) 64)) nil (forgiving-h5 (sub raw 0 (lim/lim-fxd (len raw) 2)) lims (fx- tries 1))))))
   ;; Forgiving real-world HTML parse that NEVER fails: caps input/depth/nodes and degrades rejected input to plain text.
   (def legacy-parse-html-forgiving ((raw0 str) (limits lim/BrowserLimits)) -> LegacyDoc
     (let* ((lims (lim/browser-clamp-limits limits)) (mx (lim/browserlimits-max-doc-bytes lims))

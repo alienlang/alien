@@ -3,11 +3,20 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero PNG/Deflate/AML/Paint imports, Wasm32-clean.
 
 (module browser.bitmap_types
-  (export BitmapAsset make-bitmapasset bitmapasset-p bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba buf-make rrect-inset blit-bitmap-xy!)
+  (export BitmapAsset PxClip px-clip pxclip-x0 pxclip-y0 pxclip-x1 pxclip-y1 clip->px make-bitmapasset bitmapasset-p bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba buf-make rrect-inset blit-bitmap-xy!)
 
   (import raster_scan :as sc)
   (import browser.limits :as lim)
 
+  ;; Clip rectangle [x0, x1) x [y0, y1) of the web painter. The unused bool selects the tagged record layout, so the compact Wasm32
+  ;; profile does not link the raw i64 record routines that `raster_scan`'s public `ClipRect` needs.
+  (struct PxClip (x0 i64) (y0 i64) (x1 i64) (y1 i64) (_b bool))
+  (def px-clip ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> PxClip (make-pxclip x0 y0 x1 y1 nil))
+  ;; Raw edge `e` when it fits the tagged i64 range, else +-2^40, beyond every framebuffer edge (a macro, so the raw value is not boxed first).
+  (defmacro sat (e)
+    `(let ((v ,e)) (if (fixnump v) v (let ((h (u64-shr v 63))) (if (and (fixnump h) (fx= h 0)) 1099511627776 -1099511627776)))))
+  ;; Painter clip of a raster `ClipRect`.
+  (def clip->px ((c sc/ClipRect)) -> PxClip (px-clip (sat (sc/cliprect-x0 c)) (sat (sc/cliprect-y0 c)) (sat (sc/cliprect-x1 c)) (sat (sc/cliprect-y1 c))))
   ;; Verified decoded RGBA bitmap asset (re-exported identically by browser.paint).
   (struct BitmapAsset
     (asset-id i64)
@@ -22,31 +31,6 @@
     (if (or (fx<= w 0) (fx<= h 0) (fx> w 65536) (fx> h 65536) (fx> (fx* w h) 67108864))
       (u8-vec-make 0 0)
       (u8-vec-make (fx* (fx* w h) 4) 0)))
-
-  ;; Fill an affine RGBA buffer with solid (r, g, b, a) in place using fast str-repeat row blit.
-  (def- fill-rows-go! ((buf !u8-vec) (row str) (row-b i64) (off i64) (rem i64)) -> !u8-vec
-    (if (fx<= rem 0)
-      buf
-      (let (((b1 !u8-vec) (u8-vec-copy-str buf off row)))
-        (fill-rows-go! b1 row row-b (fx+ off row-b) (fx- rem 1)))))
-
-  (def- build-px-row ((px str) (n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0)
-      (strbuf-to-str sb)
-      (build-px-row px (fx- n 1) (strbuf-push-str! sb px))))
-
-  ;; Clear affine RGBA buffer `buf` (expected length >= w*h*4) to packed 0xRRGGBBAA color `rgba`.
-  (def- buf-clear-rgba! ((buf !u8-vec) (w i64) (h i64) (rgba i64)) -> !u8-vec
-    (let ((n (u8-vec-len buf)))
-      (if (or (fx<= w 0) (fx<= h 0) (fx> w 65536) (fx> h 65536) (fx> (fx* w h) 67108864) (fx< n (fxshl (fx* w h) 2)))
-        buf
-        (let* ((sb0 (strbuf-new 4))
-               (sb1 (strbuf-push-byte! sb0 (fxand (fxshr rgba 24) 255)))
-               (sb2 (strbuf-push-byte! sb1 (fxand (fxshr rgba 16) 255)))
-               (sb3 (strbuf-push-byte! sb2 (fxand (fxshr rgba 8) 255)))
-               (sb4 (strbuf-push-byte! sb3 (fxand rgba 255)))
-               (row (build-px-row (strbuf-to-str sb4) w (strbuf-new (fxshl w 2)))))
-          (fill-rows-go! buf row (fxshl w 2) 0 h)))))
 
   ;; Integer square root for rounded-corner inset math (overflow-free midpoint).
   (def- isqrt-go ((n i64) (lo i64) (hi i64)) -> i64

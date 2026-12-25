@@ -172,7 +172,7 @@
   (struct QueryDoc (dom (map str JsDomNode)) (hlen i64) (doc (? h5/HtmlDoc)))
   (def- make-query-doc ((dom (map str JsDomNode))) -> QueryDoc
     (let ((html (serialize-dom-html dom)))
-      (make-querydoc dom (len html) (match (h5/html-parse-opts html (h5/html-default-limits)) ((res/Ok d) d) ((res/Err _) nil)))))
+      (make-querydoc dom (len html) (match (h5/html-parse-serialized html) ((res/Ok d) d) ((res/Err _) nil)))))
   ;; Metered CSS selector query returning `(matched-ids cost document)`. The caller may pass the document of an earlier
   ;; query back as `prev`; it is reused while `dom` is the same immutable map. The cost always includes the serialized
   ;; bytes, so fuel does not depend on reuse (and large attributes cannot buy cheap querySelector CPU time).

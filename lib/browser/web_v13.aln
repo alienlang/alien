@@ -19,7 +19,6 @@
   (def- (tl a) ((xs (list a))) -> (list a) (if (eq xs "") (tl xs) (cdr xs)))
   (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
   (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
-  (def- (rv a) ((xs (list a))) -> (list a) (if (eq xs "") (rv xs) (reverse xs)))
   ;; True when `|x| <= lim` (shared bounds guard for Lean-verified `sec-*` wrappers).
   (def- in-r? ((x i64) (lim i64)) -> bool (and (fx>= x (fx- 0 lim)) (fx<= x lim)))
   ;; Pre-guarded wrapper over Lean-verified `sec-zindex-stack-ok` (fails closed without trapping on out-of-range inputs).
@@ -99,7 +98,7 @@
     (if (null xs) nil (cons (v13-pack-sc (hd xs) 0) (pack-ord-tail (tl xs)))))
   ;; Build full CSS 2.1 Appendix E stacking-context sort path from reversed ancestor SC keys `sc`, reversed local DOM path `ord`, and element `z`.
   (def- v13-sc-ord ((sc (list i64)) (ord (list i64)) (z i64)) -> (list i64)
-    (let ((r (rv ord)))
+    (let ((r (lim/lim-rv ord)))
       (lim/lim-rev-cat sc (if (null r) (list (v13-pack-sc 1 z)) (cons (v13-pack-sc (hd r) z) (pack-ord-tail (tl r)))))))
   ;; Strict total lexicographic preorder on CSS stacking-context paint-order paths `a <= b` (empty tail pads at `Z0 = v13-pack-sc(0, 0)` so negative-z children sort before parent content).
   (def- ord<=? ((a (list i64)) (b (list i64))) -> bool
@@ -141,7 +140,7 @@
   (def- msort-i64 ((xs (list i64)) (al (vec AbsLayer)) (n i64)) -> (list i64)
     (if (fx<= n 1) xs
       (let* ((sp (lim/lim-split-rev xs (fxshr n 1) nil)))
-        (merge-i64 nil (msort-i64 (rv (ka sp)) al (fxshr n 1)) al (msort-i64 (kd sp) al (fx- n (fxshr n 1)))))))
+        (merge-i64 nil (msort-i64 (lim/lim-rv (ka sp)) al (fxshr n 1)) al (msort-i64 (kd sp) al (fx- n (fxshr n 1)))))))
   ;; Build ascending index list `(0 1 ... k)`.
   (def- iota-idx ((acc (list i64)) (k i64)) -> (list i64)
     (if (fx< k 0) acc (iota-idx (cons k acc) (fx- k 1))))
@@ -418,7 +417,7 @@ e
   (def- rules-collect-go ((rs (list css/CssRule)) (pnm str) (af i64) (cc i64)
                           (aux (list (pair str str))) (imp (list (pair str str))) (ord (list (pair str str)))) -> (list (pair str str))
     (if (null rs)
-      (lim/lim-rev-cat ord (lim/lim-rev-cat imp (rv aux)))
+      (lim/lim-rev-cat ord (lim/lim-rev-cat imp (lim/lim-rv aux)))
       (let* ((res (collect-one (hd rs) pnm af cc)) (kv (kd res)) (k (ka res)))
         (rules-collect-go (tl rs) pnm af
           (rules-collect-go-arg k cc)
@@ -528,7 +527,7 @@ e
   ;; Parse a `counter-reset` (`k=0`), `counter-increment` (`1`) or `counter-set` (`2`) token stream into `((name . val) ...)` (`nil` on invalid/empty); only `counter-reset` accepts `reversed()`.
   (def- parse-ctr-toks ((acc (list (pair str i64))) (ts (list str)) (cnt i64) (k i64)) -> (list (pair str i64))
     (cond
-      ((null ts) (rv acc))
+      ((null ts) (lim/lim-rv acc))
       ((fx>= cnt 64) nil)
       (t (let* ((t0 (hd ts)) (n0 (len t0)) (rev? (and (fx= k 0) (fx> n0 9) (_cu/ci-match? t0 0 "reversed" 0 8) (fx= (lim/lim-b-at t0 8) 40) (fx= (lim/lim-b-at t0 (fx- n0 1)) 41)))
                 (nm (if rev? (css/css-trim (sub t0 9 (fx- n0 1))) t0)))
@@ -673,7 +672,7 @@ e
       (let* ((nk (ka (hd work))) (nid (fxand (fxshr nk 1) 268435455)) (par (fx- (fxshr nk 29) 1)) (rest (tl work)) (s1 (fx- steps 1)))
         (if (fx= (fxand nk 1) 1)
           (let ((p (ctr-step-pseudo ar t s br nid xhtml? hdoc rv))) (ctr-pre-dfs (cons (pop-ctrs (ka p) nid) (kd p)) s1 xhtml? rv br hdoc rest ar))
-          (let* ((inh0 (kd (hd work))) (kids (lim/lim-rv (h5/html-children hdoc nid))) (el? (eq (h5/html-node-kind hdoc nid) 'element))
+          (let* ((inh0 (kd (hd work))) (kids (h5/html-children-rev hdoc nid)) (el? (eq (h5/html-node-kind hdoc nid) 'element))
                  (ds (if el? (elem-aux-decls (w16/_sc-as hdoc nid "style") hdoc br nid) nil))
                  (vars (css/css-apply-custom-props-b (inh-vars inh0) ds (w17/v17-elem-var-budget (inh-dep inh0) (h5/html-node-count hdoc))))
                  (dc (ds-disp-code ds vars (inh-dc inh0))) (tg (css/css-fast-lo (h5/html-tag-name hdoc nid))) (li? (ctr-pre-dfs-li? dc tg)) (crs (pick-ctr-inh "counter-reset" (inh-crs inh0) 0 ds)) (cis (pick-ctr-inh "counter-increment" (inh-cis inh0) 1 ds))
@@ -797,7 +796,7 @@ e
            (j (if (fx>= e1 0) (css/css-trim-l s e1 n) n)) (b2 (if (fx< j n) (lim/lim-b-at s j) 0))
            (e2 (if (or (fx= b2 34) (fx= b2 39)) (w14/v14-skip-css-str s (fx+ j 1) n b2) -1))
            (o (if (fx>= e2 0) (unesc-q s i e1) nil)) (c (if (null o) nil (unesc-q s j e2))))
-      (if (or (null o) (null c)) (rv acc) (parse-quotes-go n s e2 (cons (cons o c) acc)))))
+      (if (or (null o) (null c)) (lim/lim-rv acc) (parse-quotes-go n s e2 (cons (cons o c) acc)))))
   ;; Tail-recursive ancestor walk resolving `quotes:` pairs (`nil` when unset/unmatched).
   (def- resolve-quotes-go ((hdoc h5/HtmlDoc) (br (list (pair str str))) (nid i64) (hops i64)) -> (list (pair str str))
     (if (or (fx< nid 0) (fx<= hops 0) (not (eq (h5/html-node-kind hdoc nid) 'element))) nil
@@ -817,7 +816,7 @@ e
        (fx> (len (w16/_sc-as hdoc (hd cs) "xmlns")) 0))
       (t (hdoc-xhtml? hdoc (tl cs)))))
   ;; Shared XHTML root check for `hdoc`.
-  (def- is-xhtml? ((hdoc h5/HtmlDoc)) -> bool (hdoc-xhtml? hdoc (h5/html-children hdoc (h5/html-document hdoc))))
+  (def- is-xhtml? ((hdoc h5/HtmlDoc)) -> bool (hdoc-xhtml? hdoc (lim/lim-rv (h5/html-children-rev hdoc (h5/html-document hdoc)))))
   ;; Unified CSS2.1 `content:` validator (`hdoc == nil`, capped at 32 items) and evaluator (`hdoc != nil`, capped at 256 B); `qc = (cnt<<16)|qd`.
   (def- content-run ((i0 i64) (nx i64) (n i64) (qs (list (pair str str))) (hdoc (? h5/HtmlDoc)) (s str)
                      (qc i64) (sb !strbuf) (cm (map str (list (pair i64 i64))))) -> (? str)
@@ -1005,12 +1004,12 @@ e
       xs
       (let* ((mid (fxshr n 1))
              (sp (lim/lim-split-rev xs mid nil))
-             (lo (msort-layers (rv (ka sp)) mid))
+             (lo (msort-layers (lim/lim-rv (ka sp)) mid))
              (hi (msort-layers (kd sp) (fx- n mid))))
         (merge-layers lo hi nil))))
   ;; Deterministic stable merge-sort of positioned layers by ascending stacking-context order (capped at `cap <= 4096`).
   (def- v13-sort-layers-by-z ((layers (list AbsLayer))) -> (list AbsLayer)
-    (let* ((capped (rv (ka (lim/lim-split-rev layers (V13-MAX-Z-LAYERS) nil)))) (n (len capped)))
+    (let* ((capped (lim/lim-rv (ka (lim/lim-split-rev layers (V13-MAX-Z-LAYERS) nil)))) (n (len capped)))
       (cond ((not (zindex-stack-guard? n 0)) nil) ((fx<= n 1) capped) (t (msort-layers capped n)))))
   ;; Globally sort all AbsLayers by CSS 2.1 Appendix E order and split at `cap <= 4096` into `(retained . sorted-overflow)`.
   (def- v13-sort-layers-split ((layers (list AbsLayer)) (cap i64)) -> (pair (list AbsLayer) (list AbsLayer))
@@ -1018,7 +1017,7 @@ e
       (cond ((not (zindex-stack-guard? chk 0)) (cons nil nil))
             ((fx<= n 1) (cons layers nil))
             (t (let ((s (msort-layers layers n)))
-                 (if (fx<= n cap) (cons s nil) (let ((sp (lim/lim-split-rev s cap nil))) (cons (rv (ka sp)) (kd sp)))))))))
+                 (if (fx<= n cap) (cons s nil) (let ((sp (lim/lim-split-rev s cap nil))) (cons (lim/lim-rv (ka sp)) (kd sp)))))))))
   ;; Resolve one axis `(pos . size)` for CSS `position: absolute` against containing block `[cb0, cb0 + cbl)`.
   (def- abs-axis ((cb0 i64) (cbl i64) (s0? bool) (o0 i64) (s1? bool) (o1 i64) (sz i64)) -> (pair i64 i64)
     (let* ((rlen (if (and s0? s1? (fx<= sz 0)) (_cu/imax 0 (fx- (fx- cbl o0) o1)) (_cu/imax 0 sz)))
@@ -1068,7 +1067,7 @@ e
   ;; Split `txt[i, n)` on LF (`\n`) and soft-wrap each hard line (`nl0` cached, `-2` = search) at `cols` up to `max-rows`.
   (def- wrap-lines-go ((cols i64) (txt str) (i i64) (n i64) (nl0 i64) (max-rows i64) (cnt i64) (acc (list str))) -> (list str)
     (if (fx>= cnt max-rows)
-      (rv acc)
+      (lim/lim-rv acc)
       (let* ((nl (if (fx= nl0 -2) (bytes-find-byte txt i 10) nl0))
              (e0 (if (fx>= nl 0) nl n))
              (e (let ((e51 (fx- e0 1))) (if (and (fx> e0 i) (fx= 13 (lim/lim-b-at txt e51))) e51 e0)))
@@ -1077,9 +1076,9 @@ e
 (let* ((nxt (w14/v14-utf8-prefix-end txt i e cols)) (a1 (cons (sub txt i nxt) acc)))
 (cond ((fx< nxt e) (wrap-lines-go cols txt nxt n nl max-rows (fx+ cnt 1) a1))
 ((fx>= nl 0) (wrap-lines-go cols txt e153 n -2 max-rows (fx+ cnt 1) a1))
-(t (rv a1))))
+(t (lim/lim-rv a1))))
 (let ((a1 (cons "" acc)))
-(if (fx>= nl 0) (wrap-lines-go cols txt e153 n -2 max-rows (fx+ cnt 1) a1) (rv a1)))))))
+(if (fx>= nl 0) (wrap-lines-go cols txt e153 n -2 max-rows (fx+ cnt 1) a1) (lim/lim-rv a1)))))))
   ;; Split `<textarea>` text on `\n` and soft-wrap at `cols` code points, capped at `min(max-rows, 64)` rows.
   (def- v13-textarea-wrap-lines ((txt str) (cols i64) (max-rows i64)) -> (list str)
     (let ((mr (_cu/clampi max-rows 0 64)))
@@ -1123,9 +1122,9 @@ e
   ;; Walk one row's `(colspan . rowspan)` list against `occ`, assigning `(col . colspan)` within the 64-col ceiling.
   (def- assign-slots-go ((c i64) (cells (list (pair i64 i64))) (occ (map i64 i64)) (acc (list (pair i64 i64)))
                          (next-occ (map i64 i64))) -> (pair (list (pair i64 i64)) (map i64 i64))
-    (if (or (fx>= c 64) (null cells)) (cons (rv acc) next-occ)
+    (if (or (fx>= c 64) (null cells)) (cons (lim/lim-rv acc) next-occ)
       (let* ((sp-req (_cu/clampi (ka (hd cells)) 1 32)) (c0 (next-free-col sp-req occ c)))
-        (if (fx>= c0 64) (cons (rv acc) next-occ)
+        (if (fx>= c0 64) (cons (lim/lim-rv acc) next-occ)
           (let* ((rs (_cu/clampi (kd (hd cells)) 1 32)) (sp (_cu/imin sp-req (fx- 64 c0)))
                  )
             (assign-slots-go (fx+ c0 sp) (tl cells) occ (cons (cons c0 sp) acc) (if (fx<= rs 1) next-occ (mark-rowspan next-occ c0 sp (fx- rs 1)))))))))

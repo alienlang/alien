@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean. Specification: §12.
 
 (module browser.web_v17
-  (export CSS-MATH-NONE CssMathVal cssmathval-ok cssmathval-q16 cssmathval-dim v17-eval-css-math v17-eval-css-len-px ObjFitRect objfitrect-ok objfitrect-sx objfitrect-sy objfitrect-sw objfitrect-sh objfitrect-dx objfitrect-dy objfitrect-dw objfitrect-dh v17-parse-object-fit v17-object-fit-rect v17-parse-aspect-ratio v17-aspect-ratio-dim ViewportDesc make-viewportdesc viewportdesc-ok viewportdesc-w-css viewportdesc-h-css viewportdesc-eff-dpr-q4 viewportdesc-backing-w viewportdesc-backing-h v17-viewport-desc v17-dev-px-in-viewport? ChromeGuardRes chromeguardres-ok chromeguardres-y0 chromeguardres-y1 chromeguardres-z chromeguardres-input-ok v17-clamp-zindex v17-chrome-guard InputEditRes make-inputeditres inputeditres-ok inputeditres-text inputeditres-cursor inputeditres-copy-ok v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit? v17-find-admit? v17-find-step-idx v17-live-fx-budget-ok? v17-gif-meta-ok? v17-css-string-end v17-delims-ok? v17-var-candidate? v17-has-var? v17-valid-var-name? v17-css-wide-kw v17-var-need-sep? v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw v17-elem-var-budget v17-css-compute-vars-b v17-css-var-cycles v17-parse-css-int v17-isqrt v17-cp-raw v17-cp-next v17-utf8-len v17-tabs-out v17-skip-ws v17-trim-r v17-trim v17-trim-sub v17-is-at? v17-digits v17-vi v17-nz-dig?)
+  (export CSS-MATH-NONE CssMathVal cssmathval-ok cssmathval-q16 cssmathval-dim v17-eval-css-math v17-eval-css-len-px ObjFitRect objfitrect-ok objfitrect-sx objfitrect-sy objfitrect-sw objfitrect-sh objfitrect-dx objfitrect-dy objfitrect-dw objfitrect-dh v17-parse-object-fit v17-object-fit-rect v17-parse-aspect-ratio v17-aspect-ratio-dim ViewportDesc make-viewportdesc viewportdesc-ok viewportdesc-w-css viewportdesc-h-css viewportdesc-eff-dpr-q4 viewportdesc-backing-w viewportdesc-backing-h v17-viewport-desc v17-dev-px-in-viewport? ChromeGuardRes chromeguardres-ok chromeguardres-y0 chromeguardres-y1 chromeguardres-z chromeguardres-input-ok v17-clamp-zindex v17-chrome-guard InputEditRes make-inputeditres inputeditres-ok inputeditres-text inputeditres-cursor inputeditres-copy-ok v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit? v17-find-admit? v17-find-step-idx v17-live-fx-budget-ok? v17-gif-meta-ok? v17-css-string-end v17-delims-ok? v17-parens-ok? v17-var-candidate? v17-has-var? v17-valid-var-name? v17-css-wide-kw v17-var-need-sep? v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw v17-elem-var-budget v17-css-compute-vars-b v17-css-var-cycles v17-parse-css-int v17-isqrt v17-cp-raw v17-cp-next v17-utf8-len v17-tabs-out v17-skip-ws v17-trim-r v17-trim v17-trim-sub v17-is-at? v17-digits v17-vi v17-nz-dig?)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import common_util :as _cu)
@@ -458,19 +458,20 @@
           ((or (fx= c 41) (fx= c 93) (fx= c 125))
            (if (and (not (null stk)) (fx= c (if (fx= (lim/lim-hd stk) 141) 41 (lim/lim-hd stk)))) (scan-delims-ok? s (fx+ i 1) b strict? (lim/lim-tl stk)) nil))
           (t (scan-delims-ok? s (fx+ i 1) b strict? stk))))))
-  ;; Strict O(n) SIMD-jump balanced-parentheses check on plain `s[p..b)` (`cl` caches next `)` or `-2`).
-  (def- delims-parens-ok? ((s str) (p i64) (b i64) (d i64) (cl i64)) -> bool
+  ;; Strict O(n) SIMD-jump balanced-parentheses check on `s[p..b)` free of escapes, quotes, brackets and braces, from depth `d`
+  ;; (`cl` caches the next `)` or `-2`; a `)` at depth 0 fails only under `top?`).
+  (def v17-parens-ok? ((s str) (p i64) (b i64) (d i64) (cl i64) (top? bool)) -> bool
     (if (fx= d 0)
-      (let ((op (bytes-find-byte-in s p b 40)))
-        (cond ((fx< op 0) (fx< (bytes-find-byte-in s p b 41) 0)) ((fx>= (bytes-find-byte-in s p op 41) 0) nil) (t (delims-parens-ok? s (fx+ op 1) b 1 -2))))
+      (let* ((op (bytes-find-byte-in s p b 40)) (e (if (fx< op 0) b op)))
+        (cond ((and top? (fx>= (bytes-find-byte-in s p e 41) 0)) nil) ((fx< op 0) t) (t (v17-parens-ok? s (fx+ op 1) b 1 -2 top?))))
       (let ((cl1 (if (fx= cl -2) (bytes-find-byte-in s p b 41) cl)))
-        (if (fx< cl1 0) nil (let ((op (bytes-find-byte-in s p cl1 40))) (if (fx>= op 0) (delims-parens-ok? s (fx+ op 1) b (fx+ d 1) cl1) (delims-parens-ok? s (fx+ cl1 1) b (fx- d 1) -2)))))))
+        (if (fx< cl1 0) nil (let ((op (bytes-find-byte-in s p cl1 40))) (if (fx>= op 0) (v17-parens-ok? s (fx+ op 1) b (fx+ d 1) cl1 top?) (v17-parens-ok? s (fx+ cl1 1) b (fx- d 1) -2 top?)))))))
   ;; True when `s[a..b)` has balanced `()[]{}` and valid CSS strings (`strict?=t` also enforces `<declaration-value>` rejecting top-level `!`/`;`).
   (def v17-delims-ok? ((s str) (a i64) (b i64) (strict? bool)) -> bool
     (if (and (fx< a b) (fx< (bytes-find-byte-in s a b 92) 0) (fx< (bytes-find-byte-in s a b 34) 0) (fx< (bytes-find-byte-in s a b 39) 0)
              (fx< (bytes-find-byte-in s a b 91) 0) (fx< (bytes-find-byte-in s a b 93) 0) (fx< (bytes-find-byte-in s a b 123) 0) (fx< (bytes-find-byte-in s a b 125) 0)
              (or (not strict?) (and (fx< (bytes-find-byte-in s a b 59) 0) (fx< (bytes-find-byte-in s a b 33) 0))))
-      (delims-parens-ok? s a b 0 -2) (scan-delims-ok? s a b strict? nil)))
+      (v17-parens-ok? s a b 0 -2 t) (scan-delims-ok? s a b strict? nil)))
   ;; Fast native `(` pre-check proving whether s[i..) can contain any ASCII case-insensitive `var(`.
   (def v17-var-candidate? ((s str) (i i64)) -> bool (let ((lp (bytes-find-byte s i 40))) (cond ((fx< lp 0) nil) ((and (fx>= lp 3) (_cu/ci-match? s (fx- lp 3) "var" 0 3)) t) (t (v17-var-candidate? s (fx+ lp 1))))))
   ;; First index >= i of an unquoted, unprefixed `var(` in s[i, n), or -1.
@@ -783,7 +784,7 @@
     (let ((nx (fxshr (fx+ x (lim/lim-fxd n x)) 1))) (if (fx>= nx x) x (isqrt-go n nx))))
   ;; Exact integer square root (O(1) hardware f64sqrt + 1-step verify for n < 2^52; Newton fallback >= 2^52).
   (def v17-isqrt ((n i64)) -> i64
-    (cond ((fx<= n 0) 0) ((fx< n 4) 1) ((fx< n 4503599627370496) (let ((r (f64->int (f64sqrt (f64 n))))) (cond ((fx> (fx* r r) n) (fx- r 1)) ((fx<= (fx* (fx+ r 1) (fx+ r 1)) n) (fx+ r 1)) (t r)))) (t (isqrt-go n (fxshr n 26)))))
+    (cond ((fx<= n 0) 0) ((fx< n 4) 1) ((fx< n 4503599627370496) (let ((r (lim/lim-f2i (f64sqrt (f64 n))))) (cond ((fx> (fx* r r) n) (fx- r 1)) ((fx<= (fx* (fx+ r 1) (fx+ r 1)) n) (fx+ r 1)) (t r)))) (t (isqrt-go n (fxshr n 26)))))
   ;; Accumulate `k` UTF-8 continuation bytes from `i`, or -1 if invalid.
   (def- cont-bits ((s str) (i i64) (k i64) (acc i64)) -> i64
     (cond ((fx= k 0) acc)

@@ -179,14 +179,6 @@
   (def- has-url-paren? ((s str) (i i64)) -> bool (let ((p (bytes-find-byte s i 40))) (cond ((fx< p 0) nil) ((and (fx>= p 3) (_cu/ci-match? s (fx- p 3) "url(" 0 4)) t) (t (has-url-paren? s (fx+ p 1))))))
   ;; True when `s` has zero backslashes and zero ASCII case-insensitive `url(` sequences.
   (def- no-url-bsl? ((s str)) -> bool (and (fx< (bytes-find-byte s 0 92) 0) (not (has-url-paren? s 0))))
-  ;; Strict O(n) SIMD-jump parenthesis balance check on escape/quote/bracket/brace-free `s[p..end)` (`cl` caches next `)` or `-2`).
-  (def- parens-ok-simd? ((s str) (p i64) (end i64) (pd i64) (cl i64)) -> bool
-    (if (fx= pd 0)
-      (let ((op (bytes-find-byte-in s p end 40))) (if (fx< op 0) t (parens-ok-simd? s (fx+ op 1) end 1 -2)))
-      (let ((cl1 (if (fx= cl -2) (bytes-find-byte-in s p end 41) cl)))
-        (if (fx< cl1 0) nil
-          (let ((op (bytes-find-byte-in s p cl1 40)))
-            (if (fx>= op 0) (parens-ok-simd? s (fx+ op 1) end (fx+ pd 1) cl1) (parens-ok-simd? s (fx+ cl1 1) end (fx- pd 1) -2)))))))
   ;; First index in [i, n) of byte c1 or c2 outside strings, unquoted url(...), escapes, and `()`/`[]` nesting (`-1` if absent).
   (def- find-unquoted ((s str) (i i64) (n i64) (c1 i64) (c2 i64) (pd i64) (bd i64) (no-ub? bool)) -> i64
     (if (fx>= i n) -1
@@ -204,7 +196,7 @@
       (let* ((lim (if (fx= c1 c2) n (let ((w (fx+ i 256))) (if (fx< w n) w n)))) (p0 (bytes-find-byte-in s i lim c1))
              (p1 (if (fx= c1 c2) -1 (bytes-find-byte-in s i (if (fx< p0 0) lim p0) c2))) (p (if (fx>= p1 0) p1 p0)))
         (cond ((fx< p 0) (if (fx< lim n) (find-unquoted s i n c1 c2 0 0 t) -1))
-              ((and (fx< (bytes-find-byte-in s i p 34) 0) (fx< (bytes-find-byte-in s i p 39) 0) (fx< (bytes-find-byte-in s i p 91) 0) (parens-ok-simd? s i p 0 -2)) p)
+              ((and (fx< (bytes-find-byte-in s i p 34) 0) (fx< (bytes-find-byte-in s i p 39) 0) (fx< (bytes-find-byte-in s i p 91) 0) (w17/v17-parens-ok? s i p 0 -2 nil)) p)
               (t (find-unquoted s i n c1 c2 0 0 t))))))
   ;; Splits `s` on byte `sep` outside quoted strings, escapes and `()[]{}` nesting, capped at `cap` segments (O(n) precheck for braces/brackets).
   (def- split-top-ub ((s str) (sep i64) (cap i64) (no-ub? bool)) -> (list str)
@@ -563,7 +555,7 @@
       (let ((rb (bytes-find-byte-in s i n 125)))
         (cond ((fx< rb 0) -1)
               ((and (fx< (bytes-find-byte-in s i rb 123) 0) (fx< (bytes-find-byte-in s i rb 34) 0) (fx< (bytes-find-byte-in s i rb 39) 0)
-                    (or (not pb?) (and (fx< (bytes-find-byte-in s i rb 91) 0) (parens-ok-simd? s i rb 0 -2)))) rb)
+                    (or (not pb?) (and (fx< (bytes-find-byte-in s i rb 91) 0) (w17/v17-parens-ok? s i rb 0 -2 nil)))) rb)
               (t (find-brace-go (list 125) s i n pb? t))))))
   (def- find-matching-brace ((pb? bool) (s str) (i i64) (n i64)) -> i64 (find-brace-go (list 125) s i n pb? nil))
   ;; Media Queries 4 evaluator (1x-DPR, fine-pointer, scripting off; `df`: bit0=dark, bit1=reduced-motion).
@@ -633,9 +625,6 @@
   ;; Record CSS slice `s[a..b)` for deferred URL extraction when `(not forg)` (zero `funcall`, keeps `extract-all-urls` and `rt_wasm_retguard` out of cold Wasm32).
   (def- add-urls ((forg bool) (s str) (a i64) (b i64) (urls (list str))) -> (list str)
     (if forg urls (cons (sub s a b) urls)))
-  ;; Safe O(k) string-list element lookup defaulting to `d` (eliminates inline `car`/`cdr` pair-check traps).
-  (def- nth-s ((xs (list str)) (k i64) (d str)) -> str
-    (cond ((null xs) d) ((fx<= k 0) (lim/lim-hd xs)) (t (nth-s (lim/lim-tl xs) (fx- k 1) d))))
   ;; Extract all URLs from source-order CSS slices `xs` in `css-parse-stylesheet`.
   (def- extract-urls-slices ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) (lim/lim-rv acc) (extract-urls-slices (lim/lim-tl xs) (lim/lim-rev-cat (extract-all-urls (lim/lim-hd xs)) acc))))
@@ -1006,8 +995,8 @@
   ;; Expand 1-to-4 CSS box-side shorthand values into `[top, right, bottom, left]` (early-exits after 4 tokens).
   (def css-box-sides ((raw str)) -> (vec str)
     (let* ((s (css-trim raw)) (ts (c4/c4-value-tokens s 0 (len s) 0 0 4 nil nil))
-           (t0 (nth-s ts 0 "")) (t1 (nth-s ts 1 t0)))
-      (vec t0 t1 (nth-s ts 2 t0) (nth-s ts 3 t1))))
+           (t0 (lim/lim-nth-s ts 0 "")) (t1 (lim/lim-nth-s ts 1 t0)))
+      (vec t0 t1 (lim/lim-nth-s ts 2 t0) (lim/lim-nth-s ts 3 t1))))
   ;; Column template summary of `grid-template-columns`: (count . min-px) where `repeat(N, ...)` gives N, `repeat(auto-fill|auto-fit, minmax(Mpx, 1fr))` gives (0 . M), and a track list counts its tracks (capped at 24).
   (def css-grid-template ((raw str)) -> (pair i64 i64)
     (let* ((s (css-fast-lo (css-trim raw))) (n (len s)))
@@ -1322,12 +1311,12 @@
         ((5) (let ((im (if kw? v (find-bg-tok ts "none" t)))) (list (if kw? v (find-bg-tok ts "transparent" nil)) (if (and (not kw?) (fx>= (css-find-top-comma v 0 (len v) 0) 0) (not (lim/lim-se? "none" im))) v im))))
         ((7) (cond ((fx= nt 3) ts) ((fx> nt 3) nil)
                (t (let* ((a (lim/lim-hd ts))
-                         (n1? (fx= nt 1)) (fc (c4/c4-tab-k "|initial=1|none=2|auto=3|" (css-fast-lo v) 0)) (b (nth-s ts 1 "")) (na? (and n1? (num-tok? a))) (nb? (and (not n1?) (num-tok? b))))
+                         (n1? (fx= nt 1)) (fc (c4/c4-tab-k "|initial=1|none=2|auto=3|" (css-fast-lo v) 0)) (b (lim/lim-nth-s ts 1 "")) (na? (and n1? (num-tok? a))) (nb? (and (not n1?) (num-tok? b))))
                     (list (cond ((or (fx= fc 1) (fx= fc 2)) "0") (kw? v) ((or (fx= fc 3) (and n1? (not na?))) "1") (t a))
                           (cond ((fx= fc 2) "0") (kw? v) (nb? b) (t "1"))
                           (cond ((fx> fc 0) "auto") (kw? v) ((or na? nb?) "0%") (n1? a) (t b)))))))
         ((8) (if kw? (list v v v v v) (scan-fsh ts "normal" "normal"))) ((6) (let ((sl (bytes-find-byte v 0 47))) (list (if (fx>= sl 0) (css-trim (sub v 0 sl)) v) (cond (kw? v) ((fx>= sl 0) (css-trim (sub v (fx+ sl 1) (len v)))) (t "auto")))))
-        ((4) (let* ((a (lim/lim-hd ts)) (b (nth-s (lim/lim-tl ts) 0 a))) (list a b (nth-s (lim/lim-tl ts) 1 a) (nth-s (lim/lim-tl ts) 2 b)))) ((3) (if kw? ts (scan-bsh ts "medium" "none" "currentcolor"))) (else ts)))))
+        ((4) (let* ((a (lim/lim-hd ts)) (b (lim/lim-nth-s (lim/lim-tl ts) 0 a))) (list a b (lim/lim-nth-s (lim/lim-tl ts) 1 a) (lim/lim-nth-s (lim/lim-tl ts) 2 b)))) ((3) (if kw? ts (scan-bsh ts "medium" "none" "currentcolor"))) (else ts)))))
   ;; Expand CSS shorthand `d` into longhands when a constituent is cut at `<= lvl` (`cm >= 0` uses precomputed 12-bit cut mask; `var()` shorthands defer 2-byte mask via flag bit `128`).
   (def- expand-sh-cut ((cuts (map str i64)) (lvl i64) (cm i64) (d CssDecl) (out (list CssDecl))) -> (list CssDecl)
     (let* ((p (cssdecl-prop d))

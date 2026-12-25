@@ -254,12 +254,12 @@
   ;; Display codes: 0 block, 1 inline, 2 none, 3 flex, 4 grid, 5 inline-block, 6 list-item, 7 table (takes precomputed `cid = css-display-id v`).
   (def- display-code ((cid i64) (v str)) -> i64 (cond ((fx>= cid 0) (fx- (lim/lim-b-at "01234567803204400000" cid) 48))
           (t (w13/v13-display-kws v))))
-  ;; Remove every `|`-delimited key (optionally prefixed with `pfx`) in `ks[i..n)` present in map `m`.
-  (def- inh-del-s ((pfx str) (m (map str str)) (ks str) (i i64) (n i64)) -> (map str str) (if (fx>= i n) m (let* ((p (bytes-find-byte ks i 124)) (e (if (fx< p 0) n p))
-             (sub0 (sub ks i e)) (k (if (fx= (len pfx) 0) sub0 (cat pfx sub0)))) (inh-del-s pfx (if (hs m k) (ds m k) m) ks (fx+ e 1) n))))
+  ;; Delete from `m` the non-inherited internal keys selected by bitmask `sel` (bit 0 = the key at offset `i` of the shared key table).
+  (def- del-vars ((m (map str str)) (i i64) (sel i64)) -> (map str str) (if (fx= sel 0) m
+      (let* ((ks " __v19_gt| __v19_gfs| __v19_gtc| __v19_gtr| __v19_gta| __v19_ga| __v19_gr| __v19_gre| __v19_gc| __v19_gce| __v19_gac| __v19_gaf| __v19_gld| __v19_glp| __v19_gtol| __v19_bel| __v19_ccbg| __v19_in_top| __v19_in_right| __v19_in_bottom| __v19_in_left| __v15_grad| __v16_xf| __v16_xfo| __v16_flt| __v17_ar|")
+             (e (bytes-find-byte ks i 124))) (del-vars (if (fx= (fxand sel 1) 0) m (let ((k (sub ks i e))) (if (hs m k) (ds m k) m))) (fx+ e 1) (fxshr sel 1)))))
   ;; Drop non-inherited internal keys (gradients, shadows, transforms, filters, aspect-ratio, grid placement, deferred insets, currentcolor bg) from parent vars.
-  (def- inh-vars ((v0 (map str str))) -> (map str str) (inh-del-s " __v19_"
-      (inh-del-s "" v0 " __v15_grad| __v16_xf| __v16_xfo| __v16_flt| __v17_ar" 0 53) "gta|gt|gtc|gtr|gac|ga|gr|gre|gc|gce|gfs|gaf|gld|glp|gtol|bel|ccbg|in_top|in_right|in_bottom|in_left" 0 99))
+  (def- inh-vars ((v0 (map str str))) -> (map str str) (if (fx= (len v0) 0) v0 (del-vars v0 0 67108863)))
   ;; Copy present inherited Wave-6/alignment box keys `ks[i..n)` from parent map `ps` into `m` (zero cost when absent).
   (def- inh-copy-i ((ps (map str i64)) (m (map str i64)) (i i64)) -> (map str i64) (if (fx>= i 49) m (let* ((p (bytes-find-byte "taset|bcol|bspc|cside|ecell|tabsz|wscol|twrp|twrs" i 124)) (e (if (fx< p 0) 49 p)) (k (sub "taset|bcol|bspc|cside|ecell|tabsz|wscol|twrp|twrs" i e)))
         (inh-copy-i ps (if (hi ps k) (pi m k (gi ps k 0)) m) (fx+ e 1)))))
@@ -290,13 +290,10 @@
   (def- sub-from ((s str) (i i64)) -> str (sub s i (len s)))
   ;; Extract and trim `w`-byte slot `idx` from fixed-width packed table `tbl`.
   (def- tab-k ((tbl str) (idx i64) (w i64)) -> str (let ((o (fx* idx w))) (trim (sub tbl o (fx+ o w)))))
-  ;; Safe O(k) string-list element lookup defaulting to `d` (ICF-folded with `css_core/nth-s`, eliminates inline `car`/`cdr` pair-check traps).
-  (def- nth-s ((xs (list str)) (k i64) (d str)) -> str
-    (cond ((null xs) d) ((fx<= k 0) (lim/lim-hd xs)) (t (nth-s (lim/lim-tl xs) (fx- k 1) d))))
   ;; Parse first 1..2 top-level CSS value tokens into `(values t0 t1)` (`dup?`: repeat `t0` when 1 token).
   (def- tok2 ((dup? bool) (v str)) -> (values str str)
-    (let* ((ws (css/css-value-tokens-cap v 3)) (t0 (nth-s ws 0 "")))
-      (values t0 (nth-s ws 1 (if dup? t0 "")))))
+    (let* ((ws (css/css-value-tokens-cap v 3)) (t0 (lim/lim-nth-s ws 0 "")))
+      (values t0 (lim/lim-nth-s ws 1 (if dup? t0 "")))))
   ;; True when `st` has a box map containing key `k`.
   (def- s-box-hi? ((k str) (st Sty)) -> bool (and (sty-has-box st) (hi (sty-s st) k)))
   ;; Set three style properties in one helper call.
@@ -350,8 +347,8 @@
   (def- box-sides4 ((v str)) -> (? (vec str))
     (let* ((ts (css/css-value-tokens-cap v 5)) (tc (len ts)))
       (if (or (fx< tc 1) (fx> tc 4)) nil
-        (let* ((a (lim/lim-hd ts)) (b (nth-s ts 1 a)))
-          (vec a b (nth-s ts 2 a) (nth-s ts 3 b))))))
+        (let* ((a (lim/lim-hd ts)) (b (lim/lim-nth-s ts 1 a)))
+          (vec a b (lim/lim-nth-s ts 2 a) (lim/lim-nth-s ts 3 b))))))
   ;; Atomically validate & apply CSS `inset` shorthand (1..4 top-level tokens, deferring `%` to containing block).
   (def- apply-inset ((st Sty) (v str) (fs i64) (vw i64) (vh i64)) -> Sty (let ((sd (box-sides4 v))) (if (null sd) st (let ((t0 (vs sd 0)) (t2 (vs sd 2)) (t1 (vs sd 1)) (t3 (vs sd 3)))
           (if (and (inset-tok-ok? t0 fs vh vw vh) (inset-tok-ok? t1 fs vw vw vh) (inset-tok-ok? t2 fs vh vw vh) (inset-tok-ok? t3 fs vw vw vh))
@@ -495,8 +492,8 @@
   ;; Split `s` at its first `'/'` into `(values trimmed-left trimmed-right)` (`""` on right if no `'/'`).
   (def- split-slash ((s str)) -> (values str str)
     (let ((sl (bytes-find-byte s 0 47))) (if (fx< sl 0) (values (trim s) "") (values (trim (sub s 0 sl)) (trim (sub s (fx+ sl 1) (len s)))))))
-  ;; Delete pipe-separated `" __v19_"` keys in shared table slice `[a..b)` from `st` vars.
-  (def- del-v19-s ((st Sty) (a i64) (b i64)) -> Sty (set-vars (inh-del-s " __v19_" (sty-vars st) "gt|gfs|gtc|gtr|gta|ga|gr|gre|gc|gce" a b) st))
+  ;; Delete the internal grid keys selected by `sel` (bits 0..9: `gt gfs gtc gtr gta ga gr gre gc gce`) in `st` vars.
+  (def- del-v19-s ((st Sty) (sel i64)) -> Sty (set-vars (del-vars (sty-vars st) 0 sel) st))
   ;; Update `grid-template-rows` style slot `gtr` and internal `" __v19_gtr"` var (deletes var when `v == ""`).
   (def- set-gtr ((v str) (st Sty) (g i64)) -> Sty (set-opt-var " __v19_gtr" (sp st "gtr" g) v))
   ;; Resolve CSS length `v` against viewport width `vw` as both percentage base and viewport width.
@@ -514,10 +511,10 @@
   ;; Apply CSS grid template / placement declarations (`pk = 65..74`).
   (def- apply-grid-prop ((st Sty) (pk i64) (v str) (vraw str)) -> Sty
     (cond
-      ((fx= pk 65) (if (or (fx= (len v) 0) (w17/v17-has-var? v)) (del-v19-s st 0 10) (put-v19 "gtc" (del-v19-s st 0 6) vraw)))
-      ((fx= pk 66) (put-v19 "gt" (del-v19-s (sp st "gtr" -1) 3 14) vraw))
+      ((fx= pk 65) (if (or (fx= (len v) 0) (w17/v17-has-var? v)) (del-v19-s st 7) (put-v19 "gtc" (del-v19-s st 3) vraw)))
+      ((fx= pk 66) (put-v19 "gt" (del-v19-s (sp st "gtr" -1) 14) vraw))
       ((fx<= pk 70) (put-v19 (tab-k "gta gr  gre gc  " (fx- pk 67) 4) st (if (fx= pk 67) vraw (trim vraw))))
-      ((fx= pk 71) (if (not (has-ch? vraw 47)) (put-v19 "ga" (del-v19-s st 22 35) (trim vraw)) (put-v19-sl "gr gc gregce" (del-var " __v19_ga" st) vraw 0 4)))
+      ((fx= pk 71) (if (not (has-ch? vraw 47)) (put-v19 "ga" (del-v19-s st 960) (trim vraw)) (put-v19-sl "gr gc gregce" (del-var " __v19_ga" st) vraw 0 4)))
       ((fx= pk 72) (put-v19-sl "gr gre" st vraw 0 2))
       ((fx= pk 73) (bind (a b) (split-slash vraw) (apply-grid-prop (put-v19 "gc" st a) 74 (css/css-fast-lo b) b)))
       (t (let ((s1 (put-v19 "gce" st (trim vraw))) (spn (string-find v "span" 0)))
@@ -545,7 +542,7 @@
                       (else (align-kw (fx- (lim/lim-b-at "EFGHGH" (fx- pk 56)) 48) v)))))
            (if (fx< val 0) st (sp st (tab-k "disp grow fsh  flt  clr  fdir wrap jc   ac   ai   aselfji   jself" (fx- pk 49) 5) val)))) ((fx<= pk 64)
          (let* ((gk (fx- pk 61)) (ws (css/css-value-tokens-cap v 3)) (tc (len ws))) (if (or (fx< tc 1) (fx> tc (if (fx= gk 1) 2 1))) st
-             (let* ((t0 (lim/lim-hd ws)) (t1 (nth-s ws 1 t0)) (c1 (if (not (fx= gk 3)) (lpx (if (fx= gk 2) t0 t1) fs vw vh) -1)) (r0 (if (not (fx= gk 2)) (len-px-vp-vh t0 fs (g1 "h" st) vw vh) -1))
+             (let* ((t0 (lim/lim-hd ws)) (t1 (lim/lim-nth-s ws 1 t0)) (c1 (if (not (fx= gk 3)) (lpx (if (fx= gk 2) t0 t1) fs vw vh) -1)) (r0 (if (not (fx= gk 2)) (len-px-vp-vh t0 fs (g1 "h" st) vw vh) -1))
                     (s1 (if (fx>= r0 0) (sp st "rgap" r0) st))) (if (fx>= c1 0) (sp s1 "gap" c1) s1))))) ((fx<= pk 74) (apply-grid-prop st pk v vraw))
         (t (case pk ((75) (flex-short (css/css-value-tokens-cap v 4) st fs vw)) ((76) (set-fb v st fs vw))
              ((77) (bind (t0 t1) (tok2 nil v)
@@ -610,7 +607,7 @@
   ;; `flex: none | initial | auto | G [S] [B] | B [G [S]]` into grow/fsh (milli) and fb/fbp basis (CSS Flexbox §7.1.1); rejects invalid values.
   (def- flex-short ((ws (list str)) (st Sty) (fs i64) (vw i64)) -> Sty
     (if (or (null ws) (fx> (len ws) 3)) st
-      (let* ((t1 (nth-s ws 1 "")) (t0 (lim/lim-hd ws)) (t2 (nth-s ws 2 "")) (m0 (flex-m t0)) (m1 (flex-m t1)) (m2 (flex-m t2))
+      (let* ((t1 (lim/lim-nth-s ws 1 "")) (t0 (lim/lim-hd ws)) (t2 (lim/lim-nth-s ws 2 "")) (m0 (flex-m t0)) (m1 (flex-m t1)) (m2 (flex-m t2))
              (none (lim/lim-se? "none" t0)))
         (cond
           ((or none (lim/lim-se? "initial" t0)) (if (fx> (len t1) 0) st (sp2 "grow" (set-fb "auto" st fs vw) "fsh" (if none 0 1000) 0)))
@@ -811,9 +808,9 @@
   ;; Reset non-inherited grid/aspect-ratio/transform-origin metadata to initial values (`inh?=nil`).
   (def- reset-init-ext ((st Sty) (p str) (dk i64)) -> Sty
     (cond ((and (fx>= dk 65) (fx<= dk 74))
-           (let* ((sh (fx* (fx- dk 65) 6))
+           (let* ((sh (fx* (fx- dk 65) 4))
                   (s0 (cond ((fx= dk 66) (sp st "gtr" -1)) ((or (fx= dk 71) (fx= dk 73) (fx= dk 74)) (sp st "span" 1)) (t st))))
-             (del-v19-s s0 (fxand (fxshr 584721620885106688 sh) 63) (fxand (fxshr 640481156262864010 sh) 63))))
+             (del-v19-s s0 (fxshl (fx- (fxshl 1 (fxand (fxshr 77931286867 sh) 15)) 1) (fxand (fxshr 654538400768 sh) 15)))))
           ((fx= dk 29) (del-var " __v17_ar" (sp st "ar" 0)))
           ((lim/lim-se? "transform-origin" p) (del-var " __v16_xfo" st)) (t st)))
   ;; Unified CSS `initial` (`inh?=nil`) and `inherit` (`inh?=t`) handler dispatched on `dk = css/css-prop-id p`.

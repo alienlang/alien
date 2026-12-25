@@ -61,7 +61,6 @@
   (def- find-b ((s str) (i i64) (n i64) (ch i64)) -> i64 (_cu/find-char s i n ch))
   (def- find-close-paren ((s str) (i i64) (n i64) (d i64)) -> i64 (find-rparen s i n d))
   (def- parse-sint ((raw str) (defv i64)) -> i64 (let ((tr (trim-ascii raw))) (if (fx= (len tr) 0) defv (parse-int tr))))
-  (def- fast-lo ((s str)) -> str (bytes-ascii-downcase s))
   (def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (and (fx< i n) (_cu/digit? (lim/lim-b-at s i)))
       (let ((d (fx- (lim/lim-b-at s i) 48))) (parse-uint s (fx+ i 1) n (if (fx> acc 100000000) acc (fx+ (fx* acc 10) d))))

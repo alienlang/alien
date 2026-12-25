@@ -96,7 +96,7 @@
   ;; Inserts the pending table character pieces from p onward.
   (def- flush-pieces ((m !i64-vec) (p i64)) -> !i64-vec
     (if (or (fx< p 0) (not (fx= (d/reg m err) 0))) m
-      (let ((src (at m p)) (a (at m (fx+ p 1))) (b (at m (fx+ p 2))) (nx (at m (fx+ p 3))))
+      (let ((src (i64-vec-ref m p)) (a (i64-vec-ref m (fx+ p 1))) (b (i64-vec-ref m (fx+ p 2))) (nx (i64-vec-ref m (fx+ p 3))))
         (flush-pieces (d/insert-chars m src a b) nx))))
 
   ;; The in table text insertion mode (13.2.6.4.10): pending text is foster-parented when it holds non-whitespace.
