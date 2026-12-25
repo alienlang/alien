@@ -47,13 +47,13 @@
       (val/SyncLocal) nil 0)))
 
 ;; Build test MobileTable 2 (id:i64, tag:str).
-(def- mk-tbl2 () -> val/MobileTable
+(def- mk-tbl2 ((width i64)) -> val/MobileTable
   (let ((ts (dbt/make-tableschema 2 "tags" 1 "id"
               (list (dbt/make-coldef "id" 'i64 nil "")
                     (dbt/make-coldef "tag" 'str nil ""))
               nil 'local)))
     (val/make-mobiletable ts (vec 1 2)
-      (vec (val/col-limit-none) (val/col-limit-bytes 64))
+      (vec (val/col-limit-none) (val/col-limit-bytes width))
       (val/SyncLocal) nil 0)))
 
 ;; Build a sample row for table 1.
@@ -81,7 +81,7 @@
 
 ;; Group 1: ADRS v2 multi-table round-trip, O(log N) lookup, range scan, and materialize.
 (def- g-v2-roundtrip-lookup () -> bool
-  (let* ((t1 (mk-tbl1)) (t2 (mk-tbl2))
+  (let* ((t1 (mk-tbl1)) (t2 (mk-tbl2 64))
          (adsc (ok-str (cd/adsc-encode 1 (list t1 t2))))
          (r-neg (mk-row1 -500 -3.5 nil nil nil))
          (r1 (mk-row1 10 1.25 t "alpha" "raw1"))
@@ -145,7 +145,7 @@
 
 ;; Group 2: ADRS v1 backward compatibility + ADRS v2 lazy engine load + overlay mutations + query + re-checkpoint.
 (def- g-v1-compat-and-engine () -> bool
-  (let* ((t1 (mk-tbl1)) (t2 (mk-tbl2))
+  (let* ((t1 (mk-tbl1)) (t2 (mk-tbl2 64))
          (r1 (mk-row1 10 1.0 t "ten" nil))
          (r2 (mk-row1 20 2.0 nil "twenty" nil))
          (r3 (mk-row1 30 3.0 t "thirty" nil))
@@ -333,6 +333,56 @@
 (def- commit-ops-opt ((eng en/Engine) (ops (list cd/WriteOp))) -> (? en/Engine)
   (match (commit-ops eng ops) ((res/Ok e) e) (_ nil)))
 
+;; The segment has live keys 96..100. Check the page and continuation, not just successful admission.
+(def- segment-page-p ((snap en/DbSnap) (sid qr/SnapId) (page qr/PageSpec) (pred qr/QPred) (sorts (list qr/SortKey))
+                      (heap i64) (pk i64) (more bool)) -> bool
+  (match (qr/qry-exec snap sid 1 (qr/AccPkRange 1 100) pred sorts nil page (qr/make-qrybudget 5000 heap 10))
+    ((res/Err _) nil)
+    ((res/Ok r)
+     (and (i64-list-eq (rows-pks (qr/qryresult-rows r) nil) (list pk)) (fx= (qr/qryresult-next-pk r) pk)
+          (equal (qr/qryresult-has-more r) more) (fx= (qr/qryresult-heap-charged r) heap)))))
+
+;; Charge one decoded lookahead for a plain prefix, offset plus prefix for offsets, all candidates for sort/filter.
+(def- segment-pages-ok ((snap en/DbSnap) (sid qr/SnapId)) -> bool
+  (let ((all (qr/QPredTrue)) (one (qr/PageAll 1)) (acc (qr/AccPkRange 1 100)))
+    ;; Each verified span is 45 B: count, two numbers, bool, 17-byte text and NULL. Add 256 B per candidate.
+    (and (segment-page-p snap sid one all nil 730 96 t)
+         (segment-page-p snap sid (qr/PagePkCursor t 97 1) all nil 730 98 t)
+         ;; A seek must not widen the lower bound or hide a row cap violation on the original range.
+         (match (qr/qry-exec snap sid 1 (qr/AccPkRange 99 100) all nil nil (qr/PagePkCursor t 95 1)
+                             (qr/qry-default-budget))
+           ((res/Ok r) (and (fx= (qr/qryresult-next-pk r) 99) (qr/qryresult-has-more r))) (_ nil))
+         (match (qr/qry-exec snap sid 1 acc all nil nil (qr/PagePkCursor t 99 1) (qr/make-qrybudget 5000 5000 2))
+           ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         (match (qr/qry-exec-agg snap sid 1 acc all (list (qr/AggCountStar)) (qr/qry-default-budget))
+           ((res/Ok r) (equal (qr/aggresult-values r) (list (dbt/DbInt 5)))) (_ nil))
+         (segment-page-p snap sid (qr/PageOffset sid 2 1) all nil 1332 98 t)
+         (segment-page-p snap sid one (qr/QPredGt 0 (dbt/DbInt 99)) nil 1633 100 nil)
+         (segment-page-p snap sid one all (list (qr/make-sortkey 0 t nil)) 1633 100 t)
+         ;; A scan still materializes the 95 hidden rows. Five live rows alone would fit.
+         (match (qr/qry-exec snap sid 1 (qr/AccScan) all nil nil one (qr/make-qrybudget 5000 5000 10))
+           ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         (match (qr/qry-exec snap sid 1 acc all nil nil one (qr/make-qrybudget 5000 729 10))
+           ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         (match (qr/qry-exec snap sid 1 acc all nil nil one (qr/make-qrybudget 5000 5000 2))
+           ((res/Err (qr/QryWorkLimit)) t) (_ nil)))))
+
+;; The cap allows two probes, but both resident and overlay paths sort all 2,048 materialized delta keys.
+(def- dense-keys-ok ((eng en/Engine) (overlay bool)) -> bool
+  (let ((e (commit-ops-opt eng (mk-puts-loop 128 2175 nil))))
+    (if (null e) nil
+      (let* ((snap (en/engine-pub-snap e)) (ts (get (en/dbsnap-tables snap) 1))
+             (sid (qr/make-snapid 1 (en/engine-published-lsn e))) (acc (qr/AccPkRange 2175 5000))
+             (heap (fx+ (fx* 2048 96) (fx+ 128 (fx* 2 816)))) (page (qr/PageAll 0)) (cols (list 0 1 2 3 4)))
+        (and (equal overlay (not (null (en/tablesnap-seg-view ts))))
+             (fx= (map-len (en/tablesnap-delta-chunks ts)) 32)
+             (match (qr/qry-exec snap sid 1 acc (qr/QPredTrue) nil cols page (qr/make-qrybudget 1000000 heap 1))
+               ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) heap)
+                                (i64-list-eq (rows-pks (qr/qryresult-rows r) nil) (list 2175)))) (_ nil))
+             (match (qr/qry-exec snap sid 1 acc (qr/QPredTrue) nil cols page
+                                 (qr/make-qrybudget 1000000 (fx- heap 1) 1))
+               ((res/Err (qr/QryWorkLimit)) t) (_ nil)))))))
+
 ;; Group 5: Schema validation on forged CRC-valid ADRS v2 rows, error propagation in query/migration,
 ;; tombstone work-budget charging in run-seg-pk-range, and pinned segment heap accounting.
 (def- g-hostile-schema-and-budgets () -> bool
@@ -428,6 +478,9 @@
                                          (loose (qr/make-qrybudget 5000 1000000 10)))
                                     (and ;; Pinned segment heap MUST NOT drop when segment rows are deleted!
                                          (fx>= heap-after heap-before)
+                                         (segment-pages-ok snap2 sid)
+                                         (dense-keys-ok (en/createresult-engine cr) nil)
+                                         (dense-keys-ok er1 t)
                                          ;; Heavy tombstones + tight work budget -> QryWorkLimit!
                                          (match (qr/qry-exec snap2 sid 1 (qr/AccPkRange 1 100) (qr/QPredTrue)
                                                              nil nil (qr/PageAll 100) tight)
@@ -648,7 +701,7 @@
 
 ;; Group 9: empty, word-boundary ASCII and multibyte text survive the v2 row validator; invalid UTF-8 fails.
 (def- g-v2-text-boundaries () -> bool
-  (let* ((adsc (ok-str (cd/adsc-encode 1 (list (mk-tbl2)))))
+  (let* ((adsc (ok-str (cd/adsc-encode 1 (list (mk-tbl2 64)))))
          (rs (text-rows 1 "" nil))
          (v2 (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 rs)))))
          (bad (list (mk-row2 1 (cat "abcdefgh" (bytes-byte 255))))))
@@ -663,7 +716,126 @@
                    ((res/Ok got) (and (fx= (map-len got) 18) (text-rows-in got rs)))
                    (_ nil))))))))
 
-;; Return 0 when all Wave 6 & M5 RowSegView test groups pass, else 1-based failing group index.
+;; Fill a segment with real text payloads, ending at the signed database maximum.
+(def- wide-rows ((pk i64) (text str) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx= pk 0) acc (wide-rows (fx- pk 1) text (cons (mk-row2 pk text) acc))))
+
+;; A PK-only projection pays full decode width for the prefix and lookahead, or every filtered candidate.
+(def- wide-pages-ok ((snap en/DbSnap) (width i64)) -> bool
+  (let* ((sid (qr/make-snapid 1 1)) (max-pk (dbt/DB-I61-MAX)) (acc (qr/AccPkRange 1 max-pk))
+         (all (qr/QPredTrue)) (one (qr/PageAll 1)) (pk (list 0)) (bud (qr/qry-default-budget))
+         (row (fx+ 272 width)) (heap (fx+ 128 (fx* 2 row))) (projected (fx+ heap 16))
+         (repeat-h (fx+ (fx+ 128 row) (fx* 2 width))))
+    (and (match (qr/qry-exec snap sid 2 acc all nil nil one bud)
+           ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) heap) (qr/qryresult-has-more r)
+                            (match (vec-ref (dbt/dbrow-vals (car (qr/qryresult-rows r))) 1)
+                              ((dbt/DbText s) (fx= (len s) width)) (_ nil)))) (_ nil))
+         (match (qr/qry-exec snap sid 2 acc all nil pk one (qr/make-qrybudget 1000000 projected 64))
+           ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) projected) (fx= (qr/qryresult-next-pk r) 1)
+                            (fx= (vec-len (dbt/dbrow-vals (car (qr/qryresult-rows r)))) 1))) (_ nil))
+         (match (qr/qry-exec snap sid 2 acc all nil pk one (qr/make-qrybudget 1000000 (fx- projected 1) 64))
+           ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         ;; A point probe also meters the span. Repeating the text column costs more than a full row.
+         (match (qr/qry-exec snap sid 2 (qr/AccPk 1) all nil pk one (qr/make-qrybudget 10000 (fx+ 143 row) 1))
+           ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         (match (qr/qry-exec snap sid 2 (qr/AccPk 1) all nil (list 1 1) one (qr/make-qrybudget 10000 repeat-h 1))
+           ((res/Ok r) (fx= (qr/qryresult-heap-charged r) repeat-h)) (_ nil))
+         (match (qr/qry-exec snap sid 2 (qr/AccPk 1) all nil (list 1 1) one
+                             (qr/make-qrybudget 10000 (fx- repeat-h 1) 1))
+           ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         (match (qr/qry-exec snap sid 2 acc (qr/QPredGt 0 (dbt/DbInt 63)) nil pk one bud)
+           ((res/Err (qr/QryWorkLimit)) (fx> width 65535))
+           ((res/Ok r) (and (fx= (qr/qryresult-next-pk r) max-pk) (fx< width 65536))) (_ nil))
+         ;; after + 1 would wrap and require two probes instead of just the final key.
+         (match (qr/qry-exec snap sid 2 acc all nil pk (qr/PagePkCursor t max-pk 1)
+                             (qr/make-qrybudget 1000000 (fx+ 144 row) 64))
+           ((res/Ok r) (and (null (qr/qryresult-rows r)) (not (qr/qryresult-has-more r)))) (_ nil)))))
+
+;; Open ADRS v2 directly to exercise lazy reads without crossing the write log's frame limit.
+(def- wide-segment-ok ((width i64)) -> bool
+  (match (en/eng-create (list (mk-tbl2 width)) 1 2 2 33554432 524288 1 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let* ((e (en/createresult-engine cr)) (s (en/engine-pub-snap e)) (text (rep-str-loop "x" width ""))
+            (rs (wide-rows (if (fx= width 4900) 2999 63) text (list (mk-row2 (dbt/DB-I61-MAX) text))))
+            (pay (ok-str (rsv/row-seg-encode-v2 (en/dbsnap-schema-bytes s) (list (cd/make-adrstablerows 2 rs)))))
+            (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (en/dbsnap-schema-fp s) 1 0 0 1 (len pay) 1)))
+       (match (sg/adms-encode hdr pay)
+         ((res/Err _) nil)
+         ((res/Ok bytes)
+          (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
+                   (en/engine-listed-logs e) (en/engine-listed-segs e) (en/engine-log-sizes e) 1 0 0 1 nil)
+            ((res/Err _) nil)
+            ((res/Ok ro)
+             (match (en/eng-load-row-segment ro bytes)
+               ((res/Ok loaded)
+                (let ((snap (en/engine-pub-snap loaded)))
+                  (if (fx= width 4900)
+                    ;; Only the last row qualifies, but all 3,000 payloads would have to be decoded.
+                    (match (qr/qry-exec snap (qr/make-snapid 1 1) 2 (qr/AccScan) (qr/QPredGt 0 (dbt/DbInt 2999))
+                                        nil (list 0) (qr/PageAll 1) (qr/qry-default-budget))
+                      ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+                    (wide-pages-ok snap width)))) (_ nil))))))))))
+
+;; Three local schemas: a 64 KiB title, notes with unbounded bodies, and four unbounded text fields.
+(def- tiny-table ((n i64)) -> val/MobileTable
+  (let* ((id (dbt/make-coldef "id" 'i64 nil "")) (title (dbt/make-coldef "title" 'str nil ""))
+         (body (dbt/make-coldef "body" 'str nil "")) (u (val/col-limit-none)) (bound (val/col-limit-bytes 65536))
+         (cols (cond ((fx= n 2) (list id title)) ((fx= n 3) (list id title body))
+                     (t (list id title body (dbt/make-coldef "a" 'str nil "") (dbt/make-coldef "b" 'str nil "")))))
+         (ids (cond ((fx= n 2) (vec 1 2)) ((fx= n 3) (vec 1 2 3)) (t (vec 1 2 3 4 5))))
+         (lims (cond ((fx= n 2) (vec u bound)) ((fx= n 3) (vec u bound u)) (t (vec u u u u u)))))
+    (val/make-mobiletable (dbt/make-tableschema 2 "notes" 1 "id" cols nil 'local) ids lims (val/SyncLocal) nil 0)))
+
+;; Use the normal write path so both the resident delta and checkpoint have identical tiny rows.
+(def- tiny-ops ((n i64) (pk i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx= pk 0) acc
+    (let* ((id (dbt/DbInt pk)) (x (dbt/DbText "x"))
+           (vs (cond ((fx= n 2) (vec id x)) ((fx= n 3) (vec id x x)) (t (vec id x x x x)))))
+      (tiny-ops n (fx- pk 1) (cons (cd/OpPut 2 (dbt/make-dbrow pk vs)) acc)))))
+
+;; Check page contents and continuation, not just status 0.
+(def- tiny-page ((snap en/DbSnap) (acc qr/AccessPath) (cols (list i64)) (lim i64) (more bool)) -> bool
+  (match (qr/qry-exec snap (qr/make-snapid 1 1) 2 acc (qr/QPredTrue) nil cols (qr/PageAll lim) (qr/qry-default-budget))
+    ((res/Err _) nil)
+    ((res/Ok r)
+     (let ((rows (qr/qryresult-rows r)))
+       (and (fx= (len rows) lim) (fx= (qr/qryresult-next-pk r) lim) (equal (qr/qryresult-has-more r) more)
+            (equal (dbt/dbrow-vals (car rows)) (if (cdr cols) (vec (dbt/DbInt 1) (dbt/DbText "x"))
+                                                  (vec (dbt/DbInt 1)))))))))
+
+;; A full resident row is bounded by 1 MiB, not four independent 1 MiB column maxima.
+(def- tiny-queries ((snap en/DbSnap) (n i64)) -> bool
+  (let ((range (qr/AccPkRange 1 200)) (id (list 0)))
+    (cond ((fx= n 2) (tiny-page snap range id 100 t))
+          ((fx= n 3) (tiny-page snap range (list 0 1) 20 t))
+          (t (and (tiny-page snap (qr/AccPk 1) id 1 nil) (tiny-page snap (qr/AccPkRange 1 1) id 1 nil)
+                  (tiny-page snap (qr/AccScan) id 50 nil)
+                  (match (qr/qry-exec snap (qr/make-snapid 1 1) 2 (qr/AccPk 1) (qr/QPredTrue) nil nil
+                                      (qr/PageAll 1) (qr/make-qrybudget 10000 1048960 1))
+                    ((res/Ok r) (fx= (len (qr/qryresult-rows r)) 1)) (_ nil)))))))
+
+;; Checkpoint the committed rows, recover the segment into a fresh engine, then repeat the same queries.
+(def- tiny-reopen-ok ((n i64)) -> bool
+  (match (en/eng-create (list (tiny-table n)) 1 2 2 8388608 524288 1 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let ((e (commit-ops-opt (en/createresult-engine cr) (tiny-ops n (if (fx= n 2) 200 50) nil))))
+       (and e (tiny-queries (en/engine-pub-snap e) n)
+            (match (en/eng-ckpt-start e 1 4000000)
+              ((res/Err _) nil)
+              ((res/Ok ck)
+               (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
+                        (en/engine-listed-logs e) (en/engine-listed-segs e) (en/engine-log-sizes e) 1 0 0 1 nil)
+                 ((res/Err _) nil)
+                 ((res/Ok ro)
+                  (match (en/eng-load-row-segment ro (en/ckptstartresult-seg-bytes ck))
+                    ((res/Err _) nil)
+                    ((res/Ok loaded)
+                     (match (en/eng-finish-open-phase loaded)
+                       ((res/Ok ready) (tiny-queries (en/engine-pub-snap ready) n)) (_ nil)))))))))))))
+
+;; Return 0 when all RowSegView test groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g-v2-roundtrip-lookup)) 1)
@@ -675,4 +847,10 @@
     ((not (g-multi-chunk-ckpt-stack)) 7)
     ((not (g-zero-table-adrs-v2)) 8)
     ((not (g-v2-text-boundaries)) 9)
+    ((not (wide-segment-ok 20635)) 10)
+    ((not (wide-segment-ok 66560)) 11)
+    ((not (wide-segment-ok 4900)) 12)
+    ((not (tiny-reopen-ok 2)) 13)
+    ((not (tiny-reopen-ok 3)) 14)
+    ((not (tiny-reopen-ok 5)) 15)
     (t 0)))

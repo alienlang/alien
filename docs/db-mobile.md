@@ -263,31 +263,60 @@ Build all four zero-import Wasm profile bundles (`local`, `core`, `search`, `ful
 Use from an ES module in a secure context (HTTPS or localhost) with WebAssembly tail calls, Web Locks, and OPFS sync access handles:
 
 ```js
-import { AlienDBMobile, DUR_MODE_FULL } from './ext/db_mobile/web/index.mjs';
+import { AlienDBMobile } from './ext/db_mobile/web/index.mjs';
 
-const db = await AlienDBMobile.create({
-  name: 'notes_app',
-  profile: 'search',
-  durabilityMode: DUR_MODE_FULL,
-  tables: [
-    {
-      tid: 1n,
-      name: 'notes',
-      columns: ['id', 'title', 'body', 'rank'],
-      search: {
-        fields: [{ colIdx: 1, weight: 2.0 }, { colIdx: 2, weight: 1.0 }],
-        staticRank: { hasCol: true, colIdx: 3, desc: true },
-      },
-    },
-  ],
+const options = { name: 'notes_app', profile: 'core' };
+await AlienDBMobile.create({
+  ...options, durabilityMode: 'full',
+  tables: [{
+    id: 1n, name: 'notes', version: 1n, pkColumn: 'id',
+    columns: [
+      { id: 1n, name: 'id', type: 'i64' },
+      { id: 2n, name: 'title', type: 'str', maxBytes: 65536n },
+    ],
+  }],
 });
-
-await db.write([{ op: 'put', tid: 1n, pk: 1n, row: [1n, 'AlienDB Mobile', 'Fast offline search', 100n] }]);
-const hits = await db.search({ tid: 1n, query: 'alien offl', k: 20 });
-await db.close();
+const db = await AlienDBMobile.open({ ...options, requireWritable: true });
+try {
+  const row = { pk: 1n, values: [1n, 'AlienDB Mobile'] };
+  await db.write([{ kind: 'upsert', tableId: 1n, row }]);
+  const page = await db.query({
+    tableId: 1n, access: { kind: 'pk-range', lo: 1n, hi: 200n }, page: { kind: 'all', limit: 1n },
+  });
+  console.log(page.rows);
+} finally {
+  await db.close();
+}
 ```
 
-Every 64-bit Alien integer (signed 61-bit `i64` and unsigned 60-bit `u60`) crosses the JS boundary as `bigint` with strict range checks (`assertI61`, `assertU60`).
+Use `bigint` for signed 61-bit `i64` and unsigned 60-bit `u60` values. The SDK checks both ranges.
+
+**Range budgets.** `maxBytes` bounds one column value, not the whole query. A positive `page.limit` caps output rows.
+`{ kind: 'all', limit: 0n }` requests unpaged output up to `maxRows`. Cursor and offset pages reject a zero limit.
+The default query heap is 4 MiB. A query can exceed its budget even when it returns just one row.
+
+- Each encoded row is limited to 1 MiB, even with several unbounded text or byte columns. A resident range caps
+  its whole-row estimate at that limit. An explicit projection charges each selected column for the page, including
+  repeated columns. Sorting keys also reserves space for the delta map, even for a small page.
+- After a checkpoint and reopen, primary-key lookups and ranges reserve 256 bytes per candidate for row overhead.
+  Before decoding a segment row, the reader charges its actual byte length from the verified row offsets, not the
+  sum of the column limits. A short title still costs only its stored size to decode, even with `maxBytes: 65536n`.
+  An unfiltered range in primary-key order can stop after the requested prefix and one lookahead if the row cap
+  permits. Offsets, filters and sorts can require more rows. An explicit projection is charged separately.
+- A scan (`AccScan`) budgets the entire table, not just the page. It checks `maxRows` against the live row count
+  and reserves the segment's full data span before materializing rows, including those hidden by updates or deletes.
+
+On `limit-exceeded` (status `205`), try a narrower primary-key range. Projecting fewer columns reduces output
+charges but does not reduce the cost of decoding segment rows.
+
+**Batch deletes are strict, not idempotent.** [`db.write(ops)`](../ext/db_mobile/web/index.d.ts) applies operations
+in order. Each `{ kind: 'delete', tableId, pk }` must find a row after accounting for earlier operations in the batch.
+A missing key, including a second delete of the same key without reinserting it, rejects the entire batch with
+`AlienDBError` (`code: 'not-found'`, `status: 912`). No operation in that batch commits.
+
+For delete-if-present behavior, deduplicate keys and use `db.get(tableId, pk)` to omit absent rows. Another writer
+can still remove a row between the read and the write. On `912`, recheck the keys and retry the whole corrected batch.
+Do not treat a rejected batch as success: the other writes still need to run.
 
 ### 3.2 iOS and macOS (SwiftPM + XCFramework)
 

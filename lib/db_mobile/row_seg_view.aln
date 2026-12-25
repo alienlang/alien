@@ -23,7 +23,7 @@
     row-seg-range row-seg-range-vcache
     row-seg-materialize-table
     row-seg-materialize-overlay-vcache
-    row-seg-range-overlay row-seg-range-overlay-budgeted-vcache
+    row-seg-range-overlay row-seg-range-overlay-budgeted-vcache row-seg-range-metered-vcache
     mig-append-col mig-vec-append-i64 mig-vec-append-lim mig-null-col-per-row-bytes
     mig-rebuild-rows-null rows->put-ops)
 
@@ -56,7 +56,7 @@
 
   ;; For a complete block result, forward all three metadata fields from that same binding.
   (defmacro with-block (name result body)
-    `(with-cached-block ,name ,result (vv/vblkresult-vcache ,result) (vv/vblkresult-dirty ,result) ,body))
+    `(with-read ,name ,result nil ,body))
 
   ;; ADRS v2 format version tag.
   (def- ADRS-V2-VERSION () -> i64 2)
@@ -210,9 +210,7 @@
   ;; Build an error VblkResult threading verified-cache progress, dirty flag, and optional corrupt VerifiedSegId.
   (def- (vblk-err a) ((vc vv/VerifiedCache) (dirty bool) (cid (? vv/VerifiedSegId)) (e cd/CodecErr))
       -> (vv/VblkResult (res/Result a cd/CodecErr))
-    (if (fx< (if (null cid) 0 (len (vv/vv-segid-seg-key cid))) 0)
-      (vblk-err vc dirty cid e)
-      (vv/make-vblkresult vc dirty cid (res/Err e))))
+    (vv/vv-vblk-err vc dirty cid e ""))
 
   ;; Forward an error from an earlier VblkResult preserving its vcache, merged dirty flag, and corrupt-id.
   (def- (vblk-fwd a b) ((r (vv/VblkResult (res/Result a cd/CodecErr))) (dirty bool) (e cd/CodecErr))
@@ -280,15 +278,12 @@
                ((res/Err _) (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload)))
                ((res/Ok crow) (vv/make-vblkresult vc1 d1 nil (res/Ok crow))))))))))
 
-  ;; Decode one row at index idx of td with full verified P5 bounds, canonical DbVal, and schema validation.
-  (def- decode-row-at-vc ((vw vv/VerifiedView) (td RowSegTableDir) (idx i64) (vc vv/VerifiedCache) (dirty bool))
-      -> (vv/VblkResult (res/Result dbt/DbRow cd/CodecErr))
-    (let ((rp (read-pk-vc vw td idx vc dirty)))
-      (with-read pk rp dirty
-        (let ((rs (read-row-span-vc vw td idx (vv/vblkresult-vcache rp) (vv/vblkresult-dirty rp))))
-          (with-read sp rs nil
-            (decode-row-span-vc vw td pk (car sp) (cdr sp)
-                                (vv/vblkresult-vcache rs) (vv/vblkresult-dirty rs)))))))
+  ;; The caller already verified the PK at idx. Validate the span and decode without rereading that PK.
+  (def- decode-row-at-vc ((vw vv/VerifiedView) (td RowSegTableDir) (idx i64) (pk i64)
+                          (vc vv/VerifiedCache) (dirty bool)) -> (vv/VblkResult (res/Result dbt/DbRow cd/CodecErr))
+    (let ((rs (read-row-span-vc vw td idx vc dirty)))
+      (with-block sp rs
+        (decode-row-span-vc vw td pk (car sp) (cdr sp) (vv/vblkresult-vcache rs) (vv/vblkresult-dirty rs)))))
 
   ;; Binary search tables vector for exact tid (100% tail-recursive).
   (def- find-table-loop ((tbls (vec RowSegTableDir)) (tid i64) (lo i64) (hi i64)) -> (? RowSegTableDir)
@@ -682,7 +677,7 @@
                     (transcode-raw-cols-mv! s s1 end pk (cdr cols) lims pki (fx+ i 1) b3))))))
            (t (values "" 0)))))))
 
-  ;; Direct zero-DbRow validated ADMP OP-GET body encoder for verified row span [o0..o1) (returns Ok "" on non-ASCII fallback).
+  ;; Encode OP-GET from a verified span without a DbRow. Return Ok "" for the non-ASCII fallback.
   (def row-seg-encode-get-at-span ((view RowSegView) (tid i64) (pk i64) (o0 i64) (o1 i64)
                                    (vcache vv/VerifiedCache)) -> (res/Result str cd/CodecErr)
     (let ((td (row-seg-find-table view tid)))
@@ -750,7 +745,7 @@
             ((and has-prev (fx<= pk prev-pk)) (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload)))
             ((fx> pk hi-pk) (vv/make-vblkresult vc1 d1 nil (res/Ok (reverse acc))))
             (t
-             (let ((dr (decode-row-at-vc vw td idx vc1 d1)))
+             (let ((dr (decode-row-at-vc vw td idx pk vc1 d1)))
                (with-block r dr
                  (range-scan-loop-vc vw td (fx+ idx 1) hi-pk limit (fx+ cnt 1) t pk (cons r acc)
                                      (vv/vblkresult-vcache dr) (vv/vblkresult-dirty dr))))))))))
@@ -788,7 +783,7 @@
         (with-cached-block pk rp vc1 d1
           (if (and has-prev (fx<= pk prev-pk))
             (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload))
-            (let ((dr (decode-row-at-vc vw td idx vc1 d1)))
+            (let ((dr (decode-row-at-vc vw td idx pk vc1 d1)))
               (with-block r dr
                 (materialize-loop-vc vw td (fx+ idx 1) t pk (put acc pk r)
                                      (vv/vblkresult-vcache dr) (vv/vblkresult-dirty dr)))))))))
@@ -831,81 +826,86 @@
                  (m2 (apply-delta-loop (map-keys delta) delta m1)))
             (vv/make-vblkresult (vv/vblkresult-vcache rm) (vv/vblkresult-dirty rm) nil (res/Ok m2)))))))
 
-  ;; Collect ascending keys in [lo-pk, hi-pk] from ascending ks, preserving ascending order in O(n) (100% tail-recursive).
-  (def- filter-keys-in-range ((ks (list i64)) (lo-pk i64) (hi-pk i64) (acc (list i64))) -> (list i64)
-    (if (null ks)
-      (reverse acc)
-      (let ((k (car ks)))
-        (cond
-          ((fx> k hi-pk) (reverse acc))
-          ((fx>= k lo-pk) (filter-keys-in-range (cdr ks) lo-pk hi-pk (cons k acc)))
-          (t (filter-keys-in-range (cdr ks) lo-pk hi-pk acc))))))
+  ;; Reuse the sorted key suffix instead of copying all keys in a potentially much larger range.
+  (def- seek-delta ((ks (list i64)) (lo i64)) -> (list i64)
+    (if (or (null ks) (fx>= (car ks) lo)) ks (seek-delta (cdr ks) lo)))
 
-  ;; Take up to limit rows from sorted delta keys dks (100% tail-recursive).
-  (def- take-delta-rows ((dks (list i64)) (delta (map i64 dbt/DbRow)) (limit i64) (cnt i64)
+  ;; Once the segment is exhausted, stop at the upper key or remaining row count.
+  (def- take-delta-rows ((ks (list i64)) (delta (map i64 dbt/DbRow)) (hi i64) (n i64)
                          (acc (list dbt/DbRow))) -> (list dbt/DbRow)
-    (if (or (null dks) (fx>= cnt limit))
-      (reverse acc)
-      (take-delta-rows (cdr dks) delta limit (fx+ cnt 1) (cons (get delta (car dks)) acc))))
+    (if (or (fx<= n 0) (null ks) (fx> (car ks) hi)) (reverse acc)
+      (take-delta-rows (cdr ks) delta hi (fx- n 1) (cons (get delta (car ks)) acc))))
 
-  ;; Two-pointer sorted merge of RowSegView[idx..nrows) and sorted delta keys dks in [lo-pk, hi-pk],
-  ;; threading VerifiedCache and enforcing tombstone-skip budget (100% tail-recursive).
+  ;; Negative skips signal either exhausted budget, never corruption. Preserve verified block progress.
+  (def- range-done ((vc vv/VerifiedCache) (dirty bool) (rows (list dbt/DbRow)) (skips i64) (left i64))
+      -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) cd/CodecErr))
+    (vv/make-vblkresult vc dirty nil (res/Ok (cons rows (cons skips left)))))
+
+  ;; Two-pointer merge. Charge only spans we decode, before reading their payload, even for filtered rows.
   (def- merge-range-loop-vc ((vw vv/VerifiedView) (td RowSegTableDir) (idx i64) (dks (list i64))
-                             (delta (map i64 dbt/DbRow)) (tombs (map i64 bool)) (hi-pk i64) (limit i64) (cnt i64)
-                             (max-skips i64) (skips i64) (has-prev bool) (prev-pk i64) (acc (list dbt/DbRow))
-                             (vc vv/VerifiedCache) (dirty bool))
-      -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) i64) cd/CodecErr))
+                             (delta (map i64 dbt/DbRow)) (tombs (map i64 bool)) (hi-pk i64) (limit i64)
+                             (max-skips i64) (skips i64) (prev-pk (? i64)) (acc (list dbt/DbRow))
+                             (vc vv/VerifiedCache) (dirty bool) (left i64))
+      -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) cd/CodecErr))
     (cond
-      ((fx>= cnt limit) (vv/make-vblkresult vc dirty nil (res/Ok (cons (reverse acc) skips))))
-      ((fx>= idx (rowsegtabledir-nrows td))
-       (vv/make-vblkresult vc dirty nil (res/Ok (cons (take-delta-rows dks delta limit cnt acc) skips))))
+      ((or (fx<= limit 0) (fx>= idx (rowsegtabledir-nrows td)))
+       (range-done vc dirty (take-delta-rows dks delta hi-pk limit acc) skips left))
       (t
        (let* ((rp (read-pk-vc vw td idx vc dirty))
               (vc1 (vv/vblkresult-vcache rp))
               (d1 (vv/vblkresult-dirty rp)))
          (with-cached-block spk rp vc1 d1
            (cond
-             ((and has-prev (fx<= spk prev-pk)) (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload)))
-             ((fx> spk hi-pk)
-              (vv/make-vblkresult vc1 d1 nil (res/Ok (cons (take-delta-rows dks delta limit cnt acc) skips))))
+             ((and (not (null prev-pk)) (fx<= spk prev-pk)) (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload)))
+             ((fx> spk hi-pk) (range-done vc1 d1 (take-delta-rows dks delta hi-pk limit acc) skips left))
              ((has tombs spk)
               (let ((ns (fx+ skips 1)))
                 (if (fx> ns max-skips)
-                  (vv/make-vblkresult vc1 d1 nil (res/Ok (cons nil -1)))
-                  (merge-range-loop-vc vw td (fx+ idx 1) dks delta tombs hi-pk limit cnt
-                                       max-skips ns t spk acc vc1 d1))))
+                  (range-done vc1 d1 nil -1 left)
+                  (merge-range-loop-vc vw td (fx+ idx 1) dks delta tombs hi-pk limit
+                                       max-skips ns spk acc vc1 d1 left))))
              ((and (not (null dks)) (fx<= (car dks) spk))
               (let ((dk (car dks)) (eq? (fx= (car dks) spk)))
-                (merge-range-loop-vc vw td (if eq? (fx+ idx 1) idx) (cdr dks) delta tombs hi-pk limit (fx+ cnt 1)
-                                     max-skips skips (if eq? t has-prev) (if eq? spk prev-pk)
-                                     (cons (get delta dk) acc) vc1 d1)))
+                (merge-range-loop-vc vw td (if eq? (fx+ idx 1) idx) (cdr dks) delta tombs hi-pk (fx- limit 1)
+                                     max-skips skips (if eq? spk prev-pk)
+                                     (cons (get delta dk) acc) vc1 d1 left)))
              (t
-              (let ((dr (decode-row-at-vc vw td idx vc1 d1)))
-                (with-block r dr
-                  (merge-range-loop-vc vw td (fx+ idx 1) dks delta tombs hi-pk limit (fx+ cnt 1) max-skips skips
-                                       t spk (cons r acc)
-                                       (vv/vblkresult-vcache dr) (vv/vblkresult-dirty dr)))))))))))
+              (let ((rs (read-row-span-vc vw td idx vc1 d1)))
+                (with-block sp rs
+                  (let ((rem (fx- left (fx- (cdr sp) (car sp))))
+                        (vc2 (vv/vblkresult-vcache rs)) (d2 (vv/vblkresult-dirty rs)))
+                    (if (fx< rem 0) (range-done vc2 d2 nil -1 rem)
+                      (let ((dr (decode-row-span-vc vw td spk (car sp) (cdr sp) vc2 d2)))
+                        (with-block r dr
+                          (merge-range-loop-vc vw td (fx+ idx 1) dks delta tombs hi-pk (fx- limit 1)
+                            max-skips skips spk (cons r acc) (vv/vblkresult-vcache dr)
+                            (vv/vblkresult-dirty dr) rem))))))))))))))
 
-  ;; Query up to limit live rows in [lo-pk, hi-pk] merging RowSegView + delta + tombstones with a skip cap,
-  ;; threading VerifiedCache cleanly across every block verification.
+  ;; Return (live rows . (skips . remaining decode bytes)). Only segment rows consume the decode budget.
+  (def row-seg-range-metered-vcache ((view (? RowSegView)) (tid i64) (delta (map i64 dbt/DbRow))
+                                    (tombs (map i64 bool)) (lo-pk i64) (hi-pk i64) (limit i64)
+                                    (max-skips i64) (left i64) (vcache vv/VerifiedCache))
+      -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) cd/CodecErr))
+    (if (or (fx> lo-pk hi-pk) (fx<= limit 0)) (range-done vcache nil nil 0 left)
+      (let ((dks (seek-delta (map-keys delta) lo-pk))
+            (td (if (null view) nil (row-seg-find-table view tid))))
+        (if (or (null view) (null td) (fx= (rowsegtabledir-nrows td) 0))
+          (range-done vcache nil (take-delta-rows dks delta hi-pk limit nil) 0 left)
+          (let ((vw (rowsegview-vv view)))
+            (bind (start ok vc1 d1 cid)
+                  (vv/vv-bsearch-lower-i61 vw vcache (rowsegtabledir-pk-off td) (rowsegtabledir-nrows td) lo-pk)
+              (if (not ok) (vblk-err vc1 d1 cid (cd/CodecBadPayload))
+                (merge-range-loop-vc vw td start dks delta tombs hi-pk limit max-skips 0 nil nil vc1 d1 left))))))))
+
+  ;; Keep the skip-only API for callers without a query heap limit.
   (def row-seg-range-overlay-budgeted-vcache ((view (? RowSegView)) (tid i64) (delta (map i64 dbt/DbRow))
                                               (tombs (map i64 bool)) (lo-pk i64) (hi-pk i64) (limit i64)
                                               (max-skips i64) (vcache vv/VerifiedCache))
       -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) i64) cd/CodecErr))
-    (if (or (fx> lo-pk hi-pk) (fx<= limit 0))
-      (vv/make-vblkresult vcache nil nil (res/Ok (cons nil 0)))
-      (let ((dks (filter-keys-in-range (map-keys delta) lo-pk hi-pk nil)))
-        (if (null view)
-          (vv/make-vblkresult vcache nil nil (res/Ok (cons (take-delta-rows dks delta limit 0 nil) 0)))
-          (let ((td (row-seg-find-table view tid)))
-            (if (or (null td) (fx= (rowsegtabledir-nrows td) 0))
-              (vv/make-vblkresult vcache nil nil (res/Ok (cons (take-delta-rows dks delta limit 0 nil) 0)))
-              (let ((vw (rowsegview-vv view)))
-                (bind (start ok vc1 d1 cid)
-                      (vv/vv-bsearch-lower-i61 vw vcache (rowsegtabledir-pk-off td) (rowsegtabledir-nrows td) lo-pk)
-                  (if (not ok)
-                    (vblk-err vc1 d1 cid (cd/CodecBadPayload))
-                    (merge-range-loop-vc vw td start dks delta tombs hi-pk limit 0 max-skips 0 nil 0 nil vc1 d1))))))))))
+    (let ((rr (row-seg-range-metered-vcache view tid delta tombs lo-pk hi-pk limit max-skips (dbt/DB-U60-MAX) vcache)))
+      (with-block pr rr
+        (vv/make-vblkresult (vv/vblkresult-vcache rr) (vv/vblkresult-dirty rr) nil
+                            (res/Ok (cons (car pr) (car (cdr pr))))))))
 
   ;; Compatibility wrapper for eager views: budgeted overlay range query.
   (def- row-seg-range-overlay-budgeted ((view (? RowSegView)) (tid i64) (delta (map i64 dbt/DbRow))
@@ -1305,7 +1305,8 @@
 
   ;; Single-pass delta-only encoder over sorted PK list ks: validates & pushes PKs, rel-offs, and rows in 1 pass.
   (def- enc-delta-vec-loop ((ks (list i64)) (i i64) (delta (map i64 dbt/DbRow))
-                            (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf)) -> (res/Result (pair str (pair i32-vec str)) cd/CodecErr)
+                            (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf))
+      -> (res/Result (pair str (pair i32-vec str)) cd/CodecErr)
     (if (null ks)
       (res/Ok (cons (strbuf-to-str pk-sb) (cons (i32-vec-set offs i (strbuf-len dat-sb)) (strbuf-to-str dat-sb))))
       (let* ((pk (car ks))

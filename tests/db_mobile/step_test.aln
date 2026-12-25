@@ -52,6 +52,18 @@
   (let ((o (fstep/full-step-raw st (enc-req op body))))
     (cons (fstep/fullstepout-state o) (dec-resp (fstep/fullstepout-resp o)))))
 
+;; A row limit of one in the wire spec must not truncate COUNT(*) on the reopened two-key segment.
+(def- segment-count-ok ((st core/CoreState)) -> bool
+  (let* ((range (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 2))))
+         (page (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 1))))
+         (ops (pr/MvList (vec (pr/MvList (vec (pr/MvInt 0))))))
+         (spec (pr/MvList (vec (pr/MvInt 1) range (pr/MvNull) (pr/MvNull) (pr/MvNull) page
+                               (pr/MvNull) (pr/MvInt 1) ops)))
+         (msg (cdr (c-call st (pr/OP-QUERY) spec)))
+         (xs (sc/mv-as-list (pr/msg-body msg))))
+    (and (fx= (pr/msg-code msg) (sc/STATUS-OK)) (not (null xs)) (fx= (vec-len xs) 5)
+         (equal (vec-ref xs 2) (pr/MvList (vec (pr/MvList (vec (pr/MvInt 0) (pr/MvList (vec (pr/MvInt 2)))))))))))
+
 ;; Build a column descriptor MvList: [col-id, name, type-tag, nullable, has-mb, mb, has-rng, lo, hi].
 (def- col-mv ((cid i64) (nm str) (tt i64) (nul bool) (mb i64)) -> pr/Mv
   (pr/MvList (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tt) (pr/MvBool nul)
@@ -471,6 +483,7 @@
          (chk "b-sees-a-row" (list-bool (cdr b-has-1) 0))
          (chk "ckpt-has-adrg" (and (fx= (pr/msg-code (cdr ckb)) (sc/STATUS-OK)) (not (equal reg-nm ""))))
          (chk "ckpt-reopen-sees-row" (list-bool (cdr cb-get1) 0))
+         (chk "segment count ignores row page limit" (segment-count-ok cb9))
          (chk "ckpt-reopen-group-confirmed" (fx= (pr/msg-code (cdr cb-pass)) (sc/STATUS-OK)))
          (chk "abort-0" (fx= (list-int (cdr cb-ab) 0) 0)))))
 
