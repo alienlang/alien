@@ -1,11 +1,16 @@
 ;;; tools/scripts/history/bench_history_a64.aln -- Real-hardware aarch64_* suites for bench_history.aln.
-;;; Rows live in suites_summary.jsonl and are appended by hand from hardware runs.
-;;; Each (suite, host_profile, platform) is its own series, so an Apple Silicon row
-;;; is never compared with ARM64 Linux or x86-64, not even for #1 rival flips.
+;;; Rows live in suites_summary.jsonl: --record ingests real-hardware AArch64 JSON files
+;;; idempotently (failing closed on qemu != false, non-aarch64 arch, non-empty/unknown skips,
+;;; emulated CPUs, unresolved commit_sha, or same-SHA payload conflicts), while --backfill
+;;; preserves existing hardware rows intact. Each (suite, host_profile, platform) is its own
+;;; series, so Apple Silicon is never compared with ARM64 Linux or x86-64.
 
 (module bench_history_a64
-  (export row-problem metric-specs preserved check history print-summary)
+  (export row-problem metric-specs preserved check history print-summary plan-live-update
+          overlay-dirty-preview dirty-paths git-dirty-bench-set tracked-bench-dirty-p
+          needs-chrono-merge-p merge-into-ledger)
   (import sjson :as j)
+  (import sh :as sh)
 
   ;; Same shape as bench_history MetricSpec: #(id section key higher-better kind host-independent).
   (type Spec (tuple str str str bool sym bool))
@@ -86,11 +91,13 @@
     (and (not (null needles))
          (or (fx>= (string-find s (car needles) 0) 0) (has-any-p s (cdr needles)))))
 
-  ;; A cohort host must name one AArch64 CPU, never a bare architecture or an x86 part.
+  ;; A cohort host must name one real AArch64 CPU, never a bare arch, x86 part, or emulator.
+  ;; Keeps "Apple M4 Pro (Virtual)" valid while rejecting "QEMU Virtual CPU" and other emulators.
   (def- arm-host-p ((raw str)) -> bool
     (let ((host (norm-host raw)))
       (not (or (member host '("" "unknown" "arm" "aarch64" "arm64"))
-               (has-any-p host '("x86" "amd" "epyc" "intel" "xeon"))))))
+               (has-any-p host '("x86" "amd" "epyc" "intel" "xeon"
+                                 "qemu" "tcg" "emulat" "virt-" "bochs" "rosetta" "box64" "fex"))))))
 
   ;; An explicit target must be a known platform that agrees with the CPU string.
   (def- (target-ok-p v) ((rec (map str v))) -> bool
@@ -133,24 +140,56 @@
           (let ((why (metrics-problem entry (map-keys entry) (car names))))
             (if (equal why "") (workloads-problem wls (cdr names)) why))))))
 
+  ;; True iff optional gate count field key is absent or an integer in [0, tot].
+  (def- (opt-count-ok-p v) ((rec (map str v)) (key str) (tot i64)) -> bool
+    (or (not (has rec key))
+        (let ((c (get rec key)))
+          (and (fixnump c) (fx>= c 0) (fx<= c tot)))))
+
+  ;; True iff optional positive integer metadata field key is absent or in [1, 1000000].
+  (def- (opt-meta-pos-ok-p v) ((rec (map str v)) (key str)) -> bool
+    (or (not (has rec key))
+        (let ((c (get rec key)))
+          (and (fixnump c) (fx>= c 1) (fx<= c 1000000)))))
+
+  ;; True iff optional non-negative integer metadata field key is absent or in [0, 1000000].
+  (def- (opt-meta-nn-ok-p v) ((rec (map str v)) (key str)) -> bool
+    (or (not (has rec key))
+        (let ((c (get rec key)))
+          (and (fixnump c) (fx>= c 0) (fx<= c 1000000)))))
+
   ;; Why an aarch64_* row is unusable, or "" (also "" for every other suite).
   (def (row-problem v) ((rec (map str v))) -> str
     (if (not (suite-p rec)) ""
-      (let ((wls (j/jget-map rec "workloads" (map))))
+      (let* ((wls (j/jget-map rec "workloads" (map)))
+             (nw (len wls)))
         (cond
           ((not (equal (j/jget-str rec "arch" "") "aarch64")) "expected arch=aarch64")
           ((not (and (has rec "qemu") (j/json-false-p (get rec "qemu")))) "expected qemu=false")
           ((not (and (has rec "skips") (no-skips-p (get rec "skips")))) "expected empty skips")
           ((not (arm-host-p (j/jget-str rec "host_profile" ""))) "host_profile must name an AArch64 CPU")
           ((not (target-ok-p rec)) "target is unknown or contradicts host_profile")
-          ((fx= (len wls) 0) "expected a non-empty workloads map")
-          ((and (has rec "total") (not (equal (get rec "total") (len wls))))
+          ((fx= nw 0) "expected a non-empty workloads map")
+          ((and (has rec "total")
+                (let ((tot (get rec "total"))) (not (and (fixnump tot) (fx= tot nw)))))
            "total does not match the workload count")
+          ((not (opt-meta-pos-ok-p rec "rounds")) "rounds must be an integer in [1, 1000000]")
+          ((not (opt-meta-pos-ok-p rec "trials")) "trials must be an integer in [1, 1000000]")
+          ((not (opt-meta-nn-ok-p rec "acr_rounds")) "acr_rounds must be an integer in [0, 1000000]")
+          ((not (opt-meta-nn-ok-p rec "acr_trials")) "acr_trials must be an integer in [0, 1000000]")
+          ((not (opt-count-ok-p rec "ratchet_fail_count" nw))
+           "ratchet_fail_count must be an integer in [0, total]")
+          ((not (opt-count-ok-p rec "noise_fail_count" nw))
+           "noise_fail_count must be an integer in [0, total]")
           (t (workloads-problem wls (map-keys wls)))))))
 
   ;; Coerces a value into the record's polymorphic value type (mirrors lib/sjson.aln).
   (def- (jnode input output) ((value input)) -> output
     (let ((k 1)) (vec-ref (vec 0 value) k)))
+
+  ;; Inserts (key, val) into polymorphic map m.
+  (def- (tput k v) ((key str) (val k) (m (map str v))) -> (map str v)
+    (put m key (jnode val)))
 
   ;; Adds "<workload>.<metric>" entries for one workload to the flat map.
   (def- (flatten-metrics v) ((entry (map str v)) (names (list str)) (prefix str) (out (map str v)))
@@ -228,25 +267,88 @@
                  (flat (put r "a64_flat" (jnode (flatten-loop wls (map-keys wls) (map))))))
             (group (cdr recs) (put m k (cons flat (get m k))) (if (has m k) keys (cons k keys))))))))
 
+  ;; Tail-recursive helper filtering aarch64_* rows preserving original ledger order.
+  (def- (preserved-loop v) ((recs (list (map str v))) (acc (list (map str v)))) -> (list (map str v))
+    (if (null recs)
+      (reverse acc)
+      (let ((r (car recs)))
+        (preserved-loop (cdr recs) (if (suite-p r) (cons r acc) acc)))))
+
   ;; aarch64_* rows exactly as stored: --backfill cannot rebuild hardware runs from git.
   (def (preserved v) ((recs (list (map str v)))) -> (list (map str v))
-    (cond ((null recs) nil)
-          ((suite-p (car recs)) (cons (car recs) (preserved (cdr recs))))
-          (t (preserved (cdr recs)))))
+    (preserved-loop recs nil))
 
   ;; Pushes xs onto acc in reverse, so concatenating all series stays linear.
   (def- (push-all v) ((xs (list (map str v))) (acc (list (map str v)))) -> (list (map str v))
     (if (null xs) acc (push-all (cdr xs) (cons (car xs) acc))))
 
-  ;; Concatenates #(step best notes) from the engine over every series.
+  ;; Builds one P1 invariant finding map for an AArch64 series row.
+  (def- (mk-a64-p1 v) ((series str) (rec (map str v)) (metric str) (reason str) (cur-val f64))
+    -> (map str v)
+    (->> (map)
+      (tput "severity" "P1")
+      (tput "reason" reason)
+      (tput "series" series)
+      (tput "metric" metric)
+      (tput "mode" "step")
+      (tput "host_profile" (j/jget-str rec "host_profile" "unknown"))
+      (tput "cross_host" (j/json-bool nil))
+      (tput "cur_sha" (j/jget-str rec "sha" ""))
+      (tput "cur_ts" (j/jget-str rec "ts_utc" ""))
+      (tput "cur_val" cur-val)
+      (tput "ref_sha" (j/jget-str rec "sha" ""))
+      (tput "ref_ts" (j/jget-str rec "ts_utc" ""))
+      (tput "ref_val" 0.0)
+      (tput "regression_pct" 100.0)))
+
+  ;; Evaluates ratchet_fail_count / noise_fail_count invariants on one AArch64 row.
+  (def- (row-gate-findings v) ((name str) (row (map str v))) -> (list (map str v))
+    (let* ((rf (j/jget-int row "ratchet_fail_count" 0))
+           (nf (j/jget-int row "noise_fail_count" 0))
+           (f1 (if (fx> rf 0)
+                 (list (mk-a64-p1 name row "ratchet_fail_count" "a64_ratchet_floor_failed" (f64 rf)))
+                 nil)))
+      (if (fx> nf 0)
+        (cons (mk-a64-p1 name row "noise_fail_count" "a64_noise_gate_failed" (f64 nf)) f1)
+        f1)))
+
+  ;; Tail-recursive helper collecting ratchet/noise gate findings on the tail row and every dirty preview.
+  (def- (series-gate-findings-loop v) ((name str) (rows (list (map str v))) (acc (list (map str v))))
+    -> (list (map str v))
+    (if (null rows)
+      (reverse acc)
+      (let ((r (car rows))
+            (rest (cdr rows)))
+        (series-gate-findings-loop name rest
+                                   (if (or (null rest) (j/jget-bool r "dirty" nil))
+                                     (push-all (row-gate-findings name r) acc)
+                                     acc)))))
+
+  ;; Checks ratchet_fail_count / noise_fail_count on the chronological tail row PLUS every
+  ;; dirty=true preview row of one AArch64 series so an older failing dirty preview is never
+  ;; masked by a newer passing row (timing-only slowdowns remain evaluated on the tip).
+  (def- (series-gate-findings v) ((name str) (rows (list (map str v)))) -> (list (map str v))
+    (series-gate-findings-loop name rows nil))
+
+  ;; Collects historical gate invariant findings across all rows of one AArch64 series.
+  (def- (series-gate-history v) ((name str) (rows (list (map str v))) (acc (list (map str v))))
+    -> (list (map str v))
+    (if (null rows)
+      acc
+      (series-gate-history name (cdr rows) (push-all (row-gate-findings name (car rows)) acc))))
+
+  ;; Concatenates #(step best notes) from the engine plus gate invariants over every series.
   (def- (check-loop v) ((groups (list (pair str (list (map str v)))))
                         (eval (fn (str str (list (map str v)))
                                   (tuple (list (map str v)) (list (map str v)) (list (map str v)))))
                         (step (list (map str v))) (best (list (map str v))))
     -> (tuple (list (map str v)) (list (map str v)))
     (if (null groups) (vec (reverse step) (reverse best))
-      (let ((res (funcall eval (car (car groups)) "aarch64" (cdr (car groups)))))
-        (check-loop (cdr groups) eval (push-all (at res 0) step) (push-all (at res 1) best)))))
+      (let* ((name (car (car groups)))
+             (rows (cdr (car groups)))
+             (res (funcall eval name "aarch64" rows))
+             (gfs (series-gate-findings name rows)))
+        (check-loop (cdr groups) eval (push-all gfs (push-all (at res 0) step)) (push-all (at res 1) best)))))
 
   ;; Step and all-time-best findings across all series, using the caller's engine.
   (def (check v) ((recs (list (map str v)))
@@ -255,15 +357,17 @@
     -> (tuple (list (map str v)) (list (map str v)))
     (check-loop (group recs (map) nil) eval nil nil))
 
-  ;; Concatenates the caller's historical scan over every series.
+  ;; Concatenates the caller's historical scan plus row gate invariants over every series.
   (def- (history-loop v) ((groups (list (pair str (list (map str v)))))
                           (scan (fn (str str (list (map str v)) (map str (map str v)) (? (map str v)) (list (map str v)))
                                 (list (map str v))))
                           (acc (list (map str v))))
     -> (list (map str v))
     (if (null groups) (reverse acc)
-      (history-loop (cdr groups) scan
-                    (push-all (funcall scan (car (car groups)) "aarch64" (cdr (car groups)) (map) nil nil) acc))))
+      (let* ((name (car (car groups)))
+             (rows (cdr (car groups)))
+             (mfs (funcall scan name "aarch64" rows (map) nil nil)))
+        (history-loop (cdr groups) scan (series-gate-history name rows (push-all mfs acc))))))
 
   ;; Every historical step finding across all series.
   (def (history v) ((recs (list (map str v)))
@@ -282,7 +386,7 @@
     (if (null fs) acc
       (count-sev (cdr fs) sev (if (equal (j/jget-str (car fs) "severity" "") sev) (fx+ acc 1) acc))))
 
-  ;; Prints one trajectory line per series with its open drift counts.
+  ;; Prints one trajectory line per series with its open drift and latest gate P1 counts.
   (def- (summary-loop v) ((groups (list (pair str (list (map str v)))))
                           (eval (fn (str str (list (map str v)))
                                     (tuple (list (map str v)) (list (map str v)) (list (map str v))))))
@@ -293,13 +397,15 @@
              (first (car rows))
              (latest (car (reverse rows)))
              (drifts (at (funcall eval name "aarch64" rows) 1))
+             (gp1 (count-sev (series-gate-findings name rows) "P1" 0))
              (p0 (count-sev drifts "P0" 0))
              (p1 (count-sev drifts "P1" 0)))
         (print (cat "  " name " (" (str (length rows)) " snapshots, " (day first) " to " (day latest)
                     "): latest=" (j/jget-str latest "sha" "")
                     " workloads=" (str (len (j/jget-map latest "workloads" (map))))
                     " metrics=" (str (len (j/jget-map latest "a64_flat" (map))))
-                    " | open drift vs best: P0=" (str p0) " P1=" (str p1)))
+                    " | open drift vs best: P0=" (str p0) " P1=" (str p1)
+                    (if (fx> gp1 0) (cat " | gate P1=" (str gp1)) "")))
         (summary-loop (cdr groups) eval))))
 
   ;; --summary lines for every series.
@@ -307,4 +413,1331 @@
                           (eval (fn (str str (list (map str v)))
                                     (tuple (list (map str v)) (list (map str v)) (list (map str v))))))
     -> i64 !io
-    (summary-loop (group recs (map) nil) eval)))
+    (summary-loop (group recs (map) nil) eval))
+
+  ;; ===========================================================================
+  ;; Live real-hardware AArch64 JSON ingestion for --record (fail-closed on qemu)
+  ;; ===========================================================================
+
+  ;; True iff every byte from i onward is lowercase ASCII hex [0-9a-f].
+  (def- hex-from-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte s i)))
+          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+               (hex-from-p s (fx+ i 1) n)))))
+
+  ;; True iff s is a 40-char lowercase hexadecimal commit SHA.
+  (def- sha40-p ((s str)) -> bool
+    (and (fx= (len s) 40) (hex-from-p s 0 40)))
+
+  ;; Trims leading and trailing ASCII whitespace from s.
+  (def- trim-s ((s str)) -> str
+    (let* ((lo (skip-ws s 0))
+           (hi (drop-ws s lo (len s))))
+      (if (and (fx= lo 0) (fx= hi (len s))) s (sub s lo hi))))
+
+  ;; Replaces ASCII control bytes (< 32) with spaces for clean single-line subjects.
+  (def- clean-subj-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (trim-s (strbuf-to-str sb))
+      (let ((b (byte s i)))
+        (clean-subj-loop s (fx+ i 1) n (strbuf-push-byte! sb (if (fx< b 32) 32 b))))))
+
+  ;; Sanitizes a commit subject into trimmed single-line ASCII.
+  (def- clean-subj ((s str)) -> str
+    (clean-subj-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Casts a checked JSON map node into (map str v) for strict-typed map lookups.
+  (def- (as-jmap v) ((x v)) -> (map str v)
+    (jnode x))
+
+  ;; Casts a checked JSON array node into (vec v) for strict-typed vector indexing.
+  (def- (as-jvec v) ((x v)) -> (vec v)
+    (jnode x))
+
+  ;; Positive finite f64 from map m at key, or nil if absent/non-positive/non-finite.
+  (def- (jpos v) ((m v) (key str)) -> (? f64)
+    (if (not (mapp m))
+      nil
+      (let ((x (get (as-jmap m) key)))
+        (if (measured-p x) (f64 x) nil))))
+
+  ;; Multiplier converting time_unit into milliseconds, or nil if unknown.
+  (def- unit-to-ms ((u str)) -> (? f64)
+    (cond ((equal u "ns") 1.0e-6)
+          ((equal u "us") 1.0e-3)
+          ((or (equal u "ms") (equal u "")) 1.0)
+          ((equal u "s") 1.0e3)
+          (t nil)))
+
+  ;; Rounds positive finite f64 x to d decimal places (3 or 6) when safely inside i64 range.
+  (def- round-dec ((x f64) (d i64)) -> f64
+    (let* ((p (if (fx= d 6) 1000000.0 1000.0))
+           (s (f64+ (f64* x p) 0.5)))
+      (if (and (f64= (f64- s s) 0.0) (f64> s 0.0) (f64< s 4.5e18))
+        (f64/ (f64 (f64->int (f64-floor s))) p)
+        x)))
+
+  ;; Rounds millisecond timings to 3 decimals (or 6 decimals for sub-10us values < 0.01 ms).
+  (def- round-ms ((x f64)) -> f64
+    (if (f64< x 0.01) (round-dec x 6) (round-dec x 3)))
+
+  ;; Parses positive integer decimal string s[i..n) into 1..65536, or 0 on invalid/zero/overflow.
+  (def- parse-pos-count-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          0
+          (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
+            (if (fx> nxt 65536) 0 (parse-pos-count-loop s (fx+ i 1) n nxt)))))))
+
+  ;; Parses uppercase T<n> tier map key into positive integer 1..65536, or 0 if invalid/lowercase.
+  (def- parse-upper-tier-key ((name str)) -> i64
+    (if (and (fx> (len name) 1) (fx= (byte name 0) 84))
+      (parse-pos-count-loop name 1 (len name) 0)
+      0))
+
+  ;; Parses T<n> or t<n> scaling arm name into positive integer thread count 1..65536, or 0 if invalid.
+  ;; Rejects T0 / T00 and non-scaling names.
+  (def- parse-thread-arm ((name str)) -> i64
+    (if (and (fx> (len name) 1)
+             (or (fx= (byte name 0) 84) (fx= (byte name 0) 116)))
+      (parse-pos-count-loop name 1 (len name) 0)
+      0))
+
+  ;; True iff x is an exact positive integer in [1, 65536].
+  (def- (sane-pos-int-p v) ((x v)) -> bool
+    (and (fixnump x) (fx> x 0) (fx<= x 65536)))
+
+  ;; True iff expected_threads vector contains only distinct positive integers in [1, 65536].
+  (def- (expected-threads-ok-p v) ((xs (vec v)) (i i64) (n i64) (seen (map i64 bool))) -> bool
+    (or (fx>= i n)
+        (let ((e (at xs i)))
+          (and (sane-pos-int-p e)
+               (let ((k (jnode e)))
+                 (and (not (has seen k))
+                      (expected-threads-ok-p xs (fx+ i 1) n (put seen k t))))))))
+
+  ;; True iff lowercase key lk names a positive CPU/thread count metadata field.
+  (def- pos-count-key-p ((lk str)) -> bool
+    (or (equal lk "cpu_count") (equal lk "cpus") (equal lk "logical_cpus")
+        (equal lk "physical_cpus") (equal lk "host_physical_cores")
+        (equal lk "host_logical_cores") (equal lk "threads") (equal lk "workers")))
+
+  ;; True iff key k has tier-key syntax (T/t followed by digit, '+', or '-'), excluding valid
+  ;; lowercase canonical metric keys like t1_ms / t4_ms / t8_vs_t1.
+  ;; Catches T0, t0, T-1, T+4, T1a, T999999 while ignoring English keys like target/time_unit/trials.
+  (def- tier-key-candidate-p ((k str)) -> bool
+    (and (fx> (len k) 1)
+         (or (fx= (byte k 0) 84) (fx= (byte k 0) 116))
+         (let ((b1 (byte k 1)))
+           (or (fx= b1 45) (fx= b1 43) (and (fx>= b1 48) (fx<= b1 57))))
+         (not (and (fx= (byte k 0) 116) (not (eq (cdr (direction k)) 'unknown))))))
+
+  ;; Explicit whitelist of accepted passing/WIP status values across live AArch64/multicore JSONs.
+  ;; Rejects "failure", "failed", "error", "timeout", "skip", "skipped", and any unknown status.
+  (def- valid-status-p ((raw str)) -> bool
+    (not (null (member (norm-host raw)
+                       '("ok" "pass" "passed" "target_met" "ratchet_met" "below_ratchet"
+                         "stall_active_wip" "wip" "active_wip")))))
+
+  ;; True iff x is a positive exact fixnum in [1, 1000000] (safe before any fx arithmetic; rejects 2^60/floats/strings).
+  (def- (meta-pos-int-p v) ((x v)) -> bool
+    (and (fixnump x) (fx>= x 1) (fx<= x 1000000)))
+
+  ;; True iff claimed speedup s agrees with median-derived ref = t1 / tn within symmetric 5% (+1e-12 inclusive ULP).
+  (def- scale-consistent-p ((s f64) (t1 f64) (tn f64)) -> bool
+    (let* ((ref (f64/ t1 tn))
+           (diff (f64- s ref))
+           (ad (if (f64< diff 0.0) (f64- 0.0 diff) diff)))
+      (not (f64> ad (f64+ (f64* 0.05 ref) 1.0e-12)))))
+
+  ;; Validates timing invariants on any map containing min/med, min_ms/median_ms, or med_min fields.
+  (def- (check-map-timings v) ((m (map str v)) (where str)) -> str
+    (let ((med (jpos m "med"))
+          (lo (jpos m "min"))
+          (mms (jpos m "median_ms"))
+          (loms (jpos m "min_ms"))
+          (mm (jpos m "med_min")))
+      (cond
+        ((and (has m "med") (not (f64p med))) (cat where ": med must be a positive finite number"))
+        ((and (has m "min") (not (f64p lo))) (cat where ": min must be a positive finite number"))
+        ((and (f64p med) (f64p lo) (f64> lo med)) (cat where ": min exceeds med"))
+        ((and (has m "median_ms") (not (f64p mms))) (cat where ": median_ms must be a positive finite number"))
+        ((and (has m "min_ms") (not (f64p loms))) (cat where ": min_ms must be a positive finite number"))
+        ((and (f64p mms) (f64p loms) (f64> loms mms)) (cat where ": min_ms exceeds median_ms"))
+        ((and (has m "med_min") (or (not (f64p mm)) (f64< mm 1.0)))
+         (cat where ": med_min must be a finite number >= 1.0"))
+        ((and (f64p mms) (f64p loms) (f64p mm)
+              (let* ((ratio (f64/ mms loms))
+                     (d (f64- mm ratio))
+                     (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+                (f64> ad 0.010000001)))
+         (cat where ": med_min contradicts median_ms/min_ms by >0.01"))
+        (t ""))))
+
+  ;; Checks any scale_<n>/speedup_<n> key in map m against matching T1 and T<n> tier medians when present.
+  (def- (check-map-scales-loop v) ((m (map str v)) (ks (list str)) (t1-med f64) (where str)) -> str
+    (if (null ks)
+      ""
+      (let* ((k (car ks))
+             (suf (cond ((starts-p k "scale_") (sub k 6 (len k)))
+                        ((starts-p k "speedup_") (sub k 8 (len k)))
+                        (t ""))))
+        (if (or (fx= (len suf) 0) (not (digits-from-p suf 0)))
+          (check-map-scales-loop m (cdr ks) t1-med where)
+          (let* ((tk (cat "T" suf))
+                 (tm (if (has m tk) (get m tk) nil)))
+            (if (not (mapp tm))
+              (check-map-scales-loop m (cdr ks) t1-med where)
+              (let ((tn-med (or (jpos (as-jmap tm) "median_ms") (jpos (as-jmap tm) "med")))
+                    (sv (jpos m k)))
+                (cond
+                  ((not (f64p sv)) (cat where "." k ": must be a positive finite number"))
+                  ((and (f64p tn-med) (not (scale-consistent-p sv t1-med tn-med)))
+                   (cat where "." k ": contradicts T1/" tk " medians (>5% mismatch)"))
+                  (t (check-map-scales-loop m (cdr ks) t1-med where))))))))))
+
+  ;; Validates one (key, val) entry inside any map of an AArch64 results JSON document against
+  ;; provenance invariants and root provenance tuple rprov = #(root-csha root-norm-cpu root-platform).
+  (def- (check-prov-entry v) ((k str) (val v) (where str) (rprov (tuple str str str))) -> str
+    (let ((lk (norm-host k))
+          (rcsha (at rprov 0))
+          (rcpu (at rprov 1))
+          (rplat (at rprov 2)))
+      (cond
+        ((equal lk "qemu")
+         (if (j/json-false-p val) "" (cat where ": qemu must be false (QEMU timings are forbidden)")))
+        ((equal lk "emulated")
+         (if (j/json-false-p val) "" (cat where ": emulated must be false")))
+        ((equal lk "arch")
+         (if (and (stringp val) (equal val "aarch64")) "" (cat where ": arch must be aarch64")))
+        ((equal lk "insn_ok")
+         (if (or (j/json-null-p val) (j/json-true-p val)) "" (cat where ": insn_ok must be true or null")))
+        ((equal lk "status")
+         (if (and (stringp val) (valid-status-p val)) "" (cat where ": status not in accepted whitelist")))
+        ((and (tier-key-candidate-p k) (fx<= (parse-upper-tier-key k) 0))
+         (cat where ": invalid thread tier key " k " (must be uppercase T1..T65536)"))
+        ((fx>= (string-find lk "skip" 0) 0)
+         (cond
+           ((not (or (equal k "skips") (equal k "skipped") (equal k "rivals_skipped")))
+            (cat where ": forbidden or non-canonical skip key " k))
+           ((not (no-skips-p val))
+            (cat where ": non-empty " k))
+           (t "")))
+        ((pos-count-key-p lk)
+         (if (sane-pos-int-p val) "" (cat where ": " k " must be a positive integer in [1, 65536]")))
+        ((or (equal lk "rounds") (equal lk "trials"))
+         (if (meta-pos-int-p val) "" (cat where ": " k " must be an integer in [1, 1000000]")))
+        ((equal lk "expected_threads")
+         (if (and (vecp val) (fx> (len (as-jvec val)) 0)
+                  (expected-threads-ok-p (as-jvec val) 0 (len (as-jvec val)) (map)))
+           ""
+           (cat where ": expected_threads must be a non-empty array of distinct positive integers")))
+        ((equal lk "commit_sha")
+         (if (and (stringp val) (sha40-p (trim-s val)) (equal (trim-s val) rcsha))
+           ""
+           (cat where ": nested commit_sha invalid or conflicts with root")))
+        ((equal lk "target")
+         (if (and (stringp val)
+                  (member val '("aarch64-apple-darwin" "aarch64-linux"))
+                  (or (equal rplat "") (equal val rplat)))
+           ""
+           (cat where ": target invalid or conflicts with root platform")))
+        ((or (equal lk "cpu") (equal lk "hardware") (equal lk "host_profile"))
+         (if (and (stringp val) (arm-host-p val) (equal (norm-host val) rcpu))
+           ""
+           (cat where ": " k " invalid emulator or conflicts with root CPU")))
+        (t ""))))
+
+  ;; Recursively validates every element of vector xs for provenance invariants.
+  (def- (tree-prov-vec v) ((xs (vec v)) (i i64) (n i64) (where str) (rprov (tuple str str str))) -> str
+    (if (fx>= i n)
+      ""
+      (let ((err (tree-prov-val (at xs i) (cat where "[" (str i) "]") rprov)))
+        (if (equal err "") (tree-prov-vec xs (fx+ i 1) n where rprov) err))))
+
+  ;; Recursively validates every key and nested value of map m for provenance, timing, and scale invariants.
+  (def- (tree-prov-map v) ((m (map str v)) (ks (list str)) (where str) (rprov (tuple str str str))) -> str
+    (if (null ks)
+      ""
+      (let* ((k (car ks))
+             (val (get m k))
+             (e1 (check-prov-entry k val where rprov)))
+        (if (not (equal e1 ""))
+          e1
+          (let ((e2 (tree-prov-val val (cat where "." k) rprov)))
+            (if (equal e2 "") (tree-prov-map m (cdr ks) where rprov) e2))))))
+
+  ;; True iff any key in ks matches tier-key-candidate-p (for recursive key-presence mixed-shape detection).
+  (def- has-any-t-key-loop ((ks (list str))) -> bool
+    (and (not (null ks))
+         (or (tier-key-candidate-p (car ks)) (has-any-t-key-loop (cdr ks)))))
+
+  ;; Recursively validates any JSON value (map or vector) for AArch64 provenance, mixed arms+T*, timing, and scale invariants.
+  (def- (tree-prov-val v) ((val v) (where str) (rprov (tuple str str str))) -> str
+    (cond
+      ((mapp val)
+       (let* ((m (as-jmap val))
+              (ks (map-keys m))
+              (et (check-map-timings m where)))
+         (cond
+           ((not (equal et "")) et)
+           ((and (has m "arms") (has-any-t-key-loop ks))
+            (cat where ": ambiguous object carrying both arms and T* tier keys"))
+           (t
+            (let* ((t1 (if (has m "T1") (get m "T1") nil))
+                   (t1-med (if (mapp t1) (or (jpos (as-jmap t1) "median_ms") (jpos (as-jmap t1) "med")) nil))
+                   (es (if (f64p t1-med) (check-map-scales-loop m ks t1-med where) "")))
+              (if (not (equal es ""))
+                es
+                (tree-prov-map m ks where rprov)))))))
+      ((vecp val) (let ((xs (as-jvec val))) (tree-prov-vec xs 0 (len xs) where rprov)))
+      (t "")))
+
+  ;; True iff any arm in arms[] looks like a T<digits> scaling arm name (including T0 so T0 is caught).
+  (def- (any-scaling-arm-p v) ((arms (vec v)) (i i64) (n i64)) -> bool
+    (and (fx< i n)
+         (let ((a (at arms i)))
+           (or (and (mapp a)
+                    (let ((nm (trim-s (or (let ((x (j/jget-str a "arm" ""))) (if (fx> (len x) 0) x nil))
+                                          (j/jget-str a "name" "")))))
+                      (and (fx> (len nm) 1)
+                           (or (fx= (byte nm 0) 84) (fx= (byte nm 0) 116))
+                           (digits-from-p nm 1))))
+               (any-scaling-arm-p arms (fx+ i 1) n)))))
+
+  ;; Validates optional threads/workers fields on scaling arm am against parsed thread count w.
+  (def- (arm-threads-match-p v) ((am (map str v)) (w i64)) -> bool
+    (and (or (not (has am "threads")) (let ((t0 (get am "threads"))) (and (fixnump t0) (fx= t0 w))))
+         (or (not (has am "workers")) (let ((w0 (get am "workers"))) (and (fixnump w0) (fx= w0 w))))))
+
+  ;; Extracts scaling arms (T1/T4/T8...) from arms[] into a workload metric map, or returns error string.
+  (def- (extract-scaling-arms v) ((arms (vec v)) (i i64) (n i64) (scale f64) (where str)
+                                  (out (map str v)) (t1 (? f64)) (t4 (? f64)) (t8 (? f64)))
+    -> (pair sym v)
+    (if (fx>= i n)
+      (cond
+        ((fx= (len out) 0) (cons 'err (jnode (cat where ": no valid scaling arms"))))
+        ((and (f64p t1) (f64p t8))
+         (cons 'ok (jnode (tput "t8_vs_t1" (round-dec (f64/ t1 t8) 3) out))))
+        ((and (f64p t1) (f64p t4))
+         (cons 'ok (jnode (tput "t4_vs_t1" (round-dec (f64/ t1 t4) 3) out))))
+        (t (cons 'ok (jnode out))))
+      (let ((a (at arms i)))
+        (if (not (mapp a))
+          (cons 'err (jnode (cat where ": arm is not an object")))
+          (let* ((am (as-jmap a))
+                 (nm (trim-s (or (let ((x (j/jget-str am "arm" ""))) (if (fx> (len x) 0) x nil))
+                                 (j/jget-str am "name" ""))))
+                 (w (parse-thread-arm nm))
+                 (med (jpos am "med"))
+                 (lo (jpos am "min")))
+            (cond
+              ((fx<= w 0) (cons 'err (jnode (cat where ": invalid scaling arm " nm))))
+              ((not (arm-threads-match-p am w))
+               (cons 'err (jnode (cat where "." nm ": threads/workers contradicts arm count"))))
+              ((or (not (f64p med)) (not (f64p lo)) (f64> lo med))
+               (cons 'err (jnode (cat where "." nm ": invalid positive min/med"))))
+              (t
+               (let ((k (cat "t" (str w) "_ms")))
+                 (if (has out k)
+                   (cons 'err (jnode (cat where ": duplicate arm " nm)))
+                   (extract-scaling-arms arms (fx+ i 1) n scale where
+                                         (tput k (round-ms (f64* med scale)) out)
+                                         (if (fx= w 1) med t1)
+                                         (if (fx= w 4) med t4)
+                                         (if (fx= w 8) med t8)))))))))))
+
+  ;; Scans rival arms[] collecting (name . med) pairs + alien_med.
+  (def- (scan-rival-arms v) ((arms (vec v)) (i i64) (n i64) (where str)
+                             (seen (map str bool)) (alien (? f64)) (rivals (list (pair str f64))))
+    -> (tuple str (? f64) (list (pair str f64)))
+    (if (fx>= i n)
+      (if (f64p alien) (vec "" alien (reverse rivals)) (vec (cat where ": missing alien arm") nil nil))
+      (let ((a (at arms i)))
+        (if (not (mapp a))
+          (vec (cat where ": arm is not an object") nil nil)
+          (let* ((am (as-jmap a))
+                 (nm (norm-host (or (let ((x (j/jget-str am "arm" ""))) (if (fx> (len x) 0) x nil))
+                                    (j/jget-str am "name" ""))))
+                 (med (jpos am "med"))
+                 (lo (jpos am "min")))
+            (cond
+              ((or (fx= (len nm) 0) (fx>= (string-find nm "." 0) 0) (has seen nm))
+               (vec (cat where ": invalid or duplicate arm name " nm) nil nil))
+              ((or (not (f64p med)) (not (f64p lo)) (f64> lo med))
+               (vec (cat where "." nm ": invalid positive min/med") nil nil))
+              ((equal nm "alien")
+               (scan-rival-arms arms (fx+ i 1) n where (put seen nm t) med rivals))
+              (t
+               (scan-rival-arms arms (fx+ i 1) n where (put seen nm t) alien (cons (cons nm med) rivals)))))))))
+
+  ;; Builds metric map for rival-mode workload from alien_med and rival (name . med) pairs.
+  (def- (rival-metrics-loop v) ((rivals (list (pair str f64))) (alien f64) (out (map str v))) -> (map str v)
+    (if (null rivals)
+      out
+      (let ((p (car rivals)))
+        (rival-metrics-loop (cdr rivals) alien (tput (cat "vs_" (car p)) (round-dec (f64/ (cdr p) alien) 3) out)))))
+
+  ;; Validates optional T<n> sub-object timing fields (median_ms, optional min_ms <= median_ms, optional med_min >= 1.0).
+  (def- (mc-tier-problem v) ((tm (map str v)) (where str)) -> str
+    (let ((med (jpos tm "median_ms"))
+          (lo (jpos tm "min_ms"))
+          (mm (jpos tm "med_min")))
+      (cond
+        ((not (f64p med)) (cat where ": missing positive median_ms"))
+        ((and (has tm "min_ms") (or (not (f64p lo)) (f64> lo med)))
+         (cat where ": invalid min_ms (must be >0 and <= median_ms)"))
+        ((and (has tm "med_min") (or (not (f64p mm)) (f64< mm 1.0)))
+         (cat where ": invalid med_min (must be >= 1.0)"))
+        (t ""))))
+
+  ;; True iff x is an exact JSON boolean (true or false).
+  (def- (json-bool-p v) ((x v)) -> bool
+    (or (j/json-true-p x) (j/json-false-p x)))
+
+  ;; True iff tier object tm exhibits noise ratio > 1.08 (via med_min or median_ms / min_ms).
+  (def- (tier-noisy-p v) ((tm (map str v))) -> bool
+    (let ((mm (jpos tm "med_min"))
+          (med (jpos tm "median_ms"))
+          (lo (jpos tm "min_ms")))
+      (cond
+        ((f64p mm) (f64> mm 1.08))
+        ((and (f64p med) (f64p lo)) (f64> (f64/ med lo) 1.08))
+        (t nil))))
+
+  ;; Validates optional workload-level ratchet_ok / noise_ok booleans before shape dispatch.
+  ;; Returns #(err explicit-rfail explicit-nfail).
+  (def- (pre-check-wl-gates v) ((w (map str v)) (where str)) -> (tuple str i64 i64)
+    (let ((bad-rok (and (has w "ratchet_ok") (not (json-bool-p (get w "ratchet_ok")))))
+          (bad-nok (and (has w "noise_ok") (not (json-bool-p (get w "noise_ok"))))))
+      (cond
+        (bad-rok (vec (cat where ": ratchet_ok must be boolean") 0 0))
+        (bad-nok (vec (cat where ": noise_ok must be boolean") 0 0))
+        (t
+         (vec ""
+              (if (and (has w "ratchet_ok") (j/json-false-p (get w "ratchet_ok"))) 1 0)
+              (if (and (has w "noise_ok") (j/json-false-p (get w "noise_ok"))) 1 0))))))
+
+  ;; Extracts tiered T1/T4/T8 workload entry after pre-dispatch gate validation.
+  ;; Cross-checks ratchet_floor_{4,8} even when ratchet_ok=true, and checks tier med_min > 1.08.
+  (def- (extract-tiered-wl v) ((w (map str v)) (where str) (rf0 i64) (nf0 i64))
+    -> (tuple str (map str v) i64 i64)
+    (let* ((m1 (j/jget-map w "T1" (map)))
+           (m4 (j/jget-map w "T4" (map)))
+           (m8 (j/jget-map w "T8" (map)))
+           (e1 (mc-tier-problem m1 (cat where ".T1")))
+           (e4 (mc-tier-problem m4 (cat where ".T4")))
+           (e8 (mc-tier-problem m8 (cat where ".T8")))
+           (s4 (or (jpos w "scale_4") (jpos w "speedup_4")))
+           (s8 (or (jpos w "scale_8") (jpos w "speedup_8")))
+           (bad-f4 (and (has w "ratchet_floor_4") (not (f64p (jpos w "ratchet_floor_4")))))
+           (bad-f8 (and (has w "ratchet_floor_8") (not (f64p (jpos w "ratchet_floor_8"))))))
+      (cond
+        ((not (equal e1 "")) (vec e1 (map) 0 0))
+        ((not (equal e4 "")) (vec e4 (map) 0 0))
+        ((not (equal e8 "")) (vec e8 (map) 0 0))
+        ((or (not (f64p s4)) (not (f64p s8)))
+         (vec (cat where ": missing positive scale_4/speedup_4 or scale_8/speedup_8") (map) 0 0))
+        ((or bad-f4 bad-f8)
+         (vec (cat where ": ratchet_floor_4/ratchet_floor_8 must be positive numbers") (map) 0 0))
+        (t
+         (let ((t1 (or (jpos m1 "median_ms") 0.0))
+               (t4 (or (jpos m4 "median_ms") 0.0))
+               (t8 (or (jpos m8 "median_ms") 0.0)))
+           (if (or (not (scale-consistent-p s4 t1 t4)) (not (scale-consistent-p s8 t1 t8)))
+             (vec (cat where ": scale_4/scale_8 contradicts T1/T4/T8 median_ms (>5% mismatch)") (map) 0 0)
+             (let* ((f4 (jpos w "ratchet_floor_4"))
+                    (f8 (jpos w "ratchet_floor_8"))
+                    (floor-miss (or (and (f64p f4) (f64< s4 f4))
+                                    (and (f64p f8) (f64< s8 f8))))
+                    (tier-noisy (or (tier-noisy-p m1) (tier-noisy-p m4) (tier-noisy-p m8)))
+                    (rf (if (or (fx> rf0 0) floor-miss) 1 0))
+                    (nf (if (or (fx> nf0 0) tier-noisy) 1 0)))
+               (vec "" (->> (map)
+                         (tput "t1_ms" (round-ms t1))
+                         (tput "t4_ms" (round-ms t4))
+                         (tput "t8_ms" (round-ms t8))
+                         (tput "t4_vs_t1" (round-dec s4 3))
+                         (tput "t8_vs_t1" (round-dec s8 3)))
+                    rf nf))))))))
+
+  ;; Extracts one workload entry from arms[] or multicore T1/T4/T8 object format.
+  ;; Validates gates BEFORE shape dispatch and rejects mixed arms + T* by key presence.
+  ;; Returns #(err metrics-map rfail-inc nfail-inc).
+  (def- (extract-one-wl v) ((w (map str v)) (scale f64) (where str)) -> (tuple str (map str v) i64 i64)
+    (let ((g (pre-check-wl-gates w where)))
+      (if (not (equal (at g 0) ""))
+        (vec (at g 0) (map) 0 0)
+        (let* ((rf0 (at g 1))
+               (nf0 (at g 2))
+               (has-arms-key (has w "arms"))
+               (has-t-key (has-any-t-key-loop (map-keys w)))
+               (arms (get w "arms"))
+               (has-arms (and (vecp arms) (fx> (len (as-jvec arms)) 0)))
+               (has-t1 (mapp (get w "T1"))))
+          (cond
+            ((and has-arms-key has-t-key)
+             (vec (cat where ": ambiguous workload carrying both arms and T* tier keys") (map) 0 0))
+            (has-arms
+             (let ((av (as-jvec arms)))
+               (if (any-scaling-arm-p av 0 (len av))
+                 (let ((sr (extract-scaling-arms av 0 (len av) scale where (map) nil nil nil)))
+                   (if (eq (car sr) 'ok) (vec "" (as-jmap (cdr sr)) rf0 nf0) (vec (jnode (cdr sr)) (map) 0 0)))
+                 (let ((sr (scan-rival-arms av 0 (len av) where (map) nil nil)))
+                   (if (not (equal (at sr 0) ""))
+                     (vec (at sr 0) (map) 0 0)
+                     (let ((am (at sr 1)))
+                       (if (not (f64p am))
+                         (vec (cat where ": missing alien arm") (map) 0 0)
+                         (vec "" (rival-metrics-loop (at sr 2) am (tput "alien_ms" (round-ms (f64* am scale)) (map)))
+                              rf0 nf0))))))))
+            (has-t1 (extract-tiered-wl w where rf0 nf0))
+            (t (vec (cat where ": missing arms[] or T1/T4/T8 measurements") (map) 0 0)))))))
+
+  ;; Converts workloads[] array into #(err wmap rfail nfail).
+  (def- (extract-wls-vec v) ((wls (vec v)) (i i64) (n i64) (scale f64) (path str)
+                             (out (map str v)) (rf i64) (nf i64)) -> (tuple str (map str v) i64 i64)
+    (if (fx>= i n)
+      (if (fx= (len out) 0) (vec (cat path ": empty workloads") (map) 0 0) (vec "" out rf nf))
+      (let ((w (at wls i)))
+        (if (not (mapp w))
+          (vec (cat path ": workload entry is not an object") (map) 0 0)
+          (let* ((wm (as-jmap w))
+                 (nm (trim-s (or (let ((a (j/jget-str wm "name" ""))) (if (fx> (len a) 0) a nil))
+                                 (j/jget-str wm "workload" "")))))
+            (cond
+              ((fx= (len nm) 0) (vec (cat path ": workload entry missing name") (map) 0 0))
+              ((has out nm) (vec (cat path ": duplicate workload " nm) (map) 0 0))
+              (t
+               (let ((er (extract-one-wl wm scale (cat path ":" nm))))
+                 (if (not (equal (at er 0) ""))
+                   er
+                   (extract-wls-vec wls (fx+ i 1) n scale path
+                                    (put out nm (jnode (at er 1)))
+                                    (fx+ rf (at er 2)) (fx+ nf (at er 3))))))))))))
+
+  ;; Compares two strings lexicographically (a <= b).
+  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond ((fx>= i na) t)
+          ((fx>= i nb) nil)
+          ((fx< (byte a i) (byte b i)) t)
+          ((fx> (byte a i) (byte b i)) nil)
+          (t (str-le-loop a b (fx+ i 1) na nb))))
+
+  ;; Resolves commit SHA csha in git repo root, returning #(ts_utc subject) or nil if unresolved.
+  (def- git-resolve-commit ((root str) (csha str)) -> (? (tuple str str)) !exec
+    (let ((res (sh/exec-env (list (cons "TZ" "UTC") (cons "LC_ALL" "C"))
+                            (list "git" "-C" root "log" "-1"
+                                  "--date=format-local:%Y-%m-%dT%H:%M:%SZ"
+                                  "--format=%H%x09%cd%x09%s"
+                                  (cat csha "^{commit}"))
+                            "")))
+      (if (not (fx= (at res 0) 0))
+        nil
+        (let* ((ln (trim-s (at res 1)))
+               (t1 (bytes-find-byte-in ln 0 (len ln) 9)))
+          (if (fx< t1 1)
+            nil
+            (let ((t2 (bytes-find-byte-in ln (fx+ t1 1) (len ln) 9)))
+              (if (fx< t2 0)
+                nil
+                (let ((rsha (sub ln 0 t1))
+                      (rts (sub ln (fx+ t1 1) t2))
+                      (rsub (clean-subj (sub ln (fx+ t2 1) (len ln)))))
+                  (if (equal rsha csha) (vec rts rsub) nil)))))))))
+
+  ;; Safely reads an optional non-negative bounded integer field from doc (returns #(err val)).
+  (def- (read-opt-gate-cnt v) ((doc (map str v)) (key str) (tot i64) (path str)) -> (tuple str i64)
+    (if (not (has doc key))
+      (vec "" 0)
+      (let ((x (get doc key)))
+        (if (and (fixnump x) (fx>= x 0) (fx<= x tot))
+          (vec "" (jnode x))
+          (vec (cat path ": " key " must be an integer in [0, " (str tot) "]") 0)))))
+
+  ;; Safely reads an optional positive metadata integer field (rounds/trials) before any fx ops.
+  (def- (read-opt-meta-pos v) ((doc (map str v)) (key str) (path str)) -> (tuple str i64)
+    (if (not (has doc key))
+      (vec "" 0)
+      (let ((x (get doc key)))
+        (if (meta-pos-int-p x)
+          (vec "" (jnode x))
+          (vec (cat path ": " key " must be an integer in [1, 1000000]") 0)))))
+
+  ;; Classifies validated raw workloads node as 'canonical, 'tiered, or 'arms.
+  (def- (classify-wraw v) ((wraw v)) -> sym
+    (cond
+      ((mapp wraw) 'canonical)
+      ((and (vecp wraw) (fx> (len (as-jvec wraw)) 0)
+            (let ((w0 (at (as-jvec wraw) 0)))
+              (and (mapp w0) (has (as-jmap w0) "T1"))))
+       'tiered)
+      (t 'arms)))
+
+  ;; Extracts and validates one raw real-hardware AArch64 JSON file into (ok . #(record kind)) or (err . msg).
+  ;; Records the REAL git commit ts_utc and subject (never fabricating timestamps).
+  ;; Fails closed on qemu != false, non-aarch64 arch, non-empty/unknown skips, emulated CPU,
+  ;; conflicting nested provenance, invalid rounds/trials/counts, unresolved commit_sha, or bad timings.
+  (def- (extract-a64-file v) ((root str) (path str) (default-suite str) (default-target str))
+    -> (pair sym v) (!fs-ro !exec !try)
+    (let ((raw (sh/read-file-or path nil)))
+      (if (not (stringp raw))
+        (cons 'err (jnode (cat path ": failed to read AArch64 results file")))
+        (let ((dec (j/decode raw)))
+          (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+            (cons 'err (jnode (cat path ": invalid JSON object")))
+            (let* ((doc (as-jmap (cdr dec)))
+                   (arch (j/jget-str doc "arch" ""))
+                   (q-ok (and (has doc "qemu") (j/json-false-p (get doc "qemu"))))
+                   (has-sk (or (has doc "skips") (has doc "skipped")))
+                   (cpu (trim-s (or (let ((a (j/jget-str doc "cpu" ""))) (if (fx> (len (trim-s a)) 0) a nil))
+                                    (let ((b (j/jget-str doc "hardware" ""))) (if (fx> (len (trim-s b)) 0) b nil))
+                                    (j/jget-str doc "host_profile" ""))))
+                   (csha (trim-s (j/jget-str doc "commit_sha" "")))
+                   (scale (unit-to-ms (j/jget-str doc "time_unit" "ms")))
+                   (dsu (trim-s (j/jget-str doc "suite" "")))
+                   (su (if (starts-p dsu "aarch64_") dsu default-suite))
+                   (decl-t (if (has doc "target") (j/jget-str doc "target" "") default-target))
+                   (rplat (if (fx> (len decl-t) 0) decl-t (implied-target cpu)))
+                   (rprov (vec csha (norm-host cpu) rplat))
+                   (tree-err (tree-prov-val (cdr dec) path rprov))
+                   (rd-r (read-opt-meta-pos doc "rounds" path))
+                   (tr-r (read-opt-meta-pos doc "trials" path)))
+              (cond
+                ((not q-ok)
+                 (cons 'err (jnode (cat path ": rejected -- expected qemu=false (QEMU timings must never be recorded)"))))
+                ((not (equal arch "aarch64"))
+                 (cons 'err (jnode (cat path ": expected arch=aarch64"))))
+                ((not has-sk)
+                 (cons 'err (jnode (cat path ": missing skips/skipped"))))
+                ((not (arm-host-p cpu))
+                 (cons 'err (jnode (cat path ": cpu/hardware must name a real AArch64 CPU"))))
+                ((not (sha40-p csha))
+                 (cons 'err (jnode (cat path ": commit_sha must be 40 lowercase hex chars"))))
+                ((not (equal tree-err ""))
+                 (cons 'err (jnode tree-err)))
+                ((not (equal (at rd-r 0) "")) (cons 'err (jnode (at rd-r 0))))
+                ((not (equal (at tr-r 0) "")) (cons 'err (jnode (at tr-r 0))))
+                ((not (f64p scale))
+                 (cons 'err (jnode (cat path ": unsupported time_unit"))))
+                (t
+                 (let ((cinfo (git-resolve-commit root csha)))
+                   (if (null cinfo)
+                     (cons 'err (jnode (cat path ": commit_sha " csha " does not resolve in git")))
+                     (let* ((wraw (get doc "workloads"))
+                            (wres (cond
+                                    ((vecp wraw)
+                                     (let ((wv (as-jvec wraw)))
+                                       (extract-wls-vec wv 0 (len wv) scale path (map) 0 0)))
+                                    ((and (mapp wraw) (fx> (len (as-jmap wraw)) 0))
+                                     (let* ((wm (as-jmap wraw))
+                                            (nw (len wm))
+                                            (rfc (read-opt-gate-cnt doc "ratchet_fail_count" nw path))
+                                            (nfc (read-opt-gate-cnt doc "noise_fail_count" nw path)))
+                                       (cond
+                                         ((not (equal (at rfc 0) "")) (vec (at rfc 0) (map) 0 0))
+                                         ((not (equal (at nfc 0) "")) (vec (at nfc 0) (map) 0 0))
+                                         (t (vec "" wm (at rfc 1) (at nfc 1))))))
+                                    (t (vec (cat path ": missing non-empty workloads") (map) 0 0)))))
+                       (if (not (equal (at wres 0) ""))
+                         (cons 'err (jnode (at wres 0)))
+                         (let* ((wmap (at wres 1))
+                                (rf (at wres 2))
+                                (nf (at wres 3))
+                                (r0 (->> (map)
+                                      (tput "schema" 1)
+                                      (tput "kind" "suites_summary")
+                                      (tput "ts_utc" (at cinfo 0))
+                                      (tput "sha" (sub csha 0 10))
+                                      (tput "commit" csha)
+                                      (tput "subject" (at cinfo 1))
+                                      (tput "suite" su)
+                                      (tput "host_profile" cpu)
+                                      (tput "arch" "aarch64")
+                                      (tput "qemu" (j/json-bool nil))
+                                      (tput "skips" 0)
+                                      (tput "total" (len wmap))
+                                      (tput "workloads" wmap)
+                                      (tput "best" (map))
+                                      (tput "delta_vs_prev_pct" (map))
+                                      (tput "delta_vs_best_pct" (map))))
+                                (r1 (cond
+                                      ((has doc "target") (tput "target" (j/jget-str doc "target" "") r0))
+                                      ((fx> (len default-target) 0) (tput "target" default-target r0))
+                                      (t r0)))
+                                (rd (at rd-r 1))
+                                (tr (at tr-r 1))
+                                (r2 (if (fx> rd 0) (tput "rounds" rd r1) r1))
+                                (r3 (if (fx> tr 0) (tput "trials" tr r2) r2))
+                                (r4 (if (fx> rf 0) (tput "ratchet_fail_count" rf r3) r3))
+                                (r5 (if (fx> nf 0) (tput "noise_fail_count" nf r4) r4))
+                                (prob (row-problem r5)))
+                           (if (equal prob "")
+                             (cons 'ok (jnode (vec r5 (classify-wraw wraw))))
+                             (cons 'err (jnode (cat path ": " prob)))))))))))))))))
+
+  ;; Merges map entries from src into dst, returning (err . msg) on duplicate workload key.
+  (def- (merge-wls-loop v) ((src (map str v)) (ks (list str)) (dst (map str v))) -> (pair sym v)
+    (if (null ks)
+      (cons 'ok (jnode dst))
+      (let ((k (car ks)))
+        (if (has dst k)
+          (cons 'err (jnode (cat "duplicate workload across AArch64 result files: " k)))
+          (merge-wls-loop src (cdr ks) (put dst k (get src k)))))))
+
+  ;; Splits list xs into two halves (a . b) for O(K log K) merge-sort.
+  (def- split-strs ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+    (cond ((null xs) (cons a b))
+          ((null (cdr xs)) (cons (cons (car xs) a) b))
+          (t (split-strs (cdr (cdr xs)) (cons (car xs) a) (cons (car (cdr xs)) b)))))
+
+  ;; Merges two lexicographically sorted string lists in ascending order.
+  (def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((str-le-loop (car a) (car b) 0 (len (car a)) (len (car b)))
+           (merge-strs (cdr a) b (cons (car a) acc)))
+          (t (merge-strs a (cdr b) (cons (car b) acc)))))
+
+  ;; Sorts a list of directory names lexicographically in O(K log K).
+  (def- sort-names ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-strs xs nil nil)))
+        (merge-strs (sort-names (car sp)) (sort-names (cdr sp)) nil))))
+
+  ;; Filters bench/* entries to ONLY subdirectories containing results_aarch64.json before sorting (O(N)).
+  (def- filter-a64-subdirs ((bdir str) (subs (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null subs)
+      acc
+      (let* ((sub-name (car subs))
+             (sdir (sh/path-join bdir sub-name))
+             (p (sh/path-join sdir "results_aarch64.json"))
+             (keep (and (not (equal sub-name ".")) (not (equal sub-name ".."))
+                        (sh/dir-p sdir) (sh/file-p p))))
+        (filter-a64-subdirs bdir (cdr subs) (if keep (cons sub-name acc) acc)))))
+
+  ;; Maps bench/<sub-name>/results_aarch64.json to a unique aarch64_* suite name.
+  (def- subdir-default-suite ((sub-name str)) -> str
+    (cond ((equal sub-name "aarch64") "aarch64_hw")
+          ((equal sub-name "multicore") "aarch64_multicore_suite")
+          (t (cat "aarch64_" sub-name))))
+
+  ;; Scans filtered sorted bench/*/results_aarch64.json files and extracts #(rec src-paths kind) tuples.
+  (def- (scan-subdir-a64 v) ((root str) (bdir str) (subs (list str))
+                             (acc (list (tuple (map str v) (list str) sym)))) -> (pair sym v) (!fs-ro !exec !try)
+    (if (null subs)
+      (cons 'ok (jnode (reverse acc)))
+      (let* ((sub-name (car subs))
+             (rel (cat "bench/" sub-name "/results_aarch64.json"))
+             (p (sh/path-join (sh/path-join bdir sub-name) "results_aarch64.json"))
+             (er (extract-a64-file root p (subdir-default-suite sub-name) "")))
+        (if (not (eq (car er) 'ok))
+          er
+          (let ((rk (jnode (cdr er))))
+            (scan-subdir-a64 root bdir (cdr subs) (cons (vec (at rk 0) (list rel) (at rk 1)) acc)))))))
+
+  ;; True iff two positive finite f64 values agree within relative tolerance 1e-12 (ZERO absolute epsilon).
+  (def- rel-f64-eq-p ((va f64) (vb f64)) -> bool
+    (let* ((d (f64- va vb))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+           (mx (if (f64> va vb) va vb)))
+      (not (f64> ad (f64* mx 1.0e-12)))))
+
+  ;; True iff two metric maps contain the exact same keys with exact canonical values (<= 1e-12 relative).
+  (def- (metric-map-same-loop v) ((a (map str v)) (b (map str v)) (ks (list str))) -> bool
+    (if (null ks)
+      t
+      (let* ((k (car ks))
+             (va (jpos a k))
+             (vb (jpos b k)))
+        (if (and (has b k) (f64p va) (f64p vb) (rel-f64-eq-p va vb))
+          (metric-map-same-loop a b (cdr ks))
+          nil))))
+
+  ;; True iff two workloads maps contain the same workload names and matching metric maps.
+  (def- (wls-same-loop v) ((wa (map str v)) (wb (map str v)) (ks (list str))) -> bool
+    (if (null ks)
+      t
+      (let* ((k (car ks))
+             (ea (j/jget-map wa k (map)))
+             (eb (j/jget-map wb k (map))))
+        (if (and (has wb k) (fx= (len ea) (len eb)) (metric-map-same-loop ea eb (map-keys ea)))
+          (wls-same-loop wa wb (cdr ks))
+          nil))))
+
+  ;; True iff two aarch64_* rows carry identical platform and both halves' rounds/trials metadata.
+  (def- (meta-same-p v) ((a (map str v)) (b (map str v))) -> bool
+    (let* ((ra (j/jget-int a "rounds" 0))
+           (rb (j/jget-int b "rounds" 0))
+           (ta (j/jget-int a "trials" 0))
+           (tb (j/jget-int b "trials" 0))
+           (ara (if (has a "acr_rounds") (j/jget-int a "acr_rounds" 0) ra))
+           (arb (if (has b "acr_rounds") (j/jget-int b "acr_rounds" 0) rb))
+           (ata (if (has a "acr_trials") (j/jget-int a "acr_trials" 0) ta))
+           (atb (if (has b "acr_trials") (j/jget-int b "acr_trials" 0) tb)))
+      (and (fx= ra rb) (fx= ta tb) (fx= ara arb) (fx= ata atb)
+           (equal (platform a) (platform b)))))
+
+  ;; True iff two aarch64_* rows carry exact equivalent workloads, gate fail counts, and BOTH halves' metadata.
+  (def- (payload-same-p v) ((a (map str v)) (b (map str v))) -> bool
+    (let ((wa (j/jget-map a "workloads" (map)))
+          (wb (j/jget-map b "workloads" (map))))
+      (and (fx= (len wa) (len wb))
+           (meta-same-p a b)
+           (fx= (j/jget-int a "ratchet_fail_count" 0) (j/jget-int b "ratchet_fail_count" 0))
+           (fx= (j/jget-int a "noise_fail_count" 0) (j/jget-int b "noise_fail_count" 0))
+           (wls-same-loop wa wb (map-keys wa)))))
+
+  ;; Strips ONLY trailing LF/CR bytes from s (preserving leading/trailing spaces in directory names).
+  (def- strip-eol ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+        (strip-eol (sub s 0 (fx- n 1)))
+        s)))
+
+  ;; True iff git status porcelain status byte b is rename ('R'=82) or copy ('C'=67).
+  (def- git-rc-byte-p ((b i64)) -> bool
+    (or (fx= b 82) (fx= b 67)))
+
+  ;; Strips repo-relative subdirectory prefix pfx (from git rev-parse --show-prefix) from porcelain path p.
+  (def- strip-git-prefix ((p str) (pfx str)) -> str
+    (if (and (fx> (len pfx) 0) (starts-p p pfx))
+      (sub p (len pfx) (len p))
+      p))
+
+  ;; Parses NUL-delimited git status --porcelain -z -uall -- bench/ output into a root-relative dirty path set.
+  ;; Never splits on " -> " or unquotes; consumes the extra orig_path\0 entry for R/C renames/copies.
+  (def- parse-porcelain-z-loop ((s str) (pos i64) (n i64) (pfx str) (acc (map str bool))) -> (map str bool)
+    (if (fx>= pos n)
+      acc
+      (let* ((z1 (bytes-find-byte-in s pos n 0))
+             (end1 (if (fx< z1 0) n z1))
+             (nxt1 (if (fx< z1 0) n (fx+ z1 1))))
+        (if (fx< (fx- end1 pos) 4)
+          (parse-porcelain-z-loop s nxt1 n pfx acc)
+          (let* ((bx (byte s pos))
+                 (by (byte s (fx+ pos 1)))
+                 (p1 (strip-git-prefix (sub s (fx+ pos 3) end1) pfx))
+                 (acc1 (put acc p1 t)))
+            (if (and (or (git-rc-byte-p bx) (git-rc-byte-p by)) (fx< nxt1 n))
+              (let* ((z2 (bytes-find-byte-in s nxt1 n 0))
+                     (end2 (if (fx< z2 0) n z2))
+                     (nxt2 (if (fx< z2 0) n (fx+ z2 1)))
+                     (p2 (strip-git-prefix (sub s nxt1 end2) pfx)))
+                (parse-porcelain-z-loop s nxt2 n pfx (put acc1 p2 t)))
+              (parse-porcelain-z-loop s nxt1 n pfx acc1)))))))
+
+  ;; Returns (ok . dirty-path-set) of root-relative dirty/untracked files under bench/ using -z -uall
+  ;; (overriding status.showUntrackedFiles=no and safely handling quotes, " -> ", and leading spaces)
+  ;; and stripping exact git rev-parse --show-prefix (for --root subdirs). Fails closed on git error.
+  (def (git-dirty-bench-set v) ((root str)) -> (pair sym v) !exec
+    (let ((res (sh/exec-env (list (cons "LC_ALL" "C"))
+                            (list "git" "-C" root "-c" "core.quotepath=false"
+                                  "status" "--porcelain" "-z" "-uall" "--" "bench/")
+                            "")))
+      (if (not (fx= (at res 0) 0))
+        (cons 'err (jnode "git status failed while checking bench/ dirty state"))
+        (let ((pr (sh/exec-env (list (cons "LC_ALL" "C"))
+                               (list "git" "-C" root "rev-parse" "--show-prefix")
+                               "")))
+          (if (not (fx= (at pr 0) 0))
+            (cons 'err (jnode "git rev-parse --show-prefix failed while checking bench/ dirty state"))
+            (let ((pfx (strip-eol (at pr 1))))
+              (cons 'ok (jnode (parse-porcelain-z-loop (at res 1) 0 (len (at res 1)) pfx (map))))))))))
+
+  ;; True iff root-relative path k is one of the tracked bench/ input JSON files monitored by --record.
+  ;; Excludes bench/history/*.jsonl and unrelated files.
+  (def- bench-input-path-p ((k str)) -> bool
+    (or (not (null (member k '("bench/results.json" "bench/awfy/results.json"
+                               "bench/stdlib_summary.json" "bench/acr/conc_bench/results.json"
+                               "bench/rattle/results.json" "bench/perf_guard/budgets.json"
+                               "bench/multicore/results.json" "bench/multicore/floors.json"
+                               "bench/aarch64/results_a64.json" "bench/aarch64/results_acr_a64.json"
+                               "bench/aarch64/results_linux_a64.json"
+                               "bench/aarch64/results_linux_acr_a64.json"
+                               "bench/multicore/results_a64.json"
+                               "bench/multicore/results_linux_a64.json"))))
+        (and (starts-p k "bench/")
+             (ends-any-p k '("/results_aarch64.json"))
+             (fx> (len k) 27)
+             (let ((mid (sub k 6 (fx- (len k) 21))))
+               (and (fx> (len mid) 0) (fx< (bytes-find-byte-in mid 0 (len mid) 47) 0))))))
+
+  ;; Tail-recursively checks whether any key in ks matches bench-input-path-p.
+  (def- any-bench-input-dirty-loop ((ks (list str))) -> bool
+    (and (not (null ks))
+         (or (bench-input-path-p (car ks)) (any-bench-input-dirty-loop (cdr ks)))))
+
+  ;; True iff dirty path set dset contains any tracked bench/ input JSON file.
+  (def tracked-bench-dirty-p ((dset (map str bool))) -> bool
+    (any-bench-input-dirty-loop (map-keys dset)))
+
+  ;; True iff at least one source path in srcs is present in dirty path set dset.
+  (def- any-path-dirty-p ((srcs (list str)) (dset (map str bool))) -> bool
+    (and (not (null srcs))
+         (or (has dset (car srcs)) (any-path-dirty-p (cdr srcs) dset))))
+
+  ;; Collects the set of (series|commit) keys present in raw record list rows.
+  (def- (rows-sc-set v) ((rows (list (map str v))) (acc (map str bool))) -> (map str bool)
+    (if (null rows)
+      acc
+      (let ((r (car rows)))
+        (rows-sc-set (cdr rows) (put acc (cat (series-key r) "|" (j/jget-str r "commit" "")) t)))))
+
+  ;; Strips superseded dirty rows from existing ledger rows, returning (changed . kept-rows).
+  ;; When retire-all is true (clean working tree), retires ALL dirty=true rows for aarch64_* AND
+  ;; multicore (even for disappeared or CPU-renamed series). Otherwise retires only dirty aarch64_*
+  ;; rows matching s-set or sc-set.
+  (def- (strip-stale-dirty v) ((recs (list (map str v))) (s-set (map str bool)) (sc-set (map str bool))
+                               (retire-all bool) (changed bool) (acc (list (map str v))))
+    -> (pair bool (list (map str v)))
+    (if (null recs)
+      (cons changed (reverse acc))
+      (let* ((r (car recs))
+             (is-a64 (suite-p r))
+             (is-mc (equal (j/jget-str r "suite" "") "multicore"))
+             (is-d (j/jget-bool r "dirty" nil))
+             (drop (and is-d
+                        (if retire-all
+                          (or is-a64 is-mc)
+                          (and is-a64
+                               (or (has s-set (series-key r))
+                                   (has sc-set (cat (series-key r) "|" (j/jget-str r "commit" "")))))))))
+        (strip-stale-dirty (cdr recs) s-set sc-set retire-all (or changed drop) (if drop acc (cons r acc))))))
+
+  ;; Chronological comparator on rows: ts_utc ascending, tie-breaking deterministically on commit SHA.
+  (def- (row-chrono-le-p v) ((a (map str v)) (b (map str v))) -> bool
+    (let ((ta (j/jget-str a "ts_utc" ""))
+          (tb (j/jget-str b "ts_utc" "")))
+      (if (equal ta tb)
+        (let ((ca (j/jget-str a "commit" ""))
+              (cb (j/jget-str b "commit" "")))
+          (str-le-loop ca cb 0 (len ca) (len cb)))
+        (str-le-loop ta tb 0 (len ta) (len tb)))))
+
+  ;; Strict chronological comparator on rows: (ts_utc, commit) strictly precedes b.
+  (def- (row-chrono-lt-p v) ((a (map str v)) (b (map str v))) -> bool
+    (not (row-chrono-le-p b a)))
+
+  ;; Returns maximum non-dirty row in recs by (ts_utc, commit) order (or nil if none).
+  (def- (max-clean-row v) ((recs (list (map str v))) (best (? (map str v)))) -> (? (map str v))
+    (if (null recs)
+      best
+      (let ((r (car recs)))
+        (if (j/jget-bool r "dirty" nil)
+          (max-clean-row (cdr recs) best)
+          (max-clean-row (cdr recs)
+                         (if (or (not (mapp best)) (row-chrono-le-p best r)) r best))))))
+
+  ;; Returns maximum row in recs by (ts_utc, commit) order (or nil if empty).
+  (def- (max-chrono-row v) ((recs (list (map str v))) (best (? (map str v)))) -> (? (map str v))
+    (if (null recs)
+      best
+      (let ((r (car recs)))
+        (max-chrono-row (cdr recs)
+                        (if (or (not (mapp best)) (row-chrono-le-p best r)) r best)))))
+
+  ;; Indexes existing aarch64_* rows into #(clean-sc any-sc lat-clean) in a single O(N) pass.
+  (def- (index-existing-a64 v) ((recs (list (map str v)))
+                                (clean-sc (map str (map str v))) (any-sc (map str (map str v)))
+                                (lat-clean (map str (map str v))))
+    -> (tuple (map str (map str v)) (map str (map str v)) (map str (map str v)))
+    (if (null recs)
+      (vec clean-sc any-sc lat-clean)
+      (let ((r (car recs)))
+        (if (not (suite-p r))
+          (index-existing-a64 (cdr recs) clean-sc any-sc lat-clean)
+          (let* ((skey (series-key r))
+                 (sck (cat skey "|" (j/jget-str r "commit" "")))
+                 (is-d (j/jget-bool r "dirty" nil))
+                 (prev-lc (get lat-clean skey))
+                 (upd-lc (and (not is-d) (or (not (mapp prev-lc)) (row-chrono-le-p prev-lc r)))))
+            (index-existing-a64 (cdr recs)
+                                (if is-d clean-sc (put clean-sc sck r))
+                                (put any-sc sck r)
+                                (if upd-lc (put lat-clean skey r) lat-clean)))))))
+
+  ;; Splits entry list xs into two halves (a . b) for O(K log K) chronological merge-sort.
+  (def- (split-ents v) ((xs (list (tuple (map str v) bool sym)))
+                        (a (list (tuple (map str v) bool sym)))
+                        (b (list (tuple (map str v) bool sym))))
+    -> (pair (list (tuple (map str v) bool sym)) (list (tuple (map str v) bool sym)))
+    (cond ((null xs) (cons a b))
+          ((null (cdr xs)) (cons (cons (car xs) a) b))
+          (t (split-ents (cdr (cdr xs)) (cons (car xs) a) (cons (car (cdr xs)) b)))))
+
+  ;; Merges two chronologically sorted entry lists by (ts_utc, commit).
+  (def- (merge-ents-chrono v) ((a (list (tuple (map str v) bool sym)))
+                               (b (list (tuple (map str v) bool sym)))
+                               (acc (list (tuple (map str v) bool sym))))
+    -> (list (tuple (map str v) bool sym))
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((row-chrono-le-p (at (car a) 0) (at (car b) 0))
+           (merge-ents-chrono (cdr a) b (cons (car a) acc)))
+          (t (merge-ents-chrono a (cdr b) (cons (car b) acc)))))
+
+  ;; Sorts checked entry list xs chronologically by (ts_utc, commit) in O(K log K), independent of filename order.
+  (def- (sort-ents-chrono v) ((xs (list (tuple (map str v) bool sym))))
+    -> (list (tuple (map str v) bool sym))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-ents xs nil nil)))
+        (merge-ents-chrono (sort-ents-chrono (car sp)) (sort-ents-chrono (cdr sp)) nil))))
+
+  ;; Materializes ordered intra-batch checked entries from key list order and map seen.
+  (def- (collect-order-loop v) ((ks (list str)) (seen (map str (tuple (map str v) bool sym)))
+                                (acc (list (tuple (map str v) bool sym))))
+    -> (list (tuple (map str v) bool sym))
+    (if (null ks)
+      (reverse acc)
+      (collect-order-loop (cdr ks) seen (cons (get seen (car ks)) acc))))
+
+  ;; Detects intra-batch (series, commit) payload conflicts across all live AArch64 files BEFORE any
+  ;; write or dirty overlay (in BOTH clean and --allow-dirty modes), failing closed with (err . msg).
+  ;; Exact duplicates within one batch collapse to a single entry carrying per-file dirty status.
+  (def- (resolve-batch-cands v) ((cands (list (tuple (map str v) (list str) sym))) (dset (map str bool))
+                                 (seen (map str (tuple (map str v) bool sym))) (order (list str)))
+    -> (pair sym v)
+    (if (null cands)
+      (cons 'ok (jnode (sort-ents-chrono (collect-order-loop (reverse order) seen nil))))
+      (let* ((c (car cands))
+             (r (at c 0))
+             (cd (any-path-dirty-p (at c 1) dset))
+             (kd (at c 2))
+             (cm (j/jget-str r "commit" ""))
+             (sck (cat (series-key r) "|" cm)))
+        (if (has seen sck)
+          (let ((prev (get seen sck)))
+            (if (not (payload-same-p (at prev 0) r))
+              (cons 'err (jnode (cat "conflicting live AArch64 files for " (label r) " @" (sub cm 0 10))))
+              (let ((mk (if (eq (at prev 2) 'canonical) 'canonical kd)))
+                (resolve-batch-cands (cdr cands) dset
+                                     (put seen sck (vec (at prev 0) (or (at prev 1) cd) mk)) order))))
+          (resolve-batch-cands (cdr cands) dset (put seen sck (vec r cd kd)) (cons sck order))))))
+
+  ;; Deduplicates chronologically sorted candidate #(rec c-dirty kind) rows strictly by (series, commit)
+  ;; in O(K) time: every distinct measured AArch64 commit SHA is retained (never dropped on cross-SHA
+  ;; payload equality), same-SHA clean rows are idempotent, conflicting same-SHA rows fail closed (exit 2)
+  ;; unless routing a dirty non-canonical preview on the newest clean row for --check, and older dirty
+  ;; previews stay off-disk (evaluated via in-memory --check overlay).
+  (def- (dedup-a64-indexed v) ((ents (list (tuple (map str v) bool sym))) (for-check bool)
+                               (max-c-row (? (map str v)))
+                               (clean-sc (map str (map str v))) (any-sc (map str (map str v)))
+                               (lat-clean (map str (map str v)))
+                               (acc (list (map str v)))) -> (pair sym v)
+    (if (null ents)
+      (cons 'ok (jnode (reverse acc)))
+      (let* ((ent (car ents))
+             (r (at ent 0))
+             (c-dirty (at ent 1))
+             (kd (at ent 2))
+             (skey (series-key r))
+             (cm (j/jget-str r "commit" ""))
+             (sck (cat skey "|" cm))
+             (cprev (get clean-sc sck))
+             (aprev (get any-sc sck))
+             (lclean (get lat-clean skey))
+             (older-than-clean (and (mapp max-c-row) (row-chrono-lt-p r max-c-row))))
+        (cond
+          ((and (mapp cprev) (not (payload-same-p cprev r)))
+           (if (and for-check c-dirty (not (eq kd 'canonical)) (meta-same-p cprev r)
+                    (mapp lclean) (equal (j/jget-str lclean "commit" "") cm))
+             (dedup-a64-indexed (cdr ents) for-check max-c-row clean-sc any-sc lat-clean acc)
+             (cons 'err (jnode (cat "conflicting AArch64 payload for existing (series, commit) "
+                                    (label r) " @" (sub cm 0 10))))))
+          ;; Clean row for (series, commit) already exists with matching payload: NEVER duplicate!
+          ((mapp cprev)
+           (dedup-a64-indexed (cdr ents) for-check max-c-row clean-sc any-sc lat-clean acc))
+          ;; Dirty preview older than clean ledger tip: never bury ahead of clean rows on disk;
+          ;; timing-only slowdowns are checked on the chronological tip while gate/quality/floor
+          ;; failures are checked on the tip AND every dirty=true preview during --check overlay.
+          ((and c-dirty older-than-clean)
+           (dedup-a64-indexed (cdr ents) for-check max-c-row clean-sc any-sc lat-clean acc))
+          ;; Repeated identical dirty preview for the SAME (series, commit): idempotent!
+          ((and c-dirty (mapp aprev) (payload-same-p aprev r))
+           (dedup-a64-indexed (cdr ents) for-check max-c-row clean-sc any-sc lat-clean acc))
+          (t
+           (let ((r1 (if c-dirty (tput "dirty" (j/json-bool t) r) r)))
+             (dedup-a64-indexed (cdr ents) for-check max-c-row
+                                (if c-dirty clean-sc (put clean-sc sck r1))
+                                (put any-sc sck r1)
+                                (if (or c-dirty (and (mapp lclean) (not (row-chrono-le-p lclean r1))))
+                                  lat-clean
+                                  (put lat-clean skey r1))
+                                (cons r1 acc))))))))
+
+  ;; Collects and merges one paired AArch64 multicore + ACR file set into #(rec src-paths kind) list.
+  ;; Aggregates ratchet_fail_count + noise_fail_count and preserves BOTH halves' rounds/trials metadata.
+  (def- (collect-pair-a64 v) ((root str) (rel1 str) (rel2 str) (default-target str))
+    -> (pair sym v) (!fs-ro !exec !try)
+    (let* ((p1 (sh/path-join root rel1))
+           (p2 (sh/path-join root rel2))
+           (has1 (sh/file-p p1))
+           (has2 (sh/file-p p2)))
+      (cond
+        ((and (not has1) (not has2)) (cons 'ok (jnode nil)))
+        ((and has1 (not has2))
+         (let ((e1 (extract-a64-file root p1 "aarch64_multicore" default-target)))
+           (if (eq (car e1) 'ok)
+             (let ((rk (jnode (cdr e1)))) (cons 'ok (jnode (list (vec (at rk 0) (list rel1) (at rk 1))))))
+             e1)))
+        ((and (not has1) has2)
+         (let ((e2 (extract-a64-file root p2 "aarch64_acr" default-target)))
+           (if (eq (car e2) 'ok)
+             (let ((rk (jnode (cdr e2)))) (cons 'ok (jnode (list (vec (at rk 0) (list rel2) (at rk 1))))))
+             e2)))
+        (t
+         (let ((e1 (extract-a64-file root p1 "aarch64_multicore" default-target)))
+           (if (not (eq (car e1) 'ok))
+             e1
+             (let ((e2 (extract-a64-file root p2 "aarch64_acr" default-target)))
+               (if (not (eq (car e2) 'ok))
+                 e2
+                 (let* ((rk1 (jnode (cdr e1)))
+                        (rk2 (jnode (cdr e2)))
+                        (r1 (as-jmap (at rk1 0)))
+                        (r2 (as-jmap (at rk2 0)))
+                        (pk (if (or (eq (at rk1 1) 'canonical) (eq (at rk2 1) 'canonical)) 'canonical (at rk1 1))))
+                   (if (and (equal (j/jget-str r1 "commit" "") (j/jget-str r2 "commit" ""))
+                            (equal (norm-host (j/jget-str r1 "host_profile" ""))
+                                   (norm-host (j/jget-str r2 "host_profile" "")))
+                            (equal (platform r1) (platform r2)))
+                     (let* ((w1 (j/jget-map r1 "workloads" (map)))
+                            (w2 (j/jget-map r2 "workloads" (map)))
+                            (mr (merge-wls-loop w2 (map-keys w2) w1)))
+                       (if (not (eq (car mr) 'ok))
+                         mr
+                         (let* ((mw (as-jmap (cdr mr)))
+                                (rf (fx+ (j/jget-int r1 "ratchet_fail_count" 0) (j/jget-int r2 "ratchet_fail_count" 0)))
+                                (nf (fx+ (j/jget-int r1 "noise_fail_count" 0) (j/jget-int r2 "noise_fail_count" 0)))
+                                (rd1 (j/jget-int r1 "rounds" 0))
+                                (rd2 (j/jget-int r2 "rounds" 0))
+                                (tr1 (j/jget-int r1 "trials" 0))
+                                (tr2 (j/jget-int r2 "trials" 0))
+                                (m0 (tput "total" (len mw) (tput "workloads" mw r1)))
+                                (m1 (if (fx> rf 0) (tput "ratchet_fail_count" rf m0) m0))
+                                (m2 (if (fx> nf 0) (tput "noise_fail_count" nf m1) m1))
+                                (m3 (if (not (fx= rd2 rd1)) (tput "acr_rounds" rd2 m2) m2))
+                                (merged (if (not (fx= tr2 tr1)) (tput "acr_trials" tr2 m3) m3)))
+                           (cons 'ok (jnode (list (vec merged (list rel1 rel2) pk)))))))
+                     (cons 'err (jnode (cat "AArch64 pair mismatch: " rel1 " and " rel2
+                                            " must share commit_sha, cpu, and platform")))))))))))))
+
+  ;; Collects optional single real-hardware AArch64 file at rel-path into #(rec src-paths kind) list.
+  (def- (collect-opt-a64 v) ((root str) (rel-path str) (suite str) (default-target str))
+    -> (pair sym v) (!fs-ro !exec !try)
+    (let ((p (sh/path-join root rel-path)))
+      (if (not (sh/file-p p))
+        (cons 'ok (jnode nil))
+        (let ((e (extract-a64-file root p suite default-target)))
+          (if (eq (car e) 'ok)
+            (let ((rk (jnode (cdr e)))) (cons 'ok (jnode (list (vec (at rk 0) (list rel-path) (at rk 1))))))
+            e)))))
+
+  ;; Returns maximum AArch64 row in recs by (ts_utc, commit) order (or nil if none).
+  (def- (max-a64-row v) ((recs (list (map str v))) (best (? (map str v)))) -> (? (map str v))
+    (if (null recs)
+      best
+      (let ((r (car recs)))
+        (if (not (suite-p r))
+          (max-a64-row (cdr recs) best)
+          (max-a64-row (cdr recs)
+                       (if (or (not (mapp best)) (row-chrono-le-p best r)) r best))))))
+
+  ;; True iff existing row ex stays before new row nw. Only AArch64-vs-AArch64 pairs break
+  ;; same-second ts_utc ties by commit SHA; every other comparison uses ts_utc <= so HEAD suites
+  ;; never reorder ahead of existing rows or perturb AArch64 order.
+  (def- (stays-before-p v) ((ex (map str v)) (nw (map str v))) -> bool
+    (if (and (suite-p ex) (suite-p nw))
+      (row-chrono-le-p ex nw)
+      (let ((te (j/jget-str ex "ts_utc" ""))
+            (tn (j/jget-str nw "ts_utc" "")))
+        (str-le-loop te tn 0 (len te) (len tn)))))
+
+  ;; Helper checking whether any candidate row in cands must be inserted before tail or max-a64.
+  (def- (any-before-row-p v) ((cands (list (map str v))) (tail (map str v)) (max-a64 (? (map str v)))) -> bool
+    (if (null cands)
+      nil
+      (let ((c (car cands)))
+        (if (or (not (stays-before-p tail c))
+                (and (suite-p c) (mapp max-a64) (row-chrono-lt-p c max-a64)))
+          t
+          (any-before-row-p (cdr cands) tail max-a64)))))
+
+  ;; True iff any candidate row in cands must be inserted before the maximum existing row or max existing AArch64 row.
+  (def (needs-chrono-merge-p v) ((cands (list (map str v))) (existing (list (map str v)))) -> bool
+    (let ((tail (max-chrono-row existing nil)))
+      (if (or (null cands) (not (mapp tail)))
+        nil
+        (any-before-row-p cands tail (max-a64-row existing nil)))))
+
+  ;; Splits candidate list nw into (a64-rows . other-rows), preserving relative order of each half.
+  (def- (split-suite-p v) ((nw (list (map str v))) (a64 (list (map str v))) (oth (list (map str v))))
+    -> (pair (list (map str v)) (list (map str v)))
+    (if (null nw)
+      (cons (reverse a64) (reverse oth))
+      (let ((r (car nw)))
+        (if (suite-p r)
+          (split-suite-p (cdr nw) (cons r a64) oth)
+          (split-suite-p (cdr nw) a64 (cons r oth))))))
+
+  ;; Stably merges sorted new rows into existing chronological ledger rows via stays-before-p.
+  (def- (merge-into-loop v) ((ex (list (map str v))) (nw (list (map str v))) (acc (list (map str v))))
+    -> (list (map str v))
+    (cond
+      ((null ex) (append (reverse acc) nw))
+      ((null nw) (append (reverse acc) ex))
+      ((stays-before-p (car ex) (car nw))
+       (merge-into-loop (cdr ex) nw (cons (car ex) acc)))
+      (t (merge-into-loop ex (cdr nw) (cons (car nw) acc)))))
+
+  ;; Chronologically inserts new rows into existing ledger rows, merging AArch64 rows first and
+  ;; non-AArch64 HEAD-suite rows second so mixed same-second batches never invert AArch64 order.
+  (def (merge-into-ledger v) ((ex (list (map str v))) (nw (list (map str v)))) -> (list (map str v))
+    (let ((sp (split-suite-p nw nil nil)))
+      (merge-into-loop (merge-into-loop ex (car sp) nil) (cdr sp) nil)))
+
+  ;; Returns tracked git pathspecs for all real-hardware AArch64 JSON inputs checked by --record.
+  (def dirty-paths () -> (list str)
+    (list "bench/aarch64/results_a64.json"
+          "bench/aarch64/results_acr_a64.json"
+          "bench/aarch64/results_linux_a64.json"
+          "bench/aarch64/results_linux_acr_a64.json"
+          "bench/multicore/results_a64.json"
+          "bench/multicore/results_linux_a64.json"
+          ":(glob)bench/*/results_aarch64.json"))
+
+  ;; Discovers and validates all raw live real-hardware AArch64 JSON records in root (fail-closed).
+  (def- (discover-live-a64 v) ((root str)) -> (pair sym v) (!fs-ro !exec !try)
+    (let ((r-dar (collect-pair-a64 root "bench/aarch64/results_a64.json"
+                                   "bench/aarch64/results_acr_a64.json" "")))
+      (if (not (eq (car r-dar) 'ok))
+        r-dar
+        (let ((r-lin (collect-pair-a64 root "bench/aarch64/results_linux_a64.json"
+                                       "bench/aarch64/results_linux_acr_a64.json" "aarch64-linux")))
+          (if (not (eq (car r-lin) 'ok))
+            r-lin
+            (let ((r-mc1 (collect-opt-a64 root "bench/multicore/results_a64.json"
+                                          "aarch64_multicore_suite" "")))
+              (if (not (eq (car r-mc1) 'ok))
+                r-mc1
+                (let ((r-mc2 (collect-opt-a64 root "bench/multicore/results_linux_a64.json"
+                                              "aarch64_multicore_suite" "aarch64-linux")))
+                  (if (not (eq (car r-mc2) 'ok))
+                    r-mc2
+                    (let* ((bdir (sh/path-join root "bench"))
+                           (rd (xa-try (lambda () -> (list str) (if (sh/dir-p bdir) (sys-readdir bdir) nil))))
+                           (raw-subs (if (eq (at rd 0) 'ok) (at rd 1) nil))
+                           (hit-subs (if (pairp raw-subs) (filter-a64-subdirs bdir (jnode raw-subs) nil) nil))
+                           (subs (if (pairp hit-subs) (sort-names hit-subs) nil))
+                           (r-sub (scan-subdir-a64 root bdir subs nil)))
+                      (if (not (eq (car r-sub) 'ok))
+                        r-sub
+                        (cons 'ok (jnode (append (cdr r-dar)
+                                                 (append (cdr r-lin)
+                                                         (append (cdr r-mc1)
+                                                                 (append (cdr r-mc2) (cdr r-sub))))))))))))))))))
+
+  ;; Discovers live AArch64 files and checks intra-batch (series, commit) conflicts before write/overlay.
+  (def- (collect-checked-live-a64 v) ((root str) (dset (map str bool))) -> (pair sym v) (!fs-ro !exec !try)
+    (let ((dr (discover-live-a64 root)))
+      (if (not (eq (car dr) 'ok))
+        dr
+        (resolve-batch-cands (jnode (cdr dr)) dset (map) nil))))
+
+  ;; Partitions chronologically sorted entries into (clean-ents . dirty-ents) preserving (ts_utc, commit) order.
+  (def- (partition-clean-dirty v) ((ents (list (tuple (map str v) bool sym)))
+                                   (clean (list (tuple (map str v) bool sym)))
+                                   (dirty (list (tuple (map str v) bool sym))))
+    -> (pair (list (tuple (map str v) bool sym)) (list (tuple (map str v) bool sym)))
+    (if (null ents)
+      (cons (reverse clean) (reverse dirty))
+      (let ((e (car ents)))
+        (if (at e 1)
+          (partition-clean-dirty (cdr ents) clean (cons e dirty))
+          (partition-clean-dirty (cdr ents) (cons e clean) dirty)))))
+
+  ;; Plans live AArch64 ledger update: returns (ok . #(new-rows cleaned-existing base-changed)) or (err . msg).
+  ;; Enforces intra-batch conflicts first, evaluates ALL clean candidates before validating dirty candidates
+  ;; (so dirty same-SHA eligibility always sees the FINAL post-clean lat-clean before any disk write),
+  ;; retires ALL stale dirty aarch64_*/multicore previews on a clean working tree, and prevents clean duplicates.
+  (def (plan-live-update v) ((root str) (existing (list (map str v))) (clean-tree bool)
+                             (dset (map str bool)) (for-check bool)) -> (pair sym v) (!fs-ro !exec !try)
+    (let ((cr (collect-checked-live-a64 root dset)))
+      (if (not (eq (car cr) 'ok))
+        cr
+        (let* ((ents (jnode (cdr cr)))
+               (parts (partition-clean-dirty ents nil nil))
+               (c-ents (car parts))
+               (d-ents (cdr parts))
+               (st (if clean-tree (strip-stale-dirty existing (map) (map) t nil nil) (cons nil existing)))
+               (base1 (cdr st))
+               (changed (car st))
+               (idx1 (index-existing-a64 base1 (map) (map) (map)))
+               (r1 (dedup-a64-indexed c-ents nil nil (at idx1 0) (at idx1 1) (at idx1 2) nil)))
+          (if (not (eq (car r1) 'ok))
+            r1
+            (let* ((c-add (jnode (cdr r1)))
+                   (r2 (if (null d-ents)
+                         (cons 'ok (jnode nil))
+                         (let* ((b1-c (if (and (not clean-tree) (pairp c-add))
+                                        (cdr (strip-stale-dirty base1 (map) (rows-sc-set c-add (map)) nil nil nil))
+                                        base1))
+                                (base2 (if (pairp c-add) (merge-into-ledger b1-c c-add) b1-c))
+                                (idx2 (index-existing-a64 base2 (map) (map) (map)))
+                                (max-c2 (max-clean-row base2 nil)))
+                           (dedup-a64-indexed d-ents for-check max-c2 (at idx2 0) (at idx2 1) (at idx2 2) nil)))))
+              (if (not (eq (car r2) 'ok))
+                r2
+                (let* ((d-add (jnode (cdr r2)))
+                       (add
+                         (cond
+                           ((and (pairp c-add) (pairp d-add))
+                            (merge-into-ledger c-add d-add))
+                           ((pairp c-add) c-add)
+                           (t d-add)))
+                       (st2 (if (and (not clean-tree) (pairp add))
+                              (strip-stale-dirty base1 (map) (rows-sc-set add (map)) nil changed nil)
+                              (cons changed base1))))
+                  (cons 'ok (jnode (vec add (cdr st2) (car st2))))))))))))
+
+  ;; Appends ONLY actually-dirty live preview rows in chronological order in O(K) for
+  ;; --record --allow-dirty --check, skipping only exact unchanged copies of an already-recorded
+  ;; same-(series, commit) clean row (and never dropping a dirty row carrying an active gate failure).
+  (def- (overlay-a64-loop v) ((ents (list (tuple (map str v) bool sym)))
+                              (clean-sc (map str (map str v)))
+                              (acc (list (map str v)))) -> (list (map str v))
+    (if (null ents)
+      (reverse acc)
+      (let* ((e (car ents))
+             (r (at e 0))
+             (c-dirty (at e 1)))
+        (if (not c-dirty)
+          (overlay-a64-loop (cdr ents) clean-sc acc)
+          (let* ((sck (cat (series-key r) "|" (j/jget-str r "commit" "")))
+                 (cprev (get clean-sc sck))
+                 (has-gate-fail (or (fx> (j/jget-int r "ratchet_fail_count" 0) 0)
+                                    (fx> (j/jget-int r "noise_fail_count" 0) 0)))
+                 (skip (and (not has-gate-fail) (mapp cprev) (payload-same-p cprev r))))
+            (if skip
+              (overlay-a64-loop (cdr ents) clean-sc acc)
+              (overlay-a64-loop (cdr ents) clean-sc (cons (tput "dirty" (j/json-bool t) r) acc))))))))
+
+  ;; Builds live --check view for --record --allow-dirty --check: ALWAYS strips ALL persisted
+  ;; dirty=true rows for aarch64_* and multicore (even when no AArch64 files are currently dirty),
+  ;; then merges chronologically sorted actually-dirty AArch64 previews via merge-into-ledger.
+  (def (overlay-dirty-preview v) ((root str) (recs (list (map str v))) (dset (map str bool)))
+    -> (pair sym v) (!fs-ro !exec !try)
+    (let ((cr (collect-checked-live-a64 root dset)))
+      (if (not (eq (car cr) 'ok))
+        cr
+        (let* ((ents (jnode (cdr cr)))
+               (base (cdr (strip-stale-dirty recs (map) (map) t nil nil)))
+               (idx (index-existing-a64 base (map) (map) (map)))
+               (ov (overlay-a64-loop ents (at idx 0) nil)))
+          (cons 'ok (jnode (if (pairp ov) (merge-into-ledger base ov) base))))))))

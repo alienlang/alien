@@ -1,0 +1,757 @@
+;;; tools/scripts/history/bench_history_mc.aln -- x86-64 bench/multicore/results.json suite for bench_history.aln.
+;;; Extracts deterministic scaling, ratchet-floor pass, raw/floor-lowered ratchet counts, WIP,
+;;; and noise summaries into suites_summary.jsonl (suite: "multicore") and enforces noise
+;;; (max_med_min <= 1.08), ratchet-floor and workload gates, floor-lowering transitions,
+;;; dropped-workload checks, and geomean_scale_{4,8} P1 (>=5%) / P0 (>=10%) drops.
+
+(module bench_history_mc
+  (export extract-record row-problem headline-specs metric-specs check-latest
+          history-invariants backfill-decode doc-problem floors-problem load-live
+          overlay-dirty-preview geomean-f64)
+  (import sjson :as j)
+  (import sh :as sh)
+
+  ;; Same shape as bench_history HeadlineSpec: #(id section key higher-better host-independent).
+  (type HeadlineSpec (tuple str str str bool bool))
+
+  ;; Same shape as bench_history MetricSpec: #(id section key higher-better kind host-independent).
+  (type MetricSpec (tuple str str str bool sym bool))
+
+  ;; Coerces a value into the record's polymorphic value type (mirrors lib/sjson.aln).
+  (def- (jnode input output) ((value input)) -> output
+    (let ((k 1)) (vec-ref (vec 0 value) k)))
+
+  ;; Inserts (key, val) into polymorphic map m.
+  (def- (tput k v) ((key str) (val k) (m (map str v))) -> (map str v)
+    (put m key (jnode val)))
+
+  ;; True iff byte b is ASCII whitespace (space, tab, LF, CR).
+  (def- ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Advances i past leading ASCII whitespace in s.
+  (def- trim-l ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-p (byte s i))) (trim-l s (fx+ i 1) n) i))
+
+  ;; Retreats j past trailing ASCII whitespace in s.
+  (def- trim-r ((s str) (lo i64) (j i64)) -> i64
+    (if (and (fx> j lo) (ws-p (byte s (fx- j 1)))) (trim-r s lo (fx- j 1)) j))
+
+  ;; Trims leading and trailing ASCII whitespace from s.
+  (def- trim-s ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-l s 0 n))
+           (hi (trim-r s lo n)))
+      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+
+  ;; Appends s[i, n) with ASCII upper case folded to lower case.
+  (def- fold-case ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (fold-case s (fx+ i 1) n
+                   (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  ;; Trims and lowercases an ASCII string for case-insensitive key checks.
+  (def- lower-s ((s str)) -> str
+    (let* ((t0 (trim-s s)))
+      (fold-case t0 0 (len t0) (strbuf-new (len t0)))))
+
+  ;; Replaces ASCII control bytes (< 32) with spaces for clean single-line JSONL subjects.
+  (def- clean-subj-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (trim-s (strbuf-to-str sb))
+      (let ((b (byte s i)))
+        (clean-subj-loop s (fx+ i 1) n (strbuf-push-byte! sb (if (fx< b 32) 32 b))))))
+
+  ;; Sanitizes a commit subject string into single-line trimmed ASCII.
+  (def- clean-subj ((s str)) -> str
+    (clean-subj-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; True iff every byte from i onward is lowercase ASCII hex [0-9a-f].
+  (def- hex-from-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte s i)))
+          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+               (hex-from-p s (fx+ i 1) n)))))
+
+  ;; True iff s is a canonical lowercase 40-hex git commit SHA.
+  (def- sha40-p ((s str)) -> bool
+    (and (fx= (len s) 40) (hex-from-p s 0 40)))
+
+  ;; True iff x is a finite positive f64 (or integer fitting finite positive f64).
+  (def- (pos-f64-val v) ((x v)) -> (? f64)
+    (if (or (f64p x) (numberp x))
+      (let ((f (f64 x)))
+        (if (and (f64= (f64- f f) 0.0) (f64> f 0.0)) f nil))
+      nil))
+
+  ;; Casts a checked JSON map node into (map str v) for strict-typed map lookups.
+  (def- (as-jmap v) ((x v)) -> (map str v)
+    (jnode x))
+
+  ;; Casts a checked JSON array node into (vec v) for strict-typed vector indexing.
+  (def- (as-jvec v) ((x v)) -> (vec v)
+    (jnode x))
+
+  ;; Reads a finite positive f64 from map m at key, or nil if absent/invalid.
+  (def- (jpos v) ((m v) (key str)) -> (? f64)
+    (if (mapp m) (pos-f64-val (get (as-jmap m) key)) nil))
+
+  ;; True iff x is an exact JSON boolean (true or false).
+  (def- (json-bool-p v) ((x v)) -> bool
+    (or (j/json-true-p x) (j/json-false-p x)))
+
+  ;; True iff a >= b for finite f64 values.
+  (def- f64-ge ((a f64) (b f64)) -> bool
+    (or (f64> a b) (f64= a b)))
+
+  ;; Returns max of three positive f64 values.
+  (def- max3-f64 ((a f64) (b f64) (c f64)) -> f64
+    (let ((ab (if (f64> a b) a b)))
+      (if (f64> ab c) ab c)))
+
+  ;; True iff f64 x is finite (neither NaN nor +/-Inf).
+  (def- f64-finite-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; Safely converts a finite f64 inside i64 range to an exact integer, or nil if out of range.
+  (def- safe-f64->int ((x f64)) -> (? i64)
+    (if (and (f64-finite-p x) (f64-ge x -4.5e18) (f64< x 4.5e18))
+      (int x)
+      nil))
+
+  ;; Reduces positive finite x into [0.7071067811865476, 1.4142135623730951] with bounded step guard.
+  (def- ln-reduce ((x f64) (k i64)) -> (pair f64 i64)
+    (cond
+      ((or (fx> k 1200) (fx< k -1200) (not (f64-finite-p x)) (not (f64> x 0.0))) (cons 1.0 k))
+      ((f64> x 1.4142135623730951) (ln-reduce (f64* x 0.5) (fx+ k 1)))
+      ((f64< x 0.7071067811865476) (ln-reduce (f64* x 2.0) (fx- k 1)))
+      (t (cons x k))))
+
+  ;; Evaluates the odd-power series 2 * sum_{j=0..9} u^(2j+1)/(2j+1) for natural log near 1.
+  (def- ln-series ((u2 f64) (term f64) (j i64) (acc f64)) -> f64
+    (if (fx> j 9)
+      (f64* 2.0 acc)
+      (let ((denom (f64 (fx+ (fx* 2 j) 1))))
+        (ln-series u2 (f64* term u2) (fx+ j 1) (f64+ acc (f64/ term denom))))))
+
+  ;; Private guarded natural logarithm ln(x) for strictly positive finite f64 x (never loops on invalid x).
+  (def- f64-ln ((x f64)) -> f64
+    (if (or (not (f64-finite-p x)) (not (f64> x 0.0)))
+      0.0
+      (let* ((rk (ln-reduce x 0))
+             (m (car rk))
+             (k (cdr rk))
+             (u (f64/ (f64- m 1.0) (f64+ m 1.0))))
+        (f64+ (ln-series (f64* u u) u 0 0.0) (f64* (f64 k) 0.6931471805599453)))))
+
+  ;; Multiplies x by 2^k via iterative halving/doubling for bounded integer k.
+  (def- scale-pow2 ((x f64) (k i64)) -> f64
+    (cond
+      ((fx= k 0) x)
+      ((fx> k 1200) 1.7976931348623157e308)
+      ((fx< k -1200) 0.0)
+      ((fx> k 0) (scale-pow2 (f64* x 2.0) (fx- k 1)))
+      (t (scale-pow2 (f64* x 0.5) (fx+ k 1)))))
+
+  ;; Evaluates the Taylor series sum_{j=0..14} r^j / j! for |r| <= ln(2)/2.
+  (def- exp-series ((r f64) (term f64) (j i64) (acc f64)) -> f64
+    (if (fx> j 14)
+      acc
+      (let ((nt (f64/ (f64* term r) (f64 j))))
+        (exp-series r nt (fx+ j 1) (f64+ acc nt)))))
+
+  ;; Private guarded exp(x) via ln(2) range reduction for finite f64 x (clamped to safe exponent range).
+  (def- f64-exp ((x f64)) -> f64
+    (cond
+      ((not (f64-finite-p x)) x)
+      ((f64> x 709.0) 1.7976931348623157e308)
+      ((f64< x -745.0) 0.0)
+      (t
+       (let* ((kf (f64-floor (f64+ (f64/ x 0.6931471805599453) 0.5)))
+              (k (or (safe-f64->int kf) 0))
+              (r (f64- x (f64* kf 0.6931471805599453))))
+         (scale-pow2 (exp-series r 1.0 1 1.0) k)))))
+
+  ;; Accumulates natural logs and element count across strictly positive finite f64 values.
+  (def- geomean-loop ((xs (list f64)) (sum f64) (n i64)) -> (? f64)
+    (if (null xs)
+      (if (fx> n 0) (f64-exp (f64/ sum (f64 n))) nil)
+      (let ((v (car xs)))
+        (if (and (f64-finite-p v) (f64> v 0.0))
+          (geomean-loop (cdr xs) (f64+ sum (f64-ln v)) (fx+ n 1))
+          (geomean-loop (cdr xs) sum n)))))
+
+  ;; Returns the geometric mean of positive finite f64 list xs, or nil when xs has no positive entries.
+  (def geomean-f64 ((xs (list f64))) -> (? f64)
+    (geomean-loop xs 0.0 0))
+
+  ;; Validates every workload entry in floors.json has positive finite ratchet_floor_4 and ratchet_floor_8.
+  (def- (floors-entries-problem v) ((fm (map str v)) (ks (list str))) -> str
+    (if (null ks)
+      ""
+      (let* ((k (car ks))
+             (ent (get fm k)))
+        (if (not (mapp ent))
+          (cat "bench/multicore/floors.json entry " k " must be a JSON object")
+          (let ((f4 (jpos ent "ratchet_floor_4"))
+                (f8 (jpos ent "ratchet_floor_8")))
+            (if (and (f64p f4) (f64p f8))
+              (floors-entries-problem fm (cdr ks))
+              (cat "bench/multicore/floors.json entry " k " requires positive ratchet_floor_4 and ratchet_floor_8")))))))
+
+  ;; Validates an optional bench/multicore/floors.json object; fails closed if the file exists but is corrupt.
+  (def (floors-problem v) ((fdoc v) (exists bool)) -> str
+    (cond
+      ((not exists) "")
+      ((not (mapp fdoc)) "bench/multicore/floors.json must be a valid JSON object")
+      (t (let ((fm (as-jmap fdoc))) (floors-entries-problem fm (map-keys fm))))))
+
+  ;; Recursively rejects qemu != false or non-x86_64 arch inside bench/multicore/results.json.
+  (def- (mc-prov-vec v) ((xs (vec v)) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      ""
+      (let ((e (mc-prov-val (at xs i))))
+        (if (equal e "") (mc-prov-vec xs (fx+ i 1) n) e))))
+
+  ;; Recursively validates map entries of bench/multicore/results.json against qemu/arch spoofing.
+  (def- (mc-prov-map v) ((m (map str v)) (ks (list str))) -> str
+    (if (null ks)
+      ""
+      (let* ((k (car ks))
+             (lk (lower-s k))
+             (val (get m k)))
+        (cond
+          ((and (equal lk "qemu") (not (j/json-false-p val)))
+           "multicore results.json forbids qemu != false")
+          ((and (equal lk "arch") (not (and (stringp val) (equal val "x86_64"))))
+           "multicore results.json requires arch=x86_64 when arch is specified")
+          (t
+           (let ((e (mc-prov-val val)))
+             (if (equal e "") (mc-prov-map m (cdr ks)) e)))))))
+
+  ;; Recursively checks any JSON value in bench/multicore/results.json for qemu/arch spoofing.
+  (def- (mc-prov-val v) ((val v)) -> str
+    (cond
+      ((mapp val) (let ((m (as-jmap val))) (mc-prov-map m (map-keys m))))
+      ((vecp val) (let ((xs (as-jvec val))) (mc-prov-vec xs 0 (len xs))))
+      (t "")))
+
+  ;; Extracts host_profile from multicore results doc (explicit field, witness physical cores, or x86_64).
+  (def- (mc-host-profile v) ((doc v)) -> str
+    (let* ((meta (j/jget-map doc "meta" (map)))
+           (raw (or (let ((a (trim-s (j/jget-str meta "host_profile" "")))) (if (fx> (len a) 0) a nil))
+                    (let ((b (trim-s (j/jget-str meta "host" "")))) (if (fx> (len b) 0) b nil))
+                    (let ((c (trim-s (j/jget-str doc "host_profile" "")))) (if (fx> (len c) 0) c nil))
+                    (let ((d (trim-s (j/jget-str doc "host" "")))) (if (fx> (len d) 0) d nil)))))
+      (if (stringp raw)
+        raw
+        (let* ((wit (j/jget-map doc "witness" (map)))
+               (t1 (j/jget-map wit "T1" (map)))
+               (cores (j/jget-int t1 "host_physical_cores" 0)))
+          (if (fx> cores 0) (cat "x86_64_" (str cores) "cpu") "x86_64")))))
+
+  ;; Evaluates whether one workload passes its ratchet floor using floors-doc when available.
+  ;; Returns #(floor-ok raw-ok floor-lowered floor-val) where floor-val is [f4, f8] or JSON null.
+  (def- (eval-wl-ratchet v) ((w (map str v)) (wname str) (s4 f64) (s8 f64) (floors-doc v))
+    -> (tuple bool bool bool v)
+    (let ((raw-ok (j/json-true-p (get w "ratchet_ok"))))
+      (if (and (mapp floors-doc) (has (as-jmap floors-doc) wname) (mapp (get (as-jmap floors-doc) wname)))
+        (let* ((fl (j/jget-map floors-doc wname (map)))
+               (f4 (jpos fl "ratchet_floor_4"))
+               (f8 (jpos fl "ratchet_floor_8")))
+          (if (and (f64p f4) (f64p f8))
+            (let ((ok (and (f64-ge s4 f4) (f64-ge s8 f8))))
+              (vec ok raw-ok (and ok (not raw-ok)) (jnode (vec (jnode f4) (jnode f8)))))
+            (vec raw-ok raw-ok nil (jnode (j/json-null)))))
+        (vec raw-ok raw-ok nil (jnode (j/json-null))))))
+
+  ;; True iff optional insn_ok is absent, JSON null, or an exact JSON boolean.
+  (def- (wl-insn-valid-p v) ((w (map str v))) -> bool
+    (or (not (has w "insn_ok"))
+        (j/json-null-p (get w "insn_ok"))
+        (json-bool-p (get w "insn_ok"))))
+
+  ;; True iff workload instruction check passes (true, null, or omitted; false fails).
+  (def- (wl-insn-ok-p v) ((w (map str v))) -> bool
+    (or (not (has w "insn_ok"))
+        (j/json-null-p (get w "insn_ok"))
+        (j/json-true-p (get w "insn_ok"))))
+
+  ;; Validates optional median_ms/min_ms consistency against med_min on one tier map (T1/T4/T8).
+  (def- (tier-mm-problem v) ((tm (map str v)) (label str)) -> str
+    (let ((mm (jpos tm "med_min"))
+          (med (jpos tm "median_ms"))
+          (lo (jpos tm "min_ms")))
+      (cond
+        ((or (not (f64p mm)) (f64< mm 1.0)) (cat label " missing valid med_min >= 1.0"))
+        ((and (has tm "median_ms") (not (f64p med))) (cat label " invalid median_ms"))
+        ((and (has tm "min_ms") (not (f64p lo))) (cat label " invalid min_ms"))
+        ((and (f64p med) (f64p lo) (f64> lo med)) (cat label " min_ms exceeds median_ms"))
+        ((and (f64p med) (f64p lo)
+              (let* ((ratio (f64/ med lo))
+                     (d (f64- mm ratio))
+                     (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+                (f64> ad 0.010000001)))
+         (cat label " med_min contradicts median_ms/min_ms by >0.01"))
+        (t ""))))
+
+  ;; Scans workloads[] rejecting duplicates, inconsistent tier med_min, and non-boolean gates.
+  ;; Accumulates #(err sum-ln4 sum-ln8 pass rfail raw-rfail floor-low wip max-mm floors-map).
+  (def- (scan-wls-loop v) ((wls (vec v)) (i i64) (n i64) (floors-doc v) (seen (map str bool))
+                           (ln4 f64) (ln8 f64) (pass i64) (rfail i64) (raw-rf i64) (fl-low i64)
+                           (wip i64) (max-mm f64) (fmap (map str v)))
+    -> (tuple str f64 f64 i64 i64 i64 i64 i64 f64 (map str v))
+    (if (fx>= i n)
+      (vec "" ln4 ln8 pass rfail raw-rf fl-low wip max-mm fmap)
+      (let ((w (at wls i)))
+        (if (not (mapp w))
+          (vec (cat "multicore workload entry " (str i) " is not an object") 0.0 0.0 0 0 0 0 0 0.0 (map))
+          (let* ((wm (as-jmap w))
+                 (wname (trim-s (j/jget-str wm "workload" "")))
+                 (s4 (jpos wm "scale_4"))
+                 (s8 (jpos wm "scale_8"))
+                 (t1m (j/jget-map wm "T1" (map)))
+                 (t4m (j/jget-map wm "T4" (map)))
+                 (t8m (j/jget-map wm "T8" (map)))
+                 (e1 (tier-mm-problem t1m (cat "multicore workload " wname ".T1")))
+                 (e4 (tier-mm-problem t4m (cat "multicore workload " wname ".T4")))
+                 (e8 (tier-mm-problem t8m (cat "multicore workload " wname ".T8"))))
+            (cond
+              ((fx= (len wname) 0)
+               (vec (cat "multicore workload entry " (str i) " missing workload name") 0.0 0.0 0 0 0 0 0 0.0 (map)))
+              ((has seen wname)
+               (vec (cat "multicore duplicate workload name: " wname) 0.0 0.0 0 0 0 0 0 0.0 (map)))
+              ((or (not (f64p s4)) (not (f64p s8)))
+               (vec (cat "multicore workload " wname " missing positive scale_4/scale_8") 0.0 0.0 0 0 0 0 0 0.0 (map)))
+              ((not (equal e1 "")) (vec e1 0.0 0.0 0 0 0 0 0 0.0 (map)))
+              ((not (equal e4 "")) (vec e4 0.0 0.0 0 0 0 0 0 0.0 (map)))
+              ((not (equal e8 "")) (vec e8 0.0 0.0 0 0 0 0 0 0.0 (map)))
+              ((not (and (has wm "ratchet_ok") (json-bool-p (get wm "ratchet_ok"))))
+               (vec (cat "multicore workload " wname " requires boolean ratchet_ok") 0.0 0.0 0 0 0 0 0 0.0 (map)))
+              ((not (and (has wm "noise_ok") (json-bool-p (get wm "noise_ok"))))
+               (vec (cat "multicore workload " wname " requires boolean noise_ok") 0.0 0.0 0 0 0 0 0 0.0 (map)))
+              ((not (wl-insn-valid-p wm))
+               (vec (cat "multicore workload " wname " requires boolean or null insn_ok") 0.0 0.0 0 0 0 0 0 0.0 (map)))
+              (t
+               (let* ((mm1 (or (jpos t1m "med_min") 1.0))
+                      (mm4 (or (jpos t4m "med_min") 1.0))
+                      (mm8 (or (jpos t8m "med_min") 1.0))
+                      (wmm (max3-f64 mm1 mm4 mm8))
+                      (nmm (if (f64> wmm max-mm) wmm max-mm))
+                      (rr (eval-wl-ratchet wm wname s4 s8 floors-doc))
+                      (r-ok (at rr 0))
+                      (raw-ok (at rr 1))
+                      (is-low (at rr 2))
+                      (fval (at rr 3))
+                      (n-ok (j/json-true-p (get wm "noise_ok")))
+                      (i-ok (wl-insn-ok-p wm))
+                      (p-ok (and r-ok n-ok i-ok))
+                      (is-wip (equal (j/jget-str wm "status" "") "stall_active_wip")))
+                 (scan-wls-loop wls (fx+ i 1) n floors-doc (put seen wname t)
+                                (f64+ ln4 (f64-ln s4)) (f64+ ln8 (f64-ln s8))
+                                (if p-ok (fx+ pass 1) pass)
+                                (if r-ok rfail (fx+ rfail 1))
+                                (if raw-ok raw-rf (fx+ raw-rf 1))
+                                (if is-low (fx+ fl-low 1) fl-low)
+                                (if is-wip (fx+ wip 1) wip)
+                                nmm (put fmap wname fval))))))))))
+
+  ;; Validates decoded bench/multicore/results.json and optional floors.json, returning "" or an error message.
+  (def (doc-problem v) ((doc v) (floors-doc v) (floors-exists bool)) -> str
+    (let ((ferr (floors-problem floors-doc floors-exists)))
+      (cond
+        ((not (equal ferr "")) ferr)
+        ((not (mapp doc)) "multicore results.json must be a JSON object")
+        (t
+         (let* ((dm (as-jmap doc))
+                (perr (mc-prov-val doc))
+                (csha (trim-s (j/jget-str dm "commit_sha" "")))
+                (wls (get dm "workloads")))
+           (cond
+             ((not (equal perr "")) perr)
+             ((and (has dm "commit_sha") (not (sha40-p csha)))
+              "multicore results.json commit_sha must be 40 lowercase hex chars")
+             ((or (not (vecp wls)) (fx= (len (as-jvec wls)) 0))
+              "multicore results.json must contain a non-empty workloads array")
+             (t
+              (let ((wv (as-jvec wls)))
+                (at (scan-wls-loop wv 0 (len wv) floors-doc (map) 0.0 0.0 0 0 0 0 0 0.0 (map)) 0)))))))))
+
+  ;; Extracts one suites_summary.jsonl record for suite "multicore" from bench/multicore/results.json.
+  ;; Persists deterministic per-workload floors map {wl: [f4, f8] | null} for cross-commit floor & swap tracking.
+  (def (extract-record v) ((full-sha str) (ts-utc str) (subject str) (doc v) (floors-doc v))
+    -> (? (map str v))
+    (if (not (mapp doc))
+      nil
+      (let* ((dm (as-jmap doc))
+             (csha0 (trim-s (j/jget-str dm "commit_sha" "")))
+             (msha (if (has dm "commit_sha") csha0 full-sha))
+             (wls (get dm "workloads")))
+        (if (or (not (equal (mc-prov-val doc) "")) (not (sha40-p msha))
+                (not (vecp wls)) (fx= (len (as-jvec wls)) 0))
+          nil
+          (let* ((wv (as-jvec wls))
+                 (n (len wv))
+                 (st (scan-wls-loop wv 0 n floors-doc (map) 0.0 0.0 0 0 0 0 0 0.0 (map))))
+            (if (not (equal (at st 0) ""))
+              nil
+              (let* ((gm4 (f64-exp (f64/ (at st 1) (f64 n))))
+                     (gm8 (f64-exp (f64/ (at st 2) (f64 n)))))
+                (->> (map)
+                  (tput "schema" 1)
+                  (tput "kind" "suites_summary")
+                  (tput "ts_utc" ts-utc)
+                  (tput "sha" (sub full-sha 0 (if (fx< (len full-sha) 10) (len full-sha) 10)))
+                  (tput "commit" full-sha)
+                  (tput "subject" (clean-subj subject))
+                  (tput "suite" "multicore")
+                  (tput "host_profile" (mc-host-profile doc))
+                  (tput "measured_sha" msha)
+                  (tput "geomean_scale_4" gm4)
+                  (tput "geomean_scale_8" gm8)
+                  (tput "pass_count" (at st 3))
+                  (tput "ratchet_fail_count" (at st 4))
+                  (tput "raw_ratchet_fail_count" (at st 5))
+                  (tput "floor_lowered_count" (at st 6))
+                  (tput "active_wip_count" (at st 7))
+                  (tput "total_workloads" n)
+                  (tput "max_med_min" (at st 8))
+                  (tput "floors" (at st 9))))))))))
+
+  ;; True iff optional integer count field key is absent or in [0, tot].
+  (def- (opt-cnt-ok-p v) ((rec (map str v)) (key str) (tot i64)) -> bool
+    (or (not (has rec key))
+        (let ((x (get rec key)))
+          (and (fixnump x) (fx>= x 0) (fx<= x tot)))))
+
+  ;; True iff persisted floors map entries are each JSON null or a 2-element vector of positive finite numbers.
+  (def- (persisted-floors-ok-loop v) ((fm (map str v)) (ks (list str))) -> bool
+    (if (null ks)
+      t
+      (let ((val (get fm (car ks))))
+        (if (or (j/json-null-p val)
+                (and (vecp val)
+                     (let ((xv (as-jvec val)))
+                       (and (fx= (len xv) 2)
+                            (f64p (pos-f64-val (at xv 0)))
+                            (f64p (pos-f64-val (at xv 1)))))))
+          (persisted-floors-ok-loop fm (cdr ks))
+          nil))))
+
+  ;; Validates a suites_summary.jsonl row when suite == "multicore" (returns "" for valid or other suites).
+  ;; All integer bounds are overflow-safe (using subtraction against tot, never signed addition).
+  (def (row-problem v) ((rec (map str v))) -> str
+    (if (not (equal (j/jget-str rec "suite" "") "multicore"))
+      ""
+      (let* ((gm4 (jpos rec "geomean_scale_4"))
+             (gm8 (jpos rec "geomean_scale_8"))
+             (mmm (jpos rec "max_med_min"))
+             (tot (get rec "total_workloads"))
+             (pas (get rec "pass_count"))
+             (wip (get rec "active_wip_count"))
+             (msha (j/jget-str rec "measured_sha" "")))
+        (cond
+          ((or (not (f64p gm4)) (not (f64p gm8)) (not (f64p mmm)) (f64< mmm 1.0))
+           "multicore row requires positive finite geomean_scale_4, geomean_scale_8, and max_med_min >= 1.0")
+          ((or (not (fixnump tot)) (fx<= tot 0))
+           "multicore row requires positive integer total_workloads")
+          ((or (not (fixnump pas)) (fx< pas 0) (fx> pas tot))
+           "multicore row requires integer pass_count in [0, total_workloads]")
+          ((or (not (fixnump wip)) (fx< wip 0) (fx> wip tot))
+           "multicore row requires integer active_wip_count in [0, total_workloads]")
+          ((not (opt-cnt-ok-p rec "ratchet_fail_count" tot))
+           "multicore row requires integer ratchet_fail_count in [0, total_workloads]")
+          ((not (opt-cnt-ok-p rec "raw_ratchet_fail_count" tot))
+           "multicore row requires integer raw_ratchet_fail_count in [0, total_workloads]")
+          ((not (opt-cnt-ok-p rec "floor_lowered_count" tot))
+           "multicore row requires integer floor_lowered_count in [0, total_workloads]")
+          ((not (opt-cnt-ok-p rec "recalibrated_count" tot))
+           "multicore row requires integer recalibrated_count in [0, total_workloads]")
+          ((and (has rec "ratchet_fail_count")
+                (fx> pas (fx- tot (j/jget-int rec "ratchet_fail_count" 0))))
+           "multicore row requires pass_count <= total_workloads - ratchet_fail_count")
+          ((and (has rec "floor_lowered_count") (has rec "ratchet_fail_count")
+                (fx> (j/jget-int rec "floor_lowered_count" 0)
+                     (fx- tot (j/jget-int rec "ratchet_fail_count" 0))))
+           "multicore row requires floor_lowered_count <= total_workloads - ratchet_fail_count")
+          ((and (has rec "floor_lowered_count") (has rec "raw_ratchet_fail_count")
+                (fx> (j/jget-int rec "floor_lowered_count" 0) (j/jget-int rec "raw_ratchet_fail_count" 0)))
+           "multicore row requires floor_lowered_count <= raw_ratchet_fail_count")
+          ((and (has rec "floor_lowered_count") (has rec "raw_ratchet_fail_count") (has rec "ratchet_fail_count")
+                (fx> (fx- (j/jget-int rec "raw_ratchet_fail_count" 0) (j/jget-int rec "floor_lowered_count" 0))
+                     (j/jget-int rec "ratchet_fail_count" 0)))
+           "multicore row requires raw_ratchet_fail_count - floor_lowered_count <= ratchet_fail_count")
+          ((and (has rec "floors")
+                (let ((fl (get rec "floors")))
+                  (or (not (mapp fl))
+                      (let ((fm (as-jmap fl)))
+                        (or (not (fx= (len fm) tot))
+                            (not (persisted-floors-ok-loop fm (map-keys fm))))))))
+           "multicore row floors must be a map of size total_workloads with null or [f4, f8] pairs")
+          ((not (sha40-p msha))
+           "multicore row requires 40-hex lowercase measured_sha")
+          (t "")))))
+
+  ;; Returns running headline specs for suite "multicore" (populates best / delta_* maps).
+  (def headline-specs () -> (list HeadlineSpec)
+    (list (vec "geomean_scale_4" "" "geomean_scale_4" t nil)
+          (vec "geomean_scale_8" "" "geomean_scale_8" t nil)))
+
+  ;; Returns tracked scaling metrics for suite "multicore" (P1 >=5% step / >=8% best, P0 >=10%).
+  ;; Uses 'headline-o01 with higher-better=t so self-scaling drops never trigger rival #1 flips.
+  (def metric-specs () -> (list MetricSpec)
+    (list (vec "geomean_scale_8" "" "geomean_scale_8" t 'headline-o01 nil)
+          (vec "geomean_scale_4" "" "geomean_scale_4" t 'headline-o01 nil)))
+
+  ;; Builds one P1 invariant finding map matching bench_history's finding schema.
+  (def- (mk-p1-finding v) ((rec (map str v)) (ref-rec (map str v)) (metric str) (reason str)
+                           (ref-val f64) (cur-val f64) (rp f64)) -> (map str v)
+    (->> (map)
+      (tput "severity" "P1")
+      (tput "reason" reason)
+      (tput "series" "multicore")
+      (tput "metric" metric)
+      (tput "mode" "step")
+      (tput "host_profile" (j/jget-str rec "host_profile" "unknown"))
+      (tput "cross_host" (j/json-bool nil))
+      (tput "cur_sha" (j/jget-str rec "sha" ""))
+      (tput "cur_ts" (j/jget-str rec "ts_utc" ""))
+      (tput "cur_val" cur-val)
+      (tput "ref_sha" (j/jget-str ref-rec "sha" ""))
+      (tput "ref_ts" (j/jget-str ref-rec "ts_utc" ""))
+      (tput "ref_val" ref-val)
+      (tput "regression_pct" rp)))
+
+  ;; Compares previous persisted floors map against current persisted floors map.
+  ;; Returns (dropped-workloads . lowered-or-deleted-floors).
+  (def- (diff-floors-loop v) ((pfm (map str v)) (cfm (map str v)) (ks (list str)) (dropped i64) (lowered i64))
+    -> (pair i64 i64)
+    (if (null ks)
+      (cons dropped lowered)
+      (let ((k (car ks)))
+        (if (not (has cfm k))
+          (diff-floors-loop pfm cfm (cdr ks) (fx+ dropped 1) lowered)
+          (let ((pv (get pfm k))
+                (cv (get cfm k)))
+            (if (not (vecp pv))
+              (diff-floors-loop pfm cfm (cdr ks) dropped lowered)
+              (let* ((pvec (as-jvec pv))
+                     (pf4 (or (pos-f64-val (at pvec 0)) 0.0))
+                     (pf8 (or (pos-f64-val (at pvec 1)) 0.0))
+                     (is-low
+                       (if (not (vecp cv))
+                         t
+                         (let* ((cvec (as-jvec cv))
+                                (cf4 (or (pos-f64-val (at cvec 0)) 0.0))
+                                (cf8 (or (pos-f64-val (at cvec 1)) 0.0)))
+                           (or (f64< cf4 pf4) (f64< cf8 pf8))))))
+                (diff-floors-loop pfm cfm (cdr ks) dropped (if is-low (fx+ lowered 1) lowered)))))))))
+
+  ;; Evaluates all multicore step invariants on row cur against optional prior clean row prev.
+  (def- (eval-step-invariants v) ((prev (? (map str v))) (cur (map str v))) -> (list (map str v))
+    (let* ((mmm (jpos cur "max_med_min"))
+           (tot (j/jget-int cur "total_workloads" 0))
+           (pas (j/jget-int cur "pass_count" 0))
+           (rf (if (has cur "ratchet_fail_count")
+                 (j/jget-int cur "ratchet_fail_count" 0)
+                 (fx- tot pas)))
+           (flc (if (has cur "floor_lowered_count")
+                  (j/jget-int cur "floor_lowered_count" 0)
+                  (j/jget-int cur "recalibrated_count" 0)))
+           (pflc (if (mapp prev)
+                   (if (has prev "floor_lowered_count")
+                     (j/jget-int prev "floor_lowered_count" 0)
+                     (j/jget-int prev "recalibrated_count" 0))
+                   0))
+           (ptot (if (mapp prev) (j/jget-int prev "total_workloads" 0) 0))
+           (pflm (if (mapp prev) (j/jget-map prev "floors" (map)) (map)))
+           (cflm (j/jget-map cur "floors" (map)))
+           (has-both-fl (and (mapp prev) (fx> (len pflm) 0) (fx> (len cflm) 0)))
+           (fdiff (if has-both-fl
+                    (diff-floors-loop pflm cflm (map-keys pflm) 0 0)
+                    (cons 0 0)))
+           (dropped
+             (cond
+               (has-both-fl (car fdiff))
+               ((and (mapp prev) (fx> ptot 0) (fx< tot ptot)) (fx- ptot tot))
+               (t 0)))
+           (step-low (cdr fdiff))
+           (f1 (if (and (f64p mmm) (f64> mmm 1.08))
+                 (list (mk-p1-finding cur cur "max_med_min" "multicore_noise_med_min_gt_1_08"
+                                      1.08 mmm (f64* (f64/ (f64- mmm 1.08) 1.08) 100.0)))
+                 nil))
+           (f2 (if (fx> rf 0)
+                 (cons (mk-p1-finding cur cur "ratchet_fail_count" "multicore_ratchet_floor_failed"
+                                      0.0 (f64 rf) 100.0)
+                       f1)
+                 f1))
+           (f3 (if (fx< pas (fx- tot rf))
+                 (cons (mk-p1-finding cur cur "pass_count" "multicore_workload_gate_failed"
+                                      (f64 (fx- tot rf)) (f64 pas)
+                                      (f64* (f64/ (f64 (fx- (fx- tot rf) pas)) (f64 tot)) 100.0))
+                       f2)
+                 f2))
+           (f4 (if (and (mapp prev) (fx> step-low 0))
+                 (cons (mk-p1-finding cur prev "multicore_floor_lowered_transition" "multicore_ratchet_floor_lowered"
+                                      0.0 (f64 step-low) 100.0)
+                       f3)
+                 f3))
+           (f5 (if (and (mapp prev) (fx> flc pflc))
+                 (cons (mk-p1-finding cur prev "multicore_floor_lowered_count" "multicore_ratchet_floor_lowered"
+                                      (f64 pflc) (f64 flc) 100.0)
+                       f4)
+                 f4))
+           (f6 (if (and (mapp prev) (fx> ptot 0) (fx> dropped 0))
+                 (cons (mk-p1-finding cur prev "multicore_workloads_dropped" "multicore_workload_dropped"
+                                      0.0 (f64 dropped)
+                                      (f64* (f64/ (f64 dropped) (f64 ptot)) 100.0))
+                       f5)
+                 f5)))
+      f6))
+
+  ;; Finds (prev-clean-before-tail . tail) across recs in one O(N) pass so dirty preview tail rows
+  ;; are ALWAYS evaluated against the latest prior clean row (matching bench_history check-series).
+  (def- (tail-and-prev-clean v) ((xs (list (map str v))) (prev-c (? (map str v))) (prev-any (? (map str v))))
+    -> (pair (? (map str v)) (? (map str v)))
+    (cond
+      ((null xs) (cons nil nil))
+      ((null (cdr xs)) (cons (if (mapp prev-c) prev-c prev-any) (car xs)))
+      (t
+       (let ((r (car xs)))
+         (tail-and-prev-clean (cdr xs) (if (j/jget-bool r "dirty" nil) prev-c r) r)))))
+
+  ;; Checks all multicore invariants on the latest row (clean or dirty preview) vs prior clean baseline.
+  (def (check-latest v) ((recs (list (map str v)))) -> (list (map str v))
+    (let* ((pair2 (tail-and-prev-clean recs nil nil))
+           (prev (car pair2))
+           (latest (cdr pair2)))
+      (if (mapp latest) (eval-step-invariants prev latest) nil)))
+
+  ;; Pushes xs onto acc in reverse order.
+  (def- (push-all v) ((xs (list (map str v))) (acc (list (map str v)))) -> (list (map str v))
+    (if (null xs) acc (push-all (cdr xs) (cons (car xs) acc))))
+
+  ;; Replays step invariants across every row of recs for --summary.
+  (def- (hist-inv-loop v) ((recs (list (map str v))) (prev-c (? (map str v))) (acc (list (map str v))))
+    -> (list (map str v))
+    (if (null recs)
+      (reverse acc)
+      (let* ((r (car recs))
+             (fs (eval-step-invariants prev-c r))
+             (next-prev (if (j/jget-bool r "dirty" nil) prev-c r)))
+        (hist-inv-loop (cdr recs) next-prev (push-all fs acc)))))
+
+  ;; Returns every historical multicore invariant finding across recs for --summary.
+  (def (history-invariants v) ((recs (list (map str v)))) -> (list (map str v))
+    (hist-inv-loop recs nil nil))
+
+  ;; Formats a non-negative integer as a 9-digit zero-padded string for stable sort tie-breaking.
+  (def- pad9 ((n i64)) -> str
+    (let ((s (str n)))
+      (if (fx>= (len s) 9) s (cat (sub "000000000" 0 (fx- 9 (len s))) s))))
+
+  ;; Decodes batched multicore results.json + optional floors.json blobs across git commits.
+  ;; Validates present floors.json BEFORE skipping absent results.json so corrupt floors.json
+  ;; always fails closed (exit 2), even at a commit without results.json.
+  (def- (backfill-loop v) ((commits (list (tuple str str str))) (rblobs (map str str)) (fblobs (map str str))
+                           (rank-map (map str str)) (idx i64) (acc (list (map str v)))) -> (pair sym v)
+    (if (null commits)
+      (cons 'ok (jnode (reverse acc)))
+      (let* ((c (car commits))
+             (sha (at c 0))
+             (raw (get rblobs sha))
+             (fraw (get fblobs sha))
+             (has-f (stringp fraw))
+             (fdec (if has-f (j/decode fraw) (cons 'ok (jnode nil))))
+             (fdoc (if (and has-f (eq (car fdec) 'ok)) (cdr fdec) (jnode nil)))
+             (ferr (if (and has-f (not (eq (car fdec) 'ok)))
+                     (cat "corrupt bench/multicore/floors.json at " (sub sha 0 10))
+                     (floors-problem fdoc has-f))))
+        (cond
+          ((not (equal ferr "")) (cons 'err (jnode ferr)))
+          ((not (stringp raw)) (backfill-loop (cdr commits) rblobs fblobs rank-map (fx+ idx 1) acc))
+          (t
+           (let ((dec (j/decode raw)))
+             (if (not (eq (car dec) 'ok))
+               (cons 'err (jnode (cat "corrupt bench/multicore/results.json at " (sub sha 0 10))))
+               (let ((derr (doc-problem (cdr dec) fdoc has-f)))
+                 (if (not (equal derr ""))
+                   (cons 'err (jnode (cat derr " at " (sub sha 0 10))))
+                   (let* ((rec (extract-record sha (at c 1) (at c 2) (cdr dec) fdoc))
+                          (gord (get rank-map sha))
+                          (ord (if (stringp gord) gord (pad9 idx))))
+                     (backfill-loop (cdr commits) rblobs fblobs rank-map (fx+ idx 1)
+                                    (if (null rec) acc (cons (tput "_ord" ord rec) acc)))))))))))))
+
+  ;; Decodes batched multicore results.json + optional floors.json blobs into (ok . recs) or (err . msg).
+  (def (backfill-decode v) ((commits (list (tuple str str str))) (rblobs (map str str)) (fblobs (map str str))
+                            (rank-map (map str str))) -> (pair sym v)
+    (backfill-loop commits rblobs fblobs rank-map 0 nil))
+
+  ;; Removes key from polymorphic map m (argument order suited for ->> threading).
+  (def- (tdel v) ((key str) (m (map str v))) -> (map str v)
+    (del m key))
+
+  ;; Filters recs keeping only non-dirty rows in chronological order.
+  (def- (clean-mc-rows v) ((recs (list (map str v))) (acc (list (map str v)))) -> (list (map str v))
+    (if (null recs)
+      (reverse acc)
+      (let ((r (car recs)))
+        (clean-mc-rows (cdr recs) (if (j/jget-bool r "dirty" nil) acc (cons r acc))))))
+
+  ;; Overlays live dirty multicore working-tree preview onto clean mc-recs in memory ONLY when
+  ;; bench/multicore/results.json or bench/multicore/floors.json is actually dirty in dset;
+  ;; always strips any stale persisted dirty=true multicore rows even when neither file is dirty.
+  (def (overlay-dirty-preview v) ((root str) (sha str) (ts str) (subj str) (mc-recs (list (map str v)))
+                                  (dset (map str bool)))
+    -> (pair sym v) (!fs-ro !try)
+    (let ((base (clean-mc-rows mc-recs nil)))
+      (if (not (or (has dset "bench/multicore/results.json") (has dset "bench/multicore/floors.json")))
+        (cons 'ok (jnode base))
+        (let ((lr (load-live root sha ts subj)))
+          (if (not (eq (car lr) 'ok))
+            lr
+            (let ((rec (cdr lr)))
+              (if (not (mapp rec))
+                (cons 'ok (jnode base))
+                (let* ((prev-row (if (pairp base) (car (reverse base)) nil))
+                       (strip-meta (lambda ((m (map str v))) -> str
+                                     (j/encode (->> m (tdel "ts_utc") (tdel "sha") (tdel "commit") (tdel "subject")
+                                                    (tdel "dirty") (tdel "best") (tdel "delta_vs_prev_pct")
+                                                    (tdel "delta_vs_best_pct") (tdel "_ord")))))
+                       (same (and (mapp prev-row)
+                                  (equal (funcall strip-meta prev-row) (funcall strip-meta (as-jmap rec))))))
+                  (if same
+                    (cons 'ok (jnode base))
+                    (cons 'ok (jnode (append base (list (tput "dirty" (j/json-bool t) (as-jmap rec)))))))))))))))
+
+  ;; Reads and validates live working-tree bench/multicore/{results,floors}.json for --record.
+  ;; Returns (ok . opt-rec) or (err . msg), failing closed on any corrupt results.json or floors.json.
+  (def (load-live v) ((root str) (sha str) (ts str) (subj str)) -> (pair sym v) (!fs-ro !try)
+    (let* ((rp (sh/path-join root "bench/multicore/results.json"))
+           (fp (sh/path-join root "bench/multicore/floors.json"))
+           (has-r (sh/file-p rp))
+           (has-f (sh/file-p fp)))
+      (if (and (not has-r) (not has-f))
+        (cons 'ok (jnode nil))
+        (let* ((fraw (if has-f (sh/read-file-or fp nil) ""))
+               (fdec (if (and has-f (stringp fraw)) (j/decode fraw) (cons 'ok (jnode nil))))
+               (fdoc (if (and has-f (eq (car fdec) 'ok)) (cdr fdec) (jnode nil)))
+               (ferr (cond
+                       ((and has-f (not (stringp fraw))) "failed to read bench/multicore/floors.json")
+                       ((and has-f (not (eq (car fdec) 'ok))) "corrupt JSON in bench/multicore/floors.json")
+                       (t (floors-problem fdoc has-f)))))
+          (cond
+            ((not (equal ferr "")) (cons 'err (jnode ferr)))
+            ((not has-r) (cons 'ok (jnode nil)))
+            (t
+             (let* ((rraw (sh/read-file-or rp nil))
+                    (rdec (if (stringp rraw) (j/decode rraw) (cons 'err (jnode "read failed")))))
+               (if (not (eq (car rdec) 'ok))
+                 (cons 'err (jnode "corrupt JSON in bench/multicore/results.json"))
+                 (let ((derr (doc-problem (cdr rdec) fdoc has-f)))
+                   (if (not (equal derr ""))
+                     (cons 'err (jnode derr))
+                     (cons 'ok (jnode (extract-record sha ts subj (cdr rdec) fdoc))))))))))))))

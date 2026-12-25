@@ -14,6 +14,7 @@
 (import sjson :as j)
 (import bench_history_debt :as bhd)
 (import bench_history_a64 :as a64)
+(import bench_history_mc :as mc)
 
 ;; ===========================================================================
 ;; Local strict-typed string & formatting helpers (zero lib/str, lib/cli deps)
@@ -114,28 +115,9 @@
         (n (len s)))
     (if (fx< n ns) nil (bh-ends-with-loop s suf (fx- n ns) 0 ns))))
 
-;; True iff needle matches hay byte-for-byte starting at offset off.
-(def- bh-match-at ((hay str) (needle str) (off i64) (i i64) (nn i64)) -> bool
-  (cond
-    ((fx>= i nn) t)
-    ((not (fx= (byte hay (fx+ off i)) (byte needle i))) nil)
-    (t (bh-match-at hay needle off (fx+ i 1) nn))))
-
-;; Scans hay from pos..limit returning the first offset matching needle, or -1.
-(def- bh-index-of-loop ((hay str) (needle str) (pos i64) (limit i64) (nn i64)) -> i64
-  (cond
-    ((fx> pos limit) -1)
-    ((bh-match-at hay needle pos 0 nn) pos)
-    (t (bh-index-of-loop hay needle (fx+ pos 1) limit nn))))
-
 ;; Finds first byte offset of needle in hay, or -1 if absent.
 (def- bh-index-of ((hay str) (needle str)) -> i64
-  (let ((nh (len hay))
-        (nn (len needle)))
-    (cond
-      ((fx= nn 0) 0)
-      ((fx> nn nh) -1)
-      (t (bh-index-of-loop hay needle 0 (fx- nh nn) nn)))))
+  (if (fx= (len needle) 0) 0 (string-find hay needle 0)))
 
 ;; True iff hay contains needle.
 (def- bh-contains? ((hay str) (needle str)) -> bool
@@ -192,66 +174,9 @@
     (f64->int x)
     nil))
 
-;; Reduces positive finite x into [0.7071067811865476, 1.4142135623730951] by powers of two.
-(def- ln-reduce ((x f64) (k i64)) -> (pair f64 i64)
-  (cond
-    ((f64> x 1.4142135623730951) (ln-reduce (f64* x 0.5) (fx+ k 1)))
-    ((f64< x 0.7071067811865476) (ln-reduce (f64* x 2.0) (fx- k 1)))
-    (t (cons x k))))
-
-;; Evaluates the odd-power series 2 * sum_{j=0..9} u^(2j+1)/(2j+1) for natural log near 1.
-(def- ln-series ((u2 f64) (term f64) (j i64) (acc f64)) -> f64
-  (if (fx> j 9)
-    (f64* 2.0 acc)
-    (let ((denom (f64 (fx+ (fx* 2 j) 1))))
-      (ln-series u2 (f64* term u2) (fx+ j 1) (f64+ acc (f64/ term denom))))))
-
-;; Computes natural logarithm ln(x) for strictly positive finite f64 x to full IEEE-754 precision.
-(def- f64-ln ((x f64)) -> f64
-  (let* ((rk (ln-reduce x 0))
-         (m (car rk))
-         (k (cdr rk))
-         (u (f64/ (f64- m 1.0) (f64+ m 1.0))))
-    (f64+ (ln-series (f64* u u) u 0 0.0) (f64* (f64 k) 0.6931471805599453))))
-
-;; Multiplies x by 2^k via iterative halving/doubling for bounded integer k.
-(def- scale-pow2 ((x f64) (k i64)) -> f64
-  (cond
-    ((fx= k 0) x)
-    ((fx> k 0) (scale-pow2 (f64* x 2.0) (fx- k 1)))
-    (t (scale-pow2 (f64* x 0.5) (fx+ k 1)))))
-
-;; Evaluates the Taylor series sum_{j=0..14} r^j / j! for |r| <= ln(2)/2.
-(def- exp-series ((r f64) (term f64) (j i64) (acc f64)) -> f64
-  (if (fx> j 14)
-    acc
-    (let ((nt (f64/ (f64* term r) (f64 j))))
-      (exp-series r nt (fx+ j 1) (f64+ acc nt)))))
-
-;; Computes exp(x) via ln(2) range reduction for finite f64 x (clamped to safe exponent range).
-(def- f64-exp ((x f64)) -> f64
-  (cond
-    ((not (f64-finite-p x)) x)
-    ((f64> x 709.0) 1.7976931348623157e308)
-    ((f64< x -745.0) 0.0)
-    (t
-     (let* ((kf (f64-floor (f64+ (f64/ x 0.6931471805599453) 0.5)))
-            (k (or (safe-f64->int kf) 0))
-            (r (f64- x (f64* kf 0.6931471805599453))))
-       (scale-pow2 (exp-series r 1.0 1 1.0) k)))))
-
-;; Accumulates natural logs and element count across strictly positive finite f64 values.
-(def- geomean-loop ((xs (list f64)) (sum f64) (n i64)) -> (? f64)
-  (if (null xs)
-    (if (fx> n 0) (f64-exp (f64/ sum (f64 n))) nil)
-    (let ((v (car xs)))
-      (if (and (f64-finite-p v) (f64> v 0.0))
-        (geomean-loop (cdr xs) (f64+ sum (f64-ln v)) (fx+ n 1))
-        (geomean-loop (cdr xs) sum n)))))
-
 ;; Returns the geometric mean of positive finite f64 list xs, or nil when xs has no positive entries.
 (def- geomean-f64 ((xs (list f64))) -> (? f64)
-  (geomean-loop xs 0.0 0))
+  (mc/geomean-f64 xs))
 
 ;; Populates an affine vector with elements from list xs starting at index i.
 (def- (list->vec-loop a) ((xs (list a)) (i i64) (out (vec a))) -> (vec a)
@@ -465,9 +390,10 @@
            ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb sha) 58) rel-path) 10)))
       (build-batch-specs (cdr commits) rel-path sb1))))
 
-;; Parses sequential git cat-file --batch responses into (ok . map) or (err . nil) on missing/corrupt blobs.
+;; Parses sequential git cat-file --batch responses into (ok . map) or (err . nil).
+;; When allow-missing is true, "<spec> missing" entries are skipped instead of failing the whole batch.
 (def- parse-batch-blobs ((raw str) (pos i64) (n i64) (commits (list (tuple str str str)))
-                         (acc (map str str))) -> (pair sym (map str str))
+                         (allow-missing bool) (acc (map str str))) -> (pair sym (map str str))
   (cond
     ((null commits) (cons 'ok acc))
     ((fx>= pos n) (cons 'err (map)))
@@ -478,27 +404,36 @@
          (let* ((hdr (sub raw pos nl))
                 (sha (at (car commits) 0))
                 (parts (bh-split-ws hdr)))
-           (if (fx>= (length parts) 3)
-             (let ((kind (nth 1 parts))
-                   (sz (bh-parse-uint (nth 2 parts))))
-               (if (and (equal kind "blob") (fixnump sz) (fx>= sz 0) (fx<= (fx+ (fx+ nl 1) sz) n))
-                 (let* ((body-start (fx+ nl 1))
-                        (body-end (fx+ body-start sz))
-                        (next-pos (if (and (fx< body-end n) (fx= (byte raw body-end) 10)) (fx+ body-end 1) body-end)))
-                   (parse-batch-blobs raw next-pos n (cdr commits) (put acc sha (sub raw body-start body-end))))
-                 (cons 'err (map))))
-             (cons 'err (map)))))))))
+           (cond
+             ((and allow-missing (fx= (length parts) 2) (equal (nth 1 parts) "missing"))
+              (parse-batch-blobs raw (fx+ nl 1) n (cdr commits) allow-missing acc))
+             ((fx>= (length parts) 3)
+              (let ((kind (nth 1 parts))
+                    (sz (bh-parse-uint (nth 2 parts))))
+                (if (and (equal kind "blob") (fixnump sz) (fx>= sz 0) (fx<= (fx+ (fx+ nl 1) sz) n))
+                  (let* ((body-start (fx+ nl 1))
+                         (body-end (fx+ body-start sz))
+                         (next-pos (if (and (fx< body-end n) (fx= (byte raw body-end) 10)) (fx+ body-end 1) body-end)))
+                    (parse-batch-blobs raw next-pos n (cdr commits) allow-missing
+                                       (put acc sha (sub raw body-start body-end))))
+                  (cons 'err (map)))))
+             (t (cons 'err (map))))))))))
 
-;; Fetches all historical contents of rel-path across commits using one git cat-file --batch call (fail-closed).
-(def- git-cat-blobs-batch ((root str) (rel-path str) (commits (list (tuple str str str))))
-  -> (pair sym (map str str)) !exec
+;; Fetches historical contents of rel-path across commits using one git cat-file --batch call.
+(def- git-cat-blobs-batch-opt ((root str) (rel-path str) (commits (list (tuple str str str)))
+                               (allow-missing bool)) -> (pair sym (map str str)) !exec
   (if (null commits)
     (cons 'ok (map))
     (let* ((spec (build-batch-specs commits rel-path (strbuf-new (fx* (length commits) 80))))
            (res (git-exec root (list "cat-file" "--batch") spec)))
       (if (fx= (at res 0) 0)
-        (parse-batch-blobs (at res 1) 0 (len (at res 1)) commits (map))
+        (parse-batch-blobs (at res 1) 0 (len (at res 1)) commits allow-missing (map))
         (cons 'err (map))))))
+
+;; Fetches all historical contents of rel-path across commits using one git cat-file --batch call (fail-closed).
+(def- git-cat-blobs-batch ((root str) (rel-path str) (commits (list (tuple str str str))))
+  -> (pair sym (map str str)) !exec
+  (git-cat-blobs-batch-opt root rel-path commits nil))
 
 ;; ===========================================================================
 ;; Extractors for all 6 benchmark JSON sources (handles all schema versions)
@@ -1180,6 +1115,7 @@
       ((equal su "rattle")
        (list (vec "awfy_geomean_vs_rattle" "" "awfy_geomean_vs_rattle" t nil)
              (vec "self_compile_ratio" "" "self_compile_ratio" t nil)))
+      ((equal su "multicore") (mc/headline-specs))
       (t nil))))
 
 ;; Builds the cohort key for headline running stats (grouped by kind, suite/source, and cohort/host).
@@ -1421,6 +1357,7 @@
        (vec "awfy_geomean_vs_clang" "" "awfy_geomean_vs_clang" t 'ratio nil)
        (vec "awfy_geomean_vs_rust" "" "awfy_geomean_vs_rust" t 'ratio nil)
        (vec "self_compile_ratio" "" "self_compile_ratio" t 'ratio nil)))
+    ((equal suite "multicore") (mc/metric-specs))
     (t nil)))
 
 ;; Builds metric spec tuples for a list of Perf-Guard keys in a nested section.
@@ -1481,7 +1418,8 @@
          (rp0 (if zero-breach 100.0 (regression-pct cur ref hi)))
          (has-rp (f64p rp0))
          (rp (if (f64p rp0) rp0 0.0))
-         (sev-reason (bhd/classify-finding-sev kind mode flip-no1 cross-host zero-breach has-rp rp)))
+         (rp-eff (if (f64> rp 0.0) (f64+ rp 1.0e-12) rp))
+         (sev-reason (bhd/classify-finding-sev kind mode flip-no1 cross-host zero-breach has-rp rp-eff)))
     (if (null sev-reason)
       nil
       (->> (map)
@@ -1853,7 +1791,9 @@
          (cond
            ((equal expected-kind "core_compile") (f64p (jpos rec "alien_o1_ms")))
            ((equal expected-kind "suites_summary")
-            (and (stringp (jstr-nonempty rec "suite")) (equal (a64/row-problem rec) "")))
+            (and (stringp (jstr-nonempty rec "suite"))
+                 (equal (a64/row-problem rec) "")
+                 (equal (mc/row-problem rec) "")))
            (is-pg
             (let ((src (jstr-nonempty rec "source")))
               (and (stringp src)
@@ -1870,7 +1810,8 @@
     nil
     (let ((r (car recs)))
       (if (not (valid-schema-v1-rec-p r expected-kind))
-        (cat "schema v1 violation in " expected-kind " at record " (str idx) " " (a64/row-problem r))
+        (cat "schema v1 violation in " expected-kind " at record " (str idx) " "
+             (a64/row-problem r) (mc/row-problem r))
         (let ((ts (j/jget-str r "ts_utc" "")))
           (if (and (fx> (len prev-ts) 0) (not (str-le prev-ts ts)))
             (cat "non-monotonic ts_utc in " expected-kind " at record " (str idx) ": " ts " < " prev-ts)
@@ -1905,17 +1846,21 @@
         (dedup-consecutive-loop (cdr recs) by-suite last-sig acc)
         (dedup-consecutive-loop (cdr recs) by-suite (put last-sig key sig) (cons r acc))))))
 
-;; Runs git log --first-parent -m --diff-filter=AMCR --reverse for rel-path, returning (ok . commits) or (err . nil).
-(def- git-log-path-checked ((root str) (rel-path str)) -> (pair sym (list (tuple str str str))) !exec
+;; Runs git log --first-parent -m --diff-filter=<df> --reverse across rel-paths (union), returning (ok . commits) or (err . nil).
+(def- git-log-paths-checked ((root str) (rel-paths (list str)) (df str)) -> (pair sym (list (tuple str str str))) !exec
   (let ((res (git-exec root
-                       (list "log" "--first-parent" "-m" "--diff-filter=AMCR" "--reverse"
-                             "--date=format-local:%Y-%m-%dT%H:%M:%SZ"
-                             "--format=%H%x09%cd%x09%s"
-                             "--" rel-path)
+                       (append (list "log" "--first-parent" "-m" (cat "--diff-filter=" df) "--reverse"
+                                     "--date=format-local:%Y-%m-%dT%H:%M:%SZ"
+                                     "--format=%H%x09%cd%x09%s" "--")
+                               rel-paths)
                        "")))
     (if (fx= (at res 0) 0)
       (cons 'ok (parse-git-log-lines (bh-split-lines (at res 1)) nil))
       (cons 'err nil))))
+
+;; Runs git log --first-parent -m --diff-filter=AMCR --reverse for rel-path, returning (ok . commits) or (err . nil).
+(def- git-log-path-checked ((root str) (rel-path str)) -> (pair sym (list (tuple str str str))) !exec
+  (git-log-paths-checked root (list rel-path) "AMCR"))
 
 ;; Checks that root is a valid git work tree and (unless force) not a shallow clone.
 (def- check-git-backfill-preconditions ((root str) (force bool)) -> (? str) !exec
@@ -2056,7 +2001,8 @@
         (print-err "ERROR: existing bench/history/*.jsonl failed Schema v1 validation (pass --force to overwrite)")
         2)
       (let* ((suite-paths (list "bench/awfy/results.json" "bench/stdlib_summary.json"
-                                "bench/acr/conc_bench/results.json" "bench/rattle/results.json"))
+                                "bench/acr/conc_bench/results.json" "bench/rattle/results.json"
+                                "bench/multicore/results.json" "bench/multicore/floors.json"))
              (r-ranks (git-commit-rank-map root suite-paths))
              (s-ranks (if (eq (car r-ranks) 'ok) (cdr r-ranks) (map)))
              (r-core (backfill-path-checked root "bench/results.json" extract-core-record (map)))
@@ -2064,17 +2010,36 @@
              (r-stdlib (backfill-path-checked root "bench/stdlib_summary.json" extract-stdlib-record s-ranks))
              (r-acr (backfill-path-checked root "bench/acr/conc_bench/results.json" extract-acr-record s-ranks))
              (r-rattle (backfill-path-checked root "bench/rattle/results.json" extract-rattle-record s-ranks))
+             (r-mc
+               (let ((lr (git-log-paths-checked root (list "bench/multicore/results.json"
+                                                           "bench/multicore/floors.json") "AMCRD")))
+                 (if (not (eq (car lr) 'ok))
+                   (cons 'err (jnode "git log failed for bench/multicore"))
+                   (let* ((cs (cdr lr))
+                          (br (git-cat-blobs-batch-opt root "bench/multicore/results.json" cs t))
+                          (fr (if (eq (car br) 'ok)
+                                (git-cat-blobs-batch-opt root "bench/multicore/floors.json" cs t)
+                                (cons 'err (map)))))
+                     (if (and (eq (car br) 'ok) (eq (car fr) 'ok))
+                       (mc/backfill-decode cs (cdr br) (cdr fr) s-ranks)
+                       (cons 'err (jnode "git cat-file failed for bench/multicore")))))))
              (r-pg (backfill-pg-path-checked root "bench/perf_guard/budgets.json")))
         (if (or (not (eq (car r-ranks) 'ok))
                 (not (eq (car r-core) 'ok)) (not (eq (car r-awfy) 'ok)) (not (eq (car r-stdlib) 'ok))
-                (not (eq (car r-acr) 'ok)) (not (eq (car r-rattle) 'ok)) (not (eq (car r-pg) 'ok)))
-          (progn (print-err "ERROR: git log or cat-file failed during --backfill; ledgers left untouched") 2)
+                (not (eq (car r-acr) 'ok)) (not (eq (car r-rattle) 'ok)) (not (eq (car r-mc) 'ok))
+                (not (eq (car r-pg) 'ok)))
+          (progn
+            (print-err (cat "ERROR: --backfill failed"
+                            (if (and (not (eq (car r-mc) 'ok)) (stringp (cdr r-mc))) (cat ": " (cdr r-mc)) "")
+                            "; ledgers left untouched"))
+            2)
           (let* ((core0 (strip-ord-loop (dedup-consecutive-loop (sort-suite-recs (cdr r-core)) nil (map) nil) nil))
                  (core (annotate-records-loop core0 (map) (map) nil))
                  (suites0 (strip-ord-loop
                             (merge-recs
                               (dedup-consecutive-loop
-                                (sort-suite-recs (append (cdr r-awfy) (append (cdr r-stdlib) (append (cdr r-acr) (cdr r-rattle)))))
+                                (sort-suite-recs (append (cdr r-awfy) (append (cdr r-stdlib)
+                                                   (append (cdr r-acr) (append (cdr r-rattle) (cdr r-mc))))))
                                 t (map) nil)
                               (if (eq (car ex-s) 'ok) (a64/preserved (cdr ex-s)) nil)
                               nil)
@@ -2195,19 +2160,6 @@
     best
     (let ((ts (j/jget-str (car recs) "ts_utc" "")))
       (max-ts-utc-loop (cdr recs) (if (str-le best ts) ts best)))))
-
-;; Checks whether any tracked bench JSON file has uncommitted changes in git.
-(def- bench-tree-dirty-p ((root str)) -> bool !exec
-  (let ((res (git-exec root
-                       (list "status" "--porcelain" "--"
-                             "bench/results.json"
-                             "bench/awfy/results.json"
-                             "bench/stdlib_summary.json"
-                             "bench/acr/conc_bench/results.json"
-                             "bench/rattle/results.json"
-                             "bench/perf_guard/budgets.json")
-                       "")))
-    (and (fx= (at res 0) 0) (fx> (len (bh-trim (at res 1))) 0))))
 
 ;; Reads and decodes a JSON file at an arbitrary path, returning nil if absent or invalid.
 (def- (read-json-file v) ((path str)) -> (? v) (!fs-ro !try)
@@ -2461,8 +2413,9 @@
     (t nil)))
 
 ;; Runs locked body of --record after lockfile acquisition.
-(def- run-record-locked ((root str) (sha str) (ts str) (subj str) (is-dirty bool)
-                         (pg-json-path str) (allow-over-cap bool) (cohort-bridge bool))
+(def- run-record-locked ((root str) (sha str) (ts str) (subj str) (is-dirty bool) (dset (map str bool))
+                         (pg-json-path str) (allow-over-cap bool) (cohort-bridge bool) (quiet bool)
+                         (for-check bool))
   -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((hdir (sh/path-join root "bench/history"))
          (r-core (read-jsonl-file (sh/path-join hdir "core_compile.jsonl")))
@@ -2548,13 +2501,25 @@
                                   (let* ((c-rec (extract-core-record sha ts subj (read-live-json root "bench/results.json")))
                                          (c-seed (seed-running-stats-loop ex-core (map) (map))))
                                     (annotate-records-loop (filter-new-rec ex-core c-rec "" is-dirty) (car c-seed) (cdr c-seed) nil))))
-                         (s-new (if cohort-bridge nil
+                         (mc-res (if cohort-bridge (cons 'ok (jnode nil)) (mc/load-live root sha ts subj)))
+                         (a64-res (if cohort-bridge (cons 'ok (jnode (vec nil ex-suites nil)))
+                                    (a64/plan-live-update root ex-suites (not is-dirty) dset for-check)))
+                         (a64-ok (eq (car a64-res) 'ok))
+                         (a64-add (if a64-ok (at (cdr a64-res) 0) nil))
+                         (a64-base (if a64-ok (at (cdr a64-res) 1) ex-suites))
+                         (a64-rew (if a64-ok (at (cdr a64-res) 2) nil))
+                         (s-new (if (or cohort-bridge (not (eq (car mc-res) 'ok)) (not a64-ok)) nil
                                   (let* ((s-cands (list (cons "awfy" (extract-awfy-record sha ts subj (read-live-json root "bench/awfy/results.json")))
                                                         (cons "stdlib" (extract-stdlib-record sha ts subj (read-live-json root "bench/stdlib_summary.json")))
                                                         (cons "acr" (extract-acr-record sha ts subj (read-live-json root "bench/acr/conc_bench/results.json")))
                                                         (cons "rattle" (extract-rattle-record sha ts subj (read-live-json root "bench/rattle/results.json")))))
-                                         (s-seed (seed-running-stats-loop ex-suites (map) (map))))
-                                    (annotate-records-loop (filter-suite-cands ex-suites s-cands is-dirty nil) (car s-seed) (cdr s-seed) nil))))
+                                         (mc-dirty (or (has dset "bench/multicore/results.json") (has dset "bench/multicore/floors.json")))
+                                         (s-filt (append (filter-suite-cands a64-base s-cands is-dirty nil)
+                                                         (filter-new-rec a64-base (cdr mc-res) "multicore" mc-dirty)))
+                                         (s-seed (seed-running-stats-loop a64-base (map) (map))))
+                                    (sort-suite-recs
+                                      (append (annotate-records-loop s-filt (car s-seed) (cdr s-seed) nil)
+                                              a64-add)))))
                          (p-new1 (collect-record-pg-cands root sha p-rec pg-source pg-doc ex-pg max-ts-p pg-dirty))
                          (p-seed (seed-running-stats-loop ex-pg (map) (map)))
                          (p-new (annotate-records-loop p-new1 (car p-seed) (cdr p-seed) nil))
@@ -2563,45 +2528,55 @@
                          (pre-db (if (pairp p-new)
                                    (bhd/validate-append-debt-bank ex-pg p-new cap-waived)
                                    (cons 'ok (jnode t)))))
-                    (if (not (eq (car pre-db) 'ok))
-                      (progn
-                        (print-err (cat "ERROR: pre-append debt_bank validation rejected candidate row: " (cdr pre-db)))
-                        2)
-                      (let* ((ok1 (append-jsonl-lines root "core_compile.jsonl" c-new))
-                             (ok2 (append-jsonl-lines root "suites_summary.jsonl" s-new))
-                             (ok3 (append-jsonl-lines root "perf_guard.jsonl" p-new))
-                             (n-added (fx+ (length c-new) (fx+ (length s-new) (length p-new)))))
-                        (if (and ok1 ok2 ok3)
-                          (progn
-                            (print (cat "[OK] Recorded HEAD " (sub sha 0 (if (fx< (len sha) 10) (len sha) 10))
-                                        ": appended=" (str n-added)
-                                        " (core=" (str (length c-new))
-                                        " suites=" (str (length s-new))
-                                        " perf_guard=" (str (length p-new)) ")"))
-                            0)
-                          (progn (print-err "ERROR: failed to append to bench/history/*.jsonl") 1))))))))))))))
+                    (cond
+                      ((not (eq (car mc-res) 'ok))
+                       (progn (print-err (cat "ERROR: invalid bench/multicore JSON: " (cdr mc-res))) 2))
+                      ((not a64-ok)
+                       (progn (print-err (cat "ERROR: invalid AArch64 results JSON: " (cdr a64-res))) 2))
+                      ((not (eq (car pre-db) 'ok))
+                       (progn (print-err (cat "ERROR: pre-append debt_bank validation rejected candidate row: " (cdr pre-db))) 2))
+                      (t
+                       (let* ((ok1 (append-jsonl-lines root "core_compile.jsonl" c-new))
+                              (ok2 (if (or a64-rew (and (pairp s-new) (a64/needs-chrono-merge-p s-new a64-base)))
+                                     (write-jsonl-ledger root "suites_summary.jsonl" (a64/merge-into-ledger a64-base s-new))
+                                     (append-jsonl-lines root "suites_summary.jsonl" s-new)))
+                              (ok3 (append-jsonl-lines root "perf_guard.jsonl" p-new))
+                              (n-added (fx+ (length c-new) (fx+ (length s-new) (length p-new)))))
+                         (if (and ok1 ok2 ok3)
+                           (let ((msg (cat "[OK] Recorded HEAD " (sub sha 0 (if (fx< (len sha) 10) (len sha) 10))
+                                           ": appended=" (str n-added)
+                                           " (core=" (str (length c-new))
+                                           " suites=" (str (length s-new))
+                                           " perf_guard=" (str (length p-new)) ")")))
+                             (progn (if quiet (print-err msg) (print msg)) 0))
+                           (progn (print-err "ERROR: failed to append to bench/history/*.jsonl") 1)))))))))))))))
 
 ;; Executes --record reading live working-tree JSONs and appending changed HEAD entries under an exclusive lock.
-(def- run-record ((root str) (allow-dirty bool) (pg-json-path str) (allow-over-cap bool) (cohort-bridge bool))
-  -> i64 (!io !fs-ro !fs !exec !try)
+(def- run-record ((root str) (allow-dirty bool) (pg-json-path str) (allow-over-cap bool)
+                  (cohort-bridge bool) (quiet bool) (for-check bool)) -> i64 (!io !fs-ro !fs !exec !try)
   (if (not (sh/dir-p root))
     (progn (print-err (cat "ERROR: root directory does not exist: " root)) 2)
     (let ((head (git-head-info root)))
       (if (null head)
         (progn (print-err (cat "ERROR: not a git repository or invalid HEAD: " root)) 2)
-        (let ((is-dirty (bench-tree-dirty-p root)))
-          (if (and is-dirty (not allow-dirty))
-            (progn (print-err "ERROR: uncommitted changes in tracked bench/ JSON files (pass --allow-dirty to record)") 2)
-            (let* ((hdir (sh/path-join root "bench/history"))
-                   (_mk (sh/mkdir-p hdir))
-                   (lock-path (sh/path-join hdir ".bench_history.lock")))
-              (if (not (acquire-lock-loop lock-path 200))
-                (progn (print-err (cat "ERROR: timed out acquiring lockfile " lock-path)) 2)
-                (let* ((res (xa-try (lambda () -> i64
-                                      (run-record-locked root (at head 0) (at head 1) (at head 2)
-                                                         is-dirty pg-json-path allow-over-cap cohort-bridge))))
-                       (_ul (release-lock lock-path)))
-                  (if (eq (at res 0) 'ok) (at res 1) 1))))))))))
+        (let ((dr (a64/git-dirty-bench-set root)))
+          (if (not (eq (car dr) 'ok))
+            (progn (print-err (cat "ERROR: " (cdr dr))) 2)
+            (let* ((dset (cdr dr))
+                   (is-dirty (a64/tracked-bench-dirty-p dset)))
+              (if (and is-dirty (not allow-dirty))
+                (progn (print-err "ERROR: uncommitted changes in tracked bench/ JSON files (pass --allow-dirty to record)") 2)
+                (let* ((hdir (sh/path-join root "bench/history"))
+                       (_mk (sh/mkdir-p hdir))
+                       (lock-path (sh/path-join hdir ".bench_history.lock")))
+                  (if (not (acquire-lock-loop lock-path 200))
+                    (progn (print-err (cat "ERROR: timed out acquiring lockfile " lock-path)) 2)
+                    (let* ((res (xa-try (lambda () -> i64
+                                          (run-record-locked root (at head 0) (at head 1) (at head 2)
+                                                             is-dirty dset pg-json-path allow-over-cap
+                                                             cohort-bridge quiet for-check))))
+                           (_ul (release-lock lock-path)))
+                      (if (eq (at res 0) 'ok) (at res 1) 1))))))))))))
 
 ;; ===========================================================================
 ;; Reporting for --check and --summary
@@ -2671,8 +2646,9 @@
       (print (car lines))
       (print-str-lines (cdr lines)))))
 
-;; Runs --check across all 3 JSONL ledgers and emits either JSON or plain-ASCII output (fail-closed).
-(def- run-check ((root str) (as-json bool) (fail-best bool) (report-only bool)) -> i64 (!io !fs-ro !try)
+;; Runs --check across all 3 JSONL ledgers (with optional live dirty-preview overlay for --record --allow-dirty --check).
+(def- run-check ((root str) (as-json bool) (fail-best bool) (report-only bool) (live-prev bool))
+  -> i64 (!io !fs-ro !exec !try)
   (if (not (sh/dir-p root))
     (progn (print-err (cat "ERROR: root directory does not exist: " root)) 2)
     (let* ((hdir (sh/path-join root "bench/history"))
@@ -2686,31 +2662,52 @@
                                       ((not (eq (car r-suites) 'ok)) (cdr r-suites))
                                       (t (cdr r-pg)))))
           2)
-      (let* ((sparts (partition-by-suite-loop (cdr r-suites) (map)))
+      (let* ((head (if live-prev (git-head-info root) nil))
+             (dr (if live-prev (a64/git-dirty-bench-set root) (cons 'ok (jnode (map)))))
+             (dset (if (eq (car dr) 'ok) (cdr dr) (map)))
+             (s-raw (cdr r-suites))
+             (a64-ov (cond ((not (eq (car dr) 'ok)) dr)
+                           (live-prev (a64/overlay-dirty-preview root s-raw dset))
+                           (t (cons 'ok (jnode s-raw)))))
+             (s-recs (if (eq (car a64-ov) 'ok) (cdr a64-ov) s-raw))
+             (sparts (partition-by-suite-loop s-recs (map)))
              (aw-recs (get-suite-list sparts "awfy"))
              (st-recs (get-suite-list sparts "stdlib"))
              (ac-recs (get-suite-list sparts "acr"))
              (rt-recs (get-suite-list sparts "rattle"))
+             (mc0 (get-suite-list sparts "multicore"))
+             (mc-ov (if (and live-prev (vecp head))
+                      (mc/overlay-dirty-preview root (at head 0) (at head 1) (at head 2) mc0 dset)
+                      (cons 'ok (jnode mc0))))
+             (mc-recs (if (eq (car mc-ov) 'ok) (cdr mc-ov) mc0))
              (pg-parts (partition-by-source-loop (cdr r-pg) (map)))
              (pg-bf (get-suite-list pg-parts "budgets_backfill"))
              (pg-live (get-suite-list pg-parts "live_run"))
              (c-res (check-series "core_compile" "core_compile" (cdr r-core)))
              (aw-res (check-series "awfy" "awfy" aw-recs))
-             (st-res (check-series "stdlib" "stdlib" st-recs))
+             (st-recs-res (check-series "stdlib" "stdlib" st-recs))
              (ac-res (check-series "acr" "acr" ac-recs))
              (rt-res (check-series "rattle" "rattle" rt-recs))
+             (mc-res (check-series "multicore" "multicore" mc-recs))
+             (mc-inv (mc/check-latest mc-recs))
              (pg-bf-res (check-series "perf_guard:budgets_backfill" "perf_guard" pg-bf))
              (pg-live-res (check-series "perf_guard:live_run" "perf_guard" pg-live))
-             (a64-res (a64/check (cdr r-suites) check-series))
-             (step-fs (append (at a64-res 0) (at c-res 0) (append (at aw-res 0) (append (at st-res 0)
-                        (append (at ac-res 0) (append (at rt-res 0) (append (at pg-bf-res 0) (at pg-live-res 0))))))))
-             (best-fs (append (at a64-res 1) (at c-res 1) (append (at aw-res 1) (append (at st-res 1)
-                        (append (at ac-res 1) (append (at rt-res 1) (at pg-live-res 1)))))))
-             (notes (append (at c-res 2) (append (at aw-res 2) (append (at st-res 2)
-                      (append (at ac-res 2) (append (at rt-res 2) (append (at pg-bf-res 2) (at pg-live-res 2))))))))
+             (a64-res (a64/check s-recs check-series))
+             (step-fs (append (at a64-res 0) (append mc-inv (append (at mc-res 0) (append (at c-res 0)
+                        (append (at aw-res 0) (append (at st-recs-res 0)
+                          (append (at ac-res 0) (append (at rt-res 0) (append (at pg-bf-res 0) (at pg-live-res 0)))))))))))
+             (best-fs (append (at a64-res 1) (append (at mc-res 1) (append (at c-res 1)
+                        (append (at aw-res 1) (append (at st-recs-res 1)
+                          (append (at ac-res 1) (append (at rt-res 1) (at pg-live-res 1)))))))))
+             (notes (append (at mc-res 2) (append (at c-res 2) (append (at aw-res 2) (append (at st-recs-res 2)
+                      (append (at ac-res 2) (append (at rt-res 2) (append (at pg-bf-res 2) (at pg-live-res 2)))))))))
              (db-res (bhd/compute-debt-bank-ex (cdr r-pg) report-only)))
-        (if (not (eq (car db-res) 'ok))
-          (progn (print-err (cat "ERROR: debt_bank integrity error: " (cdr db-res))) 2)
+        (if (or (not (eq (car a64-ov) 'ok)) (not (eq (car mc-ov) 'ok)) (not (eq (car db-res) 'ok)))
+          (progn
+            (print-err (cat "ERROR: " (cond ((not (eq (car a64-ov) 'ok)) (cdr a64-ov))
+                                            ((not (eq (car mc-ov) 'ok)) (cdr mc-ov))
+                                            (t (cat "debt_bank integrity error: " (cdr db-res))))))
+            2)
           (let* ((debt-bank (cdr db-res))
                  (step-p0 (count-sev step-fs "P0" 0))
                  (step-p1 (count-sev step-fs "P1" 0))
@@ -2835,6 +2832,7 @@
              (stdlib (get-suite-list sparts "stdlib"))
              (acr (get-suite-list sparts "acr"))
              (rattle (get-suite-list sparts "rattle"))
+             (mc-recs (get-suite-list sparts "multicore"))
              (pg-parts (partition-by-source-loop (cdr r-pg) (map)))
              (pg-bf (get-suite-list pg-parts "budgets_backfill"))
              (pg-live (get-suite-list pg-parts "live_run"))
@@ -2845,13 +2843,15 @@
                    pg0))
              (hist (append (a64/history (cdr r-suites)
                                         scan-series-history-loop)
-                           (scan-series-history-loop "core_compile" "core_compile" core (map) nil nil)
+                           (append (mc/history-invariants mc-recs)
+                           (append (scan-series-history-loop "multicore" "multicore" mc-recs (map) nil nil)
+                           (append (scan-series-history-loop "core_compile" "core_compile" core (map) nil nil)
                      (append (scan-series-history-loop "awfy" "awfy" awfy (map) nil nil)
                        (append (scan-series-history-loop "stdlib" "stdlib" stdlib (map) nil nil)
                          (append (scan-series-history-loop "acr" "acr" acr (map) nil nil)
                            (append (scan-series-history-loop "rattle" "rattle" rattle (map) nil nil)
                              (append (scan-series-history-loop "perf_guard:budgets_backfill" "perf_guard" pg-bf (map) nil nil)
-                                     (scan-series-history-loop "perf_guard:live_run" "perf_guard" pg-live (map) nil nil)))))))))
+                                     (scan-series-history-loop "perf_guard:live_run" "perf_guard" pg-live (map) nil nil))))))))))))
         (progn
           (print "=== Alien Longitudinal Benchmark History Summary ===")
           (print "Trajectory Highlights:")
@@ -2864,6 +2864,8 @@
           (print-trajectory-line "stdlib.geomean_vs_best_native" stdlib "" "geomean_vs_best_native" t "x")
           (print-trajectory-line "acr.alien_vs_go" acr "" "alien_vs_go" t "x")
           (print-trajectory-line "rattle.awfy_geomean_vs_rattle" rattle "" "awfy_geomean_vs_rattle" t "x")
+          (print-trajectory-line "multicore.geomean_scale_8" mc-recs "" "geomean_scale_8" t "x")
+          (print-trajectory-line "multicore.geomean_scale_4" mc-recs "" "geomean_scale_4" t "x")
           (print-trajectory-line "perf_guard.mini_o1_x64_insns" pg "compile_insns" "mini_o1_x64" nil " insns")
           (print-trajectory-line "perf_guard.compiler_bytes" pg "sizes" "size.compiler.bytes" nil " B")
           (print-trajectory-line "perf_guard.hello_wasm32_bytes" pg "sizes" "size.hello_o1_wasm32.bytes" nil " B")
@@ -2878,23 +2880,24 @@
 
 ;; Returns concise CLI usage help text.
 (def- bh-usage () -> str
-  (cat "Usage: bench_history.aln (--backfill | --record | --check | --summary) [options]\n"
+  (cat "Usage: bench_history.aln (--backfill | --record | --check | --record --check | --summary) [options]\n"
        "  --backfill                Walk git history and write bench/history/*.jsonl ledgers\n"
        "  --force                   Allow --backfill on shallow repos or overwriting with fewer rows\n"
-       "  --record                  Append live working-tree HEAD snapshots idempotently\n"
+       "  --record                  Append live HEAD & real-hardware AArch64 snapshots idempotently\n"
        "  --allow-dirty             Allow --record with uncommitted bench/ changes (marks dirty: true)\n"
        "  --allow-over-cap          Allow --record to append an already-landed >=8% Debt-Bank breach\n"
        "  --perf-guard-json <path>  Optional live Perf-Guard JSON for --record (source: live_run)\n"
        "  --cohort-bridge           Stamp source: cohort_bridge (requires --record --perf-guard-json)\n"
-       "  --check                   Check latest snapshots vs prev and all-time best\n"
+       "  --check                   Check latest snapshots vs prev and all-time best (combinable with --record)\n"
        "  --summary                 Print longitudinal trajectory and all historical regressions\n"
        "  --root <dir>              Repository root directory (default: current directory)\n"
-       "  --json                    Emit structured JSON output in --check mode\n"
+       "  --json                    Emit pure structured JSON on stdout in --check / --record --check\n"
        "  --strict                  Fail --check on open all-time best drifts as well as step regressions\n"
        "  --fail-on-best-drift      Alias for --strict\n"
        "  --check-all-time          Alias for --strict\n"
        "  --report-only             Always exit 0 after printing --check report\n"
-       "  -h, --help                Show this help text"))
+       "  -h, --help                Show this help text\n"
+       "Exit codes: 0=pass, 1=P0/P1 regression in --check, 2=usage/dirty/malformed/qemu/conflict error"))
 
 ;; Parses CLI argv into (ok . opts-map) or (err . message).
 (def- (parse-cli-argv v) ((args (list str)) (opts (map str v))) -> (pair sym v)
@@ -2948,14 +2951,15 @@
         2)
       (let* ((opts (cdr parsed))
              (nmodes (count-modes opts))
+             (rec-chk (and (not (null (get opts "record"))) (not (null (get opts "check"))) (fx= nmodes 2)))
              (cb (not (null (get opts "cohort-bridge"))))
              (pg-path (let ((p (get opts "perf-guard-json"))) (if (stringp p) p ""))))
         (cond
           ((get opts "help")
            (progn (print (bh-usage)) 0))
-          ((not (fx= nmodes 1))
+          ((and (not (fx= nmodes 1)) (not rec-chk))
            (progn
-             (print-err "bench_history: specify exactly one of --backfill, --record, --check, or --summary")
+             (print-err "bench_history: specify exactly one of --backfill, --record, --check, or --summary (or --record --check)")
              (print-err (bh-usage))
              2))
           ((and cb (or (not (get opts "record")) (fx= (len pg-path) 0)))
@@ -2964,20 +2968,20 @@
              (print-err (bh-usage))
              2))
           (t
-           (let ((root (resolve-root opts)))
+           (let ((root (resolve-root opts))
+                 (as-j (not (null (get opts "json"))))
+                 (fb (or (not (null (get opts "strict")))
+                         (not (null (get opts "fail-on-best-drift")))
+                         (not (null (get opts "check-all-time")))))
+                 (ro (not (null (get opts "report-only")))))
              (cond
                ((get opts "backfill") (run-backfill root (not (null (get opts "force")))))
+               (rec-chk
+                (let* ((ad (not (null (get opts "allow-dirty"))))
+                       (rrc (run-record root ad pg-path (not (null (get opts "allow-over-cap"))) cb as-j t)))
+                  (if (fx= rrc 0) (run-check root as-j fb ro ad) rrc)))
                ((get opts "record")
-                (run-record root
-                            (not (null (get opts "allow-dirty")))
-                            pg-path
-                            (not (null (get opts "allow-over-cap")))
-                            cb))
-               ((get opts "check")
-                (run-check root
-                           (not (null (get opts "json")))
-                           (or (not (null (get opts "strict")))
-                               (not (null (get opts "fail-on-best-drift")))
-                               (not (null (get opts "check-all-time"))))
-                           (not (null (get opts "report-only")))))
+                (run-record root (not (null (get opts "allow-dirty"))) pg-path
+                            (not (null (get opts "allow-over-cap"))) cb nil nil))
+               ((get opts "check") (run-check root as-j fb ro nil))
                (t (run-summary root))))))))))
