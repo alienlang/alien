@@ -490,21 +490,24 @@
                nil)))
           (t nil)))))
 
-  ;; Zero-call 6-param MRU card fast loop (all 6 non-negative style/kind ids pre-verified and packed in `sk`:
-  ;; bits 0..5=a-kd, 6..15=a-sid, 16..21=e0-kd, 22..31=e0-sid, 32..37=e1-kd, 38..47=e1-sid; e01 = (cons e0-tg e1-tg)).
+  ;; Fast zero-cross-module-check MRU card loop calling local-struct `lp/legacy-try-card-2` and reusing
+  ;; immutable `prev-a1-lst` on `ord == 1` when child-1 text pointer `tx1` repeats.
   (def- lower-mru-cards ((rem (list LegacyNode)) (acc (list ast/AmlNode)) (a-tg str) (a-map (map str str))
-                         (e01 (pair str str)) (sk i64)) -> (values (list LegacyNode) (list ast/AmlNode))
+                         (e0t str) (e1t str) (sk i64) (prev-tx1 str) (prev-a1-lst (list ast/AmlNode)))
+      -> (values (list LegacyNode) (list ast/AmlNode))
     (if (null rem) (values rem acc)
-      (bind (tx0 tx1 ord) (lp/legacy-try-card-2 (car rem) a-tg a-map (car e01) (cdr e01))
+      (bind (tx0 tx1 ord) (lp/legacy-try-card-2 (car rem) a-tg a-map e0t e1t)
         (cond
           ((fx= ord 0) (values rem acc))
           ((fx= ord 1)
            (let* ((g0 (ast/make-amlnode 34 0 0 65535 tx0 0 0 nil nil))
                   (a0 (ast/make-amlnode (fxand (fxshr sk 32) 63) 0 (fxand (fxshr sk 38) 1023) 65535 "" 0 0 nil (list g0)))
-                  (g1 (ast/make-amlnode 34 0 0 65535 tx1 0 0 nil nil))
-                  (a1 (ast/make-amlnode (fxand (fxshr sk 16) 63) 0 (fxand (fxshr sk 22) 1023) 65535 "" 0 0 nil (list g1)))
-                  (card (ast/make-amlnode (fxand sk 63) 0 (fxand (fxshr sk 6) 1023) 65535 "" 0 0 nil (list a0 a1))))
-             (lower-mru-cards (cdr rem) (cons card acc) a-tg a-map e01 sk)))
+                  (a1-lst (if (and (not (null prev-a1-lst)) (eq tx1 prev-tx1))
+                            prev-a1-lst
+                            (let ((g1 (ast/make-amlnode 34 0 0 65535 tx1 0 0 nil nil)))
+                              (list (ast/make-amlnode (fxand (fxshr sk 16) 63) 0 (fxand (fxshr sk 22) 1023) 65535 "" 0 0 nil (list g1))))))
+                  (card (ast/make-amlnode (fxand sk 63) 0 (fxand (fxshr sk 6) 1023) 65535 "" 0 0 nil (cons a0 a1-lst))))
+             (lower-mru-cards (cdr rem) (cons card acc) a-tg a-map e0t e1t sk tx1 a1-lst)))
           (t
            (let* ((sh0 (if (or (fx= ord 2) (fx= ord 3)) 16 32))
                   (sh1 (if (or (fx= ord 1) (fx= ord 3)) 16 32))
@@ -513,9 +516,9 @@
                   (g1 (ast/make-amlnode 34 0 0 65535 tx1 0 0 nil nil))
                   (a1 (ast/make-amlnode (fxand (fxshr sk sh1) 63) 0 (fxand (fxshr sk (fx+ sh1 6)) 1023) 65535 "" 0 0 nil (list g1)))
                   (card (ast/make-amlnode (fxand sk 63) 0 (fxand (fxshr sk 6) 1023) 65535 "" 0 0 nil (list a0 a1))))
-             (lower-mru-cards (cdr rem) (cons card acc) a-tg a-map e01 sk)))))))
+             (lower-mru-cards (cdr rem) (cons card acc) a-tg a-map e0t e1t sk "" nil)))))))
 
-  ;; Dispatch to hoisted 6-param `lower-mru-cards` when all three MRU slots (a, e0, e1) are valid and in-range (<1024).
+  ;; Dispatch to hoisted `lower-mru-cards` when all three MRU slots (a, e0, e1) are valid and in-range (<1024).
   (def- lower-mru-sibs ((rem (list LegacyNode)) (acc (list ast/AmlNode)) (m StyleMru))
       -> (values (list LegacyNode) (list ast/AmlNode))
     (let ((atg (stylemru-a-tg m)) (e0t (stylemru-e0-tg m)) (e1t (stylemru-e1-tg m))
@@ -528,7 +531,7 @@
                (fx>= s1 0) (fx< s1 1024) (fx>= k1 0) (fx< k1 64))
         (let ((sk (fxor ak (fxor (fxshl as 6) (fxor (fxshl k0 16)
                     (fxor (fxshl s0 22) (fxor (fxshl k1 32) (fxshl s1 38))))))))
-          (lower-mru-cards rem acc atg (stylemru-a-map m) (cons e0t e1t) sk))
+          (lower-mru-cards rem acc atg (stylemru-a-map m) e0t e1t sk "" nil))
         (values rem acc))))
 
   ;; Lower one non-#text LegacyNode header in 4 register values (zero TLS 5th-value spill, compact MRU fast path).
@@ -613,7 +616,10 @@
   ;; Lower LegacyDoc + concatenated CSS rules into unified AmlDoc ready for layout.aln + paint.aln.
   (def legacy-lower-to-aml-doc ((ldoc LegacyDoc) (vw-px i64) (dark bool) (limits lim/BrowserLimits))
       -> (res/Result ast/AmlDoc str)
-    (let* ((lims (lim/browser-clamp-limits limits))
+    (let* ((lims (if (and (fx>= (lim/browserlimits-max-styles limits) 1) (fx<= (lim/browserlimits-max-styles limits) 4096)
+                          (fx>= (lim/browserlimits-max-selector-work limits) 100) (fx<= (lim/browserlimits-max-selector-work limits) 1000000)
+                          (fx>= (lim/browserlimits-max-doc-bytes limits) 1024) (fx<= (lim/browserlimits-max-doc-bytes limits) 16777216))
+                   limits (lim/browser-clamp-limits limits)))
            (css-all (join-strs (legacydoc-styles ldoc) "\n")))
       (match (css/css-parse-stylesheet css-all vw-px dark lims)
         ((res/Err e) (res/Err e))

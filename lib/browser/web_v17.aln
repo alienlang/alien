@@ -437,14 +437,18 @@
   ;; Single-pass O(n) delimiter validator on `s[i..b)`: `strict?=t` enforces `<declaration-value>`; `strict?=nil` checks balanced `()[]{}` & strings.
   (def- scan-delims-ok? ((s str) (i i64) (b i64) (strict? bool) (stk (list i64))) -> bool
     (if (fx>= i b) (null stk)
-      (let ((c (lim/lim-b-at s i)))
+      (let ((c (byte s i)))
         (cond
+          ((or (and (fx>= c 94) (fx<= c 122) (not (fx= c 118)))
+               (and (fx>= c 61) (fx<= c 90) (not (fx= c 86)))
+               (and (fx>= c 42) (fx<= c 58)) (fx= c 32))
+           (scan-delims-ok? s (fx+ i 1) b strict? stk))
           ((and (fx= c 92) (fx< (fx+ i 1) b))
-           (let ((c1 (lim/lim-b-at s (fx+ i 1))))
+           (let ((c1 (byte s (fx+ i 1))))
              (scan-delims-ok? s (fx+ i (if (or (fx= c1 10) (fx= c1 12) (fx= c1 13)) 1 2)) b strict? stk)))
           ((or (fx= c 34) (fx= c 39))
            (let ((e (v17-css-string-end s (fx+ i 1) b c)))
-             (if (and (fx< e b) (not (fx= (lim/lim-b-at s e) c))) nil (scan-delims-ok? s (if (fx< e b) (fx+ e 1) b) b strict? stk))))
+             (if (and (fx< e b) (not (fx= (byte s e) c))) nil (scan-delims-ok? s (if (fx< e b) (fx+ e 1) b) b strict? stk))))
           ((and (fx= c 60) (fx<= (fx+ i 4) b) (string-eq-at s i "<!--")) (scan-delims-ok? s (fx+ i 4) b strict? stk))
           ((and strict? (or (fx= c 59) (fx= c 33)) (or (null stk) (fx= (lim/lim-hd stk) 141))) nil)
           ((and strict? (fx= (fxor c 32) 118) (v17-var-at? s i b)) (scan-delims-ok? s (fx+ i 4) b strict? (cons 141 stk)))
