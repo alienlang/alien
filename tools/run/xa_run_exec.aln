@@ -235,7 +235,7 @@
     nil
     (let* ((staged-hint (xar-path-join stage-dir "script.hint"))
            (hint-path (xar-path-join cache-dir (cat ".hint-" hint-key)))
-           (wh (xa-try (lambda () (bytes-write-file (cat full-key "\n") staged-hint 384)))))
+           (wh (xar-try-write-private (cat full-key "\n") staged-hint)))
       (if (and (eq (vec-get-or wh 0 'err) 'ok) (xar-ensure-file-mode staged-hint 384 "00600"))
         (let ((_r (xa-try (lambda () (sys-rename staged-hint hint-path)))))
           nil)
@@ -247,7 +247,7 @@
     nil
     (let* ((hint-path (xar-path-join cache-dir (cat ".hint-" hint-key)))
            (tmp-path (xar-path-join cache-dir (cat ".tmp.hint-" (str (sys-time-ns)))))
-           (wh (xa-try (lambda () (bytes-write-file (cat full-key "\n") tmp-path 384)))))
+           (wh (xar-try-write-private (cat full-key "\n") tmp-path)))
       (if (eq (vec-get-or wh 0 'err) 'ok)
         (let ((st (sys-lstat tmp-path)))
           (if (and (xar-reg-stat-p st) (fx= (fxand (nth 2 st) 4095) 384))
@@ -296,7 +296,7 @@
 
 ;; Write the source bytes `txt` to the new mode-0600 file `path`; true on success.
 (def- xar-snap-write ((path str) (txt str)) -> bool (!fs !try)
-  (eq (vec-get-or (xa-try (lambda () (bytes-write-file txt path 384))) 0 'err) 'ok))
+  (eq (vec-get-or (xar-try-write-private txt path) 0 'err) 'ok))
 
 ;; Snapshot path of the module with name segments `segs` below `dir` (`a.b.c` -> dir/a/b/c.aln), creating its
 ;; directories; nil when one cannot be created.
@@ -418,7 +418,7 @@
            (xar-rm-temp-dir stage-dir)
            (vec 'sys-err (cdr br)))
          (let* ((bsha (xar-sha256-hex (cdr br)))
-                (wr (xa-try (lambda () (bytes-write-file (cat bsha "\n") staged-sha 384)))))
+                (wr (xar-try-write-private (cat bsha "\n") staged-sha)))
            (cond
              ((not (eq (vec-get-or wr 0 'err) 'ok))
               (progn
@@ -486,18 +486,19 @@
                          (cons "_" (cons safe-bin script-args)))))))))
 
 ;; Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.
-(def xar-run-compiled ((bin-path str) (script-path str) (script-args xar-StrList)) -> i64 (!io !fs-ro !exec !try)
+(def xar-run-compiled ((bin-path str) (script-path str) (script-args xar-StrList)) -> i64 (!io !fs !exec !try)
   (let* ((cmd (xar-build-exec-argv bin-path script-path script-args))
          (ex (sys-exec cmd ""))
          (rc (nth 0 ex))
          (out (nth 1 ex))
-         (err (nth 2 ex)))
-    (if (or (xar-forward-io out err) (not (fx= rc 0)))
+         (err (nth 2 ex))
+         (lost (xar-forward-io out err)))
+    (if (or (null lost) (not (fx= rc 0)))
       (xar-norm-rc rc)
-      (xar-err "Cannot write to stdout" 1))))
+      (xar-err (cat "Cannot write to " lost) 1))))
 
 ;; Emit compiler diagnostics on failed script compilation and return its normalized exit code.
-(def xar-report-compile-fail ((cres xar-VecRes)) -> i64 (!io !fs-ro !exec !try)
+(def xar-report-compile-fail ((cres xar-VecRes)) -> i64 (!io !fs !try)
   (let ((rc (vec-get-or cres 1 1))
         (out (vec-get-or cres 2 ""))
         (err (vec-get-or cres 3 "")))
@@ -1624,7 +1625,57 @@
                      (cat "cf=" (xar-m-rc-str r15-cf) " run=" (xar-m-rc-str r15-run)))
                    st14)))
 
-;; Execute the 30-check built-in self-test suite in an isolated temporary workspace.
+;; Run self-test checks 31 and 32: closed fd 2 fails with exit 1 without leaking stderr into stdout, and fdinfo
+;; parsing requires strict line-start pos:/flags: records.
+(def- xar-st-run-io-checks ((base xar-StrList) (work str) (cache-dir str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
+  (let* ((both-script (xar-path-join work "io_both.aln"))
+         (err-script (xar-path-join work "io_err.aln"))
+         (out-script (xar-path-join work "io_out.aln"))
+         (_w1 (write-file both-script "(def xa-cli-main () !io (print \"ok-out\") (print-err \"err-diag\") 0)\n"))
+         (_w2 (write-file err-script "(def xa-cli-main () !io (print-err \"only-err\") 0)\n"))
+         (_w3 (write-file out-script "(def xa-cli-main () !io (print \"only-out\") 0)\n"))
+         (r-norm (xar-m-st-run base "--cache-dir" cache-dir both-script))
+         (r-both (xar-st-exec (append (list "/bin/sh" "-c" "exec \"$@\" 2>&-" "_") base (list "--cache-dir" cache-dir both-script))))
+         (r-err (xar-st-exec (append (list "/bin/sh" "-c" "exec \"$@\" 2>&-" "_") base (list "--cache-dir" cache-dir err-script))))
+         (r-out (xar-st-exec (append (list "/bin/sh" "-c" "exec \"$@\" 2>&-" "_") base (list "--cache-dir" cache-dir out-script))))
+         (ok31 (and (xar-m-ok-out r-norm "ok-out\n")
+                    (equal (vec-get-or r-norm 2 "") "err-diag\n")
+                    (fx= (vec-get-or r-both 0 0) 1)
+                    (equal (vec-get-or r-both 1 "") "ok-out\n")
+                    (equal (vec-get-or r-both 2 "x") "")
+                    (fx= (vec-get-or r-err 0 0) 1)
+                    (equal (vec-get-or r-err 1 "x") "")
+                    (equal (vec-get-or r-err 2 "x") "")
+                    (xar-m-ok-out r-out "only-out\n")
+                    (equal (vec-get-or r-out 2 "x") "")))
+         (st31 (xar-st-record ok31 "closed fd 2 (2>&-) exits 1 without leaking stderr into stdout"
+                              (if ok31
+                                "rc=1 and zero stderr bytes in stdout"
+                                (cat "both=" (xar-m-rc-str r-both) "/" (vec-get-or r-both 1 "")
+                                     " err=" (xar-m-rc-str r-err) "/" (vec-get-or r-err 1 "")
+                                     " out=" (xar-m-rc-str r-out)))
+                              st0))
+         (ok32 (and (equal (xar-write-end "pos:\t0\nflags:\t0102001\nmnt_id:\t9\n" 40 5) 45)
+                    (equal (xar-write-end "pos:\t12\nflags:\t0100001\nmnt_id:\t9\n" 40 5) 17)
+                    (null (xar-write-end "pos:\t0\nnotflags:\t0102001\n" 40 5))
+                    (null (xar-write-end "notpos:\t0\nflags:\t0102001\n" 40 5))
+                    (null (xar-write-end "pos:\t0\n flags:\t0102001\n" 40 5))
+                    (null (xar-write-end "pos:\t0\nflags:\t0102001" 40 5))
+                    (null (xar-write-end "flags:\t0102001\npos:\t0" 40 5))
+                    (null (xar-write-end "pos:\t0\nflags:\t0102001 junk\n" 40 5))
+                    (null (xar-write-end "pos:\t0\nflags:\t0102001 \n" 40 5))
+                    (null (xar-write-end "pos:\t0\nflags:\t0102008\n" 40 5))
+                    (null (xar-write-end "pos:\t0\nflags:\t0x401\n" 40 5))
+                    (null (xar-write-end "pos:\t0 junk\nflags:\t0102001\n" 40 5))
+                    (null (xar-write-end "pos:\t0\nflags:\t\n" 40 5))
+                    (null (xar-write-end "pos:\t\nflags:\t0102001\n" 40 5))
+                    (null (xar-write-end "pos:\t0\nflags:0102001\n" 40 5))
+                    (null (xar-write-end "pos:\t9223372036854775808\nflags:\t0100001\n" 40 5)))))
+    (xar-st-record ok32 "fdinfo pos:/flags: parser enforces line-start, newline & pure octal/decimal"
+                   (if ok32 "valid records parsed; notflags/truncated/trailing garbage rejected" "fdinfo parser mismatch")
+                   st31)))
+
+;; Execute the 32-check built-in self-test suite in an isolated temporary workspace.
 (def xar-run-self-test ((opts xar-Opts) (self-exe str) (self-dir str) (mnts any)) -> i64 (!io !fs !exec !try)
   (xar-let-ok-with (e (xar-err e 1))
     ((cli (xar-resolve-tool (get-or opts "cli" nil) self-dir (list "alien") "alien CLI" "--cli" mnts))
@@ -1673,8 +1724,9 @@
                (st13 (xar-st-run-safety-and-speed base work cache-dir st9))
                (st15s (xar-st-run-typecheck-checks base work cache-dir tmp-root args-script notc-script st13))
                (st23 (xar-st-run-audit-checks self-exe cli-abs comp-abs base work cache-dir (xar-path-join work "fast_hello.aln") st15s))
-               (st-final (xar-st-run-snapshot-checks cli-abs base work
-                           (xar-st-run-libcache-checks cli-abs base work (xar-st-run-entry-checks cli-abs base work st23)))))
+               (st30 (xar-st-run-snapshot-checks cli-abs base work
+                       (xar-st-run-libcache-checks cli-abs base work (xar-st-run-entry-checks cli-abs base work st23))))
+               (st-final (xar-st-run-io-checks base work cache-dir st30)))
           (xar-rm-temp-dir work)
           (print (cat "alien-run self-test: " (str (vec-get-or st-final 0 0)) " passed, " (str (vec-get-or st-final 1 1)) " failed"))
           (if (fx= (vec-get-or st-final 1 1) 0) 0 1))))))

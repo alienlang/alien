@@ -114,46 +114,97 @@
 (def xar-shell-argv ((args xar-StrList)) -> xar-StrList
   (append (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c") args))
 
-;; A script writes to a capture pipe, so only the runner sees downstream stdout errors.
-(def xar-write-stdout ((s str)) -> bool (!io !try)
+;; Exclusive end of the run of non-whitespace bytes that starts at column i.
+(def- xar-word-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (xar-ws-byte-p (byte s i))) i (xar-word-end s (fx+ i 1))))
+
+;; First word after a label in the text of a procfs file, or "" without that label.
+(def- xar-proc-word ((text str) (label str)) -> str
+  (let ((i (string-find text label 0)))
+    (if (fx< i 0)
+      ""
+      (let ((lo (bytes-skip-ws text (fx+ i (len label))))) (sub text lo (xar-word-end text lo))))))
+
+;; Value of the line of /proc/self/fdinfo/N that starts with label, or "" without such a complete line.
+(def- xar-info-field ((info str) (label str) (i i64)) -> str
+  (let ((end (string-find info "\n" i)))
+    (cond
+      ((fx< end 0) "")
+      ((string-eq-at info i label) (sub info (fx+ i (len label)) end))
+      (t (xar-info-field info label (fx+ end 1))))))
+
+;; Test whether an ASCII byte code is an octal digit ('0'-'7').
+(def- xar-octal-byte-p ((c i64)) -> bool
+  (and (fx>= c 48) (fx<= c 55)))
+
+;; Soft RLIMIT_FSIZE as text. Without procfs, as on macOS, it counts as unlimited. Any other unreadable limit is "".
+(def- xar-file-limit () -> str (!fs-ro !try)
+  (let ((r (xar-try-read-file "/proc/self/limits")))
+    (cond
+      ((car r) (xar-proc-word (cdr r) "Max file size"))
+      ((null (xar-try-stat "/proc/self")) "unlimited")
+      (t ""))))
+
+;; True when a soft limit admits a file of size bytes. Linux takes a finite limit above 2^63 - 1 for a negative one, which
+;; admits nothing.
+(def- xar-limit-admits-p ((limit str) (size any)) -> bool
+  (or (equal limit "unlimited")
+      (and (xar-uint-str-p limit) (fx<= (len limit) 20) (<= (string-to-number limit) 9223372036854775807)
+           (<= size (string-to-number limit)))))
+
+;; End of a write of count bytes to an open regular file of size bytes, or nil when it is unknown. info is the text of
+;; /proc/self/fdinfo/N. The bytes go to the end of the file with O_APPEND (octal 02000) and to its position otherwise.
+(def- xar-write-end ((info str) (size any) (count i64)) -> any
+  (let* ((pos (xar-info-field info "pos:\t" 0))
+         (flags (xar-info-field info "flags:\t" 0))
+         (i (fx- (len flags) 4)))
+    (if (and (xar-uint-str-p pos) (fx<= (len pos) 20) (<= (string-to-number pos) 9223372036854775807)
+             (fx> (len flags) 0) (xar-str-all-bytes-loop flags 0 (len flags) xar-octal-byte-p))
+      (+ (if (and (fx>= i 0) (fx= (fxand (byte flags i) 2) 2)) size (string-to-number pos)) count)
+      nil)))
+
+;; True unless a write of count bytes to fd may exceed RLIMIT_FSIZE, whose signal would end the runner before it returns
+;; the status of its script. With a finite or unreadable limit, a descriptor of unknown type or position gets nothing.
+(def- xar-fd-admits-p ((fd i64) (count i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (or (and (vecp st) (not (fx= (fxand (at st 3) 61440) 32768)))
+        (let ((limit (xar-file-limit)))
+          (or (equal limit "unlimited")
+              (and (vecp st)
+                   (let* ((r (xar-try-read-file (cat "/proc/self/fdinfo/" (str fd))))
+                          (end (if (car r) (xar-write-end (cdr r) (at st 4) count) nil)))
+                     (and (not (null end)) (xar-limit-admits-p limit end)))))))))
+
+;; Write a cache file of mode 0600 unless it would exceed RLIMIT_FSIZE. Returns #(ok val) or #(err msg) like xa-try.
+(def xar-try-write-private ((text str) (path str)) -> xar-VecRes (!fs !try)
+  (if (xar-limit-admits-p (xar-file-limit) (len text))
+    (xa-try (lambda () (bytes-write-file text path 384)))
+    (vec 'err "file size limit exceeded")))
+
+;; Write raw bytes to stdout (1) or stderr (2). A script writes to capture pipes, so only the runner sees downstream
+;; errors. Returns nil if any byte cannot be written.
+(def- xar-write-fd ((fd i64) (s str)) -> bool (!io !fs !try)
   (or (fx= (len s) 0)
-      (let ((r (xa-try (lambda () (write-stdout s)))))
-        (and (eq (at r 0) 'ok) (at r 1)))))
+      (and (xar-fd-admits-p fd (len s))
+           (let ((r (xa-try (lambda () (sys-fd-write-bytes fd s 0 (len s))))))
+             (and (eq (at r 0) 'ok) (fx= (at r 1) (len s)))))))
+
+;; Write raw bytes to stdout.
+(def xar-write-stdout ((s str)) -> bool (!io !fs !try)
+  (xar-write-fd 1 s))
 
 ;; Build an argv invoking /bin/sh -c with SHELLOPTS and BASHOPTS stripped so caller shell options cannot alter internal helpers.
 (def xar-safe-sh-argv ((script str) (args xar-StrList)) -> xar-StrList
   (cons "/usr/bin/env" (cons "-u" (cons "SHELLOPTS" (cons "-u" (cons "BASHOPTS" (cons "/bin/sh" (cons "-c" (cons script args)))))))))
 
-;; Write non-empty raw bytes to fd 2 without adding a trailing newline (zero-fork print-err when LF-terminated).
-(def xar-print-err-raw ((s str) (n i64)) -> any (!io !fs-ro !exec !try)
-  (if (fx= (at s (fx- n 1)) 10)
-    (print-err (sub s 0 (fx- n 1)))
-    (let* ((cat-bin (if (xar-executable-p "/usr/bin/cat") "/usr/bin/cat" "/bin/cat"))
-           (cmd (xar-shell-argv (list (cat "exec " cat-bin " >&2"))))
-           (sp (xa-try (lambda () (proc-spawn cmd)))))
-      (if (not (eq (at sp 0) 'ok))
-        (print-err s)
-        (let* ((h (at sp 1))
-               (wr (xa-try (lambda () (progn (proc-write h s) (proc-write h nil) t))))
-               (_cl (if (eq (at wr 0) 'ok) nil (xa-try (lambda () (proc-write h nil)))))
-               (wt (xa-try (lambda () (proc-wait h)))))
-          (if (and (eq (at wr 0) 'ok) (eq (at wt 0) 'ok) (fx= (at wt 1) 0))
-            nil
-            (print-err s)))))))
+;; Write raw bytes to stderr. Never falls back to stdout.
+(def xar-write-stderr ((s str)) -> bool (!io !fs !try)
+  (xar-write-fd 2 s))
 
-;; Write non-empty text to stderr when /dev/stderr exists, falling back to stdout otherwise.
-(def xar-write-stderr ((s str)) -> any (!io !fs-ro !exec !try)
-  (let ((n (len s)))
-    (cond
-      ((fx= n 0) nil)
-      ((not (null (xar-try-stat "/dev/stderr"))) (xar-print-err-raw s n))
-      (t (xar-write-stdout s)))))
-
-;; Always relay child diagnostics, even when forwarding stdout failed.
-(def xar-forward-io ((out str) (err str)) -> bool (!io !fs-ro !exec !try)
-  (let ((ok (xar-write-stdout out)))
-    (xar-write-stderr err)
-    ok))
+;; Always relay child diagnostics, even when forwarding stdout failed. Return the name of a stream that lost output, or nil.
+(def xar-forward-io ((out str) (err str)) -> (? str) (!io !fs !try)
+  (let* ((out-ok (xar-write-stdout out)) (err-ok (xar-write-stderr err)))
+    (cond ((not out-ok) "stdout") ((not err-ok) "stderr") (t nil))))
 
 ;; Convert negative signal exit codes from sys-exec into standard POSIX 128+sig status codes.
 (def xar-norm-rc ((rc i64)) -> i64
@@ -162,7 +213,7 @@
     rc))
 
 ;; Print an alien-run error line to stderr and return the requested process exit code.
-(def xar-err ((msg str) (code i64)) -> i64 (!io !fs-ro !exec !try)
+(def xar-err ((msg str) (code i64)) -> i64 (!io !fs !try)
   (progn
     (xar-write-stderr (cat "alien-run: error: " msg "\n"))
     code))

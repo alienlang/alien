@@ -1,0 +1,297 @@
+;;; tests/ml/xform/run_decode_xform_core_checks.aln -- Pure checks of bench/ml/xform/run_decode_xform_core.aln: settings
+;;; and their errors, the schedule, the exact argument vector of every child, displayed lines and file size limits.
+;;; Compiles with --caps none. run_decode_xform_test.aln runs them.
+
+(module run_decode_xform_core_checks
+  (export core-checks)
+  (import run_decode_xform_core :as core)
+  (import result :as res)
+
+  (type StrList (list str))
+  (type StrMap (map str str))
+
+  ;; Raise with a label at the first failed check.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "run_decode_xform_core: " label))))
+
+  ;; Compare lists of arguments and show both when they differ.
+  (def- same ((got StrList) (want StrList) (label str)) -> bool
+    (require (equal got want) (cat label ": " (format-sexp got) " instead of " (format-sexp want))))
+
+  ;; Text a, a byte that no string literal can spell, and text b.
+  (def- around ((a str) (code i64) (b str)) -> str
+    (cat a (bytes-byte code) b))
+
+  ;; Map of one entry.
+  (def- one ((name str) (value str)) -> StrMap
+    (put (map) name value))
+
+  ;; Checked settings that must be valid. The checkout is /co.
+  (def- plan ((given StrMap) (env StrMap)) -> core/Plan
+    (match (core/plan-for given env "/co")
+      ((res/Ok p) p)
+      ((res/Err e) (error (cat "run_decode_xform_core: unexpected error: " e)))))
+
+  ;; Require one exact error for settings.
+  (def- refused ((given StrMap) (env StrMap) (checkout (? str)) (want str)) -> bool
+    (match (core/plan-for given env checkout)
+      ((res/Ok _p) (error (cat "run_decode_xform_core: accepted, but expected: " want)))
+      ((res/Err e) (require (equal e want) (cat e " instead of " want)))))
+
+  ;; ---- Command line ----
+
+  ;; Settings of a valid command line.
+  (def- given ((args StrList)) -> StrMap
+    (match (core/parse-args args)
+      ((core/Settings m) m)
+      ((core/Help) (error "run_decode_xform_core: unexpected help"))
+      ((core/Bad msg) (error (cat "run_decode_xform_core: " msg)))))
+
+  ;; Require one exact error for a command line.
+  (def- bad-args ((args StrList) (want str)) -> bool
+    (match (core/parse-args args)
+      ((core/Bad msg) (require (equal msg want) (cat msg " instead of " want)))
+      (_ (error (cat "run_decode_xform_core: accepted " (format-sexp args))))))
+
+  ;; Every option sets the variable of its name, in both forms, and the help text describes it.
+  (def- check-options ((pairs (list (pair str str)))) -> bool
+    (or (null pairs)
+        (let ((flag (car (car pairs))) (name (cdr (car pairs))))
+          (require (equal (given (list flag "a=b")) (one name "a=b")) (cat flag " VALUE"))
+          (require (equal (given (list (cat flag "=a=b"))) (one name "a=b")) (cat flag "=VALUE"))
+          (require (equal (given (list flag "")) (one name "")) (cat flag " with an empty value"))
+          (require (equal (given (list (cat flag "="))) (one name "")) (cat flag "= with an empty value"))
+          (bad-args (list flag) (cat "missing value of " flag))
+          (bad-args (list flag "--help") (cat "missing value of " flag))
+          (bad-args (list flag "1" (cat flag "=1")) (cat "repeated option " flag))
+          (require (fx>= (string-find (core/help-text) (cat "  " flag " ") 0) 0) (cat flag " in the help text"))
+          (require (fx>= (string-find (core/help-text) (cat "(" name ")") 0) 0) (cat name " in the help text"))
+          (check-options (cdr pairs)))))
+
+  ;; Help, options in any number and errors.
+  (def- check-command-line () -> bool
+    (progn
+      (check-options (list (cons "--wt" "WT") (cons "--data" "DATA") (cons "--out" "OUT") (cons "--iters" "ITERS")
+                           (cons "--configs" "CONFIGS") (cons "--pn-configs" "PN_CONFIGS") (cons "--skip-ref" "SKIP_REF")
+                           (cons "--python3" "PYTHON3") (cons "--bin" "BIN") (cons "--lock" "LOCK")
+                           (cons "--cuda-libs" "CUDA_LIBS")))
+      (require (equal (given nil) (map)) "no arguments")
+      (require (equal (given (list "--iters" "3" "--out=o")) (put (one "ITERS" "3") "OUT" "o")) "two options")
+      (require (match (core/parse-args (list "--iters" "3" "-h")) ((core/Help) t) (_ nil)) "-h")
+      (require (match (core/parse-args (list "--help")) ((core/Help) t) (_ nil)) "--help")
+      (bad-args (list "--help" "--bogus") "unknown argument \"--bogus\"")
+      (bad-args (list "--bogus=1") "unknown argument \"--bogus=1\"")
+      (bad-args (list "gpt2_16") "unknown argument \"gpt2_16\"")
+      (bad-args (list "") "unknown argument \"\"")
+      (bad-args (list "--") "unknown argument \"--\"")
+      (bad-args (list "--help=1") "unknown argument \"--help=1\"")))
+
+  ;; ---- Settings ----
+
+  ;; Defaults, the order of precedence, and empty values.
+  (def- check-precedence () -> bool
+    (let* ((p (plan (map) (map))) (env (put (one "ITERS" "5") "TMPDIR" "/t/")) (q (plan (one "ITERS" "7") env)))
+      (same (list (core/plan-wt p) (core/plan-data p) (core/plan-out p) (core/plan-iters p) (core/plan-python p)
+                  (core/plan-bin p) (core/plan-lock p) (core/plan-cuda-libs p))
+            (list "/co" "/tmp/alien-swarm/s2-work/decode_data" "/tmp/alien-swarm/s2-work/decode_out" "30"
+                  "/tmp/torch_python" "/tmp/out_bin_s2_dec_bench" "/tmp/alien-swarm/gpu0.lock" "/tmp/cuda_libs")
+            "defaults")
+      (require (not (core/plan-skip-ref p)) "default SKIP_REF")
+      (same (list (core/plan-data q) (core/plan-out q) (core/plan-python q) (core/plan-bin q) (core/plan-lock q)
+                  (core/plan-cuda-libs q))
+            (list "/t/alien-swarm/s2-work/decode_data" "/t/alien-swarm/s2-work/decode_out" "/t/torch_python"
+                  "/t/out_bin_s2_dec_bench" "/t/alien-swarm/gpu0.lock" "/t/cuda_libs")
+            "TMPDIR")
+      (require (equal (core/plan-iters q) "7") "an option wins over its variable")
+      (require (equal (core/plan-iters (plan (map) env)) "5") "a variable wins over the default")
+      (require (equal (core/plan-iters (plan (map) (one "ITERS" ""))) "30") "an empty variable counts as unset")
+      (require (equal (core/plan-wt (plan (map) (one "WT" "/other"))) "/other") "WT wins over the checkout found")
+      (same (core/runs p) (list "gpt2_16" "gpt2_128" "llama3_16" "llama3_128" "gpt2_16_pn" "llama3_16_pn") "default runs")
+      (same (core/runs (plan (map) (one "PN_CONFIGS" ""))) (core/runs p) "an empty PN_CONFIGS counts as unset")
+      (refused (map) (map) nil "no Alien checkout around this script, the working directory or this program; set WT")))
+
+  ;; Options with an empty path, and NUL bytes.
+  (def- check-paths ((names StrList)) -> bool
+    (or (null names)
+        (progn
+          (refused (one (car names) "") (map) "/co" (cat (car names) " must be a non-empty path"))
+          (refused (one (car names) (around "a" 0 "b")) (map) "/co" (cat (car names) " must be a non-empty path"))
+          (check-paths (cdr names)))))
+
+  ;; Iteration counts to accept or refuse.
+  (def- check-iters ((texts StrList) (valid bool)) -> bool
+    (or (null texts)
+        (let ((want (cat "ITERS must be an integer from 0 to 2147483647, not " (format-sexp (car texts)))))
+          (if valid
+            (require (equal (core/plan-iters (plan (one "ITERS" (car texts)) (map))) (car texts)) (cat "ITERS " (car texts)))
+            (refused (one "ITERS" (car texts)) (map) "/co" want))
+          (check-iters (cdr texts) valid))))
+
+  ;; Values of SKIP_REF to refuse.
+  (def- check-skip ((texts StrList)) -> bool
+    (or (null texts)
+        (progn (refused (one "SKIP_REF" (car texts)) (map) "/co" (cat "SKIP_REF must be 0 or 1, not " (format-sexp (car texts))))
+               (check-skip (cdr texts)))))
+
+  ;; Config names to refuse in both lists, also behind a valid one.
+  (def- check-configs ((names StrList)) -> bool
+    (or (null names)
+        (let ((want (cat "invalid config name " (format-sexp (car names)))) (behind (cat "gpt2_16 " (car names))))
+          (refused (one "CONFIGS" (car names)) (map) "/co" want)
+          (refused (map) (one "PN_CONFIGS" behind) "/co" want)
+          (check-configs (cdr names)))))
+
+  ;; Checks of all values.
+  (def- check-values () -> bool
+    (progn
+      (check-paths (list "WT" "DATA" "OUT" "PYTHON3" "BIN" "LOCK" "CUDA_LIBS"))
+      (check-iters (list "0" "1" "030" "123456789" "2147483647") t)
+      (check-iters (list "" "-1" "+1" " 1" "1 " "1e3" "3.5" "0x10" "abc" "/" ":" "1/" "1:" (around "1" 0 "") "2147483648" "4294967296"
+                         "9223372036854775808" "18446744073709551616" "100000000000000000000000") nil)
+      (check-skip (list "" "2" "-1" "00" "01" "yes" "1 "))
+      (require (core/plan-skip-ref (plan (map) (one "SKIP_REF" "1"))) "SKIP_REF=1")
+      (require (not (core/plan-skip-ref (plan (one "SKIP_REF" "0") (one "SKIP_REF" "1")))) "--skip-ref 0")
+      (check-configs (list "../x" "a/b" "/abs" "." ".." "a..b" ".hidden" "-x" "--out" "a,b" (around "a" 0 "b") "a\rb" (around "a" 27 "b") (around "a" 127 "")
+                           ;; Neighbors of the ranges of letters and digits.
+                           "a:b" "a@b" "a[b" "a^b" "a`b" "a{b"
+                           "_pn" "a=b" "a*" (around "gpt" 195 (bytes-byte 169))))
+      (refused (one "CONFIGS" " ") (one "PN_CONFIGS" " \t\n") "/co" "CONFIGS and PN_CONFIGS name no config")))
+
+  ;; ---- Schedule and children ----
+
+  ;; Lists split like shell words, and either of them may be blank.
+  (def- check-schedule () -> bool
+    (let ((lists (lambda ((configs str) (pn str)) -> StrList (core/runs (plan (put (one "CONFIGS" configs) "PN_CONFIGS" pn) (map))))))
+      (same (lists " a\t b\n\nc.1-x " "b") (list "a" "b" "c.1-x" "b_pn") "separators")
+      (same (lists "0 9 A Z a z _ 0-9.A_Z" "") (list "0" "9" "A" "Z" "a" "z" "_" "0-9.A_Z") "bytes of names")
+      (same (lists "a" "") (list "a") "an empty option disables the perturbed-norm runs")
+      (same (lists " " "a b") (list "a_pn" "b_pn") "only perturbed-norm runs")
+      (same (lists "a a" "a_pn") (list "a" "a" "a_pn_pn") "repeated names")
+      (same (core/runs (plan (map) (one "PN_CONFIGS" " "))) (list "gpt2_16" "gpt2_128" "llama3_16" "llama3_128") "blank PN_CONFIGS")))
+
+  ;; The commands of the shell script, plus the runtime as the last argument of a run.
+  (def- check-commands () -> bool
+    (let* ((p (plan (map) (put (put (one "WT" "/w") "DATA" "/d") "OUT" "/o/")))
+           (tools (core/make-tools "/py" "/w/build/alien" "/w/build/alien-ml-rt" "/bin/flock"))
+           (lock "/tmp/alien-swarm/gpu0.lock") (bin "/tmp/out_bin_s2_dec_bench") (ref "/w/bench/ml/xform/decode_ref_pt.py"))
+      (same (core/tools-wanted p) (list "/tmp/torch_python" "/w/build/alien" "/w/build/alien-ml-rt" "flock") "tools")
+      (same (core/ref-argv p tools (core/plan-configs p) nil)
+            (list "/bin/flock" lock "/py" ref "--configs" "gpt2_16,gpt2_128,llama3_16,llama3_128" "--out" "/d") "reference data")
+      (same (core/ref-argv p tools (core/plan-pn-configs p) t)
+            (list "/bin/flock" lock "/py" ref "--configs" "gpt2_16,llama3_16" "--out" "/d" "--perturb-norms") "perturbed norms")
+      (same (core/compile-argv p tools)
+            (list "/w/build/alien" "--file" "/w/bench/ml/xform/bench_decode_xform.aln" "--lib-dir" "/w/lib" "--bin" bin "-O2")
+            "compilation")
+      (same (core/run-argv p tools "gpt2_128")
+            (list "/bin/flock" lock bin "--call" "main" "--" "gpt2_128" "/d/gpt2_128" "30" "/o/gpt2_128" "/w/build/alien-ml-rt") "run")
+      (same (core/run-argv p tools "llama3_16_pn")
+            (list "/bin/flock" lock bin "--call" "main" "--" "llama3_16" "/d/llama3_16_pn" "30" "/o/llama3_16_pn" "/w/build/alien-ml-rt")
+            "perturbed-norm run")
+      (same (core/check-argv p tools)
+            (list "/py" ref "--out" "/d" "--check" "/o/" "--configs"
+                  "gpt2_16,gpt2_128,llama3_16,llama3_128,gpt2_16_pn,llama3_16_pn") "check")
+      (require (equal (core/search-path p "/a:/b") "/w/build:/usr/local/cuda/bin:/a:/b") "PATH")
+      (require (equal (core/search-path p "") "/w/build:/usr/local/cuda/bin") "PATH without inherited entries")
+      (require (equal (core/children-env p "/a")
+                      (list (cons "LD_LIBRARY_PATH" "/tmp/cuda_libs") (cons "PATH" "/w/build:/usr/local/cuda/bin:/a"))) "environment")
+      (require (equal (core/gpu-env p "/a") (cons (cons "CUDA_VISIBLE_DEVICES" "0") (core/children-env p "/a"))) "GPU environment")))
+
+  ;; No path reaches a program as an option, and the benchmark is never looked up in PATH.
+  (def- check-dashes () -> bool
+    (let ((p (plan (put (put (put (put (one "WT" "-w") "DATA" "-d") "OUT" "-o") "LOCK" "-l") "BIN" "-b") (map))))
+      (same (list (core/plan-wt p) (core/plan-data p) (core/plan-out p) (core/plan-lock p) (core/plan-bin p))
+            (list "./-w" "./-d" "./-o" "./-l" "./-b") "leading dashes")
+      (require (equal (core/plan-bin (plan (one "BIN" "bench") (map))) "./bench") "BIN without a slash")
+      (require (equal (core/plan-python (plan (one "PYTHON3" "python3") (map))) "python3") "PYTHON3 without a slash")))
+
+  ;; ---- Output ----
+
+  ;; Logs with the lines that they display.
+  (def- check-visible ((cases (list (pair str str)))) -> bool
+    (or (null cases)
+        (let ((got (core/visible (car (car cases)))))
+          (require (equal got (cdr (car cases))) (cat "visible " (format-sexp (car cases)) ": " (format-sexp got)))
+          (check-visible (cdr cases)))))
+
+  ;; Repeat a text 2^n times.
+  (def- doubled ((s str) (n i64)) -> str
+    (if (fx= n 0) s (doubled (cat s s) (fx- n 1))))
+
+  ;; Text of /proc/self/limits with a soft file size limit.
+  (def- limits-text ((limit str)) -> str
+    (cat "Limit                     Soft Limit           Hard Limit           Units     \n"
+         "Max cpu time              unlimited            unlimited            seconds   \n"
+         "Max file size             " limit "            unlimited            bytes     \n"))
+
+  ;; Limits of /proc/self/limits that admit 100 bytes, or not.
+  (def- check-limits ((limits StrList) (want bool)) -> bool
+    (or (null limits)
+        (progn (require (equal (core/limit-admits (limits-text (car limits)) 100) want) (cat "limit " (car limits)))
+               (check-limits (cdr limits) want))))
+
+  ;; A write to an open file, whose position and octal flags are given as text.
+  (def- check-room ((limit str) (pos str) (flags str) (size int) (count int) (want bool)) -> bool
+    (require (equal (core/output-admits (limits-text limit) (cat "pos:\t" pos "\nflags:\t" flags "\nmnt_id:\t9\n") size count) want)
+             (cat (str count) " bytes at " pos " of " (str size) " with flags " flags " and limit " limit)))
+
+  ;; Texts of /proc/self/fdinfo/N without a complete position and flags, which admit nothing.
+  (def- check-info ((texts StrList)) -> bool
+    (or (null texts)
+        (progn (require (not (core/output-admits (limits-text "unlimited") (car texts) 0 1)) (cat "fdinfo " (format-sexp (car texts))))
+               (check-info (cdr texts)))))
+
+  ;; Flags with O_APPEND, or without it, at a position where only one of both leaves room for 40 bytes.
+  (def- check-flags ((flags StrList) (append bool)) -> bool
+    (or (null flags)
+        (progn (check-room "100" "60" (car flags) 61 40 (not append))
+               (check-room "100" "61" (car flags) 60 40 append)
+               (check-flags (cdr flags) append))))
+
+  ;; A write starts at the position, which may be before or beyond the end, but with O_APPEND at the end.
+  (def- check-rooms () -> bool
+    (let ((largest 9223372036854775807) (plain "0100001") (append "0102001"))
+      (check-room "100" "0" plain 0 100 t)
+      (check-room "100" "0" plain 0 101 nil)
+      (check-room "33" "0" plain 33 33 t)
+      (check-room "33" "0" plain 33 34 nil)
+      (check-room "33" "1" plain 33 33 nil)
+      (check-room "33" "0" append 33 1 nil)
+      (check-room "33" "0" append 0 33 t)
+      (check-room "33" "33" append 0 33 t)
+      (check-flags (list "0" "01" "0100001" "0100002" "0104001" "0101001" "02100001" "020000") nil)
+      (check-flags (list "02000" "0102001" "0102002" "0103001" "0106001" "0107777" "02102001") t)
+      (check-room "unlimited" (str largest) plain largest 1 t)
+      (check-room (str largest) (str largest) plain 0 1 nil)
+      (check-room (str largest) "0" append largest 1 nil)
+      (check-room (str largest) "0" plain largest 1 t)
+      (check-room "unlimited" "" plain 0 1 nil)
+      (check-room "unlimited" "-1" plain 0 1 nil)
+      (check-room "unlimited" "x" plain 0 1 nil)
+      (check-room "unlimited" "0" "" 0 1 nil)
+      (check-room "unlimited" "0" "0100008" 0 1 nil)
+      (check-room "unlimited" "0" "-1" 0 1 nil)
+      (check-room "unlimited" "0" "0x401" 0 1 nil)
+      (check-info (list "" "pos:\t0" "pos:\t0\n" "pos:\t0\nflags:\t0100001" "flags:\t0100001\n" "pos:\t0\nino:\t0\n"
+                        "pos:\t0\n flags:\t0100001\n"))
+      (require (not (core/output-admits "" "pos:\t0\nflags:\t0100001\n" 0 1)) "position without limits")))
+
+  ;; Displayed lines and file size limits.
+  (def- check-output () -> bool
+    (progn
+      (check-visible
+        (list (cons "" "") (cons "\n" "\n") (cons "a" "a\n") (cons "a\n" "a\n") (cons "RESULT" "") (cons "RESULT\n" "")
+              (cons "RESULT {}\nRESULTS\n" "") (cons "a\nRESULT {}\nb\n" "a\nb\n") (cons "RESULT 1\na" "a\n")
+              (cons "a\nRESULT 1" "a\n") (cons " RESULT\nresult\nRESUL\n" " RESULT\nresult\nRESUL\n")
+              (cons (around "a\r\n\n" 0 "\nRESULT 1\n\nb") (around "a\r\n\n" 0 "\n\nb\n"))))
+      (require (equal (core/visible (doubled "x\nRESULT y\n" 18)) (doubled "x\n" 18)) "524288 lines")
+      (check-limits (list "unlimited" "100" "101" "9223372036854775807") t)
+      (check-limits (list "0" "99" "9223372036854775808" "18446744073709551614" "x" "-1") nil)
+      (check-rooms)
+      (require (not (core/limit-admits "" 0)) "no limits")
+      (require (not (core/limit-admits "Max file size" 0)) "cut off after the name")
+      (require (not (core/limit-admits "Max file size   10" 0)) "cut off after the limit")))
+
+  ;; Run all checks and return t, or raise at the first failure.
+  (def core-checks () -> bool
+    (and (check-command-line) (check-precedence) (check-values) (check-schedule) (check-commands) (check-dashes) (check-output)))
+)

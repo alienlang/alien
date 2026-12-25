@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [KV-cache decode benchmark](../bench/ml/xform/README.md) now has a pure Alien driver instead of a shell script.
+  It checks all settings before any GPU work, finds its own checkout and replaces each log atomically.
+- `alien-run` now exits 1 instead of dying from `SIGXFSZ` when the output of a script would exceed `RLIMIT_FSIZE`. It
+  also exits 1 when the script succeeds but its stderr cannot be written.
+
 - Moved more of the [audio studio](audio-dsp.md) out of JavaScript: parameter, routing and meter math now runs in
   pure-Alien Wasm, controls and the WebAudio graph are declared in the `.aln` page generator, and
   [media studio](media.md) reset text moved into `.aln` HTML attributes.

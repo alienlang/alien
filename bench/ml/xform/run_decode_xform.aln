@@ -1,0 +1,295 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/xform/run_decode_xform.aln -- Driver of the fused-kernel KV-cache decode benchmark:
+;;;   1. decode_ref_pt.py builds the seed-42 PyTorch models and writes weights and reference logits
+;;;   2. bench_decode_xform.aln is compiled once and runs once per config under the lock of GPU 0
+;;;   3. decode_ref_pt.py --check recomputes parity on the CPU from the logits Alien wrote and prints a summary
+;;; A failed run or check and lost output do not stop later steps, but the exit status is then 1. Output appears when a
+;;; child ends.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/ml/xform bench/ml/xform/run_decode_xform.aln [--help]
+;;;
+;;; No directory in the path of a log may be a symbolic link, and each must be readable. The log is written under a
+;;; random name and renamed. The rename works on names, so the directory must not be shared with hostile processes.
+;;;
+;;; Names of programs are looked up in PATH, but its empty entries are skipped on purpose, where a shell would search the
+;;; working directory. Only an explicit "." or another relative entry does that.
+(import run_decode_xform_core :as core)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+(type StrMap (map str str))
+(type EnvPairs (list (pair str (? str))))
+(type Result (tuple i64 str str))
+
+;; What every step needs: settings, programs and the inherited PATH.
+(struct Job (plan core/Plan) (tools core/Tools) (path str))
+
+;; Exit status of the last step, and whether the output of all steps so far was passed on.
+(struct Done (rc i64) (shown bool))
+
+;; True for the mode of a regular file.
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; ---- Output ----
+
+;; True unless a write of size bytes to a descriptor would exceed the file size limit. The signal for such a write would
+;; end this program before its last steps. Nothing is written to a descriptor of unknown type, nor to a regular file
+;; without a readable limit. A process that writes to the same file between this check and the write is not noticed.
+(def- fits-p ((fd i64) (size i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (cond
+      ((not (vecp st)) nil)
+      ((not (regular-p (at st 3))) t)
+      (t (match (rio/try-read-file "/proc/self/limits")
+           ((res/Ok limits)
+            (match (rio/try-read-file (cat "/proc/self/fdinfo/" (str fd)))
+              ((res/Ok info) (core/output-admits limits info (at st 4) size))
+              ((res/Err _e) nil)))
+           ((res/Err _e) nil))))))
+
+;; Write to stdout (1) or stderr (2) and return nil if any byte cannot be written.
+(def- emit ((fd i64) (text str)) -> bool (!io !fs !try)
+  (or (equal text "")
+      (and (fits-p fd (len text))
+           (match (rio/try-result (lambda () -> bool (fx= (sys-fd-write-bytes fd text 0 (len text)) (len text))))
+             ((res/Ok ok) ok)
+             ((res/Err _e) nil)))))
+
+;; Print a message about this program and return nil.
+(def- complain ((text str)) -> bool (!io !fs !try)
+  (progn (emit 2 (cat (core/script-name) ": " text "\n")) nil))
+
+;; Pass on the output of a child: text to stdout and all of its stderr. Returns nil if any of it is lost.
+(def- relay ((text str) (err str)) -> bool (!io !fs !try)
+  (let* ((out-ok (emit 1 text)) (err-ok (emit 2 err)))
+    (if (not out-ok) (complain "cannot write to standard output"))
+    (if (not err-ok) (complain "cannot write to standard error"))
+    (and out-ok err-ok)))
+
+;; ---- Programs ----
+
+;; True for a regular file, or a link to one, that this user can execute. Only the kernel knows the latter.
+(def- runnable-p ((path str)) -> bool (!fs-ro !exec !try)
+  (match (rio/try-result (lambda () -> bool (and (sh/file-p path) (fx= (at (sh/exec-cmd (list "test" "-x" path) "") 0) 0))))
+    ((res/Ok ok) ok)
+    ((res/Err _e) nil)))
+
+;; First executable file called name in the entries of a PATH value from column i, or nil. Skips empty entries, which
+;; would mean the working directory, but not ".".
+(def- on-path ((name str) (path str) (i i64)) -> (? str) (!fs-ro !exec !try)
+  (if (fx>= i (len path))
+    nil
+    (let* ((colon (string-find path ":" i)) (end (if (fx< colon 0) (len path) colon))
+           (file (if (fx= end i) "" (core/join (sub path i end) name))))
+      (if (and (fx> end i) (runnable-p file)) file (on-path name path (fx+ end 1))))))
+
+;; Path of a program given by path or by name, or nil.
+(def- program ((name str) (path str)) -> (? str) (!fs-ro !exec !try)
+  (cond
+    ((fx< (string-find name "/" 0) 0) (on-path name path 0))
+    ((runnable-p name) name)
+    (t nil)))
+
+;; Paths of all programs in order, or the first name that is missing.
+(def- programs ((names StrList) (path str) (acc StrList)) -> (res/Result StrList str) (!fs-ro !exec !try)
+  (if (null names)
+    (res/Ok (reverse acc))
+    (let ((file (program (car names) path)))
+      (if (null file) (res/Err (car names)) (programs (cdr names) path (cons file acc))))))
+
+;; ---- Checkout ----
+
+;; True when a directory holds every file.
+(def- holds-p ((dir str) (files StrList)) -> bool !fs-ro
+  (or (null files) (and (sh/file-p (core/join dir (car files))) (holds-p dir (cdr files)))))
+
+;; Nearest checkout at or above a directory, or nil.
+(def- climb ((dir str)) -> (? str) !fs-ro
+  (cond ((holds-p dir (core/checkout-files)) dir)
+        ((equal (sh/dirname dir) dir) nil)
+        (t (climb (sh/dirname dir)))))
+
+;; Checkout around a file or directory, or nil when there is none or its path cannot be searched.
+(def- checkout-around ((path (? str))) -> (? str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (if (null path) nil (climb path))))
+    ((res/Ok dir) dir)
+    ((res/Err _e) nil)))
+
+;; Working directory, or nil when it is gone or a directory above it cannot be searched.
+(def- working-dir () -> (? str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (sh/cwd)))
+    ((res/Ok dir) dir)
+    ((res/Err _e) nil)))
+
+;; Checkout around the script that alien-run started, the working directory or this program, or nil. alien-run passes
+;; the path of its script, which counts only if it is this one.
+(def- checkout ((script str)) -> (? str) (!fs-ro !try)
+  (or (if (equal (sh/basename script) (core/script-name)) (checkout-around script) nil)
+      (checkout-around (working-dir))
+      (checkout-around (sys-readlink "/proc/self/exe"))))
+
+;; ---- Logs ----
+
+;; Name of the log in the directory of a run.
+(def- log-name () -> str "log.txt")
+
+;; Open a subdirectory without following a link, after creating it if it is missing, or return -errno.
+(def- enter ((dir i64) (name str)) -> i64 !fs
+  (let ((fd (fd-openat dir name 576 0)))
+    (if (fx= fd -2)
+      ;; -17: another process has just created it.
+      (let ((made (fd-mkdirat dir name 511))) (if (or (fx= made 0) (fx= made -17)) (fd-openat dir name 576 0) made))
+      fd)))
+
+;; Open or create each directory of a path in turn and return a descriptor of the last one, or -errno. Consumes dir.
+(def- walk ((dir i64) (path str) (i i64)) -> i64 !fs
+  (if (or (fx< dir 0) (fx>= i (len path)))
+    dir
+    (let* ((slash (string-find path "/" i)) (end (if (fx< slash 0) (len path) slash)))
+      (if (fx= end i)
+        (walk dir path (fx+ i 1))
+        (let ((next (enter dir (sub path i end)))) (fd-close dir) (walk next path (fx+ end 1)))))))
+
+;; Do work in the directory of a run and return its error, if any.
+(def- in-log-dir ((plan core/Plan) (run str) (work (fn (i64) (? str) (!fs !try)))) -> (? str) (!fs !try)
+  (let* ((path (core/log-dir plan run)) (dir (walk (fd-open (if (fx= (byte path 0) 47) "/" ".") 576 0) path 0)))
+    (if (fx< dir 0)
+      (cat "cannot open or create " path " (errno " (str (fx- 0 dir)) ")"
+           (if (fx= dir -20) "; every part of the path must be a directory and not a link" ""))
+      (unwind-protect (work dir) (fd-close dir)))))
+
+;; True when the log is missing or a regular file, not a link.
+(def- replaceable-p ((dir i64)) -> bool !fs-ro
+  (let ((st (fd-fstatat dir (log-name) 1))) (if (vecp st) (regular-p (at st 3)) (equal st -2))))
+
+;; Error for a log that must not be replaced.
+(def- not-regular ((plan core/Plan) (run str)) -> str
+  (cat "not a regular file: " (core/join (core/log-dir plan run) (log-name))))
+
+;; True when a name still refers to the open file. Its inode number cannot be reused while it is open.
+(def- same-file-p ((dir i64) (name str) (fd i64)) -> bool !fs-ro
+  (let ((own (fd-fstat fd)) (st (fd-fstatat dir name 1)))
+    (and (vecp own) (vecp st) (regular-p (at st 3)) (equal (at st 0) (at own 0)) (equal (at st 1) (at own 1)))))
+
+;; Write a new file (O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, mode 0644 less the umask) and rename it to the log. On failure
+;; the new file is removed and an old log stays as it was. A file that took the name of the new one is left alone.
+(def- publish ((dir i64) (text str)) -> bool (!fs !try)
+  (let* ((tmp (cat "." (log-name) "." (sh/rand-hex 12))) (fd (fd-openat dir tmp 77 420)))
+    (if (fx< fd 0)
+      nil
+      (unwind-protect
+        (let ((r (rio/try-result
+                   (lambda () -> bool
+                     (and (fx= (fd-pwrite fd text 0) (len text)) (fx= (fd-fdatasync fd) 0) (replaceable-p dir)
+                          (same-file-p dir tmp fd) (fx= (fd-renameat2 dir tmp dir (log-name) 0) 0))))))
+          (or (match r ((res/Ok ok) ok) ((res/Err _e) nil))
+              (progn (if (same-file-p dir tmp fd) (fd-unlinkat dir tmp 0)) nil)))
+        (fd-close fd)))))
+
+;; Error for a file size limit that a log of size bytes would exceed, or nil. The signal for such a write would end
+;; this program and leave the new file behind. Without a readable limit nothing is written.
+(def- limit-error ((size i64)) -> (? str) (!fs-ro !try)
+  (match (rio/try-read-file "/proc/self/limits")
+    ((res/Ok limits) (if (core/limit-admits limits size) nil "log exceeds the file size limit"))
+    ((res/Err _e) "cannot read the file size limit")))
+
+;; Save the output of a run and return an error, if any.
+(def- save-log ((plan core/Plan) (run str) (text str)) -> (? str) (!fs !try)
+  (or (limit-error (len text))
+      (in-log-dir plan run
+        (lambda ((dir i64)) -> (? str)
+          (cond ((not (replaceable-p dir)) (not-regular plan run))
+                ((publish dir text) nil)
+                (t (cat "cannot write " (core/join (core/log-dir plan run) (log-name)))))))))
+
+;; Create the directories of all runs and check their logs before any work starts. Returns the first error, if any.
+(def- prepare ((plan core/Plan) (names StrList)) -> (? str) (!fs !try)
+  (if (null names)
+    nil
+    (or (in-log-dir plan (car names)
+          (lambda ((dir i64)) -> (? str) (if (replaceable-p dir) nil (not-regular plan (car names)))))
+        (prepare plan (cdr names)))))
+
+;; Create the directories of the lock and of the compiled benchmark. These may be links. Returns the error, if any.
+(def- make-parents ((plan core/Plan)) -> (? str) (!fs !try)
+  (match (rio/try-result (lambda () -> bool (and (sh/mkdir-p (sh/dirname (core/plan-lock plan)))
+                                                 (sh/mkdir-p (sh/dirname (core/plan-bin plan))))))
+    ((res/Ok ok) (if ok nil "cannot create the directory of LOCK or BIN"))
+    ((res/Err e) (cat "cannot create the directory of LOCK or BIN: " e))))
+
+;; ---- Steps ----
+
+;; Run one step. shown tells whether the output of all earlier steps was passed on. Lost output does not fail the step.
+(def- step ((shown bool) (env EnvPairs) (label str) (argv StrList)) -> Done (!io !fs !exec !try)
+  (let* ((r (sh/exec-env env argv "")) (ok (relay (at r 1) (at r 2))))
+    (if (not (fx= (at r 0) 0)) (complain (cat label " failed with status " (str (at r 0)))))
+    (make-done (at r 0) (and ok shown))))
+
+;; Write reference data for the configs of one list, if it has any.
+(def- reference ((job Job) (shown bool) (configs StrList) (perturb bool)) -> Done (!io !fs !exec !try)
+  (if (null configs)
+    (make-done 0 shown)
+    (step shown (core/gpu-env (job-plan job) (job-path job)) (if perturb "perturbed-norm reference data" "reference data")
+          (core/ref-argv (job-plan job) (job-tools job) configs perturb))))
+
+;; Run every config, save its complete output and show the lines for people. Returns 0, or 1 if any of this failed or
+;; if a run printed no such line, which was an error in the shell pipeline too.
+(def- benchmark ((job Job) (names StrList) (rc i64)) -> i64 (!io !fs !exec !try)
+  (if (null names)
+    rc
+    (let* ((run (car names))
+           (plan (job-plan job))
+           (r (sh/exec-env (core/gpu-env plan (job-path job)) (core/run-argv plan (job-tools job) run) ""))
+           (bad-log (save-log plan run (at r 1)))
+           (text (core/visible (at r 1)))
+           (shown (relay text (at r 2)))
+           (ok (cond ((not (fx= (at r 0) 0)) (complain (cat "run " run " failed with status " (str (at r 0)))))
+                     ((equal text "") (complain (cat "run " run " printed no lines to show")))
+                     (t shown))))
+      (if (not (null bad-log)) (complain (cat "run " run ": " bad-log)))
+      (benchmark job (cdr names) (if (and ok (null bad-log)) rc 1)))))
+
+;; Check the logits of all runs. Returns 0, or 1 if the check failed or its output was lost.
+(def- check ((job Job)) -> i64 (!io !fs !exec !try)
+  (let ((done (step t (core/children-env (job-plan job) (job-path job)) "check" (core/check-argv (job-plan job) (job-tools job)))))
+    (if (and (fx= (done-rc done) 0) (done-shown done)) 0 1)))
+
+;; Run the steps up to the compilation, which all later ones need, and stop at the first nonzero status.
+(def- build ((job Job)) -> Done (!io !fs !exec !try)
+  (let* ((plan (job-plan job))
+         (skip (core/plan-skip-ref plan))
+         (ref (if skip (make-done 0 t) (reference job t (core/plan-configs plan) nil)))
+         (pn (if (or skip (not (fx= (done-rc ref) 0))) ref (reference job (done-shown ref) (core/plan-pn-configs plan) t))))
+    (if (fx= (done-rc pn) 0)
+      (step (done-shown pn) (core/children-env plan (job-path job)) "compilation" (core/compile-argv plan (job-tools job)))
+      pn)))
+
+;; Perform all steps and return the exit status.
+(def- start ((job Job)) -> i64 (!io !fs !exec !try)
+  (let* ((plan (job-plan job)) (names (core/runs plan)) (bad (or (prepare plan names) (make-parents plan))))
+    (if (not (null bad))
+      (progn (complain bad) 1)
+      (let ((built (build job)))
+        (if (fx= (done-rc built) 0)
+          (let ((failed (benchmark job names (if (done-shown built) 0 1)))) (if (fx= (check job) 0) failed 1))
+          (done-rc built))))))
+
+;; Find the programs of a plan and start it.
+(def- launch ((plan core/Plan) (path str)) -> i64 (!io !fs !exec !try)
+  (match (programs (core/tools-wanted plan) (core/search-path plan path) nil)
+    ((res/Err name) (complain (cat "missing tool: " name)) 2)
+    ((res/Ok files)
+     (start (make-job plan (core/make-tools (nth 0 files) (nth 1 files) (nth 2 files) (nth 3 files)) path)))))
+
+;; Read the settings and return the exit status.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (match (core/parse-args (cdr (sys-argv)))
+    ((core/Help) (if (relay (core/help-text) "") 0 1))
+    ((core/Bad msg) (complain (cat msg "; see --help")) 2)
+    ((core/Settings given)
+     (let ((env (sh/getenv-many (core/setting-names))))
+       (match (core/plan-for given env (checkout (map-get-or env "ALIEN_SCRIPT_PATH" "")))
+         ((res/Err msg) (complain msg) 2)
+         ((res/Ok plan) (launch plan (map-get-or env "PATH" ""))))))))
