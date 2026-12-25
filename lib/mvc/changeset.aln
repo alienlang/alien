@@ -80,9 +80,13 @@
       (let ((b (byte s i)))
         (if (and (fx<= b 32) (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))) (blank-loop s (fx+ i 1) n) nil))))
 
-  ;; Error "required" when v is empty or only whitespace.
+  ;; Error "required" when v is empty or only whitespace (fast 2-insn reject when first byte > 32).
   (def (validate-required a) ((cs (core/Changeset a)) (field str) (v str)) -> (core/Changeset a)
-    (if (blank-loop v 0 (len v)) (cs-add-error cs field "required" "can't be blank") cs))
+    (let ((n (len v)))
+      (cond ((fx= n 0) (cs-add-error cs field "required" "can't be blank"))
+            ((fx> (byte v 0) 32) cs)
+            ((blank-loop v 0 n) (cs-add-error cs field "required" "can't be blank"))
+            (t cs))))
 
   ;; Error "length" unless lo <= n <= hi for a measured length n (unit names the measure in the message).
   (def- (check-length a) ((cs (core/Changeset a)) (field str) (n i64) (lo i64) (hi i64) (unit str))
@@ -94,9 +98,10 @@
       ((fx> n hi) (cs-add-error cs field "length" (cat "must be at most " (str hi) unit)))
       (t cs)))
 
-  ;; Byte length lo <= len(v) <= hi.
+  ;; Byte length lo <= len(v) <= hi (fast inline bounds check skips check-length call when valid).
   (def (validate-length a) ((cs (core/Changeset a)) (field str) (v str) (lo i64) (hi i64)) -> (core/Changeset a)
-    (check-length cs field (len v) lo hi " bytes"))
+    (let ((n (len v)))
+      (if (and (fx>= n lo) (fx<= n hi)) cs (check-length cs field n lo hi " bytes"))))
 
   ;; Byte length of the well-formed UTF-8 sequence at i (RFC 3629: no overlongs, surrogates or > U+10FFFF), or 0.
   (def- utf8-seq-len ((s str) (i i64) (n i64)) -> i64

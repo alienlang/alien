@@ -14,7 +14,7 @@
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
     mvc__pk-check mvc__pk-err mvc__pk-i64 mvc__pk-str mvc__pk-bool
     mvc__jv-i64! mvc__jv-i64-fast! mvc__jv-i64-val! mvc__jv-str! mvc__jv-strq-open!
-    mvc__jv-str-slice-open! mvc__jv-str-slice-fast! mvc__jv-str-slice-val! mvc__jv-str-slice-esc! mvc__jv-bool!
+    mvc__jv-str-slice-open! mvc__jv-str-slice-fast! mvc__jv-str-slice-val! mvc__jv-str-slice-esc! mvc__jv-str-slice-tail! mvc__jv-bool!
     mvc__json-i64-len mvc__json-esc-rem
     mvc__json-list mvc__json-cap mvc__chunk-kind2-p mvc__chunks-json-cap mvc__json-finish!
     mvc__col-name-error mvc__schema-symbols mvc__collision-error mvc__col-in-p)
@@ -45,45 +45,25 @@
   (def mvc__permit ((raw core/RawParams) (keys (list str))) -> (res/Result core/PermittedParams core/ParamErr)
     (permit-loop raw keys (map)))
 
-  ;; Zero-list-alloc strong-parameter fast paths for 1..4 allowlisted keys.
-  (def- permit-add1 ((raw core/RawParams) (k str) (acc (map str str))) -> (res/Result (map str str) core/ParamErr)
-    (match (core/rawparams-get-scalar raw k)
-      ((res/Err e) (res/Err e))
-      ((res/Ok v) (res/Ok (if (null v) acc (put acc k v))))))
+  ;; Shared ambiguous-key error helper for zero-alloc mvc__permit1..4 strong-parameter fast paths.
+  (def- permit-ambig ((k str)) -> (res/Result core/PermittedParams core/ParamErr)
+    (res/Err (core/make-paramerr 'ambiguous-key k "parameter supplied more than once")))
+  ;; Bind permitted scalar key k from raw params map vs into m-out, failing closed on ambiguous duplicates.
+  (defmacro permit-bind (vs k m-in m-out body)
+    `(let ((v# (get ,vs ,k)))
+       (if (and (pairp v#) (pairp (cdr v#))) (permit-ambig ,k)
+         (let ((,m-out (if (pairp v#) (put ,m-in ,k (car v#)) ,m-in))) ,body))))
   (def mvc__permit1 ((raw core/RawParams) (k0 str)) -> (res/Result core/PermittedParams core/ParamErr)
-    (match (permit-add1 raw k0 (map))
-      ((res/Err e) (res/Err e))
-      ((res/Ok m) (res/Ok (core/make-permittedparams m (map))))))
+    (permit-bind (core/rawparams-values raw) k0 (map) m0 (res/Ok (core/make-permittedparams m0 (map)))))
   (def mvc__permit2 ((raw core/RawParams) (k0 str) (k1 str)) -> (res/Result core/PermittedParams core/ParamErr)
-    (match (permit-add1 raw k0 (map))
-      ((res/Err e) (res/Err e))
-      ((res/Ok m0)
-       (match (permit-add1 raw k1 m0)
-         ((res/Err e) (res/Err e))
-         ((res/Ok m1) (res/Ok (core/make-permittedparams m1 (map))))))))
+    (let ((vs (core/rawparams-values raw)))
+      (permit-bind vs k0 (map) m0 (permit-bind vs k1 m0 m1 (res/Ok (core/make-permittedparams m1 (map)))))))
   (def mvc__permit3 ((raw core/RawParams) (k0 str) (k1 str) (k2 str)) -> (res/Result core/PermittedParams core/ParamErr)
-    (match (permit-add1 raw k0 (map))
-      ((res/Err e) (res/Err e))
-      ((res/Ok m0)
-       (match (permit-add1 raw k1 m0)
-         ((res/Err e) (res/Err e))
-         ((res/Ok m1)
-          (match (permit-add1 raw k2 m1)
-            ((res/Err e) (res/Err e))
-            ((res/Ok m2) (res/Ok (core/make-permittedparams m2 (map))))))))))
+    (let ((vs (core/rawparams-values raw)))
+      (permit-bind vs k0 (map) m0 (permit-bind vs k1 m0 m1 (permit-bind vs k2 m1 m2 (res/Ok (core/make-permittedparams m2 (map))))))))
   (def mvc__permit4 ((raw core/RawParams) (k0 str) (k1 str) (k2 str) (k3 str)) -> (res/Result core/PermittedParams core/ParamErr)
-    (match (permit-add1 raw k0 (map))
-      ((res/Err e) (res/Err e))
-      ((res/Ok m0)
-       (match (permit-add1 raw k1 m0)
-         ((res/Err e) (res/Err e))
-         ((res/Ok m1)
-          (match (permit-add1 raw k2 m1)
-            ((res/Err e) (res/Err e))
-            ((res/Ok m2)
-             (match (permit-add1 raw k3 m2)
-               ((res/Err e) (res/Err e))
-               ((res/Ok m3) (res/Ok (core/make-permittedparams m3 (map))))))))))))
+    (let ((vs (core/rawparams-values raw)))
+      (permit-bind vs k0 (map) m0 (permit-bind vs k1 m0 m1 (permit-bind vs k2 m1 m2 (permit-bind vs k3 m2 m3 (res/Ok (core/make-permittedparams m3 (map)))))))))
 
   ;; Permitted integer k, or dflt when absent or malformed (mvc__chk-i64 records the malformed case).
   (def mvc__p-i64 ((p core/PermittedParams) (k str) (dflt i64)) -> i64
@@ -351,15 +331,12 @@
             (push-json-tail-short! sb3 s nxt hi)
             (push-json-slice-body! sb3 s nxt hi))))))
 
-  ;; Internal defschema macro-expansion helper ONLY: handles a slice s[lo..hi) whose first special/non-ASCII byte is at j0.
-  ;; Fuses common short quoted tails (\"xxxx\" -> single u64, \"xxxx\"c -> u64+byte) with minimal code footprint.
-  (def mvc__jv-str-slice-esc! ((sb !strbuf) (s str) (lo i64) (hi i64) (j0 i64)) -> !strbuf
+  ;; Internal defschema macro-expansion helper ONLY: caller already pushed clean ASCII s[lo..j0); escapes s[j0..hi) with 0 slice calls on hot path.
+  (def mvc__jv-str-slice-tail! ((sb !strbuf) (s str) (j0 i64) (hi i64)) -> !strbuf
     (let ((bj (byte s j0)))
       (if (fx>= bj 128)
-        (jv-str-slice-utf8! sb s lo hi j0)
-        (let* (((sb2 !strbuf) (if (fx> j0 lo) (strbuf-push-slice! sb s lo j0) sb))
-               (nxt (fx+ j0 1))
-               (rem (fx- hi nxt)))
+        (jv-str-slice-utf8! sb s j0 hi j0)
+        (let ((nxt (fx+ j0 1)) (rem (fx- hi (fx+ j0 1))))
           (if (and (fx= bj 34) (fx>= rem 5) (fx<= rem 6))
             (let* ((w (bytes-u32-at s nxt))
                    (m (fxand (fxor (fxor w (fx- w 538976288))
@@ -370,21 +347,24 @@
                 (let ((b4 (byte s (fx+ nxt 4))))
                   (cond
                     ((fx= b4 34)
-                     (let (((sb3 !strbuf) (strbuf-push-u64! sb2 (u64-or (fxor 8796 (fxshl w 16)) (u64-shl 8796 48)))))
+                     (let (((sb3 !strbuf) (strbuf-push-u64! sb (u64-or (fxor 8796 (fxshl w 16)) (u64-shl 8796 48)))))
                        (if (fx= rem 5) sb3
                          (let ((b5 (byte s (fx+ nxt 5))))
                            (if (and (fx>= b5 32) (fx< b5 128) (not (fx= b5 34)) (not (fx= b5 92)))
                              (strbuf-push-byte! sb3 b5) (push-json-tail-short! sb3 s (fx+ nxt 5) hi))))))
                     ((and (fx= rem 6) (fx= (byte s (fx+ nxt 5)) 34)
                           (fx>= b4 32) (fx< b4 128) (not (fx= b4 92)))
-                     (strbuf-push-u16! (strbuf-push-u56! sb2 (fxor (fxor 8796 (fxshl w 16)) (fxshl b4 48))) 8796))
-                    (t (push-json-tail-short! (strbuf-push-u16! sb2 8796) s nxt hi))))
-                (push-json-tail-short! (strbuf-push-u16! sb2 8796) s nxt hi)))
-            (let (((sb3 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb2 8796) (push-json-esc-byte! sb2 bj))))
-              (cond
-                ((fx<= rem 0) sb3)
-                ((fx<= rem 16) (push-json-tail-short! sb3 s nxt hi))
-                (t (push-json-slice-body! sb3 s nxt hi)))))))))
+                     (strbuf-push-u16! (strbuf-push-u56! sb (fxor (fxor 8796 (fxshl w 16)) (fxshl b4 48))) 8796))
+                    (t (push-json-tail-short! (strbuf-push-u16! sb 8796) s nxt hi))))
+                (push-json-tail-short! (strbuf-push-u16! sb 8796) s nxt hi)))
+            (let (((sb3 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb 8796) (push-json-esc-byte! sb bj))))
+              (cond ((fx<= rem 0) sb3)
+                    ((fx<= rem 16) (push-json-tail-short! sb3 s nxt hi))
+                    (t (push-json-slice-body! sb3 s nxt hi)))))))))
+
+  ;; Internal defschema macro-expansion helper ONLY: handles a slice s[lo..hi) whose first special/non-ASCII byte is at j0.
+  (def mvc__jv-str-slice-esc! ((sb !strbuf) (s str) (lo i64) (hi i64) (j0 i64)) -> !strbuf
+    (mvc__jv-str-slice-tail! (if (fx> j0 lo) (strbuf-push-slice! sb s lo j0) sb) s j0 hi))
 
   ;; Internal defschema macro-expansion helper ONLY: caller already emitted prefix-q and pre-verified slice bounds & 64 MiB budget.
   (def mvc__jv-str-slice-val! ((sb !strbuf) (s str) (lo i64) (hi i64)) -> !strbuf
@@ -868,40 +848,46 @@
         ((eq ty 'str) `(mvc.core/permitted-get-or ,p ,k ,dflt))
         (t `(mvc.schema/mvc__p-bool ,p ,k ,dflt)))))
 
-  ;; Constructor argument for column c on create: 0 for an :auto pk, permitted value, parameter, or default.
+  ;; Constructor argument for column c on create: 0 for an :auto pk, permitted value, hygienic mvc_a_<col>_ parameter, or default.
   (def- create-arg (c p)
     (let ((dflt (if (col-has-default c) (col-default c) (type-zero (col-type c)))))
       (cond
         ((and (col-pk c) (col-auto c)) 0)
-        ((col-pk c) (col-sym c))
+        ((col-pk c) (mksym "mvc_a_" (col-str c) "_"))
         ((col-pc c) (permitted-read c p dflt))
         ((col-has-default c) dflt)
-        (t (col-sym c)))))
+        (t (mksym "mvc_a_" (col-str c) "_")))))
 
-  ;; Explicit typed parameters of <n>-changeset-create: a non-auto pk and every non-create-permitted column
-  ;; without :default.
+  ;; Explicit typed parameters of <n>-changeset-create (mvc_a_<col>_ avoids builtins and <schema>-<col> accessors).
   (def- create-params (cols)
     (cond
       ((null cols) nil)
       ((let ((c (car cols)))
          (or (and (col-pk c) (not (col-auto c))) (and (not (col-pk c)) (not (col-pc c)) (not (col-has-default c)))))
-       (cons (list (col-sym (car cols)) (col-type (car cols))) (create-params (cdr cols))))
+       (cons (list (mksym "mvc_a_" (col-str (car cols)) "_") (col-type (car cols))) (create-params (cdr cols))))
       (t (create-params (cdr cols)))))
 
-  ;; Validator call forms for column c against changeset symbol cs (value read from the candidate data).
+  ;; Validator call forms for column c against changeset symbol cs (reads directly from candidate data mvc_d; fast inline required/length).
   (def- validator-form (n c v cs)
     (let* ((f (col-str c))
-           (val `(,(mksym n "-" f) (mvc.changeset/cs-data ,cs)))
+           (val `(,(mksym n "-" f) mvc_d))
            (k (car v)))
       (cond
-        ((eq k 'required) `(mvc.changeset/validate-required ,cs ,f ,val))
-        ((eq k 'length) `(mvc.changeset/validate-length ,cs ,f ,val ,(nth 1 v) ,(nth 2 v)))
+        ((eq k 'required)
+         `(let ((mvc_v ,val))
+            (cond ((fx= (len mvc_v) 0) (mvc.changeset/cs-add-error ,cs ,f "required" "can't be blank"))
+                  ((fx> (byte mvc_v 0) 32) ,cs)
+                  (t (mvc.changeset/validate-required ,cs ,f mvc_v)))))
+        ((eq k 'length)
+         `(let* ((mvc_v ,val) (mvc_n (len mvc_v)) (mvc_lo ,(nth 1 v)) (mvc_hi ,(nth 2 v)))
+            (if (and (fx>= mvc_n mvc_lo) (fx<= mvc_n mvc_hi)) ,cs
+              (mvc.changeset/validate-length ,cs ,f mvc_v mvc_lo mvc_hi))))
         ((eq k 'utf8-length) `(mvc.changeset/validate-utf8-length ,cs ,f ,val ,(nth 1 v) ,(nth 2 v)))
         ((eq k 'range) `(mvc.changeset/validate-range-i64 ,cs ,f ,val ,(nth 1 v) ,(nth 2 v)))
         ((eq k 'inclusion) `(mvc.changeset/validate-inclusion ,cs ,f ,val (quote ,(cdr v))))
         ((eq k 'format) `(mvc.changeset/validate-format ,cs ,f ,val ,(nth 1 v)))
         (t `(mvc.changeset/validate-custom ,cs ,f ,(nth 2 v) ,(nth 3 v)
-              (lambda ((mvc_d ,(sym n))) -> bool (,(nth 1 v) (,(mksym n "-" f) mvc_d))))))))
+              (lambda ((mvc_x ,(sym n))) -> bool (,(nth 1 v) (,(mksym n "-" f) mvc_x))))))))
 
   ;; Flat validation steps: (stage-form ...) for type checks of permitted i64/bool columns, then every validator.
   (def- check-steps (n cols p sel)
@@ -947,13 +933,14 @@
            (uthread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil nil)))
       `((def ,(mksym n "-changeset-create") ((mvc_p mvc.core/PermittedParams) ,@(create-params cols))
             -> (mvc.core/Changeset ,tyname)
-          (let* ((mvc_cs0 (mvc.changeset/cs-for-create (quote ,(sym n)) (,ctor ,@cargs)))
+          (let* ((mvc_d (,ctor ,@cargs))
+                 (mvc_cs0 (mvc.changeset/cs-for-create (quote ,(sym n)) mvc_d))
                  ,@(car cthread))
             ,(cdr cthread)))
         (def ,(mksym n "-changeset-update") ((mvc_old ,tyname) (mvc_p mvc.core/PermittedParams))
             -> (mvc.core/Changeset ,tyname)
-          (let* ((mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old)
-                            (,ctor ,@uargs)))
+          (let* ((mvc_d (,ctor ,@uargs))
+                 (mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old) mvc_d))
                  ,@(car uthread))
             ,(cdr uthread))))))
 
@@ -964,8 +951,8 @@
           (othread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil 'mvc_cols)))
       `((def ,(mksym n "-changeset-update-only") ((mvc_old ,name) (mvc_p mvc.core/PermittedParams) (mvc_cols (list str)))
             -> (mvc.core/Changeset ,name)
-          (let* ((mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old)
-                            (,(mksym "make-" n) ,@oargs)))
+          (let* ((mvc_d (,(mksym "make-" n) ,@oargs))
+                 (mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old) mvc_d))
                  ,@(car othread))
             ,(cdr othread))))))
 
@@ -1058,9 +1045,10 @@
                          `(mvc.schema/mvc__jv-str-slice-open! ,prev ,lit-s ,s ,(off-add o 5) ,nxt)
                          `(let* ((mvc_lo ,(off-add o 5)) (mvc_hi ,nxt) ((mvc_sbp !strbuf) ,sb-pfx))
                             (if (fx= mvc_lo mvc_hi) mvc_sbp
-                              (let ((mvc_j0 (bytes-find-json-special ,s mvc_lo mvc_hi)))
-                                (if (fx>= mvc_j0 mvc_hi) (strbuf-push-slice! mvc_sbp ,s mvc_lo mvc_hi)
-                                  (mvc.schema/mvc__jv-str-slice-esc! mvc_sbp ,s mvc_lo mvc_hi mvc_j0)))))))
+                              (let* ((mvc_j0 (bytes-find-json-special ,s mvc_lo mvc_hi))
+                                     ((mvc_s1 !strbuf) (if (fx> mvc_j0 mvc_lo) (strbuf-push-slice! mvc_sbp ,s mvc_lo mvc_j0) mvc_sbp)))
+                                (if (fx>= mvc_j0 mvc_hi) mvc_s1
+                                  (mvc.schema/mvc__jv-str-slice-tail! mvc_s1 ,s mvc_j0 mvc_hi)))))))
                       (t
                        (if (null row-first-sym) `(mvc.schema/mvc__jv-bool! ,prev ,lit-s (fx= (byte ,s ,(off-add o 1)) 1))
                          `(let (((mvc_sbp !strbuf) ,sb-pfx))

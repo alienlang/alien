@@ -160,7 +160,10 @@
                   (if (fx< mc 0) i (skip-nfc s n (fx+ i 2) mc))))
                (t i))))
           ((u/w3? w)
-           (if (w3x2-mask? w 23536)
+           (if (or (w3x2-mask? w 23536)
+                   (and (fx= (fxand w 212205740031999) 141445629519072)
+                        (not (fx= (fxand (fxshr w 16) 255) 188))
+                        (not (fx= (fxand (fxshr w 40) 255) 188))))
              (skip-nfc s n (fx+ i 6) 0)
              (let* ((i3 (nd/nfc-clean-i3)) (l3 (nd/nfc-clean-l3)) (st (state-w3-with 23536 i3 l3 w)))
                (cond
