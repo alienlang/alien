@@ -555,8 +555,10 @@ static bool rt_cu_aux_join(RtState *st, char *errcode, char *errbuf, size_t errs
     st->cu.stream = st->cu.aux_saved_stream;
     bool blas_ok = rt_cu_aux_rebind_cublas(st, st->cu.stream);
     st->cu.aux_saved_stream = NULL; st->cu.aux_forked = false;
-    if (r2 != CUDA_SUCCESS || !blas_ok)
-        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "aux stream join event or cuBLAS rebind failed");
+    if (r2 != CUDA_SUCCESS || !blas_ok) {
+        if (!st->cu.is_capturing) st->poisoned = true; /* Nothing orders later work after the aux stream. */
+        return rt_cgraph_fail(errcode, errbuf, errsz, rt_cuda_sync_errcode(st, r2), "aux stream join event or cuBLAS rebind failed");
+    }
     return true;
 }
 
@@ -895,21 +897,14 @@ static bool rt_cuda_copy_into(RtState *st, RtSlot *src, RtSlot *dst, char *errco
     return true;
 }
 
-static CUresult rt_cuda_mem_free_stuck_noop(CUdeviceptr p) { (void)p; return CUDA_SUCCESS; }
-static CUresult rt_cuda_graph_exec_destroy_stuck_noop(CUgraphExec e) { (void)e; return CUDA_SUCCESS; }
-static CUresult rt_cuda_stream_sync_stuck_noop(CUstream s) { (void)s; return CUDA_SUCCESS; }
-static CUresult rt_cuda_event_sync_stuck_noop(CUevent e) { (void)e; return CUDA_SUCCESS; }
-
+static void rt_cuda_teardown_seal(RtState *st); /* rt_cuda_streams.h */
 static void rt_cgraph_shutdown_all_prepare(RtState *st) {
     if (st->cu.is_capturing) (void)rt_cgraph_abort_capture(st);
-    if (st->cu.is_capturing || st->cu.capture_stuck) {
-        st->cu.cuMemFree_v2 = rt_cuda_mem_free_stuck_noop;
-        if (st->cu.cuGraphExecDestroy) st->cu.cuGraphExecDestroy = rt_cuda_graph_exec_destroy_stuck_noop;
-        if (st->cu.cuStreamSynchronize) st->cu.cuStreamSynchronize = rt_cuda_stream_sync_stuck_noop;
-        if (st->cu.cuEventSynchronize) st->cu.cuEventSynchronize = rt_cuda_event_sync_stuck_noop;
-        return;
+    if (!st->cu.is_capturing && !st->cu.capture_stuck) {
+        rt_cu_aux_force_join(st);
+        if (!rt_streams_drain_all(st, true)) st->poisoned = true;
     }
-    (void)rt_streams_drain_all(st, true);
+    rt_cuda_teardown_seal(st);
 }
 
 static void rt_cgraph_shutdown_all(RtState *st) {

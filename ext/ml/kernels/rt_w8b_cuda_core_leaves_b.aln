@@ -352,19 +352,19 @@
 
     ;; Advances bucket metadata ring slot and builds info[3 + 3*m] directly from st->slots + pair indices.
     ;; idx_buf: u32[2*n] interleaved (in_idx[k], out_idx[k]); ne_idx: u32[m]; bp: RtStmBucketPlan (64 B).
-    ;; io (40 B): [0]=has_htod_async(in), [8]=n_pairs(in), [16]=out_ridx, [24]=out_flags(b0=need_drain,b1=in_flight,b2=async_meta), [32]=out_info_bytes.
+    ;; io (40 B): [0]=has_htod_async(in), [8]=n_pairs(in), [16]=out_ridx, [24]=out_flags(b1=in_flight,b2=async_meta), [32]=out_info_bytes.
+    ;; Refuses to consume a slot while an unfenced upload still owes a drain (ss[1437] = meta_needs_drain).
     (def w8b_stm_bucket_ring_prep ((ss (slice u8 mut)) (slots (slice u8)) (idx_buf (slice u8))
                                    (ne_idx (slice u8)) (bp (slice u8)) (io (slice u8 mut))
                                    (info_out (slice u8 mut))) -> i64
-      (if (or (< (len ss) 3488) (< (len slots) 7340032) (< (len bp) 64) (< (len io) 40)) (return -1))
+      (if (or (< (len ss) 3488) (< (len slots) 7340032) (< (len bp) 64) (< (len io) 40) (!= (at ss 1437) 0)) (return -1))
       (let* ((m i64 (load-u64 bp 0)) (np i64 (load-u64 io 8))
              (ridx i64 (sar (shl (load-u32 ss 1432) 32) 32)))
         (if (or (< m 1) (> m 512) (< np m) (> np 512) (< ridx 0) (>= ridx 16)
                 (< (len idx_buf) (shl np 3)) (< (len ne_idx) (shl m 2))
                 (< (len info_out) (shl (+ 3 (* m 3)) 3)))
           (return -1))
-        (let* ((nd i64 (if (!= (at ss 1437) 0) 1 0))
-               (ifl i64 (if (!= (at ss (+ 1416 ridx)) 0) 1 0))
+        (let* ((ifl i64 (if (!= (at ss (+ 1416 ridx)) 0) 1 0))
                (am i64 (if (and (!= (at ss (+ 1144 ridx)) 0) (!= (load-u64 io 0) 0)) 1 0))
                (fb i64 (load-u64 ss 1000)))
           (put-u64! info_out 0 m)
@@ -383,7 +383,7 @@
                     (put-u64! info_out (+ bi 16) (load-u64 slots (+ (* si 224) 32))))))
               (set! i (+ i 1))))
           (put-u64! io 16 ridx)
-          (put-u64! io 24 (bit-or nd (bit-or (shl ifl 1) (shl am 2))))
+          (put-u64! io 24 (bit-or (shl ifl 1) (shl am 2)))
           (put-u64! io 32 (shl (+ 3 (* m 3)) 3))
           (put-u32! ss 1432 (bit-and (+ ridx 1) 15))
           (return 0))))

@@ -75,7 +75,8 @@ RT_FFI_API int32_t alien_ml_dlpack_rebind_cuda(RtFfiState *st, uint64_t h, uint6
 
 /* Imports a contiguous row-major legacy DLPack DLManagedTensor zero-copy as a runtime tensor handle.
  * When take_ownership != 0 and the call returns RT_FFI_OK, the runtime owns mt and calls mt->deleter(mt)
- * exactly once when *out_h is freed (or on alien_ml_ffi_destroy). On error mt is never deleted. */
+ * exactly once when *out_h is freed (or on alien_ml_ffi_destroy), or never if a CUDA drain fails then.
+ * On error mt is never deleted. */
 RT_FFI_API int32_t alien_ml_dlpack_from_dlpack(RtFfiState *st, RtDLManagedTensor *mt, int32_t take_ownership,
                                                uint64_t *out_h);
 

@@ -225,8 +225,6 @@ static inline void rt_park_wake(_Atomic uint32_t *uaddr) {
 #define RT_MAX_KERNELS 4096
 #define RT_KERNEL_HASH_SIZE 8192
 #define RT_KERNEL_HASH_MASK (RT_KERNEL_HASH_SIZE - 1)
-#define RT_KERNEL_HT_EMPTY ((int16_t)0)
-#define RT_KERNEL_HT_TOMB ((int16_t)-1)
 #define RT_MAX_PLANS 256
 /* The device free-list must hold one buffer per plan op plus every plan input during
  * pre-capture warm-up (RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO, asserted in rt_plan.h).
@@ -2057,20 +2055,12 @@ static inline bool rt_dlpack_pool_sync(RtState *st) {
     return true;
 }
 
-/* Orders stream after any pending DLPack pool event: uses zero-host-stall cuStreamWaitEvent on the
- * same-stream path (guarding against ABA CUstream handle pointer reuse after cuStreamDestroy), or
- * syncs the host when switching streams or when cuStreamWaitEvent is unavailable/fails. */
+/* Orders stream after a pending DLPack event. The same handle may name a recreated stream, so it still
+ * waits on the event; another stream or a failed wait syncs the host. */
 static inline bool rt_dlpack_pool_wait_stream(RtState *st, CUstream stream) {
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_capturing || !st->dlpack_pool_ev_pending) return true;
-    if (st->dlpack_pool_stream != stream) {
-        return rt_dlpack_pool_sync(st);
-    }
-    if (st->dlpack_pool_ev && st->cu.cuStreamWaitEvent) {
-        if (st->cu.cuStreamWaitEvent(stream, st->dlpack_pool_ev, 0u) == CUDA_SUCCESS) {
-            return true;
-        }
-    }
-    return rt_dlpack_pool_sync(st);
+    return (st->dlpack_pool_stream == stream && st->dlpack_pool_ev && st->cu.cuStreamWaitEvent &&
+            st->cu.cuStreamWaitEvent(stream, st->dlpack_pool_ev, 0u) == CUDA_SUCCESS) || rt_dlpack_pool_sync(st);
 }
 
 static inline CUresult rt_cuda_retry_oom(RtState *st, CUdeviceptr *p, size_t alloc, CUresult r) {

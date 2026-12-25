@@ -784,7 +784,7 @@ static RtDlCudaKeep *rt_dl_cuda_keep_new(RtState *st) {
         return NULL;
     }
     void *sym = NULL;
-    memcpy(&sym, &st->cu.cuMemFree_v2, sizeof(sym));
+    memcpy(&sym, &st->cu.cuCtxSetCurrent, sizeof(sym)); /* A sealed teardown stubs cuMemFree_v2. */
     Dl_info info;
     void *dl = (dladdr(sym, &info) != 0 && info.dli_fname) ? dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD) : NULL;
     if (!dl) return NULL;
@@ -868,11 +868,12 @@ static void rt_free_slot_idx(RtState *st, int slot) {
         s->ext_free_ctx = NULL;
         s->host_ptr = NULL;
         s->dev_ptr = 0;
+        if (ext_fn && was_cuda && st->is_cuda && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck &&
+            st->cu.cuStreamSynchronize && st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            ext_fn = NULL; /* Work may still use the buffer, so never hand it back. */
+        }
         if (ext_fn) {
-            if (was_cuda && st->is_cuda && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck &&
-                st->cu.cuStreamSynchronize) {
-                if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) st->poisoned = true;
-            }
             if (st->is_inproc) {
                 if (st->n_ext_defers >= st->cap_ext_defers) {
                     int64_t ncap = w7rt_grow_cap((int64_t)st->cap_ext_defers, (int64_t)st->n_ext_defers + 1, 8, INT_MAX / 2);
@@ -1201,7 +1202,6 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
         rt_cuda_streams_sync_comm(st);
     }
     if (st->is_cuda && st->cu.loaded) {
-        if (st->cu.stream && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) (void)rt_cuda_sync(st);
         /* Destroy live CUDA Graphs before releasing plans, slots, scratch, or unloading PTX
          * modules (rt_moe_shutdown, rt_cuda_mxfp4_shutdown, etc.) in both daemon and FFI paths. */
         rt_cgraph_shutdown_all(st);

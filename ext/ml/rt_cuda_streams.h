@@ -242,8 +242,8 @@ static uint32_t rt_stm_pack_toks(char **toks, int start, int n, size_t max_len, 
     return pos;
 }
 
-/* True while stream s can still receive work or holds a saved origin reference: the session stream,
- * DLPack saved stream, auxiliary/saved-origin streams, S11 default/comm streams, or a live user stream. */
+/* True while s can receive work or is a saved origin: the session, DLPack saved, auxiliary,
+ * default, comm or a live user stream. */
 static inline bool rt_stream_is_live(const RtState *st, CUstream s) {
     if (!st) return false;
     const RtCudaStreamsState *ss = st->streams_state;
@@ -532,7 +532,7 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
     CUstream cstreams[34];
     int64_t meta[4] = {0};
     int64_t nc = rt_streams_gather_comm(st, cstreams, meta);
-    if (nc <= 0) return true;
+    if (nc <= 0) return nc == 0;
     rt_nccl_p2p_resolve(st);
     int64_t timeout = meta[2] > 0 ? meta[2] : 5000;
     if (!teardown && (!g_nccl_p2p.cuStreamQuery || meta[1] == 0)) {
@@ -542,6 +542,10 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
     }
     const char *ov = getenv("ALIEN_ML_NCCL_TIMEOUT_MS");
     if (ov && *ov) timeout = stm_as_parse_timeout_ms((const uint8_t *)ov, strlen(ov), teardown, timeout);
+    if (teardown && g_rt_teardown_deadline_ms) { /* Reserve drain time after the abort. */
+        int64_t rem = rt_teardown_remaining(), cap = rem - rt_abort_grace(rem);
+        if (cap < timeout) timeout = cap;
+    }
     for (int phase = 0; phase < 2; ++phase) {
         int64_t budget = phase ? 10000 : timeout, started = dist_now_ms();
         int rc = 0;
@@ -728,10 +732,19 @@ static void rt_cuda_streams_sync_comm(RtState *st) {
     if (rt_streams_wait_comm(st, true) && !st->poisoned) (void)rt_streams_sync_copy(st);
 }
 
-/* Syncs the default, copy, and every user stream (not the comm stream); a failed sync poisons. */
+/* Polls under a teardown deadline. An unproven event stays pending. */
+static bool rt_dlpack_fence(RtState *st) {
+    if (!g_rt_teardown_deadline_ms) return rt_dlpack_pool_sync(st);
+    bool ok = !st->dlpack_eager_active || rt_dist_fence(st, st->dlpack_eager_stream, NULL);
+    if (ok && st->dlpack_pool_ev_pending && st->dlpack_pool_ev)
+        st->dlpack_pool_ev_pending = !(ok = rt_dist_fence(st, NULL, st->dlpack_pool_ev));
+    return ok;
+}
+
+/* Fences every stream except comm, and DLPack work. A failure poisons. */
 static bool rt_streams_sync_local(RtState *st) {
     RtCudaStreamsState *ss = st->streams_state;
-    if (!rt_streams_sync_handle(st, ss ? ss->default_stream : st->cu.stream, NULL, NULL, 0) || !rt_dlpack_pool_sync(st)) return false;
+    if (!rt_streams_sync_handle(st, ss ? ss->default_stream : st->cu.stream, NULL, NULL, 0) || !rt_dlpack_fence(st)) return false;
     if (!ss) return true;
     if (!rt_streams_sync_copy(st)) return false;
     for (int i = 1; i < RT_MAX_STREAMS; ++i)
@@ -855,10 +868,54 @@ static bool rt_streams_cleanup_unjoined(RtState *st, CUstream origin) {
 }
 
 static bool rt_streams_drain_all(RtState *st, bool teardown) {
-    if (st->poisoned || !st->cu.cuStreamSynchronize || !rt_streams_wait_comm(st, teardown)) return false;
-    if (!rt_streams_sync_local(st)) return false;
-    rt_streams_free_parked(st);
-    return true;
+    if (st->poisoned || !st->cu.cuStreamSynchronize) return false;
+    RtCudaStreamsState *ss = st->streams_state;
+    int64_t prev = g_rt_teardown_deadline_ms;
+    /* One deadline covers every fence that can reach the metadata ring. */
+    if (teardown && ss && (ss->flat_buf || ss->meta_ready)) (void)rt_teardown_begin(&(RtDistGroup){0}, -1);
+    bool drained = rt_streams_wait_comm(st, teardown) && rt_streams_sync_local(st);
+    /* A NULL adopted or saved stream is a real one, not an empty slot. */
+    CUstream side[] = {st->cu.stream, st->dlpack_saved_stream, st->cu.async_dma_stream, st->cu.aux_stream, st->cu.nvfp4_aux_stream};
+    bool live[] = {true, st->dlpack_stream_active && side[1] != side[0], st->cu.async_dma_pending, side[3], side[4]};
+    for (int i = 0; (teardown || g_rt_teardown_deadline_ms) && drained && i < 5; ++i) drained = !live[i] || rt_streams_sync_handle(st, side[i], NULL, NULL, 0);
+    if (teardown && drained) drained = rt_plan_join_async_all(st);
+    g_rt_teardown_deadline_ms = prev;
+    if (drained) rt_streams_free_parked(st);
+    return drained;
+}
+
+static CUresult rt_cuda_mem_free_stuck_noop(CUdeviceptr p) { (void)p; return CUDA_SUCCESS; }
+static CUresult rt_cuda_mod_unload_stuck_noop(CUmodule m) { (void)m; return CUDA_SUCCESS; }
+static CUresult rt_cuda_graph_exec_destroy_stuck_noop(CUgraphExec e) { (void)e; return CUDA_SUCCESS; }
+/* A sealed wait proves nothing, so its caller must not release or publish a buffer. */
+static CUresult rt_cuda_stream_sync_stuck_noop(CUstream s) { (void)s; return RT_CUDA_ERROR_NOT_READY; }
+static CUresult rt_cuda_event_sync_stuck_noop(CUevent e) { (void)e; return RT_CUDA_ERROR_NOT_READY; }
+
+/* Polls a poisoned session once, without waiting. Unjoined or unqueryable work is busy;
+ * only a mock driver may lack cuStreamQuery. */
+static bool rt_streams_idle(RtState *st) {
+    if (st->cu.async_dma_pending || st->plan_async_maybe) return false;
+    rt_nccl_p2p_resolve(st);
+    if (st->colred_ev_pending && rt_p2p_poll_cu(NULL, st->colred_ev, -1, 1, NULL, NULL)) return false;
+    if (!g_nccl_p2p.cuStreamQuery) return st->cu.is_mock && !st->dlpack_pool_ev_pending && !st->dlpack_eager_active;
+    int64_t prev = g_rt_teardown_deadline_ms;
+    g_rt_teardown_deadline_ms = 1;
+    st->poisoned = false;
+    bool idle = rt_streams_drain_all(st, false);
+    st->poisoned = true;
+    g_rt_teardown_deadline_ms = prev;
+    return idle;
+}
+
+/* While work may still run on a stuck or poisoned session, the rest of teardown neither waits nor frees. */
+static void rt_cuda_teardown_seal(RtState *st) {
+    bool stuck = st->cu.is_capturing || st->cu.capture_stuck;
+    if (!stuck && (!st->poisoned || rt_streams_idle(st))) return;
+    st->cu.cuMemFree_v2 = rt_cuda_mem_free_stuck_noop;
+    st->cu.cuModuleUnload = rt_cuda_mod_unload_stuck_noop;
+    st->cu.cuStreamSynchronize = rt_cuda_stream_sync_stuck_noop;
+    st->cu.cuEventSynchronize = rt_cuda_event_sync_stuck_noop;
+    st->cu.cuGraphExecDestroy = rt_cuda_graph_exec_destroy_stuck_noop;
 }
 
 /* True while pool-full frees are parked; OOM recovery can reclaim them. */
@@ -912,53 +969,37 @@ static void rt_streams_release_dev(RtState *st, CUdeviceptr p) {
     st->cu.cuMemFree_v2(p);
 }
 
-static void rt_streams_sync_destroy_one(RtState *st, CUstream *sp) {
-    if (!*sp) return;
-    if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuStreamSynchronize &&
-        st->cu.cuStreamSynchronize(*sp) != CUDA_SUCCESS)
-        st->poisoned = true;
-    rt_cuda_destroy_stream_safe(st, sp);
-}
-
 static void rt_cuda_streams_shutdown(RtState *st) {
     if (!st || !st->streams_state) return;
     RtCudaStreamsState *ss = st->streams_state;
-    bool cap_blk = st->cu.is_capturing || st->cu.capture_stuck;
+    bool cap_blk = st->cu.is_capturing || st->cu.capture_stuck, unbind_failed = false;
     if (st->cu.loaded && ss->default_stream) {
         st->cu.stream = ss->default_stream;
-        if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2 &&
-            rt_cublas_set_stream(st, st->cu.stream) != CUBLAS_STATUS_SUCCESS) {
-            if (!cap_blk) (void)rt_dist_sync_comm_streams(st, true, false, NULL, NULL, 0);
-            if (!st->poisoned && !cap_blk && st->cu.cuStreamSynchronize) {
-                CUstream raw[RT_MAX_STREAMS + 4];
-                int nr = rt_local_streams(ss, NULL, raw);
-                for (int i = 0; i < nr; ++i)
-                    if (raw[i] && st->cu.cuStreamSynchronize(raw[i]) != CUDA_SUCCESS) st->poisoned = true;
-            }
-            rt_cublas_shutdown(st);
-        }
+        unbind_failed = st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2 &&
+                        rt_cublas_set_stream(st, st->cu.stream) != CUBLAS_STATUS_SUCCESS;
     }
+    /* Drain before collect clears the registry, or retain both DMA endpoints. */
+    bool drained = rt_can_drain(st) && rt_streams_drain_all(st, true);
+    if (!drained && st->cu.loaded && !cap_blk) st->poisoned = true;
+    if (unbind_failed) rt_cublas_shutdown(st);
     int64_t shdr[8] = {0};
     uint64_t sbuf[224];
     (void)w8b_stm_shutdown_collect(STM_RW(*ss), st->cu.loaded, cap_blk, STM_RW(shdr), STM_RW(sbuf));
     for (int64_t i = 0; i < shdr[0]; ++i) {
         CUstream s = (CUstream)(uintptr_t)sbuf[i];
-        rt_streams_sync_destroy_one(st, &s);
+        rt_cuda_destroy_stream_safe(st, &s);
     }
     for (int64_t i = 0; i < shdr[1]; ++i) {
         CUevent e = (CUevent)(uintptr_t)sbuf[35 + i];
         rt_cuda_destroy_event_safe(st, &e);
     }
-    if (st->cu.loaded) {
-        if (!st->poisoned && !cap_blk && ss->default_stream && st->cu.cuStreamSynchronize &&
-            st->cu.cuStreamSynchronize(ss->default_stream) != CUDA_SUCCESS)
-            st->poisoned = true;
-        if (!st->poisoned && !cap_blk) rt_streams_free_parked(st);
+    for (int64_t i = 0; i < shdr[4]; ++i) (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)sbuf[174 + i]);
+    if (drained) {
         if (st->cu.cuMemFree_v2) for (int64_t i = 0; i < shdr[2]; ++i) (void)st->cu.cuMemFree_v2((CUdeviceptr)sbuf[140 + i]);
         if (ss->cuMemFreeHost) for (int64_t i = 0; i < shdr[3]; ++i) (void)ss->cuMemFreeHost((void *)(uintptr_t)sbuf[158 + i]);
-        for (int64_t i = 0; i < shdr[4]; ++i) (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)sbuf[174 + i]);
         if (shdr[6] && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload((CUmodule)(uintptr_t)shdr[6]);
     }
+    /* Pageable staging is never an async source. */
     for (int64_t i = 0; i < shdr[5]; ++i) free((void *)(uintptr_t)sbuf[192 + i]);
     free(ss->parked);
     free(ss);
@@ -1197,7 +1238,7 @@ static bool rt_streams_nccl_async_op(RtState *st, int kind, int pg_id, uint64_t 
                                   wait_eid, done_eid, false, STM_ERR);
 }
 
-/* Forward declarations: full-duplex Host-SHM DMA capture/eager routers (rt_dist_shm_dma.h). */
+/* Host-SHM DMA capture and eager routers (rt_dist_shm_dma.h). */
 static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot *in, RtSlot *out, int op_code,
                            CUstream stream, STM_ERROR);
 static int rt_dma_cap_ar_rmsnorm(RtState *st, RtDistGroup *pg, const RtSlot *in, const RtSlot *res,
@@ -1224,8 +1265,7 @@ static bool rt_streams_nccl_capture_op(RtState *st, int kind, int pg_id, uint64_
     if (pl.count == 0) return snprintf(payload, payload_sz, "noop"), true;
     if (kind == 1 && pl.p2p_op >= 0 && rt_p2p_ar_eligible(pg, in, (int)pl.p2p_op)) {
         if (!rt_p2p_ar_launch_on_stream(st, pg, in, out, (int)pl.p2p_op, stream, STM_ERR)) return false;
-        snprintf(payload, payload_sz, "p2p");
-        return true;
+        return snprintf(payload, payload_sz, "p2p"), true;
     }
     int dma_rc = rt_dma_cap_coll(st, pg, kind, in, out, (int)pl.p2p_op, stream, STM_ERR);
     if (dma_rc < 0) return false;
@@ -1241,12 +1281,11 @@ static bool rt_streams_nccl_capture_op(RtState *st, int kind, int pg_id, uint64_
         if (!st->cu.is_capturing) rt_nccl_abort_comm(pg);
         return rt_dist_errf(STM_ERR, "ERR_DIST_NCCL", "capture NCCL op %d failed: %d", kind, (int)nr);
     }
-    snprintf(payload, payload_sz, "nccl");
-    return true;
+    return snprintf(payload, payload_sz, "nccl"), true;
 }
 
-/* Capture-safe fused AllReduce_sum + optional Residual + RMSNorm (BF16) on active stream st->cu.stream.
- * Uses single-launch Zero-Copy Direct-SHM kernel when eligible, with fail-closed AR + RMSNorm fallback. */
+/* Capture-safe AllReduce sum, optional residual and BF16 RMSNorm on the active stream: one zero-copy
+ * SHM kernel when eligible, else AllReduce then RMSNorm. */
 static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id, uint64_t in_h, uint64_t res_h, uint64_t w_h,
                                                uint64_t out_h, uint64_t rows, uint64_t cols, float eps, char *payload,
                                                size_t payload_sz, STM_ERROR) {
@@ -1279,11 +1318,9 @@ static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id, uint64_t 
                                            out->dev_ptr, rows, cols, eps, stream);
     rt_track_done(st, stream);
     if (!ok) return STM_CUDA("NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm launch failed");
-    snprintf(payload, payload_sz, "fallback_%s", ar_path);
-    return true;
+    return snprintf(payload, payload_sz, "fallback_%s", ar_path), true;
 }
 
-/* Bucket verbs carry 1..RT_MAX_BUCKET_TENSORS handles; ERR_INVALID_ARG otherwise. */
 static bool rt_streams_bucket_count_ok(int n, STM_ERROR) {
     return (n >= 1 && n <= RT_MAX_BUCKET_TENSORS) || STM_BAD("bucket tensor count %d out of range 1..%d", n, RT_MAX_BUCKET_TENSORS);
 }
@@ -1342,18 +1379,21 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, RtCudaStreamsState *s
         return rt_streams_record_event_on(st, ss, ss->comm_stream, done_eid, STM_ERR);
     }
     if (!rt_streams_ensure_flat_buf(st, ss, (size_t)bp.total_bytes, STM_ERR)) return false;
+    void *flat_ptr = (void *)(uintptr_t)ss->flat_buf;
     if (!st->cu.is_mock) {
         if (!rt_streams_ensure_bucket_ptx(st, ss, STM_ERR) || !rt_streams_ensure_meta_ring(st, ss, STM_ERR)) return false;
+        /* A blocked retry must not consume a slot. Pageable uploads also need an idle comm stream. */
+        bool async_meta = st->cu.cuMemcpyHtoDAsync_v2 && ss->meta_is_pinned[ss->meta_ring_idx];
+        if (ss->meta_needs_drain || !async_meta) {
+            if (!rt_streams_wait_comm(st, false)) return rt_dist_errf(STM_ERR, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT", "cannot drain comm stream before bucket metadata upload");
+            ss->meta_needs_drain = false;
+        }
         uint64_t info[3 + RT_MAX_BUCKET_TENSORS * 3];
-        int64_t rio[5] = {st->cu.cuMemcpyHtoDAsync_v2 ? 1 : 0, n, 0, 0, 0};
+        int64_t rio[5] = {async_meta, n, 0, 0, 0};
         if (w8b_stm_bucket_ring_prep(STM_RW(*ss), STM_RO(st->slots), (const uint8_t *)idx_pair, n * 8,
                                      (const uint8_t *)ne_idx, m * 4, STM_RO(bp), STM_RW(rio), STM_RW(info)) != 0)
             return rt_dist_errf(STM_ERR, "ERR_INTERNAL", "bucket metadata ring prep failed");
         int ridx = (int)rio[2];
-        if (rio[3] & 1) {
-            if (!rt_streams_wait_comm(st, false)) return rt_dist_errf(STM_ERR, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT", "cannot drain unfenced bucket metadata upload");
-            ss->meta_needs_drain = false;
-        }
         if (rio[3] & 2) {
             CUresult sr = st->cu.cuEventSynchronize(ss->meta_ev[ridx]);
             if (sr != CUDA_SUCCESS) {
@@ -1369,9 +1409,6 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, RtCudaStreamsState *s
             return rt_dist_errf(STM_ERR, "ERR_INTERNAL", "bucket metadata pack failed");
         CUfunction pack_fns[4] = {ss->fn_pack_u8, ss->fn_pack_u16, ss->fn_pack_u32, ss->fn_pack_u64};
         CUfunction unpk_fns[4] = {ss->fn_unpack_u8, ss->fn_unpack_u16, ss->fn_unpack_u32, ss->fn_unpack_u64};
-        bool async_meta = (rio[3] & 4) != 0;
-        if (!async_meta && !rt_streams_wait_comm(st, false))
-            return rt_dist_errf(STM_ERR, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT", "cannot drain comm stream before bucket metadata HtoD");
         CUresult hr = async_meta
                           ? st->cu.cuMemcpyHtoDAsync_v2(ss->dev_meta[ridx], ss->pinned_meta[ridx], (size_t)mp.meta_bytes, ss->comm_stream)
                           : st->cu.cuMemcpyHtoD_v2(ss->dev_meta[ridx], ss->pinned_meta[ridx], (size_t)mp.meta_bytes);
@@ -1394,14 +1431,12 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, RtCudaStreamsState *s
         int32_t m32 = (int32_t)m;
         uint64_t tw = (uint64_t)mp.total_words;
         CUdeviceptr fp = ss->flat_buf, ds = ss->dev_meta[ridx], dd = ds + (CUdeviceptr)mp.dev_dst_off, dof = ds + (CUdeviceptr)mp.dev_offs_off;
-        void *flat_ptr = (void *)(uintptr_t)fp;
         rt_track_stream(st, pg, ss->comm_stream);
         if (!rt_streams_launch_bucket_k(st, ss, pack_fns[mp.word_shift], (unsigned)mp.gx, fp, ds, dof, m32, tw, "pack", STM_ERR) ||
             !rt_dist_nccl_launch_on_stream(pg, 1, flat_ptr, flat_ptr, (size_t)bp.total_numel, ndt, nop, 0, ss->comm_stream, STM_ERR) ||
             !rt_streams_launch_bucket_k(st, ss, unpk_fns[mp.word_shift], (unsigned)mp.gx, fp, dd, dof, m32, tw, "unpack", STM_ERR))
             return false;
     } else {
-        void *flat_ptr = (void *)(uintptr_t)ss->flat_buf;
         rt_track_stream(st, pg, ss->comm_stream);
         if (!rt_streams_mock_d2d(st, ss, m, ne_idx, idx_pair, false, STM_ERR) ||
             !rt_dist_nccl_launch_on_stream(pg, 1, flat_ptr, flat_ptr, (size_t)bp.total_numel, ndt, nop, 0, ss->comm_stream, STM_ERR) ||
@@ -1429,8 +1464,7 @@ static bool rt_streams_bucket_async(RtState *st, int kind, int pg_id, const char
     rt_stm_resolve_hs(st, hpair, nh, idx_pair, pairs);
     if (kind == 1) return rt_streams_bucket_allreduce_async(st, ss, pg, nop, wait_eid, done_eid, n, idx_pair, pairs, STM_ERR);
 
-    /* Grouped zero-copy async AllGather (kind=2) or ReduceScatter (kind=3) across n layer tensors
-     * on comm_stream via ncclGroupStart/ncclGroupEnd, overlapped with compute via CUDA events. */
+    /* Grouped zero-copy AllGather (kind=2) or ReduceScatter (kind=3) on comm_stream. */
     ncclDataType_t ndts[RT_MAX_BUCKET_TENSORS];
     for (int i = 0; i < n; ++i)
         if (idx_pair[i * 2] && !rt_dtype_to_nccl(st->slots[idx_pair[i * 2]].dtype, &ndts[i]))
@@ -1442,8 +1476,8 @@ static bool rt_streams_bucket_async(RtState *st, int kind, int pg_id, const char
                             "FSDP bucket validation failed (code=%lld idx=%lld)", (long long)brc, (long long)bp.err_idx);
     if (!rt_comm_open(st, ss, STM_ERR) || !rt_streams_wait_event_on(st, ss, ss->comm_stream, wait_eid, STM_ERR)) return false;
     int m = (int)bp.m;
-    if (m) rt_track_stream(st, pg, ss->comm_stream);
     if (m == 0) return rt_streams_record_event_on(st, ss, ss->comm_stream, done_eid, STM_ERR);
+    rt_track_stream(st, pg, ss->comm_stream);
     bool use_group = (m > 1 && g_nccl.ncclGroupStart && g_nccl.ncclGroupEnd);
     ncclResult_t nr = use_group ? g_nccl.ncclGroupStart() : ncclSuccess;
     if (nr == ncclSuccess) {

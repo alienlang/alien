@@ -299,7 +299,7 @@ static CUdeviceptr rt_cublas_stream_workspace(const CublasApi *cb, CUstream stre
  * handle keeps cuBLAS's default pool for that stream. */
 static void rt_cublas_attach_workspace(RtState *st, CUstream stream) {
     CublasApi *cb = &st->cublas;
-    if (!cb->handle || !cb->cublasSetWorkspace_v2) return;
+    if (!cb->handle || !cb->cublasSetWorkspace_v2 || st->poisoned) return;
     CUdeviceptr ws = rt_cublas_stream_workspace(cb, stream);
     if (!ws) {
         if (cb->n_ws >= RT_CUBLAS_MAX_WORKSPACES || st->cu.is_capturing || !st->cu.cuMemAlloc_v2) return;
@@ -312,8 +312,10 @@ static void rt_cublas_attach_workspace(RtState *st, CUstream stream) {
     (void)cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)ws, RT_CUBLAS_WORKSPACE_BYTES);
 }
 
-/* Binds the cuBLAS handle to stream and restores that stream's persistent workspace. */
+/* Binds the cuBLAS handle to stream and restores that stream's persistent workspace. A poisoned session
+ * launches no more GEMMs, so it skips both. */
 static cublasStatus_t rt_cublas_set_stream(RtState *st, CUstream stream) {
+    if (st->poisoned) return CUBLAS_STATUS_SUCCESS;
     cublasStatus_t s = st->cublas.cublasSetStream_v2(st->cublas.handle, stream);
     if (s == CUBLAS_STATUS_SUCCESS) rt_cublas_attach_workspace(st, stream);
     return s;
@@ -409,16 +411,15 @@ static bool rt_cublas_init(RtState *st) {
 }
 
 static void rt_cublas_shutdown(RtState *st) {
-    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    /* Destroy waits for queued GEMMs, which may still use the workspaces. */
+    bool retain = st->poisoned || st->cu.is_capturing || st->cu.capture_stuck;
     if (st->cublas.loaded && st->cublas.handle) {
-        if (!cap_blocked && st->cublas.cublasDestroy_v2)
-            (void)st->cublas.cublasDestroy_v2(st->cublas.handle);
-        else if (cap_blocked)
-            (void)rt_cublas_defer_stuck_handle((void *)st->cublas.handle);
+        if (retain) (void)rt_cublas_defer_stuck_handle((void *)st->cublas.handle);
+        else if (st->cublas.cublasDestroy_v2) (void)st->cublas.cublasDestroy_v2(st->cublas.handle);
         st->cublas.handle = NULL;
     }
     for (int i = 0; i < st->cublas.n_ws; ++i) {
-        if (!cap_blocked && st->cublas.ws[i].ptr && st->cu.loaded && st->cu.cuMemFree_v2)
+        if (!retain && st->cublas.ws[i].ptr && st->cu.loaded && st->cu.cuMemFree_v2)
             (void)st->cu.cuMemFree_v2(st->cublas.ws[i].ptr);
         st->cublas.ws[i].ptr = 0;
     }
