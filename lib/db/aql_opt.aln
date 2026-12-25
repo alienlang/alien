@@ -45,9 +45,9 @@
   ;; Pre-resolved PK-probe join step (xlk = -1: 0 extra keys; >=0: 1 extra key (xlk,xrk); -2: 2+ extra keys).
   (struct PkStep (rrows (map i64 dbt/DbRow)) (pred aq/AqlPred) (no-pred bool) (bcol i64) (rw i64)
                  (lk (list i64)) (rk (list i64)) (xlk i64) (xrk i64) (any-ls bool))
-  ;; Pre-unpacked 2-step no-pred PK-probe join descriptor (cfg = (xr2+1)<<42|(xl2+1)<<35|bc2<<28|(xr1+1)<<21|(xl1+1)<<14|bc1<<7|bw; pmode 1..6 = fast 2+2+2 permutations, 0 = general pv).
+  ;; Pre-unpacked 2-step no-pred PK-probe join descriptor (cfg = pmode<<49|(xr2+1)<<42|(xl2+1)<<35|bc2<<28|(xr1+1)<<21|(xl1+1)<<14|bc1<<7|bw).
   (struct PkFast2 (brows (map i64 dbt/DbRow)) (bord bt/OrdTree) (r1 (map i64 dbt/DbRow)) (r2 (map i64 dbt/DbRow))
-                  (cfg i64) (w01 i64) (pmode i64) (pv (vec i64)))
+                  (cfg i64) (w01 i64) (pv (vec i64)))
   ;; Pre-resolved left-deep PK-probe join chain over an immutable DbSnap with precompiled projection vec.
   (struct PkChain (btd st/TableData) (bpred aq/AqlPred) (no-pred bool) (bw i64) (steps (list PkStep))
                   (projv (vec i64)) (fast-n i64) (f2 (? PkFast2)))
@@ -342,10 +342,11 @@
           (bc2 (pkstep-bcol s2)) (xl2 (pkstep-xlk s2)) (xr2 (pkstep-xrk s2)))
       (if (and no-pred (pkstep-no-pred s1) (pkstep-no-pred s2) (fx< bw 127) (fx< bc1 127) (fx< bc2 127)
                (fx>= xl1 -1) (fx< xl1 126) (fx>= xr1 -1) (fx< xr1 126) (fx>= xl2 -1) (fx< xl2 126) (fx>= xr2 -1) (fx< xr2 126))
-        (let ((cfg (fxor bw (fxor (fxshl bc1 7) (fxor (fxshl (fx+ xl1 1) 14) (fxor (fxshl (fx+ xr1 1) 21)
-                     (fxor (fxshl bc2 28) (fxor (fxshl (fx+ xl2 1) 35) (fxshl (fx+ xr2 1) 42)))))))))
+        (let* ((pm (pk-pmode6 bw (pkstep-rw s1) pv))
+               (cfg (fxor bw (fxor (fxshl bc1 7) (fxor (fxshl (fx+ xl1 1) 14) (fxor (fxshl (fx+ xr1 1) 21)
+                      (fxor (fxshl bc2 28) (fxor (fxshl (fx+ xl2 1) 35) (fxor (fxshl (fx+ xr2 1) 42) (fxshl pm 49))))))))))
           (make-pkfast2 (st/tabledata-rows btd) (st/tabledata-pk-ord btd) (pkstep-rrows s1) (pkstep-rrows s2)
-                        cfg (fx+ bw (pkstep-rw s1)) (pk-pmode6 bw (pkstep-rw s1) pv) pv))
+                        cfg (fx+ bw (pkstep-rw s1)) pv))
         nil)))
   ;; Pre-resolve a left-deep PK-probe join chain at plan time (nil if any step is not a PK-probe scan leaf).
   (def- build-pk-chain ((c Catalog) (snap st/DbSnap) (n Node) (projv (vec i64)) (steps (list PkStep))) -> (? PkChain)
@@ -472,47 +473,45 @@
        (match ea# ((dbt/DbInt x#) (match eb# ((dbt/DbInt y#) (fx= x# y#)) (_ (ek-eq ea# eb#)))) (_ (ek-eq ea# eb#)))))
   ;; Select one row from (r0, r1, r2) by 2-bit tag (1=r0, 2=r1, 3=r2).
   (defmacro sel3 (tag r0 r1 r2) `(let ((t# ,tag)) (if (fx= t# 1) ,r0 (if (fx= t# 2) ,r1 ,r2))))
-  ;; 6-arg zero-TLS-spill specialized 2-step no-pred OrdTree join+project walker (0 list-chasing, 0 ek-eq/proj3 calls!).
-  (def- pipe-pk2-np ((brows (map i64 dbt/DbRow)) (tr bt/OrdTree) (r1m (map i64 dbt/DbRow)) (r2m (map i64 dbt/DbRow))
-                     (f2 PkFast2) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (match tr
-      (bt/OrdEmpty acc)
-      ((bt/OrdNode _ _ k l r)
-       (let* ((a1 (match r (bt/OrdEmpty acc) (_ (pipe-pk2-np brows r r1m r2m f2 acc))))
-              (row0 (get brows (bt/ordkey-pk k)))
-              (a2 (if (null row0) a1
-                    (let* ((r0 (dbt/dbrow-vals row0)) (cfg (pkfast2-cfg f2)) (bw (fxand cfg 127))
-                           (bc1 (fxand (fxshr cfg 7) 127)))
-                      (match (at r0 bc1)
-                        ((dbt/DbInt x1)
-                         (let ((rr1 (get r1m x1)))
-                           (if (null rr1) a1
-                             (let ((r1 (dbt/dbrow-vals rr1)) (xl1 (fx- (fxand (fxshr cfg 14) 127) 1)))
-                               (if (and (fx>= xl1 0) (not (ek-eq-in (at r0 xl1) (at r1 (fx- (fxand (fxshr cfg 21) 127) 1))))) a1
-                                 (let ((bc2 (fxand (fxshr cfg 28) 127)))
-                                   (match (if (fx< bc2 bw) (at r0 bc2) (at r1 (fx- bc2 bw)))
-                                     ((dbt/DbInt x2)
-                                      (let ((rr2 (get r2m x2)))
-                                        (if (null rr2) a1
-                                          (let ((r2 (dbt/dbrow-vals rr2)) (xl2 (fx- (fxand (fxshr cfg 35) 127) 1)))
-                                            (if (and (fx>= xl2 0) (not (ek-eq-in (if (fx< xl2 bw) (at r0 xl2) (at r1 (fx- xl2 bw)))
-                                                                                 (at r2 (fx- (fxshr cfg 42) 1))))) a1
-                                              (let ((pm (pkfast2-pmode f2)))
-                                                (cons (if (fx> pm 0)
-                                                        (let ((p0 (sel3 (fxand pm 3) r0 r1 r2))
-                                                              (p1 (sel3 (fxand (fxshr pm 2) 3) r0 r1 r2))
-                                                              (p2 (sel3 (fxshr pm 4) r0 r1 r2)))
-                                                          (vec (at p0 0) (at p0 1) (at p1 0) (at p1 1) (at p2 0) (at p2 1)))
-                                                        (proj3-vec r0 bw r1 (pkfast2-w01 f2) r2 (pkfast2-pv f2))) a1)))))))
-                                     (_ a1))))))))
-                        (_ a1))))))
-         (match l (bt/OrdEmpty a2) (_ (pipe-pk2-np brows l r1m r2m f2 a2)))))))
-  ;; Zero-TLS-spill 4-arg OrdTree walker fusing 1-step PK-probe join + projection (2-step no-pred uses pipe-pk2-np).
+  ;; Generate specialized 6-arg 2-step no-pred OrdTree join+project walkers (height-1 leaf shortcut skips both OrdEmpty checks!).
+  (defmacro def-pk2-walker (name extra-param extra-ty cfg-expr bw-expr emit-expr)
+    `(def- ,name ((brows (map i64 dbt/DbRow)) (tr bt/OrdTree) (r1m (map i64 dbt/DbRow)) (r2m (map i64 dbt/DbRow))
+                  (,extra-param ,extra-ty) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+       (match tr
+         (bt/OrdEmpty acc)
+         ((bt/OrdNode h _ k l r)
+          (let* ((a1 (if (fx= h 1) acc (match r (bt/OrdEmpty acc) (_ (,name brows r r1m r2m ,extra-param acc)))))
+                 (row0 (get brows (bt/ordkey-pk k)))
+                 (a2 (if (null row0) a1
+                       (let* ((r0 (dbt/dbrow-vals row0)) (cfg ,cfg-expr) (bw ,bw-expr))
+                         (match (at r0 (fxand (fxshr cfg 7) 127))
+                           ((dbt/DbInt x1)
+                            (let ((rr1 (get r1m x1)))
+                              (if (null rr1) a1
+                                (let ((r1 (dbt/dbrow-vals rr1)) (xl1 (fxand (fxshr cfg 14) 127)))
+                                  (if (and (fx> xl1 0) (not (ek-eq-in (at r0 (fx- xl1 1)) (at r1 (fx- (fxand (fxshr cfg 21) 127) 1))))) a1
+                                    (let ((bc2 (fxand (fxshr cfg 28) 127)))
+                                      (match (if (fx< bc2 bw) (at r0 bc2) (at r1 (fx- bc2 bw)))
+                                        ((dbt/DbInt x2)
+                                         (let ((rr2 (get r2m x2)))
+                                           (if (null rr2) a1
+                                             (let ((r2 (dbt/dbrow-vals rr2)) (xl2 (fxand (fxshr cfg 35) 127)))
+                                               (if (and (fx> xl2 0) (not (ek-eq-in (if (fx<= xl2 bw) (at r0 (fx- xl2 1)) (at r1 (fx- (fx- xl2 1) bw)))
+                                                                                   (at r2 (fx- (fxand (fxshr cfg 42) 127) 1))))) a1
+                                                 (cons ,emit-expr a1))))))
+                                        (_ a1))))))))
+                           (_ a1))))))
+            (if (fx= h 1) a2 (match l (bt/OrdEmpty a2) (_ (,name brows l r1m r2m ,extra-param a2)))))))))
+  (def-pk2-walker pipe-pk2-p6 cfg0 i64 cfg0 2
+    (let* ((pm (fxshr cfg 49)) (p0 (sel3 (fxand pm 3) r0 r1 r2)) (p1 (sel3 (fxand (fxshr pm 2) 3) r0 r1 r2)) (p2 (sel3 (fxshr pm 4) r0 r1 r2)))
+      (vec (at p0 0) (at p0 1) (at p1 0) (at p1 1) (at p2 0) (at p2 1))))
+  (def-pk2-walker pipe-pk2-np f2 PkFast2 (pkfast2-cfg f2) (fxand cfg 127) (proj3-vec r0 bw r1 (pkfast2-w01 f2) r2 (pkfast2-pv f2)))
+  ;; Zero-TLS-spill 4-arg OrdTree walker fusing 1-step PK-probe join + projection (height-1 leaf shortcut!).
   (def- pipe-pk-ord ((brows (map i64 dbt/DbRow)) (tr bt/OrdTree) (ch PkChain) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (match tr
       (bt/OrdEmpty acc)
-      ((bt/OrdNode _ _ k l r)
-       (let* ((a1 (match r (bt/OrdEmpty acc) (_ (pipe-pk-ord brows r ch acc))))
+      ((bt/OrdNode h _ k l r)
+       (let* ((a1 (if (fx= h 1) acc (match r (bt/OrdEmpty acc) (_ (pipe-pk-ord brows r ch acc)))))
               (row0 (get brows (bt/ordkey-pk k)))
               (a2 (if (null row0) a1
                     (let ((r0 (dbt/dbrow-vals row0)))
@@ -527,7 +526,7 @@
                                             (or (fx< xl1 0) (ek-eq (at r0 xl1) (at r1 (pkstep-xrk s1)))))
                                      (cons (proj3-vec r0 (pkchain-bw ch) r1 1000000000 r1 (pkchain-projv ch)) a1) a1)))))
                             (_ a1))))))))
-         (match l (bt/OrdEmpty a2) (_ (pipe-pk-ord brows l ch a2)))))))
+         (if (fx= h 1) a2 (match l (bt/OrdEmpty a2) (_ (pipe-pk-ord brows l ch a2))))))))
   ;; Direct O(|ls|) PK-HAMT probe join (zero range-scan, zero hash-map build, skips reverse on 0/1-row output!).
   (def- pk-probe-join ((ls (list (vec dbt/DbVal))) (rrows (map i64 dbt/DbRow)) (pred aq/AqlPred) (no-pred bool)
                        (bcol i64) (pure-pk bool) (lk (list i64)) (rk (list i64)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
@@ -608,18 +607,20 @@
        (cond ((not (pred-ok-1 (planned-pk-where p) vs)) nil)
              ((and (planned-id-p p) (fx= (len vs) (planned-width p))) (list vs))
              (t (aq/aql-project (list vs) (planned-project p)))))
-      (t (let ((ch (planned-pk-chain p)) (w (planned-width p)))
-           (let ((f2 (if (null ch) nil (pkchain-f2 ch))))
-             (cond
-               ((not (null f2)) (pipe-pk2-np (pkfast2-brows f2) (pkfast2-bord f2) (pkfast2-r1 f2) (pkfast2-r2 f2) f2 nil))
-               ((and (not (null ch)) (fx= (pkchain-fast-n ch) 1))
-                (let ((btd (pkchain-btd ch))) (pipe-pk-ord (st/tabledata-rows btd) (st/tabledata-pk-ord btd) ch nil)))
-               (t (let ((out (if (null ch) (execute (planned-snap p) (planned-root p))
-                               (let* ((ls0 (st/db-snap-all-vals-td (pkchain-btd ch)))
-                                      (ls1 (if (pkchain-no-pred ch) ls0 (aq/aql-filter ls0 (pkchain-bpred ch)))))
-                                 (bind (ok rows) (exec-pk-steps ls1 (pkchain-steps ch))
-                                   (if ok rows (execute (planned-snap p) (planned-root p))))))))
-                    (if (and (planned-id-p p) (rows-width-p out w)) out (aq/aql-project out (planned-project p)))))))))))
+      (t (let* ((ch (planned-pk-chain p)) (f2 (if (null ch) nil (pkchain-f2 ch))))
+           (cond
+             ((not (null f2))
+              (let ((cfg (pkfast2-cfg f2)))
+                (if (fx>= cfg 562949953421312) (pipe-pk2-p6 (pkfast2-brows f2) (pkfast2-bord f2) (pkfast2-r1 f2) (pkfast2-r2 f2) cfg nil)
+                  (pipe-pk2-np (pkfast2-brows f2) (pkfast2-bord f2) (pkfast2-r1 f2) (pkfast2-r2 f2) f2 nil))))
+             ((and (not (null ch)) (fx= (pkchain-fast-n ch) 1))
+              (let ((btd (pkchain-btd ch))) (pipe-pk-ord (st/tabledata-rows btd) (st/tabledata-pk-ord btd) ch nil)))
+             (t (let ((out (if (null ch) (execute (planned-snap p) (planned-root p))
+                             (let* ((ls0 (st/db-snap-all-vals-td (pkchain-btd ch)))
+                                    (ls1 (if (pkchain-no-pred ch) ls0 (aq/aql-filter ls0 (pkchain-bpred ch)))))
+                               (bind (ok rows) (exec-pk-steps ls1 (pkchain-steps ch))
+                                 (if ok rows (execute (planned-snap p) (planned-root p))))))))
+                  (if (and (planned-id-p p) (rows-width-p out (planned-width p))) out (aq/aql-project out (planned-project p))))))))))
   ;; Execute a plan and project in logical column order via AQL (minimal-prologue PkLookup + zero-spill PkChain!).
   (def aql-opt-execute ((p Planned)) -> (list (vec dbt/DbVal))
     (let ((pkr (planned-pk-rows p)))

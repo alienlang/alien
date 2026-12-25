@@ -214,27 +214,29 @@
              (cond ((fx= step 1) g) ((fx= step 2) (let ((m (fx+ lo 1))) (if (fx< (rd-fx st (fx+ eb (fxshl m 1))) key) g m)))
                    (t (lb-loop st eb (fx+ lo 1) (fx- step 1) key))))
             (t (lb-down st eb key lo (fxshl step 1))))))
-  ;; Lower bound over n sorted entries at eb seeded by guessed slot g in [0, n) (checks g and +/-1 inline).
-  (def- lb-near ((st &i64-vec) (eb i64) (n i64) (key i64) (g i64)) -> i64
-    (let ((kg (rd-fx st (fx+ eb (fxshl g 1)))))
-      (cond ((fx= kg key) g)
-            ((fx< kg key)
-             (let ((g1 (fx+ g 1))) (cond ((fx>= g1 n) n) ((fx>= (rd-fx st (fx+ eb (fxshl g1 1))) key) g1) (t (up-gallop st eb n key g1 2)))))
-            ((fx<= g 0) 0)
-            (t (let ((gm (fx- g 1))) (if (fx< (rd-fx st (fx+ eb (fxshl gm 1))) key) g (lb-down st eb key gm 2)))))))
+  ;; Inline 1st probe around guessed slot g in [0, n) with +/-1 fast checks before galloping.
+  (defmacro lb-probe1 (st eb n key g)
+    `(let ((kg# (rd-fx ,st (fx+ ,eb (fxshl ,g 1)))))
+       (cond ((fx= kg# ,key) ,g)
+             ((fx< kg# ,key)
+              (let ((g1# (fx+ ,g 1))) (cond ((fx>= g1# ,n) ,n) ((fx>= (rd-fx ,st (fx+ ,eb (fxshl g1# 1))) ,key) g1#) (t (up-gallop ,st ,eb ,n ,key g1# 2)))))
+             ((fx<= ,g 0) 0)
+             (t (let ((gm# (fx- ,g 1))) (if (fx< (rd-fx ,st (fx+ ,eb (fxshl gm# 1))) ,key) ,g (lb-down ,st ,eb ,key gm# 2)))))))
   ;; Lower bound (first index whose key is >= key) over n sorted entries at eb, returned directly.
   (def lb-find-ix ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64 (find-lb st eb n key))
   ;; Lower bound (first index whose key is >= key) over n sorted entries at eb, into r2.
   (def lb-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec (let ((r (find-lb st eb n key))) (wr st (hx r2) r)))
-  ;; Module-private lower bound body returning the index directly.
+  ;; Module-private lower bound body returning the index directly (dense span shortcut + inline 1st probe skips lb-near call!).
   (def- find-lb ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64
     (if (fx< n 8) (lb-loop st eb 0 n key)
       (let ((k0 (rd-fx st eb)))
         (if (fx<= key k0) 0
-          (let ((kl (rd-fx st (fx+ eb (fxshl (fx- n 1) 1)))))
+          (let ((nm (fx- n 1)) (kl (rd-fx st (fx+ eb (fxshl (fx- n 1) 1)))))
             (cond ((fx> key kl) n)
                   ((or (fx< k0 -288230376151711744) (fx> kl 288230376151711744) (fx> (fx- kl k0) 1125899906842624)) (lb-loop st eb 0 n key))
-                  (t (let ((g (fx/ (fx* (fx- key k0) (fx- n 1)) (fx- kl k0)))) (lb-near st eb n key (if (fx> g (fx- n 1)) (fx- n 1) g))))))))))
+                  (t (let* ((span (fx- kl k0)) (g0 (if (fx= span nm) (fx- key k0) (fx/ (fx* (fx- key k0) nm) span)))
+                            (g (if (fx> g0 nm) nm g0)))
+                       (lb-probe1 st eb n key g)))))))))
   ;; Upper bound (first index whose key is > key) over n sorted entries at eb, into r2.
   (def ub-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec
     (let ((r (if (fx>= key 1152921504606846975) n (find-lb st eb n (fx+ key 1))))) (wr st (hx r2) r)))
@@ -243,12 +245,8 @@
     (if (and (fx>= n 8) (fx<= lo key) (fx< key hi) (fx>= lo -288230376151711744) (fx<= hi 288230376151711744)
              (fx<= (fx- hi lo) 1125899906842624))
       (let* ((span (fx- hi lo)) (g0 (if (fx= span n) (fx- key lo) (fx/ (fx* (fx- key lo) n) span)))
-             (g (if (fx>= g0 n) (fx- n 1) g0)) (kg (rd-fx st (fx+ eb (fxshl g 1)))))
-        (cond ((fx= kg key) g)
-              ((fx< kg key)
-               (let ((g1 (fx+ g 1))) (cond ((fx>= g1 n) n) ((fx>= (rd-fx st (fx+ eb (fxshl g1 1))) key) g1) (t (up-gallop st eb n key g1 2)))))
-              ((fx<= g 0) 0)
-              (t (let ((gm (fx- g 1))) (if (fx< (rd-fx st (fx+ eb (fxshl gm 1))) key) g (lb-down st eb key gm 2))))))
+             (g (if (fx>= g0 n) (fx- n 1) g0)))
+        (lb-probe1 st eb n key g))
       (find-lb st eb n key)))
   ;; Lower bound of key over n entries at eb with parent separator bounds lo <= key < hi, into r2.
   (def lb-bounded ((st !i64-vec) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
