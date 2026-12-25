@@ -828,7 +828,7 @@
          (raw-s-p (and (fx> (vec-len ctx) 14) (vecp (at ctx 14))))
          (nsa (cond
                 ((fx= w30 0) (at st 25))
-                ((and sa-zero (fx= lw 0) (not (eq op 'adr-lbl)) (not (eq op 'adr-lbl-add))) 0)
+                ((and sa-zero (fx= lw 0) (not (eq op 'adr-lbl)) (not (eq op 'adr-lbl-add)) (not (xav-a64-vbar-mrs-p op ins))) 0)
                 (t (let ((nsa0 (xav-a64-step-sa ins st wmask csa
                                  (or (and (or (eq op 'ldr-rb) (eq op 'ldr-rx) (eq op 'ldr-rw) (eq op 'ldr-rh))
                                           (xav-a64-ro-load-ok-p ins (get-or (at st 13) (xav-i2 ins) 0) (at st 6) (at st 7)))
@@ -1030,7 +1030,8 @@
 ;; the precomputed module summary (`sums`/`clo-gen`/`clo-oc`), HOF specialization, and runtime pass-through (`rt-sa-pass-mask`)
 ;; to caller's tainted GPR (`x0..x7`, `x19..x27`), FP (`d0..d31`), and TC extra-argument inputs.
 (def xav-a64-call-sa-pack ((ins list) (st vec) (ctx vec) (idx i64)) -> i64
-  (let* ((op (car ins))
+  (xav-a64-sa-sys-ret-pack ins st ctx
+    (let* ((op (car ins))
          (sa-info (at ctx 9))
          (sums (at sa-info 0))
          (clo-gen (at sa-info 1))
@@ -1098,7 +1099,7 @@
                       (pk1 (if (and (not (fx= (fxand (at sv 0) 8796093022208) 0)) (not (fx= (fxand pk 8796093022208) 0)))
                              (fxor pk 17592186044416) pk)))
                  (if (and (not (fx= (fxand (at sv 0) 70368744177664) 0)) (not (fx= (fxand pk1 4398046511104) 0)))
-                   (fxor pk1 35184372088832) pk1))))))))))
+                   (fxor pk1 35184372088832) pk1)))))))))))
 
 ;; True when AArch64 opcode `op` is one of the 4 optional ARMv8.0 FEAT_CRC32 instructions (`crc32cb/h/w/x`).
 (def xav-a64-crc32-op-p (op) -> bool
@@ -1335,19 +1336,6 @@
   (let ((ct (xav-canon-a64-target tv)))
     (or (equal ct "aarch64-apple-darwin") (equal ct "aarch64-apple-ios")
         (equal ct "aarch64-apple-ios-sim") (equal ct "aarch64-apple-none"))))
-
-;; Validate the optional 6th element `(a64-target <triple> <minos-or-empty>)` of an `xa-air-a64-mir-dump-v2` root.
-(def xav-a64-dump-target-elem-p (el) -> bool
-  (and (pairp el) (fx= (xav-list-len el) 3) (equal (xav-air-id (nth 0 el)) "a64-target")
-       (not (null (xav-canon-a64-target (nth 1 el)))) (stringp (nth 2 el))
-       (or (fx= (len (nth 2 el)) 0) (and (xav-target-apple-a64-p (nth 1 el)) (fx>= (xav-parse-minos-major (nth 2 el)) 1)))))
-
-;; Extract `(canon-triple . minos-str)` from an `xa-air-a64-mir-dump-v2` root carrying `(a64-target ...)`, or nil.
-(def xav-a64-dump-target-of (form) -> (? (pair str str))
-  (if (and (pairp form) (fx= (xav-list-len form) 6) (xav-a64-dump-target-elem-p (nth 5 form)))
-    (let* ((el (nth 5 form)) (ct (xav-canon-a64-target (nth 1 el))) (ms (nth 2 el)))
-      (if (and (stringp ct) (stringp ms)) (cons ct ms) nil))
-    nil))
 
 ;; Bind dump `(a64-target <dt> <dm>)` against caller `--target`/`--minos` in `rt-tbls`, returning `(values ok msg static-crc32)`.
 ;; Static CRC32 exemption is enabled ONLY when target/minos guarantees Apple ARMv8.1+ CRC32 or `--allow-crc32` is active on `a64-alien-s`.

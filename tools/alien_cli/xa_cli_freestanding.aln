@@ -65,7 +65,7 @@
     (print "  --rodata-phys-addr <addr> Optional page-aligned physical load address for --out-elf .rodata segment")
     (print "  --embed-blob <sym=path>   Embed immutable binary blob into .rodata for (extern-blob sym) (repeatable)")
     (print "  --smap                    Emit verified SMAP clac in x86-64 hw-isr/hw-isr-err prologues (requires --allow-priv-isa)")
-    (print "  --entry <leaf>            Entry leaf name for --out-elf e_entry (default: first leaf)")
+    (print "  --entry <leaf>            Entry leaf name for --out-elf e_entry (default: unique reset entry, else first non-vector leaf)")
     (print "  --section <name>          Executable section name for --out-obj (default: .text)")
     (print "  --hidden                  Mark all defined global symbols STV_HIDDEN (ELF64) / N_PEXT (Mach-O64) / VISIBILITY_HIDDEN (Wasm32; --out-obj only)")
     (print "  --header-size-t           Emit size_t (instead of int64_t) for Typed Alien-S slice lengths in --emit-header")

@@ -117,12 +117,12 @@
 (def xal-as-ascii-upper ((s str)) -> str
   (bytes-ascii-upcase s))
 
-;; Looks up an allowlisted AArch64 system register (exact 27-sysreg table), returning `(canon . access)` or nil.
+;; Looks up an allowlisted AArch64 system register (exact 30-sysreg table), returning `(canon . access)` or nil.
 (def xal-as-sysreg-info ((name str)) -> (? (pair str str))
   (let ((u (xal-as-ascii-upper name)))
     (cond
       ((or (equal u "CNTVCT_EL0") (equal u "CNTFRQ_EL0") (equal u "MPIDR_EL1")
-           (equal u "ID_AA64ISAR0_EL1") (equal u "RNDR") (equal u "RNDRRS")
+           (equal u "ID_AA64ISAR0_EL1") (equal u "CURRENTEL") (equal u "RNDR") (equal u "RNDRRS")
            (equal u "ICC_IAR0_EL1") (equal u "ICC_HPPIR0_EL1") (equal u "ICC_RPR_EL1")
            (equal u "ICC_IAR1_EL1") (equal u "ICC_HPPIR1_EL1"))
        (cons u "ro"))
@@ -130,6 +130,7 @@
            (equal u "ICC_ASGI1R_EL1") (equal u "ICC_SGI0R_EL1") (equal u "ICC_EOIR1_EL1"))
        (cons u "wo"))
       ((or (equal u "CNTV_CTL_EL0") (equal u "CNTV_CVAL_EL0") (equal u "CNTV_TVAL_EL0")
+           (equal u "CPACR_EL1") (equal u "VBAR_EL1")
            (equal u "ICC_PMR_EL1") (equal u "ICC_BPR0_EL1") (equal u "ICC_BPR1_EL1")
            (equal u "ICC_CTLR_EL1") (equal u "ICC_SRE_EL1")
            (equal u "ICC_IGRPEN0_EL1") (equal u "ICC_IGRPEN1_EL1"))

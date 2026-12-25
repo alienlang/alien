@@ -1140,22 +1140,22 @@
          (tjpfx "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 t ((0 \"xfn_t\") (4 0 1) (16 10 \"rt_has_bmi2\") (28 10 10) (5 \"e\" \".Lt\") (10 7 0) (5 \"e\" \".Lb\") ")
          (xsfx " (0 \".Lt\") (4 0 1) (21)) nil)) (syscall-abi \"linux-syscall\"))\n")
          (tsfx " (0 \".Lt\") (4 0 1) (21)) nil)))\n"))
-    ;; Catch 1: function or local block label named `xbx_dr_*` must NOT be classified as `.rodata`.
+    ;; Catch 1: function or local block label named `xbx_dr_*` is rejected as a reserved data-pool namespace (and must never be classified as `.rodata`).
     (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
       "(\"xbx_dr_code\" 0 0 t ((lbl \"xbx_dr_code\") (movz 0 1 0) (ret)) nil " (ev "xbx_dr_code" "" "") ") "
       "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "" "") ")"
       ") (syscall-abi \"a64-svc0\"))\n"))
-    (s3-fail "r6-c1 a64 direct adr-lbl+ldr-rb of fn xbx_dr_code into svc rejected" "address passed to svc" acmd)
+    (s3-fail "r6-c1 a64 direct adr-lbl+ldr-rb of fn xbx_dr_code into svc rejected" "forbidden AArch64 MIR function label" acmd)
     (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
       "(\"xbx_dr_code\" 0 0 t ((lbl \"xbx_dr_code\") (movz 0 1 0) (ret)) nil " (ev "xbx_dr_code" "" "") ") "
       "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (ret)) nil " (ev "h" "" "") ") "
       "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
       ") (syscall-abi \"a64-svc0\"))\n"))
-    (s3-fail "r6-c1 a64 summary-pass callee loading fn xbx_dr_code into svc rejected" "address passed to svc" acmd)
+    (s3-fail "r6-c1 a64 summary-pass callee loading fn xbx_dr_code into svc rejected" "forbidden AArch64 MIR function label" acmd)
     (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
       "(\"xbx_dr_code\" 0 16 t ((lbl \"xbx_dr_code\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "xbx_dr_code" "" "") ")"
       ") (syscall-abi \"a64-svc0\"))\n"))
-    (s3-fail "r6-c1 a64 self-label xbx_dr_code loaded into svc rejected" "address passed to svc" acmd)
+    (s3-fail "r6-c1 a64 self-label xbx_dr_code loaded into svc rejected" "forbidden AArch64 MIR function label" acmd)
     (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
       "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (b \".Lskip\") (lbl \"xbx_dr_lbl\") (movz 0 0 0) (lbl \".Lskip\") (adr-lbl 0 \"xbx_dr_lbl\") (movz 1 0 0) (ldr-rb 0 0 1 0) (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "" "") ")"
       ") (syscall-abi \"a64-svc0\"))\n"))

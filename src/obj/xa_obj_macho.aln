@@ -1413,9 +1413,13 @@
                            (xa-fs-ro-pick-al ro-entries 1 nil)))))))
       (xa-fs-pack-ro-loop ordered 0 nil nil (map) (map)))))
 
-;; Insert `.rodata` symbol offsets shifted by `ro-base` into `lbls` map in O(K), order-independent, for flat `--out-bin`/`--out-elf` encoding.
+;; Insert `.rodata` symbol offsets shifted by `ro-base` into `lbls` map in O(K), failing closed on any code-label collision.
 (def- xa-fs-add-ro-lbls (ro-off-m ro-base lbls)
-  (map-fold (lambda (acc k off) (put acc k (fx+ ro-base off))) lbls ro-off-m))
+  (map-fold (lambda (acc k off)
+              (if (has acc k)
+                (error (cat "freestanding: .rodata symbol collides with code label: " k))
+                (put acc k (fx+ ro-base off))))
+    lbls ro-off-m))
 
 ;; Encode x86-64 `lea r64, [rip + 0]` (7 bytes: REX.W 0x8D ModRM 0x00000000) for `.rodata` PC32 relocation.
 (def- xa-fs-x64-lea-rip0 (reg)
@@ -1473,52 +1477,64 @@
            (xa-fs-x64-enc-reloc-loop-ext r1 (fx+ pos sz) lbls ext-p trap-sym ro-off-m ext-set
              (xa-pass2-raw-loop (list ins) pos 0 lbls chunks-acc) trels-acc r4-acc)))))))
 
-;; Encode AArch64 flattened stream emitting relocations for external traps (`CALL26`), external `call-leaf` (`CALL26`), and `.rodata` (`ADRP`+`ADD_LO12`).
-(def xa-fs-a64-enc-reloc-loop-ext (xs pos lbls ext-p trap-sym ro-off-m ext-set chunks-acc trels-acc r4-acc)
+;; Encode an AArch64 stream with trap/TSan/extern-leaf `CALL26`, ABI-sig `JUMP26`, and `.rodata`, EL1 vector (`.text`), or stack-top `ADRP`+`ADD_LO12` relocations.
+(def xa-fs-a64-enc-reloc-loop-ext (xs pos lbls ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m chunks-acc trels-acc r4-acc)
   (if (null xs)
     (list (xa-obj-chunks-str chunks-acc) (reverse trels-acc) (reverse r4-acc))
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((eq op 'lbl) (xa-fs-a64-enc-reloc-loop-ext (cdr xs) pos lbls ext-p trap-sym ro-off-m ext-set chunks-acc trels-acc r4-acc))
+        ((eq op 'lbl)
+         (xa-fs-a64-enc-reloc-loop-ext (cdr xs) pos lbls ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m chunks-acc trels-acc r4-acc))
         ((and ext-p (eq op 'bl) (equal (nth 1 ins) "rt_prim_oob"))
          (let* ((tr (xa-obj-mk-treloc pos 'a64-call26 'ext trap-sym 0 (fx+ pos 4)))
                 (r4 (list pos 283 trap-sym 0)))
-           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m ext-set
+           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m
              (cons (bytes-u32 2483027968) chunks-acc) (cons tr trels-acc) (cons r4 r4-acc))))
         ((and (or (eq op 'bl) (eq op 'b)) (stringp (nth 1 ins)) (xa-fs-tsan-sym-p (nth 1 ins)))
          (let* ((sym (nth 1 ins)) (w (if (eq op 'bl) 2483027968 335544320))
                 (tr (xa-obj-mk-treloc pos 'a64-call26 'ext sym 0 (fx+ pos 4)))
                 (r4 (list pos 283 sym 0)))
-           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m ext-set
+           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m
              (cons (bytes-u32 w) chunks-acc) (cons tr trels-acc) (cons r4 r4-acc))))
         ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (pairp (get ro-off-m (nth 2 ins))))
-         (let ((e (xa-fs-s3-a64-enc (fxand (nth 1 ins) 31) (nth 2 ins) (nth 1 (get ro-off-m (nth 2 ins))) pos)))
-           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 8) lbls ext-p trap-sym ro-off-m ext-set
-             (cons (nth 0 e) chunks-acc) trels-acc (cons (nth 2 e) (cons (nth 1 e) r4-acc)))))
+         (let* ((sym (nth 2 ins))
+                (e (xa-fs-s3-a64-enc (fxand (nth 1 ins) 31) sym (nth 1 (get ro-off-m sym)) pos))
+                (tr0 (xa-obj-mk-treloc pos 'a64-adrp 'data sym 0 (fx+ pos 4)))
+                (tr1 (xa-obj-mk-treloc (fx+ pos 4) 'a64-add-lo12 'data sym 0 (fx+ pos 8))))
+           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 8) lbls ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m
+             (cons (nth 0 e) chunks-acc) (cons tr1 (cons tr0 trels-acc)) (cons (nth 2 e) (cons (nth 1 e) r4-acc)))))
         ((and (mapp ext-set) (eq op 'bl) (stringp (nth 1 ins)) (has ext-set (nth 1 ins)))
          (let* ((sym (nth 1 ins))
                 (tr (xa-obj-mk-treloc pos 'a64-call26 'ext sym 0 (fx+ pos 4)))
                 (r4 (list pos 283 sym 0)))
-           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m ext-set
+           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m
              (cons (bytes-u32 2483027968) chunks-acc) (cons tr trels-acc) (cons r4 r4-acc))))
         ((and (mapp ext-set) (eq op 'macho-sig-b) (stringp (nth 1 ins)) (eq (get ext-set (nth 1 ins)) 'sig))
          (let* ((sig (nth 1 ins))
                 (tr (xa-obj-mk-treloc pos 'a64-jump26 'ext sig 0 (fx+ pos 4)))
                 (r4 (list pos 282 sig 0)))
-           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m ext-set
+           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m
              (cons (bytes-u32 335544320) chunks-acc) (cons tr trels-acc) (cons r4 r4-acc))))
-        ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (has ro-off-m (nth 2 ins)))
-         (let* ((rd (fxand (nth 1 ins) 31)) (sym (nth 2 ins)) (ro-off (get ro-off-m sym))
+        ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (or (has ro-off-m (nth 2 ins)) (has vtab-off-m (nth 2 ins)) (has ext-sym-m (nth 2 ins))))
+         (let* ((rd (fxand (nth 1 ins) 31)) (sym (nth 2 ins))
+                (in-ro (has ro-off-m sym)) (in-vt (has vtab-off-m sym)) (in-ex (has ext-sym-m sym))
+                (_disj (if (or (and in-ro in-vt) (and in-ro in-ex) (and in-vt in-ex))
+                         (error (cat "freestanding: ambiguous adr-lbl symbol across namespaces: " sym)) t))
                 (w0 (bytes-u32 (fxor 2415919104 rd)))
                 (w1 (bytes-u32 (fxor 2432696320 (fxor (fxshl rd 5) rd))))
-                (tr0 (xa-obj-mk-treloc pos 'a64-adrp 'data sym 0 (fx+ pos 4)))
-                (tr1 (xa-obj-mk-treloc (fx+ pos 4) 'a64-add-lo12 'data sym 0 (fx+ pos 8)))
-                (r40 (list pos 275 "" ro-off))
-                (r41 (list (fx+ pos 4) 277 "" ro-off)))
-           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 8) lbls ext-p trap-sym ro-off-m ext-set
+                (info (cond
+                        (in-ro (list 'data sym "" (get ro-off-m sym)))
+                        (in-vt (let ((vp (get vtab-off-m sym))) (list 'text (car vp) "" (cdr vp))))
+                        (t (list 'ext sym sym 0))))
+                (sk (nth 0 info)) (tsym (nth 1 info)) (r4sym (nth 2 info)) (r4add (nth 3 info))
+                (tr0 (xa-obj-mk-treloc pos 'a64-adrp sk tsym 0 (fx+ pos 4)))
+                (tr1 (xa-obj-mk-treloc (fx+ pos 4) 'a64-add-lo12 sk tsym 0 (fx+ pos 8)))
+                (r40 (if in-vt (list pos 275 "" r4add 'text) (list pos 275 r4sym r4add)))
+                (r41 (if in-vt (list (fx+ pos 4) 277 "" r4add 'text) (list (fx+ pos 4) 277 r4sym r4add))))
+           (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos 8) lbls ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m
              (cons w1 (cons w0 chunks-acc)) (cons tr1 (cons tr0 trels-acc)) (cons r41 (cons r40 r4-acc)))))
         (t (let ((isz (case op (lbl 0) ((b-far bcond-far cbz-far cbnz-far tbz-far tbnz-far adr-lbl) 8) (else 4))))
-             (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos isz) lbls ext-p trap-sym ro-off-m ext-set
+             (xa-fs-a64-enc-reloc-loop-ext (cdr xs) (fx+ pos isz) lbls ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m
                (xa-be-a64-encode-loop (list ins) pos 0 lbls chunks-acc) trels-acc r4-acc)))))))
 
 ;; Build descending 4 KiB x86-64 stack-clash probes `[rbp - 4096]`, `[rbp - 8192]`, ..., down to `[rsp]`.
@@ -1578,32 +1594,33 @@
 ;; Insert top-down 4 KiB stack-clash probing into an AArch64 freestanding leaf when frame size exceeds 4096 B.
 (def xa-fs-a64-insert-clash-probe (ir) (xa-fs-a64-probe-scan ir 0 0 nil))
 
-;; Encode AArch64 flat PIC stream using byte-accurate PC-relative `ADR + NOP` for `.rodata` `adr-lbl` (< 1 MiB, fail-closed).
-(def- xa-fs-a64-enc-flat-adr-loop (xs pos base lbls ro-off-m acc)
+;; Encode AArch64 flat PIC stream using byte-accurate PC-relative `ADR + NOP` for `.rodata`/EL1-vector `adr-lbl` (< 1 MiB, fail-closed).
+(def- xa-fs-a64-enc-flat-adr-loop (xs pos base lbls ro-off-m vtab-off-m acc)
   (if (null xs)
     (xa-obj-chunks-str acc)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((eq op 'lbl) (xa-fs-a64-enc-flat-adr-loop (cdr xs) pos base lbls ro-off-m acc))
-        ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (has ro-off-m (nth 2 ins)))
+        ((eq op 'lbl) (xa-fs-a64-enc-flat-adr-loop (cdr xs) pos base lbls ro-off-m vtab-off-m acc))
+        ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (or (has ro-off-m (nth 2 ins)) (has vtab-off-m (nth 2 ins))))
          (let* ((rd (fxand (nth 1 ins) 31))
-                (tgt (get lbls (nth 2 ins)))
+                (tgt (xa-be-a64-lookup-lbl (nth 2 ins) lbls nil))
                 (delta (- tgt (+ base pos)))
                 (_rng (if (and (>= delta -1048576) (<= delta 1048575)) t
-                        (error (cat "freestanding: AArch64 flat --out-bin .rodata ADR offset out of +/-1 MiB range: " (str delta)))))
+                        (error (cat "freestanding: AArch64 flat --out-bin ADR offset out of +/-1 MiB range: " (str delta)))))
                 (imm21 (fxand delta 2097151))
                 (adr-w (fxor 268435456
                          (fxor (fxshl (fxand imm21 3) 29)
                            (fxor (fxshl (fxand (fxshr imm21 2) 524287) 5) rd)))))
-           (xa-fs-a64-enc-flat-adr-loop (cdr xs) (fx+ pos 8) base lbls ro-off-m
+           (xa-fs-a64-enc-flat-adr-loop (cdr xs) (fx+ pos 8) base lbls ro-off-m vtab-off-m
              (cons (bytes-u32 3573751839) (cons (bytes-u32 adr-w) acc)))))
         (t (let ((isz (case op (lbl 0) ((b-far bcond-far cbz-far cbnz-far tbz-far tbnz-far adr-lbl) 8) (else 4))))
-             (xa-fs-a64-enc-flat-adr-loop (cdr xs) (fx+ pos isz) base lbls ro-off-m
+             (xa-fs-a64-enc-flat-adr-loop (cdr xs) (fx+ pos isz) base lbls ro-off-m vtab-off-m
                (xa-be-a64-encode-loop (list ins) pos base lbls acc))))))))
 
 ;; Encode closed flat PIC image (code + optional 16B-aligned `.rodata` tail) with non-page-aligned two-base PIC check.
-(def- xa-fs-enc-flat-pic (full-ir exp-sz is-x64 leaf-align ro-bytes ro-off-m)
+(def- xa-fs-enc-flat-pic (full-ir exp-sz is-x64 leaf-align ro-bytes ro-off-m vtab-off-m)
   (let* ((has-ro (fx> (len ro-bytes) 0))
+         (has-vt (and (mapp vtab-off-m) (fx> (map-len vtab-off-m) 0)))
          (ro-rel (if has-ro (xa-macho-align-up exp-sz 16) exp-sz))
          (ro-pad (fx- ro-rel exp-sz))
          (b1 33554432)
@@ -1626,9 +1643,9 @@
                     (error "freestanding: AArch64 branch relaxation drifted from verified MIR")))
              (m1 (if has-ro (xa-fs-add-ro-lbls ro-off-m (fx+ b1 ro-rel) (nth 1 l1)) (nth 1 l1)))
              (m2 (if has-ro (xa-fs-add-ro-lbls ro-off-m (fx+ b2 ro-rel) (nth 1 l2)) (nth 1 l2)))
-             (c1 (if has-ro (xa-fs-a64-enc-flat-adr-loop full-ir 0 b1 m1 ro-off-m nil)
+             (c1 (if (or has-ro has-vt) (xa-fs-a64-enc-flat-adr-loop full-ir 0 b1 m1 ro-off-m vtab-off-m nil)
                    (xa-obj-chunks-str (xa-be-a64-encode-loop full-ir 0 b1 m1 nil))))
-             (c2 (if has-ro (xa-fs-a64-enc-flat-adr-loop full-ir 0 b2 m2 ro-off-m nil)
+             (c2 (if (or has-ro has-vt) (xa-fs-a64-enc-flat-adr-loop full-ir 0 b2 m2 ro-off-m vtab-off-m nil)
                    (xa-obj-chunks-str (xa-be-a64-encode-loop full-ir 0 b2 m2 nil)))))
         (cond
           ((not (equal c1 c2)) (error "freestanding: AArch64 two-base position-independence parity mismatch"))
@@ -1636,14 +1653,16 @@
           (has-ro (bytes-concat (list c1 (xa-obj-elf-zeros-str ro-pad) ro-bytes)))
           (t c1))))))
 
-;; Encode authoritative freestanding stream for BOTH relocatable `.o` (trap + extern-leaf + `.rodata` relocs) and flat PIC images.
+;; Encode authoritative freestanding stream for BOTH relocatable `.o` (trap + extern-leaf + `.rodata` + EL1 vector/stack relocs) and flat PIC images.
 ;; Returns `(list obj-code trelocs r4-relocs oob-off-or-nil flat-bytes)`.
-(def xa-fs-encode-authoritative-ro-ext (flat-ir total-sz isa leaf-align has-oob trap-mode trap-sym ro-pack need-flat ext-set)
+(def xa-fs-encode-authoritative-el1 (flat-ir total-sz isa leaf-align has-oob trap-mode trap-sym ro-pack need-flat ext-set vtab-off-m ext-sym-m)
   (let* ((is-x64 (equal isa "x86-64"))
          (ext-p (and has-oob (not (eq trap-mode 'inline))))
          (ro-bytes (nth 0 ro-pack)) (ro-off-m (nth 2 ro-pack))
          (has-ro (or (fx> (len ro-bytes) 0) (fx> (xa-list-len ro-pack) 4) (has ro-off-m "__xa_tsan_on")))
          (has-ext (xa-fs-ir-uses-ext-p flat-ir ext-set is-x64))
+         (has-vt (and (mapp vtab-off-m) (fx> (map-len vtab-off-m) 0)))
+         (has-es (and (mapp ext-sym-m) (fx> (map-len ext-sym-m) 0)))
          (oob-off (if (and has-oob (eq trap-mode 'inline)) total-sz nil))
          (full-ir (if (and has-oob (eq trap-mode 'inline))
                     (xa-append-fast flat-ir
@@ -1652,11 +1671,11 @@
                         '((lbl "rt_prim_oob") (brk 1))))
                     flat-ir))
          (exp-sz (if (null oob-off) total-sz (fx+ total-sz (if is-x64 2 4)))))
-    (if (and (not ext-p) (not has-ro) (not has-ext))
-      (let ((c1 (xa-fs-enc-flat-pic full-ir exp-sz is-x64 leaf-align "" ro-off-m)))
+    (if (and (not ext-p) (not has-ro) (not has-ext) (not has-vt) (not has-es))
+      (let ((c1 (xa-fs-enc-flat-pic full-ir exp-sz is-x64 leaf-align "" ro-off-m vtab-off-m)))
         (list c1 nil nil oob-off c1))
-      (let* ((flat-b (if (and need-flat (not ext-p) (not has-ext))
-                       (xa-fs-enc-flat-pic full-ir exp-sz is-x64 leaf-align ro-bytes ro-off-m)
+      (let* ((flat-b (if (and need-flat (not ext-p) (not has-ext) (not has-es))
+                       (xa-fs-enc-flat-pic full-ir exp-sz is-x64 leaf-align ro-bytes ro-off-m vtab-off-m)
                        nil))
              (er (if is-x64
                    (let ((p0 (xa-pass1-loop full-ir 0 0 (map))))
@@ -1664,7 +1683,7 @@
                    (let* ((l0 (xa-be-a64-layout-code-fixpoint full-ir 0 0))
                           (_nd (if (equal full-ir (nth 2 l0)) t
                                  (error "freestanding: AArch64 reloc branch relaxation drifted from verified MIR"))))
-                     (xa-fs-a64-enc-reloc-loop-ext full-ir 0 (nth 1 l0) ext-p trap-sym ro-off-m ext-set nil nil nil))))
+                     (xa-fs-a64-enc-reloc-loop-ext full-ir 0 (nth 1 l0) ext-p trap-sym ro-off-m ext-set vtab-off-m ext-sym-m nil nil nil))))
              (c1 (nth 0 er)))
         (if (not (fx= (len c1) exp-sz))
           (error "freestanding: relocatable encoded code length diverged from layout")

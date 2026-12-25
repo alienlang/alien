@@ -1778,29 +1778,30 @@
 
 ;; Run freestanding `-Os` cost-gated small `def-` inlining + verification/audit + backend compilation
 ;; (with exact byte-size AND RA-spill-increase abort guards). Returns `(list lmod' leaves' compiled-res)`.
-(def xa-fs-p3-compile-with-inline (lmod0 leaves0 priv-m cfg ro-raw ro-pack is-wasm o2-p opt-size allow-fp trap-mode trap-sym addr-set hb-src-p ext-leaves ext-set)
+(def xa-fs-p3-compile-with-inline (lmod0 leaves0 priv-m cfg ro-raw ro-pack is-wasm o2-p opt-size allow-fp trap-mode trap-sym addr-set hb-src-p ext-leaves ext-set sym-set el1-ctx)
   (let* ((allow-br (vec-ref cfg 35))
          (tsan-p (and (fx> (vec-len cfg) 42) (vec-ref cfg 42)))
          (allow-fp-w (if (and (fx> (vec-len cfg) 43) (vec-ref cfg 43)) (cons allow-fp t) allow-fp))
-         (inl (if opt-size (xa-air-opt-l-inline-fs-mod lmod0 leaves0 addr-set opt-size is-wasm) (list lmod0 leaves0 nil)))
+         (a64-elf-none-p (equal (xa-tgt-name (vec-ref cfg 0)) "aarch64-none"))
+         (inl (if (and opt-size (null el1-ctx)) (xa-air-opt-l-inline-fs-mod lmod0 leaves0 addr-set opt-size is-wasm) (list lmod0 leaves0 nil)))
          (lmod1 (nth 0 inl)) (leaves1 (nth 1 inl)) (did-inl (nth 2 inl)))
     (if (not did-inl)
       (list lmod0 leaves0
         (if is-wasm
           (xa-fs-wasm-compile-mod-ex lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br)
-          (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-leaves ext-set)))
+          (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-leaves ext-set sym-set el1-ctx)))
       (let* ((lmod1-opt (xa-fs-opt-lmod-pub lmod1 o2-p opt-size (vec-ref cfg 2) is-wasm))
              (vr1 (xa-air-verify-mod-driver-opts lmod1-opt t nil (cdr (vec-ref cfg 27))))
              (_v1 (if (car vr1) t (error (cat "freestanding post-inline AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr1) "")))))
-             (priv1 (xa-fs-audit-lmod-pub lmod1-opt (vec-ref cfg 1) (xa-fs-tsan-seed-set (xa-fs-add-ext-leaf-set ext-leaves (xa-air-sroa-defs-dsts leaves1 (map))) tsan-p)
-                      (nth 3 ro-pack) (xa-fs-s3-hw-isr-set leaves1 (map)) (vec-ref cfg 16) allow-fp
+             (priv1 (xa-fs-audit-lmod-pub lmod1-opt (vec-ref cfg 1) a64-elf-none-p (xa-fs-tsan-seed-set (xa-fs-add-ext-leaf-set ext-leaves (xa-air-sroa-defs-dsts leaves1 (map))) tsan-p)
+                      sym-set (xa-fs-s3-hw-isr-set leaves1 (map)) (vec-ref cfg 16) allow-fp
                       (vec-ref cfg 27) (vec-ref cfg 31) (xa-tgt-apple-p (vec-ref cfg 0))))
              (r1 (if is-wasm
                    (xa-fs-wasm-compile-mod-ex lmod1-opt leaves1 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br)
-                   (xa-fs-compile-backend-pub lmod1-opt leaves1 priv1 cfg ro-pack ext-leaves ext-set)))
+                   (xa-fs-compile-backend-pub lmod1-opt leaves1 priv1 cfg ro-pack ext-leaves ext-set sym-set el1-ctx)))
              (r0 (if is-wasm
                    (xa-fs-wasm-compile-mod-ex lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br)
-                   (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-leaves ext-set)))
+                   (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-leaves ext-set sym-set el1-ctx)))
              (sz1 (if is-wasm (len (nth 1 r1)) (len (nth 0 (nth 3 r1)))))
              (sz0 (if is-wasm (len (nth 1 r0)) (len (nth 0 (nth 3 r0)))))
              (sp-bad (if is-wasm nil

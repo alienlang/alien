@@ -1375,11 +1375,14 @@
                         (or (not need-l) (fx>= ml 0)) (or (fx= rm 0) (not (xav-us-hit-p us lo (fx+ hi rm))))
                         (or (fx= (fxand rreq 2097152) 0) (fx= ml 0) (not (xav-us-hit-p us lo (fx+ hi ml))))
                         (or (fx= spn 0) (not (xav-a64-word-bit-overlap-p (at st 23) lo (fx+ hi spn) 94)))))))))
+;; Fold `VBAR_EL1` escape bits (`28..47`) into low escape bits (`0..19`) for stack/frame/callee-saved/ISR consumers.
+(def xav-a64-s-esc-all ((esc i64)) -> i64
+  (fxor (fxand esc 268435455) (fxand (fxshr esc 28) 1048575)))
 ;; Reject live frame/stack/rodata pointers in caller callee-saved `x19..x27` (`0x0ff80000` = 267911168) when `tgt` is
 ;; `cs-tainted` (`a64-alien-s`); excludes `x28` because `a64-alien-s` is `no-tc` and `xav-a64-raw-s-ins-ok-p` forbids `x28`.
 (def xav-a64-s-cs-call-err ((st vec) (tgt str) (sm vec) (fn-name str) (idx i64)) -> str
   (if (xav-tsan-sym-p tgt) ""
-  (let* ((esc (get-or (at sm 0) tgt 511))
+  (let* ((esc (xav-a64-s-esc-all (get-or (at sm 0) tgt 511)))
          (pv (if (and (fx> (vec-len sm) 2) (has (at sm 2) tgt)) (get (at sm 2) tgt) nil))
          (rv (if (and (fx> (vec-len sm) 3) (has (at sm 3) tgt)) (get (at sm 3) tgt) nil))
          (cs-bad (or (not (fx= (fxand esc 256) 0)) (not (and (vecp pv) (fx> (vec-len pv) 8) (fx= (at pv 8) 0))) (not (and (vecp rv) (fx> (vec-len rv) 8) (fx= (at rv 8) 0)))))
@@ -1388,7 +1391,7 @@
 ;; Clear bits in `bad` (`x0..x7`) holding a non-escaping, write/read-bounded `l.alloca` pointer on a direct `bl` call (never tail `b`).
 (def xav-a64-s-alloca-arg-filter ((bad i64) (r i64) (st vec) (tgt str) (sm vec) (ctx vec) (fn-name str) (acc i64)) -> i64
   (if (or (fx= bad 0) (fx>= r 8)) acc
-    (let* ((bit (xav-bit r)) (esc-m (get-or (at sm 0) tgt 511))
+    (let* ((bit (xav-bit r)) (esc-m (xav-a64-s-esc-all (get-or (at sm 0) tgt 511)))
            (ok-al (and (not (fx= (fxand bad bit) 0)) (fx= (fxand esc-m bit) 0) (fx= (fxand (fxand (at st 33) 2147483647) bit) 0) (xav-a64-s-alloca-pw-ok-p r st tgt sm ctx fn-name))))
       (xav-a64-s-alloca-arg-filter (fxand bad (fxxor bit 255)) (fx+ r 1) st tgt sm ctx fn-name (if ok-al acc (fxor acc (fxand bad bit)))))))
 ;; True when AArch64 instruction `ins` touches TC register `x28` (in read, write, or base operand).
@@ -1867,7 +1870,7 @@
           (bind (psm pem) (xav-amir-s-sum-wl mir-fns insts-m callers z z z rcm mir-ipra mc-m wl in-wl (fx+ 32 (fx* 16 nf)))
             (vec psm pem im pwm prm rcm fpm)))))))
 ;; Flow-sensitive CFG 1-pass non-escape summary for one AArch64 `a64-alien-s` leaf (`x0..x7` 0..7, `x19..x27` cs 8, `d0..d7` 10, `d8..d31` 11, in-stk 12..19,
-;; in-stk-st 20..27); `fn` carries `((name . sys-kill) . rmv-m)`; state slot 6 records the frame slots that hold bit 11.
+;; in-stk-st 20..27, `VBAR_EL1` msr escape bits 28..47 mirroring 0..19); `fn` carries `((name . sys-kill) . rmv-m)`; state slot 6 holds frame slots with bit 11.
 (def- xav-a64-s-esc-fn ((insts list) (fn (pair (pair str i64) xai-str-int-map)) (pem xai-str-int-map) (prm xai-str-int-map) (mc-m xai-str-int-map) cur (lm map) (pe i64) (pr i64)) -> vec
   (if (null insts) (vec lm pe pr)
     (let* ((ins (car insts)) (op (car ins)) (rest (cdr insts)))
@@ -1896,7 +1899,7 @@
                             (lm1 (put lm k (xav-s-st-join (get-or lm k nil) (if tz c0 cur) 31))))
                        (xav-a64-s-esc-fn rest fn pem prm mc-m (cond (unc nil) (tz cur) (t c0)) lm1 pe pr)))
                     ((or (not (stringp tgt)) (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero")) (xav-a64-s-esc-fn rest fn pem prm mc-m (if unc nil cur) lm pe pr))
-                    (t (let* ((ts-p (xav-tsan-sym-p tgt)) (cpe (if ts-p (xav-tsan-sum-cpe tgt) (get-or pem tgt 268435455)))
+                    (t (let* ((ts-p (xav-tsan-sym-p tgt)) (cpe (if ts-p (xav-tsan-sum-cpe tgt) (get-or pem tgt 281474976710655)))
                               (cpr (if ts-p 0 (get-or prm tgt 268435455))) (mc (get-or mc-m tgt 0))
                               (csm (xav-a64-s-or-mask t0 267911168 0 0 31))
                               (arg-cs (fxand (xav-a64-s-or-mask t0 255 0 0 31) 256))
@@ -1908,7 +1911,15 @@
                               (om-r (if (fx> mc 0) (xav-s-ostk-mask-window ostk (fxand (fxshr cpr 12) 255) mc) 0))
                               (stk-e (fxor (fxand om-e 1048063) (if (fx= (fxand fpr 255) 0) 0 (fxor stk (if (fx= (xav-p3-css-fl fcs) 0) 0 2048)))))
                               (stk-st (fxor (fxshl (fxand om-st 1044480) 8) (fxand om-st 3583)))
-                              (npe (fxor pe (fxor (xav-a64-s-or-mask t0 (fxand cpe 255) 0 0 31)
+                              (cve (fxand (fxshr cpe 28) 1048575))
+                              (vbe (if (or ts-p (fx= cve 0)) 0
+                                     (fxshl (fxand (fxor (xav-a64-s-or-mask t0 (fxand cve 255) 0 0 31)
+                                                     (fxor (if (fx= (fxand cve 256) 0) 0 csm)
+                                                       (fxor (if (fx= (fxand cve 1024) 0) 0 (xav-a64-s-or-mask fp 255 0 0 32))
+                                                         (fxor (if (fx= (fxand cve 2048) 0) 0 (xav-a64-s-or-mask fp 4294967040 0 0 32))
+                                                           (if (fx> mc 0) (fxand (xav-s-ostk-mask-window ostk (fxand (fxshr cve 12) 255) mc) 1048063) 0)))))
+                                              1048575) 28)))
+                              (npe (fxor (fxor pe vbe) (fxor (xav-a64-s-or-mask t0 (fxand cpe 255) 0 0 31)
                                      (fxor (if ts-p 0 (fxor (if (fx= (fxand cpe 256) 0) 0 csm) (fxor arg-cs farg-g))) (fxor farg-f (fxor stk-e stk-st))))))
                               (rt (fxor (xav-a64-s-or-mask t0 (fxand cpr 255) 0 0 31)
                                     (fxor (if (fx= (fxand cpr 256) 0) 0 csm) (fxand om-r 1048063)))))
@@ -1921,7 +1932,11 @@
                              (xav-a64-s-esc-fn rest fn pem prm mc-m (vec nt stk nf nfpr css1 ostk fcs) lm npe pr))
                            (xav-a64-s-esc-fn rest fn pem prm mc-m (if unc nil cur) lm (fxor npe rt) (fxor pr (fxor rt (fxor farg-g farg-f))))))))))
                ((case op ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl msr-sysreg hvc smc svc) t) (else nil))
-                (let* ((esc (if (or (eq op 'hvc) (eq op 'smc)) (fxor src-m (xav-a64-s-or-mask t0 255 0 0 31)) src-m))
+                (let* ((esc (cond ((or (eq op 'hvc) (eq op 'smc)) (fxor src-m (xav-a64-s-or-mask t0 255 0 0 31)))
+                                 ;; Record `msr VBAR_EL1` in bits `28..47` (ignored only by `xav-a64-ext-ro-err`, where every `mrs VBAR_EL1`
+                                 ;; re-taints static addresses; folded via `xav-a64-s-esc-all` for all stack/frame/CS/ISR checks).
+                                 ((and (eq op 'msr-sysreg) (equal (xav-i2 ins) 17920)) (fxshl (fxand src-m 1048575) 28))
+                                 (t src-m)))
                        (cleared (if (fx= wm 0) t0 (xav-a64-s-put-mask t0 wm 0 0 31)))
                        (nt (if (eq op 'svc) (put cleared 0 esc) cleared)))
                   (xav-a64-s-esc-fn rest fn pem prm mc-m (vec nt stk fp (fxor 2684354560 (fxand fpr (fxxor wm -1))) css1 ostk-sp fcs) lm (fxor pe esc) pr)))
@@ -1958,14 +1973,14 @@
                         (npe (if (and (not (fx= fm-w 0)) (not (fx= (fxand src-m 256) 0))) (fxor pe 256) pe))
                         (nfpr (fxor 2684354560 (if (fx= (fxand rm fpr) 0) (fxand fpr (fxxor wm -1)) (fxor fpr wm)))))
                     (xav-a64-s-esc-fn rest fn pem prm mc-m (vec nt stk nf nfpr css1 ostk-sp fcs) lm npe pr))))))))))
-;; Iterated CFG fixpoint over one AArch64 `a64-alien-s` leaf (fail-closed to 268435455 on fuel exhaustion without convergence).
+;; Iterated CFG fixpoint over one AArch64 `a64-alien-s` leaf (fail-closed to all 48 escape bits on fuel exhaustion without convergence).
 (def- xav-a64-s-esc-fn-fix ((insts list) (fn (pair (pair str i64) xai-str-int-map)) (pem xai-str-int-map) (prm xai-str-int-map) (mc-m xai-str-int-map) init (lm map) (pe i64) (pr i64) (fuel i64)) -> vec
   (let* ((r (xav-a64-s-esc-fn insts fn pem prm mc-m init lm pe pr)) (conv (and (equal (at r 0) lm) (fx= (at r 1) pe) (fx= (at r 2) pr))))
-    (cond (conv r) ((fx<= fuel 0) (vec lm 268435455 268435455)) (t (xav-a64-s-esc-fn-fix insts fn pem prm mc-m init (at r 0) (at r 1) (at r 2) (fx- fuel 1))))))
-;; Caller-adjacency worklist fixpoint for AArch64 `(pesc, pret)` summaries (fail-closed to 268435455 on fuel exhaustion).
+    (cond (conv r) ((fx<= fuel 0) (vec lm 281474976710655 268435455)) (t (xav-a64-s-esc-fn-fix insts fn pem prm mc-m init (at r 0) (at r 1) (at r 2) (fx- fuel 1))))))
+;; Caller-adjacency worklist fixpoint for AArch64 `(pesc, pret)` summaries (fail-closed to all 48 escape bits on fuel exhaustion).
 (def- xav-a64-s-esc-wl ((mir-fns list) (insts-m map) (callers map) (pem xai-str-int-map) (prm xai-str-int-map) (rmv-m xai-str-int-map) (mc-m xai-str-int-map) (wl list) (in-wl map) (fuel i64) (sys-kill i64)) -> xai-str-int-map
   (cond ((null wl) pem)
-        ((fx<= fuel 0) (xav-list-fold (lambda ((m xai-str-int-map) fe) -> xai-str-int-map (put m (str (nth 0 fe)) 268435455)) (map) mir-fns))
+        ((fx<= fuel 0) (xav-list-fold (lambda ((m xai-str-int-map) fe) -> xai-str-int-map (put m (str (nth 0 fe)) 281474976710655)) (map) mir-fns))
         (t (let* ((fn (car wl)) (rest (cdr wl)) (iw1 (del in-wl fn))
                   (init (vec (vec 1 2 4 8 16 32 64 128 0 0 0 0 0 0 0 0 0 0 0 256 256 256 256 256 256 256 256 256 0 0 0) 0 (vec 1024 1024 1024 1024 1024 1024 1024 1024 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048)
                           2684354560 (xav-p3-css-init) (map) (xav-p3-css-init)))

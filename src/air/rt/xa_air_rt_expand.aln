@@ -2043,7 +2043,7 @@
                                              x64-in32 x64-out8! x64-out16! x64-out32! x64-rdmsr x64-wrmsr! x64-cpuid
                                              x64-rdtsc x64-rdrand x64-rdseed x64-hlt a64-mrs a64-msr! a64-rndr a64-rndrrs
                                              a64-hvc0 a64-smc0 a64-wfi a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau
-                                             a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb)))
+                                             a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb a64-vector-addr)))
                nil)
               ((and (eq hd 'set!) (pairp (cdr f)) (eq (nth 1 f) v)) nil)
               ((and (or (eq hd 'let) (eq hd 'let*)) (pairp (cdr f)) (xa-air-rt-s-binds-sym-p (nth 1 f) v)) nil)
@@ -2595,8 +2595,8 @@
            (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm (list isr-p ret-ty kinds nm nil) ftbl)
              (xa-sb-put nm dep edges) (cons f defs) (cons nm names) ext-names ext-syms ptr-bytes)))
         (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (extern-leaf ...), or (def name (params...) -> i64|u64|f32|f64|(values T0 T1) ...) in module"))))))
-;; Expands a typed Alien-S leaf with explicit struct-layout, sibling-leaf, rodata, and `-Os` tables into a noguard routine form.
-(def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size allow-sys sctx)
+;; Expands a typed Alien-S leaf with explicit struct-layout, sibling-leaf, rodata, `-Os`, syscall, static context, and EL1 vector tables into a noguard routine form.
+(def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size allow-sys sctx vtab-set)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
                 (or (eq (car form) 'def) (eq (car form) 'def-))
                 (xa-air-proper-list-p (nth 2 form)) (eq (nth 3 form) '->) (xa-fs-p3-ret-ty-p (nth 4 form))))
@@ -2618,7 +2618,8 @@
                      (xa-air-rt-s-name (car (car (nth 2 form)))) nil))
            (env3a0 (xa-sb-put "xa-s-fn-kind" isr-p (if isr-p (xa-sb-put "xa-s-isr" t env2a) env2a)))
            (env3a (if (null hw-frm) env3a0 (xa-sb-put "xa-s-hw-frame" hw-frm env3a0)))
-           (env3 (if opt-size (xa-sb-put "xa-s-opt-size" opt-size env3a) env3a))
+           (env3b (if opt-size (xa-sb-put "xa-s-opt-size" opt-size env3a) env3a))
+           (env3 (if (mapp vtab-set) (xa-sb-put "xa-s-vtabs" vtab-set env3b) env3b))
            (_lbchk (xa-air-rt-s-scan-lbufs src env3 0))
            (hro (xa-fs-s3-hoist src sctx (if (and (null ctbl) (null lmap))
                                            (list env3 nil nil)
@@ -2646,15 +2647,15 @@
       ;; Module leaves use the raw scalar ABI. Standalone runtime leaves keep Alien's multiple-value protocol.
       (append (list 'routine name (nth 1 p) '-> (xa-fs-p3-v2-ret-tys ret-ty) rattrs) stmts))))
 ;; Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
-(def xa-air-rt-s-expand (form) (xa-air-rt-s-expand-in form nil nil nil nil nil nil nil nil))
+(def xa-air-rt-s-expand (form) (xa-air-rt-s-expand-in form nil nil nil nil nil nil nil nil nil))
 ;; Expands all def forms in a scanned module into routine ASTs in declaration order.
-(def- xa-air-rt-s-expand-defs (defs stbl ftbl syncs ctbl lmap opt-size allow-sys sctx acc)
+(def- xa-air-rt-s-expand-defs (defs stbl ftbl syncs ctbl lmap opt-size allow-sys sctx vtab-set acc)
   (if (null defs)
     (reverse acc)
-    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs ctbl lmap opt-size allow-sys sctx
-      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs ctbl lmap opt-size allow-sys sctx) acc))))
-;; Expands a typed Alien-S module using pre-collected `(ro-entries ctbl lmap ...)`, `-Os`, `allow-br`, native syscall policy, and static context `sctx`; returns `(cons routines cg-info)`.
-(def xa-air-rt-s-expand-mod-ro-st-p3 (forms opt-size ro allow-br allow-sys sctx)
+    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs ctbl lmap opt-size allow-sys sctx vtab-set
+      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs ctbl lmap opt-size allow-sys sctx vtab-set) acc))))
+;; Expands a typed Alien-S module with pre-collected `ro`, `-Os`, `allow-br`, syscall policy, `sctx`, and optional `vtab-set`; returns `(cons routines cg-info)`.
+(def xa-air-rt-s-expand-mod-ro-st-p3-v (forms opt-size ro allow-br allow-sys sctx vtab-set)
   (let* ((_st (if (and (null sctx) (xa-fs-s3-has-statics-p forms))
                 (error "Alien-S: static-buf/static-data/static-i64/static-u32 require the freestanding Typed Alien-S compiler") t))
          (ctbl (nth 1 ro))
@@ -2670,31 +2671,19 @@
          (cg (xa-fs-p3-check-call-graph names defs edges (nth 5 sc) allow-br))
          (syncs (nth 0 cg))
          (sctx1 (xa-fs-s3-with-psums sctx defs ftbl)))
-    (cons (xa-air-rt-s-expand-defs defs stbl ftbl syncs ctbl lmap opt-size allow-sys sctx1 nil) cg)))
-;; Expands a typed Alien-S module with `-Os`, `allow-br`, native syscall policy, and static context `sctx`; returns `(cons routines cg-info)`.
-(def xa-air-rt-s-expand-mod-st-p3 (forms opt-size allow-br allow-sys sctx)
-  (xa-air-rt-s-expand-mod-ro-st-p3 forms opt-size (xa-air-rt-s-collect-rodata forms) allow-br allow-sys sctx))
-;; Expands a typed Alien-S module using pre-collected `(ro-entries ctbl lmap ...)`, `-Os` toggle, syscall permission, and static context `sctx`.
-(def xa-air-rt-s-expand-mod-ro-st (forms opt-size ro allow-sys sctx)
-  (car (xa-air-rt-s-expand-mod-ro-st-p3 forms opt-size ro nil allow-sys sctx)))
-;; Expands a typed Alien-S module with driver-validated syscall permission and freestanding static context `sctx`.
-(def xa-air-rt-s-expand-mod-st (forms opt-size allow-sys sctx)
-  (car (xa-air-rt-s-expand-mod-st-p3 forms opt-size nil allow-sys sctx)))
-;; Expands a typed Alien-S module using pre-collected `(ro-entries ctbl lmap ...)`, `-Os` toggle, and syscall permission.
-(def xa-air-rt-s-expand-mod-ro-sys (forms opt-size ro allow-sys)
-  (xa-air-rt-s-expand-mod-ro-st forms opt-size ro allow-sys nil))
-;; Expands a typed Alien-S module using pre-collected `(ro-entries ctbl lmap ...)` and `-Os` toggle (`opt-size`).
+    (cons (xa-air-rt-s-expand-defs defs stbl ftbl syncs ctbl lmap opt-size allow-sys sctx1 vtab-set nil) cg)))
+;; Compatibility wrappers over `xa-air-rt-s-expand-mod-ro-st-p3-v` for P3, EL1, `--embed-blob`, proof extraction, and runtime leaves.
+(def xa-air-rt-s-expand-mod-ro-st-p3 (forms opt-size ro allow-br allow-sys sctx) (xa-air-rt-s-expand-mod-ro-st-p3-v forms opt-size ro allow-br allow-sys sctx nil))
+(def xa-air-rt-s-expand-mod-st-p3-v (forms opt-size allow-br allow-sys sctx vtab-set) (xa-air-rt-s-expand-mod-ro-st-p3-v forms opt-size (xa-air-rt-s-collect-rodata forms) allow-br allow-sys sctx vtab-set))
+(def xa-air-rt-s-expand-mod-st-p3 (forms opt-size allow-br allow-sys sctx) (xa-air-rt-s-expand-mod-st-p3-v forms opt-size allow-br allow-sys sctx nil))
+(def xa-air-rt-s-expand-mod-ro-st (forms opt-size ro allow-sys sctx) (car (xa-air-rt-s-expand-mod-ro-st-p3-v forms opt-size ro nil allow-sys sctx nil)))
+(def xa-air-rt-s-expand-mod-ro-sys (forms opt-size ro allow-sys) (xa-air-rt-s-expand-mod-ro-st forms opt-size ro allow-sys nil))
 (def xa-air-rt-s-expand-mod-ro (forms opt-size ro) (xa-air-rt-s-expand-mod-ro-sys forms opt-size ro nil))
-;; Expands a typed Alien-S module with `-Os`, `allow-br`, and native syscall policy; returns `(cons routines cg-info)`.
-(def xa-air-rt-s-expand-mod-p3-native (forms opt-size allow-br allow-sys)
-  (xa-air-rt-s-expand-mod-st-p3 forms opt-size allow-br allow-sys nil))
-;; Expand a native Typed Alien-S module with driver-validated syscall permission and size policy.
-(def xa-air-rt-s-expand-mod-native (forms opt-size allow-sys)
-  (car (xa-air-rt-s-expand-mod-p3-native forms opt-size nil allow-sys)))
-;; Expands a typed Alien-S module with explicit `-Os` toggle and `allow-br` bounded-recursion policy; returns `(cons routines cg-info)`.
-(def xa-air-rt-s-expand-mod-p3 (forms opt-size allow-br)
-  (xa-air-rt-s-expand-mod-p3-native forms opt-size allow-br nil))
-;; Expands a typed Alien-S module with explicit `-Os` size-optimization toggle (`opt-size`).
+(def xa-air-rt-s-expand-mod-st-v (forms opt-size allow-sys sctx vtab-set) (car (xa-air-rt-s-expand-mod-st-p3-v forms opt-size nil allow-sys sctx vtab-set)))
+(def xa-air-rt-s-expand-mod-st (forms opt-size allow-sys sctx) (xa-air-rt-s-expand-mod-st-v forms opt-size allow-sys sctx nil))
+(def xa-air-rt-s-expand-mod-p3-native (forms opt-size allow-br allow-sys) (xa-air-rt-s-expand-mod-st-p3 forms opt-size allow-br allow-sys nil))
+(def xa-air-rt-s-expand-mod-native (forms opt-size allow-sys) (xa-air-rt-s-expand-mod-st-v forms opt-size allow-sys nil nil))
+(def xa-air-rt-s-expand-mod-p3 (forms opt-size allow-br) (xa-air-rt-s-expand-mod-p3-native forms opt-size allow-br nil))
 (def xa-air-rt-s-expand-mod-opts (forms opt-size) (car (xa-air-rt-s-expand-mod-p3 forms opt-size nil)))
 ;; Expands a typed Alien-S module containing `struct-layout`, `const-table`, `const-bytes`, and `def` leaves.
 (def xa-air-rt-s-expand-mod (forms) (xa-air-rt-s-expand-mod-opts forms nil))
@@ -2855,6 +2844,7 @@
       (list 'if (xa-air-rt-s-lens-test lens) slow-h (xa-air-rt-s-hoist-while fast am depth)))))
 
 ;;; ---- Typed Alien-S privileged & ISA intrinsics (D4a; helpers in `src/comp/xa_fs_s3_priv.aln`) ----
+
 
 ;; Validates `(let-mv ((name i64) ...) ...)` binding slots, returning `(bindings body-env facts names)`.
 (def- xa-air-rt-s-mv-binds (bs env fs seen acc names)

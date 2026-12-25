@@ -1610,8 +1610,7 @@
        (xcb-clobber (if (fx= base 16) (xcb-set-yh st1 r (xct-top)) st1) mask base (fx+ r 1))))
     (t (xcb-clobber st mask base (fx+ r 1)))))
 
-;; Check that every `gs:` TLS word read by `rt_x64_wr_slow` is public:
-;; gs:[0/69632/65488/65496/320/40/56/272/73936/70112].
+;; Check that every `gs:` TLS word read by `rt_x64_wr_slow` is public: gs:[0/69632/65488/65496/320/40/56/272/73936/70112].
 (def- xcb-wr-slow-tc-check ((c xai-cfg-map) st (offs list) (where str) (sec bool))
   (if (null offs)
     (values c sec)
@@ -2867,7 +2866,7 @@
     (cond
       ((not (pairp form)) (values nil nil nil "dump root must be a list" "x64"))
       ((equal (xav-air-id (car form)) "air-module") (values t form nil nil "x64"))
-      ((and (pairp ri) (equal (car ri) "x64") (fx= (xav-list-len form) 6))
+      ((and (pairp ri) (equal (car ri) "x64") (fx= (xav-list-len form) 6) (pairp (nth 5 form)) (equal (xav-air-id (car (nth 5 form))) "rt-air-v1"))
        (values nil nil nil "rt-air-v1 requires linked-image verification with --image" "x64"))
       ((and (pairp ri) (xav-mir-dump-len-ok-p ri form))
        (let ((ee (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form))))

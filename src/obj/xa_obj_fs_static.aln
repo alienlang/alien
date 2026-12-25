@@ -150,12 +150,32 @@
         (cons (xa-fs-s3-elf-sym soff info (if (at s 6) 2 0) (at s 1) (at s 2) (at s 3)) sacc)
         (cons (cat nm (bytes-byte 0)) tacc)))))
 
-;; Resolve one r4 `(off rtype sym addend)` to an ELF `(off type symidx addend)` tuple: direct static references use the
-;; owning section symbol plus the planned offset, TLS references the static's own STT_TLS symbol (by MIR label).
+;; EL1 local vector-table alias symbols from `vldefs` (`(sym 'text off size 'func)`) placed in `.text` (section 1).
+(def- xa-fs-s3-vtab-syms (defs acc)
+  (if (null defs) (reverse acc)
+    (let ((d (car defs))) (xa-fs-s3-vtab-syms (cdr defs) (cons (vec (nth 0 d) 1 (nth 2 d) (nth 3 d) 'func nil nil nil) acc)))))
+
+;; Collect symbol names from symbol record list `syms` into set map `m`.
+(def- xa-fs-s3-sym-name-set (syms m)
+  (if (null syms) m (xa-fs-s3-sym-name-set (cdr syms) (put m (at (car syms) 0) t))))
+
+;; EL1 external undefined symbols (`el1-exts`, e.g. `(stack-top (sym EXT))`), deduplicated against `seen`.
+(def- xa-fs-s3-ext-syms (exts seen acc)
+  (if (null exts) (reverse acc)
+    (let ((nm (car exts)))
+      (if (has seen nm)
+        (xa-fs-s3-ext-syms (cdr exts) seen acc)
+        (xa-fs-s3-ext-syms (cdr exts) (put seen nm t) (cons (vec nm 0 0 0 'none t nil nil) acc))))))
+
+;; Resolve one r4 `(off rtype sym addend [tag])` to an ELF `(off type symidx addend)` tuple: `'text`-tagged EL1 vector
+;; relocations always target the `.text` section symbol (index 1), empty-sym `.rodata` references target `.rodata`,
+;; direct static references use the owning section symbol plus the planned offset, TLS references use STT_TLS by MIR label.
 (def- xa-fs-s3-elf-rel (r sym-ix lbl-ix lbl-m sec-sym0 ro-pos)
   (let* ((off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r))
+         (tag (if (pairp (cdr (cdr (cdr (cdr r))))) (nth 4 r) nil))
          (le (if (equal sym "") nil (get lbl-m sym))))
     (cond
+      ((eq tag 'text) (list off rt 1 add))
       ((and (equal sym "") (fx>= ro-pos 0)) (list off rt (fx+ sec-sym0 ro-pos) add))
       ((and (not (null le)) (or (fx= rt 2) (fx= rt 275) (fx= rt 277)))
        (list off rt (fx+ sec-sym0 (nth 0 le)) (+ add (nth 1 le))))
@@ -223,17 +243,20 @@
         (t (xa-fs-s3-und-syms (cdr ext-p) trap-sym (cons (vec (car ext-p) 0 0 0 'none t nil nil) acc)))))
 
 ;; Emit and self-verify a multi-section ELF64 ET_REL object for a static-bearing freestanding module.
-(def xa-fs-s3-build-elf (is-x64 code-bytes r4s oob-off trap-sym ext-p lay sec-name leaf-align hidden-p ro-bytes ro-ldefs secs)
-  (let* ((nsec (xa-list-len secs))
+(def xa-fs-s3-build-elf (is-x64 enc trap-sym ext-p lay sec-name sec-align hidden-p ro-bytes ro-ldefs secs vldefs el1-exts)
+  (let* ((code-bytes (nth 0 enc)) (trelocs (nth 1 enc)) (r4s (nth 2 enc)) (oob-off (nth 3 enc))
+         (nsec (xa-list-len secs))
          (ro-pos (xa-fs-s3-sec-pos secs ".rodata" 0))
          (sec-sym0 2)
          (sec-syms (xa-fs-s3-sec-sym-list 0 nsec nil))
          (loc0 (if (null oob-off) nil (list (vec "rt_prim_oob" 1 oob-off (if is-x64 2 4) 'func nil nil nil))))
          (locs (xa-append-fast loc0 (xa-append-fast (xa-fs-s3-leaf-syms lay t nil nil)
-                 (xa-append-fast (if (fx>= ro-pos 0) (xa-fs-s3-ro-syms ro-ldefs (fx+ 2 ro-pos) nil) nil)
-                   (xa-fs-s3-static-syms secs 0 2 t nil)))))
+                 (xa-append-fast (xa-fs-s3-vtab-syms vldefs nil)
+                   (xa-append-fast (if (fx>= ro-pos 0) (xa-fs-s3-ro-syms ro-ldefs (fx+ 2 ro-pos) nil) nil)
+                     (xa-fs-s3-static-syms secs 0 2 t nil))))))
          (globs (xa-append-fast (xa-fs-s3-leaf-syms lay nil hidden-p nil) (xa-fs-s3-static-syms secs 0 2 nil nil)))
-         (unds (xa-fs-s3-und-syms ext-p trap-sym nil))
+         (und0 (xa-fs-s3-und-syms ext-p trap-sym nil))
+         (unds (xa-append-fast und0 (xa-fs-s3-ext-syms el1-exts (xa-fs-s3-sym-name-set und0 (map)) nil)))
          (first-g (fx+ (fx+ 2 nsec) (xa-list-len locs)))
          (named (xa-append-fast locs (xa-append-fast globs unds)))
          (sym-ix (xa-fs-s3-sym-index named (fx+ 2 nsec) (map)))
@@ -247,7 +270,7 @@
          (strtab (bytes-concat (reverse (nth 1 sr))))
          (nsh (fx+ nsec 7))
          (items (xa-append-fast
-                  (cons (vec sec-name 1 6 leaf-align code-bytes 0 0 0) (xa-fs-s3-elf-sec-items secs ro-bytes nil))
+                  (cons (vec sec-name 1 6 sec-align code-bytes 0 0 0) (xa-fs-s3-elf-sec-items secs ro-bytes nil))
                   (list (vec (cat ".rela" sec-name) 4 64 8 (xa-fs-s3-elf-rela-bytes rels nil) (fx+ nsec 3) 1 24)
                         (vec ".symtab" 2 0 8 symtab (fx+ nsec 4) first-g 24)
                         (vec ".strtab" 3 0 1 strtab 0 0 0)
@@ -265,7 +288,7 @@
                                    (xa-fs-s3-le-bytes 64 2) (xa-fs-s3-le-bytes nsh 2) (xa-fs-s3-le-bytes shs-idx 2))))
          (obj (bytes-concat (list ehdr (bytes-concat (reverse (nth 0 l2))) (xa-fs-s3-z (fx- shoff (nth 2 l2)))
                                   (xa-fs-s3-elf-shdr 0 0 0 0 0 0 0 0 0) (bytes-concat (reverse (nth 1 l2)))))))
-    (xa-fs-s3-verify-elf obj code-bytes rels nsh)))
+    (xa-fs-s3-verify-elf obj code-bytes rels trelocs r4s lbl-m sec-name nsh sec-align)))
 
 ;; Section symbols for planned data sections (section indices `2..`).
 (def- xa-fs-s3-sec-sym-list (i n acc)
@@ -283,16 +306,87 @@
 ;; Accumulate bytes `s[off..i]` from the most significant end.
 (def- xa-fs-s3-rd-loop (s off i acc) (if (fx< i off) acc (xa-fs-s3-rd-loop s off (fx- i 1) (+ (* acc 256) (char-code-at s i)))))
 
-;; Read back the emitted ELF: header, W^X section flags, exact `.text` bytes, and `.rela` tuples (fail-closed).
-(def- xa-fs-s3-verify-elf (obj code rels nsh)
+;; Read a NUL-terminated C string starting at `off` in `bs`.
+(def- xa-fs-s3-cstr-loop (bs off i n)
+  (if (or (fx>= i n) (fx= (char-code-at bs i) 0)) (sub bs off i) (xa-fs-s3-cstr-loop bs off (fx+ i 1) n)))
+(def- xa-fs-s3-cstr (bs off) (xa-fs-s3-cstr-loop bs off off (len bs)))
+
+;; Verify 1-to-1 emitted `.rela` symbol/section target identity against both `trelocs` section kinds and `r4s` tags
+;; (fail closed on `'text` vs `.rodata` mismatch, redirected static/external symbols, or `SHN_UNDEF` vs section-symbol drift).
+(def- xa-fs-s3-verify-reloc-secs (obj off end trels r4s vctx)
+  (cond
+    ((and (fx>= off end) (null trels) (null r4s)) t)
+    ((or (fx>= off end) (null trels) (null r4s))
+     (error "freestanding: emitted static ELF .rela count diverged from r4s/trelocs"))
+    (t
+     (let* ((tr (car trels)) (sk (xa-obj-tr-skind tr)) (sn (xa-obj-tr-sname tr))
+            (r (car r4s)) (rt (nth 1 r)) (sym (nth 2 r))
+            (tag (if (pairp (cdr (cdr (cdr (cdr r))))) (nth 4 r) nil))
+            (sym-off (at vctx 0)) (sym-sz (at vctx 1)) (str-off (at vctx 2))
+            (shoff (at vctx 3)) (nsh (at vctx 4)) (shstr-off (at vctx 5))
+            (sec-name (at vctx 6)) (lbl-m (at vctx 7))
+            (rsym (xa-fs-s3-rd obj (fx+ off 12) 4))
+            (_sb (if (fx<= (fx* (fx+ rsym 1) 24) sym-sz) t (error "freestanding: emitted static ELF .rela symtab index out of range")))
+            (sp (fx+ sym-off (fx* rsym 24)))
+            (st-name (xa-fs-s3-rd obj sp 4))
+            (st-info (char-code-at obj (fx+ sp 4)))
+            (st-ty (fxand st-info 15))
+            (st-shndx (xa-fs-s3-rd obj (fx+ sp 6) 2))
+            (tnm (xa-fs-s3-cstr obj (fx+ str-off st-name)))
+            (tsec-nm (if (and (fx> st-shndx 0) (fx< st-shndx nsh))
+                       (xa-fs-s3-cstr obj (fx+ shstr-off (xa-fs-s3-rd obj (fx+ shoff (fx* st-shndx 64)) 4)))
+                       ""))
+            (le (if (equal sym "") nil (get lbl-m sym))))
+       (cond
+         ((or (eq sk 'text) (equal sk "text"))
+          (if (and (eq tag 'text) (fx= st-ty 3) (fx= st-shndx 1) (equal tsec-nm sec-name))
+            (xa-fs-s3-verify-reloc-secs obj (fx+ off 24) end (cdr trels) (cdr r4s) vctx)
+            (error (cat "freestanding: emitted static ELF .rela code section mismatch: expected " (cat sec-name (cat ", got " tsec-nm))))))
+         ((or (eq sk 'ext) (equal sk "ext"))
+          (if (and (null tag) (fx= st-shndx 0) (fx= st-ty 0) (equal sym sn) (equal tnm sym))
+            (xa-fs-s3-verify-reloc-secs obj (fx+ off 24) end (cdr trels) (cdr r4s) vctx)
+            (error (cat "freestanding: emitted static ELF .rela external symbol mismatch: expected " (cat sym (cat ", got " tnm))))))
+         ((or (eq sk 'data) (equal sk "data"))
+          (cond
+            ((not (null tag))
+             (error (cat "freestanding: emitted static ELF .rela unexpected tag on data reloc: " (str tag))))
+            ((equal sym "")
+             (if (and (fx= st-ty 3) (fx>= st-shndx 2) (equal tsec-nm ".rodata"))
+               (xa-fs-s3-verify-reloc-secs obj (fx+ off 24) end (cdr trels) (cdr r4s) vctx)
+               (error (cat "freestanding: emitted static ELF .rela .rodata section mismatch: got section " tsec-nm))))
+            ((null le)
+             (error (cat "freestanding: emitted static ELF .rela unknown static target " (str sym))))
+            ((or (fx= rt 23) (fx= rt 549) (fx= rt 551))
+             (if (and (fx= st-ty 6) (fx= st-shndx (fx+ 2 (nth 0 le))) (equal tnm (at (nth 2 le) 13)))
+               (xa-fs-s3-verify-reloc-secs obj (fx+ off 24) end (cdr trels) (cdr r4s) vctx)
+               (error (cat "freestanding: emitted static ELF .rela TLS symbol mismatch for " (str sym)))))
+            (t
+             (if (and (fx= st-ty 3) (fx= st-shndx (fx+ 2 (nth 0 le))))
+               (xa-fs-s3-verify-reloc-secs obj (fx+ off 24) end (cdr trels) (cdr r4s) vctx)
+               (error (cat "freestanding: emitted static ELF .rela static section mismatch for " (str sym)))))))
+         (t (error "freestanding: unsupported treloc section kind in static ELF .rela verification")))))))
+
+;; Read back the emitted ELF: header, W^X section flags, `.text` alignment/bytes, `.rela` tuples, and relocation target sections (fail-closed).
+(def- xa-fs-s3-verify-elf (obj code rels trels r4s lbl-m sec-name nsh sec-align)
   (let* ((shoff (xa-fs-s3-rd obj 40 8))
          (_h (if (and (equal (sub obj 0 4) (cat (bytes-byte 127) "ELF")) (= (xa-fs-s3-rd obj 60 2) nsh)) t
                (error "freestanding: emitted static ELF header mismatch")))
          (_wx (xa-fs-s3-verify-wx obj shoff 1 nsh))
+         (_ta (if (= (xa-fs-s3-rd obj (fx+ shoff 112) 8) sec-align) t (error "freestanding: emitted static ELF .text alignment mismatch")))
          (t-off (xa-fs-s3-rd obj (fx+ shoff 88) 8))
          (_tx (if (equal (sub obj t-off (fx+ t-off (len code))) code) t (error "freestanding: emitted static ELF .text diverged")))
          (rsh (fx+ shoff (fx* 64 (fx- nsh 5))))
          (r-off (xa-fs-s3-rd obj (fx+ rsh 24) 8)) (r-sz (xa-fs-s3-rd obj (fx+ rsh 32) 8))
+         (_rsz (if (and (fx>= r-off 0) (fx>= r-sz 0) (fx= (fxmod r-sz 24) 0) (fx<= (fx+ r-off r-sz) (len obj))) t
+                 (error "freestanding: emitted static ELF .rela section size invalid or truncated")))
+         (symsh (fx+ shoff (fx* 64 (fx- nsh 4))))
+         (sym-off (xa-fs-s3-rd obj (fx+ symsh 24) 8)) (sym-sz (xa-fs-s3-rd obj (fx+ symsh 32) 8))
+         (_ssz (if (and (fx>= sym-off 0) (fx>= sym-sz 0) (fx= (fxmod sym-sz 24) 0) (fx<= (fx+ sym-off sym-sz) (len obj))) t
+                 (error "freestanding: emitted static ELF .symtab section size invalid or truncated")))
+         (str-off (xa-fs-s3-rd obj (fx+ (fx+ shoff (fx* 64 (fx- nsh 3))) 24) 8))
+         (shstr-off (xa-fs-s3-rd obj (fx+ (fx+ shoff (fx* 64 (fx- nsh 2))) 24) 8))
+         (_rs (xa-fs-s3-verify-reloc-secs obj r-off (fx+ r-off r-sz) trels r4s
+                (vec sym-off sym-sz str-off shoff nsh shstr-off sec-name lbl-m)))
          (got (xa-fs-s3-read-relas obj r-off (fx+ r-off r-sz) nil)))
     (if (equal got rels) obj (error "freestanding: emitted static ELF relocations diverged from verified MIR"))))
 

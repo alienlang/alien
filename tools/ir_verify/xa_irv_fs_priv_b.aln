@@ -556,10 +556,10 @@
     (else nil)))
 
 (def- xav-a64-el1-sysreg-readable-p ((enc i64)) -> bool
-  (case enc ((16512 16640 16641 16642 16896 16897 16904 17040 17152 17680 18052 24194) t) (else nil)))
+  (case enc ((16512 16514 16640 16641 16642 16896 16897 16904 16914 17040 17152 17680 17920 18052 24194) t) (else nil)))
 
 (def- xav-a64-el1-sysreg-writable-p ((enc i64)) -> bool
-  (case enc ((16512 16640 16641 16642 16896 16897 16904 17680 18052 24194) t) (else nil)))
+  (case enc ((16512 16514 16640 16641 16642 16896 16897 16904 17680 17920 18052 24194) t) (else nil)))
 
 (def- xav-a64-sysreg-readable-p ((enc i64)) -> bool
   (or (fx= enc 16640) (xav-a64-fs-sysreg-readable-base-p enc)))
@@ -586,7 +586,9 @@
                     (or (xav-a64-fs-sysreg-readable-base-p (xav-i2 ins))
                         (and el1-ok (xav-a64-el1-sysreg-readable-p (xav-i2 ins))))
                     (xav-a64-sysreg-readable-p (xav-i2 ins))))
-             (cat fn-name "@" (str idx) ": disallowed mrs-sysreg encoding: " (str (xav-i2 ins))))
+             (if (and fs-p (not el1-ok) (xav-a64-el1-sysreg-readable-p (xav-i2 ins)))
+               (cat fn-name "@" (str idx) ": disallowed mrs-sysreg encoding (EL1 sysreg is only supported on --target aarch64-none): " (str (xav-i2 ins)))
+               (cat fn-name "@" (str idx) ": disallowed mrs-sysreg encoding: " (str (xav-i2 ins)))))
             (t "")))
          (msr-sysreg
           (cond
@@ -599,7 +601,9 @@
                     (or (xav-a64-fs-sysreg-writable-base-p (xav-i2 ins))
                         (and el1-ok (xav-a64-el1-sysreg-writable-p (xav-i2 ins))))
                     (xav-a64-sysreg-writable-p (xav-i2 ins))))
-             (cat fn-name "@" (str idx) ": disallowed msr-sysreg encoding: " (str (xav-i2 ins))))
+             (if (and fs-p (not el1-ok) (xav-a64-el1-sysreg-writable-p (xav-i2 ins)))
+               (cat fn-name "@" (str idx) ": disallowed msr-sysreg encoding (EL1 sysreg is only supported on --target aarch64-none): " (str (xav-i2 ins)))
+               (cat fn-name "@" (str idx) ": disallowed msr-sysreg encoding: " (str (xav-i2 ins)))))
             (t "")))
          ((hvc smc)
           (cond
@@ -789,19 +793,33 @@
                   (fx>= (xav-list-len ins) 4) (equal (nth 3 ins) "rt_prim_oob"))))) t)
     (t (xav-s3-insts-has-oob-p (cdr xs) is-x64))))
 
-(def- xav-s3-collect-leaves ((fns list) (is-x64 bool) (has-oob bool) (acc list)) -> (values bool list)
-  (if (null fns) (values has-oob (reverse acc))
+(def- xav-s3-collect-leaves ((fns list) (is-x64 bool) (has-oob bool) (lm map)) -> (values str bool map)
+  (if (null fns) (values "" has-oob lm)
     (let* ((fe (car fns)) (raw-nm (xav-s3-raw-fn-stem (str (nth 0 fe))))
-           (insts (if is-x64 (xav-s3-strip-xfn-insts (nth 4 fe) nil) (nth 4 fe))))
-      (xav-s3-collect-leaves (cdr fns) is-x64 (or has-oob (xav-s3-insts-has-oob-p insts is-x64))
-        (cons (cons raw-nm insts) acc)))))
+           (insts (if is-x64 (xav-s3-strip-xfn-insts (nth 4 fe) nil) (nth 4 fe)))
+           (key (if (and (not is-x64) (eq (nth 3 fe) 'el1-vectors)) (list raw-nm 'el1-vectors) raw-nm)))
+      (if (has lm raw-nm)
+        (values (cat "duplicate MIR function in freestanding dump: " raw-nm) has-oob lm)
+        (xav-s3-collect-leaves (cdr fns) is-x64 (or has-oob (xav-s3-insts-has-oob-p insts is-x64))
+          (put lm raw-nm (cons key insts)))))))
+
+(def- xav-s3-order-leaves ((man-syms list) (lm map) (seen map) (acc list)) -> (values str list)
+  (if (null man-syms)
+    (if (fx= (map-len seen) (map-len lm))
+      (values "" (reverse acc))
+      (values "MIR function missing from manifest symbol table" nil))
+    (let ((ms (car man-syms)))
+      (if (not (and (pairp ms) (fx= (xav-list-len ms) 4) (stringp (nth 0 ms))))
+        (values "malformed manifest symbol entry" nil)
+        (let ((mr (nth 0 ms)))
+          (cond
+            ((has seen mr) (values (cat "duplicate manifest symbol entry: " mr) nil))
+            ((not (has lm mr)) (values (cat "MIR manifest lists unknown function symbol " mr) nil))
+            (t (xav-s3-order-leaves (cdr man-syms) lm (put seen mr t) (cons (get lm mr) acc)))))))))
 
 (def- xav-s3-manifest-of (form0) -> list
-  (let ((n (if (pairp form0) (xav-list-len form0) 0)))
-    (cond
-      ((and (fx= n 6) (xav-fs-elf-manifest-elem-p (nth 5 form0))) (nth 5 form0))
-      ((and (fx= n 7) (xav-fs-elf-manifest-elem-p (nth 6 form0))) (nth 6 form0))
-      (t nil))))
+  (let ((el (xav-mir-dump-find-clause form0 "fs-elf-manifest-v1")))
+    (if (xav-fs-elf-manifest-elem-p el) el nil)))
 
 (def- xav-s3-norm-tgt ((t0 str)) -> str
   (cond
@@ -907,37 +925,42 @@
          (merr (if (equal merr0 "") (xav-s3-chk-man-ro elf segs ro-info obj-m) merr0)))
     (if (not (equal merr "")) merr
       (let ((fns (xav-mir-dump-strip-ev-fns (nth 4 form0))))
-        (bind (has-oob leaves) (xav-s3-collect-leaves fns is-x64 nil nil)
-          (if (not (eq has-oob (not (null oob-m))))
-            "MIR inline trap stub presence disagrees with manifest oob-off"
-            (let ((sp-b (xav-path-join td "fs-spec-b.aln")) (sp-l (xav-path-join td "fs-spec-l.aln"))
-                  (ip (xav-path-join td "fs-leaves.aln")) (dp (xav-path-join td "fs-deltas.aln"))
-                  (ob (xav-path-join td "fs-text.bin")) (ol (xav-path-join td "fs-lay.aln")))
-              (write-file sp-b (cat "\"" req-arch "\" " (str l-align) " " (if has-oob "t" "nil") " \"bytes\"\n"))
-              (write-file sp-l (cat "\"" req-arch "\" " (str l-align) " " (if has-oob "t" "nil") " \"layout\"\n"))
-              (write-file ip (xav-s3-fmt-leaves leaves nil))
-              (write-file dp (xav-s3-fmt-deltas dm nil))
-              (bind (lok lmsg)
-                (xav-run-cmd (list comp "--call" "xa-fs-s3-reencode-elf-text" "--aln-file-arg" sp-l
-                                   "--aln-file-arg" ip "--aln-file-arg" dp "--out-elf" ol) "reconstruct freestanding layout")
-                (if (not lok) lmsg
-                  (let ((pr (try-parse-lisp (read-file ol))))
-                    (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1))))
-                      "failed to parse reconstructed freestanding layout"
-                      (bind (lerr e-off)
-                        (xav-s3-chk-fn-layout (car (at pr 1)) man-syms fn-m e-raw e-emit oob-m nil)
-                        (cond
-                          ((not (equal lerr "")) lerr)
-                          ((or (null e-off) (not (= entry (+ t-va e-off))))
-                           "freestanding ELF e_entry disagrees with reconstructed entry function VA")
-                          (t
-                           (bind (rok rmsg)
-                             (xav-run-cmd (list comp "--call" "xa-fs-s3-reencode-elf-text" "--aln-file-arg" sp-b
-                                                "--aln-file-arg" ip "--aln-file-arg" dp "--out-elf" ob) "re-encode freestanding MIR")
+        (bind (cerr has-oob lm) (xav-s3-collect-leaves fns is-x64 nil (map))
+          (if (not (equal cerr "")) cerr
+            (bind (oerr leaves) (xav-s3-order-leaves man-syms lm (map) nil)
+              (cond
+                ((not (equal oerr "")) oerr)
+                ((not (eq has-oob (not (null oob-m))))
+                 "MIR inline trap stub presence disagrees with manifest oob-off")
+                (t
+                 (let ((sp-b (xav-path-join td "fs-spec-b.aln")) (sp-l (xav-path-join td "fs-spec-l.aln"))
+                       (ip (xav-path-join td "fs-leaves.aln")) (dp (xav-path-join td "fs-deltas.aln"))
+                       (ob (xav-path-join td "fs-text.bin")) (ol (xav-path-join td "fs-lay.aln")))
+                   (write-file sp-b (cat "\"" req-arch "\" " (str l-align) " " (if has-oob "t" "nil") " \"bytes\"\n"))
+                   (write-file sp-l (cat "\"" req-arch "\" " (str l-align) " " (if has-oob "t" "nil") " \"layout\"\n"))
+                   (write-file ip (xav-s3-fmt-leaves leaves nil))
+                   (write-file dp (xav-s3-fmt-deltas dm nil))
+                   (bind (lok lmsg)
+                     (xav-run-cmd (list comp "--call" "xa-fs-s3-reencode-elf-text" "--aln-file-arg" sp-l
+                                        "--aln-file-arg" ip "--aln-file-arg" dp "--out-elf" ol) "reconstruct freestanding layout")
+                     (if (not lok) lmsg
+                       (let ((pr (try-parse-lisp (read-file ol))))
+                         (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1))))
+                           "failed to parse reconstructed freestanding layout"
+                           (bind (lerr e-off)
+                             (xav-s3-chk-fn-layout (car (at pr 1)) man-syms fn-m e-raw e-emit oob-m nil)
                              (cond
-                               ((not rok) rmsg)
-                               ((equal (sub elf t-off (fx+ t-off t-fsz)) (read-file ob)) "")
-                               (t "freestanding ELF RX .text bytes differ from re-encoded verified MIR")))))))))))))))))
+                               ((not (equal lerr "")) lerr)
+                               ((or (null e-off) (not (= entry (+ t-va e-off))))
+                                "freestanding ELF e_entry disagrees with reconstructed entry function VA")
+                               (t
+                                (bind (rok rmsg)
+                                  (xav-run-cmd (list comp "--call" "xa-fs-s3-reencode-elf-text" "--aln-file-arg" sp-b
+                                                     "--aln-file-arg" ip "--aln-file-arg" dp "--out-elf" ob) "re-encode freestanding MIR")
+                                  (cond
+                                    ((not rok) rmsg)
+                                    ((equal (sub elf t-off (fx+ t-off t-fsz)) (read-file ob)) "")
+                                    (t "freestanding ELF RX .text bytes differ from re-encoded verified MIR"))))))))))))))))))))
 
 (def- xav-s3-to-u8 ((s str) (i i64) (n i64) (v !u8-vec)) -> !u8-vec
   (if (fx>= i n) v (xav-s3-to-u8 s (fx+ i 1) n (u8-vec-set v i (at s i)))))

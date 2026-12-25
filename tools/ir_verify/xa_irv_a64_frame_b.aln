@@ -240,37 +240,42 @@
 ;; Reject a direct call or tail transfer to user callee `tgt` when a static-label-tainted argument (GPR `x0..x7` or
 ;; `x19..x27` in either `sa-m` half, FP `d0..d31`, or TC word read by `tgt`) enters a sink lane of `tgt`.
 (def- xav-a64-sa-param-store-err ((tgt str) (st vec) (ctx vec) (fn-name str) (idx i64)) -> str
-  (let* ((ee (xav-a64-ext-ro-err tgt st ctx fn-name idx))
-         (sa-raw (at st 25))
-         (sa-all (fxor (fxand sa-raw 1073741823) (fxshr sa-raw 30)))
-         (sa8 (fxand sa-all 255)) (sa-cs (fxand (fxshr sa-all 19) 511))
-         (fsa (at st 28)) (tcf (at st 24)))
-    (cond
-      ((not (equal ee "")) ee)
-      ((and (fx= sa8 0) (fx= sa-cs 0) (fx= fsa 0) (fx= (map-len tcf) 0)) "")
-      (t
-       (let* ((sv (get-or (at (at ctx 9) 0) tgt nil))
-              (stin (if (null sv) 0 (fxand (at sv 5) 1023)))
-              (oc-w (if (and (vecp sv) (fx>= (vec-len sv) 9)) (fxand (fxshr (at sv 8) 20) 1023) 0))
-              (cs-h (xav-a64-sa-cs-bad-store sv st)))
-         (if (and (fx= stin 0) (fx= oc-w 0) (fx= cs-h 0))
-           ""
-           (let* ((tr (if (fx>= (vec-len sv) 8) (at sv 7) 8589934591))
-                  (tsink (xav-a64-sa-tsink-mask tr))
-                  (tcin (if (and (not (fx= (fxand stin 512) 0)) (xav-a64-tcf-hits-rd-p tcf tsink)) 512 0))
-                  (tcrd-oc (fxor (fxand tr 8589934591) (fxshl (fxand (fxshr tr 51) 255) 51)))
-                  (tcin-oc (if (and (not (fx= (fxand oc-w 512) 0)) (xav-a64-tcf-hits-rd-p tcf tcrd-oc)) 512 0))
-                  (fsa-st (if (and (vecp sv) (fx= (fxand (at sv 5) 70368744177664) 0)) (fxand fsa 1) fsa))
-                  (hit (fxor cs-h (xav-a64-sa-oc-hit sv st sa8 fsa tcin-oc (fxand (fxor sa8 (fxor (if (fx= fsa-st 0) 0 256) tcin)) stin)))))
-             (if (fx= hit 0) "" (xav-a64-sa-sink-msg hit tgt fn-name idx)))))))))
+  (let ((sse (if (and (fx> (vec-len ctx) 19) (vecp (at ctx 19))) (xav-a64-sa-sys-call-err tgt st ctx fn-name idx) "")))
+    (if (not (equal sse ""))
+      sse
+        (let* ((ee (xav-a64-ext-ro-err tgt st ctx fn-name idx))
+               (sa-raw (at st 25))
+               (sa-all (fxor (fxand sa-raw 1073741823) (fxshr sa-raw 30)))
+               (sa8 (fxand sa-all 255)) (sa-cs (fxand (fxshr sa-all 19) 511))
+               (fsa (at st 28)) (tcf (at st 24)))
+          (cond
+            ((not (equal ee "")) ee)
+            ((and (fx= sa8 0) (fx= sa-cs 0) (fx= fsa 0) (fx= (map-len tcf) 0)) "")
+            (t
+             (let* ((sv (get-or (at (at ctx 9) 0) tgt nil))
+                    (stin (if (null sv) 0 (fxand (at sv 5) 1023)))
+                    (oc-w (if (and (vecp sv) (fx>= (vec-len sv) 9)) (fxand (fxshr (at sv 8) 20) 1023) 0))
+                    (cs-h (xav-a64-sa-cs-bad-store sv st)))
+               (if (and (fx= stin 0) (fx= oc-w 0) (fx= cs-h 0))
+                 ""
+                 (let* ((tr (if (fx>= (vec-len sv) 8) (at sv 7) 8589934591))
+                        (tsink (xav-a64-sa-tsink-mask tr))
+                        (tcin (if (and (not (fx= (fxand stin 512) 0)) (xav-a64-tcf-hits-rd-p tcf tsink)) 512 0))
+                        (tcrd-oc (fxor (fxand tr 8589934591) (fxshl (fxand (fxshr tr 51) 255) 51)))
+                        (tcin-oc (if (and (not (fx= (fxand oc-w 512) 0)) (xav-a64-tcf-hits-rd-p tcf tcrd-oc)) 512 0))
+                        (fsa-st (if (and (vecp sv) (fx= (fxand (at sv 5) 70368744177664) 0)) (fxand fsa 1) fsa))
+                        (hit (fxor cs-h (xav-a64-sa-oc-hit sv st sa8 fsa tcin-oc (fxand (fxor sa8 (fxor (if (fx= fsa-st 0) 0 256) tcin)) stin)))))
+                   (if (fx= hit 0) "" (xav-a64-sa-sink-msg hit tgt fn-name idx)))))))))))
 
 ;; Reject an indirect closure call (`blr`, closure tail `br`, or closure `rt_tail_guard`) when any active static-tainted
 ;; argument (`arg-mask` of `x0..x7`, `x19..x27`, FP `d0..d31`, or TC) hits the closure store-through-parameter mask.
 (def xav-a64-sa-ind-store-err ((st vec) (ctx vec) (arg-mask i64) (fn-name str) (idx i64) (who str)) -> str
-  (let* ((sa-info (at ctx 9)) (cstin0 (at sa-info 4))
+  (let* ((sse (if (and (fx> (vec-len ctx) 19) (vecp (at ctx 19))) (xav-a64-sa-sys-ind-err st ctx fn-name idx who) ""))
+         (sa-info (at ctx 9)) (cstin0 (at sa-info 4))
          (clo-cs (if (fx>= (vec-len sa-info) 11) (at sa-info 10) 0))
          (cs-h (xav-a64-sa-cs-bad-store-word clo-cs st)))
     (cond
+      ((not (equal sse "")) sse)
       ((not (fx= cs-h 0)) (xav-a64-sa-sink-msg cs-h who fn-name idx))
       ((fx= cstin0 0) "")
       (t
@@ -386,6 +391,7 @@
     (bind (gv tr1)
       (cond
         ((fx= w30 0) (values 0 0))
+        ((xav-a64-vbar-mrs-p op ins) (values 1024 0))
         ((xav-a64-fp-to-gpr-op-p op) (values (xav-a64-fp-read-mask (xav-a64-fp-src-mask ins) fp0 fp1 fph 0) 0))
         ((fx> w 0)
          (let ((di (xav-a64-dyn-index ins))

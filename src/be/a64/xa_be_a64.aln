@@ -635,6 +635,7 @@
     (br (xa-be-a64-dproc2-word 3592355840 0 a1 0))
     (blr (xa-be-a64-dproc2-word 3594452992 0 a1 0))
     (ret 3596551104)
+    (eret 3600745440)
     ;; System & I-cache / breakpoint
     ((svc hvc smc brk dc-cvau dc-cvac dc-civac dc-ivac ic-ivau tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 tlbi-vae1is msr-daifset msr-daifclr wfe mrs-ctr-el0 msr-tpidr mrs-tpidr mrs-cntvct mrs-sysreg msr-sysreg)
      (xa-be-a64-sys-word op a1 a2))

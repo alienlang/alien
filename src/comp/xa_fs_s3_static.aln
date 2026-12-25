@@ -1059,7 +1059,7 @@
       (xa-fs-s3-wasm-ents (cdr rs) (cons (list (at r 2) (at r 5) raw (cat pfx (at r 13)) (if (eq (at r 9) 'local) 2 4) (at r 13)) acc)))))
 
 ;; Build the static-bearing relocatable object (ELF64 or Mach-O64), or nil when the module has no statics.
-(def xa-fs-s3-static-obj (cfg enc has-oob lay ro-pack)
+(def xa-fs-s3-static-obj (cfg enc has-oob lay ro-pack sec-al vldefs el1-exts)
   (if (fx<= (xa-list-len ro-pack) 4)
     nil
     (let* ((td (vec-ref cfg 0))
@@ -1075,10 +1075,10 @@
                (t tsan-exts)))
            (secs (vec-ref (nth 4 ro-pack) 1)))
       (if (xa-tgt-apple-p td)
-        (xa-fs-s3-build-macho td (nth 0 enc) (nth 2 enc) (nth 3 enc) trap-sym ext-spec lay (vec-ref cfg 12) (vec-ref cfg 24)
+        (xa-fs-s3-build-macho td (nth 0 enc) (nth 2 enc) (nth 3 enc) trap-sym ext-spec lay sec-al (vec-ref cfg 24)
           (nth 0 ro-pack) (nth 1 ro-pack) secs (vec-ref cfg 22) (vec-ref cfg 23))
-        (xa-fs-s3-build-elf is-x64 (nth 0 enc) (nth 2 enc) (nth 3 enc) trap-sym ext-spec lay (vec-ref cfg 10) (vec-ref cfg 12)
-          (vec-ref cfg 24) (nth 0 ro-pack) (nth 1 ro-pack) secs)))))
+        (xa-fs-s3-build-elf is-x64 enc trap-sym ext-spec lay (vec-ref cfg 10) sec-al
+          (vec-ref cfg 24) (nth 0 ro-pack) (nth 1 ro-pack) secs vldefs el1-exts)))))
 
 ;;; ============================================================================
 ;;; 5. Post-RA caller-saved static scrubber (zero-impact on stateless modules)

@@ -435,10 +435,11 @@ Bits and CPU: `l.popcnt`, `l.clz`, `l.ctz`, `l.bswap`, `l.rotr32`, `l.cycles`, `
 - **x86-64 `l.isa` kinds:** port I/O (`x64-in8`, `x64-in16`, `x64-in32`, `x64-out8`, `x64-out16`, `x64-out32`), MSRs (`x64-rdmsr`, `x64-wrmsr`), `x64-cpuid`, `x64-rdtsc`, hardware entropy (`x64-rdrand`, `x64-rdseed`), and `x64-hlt`.
 - **AArch64 `l.isa` kinds:** allowlisted system registers (`a64-mrs` / `a64-msr` checked against
   [`xa-air-a64-sysreg-info`](../src/air/xa_air.aln) read/write permissions covering timers
-  `CNTVCT_EL0`/`CNTFRQ_EL0`/`CNTV_*_EL0`, `MPIDR_EL1`, `ID_AA64ISAR0_EL1`, `RNDR`/`RNDRRS`, and GICv3
-  `ICC_*_EL1` registers), entropy (`a64-rndr`, `a64-rndrrs`), SMCCC calls (`a64-hvc0`, `a64-smc0`),
-  `a64-wfi`, VA cache maintenance (`a64-dc-cvac`, `a64-dc-civac`, `a64-dc-ivac`, `a64-ic-ivau`), and
-  explicit barriers (`a64-dsb-sy`, `a64-dsb-ish`, `a64-dsb-ishst`, `a64-isb`).
+  `CNTVCT_EL0`/`CNTFRQ_EL0`/`CNTV_*_EL0`, `MPIDR_EL1`, `ID_AA64ISAR0_EL1`, `aarch64-none`-only EL1 registers
+  `CurrentEL`/`CPACR_EL1`/`VBAR_EL1`, `RNDR`/`RNDRRS`, and GICv3 `ICC_*_EL1` registers), entropy
+  (`a64-rndr`, `a64-rndrrs`), SMCCC calls (`a64-hvc0`, `a64-smc0`), `a64-wfi`, VA cache maintenance
+  (`a64-dc-cvac`, `a64-dc-civac`, `a64-dc-ivac`, `a64-ic-ivau`), and explicit barriers (`a64-dsb-sy`,
+  `a64-dsb-ish`, `a64-dsb-ishst`, `a64-isb`).
 
 SIMD over `(vec T N)`: `v.load`, `v.store`, `v.add`, `v.sub`, `v.mul`, `v.div` and `v.sqrt`
 (`(vec f64 2|4|8)` and `(vec f32 4|8|16)`, each lane exactly `l.fdiv` / `l.fsqrt`: x86-64

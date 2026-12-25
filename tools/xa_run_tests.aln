@@ -1863,6 +1863,7 @@
       (xrt-cmd-job "freestanding-cptr-f32fuse" "" (xrt-aln-script repo "tests/multi_target/freestanding/freestanding_cptr_f32fuse_test.aln" nil) env wd 180)
       (xrt-cmd-job "freestanding-batch1" "" (xrt-aln-script repo "tests/multi_target/freestanding/freestanding_batch1_test.aln" nil) env wd 180)
       (xrt-cmd-job "freestanding-batch2" "" (xrt-aln-script repo "tests/multi_target/freestanding/freestanding_batch2_test.aln" nil) env wd 180)
+      (xrt-cmd-job "a64-flat-el1-freestanding" "" (xrt-aln-script repo "tests/multi_target/freestanding/a64_flat_el1_freestanding_test.aln" nil) env wd 180)
       (xrt-cmd-job "ffi-crc32c-update-parity" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_crc32c_update_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "posix-fd-dir" "" (xrt-aln-script repo "tests/multi_target/runtime/posix_fd_dir_test.aln" nil) env wd 180)
       (xrt-cmd-job "large-o2-twin-budget" "" (xrt-aln-script repo "tests/multi_target/optimizer/large_o2_twin_budget_test.aln" nil) env wd 300)

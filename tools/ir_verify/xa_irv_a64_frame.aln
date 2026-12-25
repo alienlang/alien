@@ -161,7 +161,7 @@
     ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off) t)
     (else nil)))
 
-;; AArch64 EL1 privileged op/sysreg tables and `xav-a64-chk-d4a-op` live in `xa_irv_fs_priv.aln`.
+;; AArch64 EL1 privileged op/sysreg tables and `xav-a64-chk-d4a-op` live in `xa_irv_fs_priv_b.aln`.
 
 ;; Scan one AArch64 MIR instruction list `insts` for D4a privileged/system opcodes in an unprivileged AIR-bound dump.
 (def- xav-a64-unpriv-d4a-insts (insts (fn-name str) (idx i64)) -> (? str)
@@ -877,6 +877,14 @@
                      (eq op 'dc-cvac) (eq op 'dc-civac) (eq op 'ic-ivau))
                  (or (xav-a64-tc-reg-p (xav-i1 ins) st) (xav-a64-unk-ptr-reg-p (xav-i1 ins) st)))
             (cat fn-name "@" (str idx) ": forbidden " (str op) " from TC/unknown pointer x" (str (xav-i1 ins))))
+           ((and (eq op 'msr-sysreg)
+                 (let ((sr (xav-i1 ins))) (or (fx= sr 29) (fx= sr 30) (has (at st 15) sr))))
+            (cat fn-name "@" (str idx) ": forbidden msr-sysreg from frame/stack pointer x" (str (xav-i1 ins))))
+           ((and (eq op 'msr-sysreg) (not (equal (xav-i2 ins) 17920))
+                 (let ((sr (xav-i1 ins)) (sa (at st 25)))
+                   (and (fx>= sr 0) (fx< sr 30)
+                        (not (fx= (fxand (fxor (fxand sa 1073741823) (fxshr sa 30)) (xav-bit sr)) 0)))))
+            (cat fn-name "@" (str idx) ": forbidden msr-sysreg of static address to non-VBAR sysreg " (str (xav-i2 ins)) " from x" (str (xav-i1 ins))))
            (t ""))))
       (else ""))))
 

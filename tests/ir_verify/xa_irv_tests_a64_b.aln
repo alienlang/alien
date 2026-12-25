@@ -1383,38 +1383,51 @@
             ((not ok2) (cat "fs-irv a64 " (str (car ins)) " failed --strict-unpriv --allow-priv-isa: " m2))
             (t (xav-fs-check-a64-priv-ops (cdr ins-list) rt-b rt-bp))))))))
 
-;; Test AArch64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` (all 27 sysregs, `hvc/smc #0`, barriers, and negatives).
-(def- xav-fs-test-a64-priv-isa ((rt-b list) (rt-bp list)) -> (? str)
+;; Test AArch64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` (baseline + EL1 sysregs, `hvc/smc #0`, barriers, and negatives).
+(def- xav-fs-test-a64-priv-isa ((rt-b list) (rt-bp list) (rt-bp-a64 list)) -> (? str)
   (let* ((ro-rw '(16389 16432 16944 17984 17986 17987 18011 18016 18018 18019 18020 18021 18022 18023
                   22816 22817 24320 24322 24344 24345 24346))
          (wo-rw '(16944 17985 17987 18009 18013 18014 18015 18017 18019 18020 18021 18022 18023
                   24344 24345 24346))
+         (el1-r '(16514 16914 17920))
+         (el1-w '(16514 17920))
          (e1 (xav-fs-check-a64-sysregs 'mrs-sysreg ro-rw rt-b rt-bp))
          (e2 (if (null e1) (xav-fs-check-a64-sysregs 'msr-sysreg wo-rw rt-b rt-bp) e1))
-         (e3 (if (null e2)
+         (e2a (if (null e2) (xav-fs-check-a64-sysregs 'mrs-sysreg el1-r rt-b rt-bp-a64) e2))
+         (e2b (if (null e2a) (xav-fs-check-a64-sysregs 'msr-sysreg el1-w rt-b rt-bp-a64) e2a))
+         (e3 (if (null e2b)
                (xav-fs-check-a64-priv-ops '((hvc 0) (smc 0) (wfi) (dc-cvac 0) (dc-civac 0) (dc-ivac 0) (ic-ivau 0)) rt-b rt-bp)
-               e2)))
+               e2b)))
     (if (not (null e3))
       e3
-      (xav-fs-run-rows
-        (list
-          (list "a64-pos-fences"
-                (xav-fs-a64-v2-dump '((dmb-oshld) (dmb-osh) (dsb-sy) (dsb-ish) (dsb-ishst) (isb) (movz 0 7 0) (ret))) t nil)
-          (list "a64-pos-llsc-stp-pre-x13x14"
-                (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-                                      (stp-pre 13 14 31 -2) (movz 13 1 0) (movz 14 2 0) (ldp-post 13 14 31 2)
-                                      (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-                t nil)
-          (list "a64-neg-llsc-stp-pre-x13-ret"
-                (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-                                      (stp-pre 13 14 31 -2) (movz 13 1 0) (movz 14 2 0) (ldp-post 13 14 31 2)
-                                      (mov-rr 0 13) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-                nil "call-clobbered dead register")
-          (list "a64-neg-mrs-16640" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16640) (ret))) nil "disallowed mrs-sysreg encoding: 16640")
-          (list "a64-neg-msr-16640" (xav-fs-a64-v2-dump '((msr-sysreg 0 16640) (ret))) nil "disallowed msr-sysreg encoding: 16640")
-          (list "a64-neg-mrs-unlisted" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16512) (ret))) nil "disallowed mrs-sysreg encoding: 16512")
-          (list "a64-neg-mrs-wo" (xav-fs-a64-v2-dump '((mrs-sysreg 0 18013) (ret))) nil "disallowed mrs-sysreg encoding: 18013")
-          (list "a64-neg-msr-ro" (xav-fs-a64-v2-dump '((msr-sysreg 0 24322) (ret))) nil "disallowed msr-sysreg encoding: 24322")
+      (or (xav-fs-run-rows
+            (list
+              (list "a64-neg-msr-currentel-ro" (xav-fs-a64-v2-dump '((msr-sysreg 0 16914) (ret))) nil "disallowed msr-sysreg encoding: 16914")
+              (list "a64-neg-mrs-unlisted-el1" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16513) (ret))) nil "disallowed mrs-sysreg encoding: 16513")
+              (list "a64-neg-msr-cpacr-x28" (xav-fs-a64-v2-dump '((msr-sysreg 28 16514) (ret))) nil "forbidden msr-sysreg from x28")
+              (list "a64-neg-msr-vbar-x28" (xav-fs-a64-v2-dump '((msr-sysreg 28 17920) (ret))) nil "forbidden msr-sysreg from x28")
+              (list "a64-neg-msr-cpacr-tc" (xav-fs-a64-v2-dump '((mov-rr 0 28) (msr-sysreg 0 16514) (ret))) nil "TC/unknown pointer")
+              (list "a64-neg-msr-vbar-tc" (xav-fs-a64-v2-dump '((mov-rr 0 28) (msr-sysreg 0 17920) (ret))) nil "TC/unknown pointer"))
+            rt-bp-a64 "aarch64" t)
+          (xav-fs-run-rows
+            (list
+              (list "a64-pos-fences"
+                    (xav-fs-a64-v2-dump '((dmb-oshld) (dmb-osh) (dsb-sy) (dsb-ish) (dsb-ishst) (isb) (movz 0 7 0) (ret))) t nil)
+              (list "a64-pos-llsc-stp-pre-x13x14"
+                    (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                          (stp-pre 13 14 31 -2) (movz 13 1 0) (movz 14 2 0) (ldp-post 13 14 31 2)
+                                          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                    t nil)
+              (list "a64-neg-llsc-stp-pre-x13-ret"
+                    (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                          (stp-pre 13 14 31 -2) (movz 13 1 0) (movz 14 2 0) (ldp-post 13 14 31 2)
+                                          (mov-rr 0 13) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                    nil "call-clobbered dead register")
+              (list "a64-neg-mrs-16640" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16640) (ret))) nil "disallowed mrs-sysreg encoding")
+              (list "a64-neg-msr-16640" (xav-fs-a64-v2-dump '((msr-sysreg 0 16640) (ret))) nil "disallowed msr-sysreg encoding")
+              (list "a64-neg-mrs-unlisted" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16512) (ret))) nil "disallowed mrs-sysreg encoding")
+              (list "a64-neg-mrs-wo" (xav-fs-a64-v2-dump '((mrs-sysreg 0 18013) (ret))) nil "disallowed mrs-sysreg encoding: 18013")
+              (list "a64-neg-msr-ro" (xav-fs-a64-v2-dump '((msr-sysreg 0 24322) (ret))) nil "disallowed msr-sysreg encoding: 24322")
           (list "a64-neg-msr-x28" (xav-fs-a64-v2-dump '((msr-sysreg 28 24345) (ret))) nil "forbidden msr-sysreg from x28")
           (list "a64-neg-msr-tc-copy" (xav-fs-a64-v2-dump '((mov-rr 0 28) (msr-sysreg 0 24345) (ret))) nil "TC/unknown pointer")
           (list "a64-neg-dc-cvac-x28" (xav-fs-a64-v2-dump '((dc-cvac 28) (ret))) nil "forbidden dc-cvac from x28")
@@ -1458,7 +1471,7 @@
                    (("wb1_ax28ok" 0 16 t ((lbl "wb1_ax28ok") (mov-rr 0 19) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_ax28ok")))
                     ("wb1_ax28okc" 0 32 t ((lbl "wb1_ax28okc") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 0 0) (bl "wb1_ax28ok") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call "wb1_ax28ok") 1))) (air-fn "wb1_ax28okc")))))
                 t nil))
-        rt-bp "aarch64" t))))
+        rt-bp "aarch64" t)))))
 
 ;; Verify all hosted and freestanding `--target` aliases parse to the expected `(arch arch-explicit fs-target)` triple.
 (def- xav-fs-check-target-aliases ((cases list)) -> (? str)
@@ -1576,12 +1589,342 @@
       ((or (null (car c19)) (not (fx= (get (cdr c19) "jobs") 8))) "cli-jobs failed: valid --jobs 8 rejected")
       (t nil))))
 
+;; Part 11 of EL1 verifier test rows (R6 under `--allow-fp-simd`): unconditional FP<->scalar tail-call
+;; return-class rejection even with prior `(fmov-di 0 0)` in caller, and `(fs-stack)` 7/9-arg `f64`-returning callees.
+(def- xav-fs-el1-rows-r6-fp () -> list
+  (let* ((mk-r (lambda ((cnm str)) -> list
+                 (list "_start" 0 0 'reset-entry
+                   (list '(lbl "_start") '(movz 16 16400 1) '(mov-rr 31 16) '(movz 29 0 0) '(movz 30 0 0)
+                         (list 'bl cnm) '(lbl 1) '(wfi) '(b 1))
+                   nil (xav-fs-el1-ev "_start"))))
+         (sub-i64 (list "sub_i64" 0 0 t '((lbl "sub_i64") (add-i 0 0 1) (ret)) nil (xav-fs-el1-ev "sub_i64")))
+         (sub-f64 (list "sub_f64" 0 0 t '((lbl "sub_f64") (fmov-di 0 0) (ret)) nil
+                    (xav-fs-el1-ev-sig "sub_f64" '(i64) '(f64) '((0 i64 gpr 0)))))
+         (tc-f2s-b (list "sub_f64_tc" 0 0 t '((lbl "sub_f64_tc") (b "sub_i64")) nil
+                     (xav-fs-el1-ev-sig "sub_f64_tc" '(i64) '(f64) '((0 i64 gpr 0)))))
+         (tc-f2s-own (list "sub_f64_tc" 0 0 t '((lbl "sub_f64_tc") (fmov-di 0 0) (b "sub_i64")) nil
+                       (xav-fs-el1-ev-sig "sub_f64_tc" '(i64) '(f64) '((0 i64 gpr 0)))))
+         (tc-f2s-cbz (list "sub_f64_tc" 0 0 t '((lbl "sub_f64_tc") (cbz 0 "sub_i64") (fmov-di 0 0) (ret)) nil
+                       (xav-fs-el1-ev-sig "sub_f64_tc" '(i64) '(f64) '((0 i64 gpr 0)))))
+         (tc-f2s-cbnz (list "sub_f64_tc" 0 0 t '((lbl "sub_f64_tc") (cbnz 0 "sub_i64") (fmov-di 0 0) (ret)) nil
+                        (xav-fs-el1-ev-sig "sub_f64_tc" '(i64) '(f64) '((0 i64 gpr 0)))))
+         (tc-f2s-tbz (list "sub_f64_tc" 0 0 t '((lbl "sub_f64_tc") (tbz 0 0 "sub_i64") (fmov-di 0 0) (ret)) nil
+                       (xav-fs-el1-ev-sig "sub_f64_tc" '(i64) '(f64) '((0 i64 gpr 0)))))
+         (tc-f2s-tbnz (list "sub_f64_tc" 0 0 t '((lbl "sub_f64_tc") (tbnz 0 0 "sub_i64") (fmov-di 0 0) (ret)) nil
+                        (xav-fs-el1-ev-sig "sub_f64_tc" '(i64) '(f64) '((0 i64 gpr 0)))))
+         (tc-f2s-bc (list "sub_f64_tc" 0 0 t '((lbl "sub_f64_tc") (cmp-i 0 0) (bcond "eq" "sub_i64") (fmov-di 0 0) (ret)) nil
+                      (xav-fs-el1-ev-sig "sub_f64_tc" '(i64) '(f64) '((0 i64 gpr 0)))))
+         (tc-f2s-hop (list "sub_f64_hop" 0 0 t '((lbl "sub_f64_hop") (b "sub_f64_tc")) nil
+                       (xav-fs-el1-ev-sig "sub_f64_hop" '(i64) '(f64) '((0 i64 gpr 0)))))
+         (k-f2s-hop (list "el1_kmain" 0 16 t
+                      '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (fmov-di 0 0) (bl "sub_f64_hop") (fmov-xd 0 0) (ldp-post 29 30 31 2) (ret))
+                      nil (list 'ev 1 '(csp-v1 0 -1 (imap) (def) (use) (calls (4 (call "sub_f64_hop") 1))) '(air-fn "el1_kmain")
+                                '(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))
+         (tc-s2f-b (list "sub_i64_tc" 0 0 t '((lbl "sub_i64_tc") (b "sub_f64")) nil (xav-fs-el1-ev "sub_i64_tc")))
+         (tc-s2f-cbz (list "sub_i64_tc" 0 0 t '((lbl "sub_i64_tc") (cbz 0 "sub_f64") (movz 0 0 0) (ret)) nil (xav-fs-el1-ev "sub_i64_tc")))
+         (tc-s2f-bc (list "sub_i64_tc" 0 0 t '((lbl "sub_i64_tc") (cmp-i 0 0) (bcond "eq" "sub_f64") (movz 0 0 0) (ret)) nil (xav-fs-el1-ev "sub_i64_tc")))
+         (k-f2s-defd (list "el1_kmain" 0 16 t
+                       '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (fmov-di 0 0) (bl "sub_f64_tc") (fmov-xd 0 0) (ldp-post 29 30 31 2) (ret))
+                       nil (list 'ev 1 '(csp-v1 0 -1 (imap) (def) (use) (calls (4 (call "sub_f64_tc") 1))) '(air-fn "el1_kmain")
+                                 '(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))
+         (k-s2f-defd (list "el1_kmain" 0 16 t
+                       '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (fmov-di 0 0) (bl "sub_i64_tc") (ldp-post 29 30 31 2) (ret))
+                       nil (list 'ev 1 '(csp-v1 0 -1 (imap) (def) (use) (calls (4 (call "sub_i64_tc") 1))) '(air-fn "el1_kmain")
+                                 '(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))
+         (fs7-ev (list 'ev 1 '(csp-v1 0 -1 (imap) (def) (use) (calls)) '(air-fn "sub_fs7_f64")
+                   '(tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64) (rets f64) (fs-stack))
+                              (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3)
+                                      (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 gpr 6))
+                              0 0 (entry-copy 0 0) (calls))))
+         (fs7-ok (list "sub_fs7_f64" 0 0 t '((lbl "sub_fs7_f64") (add-r 0 0 6) (scvtf-dx 0 0) (ret)) nil fs7-ev))
+         (fs7-undef (list "sub_fs7_f64" 0 0 t '((lbl "sub_fs7_f64") (add-r 0 0 6) (ret)) nil fs7-ev))
+         (k-bl-fs7 (list "el1_kmain" 0 16 t
+                     '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 6 6 0) (bl "sub_fs7_f64") (fmov-xd 0 0) (ldp-post 29 30 31 2) (ret))
+                     nil (list 'ev 1 '(csp-v1 0 -1 (imap) (def) (use) (calls (4 (call "sub_fs7_f64") 1))) '(air-fn "el1_kmain")
+                               '(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))
+         (fs9-ev (list 'ev 1 '(csp-v1 0 -1 (imap) (def) (use) (calls)) '(air-fn "sub_fs9_f64")
+                   '(tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64 i64 i64) (rets f64) (fs-stack))
+                              (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3)
+                                      (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 gpr 6) (7 i64 gpr 7) (8 i64 tier2 0))
+                              1 0 (entry-copy 3 4 (0 0 3 9)) (calls))))
+         (fs9-ok (list "sub_fs9_f64" 0 16 t
+                   '((lbl "sub_fs9_f64") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 9 29 16) (add-r 0 0 9) (scvtf-dx 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                   nil fs9-ev))
+         (k-bl-fs9 (list "el1_kmain" 0 32 t
+                     '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (str-x 0 31 0) (bl "sub_fs9_f64") (fmov-xd 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                     nil (list 'ev 1 '(csp-v1 0 -1 (imap) (def) (use) (calls (5 (call "sub_fs9_f64") 1))) '(air-fn "el1_kmain")
+                               '(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 16 (entry-copy 0 0) (calls (5 "sub_fs9_f64" 1 (0 0 4))))))))
+    (list
+      (list "a64-el1-neg-r6-fp-tc-b-defd" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-f2s-defd tc-f2s-b sub-i64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r7-fp-tc-b-own-fmov" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-f2s-defd tc-f2s-own sub-i64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r6-fp-tc-cbz-defd" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-f2s-defd tc-f2s-cbz sub-i64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r7-fp-tc-cbnz" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-f2s-defd tc-f2s-cbnz sub-i64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r7-fp-tc-tbz" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-f2s-defd tc-f2s-tbz sub-i64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r7-fp-tc-tbnz" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-f2s-defd tc-f2s-tbnz sub-i64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r6-fp-tc-bcond-defd" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-f2s-defd tc-f2s-bc sub-i64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r7-fp-tc-2hop" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-f2s-hop tc-f2s-hop tc-f2s-b sub-i64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r6-s2fp-tc-b" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-s2f-defd tc-s2f-b sub-f64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r6-s2fp-tc-cbz" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-s2f-defd tc-s2f-cbz sub-f64)) nil "mismatches return register class")
+      (list "a64-el1-neg-r6-s2fp-tc-bcond" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-s2f-defd tc-s2f-bc sub-f64)) nil "mismatches return register class")
+      (list "a64-el1-pos-r6-fs-stack-f64-7arg" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-bl-fs7 fs7-ok)) t nil)
+      (list "a64-el1-pos-r6-fs-stack-f64-9arg" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-bl-fs9 fs9-ok)) t nil)
+      (list "a64-el1-neg-r6-fs-stack-f64-undef" (xav-fs-el1-mk-dump (list (funcall mk-r "el1_kmain") k-bl-fs7 fs7-undef)) nil "incoming FP argument register v0"))))
+
+;; Build compact framed-ISR negative rows pinning every GPR load/store/atomic opcode in `xav-a64-el1-mem-read-mask`.
+(def- xav-fs-el1-mk-mem-rows ((specs list) (vtab list) (acc list)) -> list
+  (if (null specs)
+    (reverse acc)
+    (let* ((sp (car specs)) (tag (car sp)) (ins (cdr sp))
+           (isr (xav-fs-el1-mk-framed-isr "bad_isr" (list ins) nil nil)))
+      (xav-fs-el1-mk-mem-rows (cdr specs) vtab
+        (cons (list (cat "a64-el1-pin-r6-memrd-" tag) (xav-fs-el1-mk-dump (list isr vtab)) nil "incoming argument register x1") acc)))))
+
+(def- xav-fs-el1-rows-r6-mem-read () -> list
+  (let* ((vtab (list "el1_vecs" 0 0 'el1-vectors (xav-fs-el1-mk-vtab-ir "el1_vecs" 5 "bad_isr" 16 0 nil) nil (xav-fs-el1-ev "el1_vecs")))
+         (mk-ops (lambda ((ops list) (args list)) -> list
+                   (xav-list-fold (lambda ((a list) op) -> list (cons (cons (str op) (cons op args)) a)) nil ops)))
+         (rx-ops '(ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb))
+         (specs (append (funcall mk-ops '(ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x
+                                          ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x
+                                          str-x str-w str-h str-b stur-x stur-w stur-h stur-b) '(0 1 0))
+                  (append (funcall mk-ops '(ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+                                            stlr-x stlr-w stlr-h stlr-b) '(0 1))
+                    (append (xav-list-fold (lambda ((a list) op) -> list
+                                             (cons (cons (cat (str op) "-idx") (list op 0 0 1 0))
+                                                   (cons (cons (cat (str op) "-base") (list op 0 1 0 0)) a)))
+                              nil rx-ops)
+                      (append (list (cons "ldp-off" '(ldp-off 0 9 1 0)) (cons "stp-off" '(stp-off 0 0 1 0)))
+                        (append (funcall mk-ops '(stlxr-x stlxr-w stlxr-h stlxr-b) '(9 0 1))
+                          (append (funcall mk-ops '(casal-x casal-w casal-h casal-b) '(0 0 1))
+                            (funcall mk-ops '(ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+                                              swpal-x swpal-w swpal-h swpal-b
+                                              ldsetal-x ldsetal-w ldclral-x ldclral-w) '(0 9 1))))))))))
+    (xav-fs-el1-mk-mem-rows specs vtab nil)))
+
+;; Part 12 of EL1 verifier test rows (R7): combined EL1 (`(a64-target "aarch64-none" "")`) + S3-4 (`(syscall-abi "a64-svc0")`)
+;; order-independent tagged root-clause lookup, duplicate/missing/mismatch rejection, and simultaneous enforcement.
+(def- xav-fs-el1-test-r7-syscall ((rt-b list) (rt-bp-a64 list)) -> (? str)
+  (let* ((rt-bp-sys (append rt-bp-a64 (list 'allow-syscall)))
+         (rt-b-sys (append (xav-rt-with-a64-target rt-b "aarch64-none" "") (list 'allow-syscall)))
+         (rst (list "_start" 0 0 'reset-entry
+                '((lbl "_start") (movz 16 16400 1) (mov-rr 31 16) (movz 29 0 0) (movz 30 0 0)
+                  (adr-lbl 16 "el1_vecs") (msr-sysreg 16 17920) (isb) (bl "el1_kmain") (lbl 1) (wfi) (b 1))
+                nil (xav-fs-el1-ev "_start")))
+         (isr-ok (xav-fs-el1-mk-framed-isr "isr_ok" '((add-i 0 0 1)) nil nil))
+         (isr-clob (list "isr_ok" 0 0 'isr '((lbl "isr_ok") (movz 1 9 0) (ret)) nil (xav-fs-el1-ev "isr_ok")))
+         (isr-svc (xav-fs-el1-mk-framed-isr "isr_ok" '((movz 8 1 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0)) nil nil))
+         (vtab (list "el1_vecs" 0 0 'el1-vectors (xav-fs-el1-mk-vtab-ir "el1_vecs" 5 "isr_ok" 16 0 nil) nil (xav-fs-el1-ev "el1_vecs")))
+         (k-ok (list "el1_kmain" 0 0 t
+                 '((lbl "el1_kmain") (mrs-sysreg 9 16914) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (ret))
+                 nil (xav-fs-el1-ev "el1_kmain")))
+         (k-clob (list "el1_kmain" 0 0 t
+                   '((lbl "el1_kmain") (movz 10 7 0) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (add-r 0 0 10) (ret))
+                   nil (xav-fs-el1-ev "el1_kmain")))
+         (k-vb-wr (list "el1_kmain" 0 0 t
+                    '((lbl "el1_kmain") (adr-lbl 16 "el1_vecs") (msr-sysreg 16 17920) (isb) (mrs-sysreg 1 17920)
+                      (movz 8 172 0) (movz 0 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (ret))
+                    nil (xav-fs-el1-ev "el1_kmain")))
+         (k-vb-rd (list "el1_kmain" 0 0 t
+                    '((lbl "el1_kmain") (mrs-sysreg 1 17920) (movz 8 172 0) (movz 0 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (ret))
+                    nil (xav-fs-el1-ev "el1_kmain")))
+         (h-vb-rd (list "get_vbar" 0 0 t '((lbl "get_vbar") (mrs-sysreg 0 17920) (ret)) nil (xav-fs-el1-ev "get_vbar")))
+         (k-vb-hlp (list "el1_kmain" 0 0 t
+                     '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "get_vbar")
+                       (mov-rr 1 0) (movz 8 172 0) (movz 0 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0)
+                       (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                     nil (xav-fs-el1-ev "el1_kmain")))
+         (k-vb-st (list "el1_kmain" 0 0 t
+                    '((lbl "el1_kmain") (mrs-sysreg 1 17920) (movz 0 7 0) (str-x 0 1 0) (ret))
+                    nil (xav-fs-el1-ev "el1_kmain")))
+         (k-notaint (list "el1_kmain" 0 0 t
+                      '((lbl "el1_kmain") (adr-lbl 1 "el1_vecs") (mrs-sysreg 1 16914) (mrs-sysreg 2 16514)
+                        (movz 8 172 0) (movz 0 0 0) (movz 3 0 0) (svc 0) (ret))
+                      nil (xav-fs-el1-ev "el1_kmain")))
+         (fns-ok (list rst vtab isr-ok k-ok))
+         (mk (lambda ((fns list) (tail list)) -> list
+               (append (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns) tail)))
+         (d-ab (funcall mk fns-ok '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0"))))
+         (d-ba (funcall mk fns-ok '((syscall-abi "a64-svc0") (a64-target "aarch64-none" "")))))
+    (or (xav-fs-run-rows
+          (list
+            (list "a64-el1-r7-pos-target-then-sysabi" d-ab t nil)
+            (list "a64-el1-r7-pos-sysabi-then-target" d-ba t nil)
+            (list "a64-el1-r8-pos-currentel-cpacr-svc"
+              (funcall mk (list rst vtab isr-ok k-notaint) '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+              t nil)
+            (list "a64-el1-r8-neg-vbar-wr-rd-svc"
+              (funcall mk (list rst vtab isr-ok k-vb-wr) '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+              nil "static address passed to svc")
+            (list "a64-el1-r8-neg-vbar-bare-rd-svc"
+              (funcall mk (list rst vtab isr-ok k-vb-rd) '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+              nil "static address passed to svc")
+            (list "a64-el1-r8-neg-vbar-helper-svc"
+              (funcall mk (list rst vtab isr-ok h-vb-rd k-vb-hlp) '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+              nil "static address passed to svc")
+            (list "a64-el1-r8-neg-vbar-store"
+              (funcall mk (list rst vtab isr-ok k-vb-st) '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+              nil "static code/data label address")
+            (list "a64-el1-r7-neg-dup-target"
+              (funcall mk fns-ok '((a64-target "aarch64-none" "") (a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+              nil "malformed xa-air-a64-mir-dump root form")
+            (list "a64-el1-r7-neg-dup-sysabi"
+              (funcall mk fns-ok '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0") (syscall-abi "a64-svc0")))
+              nil "duplicate (syscall-abi ...)")
+            (list "a64-el1-r7-neg-strip-target"
+              (funcall mk fns-ok '((syscall-abi "a64-svc0")))
+              nil "requires (a64-target")
+            (list "a64-el1-r7-neg-strip-sysabi"
+              (funcall mk fns-ok '((a64-target "aarch64-none" "")))
+              nil "lacks required (syscall-abi ...)")
+            (list "a64-el1-r7-neg-bad-sysabi"
+              (funcall mk fns-ok '((a64-target "aarch64-none" "") (syscall-abi "linux-syscall")))
+              nil "does not match requested --target")
+            (list "a64-el1-r7-neg-bad-target"
+              (funcall mk fns-ok '((syscall-abi "a64-svc0") (a64-target "aarch64-linux" "")))
+              nil "does not match requested --target")
+            (list "a64-el1-r7-neg-svc-clob-x10"
+              (funcall mk (list rst vtab isr-ok k-clob) '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+              nil "syscall-clobbered GPR")
+            (list "a64-el1-r7-neg-isr-clob-x1"
+              (funcall mk (list rst vtab isr-clob k-ok) '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+              nil "unrestored x1..x17")
+            (list "a64-el1-r7-neg-isr-svc"
+              (funcall mk (list rst vtab isr-svc k-ok) '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+              nil "forbidden svc in (attrs isr) function"))
+          rt-bp-sys "aarch64" t)
+        (xav-fs-run-rows
+          (list (list "a64-el1-r7-neg-no-allow-syscall" d-ab nil "forbidden privileged/system instruction: svc"))
+          rt-bp-a64 "aarch64" t)
+        (xav-fs-run-rows
+          (list (list "a64-el1-r7-neg-no-allow-priv" d-ab nil "without --strict-unpriv --allow-priv-isa"))
+          rt-b-sys "aarch64" t)
+        (xav-fs-el1-test-r8-clauses rt-b rt-bp-a64 fns-ok)
+        (xav-fs-el1-test-r9-sinks rt-bp-a64 rt-bp-sys rst vtab isr-ok))))
+
+;; Part 14 of EL1 verifier test rows (R9): interprocedural param-to-svc sink summaries
+;; (`bl` / tail `b` / 2-hop / spill / helper-return) and non-`VBAR_EL1` `msr-sysreg` static-address rejection.
+(def- xav-fs-el1-test-r9-sinks ((rt-bp-a64 list) (rt-bp-sys list) (rst list) (vtab list) (isr-ok list)) -> (? str)
+  (let* ((mk (lambda ((fns list) (tail list)) -> list (append (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns) tail)))
+         (t-sys '((a64-target "aarch64-none" "") (syscall-abi "a64-svc0")))
+         (t-el1 '((a64-target "aarch64-none" "")))
+         (send-svc (list "send_svc" 0 0 t '((lbl "send_svc") (mov-rr 2 0) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 3 0 0) (svc 0) (ret)) nil (xav-fs-el1-ev "send_svc")))
+         (send-sp (list "send_spill" 0 16 t '((lbl "send_spill") (sub-i 31 31 16) (str-x 0 31 0) (ldr-x 2 31 0) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 3 0 0) (svc 0) (add-i 31 31 16) (ret)) nil (xav-fs-el1-ev "send_spill")))
+         (id-fn (list "id_fn" 0 0 t '((lbl "id_fn") (ret)) nil (xav-fs-el1-ev "id_fn")))
+         (set-vb (list "set_vbar" 0 0 t '((lbl "set_vbar") (msr-sysreg 0 17920) (isb) (movz 0 0 0) (ret)) nil (xav-fs-el1-ev "set_vbar")))
+         (drop-fn (list "drop_fn" 0 0 t '((lbl "drop_fn") (movz 0 0 0) (ret)) nil (xav-fs-el1-ev "drop_fn")))
+         (vbar-rt (list "vbar_rt" 0 0 t '((lbl "vbar_rt") (msr-sysreg 0 17920) (isb) (mrs-sysreg 0 17920) (ret)) nil (xav-fs-el1-ev "vbar_rt")))
+         (k-idr (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mrs-sysreg 0 17920) (bl "id_fn") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((4 (call "id_fn") 1)))))
+         (k-vrt (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "el1_vecs") (bl "vbar_rt") (bl "send_svc") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((4 (call "vbar_rt") 1) (5 (call "send_svc") 1)))))
+         (wr-cv (list "write_cval" 0 0 t '((lbl "write_cval") (msr-sysreg 0 24346) (isb) (movz 0 0 0) (ret)) nil (xav-fs-el1-ev "write_cval")))
+         (mid-bl (list "mid_bl" 0 16 t '((lbl "mid_bl") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 1) (bl "send_svc") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "mid_bl" '((4 (call "send_svc") 1)))))
+         (mid-tc (list "mid_tail" 0 0 t '((lbl "mid_tail") (mov-rr 0 1) (b "send_svc")) nil (xav-fs-el1-ev "mid_tail")))
+         (send-id (list "send_via_id" 0 16 t '((lbl "send_via_id") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "id_fn") (mov-rr 2 0) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 3 0 0) (svc 0) (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "send_via_id" '((3 (call "id_fn") 1)))))
+         (k-vb-s (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mrs-sysreg 0 17920) (bl "send_svc") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((4 (call "send_svc") 1)))))
+         (k-va-s (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "el1_vecs") (bl "send_svc") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((4 (call "send_svc") 1)))))
+         (k-2bl (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 0 0) (mrs-sysreg 1 17920) (bl "mid_bl") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((5 (call "mid_bl") 1)))))
+         (k-2tc (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 0 0) (mrs-sysreg 1 17920) (bl "mid_tail") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((5 (call "mid_tail") 1)))))
+         (k-tc0 (list "el1_kmain" 0 0 t '((lbl "el1_kmain") (mrs-sysreg 0 17920) (b "send_svc")) nil (xav-fs-el1-ev "el1_kmain")))
+         (k-sp (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mrs-sysreg 0 17920) (bl "send_spill") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((4 (call "send_spill") 1)))))
+         (k-id (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mrs-sysreg 0 17920) (bl "send_via_id") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((4 (call "send_via_id") 1)))))
+         (k-pos (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mrs-sysreg 0 17920) (bl "drop_fn") (bl "set_vbar") (adr-lbl 0 "el1_vecs") (bl "set_vbar") (mrs-sysreg 1 17920) (movz 0 7 0) (bl "send_svc") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((4 (call "drop_fn") 1) (5 (call "set_vbar") 1) (7 (call "set_vbar") 1) (10 (call "send_svc") 1)))))
+         (k-cv1 (list "el1_kmain" 0 0 t '((lbl "el1_kmain") (adr-lbl 1 "el1_vecs") (msr-sysreg 1 24346) (isb) (mrs-sysreg 2 24346) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 3 0 0) (svc 0) (ret)) nil (xav-fs-el1-ev "el1_kmain")))
+         (k-cv2 (list "el1_kmain" 0 0 t '((lbl "el1_kmain") (mrs-sysreg 1 17920) (msr-sysreg 1 24346) (isb) (movz 0 0 0) (ret)) nil (xav-fs-el1-ev "el1_kmain")))
+         (k-cvh (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "el1_vecs") (bl "write_cval") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((4 (call "write_cval") 1)))))
+         (k-vbok (list "el1_kmain" 0 16 t '((lbl "el1_kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "el1_vecs") (msr-sysreg 0 17920) (isb) (bl "set_vbar") (ldp-post 29 30 31 2) (ret)) nil (xav-fs-el1-ev-calls "el1_kmain" '((6 (call "set_vbar") 1))))))
+    (or (xav-fs-run-rows
+          (list
+            (list "a64-el1-r9-neg-vbar-to-helper-svc" (funcall mk (list rst vtab isr-ok send-svc k-vb-s) t-sys) nil "static address passed to svc via callee send_svc (x0)")
+            (list "a64-el1-r9-neg-vecaddr-to-helper-svc" (funcall mk (list rst vtab isr-ok send-svc k-va-s) t-sys) nil "static address passed to svc via callee send_svc (x0)")
+            (list "a64-el1-r9-neg-2hop-bl-svc" (funcall mk (list rst vtab isr-ok send-svc mid-bl k-2bl) t-sys) nil "static address passed to svc via callee mid_bl (x1)")
+            (list "a64-el1-r9-neg-2hop-tail-svc" (funcall mk (list rst vtab isr-ok send-svc mid-tc k-2tc) t-sys) nil "static address passed to svc via callee mid_tail (x1)")
+            (list "a64-el1-r9-neg-tail-from-boot-svc" (funcall mk (list rst vtab isr-ok send-svc k-tc0) t-sys) nil "static address passed to svc via callee send_svc (x0)")
+            (list "a64-el1-r9-neg-spill-helper-svc" (funcall mk (list rst vtab isr-ok send-sp k-sp) t-sys) nil "static address passed to svc via callee send_spill (x0)")
+            (list "a64-el1-r9-neg-id-then-svc" (funcall mk (list rst vtab isr-ok id-fn send-id k-id) t-sys) nil "static address passed to svc via callee send_via_id (x0)")
+            (list "a64-el1-r9-pos-vbar-non-svc-helper" (funcall mk (list rst vtab isr-ok drop-fn set-vb send-svc k-pos) t-sys) t nil)
+            (list "a64-el1-r9-neg-vbar-through-id-return" (funcall mk (list rst vtab isr-ok id-fn k-idr) t-sys) nil "static code/data label address passed in x0 to id_fn")
+            (list "a64-el1-r9-neg-msr-vbar-mrs-roundtrip-svc" (funcall mk (list rst vtab isr-ok vbar-rt send-svc k-vrt) t-sys) nil "static address passed to svc")
+            (list "a64-el1-r9-neg-msr-cntv-vecaddr-svc" (funcall mk (list rst vtab isr-ok k-cv1) t-sys) nil "forbidden msr-sysreg of static address to non-VBAR sysreg 24346"))
+          rt-bp-sys "aarch64" t)
+        (xav-fs-run-rows
+          (list
+            (list "a64-el1-r9-neg-msr-cntv-vbar" (funcall mk (list rst vtab isr-ok k-cv2) t-el1) nil "forbidden msr-sysreg of static address to non-VBAR sysreg 24346")
+            (list "a64-el1-r9-neg-msr-cntv-helper" (funcall mk (list rst vtab isr-ok wr-cv k-cvh) t-el1) nil "forbidden msr-sysreg of static address via callee write_cval (x0)")
+            (list "a64-el1-r9-pos-msr-vbar-vecaddr" (funcall mk (list rst vtab isr-ok set-vb k-vbok) t-el1) t nil))
+          rt-bp-a64 "aarch64" t) (xav-fs-el1-test-r10-sa-sys rt-bp-a64 rt-bp-sys rst vtab isr-ok)
+        (xav-fs-el1-test-r11-sa-sys rt-bp-a64 rt-bp-sys rst vtab isr-ok))))
+
+;; Test AArch64 EL1 `'reset-entry`, `'el1-vectors`, `x1..x17` ISR preservation, callee ABI, target gating, and `-v2` metadata binding.
+(def- xav-fs-test-a64-el1-entries ((rt-a list) (rt-b list) (rt-bp-a64 list) (rt-bp-apple list)) -> (? str)
+  (let* ((rt-bp-fp (xav-rt-with-allow-fp-simd rt-bp-a64))
+         (rt-bp-leg (xav-a64-csp-legacy-tbls rt-bp-a64))
+         (rt-host-a64 (xav-rt-with-a64-target rt-a "aarch64-linux" ""))
+         (vtab-only (list "el1_vecs" 0 0 'el1-vectors (xav-fs-el1-mk-vtab-ir "el1_vecs" -1 "" 16 0 nil) nil (xav-fs-el1-ev "el1_vecs")))
+         (kmain-fp (list "el1_kmain" 0 0 t '((lbl "el1_kmain") (fmov-xd 0 0) (ret)) nil (xav-fs-el1-ev "el1_kmain")))
+         (rok-fp (list "_start" 0 0 'reset-entry
+                   '((lbl "_start") (movz 16 16400 1) (mov-rr 31 16) (movz 29 0 0) (movz 30 0 0)
+                     (bl "el1_kmain") (lbl 1) (wfi) (b 1)) nil (xav-fs-el1-ev "_start")))
+         (d-ok (nth 1 (car (xav-fs-el1-rows-vtab-and-ns))))
+         (d-vonly-ok (xav-fs-el1-mk-dump (list vtab-only)))
+         (d-vonly-linux (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (list vtab-only) '(a64-target "aarch64-linux" "")))
+         (d-vonly-apple (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (list vtab-only) '(a64-target "aarch64-apple-none" "")))
+         (d-no-meta (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (list vtab-only)))
+         (d-v1-el1 (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "el1_vecs" 0 0 'el1-vectors (xav-fs-el1-mk-vtab-ir "el1_vecs" -1 "" 16 0 nil) nil))))
+         (d-eret-leaf (xav-fs-a64-v2-dump '((eret))))
+         (d-fp-kmain (xav-fs-el1-mk-dump (list rok-fp kmain-fp))))
+    (or (xav-fs-el1-unit-checks)
+        (xav-fs-run-rows (list (list "a64-el1-neg-no-priv" d-ok nil "without --strict-unpriv --allow-priv-isa")) rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-fs-el1-rows-vtab-and-ns) rt-bp-a64 "aarch64" t)
+        (xav-fs-run-rows (xav-fs-el1-rows-reset-guards) rt-bp-a64 "aarch64" t)
+        (xav-fs-run-rows (xav-fs-el1-rows-isr-and-abi) rt-bp-a64 "aarch64" t)
+        (xav-fs-run-rows (xav-fs-el1-rows-r3-pins) rt-bp-a64 "aarch64" t)
+        (xav-fs-run-rows (xav-fs-el1-rows-r3-abi) rt-bp-a64 "aarch64" t)
+        (xav-fs-run-rows (xav-fs-el1-rows-r4-isr) rt-bp-a64 "aarch64" t)
+        (xav-fs-run-rows (xav-fs-el1-rows-r5-isr) rt-bp-a64 "aarch64" t)
+        (xav-fs-run-rows (xav-fs-el1-rows-r6-mem-read) rt-bp-a64 "aarch64" t)
+        (xav-fs-run-rows
+          (list
+            (list "a64-el1-neg-eret-in-leaf" d-eret-leaf nil "forbidden privileged/system instruction: eret")
+            (list "a64-el1-neg-vonly-linux-meta" d-vonly-linux nil "does not match requested --target aarch64-none")
+            (list "a64-el1-neg-vonly-apple-meta" d-vonly-apple nil "does not match requested --target aarch64-none")
+            (list "a64-el1-neg-missing-meta" d-no-meta nil "requires (a64-target"))
+          rt-bp-a64 "aarch64" t)
+        (xav-fs-el1-test-r7-syscall rt-b rt-bp-a64)
+        (xav-fs-run-rows
+          (list (list "a64-el1-neg-v1-legacy-el1" d-v1-el1 nil "require versioned -v2 MIR dump root"))
+          rt-bp-leg "aarch64" t)
+        (xav-fs-run-rows
+          (cons (list "a64-el1-neg-reset-callee-fp-v0" d-fp-kmain nil "incoming FP argument register v0")
+                (append (xav-fs-el1-rows-r3-fp) (append (xav-fs-el1-rows-r4-fp) (append (xav-fs-el1-rows-r5-fp) (xav-fs-el1-rows-r6-fp)))))
+          rt-bp-fp "aarch64" t)
+        (xav-fs-run-rows
+          (list
+            (list "a64-el1-neg-hosted-currentel" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16914) (ret))) nil "disallowed mrs-sysreg encoding: 16914")
+            (list "a64-el1-neg-hosted-cpacr-rd" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16514) (ret))) nil "disallowed mrs-sysreg encoding: 16514")
+            (list "a64-el1-neg-hosted-cpacr-wr" (xav-fs-a64-v2-dump '((msr-sysreg 0 16514) (ret))) nil "disallowed msr-sysreg encoding: 16514")
+            (list "a64-el1-neg-hosted-vbar-rd" (xav-fs-a64-v2-dump '((mrs-sysreg 0 17920) (ret))) nil "disallowed mrs-sysreg encoding: 17920")
+            (list "a64-el1-neg-hosted-vbar-wr" (xav-fs-a64-v2-dump '((msr-sysreg 0 17920) (ret))) nil "disallowed msr-sysreg encoding: 17920"))
+          rt-host-a64 "aarch64" nil)
+        (xav-fs-run-rows
+          (list
+            (list "a64-el1-neg-apple-mixed" d-ok nil "does not match requested --target aarch64-apple-none")
+            (list "a64-el1-neg-apple-vonly" d-vonly-apple nil "only supported on --target aarch64-none")
+            (list "a64-el1-neg-apple-currentel" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16914) (ret))) nil "only supported on --target aarch64-none")
+            (list "a64-el1-neg-apple-cpacr-rd" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16514) (ret))) nil "only supported on --target aarch64-none")
+            (list "a64-el1-neg-apple-cpacr-wr" (xav-fs-a64-v2-dump '((msr-sysreg 0 16514) (ret))) nil "only supported on --target aarch64-none")
+            (list "a64-el1-neg-apple-vbar-rd" (xav-fs-a64-v2-dump '((mrs-sysreg 0 17920) (ret))) nil "only supported on --target aarch64-none")
+            (list "a64-el1-neg-apple-vbar-wr" (xav-fs-a64-v2-dump '((msr-sysreg 0 17920) (ret))) nil "only supported on --target aarch64-none")
+            (list "a64-el1-pos-apple-cntvct" (xav-fs-a64-v2-dump '((mrs-sysreg 0 24322) (ret))) t nil))
+          rt-bp-apple "aarch64" t))))
+
 ;; Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
 (def xav-run-fs-irv-tests ((rt-a list) (rt-b list)) -> (? str)
-  (let ((rt-bp (xav-rt-with-allow-priv-isa rt-b)))
+  (let* ((rt-bp (xav-rt-with-allow-priv-isa rt-b))
+         (rt-bp-a64 (xav-rt-with-a64-target rt-bp "aarch64-none" ""))
+         (rt-bp-apple (xav-rt-with-a64-target rt-bp "aarch64-apple-none" "")))
     (or (xav-fs-test-x64-priv-isa rt-b rt-bp)
-        (xav-fs-test-a64-priv-isa rt-b rt-bp)
+        (xav-fs-test-a64-priv-isa rt-b rt-bp rt-bp-a64)
         (xav-fs-s3-priv-selftests)
+        (xav-fs-test-a64-el1-entries rt-a rt-b rt-bp-a64 rt-bp-apple)
         (xav-fs-test-target-and-root-binding rt-a rt-b)
         (xav-fs-test-cli-guards))))
 
@@ -2945,22 +3288,24 @@
         (bind (okn nn errn) (xav-a64-run-neg-loop negs (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
           (if (null okn)
             (vec nil nn np nil errn)
-            (let ((fse (or (xav-a64-exclusive-track-err excl) (xav-a64-mir-fix-unit-err) (xav-a64-vfmov-unit-err rt-a rt-b) (xav-run-fs-irv-tests rt-a rt-b))))
-              (if (not (null fse))
-                (vec nil nn np nil fse)
-                (let ((rc (xav-a64-csp-run-real comp td rt-a)))
-                  (if (stringp rc)
-                    (vec nil nn np nil rc)
-                    (let ((rc2 (xav-a64-gfp-run-real comp td rt-a)))
-                      (if (stringp rc2)
-                        (vec nil nn np nil rc2)
-                        (let ((rc3 (xav-a64-vmk-run-real comp td rt-a)))
-                          (if (stringp rc3)
-                            (vec nil nn np nil rc3)
-                            (bind (okct nct errct) (xav-a64-run-ct-simd-loop (append (xav-a64-ct-simd-cases) (xav-a64-ct-simd-extra-cases)) rt-a 0)
-                              (if (null okct)
-                                (vec nil nn np nil errct)
-                                (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
-                                  (if (null okr)
-                                    (vec nil nn np logs errr)
-                                    (vec t (fx+ (fx+ nn nct) (fx+ (fx+ rc rc2) rc3)) np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))))))))))))
+            (bind (oerr oskip) (xav-a64-el1-enc-oracle-check comp)
+              (let ((fse (or (xav-a64-exclusive-track-err excl) (xav-a64-mir-fix-unit-err) (xav-a64-vfmov-unit-err rt-a rt-b) (xav-run-fs-irv-tests rt-a rt-b) oerr)))
+                (if (not (null fse))
+                  (vec nil nn np nil fse)
+                  (let ((rc (xav-a64-csp-run-real comp td rt-a)))
+                    (if (stringp rc)
+                      (vec nil nn np nil rc)
+                      (let ((rc2 (xav-a64-gfp-run-real comp td rt-a)))
+                        (if (stringp rc2)
+                          (vec nil nn np nil rc2)
+                          (let ((rc3 (xav-a64-vmk-run-real comp td rt-a)))
+                            (if (stringp rc3)
+                              (vec nil nn np nil rc3)
+                              (bind (okct nct errct) (xav-a64-run-ct-simd-loop (append (xav-a64-ct-simd-cases) (xav-a64-ct-simd-extra-cases)) rt-a 0)
+                                (if (null okct)
+                                  (vec nil nn np nil errct)
+                                  (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
+                                    (let ((logs1 (if (stringp oskip) (cons oskip logs) logs)))
+                                      (if (null okr)
+                                        (vec nil nn np logs1 errr)
+                                        (vec t (fx+ (fx+ nn nct) (fx+ (fx+ rc rc2) rc3)) np logs1 (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))))))))))))))

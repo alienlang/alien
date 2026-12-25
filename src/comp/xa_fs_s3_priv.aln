@@ -59,10 +59,11 @@
 ;; True when string `a` equals ASCII uppercase string `b` case-insensitively.
 (def- xa-fs-s3-ascii-eq-ci (a b) (and (stringp a) (fx= (len a) (len b)) (xa-fs-s3-ascii-eq-ci-loop a b 0 (len b))))
 
-;; Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for the 12 AArch64 EL1 sysregs, or nil.
+;; Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for the 15 AArch64 EL1 sysregs, or nil.
 (def xa-fs-s3-a64-el1-sysreg-info (name)
   (cond
     ((xa-fs-s3-ascii-eq-ci name "SCTLR_EL1") '(16512 "rw"))
+    ((xa-fs-s3-ascii-eq-ci name "CPACR_EL1") '(16514 "rw"))
     ((xa-fs-s3-ascii-eq-ci name "TCR_EL1")   '(16642 "rw"))
     ((xa-fs-s3-ascii-eq-ci name "MAIR_EL1")  '(17680 "rw"))
     ((xa-fs-s3-ascii-eq-ci name "TTBR0_EL1") '(16640 "rw"))
@@ -70,10 +71,12 @@
     ((xa-fs-s3-ascii-eq-ci name "ELR_EL1")   '(16897 "rw"))
     ((xa-fs-s3-ascii-eq-ci name "SPSR_EL1")  '(16896 "rw"))
     ((xa-fs-s3-ascii-eq-ci name "SP_EL0")    '(16904 "rw"))
+    ((xa-fs-s3-ascii-eq-ci name "CURRENTEL") '(16914 "ro"))
     ((xa-fs-s3-ascii-eq-ci name "TPIDR_EL0") '(24194 "rw"))
     ((xa-fs-s3-ascii-eq-ci name "TPIDR_EL1") '(18052 "rw"))
     ((xa-fs-s3-ascii-eq-ci name "ESR_EL1")   '(17040 "ro"))
     ((xa-fs-s3-ascii-eq-ci name "FAR_EL1")   '(17152 "ro"))
+    ((xa-fs-s3-ascii-eq-ci name "VBAR_EL1")  '(17920 "rw"))
     (t nil)))
 
 ;; Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
@@ -126,15 +129,15 @@
            18014 18015 18017 18019 18020 18021 18022 18023) t)
          (else nil))))
 
-;; True when `enc` is one of the 12 AArch64 EL1 sysregs (restricted strictly to `aarch64-none`).
+;; True when `enc` is one of the 15 AArch64 EL1 sysregs (restricted strictly to `aarch64-none`).
 (def xa-fs-s3-a64-el1-enc-p (enc)
   (and (numberp enc)
-       (case enc ((16512 16640 16641 16642 16896 16897 16904 17040 17152 17680 18052 24194) t) (else nil))))
+       (case enc ((16512 16514 16640 16641 16642 16896 16897 16904 16914 17040 17152 17680 17920 18052 24194) t) (else nil))))
 
-;; True when `enc` is one of the 10 writable AArch64 EL1 sysregs (excludes RO `ESR_EL1`/`FAR_EL1`).
+;; True when `enc` is one of the 12 writable AArch64 EL1 sysregs (excludes RO `CurrentEL`/`ESR_EL1`/`FAR_EL1`).
 (def xa-fs-s3-a64-el1-wr-enc-p (enc)
   (and (numberp enc)
-       (case enc ((16512 16640 16641 16642 16896 16897 16904 17680 18052 24194) t) (else nil))))
+       (case enc ((16512 16514 16640 16641 16642 16896 16897 16904 17680 17920 18052 24194) t) (else nil))))
 
 ;; True when `kind` is one of the AArch64 EL1 `l.isa` kinds restricted strictly to `aarch64-none`.
 (def xa-fs-s3-a64-el1-kind-p (kind)
@@ -1135,6 +1138,17 @@
                 (add-w (fxor 2432696320 (fxor (fxshl lo12p 10) (fxor (fxshl rd 5) rd)))))
            (xa-fs-s3-a64-enc-elf-deltas (cdr xs) (fx+ pos 8) lbls sym-delta-m
              (cons (bytes-u32 add-w) (cons (bytes-u32 adrp-w) acc)))))
+        ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (has lbls (nth 2 ins)))
+         (let* ((rd (fxand (nth 1 ins) 31))
+                (delta (- (xa-be-a64-lookup-lbl (nth 2 ins) lbls nil) pos))
+                (_rng (if (and (>= delta -1048576) (<= delta 1048575)) t
+                        (error (cat "freestanding: AArch64 --out-elf ADR offset out of +/-1 MiB: " (str delta)))))
+                (imm21 (fxand delta 2097151))
+                (adr-w (fxor 268435456
+                         (fxor (fxshl (fxand imm21 3) 29)
+                           (fxor (fxshl (fxand (fxshr imm21 2) 524287) 5) rd)))))
+           (xa-fs-s3-a64-enc-elf-deltas (cdr xs) (fx+ pos 8) lbls sym-delta-m
+             (cons (bytes-u32 3573751839) (cons (bytes-u32 adr-w) acc)))))
         (t (let ((isz (case op (lbl 0) ((b-far bcond-far cbz-far cbnz-far tbz-far tbnz-far adr-lbl) 8) (else 4))))
              (xa-fs-s3-a64-enc-elf-deltas (cdr xs) (fx+ pos isz) lbls sym-delta-m
                (xa-be-a64-encode-loop (list ins) pos 0 lbls acc))))))))
@@ -1196,12 +1210,16 @@
 (def- xa-fs-s3-reenc-layout (leaves is-x64 align idx cur-off flat-rev offs-rev)
   (if (null leaves)
     (list (reverse flat-rev) (reverse offs-rev) cur-off)
-    (let* ((lf (car leaves)) (nm (car lf)) (ir0 (cdr lf))
+    (let* ((lf (car leaves))
+           (is-vtab (and (not is-x64) (pairp (car lf)) (eq (nth 1 (car lf)) 'el1-vectors)))
+           (nm (if is-vtab (nth 0 (car lf)) (car lf)))
+           (ir0 (cdr lf))
            (lbase (fx* idx 100000))
            (ir (cond ((fx= lbase 0) ir0) (is-x64 (xa-fs-s3-reenc-shift-x64 ir0 lbase nil)) (t (xa-fs-s3-reenc-shift-a64 ir0 lbase nil))))
            (sz (if is-x64 (car (xa-pass1-loop ir 0 0 (map))) (xa-fs-s3-reenc-a64-sz ir 0)))
-           (rem (if (or (fx= cur-off 0) (fx<= align 1)) 0 (mod cur-off align)))
-           (pad (if (fx= rem 0) 0 (fx- align rem)))
+           (al (if is-vtab 2048 align))
+           (rem (if (or (fx= cur-off 0) (fx<= al 1)) 0 (mod cur-off al)))
+           (pad (if (fx= rem 0) 0 (fx- al rem)))
            (start-off (fx+ cur-off pad))
            (f1 (cond
                  ((fx= pad 0) flat-rev)
@@ -1376,7 +1394,7 @@
 
 ;; True when `op` is a single-value Typed Alien-S ISA expression intrinsic.
 (def xa-air-rt-s-isa-expr-p (op)
-  (or (xa-fs-s3-isa-expr-p op) (xa-air-rt-in-list-p op '(x64-in8 x64-in16 x64-in32 x64-rdmsr x64-rdtsc a64-mrs))))
+  (or (xa-fs-s3-isa-expr-p op) (xa-air-rt-in-list-p op '(x64-in8 x64-in16 x64-in32 x64-rdmsr x64-rdtsc a64-mrs a64-vector-addr))))
 ;; True when `op` is a void Typed Alien-S ISA statement intrinsic.
 (def xa-air-rt-s-isa-stmt-p (op)
   (or (xa-fs-s3-isa-stmt-p op)
@@ -1409,6 +1427,15 @@
     (cond
       ((xa-fs-s3-isa-expr-p op) (xa-fs-s3-expand-isa-expr x env fs))
       ((and (eq op 'a64-mrs) (fx= n 2)) (list 'isa "a64-mrs" (xa-air-rt-s-chk-sysreg (nth 1 x) "r")))
+      ((and (eq op 'a64-vector-addr) (fx= n 2))
+       (let* ((sym (nth 1 x))
+              (_ok (if (and (symbolp sym) (not (null sym))) t
+                     (error "Alien-S: a64-vector-addr expects a vector table symbol")))
+              (nm (symbol-to-string sym))
+              (vt (xa-sb-get-val "xa-s-vtabs" env)))
+         (if (and (mapp vt) (has vt nm))
+           (list 'sym-addr nm)
+           (error (cat "Alien-S: unknown EL1 vector table in a64-vector-addr: " nm)))))
       ((and (eq op 'x64-rdtsc) (fx= n 1)) (list 'isa "x64-rdtsc"))
       ((and (xa-air-rt-in-list-p op '(x64-in8 x64-in16 x64-in32 x64-rdmsr)) (fx= n 2))
        (list 'isa (symbol-to-string op) (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)))
@@ -1431,3 +1458,110 @@
                          (t "x64-wrmsr"))))
          (list 'isa-void kind (xa-air-rt-s-expr (nth 1 x) 'i64 env fs) (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
       (t (error (cat "Alien-S: wrong operand count for ISA statement " (symbol-to-string op)))))))
+
+;;; ============================================================================
+;;; 6. Deterministic --emit-symmap JSON & S-Expression Emitters
+;;; ============================================================================
+
+;; Join a list of strings with separator `sep`.
+(def- xa-fs-symmap-join (xs sep acc)
+  (cond
+    ((null xs) (bytes-concat (reverse acc)))
+    ((null (cdr xs)) (bytes-concat (reverse (cons (car xs) acc))))
+    (t (xa-fs-symmap-join (cdr xs) sep (cons sep (cons (car xs) acc))))))
+
+;; True when string `s` ends with `sfx`.
+(def- xa-fs-symmap-sfx-p (s sfx)
+  (let ((n (len s)) (m (len sfx)))
+    (and (fx>= n m) (equal (sub s (fx- n m) n) sfx))))
+
+;; Format leaf entries for S-expression `--emit-symmap`.
+(def- xa-fs-symmap-leaves-sexp (lay code-bytes acc)
+  (if (null lay)
+    (bytes-concat (reverse acc))
+    (let* ((e (car lay)) (raw (nth 0 e)) (mir (nth 1 e)) (emit (nth 2 e))
+           (off (nth 3 e)) (sz (nth 4 e)) (aw (nth 5 e)) (isr (nth 6 e)) (priv (nth 7 e))
+           (h (xa-xif-sha256-hex (sub code-bytes off (fx+ off sz))))
+           (line (cat "    (leaf (name " (cat (xa-ir-sexp-esc raw)
+                   (cat ") (mir " (cat (xa-ir-sexp-esc mir)
+                   (cat ") (symbol " (cat (xa-ir-sexp-esc emit)
+                   (cat ") (offset " (cat (str off)
+                   (cat ") (size " (cat (str sz)
+                   (cat ") (abi-words " (cat (str aw)
+                   (cat ") (isr " (cat (if isr "t" "nil")
+                   (cat ") (priv " (cat (if priv "t" "nil")
+                   (cat ") (sha256 " (cat (xa-ir-sexp-esc h) "))\n"))))))))))))))))))))
+      (xa-fs-symmap-leaves-sexp (cdr lay) code-bytes (cons line acc)))))
+
+;; Resolve optional section tag for a section-relative relocation (`'text` -> `sec-name`, empty sym -> `".rodata"`).
+(def- xa-fs-symmap-reloc-sec (r sec-name)
+  (let ((tag (if (pairp (cdr (cdr (cdr (cdr r))))) (nth 4 r) nil)))
+    (cond ((eq tag 'text) sec-name) ((equal (nth 2 r) "") ".rodata") (t nil))))
+
+;; Format relocation entries for S-expression `--emit-symmap` (preserving target section for `.text`/`.rodata` section relocs).
+(def- xa-fs-symmap-relocs-sexp (r4s sec-name acc)
+  (if (null r4s)
+    (bytes-concat (reverse acc))
+    (let* ((r (car r4s)) (tsec (xa-fs-symmap-reloc-sec r sec-name))
+           (tail (if (stringp tsec) (cat " (section " (cat (xa-ir-sexp-esc tsec) "))\n")) ")\n")))
+      (xa-fs-symmap-relocs-sexp (cdr r4s) sec-name
+        (cons (cat "    (" (cat (str (nth 0 r)) (cat " " (cat (str (nth 1 r))
+                (cat " " (cat (xa-ir-sexp-esc (nth 2 r)) (cat " " (cat (str (nth 3 r)) tail)))))))) acc)))))
+
+;; Format leaf entries for JSON `--emit-symmap`.
+(def- xa-fs-symmap-leaves-json (lay code-bytes acc)
+  (if (null lay)
+    (xa-fs-symmap-join (reverse acc) ",\n" nil)
+    (let* ((e (car lay)) (raw (nth 0 e)) (mir (nth 1 e)) (emit (nth 2 e))
+           (off (nth 3 e)) (sz (nth 4 e)) (aw (nth 5 e)) (isr (nth 6 e)) (priv (nth 7 e))
+           (h (xa-xif-sha256-hex (sub code-bytes off (fx+ off sz))))
+           (obj (bytes-concat (list
+                  "    {\"name\": " (xa-ir-sexp-esc raw)
+                  ", \"mir\": " (xa-ir-sexp-esc mir)
+                  ", \"symbol\": " (xa-ir-sexp-esc emit)
+                  ", \"offset\": " (str off)
+                  ", \"size\": " (str sz)
+                  ", \"abi_words\": " (str aw)
+                  ", \"isr\": " (if isr "true" "false")
+                  ", \"priv\": " (if priv "true" "false")
+                  ", \"sha256\": " (xa-ir-sexp-esc h) "}"))))
+      (xa-fs-symmap-leaves-json (cdr lay) code-bytes (cons obj acc)))))
+
+;; Format relocation entries for JSON `--emit-symmap` (preserving `"target_section"` for `.text`/`.rodata` section relocs).
+(def- xa-fs-symmap-relocs-json (r4s sec-name acc)
+  (if (null r4s)
+    (xa-fs-symmap-join (reverse acc) ",\n" nil)
+    (let* ((r (car r4s)) (tsec (xa-fs-symmap-reloc-sec r sec-name))
+           (tail (if (stringp tsec) (cat ", \"target_section\": " (cat (xa-ir-sexp-esc tsec) "}")) "}")))
+      (xa-fs-symmap-relocs-json (cdr r4s) sec-name
+        (cons (cat "    {\"r_offset\": " (cat (str (nth 0 r))
+                (cat ", \"r_type\": " (cat (str (nth 1 r))
+                (cat ", \"target_sym\": " (cat (xa-ir-sexp-esc (nth 2 r))
+                (cat ", \"r_addend\": " (cat (str (nth 3 r)) tail)))))))) acc)))))
+
+;; Emit deterministic symbol/layout/relocation/SHA-256 manifest in S-expression or JSON (`.json`).
+(def xa-fs-build-symmap (path tgt-name isa sec-name leaf-align code-bytes has-oob trap-mode trap-sym oob-off lay r4s flat-sha)
+  (let* ((code-sha (xa-xif-sha256-hex code-bytes))
+         (tm-str (cond ((eq trap-mode 'inline) "inline") ((eq trap-mode 'extern) "extern") (t "sym")))
+         (tsym (if has-oob trap-sym nil))
+         (fjson (if (stringp flat-sha) (cat "  \"flat_bin_sha256\": " (cat (xa-ir-sexp-esc flat-sha) ",\n")) ""))
+         (fsexp (if (stringp flat-sha) (cat "  (flat-bin-sha256 " (cat (xa-ir-sexp-esc flat-sha) ")\n")) "")))
+    (if (xa-fs-symmap-sfx-p path ".json")
+      (bytes-concat (list
+        "{\n  \"target\": " (xa-ir-sexp-esc tgt-name) ",\n  \"isa\": " (xa-ir-sexp-esc isa) ",\n"
+        "  \"section\": " (xa-ir-sexp-esc sec-name) ",\n  \"leaf_align\": " (str leaf-align) ",\n"
+        "  \"code_size\": " (str (len code-bytes)) ",\n  \"code_sha256\": " (xa-ir-sexp-esc code-sha) ",\n" fjson
+        "  \"trap_mode\": " (xa-ir-sexp-esc tm-str) ",\n"
+        "  \"trap_symbol\": " (if (null tsym) "null" (xa-ir-sexp-esc tsym)) ",\n"
+        "  \"trap_offset\": " (if (null oob-off) "null" (str oob-off)) ",\n"
+        "  \"leaves\": [\n" (xa-fs-symmap-leaves-json lay code-bytes nil) "\n  ],\n"
+        "  \"relocations\": [\n" (xa-fs-symmap-relocs-json r4s sec-name nil) "\n  ]\n}\n"))
+      (bytes-concat (list
+        "(alien-s-symmap\n  (target " (xa-ir-sexp-esc tgt-name) ")\n  (isa " (xa-ir-sexp-esc isa) ")\n"
+        "  (section " (xa-ir-sexp-esc sec-name) ")\n  (leaf-align " (str leaf-align) ")\n"
+        "  (code-size " (str (len code-bytes)) ")\n  (code-sha256 " (xa-ir-sexp-esc code-sha) ")\n" fsexp
+        "  (trap-mode " (xa-ir-sexp-esc tm-str) ")\n"
+        "  (trap-symbol " (if (null tsym) "nil" (xa-ir-sexp-esc tsym)) ")\n"
+        "  (trap-offset " (if (null oob-off) "nil" (str oob-off)) ")\n"
+        "  (leaves\n" (xa-fs-symmap-leaves-sexp lay code-bytes nil) "  )\n"
+        "  (relocations\n" (xa-fs-symmap-relocs-sexp r4s sec-name nil) "  ))\n")))))

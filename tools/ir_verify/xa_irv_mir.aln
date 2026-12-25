@@ -52,28 +52,6 @@
 ;; True when `x` is a freestanding `(fs-elf-manifest-v1 ...)` metadata trailer attached by `--out-elf --emit-mir`.
 (def xav-fs-elf-manifest-elem-p (x) -> bool
   (and (pairp x) (equal (xav-air-id (car x)) "fs-elf-manifest-v1") (fx= (xav-list-len x) 9)))
-
-;; Constrain the root to five elements, except x86-64 v2 linked-image, AArch64 v2 `(a64-target <triple> <minos>)`,
-;; `(syscall-abi ...)`, or freestanding `"x64-alien-s"`/`"a64-alien-s"` dumps with a trailing `(fs-elf-manifest-v1 ...)`.
-(def xav-mir-dump-len-ok-p (ri form) -> bool
-  (let ((n (xav-list-len form))
-        (fs-m (and (pairp form) (pairp (cdr form))
-                   (or (equal (nth 1 form) "x64-alien-s") (equal (nth 1 form) "a64-alien-s")))))
-    (or (fx= n 5)
-        (and (pairp ri) (fx= n 6)
-             (or (xav-dump-syscall-abi-elem-p (nth 5 form))
-                 (and fs-m (xav-fs-elf-manifest-elem-p (nth 5 form)))
-                 (and (equal (nth 1 ri) 2)
-                      (or (equal (car ri) "x64")
-                          (and (equal (car ri) "a64") (xav-a64-dump-target-elem-p (nth 5 form)))))))
-        (and fs-m (pairp ri) (fx= n 7) (xav-fs-elf-manifest-elem-p (nth 6 form))
-             (or (xav-dump-syscall-abi-elem-p (nth 5 form))
-                 (and (equal (car ri) "a64") (equal (nth 1 ri) 2) (xav-a64-dump-target-elem-p (nth 5 form))))))))
-
-;; `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
-(def xav-mir-dump-form-ev-err (form (arch str)) -> (? str)
-  (let ((ri (xav-mir-dump-root-of form arch))) (if (pairp ri) (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form)) nil)))
-
 ;; True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 ;; `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the
 ;; trampoline dot-labels `.Lm4b_*`, `.Lrt_*` and `.Lxa_*`, the C `main` wrapper and JIT veneer labels `.Lx64_*`

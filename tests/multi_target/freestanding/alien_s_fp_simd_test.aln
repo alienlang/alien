@@ -840,7 +840,7 @@
     (write-file x64-isr-jt-ok
       "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn_isr_jt\" 0 0 isr ((0 \"xfn_isr_jt\") (4 1 0) (15 10 \"xjtbl_0\") (44 11 10 1) (60 11) (0 \"xjta_0\") (4 0 7) (21)) ((\"xjtbl_0\" \"xjta_0\")))))\n")
     (write-file a64-isr-jt-ok
-      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"isr_jt\" 0 0 isr ((lbl \"isr_jt\") (movz 1 0 0) (adr-lbl 10 \"xjtbl_0\") (ldr-rx 11 10 1 1) (br 11) (lbl \"xjta_0\") (movz 0 7 0) (ret)) ((\"xjtbl_0\" \"xjta_0\")) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls))))))\n")
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"isr_jt\" 0 48 isr ((lbl \"isr_jt\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stp-off 1 10 29 -4) (stur-x 11 29 -40) (movz 1 0 0) (adr-lbl 10 \"xjtbl_0\") (ldr-rx 11 10 1 1) (br 11) (lbl \"xjta_0\") (movz 0 7 0) (ldp-off 1 10 29 -4) (ldur-x 11 29 -40) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) ((\"xjtbl_0\" \"xjta_0\")) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls))))))\n")
     (fp-fail "R5 H1 neg: x64 ISR with dummy local jtbl + (15 11 xfn:fp_leaf) (60 11) fails closed" "forbidden indirect jump (op 60)"
       (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" x64-isr-dummy))
     (fp-fail "R5 H1 neg: A64 ISR with dummy local jtbl + closure tail call (br 10) fails closed" "forbidden indirect branch (br)"

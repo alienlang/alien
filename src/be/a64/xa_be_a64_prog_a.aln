@@ -1329,3 +1329,557 @@
                (fpd-env (xa-be-a64-peep-fpd-env ir smin))
                (r (xa-be-a64-pls-walk ir smin fpd-env 0 lbl-m lin-m bl-use trap-live call-use-m nil nil)))
           (if (null r) ir r))))))
+
+;; (`xa-be-a64-sys-word` lives in `src/be/x64/xa_be_x64_priv.aln`.)
+
+;; Encode a symbolic AArch64 MIR instruction list to lowercase hex bytes (used by alien-ir-verify --self-test oracle checks).
+(def xa-be-a64-enc-hex-cli (insts)
+  (let* ((l0 (xa-be-a64-layout-code-fixpoint insts 0 0))
+         (bs (xa-obj-chunks-str (xa-be-a64-encode-loop (nth 2 l0) 0 0 (nth 1 l0) nil))))
+    (xa-hex-ascii bs)))
+
+;;; ============================================================================
+;;; 9b. AArch64 Flat-EL1 Freestanding Reset Entry & 2 KiB Exception Vector Table
+;;; ============================================================================
+
+;; Build `k` consecutive AArch64 `(nop)` instructions onto `acc`.
+(def xa-fs-a64-nops (k acc) (if (fx<= k 0) acc (xa-fs-a64-nops (fx- k 1) (cons '(nop) acc))))
+
+;; Shift integer local labels in an AArch64 leaf IR list by `base` so sibling leaves never collide in `flat-ir`.
+(def xa-fs-a64-shift-lbls (xs base acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins))
+           (ins1 (case op
+                   ((lbl b b-far) (if (numberp (nth 1 ins)) (list op (fx+ (nth 1 ins) base)) ins))
+                   ((bcond bcond-far cbz cbz-far cbnz cbnz-far)
+                    (if (numberp (nth 2 ins)) (list op (nth 1 ins) (fx+ (nth 2 ins) base)) ins))
+                   ((tbz tbz-far tbnz tbnz-far)
+                    (if (numberp (nth 3 ins)) (list op (nth 1 ins) (nth 2 ins) (fx+ (nth 3 ins) base)) ins))
+                   (else ins))))
+      (xa-fs-a64-shift-lbls (cdr xs) base (cons ins1 acc)))))
+
+;; True when `s` starts with prefix `p`.
+(def- xa-fs-a64-el1-pfx-p (s p) (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+;; True when `s` uses a reserved compiler-internal, runtime, or `.rodata`/data-pool prefix (leaves and EL1 entries).
+(def xa-fs-a64-el1-reserved-sym-p (s)
+  (or (equal s "rt_prim_oob") (equal s "main") (and (fx> (len s) 0) (fx= (char-code-at s 0) 46))
+      (xa-fs-a64-el1-pfx-p s "rt_") (xa-fs-a64-el1-pfx-p s "xa_") (xa-fs-a64-el1-pfx-p s "m4b_")
+      (xa-fs-a64-el1-pfx-p s "acr_") (xa-fs-a64-el1-pfx-p s "xstr_")
+      (xa-fs-a64-el1-pfx-p s "xglb_") (xa-fs-a64-el1-pfx-p s "xjtbl_") (xa-fs-a64-el1-pfx-p s "alien_")
+      (xa-fs-a64-el1-pfx-p s "xbx_") (xa-fs-a64-el1-pfx-p s "xba_") (xa-fs-a64-el1-pfx-p s "xraw_")
+      (xa-fs-a64-el1-pfx-p s "xbig_") (xa-fs-a64-el1-pfx-p s "xsym_") (xa-fs-a64-el1-pfx-p s "xquo_")
+      (xa-fs-a64-el1-pfx-p s "xf64_") (xa-fs-a64-el1-pfx-p s "xclo_") (xa-fs-a64-el1-pfx-p s "xrt_")
+      (xa-fs-a64-el1-pfx-p s "xq_")))
+
+;; Validate an ELF symbol name from symbol `x` for `def-reset-entry` / `def-el1-vectors` / `(sym ...)`.
+(def- xa-fs-a64-el1-sym-name (x ctx allow-under-p)
+  (let* ((_sym (if (and (symbolp x) (not (null x)) (not (eq x t))) t
+                 (error (cat "freestanding: expected symbol for " ctx))))
+         (s (symbol-to-string x)))
+    (cond
+      ((or (fx= (len s) 0) (not (xa-fs-chars-ok-loop s 0 (len s) 'sym)))
+       (error (cat "freestanding: invalid ELF symbol for " (cat ctx (cat ": " s)))))
+      ((and (not allow-under-p) (fx= (char-code-at s 0) 95))
+       (error (cat "freestanding: leading '_' forbidden for " (cat ctx (cat ": " s)))))
+      ((or (xa-fs-a64-el1-reserved-sym-p s) (xa-fs-a64-el1-pfx-p s "xfn_"))
+       (error (cat "freestanding: reserved symbol name for " (cat ctx (cat ": " s)))))
+      (t s))))
+
+;; Zero-allocation scan checking whether `forms` contains any `def-reset-entry` or `def-el1-vectors` declaration.
+(def- xa-fs-a64-el1-has-form-p (forms)
+  (cond
+    ((null forms) nil)
+    ((let ((f (car forms))) (and (pairp f) (or (eq (car f) 'def-reset-entry) (eq (car f) 'def-el1-vectors)))) t)
+    (t (xa-fs-a64-el1-has-form-p (cdr forms)))))
+
+;; Partition top-level forms into `(list base-forms el1-forms order-list)` while strictly gating EL1 forms on
+;; `--target aarch64-none --allow-priv-isa`. Each `order-list` entry is `(cons 'leaf idx)` or `(cons 'el1 idx)`.
+(def- xa-fs-a64-el1-split-loop (forms tname allow-priv base-acc el1-acc ord-acc li ei)
+  (if (null forms)
+    (list (reverse base-acc) (reverse el1-acc) (reverse ord-acc))
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (or (eq (car f) 'def-reset-entry) (eq (car f) 'def-el1-vectors)))
+         (cond
+           ((not (equal tname "aarch64-none"))
+            (error (cat "freestanding: " (cat (symbol-to-string (car f)) " is only supported on --target aarch64-none"))))
+           ((not allow-priv)
+            (error (cat "freestanding: " (cat (symbol-to-string (car f)) " requires --allow-priv-isa"))))
+           (t
+            (xa-fs-a64-el1-split-loop (cdr forms) tname allow-priv base-acc (cons f el1-acc)
+              (cons (cons 'el1 ei) ord-acc) li (fx+ ei 1)))))
+        ((and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)))
+         (xa-fs-a64-el1-split-loop (cdr forms) tname allow-priv (cons f base-acc) el1-acc
+           (cons (cons 'leaf li) ord-acc) (fx+ li 1) ei))
+        (t (xa-fs-a64-el1-split-loop (cdr forms) tname allow-priv (cons f base-acc) el1-acc ord-acc li ei))))))
+
+;; Split module forms into `(list base-forms el1-forms order-list)` with zero-copy fast path when no EL1 forms exist.
+(def xa-fs-a64-el1-split-forms (forms tname allow-priv)
+  (if (not (xa-fs-a64-el1-has-form-p forms))
+    (list forms nil nil)
+    (xa-fs-a64-el1-split-loop forms tname allow-priv nil nil nil 0 0)))
+
+;; Map an ARMv8-A EL1 exception vector slot symbol to its architectural index `0..15`, or `-1` if unknown.
+(def- xa-fs-a64-el1-slot-idx (s)
+  (case s
+    (cur-sp0-sync 0) (cur-sp0-irq 1) (cur-sp0-fiq 2) (cur-sp0-serror 3)
+    (cur-spx-sync 4) (cur-spx-irq 5) (cur-spx-fiq 6) (cur-spx-serror 7)
+    (low-a64-sync 8) (low-a64-irq 9) (low-a64-fiq 10) (low-a64-serror 11)
+    (low-a32-sync 12) (low-a32-irq 13) (low-a32-fiq 14) (low-a32-serror 15)
+    (else -1)))
+
+;; Index scanned leaf metadata list `leaves` into `raw-name -> leaf-meta`.
+(def- xa-fs-a64-el1-index-leaves (leaves m)
+  (if (null leaves) m (xa-fs-a64-el1-index-leaves (cdr leaves) (put m (nth 0 (car leaves)) (car leaves)))))
+
+;; Validate that `hnm` is a defined leaf with `0..1` integer scalar param (and `(attrs isr)` when `need-isr` is true).
+(def- xa-fs-a64-el1-check-callee (hnm lmeta-m ctx need-isr)
+  (let ((lm (get lmeta-m hnm)))
+    (cond
+      ((null lm) (error (cat "freestanding: unknown leaf in " (cat ctx (cat ": " hnm)))))
+      ((and need-isr (not (nth 4 lm)))
+       (error (cat "freestanding: EL1 vector handler must declare (attrs isr): " hnm)))
+      ((fx> (nth 3 lm) 1)
+       (error (cat "freestanding: " (cat ctx (cat " callee may take at most 1 scalar i64/u64 param: " hnm)))))
+      ((and (fx= (nth 3 lm) 1)
+            (let ((pk (nth 1 (car (nth 2 lm))))) (not (or (eq pk 'i64) (eq pk 'u64)))))
+       (error (cat "freestanding: " (cat ctx (cat " callee param must be i64 or u64: " hnm)))))
+      ((not (or (eq (nth 6 lm) 'i64) (eq (nth 6 lm) 'u64)))
+       (error (cat "freestanding: " (cat ctx (cat " callee return type must be i64 or u64: " hnm)))))
+      (t hnm))))
+
+;; Collect declared `def-el1-vectors` names from `el1-forms` into a map `raw-name -> t` (rejecting duplicates).
+(def xa-fs-a64-el1-vtab-set (el1-forms m)
+  (if (null el1-forms)
+    m
+    (let ((f (car el1-forms)))
+      (if (and (pairp f) (eq (car f) 'def-el1-vectors) (pairp (cdr f)))
+        (let ((nm (xa-fs-a64-el1-sym-name (nth 1 f) "def-el1-vectors" nil)))
+          (if (has m nm)
+            (error (cat "freestanding: duplicate def-el1-vectors name: " nm))
+            (xa-fs-a64-el1-vtab-set (cdr el1-forms) (put m nm t))))
+        (xa-fs-a64-el1-vtab-set (cdr el1-forms) m)))))
+
+;; Parse one `(def-el1-vectors <name> clauses...)` form; returns `(list 'el1-vectors raw-nm emit-nm slots-vec)`.
+(def- xa-fs-a64-el1-parse-vtab-clauses (cs lmeta-m def-h seen smap)
+  (if (null cs)
+    (cons def-h smap)
+    (let ((c (car cs)))
+      (if (not (and (pairp c) (xa-air-proper-list-p c) (fx= (xa-list-len c) 2) (symbolp (car c)) (symbolp (nth 1 c))))
+        (error (cat "freestanding: malformed def-el1-vectors clause: " (format-sexp c)))
+        (let* ((k (car c)) (v (nth 1 c))
+               (h (if (eq v 'halt) 'halt (xa-fs-a64-el1-check-callee (symbol-to-string v) lmeta-m "def-el1-vectors" t))))
+          (cond
+            ((eq k 'default)
+             (if (has seen 'default)
+               (error "freestanding: duplicate default clause in def-el1-vectors")
+               (xa-fs-a64-el1-parse-vtab-clauses (cdr cs) lmeta-m h (put seen 'default t) smap)))
+            (t
+             (let ((idx (xa-fs-a64-el1-slot-idx k)))
+               (cond
+                 ((fx< idx 0) (error (cat "freestanding: unknown EL1 vector slot: " (symbol-to-string k))))
+                 ((has seen idx) (error (cat "freestanding: duplicate EL1 vector slot: " (symbol-to-string k))))
+                 (t (xa-fs-a64-el1-parse-vtab-clauses (cdr cs) lmeta-m def-h (put seen idx t) (put smap idx h))))))))))))
+
+;; Fill the 16-slot vector table handlers from `smap` and `def-h` (`i = 0..15`).
+(def- xa-fs-a64-el1-fill-slots (i def-h smap acc)
+  (if (fx>= i 16)
+    (apply vec (reverse acc))
+    (xa-fs-a64-el1-fill-slots (fx+ i 1) def-h smap (cons (if (has smap i) (get smap i) def-h) acc))))
+
+;; Parse and validate one `(def-el1-vectors <name> ...)` declaration.
+(def- xa-fs-a64-el1-parse-vtab (f sym-pfx lmeta-m)
+  (if (not (and (xa-air-proper-list-p f) (fx>= (xa-list-len f) 2)))
+    (error "freestanding: expected (def-el1-vectors <name> clauses...)")
+    (let* ((raw (xa-fs-a64-el1-sym-name (nth 1 f) "def-el1-vectors" nil))
+           (emit (cat sym-pfx raw))
+           (_re (if (or (xa-fs-a64-el1-reserved-sym-p emit) (xa-fs-a64-el1-pfx-p emit "xfn_"))
+                  (error (cat "freestanding: emitted def-el1-vectors name collides with reserved compiler namespace: " emit)) t))
+           (pr (xa-fs-a64-el1-parse-vtab-clauses (cdr (cdr f)) lmeta-m 'halt (map) (map))))
+      (list 'el1-vectors raw emit (xa-fs-a64-el1-fill-slots 0 (car pr) (cdr pr) nil)))))
+
+;; Parse `(stack-top <u64-lit | (sym <S>)>)` argument into `(cons 'imm u64)` or `(cons 'sym S)`.
+(def- xa-fs-a64-el1-parse-stack-top (v has-elf has-bin)
+  (if (and (pairp v) (xa-air-proper-list-p v) (fx= (xa-list-len v) 2) (eq (car v) 'sym))
+    (if (or has-elf has-bin)
+      (error "freestanding: (stack-top (sym ...)) requires --out-obj (unsupported with --out-elf or --out-bin)")
+      (cons 'sym (xa-fs-a64-el1-sym-name (nth 1 v) "stack-top symbol" t)))
+    (let ((u (cond
+               ((and (numberp v) (not (f64p v)) (>= v 0) (<= v 18446744073709551615)) v)
+               ((and (symbolp v) (not (null v)) (not (eq v t)) (xa-air-rt-s-hex-str-p (symbol-to-string v)))
+                (xa-air-rt-s-parse-hex-sym v t))
+               (t (error (cat "freestanding: def-reset-entry stack-top must be u64 or (sym S), got: " (format-sexp v)))))))
+      (cond
+        ((or (< u 16) (> u 18446744073709551600))
+         (error (cat "freestanding: def-reset-entry stack-top must be non-zero 16-byte aligned u64, got: " (str u))))
+        ((not (= (mod u 16) 0))
+         (error (cat "freestanding: def-reset-entry stack-top must be 16-byte aligned, got: " (str u))))
+        (t (cons 'imm u))))))
+
+;; Parse clauses of `(def-reset-entry <name> clauses...)` into `(list stack-spec callee vtab cpacr)`.
+(def- xa-fs-a64-el1-parse-reset-clauses (cs lmeta-m vtab-set has-elf has-bin seen st cal vt cp)
+  (if (null cs)
+    (cond
+      ((null st) (error "freestanding: def-reset-entry requires (stack-top <u64|(sym S)>)"))
+      ((null cal) (error "freestanding: def-reset-entry requires (entry <callee>)"))
+      (t (list st cal vt cp)))
+    (let ((c (car cs)))
+      (if (not (and (pairp c) (xa-air-proper-list-p c) (fx= (xa-list-len c) 2) (symbolp (car c))))
+        (error (cat "freestanding: malformed def-reset-entry clause: " (format-sexp c)))
+        (let ((k (car c)) (v (nth 1 c)))
+          (cond
+            ((has seen k) (error (cat "freestanding: duplicate def-reset-entry clause: " (symbol-to-string k))))
+            ((eq k 'stack-top)
+             (xa-fs-a64-el1-parse-reset-clauses (cdr cs) lmeta-m vtab-set has-elf has-bin (put seen k t)
+               (xa-fs-a64-el1-parse-stack-top v has-elf has-bin) cal vt cp))
+            ((eq k 'entry)
+             (let* ((_s (if (and (symbolp v) (not (null v))) t (error "freestanding: def-reset-entry (entry ...) expects leaf symbol")))
+                    (cnm (xa-fs-a64-el1-check-callee (symbol-to-string v) lmeta-m "def-reset-entry" nil)))
+               (xa-fs-a64-el1-parse-reset-clauses (cdr cs) lmeta-m vtab-set has-elf has-bin (put seen k t) st cnm vt cp)))
+            ((eq k 'vectors)
+             (let* ((_s (if (and (symbolp v) (not (null v))) t (error "freestanding: def-reset-entry (vectors ...) expects symbol")))
+                    (vnm (symbol-to-string v)))
+               (if (not (has vtab-set vnm))
+                 (error (cat "freestanding: unknown EL1 vector table in def-reset-entry: " vnm))
+                 (xa-fs-a64-el1-parse-reset-clauses (cdr cs) lmeta-m vtab-set has-elf has-bin (put seen k t) st cal vnm cp))))
+            ((eq k 'cpacr-fpen)
+             (if (and (numberp v) (not (f64p v)) (or (= v 0) (= v 3)))
+               (xa-fs-a64-el1-parse-reset-clauses (cdr cs) lmeta-m vtab-set has-elf has-bin (put seen k t) st cal vt v)
+               (error (cat "freestanding: def-reset-entry cpacr-fpen must be 0 or 3, got: " (format-sexp v)))))
+            (t (error (cat "freestanding: unknown def-reset-entry clause: " (symbol-to-string k))))))))))
+
+;; Parse and validate one `(def-reset-entry <name> ...)` declaration.
+(def- xa-fs-a64-el1-parse-reset (f sym-pfx lmeta-m vtab-set has-elf has-bin)
+  (if (not (and (xa-air-proper-list-p f) (fx>= (xa-list-len f) 3)))
+    (error "freestanding: expected (def-reset-entry <name> (stack-top ...) (entry ...) ...)")
+    (let* ((raw (xa-fs-a64-el1-sym-name (nth 1 f) "def-reset-entry" t))
+           (emit (cat sym-pfx raw))
+           (_re (if (or (xa-fs-a64-el1-reserved-sym-p emit) (xa-fs-a64-el1-pfx-p emit "xfn_"))
+                  (error (cat "freestanding: emitted def-reset-entry name collides with reserved compiler namespace: " emit)) t))
+           (pr (xa-fs-a64-el1-parse-reset-clauses (cdr (cdr f)) lmeta-m vtab-set has-elf has-bin (map) nil nil nil nil)))
+      (list 'reset-entry raw emit (nth 0 pr) (nth 1 pr) (nth 2 pr) (nth 3 pr)))))
+
+;; Emit minimal 1..4-instruction `movz`/`movk` sequence loading unsigned 64-bit `addr` into GPR `rd`.
+(def- xa-fs-a64-el1-load-u64-chunks (rd addr sh first acc)
+  (if (fx>= sh 4)
+    (if first (list (list 'movz rd 0 0)) (reverse acc))
+    (let ((chunk (mod addr 65536)) (nxt (/ addr 65536)))
+      (if (fx= chunk 0)
+        (xa-fs-a64-el1-load-u64-chunks rd nxt (fx+ sh 1) first acc)
+        (xa-fs-a64-el1-load-u64-chunks rd nxt (fx+ sh 1) nil
+          (cons (list (if first 'movz 'movk) rd chunk sh) acc))))))
+
+;; Synthesize verified pre-prologue AArch64 MIR for one parsed `def-reset-entry` spec.
+;; Guarantees `sp` is initialized BEFORE any stack touch, `x29=0`, `x30=0`, `x0` preserved, optional CPACR/VBAR + `isb`,
+;; `bl <callee>`, and post-return `wfi; b .` halt loop.
+(def- xa-fs-a64-el1-build-reset-ir (spec)
+  (let* ((raw (nth 1 spec))
+         (st (nth 3 spec))
+         (cal (nth 4 spec))
+         (vt (nth 5 spec))
+         (cp (nth 6 spec))
+         (sp-load (if (eq (car st) 'imm)
+                    (xa-fs-a64-el1-load-u64-chunks 16 (cdr st) 0 t nil)
+                    (list (list 'adr-lbl 16 (cdr st)) '(and-bm 16 16 60 59))))
+         (cp-ops (cond
+                   ((null cp) nil)
+                   ((fx= cp 0) '((movz 16 0 0) (msr-sysreg 16 16514) (isb)))
+                   (t '((movz 16 48 1) (msr-sysreg 16 16514) (isb)))))
+         (vt-ops (if (null vt) nil (list (list 'adr-lbl 16 vt) '(msr-sysreg 16 17920) '(isb)))))
+    (xa-append-fast (list (list 'lbl raw))
+      (xa-append-fast sp-load
+        (xa-append-fast '((mov-rr 31 16) (movz 29 0 0) (movz 30 0 0))
+          (xa-append-fast cp-ops
+            (xa-append-fast vt-ops
+              (list (list 'bl cal) '(lbl 1) '(wfi) '(b 1)))))))))
+
+;; Synthesize the 16 x 128 B = 2048 B AArch64 MIR slots for one `def-el1-vectors` table.
+(def- xa-fs-a64-el1-build-vtab-slots (slots k acc)
+  (if (fx>= k 16)
+    (reverse acc)
+    (let* ((h (at slots k))
+           (slbl (fx+ k 1))
+           (s-ir (if (eq h 'halt)
+                   (xa-fs-a64-nops 30 (list (list 'b slbl) '(wfi) (list 'lbl slbl)))
+                   (xa-fs-a64-nops 27
+                     (list '(eret) '(ldp-post 0 30 31 2) (list 'bl h) (list 'movz 0 k 0) '(stp-pre 0 30 31 -2) (list 'lbl slbl))))))
+      (xa-fs-a64-el1-build-vtab-slots slots (fx+ k 1) (xa-append-fast s-ir acc)))))
+
+;; Synthesize exact 2048-byte AArch64 MIR for one parsed `def-el1-vectors` spec.
+(def- xa-fs-a64-el1-build-vtab-ir (spec)
+  (cons (list 'lbl (nth 1 spec)) (xa-fs-a64-el1-build-vtab-slots (nth 3 spec) 0 nil)))
+
+;; Exact encoded byte size of an AArch64 MIR instruction list (`0` for `lbl`, `8` for `*-far`/`adr-lbl`, `4` otherwise).
+(def- xa-fs-a64-el1-ir-bytes (xs acc)
+  (if (null xs)
+    acc
+    (let ((op (car (car xs))))
+      (xa-fs-a64-el1-ir-bytes (cdr xs)
+        (fx+ acc (case op (lbl 0) ((b-far bcond-far cbz-far cbnz-far tbz-far tbnz-far adr-lbl) 8) (else 4)))))))
+
+;; Parse, validate, and build MIR items for all EL1 declarations, checking pairwise symbol collisions against `leaves`,
+;; `trap-sym`, and external `(stack-top (sym ...))` symbols. Returns `(list items vtab-set ext-syms-list ext-sym-set)`.
+(def- xa-fs-a64-el1-build-loop (el1-forms sym-pfx lmeta-m vtab-set has-elf has-bin trap-mode trap-sym seen-raw seen-emit ext-m acc)
+  (if (null el1-forms)
+    (list (reverse acc) vtab-set (map-keys ext-m) ext-m)
+    (let* ((f (car el1-forms))
+           (spec (if (eq (car f) 'def-el1-vectors)
+                   (xa-fs-a64-el1-parse-vtab f sym-pfx lmeta-m)
+                   (xa-fs-a64-el1-parse-reset f sym-pfx lmeta-m vtab-set has-elf has-bin)))
+           (kind (nth 0 spec)) (raw (nth 1 spec)) (emit (nth 2 spec))
+           (_c1 (cond
+                  ((has seen-raw raw) (error (cat "freestanding: duplicate module symbol: " raw)))
+                  ((has seen-emit emit) (error (cat "freestanding: duplicate emitted ELF symbol: " emit)))
+                  ((and (not (eq trap-mode 'inline)) (equal emit trap-sym))
+                   (error (cat "freestanding: EL1 symbol collides with --trap-mode target: " trap-sym)))
+                  (t t)))
+           (ext-m1 (if (and (eq kind 'reset-entry) (eq (car (nth 3 spec)) 'sym))
+                     (let ((es (cdr (nth 3 spec))))
+                       (if (or (has seen-raw es) (has seen-emit es) (equal es raw) (equal es emit)
+                               (and (not (eq trap-mode 'inline)) (equal es trap-sym)))
+                         (error (cat "freestanding: stack-top symbol collides with defined symbol: " es))
+                         (put ext-m es t)))
+                     ext-m))
+           (ir (if (eq kind 'el1-vectors) (xa-fs-a64-el1-build-vtab-ir spec) (xa-fs-a64-el1-build-reset-ir spec)))
+           (sz (xa-fs-a64-el1-ir-bytes ir 0))
+           (_szc (if (or (not (eq kind 'el1-vectors)) (fx= sz 2048)) t
+                   (error "freestanding: internal EL1 vector table size mismatch (expected 2048 B)"))))
+      (xa-fs-a64-el1-build-loop (cdr el1-forms) sym-pfx lmeta-m vtab-set has-elf has-bin trap-mode trap-sym
+        (put seen-raw raw t) (put seen-emit emit t) ext-m1 (cons (list kind raw emit sz ir) acc)))))
+
+;; Collect initial `seen-raw` and `seen-emit` symbol maps from `leaves`.
+(def- xa-fs-a64-el1-seed-seen (leaves rm em)
+  (if (null leaves)
+    (cons rm em)
+    (let ((lf (car leaves)))
+      (xa-fs-a64-el1-seed-seen (cdr leaves) (put rm (nth 0 lf) t) (put em (nth 1 lf) t)))))
+
+;; Validate external symbols in `ext-m` do not collide with any later-parsed EL1 declaration name.
+(def- xa-fs-a64-el1-chk-exts (items ext-m)
+  (if (null items)
+    t
+    (let ((it (car items)))
+      (if (or (has ext-m (nth 1 it)) (has ext-m (nth 2 it)))
+        (error (cat "freestanding: stack-top symbol collides with EL1 symbol: " (nth 1 it)))
+        (xa-fs-a64-el1-chk-exts (cdr items) ext-m)))))
+
+;; Entrypoint: parse and synthesize all `def-reset-entry` and `def-el1-vectors` items in `el1-forms`.
+(def xa-fs-a64-el1-prepare (el1-forms leaves sym-pfx trap-mode trap-sym has-elf has-bin)
+  (if (null el1-forms)
+    (list nil (map) nil (map))
+    (let* ((lmeta-m (xa-fs-a64-el1-index-leaves leaves (map)))
+           (vtab-set (xa-fs-a64-el1-vtab-set el1-forms (map)))
+           (ss (xa-fs-a64-el1-seed-seen leaves (map) (map)))
+           (res (xa-fs-a64-el1-build-loop el1-forms sym-pfx lmeta-m vtab-set has-elf has-bin
+                  trap-mode trap-sym (car ss) (cdr ss) (map) nil))
+           (_chk (xa-fs-a64-el1-chk-exts (nth 0 res) (nth 3 res))))
+      res)))
+
+;; Merge compiled AArch64 leaves and EL1 items in exact source order with `2048`-byte alignment for `el1-vectors`
+;; and `leaf-align` for leaves & `reset-entry`. Returns `(list flat-ir layout total-sz vtab-off-m vtab-ldefs sec-align)`.
+(def- xa-fs-a64-el1-layout-loop (order lvec mvec evec leaf-align priv-m idx cur-off flat-rev lay-rev voff-m vldefs max-al)
+  (if (null order)
+    (list (reverse flat-rev) (reverse lay-rev) cur-off voff-m (reverse vldefs) max-al)
+    (let* ((ord (car order)) (is-el1 (eq (car ord) 'el1)) (k (cdr ord))
+           (lbase (fx* idx 100000))
+           (it (if is-el1 (at evec k) nil))
+           (kind (if is-el1 (nth 0 it) 'leaf))
+           (raw (if is-el1 (nth 1 it) (nth 0 (at mvec k))))
+           (emit (if is-el1 (nth 2 it) (nth 1 (at mvec k))))
+           (exact-sz (if is-el1 (nth 3 it) (car (at lvec k))))
+           (raw-ir (if is-el1 (nth 4 it) (cdr (at lvec k))))
+           (ir (if (fx= lbase 0) raw-ir (xa-fs-a64-shift-lbls raw-ir lbase nil)))
+           (al (if (eq kind 'el1-vectors) 2048 leaf-align))
+           (rem (if (fx= cur-off 0) 0 (mod cur-off al)))
+           (pad (if (fx= rem 0) 0 (fx- al rem)))
+           (start-off (fx+ cur-off pad))
+           (flat1 (if (fx= pad 0) flat-rev (xa-fs-a64-nops (fxshr pad 2) flat-rev)))
+           (flat2 (xa-rev-prepend ir flat1))
+           (aw (if is-el1 0 (nth 3 (at mvec k))))
+           (isr-p (if is-el1 nil (nth 4 (at mvec k))))
+           (priv-p (if is-el1 t (get priv-m raw)))
+           (loc-p (if is-el1 nil (nth 5 (at mvec k))))
+           (ent (list raw raw emit start-off exact-sz aw isr-p priv-p loc-p))
+           (al-nm (if (eq kind 'el1-vectors) (cat ".Lvec_" raw) nil))
+           (voff1 (if (eq kind 'el1-vectors) (put voff-m raw (cons al-nm start-off)) voff-m))
+           (vld1 (if (eq kind 'el1-vectors) (cons (xa-obj-mk-sym al-nm 'text start-off exact-sz 'func) vldefs) vldefs))
+           (mal1 (if (fx> al max-al) al max-al)))
+      (xa-fs-a64-el1-layout-loop (cdr order) lvec mvec evec leaf-align priv-m (fx+ idx 1)
+        (fx+ start-off exact-sz) flat2 (cons ent lay-rev) voff1 vld1 mal1))))
+
+;; Layout compiled AArch64 leaves + EL1 reset/vector items in exact source declaration order.
+(def xa-fs-a64-el1-layout (order prepped leaves el1-items leaf-align priv-m)
+  (xa-fs-a64-el1-layout-loop order (apply vec prepped) (apply vec leaves) (apply vec el1-items)
+    leaf-align priv-m 0 0 nil nil (map) nil leaf-align))
+
+;; Serialize canonical `-v2` MIR dump entries for EL1 `reset-entry` and `el1-vectors` items.
+(def xa-fs-a64-el1-mir-entries (items acc)
+  (if (null items)
+    (bytes-concat (reverse acc))
+    (let* ((it (car items))
+           (kind (nth 0 it)) (raw (nth 1 it)) (ir (nth 4 it))
+           (mode-s (if (eq kind 'el1-vectors) " el1-vectors\n" " reset-entry\n"))
+           (ev (cat " (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn " (cat (xa-ir-sexp-esc raw) "))")))
+           (ent (bytes-concat (list "(" (xa-ir-sexp-esc raw) " 0 0" mode-s
+                                    (xa-dump-air-a64-insts ir) " nil" ev ")\n"))))
+      (xa-fs-a64-el1-mir-entries (cdr items) (cons ent acc)))))
+
+;; Union EL1 vector-table symbol names `vtab-set` into freestanding `.rodata` symbol allowlist `ro-set` in O(|vtab-set|).
+(def xa-fs-a64-el1-merge-ro-set (ro-set vtab-set)
+  (if (or (not (mapp vtab-set)) (fx= (map-len vtab-set) 0))
+    ro-set
+    (map-fold (lambda (acc k _v) (put acc k t)) ro-set vtab-set)))
+
+;; Reject any collision between `.rodata` label map `ro-off-m` and EL1 raw/emit/external symbol names.
+(def- xa-fs-a64-el1-chk-ro-items (items ro-off-m)
+  (if (null items)
+    t
+    (let* ((it (car items)) (raw (nth 1 it)) (emit (nth 2 it)))
+      (cond
+        ((has ro-off-m raw) (error (cat "freestanding: EL1 symbol collides with .rodata label: " raw)))
+        ((has ro-off-m emit) (error (cat "freestanding: EL1 emitted symbol collides with .rodata label: " emit)))
+        (t (xa-fs-a64-el1-chk-ro-items (cdr items) ro-off-m))))))
+
+;; Reject any collision between external stack-top symbol names `exts` and `.rodata` label map `ro-off-m`.
+(def- xa-fs-a64-el1-chk-ro-exts (exts ro-off-m)
+  (cond
+    ((null exts) t)
+    ((has ro-off-m (car exts)) (error (cat "freestanding: stack-top symbol collides with .rodata label: " (car exts))))
+    (t (xa-fs-a64-el1-chk-ro-exts (cdr exts) ro-off-m))))
+
+;; Fail closed if any EL1 raw, emitted, or external stack-top symbol collides with `.rodata` labels in `ro-off-m`.
+(def xa-fs-a64-el1-check-ro-disjoint (el1-items el1-exts ro-off-m)
+  (if (or (not (mapp ro-off-m)) (fx= (map-len ro-off-m) 0))
+    t
+    (let ((_1 (xa-fs-a64-el1-chk-ro-items el1-items ro-off-m)))
+      (xa-fs-a64-el1-chk-ro-exts el1-exts ro-off-m))))
+
+;; Collect EL1 raw, emitted (including `--sym-prefix`), and external `(stack-top (sym EXT))` symbol names into `m`.
+(def- xa-fs-a64-el1-sym-set-items (items m)
+  (if (null items) m
+    (let ((it (car items)))
+      (xa-fs-a64-el1-sym-set-items (cdr items) (put (put m (nth 1 it) t) (nth 2 it) t)))))
+
+(def- xa-fs-a64-el1-sym-set-exts (exts m)
+  (if (null exts) m (xa-fs-a64-el1-sym-set-exts (cdr exts) (put m (car exts) t))))
+
+;; Check every static record `r` in `rs` (`(vec-ref sctx 0)`) against EL1 symbol map `m` on both raw `(at r 1)` and emitted `(at r 13)` names.
+(def- xa-fs-a64-el1-chk-statics (rs m)
+  (if (null rs) t
+    (let* ((r (car rs)) (raw (at r 1)) (emit (at r 13)))
+      (cond
+        ((has m raw)
+         (error (cat "freestanding: static storage symbol collides with EL1 vector/reset/stack-top symbol: " raw)))
+        ((has m emit)
+         (error (cat "freestanding: emitted static symbol collides with EL1 vector/reset/stack-top symbol: " emit)))
+        (t (xa-fs-a64-el1-chk-statics (cdr rs) m))))))
+
+;; Fail closed before codegen/object emission if any static record (exported or local) collides with any EL1 item or stack-top symbol.
+(def xa-fs-a64-el1-check-static-disjoint (el1-items el1-exts sctx)
+  (if (or (not (vecp sctx)) (not (vec-ref sctx 4))) t
+    (let ((m (xa-fs-a64-el1-sym-set-exts el1-exts (xa-fs-a64-el1-sym-set-items el1-items (map)))))
+      (xa-fs-a64-el1-chk-statics (vec-ref sctx 0) m))))
+
+;; Return the raw name of the layout entry at byte offset `off`, or `fallback`.
+(def xa-fs-a64-el1-entry-name-at (off lay fallback)
+  (cond
+    ((null lay) fallback)
+    ((= (nth 3 (car lay)) off) (nth 0 (car lay)))
+    (t (xa-fs-a64-el1-entry-name-at off (cdr lay) fallback))))
+
+;; Scan `el1-items` collecting `(list vtab-set reset-names)` for `--out-elf` entry selection.
+(def- xa-fs-a64-el1-entry-info (items vset rnames)
+  (if (null items)
+    (cons vset (reverse rnames))
+    (let ((it (car items)))
+      (if (eq (nth 0 it) 'el1-vectors)
+        (xa-fs-a64-el1-entry-info (cdr items) (put vset (nth 1 it) t) rnames)
+        (xa-fs-a64-el1-entry-info (cdr items) vset (cons (nth 1 it) rnames))))))
+
+;; Find first layout entry in `lay` whose raw name is not in `vset`, returning its byte offset or nil.
+(def- xa-fs-a64-el1-first-non-vtab-off (lay vset)
+  (cond
+    ((null lay) nil)
+    ((not (has vset (nth 0 (car lay)))) (nth 3 (car lay)))
+    (t (xa-fs-a64-el1-first-non-vtab-off (cdr lay) vset))))
+
+;; Find byte offset of named layout item `nm` in `lay`, or error if absent.
+(def- xa-fs-a64-el1-find-lay-off (nm lay)
+  (cond
+    ((null lay) (error (cat "freestanding: --entry leaf not found: " nm)))
+    ((equal (nth 0 (car lay)) nm) (nth 3 (car lay)))
+    (t (xa-fs-a64-el1-find-lay-off nm (cdr lay)))))
+
+;; Select ELF `e_entry` byte offset for `--out-elf`: reject vector-table targets and vectors-only containers,
+;; default to the unique `def-reset-entry` when present, and require explicit `--entry` when multiple reset entries exist.
+(def xa-fs-a64-el1-find-entry-off (entry-opt lay el1-items)
+  (if (null el1-items)
+    (if (null entry-opt) (nth 3 (car lay)) (xa-fs-a64-el1-find-lay-off entry-opt lay))
+    (let* ((info (xa-fs-a64-el1-entry-info el1-items (map) nil))
+           (vset (car info))
+           (rnames (cdr info)))
+      (cond
+        ((not (null entry-opt))
+         (if (has vset entry-opt)
+           (error (cat "freestanding: --entry cannot target an EL1 vector table: " entry-opt))
+           (xa-fs-a64-el1-find-lay-off entry-opt lay)))
+        ((and (pairp rnames) (null (cdr rnames)))
+         (xa-fs-a64-el1-find-lay-off (car rnames) lay))
+        ((and (pairp rnames) (pairp (cdr rnames)))
+         (error "freestanding: multiple def-reset-entry declarations require explicit --entry for --out-elf"))
+        (t
+         (let ((off (xa-fs-a64-el1-first-non-vtab-off lay vset)))
+           (if (null off)
+             (error "freestanding: --out-elf requires a def-reset-entry or callable leaf (vectors-only module is non-bootable; use --out-obj or --out-bin)")
+             off)))))))
+
+;; Verify 1-to-1 section/external target identity on emitted `.rela<sec-name>` entries against `trelocs`.
+(def xa-fs-a64-verify-obj-reloc-secs (bs off end trels sym-off str-off shoff shent shnum shstr-off sec-name)
+  (cond
+    ((and (fx>= off end) (null trels)) t)
+    ((or (fx>= off end) (null trels))
+     (error "freestanding: emitted .rela entry count diverged from trelocs"))
+    (t
+     (let* ((tr (car trels)) (sk (xa-obj-tr-skind tr)) (sn (xa-obj-tr-sname tr))
+            (rsym (xa-fs-rd-u32-le bs (fx+ off 12)))
+            (sp (fx+ sym-off (fx* rsym 24)))
+            (st-name (xa-fs-rd-u32-le bs sp))
+            (st-info (char-code-at bs (fx+ sp 4)))
+            (st-shndx (xa-fs-rd-u16-le bs (fx+ sp 6)))
+            (tnm (xa-fs-rd-cstr bs (fx+ str-off st-name)))
+            (tsec-nm (if (and (fx> st-shndx 0) (fx< st-shndx shnum))
+                       (xa-fs-rd-cstr bs (fx+ shstr-off (xa-fs-rd-u32-le bs (fx+ shoff (fx* st-shndx shent)))))
+                       "")))
+       (cond
+         ((or (eq sk 'ext) (equal sk "ext"))
+          (if (and (fx= st-shndx 0) (equal tnm sn))
+            (xa-fs-a64-verify-obj-reloc-secs bs (fx+ off 24) end (cdr trels) sym-off str-off shoff shent shnum shstr-off sec-name)
+            (error (cat "freestanding: emitted .rela external target mismatch: expected " (cat sn (cat ", got " tnm))))))
+         ((or (eq sk 'data) (equal sk "data"))
+          (if (and (fx= (fxand st-info 15) 3) (equal tsec-nm ".rodata"))
+            (xa-fs-a64-verify-obj-reloc-secs bs (fx+ off 24) end (cdr trels) sym-off str-off shoff shent shnum shstr-off sec-name)
+            (error (cat "freestanding: emitted .rela .rodata section mismatch: got section " tsec-nm))))
+         ((or (eq sk 'text) (equal sk "text"))
+          (if (and (fx= (fxand st-info 15) 3) (equal tsec-nm sec-name))
+            (xa-fs-a64-verify-obj-reloc-secs bs (fx+ off 24) end (cdr trels) sym-off str-off shoff shent shnum shstr-off sec-name)
+            (error (cat "freestanding: emitted .rela code section mismatch: expected " (cat sec-name (cat ", got " tsec-nm))))))
+         (t (error "freestanding: unsupported treloc section kind in .rela verification")))))))
+
+;; Parse every 24-byte `Elf64_Rela` entry from emitted `.rela<sec>` bytes into 4-tuples `(r_offset r_type target_sym r_addend)`.
+(def xa-fs-parse-obj-relas (bs off end sym-off str-off acc)
+  (if (fx>= off end)
+    (reverse acc)
+    (let* ((roff (xa-fs-rd-u64-le bs off))
+           (rtype (xa-fs-rd-u32-le bs (fx+ off 8)))
+           (rsym (xa-fs-rd-u32-le bs (fx+ off 12)))
+           (radd (xa-fs-rd-i64-le bs (fx+ off 16)))
+           (st-name (xa-fs-rd-u32-le bs (fx+ sym-off (fx* rsym 24))))
+           (tnm (xa-fs-rd-cstr bs (fx+ str-off st-name))))
+      (xa-fs-parse-obj-relas bs (fx+ off 24) end sym-off str-off (xa-cl4 roff rtype tnm radd acc)))))
+
+;; Strip optional 5th section-kind tags from `r4s` for 1-to-1 4-tuple comparison against parsed `.rela` entries.
+(def xa-fs-r4-drop-tags (r4s acc)
+  (if (null r4s) (reverse acc)
+    (let ((r (car r4s))) (xa-fs-r4-drop-tags (cdr r4s) (xa-cl4 (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) acc)))))

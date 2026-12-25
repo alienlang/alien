@@ -10,8 +10,7 @@
 (def- xav-elf-small64 ((s str) (off i64)) -> i64
   (if (fx= (xav-elf-le s (fx+ off 4) 4 0 0) 0) (xav-elf-le s off 4 0 0) -1))
 
-;; Check a canonical PT_LOAD at program header `ph` whose file part `filesz` is bounded by the actual file length and
-;; whose memory image `memsz` (BSS included) is at least as large.
+;; Check a canonical PT_LOAD at program header `ph`: `filesz` fits in the file and `memsz` (BSS included) covers it.
 (def- xav-elf-load2-p ((s str) (ph i64) (flags i64) (off i64) (filesz i64) (memsz i64)) -> bool
   (let ((addr (fx+ 4194304 off)))
     (and (fx>= off 0) (fx>= filesz 0) (fx>= memsz filesz) (fx<= off (len s)) (fx<= filesz (fx- (len s) off))
@@ -134,8 +133,7 @@
 (def- xav-elf-push-blks ((xs list) (wl list)) -> list
   (if (null xs) wl (xav-elf-push-blks (cdr xs) (cons (car xs) wl))))
 
-;; Mark the blocks the entry reaches through the MIR verifier's own CFG (`cx` is
-;; `(vec imap bmap nb l2b llist fn-name has-jtbl jtbl-map)`), so verified jump-table arms count as reached.
+;; Mark blocks (jump-table arms included) the entry reaches in the MIR CFG `cx = (vec imap bmap nb l2b llist fn-name has-jtbl jtbl-map)`.
 (def- xav-elf-reach ((wl list) (cx (vec any)) (seen xai-int-set)) -> xai-int-set
   (if (null wl)
     seen
@@ -146,8 +144,7 @@
           (xav-amir-block-succs b (at cx 2) (at cx 1) (at cx 0) (at cx 4) (at cx 3) (at cx 5) (at cx 6) (at cx 7))
           (xav-elf-reach (xav-elf-push-blks succs (cdr wl)) cx (put seen b t)))))))
 
-;; Index of the first instruction of block `[s, e)` that emits executable code; bare labels (`0`) and
-;; pure NOP-alignment directives (`50`/`51`/`191`/`267`) emit no executable semantics.
+;; Index of the first code-emitting instruction in block `[s, e)`, skipping labels (`0`) and NOP alignment (`50`/`51`/`191`/`267`).
 (def- xav-elf-blk-code ((imap xai-inst-vec) (s i64) (e i64)) -> i64
   (cond
     ((fx>= s e) -1)
@@ -156,9 +153,8 @@
      (xav-elf-blk-code imap (fx+ s 1) e))
     (t s)))
 
-;; Report the first unreached block that emits bytes. The dataflow pass visits reachable blocks only, so such
-;; bytes (an unguarded indirect jump, an absolute store, a thread-context write) would enter the bound image
-;; with no check beyond opcode and label bounds.
+;; Report the first unreached block that emits bytes: dataflow visits reachable blocks only, so such bytes (an indirect
+;; jump, absolute store, or thread-context write) would enter the bound image with only opcode and label-bounds checks.
 (def- xav-elf-dead-err ((b i64) (nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (seen xai-int-set) (fname str)) -> str
   (cond
     ((fx>= b nb) "")
@@ -278,9 +274,8 @@
         ((equal op "call.rt") (equal tgt c))
         (t nil)))))
 
-;; Advance past one pure tail-merged framed epilogue step at `v[j]` (exact `xa-be-a64-peep-merge-epilogues` set
-;; for sibling tail calls), or return -1 if `v[j]` is not a pure epilogue instruction (forbidding calls, branches,
-;; traps, MV publication, and `ret`).
+;; Advance past one pure tail-merged framed epilogue step at `v[j]` (exact `xa-be-a64-peep-merge-epilogues` set for
+;; sibling tail calls), or return -1 for any other instruction (calls, branches, traps, MV publication, and `ret`).
 (def- xav-a64-csp-tm-epi-step ((v vec) (j i64) (n i64)) -> i64
   (let* ((ins (at v j))
          (op (car ins)))
@@ -332,8 +327,7 @@
   (let ((idx (get-or lmap tgt -1)))
     (if (fx< idx 0) nil (xav-a64-csp-tm-walk prep pi v (fx+ idx 1) (vec-len v) 32))))
 
-;; True when hot range `(s e)` holds a matching sibling tail call (direct `b`/`b-far` or `.Ltm_*` tail-merged epilogue);
-;; builds and returns the `.Ltm_*` label map lazily once per function so worst-case lookup stays O(n).
+;; True when hot range `(s e)` holds a matching sibling tail call (`b`/`b-far`/`.Ltm_*`); returns the lazily built, O(n) `.Ltm_*` label map.
 (def- xav-a64-csp-tail-in-p ((prep vec) (pi list) (v vec) (s i64) (e i64) lmap) -> (values bool (? map))
   (cond
     ((fx>= s e) (values nil lmap))
@@ -1397,8 +1391,7 @@
         (let ((v (xav-a64-p-get k p0 p1 0 0 0 0)))
           (fxor acc (if (and (not (fx= (fxand v 1024) 0)) (not (xav-a64-tcm-nt5-p tcm k))) (fxor v 4096) v)))))))
 
-;; Scan `imap[k..n)` for an `adr-lbl` targeting a closure dispatcher: `2` if `rt_b_apply`, `1` if `rt_call_clo`/
-;; `rt_b_funcall`, else `0`.
+;; Scan `imap[k..n)` for an `adr-lbl` of a closure dispatcher: `2` if `rt_b_apply`, `1` if `rt_call_clo`/`rt_b_funcall`, else `0`.
 (def xav-a64-sa-has-disp-adr ((imap vec) (k i64) (n i64) (seen i64)) -> i64
   (if (fx>= k n)
     seen
@@ -2410,8 +2403,7 @@
                 (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
         "forbidden static code/data label address passed in x0 to xfn_sd_s (stores through parameter)"))))
 
-;; Negative AArch64 fixtures pinning `ind-oc-effect` (`fp5`, `fp3`, `bfl`, `bfh`), `ind-oc-pack` bit 41, and
-;; `tc-join` (`ub`/`ua`).
+;; Negative AArch64 fixtures pinning `ind-oc-effect` (`fp5`, `fp3`, `bfl`, `bfh`), `ind-oc-pack` bit 41, and `tc-join` (`ub`/`ua`).
 (def- xav-a64-neg-sa-ind-pub-g ((s64 str)) -> list
   (let ((oc-x0 '((lbl "xfn_oc_x0") (ldur-x 0 0 6) (ret)))
         (tc-sink '((lbl "xfn_tc_s") (ldr-x 1 28 512) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))) (list
@@ -2549,7 +2541,8 @@
             (bind (at1 ex1) (if (or is-dtg (fx= ar -2)) (values ataken ext-clo) (xav-a64-sa-add-ataken lbl ar cfgm ataken ext-clo))
               (xav-a64-sa-scan-fn imap (fx+ i 1) n (fxor m (fxor 1 (fxor ro-adr fwd-b))) nm cfgm at1 ex1 memo1))))
         (let ((m1 (case op
-                    ((lbl movz movn movk cmp-i cmp-r stp-pre ldp-post ret cset tst-bm brk nop) m) ((str-x stur-x)
+                    ((lbl movz movn movk cmp-i cmp-r stp-pre ldp-post ret cset tst-bm brk nop) m)
+                    (mrs-sysreg (if (equal (xav-i2 ins) 17920) (fxor m 1) m)) ((str-x stur-x)
                      (if (and (fx= (fxand m 1024) 0) (equal (xav-i2 ins) 28) (xav-a64-tc-wr-overlap-p (xav-i3 ins) (fx+ (xav-i3 ins) 8)))
                        (fxor m 1024) m)) (stp-off (if (and (fx= (fxand m 1024) 0) (equal (xav-i3 ins) 28)
                               (xav-a64-tc-wr-overlap-p (fx* 8 (xav-i4 ins)) (fx+ (fx* 8 (xav-i4 ins)) 16))) (fxor m 1024) m))

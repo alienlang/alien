@@ -949,6 +949,56 @@
        (or (and (pairp (car fents)) (fx>= (xav-list-len (car fents)) 5) (xav-insts-has-raw-sys-p (nth 4 (car fents))))
            (xav-fents-has-raw-sys-p (cdr fents)))))
 
+;; Return the optional metadata tail list after the 5 fixed elements of a MIR dump root, or nil.
+(def xav-mir-dump-tail (form) -> list
+  (if (and (pairp form) (fx>= (xav-list-len form) 5))
+    (cdr (cdr (cdr (cdr (cdr form)))))
+    nil))
+
+;; Scan trailing metadata clauses `xs` for the first clause tagged `tag`, or nil.
+(def- xav-mir-dump-find-tag-loop (xs (tag str)) -> any
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (pairp (car xs)) (equal (xav-air-id (car (car xs))) tag)) (car xs))
+    (t (xav-mir-dump-find-tag-loop (cdr xs) tag))))
+
+;; Look up optional tagged metadata clause `(tag ...)` in the tail of MIR dump root `form`, or nil.
+(def xav-mir-dump-find-clause (form (tag str)) -> any
+  (xav-mir-dump-find-tag-loop (xav-mir-dump-tail form) tag))
+
+;; Count how many trailing clauses in `xs` carry tag `tag`.
+(def- xav-mir-dump-count-tag-loop (xs (tag str) (n i64)) -> i64
+  (if (not (pairp xs))
+    n
+    (xav-mir-dump-count-tag-loop (cdr xs) tag
+      (if (and (pairp (car xs)) (equal (xav-air-id (car (car xs))) tag)) (fx+ n 1) n))))
+
+;; Count how many clauses in the MIR dump root tail of `form` carry tag `tag`.
+(def xav-mir-dump-count-tag (form (tag str)) -> i64
+  (xav-mir-dump-count-tag-loop (xav-mir-dump-tail form) tag 0))
+
+;; Validate all optional trailing metadata clauses on a MIR dump root in any order without duplicate tags.
+;; Bitmask `seen`: 1 = syscall-abi, 2 = a64-target, 4 = rt-air-v1.
+(def xav-mir-dump-tail-ok-p (ri (fs-m bool) xs (seen i64)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t
+     (let* ((el (car xs))
+            (arch (if (pairp ri) (car ri) ""))
+            (ver (if (pairp ri) (nth 1 ri) 0)))
+       (cond
+         ((and (xav-dump-syscall-abi-elem-p el) (fx= (fxand seen 1) 0) (fx= (fxand seen 4) 0))
+          (xav-mir-dump-tail-ok-p ri fs-m (cdr xs) (fxor seen 1)))
+         ((and (equal arch "a64") (equal ver 2) (xav-a64-dump-target-elem-p el) (fx= (fxand seen 2) 0))
+          (xav-mir-dump-tail-ok-p ri fs-m (cdr xs) (fxor seen 2)))
+         ((and fs-m (xav-fs-elf-manifest-elem-p el) (fx= (fxand seen 8) 0))
+          (xav-mir-dump-tail-ok-p ri fs-m (cdr xs) (fxor seen 8)))
+         ((and (equal arch "x64") (equal ver 2) (fx= seen 0) (null (cdr xs))
+               (pairp el) (equal (xav-air-id (car el)) "rt-air-v1"))
+          t)
+         (t nil))))))
+
 ;; Cross-check optional `(syscall-abi ...)` metadata against the trusted CLI `--target` (mismatch check only, never authorization).
 (def- xav-dump-syscall-abi-err (form (rt-tbls list) req-arch (fs-target-p bool)) -> str
   (let* ((want (cond ((and (equal req-arch "x86-64") fs-target-p) "x64-syscall0")
@@ -957,13 +1007,15 @@
                      ((and (equal req-arch "aarch64") fs-target-p) "a64-svc0")
                      ((or (equal req-arch "x86-64") (equal req-arch "aarch64")) "linux-syscall")
                      (t nil)))
-         (has6 (and (pairp form) (fx>= (xav-list-len form) 6) (pairp (nth 5 form))
-                    (equal (xav-air-id (car (nth 5 form))) "syscall-abi"))))
+         (scnt (xav-mir-dump-count-tag form "syscall-abi"))
+         (scl (if (fx= scnt 1) (xav-mir-dump-find-clause form "syscall-abi") nil)))
     (cond
-      ((and has6 (not (xav-dump-syscall-abi-elem-p (nth 5 form))))
+      ((fx> scnt 1)
+       "duplicate (syscall-abi ...) metadata in MIR dump")
+      ((and (fx= scnt 1) (not (xav-dump-syscall-abi-elem-p scl)))
        "malformed (syscall-abi ...) metadata in MIR dump")
-      (has6
-       (let ((dabi (nth 1 (nth 5 form))))
+      ((fx= scnt 1)
+       (let ((dabi (nth 1 scl)))
          (cond
            ((and (stringp want) (not (equal dabi want)))
             (cat "MIR dump syscall ABI " dabi " does not match requested --target (" want ")"))
@@ -1308,7 +1360,7 @@
                      (or is-st (not (xav-a64-word-bit-overlap-p (at st 23) boff hi 76))))
               (cons boff hi) nil)))))))
 
-;; Validate optional 6th element `(syscall-abi <abi>)` of a standalone Alien-S MIR dump (mismatch check only).
+;; Validate optional trailing `(syscall-abi <abi>)` metadata clause of a standalone Alien-S MIR dump (mismatch check only).
 (def xav-dump-syscall-abi-elem-p (el) -> bool
   (and (pairp el) (fx= (xav-list-len el) 2) (equal (xav-air-id (nth 0 el)) "syscall-abi")
        (not (null (member (nth 1 el) '("linux-syscall" "x64-syscall0" "a64-svc0"))))))

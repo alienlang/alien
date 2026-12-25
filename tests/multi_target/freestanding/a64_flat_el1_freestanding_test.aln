@@ -1,0 +1,1883 @@
+#!/usr/bin/env alien-run
+;; End-to-end test suite for P2 AArch64 Flat-EL1 Freestanding Support (`a64-flat-el1`):
+;;   1. EL1 system registers (`CurrentEL` RO, `CPACR_EL1` RW, `VBAR_EL1` RW) + `CNTVCT_EL0` + `isb`/`dsb`
+;;   2. Standalone pre-prologue reset entry (`def-reset-entry`) with immediate u64 and external linker symbol stack-top
+;;   3. 2 KiB-aligned 16x128 B EL1 exception vector table (`def-el1-vectors`, `sh_addralign >= 2048`, exact 128 B slots)
+;;   4. Fail-closed compile-time and `alien-ir-verify --strict-unpriv` rejections without `--allow-priv-isa`
+;;   5. Positive `alien-ir-verify --target aarch64-none --strict-unpriv --allow-priv-isa` pass & `aarch64-apple-none` rejections
+;;   6. Static `ld.lld` bare-metal EL1 link + live `qemu-aarch64` EL0 execution of user-safe `CNTVCT_EL0` and `(attrs isr)` leaves (0 skips)
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one pass/fail assertion with optional diagnostic detail.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg (if (fx> (len detail) 0) (cat " :: " detail) ""))) (fx+ fail 1))))
+
+;; True when string list `xs` contains `flag`.
+(def- has-flag-p ((xs (list str)) (flag str)) -> bool
+  (cond ((null xs) nil) ((equal (car xs) flag) t) (t (has-flag-p (cdr xs) flag))))
+
+;; True when missing optional host tools must fail closed (`--no-skip`, `ALIEN_NO_SKIP`, `ALIEN_STRICT_TESTS`, or `CI`).
+(def- no-skip-p ((argv (list str))) -> bool (!fs-ro !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+    (or (has-flag-p argv "--no-skip")
+        (and (not (null ns)) (not (equal ns "")) (not (equal ns "0")))
+        (and (not (null st)) (not (equal st "")) (not (equal st "0")))
+        (and (not (null ci)) (not (equal ci "")) (not (equal ci "0"))))))
+
+;; Record a missing optional host tool: fail closed when `no-skip` is true, else emit `[SKIP]`.
+(def- skip-or-fail ((no-skip bool) (msg str) (fail i64)) -> i64 !io
+  (if no-skip
+    (chk nil (cat msg " (ALIEN_NO_SKIP=1)") "" fail)
+    (progn (print (cat "  [SKIP] " msg)) fail)))
+
+;; Locate an executable in PATH or common toolchain directories (`/opt/llvm/bin`, `$HOME/bin`, `$HOME/.local/bin`).
+(def- find-tool ((name str) (extras (list str))) -> (? str) (!fs-ro !exec)
+  (or (sh/which name) (find-tool-extras extras)))
+
+;; Return the first existing executable path in `xs`, or nil.
+(def- find-tool-extras ((xs (list str))) -> (? str) !fs-ro
+  (cond
+    ((null xs) nil)
+    ((sh/file-p (car xs)) (car xs))
+    (t (find-tool-extras (cdr xs)))))
+
+;; Run a command and assert exit code 0.
+(def- expect-ok ((msg str) (argv (list str)) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (chk (fx= (at r 0) 0) msg (cat "rc=" (str (at r 0)) " err=" (s/trim (at r 2)) " out=" (s/trim (at r 1))) fail)))
+
+;; Run a command and assert non-zero exit code with expected substring `needle` in stdout+stderr.
+(def- expect-fail ((msg str) (needle str) (argv (list str)) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 60 nil argv ""))
+         (rc (at r 0))
+         (comb (cat (at r 1) "\n" (at r 2)))
+         (ok (and (not (fx= rc 0)) (or (fx= (len needle) 0) (s/contains comb needle)))))
+    (chk ok msg (cat "rc=" (str rc) " want=" needle " got=" (s/trim comb)) fail)))
+
+;; Read little-endian unsigned 16-bit integer from binary string `b` at byte offset `off`.
+(def- rd-u16 ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Read little-endian unsigned 32-bit integer from binary string `b` at byte offset `off`.
+(def- rd-u32 ((b str) (off i64)) -> i64
+  (fxor (rd-u16 b off) (fxshl (rd-u16 b (fx+ off 2)) 16)))
+
+;; Read little-endian unsigned 64-bit integer as fixnum `i64` (for ELF offsets/sizes/addresses < 2^59).
+(def- rd-u64 ((b str) (off i64)) -> i64
+  (fx+ (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
+
+;; Read NUL-terminated ASCII C string starting at `off` in `b`.
+(def- rd-cstr-end ((b str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte b i) 0)) i (rd-cstr-end b (fx+ i 1) n)))
+
+;; Extract `.text` section `(sh_offset sh_size sh_addralign)` from ELF64 binary `b`, or nil.
+(def- elf-find-sec ((b str) (want str) (shoff i64) (shent i64) (shnum i64) (shstr-off i64) (i i64)) -> any
+  (if (fx>= i shnum)
+    nil
+    (let* ((p (fx+ shoff (fx* i shent)))
+           (noff (rd-u32 b p))
+           (nm (sub b (fx+ shstr-off noff) (rd-cstr-end b (fx+ shstr-off noff) (len b)))))
+      (if (equal nm want)
+        (vec (rd-u64 b (fx+ p 24)) (rd-u64 b (fx+ p 32)) (rd-u64 b (fx+ p 48)) (rd-u64 b (fx+ p 16)))
+        (elf-find-sec b want shoff shent shnum shstr-off (fx+ i 1))))))
+
+;; Locate ELF64 section `want` in binary `b`, returning `#(sh_off sh_sz sh_addralign sh_addr)` or nil.
+(def- elf-sec-info ((b str) (want str)) -> any
+  (let* ((shoff (rd-u64 b 40)) (shent (rd-u16 b 58)) (shnum (rd-u16 b 60)) (shstrndx (rd-u16 b 62))
+         (shstr-off (rd-u64 b (fx+ (fx+ shoff (fx* shstrndx shent)) 24))))
+    (elf-find-sec b want shoff shent shnum shstr-off 0)))
+
+;; Verify `dis` contains all substrings in `needles`.
+(def- check-substrings ((prefix str) (dis str) (needles (list str)) (fail i64)) -> i64 !io
+  (if (null needles)
+    fail
+    (let ((nd (car needles)))
+      (check-substrings prefix dis (cdr needles)
+        (chk (s/contains dis nd) (cat prefix ": contains '" nd "'") "" fail)))))
+
+;; Verify all 16 vector slots in `text-bytes` starting at `voff` have exact 128 B spacing and expected opcodes:
+;; slot 4 (`cur-spx-sync`) and slot 5 (`cur-spx-irq`) use `stp/movz/bl/ldp/eret + 27 nops`; all other slots use `wfi/b -4 + 30 nops`.
+(def- check-vtab-slots ((tb str) (voff i64) (k i64) (fail i64)) -> i64 !io
+  (if (fx>= k 16)
+    fail
+    (let* ((so (fx+ voff (fx* k 128)))
+           (w0 (rd-u32 tb so)) (w1 (rd-u32 tb (fx+ so 4))) (w2 (rd-u32 tb (fx+ so 8)))
+           (w3 (rd-u32 tb (fx+ so 12))) (w4 (rd-u32 tb (fx+ so 16)))
+           (wlast (rd-u32 tb (fx+ so 124)))
+           (is-isr (or (fx= k 4) (fx= k 5)))
+           (ok (if is-isr
+                 (and (fx= w0 2847898592) ;; stp x0, x30, [sp, #-16]! = 0xa9bf7be0
+                      (fx= w1 (fxor 3531603968 (fxshl k 5))) ;; movz x0, #k
+                      (fx= (fxand w2 4227858432) 2483027968) ;; bl <isr> (bits 31:26 = 0b100101)
+                      (fx= w3 2831252448) ;; ldp x0, x30, [sp], #16 = 0xa8c17be0
+                      (fx= w4 3600745440) ;; eret = 0xd69f03e0
+                      (fx= wlast 3573751839)) ;; trailing nop = 0xd503201f
+                 (and (fx= w0 3573751935) ;; wfi = 0xd503207f
+                      (fx= w1 402653183) ;; b -4 = 0x17ffffff
+                      (fx= wlast 3573751839)))))
+      (check-vtab-slots tb voff (fx+ k 1)
+        (chk ok (cat "vtab slot " (str k) " at +" (str (fx* k 128)) "B exact 128B layout")
+          (cat "w0=" (str w0) " w1=" (str w1) " w4=" (str w4)) fail)))))
+
+;; Check that `_start` initializes `sp` (`mov sp, x16` = 0x9100021f) STRICTLY BEFORE any stack store/push in `tb[off..off+sz)`.
+(def- check-sp-before-stack-touch ((tb str) (off i64) (end i64) (seen-sp bool)) -> bool
+  (if (fx>= off end)
+    seen-sp
+    (let ((w (rd-u32 tb off)))
+      (cond
+        ((fx= w 2432696863) t) ;; mov sp, x16 = 0x9100021f reached with 0 prior stack touches
+        ;; Reject any load/store instruction (bits [27:25] == 100/110 or bit 27==1 & bit 25==0) before SP init
+        ((and (fx= (fxand w 167772160) 134217728) (not (fx= (fxand w 4160749568) 2415919104))) nil)
+        (t (check-sp-before-stack-touch tb (fx+ off 4) end seen-sp))))))
+
+;; Test 1: Immediate stack-top reset entry + EL1 sysregs + 2 KiB-aligned 16x128 B vector table (.o, .elf, .bin, -O1 & -O2).
+(def- test-flat-el1-imm ((alien str) (irv str) (objdump (? str)) (no-skip bool) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/el1_imm.aln"))
+         (o2-o (cat wd "/el1_o2.o")) (o2-elf (cat wd "/el1_o2.elf")) (o2-bin (cat wd "/el1_o2.bin"))
+         (o2-mir (cat wd "/el1_o2.mir")) (o2-hdr (cat wd "/el1_o2.h")) (o2-sym (cat wd "/el1_o2.json"))
+         (o1-o (cat wd "/el1_o1.o"))
+         (_w (write-file src
+               (cat "(def-reset-entry _start\n"
+                    "  (stack-top 0x40100000)\n"
+                    "  (cpacr-fpen 3)\n"
+                    "  (vectors el1_vectors)\n"
+                    "  (entry kmain))\n\n"
+                    "(def el1_sync_isr ((slot i64)) -> i64 (attrs isr)\n"
+                    "  (return (+ slot (a64-mrs CurrentEL))))\n\n"
+                    "(def el1_irq_isr ((slot i64)) -> i64 (attrs isr)\n"
+                    "  (return slot))\n\n"
+                    "(def kmain ((dtb_pa i64)) -> i64\n"
+                    "  (let* ((el i64 (a64-mrs CurrentEL))\n"
+                    "         (cp i64 (a64-mrs CPACR_EL1))\n"
+                    "         (vb i64 (a64-mrs VBAR_EL1))\n"
+                    "         (t0 i64 (a64-mrs CNTVCT_EL0)))\n"
+                    "    (a64-msr! CPACR_EL1 (bit-or cp 3145728))\n"
+                    "    (a64-isb)\n"
+                    "    (a64-msr! VBAR_EL1 (a64-vector-addr el1_vectors))\n"
+                    "    (a64-dsb-sy)\n"
+                    "    (a64-isb)\n"
+                    "    (return (+ dtb_pa (+ el (+ vb t0))))))\n\n"
+                    "(def-el1-vectors el1_vectors\n"
+                    "  (cur-spx-sync el1_sync_isr)\n"
+                    "  (cur-spx-irq el1_irq_isr))\n")))
+         (f1 (expect-ok "flat-el1 -O2 compiles .o/.elf/.bin/.mir/.h/.json with --allow-priv-isa --verify-ir"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "-O2" "--file" src
+                     "--out-obj" o2-o "--out-elf" o2-elf "--base-addr" "0x40000000" "--entry" "_start"
+                     "--out-bin" o2-bin "--emit-mir" o2-mir "--emit-header" o2-hdr "--emit-symmap" o2-sym "--verify-ir")
+               fail))
+         (f2 (expect-ok "flat-el1 -O1 compiles .o with --allow-priv-isa --verify-ir"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "-O1" "--file" src "--out-obj" o1-o "--verify-ir")
+               f1))
+         (f3 (expect-ok "alien-ir-verify --target aarch64-none --strict-unpriv --allow-priv-isa accepts EL1 MIR"
+               (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" o2-mir) f2))
+         (f4 (expect-fail "alien-ir-verify --target aarch64-none --strict-unpriv rejects EL1 MIR without --allow-priv-isa"
+               "without --strict-unpriv --allow-priv-isa"
+               (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" o2-mir) f3))
+         (ob (read-file o2-o))
+         (tsec (elf-sec-info ob ".text"))
+         (toff (if (vecp tsec) (at tsec 0) -1))
+         (tsz (if (vecp tsec) (at tsec 1) 0))
+         (tal (if (vecp tsec) (at tsec 2) 0))
+         (tb (if (and (fx>= toff 0) (fx<= (fx+ toff tsz) (len ob))) (sub ob toff (fx+ toff tsz)) ""))
+         (f5 (chk (and (fx>= tal 2048) (fx>= tsz 4096)) "EL1 .o .text sh_addralign >= 2048 and contains 2 KiB vectors"
+               (cat "align=" (str tal) " size=" (str tsz)) f4))
+         (f6 (chk (check-sp-before-stack-touch tb 0 56 nil) "_start initializes sp before any stack touch" "" f5))
+         (f7 (check-vtab-slots tb 2048 0 f6))
+         (eb (read-file o2-elf))
+         (etsec (elf-sec-info eb ".text"))
+         (f8 (chk (and (fx= (rd-u16 eb 18) 183) (= (rd-u64 eb 24) 1073741824) (vecp etsec) (fx>= (at etsec 2) 2048))
+               "EL1 .elf header: EM_AARCH64, e_entry=0x40000000, .text sh_addralign >= 2048"
+               (cat "em=" (str (rd-u16 eb 18)) " entry=" (str (rd-u64 eb 24))) f7))
+         (f10 (if (null objdump)
+                (skip-or-fail no-skip "llvm-objdump absent: skipping EL1 .o/.elf disassembly checks" f8)
+                (let* ((dis-o (at (sh/exec-timeout 30 nil (list objdump "-d" o2-o) "") 1))
+                       (dis-e (at (sh/exec-timeout 30 nil (list objdump "-d" o2-elf) "") 1))
+                       (f9 (check-substrings "llvm-objdump .o" dis-o
+                             (list "<_start>:" "mov\tsp, x16" "mov\tx29, #0x0" "mov\tx30, #0x0"
+                                   "mrs\tx16, CurrentEL" "mrs\tx16, CPACR_EL1" "msr\tCPACR_EL1, x16"
+                                   "mrs\tx16, VBAR_EL1" "msr\tVBAR_EL1, x16" "mrs\tx16, CNTVCT_EL0"
+                                   "dsb\tsy" "isb" "<el1_vectors>:" "stp\tx0, x30, [sp, #-0x10]!"
+                                   "ldp\tx0, x30, [sp], #0x10" "eret" "wfi") f8)))
+                  (check-substrings "llvm-objdump .elf flat PIC" dis-e
+                    (list "adr\tx16, 0x40000800 <el1_vectors>") f9))))
+         (hdr (read-file o2-hdr)))
+    (chk (and (s/contains hdr "int64_t kmain(int64_t dtb_pa);") (not (s/contains hdr "_start")))
+      "C header exports kmain and omits _start/el1_vectors" "" f10)))
+
+;; Test 2: Reverse declaration order (default ELF e_entry = _start, negative ADR delta), .rodata + EL1 coexistence, external stack-top, and ld.lld link.
+(def- test-flat-el1-rev-and-sym ((alien str) (irv str) (objdump (? str)) (lld (? str)) (no-skip bool) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rev-src (cat wd "/el1_rev.aln"))
+         (rev-elf (cat wd "/el1_rev.elf")) (rev-bin (cat wd "/el1_rev.bin"))
+         (rev-o (cat wd "/el1_rev.o")) (rev-mir (cat wd "/el1_rev.mir"))
+         (_w1 (write-file rev-src
+                (cat "(const-bytes boot_msg \"el1-rodata\")\n"
+                     "(def-el1-vectors el1_vectors)\n"
+                     "(def kmain () -> i64 (return (+ (len boot_msg) (a64-mrs CurrentEL))))\n"
+                     "(def-reset-entry _start (stack-top 0x40200000) (vectors el1_vectors) (entry kmain))\n")))
+         (f1 (expect-ok "reverse order + .rodata compiles .o/.elf/.bin without --entry (defaults e_entry to _start)"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "-O2" "--file" rev-src
+                     "--out-obj" rev-o "--out-elf" rev-elf "--base-addr" "0x40000000"
+                     "--out-bin" rev-bin "--emit-mir" rev-mir "--verify-ir")
+               fail))
+         (reb (read-file rev-elf))
+         (re-ent (rd-u64 reb 24))
+         (rmir (read-file rev-mir))
+         (f2a (chk (and (> re-ent 1073743872) (s/contains rmir "(a64-target \"aarch64-none\" \"\")"))
+                "default --out-elf e_entry selects _start (not el1_vectors at 0x40000000) and EL1 MIR emits a64-target"
+                (cat "e_entry=" (str re-ent)) f1))
+         (f2b (expect-fail "reject --entry targeting EL1 vector table" "cannot target an EL1 vector table"
+                (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" rev-src
+                      "--out-elf" (cat wd "/bad_vent.elf") "--base-addr" "0x40000000" "--entry" "el1_vectors") f2a))
+         (f2 (if (null objdump)
+               (skip-or-fail no-skip "llvm-objdump absent: skipping reverse-order ADR disassembly check" f2b)
+               (let ((dis-r (at (sh/exec-timeout 30 nil (list objdump "-d" rev-elf) "") 1)))
+                 (chk (and (s/contains dis-r "0000000040000000 <el1_vectors>:")
+                           (s/contains dis-r "adr\tx16, 0x40000000 <el1_vectors>"))
+                   "reverse order .elf places el1_vectors at 0x40000000 with negative PC-relative ADR" "" f2b))))
+         (sym-src (cat wd "/el1_sym.aln"))
+         (sym-o (cat wd "/el1_sym.o")) (sym-mir (cat wd "/el1_sym.mir")) (sym-json (cat wd "/el1_sym.json"))
+         (_w2 (write-file sym-src
+                (cat "(const-bytes tag \"sym-ro\")\n"
+                     "(def-reset-entry _start\n"
+                     "  (stack-top (sym __el1_stack_top))\n"
+                     "  (vectors el1_vectors)\n"
+                     "  (entry kmain))\n"
+                     "(def kmain () -> i64 (return (+ (at tag 0) (a64-mrs CurrentEL))))\n"
+                     "(def-el1-vectors el1_vectors)\n")))
+         (f3 (expect-ok "external (stack-top (sym __el1_stack_top)) + .rodata compiles .o with --verify-ir"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "-O2" "--file" sym-src
+                     "--out-obj" sym-o "--emit-mir" sym-mir "--emit-symmap" sym-json "--verify-ir") f2))
+         (f3b (expect-fail "alien-ir-verify rejects EL1 MIR under --target aarch64-apple-none" "does not match"
+                (list irv "--target" "aarch64-apple-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" sym-mir) f3))
+         (f4 (expect-fail "external (stack-top (sym ...)) rejected with --out-elf" "requires --out-obj"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" sym-src
+                     "--out-elf" (cat wd "/bad_sym.elf") "--base-addr" "0x40000000") f3b))
+         (f5 (expect-fail "external (stack-top (sym ...)) rejected with --out-bin" "requires --out-obj"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" sym-src
+                     "--out-bin" (cat wd "/bad_sym.bin")) f4))
+         (sj (read-file sym-json))
+         (f5b (chk (and (s/contains sj "\"target_sym\": \"__el1_stack_top\"")
+                        (s/contains sj "\"r_type\": 275") (s/contains sj "\"r_type\": 277"))
+                "external stack-top symmap records ADRP+ADD relocs (275/277) for __el1_stack_top" "" f5))
+         (f6 (if (null objdump)
+               (skip-or-fail no-skip "llvm-objdump absent: skipping external stack-top disassembly check" f5b)
+               (let ((dis-s (at (sh/exec-timeout 30 nil (list objdump "-d" sym-o) "") 1)))
+                 (chk (and (s/contains dis-s "and\tx16, x16, #0xfffffffffffffff0")
+                           (s/contains dis-s "mov\tsp, x16"))
+                   "external stack-top emits 16B alignment mask and mov sp, x16" "" f5b)))))
+    (if (null lld)
+      (skip-or-fail no-skip "ld.lld absent: skipping static EL1 link verification" f6)
+      (let* ((lds (cat wd "/el1.ld")) (lnk (cat wd "/el1_linked.elf"))
+             (_w3 (write-file lds
+                    (cat "ENTRY(_start)\n"
+                         "__el1_stack_top = 0x40100000;\n"
+                         "SECTIONS {\n"
+                         "  . = 0x40000000;\n"
+                         "  .text : ALIGN(2048) { *(.text) }\n"
+                         "  .rodata : ALIGN(16) { *(.rodata) }\n"
+                         "}\n")))
+             (f7 (expect-ok "ld.lld statically links EL1 .o with .rodata and __el1_stack_top = 0x40100000"
+                   (list lld "-T" lds "-nostdlib" "-static" sym-o "-o" lnk) f6))
+             (lb (read-file lnk))
+             (lsec (elf-sec-info lb ".text"))
+             (f7b (chk (and (vecp lsec) (= (mod (at lsec 3) 2048) 0))
+                    "ld.lld linked .text section is 2 KiB-aligned" "" f7)))
+        (if (null objdump)
+          (skip-or-fail no-skip "llvm-objdump absent: skipping ld.lld linked ELF disassembly check" f7b)
+          (let ((dis-l (at (sh/exec-timeout 30 nil (list objdump "-d" lnk) "") 1)))
+            (chk (and (s/contains dis-l "0000000040000800 <el1_vectors>:")
+                      (s/contains dis-l "add\tx16, x16, #0x800")
+                      (or (s/contains dis-l "adr\tx16, 0x40100000 <__el1_stack_top>")
+                          (s/contains dis-l "adrp\tx16, 0x40100000")))
+              "ld.lld resolved __el1_stack_top=0x40100000 and 2 KiB-aligned el1_vectors=0x40000800" "" f7b)))))))
+
+;; Test 3: Strict fail-closed negative compile-time and IR-verifier rejections.
+(def- test-flat-el1-negatives ((alien str) (irv str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((f-el (cat wd "/neg_el.aln"))
+         (f-cp (cat wd "/neg_cp.aln"))
+         (f-vb (cat wd "/neg_vb.aln"))
+         (f-ro (cat wd "/neg_ro.aln"))
+         (f-rst (cat wd "/neg_rst.aln"))
+         (f-vt (cat wd "/neg_vt.aln"))
+         (f-un (cat wd "/neg_unalign.aln"))
+         (f-ni (cat wd "/neg_nonisr.aln"))
+         (f-sl (cat wd "/neg_slot.aln"))
+         (f-xbx-vt (cat wd "/neg_xbx_vt.aln"))
+         (f-xbx-sp (cat wd "/neg_xbx_sp.aln"))
+         (f-xbx-lf (cat wd "/neg_xbx_lf.aln"))
+         (f-xq-lf (cat wd "/neg_xq_lf.aln"))
+         (f-xraw-lf (cat wd "/neg_xraw_lf.aln"))
+         (f-poob-lf (cat wd "/neg_poob_lf.aln"))
+         (f-2rst (cat wd "/neg_2rst.aln"))
+         (f-vonly-typo (cat wd "/neg_vonly_typo.aln"))
+         (f-vonly-baddef (cat wd "/neg_vonly_baddef.aln"))
+         (f-sys-mir (cat wd "/pos_sys.mir"))
+         (_w1 (write-file f-el "(def f () -> i64 (return (a64-mrs CurrentEL)))\n"))
+         (_w2 (write-file f-cp "(def f ((v i64)) -> i64 (a64-msr! CPACR_EL1 v) (return (a64-mrs CPACR_EL1)))\n"))
+         (_w3 (write-file f-vb "(def f ((v i64)) -> i64 (a64-msr! VBAR_EL1 v) (return (a64-mrs VBAR_EL1)))\n"))
+         (_w4 (write-file f-ro "(def f ((v i64)) -> i64 (a64-msr! CurrentEL v) (return 0))\n"))
+         (_w5 (write-file f-rst "(def k () -> i64 (return 0))\n(def-reset-entry _start (stack-top 0x40100000) (entry k))\n"))
+         (_w6 (write-file f-vt "(def-el1-vectors el1_vectors)\n"))
+         (_w7 (write-file f-un "(def k () -> i64 (return 0))\n(def-reset-entry _start (stack-top 0x40100008) (entry k))\n"))
+         (_w8 (write-file f-ni "(def h ((s i64)) -> i64 (return s))\n(def-el1-vectors el1_vectors (cur-spx-irq h))\n"))
+         (_w9 (write-file f-sl "(def-el1-vectors el1_vectors (bogus-slot halt))\n"))
+         (_w10 (write-file f-xbx-vt "(const-bytes m \"hi\")\n(def k () -> i64 (return (len m)))\n(def-el1-vectors xbx_dr_fs_u_0)\n"))
+         (_w11 (write-file f-xbx-sp "(const-bytes m \"hi\")\n(def k () -> i64 (return (len m)))\n(def-reset-entry _start (stack-top (sym xbx_dr_fs_u_0)) (entry k))\n"))
+         (_w12 (write-file f-xbx-lf "(def xbx_dr_fs_u_0 () -> i64 (return 0))\n"))
+         (_w12b (write-file f-xq-lf "(def xq_foo () -> i64 (return 0))\n"))
+         (_w12c (write-file f-xraw-lf "(def xraw_foo () -> i64 (return 0))\n"))
+         (_w12d (write-file f-poob-lf "(def _prim_oob () -> i64 (return 0))\n"))
+         (_w13 (write-file f-2rst "(def k () -> i64 (return 0))\n(def-reset-entry _s1 (stack-top 0x40100000) (entry k))\n(def-reset-entry _s2 (stack-top 0x40200000) (entry k))\n"))
+         (_w14 (write-file f-vonly-typo "(def-reset-entri _start (stack-top 0x40100000) (entry kmain))\n(def-el1-vectors vecs)\n"))
+         (_w15 (write-file f-vonly-baddef "(def bad_short ())\n(def-el1-vectors vecs)\n")))
+    (->> fail
+      (expect-fail "reject CurrentEL without --allow-priv-isa"
+        "--allow-priv-isa"
+        (list alien "--target" "aarch64-none" "--file" f-el "--out-obj" (cat wd "/n1.o")))
+      (expect-fail "reject CPACR_EL1 without --allow-priv-isa"
+        "--allow-priv-isa"
+        (list alien "--target" "aarch64-none" "--file" f-cp "--out-obj" (cat wd "/n2.o")))
+      (expect-fail "reject VBAR_EL1 without --allow-priv-isa"
+        "--allow-priv-isa"
+        (list alien "--target" "aarch64-none" "--file" f-vb "--out-obj" (cat wd "/n3.o")))
+      (expect-fail "reject def-reset-entry without --allow-priv-isa"
+        "--allow-priv-isa"
+        (list alien "--target" "aarch64-none" "--file" f-rst "--out-obj" (cat wd "/n4.o")))
+      (expect-fail "reject def-el1-vectors without --allow-priv-isa"
+        "--allow-priv-isa"
+        (list alien "--target" "aarch64-none" "--file" f-vt "--out-obj" (cat wd "/n5.o")))
+      (expect-fail
+        "reject write to read-only CurrentEL even with --allow-priv-isa"
+        "read-only"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-ro "--out-obj" (cat wd "/n6.o")))
+      (expect-fail "reject unaligned stack-top 0x40100008"
+        "16-byte aligned"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-un "--out-obj" (cat wd "/n7.o")))
+      (expect-fail "reject non-ISR handler in def-el1-vectors"
+        "attrs isr"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-ni "--out-obj" (cat wd "/n8.o")))
+      (expect-fail "reject unknown vector slot name"
+        "unknown EL1 vector slot"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-sl "--out-obj" (cat wd "/n9.o")))
+      (expect-fail "reject def-reset-entry on x86-64-none"
+        "aarch64-none"
+        (list alien "--target" "x86-64-none" "--allow-priv-isa" "--file" f-rst "--out-obj" (cat wd "/n10.o")))
+      (expect-fail "reject def-el1-vectors named xbx_dr_fs_u_0 (.rodata collision)"
+        "reserved symbol name"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-xbx-vt "--out-obj" (cat wd "/n11.o")))
+      (expect-fail "reject stack-top (sym xbx_dr_fs_u_0) (.rodata collision)"
+        "reserved symbol name"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-xbx-sp "--out-obj" (cat wd "/n12.o")))
+      (expect-fail "reject leaf named xbx_dr_fs_u_0"
+        "reserved compiler namespace"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-xbx-lf "--out-obj" (cat wd "/n13.o")))
+      (expect-fail "reject CurrentEL on aarch64-apple-none"
+        "only supported on --target aarch64-none"
+        (list alien "--target" "aarch64-apple-none" "--allow-priv-isa" "--file" f-el "--out-obj" (cat wd "/n14.o")))
+      (expect-fail "reject CPACR_EL1 on aarch64-apple-none"
+        "only supported on --target aarch64-none"
+        (list alien "--target" "aarch64-apple-none" "--allow-priv-isa" "--file" f-cp "--out-obj" (cat wd "/n15.o")))
+      (expect-fail "reject VBAR_EL1 on aarch64-apple-none"
+        "only supported on --target aarch64-none"
+        (list alien "--target" "aarch64-apple-none" "--allow-priv-isa" "--file" f-vb "--out-obj" (cat wd "/n16.o")))
+      (expect-fail "reject def-el1-vectors on aarch64-apple-none"
+        "only supported on --target aarch64-none"
+        (list alien "--target" "aarch64-apple-none" "--allow-priv-isa" "--file" f-vt "--out-obj" (cat wd "/n17.o")))
+      (expect-fail "reject vectors-only module with --out-elf"
+        "non-bootable"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-vt "--out-elf" (cat wd "/n18.elf") "--base-addr" "0x40000000"))
+      (expect-fail "reject multiple def-reset-entry with --out-elf and no --entry"
+        "multiple def-reset-entry"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-2rst "--out-elf" (cat wd "/n19.elf") "--base-addr" "0x40000000"))
+      (expect-ok "emit sysreg-only MIR with --allow-priv-isa"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-cp
+              "--out-obj" (cat wd "/p_cp.o") "--emit-mir" f-sys-mir "--verify-ir"))
+      (expect-fail
+        "alien-ir-verify --strict-unpriv rejects CPACR_EL1 sysreg MIR without --allow-priv-isa"
+        "forbidden privileged/system instruction under --strict-unpriv"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" f-sys-mir))
+      (expect-fail
+        "alien-ir-verify rejects CPACR_EL1 sysreg MIR under --target aarch64-apple-none"
+        "only supported on --target aarch64-none"
+        (list irv "--target" "aarch64-apple-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" f-sys-mir))
+      (expect-fail
+        "alien-ir-verify default hosted --target aarch64-linux rejects CPACR_EL1 MIR"
+        "disallowed"
+        (list irv "--target" "aarch64-linux" "--air-file" f-sys-mir))
+      (expect-fail "reject --sym-prefix xbx_ on vectors-only module"
+        "reserved prefix"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--sym-prefix" "xbx_" "--file" f-vt "--out-obj" (cat wd "/n20.o")))
+      (expect-fail "reject --sym-prefix xba_ on vectors-only module"
+        "reserved prefix"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--sym-prefix" "xba_" "--file" f-vt "--out-obj" (cat wd "/n21.o")))
+      (expect-fail "reject --sym-prefix xq_ on vectors-only module"
+        "reserved prefix"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--sym-prefix" "xq_" "--file" f-vt "--out-obj" (cat wd "/n22.o")))
+      (expect-fail "reject leaf named xq_foo"
+        "reserved compiler namespace"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-xq-lf "--out-obj" (cat wd "/n23.o")))
+      (expect-fail "reject leaf named xraw_foo"
+        "reserved compiler namespace"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-xraw-lf "--out-obj" (cat wd "/n24.o")))
+      (expect-fail "reject --sym-prefix rt + leaf _prim_oob (rt_prim_oob collision)"
+        "reserved compiler namespace"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--sym-prefix" "rt" "--file" f-poob-lf "--out-obj" (cat wd "/n25.o")))
+      (expect-fail "reject --sym-prefix rt + def-reset-entry _start (rt_start collision)"
+        "reserved compiler namespace"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--sym-prefix" "rt" "--file" f-rst "--out-obj" (cat wd "/n26.o")))
+      (expect-fail "reject misspelled (def-reset-entri ...) in vector-only module (--out-bin)"
+        "expected (struct-layout"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-vonly-typo "--out-bin" (cat wd "/n27.bin")))
+      (expect-fail "reject misspelled (def-reset-entri ...) in vector-only module (--out-obj)"
+        "expected (struct-layout"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-vonly-typo "--out-obj" (cat wd "/n28.o")))
+      (expect-fail "reject malformed short (def ...) in vector-only module (--out-bin)"
+        "expected (struct-layout"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-vonly-baddef "--out-bin" (cat wd "/n29.bin"))))))
+
+;; Test 3b: Valid 6-slice (attrs isr), local-buf ISR sub_wr, and 10-live local-buf scalar-callee repro at -O1/-O2/-Os on aarch64-none & aarch64-apple-none.
+(def- test-isr-regressions ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((f-six (cat wd "/isr_six_slices.aln"))
+         (f-lbuf (cat wd "/isr_local_buf.aln"))
+         (f-spil (cat wd "/isr_10live_spill.aln"))
+         (_w1 (write-file f-six
+                (cat "(def sub_touch ((p (slice u8 mut))) -> i64 (attrs isr)\n"
+                     "  (if (>= (len p) 1) (put-u8! p 0 11))\n"
+                     "  (return (len p)))\n\n"
+                     "(def isr_six_slices ((p0 (slice u8 mut)) (p1 (slice u8 mut)) (p2 (slice u8 mut))\n"
+                     "                     (p3 (slice u8 mut)) (p4 (slice u8 mut)) (p5 (slice u8 mut))) -> i64 (attrs isr)\n"
+                     "  (let ((acc i64 (call-leaf sub_touch p0)))\n"
+                     "    (if (>= (len p0) 8) (put-u64! p0 0 1))\n"
+                     "    (if (>= (len p1) 8) (put-u64! p1 0 2))\n"
+                     "    (if (>= (len p2) 8) (put-u64! p2 0 3))\n"
+                     "    (if (>= (len p3) 8) (put-u64! p3 0 4))\n"
+                     "    (if (>= (len p4) 8) (put-u64! p4 0 5))\n"
+                     "    (if (>= (len p5) 8) (put-u64! p5 0 6))\n"
+                     "    (return (+ acc (+ (len p1) (+ (len p2) (+ (len p3) (+ (len p4) (len p5)))))))))\n")))
+         (_w2 (write-file f-lbuf
+                (cat "(def sub_wr ((p (slice u8 mut))) -> i64 (attrs isr)\n"
+                     "  (if (>= (len p) 8) (put-u64! p 0 3735928559))\n"
+                     "  (return (len p)))\n\n"
+                     "(def top_isr ((slot i64)) -> i64 (attrs isr)\n"
+                     "  (local-buf b 32)\n"
+                     "  (put-u8! b (bit-and slot 31) 42)\n"
+                     "  (let ((n i64 (call-leaf sub_wr b)))\n"
+                     "    (return (+ n (load-u64 b 0)))))\n\n"
+                     "(def-el1-vectors el1_vecs (cur-spx-irq top_isr))\n")))
+         (_w3 (write-file f-spil
+                (cat "(def tick ((x i64)) -> i64 (attrs isr)\n"
+                     "  (return (+ (* x 3) 1)))\n\n"
+                     "(def cal ((x i64)) -> i64 (attrs isr)\n"
+                     "  (let* ((a0 i64 (call-leaf tick x))\n"
+                     "         (a1 i64 (call-leaf tick (+ x 1)))\n"
+                     "         (a2 i64 (call-leaf tick (+ x 2)))\n"
+                     "         (a3 i64 (call-leaf tick (+ x 3)))\n"
+                     "         (a4 i64 (call-leaf tick (+ x 4)))\n"
+                     "         (a5 i64 (call-leaf tick (+ x 5)))\n"
+                     "         (a6 i64 (call-leaf tick (+ x 6)))\n"
+                     "         (a7 i64 (call-leaf tick (+ x 7)))\n"
+                     "         (a8 i64 (call-leaf tick (+ x 8)))\n"
+                     "         (a9 i64 (call-leaf tick (+ x 9))))\n"
+                     "    (return (+ (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) (+ a6 a7))) (+ a8 a9)))))\n\n"
+                     "(def irq ((slot i64)) -> i64 (attrs isr)\n"
+                     "  (local-buf scratch 16)\n"
+                     "  (put-u8! scratch 0 (bit-and slot 255))\n"
+                     "  (put-u8! scratch 1 (bit-and (+ slot 7) 255))\n"
+                     "  (return (call-leaf cal (at scratch 1))))\n\n"
+                     "(def irq_keep ((slot i64)) -> i64 (attrs isr)\n"
+                     "  (local-buf scratch 16)\n"
+                     "  (put-u8! scratch 0 (bit-and slot 255))\n"
+                     "  (put-u8! scratch 1 (bit-and (+ slot 7) 255))\n"
+                     "  (let ((r i64 (call-leaf cal (at scratch 1))))\n"
+                     "    (return (+ r (at scratch 0)))))\n"))))
+    (->> fail
+      (expect-ok "6-slice (attrs isr) passes --verify-ir on aarch64-none -O1"
+        (list alien "--target" "aarch64-none" "-O1" "--file" f-six "--out-obj" (cat wd "/s6_n_o1.o") "--verify-ir"))
+      (expect-ok "6-slice (attrs isr) passes --verify-ir on aarch64-none -O2"
+        (list alien "--target" "aarch64-none" "-O2" "--file" f-six "--out-obj" (cat wd "/s6_n_o2.o") "--verify-ir"))
+      (expect-ok "6-slice (attrs isr) passes --verify-ir on aarch64-none -Os"
+        (list alien "--target" "aarch64-none" "-Os" "--file" f-six "--out-obj" (cat wd "/s6_n_os.o") "--verify-ir"))
+      (expect-ok "6-slice (attrs isr) passes --verify-ir on aarch64-apple-none -O1"
+        (list alien "--target" "aarch64-apple-none" "-O1" "--file" f-six "--out-obj" (cat wd "/s6_a_o1.o") "--verify-ir"))
+      (expect-ok "6-slice (attrs isr) passes --verify-ir on aarch64-apple-none -O2"
+        (list alien "--target" "aarch64-apple-none" "-O2" "--file" f-six "--out-obj" (cat wd "/s6_a_o2.o") "--verify-ir"))
+      (expect-ok "6-slice (attrs isr) passes --verify-ir on aarch64-apple-none -Os"
+        (list alien "--target" "aarch64-apple-none" "-Os" "--file" f-six "--out-obj" (cat wd "/s6_a_os.o") "--verify-ir"))
+      (expect-ok "valid (attrs isr) with local-buf indexed write + call-leaf sub_wr passes --verify-ir"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "-O2" "--file" f-lbuf "--out-obj" (cat wd "/lbuf.o") "--verify-ir"))
+      (expect-ok "10-live local-buf spilling-callee ISR passes --verify-ir on aarch64-none -O1"
+        (list alien "--target" "aarch64-none" "-O1" "--file" f-spil "--out-obj" (cat wd "/sp_n_o1.o") "--verify-ir"))
+      (expect-ok "10-live local-buf spilling-callee ISR passes --verify-ir on aarch64-none -O2"
+        (list alien "--target" "aarch64-none" "-O2" "--file" f-spil "--out-obj" (cat wd "/sp_n_o2.o") "--verify-ir"))
+      (expect-ok "10-live local-buf spilling-callee ISR passes --verify-ir on aarch64-none -Os"
+        (list alien "--target" "aarch64-none" "-Os" "--file" f-spil "--out-obj" (cat wd "/sp_n_os.o") "--verify-ir"))
+      (expect-ok "10-live local-buf spilling-callee ISR passes --verify-ir on aarch64-apple-none -O1"
+        (list alien "--target" "aarch64-apple-none" "-O1" "--file" f-spil "--out-obj" (cat wd "/sp_a_o1.o") "--verify-ir"))
+      (expect-ok "10-live local-buf spilling-callee ISR passes --verify-ir on aarch64-apple-none -O2"
+        (list alien "--target" "aarch64-apple-none" "-O2" "--file" f-spil "--out-obj" (cat wd "/sp_a_o2.o") "--verify-ir"))
+      (expect-ok "10-live local-buf spilling-callee ISR passes --verify-ir on aarch64-apple-none -Os"
+        (list alien "--target" "aarch64-apple-none" "-Os" "--file" f-spil "--out-obj" (cat wd "/sp_a_os.o") "--verify-ir")))))
+
+;; Repeat string `s` `n` times.
+(def- rep-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+;; Build 16-slot EL1 vector table MIR S-expression dispatching slot 5 to `hnm` and halting all other slots.
+(def- mk-vtab-mir-slots ((k i64) (hnm str) (acc str)) -> str
+  (if (fx>= k 16)
+    acc
+    (let* ((lid (str (fx+ 100 k)))
+           (sl (if (fx= k 5)
+                 (cat " (lbl " lid ") (stp-pre 0 30 31 -2) (movz 0 5 0) (bl \"" hnm "\") (ldp-post 0 30 31 2) (eret)" (rep-str " (nop)" 27 ""))
+                 (cat " (lbl " lid ") (wfi) (b " lid ")" (rep-str " (nop)" 30 "")))))
+      (mk-vtab-mir-slots (fx+ k 1) hnm (cat acc sl)))))
+
+;; Build a forged `-v2` EL1 MIR dump with framed ISR `bad_isr` executing `body-ins` (reading incoming `x1` via memory address operand).
+(def- mk-memrd-isr-mir ((body-ins str) (vtab-slots str)) -> str
+  (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+       "(\"bad_isr\" 0 160 isr ((lbl \"bad_isr\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 160) "
+       "(stp-off 16 31 29 -2) (stp-off 1 17 29 -4) (stp-off 3 2 29 -6) (stp-off 5 4 29 -8) "
+       "(stp-off 7 6 29 -10) (stp-off 9 8 29 -12) (stp-off 11 10 29 -14) (stp-off 13 12 29 -16) (stp-off 15 14 29 -18) "
+       body-ins " "
+       "(ldp-off 17 16 29 -3) (ldp-off 2 1 29 -5) (ldp-off 4 3 29 -7) (ldp-off 6 5 29 -9) "
+       "(ldp-off 8 7 29 -11) (ldp-off 10 9 29 -13) (ldp-off 12 11 29 -15) (ldp-off 14 13 29 -17) (ldur-x 15 29 -144) "
+       "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+       "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"bad_isr\") "
+       "(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))) "
+       "(\"el1_vecs\" 0 0 el1-vectors ((lbl \"el1_vecs\")" vtab-slots ") nil "
+       "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"el1_vecs\") "
+       "(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) "
+       "(a64-target \"aarch64-none\" \"\"))\n"))
+
+;; Loop over load/store/atomic opcode pins verifying `alien-ir-verify` rejects each via `xav-a64-el1-mem-read-mask`.
+(def- run-memrd-loop ((irv str) (wd str) (vtab-slots str) (specs list) (idx i64) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null specs)
+    fail
+    (let* ((sp (car specs)) (tag (car sp)) (ins (cdr sp))
+           (mf (cat wd "/memrd_" (str idx) ".mir"))
+           (_w (write-file mf (mk-memrd-isr-mir ins vtab-slots)))
+           (f1 (expect-fail (cat "mem-read-mask pin [" tag "] rejects incoming x1 address read")
+                 "incoming argument register x1"
+                 (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" mf) fail)))
+      (run-memrd-loop irv wd vtab-slots (cdr specs) (fx+ idx 1) f1))))
+
+;; Forged-MIR rows for relaxed/acquire/release `ldxr`/`stxr`/LSE reads of the undelivered `x1`, and `ldxr` reads of its spill slot.
+(def- s37-memrd-specs () -> list
+  (list
+    (cons "ldxr-x" "(ldxr-x 0 1)")
+    (cons "ldxr-w" "(ldxr-w 0 1)")
+    (cons "ldxr-h" "(ldxr-h 0 1)")
+    (cons "ldxr-b" "(ldxr-b 0 1)")
+    (cons "stxr-x" "(stxr-x 9 0 1)")
+    (cons "stxr-w" "(stxr-w 9 0 1)")
+    (cons "stxr-h" "(stxr-h 9 0 1)")
+    (cons "stxr-b" "(stxr-b 9 0 1)")
+    (cons "cas-x" "(cas-x 0 0 1)")
+    (cons "casa-h" "(casa-h 0 0 1)")
+    (cons "casl-b" "(casl-b 0 0 1)")
+    (cons "ldadd-w" "(ldadd-w 0 9 1)")
+    (cons "ldadda-x" "(ldadda-x 0 9 1)")
+    (cons "ldaddl-b" "(ldaddl-b 0 9 1)")
+    (cons "swp-h" "(swp-h 0 9 1)")
+    (cons "swpa-w" "(swpa-w 0 9 1)")
+    (cons "swpl-x" "(swpl-x 0 9 1)")
+    (cons "ldset-x" "(ldset-x 0 9 1)")
+    (cons "ldseta-w" "(ldseta-w 0 9 1)")
+    (cons "ldsetl-x" "(ldsetl-x 0 9 1)")
+    (cons "ldclr-w" "(ldclr-w 0 9 1)")
+    (cons "ldclra-x" "(ldclra-x 0 9 1)")
+    (cons "ldclrl-w" "(ldclrl-w 0 9 1)")
+    (cons "ldxr-x slot" "(sub-i 10 29 32) (ldxr-x 0 10)")
+    (cons "ldxr-w slot" "(sub-i 10 29 28) (ldxr-w 0 10)")
+    (cons "ldxr-h slot" "(sub-i 10 29 32) (ldxr-h 0 10)")
+    (cons "ldxr-b slot" "(sub-i 10 29 25) (ldxr-b 0 10)")))
+
+;; Test 3c: Compact load/store/atomic opcode loop pinning every arm of `xav-a64-el1-mem-read-mask`, plus an `x1`-free `ldxr` control.
+(def- test-mem-read-mask-pins ((irv str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((vtab-slots (mk-vtab-mir-slots 0 "bad_isr" ""))
+        (specs (list
+                 (cons "ldur-x" "(ldur-x 0 1 0)")
+                 (cons "ldr-x" "(ldr-x 0 1 0)")
+                 (cons "ldr-w" "(ldr-w 0 1 0)")
+                 (cons "ldr-b" "(ldr-b 0 1 0)")
+                 (cons "str-x" "(str-x 0 1 0)")
+                 (cons "stur-x" "(stur-x 0 1 0)")
+                 (cons "ldar-x" "(ldar-x 0 1)")
+                 (cons "ldaxr-x" "(ldaxr-x 0 1)")
+                 (cons "stlr-x" "(stlr-x 0 1)")
+                 (cons "ldr-rx-base" "(ldr-rx 0 1 0 0)")
+                 (cons "ldr-rx-idx" "(ldr-rx 0 0 1 0)")
+                 (cons "str-rx-base" "(str-rx 0 1 0 0)")
+                 (cons "str-rx-idx" "(str-rx 0 0 1 0)")
+                 (cons "ldp-off" "(ldp-off 0 9 1 0)")
+                 (cons "stp-off" "(stp-off 0 0 1 0)")
+                 (cons "stlxr-x" "(stlxr-x 9 0 1)")
+                 (cons "casal-x" "(casal-x 0 0 1)")
+                 (cons "ldaddal-x" "(ldaddal-x 0 9 1)")
+                 (cons "swpal-x" "(swpal-x 0 9 1)")
+                 (cons "ldsetal-x" "(ldsetal-x 0 9 1)")
+                 (cons "ldclral-x" "(ldclral-x 0 9 1)")))
+        (ok-mir (cat wd "/memrd_ok.mir")))
+    (write-file ok-mir (mk-memrd-isr-mir "(sub-i 10 29 8) (ldxr-x 0 10)" vtab-slots))
+    (->> fail
+      (run-memrd-loop irv wd vtab-slots (append specs (s37-memrd-specs)) 0)
+      (expect-ok "mem-read-mask control: ldxr-x of a slot without x1 passes"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" ok-mir)))))
+
+;; Test 3d: 7/8/9-arg `(fs-stack)` `f64`-returning reset-root verification across -O1/-O2/-Os + live QEMU.
+(def- test-fs-stack-f64-reset-root ((alien str) (irv str) (clang (? str)) (lld (? str)) (qa (? str)) (no-skip bool) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/el1_fs_stack_f64.aln"))
+         (o1-o (cat wd "/fs_f64_o1.o")) (o2-o (cat wd "/fs_f64_o2.o")) (os-o (cat wd "/fs_f64_os.o"))
+         (o2-mir (cat wd "/fs_f64_o2.mir"))
+         (cs (cat wd "/fs_f64_harness.c")) (exe (cat wd "/fs_f64_harness.elf"))
+         (_w1 (write-file src
+                (cat "(def-reset-entry _start\n"
+                     "  (stack-top 0x40100000)\n"
+                     "  (cpacr-fpen 3)\n"
+                     "  (vectors el1_vectors)\n"
+                     "  (entry kmain))\n\n"
+                     "(def sum7_f64 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)) -> f64\n"
+                     "  (return (i64->f64 (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) a6)))))\n\n"
+                     "(def sum8_f64 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)) -> f64\n"
+                     "  (return (i64->f64 (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) (+ a6 a7))))))\n\n"
+                     "(def sum9_f64 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> f64\n"
+                     "  (return (i64->f64 (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) (+ (+ a6 a7) a8))))))\n\n"
+                     "(def kmain ((x i64)) -> i64\n"
+                     "  (let* ((d7 f64 (call-leaf sum7_f64 x (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5) (+ x 6)))\n"
+                     "         (d8 f64 (call-leaf sum8_f64 x (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5) (+ x 6) (+ x 7)))\n"
+                     "         (d9 f64 (call-leaf sum9_f64 x (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5) (+ x 6) (+ x 7) (+ x 8))))\n"
+                     "    (return (f64->i64 (f64+ d7 (f64+ d8 d9))))))\n\n"
+                     "(def-el1-vectors el1_vectors)\n")))
+         (f1 (expect-ok "7/8/9-arg (fs-stack) f64-returning reset-root compiles & verifies at -O1"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-fp-simd" "-O1"
+                     "--file" src "--out-obj" o1-o "--verify-ir") fail))
+         (f2 (expect-ok "7/8/9-arg (fs-stack) f64-returning reset-root compiles & verifies at -O2"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-fp-simd" "-O2"
+                     "--file" src "--out-obj" o2-o "--emit-mir" o2-mir "--verify-ir") f1))
+         (f3 (expect-ok "7/8/9-arg (fs-stack) f64-returning reset-root compiles & verifies at -Os"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-fp-simd" "-Os"
+                     "--file" src "--out-obj" os-o "--verify-ir") f2))
+         (mir (read-file o2-mir))
+         (f4 (chk (and (s/contains mir "(fs-stack)")
+                       (s/contains mir "(bl \"sum7_f64\")")
+                       (s/contains mir "(bl \"sum8_f64\")")
+                       (s/contains mir "(bl \"sum9_f64\")"))
+               "7/8/9-arg (fs-stack) MIR retains (fs-stack) signatures and direct bl calls" "" f3))
+         (f5 (expect-ok "standalone alien-ir-verify accepts 7/8/9-arg (fs-stack) f64 reset-root MIR"
+               (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-fp-simd" "--air-file" o2-mir) f4)))
+    (if (or (null clang) (null lld) (null qa))
+      (skip-or-fail no-skip "clang, ld.lld, or qemu-aarch64 absent: skipping live QEMU check for 7/8/9-arg (fs-stack) f64" f5)
+      (let* ((_w2 (write-file cs
+                    (cat "typedef long long int64_t;\n"
+                         "extern double sum7_f64(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+                         "extern double sum8_f64(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+                         "extern double sum9_f64(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+                         "extern int64_t kmain(int64_t);\n"
+                         "static inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;"
+                         "__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
+                         "void el0_main(void){\n"
+                         "  if (sum7_f64(1,2,3,4,5,6,7) != 28.0) ex(1);\n"
+                         "  if (sum8_f64(1,2,3,4,5,6,7,8) != 36.0) ex(2);\n"
+                         "  if (sum9_f64(1,2,3,4,5,6,7,8,9) != 45.0) ex(3);\n"
+                         "  if (kmain(10) != 325) ex(4);\n"
+                         "  ex(0);\n"
+                         "}\n")))
+             (lr (sh/exec-timeout 60 nil
+                   (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector"
+                         "-nostdlib" "-static" (cat "-fuse-ld=" lld) "-Wl,-e,el0_main" cs o2-o "-o" exe) ""))
+             (f6 (chk (fx= (at lr 0) 0) "link 7/8/9-arg (fs-stack) f64 EL0 harness with ld.lld" (at lr 2) f5))
+             (qr (if (fx= (at lr 0) 0) (sh/exec-timeout 30 nil (list qa exe) "") (vec 1 "" "not linked"))))
+        (chk (fx= (at qr 0) 0) "live qemu-aarch64 execution of 7/8/9-arg (fs-stack) f64 callees + kmain(10)==325 returns rc=0"
+          (cat "rc=" (str (at qr 0)) " err=" (at qr 2)) f6)))))
+
+;; Test 3e (R7): Combined EL1 (`def-reset-entry`, `def-el1-vectors`, `CurrentEL`) + S3-4 `a64-svc0` (`--allow-priv-isa --allow-syscall`).
+(def- test-el1-plus-syscall ((alien str) (irv str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/el1_plus_sys.aln"))
+         (bad-isr (cat wd "/el1_isr_sys.aln"))
+         (bad-vaddr (cat wd "/el1_vaddr_sys.aln"))
+         (o1-o (cat wd "/el1_sys_o1.o"))
+         (o2-o (cat wd "/el1_sys_o2.o"))
+         (os-o (cat wd "/el1_sys_os.o"))
+         (mir-p (cat wd "/el1_sys_o2.mir"))
+         (m-swap (cat wd "/el1_sys_swap.mir"))
+         (m-dup-t (cat wd "/el1_sys_dupt.mir"))
+         (m-dup-s (cat wd "/el1_sys_dups.mir"))
+         (m-no-t (cat wd "/el1_sys_not.mir"))
+         (m-no-s (cat wd "/el1_sys_nos.mir"))
+         (m-clob (cat wd "/el1_sys_clob.mir"))
+         (_w1 (write-file src
+                (cat "(def isr_tick ((x i64)) -> i64 (attrs isr)\n"
+                     "  (return (+ x 1)))\n\n"
+                     "(def-el1-vectors el1_vectors\n"
+                     "  (default halt)\n"
+                     "  (cur-spx-irq isr_tick))\n\n"
+                     "(def kmain ((x i64)) -> i64\n"
+                     "  (let* ((el i64 (a64-mrs CurrentEL))\n"
+                     "         (vb i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (a64-msr! VBAR_EL1 vb)\n"
+                     "    (a64-isb)\n"
+                     "    (let ((r i64 (a64-svc0 172 x el 1 2)))\n"
+                     "      (return (+ r 1)))))\n\n"
+                     "(def-reset-entry _start\n"
+                     "  (stack-top 0x40100000)\n"
+                     "  (entry kmain)\n"
+                     "  (vectors el1_vectors))\n")))
+         (_w2 (write-file bad-isr
+                (cat "(def bad_isr ((x i64)) -> i64 (attrs isr)\n"
+                     "  (return (a64-svc0 172 x 0 0 0)))\n\n"
+                     "(def-el1-vectors el1_vectors (cur-spx-irq bad_isr))\n")))
+         (_w2b (write-file bad-vaddr
+                 (cat "(def-el1-vectors el1_vectors)\n"
+                      "(def bad_k ((x i64)) -> i64\n"
+                      "  (let ((vb i64 (a64-vector-addr el1_vectors)))\n"
+                      "    (return (a64-svc0 172 x vb 0 0))))\n"
+                      "(def-reset-entry _start (stack-top 0x40100000) (entry bad_k) (vectors el1_vectors))\n")))
+         (f1 (expect-ok "combined EL1 + a64-svc0 compiles & verifies at -O1"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" "-O1"
+                     "--file" src "--out-obj" o1-o "--verify-ir") fail))
+         (f2 (expect-ok "combined EL1 + a64-svc0 compiles & verifies at -O2"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" "-O2"
+                     "--file" src "--out-obj" o2-o "--emit-mir" mir-p "--verify-ir") f1))
+         (f3 (expect-ok "combined EL1 + a64-svc0 compiles & verifies at -Os"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" "-Os"
+                     "--file" src "--out-obj" os-o "--verify-ir") f2))
+         (mir (read-file mir-p))
+         (t-cl "(a64-target \"aarch64-none\" \"\")")
+         (s-cl "(syscall-abi \"a64-svc0\")")
+         (both (cat t-cl " " s-cl))
+         (f4 (chk (and (s/contains mir t-cl) (s/contains mir s-cl) (s/contains mir "(svc 0)"))
+               "combined EL1 + a64-svc0 MIR carries both (a64-target ...) and (syscall-abi \"a64-svc0\")" "" f3))
+         (f5 (expect-ok "standalone alien-ir-verify accepts combined EL1 + a64-svc0 MIR"
+               (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-syscall" "--air-file" mir-p) f4))
+         (_w3 (write-file m-swap (s/replace-all mir both (cat s-cl " " t-cl))))
+         (f6 (expect-ok "standalone alien-ir-verify accepts reversed (syscall-abi ...) (a64-target ...) order"
+               (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-syscall" "--air-file" m-swap) f5))
+         (f7 (expect-fail "combined EL1 + a64-svc0 MIR rejected without --allow-priv-isa"
+               "without --strict-unpriv --allow-priv-isa"
+               (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-syscall" "--air-file" mir-p) f6))
+         (f8 (expect-fail "combined EL1 + a64-svc0 MIR rejected without --allow-syscall"
+               "svc"
+               (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" mir-p) f7))
+         (_w4 (write-file m-dup-t (s/replace-all mir both (cat t-cl " " t-cl " " s-cl))))
+         (f9 (expect-fail "combined EL1 + a64-svc0 MIR rejects duplicate (a64-target ...)"
+               "malformed xa-air-a64-mir-dump root form"
+               (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-syscall" "--air-file" m-dup-t) f8))
+         (_w5 (write-file m-dup-s (s/replace-all mir both (cat t-cl " " s-cl " " s-cl))))
+         (f10 (expect-fail "combined EL1 + a64-svc0 MIR rejects duplicate (syscall-abi ...)"
+                "duplicate (syscall-abi ...)"
+                (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-syscall" "--air-file" m-dup-s) f9))
+         (_w6 (write-file m-no-t (s/replace-all mir (cat " " t-cl) "")))
+         (f11 (expect-fail "combined EL1 + a64-svc0 MIR rejects stripped (a64-target ...)"
+                "requires (a64-target"
+                (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-syscall" "--air-file" m-no-t) f10))
+         (_w7 (write-file m-no-s (s/replace-all mir (cat " " s-cl) "")))
+         (f12 (expect-fail "combined EL1 + a64-svc0 MIR rejects stripped (syscall-abi ...)"
+                "lacks required (syscall-abi ...)"
+                (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-syscall" "--air-file" m-no-s) f11))
+         (_w8 (write-file m-clob (s/replace-all mir "(svc 0)" "(svc 0) (add-r 0 0 10)"))))
+    (->> f12
+      (expect-fail
+        "combined EL1 + a64-svc0 MIR still enforces post-svc x10 clobber check"
+        "syscall-clobbered GPR"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-syscall" "--air-file" m-clob))
+      (expect-fail
+        "combined EL1 + a64-svc0 rejects passing static a64-vector-addr pointer to svc"
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" "-O2"
+              "--file" bad-vaddr "--out-obj" (cat wd "/bad_vaddr_sys.o") "--verify-ir"))
+      (expect-fail
+        "compiler rejects a64-svc0 inside (attrs isr) under --allow-priv-isa --allow-syscall"
+        "Alien-S: a64-svc0 is forbidden in (attrs isr) leaves"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" "-O2"
+              "--file" bad-isr "--out-obj" (cat wd "/bad_isr_sys.o"))))))
+
+;; Test 3f: VBAR_EL1 mrs-sysreg static-address taint (write-then-read, bare read, helper read) across -O1/-O2/-Os,
+;; plus non-tainting CurrentEL/CPACR_EL1 readback into a64-svc0.
+(def- test-el1-vbar-taint-opt ((alien str) (wd str) (opt str) (wr-src str) (rd-src str) (hlp-src str) (ok-src str) (fail i64))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let ((tag (s/replace-all opt "-" "")))
+    (->> fail
+      (expect-fail
+        (cat "VBAR_EL1 write-then-read -> a64-svc0 rejected at " opt)
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" wr-src "--out-obj" (cat wd "/vbar_wr_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "VBAR_EL1 bare read -> a64-svc0 rejected at " opt)
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" rd-src "--out-obj" (cat wd "/vbar_rd_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "VBAR_EL1 helper read -> a64-svc0 rejected at " opt)
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" hlp-src "--out-obj" (cat wd "/vbar_hlp_" tag ".o") "--verify-ir"))
+      (expect-ok
+        (cat "CurrentEL + CPACR_EL1 readback -> a64-svc0 accepted at " opt)
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" ok-src "--out-obj" (cat wd "/vbar_ok_" tag ".o") "--verify-ir")))))
+
+(def- test-el1-vbar-taint ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wr-src (cat wd "/el1_vbar_wr_rd_svc.aln"))
+         (rd-src (cat wd "/el1_vbar_bare_rd_svc.aln"))
+         (hlp-src (cat wd "/el1_vbar_hlp_rd_svc.aln"))
+         (ok-src (cat wd "/el1_cur_cpacr_svc.aln"))
+         (_w1 (write-file wr-src
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def bad_wr_rd ((x i64)) -> i64\n"
+                     "  (let ((vb i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (a64-msr! VBAR_EL1 vb)\n"
+                     "    (a64-isb)\n"
+                     "    (let ((r i64 (a64-mrs VBAR_EL1)))\n"
+                     "      (return (a64-svc0 172 x r 0 0)))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry bad_wr_rd) (vectors el1_vectors))\n")))
+         (_w2 (write-file rd-src
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def bad_bare_rd ((x i64)) -> i64\n"
+                     "  (let ((r i64 (a64-mrs VBAR_EL1)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry bad_bare_rd) (vectors el1_vectors))\n")))
+         (_w3 (write-file hlp-src
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def read_vbar () -> i64 (return (a64-mrs VBAR_EL1)))\n"
+                     "(def bad_hlp_rd ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf read_vbar)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry bad_hlp_rd) (vectors el1_vectors))\n")))
+         (_w4 (write-file ok-src
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ok_sysregs ((x i64)) -> i64\n"
+                     "  (let* ((el i64 (a64-mrs CurrentEL))\n"
+                     "         (cp i64 (a64-mrs CPACR_EL1)))\n"
+                     "    (return (a64-svc0 172 x el cp 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry ok_sysregs) (vectors el1_vectors))\n"))))
+    (->> fail
+      (test-el1-vbar-taint-opt alien wd "-O1" wr-src rd-src hlp-src ok-src)
+      (test-el1-vbar-taint-opt alien wd "-O2" wr-src rd-src hlp-src ok-src)
+      (test-el1-vbar-taint-opt alien wd "-Os" wr-src rd-src hlp-src ok-src))))
+
+;; Test 3g: interprocedural caller->helper static-address `svc` sink summaries
+;; (`VBAR_EL1` -> `send`, `a64-vector-addr` -> `send`, 2-hop `boot -> mid -> send -> svc` with tail call,
+;; positive non-`svc` helper returning/comparing/writing back `VBAR_EL1`, and `CNTV_CVAL_EL0` round-trip smuggle).
+(def- test-el1-r9-sinks-opt ((alien str) (wd str) (opt str) (s-vb str) (s-va str) (s-2h str) (s-ok str) (s-cv str) (fail i64))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let ((tag (s/replace-all opt "-" "")))
+    (->> fail
+      (expect-fail
+        (cat "interproc VBAR_EL1 -> helper a64-svc0 rejected at " opt)
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-vb "--out-obj" (cat wd "/r9_vb_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "interproc a64-vector-addr -> helper a64-svc0 rejected at " opt)
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-va "--out-obj" (cat wd "/r9_va_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "interproc 2-hop boot -> mid -> send -> a64-svc0 rejected at " opt)
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-2h "--out-obj" (cat wd "/r9_2h_" tag ".o") "--verify-ir"))
+      (expect-ok
+        (cat "positive VBAR_EL1 + a64-vector-addr to non-svc helpers + msr VBAR_EL1 accepted at " opt)
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-ok "--out-obj" (cat wd "/r9_ok_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "CNTV_CVAL_EL0 static-address round-trip rejected at " opt)
+        "forbidden msr-sysreg of static address"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-cv "--out-obj" (cat wd "/r9_cv_" tag ".o") "--verify-ir")))))
+
+(def- test-el1-r9-sinks ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-vb (cat wd "/r9_vbar_to_send.aln"))
+         (s-va (cat wd "/r9_vecaddr_to_send.aln"))
+         (s-2h (cat wd "/r9_2hop_tail_send.aln"))
+         (s-ok (cat wd "/r9_pos_nonsvc_helper.aln"))
+         (s-cv (cat wd "/r9_cntv_cval_smuggle.aln"))
+         (_w1 (write-file s-vb
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def send ((arg i64)) -> i64\n"
+                     "  (return (a64-svc0 172 0 arg 0 0)))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((vb i64 (a64-mrs VBAR_EL1)))\n"
+                     "    (return (call-leaf send vb))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w2 (write-file s-va
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def send ((arg i64)) -> i64\n"
+                     "  (return (a64-svc0 172 0 arg 0 0)))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((va i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (return (call-leaf send va))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w3 (write-file s-2h
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def send ((arg i64)) -> i64\n"
+                     "  (return (a64-svc0 172 0 arg 0 0)))\n"
+                     "(def mid ((pad i64) (arg i64)) -> i64\n"
+                     "  (return (call-leaf send arg)))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((vb i64 (a64-mrs VBAR_EL1)))\n"
+                     "    (return (call-leaf mid x vb))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w4 (write-file s-ok
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def check_and_restore_vbar ((a i64) (b i64)) -> i64\n"
+                     "  (a64-msr! VBAR_EL1 b)\n"
+                     "  (a64-isb)\n"
+                     "  (return (if (= a b) 1 0)))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let* ((va i64 (a64-vector-addr el1_vectors))\n"
+                     "         (vb i64 (a64-mrs VBAR_EL1))\n"
+                     "         (ok i64 (call-leaf check_and_restore_vbar vb va)))\n"
+                     "    (return (a64-svc0 172 x ok 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w5 (write-file s-cv
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((va i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (a64-msr! CNTV_CVAL_EL0 va)\n"
+                     "    (a64-isb)\n"
+                     "    (let ((smuggled i64 (a64-mrs CNTV_CVAL_EL0)))\n"
+                     "      (return (a64-svc0 172 x smuggled 0 0)))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n"))))
+    (->> fail
+      (test-el1-r9-sinks-opt alien wd "-O1" s-vb s-va s-2h s-ok s-cv)
+      (test-el1-r9-sinks-opt alien wd "-O2" s-vb s-va s-2h s-ok s-cv)
+      (test-el1-r9-sinks-opt alien wd "-Os" s-vb s-va s-2h s-ok s-cv))))
+
+(def- test-el1-r10-opt ((alien str) (wd str) (opt str) (s-m1a str) (s-m1b str) (s-m2 str) (s-l1p str) (s-l1n str) (fail i64))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let ((tag (s/replace-all opt "-" "")))
+    (->> fail
+      (expect-fail
+        (cat "R10 M1: VBAR_EL1 -> 9th arg -> ident9 -> svc rejected at " opt)
+        "static code/data label address passed in outgoing stack slot to ident9"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-m1a "--out-obj" (cat wd "/r10_m1a_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "R10 M1: a64-vector-addr -> 9th arg -> ident9 -> msr CNTV_CVAL_EL0 -> mrs -> svc rejected at " opt)
+        "static code/data label address passed in outgoing stack slot to ident9"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-m1b "--out-obj" (cat wd "/r10_m1b_" tag ".o") "--verify-ir"))
+      (expect-ok
+        (cat "R10 M2: sink-free --allow-syscall module calling local drop(VBAR_EL1) + set_vbar(vec-addr) accepted at " opt)
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-m2 "--out-obj" (cat wd "/r10_m2_" tag ".o") "--verify-ir"))
+      (expect-ok
+        (cat "R10 L1: 10-arg helper (arg9=9->svc, arg10=vec-addr->msr VBAR_EL1) accepted at " opt)
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-l1p "--out-obj" (cat wd "/r10_l1p_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "R10 L1: 10-arg helper swapped (arg9=vec-addr->svc, arg10=9->msr VBAR_EL1) rejected at " opt)
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-l1n "--out-obj" (cat wd "/r10_l1n_" tag ".o") "--verify-ir")))))
+
+;; A static address may not pass through a returning helper, `msr VBAR_EL1` then `mrs` stays tainted,
+;; and non-VBAR sysreg helpers (`CNTV_CVAL_EL0`) are never exempted.
+(def- test-el1-label-escape-opt ((alien str) (wd str) (opt str) (s-id str) (s-rt str) (s-cv str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((tag (sub opt 1 (len opt))))
+    (->> fail
+      (expect-fail
+        (cat "VBAR_EL1 through a returning local helper rejected at " opt)
+        "static code/data label address passed in x0 to ident"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-id "--out-obj" (cat wd "/esc_id_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "a64-vector-addr -> helper msr/mrs VBAR_EL1 round trip -> svc rejected at " opt)
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-rt "--out-obj" (cat wd "/esc_rt_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "a64-vector-addr -> non-VBAR helper msr CNTV_CVAL_EL0 rejected at " opt)
+        "forbidden msr-sysreg of static address via callee set_cntv"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" opt
+              "--file" s-cv "--out-obj" (cat wd "/esc_cv_" tag ".o") "--verify-ir")))))
+
+;; Write the label-escape modules and check them at every optimization level.
+(def- test-el1-label-escape ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-id (cat wd "/esc_ident.aln"))
+         (s-rt (cat wd "/esc_vbar_roundtrip.aln"))
+         (s-cv (cat wd "/esc_nonvbar_cntv.aln"))
+         (_w1 (write-file s-id
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident ((a i64)) -> i64\n"
+                     "  (return a))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf ident (a64-mrs VBAR_EL1))))\n"
+                     "    (return x)))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w2 (write-file s-rt
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def vbar_rt ((v i64)) -> i64\n"
+                     "  (a64-msr! VBAR_EL1 v)\n"
+                     "  (a64-isb)\n"
+                     "  (return (a64-mrs VBAR_EL1)))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf vbar_rt (a64-vector-addr el1_vectors))))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w3 (write-file s-cv
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def set_cntv ((v i64)) -> i64\n"
+                     "  (a64-msr! CNTV_CVAL_EL0 v)\n"
+                     "  (a64-isb)\n"
+                     "  (return 0))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (return (+ x (call-leaf set_cntv (a64-vector-addr el1_vectors)))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n"))))
+    (->> fail
+      (test-el1-label-escape-opt alien wd "-O1" s-id s-rt s-cv)
+      (test-el1-label-escape-opt alien wd "-O2" s-id s-rt s-cv)
+      (test-el1-label-escape-opt alien wd "-Os" s-id s-rt s-cv))))
+
+;; extern-leaf, --emit-leaf-sigs, and --allow-extern-leaf cannot be combined with EL1 vector tables or reset entries
+;; (pinned at both compiler CLI and standalone alien-ir-verify levels).
+(def- test-el1-extern-leaf-reject ((alien str) (irv str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/el1_extern_leaf.aln"))
+         (clean (cat wd "/el1_clean_leafsigs.aln"))
+         (mir (cat wd "/el1_clean_leafsigs.mir"))
+         (_w1 (write-file src
+                (cat "(extern-leaf ext_fn ((a i64)) -> i64)\n"
+                     "(def-el1-vectors el1_vectors)\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (return (call-leaf ext_fn x)))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w2 (write-file clean
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def boot ((x i64)) -> i64 (return (+ x 1)))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n"))))
+    (->> fail
+      (expect-fail "def-el1-vectors with extern-leaf rejected"
+        "cannot be combined with extern-leaf or --emit-leaf-sigs"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" src "--out-obj" (cat wd "/el1_ext.o")))
+      (expect-fail "def-el1-vectors with --emit-leaf-sigs rejected"
+        "cannot be combined with extern-leaf or --emit-leaf-sigs"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--emit-leaf-sigs"
+              "--file" clean "--out-obj" (cat wd "/el1_ls.o")))
+      (expect-fail "def-el1-vectors with --allow-extern-leaf rejected"
+        "cannot be combined with extern-leaf or --emit-leaf-sigs"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-extern-leaf" "ext_fn:1:gpr"
+              "--file" clean "--out-obj" (cat wd "/el1_ael.o")))
+      (expect-ok "compile clean EL1 MIR for standalone --allow-extern-leaf negative"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" clean
+              "--out-obj" (cat wd "/el1_clean.o") "--emit-mir" mir "--verify-ir"))
+      (expect-fail "standalone alien-ir-verify rejects EL1 MIR with --allow-extern-leaf"
+        "cannot be combined with --allow-extern-leaf"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa"
+              "--allow-extern-leaf" "ext_fn:1:gpr" "--air-file" mir)))))
+
+(def- test-el1-r10-sa-sys ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-m1a (cat wd "/r10_m1_vbar_9th_svc.aln"))
+         (s-m1b (cat wd "/r10_m1_vecaddr_9th_cntv.aln"))
+         (s-m2 (cat wd "/r10_m2_sinkfree_local.aln"))
+         (s-l1p (cat wd "/r10_l1_10arg_pos.aln"))
+         (s-l1n (cat wd "/r10_l1_10arg_neg.aln"))
+         (_w1 (write-file s-m1a
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+                     "  (return a8))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let* ((vb i64 (a64-mrs VBAR_EL1))\n"
+                     "         (r i64 (call-leaf ident9 0 0 0 0 0 0 0 0 vb)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w2 (write-file s-m1b
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+                     "  (return a8))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let* ((va i64 (a64-vector-addr el1_vectors))\n"
+                     "         (r i64 (call-leaf ident9 0 0 0 0 0 0 0 0 va)))\n"
+                     "    (a64-msr! CNTV_CVAL_EL0 r)\n"
+                     "    (a64-isb)\n"
+                     "    (let ((smuggled i64 (a64-mrs CNTV_CVAL_EL0)))\n"
+                     "      (return (a64-svc0 172 x smuggled 0 0)))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w3 (write-file s-m2
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def drop ((a i64)) -> i64\n"
+                     "  (return 0))\n"
+                     "(def set_vbar ((v i64)) -> i64\n"
+                     "  (a64-msr! VBAR_EL1 v)\n"
+                     "  (a64-isb)\n"
+                     "  (return 0))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let* ((vb i64 (a64-mrs VBAR_EL1))\n"
+                     "         (v2 i64 (call-leaf drop vb))\n"
+                     "         (va i64 (a64-vector-addr el1_vectors))\n"
+                     "         (r i64 (call-leaf set_vbar va)))\n"
+                     "    (return (+ (+ x r) (if (= v2 va) 1 0)))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w4 (write-file s-l1p
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def helper10 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64\n"
+                     "  (a64-msr! VBAR_EL1 a9)\n"
+                     "  (a64-isb)\n"
+                     "  (return (a64-svc0 172 a0 a8 a1 a2)))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((va i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (return (call-leaf helper10 x 0 0 0 0 0 0 0 9 va))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w5 (write-file s-l1n
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def helper10 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64\n"
+                     "  (a64-msr! VBAR_EL1 a9)\n"
+                     "  (a64-isb)\n"
+                     "  (return (a64-svc0 172 a0 a8 a1 a2)))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((va i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (return (call-leaf helper10 x 0 0 0 0 0 0 0 va 9))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n"))))
+    (->> fail
+      (test-el1-r10-opt alien wd "-O1" s-m1a s-m1b s-m2 s-l1p s-l1n)
+      (test-el1-r10-opt alien wd "-O2" s-m1a s-m1b s-m2 s-l1p s-l1n)
+      (test-el1-r10-opt alien wd "-Os" s-m1a s-m1b s-m2 s-l1p s-l1n))))
+
+(def- test-el1-r11-opt ((alien str) (wd str) (opt str) (s-vb str) (s-va str) (s-cv str) (s-f64 str) (s-pos str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((tag (sub opt 1 (len opt))))
+    (->> fail
+      (expect-fail
+        (cat "R11 M1: 2-hop produce(VBAR_EL1)->ident9->svc rejected at " opt)
+        "static code/data label address passed in outgoing stack slot to ident9"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-vb "--out-obj" (cat wd "/r11_vb_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "R11 M1: 2-hop produce(a64-vector-addr)->ident9->svc rejected at " opt)
+        "static code/data label address passed in outgoing stack slot to ident9"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-va "--out-obj" (cat wd "/r11_va_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "R11 M1: 2-hop produce->ident9->msr CNTV_CVAL_EL0->mrs->svc rejected at " opt)
+        "static code/data label address passed in outgoing stack slot to ident9"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-cv "--out-obj" (cat wd "/r11_cv_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "R11 M1: 2-hop produce->ident9 f64 return (bits->f64/f64->bits)->svc rejected at " opt)
+        "static code/data label address passed in outgoing stack slot to ident9f"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" "--allow-fp-simd" opt
+              "--file" s-f64 "--out-obj" (cat wd "/r11_f64_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "R11 M1: 2-hop produce->ident9->msr VBAR_EL1 (label returned through a parameter) rejected at " opt)
+        "static code/data label address passed in outgoing stack slot to ident9"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-pos "--out-obj" (cat wd "/r11_pos_" tag ".o") "--verify-ir")))))
+
+(def- test-el1-r11-sa-sys ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-vb (cat wd "/r11_2hop_vbar_svc.aln"))
+         (s-va (cat wd "/r11_2hop_vecaddr_svc.aln"))
+         (s-cv (cat wd "/r11_2hop_cntv_svc.aln"))
+         (s-f64 (cat wd "/r11_2hop_f64_svc.aln"))
+         (s-pos (cat wd "/r11_2hop_vbar_pos.aln"))
+         (_w1 (write-file s-vb
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+                     "  (return a8))\n"
+                     "(def produce ((x i64)) -> i64\n"
+                     "  (let ((vb i64 (a64-mrs VBAR_EL1)))\n"
+                     "    (return (call-leaf ident9 x 0 0 0 0 0 0 0 vb))))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf produce x)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w2 (write-file s-va
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+                     "  (return a8))\n"
+                     "(def produce ((x i64)) -> i64\n"
+                     "  (let ((va i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (return (call-leaf ident9 x 0 0 0 0 0 0 0 va))))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf produce x)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w3 (write-file s-cv
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+                     "  (return a8))\n"
+                     "(def produce ((x i64)) -> i64\n"
+                     "  (let ((va i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (return (call-leaf ident9 x 0 0 0 0 0 0 0 va))))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf produce x)))\n"
+                     "    (a64-msr! CNTV_CVAL_EL0 r)\n"
+                     "    (a64-isb)\n"
+                     "    (let ((smuggled i64 (a64-mrs CNTV_CVAL_EL0)))\n"
+                     "      (return (a64-svc0 172 x smuggled 0 0)))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w4 (write-file s-f64
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident9f ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> f64\n"
+                     "  (return (bits->f64 a8)))\n"
+                     "(def producef ((x i64)) -> f64\n"
+                     "  (let ((vb i64 (a64-mrs VBAR_EL1)))\n"
+                     "    (return (call-leaf ident9f x 0 0 0 0 0 0 0 vb))))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let* ((rf f64 (call-leaf producef x))\n"
+                     "         (rb i64 (f64->bits rf)))\n"
+                     "    (return (a64-svc0 172 x rb 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (cpacr-fpen 3) (entry boot) (vectors el1_vectors))\n")))
+         (_w5 (write-file s-pos
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+                     "  (return a8))\n"
+                     "(def produce ((x i64)) -> i64\n"
+                     "  (let ((va i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (return (call-leaf ident9 x 0 0 0 0 0 0 0 va))))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf produce x)))\n"
+                     "    (a64-msr! VBAR_EL1 r)\n"
+                     "    (a64-isb)\n"
+                     "    (return x)))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n"))))
+    (->> fail
+      (test-el1-r11-opt alien wd "-O1" s-vb s-va s-cv s-f64 s-pos)
+      (test-el1-r11-opt alien wd "-O2" s-vb s-va s-cv s-f64 s-pos)
+      (test-el1-r11-opt alien wd "-Os" s-vb s-va s-cv s-f64 s-pos))))
+
+;; End-to-end 2-hop/3-hop/FP-return `sa-sys` source tests with local producers (no returning-parameter helpers).
+(def- test-el1-local-sa-sys-opt ((alien str) (wd str) (opt str) (s-vb str) (s-va str) (s-cv str) (s-f64 str) (s-pos str) (s-3vb str) (s-3va str) (fail i64))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let ((tag (sub opt 1 (len opt))))
+    (->> fail
+      (expect-fail (cat "local 2-hop VBAR_EL1 -> mid -> svc rejected at " opt) "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-vb "--out-obj" (cat wd "/loc_2vb_" tag ".o") "--verify-ir"))
+      (expect-fail (cat "local 2-hop a64-vector-addr -> mid -> svc rejected at " opt) "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-va "--out-obj" (cat wd "/loc_2va_" tag ".o") "--verify-ir"))
+      (expect-fail (cat "local 2-hop a64-vector-addr -> mid -> msr CNTV_CVAL_EL0 rejected at " opt) "forbidden msr-sysreg of static address"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-cv "--out-obj" (cat wd "/loc_2cv_" tag ".o") "--verify-ir"))
+      (expect-fail (cat "local 2-hop f64 return (VBAR_EL1 -> bits->f64 -> f64->bits -> svc) rejected at " opt) "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" "--allow-fp-simd" opt
+              "--file" s-f64 "--out-obj" (cat wd "/loc_2f64_" tag ".o") "--verify-ir"))
+      (expect-ok (cat "local 2-hop a64-vector-addr -> mid -> msr VBAR_EL1 accepted at " opt)
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-pos "--out-obj" (cat wd "/loc_2pos_" tag ".o") "--verify-ir"))
+      (expect-fail (cat "local 3-hop VBAR_EL1 -> hop1 -> hop2 -> svc rejected at " opt) "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-3vb "--out-obj" (cat wd "/loc_3vb_" tag ".o") "--verify-ir"))
+      (expect-fail (cat "local 3-hop a64-vector-addr -> hop1 -> hop2 -> svc rejected at " opt) "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-3va "--out-obj" (cat wd "/loc_3va_" tag ".o") "--verify-ir")))))
+
+(def- test-el1-local-sa-sys ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-vb (cat wd "/loc_2hop_vbar_svc.aln")) (s-va (cat wd "/loc_2hop_vecaddr_svc.aln"))
+         (s-cv (cat wd "/loc_2hop_cntv_svc.aln")) (s-f64 (cat wd "/loc_2hop_f64_svc.aln"))
+         (s-pos (cat wd "/loc_2hop_vbar_pos.aln")) (s-3vb (cat wd "/loc_3hop_vbar_svc.aln"))
+         (s-3va (cat wd "/loc_3hop_vecaddr_svc.aln"))
+         (vb-mid (cat "(def-el1-vectors el1_vectors)\n"
+                      "(def leaf_vb ((x i64)) -> i64 (return (a64-mrs VBAR_EL1)))\n"
+                      "(def mid_vb ((x i64)) -> i64 (return (call-leaf leaf_vb x)))\n"))
+         (va-mid (cat "(def-el1-vectors el1_vectors)\n"
+                      "(def leaf_va ((x i64)) -> i64 (return (a64-vector-addr el1_vectors)))\n"
+                      "(def mid_va ((x i64)) -> i64 (return (call-leaf leaf_va x)))\n"))
+         (rst "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")
+         (_w1 (write-file s-vb (cat vb-mid "(def boot ((x i64)) -> i64 (let ((r i64 (call-leaf mid_vb x))) (return (a64-svc0 172 x r 0 0))))\n" rst)))
+         (_w2 (write-file s-va (cat va-mid "(def boot ((x i64)) -> i64 (let ((r i64 (call-leaf mid_va x))) (return (a64-svc0 172 x r 0 0))))\n" rst)))
+         (_w3 (write-file s-cv (cat va-mid "(def boot ((x i64)) -> i64 (let ((r i64 (call-leaf mid_va x))) (a64-msr! CNTV_CVAL_EL0 r) (a64-isb) (return (a64-svc0 172 x (a64-mrs CNTV_CVAL_EL0) 0 0))))\n" rst)))
+         (_w4 (write-file s-f64
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def leaf_f64 ((x i64)) -> f64 (return (bits->f64 (a64-mrs VBAR_EL1))))\n"
+                     "(def mid_f64 ((x i64)) -> f64 (return (call-leaf leaf_f64 x)))\n"
+                     "(def boot ((x i64)) -> i64 (let* ((rf f64 (call-leaf mid_f64 x)) (rb i64 (f64->bits rf))) (return (a64-svc0 172 x rb 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (cpacr-fpen 3) (entry boot) (vectors el1_vectors))\n")))
+         (_w5 (write-file s-pos (cat va-mid "(def boot ((x i64)) -> i64 (let ((r i64 (call-leaf mid_va x))) (a64-msr! VBAR_EL1 r) (a64-isb) (return x)))\n" rst)))
+         (_w6 (write-file s-3vb (cat vb-mid "(def hop2 ((x i64)) -> i64 (return (call-leaf mid_vb x)))\n(def boot ((x i64)) -> i64 (let ((r i64 (call-leaf hop2 x))) (return (a64-svc0 172 x r 0 0))))\n" rst)))
+         (_w7 (write-file s-3va (cat va-mid "(def hop2 ((x i64)) -> i64 (return (call-leaf mid_va x)))\n(def boot ((x i64)) -> i64 (let ((r i64 (call-leaf hop2 x))) (return (a64-svc0 172 x r 0 0))))\n" rst))))
+    (->> fail
+      (test-el1-local-sa-sys-opt alien wd "-O1" s-vb s-va s-cv s-f64 s-pos s-3vb s-3va)
+      (test-el1-local-sa-sys-opt alien wd "-O2" s-vb s-va s-cv s-f64 s-pos s-3vb s-3va)
+      (test-el1-local-sa-sys-opt alien wd "-Os" s-vb s-va s-cv s-f64 s-pos s-3vb s-3va))))
+
+;; Test 3j: Small `and-bm` static-address taint clearing in interprocedural `sa-sys` summaries
+;; (masked VBAR_EL1 -> svc, bounded `.rodata` `add-r`+`ldr-b` lookup -> svc, plus wide-mask and 3-hop unmasked negatives).
+(def- test-el1-r12-opt ((alien str) (wd str) (opt str) (s-m3 str) (s-ro str) (s-w17 str) (s-3vb str) (s-3va str) (fail i64))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let ((tag (s/replace-all opt "-" "")))
+    (->> fail
+      (expect-ok
+        (cat "R12 positive: produce (bit-and (a64-mrs VBAR_EL1) 3) -> boot a64-svc0 accepted at " opt)
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-m3 "--out-obj" (cat wd "/r12_m3_" tag ".o") "--verify-ir"))
+      (expect-ok
+        (cat "R12 positive: bounded .rodata const-table byte lookup helper -> boot a64-svc0 accepted at " opt)
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-ro "--out-obj" (cat wd "/r12_ro_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "R12 negative: wide 17-bit mask (bit-and (a64-mrs VBAR_EL1) 131071) -> svc rejected at " opt)
+        "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-w17 "--out-obj" (cat wd "/r12_w17_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "R12 negative: 3-hop unmasked VBAR_EL1 -> ident9 -> produce -> hop2 -> svc rejected at " opt)
+        "static code/data label address passed in outgoing stack slot to ident9"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-3vb "--out-obj" (cat wd "/r12_3vb_" tag ".o") "--verify-ir"))
+      (expect-fail
+        (cat "R12 negative: 3-hop unmasked a64-vector-addr -> ident9 -> produce -> hop2 -> svc rejected at " opt)
+        "static code/data label address passed in outgoing stack slot to ident9"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-syscall" opt
+              "--file" s-3va "--out-obj" (cat wd "/r12_3va_" tag ".o") "--verify-ir")))))
+
+(def- test-el1-r12-sa-sys ((alien str) (irv str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-m3 (cat wd "/r12_vbar_mask3.aln"))
+         (s-ro (cat wd "/r12_rodata_lut.aln"))
+         (s-w17 (cat wd "/r12_vbar_wide17.aln"))
+         (s-3vb (cat wd "/r12_3hop_vbar.aln"))
+         (s-3va (cat wd "/r12_3hop_vecaddr.aln"))
+         (m-ro (cat wd "/r12_rodata_addr_ldrb.mir"))
+         (_w1 (write-file s-m3
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def produce ((x i64)) -> i64\n"
+                     "  (let ((vb i64 (a64-mrs VBAR_EL1)))\n"
+                     "    (return (bit-and vb 3))))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf produce x)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w2 (write-file s-ro
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(const-table LUT_U8 (array u8 4) (11 22 33 44))\n"
+                     "(def lookup_u8 ((i i64)) -> i64\n"
+                     "  (let ((idx i64 (bit-and i 3)))\n"
+                     "    (return (table-ref LUT_U8 idx))))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf lookup_u8 x)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w3 (write-file s-w17
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def produce ((x i64)) -> i64\n"
+                     "  (let ((vb i64 (a64-mrs VBAR_EL1)))\n"
+                     "    (return (bit-and vb 131071))))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf produce x)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w4 (write-file s-3vb
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+                     "  (return a8))\n"
+                     "(def produce ((x i64)) -> i64\n"
+                     "  (let ((vb i64 (a64-mrs VBAR_EL1)))\n"
+                     "    (return (call-leaf ident9 x 0 0 0 0 0 0 0 vb))))\n"
+                     "(def hop2 ((x i64)) -> i64 (return (call-leaf produce x)))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf hop2 x)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w5 (write-file s-3va
+                (cat "(def-el1-vectors el1_vectors)\n"
+                     "(def ident9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+                     "  (return a8))\n"
+                     "(def produce ((x i64)) -> i64\n"
+                     "  (let ((va i64 (a64-vector-addr el1_vectors)))\n"
+                     "    (return (call-leaf ident9 x 0 0 0 0 0 0 0 va))))\n"
+                     "(def hop2 ((x i64)) -> i64 (return (call-leaf produce x)))\n"
+                     "(def boot ((x i64)) -> i64\n"
+                     "  (let ((r i64 (call-leaf hop2 x)))\n"
+                     "    (return (a64-svc0 172 x r 0 0))))\n"
+                     "(def-reset-entry _start (stack-top 0x40100000) (entry boot) (vectors el1_vectors))\n")))
+         (_w6 (write-file m-ro
+                (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil\n"
+                     "  ((\"h\" 0 0 t ((lbl \"h\") (adr-lbl 1 \"xbx_dr_fs_u_0\") (and-bm 0 0 0 1) (add-r 1 1 0) (ldr-b 0 1 0) (ret))\n"
+                     "    nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"h\")))\n"
+                     "   (\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (mov-rr 2 0) (movz 8 172 0)\n"
+                     "     (movz 0 0 0) (movz 1 0 0) (movz 3 0 0) (svc 0) (ldp-post 29 30 31 2) (ret))\n"
+                     "    nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (3 (call \"h\") 1))) (air-fn \"f\"))))\n"
+                     "  (a64-target \"aarch64-none\" \"\") (syscall-abi \"a64-svc0\"))\n"))))
+    (->> fail
+      (test-el1-r12-opt alien wd "-O1" s-m3 s-ro s-w17 s-3vb s-3va)
+      (test-el1-r12-opt alien wd "-O2" s-m3 s-ro s-w17 s-3vb s-3va)
+      (test-el1-r12-opt alien wd "-Os" s-m3 s-ro s-w17 s-3vb s-3va)
+      (expect-ok "R12 positive MIR: bounded .rodata (and-bm 0 0 0 1) + (add-r 1 1 0) + (ldr-b 0 1 0) -> svc accepted"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-syscall" "--air-file" m-ro)))))
+
+;; Parse lowercase/uppercase hexadecimal string `h` (optional `0x` prefix) into `i64`.
+(def- parse-hex-loop ((h str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((c (byte h i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t -1))))
+      (if (fx< d 0) -1 (parse-hex-loop h (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+(def- parse-hex ((h str)) -> i64
+  (let ((n (len h)))
+    (cond
+      ((and (fx>= n 2) (fx= (byte h 0) 48) (or (fx= (byte h 1) 120) (fx= (byte h 1) 88)))
+       (parse-hex-loop h 2 n 0))
+      ((fx> n 0) (parse-hex-loop h 0 n 0))
+      (t -1))))
+
+;; Format non-negative `v` as lowercase hex without `0x` prefix.
+(def- i64-to-hex-loop ((v i64) (acc str)) -> str
+  (if (fx<= v 0)
+    (if (fx= (len acc) 0) "0" acc)
+    (let ((d (fxand v 15)))
+      (i64-to-hex-loop (fxshr v 4) (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+;; Find symbol address in `readelf -sW` output lines for exact symbol name `sym`, or -1.
+(def- readelf-sym-vma ((lines (list str)) (sym str)) -> i64
+  (if (null lines)
+    -1
+    (let ((toks (s/split-ws (car lines))))
+      (if (and (fx>= (len toks) 8) (equal (nth 7 toks) sym))
+        (parse-hex (nth 1 toks))
+        (readelf-sym-vma (cdr lines) sym)))))
+
+;; Verify `.o` via `readelf -SW` (`.text sh_addralign >= 2048`) and `readelf -rW` (vector reloc targets `.text`, not `.rodata`).
+(def- check-r13-obj ((readelf str) (obj str) (label str) (expect-ro bool) (expect-ext str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((ob (read-file obj))
+         (tsec (elf-sec-info ob ".text"))
+         (f1 (chk (and (vecp tsec) (fx>= (at tsec 2) 2048))
+               (cat label ": ELF .text sh_addralign >= 2048")
+               (if (vecp tsec) (cat "got=" (str (at tsec 2))) "missing .text") fail))
+         (sw (at (sh/exec-timeout 30 nil (list readelf "-SW" obj) "") 1))
+         (rw (at (sh/exec-timeout 30 nil (list readelf "-rW" obj) "") 1))
+         (f2 (chk (and (s/contains sw ".text") (s/contains sw "2048"))
+               (cat label ": readelf -SW shows .text 2048-byte alignment") sw f1))
+         (f3 (chk (and (s/contains rw "R_AARCH64_ADR_PREL_PG_HI21")
+                       (s/contains rw "R_AARCH64_ADD_ABS_LO12_NC")
+                       (s/contains rw ".text +"))
+               (cat label ": readelf -rW shows ADRP+ADD_LO12 vector relocations against .text") rw f2))
+         (f4 (if expect-ro
+               (chk (s/contains rw ".rodata + 0")
+                 (cat label ": readelf -rW preserves .rodata + 0 relocation for const-table") rw f3)
+               f3)))
+    (if (fx> (len expect-ext) 0)
+      (chk (s/contains rw expect-ext)
+        (cat label ": readelf -rW shows external stack-top relocation against " expect-ext) rw f4)
+      f4)))
+
+;; Walk `dis` lines verifying the `adrp`/`adr` immediately preceding `msr\tVBAR_EL1` loads `0x<vhex> <el1_vectors>` (not `.rodata`).
+(def- vbar-targets-vtab-p ((lines (list str)) (p2 str) (p1 str) (vhex str)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (s/contains ln "msr\tVBAR_EL1")
+        (let ((win (cat p2 "\n" p1)))
+          (and (s/contains win (cat "0x" vhex " <el1_vectors>"))
+               (not (s/contains win "xbx_dr_fs_u_0"))))
+        (vbar-targets-vtab-p (cdr lines) p1 ln vhex)))))
+
+;; Link `pad-o` BEFORE `obj` with `ld.lld` and verify `el1_vectors` lands on a 2 KiB boundary and `msr VBAR_EL1`
+;; inside `check-fn` resolves to `el1_vectors` (and never `.rodata` / `xbx_dr_fs_u_0`).
+(def- check-r13-linked ((lld str) (readelf str) (objdump str) (pad-o str) (lds str) (obj str) (lnk str)
+                        (label str) (check-fn str) (expect-ext-sp bool) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((f1 (expect-ok (cat label ": ld.lld links after unaligned boot_pad.o")
+               (list lld "-T" lds "-nostdlib" "-static" pad-o obj "-o" lnk) fail))
+         (syms (at (sh/exec-timeout 30 nil (list readelf "-sW" lnk) "") 1))
+         (slines (s/split-lines syms))
+         (vma (readelf-sym-vma slines "el1_vectors"))
+         (vhex (i64-to-hex-loop vma ""))
+         (f2 (chk (and (fx>= vma 1073743872) (fx= (fxand vma 2047) 0))
+               (cat label ": linked el1_vectors lands on 2 KiB boundary after boot_pad.o (0x" vhex ")")
+               (cat "vma=" (str vma)) f1))
+         (dis (at (sh/exec-timeout 30 nil (list objdump "-d" (cat "--disassemble=" check-fn) lnk) "") 1))
+         (f3 (chk (vbar-targets-vtab-p (s/split-lines dis) "" "" vhex)
+               (cat label ": " check-fn " msr VBAR_EL1 resolves to el1_vectors (0x" vhex "), not xbx_dr_fs_u_0") dis f2)))
+    (if expect-ext-sp
+      (chk (or (s/contains dis "0x40200000 <__el1_static_sp>") (s/contains dis "0x40200000"))
+        (cat label ": _start resolves external __el1_static_sp = 0x40200000") dis f3)
+      f3)))
+
+;; Run all 4 R13 static + .rodata + EL1 vector composition cases at one optimization level (`-O1`, `-O2`, or `-Os`).
+(def- test-el1-r13-opt ((alien str) (lld str) (readelf str) (objdump str) (wd str) (pad-o str) (lds str)
+                        (opt str) (s1 str) (s2 str) (s3a str) (s3b str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((tag (sub opt 1 (len opt)))
+         (o1 (cat wd "/r13_c1_" tag ".o")) (e1 (cat wd "/r13_c1_" tag ".elf"))
+         (o2 (cat wd "/r13_c2_" tag ".o")) (e2 (cat wd "/r13_c2_" tag ".elf"))
+         (o3a (cat wd "/r13_c3a_" tag ".o")) (e3a (cat wd "/r13_c3a_" tag ".elf"))
+         (o3b (cat wd "/r13_c3b_" tag ".o")) (e3b (cat wd "/r13_c3b_" tag ".elf")))
+    (->> fail
+      (expect-ok (cat "R13 C1 (" opt "): static-i64 + const-table + def-el1-vectors + def-reset-entry")
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-static-mut" opt "--file" s1 "--out-obj" o1 "--verify-ir"))
+      (check-r13-obj readelf o1 (cat "R13 C1 (" opt ")") t "")
+      (check-r13-linked lld readelf objdump pad-o lds o1 e1 (cat "R13 C1 (" opt ")") "_start" nil)
+      (expect-ok (cat "R13 C2 (" opt "): static-i64 + const-table + leaf (a64-msr! VBAR_EL1 (a64-vector-addr))")
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-static-mut" opt "--file" s2 "--out-obj" o2 "--verify-ir"))
+      (check-r13-obj readelf o2 (cat "R13 C2 (" opt ")") t "")
+      (check-r13-linked lld readelf objdump pad-o lds o2 e2 (cat "R13 C2 (" opt ")") "set_vbar" nil)
+      (expect-ok (cat "R13 C3a (" opt "): static-i64 (no const-table) + (vectors) + (a64-vector-addr)")
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-static-mut" opt "--file" s3a "--out-obj" o3a "--verify-ir"))
+      (check-r13-obj readelf o3a (cat "R13 C3a (" opt ")") nil "")
+      (check-r13-linked lld readelf objdump pad-o lds o3a e3a (cat "R13 C3a (" opt ")") "set_vbar" nil)
+      (expect-ok (cat "R13 C3b (" opt "): static-i64 (no const-table) + (stack-top (sym __el1_static_sp)) + (vectors)")
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-static-mut" opt "--file" s3b "--out-obj" o3b "--verify-ir"))
+      (check-r13-obj readelf o3b (cat "R13 C3b (" opt ")") nil "__el1_static_sp")
+      (check-r13-linked lld readelf objdump pad-o lds o3b e3b (cat "R13 C3b (" opt ")") "_start" t))))
+
+;; Test R13 composition: static-i64 + .rodata + def-el1-vectors + def-reset-entry / a64-vector-addr / stack-top sym across -O1/-O2/-Os.
+(def- test-el1-r13-statics-composition ((alien str) (lld (? str)) (readelf (? str)) (objdump (? str))
+                                        (no-skip bool) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (or (null lld) (null readelf) (null objdump))
+    (skip-or-fail no-skip "ld.lld, readelf, or llvm-objdump absent: skipping R13 statics+EL1 composition checks" fail)
+    (let* ((pad-s (cat wd "/r13_pad.aln")) (pad-o (cat wd "/r13_pad.o"))
+           (lds (cat wd "/r13_el1.ld"))
+           (s1 (cat wd "/r13_c1.aln")) (s2 (cat wd "/r13_c2.aln"))
+           (s3a (cat wd "/r13_c3a.aln")) (s3b (cat wd "/r13_c3b.aln"))
+           (_wp (write-file pad-s "(def boot_pad () -> i64 (return 0))\n"))
+           (_wl (write-file lds
+                  (cat "ENTRY(_start)\n__el1_static_sp = 0x40200000;\nSECTIONS {\n"
+                       "  . = 0x40000000;\n  .text : { *(.text) }\n"
+                       "  .rodata : ALIGN(16) { *(.rodata) }\n  .data : ALIGN(16) { *(.data) }\n  .bss : ALIGN(16) { *(.bss) }\n}\n")))
+           (_w1 (write-file s1
+                  (cat "(static-i64 g_ticks 0)\n(const-table LUT (array u8 4) (11 22 33 44))\n"
+                       "(def irq_h ((slot i64)) -> i64 (attrs isr) (return (+ slot 1)))\n"
+                       "(def kmain ((x i64)) -> i64\n"
+                       "  (let ((v i64 (table-ref LUT (bit-and x 3)))) (static-set! g_ticks v) (return (static-get g_ticks))))\n"
+                       "(def-reset-entry _start (stack-top 0x40100000) (entry kmain) (vectors el1_vectors))\n"
+                       "(def-el1-vectors el1_vectors (cur-spx-irq irq_h))\n")))
+           (_w2 (write-file s2
+                  (cat "(static-i64 g_cnt 7)\n(const-table LUT (array u8 4) (5 6 7 8))\n"
+                       "(def set_vbar ((x i64)) -> i64\n"
+                       "  (a64-msr! VBAR_EL1 (a64-vector-addr el1_vectors))\n  (a64-isb)\n"
+                       "  (let ((v i64 (table-ref LUT (bit-and x 3)))) (static-set! g_cnt (+ (static-get g_cnt) v)) (return (static-get g_cnt))))\n"
+                       "(def-reset-entry _start (stack-top 0x40100000) (entry set_vbar))\n"
+                       "(def-el1-vectors el1_vectors)\n")))
+           (_w3a (write-file s3a
+                   (cat "(static-i64 g_cnt 1)\n"
+                        "(def set_vbar ((x i64)) -> i64\n"
+                        "  (a64-msr! VBAR_EL1 (a64-vector-addr el1_vectors))\n  (a64-isb)\n"
+                        "  (static-set! g_cnt (+ (static-get g_cnt) x)) (return (static-get g_cnt)))\n"
+                        "(def-reset-entry _start (stack-top 0x40100000) (entry set_vbar) (vectors el1_vectors))\n"
+                        "(def-el1-vectors el1_vectors)\n")))
+           (_w3b (write-file s3b
+                   (cat "(static-i64 g_cnt 2)\n"
+                        "(def kmain ((x i64)) -> i64\n"
+                        "  (static-set! g_cnt (+ (static-get g_cnt) x)) (return (static-get g_cnt)))\n"
+                        "(def-reset-entry _start (stack-top (sym __el1_static_sp)) (entry kmain) (vectors el1_vectors))\n"
+                        "(def-el1-vectors el1_vectors)\n")))
+           (f0 (expect-ok "R13: compile tiny 4B-aligned boot_pad.o"
+                 (list alien "--target" "aarch64-none" "-Os" "--leaf-align" "4" "--file" pad-s "--out-obj" pad-o) fail)))
+      (->> f0
+        (test-el1-r13-opt alien lld readelf objdump wd pad-o lds "-O1" s1 s2 s3a s3b)
+        (test-el1-r13-opt alien lld readelf objdump wd pad-o lds "-O2" s1 s2 s3a s3b)
+        (test-el1-r13-opt alien lld readelf objdump wd pad-o lds "-Os" s1 s2 s3a s3b)))))
+
+;; Helper: assert a static+EL1 collision module fails BOTH without and with `--verify-ir`.
+(def- expect-r14-coll-both ((alien str) (label str) (src str) (out str) (extra list) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((base (append (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-static-mut" "-O2")
+                 (append extra (list "--file" src "--out-obj" out))))
+         (f1 (expect-fail (cat "R14 collision (no --verify-ir): " label) "collides with EL1" base fail)))
+    (expect-fail (cat "R14 collision (with --verify-ir): " label) "collides with EL1"
+      (append base (list "--verify-ir")) f1)))
+
+;; Test R14: static-vs-EL1 symbol collision rejections (5 reproducers x no/with --verify-ir) + --emit-symmap .text vs .rodata section tags.
+(def- test-el1-r14-collisions-and-symmap ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((c1 (cat wd "/r14_c1_vec.aln")) (c2 (cat wd "/r14_c2_rst.aln"))
+         (c3 (cat wd "/r14_c3_pfx.aln")) (c4 (cat wd "/r14_c4_stk.aln"))
+         (c5 (cat wd "/r14_c5_loc.aln")) (c5b (cat wd "/r14_c5b_loc_pfx.aln"))
+         (sm-src (cat wd "/r14_symmap.aln")) (sm-o (cat wd "/r14_symmap.o"))
+         (sm-j (cat wd "/r14_symmap.json")) (sm-s (cat wd "/r14_symmap.sexp"))
+         (sm-o2 (cat wd "/r14_symmap_sec.o")) (sm-j2 (cat wd "/r14_symmap_sec.json"))
+         (_w1 (write-file c1
+                (cat "(static-i64 el1_vectors 0 :export)\n"
+                     "(def kmain () -> i64 (return (static-get el1_vectors)))\n"
+                     "(def-el1-vectors el1_vectors)\n")))
+         (_w2 (write-file c2
+                (cat "(static-i64 boot_entry 0 :export)\n"
+                     "(def kmain () -> i64 (return (static-get boot_entry)))\n"
+                     "(def-reset-entry boot_entry (stack-top 0x40100000) (entry kmain))\n")))
+         (_w3 (write-file c3
+                (cat "(static-i64 p_el1_vectors 0 :export)\n"
+                     "(def kmain () -> i64 (return (static-get p_el1_vectors)))\n"
+                     "(def-el1-vectors el1_vectors)\n")))
+         (_w4 (write-file c4
+                (cat "(static-i64 boot_stack_top 0 :export)\n"
+                     "(def kmain () -> i64 (return (static-get boot_stack_top)))\n"
+                     "(def-reset-entry boot_entry (stack-top (sym boot_stack_top)) (entry kmain))\n")))
+         (_w5 (write-file c5
+                (cat "(static-i64 el1_vectors 0)\n"
+                     "(def kmain () -> i64 (return (static-get el1_vectors)))\n"
+                     "(def-el1-vectors el1_vectors)\n")))
+         (_w5b (write-file c5b
+                 (cat "(static-i64 p_el1_vectors 0)\n"
+                      "(def kmain () -> i64 (return (static-get p_el1_vectors)))\n"
+                      "(def-el1-vectors el1_vectors)\n")))
+         (_wsm (write-file sm-src
+                 (cat "(def-el1-vectors el1_vectors)\n"
+                      "(const-table LUT (array u8 4) (1 2 3 4))\n"
+                      "(def set_vbar_and_lut ((i i64)) -> i64\n"
+                      "  (a64-msr! VBAR_EL1 (a64-vector-addr el1_vectors))\n"
+                      "  (a64-isb)\n"
+                      "  (return (table-ref LUT (bit-and i 3))))\n")))
+         (f1 (->> fail
+               (expect-r14-coll-both alien "static-i64 el1_vectors + def-el1-vectors" c1 (cat wd "/r14_c1.o") nil)
+               (expect-r14-coll-both alien "static-i64 boot_entry + def-reset-entry" c2 (cat wd "/r14_c2.o") nil)
+               (expect-r14-coll-both alien "static-i64 p_el1_vectors + --sym-prefix p_" c3 (cat wd "/r14_c3.o") '("--sym-prefix" "p_"))
+               (expect-r14-coll-both alien "static-i64 boot_stack_top + (stack-top (sym boot_stack_top))" c4 (cat wd "/r14_c4.o") nil)
+               (expect-r14-coll-both alien "non-exported local static-i64 el1_vectors + def-el1-vectors" c5 (cat wd "/r14_c5.o") nil)
+               (expect-r14-coll-both alien "non-exported local static-i64 p_el1_vectors + --sym-prefix p_" c5b (cat wd "/r14_c5b.o") '("--sym-prefix" "p_"))))
+         (f2 (expect-ok "R14 symmap JSON: def-el1-vectors@0 + const-table@0"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "-O2" "--file" sm-src
+                     "--out-obj" sm-o "--emit-symmap" sm-j "--verify-ir") f1))
+         (f3 (expect-ok "R14 symmap S-expr: def-el1-vectors@0 + const-table@0"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "-O2" "--file" sm-src
+                     "--out-obj" sm-o "--emit-symmap" sm-s) f2))
+         (f4 (expect-ok "R14 symmap JSON custom --section .text.boot: def-el1-vectors@0 + const-table@0"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "-O2" "--section" ".text.boot"
+                     "--file" sm-src "--out-obj" sm-o2 "--emit-symmap" sm-j2 "--verify-ir") f3))
+         (js (read-file sm-j))
+         (sx (read-file sm-s))
+         (js2 (read-file sm-j2))
+         (f5 (chk (and (s/contains js "\"target_sym\": \"\", \"r_addend\": 0, \"target_section\": \".text\"")
+                       (s/contains js "\"target_sym\": \"\", \"r_addend\": 0, \"target_section\": \".rodata\""))
+               "R14 JSON --emit-symmap distinguishes .text + 0 vector reloc from .rodata + 0 const-table reloc" js f4))
+         (f6 (chk (and (s/contains sx "\"\" 0 (section \".text\")")
+                       (s/contains sx "\"\" 0 (section \".rodata\")"))
+               "R14 S-expr --emit-symmap distinguishes .text + 0 vector reloc from .rodata + 0 const-table reloc" sx f5)))
+    (chk (and (s/contains js2 "\"target_sym\": \"\", \"r_addend\": 0, \"target_section\": \".text.boot\"")
+              (s/contains js2 "\"target_sym\": \"\", \"r_addend\": 0, \"target_section\": \".rodata\""))
+      "R14 JSON --emit-symmap reflects custom --section .text.boot vs .rodata" js2 f6)))
+
+;; Occurrences of non-empty `needle` in `s`.
+(def- s37-count ((s str) (needle str)) -> i64
+  (fx- (len (s/split-str s needle)) 1))
+
+;; Compile `src` with TSan hooks, EL1, and `svc` at `opt`; verify it, then require every EL1 vector and external
+;; stack-top relocation pair that follows the last `__tsan_atomic*` call in `.text`.
+(def- s37-check-tsan-row ((alien str) (irv str) (readelf (? str)) (no-skip bool) (wd str) (src str) (opt str) (fail i64))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj (cat wd "/s37" opt ".o")) (mir (cat wd "/s37" opt ".mir"))
+         (f1 (->> fail
+               (expect-ok (cat "TSan hooks on .rodata (direct + call-leaf) and .bss with EL1 + a64-svc0 pass --verify-ir " opt)
+                 (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-static-mut" "--allow-syscall" "--tsan-atomics" opt
+                       "--file" src "--out-obj" obj "--emit-mir" mir "--verify-ir"))
+               (expect-ok (cat "TSan + EL1 + a64-svc0 MIR passes standalone alien-ir-verify " opt)
+                 (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-static-mut" "--allow-syscall"
+                       "--tsan-atomics" "--air-file" mir)))))
+    (if (null readelf)
+      (skip-or-fail no-skip "readelf absent: skipping post-TSan EL1 relocation check" f1)
+      (let* ((rw (at (sh/exec-timeout 30 nil (list readelf "-rW" obj) "") 1))
+             (parts (s/split-str rw "__tsan_atomic"))
+             (tl (nth (fx- (len parts) 1) parts)))
+        (->> f1
+          (chk (fx= (len parts) 4) (cat "TSan + EL1 object has 3 __tsan_atomic* CALL26 relocations " opt) rw)
+          (chk (and (fx= (s37-count tl "R_AARCH64_ADR_PREL_PG_HI21") 3) (fx= (s37-count tl "R_AARCH64_ADD_ABS_LO12_NC") 3)
+                    (fx= (s37-count tl ".text + 800") 4))
+            (cat "EL1 vector relocations survive __tsan_atomic* calls (kmain + _start) " opt) rw)
+          (chk (fx= (s37-count tl "boot_stack_top + 0") 2)
+            (cat "external stack-top relocation survives __tsan_atomic* calls " opt) rw))))))
+
+;; Verify `--tsan-atomics` + `(stack-top (sym __tsan_atomic64_store))` never emits duplicate SHN_UNDEF `.symtab` entries.
+(def- s37-check-tsan-dedup ((alien str) (readelf (? str)) (no-skip bool) (wd str) (tag str) (src str) (extra (list str)) (fail i64))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj (cat wd "/s37_dedup_" tag ".o"))
+         (f1 (expect-ok (cat "TSan + (stack-top (sym __tsan_atomic64_store)) compiles cleanly (" tag ")")
+               (append (list alien "--target" "aarch64-none" "--allow-priv-isa" "--tsan-atomics" "-O2")
+                 (append extra (list "--file" src "--out-obj" obj "--verify-ir")))
+               fail)))
+    (if (null readelf)
+      (skip-or-fail no-skip (cat "readelf absent: skipping TSan SHN_UNDEF dedup check (" tag ")") f1)
+      (let ((sw (at (sh/exec-timeout 30 nil (list readelf "-sW" obj) "") 1)))
+        (chk (fx= (s37-count sw "__tsan_atomic64_store") 1)
+          (cat "TSan + stack-top sym __tsan_atomic64_store emits exactly 1 SHN_UNDEF .symtab entry (" tag ")")
+          sw f1)))))
+
+;; Test S3-7: `--tsan-atomics` composes with EL1 vector/stack-top relocations and the `svc` static-address check at -O1/-O2/-Os.
+(def- test-el1-s37-tsan ((alien str) (irv str) (readelf (? str)) (no-skip bool) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((src (cat wd "/s37_tsan.aln")) (bad (cat wd "/s37_tsan_bad.aln"))
+        (d-st (cat wd "/s37_dedup_static.aln")) (d-ns (cat wd "/s37_dedup_nostatic.aln"))
+        (hdr (cat "(static-buf RING 64 :align 64)\n"
+                  "(const-bytes KEY \"abcdefgh\")\n"
+                  "(def isr_tick ((x i64)) -> i64 (attrs isr)\n"
+                  "  (return (+ x 1)))\n"
+                  "(def-el1-vectors el1_vectors (default halt) (cur-spx-irq isr_tick))\n"
+                  "(def key0 ((s (slice u8))) -> i64 (return (atomic-load-u8 s 0 :acquire)))\n"
+                  "(def key_direct () -> i64 (return (atomic-load-u8 KEY 0 :acquire)))\n"
+                  "(def key_leaf () -> i64 (return (call-leaf key0 KEY)))\n"
+                  "(def kmain ((x i64)) -> i64\n"
+                  "  (atomic-store-u64! RING 0 x :seq-cst)\n"
+                  "  (let ((vb i64 (a64-vector-addr el1_vectors)))\n"
+                  "    (a64-msr! VBAR_EL1 vb)\n"
+                  "    (a64-isb)\n"))
+        (rst "(def-reset-entry _start (stack-top (sym boot_stack_top)) (entry kmain) (vectors el1_vectors))\n"))
+    (write-file src (cat hdr "    (return (a64-svc0 172 x 0 0 0))))\n" rst))
+    (write-file bad (cat hdr "    (return (a64-svc0 172 x vb 0 0))))\n" rst))
+    (write-file d-st
+      (cat "(static-buf RING 64 :align 64)\n"
+           "(def-el1-vectors el1_vectors)\n"
+           "(def kmain ((x i64)) -> i64 (atomic-store-u64! RING 0 x :seq-cst) (return x))\n"
+           "(def-reset-entry _start (stack-top (sym __tsan_atomic64_store)) (entry kmain) (vectors el1_vectors))\n"))
+    (write-file d-ns
+      (cat "(def-el1-vectors el1_vectors)\n"
+           "(def wr ((s (slice u8 mut)) (v i64)) -> i64 (atomic-store-u64! s 0 v :seq-cst) (return v))\n"
+           "(def kmain ((x i64)) -> i64 (return x))\n"
+           "(def-reset-entry _start (stack-top (sym __tsan_atomic64_store)) (entry kmain) (vectors el1_vectors))\n"))
+    (->> fail
+      (s37-check-tsan-row alien irv readelf no-skip wd src "-O1")
+      (s37-check-tsan-row alien irv readelf no-skip wd src "-O2")
+      (s37-check-tsan-row alien irv readelf no-skip wd src "-Os")
+      (s37-check-tsan-dedup alien readelf no-skip wd "static" d-st (list "--allow-static-mut"))
+      (s37-check-tsan-dedup alien readelf no-skip wd "nostatic" d-ns nil)
+      (expect-fail "TSan hook allowlist still rejects a static address passed to svc" "static address passed to svc"
+        (list alien "--target" "aarch64-none" "--allow-priv-isa" "--allow-static-mut" "--allow-syscall" "--tsan-atomics" "-O2"
+              "--file" bad "--out-obj" (cat wd "/s37_bad.o") "--verify-ir")))))
+
+;; Flip one byte at `off` in file `src-p` and write to `dst-p`.
+(def- r15-flip-byte ((src-p str) (dst-p str) (off i64)) -> nil (!fs !fs-ro)
+  (let* ((b (read-file src-p))
+         (c (fxxor (byte b off) 1)))
+    (write-file dst-p (cat (sub b 0 off) (bytes-byte c) (sub b (fx+ off 1) (len b))))))
+
+;; Compile one EL1 `--out-elf` + `--emit-mir` case and verify it with `alien-ir-verify --verify-elf-mir`.
+(def- r15-check-elf-mir-row ((alien str) (irv str) (wd str) (tag str) (src-txt str) (opt str) (extra (list str)) (fail i64))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sp (cat wd "/r15_" tag ".aln"))
+         (ep (cat wd "/r15_" tag ".elf"))
+         (mp (cat wd "/r15_" tag ".mir"))
+         (_w (write-file sp src-txt))
+         (f1 (expect-ok (cat "R15 compile EL1 --out-elf: " tag " " opt)
+               (append (list alien "--target" "aarch64-none" "--allow-priv-isa" opt)
+                 (append extra (list "--file" sp "--out-elf" ep "--emit-mir" mp "--verify-ir")))
+               fail)))
+    (expect-ok (cat "R15 --verify-elf-mir PASS: " tag " " opt)
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa"
+            "--verify-elf-mir" ep "--air-file" mp)
+      f1)))
+
+;; Test R15: positive & tampered-image negative `--verify-elf-mir` on EL1 `--out-elf` images across declaration orders & `-O1/-O2/-Os`.
+(def- test-el1-r15-verify-elf-mir ((alien str) (irv str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-r "(def-reset-entry boot_reset (stack-top 0x40100000) (entry kmain) (cpacr-fpen 3) (vectors el1_vectors))\n")
+         (s-v "(def-el1-vectors el1_vectors (default halt) (cur-spx-irq irq_isr))\n")
+         (s-k-ro (cat "(def irq_isr ((slot i64)) -> i64 (attrs isr)\n"
+                      "  (return (+ slot (table-ref LUT (bit-and slot 3)))))\n"
+                      "(def kmain ((x i64)) -> i64\n"
+                      "  (a64-msr! VBAR_EL1 (a64-vector-addr el1_vectors))\n"
+                      "  (a64-isb)\n"
+                      "  (return (+ x (table-ref LUT (bit-and x 3)))))\n"))
+         (s-k-1s (cat "(def irq_isr ((slot i64)) -> i64 (attrs isr)\n"
+                      "  (return (+ slot 7)))\n"
+                      "(def kmain ((x i64)) -> i64\n"
+                      "  (a64-msr! VBAR_EL1 (a64-vector-addr el1_vectors))\n"
+                      "  (a64-isb)\n"
+                      "  (return (+ x (a64-mrs CurrentEL))))\n"))
+         (s-t "(const-table LUT (array u8 4) (11 22 33 44))\n")
+         (rvkt (cat s-r s-v s-k-ro s-t))
+         (kvrt (cat s-k-ro s-v s-r s-t))
+         (vrkt (cat s-v s-r s-k-ro s-t))
+         (tkrv (cat s-t s-k-ro s-r s-v))
+         (rvk1 (cat s-r s-v s-k-1s))
+         (kvr1 (cat s-k-1s s-v s-r))
+         (f1 (->> fail
+               (r15-check-elf-mir-row alien irv wd "rvkt_o1" rvkt "-O1" nil)
+               (r15-check-elf-mir-row alien irv wd "rvkt_o2" rvkt "-O2" nil)
+               (r15-check-elf-mir-row alien irv wd "rvkt_os" rvkt "-Os" nil)
+               (r15-check-elf-mir-row alien irv wd "kvrt_o1" kvrt "-O1" nil)
+               (r15-check-elf-mir-row alien irv wd "kvrt_o2" kvrt "-O2" nil)
+               (r15-check-elf-mir-row alien irv wd "kvrt_os" kvrt "-Os" nil)
+               (r15-check-elf-mir-row alien irv wd "vrkt_o2" vrkt "-O2" nil)
+               (r15-check-elf-mir-row alien irv wd "tkrv_o2" tkrv "-O2" '("--leaf-align" "16" "--sym-prefix" "boot_"))
+               (r15-check-elf-mir-row alien irv wd "rvk1_o2" rvk1 "-O2" nil)
+               (r15-check-elf-mir-row alien irv wd "kvr1_os" kvr1 "-Os" nil)))
+         ;; Tampered-image negative checks on the verified `kvrt_o2` 2-PT_LOAD EL1 ELF + MIR.
+         (ep (cat wd "/r15_kvrt_o2.elf"))
+         (mp (cat wd "/r15_kvrt_o2.mir"))
+         (ep-t (cat wd "/r15_bad_text.elf"))
+         (ep-r (cat wd "/r15_bad_ro.elf"))
+         (ep-e (cat wd "/r15_bad_entry.elf"))
+         (mp-a (cat wd "/r15_bad_align.mir"))
+         (eb (read-file ep))
+         (ro-off (rd-u64 eb 128))
+         (_ft (r15-flip-byte ep ep-t 4104))
+         (_fr (r15-flip-byte ep ep-r ro-off))
+         (_fe (r15-flip-byte ep ep-e 24))
+         (ms (read-file mp))
+         (ms-a (s/replace-all ms "(fs-elf-manifest-v1 \"aarch64-none\" 32 " "(fs-elf-manifest-v1 \"aarch64-none\" 2048 "))
+         (_fa (write-file mp-a ms-a))
+         (f1b (chk (not (equal ms ms-a)) "R15 manifest leaf-align tamper modified manifest" "" f1)))
+    (->> f1b
+      (expect-fail "R15 --verify-elf-mir rejects tampered EL1 .text byte" "differ from re-encoded verified MIR"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--verify-elf-mir" ep-t "--air-file" mp))
+      (expect-fail "R15 --verify-elf-mir rejects tampered EL1 .rodata byte" "SHA-256"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--verify-elf-mir" ep-r "--air-file" mp))
+      (expect-fail "R15 --verify-elf-mir rejects tampered EL1 e_entry" "e_entry"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--verify-elf-mir" ep-e "--air-file" mp))
+      (expect-fail "R15 --verify-elf-mir rejects tampered manifest leaf-align" "disagrees with manifest"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--verify-elf-mir" ep "--air-file" mp-a)))))
+
+;; Test 4: Live EL0 AArch64 execution check under qemu-aarch64 for user-safe CNTVCT_EL0+ISB and (attrs isr) leaves.
+(def- test-live-a64-exec ((alien str) (clang (? str)) (lld (? str)) (qa (? str)) (no-skip bool) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/el1_user_safe.aln"))
+         (obj (cat wd "/el1_user_safe.o"))
+         (cs (cat wd "/el1_user_harness.c"))
+         (exe (cat wd "/el1_user_harness.elf"))
+         (_w1 (write-file src
+                (cat "(def read_cntvct_pair () -> i64\n"
+                     "  (let ((t0 i64 (a64-mrs CNTVCT_EL0)))\n"
+                     "    (a64-isb)\n"
+                     "    (let ((t1 i64 (a64-mrs CNTVCT_EL0)))\n"
+                     "      (return (if (u>= t1 t0) 1 0)))))\n\n"
+                     "(def isr_checksum ((x i64)) -> i64 (attrs isr)\n"
+                     "  (return (+ (* x 3) 7)))\n")))
+         (f1 (expect-ok "compile user-safe CNTVCT_EL0 + ISR AArch64 freestanding .o with --allow-priv-isa --verify-ir"
+               (list alien "--target" "aarch64-none" "--allow-priv-isa" "-O2" "--file" src "--out-obj" obj "--verify-ir") fail)))
+    (if (or (null clang) (null lld) (null qa))
+      (skip-or-fail no-skip "clang, ld.lld, or qemu-aarch64 absent: skipping live EL0 AArch64 execution check" f1)
+      (let* ((_w2 (write-file cs
+                    (cat "typedef long long int64_t;\n"
+                         "extern int64_t read_cntvct_pair(void);\n"
+                         "extern int64_t isr_checksum(int64_t);\n"
+                         "static inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;"
+                         "__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
+                         "void _start(void){\n"
+                         "  if (read_cntvct_pair() != 1) ex(1);\n"
+                         "  if (isr_checksum(14) != 49) ex(2);\n"
+                         "  ex(0);\n"
+                         "}\n")))
+             (lr (sh/exec-timeout 60 nil
+                   (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector"
+                         "-nostdlib" "-static" (cat "-fuse-ld=" lld) "-Wl,-e,_start" cs obj "-o" exe) ""))
+             (f2 (chk (fx= (at lr 0) 0) "link AArch64 freestanding user-safe EL0 harness with ld.lld" (at lr 2) f1))
+             (qr (if (fx= (at lr 0) 0) (sh/exec-timeout 30 nil (list qa exe) "") (vec 1 "" "not linked"))))
+        (chk (fx= (at qr 0) 0) "live qemu-aarch64 execution of CNTVCT_EL0+ISB and (attrs isr) leaf returns rc=0"
+          (cat "rc=" (str (at qr 0)) " err=" (at qr 2)) f2)))))
+
+;; Main entrypoint invoked by `alien-run`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((home (sh/getenv-or "HOME" ""))
+         (no-skip (no-skip-p (sys-argv)))
+         (alien "./build/alien")
+         (irv "./build/alien-ir-verify")
+         (objdump (find-tool "llvm-objdump" (list "/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
+         (readelf (find-tool "readelf" (list "/usr/bin/readelf" "/opt/llvm/bin/llvm-readelf")))
+         (clang (find-tool "clang" (list "/opt/llvm/bin/clang" "/usr/bin/clang")))
+         (lld (find-tool "ld.lld" (list (cat home "/.local/bin/ld.lld") "/opt/llvm/bin/ld.lld" "/usr/bin/ld.lld")))
+         (qa (find-tool "qemu-aarch64" (list (cat home "/bin/qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))))
+         (wd (sh/mktemp-dir "xa_a64_flat_el1")))
+    (print "=== AArch64 Flat-EL1 Freestanding Support Test Suite ===")
+    (let* ((f1 (test-flat-el1-imm alien irv objdump no-skip wd 0))
+           (f2 (test-flat-el1-rev-and-sym alien irv objdump lld no-skip wd f1))
+           (f3 (test-flat-el1-negatives alien irv wd f2))
+           (f3b (test-isr-regressions alien wd f3))
+           (f3c (test-mem-read-mask-pins irv wd f3b))
+           (f3d (test-fs-stack-f64-reset-root alien irv clang lld qa no-skip wd f3c))
+           (f3e (test-el1-plus-syscall alien irv wd f3d))
+           (f3f (test-el1-vbar-taint alien wd f3e))
+           (f3g (test-el1-r9-sinks alien wd f3f))
+           (f3h (test-el1-r10-sa-sys alien wd f3g))
+           (f3h1 (test-el1-label-escape alien wd f3h))
+           (f3h2 (test-el1-extern-leaf-reject alien irv wd f3h1))
+           (f3i (test-el1-r11-sa-sys alien wd f3h2))
+           (f3i2 (test-el1-local-sa-sys alien wd f3i))
+           (f3j (test-el1-r12-sa-sys alien irv wd f3i2))
+           (f3k (test-el1-r13-statics-composition alien lld readelf objdump no-skip wd f3j))
+           (f3l (test-el1-r14-collisions-and-symmap alien wd f3k))
+           (f3m (test-el1-r15-verify-elf-mir alien irv wd f3l))
+           (f3n (test-el1-s37-tsan alien irv readelf no-skip wd f3m))
+           (f4 (test-live-a64-exec alien clang lld qa no-skip wd f3n)))
+      (sh/rm-rf wd)
+      (if (fx= f4 0)
+        (progn (print "ALL AARCH64 FLAT-EL1 FREESTANDING TESTS PASSED") 0)
+        (progn (print (cat "FAILED: " (str f4) " check(s)")) 1)))))
