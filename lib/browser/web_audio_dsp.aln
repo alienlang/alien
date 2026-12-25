@@ -337,12 +337,12 @@
   ;; Zip numerator triples `(b0 b1 b2)` and denominator pairs `(a1 . a2)` into flat 5-coeff SOS bank list.
   (def- zip-sos ((ns (list (list f64))) (ds (list (pair f64 f64))) (acc (list f64))) -> (list f64)
     (cond
-      ((and (null ns) (null ds)) acc)
+      ((and (null ns) (null ds)) (reverse acc))
       (t
        (let* ((nt (if (null ns) (list 1.0 0.0 0.0) (car ns)))
               (dp (if (null ds) (cons 0.0 0.0) (car ds)))
-              (sec (list (nth 0 nt) (nth 1 nt) (nth 2 nt) (car dp) (cdr dp))))
-         (zip-sos (if (null ns) nil (cdr ns)) (if (null ds) nil (cdr ds)) (append acc sec))))))
+              (rev (cons (cdr dp) (cons (car dp) (cons (nth 2 nt) (cons (nth 1 nt) (cons (car nt) acc)))))))
+         (zip-sos (if (null ns) nil (cdr ns)) (if (null ds) nil (cdr ds)) rev)))))
   ;; Quadratic f32 stability triangle floor matching `audio_rt.graph/GBank` (compatible with 20 Hz..Nyq biquads).
   (def- biquad-tri-margin () -> f64 1.0e-6)
   ;; Verify every 5-coeff SOS section in `sos` satisfies binary32 stability triangle and coefficient bound.
@@ -571,8 +571,8 @@
          (if (not (all-inputs-valid-p ns nm))
            (res/Err "ERR_WEB_AUDIO_EDGE: node references unknown input id")
            (kahn-sort-validated ns))))))
-  ;; Compute topological order of `g` via Kahn's algorithm, rejecting cycles and bound violations fail-closed.
-  (def- web-audio-topo-order ((g WebAudioGraph)) -> (res/Result (list i64) str)
+  ;; Keep the validated index for both Kahn's algorithm and scheduling.
+  (def- graph-index ((g WebAudioGraph)) -> (res/Result (map i64 WebAudioNode) str)
     (let ((ns (webaudiograph-nodes g))
           (sr (webaudiograph-sample-rate g))
           (mf (webaudiograph-max-frames g)))
@@ -594,7 +594,7 @@
                (res/Err "ERR_WEB_AUDIO_OUTPUT: output-node id not found in DAG"))
               ((not (all-inputs-valid-p ns nm))
                (res/Err "ERR_WEB_AUDIO_EDGE: node references unknown input id"))
-              (t (kahn-sort-validated ns)))))))))
+              (t (res/Ok nm)))))))))
   ;; ---- Node Validation & Path-Latency Accounting ----
   ;; True when node kind is lowered via `audio_rt.graph` (as opposed to a standalone stage).
   (def- is-graph-node-p ((nk WebAudioNodeKind)) -> bool
@@ -609,20 +609,14 @@
       ((WAConvolver _ _ _) 128)
       ((WAPannerHrtf _ _ _ _ _) 128)
       (_ 0)))
-  ;; Validate parameters and bounds of a single Web Audio node.
-  (def- validate-node-spec ((sr i64) (nd WebAudioNode)) -> (res/Result bool str)
+  ;; Validate in declaration order and retain exact filter coefficients for lowering.
+  (def- validate-node-spec ((sr i64) (nd WebAudioNode)) -> (res/Result (list f64) str)
     (match (webaudionode-kind nd)
       ((WAGain g)
-       (if (and (finite-p g) (f64-ge g 0.0) (f64-le g 4.0)) (res/Ok t)
+       (if (and (finite-p g) (f64-ge g 0.0) (f64-le g 4.0)) (res/Ok nil)
          (res/Err "ERR_WEB_AUDIO_GAIN: gain must be finite in [0.0, 4.0]")))
-      ((WABiquad bt f q gdb)
-       (match (biquad-rbj-coeffs bt sr f q gdb)
-         ((res/Err e) (res/Err e))
-         ((res/Ok _) (res/Ok t))))
-      ((WAIir ff fb)
-       (match (iir-factor-sos ff fb (WEB-AUDIO-POLE-MARGIN))
-         ((res/Err e) (res/Err e))
-         ((res/Ok _) (res/Ok t))))
+      ((WABiquad bt f q gdb) (biquad-rbj-coeffs bt sr f q gdb))
+      ((WAIir ff fb) (iir-factor-sos ff fb (WEB-AUDIO-POLE-MARGIN)))
       ((WACompressor thr rat atk rel mk la)
        (cond
          ((not (and (finite-p thr) (finite-p rat) (finite-p atk) (finite-p rel) (finite-p mk)))
@@ -632,7 +626,7 @@
           (res/Err "ERR_WEB_AUDIO_COMP: compressor parameter out of valid range"))
          ((or (fx< la 1) (fx> la 2048))
           (res/Err "ERR_WEB_AUDIO_COMP: compressor lookahead frames must be in 1..2048"))
-         (t (res/Ok t))))
+         (t (res/Ok nil))))
       ((WAConvolver ir-fr wet _)
        (cond
          ((or (fx<= ir-fr 0) (fx> ir-fr (WEB-AUDIO-MAX-CONVOLVER-IR-FRAMES)))
@@ -641,7 +635,7 @@
           (res/Err "ERR_WEB_AUDIO_CONVOLVER_RATE: ConvolverNode requires 48000 Hz sample rate"))
          ((or (not (finite-p wet)) (f64< wet 0.0) (f64> wet 1.0))
           (res/Err "ERR_WEB_AUDIO_CONVOLVER_WET: wet mix must be finite in [0.0, 1.0]"))
-         (t (res/Ok t))))
+         (t (res/Ok nil))))
       ((WAPannerHrtf ndirs nparts az el dist)
        (cond
          ((not (or (fx= sr 44100) (fx= sr 48000)))
@@ -652,13 +646,13 @@
           (res/Err "ERR_WEB_AUDIO_PANNER_PARTS: HRTF n-parts must be 1, 2, or 4"))
          ((not (and (finite-p az) (finite-p el) (finite-p dist) (f64-ge dist 0.25)))
           (res/Err "ERR_WEB_AUDIO_PANNER_COORDS: non-finite or < 0.25 m HRTF coordinates"))
-         (t (res/Ok t))))))
-  ;; Validate all nodes in `ns` against their bounds and stability requirements.
-  (def- validate-all-nodes ((sr i64) (ns (list WebAudioNode))) -> (res/Result bool str)
-    (if (null ns) (res/Ok t)
+         (t (res/Ok nil))))))
+  ;; Group by node id, not position: the scheduler can reorder independent filters.
+  (def- validate-all-nodes ((sr i64) (ns (list WebAudioNode)) (banks (map i64 (list f64)))) -> (res/Result (map i64 (list f64)) str)
+    (if (null ns) (res/Ok banks)
       (match (validate-node-spec sr (car ns))
         ((res/Err e) (res/Err e))
-        ((res/Ok _) (validate-all-nodes sr (cdr ns))))))
+        ((res/Ok sos) (validate-all-nodes sr (cdr ns) (if (null sos) banks (put banks (webaudionode-id (car ns)) sos)))))))
   ;; Maximum upstream latency over input IDs `ins`.
   (def- max-in-lat ((ins (list i64)) (lm (map i64 i64)) (acc i64)) -> i64
     (if (null ins) acc
@@ -685,15 +679,15 @@
     (port-map (map i64 i64)))
   ;; Resolve a stereo input source (`-1` or outside-run node -> `GIn 0/1`, else `GNodePort gid 0/1`).
   (def- resolve-stereo-in ((src-id i64) (pmap (map i64 i64))) -> (list gr/GPort)
-    (if (has pmap src-id)
-      (let ((gid (get pmap src-id)))
-        (list (gr/GNodePort gid 0) (gr/GNodePort gid 1)))
-      (list (gr/GIn 0) (gr/GIn 1))))
+    (let ((gid (get-or pmap src-id -1)))
+      (if (fx< gid 0) (list (gr/GIn 0) (gr/GIn 1)) (list (gr/GNodePort gid 0) (gr/GNodePort gid 1)))))
   ;; Concatenate resolved stereo ports for multiple fan-in sources in O(F) preserving exact order.
   (def- collect-fan-in ((ins (list i64)) (pmap (map i64 i64)) (acc (list gr/GPort))) -> (list gr/GPort)
     (if (null ins) (reverse acc)
-      (let ((p (resolve-stereo-in (car ins) pmap)))
-        (collect-fan-in (cdr ins) pmap (cons (car (cdr p)) (cons (car p) acc))))))
+      (let ((gid (get-or pmap (car ins) -1)))
+        (collect-fan-in (cdr ins) pmap
+          (if (fx< gid 0) (cons (gr/GIn 1) (cons (gr/GIn 0) acc))
+            (cons (gr/GNodePort gid 1) (cons (gr/GNodePort gid 0) acc)))))))
   ;; If `nd` has >= 2 inputs, insert an `NMix` bus sum node first; return `(acc1 . stereo-in-ports)`.
   (def- prepare-node-ins ((acc SubAcc) (nd WebAudioNode)) -> (pair SubAcc (list gr/GPort))
     (let ((ins (webaudionode-inputs nd))
@@ -708,7 +702,7 @@
                                   (cons mn (subacc-gnodes acc)) pm)))
           (cons acc1 (list (gr/GNodePort gid 0) (gr/GNodePort gid 1)))))))
   ;; Append one graph-lowerable Web Audio node (`Gain`/`Biquad`/`IIR`/`Compressor`) into `SubAcc`.
-  (def- add-graph-node ((sr i64) (acc SubAcc) (nd WebAudioNode)) -> (res/Result SubAcc str)
+  (def- add-graph-node ((sr i64) (acc SubAcc) (nd WebAudioNode) (banks (map i64 (list f64)))) -> (res/Result SubAcc str)
     (let* ((prep (prepare-node-ins acc nd))
            (a0 (car prep))
            (in-ports (cdr prep))
@@ -726,21 +720,15 @@
          (let ((p0 (gr/make-gparam pid (cat nm "_gain") 0.0 4.0 g 0.0))
                (gn (gr/make-gnode gid nm (gr/NGain 2 pid) in-ports)))
            (res/Ok (make-subacc (fx+ gid 1) (fx+ pid 1) bid (cons p0 ps) bs (cons gn gs) pm))))
-        ((WABiquad bt f q gdb)
-         (match (biquad-rbj-coeffs bt sr f q gdb)
-           ((res/Err e) (res/Err e))
-           ((res/Ok sos)
-            (let ((b0 (gr/make-gbank bid (cat nm "_bq") 1 nil (WEB-AUDIO-COEF-BOUND) (biquad-tri-margin) sos 0 0))
-                  (gn (gr/make-gnode gid nm (gr/NBiquad 2 1 bid) in-ports)))
-              (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (cons b0 bs) (cons gn gs) pm))))))
-        ((WAIir ff fb)
-         (match (iir-factor-sos ff fb (WEB-AUDIO-POLE-MARGIN))
-           ((res/Err e) (res/Err e))
-           ((res/Ok sos)
-            (let* ((nsec (fx/ (len sos) 5))
-                   (b0 (gr/make-gbank bid (cat nm "_iir") nsec nil (WEB-AUDIO-COEF-BOUND) (biquad-tri-margin) sos 0 0))
-                   (gn (gr/make-gnode gid nm (gr/NBiquad 2 nsec bid) in-ports)))
-              (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (cons b0 bs) (cons gn gs) pm))))))
+        ((WABiquad _ _ _ _)
+         (let ((b0 (gr/make-gbank bid (cat nm "_bq") 1 nil (WEB-AUDIO-COEF-BOUND) (biquad-tri-margin) (get banks nid) 0 0))
+               (gn (gr/make-gnode gid nm (gr/NBiquad 2 1 bid) in-ports)))
+           (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (cons b0 bs) (cons gn gs) pm))))
+        ((WAIir _ _)
+         (let* ((sos (get banks nid)) (nsec (fx/ (len sos) 5))
+                (b0 (gr/make-gbank bid (cat nm "_iir") nsec nil (WEB-AUDIO-COEF-BOUND) (biquad-tri-margin) sos 0 0))
+                (gn (gr/make-gnode gid nm (gr/NBiquad 2 nsec bid) in-ports)))
+           (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (cons b0 bs) (cons gn gs) pm))))
         ((WACompressor thr-db rat atk-s rel-s mk-db la)
          (let* ((thr (clamp64 (mp/pow 10.0 (f64/ thr-db 20.0)) 0.001 1.0))
                 (mk (clamp64 (mp/pow 10.0 (f64/ mk-db 20.0)) 0.1 16.0))
@@ -772,20 +760,21 @@
   (def- run-id-map ((run (list WebAudioNode)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null run) acc (run-id-map (cdr run) (put acc (webaudionode-id (car run)) t))))
   ;; Fold a contiguous run of graph-lowerable nodes into `SubAcc`, verifying external input strictly matches `prev-out`.
-  (def- build-subacc ((sr i64) (prev-out i64) (run (list WebAudioNode)) (acc SubAcc)) -> (res/Result SubAcc str)
-    (let ((ext-ins (collect-run-ext-ins run (run-id-map run (map)) nil)))
+  (def- build-subacc ((sr i64) (prev-out i64) (run (list WebAudioNode)) (in-run (map i64 bool))
+                        (banks (map i64 (list f64)))) -> (res/Result SubAcc str)
+    (let ((ext-ins (collect-run-ext-ins run in-run nil)))
       (cond
         ((fx> (len ext-ins) 1)
          (res/Err "ERR_WEB_AUDIO_STAGE: cross-stage multi-source fan-in requires explicit stage mixer"))
         ((and (fx= (len ext-ins) 1) (not (fx= (car ext-ins) prev-out)))
          (res/Err "ERR_WEB_AUDIO_STAGE: cross-stage skip-edge not supported in linear multi-stage schedule"))
-        (t (build-subacc-loop sr run acc)))))
+        (t (build-subacc-loop sr run (make-subacc 0 0 0 nil nil nil (map)) banks)))))
   ;; Inner loop folding nodes into `SubAcc`.
-  (def- build-subacc-loop ((sr i64) (run (list WebAudioNode)) (acc SubAcc)) -> (res/Result SubAcc str)
+  (def- build-subacc-loop ((sr i64) (run (list WebAudioNode)) (acc SubAcc) (banks (map i64 (list f64)))) -> (res/Result SubAcc str)
     (if (null run) (res/Ok acc)
-      (match (add-graph-node sr acc (car run))
+      (match (add-graph-node sr acc (car run) banks)
         ((res/Err e) (res/Err e))
-        ((res/Ok a1) (build-subacc-loop sr (cdr run) a1)))))
+        ((res/Ok a1) (build-subacc-loop sr (cdr run) a1 banks)))))
   ;; Collect node IDs of a run in order.
   (def- run-ids ((run (list WebAudioNode)) (acc (list i64))) -> (list i64)
     (if (null run) (reverse acc) (run-ids (cdr run) (cons (webaudionode-id (car run)) acc))))
@@ -803,29 +792,29 @@
       (let ((nd (get nm (car rem-ord))))
         (collect-down-refs (cdr rem-ord) nm in-run (collect-down-refs-node (webaudionode-inputs nd) in-run seen)))))
   ;; Resolve the exact output node ID of a `StageGraph` run given remaining downstream order `rem-ord`.
-  (def- resolve-run-out ((run (list WebAudioNode)) (output-node i64) (rem-ord (list i64))
+  (def- resolve-run-out ((in-run (map i64 bool)) (output-node i64) (rem-ord (list i64))
                          (nm (map i64 WebAudioNode))) -> (res/Result i64 str)
-    (let ((in-run (run-id-map run (map))))
-      (cond
-        ((null rem-ord)
-         (if (has in-run output-node)
-           (res/Ok output-node)
-           (res/Err "ERR_WEB_AUDIO_STAGE: final stage does not contain output-node")))
-        ((has in-run output-node)
-         (res/Err "ERR_WEB_AUDIO_STAGE: trailing stages after output-node not supported in linear schedule"))
-        (t
-         (let ((drefs (collect-down-refs rem-ord nm in-run nil)))
-           (if (fx= (len drefs) 1)
-             (res/Ok (car drefs))
-             (res/Err "ERR_WEB_AUDIO_STAGE: intermediate graph stage must feed exactly one downstream handoff node")))))))
+    (cond
+      ((null rem-ord)
+       (if (has in-run output-node)
+         (res/Ok output-node)
+         (res/Err "ERR_WEB_AUDIO_STAGE: final stage does not contain output-node")))
+      ((has in-run output-node)
+       (res/Err "ERR_WEB_AUDIO_STAGE: trailing stages after output-node not supported in linear schedule"))
+      (t
+       (let ((drefs (collect-down-refs rem-ord nm in-run nil)))
+         (if (fx= (len drefs) 1)
+           (res/Ok (car drefs))
+           (res/Err "ERR_WEB_AUDIO_STAGE: intermediate graph stage must feed exactly one downstream handoff node"))))))
   ;; Lower one contiguous `audio_rt.graph` run into `(stage . stage-out-id)` wired strictly from `prev-out`.
   (def- lower-graph-stage ((gname str) (sidx i64) (sr i64) (mf i64) (fused bool) (prev-out i64)
                            (output-node i64) (rem-ord (list i64)) (nm (map i64 WebAudioNode))
-                           (run (list WebAudioNode))) -> (res/Result (pair WebAudioStage i64) str)
-    (match (resolve-run-out run output-node rem-ord nm)
+                           (banks (map i64 (list f64))) (run (list WebAudioNode))) -> (res/Result (pair WebAudioStage i64) str)
+    (let ((in-run (run-id-map run (map))))
+      (match (resolve-run-out in-run output-node rem-ord nm)
       ((res/Err e) (res/Err e))
       ((res/Ok out-id)
-       (match (build-subacc sr prev-out run (make-subacc 0 0 0 nil nil nil (map)))
+       (match (build-subacc sr prev-out run in-run banks)
          ((res/Err e) (res/Err e))
          ((res/Ok acc)
           (let* ((pm (subacc-port-map acc))
@@ -840,7 +829,7 @@
               ((res/Ok prog)
                (res/Ok (cons (make-webaudiostage (StageGraph) sname (run-ids run nil)
                                                  (sc/program-latency prog) prog)
-                             out-id))))))))))
+                             out-id)))))))))))
   ;; Schedule a standalone `ConvolverNode` or `PannerNode` HRTF stage as an audited `sc/Program`,
   ;; verifying single-input linear handoff from `prev-out` and callback `mf <= 128`.
   (def- lower-standalone-stage ((sr i64) (mf i64) (fused bool) (prev-out i64) (nd WebAudioNode))
@@ -871,7 +860,7 @@
   ;; Partition topologically ordered nodes into maximal contiguous graph runs + standalone stages,
   ;; enforcing exact stage-to-stage handoff ending at `output-node`.
   (def- schedule-stages ((gname str) (sr i64) (mf i64) (fused bool) (output-node i64)
-                         (ord (list i64)) (nm (map i64 WebAudioNode))
+                         (ord (list i64)) (nm (map i64 WebAudioNode)) (banks (map i64 (list f64)))
                          (cur-run (list WebAudioNode)) (prev-out i64) (sidx i64)
                          (stages (list WebAudioStage))) -> (res/Result (list WebAudioStage) str)
     (if (null ord)
@@ -879,16 +868,16 @@
         (if (fx= prev-out output-node)
           (res/Ok (reverse stages))
           (res/Err "ERR_WEB_AUDIO_STAGE: trailing stages after output-node not supported in linear schedule"))
-        (match (lower-graph-stage gname sidx sr mf fused prev-out output-node nil nm (reverse cur-run))
+        (match (lower-graph-stage gname sidx sr mf fused prev-out output-node nil nm banks (reverse cur-run))
           ((res/Err e) (res/Err e))
           ((res/Ok pr) (res/Ok (reverse (cons (car pr) stages))))))
       (let ((nd (get nm (car ord))))
         (if (is-graph-node-p (webaudionode-kind nd))
-          (schedule-stages gname sr mf fused output-node (cdr ord) nm (cons nd cur-run) prev-out sidx stages)
+          (schedule-stages gname sr mf fused output-node (cdr ord) nm banks (cons nd cur-run) prev-out sidx stages)
           (let ((flushed
                   (if (null cur-run)
                     (res/Ok (cons prev-out (cons sidx stages)))
-                    (match (lower-graph-stage gname sidx sr mf fused prev-out output-node ord nm (reverse cur-run))
+                    (match (lower-graph-stage gname sidx sr mf fused prev-out output-node ord nm banks (reverse cur-run))
                       ((res/Err e) (res/Err e))
                       ((res/Ok gpr) (res/Ok (cons (cdr gpr) (cons (fx+ sidx 1) (cons (car gpr) stages)))))))))
             (match flushed
@@ -898,26 +887,26 @@
                  (match (lower-standalone-stage sr mf fused pout nd)
                    ((res/Err e) (res/Err e))
                    ((res/Ok sst)
-                    (schedule-stages gname sr mf fused output-node (cdr ord) nm nil
+                    (schedule-stages gname sr mf fused output-node (cdr ord) nm banks nil
                                      (webaudionode-id nd) (fx+ nsidx 1) (cons sst nsts))))))))))))
   ;; Validate and lower a Web Audio DAG into a topological multi-stage `WebAudioSchedule` with exact
   ;; path-latency accounting and Schur-Cohn / cycle / IR-size / DAG-size enforcement.
   (def web-audio-lower-graph ((g WebAudioGraph)) -> (res/Result WebAudioSchedule str)
-    (match (web-audio-topo-order g)
+    (match (graph-index g)
       ((res/Err e) (res/Err e))
-      ((res/Ok ord)
-       (match (validate-all-nodes (webaudiograph-sample-rate g) (webaudiograph-nodes g))
+      ((res/Ok nm)
+       (match (kahn-sort-validated (webaudiograph-nodes g))
          ((res/Err e) (res/Err e))
-         ((res/Ok _)
-          (match (index-nodes (webaudiograph-nodes g) (map) (map))
+         ((res/Ok ord)
+          (match (validate-all-nodes (webaudiograph-sample-rate g) (webaudiograph-nodes g) (map))
             ((res/Err e) (res/Err e))
-            ((res/Ok nm)
+            ((res/Ok banks)
              (let* ((lm (compute-latencies ord nm (map)))
                     (out-id (webaudiograph-output-node g))
                     (tot-lat (or (map-get lm out-id) 0)))
                (match (schedule-stages (webaudiograph-name g) (webaudiograph-sample-rate g)
                                        (webaudiograph-max-frames g) (webaudiograph-fused g)
-                                       out-id ord nm nil -1 0 nil)
+                                       out-id ord nm banks nil -1 0 nil)
                  ((res/Err e) (res/Err e))
                  ((res/Ok stages)
                   (res/Ok (make-webaudioschedule (webaudiograph-name g) (webaudiograph-sample-rate g)

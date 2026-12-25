@@ -141,22 +141,24 @@
       ((fx>= off end) buf)
       ((fx<= (fx- end off) 16) (fill-u32-row! (u8-vec-set-u32 buf off px) (fx+ off 4) end px))
       (t (fill-double! (u8-vec-set-u32 buf off px) off 4 (fx- end off)))))
-  ;; Blends translucent word `s` over [off, end): opaque pairs use four-lane arithmetic with hoisted `rb`/`g` lanes.
+  ;; Load the pair once for both fast paths. Two opaque pixels contain four independent 16-bit lanes.
   (def- blend-span! ((buf !u8-vec) (off i64) (end i64) (s i64) (rb i64) (g i64) (inv i64)) -> !u8-vec
-    (cond
-      ((fx>= off end) buf)
-      ((and (fx<= (fx+ off 8) end) (u64= (u8-vec-u64-at buf off) 0))
-       (blend-span! (u8-vec-set-u64 buf off (u64* s 4294967297)) (fx+ off 8) end s rb g inv))
-      ((and (fx<= (fx+ off 8) end) (fx>= (u8-vec-u32-at buf off) 4278190080) (fx>= (u8-vec-u32-at buf (fx+ off 4)) 4278190080))
-       (let* ((p (u8-vec-u64-at buf off)) (lm 71777214294589695)
-              (l0 (u64+ (u64* rb 4294967297) (u64* (u64-and p lm) inv)))
-              (l1 (u64+ (u64* g 4294967297) (u64* (u64-and (u64-shr p 8) lm) inv))))
-         (blend-span!
-           (u8-vec-set-u64 buf off
-             (u64-or (u64-and (u64-shr (u64+ l0 (u64-and (u64-shr l0 8) lm)) 8) lm)
-               (u64-or (u64-and (u64+ l1 (u64-and (u64-shr l1 8) lm)) 280375465148160) (u64-shl 1095216660735 24))))
-           (fx+ off 8) end s rb g inv)))
-      (t (blend-span! (u8-vec-set-u32 buf off (over-word s (u8-vec-u32-at buf off))) (fx+ off 4) end s rb g inv))))
+    (if (fx>= off end) buf
+      ;; A trailing single pixel uses the scalar branch (1 matches neither pair fast path).
+      (let* ((next (fx+ off 8)) (p (if (fx<= next end) (u8-vec-u64-at buf off) 1)) (alpha (u64-shl 1095216660735 24)))
+        (cond
+          ((u64= p 0)
+           (blend-span! (u8-vec-set-u64 buf off (u64* s 4294967297)) next end s rb g inv))
+          ((u64= (u64-and p alpha) alpha)
+           (let* ((lm 71777214294589695)
+                  (l0 (u64+ (u64* rb 4294967297) (u64* (u64-and p lm) inv)))
+                  (l1 (u64+ (u64* g 4294967297) (u64* (u64-and (u64-shr p 8) lm) inv))))
+             (blend-span!
+               (u8-vec-set-u64 buf off
+                 (u64-or (u64-and (u64-shr (u64+ l0 (u64-and (u64-shr l0 8) lm)) 8) lm)
+                   (u64-or (u64-and (u64+ l1 (u64-and (u64-shr l1 8) lm)) 280375465148160) alpha)))
+               next end s rb g inv)))
+          (t (blend-span! (u8-vec-set-u32 buf off (over-word s (u8-vec-u32-at buf off))) (fx+ off 4) end s rb g inv))))))
   ;; Paints span [off, end) with packed word `s`: replaces pixels when `rep?` or opaque, otherwise blends source-over.
   (def- fill-span! ((buf !u8-vec) (off i64) (end i64) (s i64) (rep? bool)) -> !u8-vec
     (let ((sa (fxshr s 24)))
@@ -180,8 +182,8 @@
   (def- ctm-det ((m fx/Mat2D)) -> i64 (fx- (fx* (fx/mat2d-a m) (fx/mat2d-d m)) (fx* (fx/mat2d-b m) (fx/mat2d-c m))))
   ;; Exact rational inverse of non-singular CTM `m` sampled at Q16 offset `q` inside each device pixel (32768 = center): row 0
   ;; maps device (px, py) to the local x numerator and row 1 to the local y numerator, both over `|ctm-det m|`.
-  (def- ctm-inv ((m fx/Mat2D) (q i64)) -> fx/Mat2D
-    (let* ((sg (if (fx< (ctm-det m) 0) -1 1)) (ng (fx- 0 sg)) (ex (fx- q (fx/mat2d-tx m))) (ey (fx- q (fx/mat2d-ty m)))
+  (def- ctm-inv ((m fx/Mat2D) (q i64) (det i64)) -> fx/Mat2D
+    (let* ((sg (if (fx< det 0) -1 1)) (ng (fx- 0 sg)) (ex (fx- q (fx/mat2d-tx m))) (ey (fx- q (fx/mat2d-ty m)))
            (a (fx* sg (fx/mat2d-a m))) (b (fx* ng (fx/mat2d-b m))) (c (fx* ng (fx/mat2d-c m))) (d (fx* sg (fx/mat2d-d m))))
       (fx/make-mat2d (fxshl d 16) (fxshl b 16) (fxshl c 16) (fxshl a 16) (lin2 d b 0 ex ey) (lin2 c a 0 ex ey))))
   ;; Subinterval of packed `iv` holding the integers x with `l <= a * x + n < h` (a negative slope mirrors to a positive one).
@@ -199,18 +201,22 @@
   ;; inverse-mapped span per row for arbitrary rotation, scale and skew.
   (def- rect-rows! ((buf !u8-vec) (cw i64) (v fx/Mat2D) (den i64) (rx i64) (ry i64) (rw i64) (rh i64)
                     (y i64) (y1 i64) (xv i64) (s i64) (rep? bool)) -> !u8-vec
-    (if (fx>= y y1) buf
-      (let ((iv (if (fx= den 0) xv (inv-row-iv v den y rx ry rw rh xv))) (ro (fx* y cw)))
-        (rect-rows! (fill-span! buf (fxshl (fx+ ro (iv-lo iv)) 2) (fxshl (fx+ ro (iv-hi iv)) 2) s rep?)
-          cw v den rx ry rw rh (fx+ y 1) y1 xv s rep?))))
+    (cond
+      ((fx>= y y1) buf)
+      ;; The packed interval [0, cw) is exactly cw. A full-width translation is one contiguous span.
+      ((and (fx= den 0) (fx= xv cw)) (fill-span! buf (fxshl (fx* y cw) 2) (fxshl (fx* y1 cw) 2) s rep?))
+      (t (let ((iv (if (fx= den 0) xv (inv-row-iv v den y rx ry rw rh xv))) (ro (fx* y cw)))
+           (rect-rows! (fill-span! buf (fxshl (fx+ ro (iv-lo iv)) 2) (fxshl (fx+ ro (iv-hi iv)) 2) s rep?)
+             cw v den rx ry rw rh (fx+ y 1) y1 xv s rep?)))))
   ;; True when CTM `m` is pure integer translation (`a=1, b=0, c=0, d=1`, integer `tx, ty`).
   (def- ctm-int-trans? ((m fx/Mat2D)) -> bool
     (and (fx= (fx/mat2d-a m) 65536) (fx= (fx/mat2d-d m) 65536)
          (fx= (fxor (fxor (fx/mat2d-b m) (fx/mat2d-c m)) (fxand (fxor (fx/mat2d-tx m) (fx/mat2d-ty m)) 65535)) 0)))
   ;; Paints local rect `(rx, ry, rw, rh)` with word `s` inside its packed clipped box `bb`.
   (def- rect-paint! ((buf !u8-vec) (cw i64) (m fx/Mat2D) (bb i64) (rx i64) (ry i64) (rw i64) (rh i64) (s i64) (rep? bool)) -> !u8-vec
-    (rect-rows! buf cw (ctm-inv m 32768) (if (ctm-int-trans? m) 0 (_cu/iabs (ctm-det m))) rx ry rw rh
-      (iv-lo (bb-y bb)) (iv-hi (bb-y bb)) (bb-x bb) s rep?))
+    (let ((det (if (ctm-int-trans? m) 0 (ctm-det m))))
+      (rect-rows! buf cw (if (fx= det 0) m (ctm-inv m 32768 det)) (_cu/iabs det) rx ry rw rh
+        (iv-lo (bb-y bb)) (iv-hi (bb-y bb)) (bb-x bb) s rep?)))
   ;; Packed device interval on an axis of `n` pixels covering row `(a, b, k)` of a CTM applied to a local rect, padded by `p` px
   ;; below and `2p` above (`p = 0` is exact for integer translations).
   (def- axis-iv ((a i64) (b i64) (k i64) (rx i64) (ry i64) (rw i64) (rh i64) (p i64) (n i64)) -> i64
@@ -294,24 +300,27 @@
        (let ((seg (make-c2dseg (canvasstatev16-cx c) (canvasstatev16-cy c) x y (canvasstatev16-sx c) (canvasstatev16-sy c))))
          (res/Ok (with-path c (cons seg (canvasstatev16-path c)) (fx+ (canvasstatev16-segs c) 1)
                    x y (canvasstatev16-sx c) (canvasstatev16-sy c) t))))))
-  (def- quad-steps-go ((c CanvasStateV16) (x0 i64) (y0 i64) (qx i64) (qy i64) (x1 i64) (y1 i64)
-                      (k i64) (steps i64)) -> (res/Result CanvasStateV16 str)
-    (if (fx> k steps)
-      (res/Ok c)
-      (let* ((u (fx- steps k))
-             (den (fx* steps steps))
-             (px (fx/ (fx+ (fx+ (fx* (fx* u u) x0) (fx* (fx* (fx* 2 u) k) qx)) (fx* (fx* k k) x1)) den))
-             (py (fx/ (fx+ (fx+ (fx* (fx* u u) y0) (fx* (fx* (fx* 2 u) k) qy)) (fx* (fx* k k) y1)) den)))
-        (match (canvas2d-line-to c px py)
-          ((res/Err e) (res/Err e))
-          ((res/Ok c1) (quad-steps-go c1 x0 y0 qx qy x1 y1 (fx+ k 1) steps))))))
+  ;; Build the reversed segments directly. Keep lineTo's per-point bounds and count checks even
+  ;; for a forged initial point, and signed division for negative coordinates.
+  (def- quad-steps-go ((c CanvasStateV16) (qx i64) (qy i64) (x1 i64) (y1 i64) (k i64)
+                       (x i64) (y i64) (ns i64) (path (list C2dSeg))) -> (res/Result CanvasStateV16 str)
+    (let ((sx (canvasstatev16-sx c)) (sy (canvasstatev16-sy c)))
+      (if (fx> k 8) (res/Ok (with-path c path ns x y sx sy t))
+        (let* ((u (fx- 8 k)) (a (fx* u u)) (b (fx* (fx* 2 u) k)) (d (fx* k k))
+               (px (fx/ (fx+ (fx+ (fx* a (canvasstatev16-cx c)) (fx* b qx)) (fx* d x1)) 64))
+               (py (fx/ (fx+ (fx+ (fx* a (canvasstatev16-cy c)) (fx* b qy)) (fx* d y1)) 64)))
+          (cond
+            ((not (and (coord-ok? px) (coord-ok? py))) (quad-steps-go c qx qy x1 y1 (fx+ k 1) x y ns path))
+            ((fx>= ns 4096) (res/Err "ERR_LIMIT: canvas path segments > 4096"))
+            (t (quad-steps-go c qx qy x1 y1 (fx+ k 1) px py (fx+ ns 1) (cons (make-c2dseg x y px py sx sy) path))))))))
   ;; Flatten quadraticCurveTo into 8 line segments charged directly against path_segs <= 4096.
   ;; Per HTML Canvas 2D §4.12.5.1.8, ensures a subpath starts at (qx, qy) when no current point exists.
   (def canvas2d-quad-to ((c CanvasStateV16) (qx i64) (qy i64) (x1 i64) (y1 i64)) -> (res/Result CanvasStateV16 str)
     (if (or (not (coord-ok? qx)) (not (coord-ok? qy)) (not (coord-ok? x1)) (not (coord-ok? y1)))
       (res/Ok c)
       (let ((c0 (if (canvasstatev16-has-pt c) c (canvas2d-move-to c qx qy))))
-        (quad-steps-go c0 (canvasstatev16-cx c0) (canvasstatev16-cy c0) qx qy x1 y1 1 8))))
+        (quad-steps-go c0 qx qy x1 y1 1 (canvasstatev16-cx c0) (canvasstatev16-cy c0)
+          (canvasstatev16-segs c0) (canvasstatev16-path c0)))))
   ;; Sign-aware symmetric nearest rounding from Q16 fixed-point to integer pixels.
   (def- round-q16 ((v i64)) -> i64
     (if (fx>= v 0) (fxshr (fx+ v 32768) 16) (fx- 0 (fxshr (fx+ (fx- 0 v) 32768) 16))))
@@ -659,7 +668,7 @@
             (let* (((b0 !u8-vec) (clone-rgba (canvasstatev16-rgba c)))
                    (b1 (if (ctm-int-trans? m)
                          (grad-paint-go! b0 cw (fx+ rx (fxshr (fx/mat2d-tx m) 16)) rw y0 y1 (iv-lo xv) (iv-hi xv) c0 c1 ga)
-                         (grad-paint-xform! b0 cw (ctm-inv m 32768) (ctm-inv m 0) (_cu/iabs (ctm-det m)) rx ry rw rh y0 y1 xv
+                         (grad-paint-xform! b0 cw (ctm-inv m 32768 (ctm-det m)) (ctm-inv m 0 (ctm-det m)) (_cu/iabs (ctm-det m)) rx ry rw rh y0 y1 xv
                            (build-grad-lut! (i64-vec-make 256 0) 0 c0 c1 ga)))))
               (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost)))))))))
   ;; Paints rows [dy, 2] of the radius-2 glyph dot centered at `(cx, cy)` as clipped spans of half-width `2 - |dy|`.
@@ -709,7 +718,7 @@
                     (b1 (if fast
                           (text-draw-go! b0 cw (canvasstatev16-h c) txt 0 n
                             (fx+ x (fxshr (fx/mat2d-tx m) 16)) (fx+ y (fxshr (fx/mat2d-ty m) 16)) s)
-                          (text-draw-xform! b0 cw (ctm-inv m 32768) (_cu/iabs (ctm-det m)) txt n x y
+                          (text-draw-xform! b0 cw (ctm-inv m 32768 (ctm-det m)) (_cu/iabs (ctm-det m)) txt n x y
                             (iv-lo (bb-y bb)) (iv-hi (bb-y bb)) (bb-x bb) s))))
                (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost)))))))))
   ;; --- Coupled Immutable-Snapshot drawImage & Monotone Transitive Taint ---
@@ -786,7 +795,7 @@
                     (b1 (if (ctm-int-trans? m)
                           (draw-img-go! b0 cw px sw sh (fx+ dx (fxshr (fx/mat2d-tx m) 16)) (fx+ dy (fxshr (fx/mat2d-ty m) 16))
                             dw dh y0 y1 (iv-lo xv) (iv-hi xv) ga)
-                          (draw-img-xform! b0 cw (ctm-inv m 32768) (_cu/iabs (ctm-det m)) px sw sh dx dy dw dh y0 y1 xv ga))))
+                          (draw-img-xform! b0 cw (ctm-inv m 32768 (ctm-det m)) (_cu/iabs (ctm-det m)) px sw sh dx dy dw dh y0 y1 xv ga))))
                (res/Ok (commit-draw c turn-id b1 new-taint cost)))))))))
   ;; --- Checked Readback (getImageData & uncompressed 32-bit BMP data:image/bmp;base64 toDataURL) ---
   ;; Per-row bulk memcpy of the clipped [x0..x1) horizontal intersection for getImageData (replaces 4x byte loop).

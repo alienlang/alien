@@ -209,8 +209,13 @@
            (_cu/starts-with-p err "ERR_MIXED")) "ERR_RIGHTS") (t "ERR_NET_PROTO")))
   ;; 6. Universal Restricted-Header Scrub, Wire Synthesis & CORS Header Filter
   ;; True when header name is caller-restricted across EVERY resource kind (Origin/Cookie/Authorization/Proxy-*).
-  (def tab-header-restricted-p ((name str)) -> bool (let ((lc (bytes-ascii-downcase name))) (or (equal lc "origin")
-          (equal lc "cookie") (equal lc "authorization") (_cu/starts-with-p lc "proxy-"))))
+  (def tab-header-restricted-p ((name str)) -> bool
+    (let ((n (len name)))
+      (and (or (fx= n 6) (fx= n 13) (and (fx> n 6) (fx= (fxor (byte name 0) 32) 112)))
+           (restricted-lower? (bytes-ascii-downcase name)))))
+  ;; Wire filtering has already folded the name for the broker-owned and allowlist checks.
+  (def- restricted-lower? ((lc str)) -> bool
+    (or (equal lc "origin") (equal lc "cookie") (equal lc "authorization") (string-eq-at lc 0 "proxy-")))
   ;; True when header name is broker-owned / hop-by-hop and must not be forwarded by the adapter.
   (def- broker-owned-hdr-p ((lc str)) -> bool (or (equal lc "accept-encoding") (equal lc "host") (equal lc "content-length")
         (equal lc "transfer-encoding") (equal lc "connection") (equal lc "keep-alive")
@@ -227,7 +232,7 @@
   ;; Filter caller headers for wire transmission (applying broker-owned scrub and sticky cross-origin strip).
   (def- filter-wire-hdrs-loop ((hs (list (pair str str))) (stripped bool)
                                (acc (list (pair str str)))) -> (list (pair str str)) (if (null hs) (reverse acc)
-      (let* ((p (car hs)) (lc (bytes-ascii-downcase (car p))) (drop (or (tab-header-restricted-p (car p))
+      (let* ((p (car hs)) (lc (bytes-ascii-downcase (car p))) (drop (or (restricted-lower? lc)
                        (broker-owned-hdr-p lc) (and stripped (not (safe-strip-allow-hdr-p lc))))))
         (filter-wire-hdrs-loop (cdr hs) stripped (if drop acc (cons p acc))))))
   ;; Build sanitized wire headers for host/mock dispatch, synthesizing Origin strictly from effective-cors-origin.
@@ -331,21 +336,11 @@
            (eff-same (and same-origin (not (tabfetchticket-tainted-null tkt)))))
       (filter-resp-loop resp-hdrs eff-same is-redirect-hop cred-incl exposed has-star nil)))
   ;; 7. 24+4072 B IPC Record Framing with u64_le(ticket_id) (Section 6.2)
-  ;; Append unsigned 16-bit little-endian integer into strbuf.
-  (def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
-      (fxand (fxshr v 8) 255)))
-  ;; Append unsigned 32-bit little-endian integer into strbuf.
-  (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf (push-u16-le (push-u16-le sb (fxand v 65535))
-      (fxand (fxshr v 16) 65535)))
-  ;; Append unsigned 64-bit little-endian integer into strbuf (preserves full 52+ bit ticket_id).
-  (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf (push-u32-le (push-u32-le sb (fxand v 4294967295))
-      (fxand (fxshr v 32) 4294967295)))
-  ;; Read unsigned 16-bit little-endian integer from s at offset off.
-  (def- read-u16-le ((s str) (off i64)) -> i64 (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
-  ;; Read unsigned 32-bit little-endian integer from s at offset off.
-  (def- read-u32-le ((s str) (off i64)) -> i64 (fx+ (read-u16-le s off) (fxshl (read-u16-le s (fx+ off 2)) 16)))
+  ;; Preserve all ticket and generation bits using two little-endian words.
+  (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-u32! sb (fxand v 4294967295)) (fxshr v 32)))
   ;; Read unsigned 64-bit little-endian integer from s at offset off.
-  (def- read-u64-le ((s str) (off i64)) -> i64 (fx+ (read-u32-le s off) (fxshl (read-u32-le s (fx+ off 4)) 32)))
+  (def- read-u64-le ((s str) (off i64)) -> i64 (fx+ (bytes-u32-at s off) (fxshl (bytes-u32-at s (fx+ off 4)) 32)))
   ;; Encode one bounded <= 4096 B IPC record:
   ;; u64_le(ticket_id) || u32_le(seq) || u8(kind) || u8(flags) || u16_le(payload_len) || u64_le(tab_gen) || payload.
   (def tab-encode-ipc-frame ((ticket-id i64) (seq i64) (kind i64) (flags i64)
@@ -355,15 +350,15 @@
         ((or (fx< kind (REC-KIND-HEAD-PART)) (fx> kind (REC-KIND-ERR))) (res/Err "ERR_ARG"))
         ((or (fx< flags 0) (fx> flags 1)) (res/Err "ERR_ARG")) ((fx< tab-gen 0) (res/Err "ERR_ARG"))
         ((fx> plen (IPC-RECORD-MAX-PAYLOAD)) (res/Err "ERR_SIZE")) (t (res/Ok (strbuf-to-str (strbuf-push-str! (push-u64-le
-                 (push-u16-le (strbuf-push-byte! (strbuf-push-byte! (push-u32-le
+                 (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32!
                          (push-u64-le (strbuf-new (fx+ (IPC-RECORD-HDR-BYTES) plen)) ticket-id) seq) kind) flags) plen)
                  tab-gen) payload)))))))
   ;; Decode and validate a 24+4072 B IPC record frame (rejects negative/overflow tid and tab_gen).
   (def tab-decode-ipc-frame ((raw str)) -> (res/Result TabIpcFrame str) (let ((n (len raw)))
       (if (or (fx< n (IPC-RECORD-HDR-BYTES)) (fx> n (IPC-RECORD-MAX-BYTES))) (res/Err "ERR_SIZE")
         (let* ((tid-hi-ovf (or (not (fx= (byte raw 7) 0)) (fx>= (byte raw 6) 16))) (tgen-hi-ovf (fx>= (byte raw 23) 16))
-               (tid (read-u64-le raw 0)) (seq (read-u32-le raw 8)) (kind (byte raw 12)) (flags (byte raw 13))
-               (plen (read-u16-le raw 14)) (tgen (read-u64-le raw 16))) (cond
+               (tid (read-u64-le raw 0)) (seq (bytes-u32-at raw 8)) (kind (byte raw 12)) (flags (byte raw 13))
+               (plen (bytes-u16-at raw 14)) (tgen (read-u64-le raw 16))) (cond
             ((or tid-hi-ovf (fx< tid 1) (fx> tid (ACC-MAX-ID))) (res/Err "ERR_ARG"))
             ((or tgen-hi-ovf (fx< tgen 0)) (res/Err "ERR_ARG"))
             ((or (fx< kind (REC-KIND-HEAD-PART)) (fx> kind (REC-KIND-ERR))) (res/Err "ERR_ARG"))
