@@ -2,7 +2,7 @@
 ;;; DOCTYPE, CDATA, RCDATA/RAWTEXT and script-data end detection. Every scanner is pure, allocation-free unless it
 ;;; returns a string, and linear: no position is rescanned, so unclosed tags, comments and scripts cost O(N).
 (module html5_tok
-  (export tk DocTok doctok-name doctok-public doctok-system doctok-force-quirks doctok-next tok-normalize tok-lt tok-attr-fast tok-data-end tok-lt-or-nul-end tok-raw-end tok-raw-end-pos-w tok-script-end tok-script-end-pos tok-doctype tok-doctype-quirks tok-fix-nul tok-name-string tok-ws? tok-ci-at? tok-arena-estimate tok-ws-only? tok-table-flush-at?)
+  (export tk DocTok doctok-name doctok-public doctok-system doctok-force-quirks doctok-next tok-normalize tok-normalize-noc2 tok-lt tok-attr-fast tok-data-end tok-lt-or-nul-end tok-raw-end tok-raw-end-pos-w tok-script-end tok-script-end-pos tok-doctype tok-doctype-quirks tok-fix-nul tok-name-string tok-ws? tok-ci-at? tok-arena-estimate tok-ws-only? tok-table-flush-at?)
   (import html5_ent :as ent)
 
   ;; Expands to the literal code of a token or attribute-scan kind.
@@ -611,4 +611,61 @@
              (let ((c (byte s (fx+ lt 1))))
                (or (and (fx>= c 97) (fx<= c 122)) (fx= c 33)
                    (and (fx= c 47) (fx< (fx+ lt 2) n)
-                        (let ((c2 (byte s (fx+ lt 2)))) (and (fx>= c2 97) (fx<= c2 122))))))))))
+                        (let ((c2 (byte s (fx+ lt 2)))) (and (fx>= c2 97) (fx<= c2 122)))))))))
+
+  ;; Single-pass UTF-8 validator rejecting 0xC2 bytes (used by stream-sanitize to avoid a second full-document 0xC2 scan).
+  (def- utf8-valid-noc2-at ((s str) (i i64) (n i64)) -> bool
+    (if (fx> (fx+ i 8) n)
+      (and (utf8-valid-tail s i n) (fx< (bytes-find-byte-in s i n 194) 0))
+      (let* ((w (bytes-u64-at s i))
+             (b (u64-b8 w))
+             (d (cond
+                  ((and (fx>= b 195) (fx<= b 223))
+                   (if (u64= (u64-and w 49152) 32768)
+                     (let ((hi2 (u64-and (u64-shr w 16) 141289400074368)))
+                       (if (u64= hi2 0) 8 (fx+ 2 (fxshr (i64-ctz hi2) 3))))
+                     0))
+                  ((and (fx>= b 224) (fx<= b 239))
+                   (let ((b1 (u64-b8 (u64-shr w 8))))
+                     (if (and (fx>= b1 (if (fx= b 224) 160 128))
+                              (fx<= b1 (if (fx= b 237) 159 191))
+                              (u64= (u64-and w 12582912) 8388608))
+                       (let ((hi3 (u64-and (u64-shr w 24) 551911719040)))
+                         (if (u64= hi3 0) 8 (fx+ 3 (fxshr (i64-ctz hi3) 3))))
+                       0)))
+                  ((and (fx>= b 240) (fx<= b 244))
+                   (let ((b1 (u64-b8 (u64-shr w 8))))
+                     (if (and (fx>= b1 (if (fx= b 240) 144 128))
+                              (fx<= b1 (if (fx= b 244) 143 191))
+                              (u64= (u64-and w 3233808384) 2155872256))
+                       (let ((hi4 (u64-and (u64-shr w 32) 2155905152)))
+                         (if (u64= hi4 0) 8 (fx+ 4 (fxshr (i64-ctz hi4) 3))))
+                       0)))
+                  (t 0))))
+        (cond
+          ((fx= d 0) nil)
+          ((fx= d 8)
+           (let ((j (fx+ i 8))
+                 (m8 (u64-or (u64-shl 2155905152 32) 2155905152)))
+             (if (fx<= (fx+ j 16) n)
+               (let ((w1 (bytes-u64-at s (fx+ j 8)))
+                     (w0 (bytes-u64-at s j)))
+                 (let ((h0 (u64-and w0 m8)))
+                   (if (not (u64= h0 0))
+                     (utf8-valid-noc2-at s (fx+ j (fxshr (i64-ctz h0) 3)) n)
+                     (let ((h1 (u64-and w1 m8)))
+                       (if (not (u64= h1 0))
+                         (utf8-valid-noc2-at s (fx+ (fx+ j 8) (fxshr (i64-ctz h1) 3)) n)
+                         (utf8-valid-noc2-at s (bytes-find-non-ascii s (fx+ j 16)) n))))))
+               (utf8-valid-noc2-at s (bytes-find-non-ascii s j) n))))
+          (t (utf8-valid-noc2-at s (fx+ i d) n))))))
+
+  ;; Normalizes src like tok-normalize, returning nil if normalized output contains any 0xC2 byte (zero second scan on clean UTF-8!).
+  (def tok-normalize-noc2 ((src str)) -> (? str)
+    (let* ((n (len src))
+           (start (if (and (fx>= n 3) (fx= (b-at src 0) 239) (fx= (b-at src 1) 187) (fx= (b-at src 2) 191)) 3 0))
+           (cr (bytes-find-byte src start 13)))
+      (if (and (fx< cr 0) (utf8-valid-noc2-at src (bytes-find-non-ascii src start) n))
+        (if (fx= start 0) src (sub src 3 n))
+        (let ((out (tok-normalize src)))
+          (if (fx>= (bytes-find-byte out 0 194) 0) nil out))))))

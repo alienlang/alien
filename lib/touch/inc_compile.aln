@@ -161,8 +161,8 @@
   (struct CachedMod (name str) (sha str) (first i64) (count i64))
 
   ;; Snapshot of the cold declarations, immutable pool prefixes and flat compiled function cache.
-  ;; `forms` and `fns` are flat vectors for O(1) indexed scan/assembly; `chunks` holds exact 4-form source spans
-  ;; (empty string = invalidated) so `stage-edits` skips 4 unchanged forms per single AVX2 `string-eq-at` call.
+  ;; `forms` and `fns` are flat vectors for O(1) indexed scan/assembly; `chunks` holds exact 8-form source spans
+  ;; (empty string = invalidated) so `stage-edits` skips 8 unchanged forms per single AVX2 `string-eq-at` call.
   (struct IncSession (env fe/FeEnv) (meta fe/MirMod) (forms (vec CachedForm)) (fns (vec bc/CompiledFn))
     (pools bc/BcPools) (pool-bytes bc/BcPoolBytes) (ambc str) (ambc-sha256 str)
     (base-const-count i64) (base-str-count i64) (mods (pvec CachedMod)) (chunks (vec str)))
@@ -231,18 +231,18 @@
   (def- digest ((ambc str)) -> str
     (sub ambc (fx- (len ambc) 32) (len ambc)))
 
-  ;; Build coarse 4-form verbatim source chunks for single-source sessions (halves miss blast radius per edit!).
+  ;; Build coarse 8-form verbatim source chunks for single-source sessions (halves unchanged-prefix compares & skip-trivia calls!).
   (def- build-chunks-loop ((src str) (forms (vec CachedForm)) (ci i64) (nc i64) (out (!vec str))) -> (vec str)
     (if (fx>= ci nc)
       out
-      (let* ((f0 (fxshl ci 2))
+      (let* ((f0 (fxshl ci 3))
              (s0 (topform-start (cachedform-form (vec-ref forms f0))))
-             (e0 (topform-end (cachedform-form (vec-ref forms (fx+ f0 3))))))
+             (e0 (topform-end (cachedform-form (vec-ref forms (fx+ f0 7))))))
         (build-chunks-loop src forms (fx+ ci 1) nc (put out ci (sub src s0 e0))))))
 
-  ;; Build coarse 4-form chunks vector (empty for multi-file sessions or < 4 forms).
+  ;; Build coarse 8-form chunks vector (empty for multi-file sessions or < 8 forms).
   (def- build-chunks ((src str) (forms (vec CachedForm)) (is-single bool)) -> (vec str)
-    (let ((nc (if is-single (fxshr (vec-len forms) 2) 0)))
+    (let ((nc (if is-single (fxshr (vec-len forms) 3) 0)))
       (if (fx<= nc 0) (vec-make 0 "") (build-chunks-loop src forms 0 nc (vec-make nc "")))))
 
   ;; Compile from scratch for initialization, schema changes and incompatible edits.
@@ -387,16 +387,16 @@
         ((or (null (cdr ps)) (null (cdr (cdr ps)))) (vec-set-patches src ps))
         (t (vec-patch-loop (vec-clone-loop (vec-make n (vec-ref src 0)) src 0 n) ps)))))
 
-  ;; Invalidate any 4-form chunk containing a patched form position (dst FIRST -> PWF!).
+  ;; Invalidate any 8-form chunk containing a patched form position (dst FIRST -> PWF!).
   (def- invalidate-chunks ((dst (!vec str)) (ps (list (pair i64 CachedForm))) (nc i64)) -> (vec str)
     (if (null ps) dst
-      (let ((ci (fxshr (car (car ps)) 2)))
+      (let ((ci (fxshr (car (car ps)) 3)))
         (invalidate-chunks (if (fx< ci nc) (put dst ci "") dst) (cdr ps) nc))))
 
   ;; Apply 1-2 chunk invalidations via runtime SIMD vec-set (zero vec-clone-loop!).
   (def- inv-chunks-set ((src (vec str)) (ps (list (pair i64 CachedForm))) (nc i64)) -> (vec str)
     (if (null ps) src
-      (let ((ci (fxshr (car (car ps)) 2)))
+      (let ((ci (fxshr (car (car ps)) 3)))
         (inv-chunks-set (if (and (fx< ci nc) (fx> (len (vec-ref src ci)) 0)) (vec-set src ci "") src) (cdr ps) nc))))
 
   ;; Return updated chunks vector with touched chunks cleared (fast SIMD vec-set for 1-2 patches -> zero loop!).
@@ -435,7 +435,7 @@
                              (cons (cons idx (car fp)) (stagededit-fn-patches edit)) (cdr fp)
                              (cons idx (stagededit-changed edit))))))))))))
 
-  ;; Recognize unchanged forms by coarse 4-form AVX2 chunk compare, falling back to per-form string-eq-at.
+  ;; Recognize unchanged forms by coarse 8-form AVX2 chunk compare, falling back to per-form string-eq-at.
   ;; Byte equality proves both hash and closing offset of all skipped forms without scanning trivia or parens.
   (def- stage-edits ((sess IncSession) (forms (vec CachedForm)) (chunks (vec str)) (nc i64)
                      (src str) (pos i64) (n i64) (i i64) (nf i64)
@@ -445,12 +445,12 @@
         ((fx= start n) (if (fx= i nf) (res/Some edit) (res/None)))
         ((fx= i nf) (res/None))
         (t
-         (let ((hit-len (if (and (fx= (fxand i 3) 0) (fx< (fxshr i 2) nc))
-                          (let ((cstr (vec-ref chunks (fxshr i 2))))
+         (let ((hit-len (if (and (fx= (fxand i 7) 0) (fx< (fxshr i 3) nc))
+                          (let ((cstr (vec-ref chunks (fxshr i 3))))
                             (if (and (fx> (len cstr) 0) (string-eq-at src start cstr)) (len cstr) 0))
                           0)))
            (if (fx> hit-len 0)
-             (stage-edits sess forms chunks nc src (fx+ start hit-len) n (fx+ i 4) nf edit)
+             (stage-edits sess forms chunks nc src (fx+ start hit-len) n (fx+ i 8) nf edit)
              (let* ((old (vec-ref forms i)) (raw (topform-raw (cachedform-form old))))
                (cond
                  ((string-eq-at src start raw)

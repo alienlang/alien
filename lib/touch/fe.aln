@@ -61,41 +61,22 @@
     (MTAny))
 
   ;; Named field belonging to a user struct or ADT constructor.
-  (struct MirField
-    (name str)
-    (ty MirType))
+  (struct MirField (name str) (ty MirType))
 
   ;; Constructor variant of a user ADT (data) declaration.
-  (struct MirCtor
-    (name str)
-    (ctor-id i64)
-    (fields (list MirField)))
+  (struct MirCtor (name str) (ctor-id i64) (fields (list MirField)))
 
   ;; User-defined struct or ADT registered in the canonical AMSD schema table.
-  (struct MirTypeDef
-    (name str)
-    (type-idx i64)
-    (is-adt bool)
-    (fields (list MirField))
-    (ctors (list MirCtor)))
+  (struct MirTypeDef (name str) (type-idx i64) (is-adt bool) (fields (list MirField)) (ctors (list MirCtor)))
 
   ;; Sequential local binding inside a MirExpr MELet form.
-  (struct MirBind
-    (name str)
-    (val MirExpr))
+  (struct MirBind (name str) (val MirExpr))
 
   ;; Integer-keyed branch inside a MirExpr MECase form.
-  (struct MirCaseArm
-    (keys (list i64))
-    (body MirExpr))
+  (struct MirCaseArm (keys (list i64)) (body MirExpr))
 
   ;; Constructor pattern branch inside a MirExpr MEMatch form.
-  (struct MirMatchArm
-    (ctor-name str)
-    (type-idx i64)
-    (ctor-id i64)
-    (bind-vars (list str))
-    (body MirExpr))
+  (struct MirMatchArm (ctor-name str) (type-idx i64) (ctor-id i64) (bind-vars (list str)) (body MirExpr))
 
   ;; Typed expression AST for the Touch Pure Profile IR (MIR-Mob).
   (data MirExpr
@@ -1085,7 +1066,11 @@
   (def- step-let-star ((bs (list sx/SExpr)) (body (list sx/SExpr)) (locals (list str)) (in-tail bool)
                        (acc (list MirBind)) (stk (list LowFrame)) (env FeEnv)) -> LowStep
     (if (null bs)
-      (step-body body locals in-tail (cons (LfWrapLet (reverse acc)) stk))
+      (let ((rbs (reverse acc)))
+        (if (and (pairp body) (null (cdr body)))
+          (let ((bm (try-lower-expr-fast (car body) locals env)))
+            (if (not (null bm)) (LsRet (MELet rbs bm) stk) (LsEval (car body) locals in-tail (cons (LfWrapLet rbs) stk))))
+          (step-body body locals in-tail (cons (LfWrapLet rbs) stk))))
       (match (car bs)
         ((sx/SList pair)
          (if (not (and (pairp pair) (pairp (cdr pair)) (null (cdr (cdr pair)))))
@@ -1552,7 +1537,20 @@
                     (if (or (null r1) (null (cdr r1))) (LsErr (p/AM-ERR-INVALID) "let requires bindings and body")
                       (match (car r1)
                         ((sx/SNil) (step-body (cdr r1) locals in-tail stk))
-                        ((sx/SList bs) (step-let-par bs (cdr r1) locals locals in-tail 0 nil nil stk))
+                        ((sx/SList bs)
+                         (if (and (pairp bs) (null (cdr bs)))
+                           (match (car bs)
+                             ((sx/SList pr)
+                              (if (and (pairp pr) (pairp (cdr pr)) (null (cdr (cdr pr))))
+                                (match (car pr)
+                                  ((sx/SSym vnm)
+                                   (match (sx/check-user-ident "let binding" vnm)
+                                     ((res/Some msg) (LsErr (p/AM-ERR-INVALID) msg))
+                                     ((res/None) (step-let-star bs (cdr r1) locals in-tail nil stk env))))
+                                  (_ (step-let-par bs (cdr r1) locals locals in-tail 0 nil nil stk)))
+                                (step-let-par bs (cdr r1) locals locals in-tail 0 nil nil stk)))
+                             (_ (step-let-par bs (cdr r1) locals locals in-tail 0 nil nil stk)))
+                           (step-let-par bs (cdr r1) locals locals in-tail 0 nil nil stk)))
                         (_ (LsErr (p/AM-ERR-INVALID) "let bindings must be a list"))))))
                  ((equal hd "lambda") (LsErr (p/AM-ERR-INVALID) "closures/lambdas are forbidden in Touch Pure Profile"))
                  (t (start-list 3 hd (cdr items) env locals in-tail stk))))
@@ -1645,64 +1643,70 @@
       (_ (LsErr (p/AM-ERR-INVALID) "internal: unexpected LowFrame in lower-apply"))))
 
   ;; Lower a simple leaf SExpr (SSym, SInt, SStr) without stack traffic; returns nil if non-leaf or invalid.
+  ;; Valid locals never start with '!' (enforced by check-user-ident), so str-in-list? suffices without byte-0 check.
   (def- try-lower-leaf ((e sx/SExpr) (locals (list str))) -> (? MirExpr)
     (match e
-      ((sx/SSym nm) (if (and (or (fx= (len nm) 0) (not (fx= (byte nm 0) 33))) (sx/str-in-list? nm locals)) (MEVar nm) nil))
+      ((sx/SSym nm) (if (sx/str-in-list? nm locals) (MEVar nm) nil))
       ((sx/SInt v) (if (p/am-i-mob-in-range v) (MEInt v) nil))
       ((sx/SStr s) (if (c/utf8-valid? s) (MEStr s) nil))
       (_ nil)))
 
-  ;; Bounded O(1)-stack (depth <= 2, at most 6 physical frames without tail calls) fast-path lowerer
-  ;; for 1-char/2-char binops, default-style, int->str, struct accessors, and 3-arg `if` expressions.
-  (def- try-lower-fast-sub ((e sx/SExpr) (locals (list str)) (env FeEnv) (depth i64)) -> (? MirExpr)
+  ;; Lower a list of leaf SExprs (e.g. 17/18-arg make-style) directly into (values source-order-mir count), or (values nil -1) on non-leaf.
+  (def- lower-leaf-args ((xs (list sx/SExpr)) (locals (list str)) (n i64) (acc (list MirExpr))) -> (values (list MirExpr) i64)
+    (if (null xs) (values (reverse acc) n)
+      (let ((m (try-lower-leaf (car xs) locals)))
+        (if (null m) (values nil -1) (lower-leaf-args (cdr xs) locals (fx+ n 1) (cons m acc))))))
+
+  ;; Single self-recursive O(1)-stack (depth <= 6) fast-path lowerer (zero mutual-recursion inlining bloat!):
+  ;; handles leaves, 1/2-char binops, default-style, int->str, struct accessors, if, vec(2), v-text, v-vstack, str-cat(3), make-style.
+  (def- try-lower-fast-d ((e sx/SExpr) (locals (list str)) (env FeEnv) (depth i64)) -> (? MirExpr)
     (match e
-      ((sx/SList items) (if (fx> depth 0) (try-lower-fast-list-d items locals env (fx- depth 1)) nil))
+      ((sx/SList items)
+       (if (or (fx<= depth 0) (null items)) nil
+         (match (car items)
+           ((sx/SSym hd)
+            (let ((t1 (cdr items)) (nh (len hd)) (d1 (fx- depth 1)))
+              (cond
+                ((fx= nh 0) nil)
+                ((fx= nh 1)
+                 (if (and (pairp t1) (pairp (cdr t1)) (null (cdr (cdr t1))) (case (byte hd 0) ((43 45 42 62 60 61) t) (else nil)))
+                   (let ((m1 (try-lower-leaf (car t1) locals)))
+                     (if (null m1) nil (let ((m2 (try-lower-fast-d (car (cdr t1)) locals env d1))) (if (null m2) nil (MEBinOp hd m1 m2)))))
+                   nil))
+                ((null t1) (if (and (fx= nh 13) (equal hd "default-style")) (MENil) nil))
+                ((null (cdr t1))
+                 (if (and (fx= nh 8) (equal hd "int->str"))
+                   (let ((m1 (try-lower-fast-d (car t1) locals env d1))) (if (null m1) nil (MEStrOp "from-int" (list m1))))
+                   (let ((ai (get-or (feenv-accessors env) hd nil)))
+                     (if (null ai) nil (let ((m1 (try-lower-leaf (car t1) locals))) (if (null m1) nil (MEStructGet m1 (bi/accessorinfo-field-idx ai) (bi/accessorinfo-type-idx ai))))))))
+                ((null (cdr (cdr t1)))
+                 (cond
+                   ((and (fx= nh 2) (fx= (byte hd 1) 61) (let ((b0 (byte hd 0))) (or (fx= b0 62) (fx= b0 60))))
+                    (let ((m1 (try-lower-leaf (car t1) locals))) (if (null m1) nil (let ((m2 (try-lower-leaf (car (cdr t1)) locals))) (if (null m2) nil (MEBinOp hd m1 m2))))))
+                   ((and (fx= nh 3) (equal hd "vec"))
+                    (let ((m1 (try-lower-fast-d (car t1) locals env d1))) (if (null m1) nil (let ((m2 (try-lower-fast-d (car (cdr t1)) locals env d1))) (if (null m2) nil (MEPrim "vec" (list m1 m2)))))))
+                   (t nil)))
+                ((null (cdr (cdr (cdr t1))))
+                 (let ((b0 (byte hd 0)) (r2 (cdr t1)))
+                   (cond
+                     ((and (fx= nh 2) (fx= b0 105) (fx= (byte hd 1) 102))
+                      (let ((mc (try-lower-fast-d (car t1) locals env d1))) (if (null mc) nil (let ((mt (try-lower-fast-d (car r2) locals env d1))) (if (null mt) nil (let ((me (try-lower-fast-d (car (cdr r2)) locals env d1))) (if (null me) nil (MEIf mc mt me))))))))
+                     ((and (fx= nh 6) (fx= b0 118) (equal hd "v-text"))
+                      (let ((m0 (try-lower-leaf (car t1) locals))) (if (null m0) nil (let ((m1 (try-lower-fast-d (car r2) locals env d1))) (if (null m1) nil (let ((m2 (try-lower-fast-d (car (cdr r2)) locals env d1))) (if (null m2) nil (MEMkVNode (p/AM-VIEW-TEXT) m0 (mk-kv-vec1 (p/AM-PROP-TEXT) m2) (MENil) (MENil) m1 (MENil)))))))))
+                     ((and (fx= nh 8) (fx= b0 118) (equal hd "v-vstack"))
+                      (let ((m0 (try-lower-leaf (car t1) locals))) (if (null m0) nil (let ((m1 (try-lower-fast-d (car r2) locals env d1))) (if (null m1) nil (let ((m2 (try-lower-fast-d (car (cdr r2)) locals env d1))) (if (null m2) nil (MEMkVNode (p/AM-VIEW-VSTACK) m0 (MENil) (MENil) m2 m1 (MENil)))))))))
+                     ((and (fx= nh 7) (fx= b0 115) (equal hd "str-cat"))
+                      (let ((m0 (try-lower-fast-d (car t1) locals env d1))) (if (null m0) nil (let ((m1 (try-lower-fast-d (car r2) locals env d1))) (if (null m1) nil (let ((m2 (try-lower-fast-d (car (cdr r2)) locals env d1))) (if (null m2) nil (MEStrOp "cat" (list (MEStrOp "cat" (list m0 m1)) m2)))))))))
+                     (t nil))))
+                ((and (fx= nh 10) (fx= (byte hd 0) 109) (equal hd "make-style"))
+                 (bind ((es (list MirExpr)) (na i64)) (lower-leaf-args t1 locals 0 nil) (if (or (fx= na 17) (fx= na 18)) (MEPrim "vec" es) nil)))
+                (t nil))))
+           (_ nil))))
       (_ (try-lower-leaf e locals))))
 
-  ;; Fast-path SList lowerer with strict integer depth bound (depth=2 at top -> O(1) stack on any input).
-  (def- try-lower-fast-list-d ((items (list sx/SExpr)) (locals (list str)) (env FeEnv) (depth i64)) -> (? MirExpr)
-    (if (null items) nil
-      (match (car items)
-        ((sx/SSym hd)
-         (let ((t1 (cdr items)) (nh (len hd)))
-           (cond
-             ((fx= nh 1)
-              (if (and (pairp t1) (pairp (cdr t1)) (null (cdr (cdr t1)))
-                       (case (byte hd 0) ((43 45 42 62 60 61) t) (else nil)))
-                (let ((m1 (try-lower-leaf (car t1) locals)))
-                  (if (null m1) nil
-                    (let ((m2 (try-lower-fast-sub (car (cdr t1)) locals env depth)))
-                      (if (null m2) nil (MEBinOp hd m1 m2)))))
-                nil))
-             ((null t1) (if (and (fx= nh 13) (equal hd "default-style")) (MENil) nil))
-             ((null (cdr t1))
-              (if (and (fx= nh 8) (equal hd "int->str"))
-                (let ((m1 (try-lower-fast-sub (car t1) locals env depth))) (if (null m1) nil (MEStrOp "from-int" (list m1))))
-                (let ((ai (get-or (feenv-accessors env) hd nil)))
-                  (if (null ai) nil
-                    (let ((m1 (try-lower-leaf (car t1) locals)))
-                      (if (null m1) nil (MEStructGet m1 (bi/accessorinfo-field-idx ai) (bi/accessorinfo-type-idx ai))))))))
-             ((null (cdr (cdr t1)))
-              (if (and (fx= nh 2) (fx= (byte hd 1) 61) (let ((b0 (byte hd 0))) (or (fx= b0 62) (fx= b0 60))))
-                (let ((m1 (try-lower-leaf (car t1) locals)))
-                  (if (null m1) nil
-                    (let ((m2 (try-lower-leaf (car (cdr t1)) locals))) (if (null m2) nil (MEBinOp hd m1 m2)))))
-                nil))
-             ((and (fx= nh 2) (fx= (byte hd 0) 105) (fx= (byte hd 1) 102) (null (cdr (cdr (cdr t1)))))
-              (let ((mc (try-lower-fast-sub (car t1) locals env depth)))
-                (if (null mc) nil
-                  (let* ((r2 (cdr t1)) (mt (try-lower-fast-sub (car r2) locals env depth)))
-                    (if (null mt) nil
-                      (let ((me (try-lower-fast-sub (car (cdr r2)) locals env depth)))
-                        (if (null me) nil (MEIf mc mt me))))))))
-             (t nil))))
-        (_ nil))))
-
-  ;; Fast inline lowering of SSym, SInt, SStr, or bounded-depth fast SList without allocating LowStep.
+  ;; Fast inline lowering of SSym, SInt, SStr, or bounded-depth fast SList (depth <= 6 -> O(1) stack) without allocating LowStep.
   (def- try-lower-expr-fast ((e sx/SExpr) (locals (list str)) (env FeEnv)) -> (? MirExpr)
-    (match e
-      ((sx/SList items) (try-lower-fast-list-d items locals env 2))
-      (_ (try-lower-leaf e locals))))
+    (try-lower-fast-d e locals env 6))
 
   ;; Drain consecutive fast-lowerable arguments in a list/call without allocating LfList frames or cons pair.
   (def- drain-fast-args ((rem (list sx/SExpr)) (acc (list MirExpr)) (locals (list str)) (env FeEnv))

@@ -454,6 +454,11 @@
                (t (BsNext (push-word-reg st dst (enc-abc (p/AM-OP-MOV) dst r 0)) rest)))))
       ((fe/MENil) (BsNext (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0)) rest))
       ((fe/MEBool v) (BsNext (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-BOOL) dst (if v 1 0) 0)) rest))
+      ((fe/MEMkStruct tidx cid args)
+       (if (fx= tidx 32000) (BsErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
+         (let ((cnt (len args)))
+           (BsNext st (cons (BtExpr (fe/MEInt (runtime-struct-tag tidx cid)) env top (fx+ top 1) nil)
+                            (cons (BtArgs args env (fx+ top 1) (enc-abc (p/AM-OP-MAKE-STRUCT) dst top cnt) dst (fx+ top cnt)) rest))))))
       ((fe/MECase sc arms def-e)
        (BsNext st (cons (BtExpr sc env top (fx+ top 1) nil)
                         (cons (BtTouch top) (cons (BtCaseArms arms def-e top env dst (fx+ top 1) in-tail nil) rest)))))
@@ -472,6 +477,7 @@
   ;; Execute cold BcTask variants not handled inline by bc-run-buf (non-recursive).
   (def- step-ctrl ((task BcTask) (st FnEmit) (rest (list BcTask))) -> BcStep
     (match task
+      ((BtTouch reg) (BsNext (touch-reg st reg) rest))
       ((BtPatchAll jpcs op reg)
        (match (patch-all-jmps st jpcs op reg (fnemit-pc st)) ((EmErr c m) (BsErr c m)) ((EmOk s1) (BsNext s1 rest))))
       ((BtProgn es env dst top in-tail)
@@ -663,6 +669,17 @@
              (values p2 (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx))))))
       (_ (values pools -2))))
 
+  ;; Emit a complete leaf-condition + leaf-then + leaf-else `if` (2..4 words after ce) in one capacity check (zero BtIfEnd/BtPatch!).
+  (def- w-push-leaf-if! ((words !i64-vec) (pc i64) (top i64) (tw i64) (ew i64)) -> !i64-vec
+    (if (fx< pc -1) (w-push-leaf-if! words 0 top tw ew)
+      (let* ((nt (if (fx>= tw 0) 1 0)) (ne (if (fx>= ew 0) 1 0))
+             ((w0 !i64-vec) (if (fx<= (fx+ pc 4) (i64-vec-len words)) words (ensure-words! words pc (fx+ pc 4))))
+             ((w1 !i64-vec) (i64-vec-set w0 pc (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top (fx+ nt 1))))
+             ((w2 !i64-vec) (if (fx>= tw 0) (i64-vec-set w1 (fx+ pc 1) tw) w1))
+             (p2 (fx+ (fx+ pc 1) nt))
+             ((w3 !i64-vec) (i64-vec-set w2 p2 (enc-ad-s16 (p/AM-OP-JMP) 0 ne))))
+        (if (fx>= ew 0) (i64-vec-set w3 (fx+ p2 1) ew) w3))))
+
   ;; Outcome of direct affine-buffer function bytecode emission (zero intermediate FnEmit/cons/fixups).
   (data BufEmitRes
     (BeOk (pools BcPools) (words i64-vec) (pc i64) (max-reg i64))
@@ -717,7 +734,6 @@
                                  (cons (BtExpr a0 env reg r1 nil)
                                        (if (null m1) (cons (BtWord w t0 t1) rest) (cons (BtArgs m1 env r1 w t0 t1) rest))))))))))
           ((BtWord w t0 t1) (bt-emit-w! words pools pc mr w t0 t1 rest))
-          ((BtTouch reg) (bc-run-buf words pools pc (if (fx> reg mr) reg mr) rest))
           ((BtPatch jpc op reg)
            (let ((rel (fx- pc (fx+ jpc 1))))
              (if (or (fx< rel -32768) (fx> rel 32767)) (BeErr (p/AM-ERR-VERIFY) "branch offset exceeds s16 range")
@@ -755,10 +771,13 @@
                  (let* ((top1 (fx+ top 1)) (top2 (fx+ top 2)) (w (binop-word op top top1 top2))
                         (lw (if (fx>= w 0) (leaf-word lhs env top1) -1)) (rw (if (not (fx= lw -1)) (leaf-word rhs env top2) -1)))
                    (if (not (fx= rw -1))
-                     (let ((pc1 (bin3-pc pc lw rw)))
-                       (bc-run-buf (w-push! (w-push-bin3! words pc lw rw w) pc1 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top 0))
-                                   pools (fx+ pc1 1) (if (fx> top2 mr) top2 mr)
-                                   (cons (BtExpr te env dst top in-tail) (cons (BtIfEnd pc1 ee env dst top in-tail) rest))))
+                     (let* ((pc1 (bin3-pc pc lw rw)) (mr1 (if (fx> top2 mr) top2 mr))
+                            (tw (leaf-word te env dst)) (ew (if (not (fx= tw -1)) (leaf-word ee env dst) -1)))
+                       (if (not (fx= ew -1))
+                         (bc-run-buf (w-push-leaf-if! (w-push-bin3! words pc lw rw w) pc1 top tw ew)
+                                     pools (fx+ (fx+ pc1 2) (fx+ (if (fx>= tw 0) 1 0) (if (fx>= ew 0) 1 0))) (if (fx> dst mr1) dst mr1) rest)
+                         (bc-run-buf (w-push! (w-push-bin3! words pc lw rw w) pc1 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top 0))
+                                     pools (fx+ pc1 1) mr1 (cons (BtExpr te env dst top in-tail) (cons (BtIfEnd pc1 ee env dst top in-tail) rest)))))
                      (bc-run-buf words pools pc mr (cons (BtExpr ce env top top1 nil) (cons (BtIfElse te ee env dst top in-tail) rest))))))
                 (_ (bc-run-buf words pools pc mr (cons (BtExpr ce env top (fx+ top 1) nil) (cons (BtIfElse te ee env dst top in-tail) rest))))))
              ((fe/MEBinOp op lhs rhs)
@@ -786,12 +805,6 @@
               (let* ((argc (cond ((null args) 0) ((null (cdr args)) 1) ((null (cdr (cdr args))) 2) (t (len args))))
                      (w (if (and in-tail is-tail) (enc-call (p/AM-OP-TAIL-CALL) 0 top fn-idx) (enc-call (p/AM-OP-CALL) dst top fn-idx))))
                 (bc-run-buf words pools pc mr (cons (BtArgs args env top w dst (if (fx= argc 0) -1 (fx+ top (fx- argc 1)))) rest))))
-             ((fe/MEMkStruct tidx cid args)
-              (if (fx= tidx 32000) (BeErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
-                (let ((cnt (len args)))
-                  (bc-run-buf words pools pc mr
-                              (cons (BtExpr (fe/MEInt (runtime-struct-tag tidx cid)) env top (fx+ top 1) nil)
-                                    (cons (BtArgs args env (fx+ top 1) (enc-abc (p/AM-OP-MAKE-STRUCT) dst top cnt) dst (fx+ top cnt)) rest))))))
              ((fe/MEMkVNode kind key props binds children style extra)
               (let ((vtail (cons (BtArgs (list key props binds children style extra) env (fx+ top 1) (enc-abc (p/AM-OP-MAKE-VNODE) dst top 7) dst (fx+ top 6)) rest)))
                 (if (and (fx>= kind -32768) (fx<= kind 32767))
