@@ -411,7 +411,7 @@
 (def- gate19-v14-consolidation-cmd ((tmp str)) -> str
   (cat "./build/alien-run --lib-dir lib examples/alien_browser/web/minify_web_assets.aln -- " tmp "/min_web && "
        "node --check " tmp "/min_web/browser_demo.mjs && "
-       "node --check examples/alien_browser/web/browser_persist_alienfs.mjs && "
+       "for f in persist_alienfs v18_guards wasm_host; do node --check examples/alien_browser/web/browser_$f.mjs || exit 1; done && "
        "node --check examples/alien_browser/web/browser_reader_ai.mjs && "
        "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target wasm --out "
        tmp "/mob_wasm --release --aot-only --a11y-strict && "
@@ -650,12 +650,14 @@
        tmp "/tw10h && " (run-bin-zero (cat tmp "/tw10h") "--call main") " || exit 1; done && "
        "./build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --caps none --file tests/browser/test_browser_w10d_burndown.aln --bin " tmp "/tw10d && " (run-bin-zero (cat tmp "/tw10d") "--call main") " && "
        "./build/alien --lib-dir lib --lib-dir examples/alien_browser -O1 --check-contracts --caps none --file tests/browser/test_browser_w10d_burndown.aln --bin " tmp "/tw10d_c && " (run-bin-zero (cat tmp "/tw10d_c") "--call main") " && "
+       "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib --lib-dir examples/alien_browser $o --strict-types --caps none --file tests/browser/test_browser_shell_logic.aln --bin "
+       tmp "/tshl && " (run-bin-zero (cat tmp "/tshl") "--call main") " || exit 1; done && "
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10j_color_sec.aln --bin "
        tmp "/tw10j && " (run-bin-zero (cat tmp "/tw10j") "--call main") " || exit 1; done"))
 
 ;; Run the golden differential suites (AML; CSS layout, lists and counters; HTML5; CSS color, math, media, filters and URLs) as compact Wasm32 on a 60 KiB Node stack.
 (def- w10-wasm-cmd ((tmp str)) -> str
-  (cat "for t in w10a_aml w10h_wpt_size w10i_html5 w10j_color_sec; do ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --file tests/browser/test_browser_$t.aln --out-obj " tmp "/$t.wasm"
+  (cat "for t in w10a_aml w10h_wpt_size w10i_html5 w10j_color_sec shell_logic; do ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --lib-dir examples/alien_browser --file tests/browser/test_browser_$t.aln --out-obj " tmp "/$t.wasm"
        " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;process.exit(Number(e.main()))' " tmp "/$t.wasm || exit 1; done"))
 
 ;; Run all 23 V18 gates with build artifacts under the private temp dir tmp; returns (fails . skips).

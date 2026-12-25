@@ -1,8 +1,9 @@
 ;;; Shell fixtures. Each nested event vector runs in one turn up to an explicit tick.
 (module browser_race_shell
-  (export run)
+  (export run module-lifecycle)
   (import browser_race_host :as r)
   (import sjson :as j)
+  (import str :as s)
 
   ;; Start both attempts synchronously and retain individual AbortSignals.
   (def- race ((h r/Host) (events (vec any)) (initial str) (parent bool)) -> any !exec
@@ -159,6 +160,74 @@
              (vec (put base "presentedFrameId" 0)) (vec (put base "presentedFrameId" -4294967295)) (vec (del base "frameInteractive"))))
            "ah" (commits h) "ceil" (ceilings h) "scratchPtr" (get sc "ptr")
            "scratchFreed" (j/json-bool (fx> (frees (get sc "freed") 128 256 0 0) 0)))))
+
+  ;; Encode an unsigned LEB128 integer.
+  (def- uleb ((n i64)) -> str (if (fx< n 128) (bytes-byte n) (cat (bytes-byte (fxor 128 (fxand n 127))) (uleb (fxshr n 7)))))
+  ;; Byte string from integers.
+  (def- raw ((xs (list i64)) (sb !strbuf)) -> str (if (null xs) (strbuf-to-str sb) (raw (cdr xs) (strbuf-push-byte! sb (car xs)))))
+  ;; One Wasm section.
+  (def- section ((id i64) (body str)) -> str (cat (bytes-byte id) (uleb (len body)) body))
+  ;; Export entries binding every name in `names` to function `idx`.
+  (def- exports ((names (list str)) (idx i64)) -> str
+    (if (null names) "" (cat (uleb (len (car names))) (car names) (bytes-byte 0) (bytes-byte idx) (exports (cdr names) idx))))
+  ;; Shell entrypoints the cold path calls.
+  (def- entrypoints () -> (list str)
+    (list "browser_shell_call_json" "browser_shell_wasm_ceiling" "browser_media_url_bar_json" "browser_media_stream_prep"
+          "browser_media_library_apply_json" "browser_media_devtools_report_json" "browser_media_form_rekey_json"))
+  ;; Module whose entrypoints answer `1` once and then hit `unreachable` forever: a bump allocator (function 0),
+  ;; a no-op free (1) and a shared body (2) guarded by a global.
+  (def- one-shot ((names (list str))) -> (map str str)
+    (let ((b (lambda ((xs (list i64))) (raw xs (strbuf-new 32)))))
+      (r/buf (cat (funcall b (list 0 97 115 109 1 0 0 0))
+        (section 1 (funcall b (list 3 96 6 127 126 127 126 127 126 1 126 96 1 127 1 127 96 2 127 127 0)))
+        (section 3 (funcall b (list 3 1 2 0))) (section 5 (funcall b (list 1 0 32)))
+        (section 6 (funcall b (list 2 127 1 65 0 11 127 1 65 128 8 11)))
+        (section 7 (cat (bytes-byte (fx+ 3 (len names))) (uleb 6) "memory" (funcall b (list 2 0))
+                        (exports (list "alien_wasm_alloc") 0) (exports (list "alien_wasm_free") 1) (exports names 2)))
+        (section 10 (funcall b (list 3 14 0 35 1 35 1 32 0 106 65 16 106 36 1 11 2 0 11
+                                     21 0 35 0 4 64 0 11 65 1 36 0 32 4 65 49 58 0 0 66 1 11)))))))
+  ;; Drop one name from a list.
+  (def- without ((xs (list str)) (x str)) -> (list str)
+    (cond ((null xs) nil) ((equal (car xs) x) (cdr xs)) (t (cons (car xs) (without (cdr xs) x)))))
+  ;; Boot a shell module through the production admission path.
+  (def- boots? ((h r/Host) (bytes any)) -> bool !exec (j/json-true-p (r/demo h "bootShellWasm" (vec bytes))))
+  ;; A module missing any one entrypoint is refused.
+  (def- incomplete-refused? ((h r/Host) (xs (list str))) -> bool !exec
+    (or (null xs) (and (not (boots? h (one-shot (without (entrypoints) (car xs))))) (incomplete-refused? h (cdr xs)))))
+  ;; Raw plain-text pages stay escaped at 4 MiB, for the worst expansion and for markup, on one live instance.
+  (def- plain-page? ((h r/Host) (unit str) (escaped i64) (mib i64)) -> bool (!exec !fs-ro)
+    (let* ((n (fx/ (fx* mib 1048576) (len unit))) (args (vec (s/repeat unit n) "text/plain" 1))
+           (page (r/bin h (r/call h "shell" "bytes" "browser_media_stream_prep" args 4096 33554432))))
+      (and (fx= (len page) (fx+ 52 (fx* n escaped))) (equal (sub page 0 32) "<!doctype html><html><body><pre>"))))
+
+  ;; NaN and infinite pointer or rectangle coordinates map to the origin, outside the page.
+  (def- bad-points? ((h r/Host)) -> bool !exec
+    (let* ((nan (map "$number" "NaN")) (inf (map "$number" "Infinity")) (rect (map "left" 0 "top" 0 "width" 10 "height" 10))
+           (none (map "inside" (j/json-false) "ix" 0 "iy" 0 "x" 0 "y" 0)))
+      (equal (probes h "localDevPointFromRect"
+               (vec (vec nan 5 rect 10 10) (vec 5 inf rect 10 10) (vec 5 5 (put rect "width" inf) 10 10) (vec 5 5 (put rect "left" nan) 10 10) (vec 5 5 (j/json-null) 10 10)))
+             (vec none none none none none))))
+
+  ;; Admission, replacement after `unreachable`, fail-closed plain text, and recovery of the real module.
+  (def module-lifecycle ((h r/Host) (real any)) -> bool (!exec !fs-ro)
+    (let* ((key (vec "hotkey" (map "key" "t" "alt" (j/json-true)))) (refused (incomplete-refused? h (entrypoints))) (up (boots? h (one-shot (entrypoints))))
+           (a (r/demo h "sh" key)) (b (r/demo h "sh" key)) (c (r/demo h "sh" (vec "viewport" (map))))
+           (plain (r/rpc h (vec "catch" "demo" "streamPrepWithWasm" (vec (j/json-null) "<script>\"" "text/plain" 1))))
+           (back (boots? h real)) (key2 (r/demo h "sh" key)) (bar (r/demo h "urlBarWithWasm" (vec (j/json-null) "example.com")))
+           ;; A text/plain body that looks like markup is still text.
+           (literal (r/demo h "streamPrepWithWasm" (vec (j/json-null) "<p>literal</p>" "Text/Plain; charset=utf-8" 1)))
+           (text (r/demo h "streamPrepWithWasm" (vec (j/json-null) (s/repeat "<script>" 524288) "text/plain" 1))))
+      (cond
+        ((not refused) (error "incomplete shell module accepted"))
+        ((not (and up (equal a 1) (j/json-null-p b) (equal c 1))) (error "shell module not replaced after a trap"))
+        ((not (j/json-false-p (get plain "ok"))) (error "plain text escaped the failed shell module"))
+        ((not (and back (equal key2 "newTab") (equal (get bar "normalized") "https://example.com"))) (error "real shell module did not recover"))
+        ((not (equal literal "<!doctype html><html><body><pre>&lt;p&gt;literal&lt;/p&gt;</pre></body></html>")) (error "text/plain markup rendered as HTML"))
+        ((not (bad-points? h)) (error "non-finite pointer input accepted"))
+        ((not (and (fx= (len text) (fx+ 52 (fx* 524288 14))) (fx< (string-find text "<script" 0) 0))) (error "4 MiB plain-text page not escaped"))
+        ((not (and (plain-page? h "\"" 6 1) (plain-page? h "\"" 6 2) (plain-page? h "\"" 6 4) (plain-page? h "\"" 6 4) (plain-page? h "&" 5 4) (plain-page? h "<p>literal</p>" 26 4)))
+         (error "repeated 4 MiB plain-text responses failed"))
+        (t t))))
 
   ;; Build observations for the existing strict suite assertions.
   (def run ((h r/Host)) -> (map str any) !exec

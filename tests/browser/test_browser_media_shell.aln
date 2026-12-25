@@ -472,6 +472,13 @@
        (harness-csp-d-src) (harness-csp-e-src) (harness-csp-eof-src) (harness-extra-src)
        (harness-main-src)))
 
+;; Copy the media module's sibling modules beside the relocated entry point, without their C exports.
+(def- copy-siblings ((tmp str) (names (list str))) -> bool (!fs !fs-ro)
+  (if (null names) t
+    (let* ((f (cat (car names) ".aln")) (src (read-file (cat "examples/alien_browser/" f))))
+      (write-file (sh/path-join tmp f) (strip-export-c-go src 0 (len src) (strbuf-new (len src))))
+      (copy-siblings tmp (cdr names)))))
+
 ;; Compile and execute the native Pure-Alien browser_wasm_media regression harness inside an isolated temp dir.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((raw (read-file "examples/alien_browser/browser_wasm_media.aln"))
@@ -481,8 +488,7 @@
       (lambda (tmp)
         (let* ((src-p (sh/path-join tmp "media_shell_test.aln"))
                (bin-p (sh/path-join tmp "media_shell_test"))
-               ;; The native harness relocates the media entry point. Keep its sibling module resolvable.
-               (_ (write-file (sh/path-join tmp "browser_demo_logic.aln") (read-file "examples/alien_browser/browser_demo_logic.aln")))
+               (_ (copy-siblings tmp (list "browser_demo_logic" "browser_shell_text" "browser_shell_core" "browser_reader_ai")))
                (_ (write-file src-p full))
                (b (sh/exec-cmd (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" src-p "--bin" bin-p) "")))
           (if (not (fx= (at b 0) 0))

@@ -16,6 +16,8 @@ Try it live at **[https://alienlang.github.io/alien/browser/](https://alienlang.
 Compiled to `wasm32-web` with **0 Wasm imports** (universal `--wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call`):
 - [Recorded Wasm sizes](../../bench/browser/results.json), gzip level 9, excluding fonts and demo content:
   - Lean Web (`alien_browser_web.wasm`): `312.9 KiB`.
+  - Cold shell logic (`alien_browser_shell.wasm`, loaded beside Lean Web): `78.1 KiB`, measured separately. Pages,
+    chrome views, routing, geometry and planning run here, so a deployment without this file cannot boot.
   - Separate image decoder (`alien_browser_imgdec.wasm`, 64 MiB sandbox): `274.5 KiB`.
   - Lazy JS worker (`alien_browser_js.wasm`): `274.7 KiB`.
   - Lazy media and tools (`alien_browser_media.wasm`): `517.5 KiB`.
@@ -25,10 +27,13 @@ Compiled to `wasm32-web` with **0 Wasm imports** (universal `--wasm-strip --wasm
 - **Live Markup (`</>`) & DevTools (`⚙`) drawers:** Edit HTML, CSS, JS, or AML live with immediate keystroke rerendering, plus read-only DevTools security/DOM inspection (**850** public / **871** total Lean 4.36.0 `0 sorry` proofs, **1,729/1,729** security assertions, **25.0M** fuzz trials, **180** offline corpus pages covering authored fixtures and real-world layouts, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot checks).
 
 ```sh
-# 1. Lean 4-Tier Split Live Web + 64 MiB ImgDec Sandbox + Lazy JS + Lazy Media (recommended for web/mobile cold start; 0 Wasm imports each)
+# 1. Lean 4-Tier Split Live Web + Shell Logic + 64 MiB ImgDec Sandbox + Lazy JS + Lazy Media (recommended for web/mobile cold start; 0 Wasm imports each)
 build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib \
   --file examples/alien_browser/browser_wasm_web.aln \
   --out-obj examples/alien_browser/web/alien_browser_web.wasm
+build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib \
+  --file examples/alien_browser/browser_wasm_shell.aln \
+  --out-obj examples/alien_browser/web/alien_browser_shell.wasm
 build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 --lib-dir lib \
   --file examples/alien_browser/browser_wasm_imgdec.aln \
   --out-obj examples/alien_browser/web/alien_browser_imgdec.wasm
@@ -48,7 +53,7 @@ python3 -m http.server 8088 --directory examples/alien_browser/web
 # Open http://localhost:8088/
 ```
 
-Two additional stripped zero-import Wasm32 profiles are also provided (7 profiles total):
+Two additional stripped zero-import Wasm32 profiles are also provided (8 modules total):
 - **Slim AML+Paint (`browser_wasm_slim.aln`):** `356.1 KiB` raw (`144.9 KiB` gz9).
 - **Ultra-Slim Binary AML & Security Core (`browser_wasm_core.aln`):** `180.7 KiB` raw (`73.2 KiB` gz9, `14.4x` gz / `15.1x` raw smaller than Full).
 

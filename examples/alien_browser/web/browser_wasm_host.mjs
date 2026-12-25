@@ -1,5 +1,5 @@
 // examples/alien_browser/web/browser_wasm_host.mjs
-// Zero-import Wasm32 bridge (AlienWasm), 4-tier module validators, and 64 MiB imgdec sandbox callers.
+// Zero-import Wasm32 bridge (AlienWasm), module validators, shell-logic calls, and 64 MiB imgdec sandbox callers.
 
 const TE = new TextEncoder(), TD = new TextDecoder(), SLOTS = ["frame", "json", "pcm", "imgScratch"];
 class Ptr { constructor(v) { this.v = v; } }
@@ -11,13 +11,13 @@ export function boundedUtf8(value, cap) {
   return buf.subarray(0, TE.encodeInto(s, buf).written);
 }
 export function requireMedia(w, fn) {
-  if (typeof w?.e?.[fn] !== "function") throw new Error(`ERR_NOSYS: ${fn} requires alien_browser_media.wasm`);
+  if (typeof w?.e?.[fn] !== "function") throw new Error(`ERR_NOSYS: ${fn} requires alien_browser_${fn.startsWith("browser_shell_") ? "shell" : "media"}.wasm`);
   return w;
 }
 
 export class AlienWasm {
   constructor(exports) {
-    this.e = exports; this.resetGen = 0; this.onFatal = this.img = null;
+    this.e = exports; this.resetGen = 0; this.trapped = false; this.onFatal = this.img = null;
     for (const k of SLOTS) this[k] = { ptr: 0, cap: 0 };
   }
   memoryBytes() { return this.e.memory.buffer.byteLength; }
@@ -70,7 +70,7 @@ export class AlienWasm {
   }
   recover(msg) {
     console.warn("[alien_browser.wasm]", msg);
-    this.img = null;
+    this.img = null; this.trapped = true;
     try { this.e.alien_wasm_reset?.(); } catch {}
     for (const k of SLOTS) { this._free(this[k]?.ptr, this[k]?.cap); this[k] = { ptr: 0, cap: 0 }; }
     if (this.onFatal && /out of memory/i.test(String(msg))) this.onFatal(msg);
@@ -106,7 +106,11 @@ export class AlienWasm {
   callStrJson(fn, strs, extra = [], retry = true, keepWire = false) { return this.withStrings(strs, (...p) => this.callJson(fn, [...p.flat(), ...extra], retry, keepWire)); }
   callStrText(fn, strs, extra = [], min = 65536, max = 4194304) { return this.withStrings(strs, (...p) => this.callText(fn, [...p.flat(), ...extra], min, max)); }
   callStrRaw(fn, strs, extra = [], slot = this.json, min = 4096, max = 0) { return this.withStrings(strs, (...p) => this.callRawBytes(fn, [...p.flat(), ...extra], slot, min, max)); }
-  callStrRc(fn, strs, extra = []) { return this.withStrings(strs, (...p) => Number(this.e[fn](...[...p.flat(), ...extra].map(toWasmArg)))); }
+  callStrRc(fn, strs, extra = []) {
+    return this.withStrings(strs, (...p) => {
+      try { return Number(this.e[fn](...[...p.flat(), ...extra].map(toWasmArg))); } catch (err) { this.trapped = true; throw err; }
+    });
+  }
   frameView(len) { return new Uint8ClampedArray(this.e.memory.buffer, this.frame.ptr, len); }
   frameImage(w, h) {
     const c = this.img, buf = this.e.memory.buffer;
@@ -115,6 +119,32 @@ export class AlienWasm {
   }
 }
 
+// Cold shell logic (alien_browser_shell.wasm). It holds no state, so any trap or excess growth replaces the instance before the next call.
+export const RECYCLE_BYTES = 201326592;
+let shell = null, shellMod = null;
+export const bindShellWasm = (w) => Boolean(shell = w);
+export async function bootShellWasm(buf) {
+  const cand = await tryCompileAndValidateWebWasm(buf, REQUIRED_SHELL_EXPORTS);
+  if (cand) { shellMod = cand.mod; bindShellWasm(new AlienWasm(cand.inst.exports)); }
+  return !!cand;
+}
+function liveShell() {
+  if (shellMod && (shell.trapped || shell.memoryBytes() >= RECYCLE_BYTES)) {
+    const bind = (inst) => bindShellWasm(new AlienWasm(inst.exports));
+    // Engines that refuse synchronous instantiation keep the reset instance until its replacement is ready.
+    try { bind(new WebAssembly.Instance(shellMod, {})); } catch { WebAssembly.instantiate(shellMod, {}).then(bind, () => {}); }
+  }
+  return shell;
+}
+export const wire = (x) => JSON.stringify(x, (_, v) => (typeof v === "string" && v.toWellFormed ? v.toWellFormed() : v));
+export const viaShell = (w, fn) => (typeof w?.e?.[fn] === "function" ? w : requireMedia(liveShell(), fn));
+export const sh = (op, x = {}) => viaShell(null, "browser_shell_call_json").callStrJson("browser_shell_call_json", [op, wire(x)]);
+export const shText = (op, x = {}) => viaShell(null, "browser_shell_call_json").callStrText("browser_shell_call_json", [op, wire(x)]);
+
+export const REQUIRED_SHELL_EXPORTS = [
+  "alien_wasm_alloc", "alien_wasm_free", "browser_shell_call_json", "browser_shell_wasm_ceiling", "browser_media_url_bar_json", "browser_media_stream_prep",
+  "browser_media_library_apply_json", "browser_media_devtools_report_json", "browser_media_form_rekey_json",
+];
 export const REQUIRED_WEB_EXPORTS = ["alien_wasm_alloc", "alien_wasm_free", "browser_render_web_rgba", "browser_web_status_json", "browser_web_put_image_rgba"];
 export const REQUIRED_WEB_V18_EXPORTS = [...REQUIRED_WEB_EXPORTS, "browser_web_prepare_commit_frame", "browser_web_finalize_commit_frame", "browser_web_abort_frame"];
 export const REQUIRED_MEDIA_EXPORTS = [
