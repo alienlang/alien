@@ -4545,6 +4545,138 @@
       (check "deflate w7h L1 text and record streams pinned"
              (and (fx= (w7h-sig med 1) 281027839130062) (fx= (w7h-sig runs 1) 163625807194904) (fx= (w7h-sig rec 1) 5093246210647))))))
 
+;; Tail-recursive inner builder for w7i-mlm-text: prime-period 60B + varied 1B lit + 10B dict slices.
+(def- w7i-mlm-go ((dict str) (sb !strbuf) (k i64) (n i64) (st i64)) -> str
+  (if (fx>= k n) (strbuf-to-str sb)
+    (let* ((o1 (fx* (fxmod k 23) 26))
+           (s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (lit (fxand (fxshr s1 16) 63))
+           (o2 (fx+ (fx* (fxmod k 29) 23) 11))
+           ((sb1 !strbuf) (strbuf-push-str! sb (sub dict o1 (fx+ o1 60))))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 lit))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 (sub dict o2 (fx+ o2 10)))))
+      (w7i-mlm-go dict sb3 (fx+ k 1) n s1))))
+
+;; Builds a deterministic Mode-1 M+L+M(<=32B) fixture (700B noise dict + n records of 60B + 1B lit + 10B).
+(def- w7i-mlm-text ((n i64)) -> str
+  (let* ((dict (noise 31337 700))
+         ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ 700 (fx* n 71))) dict)))
+    (w7i-mlm-go dict sb 0 n 1234567)))
+
+;; Hand-built Mode-1 dynamic stream hitting lm-cont M+L+M(<=32B) with dist2=257 > ol2=137 (so2 < 0 fallback).
+;; 2400 trailing 2-bit literals keep payload >= 620 B (>= 512 B dyn-small? threshold) so into-ctx! enters fused-loop-lm!.
+(def- w7i-bad-dist2-stream () -> str
+  (let* ((ll (lens-with 274 (list (cons 65 2) (cons 66 2) (cons 256 3) (cons 264 3) (cons 273 2))))
+         (dl (lens-with 17 (list (cons 12 1) (cons 16 1))))
+         (w0 (dyn-head ll dl))
+         (w1 (bcode-rep w0 0 2 66))
+         (w2 (bput (bcode (bput (bcode w1 2 2) 0 3) 0 1) 0 5))
+         (w3 (bput (bcode (bput (bcode w2 2 2) 0 3) 0 1) 0 5))
+         (w4 (bcode w3 1 2))
+         (w5 (bput (bcode (bcode w4 7 3) 1 1) 0 7))
+         (w6 (bcode (bcode-rep w5 0 2 2400) 6 3)))
+    (bdone w6)))
+
+;; Signature of the zlib level lv stream of s, or -1 when it does not decode to s.
+(def- w7i-zsig ((s str) (lv i64)) -> i64
+  (let ((c (z/zlib-compress-level s lv)))
+    (if (ok-is (z/zlib-decompress c) s) (fx+ (fx* (len c) 4294967296) (adler32-update 1 c 0 (len c))) -1)))
+
+;; Round-trips s[0..n) for n in lo..hi at level lv across raw and zlib framing.
+(def- w7i-ends-ok? ((s str) (n i64) (hi i64) (lv i64)) -> bool
+  (if (fx> n hi) t
+    (let* ((sl (sub s 0 n))
+           (cr (z/deflate-compress-level sl lv))
+           (cz (z/zlib-compress-level sl lv)))
+      (and (ok-is (z/deflate-decompress cr) sl)
+           (ok-is (z/zlib-decompress cz) sl)
+           (w7i-ends-ok? s (fx+ n 1) hi lv)))))
+
+;; Round-trips raw stream c into a pre-sized !u8-vec of capacity cap via deflate-decompress-into-ctx!.
+(def- w7i-into-ok? ((c str) (want str) (cap i64) (exact-cap bool)) -> bool
+  (let* ((cx (z/deflate-fixed-ctx))
+         ((o0 !u8-vec) (if exact-cap (u8-vec-set (u8-vec-make cap 0) (fx- cap 41) 165) (u8-vec-make cap 0)))
+         ((o !u8-vec) (z/deflate-decompress-into-ctx! c 0 (len c) o0 (len want) cx))
+         (wr (z/deflate-into-len o)))
+    (and (fx= wr (len want))
+         (or (not exact-cap) (and (fx= (u8-vec-len o) cap) (fx= (u8-vec-ref o (fx- cap 41)) 165)))
+         (equal (dh/tvec->str o wr) want))))
+
+;; Sweeps consecutive initial destination capacities cap in lo..hi with exact max-out = (len want).
+(def- w7i-cap-sweep-ok? ((c str) (want str) (cap i64) (hi i64) (cx z/DeflateCtx)) -> bool
+  (if (fx> cap hi) t
+    (let* (((o !u8-vec) (z/deflate-decompress-into-ctx! c 0 (len c) (u8-vec-make cap 0) (len want) cx))
+           (wr (z/deflate-into-len o)))
+      (if (and (fx= wr (len want)) (equal (dh/tvec->str o wr) want))
+        (w7i-cap-sweep-ok? c want (fx+ cap 1) hi cx)
+        nil))))
+
+;; Checks that truncating raw stream c at every byte k in lo..hi fails cleanly with unexpected-EOF error.
+(def- w7i-trunc-sweep-ok? ((c str) (k i64) (hi i64) (max-out i64) (cx z/DeflateCtx)) -> bool
+  (if (fx> k hi) t
+    (let* ((tr (sub c 0 k))
+           ((o !u8-vec) (z/deflate-decompress-into-ctx! tr 0 k (u8-vec-make 1024 0) max-out cx)))
+      (if (and (err-is (z/deflate-decompress tr) "deflate: unexpected end of stream")
+               (fx= (z/deflate-into-len o) -4)
+               (equal (z/deflate-into-err o) "deflate: unexpected end of stream"))
+        (w7i-trunc-sweep-ok? c (fx+ k 1) hi max-out cx)
+        nil))))
+
+;; Checks exact output-limit rejection at max-out = (len want) - 1 on both limit and into-ctx! decoders.
+(def- w7i-limit-err-ok? ((c str) (want str) (cx z/DeflateCtx)) -> bool
+  (let* ((lim (fx- (len want) 1))
+         ((o !u8-vec) (z/deflate-decompress-into-ctx! c 0 (len c) (u8-vec-make (fx+ (len want) 328) 0) lim cx)))
+    (and (err-is (z/deflate-decompress-limit c lim) "deflate: output exceeds limit")
+         (fx= (z/deflate-into-len o) -1)
+         (equal (z/deflate-into-err o) "deflate: output exceeds limit"))))
+
+;; Checks that Mode-1 bad-dist2 stream is rejected with exact invalid-distance error by both decoders.
+(def- w7i-bad-dist2-ok? ((cx z/DeflateCtx)) -> bool
+  (let* ((bad (w7i-bad-dist2-stream))
+         ((o !u8-vec) (z/deflate-decompress-into-ctx! bad 0 (len bad) (u8-vec-make 1024 0) 4096 cx)))
+    (and (err-is (z/deflate-decompress bad) "deflate: invalid distance too far back")
+         (fx= (z/deflate-into-len o) -9)
+         (equal (z/deflate-into-err o) "deflate: invalid distance too far back"))))
+
+;; Wave 7I: L4/L5/L6-dense/L9 encoders, Mode 1 M+L+M(<=32B) capacity/malformed tests, and exact base pins.
+(def- t-w7i ((tl Tally)) -> Tally
+  (let* ((med (w9b-med-text 140000 47)) (runs (w7h-run-text (strbuf-new 1024) 0 9000))
+         (deep (cat (w9b-med-text 32768 107) (w9b-deep-chain-go (strbuf-new 1024) 0 40) (w9b-med-text 40000 109)))
+         (rec (rep "{\"id\":17,\"name\":\"alpha\",\"tags\":[1,2,3]},\n" 4000))
+         (mlm (w7i-mlm-text 1400))
+         (mlm-c6 (z/deflate-compress-level mlm 6))
+         (mlm-c9 (z/deflate-compress-level mlm 9))
+         (cx (z/deflate-fixed-ctx)))
+    (->> tl
+      (check "deflate w7i dense L6 boundary lengths" (w7i-ends-ok? rec 65534 65546 6))
+      (check "deflate w7i multi L9 boundary lengths" (w7i-ends-ok? rec 65534 65546 9))
+      (check "deflate w7i L4/L5 leaf search exact pins"
+             (and (fx= (w7h-sig med 4) 267166850662437) (fx= (w7i-zsig med 4) 267193480692415)
+                  (fx= (w7h-sig med 5) 266473044962401) (fx= (w7i-zsig med 5) 266500385533691)))
+      (check "deflate w7i L9 med/runs/deep/rec exact pins"
+             (and (fx= (w7h-sig med 9) 265736293810167) (fx= (w7i-zsig med 9) 265762971484941)
+                  (fx= (w7h-sig runs 9) 108125457986124) (fx= (w7i-zsig runs 9) 108149921133912)
+                  (fx= (w7h-sig deep 9) 144997788568615) (fx= (w7i-zsig deep 9) 145020952989670)
+                  (fx= (w7h-sig rec 9) 2316950303258) (fx= (w7i-zsig rec 9) 2341002671229)))
+      (check "deflate w7i dense L6 and Mode-1 mlm exact pins"
+             (and (fx= (w7h-sig rec 6) 3004807767029) (fx= (w7i-zsig rec 6) 3028594583066)
+                  (fx= (w7h-sig mlm 6) 32005583462260) (fx= (w7i-zsig mlm 6) 32031068447638)
+                  (fx= (w7h-sig mlm 9) 31952513434778) (fx= (w7i-zsig mlm 9) 31976167213306)))
+      (check "deflate w7i Mode 1 M+L+M cap sweep 328..640"
+             (and (w7i-cap-sweep-ok? mlm-c6 mlm 328 640 cx)
+                  (w7i-cap-sweep-ok? mlm-c9 mlm 328 640 cx)))
+      (check "deflate w7i Mode 1 M+L+M zero-realloc cap+328 and limit-1 err"
+             (and (w7i-into-ok? mlm-c6 mlm (fx+ (len mlm) 328) t)
+                  (w7i-into-ok? mlm-c9 mlm (fx+ (len mlm) 328) t)
+                  (w7i-into-ok? mlm-c6 mlm (fx+ (len mlm) 40) nil)
+                  (w7i-into-ok? mlm-c9 mlm (fx+ (len mlm) 40) nil)
+                  (w7i-limit-err-ok? mlm-c6 mlm cx)
+                  (w7i-limit-err-ok? mlm-c9 mlm cx)))
+      (check "deflate w7i Mode 1 M+L+M truncations and bad dist2"
+             (and (w7i-trunc-sweep-ok? mlm-c6 (fx- (len mlm-c6) 40) (fx- (len mlm-c6) 1) (len mlm) cx)
+                  (w7i-trunc-sweep-ok? mlm-c9 (fx- (len mlm-c9) 40) (fx- (len mlm-c9) 1) (len mlm) cx)
+                  (w7i-bad-dist2-ok? cx))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -4599,7 +4731,8 @@
               (t-w7g-route)
               (t-w7g-dist32k)
               (t-w7g-l1-sweep)
-              (t-w7h))))
+              (t-w7h)
+              (t-w7i))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
