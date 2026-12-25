@@ -27,9 +27,10 @@
     (topic-sources dir (mp/package-files (sh/path-join repo dir)) nil))
 
   (def- topic-sources ((dir str) (es (list str)) (acc (list str))) -> (list str)
-    (if (null es) (reverse acc)
-      (topic-sources dir (cdr es)
-        (if (and (s/contains (car es) "/") (xrt-sfx-p (car es) ".aln")) (cons (cat dir "/" (car es)) acc) acc))))
+    (if (null es) (s/sort-strings acc)
+      (let* ((e (car es)) (sl (bytes-find-byte e 0 47))
+             (ok (and (fx>= sl 0) (fx< (fx+ sl 1) (len e)) (not (fx= (at e (fx+ sl 1)) 46)) (xrt-sfx-p e ".aln"))))
+        (topic-sources dir (cdr es) (if ok (cons (cat dir "/" e) acc) acc)))))
 
   ;; Classify each entry once without following links. Only standalone trees directly under tools/ are excluded.
   (def- xrt-tool-shard-files-loop (repo dir entries dirs work acc) (!fs-ro !try)

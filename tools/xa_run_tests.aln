@@ -184,7 +184,7 @@
             (let ((k (fxand (nth 2 (at r 1)) 61440)))
               (cond ((fx= k 40960) (error (cat "xrt-src-files: symlink forbidden under src/: " rel-p)))
                     ((fx= k 16384) (xrt-src-files-step abs-d rel-d (cdr entries) excl (cons (cons abs-p rel-p) work) acc))
-                    ((and (fx= k 32768) (exp-manifest/xrt-sfx-p nm ".aln") (not (and (equal rel-d "src") (not (null excl)) (equal nm excl))))
+                    ((and (fx= k 32768) (not (fx= (at nm 0) 46)) (exp-manifest/xrt-sfx-p nm ".aln") (not (and (equal rel-d "src") (not (null excl)) (equal nm excl))))
                      (xrt-src-files-step abs-d rel-d (cdr entries) excl work (cons rel-p acc)))
                     (t (xrt-src-files-step abs-d rel-d (cdr entries) excl work acc))))))))))
 
@@ -2723,49 +2723,31 @@
 
 ;; Run summary-selftest Cases 3b-3e covering dup-defs-check on clean, duplicate, multiline-literal, and unterminated trees.
 (def- xrt-st-dup-defs-cases (dd-root dd-tools dd-src f) (!io !fs !try)
-  (let* (;; Case 3b: dup_defs_check rejects duplicates in tools/ (per-file) and src/ (cross-module) and ignores xa_compiler_all.aln
-         (_m1 (sh/mkdir-p dd-tools))
-         (_m2 (sh/mkdir-p dd-src))
+  (let* ((_m (progn (sh/mkdir-p dd-tools) (sh/mkdir-p dd-src)))
          (_w1 (write-file (sh/path-join dd-tools "t.aln") "(def a (x) 1)\n(defun b () 1)\n"))
          (_w2 (write-file (sh/path-join dd-src "xa_a.aln") "(def q () 1)\n"))
          (_w3 (write-file (sh/path-join dd-src "xa_b.aln") "(def r () 2)\n"))
          (_w4 (write-file (sh/path-join dd-src "xa_compiler_all.aln") "(def q () 1)\n(def r () 2)\n"))
-         (dd1 (xrt-dup-defs-check dd-root))
-         (f12 (xrt-st-check (fx= (at dd1 0) 0) "case3b dup_defs_check rejected a clean tree" f))
+         (f12 (xrt-st-check (fx= (at (xrt-dup-defs-check dd-root) 0) 0) "case3b dup_defs_check rejected a clean tree" f))
          (_w5 (write-file (sh/path-join dd-tools "t.aln") "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n"))
-         (dd2 (xrt-dup-defs-check dd-root))
-         (f13 (xrt-st-check (not (fx= (at dd2 0) 0)) "case3b dup_defs_check missed a def/defmacro repeat in tools/" f12))
+         (f13 (xrt-st-check (not (fx= (at (xrt-dup-defs-check dd-root) 0) 0)) "case3b dup_defs_check missed a def/defmacro repeat in tools/" f12))
          (_w6 (write-file (sh/path-join dd-tools "t.aln") "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n"))
-         (dd2b (xrt-dup-defs-check dd-root))
-         (f13b (xrt-st-check (not (fx= (at dd2b 0) 0)) "case3b dup_defs_check missed generic def / defun-local repeat in tools/" f13))
+         (f13b (xrt-st-check (not (fx= (at (xrt-dup-defs-check dd-root) 0) 0)) "case3b dup_defs_check missed generic def / defun-local repeat in tools/" f13))
          (_w6b (write-file (sh/path-join dd-tools "t.aln") "(def (g a) ((x a)) -> a x)\n"))
          (_w7 (write-file (sh/path-join dd-src "xa_b.aln") "(def r () 2)\n(defun q () 2)\n"))
-         (dd3 (xrt-dup-defs-check dd-root))
-         (f14a (xrt-st-check (not (fx= (at dd3 0) 0)) "case3b dup_defs_check missed a cross-module repeat in src/" f13b))
+         (f14a (xrt-st-check (not (fx= (at (xrt-dup-defs-check dd-root) 0) 0)) "case3b dup_defs_check missed a cross-module repeat in src/" f13b))
          (_w7b (write-file (sh/path-join dd-src "xa_b.aln") "(def (q a) ((x a)) -> a x)\n"))
-         (dd3b (xrt-dup-defs-check dd-root))
-         (f14 (xrt-st-check (not (fx= (at dd3b 0) 0)) "case3b dup_defs_check missed a generic cross-module repeat in src/" f14a))
-         ;; Case 3c: column-0 `(def`/`(defun` text inside multi-line string and |symbol| literals (embedded stdlib
-         ;; payloads) is not a definition; escaped quotes and a quote inside a `;` comment keep the reader state
+         (f14 (xrt-st-check (not (fx= (at (xrt-dup-defs-check dd-root) 0) 0)) "case3b dup_defs_check missed a generic cross-module repeat in src/" f14a))
          (_w7c (write-file (sh/path-join dd-src "xa_b.aln") "(def r () 2)\n"))
-         (dd-embed (cat ";; payload whose column-0 lines are string bytes\n"
-                        "(def xa-c-embed () -> str\n"
-                        "  \"(def q () 1)\n"
-                        "(defun r () \\\"x\\\")\n"
-                        "(def s () \\\"(\\\")\")\n"
-                        ";; |bar| in a comment: \"quote\n"
-                        "(def xa-c-sym () '|a\n"
-                        "(def q () 2)|)\n"
-                        "(def xa-c-after () 1)\n"))
+         (dd-embed (cat ";; payload whose column-0 lines are string bytes\n(def xa-c-embed () -> str\n"
+                        "  \"(def q () 1)\n(defun r () \\\"x\\\")\n(def s () \\\"(\\\")\")\n"
+                        ";; |bar| in a comment: \"quote\n(def xa-c-sym () '|a\n(def q () 2)|)\n(def xa-c-after () 1)\n"))
          (_w7d (write-file (sh/path-join dd-src "xa_c.aln") dd-embed))
-         (dd3c (xrt-dup-defs-check dd-root))
-         (f14c (xrt-st-check (fx= (at dd3c 0) 0) "case3c dup_defs_check counted text inside a multi-line literal" f14))
-         ;; Case 3d: a real repeat after the literals is still caught (the scanner left the string state)
+         (f14c (xrt-st-check (fx= (at (xrt-dup-defs-check dd-root) 0) 0) "case3c dup_defs_check counted text inside a multi-line literal" f14))
          (_w7e (write-file (sh/path-join dd-src "xa_c.aln") (cat dd-embed "(def q () 9)\n")))
          (dd3d (xrt-dup-defs-check dd-root))
          (f14d (xrt-st-check (and (not (fx= (at dd3d 0) 0)) (s/contains (at dd3d 1) "\nq\n"))
                              "case3d dup_defs_check missed a repeat after a multi-line literal" f14c))
-         ;; Case 3e: a file ending inside a string literal fails loudly instead of hiding its definitions
          (_w7f (write-file (sh/path-join dd-src "xa_c.aln") "(def xa-c-bad () \"never closed\n(def q () 1)\n"))
          (dd3e (xrt-dup-defs-check dd-root))
          (f14e (xrt-st-check (and (not (fx= (at dd3e 0) 0)) (s/contains (at dd3e 1) "unterminated string"))
@@ -2794,11 +2776,18 @@
          (fmt (xa-try (lambda () (exp-manifest/xrt-fmt-check-tool-files root))))
          (flat (xa-try (lambda () (xrt-list-matching-files root "tools/lean/cli/scripts" "" ".aln" nil))))
          (restore (sh/exec-cmd (list "chmod" "700" dir) ""))
-         (msg (cat "cannot lstat entry: " dir "/xa_nested.aln")))
-    (xrt-st-check (and (fx= (at lock 0) 0) (fx= (at restore 0) 0)
-                       (if privileged (progn (print "[SKIP] chmod 0444: directory remains searchable") t)
-                         (and (eq (at fmt 0) 'err) (equal (at fmt 1) msg) (eq (at flat 0) 'err) (equal (at flat 1) msg))))
-      "formatter or flat matcher missed chmod 0444 lstat failure" f1)))
+         (msg (cat "cannot lstat entry: " dir "/xa_nested.aln"))
+         (f2 (xrt-st-check (and (fx= (at lock 0) 0) (fx= (at restore 0) 0)
+                                (if privileged (progn (print "[SKIP] chmod 0444: directory remains searchable") t)
+                                  (and (eq (at fmt 0) 'err) (equal (at fmt 1) msg) (eq (at flat 0) 'err) (equal (at flat 1) msg))))
+               "formatter or flat matcher missed chmod 0444 lstat failure" f1))
+         (dot (sh/path-join root "src/.als")) (hlnk (sh/path-join root "src/.alias"))
+         (_wd (write-file dot "(def q () 9)\n")) (d-ok (xrt-dup-defs-check root))
+         (hl (sh/exec-cmd (list "ln" "-s" "xa_a.aln" hlnk) "")) (d-sym (xrt-dup-defs-check root))
+         (_rm (progn (sh/rm-rf hlnk) (sh/rm-rf dot))))
+    (xrt-st-check (and (fx= (at d-ok 0) 0) (fx= (at hl 0) 0) (not (fx= (at d-sym 0) 0))
+                       (s/contains (at d-sym 2) "symlink forbidden under src/: src/.alias"))
+      "xrt-src-files failed to ignore hidden regular .als or reject hidden symlink src/.alias" f2)))
 
 ;; Run summary-selftest Cases 4-6b covering parallel wave throttling, ordering, LOG_SAVE_PATH, failures, SIGKILL, and mixed actors.
 (def- xrt-st-wave-cases (tdir dd-root dd-src f) (!io !fs !exec !actors !try)

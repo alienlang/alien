@@ -371,13 +371,8 @@
           ((r/Err _x) e))
         e))))
 
-;; True when path names an Alien source file (.aln or .als) with a nonempty basename stem (rejecting bare .aln/.als or dir/.als).
-(def- alien-source-p ((path str)) -> bool
-  (let ((n (len path)))
-    (and (fx> n 4)
-         (not (fx= (at path (fx- n 5)) 47))
-         (or (string-eq-at path (fx- n 4) ".aln")
-             (string-eq-at path (fx- n 4) ".als")))))
+;; True when path names an Alien source file (.aln or .als) with a non-empty, non-dotfile basename stem.
+(def- alien-source-p ((path str)) -> bool (prof/alien-source-p path))
 
 ;; Profiles a built or given binary (sampling with perf when it is set) and prints the report; tmp is a private
 ;; scratch directory. A --save file is written before the SVG, so a failed save never leaves a new SVG behind.

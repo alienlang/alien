@@ -62,8 +62,20 @@ and needs an explicit flag. No existing file has to be renamed.
 - **Hosted-only flags fail:** `--file leaf.als --lib --out-obj leaf.o` is an error, not a silent switch to hosted mode.
 - **Editors:** `alien-lsp` checks a `.als` document with `--alien-s` and reports it clean when any supported target accepts
   it. A `.als` file that only wraps leaves in quoted hosted defs (`--quoted-def`) gets the regular check.
+- **Module imports (hosted and LSP):** `(import a.b)` resolves `a/b.aln` or `a/b.als` (including topic folders under a
+  marked library root) through `devtools.mod_path` for hosted compilation (`--run`, `--bin`, `--out-elf`, hosted
+  `--out-obj`, `alien-run`, `alien-opt`, `alien-mvc`, `alien-tv`) and `alien-lsp`. Native `--alien-s` and freestanding
+  (`*-none`) leaf builds remain standalone single-file compilations and reject `--lib-dir`. If both `m.aln` and `m.als`
+  exist for the same module path (in one directory, between an exact path and a topic folder, across topic folders, or
+  across library roots), lookup fails closed and names both files. The entry directory is checked first by exact path
+  before any library root (so an unambiguous entry-local file wins without checking library roots), while
+  `library-files` still rejects any exact-vs-topic collision inside a library root. Dotfiles such as `.als`, `dir/.als`,
+  or `.hidden.als` are never treated as modules. Lookup uses exact lowercase `.aln`/`.als` names on case-sensitive filesystems (Linux);
+  `library-files` rejects uppercase `.ALN`/`.ALS` and mixed-case module names so case-insensitive filesystems
+  (macOS/Windows) stay collision-free.
 - **Repository gates:** the size ratchet, module lists, doc link sync and LOC counters treat `.als` as Alien source with
-  the `.aln` limits. Phase 0 rejects a `foo.aln` beside a `foo.als` under `src/`, `tools/` or `lib/`.
+  the `.aln` limits. Phase 0 and `devtools.mod_path`'s `library-files` reject a `foo.aln` beside a `foo.als` under
+  `src/`, `tools/` or `lib/`.
 
 [`alien_s_als_tooling_test.aln`](../tests/multi_target/alien_s_als_tooling_test.aln) compares both extensions through every tool.
 

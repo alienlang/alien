@@ -18,7 +18,15 @@
           data-lines suite-mode-flags-ok-p suite-row-ok-p
           token-bytes-p tokens-ok-p roots-row-ok-p parse-roots
           parse-candidate cand-has-extracted-p cand-has-watched-p
-          cand-has-role-path-p cand-has-any-path-p)
+          cand-has-role-path-p cand-has-any-path-p
+          split-byte-loop canon-path-segs norm-validate-rel-path norm-rel-path
+          validate-path-list parse-file-items push-nonempty-paths
+          sym-trie-insert sym-trie-has-prefix-p
+          ast-collect-import-names ast-has-defmacro-p
+          direct-lean-proof-deps entry-proof-dep-paths
+          slice-expanded import-wrapper parse-pos-digits parse-pos-or
+          dedup-strs list->vec generated-lean-header-p audit-kind-match-p
+          split-git-audit-kinds dup-id-errs push-unseen parse-staged-ns-z live-pair-paths)
 
   ;; One candidate suite registration parsed strictly from reachable (suite-entry ...) forms.
   (struct CandSuite (id str) (mode str) (flags str)
@@ -120,7 +128,7 @@
       t
       (let ((x (car xs)))
         (and (token-bytes-p x 0 kind) (clean-manifest-path-p x)
-             (or (eq kind 'root) (watched-p watched (cat "lib/" x ".aln")))
+             (or (eq kind 'root) (watched-p watched (cat "lib/" x ".aln")) (watched-p watched (cat "lib/" x ".als")))
              (tokens-ok-p (cdr xs) kind watched)))))
 
   ;; Validate all four fields before using any of them as paths, arguments or source.
@@ -130,7 +138,7 @@
          (clean-manifest-path-p (nth 1 row)) (s/ends-with (nth 1 row) ".lean")
          (let ((entry (nth 2 row)))
            (if imports (tokens-ok-p (s/split-char entry ",") 'import watched)
-             (and (clean-manifest-path-p entry) (s/ends-with entry ".aln") (watched-p watched entry))))
+             (and (clean-manifest-path-p entry) (mp/alien-source-p entry) (watched-p watched entry))))
          (tokens-ok-p (s/split-char (nth 3 row) ",") 'root watched)))
 
   ;; Share the seen set across suites. ':' prefixes outputs, '#' prefixes IDs; neither starts a module.
@@ -313,4 +321,322 @@
     (and cand-mf
          (or (has (candidate-extracted cand-mf) f)
              (has (candidate-watched cand-mf) f)
-             (has (candidate-proofs cand-mf) f)))))
+             (has (candidate-proofs cand-mf) f))))
+
+  ;; Split raw string s on delimiter byte sep in strictly O(N) time.
+  (def split-byte-loop ((s str) (sep i64) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((z (bytes-find-byte-in s i n sep)))
+        (if (fx< z 0)
+          (reverse (cons (sub s i n) acc))
+          (split-byte-loop s sep (fx+ z 1) n (cons (sub s i z) acc))))))
+
+  ;; Canonicalize slash-delimited segments, stripping "." and empty segments and rejecting "..".
+  (def canon-path-segs ((segs (list str)) (acc (list str))) -> (pair bool (list str))
+    (if (null segs)
+      (cons t (reverse acc))
+      (let ((seg (car segs)))
+        (cond
+          ((or (equal seg "") (equal seg ".")) (canon-path-segs (cdr segs) acc))
+          ((equal seg "..") (cons nil nil))
+          (t (canon-path-segs (cdr segs) (cons seg acc)))))))
+
+  ;; Canonicalize a repo-relative path and reject absolute paths, NUL bytes, or ".." traversal segments.
+  (def norm-validate-rel-path ((raw str)) -> (pair bool str)
+    (let ((t0 (s/trim raw)))
+      (cond
+        ((fx= (len t0) 0) (cons t ""))
+        ((fx>= (bytes-find-byte-in t0 0 (len t0) 0) 0) (cons nil (cat "path contains NUL byte: " t0)))
+        ((s/starts-with t0 "/") (cons nil (cat "absolute path forbidden (must be repo-relative): " t0)))
+        (t
+         (let* ((trail (s/ends-with t0 "/"))
+                (segs (split-byte-loop t0 47 0 (len t0) nil))
+                (r (canon-path-segs segs nil)))
+           (if (not (car r))
+             (cons nil (cat "path escapes repo root via '..': " t0))
+             (let ((joined (s/join-nonempty (cdr r) "/")))
+               (cons t (if (and trail (fx> (len joined) 0)) (cat joined "/") joined)))))))))
+
+  ;; Normalize a repo-relative path (only called on trusted internal or already-validated paths).
+  (def norm-rel-path ((p str)) -> str
+    (let ((r (norm-validate-rel-path p)))
+      (if (car r) (cdr r) (s/trim p))))
+
+  ;; Validate and normalize a list of raw paths; returns (ok . list-or-err).
+  (def validate-path-list ((ps (list str)) (acc (list str))) -> (pair bool any)
+    (if (null ps)
+      (cons t (reverse acc))
+      (let ((r (norm-validate-rel-path (car ps))))
+        (if (not (car r))
+          (cons nil (cdr r))
+          (let ((np (cdr r)))
+            (validate-path-list (cdr ps) (if (fx> (len np) 0) (cons np acc) acc)))))))
+
+  (def- push-valid-paths ((ps (list str)) (acc (list str))) -> (pair bool any)
+    (if (null ps)
+      (cons t acc)
+      (let ((r (norm-validate-rel-path (car ps))))
+        (if (not (car r))
+          (cons nil (cdr r))
+          (let ((np (cdr r)))
+            (push-valid-paths (cdr ps) (if (fx> (len np) 0) (cons np acc) acc)))))))
+
+  (def- parse-comma-lines ((lines (list str)) (acc (list str))) -> (pair bool any)
+    (if (null lines)
+      (cons t acc)
+      (let* ((parts (split-byte-loop (car lines) 44 0 (len (car lines)) nil))
+             (r (push-valid-paths parts acc)))
+        (if (not (car r)) r (parse-comma-lines (cdr lines) (cdr r))))))
+
+  ;; Parse comma- or newline-delimited file arguments into validated repo paths; returns (ok . list-or-err).
+  (def parse-file-items ((raw-items (list str)) (acc (list str))) -> (pair bool any)
+    (if (null raw-items)
+      (cons t (reverse acc))
+      (let* ((lines (split-byte-loop (car raw-items) 10 0 (len (car raw-items)) nil))
+             (r (parse-comma-lines lines acc)))
+        (if (not (car r)) r (parse-file-items (cdr raw-items) (cdr r))))))
+
+  ;; Push non-empty normalized paths from trusted git -z output onto acc.
+  (def push-nonempty-paths ((ps (list str)) (acc (list str))) -> (list str)
+    (if (null ps)
+      (reverse acc)
+      (let ((np (norm-rel-path (car ps))))
+        (push-nonempty-paths (cdr ps) (if (fx> (len np) 0) (cons np acc) acc)))))
+
+  (def- sym-trie-insert-segs ((m any) (segs (list str))) -> any
+    (let* ((seg (car segs)) (rest (cdr segs)))
+      (if (null rest)
+        (put m seg 'sym)
+        (let ((sub-node (if (has m seg) (get m seg) (map))))
+          (put m seg (sym-trie-insert-segs sub-node rest))))))
+
+  ;; Insert non-empty repo-relative symlink path rel into segment trie in O(len(rel)).
+  (def sym-trie-insert ((trie any) (rel str)) -> any
+    (sym-trie-insert-segs trie (split-byte-loop rel 47 0 (len rel) nil)))
+
+  (def- sym-trie-has-prefix-loop ((node any) (rel str) (i i64) (n i64)) -> bool
+    (cond
+      ((eq node 'sym) t)
+      ((fx>= i n) nil)
+      (t
+       (let* ((sl (bytes-find-byte-in rel i n 47))
+              (end (if (fx< sl 0) n sl))
+              (nxt (if (fx< sl 0) n (fx+ sl 1)))
+              (seg (sub rel i end)))
+         (if (not (has node seg))
+           nil
+           (sym-trie-has-prefix-loop (get node seg) rel nxt n))))))
+
+  ;; True when rel (or any ancestor prefix) is present in sym-trie (strictly O(len(rel))).
+  (def sym-trie-has-prefix-p ((trie any) (rel str)) -> bool
+    (sym-trie-has-prefix-loop trie rel 0 (len rel)))
+
+  ;; Extract module names from parsed Alien AST `(import <sym> ...)` forms (top-level, module, and progn bodies).
+  (def ast-collect-import-names ((forms (list any)) (acc (list str))) -> (list str)
+    (if (null forms)
+      acc
+      (let ((f (car forms)))
+        (cond
+          ((not (pairp f)) (ast-collect-import-names (cdr forms) acc))
+          ((and (symbolp (car f)) (equal (ascii-lower (str (car f))) "import")
+                (pairp (cdr f)) (symbolp (car (cdr f))))
+           (ast-collect-import-names (cdr forms) (cons (str (car (cdr f))) acc)))
+          ((and (symbolp (car f)) (equal (ascii-lower (str (car f))) "module") (pairp (cdr f)))
+           (ast-collect-import-names (cdr forms) (ast-collect-import-names (cdr (cdr f)) acc)))
+          ((and (symbolp (car f)) (equal (ascii-lower (str (car f))) "progn"))
+           (ast-collect-import-names (cdr forms) (ast-collect-import-names (cdr f) acc)))
+          (t (ast-collect-import-names (cdr forms) acc))))))
+
+  (def- ast-vec-has-defmacro-p ((v any) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((ast-has-defmacro-p (at v i)) t)
+      (t (ast-vec-has-defmacro-p v (fx+ i 1) n))))
+
+  ;; One-Reader AST predicate: true when form x (pair/list or vector) contains any `(defmacro ...)` call.
+  (def ast-has-defmacro-p ((x any)) -> bool
+    (cond
+      ((pairp x)
+       (if (and (symbolp (car x)) (equal (ascii-lower (str (car x))) "defmacro"))
+         t
+         (or (ast-has-defmacro-p (car x)) (ast-has-defmacro-p (cdr x)))))
+      ((vecp x) (ast-vec-has-defmacro-p x 0 (len x)))
+      (t nil)))
+
+  ;; Return ordered list of local (rel-path . mod-name) Lean dependencies for standalone/non-ACR proofs.
+  (def direct-lean-proof-deps ((p str)) -> (pair bool (list (pair str str)))
+    (cond
+      ((equal p "bench/verify/alien_proofs.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
+                     (cons "bench/verify/alien_extracted.lean" "alien_extracted"))))
+      ((equal p "bench/u64/U64AluProofs.lean") (cons t nil))
+      ((equal p "bench/verify/os/extract/S1RefinementProofs.lean")
+       (cons t (list (cons "bench/verify/os/AlienOSModel.lean" "AlienOSModel")
+                     (cons "bench/verify/os/extract/ExtractedS1.lean" "ExtractedS1"))))
+      ((equal p "bench/verify/os/extract/UnifiedRefinementProofs.lean")
+       (cons t (list (cons "bench/verify/os/extract/ExtractedUnified.lean" "ExtractedUnified"))))
+      ((equal p "bench/verify/os/OsCapstoneBridge.lean")
+       (cons t (list (cons "bench/verify/os/extract/ExtractedUnified.lean" "ExtractedUnified")
+                     (cons "bench/verify/os/extract/UnifiedRefinementProofs.lean" "UnifiedRefinementProofs"))))
+      ((equal p "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
+                     (cons "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean" "MlMobileQuantTypedExtracted"))))
+      ((equal p "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
+                     (cons "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean" "MlMobileLayoutTypedExtracted"))))
+      ((equal p "bench/verify/ml_mobile/MlMobileControlProofs.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
+                     (cons "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean" "MlMobileControlTypedExtracted"))))
+      ((equal p "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
+                     (cons "bench/verify/ml_mobile/MlMobileVisionContracts.lean" "MlMobileVisionContracts"))))
+      ((equal p "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
+                     (cons "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "MlMobilePlanContracts"))))
+      ((equal p "bench/verify/vault/OsVaultStateSafety.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/vault/OsVaultSmExtracted.lean" "OsVaultSmExtracted"))))
+      ((equal p "bench/verify/vault/OsVaultExtSafety.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/vault/OsVaultExtExtracted.lean" "OsVaultExtExtracted"))))
+      ((equal p "bench/verify/vault/OsVaultV2StateSafety.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/vault/OsVaultV2SmExtracted.lean" "OsVaultV2SmExtracted"))))
+      ((equal p "bench/verify/vault/OsVaultObligations.lean")
+       (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                     (cons "bench/verify/vault/OsVaultExtracted.lean" "OsVaultExtracted")
+                     (cons "bench/verify/vault/OsVaultSafety.lean" "OsVaultSafety")
+                     (cons "bench/verify/vault/OsVaultLockDag.lean" "OsVaultLockDag"))))
+      (t (cons nil nil))))
+
+  (def- collect-dep-paths ((deps (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null deps) acc (collect-dep-paths (cdr deps) (cons (car (car deps)) acc))))
+
+  ;; Collect every local Lean proof dependency path across proofs list so editing a proof dep triggers its entry.
+  (def entry-proof-dep-paths ((proofs (list str)) (acc (list str))) -> (list str)
+    (if (null proofs)
+      acc
+      (let ((dinfo (direct-lean-proof-deps (car proofs))))
+        (entry-proof-dep-paths (cdr proofs) (if (car dinfo) (collect-dep-paths (cdr dinfo) acc) acc)))))
+
+  (def- filter-mod-body ((mod-name str) (body (list any)) (roots (map str bool)) (defs (list str)) (exps (list str))) ->
+                        (values (list str) (list str))
+    (if (null body)
+      (values (reverse defs) (reverse exps))
+      (let ((f (car body)))
+        (if (and (pairp f) (pairp (cdr f))
+                 (or (equal (str (car f)) "def") (equal (str (car f)) "def-")
+                     (equal (str (car f)) "defun") (equal (str (car f)) "defun-local"))
+                 (has roots (cat mod-name "/" (str (car (cdr f))))))
+          (filter-mod-body mod-name (cdr body) roots (cons (format-sexp f) defs) (cons (str (car (cdr f))) exps))
+          (filter-mod-body mod-name (cdr body) roots defs exps)))))
+
+  ;; Slice only the root definitions out of the first (module ...) form; returns (kept-count, source).
+  (def slice-expanded ((forms (list any)) (roots (list str))) -> (values i64 str)
+    (if (null forms)
+      (values 0 "")
+      (let ((f (car forms)))
+        (if (and (pairp f) (equal (str (car f)) "module") (pairp (cdr f)))
+          (let ((mname (str (car (cdr f)))))
+            (bind ((defs (list str)) (exps (list str))) (filter-mod-body mname (cdr (cdr f)) (list->set roots (map)) nil nil)
+              (values (length defs)
+                      (cat "(module " mname " (export " (s/join-nonempty exps " ") ")\n"
+                           (s/join-nonempty defs "\n") ")\n"))))
+          (slice-expanded (cdr forms) roots)))))
+
+  ;; One (import m) line per comma-separated module.
+  (def import-wrapper ((mods (list str)) (acc (list str))) -> str
+    (if (null mods)
+      (s/join-nonempty (reverse acc) "")
+      (import-wrapper (cdr mods) (cons (cat "(import " (car mods) ")\n") acc))))
+
+  ;; Parse strictly positive ASCII decimal digits in s[i..n), or return -1 on any non-digit.
+  (def parse-pos-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (fx> acc 0) acc -1)
+      (let ((b (at s i)))
+        (if (and (fx>= b 48) (fx<= b 57) (fx<= acc 100000))
+          (parse-pos-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+          -1))))
+
+  ;; Parse positive integer string or return fallback.
+  (def parse-pos-or ((s-val (? str)) (fallback i64)) -> i64
+    (if (or (null s-val) (fx= (len (s/trim s-val)) 0))
+      fallback
+      (let* ((t0 (s/trim s-val))
+             (n (parse-pos-digits t0 0 (len t0) 0)))
+        (if (fx> n 0) n fallback))))
+
+  ;; Deduplicate string list in O(N) preserving order.
+  (def dedup-strs ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (if (has seen x)
+          (dedup-strs (cdr xs) seen acc)
+          (dedup-strs (cdr xs) (put seen x t) (cons x acc))))))
+
+  ;; Convert a list to a vec for sjson/encode JSON array serialization.
+  (def list->vec ((xs (list any))) -> (vec any)
+    (if (null xs) (vec) (apply vec xs)))
+
+  ;; True when the first 1024 bytes of Lean text txt contain a mechanical extraction header.
+  (def generated-lean-header-p ((txt str)) -> bool
+    (let ((head (if (fx> (len txt) 1024) (sub txt 0 1024) txt)))
+      (or (s/contains head "-- Mechanically extracted from pure Alien by alien-lean")
+          (s/contains head "-- Generated by alien-lean")
+          (s/contains head "GENERATED by tools/os_")
+          (s/contains head "generated by tools/os_whole_audit.aln"))))
+
+  ;; True when repo-relative path p matches audit kind ('lean or 'ext-script), case-insensitively.
+  (def audit-kind-match-p ((kind sym) (p str)) -> bool
+    (let ((lo (ascii-lower p)))
+      (if (eq kind 'lean)
+        (s/ends-with lo ".lean")
+        (and (s/contains lo "check") (or (s/ends-with lo "extraction.aln") (s/ends-with lo "extraction.als"))))))
+
+  ;; Partition raw git ls-files -z paths into (lean-paths . script-paths) in one O(N) pass.
+  (def split-git-audit-kinds ((ps (list str)) (acc-l (list str)) (acc-s (list str)))
+    -> (pair (list str) (list str))
+    (if (null ps)
+      (cons (reverse acc-l) (reverse acc-s))
+      (let ((p (car ps)))
+        (cond
+          ((audit-kind-match-p 'lean p) (split-git-audit-kinds (cdr ps) (cons p acc-l) acc-s))
+          ((audit-kind-match-p 'ext-script p) (split-git-audit-kinds (cdr ps) acc-l (cons p acc-s)))
+          (t (split-git-audit-kinds (cdr ps) acc-l acc-s))))))
+
+  ;; Format duplicate manifest ID errors into a list of diagnostic strings.
+  (def dup-id-errs ((dups (list str)) (acc (list str))) -> (list str)
+    (if (null dups)
+      (reverse acc)
+      (dup-id-errs (cdr dups) (cons (cat "duplicate manifest check id: " (car dups)) acc))))
+
+  ;; Push unseen strings from ps into acc using seen HAMT in O(len(ps)).
+  (def push-unseen ((ps (list str)) (seen (map str bool)) (acc (list str))) -> (pair (map str bool) (list str))
+    (if (null ps)
+      (cons seen acc)
+      (let ((x (car ps)))
+        (if (has seen x)
+          (push-unseen (cdr ps) seen acc)
+          (push-unseen (cdr ps) (put seen x t) (cons x acc))))))
+
+  ;; Parse git diff --cached --name-status -z into (del-paths . live-pairs).
+  (def parse-staged-ns-z ((recs (list str)) (dels (list str)) (lives (list any))) -> (pair (list str) (list any))
+    (if (or (null recs) (null (cdr recs)))
+      (cons (reverse dels) (reverse lives))
+      (let* ((st (car recs)) (p (car (cdr recs))) (rest (cdr (cdr recs))))
+        (if (equal st "D")
+          (parse-staged-ns-z rest (cons p dels) lives)
+          (parse-staged-ns-z rest dels (cons (cons st p) lives))))))
+
+  ;; Extract repo-relative paths from (status . path) live pairs.
+  (def live-pair-paths ((lives (list any)) (acc (list str))) -> (list str)
+    (if (null lives) (reverse acc) (live-pair-paths (cdr lives) (cons (cdr (car lives)) acc)))))
